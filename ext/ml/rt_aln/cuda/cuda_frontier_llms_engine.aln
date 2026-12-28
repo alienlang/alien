@@ -1,0 +1,375 @@
+;;; ext/ml/rt_aln/cuda/cuda_frontier_llms_engine.aln -- Llama-3 GEMM plans, and helpers for the tensor-parallel engine.
+;;;
+;;; The first part picks split-K factors for L3_PLAN and L3_W4_GEMM. The rest ports rt_cuda_llama3_tp4_turbo.h and
+;;; rt_cuda_llama3_pp.h: INIT options, cache sizes, speculative records, pipeline stages, KV hand-off geometry, and the
+;;; launches of the batch-invariant linear and of the rank-order sum. cuda_llm owns the verbs of that engine
+;;; (LLAMA3_SPEC, LLAMA3_SPEC_FILL, LLAMA3_RESUME and LLAMA3_PP_FILL) and its buffers, so nothing here names a verb.
+;;; Sizes are exact integers, which cannot wrap before a bound is checked.
+
+(module cuda_frontier_llms_engine
+  (import cuda_frontier_llms_core
+          :only (FlDrv FlSession bad ceil-div err imax imin launch u32s))
+  (export l3-default-splits l3-plan-workspace l3-stream-k-waves l3-linear l3-linear-bi pp-rank-sum
+          TurboOpts turboopts-p make-turboopts turboopts-kv turboopts-spec turboopts-batch-inv turboopts-shared
+          turboopts-local-am turboopts-micro turboopts-pp turbo-parse-opts turbo-kv-name
+          CachePlan cacheplan-p make-cacheplan cacheplan-elems cacheplan-scales cacheplan-bytes turbo-cache-plan
+          turbo-fixture-fills turbo-record-ok turbo-spec-reply turbo-fill-reply turbo-borrow-ok
+          pp-setup pp-split
+          PpPlan ppplan-p make-ppplan ppplan-splits ppplan-ws ppplan-sem ppplan-part-bytes ppplan-shard-bytes
+          ppplan-rec-bytes ppplan-staging-bytes pp-plan pp-lender-ok pp-fill pp-records pp-handoff pp-rowpar)
+
+  ;; ---- Split-K factors ----
+
+  ;; Larger of two fixnums.
+  (def- fxmax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Smaller of two fixnums.
+  (def- fxmin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Default split of the M = 1 GEMV for blocks of 128 rows and groups of 128 columns. It is 1 unless the tiles fill the
+  ;; last wave badly or are few.
+  (def- gemv-splits ((n i64) (blocks i64) (groups i64) (sms i64)) -> i64
+    (let ((tiles (fx/ n 8)))
+      (if (or (and (fx> tiles (fx* 8 sms)) (fx< tiles (fx* 12 sms)) (fx>= groups 48))
+              (and (fx<= tiles 512) (fx>= groups 64)))
+        (fxmin 16 (fxmin (fxmax 1 (fx/ groups 4))
+                         (cond
+                           ((and (fx>= groups 128) (fx<= blocks 64)) 12)
+                           ((fx< blocks (fx* 4 sms)) (fxmax 2 (fx/ (fx* 4 sms) blocks)))
+                           (t 2))))
+        1)))
+
+  ;; True when the last wave of blocks is less than a quarter full.
+  (def- ragged-wave ((blocks i64) (sms i64)) -> bool
+    (let ((rem (if (fx> sms 0) (fxmod blocks (fx* 2 sms)) 0)))
+      (and (fx>= blocks (fx* 2 sms)) (fx> rem 0) (fx< rem (fx/ sms 2)))))
+
+  ;; Split that fills 7/4 of the multiprocessors.
+  (def- fill-splits ((blocks i64) (groups i64) (target i64)) -> i64
+    (if (and (fx= groups 16) (fx= blocks 64)) 4 (fx/ (fx+ target (fx- blocks 1)) blocks)))
+
+  ;; Default split for 2 to 16 rows.
+  (def- small-splits ((m i64) (blocks i64) (groups i64) (sms i64) (target i64)) -> i64
+    (cond
+      ((and (fx>= groups 48) (fx<= blocks 64)) (if (fx>= groups 128) (if (fx<= m 8) 6 10) (fx/ (fx* 4 sms) blocks)))
+      ((and (fx>= groups 48) (fx<= blocks (fx* 2 sms))) (if (fx<= m 8) 8 6))
+      ((fx>= groups 48) (if (fx< blocks (fx* 3 sms)) 4 1))
+      ((fx< blocks target) (fill-splits blocks groups target))
+      ((and (ragged-wave blocks sms) (fx>= groups 16)) (if (fx>= groups 32) 3 2))
+      (t 1)))
+
+  ;; Default split for 17 to 64 rows.
+  (def- large-splits ((m i64) (blocks i64) (groups i64) (sms i64) (target i64)) -> i64
+    (let ((few (and (fx<= m 32) (fx>= groups 48))))
+      (cond
+        ((fx< blocks target)
+         (let ((sp (fill-splits blocks groups target)))
+           (cond
+             ((and (fx<= m 32) (fx>= groups 128) (fx<= blocks 64)) (fxmax sp 8))
+             ((and few (fx> blocks 64) (fx<= blocks (fx* 2 sms))) (fxmax sp 4))
+             (t sp))))
+        ((and few (fx>= blocks (fx* 2 sms)) (fx< blocks (fx* 3 sms))) 4)
+        ((and (ragged-wave blocks sms) (fx>= groups 16)) 2)
+        (t 1))))
+
+  ;; Default split of K for an M by N by K W4 GEMM on a device with sms multiprocessors. The reduction order depends on
+  ;; it, so it must stay equal to the C runtime's.
+  (def l3-default-splits ((m i64) (n i64) (k i64) (sms-in i64)) -> i64
+    (let* ((sms (fxmax 0 sms-in)) (blocks (fx/ (fx+ n 127) 128)) (groups (fx/ k 128)) (target (fx/ (fx* 7 sms) 4)))
+      (cond
+        ((fx= m 1) (gemv-splits n blocks groups sms))
+        ((fx<= m 16)
+         (fxmax 1 (fxmin 16 (fxmin (small-splits m blocks groups sms target)
+                                   (if (fx>= groups 16) (fx/ groups 4) (fxmax 1 (fx/ groups 2)))))))
+        (t (fxmax 1 (fxmin 16 (fxmin (large-splits m blocks groups sms target) (fxmax 1 (fx/ groups 2)))))))))
+
+  ;; Workspace floats that L3_PLAN asks for. For M = 64 it also covers the stream-K kernel.
+  (def l3-plan-workspace ((m i64) (n i64) (k i64) (sms i64) (sp i64)) -> int
+    (let* ((split (if (> sp 1) (* (* sp m) n) 0)) (waves (imin (* (ceil-div n 128) (/ k 128)) (* 2 sms))))
+      (if (and (= m 64) (>= waves 2)) (imax split (* (* (* 2 waves) 64) 128)) split)))
+
+  ;; Number of stream-K waves for an M = 64 bf16 GEMM without a residual, or 0 when it does not apply. ws-floats is the
+  ;; size of the workspace.
+  (def l3-stream-k-waves ((n i64) (k i64) (sms i64) (ws-floats int)) -> int
+    (let* ((blocks (ceil-div n 128)) (wave (* 2 sms)) (rem (if (> wave 0) (mod blocks wave) 0))
+           (waves (imin (* blocks (/ k 128)) wave)))
+      (if (and (= (mod n 128) 0) (<= blocks 1024) (<= k 32768) (> blocks wave) (> rem 0) (< rem sms) (>= waves 2)
+               (>= ws-floats (* (* (* 2 waves) 64) 128)))
+        waves
+        0)))
+
+  ;; ---- Launches on raw device pointers ----
+
+  ;; Kernel of a batched GEMM.
+  (def- gemm-kernel ((m int)) -> str
+    (cond ((<= m 16) "l3_w4_gemm_m16") ((<= m 32) "l3_w4_gemm_m32") (t "l3_w4_gemm_m64")))
+
+  ;; Pointer arguments.
+  (def- raw-ptrs ((ps (list int))) -> (list any)
+    (if (null ps) nil (cons (list 'ptr (car ps)) (raw-ptrs (cdr ps)))))
+
+  ;; True when the shape fits the kernels and every pointer that they read or write is there. ptrs is (x packed scales
+  ;; residual out workspace counters), of which the residual may be 0, and the last two only without a split. The split
+  ;; is the number of grid rows, which CUDA limits to 65535.
+  (def- linear-ok ((ptrs (list int)) (m int) (n int) (k int) (sp int)) -> bool
+    (and (>= m 1) (<= m 64) (>= n 8) (<= n 2147483647) (= (mod n 8) 0) (>= k 128) (<= k 2147483647) (= (mod k 128) 0)
+         (>= sp 1) (<= sp (/ k 128)) (<= sp 65535) (> (nth 0 ptrs) 0) (> (nth 1 ptrs) 0) (> (nth 2 ptrs) 0)
+         (> (nth 4 ptrs) 0)
+         (or (= sp 1) (and (> (nth 5 ptrs) 0) (> (nth 6 ptrs) 0)))))
+
+  ;; Batch-invariant W4 linear: it takes a batched kernel even for one row. The GEMV sums K in another order, so its
+  ;; output differs in the last bit from the same row in a batch.
+  (def (l3-linear-bi !e) ((drv (FlDrv !e)) (s FlSession) (ptrs (list int)) (m int) (n int) (k int) (sp int))
+    -> (pair sym any) !e
+    (if (not (linear-ok ptrs m n k sp))
+      (bad "L3 W4 linear: bad shape, split or pointer")
+      (launch drv s "llama3" (gemm-kernel m) (ceil-div n 128) sp 256
+              (append (raw-ptrs (list (nth 0 ptrs) (nth 1 ptrs) (nth 2 ptrs) (nth 3 ptrs) (nth 4 ptrs)
+                                      (if (> sp 1) (nth 5 ptrs) 0) (if (> sp 1) (nth 6 ptrs) 0)))
+                      (u32s (list m n k 0 sp))))))
+
+  ;; W4 linear with bf16 output, on the GEMV for one row without a split.
+  (def (l3-linear !e) ((drv (FlDrv !e)) (s FlSession) (ptrs (list int)) (m int) (n int) (k int) (sp int))
+    -> (pair sym any) !e
+    (if (and (= m 1) (= sp 1) (linear-ok ptrs m n k sp))
+      (launch drv s "llama3" "l3_w4_gemv_m1" (/ n 8) 1 128
+              (append (raw-ptrs (list (nth 0 ptrs) (nth 1 ptrs) (nth 2 ptrs) (nth 3 ptrs) (nth 4 ptrs)))
+                      (u32s (list n k 0))))
+      (l3-linear-bi drv s ptrs m n k sp)))
+
+  ;; Adds the W bf16 partials of a row-parallel matrix in rank order, as the all-reduce does. geom comes from pp-rowpar,
+  ;; and is nil for a geometry that it refused.
+  (def (pp-rank-sum !e) ((drv (FlDrv !e)) (s FlSession) (part int) (out int) (w int) (geom (? (list int))))
+    -> (pair sym any) !e
+    (cond
+      ((null geom) (bad "Llama-3 pp rowpar geometry invalid"))
+      ((or (<= part 0) (<= out 0)) (bad "Llama-3 pp rank sum needs two device buffers"))
+      (t (launch drv s "llama3_pp" "l3pp_rank_sum" (nth 7 geom) 1 256
+                 (append (raw-ptrs (list part out)) (u32s (list (nth 6 geom) w)))))))
+
+  ;; ---- INIT options ----
+
+  ;; Options of LLAMA3_INIT. kv is 0 for bf16, 1 for int8 and 2 for fp8. spec is the verify width, or 0.
+  (struct TurboOpts
+    (kv i64) (spec i64) (batch-inv bool) (shared bool) (local-am bool) (micro i64) (pp bool))
+
+  ;; Splits text at commas and drops empty fields, as strtok does.
+  (def- comma-fields ((s str) (i i64) (start i64) (acc (list str))) -> (list str)
+    (let ((done (fx>= i (len s))))
+      (if (or done (fx= (byte s i) 44))
+        (let ((next (if (fx> i start) (cons (sub s start i) acc) acc)))
+          (if done (reverse next) (comma-fields s (fx+ i 1) (fx+ i 1) next)))
+        (comma-fields s (fx+ i 1) start acc))))
+
+  ;; Verify width of a spec=R field, or nil. R is in 2..64.
+  (def- spec-width ((tok str)) -> (? i64)
+    (let ((n (len tok)))
+      (if (or (fx< n 6) (fx> n 7) (not (equal (sub tok 0 5) "spec=")))
+        nil
+        (let* ((a (fx- (byte tok 5) 48)) (b (if (fx= n 7) (fx- (byte tok 6) 48) 0))
+               (v (if (fx= n 7) (fx+ (fx* a 10) b) a)))
+          (if (or (fx< a 0) (fx> a 9) (fx< b 0) (fx> b 9) (fx< v 2) (fx> v 64)) nil v)))))
+
+  ;; Applies the fields in order, so that the last of two equal keys wins. An unknown field gives nil.
+  (def- apply-opts ((o TurboOpts) (toks (list str))) -> (? TurboOpts)
+    (if (null toks)
+      o
+      (let* ((tok (car toks)) (w (spec-width tok))
+             (kv (cond ((equal tok "kv=bf16") 0) ((equal tok "kv=int8") 1) ((equal tok "kv=fp8") 2) (t -1))))
+        (if (and (null w) (fx< kv 0) (null (member tok '("bi" "share" "am=local" "mb=2" "pp"))))
+          nil
+          (apply-opts (make-turboopts (if (fx< kv 0) (turboopts-kv o) kv) (if (null w) (turboopts-spec o) w)
+                                      (or (turboopts-batch-inv o) (equal tok "bi"))
+                                      (or (turboopts-shared o) (equal tok "share"))
+                                      (or (turboopts-local-am o) (equal tok "am=local"))
+                                      (if (equal tok "mb=2") 2 (turboopts-micro o))
+                                      (or (turboopts-pp o) (equal tok "pp")))
+                      (cdr toks))))))
+
+  ;; Parses the option list, where "" and "-" mean the defaults. The result is (ok . TurboOpts) or ERR_INVALID_ARG.
+  (def turbo-parse-opts ((opts str) (batch int) (capacity int)) -> (pair sym any)
+    (let ((o (if (or (fx> (len opts) 127) (equal opts "-"))
+               (make-turboopts 0 0 nil nil nil 0 nil)
+               (apply-opts (make-turboopts 0 0 nil nil nil 0 nil) (comma-fields opts 0 0 nil)))))
+      (cond
+        ((fx> (len opts) 127) (bad "Llama-3 options too long"))
+        ((null o) (bad "Llama-3 options: kv=bf16|int8|fp8, spec=2..64, bi, share, am=local, mb=2, pp"))
+        ((and (fx> (turboopts-spec o) 0) (not (= (turboopts-spec o) batch)))
+         (bad "Llama-3 spec=R requires batch R (the verify width)"))
+        ((and (fx> (turboopts-spec o) 0) (< capacity (turboopts-spec o)))
+         (bad "Llama-3 spec=R requires capacity >= R"))
+        (t (cons 'ok o)))))
+
+  ;; Name of a KV dtype code.
+  (def turbo-kv-name ((kv i64)) -> str (case kv (1 "int8") (2 "fp8") (t "bf16")))
+
+  ;; Paged KV pool of one layer: elements of the keys, scales of the keys (0 for bf16), and bytes of all its buffers.
+  (struct CachePlan (elems int) (scales int) (bytes int))
+
+  ;; Sizes the pools of one layer, or gives nil when the ranks do not divide the heads. Speculation keeps one sequence.
+  (def turbo-cache-plan ((o TurboOpts) (batch int) (blocks int) (kv-heads int) (world int) (dh int)) -> (? CachePlan)
+    (if (or (< batch 1) (< blocks 1) (< kv-heads 1) (< world 1) (< dh 1) (not (= (mod kv-heads world) 0)))
+      nil
+      (let* ((tokens (* (* (if (fx> (turboopts-spec o) 0) 1 batch) blocks) 16)) (heads (/ kv-heads world))
+             (elems (* (* heads dh) tokens)) (scales (* heads tokens)))
+        (if (fx= (turboopts-kv o) 0)
+          (make-cacheplan elems 0 (* elems 4))
+          (make-cacheplan elems scales (+ (* elems 2) (* scales 4)))))))
+
+  ;; Values that a timed fixture fills the pools with, as (element-bytes pattern) for keys, values and both scales.
+  (def turbo-fixture-fills ((kv i64)) -> (list (list i64))
+    (if (fx= kv 0) '((2 15488) (2 48256)) '((1 56) (1 184) (2 9216) (2 9216))))
+
+  ;; True when each f32 of a record {p, t_0 .. t_(R-1)} is an exact integer in range: p up to capacity - R, and tokens
+  ;; below vocab. The values are compared as f64, since 2^31 - 1 has no f32.
+  (def turbo-record-ok ((rec (list f64)) (r i64) (capacity i64) (vocab i64)) -> bool
+    (and (fx= (length rec) (fx+ r 1)) (int-in-range (car rec) (fx- capacity r)) (tokens-ok (cdr rec) (fx- vocab 1))))
+
+  ;; True when a float is an integer in 0..hi.
+  (def- int-in-range ((x f64) (hi i64)) -> bool
+    (and (f64= (f64-floor x) x) (not (f64< x 0.0)) (not (f64> x (f64 hi)))))
+
+  ;; True when every token of a record is in 0..hi.
+  (def- tokens-ok ((xs (list f64)) (hi i64)) -> bool
+    (or (null xs) (and (int-in-range (car xs) hi) (tokens-ok (cdr xs) hi))))
+
+  ;; Joins integers with spaces.
+  (def- join-ints ((xs (list int))) -> str
+    (if (null (cdr xs)) (str (car xs)) (cat (str (car xs)) " " (join-ints (cdr xs)))))
+
+  ;; Reply of a verify step: microseconds, the record and the argmax ids.
+  (def turbo-spec-reply ((micros int) (rec (list int)) (out (list int))) -> str
+    (join-ints (cons micros (append rec out))))
+
+  ;; Reply of a prefill step: microseconds, p and the token after row last, which counts from 1.
+  (def turbo-fill-reply ((micros int) (p int) (out (list int)) (last i64)) -> str
+    (join-ints (list micros p (nth (fx- last 1) out))))
+
+  ;; True when a share twin can borrow the parked engine. Each engine is (group rank world capacity kv fixture
+  ;; checkpoint shape), and the lender must itself be neither a twin nor speculative.
+  (def turbo-borrow-ok ((lender (list any)) (lender-shared bool) (lender-spec i64) (twin (list any))) -> bool
+    (and (not (null lender)) (not lender-shared) (fx= lender-spec 0) (equal lender twin)))
+
+  ;; ---- Pipeline stages ----
+
+  ;; Layers per stage and the first layer of this rank, or an error. A stage needs speculative width, bf16 KV, no graph
+  ;; mode, no other option and no split or GEMM override.
+  (def pp-setup ((o TurboOpts) (graphs i64) (layers int) (world i64) (rank i64) (overrides bool)) -> (pair sym any)
+    (if (or (fx<= (turboopts-spec o) 0) (turboopts-shared o) (not (fx= graphs 0)) (not (fx= (turboopts-micro o) 0))
+            (turboopts-local-am o) (not (fx= (turboopts-kv o) 0)) (fx< world 1) (fx> world 8) (fx< rank 0)
+            (fx>= rank world)
+            (< layers 1) overrides (not (= (mod layers world) 0)))
+      (bad (cat "Llama-3 pp needs spec=R, graph mode 0, bf16 KV, layers % W == 0, no share / mb / am and no "
+                "L3_SPLITS / GEMM overrides"))
+      (cons 'ok (cons (/ layers world) (* rank (/ layers world))))))
+
+  ;; Split that the tensor-parallel twin plans for a shard of n by k at one row, or 0 for a shape that it refuses. An
+  ;; unsplit shard still gets 2 or 8.
+  (def pp-split ((n i64) (k i64) (sms-in i64)) -> i64
+    (if (or (fx< n 8) (not (fx= (fxmod n 8) 0)) (fx< k 0) (not (fx= (fxmod k 128) 0)))
+      0
+      (let ((sp (gemv-splits n (fx/ (fx+ n 127) 128) (fx/ k 128) (fxmax 0 sms-in))))
+        (fxmax 1 (fxmin (fx/ k 128) (if (fx= sp 1) (if (fx>= n 16384) 8 2) sp))))))
+
+  ;; Splits of one stage as (q kv qkv ffn gate-up o down head), and its buffers: workspace floats, counters, and the
+  ;; bytes of the partials, the shard input, the records and the hand-off staging.
+  (struct PpPlan
+    (splits (list i64)) (ws int) (sem int) (part-bytes int) (shard-bytes int) (rec-bytes int) (staging-bytes int))
+
+  ;; Largest workspace over (split . rows-of-output) pairs. Only split matrices need one.
+  (def- max-workspace ((ms (list (pair i64 int))) (rows int)) -> int
+    (cond
+      ((null ms) 0)
+      ((> (car (car ms)) 1) (imax (* (* (car (car ms)) rows) (cdr (car ms))) (max-workspace (cdr ms) rows)))
+      (t (max-workspace (cdr ms) rows))))
+
+  ;; Largest number of split counters over the same pairs.
+  (def- max-counters ((ms (list (pair i64 int)))) -> int
+    (cond
+      ((null ms) 0)
+      ((> (car (car ms)) 1) (imax (ceil-div (cdr (car ms)) 128) (max-counters (cdr ms))))
+      (t (max-counters (cdr ms)))))
+
+  ;; True when each value of xs is in 1..cap for the cap at its position.
+  (def- bounded ((xs (list int)) (caps (list int))) -> bool
+    (or (null xs) (and (>= (car xs) 1) (<= (car xs) (car caps)) (bounded (cdr xs) (cdr caps)))))
+
+  ;; Plans a stage from (w per batch capacity spec blocks dim kv dh ffn vocab head-n). l3, fuse-qkv and fuse-gu tell how
+  ;; the stage computes, and no-fuse whether fusion is off. Fusion must match the twin, or the bits would differ.
+  (def pp-plan ((r (list i64)) (sms i64) (l3 bool) (fuse-qkv bool) (fuse-gu bool) (no-fuse bool)) -> (pair sym any)
+    (if (not (bounded r '(8 1024 65536 67108864 65536 4194304 1048576 4096 4096 4194304 16777216 16777216)))
+      (bad "Llama-3 pp plan bounds/overflow")
+      (let* ((w (nth 0 r)) (rows (nth 2 r)) (dim (nth 6 r)) (kv (fx* (nth 7 r) (nth 8 r))) (ffn (nth 9 r))
+             (kw (fx/ kv w))
+             (qw (fx/ dim w)) (fw (fx/ ffn w)) (qkv (and (fx= (fxmod qw 16) 0) (fx= (fxmod kw 16) 0) (not no-fuse)))
+             (gu (and (fx= (fxmod fw 16) 0) (not no-fuse))))
+        (if (or (not l3) (not (eq qkv fuse-qkv)) (not (eq gu fuse-gu)))
+          (err "ERR_UNSUPPORTED" "Llama-3 pp needs the L3 kernels and the TP engine's fusions")
+          (let* ((q (pp-split qw dim sms)) (v (pp-split kw dim sms)) (f (pp-split (fx+ qw (fx* 2 kw)) dim sms))
+                 (g (pp-split fw dim sms)) (u (pp-split (fx* 2 fw) dim sms)) (o (pp-split dim qw sms))
+                 (n (pp-split dim fw sms)) (h (pp-split (fx/ (nth 10 r) w) dim sms))
+                 (ms (append (list (cons h (nth 11 r)) (cons o dim) (cons n dim))
+                             (if qkv (list (cons f (fx+ dim (fx* 2 kv)))) (list (cons q dim) (cons v kv)))
+                             (if gu (list (cons u (fx* 2 ffn))) (list (cons g ffn))))))
+            (cons 'ok
+                  (make-ppplan (list q v f g u o n h) (max-workspace ms rows) (max-counters ms) (* (* (* w rows) dim) 2)
+                               (* (* rows (/ (imax dim ffn) w)) 2) (* (/ (nth 3 r) (nth 4 r)) (* 4 (+ (nth 4 r) 1)))
+                               (* (* (* (- w 1) (nth 1 r)) (* 2 (nth 5 r))) (* 32 kw)))))))))
+
+  ;; True when the parked decode engine can take the KV of n tokens. Both sides are (group world rank layers dim
+  ;; kv-heads head-dim fixture checkpoint). The pipeline side has its stage count as world, its stage as rank, and the
+  ;; layers of all its stages. plain says that the lender is not a pipeline, a speculative engine or a share twin, kv
+  ;; is its KV dtype, which must be bf16, and capacity is its number of tokens.
+  (def pp-lender-ok ((lender (list any)) (plain bool) (kv i64) (capacity int) (pipeline (list any)) (n int)) -> bool
+    (and (not (null lender)) plain (fx= kv 0) (>= n 1) (>= capacity n) (equal lender pipeline)))
+
+  ;; Chunks of a prompt of n tokens as (chunks last-chunk row byte-offset), where the last two locate the token after
+  ;; it, or nil when the token slot or the capacity does not allow it.
+  (def pp-fill ((n int) (r int) (capacity int) (cuda bool) (dtype i64) (numel int)) -> (? (list int))
+    (if (or (< n 1) (< r 1) (> r 65536) (< capacity 1) (> capacity 2147483647) (not cuda) (not (fx= dtype 2))
+            (< numel n)
+            (> (* (ceil-div n r) r) capacity))
+      nil
+      (list (ceil-div n r) (- (ceil-div n r) 1) (mod (- n 1) r) (* 4 (mod (- n 1) r)))))
+
+  ;; One record: the first position, then r tokens, with 0 after the end of the prompt.
+  (def- record ((ids (list int)) (j i64) (r i64) (acc (list int))) -> (list int)
+    (if (fx>= j r) (reverse acc) (record (if (null ids) nil (cdr ids)) (fx+ j 1) r
+                                         (cons (if (null ids) 0 (car ids)) acc))))
+
+  ;; The list after its first n tokens.
+  (def- after ((ids (list int)) (n i64)) -> (list int)
+    (if (or (fx<= n 0) (null ids)) ids (after (cdr ids) (fx- n 1))))
+
+  ;; Records from position p on.
+  (def- records-go ((ids (list int)) (p i64) (n i64) (r i64) (acc (list any))) -> (list any)
+    (if (fx>= p n) (reverse acc) (records-go (after ids r) (fx+ p r) n r (cons (record ids 0 r (list p)) acc))))
+
+  ;; True when every token is in the vocabulary.
+  (def- ids-ok ((ids (list int)) (vocab int)) -> bool
+    (or (null ids) (and (>= (car ids) 0) (< (car ids) vocab) (ids-ok (cdr ids) vocab))))
+
+  ;; Chunk records of a prompt. Only stage 0 has the n token ids, and the other stages carry zeros.
+  (def pp-records ((ids (list int)) (stage i64) (n i64) (r i64) (vocab i64)) -> (pair sym any)
+    (cond
+      ((or (fx< n 1) (fx< r 1) (fx> r 65536) (fx< vocab 1) (and (fx= stage 0) (not (= (length ids) n))))
+       (bad "Llama-3 pp prompt record bounds invalid"))
+      ((and (fx= stage 0) (not (ids-ok ids vocab))) (bad "Llama-3 pp prompt token outside the vocabulary"))
+      (t (cons 'ok (records-go (if (fx= stage 0) ids nil) 0 n r nil)))))
+
+  ;; KV hand-off of n tokens as (blocks heads-per-rank slice pitch region message message-elements) in bytes, or nil.
+  (def pp-handoff ((n int) (kv int) (dh int) (w int) (per int)) -> (? (list int))
+    (if (or (< n 1) (not (bounded (list kv dh w per) '(65536 65536 8 1024))) (not (= (mod kv w) 0)))
+      nil
+      (let* ((blocks (ceil-div n 16)) (slice (* (/ kv w) (* 32 dh))) (msg (* (* blocks slice) (* 2 per))))
+        (list blocks (/ kv w) slice (* slice w) (* blocks slice) msg (/ msg 2)))))
+
+  ;; Row-parallel copy and sum as (k-full k source-pitch shard-pitch width partial-bytes units grid), or nil. The sum
+  ;; works on units of 8 elements.
+  (def pp-rowpar ((batch int) (dim int) (ffn int) (w int) (attention bool)) -> (? (list int))
+    (let* ((full (if attention dim ffn)) (n (* batch dim)))
+      (if (or (< batch 1) (< dim 8) (> dim 1073741824) (< ffn 1) (> ffn 1073741824) (< w 1) (> w 8) (< full w)
+              (not (= (mod full w) 0)) (not (= (mod n 8) 0)) (> (/ n 8) 4294967295))
+        nil
+        (let ((k (/ full w)))
+          (list full k (* 2 full) (* 2 k) (* 2 k) (* 2 n) (/ n 8) (imin 1024 (ceil-div (/ n 8) 256))))))))

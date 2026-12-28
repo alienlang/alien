@@ -1,0 +1,587 @@
+;;; ext/ml/rt_aln/cuda/cuda_frontier_llms_loaders.aln -- Verbs that load or requantize checkpoint weights on the GPU.
+;;;
+;;; DS_LOAD_WINDOW, DS_LOAD_MOE_W4, DS_FP8_TO_W4T, KIMI_LOAD_WINDOW, KIMI_LOAD_MOE_FP8_W4, L4_LOAD_W4 and
+;;; Q3VL_LOAD_MOE_FUSED_W4 live here. All are synchronous, and a capture refuses them. Each one validates its request
+;;; and destination before it allocates, streams the file ranges through temporaries, and joins the stream before those
+;;; go back to the pool, on success and on failure. A fatal CUDA error poisons the session, and so does a join that
+;;; fails or times out. The temporaries stay allocated then. The driver bounds every file range against its mapping.
+;;;
+;;; Tensor tokens follow the safetensors verbs: a plain or percent-encoded name, or #index. A window @r0:nr:c0:nc may
+;;; follow. A malformed window counts as a part of the name.
+
+(module cuda_frontier_llms_loaders
+  (import cuda_frontier_llms_core
+          :only (FlDrv FlSession StTensor alloc-temps bad ceil-div clear-p cu drop-n dtype-size ensure-module err
+                 err-now errp fits fits-all flsession-capturing flsession-stream free-temps imax imin ints join-result
+                 launch launch-in let-ok ok op parse-u64 poisoned-now ptr-of seq-ok slot-one slots slots-bad-p
+                 sttensor-dtype sttensor-name sttensor-off sttensor-p sttensor-shape sttensor-shard sync-ok
+                 tensorslot-dtype tensorslot-numel w4t-words))
+  (export load-ds-window load-ds-moe-w4 load-l4-w4 load-fp8-to-w4t load-kimi-window load-kimi-moe load-q3vl-moe
+          window-token)
+
+  ;; ---- Names, windows and dtypes ----
+
+  ;; Element bytes and wire dtype of a safetensors dtype name. The wire dtype is -1 when there is none.
+  (def- st-dtype ((name str)) -> (pair i64 i64)
+    (let ((r (assoc name '(("BF16" 2 . 8) ("F16" 2 . 7) ("F32" 4 . 0) ("F8_E4M3" 1 . 9) ("I32" 4 . 2) ("U32" 4 . 3)
+                           ("I64" 8 . 4) ("U64" 8 . 5) ("F64" 8 . 1) ("BOOL" 1 . 6) ("U8" 1 . 9) ("I8" 1 . -1)
+                           ("F8_E5M2" 1 . -1) ("I16" 2 . -1) ("U16" 2 . -1)))))
+      (if (null r) (cons 0 -1) (cdr r))))
+
+  ;; Element bytes of a tensor.
+  (def- elem-size ((x StTensor)) -> i64 (car (st-dtype (sttensor-dtype x))))
+
+  ;; Wire dtype of a tensor.
+  (def- wire-dtype ((x StTensor)) -> i64 (cdr (st-dtype (sttensor-dtype x))))
+
+  ;; Code that st_convert and st_quant_w4 use for a dtype: f32 0, bf16 1, f16 2, else -1.
+  (def- float-code ((dt i64)) -> i64
+    (case dt (0 0) (8 1) (7 2) (t -1)))
+
+  ;; Value of a hex digit, or -1.
+  (def- hex-value ((b i64)) -> i64
+    (cond
+      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+      (t -1)))
+
+  ;; Decodes percent escapes from i on. A bad escape and an encoded NUL give nil.
+  (def- pct-go ((s str) (i i64) (sb !strbuf)) -> (? str)
+    (cond
+      ((fx>= i (len s)) (strbuf-to-str sb))
+      ((not (fx= (byte s i) 37)) (pct-go s (fx+ i 1) (strbuf-push-byte! sb (byte s i))))
+      ((fx>= (fx+ i 2) (len s)) nil)
+      (t
+       (let ((h (hex-value (byte s (fx+ i 1)))) (l (hex-value (byte s (fx+ i 2)))))
+         (if (or (fx< h 0) (fx< l 0) (fx= (fx+ h l) 0))
+           nil
+           (pct-go s (fx+ i 3) (strbuf-push-byte! sb (fx+ (fx* h 16) l))))))))
+
+  ;; Lookup key of a tensor token: an index for #N, else the decoded name. nil when it cannot name a tensor.
+  (def- tensor-key ((tok str)) -> any
+    (cond
+      ((or (fx= (len tok) 0) (fx> (len tok) 12288)) nil)
+      ((fx= (byte tok 0) 35) (parse-u64 (sub tok 1 (len tok))))
+      ((fx>= (string-find tok "%" 0) 0)
+       (let ((d (pct-go tok 0 (strbuf-new (len tok))))) (if (or (null d) (fx> (len d) 4096)) nil d)))
+      ((fx> (len tok) 4096) nil)
+      (t tok)))
+
+  ;; Position of the last @, or -1.
+  (def- last-at ((s str) (i i64)) -> i64
+    (cond ((fx< i 0) -1) ((fx= (byte s i) 64) i) (t (last-at s (fx- i 1)))))
+
+  ;; Parses count integers of 1 to 19 digits that colons separate and that fill s from i on.
+  (def- window-fields ((s str) (i i64) (count i64)) -> (? (list int))
+    (let* ((c (string-find s ":" i)) (e (if (fx= count 1) (len s) c)) (n (fx- e i))
+           (v (if (or (fx< n 1) (fx> n 19)) nil (parse-u64 (sub s i e))))
+           (r (if (or (null v) (fx= count 1)) nil (window-fields s (fx+ e 1) (fx- count 1)))))
+      (if (or (null v) (and (fx> count 1) (null r))) nil (cons v r))))
+
+  ;; Splits a token into its name part and its window (r0 nr c0 nc), or nil for the whole tensor.
+  (def window-token ((tok str)) -> (pair str any)
+    (let* ((p (last-at tok (fx- (len tok) 1))) (w (if (fx> p 0) (window-fields tok (fx+ p 1) 4) nil)))
+      (if (null w) (cons tok nil) (cons (sub tok 0 p) w))))
+
+  ;; Clips a window to a matrix, or gives nil when it is empty or sticks out. The window of a whole matrix can be empty.
+  (def- clip-window ((x StTensor) (w any)) -> (? (list int))
+    (let ((sh (sttensor-shape x)))
+      (cond
+        ((not (= (length sh) 2)) nil)
+        ((null w) (list 0 (nth 0 sh) 0 (nth 1 sh)))
+        ((or (= (nth 1 w) 0) (= (nth 3 w) 0) (> (+ (nth 0 w) (nth 1 w)) (nth 0 sh))
+             (> (+ (nth 2 w) (nth 3 w)) (nth 1 sh)))
+         nil)
+        (t w))))
+
+  ;; Tensor of a key, or nil.
+  (def- (find-tensor !e) ((drv (FlDrv !e)) (fid str) (key any)) -> any !e
+    (if (null key) nil (let ((x (op drv 'st-find (list fid key)))) (if (sttensor-p x) x nil))))
+
+  ;; ---- Shared steps ----
+
+  ;; Opens the checkpoint of a loader and loads the two modules that all of them need.
+  (def- (open-file !e) ((drv (FlDrv !e)) (s FlSession) (fid str) (verb str)) -> (pair sym any) !e
+    (cond
+      ((flsession-capturing s) (err "ERR_CAPTURE" (cat verb " is not allowed during CUDA Graph capture")))
+      ((not (op drv 'st-open? (list fid))) (err "ERR_STALE_HANDLE" (cat verb ": invalid safetensors handle")))
+      (t (seq-ok (ensure-module drv s "safetensors") (ensure-module drv s "w4t")))))
+
+  ;; Ends a loader that holds temporaries. A failure still waits for the queued work. When that join fails or times out,
+  ;; or the session is poisoned already, the GPU may still use the temporaries: they are not freed, and no CUDA call
+  ;; follows. The reply stays the first error, as in C.
+  (def- (settle !e) ((drv (FlDrv !e)) (ms (list any)) (r (pair sym any))) -> (pair sym any) !e
+    (cond
+      ((and (not (poisoned-now drv)) (or (not (errp r)) (joined drv)) (free-temps drv ms)) r)
+      ((errp r) r)
+      (t (err "ERR_SESSION_POISONED" "the session was poisoned while temporaries went back to the pool"))))
+
+  ;; Waits for the stream after a failure. A join that fails or times out poisons the session.
+  (def- (joined !e) ((drv (FlDrv !e))) -> bool !e (not (errp (sync-ok drv ""))))
+
+  ;; Launches a kernel over threads work items in blocks of 256. No work is no launch.
+  (def- (launch-threads !e) ((drv (FlDrv !e)) (s FlSession) (key str) (name str) (threads int) (args (list any)))
+    -> (pair sym any) !e
+    (if (= threads 0) (ok "") (launch drv s key name (imin (ceil-div threads 256) 2147483647) 1 256 args)))
+
+  ;; Converts n floats between dtype codes. An f32 source is a copy.
+  (def- (convert !e) ((drv (FlDrv !e)) (s FlSession) (src int) (dst int) (n int) (sc i64) (dc i64) (threads int))
+    -> (pair sym any) !e
+    (launch-threads drv s "safetensors" "st_convert" threads
+                    (list (list 'ptr src) (list 'ptr dst) (list 'u64 n) (list 'i32 sc) (list 'i32 dc))))
+
+  ;; Packs n by k INT4 codes into the W4T layout.
+  (def- (pack !e) ((drv (FlDrv !e)) (s FlSession) (codes int) (dst int) (n int) (k int)) -> (pair sym any) !e
+    (launch-threads drv s "w4t" "w4t_pack" (w4t-words n k)
+                    (list (list 'ptr codes) (list 'ptr dst) (list 'u32 n) (list 'u32 k) (list 'u32 k))))
+
+  ;; Copies rows r0.. and columns c0.. of a matrix into dense rows at dst.
+  (def- (upload-window !e) ((drv (FlDrv !e)) (fid str) (x StTensor) (w (list int)) (dst int)) -> (pair sym any) !e
+    (let* ((es (elem-size x)) (cols (nth 1 (sttensor-shape x))) (off (+ (sttensor-off x) (* (* (nth 0 w) cols) es))))
+      (if (= (nth 3 w) cols)
+        (op drv 'st-upload (list fid (sttensor-shard x) off (* (* (nth 1 w) cols) es) dst))
+        (op drv 'st-upload-strided
+            (list fid (sttensor-shard x) off (nth 1 w) (* cols es) (* (nth 2 w) es) (* (nth 3 w) es) dst)))))
+
+  ;; Clears the flag that a kernel raises for a weight that is not finite.
+  (def- (clear-flag !e) ((drv (FlDrv !e)) (s FlSession) (flag int) (code str) (msg str)) -> (pair sym any) !e
+    (if (and (op drv 'has-op? '(cu-memset-d32-async))
+             (= (cu drv 'cu-memset-d32-async (list flag 0 1 (flsession-stream s))) 0))
+      (ok "")
+      (err-now drv code msg)))
+
+  ;; Waits for the stream and refuses weights that raised the flag. A copy or a join that fails or times out leaves the
+  ;; flag unknown, which poisons the session.
+  (def- (check-flag !e) ((drv (FlDrv !e)) (s FlSession) (flag int) (verb str)) -> (pair sym any) !e
+    (let* ((r (op drv 'read-u32 (list flag (flsession-stream s))))
+           (msg (cat verb ": stream sync / flag readback failed")))
+      (cond
+        ((not (= (nth 0 r) 0)) (progn (op drv 'poison! nil) (err "ERR_SESSION_POISONED" msg)))
+        ((not (= (nth 1 r) 0)) (join-result drv (nth 1 r) msg))
+        ((not (= (nth 2 r) 0)) (bad (cat verb ": non-finite weight or scale")))
+        (t (ok "")))))
+
+  ;; Counts the loaded tensors and replies.
+  (def- (loaded !e) ((drv (FlDrv !e)) (n int)) -> (pair sym any) !e
+    (progn (op drv 'st-loaded! (list n)) (ok "")))
+
+  ;; ---- Windows ----
+
+  ;; DS_LOAD_WINDOW fid name[@r0:nr:c0:nc] dst elem_off. Another float dtype is converted on the device.
+  (def (load-ds-window !e) ((drv (FlDrv !e)) (s FlSession) (a (list str))) -> (pair sym any) !e
+    (let-ok ((_m (open-file drv s (nth 0 a) "DS_LOAD_WINDOW")))
+      (let* ((wt (window-token (nth 1 a))) (x (find-tensor drv (nth 0 a) (tensor-key (car wt))))
+             (dst (slot-one drv (nth 2 a) nil)) (off (parse-u64 (nth 3 a)))
+             (w (if (null x) nil (clip-window x (cdr wt)))))
+        (cond
+          ((null x) (err "ERR_NOT_FOUND" "DS_LOAD_WINDOW: unknown tensor, bad window or slot"))
+          ((or (eq dst 'bad) (null off)) (bad "DS_LOAD_WINDOW: unknown tensor, bad window or slot"))
+          ((or (null w) (fx< (float-code (wire-dtype x)) 0) (fx< (float-code (tensorslot-dtype dst)) 0)
+               (> (+ off (* (nth 1 w) (nth 3 w))) (tensorslot-numel dst)))
+           (bad "DS_LOAD_WINDOW: 2-D float tensor window must fit the float slot"))
+          (t (ds-window drv s (nth 0 a) x w (tensorslot-dtype dst)
+                        (+ (ptr-of dst) (* off (dtype-size (tensorslot-dtype dst))))))))))
+
+  ;; Loads a checked window to dst, through a temporary when the dtypes differ.
+  (def- (ds-window !e) ((drv (FlDrv !e)) (s FlSession) (fid str) (x StTensor) (w (list int)) (dt i64) (dst int))
+    -> (pair sym any) !e
+    (let ((n (* (nth 1 w) (nth 3 w))))
+      (cond
+        ((= n 0) (ok ""))
+        ((fx= (wire-dtype x) dt) (seq-ok (upload-window drv fid x w dst) (ok "")))
+        (t
+         (let-ok ((ms (alloc-temps drv (list (* n (elem-size x)))
+                                   "DS_LOAD_WINDOW: temporary device buffer allocation failed")))
+           (settle drv ms
+                   (seq-ok (upload-window drv fid x w (car (nth 0 ms)))
+                           (convert drv s (car (nth 0 ms)) dst n (float-code (wire-dtype x)) (float-code dt)
+                                    (imin n 67108864))
+                           (sync-ok drv "DS_LOAD_WINDOW: stream sync failed"))))))))
+
+  ;; ---- Compressed-tensors experts ----
+
+  ;; Slice of one MLP: rows i0 to i0 + i of ifull, model width d, and the two scratch buffers.
+  (struct Mlp (i int) (i0 int) (ifull int) (d int) (cbuf int) (raw int))
+
+  ;; Sizes of one MLP: gate-up words, down words, gate-up scales and down scales.
+  (def- mlp-sizes ((i int) (d int)) -> (list int)
+    (list (w4t-words (* 2 i) d) (w4t-words d i) (* (* 2 i) (/ d 128)) (* d (/ i 128))))
+
+  ;; True when i, i0, ifull and d are multiples of 128 up to 65536 and the slice is inside ifull.
+  (def- slice-ok ((i int) (i0 int) (ifull int) (d int)) -> bool
+    (and (>= i 128) (<= i 65536) (>= i0 0) (<= i0 65536) (>= ifull 128) (<= ifull 65536) (>= d 128) (<= d 65536)
+         (= (mod i 128) 0) (= (mod i0 128) 0) (= (mod ifull 128) 0) (= (mod d 128) 0) (<= (+ i0 i) ifull)))
+
+  ;; True when the four destinations hold n MLPs and share no bytes.
+  (def- dests-ok ((ss (list any)) (n int) (z (list int)) (align i64)) -> bool
+    (and (fits-all ss align (list (list 0 3 (* n (nth 0 z))) (list 1 0 (* n (nth 2 z))) (list 2 3 (* n (nth 1 z)))
+                                  (list 3 0 (* n (nth 3 z)))))
+         (clear-p ss '(0 1 2 3) nil)))
+
+  ;; Little-endian signed 64-bit integer at a byte offset.
+  (def- le-i64 ((b str) (i i64)) -> int
+    (let ((v (+ (bytes-u32-at b i) (* 4294967296 (bytes-u32-at b (fx+ i 4))))))
+      (if (>= v 9223372036854775808) (- v 18446744073709551616) v)))
+
+  ;; Finds the packed weight and the scales of a compressed matrix of rows by cols, and checks its shape record.
+  (def- (ct-tensors !e) ((drv (FlDrv !e)) (fid str) (base str) (rows int) (cols int)) -> (pair sym any) !e
+    (let* ((p (find-tensor drv fid (cat base ".weight_packed"))) (c (find-tensor drv fid (cat base ".weight_scale")))
+           (h (find-tensor drv fid (cat base ".weight_shape"))) (msg (cat "compressed-tensors weight " base)))
+      (cond
+        ((or (null p) (null c) (null h)) (err "ERR_NOT_FOUND" (cat msg " not found")))
+        ((or (null (member (wire-dtype p) '(2 3))) (not (equal (sttensor-shape p) (list rows (/ cols 8))))
+             (fx< (float-code (wire-dtype c)) 0) (not (equal (sttensor-shape c) (list rows (/ cols 128))))
+             (not (fx= (wire-dtype h) 4)) (not (equal (sttensor-shape h) '(2))))
+         (bad (cat msg ": bad dtype or shape")))
+        (t
+         (let-ok ((b (op drv 'st-read (list fid (sttensor-shard h) (sttensor-off h) 16))))
+           (if (and (fx= (len b) 16) (= (le-i64 b 0) rows) (= (le-i64 b 8) cols))
+             (ok (list p c))
+             (bad (cat msg ": bad dtype or shape"))))))))
+
+  ;; Loads rows of a gate or up projection: codes to half k of the code buffer, and scales as f32 behind sgu.
+  (def- (ct-rows !e) ((drv (FlDrv !e)) (s FlSession) (fid str) (g Mlp) (base str) (k i64) (sgu int)) -> (pair sym any)
+    !e
+    (let-ok ((x (ct-tensors drv fid base (mlp-ifull g) (mlp-d g))))
+      (let* ((c (nth 1 x)) (n (* (mlp-i g) (/ (mlp-d g) 128))) (row (/ (mlp-d g) 2)))
+        (seq-ok (upload-window drv fid (nth 0 x) (list (mlp-i0 g) (mlp-i g) 0 (/ (mlp-d g) 8))
+                               (+ (mlp-cbuf g) (* (* k (mlp-i g)) row)))
+                (upload-window drv fid c (list (mlp-i0 g) (mlp-i g) 0 (/ (mlp-d g) 128)) (mlp-raw g))
+                (convert drv s (mlp-raw g) (+ sgu (* (* k n) 4)) n (float-code (wire-dtype c)) 0 n)))))
+
+  ;; Loads one compressed MLP: gate and up rows as one matrix with gate first, then the down columns. dst holds the
+  ;; pointers of the gate-up codes and scales and of the down codes and scales.
+  (def- (ct-mlp !e) ((drv (FlDrv !e)) (s FlSession) (fid str) (g Mlp) (base str) (dst (list int))) -> (pair sym any) !e
+    (seq-ok
+      (ct-rows drv s fid g (cat base ".gate_proj") 0 (nth 1 dst))
+      (ct-rows drv s fid g (cat base ".up_proj") 1 (nth 1 dst))
+      (pack drv s (mlp-cbuf g) (nth 0 dst) (* 2 (mlp-i g)) (mlp-d g))
+      (let-ok ((x (ct-tensors drv fid (cat base ".down_proj") (mlp-d g) (mlp-ifull g))))
+        (let* ((c (nth 1 x)) (n (* (mlp-d g) (/ (mlp-i g) 128))))
+          (seq-ok (upload-window drv fid (nth 0 x) (list 0 (mlp-d g) (/ (mlp-i0 g) 8) (/ (mlp-i g) 8)) (mlp-cbuf g))
+                  (upload-window drv fid c (list 0 (mlp-d g) (/ (mlp-i0 g) 128) (/ (mlp-i g) 128)) (mlp-raw g))
+                  (convert drv s (mlp-raw g) (nth 3 dst) n (float-code (wire-dtype c)) 0 n)
+                  (pack drv s (mlp-cbuf g) (nth 2 dst) (mlp-d g) (mlp-i g)))))))
+
+  ;; Destination pointers of local expert e.
+  (def- expert-dst ((ss (list any)) (z (list int)) (e int)) -> (list int)
+    (list (+ (ptr-of (nth 0 ss)) (* (* e (nth 0 z)) 4)) (+ (ptr-of (nth 1 ss)) (* (* e (nth 2 z)) 4))
+          (+ (ptr-of (nth 2 ss)) (* (* e (nth 1 z)) 4)) (+ (ptr-of (nth 3 ss)) (* (* e (nth 3 z)) 4))))
+
+  ;; Loads the MLPs prefix.e0 to prefix.(e0 + n - 1), or the one named prefix when numbered is false.
+  (def- (ct-mlps !e) ((drv (FlDrv !e)) (s FlSession) (fid str) (g Mlp) (prefix str) (numbered bool) (e0 int) (e int)
+                      (n int) (ss (list any)) (z (list int))) -> (pair sym any) !e
+    (if (>= e n)
+      (ok "")
+      (seq-ok (ct-mlp drv s fid g (if numbered (cat prefix "." (str (+ e0 e))) prefix) (expert-dst ss z e))
+              (ct-mlps drv s fid g prefix numbered e0 (+ e 1) n ss z))))
+
+  ;; Loads checked compressed MLPs through two temporaries.
+  (def- (load-ct !e) ((drv (FlDrv !e)) (s FlSession) (verb str) (fid str) (prefix str) (numbered bool) (e0 int) (n int)
+                      (dims (list int)) (ss (list any))) -> (pair sym any) !e
+    (let* ((i (nth 0 dims)) (d (nth 3 dims)) (z (mlp-sizes i d)))
+      (let-ok ((ms (alloc-temps drv (list (* 4 (imax (nth 0 z) (nth 1 z))) (* 4 (imax (nth 2 z) (nth 3 z))))
+                                (cat verb ": temporary device buffer allocation failed"))))
+        (let ((g (make-mlp i (nth 1 dims) (nth 2 dims) d (car (nth 0 ms)) (car (nth 1 ms)))))
+          (seq-ok (settle drv ms
+                          (seq-ok (ct-mlps drv s fid g prefix numbered e0 0 n ss z)
+                                  (sync-ok drv (cat verb ": stream sync failed"))))
+                  (loaded drv (* n 9)))))))
+
+  ;; DS_LOAD_MOE_W4 fid layer E e0 I i0 I_full D gu_p gu_s dn_p dn_s.
+  (def (load-ds-moe-w4 !e) ((drv (FlDrv !e)) (s FlSession) (a (list str))) -> (pair sym any) !e
+    (let-ok ((_m (open-file drv s (nth 0 a) "DS_LOAD_MOE_W4")))
+      (let ((d (ints a 1 7)) (ss (slots drv (drop-n 8 a) 4 nil)))
+        (cond
+          ((or (null d) (slots-bad-p ss))
+           (bad "DS_LOAD_MOE_W4 expects fid layer E e0 I i0 I_full D gu_p gu_s dn_p dn_s"))
+          ((or (< (nth 0 d) 0) (> (nth 0 d) 4096) (< (nth 1 d) 1) (> (nth 1 d) 256) (< (nth 2 d) 0) (> (nth 2 d) 4096)
+               (not (slice-ok (nth 3 d) (nth 4 d) (nth 5 d) (nth 6 d)))
+               (not (dests-ok ss (nth 1 d) (mlp-sizes (nth 3 d) (nth 6 d)) 16)))
+           (bad "DS_LOAD_MOE_W4: destination buffer shape / dim / aliasing mismatch"))
+          (t (load-ct drv s "DS_LOAD_MOE_W4" (nth 0 a) (cat "model.layers." (str (nth 0 d)) ".mlp.experts") t (nth 2 d)
+                      (nth 1 d) (drop-n 3 d) ss))))))
+
+  ;; True when every byte of a prefix is a letter, a digit, _ . or -.
+  (def- prefix-ok ((p str) (i i64)) -> bool
+    (or (fx>= i (len p))
+        (let ((b (byte p i)))
+          (and (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 48) (fx<= b 57)) (fx= b 95)
+                   (fx= b 46) (fx= b 45))
+               (prefix-ok p (fx+ i 1))))))
+
+  ;; L4_LOAD_W4 fid prefix E e0 I i0 I_full D gu_p gu_s dn_p dn_s. E of 0 loads the one MLP at the prefix.
+  (def (load-l4-w4 !e) ((drv (FlDrv !e)) (s FlSession) (a (list str))) -> (pair sym any) !e
+    (let-ok ((_m (open-file drv s (nth 0 a) "L4_LOAD_W4")))
+      (let* ((p (nth 1 a)) (d (ints a 2 6)) (ss (slots drv (drop-n 8 a) 4 nil)) (n (if (null d) 0 (imax 1 (nth 0 d)))))
+        (cond
+          ((or (fx< (len p) 1) (fx> (len p) 120) (not (prefix-ok p 0)) (null d) (slots-bad-p ss))
+           (bad "L4_LOAD_W4 expects fid prefix E e0 I i0 I_full D gu_p gu_s dn_p dn_s"))
+          ((or (< (nth 0 d) 0) (> (nth 0 d) 256) (< (nth 1 d) 0) (> (nth 1 d) 4096)
+               (not (slice-ok (nth 2 d) (nth 3 d) (nth 4 d) (nth 5 d))) (> (nth 5 d) 16384)
+               (not (dests-ok ss n (mlp-sizes (nth 2 d) (nth 5 d)) 16)))
+           (bad "L4_LOAD_W4: invalid dims, slot dtype/size/alignment, or output aliasing"))
+          (t (load-ct drv s "L4_LOAD_W4" (nth 0 a) p (> (nth 0 d) 0) (nth 1 d) n (drop-n 2 d) ss))))))
+
+  ;; ---- FP8 weights ----
+
+  ;; Finds the block scales of an FP8 matrix NAME.weight: f32, one for each 128 by 128 block.
+  (def- (fp8-scales !e) ((drv (FlDrv !e)) (fid str) (x StTensor)) -> (pair sym any) !e
+    (let* ((name (sttensor-name x)) (n (len name)) (sh (sttensor-shape x)))
+      (if (or (not (= (length sh) 2)) (fx< n 7) (not (equal (sub name (fx- n 7) n) ".weight")))
+        (bad "FP8 weight must be a 2-D tensor named NAME.weight")
+        (let ((c (find-tensor drv fid (cat name "_scale_inv"))))
+          (cond
+            ((null c) (err "ERR_NOT_FOUND" (cat "FP8 weight " name " has no weight_scale_inv")))
+            ((or (not (fx= (wire-dtype c) 0))
+                 (not (equal (sttensor-shape c) (list (ceil-div (nth 0 sh) 128) (ceil-div (nth 1 sh) 128)))))
+             (bad "weight_scale_inv shape/dtype mismatch"))
+            (t (ok c)))))))
+
+  ;; Scale blocks that cover a window: (first-row rows first-column columns).
+  (def- scale-window ((w (list int))) -> (list int)
+    (let ((r (/ (nth 0 w) 128)) (c (/ (nth 2 w) 128)))
+      (list r (+ (- (/ (- (+ (nth 0 w) (nth 1 w)) 1) 128) r) 1) c
+            (+ (- (/ (- (+ (nth 2 w) (nth 3 w)) 1) 128) c) 1))))
+
+  ;; Copies an FP8 window and its scale blocks into the first two temporaries.
+  (def- (stage !e) ((drv (FlDrv !e)) (fid str) (x StTensor) (c StTensor) (w (list int)) (ms (list any)))
+    -> (pair sym any) !e
+    (seq-ok (upload-window drv fid x w (car (nth 0 ms))) (upload-window drv fid c (scale-window w) (car (nth 1 ms)))))
+
+  ;; Bytes of scales that a window of nr by nc can touch.
+  (def- scale-bytes ((nr int) (nc int)) -> int
+    (* (* (+ (ceil-div nr 128) 1) (+ (ceil-div nc 128) 1)) 4))
+
+  ;; Quantizes a dense FP8 window to INT4 codes and f32 scales from row roff on, one warp for each group of 128.
+  (def- (fp8-quant !e) ((drv (FlDrv !e)) (s FlSession) (src int) (sc int) (codes int) (scales int) (nr int) (nc int)
+                        (r0 int) (sp int) (roff int) (flag int)) -> (pair sym any) !e
+    (launch drv s "kimi_fp8" "ds_fp8_to_w4" (ceil-div (* nr (/ nc 128)) 8) 1 256
+            (list (list 'ptr src) (list 'ptr sc) (list 'ptr codes) (list 'ptr scales) (list 'u32 nr) (list 'u32 nc)
+                  (list 'u32 r0) (list 'u32 sp) (list 'u32 roff) (list 'ptr flag))))
+
+  ;; DS_FP8_TO_W4T src scale packed scales N K, for a matrix that is already on the device.
+  (def (load-fp8-to-w4t !e) ((drv (FlDrv !e)) (s FlSession) (a (list str))) -> (pair sym any) !e
+    (if (flsession-capturing s)
+      (err "ERR_CAPTURE" "DS_FP8_TO_W4T is not allowed during CUDA Graph capture")
+      (let ((ss (slots drv a 4 nil)) (d (ints a 4 2)))
+        (cond
+          ((or (slots-bad-p ss) (null d)) (bad "DS_FP8_TO_W4T expects src scale packed scales N(%16) K(%128)"))
+          ((not (fp8-w4t-ok ss (nth 0 d) (nth 1 d)))
+           (bad "DS_FP8_TO_W4T invalid dims, slots, alignment, or aliasing"))
+          (t
+           (let-ok ((_a (ensure-module drv s "safetensors")) (_b (ensure-module drv s "w4t"))
+                    (_c (ensure-module drv s "kimi_fp8"))
+                    (ms (alloc-temps drv (list (/ (* (nth 0 d) (nth 1 d)) 2) 4)
+                                     "FP8 temporary device buffer allocation failed")))
+             (let ((codes (car (nth 0 ms))) (flag (car (nth 1 ms))))
+               (settle drv ms
+                       (seq-ok (clear-flag drv s flag "ERR_OOM" "FP8 temporary device buffer allocation failed")
+                               (fp8-quant drv s (ptr-of (nth 0 ss)) (ptr-of (nth 1 ss)) codes (ptr-of (nth 3 ss))
+                                          (nth 0 d)
+                                          (nth 1 d) 0 (ceil-div (nth 1 d) 128) 0 flag)
+                               (pack drv s codes (ptr-of (nth 2 ss)) (nth 0 d) (nth 1 d))
+                               (check-flag drv s flag "DS_FP8_TO_W4T"))))))))))
+
+  ;; Checks the dims and slots of DS_FP8_TO_W4T.
+  (def- fp8-w4t-ok ((ss (list any)) (n int) (k int)) -> bool
+    (and (>= n 16) (<= n 16777216) (= (mod n 16) 0) (>= k 128) (<= k 1048576) (= (mod k 128) 0) (< (* n k) 4294967296)
+         (fits-all ss 17 (list (list 0 9 (* n k)) (list 1 0 (* (ceil-div n 128) (ceil-div k 128)))
+                               (list 2 3 (w4t-words n k))
+                               (list 3 0 (* n (/ k 128)))))
+         (clear-p ss '(2 3) '(0 1))))
+
+  ;; KIMI_LOAD_WINDOW fid name[@r0:nr:c0:nc] dst elem_off. An FP8 weight is dequantized on the device, and any other
+  ;; tensor takes DS_LOAD_WINDOW.
+  (def (load-kimi-window !e) ((drv (FlDrv !e)) (s FlSession) (a (list str))) -> (pair sym any) !e
+    (let-ok ((_m (open-file drv s (nth 0 a) "KIMI_LOAD_WINDOW")))
+      (let* ((wt (window-token (nth 1 a))) (x (find-tensor drv (nth 0 a) (tensor-key (car wt))))
+             (dst (slot-one drv (nth 2 a) nil)) (off (parse-u64 (nth 3 a)))
+             (w (if (null x) nil (clip-window x (cdr wt)))))
+        (cond
+          ((null x) (err "ERR_NOT_FOUND" "KIMI_LOAD_WINDOW: unknown tensor, bad window or slot"))
+          ((not (equal (sttensor-dtype x) "F8_E4M3")) (load-ds-window drv s a))
+          ((or (null w) (eq dst 'bad) (null off)) (bad "KIMI_LOAD_WINDOW: unknown tensor, bad window or slot"))
+          (t
+           (let-ok ((c (fp8-scales drv (nth 0 a) x)))
+             (if (or (< (nth 1 w) 1) (< (nth 3 w) 1) (not (= (mod (nth 3 w) 4) 0))
+                     (not (= (mod (nth 2 w) 4) 0)) (not (= (mod off 4) 0))
+                     (>= (* (nth 1 w) (nth 3 w)) 4294967296) (null (member (tensorslot-dtype dst) '(0 8)))
+                     (not (fits dst (tensorslot-dtype dst) (+ off (* (nth 1 w) (nth 3 w))) 17)))
+               (bad "KIMI_LOAD_WINDOW: FP8 window alignment, dtype, or bounds mismatch")
+               (fp8-window drv s (nth 0 a) x c w (tensorslot-dtype dst)
+                           (+ (ptr-of dst) (* off (dtype-size (tensorslot-dtype dst))))))))))))
+
+  ;; Dequantizes a checked FP8 window to dst.
+  (def- (fp8-window !e) ((drv (FlDrv !e)) (s FlSession) (fid str) (x StTensor) (c StTensor) (w (list int)) (dt i64)
+                         (dst int)) -> (pair sym any) !e
+    (let ((nr (nth 1 w)) (nc (nth 3 w)))
+      (let-ok ((_k (ensure-module drv s "kimi_fp8"))
+               (ms (alloc-temps drv (list (* nr nc) (scale-bytes nr nc))
+                                "FP8 temporary device buffer allocation failed")))
+        (seq-ok
+          (settle drv ms
+                  (seq-ok (stage drv fid x c w ms)
+                          (launch drv s "kimi_fp8" "ds_fp8_to_bf16" (imin 65535 (ceil-div (* nr (/ nc 4)) 256)) 1 256
+                                  (list (list 'ptr (car (nth 0 ms))) (list 'ptr (car (nth 1 ms))) (list 'ptr dst)
+                                        (list 'u32 nr) (list 'u32 nc) (list 'u32 (mod (nth 0 w) 128))
+                                        (list 'u32 (mod (nth 2 w) 128)) (list 'u32 (nth 3 (scale-window w)))
+                                        (list 'u32 (if (fx= dt 0) 1 0))))
+                          (sync-ok drv "KIMI_LOAD_WINDOW: stream sync / flag readback failed")))
+          (loaded drv 1)))))
+
+  ;; Finds an FP8 expert weight of rows by cols and its scales.
+  (def- (fp8-pair !e) ((drv (FlDrv !e)) (fid str) (name str) (rows int) (cols int)) -> (pair sym any) !e
+    (let ((x (find-tensor drv fid name)))
+      (cond
+        ((null x) (err "ERR_NOT_FOUND" (cat "FP8 expert weight " name " not found")))
+        ((or (not (equal (sttensor-dtype x) "F8_E4M3")) (not (equal (sttensor-shape x) (list rows cols))))
+         (bad (cat "FP8 expert weight " name " shape/dtype mismatch")))
+        (t (let-ok ((c (fp8-scales drv fid x))) (ok (cons x c)))))))
+
+  ;; Stages a window of one projection and quantizes it to the code rows from roff on.
+  (def- (fp8-rows !e) ((drv (FlDrv !e)) (s FlSession) (fid str) (p (pair any any)) (w (list int)) (roff int)
+                       (scales int)
+                       (ms (list any))) -> (pair sym any) !e
+    (seq-ok (stage drv fid (car p) (cdr p) w ms)
+            (fp8-quant drv s (car (nth 0 ms)) (car (nth 1 ms)) (car (nth 2 ms)) scales (nth 1 w) (nth 3 w)
+                       (mod (nth 0 w) 128) (nth 3 (scale-window w)) roff (car (nth 3 ms)))))
+
+  ;; Loads one FP8 expert. dst is as in ct-mlp, and dims is (I i0 I_full D).
+  (def- (fp8-expert !e) ((drv (FlDrv !e)) (s FlSession) (fid str) (base str) (dims (list int)) (dst (list int))
+                         (ms (list any))) -> (pair sym any) !e
+    (let ((i (nth 0 dims)) (i0 (nth 1 dims)) (ifull (nth 2 dims)) (d (nth 3 dims)) (codes (car (nth 2 ms))))
+      (let-ok ((g (fp8-pair drv fid (cat base ".gate_proj.weight") ifull d))
+               (u (fp8-pair drv fid (cat base ".up_proj.weight") ifull d))
+               (n (fp8-pair drv fid (cat base ".down_proj.weight") d ifull)))
+        (seq-ok (fp8-rows drv s fid g (list i0 i 0 d) 0 (nth 1 dst) ms)
+                (fp8-rows drv s fid u (list i0 i 0 d) i (nth 1 dst) ms)
+                (pack drv s codes (nth 0 dst) (* 2 i) d)
+                (fp8-rows drv s fid n (list 0 d i0 i) 0 (nth 3 dst) ms)
+                (pack drv s codes (nth 2 dst) d i)))))
+
+  ;; Loads FP8 experts e to n - 1 of a layer.
+  (def- (fp8-experts !e) ((drv (FlDrv !e)) (s FlSession) (fid str) (prefix str) (e0 int) (e int) (n int)
+                          (dims (list int))
+                          (ss (list any)) (z (list int)) (ms (list any))) -> (pair sym any) !e
+    (if (>= e n)
+      (ok "")
+      (seq-ok (fp8-expert drv s fid (cat prefix (str (+ e0 e))) dims (expert-dst ss z e) ms)
+              (fp8-experts drv s fid prefix e0 (+ e 1) n dims ss z ms))))
+
+  ;; KIMI_LOAD_MOE_FP8_W4 fid layer E e0 I i0 I_full D gu_p gu_s dn_p dn_s.
+  (def (load-kimi-moe !e) ((drv (FlDrv !e)) (s FlSession) (a (list str))) -> (pair sym any) !e
+    (let-ok ((_m (open-file drv s (nth 0 a) "KIMI_LOAD_MOE_FP8_W4")))
+      (let ((d (ints a 1 7)) (ss (slots drv (drop-n 8 a) 4 nil)))
+        (cond
+          ((or (null d) (slots-bad-p ss)) (bad "KIMI_LOAD_MOE_FP8_W4 bad integer or slot arguments"))
+          ((or (< (nth 0 d) 0) (> (nth 0 d) 4096) (< (nth 1 d) 1) (> (nth 1 d) 512) (< (nth 2 d) 0)
+               (> (+ (nth 2 d) (nth 1 d)) 4096) (not (slice-ok (nth 3 d) (nth 4 d) (nth 5 d) (nth 6 d)))
+               (not (dests-ok ss (nth 1 d) (mlp-sizes (nth 3 d) (nth 6 d)) 17)))
+           (bad "KIMI_LOAD_MOE_FP8_W4 dims, shape, or destination aliasing error"))
+          (t
+           (let* ((i (nth 3 d)) (dim (nth 6 d)) (z (mlp-sizes i dim)))
+             (let-ok ((_k (ensure-module drv s "kimi_fp8"))
+                      (ms (alloc-temps drv (list (* i dim) (scale-bytes dim i) (* 4 (imax (nth 0 z) (nth 1 z))) 4)
+                                       "FP8 temporary device buffer allocation failed")))
+               (seq-ok
+                 (settle drv ms
+                         (seq-ok (clear-flag drv s (car (nth 3 ms)) "ERR_OOM"
+                                             "FP8 temporary device buffer allocation failed")
+                                 (fp8-experts drv s (nth 0 a) (cat "model.layers." (str (nth 0 d)) ".mlp.experts.")
+                                              (nth 2 d) 0 (nth 1 d) (drop-n 3 d) ss z ms)
+                                 (check-flag drv s (car (nth 3 ms)) "KIMI_LOAD_MOE_FP8_W4")))
+                 (loaded drv (* (nth 1 d) 6))))))))))
+
+  ;; ---- Fused Qwen3-VL experts ----
+
+  ;; Transposes a 16-bit matrix. The block is 32 by 8.
+  (def- (transpose !e) ((drv (FlDrv !e)) (s FlSession) (src int) (dst int) (rows int) (cols int)) -> (pair sym any) !e
+    (let-ok ((m (ensure-module drv s "qwen3_vl_tp8")))
+      (launch-in drv s m "q3vl_transpose_b16" (list (ceil-div cols 32) (imin 65535 (ceil-div rows 32)) 1) '(32 8 1) 0
+                 (list (list 'ptr src) (list 'ptr dst) (list 'u32 rows) (list 'u32 cols)))))
+
+  ;; Transposes the raw window of rows by k and quantizes the result to the code rows from roff on.
+  (def- (q3vl-quant !e) ((drv (FlDrv !e)) (s FlSession) (sdt i64) (scales int) (rows int) (k int) (roff int)
+                         (ms (list any))) -> (pair sym any) !e
+    (seq-ok (transpose drv s (car (nth 0 ms)) (car (nth 1 ms)) k rows)
+            (launch-threads drv s "safetensors" "st_quant_w4" (* (* rows (/ k 128)) 32)
+                            (list (list 'ptr (car (nth 1 ms))) (list 'i32 sdt) (list 'ptr (car (nth 2 ms)))
+                                  (list 'ptr scales) (list 'u32 rows) (list 'u32 k) (list 'u32 128) (list 'u32 roff)
+                                  (list 'ptr (car (nth 3 ms)))))))
+
+  ;; Loads one half of the fused gate-up tensor of checkpoint expert ge: gate for half 0, up for half 1.
+  (def- (q3vl-half !e) ((drv (FlDrv !e)) (s FlSession) (fid str) (gu StTensor) (ge int) (half i64) (dims (list int))
+                        (scales int) (ms (list any))) -> (pair sym any) !e
+    (let* ((i (nth 0 dims)) (d (nth 1 dims)) (ifull (nth 3 dims)) (row (* ifull 4)))
+      (seq-ok (op drv 'st-upload-strided
+                  (list fid (sttensor-shard gu) (+ (sttensor-off gu) (* (* ge d) row)) d row
+                        (* (+ (* half ifull) (nth 2 dims)) 2) (* i 2) (car (nth 0 ms))))
+              (q3vl-quant drv s (float-code (wire-dtype gu)) scales i d (* half i) ms))))
+
+  ;; Loads fused experts e to n - 1. dims is (I D i0 I_full).
+  (def- (q3vl-experts !e) ((drv (FlDrv !e)) (s FlSession) (fid str) (gu StTensor) (dn StTensor) (e0 int) (e int) (n int)
+                           (dims (list int)) (ss (list any)) (z (list int)) (ms (list any))) -> (pair sym any) !e
+    (if (>= e n)
+      (ok "")
+      (let* ((i (nth 0 dims)) (d (nth 1 dims)) (ge (+ e0 e)) (dst (expert-dst ss z e)) (codes (car (nth 2 ms))))
+        (seq-ok (q3vl-half drv s fid gu ge 0 dims (nth 1 dst) ms)
+                (q3vl-half drv s fid gu ge 1 dims (nth 1 dst) ms)
+                (pack drv s codes (nth 0 dst) (* 2 i) d)
+                (op drv 'st-upload
+                    (list fid (sttensor-shard dn)
+                          (+ (sttensor-off dn) (* (* (+ (* ge (nth 3 dims)) (nth 2 dims)) d) 2)) (* (* i d) 2)
+                          (car (nth 0 ms))))
+                (q3vl-quant drv s (float-code (wire-dtype dn)) (nth 3 dst) d i 0 ms)
+                (pack drv s codes (nth 2 dst) d i)
+                (q3vl-experts drv s fid gu dn e0 (+ e 1) n dims ss z ms)))))
+
+  ;; True when the fused tensors are 16-bit floats that cover the slice. d is (E I D e0 i0).
+  (def- q3vl-shapes-ok ((gu StTensor) (dn StTensor) (d (list int))) -> bool
+    (let ((g (sttensor-shape gu)) (h (sttensor-shape dn)))
+      (and (= (length g) 3) (= (length h) 3) (not (null (member (wire-dtype gu) '(7 8))))
+           (not (null (member (wire-dtype dn) '(7 8)))) (= (mod (nth 2 g) 2) 0) (= (nth 1 g) (nth 2 d))
+           (equal h (list (nth 0 g) (/ (nth 2 g) 2) (nth 2 d))) (<= (/ (nth 2 g) 2) 1048576)
+           (<= (+ (nth 3 d) (nth 0 d)) (nth 0 g)) (<= (+ (nth 4 d) (nth 1 d)) (/ (nth 2 g) 2)))))
+
+  ;; Loads checked fused experts through four temporaries: raw window, its transpose, codes and flag.
+  (def- (load-fused !e) ((drv (FlDrv !e)) (s FlSession) (fid str) (gu StTensor) (dn StTensor) (d (list int))
+                         (ss (list any)) (z (list int))) -> (pair sym any) !e
+    (let* ((i (nth 1 d)) (dim (nth 2 d)) (dims (list i dim (nth 4 d) (/ (nth 2 (sttensor-shape gu)) 2))))
+      (let-ok ((_a (ensure-module drv s "safetensors")) (_b (ensure-module drv s "w4t"))
+               (_c (ensure-module drv s "qwen3_vl_tp8"))
+               (ms (alloc-temps drv (list (* (* i dim) 2) (* (* i dim) 2) (* i dim) 4)
+                                "Q3VL_LOAD_MOE_FUSED_W4: temporary device buffer allocation failed")))
+        (seq-ok
+          (settle drv ms
+                  (seq-ok (clear-flag drv s (car (nth 3 ms)) "ERR_CUDA"
+                                      "Q3VL_LOAD_MOE_FUSED_W4: cuMemsetD32Async failed")
+                          (q3vl-experts drv s fid gu dn (nth 3 d) 0 (nth 0 d) dims ss z ms)
+                          (check-flag drv s (car (nth 3 ms)) "Q3VL_LOAD_MOE_FUSED_W4")))
+          (loaded drv 2)))))
+
+  ;; Q3VL_LOAD_MOE_FUSED_W4 fid gate_up_name down_name E I D gu_packed gu_scales dn_packed dn_scales e0 i0.
+  (def (load-q3vl-moe !e) ((drv (FlDrv !e)) (s FlSession) (a (list str))) -> (pair sym any) !e
+    (if (flsession-capturing s)
+      (bad "Q3VL_LOAD_MOE_FUSED_W4 is not allowed during CUDA Graph capture")
+      (let* ((fid (nth 0 a)) (open (op drv 'st-open? (list fid))) (ss (slots drv (drop-n 6 a) 4 nil)) (p (ints a 3 3))
+             (q (ints a 10 2)) (d (if (or (null p) (null q)) nil (append p q))))
+        (cond
+          ((or (not open) (slots-bad-p ss)) (bad "Q3VL_LOAD_MOE_FUSED_W4: invalid fid or destination handle"))
+          ((or (null d) (< (nth 0 d) 1) (> (nth 0 d) 256) (< (nth 1 d) 128) (> (nth 1 d) 1048576)
+               (not (= (mod (nth 1 d) 128) 0)) (< (nth 2 d) 128) (> (nth 2 d) 1048576) (not (= (mod (nth 2 d) 128) 0))
+               (< (nth 3 d) 0) (> (nth 3 d) 65536) (< (nth 4 d) 0) (> (nth 4 d) 1048576))
+           (bad (cat "Q3VL_LOAD_MOE_FUSED_W4 expects fid gu_name dn_name E(1..256) I(%128) D(%128) pgu sgu pdn sdn e0 "
+                     "i0")))
+          (t
+           (let* ((gu (find-tensor drv fid (tensor-key (nth 1 a)))) (dn (find-tensor drv fid (tensor-key (nth 2 a))))
+                  (z (mlp-sizes (nth 1 d) (nth 2 d))))
+             (cond
+               ((or (null gu) (null dn)) (err "ERR_NOT_FOUND" "Q3VL_LOAD_MOE_FUSED_W4: fused expert tensor not found"))
+               ((not (q3vl-shapes-ok gu dn d))
+                (bad (cat "Q3VL_LOAD_MOE_FUSED_W4: need 16-bit gate_up [E_all, D, 2I_full] and down [E_all, I_full, D] "
+                          "covering experts [e0, e0 + E) and rows [i0, i0 + I)")))
+               ((not (dests-ok ss (nth 0 d) z 1))
+                (bad "Q3VL_LOAD_MOE_FUSED_W4: destination buffers too small or aliased"))
+               (t (load-fused drv s fid gu dn d ss z))))))))))

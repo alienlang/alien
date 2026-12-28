@@ -1,0 +1,220 @@
+;;; ext/ml/rt_aln/cuda/cuda_frontier_llms_tables.aln -- RoPE tables that the frontier verbs build on the host.
+;;;
+;;; Five verbs fill a cos and a sin buffer: L3_ROPE_TABLE, L3_ROPE_TABLE_LLAMA3, DS_YARN_TABLE, L4_ROPE_TABLE and
+;;; VLM_VIT_ROPE_TABLE. Each one follows the rounding of its model. Llama-3 and the vision tower keep the angle in f64
+;;; and round the cosine once. DeepSeek and Llama-4 round the frequency and the angle to f32, as transformers does. The
+;;; uploads are synchronous, so a capture refuses every one of them.
+
+(module cuda_frontier_llms_tables
+  (import cuda_frontier_llms_core
+          :only (FlDrv FlSession aliased-p bad clear-p cu dist-timeout err f32-bits fits fits-all flsession-capturing
+                 err-now flsession-stream fmt-g9 ints ok op parse-f64 parse-i32 poisoned-now ptr-of slots
+                 slots-bad-p sync-result tensorslot-numel))
+  (import ml.math_pure :as math)
+  (export rope-table-l3 rope-table-yarn rope-table-l4 rope-table-vit)
+
+  ;; 2 pi.
+  (def- two-pi () -> f64 6.283185307179586)
+
+  ;; ---- Frequencies ----
+
+  ;; Appends the Llama-3 inverse frequencies from index j on. With a factor above 1, long wavelengths are stretched, and
+  ;; the ones between the two limits are blended.
+  (def- l3-inv-go ((theta f64) (half i64) (j i64) (factor f64) (low f64) (high f64) (orig f64) (acc (list f64)))
+    -> (list f64)
+    (if (fx>= j half)
+      (reverse acc)
+      (let* ((f (math/pow theta (f64- 0.0 (f64/ (f64 (fx* 2 j)) (f64 (fx* 2 half)))))) (wl (f64/ (two-pi) f))
+             (sm (f64/ (f64- (f64/ orig wl) low) (f64- high low)))
+             (v (cond
+                  ((not (f64> factor 1.0)) f)
+                  ((f64> wl (f64/ orig low)) (f64/ f factor))
+                  ((f64< wl (f64/ orig high)) f)
+                  (t (f64+ (f64* (f64- 1.0 sm) (f64/ f factor)) (f64* sm f))))))
+        (l3-inv-go theta half (fx+ j 1) factor low high orig (cons v acc)))))
+
+  ;; Llama-3 inverse frequencies in f64. A factor of 1 leaves them unscaled.
+  (def- l3-inv-freqs ((theta f64) (half i64) (factor f64) (low f64) (high f64) (orig i64)) -> (list f64)
+    (l3-inv-go theta half 0 factor low high (f64 orig) nil))
+
+  ;; Appends the YaRN frequencies from index j on, blended from the stretched to the original ones over lo..hi.
+  (def- yarn-go ((theta f64) (half i64) (j i64) (factor f64) (lo f64) (hi f64) (acc (list f64))) -> (list f64)
+    (if (fx>= j half)
+      (reverse acc)
+      (let* ((extra (math/pow theta (f64- 0.0 (f64/ (f64 (fx* 2 j)) (f64 (fx* 2 half))))))
+             (raw (f64/ (f64- (f64 j) lo) (f64- hi lo)))
+             (ramp (cond ((f64< raw 0.0) 0.0) ((f64> raw 1.0) 1.0) (t raw))))
+        (yarn-go theta half (fx+ j 1) factor lo hi
+                 (cons (f32-round (f64+ (f64* (f64/ extra factor) ramp) (f64* extra (f64- 1.0 ramp)))) acc)))))
+
+  ;; Index where a rotation of beta turns within the original context sits.
+  (def- yarn-index ((theta f64) (half i64) (orig i64) (beta f64)) -> f64
+    (f64/ (f64* (f64 (fx* 2 half)) (math/log (f64/ (f64 orig) (f64* beta (two-pi))))) (f64* 2.0 (math/log theta))))
+
+  ;; YaRN inverse frequencies in f32.
+  (def- yarn-inv-freqs ((theta f64) (half i64) (factor f64) (orig i64) (fast f64) (slow f64)) -> (list f64)
+    (let* ((top (f64- (f64 (fx* 2 half)) 1.0)) (lo0 (f64-floor (yarn-index theta half orig fast)))
+           (hi0 (f64-ceil (yarn-index theta half orig slow))) (lo (if (f64< lo0 0.0) 0.0 lo0))
+           (hi (if (f64> hi0 top) top hi0)))
+      (yarn-go theta half 0 factor lo (if (f64= hi lo) (f64+ hi 0.001) hi) nil)))
+
+  ;; YaRN magnitude scale for one mscale.
+  (def- yarn-mscale ((factor f64) (m f64)) -> f64
+    (if (f64> factor 1.0) (f64+ (f64* (f64* 0.1 m) (math/log factor)) 1.0) 1.0))
+
+  ;; The scale of the table and the attention scale that the verb replies.
+  (def- yarn-scales ((factor f64) (mscale f64) (mscale-all f64) (head-dim i64)) -> (pair f64 f64)
+    (let ((all (if (f64= mscale-all 0.0) 1.0 (yarn-mscale factor mscale-all))))
+      (cons (f64/ (yarn-mscale factor mscale) (yarn-mscale factor mscale-all))
+            (f64* (f64* (f64/ 1.0 (f64sqrt (f64 head-dim))) all) all))))
+
+  ;; Appends the Llama-4 frequencies from index j on. Exponent, power and reciprocal are each rounded to f32.
+  (def- l4-go ((base f64) (half i64) (j i64) (acc (list f64))) -> (list f64)
+    (if (fx>= j half)
+      (reverse acc)
+      (let ((e (f32-round (f64/ (f64 (fx* 2 j)) (f64 (fx* 2 half))))))
+        (l4-go base half (fx+ j 1) (cons (f32-round (f64/ 1.0 (f32-round (math/pow base e)))) acc)))))
+
+  ;; Llama-4 inverse frequencies in f32.
+  (def- l4-inv-freqs ((theta f64) (half i64)) -> (list f64) (l4-go (f32-round theta) half 0 nil))
+
+  ;; ---- Table bytes ----
+
+  ;; Appends one row of f32 values: scale * cos or sin of position * frequency.
+  (def- push-row ((pos i64) (j i64) (half i64) (inv any) (f32-angle bool) (scale f64) (sine bool) (sb !strbuf)) ->
+    !strbuf
+    (if (fx>= j half)
+      sb
+      (let* ((raw (f64* (f64 pos) (f64-vec-ref inv j))) (ang (if f32-angle (f32-round raw) raw)))
+        (push-row pos (fx+ j 1) half inv f32-angle scale sine
+                  (strbuf-push-u32! sb (f32-bits (f64* (if sine (math/sin ang) (math/cos ang)) scale)))))))
+
+  ;; Appends the rows of the positions pos..n.
+  (def- push-rows ((pos i64) (n i64) (half i64) (inv any) (f32-angle bool) (scale f64) (sine bool) (sb !strbuf)) -> str
+    (if (fx>= pos n)
+      (strbuf-to-str sb)
+      (push-rows (fx+ pos 1) n half inv f32-angle scale sine (push-row pos 0 half inv f32-angle scale sine sb))))
+
+  ;; Little-endian f32 bytes of the cos table and the sin table for n positions.
+  (def- rope-bytes ((n i64) (inv-freqs (list f64)) (f32-angle bool) (scale f64)) -> (pair str str)
+    (let* ((half (length inv-freqs)) (inv (f64-vec-from-list inv-freqs)) (bytes (fx* (fx* n half) 4)))
+      (cons (push-rows 0 n half inv f32-angle scale nil (strbuf-new bytes))
+            (push-rows 0 n half inv f32-angle scale t (strbuf-new bytes)))))
+
+  ;; Appends the rows of the vision tokens tok..n. A token takes the frequencies of its row, then of its column, in the
+  ;; order of the spatial merge.
+  (def- push-vit ((tok i64) (n i64) (frame i64) (gw i64) (merge i64) (qtr i64) (inv any) (sine bool) (sb !strbuf)) ->
+    str
+    (if (fx>= tok n)
+      (strbuf-to-str sb)
+      (let* ((f (fxmod tok frame)) (cell (fx* merge merge)) (blk (fx/ f cell)) (in (fxmod f cell)) (wide (fx/ gw merge))
+             (row (fx+ (fx* (fx/ blk wide) merge) (fx/ in merge)))
+             (col (fx+ (fx* (fxmod blk wide) merge) (fxmod in merge))))
+        (push-vit (fx+ tok 1) n frame gw merge qtr inv sine
+                  (push-row col 0 qtr inv nil 1.0 sine (push-row row 0 qtr inv nil 1.0 sine sb))))))
+
+  ;; Little-endian f32 bytes of the vision cos and sin tables for a grid of frames, rows and columns.
+  (def- vit-rope-bytes ((gt i64) (gh i64) (gw i64) (merge i64) (qtr i64) (theta f64)) -> (pair str str)
+    (let* ((inv (f64-vec-from-list (l3-inv-freqs theta qtr 1.0 1.0 4.0 1))) (frame (fx* gh gw)) (n (fx* gt frame))
+           (bytes (fx* (fx* n qtr) 8)))
+      (cons (push-vit 0 n frame gw merge qtr inv nil (strbuf-new bytes))
+            (push-vit 0 n frame gw merge qtr inv t (strbuf-new bytes)))))
+
+  ;; ---- Uploads ----
+
+  ;; Copies both tables and waits. A failed copy or sync leaves an unknown table behind, so it poisons the session. mode
+  ;; keeps the exceptions of the C verbs: 'timeout reports a communication timeout and keeps the session, 'copy does
+  ;; that and also keeps it after a failed copy, and 'strict has no exception. A fatal CUDA error has none either, and
+  ;; no call follows it. In 'copy the reply to a failed copy is fixed before the wait, which can only poison the session.
+  (def- (upload !e) ((drv (FlDrv !e)) (s FlSession) (ss (list any)) (tables (pair str str)) (mode sym) (msg str)
+                     (reply str)) -> (pair sym any) !e
+    (let* ((c1 (if (op drv 'has-op? '(cu-memcpy-htod-async))
+                 (cu drv 'cu-memcpy-htod-async (list (ptr-of (nth 0 ss)) (car tables) (flsession-stream s)))
+                 -1))
+           (c2 (if (= c1 0)
+                 (cu drv 'cu-memcpy-htod-async (list (ptr-of (nth 1 ss)) (cdr tables) (flsession-stream s)))
+                 c1))
+           (r (if (= c2 0) (ok reply) (err-now drv "ERR_CUDA" msg)))
+           (rc (if (and (= c1 0) (or (= c2 0) (not (poisoned-now drv)))) (cu drv 'cu-sync nil) 0)))
+      (cond
+        ((and (= c2 0) (= rc 0)) r)
+        ((and (eq mode 'copy) (not (= c2 0))) (progn (sync-result drv rc "ERR_CUDA" msg) r))
+        ((and (= c2 0) (eq mode 'copy)) (sync-result drv rc "ERR_CUDA" msg))
+        ((and (= c2 0) (= rc (dist-timeout)) (eq mode 'timeout)) (sync-result drv rc "ERR_DIST_TIMEOUT" msg))
+        (t (progn (op drv 'poison! nil) (err "ERR_SESSION_POISONED" msg))))))
+
+  ;; Refusal during a capture.
+  (def- in-capture ((verb str)) -> (pair sym any)
+    (err "ERR_CAPTURE" (cat verb " uploads synchronously; build tables before capture")))
+
+  ;; L3_ROPE_TABLE cos sin P half theta, and its _LLAMA3 form with factor low_freq high_freq orig_max_pos. Both buffers
+  ;; hold exactly P * half elements and share no bytes.
+  (def (rope-table-l3 !e) ((drv (FlDrv !e)) (s FlSession) (a (list str)) (scaled bool)) -> (pair sym any) !e
+    (let* ((ss (slots drv a 2 nil)) (d (ints a 2 2)) (theta (parse-f64 (nth 4 a)))
+           (n (if (null d) 0 (* (nth 0 d) (nth 1 d)))) (factor (if scaled (parse-f64 (nth 5 a)) 1.0))
+           (low (if scaled (parse-f64 (nth 6 a)) 1.0)) (high (if scaled (parse-f64 (nth 7 a)) 4.0))
+           (orig (if scaled (parse-i32 (nth 8 a)) 1)))
+      (cond
+        ((or (null d) (null theta) (not (f64> theta 1.0)) (slots-bad-p ss) (< (nth 0 d) 1) (< (nth 1 d) 1)
+             (> (nth 1 d) 4096) (not (fits-all ss 1 (list (list 0 0 n) (list 1 0 n))))
+             (not (= (tensorslot-numel (nth 0 ss)) n)) (not (= (tensorslot-numel (nth 1 ss)) n))
+             (aliased-p (nth 0 ss) (nth 1 ss)))
+         (bad "L3_ROPE_TABLE expects cos sin f32[P*half] P half theta>1"))
+        ((or (null factor) (f64< factor 1.0) (null low) (not (f64> low 0.0)) (null high) (not (f64> high low))
+             (null orig) (< orig 1))
+         (bad "L3_ROPE_TABLE_LLAMA3 expects factor>=1 low_freq>0 high_freq>low_freq orig_max_pos>=1"))
+        ((flsession-capturing s) (in-capture "L3_ROPE_TABLE"))
+        (t (upload drv s ss (rope-bytes (nth 0 d) (l3-inv-freqs theta (nth 1 d) factor low high orig) nil 1.0) 'timeout
+                   "L3_ROPE_TABLE upload failed" "")))))
+
+  ;; DS_YARN_TABLE cos sin P half theta factor orig_max beta_fast beta_slow mscale mscale_all_dim qk_head_dim. The reply
+  ;; is the attention scale.
+  (def (rope-table-yarn !e) ((drv (FlDrv !e)) (s FlSession) (a (list str))) -> (pair sym any) !e
+    (let* ((ss (slots drv a 2 nil)) (d (ints a 2 2)) (orig (parse-i32 (nth 6 a))) (head (parse-i32 (nth 11 a)))
+           (theta (parse-f64 (nth 4 a))) (factor (parse-f64 (nth 5 a))) (fast (parse-f64 (nth 7 a)))
+           (slow (parse-f64 (nth 8 a))) (m (parse-f64 (nth 9 a))) (all (parse-f64 (nth 10 a)))
+           (n (if (null d) 0 (* (nth 0 d) (nth 1 d)))))
+      (cond
+        ((or (slots-bad-p ss) (null d) (null orig) (null head) (null theta) (not (f64> theta 1.0)) (null factor)
+             (f64< factor 1.0) (null fast) (not (f64> fast 0.0)) (null slow) (not (f64> slow 0.0)) (null m) (f64< m 0.0)
+             (null all) (f64< all 0.0))
+         (bad (cat "DS_YARN_TABLE expects cos sin f32[P*half] P half theta factor>=1 orig beta_fast beta_slow mscale "
+                   "mscale_all_dim qk_head_dim")))
+        ((or (< (nth 0 d) 1) (> (nth 0 d) 4194304) (< (nth 1 d) 1) (> (nth 1 d) 512) (< orig 1) (< head 1)
+             (not (fits-all ss 1 (list (list 0 0 n) (list 1 0 n)))) (aliased-p (nth 0 ss) (nth 1 ss)))
+         (bad "DS_YARN_TABLE: invalid dims or f32 cos/sin slots"))
+        ((flsession-capturing s) (in-capture "DS_YARN_TABLE"))
+        (t (let ((sc (yarn-scales factor m all head)))
+             (upload drv s ss (rope-bytes (nth 0 d) (yarn-inv-freqs theta (nth 1 d) factor orig fast slow) t (car sc))
+                     'timeout "DS_YARN_TABLE upload failed" (fmt-g9 (cdr sc))))))))
+
+  ;; L4_ROPE_TABLE cos sin P half theta.
+  (def (rope-table-l4 !e) ((drv (FlDrv !e)) (s FlSession) (a (list str))) -> (pair sym any) !e
+    (let* ((ss (slots drv a 2 nil)) (d (ints a 2 2)) (p (if (null d) 0 (nth 0 d))) (half (if (null d) 0 (nth 1 d)))
+           (theta (parse-f64 (nth 4 a))))
+      (cond
+        ((or (slots-bad-p ss) (null theta) (not (f64> theta 1.0)) (f64> theta 1.0e12) (< p 1)
+             (> p 4194304) (< half 1) (> half 256))
+         (bad "L4_ROPE_TABLE expects cos sin P(1..2^22) half(1..256) theta>1"))
+        ((or (not (fits (nth 0 ss) 0 (* p half) 16)) (not (fits (nth 1 ss) 0 (* p half) 16))
+             (not (clear-p ss '(0) '(1))))
+         (bad "L4_ROPE_TABLE: invalid dims, slot dtype/size/alignment, or output aliasing"))
+        ((flsession-capturing s) (in-capture "L4_ROPE_TABLE"))
+        (t (upload drv s ss (rope-bytes p (l4-inv-freqs theta half) t 1.0) 'copy "L4_ROPE_TABLE: upload failed" "")))))
+
+  ;; VLM_VIT_ROPE_TABLE cos sin grid_t grid_h grid_w merge head_dim theta.
+  (def (rope-table-vit !e) ((drv (FlDrv !e)) (s FlSession) (a (list str))) -> (pair sym any) !e
+    (let* ((d (ints a 2 5)) (theta (parse-f64 (nth 7 a))) (ss (slots drv a 2 nil)))
+      (if (or (null d) (null theta) (slots-bad-p ss))
+        (bad "VLM_VIT_ROPE_TABLE: bad integer, float or slot handle")
+        (let* ((gt (nth 0 d)) (gh (nth 1 d)) (gw (nth 2 d)) (merge (nth 3 d)) (dim (nth 4 d))
+               (n (* (* (* gt gh) gw) (/ dim 2))))
+          (cond
+            ((or (< gt 1) (> gt 64) (< gh 1) (> gh 1024) (< gw 1) (> gw 1024) (< merge 1) (> merge 8) (< dim 4)
+                 (> dim 512) (not (= (mod dim 4) 0)) (not (= (mod gh merge) 0)) (not (= (mod gw merge) 0))
+                 (not (f64> theta 1.0)) (not (fits-all ss 1 (list (list 0 0 n) (list 1 0 n))))
+                 (not (clear-p ss '(0) '(1))))
+             (bad "VLM_VIT_ROPE_TABLE: dtype/shape/aliasing/range mismatch"))
+            ((flsession-capturing s) (in-capture "VLM_VIT_ROPE_TABLE"))
+            (t (upload drv s ss (vit-rope-bytes gt gh gw merge (fx/ dim 4) theta) 'strict
+                       "VLM_VIT_ROPE_TABLE upload failed" ""))))))))

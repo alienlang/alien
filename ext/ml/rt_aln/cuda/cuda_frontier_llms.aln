@@ -1,0 +1,993 @@
+;;; ext/ml/rt_aln/cuda/cuda_frontier_llms.aln -- The 59 frontier LLM verbs of the CUDA runtime in Pure Alien.
+;;;
+;;; This module answers the wire verbs of rt_cuda_llama3.h, rt_cuda_deepseek_mla.h, rt_cuda_kimi_fp8.h,
+;;; rt_cuda_llama4.h, rt_cuda_qwen3_vl_tp8.h and rt_cuda_vlm.h: the kernels of Llama-3, DeepSeek MLA, Kimi FP8, Llama-4,
+;;; Qwen3-VL and the vision tower. cuda_frontier_llms_loaders has the checkpoint verbs, cuda_frontier_llms_tables the
+;;; RoPE tables, and cuda_frontier_llms_engine the helpers of the tensor-parallel Llama-3 engine from
+;;; rt_cuda_llama3_pp.h and rt_cuda_llama3_tp4_turbo.h. The LLAMA3_* verbs of that engine belong to cuda_llm.
+;;;
+;;; A request is checked in full before a module is loaded, a slot is pinned or a kernel runs. Validation, launch
+;;; geometry, argument order and error codes match the C runtime, with these exceptions, which only refuse more:
+;;;   - a scale, epsilon, mean or deviation that is infinite as an f32;
+;;;   - destination buffers of DS_LOAD_MOE_W4 that overlap in any pair;
+;;;   - hexadecimal float tokens;
+;;;   - two different handles with common bytes in L3_ROPE_TABLE, L3_ROPE_TABLE_LLAMA3, DS_YARN_TABLE and L3_COPY_I32,
+;;;     where C compares the handles alone;
+;;;   - a failed join at the end of DS_LOAD_WINDOW, which C ignores;
+;;;   - every verb after a fatal CUDA error such as 700, which poisons the session at once. C waits for a failed join;
+;;;   - every verb after a join of a loader that failed or timed out. C lets the session go on after a communication
+;;;     timeout and puts the temporaries back into the pool, although the GPU may still use them.
+;;;
+;;; Call it with a driver lambda, see cuda_frontier_llms_core for the operations:
+;;;   (cuda-frontier-llms-try-dispatch (lambda ((op sym) (a (list any))) -> any (my-op st op a)) verb args)
+;;; The reply is (ok . payload), (err . RtErr), or nil for a verb that this module does not own.
+
+(module cuda_frontier_llms
+  (import cuda_frontier_llms_core
+          :only (FlDrv FlSession aliased-p bad ceil-div clear-p cu ensure-module err err-now errp f32-arg f32-bits
+                 f32-bits-finite-p fits fits-all flsession-capturing flsession-poisoned flsession-sms flsession-stream
+                 frontier-ptx-modules handles-of has-kernel imin ints launch launch-in let-ok loaded-module ok op
+                 overlaps parse-f32-once parse-f64 parse-u64 poisoned-now present ptr-of ptrs same-slot-p seq-ok
+                 slot-one slots slots-bad-p supported-p tensorslot-dtype tensorslot-numel tensorslot-p u32s
+                 unload-modules w4t-words))
+  (import cuda_frontier_llms_engine :only (l3-default-splits l3-plan-workspace l3-stream-k-waves))
+  (import cuda_frontier_llms_loaders
+          :only (load-ds-moe-w4 load-ds-window load-fp8-to-w4t load-kimi-moe load-kimi-window load-l4-w4 load-q3vl-moe))
+  (import cuda_frontier_llms_tables :only (rope-table-l3 rope-table-l4 rope-table-vit rope-table-yarn))
+  (export cuda-frontier-llms-verbs cuda-frontier-llms-verb-names cuda-frontier-llms-arity cuda-frontier-llms-verb-owner
+          cuda-frontier-llms-register-tags! cuda-frontier-llms-try-dispatch cuda-frontier-llms-cleanup!
+          cuda-frontier-llms-ptx-modules)
+
+  ;; ---- Shared checks ----
+
+  ;; f32 bits of a float token that the C runtime parses as f64 and then casts, or nil when it is malformed, when the
+  ;; f32 is not finite, or when the value fails the range. A bound of nil is open, and lo itself is excluded when
+  ;; strict.
+  (def- cast-token ((tok str) (lo (? f64)) (strict bool) (hi (? f64))) -> (? i64)
+    (let ((v (parse-f64 tok)))
+      (if (or (null v) (and (not (null lo)) (if strict (not (f64> v lo)) (f64< v lo)))
+              (and (not (null hi)) (f64> v hi)) (not (f32-bits-finite-p (f32-bits v))))
+        nil
+        (f32-bits v))))
+
+  ;; f32 bits of an epsilon in (0, 1), or in [0, 1) when zero is allowed.
+  (def- unit-token ((tok str) (zero bool)) -> (? i64)
+    (let ((v (parse-f64 tok)))
+      (if (or (null v) (not (f64< v 1.0)) (f64< v 0.0) (and (f64= v 0.0) (not zero))) nil (f32-bits v))))
+
+  ;; f32 bits of a positive scale times log2(e), which is how the kernels take it. hi bounds the scale itself.
+  (def- scale-log2 ((tok str) (hi (? f64))) -> (? i64)
+    (let ((v (parse-f64 tok)))
+      (if (or (null v) (not (f64> v 0.0)) (and (not (null hi)) (f64> v hi)))
+        nil
+        (let ((b (f32-bits (f64* v 1.4426950408889634)))) (if (f32-bits-finite-p b) b nil)))))
+
+  ;; True when lo <= x <= hi for each row (x lo hi).
+  (def- in-ranges ((rows (list (list int)))) -> bool
+    (or (null rows)
+        (let ((r (car rows))) (and (>= (nth 0 r) (nth 1 r)) (<= (nth 0 r) (nth 2 r)) (in-ranges (cdr rows))))))
+
+  ;; Row count of a paged pool: whole blocks of kv heads by 16 tokens by dim, or 0 when the slot is not whole blocks.
+  (def- pool-rows ((s any) (block int) (rows int)) -> int
+    (if (or (null s) (<= (tensorslot-numel s) 0) (not (= (mod (tensorslot-numel s) block) 0)))
+      0
+      (* (/ (tensorslot-numel s) block) rows)))
+
+  ;; Pins the slots to the graph while one is being captured.
+  (def- (pin !e) ((drv (FlDrv !e)) (s FlSession) (ss (list any))) -> (pair sym any) !e
+    (if (flsession-capturing s) (op drv 'capture-slots (list (handles-of ss))) (ok "")))
+
+  ;; Loads a module, pins the slots and launches one kernel of it.
+  (def- (run-pinned !e) ((drv (FlDrv !e)) (s FlSession) (ss (list any)) (key str) (name str) (gx int) (gy int) (bx i64)
+                         (args (list any))) -> (pair sym any) !e
+    (let-ok ((m (ensure-module drv s key)))
+      (seq-ok (pin drv s ss) (launch-in drv s m name (list gx gy 1) (list bx 1 1) 0 args))))
+
+  ;; ---- Llama-3 ----
+
+  ;; L3_PLAN M N K. The reply has the split factor, the workspace floats and the number of row blocks.
+  (def- l3-plan ((s FlSession) (a (list str))) -> (pair sym any)
+    (let ((d (ints a 0 3)))
+      (if (or (null d) (not (l3-shape-ok (nth 0 d) (nth 1 d) (nth 2 d))))
+        (bad "L3_PLAN expects M N K")
+        (let* ((m (nth 0 d)) (n (nth 1 d)) (k (nth 2 d)) (sms (flsession-sms s)) (sp (l3-default-splits m n k sms)))
+          (ok (cat (str sp) " " (str (l3-plan-workspace m n k sms sp)) " " (str (ceil-div n 128))))))))
+
+  ;; True for M in 1..64, N a multiple of 8 and K a multiple of 128.
+  (def- l3-shape-ok ((m i64) (n i64) (k i64)) -> bool
+    (and (>= m 1) (<= m 64) (>= n 8) (= (mod n 8) 0) (>= k 128) (= (mod k 128) 0)))
+
+  ;; True when a slot holds an exact number of elements.
+  (def- holds ((s any) (dt i64) (n int)) -> bool
+    (and (fits s dt n 1) (= (tensorslot-numel s) n)))
+
+  ;; L3_W4_GEMM x packed scales residual|0 out ws|0 sem|0 M N K splits. A split factor of 0 picks the default.
+  (def- (l3-gemm !e) ((drv (FlDrv !e)) (s FlSession) (a (list str))) -> (pair sym any) !e
+    (let ((ss (slots drv a 7 '(3 5 6))) (d (ints a 7 4)))
+      (cond
+        ((or (null d) (not (l3-shape-ok (nth 0 d) (nth 1 d) (nth 2 d))) (< (nth 3 d) 0) (> (nth 3 d) 65535)
+             (> (nth 3 d) (/ (nth 2 d) 128)))
+         (bad "L3_W4_GEMM: invalid shape, dtype, or aliasing"))
+        ((slots-bad-p ss) (err "ERR_STALE_HANDLE" "L3_W4_GEMM: invalid handle"))
+        (t
+         (let* ((m (nth 0 d)) (n (nth 1 d)) (k (nth 2 d)) (asked (nth 3 d)) (blocks (ceil-div n 128))
+                (sms (flsession-sms s))
+                (sem (or (fits (nth 6 ss) 3 blocks 1) (fits (nth 6 ss) 2 blocks 1)))
+                (want (if (> asked 0) asked (l3-default-splits m n k sms)))
+                (sp (if (and (= m 1) (= asked 0) (> want 1) (not (and sem (fits (nth 5 ss) 0 (* want n) 1)))) 1 want))
+                (sw (if (and sem (= asked 0) (= m 64) (null (nth 3 ss)) (tensorslot-p (nth 4 ss))
+                             (fx= (tensorslot-dtype (nth 4 ss)) 8))
+                      (l3-stream-k-waves n k sms (if (fits (nth 5 ss) 0 0 1) (tensorslot-numel (nth 5 ss)) 0))
+                      0)))
+           (if (not (l3-gemm-ok ss m n k sp (> sw 0) sem))
+             (bad "L3_W4_GEMM: invalid shape, dtype, or aliasing")
+             (l3-gemm-run drv s ss m n k sp sw blocks)))))))
+
+  ;; Checks the buffers of L3_W4_GEMM. The residual may be the output itself. The workspace and the counters matter only
+  ;; when the product is split.
+  (def- l3-gemm-ok ((ss (list any)) (m int) (n int) (k int) (sp int) (waves bool) (sem bool)) -> bool
+    (let ((out (nth 4 ss)) (res (nth 3 ss)))
+      (and (fits (nth 0 ss) 8 (* m k) 1) (holds (nth 1 ss) 3 (w4t-words n k)) (holds (nth 2 ss) 0 (* n (/ k 128)))
+           (or (null res) (fits res 8 (* m n) 1)) (or (fits out 8 (* m n) 1) (fits out 0 (* m n) 1))
+           (or waves (= sp 1) (and sem (fits (nth 5 ss) 0 (* (* sp m) n) 1)))
+           (clear-p ss '(4) '(0 1 2 5 6)) (or (null res) (same-slot-p res out) (not (overlaps res out)))
+           (or (and (not waves) (= sp 1)) (clear-p ss '(5 6) '(0 1 2 3))))))
+
+  ;; Clears the split counters and launches the GEMV, the stream-K, the fast M = 64 or the general kernel.
+  (def- (l3-gemm-run !e) ((drv (FlDrv !e)) (s FlSession) (ss (list any)) (m i64) (n int) (k int) (sp int) (sw int)
+                          (blocks int)) -> (pair sym any) !e
+    (let* ((split (or (> sw 0) (> sp 1))) (f32 (if (fx= (tensorslot-dtype (nth 4 ss)) 0) 1 0))
+           (tmp (if split (ptrs ss '(5 6)) '((ptr 0) (ptr 0)))))
+      (seq-ok
+        (ensure-module drv s "llama3")
+        (if (and split (not (= (if (op drv 'has-op? '(cu-memset-d32-async))
+                                 (cu drv 'cu-memset-d32-async (list (ptr-of (nth 6 ss)) 0 blocks (flsession-stream s)))
+                                 -1)
+                               0)))
+          (err-now drv "ERR_CUDA" "L3_W4_GEMM: zeroing the split-K counters failed")
+          (ok ""))
+        (cond
+          ((and (= m 1) (= sp 1))
+           (launch drv s "llama3" "l3_w4_gemv_m1" (/ n 8) 1 128 (append (ptrs ss '(0 1 2 3 4)) (u32s (list n k f32)))))
+          ((> sw 0)
+           (launch drv s "llama3" "l3_w4_gemm_sk_m64_fast" sw 1 256
+                   (append (ptrs ss '(0 1 2 4)) tmp (u32s (list n k sw)))))
+          ((and (= m 64) (null (nth 3 ss)) (= f32 0) (= (mod n 128) 0))
+           (launch drv s "llama3" "l3_w4_gemm_m64_fast" blocks sp 256
+                   (append (ptrs ss '(0 1 2 4)) tmp (u32s (list n k sp)))))
+          (t
+           (launch drv s "llama3" (cond ((<= m 16) "l3_w4_gemm_m16") ((<= m 32) "l3_w4_gemm_m32") (t "l3_w4_gemm_m64"))
+                   blocks sp 256 (append (ptrs ss '(0 1 2 3 4)) tmp (u32s (list m n k f32 sp)))))))))
+
+  ;; L3_W4_DEQUANT packed scales out N K. A block has 256 threads, and a matrix that needs more than 2^31 - 1 blocks
+  ;; is refused before the module is loaded.
+  (def- (l3-dequant !e) ((drv (FlDrv !e)) (s FlSession) (a (list str))) -> (pair sym any) !e
+    (let* ((ss (slots drv a 3 nil)) (d (ints a 3 2))
+           (blocks (if (null d) 0 (ceil-div (* (/ (nth 0 d) 8) (/ (nth 1 d) 128)) 8))))
+      (cond
+        ((null d) (bad "L3_W4_DEQUANT: invalid integer arg"))
+        ((slots-bad-p ss) (bad "L3_W4_DEQUANT: invalid handle"))
+        ((or (not (l3-shape-ok 1 (nth 0 d) (nth 1 d))) (not (holds (nth 0 ss) 3 (w4t-words (nth 0 d) (nth 1 d))))
+             (not (holds (nth 1 ss) 0 (* (nth 0 d) (/ (nth 1 d) 128))))
+             (not (fits (nth 2 ss) 8 (* (nth 0 d) (nth 1 d)) 1))
+             (not (clear-p ss '(2) '(0 1))) (> blocks 2147483647))
+         (bad "L3_W4_DEQUANT: invalid shape, dtype, or aliasing"))
+        (t (launch drv s "llama3" "l3_w4_dequant" blocks 1 256
+                   (append (ptrs ss '(0 1 2)) (u32s d)))))))
+
+  ;; L3_STEP_PREP ctx block_table ids history|0 pos slots attn cos sin cos_rows sin_rows B mbps hist err. The RoPE width
+  ;; and the table length come from the buffers.
+  (def- (l3-step !e) ((drv (FlDrv !e)) (s FlSession) (a (list str))) -> (pair sym any) !e
+    (let ((ss (append (slots drv a 11 '(3)) (list (slot-one drv (nth 14 a) nil)))) (d (ints a 11 3)))
+      (cond
+        ((null d) (bad "L3_STEP_PREP: bad int"))
+        ((not (in-ranges (list (list (nth 0 d) 1 1024) (list (nth 1 d) 1 16777216) (list (nth 2 d) 0 2147483647))))
+         (bad "L3_STEP_PREP: invalid shape, dtype, or aliasing"))
+        ((slots-bad-p ss) (err "ERR_STALE_HANDLE" "L3_STEP_PREP: invalid handle"))
+        (t
+         (let* ((b (nth 0 d)) (mbps (nth 1 d)) (hist (if (present (nth 3 ss)) (nth 2 d) 0))
+                (tab (tensorslot-numel (nth 7 ss)))
+                (rows (tensorslot-numel (nth 9 ss))) (half (/ rows b)) (n (if (> half 0) (/ tab half) 0)))
+           (if (or (< half 1) (not (= (mod rows b) 0)) (> rows 4294966271) (< n 1) (not (= (mod tab half) 0))
+                   (not (holds (nth 7 ss) 0 tab)) (not (holds (nth 8 ss) 0 tab)) (not (holds (nth 9 ss) 0 rows))
+                   (not (holds (nth 10 ss) 0 rows))
+                   (not (fits-all ss 1 (list (list 0 2 b) (list 1 2 (* b mbps)) (list 2 2 b) (list 3 2 (* b hist) t)
+                                             (list 4 2 b) (list 5 2 b) (list 6 2 b))))
+                   (not (or (fits (nth 11 ss) 2 1 1) (fits (nth 11 ss) 3 1 1)))
+                   (not (clear-p ss '(0 3 4 5 6 9 10 11) '(1 2 7 8))))
+             (bad "L3_STEP_PREP: invalid shape, dtype, or aliasing")
+             (launch drv s "llama3" "l3_step_prep" 1 1 1024
+                     (append (ptrs ss '(0 1 2 3 4 5 6 7 8 9 10)) (u32s (list b mbps hist half (imin n 2147483647)))
+                             (ptrs ss '(11))))))))))
+
+  ;; Largest finite f32.
+  (def- f32-max () -> f64 3.4028234663852886e38)
+
+  ;; L3_RANDN out seed stream mean std, for an f32 or bf16 buffer. An empty buffer needs no launch.
+  (def- (l3-randn !e) ((drv (FlDrv !e)) (s FlSession) (a (list str))) -> (pair sym any) !e
+    (let ((o (slot-one drv (nth 0 a) nil)) (seed (parse-u64 (nth 1 a))) (stream (parse-u64 (nth 2 a)))
+          (mean (cast-token (nth 3 a) (f64- 0.0 (f32-max)) nil (f32-max)))
+          (sd (cast-token (nth 4 a) (f64- 0.0 (f32-max)) nil (f32-max))))
+      (cond
+        ((or (eq o 'bad) (null seed) (null stream) (null mean) (null sd))
+         (bad "L3_RANDN expects out(f32|bf16) seed stream mean std"))
+        ((or (> stream 4294967295) (null (member (tensorslot-dtype o) '(0 8))))
+         (bad "L3_RANDN: invalid shape, dtype, or aliasing"))
+        ((= (tensorslot-numel o) 0) (seq-ok (ensure-module drv s "llama3") (ok "")))
+        (t (launch drv s "llama3" "l3_randn" (imin 65535 (ceil-div (ceil-div (tensorslot-numel o) 4) 256)) 1 256
+                   (append (list (list 'ptr (ptr-of o)) (list 'u64 (tensorslot-numel o)))
+                           (u32s (list (if (fx= (tensorslot-dtype o) 8) 1 0) (mod seed 4294967296) (/ seed 4294967296)
+                                       stream))
+                           (f32-arg mean) (f32-arg sd)))))))
+
+  ;; L3_COPY_I32 src dst dst_off n. The two slots must share no bytes, and nothing to copy is no call.
+  (def- (l3-copy !e) ((drv (FlDrv !e)) (s FlSession) (a (list str))) -> (pair sym any) !e
+    (let ((ss (slots drv a 2 nil)) (off (parse-u64 (nth 2 a))) (n (parse-u64 (nth 3 a))))
+      (cond
+        ((or (slots-bad-p ss) (null off) (null n) (not (op drv 'has-op? '(cu-memcpy-dtod-async))))
+         (bad "L3_COPY_I32 expects distinct i32 src dst, dst_off and n within both slots"))
+        ((or (not (fits (nth 0 ss) 2 n 1)) (not (fits (nth 1 ss) 2 (+ off n) 1)) (aliased-p (nth 0 ss) (nth 1 ss)))
+         (bad "L3_COPY_I32: invalid shape, dtype, or aliasing"))
+        ((= n 0) (ok ""))
+        (t
+         (let ((rc (cu drv 'cu-memcpy-dtod-async
+                       (list (+ (ptr-of (nth 1 ss)) (* off 4)) (ptr-of (nth 0 ss)) (* n 4) (flsession-stream s)))))
+           (if (= rc 0) (ok "") (err-now drv "ERR_CUDA" (cat "L3_COPY_I32 failed: " (str rc)))))))))
+
+  ;; L3_TRIM_POOL. The reply is the number of bytes that the pool gave back. Giving them back can poison the session.
+  (def- (l3-trim !e) ((drv (FlDrv !e)) (s FlSession)) -> (pair sym any) !e
+    (cond
+      ((flsession-capturing s) (err "ERR_CAPTURE" "L3_TRIM_POOL is not allowed during CUDA Graph capture"))
+      (t
+       (let ((drained (op drv 'streams-drain! nil)))
+         (cond
+           ((poisoned-now drv) (err "ERR_SESSION_POISONED" "stream sync before pool trim failed"))
+           ((not drained) (err "ERR_DIST_TIMEOUT" "comm stream drain before pool trim timed out"))
+           (t
+            (let ((n (op drv 'pool-trim! nil)))
+              (if (poisoned-now drv) (err "ERR_SESSION_POISONED" "pool trim failed") (ok (str n))))))))))
+
+  ;; L3_ADD_RMSNORM_BF16 x delta|0 w|0 x_out|0 y M D eps. x_out may be x or delta, and y may be x when both are absent.
+  (def- (l3-rmsnorm !e) ((drv (FlDrv !e)) (s FlSession) (a (list str))) -> (pair sym any) !e
+    (let* ((ss (slots drv a 5 '(1 2 3))) (d (ints a 5 2)) (eps (cast-token (nth 7 a) 0.0 nil nil)))
+      (if (or (null eps) (null d) (slots-bad-p ss))
+        (bad "L3_ADD_RMSNORM_BF16: invalid handle, integer or epsilon")
+        (let* ((m (nth 0 d)) (dim (nth 1 d)) (n (* m dim)) (x (nth 0 ss)) (delta (nth 1 ss)) (xo (nth 3 ss))
+               (y (nth 4 ss)))
+          (if (or (not (in-ranges (list (list m 1 16777216) (list dim 1 16777216))))
+                  (not (fits-all ss 1 (list (list 0 8 n) (list 1 8 n t) (list 2 8 dim t) (list 3 8 n t) (list 4 8 n))))
+                  (and (overlaps xo x) (not (same-slot-p xo x))) (and (overlaps xo delta) (not (same-slot-p xo delta)))
+                  (overlaps xo (nth 2 ss)) (overlaps xo y) (overlaps y delta) (overlaps y (nth 2 ss))
+                  (and (overlaps y x) (not (and (null delta) (null xo) (same-slot-p y x)))))
+            (bad "L3_ADD_RMSNORM_BF16: invalid shape, dtype, or aliasing")
+            (launch drv s "llama3" "l3_add_rmsnorm_bf16" m 1 256
+                    (append (ptrs ss '(0 1 2 3 4)) (u32s d) (f32-arg eps))))))))
+
+  ;; L3_ROPE_KV_WRITE_BF16 qkv cos_rows sin_rows slots q_out kc vc B Hq Hkv D bs. The _INT8 and _FP8 forms take the key
+  ;; and value scales after vc, in f16 or f32. The number of cache rows comes from the pool.
+  (def- (l3-rope-kv !e) ((drv (FlDrv !e)) (s FlSession) (a (list str)) (verb str) (kernel str) (quant bool))
+    -> (pair sym any) !e
+    (let* ((ns (if quant 9 7)) (ss (slots drv a ns nil)) (d (ints a ns 5)))
+      (cond
+        ((null d) (bad (cat verb ": invalid integer arg")))
+        ((slots-bad-p ss) (bad (cat verb ": invalid handle")))
+        (t
+         (let* ((b (nth 0 d)) (hq (nth 1 d)) (hkv (nth 2 d)) (dim (nth 3 d)) (bs (nth 4 d)) (dt (if quant 9 8))
+                (heads (+ hq (* 2 hkv))) (ranges (list (list b 1 1048576) (list hq 1 1024) (list hkv 1 1024)
+                                                       (list bs 1 1024)))
+                (rows (if (in-ranges (cons (list dim 1 4096) ranges)) (pool-rows (nth 5 ss) (* (* hkv bs) dim) bs) 0))
+                (sdt (if quant (tensorslot-dtype (nth 7 ss)) 0)))
+           (if (or (< rows 1) (> rows 2147483647) (if quant (null (member dim '(64 128))) (not (= (mod dim 2) 0)))
+                   (not (fits-all ss 1 (list (list 0 8 (* (* b heads) dim)) (list 1 0 (* b (/ dim 2)))
+                                             (list 2 0 (* b (/ dim 2))) (list 3 2 b) (list 4 8 (* (* b hq) dim)))))
+                   (not (holds (nth 5 ss) dt (* (* rows hkv) dim))) (not (holds (nth 6 ss) dt (* (* rows hkv) dim)))
+                   (and quant (or (null (member sdt '(0 7))) (not (holds (nth 7 ss) sdt (* rows hkv)))
+                                  (not (holds (nth 8 ss) sdt (* rows hkv)))))
+                   (not (clear-p ss (if quant '(4 5 6 7 8) '(4 5 6)) '(0 1 2 3))))
+             (bad (cat verb ": invalid shape, dtype, or aliasing"))
+             (launch drv s "llama3" kernel (ceil-div (* b heads) 4) 1 128
+                     (append (ptrs ss (if quant '(0 1 2 3 4 5 6 7 8) '(0 1 2 3 4 5 6)))
+                             (u32s (list b hq hkv dim bs rows))
+                             (if quant (u32s (list (if (fx= sdt 7) 1 0))) nil)))))))))
+
+  ;; L3_SWIGLU_FUSED_BF16 gate_up out M I.
+  (def- (l3-swiglu !e) ((drv (FlDrv !e)) (s FlSession) (a (list str))) -> (pair sym any) !e
+    (let ((ss (slots drv a 2 nil)) (d (ints a 2 2)))
+      (cond
+        ((null d) (bad "L3_SWIGLU_FUSED_BF16: invalid integer arg"))
+        ((slots-bad-p ss) (bad "L3_SWIGLU_FUSED_BF16: invalid handle"))
+        (t
+         (let* ((m (nth 0 d)) (i (nth 1 d)) (n (* m i)))
+           (if (or (not (in-ranges (list (list m 1 16777216) (list i 1 16777216))))
+                   (not (fits-all ss 1 (list (list 0 8 (* 2 n)) (list 1 8 n)))) (not (clear-p ss '(0) '(1))))
+             (bad "L3_SWIGLU_FUSED_BF16: invalid shape, dtype, or aliasing")
+             (launch drv s "llama3" "l3_swiglu_fused_bf16" (ceil-div (if (= (mod i 8) 0) (/ i 8) i) 128)
+                     (imin m 65535) 128
+                     (append (ptrs ss '(0 1)) (u32s d)))))))))
+
+  ;; ---- DeepSeek ----
+
+  ;; DS_MLA_PREP qkva qnw kvnw cos sin pos slots qa_out cache T rq P eps. The cache rows are 576 wide.
+  (def- (ds-prep !e) ((drv (FlDrv !e)) (s FlSession) (a (list str))) -> (pair sym any) !e
+    (let ((ss (slots drv a 9 nil)) (d (ints a 9 3)) (eps (unit-token (nth 12 a) nil)))
+      (if (or (slots-bad-p ss) (null d) (null eps))
+        (bad "DS_MLA_PREP expects qkva qnw kvnw cos sin pos slots qa_out cache T rq P eps")
+        (let* ((tt (nth 0 d)) (rq (nth 1 d)) (p (nth 2 d)) (rows (/ (tensorslot-numel (nth 8 ss)) 576)))
+          (if (or (not (in-ranges (list (list tt 1 1048576) (list rq 16 16384) (list p 1 4194304)
+                                        (list rows 1 2147483647))))
+                  (not (fits-all ss 16 (list (list 0 8 (* tt (+ rq 576))) (list 1 8 rq) (list 2 8 512)
+                                             (list 3 0 (* p 32))
+                                             (list 4 0 (* p 32)) (list 5 2 tt) (list 6 2 tt) (list 7 8 (* tt rq))
+                                             (list 8 8 576))))
+                  (not (clear-p ss '(7 8) '(0 1 2 3 4 5 6))))
+            (bad "DS_MLA_PREP: slot dtype / size / 16-byte alignment / aliasing mismatch")
+            (run-pinned drv s ss "deepseek_mla" "ds_mla_prep" tt 1 256
+                        (append (ptrs ss '(0 1 2 3 4 5 6 7 8)) (u32s (list rq p rows)) (f32-arg eps))))))))
+
+  ;; DS_MLA_ATTN qlat q cos sin cache bt rowseq rowlen part_o|0 part_ml|0 out T H mbps nseq P chunk nsplit scale. With
+  ;; more than one split, a second kernel combines the parts.
+  (def- (ds-attn !e) ((drv (FlDrv !e)) (s FlSession) (a (list str))) -> (pair sym any) !e
+    (let ((ss (slots drv a 11 '(8 9))) (d (ints a 11 7)) (scale (scale-log2 (nth 18 a) nil)))
+      (if (or (slots-bad-p ss) (null d) (null scale))
+        (bad (cat "DS_MLA_ATTN expects qlat q cos sin cache bt rowseq rowlen part_o|0 part_ml|0 out T H mbps nseq P "
+                  "chunk nsplit scale"))
+        (let* ((tt (nth 0 d)) (h (nth 1 d)) (mbps (nth 2 d)) (nseq (nth 3 d)) (p (nth 4 d)) (chunk (nth 5 d))
+               (n (nth 6 d))
+               (split (> n 1)) (rows (/ (tensorslot-numel (nth 4 ss)) 576)) (th (* tt h)))
+          (if (or (not (in-ranges (list (list tt 1 65535) (list h 1 128) (list mbps 1 1048576) (list nseq 1 65535)
+                                        (list p 1 4194304) (list chunk 1 16777216) (list n 1 4096)
+                                        (list rows 1 2147483647))))
+                  (< (* chunk n) (* mbps 16))
+                  (not (fits-all ss 16 (list (list 0 8 (* th 512)) (list 1 8 (* th 192)) (list 2 0 (* p 32))
+                                             (list 3 0 (* p 32)) (list 4 8 576) (list 5 2 (* nseq mbps)) (list 6 2 tt)
+                                             (list 7 2 tt) (list 10 8 (* th 512)))))
+                  (and split (not (fits-all ss 16 (list (list 8 0 (* (* th n) 512)) (list 9 0 (* (* th n) 2))))))
+                  (not (clear-p ss (if split '(8 9 10) '(10)) '(0 1 2 3 4 5 6 7))))
+            (bad "DS_MLA_ATTN: dim / slot / alignment / aliasing mismatch")
+            (let-ok ((m (ensure-module drv s "deepseek_mla")))
+              (seq-ok (pin drv s ss)
+                      (launch-in drv s m "ds_mla_attn" (list n tt (ceil-div h 16)) '(256 1 1) 0
+                                 (append (ptrs ss '(0 1 2 3 4 5 6 7 8 9 10)) (u32s (list h mbps nseq rows p chunk))
+                                         (f32-arg scale)))
+                      (if split
+                        (launch drv s "deepseek_mla" "ds_mla_combine" tt h 128
+                                (append (ptrs ss '(8 9 10)) (u32s (list h n))))
+                        (ok "")))))))))
+
+  ;; DS_ROUTE and KIMI_ROUTE logits bias ids wts T E ngroup topk_group K norm rscale. They differ in the number of
+  ;; experts, the bound of rscale and the kernel.
+  (def- (moe-route !e) ((drv (FlDrv !e)) (s FlSession) (a (list str)) (kimi bool)) -> (pair sym any) !e
+    (let ((ss (slots drv a 4 nil)) (d (ints a 4 6)) (rs (cast-token (nth 10 a) 0.0 t (if kimi 1000000.0 nil)))
+          (verb (if kimi "KIMI_ROUTE" "DS_ROUTE")))
+      (if (or (slots-bad-p ss) (null d) (null rs))
+        (bad (cat verb " expects logits bias ids wts T E ngroup topk_group K norm rscale>0"))
+        (let* ((tt (nth 0 d)) (e (nth 1 d)) (ng (nth 2 d)) (tg (nth 3 d)) (k (nth 4 d)))
+          (if (or (not (in-ranges (list (list tt 1 16777216) (list e 2 (if kimi 512 256)) (list ng 1 64) (list tg 1 ng)
+                                        (list k 1 16) (list (nth 5 d) 0 1))))
+                  (not (= (mod e ng) 0)) (< (/ e ng) 2) (> k (* tg (/ e ng)))
+                  (not (fits-all ss (if kimi 17 16) (list (list 0 0 (* tt e)) (list 1 0 e) (list 2 2 (* tt k))
+                                                          (list 3 0 (* tt k)))))
+                  (not (clear-p ss '(2 3) '(0 1))))
+            (bad (cat verb ": invalid dims, rscale, slots, or aliasing"))
+            (run-pinned drv s ss (if kimi "kimi_fp8" "deepseek_mla") (if kimi "kimi_route" "ds_route") tt 1
+                        (if kimi 512 256) (append (ptrs ss '(0 1 2 3)) (u32s (cdr d)) (f32-arg rs))))))))
+
+  ;; DS_ARGMAX_PART logits out B Vl W rank.
+  (def- (ds-argmax-part !e) ((drv (FlDrv !e)) (s FlSession) (a (list str))) -> (pair sym any) !e
+    (let ((ss (slots drv a 2 nil)) (d (ints a 2 4)))
+      (cond
+        ((or (slots-bad-p ss) (null d)) (bad "DS_ARGMAX_PART expects logits out B Vl W rank"))
+        ((or (not (in-ranges (list (list (nth 0 d) 1 65535) (list (nth 1 d) 1 16777216) (list (nth 2 d) 1 256)
+                                   (list (nth 3 d) 0 (- (nth 2 d) 1)) (list (* (nth 1 d) (nth 2 d)) 1 16777216))))
+             (not (fits-all ss 16 (list (list 0 0 (* (nth 0 d) (nth 1 d))) (list 1 0 (* (* (nth 0 d) (nth 2 d)) 2)))))
+             (not (clear-p ss '(0) '(1))))
+         (bad "DS_ARGMAX_PART: invalid dims or slots"))
+        (t (run-pinned drv s ss "deepseek_mla" "ds_argmax_part" (nth 0 d) 1 256
+                       (append (ptrs ss '(0 1)) (u32s (cdr d))))))))
+
+  ;; DS_ARGMAX_FINAL cand tok B W.
+  (def- (ds-argmax-final !e) ((drv (FlDrv !e)) (s FlSession) (a (list str))) -> (pair sym any) !e
+    (let ((ss (slots drv a 2 nil)) (d (ints a 2 2)))
+      (cond
+        ((or (slots-bad-p ss) (null d)) (bad "DS_ARGMAX_FINAL expects cand tok B W"))
+        ((or (not (in-ranges (list (list (nth 0 d) 1 64) (list (nth 1 d) 1 256))))
+             (not (fits-all ss 16 (list (list 0 0 (* (* (nth 0 d) (nth 1 d)) 2)) (list 1 2 (nth 0 d)))))
+             (not (clear-p ss '(0) '(1))))
+         (bad "DS_ARGMAX_FINAL: invalid dims or slots"))
+        (t (run-pinned drv s ss "deepseek_mla" "ds_argmax_final" 1 1 64 (append (ptrs ss '(0 1)) (u32s d)))))))
+
+  ;; DS_W4_UNPACK_F32 packed scales out N K.
+  (def- (ds-unpack !e) ((drv (FlDrv !e)) (s FlSession) (a (list str))) -> (pair sym any) !e
+    (let ((ss (slots drv a 3 nil)) (d (ints a 3 2)))
+      (if (or (slots-bad-p ss) (null d))
+        (bad "DS_W4_UNPACK_F32 expects packed scales out N K")
+        (let ((n (nth 0 d)) (k (nth 1 d)))
+          (if (or (not (in-ranges (list (list n 16 1048576) (list k 128 1048576)))) (not (= (mod n 16) 0))
+                  (not (= (mod k 128) 0))
+                  (not (fits-all ss 16 (list (list 0 3 (w4t-words n k)) (list 1 0 (* n (/ k 128))) (list 2 0 (* n k)))))
+                  (not (clear-p ss '(2) '(0 1))))
+            (bad "DS_W4_UNPACK_F32: invalid dims or slots")
+            (run-pinned drv s ss "deepseek_mla" "ds_w4_unpack_f32" (imin 65535 (ceil-div (* n k) 256)) 1 256
+                        (append (ptrs ss '(0 1 2)) (u32s d))))))))
+
+  ;; DS_ADD_RMSNORM x delta|0 w x_out|0 y M D eps. x_out may be x.
+  (def- (ds-rmsnorm !e) ((drv (FlDrv !e)) (s FlSession) (a (list str))) -> (pair sym any) !e
+    (let ((ss (slots drv a 5 '(1 3))) (d (ints a 5 2)) (eps (unit-token (nth 7 a) t)))
+      (if (or (slots-bad-p ss) (null d) (null eps))
+        (bad "DS_ADD_RMSNORM expects x delta|0 w x_out|0 y M D eps")
+        (let* ((m (nth 0 d)) (dim (nth 1 d)) (n (* m dim)))
+          (if (or (not (in-ranges (list (list m 1 16777216) (list dim 8 16384)))) (not (= (mod dim 8) 0))
+                  (not (fits-all ss 16 (list (list 0 8 n) (list 1 8 n t) (list 2 8 dim) (list 3 8 n t) (list 4 8 n))))
+                  (not (clear-p ss '(4) '(0 1 2 3))) (not (clear-p ss '(3) '(1 2)))
+                  (and (overlaps (nth 3 ss) (nth 0 ss)) (not (same-slot-p (nth 3 ss) (nth 0 ss)))))
+            (bad "DS_ADD_RMSNORM: invalid dims / slots / aliasing")
+            (run-pinned drv s ss "deepseek_mla" "ds_add_rmsnorm" m 1 1024
+                        (append (ptrs ss '(0 1 2 3 4)) (u32s (list dim)) (f32-arg eps))))))))
+
+  ;; DS_MOE_GU_W4 and KIMI_MOE_GU_W4 x packed scales ids inter T I D E K. Kimi allows 512 experts.
+  (def- (moe-gu !e) ((drv (FlDrv !e)) (s FlSession) (a (list str)) (kimi bool)) -> (pair sym any) !e
+    (let ((ss (slots drv a 5 nil)) (d (ints a 5 5)) (verb (if kimi "KIMI_MOE_GU_W4" "DS_MOE_GU_W4")))
+      (if (or (slots-bad-p ss) (null d))
+        (bad (cat verb " expects x packed scales ids inter T I D E K"))
+        (let* ((tt (nth 0 d)) (i (nth 1 d)) (dim (nth 2 d)) (e (nth 3 d)) (tk (* tt (nth 4 d))))
+          (if (or (not (in-ranges (list (list tt 1 65535) (list i 8 65536) (list dim 128 16384)
+                                        (list e 1 (if kimi 512 256))
+                                        (list (nth 4 d) 1 16) (list tk 1 65535))))
+                  (not (= (mod i 8) 0)) (not (= (mod dim 128) 0))
+                  (not (fits-all ss (if kimi 17 16)
+                                 (list (list 0 8 (* tt dim)) (list 1 3 (* e (w4t-words (* 2 i) dim)))
+                                       (list 2 0 (* (* e (* 2 i)) (/ dim 128))) (list 3 2 tk) (list 4 8 (* tk i)))))
+                  (not (clear-p ss '(4) '(0 1 2 3))))
+            (bad (cat verb ": invalid dims / slots / aliasing"))
+            (run-pinned drv s ss "deepseek_mla" "ds_moe_gu_w4" (/ i 8) tk 128
+                        (append (ptrs ss '(0 1 2 3 4)) (u32s (cdr d)))))))))
+
+  ;; ---- Kimi ----
+
+  ;; DS_FP8_TO_BF16 src scale out N K, with N and K up to 2^30 each. The output may also be f32.
+  (def- (fp8-to-bf16 !e) ((drv (FlDrv !e)) (s FlSession) (a (list str))) -> (pair sym any) !e
+    (let ((ss (slots drv a 3 nil)) (d (ints a 3 2)))
+      (if (or (slots-bad-p ss) (null d))
+        (bad "DS_FP8_TO_BF16 expects src scale out N K(%4)")
+        (let* ((n (nth 0 d)) (k (nth 1 d)) (f32 (fx= (tensorslot-dtype (nth 2 ss)) 0)))
+          (if (or (not (in-ranges (list (list n 1 1073741824) (list k 4 1073741824)))) (not (= (mod k 4) 0))
+                  (>= (* n k) 4294967296)
+                  (not (fits-all ss 17 (list (list 0 9 (* n k)) (list 1 0 (* (ceil-div n 128) (ceil-div k 128)))
+                                             (list 2 (if f32 0 8) (* n k)))))
+                  (not (clear-p ss '(2) '(0 1))))
+            (bad "DS_FP8_TO_BF16 invalid dims, slots, alignment, or aliasing")
+            (run-pinned drv s ss "kimi_fp8" "ds_fp8_to_bf16" (imin 65535 (ceil-div (* n (/ k 4)) 256)) 1 256
+                        (append (ptrs ss '(0 1 2)) (u32s (list n k 0 0 (ceil-div k 128) (if f32 1 0))))))))))
+
+  ;; KIMI_ROUTER_GEMV x w logits T E D.
+  (def- (kimi-gemv !e) ((drv (FlDrv !e)) (s FlSession) (a (list str))) -> (pair sym any) !e
+    (let ((ss (slots drv a 3 nil)) (d (ints a 3 3)))
+      (if (or (slots-bad-p ss) (null d))
+        (bad "KIMI_ROUTER_GEMV: bad slot or integer arguments")
+        (let ((tt (nth 0 d)) (e (nth 1 d)) (dim (nth 2 d)))
+          (if (or (not (in-ranges (list (list tt 1 65535) (list e 1 512) (list dim 8 65536)))) (not (= (mod dim 8) 0))
+                  (not (fits-all ss 17 (list (list 0 8 (* tt dim)) (list 1 8 (* e dim)) (list 2 0 (* tt e)))))
+                  (not (clear-p ss '(2) '(0 1))))
+            (bad "KIMI_ROUTER_GEMV: invalid dims, slots, alignment, or aliasing")
+            (run-pinned drv s ss "qwen3_moe" "q3_moe_router_gemv_bf16" e tt 64
+                        (append (ptrs ss '(0 1 2)) (u32s d))))))))
+
+  ;; KIMI_EMBED_VP table ids out N D v0 vl.
+  (def- (kimi-embed !e) ((drv (FlDrv !e)) (s FlSession) (a (list str))) -> (pair sym any) !e
+    (let ((ss (slots drv a 3 nil)) (d (ints a 3 4)))
+      (if (or (slots-bad-p ss) (null d))
+        (bad "KIMI_EMBED_VP: bad slot or integer arguments")
+        (let ((n (nth 0 d)) (dim (nth 1 d)) (v0 (nth 2 d)) (vl (nth 3 d)))
+          (if (or (not (in-ranges (list (list n 1 16777216) (list dim 8 65536) (list v0 0 1073741824)
+                                        (list vl 1 1073741824))))
+                  (not (= (mod dim 8) 0))
+                  (not (fits-all ss 17 (list (list 0 8 (* vl dim)) (list 1 2 n) (list 2 8 (* n dim)))))
+                  (not (clear-p ss '(2) '(0 1))))
+            (bad "KIMI_EMBED_VP: invalid dims, slots, alignment, or aliasing")
+            (run-pinned drv s ss "kimi_fp8" "kimi_embed_vp" n 1 128
+                        (append (ptrs ss '(0 1 2)) (u32s (list (/ dim 8))) (list (list 'i32 v0) (list 'i32 vl)))))))))
+
+  ;; Checks the two grouping buffers at positions o and o + 1. They come together or not at all, and touch no other
+  ;; slot.
+  (def- groups-ok ((ss (list any)) (o i64) (e int) (total int) (ins (list i64))) -> bool
+    (or (and (null (nth o ss)) (null (nth (fx+ o 1) ss)))
+        (and (fits (nth o ss) 3 (+ e 1) 17) (fits (nth (fx+ o 1) ss) 3 total 17)
+             (clear-p ss (list o (fx+ o 1)) ins))))
+
+  ;; KIMI_MOE_W4_GATE_UP_SILU x pgu sgu ids offs|0 pairs|0 inter T I D E K. With grouping buffers and more than two
+  ;; tokens the tokens are grouped by expert first.
+  (def- (kimi-gate-up !e) ((drv (FlDrv !e)) (s FlSession) (a (list str))) -> (pair sym any) !e
+    (let ((ss (slots drv a 7 '(4 5))) (d (ints a 7 5)))
+      (if (or (slots-bad-p ss) (null d))
+        (bad "KIMI_MOE_W4_GATE_UP_SILU: bad slot or integer arguments")
+        (let* ((tt (nth 0 d)) (i (nth 1 d)) (dim (nth 2 d)) (e (nth 3 d)) (tk (* tt (nth 4 d)))
+               (grouped (and (> tt 2) (present (nth 4 ss)))))
+          (if (or (not (in-ranges (list (list tt 1 65536) (list i 8 65536) (list dim 128 65536) (list e 1 512)
+                                        (list (nth 4 d) 1 16) (list tk 1 (if grouped 1048576 65535)))))
+                  (not (= (mod i 8) 0)) (not (= (mod dim 128) 0))
+                  (not (fits-all ss 17 (list (list 0 8 (* tt dim)) (list 1 3 (* e (w4t-words (* 2 i) dim)))
+                                             (list 2 0 (* (* e (* 2 i)) (/ dim 128))) (list 3 2 tk)
+                                             (list 6 8 (* tk i)))))
+                  (not (groups-ok ss 4 e tk '(0 1 2 3))) (not (clear-p ss '(6) '(0 1 2 3 4 5))))
+            (bad "KIMI_MOE_W4_GATE_UP_SILU: invalid dims, slots, alignment, or aliasing")
+            (seq-ok
+              (ensure-module drv s "qwen3_moe") (ensure-module drv s "kimi_fp8") (pin drv s ss)
+              (if grouped
+                (seq-ok (launch drv s "kimi_fp8" "kimi_moe_group" 1 1 256
+                                (append (ptrs ss '(3 4 5)) (u32s (list tt e (nth 4 d)))))
+                        (launch drv s "qwen3_moe" "q3_moe_w4_gate_up_silu_tc" (ceil-div (/ i 8) 4) e 128
+                                (append (ptrs ss '(0 1 2 4 5 6)) (u32s d))))
+                (launch drv s "qwen3_moe" "q3_moe_w4_gate_up_silu_direct" (/ i 8) tk 128
+                        (append (ptrs ss '(0 1 2 3 6)) (u32s d))))))))))
+
+  ;; KIMI_MOE_W4_DOWN_ACC inter pdn sdn ids wts offs|0 pairs|0 dtmp|0 out T D I E K. The grouped kernel writes each
+  ;; expert output to dtmp, and a second kernel sums them.
+  (def- (kimi-down !e) ((drv (FlDrv !e)) (s FlSession) (a (list str))) -> (pair sym any) !e
+    (let ((ss (slots drv a 9 '(5 6 7))) (d (ints a 9 5)))
+      (if (or (slots-bad-p ss) (null d))
+        (bad "KIMI_MOE_W4_DOWN_ACC: bad slot or integer arguments")
+        (let* ((tt (nth 0 d)) (dim (nth 1 d)) (i (nth 2 d)) (e (nth 3 d)) (k (nth 4 d)) (tk (* tt k))
+               (grouped (and (> tt 2) (present (nth 5 ss)) (present (nth 7 ss)))))
+          (if (or (not (in-ranges (list (list tt 1 65535) (list dim 16 65536) (list i 128 65536) (list e 1 512)
+                                        (list k 1 16))))
+                  (not (= (mod dim 16) 0)) (not (= (mod i 128) 0))
+                  (not (fits-all ss 17 (list (list 0 8 (* tk i)) (list 1 3 (* e (w4t-words dim i)))
+                                             (list 2 0 (* (* e dim) (/ i 128))) (list 3 2 tk) (list 4 0 tk)
+                                             (list 7 0 (* tk dim) t) (list 8 8 (* tt dim)))))
+                  (not (groups-ok ss 5 e tk nil)) (not (clear-p ss '(7 8) '(0 1 2 3 4 5 6))))
+            (bad "KIMI_MOE_W4_DOWN_ACC: invalid dims, slots, alignment, or aliasing")
+            (seq-ok
+              (ensure-module drv s "qwen3_moe") (pin drv s ss)
+              (if grouped
+                (seq-ok (launch drv s "qwen3_moe" "q3_moe_w4_down_tc" (ceil-div (/ dim 8) 4) e 128
+                                (append (ptrs ss '(0 1 2 4 5 6 7)) (u32s d)))
+                        (launch drv s "qwen3_moe" "q3_moe_reduce_topk_bf16" (ceil-div dim 256) tt 256
+                                (append (ptrs ss '(7 8)) (u32s (list tt dim k)))))
+                (launch drv s "qwen3_moe" "q3_moe_w4_down_acc_direct" (/ dim 8) tt 128
+                        (append (ptrs ss '(0 1 2 3 4 8)) (u32s d))))))))))
+
+  ;; ---- Llama-4 ----
+
+  ;; True for up to 128 query heads that the key-value heads divide.
+  (def- l4-heads-ok ((hq int) (hkv int)) -> bool
+    (and (>= hq 1) (<= hq 128) (>= hkv 1) (<= hkv 128) (= (mod hq hkv) 0)))
+
+  ;; L4_QKV_PREP qkv cos sin pos slots q_out kc vc T hq hkv P flags floor_scale attn_scale eps.
+  (def- (l4-qkv !e) ((drv (FlDrv !e)) (s FlSession) (a (list str))) -> (pair sym any) !e
+    (let ((ss (slots drv a 8 nil)) (d (ints a 8 5)) (fs (cast-token (nth 13 a) 1.0 nil 1.0e9))
+          (as (cast-token (nth 14 a) -1000.0 nil 1000.0)) (eps (unit-token (nth 15 a) nil)))
+      (if (or (slots-bad-p ss) (null d) (null fs) (null as) (null eps))
+        (bad "L4_QKV_PREP bad args")
+        (let* ((tt (nth 0 d)) (hq (nth 1 d)) (hkv (nth 2 d)) (p (nth 3 d))
+               (rows (if (l4-heads-ok hq hkv) (pool-rows (nth 6 ss) (* hkv 2048) 16) 0)))
+          (if (or (not (in-ranges (list (list tt 1 1048576) (list p 1 4194304) (list (nth 4 d) 0 7)
+                                        (list rows 1 2147483647))))
+                  (not (= (tensorslot-numel (nth 7 ss)) (tensorslot-numel (nth 6 ss))))
+                  (not (fits-all ss 16 (list (list 0 8 (* (* tt (+ hq (* 2 hkv))) 128)) (list 1 0 (* p 64))
+                                             (list 2 0 (* p 64))
+                                             (list 3 2 tt) (list 4 2 tt) (list 5 8 (* (* tt hq) 128)) (list 6 8 1)
+                                             (list 7 8 1))))
+                  (not (clear-p ss '(5 6 7) '(0 1 2 3 4))))
+            (bad "L4_QKV_PREP: invalid dims, slot dtype/size/alignment, or output aliasing")
+            (run-pinned drv s ss "llama4" "l4_qkv_prep" tt 1 128
+                        (append (ptrs ss '(0 1 2 3 4 5 6 7)) (u32s (list hq hkv p rows (nth 4 d))) (f32-arg fs)
+                                (f32-arg as)
+                                (f32-arg eps))))))))
+
+  ;; L4_CHUNK_TABLE bt alen bt_out len_out B mbps chunk.
+  (def- (l4-chunk !e) ((drv (FlDrv !e)) (s FlSession) (a (list str))) -> (pair sym any) !e
+    (let ((ss (slots drv a 4 nil)) (d (ints a 4 3)))
+      (if (or (slots-bad-p ss) (null d))
+        (bad "L4_CHUNK_TABLE bad args")
+        (let* ((b (nth 0 d)) (n (* b (nth 1 d))))
+          (if (or (not (in-ranges (list (list b 1 1024) (list (nth 1 d) 1 16777216) (list (nth 2 d) 16 67108864))))
+                  (not (= (mod (nth 2 d) 16) 0))
+                  (not (fits-all ss 16 (list (list 0 2 n) (list 1 2 b) (list 2 2 n) (list 3 2 b))))
+                  (not (clear-p ss '(2 3) '(0 1))))
+            (bad "L4_CHUNK_TABLE: invalid dims, slot dtype/size/alignment, or output aliasing")
+            (run-pinned drv s ss "llama4" "l4_chunk_table" b 1 128 (append (ptrs ss '(0 1 2 3)) (u32s (cdr d)))))))))
+
+  ;; L4_ATTN q kc vc bt rowseq pos out T hq hkv mbps nseq chunk scale. The block has one warp for each query head of a
+  ;; key-value head, up to eight.
+  (def- (l4-attn !e) ((drv (FlDrv !e)) (s FlSession) (a (list str))) -> (pair sym any) !e
+    (let ((ss (slots drv a 7 nil)) (d (ints a 7 6)) (scale (scale-log2 (nth 13 a) 1000.0)))
+      (if (or (slots-bad-p ss) (null d) (null scale))
+        (bad "L4_ATTN bad args")
+        (let* ((tt (nth 0 d)) (hq (nth 1 d)) (hkv (nth 2 d)) (mbps (nth 3 d)) (nseq (nth 4 d))
+               (rows (if (l4-heads-ok hq hkv) (pool-rows (nth 1 ss) (* hkv 2048) 16) 0)))
+          (if (or (not (in-ranges (list (list tt 1 4194304) (list mbps 1 16777216) (list (* mbps 16) 16 2147483647)
+                                        (list nseq 1 4096) (list (nth 5 d) 0 67108864)
+                                        (list (/ rows 16) 1 2147483647))))
+                  (not (= (tensorslot-numel (nth 2 ss)) (tensorslot-numel (nth 1 ss))))
+                  (not (fits-all ss 16 (list (list 0 8 (* (* tt hq) 128)) (list 1 8 1) (list 2 8 1)
+                                             (list 3 2 (* nseq mbps))
+                                             (list 4 2 tt) (list 5 2 tt) (list 6 8 (* (* tt hq) 128)))))
+                  (not (clear-p ss '(6) '(0 1 2 3 4 5))))
+            (bad "L4_ATTN: invalid dims, slot dtype/size/alignment, or output aliasing")
+            (run-pinned drv s ss "llama4" "l4_attn" (ceil-div tt 16) hkv (fx* 32 (if (> (/ hq hkv) 8) 8 (fx/ hq hkv)))
+                        (append (ptrs ss '(0 1 2 3 4 5 6)) (u32s (list tt hq hkv mbps nseq (/ rows 16) (nth 5 d)))
+                                (f32-arg scale))))))))
+
+  ;; L4_ROUTE logits x xs ids wts T E D K. Each token goes to one expert, so K is 1.
+  (def- (l4-route !e) ((drv (FlDrv !e)) (s FlSession) (a (list str))) -> (pair sym any) !e
+    (let ((ss (slots drv a 5 nil)) (d (ints a 5 4)))
+      (if (or (slots-bad-p ss) (null d))
+        (bad "L4_ROUTE bad args")
+        (let ((tt (nth 0 d)) (e (nth 1 d)) (dim (nth 2 d)))
+          (if (or (not (in-ranges (list (list tt 1 16777216) (list e 1 256) (list dim 8 65536) (list (nth 3 d) 1 1))))
+                  (not (= (mod dim 8) 0))
+                  (not (fits-all ss 16 (list (list 0 0 (* tt e)) (list 1 8 (* tt dim)) (list 2 8 (* tt dim))
+                                             (list 3 2 tt)
+                                             (list 4 0 tt))))
+                  (not (clear-p ss '(2 3 4) '(0 1))))
+            (bad "L4_ROUTE: invalid dims, slot dtype/size/alignment, or output aliasing")
+            (run-pinned drv s ss "llama4" "l4_route" tt 1 256 (append (ptrs ss '(0 1 2 3 4)) (u32s (list e dim)))))))))
+
+  ;; ---- Vision ----
+
+  ;; Launches a vision kernel whose arguments are its slots, its integers and more.
+  (def- (run-vlm !e) ((drv (FlDrv !e)) (s FlSession) (ss (list any)) (d (list int)) (more (list any)) (kernel str)
+                      (gx int)
+                      (gy int) (bx i64)) -> (pair sym any) !e
+    (launch drv s "vlm" kernel gx gy bx (append (ptrs ss (count-up 0 (length ss))) (u32s d) more)))
+
+  ;; The integers i to n - 1.
+  (def- count-up ((i i64) (n i64)) -> (list i64)
+    (if (fx>= i n) nil (cons i (count-up (fx+ i 1) n))))
+
+  ;; Refusal of a vision verb.
+  (def- vlm-bad ((verb str)) -> (pair sym any) (bad (cat verb ": dtype/shape/aliasing/range mismatch")))
+
+  ;; Refusal of a vision verb with a token that does not parse.
+  (def- vlm-token ((verb str)) -> (pair sym any) (bad (cat verb ": bad integer, float or slot handle")))
+
+  ;; VLM_PATCHIFY_RGB_BF16 rgb patches H W patch_size temporal_patch merge.
+  (def- (vlm-patchify !e) ((drv (FlDrv !e)) (s FlSession) (a (list str)) (verb str)) -> (pair sym any) !e
+    (let ((d (ints a 2 5)) (ss (slots drv a 2 nil)))
+      (if (or (null d) (slots-bad-p ss))
+        (vlm-token verb)
+        (let ((h (nth 0 d)) (w (nth 1 d)) (p (nth 2 d)) (tp (nth 3 d)) (g (nth 4 d)))
+          (if (or (not (in-ranges (list (list h 1 16384) (list w 1 16384) (list p 1 64) (list tp 1 8) (list g 1 8))))
+                  (not (= (mod h (* p g)) 0)) (not (= (mod w (* p g)) 0))
+                  (not (fits-all ss 1 (list (list 0 9 (* (* h w) 3))
+                                            (list 1 8 (* (* (/ h p) (/ w p)) (* (* 3 tp) (* p p)))))))
+                  (not (clear-p ss '(0) '(1))))
+            (vlm-bad verb)
+            (run-vlm drv s ss d nil "vlm_patchify_rgb_bf16" (* (/ h p) (/ w p)) 1 256))))))
+
+  ;; VLM_ADD_POS_EMBED_BF16 x pos_embed grid_t grid_h grid_w merge side D.
+  (def- (vlm-pos !e) ((drv (FlDrv !e)) (s FlSession) (a (list str)) (verb str)) -> (pair sym any) !e
+    (let ((d (ints a 2 6)) (ss (slots drv a 2 nil)))
+      (if (or (null d) (slots-bad-p ss))
+        (vlm-token verb)
+        (let* ((gt (nth 0 d)) (gh (nth 1 d)) (gw (nth 2 d)) (g (nth 3 d)) (side (nth 4 d)) (dim (nth 5 d))
+               (n (* (* gt gh) gw)))
+          (if (or (not (in-ranges (list (list gt 1 64) (list gh 1 1024) (list gw 1 1024) (list g 1 8) (list side 1 256)
+                                        (list dim 1 8192))))
+                  (not (= (mod gh g) 0)) (not (= (mod gw g) 0))
+                  (not (fits-all ss 1 (list (list 0 8 (* n dim)) (list 1 8 (* (* side side) dim)))))
+                  (not (clear-p ss '(0) '(1))))
+            (vlm-bad verb)
+            (run-vlm drv s ss d nil "vlm_add_pos_embed_bf16" n 1 256))))))
+
+  ;; VLM_VIT_QKV_ROPE_PAD_BF16 qkv cos sin q_pad k_pad v_pad N H D D_pad.
+  (def- (vlm-qkv !e) ((drv (FlDrv !e)) (s FlSession) (a (list str)) (verb str)) -> (pair sym any) !e
+    (let ((d (ints a 6 4)) (ss (slots drv a 6 nil)))
+      (if (or (null d) (slots-bad-p ss))
+        (vlm-token verb)
+        (let* ((n (nth 0 d)) (h (nth 1 d)) (dim (nth 2 d)) (wide (nth 3 d)) (tab (* n (/ dim 2)))
+               (pad (* (* h n) wide)))
+          (if (or (not (in-ranges (list (list n 1 65535) (list h 1 256) (list dim 4 128) (list wide dim 128))))
+                  (not (= (mod dim 2) 0))
+                  (not (fits-all ss 1 (list (list 0 8 (* (* (* n 3) h) dim)) (list 1 0 tab) (list 2 0 tab)
+                                            (list 3 8 pad)
+                                            (list 4 8 pad) (list 5 8 pad))))
+                  (not (clear-p ss '(3 4 5) '(0 1 2))))
+            (vlm-bad verb)
+            (run-vlm drv s ss d nil "vlm_vit_qkv_rope_pad_bf16" n h 128))))))
+
+  ;; VLM_VIT_ATTN_UNPAD_BF16 o_pad out N H D D_pad.
+  (def- (vlm-unpad !e) ((drv (FlDrv !e)) (s FlSession) (a (list str)) (verb str)) -> (pair sym any) !e
+    (let ((d (ints a 2 4)) (ss (slots drv a 2 nil)))
+      (if (or (null d) (slots-bad-p ss))
+        (vlm-token verb)
+        (let ((n (nth 0 d)) (h (nth 1 d)) (dim (nth 2 d)) (wide (nth 3 d)))
+          (if (or (not (in-ranges (list (list n 1 65535) (list h 1 256) (list dim 1 128) (list wide dim 128))))
+                  (not (fits-all ss 1 (list (list 0 8 (* (* h n) wide)) (list 1 8 (* (* n h) dim)))))
+                  (not (clear-p ss '(0) '(1))))
+            (vlm-bad verb)
+            (run-vlm drv s ss d nil "vlm_vit_attn_unpad_bf16" n h 128))))))
+
+  ;; VLM_MROPE_GATHER pos_3d cos_tab sin_tab cos_out sin_out S half max_ctx sec_h sec_w.
+  (def- (vlm-mrope !e) ((drv (FlDrv !e)) (s FlSession) (a (list str)) (verb str)) -> (pair sym any) !e
+    (let ((d (ints a 5 5)) (ss (slots drv a 5 nil)))
+      (if (or (null d) (slots-bad-p ss))
+        (vlm-token verb)
+        (let* ((n (nth 0 d)) (half (nth 1 d)) (ctx (nth 2 d)) (tab (* ctx half)) (rows (* n half)))
+          (if (or (not (in-ranges (list (list n 1 65535) (list half 1 2048) (list ctx 1 2147483647)
+                                        (list (nth 3 d) 0 half)
+                                        (list (nth 4 d) 0 half))))
+                  (not (fits-all ss 1 (list (list 0 2 (* 3 n)) (list 1 0 tab) (list 2 0 tab) (list 3 0 rows)
+                                            (list 4 0 rows))))
+                  (not (clear-p ss '(3 4) '(0 1 2))))
+            (vlm-bad verb)
+            (run-vlm drv s ss d nil "vlm_mrope_gather" n 1 128))))))
+
+  ;; VLM_SCATTER_BF16 dst src indices K S D mode. Mode 0 replaces rows and mode 1 adds to them.
+  (def- (vlm-scatter !e) ((drv (FlDrv !e)) (s FlSession) (a (list str)) (verb str)) -> (pair sym any) !e
+    (let ((d (ints a 3 4)) (ss (slots drv a 3 nil)))
+      (if (or (null d) (slots-bad-p ss))
+        (vlm-token verb)
+        (let ((k (nth 0 d)) (n (nth 1 d)) (dim (nth 2 d)))
+          (if (or (not (in-ranges (list (list k 1 65535) (list n 1 2147483647) (list dim 1 16384)
+                                        (list (nth 3 d) 0 1))))
+                  (not (fits-all ss 1 (list (list 0 8 (* n dim)) (list 1 8 (* k dim)) (list 2 2 k))))
+                  (not (clear-p ss '(0) '(1 2))))
+            (vlm-bad verb)
+            (run-vlm drv s ss d nil "vlm_scatter_bf16" k 1 256))))))
+
+  ;; VLM_ROPE_GATHER_DELTA pos deltas cos_tab sin_tab cos_rows sin_rows B half max_ctx.
+  (def- (vlm-delta !e) ((drv (FlDrv !e)) (s FlSession) (a (list str)) (verb str)) -> (pair sym any) !e
+    (let ((d (ints a 6 3)) (ss (slots drv a 6 nil)))
+      (if (or (null d) (slots-bad-p ss))
+        (vlm-token verb)
+        (let* ((b (nth 0 d)) (half (nth 1 d)) (tab (* (nth 2 d) half)) (rows (* b half)))
+          (if (or (not (in-ranges (list (list b 1 65535) (list half 1 2048) (list (nth 2 d) 1 2147483647))))
+                  (not (fits-all ss 1 (list (list 0 2 b) (list 1 2 b) (list 2 0 tab) (list 3 0 tab) (list 4 0 rows)
+                                            (list 5 0 rows))))
+                  (not (clear-p ss '(4 5) '(0 1 2 3))))
+            (vlm-bad verb)
+            (run-vlm drv s ss d nil "vlm_rope_gather_delta" b 1 128))))))
+
+  ;; VLM_ADD_BF16 a b dst N. dst may be a or b.
+  (def- (vlm-add !e) ((drv (FlDrv !e)) (s FlSession) (a (list str)) (verb str)) -> (pair sym any) !e
+    (let ((d (ints a 3 1)) (ss (slots drv a 3 nil)))
+      (cond
+        ((or (null d) (slots-bad-p ss)) (vlm-token verb))
+        ((or (< (car d) 1) (not (fits-all ss 1 (list (list 0 8 (car d)) (list 1 8 (car d)) (list 2 8 (car d))))))
+         (vlm-bad verb))
+        (t (run-vlm drv s ss d nil "vlm_add_bf16" (ceil-div (car d) 256) 1 256)))))
+
+  ;; VLM_PREFILL_QKNORM_MROPE_KV_BF16 qkv qnw|0 knw|0 cos sin slots qo ko vo kc vc S Hq Hkv D bs eps.
+  (def- (vlm-prefill !e) ((drv (FlDrv !e)) (s FlSession) (a (list str)) (verb str)) -> (pair sym any) !e
+    (let ((d (ints a 11 5)) (eps (cast-token (nth 16 a) 0.0 nil nil)) (ss (slots drv a 11 '(1 2))))
+      (if (or (null d) (null eps) (slots-bad-p ss))
+        (vlm-token verb)
+        (let* ((n (nth 0 d)) (hq (nth 1 d)) (hkv (nth 2 d)) (dim (nth 3 d)) (bs (nth 4 d)) (heads (+ hq (* 2 hkv)))
+               (fine (in-ranges (list (list n 1 65535) (list hq 1 1024) (list hkv 1 1024) (list dim 2 4096)
+                                      (list bs 1 1024))))
+               (rows (if fine (pool-rows (nth 9 ss) (* (* hkv bs) dim) bs) 0)) (tab (* n (/ dim 2)))
+               (kv (* (* hkv n) dim)))
+          (if (or (< rows 1) (> rows 2147483647) (not (= (mod dim 2) 0))
+                  (not (fits-all ss 1 (list (list 0 8 (* (* n heads) dim)) (list 1 8 dim t) (list 2 8 dim t)
+                                            (list 3 0 tab)
+                                            (list 4 0 tab) (list 5 2 n) (list 6 8 (* (* hq n) dim)) (list 7 8 kv)
+                                            (list 8 8 kv))))
+                  (not (holds (nth 9 ss) 8 (* (* rows hkv) dim))) (not (holds (nth 10 ss) 8 (* (* rows hkv) dim)))
+                  (not (clear-p ss '(6 7 8 9 10) '(0 1 2 3 4 5))))
+            (vlm-bad verb)
+            (run-vlm drv s ss (list n hq hkv dim bs rows) (f32-arg eps) "vlm_prefill_qknorm_mrope_kv_bf16"
+                     (ceil-div (* n heads) 4) 1 128))))))
+
+  ;; Output layout from the optional last token of VLM_FLASH_FWD_D80: 0 for BHSD, 1 for bshd and 2 for tok72, or -1.
+  (def- d80-layout ((a (list str))) -> i64
+    (cond ((fx= (length a) 13) 0) ((equal (nth 13 a) "bshd") 1) ((equal (nth 13 a) "tok72") 2) (t -1)))
+
+  ;; VLM_FLASH_FWD_D80 q k v o lse norm|0 B Hq Hkv Sq Sk scale causal [tok72|bshd]. The scale is an f32 token. The
+  ;; 128-row kernel serves long plain queries, and the 64-row kernel the rest.
+  (def- (vlm-d80 !e) ((drv (FlDrv !e)) (s FlSession) (m any) (a (list str)) (verb str)) -> (pair sym any) !e
+    (let ((d (ints a 6 5)) (causal (ints a 12 1)) (scale (parse-f32-once (nth 11 a))) (ss (slots drv a 5 nil))
+          (norm (slot-one drv (nth 5 a) t)))
+      (cond
+        ((or (null d) (null causal) (null scale))
+         (bad (cat verb " expects q k v o lse norm B Hq Hkv Sq Sk scale(>0) causal [tok72|bshd]")))
+        ((or (slots-bad-p ss) (null (parse-u64 (nth 5 a)))) (bad (cat verb ": invalid or stale slot handle")))
+        ((eq norm 'bad) (err "ERR_STALE_HANDLE" (cat verb ": stale norm handle")))
+        ((not (d80-ok (append ss (list norm)) d (car causal) scale (d80-layout a)))
+         (bad (cat verb ": invalid args/dtype/shape/alignment/aliasing")))
+        (t (seq-ok (pin drv s (append ss (list norm)))
+                   (d80-run drv s m (append ss (list norm)) d (car causal) scale (d80-layout a)))))))
+
+  ;; Checks a D=80 attention request. The largest scale keeps scale * log2(e) finite in f32.
+  (def- d80-ok ((ss (list any)) (d (list int)) (causal i64) (scale i64) (layout i64)) -> bool
+    (let* ((b (nth 0 d)) (hq (nth 1 d)) (hkv (nth 2 d)) (sq (nth 3 d)) (sk (nth 4 d)) (n (* (* b hq) sq))
+           (kv (* (* (* b hkv) sk) 80)))
+      (and (in-ranges (list (list b 1 65535) (list hq 1 65535) (list hkv 1 hq) (list sq 1 16777215) (list sk 1 16777215)
+                            (list causal 0 1) (list (* b hq) 1 65535) (list scale 1 2133946903)))
+           (= (mod hq hkv) 0)
+           (fits-all ss 1 (list (list 0 8 (* n 80)) (list 1 8 kv) (list 2 8 kv)
+                                (list 3 8 (* n (if (fx= layout 2) 72 80)))
+                                (list 4 0 n) (list 5 0 (* n 2) t)))
+           (aligned-p ss '(0 1 2) 16) (aligned-p ss '(3 4 5) 4) (clear-p ss '(3 4 5) '(0 1 2)))))
+
+  ;; True when the pointers of the slots at the positions are multiples of n. An absent slot counts as aligned.
+  (def- aligned-p ((ss (list any)) (at-pos (list i64)) (n i64)) -> bool
+    (or (null at-pos) (and (= (mod (ptr-of (nth (car at-pos) ss)) n) 0) (aligned-p ss (cdr at-pos) n))))
+
+  ;; Launches the 128-row or the 64-row D=80 kernel.
+  (def- (d80-run !e) ((drv (FlDrv !e)) (s FlSession) (m any) (ss (list any)) (d (list int)) (causal i64) (scale i64)
+                      (layout i64)) -> (pair sym any) !e
+    (let* ((bh (* (nth 0 d) (nth 1 d))) (groups (/ (nth 1 d) (nth 2 d))) (sq (nth 3 d)) (sk (nth 4 d)) (hq (nth 1 d))
+           (wide "vlm_flash_fwd_bf16_d80_bm128"))
+      (if (and (has-kernel m wide) (fx= causal 0) (= groups 1) (not (fx= layout 1)) (>= sq 1024))
+        (launch-in drv s m wide (list (ceil-div sq 128) bh 1) '(256 1 1) 67584
+                   (append (ptrs ss '(0 1 2 3 4)) (u32s (list sq sk hq)) (f32-arg scale) (ptrs ss '(5))
+                           (u32s (list (if (fx= layout 2) 1 0)))))
+        (launch-in drv s m "vlm_flash_fwd_bf16_d80" (list (ceil-div sq 64) bh 1) '(128 1 1) 45056
+                   (append (ptrs ss '(0 1 2 3 4)) (u32s (list sq sk hq groups)) (f32-arg scale) (u32s (list causal))
+                           (ptrs ss '(5)) (u32s (list layout)))))))
+
+  ;; ---- Verbs ----
+
+  ;; Every verb with its number of arguments. VLM_FLASH_FWD_D80 also takes a layout as a 14th argument.
+  (def cuda-frontier-llms-verbs () -> (list (pair str i64))
+    '(("L3_PREPARE" . 0) ("L3_PLAN" . 3) ("L3_W4_GEMM" . 11) ("L3_W4_DEQUANT" . 5) ("L3_STEP_PREP" . 15)
+      ("L3_ROPE_TABLE" . 5) ("L3_RANDN" . 5) ("L3_TRIM_POOL" . 0) ("L3_COPY_I32" . 4) ("L3_ADD_RMSNORM_BF16" . 8)
+      ("L3_ROPE_KV_WRITE_BF16" . 12) ("L3_ROPE_KV_WRITE_INT8" . 14) ("L3_ROPE_KV_WRITE_FP8" . 14)
+      ("L3_SWIGLU_FUSED_BF16" . 4) ("L3_ROPE_TABLE_LLAMA3" . 9)
+      ("DS_PREPARE" . 0) ("DS_YARN_TABLE" . 12) ("DS_MLA_PREP" . 13) ("DS_MLA_ATTN" . 19) ("DS_ROUTE" . 11)
+      ("DS_ARGMAX_PART" . 6) ("DS_ARGMAX_FINAL" . 4) ("DS_W4_UNPACK_F32" . 5) ("DS_LOAD_WINDOW" . 4)
+      ("DS_LOAD_MOE_W4" . 12) ("DS_ADD_RMSNORM" . 8) ("DS_MOE_GU_W4" . 10)
+      ("KIMI_PREPARE" . 0) ("DS_FP8_TO_BF16" . 5) ("DS_FP8_TO_W4T" . 6) ("KIMI_LOAD_WINDOW" . 4)
+      ("KIMI_LOAD_MOE_FP8_W4" . 12) ("KIMI_ROUTE" . 11) ("KIMI_ROUTER_GEMV" . 6) ("KIMI_MOE_GU_W4" . 10)
+      ("KIMI_MOE_W4_GATE_UP_SILU" . 12) ("KIMI_MOE_W4_DOWN_ACC" . 14) ("KIMI_EMBED_VP" . 7)
+      ("L4_PREPARE" . 0) ("L4_ROPE_TABLE" . 5) ("L4_QKV_PREP" . 16) ("L4_CHUNK_TABLE" . 7) ("L4_ATTN" . 14)
+      ("L4_ROUTE" . 9) ("L4_LOAD_W4" . 12)
+      ("Q3VL_PREPARE" . 0) ("Q3VL_LOAD_MOE_FUSED_W4" . 12)
+      ("VLM_PREPARE" . 0) ("VLM_PATCHIFY_RGB_BF16" . 7) ("VLM_ADD_POS_EMBED_BF16" . 8) ("VLM_VIT_ROPE_TABLE" . 8)
+      ("VLM_VIT_QKV_ROPE_PAD_BF16" . 10) ("VLM_VIT_ATTN_UNPAD_BF16" . 6) ("VLM_MROPE_GATHER" . 10)
+      ("VLM_SCATTER_BF16" . 7) ("VLM_ROPE_GATHER_DELTA" . 9) ("VLM_ADD_BF16" . 4)
+      ("VLM_PREFILL_QKNORM_MROPE_KV_BF16" . 17) ("VLM_FLASH_FWD_D80" . 13)))
+
+  ;; First items of pairs.
+  (def- firsts ((ps (list (pair str i64)))) -> (list str)
+    (if (null ps) nil (cons (car (car ps)) (firsts (cdr ps)))))
+
+  ;; The 59 verb names.
+  (def cuda-frontier-llms-verb-names () -> (list str) (firsts (cuda-frontier-llms-verbs)))
+
+  ;; Number of arguments of a verb, or -1 for a verb of another module.
+  (def cuda-frontier-llms-arity ((verb str)) -> i64
+    (let ((r (assoc verb (cuda-frontier-llms-verbs)))) (if (null r) -1 (cdr r))))
+
+  ;; 'frontier for one of the 59 verbs, else nil. Only exact names match, so other modules can own verbs that start
+  ;; alike.
+  (def cuda-frontier-llms-verb-owner ((verb str)) -> (? sym)
+    (if (null (assoc verb (cuda-frontier-llms-verbs))) nil 'frontier))
+
+  ;; Adds names to a table from verbs to owners. A verb that already has an entry raises, whoever added it.
+  (def- add-tags ((reg (map str any)) (names (list str))) -> (map str any)
+    (cond
+      ((null names) reg)
+      ((has reg (car names)) (error (cat "verb registered twice: " (car names))))
+      (t (add-tags (map-put reg (car names) 'frontier) (cdr names)))))
+
+  ;; Adds the 59 verbs to a table from exact verbs to owner symbols, and returns the new table. The table holds no
+  ;; handlers: the wire layer switches on the owner and calls cuda-frontier-llms-try-dispatch.
+  (def cuda-frontier-llms-register-tags! ((reg (map str any))) -> (map str any)
+    (add-tags reg (cuda-frontier-llms-verb-names)))
+
+  ;; The modules with their emitters and kernels, for the driver's PTX source.
+  (def cuda-frontier-llms-ptx-modules () -> (list (list any)) (frontier-ptx-modules))
+
+  ;; Loads modules in order.
+  (def- (prepare !e) ((drv (FlDrv !e)) (s FlSession) (keys (list str))) -> (pair sym any) !e
+    (if (null keys) (ok "") (seq-ok (ensure-module drv s (car keys)) (prepare drv s (cdr keys)))))
+
+  ;; Runs a Llama-3 verb.
+  (def- (run-l3 !e) ((drv (FlDrv !e)) (s FlSession) (verb str) (a (list str))) -> (pair sym any) !e
+    (cond
+      ((equal verb "L3_ADD_RMSNORM_BF16") (l3-rmsnorm drv s a))
+      ((equal verb "L3_ROPE_KV_WRITE_BF16") (l3-rope-kv drv s a verb "l3_rope_kv_write_bf16" nil))
+      ((equal verb "L3_ROPE_KV_WRITE_INT8") (l3-rope-kv drv s a verb "l3_rope_kv_write_int8" t))
+      ((equal verb "L3_ROPE_KV_WRITE_FP8") (l3-rope-kv drv s a verb "l3_rope_kv_write_fp8" t))
+      ((equal verb "L3_W4_GEMM") (l3-gemm drv s a))
+      ((equal verb "L3_SWIGLU_FUSED_BF16") (l3-swiglu drv s a))
+      ((equal verb "L3_STEP_PREP") (l3-step drv s a))
+      ((equal verb "L3_W4_DEQUANT") (l3-dequant drv s a))
+      ((equal verb "L3_RANDN") (l3-randn drv s a))
+      ((equal verb "L3_COPY_I32") (l3-copy drv s a))
+      ((equal verb "L3_PLAN") (l3-plan s a))
+      ((equal verb "L3_TRIM_POOL") (l3-trim drv s))
+      ((equal verb "L3_ROPE_TABLE") (rope-table-l3 drv s a nil))
+      ((equal verb "L3_ROPE_TABLE_LLAMA3") (rope-table-l3 drv s a t))
+      (t (prepare drv s '("llama3" "w4t")))))
+
+  ;; Runs a DeepSeek verb.
+  (def- (run-ds !e) ((drv (FlDrv !e)) (s FlSession) (verb str) (a (list str))) -> (pair sym any) !e
+    (cond
+      ((equal verb "DS_MLA_PREP") (ds-prep drv s a))
+      ((equal verb "DS_MLA_ATTN") (ds-attn drv s a))
+      ((equal verb "DS_ROUTE") (moe-route drv s a nil))
+      ((equal verb "DS_ADD_RMSNORM") (ds-rmsnorm drv s a))
+      ((equal verb "DS_MOE_GU_W4") (moe-gu drv s a nil))
+      ((equal verb "DS_ARGMAX_PART") (ds-argmax-part drv s a))
+      ((equal verb "DS_ARGMAX_FINAL") (ds-argmax-final drv s a))
+      ((equal verb "DS_W4_UNPACK_F32") (ds-unpack drv s a))
+      ((equal verb "DS_FP8_TO_BF16") (fp8-to-bf16 drv s a))
+      ((equal verb "DS_FP8_TO_W4T") (load-fp8-to-w4t drv s a))
+      ((equal verb "DS_LOAD_WINDOW") (load-ds-window drv s a))
+      ((equal verb "DS_LOAD_MOE_W4") (load-ds-moe-w4 drv s a))
+      ((equal verb "DS_YARN_TABLE") (rope-table-yarn drv s a))
+      (t (prepare drv s '("deepseek_mla")))))
+
+  ;; Runs a Kimi verb.
+  (def- (run-kimi !e) ((drv (FlDrv !e)) (s FlSession) (verb str) (a (list str))) -> (pair sym any) !e
+    (cond
+      ((equal verb "KIMI_ROUTE") (moe-route drv s a t))
+      ((equal verb "KIMI_ROUTER_GEMV") (kimi-gemv drv s a))
+      ((equal verb "KIMI_MOE_GU_W4") (moe-gu drv s a t))
+      ((equal verb "KIMI_MOE_W4_GATE_UP_SILU") (kimi-gate-up drv s a))
+      ((equal verb "KIMI_MOE_W4_DOWN_ACC") (kimi-down drv s a))
+      ((equal verb "KIMI_EMBED_VP") (kimi-embed drv s a))
+      ((equal verb "KIMI_LOAD_WINDOW") (load-kimi-window drv s a))
+      ((equal verb "KIMI_LOAD_MOE_FP8_W4") (load-kimi-moe drv s a))
+      (t (prepare drv s '("kimi_fp8" "deepseek_mla" "qwen3_moe")))))
+
+  ;; Runs a Llama-4 verb.
+  (def- (run-l4 !e) ((drv (FlDrv !e)) (s FlSession) (verb str) (a (list str))) -> (pair sym any) !e
+    (cond
+      ((equal verb "L4_QKV_PREP") (l4-qkv drv s a))
+      ((equal verb "L4_ATTN") (l4-attn drv s a))
+      ((equal verb "L4_ROUTE") (l4-route drv s a))
+      ((equal verb "L4_CHUNK_TABLE") (l4-chunk drv s a))
+      ((equal verb "L4_ROPE_TABLE") (rope-table-l4 drv s a))
+      ((equal verb "L4_LOAD_W4") (load-l4-w4 drv s a))
+      (t (prepare drv s '("llama4")))))
+
+  ;; Runs a vision verb.
+  (def- (run-vision !e) ((drv (FlDrv !e)) (s FlSession) (verb str) (a (list str))) -> (pair sym any) !e
+    (cond
+      ((equal verb "VLM_FLASH_FWD_D80") (run-d80 drv s a verb))
+      ((equal verb "VLM_PREFILL_QKNORM_MROPE_KV_BF16") (vlm-prefill drv s a verb))
+      ((equal verb "VLM_ROPE_GATHER_DELTA") (vlm-delta drv s a verb))
+      ((equal verb "VLM_ADD_BF16") (vlm-add drv s a verb))
+      ((equal verb "VLM_SCATTER_BF16") (vlm-scatter drv s a verb))
+      ((equal verb "VLM_VIT_QKV_ROPE_PAD_BF16") (vlm-qkv drv s a verb))
+      ((equal verb "VLM_VIT_ATTN_UNPAD_BF16") (vlm-unpad drv s a verb))
+      ((equal verb "VLM_MROPE_GATHER") (vlm-mrope drv s a verb))
+      ((equal verb "VLM_PATCHIFY_RGB_BF16") (vlm-patchify drv s a verb))
+      ((equal verb "VLM_ADD_POS_EMBED_BF16") (vlm-pos drv s a verb))
+      ((equal verb "VLM_VIT_ROPE_TABLE") (rope-table-vit drv s a))
+      (t (prepare drv s '("vlm" "qwen3_moe" "llama3" "w4t")))))
+
+  ;; Runs VLM_FLASH_FWD_D80 on the module that VLM_PREPARE loaded. Any failure during a capture spoils the graph.
+  (def- (run-d80 !e) ((drv (FlDrv !e)) (s FlSession) (a (list str)) (verb str)) -> (pair sym any) !e
+    (let* ((m (loaded-module drv "vlm_flash_d80"))
+           (r (if (null m) (err "ERR_UNSUPPORTED" (cat verb ": call VLM_PREPARE first")) (vlm-d80 drv s m a verb))))
+      (progn (if (and (errp r) (flsession-capturing s)) (op drv 'cgraph-mark-failed! nil) nil) r)))
+
+  ;; Runs one of the 59 verbs on a supported device. The families do not share a first letter, and D covers the two FP8
+  ;; conversions of the Kimi header.
+  (def- (run-verb !e) ((drv (FlDrv !e)) (s FlSession) (verb str) (a (list str))) -> (pair sym any) !e
+    (cond
+      ((equal (sub verb 0 2) "L3") (run-l3 drv s verb a))
+      ((equal (sub verb 0 2) "L4") (run-l4 drv s verb a))
+      ((equal (sub verb 0 1) "D") (run-ds drv s verb a))
+      ((equal (sub verb 0 1) "K") (run-kimi drv s verb a))
+      ((equal (sub verb 0 1) "V") (run-vision drv s verb a))
+      ((equal verb "Q3VL_LOAD_MOE_FUSED_W4") (load-q3vl-moe drv s a))
+      (t (prepare drv s '("qwen3_vl_tp8")))))
+
+  ;; Answers a wire verb, or gives nil when it belongs to another module. A poisoned session refuses every verb before
+  ;; its arguments are read and before any other driver call. A wrong number of arguments is ERR_PARSE, and a device
+  ;; below sm_80 is ERR_UNSUPPORTED.
+  (def (cuda-frontier-llms-try-dispatch !e) ((drv (FlDrv !e)) (verb str) (a (list str))) -> (? (pair sym any)) !e
+    (let ((n (cuda-frontier-llms-arity verb)))
+      (if (< n 0)
+        nil
+        (let ((s (op drv 'session nil)))
+          (cond
+            ((flsession-poisoned s) (err "ERR_SESSION_POISONED" "session is poisoned"))
+            ((not (or (fx= (length a) n) (and (equal verb "VLM_FLASH_FWD_D80") (fx= (length a) 14)
+                                              (fx> (d80-layout a) 0))))
+             (err "ERR_PARSE" (cat verb " expects " (str n) " arguments")))
+            ((not (supported-p s))
+             (err "ERR_UNSUPPORTED" (cat verb " requires a real NVIDIA CUDA device with sm_80 or newer")))
+            (t (run-verb drv s verb a)))))))
+
+  ;; Ends the session's use of the modules, also in a poisoned session, where it only forgets them. It waits for the
+  ;; queued work before it unloads the modules of this subsystem, and leaves those of its siblings to them. The result
+  ;; is nil when that wait or an unload failed. Nothing more is unloaded then, and a later call can try again.
+  (def (cuda-frontier-llms-cleanup! !e) ((drv (FlDrv !e))) -> bool !e
+    (unload-modules drv (op drv 'session nil))))

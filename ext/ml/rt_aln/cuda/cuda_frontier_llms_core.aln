@@ -1,0 +1,688 @@
+;;; ext/ml/rt_aln/cuda/cuda_frontier_llms_core.aln -- Driver contract, parsing and launches of the frontier verbs.
+;;;
+;;; The driver is one operation function, (drv op args), that the wire layer writes as a static case on op. It is only
+;;; ever passed down as a parameter. No struct or map here holds a function, because the compiler rejects the closure
+;;; calls of the pure PTX emitters in any program that stores a function with effects.
+;;;
+;;; A fatal CUresult, such as 700 for an illegal address, leaves the CUDA context unusable. Each operation that gives an
+;;; rc runs through cu or cu-pair, which poison the session on a fatal one before the caller sees it. No operation
+;;; except 'session, 'poison! and 'cgraph-mark-failed! follows then, and modules and temporaries stay as they are. An
+;;; operation that gives no rc, such as 'alloc-dev, 'st-upload or 'streams-drain!, must poison the session itself.
+;;;
+;;; Operations. rc is a CUresult, where 0 is success, and result is (ok . value) or (err . RtErr).
+;;;   'session ()                           an FlSession snapshot, read again after a failed call
+;;;   'poison! ()                           marks the session poisoned
+;;;   'state-get (key), 'state-put! (key v) per-session data, which here is one FlMod for each loaded module
+;;;   'has-op? (op)                         tells whether the driver found an optional CUDA symbol: 'cu-func-set-attr,
+;;;                                         'cu-memcpy-dtod-async, 'cu-memcpy-htod-async or 'cu-memset-d32-async
+;;;   'tensor (handle)                      a TensorSlot, or nil for a stale handle
+;;;   'cu-module-load (key)                 (rc . module). The driver emits the PTX of the key, as frontier-ptx-modules
+;;;                                         tells. For a key of shared-module-p it gives the module of the sibling
+;;;                                         subsystem, which stays its owner and unloads it
+;;;   'cu-module-get-fn (module name)       (rc . function)
+;;;   'cu-module-unload (module)            rc. Never called for a shared module, and for one whose kernels ran only
+;;;                                         after the streams have drained
+;;;   'defer-stuck-handle! (module)         keeps a module that a capture may still use
+;;;   'cu-func-set-attr (function attr v)   rc
+;;;   'cu-launch (function gx gy gz bx by bz smem stream args) rc
+;;;   'cu-memset-d32-async (ptr value count stream) rc
+;;;   'cu-memcpy-dtod-async (dst src bytes stream)  rc
+;;;   'cu-memcpy-htod-async (dst text stream)       rc
+;;;   'read-u32 (ptr stream)                (rc-of-copy rc-of-sync value). A copy that failed gets no sync
+;;;   'cu-sync ()                           rc of rt_cuda_sync, which can poison the session itself
+;;;   'alloc-dev (bytes)                    (ptr . capacity), or nil when out of memory
+;;;   'free-dev (ptr capacity)              returns a temporary to the pool. Not called in a poisoned session, where
+;;;                                         the GPU may still use it. It is then lost with the session
+;;;   'streams-drain! (), 'pool-trim! ()    whether every stream drained, and the bytes that the pool gave back
+;;;   'capture-slots (handles)              result. Pins the slots to the graph being captured
+;;;   'cgraph-mark-failed! (), 'launches++! ()
+;;;   'st-open? (fid), 'st-find (fid key)   whether a checkpoint is open, and an StTensor by name or index, or nil
+;;;   'st-read (fid shard off bytes)        result with the text of a file range
+;;;   'st-upload (fid shard off bytes dst)  result
+;;;   'st-upload-strided (fid shard off rows pitch col bytes dst) result. The rows are dense at dst
+;;;   'st-loaded! (count)                   counts loaded tensors
+;;;
+;;; A launch argument is (ptr p), (u64 n), (u32 n), (i32 n) or (f32bits b). Handles, pointers and sizes are exact
+;;; integers, so nothing wraps between a check and a launch. Predicates give t or nil. 0 is true in Alien, so the driver
+;;; must not answer with a C boolean, and this code compares integers with 0. A zero handle, pointer, module or function
+;;; never gets to the driver, except as a kernel argument that means an absent buffer.
+
+(module cuda_frontier_llms_core
+  (import str :only (repeat))
+  (export RtErr make-rterr rterr-p rterr-code rterr-msg
+          TensorSlot make-tensorslot tensorslot-p tensorslot-handle tensorslot-dtype tensorslot-numel tensorslot-nbytes
+          tensorslot-shape tensorslot-is-cuda tensorslot-host-ptr tensorslot-dev-ptr tensorslot-pinned
+          StTensor make-sttensor sttensor-p sttensor-name sttensor-dtype sttensor-shape sttensor-shard sttensor-off
+          FlSession make-flsession flsession-p flsession-is-cuda flsession-loaded flsession-mock flsession-sm-arch
+          flsession-capturing flsession-stuck flsession-poisoned flsession-sms flsession-stream
+          FlDrv op cu cu-pair fatal-p ok err err-now errp let-ok seq-ok bad supported-p poisoned-now
+          parse-u64 parse-i64 parse-i32 parse-f64 parse-f32-once f32-bits-finite-p f32-bits fmt-g9
+          slots ints slot-one slots-bad-p present ptr-of handles-of
+          dtype-size fits fits-all overlaps clear-p same-slot-p aliased-p drop-n ceil-div imin imax w4t-words
+          ptrs u32s f32-arg
+          frontier-ptx-modules shared-module-p loaded-module has-kernel ensure-module unload-modules launch launch-in
+          alloc-temps free-temps
+          dist-timeout sync-result join-result sync-ok)
+
+  ;; ---- Records ----
+
+  ;; One wire error: the exact code and a message.
+  (struct RtErr (code str) (msg str))
+
+  ;; Tensor view of the core runtime. Dtype codes follow RtDtype: f32 0, f64 1, i32 2, u32 3, i64 4, u64 5, bool 6,
+  ;; f16 7, bf16 8, u8 9.
+  (struct TensorSlot
+    (handle int) (dtype i64) (numel int) (nbytes int) (shape (list int)) (is-cuda bool) (host-ptr int) (dev-ptr int)
+    (pinned bool))
+
+  ;; One checkpoint tensor. off is its first byte in the shard file, after the header.
+  (struct StTensor (name str) (dtype str) (shape (list int)) (shard i64) (off int))
+
+  ;; What the verbs need to know about the session. sms is the number of streaming multiprocessors.
+  (struct FlSession
+    (is-cuda bool) (loaded bool) (mock bool) (sm-arch str) (capturing bool) (stuck bool) (poisoned bool) (sms i64)
+    (stream int))
+
+  ;; A loaded CUDA module and its functions by name.
+  (struct FlMod (handle int) (fns (map str int)))
+
+  ;; ---- Results and the driver ----
+
+  ;; Status of rt_cuda_sync when it gave up on a communication stream.
+  (def dist-timeout () -> i64 2147421463)
+
+  ;; The driver: an operation name and its arguments in, a value out. The caller's effects pass through.
+  (type (FlDrv !e) (fn (sym (list any)) any !e))
+
+  ;; Runs one driver operation.
+  (def (op !e) ((drv (FlDrv !e)) (name sym) (args (list any))) -> any !e
+    (funcall drv name args))
+
+  ;; Success result.
+  (def ok ((v any)) -> (pair sym any) (cons 'ok v))
+
+  ;; Failure result.
+  (def err ((code str) (msg str)) -> (pair sym any) (cons 'err (make-rterr code msg)))
+
+  ;; Failure with the code that C uses for a bad argument.
+  (def bad ((msg str)) -> (pair sym any) (err "ERR_INVALID_ARG" msg))
+
+  ;; True for a failure result.
+  (def errp ((r (pair sym any))) -> bool (eq (car r) 'err))
+
+  ;; Binds the values of results in order. The first failure is the value of the whole form.
+  (defmacro let-ok (binds &rest body)
+    (if (null binds)
+      `(progn ,@body)
+      `(let ((r# ,(car (cdr (car binds)))))
+         (if (errp r#) r# (let ((,(car (car binds)) (cdr r#))) (let-ok ,(cdr binds) ,@body))))))
+
+  ;; Runs steps in order, and gives the first failure or the last result.
+  (defmacro seq-ok (step &rest steps)
+    (if (null steps)
+      step
+      `(let ((r# ,step)) (if (errp r#) r# (seq-ok ,@steps)))))
+
+  ;; True for a real CUDA device of at least sm_80. The number after sm_ must be a plain integer, as in C.
+  (def supported-p ((s FlSession)) -> bool
+    (let* ((a (flsession-sm-arch s)) (n (if (and (fx> (len a) 3) (equal (sub a 0 3) "sm_"))
+                                          (parse-i32 (sub a 3 (len a))) nil)))
+      (and (flsession-is-cuda s) (flsession-loaded s) (not (flsession-mock s)) (not (null n)) (>= n 80))))
+
+  ;; True when the session is poisoned now, which a sync can change.
+  (def (poisoned-now !e) ((drv (FlDrv !e))) -> bool !e (flsession-poisoned (op drv 'session nil)))
+
+  ;; True for a CUresult that leaves the CUDA context unusable: 3 and 4 not initialized, 201 invalid context, 214 ECC,
+  ;; 700 illegal address, 702 launch timeout, 709 context destroyed, 710 assert, 714 to 719 kernel faults, 999 unknown.
+  ;; The set has every code of ad-is-sticky-cu and vlm-is-sticky-cu. The context still works after 701, a launch without
+  ;; enough resources.
+  (def fatal-p ((rc int)) -> bool
+    (not (null (member rc '(3 4 201 214 700 702 709 710 714 715 716 717 718 719 999)))))
+
+  ;; Poisons the session when an rc is fatal.
+  (def- (note-rc !e) ((drv (FlDrv !e)) (rc int)) -> any !e
+    (if (and (not (= rc 0)) (fatal-p rc)) (op drv 'poison! nil) nil))
+
+  ;; Runs an operation that gives an rc. A fatal one poisons the session, whether or not the driver did so itself.
+  (def (cu !e) ((drv (FlDrv !e)) (name sym) (args (list any))) -> int !e
+    (let ((rc (op drv name args))) (progn (note-rc drv rc) rc)))
+
+  ;; The same for an operation that gives (rc . handle).
+  (def (cu-pair !e) ((drv (FlDrv !e)) (name sym) (args (list any))) -> (pair int int) !e
+    (let ((r (op drv name args))) (progn (note-rc drv (car r)) r)))
+
+  ;; Failure result of a CUDA call, with the code of a poisoned session when it is poisoned now.
+  (def (err-now !e) ((drv (FlDrv !e)) (code str) (msg str)) -> (pair sym any) !e
+    (err (if (poisoned-now drv) "ERR_SESSION_POISONED" code) msg))
+
+  ;; ---- Integer and float tokens ----
+
+  ;; Folds digits into an exact integer, or gives nil at the first other byte or past the bound.
+  (def- digits-go ((s str) (i i64) (acc int) (cap int)) -> (? int)
+    (if (fx>= i (len s))
+      acc
+      (let* ((d (fx- (byte s i) 48)) (v (+ (* acc 10) d)))
+        (if (or (fx< d 0) (fx> d 9) (> v cap)) nil (digits-go s (fx+ i 1) v cap)))))
+
+  ;; Unsigned 64-bit token: digits only.
+  (def parse-u64 ((s str)) -> (? int)
+    (if (fx= (len s) 0) nil (digits-go s 0 0 18446744073709551615)))
+
+  ;; Signed 64-bit token: an optional minus, then digits.
+  (def parse-i64 ((s str)) -> (? int)
+    (let* ((neg (and (fx> (len s) 0) (fx= (byte s 0) 45)))
+           (v (if (fx<= (len s) (if neg 1 0))
+                nil
+                (digits-go s (if neg 1 0) 0 (if neg 9223372036854775808 9223372036854775807)))))
+      (cond ((null v) nil) (neg (- 0 v)) (t v))))
+
+  ;; Token of a C int. The result is a fixnum.
+  (def parse-i32 ((s str)) -> (? i64)
+    (let ((v (parse-i64 s)))
+      (if (and (not (null v)) (fixnump v) (>= v -2147483648) (<= v 2147483647)) v nil)))
+
+  ;; 1 when a sign is at i, else 0.
+  (def- sign-width ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (or (fx= (byte s i) 43) (fx= (byte s i) 45))) 1 0))
+
+  ;; A decimal token as digits * 10^ex. digits starts with a nonzero digit, and is empty for a zero.
+  (struct FlDec (neg bool) (digits str) (ex i64))
+
+  ;; Number of significant digits that a token keeps. A midpoint of two f64 or f32 values has at most 768 of them. When
+  ;; a later digit is not 0, one more digit 1 stands for the rest, which is then on the right side of every midpoint.
+  (def- max-digits () -> i64 800)
+
+  ;; Folds exponent digits up to the end of the token, or gives nil at another byte. The value stops growing at 10^15,
+  ;; which no number of digits in a token can balance.
+  (def- exp-go ((s str) (i i64) (acc i64)) -> (? i64)
+    (if (fx>= i (len s))
+      acc
+      (let ((d (fx- (byte s i) 48)))
+        (if (or (fx< d 0) (fx> d 9))
+          nil
+          (exp-go s (fx+ i 1) (if (fx>= acc 1000000000000000) acc (fx+ (fx* acc 10) d)))))))
+
+  ;; Exponent after the mantissa that ends at i: 0 at the end of the token, or nil when it is malformed.
+  (def- exp-at ((s str) (i i64)) -> (? i64)
+    (if (fx>= i (len s))
+      0
+      (let* ((j (fx+ (fx+ i 1) (sign-width s (fx+ i 1)))) (v (if (fx< j (len s)) (exp-go s j 0) nil)))
+        (cond ((null v) nil) ((fx= (byte s (fx- j 1)) 45) (fx- 0 v)) (t v)))))
+
+  ;; Reads the mantissa from i on in one pass. start is its first byte, dot the position of the point or -1, first the
+  ;; position of the first nonzero digit or -1, and kept the number of digits in sb.
+  (def- mantissa-go ((s str) (i i64) (start i64) (dot i64) (first i64) (kept i64) (sb !strbuf)) -> (? FlDec)
+    (let* ((b (if (fx< i (len s)) (byte s i) 101)) (digit (and (fx>= b 48) (fx<= b 57))) (full (max-digits)))
+      (cond
+        ((and digit (or (fx> kept full) (and (fx= b 48) (or (fx< first 0) (fx= kept full)))))
+         (mantissa-go s (fx+ i 1) start dot first kept sb))
+        (digit
+          (mantissa-go s (fx+ i 1) start dot (if (fx< first 0) i first) (fx+ kept 1)
+                       (strbuf-push-byte! sb (if (fx= kept full) 49 b))))
+        ((and (fx= b 46) (fx< dot 0)) (mantissa-go s (fx+ i 1) start i first kept sb))
+        ((or (not (or (fx= b 101) (fx= b 69))) (fx= (fx- i start) (if (fx< dot 0) 0 1))) nil)
+        (t
+         (let* ((e (exp-at s i)) (point (if (fx< dot 0) i dot))
+                (lead (fx+ (fx- point first) (if (fx< first point) 0 1))))
+           (if (null e)
+             nil
+             (make-fldec (and (fx> start 0) (fx= (byte s 0) 45)) (strbuf-to-str sb)
+                         (if (fx< first 0) 0 (fx- (fx+ e lead) kept)))))))))
+
+  ;; Reads a decimal C float in linear time, or gives nil when any byte is left over. Names such as inf and nan and
+  ;; hexadecimal floats are refused.
+  (def- parse-dec ((s str)) -> (? FlDec)
+    (let ((i (sign-width s 0))) (mantissa-go s i i -1 -1 0 (strbuf-new 32))))
+
+  ;; True for a finite f64.
+  (def- finite-p ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+  ;; Nearest f64 of a decimal, or nil when it is too large. Its magnitude is below 10^top and at least 10^(top - 1).
+  (def- dec-f64 ((d FlDec)) -> (? f64)
+    (let* ((n (len (fldec-digits d))) (top (fx+ (fldec-ex d) n)) (sign (if (fldec-neg d) "-" "")))
+      (cond
+        ((or (fx= n 0) (fx< top -330)) (f64 (cat sign "0")))
+        ((fx> top 310) nil)
+        (t (let ((v (f64 (cat sign (fldec-digits d) "e" (str (fldec-ex d)))))) (if (finite-p v) v nil))))))
+
+  ;; Finite f64 of a full token, or nil.
+  (def parse-f64 ((s str)) -> (? f64)
+    (let ((d (parse-dec s))) (if (null d) nil (dec-f64 d))))
+
+  ;; Nearest f32 of an f64, as bits. This is the C cast (float)x.
+  (def f32-bits ((x f64)) -> i64 (f64->f32-bits x))
+
+  ;; True when f32 bits are neither infinite nor NaN. The exponent mask is 0x7f800000.
+  (def f32-bits-finite-p ((b i64)) -> bool
+    (not (fx= (fxand b 2139095040) 2139095040)))
+
+  ;; base^n for n of at least 0.
+  (def- int-pow ((base int) (n int) (acc int)) -> int
+    (cond
+      ((<= n 0) acc)
+      ((= (mod n 2) 1) (int-pow (* base base) (/ n 2) (* acc base)))
+      (t (int-pow (* base base) (/ n 2) acc))))
+
+  ;; Magnitude of a finite f64 as an exact fraction (num . den).
+  (def- f64-fraction ((x f64)) -> (pair int int)
+    (let* ((b (mod (f64->bits x) 9223372036854775808)) (be (/ b 4503599627370496)) (f (mod b 4503599627370496))
+           (m (if (= be 0) f (+ f 4503599627370496))) (e (- (if (= be 0) 1 be) 1075)))
+      (if (>= e 0) (cons (* m (int-pow 2 e 1)) 1) (cons m (int-pow 2 (- 0 e) 1)))))
+
+  ;; Folds the digits s[i..] onto an exact integer.
+  (def- digits-int ((s str) (i i64) (acc int)) -> int
+    (if (fx>= i (len s)) acc (digits-int s (fx+ i 1) (+ (* acc 10) (fx- (byte s i) 48)))))
+
+  ;; Compares the magnitude of a decimal with the magnitude of x, and gives -1, 0 or 1.
+  (def- compare-dec ((d FlDec) (x f64)) -> i64
+    (let* ((e (fldec-ex d)) (q (f64-fraction x))
+           (a (* (* (digits-int (fldec-digits d) 0 0) (int-pow 10 e 1)) (cdr q)))
+           (b (* (car q) (int-pow 10 (fx- 0 e) 1))))
+      (cond ((< a b) -1) ((> a b) 1) (t 0))))
+
+  ;; f32 bits of a token, rounded once as strtof does, or nil when the token is malformed or not finite.
+  (def parse-f32-once ((s str)) -> (? i64)
+    (let ((d (parse-dec s))) (if (null d) nil (dec-f32 d))))
+
+  ;; Nearest f32 of a decimal as bits, or nil when it is too large. Rounding the nearest f64 again gives the wrong f32
+  ;; when that f64 is a midpoint of two floats and the decimal is not. An even f64 therefore moves one step towards the
+  ;; decimal first, which makes the second rounding exact.
+  (def- dec-f32 ((d FlDec)) -> (? i64)
+    (let ((x (dec-f64 d)))
+      (if (null x)
+        nil
+        (let* ((u (f64->bits x)) (c (if (or (f64= x 0.0) (= (mod u 2) 1)) 0 (compare-dec d x)))
+               (b (f32-bits (bits->f64 (+ u c)))))
+          (if (f32-bits-finite-p b) b nil)))))
+
+  ;; ---- %.9g ----
+
+  ;; Decimal exponent k with 10^k <= num/den < 10^(k+1).
+  (def- dec-exp ((num int) (den int) (k i64)) -> i64
+    (cond ((< num den) (dec-exp (* num 10) den (fx- k 1)))
+          ((>= num (* den 10)) (dec-exp num (* den 10) (fx+ k 1)))
+          (t k)))
+
+  ;; num / den * 10^p, rounded half to even.
+  (def- scaled-div ((num int) (den int) (p i64)) -> int
+    (let* ((n (* num (int-pow 10 p 1))) (d (* den (int-pow 10 (fx- 0 p) 1))) (q (/ n d)) (r2 (* 2 (mod n d))))
+      (if (or (> r2 d) (and (= r2 d) (= (mod q 2) 1))) (+ q 1) q)))
+
+  ;; Drops trailing zeros.
+  (def- trim-zeros ((s str)) -> str
+    (let ((n (fx- (len s) 1))) (if (and (fx> n 0) (fx= (byte s n) 48)) (trim-zeros (sub s 0 n)) s)))
+
+  ;; Nine digits and a decimal exponent in the layout of %g.
+  (def- g9-layout ((digits str) (k i64)) -> str
+    (let* ((s (trim-zeros digits)) (n (len s)) (ak (if (fx< k 0) (fx- 0 k) k)))
+      (cond
+        ((or (fx< k -4) (fx>= k 9))
+         (cat (sub s 0 1) (if (fx> n 1) (cat "." (sub s 1 n)) "") "e" (if (fx< k 0) "-" "+") (if (fx< ak 10) "0" "")
+              (str ak)))
+        ((fx< k 0) (cat "0." (repeat "0" (fx- ak 1)) s))
+        ((fx<= n (fx+ k 1)) (cat s (repeat "0" (fx- (fx+ k 1) n))))
+        (t (cat (sub s 0 (fx+ k 1)) "." (sub s (fx+ k 1) n))))))
+
+  ;; A positive f64 as printf %.9g writes it, which is the reply of DS_YARN_TABLE. Infinity is "inf".
+  (def fmt-g9 ((x f64)) -> str
+    (if (finite-p x) (fmt-finite x) "inf"))
+
+  ;; A positive finite f64 in the form of %.9g.
+  (def- fmt-finite ((x f64)) -> str
+    (let* ((q (f64-fraction x)) (k (dec-exp (car q) (cdr q) 0)) (v (scaled-div (car q) (cdr q) (fx- 8 k))))
+      (if (>= v 1000000000) (g9-layout "100000000" (fx+ k 1)) (g9-layout (str v) k))))
+
+  ;; ---- Slots and shapes ----
+
+  ;; Resolves one handle token: a TensorSlot, nil for an absent optional one, or 'bad. Handle 0 never gets to the
+  ;; driver.
+  (def (slot-one !e) ((drv (FlDrv !e)) (tok str) (optional bool)) -> any !e
+    (let ((h (parse-u64 tok)))
+      (cond
+        ((null h) 'bad)
+        ((= h 0) (if optional nil 'bad))
+        (t (let ((s (op drv 'tensor (list h))))
+             (if (and (not (null s)) (tensorslot-is-cuda s) (> (tensorslot-dev-ptr s) 0)) s 'bad))))))
+
+  ;; Resolves the first n tokens. optional lists the positions that may be 0.
+  (def (slots !e) ((drv (FlDrv !e)) (a (list str)) (n i64) (optional (list i64))) -> (list any) !e
+    (slots-go drv a 0 n optional))
+
+  ;; Resolves tokens from position i on.
+  (def- (slots-go !e) ((drv (FlDrv !e)) (a (list str)) (i i64) (n i64) (optional (list i64))) -> (list any) !e
+    (if (fx>= i n)
+      nil
+      (cons (slot-one drv (car a) (not (null (member i optional)))) (slots-go drv (cdr a) (fx+ i 1) n optional))))
+
+  ;; True when a handle was malformed, stale or not on the device.
+  (def slots-bad-p ((ss (list any))) -> bool (not (null (member 'bad ss))))
+
+  ;; Parses n C ints from position i, or gives nil when one is malformed.
+  (def ints ((a (list str)) (i i64) (n i64)) -> (? (list i64))
+    (if (fx= n 0)
+      nil
+      (let ((v (parse-i32 (nth i a))) (r (if (fx= n 1) nil (ints a (fx+ i 1) (fx- n 1)))))
+        (if (or (null v) (and (fx> n 1) (null r))) nil (cons v r)))))
+
+  ;; True when an optional slot was given.
+  (def present ((s any)) -> bool (not (null s)))
+
+  ;; Device pointer of a slot, or 0 when it is absent.
+  (def ptr-of ((s any)) -> int (if (null s) 0 (tensorslot-dev-ptr s)))
+
+  ;; Handles of the slots that were given.
+  (def handles-of ((ss (list any))) -> (list int)
+    (cond
+      ((null ss) nil)
+      ((null (car ss)) (handles-of (cdr ss)))
+      (t (cons (tensorslot-handle (car ss)) (handles-of (cdr ss))))))
+
+  ;; Bytes of one element, or 0 for an unknown dtype.
+  (def dtype-size ((dt i64)) -> i64
+    (case dt ((0 2 3) 4) ((1 4 5) 8) ((7 8) 2) ((6 9) 1) (t 0)))
+
+  ;; True when a slot has the dtype and at least need elements. align adds the checks of a subsystem: 16 wants a pointer
+  ;; aligned to 16 bytes, and 17 also wants an allocation as large as its element count says.
+  (def fits ((s any) (dt i64) (need int) (align i64)) -> bool
+    (and (not (null s)) (fx= (tensorslot-dtype s) dt) (>= need 0) (>= (tensorslot-numel s) need)
+         (or (fx= align 1) (= (mod (tensorslot-dev-ptr s) 16) 0))
+         (or (fx< align 17) (>= (tensorslot-nbytes s) (* (tensorslot-numel s) (dtype-size dt))))))
+
+  ;; Checks rows of (position dtype elements). A row with a fourth item is for an optional slot, which may be absent.
+  (def fits-all ((ss (list any)) (align i64) (rows (list (list any)))) -> bool
+    (or (null rows)
+        (let* ((r (car rows)) (s (nth (nth 0 r) ss)))
+          (and (or (and (null s) (not (null (cdr (cdr (cdr r)))))) (fits s (nth 1 r) (nth 2 r) align))
+               (fits-all ss align (cdr rows))))))
+
+  ;; True when two slots share device bytes.
+  (def overlaps ((a any) (b any)) -> bool
+    (and (not (null a)) (not (null b)) (< (tensorslot-dev-ptr a) (+ (tensorslot-dev-ptr b) (tensorslot-nbytes b)))
+         (< (tensorslot-dev-ptr b) (+ (tensorslot-dev-ptr a) (tensorslot-nbytes a)))))
+
+  ;; True when a slot shares no bytes with the slots at the positions.
+  (def- clear-of ((ss (list any)) (s any) (at-pos (list i64))) -> bool
+    (or (null at-pos) (and (not (overlaps s (nth (car at-pos) ss))) (clear-of ss s (cdr at-pos)))))
+
+  ;; True when the slots at outs share no bytes with each other or with the slots at ins.
+  (def clear-p ((ss (list any)) (outs (list i64)) (ins (list i64))) -> bool
+    (or (null outs)
+        (and (clear-of ss (nth (car outs) ss) (cdr outs)) (clear-of ss (nth (car outs) ss) ins)
+             (clear-p ss (cdr outs) ins))))
+
+  ;; True when both slots are the same handle.
+  (def same-slot-p ((a any) (b any)) -> bool
+    (and (not (null a)) (not (null b)) (= (tensorslot-handle a) (tensorslot-handle b))))
+
+  ;; True when both slots are the same handle or share device bytes, as two views of one buffer do. An empty slot has no
+  ;; bytes, so the handles count too.
+  (def aliased-p ((a any) (b any)) -> bool (or (same-slot-p a b) (overlaps a b)))
+
+  ;; The list after its first n entries.
+  (def drop-n ((n i64) (xs (list any))) -> (list any) (if (or (fx<= n 0) (null xs)) xs (drop-n (fx- n 1) (cdr xs))))
+
+  ;; a / b rounded up, for a of at least 0.
+  (def ceil-div ((a int) (b int)) -> int (/ (+ a (- b 1)) b))
+
+  ;; Smaller of two sizes.
+  (def imin ((a int) (b int)) -> int (if (< a b) a b))
+
+  ;; Larger of two sizes.
+  (def imax ((a int) (b int)) -> int (if (> a b) a b))
+
+  ;; Packed u32 words of an n by k W4T matrix: rows go up to a multiple of 16, with eight codes in a word.
+  (def w4t-words ((n int) (k int)) -> int (* (* (ceil-div n 16) 16) (/ k 8)))
+
+  ;; ---- Launch arguments ----
+
+  ;; Pointer arguments for the slots at the positions. An absent slot is a null pointer.
+  (def ptrs ((ss (list any)) (at-pos (list i64))) -> (list any)
+    (if (null at-pos) nil (cons (list 'ptr (ptr-of (nth (car at-pos) ss))) (ptrs ss (cdr at-pos)))))
+
+  ;; u32 arguments.
+  (def u32s ((vs (list int))) -> (list any)
+    (if (null vs) nil (cons (list 'u32 (car vs)) (u32s (cdr vs)))))
+
+  ;; f32 argument from bits.
+  (def f32-arg ((bits i64)) -> (list any) (list (list 'f32bits bits)))
+
+  ;; ---- Modules ----
+
+  ;; Every module the verbs use: key, emitter, reply when a capture is active, and kernels. The driver loads the PTX
+  ;; that the emitter writes. The last three modules are the ones of shared-module-p.
+  (def frontier-ptx-modules () -> (list (list any))
+    '(("llama3" "emit-llama3-ptx" "ERR_CAPTURE" "run L3_PREPARE before CUDA Graph capture"
+       ("l3_w4_gemv_m1" "l3_w4_gemm_m16" "l3_w4_gemm_m32" "l3_w4_gemm_m64" "l3_w4_gemm_m64_fast"
+        "l3_w4_gemm_sk_m64_fast" "l3_w4_dequant" "l3_step_prep" "l3_randn" "l3_add_rmsnorm_bf16"
+        "l3_rope_kv_write_bf16" "l3_rope_kv_write_int8" "l3_rope_kv_write_fp8" "l3_swiglu_fused_bf16"))
+      ("deepseek_mla" "emit-deepseek-mla-ptx" "ERR_CAPTURE" "run DS_PREPARE before CUDA Graph capture"
+       ("ds_mla_prep" "ds_mla_attn" "ds_mla_combine" "ds_route" "ds_argmax_part" "ds_argmax_final" "ds_w4_unpack_f32"
+        "ds_add_rmsnorm" "ds_moe_gu_w4"))
+      ("kimi_fp8" "emit-kimi-fp8-ptx" "ERR_CAPTURE" "run KIMI_PREPARE before CUDA Graph capture"
+       ("ds_fp8_to_bf16" "ds_fp8_to_w4" "kimi_route" "kimi_moe_group" "kimi_embed_vp"))
+      ("llama4" "emit-llama4-ptx" "ERR_CAPTURE" "run L4_PREPARE before CUDA Graph capture"
+       ("l4_qkv_prep" "l4_chunk_table" "l4_attn" "l4_route"))
+      ("llama3_pp" "emit-llama3-pp-ptx" "ERR_CAPTURE" "load the Llama-3 pp module before CUDA Graph capture"
+       ("l3pp_rank_sum"))
+      ("qwen3_vl_tp8" "emit-qwen3-vl-tp8-ptx" "ERR_INVALID_ARG" "Q3VL module must be loaded outside CUDA Graph capture"
+       ("q3vl_transpose_b16"))
+      ("vlm" "emit-vlm-ptx" "ERR_INVALID_ARG" "VLM_PREPARE must be called before CUDA Graph capture"
+       ("vlm_patchify_rgb_bf16" "vlm_add_pos_embed_bf16" "vlm_vit_qkv_rope_pad_bf16" "vlm_vit_attn_unpad_bf16"
+        "vlm_mrope_gather" "vlm_scatter_bf16" "vlm_rope_gather_delta" "vlm_add_bf16"
+        "vlm_prefill_qknorm_mrope_kv_bf16"))
+      ("vlm_flash_d80" "emit-vlm-flash-d80-ptx" "ERR_INVALID_ARG" "VLM_PREPARE must be called before CUDA Graph capture"
+       ("vlm_flash_fwd_bf16_d80" "vlm_flash_fwd_bf16_d80_bm128"))
+      ("qwen3_moe" "emit-qwen3-moe-ptx" "ERR_INVALID_ARG" "Q3_PREPARE must be called before CUDA Graph capture"
+       ("q3_moe_w4_gate_up_silu_direct" "q3_moe_w4_down_acc_direct" "q3_moe_w4_gate_up_silu_tc" "q3_moe_w4_down_tc"
+        "q3_moe_reduce_topk_bf16" "q3_moe_router_gemv_bf16"))
+      ("safetensors" "emit-safetensors-ptx" "ERR_CAPTURE" "load the safetensors module before CUDA Graph capture"
+       ("st_convert" "st_quant_w4"))
+      ("w4t" "emit-w4-turbo-ptx" "ERR_CUDA" "W4T kernels could not be loaded before capture" ("w4t_pack"))))
+
+  ;; True for a module that a sibling subsystem owns. This code only borrows the handle, and never unloads it.
+  (def shared-module-p ((key str)) -> bool (not (null (member key '("qwen3_moe" "safetensors" "w4t")))))
+
+  ;; Row of a module.
+  (def- module-row ((key str) (rows (list (list any)))) -> (list any)
+    (cond
+      ((null rows) (error (cat "unknown CUDA module " key)))
+      ((equal (car (car rows)) key) (car rows))
+      (t (module-row key (cdr rows)))))
+
+  ;; Kernels of a module.
+  (def- module-kernels ((key str)) -> (list str) (nth 4 (module-row key (frontier-ptx-modules))))
+
+  ;; Session key of a loaded module.
+  (def- state-key ((key str)) -> str (cat "frontier-ptx/" key))
+
+  ;; Loaded module of a key, or nil.
+  (def (loaded-module !e) ((drv (FlDrv !e)) (key str)) -> any !e (op drv 'state-get (list (state-key key))))
+
+  ;; True when a loaded module has a kernel. The wide D=80 kernel is the one that can be missing.
+  (def has-kernel ((m FlMod) (name str)) -> bool (> (map-get-or (flmod-fns m) name 0) 0))
+
+  ;; Resolves kernels by name. A kernel that is missing, or has a null handle, is an error.
+  (def- (resolve-fns !e) ((drv (FlDrv !e)) (m int) (names (list str)) (fns (map str int))) -> (pair sym any) !e
+    (if (null names)
+      (ok fns)
+      (let ((r (cu-pair drv 'cu-module-get-fn (list m (car names)))))
+        (if (or (not (= (car r) 0)) (<= (cdr r) 0))
+          (err-now drv "ERR_CUDA" (cat "cuModuleGetFunction(" (car names) ") failed: " (str (car r))))
+          (resolve-fns drv m (cdr names) (map-put fns (car names) (cdr r)))))))
+
+  ;; Unloads a module that cannot be used because of the failure r, and gives r back. An unload that fails does not
+  ;; change the reply, as in C, and only poisons the session when its error is fatal. A shared module stays with its
+  ;; owner. In a poisoned session the module stays loaded, since no CUDA call is safe there. As in C, nothing keeps the
+  ;; handle of a module that the driver refuses to unload here.
+  (def- (undo-load !e) ((drv (FlDrv !e)) (key str) (m int) (r (pair sym any))) -> (pair sym any) !e
+    (progn (if (or (shared-module-p key) (poisoned-now drv)) nil (cu drv 'cu-module-unload (list m))) r))
+
+  ;; Loads a module and resolves its kernels. A failure leaves nothing loaded, unless it poisoned the session.
+  (def- (load-module !e) ((drv (FlDrv !e)) (key str) (names (list str))) -> (pair sym any) !e
+    (let ((r (cu-pair drv 'cu-module-load (list key))))
+      (if (or (not (= (car r) 0)) (<= (cdr r) 0))
+        (err-now drv "ERR_CUDA" (cat "cuModuleLoadDataEx(" key ") failed: " (str (car r))))
+        (let ((fns (resolve-fns drv (cdr r) names (map))))
+          (if (errp fns) (undo-load drv key (cdr r) fns) (ok (make-flmod (cdr r) (cdr fns))))))))
+
+  ;; Sets one function attribute. The value tells whether the driver took it, and only a poisoned session is a failure.
+  (def- (set-attr !e) ((drv (FlDrv !e)) (m FlMod) (name str) (attr i64) (v i64)) -> (pair sym any) !e
+    (let ((rc (cu drv 'cu-func-set-attr (list (map-get (flmod-fns m) name) attr v))))
+      (if (or (fatal-p rc) (poisoned-now drv))
+        (err "ERR_SESSION_POISONED" (cat "cuFuncSetAttribute(" name ") failed: " (str rc)))
+        (ok (= rc 0)))))
+
+  ;; Loads the D=80 FlashAttention module. Its kernels need more dynamic shared memory than the default limit. The
+  ;; 128-row kernel is optional, and stays out when the driver refuses it, but not when that poisoned the session.
+  (def- (load-d80 !e) ((drv (FlDrv !e))) -> (pair sym any) !e
+    (let-ok ((m (load-module drv "vlm_flash_d80" '("vlm_flash_fwd_bf16_d80"))))
+      (if (not (op drv 'has-op? '(cu-func-set-attr)))
+        (ok m)
+        (seq-ok (set-attr drv m "vlm_flash_fwd_bf16_d80" 8 45056) (set-attr drv m "vlm_flash_fwd_bf16_d80" 9 100)
+                (let ((r (resolve-fns drv (flmod-handle m) '("vlm_flash_fwd_bf16_d80_bm128") (flmod-fns m))))
+                  (cond
+                    ((not (errp r)) (widen-d80 drv m (make-flmod (flmod-handle m) (cdr r))))
+                    ((poisoned-now drv) r)
+                    (t (ok m))))))))
+
+  ;; Gives the 128-row kernel its shared memory. The result is the module with that kernel, or m when the driver
+  ;; refused.
+  (def- (widen-d80 !e) ((drv (FlDrv !e)) (m FlMod) (wide FlMod)) -> (pair sym any) !e
+    (let-ok ((took (set-attr drv wide "vlm_flash_fwd_bf16_d80_bm128" 8 67584)))
+      (if took (seq-ok (set-attr drv wide "vlm_flash_fwd_bf16_d80_bm128" 9 100) (ok wide)) (ok m))))
+
+  ;; Records a loaded module in the session.
+  (def- (keep-module !e) ((drv (FlDrv !e)) (key str) (m FlMod)) -> (pair sym any) !e
+    (progn (op drv 'state-put! (list (state-key key) m)) (ok m)))
+
+  ;; Loads the vision module. The D=80 module comes with it, and both are there or neither is.
+  (def- (load-vlm !e) ((drv (FlDrv !e))) -> (pair sym any) !e
+    (let-ok ((m (load-module drv "vlm" (module-kernels "vlm"))))
+      (let ((d (if (null (loaded-module drv "vlm_flash_d80")) (load-d80 drv) (ok nil))))
+        (if (errp d)
+          (undo-load drv "vlm" (flmod-handle m) d)
+          (progn (if (null (cdr d)) nil (keep-module drv "vlm_flash_d80" (cdr d))) (keep-module drv "vlm" m))))))
+
+  ;; Loads the Llama-3 module and gives its two fast GEMMs the whole shared-memory carveout.
+  (def- (load-llama3 !e) ((drv (FlDrv !e))) -> (pair sym any) !e
+    (let-ok ((m (load-module drv "llama3" (module-kernels "llama3"))))
+      (seq-ok (if (op drv 'has-op? '(cu-func-set-attr))
+                (seq-ok (set-attr drv m "l3_w4_gemm_m64_fast" 9 100) (set-attr drv m "l3_w4_gemm_sk_m64_fast" 9 100))
+                (ok ""))
+              (keep-module drv "llama3" m))))
+
+  ;; Module of a key, loaded on first use. A capture cannot load one.
+  (def (ensure-module !e) ((drv (FlDrv !e)) (s FlSession) (key str)) -> (pair sym any) !e
+    (let ((m (loaded-module drv key)) (row (module-row key (frontier-ptx-modules))))
+      (cond
+        ((not (null m)) (ok m))
+        ((flsession-capturing s) (err (nth 2 row) (nth 3 row)))
+        ((equal key "vlm") (load-vlm drv))
+        ((equal key "llama3") (load-llama3 drv))
+        (t (let-ok ((x (load-module drv key (nth 4 row)))) (keep-module drv key x))))))
+
+  ;; Keys of the loaded modules that are shared, or of those that this code owns.
+  (def- (loaded-keys !e) ((drv (FlDrv !e)) (rows (list (list any))) (shared bool)) -> (list str) !e
+    (if (null rows)
+      nil
+      (let ((key (car (car rows))) (more (loaded-keys drv (cdr rows) shared)))
+        (if (or (not (eq (shared-module-p key) shared)) (null (loaded-module drv key))) more (cons key more)))))
+
+  ;; Forgets modules by key. An operation of nil only drops the references, and any other one gets each handle first.
+  (def- (release !e) ((drv (FlDrv !e)) (keys (list str)) (how (? sym))) -> bool !e
+    (if (null keys)
+      t
+      (progn
+        (if (null how) nil (op drv how (list (flmod-handle (loaded-module drv (car keys))))))
+        (op drv 'state-put! (list (state-key (car keys)) nil))
+        (release drv (cdr keys) how))))
+
+  ;; Unloads modules by key and forgets each one that is gone. It stops at the first unload that fails or that poisons
+  ;; the session, and gives nil. That module and the ones after it stay known.
+  (def- (unload-all !e) ((drv (FlDrv !e)) (keys (list str))) -> bool !e
+    (cond
+      ((null keys) t)
+      ((not (= (cu drv 'cu-module-unload (list (flmod-handle (loaded-module drv (car keys))))) 0)) nil)
+      ((poisoned-now drv) nil)
+      (t (progn (op drv 'state-put! (list (state-key (car keys)) nil)) (unload-all drv (cdr keys))))))
+
+  ;; Forgets every loaded module at the end of a session. The shared ones are only forgotten, because their owners
+  ;; unload them. The others are unloaded once every stream has drained. When the drain fails, queued work may still
+  ;; run their kernels, so they stay loaded and known, and the result is nil. The same holds from the first unload that
+  ;; fails. A later call tries again, but in a poisoned session it only forgets the modules, since no CUDA call is safe
+  ;; there. A capture that is still open gets the handles deferred.
+  (def (unload-modules !e) ((drv (FlDrv !e)) (s FlSession)) -> bool !e
+    (let* ((_s (release drv (loaded-keys drv (frontier-ptx-modules) t) nil))
+           (keys (loaded-keys drv (frontier-ptx-modules) nil)))
+      (cond
+        ((null keys) t)
+        ((or (flsession-capturing s) (flsession-stuck s)) (release drv keys 'defer-stuck-handle!))
+        ((or (flsession-poisoned s) (not (flsession-loaded s))) (release drv keys nil))
+        ((and (op drv 'streams-drain! nil) (not (poisoned-now drv))) (unload-all drv keys))
+        (t nil))))
+
+  ;; ---- Launches and temporaries ----
+
+  ;; Launches a kernel of a loaded module with a block of (bx by bz). Every extent must be a positive C int.
+  (def (launch-in !e) ((drv (FlDrv !e)) (s FlSession) (m FlMod) (name str) (grid (list int)) (block (list int))
+                       (smem i64)
+                       (args (list any))) -> (pair sym any) !e
+    (let ((f (map-get-or (flmod-fns m) name 0)))
+      (if (or (<= f 0) (not (extents-ok grid)) (not (extents-ok block)))
+        (err "ERR_INTERNAL" (cat name ": no function handle, or a launch extent is out of range"))
+        (let ((rc (cu drv 'cu-launch
+                      (list f (nth 0 grid) (nth 1 grid) (nth 2 grid) (nth 0 block) (nth 1 block) (nth 2 block) smem
+                            (flsession-stream s) args))))
+          (if (= rc 0)
+            (progn (op drv 'launches++! nil) (ok ""))
+            (err-now drv "ERR_CUDA" (cat name " launch failed: " (str rc))))))))
+
+  ;; True when every extent is in 1..2^31-1.
+  (def- extents-ok ((xs (list int))) -> bool
+    (or (null xs) (and (>= (car xs) 1) (<= (car xs) 2147483647) (extents-ok (cdr xs)))))
+
+  ;; Launches a kernel of a module by key, with one row of threads and no dynamic shared memory.
+  (def (launch !e) ((drv (FlDrv !e)) (s FlSession) (key str) (name str) (gx int) (gy int) (bx i64) (args (list any)))
+    -> (pair sym any) !e
+    (let-ok ((m (ensure-module drv s key))) (launch-in drv s m name (list gx gy 1) (list bx 1 1) 0 args)))
+
+  ;; Allocates temporaries of the given sizes as (ptr . capacity) pairs. When one fails, the others go back, unless the
+  ;; session is poisoned. The reply is then ERR_OOM, as in C, also when giving them back poisons the session.
+  (def (alloc-temps !e) ((drv (FlDrv !e)) (sizes (list int)) (msg str)) -> (pair sym any) !e
+    (alloc-go drv sizes msg nil))
+
+  ;; Allocates the rest of the sizes. got holds the temporaries so far, last first.
+  (def- (alloc-go !e) ((drv (FlDrv !e)) (sizes (list int)) (msg str) (got (list any))) -> (pair sym any) !e
+    (if (null sizes)
+      (ok (reverse got))
+      (let ((m (if (> (car sizes) 0) (op drv 'alloc-dev (list (car sizes))) nil)))
+        (cond
+          ((poisoned-now drv) (err "ERR_SESSION_POISONED" msg))
+          ((or (null m) (<= (car m) 0)) (progn (free-temps drv got) (err "ERR_OOM" msg)))
+          (t (alloc-go drv (cdr sizes) msg (cons m got)))))))
+
+  ;; Returns temporaries to the pool. When that poisons the session, the rest stays allocated and the result is nil.
+  (def (free-temps !e) ((drv (FlDrv !e)) (ms (list any))) -> bool !e
+    (if (null ms)
+      t
+      (progn
+        (op drv 'free-dev (list (car (car ms)) (cdr (car ms))))
+        (if (poisoned-now drv) nil (free-temps drv (cdr ms))))))
+
+  ;; Turns the rc of a sync into a result. A failure poisons the session, except for a communication timeout, which
+  ;; leaves it usable and gets the reply timeout-code.
+  (def (sync-result !e) ((drv (FlDrv !e)) (rc int) (timeout-code str) (msg str)) -> (pair sym any) !e
+    (if (= rc 0)
+      (ok "")
+      (progn
+        (if (= rc (dist-timeout)) nil (op drv 'poison! nil))
+        (err-now drv timeout-code msg))))
+
+  ;; Turns the rc of the join before temporaries go back to the pool into a result. Every failure poisons the session,
+  ;; also a communication timeout, because queued work may still use the temporaries.
+  (def (join-result !e) ((drv (FlDrv !e)) (rc int) (msg str)) -> (pair sym any) !e
+    (if (= rc 0) (ok "") (progn (op drv 'poison! nil) (err "ERR_SESSION_POISONED" msg))))
+
+  ;; Waits for the stream before temporaries go back to the pool.
+  (def (sync-ok !e) ((drv (FlDrv !e)) (msg str)) -> (pair sym any) !e
+    (join-result drv (cu drv 'cu-sync nil) msg)))
