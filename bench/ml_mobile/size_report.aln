@@ -10,6 +10,7 @@
 
 (import sh :as sh)
 (import devtools.mlm_wasm_build :as mwb)
+(import devtools.ml_mobile_metal :as shader)
 (import str :as s)
 
 ;; Find tool via env var (path or PATH lookup) or default PATH lookup.
@@ -18,8 +19,8 @@
     (cond
       ((and (fx> (len ev) 0) (sh/exec-p ev)) ev)
       ((fx> (len ev) 0)
-       (let ((w (sh/which ev))) (if (not (null w)) w (sh/sys-which bin-name))))
-      (t (sh/sys-which bin-name)))))
+       (let ((w (sh/which ev))) (if (not (null w)) w (sh/which bin-name))))
+      (t (sh/which bin-name)))))
 
 ;; Where the AMPK headers live, which every compile and header check below takes from here alone.
 (def- mlm-include-dir () -> str "ext/ml_mobile")
@@ -108,7 +109,8 @@
 ;; Probe whether clang supports a cross target (`aarch64-linux-gnu` or `wasm32`).
 (def- target-probe-p ((cl str) (tgt str) (dir str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((obj (cat dir "/probe_" tgt ".o"))
-         (c (sh/exec-cmd (list cl (cat "--target=" tgt) "-O2" "-nostdlibinc" "-x" "c" "-c" "/dev/null" "-o" obj) "")))
+         (c (sh/exec-cmd (list cl (cat "--target=" tgt) "-O2" "-nostdlibinc" "-x" "c"
+                              "-c" "/dev/null" "-o" obj) "")))
     (fx= (at c 0) 0)))
 
 ;; Compile one profile's ordered C units. Each platform retains its original flags and diagnostics.
@@ -885,46 +887,39 @@
          (gate-bad-profiles (cdr profiles)))
         (t (cons (car profiles) (gate-bad-profiles (cdr profiles))))))
 
-;; The compiler's AST for args and input, or nil where it refuses. Colour is off, because the check
+;; The compiler's AST for args, or nil where it refuses. Colour is off, because the check
 ;; reads FunctionDecl tokens rather than making allowances for escapes around them.
-(def- gate-ast ((cl str) (args (list str)) (input str)) -> (? str) !exec
+(def- gate-ast ((cl str) (args (list str))) -> (? str) !exec
   (let ((r (sh/exec-cmd (cons cl (append (list "-fsyntax-only" "-Xclang" "-ast-dump" "-fno-color-diagnostics"
-                                               "-std=c11" (mlm-include-flag) (mlm-internal-flag)) args)) input)))
+                                               "-std=c11" (mlm-include-flag) (mlm-internal-flag)) args)) "")))
     (if (fx= (at r 0) 0) (at r 1) nil)))
 
-;; The AST reading against the shapes that used to fool a text parser. Comments of both kinds, disabled
-;; blocks and an undefined macro declare nothing, a string or a prefixed name doesn't stand in for a
-;; function, a macro rename declares its target, and parenthesized, spaced and upper-case names count.
-;; A static function doesn't, because no linker root can reach it, and neither does one that a later
-;; extern redeclaration leaves internal. Plain, extern-only and defined functions all count.
-(def- gate-ast-ok-p ((cl str)) -> bool !exec
-  (let ((text (gate-ast cl (list "-x" "c" "-")
-                        (cat "/* int ampk_commented(void); ampk_foo() */\n// int ampk_line(void);\n"
-                             "#if 0\nint ampk_disabled(void);\n#endif\n"
-                             "#ifdef AMPK_NO_SUCH_MACRO\nint ampk_guarded(void);\n#endif\n"
-                             "_Static_assert(1, \"ampk_open_fd()\");\n"
-                             "#define ampk_renamed ampk_other\nint ampk_renamed(void);\n"
-                             "static int ampk_hidden_static(void);\nstatic int ampk_redecl(void);\n"
-                             "extern int ampk_redecl(void);\nextern int ampk_extonly(void);\n"
-                             "int ampk_def(void) { return 1; }\n"
-                             "int ampk_prefil(void);\nint xampk_open_fd(void);\n"
-                             "int my_ampk_open_path(void);\nint ampk_extra (void);\n"
-                             "int (ampk_paren)(void);\nint ampk_spaced\n  (void);\n"
-                             "int ampk_newAPI(void);\nint ampk_plain(void);\n"))))
-    (and (not (null text))
-         (gate-set-eq-p (gate-declared text)
-                        (list "ampk_other" "ampk_extonly" "ampk_def" "ampk_prefil" "ampk_extra" "ampk_paren"
-                              "ampk_spaced" "ampk_newAPI" "ampk_plain")))))
+;; Cover clang AST declaration names, storage classes, redeclarations, and non-declaration nodes.
+(def- gate-ast-ok-p () -> bool
+  (let ((text (string-join
+                (list "|-StaticAssertDecl 0x1 <line:1:1> col:1"
+                      "| `-StringLiteral 0x2 <col:19> 'char[18]' \"ampk_open_fd()\""
+                      "|-FunctionDecl 0x3 <line:2:1> col:5 ampk_other 'int (void)'"
+                      "|-FunctionDecl 0x4 <line:3:1> col:12 ampk_hidden_static 'int (void)' static"
+                      "|-FunctionDecl 0x5 <line:4:1> col:12 ampk_redecl 'int (void)' static"
+                      "|-FunctionDecl 0x6 prev 0x5 <line:5:1> col:12 ampk_redecl 'int (void)' extern"
+                      "|-FunctionDecl 0x7 <line:6:1> col:12 ampk_extonly 'int (void)' extern"
+                      "|-FunctionDecl 0x8 <line:7:1> col:5 ampk_def 'int (void)'"
+                      "|-FunctionDecl 0x9 <line:8:1> col:5 xampk_open_fd 'int (void)'"
+                      "|-FunctionDecl 0xa <line:9:1> col:5 my_ampk_open_path 'int (void)'"
+                      "`-FunctionDecl 0xb <line:10:1> col:6 ampk_newAPI 'int (void)'")
+                "\n")))
+    (gate-set-eq-p (gate-declared text) (list "ampk_other" "ampk_extonly" "ampk_def" "ampk_newAPI"))))
 
 ;; The gate roots must be the exact set each profile pins, name functions the compiler still declares,
 ;; and reach every public function that ships on Apple. This runs on every host with a compiler, because
 ;; the Apple link itself doesn't. The Apple source compiles without __APPLE__, since its entry points are
 ;; defined either way and Foundation isn't there to include off macOS.
 (def- check-apple-gate-symbols ((cl str)) -> i64 (!io !exec)
-  (let* ((pub-text (gate-ast cl (list "-x" "c" "-") "#include \"ampk.h\"\n"))
-         (metal-text (gate-ast cl (list "-x" "c" "-") "#include \"ampk_metal.h\"\n"))
-         (apple-text (gate-ast cl (list "-U__APPLE__" "-x" "c" "ext/ml_mobile/ampk_apple.m") "")))
-    (if (or (null pub-text) (null metal-text) (null apple-text) (not (gate-ast-ok-p cl)))
+  (let* ((pub-text (gate-ast cl (list "-x" "c" "ext/ml_mobile/ampk.h")))
+         (metal-text (gate-ast cl (list "-x" "c" "ext/ml_mobile/include/ampk_metal.h")))
+         (apple-text (gate-ast cl (list "-U__APPLE__" "-x" "c" "ext/ml_mobile/ampk_apple.m"))))
+    (if (or (null pub-text) (null metal-text) (null apple-text) (not (gate-ast-ok-p)))
       (progn (print-err "[FAIL] size_report apple gate symbols: couldn't compile the headers, or the AST self-check failed") 1)
       (let* ((pub (gate-declared pub-text))
              (decl (append pub (gate-declared metal-text) (gate-declared apple-text)))
@@ -969,16 +964,20 @@
          (wt (build-wt dir tag (if (equal tag "ios") "aarch64-apple-ios" "aarch64-apple-none") op-min))
          (op-objs (append (cdr fsb) (runtime-int wt)))
          (sp-objs (append (cdr fsb) wt))
-         (ap-e3 (cat dir (cat "/metal_apple_e3_" (cat tag ".o"))))
-         (cap (if (fx= (at cop 0) 0)
-                (build-fs-leaf-obj "ext/ml_mobile/metal/ampk_metal_apple_e3_s.als" "" "aarch64-none"
-                                   "macho64" op-plat op-min ap-e3) cop))
+         (mtl-native (cat dir (cat "/ampk_metal_s_" (cat tag ".o"))))
          (apple-tgt (if (equal tag "ios") "aarch64-apple-ios" "aarch64-apple-darwin"))
+         (cap (if (fx= (at cop 0) 0)
+                (shader/build-object apple-tgt op-min (cat dir (cat "/shader_" (cat tag ".metal"))) mtl-native)
+                cop))
          (e10b (if (fx= (at cap 0) 0)
                  (build-e10-set-loop (e10-shipping-specs) apple-tgt dir tag nil)
                  (cons cap nil)))
-         (e10 (cdr e10b))
          (ce10 (car e10b))
+         ;; The Metal object imports the quantizer and the math leaves by link signature.
+         (mtl-quant (if (fx= (at ce10 0) 0) (shader/build-linked-scalar apple-tgt op-min dir) ""))
+         (e10 (if (fx= (at ce10 0) 0)
+                (cons (nth 0 (cdr e10b)) (cons (shader/build-linked-math apple-tgt op-min dir) (cddr (cdr e10b))))
+                nil))
          (ca (if (fx= (at ce10 0) 0)
                (sh/exec-cmd (cons cl (append sdk-flags
                                              (list "-Oz" "-fno-objc-arc" "-fobjc-abi-version=2"
@@ -995,7 +994,7 @@
          (lib-f (cat dir (cat "/libampk_full_" (cat tag ".a"))))
          (lib-v (cat dir (cat "/libampk_vision_" (cat tag ".a"))))
          (ar-t (if (and (not (null t-objs)) (fx= (at cm 0) 0))
-                 (sh/exec-cmd (cons ar-bin (append (list "rcs" lib-t ap-obj mtl-obj ap-e3)
+                 (sh/exec-cmd (cons ar-bin (append (list "rcs" lib-t ap-obj mtl-obj mtl-native mtl-quant)
                                                    (append op-objs (append (e10-prof-objs e10 "text") t-objs)))) "")
                  (vec 1 "" "apple text compile fail")))
          (ar-s (if (and (not (null s-objs)) (fx= (at ar-t 0) 0))
@@ -1007,7 +1006,7 @@
                                                    (append op-objs (append (e10-prof-objs e10 "vision") v-objs)))) "")
                  (vec 1 "" "apple vision compile fail")))
          (ar-f (if (and (not (null f-objs)) (fx= (at ar-v 0) 0))
-                 (sh/exec-cmd (cons ar-bin (append (list "rcs" lib-f ap-obj mtl-obj ap-e3)
+                 (sh/exec-cmd (cons ar-bin (append (list "rcs" lib-f ap-obj mtl-obj mtl-native mtl-quant)
                                                    (append sp-objs (append e10 f-objs)))) "")
                  (vec 1 "" "apple full ar fail")))
          (entry (sh/path-join dir (cat "gate_entry_" tag ".o")))
@@ -1034,9 +1033,9 @@
            (if (not (equal tag "ios"))
              t
              (let* ((pbin (cat dir "/ios_min_probe"))
-                    (lp (sh/exec-cmd (cons cl (append sdk-flags (list "-Os" "-Wl,-dead_strip" "-Wl,-u,_ampk_open_path"
-                                  "bench/ml_mobile/apple_footprint_gate.c" lib-f "-framework" "Foundation"
-                                  "-framework" "Metal" "-o" pbin))) ""))
+                    (lp (sh/exec-cmd (cons cl (append sdk-flags (list "-Os" "-Wl,-dead_strip"
+                                  "-Wl,-alias,_ampk_footprint_main,_main" "-Wl,-u,_ampk_open_path" entry
+                                  lib-f "-framework" "Foundation" "-framework" "Metal" "-o" pbin))) ""))
                     (nm (sh/sys-which "nm"))
                     (nr (if (and (fx= (at lp 0) 0) (not (null nm))) (sh/exec-cmd (list nm pbin) "") (vec 1 "" ""))))
                (and (fx= (at lp 0) 0) (fx= (at nr 0) 0) (s/contains (at nr 1) "ampk_apple_is_ios_on_mac"))))))

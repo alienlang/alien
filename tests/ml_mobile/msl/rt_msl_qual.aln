@@ -1,0 +1,178 @@
+;;; tests/ml_mobile/msl/rt_msl_qual.aln -- Run the shipped GPU qualification against an emulated GPU.
+;;; ampk_metal.m runs the same loop on a real device: ampk_mtl_qual_next checks the finished dispatch against its
+;;; CPU reference and prepares the next one. The caller supplies gpu, which runs one kernel on the emulator from
+;;; (cfg kernel slab weights aux args gx gy tx). The pipeline name and buffers come from the packet, as in mtl_encode.
+
+(module rt_msl_qual
+  (import rt_msl_common :as mc)
+  (export write-qual run-qualification)
+
+  (extern-c x-qual-next "ampk_mtl_qual_next"
+            ((qe c-ptr) (qn i64) (slab c-ptr) (sn i64) (w c-ptr) (wn i64) (out c-ptr) (on i64)
+             (x c-ptr) (xn i64) (row c-ptr) (rn i64) (st c-ptr) (stn i64) (done i64)) -> i64)
+  (extern-c x-pipe-name "ampk_mtl_pipe_name" ((dst c-ptr) (n i64) (pipe i64)) -> i64)
+
+  ;; The emulator config, GPU-visible buffers, CPU work areas and dispatch state.
+  (struct Rig (cfg i64) (qe int) (slab int) (weights int) (out int) (x int) (row int) (state int))
+
+  ;; Write the profile (1 strict, 2 FTZ) and the five FTZ parameters of a 120-byte qualification entry.
+  (def write-qual ((qe int) (prof i64) (idaz i64) (tiny i64) (cdaz i64) (dsign i64) (fsign i64)) -> i64 !ffi
+    (mc/c-memset qe 0 120)
+    (ffi-write-i32 qe 48 prof)
+    (ffi-write-u8 qe 64 idaz) (ffi-write-u8 qe 65 tiny) (ffi-write-u8 qe 66 cdaz)
+    (ffi-write-u8 qe 67 dsign) (ffi-write-u8 qe 68 fsign)
+    0)
+
+  ;; Check the finished step and prepare the next one.
+  (def- next-step ((r Rig) (done i64)) -> i64 !ffi
+    (x-qual-next (Rig-qe r) 120 (Rig-slab r) 32768 (Rig-weights r) 2048 (Rig-out r) 256
+                 (Rig-x r) 256 (Rig-row r) 32 (Rig-state r) 448 done))
+
+  ;; The kernels in the order of the emulator's dispatch numbers.
+  (def- kernels () -> (list str)
+    (list "ampk_k_embed" "ampk_k_quant_a8" "ampk_k_norm" "ampk_k_head_rmsnorm" "ampk_k_elem" "ampk_k_rope"
+          "ampk_k_kv_write" "ampk_k_attn" "ampk_k_argmax" "ampk_k_matmul_decode" "ampk_k_matmul_prefill"
+          "ampk_k_probe_math"))
+
+  ;; Return the index of name, which must be a kernel.
+  (def- kernel-index ((name str) (names (list str)) (i i64)) -> i64
+    (cond ((null names) (error (cat "qualification: unknown kernel " name)))
+          ((equal (car names) name) i)
+          (t (kernel-index name (cdr names) (fx+ i 1)))))
+
+  ;; Resolve a pipeline to the emulator's kernel number through the function name that ampk_metal.m looks up.
+  (def- kernel-of ((pipe i64)) -> i64 !ffi
+    (let* ((buf (mc/c-calloc 32)) (ok (fx= (x-pipe-name buf 32 pipe) 1)) (raw (ffi-read-str buf 32)))
+      (mc/c-free buf)
+      (if ok (kernel-index (sub raw 0 (string-find raw (bytes-byte 0) 0)) (kernels) 0)
+        (error (cat "qualification: no pipeline " (str pipe))))))
+
+  ;; Resolve a packet's buffer index. The slab stays bound where the packet names no buffer.
+  (def- buffer-of ((r Rig) (idx i64)) -> int
+    (cond ((fx= idx 4294967295) (Rig-slab r)) ((fx= idx 0) (Rig-weights r)) ((fx= idx 1) (Rig-out r))
+          (t (error (cat "qualification: no buffer " (str idx))))))
+
+  ;; Run the packet in the state on the emulator. Every qualification dispatch is one grid row.
+  (def- dispatch ((r Rig) (gpu (fn (i64 i64 int int int int i64 i64 i64) i64 (!ffi)))) -> i64 !ffi
+    (let* ((st (Rig-state r)) (gy (ffi-read-u32 st 152)))
+      (if (not (fx= gy 1)) (error (cat "qualification: grid height " (str gy))) nil)
+      (gpu (Rig-cfg r) (kernel-of (ffi-read-u32 st 144)) (Rig-slab r) (buffer-of r (ffi-read-u32 st 160))
+           (buffer-of r (ffi-read-u32 st 164)) st (ffi-read-u32 st 148) gy (ffi-read-u32 st 156))))
+
+  ;; The FTZ parameter probe constrains the tininess words under the FTZ profile only, and word 9 only under input DAZ.
+  (def- ftz-outputs ((profile i64) (input-daz i64)) -> (list (pair i64 i64))
+    (cond ((fx= profile 1) (list (cons 0 20) (cons 28 8) (cons 40 8)))
+          ((fx= input-daz 0) (list (cons 0 36) (cons 40 8)))
+          (t (list (cons 0 48)))))
+
+  ;; List the (offset . length) byte ranges that step writes: in out for the math probes and in the slab otherwise.
+  ;; The Q4_0 MATMUL steps 42 and 43 tolerate rounding differences, so interval-edges-p checks those.
+  (def- outputs ((r Rig) (step i64)) -> (list (pair i64 i64)) !ffi
+    (cond
+      ((fx= step 6) (ftz-outputs (ffi-read-u32 (Rig-qe r) 48) (ffi-read-u8 (Rig-qe r) 64)))
+      ((fx< step 8) (list (cons 0 (at (vec 0 4 16 24 32 48 48 40) step))))
+      ((fx= step 9) (list (cons 6144 276)))
+      ((or (fx= step 8) (fx= step 13) (fx= step 22) (fx= step 31)) (list (cons 6144 36)))
+      ((fx= step 25) (list (cons 4 4)))
+      ((fx= step 26) (list (cons 20544 64) (cons 24768 64)))
+      ((fx= step 28) (list (cons 18594 34) (cons 20838 34)))
+      ((fx= step 32) (list (cons 16384 64) (cons 16448 64)))
+      ((and (fx>= step 33) (fx< step 39)) (list (cons 4 8)))
+      ((or (fx= step 39) (fx= step 40)) (list (cons 4096 4)))
+      ((fx= step 41) (list (cons 16384 64) (cons 16448 2)))
+      ((or (fx= step 42) (fx= step 43)) nil)
+      ((fx>= step 44) (list (cons 4096 16)))
+      (t (list (cons 4096 128)))))
+
+  ;; Accepted [low, high] bits of each Q4_0 MATMUL output. Step 42 writes the first four, step 43 all eight.
+  (def- intervals () -> (vec i64)
+    (vec 3205473582 3205474034 1042021974 1042024682 1063399196 1063400100 1067277681 1067278247
+         1031426790 1031434010 3201171242 3201172598 3210882844 3210883748 3212491491 3212492621))
+
+  ;; Copy every buffer that a step can change.
+  (def- copy-rig ((dst Rig) (src Rig)) -> i64 !ffi
+    (mc/c-memcpy (Rig-slab dst) (Rig-slab src) 32768) (mc/c-memcpy (Rig-weights dst) (Rig-weights src) 2048)
+    (mc/c-memcpy (Rig-out dst) (Rig-out src) 256) (mc/c-memcpy (Rig-x dst) (Rig-x src) 1024)
+    (mc/c-memcpy (Rig-row dst) (Rig-row src) 128) (mc/c-memcpy (Rig-state dst) (Rig-state src) 448)
+    0)
+
+  ;; Report whether the step passes with bits in output lane. Restore the rig from its copy afterwards, because a
+  ;; step that passes also prepares the next one.
+  (def- lane-passes-p ((r Rig) (saved Rig) (step i64) (lane i64) (bits i64)) -> bool !ffi
+    (ffi-write-i32 (Rig-slab r) (fx+ 4096 (fx* lane 4)) bits)
+    (let ((next (next-step r step)))
+      (copy-rig r saved)
+      (fx= next (fx+ step 1))))
+
+  ;; Verify both limits of every MATMUL interval from lane on, and one ulp past each.
+  (def- interval-edges-p ((r Rig) (saved Rig) (step i64) (lane i64)) -> bool !ffi
+    (or (fx= lane (if (fx= step 42) 4 8))
+        (let ((low (at (intervals) (fx* lane 2))) (high (at (intervals) (fx+ (fx* lane 2) 1))))
+          (and (lane-passes-p r saved step lane low) (lane-passes-p r saved step lane high)
+               (not (lane-passes-p r saved step lane (fx- low 1))) (not (lane-passes-p r saved step lane (fx+ high 1)))
+               (interval-edges-p r saved step (fx+ lane 1))))))
+
+  ;; Flip the low bit of one byte.
+  (def- flip ((p int) (off i64)) -> i64 !ffi (ffi-write-u8 p off (fxxor (ffi-read-u8 p off) 1)) 0)
+
+  ;; Verify that the step is rejected while the low bit of p[off] is flipped.
+  (def- fault-rejected-p ((r Rig) (step i64) (p int) (off i64)) -> bool !ffi
+    (flip p off)
+    (let ((next (next-step r step)))
+      (flip p off)
+      (fx= next 0)))
+
+  ;; Verify that a one-bit error in any of n output bytes from off on is rejected.
+  (def- bytes-checked-p ((r Rig) (step i64) (p int) (off i64) (n i64)) -> bool !ffi
+    (or (fx= n 0) (and (fault-rejected-p r step p off) (bytes-checked-p r step p (fx+ off 1) (fx- n 1)))))
+
+  ;; Verify every output range of the step in the buffer at p.
+  (def- outputs-checked-p ((r Rig) (step i64) (p int) (ranges (list (pair i64 i64)))) -> bool !ffi
+    (or (null ranges)
+        (and (bytes-checked-p r step p (car (car ranges)) (cdr (car ranges))) (outputs-checked-p r step p (cdr ranges)))))
+
+  ;; Verify that the step rejects an error in any output byte, a result outside a tolerance and a GPU status.
+  (def- faults-rejected-p ((r Rig) (saved Rig) (step i64)) -> bool !ffi
+    (and (outputs-checked-p r step (if (fx< step 8) (Rig-out r) (Rig-slab r)) (outputs r step))
+         (fault-rejected-p r step (Rig-slab r) 0)
+         (or (not (or (fx= step 42) (fx= step 43)))
+             (progn (copy-rig saved r) (interval-edges-p r saved step 0)))))
+
+  ;; Verify that n bytes at p hold the poison value.
+  (def- poison-p ((p int) (n i64)) -> bool !ffi
+    (or (fx= n 0) (and (fx= (ffi-read-u8 p (fx- n 1)) 90) (poison-p p (fx- n 1)))))
+
+  ;; Verify that a prepared step poisons the results the math probes read back, and that a GPU that runs nothing
+  ;; fails. The contraction probe is exempt from the second check, because its expected result is zero.
+  (def- idle-gpu-rejected-p ((r Rig) (step i64)) -> bool !ffi
+    (and (or (fx>= step 8) (poison-p (Rig-out r) (at (vec 0 0 16 24 0 0 48 40) step)))
+         (or (fx= step 1) (fx= (next-step r step) 0))))
+
+  ;; Run from step until qualification finishes. Return 47 when qualified, the negated step that a planted fault
+  ;; got past, or 0 on rejection.
+  (def- run-from ((r Rig) (saved Rig) (step i64) (faults bool)
+                  (gpu (fn (i64 i64 int int int int i64 i64 i64) i64 (!ffi)))) -> i64 !ffi
+    (cond
+      ((or (fx<= step 0) (fx>= step 47)) step)
+      ((and faults (not (idle-gpu-rejected-p r step))) (fx- 0 step))
+      (t (dispatch r gpu)
+         (if (and faults (not (faults-rejected-p r saved step)))
+           (fx- 0 step)
+           (run-from r saved (next-step r step) faults gpu)))))
+
+  ;; Allocate zeroed buffers for one run.
+  (def- open-rig ((cfg i64) (qe int)) -> Rig !ffi
+    (make-Rig cfg qe (mc/c-calloc 32768) (mc/c-calloc 2048) (mc/c-calloc 256) (mc/c-calloc 1024) (mc/c-calloc 128)
+              (mc/c-calloc 448)))
+
+  ;; Free the buffers of one run.
+  (def- close-rig ((r Rig)) -> i64 !ffi
+    (mc/c-free (Rig-slab r)) (mc/c-free (Rig-weights r)) (mc/c-free (Rig-out r))
+    (mc/c-free (Rig-x r)) (mc/c-free (Rig-row r)) (mc/c-free (Rig-state r)))
+
+  ;; Qualify the emulated GPU against the entry at qe. With faults, also corrupt every step's output.
+  (def run-qualification ((cfg i64) (qe int) (faults bool) (gpu (fn (i64 i64 int int int int i64 i64 i64) i64 (!ffi)))) -> i64 !ffi
+    (let* ((r (open-rig cfg qe)) (saved (open-rig cfg qe))
+           (rc (run-from r saved (next-step r 0) faults gpu)))
+      (close-rig r) (close-rig saved)
+      rc)))

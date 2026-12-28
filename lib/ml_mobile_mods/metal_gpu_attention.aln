@@ -1,0 +1,788 @@
+;;; Elementwise operations, rotary encoding, KV cache, attention, argmax, and probes.
+(module ml_mobile_mods.metal_gpu_attention
+  (import ml_mobile.metal_ir :as ir)
+  (export entries)
+
+  ;; Dispatch elementwise math, activations, and fused activation quantization.
+  (def- elementwise () -> (list ir/Form)
+    (ir/forms (kernel "KV" ampk_k_elem ("KA" "G1")
+      (block
+        (macro-statement "AR" semi)
+        (declaration (declare (type "CF") (binding (ptr) x () nil (c-cast (type "CF") (ptr) (call "I0" g)))))
+        (declaration (declare (type "DU") (binding (ptr) o () nil (call "O0" g))))
+        (declaration (declare (type "DF") (binding (ptr) y () nil (c-cast (type "DF") (ptr) o))))
+        (declaration (declare (type "I") (binding () "N" () nil "N0") (binding () k () nil (field a op))))
+        (if (or (eq k 7) (eq k 8))
+          (block
+            (declaration
+              (declare
+                (type "CF")
+                (binding
+                  (ptr)
+                  b
+                  ()
+                  nil
+                  (c-cast
+                    (type "CF")
+                    (ptr)
+                    (group (add (add "S" (field a in1_off)) (mul (call "L" g) (field a in1_stride))))))))
+            (prefix "FR" (j t "N" p)
+              (expression
+                (assign
+                  (index y j)
+                  (select
+                    (eq k 7)
+                    (group (add (index x j) (index b j)))
+                    (group (mul (index x j) (index b j))))))))
+          "EL"
+          (if (eq k 17)
+            (block
+              (declaration
+                (declare
+                  (type "CF")
+                  (binding
+                    (ptr)
+                    e
+                    ()
+                    nil
+                    (c-cast
+                      (type "CF")
+                      (ptr)
+                      (group (add "WQ" (mul (mul (call "L" (add (field a pos) g)) (call "L" "N")) 4)))))))
+              (prefix "FR" (j t "N" p) (expression (assign (index y j) (add (index x j) (index e j))))))
+            "EL"
+            (if (or (eq k 9) (eq k 11))
+              (block
+                (prefix "FR" (j t "N" p)
+                  (block
+                    (declaration (declare (type "V") (binding () v () nil (index x j))))
+                    (if (not (call fin v)) (block (expression (call "FL" 5)) (macro-statement "CN" semi)))
+                    (if (eq k 9)
+                      (block (expression (assign (index y j) (call silf v))) (macro-statement "CN" semi)))
+                    (declaration (declare (type "I") (binding () d () nil "D1")))
+                    (declaration
+                      (declare
+                        (type "V")
+                        (binding
+                          ()
+                          u
+                          ()
+                          nil
+                          (select
+                            (eq d 1)
+                            (group
+                              (mul
+                                (float f0.7978845608)
+                                (group (add v (mul (float f0.044715) (group (mul (group (mul v v)) v)))))))
+                            (group
+                              (select
+                                (eq d 2)
+                                (group (mul (float f1.702) v))
+                                (group (mul v (call "F" (hex-u32 "h3F3504F3"))))))))))
+                    (if (not (call fin u))
+                      (expression (call "FL" 5))
+                      "EL"
+                      (expression
+                        (assign
+                          (index y j)
+                          (select
+                            (eq d 2)
+                            (group (mul v (call sigf u)))
+                            (group
+                              (mul
+                                (mul (float f0.5) v)
+                                (group (add (float f1.) (group (select (eq d 1) (call tnf u) (call erff u))))))))))))))
+              "EL"
+              (if (eq k 10)
+                (block
+                  (if (bit-and "AF" 3)
+                    (block
+                      (declaration
+                        (declare (type "QC") (binding () c () nil (aggregate x x x 0 (float f1.) 2 "N" 0))))
+                      (expression (call qr "S" "SO" "AF" c o t p)))
+                    "EL"
+                    (block
+                      (prefix "FR" (j t "N" p)
+                        (block
+                          (if (or (not (call fin (index x j))) (not (call fin (index x (add "N" j)))))
+                            (expression (call "FL" 5))
+                            "EL"
+                            (expression
+                              (assign (index y j) (mul (call silf (index x j)) (index x (add "N" j)))))))))))))))))))
+
+  ;; Rotate pairs with the requested RoPE layout.
+  (def- rope () -> (list ir/Form)
+    (ir/forms (kernel "KV" ampk_k_rope ("KA" "G1")
+      (block
+        (macro-statement "AR" semi)
+        (declaration
+          (declare
+            (type "I")
+            (binding () n () nil "N0")
+            (binding () h () nil "D2")
+            (binding () f () nil (shr h 1))
+            (binding () c () nil (select "OS" "OS" "IS"))))
+        (declaration (declare (type "K0") (binding () y1 () nil (eq "LY" 1))))
+        (declaration
+          (declare
+            (type "L")
+            (binding () o () nil (select "OS" (field a out_off) (field a in0_off)))
+            (binding () z () nil (mul (mul (call "L" (add (field a pos) g)) (call "L" f)) 4))))
+        (declaration
+          (declare
+            (type "CF")
+            (binding (ptr) q () nil (c-cast (type "CF") (ptr) (call "I0" g)))
+            (binding (ptr) "C" () nil (c-cast (type "CF") (ptr) (group (add "WQ" z))))
+            (binding (ptr) "N" () nil (c-cast (type "CF") (ptr) (group (add "AX" z))))))
+        (declaration
+          (declare
+            (type "DF")
+            (binding (ptr) d () nil (c-cast (type "DF") (ptr) (group (add (add "S" o) (mul (call "L" g) c)))))))
+        (prefix "FR" (i t (mul n f) p)
+          (block
+            (declaration
+              (declare
+                (type "I")
+                (binding () u () nil (div-u32 i f))
+                (binding () j () nil (rem-u32 i f))
+                (binding () x () nil (select y1 (group (add (mul u h) (mul 2 j))) (group (add (mul u h) j))))
+                (binding () y () nil (select y1 (group (add x 1)) (group (add x f))))))
+            (declaration
+              (declare
+                (type "V")
+                (binding () u0 () nil (index q x))
+                (binding () u1 () nil (index q y))
+                (binding () w () nil (index "C" j))
+                (binding () s () nil (index "N" j))))
+            (expression (assign (index d x) (sub (mul u0 w) (mul u1 s))))
+            (expression (assign (index d y) (add (mul u0 s) (mul u1 w))))))))))
+
+  ;; Stage keys and narrow or quantize both cache rows.
+  (def- kv-write () -> (list ir/Form)
+    (ir/forms (kernel "KV" ampk_k_kv_write ("KA" "G1")
+      (block
+        (declaration (declare (type "TG" "I") (binding () "K" (256) nil nil)))
+        (macro-statement "AB" semi)
+        (declaration (declare (type "I") (binding () m () nil "D1")))
+        (if (ge g (mul "NR" m)) (return "R"))
+        (declaration
+          (declare
+            (type "I")
+            (binding () r () nil (div-u32 g m))
+            (binding () h () nil (rem-u32 g m))
+            (binding () d () nil "D2")
+            (binding () f () nil (shr d 1))
+            (binding () w () nil (add (field a pos) r))))
+        (declaration (declare (type "L") (binding () o () nil (mul (mul (call "L" h) (call "L" d)) 4))))
+        (declaration
+          (declare
+            (type "DC")
+            (binding (ptr) k0 () nil (add (call "I0" r) o))
+            (binding
+              (ptr)
+              v0
+              ()
+              nil
+              (add (add (add "S" (field a in1_off)) (mul (call "L" r) (field a in1_stride))) o))))
+        (declaration
+          (declare
+            (type "CI")
+            (binding (ptr) ki () nil (c-cast (type "CI") (ptr) k0))
+            (binding (ptr) vi () nil (c-cast (type "CI") (ptr) v0))))
+        (if (bit-and "AF" 8)
+          (block
+            (declaration (declare (type "CF") (binding (ptr) q () nil (c-cast (type "CF") (ptr) k0))))
+            (declaration (declare (type "L") (binding () z () nil (mul (mul (call "L" w) (call "L" f)) 4))))
+            (declaration
+              (declare
+                (type "CF")
+                (binding (ptr) "C" () nil (c-cast (type "CF") (ptr) (group (add "WQ" z))))
+                (binding (ptr) "N" () nil (c-cast (type "CF") (ptr) (group (add "AX" z))))))
+            (declaration (declare (type "K0") (binding () n () nil (eq "LY" 1))))
+            (prefix "FR" (j t f p)
+              (block
+                (declaration
+                  (declare
+                    (type "I")
+                    (binding () x () nil (select n (group (mul 2 j)) j))
+                    (binding () y () nil (select n (group (add x 1)) (group (add x f))))))
+                (declaration
+                  (declare
+                    (type "V")
+                    (binding () a0 () nil (index q x))
+                    (binding () a1 () nil (index q y))
+                    (binding () c () nil (index "C" j))
+                    (binding () s () nil (index "N" j))))
+                (expression (assign (index "K" x) (call "U" (sub (mul a0 c) (mul a1 s)))))
+                (expression (assign (index "K" y) (call "U" (add (mul a0 s) (mul a1 c))))))))
+          "EL"
+          (prefix "FR" (j t d p) (expression (assign (index "K" j) (index ki j)))))
+        (macro-statement "TB" semi)
+        (declaration
+          (declare
+            (type "DU")
+            (binding
+              (ptr)
+              kd
+              ()
+              nil
+              (add
+                (add (add "S" (field a kv_base_off)) (mul (call "L" h) (field a kv_head_stride)))
+                (mul (call "L" w) (field a kv_row_bytes))))
+            (binding (ptr) vd () nil (add kd (field a kv_side_stride)))))
+        (if (eq (field a dt) 1)
+          (block
+            (prefix "FR" (j t d p)
+              (block
+                (declaration
+                  (declare (type "I") (binding () u () nil (index "K" j)) (binding () v () nil (index vi j))))
+                (if (or (eq (group (bit-and u "E3")) "E3") (eq (group (bit-and v "E3")) "E3"))
+                  (block (expression (call "FL" 5)) (macro-statement "CN" semi)))
+                (declaration
+                  (declare (type "H") (binding () k () nil (call t16 u)) (binding () e () nil (call t16 v))))
+                (if (or (eq (group (bit-and k "H7")) "H7") (eq (group (bit-and e "H7")) "H7"))
+                  (expression (call "FL" 5))
+                  "EL"
+                  (block
+                    (expression (call st16 (add kd (mul 2 j)) k))
+                    (expression (call st16 (add vd (mul 2 j)) e)))))))
+          "EL"
+          (block
+            (prefix "FR" (b t (shr d 5) p)
+              (block
+                (declaration (declare (type "V") (binding () k (32) nil nil) (binding () v (32) nil nil)))
+                (prefix "LP" (j 32)
+                  (block
+                    (expression (assign (index k j) (call "F" (index "K" (add (mul b 32) j)))))
+                    (expression (assign (index v j) (call "F" (index vi (add (mul b 32) j)))))))
+                (declaration
+                  (declare
+                    (type "I")
+                    (binding () x () nil (call q3 k (add kd (mul (call "L" b) 34)) 1))
+                    (binding () y () nil (call q3 v (add vd (mul (call "L" b) 34)) 1))))
+                (if x (expression (call "FL" x)))
+                (if y (expression (call "FL" y)))))))))
+      (define-function
+      "A2"
+      (f)
+      (statements
+        (block
+          (expression
+            (assign
+              p0
+              (add (group (add p0 (mul (call f h0) (index "Z" e)))) (mul (call f h1) (index "Z" (add e 8))))))
+          (expression
+            (assign
+              p1
+              (add
+                (group (add p1 (mul (call f h2) (index "Z" (add e 1)))))
+                (mul (call f h3) (index "Z" (add e 9)))))))))))
+
+  ;; Define the shared dot and value accumulation loops.
+  (def- attention-loops () -> (list ir/Form)
+    (ir/forms (define-function
+      "P1"
+      (f)
+      (statements
+        (block
+          (prefix "LP" (e 16)
+            (expression (assign u0 (add u0 (mul (index "E" (add j e)) (call f (index z e))))))))))
+      (define-function
+      "P2"
+      (f)
+      (statements
+        (block
+          (prefix "LP" (e 16)
+            (expression
+              (assign
+                u0
+                (add
+                  u0
+                  (mul (index "E" (add j e)) (group (mul (call f (index z e)) (call "S8" (index q0 e))))))))))))
+      (define
+      "F6"
+      (statements (for nil (lt (add j 15) c) (comma (add-assign j 16) (add-assign y (mul 16 b))) nil)))))
+
+  ;; Weight each KV value row and merge it with the previous tile.
+  (def- attention-values () -> (list ir/Form)
+    (ir/forms       (declaration
+        (declare (type "V") (binding () "A0" () nil (index "G" 1)) (binding () "B0" () nil (index "G" 2))))
+      (prefix "FR" (d t h p)
+        (block
+          (declaration (declare (type "V") (binding () u0 () nil 0)))
+          (declaration
+            (declare (type "I") (binding () j () nil 0) (binding () f () nil (add 2 (group (bit-and d 31))))))
+          (declaration
+            (declare
+              (type "DC")
+              (binding
+                (ptr)
+                y
+                ()
+                nil
+                (add
+                  (add "Y" (mul (call "L" o) b))
+                  (group (select (eq dt 1) (mul 2 d) (mul (group (shr d 5)) 34)))))))
+          (if (eq dt 1)
+            (block
+              (prefix "F6" ()
+                (block
+                  (declaration (declare (type "H") (binding () z (16) nil nil)))
+                  (declaration (declare (type "I") (binding () ok () nil 1)))
+                  (prefix "LP" (e 16)
+                    (block
+                      (expression (assign (index z e) (call "W2" (add y (mul e b)))))
+                      (expression (and-assign ok (call fk (index z e))))))
+                  (if ok (macro-expression (call "P1" fn)) "EL" (macro-expression (call "P1" f16))))))
+            "EL"
+            (block
+              (prefix "F6" ()
+                (block
+                  (declaration (declare (type "H") (binding () z (16) nil nil)))
+                  (declaration (declare (type "B") (binding () q0 (16) nil nil)))
+                  (declaration (declare (type "I") (binding () ok () nil 1)))
+                  (prefix "LP" (e 16)
+                    (block
+                      (declaration (declare (type "DC") (binding (ptr) g0 () nil (add y (mul e b)))))
+                      (expression (assign (index z e) (call "W2" g0)))
+                      (expression (assign (index q0 e) (index g0 f)))
+                      (expression (and-assign ok (call fk (index z e))))))
+                  (if ok (macro-expression (call "P2" fn)) "EL" (macro-expression (call "P2" f16)))))))
+          (for nil (lt j c) (comma (post-inc j) (add-assign y b))
+            (expression
+              (assign
+                u0
+                (add
+                  u0
+                  (mul
+                    (index "E" j)
+                    (group (select (eq dt 1) (call "L1" y) (mul (call "L1" y) (call "S8" (index y f))))))))))
+          (expression
+            (assign (index "J" d) (select o (group (add (mul (index "J" d) "A0") (mul u0 "B0"))) u0)))))
+      (macro-statement "TB" semi)))
+
+  ;; Merge each tile into the online max and denominator.
+  (def- attention-softmax () -> (list ir/Form)
+    (ir/forms       (if (call "AL" (address er)) (return "R"))
+      (if (not s)
+        (block
+          (declaration
+            (declare (type "V") (binding () m () nil (select (lt l c) (index "E" l) (index "E" 0)))))
+          (if (lt (add l 32) c) (expression (assign m (call fmx m (index "E" (add l 32))))))
+          (for (declare (type "I") (binding () e () nil 16)) e (shr-assign e 1)
+            (expression (assign m (call fmx m (call "SX" m e)))))
+          (prefix "FR" (j l c 32) (expression (assign (index "E" j) (call exd (index "E" j) m))))
+          (macro-statement "SB" semi)
+          (declaration (declare (type "V") (binding () sm () nil 0)))
+          (if (lt l 8) (prefix "FR" (j l c 8) (expression (assign sm (add sm (index "E" j))))))
+          (expression (call "Z4" sm))
+          (expression (assign sm (add sm (call "SX" sm 4))))
+          (if (not l)
+            (block
+              (if (not o)
+                (block
+                  (expression (assign (index "G" 3) m))
+                  (expression (assign (index "G" 4) sm))
+                  (expression (assign (index "G" 1) 0))
+                  (expression (assign (index "G" 2) (float f1.))))
+                "EL"
+                (block
+                  (declaration
+                    (declare
+                      (type "V")
+                      (binding () x () nil (call fmx (index "G" 3) m))
+                      (binding () e () nil (call exd (index "G" 3) x))
+                      (binding () f () nil (call exd m x))))
+                  (expression (assign (index "G" 1) e))
+                  (expression (assign (index "G" 2) f))
+                  (expression (assign (index "G" 3) x))
+                  (expression (assign (index "G" 4) (add (mul (index "G" 4) e) (mul sm f))))))))))
+      (macro-statement "TB" semi)))
+
+  ;; Compute query-key dots for the active rows in the tile.
+  (def- attention-scores () -> (list ir/Form)
+    (ir/forms       (prefix "FR" (i 0 c n)
+        (block
+          (declaration (declare (type "I") (binding () j () nil (add i u))))
+          (declaration (declare (type "K0") (binding () f () nil (lt j c))))
+          (declaration
+            (declare
+              (type "DC")
+              (binding (ptr) z () nil (add "K" (mul (call "L" (add o (group (select f j 0)))) b)))))
+          (declaration (declare (type "V") (binding () x () nil 0)))
+          (if (eq dt 1)
+            (block
+              (if f
+                (block
+                  (declaration (declare (type "V") (binding () p0 () nil 0) (binding () p1 () nil 0)))
+                  (prefix "FR" (e (mul w 2) h 16)
+                    (block
+                      (declaration
+                        (declare
+                          (type "I")
+                          (binding () w0 () nil (call "W4" (add z (mul 2 e))))
+                          (binding () w1 () nil (call "W4" (add (add z (mul 2 e)) 16)))))
+                      (declaration
+                        (declare
+                          (type "H")
+                          (binding () h0 () nil (call "H" w0))
+                          (binding () h1 () nil (call "H" w1))
+                          (binding () h2 () nil (call "H" (shr w0 16)))
+                          (binding () h3 () nil (call "H" (shr w1 16)))))
+                      (if (and (and (and (call fk h0) (call fk h1)) (call fk h2)) (call fk h3))
+                        (macro-expression (call "A2" fn))
+                        "EL"
+                        (macro-expression (call "A2" f16)))))
+                  (expression (assign x (add p0 p1)))))
+              (expression (call "Z4" x)))
+            "EL"
+            (block
+              (declaration (declare (type "V") (binding () a0 () nil 0) (binding () a1 () nil 0)))
+              (prefix "LP" (e (shr h 5))
+                (block
+                  (declaration (declare (type int) (binding () d () nil 0)))
+                  (declaration (declare (type "DC") (binding (ptr) y () nil (add z (mul e 34)))))
+                  (if f
+                    (block
+                      (declaration
+                        (declare (type "U2") (binding () kw () nil (call "W8" (add (add y 2) (mul w 8))))))
+                      (expression
+                        (assign
+                          d
+                          (add
+                            (call d4 (field kw x) (index "M" (add (mul e 8) (mul w 2))))
+                            (call d4 (field kw y) (index "M" (add (add (mul e 8) (mul w 2)) 1))))))))
+                  (expression (call "Z4" d))
+                  (if (and f (not w))
+                    (block
+                      (declaration
+                        (declare
+                          (type "V")
+                          (binding () m () nil (mul (call "V" d) (group (mul (call "L1" y) (index "Z" e)))))))
+                      (if (bit-and e 1)
+                        (expression (assign a1 (add a1 m)))
+                        "EL"
+                        (expression (assign a0 (add a0 m))))))))
+              (if (and f (not w)) (expression (assign x (add a0 a1))))))
+          (if (and f (not w))
+            (block
+              (declaration (declare (type "V") (binding () s () nil (mul x (field a f0)))))
+              (if (not (call fin s))
+                (block (macro-statement "FE" semi) (expression (assign (index "E" j) 0)))
+                "EL"
+                (expression (assign (index "E" j) s)))))))
+      (macro-statement "TB" semi)))
+
+  ;; Stage query lanes and stream causal attention across KV tiles.
+  (def- attention () -> (list ir/Form)
+    (ir/forms (kernel "KV" ampk_k_attn ("KA" "G1" "GS")
+      (block
+        (declaration
+          (declare
+            (type "TG" "V")
+            (binding () "E" (64) nil nil)
+            (binding () "G" (5) nil nil)
+            (binding () "J" (256) nil nil)
+            (binding () "Z" (256) nil nil)))
+        (declaration (declare (type "TG" "I") (binding () "M" (64) nil nil)))
+        (macro-statement "AE" semi)
+        (declaration (declare (type "I") (binding () "D0" () nil "N0")))
+        (if (or (index ab 0) (ge g (mul "NR" "D0"))) (return "R"))
+        (declaration
+          (declare
+            (type "I")
+            (binding () r () nil (div-u32 g "D0"))
+            (binding () q () nil (rem-u32 g "D0"))
+            (binding () h () nil "D2")
+            (binding () k () nil (div-u32 q (group (div-u32 "D0" "D1"))))
+            (binding () v () nil (add (add (field a pos) r) 1))
+            (binding () b () nil (field a kv_row_bytes))
+            (binding () n () nil (shr p 2))
+            (binding () u () nil (bit-or (group (shl s 3)) (group (shr l 2))))
+            (binding () w () nil (bit-and l 3))
+            (binding () dt () nil (field a dt))))
+        (declaration
+          (declare
+            (type "CF")
+            (binding (ptr) "P" () nil (add (c-cast (type "CF") (ptr) (call "I0" r)) (mul (call "L" q) h)))))
+        (declaration
+          (declare
+            (type "DF")
+            (binding (ptr) "O" () nil (add (c-cast (type "DF") (ptr) (call "O0" r)) (mul (call "L" q) h)))))
+        (declaration
+          (declare
+            (type "DC")
+            (binding
+              (ptr)
+              "K"
+              ()
+              nil
+              (add (add "S" (field a kv_base_off)) (mul (call "L" k) (field a kv_head_stride))))
+            (binding (ptr) "Y" () nil (add "K" (field a kv_side_stride)))))
+        (if (eq dt 8)
+          (block
+            (prefix "FR" (i t (shr h 5) p)
+              (block
+                (declaration (declare (type "V") (binding () m (32) nil nil)))
+                (declaration (declare (type "B") (binding () o (36) nil nil)))
+                (prefix "LP" (j 32) (expression (assign (index m j) (index "P" (add (mul i 32) j)))))
+                (declaration (declare (type "I") (binding () c () nil (call q32 m o 0))))
+                (if c
+                  (block (expression (call "FL" c)) (expression (call "AS" (address er) (uint 1))))
+                  "EL"
+                  (block
+                    (expression
+                      (assign
+                        (index "Z" i)
+                        (call f16 (bit-or (call "H" (index o 0)) (group (shl (call "H" (index o 1)) 8))))))
+                    (prefix "LP" (e 8)
+                      (block
+                        (declaration (declare (type "I") (binding () z () nil 0)))
+                        (prefix "LP" (j 4)
+                          (expression
+                            (or-assign
+                              z
+                              (shl (call "I" (index o (add (add 4 (mul e 4)) j))) (group (mul j 8))))))
+                        (expression (assign (index "M" (add (mul i 8) e)) z))))))))
+            (macro-statement "TB" semi)
+            (declaration (declare (type "I") (binding () e () nil (call "AL" (address er)))))
+            (macro-statement "TB" semi)
+            (if e (return "R")))
+          "EL"
+          (block
+            (prefix "FR" (d t h p) (expression (assign (index "Z" d) (index "P" d))))
+            (macro-statement "TB" semi)))
+        (prefix "FR" (d t h p) (expression (assign (index "J" d) 0)))
+        (prefix "FR" (o 0 v 64)
+          (block
+            (declaration
+              (declare (type "I") (binding () c () nil (select (lt (sub v o) 64) (group (sub v o)) 64))))
+            (insert-forms (attention-scores))
+            (insert-forms (attention-softmax))
+            (insert-forms (attention-values))))
+        (declaration (declare (type "V") (binding () z () nil (index "G" 4))))
+        (prefix "FR" (d t h p) (expression (assign (index "O" d) (call "D" (index "J" d) z))))))))
+
+  ;; Select the best finite logit by ordered integer bits and lowest-index tie break.
+  (def- argmax () -> (list ir/Form)
+    (ir/forms (kernel "KV" ampk_k_argmax ("KA" "G1")
+      (block
+        (declaration (declare (type "TG" "I") (binding () sv (256) nil nil) (binding () si (256) nil nil)))
+        (macro-statement "AE" semi)
+        (if (or (index ab 0) g) (return "R"))
+        (if (gt p 256) (block (if (not t) (expression (call "FL" 1))) (return "R")))
+        (declaration
+          (declare
+            (type "CI")
+            (binding (ptr) x () nil (c-cast (type "CI") (ptr) (group (add "S" (field a in0_off)))))))
+        (declaration
+          (declare (type "I") (binding () b () nil (bit-not (uint 0))) (binding () v () nil (uint 0))))
+        (declaration (declare (type int) (binding () o () nil 0)))
+        (declaration (declare (type "K0") (binding () e () nil 0)))
+        (prefix "FR" (i t "N0" p)
+          (block
+            (declaration (declare (type "I") (binding () u () nil (index x i))))
+            (if (eq (group (bit-and u "E3")) "E3")
+              (block (expression (assign e 1)) (macro-statement "CN" semi)))
+            (declaration (declare (type int) (binding () c () nil (call od u))))
+            (if (call gt b o i c)
+              (block (expression (assign v u)) (expression (assign o c)) (expression (assign b i))))))
+        (if e (block (macro-statement "FE" semi)))
+        (expression (assign (index sv t) v))
+        (expression (assign (index si t) b))
+        (macro-statement "TB" semi)
+        (if (call "AL" (address er)) (return "R"))
+        (if (not t)
+          (block
+            (declaration
+              (declare (type "I") (binding () f () nil (bit-not (uint 0))) (binding () w () nil (uint 0))))
+            (declaration (declare (type int) (binding () c () nil 0)))
+            (prefix "LP" (k p)
+              (block
+                (declaration (declare (type "I") (binding () i () nil (index si k))))
+                (if (eq i (bit-not (uint 0))) (macro-statement "CN" semi))
+                (declaration (declare (type "I") (binding () u () nil (index sv k))))
+                (declaration (declare (type int) (binding () d () nil (call od u))))
+                (if (call gt f c i d)
+                  (block (expression (assign w u)) (expression (assign c d)) (expression (assign f i))))))
+            (declaration
+              (declare (type "DI") (binding (ptr) y () nil (c-cast (type "DI") (ptr) (group (add "S" "SO"))))))
+            (expression (assign (index y 1) f))
+            (expression (assign (index y 2) w))))))))
+
+  ;; Exercise fault publication and the bit-preserving threadgroup copy.
+  (def- probe-fault-and-transport () -> (list ir/Form)
+    (ir/forms       (if (eq m 5)
+        (block
+          (if (not t) (expression (assign (index b 0) (call "AL" (c-cast (type "AU") (ptr) "S")))))
+          (macro-statement "TB" semi)
+          (if (index b 0) (return "R"))
+          (declaration
+            (declare
+              (type "I")
+              (binding () e () nil (field q fault_lane))
+              (binding () ft () nil (field q fault_tg))
+              (binding () fc () nil (field q fault_code))))
+          (declaration
+            (declare
+              (type "K0")
+              (binding () x () nil (or (eq ft (bit-not (uint 0))) (eq g ft)))
+              (binding
+                ()
+                y
+                ()
+                nil
+                (or
+                  (or
+                    (eq e (bit-not (uint 0)))
+                    (group
+                      (and
+                        (eq e (hex-u32 "hFFFFFFFE"))
+                        (group (or (eq (group (bit-and t 31)) 3) (eq (group (bit-and t 31)) 19))))))
+                  (eq t e)))))
+          (declaration (declare (type "K0") (binding () z () nil (and (and fc x) y))))
+          (if z (expression (call fail "S" 0 fc)))
+          (declaration
+            (declare (type "V") (binding () v () nil (call simd_sum (select z (float f0.) (float f1.))))))
+          (macro-statement "TB" semi)
+          (if (and (not z) (lt i c)) (expression (assign (index ou i) (call "U" v))))
+          (return "R")))
+      (if (eq m 7)
+        (block
+          (declaration (declare (type "CF") (binding (ptr) x () nil (c-cast (type "CF") (ptr) iu))))
+          (declaration (declare (type "DF") (binding (ptr) y () nil (c-cast (type "DF") (ptr) ou))))
+          (declaration (declare (type "I") (binding () n () nil (select (lt c 32) c 32))))
+          (if (and (not g) (lt t 32))
+            (expression (assign (index f t) (select (lt t n) (index x t) (float f0.)))))
+          (macro-statement "TB" semi)
+          (if (and (not g) (lt t 32))
+            (block
+              (declaration (declare (type "V") (binding () v () nil (call "SX" (index f (bit-xor t 1)) 1))))
+              (if (lt t n) (expression (assign (index y t) v)))))
+          (return "R")))))
+
+  ;; Probe numerical behavior, float transport, packing, and fault publication.
+  (def- probes () -> (list ir/Form)
+    (ir/forms (kernel "KV" ampk_k_probe_math ((parameter (type "DU") (binding (ptr) "S" () (attribute buffer 0) nil)) (parameter (type "CI") (binding (ptr) iu () (attribute buffer 1) nil)) (parameter (type "DI") (binding (ptr) ou () (attribute buffer 2) nil)) (parameter (type constant ampk_mtl_probe_args) (binding (ref) q () (attribute buffer 3) nil)) "G1")
+      (block
+        (declaration (declare (type "TG" "I") (binding () b (1) nil nil)))
+        (declaration (declare (type "TG" "V") (binding () f (32) nil nil)))
+        (declaration
+          (declare
+            (type "I")
+            (binding () i () nil (add (mul g p) t))
+            (binding () m () nil (field q mode))
+            (binding () c () nil (field q count))))
+        (insert-forms (probe-fault-and-transport))
+        (if (and (not m) (not i))
+          (expression
+            (assign
+              (index ou 0)
+              (call
+                "U"
+                (sub
+                  (group
+                    (mul
+                      (group (select (ge c 2) (call "FI" 0) (call "F" (hex-u32 "h3F800400"))))
+                      (group (select (ge c 2) (call "FI" 1) (call "F" (hex-u32 "h3F7FF800"))))))
+                  (group (select (ge c 3) (call "FI" 2) (float f1.)))))))
+          "EL"
+          (if (and (eq m 1) (lt i c))
+            (expression
+              (assign (index ou i) (call "U" (call "D" (call "FI" (mul 2 i)) (call "FI" (add (mul 2 i) 1))))))
+            "EL"
+            (if (and (eq m 2) (lt i c))
+              (expression (assign (index ou i) (call "U" (call "Q" (call "FI" i)))))
+              "EL"
+              (if (and (eq m 3) (lt i c))
+                (expression (assign (index ou i) (call "U" (call "Q" (call "F" (add (field q base) i))))))
+                "EL"
+                (if (and (eq m 4) (not i))
+                  (block
+                    (declaration
+                      (declare
+                        (type "I")
+                        (binding
+                          ()
+                          d
+                          (8)
+                          nil
+                          (aggregate
+                            (shl (uint 1) 29)
+                            (shl (uint 63) 23)
+                            1
+                            2
+                            (add "B2" 1)
+                            "B2"
+                            1
+                            (hex-u32 "h3F2AAAAB")))))
+                    (if (ge c 8) (prefix "LP" (k 8) (expression (assign (index d k) (index iu k)))))
+                    (expression
+                      (assign (index ou 0) (call "U" (mul (call "F" (index d 0)) (call "F" (index d 1))))))
+                    (expression
+                      (assign (index ou 1) (call "U" (add (call "F" (index d 2)) (call "F" (index d 3))))))
+                    (expression
+                      (assign (index ou 2) (call "U" (sub (call "F" (index d 4)) (call "F" (index d 5))))))
+                    (expression
+                      (assign
+                        (index ou 3)
+                        (call "U" (call "D" (call "F" (index d 6)) (call "F" (index d 7)))))))
+                  "EL"
+                  (if (and (and (eq m 6) (not i)) (ge c 24))
+                    (prefix "LP" (k 12)
+                      (block
+                        (declaration
+                          (declare
+                            (type "V")
+                            (binding () x () nil (call "FI" (mul 2 k)))
+                            (binding () y () nil (call "FI" (add (mul 2 k) 1)))))
+                        (expression
+                          (assign
+                            (index ou k)
+                            (select
+                              (gt k 9)
+                              (group (select (lt x y) (uint 1) (uint 0)))
+                              (call
+                                "U"
+                                (select
+                                  (group (bit-and (group (shr (hex-u32 h302) k)) 1))
+                                  (group (add x y))
+                                  (group
+                                    (select
+                                      (group (bit-and (group (shr (uint 20) k)) 1))
+                                      (group (sub x y))
+                                      (group (mul x y)))))))))))
+                    "EL"
+                    (if (and (eq m 8) (not i))
+                      (block
+                        (declaration
+                          (declare (type "DC") (binding (ptr) p0 () nil (c-cast (type "DC") (ptr) iu))))
+                        (declaration (declare (type "U2") (binding () z () nil (call "W8" (add p0 34)))))
+                        (expression
+                          (assign
+                            (index ou 0)
+                            (bit-or
+                              (call "I" (call "W2" (add p0 34)))
+                              (group (shl (call "I" (call "W2" (add p0 18))) 16)))))
+                        (expression (assign (index ou 1) (call "W4" (add p0 34))))
+                        (expression (assign (index ou 2) (field z x)))
+                        (expression (assign (index ou 3) (field z y)))
+                        (declaration
+                          (declare
+                            (type "I")
+                            (binding () o0 (2) nil (aggregate 34 210))
+                            (binding () o1 (2) nil (aggregate 18 214))))
+                        (prefix "LP" (k 2)
+                          (block
+                            (declaration
+                              (declare
+                                (type "I")
+                                (binding () x () nil (call "W4" (add p0 (index o0 k))))
+                                (binding () y () nil (call "W4" (add p0 (index o1 k))))))
+                            (expression (assign (index ou (add 4 (mul k 3))) (call "I" (call d4 x y))))
+                            (expression (assign (index ou (add 5 (mul k 3))) (call "I" (call u4 x y))))
+                            (expression (assign (index ou (add 6 (mul k 3))) (call "I" (call s4 x))))))))))))))))))
+
+  ;; Return this section in shader dependency order.
+  (def entries () -> (list ir/Form)
+    (append (elementwise) (rope) (kv-write) (attention-loops) (attention) (argmax) (probes))))

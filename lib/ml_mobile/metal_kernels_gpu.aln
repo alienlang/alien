@@ -1,0 +1,17 @@
+;;; AMPK's 12 Metal entry points, exact arithmetic helpers, and dual-compile ABI.
+;;; The Metal GIR retains grouped expressions, case-sensitive identifiers, and
+;;; ABI macros so both compilers see the same bytes as the qualified shader.
+(module ml_mobile.metal_kernels_gpu
+  (import ml_mobile.metal_msl_emit :as metal)
+  (import ml_mobile_mods.metal_gpu_preamble :as preamble)
+  (import ml_mobile_mods.metal_gpu_math :as math)
+  (import ml_mobile_mods.metal_gpu_quant :as quant)
+  (import ml_mobile_mods.metal_gpu_matmul :as matmul)
+  (import ml_mobile_mods.metal_gpu_attention :as attention)
+  (export emit-msl)
+
+  ;; Keep declarations in dependency order for the Metal and C++17 compilers.
+  (def emit-msl () -> str
+    (metal/emit-module (append (preamble/entries) (math/entries) (quant/entries)
+                               (matmul/entries) (attention/entries))
+                       '(ampk_f32_div ampk_f32_sqrt))))

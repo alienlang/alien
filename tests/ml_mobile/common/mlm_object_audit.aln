@@ -3,6 +3,7 @@
 (module common.mlm_object_audit
   (import sh :as sh)
   (import str :as s)
+  (import devtools.ml_mobile_metal :as shader)
   (import common.mlm_toolchain :as tc)
   (import common.mlm_native_builds :as native)
   (export disasm-audit-ok-p obj-symtab-hidden-ok-p audit-freestanding-targets)
@@ -186,14 +187,18 @@
           (raw-x64-bytes-count (cdr toks) (fx+ acc 1))
           -1))))
 
+  ;; Inspect operand atoms up to a symbolic branch annotation.
+  (def- apple-metal-operands-ok-p ((body str) (i i64) (n i64)) -> bool
+    (let ((p (skip-op-seps body i n)))
+      (if (or (fx>= p n) (fx= (byte body p) 60)) t
+        (let* ((q (next-op-sep body p n)) (tok (sub body p q)))
+          (and (not (or (equal tok "x18") (equal tok "w18")))
+               (apple-metal-operands-ok-p body q n))))))
+
   ;; Inspect one llvm-objdump -d --disassemble-zeroes line:
   ;; returns (cons 0 0) if non-instruction header/blank, (cons addr nb) if clean scalar-int instruction (nb > 0),
   ;; or (cons -1 -1) if disallowed/FP/SIMD/SVE/elided/unparsed-data-row.
-  (def- audit-disasm-line ((ln str) (is-x64 bool)) -> (pair i64 i64)
-    (audit-disasm-line-with ln is-x64 ""))
-
-  ;; The same check with more scalar mnemonics allowed: `extra` is a space-padded list.
-  (def- audit-disasm-line-with ((ln str) (is-x64 bool) (extra str)) -> (pair i64 i64)
+  (def- inspect-disasm-line ((ln str) (is-x64 bool) (metal bool) (extra str)) -> (pair i64 i64)
     (if (equal (s/trim ln) "...")
       (cons -1 -1)
       (let ((colon (string-find ln ":" 0)))
@@ -219,26 +224,44 @@
                          (mnem (sub body 0 m-end)))
                     (cond
                       ((or (fx< av 0) (fx<= nb 0) (fx<= m-end 0)) (cons -1 -1))
+                      (metal
+                       (if (and (not (member mnem '("fmadd" "fmsub" "fnmadd" "fnmsub" "fmla" "fmls" "fmlal"
+                                                    "fmlal2" "fmlsl" "fmlsl2" "bfmlal" "bfmlalb" "bfmlalt"
+                                                    "fcmla" "<unknown>" ".word" ".inst" "udf")))
+                                (apple-metal-operands-ok-p body m-end bn))
+                         (cons av nb) (cons -1 -1)))
                       ((not (or (scalar-int-mnem-p mnem is-x64) (s/contains extra (cat " " mnem " ")))) (cons -1 -1))
                       ((not (audit-ops-scan body m-end bn is-x64)) (cons -1 -1))
                       (t (cons av nb))))))))))))
 
+  ;; Preserve the scalar-integer rule for freestanding metadata and control objects.
+  (def- audit-disasm-line ((ln str) (is-x64 bool)) -> (pair i64 i64)
+    (inspect-disasm-line ln is-x64 nil ""))
+
+  ;; Allow only the additional scalar instructions required by the native pool.
+  (def- audit-disasm-line-with ((ln str) (is-x64 bool) (extra str)) -> (pair i64 i64)
+    (inspect-disasm-line ln is-x64 nil extra))
+
   ;; Audit all llvm-objdump -d --disassemble-zeroes lines with exact contiguous executable-section coverage:
   ;; every byte in [0, want-sz) must be covered without gaps, overlaps, data dumps, or elided zero runs.
-  (def disasm-audit-ok-p ((lines (list str)) (is-x64 bool) (exp-off i64) (want-sz i64)) -> bool
-    (disasm-audit-with lines is-x64 exp-off want-sz ""))
-
-  (def- disasm-audit-with ((lines (list str)) (is-x64 bool) (exp-off i64) (want-sz i64) (extra str)) -> bool
+  (def- disasm-coverage-ok-p ((lines (list str)) (is-x64 bool) (metal bool) (exp-off i64) (want-sz i64) (extra str)) -> bool
     (if (null lines)
       (and (fx> want-sz 0) (fx= exp-off want-sz))
-      (let* ((r (audit-disasm-line-with (car lines) is-x64 extra))
+      (let* ((r (inspect-disasm-line (car lines) is-x64 metal extra))
              (av (car r))
              (nb (cdr r)))
         (cond
           ((fx< nb 0) nil)
-          ((fx= nb 0) (disasm-audit-with (cdr lines) is-x64 exp-off want-sz extra))
+          ((fx= nb 0) (disasm-coverage-ok-p (cdr lines) is-x64 metal exp-off want-sz extra))
           ((not (fx= av exp-off)) nil)
-          (t (disasm-audit-with (cdr lines) is-x64 (fx+ exp-off nb) want-sz extra))))))
+          (t (disasm-coverage-ok-p (cdr lines) is-x64 metal (fx+ exp-off nb) want-sz extra))))))
+
+  ;; Keep the public freestanding check in scalar-integer mode.
+  (def disasm-audit-ok-p ((lines (list str)) (is-x64 bool) (exp-off i64) (want-sz i64)) -> bool
+    (disasm-coverage-ok-p lines is-x64 nil exp-off want-sz ""))
+
+  (def- disasm-audit-with ((lines (list str)) (is-x64 bool) (exp-off i64) (want-sz i64) (extra str)) -> bool
+    (disasm-coverage-ok-p lines is-x64 nil exp-off want-sz extra))
 
   ;; True iff lines contains an entry whose trimmed text equals exact string want.
   (def- has-trimmed-line-p ((lines (list str)) (want str)) -> bool
@@ -322,7 +345,7 @@
             (elf64-syms-hidden-loop b soff sent (fx/ ssz sent) 1 0))))))
 
   ;; Walk Mach-O 64 load commands: returns (list symtab-off buildver-off text-sz) or nil on malformed cmds/relocs.
-  (def- macho64-scan-cmds ((b str) (p i64) (left i64) (lim i64) (sym-p i64) (bv-p i64) (tsz i64)) -> (list i64)
+  (def- macho64-scan-cmds ((b str) (p i64) (left i64) (lim i64) (sym-p i64) (bv-p i64) (tsz i64) (metal bool)) -> (list i64)
     (cond
       ((fx<= left 0) (list sym-p bv-p tsz))
       ((fx> (fx+ p 8) lim) nil)
@@ -332,19 +355,21 @@
          (cond
            ((or (fx< csz 8) (fx> (fx+ p csz) lim) (not (fx= (fxand csz 7) 0))) nil)
            ((and (fx= cmd 2) (fx>= csz 24))
-            (if (fx>= sym-p 0) nil (macho64-scan-cmds b (fx+ p csz) (fx- left 1) lim p bv-p tsz)))
+            (if (fx>= sym-p 0) nil (macho64-scan-cmds b (fx+ p csz) (fx- left 1) lim p bv-p tsz metal)))
            ((and (fx= cmd 50) (fx>= csz 24))
-            (if (fx>= bv-p 0) nil (macho64-scan-cmds b (fx+ p csz) (fx- left 1) lim sym-p p tsz)))
+            (if (fx>= bv-p 0) nil (macho64-scan-cmds b (fx+ p csz) (fx- left 1) lim sym-p p tsz metal)))
            ((and (fx= cmd 25) (fx>= csz 72))
             (let ((nsects (u32-le b (fx+ p 64))))
-              (if (or (fx>= tsz 0) (not (fx= nsects 1)) (fx< csz 152) (not (fx= (u32-le b (fx+ p 132)) 0)))
+              (if (or (fx>= tsz 0) (fx< nsects 1) (fx< csz (fx+ 72 (fx* nsects 80)))
+                      (not (string-eq-at b (fx+ p 72) "__text"))
+                      (and (not metal) (or (not (fx= nsects 1)) (not (fx= (u32-le b (fx+ p 132)) 0)))))
                 nil
-                (macho64-scan-cmds b (fx+ p csz) (fx- left 1) lim sym-p bv-p (u64-le b (fx+ p 112))))))
-           (t (macho64-scan-cmds b (fx+ p csz) (fx- left 1) lim sym-p bv-p tsz)))))))
+                (macho64-scan-cmds b (fx+ p csz) (fx- left 1) lim sym-p bv-p (u64-le b (fx+ p 112)) metal))))
+           (t (macho64-scan-cmds b (fx+ p csz) (fx- left 1) lim sym-p bv-p tsz metal)))))))
 
   ;; Inspect raw binary Mach-O nlist_64 entries 0..cnt-1 (immune to symbol-name spoofing):
   ;; requires >= 1 N_EXT|N_PEXT|N_SECT symbol, 0 N_STAB, 0 N_UNDF, 0 N_WEAK_REF|N_WEAK_DEF, and N_PEXT on all N_EXT.
-  (def- macho64-syms-hidden-loop ((b str) (off i64) (cnt i64) (i i64) (globals i64)) -> bool
+  (def- macho64-syms-hidden-loop ((b str) (off i64) (cnt i64) (i i64) (globals i64) (metal bool)) -> bool
     (if (fx>= i cnt)
       (fx> globals 0)
       (let* ((p (fx+ off (fx* i 16)))
@@ -353,17 +378,19 @@
              (ndesc (u16-le b (fx+ p 6))))
         (cond
           ((not (fx= (fxand nty 224) 0)) nil)
+          ((not (fx= (fxand ndesc 192) 0)) nil)
+          ((and metal (fx= nty 1) (fx= nsect 0))
+           (macho64-syms-hidden-loop b off cnt (fx+ i 1) globals metal))
           ((not (fx= (fxand nty 14) 14)) nil)
           ((fx<= nsect 0) nil)
-          ((not (fx= (fxand ndesc 192) 0)) nil)
           ((not (fx= (fxand nty 1) 0))
            (if (not (fx= (fxand nty 16) 0))
-             (macho64-syms-hidden-loop b off cnt (fx+ i 1) (fx+ globals 1))
+             (macho64-syms-hidden-loop b off cnt (fx+ i 1) (fx+ globals 1) metal)
              nil))
-          (t (macho64-syms-hidden-loop b off cnt (fx+ i 1) globals))))))
+          (t (macho64-syms-hidden-loop b off cnt (fx+ i 1) globals metal))))))
 
   ;; Verify Mach-O 64 header (MH_MAGIC_64, target cputype, MH_OBJECT) and scan load commands.
-  (def- macho64-hdr-cmds ((b str) (is-x64 bool)) -> (list i64)
+  (def- macho64-hdr-cmds ((b str) (is-x64 bool) (metal bool)) -> (list i64)
     (let ((n (len b)))
       (if (or (fx< n 32)
               (not (fx= (u32-le b 0) 4277009103))
@@ -374,11 +401,11 @@
                (szcmds (u32-le b 20)))
           (if (or (fx<= ncmds 0) (fx> (fx+ 32 szcmds) n))
             nil
-            (macho64-scan-cmds b 32 ncmds (fx+ 32 szcmds) -1 -1 -1))))))
+            (macho64-scan-cmds b 32 ncmds (fx+ 32 szcmds) -1 -1 -1 metal))))))
 
   ;; Verify Mach-O 64 object symtab independently (N_PEXT on all N_EXT, 0 N_UNDF, 0 N_WEAK_*).
-  (def- macho64-symtab-hidden-ok-p ((b str) (is-x64 bool)) -> bool
-    (let ((locs (macho64-hdr-cmds b is-x64)))
+  (def- macho64-symtab-hidden-ok-p ((b str) (is-x64 bool) (metal bool)) -> bool
+    (let ((locs (macho64-hdr-cmds b is-x64 metal)))
       (if (null locs)
         nil
         (let ((sp (nth 0 locs))
@@ -389,11 +416,11 @@
                   (nsyms (u32-le b (fx+ sp 12))))
               (and (fx> nsyms 0)
                    (fx<= (fx+ symoff (fx* nsyms 16)) n)
-                   (macho64-syms-hidden-loop b symoff nsyms 0 0))))))))
+                   (macho64-syms-hidden-loop b symoff nsyms 0 0 metal))))))))
 
   ;; Verify Mach-O 64 LC_BUILD_VERSION platform/minos independently of symbol visibility.
-  (def- macho64-buildver-ok-p ((b str) (is-x64 bool) (want-plat i64) (want-minos i64)) -> bool
-    (let ((locs (macho64-hdr-cmds b is-x64)))
+  (def- macho64-buildver-ok-p ((b str) (is-x64 bool) (metal bool) (want-plat i64) (want-minos i64)) -> bool
+    (let ((locs (macho64-hdr-cmds b is-x64 metal)))
       (if (null locs)
         nil
         (let ((bp (nth 1 locs)))
@@ -404,7 +431,7 @@
   ;; Return exact executable section byte size for target arch (or -1 if arch/filetype/sections invalid).
   (def- obj-exec-text-size ((b str) (is-apple bool) (is-x64 bool)) -> i64
     (if is-apple
-      (let ((locs (macho64-hdr-cmds b is-x64)))
+      (let ((locs (macho64-hdr-cmds b is-x64 nil)))
         (if (or (null locs) (fx<= (nth 2 locs) 0)) -1 (nth 2 locs)))
       (let ((hdrs (elf64-hdrs-for-arch b is-x64)))
         (if (null hdrs)
@@ -414,7 +441,7 @@
 
   ;; Verify binary symbol visibility and target arch directly from ELF64 Elf64_Sym / Mach-O 64 nlist_64 records.
   (def obj-symtab-hidden-ok-p ((b str) (is-apple bool) (is-x64 bool)) -> bool
-    (if is-apple (macho64-symtab-hidden-ok-p b is-x64) (elf64-obj-hidden-ok-p b is-x64)))
+    (if is-apple (macho64-symtab-hidden-ok-p b is-x64 nil) (elf64-obj-hidden-ok-p b is-x64)))
 
   ;; Patch bytes in file at exact offset (used only to construct real binary negative canary objects).
   (def- patch-file-bytes ((in-path str) (out-path str) (off i64) (rep str)) -> bool (!fs !fs-ro)
@@ -459,6 +486,14 @@
         (if (fx= bind 1)
           (list p toff stroff (u32-le b p) sym0)
           (elf64-find-global-sym b off ent cnt (fx+ i 1) toff stroff sym0)))))
+
+  ;; The Metal build permits ordinary FP ops and explicit bounds traps. Reserve x18/w18 and reject FMA.
+  (def- apple-metal-audit-canary-ok-p () -> bool
+    (and (fx= (cdr (inspect-disasm-line "   0: 1e222820\tfadd\ts0, s1, s2" nil t "")) 4)
+         (fx= (cdr (inspect-disasm-line "   4: d4200020\tbrk\t#0x1" nil t "")) 4)
+         (fx= (cdr (inspect-disasm-line "   8: 1f000000\tfmadd\ts0, s0, s0, s0" nil t "")) -1)
+         (fx= (cdr (inspect-disasm-line "   c: aa1203e0\tmov\tx0, x18" nil t "")) -1)
+         (fx= (cdr (inspect-disasm-line "  10: b9000012\tstr\tw18, [x0]" nil t "")) -1)))
 
   ;; Verify disassembly allowlist + coverage rejects FP/SIMD/SVE/SME/MXCSR/elision/data-dump/gap canaries.
   (def- fs-audit-canary-ok-p () -> bool
@@ -532,7 +567,7 @@
                                       ((equal tgt "aarch64-apple-ios-sim") 7)
                                       (t 1)))
                       (want-mu32 (if (equal tgt "aarch64-apple-darwin") 917504 983040))
-                      (bin-ok (macho64-buildver-ok-p raw-b is-x64 want-pid want-mu32))
+                      (bin-ok (macho64-buildver-ok-p raw-b is-x64 nil want-pid want-mu32))
                       (hdr-ok (if (null lod)
                                 t
                                 (let* ((hr (sh/exec-cmd (list (or lod "") "--macho" "--private-headers" obj) ""))
@@ -932,7 +967,7 @@
                     (cons (fx+ (audit-pool-code lod obj tgt x64) (audit-pool-scalar lod obj tgt x64)) 0))
              (progn (print-err (cat "[FAIL] ampk_pool_s object symbols or relocations " tgt)) (cons 1 0))))))))
 
-  ;; The open, host and Metal objects plus the Apple-only Metal probes, as (stem source quoted-def subsections). The
+  ;; The open, host and Metal objects, as (stem source quoted-def subsections). The
   ;; last word is "atoms" when Mach-O may split the object by symbol and "whole" when its leaves call each other.
   (def- audit-objects ((src str) (msrc str)) -> (list (list str))
     (list (list "fits" src "" "atoms")
@@ -940,8 +975,58 @@
           (list "open" "ext/ml_mobile/open/ampk_open_s.als" "" "whole")
           (list "mtl" msrc "xa-mlm-metal-meta-src" "whole")
           (list "mtle3" "ext/ml_mobile/ampk_metal_e3_s.als" "" "atoms")
-          (list "mtlap" "ext/ml_mobile/metal/ampk_metal_apple_e3_s.als" "" "atoms")
           (list "hoste3" "ext/ml_mobile/open/ampk_host_s.als" "" "atoms")))
+
+  ;; Build the shipping object, then resolve its CPU imports with the same two leaf objects the archive uses.
+  (def- audit-shipped-metal ((tgt str) (dir str) (lnm (? str)) (lod (? str))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+    (let ((lld (tc/find-llvm-bin "LD64_LLD" "ld64.lld")))
+      (if (or (null lnm) (null lod) (null lld))
+        (cons 0 1)
+        (let* ((mac (equal tgt "aarch64-apple-darwin"))
+               (platform
+                 (cond
+                   (mac "macos")
+                   ((equal tgt "aarch64-apple-ios") "ios")
+                   (t "ios-simulator")))
+               (pid
+                 (cond
+                   (mac 1)
+                   ((equal platform "ios") 2)
+                   (t 7)))
+               (minos (if mac "14.0" "15.0"))
+               (wd (cat dir "/shipped-metal-" platform))
+               (_ (sh/mkdir-p wd))
+               (obj (cat wd "/ampk_metal_s.o"))
+               (linked (cat wd "/metal.dylib"))
+               (built (shader/build-object tgt minos (cat wd "/shader.metal") obj)))
+          (if (not (fx= (at built 0) 0))
+            (progn (print-err (cat "[FAIL] shipped Metal build " tgt " " (at built 2))) (cons 1 0))
+            (let* ((b (read-file obj))
+                   (lc (macho64-hdr-cmds b nil t))
+                   (dr (sh/exec-cmd (list lod "-d" "--disassemble-zeroes" obj) ""))
+                   (nr (sh/exec-cmd (list lnm "-u" obj) ""))
+                   (imports '("_ampk_math_e10_expdiff_f32" "_ampk_scalar_quant"
+                              "_xa_leafsig_ampk_math_e10_expdiff_f32_b3a44243f1db5182"
+                              "_xa_leafsig_ampk_scalar_quant_97f477a4915363ef"))
+                   (layout (and (not (null lc)) (macho64-symtab-hidden-ok-p b nil t)
+                                (macho64-buildver-ok-p b nil t pid (if mac 917504 983040))
+                                (macho64-hdr-flags-eq-p b nil 8192)))
+                   (code (and layout (fx= (at dr 0) 0)
+                              (disasm-coverage-ok-p (s/split-lines (at dr 1)) nil t 0 (nth 2 lc) "")))
+                   (deps (and (fx= (at nr 0) 0) (equal (s/split-lines (s/trim (at nr 1))) imports)))
+                   (lr (if deps
+                         (sh/exec-cmd (list lld "-dylib" "-arch" "arm64" "-platform_version" platform minos minos
+                                           "-undefined" "error" "-o" linked obj
+                                           (shader/build-linked-scalar tgt minos wd) (shader/build-linked-math tgt minos wd)) "")
+                         nr))
+                   (ur (if (and deps (fx= (at lr 0) 0)) (sh/exec-cmd (list lnm "-u" linked) "") lr)))
+              (if (and code deps (fx= (at ur 0) 0) (equal (s/trim (at ur 1)) ""))
+                (progn (print (cat "[PASS] shipped Metal " tgt " " minos
+                                   ": private externals, subsections-via-symbols, 0 x18/w18/FMA, 0 UND after CPU leaf link"))
+                       (cons 0 0))
+                (progn (print-err (cat "[FAIL] shipped Metal audit " tgt
+                                      " layout=" (str layout) " code=" (str code) " imports=" (str deps) " " (at ur 2)))
+                       (cons 1 0)))))))))
 
   ;; Build and audit objs for one target, adding to (fails . skips).
   (def- audit-objs ((objs (list (list str))) (tgt str) (dir str) (lnm (? str)) (gnm (? str)) (lod (? str))
@@ -955,30 +1040,43 @@
                   (progn (print-err (cat "[FAIL] freestanding build " src " " tgt ": " (at r 2))) (cons 1 0)))))
         (audit-objs (cdr objs) tgt dir lnm gnm lod (cons (fx+ (car acc) (car c)) (fx+ (cdr acc) (cdr c)))))))
 
+  ;; Audit the shipped Metal object on Apple targets or the test helpers on non-Apple targets.
+  (def- audit-metal-tgt ((vectors str) (tgt str) (dir str) (lnm (? str)) (gnm (? str)) (lod (? str)))
+    -> (pair i64 i64) (!io !fs !fs-ro !exec)
+    (if (s/contains tgt "apple")
+      (audit-shipped-metal tgt dir lnm lod)
+      (let* ((obj (cat dir "/fs_mtlap_" tgt ".o"))
+             (r (native/build-metal-test-helpers vectors tgt obj)))
+        (if (fx= (at r 0) 0)
+          (check-fs-obj "ext/ml_mobile/metal/ampk_metal_helpers.als" tgt obj lnm gnm lod)
+          (progn (print-err (cat "[FAIL] freestanding build metal helpers " tgt ": " (at r 2))) (cons 1 0))))))
+
   ;; Audit every object on every target; returns (fails . skips).
-  (def- audit-fs-loop ((objs (list (list str))) (tgts (list str)) (dir str) (lnm (? str)) (gnm (? str)) (lod (? str))
-                       (acc (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (def- audit-fs-loop ((objs (list (list str))) (vectors str) (tgts (list str)) (dir str) (lnm (? str)) (gnm (? str)) (lod (? str))
+                       (acc (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
     (if (null tgts) acc
       (let* ((res (audit-objs objs (car tgts) dir lnm gnm lod acc))
+             (metal (audit-metal-tgt vectors (car tgts) dir lnm gnm lod))
              (pool (audit-pool-obj (car tgts) dir lnm lod)))
-        (audit-fs-loop objs (cdr tgts) dir lnm gnm lod
-                       (cons (fx+ (car res) (car pool)) (fx+ (cdr res) (cdr pool)))))))
+        (audit-fs-loop objs vectors (cdr tgts) dir lnm gnm lod
+          (cons (fx+ (car res) (fx+ (car metal) (car pool)))
+                (fx+ (cdr res) (fx+ (cdr metal) (cdr pool))))))))
 
   ;; Verify the freestanding Typed Alien-S native objects of audit-objects across tgts:
   ;; --strict-unpriv --verify-ir, 0 relocs, 0 UND, 0 OOB traps (ud2/brk rejected), 0 FP/SIMD/SVE
   ;; (fail-closed scalar-int allowlist + live SVE negative canary), binary-verified hidden vis
   ;; (ELF64 Elf64_Sym / Mach-O 64 nlist_64 + live negative canaries), and exact Apple Mach-O LC_BUILD_VERSION.
   ;; Missing inspection tools emit honest [SKIP] (never silent PASS). Returns (fails . skips).
-  (def audit-freestanding-targets ((src str) (msrc str) (tgts (list str)) (dir str))
+  (def audit-freestanding-targets ((src str) (msrc str) (vectors str) (tgts (list str)) (dir str))
     -> (pair i64 i64) (!io !fs !fs-ro !exec)
-    (if (not (fs-audit-canary-ok-p))
+    (if (not (and (fs-audit-canary-ok-p) (apple-metal-audit-canary-ok-p)))
       (progn (print-err "[FAIL] freestanding audit: negative canary self-test failed") (cons 1 0))
       (let* ((lnm (tc/find-llvm-bin "LLVM_NM" "llvm-nm"))
              (gnm (sh/sys-which "nm"))
              (lod (tc/find-llvm-bin "LLVM_OBJDUMP" "llvm-objdump"))
              (lcan-ok (fs-live-canaries-ok-p src dir lnm gnm lod))
              (objs (audit-objects src msrc))
-             (res (if lcan-ok (audit-fs-loop objs tgts dir lnm gnm lod (cons 0 0)) (cons 1 0)))
+             (res (if lcan-ok (audit-fs-loop objs vectors tgts dir lnm gnm lod (cons 0 0)) (cons 1 0)))
              (ds (if lcan-ok (fs-macho-dead-strip-check dir lnm lod) (cons 0 0)))
              (f (fx+ (car res) (car ds)))
              (sk (fx+ (cdr res) (cdr ds))))
@@ -993,5 +1091,5 @@
            (cons 0 1))
           (t
            (print (cat "[PASS] freestanding audit (" (cat (str (len tgts))
-                       " targets x" (str (len objs)) " objs): 0 relocs/UND/FP/SVE, hidden vis, Mach-O minos & -dead_strip")))
+                       " targets): scalar leaf relocation/instruction audit, hidden vis, Mach-O minos & -dead_strip")))
            (cons 0 0)))))))

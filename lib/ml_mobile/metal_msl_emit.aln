@@ -1,0 +1,401 @@
+;;; MSL lowering for the AMPK GPU IR with Metal ABI, address space, and intrinsic extensions.
+;;; The frontend retains explicit grouping and macro declarations for byte-stable output.
+;;; Metal ABI types and overloads are resolved by the Metal or C++17 compiler.
+
+(module ml_mobile.metal_msl_emit
+  (import ml_mobile.metal_ir :as ir)
+  (export compact emit-module)
+
+  ;; Preserve declaration order while producing target text fragments.
+  (def- map-list ((f (fn (ir/Form) str)) (xs (list ir/Form))) -> (list str)
+    (if (null xs) nil (cons (funcall f (car xs)) (map-list f (cdr xs)))))
+
+  ;; The emitter preserves the Metal precedence and associativity of infix operators.
+  (struct BinaryOp (text str) (prec i64))
+
+  ;; Resolve binary and assignment forms, including integer division and remainder.
+  (def- binary-op ((op sym)) -> (? BinaryOp)
+    (cond
+      ((eq op 'comma) (make-binaryop "," 1))
+      ((eq op 'assign) (make-binaryop "=" 2))
+      ((eq op 'add-assign) (make-binaryop "+=" 2))
+      ((eq op 'sub-assign) (make-binaryop "-=" 2))
+      ((eq op 'mul-assign) (make-binaryop "*=" 2))
+      ((eq op 'and-assign) (make-binaryop "&=" 2))
+      ((eq op 'or-assign) (make-binaryop "|=" 2))
+      ((eq op 'xor-assign) (make-binaryop "^=" 2))
+      ((eq op 'shl-assign) (make-binaryop "<<=" 2))
+      ((eq op 'shr-assign) (make-binaryop ">>=" 2))
+      ((eq op 'or) (make-binaryop "||" 4))
+      ((eq op 'and) (make-binaryop "&&" 5))
+      ((eq op 'bit-or) (make-binaryop "|" 6))
+      ((eq op 'bit-xor) (make-binaryop "^" 7))
+      ((eq op 'bit-and) (make-binaryop "&" 8))
+      ((eq op 'eq) (make-binaryop "==" 9))
+      ((eq op 'ne) (make-binaryop "!=" 9))
+      ((eq op 'lt) (make-binaryop "<" 10))
+      ((eq op 'le) (make-binaryop "<=" 10))
+      ((eq op 'gt) (make-binaryop ">" 10))
+      ((eq op 'ge) (make-binaryop ">=" 10))
+      ((eq op 'shl) (make-binaryop "<<" 11))
+      ((eq op 'shr) (make-binaryop ">>" 11))
+      ((eq op 'add) (make-binaryop "+" 12))
+      ((eq op 'sub) (make-binaryop "-" 12))
+      ((eq op 'mul) (make-binaryop "*" 13))
+      ((eq op 'div-u32) (make-binaryop "/" 13))
+      ((eq op 'rem-u32) (make-binaryop "%" 13))
+      (t nil)))
+
+  ;; Resolve prefix operations at unary precedence.
+  (def- unary-op ((op sym)) -> (? str)
+    (cond
+      ((eq op 'not) "!")
+      ((eq op 'bit-not) "~")
+      ((eq op 'neg) "-")
+      ((eq op 'pos) "+")
+      ((eq op 'deref) "*")
+      ((eq op 'address) "&")
+      ((eq op 'pre-inc) "++")
+      ((eq op 'pre-dec) "--")
+      (t nil)))
+
+  ;; The least and most operands of each form, or nil for an unknown form. A negative limit leaves the list open.
+  (def- form-arity ((op sym)) -> (? (pair i64 i64))
+    (cond
+      ((or (not (null (binary-op op)))
+           (member op '(index scope field parameter while qualified-type alias define))) (cons 2 2))
+      ((or (not (null (unary-op op)))
+           (member op '(group uint float hex hex-u32 post-inc post-dec expression macro-expression declaration
+                        replacement namespace include))) (cons 1 1))
+      ((member op '(select fma c-cast prefix define-function)) (cons 3 3))
+      ((member op '(for kernel)) (cons 4 4))
+      ((member op '(binding function)) (cons 5 5))
+      ((member op '(continue break empty fp-contract-off clang-fp-contract-off)) (cons 0 0))
+      ((member op '(attribute macro-statement)) (cons 1 2))
+      ((eq op 'return) (cons 1 3))
+      ((member op '(when-defined unless-defined)) (cons 2 3))
+      ((eq op 'if) (cons 2 4))
+      ((member op '(call construct type keyword)) (cons 1 -1))
+      ((member op '(template struct declare)) (cons 2 -1))
+      ((member op '(block aggregate qualifiers parameters statements)) (cons 0 -1))
+      (t nil)))
+
+  ;; Return the operands after the opcode. Every emitter reads them here, so none can drop an extra operand.
+  (def- operands ((x ir/Form)) -> (list ir/Form)
+    (let* ((op (ir/tag x)) (args (cdr (ir/group-items x))) (n (len args)) (range (form-arity op)))
+      (cond
+        ((null range) (error (cat "unsupported Metal form " (str op))))
+        ;; An else keyword needs its statement.
+        ((or (fx< n (car range)) (and (fx>= (cdr range) 0) (fx> n (cdr range))) (and (eq op 'if) (fx= n 3)))
+         (error (cat "invalid Metal operand count for " (str op))))
+        (t args))))
+
+  ;; Emit the optional statement terminator, rejecting any other operand in its place.
+  (def- terminator ((x ir/Form)) -> str
+    (cond ((ir/missing? x) "") ((equal (spelling x) "semi") ";") (t (error "expected a Metal statement terminator"))))
+
+  ;; Recover token spelling without accepting arbitrary target-language text.
+  (def- spelling ((x ir/Form)) -> str
+    (match x
+      ((ir/metal-symbol name) (str name))
+      ((ir/metal-text text) text)
+      (_ (error "expected a Metal token"))))
+
+  ;; Literal and identifier readers accept only the characters for their token class.
+  (def- token-chars? ((v str) (i i64) (alphabet str)) -> bool
+    (or (fx= i (len v))
+        (and (fx>= (string-find alphabet (sub v i (fx+ i 1)) 0) 0)
+             (token-chars? v (fx+ i 1) alphabet))))
+
+  ;; Serialize a Metal identifier, including frontend-defined type and macro names.
+  (def- ident ((x ir/Form)) -> str
+    (let ((v (spelling x)) (alpha "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_"))
+      (if (and (fx> (len v) 0)
+               (fx>= (string-find alpha (sub v 0 1) 0) 0)
+               (token-chars? v 1 (cat alpha "0123456789")))
+        v
+        (error (cat "invalid Metal identifier " v)))))
+
+  ;; Serialize a signed or unsigned integer token from a numeric IR atom.
+  (def- decimal ((x ir/Form)) -> str
+    (match x
+      ((ir/metal-int value) (if (fx>= value 0) (str value) (error "invalid Metal decimal literal")))
+      (_ (error "expected a Metal decimal literal"))))
+
+  ;; Serialize an exact hexadecimal or f32 literal spelling without host rounding.
+  (def- literal-spelling ((x ir/Form) (prefix str) (alphabet str)) -> str
+    (let ((v (spelling x)))
+      (if (and (fx> (len v) 1) (string-eq-at v 0 prefix)
+               (token-chars? v 1 alphabet))
+        (sub v 1 (len v))
+        (error "invalid Metal literal spelling"))))
+
+  ;; Parenthesize when an operand would otherwise reassociate.
+  (def- enclose ((value str) (precedence i64) (minimum i64)) -> str
+    (if (fx< precedence minimum) (cat "(" value ")") value))
+
+  ;; Lower ordinary and Metal-specific expressions with C++ precedence.
+  (def- emit-expr ((x ir/Form) (minimum i64) (allow-fma bool)) -> str
+    (match x
+      ((ir/metal-int _) (decimal x))
+      ((ir/metal-group xs) (if (null xs) "" (emit-expr-node x minimum allow-fma)))
+      (_ (ident x))))
+
+  ;; Emit an argument or initializer sequence, protecting comma expressions.
+  (def- emit-args ((xs (list ir/Form)) (allow-fma bool)) -> str
+    (string-join (map-list (lambda ((x ir/Form)) -> str (emit-expr x 2 allow-fma)) xs) ","))
+
+  ;; Emit a binary operation with the target's associativity and precedence.
+  (def- emit-binary ((spec BinaryOp) (a ir/Form) (b ir/Form) (minimum i64) (allow-fma bool)) -> str
+    (let* ((prec (binaryop-prec spec))
+           (right-assoc (fx= prec 2))
+           (left-min (if right-assoc (fx+ prec 1) prec))
+           (right-min (if right-assoc prec (fx+ prec 1))))
+      (enclose (cat (emit-expr a left-min allow-fma) " " (binaryop-text spec) " "
+                    (emit-expr b right-min allow-fma)) prec minimum)))
+
+  ;; Address spaces and pointer/reference qualifiers are part of the Metal binding.
+  (def- emit-indirection ((qualifiers (list ir/Form))) -> str
+    (string-join (map-list (lambda ((q ir/Form)) -> str
+                      (let ((v (ident q))) (cond ((equal v "ptr") "*") ((equal v "ref") "&") (t v))))
+                      qualifiers) " "))
+
+  ;; Emit a declared type from an ordered list of qualifiers and a type name.
+  (def- emit-type ((ty ir/Form)) -> str
+    (if (eq (ir/tag ty) 'type)
+      (string-join (map-list ident (operands ty)) " ")
+      (error "expected Metal qualified type")))
+
+  ;; Emit the scalar and target-specific expression forms.
+  (def- emit-expr-node ((x ir/Form) (minimum i64) (allow-fma bool)) -> str
+    (let* ((op (ir/tag x)) (args (operands x))
+           (a (ir/child 0 args)) (b (ir/child 1 args))
+           (binary (binary-op op)) (unary (unary-op op)))
+      (cond
+        ((not (null binary)) (emit-binary binary a b minimum allow-fma))
+        ((not (null unary)) (enclose (cat unary " " (emit-expr a 14 allow-fma)) 14 minimum))
+        ((eq op 'select)
+         (enclose (cat (emit-expr a 4 allow-fma) "?" (emit-expr b 1 allow-fma) ":"
+                       (emit-expr (ir/child 2 args) 2 allow-fma)) 2 minimum))
+        ((eq op 'fma)
+         (if allow-fma
+           (cat "fma(" (emit-args args allow-fma) ")")
+           (error "explicit FMA outside a designated Metal arithmetic helper")))
+        ((eq op 'group) (cat "(" (emit-expr a 1 allow-fma) ")"))
+        ((eq op 'uint) (cat (decimal a) "u"))
+        ((eq op 'float) (cat (literal-spelling a "f" "0123456789.") "f"))
+        ((or (eq op 'hex) (eq op 'hex-u32))
+         (cat "0x" (literal-spelling a "h" "0123456789abcdefABCDEF") (if (eq op 'hex-u32) "u" "")))
+        ((eq op 'c-cast)
+         (enclose (cat "(" (emit-type a) " " (emit-indirection (ir/group-items b)) ")" (emit-expr (ir/child 2 args) 14 allow-fma))
+                  14 minimum))
+        ((eq op 'call)
+         (let ((callee (emit-expr a 15 allow-fma)))
+           (if (or (equal callee "sqrt") (equal callee "fma"))
+             (error "use a structured arithmetic operation or an exact helper")
+             (cat callee "(" (emit-args (cdr args) allow-fma) ")"))))
+        ((eq op 'scope) (cat (ident a) "::" (ident b)))
+        ((eq op 'template) (cat (ident a) "<" (emit-args (cdr args) allow-fma) ">"))
+        ((eq op 'index) (cat (emit-expr a 15 allow-fma) "[" (emit-expr b 1 allow-fma) "]"))
+        ((eq op 'field) (cat (emit-expr a 15 allow-fma) "." (ident b)))
+        ((eq op 'aggregate) (cat "{" (emit-args args allow-fma) "}"))
+        ((eq op 'construct) (cat (ident a) "{" (emit-args (cdr args) allow-fma) "}"))
+        ((eq op 'post-inc) (cat (emit-expr a 15 allow-fma) "++"))
+        ((eq op 'post-dec) (cat (emit-expr a 15 allow-fma) "--"))
+        (t (error (cat "unsupported Metal expression " (str op)))))))
+
+  ;; Emit a launch or buffer attribute.
+  (def- emit-attribute ((x ir/Form) (allow-fma bool)) -> str
+    (if (ir/missing? x) ""
+      (let ((args (operands x)))
+        (if (not (eq (ir/tag x) 'attribute)) (error "expected Metal attribute")
+          (cat "[[" (ident (ir/child 0 args))
+               (if (null (cdr args)) "" (cat "(" (emit-expr (ir/child 1 args) 1 allow-fma) ")")) "]]")))))
+
+  ;; Emit one ABI binding, including array extents and launch attributes.
+  (def- emit-binding ((x ir/Form) (allow-fma bool)) -> str
+    (let* ((args (operands x)) (init (ir/child 4 args)))
+      (if (not (eq (ir/tag x) 'binding)) (error "expected Metal binding")
+        (cat (emit-indirection (ir/group-items (ir/child 0 args))) " " (ident (ir/child 1 args))
+             (bytes-concat (map-list (lambda ((d ir/Form)) -> str (cat "[" (emit-expr d 1 allow-fma) "]"))
+                                     (ir/group-items (ir/child 2 args))))
+             (emit-attribute (ir/child 3 args) allow-fma)
+             (if (ir/missing? init) "" (cat "=" (emit-expr init 2 allow-fma)))))))
+
+  ;; Keep grouped declarations, including multiple threadgroup arrays.
+  (def- emit-decl ((x ir/Form) (allow-fma bool)) -> str
+    (let ((args (operands x)))
+      (if (not (eq (ir/tag x) 'declare)) (error "expected Metal declaration")
+        (cat (emit-type (car args)) " "
+             (string-join (map-list (lambda ((v ir/Form)) -> str (emit-binding v allow-fma)) (cdr args)) ",")))))
+
+  ;; Parameters may also reference a structured signature macro.
+  (def- emit-params ((xs (list ir/Form)) (allow-fma bool)) -> str
+    (string-join (map-list (lambda ((x ir/Form)) -> str
+                       (if (eq (ir/tag x) 'parameter)
+                         (let ((args (operands x)))
+                           (cat (emit-type (ir/child 0 args)) " " (emit-binding (ir/child 1 args) allow-fma)))
+                         (ident x))) xs) ","))
+
+  ;; An unbraced final if can absorb the else of an enclosing if, even through a loop or macro prefix.
+  (def- open-if? ((x ir/Form)) -> bool
+    (let ((tag (ir/tag x)))
+      (cond
+        ((eq tag 'if)
+         (let ((xs (ir/group-items x)))
+           (or (ir/missing? (ir/child 3 xs)) (open-if? (ir/child 4 xs)))))
+        ((eq tag 'while) (open-if? (ir/child 2 (ir/group-items x))))
+        ((eq tag 'for) (open-if? (ir/child 4 (ir/group-items x))))
+        ((eq tag 'prefix) (open-if? (ir/child 3 (ir/group-items x))))
+        (t nil))))
+
+  ;; Emit structured control flow and leaf statements, including macro prefixes.
+  (def- emit-stmt ((x ir/Form) (allow-fma bool)) -> str
+    (if (ir/missing? x) ""
+      (let* ((tag (ir/tag x)) (args (operands x))
+             (a (ir/child 0 args)) (b (ir/child 1 args)) (c (ir/child 2 args)) (d (ir/child 3 args)))
+        (cond
+          ((eq tag 'block) (cat "{" (emit-stmts args allow-fma) "}"))
+          ((eq tag 'if)
+           (let ((then (emit-stmt b allow-fma)))
+             (cat "if(" (emit-expr a 1 allow-fma) ")"
+                  (if (and (not (ir/missing? c)) (open-if? b)) (cat "{" then "}") then)
+                  (if (ir/missing? c) "" (cat " " (ident c) " " (emit-stmt d allow-fma))))))
+          ((eq tag 'while) (cat "while(" (emit-expr a 1 allow-fma) ")" (emit-stmt b allow-fma)))
+          ((eq tag 'for)
+           (cat "for(" (if (eq (ir/tag a) 'declare) (emit-decl a allow-fma)
+                         (emit-expr a 1 allow-fma))
+                ";" (emit-expr b 1 allow-fma) ";" (emit-expr c 1 allow-fma) ")" (emit-stmt d allow-fma)))
+          ((eq tag 'prefix)
+           (cat (ident a) (if (ir/missing? b) "" (cat "(" (emit-args (ir/group-items b) allow-fma) ")")) " " (emit-stmt c allow-fma)))
+          ((eq tag 'declaration) (cat (emit-decl a allow-fma) ";"))
+          ((eq tag 'return)
+           (cat (ident a) " " (emit-expr b 1 allow-fma) (if (null (cdr args)) ";" (terminator c))))
+          ((or (eq tag 'continue) (eq tag 'break)) (cat (str tag) ";"))
+          ((eq tag 'macro-statement) (cat (ident a) (terminator b)))
+          ((eq tag 'expression) (cat (emit-expr a 1 allow-fma) ";"))
+          ((eq tag 'macro-expression) (emit-expr a 1 allow-fma))
+          ((eq tag 'empty) ";")
+          (t (error (cat "unsupported Metal statement " (str tag))))))))
+
+  ;; Whitespace separates adjacent statements before lexical compaction.
+  (def- emit-stmts ((xs (list ir/Form)) (allow-fma bool)) -> str
+    (string-join (map-list (lambda ((x ir/Form)) -> str (emit-stmt x allow-fma)) xs) " "))
+
+  ;; Macro replacements have a limited set of grammatical roles in the IR.
+  (def- emit-replacement ((x ir/Form)) -> str
+    (let ((tag (ir/tag x)) (args (operands x)))
+      (cond
+        ((eq tag 'replacement) (emit-expr (ir/child 0 args) 1 nil))
+        ((or (eq tag 'qualifiers) (eq tag 'keyword)) (string-join (map-list ident args) " "))
+        ((eq tag 'qualified-type) (cat (emit-type (ir/child 0 args)) " " (emit-indirection (ir/group-items (ir/child 1 args)))))
+        ((eq tag 'parameters) (emit-params args nil))
+        ((eq tag 'statements) (emit-stmts args nil))
+        (t (error "unsupported Metal macro replacement")))))
+
+  ;; Emit a module declaration or helper in dependency order.
+  (def- emit-entry ((x ir/Form) (fma-routines (list sym))) -> str
+    (let* ((tag (ir/tag x)) (args (operands x))
+           (a (ir/child 0 args)) (b (ir/child 1 args)) (c (ir/child 2 args)) (d (ir/child 3 args)))
+      (cond
+        ((eq tag 'function)
+         (cat (emit-type a) " " (emit-indirection (ir/group-items b)) " " (ident c) "("
+              (emit-params (ir/group-items d) nil) ")"
+              (emit-stmt (ir/child 4 args) (not (null (member (ir/tag c) fma-routines))))))
+        ((eq tag 'kernel)
+         (cat (if (ir/missing? a) "kernel void" (ident a)) " " (ident b) "("
+              (emit-params (ir/group-items c) nil) ")" (emit-stmt d nil)))
+        ((eq tag 'struct)
+         (cat "struct " (ident a) "{"
+              (bytes-concat (map-list (lambda ((m ir/Form)) -> str (cat (emit-decl m nil) ";")) (cdr args))) "};"))
+        ((eq tag 'alias) (cat "typedef " (emit-type a) " " (ident b) ";"))
+        ((eq tag 'namespace) (cat "using namespace " (ident a) ";"))
+        ((eq tag 'define) (cat "\n#define " (ident a) " " (emit-replacement b) "\n"))
+        ((eq tag 'define-function)
+         (cat "\n#define " (ident a) "(" (string-join (map-list ident (ir/group-items b)) ",") ") " (emit-replacement c) "\n"))
+        ((or (eq tag 'when-defined) (eq tag 'unless-defined))
+         (cat (if (eq tag 'when-defined) (cat "\n#if defined(" (ident a) ")\n")
+                (cat "\n#ifndef " (ident a) "\n"))
+              (emit-entries (ir/group-items b) fma-routines)
+              (if (ir/missing? c) "" (cat "\n#else\n" (emit-entries (ir/group-items c) fma-routines))) "\n#endif\n"))
+        ((eq tag 'include) (cat "\n#include <" (ident a) ">\n"))
+        ((eq tag 'fp-contract-off) "\n#pragma STDC FP_CONTRACT OFF\n")
+        ((eq tag 'clang-fp-contract-off) "\n#pragma clang fp contract(off)\n")
+        (t (error (cat "unsupported Metal module entry " (str tag)))))))
+
+  ;; Separate declarations until the token compactor runs.
+  (def- emit-entries ((xs (list ir/Form)) (fma-routines (list sym))) -> str
+    (string-join (map-list (lambda ((x ir/Form)) -> str (emit-entry x fma-routines)) xs) " "))
+
+  ;; Recognize bytes that may need a separator during compaction.
+  (def- word-byte? ((c i64)) -> bool
+    (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90))
+        (and (fx>= c 97) (fx<= c 122)) (fx= c 95) (fx= c 46)))
+
+  ;; Preserve separators when joining bytes would change a preprocessing token.
+  (def- separator? ((a i64) (b i64)) -> bool
+    (or (and (word-byte? a) (word-byte? b))
+        (fx>= (string-find " ++ -- -> << >> <= >= == != && || += -= *= /= %= &= |= ^= :: .* /* // ## <% %> <: :> %: "
+                    (cat " " (bytes-byte a) (bytes-byte b) " ") 0) 0)))
+
+  ;; Preserve a gap between two punctuator fragments that form a longer token together.
+  (def- long-punctuator? ((src str) (left i64) (right i64)) -> bool
+    (and (fx> left 0)
+         (let ((before (sub src (fx- left 1) (fx+ left 1)))
+               (after (byte src right)))
+           (or (and (equal before "->") (fx= after 42))
+               (and (equal before "<=") (fx= after 62))
+               (and (equal before "%:") (string-eq-at src right "%:"))))))
+
+  ;; Squeeze spaces in one code run or a macro replacement list.
+  (def- squeeze ((src str) (i i64) (prev i64) (acc (list str))) -> str
+    (if (fx>= i (len src))
+      (bytes-concat (reverse acc))
+      (let ((c (byte src i)))
+        (if (fx<= c 32)
+          (squeeze src (fx+ i 1) prev acc)
+          (squeeze src (fx+ i 1) i
+                   (cons (bytes-byte c)
+                         (if (and (fx>= prev 0) (fx> (fx- i prev) 1)
+                                  (or (separator? (byte src prev) c) (long-punctuator? src prev i)))
+                           (cons " " acc) acc)))))))
+
+  ;; Keep the separator between the macro declaration and its replacement.
+  (def- emit-directive ((line str)) -> str
+    (if (string-eq-at line 0 "#define ")
+      (let ((end (string-find line " " 8)))
+        (if (fx< end 0) line
+          (let ((replacement (squeeze (sub line (fx+ end 1) (len line)) 0 -1 nil)))
+          (if (equal replacement "") (sub line 0 end) (cat (sub line 0 end) " " replacement)))))
+      line))
+
+  ;; Flush ordinary code ahead of the next preprocessing directive.
+  (def- flush-code ((code (list str)) (out (list str))) -> (list str)
+    (if (null code) out (cons (squeeze (string-join (reverse code) " ") 0 -1 nil) out)))
+
+  ;; Skip indentation and blank lines in the emitter's intermediate text.
+  (def- first-token ((src str) (start i64) (end i64)) -> i64
+    (if (and (fx< start end) (fx<= (byte src start) 32))
+      (first-token src (fx+ start 1) end)
+      start))
+
+  ;; Directives occupy their own lines, independent of neighboring declarations.
+  (def- compact-lines ((src str) (start i64) (code (list str)) (out (list str))) -> str
+    (if (fx>= start (len src))
+      (cat (string-join (reverse (flush-code code out)) "\n") "\n")
+      (let* ((newline (string-find src "\n" start))
+             (end (if (fx< newline 0) (len src) newline))
+             (next (fx+ end 1))
+             (line (sub src (first-token src start end) end)))
+        (cond ((equal line "") (compact-lines src next code out))
+              ((string-eq-at line 0 "#")
+               (compact-lines src next nil (cons (emit-directive line) (flush-code code out))))
+              (t (compact-lines src next (cons line code) out))))))
+
+  ;; Compact a translation unit while preserving token boundaries and directive lines.
+  (def compact ((src str)) -> str
+    (compact-lines src 0 nil nil))
+
+  ;; Emit the same compact translation unit for Metal and its C++17 host emulator.
+  (def emit-module ((entries (list ir/Form)) (fma-routines (list sym))) -> str
+    (compact (emit-entries entries fma-routines))))

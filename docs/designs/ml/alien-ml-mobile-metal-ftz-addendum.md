@@ -75,9 +75,9 @@ Let `eta = 2^-126` (`0x00800000`, smallest positive normal binary32 value) and `
   - *Class 2 paths* (`ELEM`, `NORM`, `ROPE`, fused `KV_WRITE`, `ATTN`) read/stage through float pointers/threadgroup memory; **bit-preserving float load, store, and threadgroup transport** (no flushing or sign loss on memory/register moves before arithmetic) is a **mandatory qualification invariant** verified in Section 6.1 (any GPU whose float load/store destroys subnormal bits or signs fails qualification).
 - **Class 3 intrinsics (`simd_sum`, `simdgroup_multiply_accumulate`):** used strictly in `MATMUL` and `LOGITS`; premises are stated in Section 5.3 and validated on bare metal per physical GPU family (hardware matrix tile FMA does not violate scalar no-contraction).
 
-## 4. Required MSL Kernel Changes (`ext/ml_mobile/ampk_metal_kernels.metal`)
+## 4. Required MSL Kernel Changes
 
-Before any device qualifies for `metal-ftz-v1`, five targeted changes land in [`ext/ml_mobile/ampk_metal_kernels.metal`](../../../ext/ml_mobile/ampk_metal_kernels.metal) (updating `AMPK_METAL_MSL_XXH64`, strictly preserving Section 7.11's `<= 20,000 B` stripped MSL cap):
+The [Metal kernel IR](../../../lib/ml_mobile/metal_kernels_gpu.aln) provides the five changes required for `metal-ftz-v1`. The emitted MSL remains subject to Section 7.11's `<= 20,000 B` cap and the qualification XXH64 pin.
 
 1. **`ampk_k_argmax` (integer `ord32` + raw `uint` transport):** read logits via `ld32` (`device const I *`), compare using `ord32(I u) = ((u & A3) == 0) ? 0 : ((u & SN) ? -int(u & A3) : int(u))` at **both** the per-lane scan and the cross-lane threadgroup merge, stage winning raw bits in `TG I sv[256]`, and store raw `uint` bits to `argmax_val`.
 2. **`q32` (`A8_32` and unfused `Q8_0` `KV_WRITE`):** compute `amax` via unsigned-integer bit max `um = max(um, U(x[j]) & A3)` (matching `qrow`).

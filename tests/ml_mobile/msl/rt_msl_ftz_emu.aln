@@ -5,6 +5,8 @@
 
 (import rt_msl_common :as mc)
 (import rt_msl_dispatch :as msl)
+(import rt_msl_qual :as qual)
+(import mlm_metal_probe_inputs :as probe)
 
 (extern-c x-policy "emu_software_policy" () -> c-ptr)
 (extern-c x-ftz-div "emu_f32_div" ((ua u32) (ub u32)) -> u32)
@@ -688,9 +690,7 @@
                    (mc/k-op-gelu) (mc/k-op-pos-embed) (mc/k-op-swiglu)))
          (vars (vec 0 0 0 0 1 2 0 0))
          (eps-b (f64->f32-bits 1.0e-5)))
-    (mc/c-probe-vecs (ffi-ptr-add sb 256) (ffi-ptr-add sb 1536) wb (ffi-ptr-add wb 512)
-                     (ffi-ptr-add wb 1024) (ffi-ptr-add wb 1536) (ffi-ptr-add wb 1792))
-    (ffi-write-u16 wb 1024 (mc/c-f32-to-f16 (f64->f32-bits 0.0625)))
+    (if (not (probe/seed-ftz sb wb)) (error "Metal FTZ qualification did not reach the row probes") nil)
     (mc/zero-op-args oa)
     (mc/oa-set-u64 oa 8 256) (mc/oa-set-u64 oa 24 4096)
     (mc/oa-set-u32 oa 80 128) (mc/oa-set-u32 oa 88 128)
@@ -1047,6 +1047,30 @@
       (mc/c-free w) (mc/c-free a8) (mc/c-free wk) (mc/c-free ak) (mc/c-free slab) (mc/c-free oa)
       rc)))
 
+;; Run one kernel of the shipped qualification on the emulator under config c.
+(def- gpu-run ((c i64) (kind i64) (slab int) (w int) (aux int) (a int) (gx i64) (gy i64) (tx i64)) -> i64 !ffi
+  (if (fx= kind 11) (x-ftz-probe c slab w aux a gx tx) (x-ftz-op c kind slab w aux a gx gy tx))
+  0)
+
+;; Write the FTZ entry that describes emulator config c.
+(def- write-cfg-qual ((qe int) (c i64)) -> i64 !ffi
+  (qual/write-qual qe 2 (if (cfg-idaz c) 1 0) (cfg-tr c) (if (cfg-cdaz c) 1 0) (cfg-ds c) (cfg-fs c)))
+
+;; The shipped qualification must accept the picked configs under their own entries and reject them under the next
+;; config's entry. The first pick also plants one fault in every step.
+(def- test-qualification-picks ((cfgs (vec i64)) (picks (list i64))) -> i64 (!io !ffi)
+  (if (null picks)
+    0
+    (let* ((ci (car picks)) (c (at cfgs ci)) (qe (mc/c-calloc 120))
+           (_ (write-cfg-qual qe c))
+           (own (qual/run-qualification c qe (fx= ci 0) gpu-run))
+           (_ (write-cfg-qual qe (at cfgs (fxmod (fx+ ci 1) (len cfgs)))))
+           (other (qual/run-qualification c qe nil gpu-run)))
+      (mc/c-free qe)
+      (if (and (fx= own 47) (fx= other 0))
+        (test-qualification-picks cfgs (cdr picks))
+        (progn (print-err (cat "[FAIL] ftz qualification cfg#" (str ci) " own=" (str own) " other=" (str other))) 1)))))
+
 ;; Entrypoint: verify all 36 FTZ 5-tuple configurations across probes, Class 1, Class 2, and Class 3.
 (def xa-cli-main () -> i64 (!io !ffi)
   (let ((cfgs (all-36-cfgs)))
@@ -1061,8 +1085,9 @@
              ((not (fx= (test-class2-directional-witnesses-all36 cfgs) 0)) 1)
              ((not (fx= (car (test-class3-matmul-ftz cfgs (cdr r1))) 0)) 1)
              ((not (fx= (test-class3-adversarial-ftz cfgs) 0)) 1)
+             ((not (fx= (test-qualification-picks cfgs (list 0 8 17 35)) 0)) 1)
              ((not (fx= (msl/divergences) 0))
               (print-err (cat "[FAIL] ftz oracle barrier divergences=" (str (msl/divergences)))) 1)
              (t
-              (print "AMPK_MSL_FTZ_ORACLE_PASSED (36 5-tuple configs: probe+float_rt+class1(div/sqrt/embed/q8/kv/argmax)+class2_trace_normal_0ulp+directional_witnesses+class3_sec53_bounds)")
+              (print "AMPK_MSL_FTZ_ORACLE_PASSED (36 5-tuple configs: probe+float_rt+class1(div/sqrt/embed/q8/kv/argmax)+class2_trace_normal_0ulp+directional_witnesses+class3_sec53_bounds+qualification)")
               0)))))))

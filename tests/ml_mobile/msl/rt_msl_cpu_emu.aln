@@ -5,12 +5,14 @@
 (import rt_msl_common :as mc)
 (import rt_msl_dispatch :as msl)
 (import rt_msl_cpu_emu_ops :as ops)
+(import rt_msl_qual :as qual)
 
 (extern-c x-emu-div "emu_f32_div" ((ua u32) (ub u32)) -> u32)
 (extern-c x-emu-sqrt "emu_f32_sqrt" ((ux u32)) -> u32)
 (extern-c x-emu-sqrt-entry "emu_sqrt_scan_entry" () -> c-ptr)
 (extern-c x-pthread-create "pthread_create" ((thr c-ptr) (attr c-ptr) (start c-ptr) (arg c-ptr)) -> i32)
 (extern-c x-pthread-join "pthread_join" ((thr u64) (ret c-ptr)) -> i32)
+(extern-c x-slice-quant "ampk_scalar_quant" ((x c-ptr) (n i64) (out c-ptr) (bytes i64) (ne i64)) -> i64)
 
 ;; Fill 256-byte mode 8 primitive probe pattern at pb.
 (def- fill-prims-buf ((pb int) (k i64)) -> i64 !ffi
@@ -438,15 +440,89 @@
       (mc/c-free slab) (mc/c-free wspan) (mc/c-free aux) (mc/c-free oa)
       (if (fx= f1 0) 0 (progn (print-err "[FAIL] synthetic step e2e failed") 1)))))
 
-;; Entrypoint: run all 11 strict IEEE-754 MSL emulator conformance suites.
+;; Run one kernel of the shipped qualification on the strict emulator.
+(def- gpu-run ((_ i64) (kind i64) (slab int) (w int) (aux int) (a int) (gx i64) (gy i64) (tx i64)) -> i64 !ffi
+  (if (fx= kind 11) (msl/dispatch-probe slab w aux a gx tx) (msl/dispatch-op kind slab w aux a gx gy tx)))
+
+;; The shipped qualification must accept the strict emulator, catch one planted fault in every step and refuse to
+;; qualify strict arithmetic as FTZ.
+(def- test-qualification () -> i64 (!io !ffi)
+  (let* ((qe (mc/c-calloc 120))
+         (_ (qual/write-qual qe 1 0 0 0 0 0))
+         (strict (qual/run-qualification 0 qe t gpu-run))
+         (_ (qual/write-qual qe 2 1 0 1 1 1))
+         (ftz (qual/run-qualification 0 qe nil gpu-run)))
+    (mc/c-free qe)
+    (if (and (fx= strict 47) (fx= ftz 0))
+      0
+      (progn (print-err (cat "[FAIL] shipped qualification strict=" (str strict) " ftz=" (str ftz))) 1))))
+
+;; Peak magnitudes at every branch of the two quantizers: zero, subnormals, the A8_256 scale limits, nonfinite values,
+;; and 127 times each binary16 scale at a tie or at the zero, normal and overflow limits.
+(def- quant-peaks () -> (list i64)
+  (append (list 0 1 8388608 394264576 1065353216 1602224128 2139095039 2139095040 2139095041 2143289345)
+          (quant-scale-peaks (list 855638016 864026624 868220928 947904512 947912704 1065357312 1065365504 1199566848))))
+
+;; Turn binary16 scales, as binary32 bits, into the block peaks that produce them.
+(def- quant-scale-peaks ((scales (list i64))) -> (list i64)
+  (if (null scales) nil
+    (cons (f64->f32-bits (f64* (f32-bits->f64 (car scales)) 127.0)) (quant-scale-peaks (cdr scales)))))
+
+;; Fill ne floats at x with random signs and magnitudes up to peak, then put the peak itself at lane k. A nonfinite
+;; peak sits among values up to 1.0. Returns the next PRNG state.
+(def- fill-quant-block ((x int) (ne i64) (peak i64) (k i64) (j i64) (rng i64)) -> i64 !ffi
+  (if (fx= j ne)
+    (progn (ffi-write-i32 x (fx* k 4) (fxor peak (fxand rng 2147483648))) rng)
+    (let* ((r (mc/xorshift32 rng)) (top (if (fx< peak 2139095040) peak 1065353216)))
+      (ffi-write-i32 x (fx* j 4) (fxor (mod (fxand r 2147483647) (fx+ top 1)) (fxand r 2147483648)))
+      (fill-quant-block x ne peak k (fx+ j 1) (mc/xorshift32 r)))))
+
+;; Quantize n floats with the C entry point and with the Metal slice leaf. Status and every output byte must match,
+;; and a rejected call must leave the same bytes behind.
+(def- quant-same? ((x int) (n i64) (ne i64) (a int) (b int) (bytes i64)) -> bool !ffi
+  (mc/c-memset a 165 bytes) (mc/c-memset b 165 bytes)
+  (let ((want (if (fx= ne 32) (mc/c-quant-a8-32 x n a) (mc/c-quant-a8-256 x n a)))
+        (got (x-slice-quant x n b bytes ne)))
+    (and (fx= want got) (fx= (mc/c-memcmp a b bytes) 0))))
+
+;; Try each peak one ulp below, at and one ulp above, in the first and in the second of two blocks.
+(def- quant-peaks-same? ((peaks (list i64)) (step i64) (ne i64) (x int) (a int) (b int) (rng i64)) -> bool !ffi
+  (cond
+    ((null peaks) t)
+    ((fx= step 6) (quant-peaks-same? (cdr peaks) 0 ne x a b rng))
+    (t (let* ((moved (fx+ (car peaks) (fx- (mod step 3) 1))) (peak (if (fx< moved 0) 0 moved))
+              (second (fx>= step 3)) (k (fxand rng (fx- ne 1)))
+              (r1 (fill-quant-block x ne (if second 1065353216 peak) k 0 rng))
+              (r2 (fill-quant-block (ffi-ptr-add x (fx* ne 4)) ne (if second peak 1065353216) k 0 r1)))
+         (and (quant-same? x (fx* ne 2) ne a b (fx* 2 (fx+ ne (if (fx= ne 32) 4 20))))
+              (quant-peaks-same? peaks (fx+ step 1) ne x a b r2))))))
+
+;; The Metal qualification quantizes with ampk_metal_quant_s.als, and the runtime ships ampk_scalar_s.als.
+(def- test-slice-quantizer () -> i64 (!io !ffi)
+  (let* ((ok32 (quantizers-agree? 32 72)) (ok256 (quantizers-agree? 256 552)))
+    (if (and ok32 ok256) 0
+      (progn (print-err (cat "[FAIL] Metal slice quantizer differs from ampk_scalar_s.als: "
+                             (if ok32 "A8_256" "A8_32"))) 1))))
+
+;; Compare one block size on exact-size buffers, including lengths that are not whole blocks.
+(def- quantizers-agree? ((ne i64) (bytes i64)) -> bool !ffi
+  (let* ((x (mc/c-calloc (fx* ne 8))) (a (mc/c-calloc bytes)) (b (mc/c-calloc bytes))
+         (ok (and (quant-peaks-same? (quant-peaks) 0 ne x a b 305419896)
+                  (quant-same? x 0 ne a b bytes) (quant-same? x (fx- ne 1) ne a b bytes)
+                  (quant-same? x (fx+ ne 1) ne a b bytes) (fx= (x-slice-quant x 64 b bytes 64) 1))))
+    (mc/c-free x) (mc/c-free a) (mc/c-free b)
+    ok))
+
+;; Entrypoint: run all 12 strict IEEE-754 MSL emulator conformance suites.
 ;; Valgrind smoke subset: contraction/subnormal probes plus argmax and malformed-op fault ordering (Memcheck
 ;; observes every allocation, threadgroup launch, and rejected malformed dispatch).
 (def- run-smoke () -> i64 (!io !ffi)
   (cond
     ((not (fx= (test-contraction-and-subnormals) 0)) 1)
     ((not (fx= (test-argmax-and-fault-ordering) 0)) 1)
+    ((not (fx= (test-slice-quantizer) 0)) 1)
     ((not (fx= (msl/divergences) 0)) (print-err (cat "[FAIL] unexpected barrier divergence count=" (str (msl/divergences)))) 1)
-    (t (print "AMPK_MSL_CPU_EMU_SMOKE_PASSED (contraction+subnormal+argmax+fault)") 0)))
+    (t (print "AMPK_MSL_CPU_EMU_SMOKE_PASSED (contraction+subnormal+argmax+fault+quantizer)") 0)))
 
 ;; Entrypoint: [--fast|--full|--smoke]; any other argument is malformed input (usage, exit 2).
 (def xa-cli-main () -> i64 (!io !ffi)
@@ -481,6 +557,8 @@
                                   ((not (fx= (ops/test-adversarial-bounds) 0)) 1)
                                   ((not (fx= (test-argmax-and-fault-ordering) 0)) 1)
                                   ((not (fx= (test-synthetic-step-e2e (cdr r7)) 0)) 1)
+                                  ((not (fx= (test-qualification) 0)) 1)
+                                  ((not (fx= (test-slice-quantizer) 0)) 1)
                                   ((not (fx= (msl/divergences) 0))
                                    (print-err (cat "[FAIL] unexpected barrier divergence count=" (str (msl/divergences)))) 1)
                                   (t
@@ -488,5 +566,5 @@
                                                (cat (if full "full" "fast")
                                                     (cat ": contraction+subnormal+div200k+sqrt("
                                                          (cat (if full "exhaustive_2^32" "2M_fast")
-                                                              ")+embed+norm+elem+rope+kv+attn+matmul+adv+argmax+fault+step_e2e)")))))
+                                                              ")+embed+norm+elem+rope+kv+attn+matmul+adv+argmax+fault+step_e2e+qualification+quantizer)")))))
                                    0))))))))))))))))))

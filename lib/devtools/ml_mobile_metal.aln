@@ -1,0 +1,475 @@
+;;; Build the qualification-hashed Metal payload and its runtime object.
+
+(module devtools.ml_mobile_metal
+  (import sh :as sh)
+  (import ml_mobile.metal_kernels_gpu :as kernels)
+  (export build-test-helpers pack-msl build-object build-test-object build-linked-scalar build-linked-math with-cpu-objects)
+
+  ;; Each row is one probe variant, grouped by kernel kind. Field order follows ampk_mtl_op_args.
+  ;; in0 in1 out wq aux kv-base kv-side kv-head in0-str in1-str out-str op flags rows pos d0 d1 d2 dt layout kv-row f0 pipe gx tx
+  (def- xa-mlm-metal-probe-rows ()
+    '(
+      ;; QUANT_A8
+      ((256 0 6144 0 0 0 0 0 1024 0 36 5 1 1 0 32 0 0 0 0 0 0 3 1 32)
+       (256 0 6144 0 0 0 0 0 1024 0 276 5 2 1 0 256 0 0 0 0 0 0 3 1 32)
+       (256 0 6144 0 0 0 0 0 128 0 36 5 1 1 0 32 0 0 0 0 0 0 3 1 32))
+      ;; EMBED
+      ((128 0 4096 1024 0 0 0 0 4 0 128 1 0 1 0 32 1 0 8 0 0 0 0 1 32)
+       (128 0 4096 0 0 0 0 0 4 0 128 1 0 1 0 32 1 0 0 0 0 0 0 1 32))
+      ;; NORM
+      ((256 0 4096 0 0 0 0 0 128 0 128 2 0 1 0 32 0 0 0 0 0 925353388 1 1 32)
+       (4096 0 4096 0 0 0 0 0 128 0 128 4 0 1 0 1 1 32 0 0 0 925353388 2 1 32)
+       (256 0 6144 0 512 0 0 0 128 0 36 3 5 1 0 32 0 0 0 0 0 925353388 1 1 32)
+       (256 0 4096 0 0 0 0 0 128 0 128 4 0 1 0 1 1 32 0 0 0 729808896 2 1 32))
+      ;; ELEM
+      ((256 1536 4096 0 0 0 0 0 256 128 128 7 0 1 0 32 0 0 0 0 0 0 6 1 32)
+       (256 1536 4096 0 0 0 0 0 256 128 128 8 0 1 0 32 0 0 0 0 0 0 6 1 32)
+       (256 1536 4096 0 0 0 0 0 256 128 128 9 0 1 0 32 0 0 0 0 0 0 6 1 32)
+       (256 1536 4096 0 0 0 0 0 256 128 128 11 0 1 0 32 0 0 0 0 0 0 6 1 32)
+       (256 1536 4096 0 0 0 0 0 256 128 128 11 0 1 0 32 1 0 0 0 0 0 6 1 32)
+       (256 1536 4096 0 0 0 0 0 256 128 128 11 0 1 0 32 2 0 0 0 0 0 6 1 32)
+       (256 1536 4096 0 0 0 0 0 256 128 128 17 0 1 0 32 0 0 0 0 0 0 6 1 32)
+       (256 1536 4096 0 0 0 0 0 256 128 128 10 0 1 0 32 0 0 0 0 0 0 6 1 32)
+       (256 0 6144 0 0 0 0 0 256 0 36 10 1 1 0 32 0 0 0 0 0 0 6 1 32)
+       (256 1536 4096 0 0 0 0 0 128 128 128 8 0 1 0 32 0 0 0 0 0 0 6 1 32))
+      ;; ROPE
+      ((4096 0 4096 1536 1792 0 0 0 128 0 128 18 0 1 0 1 1 32 0 1 0 0 7 1 32)
+       (4096 0 4096 1536 1792 0 0 0 128 0 128 18 0 1 0 1 1 32 0 2 0 0 7 1 32))
+      ;; ARGMAX
+      ((4096 0 0 0 0 0 0 0 0 0 0 0 0 0 0 32 0 0 0 0 0 0 10 1 32))
+      ;; KV_WRITE
+      ((8192 8448 0 0 0 16384 4224 4224 128 128 0 19 0 1 65 1 1 32 1 0 64 0 8 1 32)
+       (8192 8448 0 0 0 16384 2244 2244 128 128 0 19 0 1 65 1 1 32 8 0 34 0 8 1 32)
+       (8192 8448 0 0 0 16384 64 64 128 128 0 19 0 1 0 1 1 32 1 0 64 0 8 1 32)
+       (8192 8448 0 1536 1792 16384 64 64 128 128 0 19 8 1 0 1 1 32 1 1 64 0 8 1 32))
+      ;; ATTN
+      ((256 0 4096 0 0 16384 4224 4224 128 0 128 20 0 1 65 1 1 32 1 0 64 1043662067 9 1 128)
+       (256 0 4096 0 0 16384 2244 2244 128 0 128 20 0 1 65 1 1 32 8 0 34 1043662067 9 1 128))
+      ;; MATMUL
+      ((256 0 4096 0 128 0 0 0 36 0 16 6 65540 1 0 32 4 0 2 0 0 0 4 1 128)
+       (256 0 4096 0 128 0 0 0 36 0 16 6 65540 2 0 32 4 0 2 0 0 0 5 1 128)
+       (256 0 4096 0 0 0 0 0 36 0 16 6 65536 1 0 32 4 0 8 0 0 0 4 1 128)
+       (512 0 4096 0 0 0 0 0 276 0 16 6 65536 1 0 256 4 0 12 0 0 0 4 1 128)
+       (512 0 4096 0 0 0 0 0 276 0 16 6 65536 1 0 256 4 0 14 0 0 0 4 1 128))))
+
+  ;; Assign stable one-byte indices to the distinct 32-bit argument words.
+  (def- xa-mlm-metal-word-dict ((words (list i64)) (dict (list i64))) -> (list i64)
+    (if (null words) (reverse dict)
+      (xa-mlm-metal-word-dict (cdr words) (if (member (car words) dict) dict (cons (car words) dict)))))
+
+  ;; Look up a word while encoding a probe row.
+  (def- xa-mlm-metal-word-index ((word i64) (dict (list i64)) (i i64)) -> i64
+    (if (fx= word (car dict)) i (xa-mlm-metal-word-index word (cdr dict) (fx+ i 1))))
+
+  ;; Join the variant groups and flatten their rows.
+  (def- flatten-probe ((parts (list any))) -> (list any)
+    (if (null parts) nil (append (car parts) (flatten-probe (cdr parts)))))
+
+  ;; Serialize exact little-endian fixture words.
+  (def- probe-words ((words (list i64)) (acc (list str))) -> str
+    (if (null words) (bytes-concat (reverse acc))
+      (probe-words (cdr words) (cons (bytes-u32 (car words)) acc))))
+
+  ;; Serialize the dispatch kind and variant, packed into one byte per static step.
+  (def- probe-steps ((steps str) (i i64) (acc (list str))) -> str
+    (if (fx= i (len steps)) (bytes-concat (reverse acc))
+      (let ((kind (fx- (byte steps i) 48)) (variant (fx- (byte steps (fx+ i 1)) 48)))
+        (probe-steps steps (fx+ i 2) (cons (bytes-byte (fx+ (fxshl kind 4) variant)) acc)))))
+
+  ;; Steps 8-46 in dispatch order. The six dynamic argmax steps have unused zero slots.
+  (def- probe-step-bytes () -> str
+    (probe-steps (cat "000110202122"       ;; 8-13: quant, embed, norm
+                      "303132333435363738" ;; 14-22: elementwise
+                      "404150"            ;; 23-25: rope, argmax
+                      "60706171"          ;; 26-29: KV and attention
+                      "110262"            ;; 30-32: pass-through witnesses
+                      "000000000000"      ;; 33-38: dynamic argmax
+                      "392363"            ;; 39-41: class 2
+                      "8081828384")       ;; 42-46: matmul
+                 0 nil))
+
+  ;; Emit just the fields that changed from the preceding row of this kernel kind.
+  (def- probe-row-delta ((row (list i64)) (prev (list i64)) (offs (list i64))
+                         (dict (list i64)) (acc (list str))) -> str
+    (if (null row) (bytes-concat (reverse acc))
+      (let ((cur (car row)) (old (if (null prev) 0 (car prev))))
+        (probe-row-delta (cdr row) (if (null prev) nil (cdr prev)) (cdr offs) dict
+          (if (fx= cur old) acc
+            (cons (cat (bytes-byte (car offs)) (bytes-byte (xa-mlm-metal-word-index cur dict 0))) acc))))))
+
+  ;; Encode successive variant patches for one kind with their exclusive end offsets.
+  (def- probe-kind ((rows (list any)) (prev (list i64)) (offs (list i64)) (dict (list i64))
+                    (end i64) (ends (list str)) (data (list str))) -> (vec any)
+    (if (null rows) (vec end ends data)
+      (let* ((row (car rows)) (delta (probe-row-delta row prev offs dict nil))
+             (next (fx+ end (len delta))))
+        (probe-kind (cdr rows) row offs dict next (cons (sub (bytes-u32 next) 0 2) ends) (cons delta data)))))
+
+  ;; Store each group's start row, then a prefix table of patch ends, and the patch bytes.
+  (def- probe-groups ((groups (list any)) (offs (list i64)) (dict (list i64)) (row i64)
+                      (end i64) (kinds (list str)) (ends (list str)) (data (list str))) -> str
+    (let ((starts (cons (bytes-byte row) kinds)))
+      (if (null groups)
+        (cat (bytes-concat (reverse starts)) (bytes-concat (reverse ends))
+             (probe-words dict nil) (bytes-concat (reverse data)))
+        (let* ((kind (car groups)) (r (probe-kind kind nil offs dict end ends data)))
+          (probe-groups (cdr groups) offs dict (fx+ row (len kind))
+                        (at r 0) starts (at r 1) (at r 2))))))
+
+  ;; The packet column offsets follow the C ABI. Emit a shared dictionary and sparse row patches.
+  (def- probe-blob () -> str
+    (let* ((groups (xa-mlm-metal-probe-rows))
+           (offs '(8 16 24 32 48 56 64 72 80 84 88 92 96 100 104 108 112 116 120 124 128 132 144 148 152))
+           (rows (flatten-probe groups))
+           (dict (xa-mlm-metal-word-dict (cons 0 (flatten-probe rows)) nil)))
+      (cat (bytes-byte (len dict)) (probe-groups groups offs dict 0 0 nil (list (sub (bytes-u32 0) 0 2)) nil))))
+
+  ;; Exact binary32 bit patterns for contract/div/sqrt/subnormal/roundtrip, then FTZ, then expected outputs.
+  (def- math-fixtures ()
+    '(
+      (3 1065354240 1065351168 1065353216)
+      (8 1 1059760811 1065353216 1077936128 3 1077936128 8388609 1073741824 2139095039 1056964609 1 1065353217 1065353217 1065353219 2147483648 1065353216)
+      (12 0 2147483648 1 8388607 8388608 1065353216 1073741824 1077936128 2139095039 1065353217 1515870810 725372254)
+      (8 536870912 528482304 1 2 8388609 8388608 1 1059760811)
+      (6 1 2147483649 4194304 2155872255 2147483648 0)
+      (1 536870912 536870912 8388608 0 16777216 8388608 2684354560 528482304 8388608 8388609 1065353215 8388608 536870913 536870910 4194304 2130706432 8388608 1 2147483649 2147483648 71362 142724 2147555010 0)
+      (1 0)
+      (1 4194304 3 1 1)
+      (1 1 2147483649 4194304 2155872255 2147483648 0)
+      (8 1 1051372203 1 4194304 2139095040 1 1065353212 2147483648)
+      (12 0 2147483648 439682291 536870911 536870912 1065353216 1068827891 1071494103 1602224127 1065353216 1290562983 895192741)))
+
+  ;; Serialize the fixtures with offset, byte count and kernel result count per row.
+  (def- pack-math-fixtures ((rows (list any)) (off i64) (headers (list str)) (data (list str))) -> str
+    (if (null rows) (cat (bytes-concat (reverse headers)) (bytes-concat (reverse data)))
+      (let* ((row (car rows))
+             (size (fx* 4 (len (cdr row))))
+             (hdr (cat (sub (bytes-u32 off) 0 2) (bytes-byte size) (bytes-byte (car row)))))
+        (pack-math-fixtures (cdr rows) (fx+ off size) (cons hdr headers)
+                            (cons (probe-words (cdr row) nil) data)))))
+
+  ;; Exact CPU outputs for the fixed strict-profile qualification inputs, in probe order.
+  ;; Entries are binary32 words except for the two packed A8_32 outputs.
+  (def- strict-reference-rows () -> (list (list i64))
+    '(
+      ;; STRICT embed
+      (3234332672 3233415168 3232497664 3231580160 3230662656 3229745152 3228041216 3226206208
+       3224371200 3222536192 3220176896 3216506880 3212836864 3205496832 3187671040 1050673152
+       1061158912 1066926080 1070596096 1074003968 1075838976 1077673984 1079508992 1081344000
+       1082654720 1083572224 1084489728 1085407232 1086324736 1087242240 1088159744 1089077248)
+      ;; STRICT rmsnorm
+      (3208255952 1067548849 3209153499 3200534778 1065836796 3215538744 1049569826 3208215753
+       1067368764 1061647614 3216304966 3213470785 1036965390 1071039419 1069466833 1040985722
+       1070716720 1071658804 1067528644 3219350549 1052262856 1066777837 1060463256 1066725035
+       3211612709 3207432367 1072765091 3207732993 1072866894 3217521283 3211658756 1059949934)
+      ;; STRICT layernorm / A8
+      (4293076006 3602726336 3238042417 2895519805 4182661622 2168479575 991836936 3328821175
+       515412330)
+      ;; STRICT add
+      (1089043695 1083224098 3250680759 3245089490 1076784792 3239367934 1098645505 1089594197
+       1103255307 1083205222 3250013864 3251648857 3224933238 1088629506 1102620394 3244157830
+       1107047220 1094696044 1065953000 3243803410 1083148600 3210035072 1100639896 1095422706
+       3239844512 3240052130 1070067616 1091936191 1096185021 3223507176 3249602036 1059833520)
+      ;; STRICT mul
+      (3270310156 3270546531 1124295306 1110206445 3266600364 3261552791 1108524281 3268984310
+       1125350128 3250876391 1123746471 1126349942 3228547127 3272496993 1123905138 3248191220
+       1131948842 3263546399 3270493327 3257148913 1082242189 3270137557 1117996331 1103797095
+       1096505109 1103114724 3278519034 3266581200 3257067816 3272100533 1121858587 3252339365)
+      ;; STRICT SiLU
+      (3142294161 1096243197 3138258658 3180479629 1093618955 3079806506 1076616669 3147963557
+       1095103883 1089884689 3076642858 3114277951 1060399642 1098904501 1096899615 1065387083
+       1098096047 1098975805 1094186837 3051321288 1078389832 1093052073 1086838599 1092816595
+       3139936677 3163191569 1098962960 3162752307 1098861509 3086155163 3143848125 1085390353)
+      ;; STRICT GELU (erf)
+      (2147483648 1096243217 2147483648 3103744779 1093619155 2147483648 1077246709 2147483648
+       1095103939 1089891992 2147483648 2147483648 1062175131 1098904503 1096899626 1066648948
+       1098096051 1098975806 1094186959 2147483648 1078896654 1093052400 1086863705 1092816995
+       2147483648 2147483648 1098962961 2147483648 1098861511 2147483648 2147483648 1085434496)
+      ;; STRICT GELU (tanh)
+      (2147483648 1096243217 2147483648 3096205722 1093619155 2147483648 1077248630 2147483648
+       1095103939 1089891992 2147483648 2147483648 1062172738 1098904503 1096899626 1066647033
+       1098096051 1098975806 1094186959 2147483648 1078897977 1093052400 1086863705 1092816995
+       2147483648 2147483648 1098962961 2147483648 1098861511 2147483648 2147483648 1085434496)
+      ;; STRICT GELU quick
+      (3075834513 1096243217 3068075054 3146683420 1093619155 2964266935 1077179644 3086471570
+       1095103939 1089891959 2958995448 3025619461 1062256826 1098904503 1096899626 1066633127
+       1098096051 1098975806 1094186959 2914445698 1078849810 1093052400 1086863394 1092816995
+       3071695613 3113423948 1098962961 3112577625 1098861511 2975218479 3078767442 1085433611)
+      ;; STRICT position add
+      (3235553215 1097302279 3236374251 3225335891 1094709674 3242737533 1081719391 3234281292
+       1096236401 1091348464 3242976609 3239396771 1074125603 1099498521 1098095003 1075555860
+       1099110024 1099589223 1095424279 3245231046 1083034305 1094321177 1089422230 1094106744
+       3235516516 3230856643 1099623564 3230940529 1099555668 3241909159 3234658780 1088181765)
+      ;; STRICT SwiGLU materialize
+      (3140012444 1128539388 1022519757 1049333449 1092814759 948665565 3246953613 1024291816
+       3273422809 3260156116 962414386 992798255 3226330596 1115583170 3277234313 3225036819
+       1122711058 1120587120 1127434962 931794863 1098585901 1114076442 3253257158 1124933405
+       3156488683 1045767986 3274744072 3195314068 1117740632 3113766223 3171582818 1117754451)
+      ;; STRICT SwiGLU / A8
+      (15089347 29696 16121862 57763 4269876990 6962246 1424957961 9895936
+       788529199)
+      ;; STRICT interleaved RoPE
+      (3244651709 1086467343 3230010023 3238164274 1099381867 3230198138 1087689774 3229889227
+       1084809335 1096374604 3231315081 3246736121 3238863570 1096160904 1093138908 1092067788
+       1075850716 1102074139 1100401083 3233741275 3228208150 1092900777 3213753740 1094616248
+       3225160150 3239582578 1099130943 1084104484 1101305794 3210132384 3239585724 3190214464)
+      ;; STRICT split RoPE
+      (3245763410 1066101472 3243763146 1087251888 1088058243 3246969062 3216868430 3242145928
+       1097576692 1092266283 3248875426 3231312984 3238837775 1101322991 1098793669 3222564715
+       1089431877 1101518288 1082659543 3245628772 1091734026 1044784384 1087815393 1081190492
+       1065015992 3176839680 1083343216 3241133422 1096126510 3209719664 1074943914 1084709721)))
+
+  ;; Exact outputs for FTZ trace-normal inputs. The probe map reuses the strict embedding row.
+  (def- ftz-reference-rows () -> (list (list i64))
+    '(
+      ;; FTZ rmsnorm
+      (1051020475 3201423978 1056944817 3205982922 1060086151 3209198992 1063386856 3212584331
+       1066105022 3214487900 1067924642 3216349836 1069828894 3218296406 1071817780 3220327609
+       1053728746 3204628786 1058985915 3208352659 1062794421 3212245797 1066062705 3214572534
+       1068136224 3216688370 1070294379 3218888840 1072537165 3221173944 1074303204 3222384576)
+      ;; FTZ layernorm / A8
+      (4292289677 3743147533 3493386281 2974399033 2641012825 3626164499 3292843571 2707008583
+       2290062700)
+      ;; FTZ add
+      (1061158912 1048576000 3196059648 3213885440 1067450368 1048576000 3196059648 3218079744
+       1071644672 1048576000 3196059648 3221749760 1074790400 3208642560 1061158912 3218079744
+       1061158912 1048576000 3196059648 3213885440 1067450368 1048576000 3196059648 3218079744
+       1071644672 1048576000 3196059648 3221749760 1074790400 3208642560 1061158912 3218079744)
+      ;; FTZ mul
+      (1040187392 3191078912 3195011072 1050279936 1052770304 3203006464 3205234688 1059389440
+       1061158912 3210543104 3212574720 1066303488 1067450368 3198812160 3201826816 1057292288
+       1040187392 3191078912 3195011072 1050279936 1052770304 3203006464 3205234688 1059389440
+       1061158912 3210543104 3212574720 1066303488 1067450368 3198812160 3201826816 1057292288)
+      ;; FTZ SiLU
+      (1041230541 3188142996 1046713728 3190801492 1050630527 3192984061 1053847294 3194719501
+       1057122046 3196041421 1058936970 3196523295 1060841128 3196827508 1062824544 3196983278
+       1041230541 3188142996 1046713728 3190801492 1050630527 3192984061 1053847294 3194719501
+       1057122046 3196041421 1058936970 3196523295 1060841128 3196827508 1062824544 3196983278)
+      ;; FTZ GELU (erf)
+      (1041843408 3186720208 1048060176 3188996947 1051788206 3190112076 1055580792 3190626857
+       1058307281 3190637589 1060455300 3190245338 1062691422 3189550404 1064991140 3188647437
+       1041843408 3186720208 1048060176 3188996947 1051788206 3190112076 1055580792 3190626857
+       1058307281 3190637589 1060455300 3190245338 1062691422 3189550404 1064991140 3188647437)
+      ;; FTZ GELU (tanh)
+      (1041843327 3186720596 1048059783 3188997653 1051787629 3190113843 1055579520 3190630359
+       1058306124 3190643494 1060453475 3190254103 1062688860 3189562090 1064987889 3188661568
+       1041843327 3186720596 1048059783 3188997653 1051787629 3190113843 1055579520 3190630359
+       1058306124 3190643494 1060453475 3190254103 1062688860 3189562090 1064987889 3188661568)
+      ;; FTZ GELU quick
+      (1041945621 3186416090 1048266236 3188736205 1051944477 3189754086 1055777757 3190209250
+       1058413992 3190217484 1060554429 3189889448 1062766098 3189324387 1065025990 3188606585
+       1041945621 3186416090 1048266236 3188736205 1051944477 3189754086 1055777757 3190209250
+       1058413992 3190217484 1060554429 3189889448 1062766098 3189324387 1065025990 3188606585)
+      ;; FTZ position add
+      (1067450368 1060372480 1068761088 1058799616 1070071808 1057226752 1071382528 1054343168
+       1072693248 1051197440 1073872896 1047527424 1074528256 1041235968 1075183616 1027604480
+       1069547520 1064566784 1070858240 1062993920 1072168960 1061421056 1073479680 1059848192
+       1074266112 1058275328 1074921472 1056440320 1075576832 1053294592 1076232192 1050148864)
+      ;; FTZ SwiGLU materialize
+      (1024453325 1026097273 1034596384 1033489354 1042241919 1038824509 1048724831 1042411769
+       1053006461 1045415463 1057641849 1048396762 1060841128 1049916139 1064605612 1051245675
+       1024453325 1026097273 1034596384 1033489354 1042241919 1038824509 1048724831 1042411769
+       1053006461 1045415463 1057641849 1048396762 1060841128 1049916139 1064605612 1051245675)
+      ;; FTZ SwiGLU / A8
+      (80224180 168494341 354553621 558373683 746530657 168494341 354553621 558373683
+       746530657)
+      ;; FTZ interleaved RoPE
+      (1053189734 3184315596 1058013184 3187671038 1060949197 3189348762 1063885210 3191026484
+       1066087220 3192704206 1067555226 3194381924 1069023232 3196059648 1070491239 3196898508
+       1053189734 3184315596 1058013184 3187671038 1060949197 3189348762 1063885210 3191026484
+       1066087220 3192704206 1067555226 3194381924 1069023232 3196059648 1070491239 3196898508)
+      ;; FTZ split RoPE
+      (1028443340 3179282432 1033476506 3182637872 1036831948 3185993320 1040187392 3188509900
+       1041865114 3190187624 1043542832 3191865344 1045220556 3193543064 1046898280 3195220784
+       1051931444 3202351104 1057384039 3206335693 1060320052 3209271706 1063256064 3212207719
+       1065772647 3213990298 1067240653 3215458304 1068708660 3216926311 1070176666 3218394317)))
+
+  ;; Use the same reference offset for identical outputs across steps and profiles.
+  (def- reference-map () -> (list i64)
+    '(0 1 1 2 3 4 5 6 7 8 9 10 11 12 13
+      0 14 14 15 16 17 18 19 20 21 22 23 24 25 26))
+
+  ;; Map probe indices to the corresponding little-endian byte offsets.
+  (def- reference-indexes ((ids (list i64)) (starts (list i64)) (acc (list i64))) -> (list i64)
+    (if (null ids) (reverse acc)
+      (reference-indexes (cdr ids) starts (cons (nth (car ids) starts) acc))))
+
+  ;; Pack references into the blob after an offset table in profile/step order.
+  (def- pack-reference-rows ((rows (list (list i64))) (off i64) (offsets (list i64)) (data (list str))) -> str
+    (if (null rows)
+      (let ((starts (reverse offsets)))
+        (cat (probe-words (reference-indexes (reference-map) starts nil) nil)
+             (bytes-concat (reverse data))))
+      (let ((row (probe-words (car rows) nil)))
+        (pack-reference-rows (cdr rows) (fx+ off (len row)) (cons off offsets) (cons row data)))))
+
+  ;; Byte values in the four synthetic quantized weight layouts. Trailing zero padding is filled at runtime.
+  (def- weight-byte ((mode i64) (row i64) (lane i64)) -> i64
+    (cond
+      ((fx= mode 2)
+       (cond ((fx= lane 1) 44) ((fx= lane 3) 40) ((fx< lane 4) 0)
+             ((fx< lane 16) (fx+ 5 (fxand (fx+ (fx* row 7) (fx* (fx- lane 4) 3)) 63)))
+             (t (fx+ (fx* row 13) (fx* (fx- lane 16) 5)))))
+      ((fx= mode 3)
+       (cond ((fx< lane 192) (fx+ 7 (fx+ (fx* row 19) (fx* lane 29))))
+             ((fx< lane 208) (fx- (fxand (fx+ (fx* row 5) (fx* (fx- lane 192) 7)) 63) 32))
+             ((fx= lane 209) 44) (t 0)))
+      ((fx= lane 0) 0)
+      ((fx= lane 1) (if (fx= row 3) 49 (fx+ 44 (fx* row 2))))
+      ((fx= mode 1) (fx- (fxand (fx+ (fx* row 17) (fx* (fx- lane 2) 9)) 127) 64))
+      (t (fxor (fxand (fx+ (fx* row 3) (fx- lane 2)) 15)
+               (fxshl (fxand (fx+ (fx* row 5) (fx+ (fx- lane 2) 7)) 15) 4)))))
+
+  (def- weight-rows ((mode i64) (stride i64) (i i64) (acc (list str))) -> str
+    (if (fx= i (fx* stride 4))
+      (bytes-concat (reverse acc))
+      (let ((row (fx/ i stride)))
+        (weight-rows mode stride (fx+ i 1)
+          (cons (bytes-byte (fxand (weight-byte mode row (fx- i (fx* row stride))) 255)) acc)))))
+
+  (def- primitive-bytes ((i i64) (acc (list str))) -> str
+    (if (fx= i 256) (bytes-concat (reverse acc))
+      (let ((v (cond ((and (fx>= i 18) (fx< i 22)) (byte (bytes-u32 2130870527) (fx- i 18)))
+                     ((and (fx>= i 34) (fx< i 38)) (byte (bytes-u32 25165696) (fx- i 34)))
+                     ((and (fx>= i 210) (fx< i 218))
+                      (byte (cat (bytes-u32 8290814) (bytes-u32 1090486275)) (fx- i 210)))
+                     (t (fxand (fx+ (fx* i 73) 19) 255)))))
+        (primitive-bytes (fx+ i 1) (cons (bytes-byte v) acc)))))
+
+  (def- tiny-words ((cycle (list i64)) (i i64) (patched i64) (acc (list i64))) -> str
+    (if (fx= i 32) (probe-words (reverse acc) nil)
+      (tiny-words (append (cdr cycle) (list (car cycle))) (fx+ i 1) patched
+                  (cons (if (and (fx= i 6) (not (fx= patched 0))) patched (car cycle)) acc))))
+
+  (def- weight-fixtures () -> (list str)
+    (let ((tiny '(1 2147483649 4194304 2155872255 2147483648 0)))
+      (list (primitive-bytes 0 nil) (weight-rows 1 34 0 nil) (weight-rows 2 144 0 nil) (weight-rows 3 210 0 nil)
+            (cat (weight-rows 4 18 0 nil) (probe-words '(0 0 0 0 0 0 0 0 0 0 0 0 0 0) nil)
+                 (probe-words '(3196059648 3187671040 0 1040187392) nil))
+            (tiny-words tiny 0 0 nil)
+            (cat (tiny-words tiny 0 947916800 nil)
+                 (tiny-words (append (cdr tiny) (list (car tiny))) 0 3095400448 nil)))))
+
+  (def- pack-weight-fixtures ((rows (list str)) (off i64) (headers (list str)) (data (list str))) -> str
+    (if (null rows) (cat (bytes-concat (reverse headers)) (bytes-concat (reverse data)))
+      (let* ((row (car rows)) (n (len row))
+             (hdr (cat (sub (bytes-u32 off) 0 2) (sub (bytes-u32 n) 0 2))))
+        (pack-weight-fixtures (cdr rows) (fx+ off n) (cons hdr headers) (cons row data)))))
+
+  ;; Q4_0 bit-pattern intervals use the original binary64 rounding bound. The exact Q8_0,
+  ;; Q4_K and Q6_K outputs follow. Both qualification profiles have the same limits.
+  (def- matmul-fixtures () -> str
+    (probe-words
+      '( 3205473582 3205474034 1042021974 1042024682
+         1063399196 1063400100 1067277681 1067278247
+         1031426790 1031434010 3201171242 3201172598
+         3210882844 3210883748 3212491491 3212492621
+         1091973390 1090279108 1074808400 1095249732
+         3256414531 3263817390 3273318884 3264480942
+         3258020002 1129652983 3290682623 1136636405) nil))
+
+  ;; In the packed shader, bytes below 128 are literals. A two-byte back-reference carries
+  ;; a 3-bit match length (4..11) and a 12-bit distance (1..4096).
+  (def- match-length ((src str) (i i64) (p i64) (n i64)) -> i64
+    (if (and (fx< n 11) (fx< (fx+ i n) (len src))
+             (fx= (byte src (fx+ i n)) (byte src (fx+ p n))))
+      (match-length src i p (fx+ n 1))
+      n))
+
+  (def- pack-shader ((src str) (i i64) (seen (!map str i64)) (acc (list str))) -> str
+    (if (fx= i (len src)) (bytes-concat (reverse acc))
+      (let* ((key (sub src i (if (fx< (fx+ i 4) (len src)) (fx+ i 4) (len src))))
+             (prev (or (map-get seen key) -4097))
+             (distance (fx- i prev))
+             ((next (!map str i64)) (map-put seen key i)))
+        (if (and (fx= (len key) 4) (fx<= distance 4096))
+          (let ((n (match-length src i prev 4)) (d (fx- distance 1)))
+            (pack-shader src (fx+ i n) next
+              (cons (cat (bytes-byte (fx+ 128 (fx+ (fxshl (fx- n 4) 4) (fxshr d 8))))
+                         (bytes-byte (fxand d 255))) acc)))
+          (let ((c (byte src i)))
+            (if (fx>= c 128) (error "AMPK Metal: shader must be ASCII"))
+            (pack-shader src (fx+ i 1) next (cons (bytes-byte c) acc)))))))
+
+  ;; Pack the qualified shader for the runtime decoder.
+  (def pack-msl ((msl str)) -> str (pack-shader msl 0 (map) nil))
+
+  ;; Authorize the CPU leaves in ampk_metal_s.als for the IR verifier: symbol, GPR words, return class, FP words.
+  (def- extern-allow () -> str
+    "ampk_scalar_quant:5:gpr,ampk_math_e10_expdiff_f32:0:fp:2")
+
+  ;; Read the direct Typed Alien-S dispatch helpers shared by the two build modes.
+  (def- metal-helpers () -> str !fs-ro
+    (read-file "ext/ml_mobile/metal/ampk_metal_helpers.als"))
+
+  ;; Audit the integer helper and vector leaves independently of the packed runtime.
+  (def build-test-helpers ((vectors str) (tgt str) (fmt str) (platform str) (minos str) (obj str)) -> (vec any) (!fs !fs-ro !exec)
+    (let ((unit (cat obj ".als")))
+      (write-file unit (cat (metal-helpers) "\n" (read-file vectors)))
+      (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                         "--src" unit "--target" tgt "--format" fmt "--platform" platform "--minos" minos
+                         "--visibility" "hidden" "--out" obj) "")))
+
+  ;; Embed the packet and math fixtures with the separately emitted MSL.
+  (def- build-metal-object ((tgt str) (minos str) (payload str) (obj str) (vectors str))
+    -> (vec any) (!fs !fs-ro !exec)
+    (let ((msl (kernels/emit-msl))
+          (unit (cat payload ".als"))
+          (blob (cat payload ".blob")))
+      (if (or (not (fx= (len msl) 19986)) (not (= (bytes-xxh64 msl 0 (len msl) 0) 18326022216794812532)))
+        (error "AMPK Metal: GPU IR output does not match the qualified MSL payload"))
+      (write-file payload msl)
+      (let* ((probe (cat (probe-step-bytes) (probe-blob)))
+             (math-rows (math-fixtures))
+             (math (pack-math-fixtures math-rows (fx* 4 (len math-rows)) nil nil))
+             (math-off (fx+ 8 (len probe)))
+             (refs (append (strict-reference-rows) (ftz-reference-rows)))
+             (rows (pack-reference-rows refs (fx* 4 (len (reference-map))) nil nil))
+             (rows-off (fx+ math-off (len math)))
+             (weights (pack-weight-fixtures (weight-fixtures) 28 nil nil))
+             (weights-off (fx+ rows-off (len rows)))
+             (matmul (matmul-fixtures))
+             (msl-off (fx+ (fx+ weights-off (len weights)) (fx+ (len matmul) 8))))
+        (write-file blob (cat (bytes-u32 msl-off) (bytes-u32 math-off) probe math rows weights matmul
+                              (bytes-u32 weights-off) (bytes-u32 rows-off)
+                              (pack-msl msl))))
+      (write-file unit (cat (metal-helpers) "\n" (if (equal vectors "") "" (read-file vectors)) "\n"
+                            (read-file "ext/ml_mobile/metal/ampk_metal_s.als")))
+      (sh/exec-cmd (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--target" tgt "--hidden" "-Os" "--verify-ir"
+                               "--trap-mode" "inline" "--file" unit
+                               "--allow-extern-leaf" (extern-allow) "--embed-blob" (cat "metal-data=" blob) "--out-obj" obj)
+                         (if (equal minos "") nil (list "--minos" minos))) "")))
+
+  ;; Compile shipping runtime leaves. Use the linked CPU leaves for the scalar and math references.
+  (def build-object ((tgt str) (minos str) (payload str) (obj str)) -> (vec any) (!fs !fs-ro !exec)
+    (build-metal-object tgt minos payload obj ""))
+
+  ;; Add the standalone test vectors used by the MSL and host white-box harnesses.
+  (def build-test-object ((tgt str) (minos str) (payload str) (obj str) (vectors str)) -> (vec any) (!fs !fs-ro !exec)
+    (build-metal-object tgt minos payload obj vectors))
+
+  ;; Compile one CPU leaf module with the link signatures that ampk_metal_s.als imports.
+  (def- cpu-object ((tgt str) (minos str) (src str) (qdef str) (obj str)) -> str !exec
+    (let ((r (sh/exec-cmd (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--target" tgt "--hidden" "-Os"
+                                        "--verify-ir" "--emit-leaf-sigs" "--file" src "--out-obj" obj)
+                                  (if (equal qdef "") nil (list "--quoted-def" qdef))
+                                  (if (equal minos "") nil (list "--minos" minos))) "")))
+      (if (fx= (at r 0) 0) obj (error (cat "AMPK CPU leaves " src ": " (at r 1) (at r 2))))))
+
+  (def build-linked-scalar ((tgt str) (minos str) (dir str)) -> str !exec
+    (cpu-object tgt minos "ext/ml_mobile/metal/ampk_metal_quant_s.als" "" (cat dir "/scalar_linked.o")))
+
+  (def build-linked-math ((tgt str) (minos str) (dir str)) -> str !exec
+    (cpu-object tgt minos "ext/ml_mobile/ampk_math_e10_s.als" ""
+                (cat dir "/math_linked.o")))
+
+  ;; Replace every old path in objs with the paths in new.
+  (def- swap ((objs (list str)) (old str) (new (list str))) -> (list str)
+    (if (null objs) nil (append (if (equal (car objs) old) new (list (car objs))) (swap (cdr objs) old new))))
+
+  ;; Replace the plain math object of a link list with a build that carries link signatures, and add the quantizer that
+  ;; ampk_metal_s.als imports after the scalar object.
+  (def with-cpu-objects ((tgt str) (minos str) (dir str) (objs (list str)) (math str) (scalar str))
+    -> (list str) !exec
+    (swap (swap objs math (list (build-linked-math tgt minos dir))) scalar
+          (list scalar (build-linked-scalar tgt minos dir)))))

@@ -1434,9 +1434,9 @@ Typed Alien-S `.als` files under `ext/ml_mobile/`:
   [`ampk_ffi_state_s.als`](../ext/ml_mobile/ampk_ffi_state_s.als)),
   [`ampk_xxh64_e11_s.als`](../ext/ml_mobile/ampk_xxh64_e11_s.als) (`xxh64_native.o`: streaming package and KV hashes),
   [`ampk_tok_e9_s.als`](../ext/ml_mobile/leaves/ampk_tok_e9_s.als) (`tok_native.o`: tokenizer validation, trie and BPE),
-  and [`ml_mobile_metal_native`](../ext/ml_mobile/ampk_metal_e3_s.als) (`metal_e3_native.o` portable stats/footprint/argmax and
-  `metal_apple_e3_native.o` Apple math/kernel probe tables, verifiers, 33 probe packets, view resolvers,
-  14-opcode STEP decoder, argmax/post-step/op-meta host helpers, and logits builder).
+  and [`ampk_metal_e3_s.als`](../ext/ml_mobile/ampk_metal_e3_s.als) (`metal_e3_native.o`: portable footprint
+  check). Apple builds compile [`ampk_metal_s.o`](../ext/ml_mobile/metal/ampk_metal_s.als) with the Metal
+  qualification probes, STEP scheduler and shader payload emitted from [Metal IR](ml_mobile/metal_kernels_gpu.aln).
 
 Run `make test-ml-mobile` and `make verify-ml-mobile` for the strict compiles, bit-exact kernel/runtime/packer/speech/vision suites, build audits, and Lean 4 verification gate.
 

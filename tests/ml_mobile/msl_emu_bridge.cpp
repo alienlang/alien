@@ -33,7 +33,6 @@ HOST_ABI(pthread_cond_init, 718953e6255f8ae1); HOST_ABI(pthread_cond_destroy, 4d
 HOST_ABI(pthread_cond_wait, 718953e6255f8ae1); HOST_ABI(pthread_cond_broadcast, 4d2ec1294ab9e941);
 HOST_ABI(msl_run_shader, 2422e3e35c5cb6a1); HOST_ABI(abort, a65ee89f5846f493);
 HOST_ABI(fmaf, 071a0462444bccc0); HOST_ABI(emu_f32_sqrt, 4d2ec1294ab9e941);
-HOST_ABI(ampk_math_e10_sqrt_f32, 9554a077d12e0b66);
 #undef HOST_ABI
 
 static thread_local uint64_t driver[] = {0, 513, 0}; // events, policy, divergent groups

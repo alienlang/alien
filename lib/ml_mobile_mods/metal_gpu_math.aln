@@ -1,0 +1,444 @@
+;;; Strict binary32 arithmetic, half conversion, and activation polynomials.
+(module ml_mobile_mods.metal_gpu_math
+  (import ml_mobile.metal_ir :as ir)
+  (export entries)
+
+  ;; Keep Metal vector loads and the C++17 bytewise emulation of packed dots.
+  (def- packed-loads () -> (list ir/Form)
+    (ir/forms (function (type "SI" int) () s8 ((parameter (type "B") (binding () b () nil nil)))
+      (block
+        (return "R" (call int (call int8_t b)) semi)))
+      (function (type "SI" int) () s16 ((parameter (type "H") (binding () v () nil nil)))
+      (block
+        (return "R" (call int (call int16_t v)) semi)))
+      (when-defined "__METAL_VERSION__"
+      (        (function (type "SI" "H") () "W2" ((parameter (type "DC") (binding (ptr) p () nil nil)))
+          (block
+            (return "R" (deref (c-cast (type "DV" "H") (ptr) p)) semi)))
+        (function (type "SI" "I") () "W4" ((parameter (type "DC") (binding (ptr) p () nil nil)))
+          (block
+            (return
+              "R"
+              (call (template as_type "I") (deref (c-cast (type "DV" packed_ushort2) (ptr) p)))
+              semi)))
+        (function (type "SI" "U2") () "W8" ((parameter (type "DC") (binding (ptr) p () nil nil)))
+          (block
+            (return
+              "R"
+              (call (template as_type "U2") (deref (c-cast (type "DV" packed_ushort4) (ptr) p)))
+              semi)))
+        (define-function "C4" (x) (replacement (call int4 (call (template as_type char4) x))))
+        (function (type "SI" int) () p4 ((parameter (type int4) (binding () x () nil nil)) (parameter (type int4) (binding () y () nil nil)))
+          (block
+            (return
+              "R"
+              (add
+                (add
+                  (add (mul (field x x) (field y x)) (mul (field x y) (field y y)))
+                  (mul (field x z) (field y z)))
+                (mul (field x w) (field y w)))
+              semi)))
+        (function (type "SI" int) () d4 ((parameter (type "I") (binding () w () nil nil)) (parameter (type "I") (binding () a () nil nil)))
+          (block
+            (return "R" (call p4 (call "C4" w) (call "C4" a)) semi)))
+        (function (type "SI" int) () u4 ((parameter (type "I") (binding () w () nil nil)) (parameter (type "I") (binding () a () nil nil)))
+          (block
+            (return "R" (call p4 (call int4 (call (template as_type uchar4) w)) (call "C4" a)) semi)))
+        (function (type "SI" int) () s4 ((parameter (type "I") (binding () a () nil nil)))
+          (block
+            (return "R" (call p4 (call "C4" a) 1) semi))))
+      (        (function (type "SI" "H") () "W2" ((parameter (type "DC") (binding (ptr) p () nil nil)))
+          (block
+            (return "R" (bit-or (call "H" (index p 0)) (group (shl (call "H" (index p 1)) 8))) semi)))
+        (function (type "SI" "I") () "W4" ((parameter (type "DC") (binding (ptr) p () nil nil)))
+          (block
+            (return
+              "R"
+              (bit-or (call "I" (call "W2" p)) (group (shl (call "I" (call "W2" (add p 2))) 16)))
+              semi)))
+        (function (type "SI" "U2") () "W8" ((parameter (type "DC") (binding (ptr) p () nil nil)))
+          (block
+            (return "R" (construct "U2" (call "W4" p) (call "W4" (add p 4))) semi)))
+        (function (type "SI" int) () p4 ((parameter (type "I") (binding () w () nil nil)) (parameter (type "I") (binding () a () nil nil)) (parameter (type "K0") (binding () u () nil nil)))
+          (block
+            (declaration (declare (type int) (binding () r () nil 0)))
+            (prefix "LP" (k 4)
+              (expression
+                (add-assign
+                  r
+                  (mul
+                    (group (select u (call int (call "B8" w k)) (call s8 (call "B8" w k))))
+                    (call s8 (call "B8" a k))))))
+            (return "R" r semi)))
+        (function (type "SI" int) () d4 ((parameter (type "I") (binding () w () nil nil)) (parameter (type "I") (binding () a () nil nil)))
+          (block
+            (return "R" (call p4 w a 0) semi)))
+        (function (type "SI" int) () u4 ((parameter (type "I") (binding () w () nil nil)) (parameter (type "I") (binding () a () nil nil)))
+          (block
+            (return "R" (call p4 w a 1) semi)))
+        (function (type "SI" int) () s4 ((parameter (type "I") (binding () a () nil nil)))
+          (block
+            (return "R" (call p4 (hex-u32 h01010101) a 1) semi)))))
+      (function (type "SI" int) () q4d ((parameter (type "I") (binding () z () nil nil)) (parameter (type "I") (binding () a () nil nil)) (parameter (type "I") (binding () b () nil nil)))
+      (block
+        (return "R" (add (call u4 (bit-and z "MF") a) (call u4 (bit-and (group (shr z 4)) "MF") b)) semi)))
+      (function (type "SI" "I") () m6 ((parameter (type "I") (binding () w () nil nil)) (parameter (type "I") (binding () h () nil nil)) (parameter (type "I") (binding () s () nil nil)))
+      (block
+        (return
+          "R"
+          (bit-or
+            (group (bit-and w "MF"))
+            (group (shl (group (bit-and (group (shr h s)) (hex-u32 h03030303))) 4)))
+          semi)))
+      (function (type "SI" void) () st16 ((parameter (type "DU") (binding (ptr) p () nil nil)) (parameter (type "H") (binding () v () nil nil)))
+      (block
+        (expression (assign (index p 0) (call "B" v)))
+        (expression (assign (index p 1) (call "B" (shr v 8))))))
+      (function (type "SI" "K0") () fin ((parameter (type "V") (binding () f () nil nil)))
+      (block
+        (return "R" (ne (group (bit-and (call "U" f) "E3")) "E3") semi)))
+      (function (type "SI" int) () od ((parameter (type "I") (binding () u () nil nil)))
+      (block
+        (return
+          "R"
+          (select
+            (not (group (bit-and u "A3")))
+            0
+            (group (select (group (bit-and u "SN")) (neg (call int (bit-and u "A3"))) (call int u))))
+          semi)))
+      (function (type "SI" "K0") () gt ((parameter (type "I") (binding () bi () nil nil)) (parameter (type int) (binding () bo () nil nil)) (parameter (type "I") (binding () i () nil nil)) (parameter (type int) (binding () o () nil nil)))
+      (block
+        (return "R" (or (or (eq bi (bit-not (uint 0))) (gt o bo)) (group (and (eq o bo) (lt i bi)))) semi)))
+      (function (type "SI" int) () cl8 ((parameter (type int) (binding () q () nil nil)))
+      (block
+        (return "R" (select (gt q 127) 127 (group (select (lt q (neg 127)) (neg 127) q))) semi)))
+      (function (type "SI" "I") () clm ((parameter (type "I") (binding () k () nil nil)))
+      (block
+        (return "R" (select (lt k "O3") "O3" (group (select (gt k "T3") "T3" k))) semi)))
+      (function (type "SI" void) () fail ((parameter (type "DU") (binding (ptr) "S" () nil nil)) (parameter (type "L") (binding () o () nil nil)) (parameter (type "I") (binding () c () nil nil)))
+      (block
+        (declaration
+          (declare (type "AU") (binding (ptr) st () nil (c-cast (type "AU") (ptr) (group (add "S" o))))))
+        (declaration (declare (type "I") (binding () e () nil 0)))
+        (while (and (not (call atomic_compare_exchange_weak_explicit st (address e) c "MR" "MR")) (not e))
+          (block))))))
+
+  ;; Normalize f32 operands and round division and square root with explicit FMA residuals.
+  (def- exact-div-sqrt () -> (list ir/Form)
+    (ir/forms (function (type "SI" "V") () nrm ((parameter (type "I") (binding () a () nil nil)) (parameter (type "TI") (binding (ptr) e () nil nil)))
+      (block
+        (declaration (declare (type int) (binding () x () nil (sub (call int (shr a 23)) 127))))
+        (declaration (declare (type "I") (binding () s () nil (bit-and a "M2"))))
+        (if (eq x (neg 127))
+          (block
+            (expression (assign x (neg 126)))
+            (while (not (group (bit-and s "B2")))
+              (block (expression (shl-assign s 1)) (expression (post-dec x))))
+            (expression (and-assign s "M2"))))
+        (expression (assign (deref e) x))
+        (return "R" (call "F" (bit-or "O3" s)) semi)))
+      (function (type "SI" "V") () ampk_f32_div ((parameter (type "V") (binding () a () nil nil)) (parameter (type "V") (binding () b () nil nil)))
+      (block
+        (declaration
+          (declare
+            (type "I")
+            (binding () x () nil (call "U" a))
+            (binding () y () nil (call "U" b))
+            (binding () g () nil (bit-and (group (bit-xor x y)) "SN"))
+            (binding () u () nil (bit-and x "A3"))
+            (binding () v () nil (bit-and y "A3"))))
+        (if (or (or (or (gt u "E3") (gt v "E3")) (group (and (not u) (not v)))) (group (and (eq u "E3") (eq v "E3"))))
+          (return "R" (call "F" "QN") semi))
+        (if (or (eq u "E3") (not v)) (return "R" (call "F" (bit-or g "E3")) semi))
+        (if (or (not u) (eq v "E3")) (return "R" (call "F" g) semi))
+        (declaration (declare (type int) (binding () c () nil 0) (binding () d () nil 0)))
+        (declaration
+          (declare
+            (type "V")
+            (binding () f () nil (call nrm u (address c)))
+            (binding () h () nil (call nrm v (address d)))))
+        (declaration (declare (type int) (binding () e () nil (sub c d))))
+        (if (lt f h) (block (expression (assign f (mul f (float f2.)))) (expression (post-dec e))))
+        (declaration
+          (declare (type "V") (binding () z () nil (call "F" (sub (hex-u32 "h7EF127EA") (call "U" h))))))
+        (prefix "LP" (i 3) (expression (assign z (fma (fma (neg h) z (float f1.)) z z))))
+        (declaration (declare (type "V") (binding () q () nil (mul f z))))
+        (expression (assign q (fma (fma (neg q) h f) z q)))
+        (declaration (declare (type "I") (binding () k () nil (call clm (call "U" q)))))
+        (declaration (declare (type "V") (binding () r () nil (fma (neg (call "F" k)) h f))))
+        (while (lt r (float f0.)) (expression (assign r (fma (neg (call "F" (pre-dec k))) h f))))
+        (while (lt k "T3")
+          (block
+            (declaration (declare (type "V") (binding () w () nil (fma (neg (call "F" (add k 1))) h f))))
+            (if (ge w (float f0.))
+              (block (expression (post-inc k)) (expression (assign r w)))
+              "EL"
+              (break))))
+        (declaration (declare (type "I") (binding () m () nil (bit-or "B2" (group (bit-and k "M2"))))))
+        (if (gt e 127) (return "R" (call "F" (bit-or g "E3")) semi))
+        (if (ge e (neg 126))
+          (block
+            (declaration (declare (type "V") (binding () o () nil (mul h (call "F" (hex-u32 h33800000))))))
+            (if (or (gt r o) (group (and (eq r o) (group (bit-and m 1)))))
+              (block
+                (expression (post-inc m))
+                (if (eq m (group (shl (uint 1) 24)))
+                  (block (expression (assign m "B2")) (expression (post-inc e))))))
+            (return
+              "R"
+              (select
+                (gt e 127)
+                (call "F" (bit-or g "E3"))
+                (call
+                  "F"
+                  (bit-or (bit-or g (group (shl (call "I" (add e 127)) 23))) (group (bit-and m "M2")))))
+              semi)))
+        (declaration (declare (type "I") (binding () j () nil (call "I" (sub (neg 126) e)))))
+        (if (gt j 24) (return "R" (call "F" g) semi))
+        (if (eq j 24)
+          (return
+            "R"
+            (call
+              "F"
+              (bit-or
+                g
+                (group (select (group (or (group (bit-and m "M2")) (ne r (float f0.)))) (uint 1) (uint 0)))))
+            semi))
+        (declaration
+          (declare
+            (type "I")
+            (binding () t () nil (shr m j))
+            (binding () w () nil (shl (uint 1) (group (sub j 1))))))
+        (if (and (group (bit-and m w)) (group (or (or (group (bit-and m (group (sub w 1)))) (ne r (float f0.))) (group (bit-and t 1)))))
+          (expression (post-inc t)))
+        (return "R" (call "F" (bit-or g t)) semi)))
+      (function (type "SI" "V") () ampk_f32_sqrt ((parameter (type "V") (binding () x () nil nil)))
+      (block
+        (declaration (declare (type "I") (binding () u () nil (call "U" x))))
+        (if (not (group (bit-and u "A3"))) (return "R" x semi))
+        (if (or (gt (group (bit-and u "A3")) "E3") (group (bit-and u "SN")))
+          (return "R" (call "F" "QN") semi))
+        (if (eq u "E3") (return "R" x semi))
+        (declaration (declare (type int) (binding () e () nil 0)))
+        (declaration
+          (declare
+            (type "I")
+            (binding () a () nil (bit-and (call "U" (call nrm u (address e))) "M2"))
+            (binding () b () nil (call "I" (add e 150)))
+            (binding () c () nil (bit-or (group (shl (group (add 127 (group (bit-and b 1)))) 23)) a))))
+        (declaration
+          (declare
+            (type "V")
+            (binding () m () nil (call "F" c))
+            (binding () y () nil (call "F" (sub (hex-u32 "h5F375A86") (group (shr c 1)))))
+            (binding () h () nil (mul (float f0.5) m))))
+        (prefix "LP" (i 2) (expression (assign y (mul y (fma (neg h) (mul y y) (float f1.5))))))
+        (declaration (declare (type "V") (binding () s () nil (mul m y))))
+        (expression (assign s (fma (fma (neg s) s m) (mul (float f0.5) y) s)))
+        (declaration (declare (type "I") (binding () k () nil (call clm (call "U" s)))))
+        (expression (assign s (call "F" k)))
+        (while (and (lt k "T3") (gt (fma (neg s) (call "F" (add k 1)) m) (float f0.)))
+          (expression (assign s (call "F" (pre-inc k)))))
+        (while (and (gt k "O3") (le (fma (neg s) (call "F" (sub k 1)) m) (float f0.)))
+          (expression (assign s (call "F" (pre-dec k)))))
+        (return
+          "R"
+          (call "F" (bit-or (group (shl (group (add (group (shr b 1)) 52)) 23)) (group (bit-and k "M2"))))
+          semi)))))
+
+  ;; Convert half values and scale powers of two with the required rounding.
+  (def- half-and-scale () -> (list ir/Form)
+    (ir/forms (function (type "SI" "V") () fn ((parameter (type "H") (binding () h () nil nil)))
+      (block
+        (declaration
+          (declare
+            (type "I")
+            (binding () s () nil (shl (call "I" (bit-and h "H8")) 16))
+            (binding () a () nil (bit-and h "H9"))))
+        (return
+          "R"
+          (call
+            "F"
+            (bit-or s (group (select a (group (shl (group (add a (hex-u32 "h1C000"))) 13)) (uint 0)))))
+          semi)))
+      (function (type "SI" "K0") () fk ((parameter (type "H") (binding () h () nil nil)))
+      (block
+        (declaration (declare (type "I") (binding () a () nil (bit-and h "H9"))))
+        (return "R" (or (not a) (lt (call "I" (sub a (uint 1024))) (hex-u32 h7800))) semi)))
+      (define-function
+      "SH"
+      (m n)
+      (statements (if (lt a m) (block (expression (shl-assign a n)) (expression (add-assign k n))))))
+      (function (type "SI" "V") () f16 ((parameter (type "H") (binding () h () nil nil)))
+      (block
+        (declaration
+          (declare
+            (type "I")
+            (binding () s () nil (shl (call "I" (bit-and h "H8")) 16))
+            (binding () a () nil (bit-and h "H9"))))
+        (if (lt (call "I" (sub a (uint 1024))) (hex-u32 h7800))
+          (return "R" (call "F" (bit-or s (group (shl (group (add a (hex-u32 "h1C000"))) 13)))) semi))
+        (if (not a) (return "R" (call "F" s) semi))
+        (if (ge a "H7")
+          (return "R" (call "F" (bit-or (bit-or s "E3") (group (shl (group (bit-and a 1023)) 13)))) semi))
+        (declaration (declare (type "I") (binding () k () nil 1)))
+        (macro-expression (call "SH" 32 5))
+        (macro-expression (call "SH" 128 3))
+        (macro-expression (call "SH" 256 2))
+        (macro-expression (call "SH" 512 1))
+        (return
+          "R"
+          (call
+            "F"
+            (bit-or (bit-or s (group (shl (group (sub 113 k)) 23))) (group (shl (group (bit-and a 511)) 14))))
+          semi)))
+      (function (type "SI" "H") () t16 ((parameter (type "I") (binding () x () nil nil)))
+      (block
+        (declaration (declare (type "I") (binding () a () nil (bit-and x "A3"))))
+        (declaration (declare (type "H") (binding () s () nil (call "H" (bit-and (group (shr x 16)) "H8")))))
+        (if (gt a "E3") (return "R" (hex-u32 "h7E00") semi))
+        (if (ge a (hex-u32 "h477FF000")) (return "R" (call "H" (bit-or s "H7")) semi))
+        (if (ge a (hex-u32 h38800000))
+          (block
+            (declaration
+              (declare
+                (type "I")
+                (binding () m () nil (bit-and a "M2"))
+                (binding
+                  ()
+                  h
+                  ()
+                  nil
+                  (bit-or (group (shl (group (sub (group (shr a 23)) 112)) 10)) (group (shr m 13))))
+                (binding () r () nil (bit-and m (hex-u32 "h1FFF")))))
+            (if (or (gt r (hex-u32 h1000)) (group (and (eq r (hex-u32 h1000)) (group (bit-and h 1)))))
+              (expression (post-inc h)))
+            (return "R" (call "H" (bit-or s h)) semi)))
+        (if (lt a (hex-u32 h33000000)) (return "R" s semi))
+        (declaration
+          (declare
+            (type "I")
+            (binding () m () nil (bit-or (group (bit-and a "M2")) "B2"))
+            (binding () c () nil (sub 126 (group (shr a 23))))
+            (binding () h () nil (shr m c))
+            (binding () r () nil (bit-and m (group (sub (group (shl (uint 1) c)) 1))))
+            (binding () f () nil (shl (uint 1) (group (sub c 1))))))
+        (if (or (gt r f) (group (and (eq r f) (group (bit-and h 1))))) (expression (post-inc h)))
+        (return "R" (call "H" (bit-or s h)) semi)))
+      (function (type "SI" "V") () rne ((parameter (type "V") (binding () v () nil nil)))
+      (block
+        (declaration (declare (type "V") (binding () t () nil (add v (float f12582912.)))))
+        (return "R" (sub t (float f12582912.)) semi)))
+      (function (type "SI" "V") () fmx ((parameter (type "V") (binding () a () nil nil)) (parameter (type "V") (binding () b () nil nil)))
+      (block
+        (return
+          "R"
+          (select (gt a b) a (group (select (gt b a) b (group (select (eq a (float f0.)) (float f0.) a)))))
+          semi)))
+      (function (type "SI" "V") () sp2 ((parameter (type "V") (binding () p () nil nil)) (parameter (type int) (binding () k () nil nil)))
+      (block
+        (if (gt k 127)
+          (return
+            "R"
+            (mul (group (mul p (call "F" (shl (uint 191) 23)))) (call "F" (shl (call "I" (add 63 k)) 23)))
+            semi))
+        (if (lt k (neg 126))
+          (block
+            (declaration (declare (type "V") (binding () s () nil (call "F" (shl (uint 63) 23)))))
+            (declaration (declare (type int) (binding () r () nil (add k 64))))
+            (return
+              "R"
+              (select
+                (lt r (neg 126))
+                (mul (group (mul (group (mul p s)) s)) (call "F" (shl (call "I" (add 191 r)) 23)))
+                (mul (group (mul p s)) (call "F" (shl (call "I" (add 127 r)) 23))))
+              semi)))
+        (return "R" (mul p (call "F" (shl (call "I" (add 127 k)) 23))) semi)))))
+
+  ;; Evaluate the bounded exponential and activation polynomials in their original order.
+  (def- activations () -> (list ir/Form)
+    (ir/forms (function (type "SI" "V") () exf ((parameter (type "V") (binding () x () nil nil)))
+      (block
+        (expression (call "NN" x))
+        (if (eq x (float f0.)) (return "R" (float f1.) semi))
+        (if (le x (neg (float f103.972076))) (return "R" (float f0.) semi))
+        (if (ge x (float f88.722839)) (return "R" (call "F" "E3") semi))
+        (declaration
+          (declare
+            (type "V")
+            (binding () k () nil (call rne (mul x (call "F" (hex-u32 "h3FB8AA3B")))))
+            (binding
+              ()
+              r
+              ()
+              nil
+              (sub
+                (group (sub x (mul k (call "F" (hex-u32 "h3F317200")))))
+                (mul k (call "F" (hex-u32 "h35BFBE8E")))))
+            (binding () p () nil (call "F" (hex-u32 "h3AB60B61")))))
+        (expression (assign p (add (mul p r) (call "F" (hex-u32 "h3C088889")))))
+        (expression (assign p (add (mul p r) (call "F" (hex-u32 "h3D2AAAAB")))))
+        (expression (assign p (add (mul p r) (call "F" (hex-u32 "h3E2AAAAB")))))
+        (expression (assign p (add (mul p r) (float f0.5))))
+        (expression (assign p (add (mul p r) (float f1.))))
+        (expression (assign p (add (mul p r) (float f1.))))
+        (return "R" (call sp2 p (call int k)) semi)))
+      (function (type "SI" "V") () exd ((parameter (type "V") (binding () a () nil nil)) (parameter (type "V") (binding () b () nil nil)))
+      (block
+        (if (eq a b) (return "R" (float f1.) semi))
+        (declaration (declare (type "V") (binding () d () nil (sub a b))))
+        (return
+          "R"
+          (select (group (or (not (call fin d)) (le d (neg (float f103.972076))))) (float f0.) (call exf d))
+          semi)))
+      (function (type "SI" "V") () sigf ((parameter (type "V") (binding () x () nil nil)))
+      (block
+        (expression (call "NN" x))
+        (if (ge x (float f0.))
+          (block
+            (declaration (declare (type "V") (binding () e () nil (call exf (neg x)))))
+            (return "R" (call "D" (float f1.) (add (float f1.) e)) semi)))
+        (declaration (declare (type "V") (binding () e () nil (call exf x))))
+        (return "R" (call "D" e (add (float f1.) e)) semi)))
+      (function (type "SI" "V") () silf ((parameter (type "V") (binding () x () nil nil)))
+      (block
+        (return "R" (mul x (call sigf x)) semi)))
+      (function (type "SI" "V") () tnf ((parameter (type "V") (binding () x () nil nil)))
+      (block
+        (declaration (declare (type "I") (binding () u () nil (call "U" x))))
+        (expression (call "NN" x))
+        (declaration (declare (type "V") (binding () a () nil (call "F" (bit-and u "A3")))))
+        (if (ge a (float f9.0109138))
+          (return "R" (select (group (bit-and u "SN")) (neg (float f1.)) (float f1.)) semi))
+        (if (eq a (float f0.)) (return "R" x semi))
+        (declaration
+          (declare
+            (type "V")
+            (binding () e () nil (call exf (mul (neg (float f2.)) a)))
+            (binding () r () nil (call "D" (sub (float f1.) e) (add (float f1.) e)))))
+        (return "R" (select (group (bit-and u "SN")) (neg r) r) semi)))
+      (function (type "SI" "V") () erff ((parameter (type "V") (binding () x () nil nil)))
+      (block
+        (declaration (declare (type "I") (binding () u () nil (call "U" x))))
+        (expression (call "NN" x))
+        (declaration (declare (type "V") (binding () a () nil (call "F" (bit-and u "A3")))))
+        (if (ge a (float f4.))
+          (return "R" (select (group (bit-and u "SN")) (neg (float f1.)) (float f1.)) semi))
+        (declaration
+          (declare
+            (type "V")
+            (binding () t () nil (call "D" (float f1.) (add (float f1.) (mul (float f0.3275911) a))))
+            (binding () p () nil (float f1.061405429))))
+        (expression (assign p (sub (mul p t) (float f1.453152027))))
+        (expression (assign p (add (mul p t) (float f1.421413741))))
+        (expression (assign p (sub (mul p t) (float f0.284496736))))
+        (expression (assign p (add (mul p t) (float f0.254829592))))
+        (declaration
+          (declare
+            (type "V")
+            (binding () y () nil (sub (float f1.) (mul (group (mul p t)) (call exf (neg (group (mul a a)))))))))
+        (return "R" (select (group (bit-and u "SN")) (neg y) y) semi)))))
+
+  ;; Return this section in shader dependency order.
+  (def entries () -> (list ir/Form)
+    (append (packed-loads) (exact-div-sqrt) (half-and-scale) (activations))))

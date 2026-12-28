@@ -18,7 +18,7 @@
     e4-fill-math e4-verify-math e4-probe-op-a e4-probe-op-b
     e5-encode-argmax e5-post-step e5-prep-op-meta
     e6-prep-logits e6-span-slice e6-plan-slice e6-fill-probe-common
-    e7-verify-c1-kv e7-prep-c2 e7-verify-c2-kv e7-fill-mm-xf e11-ftz-p5 e11-ftz-vectors e11-ftz-kv-row
+    e7-verify-c1-kv e7-prep-c2 e7-verify-c2-kv e7-fill-mm-xf e11-ftz-p5 e11-ftz-kv-row
     set-create-cb-maxbuf
     ;; Constants
     k-ok k-err-arg k-err-format k-err-memory k-err-unsup k-err-backend
@@ -114,9 +114,6 @@
   (extern-c c-e7-verify-c2-kv "ampk_mtl_e7_verify_class2_kv" ((sb c-ptr) (sl i64)) -> i64)
   (extern-c c-e7-fill-mm-xf "ampk_mtl_e7_fill_matmul_xf" ((xf c-ptr) (xl i64) (r i64)) -> i64)
   (extern-c c-e11-ftz-p5 "ampk_mtl_e11_ftz_p5" ((o c-ptr) (ol i64)) -> i64)
-  (extern-c c-e11-ftz-vectors "ampk_mtl_e11_ftz_vectors"
-            ((x c-ptr) (xl i64) (y c-ptr) (yl i64) (w c-ptr) (wl i64) (b c-ptr) (bl i64)
-             (wq c-ptr) (ql i64) (ct c-ptr) (cl i64) (st c-ptr) (sl i64)) -> i64)
   (extern-c c-e11-ftz-kv-row "ampk_mtl_e11_ftz_kv_row"
             ((pos i64) (q8 i64) (kv c-ptr) (kl i64) (vv c-ptr) (vl i64)) -> i64)
 
@@ -344,10 +341,8 @@
   (def e7-verify-c2-kv ((sb int) (sl i64)) -> i64 (!ffi) (c-e7-verify-c2-kv sb sl))
   ;; Wave E7 Apple host leaf: fill exact dyadic binary32 matmul probe vector xf.
   (def e7-fill-mm-xf ((xf int) (xl i64) (r i64)) -> i64 (!ffi) (c-e7-fill-mm-xf xf xl r))
-  ;; Wave E11 FTZ probe leaves: exact five-tuple, trace-normal vectors, and KV row binary32 bits.
+  ;; Wave E11 FTZ probe leaves: exact five-tuple and KV row binary32 bits.
   (def e11-ftz-p5 ((o int) (ol i64)) -> i64 (!ffi) (c-e11-ftz-p5 o ol))
-  (def e11-ftz-vectors ((x int) (xl i64) (y int) (w int) (b int) (wq int) (ql i64) (ct int) (st int)) -> i64 (!ffi)
-    (c-e11-ftz-vectors x xl y 128 w 128 b 128 wq ql ct 64 st 64))
   (def e11-ftz-kv-row ((pos i64) (q8 i64) (kv int) (vv int)) -> i64 (!ffi)
     (c-e11-ftz-kv-row pos q8 kv 128 vv 128))
   ;; Return built-in Metal qualification table pointer and write entry count to out-cnt.

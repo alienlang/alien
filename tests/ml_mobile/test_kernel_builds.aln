@@ -44,6 +44,7 @@
         (cons "wt-wasm" (list "tests/ml_mobile/harness/wt_abi_wasm.aln"))
         (cons "tok-fixtures" (list "tests/ml_mobile/test_tokenizer.aln"))
         (cons "open-native" (list "ext/ml_mobile/open/ampk_open_layout_s.als"))
+        (cons "metal-vectors" (list "tests/ml_mobile/msl/rt_msl_vectors.als"))
         (cons "metal-native" (list "ext/ml_mobile/ampk_metal_meta_s.als"))))
 
 ;; The one file of a single-file group; a group with any other count is an error.
@@ -61,7 +62,7 @@
          (flags (check-mk-flags (required-flags)))
          (inventory (check-unit-lists))
          (tier-in (tier-call-inputs (input-of "tier-facts") (tc/host-alien-target) dir))
-         (shipped (run-shipped-audit dir (input-of "open-native") (input-of "metal-native") (input-of "out-aln")
+         (shipped (run-shipped-audit dir (input-of "open-native") (input-of "metal-native") (input-of "metal-vectors") (input-of "out-aln")
                                     (input-of "short-write") (input-of "fenv-aln") (input-of "dispatch-aln")
                                     (input-of "fenv") tier-in))
          (a64 (run-a64-audit opts dir))
