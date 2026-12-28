@@ -426,6 +426,9 @@ func pthread_create(_ thread: UnsafeMutablePointer<pthread_t?>, _ attributes: Un
         (t (swift-files wd swiftc m))))
 
 ;; Type-check the files of swift-apple with the iOS Simulator SDK, as their two apps build them. Needs xcrun.
+;; The Touch headers read as development headers in text and as release headers in the module AlienTouchUIKit when neither
+;; DEBUG nor ALIEN_TOUCH_RELEASE is set, and Xcode 16 rejects the mix. AlienPic sets ALIEN_TOUCH_RELEASE in both of its
+;; configurations. The second step is an app with a development host: the bridge must fit those headers too.
 (def- run-apple () -> i64 (!io !fs-ro !exec)
   (let* ((files (files-of "swift-apple"))
          (tc (list "/usr/bin/xcrun" "--sdk" "iphonesimulator" "swiftc" "-typecheck" "-swift-version" "5" "-target" "arm64-apple-ios17.0-simulator"))
@@ -433,8 +436,11 @@ func pthread_create(_ thread: UnsafeMutablePointer<pthread_t?>, _ attributes: Un
                       "-Xcc" "-Iext/touch/core" "-Xcc" "-Iext/touch/ios")))
     (cond ((fx> (check-apple) 0) 1)
           ((not (sh/exec-p "/usr/bin/xcrun")) (need nil "--apple needs xcrun"))
-          (t (fx+ (step "AlienPic: SwiftUI bridge and native views" (append tc (append touch (list (nth 0 files) (nth 1 files)))))
-                  (step "AlienGamesMetalApp" (append tc (list (nth 2 files)))))))))
+          (t (+ (step "AlienPic: SwiftUI bridge and native views"
+                  (append tc (append touch (list "-Xcc" "-DALIEN_TOUCH_RELEASE=1" (nth 0 files) (nth 1 files)))))
+                (step "SwiftUI bridge and native views with a development host"
+                  (append tc (append touch (list "-Xcc" "-DDEBUG=1" (nth 0 files) (nth 1 files)))))
+                (step "AlienGamesMetalApp" (append tc (list (nth 2 files)))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Tools
