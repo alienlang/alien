@@ -1,0 +1,59 @@
+;;; tests/media/runner/support_mods/pools_verdict.aln -- Unit result judges and the exact MEDIA_UNIT_RESULT record check.
+
+(module runner.support_mods.pools_verdict
+  (export print-unit-result unit-verdict drop-terminal)
+  (import runner.support_mods.environment :only (decimal-value))
+  (import runner.support_mods.records :only (last-byte count-skips))
+
+
+  ;; Prints a pool unit's exact terminal record and returns its exit code: 0 only when the unit reported
+  ;; no failure. The parent strips this record, so a unit's own output reaches the log unchanged.
+  (def print-unit-result ((name str) (r (list i64))) -> i64 !io
+    (progn (write-stdout "\n")
+           (print (cat "MEDIA_UNIT_RESULT " name " " (str (nth 0 r)) " " (str (nth 1 r))))
+           (if (fx= (nth 0 r) 0) 0 1)))
+
+  ;; out without its terminal record or the separator newline print-unit-result wrote before it. That
+  ;; separator keeps the record on its own line when a child left no trailing newline; removing exactly
+  ;; one newline here restores the child's bytes either way when it did end with one.
+  (def drop-terminal ((out str)) -> str
+    (let* ((n0 (len out))
+           (n1 (if (and (fx> n0 0) (fx= (byte out (fx- n0 1)) 10)) (fx- n0 1) n0))
+           (nl (last-byte out 10 (fx- n1 1)))
+           (body (if (fx< nl 0) "" (sub out 0 (fx+ nl 1)))))
+      (cond
+        ((equal body "\n") "")
+        ((and (fx>= (len body) 2) (fx= (byte body (fx- (len body) 1)) 10) (fx= (byte body (fx- (len body) 2)) 10))
+         (sub body 0 (fx- (len body) 1)))
+        (t body))))
+
+  ;; The value of a canonical decimal: digits with no sign and no leading zero unless the value is 0,
+  ;; else -1. The unit record is machine-written, so any other spelling is corruption, not a variant.
+  (def- canonical-decimal ((s str)) -> i64
+    (if (or (fx= (len s) 0) (and (fx> (len s) 1) (fx= (byte s 0) 48))) -1 (decimal-value s 0 0)))
+
+  ;; The raw last line of out when out ends with exactly that line and a newline, else "". Unlike
+  ;; terminal-record this strips no quotes, because the pool record never carries any.
+  (def- raw-terminal ((out str)) -> str
+    (if (or (fx= (len out) 0) (not (fx= (byte out (fx- (len out) 1)) 10)))
+      ""
+      (let ((nl (last-byte out 10 (fx- (len out) 2)))) (sub out (fx+ nl 1) (fx- (len out) 1)))))
+
+  ;; (failures skips) of a unit child whose exit code and record agree exactly: the last stdout line is
+  ;; byte-for-byte "MEDIA_UNIT_RESULT <name> <fails> <skips>" with single spaces and canonical decimals,
+  ;; exit is 0 exactly when fails is 0 (and 1 otherwise, so a crash or timeout never passes as a clean
+  ;; failure report), and the reported skips never exceed the [SKIP] lines actually printed. The parent
+  ;; counts the printed skips, so a unit can neither invent nor hide one. Anything else is (-1 printed).
+  (def unit-verdict ((r any) (name str)) -> (list i64)
+    (let* ((line (raw-terminal (at r 2)))
+           (pre (cat "MEDIA_UNIT_RESULT " name " "))
+           (printed (+ (count-skips (at r 2) 0 0) (count-skips (at r 3) 0 0)))
+           (rest (if (string-eq-at line 0 pre) (sub line (len pre) (len line)) ""))
+           (sp (bytes-find-byte rest 0 32))
+           (fails (if (fx> sp 0) (canonical-decimal (sub rest 0 sp)) -1))
+           (skips (if (fx> sp 0) (canonical-decimal (sub rest (fx+ sp 1) (len rest))) -1)))
+      (if (and (fx>= fails 0) (fx>= skips 0) (fx<= skips printed)
+               (fx= (at r 1) (if (fx= fails 0) 0 1))
+               (equal line (cat pre (str fails) " " (str skips))))
+        (list fails printed)
+        (list -1 printed)))))

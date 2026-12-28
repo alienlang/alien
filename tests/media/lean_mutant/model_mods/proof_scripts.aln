@@ -1,0 +1,56 @@
+;;; tests/media/lean_mutant/model_mods/proof_scripts.aln -- Lexical and bracket checks for plain Lean tactic scripts.
+
+(module lean_mutant.model_mods.proof_scripts
+  (export mentions script-error scripts-error)
+  (import str :as s)
+  (import lean_mutant.model_mods.records :only (Case Case-id Case-witness))
+
+  ;; True iff c is an ASCII letter, digit, underscore or prime.
+  (def- word-byte? ((c i64)) -> bool
+    (or (fx= c 95) (fx= c 39) (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))))
+
+  ;; Words of txt that are keys of `known`.
+  (def (mentions a) ((txt str) (i i64) (start i64) (known (map str a)) (acc (list str))) -> (list str)
+    (let* ((n (len txt)) (word (and (fx< i n) (word-byte? (byte txt i)))))
+      (cond (word (mentions txt (fx+ i 1) (if (fx< start 0) i start) known acc))
+            (t (let* ((w (if (fx< start 0) "" (sub txt start i))) (acc2 (if (has known w) (cons w acc) acc)))
+                 (if (fx>= i n) acc2 (mentions txt (fx+ i 1) -1 known acc2)))))))
+
+  ;; Words a proof script may not use: commands, options, metaprograms and proofs the kernel does not check.
+  (def- banned-words () -> (map str bool)
+    (list->set (s/split-ws (cat
+      "macro macro_rules syntax notation infix infixl infixr prefix postfix elab elab_rules declare_syntax_cat axiom opaque theorem "
+      "lemma example def abbrev instance inductive coinductive structure class mutual namespace section end open export import variable "
+      "universe attribute set_option initialize builtin_initialize local scoped private protected public meta unsafe partial noncomputable "
+      "deriving run_cmd run_tac run_elab run_meta by_elab eval native native_decide skipKernelTC sorry sorryAx admit ofReduceBool "
+      "ofReduceNat trustCompiler")) (make-map)))
+  (def- list->set ((xs (list str)) (acc (map str bool))) -> (map str bool)
+    (if (null xs) acc (list->set (cdr xs) (put acc (car xs) t))))
+
+  ;; Structural fault in proof script w, or "". A script is printable ASCII with indented continuation lines, nested brackets
+  ;; and no literal, quotation, comment, attribute or # command. `open` holds the closing brackets still due.
+  (def- shape-fault ((w str) (i i64) (open (list i64))) -> str
+    (if (fx>= i (len w)) (if (null open) "" "unbalanced brackets")
+      (let ((c (byte w i)) (d (if (fx< (fx+ i 1) (len w)) (byte w (fx+ i 1)) 0)))
+        (cond ((fx= c 10) (if (fx= d 32) (shape-fault w (fx+ i 1) open) "unindented line"))
+              ((or (fx< c 32) (fx> c 126)) "byte outside printable ASCII")
+              ((or (fx= c 34) (fx= c 35) (fx= c 39) (fx= c 96)) "literal, quotation or # command")
+              ((or (and (fx= c 45) (fx= d 45)) (and (fx= c 47) (fx= d 45)) (and (fx= c 64) (fx= d 91))) "comment or attribute")
+              ((fx= c 40) (shape-fault w (fx+ i 1) (cons 41 open)))
+              ((or (fx= c 91) (fx= c 123)) (shape-fault w (fx+ i 1) (cons (fx+ c 2) open)))
+              ((or (fx= c 41) (fx= c 93) (fx= c 125))
+               (if (and (pairp open) (fx= (car open) c)) (shape-fault w (fx+ i 1) (cdr open)) "unbalanced brackets"))
+              (t (shape-fault w (fx+ i 1) open))))))
+
+  ;; Reason proof script w is not a plain tactic block, or "".
+  (def script-error ((w str)) -> str
+    (let ((fault (shape-fault w 0 nil)) (bad (mentions w 0 -1 (banned-words) nil)))
+      (cond ((equal (s/trim w) "") "empty script") ((not (equal fault "")) fault) ((pairp bad) (cat "forbidden word " (car bad))) (t ""))))
+
+  ;; First case whose proof script is refused, or "".
+  (def scripts-error ((cs (list Case))) -> str
+    (if (null cs) ""
+      (let ((why (script-error (Case-witness (car cs)))))
+        (if (equal why "") (scripts-error (cdr cs)) (cat "[INVALID] " (Case-id (car cs)) ": proof script refused: " why)))))
+
+)

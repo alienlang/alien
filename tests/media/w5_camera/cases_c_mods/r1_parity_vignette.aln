@@ -1,0 +1,78 @@
+;;; tests/media/w5_camera/cases_c_mods/r1_parity_vignette.aln -- Vignette division oracle, standalone and fused LUT vignette checks.
+
+(module w5_camera.cases_c_mods.r1_parity_vignette
+  (export check-vig-case check-fused-lut-vig)
+  (import result :as res)
+  (import media_lut :as mlut)
+  (import media_filter :as mfilt)
+  (import w5_camera.common :as h)
+
+  ;; Scalar division-based reference vignette oracle on packed rgb8 (ch=3) or straight rgba8 (ch=4) band [y0, y0+rows).
+  (def- vig-ref-pixel-ok ((src u8-vec) (got u8-vec) (off i64) (stride i64) (w i64) (full-h i64) (y0 i64)
+                          (r i64) (rows i64) (x i64) (ch i64) (str-q8 i64) (inn i64) (out i64)) -> bool
+    (cond
+      ((fx>= r rows) t)
+      ((fx>= x w) (vig-ref-pixel-ok src got off stride w full-h y0 (fx+ r 1) rows 0 ch str-q8 inn out))
+      (t
+       (let* ((mr2-raw (fx+ (fx* (fx- w 1) (fx- w 1)) (fx* (fx- full-h 1) (fx- full-h 1))))
+              (mr2 (if (fx< mr2-raw 1) 1 mr2-raw))
+              (dx2 (fx- (fx+ (fxshl x 1) 1) w))
+              (dy2 (fx- (fx+ (fxshl (fx+ y0 r) 1) 1) full-h))
+              (r2-raw (fx/ (fx+ (fxshl (fx+ (fx* dx2 dx2) (fx* dy2 dy2)) 8) (fxshr mr2 1)) mr2))
+              (r2 (if (fx> r2-raw 256) 256 r2-raw))
+              (span (fx- out inn))
+              (tv (cond ((fx<= r2 inn) 0) ((fx>= r2 out) 256) (t (fx/ (fx+ (fx* (fx- r2 inn) 256) (fxshr span 1)) span))))
+              (sv (fxshr (fx+ (fx* tv tv) 128) 8))
+              (gv (fx- 256 (fxshr (fx+ (fx* str-q8 sv) 128) 8)))
+              (pi (fx+ (fx+ off (fx* r stride)) (fx* x ch)))
+              (er (fxshr (fx+ (fx* (u8-vec-ref src pi) gv) 128) 8))
+              (eg (fxshr (fx+ (fx* (u8-vec-ref src (fx+ pi 1)) gv) 128) 8))
+              (eb (fxshr (fx+ (fx* (u8-vec-ref src (fx+ pi 2)) gv) 128) 8))
+              (ok (and (fx= (u8-vec-ref got pi) er)
+                       (fx= (u8-vec-ref got (fx+ pi 1)) eg)
+                       (fx= (u8-vec-ref got (fx+ pi 2)) eb)
+                       (or (not (fx= ch 4))
+                           (fx= (u8-vec-ref got (fx+ pi 3)) (u8-vec-ref src (fx+ pi 3)))))))
+         (if ok
+           (vig-ref-pixel-ok src got off stride w full-h y0 r rows (fx+ x 1) ch str-q8 inn out)
+           nil)))))
+
+  ;; Checks mirror-symmetric vignette against the exact division reference on a strided sub-band.
+  (def check-vig-case ((w i64) (full-h i64) (y0 i64) (rows i64) (ch i64) (pad i64)
+                       (str-q8 i64) (inn i64) (out i64) (seed i64)) -> bool
+    (match (mfilt/filter-build-plan (list (mfilt/FilterVignette str-q8 inn out)))
+      ((res/Err _) nil)
+      ((res/Ok vp)
+       (let* ((stride (fx+ (fx* w ch) pad))
+              (off 7)
+              (tot (fx+ off (fx* rows stride)))
+              (src (h/synth-u8 tot seed))
+              ((work !u8-vec) (u8-vec-copy (u8-vec-make tot 0) 0 src 0 tot))
+              ((got !u8-vec) (mfilt/filter-apply-band! vp work off stride w full-h y0 rows ch)))
+         (vig-ref-pixel-ok src got off stride w full-h y0 0 rows 0 ch str-q8 inn out)))))
+
+  ;; Checks fused lut-apply-plan-vig! against sequential lut-apply-plan! + filter-apply-band! on arbitrary straight rgba8.
+  (def check-fused-lut-vig ((lplan mlut/LutPlan) (w i64) (full-h i64) (y0 i64) (rows i64) (pad i64)
+                            (str-q8 i64) (inn i64) (out i64) (seed i64)) -> bool
+    (match (mfilt/filter-build-plan (list (mfilt/FilterVignette str-q8 inn out)))
+      ((res/Err _) nil)
+      ((res/Ok vp)
+       (bind ((vopt (res/Option i32-vec)) (_vp2 mfilt/FilterPlan)) (mfilt/filter-pop-leading-vignette vp)
+         (if (res/none-p vopt)
+           nil
+           (let* ((stride (fx+ (fxshl w 2) pad))
+                  (off 4)
+                  (tot (fx+ off (fx* rows stride)))
+                  (src (h/synth-u8 tot seed))
+                  ((b-seq !u8-vec) (mfilt/filter-apply-band! vp
+                                     (mlut/lut-apply-plan! lplan (u8-vec-copy (u8-vec-make tot 0) 0 src 0 tot)
+                                                           off stride w rows 4)
+                                     off stride w full-h y0 rows 4))
+                  ((b-fus !u8-vec) (mlut/lut-apply-plan-vig! lplan (res/some-val vopt)
+                                     (u8-vec-copy (u8-vec-make tot 0) 0 src 0 tot)
+                                     off stride w full-h y0 rows))
+                  ((b-sta !u8-vec) (mlut/lut-apply-plan-vig-started! lplan (res/some-val vopt)
+                                     (u8-vec-copy (u8-vec-make tot 0) 0 src 0 tot)
+                                     off stride w full-h y0 rows)))
+             (and (u8-vec-eq-range b-seq 0 b-fus 0 tot) (u8-vec-eq-range b-seq 0 b-sta 0 tot))))))))
+)

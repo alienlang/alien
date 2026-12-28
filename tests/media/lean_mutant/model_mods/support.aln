@@ -1,0 +1,41 @@
+;;; tests/media/lean_mutant/model_mods/support.aln -- Ordered list helpers, proof paths and command diagnostics.
+
+(module lean_mutant.model_mods.support
+  (export each keep-if join-path lean-dir ext-rel proof-rel out-of control-case all-cases first-text brief
+          dirty?)
+  (import str :as s)
+  (import lean_mutant.model_mods.records :only (JobResult Case Suite Suite-dir Suite-ext-mod Suite-proof-mod
+          Suite-control Suite-cases Control-edit))
+
+  ;; ---- Pure helpers ----
+
+  ;; Apply f to every element, in order.
+  (def (each a b) ((f (fn (a) b)) (xs (list a))) -> (list b) (each-loop f xs nil))
+  (def- (each-loop a b) ((f (fn (a) b)) (xs (list a)) (acc (list b))) -> (list b)
+    (if (null xs) (reverse acc) (each-loop f (cdr xs) (cons (funcall f (car xs)) acc))))
+
+  ;; Elements satisfying f, in order.
+  (def (keep-if a) ((f (fn (a) bool)) (xs (list a)) (acc (list a))) -> (list a)
+    (if (null xs) (reverse acc) (keep-if f (cdr xs) (if (funcall f (car xs)) (cons (car xs) acc) acc))))
+
+  (def join-path ((parts (list str))) -> str (string-join parts "/"))
+  (def lean-dir ((su Suite)) -> str (cat "bench/verify/" (Suite-dir su)))
+  (def ext-rel ((su Suite)) -> str (cat (lean-dir su) "/" (Suite-ext-mod su) ".lean"))
+  (def proof-rel ((su Suite)) -> str (cat (lean-dir su) "/" (Suite-proof-mod su) ".lean"))
+  (def out-of ((r JobResult)) -> str (cat (at r 2) "\n" (at r 3)))
+  (def control-case ((su Suite)) -> Case (Control-edit (Suite-control su)))
+  (def all-cases ((su Suite)) -> (list Case) (append (Suite-cases su) (list (control-case su))))
+
+  ;; First nonempty diagnostic, or "".
+  (def first-text ((xs (list str))) -> str
+    (cond ((null xs) "") ((equal (car xs) "") (first-text (cdr xs))) (t (car xs))))
+
+  ;; Start of child output, enough to diagnose a failure without flooding the report.
+  (def brief ((r JobResult)) -> str
+    (cat "exit " (str (at r 1)) ": " (s/trunc (s/trim (out-of r)) 600 "...")))
+
+  ;; True iff Lean output carries a warning or any sorry marker.
+  (def dirty? ((out str)) -> bool
+    (or (s/contains out ": warning:") (s/contains out "sorry")))
+
+)

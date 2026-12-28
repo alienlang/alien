@@ -1,0 +1,69 @@
+;;; tests/media/w5_camera/cases_c_mods/r1_parity_resize_lut.aln -- 3:2 area resize, 1D LUT identity and G5 LUT constructor checks.
+
+(module w5_camera.cases_c_mods.r1_parity_resize_lut
+  (export check-area32-case check-lut1d-id check-g5-constructor)
+  (import result :as res)
+  (import media_frame :as mf)
+  (import media_lut :as mlut)
+  (import media_resize :as mres)
+  (import w5_camera.common :as h)
+  (import w5_camera.cases_b :as b)
+
+  ;; Sets every 4th byte (alpha) of an rgba8 buffer to 255 in place.
+  (def- force-opaque-rgba! ((buf !u8-vec) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n)
+      buf
+      (force-opaque-rgba! (u8-vec-set buf (fx+ i 3) 255) (fx+ i 4) n)))
+
+  ;; Checks 3:2 Area R4 SIMD / 16-bit SWAR / opaque-alpha parity against the exact separable oracle across bands.
+  (def check-area32-case ((sw i64) (sh i64) (dw i64) (dh i64) (bands i64) (seed i64)
+                          (fl mf/FrameLimits) (pl mf/PipelineLimits)) -> bool
+    (let* ((nbytes (fx* (fx* sw sh) 4))
+           (src (h/synth-u8 nbytes seed))
+           (opq (force-opaque-rgba! (u8-vec-copy (u8-vec-make nbytes 0) 0 src 0 nbytes) 0 nbytes))
+           (rp (mres/resize-build-plan sw sh dw dh 4 (mres/ResizeArea)))
+           (dbytes (fx* (fx* dw dh) 4))
+           (dstr (fxshl dw 2))
+           (sstr (fxshl sw 2))
+           ((o-all !u8-vec) (mres/resize-band-into! rp opq 0 sstr 0 sh 0 dh (u8-vec-make dbytes 0) 0 dstr))
+           ((o-opq !u8-vec) (mres/resize-band-opaque-into! rp opq 0 sstr 0 sh 0 dh (u8-vec-make dbytes 0) 0 dstr)))
+      (and (u8-vec-eq-range o-all 0 o-opq 0 dbytes)
+           (match (mf/frame-make-packed sw sh 'rgba8 src fl)
+             ((res/Err _) nil)
+             ((res/Ok fr)
+              (match (mres/resize-frame-bands fr dw dh (mres/ResizeArea) bands fl pl)
+                ((res/Err _) nil)
+                ((res/Ok o) (b/check-resize-oracle src sw sh (mf/frame-buffer o 0) dw dh 4 t 0 0 0))))))))
+
+  ;; Checks 1D-separable LUT (lut-row4-1d!) identity parity on arbitrary straight rgba8 across odd/even widths.
+  (def check-lut1d-id ((lplan mlut/LutPlan) (w i64) (h i64) (seed i64)) -> bool
+    (let* ((n (fx* (fx* w h) 4))
+           (src (h/synth-u8 n seed))
+           ((got !u8-vec) (mlut/lut-apply-plan! lplan (u8-vec-copy (u8-vec-make n 0) 0 src 0 n) 0 (fxshl w 2) w h 4)))
+      (u8-vec-eq-range src 0 got 0 n)))
+
+  ;; A 256x256 grid addresses every (R,G) and every (G,B) index used by the built-in G5 LUT.
+  (def- g5-table-grid! ((buf !u8-vec) (i i64)) -> !u8-vec
+    (if (fx= i 65536)
+      buf
+      (let* ((r (fxand i 255))
+             (g (fxshr i 8))
+             (p (fxor 4278190080 (fxor (fxshl r 16) (fxor (fxshl g 8) r)))))
+        (g5-table-grid! (u8-vec-set-u32 buf (fxshl i 2) p) (fx+ i 1)))))
+
+  ;; Compares the known-shape constructor with generic LUT classification across all table entries.
+  (def check-g5-constructor () -> bool
+    (let ((preset (mlut/lut-g5-reference-33)))
+      (match (mlut/lut-from-entries 33 (mlut/lut-entries preset))
+        ((res/Err _) nil)
+        ((res/Ok generic)
+         (let* ((p (mlut/lut-plan preset))
+                (g (mlut/lut-plan generic))
+                ((a !u8-vec) (g5-table-grid! (u8-vec-make 262144 0) 0))
+                ((b !u8-vec) (u8-vec-copy (u8-vec-make 262144 0) 0 a 0 262144))
+                ((out-a !u8-vec) (mlut/lut-apply-plan! p a 0 1024 256 256 4))
+                ((out-b !u8-vec) (mlut/lut-apply-plan! g b 0 1024 256 256 4)))
+           (and (mlut/lut-plan-can-fuse-vig? p)
+                (mlut/lut-plan-can-fuse-vig? g)
+                (u8-vec-eq-range out-a 0 out-b 0 262144)))))))
+)

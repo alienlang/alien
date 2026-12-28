@@ -2379,7 +2379,23 @@
       "tests/game/game_core_mods/hardening_draw.aln"
       "tests/game/game_core_mods/hardening_grid.aln"
       "tests/game/game_core_mods/hardening_run.aln"
-      "tests/game/game_core_mods/hardening_soa.aln"))
+      "tests/game/game_core_mods/hardening_soa.aln"
+      "tests/media/lean_mutant/model_mods/inventory.aln"
+      "tests/media/lean_mutant/model_mods/proof_scripts.aln"
+      "tests/media/lean_mutant/model_mods/records.aln"
+      "tests/media/lean_mutant/model_mods/suite_validation.aln"
+      "tests/media/lean_mutant/model_mods/support.aln"
+      "tests/media/runner/support_mods/pools_collect.aln"
+      "tests/media/runner/support_mods/pools_guard.aln"
+      "tests/media/runner/support_mods/pools_stages.aln"
+      "tests/media/runner/support_mods/pools_verdict.aln"
+      "tests/media/w5_camera/cases_c_mods/r1_parity_audit.aln"
+      "tests/media/w5_camera/cases_c_mods/r1_parity_opt.aln"
+      "tests/media/w5_camera/cases_c_mods/r1_parity_resize_lut.aln"
+      "tests/media/w5_camera/cases_c_mods/r1_parity_vignette.aln"
+      "tests/media/wasm_web_sdk_mods/reach_helpers.aln"
+      "tests/media/wasm_web_sdk_mods/reach_lists.aln"
+      "tests/media/wasm_web_sdk_mods/reach_run.aln"))
 
   (def- xrt-fmt-check-test-files-native-aux () -> (list str)
     (list

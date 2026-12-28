@@ -1,0 +1,28 @@
+;;; tests/media/lean_mutant/model_mods/inventory.aln -- Reviewed coverage keys and mutant inventory comparisons.
+
+(module lean_mutant.model_mods.inventory
+  (export slot-keys slot-files first-dup missing-from case-key case-ids)
+  (import lean_mutant.model_mods.records :only (Case Case-file Case-def-name Case-id Slot Slot-file Slot-defs
+          Suite Suite-slots))
+  (import lean_mutant.model_mods.support :only (each))
+
+  ;; First string that occurs twice, or "".
+  (def first-dup ((xs (list str)) (seen (map str bool))) -> str
+    (cond ((null xs) "") ((has seen (car xs)) (car xs)) (t (first-dup (cdr xs) (put seen (car xs) t)))))
+
+  ;; Members of xs missing from ys.
+  (def missing-from ((xs (list str)) (ys (list str)) (acc (list str))) -> (list str)
+    (cond ((null xs) (reverse acc))
+          ((member (car xs) ys) (missing-from (cdr xs) ys acc))
+          (t (missing-from (cdr xs) ys (cons (car xs) acc)))))
+
+  ;; `file:definition` keys of the reviewed inventory.
+  (def slot-keys ((slots (list Slot))) -> (list str)
+    (if (null slots) nil
+      (append (each (lambda ((d str)) (cat (Slot-file (car slots)) ":" d)) (Slot-defs (car slots))) (slot-keys (cdr slots)))))
+
+  (def case-key ((c Case)) -> str (cat (Case-file c) ":" (Case-def-name c)))
+  (def case-ids ((cs (list Case))) -> (list str) (each (lambda ((c Case)) (Case-id c)) cs))
+  (def slot-files ((su Suite)) -> (list str) (each (lambda ((sl Slot)) (Slot-file sl)) (Suite-slots su)))
+
+)

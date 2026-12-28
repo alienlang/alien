@@ -1,0 +1,42 @@
+;;; tests/media/wasm_web_sdk_mods/reach_lists.aln -- Forbidden reachability lists and the general-paths control source.
+
+(module wasm_web_sdk_mods.reach_lists
+  (export direct-jpeg-fns r5-jpeg-decode-fns pinned-spec-fns general-src)
+
+
+  ;; The R5 direct JPEG encoders, their row loops, their table builder and the Annex K Huffman tables. The direct encoders
+  ;; always bail on Wasm and the tables serve only the fast mode, so the full bundle uses jpeg-encode-portable instead;
+  ;; linking them again would add 17 KB.
+  (def direct-jpeg-fns () -> (list str)
+    (list "jpeg_enc/encode-opt-direct" "jpeg_enc_r5/encode-opt-rows-r5!" "jpeg_enc_r5/encode-fast-direct"
+          "jpeg_enc_r5/encode-fast-rows-r5!" "jpeg_fdct/build-r5-enc-tab-u8" "jpeg_enc/resolve-std-huff"))
+
+  ;; The next two lists hold 18 names: known costs, not all code that the SDK modules never need. Two other checks cover their gaps. The
+  ;; size caps of media_full_wasm32 and media_decode_wasm32 in bench/perf_guard/budgets.json count code that no list names. The control
+  ;; module general-src must reach each name, so a renamed or deleted function fails the audit instead of passing it.
+  ;;
+  ;; Drivers of the R5 JPEG decode kernels, which also always bail on Wasm: both SDK modules use the portable JPEG entry points.
+  ;; Linking them again would add 24 KB to the decode module and 12 KB to the full one.
+  (def r5-jpeg-decode-fns () -> (list str)
+    (list "jpeg/direct-scan-r5" "jpeg/prog-r5-try-dc" "jpeg_color_r5/jdec-420-r5-rows" "jpeg_color_r5/decode-r5-direct-core"
+          "jpeg_color_r5/decode-420-r5-direct-work" "jpeg_color_r5/prog-dc-r5-scan" "jpeg_color_r5/prog-render-420-r5"
+          "jpeg_color_r5/prog-render-420-r5-i32" "jpeg_color_r5/prog-ac-r5-dri-loop!" "jpeg_thumb/try-base-r5-scaled"))
+
+  ;; Paths that no call of the full module can take: its camera is NV21 in libyuv mode with the G5 table, and its PNG encoder gets one flat
+  ;; 8-bit buffer at level 6. Linking them again would add 11 KB.
+  (def pinned-spec-fns () -> (list str)
+    (list "media_frame/make-tri-yuv-validated" "media_yuv/convert-rows-go!" "media_yuv/convert-r4!" "media_lut/lut-apply-plan-raw!"
+          "media_lut/lut-row4!" "png_enc/finish-png-l0!" "png_enc/l0-push-span!" "png_enc/valid-chunks?"))
+
+  ;; A module that reaches every function of both lists through the general entry points.
+  (def general-src () -> str
+    (cat "(import result :as res)\n(import image :as img)\n(import jpeg :as j)\n(import jpeg_thumb :as jt)\n(import png_enc :as pe)\n"
+         "(import media_frame :as mf)\n(import media_pipeline :as mp)\n"
+         "(def- jpg ((d str)) -> i64 (fx+ (if (res/ok-p (j/jpeg-decode d)) 1 0) (if (res/ok-p (jt/jpeg-decode-scaled d 2 (img/image-default-limits))) 1 0)))\n"
+         "(def- pngs ((b u8-vec) (n i64)) -> i64 (if (res/ok-p (pe/png-encode-adaptive-raw n n 4 8 'rgba b (vec b) n n)) 1 0))\n"
+         "(def- cam ((b u8-vec) (n i64)) -> i64\n"
+         "  (match (mf/frame-make n n 'i420 (vec b) (vec (mf/plane-make 0 0 n 1 n n 1)) (mf/frame-default-limits)) ((res/Err _) -1)\n"
+         "    ((res/Ok f) (if (res/ok-p (mp/pipeline-run f (mp/pipe-spec-g5-static) (mf/frame-default-limits) (mf/pipeline-default-limits))) 1 0))))\n"
+         "(def leak-call () -> i64 (let ((b (u8-vec-make 4096 7))) (fx+ (jpg (bytes-from-tvec b 0 4096)) (fx+ (pngs b (u8-vec-ref b 0)) (cam b (u8-vec-ref b 1))))))\n"
+         "(export-c \"leak_call\" leak-call () -> i64)\n"))
+)

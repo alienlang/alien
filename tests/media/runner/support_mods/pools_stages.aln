@@ -1,0 +1,49 @@
+;;; tests/media/runner/support_mods/pools_stages.aln -- Bounded staged pools and canonical scheduling.
+
+(module runner.support_mods.pools_stages
+  (export run-pool-children run-unit-pool run-unit-stages run-unit-stages*)
+  (import sh :as sh)
+  (import runner.support_mods.pools_collect :only (spec-names collect-units inventory-ok?))
+
+
+  ;; One bounded pool of children. The pool runs them directly: a death-signal wrapper in front of the
+  ;; timeout each child already carries would not reach the compiles under it, so it earns nothing here.
+  (def run-pool-children ((jobs i64) (specs (list (vec any)))) -> (list any) (!io !fs-ro !exec !actors !try)
+    (sh/run-parallel jobs specs))
+
+  ;; Runs one bounded pool of isolated unit children. names is the canonical inventory and output order;
+  ;; specs may submit those same units longest-first, and anything other than an exact permutation fails
+  ;; before a child starts, so scheduling can never drop, repeat or invent a unit.
+  (def run-unit-pool ((jobs i64) (label str) (names (list str)) (specs (list (vec any)))) -> (list i64) (!io !fs-ro !exec !actors !try)
+    (run-unit-stages label names (list (vec jobs specs))))
+
+  ;; Unit names submitted across stages, in stage order.
+  (def- stage-names ((stages (list any)) (acc (list str))) -> (list str)
+    (if (null stages) acc (stage-names (cdr stages) (append acc (spec-names (at (car stages) 1))))))
+
+  ;; Results of running each (jobs specs) stage in turn. A unit with its own inner pool gets a stage to
+  ;; itself, which is how MEDIA_TEST_JOBS bounds total live work rather than only the outer pool.
+  (def- run-stages ((stages (list any)) (acc (list any))) -> (list any) (!io !fs-ro !exec !actors !try)
+    (if (null stages)
+      acc
+      (run-stages (cdr stages)
+                  (append acc (if (null (at (car stages) 1)) nil (run-pool-children (at (car stages) 0) (at (car stages) 1)))))))
+
+  ;; Runs staged unit pools under one canonical inventory: the stages together must submit names exactly
+  ;; once, output returns to canonical order however the stages scheduled it, and a stage width below 1
+  ;; fails before anything starts.
+  (def run-unit-stages ((label str) (names (list str)) (stages (list any))) -> (list i64) (!io !fs-ro !exec !actors !try)
+    (run-unit-stages* label names stages t))
+
+  ;; run-unit-stages with the inventory failure suppressed when emit is nil, for the self-check.
+  (def run-unit-stages* ((label str) (names (list str)) (stages (list any)) (emit bool)) -> (list i64) (!io !fs-ro !exec !actors !try)
+    (let ((submitted (stage-names stages nil)))
+      (cond ((or (not (inventory-ok? 1 names submitted)) (not (stage-widths-ok? stages)))
+             (progn (if emit (print (cat "[FAIL] media " label " pool: the submitted units are not exactly the canonical inventory")) nil)
+                    (list 1 0)))
+            ((null names) (list 0 0))
+            (t (collect-units (run-stages stages nil) names 0 0)))))
+
+  ;; True when every stage width is positive.
+  (def- stage-widths-ok? ((stages (list any))) -> bool
+    (cond ((null stages) t) ((fx>= (at (car stages) 0) 1) (stage-widths-ok? (cdr stages))) (t nil))))
