@@ -1,0 +1,495 @@
+;;; ext/ml/rt_aln/cuda/cuda_core_vision_ctx.aln -- Session context of the cuda_core_vision modules.
+;;;
+;;; The runtime's state type implements the trait CcvDriver. The context is an immutable value that each call threads
+;;; through, and all effects happen in two methods of the trait:
+;;;   (ccv-env u key)      reads: is-cuda loaded is-mock sm-arch sm-count capturing context deterministic poisoned tf32
+;;;                    smem-base smem-most (limits of shared memory per block, by default and with opt-in)
+;;;                    sm90a blas-ready gemm-ex (the classic library has typed products) warmup (dry run of a plan) lt-present lt-ready lt-version st-ok env:<NAME> (an environment variable as
+;;;                    text, or nil)
+;;;   (ccv-op u op args)   acts and returns (result . u'):
+;;;     lookup handle -> CcvSlot or nil           load-module key ptx -> (rc . module)     get-fn module name -> (rc . fn)
+;;;     unload-module module                      fn-attr fn attribute value -> rc (nil when unsupported)
+;;;     launch fn gx gy gz bx by bz shared params -> rc, 0 also counts the launch
+;;;     memset ptr width count value -> rc, or nil when the driver has no async fill (widths 1, 2, 4; the value may be left
+;;;     out and is 0 then)    take-blob number -> its bytes (it is gone afterwards), nil for an unknown one, or fault
+;;;     fn-smem fn -> static shared bytes or nil    wrote handles (their contents changed through a direct API)
+;;;     c-load name text -> (handle . parameters) or fault, c-launch handle grid arguments -> error flag or fault: a kernel in
+;;;     C, which only the host can compile and run; parameters is -1 when unknown
+;;;     upload ptr bytes -> rc (complete on return)   download ptr count -> (rc . bytes)   copy dst src bytes -> rc
+;;;     alloc bytes -> ptr or nil    free ptr    clock-ns -> ns    poison (the session is lost)    graph-failed
+;;;     sync -> rc (waits for the stream; a failure loses the session)    wait (the same, but nothing is lost)
+;;;     slot-new dtype elements zeroed -> (handle . ptr) or fault    slot-free handle (its memory serves again only behind the
+;;;     work that is queued by then)    host-write handle bytes -> ok or nil
+;;;     retain handles -> fault or nil (keeps tensors alive with the graph under capture)
+;;;     read-file path lo hi -> bytes, size when outside [lo, hi], or fault    write-file path bytes -> fault or nil
+;;;     timer-open live -> ready, busy while earlier runs are timed, lost after a device fault, or nil when there is no timer:
+;;;     readies the timer for a private output, or for the real one when live is set    timer-drain end -> t once the stream is
+;;;     idle, late, or nil after a fault; end nil waits without a limit    timer-start -> rc
+;;;     timer-stop end -> milliseconds (binary32) of the work since the start, late or nil as for timer-drain    count name n
+;;;     lt-init -> fault or nil    lt-workspace -> (ptr . bytes) or fault    lt-reserve bytes (readies graph workspaces)
+;;;     lt-scratch bytes, fp8-scratch bytes -> ptr or fault
+;;;     lt-create spec bias aux -> (rc . op)    lt-bind op bias aux -> rc    lt-destroy op
+;;;     lt-algo algorithm -> (splits . scheme) or nil    lt-algo-set algorithm ((attribute . value) ...) -> algorithm or nil
+;;;     lt-algos type out-type most -> (algorithm tiles stages splits swizzles reductions) of every family, tiles and stages as
+;;;     lists; nil when the library cannot list or change them
+;;;     lt-create-scaled spec scale-mode first second fast -> (rc . op)    lt-bind-scaled op first second -> rc
+;;;     lt-create-raw attributes layouts -> (rc . op)    lt-bind-raw op attributes -> rc, for attributes (number bytes value)
+;;;     lt-candidates op limit reduction count -> (rc (state workspace algorithm) ...)    lt-check op algorithm -> bytes or nil
+;;;     lt-transpose op src dst -> rc    lt-matmul op a b c out alpha beta algorithm workspace bytes -> rc
+;;;     blas-gemm tag call -> rc or fault (sets the math mode for the call; call as p/classic-call documents)
+;;;     narrow-gemm a b out m n k transpose, fast-op kind tensors integers out -> ok, fault, or nil to decline
+;;;     dense-fp8 a b out scale-a scale-b m n k alpha -> rc, or nil to decline    tensor-map map -> bytes or nil
+;;;     silu-ready -> fault or nil    silu ptr count dtype -> fault or nil
+;;;     aux-ensure, aux-fork, aux-use which, aux-join -> fault or nil
+;;;     st-file id -> file or nil    st-tensor file name -> (rank code rows columns bytes token) or nil
+;;;     st-prepare -> fault or nil    st-upload token ptr -> fault or nil    w4-pack threads params -> rc    st-count n
+;;; Every operation goes through drv, which draws the line around a lost session in one place. A status that says that the
+;;; driver context is broken, such as 700 for an illegal address, and a failed sync lose the session at once. From then on drv
+;;; refuses every operation without calling the driver, so nothing is launched and no buffer that the device may still use
+;;; is freed: buffers stay allocated until the runtime closes the context.
+;;;
+;;; A third method, ccv-ptx, gives the PTX text of a module key; cuda-core-vision-ptx of cuda_core_vision_ptx.aln does that.
+;;; A fault is (code . message). Launch parameters are the typed cells of the planner: (p|u|q|f|b . value).
+;;;
+;;; The instance decides the effects, so a mock is pure and a driver may use FFI. The driver is a trait and not a closure in
+;;; the context, because the compiler refuses the dynamic calls of the PTX emitters in any program that stores a closure
+;;; with effects.
+
+(module cuda_core_vision_ctx
+  (import cuda_core_vision_plan :as p)
+  (export CcvDriver ccv-env ccv-op ccv-ptx Ctx ctx-p ctx-u ctx-m ctx-with-u ctx-with-m new-ctx
+          CcvSlot make-ccvslot ccvslot-p ccvslot-id ccvslot-ptr ccvslot-numel ccvslot-nbytes ccvslot-alloc ccvslot-dt ccvslot-cuda ccvslot-ro
+          drv act env kept keep ok err fault unless-fault lost-code? gone stream-lost slot-flaw operand plain plains any-bad? ints i32s span each handles retain retain-new arch
+          modern? get-fns set-attrs load-module loaded? launch idle? fn-name launch-all fetch release buffers scratch graphs-gone free-buffers cached oldest cache-put cache-free
+          destroy run-n time-cand fastest make-plan ws-limit addr lt-up drop-module upload upload2 stages free-all lt-op
+          no-workspace dev-view core-tens core-ints not-flag? core-ready code-or-poisoned with-out core-launch free-slots
+          optional new-slot)
+
+  ;; The runtime as these modules see it. The header describes the keys and operations.
+  (trait (CcvDriver rt !e)
+    (ccv-env ((x rt) (k any)) -> any !e)
+    (ccv-op ((x rt) (op sym) (a (list any))) -> (pair any rt) !e)
+    (ccv-ptx ((x rt) (key sym)) -> str))
+
+  ;; Runtime context: host state u and the state m of these modules by name.
+  (struct (Ctx rt) (u rt) (m any))
+  ;; A context that has loaded nothing.
+  (def (new-ctx rt) ((u rt)) -> (Ctx rt) (make-ctx u (map)))
+
+  ;; A live tensor as the host reports it: identity, device address, elements, used and allocated bytes, dtype code,
+  ;; whether it is on the device, and whether writes must be refused (mmap for a mapped table).
+  (struct CcvSlot (id int) (ptr int) (numel int) (nbytes int) (alloc int) (dt i64) (cuda any) (ro any))
+
+  ;; Runs one driver operation: its result and the next context. This is the only way to the driver. A result that breaks the
+  ;; driver context loses the session here, and on a lost session no operation reaches the driver.
+  (def (drv rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (op sym) (a (list any))) -> (values any (Ctx rt)) !e
+    (if (env c 'poisoned)
+      (values (refusal op) c)
+      (let* ((r (ccv-op (ctx-u c) op a)) (c2 (ctx-with-u c (cdr r))))
+        (values (car r) (if (and (breaks? op (car r)) (not (env c2 'poisoned))) (ctx-with-u c2 (cdr (ccv-op (ctx-u c2) 'poison nil))) c2)))))
+
+  ;; True for a CUDA status after which the context or the device cannot be trusted: 201 invalid context, 214 and 220 memory
+  ;; and link errors, 700 illegal address, 701 out of launch resources, 702 timeout, 709 destroyed context, 710 assertion, 714
+  ;; to 719 faults of a running kernel, 721 contained error, 810 lost server and 999 unknown.
+  (def lost-code? ((rc any)) -> bool (and (member rc '(201 214 220 700 701 702 709 710 714 715 716 717 718 719 721 810 999)) t))
+
+  ;; True when result r of an operation loses the session. Only operations that return a status can, because an address, a
+  ;; handle or a time may be any number.
+  (def- breaks? ((op sym) (r any)) -> bool
+    (case op
+      (sync (not (equal r 0)))
+      ((launch memset upload copy wait timer-start fn-attr lt-bind lt-bind-scaled lt-bind-raw lt-transpose lt-matmul blas-gemm w4-pack dense-fp8) (lost-code? r))
+      ((load-module get-fn download lt-create lt-create-scaled lt-create-raw lt-candidates) (and (pairp r) (lost-code? (car r))))
+      (else nil)))
+
+  ;; Result of an operation on a lost session: a failure in the shape that the operation has. The clock stands at the end of
+  ;; time, so that every search ends.
+  (def- refusal ((op sym)) -> any
+    (case op
+      ((sync launch memset upload copy timer-start fn-attr lt-bind lt-bind-scaled lt-bind-raw lt-transpose lt-matmul blas-gemm w4-pack dense-fp8) 999)
+      ((load-module get-fn lt-create lt-create-scaled lt-create-raw lt-candidates) (cons 999 nil))
+      (download (cons 999 ""))
+      ((slot-new c-load c-launch retain read-file write-file take-blob lt-init lt-workspace lt-scratch fp8-scratch fast-op narrow-gemm silu-ready silu aux-ensure aux-fork aux-use aux-join st-prepare st-upload)
+        (cons "ERR_SESSION_POISONED" "session is poisoned"))
+      (clock-ns 4611686018427387904)
+      (else nil)))
+
+  ;; Runs a driver operation for its effect only.
+  (def (act rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (op sym) (a (list any))) -> (Ctx rt) !e (bind (_r c2) (drv c op a) c2))
+
+  ;; Reads a host property.
+  (def (env rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (k any)) -> any !e (ccv-env (ctx-u c) k))
+
+  ;; Reads this module's own state.
+  (def (kept rt) ((c (Ctx rt)) (k any)) -> any (get-or (ctx-m c) k nil))
+
+  ;; Writes this module's own state.
+  (def (keep rt) ((c (Ctx rt)) (k any) (v any)) -> (Ctx rt) (ctx-with-m c (put (ctx-m c) k v)))
+
+  ;; Reply of success without a payload. Replies are (ok . payload) and (err code . message).
+  (def ok () -> any (cons 'ok ""))
+
+  ;; Error reply from a code and a text.
+  (def err ((code str) (msg str)) -> any (cons 'err (cons code msg)))
+
+  ;; Error reply from a host fault.
+  (def fault ((f any)) -> any (cons 'err f))
+
+  ;; Short-circuits on a fault value, else continues.
+  (defmacro unless-fault (f c body) `(let ((f# ,f)) (if f# (values (fault f#) ,c) ,body)))
+
+  ;; Refusal of a call while the session is lost, or nil. Entry points ask before they look at their arguments.
+  (def (gone rt !e :where (CcvDriver rt !e)) ((c (Ctx rt))) -> any !e (if (env c 'poisoned) (err "ERR_SESSION_POISONED" "session is poisoned") nil))
+  ;; Reply of the call that lost the session while it waited.
+  (def stream-lost () -> any (err "ERR_SESSION_POISONED" "CUDA stream synchronization failed; session poisoned"))
+
+  ;; ------------------------------------------------------------------ handles and arguments
+
+  ;; Why no kernel can use slot s from element off on, or nil: host for a tensor on the host, backing for an unknown dtype or
+  ;; more elements than bytes, null for contents without an address, misaligned for an address that its elements do not
+  ;; divide. Every operand of every verb family passes this one check; planners then compare element counts only.
+  (def slot-flaw ((s CcvSlot) (off int)) -> any
+    (let* ((es (p/dtype-size (ccvslot-dt s))) (n (ccvslot-numel s)) (q (ccvslot-ptr s)) (nb (ccvslot-nbytes s)))
+      (cond
+        ((not (ccvslot-cuda s)) 'host)
+        ((or (= es 0) (< n 0) (< off 0) (> off n) (< nb (* n es)) (> nb (ccvslot-alloc s)) (> (+ q nb) 18446744073709551616)) 'backing)
+        ((and (> n 0) (<= q 0)) 'null)
+        ((not (= (mod q es) 0)) 'misaligned)
+        (t nil))))
+
+  ;; Operand on slot s, which the host found for handle h, from element off on; bad when there is no usable tensor.
+  (def operand ((s any) (h int) (off int) (whole any)) -> any (if (or (null s) (slot-flaw s off)) 'bad (view s h off whole)))
+
+  ;; Operand view of a slot at element offset off; whole selects the allocated byte length instead of the used one.
+  (def- view ((s CcvSlot) (h int) (off int) (whole any)) -> any
+    (let ((es (p/dtype-size (ccvslot-dt s))))
+      (p/make-ten (ccvslot-id s) (+ (ccvslot-ptr s) (* off es)) (- (ccvslot-numel s) off) (ccvslot-numel s) off (ccvslot-dt s) es
+                  (if (and whole (> (ccvslot-alloc s) (ccvslot-nbytes s))) (ccvslot-alloc s) (ccvslot-nbytes s)) h)))
+
+  ;; Resolves one plain handle: a tensor, nil for 0, or bad.
+  (def (plain rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (tok any) (whole any)) -> (values any (Ctx rt)) !e
+    (let ((h (p/parse-u64 tok)))
+      (cond
+        ((null h) (values 'bad c))
+        ((= h 0) (values nil c))
+        (t (bind (s c) (drv c 'lookup (list h)) (values (operand s h 0 whole) c))))))
+
+  ;; Resolves the handles at idx in order; 0 is accepted for positions in opt. bad stops the scan.
+  (def (plains rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (a (vec str)) (idx (list i64)) (opt any) (whole any) (i i64) (acc (list any))) -> (values any (Ctx rt)) !e
+    (if (null idx)
+      (values (reverse acc) c)
+      (bind (x c) (plain c (at a (car idx)) whole)
+        (if (or (eq x 'bad) (and (null x) (not (eq opt t)) (not (member i opt))))
+          (values 'bad c)
+          (plains c a (cdr idx) opt whole (+ i 1) (cons x acc))))))
+
+  ;; True when some element of xs is a symbol other than nil.
+  (def any-bad? ((xs (list any))) -> bool (cond ((null xs) nil) ((and (car xs) (symbolp (car xs))) t) (t (any-bad? (cdr xs)))))
+
+  ;; Integers at idx inside [lo, hi], or bad.
+  (def ints ((a (vec str)) (idx (list i64)) (lo int) (hi int) (acc (list any))) -> any
+    (if (null idx) (reverse acc) (let ((v (p/parse-i32 (at a (car idx)) lo hi))) (if v (ints a (cdr idx) lo hi (cons v acc)) 'bad))))
+
+  ;; Signed 32-bit integers at idx, or bad.
+  (def i32s ((a (vec str)) (idx (list i64))) -> any (ints a idx -2147483648 2147483647 nil))
+
+  ;; lo, lo + 1, .., hi - 1.
+  (def span ((lo i64) (hi i64)) -> (list i64) (if (fx>= lo hi) nil (cons lo (span (fx+ lo 1) hi))))
+
+  ;; (f x) for every x.
+  (def each ((f (fn (any) any)) (xs (list any))) -> (list any) (if (null xs) nil (cons (f (car xs)) (each f (cdr xs)))))
+
+  ;; Handles of the present tensors.
+  (def handles ((xs (list any))) -> (list any) (cond ((null xs) nil) ((p/ten-p (car xs)) (cons (p/ten-h (car xs)) (handles (cdr xs)))) (t (handles (cdr xs)))))
+
+  ;; Joins tensors to the graph under capture, if any; returns a fault or nil. A captured launch keeps bare addresses, so
+  ;; every tensor it touches must be joined before the launch: the graph then keeps the memory when the handle is freed.
+  (def (retain rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (ts (list any))) -> (values any (Ctx rt)) !e (retain-new c nil ts))
+  ;; The same for tensors ts and the new tensors ns, given as (handle . address).
+  (def (retain-new rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (ns (list any)) (ts (list any))) -> (values any (Ctx rt)) !e
+    (let ((hs (if (env c 'capturing) (append (each (lambda (x) (car x)) ns) (handles ts)) nil))) (if hs (drv c 'retain (list hs)) (values nil c))))
+
+  ;; Architecture number of the device name sm_<n>, or 0.
+  (def (arch rt !e :where (CcvDriver rt !e)) ((c (Ctx rt))) -> int !e
+    (let* ((s (env c 'sm-arch)) (v (if (and (stringp s) (string-eq-at s 0 "sm_")) (p/parse-i32 (sub s 3 (len s)) 0 2147483647) nil))) (if v v 0)))
+
+  ;; True on a physical CUDA device of architecture 80 or newer.
+  (def (modern? rt !e :where (CcvDriver rt !e)) ((c (Ctx rt))) -> bool !e (and (env c 'is-cuda) (env c 'loaded) (not (env c 'is-mock)) (>= (arch c) 80)))
+
+  ;; ------------------------------------------------------------------ modules and launches
+
+  ;; Looks up the entry points of a module; returns the function vector, or (name . rc).
+  (def (get-fns rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (md any) (names (vec str)) (i i64) (acc (list any))) -> (values any (Ctx rt)) !e
+    (if (fx>= i (len names))
+      (values (apply vec (reverse acc)) c)
+      (bind (r c) (drv c 'get-fn (list md (at names i))) (if (= (car r) 0) (get-fns c md names (fx+ i 1) (cons (cdr r) acc)) (values (cons (at names i) (car r)) c)))))
+
+  ;; Sets the function attributes a module needs; returns the first failing code of a required one (nil when all hold).
+  (def (set-attrs rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (fns (vec any)) (as (list any))) -> (values any (Ctx rt)) !e
+    (if (null as)
+      (values nil c)
+      (match (car as)
+        ((list f k v req) (bind (rc c) (drv c 'fn-attr (list (at fns f) k v)) (if (and req (not (equal rc 0))) (values (if rc rc 'none) c) (set-attrs c fns (cdr as))))) (_ (values nil c)))))
+
+  ;; Loads module key once per driver context. Returns nil, or what failed: (load rc), (fn rc name), (attr rc).
+  (def (load-module rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (key sym)) -> (values any (Ctx rt)) !e
+    (let ((m (kept c key)))
+      (if (and m (equal (nth 2 m) (env c 'context)))
+        (values nil c)
+        (bind (r c) (drv c 'load-module (list key (ccv-ptx (ctx-u c) key)))
+          (if (not (= (car r) 0))
+            (values (list 'load (car r)) c)
+            (bind (fns c) (get-fns c (cdr r) (p/blas-fns key) 0 nil)
+              (if (pairp fns)
+                (values (list 'fn (cdr fns) (car fns)) (act c 'unload-module (list (cdr r))))
+                (bind (e c) (set-attrs c fns (if (eq key 'acc16) '((0 8 230400 t) (1 8 230400 t)) (p/module-attrs key)))
+                  (if e (values (list 'attr e) (act c 'unload-module (list (cdr r)))) (values nil (keep c key (list (cdr r) fns (env c 'context)))))))))))))
+
+  ;; True when module key is loaded for the current driver context.
+  (def (loaded? rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (key sym)) -> bool !e (let ((m (kept c key))) (and m (equal (nth 2 m) (env c 'context)))))
+
+  ;; Runs one launch record and returns the driver code.
+  (def (launch rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (l any)) -> (values any (Ctx rt)) !e
+    (drv c 'launch (list (at (nth 1 (kept c (p/launch-mod l))) (p/launch-fn l)) (p/launch-gx l) (p/launch-gy l) (p/launch-gz l) (p/launch-bx l) (p/launch-by l) 1 (p/launch-smem l) (p/launch-par l))))
+
+  ;; Entry name of a launch.
+  (def fn-name ((l any)) -> str (at (p/blas-fns (p/launch-mod l)) (p/launch-fn l)))
+
+  ;; Runs launches in order; the first failure becomes the ERR_CUDA text that msg forms from the launch and code.
+  (def (launch-all rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (ls (list any)) (msg (fn (any any) str))) -> (values any (Ctx rt)) !e
+    (if (null ls) (values (ok) c) (bind (rc c) (launch c (car ls)) (if (= rc 0) (launch-all c (cdr ls) msg) (values (err "ERR_CUDA" (msg (car ls) rc)) c)))))
+
+  ;; True when a launch has an empty grid. The driver refuses such a launch, and there is nothing to compute.
+  (def idle? ((l any)) -> bool (or (= (p/launch-gx l) 0) (= (p/launch-gy l) 0) (= (p/launch-gz l) 0)))
+
+  ;; Reads n bytes from the device: (0 . bytes), else (code . ""). A reply that is not exactly n bytes long has code -1, so
+  ;; nobody decodes a short one.
+  (def (fetch rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (q int) (n int)) -> (values any (Ctx rt)) !e
+    (bind (r c) (drv c 'download (list q n))
+      (values (cond ((not (and (pairp r) (numberp (car r)))) (cons -1 "")) ((not (= (car r) 0)) (cons (car r) "")) ((and (stringp (cdr r)) (= (len (cdr r)) n)) r) (t (cons -1 ""))) c)))
+
+  ;; ------------------------------------------------------------------ device buffers
+
+  ;; Waits for the stream and frees device buffers that queued work may use; returns the driver code. When the wait fails, the
+  ;; session is lost and the buffers stay, because the device may still write to them.
+  (def (release rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (qs (list any))) -> (values any (Ctx rt)) !e
+    (if (null qs) (values 0 c) (bind (rc c) (drv c 'sync nil) (values rc (if (equal rc 0) (free-all c qs) c)))))
+
+  ;; Buffers of a family: addresses, size in the unit of the family, whether a captured graph uses them, and the driver
+  ;; context that they belong to.
+  (struct Held (qs (list any)) (n int) (pinned any) (home any))
+
+  ;; Buffers of family key in this driver context, or nil. Those of an older context died with it.
+  (def- (held rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (key sym)) -> any !e (let ((h (kept c key))) (if (and h (equal (held-home h) (env c 'context))) h nil)))
+
+  ;; count buffers of family key, each with room for n units of es bytes: their addresses, or an error reply. They grow outside a
+  ;; capture only. A captured graph keeps the addresses that it was captured with, so buffers that one uses are set aside when
+  ;; they grow and stay allocated until the runtime says that its graphs are gone; other ones are freed once the stream is
+  ;; idle. cold forms the error of a capture from the present size, oom is the text without memory, lost forms the one of a
+  ;; failed wait from its code.
+  (def (buffers rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (key sym) (count i64) (n int) (es int) (cold (fn (any) str)) (oom str) (lost (fn (any) str))) -> (values any (Ctx rt)) !e
+    (let ((h (held c key)) (cap (env c 'capturing)))
+      (cond
+        ((and h (>= (held-n h) n)) (values (held-qs h) (if cap (keep c key (held-with-pinned h t)) c)))
+        (cap (values (err "ERR_CAPTURE" (cold (if h (held-n h) 0))) c))
+        (t (bind (qs c) (stages c (repeated (* es n) count) nil)
+             (if (null qs)
+               (values (err "ERR_OOM" oom) c)
+               (bind ((rc any) (c (Ctx rt))) (if h (retire c h) (values 0 c)) (if (equal rc 0) (values qs (keep c key (make-held qs n nil (env c 'context)))) (values (err "ERR_SESSION_POISONED" (lost rc)) c)))))))))
+  ;; x, k times.
+  (def- repeated ((x any) (k i64)) -> (list any) (if (fx<= k 0) nil (cons x (repeated x (fx- k 1)))))
+  ;; Gives up buffers that were replaced: sets those of a graph aside, frees the others. Returns the driver code.
+  (def- (retire rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (h Held)) -> (values any (Ctx rt)) !e (if (held-pinned h) (values 0 (keep c 'graph-held (cons h (kept c 'graph-held)))) (release c (held-qs h))))
+
+  ;; Scratch buffer of a family with at least n bytes, never less than 1 MiB: its address, or an error reply.
+  (def (scratch rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (key sym) (n int) (cold str) (oom str)) -> (values any (Ctx rt)) !e
+    (bind (r c) (buffers c key 1 (if (< n 1048576) 1048576 n) 1 (lambda (_n) cold) oom (lambda (_rc) (cdr (cdr (stream-lost))))) (values (if (eq (car r) 'err) r (car r)) c)))
+
+  ;; Families of buffers that a captured graph may use.
+  (def- families () -> (list sym) '(fx-scratch vd-scratch swish-parts))
+  ;; Frees the buffers that were set aside for captured graphs, once the last graph is destroyed, and forgets that any
+  ;; graph uses the present ones.
+  (def (graphs-gone rt !e :where (CcvDriver rt !e)) ((c (Ctx rt))) -> (Ctx rt) !e
+    (if (env c 'capturing) c (bind (rc c) (release c (aside-of c)) (if (equal rc 0) (unpin (keep c 'graph-held nil) (families)) c))))
+  ;; Addresses set aside in this driver context.
+  (def- (aside-of rt !e :where (CcvDriver rt !e)) ((c (Ctx rt))) -> (list any) !e (addresses (kept c 'graph-held) (env c 'context)))
+  ;; Addresses of the records hs that belong to driver context home.
+  (def- addresses ((hs (list any)) (home any)) -> (list any) (cond ((null hs) nil) ((equal (held-home (car hs)) home) (append (held-qs (car hs)) (addresses (cdr hs) home))) (t (addresses (cdr hs) home))))
+  ;; Clears the mark of the families ks.
+  (def- (unpin rt) ((c (Ctx rt)) (ks (list sym))) -> (Ctx rt) (if (null ks) c (let ((h (kept c (car ks)))) (unpin (if h (keep c (car ks) (held-with-pinned h nil)) c) (cdr ks)))))
+  ;; Frees every buffer of the families, for the end of the session, when the graphs are destroyed and the streams idle.
+  (def (free-buffers rt !e :where (CcvDriver rt !e)) ((c (Ctx rt))) -> (Ctx rt) !e
+    (free-all c (append (addresses (filled (each (lambda (k) (kept c k)) (families))) (env c 'context)) (aside-of c))))
+  ;; xs without nil.
+  (def- filled ((xs (list any))) -> (list any) (cond ((null xs) nil) ((car xs) (cons (car xs) (filled (cdr xs)))) (t (filled (cdr xs)))))
+
+  ;; ------------------------------------------------------------------ cuBLASLt plans shared by the families
+
+  ;; Reads a plan cache entry and refreshes its age. A cache is (clock . map of key to (age . value)).
+  (def (cached rt) ((c (Ctx rt)) (name sym) (key str)) -> (values any (Ctx rt))
+    (let* ((t0 (or (kept c name) (cons 0 (map)))) (e (get-or (cdr t0) key nil)) (n (+ 1 (car t0))))
+      (if e (values (cdr e) (keep c name (cons n (put (cdr t0) key (cons n (cdr e)))))) (values nil c))))
+
+  ;; Key of the oldest cache entry.
+  (def oldest ((ks (list any)) (m any) (bk any) (ba any)) -> any
+    (if (null ks) bk (let ((a (car (get m (car ks))))) (if (or (null ba) (< a ba)) (oldest (cdr ks) m (car ks) a) (oldest (cdr ks) m bk ba)))))
+
+  ;; Stores a plan; a full cache first drops its least recently used plan and destroys that operation.
+  (def (cache-put rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (name sym) (cap i64) (key str) (v any)) -> (Ctx rt) !e
+    (let* ((t0 (or (kept c name) (cons 0 (map)))) (m (cdr t0)) (new (null (get-or m key nil))) (n (+ (if new 1 0) (car t0))) (ks (map-keys m)) (full (and new (>= (length ks) cap))) (k (if full (oldest ks m nil nil) nil))
+           (c1 (if k (destroy c (get m k)) c)))
+      (keep c1 name (cons n (put (if k (del m k) m) key (cons n v))))))
+
+  ;; Destroys the operations of every plan in a cache.
+  (def (cache-free rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (ks (list any)) (m any)) -> (Ctx rt) !e (if (null ks) c (cache-free (destroy c (get m (car ks))) (cdr ks) m)))
+
+  ;; Destroys the operation of a cache entry, if it has one.
+  (def (destroy rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (e any)) -> (Ctx rt) !e (if (cadr e) (act c 'lt-destroy (list (cadr e))) c))
+
+  ;; Runs a product n times; stops at the first failing code.
+  (def (run-n rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (n i64) (args (list any))) -> (values any (Ctx rt)) !e
+    (if (fx<= n 0) (values 0 c) (bind (rc c) (if (eq (car args) 'classic) (drv c 'blas-gemm (cdr args)) (drv c 'lt-matmul args)) (if (equal rc 0) (run-n c (fx- n 1) args) (values rc c)))))
+
+  ;; Time of reps runs of candidate h after warm untimed ones, in milliseconds, or nil. mk forms the call arguments.
+  (def (time-cand rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (h any) (warm i64) (reps i64) (mk (fn (any) (list any)))) -> (values any (Ctx rt)) !e
+    (bind (r0 c) (run-n c warm (mk h))
+      (if (not (equal r0 0))
+        (values nil c)
+        (bind (r1 c) (drv c 'timer-start nil)
+          (if (not (= r1 0)) (values nil c) (bind (r2 c) (run-n c reps (mk h)) (if (equal r2 0) (drv c 'timer-stop '(nil)) (values nil c))))))))
+
+  ;; Fastest candidate by one timing pass, the first one when none can be timed.
+  (def (fastest rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (hs (list any)) (warm i64) (reps i64) (mk (fn (any) (list any))) (best any) (bt any)) -> (values any (Ctx rt)) !e
+    (if (null hs)
+      (values best c)
+      (bind (ms c) (time-cand c (car hs) warm reps mk)
+        (if (or (null best) (and ms (or (null bt) (f64< ms bt)))) (fastest c (cdr hs) warm reps mk (car hs) ms) (fastest c (cdr hs) warm reps mk best bt)))))
+
+  ;; Creates an operation and picks its algorithm: pick selects one of the usable candidates. Returns (op candidate
+  ;; no-workspace-candidate), or (fail rc) with a third element create when the operation was refused, or pick when no
+  ;; candidate could be chosen.
+  (def (make-plan rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (spec any) (bias int) (aux int) (cap int) (red i64) (cnt i64) (pick (fn ((Ctx rt) any any) (values any (Ctx rt)) !e))) -> (values any (Ctx rt)) !e
+    (bind (r c) (drv c 'lt-create (list spec bias aux))
+      (if (not (= (car r) 0))
+        (values (list 'fail (car r) 'create) (if (cdr r) (act c 'lt-destroy (list (cdr r))) c))
+        (bind (hs c) (drv c 'lt-candidates (list (cdr r) cap red cnt))
+          (let ((sc (if (= (car hs) 0) (p/lt-scan (cdr hs) cap) nil)))
+            (if (null sc)
+              (values (cons 'fail (cons (car hs) (if (cdr hs) '(pick) nil))) (act c 'lt-destroy (list (cdr r))))
+              (bind ((h any) (c (Ctx rt))) (pick c (cdr r) (nth 2 sc)) (if h (values (list (cdr r) h (nth 1 sc)) c) (values (list 'fail 0 'pick) (act c 'lt-destroy (list (cdr r))))))))))))
+
+  ;; Workspace limit of the shared cuBLASLt stream buffers in bytes.
+  (def ws-limit () -> int 33554432)
+
+  ;; Address of a tensor, 0 when absent.
+  (def addr ((x any)) -> int (if (p/ten-p x) (p/ten-ptr x) 0))
+
+  ;; ------------------------------------------------------------------ VITF
+
+  ;; Brings the library up; returns the text of a fault or nil. Never initializes during capture.
+  (def (lt-up rt !e :where (CcvDriver rt !e)) ((c (Ctx rt))) -> (values any (Ctx rt)) !e (if (or (env c 'lt-present) (env c 'capturing)) (values nil c) (bind (f c) (drv c 'lt-init nil) (values f c))))
+
+  ;; Unloads module key.
+  (def (drop-module rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (key sym)) -> (Ctx rt) !e (let ((m (kept c key))) (if m (keep (act c 'unload-module (list (car m))) key nil) c)))
+
+  ;; Writes bytes to a tensor; msg is the text of a failure.
+  (def (upload rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (q int) (b str) (msg str)) -> (values any (Ctx rt)) !e (bind (rc c) (drv c 'upload (list q b)) (values (if (= rc 0) (ok) (err "ERR_CUDA" msg)) c)))
+
+  ;; Writes a table pair to two tensors; msg is the text of a failure.
+  (def (upload2 rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (x any) (y any) (bs any) (msg str)) -> (values any (Ctx rt)) !e
+    (bind (r c) (upload c (addr x) (car bs) msg) (if (eq (car r) 'ok) (upload c (addr y) (cdr bs) msg) (values r c))))
+
+  ;; Allocates the staging buffers of sizes ns; frees everything again when one fails.
+  (def (stages rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (ns (list int)) (acc (list any))) -> (values any (Ctx rt)) !e
+    (if (null ns)
+      (values (reverse acc) c)
+      (bind (q c) (drv c 'alloc (list (car ns))) (if q (stages c (cdr ns) (cons q acc)) (values nil (free-all c acc))))))
+
+  ;; Frees device buffers.
+  (def (free-all rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (qs (list any))) -> (Ctx rt) !e (if (null qs) c (free-all (act c 'free (list (car qs))) (cdr qs))))
+
+  ;; Creates the library operation of a key. Returns (rc . op).
+  (def (lt-op rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (key any) (ts (list any))) -> (values any (Ctx rt)) !e (drv c 'lt-create (list (p/lt-spec key) (addr (nth 4 ts)) (addr (nth 5 ts)))))
+
+  ;; First candidate that needs no workspace, or nil.
+  (def (no-workspace rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (op any) (red i64)) -> (values any (Ctx rt)) !e
+    (bind (r c) (drv c 'lt-candidates (list op 0 red 1)) (let ((s (if (= (car r) 0) (p/lt-scan (cdr r) 0) nil))) (values (if s (car s) nil) c))))
+
+  ;; View of a slot for the product families; a tensor that a kernel cannot use keeps its identity but matches no dtype.
+  (def dev-view ((s CcvSlot) (h int) (off int)) -> any (if (slot-flaw s off) (p/ten-with-dt (view s h off nil) -1) (view s h off nil)))
+
+  ;; Resolves the tensors of a compute verb: a list with nil for an absent optional one, or parse, stale, mmap, or flaw for a
+  ;; device tensor that fails the operand check.
+  (def (core-tens rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (a (vec str)) (ps (list i64)) (opt (list i64)) (mm any) (acc (list any))) -> (values any (Ctx rt)) !e
+    (if (null ps)
+      (values (reverse acc) c)
+      (let ((s (at a (car ps))))
+        (if (and (member (car ps) opt) (equal s "none"))
+          (core-tens c a (cdr ps) opt mm (cons nil acc))
+          (let ((h (p/parse-u64 s)))
+            (if (null h)
+              (values 'parse c)
+              (bind (x c) (drv c 'lookup (list h))
+                (cond ((null x) (values 'stale c)) ((and (eq (ccvslot-ro x) 'mmap) (not mm)) (values 'mmap c)) ((and (ccvslot-cuda x) (slot-flaw x 0)) (values 'flaw c)) (t (core-tens c a (cdr ps) opt mm (cons (dev-view x h 0) acc)))))))))))
+
+  ;; Integers at ps as 64-bit values with 0 or 1 at the positions in fl, or nil.
+  (def core-ints ((a (vec str)) (ps (list i64)) (fl (list i64))) -> any
+    (let ((d (each (lambda (i) (p/parse-i64 (at a i))) ps))) (if (or (member nil d) (not-flag? d fl)) nil (list d))))
+
+  ;; True when an integer of d at a position in fl is neither 0 nor 1.
+  (def not-flag? ((d (list any)) (fl (list i64))) -> bool (cond ((null fl) nil) ((member (nth (car fl) d) '(0 1)) (not-flag? d (cdr fl))) (t t)))
+
+  ;; Loads the module of a compute verb; nil when ready, else the error reply.
+  (def (core-ready rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (md sym)) -> (values any (Ctx rt)) !e
+    (let ((name (case md (half "half_ops") (vec "vec_ops") (plan-ops "plan_ops") (else "plan_recsys"))) (kern (member md '(half vec))))
+      (cond
+        ((loaded? c md) (values nil c))
+        ((not (env c 'loaded)) (values (err "ERR_NO_CUDA" "CUDA not initialized") c))
+        ((and (env c 'capturing) (member md '(plan-recsys topk))) (values (err "ERR_CUDA" "plan_recsys module must load before stream capture") c))
+        (t (bind (e c) (load-module c md)
+             (values (cond ((null e) nil) ((eq (car e) 'load) (err "ERR_CUDA" (cat "cuModuleLoadDataEx(" name ") failed: " (str (cadr e))))) (t (err "ERR_CUDA" (cat "cuModuleGetFunction(" (if kern name (nth 2 e)) ") failed")))) c))))))
+
+  ;; Creates a tensor of n elements: (handle . address), or a fault. A size the runtime cannot hold is refused here, so a
+  ;; driver never sees a negative, wrapped or oversized request.
+  (def (new-slot rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (dt i64) (n int) (zero any)) -> (values any (Ctx rt)) !e
+    (let ((b (* n (p/dtype-size dt))))
+      (cond
+        ((or (< n 0) (= (p/dtype-size dt) 0)) (values (cons "ERR_OOM" "invalid dtype or negative numel") c))
+        ((> b 9223372036854775807) (values (cons "ERR_OOM" "buffer byte size overflow") c))
+        ((> b 68719476736) (values (cons "ERR_OOM" "buffer byte size exceeds limit") c))
+        (t (drv c 'slot-new (list dt n (if zero t nil)))))))
+
+  ;; Code of a failure that a lost session overrides.
+  (def (code-or-poisoned rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (code str)) -> str !e (if (env c 'poisoned) "ERR_SESSION_POISONED" code))
+
+  ;; Creates an output tensor and hands its handle and address to body, which returns nil on success or an error reply.
+  ;; The tensor is freed again after a failure; the reply is its handle. code names an allocation failure. A graph under capture
+  ;; keeps the output and the inputs ts.
+  (def (with-out rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (ts (list any)) (dt i64) (n int) (zero any) (code str) (body (fn ((Ctx rt) any) (values any (Ctx rt)) !e))) -> (values any (Ctx rt)) !e
+    (bind (s c) (new-slot c dt n zero)
+      (cond
+        ((stringp (car s)) (values (err (code-or-poisoned c code) (cdr s)) c))
+        ((= n 0) (values (cons 'ok (str (car s))) c))
+        (t
+         (bind (f c) (retain-new c (list s) ts) (bind ((e any) (c (Ctx rt))) (if f (values (fault f) c) (body c (cdr s))) (if e (values e (act c 'slot-free (list (car s)))) (values (cons 'ok (str (car s))) c))))))))
+
+  ;; Launches ls, skipping empty grids: nil, or the error reply that what names.
+  (def (core-launch rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (ls (list any)) (what str)) -> (values any (Ctx rt)) !e
+    (cond
+      ((null ls) (values nil c))
+      ((idle? (car ls))
+       (core-launch c (cdr ls) what))
+      (t
+       (bind (rc c) (launch c (car ls)) (if (= rc 0) (core-launch c (cdr ls) what) (values (err "ERR_CUDA" (cat what (p/launch-part (car ls)) " launch failed: " (str rc))) c))))))
+
+  ;; Frees temporaries given as (handle . address).
+  (def (free-slots rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (xs (list any))) -> (Ctx rt) !e (if (null xs) c (free-slots (act c 'slot-free (list (car (car xs)))) (cdr xs))))
+
+  ;; Loads an optional module once. A refused load is remembered, so the product falls back to the library.
+  (def (optional rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (key sym) (allowed any)) -> (values any (Ctx rt)) !e
+    (cond
+      ((loaded? c key) (values t c))
+      ((member key (kept c 'refused)) (values nil c))
+      ((or (env c 'capturing) (env c 'is-mock) (not (env c 'loaded))) (values nil c))
+      ((not allowed) (values nil (keep c 'refused (cons key (kept c 'refused)))))
+      (t (bind (e c) (load-module c key) (if e (values nil (keep c 'refused (cons key (kept c 'refused)))) (values t c)))))))

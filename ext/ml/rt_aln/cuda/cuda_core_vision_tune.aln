@@ -1,0 +1,520 @@
+;;; ext/ml/rt_aln/cuda/cuda_core_vision_tune.aln -- Timed choice of cuBLASLt algorithms for the cuda_core_vision modules.
+;;;
+;;; The library ranks algorithms by a model. For large products the runtime times them and keeps the fastest:
+;;;   lt-tune      LT_GEMM and GEMM_EPI, into a private output; the classic library and other configurations may compete
+;;;   plain-tune   GEMM, on the real output of a repeated call
+;;;   vit-tune     VIT_GEMM, on the real output, with a sweep over configurations
+;;;   fp4-tune     FP4_LT_GEMM, fp8-tune FP8 products, both into a private output
+;;; A search follows the order of runs, the clock checks and the binary32 comparisons of the C runtime step by step, so for
+;;; the same times it takes the same choice. A candidate is (state workspace algorithm) as the library offers it. A time is
+;;; in milliseconds, and nil stands for a failed or refused measurement, which loses against every time.
+
+(module cuda_core_vision_tune
+  (import cuda_core_vision_plan :as p)
+  (import cuda_core_vision_ctx :only (CcvDriver Ctx drv act env run-n ws-limit addr release))
+  (export run-all usable after-first lt-args classic-cand lt-heur lt-tune plain-tune vit-tune fp4-tune fp8-tune)
+
+  ;; ------------------------------------------------------------------ candidates
+
+  ;; Candidates of hs that the library accepts within cap workspace bytes.
+  (def usable ((hs (list any)) (cap int)) -> (list any) (cond ((null hs) nil) ((fits? (car hs) cap) (cons (car hs) (usable (cdr hs) cap))) (t (usable (cdr hs) cap))))
+  ;; True when candidate h is accepted within cap workspace bytes.
+  (def- fits? ((h any) (cap int)) -> bool (and (= (car h) 0) (<= (cadr h) cap)))
+  ;; Everything behind the first usable candidate.
+  (def after-first ((hs (list any)) (cap int)) -> (list any) (cond ((null hs) nil) ((fits? (car hs) cap) (cdr hs)) (t (after-first (cdr hs) cap))))
+  ;; Largest workspace of candidates.
+  (def- most-room ((hs (list any)) (m int)) -> int (if (null hs) m (most-room (cdr hs) (if (> (cadr (car hs)) m) (cadr (car hs)) m))))
+  ;; The classic library as a candidate.
+  (def classic-cand () -> (list any) '(0 0 classic))
+
+  ;; Product arguments of a key on tensors ts with candidate h writing to q; wp is the address of the workspace.
+  (def lt-args ((op any) (key p/LtKey) (ts (list any)) (h any) (q int) (wp int)) -> (list any)
+    (if (eq (nth 2 h) 'classic)
+      (cons 'classic (cons "LT_GEMM" (p/classic-call (addr (nth 0 ts)) (addr (nth 1 ts)) q (p/ltkey-dt key) (p/ltkey-dt key) (list 1 (p/ltkey-m key) (p/ltkey-n key) (p/ltkey-k key)) (p/ltkey-ta key) (p/ltkey-tb key) 1.0 (= (p/ltkey-tf key) 1) nil)))
+      (let ((acc (nth 2 ts))) (list op (addr (nth 1 ts)) (addr (nth 0 ts)) (if acc (addr acc) q) q 1.0 (if acc 1.0 0.0) (nth 2 h) (if (= (cadr h) 0) 0 wp) (cadr h)))))
+
+  ;; Candidates of an operation for a key: (code . candidates), at most n. 16-bit products ask for reduction in their own
+  ;; type first and then for sums in fp32. With ALIEN_ML_GEMM_FP32_REDUCTION=1 every candidate is changed to fp32 sums.
+  (def (lt-heur rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (op any) (key p/LtKey) (n int)) -> (values any (Ctx rt)) !e
+    (if (= (p/ltkey-dt key) 0)
+      (drv c 'lt-candidates (list op (ws-limit) 2 n))
+      (bind (r1 c) (drv c 'lt-candidates (list op (ws-limit) 7 (if (>= n 4) (- n (/ n 4)) n)))
+        (let ((h1 (if (= (car r1) 0) (cdr r1) nil)))
+          (bind ((r2 any) (c (Ctx rt))) (if (or (> n 1) (null h1)) (drv c 'lt-candidates (list op (ws-limit) 2 n)) (values (cons 0 nil) c))
+            (let ((hs (merge-cands (reverse h1) (if (= (car r2) 0) (cdr r2) nil) n)))
+              (bind ((hs any) (c (Ctx rt))) (if (equal (env c "env:ALIEN_ML_GEMM_FP32_REDUCTION") "1") (fp32-sums c op key hs nil) (values hs c))
+                (values (cons (cond (hs 0) ((= (car r1) 0) (car r2)) (t (car r1))) hs) c))))))))
+  ;; Appends the candidates of xs whose algorithm is new to the reversed list acc, up to n.
+  (def- merge-cands ((acc (list any)) (xs (list any)) (n int)) -> (list any)
+    (cond ((or (null xs) (>= (length acc) n)) (reverse acc)) ((has-algo? (nth 2 (car xs)) acc) (merge-cands acc (cdr xs) n)) (t (merge-cands (cons (car xs) acc) (cdr xs) n))))
+  ;; True when a candidate of xs has algorithm g.
+  (def- has-algo? ((g any) (xs (list any))) -> bool (cond ((null xs) nil) ((equal g (nth 2 (car xs))) t) (t (has-algo? g (cdr xs)))))
+  ;; Keeps the candidates that can sum split products in fp32, changed to do so.
+  (def- (fp32-sums rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (op any) (key p/LtKey) (hs (list any)) (acc (list any))) -> (values any (Ctx rt)) !e
+    (cond
+      ((null hs) (values (reverse acc) c))
+      ((not (= (car (car hs)) 0)) (fp32-sums c op key (cdr hs) acc))
+      (t (bind (h c) (fp32-sum c op key (car hs)) (fp32-sums c op key (cdr hs) (if h (cons h acc) acc))))))
+  ;; Candidate h with fp32 sums, with fewer of them when they would not fit the workspace, or nil.
+  (def- (fp32-sum rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (op any) (key p/LtKey) (h any)) -> (values any (Ctx rt)) !e
+    (bind (s c) (drv c 'lt-algo (list (nth 2 h)))
+      (cond
+        ((null s) (values nil c))
+        ((and (= (mod (cdr s) 2) 0) (= (mod (/ (cdr s) 4) 2) 0)) (values h c))
+        (t (bind (g c) (drv c 'lt-algo-set (list (nth 2 h) '((3 . 2))))
+             (bind (w c) (check-algo c op g (ws-limit))
+               (let ((k (if w nil (p/lt-fewer-splits key (car s)))))
+                 (if (or w (null k) (null g))
+                   (values (if w (list 0 w g) nil) c)
+                   (bind (g c) (drv c 'lt-algo-set (list g (list (cons 2 k)))) (bind (w c) (check-algo c op g (ws-limit)) (values (if w (list 0 w g) nil) c)))))))))))
+  ;; Workspace bytes of algorithm g for an operation, or nil when it is nil, refused or needs more than cap.
+  (def- (check-algo rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (op any) (g any) (cap int)) -> (values any (Ctx rt)) !e
+    (if (null g) (values nil c) (bind (w c) (drv c 'lt-check (list op g)) (values (if (and w (<= w cap)) w nil) c))))
+
+  ;; ------------------------------------------------------------------ measurements
+
+  ;; Binary32 product.
+  (defmacro smul (a b) `(f32-round (f64* ,a ,b)))
+  ;; True when time a, which may be nil, beats time b, where nil means that there is none yet.
+  (def- faster? ((a any) (b any)) -> bool (and a (or (null b) (f64< a b))))
+  ;; True for a finite time above zero.
+  (def- real? ((x any)) -> bool (and x (p/fin? x) (f64> x 0.0)))
+
+  ;; True while the clock is before end; nil sets no limit.
+  (def- (before? rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (end any)) -> (values any (Ctx rt)) !e (if (null end) (values t c) (bind (now c) (drv c 'clock-ns nil) (values (< now end) c))))
+  ;; True when the session is lost.
+  (def- (lost? rt !e :where (CcvDriver rt !e)) ((c (Ctx rt))) -> bool !e (and (env c 'poisoned) t))
+  ;; Waits for the stream; a failure loses the session, because work may still be running.
+  (def- (drain rt !e :where (CcvDriver rt !e)) ((c (Ctx rt))) -> (Ctx rt) !e (act c 'sync nil))
+
+  ;; How to measure: on the real output (live) or a private one, untimed runs, samples, and launches per sample.
+  (struct Way (live any) (warm i64) (samples i64) (reps i64))
+
+  ;; Median time of the product with arguments args, or nil. A first sample above prune ends it. On a private output a
+  ;; failure drains the stream; on the real one it loses the session, unless the library just does not support the product.
+  (def- (measure rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (args (list any)) (w Way) (prune any) (end any)) -> (values any (Ctx rt)) !e
+    (bind (go c) (before? c end) (if go (warm-up c args w (way-warm w) nil prune end) (values nil c))))
+  ;; Untimed runs, then the samples. queued tells that a run has not been waited for.
+  (def- (warm-up rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (args (list any)) (w Way) (n i64) (queued any) (prune any) (end any)) -> (values any (Ctx rt)) !e
+    (if (fx= n 0)
+      (samples c args w 0 queued nil prune end)
+      (bind (go c) (before? c end)
+        (if (not go)
+          (values nil (late c w queued))
+          (bind (rc c) (run-n c 1 args) (if (equal rc 0) (warm-up c args w (fx- n 1) t prune end) (values nil (refused c w rc))))))))
+  ;; Samples from number i; acc holds the earlier ones.
+  (def- (samples rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (args (list any)) (w Way) (i i64) (queued any) (acc (list any)) (prune any) (end any)) -> (values any (Ctx rt)) !e
+    (if (fx= i (way-samples w))
+      (values (median acc) c)
+      (bind (go c) (before? c end)
+        (if (not go)
+          (values nil (late c w queued))
+          (bind (r c) (drv c 'timer-start nil)
+            (if (not (equal r 0))
+              (values nil (refused c w r))
+              (bind (rc c) (run-n c (way-reps w) args)
+                (if (not (equal rc 0)) (values nil (refused c w rc)) (sampled c args w i acc prune end)))))))))
+  ;; Ends sample i. When its time is up, the work still runs: on a private output it is waited for like any other.
+  (def- (sampled rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (args (list any)) (w Way) (i i64) (acc (list any)) (prune any) (end any)) -> (values any (Ctx rt)) !e
+    (bind ((go any) (c (Ctx rt))) (if (way-live w) (before? c end) (values t c))
+      (bind ((ms any) (c (Ctx rt))) (if go (drv c 'timer-stop (list end)) (values 'late c))
+        (if (eq ms 'late)
+          (values nil (late c w t))
+          (let ((x (if ms (f32-round (f64/ ms (f64 (way-reps w)))) nil)))
+            (cond
+              ((null x) (values nil (refused c w 1)))
+              ((not (real? x)) (values nil (if (way-live w) c (drain c))))
+              ((and prune (fx= i 0) (f64> x prune)) (values nil c))
+              (t (samples c args w (fx+ i 1) nil (cons x acc) prune end))))))))
+  ;; The clock ran out: unfinished private runs are waited for, first by an event behind them.
+  (def- (late rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (w Way) (queued any)) -> (Ctx rt) !e (if (and queued (not (way-live w))) (bind (r c) (drv c 'timer-drain '(nil)) (if (eq r t) c (drain c))) c))
+  ;; A run or an event failed with code rc.
+  (def- (refused rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (w Way) (rc any)) -> (Ctx rt) !e (cond ((not (way-live w)) (drain c)) ((equal rc 15) c) (t (act c 'poison nil))))
+
+  ;; Middle one of an odd number of times.
+  (def- median ((xs (list any))) -> any (nth (/ (length xs) 2) (sorted xs)))
+  ;; Times in ascending order.
+  (def- sorted ((xs (list any))) -> (list any) (if (null xs) nil (put-in (car xs) (sorted (cdr xs)))))
+  (def- put-in ((x any) (xs (list any))) -> (list any) (if (or (null xs) (not (f64< (car xs) x))) (cons x xs) (cons (car xs) (put-in x (cdr xs)))))
+
+  ;; ------------------------------------------------------------------ LT_GEMM and GEMM_EPI
+
+  ;; Chooses among the candidates hs of operation op for a key on tensors ts: (candidate . classic), where classic tells that
+  ;; the classic library was faster than candidate. The first usable one stays when the product is not worth timing.
+  ;; Deterministic and captured calls never come here. The private output is freed only after every trial has ended: a trial
+  ;; that cannot be waited for loses the session, and the output then stays allocated.
+  (def (lt-tune rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (op any) (key p/LtKey) (hs (list any)) (ts (list any)) (wp int)) -> (values any (Ctx rt)) !e
+    (let* ((ok (usable hs (ws-limit))) (h0 (car ok))
+           (s (p/lt-search key (pairp (after-first hs (ws-limit))) (most-room ok 0) (and (env c 'blas-ready) (not (env c 'is-mock))) (equal (env c "env:ALIEN_ML_LT_BF16_SWEEP") "1") (env c "env:ALIEN_ML_LT_TUNE_SCRATCH_MB") (env c "env:ALIEN_ML_LT_TUNE_BUDGET_MS"))))
+      (if (null s)
+        (values (cons h0 nil) c)
+        (bind (r c) (drv c 'timer-open '(nil))
+          (bind ((q any) (c (Ctx rt))) (cond ((not (eq r 'ready)) (values nil c)) ((p/search-tail s) (values (+ wp (p/search-room s)) c)) (t (drv c 'alloc (list (p/search-bytes s)))))
+            (if (null q)
+              (values (cons h0 nil) c)
+              (bind (t0 c) (drv c 'clock-ns nil)
+                (let ((end (+ t0 (p/search-budget s))))
+                  (bind (w c) (contest c op key s h0 (usable (after-first hs (ws-limit)) (p/search-room s)) (lambda (h) (lt-args op key ts h q wp)) end (- end (p/search-reserve s)))
+                    (values w (if (or (p/search-tail s) (lost? c)) c (act c 'free (list q)))))))))))))
+
+  ;; Median of five single runs into the private output after two untimed ones.
+  (def- (quick rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (h any) (f (fn (any) (list any))) (prune any) (end any)) -> (values any (Ctx rt)) !e (measure c (f h) (make-way nil 2 5 1) prune end))
+  ;; Time above which a first sample ends a measurement when best is the time to beat.
+  (def- limit ((best any)) -> any (if best (smul best 1.2000000476837158) nil))
+
+  ;; Times h0, the others hs, other configurations and the classic library. New candidates run until most, repeats until end.
+  (def- (contest rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (op any) (key p/LtKey) (s p/Search) (h0 any) (hs (list any)) (f (fn (any) (list any))) (end int) (most int)) -> (values any (Ctx rt)) !e
+    (bind (m0 c) (quick c h0 f nil end)
+      (bind (b c) (scan c hs f nil m0 most)
+        (bind ((w any) (c (Ctx rt))) (cond
+                                       ((or (lost? c) (null (car b))) (values (cons h0 m0) c))
+                                       ((null m0) (values b c))
+                                       (t (bind (m c) (confirm c f h0 (car b) m0 (cdr b) 0.9700000286102295 end t) (values (if m (cons (car b) m) (cons h0 m0)) c))))
+          (bind ((w any) (c (Ctx rt))) (if (and (p/search-sweep s) (cdr w) (not (lost? c))) (sweep c op key (p/search-room s) w f end most) (values w c))
+            (bind (go c) (before? c end)
+              (if (not (and (p/search-classic s) (cdr w) go (not (lost? c))))
+                (values (cons (car w) nil) c)
+                (bind (m c) (quick c (classic-cand) f (limit (cdr w)) end) (bind (m c) (confirm c f (car w) (classic-cand) (cdr w) m 0.9700000286102295 end nil) (values (cons (car w) (and m t)) c))))))))))
+
+  ;; Times the candidates hs until end: (best . milliseconds), with nil for the best when none beats m0.
+  (def- (scan rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (hs (list any)) (f (fn (any) (list any))) (best any) (bt any) (end int)) -> (values any (Ctx rt)) !e
+    (if (or (null hs) (lost? c))
+      (values (cons best bt) c)
+      (bind (go c) (before? c end)
+        (if (not go) (values (cons best bt) c) (bind (m c) (quick c (car hs) f (limit bt) end) (if (faster? m bt) (scan c (cdr hs) f (car hs) m end) (scan c (cdr hs) f best bt end)))))))
+
+  ;; Repeats a win of w with time mw over h with time mh: the repeated time when w wins by the factor again, else nil. twice
+  ;; tells that the first time of w must beat the repeated one of h as well.
+  (def- (confirm rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (f (fn (any) (list any))) (h any) (w any) (mh any) (mw any) (factor f64) (end int) (twice any)) -> (values any (Ctx rt)) !e
+    (bind (go c) (before? c end)
+      (if (or (lost? c) (null mw) (null mh) (not (f64< mw (smul mh factor))) (not go))
+        (values nil c)
+        (bind (r c) (quick c h f nil end)
+          (bind (go c) (before? c end)
+            (if (or (lost? c) (null r) (and twice (not (f64< mw (smul r factor)))) (not go))
+              (values nil c)
+              (bind (m c) (quick c w f nil end) (values (if (and m (f64< m (smul (if (f64< r mh) r mh) factor))) m nil) c))))))))
+
+  ;; Tries other configurations of every algorithm family within room workspace bytes: w, a pair (candidate . milliseconds),
+  ;; or a better one.
+  (def- (sweep rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (op any) (key p/LtKey) (room int) (w any) (f (fn (any) (list any))) (end int) (most int)) -> (values any (Ctx rt)) !e
+    (bind (go c) (before? c most)
+      (if (not go)
+        (values w c)
+        (let ((ty (p/lt-type (p/ltkey-dt key))))
+          (bind (gs c) (drv c 'lt-algos (list ty ty 64))
+            (bind (b c) (sweep-families c op room gs f nil (cdr w) most)
+              (if (null (car b)) (values w c) (bind (m c) (confirm c f (car w) (car b) (cdr w) (cdr b) 0.9950000047683716 end nil) (values (if m (cons (car b) m) w) c)))))))))
+  ;; Families (algorithm tiles stages splits swizzles reductions) in order.
+  (def- (sweep-families rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (op any) (room int) (gs (list any)) (f (fn (any) (list any))) (best any) (bt any) (end int)) -> (values any (Ctx rt)) !e
+    (match gs
+      ((cons (list g ts ss sk sw red) more)
+       (bind (go c) (before? c end)
+         (if (or (not go) (lost? c)) (values (cons best bt) c) (bind (b c) (sweep-configs c op room g (p/lt-configs ts ss (not (= sk 0)) (not (= sw 0)) red) f best bt end) (sweep-families c op room more f (car b) (cdr b) end)))))
+      (_ (values (cons best bt) c))))
+  ;; Configurations xs of algorithm g.
+  (def- (sweep-configs rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (op any) (room int) (g any) (xs (list any)) (f (fn (any) (list any))) (best any) (bt any) (end int)) -> (values any (Ctx rt)) !e
+    (bind (go c) (before? c end)
+      (if (or (null xs) (not go) (lost? c))
+        (values (cons best bt) c)
+        (bind (a c) (drv c 'lt-algo-set (list g (car xs)))
+          (bind (n c) (check-algo c op a room)
+            (if (null n)
+              (sweep-configs c op room g (cdr xs) f best bt end)
+              (let ((h (list 0 n a))) (bind (m c) (quick c h f (limit bt) end) (if (faster? m bt) (sweep-configs c op room g (cdr xs) f h m end) (sweep-configs c op room g (cdr xs) f best bt end))))))))))
+
+  ;; ------------------------------------------------------------------ GEMM
+
+  ;; Searches on the real output for a repeated product, whose plan uses candidate h: (settled candidate classic) when the
+  ;; search is over, (busy) when the events of an earlier one are not done, or (retry) when it could not finish.
+  (def (plain-tune rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (op any) (key p/LtKey) (h any) (ts (list any)) (wp int)) -> (values any (Ctx rt)) !e
+    (let ((s (p/lt-plain-search key (new-chip? c) (env c 'gemm-ex))) (same (list 'settled h nil)))
+      (if (or (null s) (env c 'deterministic))
+        (values same c)
+        (bind (r c) (drv c 'timer-open '(t))
+          (case r
+            (ready (bind (now c) (drv c 'clock-ns nil)
+                     (bind (d c) (drv c 'timer-drain (list (+ now 200000000)))
+                       (cond ((eq d 'late) (values '(retry) c)) ((null d) (values '(retry) (act c 'poison nil))) (t (plain-search c op key h s (lambda (x) (lt-args op key ts x (addr (nth 3 ts)) wp))))))))
+            (busy (values '(busy) c))
+            (lost (values same (act c 'poison nil)))
+            (else (values same c)))))))
+  ;; True on a Blackwell or later device.
+  (def- (new-chip? rt !e :where (CcvDriver rt !e)) ((c (Ctx rt))) -> bool !e (let ((s (env c 'sm-arch))) (and (stringp s) (>= (len s) 6) (string-eq-at s 0 "sm_") (fx>= (byte s 5) 48) (fx<= (byte s 5) 57) (fx>= (byte s 3) 49))))
+
+  ;; Times h, sets the budget from its cost, then times the classic library and the other candidates. s is
+  ;; (launches samples skip-classic).
+  (def- (plain-search rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (op any) (key p/LtKey) (h any) (s (list any)) (f (fn (any) (list any)))) -> (values any (Ctx rt)) !e
+    (let ((w (make-way t 1 (nth 1 s) (nth 0 s))))
+      (bind (t0 c) (drv c 'clock-ns nil)
+        (bind (m c) (measure c (f h) w nil (+ t0 800000000))
+          (bind (now c) (drv c 'clock-ns nil)
+            (if (or (lost? c) (null m) (<= now t0))
+              (values '(retry) c)
+              (let* ((cost0 (- now t0)) (more (and (= (nth 1 s) 3) (f64< m 2.0) (<= cost0 30000000))) (cost (if more (/ (+ (* 21 cost0) 12) 13) cost0)) (w (if more (make-way t 1 5 (nth 0 s)) w)) (end (+ t0 (p/lt-plain-budget cost))))
+                (bind ((k any) (c (Ctx rt))) (if (nth 2 s) (values nil c) (measure c (f (classic-cand)) w nil end))
+                  (if (lost? c)
+                    (values (list 'settled h nil) c)
+                    (bind (b c) (plain-rivals c op key h m w f cost end) (values (list 'settled (car b) (and k (not (lost? c)) (f64< k (smul (cdr b) 0.9950000047683716)))) c)))))))))))
+  ;; The two fastest rivals of h get two more rounds against it: (winner . milliseconds).
+  (def- (plain-rivals rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (op any) (key p/LtKey) (h any) (m any) (w Way) (f (fn (any) (list any))) (cost int) (end int)) -> (values any (Ctx rt)) !e
+    (bind (go c) (before? c end)
+      (if (not go)
+        (values (cons h m) c)
+        (bind (hs c) (lt-heur c op key 64)
+          (let ((xs (if (= (car hs) 0) (others (nth 2 h) (usable (cdr hs) (ws-limit))) nil)))
+            (bind (top c) (plain-probe c xs w f (f64* m 1.003) cost (- end (if (<= cost 100000000) (* 4 cost) 400000000)) nil nil) (plain-duels c top h w f end h m 0.998)))))))
+  ;; Candidates of hs with another algorithm than g.
+  (def- others ((g any) (hs (list any))) -> (list any) (cond ((null hs) nil) ((equal g (nth 2 (car hs))) (others g (cdr hs))) (t (cons (car hs) (others g (cdr hs))))))
+  ;; Times hs until end; a and b are the two fastest pairs (milliseconds . candidate) below cap so far.
+  (def- (plain-probe rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (hs (list any)) (w Way) (f (fn (any) (list any))) (cap f64) (cost int) (end int) (a any) (b any)) -> (values any (Ctx rt)) !e
+    (if (or (null hs) (lost? c))
+      (values (list a b) c)
+      (bind (now c) (drv c 'clock-ns nil)
+        (if (>= (+ now cost) end)
+          (values (list a b) c)
+          (bind (m c) (measure c (f (car hs)) w nil end)
+            (cond
+              ((not (and m (f64< m cap) (or (null b) (f64< m (car b))))) (plain-probe c (cdr hs) w f cap cost end a b))
+              ((or (null a) (f64< m (car a))) (plain-probe c (cdr hs) w f cap cost end (cons m (car hs)) a))
+              (t (plain-probe c (cdr hs) w f cap cost end a (cons m (car hs))))))))))
+  ;; Runs each of xs in the order h x x h; the smallest ratio of times below ratio wins. best is the winner with time bt.
+  (def- (plain-duels rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (xs (list any)) (h any) (w Way) (f (fn (any) (list any))) (end int) (best any) (bt any) (ratio f64)) -> (values any (Ctx rt)) !e
+    (if (or (null xs) (null (car xs)) (lost? c))
+      (values (cons best bt) c)
+      (let ((x (cdr (car xs))))
+        (bind (ms c) (rounds c (each-args f (list h x x h)) w end nil)
+          (if (lost? c)
+            (values (cons best bt) c)
+            (match ms
+              ((list a b d e)
+               (let* ((mine (f64+ a e)) (its (f64+ b d)) (r (f64/ its mine))) (if (f64< r ratio) (plain-duels c (cdr xs) h w f end x (f32-round (f64* 0.5 its)) r) (plain-duels c (cdr xs) h w f end best bt ratio))))
+              (_ (plain-duels c (cdr xs) h w f end best bt ratio))))))))
+  ;; Arguments of every candidate.
+  (def- each-args ((f (fn (any) (list any))) (hs (list any))) -> (list any) (if (null hs) nil (cons (f (car hs)) (each-args f (cdr hs)))))
+  ;; Times of the runs, or nil when one fails or the clock passes end.
+  (def- (rounds rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (as (list any)) (w Way) (end int) (acc (list any))) -> (values any (Ctx rt)) !e
+    (if (null as)
+      (values (reverse acc) c)
+      (bind (go c) (before? c end)
+        (if (not go) (values nil c) (bind (m c) (measure c (car as) w nil end) (bind (go c) (before? c end) (if (and m go (not (lost? c))) (rounds c (cdr as) w end (cons m acc)) (values nil c))))))))
+
+  ;; ------------------------------------------------------------------ VIT_GEMM
+
+  ;; Runs a product n times and ignores failures.
+  (def (run-all rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (n i64) (args (list any))) -> (Ctx rt) !e (if (fx<= n 0) c (bind (_r c) (run-n c 1 args) (run-all c (fx- n 1) args))))
+
+  ;; Fastest of the candidates hs, all usable, and of the configurations within room workspace bytes, on the real output; nil
+  ;; when none runs. ty is the type of both operands and to that of the result.
+  (def (vit-tune rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (op any) (hs (list any)) (room int) (ty i64) (to i64) (f (fn (any) (list any)))) -> (values any (Ctx rt)) !e
+    (if (null hs)
+      (values nil c)
+      (let ((c (act (run-all c 12 (f (car hs))) 'wait nil)))
+        (bind (b c) (vit-first c hs f nil nil)
+          (let ((s (env c "env:ALIEN_ML_VIT_GEMM_SWEEP")))
+            (if (or (null (car b)) (and (stringp s) (string-eq-at s 0 "0"))) (values (car b) c) (vit-sweep c op room ty to b f)))))))
+  ;; Times the candidates of the library: (best . milliseconds).
+  (def- (vit-first rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (hs (list any)) (f (fn (any) (list any))) (best any) (bt any)) -> (values any (Ctx rt)) !e
+    (if (null hs) (values (cons best bt) c) (bind (m c) (vit-time c (f (car hs)) 7 nil nil) (if (faster? m bt) (vit-first c (cdr hs) f (car hs) m) (vit-first c (cdr hs) f best bt)))))
+  ;; Mean time of reps runs after two untimed ones, nil after a failure, or late once the clock reaches end. With bail the
+  ;; second untimed run is timed as well and ends the measurement when it takes longer.
+  (def- (vit-time rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (args (list any)) (reps i64) (bail any) (end any)) -> (values any (Ctx rt)) !e
+    (bind (r c) (vit-runs c 1 args end)
+      (if (not (equal r 0))
+        (values (if (eq r 'late) r nil) c)
+        (bind ((r any) (c (Ctx rt))) (if bail (drv c 'timer-start nil) (values 0 c))
+          (bind ((r any) (c (Ctx rt))) (if (equal r 0) (vit-runs c 1 args end) (values 1 c))
+            (if (not (equal r 0))
+              (values (if (eq r 'late) r nil) c)
+              (bind ((m any) (c (Ctx rt))) (if bail (drv c 'timer-stop '(nil)) (values nil c))
+                (bind ((go any) (c (Ctx rt))) (if bail (before? c end) (values t c))
+                  (cond
+                    ((not go) (values 'late c))
+                    ((and bail (not (and m (not (f64> m bail))))) (values nil c))
+                    (t (bind (r c) (drv c 'timer-start nil)
+                         (bind ((r any) (c (Ctx rt))) (if (equal r 0) (vit-runs c reps args end) (values 1 c))
+                           (if (not (equal r 0)) (values (if (eq r 'late) r nil) c) (bind (m c) (drv c 'timer-stop '(nil)) (values (if (and m (p/fin? m)) (f32-round (f64/ m (f64 reps))) nil) c)))))))))))))))
+  ;; Runs a product n times, each before end: 0, late, or the code of a failure.
+  (def- (vit-runs rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (n i64) (args (list any)) (end any)) -> (values any (Ctx rt)) !e
+    (if (fx<= n 0) (values 0 c) (bind (go c) (before? c end) (if (not go) (values 'late c) (bind (rc c) (run-n c 1 args) (if (equal rc 0) (vit-runs c (fx- n 1) args end) (values rc c)))))))
+
+  ;; Screens the configurations of every family against b, keeps the six fastest and times those again. The search takes a
+  ;; second unless a setting says otherwise, and its last part is for the repeats.
+  (def- (vit-sweep rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (op any) (room int) (ty i64) (to i64) (b any) (f (fn (any) (list any)))) -> (values any (Ctx rt)) !e
+    (let ((ms (p/vit-sweep-ms (env c "env:ALIEN_ML_VIT_GEMM_SWEEP_MS"))))
+      (bind (t0 c) (drv c 'clock-ns nil)
+        (let* ((end (+ t0 (* 1000000 ms))) (most (- end (if (>= ms 750) 150000000 (* 200000 ms)))))
+          (bind (gs c) (drv c 'lt-algos (list ty to 128))
+            (if (null gs)
+              (values (car b) c)
+              (bind (ks c) (screen-families c op room gs (= to 14) f most (list 0 (cdr b) nil)) (vit-finals c (exchange-sort (nth 2 ks)) f end b))))))))
+  ;; Screens the families gs. The state is (measurements best-time kept), where kept lists (milliseconds . candidate), or the
+  ;; same with stop in front once the search must end.
+  (def- (screen-families rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (op any) (room int) (gs (list any)) (bf any) (f (fn (any) (list any))) (end int) (st (list any))) -> (values any (Ctx rt)) !e
+    (match gs
+      ((cons (list g ts ss sk sw red) more)
+       (bind (st c) (screen-configs c op room g (p/vit-configs ts ss (not (= sk 0)) (not (= sw 0)) red bf) f end st) (if (eq (car st) 'stop) (values (cdr st) c) (screen-families c op room more bf f end st))))
+      (_ (values st c))))
+  ;; Screens configurations xs of algorithm g.
+  (def- (screen-configs rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (op any) (room int) (g any) (xs (list any)) (f (fn (any) (list any))) (end int) (st (list any))) -> (values any (Ctx rt)) !e
+    (if (null xs)
+      (values st c)
+      (bind (go c) (before? c (+ end 1))
+        (if (or (>= (car st) 1024) (not go))
+          (values (cons 'stop st) c)
+          (bind (a c) (drv c 'lt-algo-set (list g (car xs)))
+            (bind (n c) (check-algo c op a room)
+              (if (null n)
+                (screen-configs c op room g (cdr xs) f end st)
+                (bind (go c) (before? c end)
+                  (if (not go)
+                    (values (cons 'stop st) c)
+                    (let ((h (list 0 n a)) (best (nth 1 st)))
+                      (bind (m c) (vit-time c (f h) 3 (if (f64> best 0.0) (smul best 1.350000023841858) nil) end)
+                        (if (eq m 'late) (values (cons 'stop st) c) (screen-configs c op room g (cdr xs) f end (list (+ 1 (car st)) (if (faster? m best) m best) (if m (keep-six (nth 2 st) m h) (nth 2 st))))))))))))))))
+  ;; Adds a time to the kept ones; a seventh replaces the first slowest one when it is faster.
+  (def- keep-six ((ks (list any)) (m f64) (h any)) -> (list any)
+    (if (< (length ks) 6) (append ks (list (cons m h))) (let ((w (slowest (cdr ks) (car (car ks))))) (if (f64< m w) (swap-first ks w (cons m h)) ks))))
+  (def- slowest ((ks (list any)) (w f64)) -> f64 (cond ((null ks) w) ((f64> (car (car ks)) w) (slowest (cdr ks) (car (car ks)))) (t (slowest (cdr ks) w))))
+  (def- swap-first ((ks (list any)) (w f64) (x any)) -> (list any) (cond ((null ks) nil) ((f64= (car (car ks)) w) (cons x (cdr ks))) (t (cons (car ks) (swap-first (cdr ks) w x)))))
+  ;; Sorts by time with the exchanges of the C runtime, which fixes the order of equal times.
+  (def- exchange-sort ((ks (list any))) -> (list any) (if (null ks) nil (let ((r (exchange (car ks) (cdr ks) nil))) (cons (car r) (exchange-sort (cdr r))))))
+  (def- exchange ((x any) (ys (list any)) (acc (list any))) -> (list any)
+    (cond ((null ys) (cons x (reverse acc))) ((f64< (car (car ys)) (car x)) (exchange (car ys) (cdr ys) (cons x acc))) (t (exchange x (cdr ys) (cons (car ys) acc)))))
+
+  ;; Times the kept configurations ks again until end and gives the best candidate, b being the one to beat, or nil when every
+  ;; candidate failed. Without a repeated time the screening times decide.
+  (def- (vit-finals rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (ks (list any)) (f (fn (any) (list any))) (end int) (b any)) -> (values any (Ctx rt)) !e
+    (bind (r c) (vit-repeat c ks f end b nil nil)
+      (match r
+        ((list b any? failed) (values (car (if any? b (by-screening ks b failed))) c))
+        (_ (values nil c)))))
+  ;; Repeats: (best-pair any-time failed-algorithms). top is the fastest repeated pair; the pair b holds a nil candidate after
+  ;; its own algorithm failed.
+  (def- (vit-repeat rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (ks (list any)) (f (fn (any) (list any))) (end int) (b any) (top any) (failed (list any))) -> (values any (Ctx rt)) !e
+    (bind (go c) (before? c end)
+      (if (or (null ks) (not go))
+        (values (list b top failed) c)
+        (let ((h (cdr (car ks))))
+          (bind (m c) (vit-time c (f h) 7 nil end)
+            (cond
+              ((eq m 'late) (values (list b top failed) c))
+              ((null m) (vit-repeat c (cdr ks) f end (if (and (car b) (equal (nth 2 h) (nth 2 (car b)))) (or top (cons nil nil)) b) top (cons (nth 2 h) failed)))
+              (t (vit-repeat c (cdr ks) f end (if (faster? m (cdr b)) (cons h m) b) (if (faster? m (if top (cdr top) nil)) (cons h m) top) failed))))))))
+  ;; Best pair by the screening times of the algorithms that did not fail.
+  (def- by-screening ((ks (list any)) (b any) (failed (list any))) -> any
+    (cond ((null ks) b) ((and (not (member (nth 2 (cdr (car ks))) failed)) (faster? (car (car ks)) (cdr b))) (by-screening (cdr ks) (cons (cdr (car ks)) (car (car ks))) failed)) (t (by-screening (cdr ks) b failed))))
+
+  ;; ------------------------------------------------------------------ FP4 and FP8 products
+
+  ;; Mean time of reps runs, or nil. low is the smallest time that counts.
+  (def- (batch rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (args (list any)) (reps i64)) -> (values any (Ctx rt)) !e
+    (bind (r c) (drv c 'timer-start nil)
+      (bind ((r any) (c (Ctx rt))) (if (equal r 0) (run-n c reps args) (values 1 c))
+        (if (not (equal r 0)) (values nil c) (bind (m c) (drv c 'timer-stop '(nil)) (values (if (real? m) (f32-round (f64/ m (f64 reps))) nil) c))))))
+  ;; Inserts the pair x of (milliseconds . candidate) into at most n ascending pairs.
+  (def- rank ((xs (list any)) (x any) (n i64)) -> (list any)
+    (cond ((fx<= n 0) nil) ((null xs) (list x)) ((f64< (car x) (car (car xs))) (cons x (first-n xs (fx- n 1)))) (t (cons (car xs) (rank (cdr xs) x (fx- n 1))))))
+  (def- first-n ((xs (list any)) (n i64)) -> (list any) (if (or (null xs) (fx<= n 0)) nil (cons (car xs) (first-n (cdr xs) (fx- n 1)))))
+
+  ;; Best of the candidates hs of an FP4 product with search s from fp4-search. f forms the arguments from a candidate and the
+  ;; address of the private output. When the last trials cannot be waited for, the session is lost and the caller must stop.
+  (def (fp4-tune rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (hs (list any)) (lim int) (s any) (f (fn (any any) (list any)))) -> (values any (Ctx rt)) !e
+    (let ((ok (usable hs lim)))
+      (match (if (and ok (cdr hs) (not (env c 'deterministic))) s nil)
+        ((list bytes warm probe final first?)
+         (bind (r c) (drv c 'timer-open '(nil))
+           (bind ((q any) (c (Ctx rt))) (if (eq r 'ready) (drv c 'alloc (list bytes)) (values nil c))
+             (if (null q)
+               (values (car ok) c)
+               (let* ((g (lambda (h) (f h q))) (c (run-all c warm (g (car ok)))) (c (if (> warm 0) (act c 'wait nil) c)))
+                 (bind (t0 c) (drv c 'clock-ns nil)
+                   (bind (top c) (fp4-probe c ok g probe (if (fits? (car hs) lim) (car ok) nil) (+ t0 800000001) nil)
+                     (bind (b c) (fp4-finals c (if first? (with-cand top (car ok)) top) g final nil nil) (bind (_rc c) (release c (list q)) (values (or b (car ok)) c))))))))))
+        (_ (values (car ok) c)))))
+  ;; Four fastest of hs by one batch each. The clock counts for all but the first offer of the library.
+  (def- (fp4-probe rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (hs (list any)) (g (fn (any) (list any))) (reps i64) (free any) (end int) (top (list any))) -> (values any (Ctx rt)) !e
+    (if (null hs)
+      (values top c)
+      (bind ((go any) (c (Ctx rt))) (if free (values t c) (before? c end))
+        (if (not go)
+          (values top c)
+          (bind (r c) (run-n c 1 (g (car hs))) (bind ((m any) (c (Ctx rt))) (if (equal r 0) (batch c (g (car hs)) reps) (values nil c)) (fp4-probe c (cdr hs) g reps nil end (if m (rank top (cons m (car hs)) 4) top))))))))
+  ;; Pairs top with candidate h among them, in the last place when it is missing.
+  (def- with-cand ((top (list any)) (h any)) -> (list any) (if (has-algo? (nth 2 h) (seconds top)) top (append (first-n top 3) (list (cons 0.0 h)))))
+  (def- seconds ((xs (list any))) -> (list any) (if (null xs) nil (cons (cdr (car xs)) (seconds (cdr xs)))))
+  ;; Fastest of the pairs top by the median of three batches, or nil.
+  (def- (fp4-finals rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (top (list any)) (g (fn (any) (list any))) (reps i64) (best any) (bt any)) -> (values any (Ctx rt)) !e
+    (if (null top)
+      (values best c)
+      (let ((h (cdr (car top))))
+        (bind (r c) (run-n c 1 (g h))
+          (bind ((ms any) (c (Ctx rt))) (if (equal r 0) (batches c (g h) reps 3 nil) (values nil c)) (let ((m (if ms (median ms) nil))) (if (faster? m bt) (fp4-finals c (cdr top) g reps h m) (fp4-finals c (cdr top) g reps best bt))))))))
+  ;; Times of n batches, or nil when one fails.
+  (def- (batches rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (args (list any)) (reps i64) (n i64) (acc (list any))) -> (values any (Ctx rt)) !e
+    (if (fx= n 0) (values acc c) (bind (m c) (batch c args reps) (if m (batches c args reps (fx- n 1) (cons m acc)) (values nil c)))))
+
+  ;; Best of the candidates hs of an FP8 product with search s from fp8-search, or nil to keep the plan. ws tells that there is
+  ;; a workspace. f and the end of the trials are as for fp4-tune.
+  (def (fp8-tune rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (hs (list any)) (ws any) (s any) (f (fn (any any) (list any)))) -> (values any (Ctx rt)) !e
+    (match (if (cdr hs) s nil)
+      ((list bytes large most warm probe reps)
+       (bind (r c) (drv c 'timer-open '(nil))
+         (bind ((q any) (c (Ctx rt))) (if (eq r 'ready) (drv c 'alloc (list bytes)) (values nil c))
+           (if (null q)
+             (values nil c)
+             (let* ((lim (if ws (ws-limit) 0)) (ok (usable hs lim)))
+               (bind (t0 c) (drv c 'clock-ns nil)
+                 (bind ((b any) (c (Ctx rt))) (if (null ok) (values nil c) (fp8-search c (car ok) (usable (first-n hs most) lim) (lambda (h) (f h q)) large warm probe reps (+ t0 750000000))) (bind (_rc c) (release c (list q)) (values b c)))))))))
+      (_ (values nil c))))
+  ;; Warms up, probes the candidates hs and lets the fastest ones meet the base, which is the first candidate h0 when it was
+  ;; timed.
+  (def- (fp8-search rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (h0 any) (hs (list any)) (g (fn (any) (list any))) (large any) (warm i64) (probe i64) (reps i64) (end int)) -> (values any (Ctx rt)) !e
+    (bind (r c) (fp8-probe (fp8-warm c (g h0) warm end nil) hs h0 g probe (if large 3 4) end nil nil nil)
+      (match r
+        ((list top seen base)
+         (if (null top)
+           (values (if seen h0 nil) c)
+           (let ((b (if base h0 (cdr (car top))))) (fp8-duels c top b g (and large base) base reps end b (if large 1.0030000209808350 1.0019999742507935)))))
+        (_ (values nil c)))))
+  ;; Runs a product up to n times before end and waits for it.
+  (def- (fp8-warm rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (args (list any)) (n i64) (end int) (ran any)) -> (Ctx rt) !e
+    (bind ((go any) (c (Ctx rt))) (if (fx= n 0) (values nil c) (before? c end))
+      (cond
+        (go (bind (_r c) (run-n c 1 args) (fp8-warm c args (fx- n 1) end t)))
+        (ran (act c 'wait nil))
+        (t c))))
+  ;; Probes: (fastest-pairs h0-was-timed time-of-h0).
+  (def- (fp8-probe rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (hs (list any)) (h0 any) (g (fn (any) (list any))) (reps i64) (n i64) (end int) (top (list any)) (seen any) (base any)) -> (values any (Ctx rt)) !e
+    (bind (go c) (before? c end)
+      (if (or (null hs) (not go))
+        (values (list top seen base) c)
+        (let* ((h (car hs)) (own (equal (nth 2 h) (nth 2 h0))))
+          (bind (r c) (run-n c 1 (g h))
+            (bind ((go any) (c (Ctx rt))) (if (equal r 0) (before? c end) (values t c))
+              (cond
+                ((not go) (values (list top seen base) c))
+                ((not (equal r 0)) (fp8-probe c (cdr hs) h0 g reps n end top seen base))
+                (t (bind (m c) (batch c (g h) reps)
+                     (if (null m)
+                       (fp8-probe c (cdr hs) h0 g reps n end top seen base)
+                       (bind (go c) (before? c end) (if (not go) (values (list top (or seen own) base) c) (fp8-probe c (cdr hs) h0 g reps n end (rank top (cons m h) n) (or seen own) (if own m base))))))))))))))
+  ;; Two rounds of base x x base for every pair of top; the largest gain above gain wins. Of the large products only a time
+  ;; near that of the base is worth it.
+  (def- (fp8-duels rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (top (list any)) (base any) (g (fn (any) (list any))) (near any) (bt any) (reps i64) (end int) (best any) (gain f64)) -> (values any (Ctx rt)) !e
+    (bind (go c) (before? c end)
+      (if (or (null top) (not go))
+        (values best c)
+        (let ((h (cdr (car top))))
+          (if (or (equal (nth 2 h) (nth 2 base)) (and near (not (f64< (car (car top)) (smul bt 1.0030000209808350)))))
+            (fp8-duels c (cdr top) base g near bt reps end best gain)
+            (bind (ms c) (fp8-rounds c (each-args g (list base h h base base h h base)) reps end nil)
+              (let ((x (duel-gain ms))) (if (f64> x gain) (fp8-duels c (cdr top) base g near bt reps end h x) (fp8-duels c (cdr top) base g near bt reps end best gain)))))))))
+  ;; Times of the runs, or nil when one fails or the clock passes end.
+  (def- (fp8-rounds rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (as (list any)) (reps i64) (end int) (acc (list any))) -> (values any (Ctx rt)) !e
+    (if (null as)
+      (values (reverse acc) c)
+      (bind (go c) (before? c end) (if (not go) (values nil c) (bind (m c) (batch c (car as) reps) (bind (go c) (before? c end) (if (and m go) (fp8-rounds c (cdr as) reps end (cons m acc)) (values nil c))))))))
+  ;; Ratio of the two middle times of the base to those of its rival, 0 without times.
+  (def- duel-gain ((ms any)) -> f64
+    (match ms ((list a b d e a2 b2 d2 e2) (let ((mid (lambda (xs) (let ((s (sorted xs))) (f64+ (nth 1 s) (nth 2 s)))))) (f32-round (f64/ (mid (list a e a2 e2)) (mid (list b d b2 d2)))))) (_ 0.0))))

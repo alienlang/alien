@@ -1,0 +1,830 @@
+;;; ext/ml/rt_aln/cuda/cuda_core_vision_ops_plan.aln -- Pure planners for embedding training, loaded kernels and two fused APIs.
+;;;
+;;; Four parts, each run by cuda_core_vision_ops.aln:
+;;;   embedding tables   the sparse backward pass with its Adagrad update, table quantization, and the batched table and
+;;;                      copy helpers of the plan executor
+;;;   loaded kernels     arguments of KERNEL_LOAD and KERNEL_LAUNCH, the scan of PTX text, and launch validation
+;;;   SwishLN            checks and launches of the fused normalization, forward and backward
+;;;   FP8 products       every option of the 8-bit float product: transposes, epilogues, scale modes, residual and maxima
+;;; Tensors are the Ten records of cuda_core_vision_plan.aln. Integers are unbounded, so a size never wraps: it is compared
+;;; with the 64-bit limit instead. Pure (--caps none).
+
+(module cuda_core_vision_ops_plan
+  (import cuda_core_vision_plan :as p)
+  (export parse-handle scalar-bits tbe-bwd-parse tbe-bwd-plan tbe-bwd-launches sr-step-key BwdPlan bwdplan-rows-cap
+          bwdplan-cap bwdplan-tb bwdplan-grads bwdplan-cnt bwdplan-total bwdplan-gbytes tbe-pack-plan tbe-pack EmbTable
+          make-embtable RwadTable make-rwadtable emb-tables-bytes rwad-tables-bytes rwad-blocks copy-steps Kern make-kern
+          kern-id kern-ptx kern-name kern-bx kern-by kern-bz kern-sha kern-mod kern-fn kern-with-dyn kernel-load-parse
+          kernel-key ptx-entry-params kernel-launch-parse kernel-arg-parse smem-check smem-error launch-error kernel-cells
+          kernel-list-text SwishFwd make-swishfwd SwishBwd make-swishbwd swishbwd-m swishbwd-d swish-fwd-check
+          swish-fwd-tens-check swish-fwd-launch swish-bwd-check swish-bwd-tens-check swish-bwd-launches swish-handles
+          swish-names Fp8Gemm make-fp8gemm fp8gemm-m fp8gemm-n fp8gemm-k fp8gemm-c fp8gemm-d fp8gemm-amax fp8gemm-alpha
+          fp8gemm-beta fp8gemm-scale-a fp8gemm-scale-b fp8gemm-a-dt fp8gemm-b-dt fp8-desc-check fp8-tens-check
+          fp8-addressed fp8-handles fp8-names fp8-routes Fp8Route fp8route-path fp8route-attrs fp8route-layouts
+          fp8route-dense fp8route-post fp8route-flags fp8route-clear fp8-transposes fp8-buffers fp8-bindings
+          fp8-post-launch fp8gemm-a fp8gemm-b fp8gemm-trans-a fp8gemm-trans-b fp8-expand)
+
+  ;; ------------------------------------------------------------------ shared
+
+  ;; Largest signed 64-bit integer.
+  (def i64-max () -> int 9223372036854775807)
+  ;; True when lo <= x <= hi.
+  (def- within ((x int) (lo int) (hi int)) -> bool (and (<= lo x) (<= x hi)))
+  ;; x rounded up to a multiple of 256.
+  (def- up256 ((x int)) -> int (* 256 (p/div-up x 256)))
+  ;; (f x) for every x.
+  (def- each ((f (fn (any) any)) (xs (list any))) -> (list any) (if (null xs) nil (cons (f (car xs)) (each f (cdr xs)))))
+  ;; True when pred holds for every x.
+  (def- all? ((pred (fn (any) any)) (xs (list any))) -> bool (cond ((null xs) t) ((pred (car xs)) (all? pred (cdr xs))) (t nil)))
+  ;; A refusal: (err code . message).
+  (def- no ((code str) (msg str)) -> any (cons 'err (cons code msg)))
+  ;; 1 for true, 0 for false.
+  (def- bit ((x any)) -> i64 (if x 1 0))
+  ;; Dtype of an optional tensor, or -1.
+  (def- dt? ((x any)) -> i64 (if (p/ten-p x) (p/ten-dt x) -1))
+  ;; Bytes in use of a tensor, 0 when absent.
+  (def- blen? ((x any)) -> int (if (p/ten-p x) (p/ten-blen x) 0))
+  ;; True when the byte ranges of two present tensors with contents meet.
+  (def- meet? ((a any) (b any)) -> bool
+    (and (> (blen? a) 0) (> (blen? b) 0) (< (p/ten-ptr a) (+ (p/ten-ptr b) (p/ten-blen b))) (< (p/ten-ptr b) (+ (p/ten-ptr a) (p/ten-blen a)))))
+
+  ;; True for the text of a handle, with or without the prefix h: of the batch language.
+  (def handle-text? ((s str)) -> bool (not (null (parse-handle s))))
+  ;; Handle of such a text, or nil.
+  (def parse-handle ((s str)) -> any (p/parse-u64 (if (and (fx>= (len s) 2) (string-eq-at s 0 "h:")) (sub s 2 (len s)) s)))
+
+  ;; ------------------------------------------------------------------ scalar arguments
+
+  ;; Value of the digits s[i, n) in a base of at most 16, or nil. Every number from 2^64 on reads as 2^65 - 1.
+  (def- digits-in ((s str) (i i64) (n i64) (base i64) (acc int)) -> any
+    (if (fx>= i n)
+      acc
+      (let* ((c (byte s i)) (l (fxor c 32)) (v (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48)) ((and (fx>= l 97) (fx<= l 102)) (fx- l 87)) (t 16))))
+        (if (fx>= v base) nil (digits-in s (fx+ i 1) n base (if (> acc 18446744073709551615) acc (let ((x (+ (* base acc) v))) (if (> x 18446744073709551615) 36893488147419103231 x))))))))
+
+  ;; Bits of a finite double rounded once to a float with mb mantissa bits, exponent bias eb and sign bit sb, ties to even.
+  (def- narrow ((x f64) (mb i64) (eb i64) (sb int)) -> int
+    (let* ((u (f64->bits x)) (s (if (>= u 9223372036854775808) sb 0)) (m (mod u 9223372036854775808)) (e (- (/ m 4503599627370496) 1023))
+           (sig (+ 4503599627370496 (mod m 4503599627370496))) (sh (- 52 mb)) (sh (if (< e (- 1 eb)) (+ sh (- (- 1 eb) e)) sh)))
+      (cond
+        ((< m 4503599627370496) s)
+        ((> sh 54) s)
+        (t (let* ((d (pow2 sh)) (q (/ sig d)) (r (* 2 (mod sig d))) (q (if (or (> r d) (and (= r d) (= (mod q 2) 1))) (+ q 1) q)) (one (pow2 mb)) (top (* one (+ eb (+ eb 1))))
+                  (v (if (< e (- 1 eb)) q (+ (* one (- (+ e eb) 1)) q))))
+             (+ s (if (>= v top) top v)))))))
+  ;; 2 to the power k.
+  (def- pow2 ((k int)) -> int (if (<= k 0) 1 (* 2 (pow2 (- k 1)))))
+
+  ;; Pattern (sign . kind) of the words for infinity and not-a-number, where kind is inf or the payload of nan(payload), 0 when
+  ;; that is no complete C integer; nil for other text.
+  (def- special ((s str)) -> any
+    (let* ((neg (string-eq-at s 0 "-")) (b (string-downcase (if (or neg (string-eq-at s 0 "+")) (sub s 1 (len s)) s))) (e (fx- (len b) 1)))
+      (cond
+        ((or (equal b "inf") (equal b "infinity")) (cons neg 'inf))
+        ((equal b "nan") (cons neg 0))
+        ((and (string-eq-at b 0 "nan(") (fx>= e 4) (fx= (byte b e) 41) (fx= (word-end b 4) e))
+         (let* ((oct (fx= (byte b 4) 48)) (hx (and oct (fx> e 6) (fx= (byte b 5) 120)))) (cons neg (or (digits-in b (if hx 6 4) e (cond (hx 16) (oct 8) (t 10)) 0) 0))))
+        (t nil))))
+  ;; Index of the first byte of s from i on that is no lowercase letter, digit or underscore.
+  (def- word-end ((s str) (i i64)) -> i64
+    (let ((c (if (fx< i (len s)) (byte s i) 0))) (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95)) (word-end s (fx+ i 1)) i)))
+
+  ;; Bits of a scalar argument in the low bytes of a 64-bit word, or nil. Integers must fit their dtype and any bool other
+  ;; than 0 is 1. A float may be a decimal or hexadecimal number, a word such as inf, or its own bits as a full-width
+  ;; hexadecimal number: 0x3f800000 is 1.0 for fp32, while 0x1p-3 is 0.125. This is rt_parse_scalar_val of the C runtime.
+  (def scalar-bits ((dt i64) (s str)) -> any
+    (case dt
+      (2 (let ((v (p/parse-i64 s))) (if (and v (within v -2147483648 2147483647)) (mod v 4294967296) nil)))
+      (3 (let ((v (p/parse-u64 s))) (if (and v (< v 4294967296)) v nil)))
+      (4 (let ((v (p/parse-i64 s))) (if v (mod v 18446744073709551616) nil)))
+      (5 (p/parse-u64 s))
+      (6 (let ((v (p/parse-i64 s))) (if v (if (= v 0) 0 1) nil)))
+      (9 (let ((v (p/parse-i64 s))) (if (and v (within v 0 255)) v nil)))
+      (else
+       (let* ((n (len s)) (hx (and (fx> n 2) (fx= (byte s 0) 48) (fx= (fxor (byte s 1) 32) 120))) (raw (if (and hx (fx= n (case dt (1 18) (0 10) (else 6)))) (digits-in s 2 n 16 0) nil)))
+         (if raw raw (float-bits dt s))))))
+  ;; Bits of a float argument that is not its own pattern, or nil. A number that is not zero but too small for the dtype it
+  ;; is read in (fp32, else fp64) is refused, and so is one that is too large. Only 16-bit floats are rounded from fp64.
+  (def- float-bits ((dt i64) (s str)) -> any
+    (let ((sp (special s)))
+      (if sp
+        (let ((k (case dt (1 '(9223372036854775808 9218868437227405312 9221120237041090560 1)) (0 '(2147483648 2139095040 2143289344 536870912)) (7 '(32768 31744 32256 4398046511104)) (else '(32768 32640 32704 35184372088832)))))
+          (+ (if (car sp) (nth 0 k) 0) (if (eq (cdr sp) 'inf) (nth 1 k) (+ (nth 2 k) (if (= dt 0) (mod (cdr sp) 4194304) (/ (mod (cdr sp) 2251799813685248) (nth 3 k)))))))
+        (let ((b (p/number-bits s (= dt 0)))) (cond ((or (null b) (= dt 0) (= dt 1)) b) ((= dt 7) (narrow (bits->f64 b) 10 15 32768)) (t (narrow (bits->f64 b) 7 127 32768)))))))
+
+  ;; ------------------------------------------------------------------ embedding training
+
+  ;; Arguments of TBE_BWD_ADAGRAD, or with sr of TBE_BWD_ADAGRAD_SR: (handles weights-handle integers), where the integers
+  ;; are B T D mode in-place, and with sr also the rounding mode, seed and step. A refusal otherwise. Handles 0 to 5 are
+  ;; weights, accumulator, gradient, row offsets, indices and bag offsets.
+  (def tbe-bwd-parse ((v str) (a (vec str)) (sr any)) -> any
+    (let ((bad (lambda (what) (no "ERR_PARSE" (cat "bad " v what)))))
+      (if (not (fx= (len a) (if sr 18 15)))
+        (no "ERR_PARSE" (cat v " expects " (if sr "18" "15") " args"))
+        (let ((hs (each (lambda (i) (parse-handle (at a i))) '(0 1 2 3 4 5))) (w (at a 6)))
+          (cond
+            ((member nil hs) (bad " handle args"))
+            ((and (not (equal w "none")) (not (handle-text? w))) (bad " psw handle"))
+            (t (let* ((d (each (lambda (i) (p/parse-i64 (at a i))) (if sr '(7 8 9 13 14 15) '(7 8 9 13 14)))) (u (if sr (each (lambda (i) (p/parse-u64 (at a i))) '(16 17)) nil))
+                      (flag? (lambda (x) (or (= x 0) (= x 1)))))
+                 (if (or (member nil d) (member nil u) (not (all? flag? (cdr (cdr (cdr d))))))
+                   (bad " scalar args")
+                   (list hs (if (equal w "none") nil (parse-handle w)) (append d u))))))))))
+
+  ;; Checked sizes of a backward pass: table rows, distinct rows at most, hash slots, bags, and the byte offsets of its
+  ;; scratch parts (hash keys start at 0), its total and the bytes of the gradient part.
+  (struct BwdPlan (rows int) (rows-cap int) (cap int) (tb int) (vals int) (rowids int) (grads int) (cnt int) (total int) (gbytes int))
+
+  ;; True when x and y share a slot or bytes.
+  (def- shares? ((x any) (y any)) -> bool (and (p/ten-p x) (p/ten-p y) (or (p/same? x y) (meet? x y))))
+  ;; True when a finite binary64 value fits binary32 and is at least 0, or above 0 when pos is set, there and in binary64.
+  (def- rate? ((x f64) (pos any)) -> bool (and (p/fin? x) (not (f64> x 3.4028234663852886e38)) (if pos (f64> x 0.0) (not (f64< x 0.0)))))
+
+  ;; Checks a sparse backward pass over ts, the tensors in handle order plus the weights of the samples: a BwdPlan or a
+  ;; refusal. An absent offset or index tensor is a stale handle. ro holds a true value for each tensor that refuses writes;
+  ;; d is (B T D mode) and fs the learning rate, epsilon and decay. A grid, hash or scratch that is too large is reported
+  ;; as (late . refusal), because the specialized kernels run first and may not need it.
+  (def tbe-bwd-plan ((ts (list any)) (ro (list any)) (d (list any)) (fs (list f64))) -> any
+    (match (list ts d)
+      ((list (list w acc dout off ix bo pw) (list b nt dd _mode))
+       (let* ((what "TBE_BWD_ADAGRAD") (bad (lambda (m) (no "ERR_INVALID_ARG" m))) (lr (nth 0 fs)) (eps (nth 1 fs)) (wd (nth 2 fs)))
+         (cond
+           ((or (not (member (dt? w) '(0 7 8))) (not (= (dt? acc) 0)) (not (= (dt? dout) 0)) (car ro) (cadr ro) (<= dd 0) (not (rate? lr nil)) (not (rate? eps t)) (not (rate? wd nil))) (bad "invalid CUDA TBE_BWD_ADAGRAD args"))
+           ((f64= (f32-round eps) 0.0) (bad "invalid narrowed TBE_BWD_ADAGRAD args"))
+           ((or (shares? w acc) (shares? w dout) (shares? acc dout) (shares? off w) (shares? off acc) (shares? ix w) (shares? ix acc) (shares? bo w) (shares? bo acc)) (bad "TBE_BWD_ADAGRAD in_place handles must not alias"))
+           ((or (null off) (null ix) (null bo)) (no "ERR_STALE_HANDLE" (cat "stale " what " CSR handle")))
+           (t (let ((e (p/csr-err what (list off ix bo pw) b nt)) (tb (* b nt)))
+                (cond
+                  (e e)
+                  ((or (> (* tb dd) (i64-max)) (< (p/ten-numel dout) (* tb dd))) (no "ERR_RANGE" "TBE_BWD_ADAGRAD dout shape mismatch"))
+                  ((or (shares? pw w) (shares? pw acc)) (bad "TBE_BWD_ADAGRAD psw must not alias updated state"))
+                  (t (bwd-layout tb dd (p/ten-numel ix) (let ((r (/ (p/ten-numel w) dd))) (if (< (p/ten-numel acc) r) (p/ten-numel acc) r))))))))))
+      (_ (no "ERR_INVALID_ARG" "invalid CUDA TBE_BWD_ADAGRAD args"))))
+
+  ;; Hash and scratch layout for tb bags of width dd, l indices and r table rows.
+  (def- bwd-layout ((tb int) (dd int) (l int) (r int)) -> any
+    (let* ((rc (if (< l r) l r)) (cap (hash-slots 16 (* 2 rc))) (n1 (if (> rc 0) rc 1)) (gb (* 4 n1 dd)) (kb (* 8 cap)) (rb (* 8 n1)) (lim 9223372036854775552)
+           (o1 (up256 kb)) (o2 (+ o1 o1)) (o3 (+ o2 (up256 rb))) (o4 (+ o3 (up256 gb))))
+      (cond
+        ((or (> rc 2147483647) (null (p/bag-grid tb dd))) (cons 'late (no "ERR_INVALID_ARG" "CUDA TBE_BWD_ADAGRAD grid too large")))
+        ((or (> gb lim) (> kb lim) (> rb lim) (> (+ o4 256) (i64-max))) (cons 'late (no "ERR_RANGE" "TBE scratch size overflow")))
+        (t (make-bwdplan r rc cap tb o1 o2 o3 o4 (+ o4 256) gb)))))
+  ;; Smallest power of two from c that is at least n.
+  (def- hash-slots ((c int) (n int)) -> int (if (>= c n) c (hash-slots (* 2 c) n)))
+
+  ;; Launches of a checked pass with its scratch at base: (label . launch) for the insertion of the used rows into the hash,
+  ;; their numbering, the gradient sums and the update. key is the pair of rounding words, or nil without random rounding.
+  (def tbe-bwd-launches ((g BwdPlan) (ts (list any)) (d (list any)) (fs (list f64)) (base int) (key any)) -> (list any)
+    (match (list ts d)
+      ((list (list w acc dout off ix bo pw) (list b nt dd mode))
+       (let* ((at-off (lambda (o) (p/p-a (+ base o)))) (keys (at-off 0)) (vals (at-off (bwdplan-vals g))) (ids (at-off (bwdplan-rowids g))) (grads (at-off (bwdplan-grads g))) (cnt (at-off (bwdplan-cnt g)))
+              (cap (bwdplan-cap g)) (rc (bwdplan-rows-cap g)) (tb (bwdplan-tb g)) (r (p/p-q (bwdplan-rows g))) (l (p/p-q (p/ten-numel ix))) (mask (p/p-q (- cap 1))) (qs (each p/p-q (list b nt dd)))
+              (wides (each (lambda (x) (p/p-u (bit (= (p/ten-dt x) 4)))) (list ix off bo))) (gd (p/bag-grid tb dd)) (fl (each (lambda (x) (p/p-f x)) (append fs (list (f64/ 1.0 (f32-round (f64 dd)))))))
+              (upd (append (list (p/p-t w) (p/p-t acc) ids grads cnt (p/p-q dd) (p/p-q rc) r) fl (list (p/p-u (case (p/ten-dt w) (0 0) (8 1) (else 2)))))) (one (lambda ((f i64) (n int) (bx i64) (par (list any))) -> any (p/make-launch 'plan-recsys f (clamp31 (p/div-up n bx)) 1 1 bx 0 par))))
+         (list
+           (cons "TBE_BWD insert" (one 1 tb 128 (append (list (p/p-t off) (p/p-t ix) (p/p-t bo) keys) (list (p/p-q b) (p/p-q nt) l r mask) wides)))
+           (cons "TBE_BWD assign" (one 2 cap 256 (list keys vals ids cnt (p/p-q cap) (p/p-q rc) (at-off (+ 8 (bwdplan-cnt g))))))
+           (cons "TBE_BWD accum" (p/make-launch 'plan-recsys 3 (nth 1 gd) (nth 2 gd) 1 (nth 0 gd) 0 (append (list (p/p-t off) (p/p-t ix) (p/p-t bo) (p/p-t pw) (p/p-t dout) keys vals grads) qs (list l r mask (p/p-u mode)) wides)))
+           (cons "TBE_BWD adagrad" (if key (p/make-launch 'tbe-sr 0 (/ (+ rc 3) 4) 1 1 128 0 (append upd (list (p/p-u (car key)) (p/p-u (cdr key))))) (p/make-launch 'plan-recsys 4 (/ (+ rc 3) 4) 1 1 128 0 upd))))))
+      (_ nil)))
+  ;; n, at most the largest signed 32-bit integer.
+  (def- clamp31 ((n int)) -> int (if (> n 2147483647) 2147483647 n))
+
+  ;; Rounding words of an update step: the first two outputs of the Philox-4x32-10 generator for key seed and
+  ;; a counter of the step and two fixed words.
+  (def sr-step-key ((seed int) (step int)) -> any (philox 10 (mod step 4294967296) (/ step 4294967296) 1397771348 1262836016 (mod seed 4294967296) (/ seed 4294967296)))
+  ;; n more rounds of the generator.
+  (def- philox ((n i64) (c0 int) (c1 int) (c2 int) (c3 int) (k0 int) (k1 int)) -> any
+    (if (fx= n 0)
+      (cons c0 c1)
+      (let ((a (* 3528531795 c0)) (b (* 3449720151 c2)))
+        (philox (fx- n 1) (xor3 (/ b 4294967296) c1 k0) (mod b 4294967296) (xor3 (/ a 4294967296) c3 k1) (mod a 4294967296) (mod (+ k0 2654435769) 4294967296) (mod (+ k1 3144134277) 4294967296)))))
+  ;; Exclusive or of three 32-bit words.
+  (def- xor3 ((a int) (b int) (c int)) -> int (if (and (fixnump a) (fixnump b) (fixnump c)) (fxxor (fxxor a b) c) 0))
+
+  ;; ------------------------------------------------------------------ table quantization
+
+  ;; Sizes of a packed table: (weights codes parameters) in elements, or a refusal; capturing is refused between the two
+  ;; checks. bits is 4, 8, or 9 for 8-bit floats.
+  (def tbe-pack-plan ((w any) (rows int) (dd int) (bits int) (capturing any)) -> any
+    (let ((wn (* rows dd)) (qn (* rows (if (= bits 4) (p/div-up dd 2) dd))) (pn (* rows (if (= bits 9) 1 2))))
+      (cond
+        ((or (not (= (dt? w) 0)) (< rows 0) (<= dd 0)) (no "ERR_INVALID_ARG" "invalid CUDA TBE_QUANT_PACK args"))
+        (capturing (no "ERR_UNSUPPORTED" "TBE_QUANT_PACK cannot run during capture"))
+        ((or (> wn (i64-max)) (> pn (i64-max)) (< (p/ten-numel w) wn)) (no "ERR_RANGE" "TBE_QUANT_PACK shape overflow or weights too small"))
+        (t (list wn qn pn)))))
+
+  ;; Packs rows of dd binary32 weights in bytes s: (codes . parameters) as bytes, or nil when an integer format meets a
+  ;; weight that is not finite. Integer rows store a scale and their minimum, 8-bit float rows one scale.
+  (def tbe-pack ((s str) (rows i64) (dd i64) (bits i64)) -> any
+    (if (and (not (fx= bits 9)) (not (finite? s 0 (fx* 4 (fx* rows dd)))))
+      nil
+      (let* (((q !strbuf) (strbuf-new (fx+ 16 (fx* rows dd)))) ((q1 !strbuf) (pack-codes s 0 rows dd bits q)) ((r !strbuf) (strbuf-new (fx+ 16 (fx* 8 rows)))) ((r1 !strbuf) (pack-params s 0 rows dd bits r)))
+        (cons (strbuf-to-str q1) (strbuf-to-str r1)))))
+  ;; True when no binary32 word of s[i, n) is infinite or not a number.
+  (def- finite? ((s str) (i i64) (n i64)) -> bool (cond ((fx>= i n) t) ((fx= (fxand (bytes-u32-at s i) 2139095040) 2139095040) nil) (t (finite? s (fx+ i 4) n))))
+  ;; Element of a binary32 table at byte i.
+  (def- elt ((s str) (i i64)) -> f64 (f32-bits->f64 (bytes-u32-at s i)))
+
+  ;; Codes of rows r and up.
+  (def- pack-codes ((s str) (r i64) (rows i64) (dd i64) (bits i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= r rows)
+      sb
+      (let ((o (fx* 4 (fx* r dd))))
+        (pack-codes s (fx+ r 1) rows dd bits
+          (if (fx= bits 9)
+            (fp8-codes s o (fx+ o (fx* 4 dd)) (f32-bits->f64 (fp8-scale s o dd)) sb)
+            (let* ((e (fx+ o (fx* 4 dd))) (lo (row-min s (fx+ o 4) e (elt s o))) (g (row-scale s o e lo bits)))
+              (if (f64= (f32-bits->f64 (cdr g)) 0.0) (push-zeros (if (fx= bits 4) (fx/ (fx+ dd 1) 2) dd) sb) (if (fx= bits 8) (byte-codes s o e lo (car g) sb) (nibble-codes s o e lo (car g) sb)))))))))
+  ;; Parameters of rows r and up.
+  (def- pack-params ((s str) (r i64) (rows i64) (dd i64) (bits i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= r rows)
+      sb
+      (let ((o (fx* 4 (fx* r dd))))
+        (pack-params s (fx+ r 1) rows dd bits
+          (if (fx= bits 9)
+            (strbuf-push-u32! sb (fp8-scale s o dd))
+            (let* ((e (fx+ o (fx* 4 dd))) (lo (row-min s (fx+ o 4) e (elt s o)))) (strbuf-push-u32! (strbuf-push-u32! sb (cdr (row-scale s o e lo bits))) (f64->f32-bits lo))))))))
+  ;; n zero bytes.
+  (def- push-zeros ((n i64) (sb !strbuf)) -> !strbuf (if (fx<= n 0) sb (push-zeros (fx- n 1) (strbuf-push-byte! sb 0))))
+  ;; Smallest element; the first one wins a tie of zeros.
+  (def- row-min ((s str) (i i64) (n i64) (m f64)) -> f64 (if (fx>= i n) m (let ((x (elt s i))) (row-min s (fx+ i 4) n (if (f64< x m) x m)))))
+  ;; Largest element.
+  (def- row-max ((s str) (i i64) (n i64) (m f64)) -> f64 (if (fx>= i n) m (let ((x (elt s i))) (row-max s (fx+ i 4) n (if (f64> x m) x m)))))
+  ;; Exact binary64 scale of a row and the bits of the binary32 scale to store.
+  (def- row-scale ((s str) (o i64) (e i64) (lo f64) (bits i64)) -> (pair f64 i64)
+    (let* ((hi (row-max s (fx+ o 4) e (elt s o))) (rg (f64- hi lo)) (qm (if (fx= bits 8) 255.0 15.0)) (sc (if (f64> rg 0.0) (f64/ rg qm) 0.0)) (b (f64->f32-bits sc)))
+      (cons sc (if (f64> hi 1.7014117331926443e38) (safe-scale b qm lo) b))))
+  ;; Largest binary32 scale up to b whose largest code still decodes to a finite binary32 value above lo.
+  (def- safe-scale ((b i64) (qm f64) (lo f64)) -> i64
+    (if (or (fx<= b 0) (fx>= b 2139095040))
+      b
+      (let* ((x (f64* (f32-bits->f64 b) qm)) (x (if (f64> x 3.4028234663852886e38) x (f32-round x)))) (if (not (f64< (f64+ x lo) 3.4028235677973366e38)) (safe-scale (fx- b 1) qm lo) b))))
+  ;; Code of x in [0, qm]: the nearest step of size sc above lo.
+  (def- code ((x f64) (lo f64) (sc f64) (qm f64)) -> i64
+    (let ((q (f64+ (f64/ (f64- x lo) sc) 0.5))) (cond ((f64< q 1.0) 0) ((f64< q qm) (f64->int q)) (t (f64->int qm)))))
+  ;; One code per byte.
+  (def- byte-codes ((s str) (i i64) (n i64) (lo f64) (sc f64) (sb !strbuf)) -> !strbuf (if (fx>= i n) sb (byte-codes s (fx+ i 4) n lo sc (strbuf-push-byte! sb (code (elt s i) lo sc 255.0)))))
+  ;; Two codes per byte, the first in the low half.
+  (def- nibble-codes ((s str) (i i64) (n i64) (lo f64) (sc f64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (nibble-codes s (fx+ i 8) n lo sc (strbuf-push-byte! sb (fx+ (code (elt s i) lo sc 15.0) (if (fx< (fx+ i 4) n) (fx* 16 (code (elt s (fx+ i 4)) lo sc 15.0)) 0))))))
+
+  ;; Bits of the binary32 scale of an 8-bit float row: its largest finite magnitude over 448, never 0, or 1 for a zero row.
+  (def- fp8-scale ((s str) (o i64) (dd i64)) -> i64
+    (let ((m (largest s o (fx+ o (fx* 4 dd)) 0)))
+      (if (fx= m 0) 1065353216 (let ((b (f64->f32-bits (f64/ (f32-bits->f64 m) 448.0)))) (cond ((fx= b 0) 1) ((fx> b 2064795940) (fx- b 1)) (t b))))))
+  ;; Largest finite magnitude, as binary32 bits.
+  (def- largest ((s str) (i i64) (n i64) (m i64)) -> i64
+    (if (fx>= i n) m (let ((x (fxand (bytes-u32-at s i) 2147483647))) (largest s (fx+ i 4) n (if (and (fx< x 2139095040) (fx> x m)) x m)))))
+  ;; E4M3 codes of a row divided by its scale.
+  (def- fp8-codes ((s str) (i i64) (n i64) (sc f64) (sb !strbuf)) -> !strbuf (if (fx>= i n) sb (fp8-codes s (fx+ i 4) n sc (strbuf-push-byte! sb (e4m3 (bytes-u32-at s i) sc)))))
+  ;; E4M3 code of the binary32 pattern u over sc, ties to even. Values beyond the largest one saturate, and only a value
+  ;; that is not a number gives code 127. The quotient cannot round into a tie, so dividing in binary64 is exact enough.
+  (def- e4m3 ((u i64) (sc f64)) -> i64
+    (let* ((sg (fxshl (fxshr u 31) 7)) (m (fxand u 2147483647)))
+      (cond
+        ((fx> m 2139095040) (fx+ sg 127))
+        ((fx= m 2139095040) (fx+ sg 126))
+        (t (let* ((v (f64/ (f32-bits->f64 m) sc)) (e (exponent v)) (e (if (fx< e -6) -6 e)))
+             (if (fx> e 8) (fx+ sg 126) (let ((c (fx+ (fx* 8 (fx+ e 6)) (even (f64/ (f64* v 1024.0) (f64 (fxshl 1 (fx+ e 7)))))))) (fx+ sg (if (fx> c 126) 126 c)))))))))
+  ;; Binary exponent of a positive double.
+  (def- exponent ((x f64)) -> i64 (let ((q (/ (f64->bits x) 4503599627370496))) (if (fixnump q) (fx- q 1023) 0)))
+  ;; Nearest integer of a small non-negative number, ties to even.
+  (def- even ((x f64)) -> i64 (let* ((i (f64->int x)) (r (f64- x (f64 i)))) (if (or (f64> r 0.5) (and (f64= r 0.5) (fx= (fxand i 1) 1))) (fx+ i 1) i)))
+
+  ;; ------------------------------------------------------------------ batched tables and copies
+
+  ;; One table of a batched embedding bag, as addresses, sizes and flags. first is the table, or the gradient of the bags in
+  ;; the backward form; out is the result, or the gradient of the table. Flag bits: 0 mean, 1 weights, 2 and 3 64-bit
+  ;; indices and offsets, then dtype codes (0 fp32, 1 fp16, 2 bf16) of first at 4, out at 6 and weights at 8.
+  (struct EmbTable (first int) (vals int) (offs int) (w int) (out int) (rows int) (width int) (count int) (bags int) (flags int))
+  ;; One table of a batched row-wise Adagrad step. Flag bits: 0 takes the learning rate from the state, 1 rounds fp16
+  ;; weights at random with seed.
+  (struct RwadTable (w int) (g int) (acc int) (rows int) (width int) (flags int) (seed int))
+
+  ;; Little-endian 64-bit words.
+  (def- words ((xs (list any))) -> str (bytes-concat (each (lambda (x) (bytes-u64 (mod x 18446744073709551616))) xs)))
+  ;; Kernel table of embedding bags, 128 bytes each.
+  (def emb-tables-bytes ((ts (list EmbTable))) -> str
+    (bytes-concat (each (lambda ((e EmbTable)) -> any (words (list (embtable-first e) (embtable-vals e) (embtable-offs e) (embtable-w e) (embtable-out e) (embtable-rows e) (embtable-width e) (embtable-count e) (embtable-bags e) (embtable-flags e) 0 0 0 0 0 0))) ts)))
+  ;; Kernel table of Adagrad steps, 64 bytes each.
+  (def rwad-tables-bytes ((ts (list RwadTable))) -> str
+    (bytes-concat (each (lambda ((e RwadTable)) -> any (words (list (rwadtable-w e) (rwadtable-g e) (rwadtable-acc e) (rwadtable-rows e) (rwadtable-width e) (rwadtable-flags e) (rwadtable-seed e) 0))) ts)))
+  ;; Block table of a batched Adagrad step: (blocks . bytes) with one word (table, group of four rows) per block, or nil when
+  ;; a size is negative or the blocks do not fit 32 bits.
+  (def rwad-blocks ((ts (list RwadTable))) -> any
+    (let ((ns (each (lambda ((e RwadTable)) -> any (if (or (< (rwadtable-rows e) 0) (< (rwadtable-width e) 0)) -1 (if (= (rwadtable-width e) 0) 0 (p/div-up (rwadtable-rows e) 4)))) ts)))
+      (if (or (member -1 ns) (> (sum ns 0) 4294967295))
+        nil
+        (let* ((n (sum ns 0)) ((sb !strbuf) (push-blocks ns 0 (strbuf-new (if (fixnump n) (fx+ 16 (fx* 8 n)) 16))))) (cons n (strbuf-to-str sb))))))
+  ;; Sum of xs and acc.
+  (def- sum ((xs (list any)) (acc int)) -> int (if (null xs) acc (sum (cdr xs) (+ acc (car xs)))))
+  ;; Words of tables t and up.
+  (def- push-blocks ((ns (list any)) (t0 i64) (sb !strbuf)) -> !strbuf (if (null ns) sb (push-blocks (cdr ns) (fx+ t0 1) (push-groups t0 0 (car ns) sb))))
+  ;; Words of groups g and up of table t0.
+  (def- push-groups ((t0 i64) (g i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= g n) sb (push-groups t0 (fx+ g 1) n (strbuf-push-u32! (strbuf-push-u32! sb g) t0))))
+
+  ;; Splits device copies (to from bytes) into steps: (one to from bytes) for a copy command and (many table count height)
+  ;; for a launch of the batch-copy kernel, whose table holds up to 128 small aligned copies. A copy that cannot join the
+  ;; batch goes ahead of it, and a batch of one becomes a copy command. batch is false when the kernel is not usable.
+  (def copy-steps ((cs (list any)) (batch any)) -> (list any) (copy-loop cs batch nil 0 0 nil))
+  ;; Splits the rest of the copies after pend, the n pending ones in reverse with the largest size top.
+  (def- copy-loop ((cs (list any)) (batch any) (pend (list any)) (n i64) (top int) (acc (list any))) -> (list any)
+    (cond
+      ((or (fx= n 128) (and (null cs) (fx> n 1))) (copy-loop cs batch nil 0 0 (cons (list 'many (pad-table (bytes-concat (reverse (each words pend)))) n (let ((h (p/div-up top 65536))) (cond ((< h 1) 1) ((> h 32) 32) (t h)))) acc)))
+      ((null cs) (reverse (if (fx= n 1) (cons (cons 'one (car pend)) acc) acc)))
+      (t (match (car cs)
+           ((list to from nb)
+            (cond
+              ((<= nb 0) (copy-loop (cdr cs) batch pend n top acc))
+              ((or (not batch) (> nb 1048576) (not (= (mod to 16) 0)) (not (= (mod from 16) 0))) (copy-loop (cdr cs) batch pend n top (cons (cons 'one (car cs)) acc)))
+              (t (copy-loop (cdr cs) batch (cons (car cs) pend) (fx+ n 1) (if (> nb top) nb top) acc))))
+           (_ (copy-loop (cdr cs) batch pend n top acc))))))
+  ;; The table filled up with zeros to its 3072 bytes.
+  (def- pad-table ((s str)) -> str (let (((sb !strbuf) (push-zeros (fx- 3072 (len s)) (strbuf-push-str! (strbuf-new 3088) s)))) (strbuf-to-str sb)))
+
+  ;; ------------------------------------------------------------------ loaded kernels
+
+  ;; A loaded kernel: number, whether it is PTX, name, block size, shared bytes as declared, alias pairs (read . write) of
+  ;; argument positions, digest of its text, module and function (or the host's handle of a C kernel), parameter count (-1
+  ;; when unknown), its static shared bytes (nil when unknown) and the dynamic ones enabled so far.
+  (struct Kern (id int) (ptx any) (name str) (bx int) (by int) (bz int) (smem int) (aliases (list any)) (sha str) (mod any) (fn any) (params int) (static any) (dyn int))
+
+  ;; True for a 32-bit unsigned size of at least lo.
+  (def- u32? ((x int) (lo int)) -> bool (and (<= lo x) (<= x 4294967295)))
+
+  ;; Arguments kind name bx by bz shared aliases read:write .. blob [DYN_SMEM=bytes] of KERNEL_LOAD: (ptx name bx by bz
+  ;; shared alias-pairs blob dynamic), or a refusal in the order of the checks. ptx is true for a PTX kernel and false for C.
+  (def kernel-load-parse ((a (vec str)) (capturing any) (cuda any)) -> any
+    (let* ((n (len a)) (bad (no "ERR_PARSE" "bad KERNEL_LOAD args")) (range (no "ERR_INVALID_ARG" "KERNEL_LOAD dims or DYN_SMEM out of u32 range")) (kd (if (fx>= n 1) (at a 0) "")) (ptx (equal kd "ptx"))
+           (d (if (and (fx>= n 8) (fx<= n 125) (or ptx (equal kd "c11"))) (each (lambda (i) (p/parse-i64 (at a i))) '(2 3 4 5 6)) '(nil))) (na (if (member nil d) -1 (nth 4 d))) (more (- n (+ 8 na))))
+      (if (or (< na 0) (> na 32) (not (or (= more 0) (= more 1))))
+        bad
+        (let* ((tok (if (= more 1) (at a (fx- n 1)) "DYN_SMEM=0")) (dyn (if (and (fx> (len tok) 9) (string-eq-at tok 0 "DYN_SMEM=")) (digits-only tok 9) nil)) (al (alias-pairs a 7 (+ 7 na) nil)))
+          (cond
+            ((null dyn) bad)
+            ((or (eq dyn 'big) (> dyn 4294967295)) range)
+            ((and (= more 1) (not ptx)) (no "ERR_UNSUPPORTED" "KERNEL_LOAD DYN_SMEM requires a PTX kernel"))
+            ((eq al 'bad) bad)
+            ((not (and (u32? (nth 0 d) 1) (u32? (nth 1 d) 1) (u32? (nth 2 d) 1) (u32? (nth 3 d) 0))) range)
+            ((and ptx capturing) (no "ERR_CAPTURE" "cannot load PTX during capture"))
+            ((fx>= (len (at a 1)) 128) (no "ERR_INVALID" "invalid kernel_load args"))
+            ((and ptx (not cuda)) (no "ERR_NO_CUDA" "PTX kernel requires CUDA"))
+            (t (let ((blob (p/parse-u64 (at a (+ 7 na))))) (if (null blob) (no "ERR_PARSE" "bad code blob_id") (list ptx (at a 1) (nth 0 d) (nth 1 d) (nth 2 d) (nth 3 d) al blob dyn)))))))))
+  ;; Unsigned number in s from byte i: nil for other bytes, big beyond 64 bits.
+  (def- digits-only ((s str) (i i64)) -> any (if (all-digits? s i) (let ((v (p/parse-u64 (sub s i (len s))))) (if v v 'big)) nil))
+  ;; True when every byte of s from i on is a digit.
+  (def- all-digits? ((s str) (i i64)) -> bool (cond ((fx>= i (len s)) t) ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (all-digits? s (fx+ i 1))) (t nil)))
+  ;; Alias pairs of arguments i up to n, or bad.
+  (def- alias-pairs ((a (vec str)) (i any) (n any) (acc (list any))) -> any
+    (if (>= i n)
+      (reverse acc)
+      (let* ((s (at a i)) (q (string-find s ":" 0)) (r (if (fx< q 0) nil (p/parse-i64 (sub s 0 q)))) (w (if (fx< q 0) nil (p/parse-i64 (sub s (fx+ q 1) (len s))))))
+        (if (and r w (within r 0 63) (within w 0 63) (not (= r w))) (alias-pairs a (+ i 1) n (cons (cons r w) acc)) 'bad))))
+
+  ;; Identity of a load request: equal requests share one kernel.
+  (def kernel-key ((r (list any)) (sha str)) -> str (format-sexp (list (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) (nth 5 r) (nth 6 r) sha)))
+
+  ;; True for a byte of a PTX name.
+  (def- id-byte? ((c i64)) -> bool (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95) (fx= c 36)))
+  ;; True for white space.
+  (def- blank? ((c i64)) -> bool (or (fx= c 32) (and (fx>= c 9) (fx<= c 13))))
+  ;; Index behind a comment that starts at i, i itself when there is none, or -1 when it never ends.
+  (def- past-comment ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((or (fx>= (fx+ i 1) n) (not (fx= (byte s i) 47))) i)
+      ((fx= (byte s (fx+ i 1)) 47) (let ((e (bytes-find-byte-in s i n 10))) (if (fx< e 0) n e)))
+      ((fx= (byte s (fx+ i 1)) 42) (let ((e (string-find s "*/" (fx+ i 2)))) (if (or (fx< e 0) (fx> (fx+ e 2) n)) -1 (fx+ e 2))))
+      (t i)))
+  ;; Index of the first byte from i on that is neither blank nor in a comment, or -1.
+  (def- past-blanks ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (blank? (byte s i))) (past-blanks s (fx+ i 1) n) (let ((q (past-comment s i n))) (if (or (fx= q i) (fx< q 0)) q (past-blanks s q n)))))
+  ;; Index behind the string literal that starts at i; a literal ends at the end of its line at the latest.
+  (def- past-string ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((or (fx>= i n) (fx= (byte s i) 10)) i)
+      ((fx= (byte s i) 34) (fx+ i 1))
+      ((and (fx= (byte s i) 92) (fx< (fx+ i 1) n) (not (fx= (byte s (fx+ i 1)) 10))) (past-string s (fx+ i 2) n))
+      (t (past-string s (fx+ i 1) n))))
+  ;; Index behind the word w at i when it stands alone there, else -1.
+  (def- past-word ((s str) (i i64) (n i64) (w str)) -> i64
+    (let ((e (fx+ i (len w)))) (if (and (fx<= e n) (string-eq-at s i w) (or (fx>= e n) (not (id-byte? (byte s e))))) e -1)))
+
+  ;; Number of parameters that the PTX text s declares for entry point name, or -1 when s has no such entry.
+  (def ptx-entry-params ((s str) (name str)) -> i64
+    (let* ((z (bytes-find-byte s 0 0)) (n (if (fx< z 0) (len s) z)) (i (if (equal name "") -1 (find-entry s 0 n (cat "." "entry") name))))
+      (cond ((fx< i 0) -1) ((or (fx>= i n) (not (fx= (byte s i) 40))) 0) (t (count-params s (fx+ i 1) n 0)))))
+  ;; Index behind the name of entry point name, blanks skipped, from i on; mark is the directive.
+  (def- find-entry ((s str) (i i64) (n i64) (mark str) (name str)) -> i64
+    (if (fx>= i n)
+      -1
+      (let* ((c (byte s i)) (q (past-comment s i n)))
+        (cond
+          ((fx< q 0) -1)
+          ((not (fx= q i)) (find-entry s q n mark name))
+          ((fx= c 34) (find-entry s (past-string s (fx+ i 1) n) n mark name))
+          ((and (fx= c 46) (string-eq-at s i mark) (or (fx= i 0) (not (id-byte? (byte s (fx- i 1))))) (fx< (fx+ i 6) n) (or (blank? (byte s (fx+ i 6))) (and (fx= (byte s (fx+ i 6)) 47) (fx< (fx+ i 7) n) (or (fx= (byte s (fx+ i 7)) 47) (fx= (byte s (fx+ i 7)) 42)))))
+           (let* ((b (past-blanks s (fx+ i 6) n)) (e (if (fx< b 0) -1 (past-word s b n name)))) (cond ((fx< b 0) -1) ((fx>= e 0) (past-blanks s e n)) (t (find-entry s b n mark name)))))
+          (t (find-entry s (fx+ i 1) n mark name))))))
+  ;; Parameters declared from i up to the closing parenthesis, added to k, or -1 when it is missing.
+  (def- count-params ((s str) (i i64) (n i64) (k i64)) -> i64
+    (let ((j (past-blanks s i n)))
+      (cond
+        ((or (fx< j 0) (fx>= j n)) -1)
+        ((fx= (byte s j) 41) k)
+        (t (let ((e (past-word s j n ".param"))) (if (fx>= e 0) (count-params s e n (fx+ k 1)) (count-params s (fx+ j 1) n k)))))))
+
+  ;; Decision about dynamic shared memory of bytes for kernel k: ok, enable (the function attribute must be raised first), or
+  ;; the number of a refusal. base and most are the limits of the device, 0 when unknown.
+  (def smem-check ((k Kern) (bytes int) (cuda any) (base int) (most int) (capturing any)) -> any
+    (let* ((b (if (> base 0) base 49152)) (m (if (> most b) most b)) (st (kern-static k)))
+      (cond
+        ((= bytes 0) 'ok)
+        ((not (kern-ptx k)) -1)
+        ((not cuda) -2)
+        ((null st) -3)
+        ((or (> (+ bytes st) m) (> bytes 2147483647)) -4)
+        ((and (> (+ bytes st) b) (> bytes (kern-dyn k))) (if capturing -6 'enable))
+        (t 'ok))))
+  ;; Reply for refusal rc of that decision, or -5 for a driver that cannot raise the attribute.
+  (def smem-error ((rc i64) (bytes int)) -> any
+    (no (case rc (-2 "ERR_NO_CUDA") (-3 "ERR_CUDA") (-4 "ERR_BAD_ARG") (-6 "ERR_CAPTURE") (else "ERR_UNSUPPORTED")) (cat "invalid dynamic smem=" (str bytes) " (rc=" (str rc) ")")))
+
+  ;; Arguments kernel gx gy gz bx by bz checked count argument .. [smem=bytes] of KERNEL_LAUNCH: (kernel (gx gy gz) (bx by bz)
+  ;; checked arguments dynamic), or nil.
+  (def kernel-launch-parse ((a (vec str))) -> any
+    (let* ((n (len a)) (d (if (and (fx>= n 9) (fx<= n 127)) (each (lambda (i) (p/parse-i64 (at a i))) '(0 1 2 3 4 5 6 7 8)) '(nil))))
+      (if (member nil d)
+        nil
+        (let* ((na (nth 8 d)) (more (- n (+ 9 na))) (dims (cdr (reverse (cdr (cdr (reverse d)))))) (tok (if (= more 1) (at a (fx- n 1)) "smem=0")) (dyn (if (and (fx> (len tok) 5) (string-eq-at tok 0 "smem=")) (p/parse-u64 (sub tok 5 (len tok))) nil)))
+          (if (and (within (car d) 1 4095) (within (nth 7 d) 0 1) (within na 0 64) (all? (lambda (x) (u32? x 1)) dims) (or (= more 0) (= more 1)) dyn (< (or dyn 0) 4294967296))
+            (list (car d) (list (nth 1 d) (nth 2 d) (nth 3 d)) (list (nth 4 d) (nth 5 d) (nth 6 d)) (= (nth 7 d) 1) (vec->args a 9 (+ 9 na)) dyn)
+            nil)))))
+  ;; Elements lo up to hi of a.
+  (def- vec->args ((a (vec str)) (lo any) (hi any)) -> (list any) (if (>= lo hi) nil (cons (at a lo) (vec->args a (+ lo 1) hi))))
+
+  ;; Parts of a launch argument kind:dtype:value: (kind dtype text) with kind s for a scalar, r for a tensor that is read and
+  ;; w for one that is written; or a refusal.
+  (def kernel-arg-parse ((s str)) -> any
+    (let* ((bad (no "ERR_PARSE" "bad kernel arg spec")) (q (if (and (fx>= (len s) 2) (fx= (byte s 1) 58)) (string-find s ":" 2) -1)) (w (fx- q 2)))
+      (if (or (fx< q 0) (fx<= w 0) (fx>= w 16))
+        bad
+        (let ((d (p/dtype-code (sub s 2 q))) (k (cdr (assoc (sub s 0 1) '(("s" . s) ("r" . r) ("w" . w))))))
+          (cond ((null d) (no "ERR_INVALID_ARG" "unknown dtype")) ((null k) bad) (t (list k d (sub s (fx+ q 1) (len s)))))))))
+
+  ;; Checks a launch of kernel k (nil when number id is not loaded). args are (s dtype bits) for scalars and (r|w tensor
+  ;; on-device read-only) for tensors. nil when it may run, else the refusal.
+  (def launch-error ((k (? Kern)) (id int) (grid (list any)) (blk (list any)) (checked any) (dyn int) (args (list any)) (cuda any) (capturing any)) -> any
+    (if (null k)
+      (no "ERR_INVALID" (cat "invalid kernel id " (str id)))
+      (let* ((kn (kern-name k)) (ptx (kern-ptx k)) (na (length args)) (np (kern-params k)) (given (+ (params args) (if checked 1 0))) (e (arg-error args 0 ptx)) (al (if e nil (alias-error args (kern-aliases k) 0))))
+        (cond
+          ((not (equal blk (list (kern-bx k) (kern-by k) (kern-bz k)))) (no "ERR_INVALID" "invalid grid/block dimensions"))
+          ((and (not ptx) (>= np 0) (not (= na np))) (no "ERR_INVALID_ARG" (cat "kernel " kn " takes " (str np) " args, launch supplied " (str na))))
+          ((and ptx (>= np 0) (not (= given np))) (no "ERR_INVALID_ARG" (cat "kernel " kn " declares " (str np) " PTX params, launch supplied " (str given) (if checked " (checked)" " (unchecked)"))))
+          (e e)
+          (al al)
+          (ptx (cond ((not cuda) (no "ERR_NO_CUDA" "CUDA not initialized")) ((and checked capturing) (no "ERR_CAPTURE" "checked kernel launches cannot be CUDA-Graph captured")) (t nil)))
+          ((> dyn 0) (no "ERR_UNSUPPORTED" (cat "dynamic smem=" (str dyn) " requires PTX kernel")))
+          ((or (> (product grid) 268435456) (> (* (product grid) (product blk)) 18446744073709551615)) (no "ERR_INVALID_ARG" "grid block count overflow or exceeds limit"))
+          (t nil)))))
+  ;; Product of xs.
+  (def- product ((xs (list any))) -> int (if (null xs) 1 (* (car xs) (product (cdr xs)))))
+  ;; Kernel parameters that args take: an address and a length for a tensor.
+  (def- params ((args (list any))) -> int (if (null args) 0 (+ (if (eq (car (car args)) 's) 1 2) (params (cdr args)))))
+  ;; Refusal for the first tensor on the wrong side or written although it is read-only; ptx kernels need device tensors.
+  (def- arg-error ((args (list any)) (i i64) (ptx any)) -> any
+    (cond
+      ((null args) nil)
+      ((eq (car (car args)) 's) (arg-error (cdr args) (fx+ i 1) ptx))
+      ((not (eq (null (nth 2 (car args))) (null ptx))) (no "ERR_INVALID_ARG" (cat "backend mismatch between kernel and arg " (str i))))
+      ((and (eq (car (car args)) 'w) (nth 3 (car args))) (no "ERR_INVALID_ARG" (cat "cannot pass read-only mmap slot as writable slice (arg " (str i) ")")))
+      (t (arg-error (cdr args) (fx+ i 1) ptx))))
+  ;; Refusal for the first pair of arguments that share bytes although one is written and no alias pair allows it.
+  (def- alias-error ((args (list any)) (al (list any)) (i i64)) -> any
+    (if (null args)
+      nil
+      (let ((j (if (eq (car (car args)) 's) nil (clash (car args) (cdr args) al i (fx+ i 1))))) (if j (no "ERR_ALIAS_VIOLATION" (cat "aliasing violation between args " (str i) " and " (str j))) (alias-error (cdr args) al (fx+ i 1))))))
+  ;; Position of the first argument of xs, counted from j, that clashes with x at position i, or nil.
+  (def- clash ((x (list any)) (xs (list any)) (al (list any)) (i i64) (j i64)) -> any
+    (cond
+      ((null xs) nil)
+      ((eq (car (car xs)) 's) (clash x (cdr xs) al i (fx+ j 1)))
+      (t (let* ((y (car xs)) (a (nth 1 x)) (b (nth 1 y)) (same (p/same? a b)) (wx (eq (car x) 'w)) (wy (eq (car y) 'w)))
+           (if (and (or wx wy) (or same (and (eq (null (nth 2 x)) (null (nth 2 y))) (not (= (p/ten-ptr a) 0)) (not (= (p/ten-ptr b) 0)) (meet? a b)))
+                    (not (and (or same (= (p/ten-ptr a) (p/ten-ptr b))) (or (and wy (not wx) (pair-in? al i j)) (and wx (not wy) (pair-in? al j i))))))
+             j
+             (clash x (cdr xs) al i (fx+ j 1)))))))
+  ;; True when the pair (r . w) is declared.
+  (def- pair-in? ((al (list any)) (r i64) (w i64)) -> bool (cond ((null al) nil) ((and (= (car (car al)) r) (= (cdr (car al)) w)) t) (t (pair-in? (cdr al) r w))))
+
+  ;; Launch parameters of args: scalars in their own width (narrow ones in the low bytes of a 64-bit word), and an address
+  ;; with an element count for tensors.
+  (def kernel-cells ((args (list any))) -> (list any)
+    (if (null args)
+      nil
+      (match (car args)
+        ((list 's d v) (cons (case d (0 (cons 'f v)) ((2 3) (p/p-u v)) (else (p/p-q v))) (kernel-cells (cdr args))))
+        ((list _k x _dev _ro) (cons (p/p-a (p/ten-ptr x)) (cons (p/p-q (p/ten-numel x)) (kernel-cells (cdr args)))))
+        (_ (kernel-cells (cdr args))))))
+
+  ;; Reply of KERNEL_LIST for kernels in number order: for each PTX kernel name=number and then its signature, which starts
+  ;; with the number behind an at sign and ends with the digest of its text and its name.
+  (def kernel-list-text ((ks (list any))) -> str (string-join (each kernel-entry ks) " "))
+  ;; Text of one kernel.
+  (def- kernel-entry ((k any)) -> any
+    (let ((al (kern-aliases k)))
+      (cat (kern-name k) "=" (str (kern-id k)) " @" (string-join (each (lambda (x) (str x)) (list (kern-id k) (kern-params k) (kern-bx k) (kern-by k) (kern-bz k) (kern-smem k))) ":") ":" (str (length al))
+           (bytes-concat (each (lambda (p) (cat "," (str (car p)) "." (str (cdr p)))) al)) ":" (kern-sha k) ":" (kern-name k))))
+
+  ;; ------------------------------------------------------------------ SwishLN
+
+  ;; Forward pass of the fused normalization over rows m of width d. Tensors are handles, 0 when absent: input x, residual,
+  ;; scale gamma and shift beta of the normalization, the sum of input and residual, the result, its E4M3 codes, the mean
+  ;; and inverse deviation of each row, the scale of each row and the largest magnitude. mode bit 0 gates the input instead
+  ;; of the normalized value, bit 1 leaves the mean in. inv-scale 0 picks a scale per row.
+  (struct SwishFwd (x int) (res int) (gamma int) (beta int) (res-out int) (y int) (y-fp8 int) (mean int) (rstd int) (row-scale int) (amax int) (m int) (d int) (eps f64) (inv-scale f64) (mode int))
+  ;; Backward pass: gradient dy of the result and the summed input x, then as above; the results are the input gradient, its
+  ;; E5M2 codes, and the gradients of gamma and beta with their partial sums. tiles 0 picks the number of partial sums.
+  (struct SwishBwd (dy int) (x int) (gamma int) (beta int) (mean int) (rstd int) (dx int) (dx-fp8 int) (row-scale int) (amax int) (dgamma int) (dbeta int) (part-dg int) (part-db int) (m int) (d int) (inv-scale f64) (mode int) (tiles int))
+
+  ;; Tensor handles of a pass in the order of its fields.
+  (def swish-handles ((x any)) -> (list any)
+    (if (swishfwd-p x)
+      (let (((f SwishFwd) x)) (list (swishfwd-x f) (swishfwd-res f) (swishfwd-gamma f) (swishfwd-beta f) (swishfwd-res-out f) (swishfwd-y f) (swishfwd-y-fp8 f) (swishfwd-mean f) (swishfwd-rstd f) (swishfwd-row-scale f) (swishfwd-amax f)))
+      (let (((b SwishBwd) x))
+        (list (swishbwd-dy b) (swishbwd-x b) (swishbwd-gamma b) (swishbwd-beta b) (swishbwd-mean b) (swishbwd-rstd b) (swishbwd-dx b) (swishbwd-dx-fp8 b) (swishbwd-row-scale b) (swishbwd-amax b) (swishbwd-dgamma b) (swishbwd-dbeta b) (swishbwd-part-dg b) (swishbwd-part-db b)))))
+  ;; Names of those tensors in errors, each with a true value when the tensor is required.
+  (def swish-names ((x any)) -> (list any)
+    (if (swishfwd-p x)
+      '(("x" . t) ("res") ("gamma") ("beta") ("res_out") ("y_out") ("y_fp8") ("mean") ("rstd") ("row_scale") ("global_amax"))
+      (let (((b SwishBwd) x))
+        (list '("dy" . t) '("x_in" . t) '("gamma") '("beta") (cons "mean" (< (mod (swishbwd-mode b) 4) 2)) '("rstd" . t) '("dx_out") '("dx_e5m2") '("row_scale") '("global_amax") '("dgamma") '("dbeta") '("part_dg") '("part_db")))))
+
+  ;; True for a scale that is finite and not negative; -0 counts as 0.
+  (def- inv-scale? ((x f64)) -> bool (let ((b (mod (f64->f32-bits x) 4294967296))) (or (< b 2139095040) (= b 2147483648))))
+  ;; Refusal rc of a pass descriptor.
+  (def- swish-no ((what str) (shape any) (rc i64)) -> any (no (if shape "ERR_SHAPE" "ERR_INVALID_ARG") (cat what " invalid descriptor (" (str rc) ")")))
+
+  ;; Refusal of a forward descriptor, or nil.
+  (def swish-fwd-check ((f SwishFwd)) -> any
+    (let ((e (mod (f64->f32-bits (swishfwd-eps f)) 4294967296)) (m (swishfwd-m f)) (d (swishfwd-d f)))
+      (cond
+        ((not (within (swishfwd-mode f) 0 3)) (swish-no "swish_ln_fwd" nil 2))
+        ((or (< m 0) (< d 0)) (swish-no "swish_ln_fwd" nil 3))
+        ((> (* m d) (i64-max)) (swish-no "swish_ln_fwd" t 4))
+        ((or (<= e 0) (>= e 2139095040)) (swish-no "swish_ln_fwd" nil 5))
+        ((not (inv-scale? (swishfwd-inv-scale f))) (swish-no "swish_ln_fwd" nil 6))
+        (t nil))))
+  ;; Refusal of a backward descriptor, or its number of tiles.
+  (def swish-bwd-check ((b SwishBwd)) -> any
+    (let* ((m (swishbwd-m b)) (d (swishbwd-d b)) (t0 (swishbwd-tiles b)) (n (if (= t0 0) (let ((a (p/div-up m 8))) (cond ((< a 1) 1) ((> a 32) 32) (t a))) t0)))
+      (cond
+        ((not (within (swishbwd-mode b) 0 3)) (swish-no "swish_ln_bwd" nil 2))
+        ((or (< m 0) (< d 0)) (swish-no "swish_ln_bwd" nil 3))
+        ((> (* m d) (i64-max)) (swish-no "swish_ln_bwd" t 4))
+        ((not (inv-scale? (swishbwd-inv-scale b))) (swish-no "swish_ln_bwd" nil 5))
+        ((not (within t0 0 65535)) (swish-no "swish_ln_bwd" nil 6))
+        ((> (* n d) (i64-max)) (swish-no "swish_ln_bwd" t 7))
+        (t n))))
+
+  ;; Rule for one tensor: number (dtype-refusal size-refusal dtypes elements exact). First refusal of xs under their rules,
+  ;; or nil. An element count is a lower bound when exact is nil.
+  (def- rules ((xs (list any)) (rs (list any))) -> any
+    (cond
+      ((null rs) nil)
+      (t (match (car rs)
+           ((list i e1 e2 ds n exact)
+            (let ((x (nth i xs)))
+              (cond
+                ((null x) (rules xs (cdr rs)))
+                ((not (member (p/ten-dt x) ds)) e1)
+                ((not (if exact (= (p/ten-numel x) n) (>= (p/ten-numel x) n))) e2)
+                (t (rules xs (cdr rs))))))
+           (_ (rules xs (cdr rs)))))))
+  ;; Refusal e1, else e2 when present tensors i and j have different dtypes.
+  (def- same-dt ((xs (list any)) (i i64) (j i64) (e any)) -> any (let ((a (nth i xs)) (b (nth j xs))) (if (and a b (not (= (p/ten-dt a) (p/ten-dt b)))) e nil)))
+  ;; True when two tensors of xs with contents share a handle or bytes and one of them is at position lo up to hi.
+  (def- collide? ((xs (list any)) (i i64) (lo i64) (hi i64)) -> bool
+    (cond ((null xs) nil) ((and (> (blen? (car xs)) 0) (hits? (car xs) (and (fx>= i lo) (fx<= i hi)) (cdr xs) (fx+ i 1) lo hi)) t) (t (collide? (cdr xs) (fx+ i 1) lo hi))))
+  ;; True when x collides with a tensor of xs, counted from j; w tells that x is written.
+  (def- hits? ((x any) (w any) (xs (list any)) (j i64) (lo i64) (hi i64)) -> bool
+    (cond ((null xs) nil) ((and (or w (and (fx>= j lo) (fx<= j hi))) (> (blen? (car xs)) 0) (or (= (p/ten-h x) (p/ten-h (car xs))) (meet? x (car xs)))) t) (t (hits? x w (cdr xs) (fx+ j 1) lo hi))))
+  ;; Reply for refusal rc of a tensor check: up to 19 for a dtype, overlap for shared bytes, else a size; nil for nil.
+  (def- swish-tens-no ((what str) (rc any) (overlap i64)) -> any
+    (cond
+      ((null rc) nil)
+      ((< rc 20) (no "ERR_DTYPE" (cat what " dtype mismatch (" (str rc) ")")))
+      (t (no (if (= rc overlap) "ERR_INVALID_ARG" "ERR_SHAPE") (cat what " operand shape or overlap error (" (str rc) ")")))))
+
+  ;; Refusal of the tensors of a forward pass, or nil.
+  (def swish-fwd-tens-check ((f SwishFwd) (xs (list any))) -> any
+    (let* ((m (swishfwd-m f)) (d (swishfwd-d f)) (n (* m d)) (dx (list (p/ten-dt (car xs)))) (fl '(0 8)))
+      (swish-tens-no "swish_ln_fwd"
+        (or (rules xs (list (list 0 1 20 fl n t) (list 1 2 21 dx n t) (list 4 3 22 dx n t) (list 5 4 23 dx n t) (list 6 5 24 '(9) n t) (list 2 6 25 fl d t) (list 3 7 26 fl d t)))
+            (same-dt xs 2 3 8)
+            (rules xs (list (list 7 9 27 '(0) m t) (list 8 10 28 '(0) m t) (list 9 11 29 '(0) m t) (list 10 12 30 '(3 2 0) 1 t)))
+            (if (collide? xs 0 4 10) 31 nil))
+        31)))
+  ;; Refusal of the tensors of a backward pass with n tiles, or nil.
+  (def swish-bwd-tens-check ((b SwishBwd) (xs (list any)) (n int)) -> any
+    (let* ((m (swishbwd-m b)) (d (swishbwd-d b)) (md (* m d)) (dy (list (p/ten-dt (car xs)))) (fl '(0 8)))
+      (swish-tens-no "swish_ln_bwd"
+        (or (rules xs (list (list 0 1 nil fl 0 nil) (list 1 2 nil dy 0 nil)))
+            (rules xs (list (list 0 1 20 fl md t) (list 1 2 20 dy md t) (list 4 3 21 '(0) m t) (list 5 4 22 '(0) m t) (list 2 5 23 fl d t) (list 3 6 24 fl d t)))
+            (same-dt xs 2 3 7)
+            (rules xs (list (list 6 8 25 dy md t) (list 7 9 26 '(9) md t) (list 8 10 27 '(0) m t) (list 9 11 28 '(3 2 0) 1 t) (list 10 12 29 fl d t) (list 11 13 30 fl d t)))
+            (same-dt xs 10 11 14)
+            (rules xs (list (list 12 15 31 '(0) (if (nth 10 xs) (* n d) 0) nil) (list 13 16 32 '(0) (if (nth 11 xs) (* n d) 0) nil)))
+            (if (collide? xs 0 6 13) 33 nil))
+        33)))
+
+  ;; Index of the register-resident kernel for width d, or nil.
+  (def- swish-width ((d int)) -> any (cdr (assoc d '((256 . 0) (384 . 1) (512 . 2) (1024 . 3) (2048 . 4) (4096 . 5)))))
+  ;; 1 when gamma or beta is fp32.
+  (def- wide-gain ((g any) (b any)) -> i64 (bit (= (cond ((p/ten-p b) (p/ten-dt b)) ((p/ten-p g) (p/ten-dt g)) (t 8)) 0)))
+  ;; Launch of a row kernel in module md: the fast one for bf16 rows of a known width whose addresses are aligned, else the
+  ;; generic one. rows are the tensors of full rows, codes the E4M3 or E5M2 ones, fast0 and gen0 the first function of each
+  ;; kind, par the parameters and tl those after the size.
+  (def- swish-row ((md sym) (x any) (rows (list any)) (codes any) (g any) (b any) (m int) (d int) (fast0 i64) (gen0 i64) (par (list any)) (tl (list any))) -> any
+    (let* ((wd (if (= (p/ten-dt x) 8) (swish-width d) nil)) (al (if (= d 384) 8 16)) (wide (wide-gain g b)) (fast (and wd (p/aligned? (cons x rows) al) (p/aligned? (list g b) (if (= wide 1) 16 8)) (p/aligned? (list codes) (/ al 2))))
+           (cl (lambda ((n int)) -> int (cond ((> n 65535) 65535) ((< n 1) 1) (t n)))))
+      (if fast
+        (p/make-launch md (fx+ fast0 wd) (cl (if (<= d 1024) (p/div-up m 8) m)) 1 1 256 0 (append par (cons (p/p-q m) tl)))
+        (p/make-launch md (fx+ gen0 (if (= (p/ten-dt x) 0) 1 0)) (cl m) 1 1 256 0 (append par (cons (p/p-q m) (cons (p/p-q d) tl)))))))
+  ;; Launch of a checked forward pass on module md.
+  (def swish-fwd-launch ((md sym) (f SwishFwd) (xs (list any))) -> any
+    (let ((g (nth 2 xs)) (b (nth 3 xs)))
+      (swish-row md (car xs) (list (nth 1 xs) (nth 4 xs) (nth 5 xs)) (nth 6 xs) g b (swishfwd-m f) (swishfwd-d f) 0 12 (each p/p-t xs) (list (p/p-f (swishfwd-eps f)) (p/p-f (swishfwd-inv-scale f)) (p/p-u (swishfwd-mode f)) (p/p-u (wide-gain g b))))))
+  ;; Launches of a checked backward pass: the input gradient on module md, or nil when no result needs it, and the two
+  ;; stages of the gain gradients, whose partial sums are at the addresses pg and pb, or nil.
+  (def swish-bwd-launches ((md sym) (b SwishBwd) (xs (list any)) (n int) (pg int) (pb int)) -> (list any)
+    (let* ((g (nth 2 xs)) (be (nth 3 xs)) (m (swishbwd-m b)) (d (swishbwd-d b)) (dg (nth 10 xs)) (db (nth 11 xs)) (hd (each p/p-t (first-n xs 6))) (md2 (list (p/p-u (swishbwd-mode b)) (p/p-u (wide-gain g be)))) (parts (list (p/p-a pg) (p/p-a pb))))
+      (list
+        (if (or (nth 6 xs) (nth 7 xs) (nth 8 xs) (nth 9 xs))
+          (swish-row md (car xs) (list (nth 1 xs) (nth 6 xs)) (nth 7 xs) g be m d 6 14 (each p/p-t (first-n xs 10)) (cons (p/p-f (swishbwd-inv-scale b)) md2))
+          nil)
+        (if (or dg db)
+          (list
+            (p/make-launch 'swish-sm80 (if (= (p/ten-dt (car xs)) 0) 17 16) (p/div-up d 32) n 1 128 0 (append hd parts (list (p/p-q m) (p/p-q d)) md2))
+            (p/make-launch 'swish-sm80 (if (= (p/ten-dt (if dg dg db)) 8) 19 18) (p/div-up d 256) 1 1 256 0 (append parts (list (p/p-t dg) (p/p-t db) (p/p-q d) (p/p-q n)))))
+          nil))))
+  ;; First n elements of xs.
+  (def- first-n ((xs (list any)) (n i64)) -> (list any) (if (or (null xs) (fx<= n 0)) nil (cons (car xs) (first-n (cdr xs) (fx- n 1)))))
+
+  ;; ------------------------------------------------------------------ FP8 products with every option
+
+  ;; D = activation(alpha * scale(op(A) op(B)) + beta * C + bias) / scale of D, for m x k and n x k operands of 8-bit
+  ;; floats. Tensors are handles in a request and addresses in a plan, 0 when absent; amax is the largest magnitude of the
+  ;; result and row-amax that of each row. Dtype codes: 0 E4M3, 1 E5M2, 2 bf16, 3 fp16, 4 fp32. Epilogues: 0 none, 2 ReLU,
+  ;; 4 GELU, 6 SiLU, plus 1 for a bias. Scale modes: 0 none, 1 one factor per operand, 2 one per row. trans-a 1 reads A as
+  ;; k x m, trans-b 0 reads B as k x n.
+  (struct Fp8Gemm (a int) (b int) (c int) (d int) (bias int) (scale-a int) (scale-b int) (scale-c int) (scale-d int) (amax int) (row-amax int)
+    (m int) (n int) (k int) (alpha f64) (beta f64) (a-dt int) (b-dt int) (d-dt int) (bias-dt int) (epilogue int) (scale-mode int) (trans-a int) (trans-b int) (fast int))
+
+  ;; The eleven tensors of a product.
+  (def fp8-handles ((g Fp8Gemm)) -> (list any)
+    (list (fp8gemm-a g) (fp8gemm-b g) (fp8gemm-c g) (fp8gemm-d g) (fp8gemm-bias g) (fp8gemm-scale-a g) (fp8gemm-scale-b g) (fp8gemm-scale-c g) (fp8gemm-scale-d g) (fp8gemm-amax g) (fp8gemm-row-amax g)))
+  ;; Their names, each with a true value when the product requires the tensor.
+  (def fp8-names ((g Fp8Gemm)) -> (list any)
+    (let ((rows (= (fp8gemm-scale-mode g) 2)))
+      (list '("a" . t) '("b" . t) (cons "c" (beta? g)) '("d" . t) (cons "bias" (bias? g)) (cons "scale_a" rows) (cons "scale_b" rows) '("scale_c") '("scale_d") '("amax_d") '("row_amax_d"))))
+  ;; True when the residual counts, when the epilogue has a bias, and for an 8-bit float result.
+  (def- beta? ((g Fp8Gemm)) -> bool (not (f64= (f32-round (fp8gemm-beta g)) 0.0)))
+  (def- bias? ((g Fp8Gemm)) -> bool (= (mod (fp8gemm-epilogue g) 2) 1))
+  (def- small? ((g Fp8Gemm)) -> bool (< (fp8gemm-d-dt g) 2))
+  ;; Runtime dtype of a product dtype.
+  (def- rt-dt ((d int)) -> i64 (case d ((0 1) 9) (2 8) (3 7) (4 0) (else -1)))
+  ;; Element bytes and library type of a product dtype.
+  (def- dt-bytes ((d int)) -> i64 (case d ((0 1) 1) ((2 3) 2) (else 4)))
+  (def- lt-type ((d int)) -> i64 (case d (0 28) (1 29) (2 14) (3 2) (else 0)))
+
+  ;; Refusal of a request, or nil. Numbers tell the rule: 2 flags, 3 sizes, 4 factors, 5 to 7 and 10 dtypes, 8 epilogue, 9
+  ;; scale mode, 11 to 14 tensors that the options do not use, 15 products of sizes.
+  (def fp8-desc-check ((g Fp8Gemm)) -> any
+    (let* ((m (fp8gemm-m g)) (n (fp8gemm-n g)) (k (fp8gemm-k g)) (ad (fp8gemm-a-dt g)) (bd (fp8gemm-b-dt g)) (dd (fp8gemm-d-dt g)) (bi (fp8gemm-bias-dt g)) (ep (fp8gemm-epilogue g)) (sm (fp8gemm-scale-mode g)) (z? (lambda (x) (= x 0)))
+           (flag? (lambda (x) (within x 0 1))) (size? (lambda (x) (within x 1 2147483647)))
+           (rc (cond
+                 ((not (and (flag? (fp8gemm-trans-a g)) (flag? (fp8gemm-trans-b g)) (flag? (fp8gemm-fast g)))) -2)
+                 ((not (and (size? m) (size? n) (size? k))) -3)
+                 ((not (and (p/f32-fin? (fp8gemm-alpha g)) (p/f32-fin? (fp8gemm-beta g)))) -4)
+                 ((not (and (flag? ad) (flag? bd))) -5)
+                 ((= (+ ad bd) 2) -6)
+                 ((not (within dd 0 4)) -7)
+                 ((not (within ep 0 7)) -8)
+                 ((not (within sm 0 2)) -9)
+                 ((and (bias? g) (not (within bi 2 4))) -10)
+                 ((and (not (bias? g)) (not (z? (fp8gemm-bias g)))) -11)
+                 ((and (= sm 0) (not (and (z? (fp8gemm-scale-a g)) (z? (fp8gemm-scale-b g))))) -12)
+                 ((and (not (small? g)) (not (and (z? (fp8gemm-scale-c g)) (z? (fp8gemm-scale-d g))))) -13)
+                 ((and (not (beta? g)) (not (and (z? (fp8gemm-c g)) (z? (fp8gemm-scale-c g))))) -14)
+                 ((or (> (* m k) (i64-max)) (> (* n k) (i64-max)) (> (* m n) (i64-max))) -15)
+                 (t 0))))
+      (case rc
+        (0 nil)
+        ((-5 -6 -7 -10) (no "ERR_DTYPE" (cat "fp8_lt_gemm_ex invalid dtype (" (str rc) ": a=" (str ad) " b=" (str bd) " d=" (str dd) " bias=" (str bi) ")")))
+        ((-3 -15) (no "ERR_SHAPE" (cat "fp8_lt_gemm_ex invalid dimensions or overflow (" (str rc) ": M=" (str m) " N=" (str n) " K=" (str k) ")")))
+        (else (no "ERR_INVALID_ARG" (cat "fp8_lt_gemm_ex invalid descriptor (" (str rc) ": epi=" (str ep) " scale_mode=" (str sm) ")"))))))
+
+  ;; Refusal of the resolved tensors of a request, or nil. The residual may be the result itself.
+  (def fp8-tens-check ((g Fp8Gemm) (xs (list any))) -> any
+    (let* ((m (fp8gemm-m g)) (n (fp8gemm-n g)) (k (fp8gemm-k g)) (d (list (rt-dt (fp8gemm-d-dt g)))) (rows (= (fp8gemm-scale-mode g) 2)) (c (nth 2 xs)) (o (nth 3 xs)) (row (lambda (i ds n) (list i (cons 'dtype i) (cons 'numel i) ds n t)))
+           (e (rules xs (list (row 0 '(9) (* m k)) (row 1 '(9) (* n k)) (row 3 d (* m n)) (row 2 d (* m n)) (row 4 (list (rt-dt (fp8gemm-bias-dt g))) n) (row 5 '(0) (if rows m 1)) (row 6 '(0) (if rows n 1)) (row 7 '(0) 1) (row 8 '(0) 1) (row 9 '(0) 1) (row 10 '(0) m))))
+           (in-place (and c o (or (= (p/ten-h c) (p/ten-h o)) (and (= (p/ten-ptr c) (p/ten-ptr o)) (= (p/ten-blen c) (p/ten-blen o))))) ) (ys (if in-place (list (nth 0 xs) (nth 1 xs) nil o (nth 4 xs) (nth 5 xs) (nth 6 xs) (nth 7 xs) (nth 8 xs) (nth 9 xs) (nth 10 xs)) xs)))
+      (cond
+        (e (no (if (eq (car e) 'dtype) "ERR_DTYPE" "ERR_SHAPE") (cat "fp8_lt_gemm_ex " (car (nth (cdr e) (fp8-names g))) " " (str (car e)) " mismatch")))
+        ((or (collide? ys 0 9 10) (written? ys)) (no "ERR_INVALID_ARG" "fp8_lt writable output overlaps another operand"))
+        (t nil))))
+  ;; True when the result at position 3 collides with another tensor of xs.
+  (def- written? ((xs (list any))) -> bool (collide? xs 0 3 3))
+
+  ;; The request with the addresses of its tensors; what the options do not use becomes 0.
+  (def fp8-addressed ((g Fp8Gemm) (xs (list any))) -> Fp8Gemm
+    (let ((q (lambda (i) (let ((x (nth i xs))) (if (p/ten-p x) (p/ten-ptr x) 0)))))
+      (make-fp8gemm (q 0) (q 1) (if (beta? g) (q 2) 0) (q 3) (if (bias? g) (q 4) 0) (q 5) (q 6) (q 7) (q 8) (q 9) (q 10) (fp8gemm-m g) (fp8gemm-n g) (fp8gemm-k g) (fp8gemm-alpha g) (fp8gemm-beta g) (fp8gemm-a-dt g) (fp8gemm-b-dt g) (fp8gemm-d-dt g)
+                    (if (bias? g) (fp8gemm-bias-dt g) 4) (fp8gemm-epilogue g) (fp8gemm-scale-mode g) (fp8gemm-trans-a g) (fp8gemm-trans-b g) (fp8gemm-fast g))))
+
+  ;; One way to compute a product. path: native (the library writes the result), hw32 (it writes fp32 sums that the post
+  ;; kernel finishes) or plain (the operands are widened to fp32 first). attrs and layouts describe the operation; dense asks
+  ;; for the Hopper kernel first; post runs the post kernel with flags, clear zeroes the largest magnitude before it.
+  (struct Fp8Route (path sym) (attrs (list any)) (layouts (list any)) (dense any) (post any) (flags int) (clear any))
+
+  ;; Ways to compute a product with addresses g, best first, or a refusal. hw tells native 8-bit float cores, rows their
+  ;; support of one factor per row, det a deterministic session and dense the Hopper kernel.
+  (def fp8-routes ((g Fp8Gemm) (hw any) (rows any) (det any) (dense any)) -> any
+    (let ((e (fp8-refusal g)))
+      (if e
+        e
+        (let* ((m (fp8gemm-m g)) (n (fp8gemm-n g)) (k (fp8gemm-k g)) (dd (fp8gemm-d-dt g)) (ep (fp8gemm-epilogue g)) (sm (fp8gemm-scale-mode g)) (bi (fp8gemm-bias-dt g)) (sml (small? g)) (be (beta? g)) (hb (bias? g)) (silu (>= ep 6)) (amax (> (fp8gemm-amax g) 0)) (rmax (> (fp8gemm-row-amax g) 0))
+               (a16 (lambda (x) (= (mod x 16) 0))) (ab (and hw (a16 k) (or (a16 (fp8gemm-a g)) (= (fp8gemm-trans-a g) 1)) (or (a16 (fp8gemm-b g)) (= (fp8gemm-trans-b g) 0))))
+               (bias-ok (or (not hb) (and (a16 (fp8gemm-bias g)) (case dd ((2 3) (= bi dd)) (4 (= bi 2)) (else (within bi 2 3)))))) (rows-ok (or (< sm 2) (and rows (a16 (fp8gemm-scale-a g)) (a16 (fp8gemm-scale-b g)))))
+               (native (and ab (a16 (* n (dt-bytes dd))) (a16 (fp8gemm-d g)) (or (not be) (a16 (fp8gemm-c g))) rows-ok bias-ok (not (and sml be)) (or (= dd 4) (not (or silu rmax (and (not sml) amax))))))
+               (own (and sml amax)) (post (or silu (and amax (not own)) rmax)) (hopper (and dense (not det) (= (fp8gemm-fast g) 1) (= (+ (fp8gemm-a-dt g) (fp8gemm-b-dt g)) 0) (= dd 2) (= ep 0) (not be) (= sm 1) (not amax) (not rmax) (>= m 2048) (>= n 2048) (>= k 2048) (div? k 128) (div? n 64)))
+               (ty (list (lt-type (fp8gemm-a-dt g)) (lt-type (fp8gemm-b-dt g)))) (cd (if (and sml (not be)) (if (and hb (= bi 3)) 2 14) (lt-type dd)))
+               (last (post-flags g 4 ep hb t t amax)))
+          (append
+            (if native (list (make-fp8route 'native (fp8-attrs g (native-epilogue ep) (if (= sm 2) 3 0) own) (fp8-layouts g ty cd (lt-type dd)) hopper post (post-flags g dd (if silu 6 0) nil nil silu (and amax (not own))) (and amax (not own)))) nil)
+            (if (and ab (div? n 4)) (list (make-fp8route 'hw32 (plain-attrs (fp8gemm-fast g)) (fp8-layouts g ty 0 0) nil t last amax)) nil)
+            (list (make-fp8route 'plain (plain-attrs nil) (fp8-layouts g '(0 0) 0 0) nil t last amax)))))))
+  ;; True when x is a multiple of m.
+  (def- div? ((x int) (m int)) -> bool (= (mod x m) 0))
+  ;; Library epilogue of ours; a SiLU leaves only the bias to the library.
+  (def- native-epilogue ((ep int)) -> i64 (case ep ((0 6) 1) ((1 7) 4) (2 2) (3 6) (4 32) (else 36)))
+  ;; Refusal of a product with addresses, or nil.
+  (def- fp8-refusal ((g Fp8Gemm)) -> any
+    (let* ((eb (dt-bytes (fp8gemm-d-dt g))) (bb (dt-bytes (fp8gemm-bias-dt g))) (hs (fp8-handles g)) (d (nth 3 hs)) (in (list (nth 0 hs) (nth 1 hs) (nth 4 hs) (nth 5 hs) (nth 6 hs) (nth 7 hs) (nth 8 hs))) (is? (lambda (x ys) (and (> x 0) (member x ys)))) (c (nth 2 hs)) (am (nth 9 hs)) (rm (nth 10 hs)))
+      (cond
+        ((not (all? (lambda (x) (within x 1 2147483647)) (list (fp8gemm-m g) (fp8gemm-n g) (fp8gemm-k g)))) (no "BAD_SHAPE" "FP8 GEMM dimensions must be in [1, INT_MAX]"))
+        ((not (and (> (nth 0 hs) 0) (> (nth 1 hs) 0) (> d 0))) (no "BAD_ARGS" "FP8 GEMM a_ptr/b_ptr/d_ptr must be non-NULL"))
+        ((or (is? d in) (is? am (append (list d c rm) in)) (is? rm (append (list d c) in))) (no "BAD_ARGS" "FP8 GEMM writable output must not alias another operand"))
+        ((not (div? d eb)) (no "BAD_ARGS" "FP8 GEMM d_ptr misaligned for output dtype"))
+        ((and (beta? g) (or (= c 0) (not (div? c eb)))) (no "BAD_ARGS" "FP8 GEMM beta != 0 requires aligned non-NULL c_ptr"))
+        ((and (bias? g) (or (< bb 2) (= (nth 4 hs) 0) (not (div? (nth 4 hs) bb)))) (no "BAD_ARGS" "FP8 GEMM bias requires aligned BF16/FP16/F32 bias_ptr"))
+        ((and (= (fp8gemm-scale-mode g) 2) (or (= (nth 5 hs) 0) (= (nth 6 hs) 0))) (no "BAD_ARGS" "ROWWISE scaling requires non-NULL scale_a_ptr[M] and scale_b_ptr[N]"))
+        ((not (all? (lambda (x) (div? x 4)) (cdr (cdr (cdr (cdr (cdr hs))))))) (no "BAD_ARGS" "FP8 scale and amax pointers must be 4-byte aligned"))
+        (t nil))))
+
+  ;; Attributes (number bytes value) of an operation without options; fast is nil for fp32 operands.
+  (def- plain-attrs ((fast any)) -> (list any) (append '((3 4 1) (4 4 0) (7 4 1)) (if fast (list (list 25 1 fast)) nil)))
+  ;; Attributes of the native operation. The library reads B first, so its first factor belongs to B. Address attributes get
+  ;; a placeholder that fp8-bindings replaces.
+  (def- fp8-attrs ((g Fp8Gemm) (ep i64) (mode i64) (own any)) -> (list any)
+    (let ((sm (> (fp8gemm-scale-mode g) 0)) (ptr (lambda (i on) (if on (list (list i 8 256)) nil))))
+      (append (list '(3 4 1) '(4 4 0) (list 7 4 ep) (list 25 1 (fp8gemm-fast g))) (if (bias? g) (list '(8 8 256) (list 26 4 (lt-type (fp8gemm-bias-dt g)))) nil) (if (> mode 0) (list (list 31 4 mode) (list 32 4 mode)) nil)
+              (ptr 17 (and sm (> (fp8gemm-scale-b g) 0))) (ptr 18 (and sm (> (fp8gemm-scale-a g) 0))) (ptr 19 (and (small? g) (beta? g) (> (fp8gemm-scale-c g) 0))) (ptr 20 (and (small? g) (> (fp8gemm-scale-d g) 0))) (ptr 21 own))))
+  ;; Layouts (type rows columns stride) of B, A, C and D; ty holds the types of A and B.
+  (def- fp8-layouts ((g Fp8Gemm) (ty (list any)) (c i64) (d i64)) -> (list any)
+    (let ((m (fp8gemm-m g)) (n (fp8gemm-n g)) (k (fp8gemm-k g))) (list (list (nth 1 ty) k n k) (list (nth 0 ty) k m k) (list c n m n) (list d n m n))))
+  ;; Address attributes of a route with their values.
+  (def fp8-bindings ((g Fp8Gemm) (r Fp8Route)) -> (list any)
+    (bound (fp8route-attrs r) (list (cons 8 (fp8gemm-bias g)) (cons 17 (fp8gemm-scale-b g)) (cons 18 (fp8gemm-scale-a g)) (cons 19 (fp8gemm-scale-c g)) (cons 20 (fp8gemm-scale-d g)) (cons 21 (fp8gemm-amax g)))))
+  ;; The address attributes of as with the values of vs.
+  (def- bound ((as (list any)) (vs (list any))) -> (list any) (cond ((null as) nil) ((= (nth 1 (car as)) 8) (cons (list (car (car as)) 8 (cdr (assoc (car (car as)) vs))) (bound (cdr as) vs))) (t (bound (cdr as) vs))))
+
+  ;; Option word of the post kernel for input dtype in and activation ep: add the bias, apply the factors, write the result
+  ;; and find its largest magnitude as told; the rest follows from the product.
+  (def- post-flags ((g Fp8Gemm) (in int) (ep int) (bias any) (scale any) (write any) (amax any)) -> int
+    (let* ((sm (fp8gemm-scale-mode g)) (sml (small? g)) (on (lambda (c v) (if c v 0))))
+      (+ in (* 8 (fp8gemm-d-dt g)) (* 64 (fp8gemm-bias-dt g)) (* 512 ep) (* 4096 sm) (on bias 16384) (on scale 32768) (on (and (> sm 0) (> (fp8gemm-scale-a g) 0)) 65536) (on (and (> sm 0) (> (fp8gemm-scale-b g) 0)) 131072)
+         (on (and sml (> (fp8gemm-scale-c g) 0)) 262144) (on (and sml (> (fp8gemm-scale-d g) 0)) 524288) (on amax 1048576) (on (> (fp8gemm-row-amax g) 0) 2097152) (on (and (beta? g) (> (fp8gemm-c g) 0)) 4194304) (on write 8388608))))
+  ;; Launch of the post kernel of module md over input in, one block per row.
+  (def fp8-post-launch ((md sym) (g Fp8Gemm) (in int) (flags int)) -> any
+    (p/make-launch md 5 (fp8gemm-m g) 1 1 256 0
+      (append (list (p/p-a in)) (each p/p-a (cdr (cdr (fp8-handles g)))) (list (p/p-q (fp8gemm-m g)) (p/p-q (fp8gemm-n g)) (p/p-u flags) (p/p-f (fp8gemm-alpha g)) (p/p-f (fp8gemm-beta g))))))
+
+  ;; Scratch parts of a route: (bytes transposed-A transposed-B wide-A wide-B sums) with offsets from its start, or nil when
+  ;; an fp32 part does not fit the address space.
+  (def fp8-buffers ((g Fp8Gemm) (path sym)) -> any
+    (let* ((m (fp8gemm-m g)) (n (fp8gemm-n g)) (k (fp8gemm-k g)) (ta (if (= (fp8gemm-trans-a g) 1) (up256 (* m k)) 0)) (tb (if (= (fp8gemm-trans-b g) 0) (up256 (* n k)) 0)) (o1 (+ ta tb)) (pl (eq path 'plain)) (o2 (+ o1 (if pl (up256 (* 4 m k)) 0))) (o3 (+ o2 (if pl (up256 (* 4 n k)) 0)))
+           (end (if (eq path 'native) o1 (+ o3 (up256 (* 4 m n))))))
+      (if (> end 18446744073709551615) nil (list end 0 ta o1 o2 o3))))
+  ;; Launches that bring transposed operands into row order at scratch s.
+  (def fp8-transposes ((md sym) (g Fp8Gemm) (s int) (bf (list any))) -> (list any)
+    (let* ((k (fp8gemm-k g)) (cl (lambda ((x int)) -> int (let ((q (p/div-up x 32))) (if (> q 65535) 65535 q)))) (one (lambda ((src int) (o any) (cols int)) -> (list any) (list (p/make-launch md 0 (cl cols) (cl k) 1 32 0 (list (p/p-a src) (p/p-a (+ s o)) (p/p-q k) (p/p-q cols)))))))
+      (append (if (= (fp8gemm-trans-a g) 1) (one (fp8gemm-a g) (nth 1 bf) (fp8gemm-m g)) nil) (if (= (fp8gemm-trans-b g) 0) (one (fp8gemm-b g) (nth 2 bf) (fp8gemm-n g)) nil))))
+  ;; Launch that widens n 8-bit floats at src to fp32; e5 marks E5M2.
+  (def fp8-expand ((md sym) (src int) (dst int) (n int) (e5 any)) -> any
+    (p/make-launch md 1 (let ((q (p/div-up n 256))) (cond ((< q 1) 1) ((> q 65535) 65535) (t q))) 1 1 256 0 (list (p/p-a src) (p/p-a dst) (p/p-q n) (p/p-u (bit e5))))))

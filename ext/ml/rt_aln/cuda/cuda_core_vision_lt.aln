@@ -1,0 +1,459 @@
+;;; ext/ml/rt_aln/cuda/cuda_core_vision_lt.aln -- Matrix products through cuBLASLt for the cuda_core_vision modules.
+;;;
+;;; run-lt answers LT_GEMM, LT_GEMM_ACC and their prepare forms. gemm-plain and gemm-epi serve GEMM and GEMM_EPI. A product
+;;; takes the first route that has it: symbolic-shape kernels, Hopper accumulation, fused SiLU, then the library.
+;;;
+;;; Library plans live in two caches: lt with 256 plans for LT_GEMM and GEMM_EPI, and lt-plain with 512 for GEMM. Every use
+;;; advances the clock of its cache. A plan that is used again within 32 ticks is hot, and a hot plan of a large product is
+;;; tuned by cuda_core_vision_tune.aln. A new LT_GEMM shape first asks for the algorithms of 17 row counts of its family, so
+;;; that the next row counts need no query.
+
+(module cuda_core_vision_lt
+  (import cuda_core_vision_plan :as p)
+  (import cuda_core_vision_tune :as u)
+  (import cuda_core_vision_ctx :only (CcvDriver Ctx ccvslot-numel ccvslot-nbytes ccvslot-dt ccvslot-cuda ccvslot-ro drv act env kept
+                                      keep ok err fault unless-fault slot-flaw dev-view retain each i32s arch loaded? launch-all optional oldest ws-limit addr lt-up lt-op
+                                      no-workspace code-or-poisoned))
+  (export run-lt classic gemm-plain gemm-epi sym-mode sym-ready take-notes! sym-prepare!)
+
+  ;; Adds n to a counter of the product route: hits of the symbolic kernels, misses of the plan cache or bucket-hits of a
+  ;; borrowed plan. stall instead keeps the start time of a cold preparation; further ones only count, under stalls.
+  (def- (note rt) ((c (Ctx rt)) (what sym) (n int)) -> (Ctx rt)
+    (let* ((m (or (kept c 'sym-notes) (map))) (more (and (eq what 'stall) (get-or m 'stall nil))) (k (if more 'stalls what))) (keep c 'sym-notes (put m k (if (eq k 'stall) n (+ (if more 1 n) (get-or m k 0)))))))
+
+  ;; Takes the counters since the last call as (name . number) pairs. The verb LT_SYM_STATS reports them.
+  (def (take-notes! rt) ((c (Ctx rt))) -> (values any (Ctx rt)) (let ((m (or (kept c 'sym-notes) (map)))) (values (each (lambda (k) (cons k (get m k))) (map-keys m)) (keep c 'sym-notes (map)))))
+  ;; Loads the symbolic kernels for LT_GEMM ahead of a graph capture and tells whether they are resident. The runtime calls it
+  ;; along with the verb LT_SYM_PREPARE, which also belongs to cuda_llm.aln.
+  (def (sym-prepare! rt !e :where (CcvDriver rt !e)) ((c (Ctx rt))) -> (values any (Ctx rt)) !e (if (and (not (env c 'poisoned)) (env c 'is-cuda) (env c 'lt-present)) (sym-ready c) (values nil c)))
+
+  ;; True when the symbolic kernels are resident, which they are after their first use outside a capture.
+  (def (sym-ready rt !e :where (CcvDriver rt !e)) ((c (Ctx rt))) -> (values any (Ctx rt)) !e (if (loaded? c 'sym) (values t c) (optional c 'sym (>= (arch c) 80))))
+
+  ;; Mode of the symbolic kernels (setting ALIEN_ML_SYM_GEMM): 0 off, 1 on, 2 cold shapes only.
+  (def (sym-mode rt !e :where (CcvDriver rt !e)) ((c (Ctx rt))) -> i64 !e (let ((s (env c "env:ALIEN_ML_SYM_GEMM"))) (cond ((equal s "1") 1) ((equal s "auto") 2) (t 0))))
+
+  ;; Resolves one LT operand (handle offset has-offset): (tensor . write-protected), nil when absent, or an error reply. A tensor
+  ;; that fails the operand check gets the address 0, which p/lt-check refuses after the dimensions.
+  (def- (lt-view rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (hd (list any)) (zero any)) -> (values any (Ctx rt)) !e
+    (match hd
+      ((list h o pl)
+       (if (and zero (= h 0) (not pl))
+         (values nil c)
+         (bind (s c) (drv c 'lookup (list h))
+           (values
+             (cond
+               ((null s) (if pl (err "ERR_STALE_HANDLE" "cuBLASLt view references stale or unknown handle") nil))
+               ((and (> o 0) (or (not (ccvslot-cuda s)) (> o (ccvslot-numel s)))) (err "ERR_INVALID_ARG" "cuBLASLt slot +off requires a CUDA slot with 0 <= off <= numel"))
+               ((> (* o (p/dtype-size (ccvslot-dt s))) (ccvslot-nbytes s)) (err "ERR_INVALID_ARG" "cuBLASLt slot +off exceeds slot size or pointer range"))
+               (t (cons (if (slot-flaw s o) (p/ten-with-ptr (p/ten-with-dt (dev-view s h o) (ccvslot-dt s)) 0) (dev-view s h o)) (ccvslot-ro s))))
+             c)))) (_ (values nil c))))
+
+  ;; Resolves LT operands in order; zs tells which may be absent. The first error reply stops the scan.
+  (def- (lt-views rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (hs (list any)) (zs (list any)) (acc (list any))) -> (values any (Ctx rt)) !e
+    (if (null hs) (values (reverse acc) c) (bind (x c) (lt-view c (car hs) (car zs)) (if (and x (eq (car x) 'err)) (values x c) (lt-views c (cdr hs) (cdr zs) (cons x acc))))))
+
+  ;; LT_GEMM ep A B D M N K ta tb bias aux, or LT_GEMM_ACC ep A B C D M N K ta tb bias, with an optional prepare form.
+  (def- (lt-verb rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (v str) (a (vec str)) (acc any) (prep any)) -> (values any (Ctx rt)) !e
+    (let* ((n (len a)) (ep (if (= n 11) (p/lt-epilogue (at a 0)) nil)) (d (if (= n 11) (i32s a (if acc '(5 6 7 8 9) '(4 5 6 7 8))) 'bad)) (hs (if (= n 11) (each (lambda (i) (p/lt-handle (at a i))) (if acc '(1 2 3 4 10) '(1 2 3 9 10))) nil))
+           (stale (err "ERR_STALE_HANDLE" (cat v ": unknown accumulator C handle"))))
+      (if (or (null ep) (eq d 'bad) (member nil hs))
+        (values (err "ERR_PARSE" (cat v (if acc " expects ep A[+off] B[+off] C[+off] D[+off] M N K ta tb bias[+off] (256B-aligned +off)" " expects ep A[+off] B[+off] D[+off] M N K ta tb bias[+off] aux[+off] (256B-aligned +off)"))) c)
+        (bind ((s any) (c (Ctx rt))) (if (and acc (not (nth 2 (nth 2 hs)))) (drv c 'lookup (list (car (nth 2 hs)))) (values t c))
+          (cond
+            ((null s) (values stale c))
+            ((not (and (env c 'is-cuda) (env c 'loaded) (not (env c 'is-mock)))) (values (err "ERR_UNSUPPORTED" "cuBLASLt requires a physical CUDA backend") c))
+            (t (bind (vs c) (lt-views c hs (if acc '(nil nil nil nil t) '(nil nil nil t t)) nil)
+                 (if (eq (car vs) 'err)
+                   (values vs c)
+                   (let* ((xs (each (lambda (x) (if x (car x) nil)) vs)) (given? (lambda (i) (let ((h (nth i hs))) (or (not (= (car h) 0)) (nth 2 h))))) (ro? (lambda (x) (protected? x vs)))
+                          (ts (if acc (append xs (list nil)) (list (nth 0 xs) (nth 1 xs) nil (nth 2 xs) (nth 3 xs) (nth 4 xs)))) (tf (if (env c 'tf32) 1 (cdr ep)))
+                          (key (p/lt-check ts d (car ep) tf (given? (if acc 4 3)) (if acc nil (given? 4)) ro?)))
+                     (case key
+                       (dims (values (err "ERR_INVALID_ARG" "cuBLASLt requires positive dimensions, 0/1 transpose flags and f32/f16/bf16 slots") c))
+                       (slots (values (err "ERR_INVALID_ARG" "cuBLASLt slot dtype, size, alignment, or output alias mismatch") c))
+                       (else (bind ((f any) (c (Ctx rt))) (if prep (values nil c) (retain c ts)) (unless-fault f c (lt-exec c key prep ts))))))))))))))
+
+  ;; True when tensor x came from a write-protected slot of vs.
+  (def- protected? ((x any) (vs (list any))) -> bool
+    (cond ((or (null vs) (null x)) nil) ((and (car vs) (cdr (car vs)) (p/same? x (car (car vs)))) t) (t (protected? x (cdr vs)))))
+
+  ;; Runs a checked product by the first route that takes it: symbolic, Hopper accumulation, fused SiLU, library.
+  (def- (lt-exec rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (key p/LtKey) (prep any) (ts (list any))) -> (values any (Ctx rt)) !e
+    (bind (r c) (lt-route c key prep ts)
+      (if r
+        (values r c)
+        (bind (f c) (lt-up c)
+          (cond
+            (f (values (err "ERR_CUDA" (cdr f)) c))
+            ((and (env c 'lt-present) (not (env c 'lt-ready))) (values (err "ERR_UNSUPPORTED" "cuBLASLt is unavailable on this driver") c))
+            (t (bind (r c) (lt-hopper c key prep ts) (if r (values r c) (bind (r c) (lt-fused c key prep ts) (if r (values r c) (lt-library c key prep ts)))))))))))
+
+  ;; Symbolic route: a reply when it ran (or, for a prepare, is resident), nil to continue with the library.
+  (def- (lt-route rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (key any) (prep any) (ts (list any))) -> (values any (Ctx rt)) !e
+    (let* ((mode (sym-mode c)) (calm (equal (env c "env:ALIEN_ML_LT_NO_STALL_CACHE") "1")) (fl (if (= mode 0) nil (p/lt-sym-flags key))) (near (and calm (p/lt-forward? (p/ltkey-ep key)))) (direct (and fl (= mode 1))))
+      (if (or (and (null fl) (not near)) (and (not direct) (or prep (planned? c 'lt key))) (and (not (env c 'lt-present)) (env c 'capturing)))
+        (values nil c)
+        (bind (_f c) (lt-up c)
+          (let ((fused (and (not (env c 'deterministic)) (p/lt-silu key (equal (env c "env:ALIEN_ML_FUSED_SILU_GEMM") "2")) (or (loaded? c 'lt-silu) (and (null fl) (not (member 'lt-silu (kept c 'refused))))))))
+            (if (and (not direct) fused)
+              (values nil c)
+              (bind ((hit any) (c (Ctx rt))) (if (and near (not direct)) (lt-borrow c key ts) (values nil c))
+                (if (or hit (null fl))
+                  (values nil (if hit (note (note c 'misses 1) 'bucket-hits 1) c))
+                  (bind (r c) (sym-ready c)
+                    (let ((l (if r (p/lt-sym key fl (list (nth 0 ts) (nth 1 ts) (nth 4 ts) (nth 3 ts))) nil)))
+                      (cond
+                        ((null l) (values nil c))
+                        (prep (values (ok) c))
+                        (t (bind (r c) (launch-all (if (= mode 2) (note c 'misses 1) c) (list l) (lambda (_l rc) (cat "symbolic GEMM launch failed: CUDA status=" (str rc)))) (values r (if (eq (car r) 'ok) (note c 'hits 1) c)))))))))))))))
+
+  ;; Hopper accumulation kernels: a reply, or nil to continue.
+  (def- (lt-hopper rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (key any) (prep any) (ts (list any))) -> (values any (Ctx rt)) !e
+    (let* ((n (env c 'sm-count)) (pl (if (and (nth 2 ts) (null (nth 4 ts))) (p/lt-acc16 key (list (nth 0 ts) (nth 1 ts) (nth 2 ts) (nth 3 ts)) (if (and n (> n 0)) n 132)) nil)))
+      (if (null pl)
+        (values nil c)
+        (bind (r c) (optional c 'acc16 (and (= (arch c) 90) (not (equal (env c "env:ALIEN_ML_DISABLE_SM90A_F16_ACC") "1"))))
+          (bind ((ms any) (c (Ctx rt))) (if r (tensor-maps c (nth 2 pl) nil) (values nil c))
+            (cond
+              ((null ms) (values nil c))
+              (prep (values (ok) c))
+              (t (launch-all c (list (p/make-launch 'acc16 (nth 0 pl) (nth 1 pl) 1 1 384 230400 (append ms (list (p/p-u (p/ltkey-m key)) (p/p-u (p/ltkey-n key)) (p/p-u (p/ltkey-k key)))))) (lambda (_l rc) (cat "sm90a f16 gemm_acc launch failed: " (str rc)))))))))))
+
+  ;; Encodes tensor maps as by-value parameters; nil when the driver refuses one.
+  (def- (tensor-maps rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (ms (list any)) (acc (list any))) -> (values any (Ctx rt)) !e
+    (if (null ms) (values (reverse acc) c) (bind (s c) (drv c 'tensor-map (car ms)) (if s (tensor-maps c (cdr ms) (cons (p/p-b s) acc)) (values nil c)))))
+
+  ;; Fused product with bias and SiLU: a reply, or nil to continue.
+  (def- (lt-fused rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (key any) (prep any) (ts (list any))) -> (values any (Ctx rt)) !e
+    (let* ((s (env c "env:ALIEN_ML_FUSED_SILU_GEMM")) (g (if (or (nth 2 ts) (env c 'deterministic)) nil (p/lt-silu key (equal s "2")))))
+      (if (or (null g) (not (env c 'lt-present)))
+        (values nil c)
+        (bind (r c) (optional c 'lt-silu (and (not (equal s "0")) (>= (arch c) 80)))
+          (cond
+            ((not r) (values nil c))
+            (prep (values (ok) c))
+            (t (launch-all c (list (p/make-launch 'lt-silu (nth 0 g) (nth 1 g) (nth 2 g) 1 (nth 3 g) 0
+                                                  (append (each p/p-t (list (nth 0 ts) (nth 1 ts) (nth 4 ts) (nth 3 ts))) (list (p/p-u (p/ltkey-m key)) (p/p-u (p/ltkey-n key)) (p/p-u (p/ltkey-k key))))))
+                           (lambda (_l rc) (cat "fused silu_bias mma kernel launch failed: CUDA status=" (str rc))))))))))
+
+  ;; ------------------------------------------------------------------ plan caches
+
+  ;; A library plan: the operation (nil when the library refused the shape), the chosen candidate, one that needs no
+  ;; workspace, the first choice of the library (nil for a plan taken from its family), whether the classic library is
+  ;; faster, whether tuning is over, uses in a row, searches that could not finish, the key and the place in the cache.
+  (struct LtPlan (op any) (h any) (nw any) (h0 any) (classic any) (done any) (hits int) (tries int) (key p/LtKey) (slot int))
+
+  ;; Setting that keeps cold and hot products free of stalls: nothing is tuned unless prepared.
+  (def- (calm? rt !e :where (CcvDriver rt !e)) ((c (Ctx rt))) -> bool !e (equal (env c "env:ALIEN_ML_LT_NO_STALL_CACHE") "1"))
+  ;; Uses in a row that make a plan hot.
+  (def- (min-hits rt !e :where (CcvDriver rt !e)) ((c (Ctx rt))) -> int !e (p/lt-min-hits (env c "env:ALIEN_ML_LT_TUNE_MIN_HITS")))
+  ;; True when 16-bit products must sum in fp32.
+  (def- (wide-sums? rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (key p/LtKey)) -> bool !e (and (not (= (p/ltkey-dt key) 0)) (equal (env c "env:ALIEN_ML_GEMM_FP32_REDUCTION") "1")))
+
+  ;; Clock of a cache.
+  (def- (ticks rt) ((c (Ctx rt)) (name sym)) -> int (let ((t0 (kept c name))) (if t0 (car t0) 0)))
+  ;; Plans of a cache: a map from the text of a key to (last-use operation plan).
+  (def- (plans-of rt) ((c (Ctx rt)) (name sym)) -> any (let ((t0 (kept c name))) (if t0 (cdr t0) (map))))
+  ;; Entry of a key, or nil.
+  (def- (plan-at rt) ((c (Ctx rt)) (name sym) (key p/LtKey)) -> any (get-or (plans-of c name) (format-sexp key) nil))
+  ;; Entry of a key that can serve this session: a deterministic one needs the first choice of the library.
+  (def- (planned? rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (name sym) (key p/LtKey)) -> any !e (let ((e (plan-at c name key))) (if (and e (or (not (env c 'deterministic)) (ltplan-h0 (nth 2 e)))) e nil)))
+  ;; Destroys an operation, if there is one.
+  (def- (drop-op rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (op any)) -> (Ctx rt) !e (if op (act c 'lt-destroy (list op)) c))
+  ;; Stores a plan as used at the given tick, which becomes the clock. A full cache of cap plans gives up its oldest one.
+  (def- (plan-put! rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (name sym) (cap int) (pl LtPlan) (tick int)) -> (Ctx rt) !e
+    (let* ((m (plans-of c name)) (k (format-sexp (ltplan-key pl))) (old (get-or m k nil)) (ks (if old nil (map-keys m))) (n (length ks)) (v (if (and (null old) (>= n cap)) (oldest ks m nil nil) nil)) (gone (cond (old old) (v (get m v)) (t nil)))
+           (slot (if gone (ltplan-slot (nth 2 gone)) n)) (c1 (if (and gone (not (equal (nth 1 gone) (ltplan-op pl)))) (drop-op c (nth 1 gone)) c)))
+      (keep c1 name (cons tick (put (if v (del m v) m) k (list tick (ltplan-op pl) (ltplan-with-slot pl slot)))))))
+
+  ;; First candidate of hs without workspace, or what the library offers when none is allowed.
+  (def- (spare rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (op any) (sc any)) -> (values any (Ctx rt)) !e (if (nth 1 sc) (values (nth 1 sc) c) (no-workspace c op 2)))
+  ;; Reply for a session that was lost while candidates were timed.
+  (def- lost-tuning () -> any (err "ERR_SESSION_POISONED" "CUDA synchronization failed while tuning cuBLASLt"))
+
+  ;; Creates the plan of a key, tuned at once when tune is set, or gives an error reply.
+  (def- (lt-new rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (key p/LtKey) (ts (list any)) (wp int) (tune any)) -> (values any (Ctx rt)) !e
+    (bind (r c) (lt-op c key ts)
+      (if (not (= (car r) 0))
+        (values (err "ERR_CUDA" (cat "cuBLASLt descriptor setup failed: status=" (str (car r)))) (drop-op c (cdr r)))
+        (let ((op (cdr r)))
+          (bind (hs c) (u/lt-heur c op key (cond (tune 64) ((wide-sums? c key) 4) (t 1)))
+            (let ((sc (if (= (car hs) 0) (p/lt-scan (cdr hs) (ws-limit)) nil)))
+              (if (null sc)
+                (values (err "ERR_UNSUPPORTED" (cat "no cuBLASLt heuristic for " (str (p/ltkey-m key)) "x" (str (p/ltkey-n key)) "x" (str (p/ltkey-k key)) ", transposes " (str (p/ltkey-ta key)) (str (p/ltkey-tb key)) ", dtype " (str (p/ltkey-dt key))
+                                                    ", epilogue " (str (p/lt-native-ep (p/ltkey-ep key))) " (status=" (str (car hs)) ")"))
+                        (drop-op c op))
+                (bind ((w any) (c (Ctx rt))) (if tune (u/lt-tune c op key (cdr hs) ts wp) (values (cons (car sc) nil) c))
+                  (if (env c 'poisoned) (values (lost-tuning) (drop-op c op)) (bind (nw c) (spare c op sc) (values (make-ltplan op (car w) nw (car sc) (cdr w) tune (if tune 0 1) 0 key 0) c)))))))))))
+
+  ;; Uses in a row after one more use at a tick, when the last one was at used.
+  (def- in-row ((pl LtPlan) (used int) (tick int)) -> int (if (and (not (= used 0)) (<= (- tick used) 32)) (+ (ltplan-hits pl) 1) 1))
+  ;; Counts one more use of a plan and tunes it once it is hot, or at once for a prepare: the plan or an error reply.
+  (def- (lt-hot rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (key p/LtKey) (e (list any)) (ts (list any)) (wp int) (prep any)) -> (values any (Ctx rt)) !e
+    (let* ((pl (nth 2 e)) (n (in-row pl (car e) (+ 1 (ticks c 'lt)))) (op (ltplan-op pl)))
+      (cond
+        ((or (ltplan-done pl) (env c 'capturing) (env c 'deterministic)) (values pl c))
+        ((and (calm? c) (not prep)) (values (ltplan-with-done pl t) c))
+        ((and (not prep) (not (env c 'warmup)) (< n (min-hits c))) (values (ltplan-with-hits pl n) c))
+        (t (let ((over (ltplan-with-done (ltplan-with-hits pl n) t)))
+             (bind (rb c) (drv c 'lt-bind (list op (addr (nth 4 ts)) (addr (nth 5 ts))))
+               (bind ((hs any) (c (Ctx rt))) (if (= rb 0) (u/lt-heur c op key 64) (values (cons rb nil) c))
+                 (let ((sc (if (= (car hs) 0) (p/lt-scan (cdr hs) (ws-limit)) nil)))
+                   (if (null sc)
+                     (values over c)
+                     (bind (w c) (u/lt-tune c op key (cdr hs) ts wp)
+                       (if (env c 'poisoned)
+                         (values (lost-tuning) c)
+                         (bind (nw c) (spare c op sc) (values (ltplan-with-classic (ltplan-with-h0 (ltplan-with-nw (ltplan-with-h over (car w)) (or nw (ltplan-nw pl))) (car sc)) (cdr w)) c)))))))))))))
+
+  ;; Finds the plan of an entry e, or makes one when e is nil: the plan or an error reply.
+  (def- (lt-plan rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (key p/LtKey) (e any) (prep any) (ts (list any)) (wp int) (family any)) -> (values any (Ctx rt)) !e
+    (if e
+      (lt-hot c key e ts wp prep)
+      (let ((now (and (not (env c 'deterministic)) (or prep (and (not (calm? c)) (or (env c 'warmup) (<= (min-hits c) 1)))) t)))
+        (bind (t0 c) (drv c 'clock-ns nil)
+          (bind ((pl any) (c (Ctx rt))) (if (or now prep (not family)) (values nil c) (family-plan c key ts wp t0))
+            (if pl (values pl c) (bind (pl c) (lt-new c key ts wp now) (values pl (if (or prep (and family (not (ltplan-p pl)))) c (note (note c 'misses 1) 'stall t0))))))))))
+
+  ;; ------------------------------------------------------------------ families
+
+  ;; What is known of the products that differ in M only: the row counts 2^b that were asked for (tried), the algorithm of
+  ;; each that has one as (b . algorithm), and the ones whose algorithm has run (warm).
+  (struct Family (tried (list any)) (have (list any)) (warm (list any)))
+
+  ;; Families kept, by the text of their key without M: (clock . map of text to (last-use . family)).
+  (def- family-name ((key p/LtKey)) -> str (format-sexp (p/ltkey-with-m key 0)))
+  ;; Stores a family; the oldest of 32 makes room for a new one.
+  (def- (family-put rt) ((c (Ctx rt)) (k str) (f Family) (tick int)) -> (Ctx rt)
+    (let* ((m (plans-of c 'lt-families)) (ks (map-keys m)) (v (if (and (null (get-or m k nil)) (>= (length ks) 32)) (oldest ks m nil nil) nil))) (keep c 'lt-families (cons tick (put (if v (del m v) m) k (cons tick f))))))
+
+  ;; Plan of a cold product from the algorithms of its family, or nil. A new family asks the library once per row count.
+  (def- (family-plan rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (key p/LtKey) (ts (list any)) (wp int) (t0 int)) -> (values any (Ctx rt)) !e
+    (let ((s (env c "env:ALIEN_ML_LT_COLD_BUCKETS")))
+      (if (or (= (p/ltkey-acc key) 1) (not (p/lt-forward? (p/ltkey-ep key))) (env c 'deterministic) (calm? c) (off? s))
+        (values nil c)
+        (let* ((k (family-name key)) (e (get-or (plans-of c 'lt-families) k nil)) (f0 (if e (cdr e) (make-family nil nil nil))) (filled (< (length (family-tried f0)) 17)) (tick (+ 1 (ticks c 'lt-families))))
+          (bind (f c) (family-fill c key ts f0 0 1)
+            (bind (pl c) (family-derive c key ts f)
+              (if (null pl)
+                (values nil (family-put c k f tick))
+                (let* ((todo (without (family-have f) (family-warm f))) (c (keep c 'lt (cons (+ 1 (ticks c 'lt)) (plans-of c 'lt)))))
+                  (bind (f c) (family-run c key ts wp f todo pl)
+                    (let ((c (note (family-put c k f tick) 'misses 1))) (values pl (if (or filled todo) (note c 'stall t0) (note c 'bucket-hits 1)))))))))))))
+  ;; True for the texts 0, off and false in any case.
+  (def- off? ((s any)) -> bool (and (stringp s) (or (equal s "0") (low? s "off") (low? s "false"))))
+  ;; True when s is the lower-case text w up to case.
+  (def- low? ((s str) (w str)) -> bool (and (fx= (len s) (len w)) (low-from? s w 0)))
+  (def- low-from? ((s str) (w str) (i i64)) -> bool (or (fx>= i (len s)) (and (fx= (fxor (byte s i) 32) (byte w i)) (low-from? s w (fx+ i 1)))))
+  ;; Entries of have whose number is not in warm.
+  (def- without ((have (list any)) (warm (list any))) -> (list any) (cond ((null have) nil) ((member (car (car have)) warm) (without (cdr have) warm)) (t (cons (car have) (without (cdr have) warm)))))
+
+  ;; Asks the library for the algorithm of every row count m = 2^b from b that was not tried.
+  (def- (family-fill rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (key p/LtKey) (ts (list any)) (f Family) (b int) (m int)) -> (values any (Ctx rt)) !e
+    (cond
+      ((> b 16) (values f c))
+      ((member b (family-tried f)) (family-fill c key ts f (+ b 1) (* 2 m)))
+      (t (let ((k (p/ltkey-with-m key m)))
+           (bind (r c) (lt-op c k ts)
+             (bind ((hs any) (c (Ctx rt))) (if (= (car r) 0) (u/lt-heur c (cdr r) k (if (wide-sums? c key) 4 1)) (values (cons 1 nil) c))
+               (let ((ok (if (= (car hs) 0) (u/usable (cdr hs) (ws-limit)) nil)))
+                 (family-fill (drop-op c (cdr r)) key ts (make-family (cons b (family-tried f)) (if ok (put-num (family-have f) b (nth 2 (car ok))) (family-have f)) (if ok (drop-num (family-warm f) b) (family-warm f))) (+ b 1) (* 2 m)))))))))
+  ;; Adds (b . g) to pairs in ascending order.
+  (def- put-num ((xs (list any)) (b int) (g any)) -> (list any) (cond ((null xs) (list (cons b g))) ((< b (car (car xs))) (cons (cons b g) xs)) (t (cons (car xs) (put-num (cdr xs) b g)))))
+  ;; Numbers of xs other than b.
+  (def- drop-num ((xs (list any)) (b int)) -> (list any) (cond ((null xs) nil) ((= (car xs) b) (drop-num (cdr xs) b)) (t (cons (car xs) (drop-num (cdr xs) b)))))
+
+  ;; Plan with the algorithm of the nearest row count that the library accepts for this one, the larger one first, or nil.
+  (def- (family-derive rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (key p/LtKey) (ts (list any)) (f Family)) -> (values any (Ctx rt)) !e
+    (if (null (family-have f))
+      (values nil c)
+      (let* ((b0 (p/lt-bucket (p/ltkey-m key))) (b (if (> b0 16) 16 b0)))
+        (bind (r c) (lt-op c key ts)
+          (bind ((h any) (c (Ctx rt))) (if (= (car r) 0) (first-fit c (cdr r) (near-first (family-have f) b 0) (ws-limit)) (values nil c))
+            (if (null h)
+              (values nil (drop-op c (cdr r)))
+              (bind ((nw any) (c (Ctx rt))) (if (> (cadr h) 0) (first-fit c (cdr r) (family-have f) 0) (values nil c)) (values (make-ltplan (cdr r) h nw nil nil nil 1 0 key 0) c))))))))
+  ;; Pairs of have by distance d of their number from b, the larger number first.
+  (def- near-first ((have (list any)) (b int) (d int)) -> (list any)
+    (if (> d 16) nil (let ((hi (assoc (+ b d) have)) (lo (if (> d 0) (assoc (- b d) have) nil)) (more (near-first have b (+ d 1)))) (let ((r (if lo (cons lo more) more))) (if hi (cons hi r) r)))))
+  ;; First algorithm of the pairs that an operation accepts within cap workspace bytes, as a candidate.
+  (def- (first-fit rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (op any) (xs (list any)) (cap int)) -> (values any (Ctx rt)) !e
+    (if (null xs) (values nil c) (bind (n c) (drv c 'lt-check (list op (cdr (car xs)))) (if (and n (<= n cap)) (values (list 0 n (cdr (car xs))) c) (first-fit c op (cdr xs) cap)))))
+
+  ;; Runs the algorithms todo that differ from the plan pl and from each other once on some rows of the output, so that a
+  ;; later product does not wait for their kernels. The product itself then overwrites the output.
+  (def- (family-run rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (key p/LtKey) (ts (list any)) (wp int) (f Family) (todo (list any)) (pl LtPlan)) -> (values any (Ctx rt)) !e
+    (if (null todo)
+      (values f c)
+      (let* ((nk (* (p/ltkey-n key) (p/ltkey-k key))) (most (/ 8589934592 nk)) (rows (if (< most 1) 1 most)) (few (< rows (p/ltkey-m key))) (k (if few (p/ltkey-with-m key rows) key)))
+        (bind ((r any) (c (Ctx rt))) (if few (drv c 'lt-create (list (p/lt-rows-spec key rows) (addr (nth 4 ts)) 0)) (bind (rb c) (drv c 'lt-bind (list (ltplan-op pl) (addr (nth 4 ts)) 0)) (values (cons rb (ltplan-op pl)) c)))
+          (bind ((f any) (c (Ctx rt))) (if (= (car r) 0) (run-new c (lambda (h) (u/lt-args (cdr r) k ts h (addr (nth 3 ts)) wp)) (cdr r) f todo todo (nth 2 (ltplan-h pl))) (values f c)) (values f (if few (drop-op c (cdr r)) c)))))))
+  ;; Runs the pairs xs of todo in order. After a failure the family forgets this algorithm and the ones behind it.
+  (def- (run-new rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (args (fn (any) (list any))) (op any) (f Family) (todo (list any)) (xs (list any)) (g0 any)) -> (values any (Ctx rt)) !e
+    (if (null xs)
+      (values f c)
+      (let* ((b (car (car xs))) (g (cdr (car xs))) (warm (family-with-warm f (cons b (family-warm f)))))
+        (if (or (equal g g0) (warm-algo? g (family-have f) (family-warm f)))
+          (run-new c args op warm todo (cdr xs) g0)
+          (bind (n c) (drv c 'lt-check (list op g))
+            (bind ((rc any) (c (Ctx rt))) (if (and n (<= n (ws-limit))) (drv c 'lt-matmul (args (list 0 n g))) (values 0 c))
+              (if (= rc 0) (run-new c args op warm todo (cdr xs) g0) (values (make-family (take-nums (family-tried f) (nums (cdr xs))) (take-pairs (family-have f) (nums xs)) (take-nums (family-warm f) (nums xs))) c))))))))
+  ;; True when a warm entry of have has algorithm g.
+  (def- warm-algo? ((g any) (have (list any)) (warm (list any))) -> bool (cond ((null have) nil) ((and (equal g (cdr (car have))) (member (car (car have)) warm)) t) (t (warm-algo? g (cdr have) warm))))
+  ;; Numbers of pairs.
+  (def- nums ((xs (list any))) -> (list any) (if (null xs) nil (cons (car (car xs)) (nums (cdr xs)))))
+  ;; Numbers of xs, or pairs of xs, without those in ns.
+  (def- take-nums ((xs (list any)) (ns (list any))) -> (list any) (cond ((null xs) nil) ((member (car xs) ns) (take-nums (cdr xs) ns)) (t (cons (car xs) (take-nums (cdr xs) ns)))))
+  (def- take-pairs ((xs (list any)) (ns (list any))) -> (list any) (cond ((null xs) nil) ((member (car (car xs)) ns) (take-pairs (cdr xs) ns)) (t (cons (car xs) (take-pairs (cdr xs) ns)))))
+
+  ;; Entries of the plan cache as (key slot . plan).
+  (def- lt-entries ((ks (list any)) (m any)) -> (list any) (if (null ks) nil (let ((v (nth 2 (get m (car ks))))) (cons (cons (ltplan-key v) (cons (ltplan-slot v) v)) (lt-entries (cdr ks) m)))))
+  ;; Reuses the algorithm of the nearest prepared row count, when the library accepts it for this shape.
+  (def- (lt-borrow rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (key p/LtKey) (ts (list any))) -> (values any (Ctx rt)) !e
+    (let* ((m (plans-of c 'lt)) (e (if (or (env c 'capturing) (env c 'deterministic) (not (env c 'lt-ready)) (not (p/lt-forward? (p/ltkey-ep key)))) nil (p/lt-near key (lt-entries (map-keys m) m) nil 4611686018427387904))))
+      (if (null e)
+        (values nil c)
+        (let ((c (plan-put! c 'lt 256 e (+ 1 (ticks c 'lt)))))
+          (bind (r c) (lt-op c key ts)
+            (bind ((h any) (c (Ctx rt))) (if (= (car r) 0) (first-fit c (cdr r) (list (cons 0 (nth 2 (ltplan-h e)))) (ws-limit)) (values nil c))
+              (if (null h)
+                (values nil (drop-op c (cdr r)))
+                (bind ((nw any) (c (Ctx rt))) (if (ltplan-nw e) (first-fit c (cdr r) (list (cons 0 (nth 2 (ltplan-nw e)))) 0) (values nil c)) (values t (plan-put! c 'lt 256 (make-ltplan (cdr r) h nw nil nil t 0 0 key 0) (+ 1 (ticks c 'lt))))))))))))
+
+  ;; ------------------------------------------------------------------ library runs
+
+  ;; Library route of LT_GEMM: resolves workspace, plan and transposed operand, then submits the product.
+  (def- (lt-library rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (key p/LtKey) (prep any) (ts (list any))) -> (values any (Ctx rt)) !e
+    (let ((cap (env c 'capturing)) (e (planned? c 'lt key)) (nt (p/lt-transpose-bytes key)))
+      (bind ((w any) (c (Ctx rt))) (if cap (values (cons 0 0) c) (drv c 'lt-workspace nil))
+        (cond
+          ((stringp (cdr w)) (values (fault w) c))
+          ((and (null e) cap) (values (err "ERR_CAPTURE" "cuBLASLt shape is cold; prepare or run it before CUDA Graph capture") c))
+          (t (bind ((q any) (c (Ctx rt))) (if (> nt 0) (drv c 'lt-scratch (list nt)) (values 0 c))
+               (if (pairp q)
+                 (values (if cap (err "ERR_CAPTURE" "cuBLASLt transpose scratch is cold; prepare it before capture") (err "ERR_CUDA" (cdr q))) c)
+                 (bind (pl c) (lt-plan c key e prep ts (car w) t)
+                   (if (not (ltplan-p pl))
+                     (values pl c)
+                     (let ((c (plan-put! c 'lt 256 pl (+ 1 (ticks c 'lt)))))
+                       (bind ((f any) (c (Ctx rt))) (if (and (p/lt-silu? (p/ltkey-ep key)) (not cap)) (drv c 'silu-ready nil) (values nil c))
+                         (cond
+                           (f (values (fault f) c))
+                           (prep (values (ok) (if (or (> (cadr (chosen c pl)) 0) (> nt 0)) (act c 'lt-reserve (list nt)) c)))
+                           (t (lt-submit c key pl ts (car w) q))))))))))))))
+  ;; Candidate of a plan that this session runs.
+  (def- (chosen rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (pl LtPlan)) -> any !e (if (and (env c 'deterministic) (ltplan-h0 pl)) (ltplan-h0 pl) (ltplan-h pl)))
+
+  ;; Runs candidate h of a plan with the arguments that args forms from a candidate and a workspace. A captured product takes
+  ;; its workspace from the graph, and without one the candidate that needs none, or it fails with code 15.
+  (def- (run-cand rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (pl LtPlan) (h any) (wp int) (args (fn (any any) (list any)))) -> (values any (Ctx rt)) !e
+    (if (not (and (env c 'capturing) (> (cadr h) 0)))
+      (drv c 'lt-matmul (args h wp))
+      (bind (w c) (drv c 'lt-workspace nil) (cond ((not (stringp (cdr w))) (drv c 'lt-matmul (args h (car w)))) ((ltplan-nw pl) (drv c 'lt-matmul (args (ltplan-nw pl) 0))) (t (values 15 c))))))
+  ;; True when a captured call has no workspace for the library.
+  (def- (cold? rt !e :where (CcvDriver rt !e)) ((c (Ctx rt))) -> (values any (Ctx rt)) !e (if (env c 'capturing) (bind (w c) (drv c 'lt-workspace nil) (values (stringp (cdr w)) c)) (values nil c)))
+
+  ;; Runs one classic library call: nil or an error reply. The host sets the math mode for the call and gives it a
+  ;; private workspace under capture.
+  (def (classic rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (call (list any)) (tag str)) -> (values any (Ctx rt)) !e
+    (bind (rc c) (drv c 'blas-gemm (cons tag call))
+      (cond ((equal rc 0) (values nil (act c 'count '(cublas-calls 1)))) ((pairp rc) (values (err (code-or-poisoned c "ERR_CUDA") (cdr rc)) c)) (t (values (err (code-or-poisoned c "ERR_CUDA") (cat (if (equal tag "LT_GEMM") "classic cuBLAS GEMM" (cat "cuBLAS " tag)) " failed: status=" (str rc))) (act c 'graph-failed nil))))))
+
+  ;; Submits a planned product: transpose, bind, multiply and the optional SiLU pass.
+  (def- (lt-submit rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (key p/LtKey) (pl LtPlan) (ts (list any)) (wp int) (q int)) -> (values any (Ctx rt)) !e
+    (let* ((op (ltplan-op pl)) (h (chosen c pl)) (d (nth 3 ts)) (tr (p/lt-transposed key)) (old (and (ltplan-classic pl) (not (env c 'deterministic)) (env c 'blas-ready) (not (env c 'is-mock)))))
+      (bind ((cold any) (c (Ctx rt))) (if (or old (> (cadr h) 0)) (cold? c) (values nil c))
+        (cond
+          ((and old (not cold)) (bind (e c) (classic c (cdr (cdr (u/lt-args op key ts (u/classic-cand) (addr d) wp))) "LT_GEMM") (values (or e (ok)) c)))
+          ((and cold (> (cadr h) 0) (null (ltplan-nw pl))) (values (err "ERR_CAPTURE" "cuBLASLt graph workspace is cold; prepare it before capture") c))
+          (t (bind ((r1 any) (c (Ctx rt))) (if (> tr 0) (drv c 'lt-transpose (list op (addr (nth (if (= tr 1) 1 0) ts)) q)) (values 0 c))
+               (if (not (= r1 0))
+                 (values (err "ERR_CUDA" (cat "cublasLtMatrixTransform failed: status=" (str r1))) c)
+                 (let ((c (if (> tr 0) (act c 'count '(cuda-launches 1)) c))
+                       (args (lambda ((h any) (wp any)) -> (list any) (let ((g (u/lt-args op key ts h (addr d) wp))) (cons op (cons (if (= tr 1) q (nth 1 g)) (cons (if (= tr 2) q (nth 2 g)) (cdr (cdr (cdr g))))))))))
+                   (bind (rb c) (drv c 'lt-bind (list op (addr (nth 4 ts)) (addr (nth 5 ts))))
+                     (bind ((rc any) (c (Ctx rt))) (if (= rb 0) (run-cand c pl h wp args) (values rb c))
+                       (bind ((rc any) (c (Ctx rt))) (if (and (= rb 0) (= rc 15) (nth 2 ts) (> (cadr h) 0) (ltplan-nw pl)) (drv c 'lt-matmul (args (ltplan-nw pl) 0)) (values rc c))
+                         (if (not (= rc 0))
+                           (values (err "ERR_CUDA" (cat "cublasLtMatmul failed: status=" (str rc))) c)
+                           (bind ((f any) (c (Ctx rt))) (if (p/lt-silu? (p/ltkey-ep key)) (drv c 'silu (list (addr d) (* (p/ltkey-m key) (p/ltkey-n key)) (p/ltkey-dt key))) (values nil c)) (values (if f (fault f) (ok)) (act c 'count '(cublas-calls 1))))))))))))))))
+
+  ;; ------------------------------------------------------------------ GEMM and GEMM_EPI
+
+  ;; Error reply of a failed product with code rc; the graph under capture is given up.
+  (def- (gemm-failed rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (tag str) (rc any)) -> (values any (Ctx rt)) !e (values (err (code-or-poisoned c "ERR_CUDA") (cat tag "cublasLtMatmul failed: status=" (str rc))) (act c 'graph-failed nil)))
+
+  ;; GEMM of a key on tensors ts: a reply, or nil when the classic library should run it, because it is faster or the only
+  ;; one that can.
+  (def (gemm-plain rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (key p/LtKey) (ts (list any))) -> (values any (Ctx rt)) !e
+    (bind (f c) (lt-up c)
+      (let* ((on (and (env c 'lt-ready) (not (equal (env c "env:ALIEN_ML_NO_CUBLASLT_GEMM") "1")))) (mode (if (= (p/ltkey-tf key) 1) 0 (sym-mode c))) (e (if on (plan-at c 'lt-plain key) nil)))
+        (if (or f (not (env c 'lt-present)))
+          (values nil c)
+          (bind ((r any) (c (Ctx rt))) (if (or (= mode 0) (and (= mode 2) e (nth 1 e))) (values nil c) (plain-sym c key (= mode 2) ts))
+            (cond (r (values r c)) ((not on) (values nil c)) ((or e (not (env c 'capturing))) (plain-library c key ts e)) (t (values nil c))))))))
+  ;; Runs the symbolic kernel when it is resident and can: a reply or nil.
+  (def- (plain-sym rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (key p/LtKey) (auto any) (ts (list any))) -> (values any (Ctx rt)) !e
+    (bind (r c) (sym-ready c)
+      (let ((l (if r (p/lt-sym key 0 (list (nth 0 ts) (nth 1 ts) nil (nth 3 ts))) nil)))
+        (if (null l)
+          (values nil c)
+          (bind (r c) (launch-all (if auto (note c 'misses 1) c) (list l) (lambda (_l rc) (cat "symbolic GEMM launch failed: CUDA status=" (str rc)))) (values r (if (eq (car r) 'ok) (note c 'plain-hits 1) c)))))))
+  ;; Finds, makes and tunes the plan of a product and runs it, unless the classic library should.
+  (def- (plain-library rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (key p/LtKey) (ts (list any)) (e any)) -> (values any (Ctx rt)) !e
+    (let ((tick (+ 1 (ticks c 'lt-plain))))
+      (bind ((pl any) (c (Ctx rt))) (if e (values (nth 2 e) c) (bind (t0 c) (drv c 'clock-ns nil) (bind (pl c) (lt-new c key ts 0 nil) (values (if (ltplan-p pl) pl (make-ltplan nil nil nil nil nil nil 0 0 key 0)) (note (note c 'misses 1) 'stall t0)))))
+        (let* ((live (and (ltplan-op pl) (not (env c 'capturing)) (not (ltplan-done pl)) (not (env c 'deterministic)))) (n (if live (in-row pl (if e (car e) 0) tick) (ltplan-hits pl))) (pl (ltplan-with-hits pl n)) (tune (and live (not (calm? c)) (>= n (min-hits c)))))
+          (if (null (ltplan-op pl))
+            (values nil (plan-put! c 'lt-plain 512 pl tick))
+            (bind ((w any) (c (Ctx rt))) (if (and (not (env c 'capturing)) (or tune (and (> (cadr (chosen c pl)) 0) (not (old-wins? c pl))))) (drv c 'lt-workspace nil) (values (cons 0 0) c))
+              (if (stringp (cdr w))
+                (values nil (plan-put! c 'lt-plain 512 pl tick))
+                (bind ((r any) (c (Ctx rt))) (if tune (u/plain-tune c (ltplan-op pl) key (ltplan-h pl) ts (car w)) (values nil c))
+                  (let* ((pl (after-search pl r)) (c (plan-put! c 'lt-plain 512 pl tick)))
+                    (if (env c 'poisoned) (values (err "ERR_SESSION_POISONED" "CUDA fault while timing cuBLASLt candidates") c) (plain-run c key pl ts (car w))))))))))))
+  ;; True when the classic library should run a plan.
+  (def- (old-wins? rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (pl LtPlan)) -> bool !e (and (ltplan-classic pl) (not (env c 'deterministic)) t))
+  ;; Plan after a search with result r, or without one. A third search that cannot finish is the last.
+  (def- after-search ((pl LtPlan) (r any)) -> LtPlan
+    (match r
+      ((list _settled h old) (ltplan-with-classic (ltplan-with-h (ltplan-with-done pl t) h) old))
+      ((list 'retry) (let ((n (+ 1 (ltplan-tries pl)))) (ltplan-with-done (ltplan-with-tries pl n) (>= n 3))))
+      (_ pl)))
+  ;; Runs a plan of GEMM.
+  (def- (plain-run rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (key p/LtKey) (pl LtPlan) (ts (list any)) (wp int)) -> (values any (Ctx rt)) !e
+    (bind ((cold any) (c (Ctx rt))) (if (old-wins? c pl) (cold? c) (values t c))
+      (if (not cold)
+        (values nil c)
+        (bind (rc c) (run-cand c pl (chosen c pl) wp (lambda ((h any) (wp any)) -> (list any) (u/lt-args (ltplan-op pl) key ts h (addr (nth 3 ts)) wp)))
+          (if (= rc 0) (values (ok) (act c 'count '(cublas-calls 1))) (gemm-failed c "" rc))))))
+
+  ;; GEMM_EPI with a bias and at most ReLU, fused in the library: a reply, or nil when it has no plan for it here.
+  (def (gemm-epi rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (key p/LtKey) (ts (list any))) -> (values any (Ctx rt)) !e
+    (bind (f c) (lt-up c)
+      (if (or f (not (env c 'lt-ready)))
+        (values nil c)
+        (bind (r c) (lt-route c key nil ts)
+          (let ((e (plan-at c 'lt key)) (cap (env c 'capturing)))
+            (if (or r (and (null e) cap))
+              (values r c)
+              (bind ((w any) (c (Ctx rt))) (if cap (values (cons 0 0) c) (drv c 'lt-workspace nil))
+                (if (stringp (cdr w))
+                  (values nil c)
+                  (bind (pl c) (lt-plan c key e nil ts (car w) nil)
+                    (cond
+                      ((ltplan-p pl) (epi-run (plan-put! c 'lt 256 pl (+ 1 (ticks c 'lt))) key pl ts (car w)))
+                      ((env c 'poisoned) (values pl c))
+                      (t (values nil c))))))))))))
+  ;; Binds the bias of a planned GEMM_EPI and runs it.
+  (def- (epi-run rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (key p/LtKey) (pl LtPlan) (ts (list any)) (wp int)) -> (values any (Ctx rt)) !e
+    (bind (rb c) (drv c 'lt-bind (list (ltplan-op pl) (addr (nth 4 ts)) 0))
+      (bind ((rc any) (c (Ctx rt))) (if (= rb 0) (run-cand c pl (ltplan-h pl) wp (lambda ((h any) (wp any)) -> (list any) (u/lt-args (ltplan-op pl) key ts h (addr (nth 3 ts)) wp))) (values rb c)) (if (= rc 0) (values (ok) (act c 'count '(cublas-calls 1))) (gemm-failed c "GEMM_EPI " rc)))))
+
+  ;; Runs an LT_ verb; an unknown name is left to other families.
+  (def (run-lt rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (v str) (a (vec str))) -> (values any (Ctx rt)) !e
+    (match (p/lt-verb v)
+      ((list kind prep)
+       (lt-verb c v a (eq kind 'acc) prep))
+      (_ (values nil c)))))

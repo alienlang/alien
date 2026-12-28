@@ -1,0 +1,61 @@
+;;; ext/ml/rt_aln/cuda/cuda_core_vision_ptx.aln -- PTX text of the modules that cuda_core_vision.aln loads.
+;;;
+;;; Maps each module key straight to its Pure-Alien emitter. The runtime's ccv-ptx method calls cuda-core-vision-ptx;
+;;; nothing is emitted until a module loads. Needs --lib-dir lib and
+;;; --lib-dir ext/ml/kernels. Pure (--caps none).
+
+(module cuda_core_vision_ptx
+  (import emit_cublaslt_fp4 :as fp4)
+  (import emit_cublaslt_fp8_ptx :as fp8)
+  (import emit_cublaslt_silu :as silu)
+  (import emit_flux :as flux)
+  (import emit_omni :as omni)
+  (import emit_omni_talker :as ot)
+  (import emit_sm90a_f16_gemm_acc :as acc)
+  (import emit_tts :as tts)
+  (import emit_video_dit :as vd)
+  (import emit_vision_vit :as vitf)
+  (import emit_vit_fused :as vit)
+  (import emit_whisper :as wh)
+  (import ml.cuda_gemm_sym :as sym)
+  (import emit_plan_ops :as pops)
+  (import emit_cuda_kernels :as ck)
+  (import emit_cuda_cast :as cast)
+  (import emit_tbe_fast :as tbe)
+  (import emit_swish_ln :as swish)
+  (export cuda-core-vision-ptx cuda-core-vision-ptx-keys)
+
+  ;; Keys of all modules.
+  (def cuda-core-vision-ptx-keys () -> (list sym) '(vitf vit flux flux-attn vdit whisper tts omni ot sym acc16 lt-silu fp4 fp8-sm80 fp8-sm89 half vec cast plan-ops plan-recsys topk
+                                                bcopy tbe-sr swish-sm80 swish-sm89))
+
+  ;; PTX source of module key, or the empty string for an unknown key.
+  (def cuda-core-vision-ptx ((key sym)) -> str
+    (case key
+      (vitf (vitf/emit-vision-vit-ptx))
+      (vit (vit/emit-vit-fused-ptx))
+      (flux (flux/emit-flux-ptx))
+      (flux-attn (flux/emit-flux-attn-ptx))
+      (vdit (vd/emit-video-dit-ptx))
+      (whisper (wh/emit-whisper-ptx))
+      (tts (tts/emit-tts-ptx))
+      (omni (omni/emit-omni-ptx))
+      (ot (ot/emit-omni-talker-ptx))
+      (sym (sym/sym-gemm-ptx))
+      (acc16 (acc/emit-sm90a-f16-gemm-acc-ptx))
+      (lt-silu (silu/emit-cublaslt-silu-ptx))
+      (fp4 (fp4/emit-cublaslt-fp4-ptx))
+      (fp8-sm80 (fp8/emit-fp8-aux-ptx "sm_80"))
+      (fp8-sm89 (fp8/emit-fp8-aux-ptx "sm_89"))
+      (half (ck/emit-cuda-half-ptx))
+      (vec (ck/emit-cuda-vec-ptx))
+      (cast (cast/emit-cuda-cast-ptx))
+      (plan-ops (pops/emit-plan-ops-ptx))
+      (plan-recsys (pops/emit-plan-recsys-ptx))
+      (topk (pops/emit-topk-f32-ptx))
+      (bcopy (pops/emit-batch-copy-ptx))
+      (tbe-sr (tbe/emit-tbe-sr-ptx))
+      (swish-sm80 (swish/emit-swish-ln-sm80-ptx))
+      (swish-sm89 (swish/emit-swish-ln-sm89-ptx))
+      (else "")))
+)

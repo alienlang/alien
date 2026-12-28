@@ -1,0 +1,652 @@
+;;; ext/ml/rt_aln/cuda/cuda_core_vision_ops.aln -- Embedding training, loaded kernels, SwishLN and full FP8 products on CUDA.
+;;;
+;;; Verbs, dispatched by cuda_core_vision.aln: TBE_BWD_ADAGRAD, TBE_BWD_ADAGRAD_SR, TBE_QUANT_PACK, KERNEL_LOAD,
+;;; KERNEL_LAUNCH and KERNEL_LIST. Functions for callers in the same process:
+;;;   swish-ln-prepare! swish-ln-fwd swish-ln-bwd    fused normalization with activation, residual and 8-bit float output
+;;;   fp8-gemm-prepare! fp8-gemm-ex                  8-bit float products with every option
+;;;   tables-launch! rwad-launch! copy-many!         batched embedding tables, Adagrad steps and copies of the plan executor
+;;; cuda_core_vision_ops_plan.aln checks and plans; this file resolves tensors, orders the steps and forms replies. Replies
+;;; are (ok . text) and (err code . message).
+
+(module cuda_core_vision_ops
+  (import cuda_core_vision_plan :as p)
+  (import cuda_core_vision_ops_plan :as o)
+  (import cuda_core_vision_tune :as u)
+  (import crypto :only (sha256-hex))
+  (import cuda_core_vision_ctx :only (CcvDriver Ctx CcvSlot ccvslot-numel ccvslot-nbytes ccvslot-dt ccvslot-cuda ccvslot-ro
+                                      drv act env kept keep ok err fault unless-fault gone stream-lost slot-flaw each retain retain-new arch load-module
+                                      loaded? launch idle? fn-name launch-all fetch release buffers lt-up drop-module cached cache-put
+                                      dev-view core-ready code-or-poisoned free-slots optional no-workspace new-slot ws-limit))
+  (export ops-verb? run-ops free-kernels
+          swish-ln-prepare! swish-ln-fwd swish-ln-bwd fp8-gemm-prepare! fp8-gemm-ex
+          tables-launch! rwad-launch! copy-many!)
+
+  ;; ------------------------------------------------------------------ embedding training
+
+  ;; Fills count 32-bit words with value: nil or an error reply.
+  (def- (fill32 rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (q int) (n int) (v int)) -> (values any (Ctx rt)) !e
+    (if (<= n 0) (values nil c) (bind (rc c) (drv c 'memset (list q 4 n v)) (values (if (equal rc 0) nil (err "ERR_CUDA" "cuMemsetD32Async(plan recsys) failed")) c))))
+
+  ;; Runs labelled launches in order, skipping empty grids: nil or an error reply.
+  (def- (run-steps rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (ls (list any))) -> (values any (Ctx rt)) !e
+    (if (null ls)
+      (values nil c)
+      (let ((l (cdr (car ls))))
+        (if (idle? l)
+          (run-steps c (cdr ls))
+          (bind (rc c) (launch c l) (if (= rc 0) (run-steps c (cdr ls)) (values (err "ERR_CUDA" (cat (car (car ls)) " launch failed: " (str rc))) c)))))))
+
+  ;; Frees the tensors xs, given as (handle . address), once the stream is idle, and passes the result e of the work on them
+  ;; along: nil or an error reply. A graph under capture keeps them itself. A failed wait loses the session: the tensors stay
+  ;; allocated and the result is that loss.
+  (def- (drop-slots rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (e any) (xs (list any))) -> (values any (Ctx rt)) !e
+    (bind ((rc any) (c (Ctx rt))) (if (env c 'capturing) (values 0 c) (drv c 'sync nil))
+      (if (equal rc 0) (values e (free-slots c xs)) (values (or e (stream-lost)) c))))
+
+  ;; An error reply whose code gives way to the loss of the session.
+  (def- (lost rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (r any)) -> any !e (if (and r (eq (car r) 'err)) (err (code-or-poisoned c (car (cdr r))) (cdr (cdr r))) r))
+
+  ;; Runs one backward pass into the weights and accumulator of ts: nil or an error reply. fs is (rate epsilon decay) and key
+  ;; the rounding words, or nil.
+  (def- (bwd-pass rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (ts (list any)) (ro (list any)) (d (list any)) (fs (list f64)) (key any)) -> (values any (Ctx rt)) !e
+    (let* ((pl (o/tbe-bwd-plan ts ro d fs)) (late (and (pairp pl) (eq (car pl) 'late))))
+      (if (and (pairp pl) (not late))
+        (values pl c)
+        (bind (f c) (retain c ts)
+          (unless-fault f c
+            (bind (f c) (drv c 'fast-op (list 'tbe-bwd ts d (list fs key)))
+              (cond
+                ((eq f 'ok) (values nil c))
+                (f (values (fault f) c))
+                (late (values (cdr pl) c))
+                (t (bind (e c) (core-ready c 'plan-recsys)
+                     (bind ((k any) (c (Ctx rt))) (if (or e (null key)) (values t c) (optional c 'tbe-sr t))
+                       (cond (e (values e c)) ((null k) (values (err "ERR_CUDA" "TBE_BWD SR kernel unavailable") c)) (t (bwd-steps c pl ts d fs key)))))))))))))
+
+  ;; Launches a planned pass with a temporary scratch tensor.
+  (def- (bwd-steps rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (g o/BwdPlan) (ts (list any)) (d (list any)) (fs (list f64)) (key any)) -> (values any (Ctx rt)) !e
+    (bind (s c) (new-slot c 9 (o/bwdplan-total g) nil)
+      (if (stringp (car s))
+        (values (err "ERR_OOM" (cdr s)) c)
+        (let ((q (cdr s)) (work (and (> (o/bwdplan-tb g) 0) (> (o/bwdplan-rows-cap g) 0))))
+          (bind (f c) (retain-new c (list s) nil)
+            (bind ((e any) (c (Ctx rt))) (if f (values (fault f) c) (fill32 c (+ q (o/bwdplan-cnt g)) 4 0))
+              (bind ((e any) (c (Ctx rt))) (if e (values e c) (fill32 c (+ q (o/bwdplan-grads g)) (/ (o/bwdplan-gbytes g) 4) 0))
+                (bind ((e any) (c (Ctx rt))) (if (or e (not work)) (values e c) (fill32 c q (* 2 (o/bwdplan-cap g)) 4294967295))
+                  (bind ((e any) (c (Ctx rt))) (if (or e (not work)) (values e c) (run-steps c (o/tbe-bwd-launches g ts d fs q key))) (drop-slots c e (list s)))))))))))
+
+  ;; Tensors of handles hs with their write protection: (tensors . protections), nil for a stale one.
+  (def- (open-slots rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (hs (list any)) (ts (list any)) (ro (list any))) -> (values any (Ctx rt)) !e
+    (if (null hs)
+      (values (cons (reverse ts) (reverse ro)) c)
+      (bind (s c) (drv c 'lookup (list (car hs))) (open-slots c (cdr hs) (cons (if s (dev-view s (car hs) 0) nil) ts) (cons (if s (ccvslot-ro s) nil) ro)))))
+
+  ;; TBE_BWD_ADAGRAD and, with sr, TBE_BWD_ADAGRAD_SR. The form with 22 arguments belongs to the recommendation module.
+  (def- (run-tbe-bwd rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (v str) (a (vec str)) (sr any)) -> (values any (Ctx rt)) !e
+    (match (if (and (not sr) (fx= (len a) 22)) nil (o/tbe-bwd-parse v a sr))
+      (nil (values nil c))
+      ((cons 'err e) (values (cons 'err e) c))
+      ((list hs hw d)
+       (bind ((w any) (c (Ctx rt))) (if hw (open-slots c (list hw) nil nil) (values '((nil) nil) c))
+         (let ((fs (each (lambda (i) (o/scalar-bits 1 (at a i))) '(10 11 12))) (pw (car (car w))))
+           (cond
+             ((and hw (null pw)) (values (err "ERR_STALE_HANDLE" (cat "stale " v " psw handle")) c))
+             ((member nil fs) (values (err "ERR_PARSE" (cat "bad " v " scalar args")) c))
+             (t (bind (x c) (open-slots c hs nil nil)
+                  (let ((ts (car x)))
+                    (if (or (null (nth 0 ts)) (null (nth 1 ts)) (null (nth 2 ts)))
+                      (values (err "ERR_STALE_HANDLE" (cat "stale " v " handle")) c)
+                      (bind (r c) (bwd-direct c (append ts (list pw)) (append (cdr x) (list nil)) (list (nth 0 d) (nth 1 d) (nth 2 d) (nth 3 d)) (each (lambda (b) (bits->f64 b)) fs) (= (nth 4 d) 1)
+                                              (if (and sr (= (nth 5 d) 1)) (o/sr-step-key (nth 6 d) (nth 7 d)) nil))
+                        (values (if r (lost c r) (cons 'ok (cat (str (nth 0 hs)) " " (str (nth 1 hs))))) c))))))))))
+      (_ (values nil c))))
+
+  ;; True when every present tensor passed the operand check.
+  (def- usable? ((ts (list any))) -> bool (cond ((null ts) t) ((and (car ts) (< (p/ten-dt (car ts)) 0)) nil) (t (usable? (cdr ts)))))
+  ;; Updates the tables in place (nil on success) or in fresh copies (a reply with their handles).
+  (def- (bwd-direct rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (ts (list any)) (ro (list any)) (d (list any)) (fs (list any)) (in-place any) (key0 any)) -> (values any (Ctx rt)) !e
+    (let* ((w (car ts)) (acc (cadr ts)) (wd (p/ten-dt w)) (key (if (= wd 0) nil key0)))
+      (cond
+        ((not (and (member wd '(0 7 8)) (= (p/ten-dt acc) 0) (usable? ts))) (values (err "ERR_INVALID_ARG" "invalid CUDA TBE_BWD_ADAGRAD args") c))
+        ((and key (env c 'capturing)) (values (err "ERR_CAPTURE" "CUDA TBE_BWD_ADAGRAD_SR is not supported during CUDA Graph capture") c))
+        (in-place (bwd-pass c ts ro d fs key))
+        (t (bind (s1 c) (new-slot c wd (p/ten-numel w) nil)
+             (bind ((s2 any) (c (Ctx rt))) (if (stringp (car s1)) (values s1 c) (new-slot c 0 (p/ten-numel acc) nil))
+               (if (stringp (car s2))
+                 (values (err "ERR_OOM" (cdr s2)) (if (stringp (car s1)) c (act c 'slot-free (list (car s1)))))
+                 (bind (f c) (retain-new c (list s1 s2) (list w acc))
+                   (bind ((r1 any) (c (Ctx rt))) (if f (values 1 c) (copy-ten c w (moved w s1)))
+                     (bind ((r2 any) (c (Ctx rt))) (if (= r1 0) (copy-ten c acc (moved acc s2)) (values r1 c))
+                       (bind ((e any) (c (Ctx rt)))
+                         (cond
+                           (f (values (fault f) c))
+                           ((= r2 0) (bwd-pass c (cons (moved w s1) (cons (moved acc s2) (cdr (cdr ts)))) (cons nil (cons nil (cdr (cdr ro)))) d fs key))
+                           (t (values (err "ERR_CUDA" "TBE_BWD_ADAGRAD state copy failed") c)))
+                         (if e (drop-slots c e (list s1 s2)) (values (cons 'ok (cat (str (car s1)) " " (str (car s2)))) c)))))))))))))
+  ;; Fills the new tensor y from x and returns the driver code. The size is that of y: x may use more bytes than its elements
+  ;; take, and those would land behind the end of y.
+  (def- (copy-ten rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (x any) (y any)) -> (values any (Ctx rt)) !e (if (= (p/ten-blen y) 0) (values 0 c) (drv c 'copy (list (p/ten-ptr y) (p/ten-ptr x) (p/ten-blen y)))))
+  ;; The tensor x as it lives in the new slot s, which has room for its elements only.
+  (def- moved ((x any) (s any)) -> any (p/make-ten (car s) (cdr s) (p/ten-numel x) (p/ten-numel x) 0 (p/ten-dt x) (p/ten-es x) (* (p/ten-numel x) (p/ten-es x)) (car s)))
+
+  ;; TBE_QUANT_PACK weights rows width format: packs on the host and uploads codes and parameters. A failure keeps its own
+  ;; code even when it also lost the session.
+  (def- (run-pack rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (a (vec str))) -> (values any (Ctx rt)) !e
+    (if (not (fx= (len a) 4))
+      (values (err "ERR_PARSE" "TBE_QUANT_PACK expects 4 args") c)
+      (let* ((h (o/parse-handle (at a 0))) (rows (p/parse-i64 (at a 1))) (dd (p/parse-i64 (at a 2))) (bits (p/table-bits (at a 3))))
+        (if (or (null h) (null rows) (null dd) (and (null bits) (null (p/parse-i64 (at a 3)))))
+          (values (err "ERR_PARSE" "bad TBE_QUANT_PACK args") c)
+          (bind (x c) (open-slots c (list h) nil nil)
+            (let ((w (car (car x))))
+              (cond
+                ((null w) (values (err "ERR_STALE_HANDLE" "stale TBE_QUANT_PACK handle") c))
+                ((null bits) (values (err "ERR_INVALID_ARG" "TBE_QUANT_PACK format must be 4, 8, or fp8") c))
+                (t (let ((pl (o/tbe-pack-plan w rows dd bits (env c 'capturing)))) (if (eq (car pl) 'err) (values pl c) (pack-table c w rows dd bits pl)))))))))))
+  ;; Reads the weights back, packs them and creates both tensors. pl holds the elements of weights, codes and parameters.
+  (def- (pack-table rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (w any) (rows any) (dd any) (bits any) (pl (list any))) -> (values any (Ctx rt)) !e
+    (match pl
+      ((list wn qn pn)
+       (bind (rs c) (drv c 'sync nil)
+         (bind ((d any) (c (Ctx rt))) (cond ((not (equal rs 0)) (values (cons 1 "") c)) ((= wn 0) (values (cons 0 "") c)) (t (fetch c (p/ten-ptr w) (* 4 wn))))
+           (if (not (= (car d) 0))
+             (values (err "ERR_CUDA" "TBE_QUANT_PACK weights download failed") c)
+             (let ((pk (if (= wn 0) (cons "" "") (o/tbe-pack (cdr d) rows dd bits))))
+               (if (null pk)
+                 (values (err "ERR_INVALID_ARG" "TBE_QUANT_PACK non-finite weight") c)
+                 (bind (s1 c) (new-slot c 9 qn nil)
+                   (bind ((s2 any) (c (Ctx rt))) (if (stringp (car s1)) (values s1 c) (new-slot c 0 pn nil))
+                     (if (stringp (car s2))
+                       (values (err "ERR_OOM" (cdr s2)) (if (stringp (car s1)) c (act c 'slot-free (list (car s1)))))
+                       (bind (r1 c) (put-bytes c (cdr s1) (car pk))
+                         (bind ((r2 any) (c (Ctx rt))) (if (equal r1 0) (put-bytes c (cdr s2) (cdr pk)) (values r1 c))
+                           (if (equal r2 0)
+                             (values (cons 'ok (cat (str (car s1)) " " (str (car s2)))) c)
+                             (values (err "ERR_CUDA" "TBE_QUANT_PACK upload failed") (act (act c 'slot-free (list (car s1))) 'slot-free (list (car s2))))))))))))))))
+      (_ (values nil c))))
+  ;; Writes bytes to q and returns the driver code.
+  (def- (put-bytes rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (q int) (b str)) -> (values any (Ctx rt)) !e (if (fx= (len b) 0) (values 0 c) (drv c 'upload (list q b))))
+
+  ;; ------------------------------------------------------------------ batched tables and copies
+
+  ;; Runs a direct call of the plan executor or refuses it on a lost session; an error gets the code of a loss.
+  (defmacro live (c form) `(let ((g# (gone ,c))) (if g# (values g# ,c) (bind ((r# any) (c# (Ctx rt))) ,form (values (lost c# r#) c#)))))
+
+  ;; Launches the batched kernel of kind (bag, bag-bwd or bag-atomic) over the tables and blocks at two device addresses.
+  ;; blocks is the grid and count the last parameter: the blocks, or the tables for bag-atomic. nil or an error reply.
+  (def (tables-launch! rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (kind sym) (tables int) (blk int) (blocks int) (count int)) -> (values any (Ctx rt)) !e
+    (live c (multi-launch c "emb_bag_multi" (p/make-launch 'plan-ops (case kind (bag 9) (bag-bwd 10) (else 11)) blocks 1 1 64 0 (list (p/p-a tables) (p/p-a blk) (p/p-u count))))))
+  ;; Launches the batched row-wise Adagrad step; state is the address of its learning rate, or 0. nil or an error reply.
+  (def (rwad-launch! rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (tables int) (blk int) (state int) (blocks int) (lr f64) (eps f64) (wd f64)) -> (values any (Ctx rt)) !e
+    (live c (multi-launch c "rwad_multi" (p/make-launch 'plan-ops 12 blocks 1 1 128 0 (list (p/p-a tables) (p/p-a blk) (p/p-a state) (p/p-u blocks) (p/p-f lr) (p/p-f eps) (p/p-f wd))))))
+  ;; Runs one batched launch once its module is loaded.
+  (def- (multi-launch rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (what str) (l any)) -> (values any (Ctx rt)) !e
+    (if (idle? l) (values nil c) (bind (e c) (core-ready c 'plan-ops) (if e (values e c) (run-steps c (list (cons what l)))))))
+
+  ;; Copies between device addresses, (to from bytes) each, with small ones batched into one launch when batch allows it.
+  ;; True when every copy was submitted.
+  (def (copy-many! rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (cs (list any)) (batch any)) -> (values any (Ctx rt)) !e
+    (if (env c 'poisoned)
+      (values nil c)
+      (bind ((r any) (c (Ctx rt))) (if (and batch cs (cdr cs)) (copy-ready c) (values nil c)) (if (env c 'poisoned) (values nil c) (copy-run c (o/copy-steps cs r))))))
+  ;; Submits the steps in order.
+  (def- (copy-run rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (ss (list any))) -> (values any (Ctx rt)) !e
+    (match ss
+      (nil (values t c))
+      ((cons (list 'many tab n h) more) (bind (rc c) (launch c (copy-kernel tab n h)) (if (= rc 0) (copy-run c more) (values nil c))))
+      ((cons (list _one to from nb) more) (bind (rc c) (drv c 'copy (list to from nb)) (if (= rc 0) (copy-run c more) (values nil c))))
+      (_ (values nil c))))
+  ;; Launch of the batch-copy kernel for a table of n copies with h blocks of 64 KiB each.
+  (def- copy-kernel ((tab str) (n int) (h int)) -> any (p/make-launch 'bcopy 0 n h 1 256 0 (list (p/p-b tab) (p/p-u n))))
+  ;; True when the batch-copy kernel is loaded and has once copied a pattern correctly in this driver context.
+  (def- (copy-ready rt !e :where (CcvDriver rt !e)) ((c (Ctx rt))) -> (values any (Ctx rt)) !e
+    (if (env c 'capturing)
+      (values nil c)
+      (let ((was (kept c 'bcopy-ok)) (now (env c 'context)))
+        (if (and was (equal (car was) now))
+          (values (cdr was) c)
+          (bind (r c) (optional c 'bcopy t) (bind ((good any) (c (Ctx rt))) (if r (copy-probe c) (values nil c)) (values good (keep c 'bcopy-ok (cons now good)))))))))
+  ;; Copies 37 patterned bytes with the kernel and compares them.
+  (def- (copy-probe rt !e :where (CcvDriver rt !e)) ((c (Ctx rt))) -> (values any (Ctx rt)) !e
+    (let ((pat (pattern 0 nil)))
+      (bind (q c) (drv c 'alloc (list 128))
+        (if (null q)
+          (values nil c)
+          (bind (r1 c) (drv c 'upload (list q pat))
+            (bind (r2 c) (drv c 'memset (list (+ q 64) 1 64))
+              (bind ((r3 any) (c (Ctx rt))) (if (and (equal r1 0) (equal r2 0)) (launch c (copy-kernel (cat (bytes-u64 (+ q 64)) (bytes-u64 q) (bytes-u64 37) (zeros 3048)) 1 1)) (values 1 c))
+                (bind ((r4 any) (c (Ctx rt))) (if (= r3 0) (drv c 'sync nil) (values 1 c))
+                  (bind ((d any) (c (Ctx rt))) (if (equal r4 0) (fetch c (+ q 64) 37) (values (cons 1 "") c)) (bind (rc c) (release c (list q)) (values (and (equal rc 0) (= (car d) 0) (equal (cdr d) pat)) c)))))))))))
+  ;; Bytes 7 i + 3 for i below 37.
+  (def- pattern ((i i64) (acc (list str))) -> str (if (fx>= i 37) (bytes-concat (reverse acc)) (pattern (fx+ i 1) (cons (bytes-byte (fxand (fx+ (fx* i 7) 3) 255)) acc))))
+  ;; n zero bytes, n a multiple of 8.
+  (def- zeros ((n i64)) -> str (if (fx<= n 0) "" (cat (bytes-u64 0) (zeros (fx- n 8)))))
+
+  ;; ------------------------------------------------------------------ loaded kernels
+
+  ;; The kernel table (count kernels-by-number numbers-by-identity context). Numbers start at 1 and are never reused. The kernels
+  ;; of an older driver context died with it, so a new one starts with none.
+  (def- (table rt !e :where (CcvDriver rt !e)) ((c (Ctx rt))) -> any !e
+    (let ((tb (kept c 'kernels)) (now (env c 'context))) (if (and tb (equal (nth 3 tb) now)) tb (list (if tb (nth 0 tb) 0) (map) (map) now))))
+  ;; Kernel number id, or nil.
+  (def- (kernel rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (id any)) -> any !e (get-or (nth 1 (table c)) id nil))
+  ;; Stores kernel k under its number.
+  (def- (keep-kernel rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (k o/Kern)) -> (Ctx rt) !e (let ((tb (table c))) (keep c 'kernels (list (nth 0 tb) (put (nth 1 tb) (o/kern-id k) k) (nth 2 tb) (nth 3 tb)))))
+  ;; Most kernels of a session.
+  (def- most-kernels () -> i64 4095)
+
+  ;; Allows kernel k bytes of dynamic shared memory: (nil . kernel), or (error-reply . kernel).
+  (def- (allow-smem rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (k o/Kern) (bytes int)) -> (values any (Ctx rt)) !e
+    (let ((r (o/smem-check k bytes (and (env c 'is-cuda) (env c 'loaded)) (or (env c 'smem-base) 0) (or (env c 'smem-most) 0) (env c 'capturing))))
+      (cond
+        ((eq r 'ok) (values (cons nil k) c))
+        ((not (eq r 'enable)) (values (cons (o/smem-error r bytes) k) c))
+        (t (bind (rc c) (drv c 'fn-attr (list (o/kern-fn k) 8 bytes))
+             (cond
+               ((null rc) (values (cons (o/smem-error -5 bytes) k) c))
+               ((not (= rc 0)) (values (cons (err "ERR_UNSUPPORTED" (cat "cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES=" (str bytes) ") failed: " (str rc))) k) c))
+               (t (values (cons nil (o/kern-with-dyn k bytes)) (act c 'fn-attr (list (o/kern-fn k) 9 100))))))))))
+
+  ;; KERNEL_LOAD: reads the text from its blob and loads it, or finds the kernel that an equal request loaded before.
+  (def- (run-load rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (a (vec str))) -> (values any (Ctx rt)) !e
+    (let ((r (o/kernel-load-parse a (env c 'capturing) (and (env c 'is-cuda) (env c 'loaded)))))
+      (if (eq (car r) 'err)
+        (values r c)
+        (bind (b c) (drv c 'take-blob (list (nth 7 r)))
+          (cond
+            ((null b) (values (err "ERR_INVALID_ARG" "unknown code blob_id") c))
+            ((pairp b) (values (fault b) c))
+            (t (let* ((sha (sha256-hex b)) (key (o/kernel-key r sha)) (tb (table c)) (hit (kernel c (get-or (nth 2 tb) key nil))) (dyn (nth 8 r)))
+                 (bind ((x any) (c (Ctx rt)))
+                   (cond
+                     (hit (if (nth 0 r) (allow-smem c hit dyn) (values (cons nil hit) c)))
+                     ((>= (nth 0 tb) (most-kernels)) (values (cons (err "ERR_LIMIT" "kernel table full") nil) c))
+                     ((nth 0 r) (load-ptx c r b sha (+ (nth 0 tb) 1)))
+                     (t (load-c c r b sha (+ (nth 0 tb) 1))))
+                   (let ((k (cdr x)))
+                     (if (car x)
+                       (values (car x) c)
+                       (values (cons 'ok (str (o/kern-id k))) (if hit (keep-kernel c k) (keep c 'kernels (list (o/kern-id k) (put (nth 1 tb) (o/kern-id k) k) (put (nth 2 tb) key (o/kern-id k)) (nth 3 tb)))))))))))))))
+
+  ;; Kernel number id for request r with shared text sha, module and function.
+  (def- new-kernel ((r (list any)) (sha str) (id int) (md any) (fn any) (n int) (static any)) -> any (o/make-kern id (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) (nth 5 r) (nth 6 r) sha md fn n static 0))
+  ;; Loads a PTX kernel: (nil . kernel) or (error-reply . any). A kernel with much static shared memory asks for the full
+  ;; carveout, a hint that the driver may ignore.
+  (def- (load-ptx rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (r (list any)) (b str) (sha str) (id int)) -> (values any (Ctx rt)) !e
+    (let* ((name (nth 1 r)) (n (o/ptx-entry-params b name)))
+      (if (fx< n 0)
+        (values (cons (err "ERR_COMPILE" (cat "PTX has no parseable " "." "entry " name " parameter list")) nil) c)
+        (bind (m c) (drv c 'load-module (list 'user b))
+          (if (not (= (car m) 0))
+            (values (cons (err "ERR_COMPILE" (cat "cuModuleLoadDataEx failed: " (str (car m)))) nil) c)
+            (bind (f c) (drv c 'get-fn (list (cdr m) name))
+              (if (not (= (car f) 0))
+                (values (cons (err "ERR_COMPILE" (cat "cuModuleGetFunction(" name ") failed: " (str (car f)))) nil) (act c 'unload-module (list (cdr m))))
+                (bind (st c) (drv c 'fn-smem (list (cdr f)))
+                  (let ((c (if (and st (>= st 48640)) (act c 'fn-attr (list (cdr f) 9 100)) c)))
+                    (bind (x c) (allow-smem c (new-kernel r sha id (cdr m) (cdr f) n (if (and st (>= st 0)) st nil)) (nth 8 r)) (values x (if (car x) (act c 'unload-module (list (cdr m))) c))))))))))))
+  ;; Loads a C kernel through the host.
+  (def- (load-c rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (r (list any)) (b str) (sha str) (id int)) -> (values any (Ctx rt)) !e
+    (bind (h c) (drv c 'c-load (list (nth 1 r) b)) (values (if (stringp (cdr h)) (cons (fault h) nil) (cons nil (new-kernel r sha id nil (car h) (cdr h) nil))) c)))
+
+  ;; Resolves launch arguments: (args . list) with (s dtype bits) or (r|w tensor on-device read-only), or an error reply.
+  (def- (launch-args rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (xs (list any)) (acc (list any))) -> (values any (Ctx rt)) !e
+    (if (null xs)
+      (values (cons 'args (reverse acc)) c)
+      (match (o/kernel-arg-parse (car xs))
+        ((cons 'err e) (values (cons 'err e) c))
+        ((list 's d s) (let ((v (o/scalar-bits d s))) (if (null v) (values (err "ERR_PARSE" "bad scalar value") c) (launch-args c (cdr xs) (cons (list 's d v) acc)))))
+        ((list k d s)
+         (let ((h (p/parse-u64 s)))
+           (if (null h)
+             (values (err "ERR_PARSE" "invalid handle integer") c)
+             (bind (x c) (drv c 'lookup (list h))
+               (cond
+                 ((null x) (values (err "ERR_STALE_HANDLE" "stale handle") c))
+                 ((eq (ccvslot-ro x) 'mmap) (values (err "ERR_INVALID_ARG" "mmap-backed TBE handle is only supported by TBE ops and DOWNLOAD") c))
+                 ((not (= (ccvslot-dt x) d)) (values (err "ERR_INVALID_ARG" "kernel arg dtype mismatch") c))
+                 ((and (eq k 'w) (ccvslot-ro x)) (values (err "ERR_INVALID_ARG" "cannot pass read-only mmap slot as writable slice") c))
+                 ((and (ccvslot-cuda x) (slot-flaw x 0)) (values (err "ERR_INVALID_ARG" "kernel arg has a null, misaligned or undersized CUDA buffer") c))
+                 (t (launch-args c (cdr xs) (cons (list k (dev-view x h 0) (if (ccvslot-cuda x) t nil) (ccvslot-ro x)) acc))))))))
+        (_ (values (err "ERR_PARSE" "bad kernel arg spec") c)))))
+
+  ;; KERNEL_LAUNCH: the reply is the error flag of a checked launch, else 0.
+  (def- (run-launch rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (a (vec str))) -> (values any (Ctx rt)) !e
+    (match (o/kernel-launch-parse a)
+      ((list id grid blk checked xs dyn)
+       (bind (r c) (launch-args c xs nil)
+         (if (eq (car r) 'err)
+           (values (lost c r) c)
+           (let* ((k (kernel c id)) (args (cdr r)) (e (o/launch-error k id grid blk checked dyn args (and (env c 'is-cuda) (env c 'loaded)) (env c 'capturing))))
+             (cond
+               (e (values (lost c e) c))
+               ((o/kern-ptx k) (bind (f c) (retain c (each (lambda (x) (nth 1 x)) args)) (bind ((r any) (c (Ctx rt))) (if f (values (fault f) c) (launch-ptx c k grid checked dyn args)) (values (lost c r) c))))
+               (t (bind (f c) (drv c 'c-launch (list (o/kern-fn k) grid args)) (values (if (pairp f) (lost c (fault f)) (cons 'ok (str f))) c))))))))
+      (_ (values (lost c (err "ERR_PARSE" "bad KERNEL_LAUNCH args")) c))))
+
+  ;; Runs a checked launch of a PTX kernel. The host may take an unchecked one with a specialized kernel of the same result.
+  (def- (launch-ptx rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (k o/Kern) (grid (list any)) (checked any) (dyn int) (args (list any))) -> (values any (Ctx rt)) !e
+    (bind (x c) (allow-smem c k dyn)
+      (if (car x)
+        (values (car x) c)
+        (let ((c (if (= dyn 0) c (keep-kernel c (cdr x)))))
+          (bind ((f any) (c (Ctx rt))) (if (or checked (> dyn 0)) (values nil c) (drv c 'fast-op (list 'kernel args grid (list (o/kern-sha k) (o/kern-name k)))))
+            (cond
+              ((eq f 'ok) (values (cons 'ok "0") c))
+              (f (values (fault f) c))
+              (checked
+               (bind (q c) (drv c 'alloc (list 4))
+                 (bind ((rz any) (c (Ctx rt))) (if q (drv c 'memset (list q 4 1)) (values nil c))
+                   (if (not (equal rz 0))
+                     (values (err "ERR_CUDA" "failed to alloc/zero CUDA err_flag") (if q (act c 'free (list q)) c))
+                     (bind (rc c) (kernel-go c k grid dyn (append (o/kernel-cells args) (list (p/p-a q))) t)
+                       (bind ((d any) (c (Ctx rt))) (if (equal rc 0) (fetch c q 4) (values (cons rc "") c))
+                         (bind (_rc c) (release c (list q)) (values (if (= (car d) 0) (cons 'ok (str (bytes-u32-at (cdr d) 0))) (err "ERR_CUDA" (cat "CUDA launch/sync failed: " (str (car d))))) c))))))))
+              (t (bind (rc c) (kernel-go c k grid dyn (o/kernel-cells args) (not (env c 'capturing))) (values (if (and (equal rc 0) (not (env c 'poisoned))) (cons 'ok "0") (err "ERR_CUDA" (cat "CUDA launch/sync failed: " (str rc)))) c)))))))))
+  ;; Launches k and, with wait, waits for it. Returns the driver code.
+  (def- (kernel-go rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (k o/Kern) (grid (list any)) (dyn int) (par (list any)) (wait any)) -> (values any (Ctx rt)) !e
+    (bind (rc c) (drv c 'launch (list (o/kern-fn k) (nth 0 grid) (nth 1 grid) (nth 2 grid) (o/kern-bx k) (o/kern-by k) (o/kern-bz k) dyn par)) (if (and wait (= rc 0)) (drv c 'sync nil) (values rc c))))
+
+  ;; KERNEL_LIST: the PTX kernels with their signatures.
+  (def- (run-list rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (a (vec str))) -> any !e (if (fx> (len a) 0) (err "ERR_PARSE" "KERNEL_LIST takes no args") (cons 'ok (o/kernel-list-text (ptx-kernels (nth 1 (table c)) (nth 0 (table c)) nil)))))
+  ;; PTX kernels up to number i in ascending order.
+  (def- ptx-kernels ((m any) (i int) (acc (list any))) -> (list any) (if (<= i 0) acc (let ((k (get-or m i nil))) (ptx-kernels m (- i 1) (if (and k (o/kern-ptx k)) (cons k acc) acc)))))
+
+  ;; Unloads every loaded kernel module, for the end of the session.
+  (def (free-kernels rt !e :where (CcvDriver rt !e)) ((c (Ctx rt))) -> (Ctx rt) !e (free-mods c (ptx-kernels (nth 1 (table c)) (nth 0 (table c)) nil)))
+  ;; Unloads the modules of ks.
+  (def- (free-mods rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (ks (list any))) -> (Ctx rt) !e (if (null ks) c (free-mods (act c 'unload-module (list (o/kern-mod (car ks)))) (cdr ks))))
+
+  ;; ------------------------------------------------------------------ direct calls
+
+  ;; Resolves handles hs of a direct call for names ns, (name . required) each: (tensors . list), or an error reply.
+  (def- (open-args rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (pfx str) (hs (list any)) (ns (list any)) (acc (list any))) -> (values any (Ctx rt)) !e
+    (if (null hs)
+      (values (cons 'tensors (reverse acc)) c)
+      (let ((h (car hs)) (nm (car (car ns))))
+        (if (= h 0)
+          (if (cdr (car ns)) (values (err "ERR_INVALID_ARG" (cat pfx " missing required " nm " handle")) c) (open-args c pfx (cdr hs) (cdr ns) (cons nil acc)))
+          (bind (s c) (drv c 'lookup (list h))
+            (let ((why (if s (direct-flaw s) nil)))
+              (cond ((null s) (values (err "ERR_STALE_HANDLE" (cat pfx " stale " nm " handle")) c)) (why (values (err "ERR_INVALID_ARG" (cat pfx " " nm " " why)) c)) (t (open-args c pfx (cdr hs) (cdr ns) (cons (dev-view s h 0) acc))))))))))
+  ;; Why a direct call cannot use slot s, or nil. It also refuses tensors that must not be written and those with a tail.
+  (def- direct-flaw ((s CcvSlot)) -> any
+    (let ((why (slot-flaw s 0)))
+      (cond
+        ((ccvslot-ro s) "rejects mmap, kv_pool, or Metal tensors")
+        ((eq why 'host) "backend mismatch")
+        ((or (eq why 'backing) (not (= (ccvslot-nbytes s) (* (p/dtype-size (ccvslot-dt s)) (ccvslot-numel s))))) "has malformed tensor backing")
+        (why "misaligned or null CUDA buffer")
+        (t nil))))
+  ;; Reply of a direct call that wrote the tensors xs from position i on.
+  (def- (wrote rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (xs (list any))) -> (values any (Ctx rt)) !e (values (ok) (act c 'wrote (list (each (lambda (x) (p/ten-h x)) (present xs))))))
+  ;; Present tensors with contents.
+  (def- present ((xs (list any))) -> (list any) (cond ((null xs) nil) ((and (car xs) (> (p/ten-blen (car xs)) 0)) (cons (car xs) (present (cdr xs)))) (t (present (cdr xs)))))
+  ;; xs without its first n elements.
+  (def- after ((xs (list any)) (n i64)) -> (list any) (if (or (null xs) (fx<= n 0)) xs (after (cdr xs) (fx- n 1))))
+
+  ;; Runs a direct call with a descriptor, or refuses it on a lost session before the descriptor is read. A call that loses the
+  ;; session never succeeds. Like every failed direct call, an error also gives up an open graph capture.
+  (defmacro direct (c form) `(let ((g# (gone ,c))) (if g# (values g# ,c) (bind ((r# any) (c# (Ctx rt))) ,form (closing c# r#)))))
+  ;; Final reply r of such a call.
+  (def- (closing rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (r any)) -> (values any (Ctx rt)) !e
+    (cond
+      ((null r) (values nil c))
+      ((eq (car r) 'err) (values (lost c r) (act c 'graph-failed nil)))
+      (t (values (if (env c 'poisoned) (stream-lost) r) c))))
+
+  ;; Module with the 8-bit float kernels of SwishLN once both are loaded, else nil.
+  (def- (swish-module rt !e :where (CcvDriver rt !e)) ((c (Ctx rt))) -> any !e (cond ((not (loaded? c 'swish-sm80)) nil) ((loaded? c 'swish-sm89) 'swish-sm89) (t 'swish-sm80)))
+  ;; Loads the SwishLN kernels: nil when ready, else an error reply. Without native 8-bit floats the base module serves alone.
+  (def- (swish-ready rt !e :where (CcvDriver rt !e)) ((c (Ctx rt))) -> (values any (Ctx rt)) !e
+    (cond
+      ((loaded? c 'swish-sm80) (values nil c))
+      ((env c 'capturing) (values (err "ERR_CAPTURE" "swish_ln PTX modules not loaded; call alien_ml_ffi_swish_ln_prepare before capture") c))
+      ((not (env c 'loaded)) (values (err "ERR_NO_CUDA" "swish_ln requires CUDA driver module/launch APIs") c))
+      (t (bind (e c) (load-module c 'swish-sm80)
+           (if e
+             (values (err "ERR_CUDA" (if (eq (car e) 'load) (cat "swish_ln: sm_80 module load failed (" (str (cadr e)) ")") "swish_ln: missing kernel symbol")) c)
+             (bind ((e any) (c (Ctx rt))) (if (>= (arch c) 89) (load-module c 'swish-sm89) (values nil c))
+               (if (and e (not (eq (car e) 'load))) (values (err "ERR_CUDA" "swish_ln: missing kernel symbol") (drop-module c 'swish-sm80)) (values nil c))))))))
+
+  ;; Buffers for the partial sums of the gain gradients, n floats each: (dg . db), or an error reply.
+  (def- (swish-parts rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (n int)) -> (values any (Ctx rt)) !e
+    (if (> (* 4 n) 9223372036854775807)
+      (values (err "ERR_OOM" "swish_ln dwdb scratch byte size overflow") c)
+      (bind (r c) (buffers c 'swish-parts 2 n 4 (lambda (now) (cat "swish_ln dwdb scratch (" (str now) " < " (str n) " elems) cannot grow during capture; call alien_ml_ffi_swish_ln_prepare or pass part_dg_h/part_db_h"))
+                    (cat "swish_ln failed to allocate dwdb scratch (" (str (* 4 n)) " bytes, rc=2)") (lambda (rc) (cat "swish_ln stream sync failed before scratch resize (" (str rc) ")")))
+        (values (if (eq (car r) 'err) r (cons (car r) (cadr r))) c))))
+
+  ;; Loads the SwishLN kernels and reserves partial sums of n floats, so that a graph capture can use both. On a session
+  ;; without CUDA there is nothing to do.
+  (def (swish-ln-prepare! rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (n int)) -> (values any (Ctx rt)) !e
+    (direct c (if (< n 0) (values (err "ERR_INVALID_ARG" "swish_ln_prepare negative dwdb_scratch_elems") c) (swish-prepare c n))))
+  ;; Prepares for n >= 0.
+  (def- (swish-prepare rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (n int)) -> (values any (Ctx rt)) !e
+    (cond
+      ((not (env c 'is-cuda)) (values (ok) c))
+      ((env c 'capturing) (values (err "ERR_CAPTURE" "alien_ml_ffi_swish_ln_prepare must be called before CUDA Graph capture") c))
+      (t (bind (e c) (swish-ready c) (if (or e (= n 0)) (values (or e (ok)) c) (bind (r c) (swish-parts c n) (values (if (eq (car r) 'err) r (ok)) c)))))))
+
+  ;; Runs a forward pass. nil on a session without CUDA, whose runtime has its own reference.
+  (def (swish-ln-fwd rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (f o/SwishFwd)) -> (values any (Ctx rt)) !e
+    (direct c (let ((e (o/swish-fwd-check f))) (if e (values e c) (swish-forth c f)))))
+  ;; Runs a forward pass with a checked descriptor.
+  (def- (swish-forth rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (f o/SwishFwd)) -> (values any (Ctx rt)) !e
+    (if (not (env c 'is-cuda))
+      (values nil c)
+      (bind (r c) (open-args c "swish_ln" (o/swish-handles f) (o/swish-names f) nil)
+        (let* ((xs (cdr r)) (e (if (eq (car r) 'err) r (o/swish-fwd-tens-check f xs))))
+          (cond
+            (e (values e c))
+            ((= (p/ten-numel (car xs)) 0) (values (ok) c))
+            (t (bind (e c) (swish-ready c)
+                 (if e
+                   (values e c)
+                   (bind (f0 c) (retain c xs)
+                     (unless-fault f0 c
+                       (bind (rc c) (launch c (o/swish-fwd-launch (swish-module c) f xs)) (if (= rc 0) (wrote c (after xs 4)) (values (err "ERR_CUDA" (cat "swish_ln_fwd launch failed (" (str rc) ")")) c)))))))))))))
+
+  ;; Runs a backward pass: the input gradient first, then the gain gradients. Without rows the gain gradients are zero.
+  (def (swish-ln-bwd rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (b o/SwishBwd)) -> (values any (Ctx rt)) !e
+    (direct c (let ((n (o/swish-bwd-check b))) (if (pairp n) (values n c) (swish-open c b n)))))
+  ;; Resolves and checks the tensors of a backward pass with n tiles, then runs it.
+  (def- (swish-open rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (b o/SwishBwd) (n any)) -> (values any (Ctx rt)) !e
+    (if (not (env c 'is-cuda))
+      (values nil c)
+      (bind (r c) (open-args c "swish_ln" (o/swish-handles b) (o/swish-names b) nil)
+        (let* ((xs (cdr r)) (e (if (eq (car r) 'err) r (o/swish-bwd-tens-check b xs n))))
+          (if e (values e c) (bind (f c) (retain c xs) (unless-fault f c (swish-back c b xs n))))))))
+  ;; Runs a checked backward pass with n tiles. When the gain gradients fail, the outputs count as written only if the launch of
+  ;; the input gradient came before.
+  (def- (swish-back rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (b o/SwishBwd) (xs (list any)) (n int)) -> (values any (Ctx rt)) !e
+    (let* ((m (o/swishbwd-m b)) (d (o/swishbwd-d b)) (dg (nth 10 xs)) (db (nth 11 xs)) (gains (or dg db)) (dx (or (nth 6 xs) (nth 7 xs) (nth 8 xs) (nth 9 xs))) (out (after xs 6)))
+      (cond
+        ((or (= d 0) (not (or gains dx)) (and (= m 0) (not gains))) (values (ok) c))
+        ((= m 0) (bind (e c) (zero-gains c (present (list dg db))) (if e (values e c) (wrote c out))))
+        (t (bind (e c) (swish-ready c)
+             (cond
+               (e (values e c))
+               ((and gains (> d 68719476704)) (values (err "ERR_SHAPE" "swish_ln_bwd D exceeds dwdb grid limit") c))
+               (t (let ((own (or (and dg (null (nth 12 xs))) (and db (null (nth 13 xs))))))
+                    (bind ((s any) (c (Ctx rt))) (if own (swish-parts c (* n d)) (values (cons 0 0) c))
+                      (if (eq (car s) 'err)
+                        (values s c)
+                        (let* ((at-part (lambda (g i q) (cond ((null g) 0) ((nth i xs) (p/ten-ptr (nth i xs))) (t q)))) (ls (o/swish-bwd-launches (swish-module c) b xs n (at-part dg 12 (car s)) (at-part db 13 (cdr s)))))
+                          (bind ((r1 any) (c (Ctx rt))) (if (car ls) (launch c (car ls)) (values 0 c))
+                            (if (not (= r1 0))
+                              (values (err "ERR_CUDA" (cat "swish_ln_bwd_dx launch failed (" (str r1) ")")) c)
+                              (bind (r2 c) (launch-codes c (cadr ls)) (if (= r2 0) (wrote c out) (bind ((_r any) (c (Ctx rt))) (if (car ls) (wrote c out) (values nil c)) (values (err "ERR_CUDA" (cat "swish_ln_bwd_dwdb launch failed (" (str r2) ")")) c)))))))))))))))))
+  ;; Runs launches until one fails and returns the last driver code.
+  (def- (launch-codes rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (ls (list any))) -> (values any (Ctx rt)) !e (if (null ls) (values 0 c) (bind (rc c) (launch c (car ls)) (if (= rc 0) (launch-codes c (cdr ls)) (values rc c)))))
+  ;; Clears the tensors xs: nil or an error reply.
+  (def- (zero-gains rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (xs (list any))) -> (values any (Ctx rt)) !e
+    (if (null xs)
+      (values nil c)
+      (bind (rc c) (drv c 'memset (list (p/ten-ptr (car xs)) 1 (p/ten-blen (car xs))))
+        (cond
+          ((null rc) (values (err "ERR_NO_CUDA" "swish_ln_bwd M=0 zero-fill requires cuMemsetD8Async") c))
+          ((= rc 0) (zero-gains c (cdr xs)))
+          (t (values (err "ERR_CUDA" (cat "swish_ln_bwd M=0 zero failed (" (str rc) ")")) c))))))
+
+  ;; ------------------------------------------------------------------ FP8 products
+
+  ;; Loads the FP8 kernels and cuBLASLt once, then reserves n scratch bytes. Returns nil when ready, else an error reply.
+  (def- (fp8-ready rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (n int)) -> (values any (Ctx rt)) !e
+    (cond
+      ((not (and (env c 'is-cuda) (env c 'loaded))) (values (err "ERR_NO_CUDA" "FP8_LT requires CUDA session") c))
+      ((and (fp8-loaded c) (= n 0)) (values nil c))
+      ((and (not (fp8-loaded c)) (env c 'capturing)) (values (err "ERR_CAPTURE" "call FP8_LT_PREPARE before CUDA Graph capture") c))
+      (t (bind ((r any) (c (Ctx rt))) (if (fp8-loaded c) (values nil c) (fp8-init c))
+           (if (or r (= n 0))
+             (values r c)
+             (bind (q c) (drv c 'fp8-scratch (list n)) (if (pairp q) (values (err "ERR_CUDA" (cdr q)) c) (values nil (act c 'lt-reserve (list n))))))))))
+
+  ;; Module key of the loaded FP8 kernels, or nil.
+  (def- (fp8-loaded rt !e :where (CcvDriver rt !e)) ((c (Ctx rt))) -> any !e (cond ((loaded? c 'fp8-sm89) 'fp8-sm89) ((loaded? c 'fp8-sm80) 'fp8-sm80) (t nil)))
+
+  ;; True when native FP8 products may be used.
+  (def- (fp8-hw? rt !e :where (CcvDriver rt !e)) ((c (Ctx rt))) -> bool !e (and (>= (arch c) 89) (not (equal (env c "env:ALIEN_ML_FP8_LT_FORCE_FALLBACK") "1"))))
+
+  ;; First load of the FP8 kernels: native conversions where the device has them, else software ones.
+  (def- (fp8-init rt !e :where (CcvDriver rt !e)) ((c (Ctx rt))) -> (values any (Ctx rt)) !e
+    (bind (f c) (lt-up c)
+      (cond
+        (f (values (err "ERR_CUDA" (cdr f)) c))
+        ((not (env c 'lt-ready)) (values (err "ERR_CUDA" "rt_fp8_lt_engine_init: libcublasLt unavailable") c))
+        (t (bind ((e any) (c (Ctx rt))) (if (fp8-hw? c) (load-module c 'fp8-sm89) (values '(load 0) c))
+             (bind ((e any) (c (Ctx rt))) (if (and e (eq (car e) 'load)) (load-module c 'fp8-sm80) (values e c))
+               (values (cond ((null e) nil) ((eq (car e) 'load) (err "ERR_CUDA" "rt_fp8_lt_engine_init: failed loading auxiliary PTX")) (t (err "ERR_CUDA" "rt_fp8_lt_engine_init: missing auxiliary PTX kernel entry"))) c)))))))
+
+  ;; Failure text of an FP8 kernel.
+  (def- fp8-msg ((l any) (rc any)) -> str (cat (fn-name l) " launch failed: CUresult=" (str rc)))
+
+  ;; Computes the product with addresses g, a checked request, by the first route that the library has a plan for.
+  (def- (fp8-product rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (g o/Fp8Gemm)) -> (values any (Ctx rt)) !e
+    (let ((rs (o/fp8-routes g (fp8-hw? c) (and (fp8-hw? c) (>= (or (env c 'lt-version) 0) 120900)) (env c 'deterministic) (env c 'sm90a)))) (if (eq (car rs) 'err) (values rs c) (fp8-try c g rs))))
+  ;; Tries the routes rs in order.
+  (def- (fp8-try rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (g o/Fp8Gemm) (rs (list any))) -> (values any (Ctx rt)) !e
+    (if (null rs)
+      (values (err "ERR_CUDA" "cuBLASLt F32 fallback heuristic unavailable") c)
+      (let* ((r (car rs)) (name (format-sexp (list (o/fp8route-attrs r) (o/fp8route-layouts r)))))
+        (bind (e c) (cached c 'fp8 name)
+          (bind ((e any) (c (Ctx rt))) (if e (values e c) (bind (pl c) (fp8-plan c r) (values pl (cache-put c 'fp8 64 name pl))))
+            (if (null (car e)) (fp8-try c g (cdr rs)) (fp8-run c g r name e)))))))
+
+  ;; New plan of a route: (operation candidate workspace-free-candidate first-candidate tuned), or with a nil operation when the
+  ;; library refuses it.
+  (def- (fp8-plan rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (r o/Fp8Route)) -> (values any (Ctx rt)) !e
+    (bind (op c) (drv c 'lt-create-raw (list (o/fp8route-attrs r) (o/fp8route-layouts r)))
+      (bind ((hs any) (c (Ctx rt))) (if (= (car op) 0) (drv c 'lt-candidates (list (cdr op) (ws-limit) 7 64)) (values (cons 1 nil) c))
+        (bind ((nw any) (c (Ctx rt))) (if (= (car op) 0) (no-workspace c (cdr op) 0) (values nil c))
+          (let* ((xs (if (= (car hs) 0) (u/usable (cdr hs) (ws-limit)) nil)) (h (if xs (car xs) nw))) (if h (values (list (cdr op) h nw h nil) c) (values (list nil nil nil nil t) (if (cdr op) (act c 'lt-destroy (list (cdr op))) c))))))))
+  ;; Tunes plan e on its first eager use, unless amax asks for the largest magnitude too. wp is the address of the workspace, if any, es the element size of the result, and f
+  ;; forms the arguments of a trial.
+  (def- (fp8-tuned rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (name str) (e (list any)) (g o/Fp8Gemm) (amax any) (wp any) (es int) (f (fn (any any) (list any)))) -> (values any (Ctx rt)) !e
+    (match e
+      ((list op h nw h0 tuned)
+       (if (or tuned (env c 'capturing) (env c 'deterministic))
+         (values e c)
+         (let ((s (if (or amax (not (fp8-hw? c)) (env c 'is-mock) (equal (env c "env:ALIEN_ML_FP8_LT_AUTOTUNE") "0")) nil (p/fp8-search (o/fp8gemm-m g) (o/fp8gemm-n g) (o/fp8gemm-k g) es))))
+           (bind ((hs any) (c (Ctx rt))) (if s (drv c 'lt-candidates (list op (ws-limit) 7 64)) (values (cons 1 nil) c))
+             (bind ((b any) (c (Ctx rt))) (if (= (car hs) 0) (u/fp8-tune c (cdr hs) (and wp t) s f) (values nil c)) (let ((p (list op (or b h) nw h0 t))) (values p (cache-put c 'fp8 64 name p))))))))
+      (_ (values e c))))
+
+  ;; Runs route r with plan e: scratch and transposes first, then the Hopper kernel when it applies, else the library.
+  (def- (fp8-run rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (g o/Fp8Gemm) (r o/Fp8Route) (name str) (e (list any))) -> (values any (Ctx rt)) !e
+    (let ((md (fp8-loaded c)) (bf (o/fp8-buffers g (o/fp8route-path r))) (cap (env c 'capturing)) (m (o/fp8gemm-m g)) (n (o/fp8gemm-n g)) (k (o/fp8gemm-k g)))
+      (if (null bf)
+        (values (err "OVERFLOW" "FP8 scratch byte size overflow") c)
+        (bind ((q any) (c (Ctx rt))) (if (= (car bf) 0) (values 0 c) (drv c 'fp8-scratch (list (car bf))))
+          (if (pairp q)
+            (values (err (if cap "ERR_CAPTURE" "ERR_CUDA") (cdr q)) c)
+            (let ((a (if (= (o/fp8gemm-trans-a g) 1) (+ q (nth 1 bf)) (o/fp8gemm-a g))) (b (if (= (o/fp8gemm-trans-b g) 0) (+ q (nth 2 bf)) (o/fp8gemm-b g))) (pl (eq (o/fp8route-path r) 'plain)))
+              (bind (t0 c) (launch-all c (o/fp8-transposes md g q bf) fp8-msg)
+                (bind ((d any) (c (Ctx rt))) (if (and (eq (car t0) 'ok) (o/fp8route-dense r)) (fp8-dense c a b g) (values nil c))
+                  (cond
+                    ((not (eq (car t0) 'ok)) (values t0 c))
+                    (d (values d c))
+                    (t (bind ((w any) (c (Ctx rt))) (if pl (launch-all c (list (o/fp8-expand md a (+ q (nth 3 bf)) (* m k) (= (o/fp8gemm-a-dt g) 1)) (o/fp8-expand md b (+ q (nth 4 bf)) (* n k) (= (o/fp8gemm-b-dt g) 1))) fp8-msg) (values (ok) c))
+                         (if (eq (car w) 'ok) (fp8-submit c g r name e md (if pl (+ q (nth 3 bf)) a) (if pl (+ q (nth 4 bf)) b) (+ q (nth 5 bf))) (values w c)))))))))))))
+
+  ;; The Hopper kernel for large products to bf16: a reply, or nil to use the library.
+  (def- (fp8-dense rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (a int) (b int) (g o/Fp8Gemm)) -> (values any (Ctx rt)) !e
+    (bind (rc c) (drv c 'dense-fp8 (list a b (o/fp8gemm-d g) (o/fp8gemm-scale-a g) (o/fp8gemm-scale-b g) (o/fp8gemm-m g) (o/fp8gemm-n g) (o/fp8gemm-k g) (f32-round (o/fp8gemm-alpha g))))
+      (cond ((equal rc 0) (values (ok) (act c 'count '(cuda-launches 1)))) ((and rc (env c 'capturing) (not (= rc -1))) (values (err "ERR_CUDA" (cat "sm90a dense FP8 GEMM launch failed during capture (" (str rc) ")")) c)) (t (values nil c)))))
+
+  ;; Submits the library product of route r for operands a and b, with its sums at acc unless the route is native, then the
+  ;; post kernel.
+  (def- (fp8-submit rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (g o/Fp8Gemm) (r o/Fp8Route) (name str) (e (list any)) (md sym) (a int) (b int) (acc int)) -> (values any (Ctx rt)) !e
+    (let* ((nat (eq (o/fp8route-path r) 'native)) (cap (env c 'capturing)) (d (if nat (o/fp8gemm-d g) acc)) (ls (o/fp8route-layouts r)) (cd (nth 0 (nth 2 ls))) (dt (nth 0 (nth 3 ls))) (al (if nat (f32-round (o/fp8gemm-alpha g)) 1.0)) (be (if nat (f32-round (o/fp8gemm-beta g)) 0.0)) (bs (o/fp8-bindings g r))
+           (go (lambda ((h any) (q any) (ci any) (bt any) (wp any)) -> any (list (car e) b a ci q al bt (nth 2 h) (if (= (cadr h) 0) 0 wp) (cadr h)))))
+      (bind ((rb any) (c (Ctx rt))) (if bs (drv c 'lt-bind-raw (list (car e) bs)) (values 0 c))
+        (if (not (= rb 0))
+          (values (err "ERR_CUDA" "cuBLASLt FP8 bind failed") c)
+          (bind (w c) (drv c 'lt-workspace nil)
+            (let ((wp (if (stringp (cdr w)) nil (car w))))
+              (bind (e c) (fp8-tuned c name e g (and nat (> (o/fp8gemm-amax g) 0) (= (lt-bytes dt) 1)) wp (lt-bytes dt) (lambda (h q) (go h q (if (= cd dt) q 0) 0.0 wp)))
+                (let* ((h0 (if (env c 'deterministic) (nth 3 e) (nth 1 e))) (h (if (and (> (cadr h0) 0) (null wp)) (nth 2 e) h0)))
+                  (cond
+                    ((env c 'poisoned) (values (stream-lost) c))
+                    ((null h) (values (err (if cap "ERR_CAPTURE" "ERR_CUDA") "cuBLASLt FP8 workspace unavailable") c))
+                    (t (bind (rc c) (drv c 'lt-matmul (go h d (cond ((not (f64= be 0.0)) (o/fp8gemm-c g)) ((= cd dt) d) (t 0)) be wp))
+                         (cond
+                           ((not (= rc 0)) (values (err "ERR_CUDA" (cat "cuBLASLt FP8 matmul failed: status=" (str rc))) c))
+                           ((not (o/fp8route-post r)) (values (ok) (act c 'count '(cublas-calls 1))))
+                           (t (fp8-post (act c 'count '(cublas-calls 1)) g r md d))))))))))))))
+  ;; Element bytes of a library type.
+  (def- lt-bytes ((d i64)) -> i64 (case d (0 4) ((2 14) 2) (else 1)))
+  ;; Clears the largest magnitude when the route asks for it and runs the post kernel over the sums at q.
+  (def- (fp8-post rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (g o/Fp8Gemm) (r o/Fp8Route) (md sym) (q int)) -> (values any (Ctx rt)) !e
+    (bind ((rc any) (c (Ctx rt))) (if (o/fp8route-clear r) (drv c 'memset (list (o/fp8gemm-amax g) 4 1)) (values 0 c))
+      (cond
+        ((null rc) (values (err "ERR_CUDA" "cuMemsetD32Async unavailable for amax_d initialization") c))
+        ((not (= rc 0)) (values (err "ERR_CUDA" (cat "cuMemsetD32Async(amax_d) failed: CUresult=" (str rc))) c))
+        (t (launch-all c (list (o/fp8-post-launch md g q (o/fp8route-flags r))) fp8-msg)))))
+
+  ;; Loads the FP8 kernels and reserves n scratch bytes for eager and captured products. Nothing to do without CUDA.
+  (def (fp8-gemm-prepare! rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (n int)) -> (values any (Ctx rt)) !e
+    (direct c (if (< n 0) (values (err "ERR_INVALID_ARG" "fp8_lt_prepare negative scratch_bytes") c) (fp8-prepare c n))))
+  ;; Prepares for n >= 0.
+  (def- (fp8-prepare rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (n int)) -> (values any (Ctx rt)) !e
+    (cond
+      ((not (env c 'is-cuda)) (values (ok) c))
+      ((env c 'capturing) (values (err "ERR_CAPTURE" "alien_ml_ffi_fp8_lt_prepare must be called before CUDA Graph capture") c))
+      (t (bind (e c) (fp8-ready c n) (values (or (named e) (ok)) c)))))
+  ;; Error reply e of the preparation, with the code of a direct call when the library is missing.
+  (def- named ((e any)) -> any (if (and e (equal (cdr (cdr e)) "rt_fp8_lt_engine_init: libcublasLt unavailable")) (err "ERR_UNSUPPORTED" (cdr (cdr e))) e))
+
+  ;; Computes the product g with tensors as handles. nil on a session without CUDA, whose runtime has its own reference.
+  (def (fp8-gemm-ex rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (g o/Fp8Gemm)) -> (values any (Ctx rt)) !e
+    (direct c (let ((e (o/fp8-desc-check g))) (if e (values e c) (fp8-open c g)))))
+  ;; Resolves and checks the tensors of a product, then computes it. Only a product that was computed marks its outputs as
+  ;; written.
+  (def- (fp8-open rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (g o/Fp8Gemm)) -> (values any (Ctx rt)) !e
+    (if (not (env c 'is-cuda))
+      (values nil c)
+      (bind (r c) (open-args c "fp8_lt" (o/fp8-handles g) (o/fp8-names g) nil)
+        (let* ((xs (cdr r)) (e (if (eq (car r) 'err) r (o/fp8-tens-check g xs))))
+          (cond
+            (e (values e c))
+            ((and (env c 'capturing) (not (fp8-loaded c))) (values (err "ERR_CAPTURE" "fp8_lt engine not prepared; call alien_ml_ffi_fp8_lt_prepare before capture") c))
+            ((not (env c 'loaded)) (values (err "ERR_NO_CUDA" "fp8_lt requires CUDA driver alloc/module/launch APIs") c))
+            (t (bind (e c) (fp8-ready c 0)
+                 (if e
+                   (values (named e) c)
+                   (bind (f c) (retain c xs) (unless-fault f c (bind (r c) (fp8-product c (o/fp8-addressed g xs)) (if (eq (car r) 'ok) (wrote c (list (nth 3 xs) (nth 9 xs) (nth 10 xs))) (values r c)))))))))))))
+
+  ;; ------------------------------------------------------------------ dispatch
+
+  ;; Verbs of this file.
+  (def ops-verb? ((v str)) -> bool (not (null (member v '("TBE_BWD_ADAGRAD" "TBE_BWD_ADAGRAD_SR" "TBE_QUANT_PACK" "KERNEL_LOAD" "KERNEL_LAUNCH" "KERNEL_LIST")))))
+  ;; Runs one of them on a CUDA session: a reply, or nil when the host runtime or another module handles it.
+  (def (run-ops rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (v str) (a (vec str))) -> (values any (Ctx rt)) !e
+    (cond
+      ((not (env c 'is-cuda)) (values nil c))
+      ((equal v "TBE_BWD_ADAGRAD") (run-tbe-bwd c v a nil))
+      ((equal v "TBE_BWD_ADAGRAD_SR") (run-tbe-bwd c v a t))
+      ((equal v "TBE_QUANT_PACK") (run-pack c a))
+      ((equal v "KERNEL_LOAD") (run-load c a))
+      ((equal v "KERNEL_LAUNCH") (run-launch c a))
+      ((equal v "KERNEL_LIST") (values (run-list c a) c))
+      (t (values nil c)))))
