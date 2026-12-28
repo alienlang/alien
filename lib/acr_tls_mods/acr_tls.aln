@@ -1443,14 +1443,13 @@
                   (tls-unwind! next)))))
           (tls-unwind! c)))))
 
-  ;; Atomically retire both directions of the original socket owner. A stale handoff has no side effects, nor has one after
-  ;; close_notify was read: the new owner could not know that its stream has ended. The caller can still write and close.
+  ;; Atomically retire both directions; single refuses after close_notify because the new owner could not know its stream has ended, and wipes only if the handle is closed.
   (def acr-tls-handoff ((conn TLSConnection)) -> (? TLSConnection) !io
-    (if (tlsconnmeta-rx-eof (tlsconnection-meta conn)) nil (tls-claim conn 0 t)))
+    (let ((got (if (tlsconnmeta-rx-eof (tlsconnection-meta conn)) nil (tls-claim conn 0 t))))
+      (if (null got) (progn (tls-wipe-if-closed! conn) nil) got)))
 
-  ;; Consume the original state and create write-only and read-only owners for the WSS actor pair.
-  ;; One CAS retires the original epoch and enables both lanes without losing buffered input or sequences.
-  ;; Each lane receives strictly its own direction's SecretSlots (zeroing the peer lane's slots) so wipes never race.
+  ;; Consume the original state into write-only and read-only owners; one CAS retires the epoch without losing input or sequences.
+  ;; Each lane holds only its direction's SecretSlots; failure wipes only if the handle is closed (tls-wipe-if-closed!), so live successors stay intact.
   (def acr-tls-handoff-duplex ((conn TLSConnection)) -> (? (pair TLSConnection TLSConnection)) !io
     (let ((m (tlsconnection-meta conn)))
       (if (and (fx= (tlsconnmeta-lane m) 0) (acr-tcp-owner-cas (tlsconnection-fd conn) 0 (tlsconnmeta-epoch m) -2))
@@ -1464,7 +1463,7 @@
           (cons (tlsconnection-with-meta conn (tlsconnmeta-with-epoch (tlsconnmeta-with-lane m-tx0 1) -2))
                 (tlsconnection-with-meta conn
                   (tlsconnmeta-with-update-owed (tlsconnmeta-with-epoch (tlsconnmeta-with-lane m-rx0 2) 0) nil))))
-        nil)))
+        (progn (tls-wipe-if-closed! conn) nil))))
 
   ;; Whether a record with sequence seq may still be opened under receive key rkey (RFC 8446 5.5 receive budget).
   (def- tls-rx-budget-ok ((seq Word64) (rkey str)) -> bool

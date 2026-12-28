@@ -363,6 +363,152 @@
     (same h0 what)
     1))
 
+;; ---- 4c. Handoff on a closed socket ----
+;; A failed handoff on an already-closed handle wipes the input keys. Aborting an idle connection leaves its keys live;
+;; a later acr-tls-handoff (or acr-tls-handoff-duplex) that returns nil must leave zero live slots for that input state.
+
+;; acr-tls-handoff on an aborted connection returns nil and leaves zero live slots.
+(def- handoff-abort ((e Env)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((what "handoff on an aborted connection") (h0 (held-now)) (p (ends e)) (c (ends-cli p)))
+    (check (fx= (live (slots-of c)) 4) (cat what ": before, live " (str (live (slots-of c)))))
+    (check (tls/acr-tls-abort! c) (cat what ": abort!"))
+    (check (fx= (live (slots-of c)) 4) (cat what ": abort wiped keys, live " (str (live (slots-of c)))))
+    (check (null (tls/acr-tls-handoff c)) (cat what ": handoff"))
+    (check (fx= (live (slots-of c)) 0) (cat what ": keys left, live " (str (live (slots-of c)))))
+    (tls/acr-tls-close (ends-srv p))
+    (same h0 what)
+    1))
+
+;; acr-tls-handoff-duplex on an aborted connection returns nil and leaves zero live slots.
+(def- handoff-abort-duplex ((e Env)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((what "handoff-duplex on an aborted connection") (h0 (held-now)) (p (ends e)) (c (ends-cli p)))
+    (check (fx= (live (slots-of c)) 4) (cat what ": before, live " (str (live (slots-of c)))))
+    (check (tls/acr-tls-abort! c) (cat what ": abort!"))
+    (check (fx= (live (slots-of c)) 4) (cat what ": abort wiped keys, live " (str (live (slots-of c)))))
+    (check (null (tls/acr-tls-handoff-duplex c)) (cat what ": handoff-duplex"))
+    (check (fx= (live (slots-of c)) 0) (cat what ": keys left, live " (str (live (slots-of c)))))
+    (tls/acr-tls-close (ends-srv p))
+    (same h0 what)
+    1))
+
+;; acr-tls-handoff on a post-close_notify state that is then aborted returns nil and leaves zero live slots.
+(def- handoff-close-abort ((e Env)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((what "handoff on a post-close_notify aborted connection") (h0 (held-now)) (p (ends e)) (srv (ends-srv p)) (cli0 (ends-cli p)))
+    (check (tls/acr-tls-close-notify srv) (cat what ": server close_notify"))
+    (let* ((rd (need (tls/acr-tls-read cli0 5000) "client read end")) (cli (car rd)))
+      (check (eq (cdr rd) 'eof) (cat what ": eof"))
+      (check (fx= (live (slots-of cli)) 4) (cat what ": after eof, live " (str (live (slots-of cli)))))
+      (check (tls/acr-tls-abort! cli) (cat what ": abort!"))
+      (check (fx= (live (slots-of cli)) 4) (cat what ": abort wiped keys, live " (str (live (slots-of cli)))))
+      (check (null (tls/acr-tls-handoff cli)) (cat what ": handoff"))
+      (check (fx= (live (slots-of cli)) 0) (cat what ": keys left, live " (str (live (slots-of cli)))))
+      (check (net/acr-tcp-close (fd-of srv)) (cat what ": server socket"))
+      (same h0 what)
+      1)))
+
+;; acr-tls-handoff-duplex on a post-close_notify state that is then aborted returns nil and leaves zero live slots.
+(def- handoff-close-abort-duplex ((e Env)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((what "handoff-duplex on a post-close_notify aborted connection") (h0 (held-now)) (p (ends e)) (srv (ends-srv p)) (cli0 (ends-cli p)))
+    (check (tls/acr-tls-close-notify srv) (cat what ": server close_notify"))
+    (let* ((rd (need (tls/acr-tls-read cli0 5000) "client read end")) (cli (car rd)))
+      (check (eq (cdr rd) 'eof) (cat what ": eof"))
+      (check (fx= (live (slots-of cli)) 4) (cat what ": after eof, live " (str (live (slots-of cli)))))
+      (check (tls/acr-tls-abort! cli) (cat what ": abort!"))
+      (check (fx= (live (slots-of cli)) 4) (cat what ": abort wiped keys, live " (str (live (slots-of cli)))))
+      (check (null (tls/acr-tls-handoff-duplex cli)) (cat what ": handoff-duplex"))
+      (check (fx= (live (slots-of cli)) 0) (cat what ": keys left, live " (str (live (slots-of cli)))))
+      (check (net/acr-tcp-close (fd-of srv)) (cat what ": server socket"))
+      (same h0 what)
+      1)))
+
+;; ---- 4d. Failed handoff on a live socket ----
+;; A failed duplex handoff on a live socket leaves keys for the retained owner: a stale or wrong-lane duplex handoff returns nil and leaves the live successor's SecretSlots intact, and the successor still writes and reads. A stale state can neither write nor close.
+
+;; A stale duplex handoff on a live socket returns nil and leaves the live halves intact, and the halves still write and read.
+(def- handoff-duplex-stale-live ((e Env)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((what "stale duplex handoff on a live socket") (h0 (held-now)) (p (ends e)) (cli0 (ends-cli p)) (srv (ends-srv p))
+         (halves (need (tls/acr-tls-handoff-duplex cli0) "duplex halves")) (tx (car halves)) (rx (cdr halves)))
+    (check (null (tls/acr-tls-handoff-duplex cli0)) (cat what ": stale handoff-duplex"))
+    (check (fx= (live (slots-of cli0)) 4) (cat what ": stale keys wiped, live " (str (live (slots-of cli0)))))
+    (check (fx= (fx+ (live (slots-of tx)) (live (slots-of rx))) 4) (cat what ": halves wiped, live " (str (fx+ (live (slots-of tx)) (live (slots-of rx))))))
+    (check (null (tls/acr-tls-write cli0 "x")) (cat what ": stale writes"))
+    (check (not (tls/acr-tls-close cli0)) (cat what ": stale closes"))
+    (let* ((tx1 (need (tls/acr-tls-write tx "hello") "tx write")) (srv1 (need (tls/acr-tls-read srv 5000) "srv read")))
+      (check (equal (cdr srv1) "hello") (cat what ": srv data"))
+      (let* ((srv2 (need (tls/acr-tls-write (car srv1) "world") "srv write")) (rd (need (tls/acr-tls-read-duplex rx 5000 (lambda () t)) "rx read")))
+        (check (equal (cdr rd) "world") (cat what ": rx data"))
+        (check (tls/acr-tls-close tx1) (cat what ": tx close"))
+        (tls/acr-tls-scrub (car rd)) (check (tls/acr-tls-close srv2) (cat what ": srv close"))
+        (same h0 what)
+        1))))
+
+;; A wrong-lane duplex handoff on a live socket returns nil and leaves each half intact, and the halves still write and read.
+(def- handoff-duplex-wrong-lane-live ((e Env)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((what "wrong-lane duplex handoff on a live socket") (h0 (held-now)) (p (ends e)) (srv (ends-srv p))
+         (halves (need (tls/acr-tls-handoff-duplex (ends-cli p)) "duplex halves")) (tx (car halves)) (rx (cdr halves)))
+    (check (null (tls/acr-tls-handoff-duplex tx)) (cat what ": write half"))
+    (check (fx= (live (slots-of tx)) 2) (cat what ": write half keys wiped, live " (str (live (slots-of tx)))))
+    (check (null (tls/acr-tls-handoff-duplex rx)) (cat what ": read half"))
+    (check (fx= (live (slots-of rx)) 2) (cat what ": read half keys wiped, live " (str (live (slots-of rx)))))
+    (let* ((tx1 (need (tls/acr-tls-write tx "ping") "tx write")) (srv1 (need (tls/acr-tls-read srv 5000) "srv read")))
+      (check (equal (cdr srv1) "ping") (cat what ": srv data"))
+      (let* ((srv2 (need (tls/acr-tls-write (car srv1) "pong") "srv write")) (rd (need (tls/acr-tls-read-duplex rx 5000 (lambda () t)) "rx read")))
+        (check (equal (cdr rd) "pong") (cat what ": rx data"))
+        (check (tls/acr-tls-close tx1) (cat what ": tx close"))
+        (tls/acr-tls-scrub (car rd)) (check (tls/acr-tls-close srv2) (cat what ": srv close"))
+        (same h0 what)
+        1))))
+
+;; A wrong-lane single handoff on a live socket returns nil and leaves each half intact, and the halves still write and read.
+(def- handoff-halves-live ((e Env)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((what "wrong-lane handoff on a live socket") (h0 (held-now)) (p (ends e)) (srv (ends-srv p))
+         (halves (need (tls/acr-tls-handoff-duplex (ends-cli p)) "duplex halves")) (wr (car halves)) (rd (cdr halves)))
+    (check (null (tls/acr-tls-handoff wr)) (cat what ": write half"))
+    (check (fx= (live (slots-of wr)) 2) (cat what ": write half keys wiped, live " (str (live (slots-of wr)))))
+    (check (null (tls/acr-tls-handoff rd)) (cat what ": read half"))
+    (check (fx= (live (slots-of rd)) 2) (cat what ": read half keys wiped, live " (str (live (slots-of rd)))))
+    (let* ((tx1 (need (tls/acr-tls-write wr "ping") "tx write")) (srv1 (need (tls/acr-tls-read srv 5000) "srv read")))
+      (check (equal (cdr srv1) "ping") (cat what ": srv data"))
+      (let* ((srv2 (need (tls/acr-tls-write (car srv1) "pong") "srv write")) (rd (need (tls/acr-tls-read-duplex rd 5000 (lambda () t)) "rx read")))
+        (check (equal (cdr rd) "pong") (cat what ": rx data"))
+        (check (tls/acr-tls-close tx1) (cat what ": tx close"))
+        (tls/acr-tls-scrub (car rd)) (check (tls/acr-tls-close srv2) (cat what ": srv close"))
+        (same h0 what)
+        1))))
+
+;; ---- 4e. Failed handoff on halves of a closed socket ----
+;; Passing either half of a duplex pair (a wrong lane) to a handoff on an already-closed handle must wipe that half's keys: each half returns nil and leaves zero live slots for that half.
+
+;; Wrong-lane duplex handoff on a closed socket wipes each half to zero live slots.
+(def- handoff-duplex-halves-closed ((e Env)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((what "wrong-lane duplex handoff on a closed socket") (h0 (held-now)) (p (ends e))
+         (halves (need (tls/acr-tls-handoff-duplex (ends-cli p)) "duplex halves")) (tx (car halves)) (rx (cdr halves)))
+    (check (tls/acr-tls-duplex-abort! halves) (cat what ": duplex-abort!"))
+    (check (fx= (live (slots-of tx)) 2) (cat what ": abort wiped write half, live " (str (live (slots-of tx)))))
+    (check (fx= (live (slots-of rx)) 2) (cat what ": abort wiped read half, live " (str (live (slots-of rx)))))
+    (check (null (tls/acr-tls-handoff-duplex tx)) (cat what ": write half"))
+    (check (fx= (live (slots-of tx)) 0) (cat what ": write half keys left, live " (str (live (slots-of tx)))))
+    (check (null (tls/acr-tls-handoff-duplex rx)) (cat what ": read half"))
+    (check (fx= (live (slots-of rx)) 0) (cat what ": read half keys left, live " (str (live (slots-of rx)))))
+    (tls/acr-tls-close (ends-srv p))
+    (same h0 what)
+    1))
+
+;; Wrong-lane single handoff on a closed socket wipes each half to zero live slots.
+(def- handoff-halves-closed ((e Env)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((what "wrong-lane handoff on a closed socket") (h0 (held-now)) (p (ends e))
+         (halves (need (tls/acr-tls-handoff-duplex (ends-cli p)) "duplex halves")) (tx (car halves)) (rx (cdr halves)))
+    (check (tls/acr-tls-duplex-abort! halves) (cat what ": duplex-abort!"))
+    (check (fx= (live (slots-of tx)) 2) (cat what ": abort wiped write half, live " (str (live (slots-of tx)))))
+    (check (fx= (live (slots-of rx)) 2) (cat what ": abort wiped read half, live " (str (live (slots-of rx)))))
+    (check (null (tls/acr-tls-handoff tx)) (cat what ": write half"))
+    (check (fx= (live (slots-of tx)) 0) (cat what ": write half keys left, live " (str (live (slots-of tx)))))
+    (check (null (tls/acr-tls-handoff rx)) (cat what ": read half"))
+    (check (fx= (live (slots-of rx)) 0) (cat what ": read half keys left, live " (str (live (slots-of rx)))))
+    (tls/acr-tls-close (ends-srv p))
+    (same h0 what)
+    1))
+
 ;; ---- 5. Success ----
 
 ;; Calls that succeed keep the socket and the keys: writes across a key change, updates and reads both ways, then the end.
@@ -433,12 +579,13 @@
                           (duplex-case e 0) (duplex-case e 1) (duplex-case e 2) (duplex-case e 3) (duplex-case e 4)
                           (duplex-nil e nil nil) (duplex-nil e t nil) (duplex-nil e t t) (half-close e) (duplex-writer e)
                           (abort-read e) (abort-write e) (abort-duplex e) (abort-duplex-scrubbed-tx e)
-                          (abort-idle e) (https-cases e) (good e)))))
+                          (abort-idle e) (handoff-abort e) (handoff-abort-duplex e) (handoff-close-abort e)
+                          (handoff-close-abort-duplex e) (handoff-duplex-stale-live e) (handoff-duplex-wrong-lane-live e) (handoff-halves-live e) (handoff-duplex-halves-closed e) (handoff-halves-closed e) (https-cases e) (good e)))))
       (print (cat "TLS_SOCKET_LEAK_OK " (str n) " cases"))
       0)))
 
 ;; Marker with the full count. Update it when cases change.
-(def- marker () -> str "TLS_SOCKET_LEAK_OK 63 cases")
+(def- marker () -> str "TLS_SOCKET_LEAK_OK 72 cases")
 
 ;; Build this file with the actor runtime at one optimization level and run it.
 (def- run-level ((dir str) (opt str)) -> bool (!io !fs-ro !exec)

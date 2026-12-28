@@ -2254,6 +2254,11 @@ These cryptographic primitives are implemented in Alien-S runtime IR, verified i
   - Abort itself never wipes keys. An owner that is not blocked must call `acr-tls-scrub` to be sure they are gone (on both halves of a duplex pair); other calls may wipe them earlier, but do not rely on it. Plaintext already buffered in the connection can still be returned before the abort is observed.
   - `nil` returned to a cancelled caller is indistinguishable from a timeout or I/O error; any earlier copy of the `TLSConnection` value (including pre-handoff copies) still closes the live connection.
   - `t` means this call closed the handle; `nil` means scrubbed, invalid or already closed, and a fresh socket is never touched.
+- `acr-tls-handoff` and `acr-tls-handoff-duplex` return nil without consuming a live state: a failed handoff never closes the socket, and a stale handoff leaves a live successor untouched.
+  - When the underlying handle is already closed (for example after `acr-tls-abort!`), a failed handoff wipes the input connection's SecretSlots, so no live slot remains for that input state.
+  - After `close_notify` was already read (`rx-eof`) on a live socket, only `acr-tls-handoff` returns nil; `acr-tls-handoff-duplex` succeeds and the old state can no longer write.
+  - When the state is stale but the socket is still live, a failed handoff returns nil and does not wipe the input state's SecretSlots (which a live successor sharing those slots may still need); a stale state cannot write with acr-tls-write or close with acr-tls-close (though acr-tls-abort! still closes the shared handle).
+  - `nil` means no ownership moved; clearing keys needs acr-tls-close or acr-tls-scrub for an unsplit successor from acr-tls-write or acr-tls-key-update, needs acr-tls-scrub (which wipes without closing the socket) for the four slots of the state returned by single acr-tls-handoff itself (where acr-tls-write and acr-tls-close return nil without wiping or closing on a live socket), and needs acr-tls-scrub on both halves for a duplex pair (where acr-tls-close on the read half returns nil without wiping and on the write half wipes only its own TX keys).
 
 ---
 
