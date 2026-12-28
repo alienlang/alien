@@ -1,0 +1,297 @@
+;;; Compare the DCN tensor-core kernels with f64 references on fixed random inputs.
+
+(module w28_pure_drivers.dcn_tc_parity
+  (export Shape make-shape shape-kind shape-rows shape-dim shape-layers half-dtype
+          check-fwd-k! run-replay! run-params-only!)
+
+  (import w28_pure_drivers.dcn_tc_rt :as r)
+
+  (extern-c c-sqrt "sqrt" ((x f64)) -> f64)
+  (extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+  (extern-c fill! "tc_fill" ((dst c-ptr) (n i64) (kind i64) (state c-ptr) (scale f64)) -> i64)
+  (extern-c fill-pair! "tc_fill_pair"
+    ((a c-ptr) (b c-ptr) (n i64) (kind i64) (state c-ptr) (sa f64) (sb f64)) -> i64)
+  (extern-c widen! "tc_widen" ((dst c-ptr) (src c-ptr) (n i64) (kind i64)) -> i64)
+  (extern-c forward! "tc_forward"
+    ((y c-ptr) (next c-ptr) (x c-ptr) (x0 c-ptr) (w c-ptr) (bias c-ptr) (tb i64) (b i64) (n i64)) -> i64)
+  (extern-c product! "tc_product" ((dst c-ptr) (a c-ptr) (b c-ptr) (n i64) (keep i64)) -> i64)
+  (extern-c add! "tc_add" ((dst c-ptr) (src c-ptr) (n i64)) -> i64)
+  (extern-c column-sums! "tc_column_sums" ((sums c-ptr) (src c-ptr) (b i64) (n i64)) -> i64)
+  (extern-c backward! "tc_backward"
+    ((next c-ptr) (start c-ptr) (dy c-ptr) (w c-ptr) (tb i64) (b i64) (n i64)) -> i64)
+  (extern-c outer! "tc_outer" ((dw c-ptr) (rows c-ptr) (cols c-ptr) (b i64) (n i64)) -> i64)
+  (extern-c max-diff "tc_max_diff" ((a c-ptr) (ka i64) (b c-ptr) (kb i64) (n i64)) -> f64)
+  (extern-c fwd-error "tc_fwd_error"
+    ((a c-ptr) (b c-ptr) (bias c-ptr) (x0 c-ptr) (r c-ptr) (o c-ptr) (kind i64) (m i64) (n i64) (k i64)) -> f64)
+
+  ;; Number kinds of the leaves.
+  (def- KF32 () -> i64 0)
+  (def- KBF16 () -> i64 1)
+  (def- KF16 () -> i64 2)
+  (def- KF64 () -> i64 3)
+
+  ;; A training problem: number kind, whether weights are stored transposed, whether biases are half numbers,
+  ;; batch rows, layer width and depth.
+  (struct Shape (kind i64) (tb bool) (b16 bool) (rows i64) (dim i64) (layers i64))
+
+  ;; C ABI dtype and kernel spelling of a half kind.
+  (def half-dtype ((kind i64)) -> i64 (if (fx= kind (KF16)) (r/F16) (r/BF16)))
+  (def- half-name ((kind i64)) -> str (if (fx= kind (KF16)) "f16" "bf16"))
+
+  ;; 1 for true, as the leaves and seeds count.
+  (def- one ((b bool)) -> i64 (if b 1 0))
+
+  ;; Release a list of blocks, or drop a list of handles.
+  (def- free-all! ((ps (list int))) -> bool !ffi
+    (if (null ps) t (progn (r/native-free (car ps)) (free-all! (cdr ps)))))
+  (def- drop-all! ((ss r/Session) (hs (list int))) -> bool !ffi
+    (if (null hs) t (progn (r/free-tensor! ss (car hs)) (drop-all! ss (cdr hs)))))
+
+  ;; ---- One forward kernel ----
+
+  ;; Launch one forward kernel and compare a sample of its output with f64 for inner size k.
+  (def check-fwd-k! ((ss r/Session) (kid i64) (kind i64) (m i64) (n i64) (k i64)) -> bool (!io !ffi)
+    (let* ((f16 (one (fx= kind (KF16)))) (rng (r/cell-u64 (fx+ (fx+ (fx* m 131) (fx* n 17)) (fx+ (fx* k 7) (fx+ (fx* f16 3) 11)))))
+           (na (fx* m k)) (nb (fx* n k)) (no (fx* m n)) (dt (half-dtype kind)) (name (half-name kind))
+           (a (r/buffer (fx* na 2))) (b (r/buffer (fx* nb 2))) (x0 (r/buffer (fx* no 2))) (rs (r/buffer (fx* no 2)))
+           (bias (r/buffer (fx* n 4))) (zero (r/zeros no 2)))
+      (fill! a na kind rng 0.5)
+      (fill! b nb kind rng (/ 1.0 (c-sqrt (f64 k))))
+      (fill-pair! x0 rs no kind rng 0.4 0.3)
+      (fill! bias n (KF32) rng 0.1)
+      (let* ((ha (r/upload! ss dt a na "upA")) (hb (r/upload! ss dt b nb "upB"))
+             (hbias (r/upload! ss (r/F32) bias n "upBi")) (hx0 (r/upload! ss dt x0 no "upX0"))
+             (hr (r/upload! ss dt rs no "upR")) (ho (r/uploaded ss dt zero no "upO"))
+             (gx (fx* (fx/ (fx+ m 127) 128) (fx/ (fx+ n 127) 128)))
+             (cmd (cat "KERNEL_LAUNCH " (str kid) " " (str gx) " 1 1 128 1 1 0 9 r:" name ":" (str ha) " r:" name ":"
+                       (str hb) " r:f32:" (str hbias) " r:" name ":" (str hx0) " r:" name ":" (str hr) " w:" name ":"
+                       (str ho) " s:u32:" (str m) " s:u32:" (str n) " s:u32:" (str k) " smem=65536")))
+        (r/chk! ss (not (null (r/exec-ok? ss cmd 512))) "klaunch fwd_k")
+        (let ((o (r/download! ss ho (fx* no 2) "dlO")))
+          (r/chk! ss (f64< (fwd-error a b bias x0 rs o kind m n k) (if (fx= f16 1) 0.025 0.06)) "fwd_k FP64 parity")
+          (drop-all! ss (list ha hb hbias hx0 hr ho))
+          (free-all! (list a b x0 rs o bias rng))))))
+
+  ;; ---- Inputs of a training problem ----
+
+  ;; Host inputs and their handles in plan order: x0, output gradient, then weight and bias of each layer.
+  (struct Inputs (x0 int) (g0 int) (ws (list int)) (biases (list int)) (handles (list int)))
+
+  ;; Kind of the bias numbers.
+  (def- bias-kind ((sh Shape)) -> i64 (if (shape-b16 sh) (shape-kind sh) (KF32)))
+
+  ;; Append the weights and biases of the remaining layers to the inputs, last layer first.
+  (def- more-layers! ((ss r/Session) (sh Shape) (rng int) (left i64) (acc Inputs)) -> Inputs (!io !ffi)
+    (if (fx= left 0)
+      (make-inputs (inputs-x0 acc) (inputs-g0 acc) (reverse (inputs-ws acc)) (reverse (inputs-biases acc))
+                   (reverse (inputs-handles acc)))
+      (let* ((d (shape-dim sh)) (nd (fx* d d)) (bk (bias-kind sh)) (w (r/buffer (fx* nd 2)))
+             (b (r/buffer (fx* d (if (shape-b16 sh) 2 4)))))
+        (fill! w nd (shape-kind sh) rng (/ 1.0 (c-sqrt (f64 d))))
+        (fill! b d bk rng 0.05)
+        (let* ((hw (r/upload! ss (half-dtype (shape-kind sh)) w nd "upW"))
+               (hb (r/upload! ss (if (shape-b16 sh) (half-dtype (shape-kind sh)) (r/F32)) b d "upB")))
+          (more-layers! ss sh rng (fx- left 1)
+                        (make-inputs (inputs-x0 acc) (inputs-g0 acc) (cons w (inputs-ws acc)) (cons b (inputs-biases acc))
+                                     (cons hb (cons hw (inputs-handles acc)))))))))
+
+  ;; Draw and upload every input from one seed.
+  (def- open-inputs! ((ss r/Session) (sh Shape) (seed i64)) -> Inputs (!io !ffi)
+    (let* ((n (fx* (shape-rows sh) (shape-dim sh))) (rng (r/cell-u64 seed)) (dt (half-dtype (shape-kind sh)))
+           (x0 (r/buffer (fx* n 2))) (g0 (r/buffer (fx* n 2))))
+      (fill-pair! x0 g0 n (shape-kind sh) rng 0.35 0.25)
+      (let* ((hx (r/upload! ss dt x0 n "upx0")) (hg (r/upload! ss dt g0 n "upg0"))
+             (ins (more-layers! ss sh rng (shape-layers sh) (make-inputs x0 g0 nil nil (list hg hx)))))
+        (r/native-free rng)
+        ins)))
+
+  ;; Release the inputs.
+  (def- close-inputs! ((ss r/Session) (ins Inputs)) -> bool !ffi
+    (drop-all! ss (inputs-handles ins))
+    (free-all! (cons (inputs-x0 ins) (cons (inputs-g0 ins) (append (inputs-ws ins) (inputs-biases ins))))))
+
+  ;; f64 copy of n numbers.
+  (def- wide ((src int) (n i64) (kind i64)) -> int !ffi
+    (let ((p (r/buffer (fx* n 8)))) (widen! p src n kind) p))
+
+  ;; ---- f64 reference ----
+
+  ;; Layer inputs xs (last first), layer outputs before the residual ys (last first), and f64 weights
+  ;; (last first).
+  (struct Forward (xs (list int)) (ys (list int)) (ws (list int)))
+
+  ;; Run the remaining layers from the newest input.
+  (def- forward-ref ((sh Shape) (x0 int) (ws (list int)) (biases (list int)) (acc Forward)) -> Forward !ffi
+    (if (null ws) acc
+      (let* ((d (shape-dim sh)) (n (fx* (shape-rows sh) d)) (w (wide (car ws) (fx* d d) (shape-kind sh)))
+             (b (wide (car biases) d (bias-kind sh))) (y (r/buffer (fx* n 8))) (next (r/buffer (fx* n 8))))
+        (forward! y next (car (forward-xs acc)) x0 w b (one (shape-tb sh)) (shape-rows sh) d)
+        (r/native-free b)
+        (forward-ref sh x0 (cdr ws) (cdr biases)
+                     (make-forward (cons next (forward-xs acc)) (cons y (forward-ys acc)) (cons w (forward-ws acc)))))))
+
+  ;; Release the reference's arrays.
+  (def- close-forward! ((f Forward)) -> bool !ffi
+    (free-all! (append (forward-xs f) (forward-ys f) (forward-ws f))))
+
+  ;; Gradients of one layer's weight and bias.
+  (struct Grads (dw int) (db int))
+
+  ;; Walk the layers from the last one. g is the gradient of the layer output, and dx collects each layer's
+  ;; share of the input gradient. The input gradient ends in dx. With want-dw unset, weight gradients stay 0.
+  ;; Returns the gradients, first layer first.
+  (def- backward-ref ((sh Shape) (x0 int) (f Forward) (g int) (dx int) (want-dw bool) (acc (list Grads))) -> (list Grads) !ffi
+    (if (null (forward-ys f))
+      (progn (r/native-free g) acc)
+      (let* ((d (shape-dim sh)) (b (shape-rows sh)) (n (fx* b d)) (dy (r/buffer (fx* n 8))) (next (r/buffer (fx* n 8)))
+             (dw (if want-dw (r/zeros (fx* d d) 8) 0)) (db (r/zeros d 8)) (x (car (cdr (forward-xs f)))))
+        (product! dy g x0 n 0)
+        (product! dx g (car (forward-ys f)) n 1)
+        (column-sums! db dy b d)
+        (cond ((not want-dw) nil) ((shape-tb sh) (outer! dw dy x b d)) (t (outer! dw x dy b d)))
+        (if (null (cdr (forward-ys f))) (add! g dx n) nil)
+        (backward! next g dy (car (forward-ws f)) (one (shape-tb sh)) b d)
+        (if (null (cdr (forward-ys f))) (widen-copy! dx next n) nil)
+        (free-all! (list dy g))
+        (backward-ref sh x0 (make-forward (cdr (forward-xs f)) (cdr (forward-ys f)) (cdr (forward-ws f)))
+                      next dx want-dw (cons (make-grads dw db) acc)))))
+
+  ;; Copy n f64 values.
+  (def- widen-copy! ((dst int) (src int) (n i64)) -> bool !ffi (ffi-memcpy dst src (fx* n 8)) t)
+
+  ;; ---- Replay: inputs A, B, then A again ----
+
+  ;; Output, input gradient and first bias gradient of one plan run.
+  (struct Result (o int) (dx int) (db int))
+
+  ;; Run the plan once and keep three of its outputs.
+  (def- run-once! ((ss r/Session) (sh Shape) (plan i64) (ins Inputs)) -> Result (!io !ffi)
+    (let* ((n (fx* (fx* (shape-rows sh) (shape-dim sh)) 2))
+           (outs (r/run-plan! ss plan (inputs-handles ins) (fx+ 2 (fx* (shape-layers sh) 2)) nil "plan run"))
+           (o (r/download! ss (nth 0 outs) n "dlo")) (dx (r/download! ss (nth 1 outs) n "dldx"))
+           (db (r/download! ss (nth 3 outs) (fx* (shape-dim sh) 4) "dldb")))
+      (drop-all! ss outs)
+      (make-result o dx db)))
+
+  ;; Release one run.
+  (def- close-result! ((r0 Result)) -> bool !ffi (free-all! (list (result-o r0) (result-dx r0) (result-db r0))))
+
+  ;; Whether two blocks hold the same n bytes.
+  (def- same-bytes? ((a int) (b int) (n i64)) -> bool !ffi (fx= (c-memcmp a b n) 0))
+
+  ;; Largest errors of one run against the reference: output, input gradient, bias gradient.
+  (def- errors ((sh Shape) (res Result) (x int) (dx int) (db int)) -> (list f64) !ffi
+    (let ((n (fx* (shape-rows sh) (shape-dim sh))) (kind (shape-kind sh)))
+      (list (max-diff (result-o res) kind x (KF64) n) (max-diff (result-dx res) kind dx (KF64) n)
+            (max-diff (result-db res) (KF32) db (KF64) (shape-dim sh)))))
+
+  ;; "a/b" for one error of both runs.
+  (def- pair-text ((a (list f64)) (b (list f64)) (i i64)) -> str (cat (r/fixed (nth i a) 4) "/" (r/fixed (nth i b) 4)))
+
+  ;; Require the output of the first and third run to match the reference and each other bit for bit. Gradients
+  ;; may use atomics in any order, so their replays only stay close unless the plan is deterministic.
+  (def- judge-replay! ((ss r/Session) (sh Shape) (det bool) (tag str) (a Result) (c Result) (ea (list f64)) (ec (list f64)))
+      -> bool (!io !ffi)
+    (let* ((f16 (fx= (shape-kind sh) (KF16))) (tol (if f16 0.08 0.25)) (btol (if f16 0.25 1.0))
+           (n (fx* (shape-rows sh) (shape-dim sh)))
+           (dx-same (same-bytes? (result-dx a) (result-dx c) (fx* n 2)))
+           (rep-dx (max-diff (result-dx c) (shape-kind sh) (result-dx a) (shape-kind sh) n))
+           (rep-db (max-diff (result-db c) (KF32) (result-db a) (KF32) (shape-dim sh))))
+      (r/chk! ss (and (f64< (nth 0 ea) tol) (f64< (nth 0 ec) tol) (f64< (nth 1 ea) tol) (f64< (nth 1 ec) tol)
+                      (f64< (nth 2 ea) btol) (f64< (nth 2 ec) btol)) tag)
+      (r/chk! ss (same-bytes? (result-o a) (result-o c) (fx* n 2)) "ABA forward out bit-exact")
+      (r/chk! ss (if det dx-same (not (f64< 1.0e-3 rep-dx))) "ABA dx replay bound")
+      (r/chk! ss (not (f64< 1.0e-3 rep-db)) "ABA db replay bound")
+      (print (cat "[OK] cr16_aba (" tag "): eo=" (pair-text ea ec 0) " edx=" (pair-text ea ec 1) " edb=" (pair-text ea ec 2)
+                  " rep_dx=" (r/sci rep-dx) (if dx-same " (bit-exact)" " (<=1e-3)")))
+      t))
+
+  ;; Train on inputs A, B and A again with one plan, then check both A runs.
+  (def run-replay! ((ss r/Session) (path str) (tag str) (sh Shape) (det bool)) -> bool (!io !fs-ro !ffi)
+    (let* ((plan (r/create-plan! ss path)) (b (shape-rows sh)) (d (shape-dim sh)) (n (fx* b d))
+           (seed (fx+ (fx+ (fx* b 31) (fx* d 13))
+                      (fx+ (fx+ (fx* (shape-layers sh) 7) (if (fx= (shape-kind sh) (KF16)) 97 0))
+                           (fx+ (fx* (one (shape-tb sh)) 19) (fx+ (fx* (one (shape-b16 sh)) 53) 5)))))
+           (ia (open-inputs! ss sh seed)) (ib (open-inputs! ss sh (fx+ seed 1009)))
+           (ra (run-once! ss sh plan ia)) (rb (run-once! ss sh plan ib)) (rc (run-once! ss sh plan ia))
+           (x0 (wide (inputs-x0 ia) n (shape-kind sh))) (dx (r/zeros n 8))
+           (f (forward-ref sh x0 (inputs-ws ia) (inputs-biases ia) (make-forward (list x0) nil nil)))
+           (gs (backward-ref sh x0 f (wide (inputs-g0 ia) n (shape-kind sh)) dx nil nil)) (x (car (forward-xs f)))
+           (db (grads-db (car gs))))
+      (judge-replay! ss sh det tag ra rc (errors sh ra x dx db) (errors sh rc x dx db))
+      (r/free-plan! ss plan)
+      (close-result! ra)
+      (close-result! rb)
+      (close-result! rc)
+      (close-inputs! ss ia)
+      (close-inputs! ss ib)
+      (close-forward! f)
+      (free-grads! gs)
+      (r/native-free dx)))
+
+  ;; Release every gradient. A missing weight gradient is NULL, which free accepts.
+  (def- free-grads! ((gs (list Grads))) -> bool !ffi
+    (if (null gs) t (progn (free-all! (list (grads-dw (car gs)) (grads-db (car gs)))) (free-grads! (cdr gs)))))
+
+  ;; ---- Parameters-only plans ----
+
+  ;; Largest value of each kind over the layers: reference weights, weight error, weight distance to the full
+  ;; plan, then the same three for biases.
+  (def- grad-errors ((ss r/Session) (sh Shape) (gs (list Grads)) (po (list int)) (full (list int)) (acc (list f64)))
+      -> (list f64) (!io !ffi)
+    (if (null gs) acc
+      (let* ((d (shape-dim sh)) (nd (fx* d d)) (kind (shape-kind sh)) (g (car gs))
+             (wp (r/download! ss (car po) (fx* nd 2) "po dldw")) (bp (r/download! ss (car (cdr po)) (fx* d 4) "po dldb"))
+             (wf (r/download! ss (car full) (fx* nd 2) "fl dldw")) (bf (r/download! ss (car (cdr full)) (fx* d 4) "fl dldb"))
+             (row (list (max-diff (grads-dw g) (KF64) 0 0 nd) (max-diff wp kind (grads-dw g) (KF64) nd)
+                        (max-diff wp kind wf kind nd) (max-diff (grads-db g) (KF64) 0 0 d)
+                        (max-diff bp (KF32) (grads-db g) (KF64) d) (max-diff bp (KF32) bf (KF32) d))))
+        (free-all! (list wp bp wf bf))
+        (grad-errors ss sh (cdr gs) (cdr (cdr po)) (cdr (cdr full)) (larger acc row)))))
+
+  ;; Elementwise maximum.
+  (def- larger ((a (list f64)) (b (list f64))) -> (list f64)
+    (if (null a) nil (cons (if (f64< (car a) (car b)) (car b) (car a)) (larger (cdr a) (cdr b)))))
+
+  ;; Whether e is at most bound.
+  (def- within? ((e f64) (bound f64)) -> bool (not (f64< bound e)))
+
+  ;; Compare the parameters-only plan with the reference and the full plan. Outputs must match bit for bit,
+  ;; and the reference gradients must be large enough for the relative bounds to mean something.
+  (def- judge-params! ((ss r/Session) (sh Shape) (tag str) (eo f64) (same bool) (e (list f64))) -> bool (!io !ffi)
+    (let* ((f16 (fx= (shape-kind sh) (KF16))) (wmax (nth 0 e)) (bmax (nth 3 e))
+           (wtol (+ (* 0.02 wmax) 1.0e-3)) (btol (+ (* 0.02 bmax) 1.0e-3)) (wfull (if (f64< wtol 1.0e-2) wtol 1.0e-2))
+           (bfull (if f16 1.0e-3 5.0e-3)))
+      (r/chk! ss same "params-only out bit-exact vs full")
+      (r/chk! ss (and (f64< 1.0e-2 wmax) (f64< 1.0e-2 bmax)) "params-only non-trivial ref signal")
+      (r/chk! ss (and (f64< eo (if f16 0.08 0.25)) (within? (nth 1 e) wtol) (within? (nth 2 e) wfull)
+                      (within? (nth 4 e) btol) (within? (nth 5 e) bfull)) tag)
+      (print (cat "[OK] cr16_params_only (" tag "): eo=" (r/fixed eo 4) " edw_ref=" (r/fixed (nth 1 e) 4) "(<=" (r/fixed wtol 4)
+                  ",max=" (r/fixed wmax 3) ") edw_full=" (r/fixed (nth 2 e) 4) "(<=" (r/fixed wfull 4) ") edb_ref="
+                  (r/fixed (nth 4 e) 4) "(<=" (r/fixed btol 4) ",max=" (r/fixed bmax 3) ") edb_full=" (r/sci (nth 5 e))
+                  " (out bit-exact)"))
+      t))
+
+  ;; Run the parameters-only and the full plan on the same inputs, then check both.
+  (def run-params-only! ((ss r/Session) (po-path str) (full-path str) (tag str) (sh Shape)) -> bool (!io !fs-ro !ffi)
+    (let* ((pp (r/create-plan! ss po-path)) (pf (r/create-plan! ss full-path)) (b (shape-rows sh)) (d (shape-dim sh))
+           (ls (shape-layers sh)) (n (fx* b d)) (kind (shape-kind sh))
+           (seed (fx+ (fx+ (fx* b 53) (fx* d 29))
+                      (fx+ (fx+ (fx* ls 11) (if (fx= kind (KF16)) 71 0))
+                           (fx+ (fx* (one (shape-tb sh)) 13) (fx+ (fx* (one (shape-b16 sh)) 37) 17)))))
+           (ins (open-inputs! ss sh seed))
+           (hp (r/run-plan! ss pp (inputs-handles ins) (fx+ 1 (fx* ls 2)) t "po run"))
+           (hf (r/run-plan! ss pf (inputs-handles ins) (fx+ 2 (fx* ls 2)) t "fl run"))
+           (op (r/download! ss (car hp) (fx* n 2) "po dlo")) (of (r/download! ss (car hf) (fx* n 2) "fl dlo"))
+           (x0 (wide (inputs-x0 ins) n kind)) (dx (r/zeros n 8))
+           (f (forward-ref sh x0 (inputs-ws ins) (inputs-biases ins) (make-forward (list x0) nil nil)))
+           (gs (backward-ref sh x0 f (wide (inputs-g0 ins) n kind) dx t nil)))
+      (judge-params! ss sh tag (max-diff op kind (car (forward-xs f)) (KF64) n) (same-bytes? op of (fx* n 2))
+                     (grad-errors ss sh gs (cdr hp) (cdr (cdr hf)) (list 0.0 0.0 0.0 0.0 0.0 0.0)))
+      (drop-all! ss (append hp hf))
+      (r/free-plan! ss pp)
+      (r/free-plan! ss pf)
+      (close-inputs! ss ins)
+      (close-forward! f)
+      (free-grads! gs)
+      (free-all! (list op of dx)))))

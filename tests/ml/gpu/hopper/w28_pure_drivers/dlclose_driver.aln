@@ -1,0 +1,45 @@
+;;; Load, call and close the Batch 1 library on a native thread that then exits. This program does not
+;;; link with the library, so only its nodelete flag keeps the thread-exit code mapped.
+;;; Usage: dlclose_driver <library>
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-create "pthread_create" ((thread c-ptr) (attrs c-ptr) (body c-ptr) (arg c-ptr)) -> i32)
+(extern-c c-join "pthread_join" ((thread u64) (result c-ptr)) -> i32)
+(extern-c c-dlopen "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((handle c-ptr) (name c-str)) -> c-ptr)
+(extern-c body-entry "dlclose_b1_entry" () -> c-ptr)
+
+;; Copy of a string with its terminator, in its own allocation.
+(def- c-text ((s str)) -> int !ffi
+  (let ((p (c-malloc (+ (len s) 1))))
+    (if (= p 0) (error "malloc failed") nil)
+    (ffi-write-bytes p (len s) s)
+    (ffi-write-u8 p (len s) 0)
+    p))
+
+;; Run the body on a native thread. Returns its result, or 3 if the thread did not run.
+(def- run-thread ((path int)) -> int !ffi
+  (let* ((thread (c-malloc 8)) (result (c-malloc 8))
+         (rc (if (and (fx= (c-create thread 0 (body-entry) path) 0) (fx= (c-join (ffi-read-u64 thread 0) result) 0))
+               (ffi-read-ptr result 0)
+               3)))
+    (c-free thread)
+    (c-free result)
+    rc))
+
+;; Whether the same call gives a positive workspace size on this thread.
+(def- sizes? ((path int)) -> bool !ffi
+  (let ((h (c-dlopen path 2)))
+    (and (not (= h 0))
+         (let ((f (c-dlsym h "alien_h100_swiglu_bwd_workspace_floats")))
+           (and (not (= f 0)) (> (call-c-fn (c-fn (i32 i32) -> i64) f 128 512) 0))))))
+
+;; Entry point. Exits 9 without a library path.
+(def main () -> i64 (!io !ffi)
+  (let ((args (cdr (sys-argv))))
+    (if (null args) 9
+      (let* ((path (c-text (car args))) (rc (run-thread path)) (ok (and (= rc 0) (sizes? path))))
+        (c-free path)
+        (if ok (progn (print "B1_DLCLOSE_OK") 0)
+          (progn (print-err (cat "dlclose thread result " (str rc))) 3))))))

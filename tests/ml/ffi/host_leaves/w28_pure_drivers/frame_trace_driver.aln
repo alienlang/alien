@@ -1,0 +1,339 @@
+;;; Trace the conv1d, whisper, omni and omni-talker dispatchers of the real runtime against a fake CUDA
+;;; driver, then compare the digest of the whole trace.
+;;; Usage: frame_trace_driver <layout-file> <plain|ptx> <pin|nopin> [trace]
+
+(import str :as s)
+(import w28_pure_drivers.frame_trace_core :as c)
+(import w28_pure_drivers.frame_trace_cases :as cases)
+
+(extern-c c-tmpfile "tmpfile" () -> c-ptr)
+(extern-c c-fileno "fileno" ((f c-ptr)) -> i32)
+(extern-c c-ftruncate "ftruncate" ((fd i32) (n i64)) -> i32)
+(extern-c c-fclose "fclose" ((f c-ptr)) -> i32)
+(extern-c c-dlopen "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((handle c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-pagesize "getpagesize" () -> i32)
+(extern-c c-memalign "posix_memalign" ((out c-ptr) (align u64) (n u64)) -> i32)
+(extern-c c-mprotect "mprotect" ((p c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c st-state "w28_rt_st_state" ((st c-ptr)) -> c-ptr)
+(extern-c wh-shutdown "w28_rt_wh_shutdown" ((st c-ptr)) -> void)
+(extern-c om-shutdown "w28_rt_omni_shutdown" ((st c-ptr)) -> void)
+(extern-c ot-shutdown "w28_rt_ot_shutdown" ((st c-ptr)) -> void)
+
+;; ---- Checkpoint loads ----
+
+;; Tensors of the fake safetensors file: two experts and one extra matrix.
+(def- tensors () -> (list (list any))
+  (let ((e "thinker.model.layers.3.mlp.experts."))
+    (list (list (cat e "0.gate_proj.weight") 128 256) (list (cat e "0.up_proj.weight") 128 256)
+          (list (cat e "0.down_proj.weight") 256 128) (list (cat e "1.gate_proj.weight") 128 256)
+          (list (cat e "1.up_proj.weight") 128 256) (list (cat e "1.down_proj.weight") 256 128)
+          (list "zz_extra" 64 256))))
+
+;; Bytes that the names take with their terminators.
+(def- pool-size ((ts (list (list any)))) -> i64
+  (if (null ts) 0 (fx+ (fx+ (len (str (car (car ts)))) 1) (pool-size (cdr ts)))))
+
+;; Store each name with its terminator.
+(def- fill-pool! ((p int) (off i64) (ts (list (list any)))) -> bool !ffi
+  (if (null ts) t
+    (let* ((name (str (car (car ts)))) (end (fx+ off (len name))))
+      (ffi-write-bytes (+ p off) (len name) name)
+      (ffi-write-u8 p end 0)
+      (fill-pool! p (fx+ end 1) (cdr ts)))))
+
+;; File bytes that differ by position, so the upload digest catches a wrong tensor, offset or order.
+(def- fill-map! ((p int) (i i64) (n i64)) -> bool !ffi
+  (if (fx= i n) nil
+    (progn
+      (ffi-write-u8 p i (fxand (fx+ (fx+ (fx* i 37) (fx* (fxshr i 8) 11)) (fx+ (fx* (fxshr i 16) 29) 5)) 255))
+      (fill-map! p (fx+ i 1) n))))
+
+;; Index of the F32 row in the runtime's safetensors type table.
+(def- f32-row ((x c/TraceCtx) (table int) (i i64)) -> i64 !ffi
+  (let ((name (ffi-read-ptr table (fx+ (fx* i (c/size x "RtStDtypeInfo")) (c/off x "RtStDtypeInfo.name")))))
+    (if (equal (ffi-read-cstr name 16) "F32") i (f32-row x table (fx+ i 1)))))
+
+;; Fill the tensor records from the list. Tensors follow each other in the file.
+(def- fill-tensors! ((x c/TraceCtx) (p int) (ts (list (list any))) (name int) (off i64) (dtype i64)) -> bool !ffi
+  (if (null ts) nil
+    (let* ((t0 (car ts)) (n (len (str (car t0)))) (rows (nth 1 t0)) (cols (nth 2 t0)) (numel (* rows cols))
+           (shape (+ p (c/off x "RtStTensor.shape"))) (end (+ off (* numel 4))))
+      (c/put-ptr! x p "RtStTensor.name" name)
+      (c/put-num! x p "RtStTensor.name_len" n)
+      (c/put-num! x p "RtStTensor.rank" 2)
+      (c/put-num! x p "RtStTensor.dtype" dtype)
+      (ffi-write-u64 shape 0 rows)
+      (ffi-write-u64 shape 8 cols)
+      (c/put-num! x p "RtStTensor.numel" numel)
+      (c/put-num! x p "RtStTensor.begin" off)
+      (c/put-num! x p "RtStTensor.end" end)
+      (fill-tensors! x (+ p (c/size x "RtStTensor")) (cdr ts) (+ name (+ n 1)) end dtype))))
+
+;; Store 32-bit words.
+(def- store-u32s! ((p int) (vs (list i64)) (i i64)) -> bool !ffi
+  (if (null vs) nil
+    (progn (ffi-write-u16 p (fx* i 4) (car vs)) (ffi-write-u16 p (fx+ (fx* i 4) 2) 0) (store-u32s! p (cdr vs) (fx+ i 1)))))
+
+;; Kinds of the quantizer launches of one expert row pair, and of the packer.
+(def- qw () -> str "pippiiip")
+(def- pw () -> str "ppiii")
+(def- load-kinds () -> str (cat (qw) ";" (qw) ";" (pw)))
+(def- moe-kinds () -> str
+  (string-join (list (qw) (qw) (pw) (qw) (pw) (qw) (qw) (pw) (qw) (pw)) ";"))
+
+;; Requests that load the fake file and quantize it.
+(def- load-cases! ((x c/TraceCtx)) -> bool !ffi
+  (let ((load "OMNI_LOAD_W4") (moe "OMNI_LOAD_MOE_LAYER_W4") (args "1 $packed $scales #0 #6"))
+    (cases/om! x "om-loadw4" load (load-kinds) args)
+    (c/arm! x (c/W-FAIL-LAUNCH) 2)
+    (cases/om! x "om-loadw4-fail-launch" load (load-kinds) args)
+    (c/arm! x (c/W-FAIL-H2D) 1)
+    (cases/om! x "om-loadw4-fail-upload" load (load-kinds) args)
+    (cases/om! x "om-load-moe" moe (moe-kinds) "1 0 3 2 128 256 $uu0 $f1 $uu2 $f3")
+    (c/arm! x (c/W-FAIL-LAUNCH) 5)
+    (cases/om! x "om-load-moe-fail-launch" moe (moe-kinds) "1 0 3 2 128 256 $uu0 $f1 $uu2 $f3")
+    (cases/om! x "om-load-moe-missing" moe (moe-kinds) "1 0 3 3 128 256 $uu0 $f1 $uu2 $f3")))
+
+;; Open the fake file as safetensors file 1 and run the load verbs. The reader keeps the file's memory.
+(def- omni-loads! ((x0 c/TraceCtx)) -> c/TraceCtx !ffi
+  (let* ((st (c/tracectx-st x0)) (n 1048576) (map-p (c/native-zeros n 1)) (fp (c-tmpfile)) (fd (c-fileno fp))
+         (pool (pool-size (tensors))) (pool-p (c/native-zeros pool 1)) (ts (c/native-zeros 7 (c/size x0 "RtStTensor")))
+         (by (c/native-zeros 7 4)) (sh (c/native-zeros 1 (c/size x0 "RtStShard"))) (ss (st-state st))
+         (table (c-dlsym (c-dlopen 0 1) "w28_rt_st_dtypes")))
+    (c/check! (and (not (= fp 0)) (fx= (c-ftruncate fd n) 0) (not (= ss 0)) (not (= table 0))) "fake file setup")
+    (fill-map! map-p 0 n)
+    (fill-pool! pool-p 0 (tensors))
+    (c/put-num! x0 sh "RtStShard.fd" fd)
+    (c/put-ptr! x0 sh "RtStShard.map" map-p)
+    (c/put-num! x0 sh "RtStShard.map_len" n)
+    (c/put-num! x0 sh "RtStShard.data_len" n)
+    (fill-tensors! x0 ts (tensors) pool-p 0 (f32-row x0 table 0))
+    (store-u32s! by (list 2 0 1 5 3 4 6) 0)
+    (let ((f (+ ss (c/off x0 "RtStState.files"))))
+      (c/put-num! x0 f "RtStFile.in_use" 1)
+      (c/put-ptr! x0 f "RtStFile.shards" sh)
+      (c/put-num! x0 f "RtStFile.nshards" 1)
+      (c/put-ptr! x0 f "RtStFile.tensors" ts)
+      (c/put-num! x0 f "RtStFile.n" 7)
+      (c/put-ptr! x0 f "RtStFile.by_name" by)
+      (c/put-ptr! x0 f "RtStFile.name_pool" pool-p)
+      (c/put-num! x0 f "RtStFile.name_pool_len" pool))
+    (c/put-ptr! x0 ss "RtStState.mod" 32)
+    (c/put-ptr! x0 st "RtState.cu.w4t_mod" 32)
+    (c/put-ptr! x0 st "RtState.cu.fn_w4t_pack" 600)
+    (let ((x (c/with-handle (c/with-handle x0 "packed" "DT_U32" 6144) "scales" "DT_F32" 384)))
+      (load-cases! x)
+      (c/tr! x (cat "load-state: tensors=" (str (c/get-num x ss "RtStState.tensors_loaded"))
+                    " bytes=" (str (c/get-num x ss "RtStState.bytes_loaded"))
+                    " poisoned=" (str (c/get-num x st "RtState.poisoned")) "\n"))
+      (c-fclose fp)
+      x)))
+
+;; ---- Edge shapes and unterminated verbs ----
+
+;; A 32-byte verb with the family prefix that ends at an inaccessible page.
+(def- guard-case! ((x c/TraceCtx) (name str) (fam i64) (prefix str) (verb int)) -> bool !ffi
+  (ffi-memset verb 65 32)
+  (ffi-write-bytes verb 32 prefix)
+  (c/run-verb! x name fam verb "" nil))
+
+;; Bound the verb scan of each family. The scan must stop at the longest verb it knows.
+(def- guard-cases! ((x c/TraceCtx)) -> bool !ffi
+  (let* ((pg (c-pagesize)) (out (c/native-zeros 1 8)) (rc (c-memalign out pg (* 2 pg)))
+         (m (ffi-read-ptr out 0)) (verb (+ m (- pg 32))))
+    (c/check! (and (fx= rc 0) (fx= (c-mprotect (+ m pg) pg 0) 0)) "guard page setup")
+    (guard-case! x "c1d-guard" 0 "C1D_" verb)
+    (guard-case! x "wh-guard" 1 "WHISPER_" verb)
+    (guard-case! x "om-guard" 2 "OMNI_" verb)
+    (guard-case! x "ot-guard" 3 "OT_" verb)
+    (c/check! (fx= (c-mprotect (+ m pg) pg 3) 0) "guard page release")
+    (c/native-free m)
+    (c/native-free out)))
+
+;; One-element and empty tensors, then the WAV verbs without a file.
+(def- special-cases! ((x0 c/TraceCtx)) -> bool !ffi
+  (let* ((x1 (c/with-handle x0 "one" "DT_F16" 1)) (x2 (c/with-handle x1 "zero" "DT_F32" 0))
+         (x (c/with-handle x2 "small" "DT_F32" 4)))
+    (cases/wh! x "wh-randn-one" "WHISPER_RANDN_F16" "ppiii" "$one 7 0 1")
+    (cases/wh! x "wh-zero-empty" "WHISPER_ZERO" "" "$zero")
+    (cases/wh! x "wh-zero" "WHISPER_ZERO" "" "$small")
+    (c/capture! x t)
+    (cases/wh! x "wh-zero-capture" "WHISPER_ZERO" "" "$small")
+    (c/capture! x nil)
+    (cases/wh! x "wh-wav-bad-dst" "WHISPER_WAV_LOAD_F32" "" "x.wav $small 2 4")
+    (cases/wh! x "wh-wav-bad-path" "WHISPER_WAV_LOAD_F32" "" "/nope/x.wav $f0 1 4")
+    (cases/wh! x "wh-wav-bad-int" "WHISPER_WAV_LOAD_F32" "" "x.wav $f0 x 4")
+    (cases/om! x "om-wav-bad-dst" "OMNI_WAV_LOAD" "" "x.wav $b0")
+    (cases/om! x "om-wav-bad-path" "OMNI_WAV_LOAD" "" "/nope/x.wav $f0")
+    (guard-cases! x)))
+
+;; ---- First use of each family ----
+
+;; A model family: dispatcher number, trace name, prepare verb and kernels that its module holds.
+(struct Family (id i64) (tag str) (verb str) (nfns i64))
+
+;; Whether a state block exists and holds a module.
+(def- state-mod? ((x c/TraceCtx) (member str) (type str)) -> bool !ffi
+  (let ((p (c/get-ptr x (c/tracectx-st x) (cat "RtState." member))))
+    (and (not (= p 0)) (not (= (c/get-ptr x p (cat type ".mod")) 0)))))
+
+;; Whether family i has its module.
+(def- family-mod? ((x c/TraceCtx) (i i64)) -> bool !ffi
+  (cond ((fx= i 0) (not (= (c/get-ptr x (c/tracectx-st x) "RtState.cu.c1d_mod") 0)))
+        ((fx= i 1) (state-mod? x "wh_state" "RtWhisperState"))
+        ((fx= i 2) (state-mod? x "omni_state" "RtOmniState"))
+        (t (state-mod? x "ot_state" "RtOtState"))))
+
+;; "1" or "0".
+(def- bit ((b bool)) -> str (if b "1" "0"))
+
+;; A signed 32-bit member as text.
+(def- int-text ((x c/TraceCtx) (q str)) -> str !ffi
+  (str (ffi-read-i32 (c/tracectx-st x) (c/off x q))))
+
+;; "1" while the runtime still points at a family's state block.
+(def- live ((x c/TraceCtx) (q str)) -> str !ffi (bit (not (= (c/get-ptr x (c/tracectx-st x) q) 0))))
+
+;; Rows and labels of one prepare step.
+(def- step-name ((f Family) (step str)) -> str (cat (family-tag f) "-first" step))
+
+;; Prepare a family.
+(def- prep! ((x c/TraceCtx) (f Family) (step str)) -> bool !ffi
+  (c/run! x (step-name f step) (family-id f) (family-verb f) "" ""))
+
+;; Require that a family has no module.
+(def- no-mod! ((x c/TraceCtx) (f Family) (step str)) -> bool !ffi
+  (c/check! (not (family-mod? x (family-id f))) (cat (step-name f step) ": kept a module")))
+
+;; Prepare a family once per failure, then successfully, then tear it down. A failed prepare may keep an
+;; unusable module only if the driver reported the load error with the module.
+(def- first-use! ((x c/TraceCtx) (f Family)) -> bool !ffi
+  (let ((st (c/tracectx-st x)) (i (family-id f)) (tag (family-tag f)))
+    (c/put-ptr! x st "RtState.cu.c1d_mod" 0)
+    (c/put-ptr! x st "RtState.wh_state" 0)
+    (c/put-ptr! x st "RtState.omni_state" 0)
+    (c/put-ptr! x st "RtState.ot_state" 0)
+    (c/reset-loads! x)
+    (c/capture! x t)
+    (prep! x f "-capture")
+    (c/capture! x nil)
+    (c/check-loads x tag 0 0 0)
+    (no-mod! x f "-capture")
+    (c/arm! x (c/W-LOAD-MODE) 1)
+    (prep! x f "-load-fail")
+    (if (c/check-loads x tag 1 0 0)
+      (c/check! (eq (family-mod? x i) (not (fx= i 0))) (cat tag "-first-load-fail: wrong module state"))
+      (no-mod! x f "-load-fail"))
+    (c/arm! x (c/W-LOAD-MODE) 2)
+    (prep! x f "-null-module")
+    (c/check-loads x tag 1 0 (if (fx= i 0) 0 1))
+    (no-mod! x f "-null-module")
+    (c/arm! x (c/W-FAIL-FN) 3)
+    (prep! x f "-fn-fail")
+    (c/check-loads x tag 1 3 1)
+    (no-mod! x f "-fn-fail")
+    (c/arm! x (c/W-NULL-FN) 2)
+    (prep! x f "-null-fn")
+    (c/check-loads x tag 1 2 1)
+    (no-mod! x f "-null-fn")
+    (prep! x f "")
+    (if (c/check-loads x tag 1 (family-nfns f) 0)
+      (c/check! (family-mod? x i) (cat tag "-first: no module"))
+      (no-mod! x f ""))
+    (c/tr! x (cat tag "-first-state: c1d=" (bit (family-mod? x 0)) " wh=" (bit (family-mod? x 1))
+                  " om=" (bit (family-mod? x 2)) " ot=" (bit (family-mod? x 3))
+                  " smem=" (int-text x "RtState.cu.c1d_max_smem") " sms=" (int-text x "RtState.cu.c1d_sms")
+                  " tile=" (int-text x "RtState.cu.c1d_force_tile") "\n"))
+    (wh-shutdown st)
+    (om-shutdown st)
+    (ot-shutdown st)
+    (c/tr! x (cat tag "-teardown-state: wh=" (live x "RtState.wh_state") " om=" (live x "RtState.omni_state")
+                  " ot=" (live x "RtState.ot_state") "\n"))))
+
+;; ---- Setup and verdict ----
+
+;; Default planner limits.
+(def- set-limits! ((x c/TraceCtx)) -> bool !ffi
+  (cases/max-smem! x 163840)
+  (c/put-num! x (c/tracectx-st x) "RtState.cu.c1d_sms" 108)
+  (cases/force-tile! x -1))
+
+;; Attach a zeroed family state with its own context, module and kernel table.
+(def- attach-state! ((x c/TraceCtx) (member str) (type str) (base i64)) -> bool !ffi
+  (let ((p (c/native-zeros 1 (c/size x type))))
+    (c/put-ptr! x p (cat type ".owner_ctx") 16)
+    (c/put-ptr! x p (cat type ".mod") 32)
+    (c/fill-fns! x p (cat type ".fn") base)
+    (c/put-ptr! x (c/tracectx-st x) (cat "RtState." member) p)))
+
+;; Turn the CPU session into a CUDA one that talks to the fake driver.
+(def- enable-cuda! ((x c/TraceCtx)) -> bool !ffi
+  (let ((st (c/tracectx-st x)))
+    (c/put-num! x st "RtState.is_cuda" 1)
+    (c/put-num! x st "RtState.cu.loaded" 1)
+    (c/put-ptr! x st "RtState.cu.ctx" 16)
+    (ffi-write-bytes (+ st (c/off x "RtState.sm_arch")) (c/count x "RtState.sm_arch") "sm_80")
+    (c/install-fakes! x)
+    (attach-state! x "tts_state" "RtTtsState" 500)
+    (attach-state! x "wh_state" "RtWhisperState" 100)
+    (attach-state! x "omni_state" "RtOmniState" 200)
+    (attach-state! x "ot_state" "RtOtState" 300)
+    (c/put-ptr! x st "RtState.cu.c1d_mod" 32)
+    (c/fill-fns! x st "RtState.cu.c1d_fn" 400)
+    (set-limits! x)))
+
+;; Name slots prefix0 to prefix13 in turn, one of each kind per round.
+(def- name-slots! ((x c/TraceCtx) (kinds (list (pair str str))) (left (list (pair str str))) (i i64)) -> c/TraceCtx !ffi
+  (cond ((null left) (if (fx= i 13) x (name-slots! x kinds kinds (fx+ i 1))))
+        (t (name-slots! (c/with-handle x (cat (car (car left)) (str i)) (cdr (car left)) 4194304) kinds (cdr left) i))))
+
+;; Every device kernel in the four families launches at least once, as does the W4 packer that the two
+;; omni load verbs call after quantizing.
+(def- check-kernels! ((x c/TraceCtx) (base i64) (n i64)) -> bool !ffi
+  (if (fx= n 0) nil
+    (progn (c/check! (c/seen? x (fx+ base (fx- n 1))) (cat "kernel " (str (fx+ base (fx- n 1))) " never launched"))
+           (check-kernels! x base (fx- n 1)))))
+
+;; The digest of the first recorded trace. A PTX build records module loads too, and its image digests move
+;; whenever an emitter changes, so only the plain Linux build pins the value.
+(def- pinned? ((x c/TraceCtx)) -> bool !ffi
+  (and (= (c/trace-len x) 86790) (equal (c/trace-hash x) "361f2770d07fc883")))
+
+;; Run every request and print the verdict.
+(def- run-trace! ((x0 c/TraceCtx) (pin bool) (show bool)) -> i64 (!io !ffi)
+  (cases/cpu-cases! x0)
+  (enable-cuda! x0)
+  (let* ((fb (list (cons "f" "DT_F32") (cons "b" "DT_BF16")))
+         (hiu (list (cons "h" "DT_F16") (cons "ii" "DT_I32") (cons "uu" "DT_U32")))
+         (x (name-slots! (name-slots! x0 fb fb 0) hiu hiu 0)) (st (c/tracectx-st x)))
+    (cases/c1d-cases! x)
+    (cases/c1d-reject-cases! x)
+    (cases/wh-cases! x)
+    (cases/wh-reject-cases! x)
+    (cases/om-cases! x)
+    (cases/ot-cases! x)
+    (special-cases! (omni-loads! x))
+    (first-use! x (make-family 0 "c1d" "C1D_PREPARE" 15))
+    (first-use! x (make-family 1 "wh" "WHISPER_PREPARE" 24))
+    (first-use! x (make-family 2 "om" "OMNI_PREPARE" 13))
+    (first-use! x (make-family 3 "ot" "OT_PREPARE" 12))
+    (check-kernels! x 100 24)
+    (check-kernels! x 200 13)
+    (check-kernels! x 300 12)
+    (check-kernels! x 400 15)
+    (check-kernels! x 600 1)
+    (if show (print (c/trace-text x)) nil)
+    (print (cat "TRACE " (str (c/trace-len x)) " " (c/trace-hash x)))
+    (if (and pin (not (pinned? x)))
+      (progn
+        (print-err (cat "frame trace changed: " (str (c/trace-len x)) " " (c/trace-hash x) "\n" (c/trace-text x)))
+        1)
+      (progn (print "C8B_FRAME_TRACE_OK") 0))))
+
+;; Entry point.
+(def main () -> i64 (!io !fs-ro !ffi)
+  (let ((args (cdr (sys-argv))))
+    (if (or (fx< (length args) 3) (fx> (length args) 4)) 2
+      (run-trace! (c/ctx-open (read-file (car args)) (equal (nth 1 args) "ptx")) (equal (nth 2 args) "pin")
+                  (fx= (length args) 4)))))

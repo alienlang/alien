@@ -1,0 +1,110 @@
+;;; Build and run the Alien programs that check the Batch 1 host library: the fake CUDA driver, the ABI
+;;; caller and the dlclose caller. The compiler driver links, and compiles one call through a pointer.
+
+(module w28_pure_drivers.host_abi_build
+  (export build-fake-cuda! run-host-abi! run-dlclose!)
+
+  (import sh :as sh)
+  (import str :as s)
+  (import ml.cabi_harness :as ch)
+
+  ;; Path of one source in this directory.
+  (def- source ((name str)) -> str (cat "tests/ml/gpu/hopper/w28_pure_drivers/" name))
+
+  ;; Exact C names of the fake driver. Alien reads names without case, so its leaves have lowercase names.
+  (def- driver-names () -> (list str)
+    (list "cuInit" "cuDriverGetVersion" "cuCtxGetDevice" "cuDeviceGetAttribute" "cuDevicePrimaryCtxRetain"
+          "cuCtxGetCurrent" "cuCtxSynchronize" "cuMemAlloc_v2" "cuMemFree_v2" "cuMemcpyHtoD_v2" "cuMemcpyDtoH_v2"
+          "cuMemsetD8_v2" "cuCtxPushCurrent_v2" "cuCtxPopCurrent_v2" "cuCtxGetId" "cuStreamGetCtx"
+          "cuLibraryLoadData" "cuLibraryGetKernel" "cuKernelSetAttribute" "cuMemsetD8Async"
+          "cuTensorMapEncodeTiled" "cuLaunchKernel"))
+
+  ;; Run one step and include its output in the failure.
+  (def- step! ((label str) (argv (list str))) -> str !exec
+    (let ((r (sh/exec-timeout 120 nil argv "")))
+      (if (fx= (at r 0) 0) (at r 1)
+        (error (cat label " failed (exit " (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+  ;; End of the C identifier that starts at i.
+  (def- name-end ((o str) (i i64)) -> i64
+    (if (fx>= i (len o)) i
+      (let ((c (byte o i)))
+        (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (fx= c 95))
+          (name-end o (fx+ i 1))
+          i))))
+
+  ;; Linker assignments for the signature symbols that an object needs. Only another leaf module can define
+  ;; them, so the link supplies those of the C functions that the leaves import.
+  (def- signatures ((o str) (i i64) (acc str)) -> str
+    (let ((k (string-find o "xa_leafsig_" i)))
+      (if (fx< k 0) acc
+        (let ((e (name-end o k))) (signatures o e (cat acc (sub o k e) " = 0;\n"))))))
+
+  ;; Linker assignments that give each driver leaf its C name.
+  (def- renames ((names (list str)) (acc str)) -> str
+    (if (null names) acc
+      (renames (cdr names) (cat acc (car names) " = " (string-downcase (car names)) ";\n"))))
+
+  ;; Compile a leaf module that may import exactly the named functions, and write its linker script.
+  (def- build-leaves! ((alien str) (dir str) (name str) (imports str) (names (list str))) -> (list str) (!fs !fs-ro !exec)
+    (let ((obj (sh/path-join dir (cat name ".o"))) (script (sh/path-join dir (cat name ".ld"))))
+      (step! (cat "compile " name ".als")
+             (list alien "-O2" "--target" (ch/host-target) "--allow-static-mut" "--verify-ir" "--allow-extern-leaf"
+                   imports "--out-obj" obj "--file" (source (cat name ".als"))))
+      (write-file script (renames names (signatures (read-file obj) 0 "")))
+      (list obj script)))
+
+  ;; Compile a hosted driver.
+  (def- build-driver! ((alien str) (dir str) (name str)) -> str !exec
+    (let ((obj (sh/path-join dir (cat name ".o"))))
+      (step! (cat "compile " name ".aln")
+             (list alien "-O2" "--verify-ir" "--target" (ch/host-target) "--lib-dir" "lib" "--out-obj" obj
+                   "--file" (source (cat name ".aln"))))
+      obj))
+
+  ;; Build dir/libcuda.so.1.
+  (def build-fake-cuda! ((alien str) (cc str) (dir str)) -> str (!fs !fs-ro !exec)
+    (let ((so (sh/path-join dir "libcuda.so.1"))
+          (leaves (build-leaves! alien dir "fake_cuda_b1"
+                    (cat "calloc:2,free:1,memset:3,strlen:1,strcmp:2,strstr:2,strncpy:3,strdup:1,"
+                         "pthread_mutex_lock:1,pthread_mutex_unlock:1,pthread_key_create:2,"
+                         "pthread_getspecific:1,pthread_setspecific:2")
+                    (driver-names))))
+      (step! "link the fake libcuda"
+             (append (list cc "-shared" "-Wl,-z,defs" "-Wl,-z,noexecstack") leaves (list "-lpthread" "-o" so)))
+      so))
+
+  ;; Run a program with the fake driver first on the library path, driver errors on stderr and a time limit.
+  (def- run! ((dir str) (argv (list str)) (marker str)) -> bool !exec
+    (let ((r (sh/exec-timeout 30 (list (cons "ALIEN_H100_QUIET" "0") (cons "LD_LIBRARY_PATH" dir)) argv "")))
+      (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) marker)) t
+        (error (cat (car argv) " failed (exit " (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+  ;; Link the ABI caller with the library under test and run it.
+  (def run-host-abi! ((alien str) (cc str) (objcopy str) (dir str) (fake str) (so str)) -> bool (!fs !fs-ro !exec)
+    (let* ((drv (build-driver! alien dir "host_abi_driver")) (exe (sh/path-join dir "host_abi"))
+           (leaves (build-leaves! alien dir "cancel_b1"
+                     (cat "malloc:1,free:1,pthread_self:0,pthread_cancel:1,pthread_setcancelstate:2,fake_b1_depth:0,"
+                          "h100_fp8_quant_tensor:8,h100_fp8_wgmma_gemm:9") nil)))
+      (step! "objcopy" (list objcopy "--redefine-sym" "h100_fp8_quant_tensor=alien_h100_fp8_quant_tensor"
+                             "--redefine-sym" "h100_fp8_wgmma_gemm=alien_h100_fp8_wgmma_gemm" (car leaves)))
+      (step! "link host_abi"
+             (append (list cc drv) leaves (list fake so (cat "-Wl,-rpath," dir) "-lm" "-lpthread" "-o" exe)))
+      (run! dir (list exe) "B1_HOST_ABI_OK")))
+
+  ;; C bridge for the dlclose leaf, which cannot call through a pointer. It returns the whole 64-bit result.
+  (def- call-sizer-c () -> str
+    (cat "#include <stdint.h>\n"
+         "int64_t b1_call_sizer(int64_t (*sizer)(int, int), int m, int h) {\n"
+         "  return sizer(m, h);\n"
+         "}\n"))
+
+  ;; Link the dlclose caller without the library and run it.
+  (def run-dlclose! ((alien str) (cc str) (dir str) (so str)) -> bool (!fs !fs-ro !exec)
+    (let* ((drv (build-driver! alien dir "dlclose_driver")) (exe (sh/path-join dir "dlclose_t"))
+           (bridge (sh/path-join dir "b1_call_sizer.c"))
+           (leaves (build-leaves! alien dir "dlclose_b1" "dlopen:2,dlsym:2,dlclose:1,b1_call_sizer:3" nil)))
+      (write-file bridge (call-sizer-c))
+      (step! "link dlclose_t" (append (list cc "-O2" "-Wall" "-Werror" drv bridge) leaves
+                                      (list "-ldl" "-lpthread" "-o" exe)))
+      (run! dir (list exe so) "B1_DLCLOSE_OK"))))

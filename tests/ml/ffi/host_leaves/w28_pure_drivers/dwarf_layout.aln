@@ -1,0 +1,172 @@
+;;; Read struct offsets from the debug information of the C object that a native driver links with.
+;;; The driver then follows the layout the compiler chose, on every host and for every build flag. Linux
+;;; dumps it with readelf and macOS with dwarfdump, whose lines are rewritten in readelf's form.
+
+(module w28_pure_drivers.dwarf_layout
+  (export dwarf-text layout-rows)
+
+  (import sh :as sh)
+  (import str :as s)
+
+  ;; Dump one object's debug entries to a file and read it back in readelf's form.
+  (def dwarf-text ((obj str) (dump str) (macho bool)) -> str (!fs-ro !exec)
+    (let* ((tool (if macho "dwarfdump --debug-info" "readelf -W --debug-dump=info"))
+           (r (sh/exec-env (list (cons "LC_ALL" "C") (cons "DEBUGINFOD_URLS" ""))
+                           (list "sh" "-c" (cat "exec " tool " \"$1\" > \"$2\"") "sh" obj dump) "")))
+      (cond ((not (fx= (at r 0) 0)) (error (cat tool " failed for " obj ": " (at r 2))))
+            (macho (readelf-form (s/split-lines (read-file dump)) nil))
+            (t (read-file dump)))))
+
+  ;; Rewrite dwarfdump lines in order. Lines that hold no entry and no attribute are left out.
+  (def- readelf-form ((lines (list str)) (acc (list str))) -> str
+    (if (null lines) (string-join (reverse acc) "\n")
+      (let* ((w (car lines)) (a (string-find w "DW_AT_" 0)))
+        (readelf-form (cdr lines)
+                      (cond ((s/starts-with w "0x") (cons (readelf-entry w) acc))
+                            ((fx< a 0) acc)
+                            (t (cons (readelf-attr w a (string-find w "\t(" a)) acc)))))))
+
+  ;; "0x0000002a:   DW_TAG_member" becomes " <1><0000002a>: Abbrev (DW_TAG_member)". Two more spaces of
+  ;; indentation are one more level. The entry that ends a list of children has no tag.
+  (def- readelf-entry ((w str)) -> str
+    (let* ((colon (string-find w ":" 0)) (name (s/trim (sub w (fx+ colon 1) (len w))))
+           (indent (fx- (fx- (len w) (fx+ colon 2)) (len name))))
+      (cat " <" (str (fx/ indent 2)) "><" (sub w 2 colon) ">: Abbrev"
+           (if (s/starts-with name "DW_TAG_") (cat " (" name ")") ""))))
+
+  ;; "DW_AT_type\t(0x0000002a \"int\")" becomes "    DW_AT_type : <0x0000002a>", and other values lose their
+  ;; parentheses and quotes.
+  (def- readelf-attr ((w str) (a i64) (open i64)) -> str
+    (if (fx< open 0) ""
+      (let* ((name (sub w a open)) (v (sub w (fx+ open 2) (fx- (len w) 1))))
+        (cat "    " name " : "
+             (cond ((equal name "DW_AT_type") (cat "<" (sub v 0 10) ">"))
+                   ((s/starts-with v "\"") (sub v 1 (fx- (len v) 1)))
+                   (t v))))))
+
+  ;; Value of a lowercase digit string in base 10 or 16. Any other byte stops the test.
+  (def- digits ((w str) (i i64) (base i64) (acc i64)) -> i64
+    (if (fx= i (len w)) acc
+      (let* ((b (byte w i)) (d (if (fx> b 96) (fx- b 87) (fx- b 48))))
+        (if (and (fx>= d 0) (fx< d base)) (digits w (fx+ i 1) base (fx+ (fx* acc base) d))
+          (error (cat "bad debug number " w))))))
+
+  ;; Position after the line that holds p.
+  (def- next-line ((t str) (p i64)) -> i64
+    (let ((nl (string-find t "\n" p))) (if (fx< nl 0) (len t) (fx+ nl 1))))
+
+  ;; Start of the first entry header at or after p. Attribute rows have deeper indentation than headers.
+  (def- next-entry ((t str) (p i64)) -> i64
+    (let ((q (string-find t "\n <" (fx- p 1)))) (if (fx< q 0) (len t) (fx+ q 1))))
+
+  ;; Tree depth of the entry whose header starts at p.
+  (def- entry-depth ((t str) (p i64)) -> i64
+    (digits (sub t (fx+ p 2) (string-find t ">" p)) 0 10 0))
+
+  ;; Tag of the entry at p, or "" for the null entry that ends a list of children.
+  (def- entry-tag ((t str) (p i64)) -> str
+    (let* ((e (string-find t "\n" p)) (q (string-find t "(DW_TAG_" p)))
+      (if (or (fx< q 0) (fx> q e)) "" (sub t (fx+ q 8) (string-find t ")" q)))))
+
+  ;; Last word on the line that holds p.
+  (def- last-word ((t str) (p i64)) -> str
+    (let* ((e (string-find t "\n" p)) (ws (s/split-ws (sub t p e))))
+      (car (reverse ws))))
+
+  ;; Position of one attribute of the entry at p, or -1.
+  (def- attr-pos ((t str) (p i64) (name str)) -> i64
+    (let ((q (string-find t name p)))
+      (if (and (fx>= q 0) (fx< q (next-entry t (next-line t p)))) q -1)))
+
+  ;; Decimal or 0x-prefixed attribute value.
+  (def- attr-int ((t str) (p i64) (name str)) -> (? i64)
+    (let ((q (attr-pos t p name)))
+      (if (fx< q 0) nil
+        (let ((w (last-word t q)))
+          (if (s/starts-with w "0x") (digits w 2 16 0) (digits w 0 10 0))))))
+
+  ;; Name attribute of an entry, or "".
+  (def- attr-name ((t str) (p i64)) -> str
+    (let ((q (attr-pos t p "DW_AT_name "))) (if (fx< q 0) "" (last-word t q))))
+
+  ;; Entry that the type attribute of p refers to.
+  (def- type-entry ((t str) (p i64)) -> i64
+    (let ((q (attr-pos t p "DW_AT_type ")))
+      (if (fx< q 0) (error "debug entry has no type")
+        (let* ((a (fx+ (string-find t "<0x" q) 3))
+               (key (cat "><" (sub t a (string-find t ">" a)) ">: Abbrev"))
+               (r (string-find t key 0)))
+          (if (fx< r 0) (error (cat "missing debug entry " key)) (line-start t r))))))
+
+  ;; First byte of the line that holds p.
+  (def- line-start ((t str) (p i64)) -> i64
+    (if (or (fx= p 0) (fx= (byte t (fx- p 1)) 10)) p (line-start t (fx- p 1))))
+
+  ;; Entry header that owns the attribute row at p.
+  (def- owner-entry ((t str) (p i64)) -> i64
+    (let ((b (line-start t p)))
+      (if (string-eq-at t b " <") b (owner-entry t (fx- b 1)))))
+
+  ;; Follow typedefs and qualifiers to the type they name.
+  (def- strip-type ((t str) (p i64)) -> i64
+    (let ((tag (entry-tag t p)))
+      (if (or (equal tag "typedef") (equal tag "const_type") (equal tag "volatile_type"))
+        (strip-type t (type-entry t p))
+        p)))
+
+  ;; Definition behind one typedef name.
+  (def- find-typedef ((t str) (name str) (from i64)) -> i64
+    (let ((q (string-find t (cat " " name "\n") from)))
+      (if (fx< q 0) (error (cat "missing C type " name))
+        (let ((e (owner-entry t q)))
+          (if (equal (entry-tag t e) "typedef") (strip-type t (type-entry t e))
+            (find-typedef t name (fx+ q 1)))))))
+
+  ;; Direct child of the record at p with the given tag and name.
+  (def- find-child ((t str) (p i64) (depth i64) (tag str) (name str)) -> i64
+    (let ((e (next-entry t (next-line t p))))
+      (if (or (fx>= e (len t)) (fx<= (entry-depth t e) depth)) (error (cat "missing C member " name))
+        (if (and (fx= (entry-depth t e) (fx+ depth 1)) (equal (entry-tag t e) tag)
+                 (or (equal name "") (equal (attr-name t e) name)))
+          e
+          (find-child t e depth tag name)))))
+
+  ;; Elements of an array type. Clang records the count, GCC the last index.
+  (def- array-count ((t str) (p i64)) -> i64
+    (let* ((r (find-child t p (entry-depth t p) "subrange_type" "")) (n (attr-int t r "DW_AT_count ")))
+      (if (null n) (fx+ (or (attr-int t r "DW_AT_upper_bound ") -1) 1) (or n 0))))
+
+  ;; Size of a scalar, pointer or record. Clang gives pointers no explicit size, and hosts have 64-bit ones.
+  (def- type-size ((t str) (p i64)) -> i64
+    (or (attr-int t p "DW_AT_byte_size ")
+        (if (equal (entry-tag t p) "pointer_type") 8 (error "debug entry has no size"))))
+
+  ;; Offset, element size and element count of a dotted member path.
+  (def- member-row ((t str) (rec i64) (base i64) (path (list str))) -> (list i64)
+    (let* ((m (find-child t rec (entry-depth t rec) "member" (car path)))
+           (off (fx+ base (or (attr-int t m "DW_AT_data_member_location") 0)))
+           (ty (strip-type t (type-entry t m)))
+           (array (equal (entry-tag t ty) "array_type"))
+           (elem (if array (strip-type t (type-entry t ty)) ty)))
+      (if (null (cdr path)) (list off (type-size t elem) (if array (array-count t ty) 1))
+        (member-row t elem off (cdr path)))))
+
+  ;; Answer one "Type", "Type.member.path" or "Enum:NAME" query.
+  (def- query-row ((t str) (q str)) -> (list i64)
+    (let ((dot (s/index-of q ".")) (colon (s/index-of q ":")))
+      (cond
+        ((fx>= colon 0)
+         (let ((ty (find-typedef t (sub q 0 colon) 0)))
+           (list (or (attr-int t (find-child t ty (entry-depth t ty) "enumerator" (sub q (fx+ colon 1) (len q)))
+                               "DW_AT_const_value") -1) 0 0)))
+        ((fx< dot 0) (list 0 (type-size t (find-typedef t q 0)) 1))
+        (t (member-row t (find-typedef t (sub q 0 dot) 0) 0 (s/split-str (sub q (fx+ dot 1) (len q)) "."))))))
+
+  ;; Space-separated numbers.
+  (def- join-nums ((xs (list i64)) (acc str)) -> str
+    (if (null xs) acc (join-nums (cdr xs) (cat acc " " (str (car xs))))))
+
+  ;; One "query offset size count" line per query. Unknown names stop the test.
+  (def layout-rows ((t str) (queries (list str))) -> str
+    (if (null queries) ""
+      (cat (car queries) (join-nums (query-row t (car queries)) "") "\n" (layout-rows t (cdr queries))))))

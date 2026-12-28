@@ -1,0 +1,467 @@
+;;; Fake CUDA driver that records every call the real dispatchers make, in order, with the exact bytes
+;;; of each kernel parameter. The trace also covers the return code, error text, payload, errno,
+;;; floating-point flags, stamped slots and graph-capture handles, so a frame that drops a launch, swaps
+;;; a parameter or checks something in a different order changes the digest.
+
+(module w28_pure_drivers.frame_trace_core
+  (export TraceCtx tracectx-st tracectx-ptx
+          ctx-open tr! run! run-verb! capture! arm! slot! handle with-handle check! fixnum
+          off size count get-num get-ptr put-num! put-ptr! fill-fns! install-fakes! reset-loads! check-loads
+          seen? trace-len trace-hash trace-text native-text native-zeros native-free
+          W-FAIL-LAUNCH W-FAIL-H2D W-LOAD-MODE W-FAIL-FN W-NULL-FN)
+
+  (import str :as s)
+
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-calloc "calloc" ((count u64) (width u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-dlopen "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
+  (extern-c c-dlsym "dlsym" ((handle c-ptr) (name c-str)) -> c-ptr)
+  (extern-c c-feclear "feclearexcept" ((excepts i32)) -> i32)
+  (extern-c c-fetest "fetestexcept" ((excepts i32)) -> i32)
+  (extern-c cell-set "w28_cell_set" ((p u64)) -> i64)
+  (extern-c cell-get "w28_cell_get" () -> u64)
+  (extern-c fnv1a "w28_fnv1a" ((p c-ptr) (n i64)) -> i64)
+  (extern-c make-handle "cmn_as_make_handle" ((slot i64) (gen i64)) -> i64)
+  (extern-c dtype-size "cmn_as_dtype_size" ((dt i64)) -> i64)
+
+  ;; The four dispatchers under test. The build gives these static functions external linkage.
+  (extern-c d-c1d "w28_rt_cuda_conv1d_try_dispatch"
+    ((st c-ptr) (verb c-ptr) (toks c-ptr) (ntoks i32) (pl c-ptr) (psz u64) (ec c-ptr) (eb c-ptr) (esz u64)) -> i32)
+  (extern-c d-wh "w28_rt_cuda_whisper_try_dispatch"
+    ((st c-ptr) (verb c-ptr) (toks c-ptr) (ntoks i32) (pl c-ptr) (psz u64) (ec c-ptr) (eb c-ptr) (esz u64)) -> i32)
+  (extern-c d-om "w28_rt_cuda_omni_try_dispatch"
+    ((st c-ptr) (verb c-ptr) (toks c-ptr) (ntoks i32) (pl c-ptr) (psz u64) (ec c-ptr) (eb c-ptr) (esz u64)) -> i32)
+  (extern-c d-ot "w28_rt_cuda_omni_talker_try_dispatch"
+    ((st c-ptr) (verb c-ptr) (toks c-ptr) (ntoks i32) (pl c-ptr) (psz u64) (ec c-ptr) (eb c-ptr) (esz u64)) -> i32)
+
+  ;; Runtime state, member layout, slot handles by name, driver words, errno address and build kind.
+  (struct TraceCtx (st int) (layout (map str (list i64))) (handles (map str str)) (words int) (errno int) (ptx bool))
+
+  ;; Driver words, 8 bytes each. Callbacks and cases share them through the state cell.
+  (def W-LAUNCH-N () -> i64 0)
+  (def W-FAIL-LAUNCH () -> i64 1)
+  (def W-H2D-N () -> i64 2)
+  (def W-FAIL-H2D () -> i64 3)
+  (def W-FN-N () -> i64 4)
+  (def W-FAIL-FN () -> i64 5)
+  (def W-NULL-FN () -> i64 6)
+  (def W-LOAD-MODE () -> i64 7)
+  (def W-LOAD-N () -> i64 8)
+  (def W-UNLOAD-N () -> i64 9)
+  (def W-NEXT-ALLOC () -> i64 10)
+  (def W-TRACE () -> i64 11)
+  (def W-TRACE-N () -> i64 12)
+  (def W-SEEN () -> i64 13)
+  (def W-WIDTHS () -> i64 14)
+  (def W-SLOT-N () -> i64 15)
+  (def W-EPOCH () -> i64 16)
+  (def W-CALLS-IN () -> i64 17)
+  (def W-CALLS-OUT () -> i64 18)
+  (def W-WORDS () -> i64 19)
+
+  ;; Room for the whole trace, and for one flag per fake kernel address.
+  (def- TRACE-CAP () -> i64 1048576)
+  (def- SEEN-CAP () -> i64 700)
+
+  ;; Fail the driver on a broken assertion.
+  (def check! ((ok bool) (label str)) -> bool
+    (if ok t (error (cat "frame trace: " label))))
+
+  ;; Exact-size zeroed allocation.
+  (def native-zeros ((count int) (width int)) -> int !ffi
+    (let ((p (c-calloc count width))) (if (= p 0) (error "calloc failed") p)))
+
+  ;; Exact-size allocation whose bytes stay undefined until someone writes them.
+  (def- c-buffer ((n int)) -> int !ffi
+    (let ((p (c-malloc n))) (if (= p 0) (error "malloc failed") p)))
+
+  ;; Release one allocation.
+  (def native-free ((p int)) -> bool !ffi (c-free p))
+
+  ;; Copy of a string with its terminator, in its own allocation.
+  (def native-text ((s str)) -> int !ffi
+    (let ((p (c-buffer (+ (len s) 1))))
+      (ffi-write-bytes p (len s) s)
+      (ffi-write-u8 p (len s) 0)
+      p))
+
+  ;; ---- Driver words ----
+
+  (def- word ((w int) (i i64)) -> int !ffi (ffi-read-u64 w (fx* i 8)))
+  (def- set-word! ((w int) (i i64) (v int)) -> bool !ffi (ffi-write-u64 w (fx* i 8) v))
+
+  ;; Add 1 to a counter and return the new value.
+  (def- bump! ((w int) (i i64)) -> int !ffi
+    (let ((v (+ (word w i) 1))) (set-word! w i v) v))
+
+  ;; ---- Trace text ----
+
+  ;; An integer that fits in a fixnum. A larger one stops the test.
+  (def fixnum ((v any)) -> i64 (fx+ v 0))
+
+  ;; One lowercase hexadecimal digit.
+  (def- nibble ((v int)) -> str (let ((n (fixnum (u64-and v 15)))) (sub "0123456789abcdef" n (fx+ n 1))))
+
+  ;; The low n digits of v.
+  (def- hex ((v int) (n i64)) -> str
+    (if (fx= n 0) "" (cat (hex (u64-shr v 4) (fx- n 1)) (nibble v))))
+
+  ;; Sixteen digits, as the trace writes addresses, digests and 64-bit parameters.
+  (def- hex16 ((v int)) -> str (hex v 16))
+
+  ;; Append text to the trace of the driver words w.
+  (def- append! ((w int) (text str)) -> bool !ffi
+    (let ((n (word w (W-TRACE-N))))
+      (check! (< (+ n (len text)) (TRACE-CAP)) "trace buffer is full")
+      (ffi-write-bytes (+ (word w (W-TRACE)) n) (len text) text)
+      (set-word! w (W-TRACE-N) (+ n (len text)))))
+
+  ;; Append text to the trace.
+  (def tr! ((x TraceCtx) (text str)) -> bool !ffi (append! (tracectx-words x) text))
+
+  ;; Digest of n bytes as an unsigned number.
+  (def- digest ((p int) (n int)) -> int !ffi (u64 (fnv1a p n)))
+
+  ;; ---- Fake CUDA driver ----
+
+  ;; Count a callback that finished. The runtime turns an error inside a callback into the result 0,
+  ;; so run-once! compares the two counts.
+  (def- done! ((w int) (rc i64)) -> i64 !ffi (bump! w (W-CALLS-OUT)) rc)
+
+  ;; Record a callback's text.
+  (def- enter! ((text str)) -> int !ffi
+    (let ((w (cell-get))) (bump! w (W-CALLS-IN)) (append! w text) w))
+
+  ;; Parameter kinds of the current launch: segment k of the semicolon-separated list.
+  (def- widths-at ((ks (list str)) (k int)) -> str
+    (cond ((null ks) "") ((= k 0) (car ks)) (t (widths-at (cdr ks) (- k 1)))))
+
+  ;; Values behind a parameter array, 8 bytes for each "p" and 4 for each "i".
+  (def- params-text ((params int) (kinds str) (i i64)) -> str !ffi
+    (if (fx= i (len kinds)) ""
+      (let ((p (ffi-read-ptr params (fx* i 8))))
+        (cat (if (fx= (byte kinds i) 112) (hex16 (ffi-read-u64 p 0)) (hex (ffi-read-u32 p 0) 8))
+             "," (params-text params kinds (fx+ i 1))))))
+
+  ;; Decimal forms of three comma-separated numbers.
+  (def- triple ((a i64) (b i64) (c i64)) -> str (cat (str a) "," (str b) "," (str c)))
+
+  ;; "1" for a non-NULL pointer.
+  (def- set-flag ((p int)) -> str (if (= p 0) "0" "1"))
+
+  ;; cuLaunchKernel. Fake kernel addresses are small numbers, so the trace can name them.
+  (def- fk-launch ((f int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (smem i64)
+                   (stream int) (params int) (extra int)) -> i64 !ffi
+    (let* ((w (enter! "")) (n (word w (W-LAUNCH-N)))
+           (kinds (widths-at (s/split-str (or (ffi-read-cstr (word w (W-WIDTHS)) 4096) "") ";") n)))
+      (if (< f (SEEN-CAP)) (ffi-write-u8 (word w (W-SEEN)) f 1) nil)
+      (append! w (cat " launch fn=" (str f) " g=" (triple gx gy gz) " b=" (triple bx by bz) " smem=" (str smem)
+                      " s=" (set-flag stream) " x=" (set-flag extra) " p=" (params-text params kinds 0)))
+      (set-word! w (W-LAUNCH-N) (+ n 1))
+      (done! w (if (= (word w (W-FAIL-LAUNCH)) (+ n 1)) 719 0))))
+
+  ;; Record one upload with the digest of its bytes.
+  (def- upload ((d int) (src int) (n int)) -> i64 !ffi
+    (let* ((w (enter! (cat " h2d=" (hex16 d) "/" (str n) "/" (hex16 (digest src n))))) (k (bump! w (W-H2D-N))))
+      (done! w (if (= (word w (W-FAIL-H2D)) k) 718 0))))
+
+  (def- fk-h2d ((d int) (src int) (n int)) -> i64 !ffi (upload d src n))
+  (def- fk-h2d-async ((d int) (src int) (n int) (stream int)) -> i64 !ffi (upload d src n))
+
+  (def- fk-d2h-async ((d int) (src int) (n int) (stream int)) -> i64 !ffi
+    (ffi-memset d 0 n)
+    (done! (enter! (cat " d2h=" (hex16 src) "/" (str n))) 0))
+
+  (def- fk-memset8 ((d int) (v i64) (n int) (stream int)) -> i64 !ffi
+    (done! (enter! (cat " memset8=" (hex16 d) "/" (str (fxand v 255)) "/" (str n))) 0))
+
+  (def- fk-memset32 ((d int) (v i64) (n int) (stream int)) -> i64 !ffi
+    (done! (enter! (cat " memset32=" (hex16 d) "/" (str v) "/" (str n))) 0))
+
+  (def- fk-sync ((stream int)) -> i64 !ffi (done! (enter! " sync") 0))
+
+  (def- fk-unload ((m int)) -> i64 !ffi
+    (let ((w (enter! (cat " unload=" (str m))))) (bump! w (W-UNLOAD-N)) (done! w 0)))
+
+  ;; Hand out page-aligned addresses that no test dereferences.
+  (def- fk-alloc ((out int) (n int)) -> i64 !ffi
+    (let* ((w (cell-get)) (a (word w (W-NEXT-ALLOC))))
+      (enter! (cat " alloc=" (hex16 a) "/" (str n)))
+      (ffi-write-u64 out 0 a)
+      (set-word! w (W-NEXT-ALLOC) (+ a (u64-and (+ n 4095) 18446744073709547520)))
+      (done! w 0)))
+
+  (def- fk-free ((p int)) -> i64 !ffi (done! (enter! (cat " free=" (hex16 p))) 0))
+
+  ;; cuModuleLoadDataEx. Mode 1 reports an error and mode 2 returns no module.
+  (def- fk-load ((out int) (img int) (n i64) (opts int) (vals int)) -> i64 !ffi
+    (let* ((size (c-strlen img)) (w (cell-get)) (mode (word w (W-LOAD-MODE))))
+      (enter! (cat " load=" (hex16 (digest img size)) "/" (str size) "/" (str n) "/" (set-flag opts) "/" (set-flag vals)))
+      (bump! w (W-LOAD-N))
+      (ffi-write-ptr out 0 (if (= mode 2) 0 77))
+      (done! w (if (= mode 1) 200 0))))
+
+  (extern-c c-strlen "strlen" ((p c-ptr)) -> u64)
+
+  (def- fk-getfn ((out int) (m int) (name int)) -> i64 !ffi
+    (let* ((w (enter! (cat " getfn=" (str m) "/" (or (ffi-read-cstr name 4096) "")))) (k (bump! w (W-FN-N))))
+      (ffi-write-ptr out 0 (if (= (word w (W-NULL-FN)) k) 0 (+ 2000 k)))
+      (done! w (if (= (word w (W-FAIL-FN)) k) 500 0))))
+
+  (def- fk-attr ((v int) (a i64) (d i64)) -> i64 !ffi
+    (let ((w (enter! (cat " attr=" (str a) "/" (str d)))))
+      (put-int! v 0 4 (if (fx= a 97) 163840 108))
+      (done! w 0)))
+
+  ;; ---- Runtime structs ----
+
+  ;; Store the low `width` bytes of an unsigned value.
+  (def- put-int! ((p int) (off i64) (width i64) (v int)) -> bool !ffi
+    (cond ((fx= width 8) (ffi-write-u64 p off (u64 v)))
+          ((fx= width 0) nil)
+          (t (ffi-write-u8 p off (u64-and v 255))
+             (put-int! p (fx+ off 1) (fx- width 1) (u64-shr (u64 v) 8)))))
+
+  ;; Load `width` bytes as an unsigned value.
+  (def- get-int ((p int) (off i64) (width i64)) -> int !ffi
+    (cond ((fx= width 8) (ffi-read-u64 p off)) ((fx= width 4) (ffi-read-u32 p off))
+          (t (ffi-read-u8 p off))))
+
+  ;; Layout row of a member or constant.
+  (def- row ((x TraceCtx) (q str)) -> (list i64)
+    (or (map-get-or (tracectx-layout x) q nil) (error (cat "no layout for " q))))
+
+  ;; Byte offset of a member, or the value of an enumerator.
+  (def off ((x TraceCtx) (q str)) -> i64 (car (row x q)))
+  ;; Size of a type, of a member, or of one element of an array member.
+  (def size ((x TraceCtx) (q str)) -> i64 (car (cdr (row x q))))
+  ;; Elements of an array member.
+  (def count ((x TraceCtx) (q str)) -> i64 (car (cdr (cdr (row x q)))))
+
+  ;; Read or write a scalar member of the record at p.
+  (def get-num ((x TraceCtx) (p int) (q str)) -> int !ffi (get-int p (off x q) (size x q)))
+  (def put-num! ((x TraceCtx) (p int) (q str) (v int)) -> bool !ffi (put-int! p (off x q) (size x q) v))
+  (def get-ptr ((x TraceCtx) (p int) (q str)) -> int !ffi (ffi-read-ptr p (off x q)))
+  (def put-ptr! ((x TraceCtx) (p int) (q str) (v int)) -> bool !ffi (ffi-write-ptr p (off x q) v))
+
+  ;; Give every kernel of a table its own fake address, counting up from base.
+  (def- fill-next! ((p int) (n i64) (i i64) (base i64)) -> bool !ffi
+    (if (fx= i n) nil (progn (ffi-write-ptr p (fx* i 8) (fx+ base i)) (fill-next! p n (fx+ i 1) base))))
+  (def fill-fns! ((x TraceCtx) (p int) (q str) (base i64)) -> bool !ffi
+    (fill-next! (+ p (off x q)) (count x q) 0 base))
+
+  ;; Install one fake entry point.
+  (def- hook! ((x TraceCtx) (name str) (f int)) -> bool !ffi
+    (put-ptr! x (tracectx-st x) (cat "RtState.cu." name) f))
+
+  ;; Point the runtime's CUDA table at the callbacks above.
+  (def install-fakes! ((x TraceCtx)) -> bool !ffi
+    (hook! x "cuMemcpyHtoD_v2" (ffi-callback fk-h2d ((d u64) (src c-ptr) (n u64)) -> i32))
+    (hook! x "cuLaunchKernel"
+           (ffi-callback fk-launch ((f c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (smem u32)
+                                    (stream c-ptr) (params c-ptr) (extra c-ptr)) -> i32))
+    (hook! x "cuMemcpyDtoHAsync_v2" (ffi-callback fk-d2h-async ((d c-ptr) (src u64) (n u64) (stream c-ptr)) -> i32))
+    (hook! x "cuMemsetD8Async" (ffi-callback fk-memset8 ((d u64) (v u32) (n u64) (stream c-ptr)) -> i32))
+    (hook! x "cuMemsetD32Async" (ffi-callback fk-memset32 ((d u64) (v u32) (n u64) (stream c-ptr)) -> i32))
+    (hook! x "cuStreamSynchronize" (ffi-callback fk-sync ((stream c-ptr)) -> i32))
+    (hook! x "cuModuleUnload" (ffi-callback fk-unload ((m c-ptr)) -> i32))
+    (hook! x "cuMemAlloc_v2" (ffi-callback fk-alloc ((out c-ptr) (n u64)) -> i32))
+    (hook! x "cuMemFree_v2" (ffi-callback fk-free ((p u64)) -> i32))
+    (hook! x "cuMemcpyHtoDAsync_v2" (ffi-callback fk-h2d-async ((d u64) (src c-ptr) (n u64) (stream c-ptr)) -> i32))
+    (hook! x "cuModuleLoadDataEx"
+           (ffi-callback fk-load ((out c-ptr) (img c-ptr) (n u32) (opts c-ptr) (vals c-ptr)) -> i32))
+    (hook! x "cuModuleGetFunction" (ffi-callback fk-getfn ((out c-ptr) (m c-ptr) (name c-ptr)) -> i32))
+    (hook! x "cuDeviceGetAttribute" (ffi-callback fk-attr ((v c-ptr) (a i32) (d i32)) -> i32)))
+
+  ;; ---- Tensor slots ----
+
+  ;; Handle text of a named slot, as a request spells it.
+  (def handle ((x TraceCtx) (name str)) -> str
+    (or (map-get-or (tracectx-handles x) name nil) (error (cat "no slot named " name))))
+
+  ;; Fill the next slot with a CUDA tensor of n elements, and return its handle text. Each slot has a
+  ;; 4 GiB window of device addresses.
+  (def slot! ((x TraceCtx) (dtype str) (n int)) -> str !ffi
+    (let* ((k (bump! (tracectx-words x) (W-SLOT-N))) (dt (off x (cat "RtDtype:" dtype)))
+           (p (+ (tracectx-st x) (off x "RtState.slots") (* k (size x "RtSlot")))) (bytes (* n (dtype-size dt))))
+      (check! (< k 256) "too many slots")
+      (ffi-memset p 0 (size x "RtSlot"))
+      (put-num! x p "RtSlot.in_use" 1)
+      (put-num! x p "RtSlot.gen" 1)
+      (put-num! x p "RtSlot.is_cuda" 1)
+      (put-num! x p "RtSlot.dtype" dt)
+      (put-num! x p "RtSlot.numel" n)
+      (put-num! x p "RtSlot.nbytes" bytes)
+      (put-num! x p "RtSlot.alloc_bytes" bytes)
+      (put-num! x p "RtSlot.dev_ptr" (+ 139637976727552 (* k 4294967296)))
+      (str (make-handle k 1))))
+
+  ;; Add a named slot to the context.
+  (def with-handle ((x TraceCtx) (name str) (dtype str) (n int)) -> TraceCtx !ffi
+    (tracectx-with-handles x (put (tracectx-handles x) name (slot! x dtype n))))
+
+  ;; ---- One dispatcher call ----
+
+  ;; Open or close graph capture on graph 1. Opening it drops the handles of the previous capture.
+  (def capture! ((x TraceCtx) (on bool)) -> bool !ffi
+    (let* ((st (tracectx-st x)) (g (+ st (off x "RtState.cgraphs") (size x "RtCudaGraph"))))
+      (put-num! x st "RtState.cu.is_capturing" (if on 1 0))
+      (if on
+        (progn
+          (put-num! x st "RtState.cu.capturing_gid" 1)
+          (c-free (get-ptr x g "RtCudaGraph.flash_handles"))
+          (ffi-memset g 0 (size x "RtCudaGraph"))
+          t)
+        t)))
+
+  ;; Make the next call fail in the way that word i selects.
+  (def arm! ((x TraceCtx) (i i64) (v i64)) -> bool !ffi (set-word! (tracectx-words x) i v))
+
+  ;; Copy each argument into its own allocation and store the addresses in the token array.
+  (def- store-tokens! ((toks int) (args (list int)) (i i64)) -> bool !ffi
+    (if (null args) nil (progn (ffi-write-ptr toks (fx* i 8) (car args)) (store-tokens! toks (cdr args) (fx+ i 1)))))
+
+  ;; Native copies of the request words. "$name" stands for the handle of a named slot.
+  (def- token-texts ((x TraceCtx) (args (list str))) -> (list int) !ffi
+    (if (null args) nil
+      (let ((a (car args)))
+        (cons (native-text (if (s/starts-with a "$") (handle x (sub a 1 (len a))) a)) (token-texts x (cdr args))))))
+
+  ;; Free a list of allocations.
+  (def- free-all ((ps (list int))) -> bool !ffi
+    (if (null ps) nil (progn (c-free (car ps)) (free-all (cdr ps)))))
+
+  ;; Slots from i on that carry the runtime's epoch. A verb that waits for the device moves that epoch on.
+  (def- stamped-text ((x TraceCtx) (i int) (n int) (epoch int)) -> str !ffi
+    (if (> i n) ""
+      (let ((p (+ (tracectx-st x) (off x "RtState.slots") (* i (size x "RtSlot")))))
+        (cat (if (= (get-num x p "RtSlot.last_use_epoch") epoch) (cat (str i) ",") "")
+             (stamped-text x (+ i 1) n epoch)))))
+
+  ;; Handles in an array of n 64-bit words.
+  (def- handles-text ((p int) (i int) (n int)) -> str !ffi
+    (if (= i n) "" (cat (str (ffi-read-u64 p (* i 8))) "," (handles-text p (+ i 1) n))))
+
+  ;; Handles that the open capture recorded, or "" outside a capture.
+  (def- captured-text ((x TraceCtx)) -> str !ffi
+    (let ((st (tracectx-st x)))
+      (if (= (get-num x st "RtState.cu.is_capturing") 0) ""
+        (let ((g (+ st (off x "RtState.cgraphs")
+                    (* (get-num x st "RtState.cu.capturing_gid") (size x "RtCudaGraph")))))
+          (cat " capture=" (handles-text (get-ptr x g "RtCudaGraph.flash_handles") 0
+                                         (get-num x g "RtCudaGraph.n_flash_handles")))))))
+
+  ;; Zero the counters of one call, or the injected failures after it.
+  (def- clear-words! ((w int) (ws (list i64))) -> bool !ffi
+    (if (null ws) nil (progn (set-word! w (car ws) 0) (clear-words! w (cdr ws)))))
+
+  ;; Call dispatcher fam: 0 conv1d, 1 whisper, 2 omni, 3 omni talker.
+  (def- dispatch ((x TraceCtx) (fam i64) (verb int) (toks int) (n i64) (pl int) (ec int) (eb int)) -> i64 !ffi
+    (let ((st (tracectx-st x)))
+      (cond ((fx= fam 0) (d-c1d st verb toks n pl 256 ec eb 512))
+            ((fx= fam 1) (d-wh st verb toks n pl 256 ec eb 512))
+            ((fx= fam 2) (d-om st verb toks n pl 256 ec eb 512))
+            (t (d-ot st verb toks n pl 256 ec eb 512)))))
+
+  ;; Native string of at most n bytes with its terminator.
+  (def- text-at ((p int) (n i64)) -> str !ffi (or (ffi-read-cstr p n) ""))
+
+  ;; Record one dispatcher call. Returns true if it succeeded and launched something.
+  (def- run-once! ((x TraceCtx) (name str) (fam i64) (verb int) (widths str) (args (list str))) -> bool !ffi
+    (let* ((st (tracectx-st x)) (w (tracectx-words x))
+           (texts (token-texts x (cons "1" (cons "EXT" args))))
+           (n (fx+ (length args) 3)) (toks (c-buffer (fx* n 8)))
+           (kinds (native-text widths)) (pl (native-zeros 256 1)) (ec (native-zeros 64 1)) (eb (native-zeros 512 1))
+           (epoch (+ (bump! w (W-EPOCH)) 1000)) (before (get-num x st "RtState.cuda_launches")))
+      (store-tokens! toks (cons (car texts) (cons (car (cdr texts)) (cons verb (cdr (cdr texts))))) 0)
+      (ffi-write-bytes pl 256 "SENTINEL")
+      (clear-words! w (list (W-LAUNCH-N) (W-H2D-N) (W-FN-N) (W-CALLS-IN) (W-CALLS-OUT)))
+      (set-word! w (W-WIDTHS) kinds)
+      (put-num! x st "RtState.comp_epoch" epoch)
+      (tr! x (cat name ":"))
+      (put-int! (tracectx-errno x) 0 4 42)
+      (c-feclear -1)
+      (let* ((rc (dispatch x fam verb toks n pl ec eb))
+             (en (ffi-read-i32 (tracectx-errno x) 0))
+             (flags (c-fetest -1))
+             (launched (- (get-num x st "RtState.cuda_launches") before))
+             ;; The staged-upload helper times a failed copy with floating-point division, and whether
+             ;; that division is inexact depends on the compiler. The dispatch behavior doesn't.
+             (fp (if (equal name "om-loadw4-fail-upload") 0 flags)))
+        (check! (= (word w (W-CALLS-IN)) (word w (W-CALLS-OUT))) (cat name ": a fake driver call failed"))
+        (tr! x (cat " rc=" (str rc) " ec=[" (text-at ec 64) "] eb=[" (text-at eb 512) "] pl=[" (text-at pl 256)
+                    "] errno=" (str en) " fp=" (str fp) " launches=" (str launched)
+                    " poisoned=" (str (get-num x st "RtState.poisoned"))
+                    " stamped=" (stamped-text x 1 (word w (W-SLOT-N)) (get-num x st "RtState.comp_epoch")) (captured-text x) "\n"))
+        (clear-words! w (list (W-FAIL-LAUNCH) (W-FAIL-H2D) (W-LOAD-MODE) (W-FAIL-FN) (W-NULL-FN)))
+        (free-all (append (list toks kinds pl ec eb) texts))
+        (and (fx= rc 1) (> launched 0)))))
+
+  ;; Record a call whose verb is a native pointer. Repeat every successful device command under capture,
+  ;; so the digest pins each verb's capture count and handles rather than one example per family.
+  (def run-verb! ((x TraceCtx) (name str) (fam i64) (verb int) (widths str) (args (list str))) -> bool !ffi
+    (if (and (run-once! x name fam verb widths args)
+             (= (get-num x (tracectx-st x) "RtState.cu.is_capturing") 0))
+      (progn
+        (capture! x t)
+        (run-once! x (cat name "-capture") fam verb widths args)
+        (capture! x nil))
+      nil))
+
+  ;; Record a call. `args` holds the request words after the verb, separated by spaces.
+  (def run! ((x TraceCtx) (name str) (fam i64) (verb str) (widths str) (args str)) -> bool !ffi
+    (let ((v (native-text verb)))
+      (run-verb! x name fam v widths (s/split-ws args))
+      (c-free v)))
+
+  ;; ---- Totals ----
+
+  ;; Forget the module loads and unloads so far.
+  (def reset-loads! ((x TraceCtx)) -> bool !ffi (clear-words! (tracectx-words x) (list (W-LOAD-N) (W-UNLOAD-N))))
+
+  ;; Compare the module traffic since the last reset with the expected counts. Only a build with generated
+  ;; PTX loads modules. Returns whether this is one.
+  (def check-loads ((x TraceCtx) (tag str) (loads i64) (fns i64) (unloads i64)) -> bool !ffi
+    (let ((w (tracectx-words x)))
+      (if (tracectx-ptx x)
+        (check! (and (= (word w (W-LOAD-N)) loads) (= (word w (W-FN-N)) fns) (= (word w (W-UNLOAD-N)) unloads))
+                (cat tag ": unexpected module traffic"))
+        t)
+      (reset-loads! x)
+      (tracectx-ptx x)))
+
+  ;; Whether kernel k launched at least once.
+  (def seen? ((x TraceCtx) (k i64)) -> bool !ffi (= (ffi-read-u8 (word (tracectx-words x) (W-SEEN)) k) 1))
+
+  ;; Length, digest and text of the trace.
+  (def trace-len ((x TraceCtx)) -> int !ffi (word (tracectx-words x) (W-TRACE-N)))
+  (def trace-hash ((x TraceCtx)) -> str !ffi (hex16 (digest (word (tracectx-words x) (W-TRACE)) (trace-len x))))
+  (def trace-text ((x TraceCtx)) -> str !ffi (ffi-read-str (word (tracectx-words x) (W-TRACE)) (trace-len x)))
+
+  ;; ---- Setup ----
+
+  ;; Parse "query offset size count" lines.
+  (def- parse-layout ((lines (list str)) (acc (map str (list i64)))) -> (map str (list i64))
+    (cond ((null lines) acc)
+          ((equal (car lines) "") (parse-layout (cdr lines) acc))
+          (t (let ((ws (s/split-ws (car lines))))
+               (parse-layout (cdr lines)
+                             (put acc (car ws) (list (s/parse-uint (nth 1 ws)) (s/parse-uint (nth 2 ws))
+                                                     (s/parse-uint (nth 3 ws)))))))))
+
+  ;; Address of this thread's errno. The C libraries name its accessor differently.
+  (def- errno-addr () -> int !ffi
+    (let* ((self (c-dlopen 0 1)) (a (c-dlsym self "__errno_location")) (f (if (= a 0) (c-dlsym self "__error") a)))
+      (check! (not (= f 0)) "no errno accessor")
+      (call-c-fn (c-fn () -> c-ptr) f)))
+
+  ;; Allocate the runtime state and the driver words, each in its own block.
+  (def ctx-open ((layout str) (ptx bool)) -> TraceCtx !ffi
+    (let* ((rows (parse-layout (s/split-lines layout) (map))) (words (native-zeros (W-WORDS) 8))
+           (st (native-zeros 1 (nth 1 (map-get-or rows "RtState" (list 0 0 0))))))
+      (set-word! words (W-TRACE) (c-buffer (TRACE-CAP)))
+      (set-word! words (W-SEEN) (native-zeros (SEEN-CAP) 1))
+      (set-word! words (W-NEXT-ALLOC) 123145302310912)
+      (cell-set words)
+      (make-TraceCtx st rows (map) words (errno-addr) ptx))))

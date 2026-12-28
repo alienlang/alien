@@ -1,0 +1,394 @@
+;;; Call every exported entry point of the Batch 1 host library against the fake CUDA driver: sizing, all
+;;; 43 kernels, argument guards, exact driver errors, deferred cancellation and context-stack balance.
+;;; Every check keeps its step number, which the driver prints when it fails.
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-create "pthread_create" ((thread c-ptr) (attrs c-ptr) (body c-ptr) (arg c-ptr)) -> i32)
+(extern-c c-join "pthread_join" ((thread u64) (result c-ptr)) -> i32)
+(extern-c c-expf "expf" ((x f32)) -> f32)
+(extern-c c-fmaf "fmaf" ((x f32) (y f32) (z f32)) -> f32)
+(extern-c c-rintf "rintf" ((x f32)) -> f32)
+(extern-c cancel-entry "cancel_b1_entry" () -> c-ptr)
+
+(extern-c fake-cfg! "fake_b1_cfg"
+  ((maj i32) (min i32) (dver i32) (tma i32) (attr i32) (memset i32) (pop-at i32)) -> void)
+(extern-c fake-extra! "fake_b1_extra" ((launch i32) (dev i32) (load i32) (dev-attr i32)) -> void)
+(extern-c fake-ctxerr! "fake_b1_ctxerr" ((stream-ctx i32) (ctx-id i32) (init i32) (ctx-get i32)) -> void)
+(extern-c fake-reset! "fake_b1_reset" () -> void)
+(extern-c fake-stat "fake_b1_stat" ((k i32)) -> i32)
+(extern-c fake-depth "fake_b1_depth" () -> i32)
+(extern-c fake-last-fn "fake_b1_last_fn" () -> c-ptr)
+(extern-c fake-last-grid! "fake_b1_last_grid" ((gx c-ptr) (gy c-ptr) (gz c-ptr) (bx c-ptr) (by c-ptr)) -> void)
+
+(extern-c lse-floats "alien_h100_flash_decode_lse_floats" ((b i32) (hq i32) (s i32)) -> i64)
+(extern-c qkv-floats "alien_h100_qkv_rope_bwd_workspace_floats" ((hq i32) (hkv i32) (d i32)) -> i64)
+(extern-c swiglu-floats "alien_h100_swiglu_bwd_workspace_floats" ((m i32) (h i32)) -> i64)
+(extern-c pick-splits "alien_h100_kvq_decode_pick_splits" ((b i32) (hkv i32) (blocks i32)) -> i32)
+(extern-c flash-decode "alien_h100_flash_decode"
+  ((q c-ptr) (k c-ptr) (v c-ptr) (table c-ptr) (o c-ptr) (part-o c-ptr) (part-lse c-ptr)
+   (b i32) (hq i32) (hkv i32) (tkv i32) (s i32) (page-size i32) (max-pages i32) (num-pages i32)
+   (scale f32) (fp16 i32) (paged i32) (stream c-ptr)) -> i32)
+(extern-c quant-tensor "alien_h100_fp8_quant_tensor"
+  ((x c-ptr) (q c-ptr) (bits c-ptr) (amax c-ptr) (scale c-ptr) (inv c-ptr) (n i64) (stream c-ptr)) -> i32)
+(extern-c quant-rowwise "alien_h100_fp8_quant_rowwise"
+  ((x c-ptr) (q c-ptr) (inv c-ptr) (m i32) (k i32) (stream c-ptr)) -> i32)
+(extern-c quant-transpose "alien_h100_fp8_quant_transpose"
+  ((x c-ptr) (q c-ptr) (qt c-ptr) (bits c-ptr) (amax c-ptr) (scale c-ptr) (inv c-ptr)
+   (m i32) (k i32) (write-q i32) (stream c-ptr)) -> i32)
+(extern-c dequant "alien_h100_fp8_dequant" ((q c-ptr) (inv c-ptr) (out c-ptr) (n i64) (stream c-ptr)) -> i32)
+(extern-c wgmma-gemm "alien_h100_fp8_wgmma_gemm"
+  ((a c-ptr) (b c-ptr) (c c-ptr) (sa c-ptr) (sb c-ptr) (m i32) (n i32) (k i32) (stream c-ptr)) -> i32)
+(extern-c qkv-fwd "alien_h100_qkv_rope_fwd"
+  ((qkv c-ptr) (cos c-ptr) (sin c-ptr) (wq c-ptr) (wk c-ptr) (q c-ptr) (k c-ptr) (v c-ptr) (q-rstd c-ptr)
+   (k-rstd c-ptr) (tokens i32) (hq i32) (hkv i32) (d i32) (qkn i32) (save i32) (stream c-ptr)) -> i32)
+(extern-c qkv-bwd "alien_h100_qkv_rope_bwd"
+  ((qkv c-ptr) (cos c-ptr) (sin c-ptr) (wq c-ptr) (wk c-ptr) (q-rstd c-ptr) (k-rstd c-ptr) (dq c-ptr) (dk c-ptr)
+   (dv c-ptr) (dqkv c-ptr) (dwq c-ptr) (dwk c-ptr) (part c-ptr) (part-elems i64)
+   (tokens i32) (hq i32) (hkv i32) (d i32) (qkn i32) (stream c-ptr)) -> i32)
+(extern-c swiglu-fwd "alien_h100_swiglu_fwd"
+  ((gu c-ptr) (bias c-ptr) (y c-ptr) (m i32) (h i32) (act i32) (has-bias i32) (stream c-ptr)) -> i32)
+(extern-c swiglu-bwd "alien_h100_swiglu_bwd"
+  ((gu c-ptr) (bias c-ptr) (dy c-ptr) (dgu c-ptr) (dbias c-ptr) (part c-ptr) (part-elems i64)
+   (m i32) (h i32) (act i32) (has-bias i32) (stream c-ptr)) -> i32)
+(extern-c kvq-write "alien_h100_kvq_write"
+  ((k-new c-ptr) (v-new c-ptr) (k-cache c-ptr) (v-cache c-ptr) (k-scales c-ptr) (v-scales c-ptr) (slots c-ptr)
+   (tokens i32) (hkv i32) (page-size i32) (num-pages i32) (fp8 i32) (stream c-ptr)) -> i32)
+(extern-c kvq-decode "alien_h100_kvq_decode"
+  ((q c-ptr) (k-cache c-ptr) (v-cache c-ptr) (k-scales c-ptr) (v-scales c-ptr) (table c-ptr) (lens c-ptr)
+   (o c-ptr) (part-o c-ptr) (part-lse c-ptr) (b i32) (hq i32) (hkv i32) (blocks i32) (num-pages i32) (s i32)
+   (scale f32) (fp8 i32) (stream c-ptr)) -> i32)
+
+;; Device addresses that nothing dereferences, 64 KiB apart, and one stream handle.
+(def- dev-a () -> i64 65536)
+(def- dev-b () -> i64 131072)
+(def- dev-c () -> i64 196608)
+(def- dev-d () -> i64 262144)
+(def- dev-e () -> i64 327680)
+(def- dev-f () -> i64 393216)
+(def- dev-g () -> i64 458752)
+(def- dev-h () -> i64 524288)
+(def- dev-i () -> i64 589824)
+(def- dev-j () -> i64 655360)
+(def- dev-k () -> i64 720896)
+(def- dev-l () -> i64 786432)
+(def- dev-m () -> i64 851968)
+(def- dev-n () -> i64 917504)
+(def- STREAM () -> i64 21845)
+
+;; Stop at the first failed step.
+(def- chk! ((step i64) (ok bool)) -> bool
+  (if ok t (error (cat "B1_ABI_FAIL step=" (str step)))))
+
+;; a when on, else NULL.
+(def- when-on ((on bool) (a i64)) -> i64 (if on a 0))
+
+;; ---- Sizing and the first two suites ----
+
+;; Valid sizes are positive, and bad dimensions give 0.
+(def- check-sizing! () -> bool !ffi
+  (chk! 1 (= (lse-floats 2 32 4) 512))
+  (chk! 2 (and (= (lse-floats 0 32 4) 0) (= (lse-floats 2 32 257) 0)))
+  (chk! 3 (and (> (qkv-floats 8 2 128) 0) (= (qkv-floats 8 2 64) 0)))
+  (chk! 4 (and (> (swiglu-floats 128 512) 0) (> (swiglu-floats 1 1073741824) 1073741824)))
+  (chk! 5 (= (swiglu-floats 128 9) 0))
+  (chk! 6 (and (> (pick-splits 2 4 128) 0) (= (pick-splits 0 4 128) 0))))
+
+;; Flash-Decode with dense (pg 0) or paged (pg 1) keys and values.
+(def- decode ((fp16 i64) (pg i64)) -> i64 !ffi
+  (let ((on (fx= pg 1)))
+    (flash-decode (dev-a) (dev-b) (dev-c) (when-on on (dev-d)) (dev-e) (dev-f) (dev-g) 2 16 4 144 4 (if on 48 0) (if on 3 0) (if on 6 0)
+                  0.088 fp16 pg (STREAM))))
+
+;; Suite 1, all 6 kernels: a misaligned query, too many splits and a short page table are refused.
+(def- check-flash! () -> bool !ffi
+  (chk! 10 (fx= (decode 0 0) 0))
+  (chk! 11 (fx= (decode 0 1) 0))
+  (chk! 12 (fx= (decode 1 0) 0))
+  (chk! 13 (fx= (decode 1 1) 0))
+  (chk! 14 (fx= (flash-decode (fx+ (dev-a) 2) (dev-b) (dev-c) 0 (dev-e) (dev-f) (dev-g) 2 16 4 144 4 0 0 0 0.1 0 0 (STREAM)) 1))
+  (chk! 15 (fx= (flash-decode (dev-a) (dev-b) (dev-c) 0 (dev-e) (dev-f) (dev-g) 2 16 4 144 257 0 0 0 0.1 0 0 (STREAM)) 1))
+  (chk! 16 (fx= (flash-decode (dev-a) (dev-b) (dev-c) (dev-d) (dev-e) (dev-f) (dev-g) 2 16 4 200 4 16 3 6 0.1 0 1 (STREAM)) 1)))
+
+;; Whether the last launch ran the named kernel.
+(def- last-fn? ((name str)) -> bool !ffi (equal (ffi-read-cstr (fake-last-fn) 64) name))
+
+;; One 32-bit word that the callee must write.
+(def- out-word () -> int !ffi
+  (let ((p (c-malloc 4))) (if (= p 0) (error "malloc failed") p)))
+
+;; Grid width and block width of the last launch. Each output has its own exact-size block.
+(def- last-grid () -> (pair int int) !ffi
+  (let ((gx (out-word)) (gy (out-word)) (gz (out-word)) (bx (out-word)) (by (out-word)))
+    (fake-last-grid! gx gy gz bx by)
+    (let ((r (cons (ffi-read-u32 gx 0) (ffi-read-u32 bx 0))))
+      (c-free gx)
+      (c-free gy)
+      (c-free gz)
+      (c-free bx)
+      (c-free by)
+      r)))
+
+;; Quantize n values.
+(def- quant ((n i64)) -> i64 !ffi (quant-tensor (dev-a) (dev-b) (dev-c) (dev-d) (dev-e) (dev-f) n (STREAM)))
+
+;; FP8 matrix product of the given shape.
+(def- gemm ((m i64) (n i64) (k i64)) -> i64 !ffi (wgmma-gemm (dev-a) (dev-b) (dev-c) (dev-d) (dev-e) m n k (STREAM)))
+
+;; Suite 2, all 9 kernels. The product needs two 64-byte aligned tensor maps and one shared-memory opt-in
+;; of 196736 bytes. A second product on the same device reuses that opt-in.
+(def- check-fp8! () -> bool !ffi
+  (chk! 20 (fx= (quant 0) 0))
+  (chk! 21 (fx= (quant 1031) 0))
+  (chk! 22 (and (fx= (quant-rowwise (dev-a) (dev-b) (dev-c) 32 1024 (STREAM)) 0) (last-fn? "k_h100_fp8_quant_rowwise_reg_8_32_4")))
+  (chk! 23 (and (fx= (quant-rowwise (dev-a) (dev-b) (dev-c) 32 4096 (STREAM)) 0) (last-fn? "k_h100_fp8_quant_rowwise_reg_1_256_2")))
+  (chk! 24 (and (fx= (quant-rowwise (dev-a) (dev-b) (dev-c) 16 11008 (STREAM)) 0) (last-fn? "k_h100_fp8_quant_rowwise_general_bf16")))
+  (chk! 25 (fx= (quant-transpose (dev-a) (dev-b) (dev-c) (dev-d) (dev-e) (dev-f) (dev-g) 128 256 1 (STREAM)) 0))
+  (chk! 26 (fx= (quant-transpose (dev-a) 0 (dev-c) (dev-d) (dev-e) (dev-f) (dev-g) 17 65 0 (STREAM)) 0))
+  (chk! 27 (fx= (dequant (dev-a) (dev-b) (dev-c) 1031 (STREAM)) 0))
+  (fake-reset!)
+  (chk! 28 (fx= (gemm 256 512 256) 0))
+  (let ((g (last-grid)))
+    (chk! 29 (and (fx= (fake-stat 3) 2) (fx= (fake-stat 4) 1) (fx= (fake-stat 5) 196736) (= (car g) 4) (= (cdr g) 384))))
+  (chk! 291 (and (fx= (gemm 256 512 256) 0) (fx= (fake-stat 4) 1)))
+  (chk! 30 (fx= (gemm 128 256 64) 1))
+  (chk! 31 (fx= (quant-tensor (dev-a) (dev-b) (fx+ (dev-c) 1) (dev-d) (dev-e) (dev-f) 1024 (STREAM)) 1)))
+
+;; ---- QKV with RoPE, SwiGLU and the quantized KV cache ----
+
+;; Forward pass over 65 tokens. qkn adds the key and query norms, and save keeps their deviations.
+(def- fwd ((d i64) (qkn bool) (save bool)) -> i64 !ffi
+  (qkv-fwd (dev-a) (dev-b) (dev-c) (when-on qkn (dev-d)) (when-on qkn (dev-e)) (dev-f) (dev-g) (dev-h) (when-on save (dev-i)) (when-on save (dev-j))
+           65 8 2 d (if qkn 1 0) (if save 1 0) (STREAM)))
+
+;; Backward pass with the key and query norms and a workspace of ws floats.
+(def- bwd ((d i64) (tokens i64) (ws int)) -> i64 !ffi
+  (qkv-bwd (dev-a) (dev-b) (dev-c) (dev-d) (dev-e) (dev-i) (dev-j) (dev-f) (dev-g) (dev-h) (dev-k) (dev-l) (dev-m) (dev-n) ws tokens 8 2 d 1 (STREAM)))
+
+;; The five passes of one head size.
+(def- check-qkv-dim! ((d i64) (step i64) (ws int)) -> bool !ffi
+  (chk! step (fx= (fwd d nil nil) 0))
+  (chk! (fx+ step 1) (fx= (fwd d t nil) 0))
+  (chk! (fx+ step 2) (fx= (fwd d t t) 0))
+  (chk! (fx+ step 3)
+        (fx= (qkv-bwd (dev-a) (dev-b) (dev-c) 0 0 0 0 (dev-f) (dev-g) (dev-h) (dev-k) 0 0 0 0 65 8 2 d 0 (STREAM)) 0))
+  (chk! (fx+ step 4) (fx= (bwd d 65 ws) 0)))
+
+;; Suite 3, all 11 kernels. No tokens clears both weight gradients. A bad head size or a short workspace is refused.
+(def- check-qkv! () -> bool !ffi
+  (let ((ws (qkv-floats 8 2 256)))
+    (check-qkv-dim! 128 32 ws)
+    (check-qkv-dim! 256 37 ws)
+    (fake-reset!)
+    (chk! 42 (and (fx= (bwd 128 0 ws) 0) (fx= (fake-stat 2) 2) (fx= (fake-stat 7) 256)))
+    (chk! 43 (fx= (fwd 64 t t) 1))
+    (chk! 44 (fx= (bwd 256 65 10) 1))))
+
+;; Small SwiGLU call without a bias, on the given stream.
+(def- probe ((stream i64)) -> i64 !ffi (swiglu-fwd (dev-a) 0 (dev-c) 8 256 0 0 stream))
+
+;; Forward and backward SwiGLU for one activation, with or without a bias.
+(def- check-act! ((act i64) (bias i64) (ws int)) -> bool !ffi
+  (let ((on (fx= bias 1)) (step (fx+ (fx* act 4) (fx* bias 2))))
+    (chk! (fx+ 50 step) (fx= (swiglu-fwd (dev-a) (when-on on (dev-b)) (dev-c) 128 512 act bias (STREAM)) 0))
+    (chk! (fx+ 51 step)
+          (fx= (swiglu-bwd (dev-a) (when-on on (dev-b)) (dev-c) (dev-d) (when-on on (dev-e)) (when-on on (dev-f)) (if on ws 0)
+                           128 512 act bias (STREAM)) 0))))
+
+;; Suite 4, all 13 kernels. An out-of-memory load comes first and must return 2 rather than 801. No rows
+;; clears the bias gradient. A bad width or activation is refused.
+(def- check-swiglu! () -> bool !ffi
+  (fake-extra! 0 0 2 0)
+  (chk! 49 (fx= (probe (STREAM)) 2))
+  (fake-extra! 0 0 0 0)
+  (let ((ws (swiglu-floats 128 512)))
+    (check-act! 0 0 ws)
+    (check-act! 0 1 ws)
+    (check-act! 1 0 ws)
+    (check-act! 1 1 ws)
+    (check-act! 2 0 ws)
+    (check-act! 2 1 ws))
+  (fake-reset!)
+  (chk! 62 (and (fx= (swiglu-bwd (dev-a) (dev-b) (dev-c) (dev-d) (dev-e) (dev-f) 0 0 512 0 1 (STREAM)) 0)
+                (fx= (fake-stat 2) 1) (fx= (fake-stat 7) 2048)))
+  (chk! 63 (and (fx= (swiglu-fwd (dev-a) (dev-b) (dev-c) 128 9 0 1 (STREAM)) 1) (fx= (swiglu-fwd (dev-a) (dev-b) (dev-c) 128 512 3 1 (STREAM)) 1))))
+
+;; Write tokens to the quantized cache.
+(def- write ((tokens i64) (hkv i64) (page i64) (pages i64) (fp8 i64)) -> i64 !ffi
+  (kvq-write (dev-a) (dev-b) (dev-c) (dev-d) (dev-e) (dev-f) (dev-g) tokens hkv page pages fp8 (STREAM)))
+
+;; Decode from the quantized cache with an automatic split count.
+(def- kv-decode ((fp8 i64)) -> i64 !ffi
+  (kvq-decode (dev-a) (dev-b) (dev-c) (dev-d) (dev-e) (dev-f) (dev-g) (dev-h) (dev-i) (dev-j) 2 16 4 8 16 0 0.088 fp8 (STREAM)))
+
+;; Suite 5, all 4 kernels, a bad page size, and products of dimensions that overflow a 62-bit integer.
+(def- check-kvq! () -> bool !ffi
+  (chk! 64 (fx= (write 64 4 16 16 0) 0))
+  (chk! 65 (fx= (kv-decode 0) 0))
+  (chk! 66 (fx= (write 64 4 16 16 1) 0))
+  (chk! 67 (fx= (kv-decode 1) 0))
+  (chk! 68 (fx= (write 64 4 32 16 1) 1))
+  (chk! 681 (fx= (write 2147483647 2147483647 16 1 0) 1))
+  (chk! 682 (fx= (flash-decode (dev-a) (dev-b) (dev-c) (dev-d) (dev-e) (dev-f) (dev-g) 1 1 1 0 1 2147483632 2147483647 1 0.1 0 1 (STREAM)) 0)))
+
+;; ---- Driver errors ----
+
+;; Driver of the given version with one injected failure each for the tensor map, the shared-memory opt-in,
+;; the memset and the n-th context pop.
+(def- driver! ((maj i64) (dver i64) (tma i64) (attr i64) (memset i64) (pop-at i64)) -> bool !ffi
+  (fake-cfg! maj 0 dver tma attr memset pop-at)
+  t)
+
+;; The host returns the driver's own code from every stage. A failed tensor map returns 1.
+(def- check-errors! () -> bool !ffi
+  (fake-extra! 2 0 0 0)
+  (chk! 6831 (fx= (probe (STREAM)) 2))
+  (fake-extra! 10 0 0 0)
+  (chk! 6832 (fx= (probe (STREAM)) 10))
+  (fake-extra! 701 0 0 0)
+  (chk! 6833 (fx= (probe (STREAM)) 701))
+  (fake-extra! 0 0 0 100)
+  (chk! 6834 (fx= (probe 39321) 100))
+  (fake-extra! 0 0 0 0)
+  (fake-ctxerr! 400 0 0 0)
+  (chk! 6836 (fx= (probe (STREAM)) 400))
+  (fake-ctxerr! 0 201 0 0)
+  (chk! 6837 (fx= (probe (STREAM)) 201))
+  (fake-ctxerr! 0 0 802 3)
+  (chk! 6838 (fx= (probe (STREAM)) 802))
+  (fake-ctxerr! 0 0 0 0)
+  (driver! 9 12080 500 0 0 0)
+  (chk! 6835 (fx= (gemm 256 256 256) 1))
+  (driver! 9 12080 0 0 0 0))
+
+;; ---- Host model of the kernels' exponential ----
+
+;; Read bits as f32, or a number's f32 bits, through one cell.
+(def- f32-of ((cell int) (bits i64)) -> f64 !ffi
+  (ffi-write-u16 cell 0 (fxand bits 65535))
+  (ffi-write-u16 cell 2 (fxshr bits 16))
+  (ffi-read-f32 cell 0))
+(def- bits-of ((cell int) (x f64)) -> int !ffi (ffi-write-f32 cell 0 x) (ffi-read-u32 cell 0))
+
+;; Round to f32. A product of two f32 values is exact in f64, so this rounds it once.
+(def- round32 ((cell int) (x f64)) -> f64 !ffi (ffi-write-f32 cell 0 x) (ffi-read-f32 cell 0))
+
+;; Horner steps p * r + c in f32.
+(def- horner ((r f64) (p f64) (cs (list f64))) -> f64 !ffi
+  (if (null cs) p (horner r (c-fmaf p r (car cs)) (cdr cs))))
+
+;; Cody-Waite exponential for x <= 0, as the kernels compute it. Small results scale in two steps.
+(def- expf-neg ((cell int) (x f64)) -> f64 !ffi
+  (cond
+    ((not (f64= x x)) x)
+    ((not (f64< (f32-of cell 3268407733) x)) 0.0)
+    (t
+     (let* ((ek (c-rintf (round32 cell (* x (f32-of cell 1069066811))))) (ik (f64->int ek))
+            (r (c-fmaf ek (f32-of cell 3049242254) (c-fmaf ek (f32-of cell 3207688704) x)))
+            (p (horner r (f32-of cell 961547521)
+                       (list (f32-of cell 985008993) (f32-of cell 1007192201) (f32-of cell 1026206379)
+                             (f32-of cell 1042983595) 0.5 1.0 1.0))))
+       (if (< ik -126)
+         (round32 cell (* (round32 cell (* p (f32-of cell (fxshl (fx+ ik 191) 23)))) (f32-of cell 528482304)))
+         (round32 cell (* p (f32-of cell (fxshl (fx+ ik 127) 23)))))))))
+
+;; Distance in f32 steps from libm.
+(def- expf-steps ((cell int) (x f64)) -> int !ffi
+  (let ((d (- (bits-of cell (c-expf x)) (bits-of cell (expf-neg cell x))))) (if (< d 0) (- 0 d) d)))
+
+;; Every tenth down to -104.
+(def- check-expf-grid! ((cell int) (i i64)) -> bool !ffi
+  (if (fx> i 1040) t
+    (progn
+      (chk! 684 (<= (expf-steps cell (round32 cell (* (round32 cell -0.1) (f64 i)))) 1))
+      (check-expf-grid! cell (fx+ i 1)))))
+
+;; Inputs around the subnormal results and the cutoff.
+(def- check-expf-points! ((cell int) (bits (list i64))) -> bool !ffi
+  (if (null bits) t
+    (progn
+      (chk! 6841 (<= (expf-steps cell (f32-of cell (car bits))) 1))
+      (check-expf-points! cell (cdr bits)))))
+
+;; The model stays within one step of libm, handles both special inputs, and the folded GEGLU constant has
+;; the bits that the kernel holds.
+(def- check-expf! () -> bool !ffi
+  (let* ((cell (out-word)) (inf (f32-of cell 4286578688)) (nan (f32-of cell 2143289344)) (y (expf-neg cell nan)))
+    (check-expf-grid! cell 0)
+    (check-expf-points! cell (list 3266227280 3266227326 3266314240 3268398285 3268407732 3268411392))
+    (chk! 685 (and (f64= (expf-neg cell inf) 0.0) (not (f64= y y))
+                   (= (bits-of cell (* 3.0 (round32 cell 0.044715))) 1040801102)))
+    (c-free cell)
+    t))
+
+;; ---- Unsupported devices, cancellation and context pops ----
+
+;; Run the cancellation body on a native thread. It returns 0 when every check in it held.
+(def- check-cancel! ((step i64) (mode i64)) -> bool !ffi
+  (let ((thread (c-malloc 8)) (result (c-malloc 8)))
+    (chk! step (and (not (= thread 0)) (not (= result 0)) (fx= (c-create thread 0 (cancel-entry) mode) 0)
+                    (fx= (c-join (ffi-read-u64 thread 0) result) 0) (= (ffi-read-ptr result 0) 0)))
+    (c-free thread)
+    (c-free result)
+    t))
+
+;; Devices other than sm_90a and drivers before CUDA 12.5 return 801. Failures of the memset, the tensor map
+;; and the shared-memory opt-in on another device must leave a thread cancellable and its stack balanced.
+(def- check-threads! () -> bool !ffi
+  (driver! 8 12080 0 0 0 0)
+  (chk! 70 (fx= (probe (STREAM)) 801))
+  (driver! 9 12040 0 0 0 0)
+  (chk! 71 (fx= (probe (STREAM)) 801))
+  (driver! 9 12080 0 0 1 0)
+  (check-cancel! 72 0)
+  (driver! 9 12080 1 0 0 0)
+  (check-cancel! 73 1)
+  (fake-extra! 0 1 0 0)
+  (driver! 9 12080 0 700 0 0)
+  (check-cancel! 74 2)
+  (fake-extra! 0 0 0 0)
+  t)
+
+;; A failed context pop returns 201 after a memset, a tensor map and a launch.
+(def- check-pops! () -> bool !ffi
+  (driver! 9 12080 0 0 0 2)
+  (chk! 75 (fx= (quant 1024) 201))
+  (driver! 9 12080 0 0 0 2)
+  (chk! 76 (fx= (gemm 256 256 256) 201))
+  (driver! 9 12080 0 0 0 4)
+  (chk! 77 (fx= (quant 1024) 201))
+  (driver! 9 12080 0 0 0 0))
+
+;; Largest finite f64, to tell finite values from infinities.
+(def- finite? ((x f64)) -> bool (and (f64= x x) (f64< x 1.7e308) (f64< -1.7e308 x)))
+(def- infinite? ((x f64)) -> bool (and (f64< 0.0 x) (not (finite? x))))
+
+;; A finite gate plus a finite bias overflows f32 to infinity. The kernels' shortcut above 90 then gives a
+;; finite gate gradient, an infinite one for the other factor, and an infinite or NaN forward value.
+(def- check-overflow! () -> bool !ffi
+  (let* ((cell (out-word)) (half (round32 cell 2.0e38)) (g (round32 cell (+ half half))) (u 3.0) (dy 1.5)
+         (inf (f32-of cell 2139095040)) (nan (f32-of cell 2143289344))
+         (dg (if (f64< 90.0 g) (* dy u) nan)) (du (if (f64< 90.0 g) (* dy g) nan))
+         (y-inf (if (f64< 90.0 inf) (* inf 2.0) nan)) (y-nan (* nan 2.0)))
+    (chk! 79 (and (infinite? g) (finite? dg) (f64< dg 4.500001) (f64< 4.499999 dg) (infinite? du)))
+    (chk! 80 (and (infinite? y-inf) (not (f64= y-nan y-nan))))
+    (c-free cell)
+    (chk! 81 (fx= (swiglu-bwd (dev-a) (dev-b) (dev-c) (dev-d) (dev-e) (dev-f) (swiglu-floats 1 8) 1 8 0 1 (STREAM)) 0))))
+
+;; Entry point. All 43 kernels must have launched from 6 library images before the driver changes.
+(def main () -> i64 (!io !ffi)
+  (check-sizing!)
+  (check-flash!)
+  (check-fp8!)
+  (check-qkv!)
+  (check-swiglu!)
+  (check-kvq!)
+  (check-errors!)
+  (check-expf!)
+  (chk! 69 (and (fx= (fake-stat 6) 43) (fx= (fake-stat 0) 6)))
+  (check-threads!)
+  (check-pops!)
+  (check-overflow!)
+  (chk! 78 (fx= (fake-depth) 1))
+  (print "B1_HOST_ABI_OK")
+  0)
