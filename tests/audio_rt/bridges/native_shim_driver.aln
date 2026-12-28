@@ -1154,7 +1154,15 @@
     ((> (- (c-mono-ns) t0) 5000000000) nil)
     (t (wait-reclaim rack t0))))
 
-(def- swap-stress-loop ((rack int) (i i64)) -> bool !ffi
+;; Keep the same deadline, but let workers run under Memcheck's serialized scheduler.
+(def- wait-reclaim-untimed ((rack int) (t0 int)) -> bool !ffi
+  (cond
+    ((not (fx= (c-sr-reclaim rack) 0)) t)
+    ((> (- (c-mono-ns) t0) 5000000000) nil)
+    (t (b-sleep-ms 1) (wait-reclaim-untimed rack t0))))
+
+;; Select the polling mode once per swap, outside the tight reclaim loop.
+(def- swap-stress-loop ((rack int) (i i64) (untimed bool)) -> bool !ffi
   (if (fx>= i 500)
     t
     (let* ((vt (b-vt (if (fx= (fxand i 1) 0) 9 8)))
@@ -1163,16 +1171,17 @@
                         (fx= (c-sr-prep-param rack 0 0.5) 0)
                         (fx= (c-sr-commit rack 48) 0))
                    (fx= (c-sr-commit-warm rack 48) 0))))
-      (if (and ok-c (wait-reclaim rack (c-mono-ns)))
-        (swap-stress-loop rack (fx+ i 1))
+      (if (and ok-c (if untimed (wait-reclaim-untimed rack (c-mono-ns)) (wait-reclaim rack (c-mono-ns))))
+        (swap-stress-loop rack (fx+ i 1) untimed)
         nil))))
 
 ;; Test 16: 500-cycle multi-threaded RT + producer + control TSan stress.
 (def- test-16-swap-tsan-stress () -> i64 (!io !ffi)
   (let* ((rack (zalloc128 (b-sizeof 6))) (st4 (c-calloc 4 8))
          (e0 (chk (fx= (c-sr-init rack (b-vt 8) 48000 64) 0) "tsan stress init"))
+         (untimed (test-flag "ADSP_SHIM_UNTIMED"))
          (sh (b-sr-st-start rack))
-         (ok-l (if (not (= sh 0)) (swap-stress-loop rack 0) nil))
+         (ok-l (if (not (= sh 0)) (swap-stress-loop rack 0 untimed) nil))
          (rt-err (b-sr-st-stop sh))
          (_ (b-sr-stats rack st4))
          (e1 (chk (and (not (= sh 0)) ok-l (fx= rt-err 0)
