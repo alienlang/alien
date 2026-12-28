@@ -8,6 +8,8 @@
 (static-i64 strip 0)   ; the subset of those registers stripped for the current attempt, or 0
 (static-i64 fault-pc 0)
 (static-buf saved 120 :align 8) ; original values of the fifteen registers
+(static-i64 self 0)    ; where the instruction stores its own address register, or 0
+(static-i64 own 0)     ; the tagged value of that register
 
 ;; Return a mask of the ucontext words 5..19 (every general register except rsp) that carry the 0xb4 tag.
 (def- tag-mask ((uc (ptr u64 mut))) -> i64
@@ -29,6 +31,33 @@
       (set! i (+ i 1)))
     (return 0)))
 
+;; Typed pointers to an address.
+(def- bytes-at ((p i64)) -> (values (ptr u8) i64) (return (values p 0)))
+(def- word-at ((p i64)) -> (values (ptr u64 mut) i64) (return (values p 0)))
+
+;; Where `mov %r,disp(%r)` stores its one register, or 0 for any other instruction. The register is stripped as an address,
+;; so its stored copy loses the tag too, and the step handler writes that word again. app->slab = app compiles to this.
+(def- self-store ((uc (ptr u64 mut)) (mask i64)) -> i64
+  (let-mv ((code (ptr u8)) (none i64)) (call-leaf bytes-at (ptr-load-u64 uc 21))
+    (let* ((rex i64 (ptr-load-u8 code 0)) (modrm i64 (ptr-load-u8 code 2)) (mode i64 (shr modrm 6)) (low i64 (bit-and modrm 7))
+           ;; The bit of rax to rdi, one hex digit each, or of r8 to r15.
+           (i i64 (if (= (bit-and rex 1) 1) low (bit-and (shr 0x89a0bced (* 4 low)) 15))) (at i64 3) (disp i64 0))
+      ;; REX.W 89 /r with the same register twice and no index.
+      (if (or (!= (bit-and rex 250) 72) (!= (ptr-load-u8 code 1) 137) (= mode 3) (and (= mode 0) (= low 5))
+              (!= (bit-and (shr modrm 3) 7) low) (!= (bit-and (shr rex 2) 1) (bit-and rex 1))
+              (= (bit-and (shr mask i) 1) 0)) (return 0))
+      (if (= low 4)
+        (progn
+          (if (!= (ptr-load-u8 code 3) 36) (return 0))
+          (set! at 4)))
+      (if (= mode 1) (set! disp (sar (shl (ptr-load-u8 code at) 56) 56)))
+      (if (= mode 2)
+        (set! disp (sar (shl (bit-or (bit-or (ptr-load-u8 code at) (shl (ptr-load-u8 code (+ at 1)) 8))
+                                     (bit-or (shl (ptr-load-u8 code (+ at 2)) 16) (shl (ptr-load-u8 code (+ at 3)) 24)))
+                             32) 32)))
+      (static-set! own (load-u64 saved (* i 8)))
+      (return (+ (bit-and (static-get own) 72057594037927935) disp)))))
+
 ;; SIGSEGV and SIGBUS handler. x86-64 raises SIGBUS when the base register is rbp. Submasks are tried in increasing
 ;; order, so the first one that works holds only address registers. A fault that no submask resolves is a real one
 ;; and ends the process with status 139.
@@ -43,6 +72,7 @@
       (if (= next 0) (return (linux-syscall 231 139)))
       (static-set! strip next)
       (call-leaf load-regs uc next)
+      (static-set! self (call-leaf self-store uc next))
       (ptr-put-u64! uc 22 (bit-or (ptr-load-u64 uc 22) 256))
       (return 0))))
 
@@ -56,5 +86,9 @@
           (ptr-put-u64! uc (+ i 5) v)))
       (set! i (+ i 1)))
     (static-set! strip 0)
+    (if (!= (static-get self) 0)
+      (let-mv ((o (ptr u64 mut)) (none i64)) (call-leaf word-at (static-get self))
+        (ptr-put-u64! o 0 (static-get own))
+        (static-set! self 0)))
     (ptr-put-u64! uc 22 (bit-and (ptr-load-u64 uc 22) -257))
     (return 0)))

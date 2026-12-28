@@ -1,0 +1,439 @@
+;;; Views and answers that no app can make through am_rt_mk_vnode, and views at each limit, for am_layout_leaf_s.als.
+;;; Real views are built first, and then their bytes are changed in the frame arena. Each case gives its status, or a
+;;; digest of every measurement request, the status, remaining work, trap, cache hits and staged tree.
+;;; The expected values come from the replaced C (am_layout.c of 414d948cdb) run by this same driver, except family 3,
+;;; which answers the leaf's own questions: there the C returned -1 for a list that it could not find.
+;;; legs.aln builds, links and mutates it.
+;;; Usage: forged_cases [dump]. Exits with 10 plus the number of the first family that differs. `dump` prints the values
+;;; of all families but the third, so that it also runs against the C.
+
+(import touch_ffi_core :as fc)
+(import touch_vnode_helper :as vh)
+
+(extern-c leaf-run "am_layout_s_run"
+  ((slab c-ptr) (n i64) (job c-ptr) (work c-ptr) (rc i64) (v i64)) -> i64)
+
+;; Offsets in the 64-bit AmApp. am_layout_v2.h pins those that the leaf has too.
+(def- at-mreqs () -> i64 448)
+(def- at-mreq-count () -> i64 20928)
+(def- at-events () -> i64 25056)
+(def- at-turn-state () -> i64 195512)
+(def- at-has-old () -> i64 195541)
+(def- at-misses () -> i64 197736)
+(def- at-work () -> i64 197880)
+(def- at-hits () -> i64 197928)
+
+;; A signed status as a pin or a digest word.
+(def- word ((v i64)) -> i64 (mod (+ v 4294967296) 4294967296))
+
+;; The larger of two integers.
+(def- larger ((a i64) (b i64)) -> i64 (if (> a b) a b))
+
+;; Fold one word into a digest below 2^31 - 1.
+(def- fold ((h i64) (v i64)) -> i64 (mod (+ (* h 1000003) (mod (word v) 2147483647)) 2147483647))
+
+;; Fold n bytes in 32-bit words. All spans here are multiples of four.
+(def- fold-words ((h i64) (p int) (i i64) (n i64)) -> i64 !ffi
+  (if (>= i n) h (fold-words (fold h (fc/rd-u32 p i)) p (+ i 4) n)))
+
+;; An app of slab preset `id` with a larger frame arena for the strings here: 256 KiB, or 84 KiB for a widget (0), whose
+;; slab then stays below 1 MiB. Profile 2 has native views.
+;; `pool` bytes hold the measured texts, unless it is 0.
+(def- new-app ((id i64)) -> int (!io !ffi) (new-app-pool id 0))
+(def- new-app-pool ((id i64) (pool i64)) -> int (!io !ffi)
+  (let ((cfg (fc/xalloc 128)))
+    (ffi-memcpy cfg (fc/c-slab-preset id) 68)
+    (fc/wr-u32! cfg 0 (if (= id 0) 86016 (larger 262144 (fc/rd-u32 cfg 0))))
+    (if (> pool 0) (fc/wr-u32! cfg 40 pool) 0)
+    (let ((app (fc/c-am-create-cfg-prof 2 63 cfg)))
+      (fc/require! (and (not (= app 0)) (= (fc/c-am-turn-begin app 0) 0)) "forged app")
+      (fc/c-app-set app 9 6240) (fc/c-app-set app 10 13504) (fc/c-app-set app 11 48) (fc/c-app-set app 12 1)
+      (fc/xfree cfg)
+      app)))
+
+;; Its execution context.
+(def- ctx-of ((app int)) -> int !ffi (fc/c-app-ptr app 3))
+
+;; Building views takes work too.
+(def- refill ((ctx int)) -> i64 !ffi (fc/c-ctx-set-trap ctx 0) (fc/c-ctx-set-budgets ctx 1000000 1000000))
+
+;; A view: kind, integer properties, string properties and children. Automatic width and height.
+(def- view ((ctx int) (kind i64) (ints (list (pair i64 i64))) (strs (list (pair i64 str))) (kids (list int))) -> int (!io !ffi)
+  (refill ctx)
+  (let* ((ep (fc/xalloc 4)) (raw (raw-strs strs)) (_ (fc/wr-i32! ep 0 0))
+         (v (vh/t-mk-vnode ctx ep kind 1 (vh/sty-wh -1 -1) ints raw nil kids (fc/k-nil))))
+    (fc/require! (= (fc/rd-i32 ep 0) 0) (cat "view of kind " (str kind) ": " (str (fc/rd-i32 ep 0))))
+    (free-strs raw)
+    (fc/xfree ep)
+    v))
+(def- raw-strs ((strs (list (pair i64 str)))) -> (list (pair i64 (pair int i64))) (!io !ffi)
+  (if (null strs) nil
+    (cons (cons (car (car strs)) (cons (fc/alloc-bytes-from-str (cdr (car strs))) (len (cdr (car strs)))))
+          (raw-strs (cdr strs)))))
+(def- free-strs ((raw (list (pair i64 (pair int i64))))) -> i64 !ffi
+  (if (null raw) 0 (progn (fc/xfree (car (cdr (car raw)))) (free-strs (cdr raw)))))
+
+;; Address of a tagged object, and of entry i of a view's properties.
+(def- body ((v int)) -> int (- v (mod v 8)))
+(def- prop ((v int) (i i64)) -> int !ffi (fc/ptr-add (ffi-read-ptr (body v) 128) (* 16 i)))
+
+;; Give property i another id.
+(def- set-id ((v int) (i i64) (id i64)) -> int !ffi (progn (fc/wr-u16! (prop v i) 0 id) v))
+
+;; Give integer property i another value.
+(def- set-int ((v int) (i i64) (x i64)) -> int !ffi (progn (fc/wr-i32! (prop v i) 4 x) v))
+
+;; Set the unused byte of property i.
+(def- set-pad ((v int) (i i64)) -> int !ffi (progn (fc/wr-u8! (prop v i) 3 9) v))
+
+;; Give string property i another length. The bytes behind it are those of the next objects in the arena.
+(def- set-len ((v int) (i i64) (n i64)) -> int !ffi
+  (progn (fc/wr-u32! (body (ffi-read-u64 (prop v i) 8)) 4 n) v))
+
+;; Turn a view into another kind.
+(def- set-kind ((v int) (kind i64)) -> int !ffi (progn (fc/wr-u8! (body v) 8 kind) v))
+
+;; Put the children of one view into another.
+(def- lend ((v int) (from int)) -> int !ffi
+  (progn (fc/wr-u32! (body v) 12 (fc/rd-u32 (body from) 12))
+         (ffi-write-u64 (body v) 144 (ffi-read-u64 (body from) 144))
+         v))
+
+;; Strings of up to 60,000 letters in the arena, one after the other, for n bytes. Returns the first one.
+(def- filler ((ctx int) (n i64)) -> int (!io !ffi)
+  (let ((p (fc/xalloc 60000)) (ep (fc/xalloc 4)))
+    (ffi-memset p 97 60000)
+    (fc/wr-i32! ep 0 0)
+    (let ((s (vh/t-mk-str-raw ctx p (if (> n 60000) 60000 n) ep)))
+      (fc/require! (= (fc/rd-i32 ep 0) 0) "filler")
+      (fc/xfree ep) (fc/xfree p)
+      (if (> n 60000) (filler ctx (- n 60000)) 0)
+      s)))
+
+;; Prepare the turn to lay out one view with `work` units.
+(def- stage ((app int) (v int) (work i64)) -> i64 !ffi
+  (fc/c-app-set-u64 app 1 v)
+  (fc/c-app-set app 7 0)
+  (fc/c-app-set app 26 (fc/c-app-get app 35))
+  (fc/c-app-set app 28 work)
+  (fc/wr-u32! app (at-turn-state) 0))
+
+;; Answer request i and the following ones: 100 per byte within the limit, and 280 or 560 high.
+(def- answer ((app int) (k int) (i i64) (n i64)) -> i64 (!io !ffi)
+  (if (= i n) 0
+    (let* ((q (fc/ptr-add app (+ (at-mreqs) (* 40 i)))) (len (fc/rd-u16 q 18)) (limit (fc/rd-i32 q 12)))
+      (fc/wr-u32! k 0 (fc/rd-u32 q 4)) (fc/wr-u16! k 4 (fc/rd-u16 q 16)) (fc/wr-i32! k 8 (fc/rd-i32 q 8))
+      (fc/wr-i32! k 12 limit) (fc/wr-u16! k 24 len)
+      (ffi-write-ptr k 16 (fc/ptr-add (ffi-read-ptr app 352) (fc/rd-u32 q 20)))
+      (let ((rc (fc/c-am-mcache-insert app k (- 0 (larger (- 0 limit) (* -100 len))) (if (> (* 100 len) limit) 560 280))))
+        (if (= rc 0) (answer app k (+ i 1) n) rc)))))
+
+;; Lay out until nothing is missing, folding each batch. Returns the last status and the digest.
+(def- rounds ((app int) (h i64) (left i64)) -> (pair i64 i64) (!io !ffi)
+  (let ((rc (fc/c-am-layout-run app)))
+    (if (or (not (= rc 1)) (= left 0)) (cons rc h)
+      (let* ((mmq (ffi-read-ptr app 352)) (n (fc/rd-u32 app (at-mreq-count))) (k (fc/xalloc 32)) (h2 (fold-batch mmq 24 0 n (fold h n)))
+             (arc (answer app k 0 n)))
+        (fc/xfree k)
+        (fc/wr-u32! app (at-turn-state) 1)
+        (if (= arc 0) (rounds app h2 (- left 1)) (cons arc h2))))))
+
+;; Fold each request of a batch: key and text length, and the text's bytes.
+(def- fold-batch ((p int) (at i64) (i i64) (n i64) (h i64)) -> i64 !ffi
+  (if (= i n) h
+    (let ((len (fc/rd-u16 p (+ at 18))))
+      (fold-batch p (+ at (+ 20 len)) (+ i 1) n (fold-bytes (fold-words h (fc/ptr-add p at) 4 20) p (+ at 20) (+ at (+ 20 len)))))))
+(def- fold-bytes ((h i64) (p int) (i i64) (n i64)) -> i64 !ffi
+  (if (>= i n) h (fold-bytes (fold h (fc/rd-u8 p i)) p (+ i 1) n)))
+
+;; Digest of a whole layout.
+(def- outcome ((app int) (v int) (work i64)) -> i64 (!io !ffi)
+  (stage app v work)
+  (let* ((hits (fc/rd-u32 app (at-hits))) (r (rounds app 7 12)) (rc (car r))
+         (h (fold (fold (fold (fold (cdr r) rc) (fc/c-app-get app 47)) (fc/c-app-get app 45)) (- (fc/rd-u32 app (at-hits)) hits))))
+    (if (not (= rc 0)) h
+      (let* ((tree (fc/c-app-ptr app (- 1 (fc/c-app-get app 10)))) (cap (fc/rd-u32 tree 28)))
+        (fold-words (fold-words h tree 0 (+ 64 (* 144 (fc/rd-u32 tree 4)))) tree (- cap (fc/rd-u32 tree 24)) cap)))))
+
+;; Status alone, after all rounds.
+(def- status ((app int) (v int)) -> i64 (!io !ffi) (stage app v 1000000) (car (rounds app 7 12)))
+
+;; A native view with configurations of the given lengths, two of them if b isn't negative.
+(def- native ((app int) (a i64) (b i64)) -> int (!io !ffi)
+  (let* ((ctx (ctx-of app)) (strs (list (cons 105 "id") (cons 108 "map") (cons 109 "c")))
+         (v (view ctx 12 nil strs nil)))
+    (filler ctx (+ 200 (larger a b)))
+    (set-len v 2 a)
+    (if (< b 0) v (set-len (set-id v 0 109) 0 b))))
+
+;; Statuses of configurations around 8 KiB, 64 KiB and the values that lose bits in 16 or 32, each in a fresh app.
+(def- configs ((id i64) (rows (list (pair i64 i64)))) -> (list i64) (!io !ffi)
+  (if (null rows) nil
+    (let* ((app (new-app id)) (rc (status app (native app (car (car rows)) (cdr (car rows))))))
+      (fc/c-am-destroy app)
+      (cons rc (configs id (cdr rows))))))
+
+;; Family 0: native configurations.
+(def- family-configs () -> (list i64) (!io !ffi)
+  (append
+    (configs 0 (list (cons 8192 -1) (cons 8193 -1) (cons 65535 -1) (cons 65536 -1) (cons 65537 -1) (cons 8191 1)
+                     (cons 4096 4096) (cons 4096 4097) (cons 65536 1)))
+    (configs 2 (list (cons 65536 -1) (cons 65537 -1) (cons 131072 -1) (cons 40000 25536) (cons 40000 25537)))))
+
+;; A text field with the given strings, and a text with an integer property.
+(def- field ((ctx int) (strs (list (pair i64 str)))) -> int (!io !ffi) (view ctx 6 (list (cons 16 7)) strs nil))
+(def- lined ((ctx int) (x i64)) -> int (!io !ffi)
+  (set-int (view ctx 4 (list (cons 14 2)) (list (cons 100 "three lines of text")) nil) 0 x))
+
+;; Lay out the view in a column with a text before and after it.
+(def- between ((app int) (v int)) -> i64 (!io !ffi)
+  (let ((ctx (ctx-of app)))
+    (outcome app (view ctx 1 nil nil (list (view ctx 4 nil (list (cons 100 "before")) nil) v
+                                           (view ctx 4 nil (list (cons 100 "after")) nil))) 1000000)))
+
+;; Family 1: line limits that need more than 16 bits, properties given twice, and lengths that need more than 16 bits.
+(def- family-keys () -> (list i64) (!io !ffi)
+  (let* ((app (new-app 1)) (ctx (ctx-of app)) (wide (view ctx 4 nil (list (cons 100 "wide") (cons 105 "id")) nil))
+         (_ (ffi-write-u64 (prop wide 0) 8 (filler ctx 70000)))
+         (r (list
+              (between app (lined ctx 65535)) (between app (lined ctx 65536)) (between app (lined ctx 65537))
+              (between app (lined ctx -1)) (between app (lined ctx -65536))
+              (between app (set-id (view ctx 4 nil (list (cons 100 "first text") (cons 105 "second")) nil) 1 100))
+              (between app (set-id (view ctx 4 nil (list (cons 100 "short") (cons 105 "a longer second text")) nil) 1 100))
+              (between app (set-id (field ctx (list (cons 100 "first") (cons 105 "second"))) 2 100))
+              (between app (set-id (field ctx (list (cons 100 "text") (cons 105 ""))) 2 100))
+              (between app (set-id (field ctx (list (cons 101 "hint") (cons 105 "other"))) 2 101))
+              (between app (set-id (field ctx (list (cons 100 "") (cons 101 "hint") (cons 105 "x"))) 3 101))
+              (between app (set-id (set-id (view ctx 4 (list (cons 3 256) (cons 4 700)) (list (cons 100 "size")) nil) 0 4) 1 3))
+              (between app (set-id (view ctx 4 (list (cons 3 256) (cons 4 700)) (list (cons 100 "size")) nil) 1 3))
+              (between app (set-len wide 0 65536)) (between app (set-len wide 0 65541))
+              ;; Bytes that am_rt_mk_vnode leaves 0, the engine's own properties out of order, and one of them given.
+              (between app (set-pad (set-int (view ctx 4 nil (list (cons 100 "stale number") (cons 105 "id")) nil) 1 77) 0))
+              (between app (set-pad (view ctx 4 (list (cons 14 2)) (list (cons 100 "stale pad")) nil) 0))
+              (between app (set-id (set-id (field ctx (list (cons 100 "late") (cons 105 "x"))) 1 105) 2 100))
+              (between app (set-int (field ctx (list (cons 100 "field 0"))) 0 0))
+              (between app (set-id (view ctx 4 (list (cons 1 5) (cons 4 700)) (list (cons 100 "too late")) nil) 0 105))
+              (between app (set-id (view ctx 8 (list (cons 1 5)) nil (list (view ctx 11 nil nil nil))) 0 17)))))
+    (fc/c-am-destroy app)
+    r))
+
+;; An AmVal vec of fixnums.
+(def- ints ((ctx int) (xs (list i64))) -> int (!io !ffi)
+  (let* ((p (fc/xalloc (* 8 (len xs)))) (ep (fc/xalloc 4)) (_ (fill-ints p 0 xs)) (v (vh/t-mk-vec ctx p (len xs) ep)))
+    (fc/xfree ep) (fc/xfree p)
+    v))
+(def- fill-ints ((p int) (i i64) (xs (list i64))) -> i64 !ffi
+  (if (null xs) i (progn (ffi-write-u64 p (* 8 i) (fc/val-from-i59 (car xs))) (fill-ints p (+ i 1) (cdr xs)))))
+
+;; A list of `total` rows.
+(def- lazy ((ctx int) (total i64)) -> int (!io !ffi)
+  (refill ctx)
+  (let* ((rows (ints ctx (list 5 total 640 4 4 0 0))) (ep (fc/xalloc 4)) (_ (fc/wr-i32! ep 0 0))
+         (v (vh/t-mk-vnode ctx ep 9 1 (vh/sty-wh 600 900) nil nil nil nil rows)))
+    (fc/require! (= (fc/rd-i32 ep 0) 0) "list")
+    (fc/xfree ep)
+    v))
+
+;; A box with a text, a spacer and a box in it.
+(def- crowd ((ctx int)) -> int (!io !ffi)
+  (view ctx 1 nil nil
+    (list (view ctx 4 nil (list (cons 100 "child")) nil) (view ctx 11 nil nil nil)
+          (view ctx 2 nil nil (list (view ctx 5 nil (list (cons 100 "grandchild")) nil))))))
+
+;; Family 2: texts, buttons, text fields, toggles and lists with children, also below each other and with little work.
+(def- family-children () -> (list i64) (!io !ffi)
+  (let* ((app (new-app 1)) (ctx (ctx-of app))
+         (r (list
+              (between app (set-kind (crowd ctx) 4)) (between app (set-kind (crowd ctx) 5)) (between app (set-kind (crowd ctx) 10))
+              (between app (lend (field ctx (list (cons 100 "field"))) (crowd ctx)))
+              (between app (lend (view ctx 4 nil (list (cons 100 "parent text")) nil) (view ctx 1 nil nil (list (set-kind (crowd ctx) 4)))))
+              (outcome app (set-kind (crowd ctx) 4) 1000000)
+              (outcome app (set-kind (crowd ctx) 4) 5) (outcome app (set-kind (crowd ctx) 4) 9)
+              (between app (lend (lazy ctx 0) (crowd ctx))) (between app (set-kind (crowd ctx) 12)))))
+    (fc/c-am-destroy app)
+    r))
+
+;; Answer the leaf's question about a list with v and return its status.
+(def- mislead ((app int) (v i64)) -> i64 (!io !ffi)
+  (let* ((job (fc/ptr-add app (at-events))) (work (fc/ptr-add app (at-work))) (n (ffi-read-i64 app 120))
+         (first (leaf-run app n job work 1 1)))
+    (if (= first 3) (leaf-run app n job work 3 v) (- first 100))))
+
+;; Family 3: numbers of a list's old node and scroll event that are out of range. First no tree is committed and no event
+;; is staged, so 0 is the only good one: the leaf goes on and asks for a row (2). Then the buffer of the committed tree
+;; holds a node, which counts only while the turn has an old tree.
+(def- family-answers () -> (list i64) (!io !ffi)
+  (let* ((app (new-app 1))
+         (v (lazy (ctx-of app) 40))
+         (r (answers app v (list 0 1 2 1000 1024 1025 100000 4294967295 4294967296 8589934592 4398046511104 4402341478400
+                                 429496729600000 576460752303423488)))
+         (old (fc/c-app-ptr app (fc/c-app-get app 10)))
+         (_ (fc/wr-u32! old 4 1))
+         (stale (answers app v (list 0 1)))
+         (_ (fc/wr-u8! app (at-has-old) 1))
+         (r2 (append r stale (answers app v (list 0 1 2))
+                     (samples app v old (list 0 4294967039 4294967040 4294967041 4294967295)))))
+    (fc/c-am-destroy app)
+    r2))
+
+;; Flags of the list's node for old nodes whose last sample has these numbers: 2, a new generation, from 0xffffff00 on.
+(def- samples ((app int) (v int) (old int) (xs (list i64))) -> (list i64) (!io !ffi)
+  (if (null xs) nil
+    (progn (stage app v 1000000)
+           (fc/wr-u32! old 156 (car xs))
+           (let* ((rc (mislead app 1)) (flags (fc/rd-u8 (fc/c-app-ptr app (- 1 (fc/c-app-get app 10))) 97)))
+             (cons (if (= rc 2) flags (- rc 100)) (samples app v old (cdr xs)))))))
+(def- answers ((app int) (v int) (xs (list i64))) -> (list i64) (!io !ffi)
+  (if (null xs) nil
+    (progn (stage app v 1000000)
+           (let ((rc (mislead app (car xs)))) (cons rc (answers app v (cdr xs)))))))
+
+;; n texts named by their numbers from i on, after `pad` letters.
+(def- texts ((ctx int) (i i64) (n i64) (pad str)) -> (list int) (!io !ffi)
+  (if (= i n) nil (cons (view ctx 4 nil (list (cons 100 (cat pad (str i)))) nil) (texts ctx (+ i 1) n pad))))
+
+;; A column in a column, n levels deep.
+(def- deep ((ctx int) (n i64) (v int)) -> int (!io !ffi) (if (= n 1) v (deep ctx (- n 1) (view ctx 1 nil nil (list v)))))
+
+;; n letters.
+(def- letters ((n i64) (acc str)) -> str (if (= n 0) acc (letters (- n 1) (cat acc "x"))))
+
+;; A view with n properties of distinct ids, by lending it a longer list. am_rt_mk_vnode stops at 64.
+(def- crowded ((ctx int) (n i64)) -> int (!io !ffi)
+  (let* ((v (view ctx 0 (list (cons 1 5)) nil nil)) (p (fc/xalloc (* 16 n))) (ep (fc/xalloc 4)) (_ (fill-props p 0 n))
+         (w (vh/t-mk-vec ctx p (* 2 n) ep)))
+    (fc/xfree ep) (fc/xfree p)
+    (ffi-write-u64 (body v) 128 (+ (body w) 8))
+    (fc/wr-u8! (body v) 9 n)
+    v))
+(def- fill-props ((p int) (i i64) (n i64)) -> i64 !ffi
+  (if (= i n) n
+    (progn (fc/wr-u32! p (* 16 i) 1) (fc/wr-u32! p (+ (* 16 i) 4) (+ i 1)) (ffi-write-u64 p (+ (* 16 i) 8) 1)
+           (fill-props p (+ i 1) n))))
+
+;; Family 4: the largest depth, property list, batch and number of misses, and one more of each. A transition of 0 stays.
+(def- family-limits () -> (list i64) (!io !ffi)
+  (let* ((app (new-app 3))
+         (ctx (ctx-of app))
+         (leaf (view ctx 11 nil nil nil))
+         (r (list
+              (status app (deep ctx 256 leaf)) (status app (deep ctx 257 leaf))
+              (outcome app (crowded ctx 64) 1000000) (status app (crowded ctx 65))
+              (outcome app (view ctx 0 (list (cons 10 0) (cons 21 0)) nil nil) 1000000)
+              (outcome app (view ctx 1 nil nil (texts ctx 0 512 "batch ")) 1000000)
+              (outcome app (view ctx 1 nil nil (texts ctx 0 513 "one more ")) 1000000))))
+    (fc/c-am-destroy app)
+    (append r (misses 4096) (misses 4097)
+        (pools (list (list 256 256) (list 256 257) (list 512) (list 513) (list 1025) (list 256 255 2) (list 256 255 3))))))
+
+;; Statuses with a pool of 1,024 bytes and texts of the given lengths. A long one is cached twice, for one line and
+;; wrapped, and a short one, which fits in one line, once.
+(def- pools ((rows (list (list i64)))) -> (list i64) (!io !ffi)
+  (if (null rows) nil
+    (let* ((app (new-app-pool 3 1024)) (rc (status app (view (ctx-of app) 1 nil nil (sized (ctx-of app) (car rows))))))
+      (fc/c-am-destroy app)
+      (cons rc (pools (cdr rows))))))
+(def- sized ((ctx int) (ns (list i64))) -> (list int) (!io !ffi)
+  (if (null ns) nil
+    (cons (view ctx 4 nil (list (cons 100 (cat (str (len ns)) (letters (- (car ns) 1) "")))) nil) (sized ctx (cdr ns)))))
+(def- misses ((n i64)) -> (list i64) (!io !ffi)
+  (let* ((app (new-app 3)) (rc (status app (view (ctx-of app) 1 nil nil (texts (ctx-of app) 0 n "t")))))
+    (fc/c-am-destroy app)
+    (list rc)))
+
+;; Family 5: 512 long texts that differ only at their start or only at their end, twice each, in one batch.
+(def- family-table () -> (list i64) (!io !ffi)
+  (let* ((app (new-app 3))
+         (ctx (ctx-of app))
+         (tail (letters 120 ""))
+         (r (list
+              (outcome app (view ctx 1 nil nil (append (texts ctx 0 256 tail) (texts ctx 0 512 tail) (texts ctx 100 300 tail))) 1000000)
+              (outcome app (view ctx 1 nil nil (append (heads ctx 0 512 tail) (heads ctx 0 512 tail))) 1000000))))
+    (fc/c-am-destroy app)
+    r))
+(def- heads ((ctx int) (i i64) (n i64) (tail str)) -> (list int) (!io !ffi)
+  (if (= i n) nil (cons (view ctx 4 nil (list (cons 100 (cat (str i) tail))) nil) (heads ctx (+ i 1) n tail))))
+
+;; Family 6: each byte as the first, a middle and the last one of a native view's kind. Returns the accepted bytes.
+(def- family-kinds () -> (list i64) (!io !ffi)
+  (let* ((app (new-app 1)) (v (view (ctx-of app) 12 nil (list (cons 108 "map")) nil))
+         (r (kinds app v (body (ffi-read-u64 (prop v 0) 8)) 0)))
+    (fc/c-am-destroy app)
+    r))
+(def- kinds ((app int) (v int) (s int) (c i64)) -> (list i64) (!io !ffi)
+  (if (= c 256) nil
+    (let ((a (kind-status app v s 8 c)) (b (kind-status app v s 9 c)) (d (kind-status app v s 10 c)))
+      (cond ((and (= a 0) (= b 0) (= d 0)) (cons c (kinds app v s (+ c 1))))
+            ((and (= a -1) (= b -1) (= d -1)) (kinds app v s (+ c 1)))
+            (t (cons (- -1 c) (kinds app v s (+ c 1))))))))
+(def- kind-status ((app int) (v int) (s int) (i i64) (c i64)) -> i64 (!io !ffi)
+  (let ((old (fc/rd-u8 s i)))
+    (fc/wr-u8! s i c)
+    (let ((rc (status app v))) (fc/wr-u8! s i old) rc)))
+
+;; Family 7: 16 texts whose hashes share their low ten bits, and so their first slot in the table of a batch, twice each.
+;; The hash depends on the slab's address, so search for them: lay out batches and read the hashes of their requests.
+;; Returns the status and the number of requests.
+(def- family-slot () -> (list i64) (!io !ffi)
+  (let* ((app (new-app 3)) (used (fc/c-app-get app 35)) (ids (same-slot app used 0 16))
+         (rc (batch app (append (named (ctx-of app) ids) (named (ctx-of app) ids)))) (n (fc/rd-u32 app (at-mreq-count))))
+    (fc/c-am-destroy app)
+    (list rc n)))
+
+;; Lay out these texts in a column and return the status, which is 1 while the texts wait for their sizes.
+(def- batch ((app int) (kids (list int))) -> i64 (!io !ffi)
+  (stage app (view (ctx-of app) 1 nil nil kids) 1000000)
+  (fc/c-am-layout-run app))
+
+;; Texts named by these numbers.
+(def- named ((ctx int) (ids (list i64))) -> (list int) (!io !ffi)
+  (if (null ids) nil (cons (view ctx 4 nil (list (cons 100 (str (car ids)))) nil) (named ctx (cdr ids)))))
+
+;; The first n numbers from i on with the hash bits, a batch of 512 at a time. Each batch reuses the arena from `used` on,
+;; and counts its misses anew.
+(def- same-slot ((app int) (used i64) (i i64) (n i64)) -> (list i64) (!io !ffi)
+  (fc/c-arena-set-used (fc/c-app-ptr app 4) used)
+  (fc/wr-u32! app (at-misses) 0)
+  (if (<= n 0) nil
+    (progn
+      (fc/require! (= (batch app (texts (ctx-of app) i (+ i 512) "")) 1) "batch")
+      (let ((found (slot-ids app i 0 n)))
+        (append found (same-slot app used (+ i 512) (- n (len found))))))))
+(def- slot-ids ((app int) (first i64) (k i64) (n i64)) -> (list i64) !ffi
+  (cond ((or (= k 512) (= n 0)) nil)
+        ((= (mod (fc/rd-u32 app (+ (at-mreqs) (+ (* 40 k) 24))) 1024) 5) (cons (+ first k) (slot-ids app first (+ k 1) (- n 1))))
+        (t (slot-ids app first (+ k 1) n))))
+
+;; Expected values by family.
+(def- pins () -> (list (list i64))
+  (list
+    (list 0 -7 -7 -7 -7 0 0 -7 -7 0 -7 -7 0 -7)
+    (list 426250493 738875729 1242998808 592460739 1505472491 2107907690 160745697 1199709348 170542569
+      672458567 1012284114 891072017 1155141548 1027115184 37860204 637034387 96393906 795970847 1838955668
+      1609128612 751720150)
+    (list 1498206808 522718657 1741908847 1025433038 1908559394 1330605069 1637831759 1637831761 1628806403
+      479499296)
+    (list 2 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 2 -1 2 2 -1 0 0 2 2 2)
+    (list 0 -1 956893793 -1 527518524 1444470623 1570213561 0 -14 0 -7 0 -7 -7 0 -7)
+    (list 293153948 1778596328)
+    ;; Dash, dot, digits, underscore and lowercase letters.
+    (list 45 46 48 49 50 51 52 53 54 55 56 57 95 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116
+          117 118 119 120 121 122)
+    (list 1 16)))
+
+;; Values of family f.
+(def- values-of ((f i64)) -> (list i64) (!io !ffi)
+  (cond ((= f 0) (family-configs)) ((= f 1) (family-keys)) ((= f 2) (family-children)) ((= f 3) (family-answers))
+        ((= f 4) (family-limits)) ((= f 5) (family-table)) ((= f 6) (family-kinds)) (t (family-slot))))
+
+;; Compare each family, or print them.
+(def- run-all ((f i64) (rest (list (list i64))) (dump bool)) -> i64 (!io !ffi)
+  (cond
+    ((null rest) (progn (print "ok") 0))
+    ((and dump (= f 3)) (run-all 4 (cdr rest) dump))
+    (t (let ((got (values-of f)))
+         (cond (dump (print (cat (str f) ": " (str got))) (run-all (+ f 1) (cdr rest) dump))
+               ((equal got (car rest)) (run-all (+ f 1) (cdr rest) dump))
+               (t (print (cat "family " (str f) " differs: " (str got))) (+ 10 f)))))))
+
+(def main () -> i64 (!io !ffi) (run-all 0 (pins) (= (len (sys-argv)) 2)))

@@ -1,7 +1,7 @@
 ;;; Byte work of layout_driver.aln in true i64 on every target: check stages, block addresses, 64-bit call arguments,
 ;;; canaries, seeded draws and digests. Pins are recorded digests over this 32,000-round seeded corpus (original C11
 ;;; am_layout_v2.c was last pure C11 in 438ae5eb1f, last present in e5788712fc, and deleted in 1ab316c6bc in favor of
-;;; am_layout_leaf_s.aln and this suite's prior Alien prefix-sum model).
+;;; am_layout_leaf_s.als and this suite's prior Alien prefix-sum model).
 
 ;; One digest each for corpus checks 200 to 208.
 (const-table Pins (array u64 9)

@@ -3,20 +3,21 @@
 
 (extern-c flex-positions "am_layout_s_flex_positions" ((s c-ptr) (n i64) (inner i64) (gap i64) (mode i64) (out c-ptr)) -> i64)
 (extern-c place-lines "am_layout_s_place_lines" ((align i64) (wrap i64) (avail i64) (gap i64) (buf c-ptr) (n i64)) -> i64)
-(extern-c size "am_layout_s_size" ((style c-ptr) (height i64) (content i64) (inner i64) (align i64)) -> i64)
+(extern-c size "am_layout_s_size" ((slab c-ptr) (bytes i64) (s i64) (height i64) (content i64)) -> i64)
 (extern-c scroll "am_layout_s_scroll" ((top i64) (bottom i64) (extent i64) (scale i64)) -> i64)
 (extern-c resolve "am_layout_s_flex_resolve" ((items c-ptr) (n i64) (inner i64) (gap i64) (s c-ptr)
   (f c-ptr) (i c-ptr) (w c-ptr)) -> i64)
 (extern-c child-flex "am_layout_s_flex" ((slab c-ptr) (bytes i64) (base i64) (node i64) (aux i64) (n i64)
   (tmp c-ptr) (sizes c-ptr) (pos c-ptr) (indices c-ptr) (flags c-ptr) (work c-ptr)
   (inner i64) (gap i64) (justify i64) (mode i64)) -> i64)
-(extern-c child-widths "am_layout_s_widths" ((slab c-ptr) (bytes i64) (base i64) (node i64) (aux i64) (n i64)
+(extern-c child-widths "am_layout_s_widths" ((slab c-ptr) (bytes i64) (node i64) (aux i64) (n i64)
   (inner i64) (align i64)) -> i64)
 (extern-c child-lines "am_layout_s_lines" ((slab c-ptr) (bytes i64) (node i64) (aux i64) (n i64) (tmp c-ptr)
   (lines i64) (column i64) (inner i64) (gap i64) (bits i64)) -> i64)
-(extern-c child-place "am_layout_s_place" ((slab c-ptr) (bytes i64) (base i64) (node i64) (aux i64) (n i64)
-  (tmp c-ptr) (kind i64) (parent c-ptr) (w i64) (h i64) (lines i64) (rtl i64)) -> i64)
-(extern-c window "am_layout_s_window" ((in c-ptr) (n i64) (out c-ptr) (on i64)) -> i64)
+(extern-c child-place "am_layout_s_place" ((slab c-ptr) (bytes i64) (node i64) (aux i64) (n i64)
+  (tmp c-ptr) (kind i64) (parent i64) (w i64) (h i64) (lines i64) (rtl i64)) -> i64)
+(extern-c window "am_layout_s_window" ((total i64) (height i64) (viewport i64) (scale i64) (least i64) (most i64)
+  (velocity i64) (offset i64) (old-limit i64) (old-seq i64) (seq i64) (target i64) (out c-ptr)) -> i64)
 (extern-c init "am_varlist_init" ((vl c-ptr) (heights c-ptr) (bit c-ptr) (cap u32) (count u32)
   (initial c-ptr) (default-height u32)) -> i32)
 (extern-c set-height "am_varlist_set_height" ((vl c-ptr) (idx u32) (height u32) (delta c-ptr)) -> i32)
@@ -42,7 +43,7 @@
 (def- size-row ((p i64)) -> bool !ffi
   (ffi-write-i32 p 0 10) (ffi-write-i32 p 4 20) (ffi-write-i32 p 8 0)
   (ffi-write-i32 p 12 100) (ffi-write-i32 p 16 0) (ffi-write-i32 p 20 100)
-  (fx= (size p 0 0 -1 0) 42949672970))
+  (fx= (size p 60 0 0 0) 42949672970))
 
 ;; Exercise the audited list API with disjoint, aligned record, height and tree spans.
 (def- bit-rows ((p i64)) -> i64 !ffi
@@ -54,24 +55,24 @@
           ((not (fx= (anchor 5 0 2 20 10) 7)) 12)
           (t 0))))
 
-;; The four sibling kernels share one Wasm32 node, aux record, VNode and scratch span.
+;; The four sibling kernels share one Wasm32 node, record, style and scratch span.
 (def- child-row () -> i64 !ffi
-  (let* ((bytes 384) (p (alloc bytes)) (o (alloc 64)) (aux 144) (vnode 192) (tmp (fx+ p 336)))
-    (ffi-write-i32 p aux (fx+ p vnode))
-    (ffi-write-i32 p 160 5)                    ;; LAux.ih (cross-axis intrinsic height).
-    (ffi-write-i32 p 180 9)                    ;; Nonzero line index must be overwritten by flex.
+  (let* ((bytes 384) (p (alloc bytes)) (o (alloc 64)) (aux 144) (style 256) (parent 192) (tmp (fx+ p 336)))
+    (ffi-write-i32 p aux style)
+    (ffi-write-i32 p 152 5)                    ;; Bounded intrinsic height.
+    (ffi-write-i32 p 164 9)                    ;; Nonzero line index must be overwritten by flex.
     (ffi-write-i32 p 256 11) (ffi-write-i32 p 260 -1) ;; Fixed width, automatic height.
     (ffi-write-i32 p 268 100) (ffi-write-i32 p 276 100) ;; Width and height maxima.
     (ffi-write-i32 p 308 7)                    ;; Flex basis, distinct from the fixed width.
     (ffi-write-i32 p 44 99)                    ;; Nonzero initial offset.
-    (ffi-write-i32 o 24 3) (ffi-write-i32 o 36 2) ;; Parent top and left padding.
+    (ffi-write-i32 p (fx+ parent 24) 3) (ffi-write-i32 p (fx+ parent 36) 2) ;; Parent top and left padding.
     (cond
       ((not (and (fx= (child-flex p bytes p 0 aux 1 tmp o (fx+ o 8) (fx+ o 16) (fx+ o 20) 0 20 0 0 2) 0)
-                 (fx= (ffi-read-u32 p 52) 7) (fx= (ffi-read-u32 p 44) 0) (fx= (ffi-read-u32 p 180) 0))) 13)
-      ((not (and (fx= (child-widths p bytes p 0 aux 1 20 0) 0) (fx= (ffi-read-u32 p 52) 11))) 14)
+                 (fx= (ffi-read-u32 p 52) 7) (fx= (ffi-read-u32 p 44) 0) (fx= (ffi-read-u32 p 164) 0))) 13)
+      ((not (and (fx= (child-widths p bytes 0 aux 1 20 0) 0) (fx= (ffi-read-u32 p 52) 11))) 14)
       ((not (and (fx= (child-lines p bytes 0 aux 1 tmp 1 0 20 0 1) 0)
                  (fx= (ffi-read-u32 tmp 0) 5) (fx= (ffi-read-u32 tmp 8) 0) (fx= (ffi-read-u32 tmp 16) 5))) 15)
-      ((not (and (fx= (child-place p bytes p 0 aux 1 tmp 2 o 20 20 1 -1) 1)
+      ((not (and (fx= (child-place p bytes 0 aux 1 tmp 2 parent 20 20 1 -1) 1)
                  (fx= (ffi-read-u32 p 44) 2) (fx= (ffi-read-u32 p 48) 3) (fx= (ffi-read-u32 p 56) 5))) 16)
       (t 0))))
 
@@ -83,7 +84,7 @@
                ((not (fx= (place-lines 3 2 100 0 0 3) 0)) 2)
                ((not (fx= (scroll 7 5 12 16) 17)) 3)
                ((not (fx= (resolve 0 0 1 0 0 0 0 p) 0)) 4)
-               ((or (not (fx= (window p 55 o 56) -1)) (not (fx= (window p 56 o 55) -1))) 5)
+               ((not (fx= (window 0 16 0 16 0 0 0 0 0 0 0 0 0) -1)) 5)
                ((not (flex-row p o)) 6)
                ((not (place-row p)) 7)
                ((not (size-row p)) 8)

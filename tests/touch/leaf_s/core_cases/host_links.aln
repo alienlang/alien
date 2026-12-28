@@ -36,7 +36,7 @@
   (def join-paths ((root str) (ps (list str))) -> (list str)
     (if (null ps) nil (cons (sh/path-join root (car ps)) (join-paths root (cdr ps)))))
 
-  ;; Path of the host am_layout.c Typed Alien-S leaf object that every am_layout.c link in `wd` shares.
+  ;; Path of the host layout leaf object that every core link in `wd` shares.
   (def layout-obj ((wd str)) -> str
     (sh/path-join wd "am_layout_leaf_s_host.o"))
 
@@ -50,7 +50,7 @@
                                 "--out-obj" (rec-obj wd)) "")))
       (if (not (fx= (at x 0) 0)) (error (cat "reconcile leaf: " (at x 2)))))
     (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" htgt
-                                "-O2" "--verify-ir" "--file" (sh/path-join root "ext/touch/core/am_layout_leaf_s.aln")
+                                "-O2" "--verify-ir" "--file" (sh/path-join root "ext/touch/core/am_layout_leaf_s.als")
                                 "--out-obj" (layout-obj wd)) "")))
       (if (fx= (at r 0) 0) 0 (progn (print-err (cat "[FAIL] layout leaf build:\n" (at r 1) (at r 2))) -1))))
 
@@ -81,7 +81,7 @@
            (vr (if (and with-vm (fx= (at ar 0) 0)) (sh/exec-cmd (host-leaf-cmd root "am_vm_leaf_s.als" vm-o) "") ar))
            (ext-os (if with-vm (list anim-o vm-o) (list anim-o)))
            (core (append (list "ext/touch/core/am_ambp_stream.c"
-                               "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
+                               "ext/touch/core/am_codec.c"
                                "ext/touch/core/am_runtime.c"
                                "ext/touch/core/am_vm.c")
                          (if with-reload (list "ext/touch/core/am_reload.c") nil)))
@@ -147,7 +147,6 @@
                                           "-Wall" "-Wextra" "-Werror" (cat "-I" inc-core)
                                           caller (sh/path-join root "ext/touch/core/am_runtime.c")
                                           (sh/path-join root "ext/touch/core/am_codec.c")
-                                          (sh/path-join root "ext/touch/core/am_layout.c")
                                           (sh/path-join root "ext/touch/core/am_vm.c")
                                           lib-a "-o" bin) "")
                        r-ar))

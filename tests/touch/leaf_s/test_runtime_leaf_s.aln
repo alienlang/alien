@@ -116,17 +116,28 @@
               (list "-c" src "-o" obj)))
     (cons obj (cons leaf (without common current)))))
 
-;; Recompile the exact historical C runtime and its core leaf when Git history is available. The fixed trace lets
-;; downstream source archives run the suite.
+;; Drop the current layout leaf from a link that brings its own.
+(def- without-layout ((objs (list str))) -> (list str)
+  (cond ((null objs) nil)
+        ((s/ends-with (car objs) "/am_layout_leaf_s.o") (without-layout (cdr objs)))
+        (t (cons (car objs) (without-layout (cdr objs))))))
+
+;; Recompile the exact historical C runtime with its C layout, in one unit, and its core and layout leaves when Git
+;; history is available. The fixed trace lets downstream source archives run the suite.
 (def- baseline ((cc str) (dir str) (defs (list str)) (common (list str))) -> str (!fs !exec !io)
   (let* ((base "8c59a84a9d9b3515caf22b60b5965a098975d680")
-         (r (sh/exec-cmd (list "git" "show" (cat base ":ext/touch/core/am_runtime.c")) "")))
+         (r (sh/exec-cmd (list "git" "show" (cat base ":ext/touch/core/am_layout.c") (cat base ":ext/touch/core/am_runtime.c")) ""))
+         (host (native/dbm-host-alien-target)))
     (if (= (at r 0) 0)
-      (let ((src (cat dir "/original.aln")) (obj (cat dir "/original.o")))
+      (let ((src (cat dir "/original.aln")) (obj (cat dir "/original.o"))
+            (layout-src (cat dir "/original_layout.aln")) (layout (cat dir "/original_layout.o")))
         (write-file src (run-ok "read historical core leaves" (list "git" "show" (cat base ":lib/touch/am_core_leaf_s.aln"))))
-        (build-leaf (native/dbm-host-alien-target) "-O2" src obj nil)
+        (write-file layout-src
+          (run-ok "read historical layout leaves" (list "git" "show" (cat base ":ext/touch/core/am_layout_leaf_s.aln"))))
+        (build-leaf host "-O2" src obj nil)
+        (build-leaf host "-O2" layout-src layout nil)
         (run-ok "historical C runtime"
-          (build-probe cc "-O2" dir defs (historical-reconciler cc dir defs base common) (at r 1) obj nil)))
+          (build-probe cc "-O2" dir defs (cons layout (without-layout (historical-reconciler cc dir defs base common))) (at r 1) obj nil)))
       (progn (print "[INFO] Git baseline unavailable. Using the recorded trace of the original C runtime.")
              (expected-trace (not (null defs)))))))
 

@@ -13,7 +13,7 @@ Waves 11 and 12 added freestanding, zero-allocation units (C headers `ext/touch/
 Wiring these subsystems end-to-end across iOS, Android, Web/Wasm32, and the CLI must satisfy every hard gate:
 
 1. **Zero Slab & Struct Growth (Verified by Artifact Gate):** `AM_SLAB_WIDGET`, `sizeof(AmTNode) == 144`, and `sizeof(AmLayoutStyle) == 60` remain unchanged (`_Static_assert` + `test_compact_slab.c`).
-2. **Zero Heap Allocation:** Both APIs are freestanding (`0` malloc, `0` libc, `0` static mutable globals). `ext/touch/core/am_layout_leaf_s.aln` defines the functions of `am_layout_v2.h` and `lib/touch/am_core_leaf_s.aln` those of `am_primitives.h`. Both keep the C ABI on x86-64, AArch64 and Wasm32.
+2. **Zero Heap Allocation:** Both APIs are freestanding (`0` malloc, `0` libc, `0` static mutable globals). `ext/touch/core/am_layout_leaf_s.als` defines the functions of `am_layout_v2.h` and `lib/touch/am_core_leaf_s.aln` those of `am_primitives.h`. Both keep the C ABI on x86-64, AArch64 and Wasm32.
 3. **Owner-Thread Confinement:** Every host controller (`AmIosHost`, `AlienTouchHost` / `AmAndroidSlot`, and Wasm32 host) is strictly confined to the UI/owner thread, matching existing reconciler/physics lifecycle rules. Destroy tears down and zeroes all host-owned `AmVarList` memory.
 4. **Shared Coordinate Envelope & Overflow Safety:**
    - All item heights are clamped to `[AM_VARLIST_MIN_H_Q4 (16), AM_Q4_COORD_MAX (536870911)]`.

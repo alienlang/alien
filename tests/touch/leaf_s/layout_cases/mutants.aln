@@ -1,6 +1,7 @@
 ;;; Exact-exit mutant tables for the layout kernels, the resolver, the geometry and the tree walk.
 (module layout_cases.mutants
-  (export flex-guard-mutants justify-mutants place-mutants resolve-guard-mutants resolve-math-mutants resolve-state-mutants geometry-mutants placement-mutants flex-mutants width-mutants place-child-mutants window-mutants record-mutants walk-mutants)
+  (export flex-guard-mutants justify-mutants place-mutants resolve-guard-mutants resolve-math-mutants resolve-state-mutants geometry-mutants placement-mutants flex-mutants width-mutants place-child-mutants window-mutants record-mutants walk-mutants
+    forged-mutants)
 
   ;; A mutant is (exact exit code, unique production text, replacement).
   (def- mu ((code i64) (old str) (new str)) -> (tuple i64 str str) (vec code old new))
@@ -9,13 +10,9 @@
   (def flex-guard-mutants () -> (list (tuple i64 str str))
     (list (mu 27 "(bit-xor (sar a 63) 0x7fffffffffffffff) s" "s s")
           (mu 27 "(bit-xor (sar a 63) 0x7fffffffffffffff) s" "(bit-and (sar a 63) 0x8000000000000000) s")
-          (mu 44 "(bit-xor (sar a 63) 0x7fffffffffffffff) s" "(bit-or (sar a 63) 0x7fffffffffffffff) s")
+          (mu 42 "(bit-xor (sar a 63) 0x7fffffffffffffff) s" "(bit-or (sar a 63) 0x7fffffffffffffff) s")
           (mu 27 "(if (<= inner used) (return 0))" "(if (<= inner used) (return 1))")
           (mu 45 "0x7fffffffffffffff d))))" "d d))))")
-          (mu 41 "prod (bit-xor (sar gap 63) 0x7fffffffffffffff)" "prod prod")
-          (mu 42 "prod (bit-xor (sar gap 63) 0x7fffffffffffffff)" "prod 0x7fffffffffffffff")
-          (mu 41 "prod (bit-xor (sar gap 63) 0x7fffffffffffffff)" "prod (sar gap 63)")
-          (mu 40 "(= hi (sar prod 63))" "(= hi 0)")
           (mu 1 "(if (= n 0) (return 0))\n  (if (or (u> n 0xffffffff) (ptr-null? sizes)"
                 "(if (= n -1) (return 0))\n  (if (or (u> n 0xffffffff) (ptr-null? sizes)")
           (mu 4 "(or (u> n 0xffffffff) (ptr-null? sizes)" "(or (> n 0xffffffff) (ptr-null? sizes)")
@@ -39,7 +36,8 @@
           (mu 22 "((= mode 2) left)" "((= mode 2) (sar left 1))")
           (mu 24 "((= mode 4) (sar edge 1))" "((= mode 4) edge)")
           (mu 25 "((= mode 5) edge)" "((= mode 5) q)")
-          (mu 20 "(if (< i cut) 1 0)" "(if (<= i cut) 1 0)")))
+          (mu 20 "(if (< i cut) 1 0)" "(if (<= i cut) 1 0)")
+          (mu 25 "((= mode 5) (+ n 1)) (else 1)" "((= mode 5) (+ n 2)) (else 1)")))
 
   ;; Align-content, stretch and WRAP_REVERSE mutants of the line-placement kernel.
   (def place-mutants () -> (list (tuple i64 str str))
@@ -56,7 +54,8 @@
           (mu 28 "(dir i64 (if (= wrap 2) -1 1))\n           (line i64 (if (= wrap 2) last 0)))"
                  "(dir i64 1)\n           (line i64 0))")
           (mu 28 "(if (= align 5) (+ size (+ q bump)) size)" "size")
-          (mu 28 "(+ size (+ step bump))" "(+ size step)")))
+          (mu 28 "(+ size (+ step bump))" "(+ size step)")
+          (mu 28 "(used i64 (* gap last))" "(used i64 (* gap 0))")))
 
   ;; Mutate argument checks and work metering independently of the arithmetic cases.
   (def resolve-guard-mutants () -> (list (tuple i64 str str))
@@ -84,12 +83,12 @@
           (mu 202 "(if (> positive 0) (return factor))" "(if (> positive 0) (return 1))")
           (mu 202 "(if (<= base 0) (return 0))" "(if (<= base 0) (return 1))")
           (mu 202 "(* base factor) -1" "(* base factor) (* base factor)")
-          (mu 202 "(if (= rem 0) (return (udiv bits sum)))" "(if (= rem 0) (return 0))")
-          (mu 202 "(q i64 0) (n i64 64)" "(q i64 0) (n i64 63)")
-          (mu 202 "(shr bits 63)" "(shr bits 62)")
-          (mu 202 "(or (!= carry 0) (u>= rem sum))" "(u>= rem sum)")
-          (mu 202 "0x7fffffffffffffff (+ base d)" "0x7fffffffffffffff (- base d)")
-          (mu 202 "(t (- base d))" "(t (+ base d))")))
+          (mu 202 "(return (udiv (* mag weight) sum))" "(return 0)")
+          (mu 202 "(n i64 128)" "(n i64 120)")
+          (mu 202 "(shr mag (shr n 1))" "(shr mag (shr n 2))")
+          (mu 202 "(or (u< rem add) (u>= rem sum))" "(u>= rem sum)")
+          (mu 202 "(if (> rem 0) d (neg d))" "(if (> rem 0) (neg d) d)")
+          (mu 202 "(if (> rem 0) rem (neg rem))" "rem")))
 
   ;; Probe frozen/surviving indices and the charged, source-order rounding pass.
   (def resolve-state-mutants () -> (list (tuple i64 str str))
@@ -111,18 +110,23 @@
     (list (mu 100 "(!= (shr base 31) 0)" "(< base 0)")
           (mu 102 "(top i64 (if (< base mx) base mx))" "(top i64 base)")
           ;; Reversing the bound order lets a lower maximum beat the minimum.
-          (mu 110 "(top i64 (if (< base mx) base mx))\n           (size i64 (if (> top mn) top mn))"
-                  "(top i64 (if (> base mn) base mn))\n           (size i64 (if (< top mx) top mx))")
-          (mu 100 "(ptr-load-u32 style 9)" "(ptr-load-u32 style 6)")
-          (mu 100 "(ptr-load-u32 style 7)" "(ptr-load-u32 style 8)")
-          (mu 101 "(ptr-load-u32 style 6)" "(ptr-load-u32 style 7)")
-          (mu 101 "(ptr-load-u32 style 8)" "(ptr-load-u32 style 9)")
-          (mu 102 "(ptr-load-u32 style 3)" "(ptr-load-u32 style 5)")
+          (mu 110 "(top i64 (if (< base mx) base mx))\n           (size i64 (if (= (sizeof Word) 8) (if (> top mn) top mn)"
+                  "(top i64 (if (> base mn) base mn))\n           (size i64 (if (= (sizeof Word) 8) (if (< top mx) top mx)")
+          (mu 100 "(pads i64 (+ (load-u32 slab (+ s 28)) (load-u32 slab (+ s 36))))"
+                  "(pads i64 (+ (load-u32 slab (+ s 28)) (load-u32 slab (+ s 24))))")
+          (mu 100 "(pads i64 (+ (load-u32 slab (+ s 28)) (load-u32 slab (+ s 36))))"
+                  "(pads i64 (+ (load-u32 slab (+ s 32)) (load-u32 slab (+ s 36))))")
+          (mu 101 "(set! pads (+ (load-u32 slab (+ s 24)) (load-u32 slab (+ s 32))))"
+                  "(set! pads (+ (load-u32 slab (+ s 28)) (load-u32 slab (+ s 32))))")
+          (mu 101 "(set! pads (+ (load-u32 slab (+ s 24)) (load-u32 slab (+ s 32))))"
+                  "(set! pads (+ (load-u32 slab (+ s 24)) (load-u32 slab (+ s 36))))")
+          (mu 208 "(load-u32 slab (+ s 12))" "(load-u32 slab (+ s 20))")
           (mu 102 "(u> base 536870911)" "(u>= base 536870911)")
           (mu 103 "(u> base 536870911)" "(u> base 536870912)")
           (mu 104 "(u> base 536870911)" "(> base 536870911)")
           (mu 110 "(!= (shr base 31) 0)" "(or (= base 0) (!= (shr base 31) 0))")
-          (mu 110 "(ptr-load-u32 style 0)" "(ptr-load-u32 style 1)")))
+          (mu 110 "(base i64 (load-u32 slab s))" "(base i64 (load-u32 slab (+ s 4)))")
+          (mu 103 "(u> base 536870911)" "(u> base 536870913)")))
 
   ;; Scroll extents: both limits and the padding of an empty list.
   (def placement-mutants () -> (list (tuple i64 str str))
@@ -132,7 +136,8 @@
           (mu 130 "(u> h 536870911)" "(u> h 536870912)")
           (mu 131 "(> (* h scale) 1073741824)" "(>= (* h scale) 1073741824)")
           (mu 132 "(> (* h scale) 1073741824)" "(> (* h scale) 1073741840)")
-          (mu 133 "(u> h 536870911)" "(> h 536870911)")))
+          (mu 133 "(u> h 536870911)" "(> h 536870911)")
+          (mu 129 "(u> h 536870911)" "(u> h 536870910)")))
 
   ;; Flex items, line breaks and the stored sizes, offsets and lines.
   (def flex-mutants () -> (list (tuple i64 str str))
@@ -140,12 +145,12 @@
           (mu 208 "(q i64 (+ node (* 4 column)))" "(q i64 node)")
           (mu 208 "(put-u64! slab item base-size)" "(put-u64! slab item 0)")
           (mu 208 "(if (!= (shr base-size 31) 0)" "(if (= base-size 1)")
-          (mu 208 "(+ b (offsetof LAux bh))" "(+ b (offsetof LAux bw))")
-          (mu 208 "(+ b (offsetof LAux bw))" "(+ b (offsetof LAux iw))")
-          (mu 208 "(load-u64 slab (+ vn 108))" "(load-u64 slab (+ vn 112))")
-          (mu 208 "(load-u64 slab (+ vn 80))" "(load-u64 slab (+ vn 72))")
-          (mu 208 "(bit-and bounds 0xffffffff)" "0")
-          (mu 208 "(shr bounds 32)" "536870911")
+          (mu 208 "(load-u32 slab (+ b 4))" "(load-u32 slab (+ b 8))")
+          (mu 208 "(load-u32 slab (+ b 4))" "(load-u32 slab (+ b 0))")
+          (mu 208 "(load-u64 slab (+ s 44))" "(load-u64 slab (+ s 48))")
+          (mu 208 "(bounds i64 (if (= column 0) (load-u64 slab (+ s 8)) (load-u64 slab (+ s 16))))" "(bounds i64 (if (= column 0) (load-u64 slab (+ s 16)) (load-u64 slab (+ s 8))))")
+          (mu 208 "(put-u64! slab (+ item 8) (bit-and bounds 0xffffffff))" "(put-u64! slab (+ item 8) 0)")
+          (mu 208 "(put-u64! slab (+ item 16) (shr bounds 32))" "(put-u64! slab (+ item 16) 536870911)")
           (mu 208 "(if (> mode 1)\n" "(if (> mode 3)\n")
           (mu 208 "(if (> mode 1)\n" "(if (> mode 0)\n")
           (mu 208 "(and (> used inner) (> k 0))" "(and (>= used inner) (> k 0))")
@@ -163,28 +168,30 @@
           (mu 208 "(set! used (+ used (+ size gap)))" "(set! used (+ used size))")
           (mu 215 "(if (u> at 0x3fffffff) 0x3fffffff at)" "(bit-and at 0x1fffffff)")
           (mu 215 "(if (u> at 0x3fffffff) 0x3fffffff at)" "(if (u> at 0x1fffffff) 0x1fffffff at)")
-          (mu 208 "(bit-and line 0xffff)" "0")
+          (mu 208 "(if (> mode 1) (put-u32! slab (+ a 20) (bit-and line 0xffffffff)))" "(if (> mode 1) (put-u32! slab (+ a 20) (bit-and (+ line 1) 0xffffffff)))")
           (mu 208 "(set! line (+ line 1))" "(set! line (+ line 2))")
-          (mu 227 "(if (!= rc 0) (return rc))" "(if (!= rc 0) (return 0))")
-          (mu 227 "(if (!= rc 0) (return rc))" "(if (!= rc 0) (return -5))")
-          (mu 210 "(or (u> b (- (len slab) (sizeof LAux))) (u> item (- (len slab) 32)))"
-              "(u> b (- (len slab) (sizeof LAux)))")))
+          (mu 227 "(let ((rc i64 (call-leaf am_layout_s_flex_resolve tmp k inner (* gap (- k 1)) sizes flags indices work)))\n          (if (!= rc 0) (return rc)))" "(let ((rc i64 (call-leaf am_layout_s_flex_resolve tmp k inner (* gap (- k 1)) sizes flags indices work)))\n          (if (!= rc 0) (return 0)))")
+          (mu 227 "(let ((rc i64 (call-leaf am_layout_s_flex_resolve tmp k inner (* gap (- k 1)) sizes flags indices work)))\n          (if (!= rc 0) (return rc)))" "(let ((rc i64 (call-leaf am_layout_s_flex_resolve tmp k inner (* gap (- k 1)) sizes flags indices work)))\n          (if (!= rc 0) (return -5)))")
+          (mu 210 "(if (or (u> b (- (len slab) 48)) (u> item (- (len slab) 32))) (return -1))"
+              "(if (u> b (- (len slab) 48)) (return -1))")
+          (mu 208 "(put-u32! slab (+ q 52) (bit-and size 0xffffffff))" "(put-u32! slab (+ q 52) (bit-and size 0xfffffffe))")
+          (mu 208 "(set! used (+ used (+ size gap)))" "(set! used (+ used (+ size (* gap 2))))")))
 
   ;; Widths of overlaid children and the extents of wrapped lines.
   (def width-mutants () -> (list (tuple i64 str str))
     (list (mu 208 "(= (if (= own 255) align own) 3)" "(= own 3)")
           (mu 208 "(= (if (= own 255) align own) 3)" "(= align 3)")
           (mu 208 "(or (< inner v) (=" "(or (> inner v) (=")
-          (mu 208 "(set! v (load-u32 slab (+ a (offsetof LAux iw))))"
-              "(set! v (load-u32 slab (+ a (offsetof LAux bw))))")
-          (mu 208 "(own i64 (at slab (+ vn 122)))" "(own i64 (at slab (+ vn 120)))")
-          (mu 208 "(v i64 (load-u32 slab (+ vn 64)))" "(v i64 (load-u32 slab (+ vn 68)))")
-          (mu 208 "flex-cap v (load-u32 slab (+ vn 72))" "flex-cap v 0")
-          (mu 208 "(load-u32 slab (+ vn 76))" "536870911")
-          (mu 208 "(if (= column 0) (load-u32 slab (+ a (offsetof LAux ih)))"
-              "(if (= column 0) (load-u32 slab (+ a (offsetof LAux bh)))")
-          (mu 208 "(load-u32 slab (+ a (offsetof LAux ih))) (load-u32 slab (+ q 52))"
-              "(load-u32 slab (+ a (offsetof LAux ih))) (load-u32 slab (+ q 56))")
+          (mu 208 "(set! v (load-u32 slab (+ a 8)))"
+              "(set! v (load-u32 slab (+ a 4)))")
+          (mu 208 "(own i64 (at slab (+ s 58)))" "(own i64 (at slab (+ s 56)))")
+          (mu 208 "(v i64 (load-u32 slab s))" "(v i64 (load-u32 slab (+ s 4)))")
+          (mu 208 "(call-leaf flex-cap v (load-u32 slab (+ s 8)) (load-u32 slab (+ s 12)))" "(call-leaf flex-cap v 0 (load-u32 slab (+ s 12)))")
+          (mu 208 "(load-u32 slab (+ s 12))" "536870911")
+          (mu 208 "(if (= column 0) (load-u32 slab (+ a 8)) (load-u32 slab (+ q 52)))"
+              "(if (= column 0) (load-u32 slab (+ q 52)) (load-u32 slab (+ a 8)))")
+          (mu 208 "(load-u32 slab (+ a 8)) (load-u32 slab (+ q 52))"
+              "(load-u32 slab (+ a 8)) (load-u32 slab (+ q 56))")
           (mu 208 "(ptr-put-i64! tmp i 0)" "(ptr-put-i64! tmp i 40)")
           (mu 208 "(if (> size (ptr-load-i64 tmp line)) (ptr-put-i64! tmp line size))" "(ptr-put-i64! tmp line size)")
           (mu 208 "(if (> size (ptr-load-i64 tmp line))" "(if (< size (ptr-load-i64 tmp line))")
@@ -192,16 +199,17 @@
           (mu 226 "(if (u>= line lines) (return -1))\n        (if (> size"
               "(if (u> line lines) (return -1))\n        (if (> size")
           (mu 208 "(bit-and (shr bits 2) 7)" "(bit-and (shr bits 3) 7)")
-          (mu 208 "(bit-and bits 3) inner" "(bit-and bits 1) inner")))
+          (mu 208 "(bit-and bits 3) inner" "(bit-and bits 1) inner")
+          (mu 208 "(call-leaf flex-cap v (load-u32 slab (+ s 8)) (load-u32 slab (+ s 12)))" "(call-leaf flex-cap v (load-u32 slab (+ s 12)) (load-u32 slab (+ s 8)))")))
 
   ;; Heights, alignment, mirroring and coordinate bounds of placed children.
   (def place-child-mutants () -> (list (tuple i64 str str))
     (list (mu 208 "(full i64 (if (= kind 1) w h))" "(full i64 h)")
-          (mu 208 "(top i64 (ptr-load-u32 parent 6))" "(top i64 (ptr-load-u32 parent 8))")
-          (mu 208 "(left i64 (ptr-load-u32 parent 9))" "(left i64 (ptr-load-u32 parent 7))")
-          (mu 208 "(align i64 (bit-and (ptr-load-u32 parent 14) 255))" "(align i64 0)")
-          (mu 208 "(set! off (ptr-load-i64 tmp (+ lines line)))" "(set! off 0)")
-          (mu 208 "(set! cross (ptr-load-i64 tmp (+ (* 2 lines) line)))" "(set! cross full)")
+          (mu 208 "(top i64 (load-u32 slab (+ parent 24)))" "(top i64 (load-u32 slab (+ parent 32)))")
+          (mu 208 "(left i64 (load-u32 slab (+ parent 36)))" "(left i64 (load-u32 slab (+ parent 28)))")
+          (mu 208 "(align i64 (at slab (+ parent 56)))" "(align i64 0)")
+          (mu 208 "(set! off (ptr-load-i64 tmp (bit-and (+ lines line) 0x1ffffffff)))" "(set! off 0)")
+          (mu 208 "(set! cross (ptr-load-i64 tmp (bit-and (+ (* 2 lines) line) 0x3ffffffff)))" "(set! cross full)")
           (mu 225 "(if (u>= line lines) (return -1))\n            (set! off"
               "(if (u> line lines) (return -1))\n            (set! off")
           (mu 208 "(set! ch (load-u32 slab (+ q 56)))" "(set! ch ch)")
@@ -211,8 +219,8 @@
           (mu 208 "(if (!= kind 8)\n" "(if (!= kind 9)\n")
           (mu 208 "(or (< cross ch) (= al 3)) cross ch)" "(< cross ch) cross ch)")
           (mu 208 "(or (< cross ch) (= al 3)) cross ch)" "(= al 3) cross ch)")
-          (mu 208 "flex-cap v (load-u32 slab (+ vn 80))" "flex-cap v 0")
-          (mu 208 "(load-u32 slab (+ vn 84))" "536870911")
+          (mu 208 "(call-leaf flex-cap v (load-u32 slab (+ s 16)) (load-u32 slab (+ s 20)))" "(call-leaf flex-cap v 0 (load-u32 slab (+ s 20)))")
+          (mu 208 "(load-u32 slab (+ s 20))" "536870911")
           (mu 208 "(set! y (+ y off))" "(set! y y)")
           (mu 208 "(set! dy (- cross ch))" "(set! dy 0)")
           (mu 208 "(set! x (+ x (load-u32 slab (+ q 44))))" "(set! x x)")
@@ -235,44 +243,37 @@
               "(- (- rtl x) (load-u32 slab (+ q 52))) -536870912 536870911")
           (mu 208 "(bit-and x 0xffffffff)" "x")
           (mu 208 "(bit-and y 0xffffffff)" "y")
-          (mu 208 "(set! top (+ (+ top ch) (ptr-load-u32 parent 10)))" "(set! top (+ top ch))")
+          (mu 208 "(set! top (+ (+ top ch) gap))" "(set! top (+ top ch))")
           (mu 219 "(and (> top 536870911) (< (+ c 1) n))" "(> top 536870911)")
           (mu 220 "(and (> top 536870911) (< (+ c 1) n))" "(and (> top 536870912) (< (+ c 1) n))")
           (mu 219 "(and (> top 536870911) (< (+ c 1) n))" "(and (>= top 536870911) (< (+ c 1) n))")))
 
   ;; List window: jumps, clamping, row budget and overscan.
   (def window-mutants () -> (list (tuple i64 str str))
-    (list (mu 209 "(if (or (< (len in) (sizeof AmLazyIn)) (< (len o) (sizeof AmLazyOut))) (return -1))"
-              "(if (< (len o) (sizeof AmLazyOut)) (return -1))")
-          (mu 209 "(if (or (< (len in) (sizeof AmLazyIn)) (< (len o) (sizeof AmLazyOut))) (return -1))"
-              "(if (< (len in) (sizeof AmLazyIn)) (return -1))")
-          (mu 208 "(if (< vh 0) (set! vh 0))" "(if (< vh 0) (set! vh vh))")
+    (list (mu 209 "(if (ptr-null? job) (return -1))" "(if (ptr-null? job) (return 0))")
+          (mu 208 "(if (ptr-null? job) (return -1))" "(return -1)")
+          (mu 208 "(vh i64 (if (< viewport 0) 0 viewport))" "(vh i64 viewport)")
           (mu 208 "(if (> content vh) (- content vh) 0)" "(- content vh)")
-          (mu 208 "(if (> (field-get AmLazyIn seq in 0) seq)" "(if (>= (field-get AmLazyIn seq in 0) seq)")
-          (mu 208 "(set! eff (field-get AmLazyIn target in 0))" "(set! eff eff)")
-          (mu 208 "(set! bumped 257)" "(set! bumped 1)")
-          (mu 208 "(at i64 (call-leaf flex-cap eff 0 limit))" "(at i64 eff)")
-          (mu 208 "(or (< at eff) (< limit (field-get AmLazyIn old_max in 0)))" "(< at eff)")
-          (mu 208 "(or (< at eff) (< limit (field-get AmLazyIn old_max in 0)))"
-              "(< limit (field-get AmLazyIn old_max in 0))")
-          (mu 208 "(or (= total 0) (= vh 0))" "(= total 0)")
-          (mu 208 "(+ (+ at vh) (- ih 1))" "(+ at vh)")
-          (mu 222 "(+ (udiv (- vh 1) ih) 2)" "(+ (udiv (- vh 1) ih) 1)")
-          (mu 208 "(udiv (udiv 536870912" "(udiv (udiv 536870911")
+          (mu 208 "(jump i64 (if (> seq old_seq) 1 0))" "(jump i64 (if (>= seq old_seq) 1 0))")
+          (mu 208 "(eff i64 (if (!= jump 0) target offset))" "(eff i64 target)")
+          (mu 208 "(ptr-put-i64! job 26 (if (!= jump 0) seq old_seq))" "(ptr-put-i64! job 26 old_seq)")
+          (mu 208 "(or (< at eff) (< limit old_limit)) 1" "(or (< at eff) (< limit old_limit)) 0")
+          (mu 208 "(if (or (= total 0) (= vh 0)) (return 0))" "(if (= total 0) (return 0))")
+          (mu 208 "(end i64 (udiv (+ (+ at vh) (- height 1)) height))" "(end i64 (udiv (+ at vh) height))")
+          (mu 222 "(worst i64 (+ (udiv (- vh 1) height) 2))" "(worst i64 (+ (udiv (- vh 1) height) 1))")
+          (mu 208 "(spare i64 (udiv (udiv 536870912 scale) height))" "(spare i64 (udiv (udiv 536870911 scale) height))")
           (mu 208 "(if (> end total) (set! end total))" "(if (> end total) (set! end end))")
-          (mu 208 "(field-put! AmLazyOut content_h o 0 content)" "(field-put! AmLazyOut content_h o 0 limit)")
-          (mu 208 "(field-put! AmLazyOut vis_end o 0 end)" "(field-put! AmLazyOut vis_end o 0 first)")
-          (mu 208 "(if (> spare 256) (set! spare 256))" "(if (> spare 257) (set! spare 257))")
-          (mu 208 "(if (> worst total) total worst)" "worst")
-          (mu 208 "(set! spare (- spare (- end first)))" "(set! spare spare)")
-          (mu 208 "(if (< vel 0) (- 0 vel) vel) 8)" "vel 8)")
+          (mu 208 "(ptr-put-i64! job 24 limit)" "(ptr-put-i64! job 24 0)")
+          (mu 208 "(ptr-put-i64! job 29 end)" "(ptr-put-i64! job 29 first)")
+          (mu 208 "(vel i64 (shr (if (< velocity 0) (- 0 velocity) velocity) 8))" "(vel i64 velocity)")
           (mu 208 "(if (< vel most) vel most)" "vel")
-          (mu 208 "(half i64 (shr spare 1))\n                 (up i64" "(half i64 spare)\n                 (up i64")
+          (mu 208 "(half i64 (shr spare 1))" "(half i64 spare)")
           (mu 208 "(if (< over first) over first)" "over")
           (mu 208 "(if (< over (- total end)) over (- total end))" "over")
           (mu 208 "(if (< (- spare up) down) (set! down (- spare up)))" "(if (< spare down) (set! down spare))")
-          (mu 208 "(field-put! AmLazyOut origin o 0 (* (- first up) ih))"
-              "(field-put! AmLazyOut origin o 0 (* first ih))")))
+          (mu 208 "(ptr-put-i64! job 30 (- first up))" "(ptr-put-i64! job 30 first)")
+          (mu 208 "(ptr-put-i64! job 25 at)" "(ptr-put-i64! job 25 limit)")
+          (mu 208 "(ptr-put-i64! job 28 first)" "(ptr-put-i64! job 28 end)")))
 
   ;; Record bounds, forged views, coordinates written before their check, and values cut to 32 bits.
   (def record-mutants () -> (list (tuple i64 str str))
@@ -283,50 +284,122 @@
           (mu 213 "(or (< (len slab) 144) (u>= (- lines 1) n))" "(u>= (- lines 1) n)")
           (mu 211 "(> node (- (len slab) (* n 144)))" "(>= node (- (len slab) (* n 144)))")
           (mu 211 "(u> q (- (len slab) 140))" "(u> q (- (len slab) 144))")
-          (mu 211 "(or (u> b (- (len slab) (sizeof LAux))) (u> item (- (len slab) 32)))"
-              "(u> item (- (len slab) 32))")
-          (mu 212 "(let ((vn i64 (- (field-get LAux vn slab b) base)))"
-              "(let ((vn i64 (bit-and (- (load-u32 slab b) base) 0xffffffff)))")
-          (mu 212 "(let ((vn i64 (- (field-get LAux vn slab a) base)))"
-              "(let ((vn i64 (bit-and (- (load-u32 slab a) base) 0xffffffff)))")
-          (mu 212 "(let ((vn i64 (- (field-get LAux vn slab a) base))\n"
-              "(let ((vn i64 (bit-and (- (load-u32 slab a) base) 0xffffffff))\n")
+          (mu 211 "(if (or (u> b (- (len slab) 48)) (u> item (- (len slab) 32))) (return -1))"
+              "(if (u> item (- (len slab) 32)) (return -1))")
+          (mu 212 "(let ((s i64 (load-u32 slab b)))\n            (if (> s (- (len slab) 60)) (return -1))"
+              "(let ((s i64 (load-u32 slab b)))\n            (if (> s (- (len slab) 48)) (return -1))")
+          (mu 212 "(let ((s i64 (load-u32 slab a)))\n        (if (> s (- (len slab) 60)) (return -1))\n        (let ((own i64 (at slab (+ s 58))) (v i64 (load-u32 slab s)))"
+              "(let ((s i64 (load-u32 slab a)))\n        (if (> s (- (len slab) 48)) (return -1))\n        (let ((own i64 (at slab (+ s 58))) (v i64 (load-u32 slab s)))")
+          (mu 212 "(let ((s i64 (load-u32 slab a))\n            (ch i64 (load-u32 slab (+ a 8)))\n            (cross i64 full) (off i64 0) (x i64 left) (y i64 top) (dx i64 0) (dy i64 0))\n        (if (> s (- (len slab) 60)) (return -1))"
+              "(let ((s i64 (load-u32 slab a))\n            (ch i64 (load-u32 slab (+ a 8)))\n            (cross i64 full) (off i64 0) (x i64 left) (y i64 top) (dx i64 0) (dy i64 0))\n        (if (> s (- (len slab) 48)) (return -1))")
           (mu 228 "(if (or (u> (+ x"
               "(if (u> (+ y 536870912) 1073741823) (put-u32! slab (+ q 48) (bit-and y 0xffffffff)))\n(if (or (u> (+ x")
           (mu 208 "(if (or (u> (+ x 536870912) 1073741823)"
               "(put-u32! slab (+ q 44) (bit-and x 0xffffffff))\n          (if (or (u> (+ x 536870912) 1073741823)")
           (mu 229 "(load-u32 slab (+ q 52))) 0 536870911)" "(load-u32 slab (+ q 52))) 0 0x7fffffffffffffff)")
-          (mu 208 "(eff i64 (field-get AmLazyIn eff in 0))" "(eff i64 (load-u32 in (offsetof AmLazyIn eff)))")
-          (mu 208 "(set! eff (field-get AmLazyIn target in 0))" "(set! eff (load-u32 in (offsetof AmLazyIn target)))")
-          (mu 208 "(field-get AmLazyIn old_max in 0)" "(load-u32 in (offsetof AmLazyIn old_max))")
-          (mu 208 "(shr (if (< vel 0) (- 0 vel) vel) 8)" "(sar (shl (shr (if (< vel 0) (- 0 vel) vel) 8) 40) 40)")))
+          (mu 208 "(eff i64 (if (!= jump 0) target offset))" "(eff i64 offset)")
+          (mu 208 "(jump i64 (if (> seq old_seq) 1 0))" "(jump i64 (if (>= seq old_seq) 1 0))")
+          (mu 208 "(or (< at eff) (< limit old_limit))" "(or (< at eff) (< limit 0))")
+          (mu 208 "(vel i64 (shr (if (< velocity 0) (- 0 velocity) velocity) 8))" "(vel i64 (shr (if (< velocity 0) (- 0 velocity) velocity) 40))")))
 
-  ;; Mutants of the tree walk, root and row geometry and limits in am_layout.c, with the tree-case family that fails.
+  ;; Mutants of the tree walk, root and row geometry and limits in the leaf, with the tree-case family that fails.
   (def walk-mutants () -> (list (tuple i64 str str))
-    (list (mu 10 "int32_t w = n->w - s->pad_left_q4 - s->pad_right_q4" "int32_t w = n->w - s->pad_left_q4")
-          (mu 10 "h = n->h - s->pad_top_q4 - s->pad_bot_q4;" "h = n->h - s->pad_top_q4;")
-          (mu 10 "if (w < 0) w = 0;" "")
-          (mu 10 "(vertical && s->h_q4 < 0)" "(vertical && s->h_q4 < -1)")
-          (mu 15 "if (!am_arena_fits(scratch, 53U * (size_t)cn)) return AM_ERR_OOM;" "")
-          (mu 15 "if (stack && vertical == height) {"
-              "if (stack && 53U * cn > scratch->cap - scratch->used) return -7;\nif (stack && vertical == height) {")
-          (mu 15 "if (stack && vertical == height) {"
-              "if (53U * cn > scratch->cap - scratch->used) return -7;\nif (stack && vertical == height) {")
-          (mu 15 "if (!am_arena_fits(scratch" "if (height && !am_arena_fits(scratch")
-          (mu 17 "n->x = root_x; " "")
-          (mu 12 "return rc == AM_ERR_FUEL ? lay_charge(L, INT64_MAX) : (int)rc;" "return (int)rc;")
-          (mu 10 ".wrap_line + 1;\n" ".wrap_line + 0;\n")
-          (mu 10 "am_layout_flags_rtl(s->layout_flags) ? n->w : -1" "am_layout_flags_rtl(s->layout_flags) ? w : -1")
-          (mu 15 "if (rc < cn) stop = first + (uint32_t)rc;" "if (rc < cn) return AM_ERR_OVERFLOW;")
-          (mu 15 "if (rc < cn) stop = first + (uint32_t)rc;" "if (rc < cn) stop = first;")
-          (mu 15 "if (rc < 0 && cn == 0U) return (int)rc;" "")
-          (mu 11 "if (rc < 0) stop = first + cn - 1U;" "if (rc < 0) return (int)rc;")
-          (mu 10 "if (pp != NULL) pp->i32 = (int32_t)rc;" "")
-          (mu 10 "end = up->first_child + up->child_count;" "end = up->first_child + up->child_count - 1U;")
-          (mu 10 "(int64_t)last->y + last->h" "(int64_t)last->y")
-          (mu 15 "53U * (size_t)cn))" "40U * (size_t)cn))")
-          (mu 15 "53U * (size_t)cn))" "54U * (size_t)cn))")
-          (mu 10 "L->round = (uint16_t)(1U + height);" "L->round = 1U;")
-          (mu 13 "rn->y = (int32_t)r * n->item_h;" "")
-          (mu 13 "*nrows += rows;" "*nrows = rows;")
-          (mu 11 "&& p[i - 1U].pres_kind == AM_PRES_SHEET" "&& i == 9U"))))
+    (list (mu 10 "(set! w (- (- width (load-u32 slab (+ s 36))) (load-u32 slab (+ s 28))))"
+                 "(set! w (- width (load-u32 slab (+ s 36))))")
+          (mu 10 "(h i64 (- (- (load-u32 slab (+ q 56)) (load-u32 slab (+ s 24))) (load-u32 slab (+ s 32))))"
+                 "(h i64 (- (load-u32 slab (+ q 56)) (load-u32 slab (+ s 24))))")
+          (mu 10 "      (if (< w 0) (set! w 0))\n      (if (< h 0) (set! h 0))"
+          "      (if (< w 0) (progn))\n      (if (< h 0) (set! h 0))")
+          (mu 10 "      (if (< w 0) (set! w 0))\n      (if (< h 0) (set! h 0))"
+          "      (if (< w 0) (set! w 0))\n      (if (< h 0) (progn))")
+          (mu 10 "(if (and (u<= (- kind 1) 1) (= (bit-and column (shr (load-u32 slab (+ s 4)) 31)) 0))"
+          "(if (and (u<= (- kind 1) 1) (= (bit-and column (shr (load-u32 slab (+ s 4)) 31)) 1))")
+          (mu 15 "(if (> (* n 53) (ptr-load-i64 job 4)) (return -7))"
+          "(if (> (* n 53) (* n 53)) (return -7))")
+          (mu 15 "(if (> (* n 53) (ptr-load-i64 job 4)) (return -7))"
+          "(if (> (* n 53) (ptr-load-i64 job 0)) (return -7))")
+          (mu 15 "(if (> (* n 53) (ptr-load-i64 job 4)) (return -7))"
+          "(if (>= (* n 53) (ptr-load-i64 job 4)) (return -7))")
+          (mu 10 "(call-leaf pair (+ (+ (+ (field-get AmApp slab slab 0) (ptr-load-i64 job 0)) 44) (* i 144)) place size)"
+          "(call-leaf pair (+ (+ (+ (field-get AmApp slab slab 0) (ptr-load-i64 job 0)) 44) (* i 144)) 0 0)")
+          (mu 12 "0xfffffffb" "0")
+          (mu 10 "(= (+ i 1) (+ first (shr kids 32)))" "(= i (+ first (shr kids 32)))")
+          (mu 10 "(if (= (bit-and bits 0x20000000) 0) -1 width)"
+          "(if (= (bit-and bits 0x20000000) 0) -1 w)")
+          (mu 11 "(if (> rc 0) (set! stop rc))" "(if (> rc 0) (return -2))")
+          (mu 11 "(if (> rc 0) (set! stop rc))" "(if (> rc 0) (set! stop 0))")
+          (mu 15 "(if (> rc 0) (set! stop rc))\n          (if (< rc 0) (return rc))"
+          "(if (> rc 0) (set! stop rc))\n          (if (< rc 0) (return 0))")
+          (mu 11 "(if (= from stop) (return -2))" "(if (= from stop) (return 0))")
+          (mu 13 "(put-u64! slab (+ q 104) (ptr-load-i64 job 25))" "(put-u64! slab (+ q 104) 0)")
+          (mu 10 "(last i64 (+ c (shr kids 32)))" "(last i64 (+ c (- (shr kids 32) 1)))")
+          (mu 10 "(+ (load-u32 slab (+ cq 48)) (load-u32 slab (+ cq 56)))" "(load-u32 slab (+ cq 48))")
+          (mu 15 "(* n 53)" "(* n 40)")
+          (mu 15 "(* n 53)" "(* n 54)")
+          (mu 10 "(round i64 (shr (+ 2 (ptr-load-i64 job 16)) 1))" "(round i64 1)")
+          (mu 13 "(shl (* k height) 32)" "0")
+          (mu 19 "(ptr-put-i64! job 15 (+ (ptr-load-i64 job 15) rows))" "(ptr-put-i64! job 15 rows)")
+          (mu 11 "(if (= kind 16) h low)"
+          "(if (= kind 9) h low)")))
+
+  ;; Mutants of each limit, of what views that am_rt_mk_vnode never saw may do, of the request table, and of the checks on
+  ;; C's answers, with the family of forged_cases.aln that fails.
+  (def forged-mutants () -> (list (tuple i64 str str))
+    (list (mu 14 "(> depth 255)" "(> depth 256)")
+          (mu 14 "(> depth 255)" "(> depth 254)")
+          (mu 14 "(> (- end p) 1024)" "(> (- end p) 1040)")
+          (mu 14 "(> (- end p) 1024)" "(>= (- end p) 1024)")
+          (mu 14 "(>= count 512)" "(>= count 511)")
+          (mu 14 "(> misses 4096)" "(> misses 4097)")
+          (mu 14 "(> misses 4096)" "(>= misses 4096)")
+          (mu 14 "(<= (+ used n) (field-get AmSlabConfig mcache_pool_bytes" "(<= (+ used (- n 1)) (field-get AmSlabConfig mcache_pool_bytes")
+          (mu 14 "(<= (+ used n) (field-get AmSlabConfig mcache_pool_bytes" "(< (+ used n) (field-get AmSlabConfig mcache_pool_bytes")
+          (mu 14 "(> n (field-get AmSlabConfig mcache_pool_bytes slab (offsetof AmApp cfg)))) (return -7))" "(> n 65535)) (return 0))")
+          (mu 14 "(= id (if (= kind 6) 16 21)) (= id 21)" "(= id (if (= kind 6) 16 22)) (= id 22)")
+          (mu 11 "(= id (if (= kind 6) 16 21))" "(= id 21)")
+          (mu 10 "(< (len slab) 1048576) 8192 65536" "(< (len slab) 1048576) 8193 65536")
+          (mu 10 "(< (len slab) 1048576) 8192 65536" "(< (len slab) 1048576) 8191 65536")
+          (mu 10 "(< (len slab) 1048576) 8192 65536" "(< (len slab) 1048576) 8192 65537")
+          (mu 10 "(+ (ptr-load-i64 job 10) n)" "(+ (ptr-load-i64 job 10) (bit-and n 65535))")
+          (mu 11 "((= id 100) (set! text b))" "((= id 100) (set! text (+ text b)))")
+          (mu 11 "(if (and (= text 0) (= kind 6)) (set! text hint))" "(if (= kind 6) (set! text hint))")
+          (mu 11 "(if (> id 101) (set! more 0))" "(if (> id 109) (set! more 0))")
+          (mu 11 "((= id 101) (set! hint b))" "((= id 101) (if (= hint 0) (set! hint b)))")
+          (mu 12 "(if (and (= n 0) (!= kind 8)) (return 0))" "(if (or (u<= (- kind 4) 2) (and (= n 0) (!= kind 8))) (return 0))")
+          (mu 12 "(ptr-put-i64! job 11 1)" "(ptr-put-i64! job 11 0)")
+          (mu 12 "(if (!= kids 0)\n            (set! i" "(if (and (!= kids 0) (u> (- (at slab (+ r 36)) 4) 2))\n            (set! i")
+          (mu 13 "(> index (if (!= (field-get AmTurn has_old_tree slab (offsetof AmApp turn)) 0) (load-u32 slab (+ old 4)) 0))"
+                 "(> index 4294967295)")
+          (mu 13 "(> index (if (!= (field-get AmTurn has_old_tree slab (offsetof AmApp turn)) 0) (load-u32 slab (+ old 4)) 0))"
+                 "(> index (load-u32 slab (+ old 4)))")
+          (mu 13 "(load-u32 slab (+ old 4)) 0)" "(+ (load-u32 slab (+ old 4)) 1) 0)")
+          (mu 13 "(load-u32 slab (+ old 4)) 0)" "0 0)")
+          (mu 13 "(load-u32 slab (+ old 4)) 0)" "(load-u32 slab (+ old 4)) 1)")
+          (mu 13 "(< (field-get AmTurn staged_scroll_count slab (offsetof AmApp turn)) event)" "(< 1024 event)")
+          (mu 13 "(if (>= sample 0xffffff00) 1 0)" "(if (>= sample 0xfffffeff) 1 0)")
+          (mu 13 "(if (>= sample 0xffffff00) 1 0)" "(if (> sample 0xffffff00) 1 0)")
+          (mu 13 "(if (>= sample 0xffffff00) 1 0)" "(if (= sample 0xffffff00) 1 0)")
+          (mu 13 "(if (>= sample 0xffffff00) 1 0)" "0")
+          ;; Slash, backquote, colon, caret, comma and the brace after z, and then each end of the good ranges.
+          (mu 16 "(= c 47) (= c 96)" "(= c 96) (= c 96)")
+          (mu 16 "(= c 47) (= c 96)" "(= c 47) (= c 47)")
+          (mu 16 "(= c 47) (= c 96)" "(= (bit-and c -49) 47)")
+          (mu 16 "(u> (- c 45) 12)" "(u> (- c 45) 13)")
+          (mu 16 "(u> (- c 95) 27)" "(u> (- c 94) 28)")
+          (mu 16 "(u> (- c 45) 12)" "(u> (- c 44) 13)")
+          (mu 16 "(u> (- c 95) 27)" "(u> (- c 95) 28)")
+          (mu 16 "(u> (- c 45) 12)" "(u> (- c 45) 11)")
+          (mu 16 "(u> (- c 95) 27)" "(u> (- c 95) 26)")
+          (mu 16 "(u> (- c 45) 12)" "(u> (- c 46) 11)")
+          (mu 16 "(u> (- c 95) 27)" "(u> (- c 97) 25)")
+          (mu 16 "(j i64 (+ s n))" "(j i64 (+ s (- n 1)))")
+          (mu 16 "(while (> j s)" "(while (> j (+ s 1))")
+          (mu 15 "(set! i (+ i (bit-or 1 (shr h 10))))" "(set! n 0)")
+          (mu 15 "(put-u16! slab slot (bit-and (+ count 1) 0xffff))" "(put-u16! slab slot (bit-and count 0xffff))")
+          (mu 15 "(if (= count 0) (call-leaf zero slab table 2048))" "(if (= count 1) (call-leaf zero slab table 2048))")
+          (mu 15 "(call-leaf entry-same slab (+ (- (offsetof AmApp mreqs) 40) (* 40 n)) queue h k0 k1 from)" "0")
+          (mu 11 "(set! w (shl w (* 8 (- i n)))))\n        ;; 64" "(set! w (shr w (* 8 (- i n)))))\n        ;; 64")
+          (mu 11 "(set! a (bit-or id 0x10000))" "(set! a a)")
+          (mu 11 "(set! a (bit-and a -4278190081))" "(set! a a)")
+          (mu 11 "(and (= (load-u32 slab (+ r 12)) 0) (= id 17))" "(= id 17)")
+          (mu 11 "(!= (bit-and a 0xff0000) 0)) (set! then 65535))" "(= (bit-and a 0xff0000) 9)) (set! then 65535))"))))

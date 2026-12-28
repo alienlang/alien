@@ -1,4 +1,4 @@
-;;; Lay out random view trees with the whole C core around am_layout_leaf_s.aln: stacks, wrapping, RTL, overlays, scroll
+;;; Lay out random view trees with the whole C core around am_layout_leaf_s.als: stacks, wrapping, RTL, overlays, scroll
 ;;; views, texts measured in rounds, screens and lazy lists, with extreme sizes, small work budgets and small slabs, and
 ;;; fixed views at the scratch limit and at overflows that a work limit precedes.
 ;;; Each family hashes every status, remaining work, trap and measurement request, and after a success the staged tree
@@ -9,8 +9,11 @@
 ;;; One family uses scratch arenas that are often too small. The replaced C also counted the scratch that ancestors
 ;;; held, so that family's pin comes from the same C with each stack limited to 53 bytes per child, as in the leaf. The
 ;;; two C versions differ only in views that ran out of memory.
+;;; The last two families, texts that share or barely miss a measurement and lazy lists of extreme sizes, were pinned with
+;;; this driver on the C boundary that still collected the texts itself (am_layout.c of 70dfaee663).
 ;;; Usage: layout_tree_cases [dump]. Exits with 10 plus the number of the first family that differs.
 
+(import touch_abi :only (abi-off))
 (import touch_ffi_core :as fc)
 (import touch_vnode_helper :as vh)
 
@@ -28,9 +31,9 @@
 ;; Next draw below n.
 (def- draw ((n i64)) -> i64 !ffi (fc/rng-rand-u32 (rng) n))
 
-;; A length: usually small, sometimes past the viewport, and near the coordinate limit in family 1.
+;; A length: usually small, sometimes past the viewport, and near the coordinate limit in families 1 and 9.
 (def- dim () -> i64 !ffi
-  (cond ((not (= (family) 1)) (if (= (draw 5) 0) (draw 40000) (draw 900)))
+  (cond ((and (not (= (family) 1)) (not (= (family) 9))) (if (= (draw 5) 0) (draw 40000) (draw 900)))
         ((= (draw 6) 0) (- 536870911 (draw 3)))
         ((= (draw 8) 0) (+ 268435455 (draw 5)))
         (t (draw 900))))
@@ -53,7 +56,7 @@
 (def- space ((n i64)) -> i64 !ffi
   (cond
     ((= (draw 2) 0) 0)
-    ((and (= (family) 1) (= (draw 9) 0)) (dim))
+    ((and (or (= (family) 1) (= (family) 9)) (= (draw 9) 0)) (dim))
     (t (draw n))))
 
 ;; Random style in AmLayoutStyle field order; one in five is nil.
@@ -77,13 +80,22 @@
   (ffi-write-u64 p (* 8 i) (vh/t-mk-pair ctx (fc/val-from-i59 id) v (errs)))
   (+ i 1))
 
-;; Properties: text and its font for text views, and an unrelated one.
+;; In family 8, a text view also gets a weight, a line limit and, in a text field, a placeholder.
+(def- text-props! ((ctx int) (p int) (i i64) (kind i64)) -> i64 (!io !ffi)
+  (let* ((a (if (= (draw 2) 0) (prop! ctx p i 4 (fc/val-from-i59 (* 100 (+ 1 (draw 9))))) i))
+         (b (if (= (draw 3) 0) (prop! ctx p a 14 (fc/val-from-i59 (+ 1 (draw 3)))) a)))
+    (if (and (= kind 6) (> (draw 4) 0)) (prop! ctx p b 101 (vh/t-mk-str ctx (letters (draw 12) "") (errs))) b)))
+
+;; Properties: text and its font for text views, and an unrelated one. Texts are short in family 8, so that many are
+;; empty or alike, and some text fields have none.
 (def- props ((ctx int) (kind i64)) -> int (!io !ffi)
-  (let* ((p (fc/xalloc 40)) (text (and (>= kind 4) (<= kind 6)))
-         (a (if text (prop! ctx p 0 100 (vh/t-mk-str ctx (letters (draw 30) "") (errs))) 0))
+  (let* ((p (fc/xalloc 64)) (text (and (>= kind 4) (<= kind 6)))
+         (own (and text (not (and (= (family) 8) (= kind 6) (= (draw 4) 0)))))
+         (a (if own (prop! ctx p 0 100 (vh/t-mk-str ctx (letters (draw (if (= (family) 8) 3 30)) "") (errs))) 0))
          (b (if (and text (= (draw 2) 0)) (prop! ctx p a 3 (fc/val-from-i59 (+ 160 (* 64 (draw 3))))) a))
          (c (if (= kind 6) (prop! ctx p b 16 (fc/val-from-i59 (fc/c-slot-inc 5))) b))
-         (n (if (= (draw 3) 0) (prop! ctx p c 1 (fc/val-from-i59 (+ 1 (draw 99)))) c))
+         (d (if (= (draw 3) 0) (prop! ctx p c 1 (fc/val-from-i59 (+ 1 (draw 99)))) c))
+         (n (if (and text (= (family) 8)) (text-props! ctx p d kind) d))
          (v (if (= n 0) (fc/k-nil) (vh/t-mk-vec ctx p n (errs)))))
     (fc/xfree p)
     v))
@@ -91,7 +103,8 @@
 ;; Kinds by weight: overlays, columns, rows, scroll views, texts and leaves. Slot 8 also admits lazy lists.
 (def- kind-of ((depth i64)) -> i64 !ffi
   (if (and (= (fc/c-slot-get 8) 1) (= (draw 3) 0)) 9
-  (let ((k (at (vec 0 1 1 1 2 2 2 3 8 4 4 5 6 7 10 11) (draw 16))))
+  (let ((k (at (if (= (family) 8) (vec 0 1 1 2 2 8 4 4 4 5 5 6 6 6 6 10) (vec 0 1 1 1 2 2 2 3 8 4 4 5 6 7 10 11))
+               (draw 16))))
     (if (and (<= depth 0) (or (<= k 3) (and (= k 8) (= (draw 2) 0)))) (pick 2 4 11) k))))
 
 ;; Store n random children from index i on.
@@ -133,8 +146,8 @@
 
 ;; view(): one root, or in one case of four a main view and up to three screens. Family 2 leaves little work.
 (def- cb-view ((ctx int) (st int) (out int)) -> i64 (!io !ffi)
-  (fc/c-slot-set 8 (if (= (family) 3) 1 0))
-  (let* ((p (fc/xalloc 32)) (depth (cond ((= (family) 3) 2) ((= (family) 4) 9) (t 4)))
+  (fc/c-slot-set 8 (if (or (= (family) 3) (= (family) 9)) 1 0))
+  (let* ((p (fc/xalloc 32)) (depth (cond ((or (= (family) 3) (= (family) 9)) 2) ((= (family) 4) 9) (t 4)))
          (main (node ctx (kind-of depth) depth)))
     (ffi-write-u64 p 0 main)
     (ffi-write-u64 out 0 (if (> (draw 4) 0) main (vh/t-mk-vec ctx p (+ 1 (screens! ctx p 1 (draw 4))) (errs))))
@@ -151,6 +164,10 @@
   (reseed! (+ (seed) (* 7 lid)) (+ 1 idx))
   (ffi-write-u64 out 0 (node ctx (kind-of 2) (draw 3)))
   (fc/rd-i32 (errs) 0))
+
+;; The cache-hit counter follows last_patch_ops and measure_rounds in AmStats, whose base the ABI table checks.
+(def- cache-hits ((app int)) -> i64 !ffi
+  (fc/rd-u32 app (+ (abi-off "AmApp" "stats.last_patch_ops") 8)))
 
 ;; Fold one word into a digest below 2^31 - 1.
 (def- fold ((h i64) (v int)) -> i64 (mod (+ (* h 1000003) (mod (+ v 18446744073709551616) 4294967291)) 2147483647))
@@ -222,7 +239,8 @@
     (fc/require! (and (not (= app 0)) (= (fc/c-am-reg-aot app vt) 0)) "app")
     (fc/c-slot-set-u64 7 app)
     (let* ((r (pump app patch mq (if (= f 7) (start-insets app patch mq) (start-view app patch mq f)) h)) (rc (car r))
-           (h1 (fold (fold (fold (cdr r) rc) (fc/c-app-get app 47)) (fc/c-app-get app 45))))
+           (h0 (fold (fold (fold (cdr r) rc) (fc/c-app-get app 47)) (fc/c-app-get app 45)))
+           (h1 (if (= f 8) (fold h0 (cache-hits app)) h0)))
       (if (not (= rc 2)) (progn (fc/c-am-destroy app) h1)
         (let* ((tree (fc/c-app-ptr app (- 1 (fc/c-app-get app 10))))
                (h2 (fold-bytes h1 tree 64 (+ 64 (* 144 (fc/rd-u32 tree 4)))))
@@ -244,13 +262,21 @@
 
 ;; Views at a limit: a row of eight (0), a row (1) or scroll view (2) whose last child is out of range while the column
 ;; in it still needs work, an empty scroll view with too much padding (3), a column with a text (4) or a spacer (5),
-;; and an overlay (6) or scroll view (7) of seven.
+;; an overlay (6) or scroll view (7) of seven, a text alone (8), an empty text before another one (9), one in a scroll view
+;; with too much padding (10), and one before a spacer that is too wide for their row (11).
 (def- limit-view ((ctx int) (which i64)) -> int (!io !ffi)
   (let ((box (vh/sty-wh 100 100)) (rigid (put (vh/sty-wh 5 5) 12 0)) (big 536870911))
     (cond ((= which 0) (plain ctx 2 box (spacers ctx 8)))
           ((= which 3) (plain ctx 8 (put (put box 6 big) 8 5) nil))
           ((= which 4) (plain ctx 1 box (list (plain ctx 4 (vh/sty-wh -1 -1) nil))))
           ((= which 5) (plain ctx 1 box (spacers ctx 1)))
+          ((= which 8) (plain ctx 4 (vh/sty-wh -1 -1) nil))
+          ((= which 9)
+           (plain ctx 1 box (list (plain ctx 4 (vh/sty-wh -1 -1) nil)
+                                  (vh/t-mk-vnode ctx (errs) 4 1 (vh/sty-wh -1 -1) (list (cons 3 160)) nil nil nil (fc/k-nil)))))
+          ((= which 10) (plain ctx 8 (put (put (vh/sty-wh 600 100) 6 big) 8 5) (list (plain ctx 4 (vh/sty-wh -1 -1) nil))))
+          ((= which 11)
+           (plain ctx 2 (vh/sty-wh -1 100) (list (plain ctx 4 (vh/sty-wh -1 -1) nil) (plain ctx 11 (vh/sty-wh big 7) nil))))
           ((>= which 6) (plain ctx (if (= which 6) 0 8) box (spacers ctx 7)))
           (t (let ((kids (list (plain ctx 0 rigid nil) (plain ctx 1 rigid (spacers ctx 3)))))
                (if (= which 1) (plain ctx 2 (put box 9 big) kids) (plain ctx 8 (put box 8 big) kids)))))))
@@ -279,12 +305,12 @@
 (def- least-work ((app int) (work i64)) -> i64 !ffi
   (if (= (limit-run app work) -5) (least-work app (+ work 1)) work))
 
-;; Cache a single-line width of 500 for an empty text in the default font.
-(def- cache-text ((app int)) -> i64 (!io !ffi)
+;; Cache a width of 500 for an empty text in the default font within `limit`.
+(def- cache-text ((app int) (limit i64)) -> i64 (!io !ffi)
   (let ((k (fc/xalloc 32)))
     (fc/wr-u16! k 2 400)
     (fc/wr-i32! k 8 224)
-    (fc/wr-i32! k 12 536870911)
+    (fc/wr-i32! k 12 limit)
     (ffi-write-ptr k 16 k)
     (let ((rc (fc/c-am-mcache-insert app k 500 280)))
       (fc/xfree k)
@@ -293,7 +319,7 @@
 ;; Only rows need scratch for widths, and only columns for heights. With 8 bytes of it, a column's second measurement
 ;; round and a work limit before the heights both come before the memory error, and overlays and scroll views fit.
 (def- run-columns ((slab int) (size int) (h i64)) -> i64 (!io !ffi)
-  (let* ((text (limit-app slab size 4 8)) (_ (fc/require! (= (cache-text text) 0) "cache"))
+  (let* ((text (limit-app slab size 4 8)) (_ (fc/require! (= (cache-text text 536870911) 0) "cache"))
          (round (limit-run text 999))
          (box (limit-app slab size 5 8)) (short (limit-run box 4)) (trap (fc/c-app-get box 45))
          (full (limit-run box 999))
@@ -309,14 +335,33 @@
          (empty (limit-run (limit-app slab size 3 1000) 999)))
     (run-columns slab size (fold (fold (fold (fold (fold (fold (fold 7 fits) full) a) ra) b) rb) empty))))
 
-;; Digests of the recursive C passes, by family: five of random views, the limits, views with little scratch and views
-;; with insets.
-(def- pins () -> (vec i64) (vec 1604305555 1852424027 1831460308 1697342258 76665472 1981239025 270055207 639834755))
+;; Fold the status and the cache hits of limit view `which`, with its first text cached
+;; for one line and for no width.
+(def- run-text-hits ((slab int) (size int) (which i64) (h i64)) -> i64 (!io !ffi)
+  (let ((app (limit-app slab size which 1000)))
+    (fc/require! (and (= (cache-text app 536870911) 0) (= (cache-text app 0) 0)) "cache")
+    (let ((rc (limit-run app 999)))
+      (fold (fold h rc) (cache-hits app)))))
+
+;; Fold the least work of a text whose width is cached: its last unit is the measuring pass that asks for the height.
+;; Then count the cache hits of layouts that miss or fail after one.
+(def- run-text-work ((slab int) (size int) (h i64)) -> i64 (!io !ffi)
+  (fc/wr-i32! (errs) 0 0)
+  (let ((text (limit-app slab size 8 1000)))
+    (fc/require! (= (cache-text text 536870911) 0) "cache")
+    (let* ((a (least-work text 0)) (h1 (fold (fold h a) (limit-run text a))))
+      (run-text-hits slab size 11 (run-text-hits slab size 10 (run-text-hits slab size 9 h1))))))
+
+;; Digests of the C passes, by family: five of random views, the limits, views with little scratch, views with insets,
+;; texts, and lists of extreme sizes.
+(def- pins () -> (vec i64) (vec 1604305555 1852424027 1831460308 1697342258 76665472 1981239025 270055207 639834755 24392707 1494426127))
 
 ;; Run each family against its pin, or print all digests.
 (def- run-all ((vt int) (slab int) (size int) (patch int) (mq int) (f i64) (dump bool)) -> i64 (!io !ffi)
   (if (= f (len (pins))) (progn (print "ok") 0)
-    (let ((h (if (= f 5) (run-limits slab size) (run-family vt slab size patch mq f 0 600 7))))
+    (let ((h (cond ((= f 5) (run-limits slab size))
+                   ((= f 8) (run-text-work slab size (run-family vt slab size patch mq f 0 600 7)))
+                   (t (run-family vt slab size patch mq f 0 600 7)))))
       (cond (dump (print (str h)) (run-all vt slab size patch mq (+ f 1) dump))
             ((= h (at (pins) f)) (run-all vt slab size patch mq (+ f 1) dump))
             (t (print (cat "family " (str f) " differs: " (str h))) (+ 10 f))))))

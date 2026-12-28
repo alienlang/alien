@@ -131,7 +131,7 @@
                              "--out-obj" anim-leaf-o))))
          (_ (checked (timed-command (Tools-timeout-bin ctx) "60"
                        (list alien "--alien-s" "--hidden" "--target" "aarch64-apple-ios-sim"
-                             "--minos" "17.0" "-O2" "--verify-ir" "--file" "ext/touch/core/am_layout_leaf_s.aln"
+                             "--minos" "17.0" "-O2" "--verify-ir" "--file" "ext/touch/core/am_layout_leaf_s.als"
                              "--out-obj" layout-leaf-o))))
          (_ (checked (timed-command (Tools-timeout-bin ctx) "60"
                        (list alien "--alien-s" "--hidden" "--target" "aarch64-apple-ios-sim" "--minos" "17.0"
@@ -171,7 +171,7 @@
                        (list (Tools-xcrun ctx) "--sdk" "iphonesimulator" "ld" "-r" "-arch" "arm64"
                              "-unexported_symbol" "_am_ios_s_*" "-o" comb-o rec-o host-o leaf-o))))
          (src (append (list "ext/touch/core/am_ambp_stream.c"
-                            "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c")
+                            "ext/touch/core/am_codec.c")
                       (if release nil (list "ext/touch/core/am_reload.c" rl-leaf-o delta-o sim-symbols-o))
                       (list "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"
                             core-leaf-o aot-leaf-o anim-leaf-o layout-leaf-o rec-leaf-o codec-leaf-o vm-leaf-o

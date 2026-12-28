@@ -400,21 +400,25 @@
       (abi-set "AmPropEntry" "str_val" p sv)
       (fill-props props (fx+ i 1) n id sv))))
 
-;; Layout a forged vnode of kind with n string props of one id and text, from an array of exactly n entries: refused, or
-;; laid out when ok.
-(def- forged-case! ((app int) (kind i64) (n i64) (id i64) (text str) (ok bool) (what str)) -> i64 (!io !ffi)
+;; Layout a forged vnode of kind with n string props of one id and text, laid out when ok and otherwise refused. The props
+;; are a vector's words in the frame arena, or, when away, an array outside the slab.
+(def- forged-props! ((app int) (kind i64) (n i64) (id i64) (text str) (away bool) (ok bool) (what str)) -> i64 (!io !ffi)
   (progn
     (fc/c-am-turn-begin app 0)
-    (let* ((ctx (ec/app-ctx app)) (props (fc/xalloc (fx* n (abi-size "AmPropEntry")))))
+    (let* ((ctx (ec/app-ctx app)) (size (abi-size "AmPropEntry")) (props (fc/xalloc (fx* n size))))
       (fill-props props 0 n id (ec/mk-str ctx text))
-      (let ((rc (layout app (forge ctx kind props n))))
+      (let* ((v (if away 0 (ec/mk-vec-of ctx props (fx/ (fx* n size) 8))))
+             (rc (layout app (forge ctx kind (if away props (+ (- v (mod v 8)) 8)) n))))
         (if ok (ec/eq! rc 0 what) (ec/eq! rc -1 what)))
       (fc/xfree props))))
+(def- forged-case! ((app int) (kind i64) (n i64) (id i64) (text str) (ok bool) (what str)) -> i64 (!io !ffi)
+  (forged-props! app kind n id text nil ok what))
 
-;; Rules that am_rt_mk_vnode also enforces, for vnodes that didn't come from it. Layout keeps 64 string pointers per node on
-;; its stack, so the property count is a memory bound there and not a repeated check.
+;; Rules that am_rt_mk_vnode also enforces, for vnodes that didn't come from it. Layout lists at most 64 props of a node
+;; in its scratch, and reads them from the slab only.
 (def- check-layout-forged () -> i64 (!io !ffi)
   (let ((app (fc/c-am-create-cfg-prof 2 63 (fc/c-slab-preset 1))))
+    (forged-props! app 0 1 105 "x" t nil "layout a forged box with props outside the slab")
     (forged-case! app 0 64 105 "x" t "layout a forged box with 64 props")
     (forged-case! app 0 65 105 "x" nil "layout a forged box with 65 props")
     (forged-case! app 0 1 108 "x" nil "layout a forged box with a native kind")

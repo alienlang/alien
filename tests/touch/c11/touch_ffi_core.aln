@@ -192,15 +192,19 @@
   (extern-c r-am-vm-invoke "am_vm_invoke"
     ((app c-ptr) (slot c-ptr) (ctx c-ptr) (fi u32) (args c-ptr) (argc u32) (out c-ptr)) -> i32)
   (extern-c r-am-ctx-setup "am_ctx_setup" ((app c-ptr) (ctx c-ptr) (slot c-ptr)) -> void)
-  (extern-c r-am-flex-resolve "am_flex_resolve"
-    ((it c-ptr) (n u32) (inn i64) (gaps i64) (sz c-ptr) (fl c-ptr) (ix c-ptr) (wb c-ptr)) -> i32)
-  (extern-c r-am-flex-positions "am_flex_positions"
-    ((sz c-ptr) (n u32) (inn i64) (gap i64) (just u32) (out c-ptr)) -> i32)
-  (extern-c r-am-lazy-window "am_lazy_compute_window" ((in c-ptr) (out c-ptr)) -> i32)
+  (extern-c r-am-flex-resolve "am_layout_s_flex_resolve"
+    ((it c-ptr) (n i64) (inn i64) (gaps i64) (sz c-ptr) (fl c-ptr) (ix c-ptr) (wb c-ptr)) -> i64)
+  (extern-c r-am-flex-positions "am_layout_s_flex_positions"
+    ((sz c-ptr) (n i64) (inn i64) (gap i64) (just i64) (out c-ptr)) -> i64)
+  (extern-c r-am-lazy-window "am_layout_s_window"
+    ((total i64) (height i64) (viewport i64) (scale i64) (least i64) (most i64) (velocity i64) (offset i64) (old-limit i64)
+     (old-seq i64) (seq i64) (target i64) (out c-ptr)) -> i64)
   (extern-c r-am-rec-moves "am_rec_s_moves" ((m c-ptr) (len i64) (row i64) (n i64)) -> i64)
-  (extern-c r-am-mcache-lookup "am_mcache_lookup" ((app c-ptr) (k c-ptr) (w c-ptr) (h c-ptr)) -> u32)
-  (extern-c r-am-mcache-insert "am_mcache_insert" ((app c-ptr) (k c-ptr) (w i32) (h i32)) -> i32)
-  (extern-c r-am-mcache-flush "am_mcache_flush" ((app c-ptr) (gen u32)) -> void)
+  (extern-c r-am-mcache-lookup "am_layout_s_cached"
+    ((slab c-ptr) (n i64) (k0 u64) (k1 u64) (from i64)) -> i64)
+  (extern-c r-am-mcache-insert "am_layout_s_insert"
+    ((slab c-ptr) (n i64) (k0 u64) (k1 u64) (from i64) (w i64) (h i64)) -> i64)
+  (extern-c r-am-mcache-flush "am_layout_s_flush" ((slab c-ptr) (n i64) (gen i64)) -> i64)
   (extern-c r-am-turn-begin "am_turn_begin" ((app c-ptr) (kind i32)) -> i32)
   (extern-c r-am-turn-view-pipe "am_turn_view_and_pipeline"
     ((app c-ptr) (st u64) (chg i32) (pe c-ptr) (me c-ptr)) -> i32)
@@ -506,7 +510,29 @@
     (r-am-flex-resolve it n inn gaps sz fl ix wb))
   (def c-am-flex-positions ((sz int) (n i64) (inn i64) (gap i64) (just i64) (out int)) -> i64 !ffi
     (r-am-flex-positions sz n inn gap just out))
-  (def c-am-lazy-window ((in int) (out int)) -> i64 !ffi (r-am-lazy-window in out))
+  ;; The list window of an AmLazyIn, unpacked into an AmLazyOut. A null block, more than 2^24 rows, and a row height or
+  ;; scale out of range are AM_ERR_INVALID (-1). The leaf fills words 24 to 31 of a job.
+  (def c-am-lazy-window ((in int) (out int)) -> i64 (!io !ffi)
+    (if (or (= in 0) (= out 0) (> (rd-u32 in 0) 16777216) (< (rd-i32 in 4) 16) (> (rd-i32 in 4) 65536)
+            (< (rd-i32 in 12) 16) (> (rd-i32 in 12) 128))
+      -1
+      (let* ((job (xalloc 256)) (r (ffi-ptr-add job 192)) (height (rd-i32 in 4))
+             (rc (r-am-lazy-window (rd-u32 in 0) height (rd-i32 in 8) (rd-i32 in 12) (rd-u16 in 16) (rd-u16 in 18)
+                                   (rd-i32 in 20) (rd-i64-fx in 24) (rd-i64-fx in 32) (rd-u32 in 40) (rd-u32 in 44)
+                                   (rd-i64-fx in 48) job)))
+        (ffi-write-i64 out 0 (rd-i64-fx r 0))
+        (ffi-write-i64 out 8 (rd-i64-fx r 8))
+        (ffi-write-i64 out 16 (rd-i64-fx r 16))
+        (ffi-write-u8 out 20 (fxand (rd-i64-fx r 24) 1))
+        (ffi-write-u8 out 21 (fx/ (rd-i64-fx r 24) 2))
+        (wr-u32! out 24 (rd-i64-fx r 32))
+        (wr-u32! out 28 (rd-i64-fx r 40))
+        (wr-u32! out 32 (rd-i64-fx r 48))
+        (wr-u32! out 36 (rd-i64-fx r 56))
+        (ffi-write-i64 out 40 (* (rd-u32 in 0) height))
+        (ffi-write-i64 out 48 (* (rd-i64-fx r 48) height))
+        (xfree job)
+        rc)))
   ;; Plan moves in sc, which holds 6 m + 4 words, and copy which elements go where to ok and ot.
   (def- copy-u32s! ((from int) (i i64) (to int) (n i64)) -> i64 !ffi
     (if (fx= n 0) 0 (progn (wr-u32! to (fx* 4 (fx- n 1)) (rd-u32 from (fx* 4 (fx+ i (fx- n 1))))) (copy-u32s! from i to (fx- n 1)))))
@@ -516,9 +542,21 @@
       (copy-u32s! sc (fx* 2 m) ok n)
       (copy-u32s! sc (fx* 3 m) ot n)
       n))
-  (def c-am-mcache-lookup ((app int) (k int) (w int) (h int)) -> i64 !ffi (r-am-mcache-lookup app k w h))
-  (def c-am-mcache-insert ((app int) (k int) (w i64) (h i64)) -> i64 !ffi (r-am-mcache-insert app k w h))
-  (def c-am-mcache-flush ((app int) (gen i64)) -> i64 !ffi (progn (r-am-mcache-flush app gen) 0))
+  ;; The two key words of an AmMKey: font id, weight and size, then width limit, line limit and length.
+  (def- mkey-font ((k int)) -> i64 !ffi (+ (rd-u32 k 0) (* (rd-u32 k 8) 4294967296)))
+  (def- mkey-text ((k int)) -> i64 !ffi
+    (+ (rd-u32 k 12) (* (+ (rd-u16 k 4) (* (rd-u16 k 24) 65536)) 4294967296)))
+  ;; The leaf reads the text from the slab. Copy it to the event records, from 25,056 on, past a layout's job.
+  (def- mkey-from ((app int) (k int)) -> i64 !ffi
+    (progn (if (> (rd-u16 k 24) 0) (ffi-memcpy (ffi-ptr-add app 25312) (ffi-read-ptr k 16) (rd-u16 k 24)) 0) 25312))
+  (def c-am-mcache-lookup ((app int) (k int) (w int) (h int)) -> i64 !ffi
+    (let* ((from (mkey-from app k)) (size (r-am-mcache-lookup app (ffi-read-u64 app 120) (mkey-font k) (mkey-text k) from)))
+      (if (< size 0) 0
+        (progn (wr-u32! w 0 (mod size 4294967296)) (wr-u32! h 0 (/ size 4294967296)) 1))))
+  (def c-am-mcache-insert ((app int) (k int) (w i64) (h i64)) -> i64 !ffi
+    (let ((from (mkey-from app k)))
+      (r-am-mcache-insert app (ffi-read-u64 app 120) (mkey-font k) (mkey-text k) from w h)))
+  (def c-am-mcache-flush ((app int) (gen i64)) -> i64 !ffi (r-am-mcache-flush app (ffi-read-u64 app 120) gen))
   (def c-am-turn-begin ((app int) (kind i64)) -> i64 !ffi (r-am-turn-begin app kind))
   (def c-am-turn-view-pipe ((app int) (st int) (chg i64) (pe int) (me int)) -> i64 !ffi
     (r-am-turn-view-pipe app st chg pe me))

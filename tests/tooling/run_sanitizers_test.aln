@@ -38,7 +38,7 @@
 
 ;; AlienTouch C11 core translation units linked into every Touch harness.
 (def- touch-core () -> (list str)
-  (list "am_codec" "am_layout" "am_reload" "am_runtime" "am_vm"))
+  (list "am_codec" "am_reload" "am_runtime" "am_vm"))
 
 ;; Argument-free Touch harnesses that need no GPU, GUI SDK, or generated fixtures, paired with their pass marker.
 (def- touch-harnesses () -> (list (list str))
@@ -518,7 +518,7 @@
 (def- touch-kernel-job ((wd str) (t0 Tier) (stem str)) -> any !exec
   (vec (cat (tier-name t0) " touch " stem ".o")
        (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-target) "-O2" "--verify-ir"
-             "--file" (cat "ext/touch/core/" stem (if (equal stem "am_reconcile_leaf_s") ".als" ".aln"))
+             "--file" (cat "ext/touch/core/" stem (if (member stem '("am_layout_leaf_s" "am_reconcile_leaf_s")) ".als" ".aln"))
              "--out-obj" (art wd t0 (cat stem ".o")))
        nil nil 300))
 

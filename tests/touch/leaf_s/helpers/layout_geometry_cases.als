@@ -4,7 +4,7 @@
 (def- l_s32 ((m (slice u8)) (off i64)) -> i64 (return (sar (shl (load-u32 m off) 32) 32)))
 
 ;; Distinct dimensions and padding fields make style-record drift observable.
-(def- l_size_ok ((m (slice u8 mut)) (s i64) (height i64) (content i64)) -> i64
+(def- l_size_ok ((m (slice u8 mut)) (height i64) (content i64)) -> i64
   (let* ((v i64 (call-leaf l_s32 m (+ 3104 (* 4 height))))
          (off i64 (+ 3112 (* height 8)))
          (mn i64 (call-leaf l_s32 m off))
@@ -13,16 +13,15 @@
       (set! v (+ content (if (= height 0) (+ (call-leaf l_s32 m 3132) (call-leaf l_s32 m 3140))
                            (+ (call-leaf l_s32 m 3128) (call-leaf l_s32 m 3136))))))
     (if (< mx mn) (set! mx mn))
-    (let-mv ((p (ptr u32 mut)) (_ i64))
-      (call-leaf l_p32 s)
-      (let ((got i64 (call-leaf am_layout_s_size p height content -1 0)))
-        (return
-          (cond
-            ((or (< v 0) (> v 536870911)) (if (= got -2) 1 0))
-            ((and (>= got 0) (= (shr got 32) v)
-                  (= (bit-and got 0xffffffff) (bit-and (cond ((< v mn) mn) ((> v mx) mx) (t v)) 0xffffffff)))
-             1)
-            (t 0)))))))
+    (slice-sub style m 3104 60)
+    (let ((got i64 (call-leaf am_layout_s_size style 0 height content)))
+      (return
+        (cond
+          ((or (< v 0) (> v 536870911)) (if (= got -2) 1 0))
+          ((and (>= got 0) (= (shr got 32) v)
+                (= (bit-and got 0xffffffff) (bit-and (cond ((< v mn) mn) ((> v mx) mx) (t v)) 0xffffffff)))
+           1)
+          (t 0))))))
 
 ;; Keep the scroll oracle separate from the live overflow guard.
 (def- l_scroll_ok ((top i64) (bottom i64) (extent i64) (scale i64)) -> i64
@@ -31,17 +30,17 @@
     (return (if (= (call-leaf am_layout_s_scroll top bottom extent scale) want) 1 0))))
 
 ;; Short range witnesses execute before the seeded scalar corpus.
-(def- l_geom ((m (slice u8 mut)) (base i64)) -> i64
-  (let ((s i64 (+ base 3104)) (k i64 0))
+(def- l_geom ((m (slice u8 mut))) -> i64
+  (let ((k i64 0))
     (put-u64! m 3104 -1) (put-u64! m 3112 0x2800000006) (put-u64! m 3120 0x3c00000009)
     (put-u64! m 3128 0x300000002) (put-u64! m 3136 0x700000005)
-    (call-leaf l_stage m 100) (if (= (call-leaf l_size_ok m s 0 8) 0) (return 100))
-    (call-leaf l_stage m 101) (if (= (call-leaf l_size_ok m s 1 8) 0) (return 101))
-    (call-leaf l_stage m 102) (if (= (call-leaf l_size_ok m s 0 536870901) 0) (return 102))
-    (call-leaf l_stage m 103) (if (= (call-leaf l_size_ok m s 0 536870902) 0) (return 103))
-    (call-leaf l_stage m 104) (if (= (call-leaf l_size_ok m s 1 -8) 0) (return 104))
+    (call-leaf l_stage m 100) (if (= (call-leaf l_size_ok m 0 8) 0) (return 100))
+    (call-leaf l_stage m 101) (if (= (call-leaf l_size_ok m 1 8) 0) (return 101))
+    (call-leaf l_stage m 102) (if (= (call-leaf l_size_ok m 0 536870901) 0) (return 102))
+    (call-leaf l_stage m 103) (if (= (call-leaf l_size_ok m 0 536870902) 0) (return 103))
+    (call-leaf l_stage m 104) (if (= (call-leaf l_size_ok m 1 -8) 0) (return 104))
     (put-u64! m 3104 0xb00000000) (put-u32! m 3116 2)
-    (call-leaf l_stage m 110) (if (= (call-leaf l_size_ok m s 0 13) 0) (return 110))
+    (call-leaf l_stage m 110) (if (= (call-leaf l_size_ok m 0 13) 0) (return 110))
     (call-leaf l_stage m 127) (if (= (call-leaf l_scroll_ok 7 5 0 16) 0) (return 127))
     (call-leaf l_stage m 128) (if (= (call-leaf l_scroll_ok 7 5 12 16) 0) (return 128))
     (call-leaf l_stage m 129) (if (= (call-leaf l_scroll_ok 1 1 536870910 1) 0) (return 129))
@@ -55,21 +54,15 @@
         (put-u32! m 3108 (if (= (bit-and k 2) 2) b 0xffffffff))
         (put-u32! m 3112 b) (put-u32! m 3116 c) (put-u32! m 3120 c) (put-u32! m 3124 a)
         (put-u32! m 3128 1) (put-u32! m 3132 a) (put-u32! m 3136 3) (put-u32! m 3140 b)
-        (call-leaf l_stage m 203) (if (= (call-leaf l_size_ok m s (bit-and (shr k 2) 1) c) 0) (return 203))
+        (call-leaf l_stage m 203) (if (= (call-leaf l_size_ok m (bit-and (shr k 2) 1) c) 0) (return 203))
         (call-leaf l_stage m 206) (if (= (call-leaf l_scroll_ok a b (call-leaf l_rnd m 100000000) (+ 1 c)) 0) (return 206)))
       (set! k (+ k 1)))
     (return 0)))
 
-;; LAux stores a pointer, eight 32-bit dimensions, and a 16-bit line index.
-(def- l_wrap_off ((ptrsize i64)) -> i64 (return (+ ptrsize 32)))
-;; Round the line field and its trailing padding to the pointer alignment (4 or 8).
-(def- l_aux_size ((ptrsize i64)) -> i64 (return (+ (call-leaf l_wrap_off ptrsize) ptrsize)))
-
-;; The slab starts with 32 temporary words, then eight nodes, aux rows and VNodes.
-(def- l_v0 ((ptrsize i64)) -> i64 (return (+ 1408 (* 8 (call-leaf l_aux_size ptrsize)))))
-(def- l_slab_sz ((ptrsize i64)) -> i64 (return (+ (call-leaf l_v0 ptrsize) (+ (* 8 128) 144))))
-(def- l_v ((ptrsize i64) (i i64)) -> i64 (return (+ (call-leaf l_v0 ptrsize) (* 128 i))))
-(def- l_aux ((ptrsize i64) (i i64)) -> i64 (return (+ 1408 (* (call-leaf l_aux_size ptrsize) i))))
+;; The slab starts with 32 temporary words, then eight nodes at 256, their 48-byte records at 1408 and views at 1792,
+;; each with a style 64 bytes in, and trailing room.
+(def- l_v ((i i64)) -> i64 (return (+ 1856 (* 128 i))))
+(def- l_aux ((i i64)) -> i64 (return (+ 1408 (* 48 i))))
 
 ;; Marshal raw pointers as in the C API, keeping output storage distinct from its inputs.
 (def- l_sflex ((slab (slice u8 mut)) (base i64) (q i64) (a i64) (n i64) (tmp i64) (sizes i64)
@@ -81,24 +74,22 @@
           (let-mv ((f (ptr u8 mut)) (_ i64)) (call-leaf l_p8 (+ base 4432))
             (let-mv ((w (ptr i64 mut)) (_ i64)) (call-leaf l_pi (+ base 4440))
               (return (call-leaf am_layout_s_flex slab base q a n t0 s p i f w inner gap justify mode)))))))))
-;; Forward the C ABI with the parent style at the final synthetic VNode.
-(def- l_splace ((slab (slice u8 mut)) (base i64) (ptrsize i64) (q i64) (a i64) (n i64)
+;; Forward the C ABI with the parent style in the last view.
+(def- l_splace ((slab (slice u8 mut)) (base i64) (q i64) (a i64) (n i64)
                  (kind i64) (w i64) (h i64) (lines i64) (rtl i64)) -> i64
   (let-mv ((tmp (ptr i64 mut)) (_ i64)) (call-leaf l_pi base)
-    (let-mv ((s (ptr u32 mut)) (_ i64)) (call-leaf l_p32 (+ base (+ (call-leaf l_v ptrsize 7) 64)))
-      (return (call-leaf am_layout_s_place slab base q a n tmp kind s w h lines rtl)))))
+    (return (call-leaf am_layout_s_place slab q a n tmp kind (call-leaf l_v 7) w h lines rtl))))
 (def- l_slines ((slab (slice u8)) (base i64) (q i64) (a i64) (n i64)
                  (lines i64) (col i64) (inner i64) (gap i64) (bits i64)) -> i64
   (let-mv ((tmp (ptr i64 mut)) (_ i64)) (call-leaf l_pi base)
     (return (call-leaf am_layout_s_lines slab q a n tmp lines col inner gap bits))))
 
-;; Fill all sibling records in the former C input order; pointers follow the target's word size.
-(def- l_sib_init ((m (slice u8 mut)) (base i64) (ptrsize i64) (i i64)) -> i64
-  (let* ((a i64 (call-leaf l_aux ptrsize i)) (v i64 (call-leaf l_v ptrsize i)) (s i64 (+ v 64))
-         (q i64 (+ 256 (* i 144))) (j i64 0) (r i64 0))
-    (if (= ptrsize 4) (put-u32! m a (bit-and (+ base v) 0xffffffff)) (put-u64! m a (+ base v)))
-    (put-u16! m (+ a (call-leaf l_wrap_off ptrsize)) 0)
-    (while (< j 8) (put-u32! m (+ (+ a ptrsize) (* j 4)) (call-leaf l_rnd m 300)) (set! j (+ j 1)))
+;; Fill all sibling records in the former C input order. That C drew eight dimensions, of which a record keeps two.
+(def- l_sib_init ((m (slice u8 mut)) (i i64)) -> i64
+  (let* ((a i64 (call-leaf l_aux i)) (s i64 (call-leaf l_v i)) (q i64 (+ 256 (* i 144))) (j i64 0) (r i64 0))
+    (slice-memset! m a 0 48) (put-u32! m a s)
+    (while (< j 8)
+      (set! r (call-leaf l_rnd m 300)) (if (< j 2) (put-u32! m (+ (+ a 4) (* j 4)) r)) (set! j (+ j 1)))
     (set! j 0)
     (while (< j 14) (put-u32! m (+ s (* j 4)) (call-leaf l_rnd m 200)) (set! j (+ j 1)))
     (if (!= (bit-and (call-leaf l_draw m) 3) 0) (put-u32! m s 0xffffffff))
@@ -133,16 +124,22 @@
     (if (= (urem k 5) 0) (progn (put-u32! m 3104 0x1000000) (put-u32! m 3108 65536) (put-u32! m 3124 0x80000000)))
     (return 0)))
 
+;; Window the list whose fourteen input words are at 3104, as in the C struct of the replaced boundary. The kernel fills
+;; words 24 to 31 of a job, so a job at 4008 gets them at 4200.
+(def- l_window ((m (slice u8)) (job i64)) -> i64
+  (let-mv ((out (ptr i64 mut)) (_ i64)) (call-leaf l_pi job)
+    (return (call-leaf am_layout_s_window (load-u32 m 3104) (call-leaf l_s32 m 3108) (call-leaf l_s32 m 3112)
+                       (call-leaf l_s32 m 3116) (load-u16 m 3120) (load-u16 m 3122) (call-leaf l_s32 m 3124)
+                       (load-u64 m 3128) (load-u64 m 3136) (load-u32 m 3144) (load-u32 m 3148) (load-u64 m 3152) out))))
+
 ;; Apply the sibling passes in order, then hash their writes together with the window.
-(def- l_siblings ((m (slice u8 mut)) (out (slice u8 mut)) (base i64) (ptrsize i64)) -> i64
-  (slice-sub slab m 0 (call-leaf l_slab_sz ptrsize))
-  (slice-sub inp m 3104 56)
-  (slice-memset! out 0 0 56)
-  (let ((k i64 0) (s i64 (+ (call-leaf l_v ptrsize 7) 64)))
+(def- l_siblings ((m (slice u8 mut)) (base i64)) -> i64
+  (slice-sub slab m 0 2960)
+  (let ((k i64 0) (s i64 (call-leaf l_v 7)))
     (call-leaf l_stage m 208) (put-u64! m 4440 9223372036854775807) (put-u32! m 5016 0)
     (while (< k 6000)
       (let ((i i64 0) (n i64 (urem k 8)) (lines i64 0))
-        (while (< i 8) (call-leaf l_sib_init m base ptrsize i) (set! i (+ i 1)))
+        (while (< i 8) (call-leaf l_sib_init m i) (set! i (+ i 1)))
         (let* ((w i64 (call-leaf l_rnd m 900)) (h i64 (call-leaf l_rnd m 900)) (tag i64 (call-leaf l_rnd m 4))
                (kind i64 (cond ((= tag 2) 8) ((= tag 3) 0) (t (+ 1 tag)))) (wrap i64 (call-leaf l_rnd m 3))
                (col i64 (if (= kind 1) 1 0)) (gap i64 (load-u32 m (+ s 40))))
@@ -150,75 +147,67 @@
             (progn (call-leaf l_mix32 m (call-leaf l_sflex slab base 256 1408 n base (+ base 4200)
                                                    (if (= col 1) h w) gap (call-leaf l_rnd m 6) (+ col (* wrap 2))))
                    (if (and (!= n 0) (!= wrap 0))
-                     (progn (set! lines (+ 1 (load-u16 m (+ (call-leaf l_aux ptrsize (- n 1)) (call-leaf l_wrap_off ptrsize)))))
+                     (progn (set! lines (+ 1 (load-u32 m (+ (call-leaf l_aux (- n 1)) 20))))
                             (call-leaf l_slines slab base 256 1408 n lines col (if (= col 1) w h) gap (+ (* (call-leaf l_rnd m 6) 4) wrap)))))
-            (call-leaf l_mix32 m (call-leaf am_layout_s_widths slab base 256 1408 n w (call-leaf l_rnd m 4))))
+            (call-leaf l_mix32 m (call-leaf am_layout_s_widths slab 256 1408 n w (call-leaf l_rnd m 4))))
           (if (= (urem k 97) 0) (put-u32! m (+ s 36) 536870821))
-          (call-leaf l_mix32 m (call-leaf l_splace slab base ptrsize 256 1408 n kind w h lines (if (= (call-leaf l_rnd m 2) 1) w -1))))
+          (call-leaf l_mix32 m (call-leaf l_splace slab base 256 1408 n kind w h lines (if (= (call-leaf l_rnd m 2) 1) w -1))))
         (set! i 256)
         (while (< i 1408) (call-leaf l_mix32 m (load-u32 m i)) (set! i (+ i 4)))
         (call-leaf l_window_case m k)
-        (call-leaf l_mix32 m (call-leaf am_layout_s_window inp out))
-        (set! i 0)
-        (while (< i 56) (call-leaf l_mix32 m (load-u64 out i)) (set! i (+ i 8))))
+        (call-leaf l_mix32 m (call-leaf l_window m (+ base 4008)))
+        (set! i 4200)
+        (while (< i 4264) (call-leaf l_mix32 m (load-u64 m i)) (set! i (+ i 8))))
       (set! k (+ k 1)))
-    (if (or (!= (load-u32 m 5016) 3614122415) (= (load-u64 m 4440) 9223372036854775807)) (return 208))
+    (if (or (!= (load-u32 m 5016) 3028073755) (= (load-u64 m 4440) 9223372036854775807)) (return 208))
     (call-leaf l_stage m 209)
-    (slice-sub i55 inp 0 55) (slice-sub o55 out 0 55)
-    (return (if (and (= (call-leaf am_layout_s_window i55 out) -1) (= (call-leaf am_layout_s_window inp o55) -1)) 0 209))))
+    (return (if (= (call-leaf l_window m 0) -1) 0 209))))
 
-;; A fabricated vnode address passes through the actual platform pointer representation.
-(def- l_vref ((m (slice u8 mut)) (off i64) (p i64) (ptrsize i64)) -> i64
-  (if (= ptrsize 4) (put-u32! m off (bit-and p 0xffffffff)) (put-u64! m off p))
+;; Reset one record to the supplied dimensions, not the previous iteration's line index.
+(def- l_record ((m (slice u8 mut)) (i i64) (dim i64)) -> i64
+  (let ((a i64 (call-leaf l_aux i)))
+    (slice-memset! m a 0 48)
+    (put-u32! m a (call-leaf l_v i)) (put-u32! m (+ a 4) dim) (put-u32! m (+ a 8) dim) (put-u32! m (+ a 12) dim))
   (return 0))
 
-;; Reset one aux record to the four supplied dimensions, not the previous iteration's line index.
-(def- l_record ((m (slice u8 mut)) (base i64) (ptrsize i64) (i i64) (dim i64)) -> i64
-  (let* ((a i64 (call-leaf l_aux ptrsize i)) (d i64 (+ a ptrsize)))
-    (slice-memset! m a 0 (call-leaf l_aux_size ptrsize))
-    (call-leaf l_vref m a (+ base (call-leaf l_v ptrsize i)) ptrsize)
-    (put-u32! m d dim) (put-u32! m (+ d 4) dim) (put-u32! m (+ d 8) dim) (put-u32! m (+ d 12) dim))
-  (return 0))
-
-;; Refusal checks use identical record boundaries on each pointer width.
-(def- l_kernel_sum ((slab (slice u8 mut)) (base i64) (ptrsize i64) (q i64) (a i64)) -> i64
+;; Refusal checks sum the statuses of the three kernels that visit one record.
+(def- l_kernel_sum ((slab (slice u8 mut)) (base i64) (q i64) (a i64)) -> i64
   (let* ((f i64 (call-leaf l_sflex slab base q a 1 base (+ base 4200) 9 0 0 0))
-         (w i64 (call-leaf am_layout_s_widths slab base q a 1 9 0))
-         (p i64 (call-leaf l_splace slab base ptrsize q a 1 0 9 9 0 -1)))
+         (w i64 (call-leaf am_layout_s_widths slab q a 1 9 0))
+         (p i64 (call-leaf l_splace slab base q a 1 0 9 9 0 -1)))
     (return (+ f (+ w p)))))
 
 ;; A malformed line index may not write beyond the three arrays of three words.
-(def- l_bad_lines ((m (slice u8 mut)) (base i64) (ptrsize i64)) -> i64
-  (slice-sub slab m 0 (call-leaf l_slab_sz ptrsize))
-  (let ((i i64 3) (j i64 0) (line i64 (+ (call-leaf l_aux ptrsize 1) (call-leaf l_wrap_off ptrsize))))
+(def- l_bad_lines ((m (slice u8 mut)) (base i64)) -> i64
+  (slice-sub slab m 0 2960)
+  (let ((i i64 3) (j i64 0) (line i64 (+ (call-leaf l_aux 1) 20)))
     (while (< i 12)
       (set! j 0)
       (while (< j 32) (put-u64! m (* j 8) (if (< j 9) 1 -372)) (set! j (+ j 1)))
-      (put-u16! m line i)
-      (call-leaf l_stage m 225) (if (!= (call-leaf l_splace slab base ptrsize 256 1408 2 2 9 9 3 -1) -1) (return 225))
+      (put-u32! m line i)
+      (call-leaf l_stage m 225) (if (!= (call-leaf l_splace slab base 256 1408 2 2 9 9 3 -1) -1) (return 225))
       (call-leaf l_stage m 226)
       (if (or (!= (call-leaf l_slines slab base 256 1408 8 3 0 9 0 1) -1)
               (!= (call-leaf l_slines slab base 256 1408 8 3 1 9 0 1) -1)) (return 226))
       (set! j 9)
       (while (< j 32) (if (!= (load-u64 m (* j 8)) -372) (return 226)) (set! j (+ j 1)))
       (set! i (+ i 1)))
-    (put-u16! m line 2)
+    (put-u32! m line 2)
     (if (or (!= (call-leaf l_slines slab base 256 1408 8 3 0 9 0 1) 0)
             (= (load-u64 m 64) -372) (!= (load-u64 m 72) -372)) (return 226)))
   (return 0))
 
 ;; Probe whole, partial and forged node/aux/scratch records before any work is charged.
-(def- l_records ((m (slice u8 mut)) (base i64) (ptrsize i64)) -> i64
-  (let* ((sz i64 (call-leaf l_slab_sz ptrsize)) (q i64 256) (a i64 1408) (sizes i64 (+ base 4200))
-         (asz i64 (call-leaf l_aux_size ptrsize)) (end i64 (- sz 144)) (ae i64 (- sz asz)) (i i64 0) (rc i64 0))
+(def- l_records ((m (slice u8 mut)) (base i64)) -> i64
+  (let* ((sz i64 2960) (q i64 256) (a i64 1408) (sizes i64 (+ base 4200)) (asz i64 48) (end i64 (- sz 144)) (ae i64 (- sz asz)) (i i64 0) (rc i64 0))
     (slice-sub slab m 0 sz)
     (slice-sub short m 0 143)
-    (while (< i 8) (call-leaf l_record m base ptrsize i 7) (set! i (+ i 1)))
+    (while (< i 8) (call-leaf l_record m i 7) (set! i (+ i 1)))
     (put-u64! m 4440 100)
     (call-leaf l_stage m 210)
-    (if (or (!= (call-leaf l_kernel_sum slab base ptrsize q a) 1) (>= (load-u64 m 4440) 100)) (return 210))
+    (if (or (!= (call-leaf l_kernel_sum slab base q a) 1) (>= (load-u64 m 4440) 100)) (return 210))
     (put-u64! m 4440 100)
-    (if (or (!= (call-leaf l_kernel_sum slab base ptrsize (+ end 1) a) -3) (!= (call-leaf l_kernel_sum slab base ptrsize -4 a) -3)
+    (if (or (!= (call-leaf l_kernel_sum slab base (+ end 1) a) -3) (!= (call-leaf l_kernel_sum slab base -4 a) -3)
             (!= (call-leaf l_sflex slab base -4 a 1 base sizes 9 0 0 1) -1)
             (!= (call-leaf l_sflex slab base (+ end 1) a 1 base sizes 9 0 0 1) -1)
             (!= (call-leaf l_sflex slab base (- end 143) a 2 base sizes 9 0 0 0) -1) (!= (load-u64 m 4440) 100)
@@ -226,26 +215,26 @@
             (!= (call-leaf l_sflex slab base q a 1 (+ base (- sz 24)) sizes 9 0 0 0) -1)) (return 210))
     (slice-memcpy! m ae m a asz)
     (call-leaf l_stage m 211)
-    (if (or (!= (call-leaf l_kernel_sum slab base ptrsize q ae) 1)
+    (if (or (!= (call-leaf l_kernel_sum slab base q ae) 1)
             (!= (call-leaf l_slines slab base q ae 1 1 0 9 0 1) 0) (!= (call-leaf l_slines slab base q ae 1 1 1 9 0 1) 0)
-            (!= (call-leaf l_kernel_sum slab base ptrsize q (+ ae 1)) -3) (!= (call-leaf l_kernel_sum slab base ptrsize q -1) -3)
-            (!= (call-leaf l_kernel_sum slab base ptrsize end a) 1) (!= (call-leaf l_sflex slab base end a 1 base sizes 9 0 0 1) 0)
+            (!= (call-leaf l_kernel_sum slab base q (+ ae 1)) -3) (!= (call-leaf l_kernel_sum slab base q -1) -3)
+            (!= (call-leaf l_kernel_sum slab base end a) 1) (!= (call-leaf l_sflex slab base end a 1 base sizes 9 0 0 1) 0)
             (!= (call-leaf l_slines slab base end a 1 1 1 9 0 1) 0)) (return 211))
     (call-leaf l_stage m 212)
-    (call-leaf l_vref m a (- base 64) ptrsize)
-    (if (!= (call-leaf l_kernel_sum slab base ptrsize q a) -3) (return 212))
-    (call-leaf l_vref m a (+ base (- sz 143)) ptrsize)
-    (if (!= (call-leaf l_kernel_sum slab base ptrsize q a) -3) (return 212))
-    (if (= ptrsize 8)
-      (progn (call-leaf l_vref m a (+ (+ base (call-leaf l_v ptrsize 0)) 0x100000000) ptrsize)
-             (if (!= (call-leaf l_kernel_sum slab base ptrsize q a) -3) (return 212))))
+    ;; A style just before the slab, too close to its end, and far outside.
+    (put-u32! m a 0xffffffc0)
+    (if (!= (call-leaf l_kernel_sum slab base q a) -3) (return 212))
+    (put-u32! m a (- sz 59))
+    (if (!= (call-leaf l_kernel_sum slab base q a) -3) (return 212))
+    (put-u32! m a 0x80000000)
+    (if (!= (call-leaf l_kernel_sum slab base q a) -3) (return 212))
     (slice-memcpy! m a m ae asz)
     (put-u64! m 32 0) (put-u64! m 40 0)
     (call-leaf l_stage m 213)
     (if (or (!= (call-leaf l_sflex short 0 0 0 1 base sizes 9 0 0 0) -1)
-            (!= (call-leaf am_layout_s_widths short 0 0 0 1 9 0) -1)
+            (!= (call-leaf am_layout_s_widths short 0 0 1 9 0) -1)
             (!= (call-leaf l_slines short base 0 0 1 1 0 9 0 1) -1)
-            (!= (call-leaf l_splace short base ptrsize 0 0 1 0 9 9 0 -1) -1)) (return 213))
+            (!= (call-leaf l_splace short base 0 0 1 0 9 9 0 -1) -1)) (return 213))
     (call-leaf l_stage m 223)
     (if (or (!= (call-leaf l_slines slab base (+ end 1) a 1 1 1 9 0 1) -1)
             (!= (call-leaf l_slines slab base -4 a 1 1 1 9 0 1) -1)
@@ -255,12 +244,12 @@
     (if (or (!= (call-leaf l_slines slab base q a 2 3 0 9 0 1) -1)
             (!= (call-leaf l_slines slab base q a 2 0 0 9 0 1) -1)
             (!= (call-leaf l_slines slab base q a 2 2 0 9 0 1) 0)) (return 224))
-    (set! rc (call-leaf l_bad_lines m base ptrsize)) (if (!= rc 0) (return rc))
+    (set! rc (call-leaf l_bad_lines m base)) (if (!= rc 0) (return rc))
     (call-leaf l_stage m 227)
     (return (if (= (call-leaf l_sflex slab base q a 1 base 0 9 0 0 0) -1) 0 227))))
 
 ;; Both limits in each supported row height, with identical one-unit transitions.
-(def- l_row_limits ((m (slice u8 mut)) (out (slice u8 mut))) -> i64
+(def- l_row_limits ((m (slice u8 mut)) (base i64)) -> i64
   (slice-sub inp m 3104 56)
   (call-leaf l_stage m 222)
   (let ((i i64 0))
@@ -269,59 +258,59 @@
       (put-u32! inp 0 9999) (put-u32! inp 4 (if (< i 2) 16 65536))
       (put-u32! inp 8 (cond ((= i 0) 4065) ((= i 1) 4081) ((= i 2) 4063233) (t 4128769)))
       (put-u32! inp 12 (if (< i 2) 16 128))
-      (if (!= (call-leaf am_layout_s_window inp out) (if (= (bit-and i 1) 0) 0 -11)) (return 222))
+      (if (!= (call-leaf l_window m (+ base 4008)) (if (= (bit-and i 1) 0) 0 -11)) (return 222))
       (set! i (+ i 1))))
   (return 0))
 
 ;; Coordinate extrema, refusal without a store, mirrored offsets, row count and fuel limits.
-(def- l_limits ((m (slice u8 mut)) (out (slice u8 mut)) (base i64) (ptrsize i64)) -> i64
-  (slice-sub slab m 0 (call-leaf l_slab_sz ptrsize))
-  (let* ((s i64 (+ (call-leaf l_v ptrsize 7) 64)) (q i64 256) (a i64 1408) (mx i64 536870911)
+(def- l_limits ((m (slice u8 mut)) (base i64)) -> i64
+  (slice-sub slab m 0 2960)
+  (let* ((s i64 (call-leaf l_v 7)) (q i64 256) (a i64 1408) (mx i64 536870911)
          (i i64 0) (sizes i64 (+ base 4200)))
     (slice-memset! m s 0 60) (put-u32! m (+ s 12) mx) (put-u32! m (+ s 20) mx)
     (while (< i 2)
-      (let ((p i64 (+ (call-leaf l_v ptrsize i) 64)))
+      (let ((p i64 (call-leaf l_v i)))
         (slice-memset! m p 0 60) (put-u32! m p mx) (put-u32! m (+ p 4) mx) (put-u32! m (+ p 12) mx)
         (put-u32! m (+ p 20) mx) (put-u32! m (+ p 52) 0xffffffff) (put-u32! m (+ p 56) 0x20000))
-      (call-leaf l_record m base ptrsize i mx) (put-u32! m (+ 308 (* i 144)) mx) (set! i (+ i 1)))
+      (call-leaf l_record m i mx) (put-u32! m (+ 308 (* i 144)) mx) (set! i (+ i 1)))
     (put-u64! m 4440 9223372036854775807)
     (call-leaf l_stage m 214)
     (if (or (!= (call-leaf l_sflex slab base q a 2 base sizes 0 0 0 0) 0)
-            (!= (call-leaf l_splace slab base ptrsize q a 2 2 0 mx 0 -1) 2) (!= (load-u32 m 444) mx)) (return 214))
+            (!= (call-leaf l_splace slab base q a 2 2 0 mx 0 -1) 2) (!= (load-u32 m 444) mx)) (return 214))
     (call-leaf l_stage m 215)
     (if (or (!= (call-leaf l_sflex slab base q a 2 base sizes 0 1 0 0) 0)
-            (!= (call-leaf l_splace slab base ptrsize q a 2 2 0 mx 0 -1) 1)) (return 215))
+            (!= (call-leaf l_splace slab base q a 2 2 0 mx 0 -1) 1)) (return 215))
     (call-leaf l_stage m 216)
-    (if (or (!= (call-leaf l_splace slab base ptrsize q a 1 0 -1 -1 0 -1) 1)
+    (if (or (!= (call-leaf l_splace slab base q a 1 0 -1 -1 0 -1) 1)
             (!= (call-leaf l_s32 m 300) -536870912) (!= (call-leaf l_s32 m 304) -536870912)) (return 216))
     (put-u64! m 300 0x126800001267)
     (call-leaf l_stage m 228)
-    (if (or (!= (call-leaf l_splace slab base ptrsize q a 1 0 -2 -1 0 -1) 0) (!= (load-u64 m 300) 0x126800001267)
-            (!= (call-leaf l_splace slab base ptrsize q a 1 0 -1 -2 0 -1) 0) (!= (load-u64 m 300) 0x126800001267)) (return 228))
+    (if (or (!= (call-leaf l_splace slab base q a 1 0 -2 -1 0 -1) 0) (!= (load-u64 m 300) 0x126800001267)
+            (!= (call-leaf l_splace slab base q a 1 0 -1 -2 0 -1) 0) (!= (load-u64 m 300) 0x126800001267)) (return 228))
     (call-leaf l_stage m 229)
-    (if (or (!= (call-leaf l_splace slab base ptrsize q a 1 0 -1 -1 0 mx) 1) (!= (load-u32 m 300) mx)
-            (!= (call-leaf l_splace slab base ptrsize q a 1 0 -1 -1 0 5) 1) (!= (load-u32 m 300) 6)) (return 229))
+    (if (or (!= (call-leaf l_splace slab base q a 1 0 -1 -1 0 mx) 1) (!= (load-u32 m 300) mx)
+            (!= (call-leaf l_splace slab base q a 1 0 -1 -1 0 5) 1) (!= (load-u32 m 300) 6)) (return 229))
     (put-u32! m (+ s 36) mx) (put-u32! m (+ s 24) mx)
     (call-leaf l_stage m 217)
-    (if (or (!= (call-leaf l_splace slab base ptrsize q a 1 0 mx mx 0 -1) 1)
+    (if (or (!= (call-leaf l_splace slab base q a 1 0 mx mx 0 -1) 1)
             (!= (load-u32 m 300) mx) (!= (load-u32 m 304) mx)) (return 217))
     (put-u64! m 300 0x126800001267)
     (call-leaf l_stage m 218)
-    (if (or (!= (call-leaf l_splace slab base ptrsize q a 1 0 (+ mx 1) mx 0 -1) 0) (!= (load-u64 m 300) 0x126800001267)
-            (!= (call-leaf l_splace slab base ptrsize q a 1 0 mx (+ mx 1) 0 -1) 0) (!= (load-u64 m 300) 0x126800001267)) (return 218))
+    (if (or (!= (call-leaf l_splace slab base q a 1 0 (+ mx 1) mx 0 -1) 0) (!= (load-u64 m 300) 0x126800001267)
+            (!= (call-leaf l_splace slab base q a 1 0 mx (+ mx 1) 0 -1) 0) (!= (load-u64 m 300) 0x126800001267)) (return 218))
     (put-u32! m (+ s 36) 0) (put-u32! m (+ s 24) 0)
-    (call-leaf l_stage m 219) (if (!= (call-leaf l_splace slab base ptrsize q a 2 8 mx 0 0 -1) 2) (return 219))
+    (call-leaf l_stage m 219) (if (!= (call-leaf l_splace slab base q a 2 8 mx 0 0 -1) 2) (return 219))
     (put-u32! m (+ s 40) 1)
     (call-leaf l_stage m 220)
-    (if (or (!= (call-leaf l_splace slab base ptrsize q a 2 8 mx 0 0 -1) 0)
-            (!= (call-leaf l_splace slab base ptrsize q a 1 8 mx 0 0 -1) 1)) (return 220))
+    (if (or (!= (call-leaf l_splace slab base q a 2 8 mx 0 0 -1) 0)
+            (!= (call-leaf l_splace slab base q a 1 8 mx 0 0 -1) 1)) (return 220))
     (put-u64! m 4440 0)
     (call-leaf l_stage m 221)
     (if (!= (call-leaf l_sflex slab base q a 1 base sizes 9 0 0 0) -5) (return 221)))
-  (return (call-leaf l_row_limits m out)))
+  (return (call-leaf l_row_limits m base)))
 
 ;; Drive checks in the original fail-fast order so planted exits identify the same witnesses.
-(def layout_leaf_cases ((m (slice u8 mut)) (out (slice u8 mut)) (base i64) (ptrsize i64)) -> i64
+(def layout_leaf_cases ((m (slice u8 mut)) (base i64)) -> i64
   (slice-memset! m 0 0 (len m))
   (let ((rc i64 0))
     (put-u64! m 5000 0xbe21862b3745e411) (put-u64! m 5008 0)
@@ -332,7 +321,7 @@
     (set! rc (call-leaf l_corpus m base 201)) (if (!= rc 0) (return rc))
     (set! rc (call-leaf l_resolve_guards m base)) (if (!= rc 0) (return rc))
     (set! rc (call-leaf l_corpus m base 202)) (if (!= rc 0) (return rc))
-    (set! rc (call-leaf l_geom m base)) (if (!= rc 0) (return rc))
-    (set! rc (call-leaf l_siblings m out base ptrsize)) (if (!= rc 0) (return rc))
-    (set! rc (call-leaf l_records m base ptrsize)) (if (!= rc 0) (return rc))
-    (return (call-leaf l_limits m out base ptrsize))))
+    (set! rc (call-leaf l_geom m)) (if (!= rc 0) (return rc))
+    (set! rc (call-leaf l_siblings m base)) (if (!= rc 0) (return rc))
+    (set! rc (call-leaf l_records m base)) (if (!= rc 0) (return rc))
+    (return (call-leaf l_limits m base))))

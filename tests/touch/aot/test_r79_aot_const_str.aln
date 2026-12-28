@@ -28,7 +28,7 @@
 
 ;; Core C11 sources linked into the probe.
 (def- core-srcs () -> (list str)
-  (list "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
+  (list "ext/touch/core/am_codec.c"
         "ext/touch/core/am_reload.c"
         "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"))
 
@@ -122,7 +122,7 @@
                                           (run "am_layout_leaf_s compile"
                                          (list "build/alien" "--alien-s" "--hidden" "--target"
                                            (host-alien-target)
-                                               "-O2" "--verify-ir" "--file" "ext/touch/core/am_layout_leaf_s.aln"
+                                               "-O2" "--verify-ir" "--file" "ext/touch/core/am_layout_leaf_s.als"
                                                  "--out-obj" lay-o))))))))
                        (fd (run "am_reload_leaf_s compile"
                              (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target)

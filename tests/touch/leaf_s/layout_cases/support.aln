@@ -6,7 +6,7 @@
   (export source need-run need-written subdir opt-dir compile-leaf c-flags build-output leaves)
 
   ;; Production source shared by all test legs.
-  (def source () -> str "ext/touch/core/am_layout_leaf_s.aln")
+  (def source () -> str "ext/touch/core/am_layout_leaf_s.als")
 
   ;; Preserve tool diagnostics and reject every failure, including build failures in mutant arms.
   (def need-run ((argv (list str)) (want i64)) -> str (!io !exec)
@@ -33,7 +33,8 @@
   ;; Compile and verify the production leaf used by all C ABI checks.
   (def compile-leaf ((src str) (target str) (opt str) (obj str) (hdr str)) -> str (!io !exec !fs-ro)
     (oa/need-absent (list obj hdr))
-    (let ((out (need-run (append (list "build/alien" "--alien-s" "--target" target opt "--hidden" "--allow-fp-simd" "--verify-ir")
+    (let ((out (need-run (append (list "build/alien" "--alien-s" "--target" target opt "--hidden" "--allow-fp-simd" "--verify-ir"
+                                        "--emit-struct-defs")
                                   (if (equal target "wasm32-none") nil (list "--emit-leaf-sigs"))
                                   (list "--file" src "--out-obj" obj "--emit-header" hdr)) 0)))
       (need-written (list obj hdr))
@@ -53,7 +54,8 @@
   (def leaves () -> (list str)
     (list "am_layout_s_flex_positions" "am_layout_s_place_lines" "am_layout_s_size" "am_layout_s_scroll"
           "am_layout_s_flex_resolve" "am_layout_s_flex" "am_layout_s_widths" "am_layout_s_lines" "am_layout_s_place"
-          "am_layout_s_window"
+          "am_layout_s_window" "am_layout_s_cached" "am_layout_s_flush" "am_layout_s_insert"
+          "am_layout_s_run"
           "am_varlist_clamp_height" "am_varlist_init" "am_varlist_set_height" "am_varlist_prefix"
           "am_varlist_total_height" "am_varlist_find_offset" "am_varlist_anchor_scroll" "am_varlist_window"
           "am_varlist_set_height_anchored" "am_varlist_window_checked")))

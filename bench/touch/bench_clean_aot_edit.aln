@@ -391,7 +391,7 @@
 ;; Build the verifier's existing engine leaves in link order.
 (def- build-reload-leaves ((dir str) (target str) (rows (list (list str))) (objs (list str))) -> (list str) (!exec !io)
   (if (null rows) (reverse objs)
-    (let* ((row (car rows)) (stem (car row)) (src (cat (cadr row) "/" stem "_leaf_s" (if (member stem '("am_reload" "am_codec" "am_reconcile" "am_vm")) ".als" ".aln")))
+    (let* ((row (car rows)) (stem (car row)) (src (cat (cadr row) "/" stem "_leaf_s" (if (member stem '("am_layout" "am_reload" "am_codec" "am_reconcile" "am_vm")) ".als" ".aln")))
            (obj (cat dir "/" stem "_leaf_s.o")))
       (must-exec-to 30
         (list "build/alien" "--alien-s" "--hidden" "--target" target (nth 2 row) "--verify-ir" "--file" src "--out-obj" obj)
@@ -422,7 +422,7 @@
                       ("am_vm" "ext/touch/core" "-O2") ("am_codec" "ext/touch/core" "-Os")) nil)))
       (must-exec-to 30
         (append (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Iext/touch/core" host-o slab-o clock-o
-                      "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
+                      "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_codec.c"
                       "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c")
                 leaves (list "-o" bin-p))
         "link verify_amdp_reload"))

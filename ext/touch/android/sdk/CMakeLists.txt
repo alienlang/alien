@@ -54,7 +54,7 @@ function(am_object key stem dir)
             message(FATAL_ERROR "ALIEN_COMPILER not found at '${ALIEN_COMPILER}'; build Alien or pass -DALIEN_TOUCH_${key}_OBJ=<path>.")
         endif()
         set(src "${dir}/${stem}.aln")
-        if(stem MATCHES "^am_(codec|reconcile|reload|vm)_leaf_s$" OR stem STREQUAL "am_anim_abi")
+        if(stem MATCHES "^am_(codec|layout|reconcile|reload|vm)_leaf_s$" OR stem STREQUAL "am_anim_abi")
             set(src "${dir}/${stem}.als")
         endif()
         set(obj "${CMAKE_CURRENT_BINARY_DIR}/${stem}.o")
@@ -79,7 +79,6 @@ add_library(alien_touch_jni SHARED
     "${AM_ROOT}/android/am_jni_bridge.c"
     "${core}/am_ambp_stream.c"
     "${core}/am_codec.c"
-    "${core}/am_layout.c"
     "${core}/am_runtime.c"
     "${core}/am_vm.c")
 

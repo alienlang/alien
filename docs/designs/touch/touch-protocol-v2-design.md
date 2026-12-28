@@ -15,7 +15,7 @@
 - **Bits `[1:0]` - `flex_wrap` (`layout_flags & 0x03U`):**
   - `0 = AM_FLEX_NOWRAP` (default; bit-identical to v1 single-line flexbox)
   - `1 = AM_FLEX_WRAP` (forward cross-axis line stacking: top-to-bottom for `HSTACK`, left-to-right for `VSTACK`)
-  - `2 = AM_FLEX_WRAP_REVERSE` (reverse cross-axis line stacking: bottom-to-top for `HSTACK`, right-to-left for `VSTACK`; `align-content` distributes lines over the cross axis in the reversed order matching `lib/touch/layout_v2.aln` and `ext/touch/core/am_layout.c`)
+  - `2 = AM_FLEX_WRAP_REVERSE` (reverse cross-axis line stacking: bottom-to-top for `HSTACK`, right-to-left for `VSTACK`; `align-content` distributes lines over the cross axis in the reversed order matching `lib/touch/layout_v2.aln` and `ext/touch/core/am_layout_leaf_s.als`)
   - `3` = reserved (fail-closed `AM_ERR_INVALID`)
 - **Bits `[4:2]` - `align_content` (`(layout_flags >> 2) & 0x07U`):**
   - `0 = AM_ALIGN_CONTENT_START`
@@ -23,7 +23,7 @@
   - `2 = AM_ALIGN_CONTENT_END`
   - `3 = AM_ALIGN_CONTENT_SPACE_BETWEEN`
   - `4 = AM_ALIGN_CONTENT_SPACE_AROUND`
-  - `5 = AM_ALIGN_CONTENT_STRETCH` (distributes positive leftover cross space `extra = cross_size - used_cross` equally across `nlines` lines as `q = extra / nlines` plus `+1` for the first `extra % nlines` lines, matching `lib/touch/layout_v2.aln` and `ext/touch/core/am_layout.c`)
+  - `5 = AM_ALIGN_CONTENT_STRETCH` (distributes positive leftover cross space `extra = cross_size - used_cross` equally across `nlines` lines as `q = extra / nlines` plus `+1` for the first `extra % nlines` lines, matching `lib/touch/layout_v2.aln` and `ext/touch/core/am_layout_leaf_s.als`)
   - `6..7` = reserved (fail-closed `AM_ERR_INVALID`)
 - **Bit `[5]` - `dir` (`(layout_flags >> 5) & 0x01U`):**
   - `0 = AM_DIR_LTR` (default; bit-identical to v1)
@@ -48,40 +48,40 @@ layout_flags_valid(f) :=
   - `n == 18` -> Layout v2 style where `el[17]` is decoded into signed `int64_t v` via `am_val_get_i64` and validated strictly as `v >= 0 && v <= 63` (preventing negative signed-to-unsigned wrap) AND `(v & 3) <= 2 && ((v >> 2) & 7) <= 5` **before** casting to `uint8_t`; any out-of-range value or reserved bit fails closed with `AM_ERR_INVALID`.
 - `touch.fe` (`lib/touch/fe.aln`) extends `make-style` to accept `17` or `18` args and adds pure builtin helper `pack-layout-flags (wrap align-content rtl)`. No new `AMBC v1` opcodes, no new `AMBP v1` opcodes, and zero ABI changes across `bc_emit.aln`, `aot_c11_emit.aln`, `aot_arm64*.aln`, or `aot_wasm32*.aln`.
 
-### 1.3 Layout Engine Semantics (`ext/touch/core/am_layout.c` & `lib/touch/runtime_mods/layout.aln`)
+### 1.3 Layout Engine Semantics (`ext/touch/core/am_layout_leaf_s.als` & `lib/touch/runtime_mods/layout.aln`)
 
 All coordinates remain exact `q4` signed 32-bit integers (`1/16 pt`) bounded by `[0, AM_Q4_COORD_MAX]`, with fuel/work accounting charged identically to v1:
 
 1. **Fast path (`layout_flags == 0`):** zero behavioral change from v1 (0 extra work, 0 extra scratch, byte-exact existing `AMBP` output across all existing apps and tests).
 2. **Multi-line `flex-wrap` (`flex_wrap != AM_FLEX_NOWRAP`) - Zero Stale-Height Two-Pass Ordering:**
    - **`AM_VIEW_HSTACK` with wrap (horizontal lines against `inner_w`):**
-     - **Pass 1 (`lay_assign` for widths) - Finalize wrapped line widths & persist line boundaries BEFORE height measurement:** `W` (hence `inner_w = max(0, W - pad_left - pad_right)`) and every child's clamped main basis/intrinsic width + `flex_grow`/`flex_shrink` are already known in Pass 1.
+     - **Pass 1 (`arrange` for widths) - Finalize wrapped line widths & persist line boundaries BEFORE height measurement:** `W` (hence `inner_w = max(0, W - pad_left - pad_right)`) and every child's clamped main basis/intrinsic width + `flex_grow`/`flex_shrink` are already known in Pass 1.
        Pass 1 greedily partitions children into lines against `inner_w` (using original unclamped bases) and runs `am_flex_resolve` per line to determine each child's **exact final width `cw`** (storing `c->w = cw` and later visiting the child).
        It persists each child's Pass-1 line index (`L->aux[c].wrap_line`) and the parent's line count (`L->aux[idx].wrap_line_count`) in the per-turn `Lay.aux` array.
-     - **Pass 2 (`lay_intrinsic` & `lay_assign` for heights) - Reuse persisted Pass-1 line boundaries:** Neither of them ever re-partitions children by their shrunk `c->w` (preventing e.g. `[120, 30]` shrunk to `[70, 30]` from merging onto one line).
+     - **Pass 2 (`finish` & `arrange` for heights) - Reuse persisted Pass-1 line boundaries:** Neither of them ever re-partitions children by their shrunk `c->w` (preventing e.g. `[120, 30]` shrunk to `[70, 30]` from merging onto one line).
        Both stages iterate the exact persisted Pass-1 line ranges `(wrap_line == 0 .. wrap_line_count - 1)`, computing each line's cross height (`max(c->h)`), per-line `justify-content` `x` offsets via `am_flex_positions` on the finalized `c->w`, and `align-content` (`START`, `CENTER`, `END`, `SPACE_BETWEEN`, `SPACE_AROUND`, `STRETCH`) `y` offsets + `WRAP_REVERSE` cross-axis ordering.
-       For `auto`-height `HSTACK`, `lay_intrinsic` returns exact `sum(line_h) + (nlines - 1) * gap + pad_top + pad_bot`.
+       For `auto`-height `HSTACK`, `finish` returns exact `sum(line_h) + (nlines - 1) * gap + pad_top + pad_bot`.
    - **`AM_VIEW_VSTACK` with wrap (vertical columns against `inner_h`):**
      - **Deterministic constraint rule (no chicken-and-egg, no width mutation in Pass 2):** A `VSTACK` wraps into multiple vertical columns **only when its height is explicitly constrained** (`s->h_q4 >= 0`, so `inner_h = max(0, H - pad_top - pad_bot)` is fixed in Pass 2).
      - When `s->h_q4 < 0` (`auto` height), `VSTACK` deterministically degrades to single-column `AM_FLEX_NOWRAP`.
      - When `s->h_q4 >= 0`:
        - Pass 1 resolves each child's final width `cw` (its clamped intrinsic/explicit width within `inner_w`).
-       - Pass 2 runs the inline vertical column wrapper in `ext/touch/core/am_layout.c` (mirroring `lib/touch/layout_v2.aln` `flex-wrap-layout` with `is_column = true`, `main_size = inner_h`, `cross_size = inner_w`).
+       - Pass 2 runs the inline vertical column wrapper in `ext/touch/core/am_layout_leaf_s.als` (mirroring `lib/touch/layout_v2.aln` `flex-wrap-layout` with `is_column = true`, `main_size = inner_h`, `cross_size = inner_w`).
          It resolves vertical `flex_grow`/`flex_shrink` + `justify-content` per column and horizontal `align-content` + `WRAP_REVERSE` across columns without modifying any child's Pass-1 width `cw`, keeping wrapped text heights consistent.
    - **Scratch arena safety & inductive invariant:** Forward (`fwd_used`) and backward (`back_used`) allocations in `app->layout_scratch` maintain the inductive invariant `fwd_used + back_used <= L->scratch_cap` (base case: `0 + 0 <= cap`).
      Every allocation returns `AM_ERR_OOM` (fail-closed) when `need > L->scratch_cap - fwd_used - back_used` and advances the cursor otherwise, so the subtraction never underflows and forward/backward slices never overlap. Work units (`O(n)`) are charged via `lay_charge` (`AM_ERR_FUEL`).
    - **Zero-line and single-line boundary safety:** `n == 0` emits `0` lines and `0` cross extent; `SPACE_BETWEEN` with `nlines <= 1` places line 0 at `0` without dividing by `(nlines - 1)`; `SPACE_AROUND` with `nlines == 0` returns immediately without dividing by `nlines`.
 3. **Single-Pass Horizontal RTL Mirroring (`dir == AM_DIR_RTL`) - Zero Double-Swap:**
    - Children are always laid out in **logical coordinates** first using `pad_start = s->pad_left_q4` and `pad_end = s->pad_right_q4`, so a start-aligned child begins at `x_log = pad_start`.
-   - Once, when `lay_assign` places the children of an `HSTACK`, `VSTACK`, `BOX`, or `ZSTACK`, every child's final `x_log` is mirrored once across outer container width `W` and clamped:
+   - Once, when `arrange` places the children of an `HSTACK`, `VSTACK`, `BOX`, or `ZSTACK`, every child's final `x_log` is mirrored once across outer container width `W` and clamped:
      ```
      raw_x = (int64_t)W - (int64_t)x_log - (int64_t)child.w
      x_rtl = clamp(raw_x, 0, AM_Q4_COORD_MAX)
      ```
-   - `am_layout.c` never pre-swaps `pad_left_q4`/`pad_right_q4` before mirroring, eliminating any double-swap. `insets-logical->physical` remains a standalone pure-Alien utility in `lib/touch/layout_v2.aln` for callers that do not mirror outer coordinates.
+   - `am_layout_leaf_s.als` never pre-swaps `pad_left_q4`/`pad_right_q4` before mirroring, eliminating any double-swap. `insets-logical->physical` remains a standalone pure-Alien utility in `lib/touch/layout_v2.aln` for callers that do not mirror outer coordinates.
 4. **Pure-Alien Mirror (`lib/touch/runtime_mods/layout.aln`, `lib/touch/runtime_mods/ui.aln`, `lib/touch/runtime_mods/dsl.aln`):**
    - `Style` adds `layout-flags` (default `0`), keeping `make-style` backward-compatible alongside `make-style-v2`, `pack-layout-flags`, `style-with-wrap`, `style-with-align-content`, and `style-with-rtl`.
-   - `touch.layout` follows the exact same Pass-1 width finalization, Pass-2 wrap placement, and single-pass clamped RTL mirror, guaranteeing bit-exact `q4` parity with `ext/touch/core/am_layout.c`.
+   - `touch.layout` follows the exact same Pass-1 width finalization, Pass-2 wrap placement, and single-pass clamped RTL mirror, guaranteeing bit-exact `q4` parity with `ext/touch/core/am_layout_leaf_s.als`.
 
 ---
 
@@ -149,7 +149,7 @@ All host APIs enforce the existing AlienTouch single-UI-thread confinement contr
   - Zero dev/hot-reload/tape symbols under `-DALIEN_TOUCH_RELEASE` and zero VM symbols under `-DALIEN_TOUCH_AOT_ONLY`.
 - **Non-core host integration tests (per `docs/design-review.md`):**
   - **Wave 13B C11 + Alien differential parity suite (`tests/touch/c11/test_layout_v2_e2e.aln`):** verifies 17-arg vs 18-arg `make-style`, Pass-1 width finalization for wrapped `HSTACK` with growing/shrinking children (height measurement matches final width), and explicit-height vs auto-height `VSTACK` wrap.
-    It further covers `WRAP_REVERSE` & all 6 `align-content` modes, single-pass `RTL` mirror (`x_rtl = W - p_start - w`, overflow clamp), fail-closed negative/reserved flag bits, and bit-exact `AMBP` parity between `am_layout.c` and `touch.layout`.
+    It further covers `WRAP_REVERSE` & all 6 `align-content` modes, single-pass `RTL` mirror (`x_rtl = W - p_start - w`, overflow clamp), fail-closed negative/reserved flag bits, and bit-exact `AMBP` parity between `am_layout_leaf_s.als` and `touch.layout`.
   - **Wave 13B Host `AMBS v2` atomicity & ordering tests (iOS `test_ios_ui_v1.c`, Android `AndroidBridgeHardening.java`, Web `slice_w_wasm_test.aln`):** verify:
     - multi-chunk apply and envelope-vs-AMBP header mismatch rejection;
     - stale/out-of-order chunk-0 rejection against **both** applied and in-flight frames (seq 11 rejected while seq 12 in flight);

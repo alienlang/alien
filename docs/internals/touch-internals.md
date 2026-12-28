@@ -22,7 +22,7 @@ Modern React Native (Fabric) solves edit-loop speed with Fast Refresh and moves 
 2. **Three Execution Modes Over One Checked Pure-Alien Profile (`MIR-Mob`)**:
    - **Native Alien Reference (`build/alien`, x86-64 and AArch64 via `qemu-aarch64`)**: Runs the `fe.aln`-normalized checked Alien module against pure Alien `lib/touch/runtime_mods/{ui,layout,codec,app}.aln` and `lib/touch/reconcile_mods/reconcile.aln` for headless testing, differential fuzzing, `--verify-native`, and Lean 4 (`0 sorry`, zero skipped proof steps inside Lean) verification.
    - **Dev Hot-Reload Bytecode VM (`bc_emit.aln` -> `ext/touch/core/am_vm.c`)**: Compiles `MIR-Mob` to verified **AMBC v1** fixed-frame register bytecode (zero W^X JIT) and hot-swaps code into a live host without rebuilding the host shell.
-     - App logic runs in `am_vm.c`, calling the shared native kernels (`am_layout.c`, `am_reconcile_leaf_s.als`, `am_codec.c`).
+     - App logic runs in `am_vm.c`, calling the shared native kernels (`am_layout_leaf_s.als`, `am_reconcile_leaf_s.als`, `am_codec.c`).
      - The loader checks section bounds, the digest, schema, and UTF-8. The hidden Typed Alien-S
        [`am_vm_leaf_s.als`](../../ext/touch/core/am_vm_leaf_s.als) checks constants, entry arities, frames,
        and instruction operands on the same byte views, then runs the verified code: moves, constants, i59
@@ -32,7 +32,7 @@ Modern React Native (Fabric) solves edit-loop speed with Fast Refresh and moves 
    - **Release Native AOT (`aot_c11.aln` -> freestanding C11)**: Lowers `MIR-Mob` to freestanding C11 (including only `am_aot_rt.h`, zero libc stdio/malloc inside frame loops, with mandatory function-entry + loop-backedge fuel/depth metering).
      - Uses the identical `AmVal` runtime and shared C11 layout/reconcile/codec kernels, compilable to `arm64-apple-ios17.0` Mach-O `.o` and `aarch64-linux-android29` PIC `.o`.
    - **Two Explicit Differential Checks**:
-     1. *Kernel equivalence check*: Differential fuzzing checks `layout.aln == am_layout.c` and `reconcile.aln == am_reconcile_leaf_s.als` byte-for-byte across random and boundary trees.
+     1. *Kernel equivalence check*: Differential fuzzing checks `layout.aln == am_layout_leaf_s.als` and `reconcile.aln == am_reconcile_leaf_s.als` byte-for-byte across random and boundary trees.
      2. *3-way app parity check*: On a named corpus and bounded generated event/measurement traces (within normal non-OOM/non-fuel-trap envelopes), `native_alien`, `am_vm`, and `aot_c11` produce identical status codes, canonical next state, ordered effects, `AMBP v1` bytes, and post-apply shadow-host state.
 
 ### Extension Dependency & Gate Policy
@@ -71,7 +71,7 @@ One shared front end (`lib/touch/fe.aln`) parses source via Alien's builtin `par
 - `bc_emit.aln` lowers `MIR-Mob` -> `AMBC v1`.
 - `aot_c11.aln` lowers `MIR-Mob` -> freestanding C11 with explicit sequenced temporaries for strict left-to-right evaluation:
   - **Mandatory fuel and depth checks at EVERY function entry** (`if (--ctx->fuel <= 0) return AM_ERR_FUEL; if (++ctx->depth > 256) return AM_ERR_STACK;`, decrementing `ctx->depth` on every exit path) and **mandatory fuel checks at every lowered tail-loop backedge**.
-  - **Pre-checked proportional work-unit charging** inside every variable-cost primitive (`am_layout.c`, `am_reconcile_leaf_s.als`, `str_cat`, `vec_copy`), preventing hangs from both infinite tail loops AND exponential acyclic/recursive call graphs (`fib(90)`, `f_i(x) = f_{i-1}(f_{i-1}(x))`).
+  - **Pre-checked proportional work-unit charging** inside every variable-cost primitive (`am_layout_leaf_s.als`, `am_reconcile_leaf_s.als`, `str_cat`, `vec_copy`), preventing hangs from both infinite tail loops AND exponential acyclic/recursive call graphs (`fib(90)`, `f_i(x) = f_{i-1}(f_{i-1}(x))`).
   - **Exact branch-work parity**: every `case` key, `match` constructor-tag and struct-predicate test charges the single work unit the VM's `CMP_EQ` charges, in the VM's test order, and returns at once when it traps.
     - Work exhaustion reports `AM_ERR_FUEL` at the same test in both engines (`tests/touch/test_r79_aot_branch_work.aln`) and aborts the staged turn cleanly without publishing state or effects.
 
@@ -311,7 +311,9 @@ Contiguous sections from offset `48` (checked non-overflowing offsets):
 
 ## 4. Layout, Reconciler, Commit State Machine & Memory Ownership
 
-### 4.1 Integer Flexbox Subset (`layout.aln` & `am_layout.c`)
+### 4.1 Integer Flexbox Subset (`layout.aln` & `am_layout_leaf_s.als`)
+- **Struct pins**: [`am_layout_v2.h`](../../ext/touch/core/am_layout_v2.h) compares every field of the leaf's structs with its C original: size, offset and width.
+  - `test_layout_leaf_s.aln` compiles it for x86-64, AArch64 and Wasm32, and `build_wasm.aln` for each Wasm module. A field that changes on one side only, or that has no pin, stops both.
 - **No-wrap v1 subset**: `VSTACK`, `HSTACK`, `ZSTACK`, `BOX`, `SPACER`, plus leaf widgets.
 - **Exact Frozen Integer Algorithm**:
   1. Compute `base_i` in `int64_t` (`<= 2^29 - 1`; plain container sum overflow traps `AM_ERR_OVERFLOW`).
@@ -926,8 +928,8 @@ AlienTouch is organized into four contract-first layers verified end-to-end by `
   - Tree & LIS coverage: root replacement, dismiss-sheet + destroy-root, main/presentation swap, and exhaustive LIS permutations `0..5` (including `[A,B,C]->[C,B,A]`, `[C,D,A,B]->[A,B,D,C]`, and `[A,B]->[N0,B,N1,A]`).
   - Wire, limit & verifier coverage: two-record `AMEV` with nonzero `arg4`, embedded-NUL UTF-8, `u32 > INT32_MAX`, numeric shift/mul boundaries, high-offset and over-cap `LazyList` frames, oversized-incremental-to-`FULL_RESET` promotion at 65,537 ops, always-resettable boundaries, and AMBC verifier rejection cases.
 - **Reference Engines & Formal Proofs**:
-  - Pure Alien reference engine (`lib/touch/runtime_mods/{ui,layout,codec,app}.aln`, `lib/touch/reconcile_mods/reconcile.aln`), freestanding C11 core (`ext/touch/core/{am_arena.h,am_layout.c,am_reconcile_leaf_s.als,am_codec.c,am_vm.c,am_reload.c,am_runtime.h,am_runtime.c}`), and formal proofs (`lib/touch/runtime_mods/verify_touch.aln`, `lib/touch/verify_touch_theorems.lean`).
-  - Verified by kernel differential fuzzing (`layout.aln == am_layout.c`, `reconcile.aln == am_reconcile_leaf_s.als`), nested-reference old-gen compaction + abort/OOM-mid-compaction tests, direct snapshot recovery, ASan/UBSan, `--verify-native`, and Lean 4 machine-checked proofs with negative mutation tests.
+  - Pure Alien reference engine (`lib/touch/runtime_mods/{ui,layout,codec,app}.aln`, `lib/touch/reconcile_mods/reconcile.aln`), freestanding C11 core (`ext/touch/core/{am_arena.h,am_layout_leaf_s.als,am_reconcile_leaf_s.als,am_codec.c,am_vm.c,am_reload.c,am_runtime.h,am_runtime.c}`), and formal proofs (`lib/touch/runtime_mods/verify_touch.aln`, `lib/touch/verify_touch_theorems.lean`).
+  - Verified by kernel differential fuzzing (`layout.aln == am_layout_leaf_s.als`, `reconcile.aln == am_reconcile_leaf_s.als`), nested-reference old-gen compaction + abort/OOM-mid-compaction tests, direct snapshot recovery, ASan/UBSan, `--verify-native`, and Lean 4 machine-checked proofs with negative mutation tests.
 - **Shared Frontend, Dual Compilers & Platform Hosts**:
   - Checked frontend, dual compilers, and dev server (`lib/touch/{fe,fe_emit,bc_emit,aot_c11}.aln`, `lib/touch/host_mods/dev_server.aln`).
   - iOS Host (`ext/touch/ios/{am_ios_reconciler.c,AMUIKitHost.h,AMUIKitHost.m,ios_mock_lib.aln,ios_shims.h,Package.swift,AppDelegate.m}`) and Android Host (`ext/touch/android/{am_jni_bridge.c,AlienViewReconciler.java,AlienTouchHost.java,HeadlessAndroidBackend.java,AndroidPlatformBackend.java,AlienLayoutViewGroup.java,CMakeLists.txt}`).
@@ -1020,7 +1022,7 @@ AlienTouch is organized into four contract-first layers verified end-to-end by `
   - Wasm32 uses `AlienWebPhysics` (worst-case stack audited at build time against a `196,608 B` limit, live on `/playground/`).
 - **Layout Engine v2 & 5-Backend Parity (`ext/touch/core/am_layout_v2.h`, `lib/touch/layout_v2.aln`, `lib/touch/fe.aln`, `lib/touch/fe_emit.aln`)**:
   - Freestanding 0-malloc 0-libc `O(log N)` Fenwick variable-height `LazyList` (`AmVarList`: `am_varlist_set_height_anchored`, `am_varlist_window_checked`) with scroll-anchor stability.
-    Typed Alien-S in [`am_layout_leaf_s.aln`](../../ext/touch/core/am_layout_leaf_s.aln) defines the whole API and
+    Typed Alien-S in [`am_layout_leaf_s.als`](../../ext/touch/core/am_layout_leaf_s.als) defines the whole API and
     checks its handles and ranges.
   - Multi-line `flex-wrap` (`NOWRAP`/`WRAP`/`WRAP_REVERSE` + all 6 `align-content` and `justify-content` modes) and single-pass clamped RTL/Bidi horizontal mirroring & logical insets (`AmLayoutStyle.layout_flags`, `18`-arg `make-style`).
   - Range-checked dynamic `(pack-layout-flags wrap align-content rtl)` is wired identically across all 5 backends (AMBC VM, C11 AOT, Direct Wasm32 AOT, Direct ARM64 AOT, and `fe_emit`).

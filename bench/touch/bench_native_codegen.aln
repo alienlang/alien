@@ -200,7 +200,7 @@
                  (cat label " am_core_aot_leaf_s"))
     (time-cmd-us (append base (list "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" reload))
                  (cat label " am_core_reload_leaf_s"))
-    (time-cmd-us (append base (list "--file" "ext/touch/core/am_layout_leaf_s.aln" "--out-obj"
+    (time-cmd-us (append base (list "--file" "ext/touch/core/am_layout_leaf_s.als" "--out-obj"
       layout))
                  (cat label " am_layout_leaf_s"))
     (time-cmd-us (list "build/alien" "--alien-s" "--hidden" "--target" "x86-64-linux" "-Os" "--verify-ir"
@@ -222,7 +222,6 @@
 ;; Core C11 sources for oracle compilation.
 (def- core-srcs () -> (list str)
   (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_codec.c"
-        "ext/touch/core/am_layout.c"
         "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"
         "ext/touch/core/am_vm.c"))
 
