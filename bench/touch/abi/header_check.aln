@@ -72,14 +72,18 @@
         (strip-parens (sub t1 1 (fx- (len t1) 1)))
         t1)))
 
-  ;; Strip trailing C integer literal suffix characters (u, U, l, L).
-  (def- strip-int-suffix ((s str) (hi i64)) -> str
+  ;; Strip only a valid C integer suffix; U/L may vary independently, but long-long is ll or LL, not lL/Ll.
+  (def- strip-int-suffix ((s str) (hi i64)) -> (? str)
     (if (fx<= hi 0)
-      ""
+      nil
       (let ((c (byte s (fx- hi 1))))
-        (if (or (fx= c 85) (fx= c 117) (fx= c 76) (fx= c 108))
-          (strip-int-suffix s (fx- hi 1))
-          (sub s 0 hi)))))
+        (cond
+          ((or (fx= c 85) (fx= c 117) (fx= c 76) (fx= c 108))
+           (strip-int-suffix s (fx- hi 1)))
+          ((member (sub s hi (len s)) '("" "u" "U" "l" "L" "ll" "LL" "ul" "uL" "Ul" "UL" "lu" "lU" "Lu" "LU"
+                                        "ull" "uLL" "Ull" "ULL" "llu" "llU" "LLu" "LLU"))
+           (sub s 0 hi))
+          (t nil)))))
 
   ;; Return digit value in `base` (2, 8, 10, or 16), or -1 if invalid for `base`.
   (def- digit-val ((c i64) (base i64)) -> i64
@@ -106,12 +110,13 @@
   (def- parse-c-int ((raw str)) -> (? i64)
     (let* ((s0 (strip-parens raw))
            (neg (and (fx> (len s0) 0) (fx= (byte s0 0) 45)))
-           (s1 (if neg (trim (sub s0 1 (len s0))) s0))
-           (s2 (strip-int-suffix s1 (len s1)))
-           (n (len s2)))
-      (if (fx= n 0)
+           (sign (and (fx> (len s0) 0) (or neg (fx= (byte s0 0) 43))))
+           (s1 (if sign (trim (sub s0 1 (len s0))) s0))
+           (s2 (strip-int-suffix s1 (len s1))))
+      (if (null s2)
         nil
-        (let* ((c0 (byte s2 0))
+        (let* ((n (len s2))
+               (c0 (byte s2 0))
                (c1 (if (fx> n 1) (byte s2 1) 0))
                (v (cond
                     ((and (fx> n 2) (fx= c0 48) (or (fx= c1 120) (fx= c1 88)))
@@ -474,18 +479,20 @@
         ((and (has-sub td "'enum ") (has-sub sec "EnumType ") (enum-consts-int? ls nil)) t)
         (t (fail-msg diag (cat "clockid_t must be int or 32-bit enum; got: " (trim td)))))))
 
-  ;; Return true iff `line` matches a canonical 8-byte unsigned size parameter spelling for `malloc`.
-  (def- malloc-sig-present? ((line str) (m str)) -> bool
-    (let ((ssz (macro-int m "__SIZEOF_SIZE_T__"))
-          (lsz (macro-int m "__SIZEOF_LONG__"))
-          (llsz (macro-int m "__SIZEOF_LONG_LONG__")))
-      (and (not (null ssz)) (fx= ssz 8)
+  ;; Resolve malloc's sole parameter through Clang's canonical ParmVarDecl, never a typedef name alone.
+  (def- malloc-sig-present? ((line str) (rest (list str)) (m str)) -> bool
+    (let* ((ssz (macro-int m "__SIZEOF_SIZE_T__"))
+           (lsz (macro-int m "__SIZEOF_LONG__"))
+           (llsz (macro-int m "__SIZEOF_LONG_LONG__"))
+           (ty (if (and (not (null rest)) (has-sub (car rest) "ParmVarDecl "))
+                 (field-line-canon (car rest)) nil)))
+      (and (not (null ssz)) (fx= ssz 8) (not (null ty))
            (or (has-sub line " malloc 'void *(size_t)'")
                (has-sub line " malloc 'void *(__size_t)'")
-               (and (not (null lsz)) (fx= lsz 8)
-                    (has-sub line " malloc 'void *(unsigned long)'"))
-               (and (not (null llsz)) (fx= llsz 8)
-                    (has-sub line " malloc 'void *(unsigned long long)'"))))))
+               (has-sub line " malloc 'void *(unsigned long)'")
+               (has-sub line " malloc 'void *(unsigned long long)'"))
+           (or (and (not (null lsz)) (fx= lsz 8) (equal ty "unsigned long"))
+               (and (not (null llsz)) (fx= llsz 8) (equal ty "unsigned long long"))))))
 
   ;; Scan AST dump lines, skipping `implicit` FunctionDecls; require >=1 matching and 0 disagreeing.
   (def- fn-sig-lines-ok? ((lines (list str)) (name str) (sig str) (macros str)
@@ -496,7 +503,7 @@
         (if (and (has-sub ln "FunctionDecl ") (not (has-sub ln " implicit "))
                  (has-sub ln needle))
           (let ((ok (if (and (equal name "malloc") (equal sig "void *(size_t)"))
-                      (malloc-sig-present? ln macros)
+                      (malloc-sig-present? ln (cdr lines) macros)
                       (has-sub ln needle-sig))))
             (if ok
               (fn-sig-lines-ok? (cdr lines) name sig macros needle needle-sig t)
