@@ -23,7 +23,6 @@
 #if defined(__clang__)
 #define AMPK_COLD_OP __attribute__((noinline, minsize))
 #define AMPK_NO_UNROLL _Pragma("clang loop unroll(disable)")
-#define AMPK_NO_UNROLL_VEC _Pragma("clang loop unroll(disable) vectorize(disable)")
 #else
 #if defined(__GNUC__)
 #define AMPK_COLD_OP __attribute__((noinline, optimize("Os", "fp-contract=off")))
@@ -31,7 +30,6 @@
 #define AMPK_COLD_OP
 #endif
 #define AMPK_NO_UNROLL
-#define AMPK_NO_UNROLL_VEC
 #endif
 #endif
 
@@ -62,19 +60,9 @@ typedef uint32_t ampk_v4u __attribute__((vector_size(16)));
 AMPK_DEF_V4_OPS(ampk_v4f v; AMPK_MEMCPY(&v, p, 16); return v, AMPK_MEMCPY(p, &v, 16),
                 ((ampk_v4f){x, x, x, x}), a + b, a * b)
 AMPK_FINLINE ampk_v4u ampk_v4u_splat(uint32_t x) { return (ampk_v4u){x, x, x, x}; }
-AMPK_FINLINE ampk_v4f ampk_v4u_f32(ampk_v4u u) { ampk_v4f v; AMPK_MEMCPY(&v, &u, 16); return v; }
 AMPK_FINLINE int ampk_v4u_any(ampk_v4u m) { return (m[0] | m[1] | m[2] | m[3]) != 0u; }
 #endif
 #undef AMPK_DEF_V4_OPS
-
-#if defined(AMPK_HAVE_V4)
-#define AMPK_REDUCE8_LOOP(n, V4_INIT, V4_BODY, SC_BODY) do { float p[8] = {0}; size_t e = 0u; \
-    ampk_v4f p03 = ampk_v4f_splat(0.0f), p47 = p03; V4_INIT; \
-    for (; e + 8u <= (n); e += 8u) { V4_BODY; } ampk_v4f_st(p, p03); ampk_v4f_st(p + 4, p47); \
-    for (; e < (n); e++) { SC_BODY; } return ampk_reduce8_f32(p); } while (0)
-#else
-#define AMPK_REDUCE8_LOOP(n, V4_INIT, V4_BODY, SC_BODY) do { float p[8] = {0}; for (size_t e = 0u; e < (n); e++) { SC_BODY; } return ampk_reduce8_f32(p); } while (0)
-#endif
 
 static inline uint64_t ampk_f64_bits(double d) { uint64_t u; AMPK_MEMCPY(&u, &d, 8); return u; }
 static inline int ampk_f64_is_finite(double d) { return (ampk_f64_bits(d) & 0x7FF0000000000000ull) != 0x7FF0000000000000ull; }
@@ -96,9 +84,18 @@ AMPK_INTERNAL int64_t ampk_math_e10_silu_swiglu_row_f32(AMPK_RO, AMPK_RO, AMPK_R
 AMPK_INTERNAL int64_t ampk_tx_rope_head(int64_t src, int64_t dst, int64_t cos_r, int64_t sin_r, int64_t hd, int64_t mode), ampk_tx_kv_row(int64_t src, int64_t dst, int64_t n, int64_t fmt), ampk_tx_q8_row(int64_t src, int64_t dst, int64_t nb);
 #if defined(__wasm__)
 static inline float ampk_dot_f16_f32(const uint8_t *w_f16, const float *x, size_t n) {
-    AMPK_REDUCE8_LOOP(n, (void)0, { ampk_v4f w0; ampk_v4f w1; ampk_v4f_f16x8_arith(w_f16 + 2u * e, &w0, &w1);
-        p03 = ampk_v4f_add(p03, ampk_v4f_mul(w0, ampk_v4f_ld(x + e))); p47 = ampk_v4f_add(p47, ampk_v4f_mul(w1, ampk_v4f_ld(x + e + 4u)));
-    }, p[e & 7u] += ampk_f16_to_f32(ampk_load_u16(w_f16 + 2u * e)) * x[e]);
+    float p[8] = {0}; size_t e = 0u;
+#if defined(AMPK_HAVE_V4)
+    ampk_v4f p03 = ampk_v4f_splat(0.0f), p47 = p03;
+    for (; e + 8u <= n; e += 8u) {
+        ampk_v4f w0, w1; ampk_v4f_f16x8_arith(w_f16 + 2u * e, &w0, &w1);
+        p03 = ampk_v4f_add(p03, ampk_v4f_mul(w0, ampk_v4f_ld(x + e)));
+        p47 = ampk_v4f_add(p47, ampk_v4f_mul(w1, ampk_v4f_ld(x + e + 4u)));
+    }
+    ampk_v4f_st(p, p03); ampk_v4f_st(p + 4, p47);
+#endif
+    for (; e < n; e++) p[e & 7u] += ampk_f16_to_f32(ampk_load_u16(w_f16 + 2u * e)) * x[e];
+    return ampk_reduce8_f32(p);
 }
 #else
 AMPK_INTERNAL float ampk_tx_dot_f16(const uint8_t *w, const void *x, int64_t n, float *tmp);

@@ -5,11 +5,6 @@
 #include <stdint.h>
 #include "ampk.h"
 #include "ampk_math.h"
-#ifdef __cplusplus
-#define AMPK_EXTERN_C extern "C"
-#else
-#define AMPK_EXTERN_C
-#endif
 
 enum { AMPK_MTL_BUF_WSPAN = 1, AMPK_MTL_BUF_AUXSPAN = 2, AMPK_MTL_BUF_ARGS = 3 };
 /* 64-byte control block in Region 0 of slab (buffer 0); status set via atomic CAS from 0. */
@@ -31,7 +26,6 @@ _Static_assert(sizeof(ampk_mtl_gpu_ctrl) == 64u && sizeof(ampk_mtl_op_args) == 1
 /* Runtime shader qualification pins. The emulator checks the actual embedded bytes. */
 #define AMPK_METAL_MSL_XXH64 0xfe531c1c59f8b074ULL
 #define AMPK_METAL_MSL_LEN 19986u
-AMPK_EXTERN_C AMPK_INTERNAL int64_t ampk_metal_msl_copy(uint8_t *dst, int64_t capacity);
 /* The rejection reasons that C names. ampk_metal_s.als lists all of them. */
 enum { AMPK_MTL_OK = 0, AMPK_MTL_REJ_FOOTPRINT = 27, AMPK_MTL_REJ_DEVICE_BIND = 30 };
 #define AMPK_MTL_COMPILE_TAG "safe-precise-nocontract"
@@ -44,22 +38,26 @@ typedef struct { const char *device_model_prefix, *gpu_family, *os_build; uint64
 typedef struct { uint32_t active, profile, fallback_reason, object_created; uint64_t residual_bytes, step_metal_bytes; char gpu_family[32], os_build[32]; uint64_t allowance_bytes; } ampk_metal_open_stats;
 typedef struct { int active; const char *device_model, *os_build; int is_ios_on_mac, has_override_entry, skip_msl_hash_check, has_live_device_mock; uint32_t live_gpu_family; const char *live_device_name; ampk_metal_qual_entry override_entry; const ampk_metal_qual_entry *custom_table; size_t custom_table_count; } ampk_metal_test_env;
 typedef void (*ampk_metal_create_cb_fn)(void *ctx); typedef int (*ampk_metal_footprint_hook_fn)(void *ctx, uint64_t *out_bytes);
-#define M_I AMPK_EXTERN_C AMPK_INTERNAL
-M_I const ampk_metal_qual_entry *ampk_metal_qual_table(size_t *out_count);
-M_I int ampk_metal_qual_entry_valid(const ampk_metal_qual_entry *e);
-M_I int ampk_metal_test_get_live_device_mock(uint32_t *out_fam, const char **out_name);
-M_I int ampk_metal_plan_eligible(const ampk_model *m, const ampk_metal_envelope *env, ampk_metal_plan_demand *out_demand, uint32_t *out_reason);
-M_I int ampk_metal_open_stats_get(const ampk_model *m, ampk_metal_open_stats *out);
-M_I void ampk_metal_open_lock(void); M_I void ampk_metal_open_unlock(void); M_I void ampk_metal_test_notify_create(void);
-M_I void ampk_metal_fill_stats(ampk_metal_open_stats *st, uint32_t active, uint32_t reason, uint32_t obj_created, uint64_t residual, const ampk_metal_qual_entry *qe);
-M_I uint64_t ampk_metal_test_get_max_buf_hook(void); M_I int ampk_metal_test_has_footprint_hook(void); M_I int ampk_metal_test_skip_msl_hash(void);
-M_I int ampk_metal_test_consume_cmd_err(uint32_t target); M_I int ampk_metal_test_measure_footprint(uint64_t *out_bytes);
-M_I void ampk_metal_test_set_env_hook(const ampk_metal_test_env *env); M_I void ampk_metal_test_set_max_buf_hook(uint64_t max_buf_bytes);
-M_I void ampk_metal_test_set_cmd_err_hook(uint32_t target_mask, int one_shot); M_I void ampk_metal_test_set_create_cb(ampk_metal_create_cb_fn cb, void *ctx);
-M_I void ampk_metal_test_set_footprint_hook(ampk_metal_footprint_hook_fn fn, void *ctx);
-M_I int ampk_metal_init(ampk_model *m, const ampk_metal_qual_entry *qe, int *out_obj, ampk_err *e); M_I int ampk_metal_exec_step(ampk_model *m, uint32_t pos, uint32_t n, int run_terminal);
-M_I int ampk_metal_sample_argmax(ampk_model *m, int32_t *out_token); M_I void ampk_metal_close(ampk_model *m);
-#undef M_I
+#ifdef __cplusplus
+extern "C" {
+#endif
+AMPK_INTERNAL const ampk_metal_qual_entry *ampk_metal_qual_table(size_t *out_count);
+AMPK_INTERNAL int ampk_metal_qual_entry_valid(const ampk_metal_qual_entry *e);
+AMPK_INTERNAL int ampk_metal_test_get_live_device_mock(uint32_t *out_fam, const char **out_name);
+AMPK_INTERNAL int ampk_metal_plan_eligible(const ampk_model *m, const ampk_metal_envelope *env, ampk_metal_plan_demand *out_demand, uint32_t *out_reason);
+AMPK_INTERNAL int ampk_metal_open_stats_get(const ampk_model *m, ampk_metal_open_stats *out);
+AMPK_INTERNAL void ampk_metal_open_lock(void), ampk_metal_open_unlock(void), ampk_metal_test_notify_create(void);
+AMPK_INTERNAL void ampk_metal_fill_stats(ampk_metal_open_stats *st, uint32_t active, uint32_t reason, uint32_t obj_created, uint64_t residual, const ampk_metal_qual_entry *qe);
+AMPK_INTERNAL uint64_t ampk_metal_test_get_max_buf_hook(void);
+AMPK_INTERNAL int ampk_metal_test_has_footprint_hook(void), ampk_metal_test_skip_msl_hash(void),
+    ampk_metal_test_consume_cmd_err(uint32_t target), ampk_metal_test_measure_footprint(uint64_t *out_bytes);
+AMPK_INTERNAL void ampk_metal_test_set_env_hook(const ampk_metal_test_env *env), ampk_metal_test_set_max_buf_hook(uint64_t max_buf_bytes),
+    ampk_metal_test_set_cmd_err_hook(uint32_t target_mask, int one_shot), ampk_metal_test_set_create_cb(ampk_metal_create_cb_fn cb, void *ctx),
+    ampk_metal_test_set_footprint_hook(ampk_metal_footprint_hook_fn fn, void *ctx);
+AMPK_INTERNAL int ampk_metal_init(ampk_model *m, const ampk_metal_qual_entry *qe, int *out_obj, ampk_err *e),
+    ampk_metal_exec_step(ampk_model *m, uint32_t pos, uint32_t n, int run_terminal), ampk_metal_sample_argmax(ampk_model *m, int32_t *out_token);
+AMPK_INTERNAL void ampk_metal_close(ampk_model *m);
+AMPK_INTERNAL int64_t ampk_metal_msl_copy(uint8_t *dst, int64_t capacity);
 /* One dispatch, then the record of one open, STEP, sample or close: MetalPacket and MetalRun in ampk_metal_s.als, which also
  * lists the operations. A context takes AMPK_MTL_HOST_BYTES and one word for each weight span. */
 typedef struct { ampk_mtl_op_args args; uint32_t pipe, gx, gy, tx, weights, aux; } ampk_mtl_packet;
@@ -68,9 +66,12 @@ typedef struct {
     uint64_t pos, rows, flags, token, reason, created, maps[3], state[11];
 } ampk_mtl_run;
 enum { AMPK_MTL_HOST_BYTES = 1288, AMPK_MTL_RUN_CLOSE = 27, AMPK_MTL_RUN_COMMAND = 40, AMPK_MTL_CMD_TERMINAL = 1, AMPK_MTL_CMD_SAMPLE = 4, AMPK_MTL_CMD_FAULT = 8 };
-AMPK_EXTERN_C AMPK_INTERNAL int64_t
+AMPK_INTERNAL int64_t
     ampk_mtl_bridge_next(AMPK_RW, AMPK_RW, AMPK_RW, int64_t), ampk_mtl_pipe_name(AMPK_RW, int64_t), ampk_mtl_match(const char *, const char *, int64_t, int64_t),
     ampk_mtl_qual_next(AMPK_RO, AMPK_RW, AMPK_RW, AMPK_RW, AMPK_RW, AMPK_RW, AMPK_RW, int64_t),
     ampk_mtl_init_check_bufs(AMPK_RO, AMPK_RW, int64_t, int64_t), ampk_mtl_e3_fp_over_limit(int64_t, int64_t, int64_t, int64_t);
-AMPK_EXTERN_C AMPK_INTERNAL void ampk_mtl_close(ampk_model *);
+AMPK_INTERNAL void ampk_mtl_close(ampk_model *);
+#ifdef __cplusplus
+}
+#endif
 #endif /* AMPK_METAL_H */

@@ -52,28 +52,6 @@ ampk_dot_qk_4r_fn ampk_dot_q4_k_4r_a8_256_dotprod, ampk_dot_q6_k_4r_a8_256_dotpr
     Q8L2, Q8RG, Q4L2, ampk_dot_q4_k_a8_256_##QK, ampk_dot_q4_k_l3_a8_256_##QK, ampk_dot_q4_k_mt_a8_256_##QK, \
     ampk_dot_q6_k_a8_256_##QK, ampk_dot_q6_k_l3_a8_256_##QK, ampk_dot_q6_k_mt_a8_256_##QK, Q4K4R, Q6K4R, ampk_dot_f32_##QF }
 
-#define AMPK_DEF_QUANT_A8(ATTR, FN, SCAN, Q32, F16, NOUNR) \
-    ATTR int FN(int is_256, const float *x, size_t k, uint8_t *out) { \
-        size_t ne = is_256 ? 256u : 32u, nb = is_256 ? AMPK_A8_256_BYTES : AMPK_A8_32_BYTES; \
-        if (k % ne != 0u) return AMPK_ERR_ARG; \
-        for (size_t b = 0u; b < k / ne; b++) { \
-            const float *xb = x + b * ne; uint8_t *blk = out + b * nb; uint32_t ab = 0u; \
-            if (!SCAN(xb, ne, &ab)) return AMPK_ERR_NONFINITE; \
-            float amax = ampk_bits_f32(ab); \
-            if (is_256) { \
-                if (ab > AMPK_A8_256_MAX_BITS) return AMPK_ERR_RANGE; \
-                if (ab < AMPK_A8_256_MIN_BITS) { AMPK_MEMSET(blk, 0, AMPK_A8_256_BYTES); continue; } \
-                float id = 127.0f / amax; ampk_store_u32(blk, ampk_f32_bits(amax / 127.0f)); \
-                NOUNR for (int g = 0; g < 8; g++) ampk_store_u16(blk + 4 + g * 2, (uint16_t)(int16_t)Q32(xb + g * 32, id, blk + 20 + g * 32)); \
-            } else { \
-                uint16_t h = F16(amax / 127.0f); if (h == 0x7C00u) return AMPK_ERR_RANGE; \
-                if (h == 0u) { AMPK_MEMSET(blk, 0, AMPK_A8_32_BYTES); continue; } \
-                ampk_store_u16(blk, h); ampk_store_u16(blk + 2, (uint16_t)(int16_t)Q32(xb, 127.0f / amax, blk + 4)); \
-            } \
-        } \
-        return AMPK_OK; \
-    }
-
 #if defined(__wasm__)
 static __attribute__((noinline, unused)) void ampk_zero_f32(float *out, size_t n) { for (size_t i = 0u; i < n; i++) out[i] = 0.0f; }
 #else

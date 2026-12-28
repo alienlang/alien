@@ -179,10 +179,11 @@ int64_t ampk_tx_view_ten(int64_t tensors, int64_t plan, int64_t weights, int64_t
     ampk_expdiff_row_f32(float *sc, float m_t, int64_t tlen),
     ampk_dot_f32_mt(const float *w, const float *const *x_ptrs, int64_t m, int64_t n, float *out),
     ampk_dot_f32_4x4(const float *const w_ptrs[4], const float *const x_ptrs[4], int64_t n, float out[16]);
-static inline void ampk_view_ten(const ampk_model *m, uint32_t vid, ampk_ten_ref *out) {
-    if (ampk_tx_view_ten((int64_t)(uintptr_t)m->tensors_sec, (int64_t)(uintptr_t)m->plan_sec, (int64_t)(uintptr_t)m->weights_base, vid, out, sizeof *out) != 0) __builtin_trap(); /* A size mismatch leaves out unset. */
+static inline const float *ampk_view_ten_f32(const ampk_model *m, uint32_t vid) {
+    ampk_ten_ref t;
+    if (ampk_tx_view_ten((int64_t)(uintptr_t)m->tensors_sec, (int64_t)(uintptr_t)m->plan_sec, (int64_t)(uintptr_t)m->weights_base, vid, &t, sizeof t) != 0) __builtin_trap(); /* A size mismatch leaves t unset. */
+    return (const float *)(const void *)t.q;
 }
-static inline const float *ampk_view_ten_f32(const ampk_model *m, uint32_t vid) { ampk_ten_ref t; ampk_view_ten(m, vid, &t); return (const float *)(const void *)t.q; }
 /* Run fn over total items in the pool, balanced when dyn is set. */
 int ampk_run_par(const ampk_model *m, uint32_t total, ampk_par_task_fn fn, void *ctx, int dyn);
 int ampk_store_kv_row(const ampk_model *m, const float *src, uint8_t *dst, uint32_t hd, uint32_t kv_fmt);
