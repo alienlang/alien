@@ -567,7 +567,7 @@
 ;; Compile and strictly audit `ext/audio_rt/native/adsp_interpose_s.aln` (host + AArch64, generated header
 ;; 13/13, optional-tool ELF/disasm audits with honest `[SKIP]`, and the Alien-S + standalone C11 unit oracle),
 ;; and compile the dispatch leaves in `ext/audio_rt/linux/adsp_rt_interpose_leaf_s.aln` beside it, since a
-;; USE_S build links both objects. `rt_interpose_leaf_s_test.aln` carries their own differential audit.
+;; USE_S build links both objects.
 (def- compile-and-audit-interpose-s ((root str) (clang str) (tdir str) (obj str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((tgt (host-alien-target))
          (_ (assert-true (not (equal tgt "")) "linux_rt_test requires Linux x86_64 or aarch64 host"))
@@ -704,40 +704,28 @@
 
 ;; Run full RealtimeSanitizer positive + negative verification when clang -fsanitize=realtime is available,
 ;; otherwise emit an explicit [SKIP] per section 6.7.
-(def- check-rtsan ((root str) (clang str) (tdir str) (emit-dir str) (drv-obj str) (abi-c str) (shim-obj str) (periodic-obj str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((probe-c (sh/path-join tdir "rtsan_probe.c"))
-         (probe-bin (sh/path-join tdir "rtsan_probe"))
-         (_ (write-file probe-c "int main(void) { return 0; }\n"))
-         (rp (sh/exec-cmd (list clang "-fsanitize=realtime" probe-c "-o" probe-bin) "")))
+(def- check-rtsan ((root str) (clang str) (tdir str) (objs (list str))) -> i64 (!io !fs-ro !exec)
+  (let* ((probe-bin (sh/path-join tdir "rtsan_probe"))
+         ;; Use the verified zero-return leaf as main when probing the sanitizer link.
+         (rp (sh/exec-cmd (list clang "-fsanitize=realtime" (sh/path-join tdir "read_stub.o")
+                                "-Wl,--defsym,main=stub_zero" "-o" probe-bin) "")))
     (if (not (fx= (at rp 0) 0))
       (progn
         (print "[SKIP] linux_rt_test: clang -fsanitize=realtime runtime unavailable on this host (covered by LD_PRELOAD interposer)")
         0)
-      (let* ((rt-bin (sh/path-join tdir "linux_rt_driver_rtsan"))
-             (rc (sh/exec-cmd (list clang "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wno-function-effects"
-                                    "-ffp-contract=off" "-fsanitize=realtime" "-DADSP_USE_RTSAN=1"
-                                    (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir)
-                                    (cat "-I" emit-dir)
-                                    drv-obj shim-obj periodic-obj abi-c
-                                    (sh/path-join root "ext/audio_rt/linux/adsp_linux_periodic.c")
-                                    (sh/path-join emit-dir "adsp_w1_gain_mix.c")
-                                    (sh/path-join emit-dir "adsp_w1_biquad8.c")
-                                    (sh/path-join emit-dir "adsp_w2_svf16.c")
-                                    (sh/path-join emit-dir "adsp_w1_delay.c")
-                                    "-lm" "-ldl" "-pthread" "-o" rt-bin)
-                              "")))
-        (progn
-          (assert-true (fx= (at rc 0) 0) (cat "compile RTSan driver failed:\n" (at rc 1) (at rc 2)))
-          (let* ((r-ok (sh/exec-cmd (list rt-bin "--periods" "32") ""))
-                 (r-bad (sh/exec-cmd (list rt-bin "--bad-callback") ""))
-                 (bad-out (cat (at r-bad 1) "\n" (at r-bad 2))))
-            (assert-true (fx= (at r-ok 0) 0) (cat "RTSan positive run failed:\n" (at r-ok 1) (at r-ok 2)))
-            (assert-true (and (not (fx= (at r-bad 0) 0))
-                              (s/contains bad-out "RealtimeSanitizer")
-                              (s/contains bad-out "malloc"))
-                         (cat "RTSan negative --bad-callback did not report RealtimeSanitizer malloc:\n" bad-out))
-            (print "[OK] linux_rt_test: RealtimeSanitizer (-fsanitize=realtime + [[clang::nonblocking]]) passed positive and caught negative callback")
-            0))))))
+      (let ((rt-bin (sh/path-join tdir "linux_rt_driver_rtsan")))
+        (link-rt-driver root clang tdir objs
+                        (list "-Wno-function-effects" "-fsanitize=realtime" "-DADSP_USE_RTSAN=1") rt-bin)
+        (let* ((r-ok (sh/exec-cmd (list rt-bin "--periods" "32") ""))
+               (r-bad (sh/exec-cmd (list rt-bin "--bad-callback") ""))
+               (bad-out (cat (at r-bad 1) "\n" (at r-bad 2))))
+          (assert-true (fx= (at r-ok 0) 0) (cat "RTSan positive run failed:\n" (at r-ok 1) (at r-ok 2)))
+          (assert-true (and (not (fx= (at r-bad 0) 0))
+                            (s/contains bad-out "RealtimeSanitizer")
+                            (s/contains bad-out "malloc"))
+                       (cat "RTSan negative --bad-callback did not report RealtimeSanitizer malloc:\n" bad-out))
+          (print "[OK] linux_rt_test: RealtimeSanitizer (-fsanitize=realtime + [[clang::nonblocking]]) passed positive and caught negative callback")
+          0)))))
 
 ;; Run all 32 negative interposer modes plus ok and ok_forward on one compiled interpose_neg binary.
 (def- run-interpose-modes ((neg-bin str) (so-path str) (strict-gcc bool)) -> i64 (!io !fs-ro !exec)
@@ -780,129 +768,199 @@
       (check-interpose-neg neg-bin so-path "putchar" "putc")
       0)))
 
-;; Put a stub for one read symbol in front of the interposer and require the forwarding mode to reject it.
-;; Each stub runs three ways: returning 0 or the right count of 4 without touching the buffer, and
-;; zeroing the 4 bytes but returning 0. `rows` pairs each symbol with the first probe that calls it.
-(def- check-read-stubs ((cc str) (tdir str) (neg-bin str) (so-path str) (rows (list (pair str str)))) -> i64 (!io !fs-ro !exec)
+;; Freestanding preload stubs. read/pread pass the buffer second, whereas fread passes it first.
+(def- read-stub-leaves ()
+  '((def stub_zero () -> i64 (return 0))
+    (def stub_four () -> i64 (return 4))
+    (def stub_fill_first ((buf (ptr u8 mut))) -> i64
+      (ptr-put-u8! buf 0 0)
+      (ptr-put-u8! buf 1 0)
+      (ptr-put-u8! buf 2 0)
+      (ptr-put-u8! buf 3 0)
+      (return 0))
+    (def stub_fill_second ((fd i64) (buf (ptr u8 mut))) -> i64
+      (return (call-leaf stub_fill_first buf)))))
+
+;; Export only the read symbol being tested, using an alias for its selected stub behavior.
+(def- check-read-stub ((cc str) (tdir str) (neg-bin str) (so-path str) (sym str) (probe str) (impl str) (count str))
+  -> i64 (!fs !exec)
+  (let ((stub (sh/path-join tdir "read_stub.so")) (exports (sh/path-join tdir "read_stub.map")))
+    (write-file exports (cat "{ global: " sym "; local: *; };\n"))
+    (let ((link (sh/exec-cmd (list cc "-shared" "-nostdlib" "-Wl,-z,defs" (cat "-Wl,--defsym," sym "=" impl)
+                                  (cat "-Wl,--version-script=" exports) (sh/path-join tdir "read_stub.o") "-o" stub) "")))
+      (assert-true (fx= (at link 0) 0) (cat "link read stub " sym "/" impl " failed:\n" (at link 2))))
+    (let ((r (sh/exec-env (list (cons "LD_PRELOAD" (cat stub ":" so-path))) (list neg-bin "ok_forward") "")))
+      (assert-true (and (fx= (at r 0) 7) (s/contains (at r 2) (cat "interposer forwarded " probe " wrongly: " count "\n")))
+                   (cat "ok_forward accepted " sym "/" impl ":\n" (at r 1) (at r 2))))))
+
+;; Each symbol is tested with a zero count, a count of four without reading, and four zero bytes with a zero count.
+(def- check-read-stubs ((cc str) (tdir str) (neg-bin str) (so-path str) (rows (list (pair str str)))) -> i64 (!fs !exec)
   (if (null rows)
     0
-    (let* ((sym (car (car rows)))
-           (stub-so (sh/path-join tdir (cat "stub" sym ".so")))
-           (rc (sh/exec-cmd (list cc "-O2" "-Wall" "-Wextra" "-Werror" "-fno-builtin" "-shared" "-fPIC" (cat "-DSTUB=" sym)
-                                  (if (s/contains sym "fread") "-DBUF=a" "-DBUF=b") (sh/path-join tdir "read_stub.c") "-o" stub-so) ""))
-           (_ (assert-true (fx= (at rc 0) 0) (cat "compile read stub " sym " failed:\n" (at rc 2))))
-           (preload (cons "LD_PRELOAD" (cat stub-so ":" so-path)))
-           (r0 (sh/exec-env (list preload (cons "ADSP_STUB" "0")) (list neg-bin "ok_forward") ""))
-           (r4 (sh/exec-env (list preload (cons "ADSP_STUB" "4")) (list neg-bin "ok_forward") ""))
-           (rz (sh/exec-env (list preload (cons "ADSP_STUB" "z")) (list neg-bin "ok_forward") ""))
-           (want (cat "interposer forwarded " (cdr (car rows)) " wrongly: ")))
-      (assert-true (and (fx= (at r0 0) 7) (s/contains (at r0 2) (cat want "0\n")))
-                   (cat "ok_forward accepted " sym " returning 0 without reading:\n" (at r0 1) (at r0 2)))
-      (assert-true (and (fx= (at r4 0) 7) (s/contains (at r4 2) (cat want "4\n")))
-                   (cat "ok_forward accepted " sym " returning 4 without reading:\n" (at r4 1) (at r4 2)))
-      (assert-true (and (fx= (at rz 0) 7) (s/contains (at rz 2) (cat want "0\n")))
-                   (cat "ok_forward accepted " sym " filling the buffer but returning 0:\n" (at rz 1) (at rz 2)))
+    (let ((sym (car (car rows))) (probe (cdr (car rows))))
+      (check-read-stub cc tdir neg-bin so-path sym probe "stub_zero" "0")
+      (check-read-stub cc tdir neg-bin so-path sym probe "stub_four" "4")
+      (check-read-stub cc tdir neg-bin so-path sym probe
+                       (if (s/contains sym "fread") "stub_fill_first" "stub_fill_second") "0")
       (check-read-stubs cc tdir neg-bin so-path (cdr rows)))))
 
 ;; Run the read stubs that apply to one compiler's binary. GCC turns the sized calls into their checked
 ;; forms and Clang keeps most plain, so the probe that reaches a symbol first differs.
-(def- run-read-stubs ((cc str) (name str) (tdir str) (neg-bin str) (so-path str) (strict-gcc bool)) -> i64 (!io !fs !fs-ro !exec)
+(def- run-read-stubs ((cc str) (name str) (tdir str) (neg-bin str) (so-path str) (strict-gcc bool)) -> i64 (!io !fs !exec)
   (let ((rows (if strict-gcc
                 (list (cons "__read_chk" "read") (cons "__pread_chk" "pread") (cons "__pread64_chk" "pread64")
                       (cons "__fread_chk" "fread_warm") (cons "__fread_unlocked_chk" "fread_unlocked_warm"))
                 (list (cons "read" "read") (cons "pread" "pread") (cons "pread64" "pread64") (cons "__pread_chk" "chk_pread")
                       (cons "__pread64_chk" "chk_pread64") (cons "__fread_chk" "fread_warm") (cons "fread_unlocked" "fread_unlocked_warm")
                       (cons "__fread_unlocked_chk" "chk_fread_unlocked")))))
-    (write-file (sh/path-join tdir "read_stub.c")
-                (cat "#include <stdlib.h>\n#include <string.h>\nlong STUB(char *a, char *b);\n"
-                     "long STUB(char *a, char *b) {\n  const char *s = getenv(\"ADSP_STUB\");\n  (void)a; (void)b;\n"
-                     "  if (s && s[0] == 'z') { memset(BUF, 0, 4); return 0; }\n  return s ? s[0] - '0' : 0;\n}\n"))
     (check-read-stubs cc tdir neg-bin so-path rows)
     (print (cat "[OK] linux_rt_test: ok_forward under " name " rejected " (str (len rows)) " stubbed read symbols, each with a wrong count or an unread buffer"))
     0))
 
-;; Build and run exact oracle verifying O(1) incremental period scheduler parity (4,408 cases) and
-;; worst-case O(n) BFPRT `adsp_s_sh_periodic_stats` parity vs `qsort` (duplicates, unsigned extremes, ranks).
+;; Build the stubs once, then use the same object for the Clang and GCC forwarding probes.
+(def- compile-read-stub-leaves ((root str) (tdir str)) -> i64 !exec
+  (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "-O2" "--verify-ir"
+                             "--target" (host-alien-target)
+                             "--file" (sh/path-join root "tests/audio_rt/linux_rt_test.aln")
+                             "--quoted-def" "read-stub-leaves" "--out-obj" (sh/path-join tdir "read_stub.o")) "")))
+    (assert-true (fx= (at r 0) 0) (cat "compile read stubs failed:\n" (at r 1) (at r 2)))))
+
+;; Keep the linked oracle in this file. Its externs resolve only in the child executable.
+(def- periodic-oracle-forms () -> (list any)
+  '((import str :as s)
+    (extern-c alloc "calloc" ((count u64) (bytes u64)) -> c-ptr)
+    (extern-c release "free" ((p c-ptr)) -> void)
+    (extern-c fill-bytes "memset" ((p c-ptr) (byte i32) (n u64)) -> c-ptr)
+    (extern-c base-ns "adsp_s_sh_periodic_base_ns"
+              ((rate i64) (frames i64) (n i64) (over i64) (now u64) (sched c-ptr)) -> i64)
+    (extern-c period-off "adsp_s_sh_period_off" ((rate i64) (frames i64) (over i64) (i i64) (out c-ptr)) -> i64)
+    (extern-c step "adsp_s_sh_periodic_step" ((sched c-ptr)) -> u64)
+    (extern-c stats "adsp_s_sh_periodic_stats"
+              ((samples c-ptr) (bytes i64) (n i64) (execs c-ptr) (sum c-ptr) (scratch c-ptr)) -> i64)
+
+    ;; Report the first mismatched fixture or production result.
+    (def- expect ((ok bool) (msg str)) -> i64
+      (if ok 0 (error (cat "[FAIL] periodic_oracle: " msg))))
+
+    ;; Compare all 551 releases and deadlines to the cumulative-offset entry point.
+    (def- schedule-steps ((cfg (vec i64)) (sched int) (off int) (base int) (prev int) (i i64)) -> i64 !ffi
+      (if (fx= i 551)
+        0
+        (let ((next (fx+ i 1)))
+          (expect (= (ffi-read-u64 sched 0) (+ base prev)) (cat "release " (str i)))
+          (expect (= (period-off (at cfg 0) (at cfg 1) (at cfg 2) next off) 0) "period offset")
+          (let ((delta (ffi-read-u64 off 0)))
+            (expect (= (step sched) (+ base delta)) (cat "deadline " (str i)))
+            (schedule-steps cfg sched off base delta next)))))
+
+    ;; Initialize each fixture and check its first offset before stepping.
+    (def- schedules ((rows (list (vec i64))) (sched int) (off int)) -> i64 !ffi
+      (if (null rows)
+        0
+        (let* ((cfg (car rows)) (rate (at cfg 0)) (frames (at cfg 1)) (over (at cfg 2)))
+          (expect (= (base-ns rate frames 551 over 123456789 sched) 0) "schedule initialization")
+          (expect (and (= (period-off rate frames over 0 off) 0) (= (ffi-read-u64 off 0) 0))
+                  "initial period offset")
+          (schedule-steps cfg sched off (ffi-read-u64 sched 0) 0 0)
+          (schedules (cdr rows) sched off))))
+
+    ;; Fill the 48-byte LP64 sample rows. Near UINT64_MAX, start at zero to avoid overflow.
+    (def- fill ((vals (list int)) (samples int) (i i64) (peak i64) (cpu i64)) -> (vec i64) !ffi
+      (if (null vals)
+        (vec peak cpu)
+        (let* ((v (car vals)) (jit (fxmod (fx* i 13) 97)) (cost (fx* (fx+ i 1) 7))
+               (rel (if (> v (- 18446744073709551615 (+ 1000 jit))) 0 1000))
+               (wake (if (fx= rel 0) 0 jit)) (start (fx+ rel wake)) (off (fx* i 48)))
+          (ffi-write-u64 samples off rel)
+          (ffi-write-u64 samples (fx+ off 8) start)
+          (ffi-write-u64 samples (fx+ off 16) (+ start v))
+          (ffi-write-u64 samples (fx+ off 32) cost)
+          (fill (cdr vals) samples (fx+ i 1) (if (fx> wake peak) wake peak) (fx+ cpu cost)))))
+
+    ;; Read each result word and identify the failed rank or total.
+    (def- check-words ((sum int) (want (vec int)) (n i64) (i i64)) -> i64 !ffi
+      (if (fx= i (len want))
+        0
+        (progn
+          (expect (= (ffi-read-u64 sum (fx* i 8)) (at want i))
+                  (cat "stats word " (str i) ", sample count " (str n)))
+          (check-words sum want n (fx+ i 1)))))
+
+    ;; Compare the BFPRT ranks with a full unsigned sort using nonnegative exact integers.
+    (def- check-stats ((vals (list int)) (ws (vec int))) -> i64 !ffi
+      (let* ((n (len vals)) (sum (at ws 2))
+             (times (fill vals (at ws 0) 0 0 0))
+             (sorted (if (= n 0) (vec 0) (apply vec (s/sort-ints vals))))
+             (want (vec (at sorted 0) (at sorted (fx/ n 2)) (at sorted (fx/ (fx* 99 n) 100))
+                        (at sorted (if (fx= n 0) 0 (fx- n 1))) (at times 0) (at times 1))))
+        (fill-bytes sum 255 64)
+        (expect (= (stats (at ws 0) (fx* n 48) n (at ws 1) sum (at ws 3)) 0) "stats status")
+        (check-words sum want n 0)))
+
+    ;; Replay the original full-width LCG across all case sizes and keep its unsigned words.
+    (def- random-durations ((n i64) (seed int) (acc (list int))) -> (pair int (list int))
+      (if (= n 0)
+        (cons seed (reverse acc))
+        (let ((next (mod (+ (* seed 6364136223846793005) 1442695040888963407) 18446744073709551616)))
+          (random-durations (fx- n 1) next (cons next acc)))))
+
+    ;; Construct the decreasing sequence, identical samples, and sign-boundary fixture.
+    (def- ordered-durations ((i i64) (mode sym) (acc (list int))) -> (list int)
+      (if (= i 0) acc
+        (let ((v (cond ((eq mode 'descending) (fx* 17 i))
+                       ((eq mode 'same) 42)
+                       ((= i 1) 0) ((= i 500) 18446744073709551615)
+                       ((= i 251) 9223372036854775808) ((= i 252) 9223372036854775807)
+                       (t 42))))
+          (ordered-durations (fx- i 1) mode (cons v acc)))))
+
+    ;; Check random and descending samples at each rank boundary, preserving the LCG state.
+    (def- stats-cases ((counts (list i64)) (seed int) (ws (vec int))) -> i64 !ffi
+      (if (null counts) 0
+        (let* ((n (car counts)) (row (random-durations n seed nil)))
+          (check-stats (cdr row) ws)
+          (check-stats (reverse (ordered-durations n 'descending nil)) ws)
+          (stats-cases (cdr counts) (car row) ws))))
+
+    ;; Exercise all fixed schedule configurations and the selection thresholds up through 4096.
+    (def main () -> i64 (!io !ffi)
+      (let ((sched (alloc 5 8)) (off (alloc 1 8))
+            (samples (alloc 4096 48)) (execs (alloc 4096 8)) (sum (alloc 8 8)) (scratch (alloc 48 8)))
+        (expect (and (not (= sched 0)) (not (= off 0)) (not (= samples 0))
+                     (not (= execs 0)) (not (= sum 0)) (not (= scratch 0))) "allocation")
+        (schedules (list (vec 48000 128 0) (vec 44100 128 0) (vec 44100 64 0) (vec 44099 37 0)
+                         (vec 96000 480 0) (vec 16000 960 0) (vec 48000 1 0) (vec 48000 128 2500000))
+                   sched off)
+        (let ((ws (vec samples execs sum scratch)))
+          (stats-cases (list 0 1 2 3 4 5 15 16 17 99 100 101 257 1000 4096) 11400714819323198485 ws)
+          (check-stats (ordered-durations 500 'same nil) ws)
+          (check-stats (ordered-durations 500 'extremes nil) ws)
+          (check-stats (list 18446744073709551615 0 9223372036854775808 9223372036854775807 1 18446744073709551614) ws))
+        (release scratch) (release sum) (release execs) (release samples) (release off) (release sched))
+      (print "[OK] periodic_oracle: 4408 O(1) schedule steps + 33 BFPRT O(n) stats oracle checks passed")
+      0)))
+
+;; Serialize the quoted forms as a standalone Alien program.
+(def- oracle-source ((forms (list any))) -> str
+  (if (null forms) "" (cat (str (car forms)) "\n" (oracle-source (cdr forms)))))
+
+;; Link the Pure Alien oracle with the exact periodic leaf object used by the runner.
 (def- run-periodic-oracle ((root str) (clang str) (tdir str) (periodic-obj str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((src (sh/path-join tdir "periodic_oracle.c"))
-         (bin (sh/path-join tdir "periodic_oracle"))
-         (code (cat
-                 "#include <stdint.h>\n"
-                 "#include <stdio.h>\n"
-                 "#include <stdlib.h>\n"
-                 "#include <string.h>\n"
-                 "#include <adsp_linux_periodic_leaf_s.h>\n"
-                 "#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__\n"
-                 "#error \"periodic_oracle requires a little-endian target\"\n#endif\n"
-                 "typedef struct { uint64_t rel, st, fin, dl, cpu; int32_t rc; } smp_t;\n"
-                 "static int cmp_u64(const void *a, const void *b) {\n"
-                 "  uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;\n"
-                 "  return (x < y) ? -1 : (x > y);\n"
-                 "}\n"
-                 "static int check_stats(const uint64_t *vals, uint32_t n) {\n"
-                 "  smp_t *smps = (smp_t *)calloc(n ? n : 1u, sizeof(smp_t));\n"
-                 "  uint64_t *ex = (uint64_t *)calloc(n ? n : 1u, sizeof(uint64_t));\n"
-                 "  uint64_t *ref = (uint64_t *)calloc(n ? n : 1u, sizeof(uint64_t));\n"
-                 "  uint64_t sum[8], stk[48], exp_cpu = 0, exp_jit = 0;\n"
-                 "  for (uint32_t i = 0; i < n; i++) {\n"
-                 "    uint64_t jit = (i * 13u) % 97u; uint64_t cpu = (i + 1u) * 7u;\n"
-                 "    smps[i] = (smp_t){ 1000ull, 1000ull + jit, 1000ull + jit + vals[i], 0ull, cpu, 0 };\n"
-                 "    if (vals[i] > UINT64_MAX - (1000ull + jit)) { smps[i].rel = 0; smps[i].st = 0; smps[i].fin = vals[i]; jit = 0; }\n"
-                 "    ref[i] = vals[i]; exp_cpu += cpu; if (jit > exp_jit) exp_jit = jit;\n"
-                 "  }\n"
-                 "  int64_t rc = adsp_s_sh_periodic_stats((const uint8_t *)smps, (int64_t)(n * sizeof(smp_t)), (int64_t)n, ex, sum, stk);\n"
-                 "  int ok = (rc == 0);\n"
-                 "  if (n == 0) { for (int k = 0; k < 6; k++) if (sum[k] != 0) ok = 0; }\n"
-                 "  else {\n"
-                 "    qsort(ref, n, sizeof(uint64_t), cmp_u64);\n"
-                 "    uint64_t p99_i = ((uint64_t)n * 99ull) / 100ull;\n"
-                 "    if (sum[0] != ref[0] || sum[1] != ref[n >> 1] || sum[2] != ref[p99_i] ||\n"
-                 "        sum[3] != ref[n - 1] || sum[4] != exp_jit || sum[5] != exp_cpu) ok = 0;\n"
-                 "  }\n"
-                 "  free(smps); free(ex); free(ref); return ok;\n"
-                 "}\n"
-                 "int main(void) {\n"
-                 "  uint64_t cfgs[8][3] = {{48000,128,0},{44100,128,0},{44100,64,0},{44099,37,0},{96000,480,0},{16000,960,0},{48000,1,0},{48000,128,2500000}};\n"
-                 "  for (int c = 0; c < 8; c++) {\n"
-                 "    uint64_t sr = cfgs[c][0], fr = cfgs[c][1], ov = cfgs[c][2], sched[5] = {0};\n"
-                 "    if (adsp_s_sh_periodic_base_ns((int64_t)sr, (int64_t)fr, 551, (int64_t)ov, 123456789ull, sched) != 0) return 10 + c;\n"
-                 "    uint64_t base = sched[0];\n"
-                 "    for (uint64_t p = 0; p < 551; p++) {\n"
-                 "      uint64_t ref_rel = 0, ref_dl = 0;\n"
-                 "      if (adsp_s_sh_period_off((int64_t)sr, (int64_t)fr, (int64_t)ov, (int64_t)p, &ref_rel) != 0) return 20;\n"
-                 "      if (adsp_s_sh_period_off((int64_t)sr, (int64_t)fr, (int64_t)ov, (int64_t)(p + 1), &ref_dl) != 0) return 21;\n"
-                 "      uint64_t rel = sched[0], dl = (uint64_t)adsp_s_sh_periodic_step(sched);\n"
-                 "      if (rel != base + ref_rel || dl != base + ref_dl) return 22;\n"
-                 "    }\n"
-                 "  }\n"
-                 "  uint32_t ns[] = {0,1,2,3,4,5,15,16,17,99,100,101,257,1000,4096};\n"
-                 "  uint64_t *buf = (uint64_t *)calloc(4096, sizeof(uint64_t));\n"
-                 "  uint64_t seed = 0x9e3779b97f4a7c15ull;\n"
-                 "  for (size_t i = 0; i < sizeof(ns)/sizeof(ns[0]); i++) {\n"
-                 "    uint32_t n = ns[i];\n"
-                 "    for (uint32_t j = 0; j < n; j++) { seed = seed * 6364136223846793005ull + 1442695040888963407ull; buf[j] = seed; }\n"
-                 "    if (!check_stats(buf, n)) return 30 + (int)i;\n"
-                 "    for (uint32_t j = 0; j < n; j++) buf[j] = (n - j) * 17ull;\n"
-                 "    if (!check_stats(buf, n)) return 50 + (int)i;\n"
-                 "  }\n"
-                 "  for (uint32_t j = 0; j < 500; j++) buf[j] = 42ull;\n"
-                 "  if (!check_stats(buf, 500)) return 70;\n"
-                 "  buf[0] = 0ull; buf[499] = UINT64_MAX; buf[250] = (1ull << 63); buf[251] = (1ull << 63) - 1ull;\n"
-                 "  if (!check_stats(buf, 500)) return 71;\n"
-                 "  uint64_t ext[6] = { UINT64_MAX, 0ull, (1ull << 63), (1ull << 63) - 1ull, 1ull, UINT64_MAX - 1ull };\n"
-                 "  if (!check_stats(ext, 6)) return 72;\n"
-                 "  free(buf); printf(\"[OK] periodic_oracle: 4408 O(1) schedule steps + 33 BFPRT O(n) stats oracle checks passed\\n\"); return 0;\n"
-                 "}\n"))
-         (_ (write-file src code))
-         (rc (sh/exec-cmd (list clang "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
-                                (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir)
-                                src periodic-obj "-o" bin) "")))
-    (progn
-      (assert-true (fx= (at rc 0) 0) (cat "compile periodic_oracle failed:\n" (at rc 2)))
-      (let ((rr (sh/exec-cmd (list bin) "")))
-        (assert-true (fx= (at rr 0) 0) (cat "periodic_oracle failed rc=" (str (at rr 0)) ":\n" (at rr 1) (at rr 2)))
-        (print (s/rstrip-nl (at rr 1)))
-        0))))
+  (let ((src (sh/path-join tdir "periodic_oracle.aln"))
+        (obj (sh/path-join tdir "periodic_oracle.o"))
+        (bin (sh/path-join tdir "periodic_oracle")))
+    (write-file src (oracle-source (periodic-oracle-forms)))
+    (let ((cc (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
+                                  "-O2" "--verify-ir" "--caps" "ffi,io" "--target" (host-alien-target)
+                                  "--file" src "--out-obj" obj) "")))
+      (assert-true (fx= (at cc 0) 0) (cat "compile periodic_oracle failed:\n" (at cc 1) (at cc 2))))
+    (let ((link (sh/exec-cmd (list clang obj periodic-obj "-o" bin) "")))
+      (assert-true (fx= (at link 0) 0) (cat "link periodic_oracle failed:\n" (at link 2))))
+    (let ((r (sh/exec-cmd (list bin) "")))
+      (assert-true (and (fx= (at r 0) 0) (s/contains (at r 1) "4408 O(1) schedule steps + 33 BFPRT"))
+                   (cat "periodic_oracle failed:\n" (at r 1) (at r 2)))
+      (print (s/rstrip-nl (at r 1)))
+      0)))
 
 ;; Compile and independently MIR-verify a Typed Alien-S `.als` source for `tgt` under `--strict-unpriv --allow-fp-simd`.
 (def- compile-verify-s-fp ((root str) (tgt str) (src str) (obj str) (mir str)) -> i64 (!fs-ro !exec)
@@ -1253,6 +1311,7 @@
                                       "-ldl" "-pthread" "-o" neg-bin)
                                 "")))
         (assert-true (fx= (at r-neg 0) 0) (cat "compile interpose_neg (clang) failed:\n" (at r-neg 1) (at r-neg 2))))
+      (compile-read-stub-leaves root tdir)
       (run-interpose-modes neg-bin so-path nil)
       (run-read-stubs clang "clang" tdir neg-bin so-path nil)
       (if (null gcc)
@@ -1333,7 +1392,7 @@
             (print "[OK] linux_rt_test: bench/audio_rt/probe/run_probe.aln per-row and negative checks passed")))
 
         ;; 7. Run RealtimeSanitizer positive + negative verification when runtime is present (section 6.7).
-        (check-rtsan root clang tdir emit-dir (sh/path-join tdir "linux_rt_driver.o") abi-c shim-obj periodic-obj))
+        (check-rtsan root clang tdir (list (sh/path-join tdir "linux_rt_driver.o") shim-obj periodic-obj abi-c)))
       0)))
 
 ;; Suite entry point: skips cleanly on non-Linux hosts or without clang; returns 0 when all checks pass.

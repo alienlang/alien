@@ -11,9 +11,316 @@
 ;;; the vector 3-band compressor against three scalar ones, checks that unused vector lanes stay silent, and runs the C11
 ;;; kernels with floating-point traps enabled.
 
+;; Run one planar f32 workload against the scheduler, emitted native objects, and a real Wasm engine.
+(module studio.studio_trace
+  (export Block make-Block block-frames block-inputs
+          trace-ref trace-native trace-wasm build-driver native-kernel trace-outputs)
+  (import audio_rt.emit_a64 :as ea)
+  (import audio_rt.emit_c11 :as c11)
+  (import audio_rt.emit_wasm :as ew)
+  (import audio_rt.emit_x64 :as ex)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.sched :as sc)
+  (import audio_rt_host_helpers :only (repo-root))
+  (import audio_rt_ref_helpers :only (setp))
+  (import result :as res)
+  (import sh :as sh)
+  (import str :as s)
+
+  ;; Parameter writes immediately precede each block. Each trial starts with a fresh init and table upload.
+  (struct Block (frames i64) (params (list (pair i64 f64))) (inputs (list (list f64))))
+
+  ;; Append exact f32 samples, one complete channel at a time.
+  (def- push-samples ((b !strbuf) (xs (list f64))) -> !strbuf
+    (if (null xs) b (push-samples (strbuf-push-u32! b (fe/f32-bits (car xs))) (cdr xs))))
+
+  ;; Append the raw bits of every channel in order.
+  (def- push-channels ((b !strbuf) (xs (list (list f64)))) -> !strbuf
+    (if (null xs) b (push-channels (push-samples b (car xs)) (cdr xs))))
+
+  ;; Append parameter ID and value pairs for the native and Wasm drivers.
+  (def- push-params ((b !strbuf) (xs (list (pair i64 f64)))) -> !strbuf
+    (if (null xs) b
+      (push-params (strbuf-push-f64! (strbuf-push-u32! b (car (car xs))) (cdr (car xs))) (cdr xs))))
+
+  ;; Append block size, parameter writes, and planar input.
+  (def- push-blocks ((b !strbuf) (blocks (list Block))) -> !strbuf
+    (if (null blocks) b
+      (let* ((x (car blocks))
+             ((h !strbuf) (strbuf-push-u32! (strbuf-push-u32! b (block-frames x)) (len (block-params x))))
+             ((p !strbuf) (push-params h (block-params x))))
+        (push-blocks (push-channels p (block-inputs x)) (cdr blocks)))))
+
+  ;; Append a count and the blocks for each reset of the kernel.
+  (def- push-trials ((b !strbuf) (trials (list (list Block)))) -> str
+    (if (null trials) (strbuf-to-str b)
+      (push-trials (push-blocks (strbuf-push-u32! b (len (car trials))) (car trials)) (cdr trials))))
+
+  ;; Encode the shared trace format. Studio kernels use at most two channels and 256 frames.
+  (def- trace-input ((p sc/Program) (rate i64) (table (list f64)) (trials (list (list Block)))) -> str
+    (let* ((k (sc/program-kernel p))
+           ((b !strbuf) (strbuf-new 65536))
+           ((h !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! b rate) (ir/kernel-chans-in k))
+                                         (ir/kernel-chans-out k)))
+           ((tab !strbuf) (push-samples (strbuf-push-u32! h (len table)) table)))
+      (push-trials tab trials)))
+
+  ;; Require a successful scheduler call.
+  (def- state-ok ((r (pair i64 sc/SchedState))) -> sc/SchedState
+    (if (fx= (car r) (sc/ADSP-OK)) (cdr r) (error (cat "trace setup rc=" (str (car r))))))
+
+  ;; Replay a trial with the evaluator and append each block's exact f32 output.
+  (def- ref-blocks ((b !strbuf) (p sc/Program) (st sc/SchedState) (blocks (list Block))) -> !strbuf
+    (if (null blocks) b
+      (let* ((x (car blocks))
+             (r (sc/sched-process p (setp p st (block-params x)) (block-inputs x) (block-frames x))))
+        (if (fx= (sc/schedout-status r) (sc/ADSP-OK))
+          (ref-blocks (push-channels b (sc/schedout-outs r)) p (sc/schedout-state r) (cdr blocks))
+          (error (cat "trace process rc=" (str (sc/schedout-status r))))))))
+
+  ;; Compute the bit-exact reference for a list of blocks.
+  (def trace-ref ((p sc/Program) (rate i64) (table (list f64)) (blocks (list Block))) -> str
+    (let* ((init (state-ok (sc/sched-init p (sc/sched-empty p) rate)))
+           (st (if (null table) init (state-ok (sc/sched-table-set p init 0 table)))))
+      (strbuf-to-str (ref-blocks (strbuf-new 8192) p st blocks))))
+
+  ;; The Alien child calls the native kernel ABI and samples the host fenv directly around process.
+  (def- native-driver () -> str
+    (format-sexp '((import macros :only (when unless))
+      (extern-c k-init "studio_init" ((slab c-ptr) (rate u32)) -> i32)
+      (extern-c k-table "studio_table_set" ((slab c-ptr) (id u32) (data c-ptr) (n u32)) -> i32)
+      (extern-c k-param "studio_param_set" ((slab c-ptr) (id u32) (value f64)) -> i32)
+      (extern-c k-process "studio_process" ((slab c-ptr) (ins c-ptr) (outs c-ptr) (n u32)) -> i32)
+      (extern-c c-align "aligned_alloc" ((align u64) (size u64)) -> c-ptr)
+      (extern-c c-clear "feclearexcept" ((mask i32)) -> i32)
+      (extern-c c-test "fetestexcept" ((mask i32)) -> i32)
+      (extern-c c-lookup "dlsym" ((handle c-ptr) (sym c-str)) -> c-ptr)
+
+      ;; Probe whether the libc can enable and disable the requested exceptions.
+      (def- traps-supported ((enable int) (disable int)) -> bool !ffi
+        (and (not (ffi-ptr-null? enable)) (not (ffi-ptr-null? disable))
+             (fx>= (call-c-fn (c-fn (i32) -> i32) enable 29) 0)
+             (fx>= (call-c-fn (c-fn (i32) -> i32) disable 29) 0)))
+
+      ;; Clear and test x86-64 FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW | FE_UNDERFLOW.
+      (def- process ((slab int) (ins int) (outs int) (n i64) (fp bool) (enable int) (disable int)) -> i64 !ffi
+        (when fp (c-clear 29))
+        (unless (ffi-ptr-null? enable) (call-c-fn (c-fn (i32) -> i32) enable 29))
+        (let ((rc (k-process slab ins outs n)))
+          (unless (ffi-ptr-null? disable) (call-c-fn (c-fn (i32) -> i32) disable 29))
+          (let ((flags (if fp (c-test 29) 0)))
+            (if (and (fx= rc 0) (fx= flags 0)) 0
+              (error (cat "process rc=" (str rc) " fenv flags=" (str flags)))))))
+
+      ;; Read and apply the parameter writes that precede a block.
+      (def- params ((slab int) (data str) (off i64) (n i64)) -> i64 !ffi
+        (if (fx= n 0) off
+          (let ((rc (k-param slab (bytes-u32-at data off) (bytes-f64-at data (fx+ off 4)))))
+            (if (fx= rc 0) (params slab data (fx+ off 12) (fx- n 1))
+              (error (cat "param_set rc=" (str rc)))))))
+
+      ;; Fill the input channel pointers and samples from the packed block.
+      (def- inputs ((data str) (off i64) (nbytes i64) (channels i64) (arr int) (buf int) (i i64)) -> i64 !ffi
+        (if (fx= i channels) off
+          (let* ((p (ffi-ptr-add buf (fx* i 1024))) (end (fx+ off nbytes)))
+            (ffi-write-ptr arr (fx* i 8) p)
+            (ffi-write-bytes p 1024 (sub data off end))
+            (inputs data end nbytes channels arr buf (fx+ i 1)))))
+
+      ;; Read output channel bytes directly so signed zeros and other bit patterns survive.
+      (def- outputs ((b !strbuf) (buf int) (nbytes i64) (channels i64) (i i64)) -> !strbuf !ffi
+        (if (fx= i channels) b
+          (outputs (strbuf-push-str! b (ffi-read-str (ffi-ptr-add buf (fx* i 1024)) nbytes))
+                   buf nbytes channels (fx+ i 1))))
+
+      ;; Kernel ABI storage, dimensions and optional FP trap functions.
+      (struct Driver (slab int) (buf int) (ins int) (outs int) (n-in i64) (n-out i64)
+                     (fp bool) (enable int) (disable int))
+
+      ;; Execute successive blocks on the same slab before advancing to the next trial.
+      (def- blocks ((d Driver) (data str) (off i64) (left i64) (rate i64) (table int)
+                    (nt i64) (b !strbuf)) -> str !ffi
+        (if (fx= left 0) (trials d data off rate table nt b)
+          (let* ((n (bytes-u32-at data off))
+                 (p (params (driver-slab d) data (fx+ off 8) (bytes-u32-at data (fx+ off 4))))
+                 (next (inputs data p (fx* n 4) (driver-n-in d) (driver-ins d) (driver-buf d) 0))
+                 (op (ffi-ptr-add (driver-buf d) 2048))
+                 (ip (if (fx= (driver-n-in d) 0) (ffi-null-ptr) (driver-ins d))))
+            (process (driver-slab d) ip (driver-outs d) n (driver-fp d) (driver-enable d) (driver-disable d))
+            (blocks d data next (fx- left 1) rate table nt (outputs b op (fx* n 4) (driver-n-out d) 0)))))
+
+      ;; Reinitialize the same slab and reinstall the table before each independent trial.
+      (def- trials ((d Driver) (data str) (off i64) (rate i64) (table int) (nt i64) (b !strbuf)) -> str !ffi
+        (if (fx= off (len data)) (strbuf-to-str b)
+          (let ((rc (k-init (driver-slab d) rate)))
+            (unless (fx= rc 0) (error (cat "init rc=" (str rc))))
+            (when (fx> nt 0)
+              (let ((r (k-table (driver-slab d) 0 table nt)))
+                (unless (fx= r 0) (error (cat "table_set rc=" (str r))))))
+            (blocks d data (fx+ off 4) (bytes-u32-at data off) rate table nt b))))
+
+      ;; Run one kernel's traces. Each process owns its aligned slab and all ABI pointers until exit.
+      (def xa-cli-main () -> i64 (!ffi !io !fs !fs-ro)
+        (let* ((args (cdr (sys-argv))) (data (read-file (car args))) (mode (nth 2 args))
+               (ni (bytes-u32-at data 4)) (no (bytes-u32-at data 8))
+               (nt (bytes-u32-at data 12)) (end (fx+ 16 (fx* nt 4)))
+               (slab (c-align 128 4194304)) (buf (c-align 128 4096))
+               (arr (c-align 128 128)) (atlas (c-align 128 (fx* (fx/ (fx+ end 127) 128) 128)))
+               (enable (if (equal mode "traps") (c-lookup (ffi-null-ptr) "feenableexcept") (ffi-null-ptr)))
+               (disable (if (ffi-ptr-null? enable) enable (c-lookup (ffi-null-ptr) "fedisableexcept")))
+               (traps (traps-supported enable disable))
+               (d (make-driver slab buf arr (ffi-ptr-add arr 16) ni no (not (equal mode "plain"))
+                               (if traps enable (ffi-null-ptr)) (if traps disable (ffi-null-ptr)))))
+          (when (or (ffi-ptr-null? slab) (ffi-ptr-null? buf) (ffi-ptr-null? arr) (ffi-ptr-null? atlas))
+            (error "studio driver allocation failed"))
+          (ffi-write-ptr (driver-outs d) 0 (ffi-ptr-add buf 2048))
+          (ffi-write-ptr (driver-outs d) 8 (ffi-ptr-add buf 3072))
+          (when (fx> nt 0) (ffi-write-bytes atlas (fx* nt 4) (sub data 16 end)))
+          (write-file (nth 1 args) (trials d data end (bytes-u32-at data 0) atlas nt (strbuf-new 8192)))
+          (when (equal mode "traps")
+            (print (if traps "flags and traps" "flags only")))
+          0)))))
+
+  ;; Commands must succeed before any emitted object or trace result is read.
+  (def- checked ((cmd (list str)) (input str)) -> str !exec
+    (let ((r (sh/exec-cmd cmd input)))
+      (if (fx= (at r 0) 0) (at r 1)
+        (error (cat (car cmd) " exit " (str (at r 0)) ": " (at r 1) (at r 2))))))
+
+  ;; Compile the Alien ABI driver once per architecture.
+  (def build-driver ((dir str) (target str)) -> str (!fs !fs-ro !exec)
+    (let* ((root (repo-root)) (src (sh/path-join dir "studio-driver.aln"))
+           (obj (sh/path-join dir (cat target "-driver.o"))))
+      (let ((forms (native-driver)))
+        (write-file src (sub forms 1 (fx- (len forms) 1))))
+      (checked (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib") "--file" src "--target" target "--out-obj" obj "-O2") "")
+      obj))
+
+  ;; Build and link a real DSP kernel. The C11 backend streams only the production emitter's output to clang.
+  (def native-kernel ((dir str) (driver str) (backend str) (p sc/Program)) -> str (!fs !fs-ro !exec)
+    (let* ((k (sc/program-kernel p)) (name (ir/kernel-name k))
+           (obj (sh/path-join dir "kernel.o")) (bin (sh/path-join dir (cat name "-" backend)))
+           (arm (equal backend "a64"))
+           (host (or (sh/which "clang") (sh/which "gcc") (error "studio: clang or gcc required")))
+           (link (if arm (or (sh/which "aarch64-linux-gnu-gcc")
+                             (error "studio: AArch64 QEMU needs aarch64-linux-gnu-gcc and its static libc")) host))
+           (alias (lambda ((s str)) -> str (cat "-Wl,--defsym,studio_" s "=" name "_" s)))
+           (symbols (list (funcall alias "init") (funcall alias "table_set") (funcall alias "param_set") (funcall alias "process"))))
+      (cond
+        (arm (write-file obj (res/ok-val (ea/emit-a64-elf p))))
+        ((equal backend "x64") (write-file obj (res/ok-val (ex/emit-x64-elf p))))
+        (t (checked (append (list host "-x" "c" "-" "-c" "-std=c11" "-O2"
+                                "-ffp-contract=off" "-fno-fast-math" "-ftrapping-math" "-o" obj)
+                          (if (ir/kernel-fused k) (list "-mfma") nil))
+                    (res/ok-val (c11/emit-c11 p)))))
+      (checked (append (list link driver obj "-lm" "-ldl" "-pthread" "-o" bin)
+                       (append (if arm (list "-static") nil) symbols)) "")
+      bin))
+
+  ;; Run the Alien ABI driver and return every sample produced by the native kernel.
+  (def trace-native ((dir str) (cmd (list str)) (mode str) (p sc/Program) (rate i64)
+                     (table (list f64)) (trials (list (list Block)))) -> str (!io !fs !fs-ro !exec)
+    (let ((input (sh/path-join dir "studio-input.bin")) (out (sh/path-join dir "studio-output.bin")))
+      (write-file input (trace-input p rate table trials))
+      (let ((msg (checked (append cmd (list input out mode)) "")))
+        (if (and (equal mode "traps") (not (equal (s/trim msg) "flags and traps")))
+          (print "  [SKIP] studio: host cannot enable floating-point traps") nil))
+      (read-file out)))
+
+  ;; Thin Wasm ABI adapter for the same binary workload; all input and output checks live in Alien.
+  (def- wasm-driver () -> str
+    (string-join
+      (list "import fs from 'node:fs';"
+            "const [wasm, input, output] = process.argv.slice(2);"
+            "const bytes = fs.readFileSync(input);"
+            "const d = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);"
+            "let off = 0;"
+            "const u32 = () => { const v = d.getUint32(off, true); off += 4; return v; };"
+            "const f64 = () => { const v = d.getFloat64(off, true); off += 8; return v; };"
+            "const take = (n) => { const v = bytes.subarray(off, off+n); off += n; return v; };"
+            "const check = (op, rc) => { if (rc !== 0) throw new Error(op + ': ' + rc); };"
+            "const e = (await WebAssembly.instantiate(fs.readFileSync(wasm))).instance.exports;"
+            "const mem = new Uint8Array(e.memory.buffer), chunks = [];"
+            "const rate = u32(), ni = u32(), no = u32(), nt = u32(), atlas = take(4*nt);"
+            "while (off < bytes.length) {"
+            "  check('init', e.init(rate));"
+            "  if (nt) { mem.set(atlas, e.table_stage_offset(0)); check('table_commit', e.table_commit(0, nt)); }"
+            "  for (let k = u32(); k > 0; --k) {"
+            "    const n = u32();"
+            "    for (let j = u32(); j > 0; --j) check('param_set', e.param_set(u32(), f64()));"
+            "    for (let c = 0; c < ni; ++c) mem.set(take(4*n), e.io_in_offset(c));"
+            "    check('process', e.process(n));"
+            "    for (let c = 0; c < no; ++c) { const p = e.io_out_offset(c); chunks.push(mem.slice(p, p+4*n)); }"
+            "  }"
+            "}"
+            "fs.writeFileSync(output, Buffer.concat(chunks));")
+      "\n"))
+
+  ;; Run real unshared Wasm and return the same planar output bytes as the native driver.
+  (def trace-wasm ((dir str) (engine str) (p sc/Program) (rate i64)
+                   (table (list f64)) (trials (list (list Block)))) -> str (!fs !fs-ro !exec)
+    (let ((input (sh/path-join dir "studio-input.bin")) (out (sh/path-join dir "studio-output.bin"))
+          (wasm (sh/path-join dir "studio.wasm")) (js (sh/path-join dir "studio.mjs")))
+      (write-file input (trace-input p rate table trials))
+      (write-file wasm (res/ok-val (ew/emit-wasm p nil)))
+      (write-file js (wasm-driver))
+      (checked (list engine js wasm input out) "")
+      (read-file out)))
+
+  ;; Read one channel from the byte trace into the DSP analysis representation.
+  (def- output-channel ((out str) (off i64) (i i64) (v f64-vec)) -> f64-vec
+    (if (fx< i 0) v
+      (output-channel out off (fx- i 1) (f64-vec-set v i (fe/f32-of-bits (bytes-u32-at out (fx+ off (fx* i 4))))))))
+
+  ;; Decode stereo blocks in trial order, requiring the result to contain exactly those frames.
+  (def trace-outputs ((out str) (blocks (list Block)) (off i64)) -> (list (pair f64-vec f64-vec))
+    (if (null blocks)
+      (if (fx= off (len out)) nil (error "surplus studio samples"))
+      (let* ((n (block-frames (car blocks))) (m (fx* n 4)) (end (fx+ off (fx* m 2))))
+        (if (fx> end (len out)) (error "short studio output")
+          (cons (cons (output-channel out off (fx- n 1) (f64-vec-make n 0.0))
+                      (output-channel out (fx+ off m) (fx- n 1) (f64-vec-make n 0.0)))
+                (trace-outputs out (cdr blocks) end)))))))
+
+;; Publish the trace operations used by the synth suite under this file's import name.
+(module studio.spatial_studio_test
+  (import studio.studio_trace :as tr)
+  (import audio_rt.sched :as sc)
+  (export Block make-Block trace-ref trace-native trace-wasm build-driver native-kernel)
+
+  (type Block tr/Block)
+
+  ;; Set the parameter writes and planar inputs for a block.
+  (def make-Block ((n i64) (params (list (pair i64 f64))) (inputs (list (list f64)))) -> Block
+    (tr/make-Block n params inputs))
+
+  ;; Compute the exact scheduler output bytes.
+  (def trace-ref ((p sc/Program) (rate i64) (table (list f64)) (blocks (list Block))) -> str
+    (tr/trace-ref p rate table blocks))
+
+  ;; Compile the ABI client for the requested architecture.
+  (def build-driver ((dir str) (target str)) -> str (!fs !fs-ro !exec)
+    (tr/build-driver dir target))
+
+  ;; Link the client against an emitted kernel.
+  (def native-kernel ((dir str) (driver str) (backend str) (p sc/Program)) -> str (!fs !fs-ro !exec)
+    (tr/native-kernel dir driver backend p))
+
+  ;; Capture native output bytes in trial order.
+  (def trace-native ((dir str) (cmd (list str)) (mode str) (p sc/Program) (rate i64)
+                     (table (list f64)) (trials (list (list Block)))) -> str (!io !fs !fs-ro !exec)
+    (tr/trace-native dir cmd mode p rate table trials))
+
+  ;; Capture Wasm output using the same input as the scheduler and native drivers.
+  (def trace-wasm ((dir str) (engine str) (p sc/Program) (rate i64)
+                   (table (list f64)) (trials (list (list Block)))) -> str (!fs !fs-ro !exec)
+    (tr/trace-wasm dir engine p rate table trials)))
+
+(import studio.studio_trace :as trace)
+(import audio_rt_host_helpers :only (find-qemu-with-cross-gcc))
 (import result :as res)
 (import sh :as sh)
-(import str :as s)
 (import ml.math_pure :as mp)
 (import audio_rt.ir :as ir)
 (import audio_rt.sched :as sc)
@@ -22,7 +329,6 @@
 (import audio_rt.wasm_audit :as wa)
 (import audio_rt.emit_a64 :as ea)
 (import audio_rt.a64_audit :as aa)
-(import audio_rt.obj_elf :as oe)
 (import audio_rt.cert :as cert)
 (import audio_rt.cert_emit :as ce)
 (import audio_rt.f32_exact :as fe)
@@ -34,7 +340,7 @@
 (import audio_rt.fft_common :as fc)
 (import audio_rt.kernels_w2 :as kw2)
 (import audio_rt_test_helpers :only (hex64))
-(import audio_rt_ref_helpers :only (region))
+(import audio_rt_ref_helpers :only (region f64v))
 (import audio_rt.nodes_reverb :as nrv)
 (import game.sfx_spatial :as gsp)
 
@@ -138,6 +444,10 @@
 ;; Absolute value in f64.
 (def- fabs64 ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
 
+;; Ordered comparisons also reject NaN.
+(def- f64-le ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+(def- f64-ge ((a f64) (b f64)) -> bool (f64-le b a))
+
 ;; True when `x` is finite.
 (def- fin64? ((x f64)) -> bool (f64= (f64- x x) 0.0))
 
@@ -212,537 +522,6 @@
     (print (cat "  [OK] hrtf_synth + game.sfx_spatial: ITD(+90=" (str pl-l) "<" (str pl-r)
                 ", -90=" (str pr-r) "<" (str pr-l) "), ILD>6dB, 4x DC-gain resamp, NaN/Inf/1e200/1e25 OK"))
     0))
-
-;; Write a list of f64 values as a C float array literal file `path` with name `arr-name`.
-(def- write-c-f32-array-loop ((xs (list f64)) (sb !strbuf) (i i64)) -> str
-  (if (null xs)
-    (strbuf-to-str (strbuf-push-str! sb "};\n"))
-    (let* ((sep
-             (cond
-               ((fx= i 0) "")
-               ((fx= (fxmod i 8) 0) ",\n  ")
-               (t ", ")))
-           ((s1 !strbuf) (strbuf-push-str! sb (cat sep (str (car xs)) "f"))))
-      (write-c-f32-array-loop (cdr xs) s1 (fx+ i 1)))))
-
-;; Convert f64-vec of length n into a (list f64).
-(def- f64-vec-to-list ((v f64-vec) (i i64) (n i64) (acc (list f64))) -> (list f64)
-  (if (fx>= i n) (reverse acc) (f64-vec-to-list v (fx+ i 1) n (cons (at v i) acc))))
-
-;; Write a list of f64 as raw little-endian f32 bytes for Node Wasm32 parity driver.
-(def- write-f32-bin-loop ((xs (list f64)) (sb !strbuf)) -> str
-  (if (null xs)
-    (strbuf-to-str sb)
-    (let* ((bits (fe/f32-bits (car xs)))
-           ((s1 !strbuf) (strbuf-push-u32! sb bits)))
-      (write-f32-bin-loop (cdr xs) s1))))
-
-;; Write `xs` as binary f32 file at `path`.
-(def- write-f32-bin ((path str) (xs (list f64))) -> i64 !fs
-  (let (((sb0 !strbuf) (strbuf-new (fx* (len xs) 4))))
-    (write-file path (write-f32-bin-loop xs sb0))
-    0))
-
-;; Emit a C header defining `static const float <name>[N] = { ... };`.
-(def- write-c-f32-array ((path str) (name str) (xs (list f64))) -> i64 !fs
-  (let* (((sb0 !strbuf) (strbuf-new (fx* (len xs) 14)))
-         ((sb1 !strbuf) (strbuf-push-str! sb0 (cat "static const float " name "[" (str (len xs)) "] = {\n  "))))
-    (write-file path (write-c-f32-array-loop xs sb1 0))
-    0))
-
-;; C harness exercising live C11 compiled Wave P2-4 kernels:
-;;   1) Binaural HRTF: atlas upload, +90 vs -90 ITD & ILD, A->B->C crossfade, identical-dir 0-ULP, round-half-away ties
-;;   2) Phase-Vocoder stereo: unity < 1e-4, 0.5/0.75/1.5/2.0 pitch accuracy, 0-ULP L+R==0 anti-phase, 4-hop reversal
-;;   3) Chorus, Flanger, 44.1 kHz Freeverb: finite non-zero output & stability
-;;   4) 3-band LR4 Multiband Comp: < 0.05 dB flat bypassed response across 100..8000 Hz + active compression
-;; Also dumps hex f32 output signatures for exact 0-ULP comparison against AArch64 NEON & Wasm32!
-(def- c-driver-src () -> str
-  (cat
-    "#include <math.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n"
-    "#include \"hrtf_atlas.h\"\n#include \"hrir_d0_l.h\"\n#include \"hrir_d0_r.h\"\n"
-    "extern int32_t adsp_binaural_hrtf_48k_init(void*, uint32_t);\n"
-    "extern int32_t adsp_binaural_hrtf_48k_table_set(void*, uint32_t, const float*, uint32_t);\n"
-    "extern int32_t adsp_binaural_hrtf_48k_param_set(void*, uint32_t, double);\n"
-    "extern int32_t adsp_binaural_hrtf_48k_process(void*, const float* const*, float* const*, uint32_t);\n"
-    "extern int32_t adsp_pitch_shift_s_48k_init(void*, uint32_t);\n"
-    "extern int32_t adsp_pitch_shift_s_48k_param_set(void*, uint32_t, double);\n"
-    "extern int32_t adsp_pitch_shift_s_48k_process(void*, const float* const*, float* const*, uint32_t);\n"
-    "extern int32_t adsp_chorus_48k_init(void*, uint32_t);\n"
-    "extern int32_t adsp_chorus_48k_process(void*, const float* const*, float* const*, uint32_t);\n"
-    "extern int32_t adsp_flanger_48k_init(void*, uint32_t);\n"
-    "extern int32_t adsp_flanger_48k_process(void*, const float* const*, float* const*, uint32_t);\n"
-    "extern int32_t adsp_multiband_comp3_48k_init(void*, uint32_t);\n"
-    "extern int32_t adsp_multiband_comp3_48k_param_set(void*, uint32_t, double);\n"
-    "extern int32_t adsp_multiband_comp3_48k_process(void*, const float* const*, float* const*, uint32_t);\n"
-    "extern int32_t adsp_w5_freeverb_44k_init(void*, uint32_t);\n"
-    "extern int32_t adsp_w5_freeverb_44k_process(void*, const float* const*, float* const*, uint32_t);\n"
-    "static uint8_t SLAB[4194304] __attribute__((aligned(128)));\n"
-    "static uint32_t f2u(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }\n"
-    "static float u2f(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }\n"
-    "static uint64_t fnv_f32(uint64_t h, float f) { uint32_t u = f2u(f); h ^= u; return h * 1099511628211ULL; }\n"
-    "static int fail(const char* m) { fprintf(stderr, \"FAIL: %s\\n\", m); return 1; }\n"
-    (c-extra-checks-src)
-    "int main(void) {\n"
-    "  uint64_t h_hrtf = 14695981039346656037ULL, h_pv = h_hrtf, h_ch = h_hrtf, h_fl = h_hrtf, h_mb = h_hrtf, h_rv = h_hrtf;\n"
-    "  // 1. Binaural HRTF: atlas upload, +90 (dir 6) vs -90 (dir 18), round_half_away ties, A->B->C blend\n"
-    "  if (adsp_binaural_hrtf_48k_init(SLAB, 48000) != 0) return fail(\"hrtf init\");\n"
-    "  if (adsp_binaural_hrtf_48k_table_set(SLAB, 0, HRTF_ATLAS, 24*528) != 0) return fail(\"hrtf table_set\");\n"
-    "  float in1[128], oL[128], oR[128]; const float* ins1[1] = {in1}; float* outs2[2] = {oL, oR};\n"
-    "  // Test tie 0x3EFFFFFF (< 0.5 -> dir 0) vs 0x3F000000 (== 0.5 -> dir 1) after 1 settling block\n"
-    "  float t0L[128], t0R[128], t1L[128], t1R[128];\n"
-    "  adsp_binaural_hrtf_48k_param_set(SLAB, 0, u2f(0x3EFFFFFFu));\n"
-    "  for (int i = 0; i < 128; i++) in1[i] = 0.0f;\n"
-    "  adsp_binaural_hrtf_48k_process(SLAB, ins1, outs2, 128);\n"
-    "  for (int i = 0; i < 128; i++) in1[i] = (i == 16) ? 1.0f : 0.0f;\n"
-    "  adsp_binaural_hrtf_48k_process(SLAB, ins1, outs2, 128);\n"
-    "  for (int i = 0; i < 128; i++) in1[i] = 0.0f;\n"
-    "  adsp_binaural_hrtf_48k_process(SLAB, ins1, outs2, 128);\n"
-    "  memcpy(t0L, oL, sizeof(oL)); memcpy(t0R, oR, sizeof(oR));\n"
-    "  adsp_binaural_hrtf_48k_init(SLAB, 48000);\n"
-    "  adsp_binaural_hrtf_48k_table_set(SLAB, 0, HRTF_ATLAS, 24*528);\n"
-    "  adsp_binaural_hrtf_48k_param_set(SLAB, 0, u2f(0x3F000000u));\n"
-    "  for (int i = 0; i < 128; i++) in1[i] = 0.0f;\n"
-    "  adsp_binaural_hrtf_48k_process(SLAB, ins1, outs2, 128);\n"
-    "  for (int i = 0; i < 128; i++) in1[i] = (i == 16) ? 1.0f : 0.0f;\n"
-    "  adsp_binaural_hrtf_48k_process(SLAB, ins1, outs2, 128);\n"
-    "  for (int i = 0; i < 128; i++) in1[i] = 0.0f;\n"
-    "  adsp_binaural_hrtf_48k_process(SLAB, ins1, outs2, 128);\n"
-    "  memcpy(t1L, oL, sizeof(oL)); memcpy(t1R, oR, sizeof(oR));\n"
-    "  double diff_tie = 0.0;\n"
-    "  for (int i = 0; i < 128; i++) diff_tie += fabs(t0L[i]-t1L[i]) + fabs(t0R[i]-t1R[i]);\n"
-    "  if (diff_tie < 1e-4) return fail(\"hrtf round_half_away tie 0x3EFFFFFF vs 0x3F000000 did not distinguish dir 0 vs 1\");\n"
-    "  // Continuous A->B->C sweep & hash\n"
-    "  adsp_binaural_hrtf_48k_init(SLAB, 48000);\n"
-    "  adsp_binaural_hrtf_48k_table_set(SLAB, 0, HRTF_ATLAS, 24*528);\n"
-    "  for (int b = 0; b < 8; b++) {\n"
-    "    adsp_binaural_hrtf_48k_param_set(SLAB, 0, (float)(b * 3));\n"
-    "    for (int i = 0; i < 128; i++) in1[i] = 0.4f * sinf(0.11f * (float)(b*128 + i));\n"
-    "    adsp_binaural_hrtf_48k_process(SLAB, ins1, outs2, 128);\n"
-    "    for (int i = 0; i < 128; i++) {\n"
-    "      if (!isfinite(oL[i]) || !isfinite(oR[i])) return fail(\"hrtf non-finite\");\n"
-    "      h_hrtf = fnv_f32(fnv_f32(h_hrtf, oL[i]), oR[i]);\n"
-    "    }\n"
-    "  }\n"
-    "  // 2. Phase-Vocoder stereo: unity reconstruction + anti-phase 0-ULP L+R==0 + pitch shift accuracy + 4-hop reversal\n"
-    "  if (adsp_pitch_shift_s_48k_init(SLAB, 48000) != 0) return fail(\"pv init\");\n"
-    "  float inL[256], inR[256], pL[256], pR[256];\n"
-    "  const float* pin[2] = {inL, inR}; float* pout[2] = {pL, pR};\n"
-    "  static float histL[4096], histR[4096];\n"
-    "  double max_unity_err = 0.0;\n"
-    "  for (int b = 0; b < 16; b++) {\n"
-    "    for (int i = 0; i < 256; i++) {\n"
-    "      int k = b * 256 + i;\n"
-    "      inL[i] = 0.35f * sinf(0.07f * k) + 0.2f * cosf(0.19f * k) + 0.1f;\n"
-    "      inR[i] = -inL[i];\n"
-    "      histL[k] = inL[i]; histR[k] = inR[i];\n"
-    "    }\n"
-    "    adsp_pitch_shift_s_48k_process(SLAB, pin, pout, 256);\n"
-    "    if (b >= 6) {\n"
-    "      for (int i = 0; i < 256; i++) {\n"
-    "        int k = b * 256 + i;\n"
-    "        double e = fabs((double)pL[i] - (double)histL[k - 1024]);\n"
-    "        if (e > max_unity_err) max_unity_err = e;\n"
-    "      }\n"
-    "    }\n"
-    "  }\n"
-    "  if (max_unity_err > 1e-4) { fprintf(stderr, \"max_unity_err=%.6g\\n\", max_unity_err); return fail(\"pv unity > 1e-4\"); }\n"
-    "  // Anti-phase 0-ULP L+R==0 & pitch shift 1.5x (440 Hz -> 660 Hz) + 4-hop reversal back to unity\n"
-    "  adsp_pitch_shift_s_48k_init(SLAB, 48000);\n"
-    "  adsp_pitch_shift_s_48k_param_set(SLAB, 0, 1.5f);\n"
-    "  static float pv_tone[8192];\n"
-    "  for (int b = 0; b < 32; b++) {\n"
-    "    if (b == 24) adsp_pitch_shift_s_48k_param_set(SLAB, 0, 1.0f);\n"
-    "    if (b == 26) adsp_pitch_shift_s_48k_param_set(SLAB, 0, 1.5f);\n"
-    "    for (int i = 0; i < 256; i++) {\n"
-    "      int k = b * 256 + i;\n"
-    "      inL[i] = 0.5f * sinf(6.283185307f * 440.0f * (float)k / 48000.0f);\n"
-    "      inR[i] = -inL[i];\n"
-    "    }\n"
-    "    adsp_pitch_shift_s_48k_process(SLAB, pin, pout, 256);\n"
-    "    for (int i = 0; i < 256; i++) {\n"
-    "      if (!isfinite(pL[i]) || !isfinite(pR[i])) return fail(\"pv non-finite\");\n"
-    "      if (pL[i] + pR[i] != 0.0f) return fail(\"pv anti-phase L+R != 0\");\n"
-    "      pv_tone[b * 256 + i] = pL[i];\n"
-    "      h_pv = fnv_f32(fnv_f32(h_pv, pL[i]), pR[i]);\n"
-    "    }\n"
-    "  }\n"
-    "  // Measure dominant frequency of shifted tone in steady window [2048..6144): must match 660 Hz within 0.5%\n"
-    "  double best_e = -1.0, best_f = 0.0;\n"
-    "  for (double f = 600.0; f <= 720.0; f += 1.0) {\n"
-    "    double re = 0.0, im = 0.0, w = 6.283185307179586 * f / 48000.0;\n"
-    "    for (int k = 2048; k < 6144; k++) { re += pv_tone[k]*cos(w*k); im -= pv_tone[k]*sin(w*k); }\n"
-    "    double e = re*re + im*im;\n"
-    "    if (e > best_e) { best_e = e; best_f = f; }\n"
-    "  }\n"
-    "  if (fabs(best_f - 660.0) > 3.3) { fprintf(stderr, \"pv 1.5x peak=%.1f Hz\\n\", best_f); return fail(\"pv pitch err > 0.5%\"); }\n"
-    "  // 3. Chorus & Flanger & 44.1 kHz Freeverb\n"
-    "  if (adsp_chorus_48k_init(SLAB, 48000) != 0) return fail(\"chorus init\");\n"
-    "  for (int b = 0; b < 8; b++) {\n"
-    "    for (int i = 0; i < 128; i++) { inL[i] = 0.4f*sinf(0.09f*(b*128+i)); inR[i] = 0.4f*cosf(0.11f*(b*128+i)); }\n"
-    "    adsp_chorus_48k_process(SLAB, pin, pout, 128);\n"
-    "    for (int i = 0; i < 128; i++) h_ch = fnv_f32(fnv_f32(h_ch, pL[i]), pR[i]);\n"
-    "  }\n"
-    "  if (adsp_flanger_48k_init(SLAB, 48000) != 0) return fail(\"flanger init\");\n"
-    "  for (int b = 0; b < 8; b++) {\n"
-    "    for (int i = 0; i < 128; i++) { inL[i] = 0.4f*sinf(0.09f*(b*128+i)); inR[i] = 0.4f*cosf(0.11f*(b*128+i)); }\n"
-    "    adsp_flanger_48k_process(SLAB, pin, pout, 128);\n"
-    "    for (int i = 0; i < 128; i++) h_fl = fnv_f32(fnv_f32(h_fl, pL[i]), pR[i]);\n"
-    "  }\n"
-    "  if (adsp_w5_freeverb_44k_init(SLAB, 44100) != 0) return fail(\"freeverb 44k init\");\n"
-    "  double rvb_e = 0.0;\n"
-    "  for (int b = 0; b < 16; b++) {\n"
-    "    for (int i = 0; i < 128; i++) { inL[i] = (b==0 && i<16) ? 0.8f : 0.0f; inR[i] = inL[i]; }\n"
-    "    adsp_w5_freeverb_44k_process(SLAB, pin, pout, 128);\n"
-    "    for (int i = 0; i < 128; i++) { rvb_e += pL[i]*pL[i] + pR[i]*pR[i]; h_rv = fnv_f32(fnv_f32(h_rv, pL[i]), pR[i]); }\n"
-    "  }\n"
-    "  if (rvb_e < 1e-3) return fail(\"freeverb 44k silent\");\n"
-    "  // 4. 3-Band LR4 Multiband Compressor: < 0.05 dB flat bypassed response + active compression\n"
-    "  const double freqs[5] = {100.0, 250.0, 800.0, 2500.0, 8000.0};\n"
-    "  double max_flat_db = 0.0;\n"
-    "  for (int fi = 0; fi < 5; fi++) {\n"
-    "    if (adsp_multiband_comp3_48k_init(SLAB, 48000) != 0) return fail(\"mbcomp init\");\n"
-    "    // Bypass dynamics: thr=1.0, ratio=1.0, makeup=1.0, lim_ceil=1.0\n"
-    "    for (int b = 0; b < 3; b++) {\n"
-    "      adsp_multiband_comp3_48k_param_set(SLAB, b*5+0, 1.0f);\n"
-    "      adsp_multiband_comp3_48k_param_set(SLAB, b*5+1, 1.0f);\n"
-    "      adsp_multiband_comp3_48k_param_set(SLAB, b*5+4, 1.0f);\n"
-    "    }\n"
-    "    adsp_multiband_comp3_48k_param_set(SLAB, 15, 1.0f);\n"
-    "    double pin_e = 0.0, pout_e = 0.0;\n"
-    "    double w = 6.283185307179586 * freqs[fi] / 48000.0;\n"
-    "    // Warm up 25 blocks (3200 samples), then measure 75 blocks = 9600 samples = 200 ms (exact integer cycles for all 5 freqs!)\n"
-    "    for (int bl = 0; bl < 100; bl++) {\n"
-    "      for (int i = 0; i < 128; i++) { float v = 0.25f * (float)sin(w * (bl*128 + i)); inL[i] = v; inR[i] = v; }\n"
-    "      adsp_multiband_comp3_48k_process(SLAB, pin, pout, 128);\n"
-    "      if (bl >= 25) {\n"
-    "        for (int i = 0; i < 128; i++) { pin_e += inL[i]*inL[i]; pout_e += pL[i]*pL[i]; }\n"
-    "      }\n"
-    "      if (fi == 2 && bl < 8) for (int i = 0; i < 128; i++) h_mb = fnv_f32(fnv_f32(h_mb, pL[i]), pR[i]);\n"
-    "    }\n"
-    "    double db = fabs(10.0 * log10((pout_e + 1e-18) / (pin_e + 1e-18)));\n"
-    "    if (db > max_flat_db) max_flat_db = db;\n"
-    "  }\n"
-    "  if (max_flat_db > 0.05) { fprintf(stderr, \"LR4 flat max_db=%.4f\\n\", max_flat_db); return fail(\"LR4 flat > 0.05 dB\"); }\n"
-    "  if (run_extra_hrtf_pv_checks() != 0) return 1;\n"
-    "  printf(\"OK max_unity_err=%.2e pv_15x=%.1fHz lr4_flat=%.4fdB\\n\", max_unity_err, best_f, max_flat_db);\n"
-    "  printf(\"HASH %016llx %016llx %016llx %016llx %016llx %016llx\\n\",\n"
-    "         (unsigned long long)h_hrtf, (unsigned long long)h_pv, (unsigned long long)h_ch,\n"
-    "         (unsigned long long)h_fl, (unsigned long long)h_mb, (unsigned long long)h_rv);\n"
-    "  return 0;\n"
-    "}\n"))
-
-;; Extra C regression helpers covering §4.1 (HRTF < 2e-5 f64 ref, identical-dir 0-ULP +/-0, A->B->C
-;; 64-fr split seam, |x|=16 pointwise bound) and §4.2 (PV ratios 0.5/0.75/1.5/2.0 + >= 40 dB purity,
-;; F77 equal-energy lower-bin tie-break, crossing-pan & channel-null, _init reset, broadband noise unity).
-(def- c-extra-checks-src () -> str
-  (cat
-    "static int run_extra_hrtf_pv_checks(void) {\n"
-    "  float in1[128], oL[128], oR[128]; const float* ins1[1] = {in1}; float* outs2[2] = {oL, oR};\n"
-    "  // 1a. HRTF < 2e-5 rel L2 vs f64 direct convolution using dir 0 impulse taps\n"
-    "  adsp_binaural_hrtf_48k_init(SLAB, 48000);\n"
-    "  adsp_binaural_hrtf_48k_table_set(SLAB, 0, HRTF_ATLAS, 24*528);\n"
-    "  adsp_binaural_hrtf_48k_param_set(SLAB, 0, 0.0);\n"
-    "  for (int i = 0; i < 128; i++) in1[i] = (i == 0) ? 1.0f : 0.0f;\n"
-    "  adsp_binaural_hrtf_48k_process(SLAB, ins1, outs2, 128);\n"
-    "  for (int i = 0; i < 128; i++) in1[i] = 0.0f;\n"
-    "  adsp_binaural_hrtf_48k_process(SLAB, ins1, outs2, 128);\n"
-    "  double e2 = 0.0, r2 = 0.0;\n"
-    "  for (int i = 0; i < 128; i++) { double dL = (double)oL[i] - (double)HRIR_D0_L[i], dR = (double)oR[i] - (double)HRIR_D0_R[i];"
-    "    e2 += dL*dL + dR*dR; r2 += (double)HRIR_D0_L[i]*HRIR_D0_L[i] + (double)HRIR_D0_R[i]*HRIR_D0_R[i]; }\n"
-    "  if (sqrt(e2 / (r2 + 1e-18)) > 2e-5) return fail(\"hrtf rel L2 vs f64 ref > 2e-5\");\n"
-    "  // 1b. HRTF identical-dir 0-ULP (incl -0.0f) + A->B->C split 64-fr seam + |x|=16 pointwise bound\n"
-    "  adsp_binaural_hrtf_48k_init(SLAB, 48000);\n"
-    "  adsp_binaural_hrtf_48k_table_set(SLAB, 0, HRTF_ATLAS, 24*528);\n"
-    "  for (int i = 0; i < 128; i++) in1[i] = -0.0f;\n"
-    "  adsp_binaural_hrtf_48k_process(SLAB, ins1, outs2, 128);\n"
-    "  adsp_binaural_hrtf_48k_process(SLAB, ins1, outs2, 128);\n"
-    "  for (int i = 0; i < 128; i++) if (f2u(oL[i]) != 0u || f2u(oR[i]) != 0u) return fail(\"hrtf -0.0f not flushed to +0.0f\");\n"
-    "  adsp_binaural_hrtf_48k_param_set(SLAB, 0, 6.0);\n"
-    "  for (int i = 0; i < 128; i++) in1[i] = 16.0f;\n"
-    "  const float* h64a[1] = {in1}; const float* h64b[1] = {in1 + 64};\n"
-    "  float* o64a[2] = {oL, oR}; float* o64b[2] = {oL + 64, oR + 64};\n"
-    "  adsp_binaural_hrtf_48k_process(SLAB, h64a, o64a, 64);\n"
-    "  adsp_binaural_hrtf_48k_param_set(SLAB, 0, 18.0);\n"
-    "  adsp_binaural_hrtf_48k_process(SLAB, h64b, o64b, 64);\n"
-    "  for (int i = 0; i < 128; i++) if (!isfinite(oL[i]) || !isfinite(oR[i]) || fabsf(oL[i]) > 1024.0f) return fail(\"hrtf seam/|x|=16 OOB\");\n"
-    "  // 2a. Phase-Vocoder ratios {0.5, 0.75, 1.5, 2.0} pitch accuracy (< 0.5%) & >= 40 dB single-tone spectral purity\n"
-    "  // (1500 Hz -> {750, 1125, 2250, 3000} Hz = exact integer cycles {64, 96, 192, 256} in 4096 samples @ 48 kHz!)\n"
-    "  const double ratios[4] = {0.5, 0.75, 1.5, 2.0};\n"
-    "  float inL[256], inR[256], pL[256], pR[256];\n"
-    "  const float* pin[2] = {inL, inR}; float* pout[2] = {pL, pR};\n"
-    "  static float buf[8192];\n"
-    "  for (int ri = 0; ri < 4; ri++) {\n"
-    "    adsp_pitch_shift_s_48k_init(SLAB, 48000);\n"
-    "    adsp_pitch_shift_s_48k_param_set(SLAB, 0, ratios[ri]);\n"
-    "    for (int b = 0; b < 32; b++) {\n"
-    "      for (int i = 0; i < 256; i++) {\n"
-    "        int k = b * 256 + i;\n"
-    "        inL[i] = 0.5f * sinf(6.283185307f * 1500.0f * (float)k / 48000.0f);\n"
-    "        inR[i] = (ri == 1) ? 0.5f * cosf(6.283185307f * 1500.0f * (float)k / 48000.0f) : ((ri == 2) ? 0.0f : -inL[i]);\n"
-    "      }\n"
-    "      adsp_pitch_shift_s_48k_process(SLAB, pin, pout, 256);\n"
-    "      memcpy(buf + b * 256, pL, 256 * sizeof(float));\n"
-    "    }\n"
-    "    double want = 1500.0 * ratios[ri], best_e = -1.0, best_f = 0.0, tot_e = 0.0;\n"
-    "    for (int k = 2048; k < 6144; k++) tot_e += (double)buf[k] * (double)buf[k];\n"
-    "    for (double f = want * 0.96; f <= want * 1.04; f += 0.5) {\n"
-    "      double re = 0.0, im = 0.0, w = 6.283185307179586 * f / 48000.0;\n"
-    "      for (int k = 2048; k < 6144; k++) { re += buf[k]*cos(w*k); im -= buf[k]*sin(w*k); }\n"
-    "      double e = 2.0 * (re*re + im*im) / 4096.0;\n"
-    "      if (e > best_e) { best_e = e; best_f = f; }\n"
-    "    }\n"
-    "    if (fabs(best_f - want) > want * 0.005) return fail(\"pv multi-ratio pitch > 0.5%\");\n"
-    "    double pur_db = 10.0 * log10((best_e + 1e-18) / (fabs(tot_e - best_e) + 1e-18));\n"
-    "    if (pur_db < 40.0) { fprintf(stderr, \"pv ratio=%.2f purity=%.1f dB\\n\", ratios[ri], pur_db); return fail(\"pv purity < 40 dB\"); }\n"
-    "  }\n"
-    "  // 2b. F77 equal-energy lower-bin tie-break fixture (bins 20=cos & 22=sin at ratio=0.5) + _init reset determinism\n"
-    "  uint64_t h_f77_a = 14695981039346656037ULL, h_f77_b = h_f77_a;\n"
-    "  for (int rep = 0; rep < 2; rep++) {\n"
-    "    adsp_pitch_shift_s_48k_init(SLAB, 48000);\n"
-    "    adsp_pitch_shift_s_48k_param_set(SLAB, 0, 0.5);\n"
-    "    for (int b = 0; b < 12; b++) {\n"
-    "      for (int i = 0; i < 256; i++) {\n"
-    "        int k = b * 256 + i;\n"
-    "        float v = 0.25f * cosf(6.283185307f * 20.0f * (float)k / 1024.0f)\n"
-    "                + 0.25f * sinf(6.283185307f * 22.0f * (float)k / 1024.0f);\n"
-    "        inL[i] = v; inR[i] = v;\n"
-    "      }\n"
-    "      adsp_pitch_shift_s_48k_process(SLAB, pin, pout, 256);\n"
-    "      for (int i = 0; i < 256; i++) {\n"
-    "        if (!isfinite(pL[i])) return fail(\"pv F77 non-finite\");\n"
-    "        if (rep == 0) h_f77_a = fnv_f32(h_f77_a, pL[i]); else h_f77_b = fnv_f32(h_f77_b, pL[i]);\n"
-    "      }\n"
-    "    }\n"
-    "  }\n"
-    "  if (h_f77_a != h_f77_b) return fail(\"pv _init reset / F77 non-deterministic\");\n"
-    "  // 2c. Broadband noise unity (< 1e-4) check\n"
-    "  adsp_pitch_shift_s_48k_init(SLAB, 48000);\n"
-    "  adsp_pitch_shift_s_48k_param_set(SLAB, 0, 1.0);\n"
-    "  uint32_t rng = 314159265u; static float nhist[4096]; double nerr = 0.0;\n"
-    "  for (int b = 0; b < 16; b++) {\n"
-    "    for (int i = 0; i < 256; i++) {\n"
-    "      rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;\n"
-    "      inL[i] = ((float)(int32_t)(rng & 0xFFFFu) - 32768.0f) * (0.4f / 32768.0f); inR[i] = inL[i];\n"
-    "      nhist[b * 256 + i] = inL[i];\n"
-    "    }\n"
-    "    adsp_pitch_shift_s_48k_process(SLAB, pin, pout, 256);\n"
-    "    if (b >= 6) for (int i = 0; i < 256; i++) { double e = fabs((double)pL[i] - (double)nhist[b*256+i-1024]); if (e > nerr) nerr = e; }\n"
-    "  }\n"
-    "  if (nerr > 1e-4) return fail(\"pv broadband noise unity > 1e-4\");\n"
-    "  return 0;\n"
-    "}\n"))
-
-;; Node.js Wasm32 0-ULP parity driver checking all 6 unfused Wave P2-4 Wasm32 modules against C11 unfused!
-(def- wasm-parity-mjs-src () -> str
-  (cat
-    "import fs from 'node:fs';\n"
-    "const dir = process.argv[2];\n"
-    "const atlas = new Float32Array(fs.readFileSync(dir + '/atlas.bin').buffer);\n"
-    "let h = 14695981039346656037n;\n"
-    "const FNV = 1099511628211n, M64 = (1n << 64n) - 1n;\n"
-    "const u32 = new Uint32Array(1), f32 = new Float32Array(u32.buffer);\n"
-    "function fnv(v) { f32[0] = v; h = ((h ^ BigInt(u32[0])) * FNV) & M64; }\n"
-    "async function loadMod(name) {\n"
-    "  const bytes = fs.readFileSync(dir + '/' + name + '.wasm');\n"
-    "  const { instance } = await WebAssembly.instantiate(bytes, {});\n"
-    "  return instance.exports;\n"
-    "}\n"
-    "let r = 1234567 >>> 0;\n"
-    "const SCALE_F32 = Math.fround(Math.fround(0.3) / 32768.0);\n"
-    "function nextSample() { r = (r ^ ((r << 13) >>> 0)) >>> 0; r = (r ^ (r >>> 17)) >>> 0; r = (r ^ ((r << 5) >>> 0)) >>> 0; return Math.fround(((r & 0xFFFF) - 32768) * SCALE_F32); }\n"
-    "const a = new Float32Array(256), b = new Float32Array(256);\n"
-    "{\n"
-    "  const e = await loadMod('hrtf'); const f = new Float32Array(e.memory.buffer);\n"
-    "  e.init(48000); const ts = e.table_stage_offset(0) >>> 2; f.set(atlas, ts); e.table_commit(0, atlas.length);\n"
-    "  const in0 = e.io_in_offset(0) >>> 2, o0 = e.io_out_offset(0) >>> 2, o1 = e.io_out_offset(1) >>> 2;\n"
-    "  for (let k = 0; k < 4; k++) {\n"
-    "    e.param_set(0, k * 5); for (let i = 0; i < 128; i++) { a[i] = nextSample(); f[in0 + i] = a[i]; }\n"
-    "    e.process(128); for (let i = 0; i < 128; i++) { fnv(f[o0 + i]); fnv(f[o1 + i]); }\n"
-    "  }\n"
-    "}\n"
-    "{\n"
-    "  const e = await loadMod('pv'); const f = new Float32Array(e.memory.buffer);\n"
-    "  e.init(48000); e.param_set(0, 1.5);\n"
-    "  const i0 = e.io_in_offset(0) >>> 2, i1 = e.io_in_offset(1) >>> 2, o0 = e.io_out_offset(0) >>> 2, o1 = e.io_out_offset(1) >>> 2;\n"
-    "  for (let k = 0; k < 8; k++) {\n"
-    "    for (let i = 0; i < 256; i++) { a[i] = nextSample(); b[i] = -a[i]; f[i0 + i] = a[i]; f[i1 + i] = b[i]; }\n"
-    "    e.process(256); for (let i = 0; i < 256; i++) { fnv(f[o0 + i]); fnv(f[o1 + i]); }\n"
-    "  }\n"
-    "}\n"
-    "for (const [nm, sr] of [['ch', 48000], ['fl', 48000], ['mb', 48000], ['rv', 44100]]) {\n"
-    "  const e = await loadMod(nm); const f = new Float32Array(e.memory.buffer); e.init(sr);\n"
-    "  const i0 = e.io_in_offset(0) >>> 2, i1 = e.io_in_offset(1) >>> 2, o0 = e.io_out_offset(0) >>> 2, o1 = e.io_out_offset(1) >>> 2;\n"
-    "  for (let k = 0; k < 4; k++) {\n"
-    "    for (let i = 0; i < 128; i++) { f[i0 + i] = a[i]; f[i1 + i] = b[i]; }\n"
-    "    e.process(128); for (let i = 0; i < 128; i++) { fnv(f[o0 + i]); fnv(f[o1 + i]); }\n"
-    "  }\n"
-    "}\n"
-    "console.log('A64HASH ' + h.toString(16).padStart(16, '0'));\n"))
-;; (HRTF, Phase-Vocoder, Chorus, Flanger, 3-band LR4 Multiband Comp, 44.1 kHz Freeverb).
-(def- a64-parity-drv-src ((a64-p bool)) -> str
-  (cat
-    "#include <stdint.h>\n#include \"hrtf_atlas.h\"\n"
-    (if a64-p
-      (cat "static void raw_w(const char *s,uint64_t n){register uint64_t x0 __asm__(\"x0\")=1;"
-           "register uint64_t x1 __asm__(\"x1\")=(uint64_t)s;register uint64_t x2 __asm__(\"x2\")=n;"
-           "register uint64_t x8 __asm__(\"x8\")=64;__asm__ volatile(\"svc 0\":\"+r\"(x0):\"r\"(x1),\"r\"(x2),\"r\"(x8):\"memory\");}\n"
-           "static void raw_x(int c){register uint64_t x0 __asm__(\"x0\")=(uint64_t)c;"
-           "register uint64_t x8 __asm__(\"x8\")=93;__asm__ volatile(\"svc 0\"::\"r\"(x0),\"r\"(x8));__builtin_unreachable();}\n")
-      "#include <unistd.h>\nstatic void raw_w(const char *s,uint64_t n){(void)write(1,s,n);}\n")
-    "static void puts0(const char *s){uint64_t n=0;while(s[n])n++;raw_w(s,n);}\n"
-    "static void put_h(uint64_t v){static const char hx[]=\"0123456789abcdef\";char b[17];"
-    "for(int i=0;i<16;i++)b[i]=hx[(v>>(60-4*i))&15u];b[16]=0;puts0(b);}\n"
-    "static uint64_t fnv(uint64_t h,float f){uint32_t u;__builtin_memcpy(&u,&f,4);h^=u;return h*1099511628211ULL;}\n"
-    "#define D(P) extern int32_t P##_init(void*,uint32_t);extern int32_t P##_process(void*,const float*const*,float*const*,uint32_t);\n"
-    "D(adsp_binaural_hrtf_48k) D(adsp_pitch_shift_s_48k) D(adsp_chorus_48k) D(adsp_flanger_48k) D(adsp_multiband_comp3_48k) D(adsp_w5_freeverb_44k)\n"
-    "extern int32_t adsp_binaural_hrtf_48k_table_set(void*,uint32_t,const float*,uint32_t);\n"
-    "extern int32_t adsp_binaural_hrtf_48k_param_set(void*,uint32_t,double);\n"
-    "extern int32_t adsp_pitch_shift_s_48k_param_set(void*,uint32_t,double);\n"
-    "static _Alignas(128) uint8_t SLAB[4194304];\n"
-    "static int go(void){\n"
-    "  uint64_t h=14695981039346656037ULL;uint32_t r=1234567u;float a[256],b[256],o0[256],o1[256];\n"
-    "  if(adsp_binaural_hrtf_48k_init(SLAB,48000)!=0)return 1;\n"
-    "  if(adsp_binaural_hrtf_48k_table_set(SLAB,0,HRTF_ATLAS,24*528)!=0)return 2;\n"
-    "  for(int k=0;k<4;k++){adsp_binaural_hrtf_48k_param_set(SLAB,0,(double)(k*5));"
-    "    for(int i=0;i<128;i++){r^=r<<13;r^=r>>17;r^=r<<5;a[i]=((float)(int32_t)(r&0xFFFFu)-32768.0f)*(0.3f/32768.0f);}"
-    "    const float *i1[1]={a};float *o2[2]={o0,o1};if(adsp_binaural_hrtf_48k_process(SLAB,i1,o2,128)!=0)return 3;"
-    "    for(int i=0;i<128;i++)h=fnv(fnv(h,o0[i]),o1[i]);}\n"
-    "  if(adsp_pitch_shift_s_48k_init(SLAB,48000)!=0)return 4;\n"
-    "  adsp_pitch_shift_s_48k_param_set(SLAB,0,1.5);\n"
-    "  for(int k=0;k<8;k++){for(int i=0;i<256;i++){r^=r<<13;r^=r>>17;r^=r<<5;a[i]=((float)(int32_t)(r&0xFFFFu)-32768.0f)*(0.3f/32768.0f);b[i]=-a[i];}"
-    "    const float *i2[2]={a,b};float *o2[2]={o0,o1};if(adsp_pitch_shift_s_48k_process(SLAB,i2,o2,256)!=0)return 5;"
-    "    for(int i=0;i<256;i++)h=fnv(fnv(h,o0[i]),o1[i]);}\n"
-    "  if(adsp_chorus_48k_init(SLAB,48000)!=0)return 6;\n"
-    "  for(int k=0;k<4;k++){const float *i2[2]={a,b};float *o2[2]={o0,o1};adsp_chorus_48k_process(SLAB,i2,o2,128);"
-    "    for(int i=0;i<128;i++)h=fnv(fnv(h,o0[i]),o1[i]);}\n"
-    "  if(adsp_flanger_48k_init(SLAB,48000)!=0)return 7;\n"
-    "  for(int k=0;k<4;k++){const float *i2[2]={a,b};float *o2[2]={o0,o1};adsp_flanger_48k_process(SLAB,i2,o2,128);"
-    "    for(int i=0;i<128;i++)h=fnv(fnv(h,o0[i]),o1[i]);}\n"
-    "  if(adsp_multiband_comp3_48k_init(SLAB,48000)!=0)return 8;\n"
-    "  for(int k=0;k<4;k++){const float *i2[2]={a,b};float *o2[2]={o0,o1};adsp_multiband_comp3_48k_process(SLAB,i2,o2,128);"
-    "    for(int i=0;i<128;i++)h=fnv(fnv(h,o0[i]),o1[i]);}\n"
-    "  if(adsp_w5_freeverb_44k_init(SLAB,44100)!=0)return 9;\n"
-    "  for(int k=0;k<4;k++){const float *i2[2]={a,b};float *o2[2]={o0,o1};adsp_w5_freeverb_44k_process(SLAB,i2,o2,128);"
-    "    for(int i=0;i<128;i++)h=fnv(fnv(h,o0[i]),o1[i]);}\n"
-    "  puts0(\"A64HASH \");put_h(h);puts0(\"\\n\");return 0;\n}\n"
-    (if a64-p "void _start(void){raw_x(go());}\n" "int main(void){return go();}\n")))
-
-;; Run 0-ULP live Node Wasm32 (`unfused`) vs x86-64 C11 (`unfused`) parity across all 6 Wave P2-4 kernels.
-(def- run-wasm-parity ((tdir str) (cc str) (at24 (list f64))
-                       (p-hrtf sc/Program) (p-pv sc/Program) (p-ch sc/Program)
-                       (p-fl sc/Program) (p-mb sc/Program) (p-rv sc/Program)) -> i64 (!io !fs !fs-ro !exec)
-  (if-some (node (sh/which "node"))
-    (if (equal node "")
-      (progn (print "  [SKIP] spatial_studio_test (wasm32): node unavailable") 0)
-      (let* ((wdir (sh/path-join tdir "wasm"))
-             (_mk (sh/mkdir-p wdir))
-             (_ab (write-f32-bin (sh/path-join wdir "atlas.bin") at24))
-             (_w1 (write-file (sh/path-join wdir "hrtf.wasm") (res/ok-val (ew/emit-wasm p-hrtf nil))))
-             (_w2 (write-file (sh/path-join wdir "pv.wasm") (res/ok-val (ew/emit-wasm p-pv nil))))
-             (_w3 (write-file (sh/path-join wdir "ch.wasm") (res/ok-val (ew/emit-wasm p-ch nil))))
-             (_w4 (write-file (sh/path-join wdir "fl.wasm") (res/ok-val (ew/emit-wasm p-fl nil))))
-             (_w5 (write-file (sh/path-join wdir "mb.wasm") (res/ok-val (ew/emit-wasm p-mb nil))))
-             (_w6 (write-file (sh/path-join wdir "rv.wasm") (res/ok-val (ew/emit-wasm p-rv nil))))
-             (cu1 (sh/path-join wdir "hrtf.c")) (cu2 (sh/path-join wdir "pv.c"))
-             (cu3 (sh/path-join wdir "ch.c"))   (cu4 (sh/path-join wdir "fl.c"))
-             (cu5 (sh/path-join wdir "mb.c"))   (cu6 (sh/path-join wdir "rv.c"))
-             (_c1 (write-file cu1 (res/ok-val (c11/emit-c11 p-hrtf))))
-             (_c2 (write-file cu2 (res/ok-val (c11/emit-c11 p-pv))))
-             (_c3 (write-file cu3 (res/ok-val (c11/emit-c11 p-ch))))
-             (_c4 (write-file cu4 (res/ok-val (c11/emit-c11 p-fl))))
-             (_c5 (write-file cu5 (res/ok-val (c11/emit-c11 p-mb))))
-             (_c6 (write-file cu6 (res/ok-val (c11/emit-c11 p-rv))))
-             (bu (sh/path-join wdir "ref_unfused"))
-             (dx (sh/path-join tdir "dx.c"))
-             (rc-u (sh/exec-cmd (list cc "-std=c11" "-O2" "-fno-fast-math" "-ffp-contract=off"
-                                      (cat "-I" tdir) dx cu1 cu2 cu3 cu4 cu5 cu6 "-lm" "-o" bu) ""))
-             (_bu (need (fx= (at rc-u 0) 0) (cat "x64 unfused ref compile failed:\n" (at rc-u 2))))
-             (ru (sh/exec-cmd (list bu) ""))
-             (ref-u (s/trim (at ru 1)))
-             (mjs (sh/path-join wdir "run_wasm.mjs"))
-             (_wm (write-file mjs (wasm-parity-mjs-src)))
-             (rw (sh/exec-cmd (list node mjs wdir) ""))
-             (_rw (need (fx= (at rw 0) 0) (cat "node wasm32 parity failed:\n" (at rw 1) "\n" (at rw 2))))
-             (wasm-h (s/trim (at rw 1))))
-        (need (equal ref-u wasm-h)
-              (cat "0-ULP mismatch x64 C11 unfused vs Wasm32:\n  c11 : " ref-u "\n  wasm: " wasm-h))
-        (print (cat "  [OK] spatial_studio_test (wasm32): 0-ULP bit-exact vs x86-64 C11 unfused across all 6 kernels (" wasm-h ")"))
-        0))
-    (progn (print "  [SKIP] spatial_studio_test (wasm32): node unavailable") 0)))
-
-;; Run compiled C11 vs direct AArch64 NEON (`qemu-aarch64`) & Wasm32 (`node`) 0-ULP parity inside `tdir`.
-(def- run-native-and-a64-oracle ((tdir str) (p-hrtf sc/Program) (p-pv sc/Program)
-                                  (p-ch sc/Program) (p-fl sc/Program) (p-mb sc/Program) (p-rv sc/Program)
-                                  (u-hrtf sc/Program) (u-pv sc/Program) (u-ch sc/Program)
-                                  (u-fl sc/Program) (u-mb sc/Program) (u-rv sc/Program)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((at24 (res/ok-val (hs/build-default-hrtf-atlas 48000 1)))
-         (d0 (res/ok-val (hs/synth-hrir 0.0 0.0 1.0 48000 128)))
-         (_a (write-c-f32-array (sh/path-join tdir "hrtf_atlas.h") "HRTF_ATLAS" at24))
-         (_dl (write-c-f32-array (sh/path-join tdir "hrir_d0_l.h") "HRIR_D0_L" (f64-vec-to-list (car d0) 0 128 nil)))
-         (_dr (write-c-f32-array (sh/path-join tdir "hrir_d0_r.h") "HRIR_D0_R" (f64-vec-to-list (cdr d0) 0 128 nil)))
-         (drv (sh/path-join tdir "driver.c"))
-         (_d (write-file drv (c-driver-src)))
-         (c1 (sh/path-join tdir "hrtf.c"))
-         (c2 (sh/path-join tdir "pv.c"))
-         (c3 (sh/path-join tdir "ch.c"))
-         (c4 (sh/path-join tdir "fl.c"))
-         (c5 (sh/path-join tdir "mb.c"))
-         (c6 (sh/path-join tdir "rv.c"))
-         (_w1 (write-file c1 (res/ok-val (c11/emit-c11 p-hrtf))))
-         (_w2 (write-file c2 (res/ok-val (c11/emit-c11 p-pv))))
-         (_w3 (write-file c3 (res/ok-val (c11/emit-c11 p-ch))))
-         (_w4 (write-file c4 (res/ok-val (c11/emit-c11 p-fl))))
-         (_w5 (write-file c5 (res/ok-val (c11/emit-c11 p-mb))))
-         (_w6 (write-file c6 (res/ok-val (c11/emit-c11 p-rv))))
-         (bin-x64 (sh/path-join tdir "spatial_x64"))
-         (cc (or (sh/which "clang") (sh/which "gcc") ""))
-         (_cc (need (not (equal cc "")) "no C compiler found"))
-         (rc-c (sh/exec-cmd (list cc "-O2" "-mfma" "-ffp-contract=off" "-fno-fast-math"
-                                  (cat "-I" tdir) drv c1 c2 c3 c4 c5 c6 "-lm" "-o" bin-x64) ""))
-         (_bc (need (fx= (at rc-c 0) 0) (cat "x64 C11 compile failed:\n" (at rc-c 2))))
-         (rx (sh/exec-cmd (list bin-x64) ""))
-         (_rx (need (fx= (at rx 0) 0) (cat "x64 C11 spatial oracle failed:\n" (at rx 1) "\n" (at rx 2))))
-         (_px (print (cat "  [x64 C11] " (s/trim (at rx 1)))))
-         ;; 0-ULP AArch64 NEON check via clang --target=aarch64-linux-gnu + pure-Alien ELF64 linker + qemu-aarch64
-         (dx (sh/path-join tdir "dx.c"))
-         (bx (sh/path-join tdir "dx"))
-         (_dx (write-file dx (a64-parity-drv-src nil)))
-         (rc-x (sh/exec-cmd (list cc "-std=c11" "-O2" "-mfma" "-fno-fast-math" "-ffp-contract=off"
-                                  (cat "-I" tdir) dx c1 c2 c3 c4 c5 c6 "-lm" "-o" bx) ""))
-         (_bx (need (fx= (at rc-x 0) 0) (cat "x64 parity drv failed:\n" (at rc-x 2))))
-         (rxp (sh/exec-cmd (list bx) ""))
-         (ref-h (s/trim (at rxp 1)))
-         (_wp (run-wasm-parity tdir cc at24 u-hrtf u-pv u-ch u-fl u-mb u-rv)))
-    (if-some (qemu (sh/which "qemu-aarch64"))
-      (if (equal qemu "")
-        (progn (print "  [SKIP] spatial_studio_test: qemu-aarch64 unavailable") 0)
-        (let* ((da (sh/path-join tdir "da.c")) (oa (sh/path-join tdir "da.o")) (ba (sh/path-join tdir "da.elf"))
-               (_da (write-file da (a64-parity-drv-src t)))
-               (ca (sh/exec-cmd (list cc "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-ffreestanding"
-                                      "-fno-builtin" "-fno-stack-protector" "-fno-unwind-tables"
-                                      "-fno-asynchronous-unwind-tables" "-ffixed-x18"
-                                      (cat "-I" tdir) "-c" da "-o" oa) ""))
-               (_ba (need (fx= (at ca 0) 0) (cat "clang a64 parity drv failed:\n" (at ca 2))))
-               (lnk (oe/link-elf64-exec (list (read-file oa)
-                                              (res/ok-val (ea/emit-a64-elf p-hrtf))
-                                              (res/ok-val (ea/emit-a64-elf p-pv))
-                                              (res/ok-val (ea/emit-a64-elf p-ch))
-                                              (res/ok-val (ea/emit-a64-elf p-fl))
-                                              (res/ok-val (ea/emit-a64-elf p-mb))
-                                              (res/ok-val (ea/emit-a64-elf p-rv))) "_start")))
-          (match lnk
-            ((res/Err m) (error (cat "link-elf64-exec failed: " m)))
-            ((res/Ok bs)
-             (let* ((_wb (write-file ba bs))
-                    (_ch (sh/exec-cmd (list "chmod" "+x" ba) ""))
-                    (ra (sh/exec-cmd (list qemu ba) ""))
-                    (_ra (need (fx= (at ra 0) 0) (cat "a64 qemu run failed:\n" (at ra 1) "\n" (at ra 2))))
-                    (a64-h (s/trim (at ra 1))))
-               (need (equal ref-h a64-h)
-                     (cat "0-ULP mismatch x64 C11 vs AArch64 NEON:\n  x64: " ref-h "\n  a64: " a64-h))
-               (print (cat "  [OK] spatial_studio_test (a64-neon): 0-ULP bit-exact vs x86-64 C11 across all 6 kernels (" a64-h ")"))
-               0)))))
-      (progn (print "  [SKIP] spatial_studio_test: qemu-aarch64 unavailable") 0))))
 
 ;; Adversarial check: comb-sum +Inf overflow in Freeverb must be contained at ap0 (never cascading into ap1..ap3 or wiping dry output).
 (def- test-freeverb-allpass-overflow-guard () -> i64 !io
@@ -1016,7 +795,7 @@
     (print "  [OK] lower-comp3-sum is bit-identical to three lower-comp bands plus their guarded sum (fused + unfused)")
     0))
 
-;; ---- Floating-point exceptions ----
+;; ---- Silent vector lanes ----
 
 ;; State of `p` after `n` blocks of `len` frames of signal class `cls`.
 (def- signal-state ((p sc/Program) (chans i64) (cls i64) (len i64) (n i64) (st sc/SchedState) (s i64)) -> sc/SchedState
@@ -1064,89 +843,369 @@
     (print "  [OK] unused vector lanes hold zeros: HRTF delay line, pitch shift bins, crossover all-pass, compressor bands")
     0))
 
-;; C driver that runs seven kernels through startup silence, a one-sample impulse, silence, and a tone, over three channel
-;; layouts and three parameter schedules, then three inputs whose unused intermediate values leave the f32 range. The first pass checks the exception
-;; flags after every block; the second enables traps where the C library can.
-(def- fp-trap-src () -> str
-  (cat
-    "#define _GNU_SOURCE\n#include <fenv.h>\n#include <math.h>\n#include <signal.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n#include <unistd.h>\n"
-    "#define K(n) extern int32_t n##_init(void*,uint32_t); extern int32_t n##_param_set(void*,uint32_t,double); extern int32_t n##_process(void*,const float*const*,float*const*,uint32_t);\n"
-    "K(adsp_binaural_hrtf_48k) K(adsp_pitch_shift_s_48k) K(adsp_pitch_shift_m_48k) K(adsp_chorus_48k) K(adsp_flanger_48k) K(adsp_multiband_comp3_48k) K(adsp_w6_comp_lim)\n"
-    "extern int32_t adsp_binaural_hrtf_48k_table_set(void*,uint32_t,const float*,uint32_t);\n"
-    "#define EX (FE_INVALID|FE_DIVBYZERO|FE_OVERFLOW|FE_UNDERFLOW)\n"
-    "#define R(n,ci,fr,pid,a,b) {#n,n##_init,n##_param_set,n##_process,ci,fr,pid,a,b}\n"
-    "static const struct { const char *nm; int32_t (*init)(void*,uint32_t); int32_t (*pset)(void*,uint32_t,double);\n"
-    "  int32_t (*proc)(void*,const float*const*,float*const*,uint32_t); int ci, n; uint32_t pid; double a, b; } KS[] = {\n"
-    "  R(adsp_binaural_hrtf_48k,1,128,0,0,5), R(adsp_pitch_shift_s_48k,2,256,0,1.0,1.37), R(adsp_pitch_shift_m_48k,1,256,0,1.0,0.7), R(adsp_chorus_48k,2,128,0,0.8,9.0),\n"
-    "  R(adsp_flanger_48k,2,128,3,0.5,-0.9), R(adsp_multiband_comp3_48k,2,128,1,2.0,90.0), R(adsp_w6_comp_lim,2,128,1,4.0,20.0) };\n"
-    "static uint8_t SLAB[1048576] __attribute__((aligned(128)));\n"
-    "static float ATL[24*528], in[2][256], out[2][256]; static const char *g_ph = \"\", *g_nm = \"\"; static int g_traps;\n"
-    "static void say(const char *s) { if (write(2, s, strlen(s)) < 0) _exit(8); }\n"
-    "static void on_fpe(int sig) { (void)sig; say(\"SIGFPE in \"); say(g_nm); say(\" during \"); say(g_ph); say(\"\\n\"); _exit(9); }\n"
-    "static int traps(int on) {\n#if defined(__GLIBC__)\n  return (on ? feenableexcept(EX) : fedisableexcept(EX)) != -1;\n#else\n  (void)on; return 0;\n#endif\n}\n"
-    "static void start(int k, double p) { KS[k].init(SLAB, 48000); if (k == 0) adsp_binaural_hrtf_48k_table_set(SLAB, 0, ATL, 24*528); KS[k].pset(SLAB, KS[k].pid, p); g_nm = KS[k].nm; }\n"
-    "static int block(int k, int chan, const char *ph) {\n"
-    "  const float *ip[2] = {in[0], in[1]}; float *op[2] = {out[0], out[1]}; g_ph = ph;\n"
-    "  if (KS[k].ci == 2) for (int i = 0; i < KS[k].n; i++) in[1][i] = chan == 0 ? in[0][i] : chan == 1 ? 0.0f : -in[0][i];\n"
-    "  feclearexcept(FE_ALL_EXCEPT); if (g_traps) traps(1);\n"
-    "  int32_t rc = KS[k].proc(SLAB, ip, op, (uint32_t)KS[k].n); if (g_traps) traps(0);\n"
-    "  int f = fetestexcept(EX); if (!f && rc == 0) return 0;\n"
-    "  fprintf(stderr, \"%s during %s (channels %d): rc=%d%s%s%s%s\\n\", KS[k].nm, ph, chan, rc, f & FE_INVALID ? \" FE_INVALID\" : \"\", f & FE_DIVBYZERO ? \" FE_DIVBYZERO\" : \"\",\n"
-    "          f & FE_OVERFLOW ? \" FE_OVERFLOW\" : \"\", f & FE_UNDERFLOW ? \" FE_UNDERFLOW\" : \"\"); return 1;\n}\n"
-    "static int kernel(int k, int chan, int set) {\n"
-    "  start(k, set == 1 ? KS[k].b : KS[k].a);\n"
-    "  for (int b = 0; b < 36; b++) {\n"
-    "    const char *ph = b < 5 ? \"startup silence\" : b == 5 ? \"impulse\" : b < 20 ? \"silence after the impulse\" : \"tone\"; memset(in, 0, sizeof in);\n"
-    "    if (b == 5) { in[0][KS[k].n / 3] = 1.0f; if (set == 2) KS[k].pset(SLAB, KS[k].pid, KS[k].b); }\n"
-    "    if (b >= 20) for (int i = 0; i < KS[k].n; i++) in[0][i] = 0.5f * sinf((float)(b * KS[k].n + i) * 0.05f);\n"
-    "    if (block(k, chan, ph)) return 1;\n  }\n  return 0;\n}\n"
-    "static int probes(void) {\n"
-    "  /* Four huge samples where the window is almost zero: only a sum over the channel difference could overflow. */\n"
-    "  start(1, 1.0); memset(in, 0, sizeof in); for (int i = 252; i < 256; i++) in[0][i] = 1.2e38f;\n"
-    "  if (block(1, 1, \"huge samples\")) return 1;\n"
-    "  /* Steady level at ratio 1: most bins are so far below the peak that their squared energy, needed only when shifting, underflows. */\n"
-    "  start(1, 1.0); for (int b = 0; b < 9; b++) { for (int i = 0; i < 256; i++) in[0][i] = 0.1f; if (block(1, 1, \"steady level\")) return 1; }\n"
-    "  /* Tiny anti-phase tone at ratio 1: the imaginary part of the inverse FFT is unused rounding residue. */\n"
-    "  start(1, 1.0); for (int b = 0; b < 3; b++) { for (int i = 0; i < 256; i++) in[0][i] = (float)(1e-24 * sin(0.0713 * (b * 256 + i))); if (block(1, 2, \"tiny anti-phase tone\")) return 1; }\n"
-    "  return 0;\n}\n"
-    "int main(void) {\n"
-    "  signal(SIGFPE, on_fpe); for (int i = 0; i < 24*528; i++) ATL[i] = 0.3f * sinf((float)i * 1.7f);\n"
-    "  for (int pass = 0; pass < 2; pass++) {\n"
-    "    if (pass) { if (!traps(1)) break; traps(0); g_traps = 1; }\n"
-    "    for (int k = 0; k < 7; k++) for (int c = 0; c < 3; c++) for (int s = 0; s < 3; s++) if (kernel(k, c, s)) return 1;\n"
-    "    if (probes()) return 1;\n  }\n"
-    "  puts(g_traps ? \"FP_OK flags and traps\" : \"FP_OK flags only\"); return 0;\n}\n"))
+;; The program and ABI binary used by the studio quality checks.
+(struct StudioRun (dir str) (bin str) (program sc/Program) (rate i64) (table (list f64)))
 
-;; Write the C11 source of each program as `<tag><i>.c` and return the paths.
-(def- write-kernels ((tdir str) (tag str) (i i64) (ps (list sc/Program)) (acc (list str))) -> (list str) !fs
-  (if (null ps) (reverse acc)
-    (let ((path (sh/path-join tdir (cat tag (str i) ".c"))))
-      (write-file path (res/ok-val (c11/emit-c11 (car ps))))
-      (write-kernels tdir tag (fx+ i 1) (cdr ps) (cons path acc)))))
+;; Run one or more trials against the fused kernel.
+(def- play ((run StudioRun) (trials (list (list trace/Block)))) -> str (!io !fs !fs-ro !exec)
+  (trace/trace-native (studiorun-dir run) (list (studiorun-bin run)) "plain"
+    (studiorun-program run) (studiorun-rate run) (studiorun-table run) trials))
 
-;; Build and run the trap driver for one profile. `-ftrapping-math` stops compilers from evaluating a skipped branch early.
-(def- run-fp-traps ((tdir str) (cc str) (tag str) (flags (list str)) (ps (list sc/Program))) -> str (!io !fs !fs-ro !exec)
-  (let* ((drv (sh/path-join tdir "fp_trap.c")) (bin (sh/path-join tdir (cat "fp_trap_" tag)))
-         (_ (write-file drv (fp-trap-src)))
-         (rc (sh/exec-cmd (append (list cc "-std=gnu11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-ftrapping-math")
-                                  (append flags (cons drv (append (write-kernels tdir tag 0 ps nil) (list "-lm" "-o" bin))))) ""))
-         (_b (need (fx= (at rc 0) 0) (cat "fp-trap driver compile failed (" tag "):\n" (at rc 2))))
-         (r (sh/exec-cmd (list bin) ""))
-         (_r (need (and (fx= (at r 0) 0) (s/starts-with (at r 1) "FP_OK")) (cat "floating-point exception in a C11 kernel (" tag "): " (at r 2)))))
-    (s/trim (at r 1))))
+;; Build n elements in order without retaining recursive frames.
+(def- (series a) ((n i64) (f (fn (i64) a !pure)) (acc (list a))) -> (list a)
+  (if (fx= n 0) acc
+    (let ((i (fx- n 1))) (series i f (cons (funcall f i) acc)))))
 
-;; No C11 kernel of this suite may raise an invalid, divide-by-zero, overflow, or underflow exception on ordinary input,
-;; silence included: a host may run with those traps enabled.
-(def- test-fp-traps ((tdir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((cc (or (sh/which "clang") (sh/which "gcc") ""))
-         (_ (need (not (equal cc "")) "no C compiler found"))
-         (ps (lambda ((f bool)) -> (list sc/Program)
-               (list (nsp/binaural-hrtf-program 48000 24 1 f) (nsp/pitch-shift-program 48000 2 f) (nsp/pitch-shift-program 48000 1 f)
-                     (nst/chorus-program 48000 f) (nst/flanger-program 48000 f) (nst/multiband-comp3-program 48000 f) (kw2/w6-comp-lim f))))
-         (rf (run-fp-traps tdir cc "ft_f" (list "-mfma") (ps t)))
-         (ru (run-fp-traps tdir cc "ft_u" nil (ps nil))))
-    (print (cat "  [OK] C11 floating-point exceptions, 7 kernels, silence/impulse/silence/tone: fused " rf ", unfused " ru))
+;; Map small fixture tables in source order, including effectful checks.
+(def- (map-list a b !e) ((f (fn (a) b !e)) (xs (list a))) -> (list b) !e
+  (if (null xs) nil (cons (funcall f (car xs)) (map-list f (cdr xs)))))
+
+;; True when every fixture entry passes its predicate.
+(def- (all-p a) ((f (fn (a) bool !pure)) (xs (list a))) -> bool
+  (or (null xs) (and (funcall f (car xs)) (all-p f (cdr xs)))))
+
+;; Drop the setup blocks before the steady portion of a trial.
+(def- (drop a) ((xs (list a)) (n i64)) -> (list a)
+  (if (or (fx= n 0) (null xs)) xs (drop (cdr xs) (fx- n 1))))
+
+;; Sum absolute stereo-response differences one ear at a time.
+(def- distance ((x f64-vec) (y f64-vec) (i i64) (acc f64)) -> f64
+  (if (fx= i (len x)) acc
+    (distance x y (fx+ i 1) (f64+ acc (fabs64 (f64- (at x i) (at y i)))))))
+
+;; A PCM frame with the same signal in both channels.
+(def- stereo ((xs (list f64))) -> (list (list f64)) (list xs xs))
+
+;; Sample a continuous tone at the given radian step.
+(def- tone ((b i64) (n i64) (amp f64) (w f64)) -> (list f64)
+  (series n (lambda ((i i64)) -> f64 (f64* amp (mp/sin (f64* w (i2f (fx+ (fx* b n) i)))))) nil))
+
+;; Round the angle and sine to f32 for the original single-precision stress inputs.
+(def- tone-f32 ((b i64) (n i64) (amp f64) (w f64)) -> (list f64)
+  (series n (lambda ((i i64)) -> f64
+    (f64* (fe/f32-round amp) (fe/f32-round (mp/sin (fe/f32-round (f64* (fe/f32-round w)
+                                                   (i2f (fx+ (fx* b n) i)))))))) nil))
+
+;; Rad/sample at 48 kHz.
+(def- omega ((hz f64)) -> f64 (f64* hz 0.0001308996938995747))
+
+;; Seeded xorshift32 and signed, rounded f32 samples shared with the cross-backend fixtures.
+(def- noise ((n i64) (s i64) (amp f64) (acc (list f64))) -> (pair (list f64) i64)
+  (if (fx= n 0) (cons (reverse acc) s)
+    (let* ((x (fxand (fxxor s (fxshl s 13)) 4294967295))
+           (y (fxxor x (fxshr x 17)))
+           (z (fxand (fxxor y (fxshl y 5)) 4294967295))
+           (v (fe/f32-round (f64* (i2f (fx- (fxand z 65535) 32768)) amp))))
+      (noise (fx- n 1) z amp (cons v acc)))))
+
+;; Keep the generator continuous across blocks and set each block's parameter schedule.
+(def- noise-blocks ((count i64) (n i64) (seed i64) (scale f64) (mono bool) (i i64) (acc (list trace/Block))) -> (pair (list trace/Block) i64)
+  (if (fx= i count)
+    (cons (reverse acc) seed)
+    (let* ((r (noise n seed scale nil))
+           (xs (car r))
+           (params
+             (cond
+               (mono (list (cons 0 (i2f (fx* i 5)))))
+               ((fx= i 0) (list (cons 0 1.5)))
+               (t nil))))
+      (noise-blocks count n (cdr r) scale mono (fx+ i 1)
+        (cons (trace/make-Block n params (if mono (list xs) (list xs (negated xs nil)))) acc)))))
+
+;; Compare squared L2 error and energy of two response channels.
+(def- l2 ((a f64-vec) (b f64-vec) (i i64) (e f64) (r f64)) -> (pair f64 f64)
+  (if (fx= i (len a)) (cons e r)
+    (let* ((v (at b i)) (d (f64- (at a i) v)))
+      (l2 a b (fx+ i 1) (f64+ e (f64* d d)) (f64+ r (f64* v v))))))
+
+;; Measure the slot tie, impulse reproduction, signed zero and the 64-frame interrupted transition.
+(def- check-hrtf ((run StudioRun)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((z (series 128 (lambda ((i i64)) -> f64 0.0) nil))
+         (imp (lambda ((at i64)) -> (list f64) (series 128 (lambda ((i i64)) -> f64 (if (fx= i at) 1.0 0.0)) nil)))
+         (init (lambda ((v f64)) -> trace/Block (trace/make-Block 128 (list (cons 0 v)) (list z))))
+         (tap (lambda ((at i64)) -> trace/Block (trace/make-Block 128 nil (list (funcall imp at)))))
+         (tail (trace/make-Block 128 nil (list z)))
+         (a (list (funcall init (fb 1056964607)) (funcall tap 16) tail))
+         (b (list (funcall init (fb 1056964608)) (funcall tap 16) tail))
+         (c (list (funcall tap 0) tail))
+         (nz (trace/make-Block 128 nil (list (series 128 (lambda ((i i64)) -> f64 (fb 2147483648)) nil))))
+         (hot (series 64 (lambda ((i i64)) -> f64 16.0) nil))
+         (d (list nz nz (trace/make-Block 64 (list (cons 0 6.0)) (list hot))
+                        (trace/make-Block 64 (list (cons 0 18.0)) (list hot))))
+         (sweep (series 8 (lambda ((i i64)) -> trace/Block
+                   (trace/make-Block 128 (list (cons 0 (i2f (fx* i 3)))) (list (tone-f32 i 128 0.4 0.11)))) nil))
+         (out (play run (list a b c d)))
+         (os (trace/trace-outputs out (append a b c d) 0))
+         (u (nth 2 os)) (v (nth 5 os))
+         (hrir (res/ok-val (hs/synth-hrir 0.0 0.0 1.0 48000 128)))
+         (ir-out (nth 7 os))
+         (left (l2 (car ir-out) (car hrir) 0 0.0 0.0))
+         (right (l2 (cdr ir-out) (cdr hrir) 0 0.0 0.0))
+         (seam (drop os 10)))
+    (need (f64-ge (f64+ (distance (car u) (car v) 0 0.0) (distance (cdr u) (cdr v) 0 0.0)) 1e-4) "HRTF half-way values selected the same direction")
+    (need (f64-le (f64+ (car left) (car right)) (f64* 4e-10 (f64+ (f64+ (cdr left) (cdr right)) 1e-18)))
+          "HRTF relative L2 error exceeds 2e-5")
+    (need (and (all-p (lambda ((x f64)) -> bool (fx= (fe/f32-bits x) 0))
+                     (series 128 (lambda ((i i64)) -> f64 (at (car (nth 9 os)) i)) nil))
+               (all-p (lambda ((x f64)) -> bool (fx= (fe/f32-bits x) 0))
+                     (series 128 (lambda ((i i64)) -> f64 (at (cdr (nth 9 os)) i)) nil)))
+          "HRTF negative silence did not produce +0.0")
+    (need (all-p (lambda ((lr (pair f64-vec f64-vec))) -> bool (bounded-stereo lr 1024.0)) seam)
+          "HRTF 64-frame seam or maximum input exceeded the pointwise bound")
+    (need (all-p (lambda ((lr (pair f64-vec f64-vec))) -> bool (bounded-stereo lr 3.4028234663852886e38))
+               (trace/trace-outputs (play run (list sweep)) sweep 0))
+          "HRTF direction sweep produced non-finite output")
     0))
+
+;; Require both channels to stay finite and inside the stated magnitude bound.
+(def- bounded-stereo ((lr (pair f64-vec f64-vec)) (bound f64)) -> bool
+  (all-p (lambda ((i i64)) -> bool (and (f64-le (fabs64 (at (car lr) i)) bound)
+                                    (f64-le (fabs64 (at (cdr lr) i)) bound)))
+       (series (len (car lr)) (lambda ((i i64)) -> i64 i) nil)))
+
+;; Pitch-shifter input is a continuous sine with a selectable right-channel fixture.
+(def- pv-tone ((hz f64) (ratio f64) (right i64) (reversal bool)) -> (list trace/Block)
+  (series 32
+    (lambda ((b i64)) -> trace/Block
+      (let* ((w (omega hz)) (l (tone b 256 0.5 w))
+             (r (case right
+                  (0 (negated l nil))
+                  (1 (series 256 (lambda ((i i64)) -> f64 (f64* 0.5 (mp/cos (f64* w (i2f (fx+ (fx* b 256) i)))))) nil))
+                  (else (series 256 (lambda ((i i64)) -> f64 0.0) nil))))
+             (p (cond ((or (fx= b 0) (and reversal (fx= b 26))) (list (cons 0 ratio)))
+                      ((and reversal (fx= b 24)) (list (cons 0 1.0)))
+                      (t nil))))
+        (trace/make-Block 256 p (list l r)))) nil))
+
+;; Copy a steady, 4096-sample window from the left output (blocks 8 through 23).
+(def- pv-window ((os (list (pair f64-vec f64-vec)))) -> f64-vec
+  (let ((blocks (apply vec (drop os 8))))
+    (f64v (series 4096 (lambda ((i i64)) -> f64 (at (car (at blocks (fx/ i 256))) (fxand i 255))) nil))))
+
+;; Find the strongest sampled frequency and its unscaled DFT energy.
+(def- spectral-peak ((v f64-vec) (f f64) (end f64) (step f64) (best (pair f64 f64))) -> (pair f64 f64)
+  (if (f64> f end) best
+    (let ((e (dft-mag2-loop v 0 (len v) (omega f) 0.0 0.0)))
+      (spectral-peak v (f64+ f step) end step (if (f64> e (cdr best)) (cons f e) best)))))
+
+;; Compare the unity output to exact f32 input delayed by four hops, after the startup period.
+(def- check-unity ((run StudioRun) (bs (list trace/Block))) -> bool (!io !fs !fs-ro !exec)
+  (let* ((o (apply vec (trace/trace-outputs (play run (list bs)) bs 0))) (ins (apply vec bs)))
+    (all-p (lambda ((b i64)) -> bool
+           (if (fx< b 6) t
+             (let ((want (f64v (car (trace/block-inputs (at ins (fx- b 4))))))
+                   (got (car (at o b))))
+               (all-p (lambda ((i i64)) -> bool (f64-le (fabs64 (f64- (at got i) (fe/f32-round (at want i)))) 1e-4))
+                    (series 256 (lambda ((i i64)) -> i64 i) nil)))))
+         (series 16 (lambda ((i i64)) -> i64 i) nil))))
+
+;; Check reconstruction, ratio/purity, exact antiphase over the reversal, and reset determinism.
+(def- check-pv ((run StudioRun)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((unity (series 16 (lambda ((b i64)) -> trace/Block
+                   (let ((x (series 256 (lambda ((i i64)) -> f64
+                             (let ((k (i2f (fx+ (fx* b 256) i))))
+                               (f64+ (f64+ (f64* 0.35 (mp/sin (f64* 0.07 k))) (f64* 0.2 (mp/cos (f64* 0.19 k)))) 0.1))) nil)))
+                     (trace/make-Block 256 nil (list x (negated x nil))))) nil))
+         (noise (car (noise-blocks 16 256 314159265 (f64/ (fe/f32-round 0.4) 32768.0) nil 0 nil)))
+         (broad (map-list (lambda ((b trace/Block)) -> trace/Block
+                       (trace/make-Block 256 (list (cons 0 1.0)) (stereo (car (trace/block-inputs b))))) noise))
+         (rev (pv-tone 440.0 1.5 0 t))
+         (os (trace/trace-outputs (play run (list rev)) rev 0))
+         (peak (spectral-peak (pv-window os) 600.0 720.0 1.0 (cons 0.0 -1.0)))
+         (f77 (series 12 (lambda ((b i64)) -> trace/Block
+                        (let ((x (series 256 (lambda ((i i64)) -> f64
+                                   (let ((w (f64* 0.006135923151542565 (i2f (fx+ (fx* b 256) i)))))
+                                     (f64* 0.25 (f64+ (mp/cos (f64* 20.0 w)) (mp/sin (f64* 22.0 w)))))) nil)))
+                          (trace/make-Block 256 (if (fx= b 0) (list (cons 0 0.5)) nil) (stereo x)))) nil))
+         (reset (play run (list f77 f77))) (half (fx/ (len reset) 2)))
+    (need (check-unity run unity) "PV tonal unity error exceeds 1e-4")
+    (need (check-unity run broad) "PV broadband unity error exceeds 1e-4")
+    (need (all-p (lambda ((lr (pair f64-vec f64-vec))) -> bool
+                 (all-p (lambda ((i i64)) -> bool (f64= (f64+ (at (car lr) i) (at (cdr lr) i)) 0.0))
+                      (series 256 (lambda ((i i64)) -> i64 i) nil))) os) "PV antiphase changed across four-hop reversal")
+    (need (f64-le (fabs64 (f64- (car peak) 660.0)) 3.3) "PV 440 Hz pitch error exceeds 0.5%")
+    (need (equal (sub reset 0 half) (sub reset half (len reset))) "PV F77 equal-energy reset changed output bits")
+    (need (all-p (lambda ((lr (pair f64-vec f64-vec))) -> bool (bounded-stereo lr 3.4028234663852886e38))
+               (trace/trace-outputs reset (append f77 f77) 0)) "PV F77 produced non-finite output")
+    (map-list (lambda ((r (pair f64 i64))) -> bool (check-pv-ratio run (car r) (cdr r)))
+         (list (cons 0.5 0) (cons 0.75 1) (cons 1.5 2) (cons 2.0 0)))
+    0))
+
+;; Check pitch and 40 dB purity for one ratio, including quadrature and null right-channel fixtures.
+(def- check-pv-ratio ((run StudioRun) (ratio f64) (right i64)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((bs (pv-tone 1500.0 ratio right nil))
+         (v (pv-window (trace/trace-outputs (play run (list bs)) bs 0)))
+         (want (f64* 1500.0 ratio))
+         (p (spectral-peak v (f64* want 0.96) (f64* want 1.04) 0.5 (cons 0.0 -1.0)))
+         (e (f64/ (cdr p) 2048.0)) (total (energy v 0 0.0)))
+    (and (need (f64-le (fabs64 (f64- (car p) want)) (f64* want 0.005)) (cat "PV pitch error at ratio " (str ratio)))
+         (need (f64-ge (f64+ e 1e-18) (f64* 1e4 (f64+ (fabs64 (f64- total e)) 1e-18)))
+               (cat "PV purity below 40 dB at ratio " (str ratio))))))
+
+;; Sum squares, keeping the analysis in f64.
+(def- energy ((v f64-vec) (i i64) (acc f64)) -> f64
+  (if (fx= i (len v)) acc
+    (let ((x (at v i))) (energy v (fx+ i 1) (f64+ acc (f64* x x))))))
+
+;; Measure output energy from both channels.
+(def- stereo-energy ((os (list (pair f64-vec f64-vec))) (acc f64)) -> f64
+  (if (null os) acc
+    (let ((lr (car os)))
+      (stereo-energy (cdr os) (f64+ acc (f64+ (energy (car lr) 0 0.0) (energy (cdr lr) 0 0.0)))))))
+
+;; Measure the LR4 sum at five exact-cycle frequencies with gain reduction bypassed.
+(def- check-lr4 ((run StudioRun)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((bypass (map-list (lambda ((i i64)) -> (pair i64 f64) (cons i 1.0)) (list 0 1 4 5 6 9 10 11 14 15))))
+    (map-list (lambda ((hz f64)) -> bool
+           (let* ((bs (series 100 (lambda ((b i64)) -> trace/Block
+                                    (trace/make-Block 128 (if (fx= b 0) bypass nil) (stereo (tone b 128 0.25 (omega hz))))) nil))
+                  (out (drop (trace/trace-outputs (play run (list bs)) bs 0) 25))
+                  (ratio (f64/ (stereo-energy out 0.0) 600.0))
+                  (db (fabs64 (f64* 4.342944819032518 (mp/log ratio)))))
+             (need (f64-le db 0.05) (cat "LR4 flatness at " (str hz) " Hz: " (str db) " dB"))))
+         (list 100.0 250.0 800.0 2500.0 8000.0)))
+  0)
+
+;; Check the wet/dry effect outputs under the original modulation tone and reverb pulse.
+(def- check-modulated ((run StudioRun) (verb bool)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((bs (series (if verb 16 8) (lambda ((b i64)) -> trace/Block
+                    (trace/make-Block 128 nil
+                      (if verb
+                        (stereo (series 128 (lambda ((i i64)) -> f64 (if (and (fx= b 0) (fx< i 16)) 0.8 0.0)) nil))
+                        (list (tone b 128 0.4 0.09)
+                              (series 128 (lambda ((i i64)) -> f64 (f64* 0.4 (mp/cos (f64* 0.11 (i2f (fx+ (fx* b 128) i)))))) nil))))) nil))
+         (os (trace/trace-outputs (play run (list bs)) bs 0)))
+    (need (and (f64-ge (stereo-energy os 0.0) 1e-3)
+               (all-p (lambda ((lr (pair f64-vec f64-vec))) -> bool (bounded-stereo lr 3.4028234663852886e38)) os))
+          "studio effect produced silence or non-finite output")
+    0))
+
+;; Generate startup silence, impulse, recovery and tone for one layout and parameter schedule.
+(def- fp-trial ((n i64) (ni i64) (pid i64) (a f64) (b f64) (layout i64) (schedule i64)) -> (list trace/Block)
+  (series 36 (lambda ((i i64)) -> trace/Block
+    (let ((x (if (fx>= i 20) (tone-f32 i n 0.5 0.05)
+               (series n (lambda ((j i64)) -> f64 (if (and (fx= i 5) (fx= j (fx/ n 3))) 1.0 0.0)) nil))))
+      (trace/make-Block n
+        (cond ((fx= i 0) (list (cons pid (if (fx= schedule 1) b a))))
+              ((and (fx= i 5) (fx= schedule 2)) (list (cons pid b))) (t nil))
+        (fp-layout n ni layout x)))) nil))
+
+;; Map a probe signal to mono, in-phase, left-only, or antiphase input.
+(def- fp-layout ((n i64) (ni i64) (layout i64) (x (list f64))) -> (list (list f64))
+  (if (fx= ni 1) (list x)
+    (list x (case layout
+              (0 x)
+              (1 (series n (lambda ((i i64)) -> f64 0.0) nil))
+              (else (negated x nil))))))
+
+;; Three extreme unity-pitch fixtures expose spurious overflow or underflow in unused calculations.
+(def- fp-pv-probes () -> (list (list trace/Block))
+  (map-list (lambda ((kind i64)) -> (list trace/Block)
+         (series (case kind (0 1) (1 9) (else 3))
+           (lambda ((b i64)) -> trace/Block
+             (let ((x (case kind
+                        (0 (series 256 (lambda ((i i64)) -> f64 (if (fx>= i 252) 1.2e38 0.0)) nil))
+                        (1 (series 256 (lambda ((i i64)) -> f64 0.1) nil))
+                        (else (tone b 256 1e-24 0.0713)))))
+               (trace/make-Block 256 (if (fx= b 0) (list (cons 0 1.0)) nil)
+                 (fp-layout 256 2 (if (fx= kind 2) 2 1) x)))) nil))
+       (list 0 1 2)))
+
+;; Check real host flags with traps masked, then again with traps enabled when supported.
+(def- check-fp ((dir str) (bin str) (p sc/Program) (table (list f64))
+                (pid i64) (a f64) (b f64) (pv bool)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((k (sc/program-kernel p)) (n (ir/kernel-max-frames k)) (ni (ir/kernel-chans-in k))
+         (plans (series 9 (lambda ((i i64)) -> (list trace/Block) (fp-trial n ni pid a b (fx/ i 3) (fxmod i 3))) nil))
+         (trials (if pv (append plans (fp-pv-probes)) plans)))
+    (trace/trace-native dir (list bin) "flags" p 48000 table trials)
+    (trace/trace-native dir (list bin) "traps" p 48000 table trials)
+    0))
+
+;; Parameter excursion used in the host floating-point check.
+(struct FpCase (id i64) (a f64) (b f64) (pv bool))
+
+;; Program pair, optional parity trace and DSP assertions tied to the fused kernel.
+(struct StudioCase (fused sc/Program) (unfused sc/Program) (rate i64) (table (list f64)) (blocks (list trace/Block))
+  (fp (? FpCase)) (quality i64))
+
+;; Run a real kernel's fused and unfused profiles, comparing exact sample bytes on the available engines.
+(def- run-studio-case ((dir str) (driver str) (arm (? str)) (qemu (? str)) (node (? str)) (c StudioCase))
+    -> i64 (!io !fs !fs-ro !exec)
+  (let* ((pf (studiocase-fused c)) (pu (studiocase-unfused c))
+         (rate (studiocase-rate c)) (table (studiocase-table c)) (bs (studiocase-blocks c))
+         (name (ir/kernel-name (sc/program-kernel pf)))
+         (f (trace/native-kernel dir driver "c11" pf))
+         (run (make-StudioRun dir f pf rate table)))
+    (case (studiocase-quality c)
+      (1 (check-hrtf run)) (2 (check-pv run)) (3 (check-modulated run nil))
+      (4 (check-lr4 run)) (5 (check-modulated run t)) (else 0))
+    (need (or (null bs)
+              (let ((out (play run (list bs))))
+                (all-p (lambda ((lr (pair f64-vec f64-vec))) -> bool (bounded-stereo lr 3.4028234663852886e38))
+                       (trace/trace-outputs out bs 0))))
+          (cat name " parity trace produced non-finite output"))
+    (if-some (fp (studiocase-fp c))
+      (check-fp dir f pf (fp-table table) (fpcase-id fp) (fpcase-a fp) (fpcase-b fp) (fpcase-pv fp))
+      0)
+    (if-some ((emulator qemu) (target arm))
+      (if (null bs) nil
+        (let ((bin (trace/native-kernel dir target "a64" pf)))
+          (need (equal (play run (list bs)) (trace/trace-native dir (list emulator bin) "plain" pf rate table (list bs)))
+                (cat name " fused C11/AArch64 sample mismatch"))))
+      nil)
+    (let ((u (trace/native-kernel dir driver "c11" pu)))
+      (if-some (fp (studiocase-fp c))
+        (check-fp dir u pu (fp-table table) (fpcase-id fp) (fpcase-a fp) (fpcase-b fp) (fpcase-pv fp))
+        0)
+      (if-some (engine node)
+        (or (null bs)
+            (need (equal (trace/trace-native dir (list u) "plain" pu rate table (list bs))
+                         (trace/trace-wasm dir engine pu rate table (list bs)))
+                  (cat name " unfused C11/Wasm sample mismatch")))
+        nil))
+    0))
+
+;; Hostile FP input uses the original dense synthetic atlas rather than the binaural fixture.
+(def- fp-table ((table (list f64))) -> (list f64)
+  (if (null table) nil (tone-f32 0 (len table) 0.3 1.7)))
+
+;; Run the studio quality, host fenv, and 0-ULP checks across the original kernel matrix.
+(def- test-studio-backends ((dir str) (f (list sc/Program)) (u (list sc/Program))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((driver (trace/build-driver dir "x86-64-linux"))
+         (qemu (find-qemu-with-cross-gcc "spatial_studio_test"))
+         (arm (if (null qemu) nil (trace/build-driver dir "aarch64-linux")))
+         (node (sh/which "node"))
+         (atlas (res/ok-val (hs/build-default-hrtf-atlas 48000 1)))
+         (scale (f64/ (fe/f32-round 0.3) 32768.0))
+         (h (noise-blocks 4 128 1234567 scale t 0 nil))
+         (pv (car (noise-blocks 8 256 (cdr h) scale nil 0 nil)))
+         (loop-in (map-list (lambda ((xs (list f64))) -> (list f64) (take-128 xs 128 nil))
+                            (trace/block-inputs (nth 7 pv))))
+         (st (series 4 (lambda ((i i64)) -> trace/Block (trace/make-Block 128 nil loop-in)) nil))
+         (fp (list (make-FpCase 0 0.0 5.0 nil) (make-FpCase 0 1.0 1.37 t) (make-FpCase 0 0.8 9.0 nil)
+                   (make-FpCase 3 0.5 -0.9 nil) (make-FpCase 1 2.0 90.0 nil) nil))
+         (parity (list (car h) pv st st st st)))
+    (map-list
+      (lambda ((i i64)) -> i64
+        (run-studio-case dir driver arm qemu node
+          (make-StudioCase (nth i f) (nth i u) (if (fx= i 5) 44100 48000) (if (fx= i 0) atlas nil)
+            (nth i parity) (nth i fp) (nth i '(1 2 3 3 4 5)))))
+      '(0 1 2 3 4 5))
+    (run-studio-case dir driver nil nil nil
+      (make-StudioCase (nsp/pitch-shift-program 48000 1 t) (nsp/pitch-shift-program 48000 1 nil)
+        48000 nil nil (make-FpCase 0 1.0 0.7 nil) 0))
+    (run-studio-case dir driver nil nil nil
+      (make-StudioCase (kw2/w6-comp-lim t) (kw2/w6-comp-lim nil) 48000 nil nil (make-FpCase 1 4.0 20.0 nil) 0))
+    (print "  [OK] HRTF direction ties/impulse/seam, PV unity/ratios/purity/reversal/reset, LR4 flatness and studio effect stability")
+    (print "  [OK] C11 floating-point flags checked for seven kernels, both profiles")
+    (if (null node) (print "  [SKIP] spatial_studio_test (wasm32): node not found")
+        (print "  [OK] C11 unfused == Wasm32 (Node), 0 ULP across all six kernels"))
+    (if (null qemu) nil (print "  [OK] C11 fused == AArch64 NEON, 0 ULP across all six kernels"))
+    0))
+
+;; Limit the reused stereo parity input to the 128-frame kernels' block size.
+(def- take-128 ((xs (list f64)) (left i64) (acc (list f64))) -> (list f64)
+  (if (fx= left 0) (reverse acc) (take-128 (cdr xs) (fx- left 1) (cons (car xs) acc))))
 
 ;; Main test entrypoint.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
@@ -1176,8 +1235,6 @@
          (_5 (verify-program-all-backends "mbcomp3_48k" p-mb-f p-mb-u))
          (_6 (verify-program-all-backends "freeverb_44k" p-rv-f p-rv-u)))
     (sh/with-temp-dir "adsp_spatial_studio"
-      (lambda ((tdir str)) -> i64
-        (progn
-          (test-fp-traps tdir)
-          (run-native-and-a64-oracle tdir p-hrtf-f p-pv-f p-ch-f p-fl-f p-mb-f p-rv-f
-                                     p-hrtf-u p-pv-u p-ch-u p-fl-u p-mb-u p-rv-u))))))
+      (lambda ((dir str)) -> i64
+        (test-studio-backends dir (list p-hrtf-f p-pv-f p-ch-f p-fl-f p-mb-f p-rv-f)
+                                  (list p-hrtf-u p-pv-u p-ch-u p-fl-u p-mb-u p-rv-u))))))

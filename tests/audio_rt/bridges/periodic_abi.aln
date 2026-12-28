@@ -1,21 +1,20 @@
-;;; tests/audio_rt/bridges/periodic_abi.aln -- the C ABI that tests/audio_rt/linux_rt_driver.aln relies on, as data.
-;;; The driver looks up every struct offset here, and tests/audio_rt/linux_rt_test.aln renders the same
-;;; rows as a C unit that checks them against the real headers, so the offsets the driver uses are
+;;; tests/audio_rt/bridges/periodic_abi.aln -- the C ABI shared by the periodic test drivers, as data.
+;;; The drivers look up struct offsets here, and tests/audio_rt/linux_rt_test.aln renders the same
+;;; rows as a C unit that checks them against the real headers, so the offsets the drivers use are
 ;;; the ones C checked. That unit also holds the two things Alien can't supply. The emitted kernels have
 ;;; hidden visibility, so `dlsym` can't find them, and only C can take their addresses. The bad callback
 ;;; has to reach `malloc` on the harness's own thread, which no Alien callback can (see the driver).
 ;;; Both go in real `adsp_kernel_ops_t` values, which makes C check every signature too.
 
 (module bridges.periodic_abi
-  (export c-unit field-count kernel-slots offset-of size-of struct-count)
+  (export c-unit cfg-off event-fields field-count kernel-slots offset-of ops-off res-off size-of struct-count)
 
-
-  (type abi-field (pair str (pair i64 i64)))
+  (type abi-field (tuple str i64 i64))
   (type abi-struct (pair str (pair i64 (list abi-field))))
 
   ;; One field row: its name, byte offset, and byte size.
   (def- fld ((name str) (off i64) (size i64)) -> abi-field
-    (cons name (cons off size)))
+    (vec name off size))
 
   ;; Every struct the driver packs or reads: its C type, total size, and the fields it touches.
   (def- structs () -> (list abi-struct)
@@ -58,7 +57,7 @@
   ;; Find the offset of `name` among `xs`, failing on a field the C unit doesn't check.
   (def- field-off ((name str) (xs (list abi-field))) -> i64
     (cond ((null xs) (error (cat "periodic_abi: unchecked C field " name)))
-          ((equal (car (car xs)) name) (car (cdr (car xs))))
+          ((equal (at (car xs) 0) name) (at (car xs) 1))
           (t (field-off name (cdr xs)))))
 
   ;; Total byte size of C type `ty`.
@@ -68,6 +67,19 @@
   ;; Byte offset of field `name` in C type `ty`.
   (def offset-of ((ty str) (name str)) -> i64
     (field-off name (cdr (cdr (struct-of ty (structs))))))
+
+  ;; Byte offset in the kernel vtable.
+  (def ops-off ((name str)) -> i64 (offset-of "adsp_kernel_ops_t" name))
+
+  ;; Byte offset in the harness config.
+  (def cfg-off ((name str)) -> i64 (offset-of "adsp_periodic_cfg_t" name))
+
+  ;; Byte offset in the harness result.
+  (def res-off ((name str)) -> i64 (offset-of "adsp_periodic_result_t" name))
+
+  ;; Native event field rows used by the C layout checks.
+  (def event-fields () -> (list (tuple str i64 i64))
+    (cdr (cdr (struct-of "struct adsp_event" (structs)))))
 
   ;; Add up the field counts of `xs`.
   (def- count-fields ((xs (list abi-struct)) (n i64)) -> i64
@@ -93,9 +105,9 @@
       (cat (c-assert (cat "sizeof(" ty ") == " (str (fx+ (car (cdr s)) d-size))) (cat "sizeof " ty))
            (render-all
              (lambda ((f abi-field)) -> str
-                    (let ((nm (car f)))
-                      (cat (c-assert (cat "offsetof(" ty ", " nm ") == " (str (fx+ (car (cdr f)) d-off))) (cat "offsetof " ty "." nm))
-                           (c-assert (cat "sizeof(((" ty " *)0)->" nm ") == " (str (fx+ (cdr (cdr f)) d-size)))
+                    (let ((nm (at f 0)))
+                      (cat (c-assert (cat "offsetof(" ty ", " nm ") == " (str (fx+ (at f 1) d-off))) (cat "offsetof " ty "." nm))
+                           (c-assert (cat "sizeof(((" ty " *)0)->" nm ") == " (str (fx+ (at f 2) d-size)))
                                      (cat "sizeof " ty "." nm)))))
                   (cdr (cdr s))))))
 
@@ -123,7 +135,6 @@
                         (str (len slots)))
                    "kernel slot count")
          (c-bad-process)
-         "const adsp_kernel_ops_t *adsp_lrt_kernel(int32_t kind);\n"
          "const adsp_kernel_ops_t *adsp_lrt_kernel(int32_t kind) {\n  static const adsp_kernel_ops_t t[] = {\n"
          (render-all (lambda ((k str)) -> str (c-kernel k (cat k "_process") slots)) (kernels))
          (c-kernel (car (kernels)) "adsp_lrt_bad_process" slots)

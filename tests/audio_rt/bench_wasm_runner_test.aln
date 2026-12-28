@@ -14,6 +14,8 @@
 (import audio_rt.kernels_w1 :as kw1)
 (import audio_rt.kernels_w2 :as kw2)
 (import audio_rt.sched :as sc)
+(import audio_rt.wasm_enc :as we)
+(import crypto :only (hex-decode))
 (import result :as res)
 (import sh :as sh)
 (import sjson :as j)
@@ -497,11 +499,14 @@
           "-fno-fast-math" "-DADSP_FUSED=0" "-fno-exceptions" "-fno-rtti" "-nostdlib" "-c" source "-o" object)
     ""))
 
-;; True when clang++ can compile two lines for wasm32 with SIMD128. Only a failure here may skip the engine checks.
-(def- wasm32-clang-p ((ctx Ctx)) -> bool (!fs !fs-ro !exec)
-  (let ((source (work ctx "probe.cc")))
-    (write-file source "#include <wasm_simd128.h>\nextern \"C\" v128_t probe(v128_t x) { return x; }\n")
-    (fx= (at (compile-wasm source (work ctx "probe.o")) 0) 0)))
+;; Compile a SIMD128 intrinsic separately so comparator build failures still fail the suite.
+(def- wasm32-simd128-clang-p () -> bool (!fs-ro !exec)
+  (if-some (clang (sh/which "clang++"))
+    (let ((r (sh/exec-cmd (list clang "--target=wasm32" "-msimd128" "-std=c++17" "-nostdlib"
+                               "-x" "c++" "-c" "-" "-o" "/dev/null")
+                          "#include <wasm_simd128.h>\nv128_t probe(v128_t a, v128_t b) { return wasm_i32x4_add(a, b); }\n")))
+      (fx= (at r 0) 0))
+    nil))
 
 ;; Compile the C++ comparators, which must succeed.
 (def- compile-comparators ((ctx Ctx)) -> bool (!io !fs-ro !exec)
@@ -731,11 +736,30 @@
        "073a05066d656d6f72790200" "04696e69740000" "0770726f636573730000" "0c696f5f696e5f6f66667365740001"
        "0d696f5f6f75745f6f66667365740002" "0a120304004100" "0b" "05004180080b" "05004180200b"))
 
-;; Comparators that do nothing.
-(def- idle-cc () -> str
-  (cat "#define IDLE(name) extern \"C\" __attribute__((visibility(\"default\"))) void name() {}\n"
-       "IDLE(cpp_w1_biquad8_scalar) IDLE(cpp_w2_svf16_scalar) IDLE(cpp_w2_svf16_simd)\n"
-       "IDLE(cpp_w3_synth64_scalar) IDLE(cpp_w3_synth64_simd) IDLE(cpp_w6_comp_lim_scalar)\n"))
+;; Relocatable Wasm fixture with six defined function symbols and empty function bodies.
+(def- idle-symbols ((names (list str)) (i i64)) -> str
+  (if (null names) ""
+    (cat (sub (bytes-u32 0) 0 2) (we/u32-leb i) (we/wasm-name (car names)) (idle-symbols (cdr names) (fx+ i 1)))))
+
+;; Write the linking symbol table that the benchmark uses to expose the functions.
+(def- idle-object () -> str
+  (let* ((names (list "cpp_w1_biquad8_scalar" "cpp_w2_svf16_scalar" "cpp_w2_svf16_simd"
+                     "cpp_w3_synth64_scalar" "cpp_w3_synth64_simd" "cpp_w6_comp_lim_scalar"))
+         (symbols (cat (we/u32-leb (len names)) (idle-symbols names 0)))
+         (empty (res/ok-val (hex-decode "02000b"))))
+    (cat (res/ok-val (hex-decode "0061736d01000000"))
+         (we/wasm-sec 1 (res/ok-val (hex-decode "01600000")))
+         (we/wasm-sec 3 (res/ok-val (hex-decode "06000000000000")))
+         (we/wasm-sec 10 (cat (we/u32-leb (len names)) empty empty empty empty empty empty))
+         (we/wasm-sec 0 (cat (we/wasm-name "linking") (we/u32-leb 2) (we/wasm-sec 8 symbols))))))
+
+;; Give each benchmark arm the same inert Wasm ABI.
+(def- write-idle-kernels ((ctx Ctx) (waves (list str)) (bytes str)) -> bool !fs
+  (if (null waves) t
+    (let ((prefix (cat "idle/w" (car waves))))
+      (write-file (work ctx (cat prefix "_u.wasm")) bytes)
+      (write-file (work ctx (cat prefix "_s.wasm")) bytes)
+      (write-idle-kernels ctx (cdr waves) bytes))))
 
 ;; The largest counts, 10000000 iterations in 20 rounds, return 350 MB of times and pass. The kernels do nothing, the
 ;; engine makes one call per batch instead of 64 or 16, and each batch takes 0.5 ms on its clock.
@@ -743,21 +767,15 @@
   (let* ((dir (work ctx "idle")) (counts (list "10000000" "0" "20"))
          (_d (sh/mkdir-p dir))
          (_c (write-file (work ctx "even.cjs") "let now = 0;\nperformance.now = () => (now += 0.5);\n"))
-         (_i (write-file (work ctx "idle.cc") (idle-cc)))
+         (_i (write-file (work ctx "idle/cpp.o") (idle-object)))
          (_s (write-file (work ctx "idle/spec.json")
                (swap (spec-text (cat dir "/")) (j/encode (cat dir "/refs.txt")) "null")))
-         (built (compile-wasm (work ctx "idle.cc") (work ctx "idle/cpp.o")))
-         (made (sh/exec-timeout 60 nil
-                 (list (ctx-node ctx) "-e"
-                       (cat "for (const w of [1, 2, 3, 6]) for (const m of 'us') require('fs').writeFileSync("
-                            "`${process.argv[1]}/w${w}_${m}.wasm`, process.argv[2], 'hex')")
-                       dir (idle-hex)) ""))
+         (_w (write-idle-kernels ctx (list "1" "2" "3" "6") (res/ok-val (hex-decode (idle-hex)))))
          (_e (script (work ctx "brief")
                      (cat "sed -i 's/\"calls\":[0-9]*,\"arms\"/\"calls\":1,\"arms\"/' job.json\nexec "
                           (quoted (ctx-node ctx)) " -r " (quoted (work ctx "even.cjs")) " \"$@\"")))
          (want (calculated ctx "even.cjs" dir (cat "node-v" (version-of (ctx-node ctx))) counts)))
-    (and (chk (and (fx= (at built 0) 0) (fx= (at made 0) 0)) (cat "idle kernels: " (at built 2) (at made 2)))
-         (expect-report "largest counts"
+    (and (expect-report "largest counts"
            (run ctx (inside ctx) "/" nil
                 (append (list "--engine" (work ctx "brief") (work ctx "idle/spec.json")) counts))
            (swap want "\"ref_verified\": true" "\"ref_verified\": false"))
@@ -944,7 +962,7 @@
        (check-statistics ctx)
        (check-ref-text ctx)
        (write-fixtures ctx)
-       (if (not (wasm32-clang-p ctx))
+       (if (not (wasm32-simd128-clang-p))
          (progn (print "[SKIP] bench_wasm_runner: no clang++ with a wasm32 simd128 target") t)
          (and (compile-comparators ctx)
               (make-home ctx)

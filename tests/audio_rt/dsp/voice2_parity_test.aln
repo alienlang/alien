@@ -3,19 +3,19 @@
 ;;;      (`AdaptiveModeLevelEstimator`, `NoiseLevelEstimator`, `AdaptiveDigitalGainApplier`, `Limiter`) and
 ;;;      verifies >= 60 dB difference SNR across 16, 32, and 48 kHz over 300 frames with a pinned speech
 ;;;      probability stream (docs/ALIEN-AUDIO-DSP-DESIGN.md section 10.4).
-;;;   2. W9 PFDAF Echo Canceller: verifies > 20 dB far-end-only ERLE, > 12 dB double-talk SI-SDR, and
-;;;      capture-validity discontinuity adaptation freeze (`cap_valid == 0.0`).
-;;;   3. 0-ULP direct AArch64 NEON (`qemu-aarch64`) vs x86-64 C11 (`-mfma`) parity across AGC2, W9 AEC,
-;;;      and W10b voice chain (`VAD + NS + AGC2`).
+;;;   2. W9 PFDAF echo-canceller quality, with ERLE and SI-SDR for room echo, colored speech, echo-path
+;;;      changes, double-talk, and capture-validity regressions.
+;;;   3. Compiled C11, x86-64 and AArch64 binary32 parity with the scheduler on AGC2, W9 AEC and W10b.
 (import result :as res)
 (import sh :as sh)
 (import str :as s)
 (import audio_rt.sched :as sc)
+(import audio_rt.f32_exact :as fe)
+(import ml.math_pure :as mp)
+(import audio_rt_test_helpers :only (fabs rep-f take-n))
+(import dsp.spectral_oracle_test :as host)
 (import audio_rt.kernels_w5 :as kw5)
 (import audio_rt.emit_c11 :as c11)
-(import audio_rt.emit_a64 :as ea)
-(import audio_rt.obj_elf :as oe)
-(import audio_rt_test_helpers :only (c-io-prelude))
 (import audio_rt_host_helpers :only (find-qemu))
 
 ;; Locate staged upstream `webrtc-audio-processing-1.3` directory, or nil if absent.
@@ -31,10 +31,6 @@
 ;; Emit C11 source for `p` to `path`.
 (def- emit-c ((p sc/Program) (path str)) -> i64 !fs
   (match (c11/emit-c11 p) ((res/Ok src) (progn (write-file path src) 0)) ((res/Err m) (error m))))
-
-;; Emit direct AArch64 ELF64 `.o` bytes for `p`.
-(def- emit-a64 ((p sc/Program)) -> str
-  (match (ea/emit-a64-elf p) ((res/Ok bs) bs) ((res/Err m) (error m))))
 
 ;; Write minimal C++17 `absl` shims into `inc-dir`.
 (def- write-absl-shims ((inc-dir str)) -> i64 (!fs !exec)
@@ -54,256 +50,7 @@
                         "#pragma once\nnamespace absl{enum ConstInitType{kConstInit};}\n")))
     0))
 
-;; Bandlimited/colored speech + double-talk + abrupt echo-path delay-jump C++ helper (16 kHz & 48 kHz).
-(def- aec-colored-cc-src () -> str
-  (cat
-    "static int run_aec_colored_speech_epc(int sr){\n"
-    "  const int N=128,total=sr*6,nblk=total/N;\n"
-    "  static float far_b[48000*6],near_b[48000*6],snd_b[48000*6];\n"
-    "  uint32_t rng=123456789u;double lp1=0.0,lp2=0.0,alp=(sr==16000)?0.35:0.14;\n"
-    "  for(int i=0;i<total;i++){\n"
-    "    double t=(double)i/(double)sr,u=((double)(rng_n(&rng)&0xFFFFu)/32768.0)-1.0;\n"
-    "    lp1+=alp*(u-lp1);lp2+=alp*(lp1-lp2);\n"
-    "    double env=0.5*(1.0+sin(6.283185307179586*2.5*t));\n"
-    "    double gate=(fmod(t,1.0)<0.78)?(0.25+0.75*env):0.005;\n"
-    "    double f0=150.0+25.0*sin(6.283185307179586*0.6*t);\n"
-    "    double fm=0.18*sin(6.283185307179586*f0*t)+0.14*sin(6.283185307179586*(3.0*f0+60.0)*t)\n"
-    "             +0.08*sin(6.283185307179586*1200.0*t)+0.04*sin(6.283185307179586*2200.0*t);\n"
-    "    far_b[i]=(float)(gate*(0.45*lp2+0.55*fm));\n"
-    "    near_b[i]=(t>=3.0&&t<4.2)?(float)(0.28*sin(6.283185307179586*610.0*t)+0.16*sin(6.283185307179586*1450.0*t)):0.0f;\n"
-    "  }\n"
-    "  int rc=(sr==16000)?adsp_w9_aec_16k_init(SLAB,16000):adsp_w9_aec_48k_init(SLAB,48000);\n"
-    "  if(rc!=0)return 40;\n"
-    "  double pre_m=0,pre_s=0,post_m=0,post_s=0,rec_m=0,rec_s=0,post_max=0,dt_dot=0,dt_sn=0;\n"
-    "  for(int b=0;b<nblk;b++){\n"
-    "    float mic[N],far[N],val[N],spk[N],snd[N];\n"
-    "    for(int j=0;j<N;j++){\n"
-    "      int i=b*N+j;double t=(double)i/(double)sr;far[j]=far_b[i];val[j]=1.0f;\n"
-    "      int dly=(t<4.2)?160:320;mic[j]=((i>=dly)?0.5f*far_b[i-dly]:0.0f)+near_b[i];\n"
-    "    }\n"
-    "    const float *ins[3]={mic,far,val};float *outs[2]={spk,snd};\n"
-    "    rc=(sr==16000)?adsp_w9_aec_16k_process(SLAB,ins,outs,N):adsp_w9_aec_48k_process(SLAB,ins,outs,N);\n"
-    "    if(rc!=0)return 41;\n"
-    "    for(int j=0;j<N;j++){\n"
-    "      int i=b*N+j;snd_b[i]=snd[j];double t=(double)i/(double)sr;\n"
-    "      if(t>=2.0&&t<3.0){pre_m+=(double)mic[j]*mic[j];pre_s+=(double)snd[j]*snd[j];}\n"
-    "      if(t>=3.1&&t<4.1&&i>=N){double s=near_b[i-N],y=snd[j];dt_dot+=s*y;dt_sn+=s*s;}\n"
-    "      if(t>=4.5&&t<5.5){post_m+=(double)mic[j]*mic[j];post_s+=(double)snd[j]*snd[j];\n"
-    "        double a=fabs((double)snd[j]);if(a>post_max)post_max=a;}\n"
-    "      if(t>=5.0&&t<5.8){rec_m+=(double)mic[j]*mic[j];rec_s+=(double)snd[j]*snd[j];}\n"
-    "    }\n"
-    "  }\n"
-    "  double alpha=dt_dot/(dt_sn+1e-12),dt_en=0;\n"
-    "  for(int i=N;i<total;i++){double t=(double)i/(double)sr;\n"
-    "    if(t>=3.1&&t<4.1){double e=(double)snd_b[i]-alpha*(double)near_b[i-N];dt_en+=e*e;}}\n"
-    "  double pre_e=10.0*log10(pre_m/(pre_s+1e-12)),dt_sd=10.0*log10((alpha*alpha*dt_sn)/(dt_en+1e-12));\n"
-    "  double post_e=10.0*log10(post_m/(post_s+1e-12)),rec_e=10.0*log10(rec_m/(rec_s+1e-12));\n"
-    "  double post_rms=sqrt(post_s/(double)sr);\n"
-  "  printf(\"AEC W9 colored sr=%d pre=%.2f dt=%.2f post=%.2f rec=%.2f rms=%.4f max=%.4f\\n\",sr,pre_e,dt_sd,post_e,rec_e,post_rms,post_max);\n"
-    "  return (pre_e>=35.0 && dt_sd>=8.0 && post_max<=1.5 && post_rms<=0.15 && post_e>=5.0 && rec_e>=25.0)?0:42;\n}\n"))
-
-;; H3 (main_div raw-mic fallback), M5 (mute/capture_validity=0 filter preservation), and M6 (delay-jump matrix + g=0.85).
-(def- aec-guard-regress-cc-src () -> str
-  (cat
-    "static int run_aec_guard_regressions(void){\n"
-    "  const int N=128;\n"
-    "  /* 1. H3: trigger mdiv_hi (main_div && dt_raw) -> output must match bounded raw mic with zero weight leakage! */\n"
-    "  if(adsp_w9_aec_16k_init(SLAB,16000)!=0)return 50;\n"
-    "  static float ff[140*N];uint32_t rng=314159265u;\n"
-    "  for(int k=0;k<140*N;k++)ff[k]=(float)(0.45*(((double)(rng_n(&rng)&0xFFFFu)/32768.0)-1.0));\n"
-    "  float prev_mic[N]={0};double div_err=0.0,div_max=0.0;\n"
-    "  for(int b=0;b<115;b++){\n"
-    "    float mic[N],far[N],val[N],spk[N],snd[N];\n"
-    "    for(int i=0;i<N;i++){\n"
-    "      int k=b*N+i;far[i]=ff[k];val[i]=1.0f;\n"
-    "      if(b<100)mic[i]=(k>=48)?0.85f*ff[k-48]:0.0f;\n"
-    "      else mic[i]=0.02f*sinf(6.2831853f*500.0f*(float)k/16000.0f);\n"
-    "    }\n"
-    "    const float *ins[3]={mic,far,val};float *outs[2]={spk,snd};\n"
-    "    if(adsp_w9_aec_16k_process(SLAB,ins,outs,N)!=0)return 51;\n"
-    "    if(b==101){\n"
-    "      for(int i=0;i<N;i++){\n"
-    "        double d=fabs((double)snd[i]-(double)prev_mic[i]);if(d>div_err)div_err=d;\n"
-    "        double a=fabs((double)snd[i]);if(a>div_max)div_max=a;\n"
-    "      }\n"
-    "    }\n"
-    "    memcpy(prev_mic,mic,sizeof(prev_mic));\n"
-    "  }\n"
-    "  if(div_err>1e-3 || div_max>0.05){printf(\"FAIL H3 main_div err=%.5f max=%.5f\\n\",div_err,div_max);return 52;}\n"
-    "  /* 2. M5: capture_validity=0 mute with loud far-end must NOT wipe converged filters! */\n"
-    "  if(adsp_w9_aec_16k_init(SLAB,16000)!=0)return 53;\n"
-    "  double mute_m=0,mute_s=0;\n"
-    "  for(int b=0;b<145;b++){\n"
-    "    float mic[N],far[N],val[N],spk[N],snd[N];\n"
-    "    int muted=(b>=100&&b<130);\n"
-    "    for(int i=0;i<N;i++){\n"
-    "      int k=b*N+i;far[i]=ff[k];val[i]=muted?0.0f:1.0f;\n"
-    "      mic[i]=muted?0.0f:((k>=48)?0.65f*ff[k-48]:0.0f);\n"
-    "    }\n"
-    "    const float *ins[3]={mic,far,val};float *outs[2]={spk,snd};\n"
-    "    if(adsp_w9_aec_16k_process(SLAB,ins,outs,N)!=0)return 54;\n"
-    "    if(b>=132&&b<142){for(int i=0;i<N;i++){mute_m+=(double)mic[i]*mic[i];mute_s+=(double)snd[i]*snd[i];}}\n"
-    "  }\n"
-    "  double mute_erle=10.0*log10(mute_m/(mute_s+1e-12));\n"
-    "  if(mute_erle<20.0){printf(\"FAIL M5 mute_erle=%.2f\\n\",mute_erle);return 55;}\n"
-    "  /* 3. M6: colored-speech delay-jump matrix (80, 240, 400, 640 samples) + high echo gain g=0.85. */\n"
-    "  const int jumps[4]={80,240,400,640};\n"
-    "  const float gains[2]={0.50f,0.85f};\n"
-    "  const int sr=16000,tot=sr*5,nblk=tot/N;\n"
-    "  static float cfar[16000*5];uint32_t crng=987654321u;double lp1=0.0,lp2=0.0;\n"
-    "  for(int i=0;i<tot;i++){\n"
-    "    double t=(double)i/(double)sr,u=((double)(rng_n(&crng)&0xFFFFu)/32768.0)-1.0;\n"
-    "    lp1+=0.35*(u-lp1);lp2+=0.35*(lp1-lp2);\n"
-    "    double f0=150.0+25.0*sin(6.2831853*0.6*t);\n"
-    "    double fm=0.18*sin(6.2831853*f0*t)+0.14*sin(6.2831853*(3.0*f0+60.0)*t)+0.08*sin(6.2831853*1200.0*t);\n"
-    "    cfar[i]=(float)(0.45*lp2+0.55*fm);\n"
-    "  }\n"
-    "  for(int gi=0;gi<2;gi++){\n"
-    "    for(int ji=0;ji<4;ji++){\n"
-    "      if(adsp_w9_aec_16k_init(SLAB,16000)!=0)return 56;\n"
-    "      int d2=160+jumps[ji];float g=gains[gi];\n"
-    "      double rm=0,rs=0,omax=0;\n"
-    "      for(int b=0;b<nblk;b++){\n"
-    "        float mic[N],far[N],val[N],spk[N],snd[N];\n"
-    "        for(int i=0;i<N;i++){\n"
-    "          int k=b*N+i;double t=(double)k/(double)sr;far[i]=cfar[k];val[i]=1.0f;\n"
-    "          int d=(t<2.5)?160:d2;mic[i]=(k>=d)?g*cfar[k-d]:0.0f;\n"
-    "        }\n"
-    "        const float *ins[3]={mic,far,val};float *outs[2]={spk,snd};\n"
-    "        if(adsp_w9_aec_16k_process(SLAB,ins,outs,N)!=0)return 57;\n"
-    "        for(int i=0;i<N;i++){\n"
-    "          double t=(double)(b*N+i)/(double)sr;\n"
-    "          if(t>=2.6){double a=fabs((double)snd[i]);if(a>omax)omax=a;}\n"
-    "          if(t>=4.0&&t<4.9){rm+=(double)mic[i]*mic[i];rs+=(double)snd[i]*snd[i];}\n"
-    "        }\n"
-    "      }\n"
-    "      double rec=10.0*log10(rm/(rs+1e-12));\n"
-    "      if(omax>2.0 || rec<15.0){printf(\"FAIL M6 g=%.2f jump=%d max=%.3f rec=%.2f\\n\",g,jumps[ji],omax,rec);return 58;}\n"
-    "    }\n"
-    "  }\n"
-    "  printf(\"AEC W9 guards H3_err=%.6f M5_mute_erle=%.2f M6_matrix=8/8_ok\\n\",div_err,mute_erle);\n"
-    "  return 0;\n}\n"))
-
-;; Echo-path-change divergence recovery (1x & +10 dB louder shifts) + quiet -3 dB & sustained double-talk C++ helpers.
-(def- aec-epc-cc-src () -> str
-  (cat
-    "static int run_aec_echo_path_change(void){\n"
-    "  if(adsp_w9_aec_16k_init(SLAB,16000)!=0)return 20;\n"
-    "  const int N=128,T=340;static float far_e[T*N],near_e[T*N];\n"
-    "  uint32_t rng=987654321u;\n"
-    "  for(int k=0;k<T*N;k++){\n"
-    "    double u1=((double)(rng_n(&rng)&0xFFFFu)/32768.0)-1.0;\n"
-    "    double u2=((double)(rng_n(&rng)&0xFFFFu)/32768.0)-1.0;\n"
-    "    double t=(double)k/16000.0;\n"
-    "    far_e[k]=(float)(0.25*u1+0.12*sin(6.2831853*370.0*t));\n"
-    "    near_e[k]=(k>=260*N&&k<325*N)?(float)(0.35*sin(6.2831853*590.0*t)+0.18*sin(6.2831853*1310.0*t)+0.05*u2):0.0f;\n"
-    "  }\n"
-    "  double m1=0,s1=0,m2=0,s2=0,dt_dot=0,dt_sn=0,dt_en=0;float np[N]={0};\n"
-    "  for(int b=0;b<T;b++){\n"
-    "    float mic[N],far[N],val[N],spk[N],snd[N];\n"
-    "    for(int i=0;i<N;i++){\n"
-    "      int k=b*N+i;far[i]=far_e[k];val[i]=1.0f;float ec=0.f;\n"
-    "      if(b<120){if(k>=48)ec+=0.55f*far_e[k-48];if(k>=160)ec-=0.15f*far_e[k-160];}\n"
-    "      else{if(k>=200)ec-=0.50f*far_e[k-200];if(k>=310)ec+=0.18f*far_e[k-310];}\n"
-    "      mic[i]=ec+near_e[k];\n"
-    "    }\n"
-    "    const float *ins[3]={mic,far,val};float *outs[2]={spk,snd};\n"
-    "    if(adsp_w9_aec_16k_process(SLAB,ins,outs,N)!=0)return 21;\n"
-    "    if(b>=80&&b<120){for(int i=0;i<N;i++){m1+=(double)mic[i]*mic[i];s1+=(double)snd[i]*snd[i];}}\n"
-    "    if(b>=210&&b<255){for(int i=0;i<N;i++){m2+=(double)mic[i]*mic[i];s2+=(double)snd[i]*snd[i];}}\n"
-    "    if(b>=265&&b<325){for(int i=0;i<N;i++){double s=np[i],y=snd[i];dt_dot+=s*y;dt_sn+=s*s;}}\n"
-    "    memcpy(np,&near_e[b*N],sizeof(np));\n"
-    "  }\n"
-    "  double alpha=dt_dot/(dt_sn+1e-12);\n"
-    "  if(adsp_w9_aec_16k_init(SLAB,16000)!=0)return 22;\n"
-    "  memset(np,0,sizeof(np));\n"
-    "  for(int b=0;b<325;b++){\n"
-    "    float mic[N],far[N],val[N],spk[N],snd[N];\n"
-    "    for(int i=0;i<N;i++){\n"
-    "      int k=b*N+i;far[i]=far_e[k];val[i]=1.0f;float ec=0.f;\n"
-    "      if(b<120){if(k>=48)ec+=0.55f*far_e[k-48];if(k>=160)ec-=0.15f*far_e[k-160];}\n"
-    "      else{if(k>=200)ec-=0.50f*far_e[k-200];if(k>=310)ec+=0.18f*far_e[k-310];}\n"
-    "      mic[i]=ec+near_e[k];\n"
-    "    }\n"
-    "    const float *ins[3]={mic,far,val};float *outs[2]={spk,snd};\n"
-    "    if(adsp_w9_aec_16k_process(SLAB,ins,outs,N)!=0)return 23;\n"
-    "    if(b>=265&&b<325){for(int i=0;i<N;i++){double e=(double)snd[i]-alpha*(double)np[i];dt_en+=e*e;}}\n"
-    "    memcpy(np,&near_e[b*N],sizeof(np));\n"
-    "  }\n"
-    "  double e1=10.0*log10(m1/(s1+1e-12)),e2=10.0*log10(m2/(s2+1e-12));\n"
-    "  double sd=10.0*log10((alpha*alpha*dt_sn)/(dt_en+1e-12));\n"
-    "  /* +10 dB louder echo-path shift (0.55 -> -1.75 at delay 200) + quiet -3 dB double-talk (En ~ 0.54*Ee). */\n"
-    "  if(adsp_w9_aec_16k_init(SLAB,16000)!=0)return 25;\n"
-    "  double ml=0,sl=0,qd_dot=0,qd_sn=0,qd_en=0;memset(np,0,sizeof(np));\n"
-    "  for(int b=0;b<320;b++){\n"
-    "    float mic[N],far[N],val[N],spk[N],snd[N];\n"
-    "    for(int i=0;i<N;i++){\n"
-    "      int k=b*N+i;far[i]=far_e[k];val[i]=1.0f;float ec=0.f;\n"
-    "      if(b<100){if(k>=48)ec+=0.55f*far_e[k-48];}\n"
-    "      else{if(k>=200)ec-=1.75f*far_e[k-200];}\n"
-    "      float qn=(b>=250&&b<310)?(0.33f*sinf(6.2831853f*610.0f*(float)k/16000.0f)):0.f;\n"
-    "      mic[i]=ec+qn;if(b>=250&&b<310)near_e[k]=qn;\n"
-    "    }\n"
-    "    const float *ins[3]={mic,far,val};float *outs[2]={spk,snd};\n"
-    "    if(adsp_w9_aec_16k_process(SLAB,ins,outs,N)!=0)return 26;\n"
-    "    if(b>=195&&b<245){for(int i=0;i<N;i++){ml+=(double)mic[i]*mic[i];sl+=(double)snd[i]*snd[i];}}\n"
-    "    if(b>=255&&b<310){for(int i=0;i<N;i++){double s=np[i],y=snd[i];qd_dot+=s*y;qd_sn+=s*s;}}\n"
-    "    memcpy(np,&near_e[b*N],sizeof(np));\n"
-    "  }\n"
-    "  double qa=qd_dot/(qd_sn+1e-12);\n"
-    "  if(adsp_w9_aec_16k_init(SLAB,16000)!=0)return 27;\n"
-    "  memset(np,0,sizeof(np));\n"
-    "  for(int b=0;b<310;b++){\n"
-    "    float mic[N],far[N],val[N],spk[N],snd[N];\n"
-    "    for(int i=0;i<N;i++){\n"
-    "      int k=b*N+i;far[i]=far_e[k];val[i]=1.0f;float ec=0.f;\n"
-    "      if(b<100){if(k>=48)ec+=0.55f*far_e[k-48];}else{if(k>=200)ec-=1.75f*far_e[k-200];}\n"
-    "      float qn=(b>=250&&b<310)?(0.33f*sinf(6.2831853f*610.0f*(float)k/16000.0f)):0.f;\n"
-    "      mic[i]=ec+qn;\n"
-    "    }\n"
-    "    const float *ins[3]={mic,far,val};float *outs[2]={spk,snd};\n"
-    "    if(adsp_w9_aec_16k_process(SLAB,ins,outs,N)!=0)return 28;\n"
-    "    if(b>=255&&b<310){for(int i=0;i<N;i++){double e=(double)snd[i]-qa*(double)np[i];qd_en+=e*e;}}\n"
-    "    memcpy(np,&near_e[b*N],sizeof(np));\n"
-    "  }\n"
-    "  double el=10.0*log10(ml/(sl+1e-12)),qsd=10.0*log10((qa*qa*qd_sn)/(qd_en+1e-12));\n"
-    "  /* Partial echo-path shift (rho=0.80: 0.8*old + 0.6*new reflection) must break [0.65, 1.35] deadlock! */\n"
-    "  if(adsp_w9_aec_16k_init(SLAB,16000)!=0)return 29;\n"
-    "  double mp=0,sp=0;\n"
-    "  for(int b=0;b<260;b++){\n"
-    "    float mic[N],far[N],val[N],spk[N],snd[N];\n"
-    "    for(int i=0;i<N;i++){\n"
-    "      int k=b*N+i;far[i]=far_e[k];val[i]=1.0f;float ec=0.f;\n"
-    "      if(b<100){if(k>=48)ec+=0.55f*far_e[k-48];}\n"
-    "      else{if(k>=48)ec+=0.44f*far_e[k-48];if(k>=200)ec+=0.33f*far_e[k-200];}\n"
-    "      mic[i]=ec;\n"
-    "    }\n"
-    "    const float *ins[3]={mic,far,val};float *outs[2]={spk,snd};\n"
-    "    if(adsp_w9_aec_16k_process(SLAB,ins,outs,N)!=0)return 30;\n"
-    "    if(b>=200&&b<255){for(int i=0;i<N;i++){mp+=(double)mic[i]*mic[i];sp+=(double)snd[i]*snd[i];}}\n"
-    "  }\n"
-    "  double ep=10.0*log10(mp/(sp+1e-12));\n"
-    "  /* Noisy partial echo-path shift (rho=0.80 + ~8 dB ENR background noise) must also break deadlock! */\n"
-    "  if(adsp_w9_aec_16k_init(SLAB,16000)!=0)return 31;\n"
-    "  double mn=0,sn=0;uint32_t nrng=246813579u;\n"
-    "  for(int b=0;b<280;b++){\n"
-    "    float mic[N],far[N],val[N],spk[N],snd[N];\n"
-    "    for(int i=0;i<N;i++){\n"
-    "      int k=b*N+i;far[i]=far_e[k];val[i]=1.0f;float ec=0.f;\n"
-    "      if(b<100){if(k>=48)ec+=0.55f*far_e[k-48];}\n"
-    "      else{if(k>=48)ec+=0.44f*far_e[k-48];if(k>=200)ec+=0.33f*far_e[k-200];}\n"
-    "      float nz=(float)(0.055*(((double)(rng_n(&nrng)&0xFFFFu)/32768.0)-1.0));\n"
-    "      mic[i]=ec+nz;\n"
-    "    }\n"
-    "    const float *ins[3]={mic,far,val};float *outs[2]={spk,snd};\n"
-    "    if(adsp_w9_aec_16k_process(SLAB,ins,outs,N)!=0)return 32;\n"
-    "    if(b>=210&&b<275){for(int i=0;i<N;i++){mn+=(double)mic[i]*mic[i];sn+=(double)snd[i]*snd[i];}}\n"
-    "  }\n"
-    "  double en=10.0*log10(mn/(sn+1e-12));\n"
-    "  printf(\"AEC W9 epc_pre=%.2f epc_post=%.2f epc_dt60=%.2f epc_10dB=%.2f quiet_dt=%.2f epc_rho08=%.2f epc_noisy=%.2f\\n\",e1,e2,sd,el,qsd,ep,en);\n"
-    "  return (e1>=25.0 && e2>=20.0 && sd>=15.0 && el>=20.0 && qsd>=15.0 && ep>=25.0 && en>=7.5)?0:24;\n}\n"))
-
-;; Upstream WebRTC AGC2 component parity + W9 AEC quality (ERLE / double-talk SI-SDR / validity freeze) C++ driver.
+;; Compare the three AGC2 programs to the upstream WebRTC AGC2 components.
 (def- voice2-cc-src () -> str
   (cat
     "#include <cmath>\n#include <cstdint>\n#include <cstdio>\n#include <cstring>\n"
@@ -315,7 +62,7 @@
     "#include \"modules/audio_processing/logging/apm_data_dumper.h\"\n"
     "extern \"C\" {\n"
     "#define DECL(P) int32_t P##_init(void*,uint32_t);int32_t P##_process(void*,const float*const*,float*const*,uint32_t);\n"
-    "DECL(adsp_agc2_16k) DECL(adsp_agc2_32k) DECL(adsp_agc2_48k) DECL(adsp_w9_aec_16k) DECL(adsp_w9_aec_48k)\n}\n"
+    "DECL(adsp_agc2_16k) DECL(adsp_agc2_32k) DECL(adsp_agc2_48k)\n}\n"
     "static uint8_t SLAB[131072] __attribute__((aligned(128)));\n"
     "static uint32_t rng_n(uint32_t *s){uint32_t x=*s;x^=x<<13;x^=x>>17;x^=x<<5;*s=x;return x;}\n"
     "static int run_agc2_sr(int sr){\n"
@@ -358,98 +105,12 @@
     "  double snr=ee<=1e-30?140.0:10.0*log10(se/ee);\n"
     "  printf(\"AGC2 sr=%d snr_db=%.2f\\n\",sr,snr);\n"
     "  return snr>=60.0?0:3;\n}\n"
-    "static int run_aec_quality(void){\n"
-    "  if(adsp_w9_aec_16k_init(SLAB,16000)!=0)return 10;\n"
-    "  const int N=128,T=260;static float far_all[T*N],near_all[T*N];\n"
-    "  uint32_t rng=42424242u;\n"
-    "  for(int k=0;k<T*N;k++){\n"
-    "    double u1=((double)(rng_n(&rng)&0xFFFFu)/32768.0)-1.0;\n"
-    "    double u2=((double)(rng_n(&rng)&0xFFFFu)/32768.0)-1.0;\n"
-    "    double t=(double)k/16000.0;\n"
-    "    far_all[k]=(float)(0.25*u1+0.15*sin(2*3.141592653589793*380*t));\n"
-    "    near_all[k]=(k>=180*N&&k<240*N)?(float)(0.35*sin(2*3.141592653589793*610*t)+0.20*sin(2*3.141592653589793*1450*t)+0.05*u2):0.0f;\n"
-    "  }\n"
-    "  /* Room echo path: 48-sample delay + exponential multipath taps. */\n"
-    "  double fe_mic=0,fe_snd=0,dt_s_dot=0,dt_s_en=0,dt_e_en=0;\n"
-    "  float near_prev[N]={0};\n"
-    "  for(int b=0;b<T;b++){\n"
-    "    float mic[N],far[N],val[N],spk[N],snd[N];\n"
-    "    for(int i=0;i<N;i++){\n"
-    "      int k=b*N+i;far[i]=far_all[k];\n"
-    "      float echo=0.f;\n"
-    "      if(k>=48)echo+=0.55f*far_all[k-48];if(k>=63)echo-=0.22f*far_all[k-63];\n"
-    "      if(k>=95)echo+=0.14f*far_all[k-95];if(k>=160)echo-=0.07f*far_all[k-160];\n"
-    "      mic[i]=echo+near_all[k];val[i]=(b==140&&i==0)?0.0f:1.0f;\n"
-    "    }\n"
-    "    const float *ins[3]={mic,far,val};float *outs[2]={spk,snd};\n"
-    "    if(adsp_w9_aec_16k_process(SLAB,ins,outs,N)!=0)return 11;\n"
-    "    if(b>=90&&b<140){for(int i=0;i<N;i++){fe_mic+=(double)mic[i]*mic[i];fe_snd+=(double)snd[i]*snd[i];}}\n"
-    "    if(b>=185&&b<235){for(int i=0;i<N;i++){double s=near_prev[i],y=snd[i];dt_s_dot+=s*y;dt_s_en+=s*s;}}\n"
-    "    memcpy(near_prev,&near_all[b*N],sizeof(near_prev));\n"
-    "  }\n"
-    "  double erle=10.0*log10(fe_mic/(fe_snd+1e-12));\n"
-    "  /* Second pass for exact SI-SDR over double-talk segment. */\n"
-    "  double alpha=dt_s_dot/(dt_s_en+1e-12);\n"
-    "  if(adsp_w9_aec_16k_init(SLAB,16000)!=0)return 12;\n"
-    "  memset(near_prev,0,sizeof(near_prev));\n"
-    "  for(int b=0;b<235;b++){\n"
-    "    float mic[N],far[N],val[N],spk[N],snd[N];\n"
-    "    for(int i=0;i<N;i++){\n"
-    "      int k=b*N+i;far[i]=far_all[k];\n"
-    "      float echo=0.f;\n"
-    "      if(k>=48)echo+=0.55f*far_all[k-48];if(k>=63)echo-=0.22f*far_all[k-63];\n"
-    "      if(k>=95)echo+=0.14f*far_all[k-95];if(k>=160)echo-=0.07f*far_all[k-160];\n"
-    "      mic[i]=echo+near_all[k];val[i]=(b==140&&i==0)?0.0f:1.0f;\n"
-    "    }\n"
-    "    const float *ins[3]={mic,far,val};float *outs[2]={spk,snd};\n"
-    "    if(adsp_w9_aec_16k_process(SLAB,ins,outs,N)!=0)return 13;\n"
-    "    if(b>=185&&b<235){for(int i=0;i<N;i++){double e=(double)snd[i]-alpha*(double)near_prev[i];dt_e_en+=e*e;}}\n"
-    "    memcpy(near_prev,&near_all[b*N],sizeof(near_prev));\n"
-    "  }\n"
-    "  double sisdr=10.0*log10((alpha*alpha*dt_s_en)/(dt_e_en+1e-12));\n"
-    "  printf(\"AEC W9 far_end_erle_db=%.2f dt_sisdr_db=%.2f\\n\",erle,sisdr);\n"
-    "  return (erle>=20.0 && sisdr>=10.0)?0:14;\n}\n"
-    (aec-colored-cc-src)
-    (aec-guard-regress-cc-src)
-    (aec-epc-cc-src)
     "int main(void){\n"
     "  int bad=0;\n"
     "  if(run_agc2_sr(16000)!=0)bad++;\n"
     "  if(run_agc2_sr(32000)!=0)bad++;\n"
     "  if(run_agc2_sr(48000)!=0)bad++;\n"
-    "  if(run_aec_quality()!=0)bad++;\n"
-    "  if(run_aec_echo_path_change()!=0)bad++;\n"
-    "  if(run_aec_colored_speech_epc(16000)!=0)bad++;\n"
-    "  if(run_aec_colored_speech_epc(48000)!=0)bad++;\n"
-    "  if(run_aec_guard_regressions()!=0)bad++;\n"
     "  return bad;\n}\n"))
-
-;; Freestanding AArch64 / x86-64 driver verifying 0-ULP parity on AGC2, W9 AEC, and W10b voice chain.
-(def- a64-v2-drv-src ((a64-p bool)) -> str
-  (cat
-    "#include <stdint.h>\n"
-    (c-io-prelude a64-p)
-    "static void put_h(uint32_t v){static const char hx[]=\"0123456789abcdef\";char b[9];"
-    "for(int i=0;i<8;i++)b[i]=hx[(v>>(28-4*i))&15u];b[8]=0;puts0(b);}\n"
-    "static void dump(const char *t,const float *a,int n){puts0(t);for(int i=0;i<n;i++){uint32_t u;__builtin_memcpy(&u,&a[i],4);puts0(\" \");put_h(u);}puts0(\"\\n\");}\n"
-    "#define DECL(P) extern int32_t P##_init(void*,uint32_t);extern int32_t P##_process(void*,const float*const*,float*const*,uint32_t);\n"
-    "DECL(adsp_agc2_16k) DECL(adsp_w9_aec_16k) DECL(adsp_w10b_voice_16k)\n"
-    "static _Alignas(128) uint8_t SLAB[131072];\n"
-    "static int go(void){\n"
-    "  float a[160],b[160],c[160],o0[160],o1[160];uint32_t r=777777u;\n"
-    "  if(adsp_agc2_16k_init(SLAB,16000)!=0)return 1;\n"
-    "  for(int f=0;f<6;f++){for(int i=0;i<160;i++){r^=r<<13;r^=r>>17;r^=r<<5;a[i]=((float)(int32_t)(r&0xFFFFu)-32768.0f)*(0.2f/32768.0f);b[i]=0.95f;}"
-    "    const float *in2[2]={a,b};float *out1[1]={o0};if(adsp_agc2_16k_process(SLAB,in2,out1,160)!=0)return 2;}\n"
-    "  dump(\"AGC\",o0,16);\n"
-    "  if(adsp_w9_aec_16k_init(SLAB,16000)!=0)return 3;\n"
-    "  for(int f=0;f<6;f++){for(int i=0;i<128;i++){r^=r<<13;r^=r>>17;r^=r<<5;b[i]=((float)(int32_t)(r&0xFFFFu)-32768.0f)*(0.2f/32768.0f);a[i]=0.4f*b[i];c[i]=1.0f;}"
-    "    const float *in3[3]={a,b,c};float *out2[2]={o0,o1};if(adsp_w9_aec_16k_process(SLAB,in3,out2,128)!=0)return 4;}\n"
-    "  dump(\"AEC\",o1,16);\n"
-    "  if(adsp_w10b_voice_16k_init(SLAB,16000)!=0)return 5;\n"
-    "  for(int f=0;f<6;f++){for(int i=0;i<160;i++){r^=r<<13;r^=r>>17;r^=r<<5;a[i]=((float)(int32_t)(r&0xFFFFu)-32768.0f)*(0.15f/32768.0f);b[i]=0.95f;}"
-    "    const float *in2[2]={a,b};float *out2[2]={o0,o1};if(adsp_w10b_voice_16k_process(SLAB,in2,out2,160)!=0)return 6;}\n"
-    "  dump(\"W10B\",o0,16);return 0;\n}\n"
-    (if a64-p "void _start(void){raw_x(go());}\n" "int main(void){return go();}\n")))
 
 ;; Compile list of C files to `.o`.
 (def- compile-cs ((cc str) (srcs (list str)) (objs (list str))) -> i64 (!io !fs-ro !exec)
@@ -460,8 +121,8 @@
         (progn (print-err (cat "[FAIL] compile " (car srcs) ":\n" (at cr 2))) 1)
         (compile-cs cc (cdr srcs) (cdr objs))))))
 
-;; Run upstream WebRTC AGC2 parity + W9 AEC quality benchmark.
-(def- run-agc2-aec ((cxx str) (cc str) (wdir (? str)) (tdir str) (c-files (list str))) -> i64 (!io !fs !fs-ro !exec)
+;; Compile and run the real upstream WebRTC AGC2 comparator.
+(def- run-agc2 ((cxx str) (cc str) (wdir (? str)) (tdir str) (c-files (list str))) -> i64 (!io !fs !fs-ro !exec)
   (if (null wdir)
     (progn (print "[SKIP] voice2_parity_test (upstream AGC2): webrtc-audio-processing-1.3 not staged") 0)
     (let* ((wroot (sh/path-join wdir "webrtc"))
@@ -471,8 +132,7 @@
            (_ (write-file drv (voice2-cc-src)))
            (bin (sh/path-join tdir "v2_par"))
            (c-objs (list (sh/path-join tdir "a16.o") (sh/path-join tdir "a32.o")
-                         (sh/path-join tdir "a48.o") (sh/path-join tdir "aec16.o")
-                         (sh/path-join tdir "aec48.o")))
+                         (sh/path-join tdir "a48.o")))
            (c-ok (compile-cs cc c-files c-objs))
            (cc-srcs
              (list
@@ -506,60 +166,355 @@
                             (append cc-srcs (append c-objs (list "-lm" "-lpthread" "-o" bin)))))
                (cr (sh/exec-cmd cmd "")))
           (if (not (fx= (at cr 0) 0))
-            (progn (print-err (cat "[FAIL] compile upstream AGC2+AEC parity:\n" (at cr 2))) 1)
+            (progn (print-err (cat "[FAIL] compile upstream AGC2 parity:\n" (at cr 2))) 1)
             (let ((rr (sh/exec-cmd (list bin) "")))
               (if (not (fx= (at rr 0) 0))
-                (progn (print-err (cat "[FAIL] AGC2/AEC parity (rc=" (str (at rr 0)) "):\n" (at rr 1) "\n" (at rr 2))) 1)
+                (progn (print-err (cat "[FAIL] AGC2 parity (rc=" (str (at rr 0)) "):\n" (at rr 1) "\n" (at rr 2))) 1)
                 (progn (print (cat "[OK] voice2_parity:\n" (s/trim (at rr 1)))) 0)))))))))
 
-;; Run 0-ULP AArch64 NEON (`qemu-aarch64`) vs x86-64 C11 parity on AGC2, W9 AEC, and W10b voice chain.
-(def- run-v2-a64 ((cc str) (tdir str) (c-a16 str) (c-aec str) (c-w10b str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((dx (sh/path-join tdir "dx.c")) (bx (sh/path-join tdir "dx"))
-         (_ (write-file dx (a64-v2-drv-src nil)))
-         (cx (sh/exec-cmd (list cc "-std=c11" "-O2" "-mfma" "-fno-fast-math" "-ffp-contract=off"
-                                dx c-a16 c-aec c-w10b "-o" bx) "")))
-    (if (not (fx= (at cx 0) 0))
-      (progn (print-err (cat "[FAIL] compile x64 v2 drv:\n" (at cx 2))) 1)
-      (let* ((rx (sh/exec-cmd (list bx) ""))
-             (ref (s/trim (at rx 1)))
-             (qemu (find-qemu)))
-        (if (null qemu)
-          (progn (print "[SKIP] voice2_parity_test (a64): qemu-aarch64 not found") 0)
-          (let* ((da (sh/path-join tdir "da.c")) (oa (sh/path-join tdir "da.o")) (ba (sh/path-join tdir "da.elf"))
-                 (_ (write-file da (a64-v2-drv-src t)))
-                 (ca (sh/exec-cmd (list cc "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-ffreestanding"
-                                        "-fno-builtin" "-fno-stack-protector" "-fno-unwind-tables"
-                                        "-fno-asynchronous-unwind-tables" "-ffixed-x18" "-c" da "-o" oa) "")))
-            (if (not (fx= (at ca 0) 0))
-              (progn (print-err (cat "[FAIL] clang a64 v2 drv:\n" (at ca 2))) 1)
-              (match (oe/link-elf64-exec (list (read-file oa)
-                                               (emit-a64 (kw5/agc2-standalone 16000 t))
-                                               (emit-a64 (kw5/w9-aec 16000 t))
-                                               (emit-a64 (kw5/w10b-voice-chain 16000 t))) "_start")
-                ((res/Err m) (progn (print-err (cat "[FAIL] link-elf64-exec v2: " m)) 1))
-                ((res/Ok bs)
-                 (let* ((_ (write-file ba bs))
-                        (_ (sh/exec-cmd (list "chmod" "+x" ba) ""))
-                        (ra (sh/exec-cmd (list qemu ba) "")))
-                   (if (and (fx= (at ra 0) 0) (equal (s/trim (at ra 1)) ref))
-                     (progn (print "[OK] voice2_parity (a64-neon): 0-ULP bit-exact vs x86-64 C11 on AGC2 + W9 AEC + W10b") 0)
-                     (progn (print-err (cat "[FAIL] a64 v2 mismatch:\ngot:\n" (s/trim (at ra 1)) "\nwant:\n" ref)) 1))))))))))))
+;; Generate the same seeded signals for room echo, echo-path changes, and colored speech.
+(def- aec-signal ((kind sym) (sr i64) (i i64) (seed i64) (lp1 f64) (lp2 f64)
+                  (far !f64-vec) (near !f64-vec)) -> (pair f64-vec f64-vec)
+  (if (fx= i (f64-vec-len far)) (cons far near)
+    (let* ((s1 (host/xorshift32 seed)) (s2 (host/xorshift32 s1))
+           (tsec (f64/ (f64 i) (f64 sr)))
+           (u (noise-unit s1)) (u2 (noise-unit s2))
+           (alpha (if (fx= sr 16000) 0.35 0.14))
+           (p (f64+ lp1 (f64* alpha (f64- u lp1))))
+           (q (f64+ lp2 (f64* alpha (f64- p lp2))))
+           (tau (if (eq kind 'matrix) 6.2831853 6.283185307179586))
+           (f0 (f64+ 150.0 (f64* 25.0 (tone tau 0.6 tsec))))
+           (fm (f64+ (f64+ (f64* 0.18 (tone tau f0 tsec))
+                           (f64* 0.14 (tone tau (f64+ (f64* 3.0 f0) 60.0) tsec)))
+                     (f64* 0.08 (tone tau 1200.0 tsec))))
+           (gate (if (f64< (f64- tsec (f64 (fx/ i sr))) 0.78)
+                   (f64+ 0.25 (f64* 0.375 (f64+ 1.0 (tone tau 2.5 tsec)))) 0.005))
+           (x (case kind
+                (room (f64+ (f64* 0.25 u) (f64* 0.15 (tone tau 380.0 tsec))))
+                (epc (f64+ (f64* 0.25 u) (f64* 0.12 (tone 6.2831853 370.0 tsec))))
+                (colored (f64* gate (f64+ (f64* 0.45 q)
+                                        (f64* 0.55 (f64+ fm (f64* 0.04 (tone tau 2200.0 tsec)))))))
+                (matrix (f64+ (f64* 0.45 q) (f64* 0.55 fm)))
+                (else (f64* 0.45 u))))
+           (y (cond
+                ((and (eq kind 'room) (in-range i (fx* 180 128) (fx* 240 128)))
+                 (f64+ (f64+ (f64* 0.35 (tone tau 610.0 tsec)) (f64* 0.20 (tone tau 1450.0 tsec)))
+                       (f64* 0.05 u2)))
+                ((and (eq kind 'epc) (in-range i (fx* 260 128) (fx* 325 128)))
+                 (f64+ (f64+ (f64* 0.35 (tone 6.2831853 590.0 tsec)) (f64* 0.18 (tone 6.2831853 1310.0 tsec)))
+                       (f64* 0.05 u2)))
+                ((and (eq kind 'colored) (in-range i (fx* sr 3) (fx/ (fx* sr 42) 10)))
+                 (f64+ (f64* 0.28 (tone tau 610.0 tsec)) (f64* 0.16 (tone tau 1450.0 tsec))))
+                (t 0.0))))
+      (aec-signal kind sr (fx+ i 1) (if (or (eq kind 'room) (eq kind 'epc)) s2 s1) p q
+                  (f64-vec-set far i (fe/f32-round x)) (f64-vec-set near i (fe/f32-round y))))))
 
-;; Main entry point.
-(def main () -> i64 (!io !fs !fs-ro !exec)
-  (let ((cc (sh/which "clang")) (cxx (sh/which "clang++")))
-    (if (or (null cc) (equal cc "") (null cxx) (equal cxx ""))
-      (progn (print "[SKIP] voice2_parity_test: clang/clang++ not found") 0)
-      (let* ((tdir (sh/mktemp-dir "adsp_v2_par"))
-             (c16 (sh/path-join tdir "a16.c")) (c32 (sh/path-join tdir "a32.c")) (c48 (sh/path-join tdir "a48.c"))
-             (caec (sh/path-join tdir "aec16.c")) (caec48 (sh/path-join tdir "aec48.c")) (cw10 (sh/path-join tdir "w10b16.c"))
-             (_ (emit-c (kw5/agc2-standalone 16000 t) c16))
-             (_ (emit-c (kw5/agc2-standalone 32000 t) c32))
-             (_ (emit-c (kw5/agc2-standalone 48000 t) c48))
-             (_ (emit-c (kw5/w9-aec 16000 t) caec))
-             (_ (emit-c (kw5/w9-aec 48000 t) caec48))
-             (_ (emit-c (kw5/w10b-voice-chain 16000 t) cw10))
-             (r1 (run-agc2-aec cxx cc (find-webrtc) tdir (list c16 c32 c48 caec caec48)))
-             (r2 (run-v2-a64 cc tdir c16 caec cw10))
-             (_ (sh/exec-cmd (list "rm" "-rf" tdir) "")))
-        (if (and (fx= r1 0) (fx= r2 0)) 0 1)))))
+;; Generate normalized noise from the low 16 bits of the corpus RNG.
+(def- noise-unit ((seed i64)) -> f64
+  (f64- (f64/ (f64 (fxand seed 65535)) 32768.0) 1.0))
+
+;; Track the peak of the finite test samples.
+(def- larger ((x f64) (y f64)) -> f64 (if (f64> y x) y x))
+
+;; Fail the threshold comparison on NaN as well as values above the bound.
+(def- at-most ((x f64) (y f64)) -> bool (or (f64< x y) (f64= x y)))
+
+;; Use half-open measurement and stimulus intervals.
+(def- in-range ((i i64) (lo i64) (hi i64)) -> bool (and (fx>= i lo) (fx< i hi)))
+
+;; Evaluate a tone in the same operation order as the original stimulus.
+(def- tone ((tau f64) (hz f64) (sec f64)) -> f64 (mp/sin (f64* (f64* tau hz) sec)))
+
+;; Keep the original f32 arithmetic in the 16 kHz guard and quiet-talk sinusoids.
+(def- tone32 ((amp f64) (hz f64) (i i64)) -> f64
+  (fe/f32-mul (fe/f32-round amp) (fe/f32-round
+    (mp/sin (fe/f32-div (fe/f32-mul (fe/f32-mul (fe/f32-round 6.2831853) hz) (f64 i)) 16000.0)))))
+
+;; Construct one pair of sample-indexed far and near signals.
+(def- signals ((kind sym) (sr i64) (n i64) (seed i64)) -> (pair f64-vec f64-vec)
+  (aec-signal kind sr 0 seed 0.0 0.0 (f64-vec-make n 0.0) (f64-vec-make n 0.0)))
+
+;; Sum delayed f32 far-end taps with f32 rounding after each operation.
+(def- echo ((far f64-vec) (i i64) (taps (list (pair i64 f64))) (sum f64)) -> f64
+  (if (null taps) sum
+    (let* ((tap (car taps)) (j (fx- i (car tap))))
+      (echo far i (cdr taps)
+            (if (fx< j 0) sum (fe/f32-add sum (fe/f32-mul (fe/f32-round (cdr tap)) (f64-vec-ref far j))))))))
+
+;; Pack a planar 128-sample AEC block per channel in sample order.
+(def- aec-frame ((sig (fn (i64) f64 !pure)) (base i64) (j i64) (acc (list f64))) -> (list f64)
+  (if (fx< j 0) acc (aec-frame sig base (fx- j 1) (cons (funcall sig (fx+ base j)) acc))))
+
+;; Pack the fixture once so the score compares the precise f32 inputs passed to the kernel.
+(def- aec-input ((mic (fn (i64) f64 !pure)) (far (fn (i64) f64 !pure)) (valid (fn (i64) f64 !pure))
+                 (b i64) (blocks i64) (sb !strbuf)) -> str
+  (if (fx= b blocks) (strbuf-to-str sb)
+    (let ((i (fx* b 128)))
+      (aec-input mic far valid (fx+ b 1) blocks
+                 (host/pack-block sb (list (aec-frame mic i 127 nil) (aec-frame far i 127 nil)
+                                           (aec-frame valid i 127 nil)))))))
+
+;; Tools and workspace for running the W9 quality fixtures.
+(struct AecBackend (dir str) (qemu (? str)) (cc (? str)))
+
+;; Run the declared AEC program with fresh state for each scenario.
+(def- aec-run ((backend AecBackend) (sr i64) (blocks i64) (far f64-vec)
+               (mic (fn (i64) f64 !pure)) (valid (fn (i64) f64 !pure)))
+    -> (pair str str) (!fs !fs-ro !exec)
+  (let* ((input (aec-input mic (lambda ((i i64)) -> f64 (f64-vec-ref far i)) valid
+                          0 blocks (strbuf-new (fx* blocks 1536))))
+         (p (kw5/w9-aec sr t))
+         (dir (aecbackend-dir backend))
+         (y (if-some (cc (aecbackend-cc backend))
+              (host/run-c11 dir cc p sr 128 blocks input nil 131072)
+              (host/run-native dir (aecbackend-qemu backend) p sr 128 blocks input nil 131072))))
+    (cons input y)))
+
+;; Read the processed send channel or the microphone channel at a sample index.
+(def- aec-sample ((bs str) (i i64) (cout i64) (ch i64)) -> f64
+  (host/f32-sample bs (fx+ (fx* 128 (fx+ (fx* (fx/ i 128) cout) ch)) (fxmod i 128))))
+
+;; Accumulate microphone energy, send energy, and the send peak over a window.
+(def- powers ((d (pair str str)) (i i64) (end i64) (m f64) (y f64) (peak f64)) -> (vec f64)
+  (if (fx>= i end) (vec m y peak)
+    (let ((x (aec-sample (car d) i 3 0)) (s (aec-sample (cdr d) i 2 1)))
+      (powers d (fx+ i 1) end (f64+ m (f64* x x)) (f64+ y (f64* s s)) (larger peak (fabs s))))))
+
+;; Convert a power ratio to dB using the same numerical floor.
+(def- db-ratio ((s f64) (n f64)) -> f64
+  (f64* 4.342944819032518 (mp/log (f64/ s (f64+ n 1e-12)))))
+
+;; Measure echo-return loss enhancement from input and send powers.
+(def- erle ((d (pair str str)) (lo i64) (hi i64)) -> f64
+  (let ((p (powers d lo hi 0.0 0.0 0.0)))
+    (db-ratio (at p 0) (at p 1))))
+
+;; Project the send output onto the near signal delayed by one processing block.
+(def- projection ((out str) (near (fn (i64) f64 !pure)) (i i64) (end i64)
+                  (dot f64) (power f64)) -> (pair f64 f64)
+  (if (fx>= i end) (cons dot power)
+    (let ((s (funcall near (fx- i 128))) (y (aec-sample out i 2 1)))
+      (projection out near (fx+ i 1) end (f64+ dot (f64* s y)) (f64+ power (f64* s s))))))
+
+;; Accumulate the exact squared residual with the fitted near-end scale.
+(def- residual ((out str) (near (fn (i64) f64 !pure)) (i i64) (end i64) (a f64) (sum f64)) -> f64
+  (if (fx>= i end) sum
+    (let ((e (f64- (aec-sample out i 2 1) (f64* a (funcall near (fx- i 128))))))
+      (residual out near (fx+ i 1) end a (f64+ sum (f64* e e))))))
+
+;; Compute windowed double-talk SI-SDR without reprocessing the same fixture.
+(def- sisdr ((out str) (near (fn (i64) f64 !pure)) (lo i64) (hi i64)) -> f64
+  (let* ((p (projection out near lo hi 0.0 0.0))
+         (a (f64/ (car p) (f64+ (cdr p) 1e-12))))
+    (db-ratio (f64* (f64* a a) (cdr p)) (residual out near lo hi a 0.0))))
+
+;; Report metric values before applying the original thresholds.
+(def- report-quality ((name str) (values (list f64)) (ok bool)) -> i64 !io
+  (if ok (progn (print (cat "[OK] AEC " name " " (format-sexp values))) 0)
+    (progn (print-err (cat "[FAIL] AEC " name " " (format-sexp values))) 1)))
+
+;; Enable the microphone throughout a fixture unless it explicitly tests validity.
+(def- valid-all ((i i64)) -> f64 1.0)
+
+;; Check room echo, double-talk and a one-sample capture discontinuity.
+(def- room-quality ((backend AecBackend)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((sig (signals 'room 16000 (fx* 260 128) 42424242))
+         (far (car sig)) (near (cdr sig))
+         (taps (list (cons 48 0.55) (cons 63 -0.22) (cons 95 0.14) (cons 160 -0.07)))
+         (d (aec-run backend 16000 260 far
+                     (lambda ((i i64)) -> f64 (fe/f32-add (echo far i taps 0.0) (f64-vec-ref near i)))
+                     (lambda ((i i64)) -> f64 (if (fx= i 17920) 0.0 1.0))))
+         (e (erle d (fx* 90 128) (fx* 140 128)))
+         (sd (sisdr (cdr d) (lambda ((i i64)) -> f64 (f64-vec-ref near i)) (fx* 185 128) (fx* 235 128))))
+    (report-quality "room ERLE / double-talk SI-SDR" (list e sd) (and (at-most 20.0 e) (at-most 10.0 sd)))))
+
+;; Check colored speech at 16 and 48 kHz across a 160-to-320-sample delay jump.
+(def- colored-quality ((backend AecBackend) (sr i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((sig (signals 'colored sr (fx* sr 6) 123456789))
+         (far (car sig)) (near (cdr sig))
+         (cut (fx/ (fx* sr 42) 10))
+         (d (aec-run backend sr (fx/ (fx* sr 6) 128) far
+                     (lambda ((i i64)) -> f64
+                       (fe/f32-add (echo far i (list (cons (if (fx< i cut) 160 320) 0.5)) 0.0)
+                                   (f64-vec-ref near i))) valid-all))
+         (pre (erle d (fx* sr 2) (fx* sr 3)))
+         (dt (sisdr (cdr d) (lambda ((i i64)) -> f64 (f64-vec-ref near i)) (fx/ (fx* sr 31) 10) (fx/ (fx* sr 41) 10)))
+         (p (powers d (fx/ (fx* sr 45) 10) (fx/ (fx* sr 55) 10) 0.0 0.0 0.0))
+         (post (db-ratio (at p 0) (at p 1))) (peak (at p 2))
+         (rms (f64sqrt (f64/ (at p 1) (f64 sr))))
+         (rec (erle d (fx* sr 5) (fx/ (fx* sr 58) 10))))
+    (report-quality (cat "colored speech " (str sr) " pre/dt/post/recovery/RMS/peak")
+                    (list pre dt post rec rms peak)
+                    (and (at-most 35.0 pre) (at-most 8.0 dt) (at-most 5.0 post) (at-most 25.0 rec)
+                         (at-most rms 0.15) (at-most peak 1.5)))))
+
+;; Check divergence fallback against the previous raw-mic block.
+(def- fallback-error ((d (pair str str)) (j i64) (err f64) (peak f64)) -> (pair f64 f64)
+  (if (fx= j 128) (cons err peak)
+    (let ((x (aec-sample (car d) (fx+ 12800 j) 3 0)) (y (aec-sample (cdr d) (fx+ 12928 j) 2 1)))
+      (fallback-error d (fx+ j 1) (larger err (fabs (f64- y x))) (larger peak (fabs y))))))
+
+;; Exercise raw-mic fallback (H3) and preservation of converged weights through mute (M5).
+(def- guard-quality ((backend AecBackend)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((far (car (signals 'white 16000 (fx* 145 128) 314159265)))
+         (h3 (aec-run backend 16000 115 far
+                      (lambda ((i i64)) -> f64
+                        (if (fx< i 12800) (echo far i (list (cons 48 0.85)) 0.0) (tone32 0.02 500.0 i)))
+                      valid-all))
+         (h (fallback-error h3 0 0.0 0.0))
+         (m5 (aec-run backend 16000 145 far
+                      (lambda ((i i64)) -> f64
+                        (if (in-range i 12800 16640) 0.0 (echo far i (list (cons 48 0.65)) 0.0)))
+                      (lambda ((i i64)) -> f64 (if (in-range i 12800 16640) 0.0 1.0))))
+         (m (erle m5 (fx* 132 128) (fx* 142 128))))
+    (report-quality "H3 error/peak, M5 mute ERLE" (list (car h) (cdr h) m)
+                    (and (at-most (car h) 1e-3) (at-most (cdr h) 0.05) (at-most 20.0 m)))))
+
+;; Exercise the four delay jumps at each of two echo gains (M6).
+(def- jump-cases ((backend AecBackend) (far f64-vec) (g f64) (jumps (list i64)))
+    -> i64 (!io !fs !fs-ro !exec)
+  (if (null jumps) 0
+    (let* ((jump (car jumps))
+           (d (aec-run backend 16000 625 far
+                       (lambda ((i i64)) -> f64
+                         (echo far i (list (cons (if (fx< i 40000) 160 (fx+ 160 jump)) g)) 0.0))
+                       valid-all))
+           (peak (at (powers d 41600 80000 0.0 0.0 0.0) 2))
+           (rec (erle d 64000 78400))
+           (r (report-quality (cat "M6 gain=" (str g) " jump=" (str jump) " peak/recovery")
+                              (list peak rec) (and (at-most peak 2.0) (at-most 15.0 rec)))))
+      (fx+ r (jump-cases backend far g (cdr jumps))))))
+
+;; Quiet double-talk begins before its measurement window.
+(def- quiet-sample ((i i64)) -> f64
+  (if (in-range i 32000 39680) (tone32 0.33 610.0 i) 0.0))
+
+;; Compare recovery after full, louder, partial, and noisy partial path changes.
+(def- path-quality ((backend AecBackend)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((sig (signals 'epc 16000 (fx* 340 128) 987654321))
+         (far (car sig)) (near (cdr sig))
+         (short (list (cons 48 0.55))) (old (list (cons 48 0.55) (cons 160 -0.15)))
+         (shift (list (cons 200 -0.50) (cons 310 0.18)))
+         (partial (list (cons 48 0.44) (cons 200 0.33)))
+         (move (aec-run backend 16000 340 far
+                        (lambda ((i i64)) -> f64
+                          (fe/f32-add (echo far i (if (fx< i 15360) old shift) 0.0) (f64-vec-ref near i)))
+                        valid-all))
+         (pre (erle move (fx* 80 128) (fx* 120 128)))
+         (post (erle move (fx* 210 128) (fx* 255 128)))
+         (dt (sisdr (cdr move) (lambda ((i i64)) -> f64 (f64-vec-ref near i)) (fx* 265 128) (fx* 325 128)))
+         (loud (aec-run backend 16000 320 far
+                        (lambda ((i i64)) -> f64
+                          (fe/f32-add (echo far i (if (fx< i 12800) short (list (cons 200 -1.75))) 0.0)
+                                      (quiet-sample i))) valid-all))
+         (l (erle loud (fx* 195 128) (fx* 245 128)))
+         (qd (sisdr (cdr loud) quiet-sample (fx* 255 128) (fx* 310 128)))
+         (p (erle (aec-run backend 16000 260 far
+                           (lambda ((i i64)) -> f64 (echo far i (if (fx< i 12800) short partial) 0.0))
+                           valid-all) (fx* 200 128) (fx* 255 128)))
+         (noise (background 0 246813579 (f64-vec-make (fx* 280 128) 0.0)))
+         (n (erle (aec-run backend 16000 280 far
+                           (lambda ((i i64)) -> f64 (fe/f32-add (echo far i (if (fx< i 12800) short partial) 0.0) (f64-vec-ref noise i)))
+                           valid-all) (fx* 210 128) (fx* 275 128))))
+    (report-quality "path change pre/post/double-talk/+10dB/quiet/partial/noisy" (list pre post dt l qd p n)
+                    (and (at-most 25.0 pre) (at-most 20.0 post) (at-most 15.0 dt) (at-most 20.0 l)
+                         (at-most 15.0 qd) (at-most 25.0 p) (at-most 7.5 n)))))
+
+;; Generate the separate deterministic low-level background for noisy path change.
+(def- background ((i i64) (seed i64) (out !f64-vec)) -> f64-vec
+  (if (fx= i (f64-vec-len out)) out
+    (let ((next (host/xorshift32 seed)))
+      (background (fx+ i 1) next (f64-vec-set out i (fe/f32-round (f64* 0.055 (noise-unit next))))))))
+
+;; Apply the same quality thresholds to the selected compiled backend.
+(def- run-quality ((dir str) (qemu (? str)) (cc (? str))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((backend (make-aecbackend dir qemu cc))
+         (r (room-quality backend)) (p (path-quality backend))
+         (c16 (colored-quality backend 16000)) (c48 (colored-quality backend 48000))
+         (h (guard-quality backend))
+         (far (car (signals 'matrix 16000 80000 987654321)))
+         (jumps (list 80 240 400 640))
+         (j50 (jump-cases backend far 0.5 jumps))
+         (j85 (jump-cases backend far 0.85 jumps))
+         (failures (fx+ (fx+ (fx+ r p) (fx+ c16 c48)) (fx+ h (fx+ j50 j85)))))
+    (if (and cc (fx= failures 0)) (print "[OK] AEC quality on compiled C11") nil)
+    failures))
+
+;; Generate the six-block native parity fixtures with the original stream of RNG states.
+(def- v2-data ((p sc/Program) (st sc/SchedState) (kind sym) (n i64) (b i64) (seed i64)
+                (in !strbuf)) -> (tuple str str i64)
+  (let* ((amp (if (eq kind 'voice) 0.15 0.2))
+         (noise (host/noise-frame n seed (fe/f32-div amp 32768.0) nil))
+         (x (car noise))
+         (block (if (eq kind 'aec)
+                  (list (v2-mic x nil) x (rep-f n 1.0 nil))
+                  (list x (rep-f n (fe/f32-round 0.95) nil))))
+         (o (host/sched-block p st block n))
+         ((input !strbuf) (host/pack-block in block)))
+    (if (fx= b 5)
+      (let* ((out (sc/schedout-outs o)) (probe (if (eq kind 'aec) (cadr out) (car out))))
+        (vec (strbuf-to-str input) (strbuf-to-str (host/pack-frame (strbuf-new 64) (take-n probe 16 nil)))
+             (cdr noise)))
+      (v2-data p (sc/schedout-state o) kind n (fx+ b 1) (cdr noise) input))))
+
+;; The AEC parity fixture feeds a scaled copy of the reference signal into the mic.
+(def- v2-mic ((far (list f64)) (acc (list f64))) -> (list f64)
+  (if (null far) (reverse acc) (v2-mic (cdr far) (cons (fe/f32-mul (fe/f32-round 0.4) (car far)) acc))))
+
+;; Compare the original 16-sample probe on each available compiled backend.
+(def- check-v2-case ((dir str) (p sc/Program) (kind sym) (n i64) (seed i64)
+                     (native bool) (cc (? str)) (qemu (? str))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let* ((d (v2-data p (host/sched-start p 16000 nil) kind n 0 seed (strbuf-new 16384)))
+         (start
+           (fx*
+             (cond
+               ((eq kind 'agc) 20)
+               ((eq kind 'aec) 44)
+               (t 40))
+             n))
+         (end (fx+ start 64))
+         (c (or (null cc)
+                (equal (sub (host/run-c11 dir cc p 16000 n 6 (at d 0) nil 131072) start end) (at d 1))))
+         (x (or (not native)
+                (equal (sub (host/run-native dir nil p 16000 n 6 (at d 0) nil 131072) start end) (at d 1))))
+         (a (or (null qemu)
+                (equal (sub (host/run-native dir qemu p 16000 n 6 (at d 0) nil 131072) start end) (at d 1)))))
+    (if (and c x a) (cons 0 (at d 2))
+      (progn (print-err (cat "[FAIL] Voice II " (str kind) " parity (C11/x64/a64): " (format-sexp (list c x a))))
+             (cons 1 (at d 2))))))
+
+;; Carry the same RNG across the AGC2, AEC, and Voice II pipeline fixtures.
+(def- check-v2-parity ((dir str) (native bool) (cc (? str)) (qemu (? str))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((agc (check-v2-case dir (kw5/agc2-standalone 16000 t) 'agc 160 777777 native cc qemu))
+         (aec (check-v2-case dir (kw5/w9-aec 16000 t) 'aec 128 (cdr agc) native cc qemu))
+         (voice (check-v2-case dir (kw5/w10b-voice-chain 16000 t) 'voice 160 (cdr aec) native cc qemu))
+         (failures (fx+ (car agc) (fx+ (car aec) (car voice)))))
+    (if (and cc (fx= failures 0)) (print "[OK] Voice II compiled C11 0-ULP vs sched (AGC2/W9/W10b)") nil)
+    failures))
+
+;; Stage Alien C11 inputs only when the genuine AGC2 comparator can run.
+(def- check-upstream ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((cc (sh/which "clang")) (cxx (sh/which "clang++")) (web (find-webrtc)))
+    (cond
+      ((or (null cc) (null cxx)) (progn (print "[SKIP] voice2_parity_test (upstream AGC2): clang/clang++ not found") 0))
+      ((null web) (run-agc2 cxx cc nil dir nil))
+      (t
+       (let ((c16 (sh/path-join dir "a16.c")) (c32 (sh/path-join dir "a32.c")) (c48 (sh/path-join dir "a48.c")))
+         (emit-c (kw5/agc2-standalone 16000 t) c16)
+         (emit-c (kw5/agc2-standalone 32000 t) c32)
+         (emit-c (kw5/agc2-standalone 48000 t) c48)
+         (run-agc2 cxx cc web dir (list c16 c32 c48)))))))
+
+;; The upstream compiler and checkout gate only the real AGC2 comparison.
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "adsp_v2_par"
+    (lambda ((dir str))
+      (let* ((native (host/native-host)) (cc (host/find-c11 "voice2_parity_test" native)) (qemu (find-qemu)))
+        (if (not native) (print "[SKIP] voice2_parity_test (x64): Linux AVX2/FMA or ld unavailable") nil)
+        (if (null qemu) (print "[SKIP] voice2_parity_test (a64): qemu-aarch64 not found") nil)
+        (let ((parity (check-v2-parity dir native cc qemu))
+              (c-quality (if cc (run-quality dir nil cc) 0))
+              (quality (cond (native (run-quality dir nil nil)) (qemu (run-quality dir qemu nil))
+                             (t (progn (print "[SKIP] voice2_parity_test (AEC quality): native host unavailable") 0))))
+              (upstream (check-upstream dir)))
+          (fx+ (fx+ upstream parity) (fx+ c-quality quality)))))))

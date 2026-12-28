@@ -3,7 +3,7 @@
 ;;; to resolve the checkout root, locate host tools (qemu-aarch64, compilers, readelf), and scan readelf output.
 
 (module audio_rt_host_helpers
-  (export repo-root find-root-at find-qemu find-tool tok-at first-defined-dynsym compile-aa-duplex-leaf)
+  (export repo-root find-root-at find-qemu find-qemu-with-cross-gcc find-tool tok-at first-defined-dynsym compile-aa-duplex-leaf)
 
   (import sh :as sh)
   (import str :as s)
@@ -25,15 +25,28 @@
     (let ((env-r (sh/getenv "ALIEN_AUDIO_RT_ROOT")))
       (if (and (not (null env-r)) (not (equal env-r ""))) env-r (find-root-up dir marker))))
 
-  ;; Locate `qemu-aarch64` on PATH or `$HOME/bin`.
+  ;; Locate either QEMU executable on PATH or in a safe `$HOME/bin`.
   (def find-qemu () -> (? str) (!fs-ro !exec)
-    (let* ((q1 (or (sh/which "qemu-aarch64") ""))
-           (home (or (sh/getenv "HOME") ""))
-           (hq (if (equal home "") "" (sh/path-join home "bin/qemu-aarch64"))))
-      (cond
-        ((not (equal q1 "")) q1)
-        ((and (not (equal hq "")) (sh/file-p hq)) hq)
-        (t nil))))
+    (or (sh/find-qemu-aarch64)
+        (if-some (home (sh/getenv "HOME"))
+          (let ((qemu (sh/path-join home "bin/qemu-aarch64"))
+                (static (sh/path-join home "bin/qemu-aarch64-static")))
+            (cond ((sh/safe-exe-p qemu) qemu) ((sh/safe-exe-p static) static) (t nil)))
+          nil)))
+
+  ;; The Studio ABI driver links against static AArch64 libc via the cross compiler.
+  (def find-qemu-with-cross-gcc ((suite str)) -> (? str) (!io !fs-ro !exec)
+    (let* ((qemu (sh/find-qemu-aarch64))
+           (gcc (sh/which "aarch64-linux-gnu-gcc"))
+           (missing (cond ((null qemu) "qemu-aarch64")
+                          ((null gcc) "aarch64-linux-gnu-gcc")
+                          ((not (if-some (probe (sh/mktemp-file nil "adsp-cross-gcc"))
+                                  (let ((r (sh/exec-cmd (list gcc "-static" "-x" "c" "-" "-o" probe) "int main(void){return 0;}\n")))
+                                    (and (fx= (at (sh/exec-cmd (list "rm" "-f" "--" probe) "") 0) 0) (fx= (at r 0) 0)))
+                                  nil)) "static AArch64 libc")
+                          (t nil))))
+      (if (null missing) qemu
+        (progn (print (cat "[SKIP] " suite " (a64-neon): " missing " not found")) nil))))
 
   ;; Resolve a host tool via `command -v`, or nil when it is absent.
   (def find-tool ((name str)) -> (? str) !exec
