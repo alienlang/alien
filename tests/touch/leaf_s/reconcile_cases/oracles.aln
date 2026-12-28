@@ -1,0 +1,460 @@
+;;; The embedded C11 reference for the reconciliation leaves: move planning, metrics and the AMBS
+;;; stream reader, gate and cases the differential runs compare the production leaves against.
+(module reconcile_cases.oracles
+  (export move-oracle metric-oracle ambs-reference ambs-steps ambs-cases)
+
+  ;; Use a literal remove/insert sequence instead of Fenwick arithmetic. Quadratic simulation
+  ;; is confined to the small test arrays; independently check the final permutation too.
+  (def move-oracle () -> str
+    "#include \"am_runtime.h\"
+#define CAP 129U
+static uint32_t pos[CAP], keys[CAP+1], targets[CAP+1], scratch[AM_LIS_SCRATCH(CAP)+1];
+static uint32_t tails[CAP], prev[CAP], kept[CAP], live[CAP];
+static uint32_t seed = 0x78ef23U;
+static uint32_t draw(void) { seed = seed * 1664525U + 1013904223U; return seed; }
+static int same(uint32_t m) {
+    uint32_t len = 0, moves = 0;
+    for (uint32_t k = 0; k < m; ++k) {
+        uint32_t j = 0;
+        while (j < len && pos[tails[j]] < pos[k]) ++j;
+        prev[k] = j ? tails[j-1] : m;
+        tails[j] = k;
+        if (j == len) ++len;
+        kept[k] = 0; live[k] = k;
+        keys[k] = targets[k] = UINT32_MAX;
+    }
+    for (uint32_t k = tails[len-1]; k != m; k = prev[k]) kept[k] = 1;
+    for (uint32_t k = 0; k <= AM_LIS_SCRATCH(m); ++k) scratch[k] = 0xa57eU;
+    keys[m] = targets[m] = 0xfedcba98U;
+    int64_t count = am_rec_s_moves(pos, m, keys, targets, scratch);
+    if (count != m-len || keys[m] != 0xfedcba98U || targets[m] != 0xfedcba98U ||
+        scratch[AM_LIS_SCRATCH(m)] != 0xa57eU) return 0;
+    for (uint32_t k = m; k-- > 0;) {
+        if (kept[k]) continue;
+        uint32_t j = 0;
+        while (j < m && live[j] != pos[k]) ++j;
+        if (j == m) return 0;
+        for (; j+1 < m; ++j) live[j] = live[j+1];
+        j = 0;
+        if (k+1 == m) j = m-1;
+        else while (j+1 < m && live[j] != pos[k+1]) ++j;
+        if (keys[moves] != k || targets[moves] != j) return 0;
+        ++moves;
+        for (uint32_t i = m-1; i > j; --i) live[i] = live[i-1];
+        live[j] = pos[k];
+    }
+    for (uint32_t k = 0; k < m; ++k) if (live[k] != pos[k]) return 0;
+    for (uint32_t k = moves; k < m; ++k)
+        if (keys[k] != UINT32_MAX || targets[k] != UINT32_MAX) return 0;
+    return moves == m-len;
+}
+static int check_moves(void) {
+    pos[0] = 1; pos[1] = 0;
+    if (am_rec_s_moves(pos, 0, keys, targets, scratch) || am_rec_s_moves(pos, 1, keys, targets, scratch)) return 10;
+    if (am_rec_s_moves(pos, 429496729, keys, targets, scratch)) return 11;
+    if (am_rec_s_moves(NULL, 2, keys, targets, scratch) || am_rec_s_moves(pos, 2, NULL, targets, scratch) ||
+        am_rec_s_moves(pos, 2, keys, NULL, scratch) || am_rec_s_moves(pos, 2, keys, targets, NULL)) return 12;
+    if (!same(2)) return 13;
+    pos[0] = 0; pos[1] = 1; scratch[0] = 123;
+    if (am_rec_s_moves(pos, 2, keys, targets, scratch) || scratch[0] != 123) return 14;
+    pos[0] = 2; pos[1] = 0; scratch[6] = 0; keys[0] = targets[0] = 321;
+    if (am_rec_s_moves(pos, 2, keys, targets, scratch) || keys[0] != 321 || targets[0] != 321) return 15;
+    pos[0] = 1; pos[1] = 1;
+    if (am_rec_s_moves(pos, 2, keys, targets, scratch) || keys[0] != 321 || targets[0] != 321) return 16;
+    pos[0] = 1; pos[1] = 2; pos[2] = 0;
+    if (!same(3)) return 17;
+    pos[0] = 2; pos[1] = 1; pos[2] = 0;
+    if (!same(3)) return 18;
+    /* Factoradic enumeration of every permutation through length eight. */
+    for (uint32_t m = 2, fact = 1; m <= 8; ++m) {
+        fact *= m;
+        for (uint32_t n = 0; n < fact; ++n) {
+            uint32_t r = n;
+            for (uint32_t i = 0; i < m; ++i) {
+                uint32_t j = r % (i+1); r /= i+1;
+                pos[i] = pos[j]; pos[j] = i;
+            }
+            if (!same(m)) return (int)(20+m);
+        }
+    }
+    for (uint32_t n = 0; n < 1024; ++n) {
+        uint32_t m = 2 + n % (CAP-1);
+        for (uint32_t i = 0; i < m; ++i) {
+            uint32_t j = draw() % (i+1);
+            pos[i] = pos[j]; pos[j] = i;
+        }
+        if (!same(m)) return 30;
+    }
+    return 0;
+}
+")
+
+  ;; Independently count wire categories using named C fields rather than packed word offsets.
+  (def metric-oracle () -> str
+    "typedef struct {
+    AmTreeHdr h;
+    AmTNode n[9];
+    AmTPresent screen[8];
+    AmTProp p[9][7];
+} Snapshot;
+static Snapshot snap;
+static int metrics(void) {
+    const AmTreeHdr *h = &snap.h;
+    uint64_t children = 0, ints = 0, strings = 0, payload = 0, binds = 0, lists = 0, scroll = 0, titles = 0;
+    for (unsigned i = 0; i < h->node_count; ++i) {
+        const AmTNode *n = &snap.n[i];
+        children += n->child_count;
+        lists += n->kind == AM_VIEW_LAZY_LIST;
+        scroll += n->kind == AM_VIEW_SCROLL_VIEW;
+        binds += n->bind_count;
+        for (unsigned j = 0; j < n->prop_count; ++j) {
+            if (snap.p[i][j].is_str) { ++strings; payload += snap.p[i][j].str_len; }
+            else ++ints;
+        }
+    }
+    for (unsigned i = 0; i < h->present_count; ++i) titles += snap.screen[i].title_len;
+    uint64_t root = h->main_root != 0, n = h->node_count, screens = h->present_count;
+    uint64_t ops = n+root+1+children+ints+strings+binds+n+lists+scroll;
+    uint64_t bytes = AM_AMBP_HDR_SIZE+n*(6+21)+root*5+2+screens*11+titles+children*13+
+                     ints*11+strings*9+payload+binds*10+lists*57+scroll*17;
+    uint64_t bound = AM_AMBP_HDR_SIZE+8+n*(6+13+21)+ints*11+strings*9+payload+binds*10+
+                     lists*57+scroll*17+screens*12+titles;
+    uint64_t out[4];
+    out[0] = out[1] = out[2] = out[3] = UINT64_MAX;
+    int64_t work = am_rec_s_metrics((const uint32_t *)(const void *)&snap, out);
+    return work == (int64_t)(children+3*n) && out[0] == ops && out[1] == bytes && out[2] == bound &&
+           out[3] == UINT64_MAX;
+}
+static int check_metrics(void) {
+    if (!metrics()) return 40;
+    snap.h.main_root = 1; snap.h.node_count = 1;
+    if (!metrics()) return 41;
+    snap.n[0].kind = AM_VIEW_SCROLL_VIEW;
+    if (!metrics()) return 42;
+    snap.n[0].kind = AM_VIEW_LAZY_LIST;
+    if (!metrics()) return 43;
+    snap.n[0].flags = 255; snap.n[0].child_count = 1; snap.h.node_count = 2;
+    snap.n[0].bind_count = UINT16_MAX; snap.n[0].extra_off = offsetof(Snapshot,p);
+    snap.n[0].prop_count = 2; snap.p[0][0].prop_id = UINT16_MAX; snap.p[0][0]._pad = 255;
+    snap.p[0][1].is_str = 1;
+    if (!metrics()) return 44;
+    snap.p[0][1].str_len = UINT32_MAX; snap.p[0][1].is_str = 128;
+    if (!metrics()) return 45;
+    snap.h.present_count = 2; snap.h.present_off = offsetof(Snapshot,screen);
+    snap.screen[0].title_len = UINT16_MAX; snap.screen[1].title_len = 7; snap.screen[1].pres_kind = 2;
+    if (!metrics()) return 46;
+    for (uint32_t k = 0; k < 2048; ++k) {
+        snap.h.node_count = draw()%10; snap.h.main_root = draw()%3; snap.h.present_count = draw()%9;
+        for (unsigned i = 0; i < snap.h.present_count; ++i) snap.screen[i].title_len = (uint16_t)draw();
+        for (unsigned i = 0; i < snap.h.node_count; ++i) {
+            AmTNode *n = &snap.n[i];
+            n->extra_off = offsetof(Snapshot,p) + i*sizeof(snap.p[0]);
+            n->kind = (uint8_t)(draw()%12); n->flags = (uint8_t)draw(); n->child_count = draw()%120;
+            n->prop_count = (uint16_t)((draw() >> 8)%8); n->bind_count = (uint16_t)draw();
+            for (unsigned j = 0; j < n->prop_count; ++j) {
+                snap.p[i][j].is_str = (uint8_t)(draw() >> 31); snap.p[i][j].str_len = draw();
+            }
+        }
+        if (!metrics()) return 47;
+    }
+    return 0;
+}
+")
+
+  ;; Embedded C11 reference for AMBS v2 admission: a field-by-field parse and explicit state updates,
+  ;; independent of the leaf's packed words. Only the AMBP header parse is shared with production.
+  (def ambs-reference () -> str
+    "#include \"am_ambp_stream.h\"
+#define SAME(S, p, f) _Static_assert(p##_OFF_##f == offsetof(S, f), #S \".\" #f)
+_Static_assert(ambsreader_SIZEOF == sizeof(AmAmbpStreamReader) && ambsgate_SIZEOF == sizeof(AmAmbsHostGate), \"sizes\");
+SAME(AmAmbpStreamReader, ambsreader, dst); SAME(AmAmbpStreamReader, ambsreader, dst_cap);
+SAME(AmAmbpStreamReader, ambsreader, dst_used); SAME(AmAmbpStreamReader, ambsreader, view_epoch);
+SAME(AmAmbpStreamReader, ambsreader, frame_seq); SAME(AmAmbpStreamReader, ambsreader, total_ops);
+SAME(AmAmbpStreamReader, ambsreader, expected_idx); SAME(AmAmbpStreamReader, ambsreader, total_chunks);
+SAME(AmAmbpStreamReader, ambsreader, started); SAME(AmAmbpStreamReader, ambsreader, complete);
+SAME(AmAmbpStreamReader, ambsreader, aborted); SAME(AmAmbpStreamReader, ambsreader, full_reset);
+SAME(AmAmbsHostGate, ambsgate, reader); SAME(AmAmbsHostGate, ambsgate, dst);
+SAME(AmAmbsHostGate, ambsgate, dst_cap); SAME(AmAmbsHostGate, ambsgate, applied_epoch);
+SAME(AmAmbsHostGate, ambsgate, applied_seq); SAME(AmAmbsHostGate, ambsgate, inflight_epoch);
+SAME(AmAmbsHostGate, ambsgate, inflight_seq); SAME(AmAmbsHostGate, ambsgate, has_applied);
+SAME(AmAmbsHostGate, ambsgate, has_inflight); SAME(AmAmbsHostGate, ambsgate, chunk0_full_reset);
+_Static_assert(ambsgate_OFF_pad == offsetof(AmAmbsHostGate, _pad), \"AmAmbsHostGate._pad\");
+typedef struct { uint32_t flags, epoch, seq, idx, total, ops, size; } RefHeader;
+static int ref_header(const uint8_t *b, uint32_t len, RefHeader *h) {
+    if (!b || len < 28 || b[0] != 'A' || b[1] != 'M' || b[2] != 'B' || b[3] != 'S' || am_rd_u16(b+4) != 2)
+        return AM_ERR_INVALID;
+    h->flags = am_rd_u16(b+6); h->epoch = am_rd_u32(b+8); h->seq = am_rd_u32(b+12);
+    h->idx = am_rd_u16(b+16); h->total = am_rd_u16(b+18); h->ops = am_rd_u32(b+20); h->size = am_rd_u32(b+24);
+    if (h->flags > 3 || h->total == 0 || h->total > 64 || h->idx >= h->total) return AM_ERR_INVALID;
+    if (((h->flags & 2) != 0) != (h->idx+1 < h->total) || ((h->flags & 1) && h->idx)) return AM_ERR_INVALID;
+    return h->ops > 65536 || h->size != len-28 ? AM_ERR_INVALID : AM_OK;
+}
+static int ref_stop(AmAmbpStreamReader *r, int rc) {
+    r->aborted = 1; r->complete = 0; r->dst_used = 0; r->total_ops = 0;
+    return rc;
+}
+static int ref_read(AmAmbpStreamReader *r, const uint8_t *b, uint32_t len) {
+    RefHeader h;
+    if (!r) return AM_ERR_INVALID;
+    if (r->aborted || r->complete || ref_header(b, len, &h)) return ref_stop(r, AM_ERR_INVALID);
+    if (!r->started) { if (h.idx) return ref_stop(r, AM_ERR_INVALID); }
+    else if (h.idx != r->expected_idx || h.total != r->total_chunks || h.epoch != r->view_epoch ||
+             h.seq != r->frame_seq) return ref_stop(r, AM_ERR_INVALID);
+    if (h.ops > 65536-r->total_ops) return ref_stop(r, AM_ERR_INVALID);
+    if (h.size > r->dst_cap-r->dst_used) return ref_stop(r, AM_ERR_OOM);
+    if (!r->started) {
+        r->started = 1; r->view_epoch = h.epoch; r->frame_seq = h.seq;
+        r->total_chunks = (uint16_t)h.total; r->full_reset = h.flags & 1;
+    }
+    for (uint32_t i = 0; i < h.size; ++i) r->dst[r->dst_used+i] = b[28+i];
+    r->dst_used += h.size; r->total_ops += h.ops;
+    if (++r->expected_idx == r->total_chunks) r->complete = 1;
+    return AM_OK;
+}
+static int ref_newer(uint32_t e, uint32_t s, uint32_t e2, uint32_t s2) { return e != e2 ? e > e2 : s > s2; }
+static int ref_fresh(const AmAmbsHostGate *g, uint32_t e, uint32_t s) {
+    return !g->has_applied || ref_newer(e, s, g->applied_epoch, g->applied_seq);
+}
+static int ref_admissible(const AmAmbsHostGate *g, uint32_t e, uint32_t s) {
+    return ref_fresh(g, e, s) && (!g->has_inflight || ref_newer(e, s, g->inflight_epoch, g->inflight_seq));
+}
+static int ref_abort(AmAmbsHostGate *g, int rc) {
+    g->has_inflight = 0; g->chunk0_full_reset = 0;
+    g->reader.aborted = 1; g->reader.complete = 0; g->reader.dst_used = 0;
+    return rc;
+}
+static int ref_feed(AmAmbsHostGate *g, const uint8_t *b, uint32_t len, uint32_t *epoch, uint32_t *seq) {
+    RefHeader h;
+    int rc = ref_header(b, len, &h);
+    if (rc) return g->has_inflight ? ref_abort(g, rc) : rc;
+    if (h.idx) {
+        if (!g->has_inflight || ref_newer(g->inflight_epoch, g->inflight_seq, h.epoch, h.seq)) return AM_ERR_RELOAD_SEQ;
+        if ((rc = ref_read(&g->reader, b, len))) return ref_abort(g, rc);
+    } else {
+        if (!ref_admissible(g, h.epoch, h.seq)) return AM_ERR_RELOAD_SEQ;
+        AmAmbpStreamReader *r = &g->reader;
+        r->dst_used = r->view_epoch = r->frame_seq = r->total_ops = 0; r->expected_idx = r->total_chunks = 0;
+        r->started = r->complete = r->aborted = r->full_reset = 0;
+        r->dst = g->dst; r->dst_cap = g->dst_cap;
+        if ((rc = ref_read(r, b, len))) return ref_abort(g, rc);
+        g->has_inflight = 1; g->inflight_epoch = h.epoch; g->inflight_seq = h.seq; g->chunk0_full_reset = h.flags & 1;
+    }
+    if (!g->reader.complete) return AM_STATUS_PATCH_PENDING;
+    uint16_t flags = 0; uint32_t e = 0, s = 0, ops = 0;
+    if (am_ambp_parse_header(g->dst, g->reader.dst_used, &flags, &e, &s, &ops) || e != g->reader.view_epoch ||
+        s != g->reader.frame_seq || (flags & 1) != g->chunk0_full_reset) return ref_abort(g, AM_ERR_INVALID);
+    if (!ref_fresh(g, e, s)) return ref_abort(g, AM_ERR_RELOAD_SEQ);
+    *epoch = e; *seq = s;
+    return AM_OK;
+}
+static int ref_commit(AmAmbsHostGate *g, int stream, uint32_t e, uint32_t s) {
+    if (!ref_fresh(g, e, s) || (stream && (!g->has_inflight || !g->reader.complete || g->reader.aborted ||
+        e != g->inflight_epoch || s != g->inflight_seq))) return AM_ERR_RELOAD_SEQ;
+    g->has_applied = 1; g->applied_epoch = e; g->applied_seq = s;
+    if (g->has_inflight && !ref_newer(g->inflight_epoch, g->inflight_seq, e, s)) ref_abort(g, 0);
+    if (stream) g->reader.aborted = 0;
+    return AM_OK;
+}
+")
+
+  ;; Paired production and reference state. Every step demands equal status, outputs, fields and payload.
+  (def ambs-steps () -> str
+    "#define ANY 99
+static uint8_t wire[160], body[2][256], other[2][64];
+static uint32_t wire_len;
+static AmAmbpStreamReader rd[2];
+static AmAmbsHostGate gate[2];
+static int same_reader(const AmAmbpStreamReader *a, const AmAmbpStreamReader *b) {
+    for (unsigned i = 0; i < sizeof body[0]; ++i) if (body[0][i] != body[1][i]) return 0;
+    return a->dst_cap == b->dst_cap && a->dst_used == b->dst_used && a->view_epoch == b->view_epoch &&
+           a->frame_seq == b->frame_seq && a->total_ops == b->total_ops && a->expected_idx == b->expected_idx &&
+           a->total_chunks == b->total_chunks && a->started == b->started && a->complete == b->complete &&
+           a->aborted == b->aborted && a->full_reset == b->full_reset &&
+           am_ambs_reader_is_complete(a) == (b->complete && !b->aborted);
+}
+static int same_gate(void) {
+    const AmAmbsHostGate *a = &gate[0], *b = &gate[1];
+    return same_reader(&a->reader, &b->reader) && a->dst == a->reader.dst && a->dst_cap == b->dst_cap &&
+           a->applied_epoch == b->applied_epoch && a->applied_seq == b->applied_seq &&
+           a->inflight_epoch == b->inflight_epoch && a->inflight_seq == b->inflight_seq &&
+           a->has_applied == b->has_applied && a->has_inflight == b->has_inflight &&
+           a->chunk0_full_reset == b->chunk0_full_reset;
+}
+static void scrub(void *p, uint32_t n, uint8_t v) { for (uint32_t i = 0; i < n; ++i) ((uint8_t *)p)[i] = v; }
+/* Production initializers must overwrite garbage; the reference starts from explicit zeros. */
+static int new_reader(uint32_t cap) {
+    scrub(&rd[0], sizeof rd[0], 0xa5); scrub(&rd[1], sizeof rd[1], 0);
+    rd[1].dst = cap ? body[1] : NULL; rd[1].dst_cap = cap;
+    return am_ambs_reader_init(&rd[0], cap ? body[0] : NULL, cap) == AM_OK && same_reader(&rd[0], &rd[1]);
+}
+static int new_gate(uint32_t cap) {
+    scrub(&gate[0], sizeof gate[0], 0xa5); scrub(&gate[1], sizeof gate[1], 0);
+    gate[1].dst = gate[1].reader.dst = cap ? body[1] : NULL; gate[1].dst_cap = gate[1].reader.dst_cap = cap;
+    return am_ambs_gate_init(&gate[0], cap ? body[0] : NULL, cap) == AM_OK && same_gate();
+}
+static void chunk(uint32_t flags, uint32_t e, uint32_t s, uint32_t idx, uint32_t total,
+                  uint32_t ops, uint32_t size) {
+    am_wr_u32(wire, AM_MAGIC_AMBS); am_wr_u16(wire+4, 2); am_wr_u16(wire+6, (uint16_t)flags);
+    am_wr_u32(wire+8, e); am_wr_u32(wire+12, s);
+    am_wr_u16(wire+16, (uint16_t)idx); am_wr_u16(wire+18, (uint16_t)total);
+    am_wr_u32(wire+20, ops); am_wr_u32(wire+24, size);
+    for (uint32_t i = 0; i < size; ++i) wire[28+i] = (uint8_t)(draw() >> 24);
+    wire_len = 28+size;
+}
+static void patch(uint8_t *p, uint32_t flags, uint32_t e, uint32_t s) {
+    am_wr_u32(p, AM_MAGIC_AMBP); am_wr_u16(p+4, AM_PROTO_VERSION); am_wr_u16(p+6, (uint16_t)flags);
+    am_wr_u32(p+8, e); am_wr_u32(p+12, s); am_wr_u32(p+16, 0);
+}
+/* One-chunk stream (e, s) around an AMBP header with its own flags and id. */
+static void whole(uint32_t flags, uint32_t e, uint32_t s, uint32_t bflags, uint32_t be, uint32_t bs) {
+    chunk(flags, e, s, 0, 1, 0, 20); patch(wire+28, bflags, be, bs);
+}
+static int reads(int want) {
+    int a = am_ambs_reader_feed(&rd[0], wire, wire_len), b = ref_read(&rd[1], wire, wire_len);
+    return a == b && (want == ANY || a == want) && same_reader(&rd[0], &rd[1]);
+}
+static int feeds(int want) {
+    const uint8_t *bp = wire;
+    uint32_t n = 7, e = 8, s = 9, e2 = 8, s2 = 9;
+    int a = am_ambs_gate_feed_chunk(&gate[0], wire, wire_len, &bp, &n, &e, &s);
+    int b = ref_feed(&gate[1], wire, wire_len, &e2, &s2);
+    return a == b && (want == ANY || a == want) && e == e2 && s == s2 && same_gate() &&
+           bp == (a ? NULL : body[0]) && n == (a ? 0 : gate[1].reader.dst_used);
+}
+static int admits(uint32_t e, uint32_t s, int want) {
+    uint8_t p[20]; uint32_t oe = 8, os = 9;
+    patch(p, e & 1, e, s);
+    int a = am_ambs_gate_admit_direct(&gate[0], p, 20, &oe, &os);
+    int b = ref_admissible(&gate[1], e, s) ? AM_OK : AM_ERR_RELOAD_SEQ;
+    return a == b && (want == ANY || a == want) && oe == (a ? 8 : e) && os == (a ? 9 : s) && same_gate();
+}
+static int commits(int stream, uint32_t e, uint32_t s, int want) {
+    int a = stream ? am_ambs_gate_commit_ambs(&gate[0], e, s) : am_ambs_gate_commit_direct(&gate[0], e, s);
+    return a == ref_commit(&gate[1], stream, e, s) && (want == ANY || a == want) && same_gate();
+}
+static int aborts(void) { am_ambs_gate_abort_inflight(&gate[0]); ref_abort(&gate[1], 0); return same_gate(); }
+")
+
+  ;; Directed boundaries with one exit code each, then a stateful random walk over colliding frame ids.
+  (def ambs-cases () -> str
+    "#define T(code, cond) do { if (!(cond)) return code; } while (0)
+static int check_reader(void) {
+    /* Each row overwrites two halfwords of a valid opening chunk: flags 3, chunk 0 of 2, 5 ops, 8 bytes. */
+    static const uint16_t bad[14][4] = {
+        {0, 0x4d40, 0, 0x4d40}, {2, 0xd342, 2, 0xd342}, {4, 3, 4, 3}, {4, 0x102, 4, 0x102}, {6, 1, 18, 0},
+        {6, 1, 16, 2}, {18, 65, 18, 65}, {6, 1, 6, 1}, {18, 1, 18, 1}, {6, 7, 6, 7}, {6, 0x8003, 6, 0x8003},
+        {20, 1, 22, 1}, {24, 7, 24, 7}, {24, 9, 24, 9}};
+    T(50, am_ambs_reader_init(NULL, body[0], 1) == -1 && am_ambs_reader_init(&rd[0], NULL, 1) == -1 &&
+          am_ambs_reader_feed(NULL, wire, 28) == -1 && !am_ambs_reader_is_complete(NULL));
+    T(51, new_reader(0)); chunk(0, 1, 1, 0, 1, 0, 0); T(51, reads(0) && rd[0].complete);
+    T(52, new_reader(64)); chunk(3, 1, 1, 0, 64, 65536, 8); T(52, reads(0) && rd[0].full_reset);
+    for (int k = 0; k < 14; ++k) {
+        T(53, new_reader(64)); chunk(3, 1, 1, 0, 2, 5, 8);
+        am_wr_u16(wire+bad[k][0], bad[k][1]); am_wr_u16(wire+bad[k][2], bad[k][3]);
+        T(54+k, reads(-1));
+    }
+    T(68, new_reader(64)); chunk(3, 1, 1, 0, 2, 5, 8); wire_len = 27; T(68, reads(-1));
+    T(69, new_reader(64) && am_ambs_reader_feed(&rd[0], NULL, 36) == -1 && rd[0].aborted);
+    T(70, new_reader(24)); chunk(2, 1, 2, 0, 3, 65535, 8); T(70, reads(0)); chunk(2, 1, 2, 1, 3, 1, 8);
+    T(70, reads(0)); chunk(0, 1, 2, 2, 3, 0, 8); T(70, reads(0) && rd[0].complete && rd[0].dst_used == 24);
+    T(71, reads(-1)); chunk(0, 1, 2, 0, 1, 0, 0); T(71, reads(-1));
+    for (int k = 0; k < 6; ++k) {
+        T(72, new_reader(64)); chunk(3, 1, 2, 0, 3, 65535, 8); T(72, reads(0));
+        chunk(k == 5 ? 3 : 2, k == 0 ? 2 : 1, k == 1 ? 3 : 2, k == 3 ? 0 : 1, k == 2 ? 4 : 3, k == 4 ? 2 : 1, 8);
+        T(73+k, reads(-1));
+    }
+    T(79, new_reader(64)); chunk(0, 1, 2, 1, 2, 0, 8); T(79, reads(-1));
+    T(80, new_reader(15)); chunk(2, 1, 2, 0, 2, 9, 8); T(80, reads(0)); chunk(0, 1, 2, 1, 2, 0, 8);
+    T(80, reads(-7) && reads(-1));
+    return 0;
+}
+static int check_gate(void) {
+    AmAmbsHostGate *a = &gate[0], *b = &gate[1];
+    T(81, am_ambs_gate_init(NULL, body[0], 1) == -1 && am_ambs_gate_init(a, NULL, 1) == -1 && new_gate(64));
+    am_ambs_gate_abort_inflight(NULL); whole(0, 0, 0, 0, 0, 0);
+    T(81, am_ambs_gate_feed_chunk(NULL, wire, 48, NULL, NULL, NULL, NULL) == -1 &&
+          am_ambs_gate_admit_direct(NULL, wire+28, 20, NULL, NULL) == -1 &&
+          am_ambs_gate_commit_ambs(NULL, 1, 1) == -1 && am_ambs_gate_commit_direct(NULL, 1, 1) == -1 &&
+          am_ambs_gate_admit_direct(a, wire, 20, NULL, NULL) == -1 &&
+          am_ambs_gate_admit_direct(a, wire+28, 20, NULL, NULL) == 0 && same_gate());
+    T(82, admits(0, 0, 0) && commits(1, 0, 0, -29) && feeds(0) && commits(1, 0, 0, 0) && commits(1, 0, 0, -29) &&
+          admits(0, 0, -29));
+    T(83, new_gate(64) && commits(0, 7, 10, 0) && commits(0, 7, 10, -29) && commits(0, 7, 9, -29) &&
+          commits(0, 6, 11, -29) && commits(0, 1U << 31, 0, 0) && commits(0, INT32_MAX, UINT32_MAX, -29));
+    T(84, new_gate(64)); chunk(3, 5, 5, 0, 2, 0, 8);
+    T(84, feeds(2) && feeds(-29) && admits(5, 5, -29) && admits(4, 9, -29) && admits(5, 6, 0) && commits(1, 5, 5, -29));
+    T(84, am_ambs_gate_feed_chunk(a, NULL, 36, NULL, NULL, NULL, NULL) == -1 && same_gate());
+    chunk(0, 5, 4, 1, 2, 0, 8); T(85, feeds(-29) && a->has_inflight);
+    chunk(0, 5, 6, 1, 2, 0, 8); T(86, feeds(-1) && !a->has_inflight);
+    chunk(0, 5, 5, 1, 2, 0, 8); T(87, feeds(-29));
+    chunk(2, 5, 5, 0, 2, 0, 8); T(88, feeds(2)); wire[0] = 0; T(88, feeds(-1) && feeds(-1));
+    T(88, new_gate(64)); chunk(2, 5, 5, 0, 2, 9, 8); T(88, feeds(2)); wire[0] = 0; T(88, feeds(-1));
+    /* An invalid header outranks a stale id: it aborts the frame in flight. */
+    chunk(2, 5, 5, 0, 2, 0, 8); T(88, feeds(2)); chunk(2, 5, 5, 0, 2, 65537, 8); T(88, feeds(-1) && !a->has_inflight);
+    chunk(3, 6, 1, 0, 2, 0, 8); T(89, feeds(2)); whole(0, 6, 2, 0, 6, 2); T(89, feeds(0) && !a->chunk0_full_reset);
+    T(90, commits(1, 6, 1, -29) && commits(1, 7, 2, -29) && commits(1, 6, 2, 0) && !a->reader.aborted && feeds(-29));
+    T(91, new_gate(19)); whole(1, 1, 1, 1, 1, 1); T(91, feeds(-7) && !a->has_inflight && !a->reader.started);
+    for (int k = 0; k < 5; ++k) {
+        T(92, new_gate(64)); whole(k == 0, 1, 2, k == 1, 1+(k == 2), 2+(k == 3)); if (k == 4) wire[28] = 0;
+        T(92+k, feeds(-1) && !a->has_inflight);
+    }
+    /* No call sequence leaves an applied frame at or past the one in flight, so force that state. */
+    T(97, new_gate(64)); chunk(2, 3, 3, 0, 2, 0, 20); patch(wire+28, 0, 3, 3); T(97, feeds(2));
+    a->has_applied = b->has_applied = 1; a->applied_epoch = b->applied_epoch = a->applied_seq = b->applied_seq = 3;
+    chunk(0, 3, 3, 1, 2, 0, 0); T(97, feeds(-29) && !a->has_inflight);
+    T(98, new_gate(64)); whole(0, 4, 4, 0, 4, 4); T(98, feeds(0) && commits(0, 4, 3, 0) && a->has_inflight);
+    T(98, commits(0, 4, 4, 0) && !a->has_inflight && commits(1, 4, 4, -29));
+    whole(1, 4, 5, 1, 4, 5); T(99, feeds(0) && commits(0, 5, 0, 0) && !a->has_inflight && a->reader.aborted);
+    whole(1, 5, 1, 1, 5, 1); T(100, feeds(0) && aborts() && commits(1, 5, 1, -29) && aborts());
+    /* A caller may re-point the gate's reader: the next chunk 0 must return to the gate's buffer and
+     * capacity, never bind the stale patch still there to a zero-filled retry of the same frame id.
+     * These cases leave the draw sequence of the random walk as they found it. */
+    uint32_t keep = seed;
+    for (uint32_t k = 0; k < 2; ++k) {
+        uint32_t cap = k ? 8 : 64;
+        T(109+k, new_gate(64)); whole(0, 6, 6, 0, 6, 6); T(109+k, feeds(0) && aborts());
+        T(109+k, am_ambs_reader_init(&a->reader, other[0], cap) == 0);
+        T(109+k, am_ambs_reader_init(&b->reader, other[1], cap) == 0);
+        chunk(0, 6, 6, 0, 1, 0, 20); scrub(wire+28, 20, 0); T(109+k, feeds(-1) && !a->has_inflight);
+    }
+    /* The patch length is reported before the id, so aliased outputs keep the id. */
+    uint32_t x = 7, y = 7, e = 0, id = 0;
+    T(111, new_gate(64)); whole(0, 9, 3, 0, 9, 3); T(111, ref_feed(b, wire, wire_len, &e, &id) == 0);
+    T(111, am_ambs_gate_feed_chunk(a, wire, wire_len, NULL, &x, &x, &y) == 0 && x == 9 && y == 3 && same_gate());
+    T(112, new_gate(64)); whole(0, 9, 3, 0, 9, 3); T(112, ref_feed(b, wire, wire_len, &e, &id) == 0);
+    T(112, am_ambs_gate_feed_chunk(a, wire, wire_len, NULL, &x, &y, &x) == 0 && x == 3 && y == 9 && same_gate());
+    seed = keep;
+    return 0;
+}
+static int check_ambs(void) {
+    static const uint32_t ids[6] = {0, 1, 2, INT32_MAX, 1U << 31, UINT32_MAX};
+    int rc = check_reader();
+    if (!rc) rc = check_gate();
+    for (uint32_t k = 0; !rc && k < 30000; ++k) {
+        uint32_t x = draw() >> 8, y = draw() >> 8, e = ids[x%6], s = ids[(x >> 4)%6], total = 1+(x >> 8)%3;
+        uint32_t idx = (x >> 11)%total, op = (x >> 16)%16;
+        if (!(k%512)) T(101, new_gate(k%1024 ? 64 : 30) && new_reader(k%1024 ? 30 : 64));
+        if (op > 3 && gate[1].has_inflight) { e = gate[1].inflight_epoch; s = gate[1].inflight_seq; }
+        if (op > 5 && gate[1].has_inflight) { total = gate[1].reader.total_chunks; idx = gate[1].reader.expected_idx; }
+        chunk((idx+1 < total ? 2 : 0) | (idx ? 0 : y & 1), e, s, idx, total, y & 16 ? 32768 : 0, idx ? y%16 : 20);
+        if (!idx) patch(wire+28, y & 1, e, s);
+        if (!(y & 0x1f00)) wire[(y >> 13)%28] ^= (uint8_t)(1U << (y >> 5)%8);
+        if (op == 0) T(102, commits(0, e, s, ANY));
+        else if (op == 1) T(103, commits(1, e, s, ANY));
+        else if (op == 2) T(104, admits(e, s, ANY));
+        else if (op == 3) T(105, aborts());
+        else T(106, feeds(ANY));
+        if (rd[1].started && (y & 0x600000)) {
+            am_wr_u32(wire+8, rd[1].view_epoch); am_wr_u32(wire+12, rd[1].frame_seq);
+        }
+        if (rd[1].aborted || rd[1].complete) T(107, new_reader(k%2 ? 30 : 64));
+        T(108, reads(ANY));
+    }
+    return rc;
+}
+int run(void) {
+    int rc = check_metrics();
+    if (!rc) rc = check_moves();
+    return rc ? rc : check_ambs();
+}
+"))

@@ -1,0 +1,229 @@
+;;; Shared-library visibility, mock parity, the freestanding AArch64 cross-compile, the host
+;;; sanitizer suite and the GCC warning levels for the iOS reconciler leaf.
+(module ios_leaf_cases.host_checks
+  (import sh :as sh)
+  (import str :as s)
+  (import ios_uikit_leaf_s_fixtures_b :as ufxb)
+  (import ios_uikit_leaf_s_fixtures_c :as ufxc)
+  (import ios_leaf_s_common)
+  (import ios_mock_leaf_common :as mockleaf)
+  (import ios_publish.ios_publish_wrapper :as pubwrap)
+  (import ios_leaf_cases.unit_c :only (receipt-checks unit-c-part1 unit-c-part2 unit-c-uri-shapes unit-c-part3))
+  (import ios_leaf_cases.oom :only (run-oom-check))
+  (import ios_leaf_cases.mutants :only (pending-mutant))
+  (export run-host-checks gcc-check)
+
+  ;; Release links never carry the two dev-only reload leaves.
+  (def- drop-reload-leaf ((ps (list str))) -> (list str)
+    (cond ((null ps) nil)
+          ((or (s/ends-with (car ps) "/am_reload_leaf_s_host.o") (s/ends-with (car ps) "/am_core_reload_leaf_s_host.o"))
+           (drop-reload-leaf (cdr ps)))
+          (t (cons (car ps) (drop-reload-leaf (cdr ps))))))
+
+  ;; Build -shared -fPIC .so in one iOS reconciler build mode and verify 0 JUMP_SLOT & 0 exported am_ios_s_*.
+  ;; Only the dev DSO may carry am_reload_s_* symbols (hidden or local ones included), and it must carry them.
+  (def- check-one-so ((cc str) (re str) (root str) (wd str) (obj str)
+                      (label str) (aot-only bool) (extra (list str))) -> i64 (!io !exec !fs-ro)
+    (let* ((so (sh/path-join wd (cat "libam_ios_" label ".so")))
+           (dev (equal label "dev"))
+           (leaves (ensure-core-leaves root wd (not aot-only)))
+           (core-os (if dev leaves (drop-reload-leaf leaves)))
+           (core (append (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_anim.c"
+                               "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
+                               "ext/touch/core/am_layout_v2.c" "ext/touch/core/am_primitives.c"
+                               "ext/touch/core/am_reconcile.c" "ext/touch/core/am_runtime.c"
+                               "ext/touch/core/am_vm.c")
+                         (if aot-only nil (list "ext/touch/core/am_reload.c"))))
+           (cpaths (prefix-paths root core))
+           (cmd (append (list cc "-std=c11" "-O2" "-shared" "-fPIC" "-fvisibility=hidden"
+                              "-Wall" "-Wextra" "-Werror"
+                              (cat "-I" (sh/path-join root "ext/touch/core"))
+                              (cat "-I" (sh/path-join root "ext/touch/ios")))
+                        (append extra (cons (sh/path-join root "ext/touch/ios/am_ios_reconciler.c")
+                                            (append cpaths (cons obj (append core-os (list "-o" so))))))))
+           (cr (sh/exec-cmd cmd ""))
+           (rr (if (fx= (at cr 0) 0) (sh/exec-cmd (list re "-rW" so) "") (list 1 "" (at cr 2))))
+           (sr (if (fx= (at rr 0) 0) (sh/exec-cmd (list re "--dyn-syms" "-W" so) "") (list 1 "" (at rr 2))))
+           (ar (if (fx= (at sr 0) 0) (sh/exec-cmd (list re "-sW" so) "") (list 1 "" (at sr 2)))))
+      (cond
+        ((not (fx= (at cr 0) 0)) (progn (print-err (cat "[FAIL] shared .so " label " build:\n" (at cr 2))) -1))
+        ((not (fx= (at rr 0) 0)) (progn (print-err (cat "[FAIL] readelf -rW " label ":\n" (at rr 2))) -1))
+        ((s/contains (at rr 1) "am_ios_s_")
+         (progn (print-err (cat "[FAIL] shared .so " label " has relocation for am_ios_s_*:\n" (at rr 1))) -1))
+        ((not (fx= (at sr 0) 0)) (progn (print-err (cat "[FAIL] readelf --dyn-syms " label ":\n" (at sr 2))) -1))
+        ((s/contains (at sr 1) "am_ios_s_")
+         (progn (print-err (cat "[FAIL] shared .so " label " exports am_ios_s_* in dynsym:\n" (at sr 1))) -1))
+        ((not (fx= (at ar 0) 0)) (progn (print-err (cat "[FAIL] readelf -sW " label ":\n" (at ar 2))) -1))
+        ((and (not dev) (s/contains (at ar 1) "am_reload_s_"))
+         (progn (print-err (cat "[FAIL] shared .so " label " retains dev-only am_reload_s_* symbols")) -1))
+        ((and dev (not (s/contains (at ar 1) "am_reload_s_")))
+         (progn (print-err (cat "[FAIL] shared .so " label " lost the am_reload_s_* leaf")) -1))
+        (t 0))))
+
+  ;; Verify 0 JUMP_SLOT & 0 exported am_ios_s_* across DEV, RELEASE, and AOT_ONLY shared links.
+  (def- check-shared-visibility ((cc str) (root str) (wd str) (obj str)) -> i64 (!io !exec !fs-ro)
+    (if-some (re (find-tool "readelf"))
+      (let* ((r0 (check-one-so cc re root wd obj "dev" nil nil))
+             (r1 (if (fx= r0 0) (check-one-so cc re root wd obj "rel" nil (list "-DALIEN_TOUCH_RELEASE")) -1))
+             (r2 (if (fx= r1 0)
+                   (check-one-so cc re root wd obj "aot" t (list "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY"))
+                   -1)))
+        (if (fx= r2 0)
+          (progn (print (cat "[OK] test_ios_leaf_s (shared -fPIC .so dev+rel+aot: 0 JUMP_SLOT & 0 exported am_ios_s_*;"
+                             " am_reload_s_* in dev only)"))
+                 0)
+          -1))
+      (progn (print "[SKIP] test_ios_leaf_s (shared .so visibility): readelf not found") 1)))
+
+  ;; Build and run the mock parity program, under ASan/UBSan when `san` is set (plain -O2 otherwise).
+  (def- run-mock-check ((cc str) (root str) (wd str) (obj str) (san bool)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((src (sh/path-join wd "am_ios_mock_test.c"))
+           (bin (sh/path-join wd "am_ios_mock_test"))
+           (core (cons "ext/touch/ios/am_ios_reconciler.c" (mock-host-srcs)))
+           (san-fl (if san
+                     (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
+                           "-fno-omit-frame-pointer")
+                     nil))
+           (_ (write-file src (ufxb/mock-c-src)))
+           (cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                              (cat "-I" (sh/path-join root "ext/touch/core"))
+                              (cat "-I" (sh/path-join root "ext/touch/ios")))
+                        (append san-fl (cons src (append (prefix-paths root core)
+                                                         (cons obj (cons (mockleaf/mock-leaf-obj root wd)
+                                                                         (append (ensure-core-leaves root wd t)
+                                                                                 (list "-lpthread" "-lm" "-o" bin)))))))))
+           (cr (sh/exec-cmd cmd ""))
+           (er (if (fx= (at cr 0) 0) (sh/exec-cmd (list bin) "") (list 1 "" (at cr 2)))))
+      (cond
+        ((not (fx= (at cr 0) 0)) (progn (print-err (cat "[FAIL] mock parity build:\n" (at cr 2))) -1))
+        ((not (fx= (at er 0) 0)) (progn (print-err (cat "[FAIL] mock parity run:\n" (at er 1) (at er 2))) -1))
+        (t (progn (print (cat (s/trim (at er 1)) (if san " [ASan+UBSan]" " [plain O2]"))) 0)))))
+
+  ;; Freestanding `clang --target=aarch64-linux-gnu` -Werror compile of reconciler + mock, then `ld.lld -r` with
+  ;; the AArch64 leaf object must leave 0 undefined `am_ios_s_*` symbols; returns 0 ok, 1 skip, -1 fail.
+  (def- run-a64-cross-check ((root str) (wd str)) -> i64 (!io !exec !fs-ro)
+    (if-some (clang (find-tool "clang"))
+      (let* ((inc (list (cat "-I" (sh/path-join root "ext/touch/core")) (cat "-I" (sh/path-join root "ext/touch/ios"))))
+             (base (append (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-std=c11" "-O2"
+                                 "-Wall" "-Wextra" "-Werror" "-Wpedantic") inc))
+             (ro (sh/path-join wd "am_ios_reconciler_a64.o"))
+             (mo (sh/path-join wd "am_ios_mock_a64.o"))
+             (r1 (sh/exec-cmd (append base (list "-c" (sh/path-join root "ext/touch/ios/am_ios_reconciler.c") "-o" ro))
+                              ""))
+             (r2 (if (fx= (at r1 0) 0)
+                   (sh/exec-cmd (append base (list "-c" (sh/path-join root "ext/touch/ios/AMUIKitMockRuntime.c") "-o" mo))
+                                "")
+                   r1)))
+        (if (not (fx= (at r2 0) 0))
+          (progn (print-err (cat "[FAIL] AArch64 freestanding C11 cross-compile:\n" (at r2 2))) -1)
+          (let ((lld (find-tool "ld.lld")) (re (find-tool "readelf")))
+            (if (or (null lld) (null re))
+              (progn (print "[OK] test_ios_leaf_s (clang aarch64-linux-gnu freestanding -Werror: reconciler + mock)")
+                     (print "[SKIP] test_ios_leaf_s (AArch64 ld.lld -r symbol resolution): ld.lld/readelf not found") 1)
+              (let* ((co (sh/path-join wd "am_ios_a64_combined.o"))
+                     (lr (sh/exec-cmd (list lld "-r" ro mo (sh/path-join wd "am_ios_leaf_s_aarch64-linux.o")
+                                                     (mockleaf/mock-leaf-for root wd "aarch64-linux") "-o" co) ""))
+                     (sr (if (fx= (at lr 0) 0) (sh/exec-cmd (list re "-sW" co) "") (list 1 "" (at lr 2))))
+                     (syms (at sr 1)))
+                (cond
+                  ((not (fx= (at sr 0) 0)) (progn (print-err (cat "[FAIL] AArch64 ld.lld -r:\n" (at sr 2))) -1))
+                  ((not (s/contains syms " am_ios_s_index_get"))
+                   (progn (print-err "[FAIL] AArch64 combined object lacks leaves") -1))
+                  ((or (s/contains syms "UND am_ios_s_") (s/contains syms "UND am_mock_s_"))
+                   (progn (print-err (cat "[FAIL] AArch64 unresolved am_ios_s_* / am_mock_s_*:\n" syms)) -1))
+                  (t (progn (print (cat "[OK] test_ios_leaf_s (clang aarch64-linux-gnu freestanding -Werror + ld.lld -r:"
+                                        " 0 UND am_ios_s_* / am_mock_s_*)"))
+                            0))))))))
+      (progn (print "[SKIP] test_ios_leaf_s (AArch64 C11 cross-compile): clang not found") 1)))
+
+  ;; Run C99/C11 header checks, 3-mode shared .so 0 JUMP_SLOT check, O2 + ASan/UBSan + Valgrind unit + OOM tests.
+  (def run-host-checks ((root str) (wd str) (hdr str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((htgt (host-target)))
+      (if (equal htgt "")
+        (progn (print "[SKIP] test_ios_leaf_s (host C11 checks): unsupported host target") 1)
+        (if-some (cc (or (find-tool "clang") (find-tool "gcc")))
+          (let* ((inc-core (sh/path-join root "ext/touch/core"))
+                 (inc-ios (sh/path-join root "ext/touch/ios"))
+                 (obj (sh/path-join wd (cat "am_ios_leaf_s_" htgt ".o")))
+                 (c99 (sh/exec-cmd (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-fsyntax-only" "-x" "c"
+                                         hdr)
+                                   ""))
+                 (r-so (if (fx= (at c99 0) 0) (check-shared-visibility cc root wd obj) -1))
+                 (src (sh/path-join wd "am_ios_leaf_unit.c"))
+                 (_ (write-file src (cat (unit-c-part1 hdr) (unit-c-part2) (unit-c-uri-shapes)
+                                         (receipt-checks (read-file (sh/path-join inc-ios "AMUIKitHost.m")))
+                                         (ufxc/presentation-unit) (unit-c-part3))))
+                 (b-o2 (sh/path-join wd "am_ios_leaf_unit_o2"))
+                 (drv (sh/path-join wd "ios_unit.o"))
+                 (compile (if (fx>= r-so 0)
+                            (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                                               (cat "-I" inc-core) (cat "-I" inc-ios) "-c" src "-o" drv) "")
+                            (list 1 "" "")))
+                 (c-o2 (if (fx= (at compile 0) 0) (sh/exec-cmd (list cc drv obj "-o" b-o2) "") compile))
+                 (e-o2 (if (fx= (at c-o2 0) 0) (sh/exec-cmd (list b-o2) "") (list 1 "" (at c-o2 2))))
+                 (san-fl (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
+                               "-fno-omit-frame-pointer"))
+                 (r-san (if (fx= (at e-o2 0) 0)
+                          (if (probe-san cc wd san-fl)
+                            (let* ((b-s (sh/path-join wd "am_ios_leaf_unit_asan"))
+                                   (cs (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                                                                  "-Wpedantic" (cat "-I" inc-core) (cat "-I" inc-ios))
+                                                            (append san-fl (list src obj "-o" b-s))) "")))
+                              (if (fx= (at cs 0) 0)
+                                (let ((es (sh/exec-cmd (list b-s) "")))
+                                  (if (fx= (at es 0) 0)
+                                    (progn (print "[OK] test_ios_leaf_s (ASan + UBSan)") 0)
+                                    (progn (print-err (cat "[FAIL] ASan/UBSan run:\n" (at es 1) (at es 2))) -1)))
+                                (progn (print-err (cat "[FAIL] ASan/UBSan build:\n" (at cs 2))) -1)))
+                            (progn (print "[SKIP] test_ios_leaf_s (ASan+UBSan): sanitizer runtime unavailable") 1))
+                          -1))
+                 (r-vg (if (fx>= r-san 0)
+                         (if-some (vg (find-tool "valgrind"))
+                           (let ((ev (sh/exec-cmd (list vg "--error-exitcode=99" "--leak-check=full" "-q" b-o2) "")))
+                             (if (fx= (at ev 0) 0)
+                               (progn (print "[OK] test_ios_leaf_s (Valgrind Memcheck: 0 errors, 0 leaks)") 0)
+                               (progn (print-err (cat "[FAIL] Valgrind:\n" (at ev 1) (at ev 2))) -1)))
+                           (progn (print "[SKIP] test_ios_leaf_s (Valgrind): valgrind not found") 1))
+                         -1))
+                 (r-oom (if (fx>= r-vg 0) (run-oom-check cc root wd obj) -1))
+                 (r-mock (if (fx>= r-oom 0) (run-mock-check cc root wd obj (fx= r-san 0)) -1))
+                 (r-wire (if (fx>= r-mock 0)
+                           (ufxb/gesture-wire-check cc root wd (prefix-paths root (mock-host-srcs))
+                                                    (cons obj (cons (mockleaf/mock-leaf-obj root wd)
+                                                                     (ensure-core-leaves root wd t)))
+                                                    (fx= r-san 0))
+                           -1))
+                 (r-wrap (if (fx>= r-wire 0) (pubwrap/wrapper-check cc root wd obj) -1))
+                 (r-a64 (if (fx>= r-wrap 0) (run-a64-cross-check root wd) -1)))
+            (cond
+              ((not (fx= (at c99 0) 0)) (progn (print-err (cat "[FAIL] --emit-header C99:\n" (at c99 2))) -1))
+              ((fx< r-so 0) -1)
+              ((not (fx= (at e-o2 0) 0)) (progn (print-err (cat "[FAIL] unit O2:\n" (at e-o2 1) (at e-o2 2))) -1))
+              ((or (fx< r-san 0) (fx< r-vg 0) (fx< r-oom 0) (fx< r-mock 0) (fx< r-wire 0) (fx< r-wrap 0)
+                   (fx< r-a64 0))
+               -1)
+              ((not (fx= (leaf-mutant-loop (sh/path-join root "build/alien") cc wd
+                                           (read-file (sh/path-join root "lib/touch/am_ios_leaf_s.aln")) drv
+                                           (cons (pending-mutant) (ufxc/presentation-mutants)) nil 0 0) 0)) -1)
+              (t (progn (print (s/trim (at e-o2 1)))
+                        (fx+ (fx+ r-mock (fx+ r-wire r-wrap)) (fx+ r-so (fx+ r-san (fx+ r-vg (fx+ r-oom r-a64)))))))))
+          (progn (print "[SKIP] test_ios_leaf_s (host C11 checks): no C compiler found") 1)))))
+
+  ;; Compile the real adapter: GCC's inlined copy diagnostics vary with the optimization level.
+  (def- gcc-levels ((gcc str) (root str) (wd str) (opts (list str))) -> i64 (!io !exec)
+    (if (null opts) 0
+      (let* ((ios (sh/path-join root "ext/touch/ios"))
+             (cmd (list gcc "-std=c11" (car opts) "-Wall" "-Wextra" "-Werror" "-c"
+                        (cat "-I" (sh/path-join root "ext/touch/core")) (cat "-I" ios)
+                        (sh/path-join ios "am_ios_reconciler.c") "-o" (sh/path-join wd "ios_rec.o")))
+             (rc (sh/exec-cmd cmd ""))
+             (label (cat "am_ios_reconciler.c: " gcc " " (car opts) " -Werror")))
+        (if (fx= (at rc 0) 0)
+          (progn (print (cat "[OK] " label)) (gcc-levels gcc root wd (cdr opts)))
+          (progn (print-err (cat "[FAIL] " label "\n" (at rc 1) (at rc 2))) -1)))))
+
+  ;; Probe GCC separately even when Clang is the preferred host compiler.
+  (def gcc-check ((root str) (wd str)) -> i64 (!io !exec)
+    (if-some (gcc (find-tool "gcc"))
+      (gcc-levels gcc root wd (list "-O1" "-O2" "-Os" "-O3"))
+      (progn (print "[SKIP] iOS reconciler warning checks: gcc not found") 1))))
