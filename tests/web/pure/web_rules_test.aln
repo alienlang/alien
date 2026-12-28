@@ -8,6 +8,8 @@
 ;;;      to HEAD and links sent ahead, for every status.
 ;;;   5. WebSocket masks with four different bytes, over all steps of the length.
 ;;;   6. Outgoing requests: names of hosts, which statuses are tried again, and reservations.
+;;;   7. ASCII bytes: lowercase of every byte at every offset of short values, every token byte, trimmed
+;;;      whitespace, header lookup under any spelling, and the RPC schema fingerprint.
 
 (import result :as res)
 (import crypto :as crypto)
@@ -21,6 +23,7 @@
 (import web.ws :as ws)
 (import web.webhook_core :as wh)
 (import web.client_core :as cc)
+(import web.rpc_dsl :as rpc)
 
 ;; Abort with label unless ok holds.
 (def- check ((label str) (ok bool)) -> bool
@@ -393,6 +396,97 @@
     (check "not twice" (not (takes (cdr (cc/gate-handoff-call st 7 100)) 7 100)))
     (check "a second reservation under the same number" (not (car (cc/gate-reserve st 7 10 9000 1000))))))
 
+;; ---------------------------------------------------------------------------
+;; 7. ASCII lowercase
+;; ---------------------------------------------------------------------------
+
+;; Independent statement of the rule: only A..Z move, each by 32.
+(def- low-byte ((b i64)) -> i64 (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+
+;; Byte b at offset i of an n-byte run of fill byte f, mapped through low-byte when lowered.
+(def- one-at ((b i64) (i i64) (n i64) (f i64) (lowered bool)) -> str
+  (strbuf-to-str (one-at-loop b i n f lowered 0 (strbuf-new (fx+ n 1)))))
+(def- one-at-loop ((b i64) (i i64) (n i64) (f i64) (lowered bool) (k i64) (sb !strbuf)) -> !strbuf
+  (if (fx= k n) sb
+    (let ((c (if (fx= k i) b f)))
+      (one-at-loop b i n f lowered (fx+ k 1) (strbuf-push-byte! sb (if lowered (low-byte c) c))))))
+
+;; Every byte value at every offset of every length up to 40, in a run of a lowercase and an uppercase fill byte.
+(def- all-lower ((n i64)) -> bool
+  (or (fx> n 40)
+      (progn (all-lower-at n 0) (all-lower (fx+ n 1)))))
+(def- all-lower-at ((n i64) (i i64)) -> bool
+  (or (fx= i n)
+      (progn (all-lower-bytes n i 0) (all-lower-at n (fx+ i 1)))))
+(def- all-lower-bytes ((n i64) (i i64) (b i64)) -> bool
+  (or (fx= b 256)
+      (progn (check (cat "ascii-lower of byte " (str b) " at " (str i) " of " (str n))
+                    (and (equal (wt/ascii-lower (one-at b i n 97 nil)) (one-at b i n 97 t))
+                         (equal (wt/ascii-lower (one-at b i n 77 nil)) (one-at b i n 77 t))))
+             (all-lower-bytes n i (fx+ b 1)))))
+
+;; Independent statement of the RFC 9110 tchar rule: letters, digits and fifteen marks.
+(def- tchar-ref-p ((b i64)) -> bool
+  (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 48) (fx<= b 57))
+      (fx>= (string-find "!#$%&'*+-.^_`|~" (bytes-byte b) 0) 0)))
+
+;; ascii-tchar-p agrees with the rule on every byte value and the edges around it.
+(def- all-tchars ((b i64)) -> bool
+  (or (fx= b 300)
+      (progn (check (cat "tchar " (str b)) (eq (wt/ascii-tchar-p b) (and (fx>= b 0) (fx< b 256) (tchar-ref-p b))))
+             (all-tchars (fx+ b 1)))))
+
+;; Independent statement of trim-ows: drop SP and HTAB from both ends only.
+(def- ows-p ((s str) (i i64)) -> bool (or (fx= (byte s i) 32) (fx= (byte s i) 9)))
+(def- trim-ref ((s str)) -> str
+  (let* ((n (len s)) (l (first-non-ows s 0 n)) (r (last-non-ows s n l))) (sub s l r)))
+(def- first-non-ows ((s str) (i i64) (n i64)) -> i64 (if (and (fx< i n) (ows-p s i)) (first-non-ows s (fx+ i 1) n) i))
+(def- last-non-ows ((s str) (j i64) (l i64)) -> i64 (if (and (fx> j l) (ows-p s (fx- j 1))) (last-non-ows s (fx- j 1) l) j))
+
+;; trim-ows on every value of up to 6 bytes over SP, HTAB, CR, VT and a letter.
+(def- all-trims ((s str) (depth i64)) -> bool
+  (check (cat "trim-ows of [" s "]") (equal (wt/trim-ows s) (trim-ref s)))
+  (or (fx= depth 6)
+      (progn (all-trims (cat s " ") (fx+ depth 1)) (all-trims (cat s (bytes-byte 9)) (fx+ depth 1))
+             (all-trims (cat s (bytes-byte 13)) (fx+ depth 1)) (all-trims (cat s (bytes-byte 11)) (fx+ depth 1))
+             (all-trims (cat s "a") (fx+ depth 1)))))
+
+;; Repeated request headers in wire order under any spelling, and the first one alone.
+(def- test-header-lookup () -> bool
+  (let ((r (wt/make-webreq (wt/ProtoH1) "GET" "/" "" "a.test"
+             (list (cons "Accept" "1") (cons "X-A" "2") (cons "accept" "3") (cons "ACCEPT" "4") (cons "acceptx" "5")
+                   (cons "Accepts" "6") (cons "x-a" "7")) (vec) (wt/ReqEmpty) "127.0.0.1" "" 0 "")))
+    (check "repeated headers" (and (equal (wt/req-headers-all r "accept") (list "1" "3" "4"))
+                                   (equal (wt/req-headers-all r "AcCePt") (list "1" "3" "4"))
+                                   (equal (wt/req-headers-all r "x-a") (list "2" "7"))
+                                   (null (wt/req-headers-all r "accep")) (null (wt/req-headers-all r "missing"))
+                                   (equal (wt/req-header-get r "ACCEPT") "1") (equal (wt/req-header-get r "X-a") "2")))))
+
+;; The schema fingerprint of a service with every kind of method, pinned to the value the digest string gives.
+(def- test-schema-hash () -> bool
+  (let ((h (lambda ((p str) (e wt/ReqEnv)) -> (res/Result str rpc/RpcErr) (res/Ok p))))
+    (check "schema hash"
+      (match (rpc/rpc-service-build "alien.test.v1" "Mix"
+               (list (rpc/make-rpcmethod 1 "ping" (rpc/RpcUnary) (rpc/AuthRead) 1000 t h)
+                     (rpc/make-rpcmethod 42 "Feed" (rpc/RpcServerStream) (rpc/AuthRead) 1000 t h)
+                     (rpc/make-rpcmethod 7 "up" (rpc/RpcClientStream) (rpc/AuthWrite) 1000 nil h)
+                     (rpc/make-rpcmethod 1234567 "chat" (rpc/RpcBidiStream) (rpc/AuthWrite) 1000 nil h)))
+        ((res/Ok s) (and (fx= (rpc/rpcservice-schema-hash s) 1117014652218174027) (fx= (rpc/rpcservice-id s) 3647807274)))
+        ((res/Err _) nil)))))
+
+;; Fixed cases: empty, all 256 bytes in order, and the header names the callers compare.
+(def- test-lower () -> bool
+  (let ((every (strbuf-to-str (fill-every 0 (strbuf-new 257)))))
+    (check "ascii-lower of all bytes" (equal (wt/ascii-lower every) (strbuf-to-str (low-every 0 (strbuf-new 257)))))
+    (check "ascii-lower fixed" (and (equal (wt/ascii-lower "") "") (equal (wt/ascii-lower "Content-Type") "content-type")
+                                    (equal (wt/ascii-lower "content-type") "content-type")
+                                    (equal (wt/ascii-lower "X-Forwarded-FOR@[`{") "x-forwarded-for@[`{")
+                                    (equal (wt/ascii-lower (cat (bytes-byte 196) "Z")) (cat (bytes-byte 196) "z"))))))
+(def- fill-every ((b i64) (sb !strbuf)) -> !strbuf
+  (if (fx= b 256) sb (fill-every (fx+ b 1) (strbuf-push-byte! sb b))))
+(def- low-every ((b i64) (sb !strbuf)) -> !strbuf
+  (if (fx= b 256) sb (low-every (fx+ b 1) (strbuf-push-byte! sb (low-byte b)))))
+
 ;; Entry point: 42 when everything holds.
 (def main () -> i64
   (test-jwt)
@@ -410,6 +504,13 @@
   (masks (list 0 1 2 3 4 5 6 7 8 9 124 125 126 127 128 255 256 257 65534 65535 65536 65537))
   (test-long-lengths)
   (test-urls)
+  (test-lower)
+  (all-lower 0)
+  (all-tchars -40)
+  (all-trims "" 0)
+  (test-header-lookup)
+  (test-schema-hash)
+  (check "tchar names" (and (wt/valid-header-name-p "X-Ok_1~") (not (wt/valid-header-name-p "X Bad"))))
   (match (cc/client-cfg-validate (cc/client-cfg-default)) ((res/Ok p) (all-statuses p 100) (test-reservation p))
     ((res/Err e) (error e)))
   42)

@@ -64,7 +64,7 @@
         (if (not (null err)) (values err by-id by-nm nil "")
           (index-methods path (cdr ms) (put by-id mid m) (put by-nm mnm m)
             (cons (alnr/make-methodmeta mid mnm ks (cat "/rpc/" path "/" mnm)) metas)
-            (strbuf-push-str! sig-sb (cat "|" (str mid) ":" mnm ":" (str ks))))))))
+            (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! sig-sb 124) (str mid)) 58) mnm) 58) (str ks)))))))
 
   ;; Compile a typed RpcService with deterministic u60 schema fingerprint and duplicate-ID checks.
   (def (rpc-service-build !e) ((pkg str) (name str) (methods (list (RpcMethod !e))))
