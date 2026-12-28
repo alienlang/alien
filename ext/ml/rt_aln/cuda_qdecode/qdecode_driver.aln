@@ -1,0 +1,130 @@
+;;; Pure-Alien quantized-decode runtime core: the driver trait, slots, pool jobs and replies.
+;;; It is ready for Phase-3 router and native driver wiring. ext/ml/rt_qdecode.h stays in service until the daemon switches.
+;;;
+;;; ext/ml/rt_qdecode.h is a CPU header. Each of its verbs answers UNSUPPORTED_BACKEND for a CUDA session or a CUDA slot, and it
+;;; has no kernel, launch, stream, capture query or cuBLAS call. So this trait has none either: a CUDA session, healthy,
+;;; capturing or poisoned, is refused from qd-state alone, and no other method runs. The trait lists the host effects that the header does have.
+;;; No effectful closure is stored anywhere. A pool job is plain data, and the driver runs its lanes with qdecode_worker/run-lane.
+(module qdecode_driver
+  (export QdDriver qd-state qd-slot qd-alloc-slot qd-free-slot qd-hugepage qd-pool-init qd-pool-run qd-claim qd-read qd-write
+          qd-memcpy qd-memalign qd-malloc qd-free qd-set-scratch qd-clear-istft qd-best-tier qd-cached-tier qd-cache-tier qd-env
+          qd-page-size qd-resolve qd-open-read qd-release qd-fstat qd-close qd-mmap qd-munmap qd-sigbus-init qd-pread
+          Session make-session session-cuda session-scratch session-scratch-cap session-istft
+          Slot make-slot slot-handle slot-dtype slot-numel slot-cuda slot-mmap slot-readonly slot-kv-pool slot-host
+          slot-with-dtype slot-with-numel slot-with-cuda slot-with-mmap slot-with-readonly slot-with-kv-pool slot-with-host
+          FileStat make-filestat filestat-regular filestat-size Resolved PathRef PathError
+          QuantJob make-quantjob quantjob-threads quantjob-x quantjob-m quantjob-k quantjob-nb quantjob-bias quantjob-tier
+          quantjob-qa quantjob-da quantjob-corr
+          GemmJob make-gemmjob gemmjob-threads gemmjob-fmt gemmjob-tier gemmjob-qa gemmjob-da gemmjob-corr gemmjob-weights
+          gemmjob-scales gemmjob-out gemmjob-m gemmjob-n gemmjob-k gemmjob-nb gemmjob-pairs gemmjob-rtiles gemmjob-chunk
+          PackJob make-packjob packjob-threads packjob-fmt packjob-raw packjob-n packjob-nb packjob-heads packjob-np packjob-w
+          packjob-s packjob-guarded
+          QuantizeJob make-quantizejob quantizejob-threads quantizejob-fmt quantizejob-src quantizejob-raw quantizejob-n quantizejob-nb
+          Job Quant Gemm Pack Quantize job-name job-threads lane-count
+          QdResult Done Fail rt-qd-err rt-qd-plan-err
+          Range make-range none handle? address span? apart? cuda-slot?)
+
+  ;; Router state for one verb. scratch and istft are host addresses, 0 when the buffer does not exist.
+  (struct Session (cuda bool) (scratch int) (scratch-cap int) (istft int))
+  ;; Tensor slot. readonly is rt_slot_is_readonly. host is an address as a u64 or as its negative i64 encoding.
+  (struct Slot (handle int) (dtype i64) (numel int) (cuda bool) (mmap bool) (readonly bool) (kv-pool bool) (host int))
+  ;; The part of struct stat that the verbs read.
+  (struct FileStat (regular bool) (size int))
+  ;; Answer of the path guard: a reference to open and release, or a refusal. Either refusal field may be nil, as in rt_pg_resolve.
+  (data Resolved (PathRef (ref int)) (PathError (code (? str)) (message (? str))))
+
+  ;; RtQdQuantTask: rows of activations to signed bytes, scales and corrections.
+  (struct QuantJob (threads i64) (x int) (m i64) (k i64) (nb i64) (bias i64) (tier i64) (qa int) (da int) (corr int))
+  ;; RtQdGemmTask: output tiles that the lanes claim in chunks.
+  (struct GemmJob (threads i64) (fmt i64) (tier i64) (qa int) (da int) (corr int) (weights int) (scales int) (out int)
+          (m i64) (n i64) (k i64) (nb i64) (pairs i64) (rtiles i64) (chunk i64))
+  ;; RtQdPackTask: panels of 16 rows. An address of 0 in w or s skips that output. guarded marks a mapped source.
+  (struct PackJob (threads i64) (fmt i64) (raw int) (n i64) (nb i64) (heads i64) (np i64) (w int) (s int) (guarded bool))
+  ;; RtQdQuantizeTask: rows of floats to GGUF blocks.
+  (struct QuantizeJob (threads i64) (fmt i64) (src int) (raw int) (n i64) (nb i64))
+  ;; One rt_pool_run call.
+  (data Job (Quant (quant QuantJob)) (Gemm (gemm GemmJob)) (Pack (pack PackJob)) (Quantize (quantize QuantizeJob)))
+
+  ;; Native worker that a job names.
+  (def job-name ((j Job)) -> str
+    (match j ((Quant _q) "rt_qd_quant_worker") ((Gemm _g) "rt_qd_gemm_worker") ((Pack _p) "rt_qd_pack_worker")
+           ((Quantize _z) "rt_qd_quantize_worker")))
+  ;; Thread limit that a verb passes to rt_pool_run.
+  (def job-threads ((j Job)) -> i64
+    (match j ((Quant q) (quantjob-threads q)) ((Gemm g) (gemmjob-threads g)) ((Pack p) (packjob-threads p))
+           ((Quantize z) (quantizejob-threads z))))
+  ;; Lanes that rt_pool_run uses for a limit on a pool of that size.
+  (def lane-count ((limit i64) (pool i64)) -> i64
+    (let ((n (if (fx< limit pool) limit pool))) (cond ((fx< n 1) 1) ((fx> n 16) 16) (t n))))
+
+  ;; Host effects of the header, one method for each. Addresses that the runtime passes, also inside jobs, are u64 integers.
+  ;; qd-alloc-slot returns a Slot or the allocator message. An address of 0 is a failed allocation or mapping.
+  ;;
+  ;; Output memory must not overlap live inputs. What qd-alloc-slot, qd-memalign, qd-malloc and qd-mmap return must be disjoint
+  ;; from every live slot, buffer and mapping: lanes write outputs while other lanes still read inputs, in no fixed order. The
+  ;; verbs check each output slot against all of their operands and buffers. They free an overlapping slot and answer OOM.
+  ;;
+  ;; qd-set-scratch returns true once the session owns the buffer. On false the session keeps its old buffer, and the caller
+  ;; frees the new one. Clearing the buffer with address 0 always succeeds.
+  ;; qd-pool-run runs run-lane for each lane below lane-count, joins them and returns the bitwise or of the lane flags. It starts
+  ;; the claim counter at 0, and qd-claim is an atomic fetch-and-add on it.
+  ;; qd-read returns nil only for a guarded range that faulted. qd-pread returns a byte count or a negative errno.
+  ;; qd-cached-tier returns -1 until qd-cache-tier has stored the process-wide choice.
+  (trait (QdDriver d !e)
+    (qd-state ((x d)) -> Session !e)
+    (qd-slot ((x d) (handle int)) -> (? Slot) !e)
+    (qd-alloc-slot ((x d) (dtype i64) (numel int)) -> (or Slot str) !e)
+    (qd-free-slot ((x d) (handle int)) -> nil !e)
+    (qd-hugepage ((x d) (addr int) (bytes int)) -> nil !e)
+    (qd-pool-init ((x d)) -> i64 !e)
+    (qd-pool-run ((x d) (job Job)) -> i64 !e)
+    (qd-claim ((x d) (count i64)) -> i64 !e)
+    (qd-read ((x d) (addr int) (bytes i64)) -> (? u8-vec) !e)
+    (qd-write ((x d) (addr int) (data u8-vec)) -> nil !e)
+    (qd-memcpy ((x d) (dst int) (src int) (bytes int)) -> nil !e)
+    (qd-memalign ((x d) (align i64) (bytes int)) -> int !e)
+    (qd-malloc ((x d) (bytes int)) -> int !e)
+    (qd-free ((x d) (addr int)) -> nil !e)
+    (qd-set-scratch ((x d) (addr int) (cap int)) -> bool !e)
+    (qd-clear-istft ((x d)) -> nil !e)
+    (qd-best-tier ((x d)) -> i64 !e)
+    (qd-cached-tier ((x d)) -> i64 !e)
+    (qd-cache-tier ((x d) (tier i64)) -> nil !e)
+    (qd-env ((x d) (name str)) -> (? str) !e)
+    (qd-page-size ((x d)) -> int !e)
+    (qd-resolve ((x d) (path str)) -> Resolved !e)
+    (qd-open-read ((x d) (ref int)) -> i64 !e)
+    (qd-release ((x d) (ref int)) -> nil !e)
+    (qd-fstat ((x d) (fd i64)) -> (? FileStat) !e)
+    (qd-close ((x d) (fd i64)) -> nil !e)
+    (qd-mmap ((x d) (bytes int) (fd i64) (offset int)) -> int !e)
+    (qd-munmap ((x d) (addr int) (bytes int)) -> nil !e)
+    (qd-sigbus-init ((x d)) -> bool !e)
+    (qd-pread ((x d) (fd i64) (addr int) (bytes int) (offset int)) -> int !e))
+
+  ;; Reply of a verb: the output handle, or the wire error code and its message.
+  (data QdResult (Done (handle int)) (Fail (code str) (message str)))
+  ;; rt_qd_err.
+  (def rt-qd-err ((code str) (message str)) -> QdResult (Fail code message))
+  ;; rt_qd_plan_err: maps a planner status to its wire code.
+  (def rt-qd-plan-err ((rc i64) (message str)) -> QdResult
+    (Fail (case rc ((1) "BAD_ARGS") ((2) "BAD_SHAPE") (else "OVERFLOW")) message))
+
+  ;; The null address, which is also the capacity of a missing buffer.
+  (def none () -> int 0)
+  ;; Opaque handles are positive and below 2^60.
+  (def handle? ((h int)) -> bool (and (> h 0) (< h 1152921504606846976)))
+  ;; Unsigned form of an address. Tagged ARM64 pointers may arrive as negative i64 values.
+  (def address ((a int)) -> int (if (and (< a 0) (>= a -9223372036854775808)) (+ a 18446744073709551616) a))
+  ;; True for a non-null range that ends within the 64-bit address space.
+  (def span? ((a int) (bytes int)) -> bool
+    (let ((u (address a))) (and (> u 0) (>= bytes 0) (<= (+ u bytes) 18446744073709551616))))
+  ;; True for a present slot that lives on a CUDA device.
+  (def cuda-slot? ((s (? Slot))) -> bool (if (null s) nil (slot-cuda s)))
+  ;; Host memory in use, with an unsigned address.
+  (struct Range (addr int) (bytes int))
+  ;; True when the n bytes at unsigned address a share no byte with any range.
+  (def apart? ((a int) (n int) (rs (list Range))) -> bool
+    (or (null rs)
+        (let ((b (range-addr (car rs))) (m (range-bytes (car rs))))
+          (and (or (= n 0) (= m 0) (<= (+ a n) b) (<= (+ b m) a)) (apart? a n (cdr rs)))))))

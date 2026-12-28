@@ -1,0 +1,240 @@
+;;; Pure-Alien quantized-decode runtime core: QD_PACK_W, QD_PACK_S, QD_QUANTIZE, QGEMM and QGATHER.
+;;; It is ready for Phase-3 router and native driver wiring. ext/ml/rt_qdecode.h stays in service until the daemon switches.
+;;; Every verb checks its arguments in the native order and with the native codes and messages. The first error is returned:
+;;; cleanup never replaces it. A CUDA session is refused from its state alone, without a slot lookup or any later driver call.
+(module qdecode_ops
+  (import qdecode_driver :as d)
+  (import qdecode_plan :as p)
+  (import qdecode_worker :as w)
+  (export lookup alloc-output rt-qd-scratch rt-qd-scratch-trim rt-qd-scratch-free rt-qd-tier rt-qd-check-packed
+          rt-qd-op-pack rt-qd-op-quantize rt-qd-qgemm rt-qd-op-gather)
+
+  ;; Slot of a handle. Values outside the handle range never reach the driver.
+  (def (lookup a !e :where (d/QdDriver a !e)) ((x a) (h int)) -> (? d/Slot) !e (if (d/handle? h) (d/qd-slot x h) nil))
+  ;; Bytes that a slot holds.
+  (def- slot-bytes ((s d/Slot)) -> int (* (d/slot-numel s) (p/dtype-bytes (d/slot-dtype s))))
+  ;; True when each slot has a usable address range. The native runtime guarantees this for its own slots.
+  (def- mapped? ((ss (list d/Slot))) -> bool
+    (or (null ss) (and (d/span? (d/slot-host (car ss)) (slot-bytes (car ss))) (mapped? (cdr ss)))))
+  ;; Unsigned host address of a slot.
+  (def- host ((s d/Slot)) -> int (d/address (d/slot-host s)))
+  ;; Host memory of a mapped slot, for the overlap check of an output.
+  (def- extent ((s d/Slot)) -> d/Range (d/make-range (host s) (slot-bytes s)))
+  ;; Reply for a slot without a usable address range.
+  (def- unmapped () -> d/QdResult (d/rt-qd-err "BAD_HANDLE" "invalid host address range"))
+
+  ;; Allocates an output slot. Returns (handle . address), or the error with the allocator's own message. A slot over null or
+  ;; wrapping memory, or over memory in live, is freed first. A value outside the handle range names no slot to free.
+  (def (alloc-output a !e :where (d/QdDriver a !e)) ((x a) (dt i64) (n int) (live (list d/Range))) -> any !e
+    (let ((r (d/qd-alloc-slot x dt n)) (bytes (* n (p/dtype-bytes dt))))
+      (match r
+        ((d/Slot h _dt _n _cuda _mmap _ro _kv ptr)
+         (cond
+           ((not (d/handle? h)) (d/rt-qd-err "OOM" "allocator returned an unusable slot"))
+           ((and (d/span? ptr bytes) (d/apart? (d/address ptr) bytes live)) (cons h (d/address ptr)))
+           (t (let () (d/qd-free-slot x h) (d/rt-qd-err "OOM" "allocator returned an unusable slot")))))
+        (_ (d/rt-qd-err "OOM" (str r))))))
+  ;; Releases an output that must not be published, and returns the error that made it so.
+  (def- (drop-output a !e :where (d/QdDriver a !e)) ((x a) (h int) (code str) (msg str)) -> d/QdResult !e
+    (let () (d/qd-free-slot x h) (d/rt-qd-err code msg)))
+
+  ;; ---- session scratch ----
+
+  ;; rt_qd_scratch: a 64-byte aligned buffer of at least need bytes, or 0. A failed growth keeps the old buffer. The new one is
+  ;; recorded before the old one is freed, so an interrupted growth cannot free it twice. If it is not recorded, it is freed.
+  (def (rt-qd-scratch a !e :where (d/QdDriver a !e)) ((x a) (need int)) -> int !e
+    (let* ((s (d/qd-state x)) (old (d/session-scratch s)) (cap (* 4096 (/ (+ need 4095) 4096))))
+      (cond
+        ((<= need (d/session-scratch-cap s)) (d/address old))
+        ((> cap 18446744073709551615) 0)
+        (t (let ((new (d/address (d/qd-memalign x 64 cap))))
+             (cond
+               ((= new 0) 0)
+               ((d/qd-set-scratch x new cap) (let () (d/qd-free x (d/address old)) new))
+               (t (let () (d/qd-free x new) 0))))))))
+  ;; rt_qd_scratch_trim: gives back a buffer of more than 32 MiB.
+  (def (rt-qd-scratch-trim a !e :where (d/QdDriver a !e)) ((x a)) -> nil !e
+    (let ((s (d/qd-state x)))
+      (if (<= (d/session-scratch-cap s) 33554432) nil
+        (let () (d/qd-set-scratch x (d/none) (d/none)) (d/qd-free x (d/address (d/session-scratch s)))))))
+  ;; rt_qd_scratch_free: teardown of the scratch and ISTFT buffers. Each is unlisted before it is freed.
+  (def (rt-qd-scratch-free a !e :where (d/QdDriver a !e)) ((x a)) -> nil !e
+    (let ((s (d/qd-state x)))
+      (d/qd-set-scratch x (d/none) (d/none))
+      (d/qd-free x (d/address (d/session-scratch s)))
+      (d/qd-clear-istft x)
+      (d/qd-free x (d/address (d/session-istft s)))))
+
+  ;; rt_qd_tier: 0 scalar, 1 AVX2 or 2 AVX-512 VNNI. ALIEN_ML_QGEMM_IMPL can only lower the best tier of the build.
+  (def (rt-qd-tier a !e :where (d/QdDriver a !e)) ((x a)) -> i64 !e
+    (let ((v (d/qd-cached-tier x)))
+      (if (fx>= v 0) v
+        (let* ((best (d/qd-best-tier x)) (env (d/qd-env x "ALIEN_ML_QGEMM_IMPL"))
+               (tier (cond ((null env) best) ((equal env "scalar") 0) ((and (equal env "avx2") (fx> best 1)) 1) (t best))))
+          (d/qd-cache-tier x tier)
+          tier))))
+
+  ;; ---- QD_PACK_W and QD_PACK_S ----
+
+  ;; Packs a checked source into a new slot. Only the scale pass looks for non-finite scales.
+  (def- (pack-run a !e :where (d/QdDriver a !e)) ((x a) (weights bool) (f i64) (raw d/Slot) (n i64) (heads i64) (pl p/Plan)) -> d/QdResult !e
+    (let ((out (alloc-output x (if weights 9 7) (p/plan-out pl) (list (extent raw)))))
+      (if (not (pairp out)) out
+        (let ((base (cdr out)))
+          (d/qd-hugepage x base (* (p/plan-out pl) (if weights 1 2)))
+          (let* ((job (d/make-packjob (p/small (p/plan-threads pl)) f (host raw) n (p/small (p/plan-nb pl)) heads (p/small (p/plan-np pl))
+                                      (if weights base 0) (if weights 0 base) nil))
+                 (flags (d/qd-pool-run x (d/Pack job))))
+            (if (fx= flags 0) (d/Done (car out))
+              (drop-output x (car out) "NON_FINITE" "Inf or NaN fp16 scale in QD_PACK source")))))))
+  ;; rt_qd_op_pack: packed weights (weights = t) or packed scales of n rows of k weights.
+  (def (rt-qd-op-pack a !e :where (d/QdDriver a !e)) ((x a) (weights bool) (fmt (? str)) (raw int) (n int) (k int) (heads int)) -> d/QdResult !e
+    (let ((f (p/rt-qd-parse-fmt fmt)))
+      (if (d/session-cuda (d/qd-state x)) (d/rt-qd-err "UNSUPPORTED_BACKEND" "QD_PACK is CPU-only")
+        (let ((s (lookup x raw)))
+          (cond
+            ((d/cuda-slot? s) (d/rt-qd-err "UNSUPPORTED_BACKEND" "QD_PACK is CPU-only"))
+            ((null s) (d/rt-qd-err "BAD_HANDLE" "invalid QD_PACK source handle"))
+            ((not (= (d/slot-dtype s) 9)) (d/rt-qd-err "BAD_DTYPE" "QD_PACK source must be u8"))
+            (t (let ((pl (p/plan-dims 2 f 1 n k heads (if weights 1 0) (p/slot-byte-limit))))
+                 (cond
+                   ((fixnump pl) (d/rt-qd-plan-err pl "QD_PACK invalid args/shape/overflow"))
+                   ((not (= (d/slot-numel s) (p/plan-raw pl))) (d/rt-qd-err "BAD_SHAPE" "QD_PACK source size != n * k/32 blocks"))
+                   ((not (mapped? (list s))) (unmapped))
+                   (t (pack-run x weights f s (p/small n) (p/small heads) pl))))))))))
+
+  ;; ---- QD_QUANTIZE ----
+
+  ;; Quantizes a checked source into a new slot.
+  (def- (quantize-run a !e :where (d/QdDriver a !e)) ((x a) (f i64) (src d/Slot) (n i64) (pl p/Plan)) -> d/QdResult !e
+    (let ((out (alloc-output x 9 (p/plan-out pl) (list (extent src)))))
+      (if (not (pairp out)) out
+        (let ((job (d/make-quantizejob (p/small (p/plan-threads pl)) f (host src) (cdr out) n (p/small (p/plan-nb pl)))))
+          (if (fx= (d/qd-pool-run x (d/Quantize job)) 0) (d/Done (car out))
+            (drop-output x (car out) "NON_FINITE" "NaN or Inf in QD_QUANTIZE source"))))))
+  ;; rt_qd_op_quantize: n rows of k floats to GGUF blocks.
+  (def (rt-qd-op-quantize a !e :where (d/QdDriver a !e)) ((x a) (fmt (? str)) (src int) (n int) (k int)) -> d/QdResult !e
+    (let ((f (p/rt-qd-parse-fmt fmt)))
+      (if (d/session-cuda (d/qd-state x)) (d/rt-qd-err "UNSUPPORTED_BACKEND" "QD_QUANTIZE is CPU-only")
+        (let ((s (lookup x src)))
+          (cond
+            ((d/cuda-slot? s) (d/rt-qd-err "UNSUPPORTED_BACKEND" "QD_QUANTIZE is CPU-only"))
+            ((null s) (d/rt-qd-err "BAD_HANDLE" "invalid QD_QUANTIZE source handle"))
+            ((not (= (d/slot-dtype s) 0)) (d/rt-qd-err "BAD_DTYPE" "QD_QUANTIZE source must be f32"))
+            (t (let ((pl (p/plan-dims 4 f 1 n k 0 0 (p/slot-byte-limit))))
+                 (cond
+                   ((fixnump pl) (d/rt-qd-plan-err pl "QD_QUANTIZE invalid args/shape/overflow"))
+                   ((not (= (d/slot-numel s) (p/plan-raw pl))) (d/rt-qd-err "BAD_SHAPE" "QD_QUANTIZE source numel != n*k"))
+                   ((not (mapped? (list s))) (unmapped))
+                   (t (quantize-run x f s (p/small n) pl))))))))))
+
+  ;; ---- QGEMM ----
+
+  ;; Multiplies quantized activations in scratch by packed weights, into a new slot.
+  (def- (gemm-run a !e :where (d/QdDriver a !e)) ((x a) (f i64) (tier i64) (scr int) (as d/Slot) (qw d/Slot) (sc d/Slot) (m i64) (n i64) (k i64) (pl p/Plan))
+      -> d/QdResult !e
+    (let* ((buf (d/make-range scr (d/session-scratch-cap (d/qd-state x))))
+           (out (alloc-output x 0 (p/plan-out pl) (list (extent as) (extent qw) (extent sc) buf))))
+      (if (not (pairp out)) out
+        (let* ((da (+ scr (p/plan-qa-bytes pl))) (corr (+ da (p/plan-nb-bytes pl)))
+               (job (d/make-gemmjob (p/small (p/plan-threads pl)) f tier scr da corr (host qw) (host sc) (cdr out) m n k (p/small (p/plan-nb pl))
+                                    (p/small (p/plan-pairs pl)) (p/small (p/plan-rtiles pl)) (p/small (p/plan-chunk pl)))))
+          (d/qd-pool-run x (d/Gemm job))
+          (d/Done (car out))))))
+  ;; Quantizes the activations into session scratch. The output is allocated only after every block proved finite.
+  (def- (gemm-activations a !e :where (d/QdDriver a !e)) ((x a) (f i64) (as d/Slot) (qw d/Slot) (sc d/Slot) (m i64) (n i64) (k i64) (pl p/Plan))
+      -> d/QdResult !e
+    (let ((scr (rt-qd-scratch x (p/plan-scratch pl))))
+      (if (= scr 0) (d/rt-qd-err "OOM" "QGEMM activation scratch")
+        (let* ((tier (rt-qd-tier x)) (nt (if (and (fx>= m 8) (>= (p/plan-raw pl) 65536)) (p/small (p/low m 16)) 1))
+               (da (+ scr (p/plan-qa-bytes pl))) (corr (+ da (p/plan-nb-bytes pl)))
+               (job (d/make-quantjob nt (host as) m k (p/small (p/plan-nb pl)) (p/rt-qd-weight-bias f) tier scr da corr)))
+          (if (fx= (d/qd-pool-run x (d/Quant job)) 0) (gemm-run x f tier scr as qw sc m n k pl)
+            (d/rt-qd-err "NON_FINITE" "NaN, Inf or fp16-overflowing block in QGEMM activation"))))))
+  ;; Shapes of a product, after the pool has reported its size.
+  (def- (gemm-shapes a !e :where (d/QdDriver a !e)) ((x a) (f i64) (as d/Slot) (qw d/Slot) (sc d/Slot) (m int) (n int) (k int)) -> d/QdResult !e
+    (let ((pl (p/plan-dims 5 f m n k 0 (d/qd-pool-init x) (p/slot-byte-limit))))
+      (cond
+        ((fixnump pl) (d/rt-qd-plan-err pl "QGEMM invalid args/shape/overflow"))
+        ((not (and (= (d/slot-numel qw) (p/plan-weights pl)) (= (d/slot-numel sc) (p/plan-scales pl))))
+         (d/rt-qd-err "BAD_SHAPE" "ggml packed weight/scale size mismatch"))
+        ((not (= (d/slot-numel as) (p/plan-raw pl))) (d/rt-qd-err "BAD_SHAPE" "QGEMM a numel != m*k"))
+        ((not (mapped? (list as qw sc))) (unmapped))
+        (t (gemm-activations x f as qw sc (p/small m) (p/small n) (p/small k) pl)))))
+  ;; rt_qd_qgemm: [m, k] floats times the transpose of packed [n, k] weights.
+  (def (rt-qd-qgemm a !e :where (d/QdDriver a !e)) ((x a) (mode (? str)) (ah int) (wh int) (sh int) (m int) (n int) (k int)) -> d/QdResult !e
+    (let ((f (p/rt-qd-parse-fmt mode)))
+      (if (d/session-cuda (d/qd-state x)) (d/rt-qd-err "UNSUPPORTED_BACKEND" "QGEMM is CPU-only")
+        (let ((as (lookup x ah)) (qw (lookup x wh)) (sc (lookup x sh)))
+          (cond
+            ((or (d/cuda-slot? as) (d/cuda-slot? qw) (d/cuda-slot? sc)) (d/rt-qd-err "UNSUPPORTED_BACKEND" "QGEMM is CPU-only"))
+            ((null as) (d/rt-qd-err "BAD_HANDLE" "invalid QGEMM input handle"))
+            ((not (= (d/slot-dtype as) 0)) (d/rt-qd-err "BAD_DTYPE" "QGEMM expects f32 activations"))
+            ((or (null qw) (null sc)) (d/rt-qd-err "BAD_HANDLE" "invalid packed weight handle"))
+            ((not (and (= (d/slot-dtype qw) 9) (= (d/slot-dtype sc) 7)))
+             (d/rt-qd-err "BAD_DTYPE" "ggml packed weights need u8 data and f16 scales"))
+            (t (gemm-shapes x f as qw sc m n k)))))))
+
+  ;; ---- QGATHER ----
+
+  ;; rt_qd_check_packed: blocks per row of a packed table, or its error.
+  (def rt-qd-check-packed ((f i64) (qw (? d/Slot)) (sc (? d/Slot)) (n int) (k int)) -> any
+    (cond
+      ((or (null qw) (null sc)) (d/rt-qd-err "BAD_HANDLE" "invalid packed weight handle"))
+      ((not (and (= (d/slot-dtype qw) 9) (= (d/slot-dtype sc) 7))) (d/rt-qd-err "BAD_DTYPE" "ggml packed weights need u8 data and f16 scales"))
+      (t (let ((pl (p/plan-dims 1 f 1 n k 0 0 (p/slot-byte-limit))))
+           (cond
+             ((fixnump pl) (d/rt-qd-plan-err pl "ggml packed shape/overflow error"))
+             ((not (and (= (d/slot-numel qw) (p/plan-weights pl)) (= (d/slot-numel sc) (p/plan-scales pl))))
+              (d/rt-qd-err "BAD_SHAPE" "ggml packed weight/scale size mismatch"))
+             (t (p/plan-nb pl)))))))
+
+  ;; Row ids [at, at + 4096) as bytes.
+  (def- (id-window a !e :where (d/QdDriver a !e)) ((x a) (ids d/Slot) (at i64) (n i64)) -> u8-vec !e
+    (let* ((w (p/dtype-bytes (d/slot-dtype ids))) (v (d/qd-read x (+ (host ids) (fx* w at)) (fx* w n))))
+      (if (null v) (error "QDECODE: unguarded host memory faulted") v)))
+  ;; Signed row id i of a window.
+  (def- row-id ((v u8-vec) (wide bool) (i i64)) -> int
+    (if wide (u64->i64 (u8-vec-u64-at v (fx* 8 i))) (let ((u (u8-vec-u32-at v (fx* 4 i)))) (if (fx>= u 2147483648) (fx- u 4294967296) u))))
+  ;; True when ids i to n of a window name rows.
+  (def- rows-ok? ((v u8-vec) (wide bool) (i i64) (n i64) (rows int)) -> bool
+    (or (fx= i n) (let ((r (row-id v wide i))) (and (>= r 0) (< r rows) (rows-ok? v wide (fx+ i 1) n rows)))))
+  ;; qd_as_validate_gather_ids: checks all ids before the output exists.
+  (def- (ids-ok? a !e :where (d/QdDriver a !e)) ((x a) (ids d/Slot) (at i64) (rows int)) -> bool !e
+    (let* ((n (p/small (p/low 4096 (- (d/slot-numel ids) at)))) (wide (= (d/slot-dtype ids) 4)))
+      (or (fx= n 0) (and (rows-ok? (id-window x ids at n) wide 0 n rows) (ids-ok? x ids (fx+ at n) rows)))))
+  ;; Dequantizes the rows named by ids i to n of a window that starts at id at.
+  (def- (gather-window a !e :where (d/QdDriver a !e)) ((x a) (f i64) (qw int) (sc int) (nb i64) (v u8-vec) (wide bool) (i i64) (n i64) (out int))
+      -> nil !e
+    (if (fx= i n) nil
+      (let ()
+        (w/rt-qd-dequant-row x f qw sc nb (p/small (row-id v wide i)) 0 (+ out (* 128 nb i)))
+        (gather-window x f qw sc nb v wide (fx+ i 1) n out))))
+  ;; Dequantizes every row, one window of ids at a time.
+  (def- (gather-rows a !e :where (d/QdDriver a !e)) ((x a) (f i64) (qw int) (sc int) (nb i64) (ids d/Slot) (at i64) (out int)) -> nil !e
+    (let ((n (p/small (p/low 4096 (- (d/slot-numel ids) at)))))
+      (if (fx= n 0) nil
+        (let ()
+          (gather-window x f qw sc nb (id-window x ids at n) (= (d/slot-dtype ids) 4) 0 n (+ out (* 128 nb at)))
+          (gather-rows x f qw sc nb ids (fx+ at n) out)))))
+  ;; Bounds of a gather, then its output.
+  (def- (gather-run a !e :where (d/QdDriver a !e)) ((x a) (f i64) (qw d/Slot) (sc d/Slot) (ids d/Slot) (rows int) (cols int) (nb int)) -> d/QdResult !e
+    (let ((n (* (d/slot-numel ids) cols)))
+      (cond
+        ((> n (p/hi64)) (d/rt-qd-err "OVERFLOW" "QGATHER size overflow"))
+        ((not (mapped? (list qw sc ids))) (unmapped))
+        ((not (ids-ok? x ids 0 rows)) (d/rt-qd-err "OOB" "QGATHER index out of bounds"))
+        (t (let ((out (alloc-output x 0 n (list (extent qw) (extent sc) (extent ids)))))
+             (if (not (pairp out)) out
+               (let () (gather-rows x f (host qw) (host sc) (p/small nb) ids 0 (cdr out)) (d/Done (car out)))))))))
+  ;; rt_qd_op_gather: packed rows by id, as floats.
+  (def (rt-qd-op-gather a !e :where (d/QdDriver a !e)) ((x a) (fmt (? str)) (wh int) (sh int) (ih int) (rows int) (cols int)) -> d/QdResult !e
+    (let ((f (p/rt-qd-parse-fmt fmt)))
+      (if (d/session-cuda (d/qd-state x)) (d/rt-qd-err "UNSUPPORTED_BACKEND" "QGATHER is CPU-only")
+        (let ((qw (lookup x wh)) (sc (lookup x sh)) (ids (lookup x ih)))
+          (cond
+            ((or (d/cuda-slot? qw) (d/cuda-slot? sc) (d/cuda-slot? ids)) (d/rt-qd-err "UNSUPPORTED_BACKEND" "QGATHER is CPU-only"))
+            ((= f 0) (d/rt-qd-err "BAD_ARGS" "QGATHER format must be ggml_q8_0 or ggml_q4_0"))
+            ((or (null ids) (not (or (= (d/slot-dtype ids) 2) (= (d/slot-dtype ids) 4)))) (d/rt-qd-err "BAD_DTYPE" "QGATHER ids must be i32 or i64"))
+            (t (let ((nb (rt-qd-check-packed f qw sc rows cols)))
+                 (if (or (null qw) (null sc) (not (integerp nb))) nb (gather-run x f qw sc ids rows cols nb))))))))))

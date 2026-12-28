@@ -1,0 +1,194 @@
+;;; Pure-Alien quantized-decode runtime core: arithmetic of GGUF blocks and packed panels on byte buffers.
+;;; It is ready for Phase-3 router and native driver wiring. ext/ml/rt_qdecode.h stays in service until the daemon switches.
+;;;
+;;; One portable kernel serves every tier. QD_PACK_S refuses scales that are not finite, but QGEMM takes any scale tensor.
+;;; With finite scales, results are bit-exact with C on every tier. With non-finite scales, the first NaN of the column wins on
+;;; x86-64 and ARM64. Wasm does not fix NaN bits. The exact NaN payload bits of C's fast (AVX2/VNNI) builds are not promised.
+;;; A NaN that infinities produce has the default sign of the target CPU, as it does in the header.
+;;;
+;;; rt-qd-panel-scalar stands for rt_qd_panel_scalar and rt_qd_panel_avx2, and rt-qd-tile for rt_qd_tile, rt_qd_gemv2_vnni and
+;;; rt_qd_tile_vnni_1 to 8. rt_qd_quant_block is rt-qd-quant-row on one block. A job still names its tier for a native driver.
+;;; Packed layout: panels 2p and 2p + 1 alternate block by block, and each 64-byte group holds 4 weights of each of 16 rows.
+(module qdecode_block
+  (import qdecode_num :as n)
+  (import qdecode_plan :as p)
+  (export QuantRow make-quantrow quantrow-q quantrow-d quantrow-corr rt-qd-quant-row rt-qd-quantize-row-ref
+          pack-weights pack-scales finite-scales? dot-window DotView make-dotview rt-qd-tile rt-qd-panel-scalar
+          dequant-weights acc-bytes)
+
+  ;; ---- activation quantization ----
+
+  ;; Bits of the first float with the largest magnitude among the 32 at byte off. Infinities and NaN rank above finite values.
+  (def- peak ((x u8-vec) (off i64) (j i64) (best i64) (bits i64)) -> i64
+    (if (fx= j 32) bits
+      (let* ((u (u8-vec-u32-at x (fx+ off (fx* 4 j)))) (a (fxand u 2147483647)))
+        (if (fx< best a) (peak x off (fx+ j 1) a u) (peak x off (fx+ j 1) best bits)))))
+
+  ;; Signed bytes, block scales and block corrections of one activation row.
+  (struct QuantRow (q u8-vec) (d u8-vec) (corr u8-vec))
+
+  ;; Quantizes the rest of block b, then stores its correction and goes on to block b + 1.
+  (def- quant-lanes ((x u8-vec) (off i64) (nb i64) (bias i64) (b i64) (j i64) (sum i64) (id f64)
+                     (q !u8-vec) (d !u8-vec) (c !u8-vec)) -> (? QuantRow)
+    (if (fx= j 32)
+      (quant-blocks x off nb bias (fx+ b 1) q d (u8-vec-set-u32 c (fx* 4 b) (fxand (fx- 0 (fx* bias sum)) 4294967295)))
+      (let* ((r (n/round-even (n/single (f64* (f32-bits->f64 (u8-vec-u32-at x (fx+ off (fx* 4 (fx+ (fx* 32 b) j))))) id))))
+             (v (cond ((fx< r -127) -127) ((fx> r 127) 127) (t r))))
+        (quant-lanes x off nb bias b (fx+ j 1) (fx+ sum v) id (u8-vec-set q (fx+ (fx* 32 b) j) (fxand v 255)) d c))))
+
+  ;; Quantizes blocks b to nb with a binary16 scale. A scale that rounds to 0 gives a zero block. One that is not finite, because
+  ;; it overflows or because the block has an infinity or a NaN, ends the row.
+  (def- quant-blocks ((x u8-vec) (off i64) (nb i64) (bias i64) (b i64) (q !u8-vec) (d !u8-vec) (c !u8-vec)) -> (? QuantRow)
+    (if (fx= b nb) (make-quantrow q d c)
+      (let* ((amax (f32-bits->f64 (fxand (peak x (fx+ off (fx* 128 b)) 0 0 0) 2147483647))) (h (n/single->half (f64->f32-bits (f64/ amax 127.0)))))
+        (cond
+          ((fx= (fxand h 31744) 31744) nil)
+          ((fx= h 0) (quant-blocks x off nb bias (fx+ b 1) q d c))
+          (t (quant-lanes x off nb bias b 0 0 (n/single (f64/ 127.0 amax)) q (u8-vec-set-u32 d (fx* 4 b) (n/half->single h)) c))))))
+
+  ;; rt_qd_quant_row: 32 * nb floats at byte off. Returns nil for a non-finite float and for a block whose scale overflows.
+  (def rt-qd-quant-row ((x u8-vec) (off i64) (nb i64) (bias i64)) -> (? QuantRow)
+    (quant-blocks x off nb bias 0 (u8-vec-make (fx* 32 nb) 0) (u8-vec-make (fx* 4 nb) 0) (u8-vec-make (fx* 4 nb) 0)))
+
+  ;; ---- reference weight quantization ----
+
+  ;; Float j of a block times the inverse scale, rounded to f32.
+  (def- scaled ((x u8-vec) (off i64) (j i64) (id f64)) -> f64
+    (n/single (f64* (f32-bits->f64 (u8-vec-u32-at x (fx+ off (fx* 4 j)))) id)))
+  ;; Q8_0 weights j to 32 at byte at.
+  (def- ref-bytes ((x u8-vec) (off i64) (id f64) (j i64) (at i64) (raw !u8-vec)) -> !u8-vec
+    (if (fx= j 32) raw
+      (ref-bytes x off id (fx+ j 1) at (u8-vec-set raw (fx+ at j) (fxand (n/round-away (scaled x off j id)) 255)))))
+  ;; Q4_0 nibble of float j: truncated after adding 8.5, then clamped.
+  (def- nibble ((x u8-vec) (off i64) (j i64) (id f64)) -> i64
+    (let ((v (f64->int (n/single (f64+ (scaled x off j id) 8.5))))) (cond ((fx< v 0) 0) ((fx> v 15) 15) (t v))))
+  ;; Q4_0 bytes j to 16 at byte at. Weight j is in the low nibble and weight j + 16 in the high one.
+  (def- ref-nibbles ((x u8-vec) (off i64) (id f64) (j i64) (at i64) (raw !u8-vec)) -> !u8-vec
+    (if (fx= j 16) raw
+      (ref-nibbles x off id (fx+ j 1) at
+        (u8-vec-set raw (fx+ at j) (fxor (nibble x off j id) (fxshl (nibble x off (fx+ j 16) id) 4))))))
+
+  ;; Quantizes blocks b to nb as llama.cpp does, or returns nil when a scale is not finite. A scale whose inverse would overflow
+  ;; leaves its weight bytes 0.
+  (def- ref-blocks ((f i64) (x u8-vec) (nb i64) (b i64) (raw !u8-vec)) -> (? u8-vec)
+    (if (fx= b nb) raw
+      (let* ((off (fx* 128 b)) (at (fx* b (p/rt-qd-raw-block-bytes f))) (top (peak x off 0 0 0))
+             (d (f64->f32-bits (if (fx= f 1) (f64/ (f32-bits->f64 (fxand top 2147483647)) 127.0) (f64/ (f32-bits->f64 top) -8.0))))
+             (h (n/single->half d)) (mag (fxand d 2147483647)))
+        (if (fx= (fxand h 31744) 31744) nil
+          (let (((r !u8-vec) (u8-vec-set-u16 raw at h)))
+            (if (and (fx> mag 0) (fx< mag 2097153)) (ref-blocks f x nb (fx+ b 1) r)
+              (let ((id (if (fx= mag 0) 0.0 (n/single (f64/ 1.0 (f32-bits->f64 d))))))
+                (ref-blocks f x nb (fx+ b 1)
+                  (if (fx= f 1) (ref-bytes x off id 0 (fx+ at 2) r) (ref-nibbles x off id 0 (fx+ at 2) r))))))))))
+
+  ;; rt_qd_quantize_row_ref: nb GGUF blocks from 32 * nb floats, or nil when a block cannot be represented.
+  (def rt-qd-quantize-row-ref ((f i64) (x u8-vec) (nb i64)) -> (? u8-vec)
+    (if (not (or (fx= f 1) (fx= f 2))) nil (ref-blocks f x nb 0 (u8-vec-make (fx* nb (p/rt-qd-raw-block-bytes f)) 0))))
+
+  ;; ---- packing ----
+
+  ;; Weight words of rows r to 16. A missing row is packed as zero weights.
+  (def- pack-words ((f i64) (rows (vec (? u8-vec))) (at i64) (r i64) (g i64) (groups i64) (out !u8-vec)) -> !u8-vec
+    (cond
+      ((fx= r 16) out)
+      ((fx= g groups) (pack-words f rows at (fx+ r 1) 0 groups out))
+      (t (let* ((row (vec-ref rows r))
+                (v (cond ((null row) (if (fx= f 1) 2155905152 2290649224))
+                         ((fx= f 1) (fxxor (u8-vec-u32-at row (fx+ at (fx+ 2 (fx* 4 g)))) 2155905152))
+                         (t (u8-vec-u32-at row (fx+ at (fx+ 2 (fx* 4 g))))))))
+           (pack-words f rows at r (fx+ g 1) groups (u8-vec-set-u32 out (fx+ (fx* 64 g) (fx* 4 r)) v))))))
+  ;; Packed weights of block b of 16 rows.
+  (def pack-weights ((f i64) (rows (vec (? u8-vec))) (b i64)) -> u8-vec
+    (pack-words f rows (fx* b (p/rt-qd-raw-block-bytes f)) 0 0 (if (fx= f 1) 8 4) (u8-vec-make (p/rt-qd-panel-block-bytes f) 0)))
+
+  ;; Binary16 scales of rows r to 16. A missing row has scale 0.
+  (def- pack-halves ((rows (vec (? u8-vec))) (at i64) (r i64) (out !u8-vec)) -> !u8-vec
+    (if (fx= r 16) out
+      (let ((row (vec-ref rows r)))
+        (pack-halves rows at (fx+ r 1) (if (null row) out (u8-vec-set-u16 out (fx* 2 r) (u8-vec-u16-at row at)))))))
+  ;; Packed scales of block b of 16 rows.
+  (def pack-scales ((f i64) (rows (vec (? u8-vec))) (b i64)) -> u8-vec
+    (pack-halves rows (fx* b (p/rt-qd-raw-block-bytes f)) 0 (u8-vec-make 32 0)))
+  ;; True when no scale from byte i on is infinite or NaN.
+  (def finite-scales? ((s u8-vec) (i i64)) -> bool
+    (or (fx= i (u8-vec-len s)) (and (not (fx= (fxand (u8-vec-u16-at s i) 31744) 31744)) (finite-scales? s (fx+ i 2)))))
+
+  ;; ---- products ----
+
+  ;; Byte offsets into the packed weights, their scales and one quantized activation row, for the same first block.
+  (struct DotView (w u8-vec) (wo i64) (s u8-vec) (so i64) (q u8-vec) (qo i64) (d u8-vec) (dto i64) (c u8-vec))
+
+  ;; Signed value of the byte of v at bit sh.
+  (def- s8 ((v i64) (sh i64)) -> i64 (fx- (fxxor (fxand (fxshr v sh) 255) 128) 128))
+  ;; Q8_0 sum of one row over groups g to 8.
+  (def- dot-q8 ((w u8-vec) (wp i64) (q u8-vec) (qp i64) (g i64) (sum i64)) -> i64
+    (if (fx= g 8) sum
+      (let ((v (u8-vec-u32-at w wp)) (a (u8-vec-u32-at q qp)))
+        (dot-q8 w (fx+ wp 64) q (fx+ qp 4) (fx+ g 1)
+          (fx+ (fx+ (fx+ (fx+ sum (fx* (fxand v 255) (s8 a 0))) (fx* (fxand (fxshr v 8) 255) (s8 a 8)))
+                    (fx* (fxand (fxshr v 16) 255) (s8 a 16)))
+               (fx* (fxshr v 24) (s8 a 24)))))))
+  ;; Q4_0 sum of one row over groups g to 4. High nibbles go with activations 16 to 31.
+  (def- dot-q4 ((w u8-vec) (wp i64) (q u8-vec) (qp i64) (g i64) (sum i64)) -> i64
+    (if (fx= g 4) sum
+      (let ((v (u8-vec-u32-at w wp)) (a (u8-vec-u32-at q qp)) (h (u8-vec-u32-at q (fx+ qp 16))))
+        (dot-q4 w (fx+ wp 64) q (fx+ qp 4) (fx+ g 1)
+          (fx+ (fx+ (fx+ (fx+ sum (fx+ (fx* (fxand v 15) (s8 a 0)) (fx* (fxand (fxshr v 4) 15) (s8 h 0))))
+                         (fx+ (fx* (fxand (fxshr v 8) 15) (s8 a 8)) (fx* (fxand (fxshr v 12) 15) (s8 h 8))))
+                    (fx+ (fx* (fxand (fxshr v 16) 15) (s8 a 16)) (fx* (fxand (fxshr v 20) 15) (s8 h 16))))
+               (fx+ (fx* (fxand (fxshr v 24) 15) (s8 a 24)) (fx* (fxshr v 28) (s8 h 24))))))))
+
+  ;; Adds block b to lanes l to end. Lane 16 begins the second panel. Each f32 operation rounds in the native order: the integer
+  ;; sum becomes an f32 before it is scaled, and the accumulator is the first operand, so that an earlier NaN stays.
+  (def- dot-lanes ((f i64) (v DotView) (b i64) (l i64) (end i64) (corr i64) (da f64) (pb i64) (acc !f64-vec) (ao i64)) -> !f64-vec
+    (if (fx= l end) acc
+      (let* ((wp (fx+ (fx+ (dotview-wo v) (fx* (fx+ (fx* 2 b) (fxshr l 4)) pb)) (fx* 4 (fxand l 15))))
+             (qp (fx+ (dotview-qo v) (fx* 32 b)))
+             (sum (if (fx= f 1) (dot-q8 (dotview-w v) wp (dotview-q v) qp 0 corr) (dot-q4 (dotview-w v) wp (dotview-q v) qp 0 corr)))
+             (dw (f32-bits->f64 (n/half->single (u8-vec-u16-at (dotview-s v) (fx+ (dotview-so v) (fx+ (fx* 64 b) (fx* 2 l)))))))
+             (term (n/single (f64* (n/single (f64 sum)) (n/single (f64* dw da))))))
+        (dot-lanes f v b (fx+ l 1) end corr da pb (f64-vec-set acc (fx+ ao l) (n/single (f64+ (f64-vec-ref acc (fx+ ao l)) term))) ao))))
+  ;; Adds blocks b to nb to the lanes [l, end) of the row that starts at accumulator ao.
+  (def dot-window ((f i64) (v DotView) (b i64) (nb i64) (l i64) (end i64) (acc !f64-vec) (ao i64)) -> !f64-vec
+    (if (fx= b nb) acc
+      (let ((o (fx+ (dotview-dto v) (fx* 4 b))))
+        (dot-window f v (fx+ b 1) nb l end
+          (dot-lanes f v b l end (n/sign32 (u8-vec-u32-at (dotview-c v) o)) (f32-bits->f64 (u8-vec-u32-at (dotview-d v) o))
+                     (p/rt-qd-panel-block-bytes f) acc ao) ao))))
+
+  ;; Copies accumulators i to n from lane from on as f32 values.
+  (def- acc-words ((acc f64-vec) (from i64) (i i64) (n i64) (out !u8-vec)) -> !u8-vec
+    (if (fx= i n) out (acc-words acc from (fx+ i 1) n (u8-vec-set-u32 out (fx* 4 i) (f64->f32-bits (f64-vec-ref acc (fx+ from i)))))))
+  ;; Bytes of n accumulators from lane from on.
+  (def acc-bytes ((acc f64-vec) (from i64) (n i64)) -> u8-vec (acc-words acc from 0 n (u8-vec-make (fx* 4 n) 0)))
+
+  ;; Rows i to mr of a tile.
+  (def- tile-rows ((f i64) (qa u8-vec) (k i64) (da u8-vec) (corr u8-vec) (w u8-vec) (wo i64) (s u8-vec) (so i64) (nb i64) (i i64)
+                   (mr i64) (acc !f64-vec)) -> !f64-vec
+    (if (fx= i mr) acc
+      (tile-rows f qa k da corr w wo s so nb (fx+ i 1) mr
+        (dot-window f (make-dotview w wo s so qa (fx* i k) da (fx* 4 (fx* i nb)) corr) 0 nb 0 32 acc (fx* 32 i)))))
+  ;; rt_qd_tile: mr rows by the 32 columns of the panel pair that holds panel p, as mr * 32 floats.
+  (def rt-qd-tile ((f i64) (qa u8-vec) (k i64) (da u8-vec) (corr u8-vec) (qw u8-vec) (sc u8-vec) (nb i64) (p i64) (mr i64)) -> u8-vec
+    (let ((pair (fxshr p 1)))
+      (acc-bytes (tile-rows f qa k da corr qw (fx* pair (fx* nb (fx* 2 (p/rt-qd-panel-block-bytes f)))) sc (fx* pair (fx* nb 64)) nb 0 mr
+                            (f64-vec-make (fx* 32 mr) 0.0)) 0 (fx* 32 mr))))
+  ;; rt_qd_panel_scalar: one row by the 16 columns of the panel at byte wo and scale byte so.
+  (def rt-qd-panel-scalar ((f i64) (qa u8-vec) (da u8-vec) (corr u8-vec) (w u8-vec) (wo i64) (s u8-vec) (so i64) (nb i64)) -> u8-vec
+    (acc-bytes (dot-window f (make-dotview w wo s so qa 0 da 0 corr) 0 nb 0 16 (f64-vec-make 16 0.0) 0) 0 16))
+
+  ;; ---- dequantization ----
+
+  ;; Weight times scale in f32, with the positive quiet NaN that the native leaf returns.
+  (def- weight-bits ((v i64) (d f64)) -> i64
+    (let ((r (f64* (f64 v) d))) (if (f64= r r) (f64->f32-bits r) 2143289344)))
+  ;; Weights j to 32 of one row. The span starts at the first of the row's words, which are 64 bytes apart.
+  (def- dequant-lanes ((f i64) (span u8-vec) (d f64) (j i64) (out !u8-vec)) -> !u8-vec
+    (if (fx= j 32) out
+      (let* ((g (if (fx= f 1) (fxshr j 2) (fxshr (fxand j 15) 2))) (v (u8-vec-ref span (fx+ (fx* 64 g) (fxand j 3))))
+             (w (cond ((fx= f 1) (fx- v 128)) ((fx< j 16) (fx- (fxand v 15) 8)) (t (fx- (fxshr v 4) 8)))))
+        (dequant-lanes f span d (fx+ j 1) (u8-vec-set-u32 out (fx* 4 j) (weight-bits w d))))))
+  ;; 32 floats of one packed block row, from its word span and its binary16 scale.
+  (def dequant-weights ((f i64) (span u8-vec) (scale i64)) -> u8-vec
+    (dequant-lanes f span (f32-bits->f64 (n/half->single scale)) 0 (u8-vec-make 128 0))))
