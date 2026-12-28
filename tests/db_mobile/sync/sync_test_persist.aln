@@ -3,11 +3,12 @@
 
 (module sync_test_persist
   (import result :as res)
+  (import db.types :as dbt)
   (import db_mobile.registers :as rg)
   (import db_mobile.sync :as sy)
   (import db_mobile.sync_persist :as sp)
   (import sync_fixtures :as f)
-  (import sync_test_replicas :only (peer table-of hdr ask status tombs))
+  (import sync_test_replicas :only (peer table-of hdr ask status tombs TBLS))
   (export g-hardening)
 
   ;; Encode a byte as lowercase hex digits.
@@ -142,6 +143,56 @@
            (f/chk "ADRG v1 version 3 rejected as SpBadPayload"
                   (let ((r (sp/adrg-decode (put-u32-at adrg-v1 4 3)))) (and (res/err-p r) (equal r adrg-bad-ref)))))))
 
+  ;; Edge bounds for ADGP/ADSM/ADRG codecs and ADRG restore: group-ID maximum, schema length,
+  ;; canonical padding bytes 10..11, timestamp byte, and pending-restore confirm. Each damaged case
+  ;; sits beside a valid control and matches distinct error references (adgp-encode 0, adsm-decode).
+  (def- g-persist-edges ((fp str)) -> bool
+    (let* ((a (peer 7002)) (bad-arg (sp/adgp-encode 0)) (bad-pay (sp/adsm-decode "ADSM"))
+           (smd (f/must "ADSM small" (sp/adsm-encode 5000 "" nil fp)))
+           (srg (f/must "ADRG small" (sp/adrg-encode a)))
+           (pad10 (cat (sub srg 0 10) (bytes-byte 255) (sub srg 11 (len srg))))
+           (pad11 (cat (sub srg 0 11) (bytes-byte 255) (sub srg 12 (len srg))))
+           (ptbad (cat (sub smd 0 15) (bytes-byte 255) (sub smd 16 (len smd))))
+           (hlc (f/must "hlc" (rg/hlc-pack (rg/make-hlc 5000 7))))
+           (pend (sp/make-regckptpayload 1 777 hlc nil))
+           (conf (sp/make-regckptpayload 2 777 hlc nil))
+           (unbd (sp/make-regckptpayload 0 0 hlc nil))
+           (fresh (f/must "fresh"
+                    (sy/sync-replica-new 909 (TBLS) nil nil (rg/HLC-DEFAULT-MAX-SKEW-MS))))
+           (r-pn (f/must "pend-no" (sp/sync-restore-from-adrg fresh pend nil)))
+           (fresh2 (f/must "fresh2"
+                    (sy/sync-replica-new 910 (TBLS) nil nil (rg/HLC-DEFAULT-MAX-SKEW-MS))))
+           (r-py (f/must "pend-yes" (sp/sync-restore-from-adrg fresh2 pend t)))
+           (fresh3 (f/must "fresh3"
+                    (sy/sync-replica-new 911 (TBLS) nil nil (rg/HLC-DEFAULT-MAX-SKEW-MS))))
+           (r-cn (f/must "conf-no" (sp/sync-restore-from-adrg fresh3 conf nil)))
+           (fresh4 (f/must "fresh4"
+                    (sy/sync-replica-new 912 (TBLS) nil nil (rg/HLC-DEFAULT-MAX-SKEW-MS))))
+           (r-un (f/must "unbd" (sp/sync-restore-from-adrg fresh4 unbd t))))
+      (and (f/chk "error refs are distinct errors"
+                  (and (res/err-p bad-arg) (res/err-p bad-pay) (not (equal bad-arg bad-pay))))
+           (f/chk "ADGP maximum accepted" (res/ok-p (sp/adgp-encode (dbt/DB-U60-MAX))))
+           (f/chk "ADGP wrapped negative group matches bad-arg"
+                  (equal (sp/adgp-encode (fx+ (dbt/DB-U60-MAX) 1)) bad-arg))
+           (f/chk "ADSM length 32 accepted" (res/ok-p (sp/adsm-encode 5000 "" nil fp)))
+           (f/chk "ADSM length 31 is SpBadArg"
+                  (equal (sp/adsm-encode 5000 "" nil (f/copies 65 31)) bad-arg))
+           (f/chk "ADSM length 33 is SpBadArg"
+                  (equal (sp/adsm-encode 5000 "" nil (f/copies 65 33)) bad-arg))
+           (f/chk "ADRG clean decodes" (res/ok-p (sp/adrg-decode srg)))
+           (f/chk "ADRG padding byte 10 matches bad-pay" (equal (sp/adrg-decode pad10) bad-pay))
+           (f/chk "ADRG padding byte 11 matches bad-pay" (equal (sp/adrg-decode pad11) bad-pay))
+           (f/chk "ADSM clean decodes" (res/ok-p (sp/adsm-decode smd)))
+           (f/chk "ADSM timestamp byte is SpBadPayload" (equal (sp/adsm-decode ptbad) bad-pay))
+           (f/chk "pending without confirm stays pending"
+                  (equal (sy/syncreplica-bind r-pn) (sy/BindPending 777)))
+           (f/chk "pending with confirm confirms"
+                  (equal (sy/syncreplica-bind r-py) (sy/BindConfirmed 777)))
+           (f/chk "confirmed without confirm stays confirmed"
+                  (equal (sy/syncreplica-bind r-cn) (sy/BindConfirmed 777)))
+           (f/chk "unbound stays unbound"
+                  (equal (sy/syncreplica-bind r-un) (sy/BindUnbound))))))
+
   ;; Group 8: a stamp at the end of the clock is refused from a peer but accepted from the own log, a flood of delete markers
   ;; stops at the byte budget, and ADSM and ADRG version 2 hold more than 4,096 rows and refuse nonzero padding.
   (def g-hardening () -> bool
@@ -165,5 +216,6 @@
            (f/want "ADRG version" 2 (bytes-u32-at adrg 4))
            (f/want "ADRG rows" 4200 (len (sp/regckptpayload-rows (f/must "ADRG decode" (sp/adrg-decode adrg)))))
            (g-sync-persist-order-and-versions (sy/syncreplica-schema-fp a) adsm pairs adrg adrg-pairs)
+           (g-persist-edges (sy/syncreplica-schema-fp a))
            (f/chk "nonzero ADRG padding"
                   (res/err-p (sp/adrg-decode (cat (sub adrg 0 9) (bytes-byte 255) (sub adrg 10 (len adrg))))))))))
