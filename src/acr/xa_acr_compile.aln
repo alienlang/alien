@@ -498,11 +498,13 @@
 ;; CL_SPLIT, +130432 CL_BOT, +130440 CL_CTOP, +128128 CL_BUF[256]). When pub-all-p is set or any peer worker is
 ;; idle (acr_idle_sleepers/acr_idle_nappers != 0), publishes CL_SPLIT = CL_BOT immediately via store-rel; otherwise
 ;; keeps up to 8 items private for zero-fence pops. Spills to locked FIFO rt_acr_runq_push_locked when full (256).
+;; The idle counts only decide whether that happens now or before the next switch (xa-acr-cl-last-look-form), so a peer that
+;; moves from one count to the other between the two reads does no harm.
 (def- xa-acr-cl-push-ex-form (w-sym act-sym held-lock-p pub-all-p)
   (let ((pub (car (xa-std-parse-lisp
                     (if pub-all-p
                       "(store-rel i64 (i64->ptr (+ cl_ps 128000)) 0 cl_nb)"
-                      "(if (or (!= (load-acq i64 (i64->ptr (sym-addr \"acr_idle_sleepers\")) 0) 0) (!= (load-acq i64 (i64->ptr (sym-addr \"acr_idle_nappers\")) 0) 0)) (store-rel i64 (i64->ptr (+ cl_ps 128000)) 0 cl_nb) (if (>= (- cl_nb cl_sp) 16) (store-rel i64 (i64->ptr (+ cl_ps 128000)) 0 (- cl_nb 8))))"))))
+                      "(if (or (!= (load-acq i64 (i64->ptr (sym-addr \"acr_idle_nappers\")) 0) 0) (!= (load-acq i64 (i64->ptr (sym-addr \"acr_idle_sleepers\")) 0) 0)) (store-rel i64 (i64->ptr (+ cl_ps 128000)) 0 cl_nb) (if (>= (- cl_nb cl_sp) 16) (store-rel i64 (i64->ptr (+ cl_ps 128000)) 0 (- cl_nb 8))))"))))
         (ovf (xa-air-rt-tmpl-p
                (if held-lock-p
                  "(call-void \"rt_acr_runq_push_locked\" $w $a)"
@@ -521,20 +523,33 @@
   (xa-acr-cl-push-ex-form w-sym act-sym held-lock-p t))
 
 ;; Build an Alien-S Split Chase-Lev owner LIFO pop into out-sym (0 if empty).
-;; Private fast path (CL_BOT > CL_SPLIT): zero fence, zero lock, zero CAS (~2 ns), publishing any remaining private
-;; items immediately if an idle peer appeared. Split boundary (CL_BOT == CL_SPLIT): reclaims at most 1 item while
-;; any peer is idle (leaving the rest public for thieves), or up to 8 items when all workers are busy.
+;; Private fast path (CL_BOT > CL_SPLIT): zero fence, zero lock, zero CAS (~2 ns). It leaves the rest private: the scheduler
+;; publishes that right before it switches (xa-acr-cl-last-look-form). Split boundary (CL_BOT == CL_SPLIT): reclaims just the
+;; item that it takes and leaves the others public, since any it hid would have to be published, with a second fence, before
+;; the switch.
 (def xa-acr-cl-pop-bottom-form (w-sym out-sym)
   (xa-air-rt-tmpl-p
-    "(let* ((cl_bs i64 (load i64 (i64->ptr $w) 48)) (cl_b0 i64 (load i64 (i64->ptr (+ cl_bs 130432)) 0)) (cl_s0 i64 (load i64 (i64->ptr (+ cl_bs 128000)) 0))) (if (> cl_b0 cl_s0) (let ((cl_b i64 (- cl_b0 1))) (store i64 (i64->ptr (+ cl_bs 130432)) 0 cl_b) (set! $o (loadx i64 (i64->ptr (+ cl_bs 128128)) (and cl_b 255) 8 0)) (if (and (> cl_b cl_s0) (or (!= (load-acq i64 (i64->ptr (sym-addr \"acr_idle_sleepers\")) 0) 0) (!= (load-acq i64 (i64->ptr (sym-addr \"acr_idle_nappers\")) 0) 0))) (store-rel i64 (i64->ptr (+ cl_bs 128000)) 0 cl_b))) (if (> cl_s0 (load i64 (i64->ptr (+ cl_bs 130440)) 0)) (let* ((cl_av i64 (- cl_s0 (load i64 (i64->ptr (+ cl_bs 130440)) 0))) (cl_idle i64 (if (or (!= (load-acq i64 (i64->ptr (sym-addr \"acr_idle_sleepers\")) 0) 0) (!= (load-acq i64 (i64->ptr (sym-addr \"acr_idle_nappers\")) 0) 0)) 1 0)) (cl_tk0 i64 (shr (+ cl_av 1) 1)) (cl_tk i64 (if (!= cl_idle 0) 1 (if (< cl_tk0 1) 1 (if (> cl_tk0 8) 8 cl_tk0)))) (cl_ns i64 (- cl_s0 cl_tk))) (store i64 (i64->ptr (+ cl_bs 128000)) 0 cl_ns) (fence) (let ((cl_t i64 (load-acq i64 (i64->ptr (+ cl_bs 127936)) 0))) (store i64 (i64->ptr (+ cl_bs 130440)) 0 cl_t) (if (< cl_t cl_ns) (let ((cl_p i64 (- cl_s0 1))) (store i64 (i64->ptr (+ cl_bs 130432)) 0 cl_p) (set! $o (loadx i64 (i64->ptr (+ cl_bs 128128)) (and cl_p 255) 8 0))) (if (< cl_t (- cl_s0 1)) (let ((cl_p i64 (- cl_s0 1))) (store-rel i64 (i64->ptr (+ cl_bs 128000)) 0 (+ cl_t 1)) (store i64 (i64->ptr (+ cl_bs 130432)) 0 cl_p) (set! $o (loadx i64 (i64->ptr (+ cl_bs 128128)) (and cl_p 255) 8 0))) (if (== cl_t (- cl_s0 1)) (let ((cl_a i64 (loadx i64 (i64->ptr (+ cl_bs 128128)) (and cl_t 255) 8 0))) (let-mv ((_cl_o i64) (cl_ok b1)) (cas i64 (i64->ptr (+ cl_bs 127936)) 0 cl_t (+ cl_t 1)) (store-rel i64 (i64->ptr (+ cl_bs 128000)) 0 (+ cl_t 1)) (store i64 (i64->ptr (+ cl_bs 130432)) 0 (+ cl_t 1)) (store i64 (i64->ptr (+ cl_bs 130440)) 0 (+ cl_t 1)) (if cl_ok (progn (if (and (== (load-acq i64 (i64->ptr $w) 152) 0) (== (load-acq i64 (i64->ptr (+ cl_bs 130304)) 0) 0)) (xadd i64 (i64->ptr $w) 160 1)) (set! $o cl_a))))) (progn (store-rel i64 (i64->ptr (+ cl_bs 128000)) 0 cl_t) (store i64 (i64->ptr (+ cl_bs 130432)) 0 cl_t))))))))))"
+    "(let* ((cl_bs i64 (load i64 (i64->ptr $w) 48)) (cl_b0 i64 (load i64 (i64->ptr (+ cl_bs 130432)) 0)) (cl_s0 i64 (load i64 (i64->ptr (+ cl_bs 128000)) 0))) (if (> cl_b0 cl_s0) (let ((cl_b i64 (- cl_b0 1))) (store i64 (i64->ptr (+ cl_bs 130432)) 0 cl_b) (set! $o (loadx i64 (i64->ptr (+ cl_bs 128128)) (and cl_b 255) 8 0))) (if (> cl_s0 (load i64 (i64->ptr (+ cl_bs 130440)) 0)) (let ((cl_ns i64 (- cl_s0 1))) (store i64 (i64->ptr (+ cl_bs 128000)) 0 cl_ns) (fence) (let ((cl_t i64 (load-acq i64 (i64->ptr (+ cl_bs 127936)) 0))) (store i64 (i64->ptr (+ cl_bs 130440)) 0 cl_t) (if (< cl_t cl_ns) (let ((cl_p i64 cl_ns)) (store i64 (i64->ptr (+ cl_bs 130432)) 0 cl_p) (set! $o (loadx i64 (i64->ptr (+ cl_bs 128128)) (and cl_p 255) 8 0))) (if (== cl_t cl_ns) (let ((cl_a i64 (loadx i64 (i64->ptr (+ cl_bs 128128)) (and cl_t 255) 8 0))) (let-mv ((_cl_o i64) (cl_ok b1)) (cas i64 (i64->ptr (+ cl_bs 127936)) 0 cl_t (+ cl_t 1)) (store-rel i64 (i64->ptr (+ cl_bs 128000)) 0 (+ cl_t 1)) (store i64 (i64->ptr (+ cl_bs 130432)) 0 (+ cl_t 1)) (store i64 (i64->ptr (+ cl_bs 130440)) 0 (+ cl_t 1)) (if cl_ok (progn (if (and (== (load-acq i64 (i64->ptr $w) 152) 0) (== (load-acq i64 (i64->ptr (+ cl_bs 130304)) 0) 0)) (xadd i64 (i64->ptr $w) 160 1)) (set! $o cl_a))))) (progn (store-rel i64 (i64->ptr (+ cl_bs 128000)) 0 cl_t) (store i64 (i64->ptr (+ cl_bs 130432)) 0 cl_t)))))))))"
     "$w $o" (list w-sym out-sym)))
 
 ;; Build an Alien-S Split Chase-Lev owner FIFO pop from CL_TOP into out-sym (0 if empty).
-;; Publishes any private items when public is empty so FIFO fairness never stalls behind private slots.
+;; When public is empty, makes only the item it takes public. Publishing the others without a wake would strand them.
 (def xa-acr-cl-pop-top-form (w-sym out-sym)
   (xa-air-rt-tmpl-p
-    "(let* ((cl_ts i64 (load i64 (i64->ptr $w) 48)) (cl_tb i64 (load i64 (i64->ptr (+ cl_ts 130432)) 0))) (if (> cl_tb (load i64 (i64->ptr (+ cl_ts 130440)) 0)) (let ((cl_sp i64 (load i64 (i64->ptr (+ cl_ts 128000)) 0))) (if (and (< cl_sp cl_tb) (<= cl_sp (load-acq i64 (i64->ptr (+ cl_ts 127936)) 0))) (progn (set! cl_sp cl_tb) (store-rel i64 (i64->ptr (+ cl_ts 128000)) 0 cl_sp))) (while (== 1 1) (let ((cl_tt i64 (load-acq i64 (i64->ptr (+ cl_ts 127936)) 0))) (if (>= cl_tt cl_sp) (progn (store i64 (i64->ptr (+ cl_ts 130440)) 0 cl_tt) (if (< cl_sp cl_tb) (progn (set! cl_sp cl_tb) (store-rel i64 (i64->ptr (+ cl_ts 128000)) 0 cl_sp) (continue))) (break))) (let ((cl_ta i64 (loadx i64 (i64->ptr (+ cl_ts 128128)) (and cl_tt 255) 8 0))) (let-mv ((_cl_to i64) (cl_tok b1)) (cas i64 (i64->ptr (+ cl_ts 127936)) 0 cl_tt (+ cl_tt 1)) (if cl_tok (progn (store i64 (i64->ptr (+ cl_ts 130440)) 0 (+ cl_tt 1)) (if (and (== (+ cl_tt 1) cl_tb) (== (load-acq i64 (i64->ptr $w) 152) 0) (== (load-acq i64 (i64->ptr (+ cl_ts 130304)) 0) 0)) (xadd i64 (i64->ptr $w) 160 1)) (set! $o cl_ta) (break))))))))))"
+    "(let* ((cl_ts i64 (load i64 (i64->ptr $w) 48)) (cl_tb i64 (load i64 (i64->ptr (+ cl_ts 130432)) 0))) (if (> cl_tb (load i64 (i64->ptr (+ cl_ts 130440)) 0)) (let ((cl_sp i64 (load i64 (i64->ptr (+ cl_ts 128000)) 0))) (while (== 1 1) (let ((cl_tt i64 (load-acq i64 (i64->ptr (+ cl_ts 127936)) 0))) (if (>= cl_tt cl_sp) (progn (store i64 (i64->ptr (+ cl_ts 130440)) 0 cl_tt) (if (< cl_sp cl_tb) (progn (set! cl_sp (+ cl_sp 1)) (store-rel i64 (i64->ptr (+ cl_ts 128000)) 0 cl_sp) (continue))) (break))) (let ((cl_ta i64 (loadx i64 (i64->ptr (+ cl_ts 128128)) (and cl_tt 255) 8 0))) (let-mv ((_cl_to i64) (cl_tok b1)) (cas i64 (i64->ptr (+ cl_ts 127936)) 0 cl_tt (+ cl_tt 1)) (if cl_tok (progn (store i64 (i64->ptr (+ cl_ts 130440)) 0 (+ cl_tt 1)) (if (and (== (+ cl_tt 1) cl_tb) (== (load-acq i64 (i64->ptr $w) 152) 0) (== (load-acq i64 (i64->ptr (+ cl_ts 130304)) 0) 0)) (xadd i64 (i64->ptr $w) 160 1)) (set! $o cl_ta) (break))))))))))"
     "$w $o" (list w-sym out-sym)))
+
+;; Build the last look of owner worker w at its queues before it goes on: publish every private actor, whether or not a peer is
+;; idle now, and wake a peer that is. A peer that goes idle at any later point then finds them in its own scan. It is the last
+;; step before every switch, so no actor runs while its worker hides another. A direct handoff also starts with it, because it
+;; may fall through and let its actor run on. rt_acr_show_private has a full barrier between all that w stored before, the new
+;; CL_SPLIT and a list length w+152 that just fell to 0 alike, and its reads of the idle counts. On x86-64 store-rel and
+;; load-acq do not order the two. A peer raises its count, fences and then scans, so one side always sees the other. Without
+;; private actors there is nothing to do: peers can see all that is left.
+(def xa-acr-cl-last-look-form (w-sym)
+  (xa-air-rt-tmpl-p
+    "(let* ((cl_es i64 (load i64 (i64->ptr $w) 48)) (cl_eb i64 (load i64 (i64->ptr (+ cl_es 130432)) 0))) (if (> cl_eb (load i64 (i64->ptr (+ cl_es 128000)) 0)) (call-void \"rt_acr_show_private\" $w)))"
+    "$w" (list w-sym)))
 
 ;; Build an Alien-S form flushing worker w's batched load delta (tc+127576) and Chase-Lev stolen-out count
 ;; (tc+127944) into w+56 while holding w.lock.
@@ -563,7 +578,7 @@
 ;; Build the direct act -> next switch body inside rt_acr_park_wait_io (caller holds w.lock and verified
 ;; next != 0, next != act, next+24 != 0, next+32 != 0, act+216 == 0). Releases w.lock on resume via w+96 = w - 64.
 (def- xa-acr-cl-park-io-switch-form ()
-  '(let ((ntc i64 (load i64 (i64->ptr next) 32)))
+  `(let ((ntc i64 (load i64 (i64->ptr next) 32)))
      (store i64 (i64->ptr act) 16 5) (store i64 (i64->ptr act) 120 (+ (load i64 (i64->ptr act) 120) 1))
      (store i64 (i64->ptr act) 128 0) (store i64 (i64->ptr (+ ntc 122896)) 0 w) (store i64 (i64->ptr next) 16 1)
      (store i64 (i64->ptr (+ ntc 122912)) 0 0) (store i64 (i64->ptr (+ ntc 122928)) 0 0)
@@ -572,6 +587,7 @@
          (load-acq i64 (i64->ptr (sym-addr "acr_slice_budget")) 0)))
      (store i64 (i64->ptr w) 88 next) (store i64 (i64->ptr w) 96 (- w 64))
      (store-rel i64 (i64->ptr w) 120 (+ streak 1)) (set! handed 1)
+     ,(xa-acr-cl-last-look-form 'w)
      (call-void "rt_acr_ctx_switch" (+ act 24) (load i64 (i64->ptr next) 24) ntc)
      (let ((w2 i64 (load i64 (i64->ptr (+ (tc-load base) 122896)) 0)))
        (if (!= w2 0)
@@ -583,6 +599,8 @@
 ;; Allows up to 63 consecutive direct handoffs when the worker has no active actor timers (15 when timers exist).
 ;; When local queues (w+8, w+80, Split Chase-Lev) are all empty, polls the own shard with take_first=1 so the first
 ;; woken actor switches directly without a push/pop round-trip on w+8 or a peer-wake fence on single-event batches.
+;; An actor that was taken and put back was invisible for a while, and a peer's last look may have missed it. So every
+;; path that puts one back and goes on with act wakes a peer for it.
 (def xa-acr-cl-park-io-handoff-form ()
   `(let* ((stc i64 (load i64 (i64->ptr w) 48))
           (th0 i64 (load-acq i64 (i64->ptr w) 24))
@@ -592,6 +610,7 @@
                                (== (load-acq i64 (i64->ptr (+ stc 130304)) 0) 0)) 127 63))))
      (if (and (== (load i64 (i64->ptr w) 184) 0) (< streak slim) (== (load i64 (i64->ptr act) 144) 0))
        (progn
+         ,(xa-acr-cl-last-look-form 'w)
          ;; 1. If local queues are completely empty, try ONE inline shard poll (take_first=1) to hand off directly.
          (impl (acr-no-reactor (progn)) (portable
            (if (and (== (load-acq i64 (i64->ptr w) 8) 0)
@@ -615,13 +634,14 @@
                            (progn
                              (store i64 (i64->ptr next) 16 0) (call-void "rt_acr_runq_push_locked" w next)
                              (store-rel i64 (i64->ptr w) 0 0)
-                             (continue)))
+                             (call-void "rt_acr_rescue_wake" w) (continue)))
                          ,(xa-acr-cl-park-io-switch-form))
                        (progn
                          (if (!= (xchg i64 (i64->ptr w) 0 1) 0) (call-void "rt_spin_lock" w))
                          (store i64 (i64->ptr next) 16 0) (call-void "rt_acr_runq_push_locked" w next)
                          (store-rel i64 (i64->ptr w) 0 0)
-                         (if (!= (load-acq i64 (i64->ptr act) 216) 0) (continue)))))
+                         (if (!= (load-acq i64 (i64->ptr act) 216) 0)
+                           (progn (call-void "rt_acr_rescue_wake" w) (continue))))))
                    (progn
                      (if (!= (load-acq i64 (i64->ptr act) 216) 0) (continue))
                      (if (== (load-acq i64 (i64->ptr w) 8) 0)
@@ -631,7 +651,8 @@
            (progn
              (if (!= (xchg i64 (i64->ptr w) 0 1) 0) (call-void "rt_spin_lock" w))
              (if (!= (load-acq i64 (i64->ptr act) 216) 0)
-               (progn (store-rel i64 (i64->ptr w) 0 0) (continue)))
+               ;; Step 1 may just have put an actor there that it could not switch to.
+               (progn (store-rel i64 (i64->ptr w) 0 0) (call-void "rt_acr_rescue_wake" w) (continue)))
              (let ((next i64 (load i64 (i64->ptr w) 8)))
                (if (and (!= next 0) (!= next act) (!= (load i64 (i64->ptr next) 24) 0))
                  (let* ((ntc1 i64 (load i64 (i64->ptr next) 32))
@@ -663,11 +684,13 @@
                      (if (!= (xchg i64 (i64->ptr w) 0 1) 0) (call-void "rt_spin_lock" w))
                      (if (!= (load-acq i64 (i64->ptr act) 216) 0)
                        (progn
-                         ,(xa-acr-cl-push-form 'w 'next t)
+                         ,(xa-acr-cl-push-pub-form 'w 'next t)
                          (store-rel i64 (i64->ptr w) 0 0)
-                         (continue)))
+                         (call-void "rt_acr_rescue_wake" w) (continue)))
                      ,(xa-acr-cl-park-io-switch-form))
-                   ,(xa-acr-cl-push-form 'w 'next nil))))))))))
+                   (progn
+                     ,(xa-acr-cl-push-pub-form 'w 'next nil)
+                     (call-void "rt_acr_rescue_wake" w)))))))))))
 
 ;; Construct the combined ACR runtime + dirty I/O + epoll reactor + par manifest for x86-64 compilation.
 (def- xa-acr-c-full-manifest ()

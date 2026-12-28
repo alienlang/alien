@@ -139,6 +139,20 @@
         (assert-ok "inbox-wake AArch64" (equal (run-ok "inbox-wake-a64" (list "timeout" "10" qemu a64)) "")))
       t)))
 
+;; Run the live handover probe, which moves a peer's last look over every step of every way to the next actor. It prints
+;; the case, mode, event step, look step and status of each failure.
+(def- check-handover ((wd str) (qemu str)) -> bool (!io !fs-ro !exec)
+  (let* ((compiler (tk/resolve-selftest-compiler))
+         (x64 (sh/path-join wd "handover-x64"))
+         (a64 (sh/path-join wd "handover-a64")))
+    (run-ok "build-handover-x64" (list compiler "--call" "xa-acr-handover-elf" "--out-elf" x64 "--" "x64"))
+    (assert-ok "handover x86-64" (equal (run-ok "handover-x64" (list "timeout" "120" x64)) ""))
+    (if (fx> (len qemu) 0)
+      (progn
+        (run-ok "build-handover-a64" (list compiler "--call" "xa-acr-handover-elf" "--out-elf" a64 "--" "a64"))
+        (assert-ok "handover AArch64" (equal (run-ok "handover-a64" (list "timeout" "600" qemu a64)) "")))
+      t)))
+
 ;; Verify parallel user codegen (>= 24 functions) compiles and runs on both x86-64 and AArch64.
 (def- check-par-user-codegen ((wd str) (qemu str)) -> bool (!fs !exec)
   (let ((src-path (sh/path-join wd "par24.aln"))
@@ -416,6 +430,7 @@
       (sh/with-temp-dir "acr-perf-compile"
         (lambda ((wd str)) -> bool
           (and (check-inbox-wake wd qemu)
+               (check-handover wd qemu)
                (check-cfg-and-rejects wd)
                (check-par-user-codegen wd qemu)
                (check-tree-shaking wd qemu)
@@ -426,6 +441,6 @@
     (if (fx= (len qemu) 0)
       (print "[SKIP] t_perf_acr_compile AArch64 run checks: qemu-aarch64 not found (set QEMU_AARCH64 or add it to PATH)")
       nil)
-    (print (cat "PASS t_perf_acr_compile: inbox-wake=ok cfg=ok par24=ok shake=ok delegation=ok qemu_a64="
+    (print (cat "PASS t_perf_acr_compile: inbox-wake=ok handover=ok cfg=ok par24=ok shake=ok delegation=ok qemu_a64="
                 (if (fx> (len qemu) 0) "yes" "skip")))
     0))

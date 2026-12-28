@@ -700,6 +700,27 @@ cur cur($x6 cur 56))($x24 pick 1))($x9(nxt($x6 cur 56))(if(== prev 0)(store i64 
               (if (== (load-acq i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0) 0) (ret))))))
       (tailcall "rt_acr_signal_sleeping_peer" skip_w))
 
+    ;; Wake an unbounded sleeper when no peer naps, for an actor that w's owner has just made visible to peers. A napper
+    ;; looks again after it leaves acr_idle_nappers. The fence orders the caller's publication before the idle counts, as a
+    ;; sleeper fences between raising its count and its last look. This takes no lock. Callers release their own first; only
+    ;; a direct switch keeps its lock until the next actor runs. Nappers are read first: one that falls asleep joins the
+    ;; sleepers before it leaves the nappers, so one of the two reads finds it. A sleeper that starts to nap in between can be
+    ;; missed, but its nap ends within 2 ms, and then it finds the actor.
+    (routine "rt_acr_rescue_wake" ((w i64)) -> ()
+      (attrs noguard)
+      (fence)
+      (if (and (== (load-acq i64 (i64->ptr (sym-addr "acr_idle_nappers")) 0) 0)
+               (!= (load-acq i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0) 0))
+        (tailcall "rt_acr_signal_sleeping_peer" w)))
+
+    ;; Owner of w: make every private deque actor stealable and wake a peer for them, on every switch that would hide some
+    ;; (xa-acr-cl-last-look-form).
+    (routine "rt_acr_show_private" ((w i64)) -> ()
+      (attrs noguard)
+      (let* ((cl_ps i64 (load i64 (i64->ptr w) 48)) (cl_pb i64 (load i64 (i64->ptr (+ cl_ps 130432)) 0)))
+        (store-rel i64 (i64->ptr (+ cl_ps 128000)) 0 cl_pb))
+      (tailcall "rt_acr_rescue_wake" w))
+
     ;; rt_acr_wake_sleeping_peer for a batch of I/O wakes queued on w by its own poll. Always preserves the
     ;; Dekker unbounded-sleeper invariant (fencing and checking acr_idle_sleepers whenever total depth > 0), then
     ;; suppresses futile lingering-peer wakes until a backlog persists across batches (w+160 unchanged; last

@@ -40,6 +40,18 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - gRPC frame errors now carry one `grpc: ` prefix, where a compressed message without a supported
   `grpc-encoding` used to double it. Tests pin the exact text of each refusal, including errors from
   the decompressor.
+- Fixed [ACR](acr.md) scheduler routes on which a ready actor could wait up to a full 20 ms time slice while another
+  worker slept without a time limit. As its last step before every switch, a worker now publishes its private deque
+  actors, whether or not a peer is idle, and wakes a sleeper. A full barrier on x86-64 and AArch64 keeps the store and the
+  check for sleepers in order. Whether an actor becomes visible no longer depends on that check, which could miss a peer
+  moving between a short nap and sleep, in either direction. A worker that takes its newest actor back from the public
+  part of its deque now takes one, not up to eight that it would have to publish again. A path that puts an actor back
+  wakes a sleeper for it.
+- The ACR scheduler now also wakes a sleeping peer when a preempted actor, or one whose I/O wait completes before it
+  parks, goes back to a queue while the worker has other work in its deque, inbox or `runnext` slot. Actors that thieves
+  have already taken no longer count. A probe runs the shipped routines on x86-64 and AArch64, with one or two peers
+  going idle at every step of 31 cases, and a check of the emitted code pins the memory barrier and the last look before
+  each of the eight switches between actors.
 - The AlienTouch UIKit host uses Typed Alien-S to compose VoiceOver traits and decide when a tapped container
   can inherit a child label. The UIKit leaf suite compares those decisions with the former host logic.
 - `sh/run-parallel` and `sh/exec-timed-rss` now start programs from ACR on Windows when the path uses backslashes, as every

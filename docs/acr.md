@@ -115,6 +115,7 @@ Stock Alien maps a 131,072-byte (128 KiB) Thread Context (TC) and uses offsets u
 - **M:N scheduler, direct handoff & work-stealing:**
   - `AcrWorker` OS threads (`ALIEN_ACR_WORKERS`, default `max(1, min(allowed CPUs, online CPUs, 4))`, range `1..256`) use locality / power-of-two-choices placement, `runnext` LIFO (`+80`), direct recv handoff (`rt_acr_try_recv_handoff`/`rt_acr_finish_handoff`, bypassed above `ALIEN_ACR_TC_CACHE`), a 4x64-bit cache-line-separated sleeping-worker bitset (`acr_sleep_bits` + hardware `ctz`), and destination caching (`+104`/`+112`).
   - Acyclic locking (`actor.mbox_lock -> worker.lock`), intrusive timer compaction, non-blocking `cmpxchg` batch stealing with StoreLoad-fenced idle wakeups (`ALIEN_ACR_WORK_STEAL=1`), adaptive spinning, and a 2 ms idle prober that rescues `runnext` actors stranded for 200 us prevent starvation and deadlock.
+  - A worker may keep a few deque actors private while it chooses the next one. Peers cannot see those, so its last step before every switch publishes them, whether or not a peer is idle at that moment, and wakes a sleeper if there is one. A full barrier separates the two, so a peer that goes idle at any time either sees the actors or is seen. No actor runs while its worker hides another. A path that takes an actor and puts it back wakes a sleeper too, because the peer's last look may have fallen in between.
   - `ALIEN_ACR_SIM_SEED=<n>` enables single-worker deterministic seeded scheduling for a fixed actor batch.
 - **Zero-syscall actor resource pooling:** Default slab mode exchanges 32-node batches of slots, pooled TCs, descriptors, and spawn args through global stacks, scrubbing only nonzero live TC slots on detach. Legacy mode recycles coalesced mappings via a per-worker freelist (`ALIEN_ACR_POOL_CAP`, default 256).
 - **Lock-free message nodes, main fan-in lane & vDSO clocks:**
@@ -315,7 +316,7 @@ build/alien-run --lib-dir lib tests/acr/run-acr-a64-tests.aln --qemu "$(command 
 
 ### `ALIEN_ACR_*` runtime environment variables
 
-Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/acr/xa_acr_runtime_sched.aln#L1022). The dirty pool reads its own setting when the pool starts.
+Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/acr/xa_acr_runtime_sched.aln#L1038). The dirty pool reads its own setting when the pool starts.
 
 - **`ALIEN_ACR_WORKERS`:**
   - **Range:** `1..256`
