@@ -28,18 +28,11 @@
 
   ;; Reads an unsigned decimal integer (capped at 10^9 to avoid overflow), returning (values val next-pos) with zero alloc.
   (def- read-uint-loop ((s str) (p i64) (n i64) (acc i64) (seen bool)) -> (values i64 i64)
-    (cond
-      ((fx< p n)
-       (let ((c (byte s p)))
-         (cond
-           ((and (fx>= c 48) (fx<= c 57))
-            (if (fx> acc 100000000)
-              (values -2 p)
-              (read-uint-loop s (fx+ p 1) n (fx+ (fx* acc 10) (fx- c 48)) t)))
-           (seen (values acc p))
-           (t (values -1 p)))))
-      (seen (values acc p))
-      (t (values -1 p))))
+    (let ((digit (if (fx< p n) (fx- (byte s p) 48) -1)))
+      (cond
+        ((or (fx< digit 0) (fx> digit 9)) (values (if seen acc -1) p))
+        ((fx> acc 100000000) (values -2 p))
+        (t (read-uint-loop s (fx+ p 1) n (fx+ (fx* acc 10) digit) t)))))
 
   ;; Skips whitespace/comments and reads one non-negative integer token without allocating.
   (def- read-uint ((s str) (p i64) (n i64)) -> (values i64 i64)
@@ -94,12 +87,13 @@
                (read-pbm s (fx+ p 1) n (fx+ i 1) pixels (u8-vec-set out i (if (fx= b 48) 255 0)))
                (res/Err "pnm: invalid PBM bit")))))))
 
-  ;; Expands packed PBM rows MSB-first, ignoring only the right-hand padding bits.
+  ;; Expands packed PBM rows MSB-first, ignoring right-hand padding bits.
+  ;; Subtracting one maps a white bit (0) to an all-ones mask and a black bit (1) to zero.
   (def- unpack-pbm ((s str) (p i64) (w i64) (stride i64) (x i64) (i i64) (pixels i64) (out !u8-vec)) -> u8-vec
     (cond ((fx= i pixels) out)
           ((fx= x w) (unpack-pbm s (fx+ p stride) w stride 0 i pixels out))
           (t (let ((v (fxand (fxshr (byte s (fx+ p (fxshr x 3))) (fx- 7 (fxand x 7))) 1)))
-               (unpack-pbm s p w stride (fx+ x 1) (fx+ i 1) pixels (u8-vec-set out i (if (fx= v 0) 255 0)))))))
+               (unpack-pbm s p w stride (fx+ x 1) (fx+ i 1) pixels (u8-vec-set out i (fxand (fx- v 1) 255)))))))
 
   ;; Resolves the single binary delimiter without consuming payload bytes that look like whitespace or '#'.
   (def- raster-start ((data str) (p i64) (n i64) (size i64)) -> i64

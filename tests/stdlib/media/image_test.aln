@@ -5,7 +5,7 @@
 ;;; The checks live by topic under tests/stdlib/media/image_mods/; this file only runs them in the original order.
 
 (import image_mods.core_resize :only (test-image-core test-limits test-crop-resize test-area-exact))
-(import image_mods.conversions_pnm :only (test-conversions test-rgbx-conversions test-normalize test-pnm
+(import image_mods.conversions_pnm :only (test-conversions test-rgbx-conversions test-normalize test-pnm test-pnm-reader
         test-subnormal-std))
 (import image_mods.orientation :only (test-orientation test-orientation-exhaustive))
 (import image_mods.ops_fast_paths :only (test-ops-fast-paths))
@@ -24,5 +24,6 @@
     ((not (test-orientation)) "FAIL: test-orientation")
     ((not (test-orientation-exhaustive)) "FAIL: test-orientation-exhaustive")
     ((not (test-ops-fast-paths)) "FAIL: test-ops-fast-paths")
+    ((not (test-pnm-reader)) "FAIL: test-pnm-reader")
     ((not (test-pnm)) "FAIL: test-pnm")
     (t "ALL_TESTS_PASSED")))
