@@ -967,12 +967,20 @@
       "tests/touch/c11/errpaths/test_errpaths_state.aln"
       "tests/touch/c11/errpaths/test_errpaths_runtime.aln"
       "tests/touch/c11/errpaths/test_errpaths_limits.aln"
+      "tests/touch/c11/tagged_heap/tagged_android.aln"
+      "tests/touch/c11/tagged_heap/tagged_android_sdk.aln"
+      "tests/touch/c11/tagged_heap/tagged_android_state.aln"
+      "tests/touch/c11/tagged_heap/tagged_android_wire.aln"
       "tests/touch/c11/tagged_heap/tagged_app.aln"
       "tests/touch/c11/tagged_heap/tagged_common.aln"
       "tests/touch/c11/tagged_heap/tagged_driver.aln"
       "tests/touch/c11/tagged_heap/tagged_engine.aln"
+      "tests/touch/c11/tagged_heap/tagged_faults.aln"
       "tests/touch/c11/tagged_heap/tagged_heap.als"
+      "tests/touch/c11/tagged_heap/tagged_inventory.aln"
       "tests/touch/c11/tagged_heap/tagged_leaves.aln"
+      "tests/touch/c11/tagged_heap/tagged_probe.aln"
+      "tests/touch/c11/tagged_heap/tagged_recorder.als"
       "tests/touch/c11/tagged_heap/tagged_sha256.als"
       "tests/touch/c11/tagged_heap/test_arm64_tagged_heap.aln"
       "tests/touch/allocfail/app.aln"
@@ -2189,7 +2197,7 @@
                       "tests/touch/leaf_s/test_reconcile_leaf_s.aln")))
          (f7h (run "am_vm AMBC verifier Typed Alien-S leaf suite"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_vm_leaf_s.aln")))
-         (ftag (run "Core leaves and engine on the 0xb4-tagged heap of Android 11 on arm64, with planted sign checks"
+         (ftag (run "Core and Android leaves and engine on the 0xb4-tagged heap of Android 11 on arm64, with planted sign checks"
                  (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/c11/tagged_heap/test_arm64_tagged_heap.aln"))))
     (+ fw f7e f7i f7f f7g f7h ftag)))
 

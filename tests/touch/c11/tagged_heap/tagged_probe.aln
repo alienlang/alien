@@ -1,0 +1,125 @@
+;;; Runtime coverage of the Android leaves. The source of the tagged heap test shows that a call exists, not that it runs or
+;;; what it passes. This module writes a forwarder in Typed Alien-S for each function of the inventory (see tagged_recorder.als)
+;;; and judges the counts that the driver prints: each function must run on the tagged heap, each of its address parameters
+;;; must hold a 0xb4 address at least once, and so must the result of a function that returns an address.
+;;; Once per parameter is no proof for each mode: these counts add to the exact checks of each mode in the driver.
+(module tagged_probe
+  (import str :as s)
+  (export probe-source probe-allow probe-wraps probe-names rows-of gaps check-coverage! check-judge!)
+
+  ;; A parameter of a leaf: its name, its type and whether it is an address.
+  (type param (tuple str str bool))
+
+  ;; A function of a leaf: its symbol, its parameters and whether its result is an address.
+  (type func (tuple str (list param) bool))
+
+  ;; The counts of a function: its calls, a bit for each parameter that held a 0xb4 address, and its 0xb4 results.
+  (type row (tuple i64 i64 i64))
+
+  (def- slice? ((p param)) -> bool (s/starts-with (at p 1) "(slice "))
+  (def- var ((i i64)) -> str (cat "p" (str i)))
+
+  ;; The parameter list and the arguments of a forwarder, which renames each parameter to its position.
+  (def- decls ((ps (list param)) (i i64)) -> str
+    (if (null ps) "" (cat (if (fx= i 0) "" " ") "(" (var i) " " (at (car ps) 1) ")" (decls (cdr ps) (fx+ i 1)))))
+  (def- args ((ps (list param)) (i i64)) -> str (if (null ps) "" (cat " " (var i) (args (cdr ps) (fx+ i 1)))))
+
+  ;; The mask of the parameters from i on that hold a 0xb4 address.
+  (def- mask ((ps (list param)) (i i64)) -> str
+    (cond ((null ps) "0")
+          ((at (car ps) 2)
+           (let ((v (cond ((slice? (car ps)) (cat "(slice-addr " (var i) ")"))
+                          ((s/starts-with (at (car ps) 1) "(ptr ") (cat "(ptr-addr " (var i) ")")) (t (var i)))))
+             (cat "(bit-or (shl (call-leaf tagged " v ") " (str i) ") " (mask (cdr ps) (fx+ i 1)) ")")))
+          (t (mask (cdr ps) (fx+ i 1)))))
+
+  ;; The forwarders of these functions, which have the rows from i on, and their number.
+  (def- forwarders ((fs (list func)) (i i64)) -> str
+    (if (null fs) (cat "\n(def tagged_probe_count () -> i64 (return " (str i) "))\n")
+      (let* ((f (car fs)) (sig (cat " (" (decls (at f 1) 0) ") -> i64")))
+        (cat "\n(extern-leaf " (at f 0) sig ")\n(def probe_" (at f 0) sig "\n  (call-leaf entered " (str i) " "
+             (mask (at f 1) 0) ")\n  (return (call-leaf left " (str i) " (call-leaf " (at f 0) (args (at f 1) 0) "))))\n"
+             (forwarders (cdr fs) (fx+ i 1))))))
+  (def probe-source ((base str) (fs (list func))) -> str (cat base (forwarders fs 0)))
+
+  ;; The leaves that a forwarder may call, for --allow-extern-leaf: each symbol with its number of argument words.
+  (def- words ((ps (list param))) -> i64 (if (null ps) 0 (fx+ (if (slice? (car ps)) 2 1) (words (cdr ps)))))
+  (def probe-allow ((fs (list func))) -> str
+    (if (null fs) ""
+      (cat (at (car fs) 0) ":" (str (words (at (car fs) 1))) (if (null (cdr fs)) "" ",") (probe-allow (cdr fs)))))
+
+  ;; The flags that send the calls of an object to the forwarders, and those that name the forwarders in the last link.
+  (def probe-wraps ((pre str) (fs (list func))) -> (list str)
+    (if (null fs) nil (cons (cat pre "--wrap=" (at (car fs) 0)) (probe-wraps pre (cdr fs)))))
+  (def probe-names ((pre str) (fs (list func))) -> (list str)
+    (if (null fs) nil
+      (cons (cat pre "--defsym=__wrap_" (at (car fs) 0) "=probe_" (at (car fs) 0)) (probe-names pre (cdr fs)))))
+
+  ;; The rows in the line of out that starts with label and holds n of them.
+  (def- numbers ((xs (list str))) -> (list i64) (if (null xs) nil (cons (s/parse-int-strict (car xs)) (numbers (cdr xs)))))
+  (def- triples ((xs (list i64))) -> (list row)
+    (if (null xs) nil (cons (vec (car xs) (cadr xs) (car (cddr xs))) (triples (cdr (cddr xs))))))
+  (def- line-of ((lines (list str)) (label str)) -> str
+    (cond ((null lines) (error (cat "tagged heap coverage: the driver printed no line " label)))
+          ((s/starts-with (car lines) label) (sub (car lines) (len label) (len (car lines)))) (t (line-of (cdr lines) label))))
+  (def rows-of ((out str) (label str) (n i64)) -> (list row)
+    (let ((xs (s/split-ws (line-of (s/split-lines out) label))))
+      (if (fx= (len xs) (fx* 3 n)) (triples (numbers xs))
+        (error (cat "tagged heap coverage: " label "has " (str (len xs)) " counts for " (str n) " functions")))))
+
+  ;; The first address parameter from i on that never held a 0xb4 address, or nil.
+  (def- untagged ((ps (list param)) (seen i64) (i i64)) -> (? str)
+    (cond ((null ps) nil) ((and (at (car ps) 2) (fx= (fxand (fxshr seen i) 1) 0)) (at (car ps) 0))
+          (t (untagged (cdr ps) seen (fx+ i 1)))))
+
+  ;; What the rows lack, at most one line for each function, which starts with its name.
+  (def- gap ((f func) (r row)) -> (? str)
+    (let ((p (untagged (at f 1) (at r 1) 0)))
+      (cond ((fx= (at r 0) 0) (cat (at f 0) ": never called"))
+            (p (cat (at f 0) ": no 0xb4 address in " p))
+            ((and (at f 2) (fx= (at r 2) 0)) (cat (at f 0) ": returned no 0xb4 address")) (t nil))))
+  (def gaps ((fs (list func)) (rs (list row))) -> (list str)
+    (if (null fs) nil
+      (let ((g (gap (car fs) (car rs))) (rest (gaps (cdr fs) (cdr rs)))) (if g (cons g rest) rest))))
+
+  ;; How many of these functions take an address (kind 0) or return one (kind 1).
+  (def- takes? ((ps (list param))) -> bool (and ps (or (at (car ps) 2) (takes? (cdr ps)))))
+  (def- count-of ((fs (list func)) (kind i64)) -> i64
+    (if (null fs) 0 (fx+ (if (if (fx= kind 0) (takes? (at (car fs) 1)) (at (car fs) 2)) 1 0) (count-of (cdr fs) kind))))
+  (def- total-calls ((rs (list row))) -> i64 (if (null rs) 0 (fx+ (at (car rs) 0) (total-calls (cdr rs)))))
+
+  ;; Fail and name every gap in the rows of the tagged run. Gives a summary of what they prove.
+  (def check-coverage! ((fs (list func)) (rs (list row))) -> str !io
+    (let ((bad (gaps fs rs)) (n (str (len fs))) (in (str (count-of fs 0))) (out (str (count-of fs 1))))
+      (if bad (error (cat "tagged heap coverage: " (s/join-nonempty bad "; ")))
+        (cat n "/" n " functions of the Android leaves ran on tagged addresses (" (str (total-calls rs)) " calls), " in "/" in
+             " got a 0xb4 address in every address parameter, " out "/" out " returned one"))))
+
+  ;; rs with the row at i replaced.
+  (def- with-row ((rs (list row)) (i i64) (r row)) -> (list row)
+    (if (fx= i 0) (cons r (cdr rs)) (cons (car rs) (with-row (cdr rs) (fx- i 1) r))))
+
+  ;; Without one fact about function i, the rows must have that gap and no other.
+  (def- must-miss! ((fs (list func)) (rs (list row)) (i i64) (r row) (want str)) -> i64 !io
+    (let ((got (gaps fs (with-row rs i r))))
+      (if (equal got (list want)) 1
+        (error (cat "tagged heap coverage: missed \"" want "\", got \"" (s/join-nonempty got "; ") "\"")))))
+  (def- miss-params! ((fs (list func)) (rs (list row)) (i i64) (ps (list param)) (bit i64) (f func) (r row)) -> i64 !io
+    (cond ((null ps) 0)
+          ((at (car ps) 2)
+           (let ((cut (vec (at r 0) (fx- (at r 1) (fxshl 1 bit)) (at r 2))))
+             (fx+ (must-miss! fs rs i cut (cat (at f 0) ": no 0xb4 address in " (at (car ps) 0)))
+                  (miss-params! fs rs i (cdr ps) (fx+ bit 1) f r))))
+          (t (miss-params! fs rs i (cdr ps) (fx+ bit 1) f r))))
+  (def- miss-each! ((all (list func)) (rs (list row)) (fs (list func)) (rows (list row)) (i i64)) -> i64 !io
+    (if (null fs) 0
+      (let ((f (car fs)) (r (car rows)))
+        (fx+ (fx+ (must-miss! all rs i (vec 0 0 0) (cat (at f 0) ": never called"))
+                  (if (at f 2) (must-miss! all rs i (vec (at r 0) (at r 1) 0) (cat (at f 0) ": returned no 0xb4 address")) 0))
+             (fx+ (miss-params! all rs i (at f 1) 0 f r) (miss-each! all rs (cdr fs) (cdr rows) (fx+ i 1)))))))
+
+  ;; Prove that the check above can fail, on rows that pass it: drop each call, each address parameter and each result in
+  ;; turn. The run on plain addresses must have a gap in every function. Gives the number of dropped facts.
+  (def check-judge! ((fs (list func)) (rs (list row)) (plain (list row))) -> i64 !io
+    (if (fx= (len (gaps fs plain)) (len fs)) (miss-each! fs rs fs rs 0)
+      (error "tagged heap coverage: a run on plain addresses passed for a tagged one"))))

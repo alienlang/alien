@@ -1,0 +1,48 @@
+;;; Input packets for the Android host leaves, in blocks of the tagged heap that the caller frees.
+(module tagged_android_wire
+  (import touch_ffi_core :as fc)
+  (import tagged_common :only (words! longs! mem text release))
+  (export event-packet effect-packet patch-packet measure-packet share-json ledger-state)
+
+  ;; A block of n bytes that starts with these u32 words.
+  (def- packet ((n i64) (xs (list i64))) -> int (!io !ffi)
+    (let ((p (mem n))) (words! p 0 xs) p))
+
+  ;; The 13 fields of an AMEV event.
+  (def event-packet () -> int (!io !ffi)
+    (let ((p (mem 104))) (longs! p 0 (list 1 2 0 4 5 6 7 8 9 10 11 12 13)) p))
+
+  ;; AMEF v1, 44 bytes: two effects with payloads "abcd" and "efghijkl" of code epoch 5.
+  (def effect-packet () -> int (!io !ffi)
+    (packet 44 (list 1178946881 1 5 2 11 262145 1684234849 12 524290 1751606885 1818978921)))
+
+  ;; AMMQ v1, 49 bytes: one request for "hello" with token 77, round 3 and environment 5.
+  (def measure-packet () -> int (!io !ffi)
+    (let ((p (packet 52 (list 1364020545 196609 77 0 5 1 9 26214401 256 1600 327682))))
+      (ffi-write-bytes (ffi-ptr-add p 44) 5 "hello")
+      p))
+
+  ;; The body of a share request.
+  (def share-json () -> str "{\"text\": \"Mars\", \"url\": \"https://example.com/a\"}")
+
+  ;; AMBP v1 with each of the 15 operations, from the writer of the core. The length is at byte 504.
+  (def patch-packet () -> int (!io !ffi)
+    (let ((p (mem 512)) (w (mem 24)) (s (text "Mars")))
+      (fc/c-am-pw-begin w p 504 0)
+      (fc/c-am-pw-create w 1 0) (fc/c-am-pw-set-root w 1)
+      (fc/c-am-pw-present-begin w 1 4) (fc/c-am-pw-present-entry w 6 1 1 s 4)
+      (fc/c-am-pw-remove-child w 1 2) (fc/c-am-pw-destroy w 2)
+      (fc/c-am-pw-move-child w 1 3 0) (fc/c-am-pw-insert-child w 1 4 1)
+      (fc/c-am-pw-set-i32 w 1 5 160) (fc/c-am-pw-set-str w 1 100 s 4) (fc/c-am-pw-unset w 1 5) (fc/c-am-pw-bind w 1 2 3)
+      (fc/c-am-pw-frame w 1 -16 32 1600 800) (fc/c-am-pw-list-window w 3 7 100 2 6 640 64000 1280 0 1 1)
+      (fc/c-am-pw-scroll-to w 3 640 2) (fc/c-am-pw-scroll-restore w 3 1280 3)
+      (fc/c-am-pw-finish w 1 5 1)
+      (ffi-write-i64 p 504 (fc/rd-u32 w 12))
+      (release s) (release w)
+      p))
+
+  ;; A deep link queue (600 bytes) before its first link, or an insets tracker (176 bytes) before its first environment.
+  (def ledger-state ((n i64)) -> int (!io !ffi)
+    (let ((p (mem n)))
+      (if (fx= n 600) (longs! p 8 (list -1 1)) (ffi-write-i64 p 160 1))
+      p)))
