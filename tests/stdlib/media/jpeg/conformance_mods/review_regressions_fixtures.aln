@@ -1,0 +1,28 @@
+;;; tests/stdlib/media/jpeg/conformance_mods/review_regressions_fixtures.aln -- Restart-band and Adobe four-component JPEG builders for the review regressions.
+
+(module jpeg.conformance_mods.review_regressions_fixtures
+  (import jpeg.fixtures :only (unhex rep-s))
+  (export build-rst-bands mk-adobe4-jpg)
+
+  ;; Builds nb restart-separated zero-block bands (nbytes zero bytes per band, optionally injecting 0x55 junk in band 0).
+  (def build-rst-bands ((i i64) (nb i64) (nbytes i64) (junk0 bool) (sb !strbuf)) -> str
+    (if (fx>= i nb)
+      (strbuf-to-str sb)
+      (let* (((s1 !strbuf) (strbuf-push-str! sb (rep-s (bytes-byte 0) nbytes)))
+             ((s2 !strbuf) (if (and junk0 (fx= i 0)) (strbuf-push-byte! s1 85) s1))
+             ((s3 !strbuf) (if (fx< (fx+ i 1) nb)
+                             (strbuf-push-byte! (strbuf-push-byte! s2 255) (fx+ 208 (fxand i 7)))
+                             s2)))
+        (build-rst-bands (fx+ i 1) nb nbytes junk0 s3))))
+
+  ;; Builds a 4-component 8x8 JPEG with Adobe APP14 transform tr and distinct DC values to distinguish CMYK vs YCCK.
+  (def mk-adobe4-jpg ((tr i64)) -> str
+    (let* ((dqt (cat (unhex "ffdb004300") (rep-s (bytes-byte 1) 64)))
+           (dht-dc (unhex "ffc4001500010100000000000000000000000000000005"))
+           (dht-ac (unhex "ffc40014100100000000000000000000000000000000"))
+           (app14 (cat (unhex "ffee000e41646f6265006400000000") (bytes-byte tr)))
+           (sof (unhex "ffc00014080008000804011100021100031100041100"))
+           (sos (unhex "ffda000e040100020003000400003f00"))
+           ;; 4 blocks with DC cat=5 values (20, 25, 10, 18) + EOB(0): 32 bits = 0xa8 b2 94 a4
+           (ent (unhex "a8b294a4")))
+      (cat (unhex "ffd8") app14 dqt dht-dc dht-ac sof sos ent (unhex "ffd9")))))

@@ -1,0 +1,42 @@
+;;; tests/stdlib/media/vision_regress/common_images.aln -- Deterministic noise, rectangle and template pattern images for the vision regression suite.
+
+(module vision_regress.common_images
+  (import vision.vision :as vis)
+  (import media_stdlib_helpers :only (lcg))
+  (export fill-lcg draw-rect ncc-img)
+
+  ;; Fills affine u8-vec with deterministic LCG noise.
+  (def fill-lcg ((d !u8-vec) (i i64) (n i64) (st i64)) -> u8-vec
+    (if (fx>= i n)
+      d
+      (let ((s1 (lcg st)))
+        (fill-lcg (u8-vec-set d i (fxand (fxshr s1 16) 255)) (fx+ i 1) n s1))))
+
+  ;; Draws a filled rectangle into affine u8-vec.
+  (def draw-rect ((d !u8-vec) (w i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (v i64) (y i64) (x i64)) -> !u8-vec
+    (cond
+      ((fx>= y y1) d)
+      ((fx>= x x1) (draw-rect d w x0 y0 x1 y1 v (fx+ y 1) x0))
+      (t (draw-rect (u8-vec-set d (fx+ (fx* y w) x) v) w x0 y0 x1 y1 v y (fx+ x 1)))))
+
+  ;; Pattern pixel for the template sweeps: 0 noise, 1 flat, 2 flat left half, 3 sparse dots, 4 to 7 noisy columns
+  ;; every k - 2 pixels, else low-contrast noise. Together they put flat patches at every offset from textured ones.
+  (def- ncc-pixel ((k i64) (x i64) (w i64) (r i64)) -> i64
+    (cond
+      ((fx= k 0) r)
+      ((fx= k 1) 90)
+      ((fx= k 2) (if (fx< (fx* 2 x) w) 90 r))
+      ((fx= k 3) (if (fx= (fxmod r 19) 0) 200 90))
+      ((fx< k 8) (if (fx= (fxmod x (fx- k 2)) 0) r 90))
+      (t (fx+ 100 (fxand r 1)))))
+
+  ;; Fills a w-pixel-wide buffer with ncc-pixel pattern k over deterministic noise.
+  (def- ncc-fill ((d !u8-vec) (k i64) (w i64) (i i64) (n i64) (st i64)) -> !u8-vec
+    (if (fx>= i n)
+      d
+      (let ((s1 (lcg st)))
+        (ncc-fill (u8-vec-set d i (ncc-pixel k (fxmod i w) w (fxand (fxshr s1 16) 255))) k w (fx+ i 1) n s1))))
+
+  ;; Builds a w x h pattern image.
+  (def ncc-img ((k i64) (w i64) (h i64) (st i64)) -> vis/GrayImg
+    (vis/make-grayimg w h (ncc-fill (u8-vec-make (fx* w h) 0) k w 0 (fx* w h) st))))

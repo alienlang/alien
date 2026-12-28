@@ -1,0 +1,30 @@
+;;; tests/stdlib/media/vision_regress/common_asserts.aln -- Assertion and Result unwraps for the vision regression suite.
+
+(module vision_regress.common_asserts
+  (import result :as res)
+  (import vision.vision :as vis)
+  (export assert! ok-g ok-fv ok-cs ok-rg ok-sb)
+
+  ;; Raises immediately if ok is false.
+  (def assert! ((ok bool) (msg str)) -> bool
+    (if ok t (error (cat "VISION REGRESS FAIL: " msg))))
+
+  ;; Unwraps Ok GrayImg or raises.
+  (def ok-g ((r (res/Result vis/GrayImg str)) (msg str)) -> vis/GrayImg
+    (match r ((res/Ok v) v) ((res/Err e) (error (cat "REGRESS FAIL (" msg "): " e)))))
+
+  ;; Unwraps Ok f64-vec or raises.
+  (def ok-fv ((r (res/Result f64-vec str)) (msg str)) -> f64-vec
+    (match r ((res/Ok v) v) ((res/Err e) (error (cat "REGRESS FAIL (" msg "): " e)))))
+
+  ;; Unwraps Ok (vec Corner) or raises.
+  (def ok-cs ((r (res/Result (vec vis/Corner) str)) (msg str)) -> (vec vis/Corner)
+    (match r ((res/Ok v) v) ((res/Err e) (error (cat "REGRESS FAIL (" msg "): " e)))))
+
+  ;; Unwraps Ok RgbaImg or raises.
+  (def ok-rg ((r (res/Result vis/RgbaImg str)) (msg str)) -> vis/RgbaImg
+    (match r ((res/Ok v) v) ((res/Err e) (error (cat "REGRESS FAIL (" msg "): " e)))))
+
+  ;; Unwraps Ok SobelResult or raises.
+  (def ok-sb ((r (res/Result vis/SobelResult str)) (msg str)) -> vis/SobelResult
+    (match r ((res/Ok v) v) ((res/Err e) (error (cat "REGRESS FAIL (" msg "): " e))))))

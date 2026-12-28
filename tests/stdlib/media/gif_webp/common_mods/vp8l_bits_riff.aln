@@ -1,0 +1,36 @@
+;;; tests/stdlib/media/gif_webp/common_mods/vp8l_bits_riff.aln -- RIFF/WebP chunk, still image and animation container builders.
+
+(module gif_webp.common_mods.vp8l_bits_riff
+  (import gif_webp.common_mods.helpers :only (u16))
+  (export webp-anim vp8l-wrap m2h-chunk m2h-riff m2h-vp8x m2h-anim m2h-anmf)
+
+  ;; Wraps VP8X + ANIM + ANMF chunks into an animated RIFF/WEBP container.
+  (defmacro webp-anim (w h &rest anmfs)
+    `(m2h-riff (cat (m2h-vp8x 18 ,w ,h) (m2h-anim 0 0) ,@anmfs)))
+
+  ;; Wraps a VP8L bit buffer of bit-length bits into a valid RIFF/WEBP container.
+  (def vp8l-wrap ((buf u8-vec) (bits i64)) -> str
+    (let* ((n (fxshr (fx+ bits 7) 3)) (pad (fxand n 1)) (raw (bytes-from-tvec buf 0 n)))
+      (cat "RIFF" (bytes-u32 (fx+ (fx+ n pad) 12)) "WEBPVP8L" (bytes-u32 n) raw (if (fx= pad 0) "" (bytes-byte 0)))))
+
+  ;; Packs a 24-bit unsigned little-endian integer as a 3-byte string.
+  (def- m2h-u24 ((v i64)) -> str (sub (bytes-u32 v) 0 3))
+
+  ;; Wraps payload bytes in a RIFF chunk with optional even-length padding byte.
+  (def m2h-chunk ((tag str) (body str)) -> str
+    (cat tag (bytes-u32 (len body)) body (if (fx= (fxand (len body) 1) 1) (bytes-byte 0) "")))
+
+  ;; Wraps concatenated WebP chunks in a RIFF/WEBP container.
+  (def m2h-riff ((body str)) -> str (cat "RIFF" (bytes-u32 (fx+ (len body) 4)) "WEBP" body))
+
+  ;; Builds a VP8X extended WebP header chunk for canvas (w, h).
+  (def m2h-vp8x ((flags i64) (w i64) (h i64)) -> str
+    (m2h-chunk "VP8X" (cat (bytes-u32 flags) (m2h-u24 (fx- w 1)) (m2h-u24 (fx- h 1)))))
+
+  ;; Builds an ANIM chunk with background color and loop count.
+  (def m2h-anim ((bg i64) (loops i64)) -> str (m2h-chunk "ANIM" (cat (bytes-u32 bg) (u16 loops))))
+
+  ;; Builds an ANMF animation frame chunk with sub-rect (x, y, w, h), duration, blend, dispose, and inner chunks.
+  (def m2h-anmf ((x i64) (y i64) (w i64) (h i64) (dur i64) (blend i64) (disp i64) (inner str)) -> str
+    (m2h-chunk "ANMF" (cat (m2h-u24 (fxshr x 1)) (m2h-u24 (fxshr y 1)) (m2h-u24 (fx- w 1))
+                           (m2h-u24 (fx- h 1)) (m2h-u24 dur) (bytes-byte (fxor (fxshl blend 1) disp)) inner))))

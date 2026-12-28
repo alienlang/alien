@@ -1,0 +1,49 @@
+;;; tests/stdlib/media/gif_webp/common_mods/vp8l_bits_writer.aln -- LSB-first bit writer: the bits! macro, its expansion helper and put-bits.
+
+(module gif_webp.common_mods.vp8l_bits_writer
+  (export bits! put-bits revb)
+
+  ;; Threads put-bits steps at macro-expansion time, folding constant bit offsets and simple tree shorthands.
+  (def- m-bits-seq (buf base off steps)
+    (if (null steps)
+      buf
+      (let* ((st (car steps))
+             (tag (car st))
+             (pos (cond ((null base) off) ((fx= off 0) base) (t (list 'fx+ base off)))))
+        (cond
+          ((eq tag ':skip)
+           (let ((k (cadr st)))
+             (if (numberp k)
+               (m-bits-seq buf base (fx+ off k) (cdr steps))
+               (m-bits-seq buf (list 'fx+ pos k) 0 (cdr steps)))))
+          ((eq tag ':sing)
+           (let ((w (list 'fxor 5 (list 'fxshl (cadr st) 3))))
+             (m-bits-seq (list 'put-bits buf pos w 11) base (fx+ off 11) (cdr steps))))
+          ((eq tag ':sing0)
+           (m-bits-seq (list 'put-bits buf pos 1 4) base (fx+ off 4) (cdr steps)))
+          ((eq tag ':sing2)
+           (let ((w (list 'fxor 7 (list 'fxor (list 'fxshl (nth 1 st) 3) (list 'fxshl (nth 2 st) 11)))))
+             (m-bits-seq (list 'put-bits buf pos w 19) base (fx+ off 19) (cdr steps))))
+          (t
+           (let ((w tag) (n (cadr st)))
+             (if (numberp n)
+               (m-bits-seq (list 'put-bits buf pos w n) base (fx+ off n) (cdr steps))
+               (m-bits-seq (list 'put-bits buf pos w n) (list 'fx+ pos n) 0 (cdr steps)))))))))
+
+  ;; Writes sequential LSB-first bitfields and simple-tree shorthands into affine !u8-vec buf.
+  (defmacro bits! (buf start &rest steps)
+    (cond
+      ((numberp start) (m-bits-seq buf nil start steps))
+      ((symbolp start) (m-bits-seq buf start 0 steps))
+      (t (let ((p `p#)) (list 'let (list (list p start)) (m-bits-seq buf p 0 steps))))))
+
+  ;; Writes up to 24 LSB-first bits into a small fixture buffer.
+  (def put-bits ((out !u8-vec) (p i64) (word i64) (n i64)) -> !u8-vec
+    (if (fx<= n 0) out
+      (let* ((o (fxshr p 3)) (k (fxand p 7)) (room (fx- 8 k)) (take (if (fx< n room) n room))
+             (v (fxand word (fx- (fxshl 1 take) 1))))
+        (put-bits (u8-vec-set out o (fxor (u8-vec-ref out o) (fxshl v k))) (fx+ p take) (fxshr word take) (fx- n take)))))
+
+  ;; Reverses n bits for canonical VP8L fixture symbols.
+  (def revb ((v i64) (n i64) (acc i64)) -> i64
+    (if (fx= n 0) acc (revb (fxshr v 1) (fx- n 1) (fxor (fxshl acc 1) (fxand v 1))))))

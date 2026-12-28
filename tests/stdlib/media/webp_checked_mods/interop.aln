@@ -1,125 +1,16 @@
 ;;; tests/stdlib/media/webp_checked_mods/interop.aln -- Bidirectional library WebP interop plus the zero-allocation meta reuse checks.
+;;; The checks live in the sibling interop_*.aln files; this facade keeps the original exports.
 
 (module webp_checked_mods.interop
-  (import result :as res)
-  (import image :as img)
-  (import image_codec :as ic)
-  (import webp :as webp_ref)
-  (import webp_lossless :as webp_ll)
-  (import webp_encode :as webp_enc)
-  (import webp_vp8_enc :as webp_vp8)
-  (import webp_anim_enc :as webp_anim)
-  (import webp_checked :as webp)
-  (import webp_checked_mods.fixtures :only (u8-from-str u8-slice-to-str))
+  (import webp_checked_mods.interop_library :as library)
+  (import webp_checked_mods.interop_reuse :as reuse)
   (export test-lib-webp-interop spin-zero-alloc test-meta-reuse)
 
-  ;; Build a solid RGBA `img/Image` of size `w x h`.
-  (def- fill-rgba-loop ((out !u8-vec) (i i64) (n i64) (r i64) (g i64) (b i64) (a i64)) -> !u8-vec
-    (if (fx>= i n)
-      out
-      (let* ((off (fx* i 4))
-             ((o0 !u8-vec) (u8-vec-set out off r))
-             ((o1 !u8-vec) (u8-vec-set o0 (fx+ off 1) g))
-             ((o2 !u8-vec) (u8-vec-set o1 (fx+ off 2) b)))
-        (fill-rgba-loop (u8-vec-set o2 (fx+ off 3) a) (fx+ i 1) n r g b a))))
-
-  (def- make-solid-img ((w i64) (h i64) (r i64) (g i64) (b i64) (a i64)) -> img/Image
-    (let* ((bs (fill-rgba-loop (u8-vec-make (fx* (fx* w h) 4) 0) 0 (fx* w h) r g b a))
-           (ir (img/image-make w h 4 8 bs)))
-      (if (res/ok-p ir) (res/ok-val ir) (error "make-solid-img failed"))))
-
-  ;; Build a solid RGB8 (3-channel) `img/Image` of size `w x h` for `webp-encode-vp8`.
-  (def- fill-rgb-loop ((out !u8-vec) (i i64) (n i64) (r i64) (g i64) (b i64)) -> !u8-vec
-    (if (fx>= i n)
-      out
-      (let* ((off (fx* i 3))
-             ((o0 !u8-vec) (u8-vec-set out off r))
-             ((o1 !u8-vec) (u8-vec-set o0 (fx+ off 1) g)))
-        (fill-rgb-loop (u8-vec-set o1 (fx+ off 2) b) (fx+ i 1) n r g b))))
-
-  (def- make-solid-rgb-img ((w i64) (h i64) (r i64) (g i64) (b i64)) -> img/Image
-    (let* ((bs (fill-rgb-loop (u8-vec-make (fx* (fx* w h) 3) 0) 0 (fx* w h) r g b))
-           (ir (img/image-make w h 3 8 bs)))
-      (if (res/ok-p ir) (res/ok-val ir) (error "make-solid-rgb-img failed"))))
-
-  ;; Verify decoded 1x1 `img/Image` matches exact `(r, g, b, a)`.
-  (def- check-1x1-rgba ((dec (res/Result img/Image str)) (r i64) (g i64) (b i64) (a i64)) -> bool
-    (if (not (res/ok-p dec))
-      nil
-      (let* ((im (res/ok-val dec))
-             (bs (img/image-bytes im)))
-        (and (fx= (img/image-width im) 1) (fx= (img/image-height im) 1)
-             (fx= (u8-vec-ref bs 0) r) (fx= (u8-vec-ref bs 1) g)
-             (fx= (u8-vec-ref bs 2) b) (fx= (u8-vec-ref bs 3) a)))))
-
-  ;; Test real bidirectional interop with `lib/webp_mods/webp.aln`, `lib/webp_mods/webp_encode.aln`,
-  ;; `lib/webp_mods/webp_vp8_enc.aln`, and `lib/webp_mods/webp_anim_enc.aln`.
-  (def test-lib-webp-interop () -> bool
-    (let* ((im1 (make-solid-img 8 6 24 180 96 255))
-           (im2 (make-solid-img 8 6 210 40 160 200))
-           ;; Direction A1: lib/webp_mods/webp_encode.aln (VP8L lossless) -> webp_checked
-           (r-ll (webp_enc/encode im1 t (ic/codec-default-limits)))
-           (b-ll (if (res/ok-p r-ll) (u8-from-str (res/ok-val r-ll)) (u8-vec-make 0 0)))
-           ((m-ll !i64-vec) (webp/webp-validate-into b-ll 0 (u8-vec-len b-ll) 0 64 4096 8 4096 64 (webp/webp-meta-new)))
-           (rc-ll (webp/webp-meta-rc m-ll)) (k-ll (i64-vec-ref m-ll 1))
-           (w-ll (i64-vec-ref m-ll 2)) (h-ll (i64-vec-ref m-ll 3))
-           ;; Direction A2: lib/webp_mods/webp_vp8_enc.aln (VP8 lossy) -> webp_checked
-           (im-rgb (make-solid-rgb-img 8 6 24 180 96))
-           (r-v8 (webp_vp8/webp-encode-vp8 im-rgb 75))
-           (b-v8 (if (res/ok-p r-v8) (u8-from-str (res/ok-val r-v8)) (u8-vec-make 0 0)))
-           ((m-v8 !i64-vec) (webp/webp-validate-into b-v8 0 (u8-vec-len b-v8) 0 64 4096 8 4096 64 m-ll))
-           (rc-v8 (webp/webp-meta-rc m-v8)) (k-v8 (i64-vec-ref m-v8 1))
-           (w-v8 (i64-vec-ref m-v8 2)) (h-v8 (i64-vec-ref m-v8 3))
-           ;; Direction A3: lib/webp_mods/webp_anim_enc.aln (2-frame VP8X/ANIM/ANMF) -> webp_checked
-           (f1 (webp_anim/anim-frame-spec im1 0 0 100 nil nil nil 75))
-           (f2 (webp_anim/anim-frame-spec im2 0 0 120 t nil nil 75))
-           (r-an (webp_anim/webp-encode-anim (list f1 f2) (webp_anim/webp-anim-enc-default-opts 8 6)))
-           (b-an (if (res/ok-p r-an) (u8-from-str (res/ok-val r-an)) (u8-vec-make 0 0)))
-           ((m-an !i64-vec) (webp/webp-validate-into b-an 0 (u8-vec-len b-an) 0 64 4096 8 4096 64 m-v8))
-           (rc-an (webp/webp-meta-rc m-an)) (k-an (i64-vec-ref m-an 1))
-           (w-an (i64-vec-ref m-an 2)) (h-an (i64-vec-ref m-an 3)) (fc-an (i64-vec-ref m-an 4))
-           ;; Direction B1: webp_checked opaque 1x1 VP8L at wp=7 -> lib/webp_mods/webp.aln & lib/webp_mods/webp_lossless.aln
-           (e1 (webp/webp-encode-vp8l-1x1-into 77 155 233 255 (u8-vec-make 45 170) 7))
-           (s1 (u8-slice-to-str e1 7 32))
-           (d1a (webp_ref/webp-decode s1))
-           (d1b (webp_ll/webp-lossless-decode s1))
-           ;; Direction B2: webp_checked translucent 1x1 VP8L at wp=5 -> lib/webp_mods/webp.aln & lib/webp_mods/webp_lossless.aln
-           (e2 (webp/webp-encode-vp8l-1x1-into 19 137 241 128 (u8-vec-make 40 170) 5))
-           (s2 (u8-slice-to-str e2 5 32))
-           (d2a (webp_ref/webp-decode s2))
-           (d2b (webp_ll/webp-lossless-decode s2)))
-      (and (res/ok-p r-ll) (fx= rc-ll (u8-vec-len b-ll)) (fx= k-ll 2) (fx= w-ll 8) (fx= h-ll 6)
-           (res/ok-p r-v8) (fx= rc-v8 (u8-vec-len b-v8)) (fx= k-v8 1) (fx= w-v8 8) (fx= h-v8 6)
-           (res/ok-p r-an) (fx= rc-an (u8-vec-len b-an)) (fx= k-an 4) (fx= w-an 8) (fx= h-an 6) (fx= fc-an 2)
-           (check-1x1-rgba d1a 77 155 233 255)
-           (check-1x1-rgba d1b 77 155 233 255)
-           (check-1x1-rgba d2a 19 137 241 128)
-           (check-1x1-rgba d2b 19 137 241 128))))
+  ;; Test real bidirectional interop with the lib/webp_mods encoders and decoders.
+  (def test-lib-webp-interop () -> bool (library/test-lib-webp-interop))
 
   ;; Spin zero-alloc encode-vp8l-1x1-into + validate-into for `n` iterations reusing `buf` and `meta`.
-  (def spin-zero-alloc ((i i64) (n i64) (buf !u8-vec) (meta !i64-vec)) -> !i64-vec
-    (if (fx>= i n)
-      meta
-      (let* (((b1 !u8-vec) (webp/webp-encode-vp8l-1x1-into (fxand i 255) 128 64 200 buf 0))
-             ((m1 !i64-vec) (webp/webp-validate-into b1 0 32 0 16 256 4 256 16 meta)))
-        (spin-zero-alloc (fx+ i 1) n b1 m1))))
+  (def spin-zero-alloc ((i i64) (n i64) (buf !u8-vec) (meta !i64-vec)) -> !i64-vec (reuse/spin-zero-alloc i n buf meta))
 
   ;; Test meta reuse, stale-slot clearing, and 500-iteration zero-alloc spin.
-  (def test-meta-reuse () -> bool
-    (let* ((ok32 (webp/webp-encode-vp8l-1x1-into 12 34 56 128 (u8-vec-make 32 170) 0))
-           ((m0 !i64-vec) (webp/webp-validate-into ok32 0 32 0 16 256 4 256 16 (webp/webp-meta-new)))
-           (rc0 (webp/webp-meta-rc m0)) (k0 (i64-vec-ref m0 1)) (w0 (i64-vec-ref m0 2))
-           (h0 (i64-vec-ref m0 3)) (f0 (i64-vec-ref m0 4)) (c0 (i64-vec-ref m0 5))
-           (px0 (i64-vec-ref m0 6)) (a0 (i64-vec-ref m0 7)) (re0 (i64-vec-ref m0 8)) (fs0 (i64-vec-ref m0 9))
-           ;; Error overwrites all 10 slots cleanly
-           ((m1 !i64-vec) (webp/webp-validate-into (u8-from-str "not-webp") 0 8 0 16 256 4 256 16 m0))
-           (rc1 (webp/webp-meta-rc m1)) (s1 (i64-vec-ref m1 1)) (s5 (i64-vec-ref m1 5)) (s9 (i64-vec-ref m1 9))
-           ;; 500-iteration zero-alloc spin
-           ((m2 !i64-vec) (spin-zero-alloc 0 500 (u8-vec-make 32 170) m1))
-           (rc2 (webp/webp-meta-rc m2)))
-      (and (fx= rc0 32) (fx= k0 2) (fx= w0 1) (fx= h0 1) (fx= f0 1)
-           (fx= c0 1) (fx= px0 1) (fx= a0 1) (fx= re0 32) (fx= fs0 0)
-           (fx= rc1 -2) (fx= s1 -1) (fx= s5 -1) (fx= s9 -1)
-           (fx= rc2 32)
-           (webp/webp-valid? ok32 0 32 0 16 256 4 256 16)
-           (not (webp/webp-valid? (u8-from-str "bad") 0 3 0 16 256 4 256 16))))))
+  (def test-meta-reuse () -> bool (reuse/test-meta-reuse)))

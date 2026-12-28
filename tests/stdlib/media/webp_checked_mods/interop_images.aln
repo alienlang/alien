@@ -1,0 +1,35 @@
+;;; tests/stdlib/media/webp_checked_mods/interop_images.aln -- Solid RGBA and RGB source images for the library WebP interop check.
+
+(module webp_checked_mods.interop_images
+  (import result :as res)
+  (import image :as img)
+  (export make-solid-img make-solid-rgb-img)
+
+  ;; Build a solid RGBA `img/Image` of size `w x h`.
+  (def- fill-rgba-loop ((out !u8-vec) (i i64) (n i64) (r i64) (g i64) (b i64) (a i64)) -> !u8-vec
+    (if (fx>= i n)
+      out
+      (let* ((off (fx* i 4))
+             ((o0 !u8-vec) (u8-vec-set out off r))
+             ((o1 !u8-vec) (u8-vec-set o0 (fx+ off 1) g))
+             ((o2 !u8-vec) (u8-vec-set o1 (fx+ off 2) b)))
+        (fill-rgba-loop (u8-vec-set o2 (fx+ off 3) a) (fx+ i 1) n r g b a))))
+
+  (def make-solid-img ((w i64) (h i64) (r i64) (g i64) (b i64) (a i64)) -> img/Image
+    (let* ((bs (fill-rgba-loop (u8-vec-make (fx* (fx* w h) 4) 0) 0 (fx* w h) r g b a))
+           (ir (img/image-make w h 4 8 bs)))
+      (if (res/ok-p ir) (res/ok-val ir) (error "make-solid-img failed"))))
+
+  ;; Build a solid RGB8 (3-channel) `img/Image` of size `w x h` for `webp-encode-vp8`.
+  (def- fill-rgb-loop ((out !u8-vec) (i i64) (n i64) (r i64) (g i64) (b i64)) -> !u8-vec
+    (if (fx>= i n)
+      out
+      (let* ((off (fx* i 3))
+             ((o0 !u8-vec) (u8-vec-set out off r))
+             ((o1 !u8-vec) (u8-vec-set o0 (fx+ off 1) g)))
+        (fill-rgb-loop (u8-vec-set o1 (fx+ off 2) b) (fx+ i 1) n r g b))))
+
+  (def make-solid-rgb-img ((w i64) (h i64) (r i64) (g i64) (b i64)) -> img/Image
+    (let* ((bs (fill-rgb-loop (u8-vec-make (fx* (fx* w h) 3) 0) 0 (fx* w h) r g b))
+           (ir (img/image-make w h 3 8 bs)))
+      (if (res/ok-p ir) (res/ok-val ir) (error "make-solid-rgb-img failed")))))
