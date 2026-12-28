@@ -32,6 +32,7 @@
 (import ml_common_helpers :as mh)
 (import ml_recsys_perf_pure_helpers :only (copy-f32-loop exact-f32-eq f2 f64-abs fill-const! hdata nan-p))
 (import ml_recsys_perf_str_pure_helpers :only (ptx-for-arch))
+(import sequence_probes.sequence_probe_build :as pb)
 
 ;; Fails the test with a descriptive label.
 (def- check ((label str) (pass bool)) -> bool
@@ -470,219 +471,6 @@
     (rt/rt-stop sess)
     res))
 
-;; C11 CUDA driver probe header + fp16/bf16/silu helpers.
-(def- cu-probe-head () -> str
-  (cat "#include <dlfcn.h>\n#include <math.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
-       "typedef int (*F_init)(unsigned); typedef int (*F_dev)(int*,int); typedef int (*F_ctx)(void**,unsigned,int);\n"
-       "typedef int (*F_mod)(void**,const char*); typedef int (*F_fn)(void**,void*,const char*);\n"
-       "typedef int (*F_unmod)(void*); typedef int (*F_alloc)(uint64_t*,size_t); typedef int (*F_free)(uint64_t);\n"
-       "typedef int (*F_h2d)(uint64_t,const void*,size_t); typedef int (*F_d2h)(void*,uint64_t,size_t);\n"
-       "typedef int (*F_launch)(void*,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,void*,void**,void**);\n"
-       "typedef int (*F_sync)(void*);\n"
-       "typedef struct { F_mod mload; F_unmod munload; F_fn mfn; F_alloc mal; F_free mfr;\n"
-       "  F_h2d h2d; F_d2h d2h; F_launch lch; F_sync sy; } CuApi;\n"
-       "static void load_api(void* cu, CuApi* a){\n"
-       "  a->mload=(F_mod)dlsym(cu,\"cuModuleLoadData\"); a->munload=(F_unmod)dlsym(cu,\"cuModuleUnload\");\n"
-       "  a->mfn=(F_fn)dlsym(cu,\"cuModuleGetFunction\"); a->mal=(F_alloc)dlsym(cu,\"cuMemAlloc_v2\");\n"
-       "  a->mfr=(F_free)dlsym(cu,\"cuMemFree_v2\"); a->h2d=(F_h2d)dlsym(cu,\"cuMemcpyHtoD_v2\");\n"
-       "  a->d2h=(F_d2h)dlsym(cu,\"cuMemcpyDtoH_v2\"); a->lch=(F_launch)dlsym(cu,\"cuLaunchKernel\");\n"
-       "  a->sy=(F_sync)dlsym(cu,\"cuStreamSynchronize\");\n}\n"
-       "static uint16_t f2bf(float f){uint32_t u;memcpy(&u,&f,4);return (uint16_t)(u>>16);}\n"
-       "static float bf2f(uint16_t h){uint32_t u=((uint32_t)h)<<16;float f;memcpy(&f,&u,4);return f;}\n"
-       "static uint16_t f2h(float f){uint32_t u;memcpy(&u,&f,4);uint32_t s=(u>>16)&0x8000u;\n"
-       "  int e=(int)((u>>23)&0xFF)-127+15; uint32_t m=(u>>13)&0x3FFu;\n"
-       "  if(e<=0){return (uint16_t)s;} return (uint16_t)(s|((uint32_t)e<<10)|m);}\n"
-       "static float h2f(uint16_t h){uint32_t s=(uint32_t)(h&0x8000u)<<16,e=(h>>10)&31u,m=h&1023u;\n"
-       "  uint32_t u=(e==0)?s:(s|((e+112u)<<23)|(m<<13));float f;memcpy(&f,&u,4);return f;}\n"
-       "static double dval(uint16_t h,int f16){return f16?(double)h2f(h):(double)bf2f(h);}\n"
-       "static uint16_t hval(float v,int f16){return f16?f2h(v):f2bf(v);}\n"
-       "static double sig64(double x){return x>=0.0?1.0/(1.0+exp(-x)):exp(x)/(1.0+exp(x));}\n"
-       "static double silu64(double x){return x*sig64(x);}\n"
-       "static double dsilu64(double x){double s=sig64(x);return s*(1.0+x*(1.0-s));}\n"
-       "static char* rdfile(const char* p){FILE* f=fopen(p,\"rb\"); if(!f){return NULL;}\n"
-       "  fseek(f,0,SEEK_END); long n=ftell(f); fseek(f,0,SEEK_SET); char* b=malloc((size_t)n+1);\n"
-       "  if(!b){fclose(f);return NULL;} if(fread(b,1,(size_t)n,f)!=(size_t)n){free(b);fclose(f);return NULL;}\n"
-       "  b[n]=0; fclose(f); return b;}\n"))
-
-;; C11 CUDA driver probe: swish_ln_fwd aligned + all +2B pointer masks parity check.
-(def- cu-probe-fwd () -> str
-  (cat "static int check_fwd_one(CuApi* a,const char* dir,int f16,uint32_t rows,uint32_t cols){\n"
-       "  char ppath[512],kname[128]; const char* dt=f16?\"f16\":\"bf16\";\n"
-       "  snprintf(ppath,sizeof(ppath),\"%s/slnf_%s_%u.ptx\",dir,dt,cols);\n"
-       "  snprintf(kname,sizeof(kname),\"alien_pk_swish_ln_fwd_w32_%s_c%u\",dt,cols);\n"
-       "  char* ptx=rdfile(ppath); void *mod=NULL,*fn=NULL;\n"
-       "  if(!ptx||a->mload(&mod,ptx)!=0||a->mfn(&fn,mod,kname)!=0){fprintf(stderr,\"load %s\\n\",kname);return 1;}\n"
-       "  size_t n=(size_t)rows*cols; float eps=1e-5f;\n"
-       "  uint16_t *hx=calloc(n+8,2),*hw=calloc(cols+8,2),*hb=calloc(cols+8,2),*hy=calloc(n+8,2);\n"
-       "  double *ref=calloc(n,sizeof(double)),*alg=calloc(n,sizeof(double));\n"
-       "  for(size_t i=0;i<n;++i){float v=0.125f*(float)(((int)(i*37+11)%17)-8); hx[i]=hval(v,f16);}\n"
-       "  for(size_t c=0;c<cols;++c){hw[c]=hval(0.5f+0.125f*(float)((int)(c%7)-3),f16);\n"
-       "    hb[c]=hval(0.125f*(float)((int)(c%5)-2),f16);}\n"
-       "  for(uint32_t r=0;r<rows;++r){\n"
-       "    double s=0,ss=0; for(uint32_t c=0;c<cols;++c){s+=silu64(dval(hx[r*cols+c],f16));}\n"
-       "    double mu=s/cols; for(uint32_t c=0;c<cols;++c){double d=silu64(dval(hx[r*cols+c],f16))-mu; ss+=d*d;}\n"
-       "    double rs=1.0/sqrt(ss/cols+1e-5);\n"
-       "    for(uint32_t c=0;c<cols;++c){ref[r*cols+c]=(silu64(dval(hx[r*cols+c],f16))-mu)*rs*dval(hw[c],f16)+dval(hb[c],f16);}\n"
-       "  }\n"
-       "  uint64_t dx=0,dw=0,db=0,dy=0; a->mal(&dx,(n+8)*2); a->mal(&dw,(cols+8)*2);\n"
-       "  a->mal(&db,(cols+8)*2); a->mal(&dy,(n+8)*2);\n"
-       "  int masks[]={0,1,2,4,8,15}; uint32_t gx=(rows+7)/8; double tol=f16?5e-3:2.5e-2;\n"
-       "  for(int mi=0;mi<6;++mi){\n"
-       "    int m=masks[mi], ox=(m&1)?1:0, ow=(m&2)?1:0, ob=(m&4)?1:0, oy=(m&8)?1:0;\n"
-       "    uint16_t *tx=calloc(n+8,2),*tw=calloc(cols+8,2),*tb=calloc(cols+8,2);\n"
-       "    memcpy(tx+ox,hx,n*2); memcpy(tw+ow,hw,cols*2); memcpy(tb+ob,hb,cols*2);\n"
-       "    memset(hy,0,(n+8)*2); if(oy){hy[0]=0x5A5Au;} hy[oy+n]=0xA5A5u;\n"
-       "    a->h2d(dx,tx,(n+8)*2); a->h2d(dw,tw,(cols+8)*2); a->h2d(db,tb,(cols+8)*2); a->h2d(dy,hy,(n+8)*2);\n"
-       "    uint64_t px=dx+(uint64_t)ox*2,pw=dw+(uint64_t)ow*2,pb=db+(uint64_t)ob*2,py=dy+(uint64_t)oy*2;\n"
-       "    int64_t nx=(int64_t)n,nw=(int64_t)cols,nb=(int64_t)cols,ny=(int64_t)n;\n"
-       "    void* args[]={&px,&nx,&pw,&nw,&pb,&nb,&py,&ny,&rows,&cols,&eps};\n"
-       "    int rc=a->lch(fn,gx,1,1,256,1,1,0,NULL,args,NULL); if(rc==0) rc=a->sy(NULL);\n"
-       "    free(tx); free(tw); free(tb);\n"
-       "    if(rc!=0){fprintf(stderr,\"fwd %s m=%d rc=%d\\n\",kname,m,rc);return 1;}\n"
-       "    a->d2h(hy,dy,(n+8)*2);\n"
-       "    if((oy&&hy[0]!=0x5A5Au)||hy[oy+n]!=0xA5A5u){fprintf(stderr,\"fwd %s canary m=%d\\n\",kname,m);return 1;}\n"
-       "    double er=0,ea=0; for(size_t i=0;i<n;++i){double v=dval(hy[oy+i],f16);\n"
-       "      if(mi==0){alg[i]=v;} double e1=fabs(v-ref[i]),e2=fabs(v-alg[i]);\n"
-       "      if(e1>er){er=e1;} if(e2>ea){ea=e2;}}\n"
-       "    if(!(er<tol)||!(ea<tol)){fprintf(stderr,\"fwd %s m=%d er=%g ea=%g\\n\",kname,m,er,ea);return 1;}\n"
-       "  }\n"
-       "  a->mfr(dx); a->mfr(dw); a->mfr(db); a->mfr(dy); a->munload(mod);\n"
-       "  free(hx); free(hw); free(hb); free(hy); free(ref); free(alg); free(ptx); return 0;\n}\n"))
-
-;; C11 CUDA driver probe: ln_bwd_w32 & swish_ln_bwd_w32 aligned + all +2B pointer masks parity check.
-(def- cu-probe-bwd () -> str
-  (cat "static int check_bwd_one(CuApi* a,const char* dir,int f16,int swish,uint32_t rows,uint32_t cols){\n"
-       "  char ppath[512],kname[128]; const char* dt=f16?\"f16\":\"bf16\";\n"
-       "  snprintf(ppath,sizeof(ppath),\"%s/%s_%s_%u.ptx\",dir,swish?\"slnb\":\"lnb\",dt,cols);\n"
-       "  snprintf(kname,sizeof(kname),\"alien_pk_%sln_bwd_w32_%s_c%u\",swish?\"swish_\":\"\",dt,cols);\n"
-       "  char* ptx=rdfile(ppath); void *mod=NULL,*fn=NULL;\n"
-       "  if(!ptx||a->mload(&mod,ptx)!=0||a->mfn(&fn,mod,kname)!=0){fprintf(stderr,\"load %s\\n\",kname);return 1;}\n"
-       "  size_t n=(size_t)rows*cols; uint32_t sp=(rows>1)?2:1, rps=(rows+sp-1)/sp; float eps=1e-5f;\n"
-       "  uint16_t *hdy=calloc(n+8,2),*hx=calloc(n+8,2),*hw=calloc(cols+8,2),*hdx=calloc(n+8,2);\n"
-       "  float *hpw=calloc((size_t)sp*cols+4,4),*hpb=calloc((size_t)sp*cols+4,4);\n"
-       "  double *rdx=calloc(n,8),*rdw=calloc(cols,8),*rdb=calloc(cols,8);\n"
-       "  double *adx=calloc(n,8),*adw=calloc(cols,8),*adb=calloc(cols,8);\n"
-       "  for(size_t i=0;i<n;++i){hdy[i]=hval(0.125f*(float)(((int)(i*19+7)%17)-8),f16);\n"
-       "    hx[i]=hval(0.125f*(float)(((int)(i*37+11)%17)-8),f16);}\n"
-       "  for(size_t c=0;c<cols;++c){hw[c]=hval(0.5f+0.125f*(float)((int)(c%7)-3),f16);}\n"
-       "  for(uint32_t r=0;r<rows;++r){\n"
-       "    double s=0,ss=0,s1=0,s2=0;\n"
-       "    for(uint32_t c=0;c<cols;++c){double xv=dval(hx[r*cols+c],f16); s+=swish?silu64(xv):xv;}\n"
-       "    double mu=s/cols; for(uint32_t c=0;c<cols;++c){double xv=dval(hx[r*cols+c],f16),d=(swish?silu64(xv):xv)-mu; ss+=d*d;}\n"
-       "    double rs=1.0/sqrt(ss/cols+1e-5);\n"
-       "    for(uint32_t c=0;c<cols;++c){double xv=dval(hx[r*cols+c],f16),u=swish?silu64(xv):xv;\n"
-       "      double xh=(u-mu)*rs,g=dval(hdy[r*cols+c],f16)*dval(hw[c],f16); s1+=g; s2+=g*xh;}\n"
-       "    double c1=s1/cols,c2=s2/cols;\n"
-       "    for(uint32_t c=0;c<cols;++c){double xv=dval(hx[r*cols+c],f16),dv=dval(hdy[r*cols+c],f16),u=swish?silu64(xv):xv;\n"
-       "      double xh=(u-mu)*rs,du=rs*(dv*dval(hw[c],f16)-(c1+xh*c2));\n"
-       "      rdx[r*cols+c]=swish?du*dsilu64(xv):du; rdw[c]+=dv*xh; rdb[c]+=dv;}\n"
-       "  }\n"
-       "  uint64_t ddy=0,dx=0,dw=0,ddx=0,dpw=0,dpb=0;\n"
-       "  a->mal(&ddy,(n+8)*2); a->mal(&dx,(n+8)*2); a->mal(&dw,(cols+8)*2); a->mal(&ddx,(n+8)*2);\n"
-       "  a->mal(&dpw,((size_t)sp*cols+4)*4); a->mal(&dpb,((size_t)sp*cols+4)*4);\n"
-       "  int masks[]={0,1,2,4,8,15}; double tdx=f16?5e-3:2.5e-2,tdw=f16?1e-2:4e-2;\n"
-       "  for(int mi=0;mi<6;++mi){\n"
-       "    int m=masks[mi], ody=(m&1)?1:0, ox=(m&2)?1:0, ow=(m&4)?1:0, odx=(m&8)?1:0;\n"
-       "    uint16_t *tdy=calloc(n+8,2),*tx=calloc(n+8,2),*tw=calloc(cols+8,2);\n"
-       "    memcpy(tdy+ody,hdy,n*2); memcpy(tx+ox,hx,n*2); memcpy(tw+ow,hw,cols*2);\n"
-       "    memset(hdx,0,(n+8)*2); if(odx){hdx[0]=0x5A5Au;} hdx[odx+n]=0xA5A5u;\n"
-       "    memset(hpw,0,((size_t)sp*cols+4)*4); memset(hpb,0,((size_t)sp*cols+4)*4);\n"
-       "    hpw[(size_t)sp*cols]=7.25f; hpb[(size_t)sp*cols]=7.25f;\n"
-       "    a->h2d(ddy,tdy,(n+8)*2); a->h2d(dx,tx,(n+8)*2); a->h2d(dw,tw,(cols+8)*2); a->h2d(ddx,hdx,(n+8)*2);\n"
-       "    a->h2d(dpw,hpw,((size_t)sp*cols+4)*4); a->h2d(dpb,hpb,((size_t)sp*cols+4)*4);\n"
-       "    uint64_t pdy=ddy+(uint64_t)ody*2,px=dx+(uint64_t)ox*2,pw=dw+(uint64_t)ow*2,pdx=ddx+(uint64_t)odx*2;\n"
-       "    int64_t nn=(int64_t)n,nc=(int64_t)cols,np=(int64_t)sp*cols;\n"
-       "    void* args[]={&pdy,&nn,&px,&nn,&pw,&nc,&pdx,&nn,&dpw,&np,&dpb,&np,&rows,&cols,&rps,&eps};\n"
-       "    int rc=a->lch(fn,sp,1,1,256,1,1,0,NULL,args,NULL); if(rc==0) rc=a->sy(NULL);\n"
-       "    free(tdy); free(tx); free(tw);\n"
-       "    if(rc!=0){fprintf(stderr,\"bwd %s m=%d rc=%d\\n\",kname,m,rc);return 1;}\n"
-       "    a->d2h(hdx,ddx,(n+8)*2); a->d2h(hpw,dpw,((size_t)sp*cols+4)*4); a->d2h(hpb,dpb,((size_t)sp*cols+4)*4);\n"
-       "    if((odx&&hdx[0]!=0x5A5Au)||hdx[odx+n]!=0xA5A5u||hpw[(size_t)sp*cols]!=7.25f||hpb[(size_t)sp*cols]!=7.25f){\n"
-       "      fprintf(stderr,\"bwd %s canary m=%d\\n\",kname,m);return 1;}\n"
-       "    double edx=0,edw=0,edb=0,adx_e=0,adw_e=0,adb_e=0;\n"
-       "    for(size_t i=0;i<n;++i){double v=dval(hdx[odx+i],f16); if(mi==0){adx[i]=v;}\n"
-       "      double e1=fabs(v-rdx[i]),e2=fabs(v-adx[i]); if(e1>edx){edx=e1;} if(e2>adx_e){adx_e=e2;}}\n"
-       "    for(uint32_t c=0;c<cols;++c){double wv=0,bv=0; for(uint32_t s=0;s<sp;++s){wv+=hpw[s*cols+c]; bv+=hpb[s*cols+c];}\n"
-       "      if(mi==0){adw[c]=wv; adb[c]=bv;}\n"
-       "      double ew1=fabs(wv-rdw[c]),eb1=fabs(bv-rdb[c]),ew2=fabs(wv-adw[c]),eb2=fabs(bv-adb[c]);\n"
-       "      if(ew1>edw){edw=ew1;} if(eb1>edb){edb=eb1;} if(ew2>adw_e){adw_e=ew2;} if(eb2>adb_e){adb_e=eb2;}}\n"
-       "    if(!(edx<tdx)||!(edw<tdw)||!(edb<tdw)||!(adx_e<tdx)||!(adw_e<tdw)||!(adb_e<tdw)){\n"
-       "      fprintf(stderr,\"bwd %s m=%d err=(%g,%g,%g) vs_alg=(%g,%g,%g)\\n\",kname,m,edx,edw,edb,adx_e,adw_e,adb_e);return 1;}\n"
-       "  }\n"
-       "  a->mfr(ddy); a->mfr(dx); a->mfr(dw); a->mfr(ddx); a->mfr(dpw); a->mfr(dpb); a->munload(mod);\n"
-       "  free(hdy); free(hx); free(hw); free(hdx); free(hpw); free(hpb);\n"
-       "  free(rdx); free(rdw); free(rdb); free(adx); free(adw); free(adb); free(ptx); return 0;\n}\n"))
-
-;; C11 CUDA driver probe: strict 719 trap verifier for all ln_bwd_w32 & swish_ln_fwd guard conditions.
-(def- cu-probe-trap () -> str
-  (cat "static int run_trap(CuApi* a,const char* ptxp,const char* kname,const char* tc){\n"
-       "  char* ptx=rdfile(ptxp); void *mod=NULL,*fn=NULL;\n"
-       "  if(!ptx||a->mload(&mod,ptx)!=0||a->mfn(&fn,mod,kname)!=0){fprintf(stderr,\"load %s\\n\",kname);return 1;}\n"
-       "  uint64_t b0=0,b1=0,b2=0,b3=0,b4=0,b5=0; int rc=0;\n"
-       "  a->mal(&b0,16*384*2+64); a->mal(&b1,16*384*2+64); a->mal(&b2,384*2+64);\n"
-       "  a->mal(&b3,16*384*2+64); a->mal(&b4,4*384*4+64); a->mal(&b5,4*384*4+64);\n"
-       "  if(strncmp(tc,\"fwd_\",4)==0){\n"
-       "    uint64_t px=b0,pw=b2,pb=b2,py=b3; int64_t nx=16*384,nw=384,nb=384,ny=16*384;\n"
-       "    uint32_t rows=16,cols=384,bd=256; float eps=1e-5f;\n"
-       "    if(strcmp(tc,\"fwd_odd_x\")==0) px+=1; else if(strcmp(tc,\"fwd_odd_w\")==0) pw+=1;\n"
-       "    else if(strcmp(tc,\"fwd_odd_b\")==0) pb+=1; else if(strcmp(tc,\"fwd_odd_y\")==0) py+=1;\n"
-       "    else if(strcmp(tc,\"fwd_bdim\")==0) bd=128; else if(strcmp(tc,\"fwd_cols\")==0) cols=256;\n"
-       "    else if(strcmp(tc,\"fwd_short_x\")==0) nx-=1; else if(strcmp(tc,\"fwd_short_y\")==0) ny-=1;\n"
-       "    void* args[]={&px,&nx,&pw,&nw,&pb,&nb,&py,&ny,&rows,&cols,&eps};\n"
-       "    rc=a->lch(fn,2,1,1,bd,1,1,0,NULL,args,NULL); if(rc==0) rc=a->sy(NULL);\n"
-       "  } else {\n"
-       "    uint64_t pdy=b0,px=b1,pw=b2,pdx=b3,ppw=b4,ppb=b5;\n"
-       "    int64_t ndy=16*384,nx=16*384,nw=384,ndx=16*384,npw=2*384,npb=2*384;\n"
-       "    uint32_t rows=16,cols=384,rps=8,gx=2,gy=1,gz=1,bd=256; float eps=1e-5f;\n"
-       "    if(strcmp(tc,\"odd_dy\")==0) pdy+=1; else if(strcmp(tc,\"odd_x\")==0) px+=1;\n"
-       "    else if(strcmp(tc,\"odd_w\")==0) pw+=1; else if(strcmp(tc,\"odd_dx\")==0) pdx+=1;\n"
-       "    else if(strcmp(tc,\"align_dw_1\")==0) ppw+=1; else if(strcmp(tc,\"align_dw_2\")==0) ppw+=2;\n"
-       "    else if(strcmp(tc,\"align_db_1\")==0) ppb+=1; else if(strcmp(tc,\"align_db_2\")==0) ppb+=2;\n"
-       "    else if(strcmp(tc,\"bad_bdim\")==0) bd=128; else if(strcmp(tc,\"grid_small\")==0) gx=1;\n"
-       "    else if(strcmp(tc,\"grid_large\")==0) gx=3; else if(strcmp(tc,\"grid_y\")==0) gy=2;\n"
-       "    else if(strcmp(tc,\"grid_z\")==0) gz=2; else if(strcmp(tc,\"bad_rps\")==0) rps=0;\n"
-       "    else if(strcmp(tc,\"bad_cols\")==0) cols=256;\n"
-       "    else if(strcmp(tc,\"short_dy\")==0) ndy-=1; else if(strcmp(tc,\"short_x\")==0) nx-=1;\n"
-       "    else if(strcmp(tc,\"short_w\")==0) nw-=1; else if(strcmp(tc,\"short_dx\")==0) ndx-=1;\n"
-       "    else if(strcmp(tc,\"short_dw\")==0) npw-=1; else if(strcmp(tc,\"short_db\")==0) npb-=1;\n"
-       "    void* args[]={&pdy,&ndy,&px,&nx,&pw,&nw,&pdx,&ndx,&ppw,&npw,&ppb,&npb,&rows,&cols,&rps,&eps};\n"
-       "    rc=a->lch(fn,gx,gy,gz,bd,1,1,0,NULL,args,NULL); if(rc==0) rc=a->sy(NULL);\n"
-       "  }\n"
-       "  if(rc!=719){fprintf(stderr,\"trap %s expected 719, got %d\\n\",tc,rc);return 1;}\n"
-       "  return 0;\n}\n"))
-
-;; C11 CUDA driver probe entrypoint.
-(def- cu-probe-main () -> str
-  (cat "int main(int argc,char** argv){\n"
-       "  if(argc<3){return 2;}\n"
-       "  void* cu=dlopen(\"libcuda.so.1\",RTLD_NOW|RTLD_LOCAL); if(!cu){return 3;}\n"
-       "  int dev=0; void* ctx=NULL;\n"
-       "  if(((F_init)dlsym(cu,\"cuInit\"))(0)!=0) return 4;\n"
-       "  if(((F_dev)dlsym(cu,\"cuDeviceGet\"))(&dev,0)!=0) return 5;\n"
-       "  if(((F_ctx)dlsym(cu,\"cuCtxCreate_v2\"))(&ctx,0,dev)!=0) return 6;\n"
-       "  CuApi a; load_api(cu,&a);\n"
-       "  uint32_t cs[]={128,256,384,512};\n"
-       "  if(strcmp(argv[1],\"parity\")==0){\n"
-       "    uint32_t rows=(uint32_t)atoi(argv[3]);\n"
-       "    for(int f16=0;f16<2;++f16) for(int ci=0;ci<4;++ci){\n"
-       "      if(check_fwd_one(&a,argv[2],f16,rows,cs[ci])!=0) return 1;\n"
-       "      if(check_bwd_one(&a,argv[2],f16,0,rows,cs[ci])!=0) return 1;\n"
-       "      if(check_bwd_one(&a,argv[2],f16,1,rows,cs[ci])!=0) return 1;\n"
-       "    }\n"
-       "    return 0;\n"
-       "  }\n"
-       "  if(strcmp(argv[1],\"sanitize\")==0){\n"
-       "    uint32_t rs[]={1,3,7,9,17};\n"
-       "    for(int ri=0;ri<5;++ri) for(int f16=0;f16<2;++f16){\n"
-       "      if(check_fwd_one(&a,argv[2],f16,rs[ri],384)!=0) return 1;\n"
-       "      if(check_bwd_one(&a,argv[2],f16,0,rs[ri],384)!=0) return 1;\n"
-       "      if(check_bwd_one(&a,argv[2],f16,1,rs[ri],384)!=0) return 1;\n"
-       "    }\n"
-       "    return 0;\n"
-       "  }\n"
-       "  if(strcmp(argv[1],\"trap\")==0 && argc>=5){return run_trap(&a,argv[2],argv[3],argv[4]);}\n"
-       "  return 7;\n}\n"))
-
 ;; Writes all 24 PTX files into dir for the standalone CUDA driver probe.
 (def- write-probe-ptx! ((dir str) (ks (list any))) -> bool (!fs !try)
   (if (null ks) t
@@ -690,18 +478,13 @@
       (check (cat "write " p) (sh/write-atomic p (cdr (car ks)) 384))
       (write-probe-ptx! dir (cdr ks)))))
 
-;; Builds the private C11 CUDA driver probe inside dir and returns its binary path (or "" if cc missing).
+;; Build once for both live execution and compute-sanitizer, even on CPU-only hosts.
 (def- build-cu-probe! ((dir str)) -> str (!io !fs !fs-ro !exec !try)
-  (let ((cc (sh/which "cc")))
-    (if (null cc) ""
-      (let* ((cpath (sh/path-join dir "cr17_cu_probe.c"))
-             (bpath (sh/path-join dir "cr17_cu_probe"))
-             (src (cat (cu-probe-head) (cu-probe-fwd) (cu-probe-bwd) (cu-probe-trap) (cu-probe-main)))
-             (_w1 (check "write cr17_cu_probe.c" (sh/write-atomic cpath src 384)))
-             (_w2 (write-probe-ptx! dir (cr17-ptx-entries (list 'bf16 'f16) (list 128 256 384 512) nil)))
-             (rc (sh/exec-cmd (list cc "-O2" "-Wall" "-Wextra" "-Werror" cpath "-o" bpath "-ldl" "-lm") "")))
-        (check (cat "compile cr17_cu_probe: " (at rc 2)) (fx= 0 (at rc 0)))
-        bpath))))
+  (let ((bin (pb/build! dir "seq_sweep_probe")))
+    (if (equal bin "") nil
+      (write-probe-ptx! dir (cr17-ptx-entries (list 'bf16 'f16) (list 128 256 384 512) nil)))
+    (pb/run-host-checks! dir bin)
+    bin))
 
 ;; Runs every trap case in cases against (ptxp, kname) via bpath and asserts exit 0 (strict CUDA 719).
 (def- run-probe-traps! ((bpath str) (ptxp str) (kname str) (cases (list str))) -> bool (!exec !try)
@@ -711,11 +494,10 @@
       (run-probe-traps! bpath ptxp kname (cdr cases)))))
 
 ;; Tests +2B misaligned scalar-fallback parity across all 3 families/widths/dtypes/pointers + all 719 traps.
-(def- test-cu-driver-probe! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let ((bpath (build-cu-probe! dir)))
-    (if (equal bpath "")
-      (progn (print "[SKIP] Gate 2c: cc not found (standalone +2B scalar-fallback & 719 trap probe)") t)
-      (let* ((r-p (sh/exec-cmd (list bpath "parity" dir "17") ""))
+(def- test-cu-driver-probe! ((dir str) (bpath str)) -> bool (!io !exec !try)
+  (if (equal bpath "")
+    (progn (print "[SKIP] Gate 2c: cc not found (standalone +2B scalar-fallback & 719 trap probe)") t)
+    (let* ((r-p (sh/exec-cmd (list bpath "parity" dir "17") ""))
              (p-lnb (sh/path-join dir "lnb_bf16_384.ptx"))
              (p-fwd (sh/path-join dir "slnf_bf16_384.ptx"))
              (k-lnb (lbw/ln-bwd-pk-s1-name 'bf16 384 nil))
@@ -728,17 +510,17 @@
         (run-probe-traps! bpath p-fwd k-fwd
           (list "fwd_odd_x" "fwd_odd_w" "fwd_odd_b" "fwd_odd_y" "fwd_bdim" "fwd_cols" "fwd_short_x" "fwd_short_y"))
         (print "[PASS] Gate 2c: +2B scalar-fallback parity (all 3 families x 4 widths x 2 dtypes x all ptrs) + 29 strict 719 traps verified")
-        t))))
+        t)))
 
 ;; Tests fail-closed 719 traps + OK control on ln_bwd_w32 (daemon + standalone CUDA driver probe).
-(def- test-traps! ((dir str) (bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+(def- test-traps! ((dir str) (bin str) (bpath str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (check "ln_bwd wrong-cols 719 trap" (run-lnb-trap! bin 2 1 1 256 256 8 t))
   (check "ln_bwd bad-bdim 719 trap"   (run-lnb-trap! bin 2 1 1 128 384 8 t))
   (check "ln_bwd grid.y>1 719 trap"   (run-lnb-trap! bin 2 2 1 256 384 8 t))
   (check "ln_bwd grid.z>1 719 trap"   (run-lnb-trap! bin 2 1 2 256 384 8 t))
   (check "ln_bwd rps=0 719 trap"      (run-lnb-trap! bin 2 1 1 256 384 0 t))
   (check "ln_bwd OK control"          (run-lnb-trap! bin 2 1 1 256 384 8 nil))
-  (test-cu-driver-probe! dir)
+  (test-cu-driver-probe! dir bpath)
   t)
 
 ;; Repeats (a, b) pair k times.
@@ -834,7 +616,7 @@
     path))
 
 ;; Runs live CUDA Gate 2 (or [SKIP] on CPU-only hosts unless ALIEN_ML_REQUIRE_CUDA=1).
-(def- gate2-cuda! ((dir str) (bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+(def- gate2-cuda! ((dir str) (bin str) (bpath str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((req (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "0") "1"))
          (launch (if (equal bin "") "" (cg-launcher! dir bin)))
          (rs (if (equal launch "") (cons 'err "no CUDA daemon") (rt/rt-start launch "cuda"))))
@@ -876,7 +658,7 @@
                         t))))
            (rt/rt-stop sess)
            (if (not (eq (at res 0) 'ok)) (error (str (at res 1))) nil))
-         (test-traps! dir bin)
+         (test-traps! dir bin bpath)
          (print "[PASS] Gate 2: CR17-W8 parity (D=128..512, odd, zero-var, NaN, +2B), A/B/A, 719 traps, timings & 0 leaks")
          t)))))
 
@@ -913,7 +695,7 @@
     t))
 
 ;; Gate 3: compute-sanitizer memcheck + racecheck + initcheck when ALIEN_CR17_SANITIZE=1.
-(def- gate3-sanitize! ((dir str) (bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+(def- gate3-sanitize! ((dir str) (bin str) (bpath str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (if (not (equal (sh/getenv-or "ALIEN_CR17_SANITIZE" "0") "1"))
     (progn (print "[SKIP] Gate 3: compute-sanitizer (set ALIEN_CR17_SANITIZE=1)") t)
     (let ((cs (cond ((sh/exec-p "/usr/local/cuda-12.8/bin/compute-sanitizer") "/usr/local/cuda-12.8/bin/compute-sanitizer")
@@ -923,11 +705,9 @@
         ((or (null cs) (equal bin ""))
          (print "[SKIP] Gate 3: compute-sanitizer or CUDA daemon not found") t)
         (t
-         (let ((bpath (let ((p (sh/path-join dir "cr17_cu_probe")))
-                        (if (sh/exec-p p) p (build-cu-probe! dir)))))
-           (sanitize-tool! dir bin cs "memcheck" bpath)
-           (sanitize-tool! dir bin cs "racecheck" bpath)
-           (sanitize-tool! dir bin cs "initcheck" bpath))
+         (sanitize-tool! dir bin cs "memcheck" bpath)
+         (sanitize-tool! dir bin cs "racecheck" bpath)
+         (sanitize-tool! dir bin cs "initcheck" bpath)
          (print "[PASS] Gate 3: compute-sanitizer memcheck (0 errors) + racecheck (0 hazards) + initcheck (0 errors) over aligned, +2B & partial-CTA rows")
          t)))))
 
@@ -940,8 +720,9 @@
                   (gate1-caps! dir)
                   (gate1-routing-and-guards!)
                   (gate1-ptxas! dir)
-                  (gate2-cuda! dir bin)
-                  (gate3-sanitize! dir bin)
+                  (let ((bpath (build-cu-probe! dir)))
+                    (gate2-cuda! dir bin bpath)
+                    (gate3-sanitize! dir bin bpath))
                   t))))
     (sh/rm-rf dir)
     (if (not (eq (at res 0) 'ok))

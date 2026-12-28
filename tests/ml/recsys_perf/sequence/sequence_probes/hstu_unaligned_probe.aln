@@ -1,0 +1,99 @@
+;; Isolated raw CUDA launch: compare base, +16B control and +2B fallback.
+(import cuda_probe :as cu)
+
+;; Write the same 4096 BF16 bit patterns for Q, K and V.
+(def- qkv! ((p i64) (i i64)) -> i64 !ffi
+  (if (fx= i 4096) p
+    (let* ((v (fx+ 16000 (fxand (fx* i 7) 31))) (off (fx* i 2)))
+      (ffi-write-u8 p off (fxand v 255))
+      (ffi-write-u8 p (fx+ off 1) (fxshr v 8))
+      (qkv! p (fx+ i 1)))))
+
+;; Only Q/K/V are offset. CSR and f32 output each get their own device allocation.
+(def- run-one! ((lib i64) (ptx str) (name str) (blk i64) (off i64) (out i64)) -> i64 (!ffi !fs-ro)
+  (let* ((mf (cu/load! lib (read-file ptx) name))
+         (qkv (qkv! (cu/host! 8192 t) 0)) (offs (cu/host! 8 nil))
+         (qb (cu/device! lib (fx+ 8192 off)))
+         (kb (cu/device! lib (fx+ 8192 off)))
+         (vb (cu/device! lib (fx+ 8192 off)))
+         (doff (cu/device! lib 8)) (dout (cu/device! lib 16384))
+         (q (fx+ qb off)) (k (fx+ kb off)) (v (fx+ vb off))
+         (n (cons 8 4096)) (one (cons 4 1)) (d (cons 4 64)))
+    (ffi-write-i32 offs 0 0)
+    (ffi-write-i32 offs 4 64)
+    (cu/upload! lib q qkv 8192)
+    (cu/upload! lib k qkv 8192)
+    (cu/upload! lib v qkv 8192)
+    (cu/upload! lib doff offs 8)
+    (cu/need! (cat name " launch offset=" (str off))
+      (cu/launch! lib (cdr mf) 1 1 1 blk
+        (list (cons 8 q) n (cons 8 k) n (cons 8 v) n (cons 8 doff) (cons 8 2) (cons 8 dout) n
+              one one d d d one (cons 4 1040187392) (cons 4 1015021568))))
+    (cu/need! (cat name " context synchronize") (cu/context-sync lib))
+    (cu/download! lib out dout 16384)
+    (cu/device-free! lib qb)
+    (cu/device-free! lib kb)
+    (cu/device-free! lib vb)
+    (cu/device-free! lib doff)
+    (cu/device-free! lib dout)
+    (cu/unload! lib (car mf))
+    (cu/release qkv)
+    (cu/release offs)
+    0))
+
+;; Preserve the C float subtraction and strict greater-than threshold.
+(def- outside-tolerance? ((a f64) (b f64)) -> bool
+  (let ((d (f32-round (f64- a b))))
+    (f64> (if (f64< d 0.0) (f64- 0.0 d) d) (f32-round 1e-5))))
+
+;; Check every output element against both offsets, including the final element.
+(def- mismatch ((a i64) (b i64) (c i64) (i i64)) -> i64 !ffi
+  (if (fx= i 4096) -1
+    (let* ((p (fx* i 4)) (v (ffi-read-f32 a p)))
+      (if (or (outside-tolerance? v (ffi-read-f32 b p)) (outside-tolerance? v (ffi-read-f32 c p))) i
+        (mismatch a b c (fx+ i 1))))))
+
+;; Run all three alignments before comparing either output.
+(def- check-kernel! ((lib i64) (ptx str) (name str) (blk i64) (a i64) (b i64) (c i64)) -> i64 (!ffi !fs-ro)
+  (run-one! lib ptx name blk 0 a)
+  (run-one! lib ptx name blk 16 b)
+  (run-one! lib ptx name blk 2 c)
+  (let ((i (mismatch a b c 0)))
+    (if (fx= i -1) 0 (error (cat name " +16B/+2B parity at i=" (str i))))))
+
+;; Exercise both comparisons on the same full-size independent host spans.
+(def- selftest! () -> i64 (!ffi !io)
+  (let ((a (cu/host! 16384 t)) (b (cu/host! 16384 t)) (c (cu/host! 16384 t))
+        (qkv (qkv! (cu/host! 8192 t) 0)))
+    (if (not (and (fx= (ffi-read-u16 qkv 0) 16000) (fx= (ffi-read-u16 qkv 8190) 16025)))
+      (error "HSTU QKV fixture bits") nil)
+    (if (not (fx= -1 (mismatch a b c 0))) (error "HSTU equal output spans") nil)
+    (ffi-write-f32 b 16380 0.000009)
+    (if (not (fx= -1 (mismatch a b c 0))) (error "HSTU tolerance control") nil)
+    (ffi-write-f32 b 16380 0.000011)
+    (if (not (fx= 4095 (mismatch a b c 0))) (error "HSTU +16B mismatch at last element") nil)
+    (ffi-write-f32 b 16380 0.0)
+    (ffi-write-f32 c 0 -0.000011)
+    (if (not (fx= 0 (mismatch a b c 0))) (error "HSTU +2B mismatch at first element") nil)
+    (cu/release a)
+    (cu/release b)
+    (cu/release c)
+    (cu/release qkv)
+    (print "[PASS] HSTU unaligned probe host checks")
+    0))
+
+;; Live execution requires both PTX paths and their two entrypoint names.
+(def xa-cli-main () -> i64 (!ffi !fs-ro !io)
+  (let ((av (sys-argv)))
+    (cond
+      ((and (fx= (len av) 2) (equal (at av 1) "selftest")) (selftest!))
+      ((fx< (len av) 5) 99)
+      (t (let* ((api (cu/open! 1)) (lib (car api))
+                (a (cu/host! 16384 t)) (b (cu/host! 16384 t)) (c (cu/host! 16384 t)))
+           (check-kernel! lib (at av 1) (at av 2) 128 a b c)
+           (check-kernel! lib (at av 3) (at av 4) 256 a b c)
+           (cu/release a)
+           (cu/release b)
+           (cu/release c)
+           (cu/close! api)
+           0)))))

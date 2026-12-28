@@ -1,0 +1,116 @@
+;; Native host and CUDA storage for standalone tests that pass raw pointer offsets.
+(module cuda_probe
+  (export open! close! load! unload! device! device-free! upload! download!
+          launch! stream-sync context-sync host! release copy! zero! need!)
+
+  (extern-c malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c memcpy "memcpy" ((d c-ptr) (s c-ptr) (n u64)) -> c-ptr)
+  (extern-c memset "memset" ((d c-ptr) (b i32) (n u64)) -> c-ptr)
+  (extern-c dlopen "dlopen" ((name c-str) (mode i32)) -> c-ptr)
+  (extern-c dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+  (extern-c dlclose "dlclose" ((lib c-ptr)) -> i32)
+
+  ;; Check each ABI status before consuming the corresponding result.
+  (def need! ((op str) (rc i64)) -> i64
+    (if (fx= rc 0) 0 (error (cat op " failed: " (str rc)))))
+
+  ;; Byte counts are exact; the caller opts in to zeroing only where needed.
+  (def host! ((bytes i64) (zero bool)) -> i64 !ffi
+    (let ((p (if zero (calloc bytes 1) (malloc bytes))))
+      (if (fx= p 0) (error (cat "host allocation failed: " (str bytes))) p)))
+
+  ;; Release a host allocation with its original base pointer.
+  (def release ((p i64)) -> i64 !ffi (c-free p) 0)
+
+  ;; Copy one supplied span and check libc's destination return value.
+  (def copy! ((dst i64) (src i64) (bytes i64)) -> i64 !ffi
+    (if (fx= (memcpy dst src bytes) dst) dst (error "memcpy destination")))
+
+  ;; Clear one supplied span without affecting adjacent allocations.
+  (def zero! ((dst i64) (bytes i64)) -> i64 !ffi
+    (if (fx= (memset dst 0 bytes) dst) dst (error "memset destination")))
+
+  ;; Fail at the missing symbol rather than making an indirect call through null.
+  (def- symbol! ((lib i64) (name str)) -> i64 !ffi
+    (let ((p (dlsym lib name)))
+      (if (fx= p 0) (error (cat "CUDA symbol missing: " name)) p)))
+
+  ;; Use a private context on ordinal zero, as in the original probes.
+  (def open! ((mode i64)) -> (pair i64 i64) !ffi
+    (let ((lib (dlopen "libcuda.so.1" mode)))
+      (if (fx= lib 0) (error "cannot load libcuda.so.1") nil)
+      (need! "cuInit" (call-c-fn (c-fn (u32) -> i32) (symbol! lib "cuInit") 0))
+      (let ((dev (host! 4 nil)) (ctx (host! 8 nil)))
+        (need! "cuDeviceGet" (call-c-fn (c-fn (c-ptr i32) -> i32) (symbol! lib "cuDeviceGet") dev 0))
+        (need! "cuCtxCreate_v2" (call-c-fn (c-fn (c-ptr u32 i32) -> i32) (symbol! lib "cuCtxCreate_v2") ctx 0 (ffi-read-i32 dev 0)))
+        (let ((p (ffi-read-i64-fx ctx 0)))
+          (release dev)
+          (release ctx)
+          (cons lib p)))))
+
+  ;; Destroy a healthy context; deliberate 719 cases instead exit the child.
+  (def close! ((api (pair i64 i64))) -> i64 !ffi
+    (need! "cuCtxDestroy_v2" (call-c-fn (c-fn (u64) -> i32) (symbol! (car api) "cuCtxDestroy_v2") (cdr api)))
+    (need! "dlclose" (dlclose (car api))))
+
+  ;; Return the loaded module and the named kernel, with separate ABI output cells.
+  (def load! ((lib i64) (ptx str) (name str)) -> (pair i64 i64) !ffi
+    (let ((m (host! 8 nil)) (f (host! 8 nil)))
+      (need! "cuModuleLoadData" (call-c-fn (c-fn (c-ptr c-str) -> i32) (symbol! lib "cuModuleLoadData") m ptx))
+      (let ((mod (ffi-read-i64-fx m 0)))
+        (need! (cat "cuModuleGetFunction " name)
+               (call-c-fn (c-fn (c-ptr u64 c-str) -> i32) (symbol! lib "cuModuleGetFunction") f mod name))
+        (let ((fn (ffi-read-i64-fx f 0)))
+          (release m)
+          (release f)
+          (cons mod fn)))))
+
+  ;; Unload the module after synchronizing and downloading its results.
+  (def unload! ((lib i64) (mod i64)) -> i64 !ffi
+    (need! "cuModuleUnload" (call-c-fn (c-fn (u64) -> i32) (symbol! lib "cuModuleUnload") mod)))
+
+  ;; Allocate an independent, uninitialized CUDA buffer with the requested span.
+  (def device! ((lib i64) (bytes i64)) -> i64 !ffi
+    (let ((p (host! 8 nil)))
+      (need! "cuMemAlloc_v2" (call-c-fn (c-fn (c-ptr u64) -> i32) (symbol! lib "cuMemAlloc_v2") p bytes))
+      (let ((d (ffi-read-i64-fx p 0))) (release p) d)))
+
+  ;; Release an allocation by base address, not by an offset view.
+  (def device-free! ((lib i64) (d i64)) -> i64 !ffi
+    (need! "cuMemFree_v2" (call-c-fn (c-fn (u64) -> i32) (symbol! lib "cuMemFree_v2") d)))
+
+  ;; Upload the supplied span, including guard regions when present.
+  (def upload! ((lib i64) (d i64) (p i64) (bytes i64)) -> i64 !ffi
+    (need! "cuMemcpyHtoD_v2" (call-c-fn (c-fn (u64 c-ptr u64) -> i32) (symbol! lib "cuMemcpyHtoD_v2") d p bytes)))
+
+  ;; Download the supplied span, including guard regions when present.
+  (def download! ((lib i64) (p i64) (d i64) (bytes i64)) -> i64 !ffi
+    (need! "cuMemcpyDtoH_v2" (call-c-fn (c-fn (c-ptr u64 u64) -> i32) (symbol! lib "cuMemcpyDtoH_v2") p d bytes)))
+
+  ;; Marshal (width . bits) slots: the CUDA driver reads 4 or 8 native bytes.
+  (def- pack! ((tab i64) (slots i64) (args (list (pair i64 i64))) (i i64)) -> i64 !ffi
+    (if (null args) tab
+      (let* ((off (fx* 8 i)) (slot (fx+ slots off)) (arg (car args)))
+        (if (fx= 4 (car arg)) (ffi-write-i32 slot 0 (cdr arg)) (ffi-write-i64 slot 0 (cdr arg)))
+        (ffi-write-i64 tab off slot)
+        (pack! tab slots (cdr args) (fx+ i 1)))))
+
+  ;; CUDA consumes the argument storage during the call, before the host frees it.
+  (def launch! ((lib i64) (fn i64) (gx i64) (gy i64) (gz i64) (bx i64) (args (list (pair i64 i64)))) -> i64 !ffi
+    (let* ((bytes (fx* 8 (len args))) (tab (host! bytes nil)) (slots (host! bytes nil))
+           (p (pack! tab slots args 0))
+           (rc (call-c-fn (c-fn (u64 u32 u32 u32 u32 u32 u32 u32 u64 c-ptr c-ptr) -> i32)
+                 (symbol! lib "cuLaunchKernel") fn gx gy gz bx 1 1 0 0 p 0)))
+      (release tab)
+      (release slots)
+      rc))
+
+  ;; Preserve the two original synchronization APIs (stream vs context).
+  (def stream-sync ((lib i64)) -> i64 !ffi
+    (call-c-fn (c-fn (u64) -> i32) (symbol! lib "cuStreamSynchronize") 0))
+
+  ;; Hopper uses a whole-context fence before the download.
+  (def context-sync ((lib i64)) -> i64 !ffi
+    (call-c-fn (c-fn () -> i32) (symbol! lib "cuCtxSynchronize"))))

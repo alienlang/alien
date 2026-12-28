@@ -1,0 +1,63 @@
+;; Negative raw launches. The caller starts a fresh process for every trap.
+(module seq_sweep_traps
+  (export run! fwd-args bwd-args expect-719!)
+  (import str :as s)
+  (import cuda_probe :as cu)
+
+  ;; Original launch layout: each packed buffer precedes its signed numel.
+  (def fwd-args ((p (vec i64)) (n (vec i64)) (rows i64) (cols i64)) -> (list (pair i64 i64))
+    (list (cons 8 (at p 0)) (cons 8 (at n 0)) (cons 8 (at p 1)) (cons 8 (at n 1))
+          (cons 8 (at p 2)) (cons 8 (at n 2)) (cons 8 (at p 3)) (cons 8 (at n 3))
+          (cons 4 rows) (cons 4 cols) (cons 4 925353388)))
+
+  ;; Same schema, with independent f32 partial dw and db spans and rows/split.
+  (def bwd-args ((p (vec i64)) (n (vec i64)) (rows i64) (cols i64) (rps i64)) -> (list (pair i64 i64))
+    (list (cons 8 (at p 0)) (cons 8 (at n 0)) (cons 8 (at p 1)) (cons 8 (at n 1))
+          (cons 8 (at p 2)) (cons 8 (at n 2)) (cons 8 (at p 3)) (cons 8 (at n 3))
+          (cons 8 (at p 4)) (cons 8 (at n 4)) (cons 8 (at p 5)) (cons 8 (at n 5))
+          (cons 4 rows) (cons 4 cols) (cons 4 rps) (cons 4 925353388)))
+
+  ;; Deliberately shorten the named span by exactly one element.
+  (def- short ((tc str) (tag str) (v i64)) -> i64
+    (if (equal tc tag) (fx- v 1) v))
+
+  ;; Deliberately offset a named pointer by exactly one or two bytes.
+  (def- odd ((tc str) (tag str) (v i64)) -> i64
+    (if (equal tc tag) (fx+ v 1) v))
+
+  ;; Forward guards use the same device allocation for w and b, as before.
+  (def- fwd-trap ((lib i64) (fn i64) (tc str) (p (vec i64))) -> i64 !ffi
+    (cu/launch! lib fn 2 1 1 (if (equal tc "fwd_bdim") 128 256)
+      (fwd-args (vec (odd tc "fwd_odd_x" (at p 0)) (odd tc "fwd_odd_w" (at p 2))
+                     (odd tc "fwd_odd_b" (at p 2)) (odd tc "fwd_odd_y" (at p 3)))
+                (vec (short tc "fwd_short_x" 6144) 384 384 (short tc "fwd_short_y" 6144))
+                16 (if (equal tc "fwd_cols") 256 384))))
+
+  ;; Independently perturb every backward pointer, span and grid dimension.
+  (def- bwd-trap ((lib i64) (fn i64) (tc str) (p (vec i64))) -> i64 !ffi
+    (let ((gx (cond ((equal tc "grid_small") 1) ((equal tc "grid_large") 3) (t 2)))
+          (gy (if (equal tc "grid_y") 2 1)) (gz (if (equal tc "grid_z") 2 1))
+          (bd (if (equal tc "bad_bdim") 128 256))
+          (cols (if (equal tc "bad_cols") 256 384)) (rps (if (equal tc "bad_rps") 0 8)))
+      (cu/launch! lib fn gx gy gz bd
+        (bwd-args
+          (vec (odd tc "odd_dy" (at p 0)) (odd tc "odd_x" (at p 1))
+               (odd tc "odd_w" (at p 2)) (odd tc "odd_dx" (at p 3))
+               (if (equal tc "align_dw_2") (fx+ (at p 4) 2) (odd tc "align_dw_1" (at p 4)))
+               (if (equal tc "align_db_2") (fx+ (at p 5) 2) (odd tc "align_db_1" (at p 5))))
+          (vec (short tc "short_dy" 6144) (short tc "short_x" 6144) (short tc "short_w" 384)
+               (short tc "short_dx" 6144) (short tc "short_dw" 768) (short tc "short_db" 768))
+          16 cols rps))))
+
+  ;; A launch-time or deferred 719 passes. No other error is accepted.
+  (def expect-719! ((tc str) (rc i64)) -> i64
+    (if (fx= rc 719) 0 (error (cat "trap " tc " expected 719, got " (str rc)))))
+
+  ;; Device buffers are deliberately uninitialized. The process exits with the
+  ;; poisoned context, as in the C probe; no subsequent case can use that state.
+  (def run! ((ptx str) (name str) (tc str)) -> i64 (!ffi !fs-ro)
+    (let* ((lib (car (cu/open! 2))) (mf (cu/load! lib (read-file ptx) name)) (fn (cdr mf))
+           (p (vec (cu/device! lib 12352) (cu/device! lib 12352) (cu/device! lib 832)
+                   (cu/device! lib 12352) (cu/device! lib 6208) (cu/device! lib 6208)))
+           (rc (if (s/starts-with tc "fwd_") (fwd-trap lib fn tc p) (bwd-trap lib fn tc p))))
+      (expect-719! tc (if (fx= rc 0) (cu/stream-sync lib) rc)))))
