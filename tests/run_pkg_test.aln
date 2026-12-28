@@ -427,7 +427,14 @@
 ;;; The *_mem_test.aln bounds run each case in its own process under --gc-stats and a 120 s timeout, bounding
 ;;; PEAK_LIVE, ALLOC_BYTES and (for files that print VMHWM_KB= from /proc/self/status) the peak RSS, -O1/-O2.
 ;;; Every suite runs at -O1, -O2 and GC64K (-O1/-O2; os: the -O1 binary). [SKIP] lines printed by a suite
-;;; (missing optional tools) are passed through and never counted as passes.
+;;; (missing optional tools) are passed through and never counted as passes. A row that runs one optimization
+;;; level both plain and under GC64K builds that level once and passes --gc-size 65536 to the program itself,
+;;; which is what the direct --run form forwarded to its child anyway, so the GC collects exactly as often and
+;;; every label, count and exit code stays put. A child that re-execs itself without --gc-size is the one
+;;; coverage change, because it now starts from the binary's plain embedded nursery rather than the parent
+;;; mode's; compile-step --gc-size itself stays covered by tests/compiler/binary_size/p2_rt_shake_test.aln.
+;;; Runners that count each per-mode build as a check of its own
+;;; still build per mode, because sharing there would make a counted check disappear.
 
 (import devtools.mod_path :as mp)
 (import elf :as elf)
@@ -508,14 +515,14 @@
       (print (cat "  " (car lines)))
       (print-skips (cdr lines)))))
 
-;; Run one test command in repo-dir with env-pairs, requiring exit code 0 and (when marker is a string) that marker: a
+;; Judge one finished test execution res, requiring exit code 0 and (when marker is a string) that marker: a
 ;; substring of the combined output, or with exact-p a whole trimmed line of stdout (tk/has-output-line), which a short
 ;; return value such as t or 42 needs. A run without its marker that declared a whole-suite skip (tk/skip-suite!) and
 ;; printed no failure line counts as neither pass nor fail. Echoes the command's [SKIP] lines and updates the
-;; (pass . fail) tally.
-(def run-check-with (repo-dir desc argv env-pairs marker exact-p tally) (!io !exec)
-  (let* ((res (sh/exec-in-dir repo-dir env-pairs argv ""))
-         (rc (at res 0))
+;; (pass . fail) tally. Splitting the judgement from the execution lets the mode runners below build a binary once,
+;; run it per mode, and still count exactly the checks the direct --run form counted.
+(def- check-exec-result (desc res marker exact-p tally) !io
+  (let* ((rc (at res 0))
          (out (cat (at res 1) (at res 2)))
          (p-cnt (car tally))
          (f-cnt (cdr tally))
@@ -536,6 +543,10 @@
       (t
        (print (cat "[PASS] " desc))
        (cons (fx+ p-cnt 1) f-cnt)))))
+
+;; Run one test command in repo-dir with env-pairs and judge it with check-exec-result.
+(def run-check-with (repo-dir desc argv env-pairs marker exact-p tally) (!io !exec)
+  (check-exec-result desc (sh/exec-in-dir repo-dir env-pairs argv "") marker exact-p tally))
 
 ;; Scans from pos to the next ASCII space/tab or end of line ln.
 (def- line-token-end ((ln str) (pos i64) (n i64)) -> i64
@@ -712,24 +723,221 @@
     ((eq mode 'o1gc) "-O1 GC64K")
     (t "-O2 GC64K")))
 
-;; Compiles and runs file's main in every mode of modes (extra CLI flags such as --caps none), requiring marker.
-(def run-modes (repo-dir alien label file extra marker modes tally) (!io !exec)
-  (if (null modes)
-    tally
-    (let* ((m (car modes))
-           (argv (append (cons alien (mode-flags m)) (append extra (list "--lib-dir" "lib" "--file" file "--run" "main")))))
-      (run-modes repo-dir alien label file extra marker (cdr modes)
-                 (run-marker-check repo-dir (cat label " " (mode-label m)) argv nil marker tally)))))
+;; True when flag is a compiler switch the shared-binary form is known to handle exactly as the direct
+;; --run form did, because the first run of a level still goes through the alien CLI with every flag in place.
+(def- mode-safe-switch-p (flag)
+  (member flag (list "--strict-types" "--check-contracts" "--verify-ir" "--no-typecheck" "--gc-stats")))
 
-;; Like run-modes, but calls fn with trailing CLI arguments (such as --file-arg <path>) after --run fn.
-(def run-modes-call (repo-dir alien label file extra fn tail marker modes tally) (!io !exec)
+;; True when flag takes a following value in that same known set. The list is deliberately short, since it
+;; only has to cover this table: --acr and --acr-workers change how the CLI launches the program, profiling
+;; and cache flags change what a build writes, and anything unrecognized keeps the direct form rather than
+;; asking a reader to guess whether sharing it would still mean the same thing.
+(def- mode-safe-pair-p (flag)
+  (member flag (list "--caps" "--lib-dir" "--args" "--file-arg")))
+
+;; True when xs is a well-formed flag list from the known set, with a plain value after every pair flag.
+;; Runtime-only lists pass compile-p nil, which rejects compiler switches in a tail that the direct form
+;; would have handed to the compiler instead of the program.
+(def- mode-safe-flags-p (xs compile-p)
+  (cond
+    ((null xs) t)
+    ((not (stringp (car xs))) nil)
+    ((mode-safe-pair-p (car xs))
+     (and (or compile-p (member (car xs) (list "--args" "--file-arg")))
+          (pairp (cdr xs)) (stringp (cadr xs)) (not (s/starts-with (cadr xs) "--"))
+          (mode-safe-flags-p (cddr xs) compile-p)))
+    ((mode-safe-switch-p (car xs))
+     (and (or compile-p (equal (car xs) "--gc-stats")) (mode-safe-flags-p (cdr xs) compile-p)))
+    (t nil)))
+
+;; How many times flag appears in xs, which counts flags rather than values because a safe value never
+;; starts with two dashes.
+(def- mode-flag-count (xs flag)
+  (if (null xs) 0 (fx+ (if (equal (car xs) flag) 1 0) (mode-flag-count (cdr xs) flag))))
+
+;; The value after flag in xs, or nil.
+(def- mode-flag-value (xs flag)
+  (cond
+    ((or (null xs) (null (cdr xs))) nil)
+    ((equal (car xs) flag) (cadr xs))
+    (t (mode-flag-value (cdr xs) flag))))
+
+;; The runtime flags of extra and tail in the order the alien CLI forwards them to a program, which puts
+;; --args before --file-arg wherever the row happened to spell them, then --gc-stats. The CLI keeps only
+;; the last --args or --file-arg it saw, so a row repeating either one doesn't share a binary at all.
+(def- mode-runtime-flags (extra tail)
+  (let* ((xs (append extra tail))
+         (args (mode-flag-value xs "--args"))
+         (farg (mode-flag-value xs "--file-arg")))
+    (append (if (null args) nil (list "--args" args))
+            (append (if (null farg) nil (list "--file-arg" farg))
+                    (if (fx> (mode-flag-count xs "--gc-stats") 0) (list "--gc-stats") nil)))))
+
+;; True when some mode of modes uses optimization flag opt.
+(def- mode-opt-seen-p (opt modes)
+  (and (pairp modes) (or (equal (car (mode-flags (car modes))) opt) (mode-opt-seen-p opt (cdr modes)))))
+
+;; True when modes asks for one optimization level twice, which in this table always means its plain run plus
+;; its GC64K run. Only those rows pay for a shared binary; a row with no repeated level (a lone -O2, -O1/-O2,
+;; or -O2 with -O1 GC64K) keeps the direct --run form byte for byte, because there is no build to save.
+(def- mode-reuse-p (modes)
+  (and (pairp modes)
+       (or (mode-opt-seen-p (car (mode-flags (car modes))) (cdr modes)) (mode-reuse-p (cdr modes)))))
+
+;; True when no plain mode follows a GC64K mode of the same level, given the levels whose GC64K mode has
+;; already gone by. The first run of a level builds through the CLI, so a GC64K run going first would leave
+;; a 64 KiB nursery embedded in the binary a later plain run reuses.
+(def- mode-order-safe-in (modes gc-opts)
+  (if (null modes)
+    t
+    (let ((flags (mode-flags (car modes))))
+      (and (or (pairp (cdr flags)) (not (member (car flags) gc-opts)))
+           (mode-order-safe-in (cdr modes) (if (pairp (cdr flags)) (cons (car flags) gc-opts) gc-opts))))))
+
+;; True when a row can share a binary without changing what any mode means: a level repeats, plain modes
+;; don't trail their GC64K twin, every extra and tail flag is in the known set, and neither --args nor
+;; --file-arg repeats across the two lists.
+(def- mode-share-p (modes extra tail)
+  (let ((xs (append extra tail)))
+    (and (mode-reuse-p modes) (mode-order-safe-in modes nil)
+         (mode-safe-flags-p extra t) (mode-safe-flags-p tail nil)
+         (fx<= (mode-flag-count xs "--args") 1) (fx<= (mode-flag-count xs "--file-arg") 1))))
+
+;; The canonical path of directory dir, or nil. A private temp directory often arrives through a symlink,
+;; whether that's a symlinked TMPDIR here or /var pointing at /private/var on macOS, and the CLI rightly
+;; refuses a symlinked --out-elf path. Asking a shell where it physically landed works on both systems,
+;; where readlink -f is a GNU spelling.
+(def- mode-canonical-dir (dir) !exec
+  (let* ((res (sh/exec-cmd (list "/bin/sh" "-c" "CDPATH= cd -P -- \"$1\" && pwd -P" "_" dir) ""))
+         (out (at res 1))
+         (n (len out))
+         (path (if (and (fx> n 0) (fx= (byte out (fx- n 1)) 10)) (sub out 0 (fx- n 1)) out)))
+    (if (and (fx= (at res 0) 0) (fx> (len path) 0) (fx= (byte path 0) 47)) path nil)))
+
+;; Run thunk with a private canonical temp directory when the row can share a binary, and with nil when it
+;; can't or the directory won't come into being. Falling back to the direct form keeps a TMPDIR that breaks
+;; partway through a section from taking the rest of it down, because each mode then fails as its own
+;; counted check and the run still prints its summary. The catch guards creation alone, not a TMPDIR that
+;; stops being writable partway through a row; mode-exec sends a run it can't stage back to the direct form,
+;; while any other raise, cleanup included, still travels.
+(def- (with-mode-dir a !e) (modes extra tail (thunk (fn ((? str)) a !e))) -> a (!io !fs-ro !exec !try !e)
+  (if (not (mode-share-p modes extra tail))
+    (funcall thunk nil)
+    (let ((r (xa-try (lambda () (sh/with-temp-dir "pkg_modes"
+                                  (lambda (d) (funcall thunk (mode-canonical-dir d))))))))
+      (cond
+        ((eq (at r 0) 'ok) (at r 1))
+        ((equal (at r 1) "with-temp-dir: failed to create temporary directory\n") (funcall thunk nil))
+        ((equal (at r 1) "with-temp-dir: failed to create temporary directory") (funcall thunk nil))
+        (t (error (at r 1)))))))
+
+;; The cached entry for optimization flag opt and entry fn, or nil. The function belongs in the key because
+;; the CLI refuses a --run that an exported xa-cli-main would shadow, and that answer depends on the name.
+(def- mode-cache-find (entries opt fn)
+  (cond
+    ((null entries) nil)
+    ((and (equal (nth 0 (car entries)) opt) (equal (nth 1 (car entries)) fn)) (car entries))
+    (t (mode-cache-find (cdr entries) opt fn))))
+
+;; The compiler's Built line for bin at the front of a shared run, or nil when the build never got there.
+;; A later mode carries that line so its failure report still names the binary and its size, while any build
+;; diagnostic stays with the first run, which is the one that actually compiled.
+(def- mode-built-line (stdout bin)
+  (let ((at-i (string-find stdout (cat "Built " bin " (") 0)))
+    (if (fx< at-i 0)
+      nil
+      (let ((end (string-find stdout "\n" at-i)))
+        (if (fx< end 0) (sub stdout at-i (len stdout)) (sub stdout at-i (fx+ end 1)))))))
+
+;; Execute fn of file in one mode through the alien CLI exactly as the direct form does, adding --bin bin
+;; when bin is a path. That first run of a level is a counted execution rather than an extra one, and it
+;; keeps every CLI guard in place, including the refusal to --run a function that an exported xa-cli-main
+;; would shadow.
+(def- mode-exec-cli (repo-dir alien file extra mode fn tail env-pairs bin) !exec
+  (sh/exec-in-dir repo-dir env-pairs
+    (append (cons alien (mode-flags mode))
+            (append extra (append (list "--lib-dir" "lib" "--file" file)
+                                  (append (if (null bin) nil (list "--bin" bin))
+                                          (cons "--run" (cons fn tail))))))
+    ""))
+
+;; Copy a cached binary into its own fresh subdirectory for run n and return its path, or nil. Every
+;; execution gets a directory of its own, probe and counted runs included, so a file one mode leaves beside
+;; argv[0] can't be the file the next mode finds there.
+(def- mode-stage-copy (tmp n opt src) !exec
+  (let* ((dir (sh/path-join tmp (cat "run_" (str n))))
+         (bin (sh/path-join dir (if (equal opt "-O1") "suite_o1" "suite_o2"))))
+    (if (and (fx= (at (sh/exec-cmd (list "/bin/mkdir" "-m" "700" dir) "") 0) 0) (sh/cp-file src bin)) bin nil)))
+
+;; Execute fn of file in one mode and return (result . cache), where the cache counts executions alongside
+;; one entry per level and function. With no temp directory this is the direct --run form. With one, the
+;; first run of a level builds through the CLI into its own subdirectory and counts as that mode, and later
+;; runs copy the binary into a fresh subdirectory and pass the nursery size to the program itself. A
+;; compiled binary accepts --gc-size 65536 at startup, before xa-cli-main takes argv over just as it does for
+;; a --call entry, and a 64 KiB nursery then collects exactly as it does in a binary compiled with the flag,
+;; because the two binaries differ only in the embedded default nursery size. A child that re-execs itself
+;; without --gc-size, as the flock holder in dw_r60_regress_test.aln does, won't inherit the parent mode's
+;; nursery from a shared binary, so those children run with the plain default; children that pass the flag
+;; themselves aren't affected, and compile-step --gc-size stays covered by
+;; tests/compiler/binary_size/p2_rt_shake_test.aln on both targets. A test that modifies its own executable
+;; must keep the direct --run form rather than joining a shared row, since the build and first run are
+;; intentionally one command and later modes copy whatever that run left behind. A build the CLI refuses
+;; or can't finish leaves no binary, so the cache keeps that failure and every mode reports it as its own.
+(def- mode-exec (repo-dir alien file extra tmp mode fn tail env-pairs cache) (!fs-ro !exec)
+  (if (null tmp)
+    (cons (mode-exec-cli repo-dir alien file extra mode fn tail env-pairs nil) cache)
+    (let* ((state (if (null cache) (cons 0 nil) cache))
+           (n (car state))
+           (entries (cdr state))
+           (flags (mode-flags mode))
+           (entry (mode-cache-find entries (car flags) fn))
+           (next (cons (fx+ n 1) entries)))
+      (cond
+        ((and (not (null entry)) (null (nth 2 entry))) (cons (nth 3 entry) next))
+        ((not (null entry))
+         (let ((bin (mode-stage-copy tmp n (car flags) (nth 2 entry))))
+           (if (null bin)
+             (cons (mode-exec-cli repo-dir alien file extra mode fn tail env-pairs nil) next)
+             (let ((res (sh/exec-in-dir repo-dir env-pairs
+                          (append (list bin "--call" fn)
+                                  (append (mode-runtime-flags extra tail) (cdr flags)))
+                          "")))
+               (cons (vec (at res 0) (cat (at (nth 3 entry) 1) (at res 1)) (at res 2)) next)))))
+        (t
+         (let* ((dir (sh/path-join tmp (cat "run_" (str n))))
+                (bin (sh/path-join dir (if (equal (car flags) "-O1") "suite_o1" "suite_o2"))))
+           (if (not (fx= (at (sh/exec-cmd (list "/bin/mkdir" "-m" "700" dir) "") 0) 0))
+             (cons (mode-exec-cli repo-dir alien file extra mode fn tail env-pairs nil) next)
+             (let* ((res (mode-exec-cli repo-dir alien file extra mode fn tail env-pairs bin))
+                    (built (mode-built-line (at res 1) bin)))
+               (cond
+                 ((sh/file-p bin)
+                  (cons res (cons (fx+ n 1)
+                                  (cons (list (car flags) fn bin (vec 0 (or built "") "")) entries))))
+                 ((not (null built)) (cons res next))
+                 (t (cons res (cons (fx+ n 1) (cons (list (car flags) fn nil res) entries)))))))))))))
+
+;; Run the remaining modes of one row in their original order, threading the shared-binary cache (nil when the
+;; row runs directly) and judging each mode with the same label and marker as the direct form.
+(def- run-modes-call-in (repo-dir alien label file extra fn tail marker modes tmp cache tally) (!io !fs-ro !exec)
   (if (null modes)
     tally
     (let* ((m (car modes))
-           (argv (append (cons alien (mode-flags m))
-                         (append extra (append (list "--lib-dir" "lib" "--file" file "--run" fn) tail)))))
-      (run-modes-call repo-dir alien label file extra fn tail marker (cdr modes)
-                      (run-marker-check repo-dir (cat label " " (mode-label m)) argv nil marker tally)))))
+           (ex (mode-exec repo-dir alien file extra tmp m fn tail nil cache)))
+      (run-modes-call-in repo-dir alien label file extra fn tail marker (cdr modes) tmp (cdr ex)
+                         (check-exec-result (cat label " " (mode-label m)) (car ex) marker nil tally)))))
+
+;; Like run-modes, but calls fn with trailing CLI arguments (such as --file-arg <path>) after --call fn. A row
+;; that can share a binary builds each level once inside a private temp directory, which sh/with-temp-dir
+;; removes on every path out, failures and raises included.
+(def run-modes-call (repo-dir alien label file extra fn tail marker modes tally) (!io !fs-ro !exec !try)
+  (with-mode-dir modes extra tail
+    (lambda (tmp) (run-modes-call-in repo-dir alien label file extra fn tail marker modes tmp nil tally))))
+
+;; Compiles and runs file's main in every mode of modes (extra CLI flags such as --caps none), requiring marker.
+;; The plain and GC64K runs of one optimization level share a single binary; see mode-exec.
+(def run-modes (repo-dir alien label file extra marker modes tally) (!io !fs-ro !exec !try)
+  (run-modes-call repo-dir alien label file extra "main" nil marker modes tally))
 
 ;; The four standard test modes.
 ;; True when fast tier (--fast / ALIEN_PKG_FAST=1) is active (-O2 + -O2 GC64K; omits -O1 & QEMU aarch64).
@@ -1203,7 +1411,7 @@
       nil "PASS: CLI, Perf-Guard mode" tally)))
 
 ;; Section os: builds the sh/bench/testkit suite at -O1 and -O2, runs it in every mode, and verifies sh --strict-types.
-(def run-os (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+(def run-os (repo-dir alien tmp-dir tally) (!io !fs-ro !exec !try)
   (let* ((b1 (sh/path-join tmp-dir "os_o1"))
          (b2 (sh/path-join tmp-dir "os_o2"))
          (t1 (build-os repo-dir alien "-O1" (list "-O1") b1 tally))
@@ -1292,7 +1500,7 @@
       built)))
 
 ;; Checks one real file's round trips and level 6 compression ratio through an entry of tests/stdlib/codec/compression/deflate_test.aln.
-(def run-deflate-ratio (repo-dir alien label fn path tally) (!io !exec)
+(def run-deflate-ratio (repo-dir alien label fn path tally) (!io !exec !fs-ro !try)
   (run-modes-call repo-dir alien (cat "deflate " label " " path) "tests/stdlib/codec/compression/deflate_test.aln"
     (list "--strict-types" "--caps" "none") fn (list "--file-arg" path) "ALL_TESTS_PASSED" (list 'o2 'o1gc) tally))
 
@@ -1518,7 +1726,7 @@
 
 ;; Run a Lean-verified checked codec suite across all native modes, -O2 --fail-on-opt-fallback, AArch64, and Wasm32 compact.
 (def- run-checked-codec-wasm ((repo-dir str) (alien str) (tmp-dir str) (name str) (file str) (marker str)
-                              (wasm-flags (list str)) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+                              (wasm-flags (list str)) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
   (->> tally
     (run-modes repo-dir alien (cat name " --strict-types --caps none") file
       (list "--strict-types" "--caps" "none") marker (all-modes))
@@ -1532,7 +1740,7 @@
 
 ;; Run a checked codec suite with the default compact Wasm profile.
 (def- run-checked-codec ((repo-dir str) (alien str) (tmp-dir str) (name str) (file str) (marker str)
-                         (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+                         (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
   (run-checked-codec-wasm repo-dir alien tmp-dir name file marker nil tally))
 
 ;; Checked codec suites shared by their parent section and their own `<name>` section: (name test-file marker).
@@ -1556,7 +1764,7 @@
 
 ;; Runs the checked codec suite registered as name in checked-codec-specs (an unknown name is a counted FAIL).
 (def- run-named-checked-codec ((repo-dir str) (alien str) (tmp-dir str) (name str) (tally (pair i64 i64)))
-    -> (pair i64 i64) (!io !fs !fs-ro !exec)
+    -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
   (let ((sp (checked-codec-spec name (checked-codec-specs))))
     (if (null sp)
       (progn (print (cat "[FAIL] unknown checked codec suite " name)) (cons (car tally) (fx+ (cdr tally) 1)))
@@ -1818,7 +2026,7 @@
 
 ;; Runs the FSE sequence encoder in every native mode and on AArch64, then reuses one -O2 binary
 ;; for the live zstd -dc oracle and the exact zero-allocation probe.
-(def- run-zstd-fse-enc (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+(def- run-zstd-fse-enc (repo-dir alien tmp-dir tally) (!io !fs-ro !exec !try)
   (let* ((file "tests/stdlib/codec/compression/zstd_fse_enc_test.aln")
          (bin (sh/path-join tmp-dir "zstd_fse_enc_o2"))
          (ran (->> tally
@@ -1834,7 +2042,7 @@
 
 ;; Runs the Zstandard compressor: the API suite in every mode and on AArch64, all levels on compact WASI at the default
 ;; memory limit, and the driver of its stage suites, allocation checks and live zstd oracles.
-(def- run-zstd-compress ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+(def- run-zstd-compress ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
   (let ((file "tests/stdlib/codec/compression/zstd_compress_test.aln"))
     (->> tally
       (run-modes repo-dir alien "zstd_compress --strict-types --caps none" file (list "--strict-types" "--caps" "none")
@@ -1918,7 +2126,7 @@
 ;; compact Wasm32 without tail calls, then puts the same frames to the reference decoder. The
 ;; suite is small on purpose, because its job is the join between the two encoders rather than
 ;; either encoder's own coverage, and that keeps the extra targets cheap.
-(def- run-zstd-rfc8878-parity (repo-dir alien tmp-dir tally) (!io !fs !fs-ro !exec)
+(def- run-zstd-rfc8878-parity (repo-dir alien tmp-dir tally) (!io !fs !fs-ro !exec !try)
   (let* ((file "tests/stdlib/codec/compression/zstd_rfc8878_parity_test.aln")
          (marker "ZSTD_RFC8878_PARITY_OK ALL_TESTS_PASSED")
          (bin (sh/path-join tmp-dir "zstd_rfc8878_parity_o2"))
@@ -1936,7 +2144,7 @@
     (if (sh/file-p bin) (run-zstd-oracle "zstd_rfc8878_parity" 10 bin ran) ran)))
 
 ;; Drives the Zstandard or LZ4 gates, including a successful scale decode, capped bomb rejection, and checked codecs.
-(def run-compression (repo-dir alien tmp-dir kind tally) (!io !fs !fs-ro !exec)
+(def run-compression (repo-dir alien tmp-dir kind tally) (!io !fs !fs-ro !exec !try)
   (let* ((name kind)
          (file (cat "tests/stdlib/codec/" name "_test.aln"))
          (qemu (sh/find-qemu-aarch64))
@@ -2018,7 +2226,7 @@
       (t done))))
 
 ;; Compiles the three public codec roots and exercises the strict library through native, GC, AArch64, WASI, opt-notes, and checked codecs.
-(def- run-bzip2xz ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+(def- run-bzip2xz ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
   (let* ((pure (list "--strict-types" "--caps" "none")) (suite "tests/stdlib/codec/compression/bzip2_xz_test.aln")
          (regress "tests/stdlib/codec/compression/bzip2_xz_regress_test.aln")
          (parity "tests/stdlib/codec/compression/lzma_decode_parity_test.aln")
@@ -2231,7 +2439,7 @@
     (cat name " aarch64 -O2 (qemu-aarch64)") "main" marker tally))
 
 ;; Runs each pure tests/crypto/ suite with --strict-types --caps none across -O1/-O2/GC64K and AArch64 -O2.
-(def- run-crypto-suites (repo-dir alien tmp-dir suites tally) (!io !fs-ro !exec)
+(def- run-crypto-suites (repo-dir alien tmp-dir suites tally) (!io !fs-ro !exec !try)
   (if (null suites)
     tally
     (let* ((entry (car suites))
@@ -2433,7 +2641,7 @@
           t2)))))
 
 ;; Verify crypto_stream under --verify-ir, AES-NI-only, forced SW (x86-64 + AArch64), 65/256 MiB bounds, PEAK_LIVE, and standalone linking.
-(def- run-crypto-stream-modes ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+(def- run-crypto-stream-modes ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
   (let* ((vbin (sh/path-join tmp-dir "crypto_stream_verify_ir"))
          (t0 (run-marker-check repo-dir "crypto_stream -O2 --verify-ir build"
                (list alien "-O2" "--verify-ir" "--strict-types" "--caps" "none" "--lib-dir" "lib"
@@ -2608,16 +2816,14 @@
         (print (cat (if ok "[PASS] " "[FAIL] ") note))
         (if ok (cons (fx+ (car built) 1) (cdr built)) (cons (car built) (fx+ (cdr built) 1)))))))
 
-;; Runs file's main with --gc-stats in each mode, requiring exit 0, marker, and a positive PEAK_LIVE of at
-;; most max-live bytes (a missing or malformed figure fails).
-(def run-peak-live-modes (repo-dir alien label file extra marker max-live modes tally) (!io !exec)
+;; Runs the remaining --gc-stats peak-live modes of one row, threading its shared-binary cache.
+(def- run-peak-live-modes-in (repo-dir alien label file extra marker max-live modes tmp cache tally) (!io !fs-ro !exec)
   (if (null modes)
     tally
     (let* ((m (car modes))
            (desc (cat label " " (mode-label m)))
-           (argv (append (cons alien (mode-flags m))
-                         (append extra (list "--lib-dir" "lib" "--file" file "--run" "main" "--gc-stats"))))
-           (res (sh/exec-in-dir repo-dir nil argv ""))
+           (ex (mode-exec repo-dir alien file extra tmp m "main" (list "--gc-stats") nil cache))
+           (res (car ex))
            (rc (at res 0))
            (out (cat (at res 1) (at res 2)))
            (peak (peak-live-bytes out))
@@ -2627,19 +2833,23 @@
         (progn
           (print (cat "[FAIL] " desc ": exit " (str rc) ", PEAK_LIVE=" (str peak) " (limit " (str max-live) ")"))
           (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)))
-      (run-peak-live-modes repo-dir alien label file extra marker max-live (cdr modes)
-                           (if ok (cons (fx+ (car tally) 1) (cdr tally)) (cons (car tally) (fx+ (cdr tally) 1)))))))
+      (run-peak-live-modes-in repo-dir alien label file extra marker max-live (cdr modes) tmp (cdr ex)
+                              (if ok (cons (fx+ (car tally) 1) (cdr tally)) (cons (car tally) (fx+ (cdr tally) 1)))))))
 
-;; Runs file's main with --gc-stats in each mode, failing closed on TRUE_PEAK_LIVE in (0, max-live] bytes
-;; alongside PEAK_LIVE in [0, max-live] and ALLOC_BYTES > 0 (safe when zero GCs ran or LOS dominated peak).
-(def run-true-peak-live-modes (repo-dir alien label file extra marker max-live modes tally) (!io !exec)
+;; Runs file's main with --gc-stats in each mode, requiring exit 0, marker, and a positive PEAK_LIVE of at
+;; most max-live bytes (a missing or malformed figure fails). Plain and GC64K runs of one level share a binary.
+(def run-peak-live-modes (repo-dir alien label file extra marker max-live modes tally) (!io !fs-ro !exec !try)
+  (with-mode-dir modes extra (list "--gc-stats")
+    (lambda (tmp) (run-peak-live-modes-in repo-dir alien label file extra marker max-live modes tmp nil tally))))
+
+;; Runs the remaining --gc-stats true-peak-live modes of one row, threading its shared-binary cache.
+(def- run-true-peak-live-modes-in (repo-dir alien label file extra marker max-live modes tmp cache tally) (!io !fs-ro !exec)
   (if (null modes)
     tally
     (let* ((m (car modes))
            (desc (cat label " " (mode-label m)))
-           (argv (append (cons alien (mode-flags m))
-                         (append extra (list "--lib-dir" "lib" "--file" file "--run" "main" "--gc-stats"))))
-           (res (sh/exec-in-dir repo-dir nil argv ""))
+           (ex (mode-exec repo-dir alien file extra tmp m "main" (list "--gc-stats") nil cache))
+           (res (car ex))
            (rc (at res 0))
            (out (cat (at res 1) (at res 2)))
            (peak (peak-live-bytes out))
@@ -2653,8 +2863,15 @@
           (print (cat "[FAIL] " desc ": exit " (str rc) ", TRUE_PEAK_LIVE=" (str true-peak) ", PEAK_LIVE=" (str peak)
                       ", ALLOC_BYTES=" (str alloc) " (limit " (str max-live) ")"))
           (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)))
-      (run-true-peak-live-modes repo-dir alien label file extra marker max-live (cdr modes)
-                                (if ok (cons (fx+ (car tally) 1) (cdr tally)) (cons (car tally) (fx+ (cdr tally) 1)))))))
+      (run-true-peak-live-modes-in repo-dir alien label file extra marker max-live (cdr modes) tmp (cdr ex)
+                                   (if ok (cons (fx+ (car tally) 1) (cdr tally)) (cons (car tally) (fx+ (cdr tally) 1)))))))
+
+;; Runs file's main with --gc-stats in each mode, failing closed on TRUE_PEAK_LIVE in (0, max-live] bytes
+;; alongside PEAK_LIVE in [0, max-live] and ALLOC_BYTES > 0 (safe when zero GCs ran or LOS dominated peak).
+;; Plain and GC64K runs of one level share a binary, so the figures come from the same code either way.
+(def run-true-peak-live-modes (repo-dir alien label file extra marker max-live modes tally) (!io !fs-ro !exec !try)
+  (with-mode-dir modes extra (list "--gc-stats")
+    (lambda (tmp) (run-true-peak-live-modes-in repo-dir alien label file extra marker max-live modes tmp nil tally))))
 
 ;; Runs case function fn of the built binary bin with --gc-stats in a fresh process under `timeout`, requiring exit 0,
 ;; marker, PEAK_LIVE and ALLOC_BYTES figures within limits (mem-limits) and, when limits bound it, a VMHWM_KB figure
@@ -2728,7 +2945,7 @@
       (run-peak-live-cases-rt repo-dir alien tmp-dir label file extra fns marker limits (cdr modes) ran))))
 
 ;; Section graph: strict zero-capability compile, native and GC64K parity, and AArch64 execution.
-(def run-graph (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+(def run-graph (repo-dir alien tmp-dir tally) (!io !fs-ro !exec !try)
   (let* ((flags (list "--strict-types" "--caps" "none"))
          (file "tests/stdlib/data/graph_test.aln")
          (marker "ALL_TESTS_PASSED")
@@ -2748,7 +2965,7 @@
           tally)))))
 
 ;; Section datetime: strict pure conformance in all modes, plus a separate timing smoke test.
-(def run-datetime ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+(def run-datetime ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec !try)
   (let* ((file "tests/stdlib/text/datetime_test.aln")
          (flags (list "--strict-types" "--caps" "none"))
          (qemu (sh/find-qemu-aarch64))
@@ -2818,15 +3035,32 @@
       (run-marker-check repo-dir "parquet_oracle pyarrow differential corpus and writer files -O2" argv nil
         "PARQUET_ORACLE_OK" tally))))
 
-;; Runs the pypdf/fpdf2 oracle in one mode (env adds PDF_ORACLE_KEEP to keep its corpus): PASS on PDF_ORACLE_OK;
-;; without Python or its packages only the [SKIP] lines are printed and nothing is counted; anything else is a FAIL.
-(def run-pdf-oracle ((repo-dir str) (alien str) (mode sym) (env (list (pair str str))) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
-  (let* ((argv (append (cons alien (mode-flags mode)) (list "--strict-types" "--lib-dir" "lib" "--file" "tests/stdlib/formats/pdf_oracle_test.aln" "--run" "main")))
-         (res (sh/exec-in-dir repo-dir env argv ""))
-         (out (cat (at res 1) (at res 2))))
-    (if (and (fx= (at res 0) 0) (s/contains out "PDF_ORACLE_SKIP"))
-      (progn (print-skips (skip-lines out)) tally)
-      (run-marker-check repo-dir (cat "pdf_oracle pypdf/fpdf2 both directions " (mode-label mode)) argv env "PDF_ORACLE_OK" tally))))
+;; Runs the remaining (mode . env) pypdf/fpdf2 oracle entries, threading the row's shared-binary cache: PASS
+;; on PDF_ORACLE_OK; without Python or its packages only the [SKIP] lines are printed and nothing is counted;
+;; anything else is a FAIL. As before, an entry that isn't skipped runs twice, once to probe and once to count.
+(def- run-pdf-oracle-in ((repo-dir str) (alien str) entries tmp cache (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (if (null entries)
+    tally
+    (let* ((mode (car (car entries)))
+           (env (cdr (car entries)))
+           (file "tests/stdlib/formats/pdf_oracle_test.aln")
+           (ex (mode-exec repo-dir alien file (list "--strict-types") tmp mode "main" nil env cache))
+           (res (car ex))
+           (out (cat (at res 1) (at res 2))))
+      (if (and (fx= (at res 0) 0) (s/contains out "PDF_ORACLE_SKIP"))
+        (progn (print-skips (skip-lines out)) (run-pdf-oracle-in repo-dir alien (cdr entries) tmp (cdr ex) tally))
+        (let ((ex2 (mode-exec repo-dir alien file (list "--strict-types") tmp mode "main" nil env (cdr ex))))
+          (run-pdf-oracle-in repo-dir alien (cdr entries) tmp (cdr ex2)
+            (check-exec-result (cat "pdf_oracle pypdf/fpdf2 both directions " (mode-label mode)) (car ex2)
+                               "PDF_ORACLE_OK" nil tally)))))))
+
+;; Runs the pypdf/fpdf2 oracle at -O1, -O2 (PDF_ORACLE_KEEP=keep keeps its corpus) and -O2 GC64K, with the
+;; -O2 binary shared by the plain and GC64K runs.
+(def- run-pdf-oracle ((repo-dir str) (alien str) (keep str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec !try)
+  (with-mode-dir (list 'o1 'o2 'o2gc) (list "--strict-types") nil
+    (lambda (tmp)
+      (run-pdf-oracle-in repo-dir alien
+        (list (cons 'o1 nil) (cons 'o2 (list (cons "PDF_ORACLE_KEEP" keep))) (cons 'o2gc nil)) tmp nil tally))))
 
 ;; Re-checks the corpus kept by the -O2 oracle run with an aarch64-linux -O2 build under qemu-aarch64 (no Python needed
 ;; there); skipped when qemu-aarch64 is absent or no corpus was kept.
@@ -2845,7 +3079,7 @@
 
 ;; Section pdf: zero-caps compile checks, the unit, hostile and round-68 suites in every mode and on AArch64 (with the
 ;; round-68 PEAK_LIVE bounds), the scale gates, the mutation harness and the oracle.
-(def run-pdf ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+(def run-pdf ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec !try)
   (let ((keep (sh/path-join tmp-dir "pdf_oracle_keep")))
     (sh/exec-cmd (list "/bin/mkdir" "-p" keep) "")
     (->> tally
@@ -2874,11 +3108,8 @@
       (run-a64-file repo-dir alien tmp-dir nil "[SKIP] pdf_r70 aarch64 -O2: qemu-aarch64 not found" "pdf_r70_a64" "pdf_r70 build aarch64 -O2" (list "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "io,try,fs-ro") "tests/stdlib/formats/pdf_r70_regress_test.aln" "pdf_r70 aarch64 -O2 (qemu-aarch64)" "main-emulated" "PDF_R70_OK ALL_TESTS_PASSED")
       (run-modes repo-dir alien "pdf_scale 200-page report, 2k pages, 200k objects, 120k ops, 16 MiB inflate"
         "tests/stdlib/formats/pdf_scale_test.aln" (list "--strict-types" "--caps" "io") "PDF_SCALE_OK" (list 'o2))
-      (run-pdf-fuzz repo-dir alien 'o2)
-      (run-pdf-fuzz repo-dir alien 'o2gc)
-      (run-pdf-oracle repo-dir alien 'o1 nil)
-      (run-pdf-oracle repo-dir alien 'o2 (list (cons "PDF_ORACLE_KEEP" keep)))
-      (run-pdf-oracle repo-dir alien 'o2gc nil)
+      (run-pdf-fuzz repo-dir alien)
+      (run-pdf-oracle repo-dir alien keep)
       (run-pdf-oracle-a64 repo-dir alien tmp-dir keep))))
 
 ;; The round-68 regressions on aarch64-linux -O2 under qemu-aarch64: the timed cases with the 250 ms emulation budget
@@ -2908,11 +3139,12 @@
               (sh/path-join tmp-dir (cat (car mods) "_core")))
         nil nil tally))))
 
-;; The fuzzers of tests/stdlib/formats/pdf_hostile_test.aln in one mode: 4,000 mutated files and 1,000 random writer programs.
-(def run-pdf-fuzz ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
-  (run-marker-check repo-dir (cat "pdf_hostile 4,000 mutated PDFs + 1,000 writer programs: no raise " (mode-label mode))
-    (append (cons alien (mode-flags mode)) (list "--strict-types" "--caps" "io,try,fs-ro" "--lib-dir" "lib" "--file" "tests/stdlib/formats/pdf_hostile_test.aln" "--run" "fuzz"))
-    nil "PDF_FUZZ_ALL_OK" tally))
+;; The fuzzers of tests/stdlib/formats/pdf_hostile_test.aln at -O2 and -O2 GC64K on one shared binary:
+;; 4,000 mutated files and 1,000 random writer programs.
+(def run-pdf-fuzz ((repo-dir str) (alien str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec !try)
+  (run-modes-call repo-dir alien "pdf_hostile 4,000 mutated PDFs + 1,000 writer programs: no raise"
+    "tests/stdlib/formats/pdf_hostile_test.aln" (list "--strict-types" "--caps" "io,try,fs-ro") "fuzz" nil
+    "PDF_FUZZ_ALL_OK" (list 'o2 'o2gc) tally))
 
 ;; Build a --strict-types dw suite (default capabilities) for AArch64 -O2 and run it under qemu-aarch64 when available.
 (def run-dw-a64 (repo-dir alien tmp-dir name file marker tally) (!io !fs-ro !exec)
@@ -3019,7 +3251,7 @@
 ;; table, the umbrella expansion, the individual selectors and the valid selectors all carry exactly those
 ;; five in mapping order. Anything else names the problem, because then `media` or `all` would run some
 ;; other set of parts than the five that partition the runner.
-(def- media-mapping-problem () -> str (!io !fs !exec !dyn)
+(def- media-mapping-problem () -> str (!io !fs !exec !dyn !try)
   (let* ((parts (media-parts)) (secs (media-column parts 0)) (ps (media-column parts 1)))
     (cond ((not (fx= (length parts) 5)) "the media mapping does not hold exactly five parts")
           ((not (and (unique-strs? secs) (unique-strs? ps))) "the media mapping repeats a section or routes two sections to one part")
@@ -3065,7 +3297,7 @@
              (cons (car tally) (fx+ (cdr tally) 1))))))
 
 ;; Section png: zero-caps strict compile of png, pure suite across all modes and AArch64, fixture/bomb/H2/M-A scale gate, and png_checked.
-(def run-png ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+(def run-png ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec !try)
   (->> tally
     (run-pdf-compiles repo-dir alien tmp-dir (list "png"))
     (run-modes repo-dir alien "png --strict-types --caps none" "tests/stdlib/media/png_test.aln"
@@ -3152,7 +3384,7 @@
 
 ;; Section sqlite_checked: SQLite3 header and Page-1 B-tree anti-CVE checked codec across -O1/-O2/GC64K,
 ;; -O2 --fail-on-opt-fallback, AArch64 QEMU, and Wasm32 compact.
-(def run-sqlite-checked ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+(def run-sqlite-checked ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
   (->> tally
     (run-modes repo-dir alien "sqlite_checked --strict-types --caps none" "tests/stdlib/checked/sqlite_checked_test.aln"
       (list "--strict-types" "--caps" "none") "SQLITE_CHECKED_OK ALL_TESTS_PASSED" (all-modes))
@@ -3163,49 +3395,60 @@
     (run-pure-a64 repo-dir alien tmp-dir "sqlite_checked" "tests/stdlib/checked/sqlite_checked_test.aln")
     (run-pure-wasm32-compact repo-dir alien tmp-dir "sqlite_checked" "tests/stdlib/checked/sqlite_checked_test.aln")))
 
-;; Runs the live system git differential oracle in every mode; [SKIP] (git missing) passes through uncounted.
-(def run-git-oracle-modes ((repo-dir str) (alien str) modes (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+;; Runs the remaining live system git differential oracle modes, threading the row's shared-binary cache.
+;; [SKIP] (git missing) passes through uncounted.
+(def- run-git-oracle-modes-in ((repo-dir str) (alien str) modes tmp cache (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (if (null modes)
     tally
     (let* ((m (car modes))
-           (argv (append (cons alien (mode-flags m))
-                         (list "--strict-types" "--lib-dir" "lib" "--file" "tests/stdlib/net/git_oracle_test.aln" "--run" "main")))
-           (res (sh/exec-in-dir repo-dir nil argv ""))
+           (ex (mode-exec repo-dir alien "tests/stdlib/net/git_oracle_test.aln" (list "--strict-types") tmp m "main" nil nil cache))
+           (res (car ex))
            (out (cat (at res 1) (at res 2)))
            (desc (cat "git_oracle --strict-types " (mode-label m))))
       (cond
         ((and (fx= (at res 0) 0) (s/contains out "GIT_ORACLE_SKIP"))
-         (progn (print-skips (skip-lines out)) (run-git-oracle-modes repo-dir alien (cdr modes) tally)))
+         (progn (print-skips (skip-lines out)) (run-git-oracle-modes-in repo-dir alien (cdr modes) tmp (cdr ex) tally)))
         ((and (fx= (at res 0) 0) (s/contains out "GIT_ORACLE_OK"))
          (progn (print (cat "[PASS] " desc))
-                (run-git-oracle-modes repo-dir alien (cdr modes) (cons (fx+ (car tally) 1) (cdr tally)))))
+                (run-git-oracle-modes-in repo-dir alien (cdr modes) tmp (cdr ex) (cons (fx+ (car tally) 1) (cdr tally)))))
         (t
          (progn (print (cat "[FAIL] " desc)) (print (s/rstrip-nl out))
-                (run-git-oracle-modes repo-dir alien (cdr modes) (cons (car tally) (fx+ (cdr tally) 1)))))))))
+                (run-git-oracle-modes-in repo-dir alien (cdr modes) tmp (cdr ex) (cons (car tally) (fx+ (cdr tally) 1)))))))))
 
-;; Runs the pyarrow oracle in one mode: PASS on ARROW_ORACLE_OK, FAIL otherwise.
-(def- arrow-oracle-mode ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
-  (run-marker-check repo-dir (cat "arrow_ipc_oracle pyarrow differential (read, projection, write) " (mode-label mode))
-    (append (cons alien (mode-flags mode)) (list "--lib-dir" "lib" "--file" "tests/stdlib/formats/arrow_ipc_oracle_test.aln" "--run" "main"))
-    nil "ARROW_ORACLE_OK" tally))
+;; Runs the live system git differential oracle in every mode, sharing one binary per optimization level.
+(def run-git-oracle-modes ((repo-dir str) (alien str) modes (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec !try)
+  (with-mode-dir modes (list "--strict-types") nil
+    (lambda (tmp) (run-git-oracle-modes-in repo-dir alien modes tmp nil tally))))
+
+;; Probe a host-tool oracle once at -O2 and, unless it reports skip-marker, count it at -O2, -O1, -O1 GC64K
+;; and -O2 GC64K in that order. The probe and every counted run share one binary per optimization level, so
+;; the oracle program still runs exactly as often as it did when each run compiled it again. Returns the new
+;; tally, or nil when the probe skipped and the caller shouldn't run its AArch64 leg either.
+(def- run-probed-oracle-modes (repo-dir alien file extra label skip-marker marker tally) (!io !fs-ro !exec !try)
+  (with-mode-dir (list 'o2 'o1 'o1gc 'o2gc) extra nil
+    (lambda (tmp)
+      (let* ((ex (mode-exec repo-dir alien file extra tmp 'o2 "main" nil nil nil))
+             (res (car ex))
+             (out (cat (at res 1) (at res 2))))
+        (if (and (fx= (at res 0) 0) (s/contains out skip-marker))
+          (progn (print-skips (skip-lines out)) nil)
+          (run-modes-call-in repo-dir alien label file extra "main" nil marker (list 'o2 'o1 'o1gc 'o2gc) tmp (cdr ex) tally))))))
 
 ;; Runs the pyarrow oracle: probes once at -O2 (without Python or pyarrow only its [SKIP] lines are printed and
 ;; nothing is counted), then every other mode and AArch64 -O2 under qemu-aarch64 ([SKIP] without it).
-(def run-arrow-oracle ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
-  (let* ((argv (list alien "-O2" "--lib-dir" "lib" "--file" "tests/stdlib/formats/arrow_ipc_oracle_test.aln" "--run" "main"))
-         (res (sh/exec-in-dir repo-dir nil argv "")) (out (cat (at res 1) (at res 2))))
-    (cond
-      ((and (fx= (at res 0) 0) (s/contains out "ARROW_ORACLE_SKIP")) (progn (print-skips (skip-lines out)) tally))
-      (t (let* ((t1 (run-marker-check repo-dir "arrow_ipc_oracle pyarrow differential (read, projection, write) -O2" argv nil "ARROW_ORACLE_OK" tally))
-                (t2 (->> t1 (arrow-oracle-mode repo-dir alien 'o1) (arrow-oracle-mode repo-dir alien 'o1gc) (arrow-oracle-mode repo-dir alien 'o2gc)))
-                (qemu (sh/find-qemu-aarch64)))
-           (if (null qemu) (progn (print "[SKIP] arrow_ipc_oracle aarch64 -O2: qemu-aarch64 not found") t2)
-             (let* ((bin (sh/path-join tmp-dir "arrow_ipc_oracle_a64"))
-                    (t3 (run-marker-check repo-dir "arrow_ipc_oracle build aarch64 -O2"
-                          (list alien "-O2" "--target" "aarch64-linux" "--lib-dir" "lib" "--file" "tests/stdlib/formats/arrow_ipc_oracle_test.aln" "--bin" bin) nil nil t2)))
-               (if (sh/file-p bin)
-                 (run-marker-check repo-dir "arrow_ipc_oracle pyarrow differential aarch64 -O2 (qemu-aarch64)" (list qemu bin "--call" "main") nil "ARROW_ORACLE_OK" t3)
-                 t3))))))))
+(def run-arrow-oracle ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec !try)
+  (let ((t2 (run-probed-oracle-modes repo-dir alien "tests/stdlib/formats/arrow_ipc_oracle_test.aln" nil
+              "arrow_ipc_oracle pyarrow differential (read, projection, write)" "ARROW_ORACLE_SKIP" "ARROW_ORACLE_OK" tally)))
+    (if (null t2)
+      tally
+      (let ((qemu (sh/find-qemu-aarch64)))
+        (if (null qemu) (progn (print "[SKIP] arrow_ipc_oracle aarch64 -O2: qemu-aarch64 not found") t2)
+          (let* ((bin (sh/path-join tmp-dir "arrow_ipc_oracle_a64"))
+                 (t3 (run-marker-check repo-dir "arrow_ipc_oracle build aarch64 -O2"
+                       (list alien "-O2" "--target" "aarch64-linux" "--lib-dir" "lib" "--file" "tests/stdlib/formats/arrow_ipc_oracle_test.aln" "--bin" bin) nil nil t2)))
+            (if (sh/file-p bin)
+              (run-marker-check repo-dir "arrow_ipc_oracle pyarrow differential aarch64 -O2 (qemu-aarch64)" (list qemu bin "--call" "main") nil "ARROW_ORACLE_OK" t3)
+              t3)))))))
 
 ;; Runs the live NumPy differential oracle for num.fft and num.linalg at -O2 ([SKIP] uncounted if numpy is absent).
 (def run-linalg-fft-oracle ((repo-dir str) (alien str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
@@ -3420,31 +3663,43 @@
                nil nil tally)))
     (run-bin-trap-list repo-dir bin name cases t1)))
 
-;; Runs a host-tool differential oracle's main in each of modes and then on AArch64 -O2 under qemu-aarch64, passing its
-;; [SKIP] lines through uncounted when the output carries skip-marker; name labels the AArch64 binary and checks.
-(def- run-skippable-oracle ((repo-dir str) (alien str) (tmp-dir str) (name str) (file str) (desc str) (skip-marker str)
-                            (marker str) (modes (list sym)) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+;; Runs the remaining native modes of a host-tool differential oracle, threading the row's shared-binary
+;; cache and passing its [SKIP] lines through uncounted when the output carries skip-marker. An entry that
+;; isn't skipped still runs twice, once to probe and once to count.
+(def- run-skippable-oracle-in ((repo-dir str) (alien str) (file str) (desc str) (skip-marker str) (marker str)
+                               modes tmp cache (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (if (null modes)
-    (let ((qemu (sh/find-qemu-aarch64)) (bin (sh/path-join tmp-dir (cat name "_a64"))))
-      (if (null qemu)
-        (progn (print (cat "[SKIP] " name " aarch64 -O2: qemu-aarch64 not found")) tally)
-        (let ((t1 (run-marker-check repo-dir (cat name " build aarch64 -O2")
-                    (list alien "-O2" "--target" "aarch64-linux" "--lib-dir" "lib" "--file" file "--bin" bin) nil nil tally)))
-          (if (not (sh/file-p bin))
-            t1
-            (let* ((res (sh/exec-in-dir repo-dir nil (list qemu bin "--call" "main") ""))
-                   (out (cat (at res 1) (at res 2))))
-              (if (and (fx= (at res 0) 0) (s/contains out skip-marker))
-                (progn (print-skips (skip-lines out)) t1)
-                (run-marker-check repo-dir (cat name " aarch64 -O2 (qemu-aarch64)") (list qemu bin "--call" "main") nil marker t1)))))))
+    tally
     (let* ((mode (car modes))
-           (argv (append (cons alien (mode-flags mode)) (list "--lib-dir" "lib" "--file" file "--run" "main")))
-           (res (sh/exec-in-dir repo-dir nil argv ""))
-           (out (cat (at res 1) (at res 2)))
-           (next (if (and (fx= (at res 0) 0) (s/contains out skip-marker))
-                   (progn (print-skips (skip-lines out)) tally)
-                   (run-marker-check repo-dir (cat desc " " (mode-label mode)) argv nil marker tally))))
-      (run-skippable-oracle repo-dir alien tmp-dir name file desc skip-marker marker (cdr modes) next))))
+           (ex (mode-exec repo-dir alien file nil tmp mode "main" nil nil cache))
+           (res (car ex))
+           (out (cat (at res 1) (at res 2))))
+      (if (and (fx= (at res 0) 0) (s/contains out skip-marker))
+        (progn (print-skips (skip-lines out))
+               (run-skippable-oracle-in repo-dir alien file desc skip-marker marker (cdr modes) tmp (cdr ex) tally))
+        (let ((ex2 (mode-exec repo-dir alien file nil tmp mode "main" nil nil (cdr ex))))
+          (run-skippable-oracle-in repo-dir alien file desc skip-marker marker (cdr modes) tmp (cdr ex2)
+            (check-exec-result (cat desc " " (mode-label mode)) (car ex2) marker nil tally)))))))
+
+;; Runs a host-tool differential oracle's main in each of modes and then on AArch64 -O2 under qemu-aarch64,
+;; sharing one native binary per optimization level; name labels the AArch64 binary and checks.
+(def- run-skippable-oracle ((repo-dir str) (alien str) (tmp-dir str) (name str) (file str) (desc str) (skip-marker str)
+                            (marker str) (modes (list sym)) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec !try)
+  (let* ((native (with-mode-dir modes nil nil
+                   (lambda (tmp) (run-skippable-oracle-in repo-dir alien file desc skip-marker marker modes tmp nil tally))))
+         (qemu (sh/find-qemu-aarch64))
+         (bin (sh/path-join tmp-dir (cat name "_a64"))))
+    (if (null qemu)
+      (progn (print (cat "[SKIP] " name " aarch64 -O2: qemu-aarch64 not found")) native)
+      (let ((t1 (run-marker-check repo-dir (cat name " build aarch64 -O2")
+                  (list alien "-O2" "--target" "aarch64-linux" "--lib-dir" "lib" "--file" file "--bin" bin) nil nil native)))
+        (if (not (sh/file-p bin))
+          t1
+          (let* ((res (sh/exec-in-dir repo-dir nil (list qemu bin "--call" "main") ""))
+                 (out (cat (at res 1) (at res 2))))
+            (if (and (fx= (at res 0) 0) (s/contains out skip-marker))
+              (progn (print-skips (skip-lines out)) t1)
+              (run-marker-check repo-dir (cat name " aarch64 -O2 (qemu-aarch64)") (list qemu bin "--call" "main") nil marker t1))))))))
 
 ;; Generates the audio oracle corpus once with the reference tools, then checks it in every mode; [SKIP] lines pass through.
 (def run-audio-oracle ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -3476,34 +3731,23 @@
     (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" (lib-mod-path name)
           "--bin" (sh/path-join tmp-dir (cat name "_core"))) nil nil tally))
 
-;; Runs the openpyxl bidirectional oracle in one mode: PASS on XLSX_ORACLE_OK, FAIL otherwise.
-(def- xlsx-oracle-mode ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
-  (run-marker-check repo-dir (cat "xlsx_oracle openpyxl bidirectional differential " (mode-label mode))
-    (append (cons alien (mode-flags mode))
-            (list "--strict-types" "--lib-dir" "lib" "--file" "tests/stdlib/formats/xlsx_oracle_test.aln" "--run" "main"))
-    nil "XLSX_ORACLE_OK" tally))
-
 ;; Runs the openpyxl bidirectional oracle: probes once at -O2 ([SKIP] uncounted without openpyxl), then all modes + AArch64.
-(def run-xlsx-oracle ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
-  (let* ((argv (list alien "-O2" "--strict-types" "--lib-dir" "lib" "--file" "tests/stdlib/formats/xlsx_oracle_test.aln" "--run" "main"))
-         (res (sh/exec-in-dir repo-dir nil argv ""))
-         (out (cat (at res 1) (at res 2))))
-    (cond
-      ((and (fx= (at res 0) 0) (s/contains out "XLSX_ORACLE_SKIP"))
-       (progn (print-skips (skip-lines out)) tally))
-      (t (let* ((t1 (run-marker-check repo-dir "xlsx_oracle openpyxl bidirectional differential -O2" argv nil "XLSX_ORACLE_OK" tally))
-                (t2 (->> t1 (xlsx-oracle-mode repo-dir alien 'o1) (xlsx-oracle-mode repo-dir alien 'o1gc) (xlsx-oracle-mode repo-dir alien 'o2gc)))
-                (qemu (sh/find-qemu-aarch64)))
-           (if (null qemu)
-             (progn (print "[SKIP] xlsx_oracle aarch64 -O2: qemu-aarch64 not found") t2)
-             (let* ((bin (sh/path-join tmp-dir "xlsx_oracle_a64"))
-                    (t3 (run-marker-check repo-dir "xlsx_oracle build aarch64 -O2"
-                          (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--lib-dir" "lib"
-                                "--file" "tests/stdlib/formats/xlsx_oracle_test.aln" "--bin" bin) nil nil t2)))
-               (if (sh/file-p bin)
-                 (run-marker-check repo-dir "xlsx_oracle openpyxl bidirectional aarch64 -O2 (qemu-aarch64)"
-                   (list qemu bin "--call" "main") nil "XLSX_ORACLE_OK" t3)
-                 t3))))))))
+(def run-xlsx-oracle ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec !try)
+  (let ((t2 (run-probed-oracle-modes repo-dir alien "tests/stdlib/formats/xlsx_oracle_test.aln" (list "--strict-types")
+              "xlsx_oracle openpyxl bidirectional differential" "XLSX_ORACLE_SKIP" "XLSX_ORACLE_OK" tally)))
+    (if (null t2)
+      tally
+      (let ((qemu (sh/find-qemu-aarch64)))
+        (if (null qemu)
+          (progn (print "[SKIP] xlsx_oracle aarch64 -O2: qemu-aarch64 not found") t2)
+          (let* ((bin (sh/path-join tmp-dir "xlsx_oracle_a64"))
+                 (t3 (run-marker-check repo-dir "xlsx_oracle build aarch64 -O2"
+                       (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--lib-dir" "lib"
+                             "--file" "tests/stdlib/formats/xlsx_oracle_test.aln" "--bin" bin) nil nil t2)))
+            (if (sh/file-p bin)
+              (run-marker-check repo-dir "xlsx_oracle openpyxl bidirectional aarch64 -O2 (qemu-aarch64)"
+                (list qemu bin "--call" "main") nil "XLSX_ORACLE_OK" t3)
+              t3)))))))
 
 ;; Runs real-assets on docs/assets/charts/bench-steady-state.svg and DejaVuSans.ttf when the system font exists ([SKIP] otherwise).
 (def- run-raster-real-assets ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -3537,21 +3781,37 @@
 
 ;; Section ttf_checked: OpenType / TrueType SFNT anti-CVE checked codec across -O1/-O2/GC64K,
 ;; --fail-on-opt-fallback, AArch64, Wasm32 compact, and DejaVuSans.ttf real-font interop.
-(def run-ttf-checked ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+(def run-ttf-checked ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
   (->> tally
     (run-checked-codec repo-dir alien tmp-dir "ttf_checked" "tests/stdlib/checked/ttf_checked_test.aln" "TTF_CHECKED_OK ALL_TESTS_PASSED")
     (run-ttf-checked-real-font repo-dir alien tmp-dir)))
 
-;; Runs tests/stdlib/media/gif_oracle_test.aln in one mode, passing [SKIP] through uncounted when go is absent.
-(def- run-gif-oracle-mode ((repo-dir str) (alien str) (mode sym) (entry str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
-  (let* ((argv (append (cons alien (mode-flags mode))
-                 (list "--lib-dir" "lib" "--file" "tests/stdlib/media/gif_oracle_test.aln" "--run" entry)))
-         (res (sh/exec-in-dir repo-dir nil argv ""))
-         (out (cat (at res 1) (at res 2))))
-    (if (and (fx= (at res 0) 0) (s/contains out "GIF_ORACLE_SKIP"))
-      (progn (print-skips (skip-lines out)) tally)
-      (run-marker-check repo-dir (cat "gif_oracle live Go image/gif (" entry ") " (mode-label mode))
-        argv nil "GIF_ORACLE_OK" tally))))
+;; Runs the remaining (mode . entry) gif_oracle entries, threading the row's shared-binary cache and passing
+;; [SKIP] through uncounted when go is absent. An entry that isn't skipped still runs twice.
+(def- run-gif-oracle-in ((repo-dir str) (alien str) entries tmp cache (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (if (null entries)
+    tally
+    (let* ((mode (car (car entries)))
+           (entry (cdr (car entries)))
+           (file "tests/stdlib/media/gif_oracle_test.aln")
+           (ex (mode-exec repo-dir alien file nil tmp mode entry nil nil cache))
+           (res (car ex))
+           (out (cat (at res 1) (at res 2))))
+      (if (and (fx= (at res 0) 0) (s/contains out "GIF_ORACLE_SKIP"))
+        (progn (print-skips (skip-lines out)) (run-gif-oracle-in repo-dir alien (cdr entries) tmp (cdr ex) tally))
+        (let ((ex2 (mode-exec repo-dir alien file nil tmp mode entry nil nil (cdr ex))))
+          (run-gif-oracle-in repo-dir alien (cdr entries) tmp (cdr ex2)
+            (check-exec-result (cat "gif_oracle live Go image/gif (" entry ") " (mode-label mode)) (car ex2)
+                               "GIF_ORACLE_OK" nil tally)))))))
+
+;; Runs tests/stdlib/media/gif_oracle_test.aln as main at -O2 and main-fast at -O1 and -O2 GC64K. Each entry
+;; builds through the CLI once, since the xa-cli-main guard depends on the name being run, and its probe and
+;; counted runs share that binary.
+(def- run-gif-oracle ((repo-dir str) (alien str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec !try)
+  (with-mode-dir (list 'o2 'o1 'o2gc) nil nil
+    (lambda (tmp)
+      (run-gif-oracle-in repo-dir alien (list (cons 'o2 "main") (cons 'o1 "main-fast") (cons 'o2gc "main-fast"))
+                         tmp nil tally))))
 
 ;; Runs tests/stdlib/media/gif_oracle_test.aln (main-fast) on AArch64 -O2 under qemu-aarch64, skipping cleanly without qemu or go.
 (def- run-gif-oracle-a64 ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -3675,7 +3935,7 @@
         (list "--strict-types" "--caps" "io" "--verify-ir") "HPACK_REGRESS_WASM_OK"))))
 
 ;; Verifies HPACK/Huffman table builders and static entries resist caller fn/macro shadowing of fxxor and bytes-u16-at.
-(def- run-hpack-shadow-pins ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+(def- run-hpack-shadow-pins ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec !try)
   (let* ((f1 (sh/path-join tmp-dir "hpack_shadow_fxxor_fn.aln"))
          (f2 (sh/path-join tmp-dir "hpack_shadow_fxxor_mac.aln"))
          (f3 (sh/path-join tmp-dir "hpack_shadow_u16_fn.aln"))
@@ -3788,13 +4048,11 @@
       (t (progn (print (cat "[FAIL] scicomp_oracle (exit " (str (at res 0)) ")")) (print (s/rstrip-nl out))
                 (cons (car tally) (fx+ (cdr tally) 1)))))))
 
-;; Runs the 50,000-trial vision hostile mutation fuzz suite in one mode (-O2 or -O2 GC64K).
-(def- run-vision-fuzz50k ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
-  (run-marker-check repo-dir (cat "vision_hostile 50,000 mutated trials: 0 raises " (mode-label mode))
-    (append (cons alien (mode-flags mode))
-            (list "--strict-types" "--caps" "io,try" "--lib-dir" "lib"
-                  "--file" "tests/stdlib/media/vision_hostile_test.aln" "--run" "fuzz50k"))
-    nil "FUZZ50K_PASSED" tally))
+;; Runs the 50,000-trial vision hostile mutation fuzz suite in modes, sharing one binary per level.
+(def- run-vision-fuzz50k ((repo-dir str) (alien str) modes (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec !try)
+  (run-modes-call repo-dir alien "vision_hostile 50,000 mutated trials: 0 raises"
+    "tests/stdlib/media/vision_hostile_test.aln" (list "--strict-types" "--caps" "io,try") "fuzz50k" nil
+    "FUZZ50K_PASSED" modes tally))
 
 ;; Runs the live NumPy/SciPy differential oracle for vision at -O2 ([SKIP] uncounted if python3/numpy absent).
 (def- run-vision-oracle ((repo-dir str) (alien str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
@@ -4102,7 +4360,7 @@
 (def- section-chunk-count () -> i64 14)
 
 ;; Returns one chunk (1..section-chunk-count) of the section table in `all` order via an O(1) jump-table case.
-(def- section-rows-chunk ((cid i64)) (!io !fs !exec !dyn)
+(def- section-rows-chunk ((cid i64)) (!io !fs !exec !dyn !try)
   (case cid
     (1 (section-rows-1))
     (2 (section-rows-1b))
@@ -4121,13 +4379,13 @@
     (else nil)))
 
 ;; Prepends rows of chunk cid..1 into acc in O(S) total time, returning all rows in forward table order.
-(def- append-chunks-down ((cid i64) acc) (!io !fs !exec !dyn)
+(def- append-chunks-down ((cid i64) acc) (!io !fs !exec !dyn !try)
   (if (fx<= cid 0)
     acc
     (append-chunks-down (fx- cid 1) (append (section-rows-chunk cid) acc))))
 
 ;; Every library suite section row in `all` execution order.
-(def- section-table () (!io !fs !exec !dyn)
+(def- section-table () (!io !fs !exec !dyn !try)
   (append-chunks-down (section-chunk-count) nil))
 
 ;; Prepends row r under each selector name in names inside idx.
@@ -4166,7 +4424,7 @@
       (index-chunk-rows-rev (cdr rev-rows) cid (index-row-names nms r idx) (record-chunk-names nms cid cmap)))))
 
 ;; Indexes chunks cid..1 in one O(S) pass into (idx . chunk-map), preserving forward table order in idx.
-(def- index-chunks-down ((cid i64) idx cmap) (!io !fs !exec !dyn)
+(def- index-chunks-down ((cid i64) idx cmap) (!io !fs !exec !dyn !try)
   (if (fx<= cid 0)
     (cons idx cmap)
     (let ((res (index-chunk-rows-rev (reverse (section-rows-chunk cid)) cid idx cmap)))
@@ -4216,13 +4474,13 @@
       (run-section-with repo-dir alien tmp-dir (car xs) rows idx tally))))
 
 ;; Runs the selected section (or every `all` row) and returns the updated (pass . fail) tally.
-(def run-suite-into (repo-dir alien tmp-dir section t0) (!io !fs !exec !dyn)
+(def run-suite-into (repo-dir alien tmp-dir section t0) (!io !fs !exec !dyn !try)
   (let* ((rows (section-table))
          (idx (if (equal section "all") (map) (index-section-rows rows))))
     (run-section-with repo-dir alien tmp-dir section rows idx t0)))
 
 ;; Section pkg row split out of section-rows-1 to keep every section builder strictly <= 150 LOC.
-(def- section-pkg-row () (!io !fs !exec !dyn)
+(def- section-pkg-row () (!io !fs !exec !dyn !try)
   (sec "pkg" '((ra run-modes "pkg --caps none" "tests/tooling/pkg_test.aln" ("--caps" "none") "ALL_TESTS_PASSED" all)
     (ra run-modes "sse_jsonrpc --caps none" "tests/stdlib/net/sse_jsonrpc_test.aln" ("--caps" "none") "ALL_TESTS_PASSED" all)
     (ra run-modes "sse_regress --caps none" "tests/stdlib/net/sse_regress_test.aln" ("--caps" "none") "ALL_TESTS_PASSED" all)
@@ -4289,7 +4547,7 @@
       (o1 o2)))))
 
 ;; Section rows, part 1 of 12, in `all` execution order (see section-table).
-(def- section-rows-1 () (!io !fs !exec !dyn)
+(def- section-rows-1 () (!io !fs !exec !dyn !try)
   (list
     ;; Cross-checks independent conformance transcripts and runs the malformed-input campaign under both heaps.
     (sec "eccqr" '((ra run-modes "ecc_qr conformance" "tests/stdlib/media/ecc_qr_test.aln" strict "ALL_TESTS_PASSED" all)
@@ -4367,7 +4625,7 @@
       (rat run-checked-codec "ws_checked" "tests/stdlib/net/ws_checked_test.aln" "WS_CHECKED_OK ALL_TESTS_PASSED")))))
 
 ;; Section rows, part 1b (os, fastpaths, lsp, mcp, prop, regex), in `all` execution order (see section-rows-chunk).
-(def- section-rows-1b () (!io !fs !exec !dyn)
+(def- section-rows-1b () (!io !fs !exec !dyn !try)
   (list
     (sec "os" run-os)
     ;; Section fastpaths: cross-library fast-path checks, atomic replacement at NAME_MAX, and the deleted-cwd contract.
@@ -4415,7 +4673,7 @@
         ("regex-replace-bytes" "regex-replace-groups" "regex-escape-meta") "REGEX_MEM_OK" (mem 100663296 1073741824 0) (o1 o2))))))
 
 ;; Section rows, part 2 of 12, in `all` execution order (see section-table).
-(def- section-rows-2 () (!io !fs !exec !dyn)
+(def- section-rows-2 () (!io !fs !exec !dyn !try)
   (list
     ;; Section deflate: zero-caps compile check of deflate, its pure suite in every mode and on AArch64, ratios on
     ;; real source, JSON and prose files, the 100 MiB bomb rejected at a 64 KiB cap in under 5 ms, and gzip_checked.
@@ -4564,7 +4822,7 @@
       (rat run-crypto-suite-a64 "webauth_jwks" "tests/crypto/webauth_jwks_test.aln" "WEBAUTH_JWKS_ALL_PASSED")))))
 
 ;; Section sql: zero-caps compile + opt-fallback checks, pure sql & Wave-8S sql_text suites (native/AArch64/Wasm32 compact), and DoS guard.
-(def- section-row-sql () (!io !fs !exec !dyn)
+(def- section-row-sql () (!io !fs !exec !dyn !try)
   (sec "sql" '((rat run-pdf-compiles ("store.sql" "store.sql_text"))
     (ra run-opt-fallback-dual "store.sql_text" "lib/store/sql_text.aln")
     (ra run-modes "sql --strict-types --caps none" "tests/stdlib/data/sql_test.aln" strict "ALL_TESTS_PASSED" all)
@@ -4579,7 +4837,7 @@
       "tests/stdlib/data/sql_dos_time.aln" ("--strict-types" "--caps" "io") "SQL_DOS_OK" (o1 o2)))))
 
 ;; Section http1: zero-caps compile check of http1, pure RFC 9110/9112 + Wave-8C suites, heap bounds, and http1_checked.
-(def- http1-section-row () (!io !fs !exec !dyn)
+(def- http1-section-row () (!io !fs !exec !dyn !try)
   (sec "http1" '((rat run-pdf-compiles ("http.http1"))
     (ra run-modes "http1 --strict-types --caps none" "tests/stdlib/net/http1_test.aln" strict "ALL_TESTS_PASSED" all)
     (rat run-pure-a64 "http1" "tests/stdlib/net/http1_test.aln")
@@ -4592,7 +4850,7 @@
     (rat run-checked-codec "http1_checked" "tests/stdlib/net/http1_checked_test.aln" "HTTP1_CHECKED_OK ALL_TESTS_PASSED"))))
 
 ;; Section template: pure conformance, Wave-8G SWAR/parity suite across native/AArch64/Wasm32 compact, and bomb guards.
-(def- section-row-template () (!io !fs !exec !dyn)
+(def- section-row-template () (!io !fs !exec !dyn !try)
   (sec "template" '((ra run-opt-fallback-dual "text.template (13 @opt-hot)" "lib/text/template.aln")
     (rat run-pdf-compiles ("text.template"))
     (ra run-modes "template --strict-types --caps none" "tests/stdlib/formats/template_test.aln" strict "ALL_TESTS_PASSED" all)
@@ -4608,7 +4866,7 @@
 ;; Section diff: text.diff compiles with zero caps, its pure suite in every mode and on AArch64, the wall-clock
 ;; guard (10000-line files with 100 edits diffed in under 50 ms, adversarial inputs bounded by the limits), and
 ;; the bounded-memory shapes under tight compact Wasm32 --wasm-max-pages caps.
-(def- sec-diff () (!io !fs !exec !dyn)
+(def- sec-diff () (!io !fs !exec !dyn !try)
   (sec "diff" '((ra run-opt-fallback-dual-pinned "text.diff_myers (19 @opt-hot)" "lib/text/diff_myers.aln"
                   "text.diff_myers/run-mm-box,text.diff_myers/lis-loop"
                   "text.diff_myers/run-mm-box,text.diff_myers/lis-loop"
@@ -4629,7 +4887,7 @@
     (ra run-modes "diff_scale --strict-types --caps io" "tests/stdlib/text/diff_scale_test.aln" ("--strict-types" "--caps" "io") "SCALE_OK" (o1 o2)))))
 
 ;; Section rows, part 3 of 12, in `all` execution order (see section-table).
-(def- section-rows-3 () (!io !fs !exec !dyn)
+(def- section-rows-3 () (!io !fs !exec !dyn !try)
   (list
     ;; Section toml: zero-caps compile check of toml, pure TOML v1.0.0 suite in every mode and on AArch64,
     ;; the 1 MiB header + 20,000 lines linear-time DoS guard (< 1 s), and the 16 MB pathological-input heap bound
@@ -4771,7 +5029,7 @@
       (ra run-modes "xml 100k elements in <100 ms" "tests/stdlib/formats/markup/xml_scale_test.aln" ("--strict-types" "--caps" "io") "XML_SCALE_OK" (o2))))))
 
 ;; Section rows, part 4 of 12, in `all` execution order (see section-table).
-(def- section-rows-4 () (!io !fs !exec !dyn)
+(def- section-rows-4 () (!io !fs !exec !dyn !try)
   (list
     ;; Section cidr: strict address and route conformance plus mixed-family native LPM throughput.
     (sec "cidr" '((rat run-pdf-compiles ("cidr")) (ra run-modes "cidr --strict-types --caps none" "tests/cidr_test.aln" strict "ALL_TESTS_PASSED" all)
@@ -4908,7 +5166,7 @@
     (sec "quic" '((rat run-checked-codec "quic_checked" "tests/stdlib/net/quic_checked_test.aln" "QUIC_CHECKED_OK ALL_TESTS_PASSED")))))
 
 ;; Section graphql: zero-caps compile + opt-fallback checks, strict & Wave-8U SWAR/chunk/O(1)-stack suites (native/AArch64/Wasm32 compact), and DoS timing guard.
-(def- section-row-graphql () (!io !fs !exec !dyn)
+(def- section-row-graphql () (!io !fs !exec !dyn !try)
   (sec "graphql" '((rat run-pdf-compiles ("query.graphql"))
     (ra run-opt-fallback-dual "query.graphql" "lib/query/graphql.aln") (ra run-opt-fallback-dual "query.graphql_print" "lib/query/graphql_print.aln")
     (ra run-opt-fallback-dual "query.graphql_validate" "lib/query/graphql_validate.aln")
@@ -4922,7 +5180,7 @@
       ("--strict-types" "--caps" "io") "GQL_DOS_OK" (o1 o2)))))
 
 ;; Section rows, part 5 of 12, in `all` execution order (see section-table).
-(def- section-rows-5 () (!io !fs !exec !dyn)
+(def- section-rows-5 () (!io !fs !exec !dyn !try)
   (list
     ;; Section sketch: standalone strict compilation, functional laws on both targets, and native scale limits.
     (sec "sketch" '((rat run-pdf-compiles ("query.sketch"))
@@ -5070,14 +5328,14 @@
       (ra run-parquet-oracle)))))
 
 ;; The callers of the proved zone-map rules (bench/verify/dw/DwZonePruneProofs.lean), run as part of section dw.
-(def- dw-zone-row () (!io !fs !exec !dyn)
+(def- dw-zone-row () (!io !fs !exec !dyn !try)
   (sec (list "dw" "dw_core") '((ra run-modes "dw zone pruning at its boundaries --strict-types --caps none" "tests/dw/dw_zone_prune_boundary_test.aln" strict
       "PASS dw_zone_prune_boundary_test 2851530 predicates, 748 spans" all)
     (ra run-modes "dw fast paths over the whole integer domain --strict-types" "tests/dw/dw_wide_domain_test.aln" ("--strict-types")
       "PASS dw_wide_domain_test 224 queries, 11629 answers at zone edges" all))))
 
 ;; Section rows, part 6 of 12, in `all` execution order (see section-table).
-(def- section-rows-6 () (!io !fs !exec !dyn)
+(def- section-rows-6 () (!io !fs !exec !dyn !try)
   (list (dw-zone-row)
     ;; Sections dw_hot/dw_suite/dw_core/dw_regress/dw_lake/dw_gpu/dw_codec (all selectable together via umbrella alias "dw"):
     ;; split into 7 sub-suites so parallel CI shards stay well below the 1500s per-suite timeout while preserving exact order.
@@ -5193,7 +5451,7 @@
         ("--strict-types" "--caps" "io,fs" "--args" "(\"image\")") "IMAGE_SCALE_OK" (o2))))))
 
 ;; Section rows, part 6b, in `all` execution order (see section-table).
-(def- section-rows-6b () (!io !fs !exec !dyn)
+(def- section-rows-6b () (!io !fs !exec !dyn !try)
   (list
     ;; SQLite: strict compile, B-tree/DDL hot loops, fixtures, Wave-8N SWAR parity, C oracle, fuzz/scale gates, and sqlite_checked.
     (sec "sqlite" '((rat run-pdf-compiles ("store.sqlite"))
@@ -5248,7 +5506,7 @@
     (sec "pdf" run-pdf)))
 
 ;; Section ann: zero-caps strict compiles of ann.{ann_hnsw,ann_pq,ann}, opaque-index checks, recall/exact oracles, SHA-256 parity, fuzz, fastpaths, and dual-target opt-notes.
-(def- ann-section () (!io !fs !exec !dyn)
+(def- ann-section () (!io !fs !exec !dyn !try)
   (sec "ann" '((r run-catalog-count) (rat run-pdf-compiles ("ann.ann_hnsw" "ann.ann_pq" "ann.ann"))
     (rat run-reject-check "ann_opaque_hnsw.aln" "ann.ann_hnsw hides raw make-hnswindex constructor"
       "(import ann.ann_hnsw :as h)\n(def main () -> int (let ((_x h/make-hnswindex)) 0))\n" "not exported")
@@ -5275,7 +5533,7 @@
        "ann.ann/sq-tile-f32!,ann.ann/mask-le-128,ann.ann/add-col-sq-f32!,ann.ann/init-axpy4-f32!,ann.ann/axpy4-f32!,ann.ann_hnsw/compute-all-norms,ann.ann_hnsw/assign-levels,ann.ann_hnsw/validate-query-batch,ann.ann_hnsw/hb-node,ann.ann_hnsw/hb-greedy,ann.ann_hnsw/hq-greedy-l0,ann.ann_hnsw/l2x4-loop!,ann.ann_hnsw/qform-centered-span!,ann.ann_hnsw/rescore-beam!,ann.ann_pq/best-ball-6,ann.ann_pq/eval-cw-seq!,ann.ann_pq/eval-cw-leaf!,ann.ann_pq/soa-set4!,ann.ann_pq/soa-acc4!,ann.ann_pq/soa-acc4p!,ann.ann_pq/soa-acc1!,ann.ann_pq/soa-cols!,ann.ann_pq/le-mask,ann.ann_pq/assign-soa!,ann.ann_pq/assign-slab!,ann.ann_pq/kmpp-min!,ann.ann_pq/lloyd-step,ann.ann_pq/merge-adc-chunk!,ann.ann_pq/rescore-raw!,ann.ann_pq/fill-query-balls!,ann.ann_pq/finish-balls!,ann.ann_pq/ff-update-mind!,ann.ann_pq/fill-raw-norms!")))))
 
 ;; Section rows, part 7 of 12, in `all` execution order (see section-table).
-(def- section-rows-7 () (!io !fs !exec !dyn)
+(def- section-rows-7 () (!io !fs !exec !dyn !try)
   (list
     ;; Section fft: zero-caps strict compile of num.fft, pure suite in every mode and on AArch64, plus NumPy oracle.
     (sec "fft" '((r run-marker-check "fft compiles with --caps none --strict-types -O2"
@@ -5523,7 +5781,7 @@
             t1))))))
 
 ;; Section rows, part 8 of 12, in `all` execution order (see section-table).
-(def- section-rows-8 () (!io !fs !exec !dyn)
+(def- section-rows-8 () (!io !fs !exec !dyn !try)
   (list
     ;; Runs the pure tokenizer suite, no-capability compile checks, and optional live reference.
     (sec "bpe" '((rat run-pdf-compiles ("bpe"))
@@ -5650,7 +5908,7 @@
       (rat run-xlsx-oracle)))))
 
 ;; Section rows, part 9 of 12, in `all` execution order (see section-table).
-(def- section-rows-8b () (!io !fs !exec !dyn)
+(def- section-rows-8b () (!io !fs !exec !dyn !try)
   (list
     ;; Section raster: zero-caps strict compiles of all 8 modules, deterministic conformance suite (all modes + AArch64),
     ;; real bench SVG + TrueType PNG round-trip, crafted hostile + 50,000-mutant fuzz gates (-O2 & GC64K),
@@ -5682,8 +5940,7 @@
       (rat run-pure-a64 "gif_webp" "tests/stdlib/media/gif_webp_test.aln") (rat run-webp-budget-alloc)
       (ra run-modes "gif_webp_hostile crafted bombs + 60,000 mutants --strict-types --caps none" "tests/stdlib/media/gif_webp_hostile_test.aln" strict
         "IMAGE_FUZZ_OK" all)
-      (rat run-pure-a64-marker "gif_webp_hostile" "tests/stdlib/media/gif_webp_hostile_test.aln" "IMAGE_FUZZ_OK") (ra run-gif-oracle-mode o2 "main")
-      (ra run-gif-oracle-mode o1 "main-fast") (ra run-gif-oracle-mode o2gc "main-fast") (rat run-gif-oracle-a64) (rat run-named-checked-codec "gif_checked")
+      (rat run-pure-a64-marker "gif_webp_hostile" "tests/stdlib/media/gif_webp_hostile_test.aln" "IMAGE_FUZZ_OK") (ra run-gif-oracle) (rat run-gif-oracle-a64) (rat run-named-checked-codec "gif_checked")
       (rat run-named-checked-codec "webp_checked") (ra run-opt-fallback-dual "webp_pixels" "lib/webp_mods/webp_pixels.aln")
       (ra run-opt-fallback-dual "webp_vp8_decode" "lib/webp_mods/webp_vp8_decode.aln") (ra run-opt-fallback-dual "webp_vp8_enc" "lib/webp_mods/webp_vp8_enc.aln")))
     (only "gif_checked" '((rat run-named-checked-codec "gif_checked")))
@@ -5729,7 +5986,7 @@
       (rat run-raft-hostile-a64) (rt run-raft-c-sanitizer)))))
 
 ;; Section rows, part 10 of 12, in `all` execution order (see section-table).
-(def- section-rows-9 () (!io !fs !exec !dyn)
+(def- section-rows-9 () (!io !fs !exec !dyn !try)
   (list
     ;; Runs zero-caps strict compiles of {bech32,argon2,noise,age}, standards vectors with SHA-256 parity across all modes + AArch64, and hostile bombs + mutation fuzzing.
     (sec "cryptoproto" '((rat run-pdf-compiles ("bech32" "argon2" "noise" "age"))
@@ -5823,7 +6080,7 @@
       (rat run-pure-a64 "macho_checked" "tests/stdlib/checked/macho_checked_test.aln") (rat run-pure-wasm32-compact "macho_checked" "tests/stdlib/checked/macho_checked_test.aln")))))
 
 ;; Section rows, part 11 of 12, in `all` execution order (see section-table).
-(def- section-rows-9b () (!io !fs !exec !dyn)
+(def- section-rows-9b () (!io !fs !exec !dyn !try)
   (list
     ;; Section ogg_checked: checked RFC 3533 Ogg anti-CVE codec conformance on x86-64, AArch64, and Wasm32 compact.
     (sec "ogg_checked" '((ra run-modes "ogg_checked --strict-types --caps none" "tests/stdlib/checked/ogg_checked_test.aln" strict "OGG_CHECKED_OK ALL_TESTS_PASSED" all)
@@ -5919,7 +6176,7 @@
 
 ;; Section jsonschema: zero-caps strict compiles of JSON Schema, JSON Patch, and JMESPath, compliance/property/Wave-8F
 ;; SWAR parity across all modes, AArch64, and Wasm32 compact/no-tail-call, regressions, and hostile fuzzing.
-(def- section-row-jsonschema () (!io !fs !exec !dyn)
+(def- section-row-jsonschema () (!io !fs !exec !dyn !try)
   (sec "jsonschema" '((rat run-pdf-compiles
                         ("jtools.jsonpatch" "jsonschema_format" "jsonschema_dfa" "jsonschema_compile" "jsonschema_fast" "jsonschema" "query.jmespath_parse" "query.jmespath"))
     (ra run-opt-fallback-dual "jsonschema_fast (13 @opt-hot)" "lib/document_mods/jsonschema_fast.aln")
@@ -5965,7 +6222,7 @@
       "ALL_TESTS_PASSED"))))
 
 ;; Section datalog: zero-caps compiles, opt-fallback dual checks, oracle + Wave-8H SWAR/O(1)-stack suites, and hostile fuzz.
-(def- datalog-section-row () (!io !fs !exec !dyn)
+(def- datalog-section-row () (!io !fs !exec !dyn !try)
   (sec "datalog" '((r run-catalog-count)
     (rat run-pdf-compiles
       ("query.datalog_ast" "query.datalog_parse" "query.datalog_arena" "query.datalog_agg" "query.datalog_eval" "query.datalog" "query.unify"))
@@ -5983,7 +6240,7 @@
     (rat run-datalog-hostile-a64))))
 
 ;; Section rows, part 12 of 12, in `all` execution order (see section-table).
-(def- section-rows-10 () (!io !fs !exec !dyn)
+(def- section-rows-10 () (!io !fs !exec !dyn !try)
   (append
    (list
     ;; Section vision: zero-caps strict compiles of all 5 modules, deterministic conformance & seq==par parity across
@@ -5999,7 +6256,7 @@
       (rat run-pure-a64 "vision_regress" "tests/stdlib/media/vision_regress_test.aln") (rat vision-harris-mem) (ra run-vision-oracle)
       (ra run-modes "vision_hostile crafted + 4k mutants --strict-types --caps io,try" "tests/stdlib/media/vision_hostile_test.aln"
         ("--strict-types" "--caps" "io,try") "ALL_TESTS_PASSED" all)
-      (rat run-caps-a64 "vision_hostile" "tests/stdlib/media/vision_hostile_test.aln" "io,try") (ra run-vision-fuzz50k o2) (ra run-vision-fuzz50k o2gc)))
+      (rat run-caps-a64 "vision_hostile" "tests/stdlib/media/vision_hostile_test.aln" "io,try") (ra run-vision-fuzz50k (o2 o2gc))))
     ;; Verifies exact grid/road optimality oracles (pinned SHA-256) and 60,000 hostile fuzz trials for pathfind.
     (sec "pathfind" '((rat run-pdf-compiles ("query.pathfind_limits" "query.pathfind_grid" "query.pathfind_road" "query.pathfind"))
       (ra run-modes "pathfind exact optimality oracles --strict-types --caps none" "tests/stdlib/data/pathfind_test.aln" strict
@@ -6092,7 +6349,7 @@
    (media-section-rows (media-parts))))
 
 ;; Section rows, part 13 of 13: Wave U1 + U2 + U3 headless OS libraries (lib/os/svc_mods/, net_mods/, ui_mods/, virtio_mods/).
-(def- section-rows-11 () (!io !fs !exec !dyn)
+(def- section-rows-11 () (!io !fs !exec !dyn !try)
   (list
     (sec "os_svc" '((ra run-modes "os.calendar headless suite" "tests/os/svc/test_os_calendar.aln" ("--caps" "io") "ALL_TESTS_PASSED" all)
       (ra run-modes "os.a11y headless suite" "tests/os/svc/test_os_a11y.aln" ("--caps" "io") "ALL_TESTS_PASSED" all)
@@ -6144,7 +6401,7 @@
 
 ;; Section x509: zero-caps strict compiles of all 8 modules, pure suite, ML-DSA/SSH PQ interop suite, hostile+fuzz suite,
 ;; and live CA/OpenSSL/SSH oracle.
-(def run-x509 ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+(def run-x509 ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
   (->> tally
     (run-pdf-compiles repo-dir alien tmp-dir (list "pem" "x509_crypto" "x509_ext" "x509_name" "x509_verify" "x509_rsa" "x509" "x509_pqc"))
     (run-modes repo-dir alien "pqc_x509 ML-DSA X.509 vs OpenSSL --strict-types"
@@ -6168,7 +6425,7 @@
     (run-checked-codec repo-dir alien tmp-dir "x509_checked" "tests/stdlib/net/x509_checked_test.aln" "X509_CHECKED_OK ALL_TESTS_PASSED")))
 
 ;; Checks the same tiktoken rank tables and spans across every build and target.
-(def run-bpe-oracle ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+(def run-bpe-oracle ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec !try)
   (let* ((env (sh/getenv "ALIEN_PYTHON_BIN"))
          (python
            (cond
@@ -6395,11 +6652,11 @@
     "snappy_checked" "sqlite_checked" "stack_depth" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa"))))
 
 ;; True iff every section argument in xs is a recognized section name (O(S + A)).
-(def all-valid-sections-p (xs) (!io !fs !exec !dyn)
+(def all-valid-sections-p (xs) (!io !fs !exec !dyn !try)
   (valid-sections-in-idx-p xs (index-section-rows (section-table)) t))
 
 ;; Runs each section name in xs sequentially, building the section index once (O(S + A)).
-(def run-sections (repo-dir alien tmp-dir xs tally) (!io !fs !exec !dyn)
+(def run-sections (repo-dir alien tmp-dir xs tally) (!io !fs !exec !dyn !try)
   (let* ((rows (section-table))
          (idx (index-section-rows rows)))
     (run-sections-with repo-dir alien tmp-dir xs rows idx tally)))
@@ -6705,7 +6962,7 @@
 
 ;; Runs a parent-spawned `--inner-chunk <1..N> <section> ...` worker; any missing, malformed, out-of-range or
 ;; oversized chunk id or a missing section is a usage error (exit 2), never a fallback to the whole table.
-(def- run-inner-chunk ((args (list str))) (!io !fs !exec !dyn)
+(def- run-inner-chunk ((args (list str))) (!io !fs !exec !dyn !try)
   (let ((cid (if (and (pairp args) (pairp (cdr args))) (parse-chunk-id (car args)) nil)))
     (if (null cid)
       (progn
@@ -6764,7 +7021,7 @@
 
 ;; Runs the requested library suite section(s) and prints the summary; returns 0 when nothing failed, 1 on a failure and 2
 ;; on a usage error. When cid > 0, only the requested chunk is constructed for O(1) worker setup.
-(def- run-inner ((args (list str)) (cid i64)) (!io !fs !exec !dyn)
+(def- run-inner ((args (list str)) (cid i64)) (!io !fs !exec !dyn !try)
   (let* ((sections (if (pairp args) args (list "all")))
          (rows (if (fx> cid 0) (section-rows-chunk cid) (section-table)))
          (idx (index-section-rows rows))
