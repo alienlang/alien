@@ -1,0 +1,570 @@
+;;; ext/ml/rt_aln/cuda/cuda_quant_core.aln -- Shared Pure-Alien foundation of the CUDA quant runtime: the driver trait,
+;;; wire parsing, tensor checks, IEEE-754 range checks and the one place that launches a kernel.
+;;;
+;;; Runtime boundary. No module of this family calls a driver or stores a callback. The runtime's state type implements the
+;;; trait QuantDriver, and quant-op performs one named op. It is a trait and not a table of closures because the compiler
+;;; rejects the dynamic calls inside the PTX emitters in any program that stores an effectful closure, and the core has to
+;;; link this module and those emitters into one binary. The instance decides the effects, so a mock can stay pure while a
+;;; driver uses FFI. An instance must raise on an op it does not know.
+;;;
+;;; Every op of the family goes through drv, and nothing else calls quant-op. A status after which CUDA cannot go on poisons the
+;;; session there, and a poisoned session performs no further op but poisoned: drv answers in the driver's place. A buffer that a
+;;; verb would free then stays with the session, whose teardown owns it.
+;;;
+;;; Pointers, streams, events, functions and handles are exact unsigned 64-bit integers, and 0 is null. 0 is truthy in
+;;; Alien, so every null check here compares with 0. An op returns one of three things.
+;;;
+;;; Queries, which return a plain value:
+;;;   is-cuda loaded is-mock poisoned capturing side-stream   () -> bool. capturing is a capture that this runtime began,
+;;;                             side-stream a compute stream other than the default one
+;;;   capture-state ()          negative after a stream fault, 0 when idle, positive during any capture
+;;;   capturing-gid ()          graph id of the capture, or 0
+;;;   cc-major sms sm-arch ()   compute capability, SM count (nil when unknown) and a name such as "sm_90"
+;;;   stream cublaslt ()        compute stream and cuBLASLt handle, 0 when there is none
+;;;   cublas-init cublas-gemm-ex-init has-memset-d32 ()   -> bool
+;;;   env (name)                setting or nil
+;;;   tensor-get (handle)       TensorSlot or nil; tensor-forbidden (slot) is true for mmap, kv-pool and Metal storage
+;;;   subsys-get (key), subsys-put (key value)   session-owned state of this family; nil when unset
+;;;   host-f64s host-bytes (slot)   values of a host tensor; host-write-f64s (slot values) rounds each value once
+;;;   dtoh-i32 (ptr n) and dtoh-u32 (ptr n) drain the stream first and return a list of n integers, or the status of a failed
+;;;                             drain or copy, or nil
+;;;   st-file (id) and st-lookup (file name)   safetensors file and tensor record, or nil
+;;;   poison st-count capture-failed   actions whose value is not used
+;;;   tensor-free (handle), ws-release (key)   drain the users of a buffer and free it: nil or 0 once it is free, else the CUresult
+;;;                             of the failed drain, which leaves the buffer allocated
+;;;
+;;; Driver calls, which return the CUresult or cuBLAS status, 0 for success. Any other value is a failure. After a failed wait
+;;; queued work may still use any buffer, so every status of stream-sync, join-streams, st-wait-bufs, tensor-free, ws-release and
+;;; the two dtoh ops but 0 and 900 poisons the session. 900 says that a capture runs and that the op waited for nothing and
+;;; changed nothing:
+;;;   launch-ptx (fn gx gy gz bx by bz smem stream specs)   specs is a list of (kind value) in PTX order
+;;;   func-attr (module entry attribute value)
+;;;   memset-d32-async (ptr value count stream), stream-sync (stream), join-streams (), st-wait-bufs ()
+;;;   event-record (event stream), stream-wait-event (stream event flags)
+;;;   htod-f32 htod-u16 htod-u32 htod-i32 (ptr values stream)   f32 and the integer types take lists of bit patterns
+;;;   sgemm (opA opB m n k alpha A lda B ldb beta C ldc tf32 stream), hessian-accum (x h m k stream)
+;;;   cublaslt-i8-gemm-try (m n k a w out stream heuristics)   nil when this shape has no cuBLASLt plan
+;;;
+;;; Services, which return (ok . value), (err . RtErr) or (err . CUresult). A fatal status must arrive as the CUresult or as
+;;; the code ERR_SESSION_POISONED, because no text is searched for it. A wait that fails inside a service must arrive as that code
+;;; too, because only the driver can tell it from another failure:
+;;;   ptx-get-fn (module entry)   loads the module once. cuda-quant-ptx-modules names the emitter behind each module key
+;;;   tensor-alloc (dtype shape cuda) and tensor-alloc-ex (dtype numel extra-words cuda)   a handle. The slot of
+;;;                             the second one has numel elements, and its nbytes covers the extra 32-bit words behind them too
+;;;   ws-acquire (key bytes)      device memory of the session. A larger request under a live key drains its users and replaces
+;;;                             it. The old buffer is gone even when the new allocation fails, but not after (err . 900).
+;;;                             Freeing it drains the auxiliary stream too while an NVFP4 dequantization is recorded
+;;;   stream-create event-create (flags), capture-slots (handles), capture-stream-ws (bytes)
+;;;   cublaslt-init (), cublaslt-i8-gemm (m n k a w out stream capturing)
+;;;   ensure-sibling-modules (keys), op-qgemm (mode slots m n k)
+;;;   fp4-gemv-m1-fast (blocks...) and fp8-lt-entry (m n k)   nil when the fast path does not apply
+;;;   fp8-lt-run fp8-lt-warmup fp8-lt-gemm
+;;;   st-check-size (file tensor), st-read (file tensor offset bytes kind), st-upload, st-upload-strided
+
+(module cuda_quant_core
+  (export QuantDriver quant-op
+          RtErr make-rterr rterr-p rterr-code rterr-msg rterr ok-p err-p okay
+          TensorSlot make-tensorslot tensorslot-p tensorslot-handle tensorslot-dtype
+          tensorslot-numel tensorslot-nbytes tensorslot-shape tensorslot-is-cuda
+          tensorslot-host-ptr tensorslot-dev-ptr tensorslot-pinned
+          dtype-size dtype-from-str
+          fatal-status? drv settled ask rt-stream rt-poisoned? rt-capturing? rt-sms service maybe-service cu-bad? drv!
+          values? read-words host-values tensor-of
+          capture-err refused? tensor-alloc! ws-acquire! ws-release! ws-grow!
+          sub-get sub-put! sm80? sm-num u64?
+          arg-i64 arg-u64 parse-i32 parse-f64-strict parse-f32-strict arg-tensor slots-of ints-of floats-of
+          a present? dev num dt-of same? handles-of verb-names verb-row
+          int-mod nth-or slice-list words-of pick-words ptr-w raw-ptr-w u32-w i32-w u64-w i64-w f32-w ptrs-of
+          operand? room? aligned? fits? exact? overlap? overlap-any? overlap-pair? prod-ok? ceil-div
+          f32-round f32-bits-finite-p f32-finite? f32-pos? f32-nonneg? f32->bf16-bits
+          plan-err launch launch! launch-all resolve-all ensure-module!)
+
+  ;; The runtime as this family sees it: one entry point that performs a named op.
+  (trait (QuantDriver rt !e)
+    (quant-op ((x rt) (op sym) (args any)) -> any !e))
+
+  ;; One runtime error: a stable wire code plus the exact human message.
+  (struct RtErr (code str) (msg str))
+
+  ;; Tensor descriptor of the core's table. nbytes covers the whole allocation, pointers are 0 when absent.
+  (struct TensorSlot
+    (handle int) (dtype int) (numel int) (nbytes int) (shape any)
+    (is-cuda bool) (host-ptr int) (dev-ptr int) (pinned bool))
+
+  ;; Wire dtype names in code order: f32 is 0 and u8 is 9.
+  (def- dtype-names () -> any (list "f32" "f64" "i32" "u32" "i64" "u64" "bool" "f16" "bf16" "u8"))
+  ;; Byte size of a dtype code, 0 when the code is unknown.
+  (def dtype-size ((dt any)) -> any
+    (cond
+      ((or (= dt 0) (= dt 2) (= dt 3)) 4)
+      ((or (= dt 1) (= dt 4) (= dt 5)) 8)
+      ((or (= dt 7) (= dt 8)) 2)
+      ((or (= dt 6) (= dt 9)) 1)
+      (t 0)))
+  ;; Position of s in xs, or -1.
+  (def- index-of ((xs any) (s any) (i any)) -> any
+    (cond
+      ((null xs) -1)
+      ((equal (car xs) s) i)
+      (t (index-of (cdr xs) s (+ i 1)))))
+  ;; Code for a wire dtype name, or -1 when the name is unknown.
+  (def dtype-from-str ((s any)) -> any (index-of (dtype-names) s 0))
+
+  ;; Error half of a (pair sym any) result.
+  (def rterr ((code any) (msg any)) -> any (cons 'err (make-rterr code msg)))
+  ;; Success without a reply payload.
+  (def okay () -> any (cons 'ok ""))
+  ;; True when a result pair carries a value.
+  (def ok-p ((r any)) -> any (and (pairp r) (eq (car r) 'ok)))
+  ;; True when a result pair carries an RtErr.
+  (def err-p ((r any)) -> any (and (pairp r) (eq (car r) 'err)))
+
+  ;; True for a CUresult after which every later CUDA call of the process fails too: a driver or context that is gone, an
+  ;; uncorrectable ECC or NVLink error, a contained device error, any exception inside a kernel, and an unknown error.
+  (def fatal-status? ((r any)) -> any
+    (and (integerp r) (not (null (member r (list 4 214 220 226 700 702 709 710 714 715 716 717 718 719 721 999))))))
+  ;; Kind of an op. A query and a note carry no status. An op without a kind here is a driver call, so none escapes the check.
+  (def- op-kind ((op sym)) -> any
+    (case op
+      ((stream cublaslt capturing-gid) 'number)
+      ((capture-state) 'state)
+      ((is-cuda loaded is-mock capturing side-stream cc-major sms sm-arch cublas-init cublas-gemm-ex-init has-memset-d32 env tensor-get
+        tensor-forbidden subsys-get subsys-put host-f64s host-bytes host-write-f64s st-file st-lookup fp8-lt-entry st-count capture-failed
+        poison) 'query)
+      ((stream-sync join-streams st-wait-bufs) 'wait)
+      ((dtoh-i32 dtoh-u32) 'read)
+      ((tensor-free ws-release) 'action)
+      ((ptx-get-fn tensor-alloc tensor-alloc-ex ws-acquire stream-create event-create capture-slots capture-stream-ws cublaslt-init
+        cublaslt-i8-gemm ensure-sibling-modules op-qgemm fp4-gemv-m1-fast fp8-lt-run fp8-lt-warmup fp8-lt-gemm st-check-size st-read
+        st-upload st-upload-strided) 'service)
+      (else 'call)))
+  ;; What a poisoned session gives instead of asking the driver: no object, a faulted stream, or a failure.
+  (def- dead-reply ((op sym)) -> any
+    (case (op-kind op)
+      ((number) 0) ((state) -1) ((query action) nil) ((service) (rterr "ERR_SESSION_POISONED" "session is poisoned")) (else 'refused)))
+  ;; True when an op of a kind that waits for queued work says that it could not. Such work may still use its buffers, whatever
+  ;; the status is. Only 900 is harmless: a stream under capture refuses the wait, and the buffers stay as they are.
+  (def- failed-wait? ((kind sym) (r any)) -> any
+    (and (not (equal r 900))
+         (case kind ((wait) (cu-bad? r)) ((action) (not (freed? r))) ((read) (and (integerp r) (cu-bad? r))) (else nil))))
+  ;; True when a tensor-free or ws-release freed its buffer.
+  (def- freed? ((r any)) -> any (or (null r) (equal r 0)))
+  ;; True when a reply says that the session cannot go on.
+  (def- fatal-reply? ((op sym) (r any)) -> any
+    (let ((kind (op-kind op)) (x (if (err-p r) (cdr r) r)))
+      (cond
+        ((or (eq kind 'number) (eq kind 'state) (eq kind 'query)) nil)
+        ((or (fatal-status? x) (failed-wait? kind r)) t)
+        (t (and (rterr-p x) (equal (rterr-code x) "ERR_SESSION_POISONED"))))))
+  ;; The only way from this family to the driver.
+  (def (drv rt !e :where (QuantDriver rt !e)) ((st rt) (op sym) (args any)) -> any !e
+    (if (rt-poisoned? st) (dead-reply op)
+      (let ((r (quant-op st op args)))
+        (if (and (fatal-reply? op r) (not (rt-poisoned? st))) (quant-op st 'poison nil) nil)
+        r)))
+  ;; The result of a verb. A session that got poisoned on the way never reports success.
+  (def (settled rt !e :where (QuantDriver rt !e)) ((st rt) (r any)) -> any !e
+    (if (rt-poisoned? st) (rterr "ERR_SESSION_POISONED" (if (err-p r) (rterr-msg (cdr r)) "session is poisoned")) r))
+  ;; Value of a query without arguments.
+  (def (ask rt !e :where (QuantDriver rt !e)) ((st rt) (op sym)) -> any !e (drv st op nil))
+  ;; Compute stream of the session. 0 is CUDA's default stream and valid.
+  (def (rt-stream rt !e :where (QuantDriver rt !e)) ((st rt)) -> any !e (ask st 'stream))
+  ;; True once an unrecoverable driver failure poisoned the session.
+  (def (rt-poisoned? rt !e :where (QuantDriver rt !e)) ((st rt)) -> any !e (quant-op st 'poisoned nil))
+  ;; True while a CUDA Graph capture of this runtime is open.
+  (def (rt-capturing? rt !e :where (QuantDriver rt !e)) ((st rt)) -> any !e (ask st 'capturing))
+  ;; Gate for a step that must not run while the stream is captured, by this runtime or by the caller: nil when it is idle, else
+  ;; the error. That is cold during a capture. A stream fault poisons the session.
+  (def (capture-err rt !e :where (QuantDriver rt !e)) ((st rt) (cold any)) -> any !e
+    (let ((cap (ask st 'capture-state)))
+      (cond
+        ((or (not (integerp cap)) (< cap 0))
+         (let () (ask st 'poison) (rterr "ERR_SESSION_POISONED" "CUDA stream fault detected")))
+        ((or (> cap 0) (rt-capturing? st)) cold)
+        (t nil))))
+  ;; True when r is the refusal cold of capture-err.
+  (def refused? ((r any) (cold any)) -> any (and (err-p r) (equal (rterr-msg (cdr r)) (rterr-msg (cdr cold)))))
+  ;; SM count with the fallback of 108 for a device that does not report a plausible one.
+  (def (rt-sms rt !e :where (QuantDriver rt !e)) ((st rt)) -> any !e
+    (let ((n (ask st 'sms))) (if (or (null n) (< n 1) (>= n 4096)) 108 n)))
+  ;; Session state of this family under key, or nil.
+  (def (sub-get rt !e :where (QuantDriver rt !e)) ((st rt) (key any)) -> any !e (drv st 'subsys-get (list key)))
+  ;; Stores session state of this family.
+  (def (sub-put! rt !e :where (QuantDriver rt !e)) ((st rt) (key any) (v any)) -> any !e
+    (drv st 'subsys-put (list key v)))
+  ;; A reply of a service as (ok . value) or (err . RtErr). Anything else fails closed.
+  (def- service-reply ((op sym) (r any)) -> any
+    (cond
+      ((or (ok-p r) (and (err-p r) (rterr-p (cdr r)))) r)
+      ((and (err-p r) (integerp (cdr r))) (rterr "ERR_CUDA" (cat "CUDA quant: " (str op) " failed: " (str (cdr r)))))
+      (t (rterr "ERR_INTERNAL" (cat "CUDA quant: malformed driver reply to " (str op))))))
+  ;; Result of a service.
+  (def (service rt !e :where (QuantDriver rt !e)) ((st rt) (op sym) (args any)) -> any !e (service-reply op (drv st op args)))
+  ;; Result of a service that may decline with nil.
+  (def (maybe-service rt !e :where (QuantDriver rt !e)) ((st rt) (op sym) (args any)) -> any !e
+    (let ((r (drv st op args))) (if (null r) nil (service-reply op r))))
+  ;; True unless a driver call returned the integer 0. A missing status is a failure too.
+  (def cu-bad? ((r any)) -> any (not (and (integerp r) (= r 0))))
+  ;; One driver call as a result pair, with msg as the text of an ERR_CUDA failure.
+  (def (drv! rt !e :where (QuantDriver rt !e)) ((st rt) (op sym) (args any) (msg any)) -> any !e
+    (if (cu-bad? (drv st op args)) (rterr "ERR_CUDA" msg) (okay)))
+  ;; True when xs is a list of exactly n values of a kind: bytes, integers or f64 numbers.
+  (def values? ((xs any) (n any) (kind sym)) -> any
+    (if (not (pairp xs)) (and (null xs) (= n 0))
+      (let ((x (car xs)))
+        (and (> n 0) (if (eq kind 'f64) (f64p x) (and (integerp x) (or (eq kind 'int) (and (>= x 0) (<= x 255))))) (values? (cdr xs) (- n 1) kind)))))
+  ;; n integers from device memory, or nil when the driver returned anything else.
+  (def (read-words rt !e :where (QuantDriver rt !e)) ((st rt) (op sym) (ptr any) (n any)) -> any !e
+    (let ((xs (drv st op (list ptr n)))) (if (values? xs n 'int) xs nil)))
+  ;; Values of a host tensor as (ok . list), one for each element.
+  (def (host-values rt !e :where (QuantDriver rt !e)) ((st rt) (op sym) (x any)) -> any !e
+    (let ((xs (drv st op (list x))))
+      (if (values? xs (tensorslot-numel x) (if (eq op 'host-bytes) 'byte 'f64)) (cons 'ok xs)
+        (rterr "ERR_INTERNAL" (cat "CUDA quant: malformed driver reply to " (str op))))))
+  ;; Tensor behind a handle above 0, or nil.
+  (def (tensor-of rt !e :where (QuantDriver rt !e)) ((st rt) (h any)) -> any !e
+    (let ((x (drv st 'tensor-get (list h)))) (if (tensorslot-p x) x nil)))
+
+  ;; True for an exact unsigned 64-bit integer.
+  (def u64? ((v any)) -> any (and (integerp v) (>= v 0) (<= v 18446744073709551615)))
+  ;; Reply of a service that must yield a usable address or handle: null is an error with the given code and text.
+  (def- nonnull-reply ((op sym) (reply any) (code any) (msg any)) -> any
+    (let ((r (service-reply op reply)))
+      (if (and (ok-p r) (not (and (u64? (cdr r)) (> (cdr r) 0)))) (rterr code msg) r)))
+  ;; Result of such a service.
+  (def- (nonnull rt !e :where (QuantDriver rt !e)) ((st rt) (op sym) (args any) (code any) (msg any)) -> any !e
+    (nonnull-reply op (drv st op args) code msg))
+  ;; Allocates a tensor and returns (ok . handle) with a handle above 0.
+  (def (tensor-alloc! rt !e :where (QuantDriver rt !e)) ((st rt) (dt any) (n any) (cuda any)) -> any !e
+    (nonnull st 'tensor-alloc (list dt (list n) cuda) "ERR_OOM" "tensor allocation returned a null handle"))
+  ;; Device memory under key, as (ok . address) with an address above 0.
+  (def (ws-acquire! rt !e :where (QuantDriver rt !e)) ((st rt) (key any) (bytes any)) -> any !e
+    (nonnull st 'ws-acquire (list key bytes) "ERR_OOM" (cat key " allocation returned a null address")))
+  ;; Frees the device memory under key. The session forgets it only once it is free, so a refused release can run again.
+  (def (ws-release! rt !e :where (QuantDriver rt !e)) ((st rt) (key any)) -> any !e
+    (let ((r (drv st 'ws-release (list key))))
+      (cond
+        ((rt-poisoned? st) (rterr "ERR_SESSION_POISONED" (cat key " release failed")))
+        ((freed? r) (let () (sub-put! st key nil) (okay)))
+        (t (rterr "ERR_DIST_TIMEOUT" (cat key " release failed"))))))
+  ;; Buffer under key with at least need bytes, as (ok . address). It grows to max(need, least) and never shrinks. cold reports
+  ;; a refused growth during any capture. A growth first drains the stream, whose queued work may still use the old buffer. The
+  ;; session forgets that buffer only when the driver freed it, which it does before it allocates the new one.
+  (def (ws-grow! rt !e :where (QuantDriver rt !e)) ((st rt) (key any) (need any) (least any) (cold any)) -> any !e
+    (let ((cur (sub-get st key)))
+      (cond
+        ((and (not (null cur)) (>= (nth-or cur 1 0) need)) (cons 'ok (car cur)))
+        ((= need 0) (cons 'ok 0))
+        (t (let* ((bytes (if (< need least) least need)) (busy (capture-err st cold))
+                  (d (cond ((not (null busy)) busy)
+                           ((or (null cur) (not (cu-bad? (drv st 'stream-sync (list (rt-stream st)))))) (okay))
+                           (t (rterr "ERR_DIST_TIMEOUT" (cat key " drain failed"))))))
+             (if (err-p d) d (ws-replace! st key bytes)))))))
+  ;; Asks for new memory under key behind a drained stream.
+  (def- (ws-replace! rt !e :where (QuantDriver rt !e)) ((st rt) (key any) (bytes any)) -> any !e
+    (let ((reply (drv st 'ws-acquire (list key bytes))))
+      (if (equal reply '(err . 900)) (rterr "ERR_DIST_TIMEOUT" (cat key " drain failed"))
+        (let ((r (nonnull-reply 'ws-acquire reply "ERR_OOM" (cat key " allocation returned a null address"))))
+          (sub-put! st key (if (ok-p r) (list (cdr r) bytes) nil))
+          r))))
+
+  ;; Number in an architecture name "sm_<n>", or -1.
+  (def sm-num ((s any)) -> any
+    (if (and (stringp s) (>= (len s) 4) (string-eq-at s 0 "sm_"))
+      (let ((v (parse-digits s 3 (len s) 0)))
+        (if (or (null v) (> v 2147483647)) -1 v))
+      -1))
+  ;; True on a real device with sm_80 or newer, the floor of every kernel family.
+  (def (sm80? rt !e :where (QuantDriver rt !e)) ((st rt)) -> any !e
+    (and (ask st 'is-cuda) (ask st 'loaded) (not (ask st 'is-mock)) (>= (sm-num (ask st 'sm-arch)) 80)))
+
+  ;; Remainder of x >= 0 by d > 0 at any width. fxmod raises from 2^60 on.
+  (def int-mod ((x any) (d any)) -> any (- x (* d (/ x d))))
+  ;; List element i, or a fallback when the index is outside the list.
+  (def nth-or ((xs any) (i any) (fallback any)) -> any
+    (cond
+      ((or (< i 0) (null xs)) fallback)
+      ((= i 0) (car xs))
+      (t (nth-or (cdr xs) (- i 1) fallback))))
+  ;; List element i, or nil. The slot helpers below take a tensor list and an index in wire order.
+  (def a ((xs any) (i any)) -> any (nth-or xs i nil))
+  ;; True when tensor i is present.
+  (def present? ((s any) (i any)) -> any (not (null (a s i))))
+  ;; Device address of tensor i, 0 when absent.
+  (def dev ((s any) (i any)) -> any (let ((x (a s i))) (if (null x) 0 (tensorslot-dev-ptr x))))
+  ;; Element count of tensor i, -1 when absent.
+  (def num ((s any) (i any)) -> any (let ((x (a s i))) (if (null x) -1 (tensorslot-numel x))))
+  ;; Dtype of tensor i, -1 when absent.
+  (def dt-of ((s any) (i any)) -> any (let ((x (a s i))) (if (null x) -1 (tensorslot-dtype x))))
+  ;; True when both slots name one tensor, which an in-place output may.
+  (def same? ((s any) (i any) (j any)) -> any
+    (let ((x (a s i)) (y (a s j)))
+      (and (not (null x)) (not (null y)) (= (tensorslot-handle x) (tensorslot-handle y)))))
+  ;; Handles of tensors, 0 for an absent one.
+  (def handles-of ((s any)) -> any
+    (if (null s) nil (cons (if (null (car s)) 0 (tensorslot-handle (car s))) (handles-of (cdr s)))))
+  ;; Verb names of a table whose rows start with the name.
+  (def verb-names ((rows any)) -> any (if (null rows) nil (cons (car (car rows)) (verb-names (cdr rows)))))
+  ;; Row of a verb, or nil.
+  (def verb-row ((rows any) (name any)) -> any
+    (cond ((null rows) nil) ((equal (car (car rows)) name) (car rows)) (t (verb-row (cdr rows) name))))
+  ;; The list after its first n elements.
+  (def- drop-list ((xs any) (n any)) -> any (if (or (<= n 0) (null xs)) xs (drop-list (cdr xs) (- n 1))))
+  ;; First n elements in reverse, on top of acc.
+  (def- take-rev ((xs any) (n any) (acc any)) -> any
+    (if (or (<= n 0) (null xs)) acc (take-rev (cdr xs) (- n 1) (cons (car xs) acc))))
+  ;; Elements lo to lo + n - 1, in time linear in lo + n.
+  (def slice-list ((xs any) (lo any) (n any)) -> any (reverse (take-rev (drop-list xs lo) n nil)))
+
+  ;; Decimal digits of s from i to n as an integer, or nil. Reading stops above the u64 range, so a long token stays cheap.
+  (def- parse-digits ((s any) (i any) (n any) (acc any)) -> any
+    (if (= i n) acc
+      (let ((c (byte s i)))
+        (if (or (< c 48) (> c 57) (> acc 18446744073709551615)) nil
+          (parse-digits s (+ i 1) n (+ (* acc 10) (- c 48)))))))
+  ;; Parses a signed 64-bit wire integer: optional minus, digits only. Returns nil for anything else.
+  (def arg-i64 ((s any)) -> any
+    (let* ((n (if (stringp s) (len s) 0)) (neg (and (> n 0) (= (byte s 0) 45))) (from (if neg 1 0)))
+      (if (>= from n) nil
+        (let ((v (parse-digits s from n 0)))
+          (cond
+            ((null v) nil)
+            (neg (if (> v 9223372036854775808) nil (- 0 v)))
+            ((> v 9223372036854775807) nil)
+            (t v))))))
+  ;; Parses an unsigned 64-bit wire integer, or nil.
+  (def arg-u64 ((s any)) -> any
+    (let ((n (if (stringp s) (len s) 0)))
+      (if (= n 0) nil
+        (let ((v (parse-digits s 0 n 0)))
+          (if (or (null v) (> v 18446744073709551615)) nil v)))))
+  ;; Parses an integer that must also fit i32, the width of every quant dimension.
+  (def parse-i32 ((s any)) -> any
+    (let ((v (arg-i64 s))) (if (or (null v) (< v -2147483648) (> v 2147483647)) nil v)))
+
+  ;; True when s from i on is the rest of a decimal float: digits, at most one point, then an optional exponent.
+  (def- float-token? ((s any) (i any) (n any) (digs any) (dot any) (exp any)) -> any
+    (if (= i n)
+      (> digs 0)
+      (let ((c (byte s i)))
+        (cond
+          ((and (>= c 48) (<= c 57)) (float-token? s (+ i 1) n (+ digs 1) dot exp))
+          ((and (= c 46) (= dot 0) (= exp 0)) (float-token? s (+ i 1) n digs 1 exp))
+          ((and (or (= c 101) (= c 69)) (= exp 0) (> digs 0))
+           (let ((j (if (and (< (+ i 1) n) (or (= (byte s (+ i 1)) 43) (= (byte s (+ i 1)) 45))) (+ i 2) (+ i 1))))
+             (if (>= j n) nil (float-token? s j n 0 1 1))))
+          (t nil)))))
+  ;; Parses a finite f64 in the decimal spellings strtod takes, or nil. Hex floats, inf and nan are refused.
+  (def parse-f64-strict ((s any)) -> any
+    (let* ((n (if (stringp s) (len s) 0)) (i (if (and (> n 0) (or (= (byte s 0) 43) (= (byte s 0) 45))) 1 0)))
+      (if (or (>= i n) (not (float-token? s i n 0 0 0))) nil
+        (let ((v (f64 s)))
+          (if (>= (u64-and (f64->bits v) 9223372036854775807) 9218868437227405312) nil v)))))
+
+  ;; Significant digits that a decimal keeps. An f64 has at most 767 of them, so with one more digit for the rest of the token
+  ;; no comparison with an f64 changes.
+  (def- max-digits () -> any 800)
+  ;; Digits of a checked float token from i on as (digits . power): the value is digits * 10^power. dot is t behind the point,
+  ;; kept counts the significant digits so far, and rest is 1 once a digit behind the last kept one is not 0. That rest becomes
+  ;; one digit 1 at the end. The digits stay bounded, so the time is linear in the token.
+  (def- decimal-of ((s any) (i any) (acc any) (kept any) (rest any) (power any) (dot any)) -> any
+    (let ((c (if (= i (len s)) 101 (byte s i))))
+      (cond
+        ((and (>= c 48) (<= c 57))
+         (if (< kept (max-digits))
+           (let ((v (+ (* acc 10) (- c 48)))) (decimal-of s (+ i 1) v (if (= v 0) 0 (+ kept 1)) rest (if dot (- power 1) power) dot))
+           (decimal-of s (+ i 1) acc kept (if (= c 48) rest 1) (if dot power (+ power 1)) dot)))
+        ((= c 46) (decimal-of s (+ i 1) acc kept rest power t))
+        ((or (= c 43) (= c 45)) (decimal-of s (+ i 1) acc kept rest power dot))
+        (t (let* ((e (if (= i (len s)) 0 (arg-i64 (substring s (if (= (byte s (+ i 1)) 43) (+ i 2) (+ i 1)) (len s)))))
+                  (p (+ power (if (null e) 0 e))))
+             (if (= rest 0) (cons acc p) (cons (+ (* acc 10) 1) (- p 1))))))))
+  ;; b to the power n >= 0.
+  (def- int-pow ((b any) (n any) (acc any)) -> any
+    (if (= n 0) acc (int-pow (* b b) (/ n 2) (if (= (int-mod n 2) 1) (* acc b) acc))))
+  ;; Sign of |decimal| - |v| for a finite nonzero f64 v and a decimal next to it, exactly.
+  (def- decimal-side ((d any) (v any)) -> any
+    (let* ((b (u64-and (f64->bits v) 9223372036854775807)) (be (u64-shr b 52)) (m (u64-and b 4503599627370495))
+           (m2 (if (= be 0) m (+ m 4503599627370496))) (e2 (- (if (= be 0) 1 be) 1075)) (e10 (cdr d))
+           (x (* (car d) (int-pow 10 (if (> e10 0) e10 0) 1) (int-pow 2 (if (< e2 0) (- 0 e2) 0) 1)))
+           (y (* m2 (int-pow 10 (if (< e10 0) (- 0 e10) 0) 1) (int-pow 2 (if (> e2 0) e2 0) 1))))
+      (cond ((> x y) 1) ((< x y) -1) (t 0))))
+  ;; Parses a decimal as f32 with one rounding, like strtof, and returns it in f64. An inexact f64 with an even last bit first
+  ;; moves to its odd neighbour on the decimal's side, so that the second rounding sees on which side of a tie it lies.
+  ;; Overflow, and a nonzero decimal that rounds to 0, are nil.
+  (def parse-f32-strict ((s any)) -> any
+    (let ((v (parse-f64-strict s)))
+      (if (null v) nil
+        (let* ((d (decimal-of s 0 0 0 0 0 nil)) (side (if (= v 0.0) 0 (decimal-side d v))) (b (f64->bits v))
+               (odd (if (or (= side 0) (= (u64-and b 1) 1)) v (bits->f64 (+ b side)))) (r (f32-round odd)))
+          (if (or (not (f32-finite? odd)) (and (= r 0.0) (> (car d) 0))) nil r)))))
+
+  ;; Wire tensor argument: a TensorSlot, nil for an allowed 0, else 'bad.
+  (def (arg-tensor rt !e :where (QuantDriver rt !e)) ((st rt) (s any) (optional any)) -> any !e
+    (let ((h (arg-u64 s)))
+      (cond
+        ((null h) 'bad)
+        ((= h 0) (if optional nil 'bad))
+        (t (let ((x (tensor-of st h))) (if (null x) 'bad x))))))
+  ;; Looks up the first ns tensors of args as device operands. Bit i of opt-mask allows 0 for tensor i. Returns the list, or nil
+  ;; when one is bad.
+  (def (slots-of rt !e :where (QuantDriver rt !e)) ((st rt) (args any) (ns any) (opt-mask any)) -> any !e
+    (slots-loop st args ns opt-mask 0 nil))
+  ;; Collects tensors in argument order.
+  (def- (slots-loop rt !e :where (QuantDriver rt !e)) ((st rt) (args any) (ns any) (opt-mask any) (i any) (acc any)) -> any !e
+    (if (= i ns) (reverse acc)
+      (let ((x (arg-tensor st (car args) (not (= (u64-and (u64-shr opt-mask i) 1) 0)))))
+        (if (or (eq x 'bad) (and (not (null x)) (not (operand? x t)))) nil
+          (slots-loop st (cdr args) ns opt-mask (+ i 1) (cons x acc))))))
+  ;; Parses count i32 integers from args[off] on, or nil.
+  (def ints-of ((args any) (off any) (count any)) -> any (ints-loop (drop-list args off) count nil))
+  ;; Collects integers in argument order.
+  (def- ints-loop ((args any) (count any) (acc any)) -> any
+    (if (= count 0) (reverse acc)
+      (let ((v (parse-i32 (car args)))) (if (null v) nil (ints-loop (cdr args) (- count 1) (cons v acc))))))
+  ;; Parses count finite f64 values from args[off] on, or nil.
+  (def floats-of ((args any) (off any) (count any)) -> any (floats-loop (drop-list args off) count nil))
+  ;; Collects floats in argument order.
+  (def- floats-loop ((args any) (count any) (acc any)) -> any
+    (if (= count 0) (reverse acc)
+      (let ((v (parse-f64-strict (car args)))) (if (null v) nil (floats-loop (cdr args) (- count 1) (cons v acc))))))
+
+  ;; IEEE-754 binary32 rounding of an f64, back in f64. Rounding it again changes nothing, so a driver that converts the
+  ;; value once more still passes the correctly rounded number.
+  (def f32-round ((v any)) -> any (f32-bits->f64 (f64->f32-bits v)))
+  ;; True when binary32 bits are neither infinite nor NaN: the exponent mask is 0x7f800000.
+  (def f32-bits-finite-p ((b any)) -> any (not (= (u64-and b 2139095040) 2139095040)))
+  ;; True when the f64 stays finite as f32, which refuses 1e50.
+  (def f32-finite? ((v any)) -> any (f32-bits-finite-p (f64->f32-bits v)))
+  ;; True when the f64 stays above zero and finite as f32.
+  (def f32-pos? ((v any)) -> any (let ((b (f64->f32-bits v))) (and (> b 0) (< b 2139095040))))
+  ;; True when the f64 is not negative and stays finite as f32.
+  (def f32-nonneg? ((v any)) -> any (and (not (< v 0.0)) (f32-finite? v)))
+  ;; Round-to-nearest-even bf16 bits of binary32 bits. Infinity keeps its bits, a NaN becomes the quiet one.
+  (def f32->bf16-bits ((b any)) -> any
+    (if (> (u64-and b 2147483647) 2139095040)
+      (u64-or (u64-and (u64-shr b 16) 32768) 32704)
+      (u64-shr (+ b 32767 (u64-and (u64-shr b 16) 1)) 16)))
+
+  ;; Pointer parameter for a tensor, 0 for an absent optional one.
+  (def ptr-w ((x any)) -> any (list 'ptr (if (null x) 0 (tensorslot-dev-ptr x))))
+  ;; Pointer parameter for an address.
+  (def raw-ptr-w ((p any)) -> any (list 'ptr p))
+  ;; u32 kernel parameter.
+  (def u32-w ((v any)) -> any (list 'u32 v))
+  ;; i32 kernel parameter.
+  (def i32-w ((v any)) -> any (list 'i32 v))
+  ;; u64 kernel parameter.
+  (def u64-w ((v any)) -> any (list 'u64 v))
+  ;; i64 kernel parameter.
+  (def i64-w ((v any)) -> any (list 'i64 v))
+  ;; f32 kernel parameter, already rounded.
+  (def f32-w ((v any)) -> any (list 'f32 (f32-round v)))
+  ;; Pointer parameters of the first n tensors.
+  (def ptrs-of ((slots any) (n any)) -> any
+    (if (= n 0) nil (cons (ptr-w (car slots)) (ptrs-of (cdr slots) (- n 1)))))
+  ;; u32 parameters of integers.
+  (def- u32-words ((xs any)) -> any (if (null xs) nil (cons (u32-w (car xs)) (u32-words (cdr xs)))))
+  ;; f32 parameters of floats.
+  (def- f32-words ((xs any)) -> any (if (null xs) nil (cons (f32-w (car xs)) (f32-words (cdr xs)))))
+  ;; Parameter words of a verb in wire order: tensors, integers, floats.
+  (def words-of ((slots any) (ints any) (floats any)) -> any
+    (append (ptrs-of slots (len slots)) (append (u32-words ints) (f32-words floats))))
+  ;; The words that a kernel takes, in PTX declaration order.
+  (def pick-words ((words any) (idxs any)) -> any
+    (if (null idxs) nil (cons (nth-or words (car idxs) (list 'missing (car idxs))) (pick-words words (cdr idxs)))))
+
+  ;; True when the exact product fits u64, the overflow gate of every planner.
+  (def prod-ok? ((x any) (y any)) -> any (<= (* x y) 18446744073709551615))
+  ;; Ceiling division for nonnegative x and positive y.
+  (def ceil-div ((x any) (y any)) -> any (/ (+ x (- y 1)) y))
+
+  ;; The one gate for a tensor operand, which every verb asks before it plans: a tensor of the device when cuda is true, else of
+  ;; the host, at an address that is not null, with bytes for all its elements, that ends inside the 64-bit address space.
+  (def operand? ((x any) (cuda any)) -> any
+    (and (tensorslot-p x) (equal (if (tensorslot-is-cuda x) t nil) (if cuda t nil)) (>= (tensorslot-numel x) 0) (room? x 0 (tensorslot-numel x))
+         (let ((p (if cuda (tensorslot-dev-ptr x) (tensorslot-host-ptr x))))
+           (and (> p 0) (<= (+ p (tensorslot-nbytes x)) 18446744073709551616)))))
+  ;; True when need elements behind element off lie inside x, by its element count and by its bytes. The integers are exact.
+  (def room? ((x any) (off any) (need any)) -> any
+    (let ((end (+ off need))) (and (>= (tensorslot-numel x) end) (>= (tensorslot-nbytes x) (* end (dtype-size (tensorslot-dtype x)))))))
+  ;; True when an address is a multiple of al, at any width.
+  (def aligned? ((p any) (al any)) -> any (or (<= al 1) (= (int-mod p al) 0)))
+  ;; True when x is a device operand with dtype dt, room for need elements and the alignment al.
+  (def fits? ((x any) (dt any) (need any) (al any)) -> any
+    (and (operand? x t) (= (tensorslot-dtype x) dt) (room? x 0 need) (aligned? (tensorslot-dev-ptr x) al)))
+  ;; True when x is present with exactly this dtype and element count, and with the bytes for it.
+  (def exact? ((x any) (dt any) (numel any)) -> any
+    (and (not (null x)) (= (tensorslot-dtype x) dt) (= (tensorslot-numel x) numel) (room? x 0 numel)))
+  ;; Byte extent the overlap check trusts: the larger of nbytes and numel times element size.
+  (def- extent ((x any)) -> any
+    (let ((n (* (tensorslot-numel x) (dtype-size (tensorslot-dtype x)))))
+      (if (> n (tensorslot-nbytes x)) n (tensorslot-nbytes x))))
+  ;; True when two tensors share a handle or their device byte ranges intersect. Absent tensors never overlap, and a
+  ;; negative element count fails closed. The integers are exact, so an end address never wraps.
+  (def overlap? ((x any) (y any)) -> any
+    (cond
+      ((or (null x) (null y)) nil)
+      ((= (tensorslot-handle x) (tensorslot-handle y)) t)
+      ((or (< (tensorslot-numel x) 0) (< (tensorslot-numel y) 0)) t)
+      (t (let ((lx (extent x)) (ly (extent y)) (px (tensorslot-dev-ptr x)) (py (tensorslot-dev-ptr y)))
+           (and (> lx 0) (> ly 0) (< px (+ py ly)) (< py (+ px lx)))))))
+  ;; True when slots[i] overlaps any of slots[lo..hi).
+  (def overlap-any? ((slots any) (i any) (lo any) (hi any)) -> any
+    (if (>= lo hi) nil (or (overlap-pair? slots i lo) (overlap-any? slots i (+ lo 1) hi))))
+  ;; True when slots[i] and slots[j] overlap.
+  (def overlap-pair? ((slots any) (i any) (j any)) -> any (overlap? (nth-or slots i nil) (nth-or slots j nil)))
+
+  ;; Planner refusal carrying a family error id.
+  (def plan-err ((id any)) -> any (list 'plan-err id))
+  ;; One planned launch: entry, grid (gx gy gz), block (bx by bz), dynamic shared memory and parameter specs.
+  (def launch ((entry any) (grid any) (block any) (smem any) (params any)) -> any (list entry grid block smem params))
+
+  ;; True when a parameter spec has a known kind and its value fits that width.
+  (def- param-ok? ((p any)) -> any
+    (let ((v (nth-or p 1 nil)))
+      (case (car p)
+        ((ptr u64) (u64? v))
+        (u32 (and (integerp v) (>= v 0) (<= v 4294967295)))
+        (i32 (and (integerp v) (>= v -2147483648) (<= v 2147483647)))
+        (i64 (and (integerp v) (>= v -9223372036854775808) (<= v 9223372036854775807)))
+        (f32 (and (f64p v) (f32-finite? v)))
+        (else nil))))
+  ;; True when every parameter is valid.
+  (def- params-ok? ((ps any)) -> any (or (null ps) (and (param-ok? (car ps)) (params-ok? (cdr ps)))))
+  ;; True for three dimensions from 1 to their limits.
+  (def- dims-ok? ((ds any) (tops any)) -> any
+    (if (null ds) (null tops)
+      (and (not (null tops)) (integerp (car ds)) (>= (car ds) 1) (<= (car ds) (car tops)) (dims-ok? (cdr ds) (cdr tops)))))
+  ;; True when a grid and a block are within the limits of CUDA hardware, which counts y and z of the grid in 16 bits and runs at
+  ;; most 1024 threads in a block.
+  (def- geometry-ok? ((g any) (b any)) -> any
+    (and (dims-ok? g (list 2147483647 65535 65535)) (dims-ok? b (list 1024 1024 64)) (<= (* (car b) (a b 1) (a b 2)) 1024)))
+  ;; Resolves an entry as (ok . function) with a function above 0.
+  (def- (entry! rt !e :where (QuantDriver rt !e)) ((st rt) (mod any) (name any)) -> any !e
+    (nonnull st 'ptx-get-fn (list mod name) "ERR_CUDA" (cat mod " kernel " name " resolved to a null function")))
+  ;; Submits one planned launch. Every kernel of the family goes through here, so a grid or block outside the hardware limits, a
+  ;; null function or a parameter outside its width never reaches CUDA. pre and post surround the driver status in a failure message.
+  (def (launch! rt !e :where (QuantDriver rt !e)) ((st rt) (mod any) (l any) (stream any) (pre any) (post any)) -> any !e
+    (let ((name (car l)) (g (nth-or l 1 nil)) (b (nth-or l 2 nil)) (smem (nth-or l 3 -1)) (ps (nth-or l 4 nil)))
+      (if (not (and (geometry-ok? g b) (integerp smem) (>= smem 0) (<= smem 4294967295) (u64? stream) (params-ok? ps)))
+        (rterr "ERR_INVALID_ARG" (cat name ": launch grid or parameter out of range"))
+        (let ((f (entry! st mod name)))
+          (if (err-p f) f
+            (let ((r (drv st 'launch-ptx (append (list (cdr f)) (append g (append b (list smem stream ps)))))))
+              (if (cu-bad? r) (rterr "ERR_CUDA" (cat pre (str r) post)) (okay))))))))
+  ;; Submits launches in order on the compute stream. The first failure stops the verb.
+  (def (launch-all rt !e :where (QuantDriver rt !e)) ((st rt) (mod any) (ls any) (pre any)) -> any !e
+    (if (null ls) (okay)
+      (let ((r (launch! st mod (car ls) (rt-stream st) pre ""))) (if (err-p r) r (launch-all st mod (cdr ls) pre)))))
+  ;; Loads a module once per session by resolving all its entries, so a missing one fails before the first launch. cold is
+  ;; the error for a module that a CUDA Graph capture needs but nobody loaded.
+  (def (ensure-module! rt !e :where (QuantDriver rt !e)) ((st rt) (mod any) (names any) (cold any)) -> any !e
+    (cond
+      ((not (null (sub-get st mod))) (okay))
+      ((rt-capturing? st) cold)
+      (t (let ((r (resolve-all st mod names))) (if (err-p r) r (let () (sub-put! st mod t) r))))))
+  ;; Resolves each entry name.
+  (def (resolve-all rt !e :where (QuantDriver rt !e)) ((st rt) (mod any) (names any)) -> any !e
+    (if (null names) (okay)
+      (let ((r (entry! st mod (car names)))) (if (err-p r) r (resolve-all st mod (cdr names)))))))

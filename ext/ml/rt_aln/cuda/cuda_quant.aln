@@ -1,0 +1,773 @@
+;;; ext/ml/rt_aln/cuda/cuda_quant.aln -- Entry point of the Pure-Alien CUDA quant runtime: 87 verbs in one dispatcher.
+;;;
+;;; This file owns the generic INT8 matmul (an exact CPU reference and SM80 kernels with an optional cuBLASLt product), its
+;;; in-process binding, the OCP E4M3FN FP8 codec with FP8 QGEMM, and the FP8 verbs on the cuBLASLt engine. The other verbs
+;;; live in cuda_quant_families, cuda_quant_suite and cuda_quant_awq.
+;;;
+;;; Registration stores an integer tag for each verb and no handler, because a program that stores an effectful closure
+;;; cannot link the PTX emitters. The core selects this module with a case on the tag and calls cuda-quant-try-dispatch.
+;;; A verb belongs here only on an exact name match. A prefix never decides, so another module may own QS_FOO.
+
+(module cuda_quant
+  (import cuda_quant_core)
+  (import cuda_quant_families)
+  (import cuda_quant_suite)
+  (import cuda_quant_awq)
+  (export cuda-quant-verb-names cuda-quant-verb-owner cuda-quant-tag cuda-quant-register-tags!
+          cuda-quant-try-dispatch cuda-quant-poison-ok-p cuda-quant-ptx-modules cuda-quant-kernel-names
+          cuda-quant-qmma-specs quant-matmul-op ffi-quant-matmul fp8-qgemm fp8-decode fp8-encode fp8-pack-row)
+
+  ;; ---- E4M3FN codec ----
+
+  ;; OCP E4M3FN decode, branchless in the same shape as the C inline.
+  (def fp8-decode ((code any)) -> any
+    (let ((sign (u64-shl (u64-and code 128) 24)) (mag (u64-and code 127)))
+      (cond ((= mag 127) (f32-bits->f64 (u64-or sign 2143289344)))
+            ((< mag 8) (f32-bits->f64 (u64-or sign (f64->f32-bits (* (f64 mag) 0.001953125)))))
+            (t (f32-bits->f64 (u64-or sign (u64-shl (+ mag 960) 20)))))))
+  ;; Bit-exact E4M3FN encode with round-to-nearest-even.
+  (def fp8-encode ((v any)) -> any
+    (let* ((bits (f64->bits v)) (sign (u64-shl (u64-and (u64-shr bits 63) 1) 7))
+           (mag (u64-and bits 9223372036854775807)))
+      (cond
+        ((> mag 9218868437227405312) (u64-or sign 127))
+        ((>= mag 4646588915539509248) (u64-or sign 126))
+        ((<= mag 4562146422526312448) sign)
+        ((< mag 4580160821035794432)
+         (let* ((exp (u64-shr mag 52))
+                (sig (u64-or 4503599627370496 (u64-and mag 4503599627370495)))
+                (sh (- 1066 exp)) (lo (u64-shr sig sh))
+                (rem (u64-and sig (- (u64-shl 1 sh) 1))) (half (u64-shl 1 (- sh 1))))
+           (u64-or sign (+ lo (if (or (> rem half) (and (= rem half) (not (= (u64-and lo 1) 0)))) 1 0)))))
+        (t (let* ((lo (- (u64-shr mag 49) 8128)) (tail (u64-and mag 562949953421311)))
+             (u64-or sign (+ lo (if (or (> tail 281474976710656)
+                                        (and (= tail 281474976710656)
+                                             (not (= (u64-and lo 1) 0)))) 1 0))))))))
+  ;; Row absolute maximum over finite f32 values.
+  (def- row-amax ((xs any) (acc any)) -> any
+    (if (null xs) acc
+      (let* ((b (u64-and (f64->f32-bits (car xs)) 2147483647)))
+        (row-amax (cdr xs) (if (and (< b 2139095040) (> b acc)) b acc)))))
+  ;; Encodes one row against its scale.
+  (def- pack-cols ((xs any) (scale any)) -> any
+    (if (null xs) nil
+      (cons (let* ((u (f64->f32-bits (car xs))) (am (u64-and u 2147483647))
+                   (sa (u64-shl (u64-and (u64-shr u 31) 1) 7)))
+              (cond ((= am 0) sa)
+                    ((> am 2139095040) (u64-or sa 127))
+                    ((= am 2139095040) (u64-or sa 126))
+                    (t (fp8-encode (/ (f32-bits->f64 u) scale)))))
+            (pack-cols (cdr xs) scale))))
+  ;; Packs f32 values into E4M3FN bytes with a symmetric per-row f32 scale.
+  ;; Returns (bytes scale); an all-zero row keeps scale 1.
+  (def fp8-pack-row ((xs any)) -> any
+    (let ((amax (row-amax xs 0)))
+      (if (= amax 0) (list (pack-cols xs 1.0) 1.0)
+        (let* ((sb0 (f64->f32-bits (/ (f32-bits->f64 amax) 448.0)))
+               (sb1 (if (= sb0 0) 1 sb0))
+               (sb (if (> sb1 2064795940) (- sb1 1) sb1))
+               (scale (f32-bits->f64 sb)))
+          (list (pack-cols xs scale) scale)))))
+
+  ;; ---- INT8 matmul, validation ----
+
+  ;; Quant matmul validation errors by id.
+  (def- qm-err ((id any) (s any) (m any) (n any) (k any) (odt any)) -> any
+    (let ((row (nth-or (list
+                 (list "ERR_INVALID_ARG" "QUANT_MATMUL unknown mode")
+                 (list "ERR_INVALID_ARG" "QUANT_MATMUL dims out of range")
+                 (list "ERR_INVALID_ARG" "QUANT_MATMUL dimension product overflow")
+                 (list "ERR_STALE_HANDLE" "QUANT_MATMUL missing required input handle")
+                 (list "ERR_INVALID_ARG" "QUANT_MATMUL operand cannot be mmap, kv_pool, or Metal tensor")
+                 (list "ERR_INVALID_ARG" "QUANT_MATMUL operand backend mismatch")
+                 (list "ERR_SHAPE" "QUANT_MATMUL W must be u8[N*K]")
+                 (list "ERR_SHAPE" "QUANT_MATMUL w_scale must be f32[N]")
+                 (list "ERR_SHAPE" "QUANT_MATMUL bias must be f32[N]")
+                 (list "ERR_DTYPE" "QUANT_MATMUL A dtype or shape mismatch")
+                 (list "ERR_INVALID_ARG" "QUANT_MATMUL mode does not accept a_scale")
+                 (list "ERR_DTYPE" "QUANT_MATMUL unsupported out_dtype for mode")
+                 (list "ERR_SHAPE" "QUANT_MATMUL a_scale must be f32[M] or f32[1]")
+                 (list "ERR_INVALID_ARG" "QUANT_MATMUL operand address is null or its storage is too small or out of range"))
+               (- id 1) (list "ERR_INVALID_ARG" "QUANT_MATMUL unknown mode"))))
+      (rterr (car row)
+             (cat (a row 1) " (M=" (str m) " N=" (str n) " K=" (str k) " out_dt=" (str odt)
+                  " A:" (str (dt-of s 0)) "[" (str (num s 0)) "] W:" (str (dt-of s 1))
+                  "[" (str (num s 1)) "] ws:" (str (dt-of s 2)) "[" (str (num s 2))
+                  "] as:" (str (dt-of s 3)) "[" (str (num s 3)) "] b:" (str (dt-of s 4))
+                  "[" (str (num s 4)) "])"))))
+  ;; True when a present operand lives on another backend than the session.
+  (def- wrong-backend? ((s any) (cuda any)) -> any
+    (and (not (null s))
+         (or (and (not (null (car s))) (not (equal (if (tensorslot-is-cuda (car s)) t nil) (if cuda t nil)))) (wrong-backend? (cdr s) cuda))))
+  ;; True when a present operand fails the operand gate.
+  (def- bad-operand? ((s any) (cuda any)) -> any
+    (and (not (null s)) (or (and (not (null (car s))) (not (operand? (car s) cuda))) (bad-operand? (cdr s) cuda))))
+  ;; Error id of the storage of the present operands, or 0: forbidden, on another backend, or refused by the operand gate.
+  (def- (qm-storage-err rt !e :where (QuantDriver rt !e)) ((st rt) (s any) (cuda any)) -> any !e
+    (cond ((any-forbidden? st s) 5) ((wrong-backend? s cuda) 6) ((bad-operand? s cuda) 14) (t 0)))
+  ;; Error id of the shape rules that do not depend on the driver, or 0. storage is the error id of the operands themselves.
+  (def- qm-shape-err ((mode any) (s any) (m any) (n any) (k any) (odt any) (storage any)) -> any
+    (let ((adt (dt-of s 0)))
+      (cond
+        ((or (< mode 0) (> mode 2)) 1)
+        ;; An INT8 dot must fit i32: 131071 * 128 * 128 < 2^31.
+        ((or (<= m 0) (<= n 0) (<= k 0) (> m 1048560) (> n 1048560) (> k (if (= mode 0) 1048576 131071))) 2)
+        ((or (not (present? s 0)) (not (present? s 1)) (not (present? s 2))) 4)
+        ((not (= storage 0)) storage)
+        ((not (exact? (a s 1) 9 (* n k))) 7)
+        ((not (exact? (a s 2) 0 n)) 8)
+        ((and (present? s 4) (not (exact? (a s 4) 0 n))) 9)
+        ((or (null (member adt (if (= mode 1) (list 9) (list 0 7 8)))) (not (= (num s 0) (* m k)))) 10)
+        ((and (= mode 1) (not (exact? (a s 3) 0 m)) (not (exact? (a s 3) 0 1))) 13)
+        ((and (not (= mode 1)) (present? s 3)) 11)
+        ((null (member odt (if (= mode 0) (list 0 7 8) (list 0 8)))) 12)
+        (t 0))))
+
+  ;; ---- INT8 matmul, CPU reference ----
+
+  ;; Round-to-nearest-even into int8 [-127, 127]; NaN becomes 0.
+  (def- round-i8 ((x any)) -> any
+    (cond ((not (= x x)) 0)
+          ((not (< x 127.0)) 127)
+          ((not (> x -127.0)) -127)
+          (t (let* ((fl (f64-floor x)) (diff (- x fl)) (fi (f64->int fl)))
+               (cond ((> diff 0.5) (+ fi 1))
+                     ((< diff 0.5) fi)
+                     (t (if (= (u64-and fi 1) 1) (+ fi 1) fi)))))))
+  ;; Signed byte value.
+  (def- i8 ((b any)) -> any (if (> b 127) (- b 256) b))
+  ;; Consecutive rows of width k.
+  (def- rows-of ((xs any) (k any) (acc any)) -> any
+    (if (null xs) (reverse acc)
+      (let ((r (split-row xs k nil))) (rows-of (cdr r) k (cons (car r) acc)))))
+  ;; The first k elements and the rest, as (row . rest).
+  (def- split-row ((xs any) (k any) (acc any)) -> any
+    (if (or (= k 0) (null xs)) (cons (reverse acc) xs) (split-row (cdr xs) (- k 1) (cons (car xs) acc))))
+  ;; Dot product of f64 activations and signed weights in K order. An f32 times an INT8 is exact in f64, so each step
+  ;; rounds once, like the fused C loop.
+  (def- dot-f ((xs any) (ws any) (acc any)) -> any
+    (if (null xs) acc (dot-f (cdr xs) (cdr ws) (+ acc (* (car xs) (f64 (car ws)))))))
+  ;; Integer dot product.
+  (def- dot-i ((xs any) (ws any) (acc any)) -> any
+    (if (null xs) acc (dot-i (cdr xs) (cdr ws) (+ acc (* (car xs) (car ws))))))
+  ;; Signed values of raw bytes.
+  (def- i8s ((xs any)) -> any (if (null xs) nil (cons (i8 (car xs)) (i8s (cdr xs)))))
+  ;; Per-row dynamic quantization as (codes scale). The scale is the f32 that is stored, so codes and scale agree even for
+  ;; subnormal rows. A row with an infinity or a NaN gets zero codes and that scale.
+  (def- dyn-row ((xs any)) -> any
+    (let* ((rmax (dyn-rmax xs 0.0 nil)) (finite (f32-finite? rmax))
+           (scale (cond ((not finite) rmax)
+                        ((> rmax 0.0) (let ((sc (f32-round (/ rmax 127.0)))) (if (= sc 0.0) (f32-bits->f64 1) sc)))
+                        (t 1.0)))
+           (inv (if (and finite (> rmax 0.0)) (/ 1.0 scale) 0.0)))
+      (list (dyn-codes xs inv) scale)))
+  ;; Largest magnitude of a row. Once a NaN is seen it stays.
+  (def- dyn-rmax ((xs any) (acc any) (nan any)) -> any
+    (if (null xs) acc
+      (let ((v (car xs)))
+        (cond ((not (= v v)) (dyn-rmax (cdr xs) v t))
+              (nan (dyn-rmax (cdr xs) acc t))
+              (t (dyn-rmax (cdr xs) (let ((m (if (< v 0.0) (- 0.0 v) v))) (if (> m acc) m acc)) nil))))))
+  ;; Quantized codes for one row.
+  (def- dyn-codes ((xs any) (inv any)) -> any
+    (if (null xs) nil (cons (round-i8 (* (car xs) inv)) (dyn-codes (cdr xs) inv))))
+  ;; One output row on top of acc, in reverse. a-sc is the scale of an INT8 row and nil for float activations.
+  (def- qm-cpu-row ((xs any) (a-sc any) (ws any) (wsc any) (bias any) (acc any)) -> any
+    (if (null ws) acc
+      (let ((v (+ (if (null a-sc) (* (dot-f xs (car ws) 0.0) (car wsc)) (* (* (f64 (dot-i xs (car ws) 0)) a-sc) (car wsc)))
+                  (if (null bias) 0.0 (car bias)))))
+        (qm-cpu-row xs a-sc (cdr ws) (cdr wsc) (cdr bias) (cons v acc)))))
+  ;; All output rows on top of acc, in reverse. One activation scale serves every row.
+  (def- qm-cpu-rows ((mode any) (acts any) (ws any) (wsc any) (asc any) (bias any) (acc any)) -> any
+    (if (null acts) (reverse acc)
+      (let* ((dyn (if (= mode 2) (dyn-row (car acts)) nil))
+             (xs (cond ((= mode 0) (car acts)) ((= mode 1) (i8s (car acts))) (t (car dyn))))
+             (a-sc (cond ((= mode 0) nil) ((= mode 1) (car asc)) (t (a dyn 1)))))
+        (qm-cpu-rows mode (cdr acts) ws wsc (if (null (cdr asc)) asc (cdr asc)) bias (qm-cpu-row xs a-sc ws wsc bias acc)))))
+  ;; Rows of signed weights.
+  (def- weight-rows ((rows any)) -> any (if (null rows) nil (cons (i8s (car rows)) (weight-rows (cdr rows)))))
+  ;; Values of an optional f32 operand, (ok) when it is absent.
+  (def- (optional-f64s rt !e :where (QuantDriver rt !e)) ((st rt) (x any)) -> any !e (if (null x) (cons 'ok nil) (host-values st 'host-f64s x)))
+  ;; Exact CPU reference of QUANT_MATMUL.
+  (def- (qm-cpu rt !e :where (QuantDriver rt !e)) ((st rt) (mode any) (s any) (out any) (k any)) -> any !e
+    (let* ((acts (host-values st (if (= mode 1) 'host-bytes 'host-f64s) (a s 0))) (w (if (err-p acts) acts (host-values st 'host-bytes (a s 1))))
+           (wsc (if (err-p w) w (host-values st 'host-f64s (a s 2)))) (asc (if (err-p wsc) wsc (optional-f64s st (a s 3))))
+           (bias (if (err-p asc) asc (optional-f64s st (a s 4)))))
+      (if (err-p bias) bias
+        (let ()
+          (drv st 'host-write-f64s
+               (list out (qm-cpu-rows mode (rows-of (cdr acts) k nil) (weight-rows (rows-of (cdr w) k nil)) (cdr wsc) (cdr asc) (cdr bias) nil)))
+          (okay)))))
+
+  ;; ---- INT8 matmul, CUDA ----
+
+  ;; Kernel entries in module order, matching emit_quant_matmul.
+  (def- qm-kernel-names () -> any (list "qm_w8a16_matmul" "qm_w8a8_dp4a_matmul" "qm_dequant_i32_bias" "qm_dyn_quant_row"))
+  ;; Loads the matmul module on sm_80 or newer. A mock device may run it too.
+  (def- (qm-ensure rt !e :where (QuantDriver rt !e)) ((st rt)) -> any !e
+    (let ((major (ask st 'cc-major)))
+      (cond
+        ((not (ask st 'loaded)) (rterr "ERR_UNSUPPORTED" "QUANT_MATMUL CUDA driver symbols unavailable"))
+        ((and (not (ask st 'is-mock)) (or (null major) (< major 8)))
+         (rterr "ERR_UNSUPPORTED"
+                (cat "QUANT_MATMUL CUDA path requires sm_80 or later (got sm_" (str (if (null major) 0 major)) "0)")))
+        (t (ensure-module! st "quant-matmul" (qm-kernel-names)
+             (rterr "ERR_CAPTURE" "QUANT_MATMUL PTX module is cold during CUDA Graph capture"))))))
+  ;; Key of a scratch buffer of one stream.
+  (def- qm-key ((what any) (stream any)) -> any (cat "qm-" what "-" (str stream)))
+  ;; Marks the current stream as the last used one. A 17th stream releases the buffers of the one idle for longest, but the
+  ;; table never passes 16 streams: when that release fails, the oldest stream cannot go away, so the new stream is refused
+  ;; instead of stored and no scratch is allocated for it.
+  (def- (qm-touch! rt !e :where (QuantDriver rt !e)) ((st rt)) -> any !e
+    (let* ((stream (rt-stream st))
+           (known (sub-get st "qm-streams"))
+           (xs (append (without known stream) (list stream))))
+      (if (or (not (null (member stream known))) (< (len known) 16))
+        (let () (sub-put! st "qm-streams" xs) (okay))
+        (let* ((old (car known))
+               (r (qm-evict! st (list (qm-key "aq" old) (qm-key "as" old) (qm-key "i32" old)))))
+          (if (ok-p r) (let () (sub-put! st "qm-streams" (cdr xs)) (okay)) r)))))
+  ;; Releases the buffers that exist under keys. The first failure stops it.
+  (def- (qm-evict! rt !e :where (QuantDriver rt !e)) ((st rt) (keys any)) -> any !e
+    (if (null keys) (okay)
+      (let ((r (if (null (sub-get st (car keys))) (okay) (ws-release! st (car keys)))))
+        (if (err-p r) r (qm-evict! st (cdr keys))))))
+  ;; The list without x.
+  (def- without ((xs any) (x any)) -> any
+    (cond ((null xs) nil) ((= (car xs) x) (without (cdr xs) x)) (t (cons (car xs) (without (cdr xs) x)))))
+  ;; Scratch of the current stream in units of 256 bytes, as (ok . address).
+  (def- (qm-scratch rt !e :where (QuantDriver rt !e)) ((st rt) (what any) (need any)) -> any !e
+    (let* ((bytes (* (ceil-div need 256) 256))
+           (r (ws-grow! st (qm-key what (rt-stream st)) bytes bytes
+                (rterr "ERR_CAPTURE" (cat "QUANT_MATMUL " what " scratch cannot grow during CUDA Graph capture")))))
+      (if (or (ok-p r) (equal (rterr-code (cdr r)) "ERR_CAPTURE")) r
+        (rterr (if (equal (rterr-code (cdr r)) "ERR_OOM") "ERR_OOM" "ERR_CUDA")
+               (cat "QUANT_MATMUL " what " scratch alloc (" (str bytes) " bytes) failed: " (rterr-msg (cdr r)))))))
+  ;; One matmul launch with blocks of (bx, by, 1).
+  (def- (qm-launch rt !e :where (QuantDriver rt !e)) ((st rt) (name any) (gx any) (gy any) (bx any) (by any) (params any) (msg any)) -> any !e
+    (launch! st "quant-matmul" (launch name (list gx gy 1) (list bx by 1) 0 params) (rt-stream st) (cat "QUANT_MATMUL " msg " launch failed: ") ""))
+  ;; cuBLASLt INT8 product and its dequantization. nil falls back to the DP4A kernel, which needs no scratch: during
+  ;; capture, on a per-thread stream, for an unsuitable shape or address, and when cuBLASLt or its scratch is missing. The grid
+  ;; of the dequantization is checked before the product runs.
+  (def- (qm-try-lt rt !e :where (QuantDriver rt !e)) ((st rt) (aq any) (asp any) (s any) (out any) (m any) (n any) (k any) (as-len any)) -> any !e
+    (if (or (ask st 'is-mock) (not (= (ask st 'capture-state) 0)) (= (rt-stream st) 2) (not (= (u64-and k 3) 0))
+            (not (= (u64-and n 3) 0)) (< m 16) (not (= (u64-and (u64-or aq (dev s 1)) 15) 0)))
+      nil
+      (let ()
+        (if (= (ask st 'cublaslt) 0) (service st 'cublaslt-init nil) nil)
+        (cond
+          ((= (ask st 'cublaslt) 0) nil)
+          ((> (ceil-div (* m n) 256) 2147483647) (rterr "ERR_INVALID_ARG" "QUANT_MATMUL dequant grid overflow"))
+          (t (let* ((ws (let ((t (qm-touch! st))) (if (err-p t) t (qm-scratch st "i32" (* m n 4)))))
+                    (r (if (err-p ws) nil (drv st 'cublaslt-i8-gemm-try (list m n k aq (dev s 1) (cdr ws) (rt-stream st) 16)))))
+               (cond
+                 ((null r) nil)
+                 ((not (integerp r)) (rterr "ERR_INTERNAL" "CUDA quant: malformed driver reply to cublaslt-i8-gemm-try"))
+                 ((not (= r 0)) nil)
+                 (t (qm-launch st "qm_dequant_i32_bias" (ceil-div (* m n) 256) 1 256 1
+                               (list (raw-ptr-w (cdr ws)) (raw-ptr-w asp) (ptr-w (a s 2)) (ptr-w (a s 4)) (ptr-w out)
+                                     (u32-w m) (u32-w n) (u32-w as-len) (u32-w (tensorslot-dtype out)))
+                               "dequant")))))))))
+  ;; INT8 activations at aq with scales at asp: cuBLASLt first, then DP4A. A fatal status of the first ends the verb.
+  (def- (qm-w8a8 rt !e :where (QuantDriver rt !e)) ((st rt) (aq any) (asp any) (s any) (out any) (m any) (n any) (k any)) -> any !e
+    (let* ((as-len (if (present? s 3) (num s 3) m)) (lt (qm-try-lt st aq asp s out m n k as-len)))
+      (cond
+        ((rt-poisoned? st) (settled st (okay)))
+        ((not (null lt)) lt)
+        (t (qm-launch st "qm_w8a8_dp4a_matmul" (ceil-div n 16) (ceil-div m 16) 16 16
+                      (list (raw-ptr-w aq) (ptr-w (a s 1)) (raw-ptr-w asp) (ptr-w (a s 2)) (ptr-w (a s 4)) (ptr-w out)
+                            (u32-w m) (u32-w n) (u32-w k) (u32-w as-len) (u32-w (tensorslot-dtype out)))
+                      "w8a8 dp4a")))))
+  ;; Kernels of one matmul into out. ws holds the code and scale scratch of the dynamic mode.
+  (def- (qm-cuda rt !e :where (QuantDriver rt !e)) ((st rt) (mode any) (s any) (out any) (m any) (n any) (k any) (ws any)) -> any !e
+    (cond
+      ((= mode 0)
+       (qm-launch st "qm_w8a16_matmul" (ceil-div n 16) (ceil-div m 16) 16 16
+                  (append (ptrs-of (list (a s 0) (a s 1) (a s 2) (a s 4) out) 5)
+                          (list (u32-w m) (u32-w n) (u32-w k) (u32-w (dt-of s 0)) (u32-w (tensorslot-dtype out))))
+                  "w8a16"))
+      ((= mode 1) (qm-w8a8 st (dev s 0) (dev s 3) s out m n k))
+      (t (let ((r (qm-launch st "qm_dyn_quant_row" m 1 256 1
+                             (list (ptr-w (a s 0)) (raw-ptr-w (car ws)) (raw-ptr-w (a ws 1)) (u32-w m) (u32-w k) (u32-w (dt-of s 0)))
+                             "dyn_quant")))
+           (if (err-p r) r (qm-w8a8 st (car ws) (a ws 1) s out m n k))))))
+  ;; Capture, stream, module and scratch gates of a CUDA matmul. Returns (ok . (codes scales)), or nil for the two static
+  ;; modes, which use no scratch and may be captured.
+  (def- (qm-prepare rt !e :where (QuantDriver rt !e)) ((st rt) (mode any) (m any) (k any)) -> any !e
+    (let ((cap (ask st 'capture-state)))
+      (cond
+        ((or (null cap) (< cap 0))
+         (let () (ask st 'poison) (rterr "ERR_SESSION_POISONED" "CUDA stream fault detected before QUANT_MATMUL")))
+        ((and (> cap 0) (not (rt-capturing? st)))
+         (rterr "ERR_CAPTURE" "QUANT_MATMUL is not allowed during caller-owned external CUDA Graph capture"))
+        ((and (> cap 0) (= mode 2))
+         (rterr "ERR_CAPTURE" "QUANT_MATMUL w8a8_dyn is not allowed during CUDA Graph capture"))
+        ((and (= mode 2) (= (rt-stream st) 2))
+         (rterr "ERR_INVALID_ARG" "QUANT_MATMUL w8a8_dyn requires an explicit CUDA stream, not CU_STREAM_PER_THREAD"))
+        (t (let ((e (qm-ensure st)))
+             (if (or (err-p e) (not (= mode 2))) (if (err-p e) e (cons 'ok nil))
+               (let* ((aq (let ((t (qm-touch! st))) (if (err-p t) t (qm-scratch st "aq" (* m k))))) (asp (if (err-p aq) aq (qm-scratch st "as" (* m 4)))))
+                 (if (err-p asp) asp (cons 'ok (list (cdr aq) (cdr asp)))))))))))
+  ;; QUANT_MATMUL for the wire, plans and the in-process binding. s is (A W w_scale a_scale? bias?). Returns (ok . handle).
+  (def (quant-matmul-op rt !e :where (QuantDriver rt !e)) ((st rt) (mode any) (s any) (m any) (n any) (k any) (odt any)) -> any !e
+    (let* ((cuda (ask st 'is-cuda)) (bad (qm-shape-err mode s m n k odt (qm-storage-err st s cuda)))
+           (ws (cond ((not (= bad 0)) (qm-err bad s m n k odt)) (cuda (qm-prepare st mode m k)) (t (cons 'ok nil))))
+           (al (if (err-p ws) ws (tensor-alloc! st odt (* m n) cuda))))
+      (settled st
+        (cond
+          ((err-p ws) ws)
+          ((err-p al) (rterr "ERR_OOM" (rterr-msg (cdr al))))
+          (t (let* ((out (tensor-of st (cdr al)))
+                    (r (cond ((null out) (rterr "ERR_INTERNAL" "QUANT_MATMUL output handle is not live"))
+                             ((not (output? out odt (* m n) cuda)) (rterr "ERR_INTERNAL" "QUANT_MATMUL output tensor is malformed"))
+                             (cuda (qm-cuda st mode s out m n k (cdr ws)))
+                             (t (qm-cpu st mode s out k)))))
+               (if (ok-p r) al (let () (drv st 'tensor-free (list (cdr al))) r))))))))
+  ;; True when the driver allocated what a verb asked for.
+  (def- output? ((x any) (dt any) (n any) (cuda any)) -> any (and (operand? x cuda) (exact? x dt n)))
+  ;; QUANT_MATMUL mode string.
+  (def- qm-parse-mode ((mode any)) -> any
+    (cond ((equal mode "w8a16") 0)
+          ((or (equal mode "w8a8") (equal mode "w8a8_static")) 1)
+          ((or (equal mode "w8a8_dyn") (equal mode "w8a8_dynamic")) 2)
+          (t -1)))
+  ;; Tensors of operand tokens in order. Bit i of opt lets operand i be 0. The first bad token gives 'parse and the first
+  ;; dead handle 'stale.
+  (def- (operands rt !e :where (QuantDriver rt !e)) ((st rt) (toks any) (opt any)) -> any !e (operands-from st toks opt nil))
+  ;; Collects operands.
+  (def- (operands-from rt !e :where (QuantDriver rt !e)) ((st rt) (toks any) (opt any) (acc any)) -> any !e
+    (if (null toks) (reverse acc)
+      (let* ((h (arg-u64 (car toks)))
+             (r (if (null h) 'parse (live-operands st (list h) (if (equal (car toks) "0") opt 0) nil))))
+        (if (or (eq r 'parse) (eq r 'stale)) r
+          (operands-from st (cdr toks) (u64-shr opt 1) (cons (car r) acc))))))
+  ;; Handles of tokens, nil for a bad one.
+  (def- handle-list ((toks any)) -> any (if (null toks) nil (cons (arg-u64 (car toks)) (handle-list (cdr toks)))))
+  ;; Tensors of handles in order, or 'stale. Bit i of opt lets handle i be 0.
+  (def- (live-operands rt !e :where (QuantDriver rt !e)) ((st rt) (hs any) (opt any) (acc any)) -> any !e
+    (if (null hs) (reverse acc)
+      (let ((x (if (= (car hs) 0) nil (tensor-of st (car hs)))))
+        (if (and (null x) (not (and (= (car hs) 0) (= (u64-and opt 1) 1)))) 'stale
+          (live-operands st (cdr hs) (u64-shr opt 1) (cons x acc))))))
+  ;; True when a present operand may not be used by a kernel.
+  (def- (any-forbidden? rt !e :where (QuantDriver rt !e)) ((st rt) (s any)) -> any !e
+    (if (null s) nil
+      (or (and (not (null (car s))) (drv st 'tensor-forbidden (list (car s)))) (any-forbidden? st (cdr s)))))
+  ;; QUANT_MATMUL mode A W w_scale a_scale? bias? M N K out_dtype. The reply is the new tensor handle.
+  (def- (quant-matmul-verb rt !e :where (QuantDriver rt !e)) ((st rt) (args any)) -> any !e
+    (let* ((bad (rterr "BAD_ARGS" "bad QUANT_MATMUL args")) (mode (if (= (len args) 10) (qm-parse-mode (car args)) -1))
+           (odt (if (< mode 0) -1 (dtype-from-str (a args 9)))) (s (if (< odt 0) nil (operands st (slice-list args 1 5) 24)))
+           (m (arg-i64 (a args 6))) (n (arg-i64 (a args 7))) (k (arg-i64 (a args 8))))
+      (cond
+        ((null s) bad)
+        ((eq s 'parse) (rterr "ERR_PARSE" "bad QUANT_MATMUL args"))
+        ((eq s 'stale) (rterr "ERR_STALE_HANDLE" "stale handle"))
+        ((or (null m) (null n) (null k)) bad)
+        (t (reply-handle (quant-matmul-op st mode s m n k odt))))))
+  ;; Result with a handle as a reply payload.
+  (def- reply-handle ((r any)) -> any (if (ok-p r) (cons 'ok (str (cdr r))) r))
+
+  ;; First operand of the in-process binding with forbidden storage, as an error text, or nil.
+  (def- (ffi-forbidden rt !e :where (QuantDriver rt !e)) ((st rt) (s any) (names any)) -> any !e
+    (cond
+      ((null s) nil)
+      ((and (not (null (car s))) (drv st 'tensor-forbidden (list (car s))))
+       (cat "ERR_INVALID_ARG QUANT_MATMUL " (car names) " cannot be mmap, kv_pool, or Metal tensor"))
+      (t (ffi-forbidden st (cdr s) (cdr names)))))
+  ;; Status of an error code at the C boundary.
+  (def- ffi-status ((code any)) -> any
+    (cond ((equal code "ERR_SESSION_POISONED") 'poisoned)
+          ((equal code "ERR_STALE_HANDLE") 'stale)
+          ((or (equal code "ERR_DTYPE") (equal code "ERR_BAD_DTYPE")) 'dtype)
+          ((equal code "ERR_OOM") 'oom)
+          ((equal code "ERR_CUDA") 'cuda)
+          ((or (equal code "ERR_CAPTURE") (equal code "ERR_UNSUPPORTED")) 'unsupported)
+          ((or (equal code "ERR_INVALID_ARG") (equal code "ERR_SHAPE")) 'inval)
+          (t 'rpc)))
+  ;; In-process QUANT_MATMUL on the handles (A W w_scale a_scale bias), where 0 is allowed for the last two. Returns
+  ;; (ok handle) or (status text). The core owns the entry lock and joins an asynchronous plan first.
+  (def (ffi-quant-matmul rt !e :where (QuantDriver rt !e)) ((st rt) (mode any) (handles any) (m any) (n any) (k any) (odt any)) -> any !e
+    (cond
+      ((or (< odt 0) (> odt 9)) (list 'dtype (cat "ERR_DTYPE unknown out_dtype " (str odt))))
+      ((rt-poisoned? st) (list 'poisoned "ERR_SESSION_POISONED session is poisoned"))
+      (t (let* ((s (live-operands st handles 24 nil))
+                (bad (if (eq s 'stale) nil (ffi-forbidden st s (list "A" "W" "w_scale" "a_scale" "bias")))))
+           (cond
+             ((eq s 'stale) (list 'stale "ERR_STALE_HANDLE stale tensor handle in quant_matmul"))
+             ((not (null bad)) (list 'inval bad))
+             (t (let ((r (quant-matmul-op st mode s m n k odt)))
+                  (if (ok-p r) (list 'ok (cdr r))
+                    (let ((code (if (rt-poisoned? st) "ERR_SESSION_POISONED" (rterr-code (cdr r)))))
+                      (list (ffi-status code) (cat code " " (rterr-msg (cdr r)))))))))))))
+
+  ;; ---- FP8 QGEMM ----
+
+  ;; FP8 mode names the QGEMM dispatch accepts.
+  (def- fp8-mode? ((mode any)) -> any
+    (or (equal mode "fp8") (equal mode "e4m3") (equal mode "e4m3fn")))
+  ;; Dot product of activations xs and dequantized weights ws, in the order of the AVX2 build of the C runtime: eight lanes
+  ;; over whole groups of eight, their sum, then the tail in K order. Each step is one fused binary32 operation.
+  (def- fp8-dot ((xs any) (ws any) (k any)) -> any
+    (if (< k 8) (fp8-tail xs ws 0.0)
+      (let ((r (fp8-lanes xs ws (/ k 8) (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))))
+        (fp8-tail (a r 1) (a r 2) (sum-lanes (car r) 0.0)))))
+  ;; Tail of a dot product in K order.
+  (def- fp8-tail ((xs any) (ws any) (acc any)) -> any
+    (if (null xs) acc (fp8-tail (cdr xs) (cdr ws) (f32-fma (car xs) (car ws) acc))))
+  ;; Runs n groups of eight through the lanes. Returns (lanes, rest of xs, rest of ws).
+  (def- fp8-lanes ((xs any) (ws any) (n any) (lanes any)) -> any
+    (if (= n 0) (list lanes xs ws)
+      (let ((r (fp8-group xs ws lanes nil))) (fp8-lanes (a r 1) (a r 2) (- n 1) (car r)))))
+  ;; One group of eight.
+  (def- fp8-group ((xs any) (ws any) (lanes any) (acc any)) -> any
+    (if (null lanes) (list (reverse acc) xs ws)
+      (fp8-group (cdr xs) (cdr ws) (cdr lanes) (cons (f32-fma (car xs) (car ws) (car lanes)) acc))))
+  ;; Sum of the lanes in order, rounded to f32 at each step.
+  (def- sum-lanes ((xs any) (acc any)) -> any (if (null xs) acc (sum-lanes (cdr xs) (f32-round (+ acc (car xs))))))
+  ;; A weight row as f32 values: each decoded code times the scale of the row.
+  (def- fp8-weights ((qs any) (scale any)) -> any
+    (if (null qs) nil (cons (f32-round (* (fp8-decode (car qs)) scale)) (fp8-weights (cdr qs) scale))))
+  ;; Dequantized weight rows.
+  (def- fp8-weight-rows ((rows any) (sc any)) -> any
+    (if (null rows) nil (cons (fp8-weights (car rows) (car sc)) (fp8-weight-rows (cdr rows) (cdr sc)))))
+  ;; One output row on top of acc, in reverse.
+  (def- fp8-cpu-row ((xs any) (ws any) (k any) (acc any)) -> any
+    (if (null ws) acc (fp8-cpu-row xs (cdr ws) k (cons (fp8-dot xs (car ws) k) acc))))
+  ;; All output rows.
+  (def- fp8-cpu-rows ((acts any) (ws any) (k any) (acc any)) -> any
+    (if (null acts) (reverse acc) (fp8-cpu-rows (cdr acts) ws k (fp8-cpu-row (car acts) ws k acc))))
+
+  ;; Module key of the FP8 QGEMM kernel, as (ok . key). Native FP8 is opt-in with ALIEN_ML_FP8_NATIVE=1 on sm_89 or newer,
+  ;; and a driver that cannot load it uses the portable kernel.
+  (def- (fp8-ensure rt !e :where (QuantDriver rt !e)) ((st rt)) -> any !e
+    (let ((cur (sub-get st "fp8-module")) (cold (rterr "ERR_CUDA" "FP8 QGEMM must warm up before CUDA Graph capture")))
+      (cond
+        ((not (null cur)) (cons 'ok cur))
+        ((rt-capturing? st) cold)
+        ((and (not (ask st 'is-mock)) (>= (sm-num (ask st 'sm-arch)) 89) (equal (drv st 'env (list "ALIEN_ML_FP8_NATIVE")) "1")
+              (ok-p (ensure-module! st "fp8-native" (list "alien_fp8_qgemm" "alien_fp8_lt_pack") cold)))
+         (let () (sub-put! st "fp8-module" "fp8-native") (cons 'ok "fp8-native")))
+        ((err-p (ensure-module! st "fp8-qgemm" (list "alien_fp8_qgemm") cold)) (rterr "ERR_CUDA" "could not load FP8 QGEMM PTX"))
+        (t (let () (sub-put! st "fp8-module" "fp8-qgemm") (cons 'ok "fp8-qgemm"))))))
+  ;; Clears the guard, checks and packs the activations, then runs cuBLASLt into cp. The guard keeps the portable kernel
+  ;; from overwriting a valid cuBLASLt result.
+  (def- (fp8-launch-lt rt !e :where (QuantDriver rt !e)) ((st rt) (lt any) (s any) (cp any) (packed any) (guard any)) -> any !e
+    (let* ((total (+ (num s 0) (num s 1) (num s 2))) (gx (ceil-div total 256))
+           (r1 (drv! st 'memset-d32-async (list guard 0 1 (rt-stream st)) "FP8 Lt guard memset failed"))
+           (r2 (if (err-p r1) r1
+                 (launch! st "fp8-native"
+                          (launch "alien_fp8_lt_pack" (list (if (> gx 131072) 131072 gx) 1 1) (list 256 1 1) 0
+                                  (append (ptrs-of s 3)
+                                          (list (raw-ptr-w packed) (raw-ptr-w guard) (u64-w (num s 0)) (u64-w (num s 1)) (u64-w (num s 2))
+                                                (u32-w (if (= (dt-of s 0) 8) 1 0)))))
+                          (rt-stream st) "FP8 Lt qualification launch failed: " ""))))
+      (if (err-p r2) r2 (service st 'fp8-lt-run (list lt packed (dev s 1) cp (rt-stream st))))))
+  ;; Bytes that a CUDA QGEMM uses in its output tensor: the f32 result, and with cuBLASLt one byte for each packed activation
+  ;; and the 32-bit guard behind it.
+  (def- fp8-bytes ((lt any) (m any) (n any) (k any)) -> any (+ (* 4 m n) (if (null lt) 0 (+ (* m k) 4))))
+  ;; Output tensor of a CUDA QGEMM as (ok . (handle lt)). cuBLASLt needs room for packed activations and the guard behind the
+  ;; result. When the driver has no memory for them the plain kernel runs alone.
+  (def- (fp8-output rt !e :where (QuantDriver rt !e)) ((st rt) (key any) (s any) (m any) (n any) (k any)) -> any !e
+    (let* ((lt (if (equal key "fp8-native") (drv st 'fp8-lt-entry (list m n k)) nil))
+           (big (if (null lt) nil (service st 'tensor-alloc-ex (list 0 (* m n) (+ (/ (* m k) 4) 1) t)))))
+      (if (and (ok-p big) (u64? (cdr big)) (> (cdr big) 0)) (cons 'ok (list (cdr big) lt))
+        (let ((al (tensor-alloc! st 0 (* m n) t))) (if (err-p al) (rterr "ERR_OOM" "") (cons 'ok (list (cdr al) nil)))))))
+  ;; Gives up an output that queued work may still write: the stream drains first. A failed drain poisons the session, which
+  ;; then keeps the buffer. A stream under capture cannot drain, and the graph may replay, so the buffer stays there too.
+  (def- (fp8-discard rt !e :where (QuantDriver rt !e)) ((st rt) (h any)) -> any !e
+    (cond
+      ((not (= (ask st 'capture-state) 0)) nil)
+      ((cu-bad? (drv st 'stream-sync (list (rt-stream st)))) (ask st 'poison))
+      (t (drv st 'tensor-free (list h)))))
+  ;; CUDA FP8 QGEMM, with cuBLASLt first where it applies.
+  (def- (fp8-cuda rt !e :where (QuantDriver rt !e)) ((st rt) (s any) (m any) (n any) (k any)) -> any !e
+    (let* ((nt (ceil-div n 16)) (grid (* (ceil-div m 16) nt))
+           (e (if (> grid 2147483647) (rterr "BAD_SHAPE" "FP8 QGEMM grid too large") (fp8-ensure st)))
+           (al (if (err-p e) e (fp8-output st (cdr e) s m n k))))
+      (if (err-p al) al
+        (let* ((h (cadr al)) (lt (a (cdr al) 1)) (out (tensor-of st h))
+               (room (and (output? out 0 (* m n) t) (>= (tensorslot-nbytes out) (fp8-bytes lt m n k))))
+               (cp (if room (tensorslot-dev-ptr out) 0)) (packed (+ cp (* 4 m n))) (guard (if (null lt) 0 (+ packed (* m k))))
+               (r1 (cond ((= cp 0) (rterr "ERR_INTERNAL" "FP8 QGEMM output tensor is malformed"))
+                         ((null lt) (okay))
+                         (t (fp8-launch-lt st lt s cp packed guard))))
+               (r2 (if (err-p r1) r1
+                     (launch! st (cdr e)
+                              (launch "alien_fp8_qgemm" (list grid 1 1) (list 16 16 1) 0
+                                      (append (ptrs-of s 3)
+                                              (list (raw-ptr-w cp) (u64-w m) (u64-w n) (u64-w k) (u64-w nt)
+                                                    (u32-w (if (= (dt-of s 0) 8) 1 0)) (raw-ptr-w guard))))
+                              (rt-stream st) "FP8 QGEMM launch failed: " ""))))
+          (if (ok-p r2) (cons 'ok h) (let () (fp8-discard st h) r2))))))
+  ;; True when a tensor of s lives on the device.
+  (def- any-cuda? ((s any)) -> any
+    (cond ((null s) nil) ((and (not (null (car s))) (tensorslot-is-cuda (car s))) t) (t (any-cuda? (cdr s)))))
+  ;; CPU FP8 QGEMM.
+  (def- (fp8-cpu rt !e :where (QuantDriver rt !e)) ((st rt) (s any) (m any) (n any) (k any)) -> any !e
+    (let* ((al (tensor-alloc! st 0 (* m n) nil)) (out (if (err-p al) nil (tensor-of st (cdr al)))))
+      (if (null out) (rterr "ERR_OOM" "")
+        (let* ((acts (if (output? out 0 (* m n) nil) (host-values st 'host-f64s (a s 0)) (rterr "ERR_INTERNAL" "FP8 QGEMM output tensor is malformed")))
+               (w (if (err-p acts) acts (host-values st 'host-bytes (a s 1)))) (sc (if (err-p w) w (host-values st 'host-f64s (a s 2)))))
+          (if (err-p sc) (let () (drv st 'tensor-free (list (cdr al))) sc)
+            (let ()
+              (drv st 'host-write-f64s
+                   (list out (fp8-cpu-rows (rows-of (cdr acts) k nil) (fp8-weight-rows (rows-of (cdr w) k nil) (cdr sc)) k nil)))
+              al))))))
+  ;; FP8 QGEMM on s = (A W scale). The other modes only run on the CPU and belong to the core. Returns (ok . handle).
+  (def (fp8-qgemm rt !e :where (QuantDriver rt !e)) ((st rt) (mode any) (s any) (m any) (n any) (k any)) -> any !e
+    (settled st (qgemm-run st mode s m n k (ask st 'is-cuda))))
+  ;; Checks and runs a QGEMM on the backend of the session.
+  (def- (qgemm-run rt !e :where (QuantDriver rt !e)) ((st rt) (mode any) (s any) (m any) (n any) (k any) (cuda any)) -> any !e
+    (cond
+      ((not (fp8-mode? mode))
+       (if (or cuda (any-cuda? s)) (rterr "UNSUPPORTED_BACKEND" "QGEMM is CPU-only") (service st 'op-qgemm (list mode s m n k))))
+      ((or (not (null (member nil s))) (bad-operand? s cuda) (any-forbidden? st s)) (rterr "BAD_HANDLE" "invalid FP8 QGEMM input handle"))
+      ((or (null (member (dt-of s 0) (list 0 8))) (not (= (dt-of s 1) 9)) (not (= (dt-of s 2) 0)))
+       (rterr "BAD_DTYPE" "FP8 QGEMM expects f32 or bf16 A, u8 W, f32 scales"))
+      ((or (<= m 0) (<= n 0) (<= k 0)) (rterr "BAD_ARGS" "FP8 QGEMM dimensions must be positive"))
+      ((or (> (* m k) 9223372036854775807) (> (* n k) 9223372036854775807) (> (* m n) 9223372036854775807))
+       (rterr "OVERFLOW" "FP8 QGEMM dimensions overflow"))
+      ((or (not (= (num s 0) (* m k))) (not (= (num s 1) (* n k))) (not (= (num s 2) n)))
+       (rterr "BAD_SHAPE" "FP8 QGEMM expects A[M,K], W[N,K], scale[N]"))
+      (cuda (fp8-cuda st s m n k))
+      (t (fp8-cpu st s m n k))))
+  ;; QGEMM mode A W scale M N K. The reply is the new tensor handle.
+  (def- (qgemm-verb rt !e :where (QuantDriver rt !e)) ((st rt) (args any)) -> any !e
+    (let* ((bad (rterr "BAD_ARGS" "bad QGEMM args")) (s (if (= (len args) 7) (operands st (slice-list args 1 3) 0) nil))
+           (m (arg-i64 (a args 4))) (n (arg-i64 (a args 5))) (k (arg-i64 (a args 6))))
+      (cond
+        ((null s) bad)
+        ((eq s 'parse) (rterr "ERR_PARSE" "bad QGEMM args"))
+        ((eq s 'stale) (rterr "ERR_STALE_HANDLE" "stale handle"))
+        ((or (null m) (null n) (null k)) bad)
+        (t (reply-handle (fp8-qgemm st (car args) s m n k))))))
+
+  ;; ---- FP8 verbs on the cuBLASLt engine ----
+
+  ;; FP8 verbs: name, argument tokens, tensors, mask of the tensors that may be 0, first integer and integer count.
+  (def- fp8-verbs () -> any
+    (list (list "FP8_LT_PREPARE" 0 0 0 0 0) (list "FP8_LT_GEMM" 8 3 0 5 3) (list "FP8_QUANT_BF16" 5 2 0 3 2)
+          (list "FP8_RESIDUAL_RMSNORM_BF16" 8 5 10 5 2) (list "FP8_SWIGLU_BF16" 6 3 0 3 3)))
+  ;; Tensors with offsets of the first n tokens, nil for a malformed token or 'bad for a stale one. Tokens are read in order,
+  ;; so a malformed one wins over a stale one.
+  (def- (fp8-slots rt !e :where (QuantDriver rt !e)) ((st rt) (args any) (n any) (opt any) (stale any) (acc any)) -> any !e
+    (if (= n 0) (if stale 'bad (reverse acc))
+      (let ((x (slot-off st (car args) (= (u64-and opt 1) 1))))
+        (if (null x) nil (fp8-slots st (cdr args) (- n 1) (u64-shr opt 1) (or stale (eq x 'bad)) (cons x acc))))))
+  ;; Byte range of elems elements of es bytes from the offset of a tensor on, nil for an absent one.
+  (def- fp8-range ((x any) (elems any) (es any)) -> any
+    (if (null (car x)) nil (list (+ (tensorslot-dev-ptr (car x)) (* (a x 1) es)) (* elems es))))
+  ;; True for a CUDA tensor of dtype dt with room for elems elements behind its offset.
+  (def- fp8-fit? ((x any) (dt any) (elems any)) -> any
+    (let ((y (car x))) (and (fits? y dt elems 1) (room? y (a x 1) elems))))
+  ;; Range of an optional f32 scalar, nil when absent or 'bad.
+  (def- fp8-scalar ((x any)) -> any
+    (cond ((null x) nil) ((fits? x 0 1 4) (list (tensorslot-dev-ptr x) 4)) (t 'bad)))
+  ;; True when the output range or tensor meets one of the inputs.
+  (def- fp8-alias? ((out any) (y any) (ranges any) (xs any)) -> any
+    (cond
+      ((and (null ranges) (null xs)) nil)
+      ((and (not (null xs)) (not (null (car xs))) (= (tensorslot-handle (car xs)) (tensorslot-handle y))) t)
+      ((and (not (null ranges)) (range-ov? out (car ranges) nil)) t)
+      (t (fp8-alias? out y (cdr ranges) (cdr xs)))))
+  ;; Tensors of (tensor offset) operands.
+  (def- fp8-tensors ((s any)) -> any (if (null s) nil (cons (car (car s)) (fp8-tensors (cdr s)))))
+  ;; Addresses of ranges, 0 for an absent one.
+  (def- starts ((rs any)) -> any (if (null rs) nil (cons (if (null (car rs)) 0 (car (car rs))) (starts (cdr rs)))))
+  ;; Addresses (a b d) of FP8_LT_GEMM operands, or nil.
+  (def- fp8-plan-gemm ((s any) (p any) (sc any)) -> any
+    (let* ((m (a p 0)) (n (a p 1)) (k (a p 2)) (d (a s 2)) (ddt (if (null (car d)) -1 (tensorslot-dtype (car d)))) (mn (* m n))
+           (ra (fp8-range (a s 0) (* m k) 1)) (rb (fp8-range (a s 1) (* n k) 1)) (rd (fp8-range d mn (dtype-size ddt)))
+           (s0 (fp8-scalar (car sc))) (s1 (fp8-scalar (a sc 1))))
+      (if (or (not (fp8-fit? (a s 0) 9 (* m k))) (not (fp8-fit? (a s 1) 9 (* n k))) (null (member ddt (list 0 8 9)))
+              (not (fp8-fit? d ddt mn)) (eq s0 'bad) (eq s1 'bad)
+              (fp8-alias? rd (car d) (list ra rb s0 s1) (append (fp8-tensors (list (a s 0) (a s 1))) sc)))
+        nil (starts (list ra rb rd)))))
+  ;; Launch of FP8_QUANT_BF16, or nil. Aligned whole vectors of eight run on the vector path of the sm_89 module.
+  (def- fp8-plan-quant ((s any) (p any) (sc any) (sm89 any)) -> any
+    (let* ((n (* (a p 0) (a p 1))) (x (a s 0)) (y (a s 1)) (rx (fp8-range x n 2)) (ry (fp8-range y n 1)) (s0 (fp8-scalar (car sc))))
+      (if (or (not (fp8-fit? x 8 n)) (not (fp8-fit? y 9 n)) (not (= (u64-and (car rx) 1) 0)) (eq s0 'bad)
+              (fp8-alias? ry (car y) (list rx s0) (list (car x) (car sc))))
+        nil
+        (let ((vec (and sm89 (= (u64-and n 7) 0) (= (u64-and (car rx) 15) 0) (= (u64-and (car ry) 7) 0))))
+          (launch "alien_fp8_quant_bf16_vec" (list (clamp-grid (ceil-div (if vec (/ n 8) n) 256)) 1 1) (list 256 1 1) 0
+                  (list (raw-ptr-w (car rx)) (raw-ptr-w (car ry)) (ptr-w (car sc)) (i64-w n)))))))
+  ;; Grid dimension under the CUDA limit of y and z. These kernels stride over the grid.
+  (def- clamp-grid ((g any)) -> any (if (> g 65535) 65535 g))
+  ;; Launch of FP8_RESIDUAL_RMSNORM_BF16, or nil. The sum may be written in place over x or the residual.
+  (def- fp8-plan-rms ((s any) (p any) (eps any)) -> any
+    (let* ((rows (a p 0)) (cols (a p 1)) (n (* rows cols)) (y (a s 4)) (rx (fp8-range (a s 0) n 2)) (rr (fp8-range (a s 1) n 2))
+           (rw (fp8-range (a s 2) cols 2)) (rs (fp8-range (a s 3) n 2)) (ry (fp8-range y n 1)))
+      (if (or (not (fp8-fit? (a s 0) 8 n)) (not (fp8-fit? (a s 2) 8 cols)) (not (fp8-fit? y 9 n))
+              (and (not (null rr)) (not (fp8-fit? (a s 1) 8 n))) (and (not (null rs)) (not (fp8-fit? (a s 3) 8 n)))
+              (fp8-alias? ry (car y) (list rx rr rw rs) (fp8-tensors (slice-list s 0 4)))
+              (range-ov? rs rw nil) (range-ov? rs rx t) (range-ov? rs rr t))
+        nil
+        (launch "alien_fp8_res_rmsnorm_bf16" (list (clamp-grid rows) 1 1) (list 256 1 1) 0
+                (append (addr-words (starts (list rx rr rw rs ry))) (list (i64-w rows) (i64-w cols) (f32-w eps)))))))
+  ;; Launch of FP8_SWIGLU_BF16, or nil. The inputs have rows of ld elements.
+  (def- fp8-plan-swiglu ((s any) (p any) (sm89 any)) -> any
+    (let* ((rows (a p 0)) (cols (a p 1)) (ld (a p 2)) (ie (+ (* (- rows 1) ld) cols)) (oe (* rows cols)) (y (a s 2))
+           (rg (fp8-range (a s 0) ie 2)) (ru (fp8-range (a s 1) ie 2)) (ry (fp8-range y oe 1)))
+      (if (or (not (fp8-fit? (a s 0) 8 ie)) (not (fp8-fit? (a s 1) 8 ie)) (not (fp8-fit? y 9 oe))
+              (fp8-alias? ry (car y) (list rg ru) (fp8-tensors (slice-list s 0 2))))
+        nil
+        (let ((vec (and sm89 (= (u64-and cols 7) 0) (= (u64-and ld 7) 0) (= (u64-and (u64-or (car rg) (car ru)) 15) 0)
+                        (= (u64-and (car ry) 7) 0))))
+          (launch "alien_fp8_swiglu_bf16" (list (clamp-grid (ceil-div (if vec (/ cols 8) cols) 256)) (clamp-grid rows) 1) (list 256 1 1) 0
+                  (append (addr-words (starts (list rg ru ry))) (list (i64-w rows) (i64-w cols) (i64-w ld))))))))
+  ;; Pointer parameters of addresses.
+  (def- addr-words ((ps any)) -> any (if (null ps) nil (cons (raw-ptr-w (car ps)) (addr-words (cdr ps)))))
+
+  ;; Readies the cuBLASLt FP8 engine for this stream. The first call, and any call with a scratch size, warms it up.
+  (def- (fp8-engine rt !e :where (QuantDriver rt !e)) ((st rt) (scratch any)) -> any !e
+    (cond
+      ((not (and (ask st 'is-cuda) (ask st 'loaded))) (rterr "ERR_NO_CUDA" "FP8_LT requires CUDA session"))
+      ((and (not (null (sub-get st "fp8-engine"))) (= scratch 0)) (okay))
+      ((and (null (sub-get st "fp8-engine")) (rt-capturing? st)) (rterr "ERR_CAPTURE" "call FP8_LT_PREPARE before CUDA Graph capture"))
+      (t (let ((r (service st 'fp8-lt-warmup (list (rt-stream st) scratch))))
+           (if (err-p r) (rterr "ERR_CUDA" (rterr-msg (cdr r))) (let () (sub-put! st "fp8-engine" t) (okay)))))))
+  ;; Entries of the auxiliary FP8 module that this file launches.
+  (def- fp8-aux-names () -> any (list "alien_fp8_quant_bf16_vec" "alien_fp8_res_rmsnorm_bf16" "alien_fp8_swiglu_bf16"))
+  ;; Module key of the auxiliary FP8 kernels as (ok . key): the sm_89 build where it loads, else the sm_80 one.
+  (def- (fp8-aux rt !e :where (QuantDriver rt !e)) ((st rt)) -> any !e
+    (let ((cold (rterr "ERR_CAPTURE" "call FP8_LT_PREPARE before CUDA Graph capture")))
+      (cond
+        ((not (null (sub-get st "fp8-aux"))) (cons 'ok (sub-get st "fp8-aux")))
+        ((and (>= (sm-num (ask st 'sm-arch)) 89) (ok-p (ensure-module! st "fp8-aux-sm89" (fp8-aux-names) cold)))
+         (let () (sub-put! st "fp8-aux" "fp8-aux-sm89") (cons 'ok "fp8-aux-sm89")))
+        (t (let ((r (ensure-module! st "fp8-aux-sm80" (fp8-aux-names) cold)))
+             (if (err-p r) r (let () (sub-put! st "fp8-aux" "fp8-aux-sm80") (cons 'ok "fp8-aux-sm80"))))))))
+  ;; FP8_LT_PREPARE [scratch_bytes]: warms up the engine and loads the auxiliary kernels, so that a capture finds both.
+  (def- (fp8-prepare rt !e :where (QuantDriver rt !e)) ((st rt) (args any)) -> any !e
+    (let ((scratch (cond ((null args) 0) ((null (cdr args)) (arg-i64 (car args))) (t nil))))
+      (if (or (null scratch) (< scratch 0)) (rterr "ERR_PARSE" "bad FP8_LT_PREPARE args")
+        (let* ((e (fp8-engine st scratch)) (x (if (err-p e) e (fp8-aux st)))) (if (err-p x) x (okay))))))
+  ;; Sizes of an FP8 verb that must be positive and fit a signed 64-bit count.
+  (def- fp8-dims? ((kind any) (p any)) -> any
+    (let ((x (a p 0)) (y (a p 1)) (z (a p 2)) (big 9223372036854775807))
+      (and (> x 0) (> y 0) (<= (* x y) big)
+           (cond ((= kind 1) (and (> z 0) (<= (* x z) big) (<= (* y z) big)))
+                 ((= kind 4) (and (>= z y) (<= (+ (* (- x 1) z) y) big)))
+                 (t t)))))
+  ;; Parses count i64 integers from args[off] on, or nil.
+  (def- i64s-of ((args any) (off any) (count any)) -> any
+    (let ((xs (i64-list (slice-list args off count)))) (if (or (< (len xs) count) (not (null (member nil xs)))) nil xs)))
+  ;; Signed integers of tokens, nil for a bad one.
+  (def- i64-list ((toks any)) -> any (if (null toks) nil (cons (arg-i64 (car toks)) (i64-list (cdr toks)))))
+  ;; Loads the auxiliary module and submits the launch of a validated kernel verb.
+  (def- (fp8-aux-run rt !e :where (QuantDriver rt !e)) ((st rt) (kind any) (s any) (p any) (sc any) (eps any) (bad any)) -> any !e
+    (let ((plan (lambda ((sm89 any)) -> any
+                  (cond ((= kind 2) (fp8-plan-quant s p sc sm89)) ((= kind 3) (fp8-plan-rms s p eps)) (t (fp8-plan-swiglu s p sm89))))))
+      (if (null (plan nil)) bad
+        (let* ((e (fp8-engine st 0)) (x (if (err-p e) e (fp8-aux st))))
+          (if (err-p x) x
+            (let ((l (plan (equal (cdr x) "fp8-aux-sm89"))))
+              (launch! st (cdr x) l (rt-stream st) (cat (car l) " launch failed: CUresult=") "")))))))
+  ;; Runs a validated FP8_LT_GEMM on the engine: row-major a times transposed b, both E4M3, scaled by the optional scalars.
+  (def- (fp8-gemm-run rt !e :where (QuantDriver rt !e)) ((st rt) (s any) (p any) (sc any) (fast any) (bad any)) -> any !e
+    (let* ((ptrs (fp8-plan-gemm s p sc)) (e (if (null ptrs) bad (fp8-engine st 0))))
+      (cond
+        ((err-p e) e)
+        ((or (> (a p 0) 2147483647) (> (a p 1) 2147483647) (> (a p 2) 2147483647))
+         (rterr "BAD_SHAPE" "FP8 GEMM dimensions must be in [1, INT_MAX]"))
+        (t
+         (let ((r (service st 'fp8-lt-gemm
+                    (list (a ptrs 0) (a ptrs 1) (a ptrs 2) (tensorslot-dtype (car (a s 2))) (car (starts (list (fp8-scalar (car sc)))))
+                          (car (starts (list (fp8-scalar (a sc 1))))) (a p 0) (a p 1) (a p 2) (if (= fast 0) 0 1) (rt-capturing? st) (rt-stream st)))))
+           (if (err-p r) r (okay)))))))
+  ;; Parses and runs one FP8 verb after FP8_LT_PREPARE. kind is its row number.
+  (def- (fp8-exec rt !e :where (QuantDriver rt !e)) ((st rt) (kind any) (verb any) (args any) (row any)) -> any !e
+    (let* ((n (len args)) (want (a row 1)) (parse (rterr "ERR_PARSE" (cat "bad " verb " args")))
+           (s (if (or (= n want) (and (= kind 1) (= n 9))) (fp8-slots st args (a row 2) (a row 3) nil nil) nil))
+           (p (i64s-of args (a row 4) (a row 5))) (fast (if (and (= kind 1) (= n 9)) (arg-i64 (a args 8)) 0))
+           (eps (if (= kind 3) (parse-f32-strict (a args 7)) 0.0))
+           (hs (cond ((= kind 1) (handle-list (slice-list args 3 2))) ((= kind 2) (handle-list (slice-list args 2 1))) (t nil))))
+      (if (or (null s) (null p) (null fast) (null eps) (not (f32-nonneg? eps)) (not (null (member nil hs))) (not (fp8-dims? kind p))) parse
+        (let ((sc (if (eq s 'bad) nil (live-operands st hs 3 nil))) (bad (rterr "ERR_INVALID_ARG" (cat "invalid " verb " slot dtype/shape/alias"))))
+          (cond
+            ((eq s 'bad) (rterr "ERR_PARSE" (cat "bad " verb " slot handle or offset")))
+            ((eq sc 'stale) (rterr "ERR_STALE_HANDLE" (cat "stale " verb " scale handle")))
+            ((= kind 1) (fp8-gemm-run st s p sc fast bad))
+            (t (fp8-aux-run st kind s p sc eps bad)))))))
+  ;; Runs one FP8 verb. A failure also ends an open graph capture, whose replay would miss the step.
+  (def- (fp8-dispatch rt !e :where (QuantDriver rt !e)) ((st rt) (verb any) (args any)) -> any !e
+    (let* ((names (verb-names (fp8-verbs))) (kind (- (len names) (len (member verb names))))
+           (r (if (= kind 0) (fp8-prepare st args) (fp8-exec st kind verb args (verb-row (fp8-verbs) verb)))))
+      (if (and (err-p r) (rt-capturing? st)) (ask st 'capture-failed) nil)
+      r))
+
+  ;; ---- registry ----
+
+  ;; Verbs of this file that work on plain operands.
+  (def- matmul-verb-names () -> any (list "QUANT_MATMUL" "QGEMM"))
+  ;; Names of a family.
+  (def- family-verbs ((family any)) -> any
+    (case family
+      (mx (mx-verb-names)) (w8 (w8-verb-names)) (qs (qs-verb-names)) (nv (nv-verb-names)) (w4t (w4t-verb-names))
+      (awq (awq-verb-names)) (fp8 (verb-names (fp8-verbs))) (else (matmul-verb-names))))
+  ;; Families in table order.
+  (def- families () -> any (list 'mx 'w8 'qs 'nv 'w4t 'awq 'fp8 'matmul))
+  ;; Verbs of the families in order.
+  (def- verbs-of ((fs any)) -> any (if (null fs) nil (append (family-verbs (car fs)) (verbs-of (cdr fs)))))
+  ;; All 87 verb names of this module.
+  (def cuda-quant-verb-names () -> any (verbs-of (families)))
+  ;; First family in fs with exactly this verb, or nil.
+  (def- family-of ((fs any) (verb any)) -> any
+    (cond ((null fs) nil) ((member verb (family-verbs (car fs))) (car fs)) (t (family-of (cdr fs) verb))))
+  ;; Owner of a verb: quant, or nil for a verb of another module and for an unknown name behind one of our prefixes.
+  (def cuda-quant-verb-owner ((verb any)) -> any (if (null (family-of (families) verb)) nil 'quant))
+  ;; Dispatch tag of this module in the core's verb map. The other CUDA modules use 101 to 105.
+  (def cuda-quant-tag () -> i64 106)
+  ;; Adds the tag of every verb to a verb map. Returns (ok . map), or (err . message) when a verb already has an entry. A
+  ;; failed registration returns no map, so the core cannot start with a verb that reaches the wrong module.
+  (def cuda-quant-register-tags! ((reg (map str any))) -> (pair sym any) (add-tags reg (cuda-quant-verb-names)))
+  ;; Adds the remaining names.
+  (def- add-tags ((reg (map str any)) (names any)) -> (pair sym any)
+    (cond ((null names) (cons 'ok reg))
+          ((has reg (car names))
+           (cons 'err (cat "duplicate verb " (car names) ": tag " (str (cuda-quant-tag)) " and entry " (format-sexp (get reg (car names))))))
+          (t (add-tags (put reg (car names) (cuda-quant-tag)) (cdr names)))))
+  ;; No verb of this module works on a poisoned session, not even one that only frees scratch.
+  (def cuda-quant-poison-ok-p ((verb any)) -> bool nil)
+
+  ;; Runs a verb of a family.
+  (def- (run-family rt !e :where (QuantDriver rt !e)) ((st rt) (family any) (verb any) (args any)) -> any !e
+    (case family
+      (mx (mx-dispatch st verb args))
+      (w8 (w8-dispatch st verb args))
+      (qs (qs-dispatch st verb args))
+      (nv (nv-dispatch st verb args))
+      (w4t (w4t-dispatch st verb args))
+      (awq (awq-dispatch st verb args))
+      (fp8 (fp8-dispatch st verb args))
+      (else (if (equal verb "QGEMM") (qgemm-verb st args) (quant-matmul-verb st args)))))
+  ;; Dispatches one verb with its argument tokens. Returns nil for a verb of another module, (ok . payload) or
+  ;; (err . RtErr). A poisoned session refuses every verb before any other driver call, and a verb that poisons it reports
+  ;; that instead of its own code.
+  (def (cuda-quant-try-dispatch rt !e :where (QuantDriver rt !e)) ((st rt) (verb any) (args any)) -> any !e
+    (let ((family (family-of (families) verb)))
+      (cond
+        ((null family) nil)
+        ((rt-poisoned? st) (rterr "ERR_SESSION_POISONED" "session is poisoned"))
+        (t (settled st (run-family st family verb args))))))
+
+  ;; PTX modules of this family: key, emitter module of ext/ml/kernels and the call that returns the text. The core emits
+  ;; a module once, on the first ptx-get-fn with its key.
+  (def cuda-quant-ptx-modules () -> any
+    (list (list "mxfp4" "emit_mxfp4" "emit-mxfp4-ptx") (list "w8a8" "emit_w8a8" "emit-w8a8-ptx")
+          (list "quant-suite" "emit_quant_suite" "emit-quant-suite-ptx") (list "nvfp4" "emit_nvfp4" "emit-nvfp4-ptx")
+          (list "w4-turbo" "emit_quant_w4_turbo" "emit-w4-turbo-ptx") (list "awq-gptq" "emit_awq_gptq" "emit-awq-gptq-ptx")
+          (list "quant-matmul" "emit_quant_matmul" "emit-quant-matmul-ptx")
+          (list "fp8-qgemm" "emit_fp8_qgemm" "emit-fp8-portable-ptx-result") (list "fp8-native" "emit_fp8_qgemm" "emit-fp8-native-ptx-result")
+          (list "fp8-aux-sm80" "emit_cublaslt_fp8_ptx" "emit-fp8-aux-ptx sm_80")
+          (list "fp8-aux-sm89" "emit_cublaslt_fp8_ptx" "emit-fp8-aux-ptx sm_89")))
+  ;; Entries that this family resolves in a module.
+  (def cuda-quant-kernel-names ((key any)) -> any
+    (cond ((equal key "mxfp4") (mx-kernel-names)) ((equal key "w8a8") (w8-kernel-names)) ((equal key "quant-suite") (qs-kernel-names))
+          ((equal key "nvfp4") (nv-kernel-names)) ((equal key "w4-turbo") (w4t-kernel-names)) ((equal key "awq-gptq") (awq-kernel-names))
+          ((equal key "quant-matmul") (qm-kernel-names)) ((equal key "fp8-qgemm") (list "alien_fp8_qgemm"))
+          ((equal key "fp8-native") (list "alien_fp8_qgemm" "alien_fp8_lt_pack"))
+          ((or (equal key "fp8-aux-sm80") (equal key "fp8-aux-sm89")) (fp8-aux-names)) (t nil)))
+  ;; Launch geometry of the tensor-core W8A16 / W4A16 kernels, for the module that owns QUANT_PACK and its GEMMs.
+  (def cuda-quant-qmma-specs () -> any (qmma-specs)))

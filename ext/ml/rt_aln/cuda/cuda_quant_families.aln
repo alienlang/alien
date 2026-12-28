@@ -1,0 +1,1064 @@
+;;; ext/ml/rt_aln/cuda/cuda_quant_families.aln -- Pure-Alien planners and handlers of the MXFP4, W8A8 and W4 turbo verb
+;;; families of the CUDA quant runtime, plus the launch geometry of the tensor-core W8A16 / W4A16 kernels.
+;;;
+;;; A planner is pure. It checks shapes, dtypes, alignment and aliasing in the order of the C runtime and returns launches
+;;; with their parameters in PTX order, so a refused request never reaches the driver. The handlers do the driver steps
+;;; through the trait QuantDriver of cuda_quant_core.
+
+(module cuda_quant_families
+  (import cuda_quant_core)
+  (import ml.math_pure :as mp)
+  (export mx-verb-names mx-dispatch mx-kernel-names w8-verb-names w8-dispatch w8-kernel-names
+          w4t-verb-names w4t-dispatch w4t-ensure w4t-kernel-names qmma-specs qmma-kernel-names)
+
+  ;; ---- shared helpers ----
+
+  ;; Tensor fit check by index.
+  (def- fit ((s any) (i any) (dt any) (need any) (al any)) -> any (fits? (a s i) dt need al))
+  ;; Refusal shorthand.
+  (def- pe ((id any)) -> any (plan-err id))
+  ;; Launch with blocks of bx threads and no dynamic shared memory, the common case.
+  (def- la ((fn any) (gx any) (gy any) (gz any) (bx any) (params any)) -> any
+    (launch fn (list gx gy gz) (list bx 1 1) 0 params))
+  ;; Verb words plus one trailing computed word.
+  (def- w+ ((s any) (p any) (f any) (extra any)) -> any (append (words-of s p f) (list extra)))
+  ;; Grid cap the CUDA driver imposes on x.
+  (def- grid-x-max () 2147483647)
+
+  ;; ---- MXFP4 ----
+
+  ;; MXFP4 kernel entries in module order, matching emit_mxfp4.
+  (def mx-kernel-names () -> any
+    (list "mxfp4_dequant_bf16" "mxfp4_qkv_rope_kv" "mxfp4_sink_attn_prefill"
+          "mxfp4_sink_attn_prefill_tc_d64" "mxfp4_sink_attn_decode" "mxfp4_sink_attn_reduce"
+          "mxfp4_moe_route_group" "mxfp4_moe_route_m1" "mxfp4_moe_gate_up_swiglu"
+          "mxfp4_moe_gate_up_swiglu_tc" "mxfp4_moe_gu_b1" "mxfp4_moe_gu_hybrid_m16"
+          "mxfp4_moe_gu_hybrid_m32" "mxfp4_moe_down" "mxfp4_moe_down_tc" "mxfp4_moe_down_b1"
+          "mxfp4_moe_down_hybrid_m16" "mxfp4_moe_down_hybrid_m32" "mxfp4_slice_last_bf16"
+          "mxfp4_moe_combine_add" "mxfp4_moe_combine_rmsnorm" "mxfp4_add_rmsnorm"
+          "mxfp4_step_prep" "mxfp4_bf16_gemv_bias"))
+
+  ;; MXFP4 verb table: name, tensors, integers, floats, optional mask, planner id.
+  (def- mx-verbs () -> any
+    (list
+      (list "MXFP4_PREPARE" 0 0 0 0 0)
+      (list "MXFP4_DEQUANT_BF16" 3 2 0 0 1)
+      (list "MXFP4_ROPE_YARN" 2 2 4 0 2)
+      (list "MXFP4_QKV_ROPE_KV" 7 7 0 8 3)
+      (list "MXFP4_SINK_ATTN_PREFILL" 5 8 0 0 4)
+      (list "MXFP4_SINK_ATTN_DECODE" 8 7 0 192 5)
+      (list "MXFP4_MOE_ROUTE_GROUP" 10 4 0 0 6)
+      (list "MXFP4_MOE_GATE_UP_SWIGLU" 11 4 2 0 7)
+      (list "MXFP4_MOE_DOWN" 11 4 0 0 8)
+      (list "MXFP4_MOE_COMBINE_ADD" 2 3 0 0 9)
+      (list "MXFP4_MOE_COMBINE_RMSNORM" 4 3 1 0 10)
+      (list "MXFP4_ADD_RMSNORM" 4 2 1 2 11)
+      (list "MXFP4_STEP_PREP" 2 1 0 0 12)
+      (list "MXFP4_BF16_GEMV_BIAS" 4 3 0 4 13)
+      (list "MXFP4_SLICE_LAST" 2 3 0 0 14)))
+  ;; Verb names this family owns.
+  (def mx-verb-names () -> any (verb-names (mx-verbs)))
+  ;; Planner refusals, indexed by error id.
+  (def- mx-err-msg ((id any)) -> any
+    (nth-or (list
+      "MXFP4 invalid arguments"
+      "MXFP4_DEQUANT_BF16 expects blocks scales out N(>=1) K(>=32, %32==0)"
+      "MXFP4_DEQUANT_BF16 size overflow" "MXFP4_DEQUANT_BF16 buffer dtype/size/alias mismatch"
+      "MXFP4_DEQUANT_BF16 grid overflow" "MXFP4_ROPE_YARN cannot run during CUDA Graph capture"
+      "MXFP4_ROPE_YARN invalid hyper-parameters" "MXFP4_ROPE_YARN cos/sin slots invalid or overlapping"
+      "MXFP4_QKV_ROPE_KV invalid shape" "MXFP4_QKV_ROPE_KV size overflow"
+      "MXFP4_QKV_ROPE_KV cos/sin table too small for positions" "MXFP4_QKV_ROPE_KV buffer dtype/size/alias mismatch"
+      "MXFP4_QKV_ROPE_KV grid overflow" "MXFP4_SINK_ATTN_PREFILL invalid shape/window/cap"
+      "MXFP4_SINK_ATTN_PREFILL size overflow" "MXFP4_SINK_ATTN_PREFILL buffer dtype/size/alias mismatch"
+      "MXFP4_SINK_ATTN_PREFILL grid overflow" "MXFP4_SINK_ATTN_DECODE invalid shape/window/nsplits"
+      "MXFP4_SINK_ATTN_DECODE size overflow" "MXFP4_SINK_ATTN_DECODE buffer dtype/size/alias mismatch"
+      "MXFP4_SINK_ATTN_DECODE split buffers invalid or overlapping"
+      "MXFP4_MOE_ROUTE_GROUP requires M>=1, 1<=E<=256, 1<=K_top<=min(8,E), tile_m in 1..16 or 32"
+      "MXFP4_MOE_ROUTE_GROUP size overflow" "MXFP4_MOE_ROUTE_GROUP buffer dtype/size mismatch"
+      "MXFP4_MOE_ROUTE_GROUP output overlaps logits" "MXFP4_MOE_ROUTE_GROUP outputs overlap each other"
+      "MXFP4_MOE_GATE_UP_SWIGLU invalid dimensions or alpha/limit" "MXFP4_MOE_GATE_UP_SWIGLU size overflow"
+      "MXFP4_MOE_GATE_UP_SWIGLU buffer dtype/size/alignment mismatch" "MXFP4_MOE_GATE_UP_SWIGLU out overlaps input"
+      "MXFP4_MOE_DOWN invalid dimensions" "MXFP4_MOE_DOWN size overflow"
+      "MXFP4_MOE_DOWN buffer dtype/size/alignment mismatch" "MXFP4_MOE_DOWN out overlaps input"
+      "MXFP4_MOE_COMBINE_ADD bad arguments" "MXFP4_MOE_COMBINE_ADD buffer dtype/size/alias mismatch"
+      "MXFP4_MOE_COMBINE_ADD grid overflow" "MXFP4_MOE_COMBINE_RMSNORM bad arguments"
+      "MXFP4_MOE_COMBINE_RMSNORM buffer dtype/size/alias mismatch" "MXFP4_ADD_RMSNORM bad arguments"
+      "MXFP4_ADD_RMSNORM buffer dtype/size/alias mismatch"
+      "MXFP4_STEP_PREP expects distinct i32 positions[B] seq_lens[B] B>=1"
+      "MXFP4_BF16_GEMV_BIAS expects 1<=M<=4, N>=1, K>=8 (%8==0)"
+      "MXFP4_BF16_GEMV_BIAS buffer dtype/size/alignment/alias mismatch"
+      "MXFP4_SLICE_LAST expects src dst B>=1 S>=1 D>=1" "MXFP4_SLICE_LAST buffer dtype/size/alias mismatch"
+      "MXFP4_SLICE_LAST grid overflow") id "MXFP4 invalid arguments"))
+
+  ;; MXFP4_DEQUANT_BF16 blocks scales out N K
+  (def- mx-plan-1 ((s any) (p any) (f any)) -> any
+    (catch-return
+      (let ((N (a p 0))
+            (K (a p 1)))
+        (if (or (< N 1) (< K 32) (not (= (u64-and K 31) 0)))
+          (return-val (pe 1))
+          nil)
+        (if (or (not (prod-ok? N K)) (not (prod-ok? N (/ K 2)))) (return-val (pe 2)) nil)
+        (let ((nb (* N (/ K 2))))
+          (if (or (not (fit s 0 9 nb 1))
+                (not (fit s 1 9 (* N (/ K 32)) 1))
+                (not (fit s 2 8 (* N K) 4))
+                (overlap-any? s 2 0 2))
+            (return-val (pe 3))
+            nil)
+          (let ((gx (/ (+ nb 255) 256)))
+            (if (> gx (grid-x-max)) (return-val (pe 4)) nil)
+            (list (la "mxfp4_dequant_bf16" gx 1 1 256
+                      (pick-words (w+ s p f (u64-w nb)) (list 0 1 2 5)))))))))
+
+  ;; MXFP4_QKV_ROPE_KV qkv cos sin pos? q_out k_cache v_cache B T pos0 cap Hq Hkv D
+  (def- mx-plan-3 ((s any) (p any) (f any)) -> any
+    (catch-return
+      (let ((B (a p 0))
+            (T (a p 1))
+            (pos0 (a p 2))
+            (cap (a p 3))
+            (Hq (a p 4))
+            (Hkv (a p 5))
+            (D (a p 6)))
+        (if (or (< B 1)
+              (< T 1)
+              (< pos0 0)
+              (< cap 1)
+              (< Hq 1)
+              (< Hkv 1)
+              (< D 2)
+              (not (= (u64-and D 1) 0))
+              (> D 128)
+              (and (present? s 3) (not (= T 1))))
+          (return-val (pe 8))
+          nil)
+        (let ((bt (* B T))
+              (bc (* B cap))
+              (tot (+ Hq (* 2 Hkv))))
+          (if (or (not (prod-ok? B T))
+                (not (prod-ok? B cap))
+                (not (prod-ok? bt tot))
+                (not (prod-ok? bt Hq))
+                (not (prod-ok? bc Hkv))
+                (not (prod-ok? (* bt tot) D))
+                (not (prod-ok? (* bt Hq) D))
+                (not (prod-ok? (* bc Hkv) D)))
+            (return-val (pe 9))
+            nil)
+          (let* ((half (/ D 2))
+                 (mp (if (< (/ (num s 1) half) (/ (num s 2) half)) (/ (num s 1) half) (/ (num s 2) half))))
+            (if (or (< (num s 1) 0) (< (num s 2) 0)) (return-val (pe 10)) nil)
+            (if (or (= mp 0) (and (not (present? s 3)) (> (+ pos0 T) mp))) (return-val (pe 10)) nil)
+            (if (or (not (fit s 0 8 (* bt tot D) 2))
+                  (not (fit s 1 0 (* mp half) 4))
+                  (not (fit s 2 0 (* mp half) 4))
+                  (and (present? s 3) (not (fit s 3 2 B 4)))
+                  (not (fit s 4 8 (* bt Hq D) 2))
+                  (not (fit s 5 8 (* bc Hkv D) 2))
+                  (not (fit s 6 8 (* bc Hkv D) 2)))
+              (return-val (pe 11))
+              nil)
+            (if (or (overlap-any? s 4 0 4)
+                  (overlap-any? s 5 0 5)
+                  (overlap-any? s 6 0 6))
+              (return-val (pe 11))
+              nil)
+            (if (or (> bt (grid-x-max)) (> (+ Hq Hkv) 65535)) (return-val (pe 12)) nil)
+            (list (la "mxfp4_qkv_rope_kv" bt (+ Hq Hkv) 1 64
+                      (pick-words (w+ s p f (u32-w (if (> mp 4294967295) 4294967295 mp)))
+                                  (list 0 1 2 3 4 5 6 7 8 9 14 10 11 12 13)))))))))
+
+  ;; MXFP4_SINK_ATTN_PREFILL q k_cache v_cache sinks out B T pos0 cap Hq Hkv D window
+  (def- mx-plan-4 ((s any) (p any) (f any)) -> any
+    (catch-return
+      (let ((B (a p 0))
+            (T (a p 1))
+            (pos0 (a p 2))
+            (cap (a p 3))
+            (Hq (a p 4))
+            (Hkv (a p 5))
+            (D (a p 6))
+            (win (a p 7)))
+        (if
+          (or (< B 1)
+            (< T 1)
+            (< pos0 0)
+            (< cap 1)
+            (< Hq 1)
+            (< Hkv 1)
+            (not (= (int-mod Hq Hkv) 0))
+            (> (/ Hq Hkv) 8)
+            (and (not (= D 32)) (not (= D 64)) (not (= D 128)))
+            (< win 0)
+            (and (> win 0) (> win cap)))
+        (return-val (pe 13))
+        nil)
+      (cond
+        ((> win 0)
+         (if (> (+ T (if (< pos0 (- win 1)) pos0 (- win 1))) cap) (return-val (pe 13)) nil))
+        ((> (+ pos0 T) cap) (return-val (pe 13)))
+        (t nil))
+      (let ((bt (* B T))
+            (bc (* B cap)))
+        (if (or (not (prod-ok? B T))
+              (not (prod-ok? B cap))
+              (not (prod-ok? bt Hq))
+              (not (prod-ok? bc Hkv))
+              (not (prod-ok? (* bt Hq) D))
+              (not (prod-ok? (* bc Hkv) D)))
+          (return-val (pe 14))
+          nil)
+        (if (or (not (fit s 0 8 (* bt Hq D) 2))
+              (not (fit s 1 8 (* bc Hkv D) 16))
+              (not (fit s 2 8 (* bc Hkv D) 16))
+              (not (fit s 3 8 Hq 2))
+              (not (fit s 4 8 (* bt Hq D) 2))
+              (overlap-any? s 4 0 4))
+          (return-val (pe 15))
+          nil)
+        (if (or (> T (grid-x-max)) (> Hkv 65535) (> B 65535))
+          (return-val (pe 16))
+          nil)
+        (let ((w (w+ s p f (u32-w 0))))
+          (if (and (= D 64)
+                (>= T 16)
+                (<= Hq 65535)
+                (= (u64-and (dev s 0) 15) 0)
+                (= (u64-and (dev s 4) 15) 0))
+            (list (la "mxfp4_sink_attn_prefill_tc_d64" (/ (+ T 63) 64) Hq B 128
+                      (pick-words w (list 0 1 2 3 4 5 6 7 8 9 10 12))))
+            (list (la "mxfp4_sink_attn_prefill" T Hkv B 256
+                      (pick-words w (list 0 1 2 3 4 5 6 7 8 9 10 11 12))))))))))
+
+  ;; MXFP4_SINK_ATTN_DECODE, with a reduce launch when the decode splits.
+  (def- mx-plan-5 ((s any) (p any) (f any)) -> any
+    (catch-return
+      (let ((B (a p 0))
+            (cap (a p 1))
+            (Hq (a p 2))
+            (Hkv (a p 3))
+            (D (a p 4))
+            (win (a p 5))
+            (nsp (a p 6)))
+        (if
+          (or (< B 1)
+            (> B 65535)
+            (< cap 1)
+            (< Hq 1)
+            (< Hkv 1)
+            (> Hkv 65535)
+            (not (= (int-mod Hq Hkv) 0))
+            (> (/ Hq Hkv) 8)
+            (and (not (= D 32)) (not (= D 64)) (not (= D 128)))
+            (< win 0)
+            (and (> win 0) (> win cap))
+            (< nsp 1)
+            (> nsp 64))
+        (return-val (pe 17))
+        nil)
+      (let ((bh (* B Hq))
+            (bc (* B cap)))
+        (if (or (not (prod-ok? B Hq))
+              (not (prod-ok? B cap))
+              (not (prod-ok? bh D))
+              (not (prod-ok? bc Hkv))
+              (not (prod-ok? bh nsp))
+              (not (prod-ok? (* bc Hkv) D))
+              (not (prod-ok? (* bh nsp) D))
+              (not (prod-ok? (* bh nsp) 2)))
+          (return-val (pe 18))
+          nil)
+        (let ((qal (if (= D 64) 4 2))
+              (bhs (* bh nsp)))
+          (if (or (not (fit s 0 8 (* bh D) qal))
+                (not (fit s 1 8 (* bc Hkv D) 16))
+                (not (fit s 2 8 (* bc Hkv D) 16))
+                (not (fit s 3 8 Hq 2))
+                (not (fit s 4 2 B 4))
+                (not (fit s 5 8 (* bh D) qal))
+                (overlap-any? s 5 0 5))
+            (return-val (pe 19))
+            nil)
+          (if (and (> nsp 1)
+                (or (not (fit s 6 0 (* bhs D) 4))
+                  (not (fit s 7 0 (* bhs 2) 4))
+                  (overlap-pair? s 6 7)
+                  (overlap-any? s 6 0 6)
+                  (overlap-any? s 7 0 6)))
+            (return-val (pe 20))
+            nil)
+          (let* ((w (w+ s p f (u32-w (if (> nsp 1) 1 0))))
+                 (main (la "mxfp4_sink_attn_decode" nsp Hkv B 256
+                           (pick-words w (list 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14)))))
+            (if (> nsp 1)
+              (list main (la "mxfp4_sink_attn_reduce" Hq B 1 32
+                             (pick-words w (list 6 7 3 5 8 10 12 14))))
+              (list main))))))))
+
+  ;; Pairwise overlap among slots[lo..hi], with logits kept separate by the caller.
+  (def- overlap-pairs? ((s any) (i any) (hi any)) -> any
+    (if (> i hi) nil
+      (or (overlap-any? s i (+ i 1) (+ hi 1)) (overlap-pairs? s (+ i 1) hi))))
+  ;; MXFP4_MOE_ROUTE_GROUP. The dispatcher records its tile_m for the gate/up and down launches.
+  (def- mx-plan-6 ((s any) (p any) (f any)) -> any
+    (catch-return
+      (let ((M (a p 0))
+            (E (a p 1))
+            (Kt (a p 2))
+            (tm (a p 3)))
+        (if (or (< M 1)
+              (< E 1)
+              (> E 256)
+              (< Kt 1)
+              (> Kt 8)
+              (> Kt E)
+              (and (or (< tm 1) (> tm 16)) (not (= tm 32))))
+          (return-val (pe 21))
+          nil)
+        (if (or (not (prod-ok? M E))
+              (not (prod-ok? M Kt))
+              (> (* M Kt) (grid-x-max)))
+          (return-val (pe 22))
+          nil)
+        (let* ((mk (* M Kt))
+               (lg (dt-of s 0))
+               (is-f32 (= lg 0)))
+          (if (or (and (not is-f32) (not (= lg 8)))
+                (not (fit s 0 lg (* M E) (if is-f32 4 2)))
+                (not (fit s 1 2 mk 4))
+                (not (fit s 2 0 mk 4))
+                (not (fit s 3 2 mk 4))
+                (not (fit s 4 2 mk 4))
+                (not (fit s 5 0 mk 4))
+                (not (fit s 6 2 mk 4))
+                (not (fit s 7 2 mk 4))
+                (not (fit s 8 2 mk 4))
+                (not (fit s 9 2 1 4)))
+            (return-val (pe 23))
+            nil)
+          (if (overlap-any? s 0 1 10) (return-val (pe 24)) nil)
+          (if (overlap-pairs? s 1 9) (return-val (pe 25)) nil)
+          (list (la (if (= M 1) "mxfp4_moe_route_m1" "mxfp4_moe_route_group") 1 1 1
+                    (if (= M 1) 32 1024)
+                    (pick-words (w+ s p f (u32-w (if is-f32 1 0)))
+                                (list 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14))))))))
+
+  ;; MoE gate/up or down geometry from the tile_m a matching route recorded.
+  (def- mx-moe-geometry ((op any) (mt any) (E any) (N any) (K any) (tm any)) -> any
+    (if (or (<= tm 0) (<= mt 0) (> mt 65535))
+      nil
+      (let* ((gy0 (+ E (/ mt tm)))
+             (gy (if (> gy0 mt) mt gy0)))
+        (if (and (<= mt 8) (<= K 4096))
+          (list 0 (if (= op 7) (/ (+ N 3) 4) (/ (+ N 7) 8)) gy 128)
+          (list (if (= tm 32) 2 1)
+            (cond
+              ((= op 7) (if (= tm 32) (/ (+ N 127) 128) (/ (+ N 31) 32)))
+              ((= tm 32) (/ (+ N 255) 256))
+              (t (/ (+ N 63) 64)))
+            gy
+            256)))))
+
+  ;; MXFP4_MOE_GATE_UP_SWIGLU / MXFP4_MOE_DOWN validation. The geometry needs
+  ;; the route cache, so the dispatcher finishes the launch.
+  (def- mx-plan-7-8 ((op any) (s any) (p any) (f any)) -> any
+    (catch-return
+      (let ((mt (a p 0))
+            (E (a p 1))
+            (NI (a p 2))
+            (K (a p 3)))
+        (if (= op 7)
+          (let ()
+            (if
+              (or (< mt 1)
+                (> mt 65535)
+                (< E 1)
+                (> E 256)
+                (< NI 1)
+                (< K 32)
+                (not (= (u64-and K 31) 0))
+                (not (f32-finite? (a f 0)))
+                (not (f32-pos? (a f 1))))
+            (return-val (pe 26))
+            nil)
+          (let ((b-n (* E 2 NI)))
+            (if (or (not (prod-ok? E (* 2 NI)))
+                  (not (prod-ok? mt NI))
+                  (not (prod-ok? b-n (/ K 2)))
+                  (not (prod-ok? b-n (/ K 32))))
+              (return-val (pe 27))
+              nil)
+            (if (or (not (fit s 0 8 K 16))
+                  (not (fit s 1 9 (* b-n (/ K 2)) 16))
+                  (not (fit s 2 9 (* b-n (/ K 32)) 1))
+                  (not (fit s 3 8 b-n 2))
+                  (not (fit s 4 2 mt 4))
+                  (not (fit s 5 2 mt 4))
+                  (not (fit s 6 2 mt 4))
+                  (not (fit s 7 2 mt 4))
+                  (not (fit s 8 2 mt 4))
+                  (not (fit s 9 2 1 4))
+                  (not (fit s 10 8 (* mt NI) 2)))
+              (return-val (pe 28))
+              nil)
+            (if (overlap-any? s 10 0 10) (return-val (pe 29)) nil)
+            (list 'mx-moe 7 (w+ s p f (u32-w (let ((xr (/ (num s 0) K)))
+                                              (if (> xr 4294967295) 4294967295 xr)))))))
+        (let ()
+          (if (or (< mt 1)
+                (> mt 65535)
+                (< E 1)
+                (> E 256)
+                (< NI 1)
+                (< K 32)
+                (not (= (u64-and K 31) 0)))
+            (return-val (pe 30))
+            nil)
+          (let ((b-n (* E NI)))
+            (if (or (not (prod-ok? E NI))
+                  (not (prod-ok? mt K))
+                  (not (prod-ok? mt NI))
+                  (not (prod-ok? b-n (/ K 2)))
+                  (not (prod-ok? b-n (/ K 32))))
+              (return-val (pe 31))
+              nil)
+            (if (or (not (fit s 0 8 (* mt K) 16))
+                  (not (fit s 1 9 (* b-n (/ K 2)) 16))
+                  (not (fit s 2 9 (* b-n (/ K 32)) 1))
+                  (not (fit s 3 8 b-n 2))
+                  (not (fit s 4 2 mt 4))
+                  (not (fit s 5 0 mt 4))
+                  (not (fit s 6 2 mt 4))
+                  (not (fit s 7 2 mt 4))
+                  (not (fit s 8 2 mt 4))
+                  (not (fit s 9 2 1 4))
+                  (not (fit s 10 0 (* mt NI) 4)))
+              (return-val (pe 32))
+              nil)
+            (if (overlap-any? s 10 0 10) (return-val (pe 33)) nil)
+            (list 'mx-moe 8 (w+ s p f (u32-w 0)))))))))
+
+  ;; MXFP4 ops 9 to 14: combine, norms, step prep, GEMV, slice.
+  (def- mx-plan-9-14 ((op any) (s any) (p any) (f any)) -> any
+    (catch-return
+      (let ((p0 (a p 0))
+            (p1 (a p 1))
+            (p2 (if (> (len p) 2) (a p 2) 0))
+            (w (w+ s p f (u32-w 0))))
+        (cond
+          ((= op 9)
+           (if (or (< p0 1) (< p1 1) (> p1 8) (< p2 1))
+             (return-val (pe 34))
+             nil)
+           (if (or (not (prod-ok? p0 p2)) (not (prod-ok? (* p0 p2) p1))) (return-val (pe 35)) nil)
+           (if (or (not (fit s 0 8 (* p0 p2) 2))
+                 (not (fit s 1 0 (* p0 p2 p1) 4))
+                 (overlap-pair? s 0 1))
+             (return-val (pe 35))
+             nil)
+           (let ((gx (/ (+ (* p0 p2) 255) 256)))
+             (if (or (= gx 0) (> gx (grid-x-max))) (return-val (pe 36)) nil)
+             (list (la "mxfp4_moe_combine_add" gx 1 1 256 (pick-words w (list 0 1 2 3 4))))))
+          ((= op 10)
+           (if (or (< p0 1)
+                 (< p1 1)
+                 (> p1 8)
+                 (< p2 1)
+                 (not (f32-nonneg? (a f 0))))
+             (return-val (pe 37))
+             nil)
+           (if (or (not (prod-ok? p0 p2)) (not (prod-ok? (* p0 p2) p1))) (return-val (pe 38)) nil)
+           (if (or (not (fit s 0 8 (* p0 p2) 2))
+                 (not (fit s 1 0 (* p0 p2 p1) 4))
+                 (not (fit s 2 8 p2 2))
+                 (not (fit s 3 8 (* p0 p2) 2))
+                 (overlap-pair? s 0 1)
+                 (overlap-pair? s 0 2)
+                 (overlap-any? s 3 0 3))
+             (return-val (pe 38))
+             nil)
+           (list (la "mxfp4_moe_combine_rmsnorm" p0 1 1 256 (pick-words w (list 0 1 2 3 4 5 6 7)))))
+          ((= op 11)
+           (if (or (< p0 1) (< p1 1) (not (f32-nonneg? (a f 0))))
+             (return-val (pe 39))
+             nil)
+           (if (not (prod-ok? p0 p1)) (return-val (pe 40)) nil)
+           (if (or (not (fit s 0 8 (* p0 p1) 2))
+                 (and (present? s 1) (not (fit s 1 8 (* p0 p1) 2)))
+                 (not (fit s 2 8 p1 2))
+                 (not (fit s 3 8 (* p0 p1) 2))
+                 (overlap-pair? s 3 0)
+                 (overlap-pair? s 3 2)
+                 (and (present? s 1)
+                   (or (overlap-pair? s 0 1)
+                     (overlap-pair? s 0 2)
+                     (overlap-pair? s 3 1))))
+             (return-val (pe 40))
+             nil)
+           (list (la "mxfp4_add_rmsnorm" p0 1 1 256 (pick-words w (list 0 1 2 3 4 5 6)))))
+          ((= op 12)
+           (if (or (< p0 1)
+                 (not (fit s 0 2 p0 4))
+                 (not (fit s 1 2 p0 4))
+                 (overlap-pair? s 0 1))
+             (return-val (pe 41))
+             nil)
+           (list (la "mxfp4_step_prep" (/ (+ p0 63) 64) 1 1 64 (pick-words w (list 0 1 2)))))
+          ((= op 13)
+           (if (or (< p0 1)
+                 (> p0 4)
+                 (< p1 1)
+                 (< p2 8)
+                 (not (= (u64-and p2 7) 0)))
+             (return-val (pe 42))
+             nil)
+           (if (or (not (prod-ok? p0 p2))
+                 (not (prod-ok? p1 p2))
+                 (not (prod-ok? p0 p1)))
+             (return-val (pe 43))
+             nil)
+           (if (or (not (fit s 0 8 (* p0 p2) 16))
+                 (not (fit s 1 8 (* p1 p2) 16))
+                 (and (present? s 2) (not (fit s 2 8 p1 2)))
+                 (not (fit s 3 8 (* p0 p1) 2))
+                 (overlap-any? s 3 0 3))
+             (return-val (pe 43))
+             nil)
+           (list (la "mxfp4_bf16_gemv_bias" (/ (+ p1 3) 4) 1 1 128 (pick-words w (list 0 1 2 3 4 5 6)))))
+          (t
+           (if (or (< p0 1) (< p1 1) (< p2 1))
+             (return-val (pe 44))
+             nil)
+           (if (or (not (prod-ok? p0 p1))
+                 (not (prod-ok? p0 p2))
+                 (not (prod-ok? (* p0 p1) p2)))
+             (return-val (pe 45))
+             nil)
+           (if (or (not (fit s 0 8 (* p0 p1 p2) 2))
+                 (not (fit s 1 8 (* p0 p2) 2))
+                 (overlap-pair? s 0 1))
+             (return-val (pe 45))
+             nil)
+           (let ((gx (/ (+ (* p0 p2) 255) 256)))
+             (if (or (= gx 0) (> gx (grid-x-max))) (return-val (pe 46)) nil)
+             (list (la "mxfp4_slice_last_bf16" gx 1 1 256 (pick-words w (list 0 1 2 3 4))))))))))
+
+  ;; Records the tile_m of a route under its task_cnt address, E and max_tasks. The cache holds 64 routes: a known key
+  ;; keeps its place, a new one evicts the oldest.
+  (def- (mx-tm-record rt !e :where (QuantDriver rt !e)) ((st rt) (key any) (e any) (mk any) (tm any)) -> any !e
+    (let* ((cache (sub-get st "mx-tile-m")) (row (list key e mk tm)))
+      (sub-put! st "mx-tile-m"
+        (if (= (tm-find cache key e mk) 0)
+          (let ((xs (append cache (list row)))) (if (> (len xs) 64) (cdr xs) xs))
+          (tm-replace cache row)))))
+  ;; The cache with the row of the same key replaced.
+  (def- tm-replace ((xs any) (row any)) -> any
+    (cond
+      ((null xs) nil)
+      ((tm-key? (car xs) (a row 0) (a row 1) (a row 2)) (cons row (cdr xs)))
+      (t (cons (car xs) (tm-replace (cdr xs) row)))))
+  ;; True when a cache row has this key.
+  (def- tm-key? ((x any) (key any) (e any) (mk any)) -> any (and (= (a x 0) key) (= (a x 1) e) (= (a x 2) mk)))
+  ;; Recorded tile_m for a key, or 0.
+  (def- tm-find ((xs any) (key any) (e any) (mk any)) -> any
+    (cond ((null xs) 0) ((tm-key? (car xs) key e mk) (a (car xs) 3)) (t (tm-find (cdr xs) key e mk))))
+
+  ;; YaRN inverse frequencies for the rope table.
+  (def- yarn-inv ((i any) (half any) (hd any) (th any) (fa any) (low any) (span any) (acc any)) -> any
+    (if (= i half) (reverse acc)
+      (let ((bi (/ 1.0 (mp/pow th (/ (* 2.0 (f64 i)) (f64 hd))))))
+        (yarn-inv (+ i 1) half hd th fa low span
+          (cons (if (> fa 1.0)
+                  (let* ((r0 (/ (- (f64 i) low) span)) (r (if (< r0 0.0) 0.0 (if (> r0 1.0) 1.0 r0)))
+                         (ex (- 1.0 r)))
+                    (+ (* (/ bi fa) (- 1.0 ex)) (* bi ex)))
+                  bi) acc)))))
+  ;; f32 bits of every cos and sin row, as (cos sin) lists in position order.
+  (def- yarn-rows ((pos any) (mpn any) (inv any) (conc any) (cs any) (ss any)) -> any
+    (if (= pos mpn) (list (reverse cs) (reverse ss))
+      (let ((row (yarn-row inv pos conc cs ss))) (yarn-rows (+ pos 1) mpn inv conc (car row) (a row 1)))))
+  ;; One rope row in front of the reversed lists.
+  (def- yarn-row ((inv any) (pos any) (conc any) (cs any) (ss any)) -> any
+    (if (null inv) (list cs ss)
+      (let ((ang (* (f64 pos) (car inv))))
+        (yarn-row (cdr inv) pos conc
+                  (cons (f64->f32-bits (* (mp/cos ang) conc)) cs)
+                  (cons (f64->f32-bits (* (mp/sin ang) conc)) ss)))))
+  ;; Both tables for checked hyper-parameters: YaRN scales the frequencies between its two correction bounds.
+  (def- yarn-table ((mpn any) (hd any) (h any) (om any)) -> any
+    (let* ((th (a h 0)) (fa (a h 1)) (bf (a h 2)) (bs (a h 3)) (pi 3.141592653589793)
+           (conc (if (> fa 1.0) (+ (* 0.1 (mp/log fa)) 1.0) 1.0))
+           (dlog (* 2.0 (mp/log th)))
+           (low (/ (* (f64 hd) (mp/log (/ (f64 om) (* bf 2.0 pi)))) dlog))
+           (high (/ (* (f64 hd) (mp/log (/ (f64 om) (* bs 2.0 pi)))) dlog))
+           (span (if (> (- high low) 0.001) (- high low) 0.001)))
+      (yarn-rows 0 mpn (yarn-inv 0 (/ hd 2) hd th fa low span nil) conc nil nil)))
+  ;; Uploads two host tables in order. The failure text ends with the driver status.
+  (def- (upload-pair rt !e :where (QuantDriver rt !e)) ((st rt) (op any) (s any) (rows any) (msg any)) -> any !e
+    (let* ((r1 (drv st op (list (dev s 0) (a rows 0) (rt-stream st))))
+           (r2 (if (cu-bad? r1) r1 (drv st op (list (dev s 1) (a rows 1) (rt-stream st))))))
+      (if (cu-bad? r2) (rterr "ERR_CUDA" (cat msg (str r2))) (okay))))
+
+  ;; MXFP4_ROPE_YARN cos sin max_pos head_dim theta factor beta_fast beta_slow orig_ctx.
+  ;; The table is built on the host, then uploaded in one copy each.
+  (def- (mx-rope-yarn rt !e :where (QuantDriver rt !e)) ((st rt) (args any)) -> any !e
+    (let* ((s (slots-of st args 2 0)) (p (ints-of args 2 2)) (h (floats-of args 4 4)) (om (parse-i32 (a args 8))))
+      (cond
+        ((or (null s) (null p) (null h) (null om)) (rterr "ERR_INVALID_ARG" "MXFP4_ROPE_YARN bad arguments"))
+        ((rt-capturing? st) (mx-plan-err 5))
+        (t (let ((mpn (a p 0)) (hd (a p 1)))
+             (cond
+               ((or (< mpn 1) (> mpn 1048576) (< hd 2) (not (= (u64-and hd 1) 0)) (> hd 512) (< om 1)
+                    (not (> (a h 0) 1.0)) (< (a h 1) 1.0) (not (> (a h 2) 0.0)) (not (> (a h 3) 0.0)))
+                (mx-plan-err 6))
+               ((let ((tot (* mpn (/ hd 2))))
+                  (or (not (fit s 0 0 tot 4)) (not (fit s 1 0 tot 4)) (overlap-pair? s 0 1)))
+                (mx-plan-err 7))
+               (t (upload-pair st 'htod-f32 s (yarn-table mpn hd h om) "MXFP4_ROPE_YARN HtoD failed: "))))))))
+
+  ;; Planner refusal as a wire error.
+  (def- mx-plan-err ((id any)) -> any
+    (rterr (if (= id 5) "ERR_CAPTURE" "ERR_INVALID_ARG") (mx-err-msg id)))
+  ;; Loads the MXFP4 module, refusing during capture.
+  (def- (mx-ensure rt !e :where (QuantDriver rt !e)) ((st rt)) -> any !e
+    (ensure-module! st "mxfp4" (mx-kernel-names)
+      (rterr "ERR_CAPTURE" "MXFP4 module must be prepared before CUDA Graph capture (call MXFP4_PREPARE)")))
+
+  ;; Launch of gate/up (7) or down (8) with the geometry of the matching route, or an error without one.
+  (def- (mx-moe-launch rt !e :where (QuantDriver rt !e)) ((st rt) (verb any) (op any) (s any) (p any) (w any)) -> any !e
+    (let* ((tm (tm-find (sub-get st "mx-tile-m") (dev s 8) (a p 1) (a p 0)))
+           (g (mx-moe-geometry op (a p 0) (a p 1) (a p 2) (a p 3) tm)))
+      (if (null g)
+        (rterr "ERR_INVALID_ARG" (cat verb " requires matching MXFP4_MOE_ROUTE_GROUP on task_cnt"))
+        (let ((names (if (= op 7) (list "mxfp4_moe_gu_b1" "mxfp4_moe_gu_hybrid_m16" "mxfp4_moe_gu_hybrid_m32")
+                       (list "mxfp4_moe_down_b1" "mxfp4_moe_down_hybrid_m16" "mxfp4_moe_down_hybrid_m32")))
+              (idxs (if (= op 7) (list 0 1 2 3 4 5 6 7 8 9 10 12 13 14 11 17 15 16)
+                      (list 0 1 2 3 4 5 6 7 8 9 10 12 13 14 11))))
+          (list (la (a names (a g 0)) (a g 1) (a g 2) 1 (a g 3) (pick-words w idxs)))))))
+  ;; Plan of a kernel verb by op.
+  (def- mx-plan ((op any) (s any) (p any) (f any)) -> any
+    (cond ((= op 1) (mx-plan-1 s p f))
+          ((= op 3) (mx-plan-3 s p f))
+          ((= op 4) (mx-plan-4 s p f))
+          ((= op 5) (mx-plan-5 s p f))
+          ((= op 6) (mx-plan-6 s p f))
+          ((or (= op 7) (= op 8)) (mx-plan-7-8 op s p f))
+          (t (mx-plan-9-14 op s p f))))
+  ;; Loads the module and submits a plan.
+  (def- (mx-submit rt !e :where (QuantDriver rt !e)) ((st rt) (verb any) (op any) (s any) (p any) (plan any)) -> any !e
+    (let ((e (mx-ensure st)))
+      (if (err-p e) e
+        (let ((ls (if (eq (car plan) 'mx-moe) (mx-moe-launch st verb op s p (a plan 2)) plan)))
+          (if (err-p ls) ls
+            (let ()
+              (if (= op 6) (mx-tm-record st (dev s 8) (a p 1) (* (a p 0) (a p 2)) (a p 3)) nil)
+              (launch-all st "mxfp4" ls "MXFP4 kernel launch failed: ")))))))
+  ;; Runs one MXFP4 verb.
+  (def (mx-dispatch rt !e :where (QuantDriver rt !e)) ((st rt) (verb any) (args any)) -> any !e
+    (let* ((row (verb-row (mx-verbs) verb)) (ns (a row 1)) (ni (a row 2)) (nf (a row 3)) (op (a row 5))
+           (nargs (if (= op 2) 9 (+ ns ni nf))))
+      (cond
+        ((not (= (len args) nargs)) (rterr "ERR_PARSE" (cat verb " expects " (str nargs) " arguments")))
+        ((not (sm80? st)) (rterr "ERR_UNSUPPORTED" "MXFP4 kernels require a real NVIDIA CUDA device with sm_80 or newer"))
+        ((= op 0) (mx-ensure st))
+        ((= op 2) (mx-rope-yarn st args))
+        (t (let* ((s (slots-of st args ns (a row 4))) (p (ints-of args ns ni)) (f (floats-of args (+ ns ni) nf)))
+             (if (or (null s) (null p) (and (> nf 0) (null f)))
+               (rterr "ERR_INVALID_ARG"
+                      (if (= op 1) (mx-err-msg 1) (cat (if (and (>= op 9) (not (= op 11))) "MXFP4" verb) " bad arguments")))
+               (let ((plan (mx-plan op s p f)))
+                 (if (eq (car plan) 'plan-err) (mx-plan-err (a plan 1)) (mx-submit st verb op s p plan)))))))))
+
+  ;; ---- W8A8 ----
+
+  ;; Overlap on live element extents only, the guard the W8A8 family applies.
+  (def- ov-n ((s any) (i any) (j any)) -> any
+    (let ((x (a s i)) (y (a s j)))
+      (cond
+        ((or (null x) (null y)) nil)
+        ((= (tensorslot-handle x) (tensorslot-handle y)) t)
+        ((or (<= (tensorslot-numel x) 0) (<= (tensorslot-numel y) 0)) nil)
+        (t (let ((lx (* (tensorslot-numel x) (dtype-size (tensorslot-dtype x))))
+                 (ly (* (tensorslot-numel y) (dtype-size (tensorslot-dtype y)))))
+             (and (< (tensorslot-dev-ptr x) (+ (tensorslot-dev-ptr y) ly))
+                  (< (tensorslot-dev-ptr y) (+ (tensorslot-dev-ptr x) lx))))))))
+  ;; W8A8 kernel entries in module order, matching emit_w8a8.
+  (def w8-kernel-names () -> any
+    (list "w8a8_quant_weight_pc" "w8a8_calib_absmax" "w8a8_smooth_fold_norm"
+          "w8a8_rmsnorm_quant_token" "w8a8_silu_mul_quant_token" "w8a8_quant_token"
+          "w8a8_gemv_m1" "w8a8_gemm_m16_sk" "w8a8_gemm_64x128" "w8a8_gemm_128x128"
+          "w8a8_dequant_i32_bf16" "w8a8_gemm_ref"))
+  ;; W8A8 verbs: name, tensors, integers, kind, optional mask, op, extra args.
+  (def- w8-verbs () -> any
+    (list (list "W8A8_PREPARE" 0 0 0 0 0 1)
+          (list "W8A8_QUANT_WEIGHT_PC" 4 2 16 2 1 0)
+          (list "W8A8_CALIB_ABSMAX" 2 2 0 0 2 0)
+          (list "W8A8_SMOOTH_FOLD_NORM" 6 2 1 49 3 0)
+          (list "W8A8_RMSNORM_QUANT_TOKEN" 6 2 18 14 4 0)
+          (list "W8A8_SILU_MUL_QUANT_TOKEN" 4 2 16 2 5 0)
+          (list "W8A8_QUANT_TOKEN" 4 2 16 2 6 0)
+          (list "W8A8_GEMM_S8_DEQUANT_BF16" 6 3 16 16 7 1)))
+  ;; Verb names this family owns.
+  (def w8-verb-names () -> any (verb-names (w8-verbs)))
+
+  ;; Split-K count in [1, 8] for a tensor-core GEMM.
+  (def- w8-splits ((sms any) (ctas any) (k any) (waves any)) -> any
+    (let* ((num-k (/ k 64)) (target (* sms waves)))
+      (if (and (< ctas target) (>= num-k 4) (> ctas 0))
+        (let* ((sp0 (/ (+ target (- ctas 1)) ctas)) (sp1 (if (> sp0 8) 8 sp0))
+               (sp2 (if (> sp1 (/ num-k 2)) (/ num-k 2) sp1)))
+          (if (< sp2 1) 1 sp2))
+        1)))
+  ;; cuBLASLt plus dequant plan, or an overflow refusal.
+  (def- w8-lt-plan ((mn any) (n any) (out-f32 any)) -> any
+    (let* ((work (if (and (= out-f32 0) (= (u64-and n 3) 0)) (/ mn 4) mn))
+           (gx (/ (+ work 255) 256)))
+      (if (or (= gx 0) (> gx (grid-x-max))) (pe 5)
+        (list 'w8 2 10 gx 1 256 out-f32 gx (* mn 4) 0))))
+  ;; Split-K plan; scratch overflow or a missing memset falls back to one split.
+  (def- (w8-sk-plan rt !e :where (QuantDriver rt !e)) ((st rt) (fn any) (ctas any) (sp-in any) (mn any) (out-f32 any)) -> any !e
+    (let ((sp (if (and (> sp-in 1) (ask st 'has-memset-d32)) sp-in 1)))
+      (list 'w8 1 fn ctas sp 256 out-f32 0 (if (> sp 1) (* sp mn 4) 0) (if (> sp 1) (* ctas 4) 0))))
+  ;; Plain kernel plan.
+  (def- w8-plan-of ((fn any) (gx any) (bx any) (aux0 any) (aux1 any)) -> any
+    (list 'w8 0 fn gx 1 bx aux0 aux1 0 0))
+
+  ;; W8A8 quantization and norm planners, ops 1 to 6.
+  (def- w8-plan-quant ((op any) (s any) (p any)) -> any
+    (catch-return
+      (let ((p0 (a p 0)) (p1 (a p 1)))
+        (if (or (< p0 1) (< p1 1) (> p0 16777216) (> p1 16777216)) (return-val (pe 1)) nil)
+        (let ((prod (* p0 p1)))
+          (cond
+            ((= op 1)
+             (let ((wdt (dt-of s 0)))
+               (if (and (not (= wdt 8)) (not (= wdt 0))) (return-val (pe 2)) nil)
+               (if (or (not (fit s 0 wdt prod 16)) (and (present? s 1) (not (fit s 1 0 p1 16)))
+                       (not (fit s 2 9 prod 16)) (not (fit s 3 0 p0 4))) (return-val (pe 2)) nil)
+               (if (or (ov-n s 2 0) (ov-n s 2 1) (ov-n s 2 3) (ov-n s 3 0) (ov-n s 3 1))
+                 (return-val (pe 3)) nil)
+               (w8-plan-of 0 p0 256 (if (= wdt 0) 1 0) 0)))
+            ((= op 2)
+             (if (or (not (fit s 0 8 prod 4)) (not (fit s 1 0 p1 4)) (ov-n s 0 1))
+               (return-val (pe 2)) nil)
+             (w8-plan-of 1 (/ (+ p1 255) 256) 256 0 0))
+            ((= op 3)
+             (let ((gdt (dt-of s 0)) (godt (dt-of s 5)))
+               (if (or (not (fit s 1 0 p1 4)) (not (fit s 2 8 prod 4)) (not (fit s 3 0 p1 4))
+                       (and (present? s 4) (not (fit s 4 0 p1 4)))
+                       (and (present? s 0) (or (and (not (= gdt 8)) (not (= gdt 0))) (not (fit s 0 gdt p1 4))))
+                       (and (present? s 5) (or (and (not (= godt 8)) (not (= godt 0))) (not (fit s 5 godt p1 4)))))
+                 (return-val (pe 2)) nil)
+               (if (or (and (present? s 5) (not (present? s 0))) (ov-n s 3 1) (ov-n s 3 2) (ov-n s 3 0)
+                       (ov-n s 3 4) (ov-n s 3 5)
+                       (and (present? s 4) (or (ov-n s 4 1) (ov-n s 4 2) (ov-n s 4 0) (ov-n s 4 5)))
+                       (and (present? s 5) (or (ov-n s 5 1) (ov-n s 5 2)
+                                          (and (not (same? s 5 0)) (ov-n s 5 0)))))
+                 (return-val (pe 3)) nil)
+               (w8-plan-of 2 (/ (+ p1 255) 256) 256
+                           (if (and (present? s 0) (= gdt 0)) 1 0) (if (and (present? s 5) (= godt 0)) 1 0))))
+            ((= op 4)
+             (let ((gdt (dt-of s 2)))
+               (if (or (not (fit s 0 8 prod 16)) (and (present? s 1) (not (fit s 1 8 prod 16)))
+                       (and (present? s 2) (or (and (not (= gdt 8)) (not (= gdt 0))) (not (fit s 2 gdt p1 16))))
+                       (and (present? s 3) (not (fit s 3 8 prod 16)))
+                       (not (fit s 4 9 prod 16)) (not (fit s 5 0 p0 4))) (return-val (pe 2)) nil)
+               (if (and (present? s 3) (or (and (not (same? s 3 0)) (ov-n s 3 0))
+                                      (and (present? s 1) (not (same? s 3 1)) (ov-n s 3 1))
+                                      (ov-n s 3 2) (ov-n s 3 4) (ov-n s 3 5))) (return-val (pe 3)) nil)
+               (if (or (ov-n s 4 0) (ov-n s 4 1) (ov-n s 4 2) (ov-n s 4 5)
+                       (ov-n s 5 0) (ov-n s 5 1) (ov-n s 5 2)) (return-val (pe 3)) nil)
+               (w8-plan-of 3 p0 256 (if (and (present? s 2) (= gdt 0)) 1 0) 0)))
+            (t
+             (if (or (not (fit s 0 8 (if (= op 5) (* prod 2) prod) 16))
+                     (and (present? s 1) (not (fit s 1 0 p1 16)))
+                     (not (fit s 2 9 prod 16)) (not (fit s 3 0 p0 4))) (return-val (pe 2)) nil)
+             (if (or (ov-n s 2 0) (ov-n s 2 1) (ov-n s 2 3) (ov-n s 3 0) (ov-n s 3 1))
+               (return-val (pe 3)) nil)
+             (w8-plan-of (if (= op 5) 4 5) p0 (if (= op 5) 512 256) 0 0)))))))
+
+  ;; W8A8_GEMM_S8_DEQUANT_BF16: six-way tensor-core / cuBLASLt path choice.
+  (def- (w8-plan-gemm rt !e :where (QuantDriver rt !e)) ((st rt) (s any) (p any) (mode any)) -> any !e
+    (catch-return
+      (let ((m (a p 0)) (n (a p 1)) (k (a p 2)) (odt (dt-of s 5)))
+        (if (or (< m 1) (< n 1) (< k 1) (> m 16777216) (> n 16777216) (> k 16777216)
+                (< mode 0) (> mode 2)) (return-val (pe 1)) nil)
+        (if (and (not (= odt 8)) (not (= odt 0))) (return-val (pe 2)) nil)
+        (let ((mn (* m n)))
+          (if (or (not (fit s 0 9 (* m k) 16)) (not (fit s 1 9 (* n k) 16))
+                  (not (fit s 2 0 m 4)) (not (fit s 3 0 n 4))
+                  (and (present? s 4) (not (fit s 4 8 mn 4))) (not (fit s 5 odt mn 4)))
+            (return-val (pe 2)) nil)
+          (if (or (ov-n s 5 0) (ov-n s 5 1) (ov-n s 5 2) (ov-n s 5 3)
+                  (and (present? s 4) (not (same? s 5 4)) (ov-n s 5 4))) (return-val (pe 3)) nil)
+          (let* ((out-f32 (if (= odt 0) 1 0)) (sms (rt-sms st))
+                 (lt-ok (if (and (= (u64-and k 3) 0) (= (u64-and n 3) 0)
+                             (= (u64-and (dev s 0) 255) 0) (= (u64-and (dev s 1) 255) 0)) 1 0)))
+            (if (= mode 2)
+              (return-val (if (= lt-ok 1) (w8-lt-plan mn n out-f32) (pe 4))) nil)
+            (if (and (= m 1) (= (u64-and k 15) 0))
+              (return-val (list 'w8 0 6 (/ (+ n 3) 4) 1 128 out-f32 0 0 0)) nil)
+            (if (and (= (u64-and k 63) 0) (= (u64-and n 1) 0))
+              (return-val (w8-plan-tc st m n k mode sms mn out-f32 lt-ok)) nil)
+            (if (and (= mode 0) (= lt-ok 1)) (return-val (w8-lt-plan mn n out-f32)) nil)
+            (let ((gx (/ (+ mn 255) 256)))
+              (if (or (= gx 0) (> gx (grid-x-max))) (pe 5)
+                (list 'w8 0 11 gx 1 256 out-f32 0 0 0))))))))
+
+  ;; Tensor-core path choice for aligned W8A8 shapes.
+  (def- (w8-plan-tc rt !e :where (QuantDriver rt !e)) ((st rt) (m any) (n any) (k any) (mode any) (sms any) (mn any) (out-f32 any) (lt-ok any)) -> any !e
+    (catch-return
+      (let ((t128 (* (/ (+ m 127) 128) (/ (+ n 127) 128))))
+        (if (<= m 16)
+          (let ((cn (/ (+ n 127) 128)))
+            (return-val (w8-sk-plan st 7 cn (w8-splits sms cn k 1) mn out-f32))) nil)
+        (if (and (= mode 0) (= lt-ok 1)
+                 (or (and (>= m 25) (<= m 96)) (and (<= m 128) (< t128 64))
+                     (and (<= m 256) (<= t128 64))))
+          (return-val (w8-lt-plan mn n out-f32)) nil)
+        (if (or (<= m 64) (and (<= m 256) (< t128 64)))
+          (let ((cxy (* (/ (+ m 63) 64) (/ (+ n 127) 128))))
+            (return-val (if (or (= cxy 0) (> cxy (grid-x-max))) (pe 5)
+                          (w8-sk-plan st 8 cxy (w8-splits sms cxy k 2) mn out-f32)))) nil)
+        (if (or (= t128 0) (> t128 (grid-x-max))) (pe 5)
+          (list 'w8 0 9 t128 1 256 out-f32 0 0 0)))))
+
+  ;; W8A8 support gate: a real device with compute capability 8 or newer.
+  (def- (w8-supported? rt !e :where (QuantDriver rt !e)) ((st rt)) -> any !e
+    (and (ask st 'is-cuda) (ask st 'loaded) (not (ask st 'is-mock))
+         (let ((major (ask st 'cc-major))) (and (not (null major)) (>= major 8)))))
+  ;; Loads the W8A8 module.
+  (def- (w8-ensure rt !e :where (QuantDriver rt !e)) ((st rt)) -> any !e
+    (ensure-module! st "w8a8" (w8-kernel-names)
+      (rterr "ERR_CAPTURE" "W8A8 module is cold; call W8A8_PREPARE before CUDA Graph capture")))
+  ;; Error for a buffer that would have to grow during capture.
+  (def- w8-cold ((what any)) -> any
+    (rterr "ERR_CAPTURE" (cat "W8A8 " what " too small during capture; call W8A8_PREPARE first")))
+  ;; Scratch and semaphores of the current stream as (ok . (scratch semaphores)), grown to the C minimums. At most 20
+  ;; streams own a workspace. A stream takes its place once it has both buffers, so a failed attempt gives back only
+  ;; what this call allocated, also in place of a smaller buffer: the tracked (address bytes) then differs from before. A
+  ;; refused call, for example in a capture, never frees a workspace that an earlier call left tracked, so it never
+  ;; touches the driver past the refusal.
+  (def- (w8-workspace rt !e :where (QuantDriver rt !e)) ((st rt) (need any) (sem any)) -> any !e
+    (let* ((stream (rt-stream st)) (known (sub-get st "w8-streams")) (key (cat "w8-" (str stream)))
+           (was (sub-get st (cat key "-i32"))))
+      (cond
+        ((and (null (member stream known)) (>= (len known) 20))
+         (rterr "ERR_OOM" "W8A8 per-stream workspace table full (max 20)"))
+        (t (let* ((i32 (ws-grow! st (cat key "-i32") need 16777216 (w8-cold "scratch")))
+                  (sm (if (err-p i32) i32 (ws-grow! st (cat key "-sem") sem 16384 (w8-cold "sem buffer")))))
+             (cond
+               ((not (null (member stream known))) nil)
+               ((ok-p sm) (sub-put! st "w8-streams" (cons stream known)))
+               ((let ((now (sub-get st (cat key "-i32")))) (and (not (null now)) (not (equal now was))))
+                (ws-release! st (cat key "-i32")))
+               (t nil))
+             (if (err-p sm) sm (cons 'ok (list (cdr i32) (cdr sm)))))))))
+
+  ;; cuBLASLt INT8 product into stream scratch, as (ok . scratch). The core owns the Lt handle, layouts and heuristic
+  ;; cache, this module owns the shape and the errors.
+  (def- (w8-cublaslt rt !e :where (QuantDriver rt !e)) ((st rt) (s any) (p any) (need any)) -> any !e
+    (let ((r (if (and (= (ask st 'cublaslt) 0) (not (rt-capturing? st))) (service st 'cublaslt-init nil) (okay))))
+      (cond
+        ((err-p r) (rterr "ERR_CUDA" (rterr-msg (cdr r))))
+        ((= (ask st 'cublaslt) 0)
+         (if (rt-capturing? st)
+           (rterr "ERR_CAPTURE" "cuBLASLt is cold; call W8A8_PREPARE before capture")
+           (rterr "ERR_CUDA" "cuBLASLt is not available")))
+        (t (let ((ws (w8-workspace st need 0)))
+             (if (err-p ws) ws
+               (let ((g (service st 'cublaslt-i8-gemm
+                                 (list (a p 0) (a p 1) (a p 2) (dev s 0) (dev s 1) (a (cdr ws) 0) (rt-stream st)
+                                       (rt-capturing? st)))))
+                 (if (err-p g) g (cons 'ok (a (cdr ws) 0))))))))))
+  ;; Scratch for a plan as (ok . (scratch semaphores)): the cuBLASLt product, split-K partials with zeroed semaphores, or
+  ;; two null pointers for the kernels that take none.
+  (def- (w8-extra rt !e :where (QuantDriver rt !e)) ((st rt) (s any) (p any) (plan any)) -> any !e
+    (cond
+      ((= (a plan 1) 2)
+       (let ((r (w8-cublaslt st s p (a plan 8)))) (if (err-p r) r (cons 'ok (list (cdr r) 0)))))
+      ((and (= (a plan 1) 1) (> (a plan 4) 1))
+       (let ((ws (w8-workspace st (a plan 8) (a plan 9))))
+         (if (err-p ws) ws
+           (let ((r (drv st 'memset-d32-async (list (a (cdr ws) 1) 0 (a plan 3) (rt-stream st)))))
+             (if (cu-bad? r) (rterr "ERR_CUDA" (cat "W8A8 sem memset failed: " (str r))) ws)))))
+      (t (cons 'ok (list 0 0)))))
+  ;; PTX parameter order for a W8A8 launch.
+  (def- w8-param-idxs ((op any) (path any) (fn any)) -> any
+    (cond
+      ((= op 1) (list 0 1 2 3 4 5 7))
+      ((= op 2) (list 0 1 2 3))
+      ((= op 3) (list 0 1 2 3 4 5 6 7 8 9 10))
+      ((= op 4) (list 0 1 2 3 4 5 6 7 8 9))
+      ((< op 7) (list 0 1 2 3 4 5))
+      ((= path 2) (list 12 2 3 4 5 6 7 10))
+      ((= path 1) (list 0 1 2 3 4 5 12 13 6 7 8 10 14))
+      ((= fn 6) (list 0 1 2 3 4 5 7 8 10))
+      (t (list 0 1 2 3 4 5 6 7 8 10))))
+  ;; W8A8_PREPARE [max_mn]: loads the module and the workspace of this stream.
+  (def- (w8-prepare rt !e :where (QuantDriver rt !e)) ((st rt) (args any)) -> any !e
+    (let ((max-mn (if (= (len args) 1) (arg-u64 (car args)) 4194304)))
+      (cond
+        ((null max-mn) (rterr "ERR_PARSE" "W8A8_PREPARE expects optional [max_mn]"))
+        ((> max-mn 536870912) (rterr "ERR_INVALID_ARG" "W8A8_PREPARE: invalid args"))
+        (t (let* ((e (w8-ensure st)) (ws (if (err-p e) e (w8-workspace st (* max-mn 4) 16384))))
+             (if (err-p ws) ws (cons 'ok "ready")))))))
+  ;; Loads the module, prepares scratch and submits a plan.
+  (def- (w8-submit rt !e :where (QuantDriver rt !e)) ((st rt) (op any) (s any) (p any) (fl any) (plan any)) -> any !e
+    (let* ((e (w8-ensure st)) (extra (if (err-p e) e (w8-extra st s p plan))))
+      (if (err-p extra) extra
+        (let ((w (append (words-of s p nil)
+                         (list (f32-w fl) (u32-w (a plan 6)) (u32-w (a plan 7)) (raw-ptr-w (a (cdr extra) 0))
+                               (raw-ptr-w (a (cdr extra) 1)) (u32-w (a plan 4)))))
+              (name (a (w8-kernel-names) (a plan 2))))
+          (launch! st "w8a8" (la name (a plan 3) (a plan 4) 1 (a plan 5) (pick-words w (w8-param-idxs op (a plan 1) (a plan 2))))
+                   (rt-stream st) (cat "W8A8 kernel '" name "' launch failed: ") "")))))
+  ;; Parses, plans and runs one kernel verb. kind is the float range of the row, plus 16 when a capture records the tensors.
+  (def- (w8-exec rt !e :where (QuantDriver rt !e)) ((st rt) (verb any) (args any) (row any) (nargs any)) -> any !e
+    (let* ((ns (a row 1)) (ni (a row 2)) (kind (a row 3)) (op (a row 5)) (range (u64-and kind 15))
+           (s (slots-of st args ns (a row 4))) (p (ints-of args ns ni))
+           (mode (if (> (len args) nargs) (parse-i32 (a args nargs)) 0))
+           (fl (if (= range 0) 0.0 (parse-f64-strict (a args (+ ns ni)))))
+           (bad (lambda ((why any)) -> any (rterr "ERR_INVALID_ARG" (cat verb why)))))
+      (cond
+        ((null s) (bad ": invalid slot handle"))
+        ((or (null p) (null mode)) (bad ": invalid integer arg"))
+        ((or (null fl) (not (f32-nonneg? fl)) (and (= range 1) (> fl 1.0))) (bad ": invalid float arg"))
+        (t (let ((plan (if (= op 7) (w8-plan-gemm st s p mode) (w8-plan-quant op s p))))
+             (if (eq (car plan) 'plan-err)
+               (bad (nth-or (list ": invalid args" ": invalid args" ": dtype, size, or alignment mismatch"
+                                  ": invalid output aliasing"
+                                  ": cuBLASLt mode requires K%4==0, N%4==0, 256B aligned slots" ": grid/size overflow")
+                            (a plan 1) ": invalid args"))
+               (let ((c (if (= (u64-and kind 16) 0) (okay) (service st 'capture-slots (list (handles-of s))))))
+                 (if (err-p c) c (w8-submit st op s p fl plan)))))))))
+  ;; Runs one W8A8 verb.
+  (def (w8-dispatch rt !e :where (QuantDriver rt !e)) ((st rt) (verb any) (args any)) -> any !e
+    (let* ((row (verb-row (w8-verbs) verb))
+           (nargs (+ (a row 1) (a row 2) (if (= (u64-and (a row 3) 15) 0) 0 1))))
+      (cond
+        ((not (w8-supported? st))
+         (rterr "ERR_UNSUPPORTED" "W8A8 kernels require a real NVIDIA CUDA device with sm_80 or newer"))
+        ((or (< (len args) nargs) (> (len args) (+ nargs (a row 6))))
+         (rterr "ERR_PARSE" (cat verb " expects " (str nargs) " args")))
+        ((= (a row 5) 0) (w8-prepare st args))
+        (t (w8-exec st verb args row nargs)))))
+
+  ;; ---- W4 turbo ----
+
+  ;; W4 turbo kernel entries, matching emit_quant_w4_turbo.
+  (def w4t-kernel-names () -> any
+    (list "w4t_pack" "w4t_gemv_f16" "w4t_gemv_bf16" "w4t_gemv_general" "w4t_mmv_f16" "w4t_mmv_bf16"))
+  ;; Verb names this family owns.
+  (def w4t-verb-names () -> any (list "W4T_PACK" "W4T_GEMV"))
+  ;; Packed u32 words for n rows at padded K.
+  (def- w4t-words ((n any) (padded any)) -> any (* (/ (+ n 15) 16) 16 (/ padded 8)))
+  ;; Loads the W4 turbo module. The carveout keeps 64 KB of L1 for the batched kernels and is only a preference.
+  (def (w4t-ensure rt !e :where (QuantDriver rt !e)) ((st rt)) -> any !e
+    (if (not (null (sub-get st "w4-turbo"))) (okay)
+      (let ((r (ensure-module! st "w4-turbo" (w4t-kernel-names)
+                 (rterr "ERR_CUDA" "W4T kernels could not be loaded before capture"))))
+        (if (err-p r) r
+          (let ()
+            (drv st 'func-attr (list "w4-turbo" "w4t_mmv_f16" "carveout" 75))
+            (drv st 'func-attr (list "w4-turbo" "w4t_mmv_bf16" "carveout" 75))
+            (settled st r))))))
+  ;; One W4 turbo launch with blocks of 256 threads, after the module is loaded.
+  (def- (w4t-launch rt !e :where (QuantDriver rt !e)) ((st rt) (name any) (gx any) (gy any) (smem any) (params any)) -> any !e
+    (let ((e (w4t-ensure st)))
+      (if (err-p e) e
+        (launch! st "w4-turbo" (launch name (list gx gy 1) (list 256 1 1) smem params) (rt-stream st)
+                 "W4T kernel launch failed: " ""))))
+  ;; W4T_PACK src dst N K. The kernel moves u32 words, and W4T_GEMV reads the packed output in vectors of 16 bytes.
+  (def- (w4t-pack rt !e :where (QuantDriver rt !e)) ((st rt) (args any)) -> any !e
+    (let ((n (parse-i32 (a args 2))) (k (parse-i32 (a args 3))) (s (slots-of st args 2 0)))
+      (if (or (null n) (null k) (< n 1) (< k 1) (null s))
+        (rterr "ERR_INVALID_ARG" "W4T_PACK requires live device buffers and positive N and K")
+        (let* ((padded (* (ceil-div k 128) 128)) (words (w4t-words n padded)))
+          (cond
+            ((or (> words 4294967295) (not (exact? (a s 0) 3 (* n (ceil-div k 8)))) (not (exact? (a s 1) 3 words)) (overlap-pair? s 0 1))
+             (rterr "ERR_INVALID_ARG" "W4T_PACK requires distinct u32 input and padded output of the exact sizes"))
+            ((not (and (aligned? (dev s 0) 4) (aligned? (dev s 1) 16)))
+             (rterr "ERR_INVALID_ARG" "W4T_PACK requires a 4-byte aligned input and a 16-byte aligned output"))
+            (t (w4t-launch st "w4t_pack" (ceil-div words 256) 1 0
+                           (append (ptrs-of s 2) (list (u32-w n) (u32-w k) (u32-w padded))))))))))
+  ;; True when every W4T_GEMV buffer has the element count of the declared shape.
+  (def- w4t-shape-ok? ((s any) (dt any) (m any) (n any) (k any) (weights any) (groups any)) -> any
+    (and (<= weights 4294967295) (<= groups 4294967295) (<= (* m k) 4294967295) (<= (* m n) 4294967295)
+         (exact? (a s 0) dt (* m k)) (exact? (a s 1) 3 weights) (exact? (a s 2) 0 groups)
+         (or (not (present? s 3)) (exact? (a s 3) 0 groups))
+         (or (not (present? s 4)) (exact? (a s 4) dt n))
+         (or (not (present? s 5)) (exact? (a s 5) dt (* m n)))
+         (exact? (a s 6) dt (* m n))))
+  ;; True when every present W4T_GEMV buffer has the alignment of its loads: vectors of 16 bytes for the packed weights, f32 for
+  ;; scales and zeros, and the element size es for the rest.
+  (def- w4t-aligned? ((s any) (es any)) -> any
+    (and (aligned? (dev s 1) 16) (aligned? (dev s 2) 4) (aligned? (dev s 3) 4)
+         (aligned? (dev s 0) es) (aligned? (dev s 4) es) (aligned? (dev s 5) es) (aligned? (dev s 6) es)))
+  ;; Kernel choice of W4T_GEMV: the batched kernels for symmetric group-128 weights and activations aligned to 16 bytes, their
+  ;; plain ones for activations aligned to a u32, which they load in pairs, else the general kernel.
+  (def- (w4t-gemv-run rt !e :where (QuantDriver rt !e)) ((st rt) (s any) (dt any) (m any) (n any) (k any) (group any) (padded any)) -> any !e
+    (let ((params (append (ptrs-of s 7) (list (u32-w m) (u32-w n) (u32-w k) (u32-w padded) (u32-w group) (u32-w dt))))
+          (fast (and (not (= dt 0)) (not (present? s 3)) (= group 128) (= (u64-and n 7) 0) (= (u64-and k 127) 0) (aligned? (dev s 0) 4))))
+      (if (and fast (aligned? (dev s 0) 16))
+        (w4t-launch st (if (= dt 7) "w4t_mmv_f16" "w4t_mmv_bf16") (ceil-div n 16) 1
+                    (let ((sm (* 16 m 272))) (if (< sm 8192) 8192 sm)) params)
+        (w4t-launch st (cond ((not fast) "w4t_gemv_general") ((= dt 7) "w4t_gemv_f16") (t "w4t_gemv_bf16"))
+                    (ceil-div n 8) (if fast 1 m) 0 params))))
+  ;; W4T_GEMV x packed scales zeros? bias? residual? out M N K group.
+  (def- (w4t-gemv rt !e :where (QuantDriver rt !e)) ((st rt) (args any)) -> any !e
+    (let ((p (ints-of args 7 4)) (bad (lambda ((why any)) -> any (rterr "ERR_INVALID_ARG" (cat "W4T_GEMV " why)))))
+      (if (or (null p) (< (a p 0) 1) (> (a p 0) 8) (< (a p 1) 1) (< (a p 2) 1) (null (member (a p 3) (list 32 64 128))))
+        (bad "requires M in [1,8], positive N and K, and group size 32, 64 or 128")
+        (let ((s (slots-of st args 7 56)))
+          (if (null s) (bad "requires live device buffers or 0 for zeros, bias and residual")
+            (let* ((dt (dt-of s 0)) (m (a p 0)) (n (a p 1)) (k (a p 2)) (group (a p 3)) (padded (* (ceil-div k 128) 128)))
+              (cond
+                ((null (member dt (list 0 7 8))) (bad "activation dtype must be f16, bf16 or f32"))
+                ((not (w4t-shape-ok? s dt m n k (w4t-words n padded) (* n (ceil-div k group))))
+                 (bad "buffer dtype or element count does not match the declared shape"))
+                ((overlap-any? s 6 0 6) (bad "output must be distinct from all inputs"))
+                ((not (w4t-aligned? s (dtype-size dt))) (bad "buffer address is not aligned for its element type"))
+                (t (w4t-gemv-run st s dt m n k group padded)))))))))
+  ;; Runs one W4 turbo verb.
+  (def (w4t-dispatch rt !e :where (QuantDriver rt !e)) ((st rt) (verb any) (args any)) -> any !e
+    (let ((pack (equal verb "W4T_PACK")))
+      (cond
+        ((not (= (len args) (if pack 4 11)))
+         (rterr "ERR_PARSE" (if pack "W4T_PACK expects src dst N K"
+                              "W4T_GEMV expects x packed scales zeros bias residual out M N K group")))
+        ((not (sm80? st)) (rterr "ERR_UNSUPPORTED" "W4T requires a real NVIDIA CUDA device with sm_80 or newer"))
+        (pack (w4t-pack st args))
+        (t (w4t-gemv st args)))))
+
+  ;; ---- tensor-core W8A16 / W4A16 geometry ----
+
+  ;; Tensor-core W8A16/W4A16 launch geometry from rt_cuda_quant_mma.h. The
+  ;; QUANT_* consumer stays in its own module; each row is (id bf16-entry
+  ;; f16-entry bm bn threads smem bk), with threads 0 for decode kernels.
+  (def qmma-specs () -> any
+    (list (qmma-row "w8_wide" 8 4 4 2 2 1 128 4 1)
+          (qmma-row "w8_mid" 8 4 4 1 1 4 128 2 1)
+          (qmma-row "w8_m32" 8 2 2 1 4 1 128 4 4)
+          (qmma-row "w8_skinny" 8 2 4 1 1 4 128 4 1)
+          (qmma-row "w4_wide" 4 2 4 2 4 1 256 4 1)
+          (qmma-row "w4_mid" 4 4 4 1 1 4 128 2 1)
+          (qmma-row "w4_skinny" 4 2 4 1 1 4 128 4 1)
+          (list "w8_t1" "qmmv_w8_t1_bf16" "qmmv_w8_t1_f16" 8 16 0 0 128)
+          (list "w8_t2" "qmmv_w8_t2_bf16" "qmmv_w8_t2_f16" 16 16 0 0 128)
+          (list "w4_t1" "qmmv_w4_t1_bf16" "qmmv_w4_t1_f16" 8 16 0 0 128)
+          (list "w4_t2" "qmmv_w4_t2_bf16" "qmmv_w4_t2_f16" 16 16 0 0 128)))
+  ;; One GEMM spec row, with shared memory derived exactly as the header did.
+  (def- qmma-row ((id any) (w any) (mt any) (nt any) (wm any) (wn any) (wk any) (thr any)
+                  (stages any) (ks any)) -> any
+    (let* ((sxn (+ (* 64 ks) (if (> ks 1) 64 0)))
+           (swn (if (= w 8) (+ (* 32 ks) (if (> ks 1) 32 0)) (+ (* 16 ks) (if (> ks 1) 16 0))))
+           (bm (* 16 mt wm)) (bn (* 8 nt wn)))
+      (list id (cat "qmma_" id "_bf16") (cat "qmma_" id "_f16") bm bn thr
+            (* wk stages (+ (* bm sxn) (* bn swn))) (* 32 ks))))
+  ;; All qmma/qmmv PTX entries.
+  (def qmma-kernel-names () -> any (qmma-names (qmma-specs)))
+  ;; Entries from spec rows.
+  (def- qmma-names ((xs any)) -> any
+    (if (null xs) nil (append (list (a (car xs) 1) (a (car xs) 2)) (qmma-names (cdr xs))))))
