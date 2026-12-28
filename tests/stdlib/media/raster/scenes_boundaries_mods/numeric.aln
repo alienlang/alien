@@ -1,0 +1,68 @@
+;;; tests/stdlib/media/raster/scenes_boundaries_mods/numeric.aln -- Decimal scanner and trigonometric reduction bit checks.
+
+(module raster.scenes_boundaries_mods.numeric
+  (export test-scanner-boundaries test-trig-reduction-bits)
+  (import raster_math :as m)
+  (import media_stdlib_helpers :only (assert!))
+
+  ;; Compares both the bit pattern and the byte where the scanner stopped.
+  (def- scan-is? ((s str) (pos i64) (end i64) (ok bool) (want f64) (stop i64)) -> bool
+    (bind (got v next) (m/parse-f64-scan s pos end)
+      (and (eq got ok) (fx= next stop) (u64= (f64->bits want) (f64->bits v)))))
+
+  ;; Covers mantissa stop positions, fallback limits and exact fractional rounding.
+  (def test-scanner-boundaries () -> bool
+    (assert! (and (scan-is? "x-.00000000000001.9" 1 99 t -1.0e-14 17)
+                  (scan-is? "x-12.34e+9" 1 9 t -12.34 7)
+                  (scan-is? "-0.E+" 0 5 t -0.0 3)
+                  (scan-is? "805.3" 0 5 t 805.3 5)
+                  (scan-is? ".E+1" 0 4 nil 0.0 0)
+                  (scan-is? "2.5E-1!" 0 7 t 0.25 6)
+                  (scan-is? "-1e-324" 0 8 t -0.0 7)
+                  (scan-is? "5e-324" 0 6 t (bits->f64 1) 6)
+                  (scan-is? "1e309!" 0 6 nil 0.0 5)
+                  (scan-is? (cat "0" (bytes-byte 255)) 0 2 t 0.0 1)
+                  (scan-is? (cat "0" (bytes-byte 176)) 0 2 t 0.0 1)
+                  (scan-is? (cat "0" (bytes-byte 185)) 0 2 t 0.0 1)
+                  (scan-is? (cat "1" (bytes-byte 197) "1") 0 3 t 1.0 1)
+                  (scan-is? (cat "1" (bytes-byte 229) "1") 0 3 t 1.0 1)
+                  (scan-is? "1.2" 0 3 t 1.2 3)
+                  (scan-is? "1.23" 0 4 t 1.23 4)
+                  (scan-is? "1.234" 0 5 t 1.234 5)
+                  (scan-is? "1.2345" 0 6 t 1.2345 6)
+                  (scan-is? "1.23456" 0 7 t 1.23456 7)
+                  (scan-is? "1.234567" 0 8 t 1.234567 8)
+                  (scan-is? "1.2345678" 0 9 t 1.2345678 9)
+                  (scan-is? "1.23456789" 0 10 t 1.23456789 10)
+                  (scan-is? "1.234567891" 0 11 t 1.234567891 11)
+                  (scan-is? "1.2345678912" 0 12 t 1.2345678912 12)
+                  (scan-is? "1.23456789123" 0 13 t 1.23456789123 13)
+                  (scan-is? "1.234567891234" 0 14 t 1.234567891234 14)
+                  (scan-is? "1.2345678912345" 0 15 t 1.2345678912345 15)
+                  (scan-is? "0.12345678912345" 0 16 t 0.12345678912345 16)
+                  (scan-is? "1" -1 1 nil 0.0 -1))
+             "decimal single-pass rounding, exponent rollback and scanner bounds"))
+
+  ;; Checks that shared reduction keeps the old quadrant, residual and signed-zero bits.
+  (def test-trig-reduction-bits () -> bool
+    (let* ((x (bits->f64 4726483295884279809)) ;; First f64 above 1e8.
+           (z (bits->f64 9223372036854775809))
+           (rot (m/mat-rotate x))
+           (large (m/mat-rotate 4503599627370496.0))
+           (inf (m/mat-rotate (bits->f64 9218868437227405312))))
+      (assert! (and (u64= (f64->bits (m/f64-sin x)) 4606566677826440347)
+                    (u64= (f64->bits (m/matrix-b rot)) 4606566677826440347)
+                    (u64= (f64->bits (m/matrix-a rot)) 13823589820941137011)
+                    (u64= (f64->bits (m/f64-tan x)) 13836327572157165135)
+                    (u64= (f64->bits (m/f64-sin -100000000.00000001)) 13829938714668227340)
+                    (u64= (f64->bits (m/f64-sin -0.0)) 0)
+                    (u64= (f64->bits (m/f64-tan z)) 9223372036854775809)
+                    (u64= (f64->bits (m/f64-tan -1.5707963267948966)) 0)
+                    (u64= (f64->bits (m/matrix-c large)) 0)
+                    (u64= (f64->bits (m/matrix-a inf)) 4607182418800017408)
+                    (u64= (f64->bits (m/matrix-b inf)) 0)
+                    (u64= (f64->bits (m/f64-tan (bits->f64 9218868437227405312))) 0)
+                    (u64= (f64->bits (m/f64-tan (bits->f64 9221120237041090560))) 0)
+                    (u64= (f64->bits (m/matrix-a (m/mat-rotate (bits->f64 9221120237041090560)))) 4607182418800017408))
+               "shared trig reduction keeps threshold, quadrant and IEEE-754 bits")))
+)

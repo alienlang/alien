@@ -1405,7 +1405,17 @@
       "tests/media/wasm_web_sdk_mods/reach_js_parse.aln"
       "tests/media/wasm_web_sdk_mods/reach_js_source.aln"
       "tests/stdlib/media/dsp_oracle_mods/oracle_py_filters.aln"
-      "tests/stdlib/media/dsp_oracle_mods/oracle_py_spectral.aln"))
+      "tests/stdlib/media/dsp_oracle_mods/oracle_py_spectral.aln"
+      "tests/media/w5_admission/decode_mods/h1_h3_decode.aln"
+      "tests/media/w5_admission/decode_mods/h1_h3_thumbnail.aln"
+      "tests/stdlib/media/audio_hostile_mods/cases_flac.aln"
+      "tests/stdlib/media/audio_hostile_mods/cases_wav.aln"
+      "tests/stdlib/media/raster/scenes_boundaries_mods/numeric.aln"
+      "tests/stdlib/media/raster/scenes_boundaries_mods/strokes.aln"
+      "tests/stdlib/media/raster/scenes_boundaries_mods/svg_bounds.aln"
+      "tests/stdlib/media/vision_mods/fixtures_bytes.aln"
+      "tests/stdlib/media/vision_mods/fixtures_checks.aln"
+      "tests/stdlib/media/vision_mods/fixtures_scenes.aln"))
 
 
   ;; Native auxiliary staged core modules and tests for formatter check.

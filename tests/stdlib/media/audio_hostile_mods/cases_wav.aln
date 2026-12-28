@@ -1,0 +1,55 @@
+;;; tests/stdlib/media/audio_hostile_mods/cases_wav.aln -- RIFF/WAV and RF64 chunk-size and format fixtures.
+
+(module audio_hostile_mods.cases_wav
+  (import media_stdlib_helpers :only (bytes-of chunk fill-bytes le32))
+  (export wav-cases)
+
+  ;; A plain fmt body: tag, channels, rate, bits.
+  (def- fmt-body ((tag i64) (ch i64) (rate i64) (bits i64) (align i64)) -> str
+    (strbuf-to-str (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u16! (strbuf-push-u16! (strbuf-new 16) tag) ch) rate)
+                                                                           (fx* rate align)) align) bits)))
+
+  ;; A RIFF/WAVE file with the given size field and chunks.
+  (def- riff-size ((size i64) (chunks str)) -> str
+    (cat "RIFF" (le32 size) "WAVE" chunks))
+
+  ;; Concatenation of k zero-size JUNK chunks.
+  (def- zero-chunks ((k i64)) -> str
+    (zc-loop k (strbuf-new (fx* 8 k))))
+
+  ;; Appends k zero-size chunks.
+  (def- zc-loop ((k i64) (sb !strbuf)) -> str
+    (if (fx<= k 0) (strbuf-to-str sb) (zc-loop (fx- k 1) (strbuf-push-u32! (strbuf-push-str! sb "JUNK") 0))))
+
+  ;; Crafted WAV cases.
+  (def (wav-cases a) ((make-case (fn (str bool str) a))) -> (list a)
+    (let* ((fmt (chunk "fmt " (fmt-body 1 1 8000 16 2))) (data (chunk "data" (bytes-of (list 1 0 2 0)))))
+      (list
+        (make-case "riff-size-huge" t (riff-size 4294967295 (cat fmt data)))
+        (make-case "data-size-huge" nil (riff-size 100 (cat fmt "data" (le32 2147483647) (bytes-of (list 1 0 2 0)))))
+        (make-case "zero-size-chunks-1000" t (riff-size 0 (cat (zero-chunks 1000) fmt data)))
+        (make-case "zero-size-chunks-20000" nil (riff-size 0 (cat (zero-chunks 20000) fmt data)))
+        (make-case "fmt-size-huge" nil (riff-size 0 (cat "fmt " (le32 4294967040) (fmt-body 1 1 8000 16 2) data)))
+        (make-case "channels-0" nil (riff-size 0 (cat (chunk "fmt " (fmt-body 1 0 8000 16 0)) data)))
+        (make-case "channels-65535" nil (riff-size 0 (cat (chunk "fmt " (fmt-body 1 65535 8000 16 131070)) data)))
+        (make-case "align-mismatch" nil (riff-size 0 (cat (chunk "fmt " (fmt-body 1 1 8000 16 3)) data)))
+        (make-case "bits-0" nil (riff-size 0 (cat (chunk "fmt " (fmt-body 1 1 8000 0 0)) data)))
+        (make-case "pcm-bits-64" nil (riff-size 0 (cat (chunk "fmt " (fmt-body 1 1 8000 64 8)) data)))
+        (make-case "float-bits-16" nil (riff-size 0 (cat (chunk "fmt " (fmt-body 3 1 8000 16 2)) data)))
+        (make-case "rate-0" nil (riff-size 0 (cat (chunk "fmt " (fmt-body 1 1 0 16 2)) data)))
+        (make-case "extensible-short" nil (riff-size 0 (cat (chunk "fmt " (cat (fmt-body 65534 1 8000 16 2) (bytes-of (list 22 0)))) data)))
+        (make-case "extensible-bad-guid" nil (riff-size 0 (cat (chunk "fmt " (cat (fmt-body 65534 1 8000 16 2) (bytes-of (list 22 0 16 0 4 0 0 0 1 0)) (fill-bytes 14 9))) data)))
+        (make-case "missing-data" nil (riff-size 0 fmt))
+        (make-case "missing-fmt" nil (riff-size 0 data))
+        (make-case "odd-chunk-without-pad" nil (riff-size 0 (cat "odd!" (le32 3) "xyz" fmt data)))
+        (make-case "rf64-ds64-huge" nil (cat "RF64" (le32 4294967295) "WAVE" "ds64" (le32 28) (le32 0) (le32 0) (le32 0) (le32 7) (fill-bytes 12 0)
+                                        fmt "data" (le32 4294967295) (bytes-of (list 1 0))))
+        (make-case "rf64-ds64-ffff-truncated" nil (cat "RF64" (le32 4294967295) "WAVE" "ds64" (le32 28) (le32 1000) (le32 0)
+                                        (le32 4294967295) (le32 0) (fill-bytes 12 0) fmt "data" (le32 4294967295) (bytes-of (list 1 0 2 0))))
+        (make-case "rf64-data-before-fmt" t (cat "RF64" (le32 4294967295) "WAVE" "ds64" (le32 28) (le32 1000) (le32 0)
+                                        (le32 4) (le32 0) (fill-bytes 12 0) "data" (le32 4294967295) (bytes-of (list 1 0 2 0)) fmt))
+        ;; Unfinalized piped RF64 (ds64 data_size=0, data chunk size=0xFFFFFFFF) followed by silent PCM must return OK 0 frames.
+        (make-case "rf64-ffmpeg-pipe-silence" t (cat "RF64" (le32 4294967295) "WAVE" "ds64" (le32 28) (fill-bytes 28 0)
+                                        fmt "data" (le32 4294967295) (fill-bytes 160000 0)))
+        (make-case "not-wave" nil (cat "RIFF" (le32 4) "AVI ")))))
+)

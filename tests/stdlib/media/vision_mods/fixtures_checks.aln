@@ -1,0 +1,68 @@
+;;; tests/stdlib/media/vision_mods/fixtures_checks.aln -- Test assertions, result unwrappers and numeric comparisons.
+
+(module vision_mods.fixtures_checks
+  (export assert! ok-gray ok-rgba ok-f64v ok-i64v ok-i64 ok-sobel ok-cc ok-corners ok-tm near? corners-eq?)
+  (import result :as res)
+  (import vision.vision :as vis)
+
+  ;; Raises immediately if ok is false.
+  (def assert! ((ok bool) (msg str)) -> bool
+    (if ok t (error (cat "VISION TEST FAIL: " msg))))
+
+  ;; Unwraps Ok GrayImg or fails with msg.
+  (def ok-gray ((r (res/Result vis/GrayImg str)) (msg str)) -> vis/GrayImg
+    (match r ((res/Ok v) v) ((res/Err e) (error (cat "VISION FAIL (" msg "): " e)))))
+
+  ;; Unwraps Ok RgbaImg or fails with msg.
+  (def ok-rgba ((r (res/Result vis/RgbaImg str)) (msg str)) -> vis/RgbaImg
+    (match r ((res/Ok v) v) ((res/Err e) (error (cat "VISION FAIL (" msg "): " e)))))
+
+  ;; Unwraps Ok f64-vec or fails with msg.
+  (def ok-f64v ((r (res/Result f64-vec str)) (msg str)) -> f64-vec
+    (match r ((res/Ok v) v) ((res/Err e) (error (cat "VISION FAIL (" msg "): " e)))))
+
+  ;; Unwraps Ok i64-vec or fails with msg.
+  (def ok-i64v ((r (res/Result i64-vec str)) (msg str)) -> i64-vec
+    (match r ((res/Ok v) v) ((res/Err e) (error (cat "VISION FAIL (" msg "): " e)))))
+
+  ;; Unwraps Ok i64 or fails with msg.
+  (def ok-i64 ((r (res/Result i64 str)) (msg str)) -> i64
+    (match r ((res/Ok v) v) ((res/Err e) (error (cat "VISION FAIL (" msg "): " e)))))
+
+  ;; Unwraps Ok SobelResult or fails with msg.
+  (def ok-sobel ((r (res/Result vis/SobelResult str)) (msg str)) -> vis/SobelResult
+    (match r ((res/Ok v) v) ((res/Err e) (error (cat "VISION FAIL (" msg "): " e)))))
+
+  ;; Unwraps Ok CcResult or fails with msg.
+  (def ok-cc ((r (res/Result vis/CcResult str)) (msg str)) -> vis/CcResult
+    (match r ((res/Ok v) v) ((res/Err e) (error (cat "VISION FAIL (" msg "): " e)))))
+
+  ;; Unwraps Ok (vec Corner) or fails with msg.
+  (def ok-corners ((r (res/Result (vec vis/Corner) str)) (msg str)) -> (vec vis/Corner)
+    (match r ((res/Ok v) v) ((res/Err e) (error (cat "VISION FAIL (" msg "): " e)))))
+
+  ;; Unwraps Ok TemplateMatchResult or fails with msg.
+  (def ok-tm ((r (res/Result vis/TemplateMatchResult str)) (msg str)) -> vis/TemplateMatchResult
+    (match r ((res/Ok v) v) ((res/Err e) (error (cat "VISION FAIL (" msg "): " e)))))
+
+  ;; Absolute value of f64.
+  (def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Approximate equality of two f64 scalars within tol.
+  (def near? ((a f64) (b f64) (tol f64)) -> bool (f64< (fabs (f64- a b)) tol))
+
+  ;; Exact equality for corner vectors.
+  (def- corners-eq-loop ((a (vec vis/Corner)) (b (vec vis/Corner)) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((ca (vec-ref a i)) (cb (vec-ref b i)))
+        (and (fx= (vis/corner-x ca) (vis/corner-x cb))
+             (fx= (vis/corner-y ca) (vis/corner-y cb))
+             (f64= (vis/corner-response ca) (vis/corner-response cb))
+             (corners-eq-loop a b (fx+ i 1) n)))))
+
+  ;; Exact equality predicate for (vec Corner).
+  (def corners-eq? ((a (vec vis/Corner)) (b (vec vis/Corner))) -> bool
+    (and (fx= (vec-len a) (vec-len b)) (corners-eq-loop a b 0 (vec-len a))))
+
+)

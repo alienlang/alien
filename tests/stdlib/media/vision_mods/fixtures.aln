@@ -6,154 +6,73 @@
           has-corner-near?)
   (import result :as res)
   (import vision.vision :as vis)
+  (import vision_mods.fixtures_checks :as checks)
+  (import vision_mods.fixtures_bytes :as bytes)
+  (import vision_mods.fixtures_scenes :as scenes)
 
   ;; Raises immediately if ok is false.
-  (def assert! ((ok bool) (msg str)) -> bool
-    (if ok t (error (cat "VISION TEST FAIL: " msg))))
+  (def assert! ((ok bool) (msg str)) -> bool (checks/assert! ok msg))
 
   ;; Unwraps Ok GrayImg or fails with msg.
-  (def ok-gray ((r (res/Result vis/GrayImg str)) (msg str)) -> vis/GrayImg
-    (match r ((res/Ok v) v) ((res/Err e) (error (cat "VISION FAIL (" msg "): " e)))))
+  (def ok-gray ((r (res/Result vis/GrayImg str)) (msg str)) -> vis/GrayImg (checks/ok-gray r msg))
 
   ;; Unwraps Ok RgbaImg or fails with msg.
-  (def ok-rgba ((r (res/Result vis/RgbaImg str)) (msg str)) -> vis/RgbaImg
-    (match r ((res/Ok v) v) ((res/Err e) (error (cat "VISION FAIL (" msg "): " e)))))
+  (def ok-rgba ((r (res/Result vis/RgbaImg str)) (msg str)) -> vis/RgbaImg (checks/ok-rgba r msg))
 
   ;; Unwraps Ok f64-vec or fails with msg.
-  (def ok-f64v ((r (res/Result f64-vec str)) (msg str)) -> f64-vec
-    (match r ((res/Ok v) v) ((res/Err e) (error (cat "VISION FAIL (" msg "): " e)))))
+  (def ok-f64v ((r (res/Result f64-vec str)) (msg str)) -> f64-vec (checks/ok-f64v r msg))
 
   ;; Unwraps Ok i64-vec or fails with msg.
-  (def ok-i64v ((r (res/Result i64-vec str)) (msg str)) -> i64-vec
-    (match r ((res/Ok v) v) ((res/Err e) (error (cat "VISION FAIL (" msg "): " e)))))
+  (def ok-i64v ((r (res/Result i64-vec str)) (msg str)) -> i64-vec (checks/ok-i64v r msg))
 
   ;; Unwraps Ok i64 or fails with msg.
-  (def ok-i64 ((r (res/Result i64 str)) (msg str)) -> i64
-    (match r ((res/Ok v) v) ((res/Err e) (error (cat "VISION FAIL (" msg "): " e)))))
+  (def ok-i64 ((r (res/Result i64 str)) (msg str)) -> i64 (checks/ok-i64 r msg))
 
   ;; Unwraps Ok SobelResult or fails with msg.
-  (def ok-sobel ((r (res/Result vis/SobelResult str)) (msg str)) -> vis/SobelResult
-    (match r ((res/Ok v) v) ((res/Err e) (error (cat "VISION FAIL (" msg "): " e)))))
+  (def ok-sobel ((r (res/Result vis/SobelResult str)) (msg str)) -> vis/SobelResult (checks/ok-sobel r msg))
 
   ;; Unwraps Ok CcResult or fails with msg.
-  (def ok-cc ((r (res/Result vis/CcResult str)) (msg str)) -> vis/CcResult
-    (match r ((res/Ok v) v) ((res/Err e) (error (cat "VISION FAIL (" msg "): " e)))))
+  (def ok-cc ((r (res/Result vis/CcResult str)) (msg str)) -> vis/CcResult (checks/ok-cc r msg))
 
   ;; Unwraps Ok (vec Corner) or fails with msg.
-  (def ok-corners ((r (res/Result (vec vis/Corner) str)) (msg str)) -> (vec vis/Corner)
-    (match r ((res/Ok v) v) ((res/Err e) (error (cat "VISION FAIL (" msg "): " e)))))
+  (def ok-corners ((r (res/Result (vec vis/Corner) str)) (msg str)) -> (vec vis/Corner) (checks/ok-corners r msg))
 
   ;; Unwraps Ok TemplateMatchResult or fails with msg.
-  (def ok-tm ((r (res/Result vis/TemplateMatchResult str)) (msg str)) -> vis/TemplateMatchResult
-    (match r ((res/Ok v) v) ((res/Err e) (error (cat "VISION FAIL (" msg "): " e)))))
-
-  ;; Absolute value of f64.
-  (def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+  (def ok-tm ((r (res/Result vis/TemplateMatchResult str)) (msg str)) -> vis/TemplateMatchResult (checks/ok-tm r msg))
 
   ;; Approximate equality of two f64 scalars within tol.
-  (def near? ((a f64) (b f64) (tol f64)) -> bool (f64< (fabs (f64- a b)) tol))
-
-  ;; Exact equality for corner vectors.
-  (def- corners-eq-loop ((a (vec vis/Corner)) (b (vec vis/Corner)) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      t
-      (let ((ca (vec-ref a i)) (cb (vec-ref b i)))
-        (and (fx= (vis/corner-x ca) (vis/corner-x cb))
-             (fx= (vis/corner-y ca) (vis/corner-y cb))
-             (f64= (vis/corner-response ca) (vis/corner-response cb))
-             (corners-eq-loop a b (fx+ i 1) n)))))
+  (def near? ((a f64) (b f64) (tol f64)) -> bool (checks/near? a b tol))
 
   ;; Exact equality predicate for (vec Corner).
-  (def corners-eq? ((a (vec vis/Corner)) (b (vec vis/Corner))) -> bool
-    (and (fx= (vec-len a) (vec-len b)) (corners-eq-loop a b 0 (vec-len a))))
+  (def corners-eq? ((a (vec vis/Corner)) (b (vec vis/Corner))) -> bool (checks/corners-eq? a b))
 
   ;; Pushes all bytes of a u8-vec into an affine !strbuf for SHA-256 hashing.
-  (def push-u8v ((sb !strbuf) (v u8-vec) (i i64) (n i64)) -> !strbuf
-    (if (fx>= i n) sb (push-u8v (strbuf-push-byte! sb (u8-vec-ref v i)) v (fx+ i 1) n)))
+  (def push-u8v ((sb !strbuf) (v u8-vec) (i i64) (n i64)) -> !strbuf (bytes/push-u8v sb v i n))
 
   ;; Pushes all lanes of an i32-vec (little-endian) into an affine !strbuf.
-  (def push-i32v ((sb !strbuf) (v i32-vec) (i i64) (n i64)) -> !strbuf
-    (if (fx>= i n) sb (push-i32v (strbuf-push-u32! sb (fxand (i32-vec-ref v i) 4294967295)) v (fx+ i 1) n)))
+  (def push-i32v ((sb !strbuf) (v i32-vec) (i i64) (n i64)) -> !strbuf (bytes/push-i32v sb v i n))
 
   ;; Pushes rounded fixed-point f64 values (to 1e-6) into !strbuf for portable cross-arch SHA-256 parity.
-  (def push-f64v-q ((sb !strbuf) (v f64-vec) (i i64) (n i64)) -> !strbuf
-    (if (fx>= i n)
-      sb
-      (let* ((x (f64-vec-ref v i))
-             (q (f64->int (if (f64< x 0.0) (f64- (f64* x 1000000.0) 0.5) (f64+ (f64* x 1000000.0) 0.5)))))
-        (push-f64v-q (strbuf-push-u32! sb (fxand q 4294967295)) v (fx+ i 1) n))))
-
-  ;; Generates a deterministic textured scene (w x h) with smooth gradients, sharp squares, and LCG noise.
-  (def- gen-scene-loop ((dst !u8-vec) (w i64) (h i64) (y i64) (x i64) (st i64)) -> u8-vec
-    (cond
-      ((fx>= y h) dst)
-      ((fx>= x w) (gen-scene-loop dst w h (fx+ y 1) 0 st))
-      (t (let* ((s1 (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
-                (noise (fxmod (fxshr s1 16) 11))
-                (in-sq1 (and (fx>= x (fx/ w 5)) (fx< x (fx/ (fx* w 2) 5))
-                             (fx>= y (fx/ h 5)) (fx< y (fx/ (fx* h 2) 5))))
-                (in-sq2 (and (fx>= x (fx/ (fx* w 3) 5)) (fx< x (fx/ (fx* w 4) 5))
-                             (fx>= y (fx/ (fx* h 3) 5)) (fx< y (fx/ (fx* h 4) 5))))
-                (dx (fx- x (fx/ w 2))) (dy (fx- y (fx/ h 2)))
-                (r2 (fx+ (fx* dx dx) (fx* dy dy)))
-                (base (cond
-                        (in-sq1 230)
-                        (in-sq2 30)
-                        ((fx< r2 (fx/ (fx* w w) 49)) 200)
-                        (t (fx+ 50 (fx/ (fx* (fx+ x y) 120) (fx+ w h))))))
-                (v (let ((raw (fx+ base (fx- noise 5))))
-                     (cond ((fx< raw 0) 0) ((fx> raw 255) 255) (t raw)))))
-           (gen-scene-loop (u8-vec-set dst (fx+ (fx* y w) x) v) w h y (fx+ x 1) s1)))))
+  (def push-f64v-q ((sb !strbuf) (v f64-vec) (i i64) (n i64)) -> !strbuf (bytes/push-f64v-q sb v i n))
 
   ;; Builds a deterministic GrayImg scene of size w x h.
-  (def gen-scene ((w i64) (h i64) (seed i64)) -> vis/GrayImg
-    (ok-gray (vis/vision-gray-new w h (gen-scene-loop (u8-vec-make (fx* w h) 0) w h 0 0 seed)) "gen-scene"))
+  (def gen-scene ((w i64) (h i64) (seed i64)) -> vis/GrayImg (scenes/gen-scene w h seed))
 
   ;; Builds a constant GrayImg filled with val.
-  (def gen-const ((w i64) (h i64) (val i64)) -> vis/GrayImg
-    (ok-gray (vis/vision-gray-new w h (u8-vec-make (fx* w h) val)) "gen-const"))
+  (def gen-const ((w i64) (h i64) (val i64)) -> vis/GrayImg (scenes/gen-const w h val))
 
   ;; Builds a sharp bright square on dark background (ideal for Canny, Morphology, Harris, FAST-9).
-  (def gen-square-loop ((dst !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64)
-                         (y i64) (x i64) (bg i64) (fg i64)) -> u8-vec
-    (cond
-      ((fx>= y h) dst)
-      ((fx>= x w) (gen-square-loop dst w h x0 y0 x1 y1 (fx+ y 1) 0 bg fg))
-      (t (let ((v (if (and (fx>= x x0) (fx< x x1) (fx>= y y0) (fx< y y1)) fg bg)))
-           (gen-square-loop (u8-vec-set dst (fx+ (fx* y w) x) v) w h x0 y0 x1 y1 y (fx+ x 1) bg fg)))))
+  (def gen-square-loop ((dst !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (y i64) (x i64) (bg i64) (fg i64)) -> u8-vec (scenes/gen-square-loop dst w h x0 y0 x1 y1 y x bg fg))
 
   ;; Builds a GrayImg with a bright rectangle [x0, x1) x [y0, y1).
-  (def gen-square ((w i64) (h i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (bg i64) (fg i64)) -> vis/GrayImg
-    (ok-gray (vis/vision-gray-new w h (gen-square-loop (u8-vec-make (fx* w h) bg) w h x0 y0 x1 y1 0 0 bg fg)) "gen-sq"))
+  (def gen-square ((w i64) (h i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (bg i64) (fg i64)) -> vis/GrayImg (scenes/gen-square w h x0 y0 x1 y1 bg fg))
 
   ;; Builds a linear ramp I(x, y) = clamp(a*x + b*y + c, 0, 255).
-  (def gen-ramp-loop ((dst !u8-vec) (w i64) (h i64) (a i64) (b i64) (c0 i64) (y i64) (x i64)) -> u8-vec
-    (cond
-      ((fx>= y h) dst)
-      ((fx>= x w) (gen-ramp-loop dst w h a b c0 (fx+ y 1) 0))
-      (t (let* ((raw (fx+ c0 (fx+ (fx* a x) (fx* b y))))
-                (v (cond ((fx< raw 0) 0) ((fx> raw 255) 255) (t raw))))
-           (gen-ramp-loop (u8-vec-set dst (fx+ (fx* y w) x) v) w h a b c0 y (fx+ x 1))))))
+  (def gen-ramp-loop ((dst !u8-vec) (w i64) (h i64) (a i64) (b i64) (c0 i64) (y i64) (x i64)) -> u8-vec (scenes/gen-ramp-loop dst w h a b c0 y x))
 
   ;; Builds a deterministic RGBA pattern for color space and PNG interop checks.
-  (def gen-rgba-loop ((dst !u8-vec) (w i64) (h i64) (y i64) (x i64)) -> u8-vec
-    (cond
-      ((fx>= y h) dst)
-      ((fx>= x w) (gen-rgba-loop dst w h (fx+ y 1) 0))
-      (t (let* ((o (fxshl (fx+ (fx* y w) x) 2))
-                (r (fxmod (fx* x 17) 256))
-                (g (fxmod (fx* y 19) 256))
-                (b (fxmod (fx+ (fx* x 7) (fx* y 11)) 256))
-                ((d1 !u8-vec) (u8-vec-set dst o r))
-                ((d2 !u8-vec) (u8-vec-set d1 (fx+ o 1) g))
-                ((d3 !u8-vec) (u8-vec-set d2 (fx+ o 2) b)))
-           (gen-rgba-loop (u8-vec-set d3 (fx+ o 3) 255) w h y (fx+ x 1))))))
+  (def gen-rgba-loop ((dst !u8-vec) (w i64) (h i64) (y i64) (x i64)) -> u8-vec (scenes/gen-rgba-loop dst w h y x))
 
-  ;; Counts how many corners lie within Chebyshev distance tol of (tx, ty).
-  (def has-corner-near? ((cs (vec vis/Corner)) (tx i64) (ty i64) (tol i64) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      nil
-      (let* ((k (vec-ref cs i))
-             (dx (fx- (vis/corner-x k) tx)) (dy (fx- (vis/corner-y k) ty))
-             (adx (if (fx< dx 0) (fx- 0 dx) dx)) (ady (if (fx< dy 0) (fx- 0 dy) dy)))
-        (if (and (fx<= adx tol) (fx<= ady tol)) t (has-corner-near? cs tx ty tol (fx+ i 1) n))))))
+  ;; Tests whether any corner lies within Chebyshev distance tol of (tx, ty).
+  (def has-corner-near? ((cs (vec vis/Corner)) (tx i64) (ty i64) (tol i64) (i i64) (n i64)) -> bool (scenes/has-corner-near? cs tx ty tol i n))
+)
