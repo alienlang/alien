@@ -1,0 +1,53 @@
+;;; tests/stdlib/media/raster/scenes_boundaries_mods/svg_bounds.aln -- SVG damage digest and exact parser resource caps.
+
+(module raster.scenes_boundaries_mods.svg_bounds
+  (export raster-damage-digest test-svg-resource-boundaries)
+  (import result :as res)
+  (import raster_path :as rp)
+  (import svg_parse :as sp)
+  (import svg :as svg)
+  (import media_stdlib_helpers :only (assert!))
+  (import raster.common :only (bytes-hex-loop canvas-sha256-hex))
+
+  ;; Captures every result, including the full error with its location.
+  (def- svg-result-text ((src str) (lim svg/SvgLimits)) -> str
+    (match (svg/svg-render-opts src 0 0 lim nil)
+      ((res/Ok cv) (canvas-sha256-hex cv))
+      ((res/Err msg) msg)))
+
+  ;; Hashes the exact outputs after truncation or single-byte damage at each position.
+  (def- svg-damage-digest ((src str) (i i64) (n i64) (lim svg/SvgLimits) (acc !strbuf)) -> str
+    (if (fx= i n)
+      (let ((digest (sha256 (strbuf-to-str acc))))
+        (bytes-hex-loop digest 0 (len digest) (strbuf-new 64)))
+      (let* ((short (sub src 0 i))
+             (damaged (cat short (cat "?" (sub src (fx+ i 1) n))))
+             ((acc !strbuf) (strbuf-push-str! acc (cat (svg-result-text short lim) "\n")))
+             ((acc !strbuf) (strbuf-push-str! acc (cat (svg-result-text damaged lim) "\n"))))
+        (svg-damage-digest src (fx+ i 1) n lim acc))))
+
+  ;; Includes line breaks and multibyte text to exercise parser error locations.
+  (def raster-damage-digest () -> str
+    (let ((src "<svg width='16' height='16'>\n<g transform='skewX(20)'>\n<path d='M 2 3 L 9 6 Q 10 2 8 8 Z'/>\n<!-- \xc3\xa9 -->\n</g>\n</svg>"))
+      (svg-damage-digest src 0 (len src) (svg/svg-default-limits) (strbuf-new 8192))))
+
+  ;; Exercises exact and exceeded byte, node, and line-command limits.
+  (def test-svg-resource-boundaries () -> bool
+    (let* ((d "M 2 3 L 9 6 12 8 Z")
+           (src (cat "<svg width='16' height='16'>\n<path d='" (cat d "'/>\n</svg>")))
+           (n (len src))
+           (exact (svg-result-text src (svg/svg-limits n 4 7 16 16 256 4 16 8)))
+           (bytes (svg-result-text src (svg/svg-limits (fx- n 1) 4 7 16 16 256 4 16 8)))
+           (nodes (svg-result-text src (svg/svg-limits n 4 6 16 16 256 4 16 8))))
+      (assert! (equal exact "a2df82ef8ceb924c4c32ae8118ba5a360d279bf9d25941f9a28f0d96f6c45995")
+               "SVG renders at the exact byte and node caps")
+      (assert! (equal bytes "svg: input XML exceeds max-xml-bytes limit") "SVG byte limit error")
+      (assert! (equal nodes "svg: xml: input exceeds max-nodes") "SVG node limit error")
+      (assert! (match (sp/svg-parse-path-d d 4)
+                 ((res/Ok p) (fx= (rp/path-count p) 4)) (_ nil))
+               "implicit line fits exactly at the segment cap")
+      (assert! (match (sp/svg-parse-path-d d 3)
+                 ((res/Err e) (equal e "svg: path exceeds segment limit")) (_ nil))
+               "implicit line counts toward the exact segment limit error")))
+
+)

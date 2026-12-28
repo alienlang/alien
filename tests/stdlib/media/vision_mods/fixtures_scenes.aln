@@ -1,0 +1,82 @@
+;;; tests/stdlib/media/vision_mods/fixtures_scenes.aln -- Deterministic image patterns and corner proximity checks.
+
+(module vision_mods.fixtures_scenes
+  (export gen-scene gen-const gen-square-loop gen-square gen-ramp-loop gen-rgba-loop has-corner-near?)
+  (import vision.vision :as vis)
+  (import vision_mods.fixtures_checks :only (ok-gray))
+
+  ;; Generates a deterministic textured scene (w x h) with smooth gradients, sharp squares, and LCG noise.
+  (def- gen-scene-loop ((dst !u8-vec) (w i64) (h i64) (y i64) (x i64) (st i64)) -> u8-vec
+    (cond
+      ((fx>= y h) dst)
+      ((fx>= x w) (gen-scene-loop dst w h (fx+ y 1) 0 st))
+      (t (let* ((s1 (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+                (noise (fxmod (fxshr s1 16) 11))
+                (in-sq1 (and (fx>= x (fx/ w 5)) (fx< x (fx/ (fx* w 2) 5))
+                             (fx>= y (fx/ h 5)) (fx< y (fx/ (fx* h 2) 5))))
+                (in-sq2 (and (fx>= x (fx/ (fx* w 3) 5)) (fx< x (fx/ (fx* w 4) 5))
+                             (fx>= y (fx/ (fx* h 3) 5)) (fx< y (fx/ (fx* h 4) 5))))
+                (dx (fx- x (fx/ w 2))) (dy (fx- y (fx/ h 2)))
+                (r2 (fx+ (fx* dx dx) (fx* dy dy)))
+                (base (cond
+                        (in-sq1 230)
+                        (in-sq2 30)
+                        ((fx< r2 (fx/ (fx* w w) 49)) 200)
+                        (t (fx+ 50 (fx/ (fx* (fx+ x y) 120) (fx+ w h))))))
+                (v (let ((raw (fx+ base (fx- noise 5))))
+                     (cond ((fx< raw 0) 0) ((fx> raw 255) 255) (t raw)))))
+           (gen-scene-loop (u8-vec-set dst (fx+ (fx* y w) x) v) w h y (fx+ x 1) s1)))))
+
+  ;; Builds a deterministic GrayImg scene of size w x h.
+  (def gen-scene ((w i64) (h i64) (seed i64)) -> vis/GrayImg
+    (ok-gray (vis/vision-gray-new w h (gen-scene-loop (u8-vec-make (fx* w h) 0) w h 0 0 seed)) "gen-scene"))
+
+  ;; Builds a constant GrayImg filled with val.
+  (def gen-const ((w i64) (h i64) (val i64)) -> vis/GrayImg
+    (ok-gray (vis/vision-gray-new w h (u8-vec-make (fx* w h) val)) "gen-const"))
+
+  ;; Builds a sharp bright square on dark background (ideal for Canny, Morphology, Harris, FAST-9).
+  (def gen-square-loop ((dst !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64)
+                         (y i64) (x i64) (bg i64) (fg i64)) -> u8-vec
+    (cond
+      ((fx>= y h) dst)
+      ((fx>= x w) (gen-square-loop dst w h x0 y0 x1 y1 (fx+ y 1) 0 bg fg))
+      (t (let ((v (if (and (fx>= x x0) (fx< x x1) (fx>= y y0) (fx< y y1)) fg bg)))
+           (gen-square-loop (u8-vec-set dst (fx+ (fx* y w) x) v) w h x0 y0 x1 y1 y (fx+ x 1) bg fg)))))
+
+  ;; Builds a GrayImg with a bright rectangle [x0, x1) x [y0, y1).
+  (def gen-square ((w i64) (h i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (bg i64) (fg i64)) -> vis/GrayImg
+    (ok-gray (vis/vision-gray-new w h (gen-square-loop (u8-vec-make (fx* w h) bg) w h x0 y0 x1 y1 0 0 bg fg)) "gen-sq"))
+
+  ;; Builds a linear ramp I(x, y) = clamp(a*x + b*y + c, 0, 255).
+  (def gen-ramp-loop ((dst !u8-vec) (w i64) (h i64) (a i64) (b i64) (c0 i64) (y i64) (x i64)) -> u8-vec
+    (cond
+      ((fx>= y h) dst)
+      ((fx>= x w) (gen-ramp-loop dst w h a b c0 (fx+ y 1) 0))
+      (t (let* ((raw (fx+ c0 (fx+ (fx* a x) (fx* b y))))
+                (v (cond ((fx< raw 0) 0) ((fx> raw 255) 255) (t raw))))
+           (gen-ramp-loop (u8-vec-set dst (fx+ (fx* y w) x) v) w h a b c0 y (fx+ x 1))))))
+
+  ;; Builds a deterministic RGBA pattern for color space and PNG interop checks.
+  (def gen-rgba-loop ((dst !u8-vec) (w i64) (h i64) (y i64) (x i64)) -> u8-vec
+    (cond
+      ((fx>= y h) dst)
+      ((fx>= x w) (gen-rgba-loop dst w h (fx+ y 1) 0))
+      (t (let* ((o (fxshl (fx+ (fx* y w) x) 2))
+                (r (fxmod (fx* x 17) 256))
+                (g (fxmod (fx* y 19) 256))
+                (b (fxmod (fx+ (fx* x 7) (fx* y 11)) 256))
+                ((d1 !u8-vec) (u8-vec-set dst o r))
+                ((d2 !u8-vec) (u8-vec-set d1 (fx+ o 1) g))
+                ((d3 !u8-vec) (u8-vec-set d2 (fx+ o 2) b)))
+           (gen-rgba-loop (u8-vec-set d3 (fx+ o 3) 255) w h y (fx+ x 1))))))
+
+  ;; Counts how many corners lie within Chebyshev distance tol of (tx, ty).
+  (def has-corner-near? ((cs (vec vis/Corner)) (tx i64) (ty i64) (tol i64) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let* ((k (vec-ref cs i))
+             (dx (fx- (vis/corner-x k) tx)) (dy (fx- (vis/corner-y k) ty))
+             (adx (if (fx< dx 0) (fx- 0 dx) dx)) (ady (if (fx< dy 0) (fx- 0 dy) dy)))
+        (if (and (fx<= adx tol) (fx<= ady tol)) t (has-corner-near? cs tx ty tol (fx+ i 1) n)))))
+)

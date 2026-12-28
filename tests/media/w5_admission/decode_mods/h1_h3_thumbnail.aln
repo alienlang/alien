@@ -1,0 +1,88 @@
+;;; tests/media/w5_admission/decode_mods/h1_h3_thumbnail.aln -- H3 thumbnail dimensions and combined work and memory admission.
+
+(module w5_admission.decode_mods.h1_h3_thumbnail
+  (import result :as res)
+  (import image :as img)
+  (import png :as png)
+  (import media_frame :as mf)
+  (import media_resize :as mres)
+  (import media_decode :as md)
+  (import w5_admission.common :only (chk err-eq? ind-cap-align))
+  (export test-thumbnail-budgets)
+
+  ;; Appends thumbnail failures after the decode checks, reusing their default limits and EXIF input.
+  (def test-thumbnail-budgets ((e3 (list str)) (ml-def md/MediaLimits) (fl-def mf/FrameLimits) (jpg-3x4 str)) -> (list str)
+    (let* (
+           ;; 5) H3 thumbnail: 8x5 -> 4x4 = 4x3; no-upscale 8x5 -> 16x16 = 8x5;
+           ;;    separate combined-work and combined-memory rejections where each phase fits alone!
+           (e4
+            (match (img/image-make 8 5 4 8 (u8-vec-make (fx* 8 (fx* 5 4)) 200))
+              ((res/Err _) (chk nil "thumb-src-im" e3))
+              ((res/Ok im85)
+               (match (png/png-encode im85)
+                 ((res/Err _) (chk nil "thumb-src-enc" e3))
+                 ((res/Ok p85)
+                  (match (md/png-admit-budget p85 ml-def)
+                    ((res/Err _) (chk nil "thumb-bud" e3))
+                    ((res/Ok pbud)
+                     (match (mres/resize-admit 8 5 4 3 4 (mres/ResizeArea) 1 nil fl-def
+                                               (mf/pipeline-default-limits) 100000000)
+                       ((res/Err _) (chk nil "thumb-rbud" e3))
+                       ((res/Ok rbud)
+                        (let* ((w-png (fx+ (md/pngbudget-work pbud) 16))
+                               (w-rsz (mres/resizebudget-work rbud))
+                               (w-tot (fx+ w-png w-rsz))
+                               (b-png (md/pngbudget-working-bytes pbud))
+                               (b-rsz (mres/resizebudget-working-bytes rbud))
+                               (b-comb (fx+ (mf/cap-align 160) (fx+ 1024 b-rsz)))
+                               (b-tot (if (fx> b-png b-comb) b-png b-comb))
+                               ;; Combined work rejection where each phase fits alone (w-tot - 1 >= max(w-png, w-rsz))
+                               (ml-wk-fail (md/media-limits 67108864 fl-def (mf/pipeline-limits (fx+ b-tot 65536) (fx- w-tot 1))))
+                               (ml-ok (md/media-limits 67108864 fl-def (mf/pipeline-limits b-tot w-tot)))
+                               (ml-wb-fail (md/media-limits 67108864 fl-def (mf/pipeline-limits (fx- b-tot 1) w-tot)))
+                               (r-43 (md/thumbnail p85 4 4 ml-ok))
+                               (r-noup (md/thumbnail p85 16 16 ml-def)))
+                          (chk (and (match r-43
+                                      ((res/Ok f) (and (fx= (mf/frame-width f) 4) (fx= (mf/frame-height f) 3)))
+                                      ((res/Err _) nil))
+                                    (match r-noup
+                                      ((res/Ok f) (and (fx= (mf/frame-width f) 8) (fx= (mf/frame-height f) 5)))
+                                      ((res/Err _) nil))
+                                    (err-eq? (md/thumbnail p85 4 4 ml-wk-fail) "media: thumbnail work exceeds limit")
+                                    (err-eq? (md/thumbnail p85 4 4 ml-wb-fail) "media: thumbnail working bytes exceed limit")
+                                    (err-eq? (md/thumbnail p85 0 4 ml-def) "media: invalid thumbnail target dimensions")
+                                    (err-eq? (md/thumbnail jpg-3x4 4 4 ml-def) "media: unsupported-budget")
+                                    ;; Verify wasm32-default-limits caps match Addendum Section 7
+                                    (fx= (md/medialimits-max-input (md/wasm32-default-limits)) 8388608)
+                                    (fx= (mf/pipelinelimits-max-working-bytes (md/medialimits-plim (md/wasm32-default-limits))) 67108864))
+                               "h3-thumbnail-combined-budgets" e3)))))))))))
+           ;; 6) Genuine combined-memory thumbnail dominance test (256x256 uniform RGBA -> 128x128):
+           ;;    retained norm_frame + B_resize_serial STRICTLY EXCEEDS both B_png alone AND B_resize_serial alone!
+           (e5
+            (match (img/image-make 256 256 4 8 (u8-vec-make 262144 90))
+              ((res/Err _) (chk nil "thumb-256-im" e4))
+              ((res/Ok im256)
+               (match (png/png-encode im256)
+                 ((res/Err _) (chk nil "thumb-256-enc" e4))
+                 ((res/Ok p256)
+                  (match (md/png-admit-budget p256 ml-def)
+                    ((res/Err _) (chk nil "thumb-256-pbud" e4))
+                    ((res/Ok pbud)
+                     (match (mres/resize-admit 256 256 128 128 4 (mres/ResizeArea) 1 nil fl-def
+                                               (mf/pipeline-default-limits) 1000000000)
+                       ((res/Err _) (chk nil "thumb-256-rbud" e4))
+                       ((res/Ok rbud)
+                        (let* ((b-png (md/pngbudget-working-bytes pbud))
+                               (b-rsz (mres/resizebudget-working-bytes rbud))
+                               (b-comb (fx+ (ind-cap-align 262144) (fx+ 1024 b-rsz)))
+                               (w-tot (fx+ (fx+ (md/pngbudget-work pbud) 16) (mres/resizebudget-work rbud)))
+                               (ml-ok (md/media-limits 67108864 fl-def (mf/pipeline-limits b-comb w-tot)))
+                               (ml-m1 (md/media-limits 67108864 fl-def (mf/pipeline-limits (fx- b-comb 1) w-tot))))
+                          (chk (and (fx> b-comb b-png)
+                                    (fx> b-comb b-rsz)
+                                    (res/ok-p (md/decode-image p256 ml-m1))
+                                    (err-eq? (md/thumbnail p256 128 128 ml-m1) "media: thumbnail working bytes exceed limit")
+                                    (res/ok-p (md/thumbnail p256 128 128 ml-ok)))
+                               "h3-thumbnail-genuine-combined-memory" e4))))))))))))
+      e5))
+)

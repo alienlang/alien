@@ -1,0 +1,22 @@
+;;; tests/stdlib/media/vision_mods/fixtures_bytes.aln -- Vector serialization for portable SHA-256 digests.
+
+(module vision_mods.fixtures_bytes
+  (export push-u8v push-i32v push-f64v-q)
+
+  ;; Pushes all bytes of a u8-vec into an affine !strbuf for SHA-256 hashing.
+  (def push-u8v ((sb !strbuf) (v u8-vec) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) sb (push-u8v (strbuf-push-byte! sb (u8-vec-ref v i)) v (fx+ i 1) n)))
+
+  ;; Pushes all lanes of an i32-vec (little-endian) into an affine !strbuf.
+  (def push-i32v ((sb !strbuf) (v i32-vec) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) sb (push-i32v (strbuf-push-u32! sb (fxand (i32-vec-ref v i) 4294967295)) v (fx+ i 1) n)))
+
+  ;; Pushes rounded fixed-point f64 values (to 1e-6) into !strbuf for portable cross-arch SHA-256 parity.
+  (def push-f64v-q ((sb !strbuf) (v f64-vec) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let* ((x (f64-vec-ref v i))
+             (q (f64->int (if (f64< x 0.0) (f64- (f64* x 1000000.0) 0.5) (f64+ (f64* x 1000000.0) 0.5)))))
+        (push-f64v-q (strbuf-push-u32! sb (fxand q 4294967295)) v (fx+ i 1) n))))
+
+)

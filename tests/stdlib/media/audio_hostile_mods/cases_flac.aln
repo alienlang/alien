@@ -1,0 +1,105 @@
+;;; tests/stdlib/media/audio_hostile_mods/cases_flac.aln -- FLAC stream, frame, metadata and resource-limit fixtures.
+
+(module audio_hostile_mods.cases_flac
+  (import flac_meta :as fm)
+  (import media_stdlib_helpers :only (bits bytes-of fill-bytes le32))
+  (import audio_hostile_mods.fixtures :only (set-byte hdr frame stream mono-frame mono-stream fixed0 raw-vals
+            bomb-frames-8ch bomb-frames))
+  (export flac-cases)
+
+  ;; Crafted FLAC cases.
+  (def (flac-cases a) ((make-case (fn (str bool str) a))) -> (list a)
+    (let* ((const16 (mono-frame 0 (list (cons 0 8) (cons 100 16))))
+           (good (mono-stream 4096 (list const16)))
+           (bad-md5 (cat "fLaC" (fm/streaminfo-block (fm/make-streaminfo 16 4096 0 0 44100 1 16 4096 (fill-bytes 16 7)) t) const16)))
+      (list
+        (make-case "huge-total" nil (mono-stream 68719476735 (list const16)))
+        (make-case "truncated-8ch-65535-open-frame" nil
+          (cat "fLaC" (fm/streaminfo-block (fm/make-streaminfo 65535 65535 0 0 44100 8 16 0 (fill-bytes 16 0)) t)
+               (hdr nil 7 0 7 4 0 (bytes-of (list 255 254))) (bytes-of (list 0 0))))
+        (make-case "frame-bs-65536" nil (stream 16 65535 44100 1 16 0 (list (frame (hdr nil 7 9 0 4 0 (bytes-of (list 255 255))) (bits (list (cons 0 8) (cons 1 16)))))))
+        (make-case "bs-over-streaminfo-max" nil (stream 16 1024 44100 1 16 4096 (list const16)))
+        (make-case "lpc-order-32-bs-16" nil (stream 16 16 44100 1 16 16 (list (frame (hdr nil 7 9 0 4 0 (bytes-of (list 0 15))) (bits (list (cons 126 8)))))))
+        (make-case "partition-order-15" nil (mono-stream 4096 (list (mono-frame 0 (fixed0 0 15 (list (cons 0 4)))))))
+        (make-case "partition-below-order" nil (mono-stream 4096 (list (mono-frame 0 (list (cons 24 8) (cons 1 16) (cons 2 16) (cons 3 16) (cons 4 16) (cons 0 2) (cons 12 4))))))
+        (make-case "escape-width-0" t (mono-stream 4096 (list (mono-frame 0 (fixed0 0 0 (list (cons 15 4) (cons 0 5)))))))
+        (make-case "escape-width-31" t (mono-stream 4096 (list (mono-frame 0 (fixed0 0 0 (append (list (cons 15 4) (cons 31 5)) (raw-vals 4096 1 31)))))))
+        (make-case "rice2-escape-31" t (mono-stream 4096 (list (mono-frame 0 (fixed0 1 0 (append (list (cons 31 5) (cons 31 5)) (raw-vals 4096 -3 31)))))))
+        (make-case "rice-unary-past-32-bits" nil (mono-stream 4096 (list (frame (hdr nil 12 9 0 4 0 "") (cat (bits (fixed0 0 0 (list (cons 14 4)))) (fill-bytes 40000 0))))))
+        (make-case "wasted-over-bps" nil (mono-stream 4096 (list (mono-frame 0 (list (cons 1 8) (cons 0 20) (cons 1 1) (cons 0 8))))))
+        (make-case "wasted-eq-bps" nil (mono-stream 4096 (list (mono-frame 0 (list (cons 1 8) (cons 0 15) (cons 1 1))))))
+        (make-case "bad-crc8" nil (set-byte good 47 (fxxor (byte good 47) 1)))
+        (make-case "bad-crc16" nil (set-byte good (fx- (len good) 1) (fxxor (byte good (fx- (len good) 1)) 1)))
+        (make-case "bad-md5" nil bad-md5)
+        (make-case "reserved-subframe-type" nil (mono-stream 4096 (list (mono-frame 0 (list (cons 4 8) (cons 0 16))))))
+        (make-case "reserved-channel-assignment" nil (stream 16 4096 44100 2 16 4096 (list (frame (hdr nil 12 9 11 4 0 "") (bits (list (cons 0 8)))))))
+        (make-case "reserved-bit-depth-code" nil (stream 16 4096 44100 1 16 4096 (list (frame (hdr nil 12 9 0 3 0 "") (bits (list (cons 0 8) (cons 0 16)))))))
+        (make-case "reserved-residual-method" nil (mono-stream 4096 (list (mono-frame 0 (fixed0 2 0 (list (cons 0 4)))))))
+        (make-case "negative-lpc-shift" nil (mono-stream 4096 (list (mono-frame 0 (list (cons 64 8) (cons 0 16) (cons 11 4) (cons 31 5) (cons 1 12))))))
+        (make-case "forbidden-lpc-precision" nil (mono-stream 4096 (list (mono-frame 0 (list (cons 64 8) (cons 0 16) (cons 15 4) (cons 0 5))))))
+        (make-case "garbage-before-crc" nil (mono-stream 4096 (list (frame (hdr nil 12 9 0 4 0 "") (cat (bits (list (cons 0 8) (cons 100 16))) "xyz")))))
+        (make-case "nonzero-padding" nil (mono-stream 4096 (list (mono-frame 0 (fixed0 0 0 (list (cons 15 4) (cons 0 5) (cons 1 1)))))))
+        (make-case "frame-number-gap" nil (mono-stream 8192 (list const16 (mono-frame 2 (list (cons 0 8) (cons 1 16))))))
+        (make-case "strategy-change" nil (mono-stream 8192 (list const16 (frame (hdr t 12 9 0 4 32 "") (bits (list (cons 0 8) (cons 1 16)))))))
+        (make-case "valid-two-frames" t (mono-stream 8192 (list const16 (mono-frame 1 (list (cons 0 8) (cons 1 16))))))
+        (make-case "lpc-feedback-growth" nil (mono-stream 4096 (list (mono-frame 0 (list (cons 64 8) (cons 32767 16) (cons 14 4) (cons 0 5) (cons 16383 15) (cons 0 2) (cons 0 4) (cons 15 4) (cons 0 5))))))
+        (make-case "verbatim-33-bit-side" t (stream 16 16 44100 2 32 16 (list (frame (hdr nil 7 9 8 7 0 (bytes-of (list 0 15)))
+                                                                              (bits (append (append (list (cons 2 8)) (raw-vals 16 2147483647 32))
+                                                                                            (append (list (cons 2 8)) (raw-vals 16 4294967295 33))))))))
+        (make-case "side-decorrelates-past-32-bits" nil (stream 16 16 44100 2 32 16 (list (frame (hdr nil 7 9 8 7 0 (bytes-of (list 0 15)))
+                                                                                                 (bits (append (append (list (cons 2 8)) (raw-vals 16 -2147483648 32))
+                                                                                                               (append (list (cons 2 8)) (raw-vals 16 4294967295 33))))))))
+        (make-case "fixed-restores-past-16-bits" nil (mono-stream 16 (list (frame (hdr nil 6 9 0 4 0 (bytes-of (list 15)))
+                                                                                 (bits (append (list (cons 18 8) (cons 32767 16) (cons 0 2) (cons 0 4) (cons 15 4) (cons 2 5) (cons 1 2))
+                                                                                               (raw-vals 14 0 2)))))))
+        (make-case "wasted31-shift-wrap-32bit" nil
+                   (stream 16 16 44100 1 32 16
+                           (list (frame (hdr nil 6 9 0 7 0 (bytes-of (list 15)))
+                                        (bits (append (list (cons 17 8) (cons 0 30) (cons 1 1) (cons 1 2) (cons 0 4) (cons 30 5)
+                                                            (cons 1 2) (cons 1073741823 30))
+                                                      (raw-vals 15 1073741824 31)))))))
+        (make-case "wasted30-shift-wrap-32bit" nil
+                   (stream 16 16 44100 1 32 16
+                           (list (frame (hdr nil 6 9 0 7 0 (bytes-of (list 15)))
+                                        (bits (append (list (cons 17 8) (cons 0 29) (cons 1 1) (cons 1 2) (cons 0 4) (cons 30 5)
+                                                            (cons 1 4) (cons 1073741823 30))
+                                                      (raw-vals 15 1073741824 31)))))))
+        (make-case "wasted30-side-shift-wrap-30bit" nil
+                   (stream 16 16 44100 2 30 16
+                           (list (frame (hdr nil 6 9 8 0 0 (bytes-of (list 15)))
+                                        (bits (append (list (cons 0 8) (cons 0 30) (cons 17 8) (cons 0 29) (cons 1 1)
+                                                            (cons 1 2) (cons 0 4) (cons 30 5) (cons 1 4) (cons 1073741823 30))
+                                                      (raw-vals 15 1073741824 31)))))))
+        (make-case "rice2-forbidden-int32-min" nil
+                   (stream 16 16 44100 1 32 16
+                           (list (frame (hdr nil 6 9 0 7 0 (bytes-of (list 15)))
+                                        (bits (append (list (cons 18 8) (cons 0 32) (cons 1 2) (cons 0 4) (cons 30 5)
+                                                            (cons 1 4) (cons 1073741823 30))
+                                                      (raw-vals 14 1073741824 31)))))))
+        (make-case "rice2-max-pos-int32-ok" t
+                   (stream 16 16 44100 1 32 16
+                           (list (frame (hdr nil 6 9 0 7 0 (bytes-of (list 15)))
+                                        (bits (append (list (cons 18 8) (cons 0 32) (cons 1 2) (cons 0 4) (cons 30 5)
+                                                            (cons 1 4) (cons 1073741822 30))
+                                                      (raw-vals 14 1073741824 31)))))))
+        (make-case "metadata-block-past-end" nil (cat "fLaC" (fm/streaminfo-block (fm/make-streaminfo 16 4096 0 0 44100 1 16 0 "") nil) (bytes-of (list 129 255 255 255)) "abc"))
+        (make-case "metadata-type-127" nil (cat "fLaC" (fm/streaminfo-block (fm/make-streaminfo 16 4096 0 0 44100 1 16 0 "") nil) (fm/meta-block 127 t "")))
+        (make-case "vorbis-count-huge" nil (cat "fLaC" (fm/streaminfo-block (fm/make-streaminfo 16 4096 0 0 44100 1 16 0 "") nil) (fm/meta-block 4 t (cat (le32 0) (le32 4294967295)))))
+        (make-case "picture-length-huge" nil (cat "fLaC" (fm/streaminfo-block (fm/make-streaminfo 16 4096 0 0 44100 1 16 0 "") nil) (fm/meta-block 6 t (cat (fill-bytes 4 0) (bytes-of (list 255 255 255 255))))))
+        (make-case "seektable-17-bytes" nil (cat "fLaC" (fm/streaminfo-block (fm/make-streaminfo 16 4096 0 0 44100 1 16 0 "") nil) (fm/meta-block 3 t (fill-bytes 17 0))))
+        (make-case "streaminfo-not-first" nil (cat "fLaC" (fm/padding-block 4 nil) (fm/streaminfo-block (fm/make-streaminfo 16 4096 0 0 44100 1 16 0 "") t)))
+        (make-case "streaminfo-block-sizes" nil (cat "fLaC" (fm/streaminfo-block (fm/make-streaminfo 8 4 0 0 44100 1 16 0 "") t)))
+        (make-case "constant-bomb-262M-samples" nil
+                   (stream 16 65535 44100 2 16 0 (bomb-frames 0 2000 (bits (list (cons 0 8) (cons 0 16) (cons 0 8) (cons 0 16))) nil)))
+        (make-case "escape0-bomb-262M-samples" nil
+                   (stream 16 65535 44100 2 16 0 (bomb-frames 0 2000 (bits (append (fixed0 0 0 (list (cons 15 4) (cons 0 5)))
+                                                                                    (fixed0 0 0 (list (cons 15 4) (cons 0 5)))))
+                                                              nil)))
+        (make-case "tiny-8ch-268m-prealloc-bomb" nil
+                   (stream 16 65535 48000 8 16 0 (bomb-frames-8ch 0 64 (bytes-of (list 255 255)) nil)))
+        (make-case "padded-8ch-268m-prealloc-bomb" nil
+                   (stream 16 65535 48000 8 16 0 (bomb-frames-8ch 0 64 (fill-bytes 24 255) nil)))
+        (make-case "empty-input" nil "")
+        (make-case "magic-only" nil "fLaC"))))
+
+)
