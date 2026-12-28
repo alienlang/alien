@@ -1,0 +1,26 @@
+;;; tests/stdlib/media/dsp/fixtures_signals.aln -- Seeded noise and harmonic tones for the dsp suite.
+
+(module dsp.fixtures_signals
+  (export noise tone)
+  (import ml.math_pure :as mp)
+  (import num.dsp_core :as dc)
+  (import media_stdlib_helpers :only (gen-loop))
+
+  ;; n deterministic noise samples from seed.
+  (def noise ((n i64) (seed i64)) -> f64-vec
+    (gen-loop (f64-vec-make n 0.0) 0 n seed))
+
+  ;; Sum of harmonics 1..nh with amplitudes 1/h at f Hz (phase offset h radians).
+  (def- tone-at ((i i64) (f f64) (sr f64) (h i64) (nh i64) (acc f64)) -> f64
+    (if (fx> h nh)
+      acc
+      (tone-at i f sr (fx+ h 1) nh
+               (f64+ acc (f64* (f64/ 1.0 (f64 h)) (mp/sin (f64+ (f64/ (f64* (f64* (dc/dsp-two-pi) (f64* (f64 h) f)) (f64 i)) sr) (f64 h))))))))
+
+  ;; Fills dst with a harmonic tone.
+  (def- tone-loop ((dst !f64-vec) (i i64) (n i64) (f f64) (sr f64) (nh i64)) -> !f64-vec
+    (if (fx>= i n) dst (tone-loop (f64-vec-set dst i (tone-at i f sr 1 nh 0.0)) (fx+ i 1) n f sr nh)))
+
+  ;; n samples of a harmonic tone.
+  (def tone ((n i64) (f f64) (sr f64) (nh i64)) -> f64-vec
+    (tone-loop (f64-vec-make n 0.0) 0 n f sr nh)))

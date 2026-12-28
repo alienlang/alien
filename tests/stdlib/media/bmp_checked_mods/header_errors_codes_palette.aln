@@ -1,0 +1,25 @@
+;;; tests/stdlib/media/bmp_checked_mods/header_errors_codes_palette.aln -- BMP palette size and pixel offset errors -6.
+
+(module bmp_checked_mods.header_errors_codes_palette
+  (export test-palette-errors)
+  (import bmp_checked_mods.fixtures :only (set-u32le make-win-bmp val-def))
+
+  ;; Rejects oversized palettes and pixel offsets outside the file with -6.
+  (def test-palette-errors () -> bool
+    (let* (;; -6: clr_used > max_pal, clr_used > 256, bfOffBits < min_off, bfOffBits > bfSize
+           (clr-over-1 (make-win-bmp 40 2 2 1 1 0 8 3 66 74))
+           (clr-over-4 (make-win-bmp 40 2 2 1 4 0 8 17 122 130))
+           (clr-over-8 (make-win-bmp 40 2 2 1 8 0 8 257 1082 1090))
+           (clr-over-24 (make-win-bmp 40 2 2 1 24 0 16 257 1082 1098))
+           (off-short-idx (make-win-bmp 40 2 2 1 8 0 8 0 100 108))
+           (off-short-bf (set-u32le (set-u32le (set-u32le (make-win-bmp 40 2 2 1 32 3 16 0 65 81) 54 16711680) 58 65280) 62 255))
+           (off-over-sz (make-win-bmp 40 2 2 1 24 0 0 0 71 70)))
+      (and
+        ;; -6 palette / clr_used / bfOffBits
+        (fx= (val-def clr-over-1 0) -6)
+        (fx= (val-def clr-over-4 0) -6)
+        (fx= (val-def clr-over-8 0) -6)
+        (fx= (val-def clr-over-24 0) -6)
+        (fx= (val-def off-short-idx 0) -6)
+        (fx= (val-def off-short-bf 0) -6)
+        (fx= (val-def off-over-sz 0) -6)))))

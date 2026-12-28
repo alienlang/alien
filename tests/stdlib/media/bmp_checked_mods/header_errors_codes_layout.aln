@@ -1,0 +1,59 @@
+;;; tests/stdlib/media/bmp_checked_mods/header_errors_codes_layout.aln -- BMP argument, file header, DIB header and dimension errors -1 to -4.
+
+(module bmp_checked_mods.header_errors_codes_layout
+  (export test-layout-errors)
+  (import bmp_checked :as bmp)
+  (import bmp_checked_mods.fixtures :only (copy-bytes set-u16le set-u32le make-win-bmp make-os2-bmp check-short-meta-range val-def))
+
+  ;; Rejects bad arguments, truncated or inconsistent headers and out-of-range dimensions with -1 to -4.
+  (def test-layout-errors () -> bool
+    (let* ((ok (make-win-bmp 40 2 2 1 24 0 16 0 54 70))
+           ;; -2: bad magic, truncated file header, bfSize < 26, bfSize > avail
+           (bad-sig0 (u8-vec-set (copy-bytes (u8-vec-make 70 0) 0 ok 0 70) 0 65))
+           (bad-sig1 (u8-vec-set (copy-bytes (u8-vec-make 70 0) 0 ok 0 70) 1 78))
+           (small-bfsz (set-u32le (copy-bytes (u8-vec-make 70 0) 0 ok 0 70) 2 25))
+           (over-bfsz (set-u32le (copy-bytes (u8-vec-make 70 0) 0 ok 0 70) 2 71))
+           ;; -3: reserved non-zero under FLAG-STRICT-RESERVED, bad biSize, truncated DIB
+           (res1-nz (set-u16le (copy-bytes (u8-vec-make 70 0) 0 ok 0 70) 6 1))
+           (res2-nz (set-u16le (copy-bytes (u8-vec-make 70 0) 0 ok 0 70) 8 9))
+           (bad-bisz (set-u32le (copy-bytes (u8-vec-make 70 0) 0 ok 0 70) 14 44))
+           (trunc-dib (set-u32le (set-u32le (copy-bytes (u8-vec-make 70 0) 0 ok 0 70) 2 50) 14 40))
+           ;; -4: zero/neg width, zero height, INT_MIN (-2147483648 = 0x80000000 = 2147483648) height CVE, OS/2 zero dim
+           (zero-w (make-win-bmp 40 0 2 1 24 0 0 0 54 70))
+           (neg-w (make-win-bmp 40 4294967295 2 1 24 0 0 0 54 70))
+           (zero-h (make-win-bmp 40 2 0 1 24 0 0 0 54 70))
+           (intmin-h (make-win-bmp 40 2 2147483648 1 24 0 0 0 54 70))
+           (os2-zw (make-os2-bmp 0 2 1 24 26 42))
+           (os2-zh (make-os2-bmp 2 0 1 24 26 42)))
+      (and
+        ;; -1 bad args/bounds/flags/caps/meta
+        (fx= (bmp/bmp-validate ok -1 70 0 16 256 1024) -1)
+        (fx= (bmp/bmp-validate ok 10 5 0 16 256 1024) -1)
+        (fx= (bmp/bmp-validate ok 0 71 0 16 256 1024) -1)
+        (fx= (val-def ok -1) -1) (fx= (val-def ok 4) -1)
+        (fx= (bmp/bmp-validate ok 0 70 0 -1 256 1024) -1)
+        (fx= (bmp/bmp-validate ok 0 70 0 16 -1 1024) -1)
+        (fx= (bmp/bmp-validate ok 0 70 0 16 256 -1) -1)
+        (check-short-meta-range ok 0)
+        ;; -2 bad magic / truncated header / bfSize out of range
+        (fx= (val-def (u8-vec-make 0 0) 0) -2)
+        (fx= (val-def (u8-vec-make 13 66) 0) -2)
+        (fx= (val-def bad-sig0 0) -2)
+        (fx= (val-def bad-sig1 0) -2)
+        (fx= (val-def small-bfsz 0) -2)
+        (fx= (val-def over-bfsz 0) -2)
+        ;; -3 reserved / unsupported biSize / truncated DIB
+        (fx= (val-def res1-nz 0) 70)
+        (fx= (val-def res1-nz 2) -3)
+        (fx= (val-def res2-nz 2) -3)
+        (fx= (val-def bad-bisz 0) -3)
+        (fx= (val-def trunc-dib 0) -3)
+        ;; -4 dims & INT_MIN CVE guard + max-dim cap
+        (fx= (val-def zero-w 0) -4)
+        (fx= (val-def neg-w 0) -4)
+        (fx= (val-def zero-h 0) -4)
+        (fx= (val-def intmin-h 0) -4)
+        (fx= (val-def os2-zw 0) -4)
+        (fx= (val-def os2-zh 0) -4)
+        (fx= (bmp/bmp-validate ok 0 70 0 1 256 1024) -4)
+        (fx= (bmp/bmp-validate ok 0 70 0 2 256 1024) 70)))))

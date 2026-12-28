@@ -1,0 +1,24 @@
+;;; tests/stdlib/media/vision_regress/gaussian_harris_mods/harris_tiling_images.aln -- Column crops and corner-dense bands for the tiled Harris checks.
+
+(module vision_regress.gaussian_harris_mods.harris_tiling_images
+  (export crop-u8 fill-rich-band)
+  (import media_stdlib_helpers :only (lcg))
+
+  ;; Extracts column crop [x0, x0+cw) x [0, h) from row-major w x h grayscale buffer src.
+  (def crop-u8 ((src u8-vec) (w i64) (h i64) (x0 i64) (cw i64) (y i64) (x i64) (dst !u8-vec)) -> u8-vec
+    (cond
+      ((fx>= y h) dst)
+      ((fx>= x cw) (crop-u8 src w h x0 cw (fx+ y 1) 0 dst))
+      (t (crop-u8 src w h x0 cw y (fx+ x 1)
+           (u8-vec-set dst (fx+ (fx* y cw) x) (u8-vec-ref src (fx+ (fx* y w) (fx+ x0 x))))))))
+
+  ;; Fills vertical band [x0, x1) x [0, h) with dithered checkerboard + LCG noise producing dense Harris corners at sigma=11.
+  (def fill-rich-band ((d !u8-vec) (w i64) (h i64) (x0 i64) (x1 i64) (cell-shift i64) (hi i64) (y i64) (x i64) (st i64)) -> !u8-vec
+    (cond
+      ((fx>= y h) d)
+      ((fx>= x x1) (fill-rich-band d w h x0 x1 cell-shift hi (fx+ y 1) x0 st))
+      (t (let* ((s1 (lcg st))
+                (chk (fxand (fx+ (fxshr x cell-shift) (fxshr y cell-shift)) 1))
+                (noise (fxand (fxshr s1 16) 63))
+                (v (if (fx= chk 0) noise (fx- hi noise))))
+           (fill-rich-band (u8-vec-set d (fx+ (fx* y w) x) v) w h x0 x1 cell-shift hi y (fx+ x 1) s1))))))

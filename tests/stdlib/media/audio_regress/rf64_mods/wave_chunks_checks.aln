@@ -1,0 +1,17 @@
+;;; tests/stdlib/media/audio_regress/rf64_mods/wave_chunks_checks.aln -- Runs the RF64 topics over shared zero and JUNK floods, in the original order.
+
+(module audio_regress.rf64_mods.wave_chunks_checks
+  (export check-rf64-and-varbs)
+  (import audio_regress.fixtures :only (fails))
+  (import audio_regress.rf64_mods.wave_chunks_builders :only (rep-str))
+  (import audio_regress.rf64_mods.wave_chunks_fourcc :only (fourcc-cases))
+  (import audio_regress.rf64_mods.wave_chunks_silence :only (silence-cases))
+  (import audio_regress.rf64_mods.wave_chunks_limits :only (limit-cases))
+
+  ;; Regression: RF64 piped silence stop, all 4CC byte bounds, fmt/ds64/size guards, and printable-then-silence stop.
+  (def check-rf64-and-varbs () -> str
+    (let* ((zero-flood (rep-str (bytes-from-tvec (u8-vec-make 8 0) 0 8) 17000))
+           (junk-flood (rep-str (cat "JUNK" (bytes-u32 0)) 17000)))
+      (fails
+        (append (fourcc-cases zero-flood junk-flood)
+                (append (silence-cases zero-flood) (limit-cases zero-flood junk-flood)))))))
