@@ -51,10 +51,10 @@
   (extern-c c-free "free" ((p c-ptr)) -> void)
   (extern-c c-memcpy "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
   (extern-c c-memset "memset" ((dst c-ptr) (v i32) (n u64)) -> c-ptr)
-  (extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
-  (extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
-  (extern-c c-madvise "madvise" ((addr c-ptr) (n u64) (advice i32)) -> i32)
-  (extern-c c-access "access" ((path c-ptr) (mode i32)) -> i32)
+  (extern-c c-iface-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+  (extern-c c-iface-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+  (extern-c c-iface-madvise "madvise" ((addr c-ptr) (n u64) (advice i32)) -> i32)
+  (extern-c c-iface-faccessat "faccessat" ((dirfd i32) (path c-ptr) (mode i32) (flags i32)) -> i32)
   (extern-c c-sched-yield "sched_yield" () -> i32)
   (extern-c c-mutex-lock "pthread_mutex_lock" ((m c-ptr)) -> i32)
   (extern-c c-mutex-unlock "pthread_mutex_unlock" ((m c-ptr)) -> i32)
@@ -298,11 +298,11 @@
   ;; Blocking is safe: ACR green actors cannot create a session (no FFI handles there), and no other thread is
   ;; preempted by Alien while it holds the mutex.
 
-  ;; Wait briefly for the thread that mapped the registry to tag it. access() reads the tag as a path, so memory of
+  ;; Wait briefly for the thread that mapped the registry to tag it. faccessat() reads the tag as a path, so memory of
   ;; someone else that cannot be read is an error and not a crash.
   (def- registry-wait ((tries i64)) -> i64 !ffi
     (cond
-      ((and (fx= (c-access (fx+ (REG) 64) 0) 0) (= (ffi-atomic-load-acq-i64 (REG) 64) (REG-TAG))) (REG))
+      ((and (fx= (c-iface-faccessat -100 (fx+ (REG) 64) 0 0) 0) (= (ffi-atomic-load-acq-i64 (REG) 64) (REG-TAG))) (REG))
       ((fx= tries 0) 0)
       (t (c-sched-yield) (registry-wait (fx- tries 1)))))
 
@@ -312,14 +312,14 @@
   ;; mapping. It stays for the life of the process: +64 tag, +72 first record, and the lock half at REG-LOCK. Without
   ;; MADV_WIPEONFORK (18, Linux 4.14) for that half it is never tagged, so nothing is kept.
   (def- registry! () -> i64 !ffi
-    (let ((p (c-mmap (REG) 131072 3 1048610 -1 0)))
+    (let ((p (c-iface-mmap (REG) 131072 3 1048610 -1 0)))
       (cond
         ((= p (REG))
-         (if (fx= (c-madvise (REG-LOCK) 65536 18) 0)
+         (if (fx= (c-iface-madvise (REG-LOCK) 65536 18) 0)
            (progn (ffi-atomic-store-rel-i64! (REG) 64 (REG-TAG)) (REG))
            0))
         ;; A kernel older than 4.17 takes the address as a hint and maps another page.
-        (t (if (= p 18446744073709551615) 0 (c-munmap p 131072))
+        (t (if (= p 18446744073709551615) 0 (c-iface-munmap p 131072))
            (registry-wait 100)))))
 
   ;; Whether one of the first n entries holds address p.
