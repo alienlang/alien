@@ -4,7 +4,7 @@
   (import sh :as sh)
   (import str :as s)
   (export mk-assigns mk-flags prod-flags base-flags host-os-arch host-alien-target host-link-libs
-          host-isa-feat host-isa host-dotprod host-i8mm native-tiers opt-list find-lld find-wasm-clang
+          host-isa-feat host-isa host-dotprod host-i8mm native-tiers opt-list find-clang find-lld find-wasm-clang
           find-wasm-ld wasm-ld-has-flag-p wasm-ld-no-stack-first-flags find-llvm-bin)
 
   ;; The ml_mobile assignments of the Makefile as (condition name value): condition is the HOST_ARCH an
@@ -121,6 +121,11 @@
   ;; A one-element list of a present path, else nil.
   (def opt-list ((p (? str))) -> (list str)
     (if (null p) nil (list p)))
+
+  ;; The clang that builds host code: $MLM_CLANG, else a system one, else the first on PATH.
+  (def find-clang () -> (? str) (!fs-ro !exec)
+    (let ((env (sh/getenv "MLM_CLANG")))
+      (if (and (stringp env) (sh/exec-p env)) env (sh/which "clang"))))
 
   ;; LLD selects its driver by argv[0]. Recover a canonicalized symlink only for the same trusted executable.
   (def- linker ((key str) (name str)) -> (? str) (!fs-ro !exec)

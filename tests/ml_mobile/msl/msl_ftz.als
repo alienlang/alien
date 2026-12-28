@@ -113,6 +113,14 @@
         ((= op 7) (f32-eq x y))
         (t (f32-ne x y))))))
 
+;; The three operations that the lowered shader calls on binary32 values. The policy is the lane record.
+(def msl_transport ((policy (ptr u64)) (x f32)) -> f32
+  (return (bits->f32 (call-leaf msl_ftz_transport (ptr-load-u64 policy 1) (f32->bits x)))))
+(def msl_binary ((policy (ptr u64 mut)) (x f32) (y f32) (op i64)) -> f32
+  (return (bits->f32 (call-leaf msl_ftz_binop (ptr-load-u64 policy 1) (f32->bits x) (f32->bits y) op policy))))
+(def msl_compare ((policy (ptr u64 mut)) (x f32) (y f32) (op i64)) -> i64
+  (return (call-leaf msl_ftz_compare (ptr-load-u64 policy 1) (f32->bits x) (f32->bits y) op policy)))
+
 ;; Apply transport at each typed accumulator or matrix-element copy.
 (def- copied ((cfg i64) (x f32)) -> f32
   (return (bits->f32 (call-leaf msl_ftz_transport cfg (f32->bits x)))))

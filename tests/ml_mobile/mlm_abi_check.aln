@@ -18,17 +18,34 @@
       (if (or (null cc) (s/contains (at (sh/exec-cmd (list cc "--version") "") 1) "clang")) nil cc)))
 
   ;; Every compiler run. Each C target compiles all rows with ampk.h first, then the status rows with ampk_numerics.h
-  ;; first. The Metal bridges are C++, so both C++ compilers state the host rows too.
-  (def- jobs ((dir str) (jni bool)) -> (list Job) (!io !fs !fs-ro !exec)
-    (let ((cl (sh/sys-which "clang")) (gc (real-gnu "gcc")) (wcl (tc/find-wasm-clang dir))
+  ;; first. Apps include the headers from C++ too, so with cxx both C++ compilers state the host rows.
+  (def- jobs ((dir str) (jni bool) (cxx bool)) -> (list Job) (!io !fs !fs-ro !exec)
+    (let ((cl (tc/find-clang)) (gc (real-gnu "gcc")) (wcl (tc/find-wasm-clang dir))
           (c (lambda ((name str) (cc (? str)) (target str) (order str) (j bool)) -> Job
                (make-job name cc (ap/make-probe target "c" order j)))))
-      (list (c "clang" cl "host" "ampk.h" jni) (c "clang" cl "host" "ampk_numerics.h" nil)
-            (c "gcc" gc "host" "ampk.h" jni) (c "gcc" gc "host" "ampk_numerics.h" nil)
-            (c "clang" cl "a64" "ampk.h" nil) (c "clang" cl "a64" "ampk_numerics.h" nil)
-            (c "clang" wcl "wasm32" "ampk.h" nil) (c "clang" wcl "wasm32" "ampk_numerics.h" nil)
-            (make-job "clang++" (sh/which "clang++") (ap/make-probe "host" "c++" "ampk.h" nil))
-            (make-job "g++" (real-gnu "g++") (ap/make-probe "host" "c++" "ampk.h" nil)))))
+      (append
+        (list (c "clang" cl "host" "ampk.h" jni) (c "clang" cl "host" "ampk_numerics.h" nil)
+              (c "gcc" gc "host" "ampk.h" jni) (c "gcc" gc "host" "ampk_numerics.h" nil)
+              (c "clang" cl "a64" "ampk.h" nil) (c "clang" cl "a64" "ampk_numerics.h" nil)
+              (c "clang" wcl "wasm32" "ampk.h" nil) (c "clang" wcl "wasm32" "ampk_numerics.h" nil))
+        (if cxx
+          (list (make-job "clang++" (sh/which "clang++") (ap/make-probe "host" "c++" "ampk.h" nil))
+                (make-job "g++" (real-gnu "g++") (ap/make-probe "host" "c++" "ampk.h" nil)))
+          nil))))
+
+  ;; The runs that every harness suite makes first. The harnesses are C and Alien, so these need no C++ compiler.
+  (def- harness-jobs ((dir str) (jni-dir str)) -> (list Job) (!io !fs !fs-ro !exec)
+    (jobs dir (not (equal jni-dir "")) nil))
+
+  ;; How many runs use a C++ compiler.
+  (def- count-cxx ((js (list Job))) -> i64
+    (if (null js) 0 (fx+ (if (equal (ap/probe-lang (job-probe (car js))) "c++") 1 0) (count-cxx (cdr js)))))
+
+  ;; A broken or missing C++ compiler may fail the abi suite but no harness suite.
+  (def- check-harness-jobs ((dir str) (jni-dir str)) -> i64 (!io !fs !fs-ro !exec)
+    (if (and (fx= (count-cxx (harness-jobs dir jni-dir)) 0) (fx= (count-cxx (jobs dir t t)) 2))
+      (progn (print "[PASS] abi pins: only this suite needs a C++ compiler") 0)
+      (progn (print-err "[FAIL] abi pins: a harness suite needs a C++ compiler, or this suite skips one") 1)))
 
   ;; Compiler flags that select a probe's target and language; jni-dir holds jni.h.
   (def- probe-flags ((p ap/Probe) (jni-dir str)) -> (list str) (!io !fs-ro !exec)
@@ -260,9 +277,9 @@
 
   ;; Check every row with every compiler, reporting each run; returns failures and skip marks.
   (def check-all ((dir str) (jni-dir str)) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((host (check-run-leaves dir (or (sh/sys-which "clang") (sh/which "clang")) "x86-64-none" "host"))
+    (let* ((host (check-run-leaves dir (tc/find-clang) "x86-64-none" "host"))
            (wasm (check-run-leaves dir (tc/find-wasm-clang dir) "wasm32-none" "wasm32")))
-      (check-jobs (jobs dir t) dir jni-dir t (fx+ host wasm))))
+      (check-jobs (jobs dir t t) dir jni-dir t (fx+ (check-harness-jobs dir jni-dir) (fx+ host wasm)))))
 
   ;; Whether every row matches under each compiler present. Silent unless a row differs. jni-dir is "" for a script that
   ;; does not use the JNI rows.
@@ -270,6 +287,6 @@
     (let ((d (sh/mktemp-dir "mlm-abi")))
       (if (null d)
         (progn (print-err "[FAIL] abi pins: no temporary directory") nil)
-        (let ((r (check-jobs (jobs d (not (equal jni-dir ""))) d jni-dir nil 0)))
+        (let ((r (check-jobs (harness-jobs d jni-dir) d jni-dir nil 0)))
           (sh/rm-rf d)
           (fx= r 0))))))

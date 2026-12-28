@@ -9,7 +9,7 @@
   (import common.mlm_object_audit :as audit)
   (export inputs-from input-from skip-mark fails-of skips-of skip mk-assigns mk-flags prod-flags
           base-flags host-os-arch host-alien-target host-link-libs host-isa host-isa-feat host-dotprod
-          host-i8mm native-tiers opt-list find-lld find-wasm-clang find-wasm-ld wasm-ld-has-flag-p
+          host-i8mm native-tiers opt-list find-clang find-lld find-wasm-clang find-wasm-ld wasm-ld-has-flag-p
           wasm-ld-no-stack-first-flags wasm-compile-objs wasm-replay wasm-relaxed-p
           build-open-native-pair build-fs-core-pair fs-core-objs build-e10-leaves build-e10-leaves-pfx
           e10-prof-objs e10-shipping-objs e10-member-names fs-member-names fp-link-a64 fp-link-wasm archive-symbols-ok
@@ -79,6 +79,9 @@
 
   (def opt-list ((p (? str))) -> (list str)
     (tc/opt-list p))
+
+  (def find-clang () -> (? str) (!fs-ro !exec)
+    (tc/find-clang))
 
   (def find-lld () -> (? str) (!fs-ro !exec)
     (tc/find-lld))

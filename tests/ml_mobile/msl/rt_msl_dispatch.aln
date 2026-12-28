@@ -1,7 +1,7 @@
 ;;; Host launcher shared by the strict, software FTZ and hardware MXCSR drivers.
 
 (module rt_msl_dispatch
-  (export dispatch-op dispatch-probe divergences reset-divergences)
+  (export dispatch-op dispatch-probe divergences reset-divergences release-policy leaf-address)
   (import rt_msl_common :as mc)
 
   (extern-c group-size "emu_group_size" () -> i64)
@@ -11,7 +11,12 @@
   (extern-c group-release "emu_group_release" ((group c-ptr) (launch i64)) -> i64)
   (extern-c group-destroy "emu_group_destroy" ((group c-ptr)) -> i64)
   (extern-c policy-address "emu_software_policy" () -> c-ptr)
-  (extern-c lane-entry "emu_lane_entry" () -> c-ptr)
+  (extern-c policy-free "emu_policy_free" () -> i64)
+  (extern-c lane-size "emu_lane_size" () -> i64)
+  (extern-c lane-init "emu_lane_init" ((lane c-ptr) (group c-ptr) (id i64) (cfg i64)) -> c-ptr)
+  (extern-c lane-thread "emu_lane_thread" ((lane c-ptr)) -> c-ptr)
+  (extern-c open-image "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
+  (extern-c find-symbol "dlsym" ((image c-ptr) (name c-str)) -> c-ptr)
   (extern-c thread-create "pthread_create" ((thr c-ptr) (attr c-ptr) (start c-ptr) (arg c-ptr)) -> i32)
   (extern-c thread-join "pthread_join" ((thr u64) (ret c-ptr)) -> i32)
 
@@ -21,30 +26,34 @@
   ;; Reset the caller's count before a divergence canary.
   (def reset-divergences () -> i64 !ffi (ffi-write-u64 (policy-address) 16 0) 0)
 
-  ;; 32-byte native lane context followed by an eight-byte pthread handle.
+  ;; Free the policy record after a passing run and return rc. A failed run may leave workers behind.
+  (def release-policy ((rc i64)) -> i64 !ffi (if (fx= rc 0) (policy-free) nil) rc)
+
+  ;; Address of an exported leaf of this executable, for pthread_create. Flag 2 is RTLD_NOW.
+  (def leaf-address ((name str)) -> int !ffi
+    (let ((address (find-symbol (open-image 0 2) name)))
+      (if (= address 0) (error (cat "[FAIL] leaf not exported: " name)) address)))
+
+  ;; One native lane record. Its first word counts events.
   (def- lane-record ((lanes int) (lane i64)) -> int !ffi
-    (ffi-ptr-add lanes (fx* lane 40)))
+    (ffi-ptr-add lanes (fx* lane (lane-size))))
 
   ;; Workers wait at the launch gate until every lane has a pthread.
   (def- start-lanes ((group int) (lanes int) (entry int) (cfg i64) (lane i64) (width i64)) -> i64 !ffi
     (if (fx= lane width)
       lane
-      (let ((record (lane-record lanes lane)))
-        (ffi-write-ptr record 0 group)
-        (ffi-write-u64 record 8 lane)
-        (ffi-write-u64 record 16 0)
-        (ffi-write-u64 record 24 cfg)
-        (let ((rc (thread-create (ffi-ptr-add record 32) 0 entry record)))
-          (if (fx= rc 0) (start-lanes group lanes entry cfg (fx+ lane 1) width) lane)))))
+      (let* ((record (lane-record lanes lane))
+             (rc (thread-create (lane-init record group lane cfg) 0 entry record)))
+        (if (fx= rc 0) (start-lanes group lanes entry cfg (fx+ lane 1) width) lane))))
 
   ;; Read event counts only after each worker has relinquished its record.
   (def- join-lanes ((lanes int) (lane i64) (started i64) (events int)) -> int !ffi
     (if (fx= lane started)
       events
       (let* ((record (lane-record lanes lane))
-             (rc (thread-join (ffi-read-u64 record 32) 0)))
+             (rc (thread-join (ffi-read-u64 (lane-thread record) 0) 0)))
         (if (fx= rc 0)
-          (join-lanes lanes (fx+ lane 1) started (+ events (ffi-read-u64 record 16)))
+          (join-lanes lanes (fx+ lane 1) started (+ events (ffi-read-u64 record 0)))
           (error (cat "[FAIL] shader lane join failed: " (str rc)))))))
 
   ;; Cancel and drain a partial launch before freeing its group and reporting failure.
@@ -78,8 +87,8 @@
                   (gx i64) (gy i64) (width i64)) -> i64 !ffi
     (if (or (fx< width 1) (fx> width 256))
       (error (cat "[FAIL] invalid threadgroup width " (str width)))
-      (let ((lanes (mc/c-calloc (fx* width 40))))
-        (run-groups kind out in aux args gx gy width lanes (lane-entry) (policy-address) 0 0)
+      (let ((lanes (mc/c-calloc (fx* width (lane-size)))))
+        (run-groups kind out in aux args gx gy width lanes (leaf-address "emu_lane_main") (policy-address) 0 0)
         (mc/c-free lanes))))
 
   ;; Operation dispatchers use a one-dimensional grid except for the matmul kernels.

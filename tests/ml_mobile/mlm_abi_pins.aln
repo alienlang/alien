@@ -30,6 +30,11 @@
     (PointerBits (bits i64))
     (Capacity (bytes i64) (header i64) (tables (list (pair i64 str)))))
 
+  ;; POSIX storage that the lane leaves in msl/msl_lane.als reserve or pass as one word.
+  (def- posix-rows () -> (list Row)
+    (list (MaxSize "pthread_mutex_t" 64) (MaxAlign "pthread_mutex_t" 8) (MaxSize "pthread_cond_t" 64)
+          (MaxAlign "pthread_cond_t" 8) (Size "pthread_t" 8)))
+
   ;; Status codes, defined by both ampk.h and ampk_numerics.h.
   (def- status-consts () -> (list str)
     (list "AMPK_OK 0 AMPK_ERR_ARG 1 AMPK_ERR_FORMAT 2 AMPK_ERR_MEMORY 3 AMPK_ERR_UNSUPPORTED 4 AMPK_ERR_NONFINITE 5"
@@ -379,7 +384,7 @@
     (let ((wasm (equal (probe-target p) "wasm32")) (status (const-rows (s/split-ws (string-join (status-consts) " ")) nil)))
       (if (equal (probe-order p) "ampk_numerics.h") status
         (let* ((consts (const-rows (s/split-ws (string-join (append (format-consts) (append (metal-consts) (runtime-consts))) " "))
-                                   (append (wire-rows) (append (type-rows) (append (adapter-rows) (append (fn-rows (probe-lang p)) (append (bound-rows) status)))))))
+                                   (append (if (equal (probe-target p) "host") (posix-rows) nil) (append (wire-rows) (append (type-rows) (append (adapter-rows) (append (fn-rows (probe-lang p)) (append (bound-rows) status))))))))
                (common (struct-rows (append (if (equal (probe-lang p) "c") (attn-structs) nil) (fixed-structs))
                                     (tier-rows (s/split-ws (tier-slots)) 0 (if wasm 4 8)
                                                (cons (PointerBits (if wasm 32 64)) (cons (Size "uintptr_t" (if wasm 4 8)) consts)))))
@@ -449,5 +454,5 @@
   ;; The source text of a probe.
   (def probe-text ((p Probe) (negate bool)) -> str
     (bytes-concat
-      (append (includes (append (if (probe-jni p) (list "fenv.h" "jni.h") nil) (append (list "stddef.h" "stdint.h") (if (equal (probe-lang p) "c++") (list "type_traits") nil))))
+      (append (includes (append (if (probe-jni p) (list "fenv.h" "jni.h") nil) (if (equal (probe-target p) "host") (list "pthread.h") nil) (append (list "stddef.h" "stdint.h") (if (equal (probe-lang p) "c++") (list "type_traits") nil))))
               (append (headers p) (render (rows p) (probe-lang p) negate nil))))))

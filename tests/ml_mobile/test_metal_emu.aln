@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml_mobile/test_metal_emu.aln -- Wave 4 Track 4A MSL freshness, footprint/hash/fma audit,
-;;; and Pure-Alien + thin C++17 MSL CPU emulator conformance suite (docs/ALIEN-ML-MOBILE-DESIGN.md,
+;;; and Pure-Alien MSL CPU emulator conformance suite (docs/ALIEN-ML-MOBILE-DESIGN.md,
 ;;; Sections 6.3, 7.11, 8.4 and 10.2).
 ;;; Usage: test_metal_emu.aln [--fast|--full|--smoke] SCRATCH_DIR
 ;;;        test_metal_emu.aln --valgrind VG SCRATCH_DIR [--jobs N]
@@ -16,12 +16,12 @@
 (import result_io :as rio)
 (import ml_mobile.metal_msl_emit :as msl)
 (import mlm_abi_check :as abi)
+(import mlm_c_probes :as cp)
 (import mlm_test_common :as tc)
 
 ;; Suite inputs table audited by tools/scripts/check-test-hygiene.aln.
 (def- suite-inputs () -> (list (pair str (list str)))
-  (list (cons "emu" (list "tests/ml_mobile/msl_emu_bridge.cpp"))
-        (cons "metal-vectors" (list "tests/ml_mobile/msl/rt_msl_vectors.als"))
+  (list (cons "metal-vectors" (list "tests/ml_mobile/msl/rt_msl_vectors.als"))
         (cons "probe-inputs" (list "tests/ml_mobile/common/mlm_metal_probe_inputs.aln"))
         (cons "ftz-leaf" (list "tests/ml_mobile/msl/msl_ftz.als"))
         (cons "barrier-leaf" (list "tests/ml_mobile/msl/msl_barrier.als"))
@@ -328,10 +328,48 @@
                        "--caps" (if (equal src (input-of "mxcsr-aln")) "ffi,io,actors" "ffi,io")
                        "--target" tgt "--file" src "--out-obj" out) "")))
 
-;; Compile a native test leaf and emit the header included by the C++ instantiation.
+;; Compile a native test leaf and emit the header that declares it to the lowered shader.
 (def- compile-msl-leaf ((src str) (obj str) (hdr str) (flags (list str))) -> (vec any) (!io !exec)
   (sh/exec-cmd (append (list "build/alien" "--alien-s" "--allow-fp-simd" "-O2" "--verify-ir"
                      "--target" (tc/host-alien-target) "--file" src "--out-obj" obj "--emit-header" hdr) flags) ""))
+
+;; Host functions and lowered shader entries called by msl_lane.als. A symbol pinned to its call signature stands in for
+;; the one that an Alien-S object would emit, so changing a declaration in msl_lane.als fails the link.
+(def- host-imports () -> (list (pair str str))
+  (let ((two "718953e6255f8ae1") (one "4d2ec1294ab9e941") (kernel "2530f55bff990d00"))
+    (list (cons "pthread_mutex_init" two) (cons "pthread_mutex_destroy" one) (cons "pthread_mutex_lock" one)
+          (cons "pthread_mutex_unlock" one) (cons "pthread_cond_init" two) (cons "pthread_cond_destroy" one)
+          (cons "pthread_cond_wait" two) (cons "pthread_cond_broadcast" one) (cons "calloc" two) (cons "free" one)
+          (cons "abort" "a65ee89f5846f493") (cons "fmaf" "071a0462444bccc0")
+          (cons "ampk_math_e10_sqrt_f32" "9554a077d12e0b66") (cons "msl_ampk_f32_div" "6404233aa60ce180")
+          (cons "msl_ampk_f32_sqrt" "75c3992a64554578") (cons "msl_fmx" "6404233aa60ce180")
+          (cons "msl_ampk_k_embed" kernel) (cons "msl_ampk_k_quant_a8" kernel) (cons "msl_ampk_k_norm" kernel)
+          (cons "msl_ampk_k_head_rmsnorm" kernel) (cons "msl_ampk_k_elem" kernel) (cons "msl_ampk_k_rope" kernel)
+          (cons "msl_ampk_k_kv_write" kernel) (cons "msl_ampk_k_attn" kernel) (cons "msl_ampk_k_argmax" kernel)
+          (cons "msl_ampk_k_matmul_decode" kernel) (cons "msl_ampk_k_matmul_prefill" kernel)
+          (cons "msl_ampk_k_probe_math" kernel))))
+
+;; Linker definitions of those signature symbols. Mach-O needs an alias of a symbol in this image.
+(def- signature-flags ((darwin bool) (rows (list (pair str str)))) -> (list str)
+  (if (null rows) nil
+    (let ((sig (cat "xa_leafsig_" (car (car rows)) "_" (cdr (car rows)))))
+      (cons (if darwin (cat "-Wl,-alias,_emu_lane_main,_" sig) (cat "-Wl,--defsym=" sig "=" (car (car rows))))
+            (signature-flags darwin (cdr rows))))))
+
+;; Names of the host imports, in table order.
+(def- import-names ((rows (list (pair str str)))) -> (list str)
+  (if (null rows) nil (cons (car (car rows)) (import-names (cdr rows)))))
+
+;; Integer value of one layout macro in an emitted leaf header, or -1.
+(def- layout-value ((header str) (name str)) -> i64
+  (let ((parts (s/split-str header (cat "#define " name " "))))
+    (if (fx= (len parts) 2) (or (s/parse-int-strict (car (s/split-ws (cadr parts)))) -1) -1)))
+
+;; mlm_abi_pins.aln bounds the POSIX types by 64 bytes. Both slots of the group record must have that size.
+(def- posix-slots-p ((header str)) -> bool
+  (let ((mutex (layout-value header "group_OFF_mutex")) (cv (layout-value header "group_OFF_condvar")))
+    (and (fx>= mutex 0) (fx= (fxand mutex 7) 0) (fx= (fx- cv mutex) 64)
+         (fx= (fx- (layout-value header "group_OFF_barriers") cv) 64))))
 
 ;; Build each native leaf once for this suite invocation.
 (def- prepare-leaves ((dir str)) -> i64 (!io !fs-ro !exec)
@@ -343,89 +381,256 @@
                 barrier))
          (lane (if (fx= (at ftz 0) 0)
                  (compile-msl-leaf (input-of "lane-leaf") (cat dir "/msl_lane_native.o") (cat dir "/msl_lane_native.h")
-                   (list "--allow-extern-leaf"
-                     (cat "pthread_mutex_init,pthread_mutex_destroy,pthread_mutex_lock,pthread_mutex_unlock,"
-                          "pthread_cond_init,pthread_cond_destroy,pthread_cond_wait,pthread_cond_broadcast,"
-                          "msl_run_shader,abort,msl_barrier_arrive,msl_barrier_status,msl_barrier_exit,"
-                          "msl_ftz_transport,msl_tg_sum,msl_tg_copy,msl_ftz_fma_input,msl_ftz_fma_result,"
-                          "fmaf,emu_f32_sqrt,ampk_math_e10_sqrt_f32")))
+                   (list "--allow-static-mut" "--allow-extern-leaf"
+                     (cat "msl_barrier_arrive,msl_barrier_status,msl_barrier_exit,msl_ftz_transport,msl_tg_sum,"
+                          "msl_tg_copy,msl_tg_fill,msl_tg_mma,msl_ftz_fma_input,msl_ftz_fma_result,"
+                          (string-join (import-names (host-imports)) ","))))
                  ftz)))
-    (if (fx= (at lane 0) 0) 0
-      (progn (print-err (cat "[FAIL] MSL native leaves: " (at lane 2))) 1))))
+    (cond
+      ((not (fx= (at lane 0) 0)) (print-err (cat "[FAIL] MSL native leaves: " (at lane 2))) 1)
+      ((not (posix-slots-p (read-file (cat dir "/msl_lane_native.h"))))
+       (print-err "[FAIL] MSL native leaves: group record slots are not 64 bytes") 1)
+      (t 0))))
 
-;; The mutations must fail for their policy violation even with valid arithmetic elsewhere.
-(def- check-instrumenter ((canary str)) -> bool (!io !try)
-  (let* ((valid "float good(float x) { return x * x; }")
-         (cases (list (cons (cat valid " float bad(float x) { return x*0.5; }") "non-binary32 floating literal")
-                      (cons (cat valid " float bad(float x) { volatile float y = x; return y; }") "unsupported type or qualifier near volatile")
-                      (cons (cat valid " float bad(float x) { return sin(x); }") "call outside shader allowlist near sin")
-                      (cons (cat valid " float bad(float x) { return x / x; }") "unsupported floating operation")
-                      (cons (cat valid " float bad(float x) { return x * ; }") "unsupported expression")
-                      (cons "float identity(float x) { return x; }" "zero instrumented binary32 operations before canary"))))
-    (check-rejections cases (cat valid "\n" canary))))
+;; Valid shader text ahead of each mutation, so that only the mutation can be the reason for a rejection. It keeps a
+;; 32-bit conditional bit cast, so the width cases reject the width and not the conditional.
+(def- valid-shader () -> str
+  (cat "typedef uint I; typedef uchar B; struct Rec { float v[2]; uint n; };\nfloat good(float x) { return x * x; } "
+       "float pick(bool a) { return as_type<float>(a ? uint(0) : uint(1)); }\n"))
+
+;; A probe kernel that matches its pins.
+(def- probe-kernel () -> str
+  (cat "kernel void ampk_k_probe_math(device B *S [[buffer(0)]], device const I *iu [[buffer(1)]], device I *ou [[buffer(2)]], "
+       "constant ampk_mtl_probe_args &q [[buffer(3)]], I g [[threadgroup_position_in_grid]], "
+       "I t [[thread_index_in_threadgroup]], I p [[threads_per_threadgroup]]) {}"))
+
+;; One change each to the probe kernel's interface: what it replaces, the replacement and the pin that rejects it. The
+;; valid text ahead of the kernel puts it on line 3.
+(def- interface-mutants () -> (list (list str))
+  (let ((params "shader:3: kernel parameters differ from their pins: ampk_k_probe_math"))
+    (list (list "kernel void" "void" "shader:3: kernel marker missing: ampk_k_probe_math")
+          (list "kernel void" "static void" "shader:3: kernel marker missing: ampk_k_probe_math")
+          (list "kernel void" "kernel I" "shader:3: kernel return type differs from its pin: ampk_k_probe_math")
+          (list "ampk_k_probe_math" "ampk_k_other" "shader:3: kernel without a pin: ampk_k_other")
+          (list "device const I *iu" "device I *iu" params)
+          (list "device const I *iu" "thread const I *iu" params)
+          (list "device const I *iu" "threadgroup const I *iu" params)
+          (list "device const I *iu" "constant I *iu" params)
+          (list "device const I *iu" "const I *iu" "shader:3: pointer without an address space near *")
+          (list "constant ampk_mtl_probe_args" "device const ampk_mtl_probe_args" params)
+          (list "constant ampk_mtl_probe_args" "thread const ampk_mtl_probe_args" params)
+          (list "device B *S" "thread B *S" params)
+          (list "device B *S" "B S" params)
+          (list "device I *ou" "device int *ou" params)
+          (list "I t [" "thread I *t [" params)
+          (list "buffer(1)" "buffer(2)" params)
+          (list " [[buffer(2)]]" "" params)
+          (list "device I *ou [[buffer(2)]], " "" params)
+          (list "threads_per_threadgroup" "thread_index_in_threadgroup" params)
+          (list " [[thread_index_in_threadgroup]]" "" params))))
+
+;; The rejection case of each interface mutant. A fragment that is not in the kernel exactly once is a broken case.
+(def- interface-cases ((mutants (list (list str)))) -> (list (list str))
+  (if (null mutants) nil
+    (let* ((m (car mutants)) (parts (s/split-str (probe-kernel) (car m))))
+      (if (fx= (len parts) 2)
+        (cons (list (cat (car m) " -> " (nth 1 m)) (cat (car parts) (nth 1 m) (nth 1 parts)) (nth 2 m))
+              (interface-cases (cdr mutants)))
+        (error (cat "interface mutant does not apply: " (car m)))))))
+
+;; Metal source for the store and comparison canaries, lowered with the software FTZ shader rather than written for the
+;; host. out[1] takes a bit cast straight into the buffer, so nothing but store transport can flush it: the copy in
+;; out[0] also passes through loads, and a comparison would flush its operands before any store. bool_canary shifts the
+;; high bits of a comparison's result into view, so a comparison wider than int changes its answer.
+(def- canaries () -> str
+  (cat "\n# 1 \"canaries\"\nvoid copy_canary(uint a, uint b, device float *out) { float value = as_type<float>(a); float copy = value; "
+       "out[0] = copy; out[1] = as_type<float>(b); }\n"
+       "uint bool_canary(uint a, uint b) { return ((as_type<float>(a) < as_type<float>(b)) - 2u) >> 1; }"))
+
+;; Expressions and helpers outside the grammar: label, shader text and the reason for the rejection.
+(def- grammar-cases () -> (list (list str))
+  (list (list "binary64 literal" "float bad(float x) { return x*0.5; }" "non-binary32 floating literal")
+        (list "volatile" "float bad(float x) { volatile float y = x; return y; }" "unsupported type or qualifier near volatile")
+        (list "unknown call" "float bad(float x) { return sin(x); }" "call outside shader allowlist near sin")
+        (list "division" "float bad(float x) { return x / x; }" "unsupported floating operation")
+        (list "missing operand" "float bad(float x) { return x * ; }" "unsupported expression")
+        (list "octal literal" "uint bad() { return 010; }" "unsupported integer literal near 010")
+        (list "16-bit cast" "float bad(ushort x) { return as_type<float>(x); }" "unsupported shader template")
+        (list "16-bit conditional cast" "float bad(bool a) { return as_type<float>(a ? ushort(0) : ushort(0)); }"
+              "unsupported shader template near as_type < float > ( a ? ushort")
+        (list "64-bit literal cast" "float bad() { return as_type<float>(1ull << 1); }"
+              "unsupported shader template near as_type < float > ( 1ull")
+        (list "64-bit literal shuffle" "uint bad() { return simd_shuffle_xor(1ull, 1); }"
+              "call outside shader allowlist near simd_shuffle_xor ( 1ull")
+        (list "16-bit shuffle" "uint bad(ushort x) { return simd_shuffle_xor(x, 1); }"
+              "call outside shader allowlist near simd_shuffle_xor ( x")
+        (list "matrix by value" "void bad(simdgroup_float8x8 m) { m = make_filled_simdgroup_matrix<float, 8, 8>(0); }"
+              "unsupported matrix parameter")
+        (list "type alias" "typedef int H;" "shader type alias differs from its pin: H")
+        (list "16-bit value shifted into the sign bit" "uint bad() { return ushort(1) << 31; }" "signed left shift can overflow near <<")
+        (list "int shift" "int bad(int x) { return x << 1; }" "signed left shift can overflow near <<")
+        (list "variable count of a signed shift" "int bad(uchar x, uint n) { return x << n; }" "signed left shift can overflow near <<")
+        (list "compound signed shift" "void bad(int x) { x <<= 1; }" "signed left shift can overflow near <<=")
+        (list "record initializer" "void bad(device Rec *p) { Rec r = *p; }" "unsupported initialization or return type")
+        (list "record assignment" "void bad(device Rec *p, device Rec *q) { *p = *q; }" "unsupported assignment near =")
+        (list "record array element" "void bad(device Rec *p) { p[0] = p[1]; }" "unsupported assignment near =")
+        (list "record argument" "uint f(Rec r) { return r.n; } uint bad(device Rec *p) { return f(*p); }"
+              "unsupported call argument types near f")
+        (list "record result" "Rec bad(device Rec *p) { return *p; }" "unsupported initialization or return type")
+        (list "record conditional" "uint bad(bool c, device Rec *p, device Rec *q) { return (c ? *p : *q).n; }"
+              "different conditional branch types")
+        (list "store with a numeric memory order" "void bad(device atomic_uint *p) { atomic_store_explicit(p, 1u, 5); }"
+              "unsupported call argument types near atomic_store_explicit")
+        (list "load with a numeric memory order" "uint bad(device atomic_uint *p) { return atomic_load_explicit(p, 0); }"
+              "unsupported call argument types near atomic_load_explicit")
+        (list "exchange with a numeric failure order"
+              "bool bad(device atomic_uint *p) { uint e = 0; return atomic_compare_exchange_weak_explicit(p, &e, 1u, memory_order_relaxed, 5); }"
+              "unsupported call argument types near atomic_compare_exchange_weak_explicit")
+        (list "variable that hides the memory order"
+              "void bad(device atomic_uint *p) { int memory_order_relaxed = 5; atomic_store_explicit(p, 1u, memory_order_relaxed); }"
+              "expected shader identifier near memory_order_relaxed")
+        (list "address space change in a call" "uint f(thread const uint *p) { return *p; } uint bad(device uint *p) { return f(p); }"
+              "unsupported call argument types near f")
+        (list "address space change in a cast" "uint bad(device uint *p) { return *(thread uint *)p; }" "unsupported cast types")
+        (list "address space change in an initializer" "void bad(constant uint *p) { device const uint *q = p; }"
+              "unsupported initialization or return type")
+        (list "threadgroup variable in a helper" "void bad() { threadgroup uint x; }" "threadgroup variable outside a kernel")
+        (list "static variable" "void bad() { static uint x; }" "unsupported storage class")
+        (list "duplicate function" "float good(float x) { return x; }" "shader:3: duplicate or reserved function near float good")
+        (list "source line of a marker" "\n# 40 \"a.metal\" 2\n\nfloat bad(float x) {\n  return sin(x); }"
+              "a.metal:42: call outside shader allowlist near sin")
+        (list "source line of a truncated shader" "\n# 7 \"a.metal\"\nfloat bad(float x) {\n" "a.metal:8: unsupported expression near <end of shader>")
+        (list "pointer in constant memory" "void bad(device uint *\nconstant *p) { p[0] = p[1]; }"
+              "shader:4: pointer in constant memory near constant * p")
+        (list "source line of a shift" "int bad(int x) { return x\n<<\n1\n; }" "shader:4: signed left shift can overflow near << 1 ;")
+        (list "source line of an assignment" "void bad(device Rec *p) { *p\n=\np[1]\n; }" "shader:4: unsupported assignment near = p")
+        (list "source line of a division" "float bad(float x) { return x\n/\nx\n; }" "shader:4: unsupported floating operation near / x ;")
+        (list "source line of a pointer product" "uint bad(device uint *p) { return p\n*\n2\n; }"
+              "shader:4: unsupported operand types near * 2 ;")
+        (list "source line of a negation" "bool bad(float x) { return\n!\nx\n; }" "shader:4: unsupported condition type near ! x ;")
+        (list "directive" "\n#pragma unroll" "shader:4: unsupported directive #pragma unroll")))
+
+;; Each case must fail for its own violation even with valid text ahead of it, and the text that each case changes must
+;; itself lower. A shuffle keeps its operand's signedness, so shifts and comparisons of an unsigned one stay unsigned.
+(def- check-instrumenter () -> bool (!io !try)
+  (let ((r (xa-try (lambda () (inst/lower (cat (valid-shader) (probe-kernel) " uint u(uint x) { return simd_shuffle_xor(x, 1) >> 1; }"
+                                               " int i(int x) { return simd_shuffle_xor(x, 1) >> 1; }"
+                                               " int shifts(ushort x, uchar y) { return (x << 15) + ((y & 3) << 29) + (int(y) << 23); }"
+                                               " float member(device Rec *p, uint i) { return p->v[i] * p[i].v[0]; }") t nil)))))
+    (cond
+      ((not (eq (at r 0) 'ok))
+       (print-err (cat "[FAIL] FTZ instrumenter rejected valid text: " (str (at r 1)))) nil)
+      ((not (and (s/contains (at r 1) "return (((uint32_t)emu_shuffle_int(msl_lane, x, 1)) >> 1);")
+                 (s/contains (at r 1) "return (((int)emu_shuffle_int(msl_lane, x, 1)) >> 1);")))
+       (print-err "[FAIL] FTZ instrumenter changed the signedness of a shuffle") nil)
+      (t
+       (and (check-rejections (valid-shader) (grammar-cases))
+            (check-rejections (valid-shader) (interface-cases (interface-mutants)))
+            (check-rejections "" (list (list "no arithmetic" "float identity(float x) { return x; }"
+                                             "zero instrumented binary32 operations"))))))))
 
 ;; Check each reason so a broken parser cannot pass the negative tests by rejecting everything.
-(def- check-rejections ((cases (list (pair str str))) (canary str)) -> bool (!io !try)
+(def- check-rejections ((prefix str) (cases (list (list str)))) -> bool (!io !try)
   (if (null cases) t
-    (let* ((case (car cases))
-           (r (xa-try (lambda () (inst/instrument (car case) canary))))
-           (expected (cdr case)))
+    (let* ((case (car cases)) (label (car case)) (expected (nth 2 case))
+           (r (xa-try (lambda () (inst/lower (cat prefix (nth 1 case)) t nil)))))
       (if (and (not (eq (at r 0) 'ok)) (s/contains (str (at r 1)) expected))
-        (progn (print (cat "[PASS] FTZ instrumenter rejected " expected))
-               (check-rejections (cdr cases) canary))
-        (progn (print-err (cat "[FAIL] FTZ instrumenter expected rejection: " expected)) nil)))))
+        (progn (print (cat "[PASS] FTZ instrumenter rejected " label ": " expected))
+               (check-rejections prefix (cdr cases)))
+        (progn (print-err (cat "[FAIL] FTZ instrumenter " label ": expected rejection: " expected ", got " (str (at r 1)))) nil)))))
 
-;; Expand macros for the compiler that will build this shader, then rewrite in Alien.
-(def- instrument-msl ((cxx (? str)) (kpath str) (dst str) (canary str)) -> i64 (!io !fs !exec !try)
-  (if (null cxx) 0
-    (instrument-host-shader cxx kpath dst canary)))
+;; The shader with the TG and TGP definitions of its Metal branch, as written there, in place of the two that erase the
+;; address space from the host branch. nil when the Metal branch has any other line or the host pair is not there exactly
+;; once. The replacement keeps every line number.
+(def- keep-threadgroup ((src str)) -> (? str)
+  (let* ((head (cat "#if defined(__METAL_VERSION__)\n#include <metal_stdlib>\n#include <metal_simdgroup_matrix>\n"
+                    "using namespace metal;\n#pragma STDC FP_CONTRACT OFF\n"))
+         (end (string-find src "#else\n" 0))
+         (macros (if (and (s/starts-with src head) (fx>= end (len head))) (sub src (len head) end) ""))
+         (lines (s/split-str macros "\n"))
+         (parts (s/split-str src "#define TG static\n#define TGP\n")))
+    (if (and (fx= (len parts) 2) (fx= (len lines) 3)
+             (s/starts-with (car lines) "#define TG ") (s/starts-with (nth 1 lines) "#define TGP"))
+      (cat (car parts) macros (nth 1 parts))
+      nil)))
 
-;; The host compiler supplies tokens only; the Alien parser checks every expression.
-(def- instrument-host-shader ((cxx str) (kpath str) (dst str) (canary str)) -> i64 (!io !fs !exec !try)
-  (let* ((pp (sh/exec-cmd (list cxx "-E" "-P" "-x" "c++"
-                                "-Ddevice=" "-Dthread=" "-Dconstant=" "-Dkernel=" kpath) "")))
+;; Preprocess a shader for the host with the compiler that will build it. The compiler supplies tokens only. The kernel
+;; marker, the address spaces and the line markers stay in its output for the Alien parser to check, and the first line
+;; names kpath for those markers.
+(def- preprocess-msl ((cc str) (kpath str) (src str)) -> (vec any) !exec
+  (let ((kept (keep-threadgroup src)))
+    (if (null kept)
+      (vec 1 "" "threadgroup macros not found")
+      (sh/exec-cmd (list cc "-E" "-x" "c" "-DAMPK_METAL_ABI_H" "-") (cat "# 1 \"" kpath "\"\n" kept)))))
+
+;; One change each to the text of the embedded shader, before any preprocessing: the change, and the rejection with the
+;; line of its cause. An interface change also counts when a macro hides it.
+(def- shader-mutants () -> (list (list str))
+  (let ((embed "k.metal:102: kernel parameters differ from their pins: ampk_k_embed"))
+    (list (list "#define KV kernel void" "#define KV void" "k.metal:102: kernel marker missing: ampk_k_embed")
+          (list "KV ampk_k_embed(" "static void ampk_k_embed(" "k.metal:102: kernel marker missing: ampk_k_embed")
+          (list "DC*X[[buffer(2)]]" "thread const B*X[[buffer(2)]]" embed)
+          (list "#define DV device const" "#define DV thread const" "k.metal:102: kernel parameters differ")
+          (list ",constant ampk_mtl_op_args&a[[" ",device const ampk_mtl_op_args&a[[" embed)
+          (list "DC*W[[buffer(1)]]" "DC*W" embed)
+          (list "KV ampk_k_norm(" "KV ampk_k_embed(" "k.metal:102: duplicate or reserved function near kernel void ampk_k_embed")
+          (list "#define MR memory_order_relaxed" "#define MR 5" "unsupported call argument types near atomic_")
+          (list "TGP V*q=C+s*64" "TH V*q=C+s*64" "unsupported initialization or return type")
+          (list "#define TGP threadgroup" "#define TGP thread" "k.metal:102: unsupported initialization or return type")
+          (list "#define TGP threadgroup" "#define TGP" "k.metal:102: pointer without an address space near * q")
+          (list "#define TG threadgroup" "#define TG thread" "k.metal:102: unsupported call argument types near simdgroup_load"))))
+
+;; Reject every shader mutant through the same preprocessing and lowering as the shader itself.
+(def- check-shader-mutants ((cc str) (src str) (mutants (list (list str)))) -> bool (!io !exec !try)
+  (if (null mutants) t
+    (let* ((m (car mutants)) (parts (s/split-str src (car m))) (label (cat (car m) " -> " (nth 1 m)))
+           (pp (if (fx= (len parts) 2) (preprocess-msl cc "k.metal" (cat (car parts) (nth 1 m) (nth 1 parts)))
+                 (vec 1 "" "mutant does not apply exactly once")))
+           (r (if (fx= (at pp 0) 0) (xa-try (lambda () (inst/lower (at pp 1) nil nil))) (vec 'ok (at pp 2)))))
+      (if (and (not (eq (at r 0) 'ok)) (s/contains (str (at r 1)) (nth 2 m)))
+        (progn (print (cat "[PASS] MSL shader mutant rejected " label ": " (nth 2 m)))
+               (check-shader-mutants cc src (cdr mutants)))
+        (progn (print-err (cat "[FAIL] MSL shader mutant " label ": expected " (nth 2 m) ", got " (str (at r 1)))) nil)))))
+
+;; Preprocess the shader, then lower it in Alien. soft selects the software FTZ policy, whose operation counts are
+;; audited, and it adds the canaries after that shader.
+(def- lower-msl ((cc str) (kpath str) (dst str) (soft bool)) -> i64 (!io !fs !exec !try)
+  (let ((pp (preprocess-msl cc kpath (read-file kpath))))
     (cond
       ((not (fx= (at pp 0) 0))
-       (print-err (cat "[FAIL] FTZ shader preprocessing: " (at pp 2))) 1)
+       (print-err (cat "[FAIL] MSL shader preprocessing: " (at pp 2))) 1)
       (t
-       (let* ((raw (s/trim (at pp 1)))
-              (pragmas "#pragma STDC FP_CONTRACT OFF\n#pragma clang fp contract(off)\n")
-              (src (if (s/starts-with raw pragmas) (sub raw (len pragmas) (len raw)) raw))
-              (r (xa-try (lambda () (inst/instrument src canary)))))
+       (let ((r (xa-try (lambda () (inst/lower (if soft (cat (at pp 1) (canaries)) (at pp 1)) soft
+                                               (list "ampk_f32_div" "ampk_f32_sqrt" "fmx" "copy_canary" "bool_canary"))))))
          (if (eq (at r 0) 'ok)
            (let* ((shader (at r 1))
-                  (binary (fx- (len (s/split-str shader "msl_binary(")) 1))
-                  (compare (fx- (len (s/split-str shader "msl_compare(")) 1)))
-             (if (and (fx= binary 201) (fx= compare 22))
+                  (audited (car (s/split-str shader "msl_fn_copy_canary(")))
+                  (binary (fx- (len (s/split-str audited "msl_binary(")) 1))
+                  (compare (fx- (len (s/split-str audited "msl_compare(")) 1)))
+             (if (and (fx= binary (if soft 201 0)) (fx= compare (if soft 22 0)))
                (progn
                  (write-file dst shader)
-                 (print "[PASS] FTZ instrumenter: 201 arithmetic and 22 comparison operations")
+                 (if soft (print "[PASS] FTZ instrumenter: 201 arithmetic and 22 comparison operations") nil)
                  0)
                (progn
-                 (print-err (cat "[FAIL] FTZ shader operation counts: " (str binary) " arithmetic, " (str compare)
+                 (print-err (cat "[FAIL] MSL shader operation counts: " (str binary) " arithmetic, " (str compare)
                                  " comparison"))
                  1)))
-           (progn (print-err (cat "[FAIL] FTZ shader instrumentation: " (str (at r 1)))) 1)))))))
+           (progn (print-err (cat "[FAIL] MSL shader lowering: " (str (at r 1)))) 1)))))))
 
-;; Check the copy canary and produce the audited shader for each available compiler.
-(def- prepare-ftz-shaders ((cxx str) (clxx (? str)) (gxx (? str)) (kpath str) (cl-out str) (gc-out str))
-  -> i64 (!io !fs !exec !try)
-  (let ((copy (sh/exec-cmd (list cxx "-E" "-P" "-x" "c++" "-DMSL_COPY_CANARY" (input-of "emu")) "")))
-    (cond
-      ((not (fx= (at copy 0) 0)) (print-err (cat "[FAIL] FTZ canary preprocessing: " (at copy 2))) 1)
-      ((not (check-instrumenter (at copy 1))) 1)
-      (t (fx+ (instrument-msl clxx kpath cl-out (at copy 1))
-              (instrument-msl gxx kpath gc-out (at copy 1)))))))
+;; Lower the shader under both policies for one compiler, when it is present.
+(def- lower-both ((cc (? str)) (kpath str) (strict str) (ftz str)) -> i64 (!io !fs !exec !try)
+  (if (null cc) 0 (fx+ (lower-msl cc kpath strict nil) (lower-msl cc kpath ftz t))))
 
-;; Build one Pure-Alien + thin C++17 MSL bridge binary (dir/bin_TAG) with one C/C++ compiler pair; returns the
-;; build result #(rc out err). It links the Metal runtime object that run-dump-audit left in dir.
-(def- build-msl-bin ((cxx str) (cc str) (aln-o str) (extra (list str)) (kpath str) (dir str) (tag str))
-  -> (vec any) (!io !fs-ro !exec)
+;; Build one Pure-Alien harness (dir/bin_TAG) around a lowered shader with one C compiler; returns the build result
+;; #(rc out err). The lowered shader only needs standard headers, the runtime headers and the emitted leaf headers.
+;; It links the Metal runtime object that run-dump-audit left in dir.
+(def- build-msl-bin ((cc str) (aln-o str) (extra (list str)) (kpath str) (dir str) (tag str))
+  -> (vec any) (!io !fs !fs-ro !exec)
   (let* ((e10r (tc/build-e10-leaves (tc/host-alien-target) "scalar" dir))
          (barrier (cat dir "/msl_barrier_native.o"))
          (ftz (cat dir "/msl_ftz_native.o"))
          (fenv (cat dir (cat "/fenv_" (cat tag ".o"))))
-         (need-ftz (s/starts-with tag "ftz_"))
          (need-fenv (s/starts-with tag "mxcsr_"))
          (leaves (car e10r))
          (b3 (if (and (fx= (at leaves 0) 0) need-fenv)
@@ -433,33 +638,38 @@
                                   "-Iext/ml_mobile/include" "-c" "ext/ml_mobile/ampk_fenv.c" "-o" fenv) "")
                leaves))
          (bin (cat dir (cat "/bin_" tag)))
-         (def-k (cat "-DMSL_FILE=\"" (sh/basename kpath) "\""))
-         (tail (append (list (input-of "emu") aln-o (cat dir "/ampk_metal_s.o") barrier ftz (cat dir "/msl_lane_native.o"))
-                       (if need-ftz (list "-DMSL_SOFTWARE_FTZ") nil) (if need-fenv (list fenv) nil)
+         (darwin (equal (car (tc/host-os-arch)) "Darwin"))
+         (headers (list "-include" "stdbool.h" "-include" "stdatomic.h" "-include" "math.h"
+                        "-include" "ampk.h" "-include" "ampk_metal.h"
+                        "-include" (cat dir "/msl_ftz_native.h") "-include" (cat dir "/msl_lane_native.h")))
+         (shader (cat dir "/shader_" tag ".o"))
+         (flags (append (list "-std=c11" "-ffp-contract=off" "-fno-fast-math"
+                              "-fno-lto" "-Wall" "-Wextra" "-Werror" "-Wno-unused-parameter"
+                              "-pthread" "-Iext/ml_mobile" "-Iext/ml_mobile/include") extra))
+         (b4 (if (fx= (at b3 0) 0)
+               (sh/exec-cmd (cons cc (append flags headers (list "-Wcast-qual" "-x" "c" "-c" kpath "-o" shader))) "")
+               b3))
+         (tail (append (list (cp/probe "math" dir) shader aln-o (cat dir "/ampk_metal_s.o") barrier ftz (cat dir "/msl_lane_native.o"))
+                       (signature-flags darwin (host-imports)) (if need-fenv (list fenv) nil)
                        (if (fx= (at leaves 0) 0)
                          (shader/with-cpu-objects (tc/host-alien-target) "" dir (cdr e10r)
                                                   (cat dir "/math_e10_native.o") (cat dir "/ampk_scalar_s.o"))
                          nil)
-                       (append (tc/host-link-libs) (list "-lm" "-o" bin)))))
-    (if (fx= (at b3 0) 0)
-      (sh/exec-cmd (cons cxx (append (list "-std=c++17" "-ffp-contract=off" "-fno-fast-math"
-                                           "-fno-lto" "-Wall" "-Wextra" "-Werror" "-Wno-attributes"
-                                           "-pthread" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-I" dir def-k)
-                                     (append extra tail))) "")
-      b3)))
+                       (append (tc/host-link-libs) (list "-rdynamic" "-ldl" "-lm" "-o" bin)))))
+    (if (fx= (at b4 0) 0) (sh/exec-cmd (cons cc (append flags tail)) "") b4)))
 
-;; Build and run a Pure-Alien + thin C++17 MSL bridge binary with one C++ compiler; returns (fails . skips).
-(def- run-msl-harness ((label str) (cxx (? str)) (cc (? str)) (aln-c (vec any)) (aln-o str)
+;; Build and run one Pure-Alien MSL harness with one C compiler; returns (fails . skips).
+(def- run-msl-harness ((label str) (cc (? str)) (aln-c (vec any)) (aln-o str)
                        (extra (list str)) (args (list str)) (marker str) (kpath str) (dir str) (tag str))
-  -> (pair i64 i64) (!io !exec)
+  -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (cond
-    ((or (null cxx) (null cc))
-     (print (cat "[SKIP] " (cat label ": C/C++ compiler not found")))
+    ((null cc)
+     (print (cat "[SKIP] " (cat label ": C compiler not found")))
      (cons 0 1))
     ((not (fx= (at aln-c 0) 0))
      (print-err (cat "[FAIL] " (cat label (cat " alien compile: " (at aln-c 2)))))
      (cons 1 0))
-    (t (let ((c2 (build-msl-bin cxx cc aln-o extra kpath dir tag)))
+    (t (let ((c2 (build-msl-bin cc aln-o extra kpath dir tag)))
          (if (not (fx= (at c2 0) 0))
            (progn (print-err (cat "[FAIL] " (cat label (cat " build: " (at c2 2))))) (cons 1 0))
            (let ((r (sh/exec-cmd (cons (cat dir (cat "/bin_" tag)) args) "")))
@@ -493,15 +703,17 @@
 
 ;; Build the mutant that skips a head RMSNorm barrier on lane 7.
 ;; Keep the original barrier to publish the shared result before the divergent barrier.
-(def- build-mxcsr-mutant ((cxx str) (cc str) (aln-o str) (kpath str) (dir str)) -> (vec any) (!io !fs !fs-ro !exec)
+(def- build-mxcsr-mutant ((cc str) (aln-o str) (kpath str) (dir str)) -> (vec any) (!io !fs !fs-ro !exec !try)
   (let* ((shader (read-file kpath))
          (site "TB;if(ab[0])R;V m=u[0];FR(j,t,d,p)")
          (parts (s/split-str shader site)))
     (if (not (fx= (len parts) 2))
       (vec 1 "" "expected exactly one final head RMSNorm barrier")
-      (let ((mutant (cat dir "/k_mxcsr_lane7.metal")))
+      (let ((mutant (cat dir "/k_mxcsr_lane7.metal")) (lowered (cat dir "/k_mxcsr_lane7.c")))
         (write-file mutant (cat (car parts) "TB;if(t!=7)" site (car (cdr parts))))
-        (build-msl-bin cxx cc aln-o (mxcsr-flags) mutant dir "mxcsr_lane7")))))
+        (if (fx= (lower-msl cc mutant lowered nil) 0)
+          (build-msl-bin cc aln-o (mxcsr-flags) lowered dir "mxcsr_lane7")
+          (vec 1 "" "lowering failed"))))))
 
 ;; Require the worker to report the expected divergence and exit 1.
 (def- report-mxcsr-mutant ((rc i64) (out str) (err str)) -> bool !io
@@ -510,8 +722,8 @@
     (progn (print-err (cat "[FAIL] MXCSR mutant: rc=" (str rc) " " out err)) nil)))
 
 ;; Build and run the hardware divergence canary in native modes.
-(def- run-mxcsr-mutant ((cxx str) (cc str) (aln-o str) (kpath str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((b (build-mxcsr-mutant cxx cc aln-o kpath dir)))
+(def- run-mxcsr-mutant ((cc str) (aln-o str) (kpath str) (dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((b (build-mxcsr-mutant cc aln-o kpath dir)))
     (if (not (fx= (at b 0) 0))
       (progn (print-err (cat "[FAIL] MXCSR mutant build: " (at b 2))) 1)
       (let ((r (sh/exec-cmd (list (cat dir "/bin_mxcsr_lane7")) "")))
@@ -587,23 +799,23 @@
 
 ;; Memcheck all shader conformance suites with bounded arithmetic samples, then check malformed argv.
 (def- run-valgrind-emu ((vg str) (dir str) (workers i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((cxx (or (sh/sys-which "g++") (sh/which "clang++")))
-         (cc (or (sh/sys-which "gcc") (sh/which "clang")))
+  (let* ((cc (or (sh/sys-which "gcc") (sh/which "clang")))
          (kpath (cat dir "/k.metal"))
+         (shader (cat dir "/k_vg.c"))
          (emu-o (cat dir "/rt_msl_cpu_emu.o")))
-    (if (or (null cxx) (null cc))
-      (progn (print-err "[FAIL] valgrind msl_cpu_emu: no C/C++ compiler found") 1)
+    (if (null cc)
+      (progn (print-err "[FAIL] valgrind msl_cpu_emu: no C compiler found") 1)
       (let* ((f0 (run-dump-audit cc dir kpath))
-             (ac (if (and (fx= f0 0) (fx= (prepare-leaves dir) 0))
+             (ac (if (and (fx= f0 0) (fx= (prepare-leaves dir) 0) (fx= (lower-msl cc kpath shader nil) 0))
                    (compile-alien-msl (tc/host-alien-target) (input-of "emu-aln") emu-o)
                    (vec 1 "" "MSL preparation failed")))
-             (b (if (fx= (at ac 0) 0) (build-msl-bin cxx cc emu-o (list "-O1" "-g") kpath dir "vg")
+             (b (if (fx= (at ac 0) 0) (build-msl-bin cc emu-o (list "-O1" "-g") shader dir "vg")
                  ac))
              (mx-o (cat dir "/rt_msl_mxcsr_smoke.o"))
              (hw (equal (cdr (tc/host-os-arch)) "x86_64"))
              (m (if (and hw (fx= (at b 0) 0))
                   (let ((c (compile-alien-msl (tc/host-alien-target) (input-of "mxcsr-aln") mx-o)))
-                    (if (fx= (at c 0) 0) (build-mxcsr-mutant cxx cc mx-o kpath dir) c))
+                    (if (fx= (at c 0) 0) (build-mxcsr-mutant cc mx-o kpath dir) c))
                   b)))
         (cond
           ((not (fx= (at b 0) 0))
@@ -614,10 +826,10 @@
                                     (if hw (cat dir "/bin_mxcsr_lane7") nil) workers)))))))
 
 ;; The hardware-MXCSR smoke test of one compiler; only x86-64 has that register. Returns (fails . skips).
-(def- run-mxcsr ((label str) (cxx (? str)) (cc (? str)) (aln-c (vec any)) (aln-o str) (kpath str) (dir str) (tag str))
-  -> (pair i64 i64) (!io !fs-ro !exec)
+(def- run-mxcsr ((label str) (cc (? str)) (aln-c (vec any)) (aln-o str) (kpath str) (dir str) (tag str))
+  -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (if (equal (cdr (tc/host-os-arch)) "x86_64")
-    (run-msl-harness label cxx cc aln-c aln-o
+    (run-msl-harness label cc aln-c aln-o
                      (mxcsr-flags)
                      nil "AMPK_MSL_MXCSR_SMOKE_PASSED" kpath dir tag)
     (progn (print (cat "[SKIP] " label ": x86-64 SSE MXCSR unavailable on this architecture")) (cons 0 1))))
@@ -652,26 +864,24 @@
          (rest (if mode (cdr args) args))
          (dir (if (pairp rest) (car rest) "/tmp/ampk-metal-emu"))
          (_ (sh/mkdir-p dir))
-         (cl (sh/which "clang"))
-         (clxx (sh/which "clang++"))
+         (cl (tc/find-clang))
          (gc (sh/sys-which "gcc"))
-         (gxx (sh/sys-which "g++"))
-         (clang-pair (and cl clxx))
-         (d-cxx (if clang-pair clxx gxx))
-         (d-cc (if clang-pair cl gc))
+         (d-cc (or cl gc))
          (kpath (cat dir "/k.metal"))
-         (ftz-cl (cat dir "/k_ftz_cl.metal"))
-         (ftz-gc (cat dir "/k_ftz_gc.metal"))
+         (k-cl (cat dir "/k_cl.c"))
+         (k-gc (cat dir "/k_gc.c"))
+         (ftz-cl (cat dir "/k_ftz_cl.c"))
+         (ftz-gc (cat dir "/k_ftz_gc.c"))
          (tgt (tc/host-alien-target)))
     (cond
-      ((or (null d-cxx) (null d-cc))
-       (progn (print "[SKIP] metal msl freshness: no C/C++ compiler found")
-              (print "[SKIP] metal emu clang: clang++ not found")
-              (print "[SKIP] metal emu gcc: g++ not found")
-              (print "[SKIP] metal emu trapping ubsan: clang++ not found")
-              (print "[SKIP] metal ftz oracle clang: clang++ not found")
-              (print "[SKIP] metal mxcsr smoke clang: clang++ not found")
-              (print "[SKIP] metal emu: no C/C++ compiler found")
+      ((null d-cc)
+       (progn (print "[SKIP] metal msl freshness: no C compiler found")
+              (print "[SKIP] metal emu clang: clang not found")
+              (print "[SKIP] metal emu gcc: gcc not found")
+              (print "[SKIP] metal emu trapping ubsan: clang not found")
+              (print "[SKIP] metal ftz oracle clang: clang not found")
+              (print "[SKIP] metal mxcsr smoke clang: clang not found")
+              (print "[SKIP] metal emu: no C compiler found")
               0))
       (t
        (let* ((dump (run-dump-audit d-cc dir kpath))
@@ -683,29 +893,32 @@
                         ((not (emit-arities-ok?))
                          (progn (print-err "[FAIL] metal msl: malformed form accepted") 1))
                         (t (fx+ (audit-apple-objects dir kpath) (fx+ (check-encode dir) (check-build-metal dir)))))))
-         (if (or (fx> (tc/fails-of f0) 0) (not (fx= (prepare-ftz-shaders d-cxx (if clang-pair clxx nil) (if gc gxx nil) kpath ftz-cl ftz-gc) 0)) (not (fx= (prepare-leaves dir) 0)))
-           (progn (print-err "[FAIL] metal emu: MSL audit or FTZ instrumentation failed") 1)
+         (if (or (fx> (tc/fails-of f0) 0) (not (check-instrumenter))
+                 (not (check-shader-mutants d-cc (read-file kpath) (shader-mutants)))
+                 (not (fx= (lower-both cl kpath k-cl ftz-cl) 0))
+                 (not (fx= (lower-both gc kpath k-gc ftz-gc) 0)) (not (fx= (prepare-leaves dir) 0)))
+           (progn (print-err "[FAIL] metal emu: MSL audit or shader lowering failed") 1)
            (let* ((emu-o (cat dir "/rt_msl_cpu_emu.o"))
                   (ftz-o (cat dir "/rt_msl_ftz_emu.o"))
                   (mx-o (cat dir "/rt_msl_mxcsr_smoke.o"))
                   (emu-c (compile-alien-msl tgt (input-of "emu-aln") emu-o))
                   (ftz-c (compile-alien-msl tgt (input-of "ftz-aln") ftz-o))
                   (mx-c (compile-alien-msl tgt (input-of "mxcsr-aln") mx-o))
-                  (r1 (run-msl-harness "metal emu clang" clxx cl emu-c emu-o (list "-O2")
-                                       (list (if (equal mode "--full") "--full" native-mode)) marker kpath dir "clang"))
-                  (r2 (run-msl-harness "metal emu gcc" gxx gc emu-c emu-o (list "-O2")
-                                       (list native-mode) marker kpath dir "gcc"))
-                  (r3 (run-msl-harness "metal emu trapping ubsan" clxx cl emu-c emu-o
+                  (r1 (run-msl-harness "metal emu clang" cl emu-c emu-o (list "-O2")
+                                       (list (if (equal mode "--full") "--full" native-mode)) marker k-cl dir "clang"))
+                  (r2 (run-msl-harness "metal emu gcc" gc emu-c emu-o (list "-O2")
+                                       (list native-mode) marker k-gc dir "gcc"))
+                  (r3 (run-msl-harness "metal emu trapping ubsan" cl emu-c emu-o
                                        (list "-O1" "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined")
-                                       (list native-mode) marker kpath dir "ubsan"))
-                  (r4 (run-msl-harness "metal ftz oracle clang" clxx cl ftz-c ftz-o (list "-O2")
+                                       (list native-mode) marker k-cl dir "ubsan"))
+                  (r4 (run-msl-harness "metal ftz oracle clang" cl ftz-c ftz-o (list "-O2")
                                        nil "AMPK_MSL_FTZ_ORACLE_PASSED" ftz-cl dir "ftz_cl"))
-                  (r5 (run-msl-harness "metal ftz oracle gcc" gxx gc ftz-c ftz-o (list "-O2")
+                  (r5 (run-msl-harness "metal ftz oracle gcc" gc ftz-c ftz-o (list "-O2")
                                        nil "AMPK_MSL_FTZ_ORACLE_PASSED" ftz-gc dir "ftz_gc"))
-                  (r6 (run-mxcsr "metal mxcsr smoke clang" clxx cl mx-c mx-o kpath dir "mxcsr_cl"))
-                  (r7 (run-mxcsr "metal mxcsr smoke gcc" gxx gc mx-c mx-o kpath dir "mxcsr_gc"))
-                  (mutant-fail (if (or (null clxx) (null cl) (not (fx= (car r6) 0)) (not (fx= (cdr r6) 0)))
-                                 0 (run-mxcsr-mutant clxx cl mx-o kpath dir)))
+                  (r6 (run-mxcsr "metal mxcsr smoke clang" cl mx-c mx-o k-cl dir "mxcsr_cl"))
+                  (r7 (run-mxcsr "metal mxcsr smoke gcc" gc mx-c mx-o k-gc dir "mxcsr_gc"))
+                  (mutant-fail (if (or (null cl) (not (fx= (car r6) 0)) (not (fx= (cdr r6) 0)))
+                                 0 (run-mxcsr-mutant cl mx-o kpath dir)))
                   (fails (fx+ mutant-fail
                              (fx+ (fx+ (car r1) (fx+ (car r2) (car r3)))
                                   (fx+ (fx+ (car r4) (car r5)) (fx+ (car r6) (car r7))))))
