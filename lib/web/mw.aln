@@ -515,10 +515,14 @@
                               "; SameSite=" ss "; Max-Age=" (str ma)))))))))))
 
   ;; Decode a sealed cookie value, which is a login credential, with the codec for secrets (see base64 for its design
-  ;; intent and what was checked; this function itself is not checked). A text that it refuses goes through crypto once
-  ;; more, for the error.
+  ;; intent and what was checked). The error texts are those of crypto/base64url-nopad-decode, which looks characters up in
+  ;; a table and so never gets the value, not even a refused one.
   (def- cookie-frame ((text str)) -> (res/Result str str)
-    (let ((raw (b64/base64url-nopad-decode-ct text))) (if (null raw) (crypto/base64url-nopad-decode text) (res/Ok raw))))
+    (let ((raw (b64/base64url-nopad-decode-ct text)))
+      (if (not (null raw)) (res/Ok raw)
+        (let ((why (b64/base64url-nopad-check-ct text)))
+          (res/Err (cond ((fx= why 1) "crypto: invalid base64url length") ((fx= why 2) "crypto: invalid base64 character")
+                         ((fx= why 3) "crypto: invalid base64url character") (t "crypto: non-canonical base64url padding")))))))
 
   ;; Open and authenticate a sealed cookie value, returning (exp-unix . payload) on success.
   (def cookie-open-with-exp ((cfg CookieCfg) (val str) (now-unix i64)) -> (res/Result (pair i64 str) str)

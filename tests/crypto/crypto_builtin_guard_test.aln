@@ -36,6 +36,25 @@
 (def- assert-limit ((label str) (thunk (fn () str))) -> bool (!try !dyn)
   (assert-fails label "String length limit exceeded (limit 67108864 bytes)" thunk))
 
+;; Peak resident memory of this process in KiB, or -1 when the system does not tell.
+(def- peak-kib () -> i64 (!fs-ro !try !dyn)
+  (let ((r (xa-try (lambda () -> str (read-file "/proc/self/status")))))
+    (if (not (and (vecp r) (eq (at r 0) 'ok))) -1
+      (let* ((s (at r 1)) (k (string-find s "VmHWM:" 0))) (if (fx< k 0) -1 (digits s (fx+ k 6) 0))))))
+;; The number after the blanks at s[i..], added to 10 * n.
+(def- digits ((s str) (i i64) (n i64)) -> i64
+  (let ((c (if (fx< i (len s)) (byte s i) 0)))
+    (cond ((or (fx= c 32) (fx= c 9)) (digits s (fx+ i 1) n)) ((and (fx>= c 48) (fx<= c 57)) (digits s (fx+ i 1) (fx+ (fx* n 10) (fx- c 48)))) (t n))))
+
+;; The Base64url decoder for secrets refuses text past its limit without filling a buffer for the output, which would
+;; take 64 MiB. The peak never falls, so this has to run before anything else here uses that much memory.
+(def- test-over-limit-memory () -> bool (!try !fs-ro !dyn)
+  (let* ((bad (as 89478487 ".")) (odd (as 89478489 "")) (p0 (peak-kib))
+         (n1 (opt-len (b64/base64url-nopad-decode-ct bad))) (n2 (opt-len (b64/base64url-nopad-decode-ct odd)))
+         (grown (fx- (peak-kib) p0)))
+    (assert-true "base64url-nopad-decode-ct refuses text past the limit" (and (fx= n1 -1) (fx= n2 -1)))
+    (assert-true (cat "base64url-nopad-decode-ct past the limit: peak memory grew by " (str grown) " KiB") (fx< grown 16384))))
+
 ;; The codecs of keys give exactly 64 MiB of output and raise for one step more; invalid input is rejected at any size.
 (def- test-codec-limits () -> bool (!try !dyn)
   (progn
@@ -122,6 +141,7 @@
 
 ;; Verify all 8 wrong-type runtime traps via first-class `apply` and direct dynamic calls plus all 18 first-class closures.
 (def main () -> str (!try !fs-ro !dyn)
+  (test-over-limit-memory)
   (let ((st (bytes-hmac-sha256-init "key"))
         (m3 (bytes-byte 3)))
     (assert-fails "sha1-not-str" "Expected string"
@@ -235,4 +255,5 @@
 ;; Entry point printing the verification banner when invoked as a standalone binary.
 (def xa-cli-main () -> i64 (!io !try !fs-ro !dyn)
   (print (main))
+  (if (fx< (peak-kib) 0) (print "[SKIP] peak memory past the Base64url limit: no VmHWM in /proc/self/status") nil)
   0)

@@ -11,7 +11,7 @@
           base64url-nopad-encode base64url-nopad-decode
           base64-encode-pem-into! base64-decode-pem-into!
           base64-encode-ct base64-decode-ct base64-encode-pem-ct-into! base64-ct-blank pem-secret-label?
-          base64url-nopad-encode-ct base64url-nopad-decode-ct base64url-id16-ct?)
+          base64url-nopad-encode-ct base64url-nopad-decode-ct base64url-nopad-check-ct base64url-id16-ct?)
   ;; Local gradual-type cast helper used only where entry length checks guarantee exact bounds.
   (def- (cast a b) ((x a)) -> b (let ((y (if (eq 0 1) 0 x))) y))
   ;; Standard RFC 4648 Section 4 alphabet.
@@ -601,18 +601,22 @@
   (def- push-group ((out !strbuf) (w i64)) -> !strbuf
     (strbuf-push-byte! (strbuf-push-u16! out (fxor (fxand (fxshr w 16) 255) (fxand w 65280))) (fxand w 255)))
 
-  ;; Decode s[i..n), at most three characters, and finish; bad is not zero after a character outside the alphabet. A short
-  ;; last group is filled up with 'A' (six zero bits), and its unused bits must be zero.
+  ;; The group of the last two or three characters s[i..], filled up with 'A' (six zero bits).
+  (def- url-last-group ((s str) (i i64) (rem i64)) -> i64
+    (url-group4 (if (fx= rem 2) (fxor (bytes-u16-at s i) 1094778880)
+                  (fxor (fxor (bytes-u16-at s i) (fxshl (byte s (fx+ i 2)) 16)) 1090519040))))
+
+  ;; Decode s[i..n), none, two or three characters, and finish; bad is not zero after a character outside the alphabet. The
+  ;; unused bits of a short last group must be zero.
   (def- url-dec-last ((out !strbuf) (s str) (i i64) (n i64) (bad i64)) -> (? str)
     (let ((rem (fx- n i)))
       (cond
         ((fx= rem 0) (if (ct-bad? (fx- 0 bad)) nil (strbuf-to-str out)))
-        ((fx= rem 1) nil)
         ((fx= rem 2)
-         (let* ((w (url-group4 (fxor (bytes-u16-at s i) 1094778880))) ((o !strbuf) (strbuf-push-byte! out (fxand (fxshr w 16) 255))))
+         (let* ((w (url-last-group s i rem)) ((o !strbuf) (strbuf-push-byte! out (fxand (fxshr w 16) 255))))
            (if (ct-bad? (fx- 0 (fxor bad (fxor (fxshr w 24) (fxand w 65535))))) nil (strbuf-to-str o))))
         (t
-         (let* ((w (url-group4 (fxor (fxor (bytes-u16-at s i) (fxshl (byte s (fx+ i 2)) 16)) 1090519040)))
+         (let* ((w (url-last-group s i rem))
                 ((o !strbuf) (strbuf-push-u16! out (fxor (fxand (fxshr w 16) 255) (fxand w 65280)))))
            (if (ct-bad? (fx- 0 (fxor bad (fxor (fxshr w 24) (fxand w 255))))) nil (strbuf-to-str o)))))))
 
@@ -629,10 +633,35 @@
           (url-dec-loop (strbuf-push-u16! (strbuf-push-u32! out (cast (u64-and p 4294967295))) (cast (u64-and (u64-shr p 32) 65535)))
                         s (fx+ i 8) (fxor bad (any-bad8 b)))))))
 
-  ;; base64url-nopad-decode for secrets, with its limit; nil when it gives an error.
+  ;; Not zero when a character of the groups s[i..end) is outside the alphabet, or bad is not zero.
+  (def- url-scan ((s str) (i i64) (end i64) (bad i64)) -> i64
+    (cond
+      ((fx<= (fx+ i 8) end) (url-sextets8 (bytes-u64-at s i) _v b (url-scan s (fx+ i 8) end (fxor bad (any-bad8 b)))))
+      ((fx< i end) (fxor bad (fxshr (url-group4 (bytes-u32-at s i)) 24)))
+      (t bad)))
+
+  ;; Why base64url-nopad-decode-ct refuses s, found without storing any output: 1 for the length, 2 for a character outside
+  ;; the alphabet in a full group of four, 3 for one in the shorter last group, 4 for unused bits that are not zero, and 0
+  ;; for valid text. The first that applies counts. This number is public, like the verdict. All characters are read before
+  ;; the first branch on it, so its timing does not show where a bad one is.
+  (def base64url-nopad-check-ct ((s str)) -> i64
+    (let* ((rem (fxand (len s) 3)) (end (fx- (len s) rem)))
+      (if (fx= rem 1) 1
+        (let* ((bad (url-scan s 0 end 0)) (w (if (fx= rem 0) 0 (url-last-group s end rem))))
+          (cond
+            ((ct-bad? (fx- 0 bad)) 2)
+            ((ct-bad? (fx- 0 (fxshr w 24))) 3)
+            ((ct-bad? (fx- 0 (fxand w (if (fx= rem 2) 65535 255)))) 4)
+            (t 0))))))
+
+  ;; base64url-nopad-decode for secrets, with its limit; nil when it gives an error. Text over the limit is only checked.
   (def base64url-nopad-decode-ct ((s str)) -> (? str)
-    (let* ((size (fx/ (fx* 3 (len s)) 4)) (raw (url-dec-loop (strbuf-new size) s 0 0)))
-      (if (or (null raw) (fx<= size 67108864)) raw (limit-error))))
+    (let* ((n (len s)) (size (fx/ (fx* 3 n) 4)))
+      (cond
+        ((fx= (fxand n 3) 1) nil)
+        ((fx<= size 67108864) (url-dec-loop (strbuf-new size) s 0 0))
+        ((fx= (base64url-nopad-check-ct s) 0) (limit-error))
+        (t nil))))
 
   ;; True when the characters s[i..16) are in the alphabet, eight at a time, and so are s[14..22), and the four unused bits
   ;; of the last one are zero; bad is not zero after a character outside the alphabet.
