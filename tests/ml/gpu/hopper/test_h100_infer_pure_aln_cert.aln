@@ -16,6 +16,7 @@
 (import sh :as sh)
 (import sjson :as sj)
 (import crypto :as cr)
+(import ml.runtime :as rt)
 (import h100_cert_sources :as src)
 
 ;; Raises fail-closed certification error when ok is false.
@@ -518,7 +519,7 @@
          (h100-p (map-get-or o "--h100-json" "bench/ml/results/infer/results_h100_infer_pure_aln.json"))
          (run-live (equal (map-get-or o "--run-live-gpu" "0") "1"))
          (drv-bin (map-get-or o "--driver-bin" "build/bench_h100_infer"))
-         (rt-bin (map-get-or o "--rt" "ext/ml/build/alien-ml-rt"))
+         (rt-opt (map-get-or o "--rt" ""))
          (shas (part1-live-ptx!))
          (src-sha (live-src-sha-go! "." (source-files) ""))
          (_m1 (print "CERT_PART1_DUAL_ARCH_PTX_PASS kernels=38 (sm_80 + sm_90a, --caps none, sm_86 rejected)\n"))
@@ -554,7 +555,10 @@
          (_m3s (print "CERT_PART3_SOURCE_TAMPERS_PASS (changed, deleted, moved, linked and second-copy sources rejected fail-closed)\n"))
          (_m3 (print "CERT_PART3_ADVERSARIAL_TAMPERS_PASS (25/25 rejected fail-closed)\n")))
     (if run-live
-      (let* ((ro (sh/exec-cmd (list drv-bin "--call" "main" "--" "--mode" "op-check" "--rt" rt-bin) nil))
+      (let* ((rt-bin (if (fx> (len rt-opt) 0)
+                       rt-opt
+                       (str (ok! "rt-build-daemon" (rt/rt-build-daemon "." nil)))))
+             (ro (sh/exec-cmd (list drv-bin "--call" "main" "--" "--mode" "op-check" "--rt" rt-bin) nil))
              (_co (req! (and (fx= (at ro 0) 0) (fx>= (string-find (at ro 1) "verified_kernels=38/38" 0) 0)) "live GPU 38/38 op-check failed"))
              (_ct (run-live-traps-go! drv-bin rt-bin (list "bad_tok_emb" "bad_pos_kv" "bad_smem_f32" "bad_smem_w8"))))
         (print "CERT_PART4_LIVE_GPU_38_KERNELS_AND_4_TRAPS_PASS\n"))
