@@ -1,0 +1,495 @@
+;;; ext/ml/rt_aln/cuda_awq_gptq/cuda_awq_plan.aln -- Pure validation and launch planning of the Pure-Alien AWQ/GPTQ CUDA
+;;; runtime core, which is ready for Phase-3 router and native driver wiring.
+;;;
+;;; Nothing here has an effect. A planner takes tensors of the session table and exact integers, and returns a plan or nil.
+;;; Integers do not wrap, so each check states the bound that the device needs instead of an overflow test.
+;;;
+;;; Dtype codes: 0 f32, 1 f64, 2 i32, 3 u32, 4 i64, 5 u64, 6 bool, 7 f16, 8 bf16, 9 u8.
+
+(module cuda_awq_plan
+  (import cuda_awq_math :as m)
+  (import cuda_awq_driver :as d)
+  (export verb-row arg-i32 arg-u64 ints-of parse-slot-token parse-projection parse-eps split-policy default-splits
+          plan-sizes RepackPlan repackplan-sdt repackplan-groups repackplan-total repackplan-gx1 repackplan-gx2
+          plan-repack GemmPlan gemmplan-fn gemmplan-grid gemmplan-block gemmplan-splits gemmplan-px gemmplan-pr
+          gemmplan-po gemmplan-xbytes gemmplan-gxperm gemmplan-gxsum gemmplan-cells gemmplan-in32 gemmplan-out32
+          gemmplan-gridok plan-gemm plan-dequant plan-qknorm Tensor tensor-dtype tensor-shard tensor-begin tensor-end
+          Shard make-shard shard-fd shard-maplen shard-dataoff StFile stfile-shards build-file st-tensor scale-code
+          check-destinations plan-projection plan-storage StoragePlan make-storageplan storageplan-with-whole
+          storageplan-stride storageplan-bytes storageplan-col storageplan-off storageplan-rows storageplan-whole
+          gidx-covers? BatchPlan batchplan-total batchplan-k batchplan-groups batchplan-qw batchplan-qz batchplan-sc
+          batchplan-scbytes batchplan-rows slice-grid? plan-batch MoePlan moeplan-gbytes moeplan-dbytes plan-moe moe-projection
+          row-offset strided-step read-parts next-chunk build-perm perm-groups-match? identity-perm)
+
+  ;; ---- wire tokens ----
+
+  ;; Verb table: name, id and argument count, where -1 leaves the count to the verb.
+  (def- verb-table () -> (list any)
+    '(("AWQ_PREPARE" prepare 0) ("AWQ_PLAN" plan 3) ("AWQ_REPACK_AWQ" repack-awq 10) ("AWQ_REPACK_GPTQ" repack-gptq 13)
+      ("AWQ_LOAD_SAFETENSORS_AWQ" load-awq -1) ("AWQ_LOAD_SAFETENSORS_AWQ_SLICED" load-sliced -1)
+      ("AWQ_LOAD_SAFETENSORS_GPTQ" load-gptq -1) ("AWQ_LOAD_SYMGPTQ_W4" load-sym -1) ("AWQ_LOAD_SYMGPTQ_MOE_W4" load-moe 12)
+      ("AWQ_W4_GEMM" gemm 14) ("AWQ_W4_DEQUANT" dequant 7) ("AWQ_QKNORM_ROPE_KV_WRITE_FP8" qknorm 17)
+      ("AWQ_TRIM_SCRATCH" trim 0)))
+  ;; Row of a name in rows, or nil.
+  (def- find-row ((rows (list any)) (name str)) -> any
+    (cond ((null rows) nil) ((equal (car (car rows)) name) (car rows)) (t (find-row (cdr rows) name))))
+  ;; Row of a verb, or nil for an unknown one.
+  (def verb-row ((name str)) -> any (find-row (verb-table) name))
+  ;; Decimal digits i to n as an integer, or nil. It stops above the u64 range, so a long token stays cheap.
+  (def- digits ((s str) (i i64) (n i64) (acc int)) -> any
+    (if (fx= i n) acc
+      (let ((c (byte s i)))
+        (if (or (fx< c 48) (fx> c 57) (> acc (m/u64-max))) nil (digits s (fx+ i 1) n (+ (* acc 10) (fx- c 48)))))))
+  ;; Unsigned 64-bit integer in s from i to n, or nil.
+  (def- u64-span ((s str) (i i64) (n i64)) -> any
+    (if (fx>= i n) nil (let ((v (digits s i n 0))) (if (or (null v) (> v (m/u64-max))) nil v))))
+  ;; Unsigned 64-bit wire integer, or nil.
+  (def arg-u64 ((s str)) -> any (u64-span s 0 (len s)))
+  ;; Signed 32-bit wire integer, or nil. A minus sign is the only sign.
+  (def arg-i32 ((s str)) -> any
+    (let* ((neg (and (fx> (len s) 0) (fx= (byte s 0) 45))) (v (u64-span s (if neg 1 0) (len s))))
+      (cond ((or (null v) (> v (if neg 2147483648 2147483647))) nil) (neg (- 0 v)) (t v))))
+  ;; Parses each of the first n tokens as i32, or returns nil.
+  (def ints-of ((xs (list str)) (n i64)) -> any (ints-loop xs n nil))
+  ;; Collects integers in order.
+  (def- ints-loop ((xs (list str)) (n i64) (acc (list int))) -> any
+    (if (fx= n 0) (reverse acc)
+      (let ((v (arg-i32 (car xs)))) (if (null v) nil (ints-loop (cdr xs) (fx- n 1) (cons v acc))))))
+  ;; "handle" or "handle+elements" as (handle offset offset?), or nil. A zero handle takes no offset.
+  (def parse-slot-token ((s str)) -> any
+    (let ((plus (string-find s "+" 0)) (n (len s)))
+      (if (fx< plus 0) (let ((h (arg-u64 s))) (if (null h) nil (list h 0 nil)))
+        (let ((h (u64-span s 0 plus)) (off (u64-span s (fx+ plus 1) n)))
+          (if (or (null h) (null off) (= h 0) (fx>= plus 32)) nil (list h off t))))))
+  ;; Value of a hexadecimal digit, or -1.
+  (def- hex-digit ((c i64)) -> i64
+    (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48)) ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+          ((and (fx>= c 97) (fx<= c 102)) (fx- c 87)) (t -1)))
+  ;; Appends s from i to n with each %XX decoded. Returns the text, or nil for a bad escape or an encoded NUL.
+  (def- decode-loop ((b !strbuf) (s str) (i i64) (n i64)) -> any
+    (cond
+      ((fx= i n) (strbuf-to-str b))
+      ((not (fx= (byte s i) 37)) (decode-loop (strbuf-push-byte! b (byte s i)) s (fx+ i 1) n))
+      ((fx> (fx+ i 3) n) nil)
+      (t (let ((h (hex-digit (byte s (fx+ i 1)))) (l (hex-digit (byte s (fx+ i 2)))))
+           (if (or (fx< h 0) (fx< l 0) (fx= (fx+ h l) 0)) nil
+             (decode-loop (strbuf-push-byte! b (fx+ (fx* 16 h) l)) s (fx+ i 3) n))))))
+  ;; Percent-decodes a whole token, or returns nil.
+  (def- pct-decode ((s str)) -> any (decode-loop (strbuf-new (fx+ (len s) 16)) s 0 (len s)))
+  ;; Position of the last '@' before i, or -1.
+  (def- last-at ((s str) (i i64)) -> i64
+    (cond ((fx< i 0) -1) ((fx= (byte s i) 64) i) (t (last-at s (fx- i 1)))))
+  ;; Colon-separated integers from i on, or nil unless there are exactly want of them. No value may reach 2^64 - 6.
+  (def- window-loop ((s str) (i i64) (want i64) (acc (list int))) -> any
+    (let* ((colon (string-find s ":" i)) (end (if (fx< colon 0) (len s) colon)) (v (u64-span s i end)))
+      (cond
+        ((or (null v) (> v 18446744073709551609)) nil)
+        ((fx= want 1) (if (fx= end (len s)) (reverse (cons v acc)) nil))
+        ((fx< colon 0) nil)
+        (t (window-loop s (fx+ end 1) (fx- want 1) (cons v acc))))))
+  ;; "PREFIX" or "PREFIX@r0:nr:c0:nc" as (prefix sliced? r0 nr c0 nc), or nil. The prefix is percent-decoded and shorter
+  ;; than 512 bytes.
+  (def parse-projection ((s str)) -> any
+    (let* ((at (last-at s (fx- (len s) 1))) (n (if (fx< at 0) (len s) at))
+           (name (if (or (fx= n 0) (fx>= n 512)) nil (pct-decode (sub s 0 n))))
+           (w (if (fx< at 0) '(0 0 0 0) (window-loop s (fx+ at 1) 4 nil))))
+      (if (or (null name) (null w)) nil (cons name (cons (fx>= at 0) w)))))
+  ;; True when s from i on is a decimal float: digits with at most one point, then an optional exponent.
+  (def- float-token? ((s str) (i i64) (seen bool) (dot bool) (exp bool)) -> bool
+    (if (fx= i (len s)) seen
+      (let ((c (byte s i)))
+        (cond
+          ((and (fx>= c 48) (fx<= c 57)) (float-token? s (fx+ i 1) t dot exp))
+          ((and (fx= c 46) (not dot) (not exp)) (float-token? s (fx+ i 1) seen t exp))
+          ((and (or (fx= c 101) (fx= c 69)) seen (not exp))
+           (let ((j (fx+ i 1)))
+             (float-token? s (if (and (fx< j (len s)) (or (fx= (byte s j) 43) (fx= (byte s j) 45))) (fx+ j 1) j) nil dot t)))
+          (t nil)))))
+  ;; Decimal epsilon token as an f64, or nil for anything else. The planner refuses a value that is negative or infinite.
+  (def parse-eps ((s str)) -> any
+    (let* ((sign (and (fx> (len s) 0) (or (fx= (byte s 0) 43) (fx= (byte s 0) 45)))) (from (if sign 1 0)))
+      (if (not (float-token? s from nil nil nil)) nil
+        (let ((v (f64 (sub s from (len s))))) (if (and sign (fx= (byte s 0) 45)) (f64- -0.0 v) v)))))
+
+  ;; ---- tensor checks ----
+
+  ;; Element size of a dtype code.
+  (def- dtype-size ((dt int)) -> int
+    (cond ((or (= dt 0) (= dt 2) (= dt 3)) 4) ((or (= dt 1) (= dt 4) (= dt 5)) 8) ((or (= dt 7) (= dt 8)) 2) (t 1)))
+  ;; Dtype of an optional tensor, -1 when it is absent.
+  (def- dt ((x any)) -> int (if (null x) -1 (d/slot-dtype x)))
+  ;; Address of an optional tensor, 0 when it is absent.
+  (def- addr ((x any)) -> int (if (null x) 0 (d/slot-addr x)))
+  ;; True when elements off to off + need of x exist, by count and by bytes.
+  (def- span? ((x any) (off int) (need int)) -> bool
+    (and (not (null x)) (<= (+ off need) (d/slot-numel x)) (<= (* (+ off need) (dtype-size (dt x))) (d/slot-nbytes x))))
+  ;; True when x has dtype code and room for need elements.
+  (def- fits? ((x any) (code int) (need int)) -> bool (and (= (dt x) code) (span? x 0 need)))
+  ;; True when x has dtype code and exactly n elements.
+  (def- exact? ((x any) (code int) (n int)) -> bool (and (fits? x code n) (= (d/slot-numel x) n)))
+  ;; True when the low bits of p under mask are 0.
+  (def- low0? ((p int) (mask int)) -> bool (= (u64-and p mask) 0))
+  ;; True when the bytes from base on meet the allocation of any tensor in xs.
+  (def- meets-any? ((base int) (n int) (xs (list any))) -> bool
+    (cond
+      ((null xs) nil)
+      ((and (not (null (car xs))) (m/ov? base n (addr (car xs)) (d/slot-nbytes (car xs)))) t)
+      (t (meets-any? base n (cdr xs)))))
+  ;; True when the allocation of an optional tensor meets any tensor in xs.
+  (def- slot-meets? ((x any) (xs (list any))) -> bool
+    (and (not (null x)) (meets-any? (addr x) (d/slot-nbytes x) xs)))
+  ;; True when any two of outs meet, or one of outs meets one of ins.
+  (def- outputs-meet? ((outs (list any)) (ins (list any))) -> bool
+    (cond ((null outs) nil) ((slot-meets? (car outs) (cdr outs)) t) ((slot-meets? (car outs) ins) t)
+          (t (outputs-meet? (cdr outs) ins))))
+  ;; True for a positive multiple of step that fits u32.
+  (def- multiple? ((v int) (step int)) -> bool (and (>= v step) (<= v 4294967295) (= (mod v step) 0)))
+  ;; True for rows in steps of 8 and columns in steps of 128.
+  (def- matrix-dims? ((n int) (k int)) -> bool (and (multiple? n 8) (multiple? k 128)))
+  ;; Scale code of a dtype: 0 f32, 1 bf16, 2 f16, else -1.
+  (def scale-code ((code int)) -> int (cond ((= code 0) 0) ((= code 8) 1) ((= code 7) 2) (t -1)))
+  ;; True for i32 or u32, the two dtypes that hold packed nibbles.
+  (def- word? ((code int)) -> bool (or (= code 2) (= code 3)))
+
+  ;; ---- splits ----
+
+  ;; Split policy of M, N, K and requested splits: -1 invalid, 1 never split, 0 the device decides.
+  (def split-policy ((m int) (n int) (k int) (sp int)) -> int
+    (cond
+      ((or (< m 1) (> m 1048576) (not (matrix-dims? n k)) (< sp 0) (> sp (/ k 128)) (> sp 65535)) -1)
+      ((or (= m 1) (> m 64)) 1)
+      (t 0)))
+  ;; True when a last wave of tiles, less than half full, follows full ones.
+  (def- ragged? ((ctas int) (sms int) (groups int)) -> bool
+    (let ((rem (mod ctas (* 2 sms)))) (and (>= ctas (* 2 sms)) (> rem 0) (< rem (/ sms 2)) (>= groups 16))))
+  ;; Splits that fill the device for fewer tiles than target.
+  (def- fill-splits ((target int) (ctas int) (groups int)) -> int
+    (if (and (= groups 16) (= ctas 64)) 4 (m/ceil-div target ctas)))
+  ;; Splits for up to 16 rows, before the cap.
+  (def- few-rows ((m int) (ctas int) (groups int) (sms int)) -> int
+    (let ((target (/ (* 7 sms) 4)))
+      (cond
+        ((and (>= groups 48) (<= ctas 64)) (if (>= groups 128) (if (<= m 8) 6 10) (/ (* 4 sms) ctas)))
+        ((>= groups 48) (cond ((<= ctas (* 2 sms)) (if (<= m 8) 8 6)) ((< ctas (* 3 sms)) 4) (t 1)))
+        ((< ctas target) (fill-splits target ctas groups))
+        ((ragged? ctas sms groups) (if (>= groups 32) 3 2))
+        (t 1))))
+  ;; Splits for 17 to 64 rows, before the cap.
+  (def- many-rows ((m int) (ctas int) (groups int) (sms int)) -> int
+    (let ((target (/ (* 7 sms) 4))
+          (half (<= m 32)))
+      (cond
+        ((< ctas target)
+         (let* ((s0 (fill-splits target ctas groups)) (s1 (if (and half (>= groups 128) (<= ctas 64) (< s0 8)) 8 s0)))
+           (if (and half (>= groups 48) (> ctas 64) (<= ctas (* 2 sms)) (< s1 4)) 4 s1)))
+        ((and half (>= groups 48) (>= ctas (* 2 sms)) (< ctas (* 3 sms))) 4)
+        ((ragged? ctas sms groups) 2)
+        (t 1))))
+  ;; Wave-balanced K split of the W4 GEMM for 2 to 64 rows, as the Llama-3 kernels choose it. A device that does not report
+  ;; a plausible SM count counts as 108.
+  (def default-splits ((m int) (n int) (k int) (reported int)) -> int
+    (let* ((sms (if (and (> reported 0) (< reported 4096)) reported 108)) (ctas (m/ceil-div n 128)) (groups (/ k 128))
+           (sp (if (<= m 16) (few-rows m ctas groups sms) (many-rows m ctas groups sms)))
+           (cap (if (and (<= m 16) (>= groups 16)) (/ groups 4) (/ groups 2))))
+      (max2 1 (min2 16 (min2 sp (max2 cap 1))))))
+  ;; Smaller of two integers.
+  (def- min2 ((a int) (b int)) -> int (if (< a b) a b))
+  ;; Larger of two integers.
+  (def- max2 ((a int) (b int)) -> int (if (> a b) a b))
+  ;; Element counts of the split workspace, the semaphores and the group sums, or nil when one exceeds u64.
+  (def plan-sizes ((m int) (n int) (k int) (sp int)) -> any
+    (let* ((ctas (m/ceil-div n 128)) (tiles (if (> m 64) (m/ceil-div m 64) 1))
+           (ws (if (> sp 1) (* sp m n) 1)) (sem (if (> sp 1) (* ctas tiles) ctas)))
+      (if (> ws (m/u64-max)) nil (list ws sem (* m (/ k 128))))))
+
+  ;; ---- repack ----
+
+  ;; Launch plan of one repack: scale code, groups, row stride of scales and zeros, and both grid widths.
+  (struct RepackPlan (sdt int) (groups int) (total int) (gx1 int) (gx2 int))
+  ;; Validates AWQ_REPACK_AWQ on (qw qz sc) or AWQ_REPACK_GPTQ on (qw qz sc g_idx?), with outputs (packed scales zeros) or
+  ;; (packed scales zeros perm?). p is (N K group zero-bias row-offset). Rows stride by the total of the scale tensor, so
+  ;; its size must be a multiple of the groups and hold the last row that the kernels write.
+  (def plan-repack ((gptq bool) (ins (list any)) (outs (list any)) (p (list int))) -> any
+    (let* ((n (car p)) (k (nth 1 p)) (bias (nth 3 p)) (roff (nth 4 p)) (g (/ k 128)) (end (+ roff n))
+           (sc (nth 2 ins)) (so (nth 1 outs)) (sdt (scale-code (dt sc))) (total (if (or (null so) (< g 1)) 0 (/ (d/slot-numel so) g)))
+           (last (+ (* (- g 1) total) end))
+           (gx1 (if gptq (m/ceil-div (* (/ n 8) g) 8) (m/ceil-div (/ n 8) 8))) (gx2 (m/ceil-div (* g n) 256)))
+      (if (and (matrix-dims? n k) (= (nth 2 p) 128) (>= roff 0) (= (mod roff 8) 0) (<= end 4294967295)
+               (or (not gptq) (= bias 0) (= bias 1)) (>= sdt 0) (or gptq (<= g 65535))
+               (word? (dt (car ins))) (fits? (car ins) (dt (car ins)) (* (/ k 8) n))
+               (word? (dt (nth 1 ins))) (fits? (nth 1 ins) (dt (nth 1 ins)) (* g (/ n 8)))
+               (fits? sc (dt sc) (* g n))
+               (fits? (car outs) 3 (m/packed-words end k)) (low0? (addr (car outs)) 15)
+               (= (* total g) (d/slot-numel so)) (<= total 4294967295) (<= end total)
+               (fits? so 0 last) (fits? (nth 2 outs) 9 last)
+               (or (null (nth 3 ins)) (fits? (nth 3 ins) 2 k)) (or (null (nth 3 outs)) (fits? (nth 3 outs) 2 k))
+               (not (outputs-meet? outs ins)) (<= gx1 2147483647) (<= gx2 2147483647))
+        (make-repackplan sdt g total gx1 gx2) nil)))
+
+  ;; ---- GEMM ----
+
+  ;; Launch plan of AWQ_W4_GEMM. cells is the number of split semaphores, 0 without a split. gridok is nil when an optional
+  ;; kernel would need a grid that CUDA cannot launch.
+  (struct GemmPlan
+    (fn i64) (grid (list int)) (block int) (splits int) (px int) (pr int) (po int) (xbytes int) (gxperm int) (gxsum int)
+    (cells int) (in32 int) (out32 int) (gridok bool))
+  ;; Kernel index for the activation dtype and the row count.
+  (def- gemm-kernel ((m int) (in32 bool)) -> i64
+    (cond (in32 11) ((= m 1) 7) ((<= m 16) 8) ((<= m 32) 9) (t 10)))
+  ;; True when the split workspace and the semaphores fit.
+  (def- split-room? ((ws any) (sem any) (need int) (cells int)) -> bool
+    (and (fits? ws 0 need) (or (fits? sem 3 cells) (fits? sem 2 cells))))
+  ;; Splits that take effect. A default split without room falls back to 1, a requested one does not.
+  (def- effective-splits ((s (list any)) (in32 bool) (m int) (n int) (want int) (default int) (cells int)) -> int
+    (let ((sp (cond ((or in32 (= m 1) (> m 64)) 1) ((not (= want 0)) want) (t default))))
+      (if (and (> sp 1) (= want 0) (not (split-room? (nth 7 s) (nth 8 s) (* sp m n) cells))) 1 sp)))
+  ;; Dtypes, sizes and alignment of the operands. The bf16 kernels load 16 bytes of x at once and pairs of outputs.
+  (def- gemm-operands? ((s (list any)) (offs (list int)) (m int) (n int) (k int) (p GemmPlan)) -> bool
+    (let* ((in32 (= (gemmplan-in32 p) 1)) (out32 (= (gemmplan-out32 p) 1)) (g (/ k 128)) (mn (* m n)) (many (and (not in32) (> m 1))))
+      (and (or in32 (= (dt (car s)) 8)) (or out32 (= (dt (nth 6 s)) 8))
+           (span? (car s) (car offs) (* m k)) (span? (nth 6 s) (nth 6 offs) mn)
+           (exact? (nth 1 s) 3 (m/packed-words n k)) (low0? (addr (nth 1 s)) 15)
+           (exact? (nth 2 s) 0 (* n g)) (low0? (addr (nth 2 s)) 3) (exact? (nth 3 s) 9 (* n g))
+           (or (null (nth 4 s)) (and (fits? (nth 4 s) 2 k) (low0? (addr (nth 4 s)) 3)))
+           (or (null (nth 5 s))
+               (and (= (dt (nth 5 s)) 8) (span? (nth 5 s) (nth 5 offs) mn) (low0? (gemmplan-pr p) (if many 3 1))))
+           (low0? (gemmplan-px p) (cond (in32 3) ((not (null (nth 4 s))) 1) (many 15) (t 7)))
+           (low0? (gemmplan-po p) (if (or out32 many) 3 1))
+           (or in32 (and (fits? (nth 9 s) 0 (* m g)) (low0? (addr (nth 9 s)) 3)))
+           (or (= (gemmplan-splits p) 1)
+               (and (split-room? (nth 7 s) (nth 8 s) (* (gemmplan-splits p) mn) (gemmplan-cells p))
+                    (low0? (addr (nth 7 s)) 3) (low0? (addr (nth 8 s)) 3))))))
+  ;; True when a write meets something that the kernels still read or write. A bf16 output may be the residual itself.
+  (def- gemm-aliased? ((s (list any)) (m int) (n int) (p GemmPlan)) -> bool
+    (let* ((obytes (* m n (if (= (gemmplan-out32 p) 1) 4 2))) (po (gemmplan-po p)) (pr (gemmplan-pr p))
+           (reads (list (car s) (nth 1 s) (nth 2 s) (nth 3 s) (nth 4 s) (nth 5 s))) (ws (nth 7 s)) (sem (nth 8 s)) (xg (nth 9 s)))
+      (or (m/ov? po obytes (gemmplan-px p) (gemmplan-xbytes p))
+          (meets-any? po obytes (list (nth 1 s) (nth 2 s) (nth 3 s) (nth 4 s) ws sem xg))
+          (and (not (null (nth 5 s))) (or (= (gemmplan-out32 p) 1) (not (= pr po))) (m/ov? po obytes pr (* m n 2)))
+          (slot-meets? xg (cons ws (cons sem reads)))
+          (and (> (gemmplan-splits p) 1) (or (slot-meets? ws (cons sem reads)) (slot-meets? sem reads))))))
+  ;; Validates AWQ_W4_GEMM. s is (x packed scales zeros perm? residual? out ws? sem? xgsum?) with element offsets offs.
+  (def plan-gemm ((s (list any)) (offs (list int)) (m int) (n int) (k int) (want int) (default int)) -> any
+    (let* ((in32 (= (dt (car s)) 0)) (out32 (= (dt (nth 6 s)) 0)) (xe (if in32 4 2)) (ctas (m/ceil-div n 128))
+           (tiles (if (> m 64) (m/ceil-div m 64) 1)) (sp (effective-splits s in32 m n want default (* ctas tiles)))
+           (fn (gemm-kernel m in32)) (tensor (and (fx>= fn 8) (fx<= fn 10)))
+           (gxperm (m/ceil-div (* m k) 256)) (gxsum (m/ceil-div (* m (/ k 128)) 8))
+           (p (make-gemmplan fn (if tensor (list ctas sp tiles) (list (/ n 8) m 1)) (if tensor 256 128) sp
+                (+ (addr (car s)) (* (car offs) xe)) (if (null (nth 5 s)) 0 (+ (addr (nth 5 s)) (* (nth 5 offs) 2)))
+                (+ (addr (nth 6 s)) (* (nth 6 offs) (if out32 4 2))) (* m k xe) gxperm (if tensor gxsum 0)
+                (if (> sp 1) (* ctas tiles) 0) (if in32 1 0) (if out32 1 0)
+                (and (<= gxperm (if (null (nth 4 s)) 4294967295 2147483647)) (<= gxsum (if tensor 2147483647 4294967295))))))
+      (if (and (gemm-operands? s offs m n k p) (not (gemm-aliased? s m n p)) (or (not in32) (<= m 65535))) p nil)))
+
+  ;; ---- dequantization and KV write ----
+
+  ;; Validates AWQ_W4_DEQUANT on (packed scales zeros perm? out). Returns (out-is-f32 grid-x) or nil.
+  (def plan-dequant ((s (list any)) (n int) (k int)) -> any
+    (let ((g (/ k 128)) (out (nth 4 s)))
+      (if (and (matrix-dims? n k) (or (= (dt out) 0) (= (dt out) 8))
+               (exact? (car s) 3 (m/packed-words n k)) (low0? (addr (car s)) 15)
+               (exact? (nth 1 s) 0 (* n g)) (exact? (nth 2 s) 9 (* n g))
+               (or (null (nth 3 s)) (fits? (nth 3 s) 2 k))
+               (fits? out (dt out) (* n k)) (low0? (addr out) 15)
+               (not (slot-meets? out (list (car s) (nth 1 s) (nth 2 s) (nth 3 s)))))
+        (list (if (= (dt out) 0) 1 0) (m/ceil-div (* (/ n 8) g) 8)) nil)))
+  ;; First n elements of xs, or the rest behind them.
+  (def- take ((xs (list any)) (n i64)) -> (list any) (if (fx= n 0) nil (cons (car xs) (take (cdr xs) (fx- n 1)))))
+  ;; xs without its first n elements.
+  (def- drop ((xs (list any)) (n i64)) -> (list any) (if (fx= n 0) xs (drop (cdr xs) (fx- n 1))))
+  ;; True for a finite epsilon that is not below 0.
+  (def- eps-ok? ((eps f64)) -> bool 
+    (or (f64= eps 0.0) (and (f64< 0.0 eps) (< (f64->bits eps) 9218868437227405312))))
+  ;; Validates AWQ_QKNORM_ROPE_KV_WRITE_FP8 on (qkv q_norm k_norm cos sin slots q_out k_cache v_cache k_scales v_scales).
+  ;; Returns (KV slots, scales-are-f16, grid-x) or nil. The caches hold whole blocks of heads by slots by head size.
+  (def plan-qknorm ((s (list any)) (p (list int)) (eps f64)) -> any
+    (let* ((b (car p)) (hq (nth 1 p)) (hkv (nth 2 p)) (d (nth 3 p)) (bs (nth 4 p)) (heads (+ hq (* 2 hkv)))
+           (kc (nth 7 s)) (ks (nth 9 s)) (cache (if (null kc) 0 (d/slot-numel kc))))
+      (if (not (and (eps-ok? eps) (>= b 1) (<= b 1048576) (>= hq 1) (<= hq 1024) (>= hkv 1) (<= hkv 1024)
+                    (or (= d 64) (= d 128)) (>= bs 1) (<= bs 1024))) nil
+        (let* ((block (* hkv bs d)) (blocks (/ cache block)) (scales (* blocks hkv bs)))
+          (if (and (fits? (car s) 8 (* b heads d)) (fits? (nth 1 s) 8 d) (fits? (nth 2 s) 8 d)
+                   (fits? (nth 3 s) 0 (* b (/ d 2))) (fits? (nth 4 s) 0 (* b (/ d 2))) (fits? (nth 5 s) 2 b)
+                   (fits? (nth 6 s) 8 (* b hq d))
+                   (> cache 0) (= (* blocks block) cache) (exact? kc 9 cache) (exact? (nth 8 s) 9 cache)
+                   (or (= (dt ks) 7) (= (dt ks) 0)) (exact? ks (dt ks) scales) (exact? (nth 10 s) (dt ks) scales)
+                   (<= (* blocks bs) 2147483647) (not (outputs-meet? (drop s 6) (take s 6))))
+            (list (* blocks bs) (if (= (dt ks) 7) 1 0) (m/ceil-div (* b heads) 4)) nil)))))
+
+  ;; ---- safetensors ----
+
+  ;; One tensor of a checkpoint. begin and end count from the data offset of its shard.
+  (struct Tensor (name str) (dtype int) (size int) (rank int) (s0 int) (s1 int) (shard i64) (begin int) (end int))
+  ;; One shard: descriptor, mapped length and data offset.
+  (struct Shard (fd int) (maplen int) (dataoff int))
+  ;; An open checkpoint.
+  (struct StFile (shards (list any)) (tensors (map str any)))
+  ;; Runtime dtype and element size of a safetensors dtype name, or nil. A dtype without a runtime code has code -1.
+  (def- st-dtype ((name str)) -> any
+    (let ((row (find-row '(("BOOL" 6 1) ("U8" 9 1) ("I8" -1 1) ("F8_E4M3" 9 1) ("F8_E5M2" -1 1) ("I16" -1 2) ("U16" -1 2)
+                           ("F16" 7 2) ("BF16" 8 2) ("I32" 2 4) ("U32" 3 4) ("F32" 0 4) ("I64" 4 8) ("U64" 5 8) ("F64" 1 8)) name)))
+      (if (null row) nil (cdr row))))
+  ;; A tensor record from its header entry (name dtype-name rank s0 s1 shard begin end), or nil when the byte range does
+  ;; not match the shape or leaves the shard. Later planning relies on both.
+  (def- st-record ((e (list any)) (shards (list any))) -> any
+    (let* ((ty (st-dtype (nth 1 e))) (rank (nth 2 e)) (s0 (nth 3 e)) (s1 (nth 4 e)) (i (nth 5 e)) (lo (nth 6 e)) (hi (nth 7 e))
+           (sh (if (and (fixnump i) (fx>= i 0)) (nth i shards) nil)))
+      (if (or (null ty) (null sh) (< s0 0) (< s1 0) (< lo 0) (< hi lo)
+              (> (+ (shard-dataoff sh) hi) (shard-maplen sh))
+              (and (<= rank 2) (not (= (- hi lo) (* (nth 1 ty) (cond ((= rank 0) 1) ((= rank 1) s0) (t (* s0 s1)))))))) nil
+        (make-tensor (car e) (car ty) (nth 1 ty) rank s0 (if (= rank 1) 0 s1) i lo hi))))
+  ;; Adds the entries of a header to the tensor map.
+  (def- st-records ((es (list any)) (shards (list any)) (acc (map str any))) -> any
+    (if (null es) (make-stfile shards acc)
+      (let ((r (st-record (car es) shards)))
+        (if (or (null r) (not (null (get-or acc (tensor-name r) nil)))) nil
+          (st-records (cdr es) shards (put acc (tensor-name r) r))))))
+  ;; True when every shard has a descriptor and an offset inside its map.
+  (def- shards-ok? ((xs (list any))) -> bool
+    (or (null xs)
+        (and (>= (shard-fd (car xs)) 0) (>= (shard-dataoff (car xs)) 0) (<= (shard-dataoff (car xs)) (shard-maplen (car xs)))
+             (<= (shard-maplen (car xs)) 9223372036854775807) (shards-ok? (cdr xs)))))
+  ;; An open checkpoint from its shards and header entries, or nil when an entry is inconsistent or repeated.
+  (def build-file ((shards (list any)) (entries (list any))) -> any
+    (if (shards-ok? shards) (st-records entries shards (map)) nil))
+  ;; Tensor by percent-encoded name, or nil.
+  (def st-tensor ((f StFile) (token str)) -> any
+    (let ((name (pct-decode token))) (if (null name) nil (get-or (stfile-tensors f) name nil))))
+  ;; True when an optional g_idx is an i32 vector that covers columns c0 to c0 + nc, exactly when whole.
+  (def gidx-covers? ((x any) (c0 int) (nc int) (whole bool)) -> bool
+    (or (null x)
+        (and (= (tensor-rank x) 1) (= (tensor-dtype x) 2) (<= (+ c0 nc) (tensor-s0 x)) (or (not whole) (= nc (tensor-s0 x))))))
+  ;; First checks of the destinations (packed scales zeros? perm?) before any lookup: nil, usage or overlap.
+  (def check-destinations ((dst (list any)) (mode i64) (group int) (bias int)) -> any
+    (cond
+      ((or (and (not (fx= mode 2)) (not (= group 128))) (and (fx= mode 1) (or (< bias 0) (> bias 1)))) 'usage)
+      ((or (not (low0? (addr (car dst)) 15)) (and (fx= mode 3) (not (low0? (addr (nth 1 dst)) 3)))
+           (outputs-meet? dst nil)) 'overlap)
+      (t nil)))
+  ;; Shape of a triplet as logical (rows columns), or nil. GPTQ stores columns by 8 rows, AWQ rows by 8 columns.
+  (def- triplet-shape ((gptq bool) (w Tensor) (z Tensor) (s Tensor)) -> any
+    (let* ((k (if gptq (* 8 (tensor-s0 w)) (tensor-s0 w))) (n (if gptq (tensor-s1 w) (* 8 (tensor-s1 w)))) (g (/ k 128)))
+      (if (and (= (tensor-rank w) 2) (= (tensor-rank z) 2) (= (tensor-rank s) 2) (word? (tensor-dtype w)) (word? (tensor-dtype z))
+               (>= (scale-code (tensor-dtype s)) 0) (>= k 128) (= (mod k 128) 0) (>= n 8) (= (mod n 8) 0)
+               (= (tensor-s0 z) g) (= (tensor-s1 z) (/ n 8)) (= (tensor-s0 s) g) (= (tensor-s1 s) n)) (list n k) nil)))
+  ;; One projection of a load as (rows columns qw-bytes qz-bytes scale-bytes), or nil. win is (sliced? r0 nr c0 nc). Modes 0
+  ;; and 1 upload whole tensors, mode 2 keeps scales on the host, and mode 3 uploads a dense slice.
+  (def plan-projection ((mode i64) (w Tensor) (z Tensor) (s Tensor) (win (list any))) -> any
+    (let ((shape (triplet-shape (or (fx= mode 1) (fx= mode 2)) w z s)))
+      (if (null shape) nil
+        (let* ((n (car shape)) (k (nth 1 shape)) (sl (car win)) (r0 (if sl (nth 1 win) 0)) (nr (if sl (nth 2 win) n))
+               (c0 (if sl (nth 3 win) 0)) (nc (if sl (nth 4 win) k)))
+          (cond
+            ((or (< nr 8) (not (= (mod nr 8) 0)) (not (= (mod r0 8) 0)) (< nc 128) (not (= (mod nc 128) 0)) (not (= (mod c0 128) 0))
+                 (> (+ r0 nr) n) (> (+ c0 nc) k)) nil)
+            ((fx= mode 2) (list nr nc 0 0 0))
+            ((fx= mode 3) (list nr nc (* nc (/ nr 2)) (* (/ nc 128) (/ nr 2)) (* (/ nc 128) nr (tensor-size s))))
+            (t (list nr nc (- (tensor-end w) (tensor-begin w)) (- (tensor-end z) (tensor-begin z)) (- (tensor-end s) (tensor-begin s)))))))))
+  ;; Where a logical slice lies in a stored matrix: stride and bytes of a row, byte column, file offset of the first row,
+  ;; row count, and whether the rows are whole.
+  (struct StoragePlan (stride int) (bytes int) (col int) (off int) (rows int) (whole bool))
+  ;; Storage of rows r0 to r0 + nr and columns c0 to c0 + nc of a weight (0), zero (1) or scale (2) tensor.
+  (def plan-storage ((x Tensor) (sh Shard) (kind i64) (gptq bool) (r0 int) (nr int) (c0 int) (nc int)) -> StoragePlan
+    (let* ((rd (if (or (fx= kind 1) (and (fx= kind 0) (not gptq))) 8 1)) (cd (cond ((not (fx= kind 0)) 128) (gptq 8) (t 1)))
+           (es (tensor-size x)) (stride (* es (tensor-s1 x))) (cols (/ nr rd)))
+      (make-storageplan stride (* es cols) (* es (/ r0 rd))
+        (+ (shard-dataoff sh) (tensor-begin x) (* (/ c0 cd) stride)) (/ nc cd) (= cols (tensor-s1 x)))))
+
+  ;; Batch of fused projections: total rows, K, groups, largest upload of each kind, host scale bytes, and one
+  ;; (row-offset grid-x1 grid-x2 rows) for each projection.
+  (struct BatchPlan (total int) (k int) (groups int) (qw int) (qz int) (sc int) (scbytes int) (rows (list any)))
+  ;; Largest i-th field of the projections.
+  (def- max-field ((ps (list any)) (i i64) (acc int)) -> int
+    (if (null ps) acc (max-field (cdr ps) i (max2 acc (nth i (car ps))))))
+  ;; Total rows, or nil when a projection is not a u32 matrix with k columns.
+  (def- sum-rows ((ps (list any)) (k int) (acc int)) -> any
+    (cond ((null ps) acc) ((not (and (matrix-dims? (car (car ps)) (nth 1 (car ps))) (= (nth 1 (car ps)) k))) nil)
+          (t (sum-rows (cdr ps) k (+ acc (car (car ps)))))))
+  ;; Row offset and grids of each projection.
+  (def- batch-rows ((ps (list any)) (gptq bool) (g int) (off int)) -> (list any)
+    (if (null ps) nil
+      (let ((n (car (car ps))))
+        (cons (list off (m/ceil-div (if gptq (* (/ n 8) g) (/ n 8)) 8) (m/ceil-div (* n g) 256) n)
+              (batch-rows (cdr ps) gptq g (+ off n))))))
+  ;; True when both repack grids of each projection fit the signed 31-bit grid x of CUDA.
+  (def- grids-ok? ((rows (list any))) -> bool
+    (or (null rows)
+        (and (<= (nth 1 (car rows)) 2147483647) (<= (nth 2 (car rows)) 2147483647) (grids-ok? (cdr rows)))))
+  ;; True when CUDA can launch the GPTQ weight repack of an nr by nc slice.
+  (def slice-grid? ((nr int) (nc int)) -> bool
+    (let ((g (/ nc 128))) (and (<= g 65535) (<= (m/ceil-div (* (/ nr 8) g) 8) 2147483647))))
+  ;; Plans 1 to 8 projections into the destinations. An error is one of the symbols shape, geometry and room. As in C, a
+  ;; sliced AWQ load also bounds the scales of the whole batch, and that error comes before the one for a small buffer.
+  (def plan-batch ((ps (list any)) (mode i64) (dst (list any))) -> any
+    (let* ((k (nth 1 (car ps))) (total (sum-rows ps k 0)) (g (/ k 128)) (gptq (or (fx= mode 1) (fx= mode 2)))
+           (rows (if (null total) nil (batch-rows ps gptq g 0))))
+      (cond
+        ((null total) 'shape)
+        ((or (> g 65535) (> total 4294967280) (and (fx= mode 2) (not (= (mod total 16) 0)))
+             (and (fx= mode 3) (> (* total g) 549755813632))) 'geometry)
+        ((not (and (fits? (car dst) 3 (m/packed-words total k)) (fits? (nth 1 dst) 0 (* total g))
+                   (or (fx= mode 2) (fits? (nth 2 dst) 9 (* total g)))
+                   (or (not (fx= mode 1)) (null (nth 3 dst)) (fits? (nth 3 dst) 2 k)))) 'room)
+        ((not (grids-ok? rows)) 'geometry)
+        (t (make-batchplan total k g (max-field ps 2 0) (max-field ps 3 0) (max-field ps 4 0) (* 4 total g) rows)))))
+
+  ;; Expert geometry: words and scales of the fused gate/up matrix and of the down matrix, and host bytes of all scales.
+  (struct MoePlan (gwords int) (dwords int) (gscales int) (dscales int) (gbytes int) (dbytes int))
+  ;; Validates (gate/up packed, gate/up scales, down packed, down scales) for p = (layer E e0 I i0 I-full D). Returns the
+  ;; geometry, nil when an argument does not fit, or the symbol grid when CUDA cannot launch a repack of this size.
+  (def plan-moe ((s (list any)) (p (list int))) -> any
+    (let* ((e (nth 1 p)) (e0 (nth 2 p)) (i (nth 3 p)) (i0 (nth 4 p)) (full (nth 5 p)) (d (nth 6 p))
+           (gw (m/packed-words (* 2 i) d)) (dw (m/packed-words d i)) (gs (* 2 i (/ d 128))) (ds (* d (/ i 128))))
+      (if (and (>= (car p) 0) (>= e 1) (<= e 256) (>= e0 0) (<= e0 4096) (multiple? i 128) (>= i0 0) (= (mod i0 128) 0)
+               (multiple? full 128) (<= (+ i0 i) full) (multiple? d 128)
+               (fits? (car s) 3 (* e gw)) (fits? (nth 1 s) 0 (* e gs)) (fits? (nth 2 s) 3 (* e dw)) (fits? (nth 3 s) 0 (* e ds))
+               (low0? (addr (car s)) 15) (low0? (addr (nth 2 s)) 15) (not (outputs-meet? s nil)))
+        (if (and (slice-grid? i d) (slice-grid? d i)) (make-moeplan gw dw gs ds (* 4 e gs) (* 4 e ds)) 'grid) nil)))
+  ;; Projection which (0 gate, 1 up, 2 down) of expert x as (prefix full-rows full-columns r0 nr c0 nc scale-offset
+  ;; packed-byte-offset row-offset down?). Gate and up share one fused matrix, gate first.
+  (def moe-projection ((p (list int)) (pl MoePlan) (x int) (which i64)) -> (list any)
+    (let* ((i (nth 3 p)) (i0 (nth 4 p)) (full (nth 5 p)) (d (nth 6 p)) (down (fx= which 2))
+           (name (cat "model.layers." (str (car p)) ".mlp.experts." (str (+ (nth 2 p) x))
+                      (cond (down ".down_proj") ((fx= which 0) ".gate_proj") (t ".up_proj")))))
+      (if down (list name d full 0 d i0 i (* x (moeplan-dscales pl)) (* 4 x (moeplan-dwords pl)) 0 t)
+        (list name full d i0 i 0 d (+ (* x (moeplan-gscales pl)) (* which i (/ d 128))) (* 4 x (moeplan-gwords pl)) (* which i) nil))))
+  ;; File offset of the bytes of row g, or nil when they leave the map.
+  (def row-offset ((st StoragePlan) (g int) (maplen int)) -> any
+    (let ((off (+ (storageplan-off st) (* g (storageplan-stride st)) (storageplan-col st))))
+      (if (<= (+ off (storageplan-bytes st)) maplen) off nil)))
+  ;; Rows of a strided upload that one 32 MiB staging buffer takes, or the error outside or wide.
+  (def strided-step ((st StoragePlan) (maplen int)) -> any
+    (let ((last (+ (storageplan-off st) (* (- (storageplan-rows st) 1) (storageplan-stride st)) (storageplan-col st))))
+      (cond ((> (+ last (storageplan-bytes st)) maplen) 'outside) ((> (storageplan-bytes st) 33554432) 'wide)
+            (t (/ 33554432 (storageplan-bytes st))))))
+  ;; Splits a read of n bytes at off into up to 4 parts of (buffer-offset file-offset length). Short reads stay whole.
+  (def read-parts ((off int) (n int)) -> (list any)
+    (if (< n 4194304) (list (list 0 off n)) (parts-from off n (m/ceil-div n 4) 0)))
+  ;; Parts of width w from position at on.
+  (def- parts-from ((off int) (n int) (w int) (at int)) -> (list any)
+    (if (>= at n) nil (cons (list at (+ off at) (min2 w (- n at))) (parts-from off n w (+ at w)))))
+  ;; Length of the next pipelined chunk of at most 32 MiB.
+  (def next-chunk ((n int) (done int)) -> int (min2 33554432 (- n done)))
+
+  ;; ---- permutations ----
+
+  ;; Places column i of each code behind the earlier columns of its group. Returns (identity? . permutation), -1 for a code
+  ;; that is no group, or -2 for a group with more than 128 columns. K columns in K / 128 groups fill every group.
+  (def- place ((gi str) (i i64) (k i64) (counts !i64-vec) (perm !i64-vec) (ident bool)) -> any
+    (if (fx= i k) (cons ident perm)
+      (let ((g (m/le-u32 gi i)))
+        (if (fx>= g (len counts)) -1
+          (let ((c (i64-vec-ref counts g)))
+            (if (fx>= c 128) -2
+              (place gi (fx+ i 1) k (put counts g (fx+ c 1)) (put perm (fx+ (fx* g 128) c) i)
+                     (and ident (fx= g (fxshr i 7))))))))))
+  ;; Permutation that sorts the columns of g_idx by group and keeps their order inside a group.
+  (def build-perm ((gi str)) -> any
+    (let ((k (fxshr (len gi) 2))) (place gi 0 k (i64-vec-make (fxshr k 7) 0) (i64-vec-make k 0) t)))
+  ;; True when every permuted column keeps the group that the first projection gave it.
+  (def perm-groups-match? ((perm i64-vec) (gi str) (i i64)) -> bool
+    (or (fx= i (len perm)) (and (fx= (m/le-u32 gi (i64-vec-ref perm i)) (fxshr i 7)) (perm-groups-match? perm gi (fx+ i 1)))))
+  ;; Elements i to n of the identity.
+  (def- ident-loop ((v !i64-vec) (i i64)) -> !i64-vec (if (fx= i (len v)) v (ident-loop (put v i i) (fx+ i 1))))
+  ;; Identity permutation of k columns.
+  (def identity-perm ((k i64)) -> i64-vec (ident-loop (i64-vec-make k 0) 0)))

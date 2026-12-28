@@ -1,0 +1,445 @@
+;;; tests/ml/rt_aln/cuda/cuda_awq_gptq_mock.aln -- Strict pure mock of the AWQ/GPTQ driver traits, and an interpreter for the
+;;; scenario text that the C oracle also reads. Both print the reply, the ordered driver tape and memory digests of a verb.
+;;;
+;;; The mock raises on what a driver may not see: any call after a fatal or refused status, an unknown handle, a free of
+;;; memory that it did not allocate or that queued work may still use, and a copy or launch outside known memory.
+
+(module cuda_awq_gptq_mock
+  (import cuda_awq_driver :as d)
+  (import cuda_awq_load :as l)
+  (import cuda_awq_math :as m)
+  (import cuda_awq_gptq :as g)
+  (import cuda_awq_plan :as p)
+  (import str :as s)
+  (export Mock mock-counts mock-live mock-hosts mock-events mock-log run-text run-lines World world-rt world-out world-with-out
+          world-with-rt new-world with-faults calm fnv)
+
+  ;; mem maps segment starts to bytes. live holds allocated device addresses, hosts staging buffers with their contents and
+  ;; busy one (stream . address) for each object that queued work may use. stop is dead or refused once a status forbids calls.
+  (struct Mock
+    (log (list str)) (faults (list any)) (counts (map str i64)) (next int) (mem (list any)) (exec bool) (ext int)
+    (live (list int)) (hosts (list any)) (pinned i64) (events (list int)) (busy (list any)) (shards (list any)) (sigs (list any)) (stop sym))
+
+  ;; ---- bookkeeping ----
+
+  ;; Raises the violation of a driver contract.
+  (def- broken! ((what str)) -> any (error (cat "[FAIL] mock: " what)))
+
+  ;; Fresh mock whose allocations start at next.
+  (def- new-mock ((next int)) -> Mock (make-mock nil nil (map) next nil nil 0 nil nil 0 nil nil nil nil 'none))
+  ;; Decimal text of an integer.
+  (def- dec ((v int)) -> str (str v))
+  ;; Appends one tape line.
+  (def- note ((x Mock) (line str)) -> Mock (mock-with-log x (cons line (mock-log x))))
+  ;; Injected status for the next call of op, 0 for none. A fault with number 0 hits every call.
+  (def- pick-fault ((fs (list any)) (op str) (n i64)) -> int
+    (cond ((null fs) 0) ((and (equal (car (car fs)) op) (or (= (nth 1 (car fs)) n) (= (nth 1 (car fs)) 0))) (nth 2 (car fs)))
+          (t (pick-fault (cdr fs) op n))))
+  ;; Counts a call of op, refuses it when an earlier status forbids calls, and returns (mock . status).
+  (def- enter ((x Mock) (op str)) -> (pair Mock int)
+    (if (not (eq (mock-stop x) 'none)) (broken! (cat "driver call " op " after a " (str (mock-stop x)) " status")))
+    (let* ((n (fx+ 1 (get-or (mock-counts x) op 0))) (rc (pick-fault (mock-faults x) op n))
+           (wait (or (equal op "sync") (equal op "evsync") (equal op "ctxsync")))
+           (stop (cond ((= rc 0) 'none) ((= rc 900) 'refused) ((or wait (d/sticky? rc)) 'fatal) (t 'none)))
+           (y (mock-with-counts x (put (mock-counts x) op n))))
+      (cons (mock-with-stop y (if (and (equal op "cap") (= rc 900)) 'none stop)) rc)))
+  ;; Value that a driver reports for a successful call. A fault named op= makes it lie; 424242 stands for 0.
+  (def- told ((x Mock) (op str) (v any)) -> any
+    (let ((w (pick-fault (mock-faults x) (cat op "=") (get-or (mock-counts x) op 0)))) (cond ((= w 0) v) ((= w 424242) 0) (t w))))
+  ;; The mock after a verb: a refusal is over, and the next verb may call again. A fatal status stays.
+  (def calm ((x Mock)) -> Mock (if (eq (mock-stop x) 'refused) (mock-with-stop x 'none) x))
+  ;; Another fault list with counting restarted and refusals forgotten.
+  (def with-faults ((x Mock) (fs (list any))) -> Mock (mock-with-counts (mock-with-faults (calm x) fs) (keep-events (mock-counts x))))
+  ;; Fresh counts that still number new events and buffers behind the old ones.
+  (def- keep-events ((c (map str i64))) -> (map str i64) (put (put (map) "events" (get-or c "events" 0)) "buffers" (get-or c "buffers" 0)))
+  ;; xs without v.
+  (def- without ((xs (list any)) (v any)) -> (list any)
+    (cond ((null xs) nil) ((equal (car xs) v) (cdr xs)) (t (cons (car xs) (without (cdr xs) v)))))
+  ;; Entries of busy that belong to another stream.
+  (def- other-streams ((xs (list any)) (stream int)) -> (list any)
+    (cond ((null xs) nil) ((= (car (car xs)) stream) (other-streams (cdr xs) stream)) (t (cons (car xs) (other-streams (cdr xs) stream)))))
+  ;; Entries of busy that name another object.
+  (def- other-objects ((xs (list any)) (v int)) -> (list any)
+    (cond ((null xs) nil) ((= (cdr (car xs)) v) (other-objects (cdr xs) v)) (t (cons (car xs) (other-objects (cdr xs) v)))))
+  ;; Marks an object as used by queued work of a stream.
+  (def- mark ((x Mock) (stream int) (v int)) -> Mock (mock-with-busy x (cons (cons stream v) (mock-busy x))))
+  ;; Raises when queued work may still use an object.
+  (def- idle! ((x Mock) (v int) (what str)) -> Mock
+    (if (fx= (len (other-objects (mock-busy x) v)) (len (mock-busy x))) x (broken! (cat what " " (dec v) " freed before a drain"))))
+  ;; Next allocation address behind n bytes, page-aligned with a guard page.
+  (def- bump ((x Mock) (n int)) -> Mock (mock-with-next x (+ (mock-next x) (* 4096 (/ (+ n 4095) 4096)) 4096)))
+
+  ;; ---- memory ----
+
+  ;; Segment that holds n bytes from a on, or nil.
+  (def- segment ((xs (list any)) (a int) (n int)) -> any
+    (cond ((null xs) nil) ((and (>= a (car (car xs))) (<= (+ a n) (+ (car (car xs)) (len (cdr (car xs)))))) (car xs)) (t (segment (cdr xs) a n))))
+  ;; n bytes of device memory at a.
+  (def- load ((x Mock) (a int) (n int)) -> str
+    (let ((g (segment (mock-mem x) a n)))
+      (if (null g) (broken! (cat "device read outside memory at " (dec a)))
+        (let ((o (m/fx (- a (car g))))) (sub (cdr g) o (fx+ o (m/fx n)))))))
+  ;; Segments with bytes b written at a.
+  (def- poke ((xs (list any)) (a int) (b str)) -> (list any)
+    (cond
+      ((null xs) (broken! (cat "device write outside memory at " (dec a))))
+      ((and (>= a (car (car xs))) (<= (+ a (len b)) (+ (car (car xs)) (len (cdr (car xs))))))
+       (let ((o (m/fx (- a (car (car xs))))) (old (cdr (car xs))))
+         (cons (cons (car (car xs)) (cat (sub old 0 o) b (sub old (fx+ o (len b)) (len old)))) (cdr xs))))
+      (t (cons (car xs) (poke (cdr xs) a b)))))
+  ;; Writes device memory. Without exec the mock has no memory and the write is dropped.
+  (def- store ((x Mock) (a int) (b str)) -> Mock (if (mock-exec x) (mock-with-mem x (poke (mock-mem x) a b)) x))
+  ;; n copies of byte v.
+  (def- fill-byte ((v i64) (n i64)) -> str (strbuf-to-str (fill-byte! (strbuf-new (fx+ n 16)) v n)))
+  ;; Appends n copies of byte v.
+  (def- fill-byte! ((b !strbuf) (v i64) (n i64)) -> !strbuf (if (fx= n 0) b (fill-byte! (strbuf-push-byte! b v) v (fx- n 1))))
+  ;; Adds a segment of n bytes.
+  (def- add-segment ((x Mock) (a int) (b str)) -> Mock (if (mock-exec x) (mock-with-mem x (cons (cons a b) (mock-mem x))) x))
+  ;; Contents of a staging buffer.
+  (def- host-data ((x Mock) (h int)) -> str
+    (let ((e (host-entry (mock-hosts x) h))) (if (null e) (broken! (cat "unknown staging buffer " (dec h))) (nth 2 e))))
+  ;; Entry (address name data) of a staging buffer, or nil.
+  (def- host-entry ((xs (list any)) (h int)) -> any (cond ((null xs) nil) ((= (car (car xs)) h) (car xs)) (t (host-entry (cdr xs) h))))
+  ;; Replaces the first bytes of a staging buffer. Queued work must not read it at that time.
+  (def- host-put ((x Mock) (h int) (b str)) -> Mock
+    (let ((e (host-entry (mock-hosts x) h)) (y (idle! x h "staging buffer reused: buffer")))
+      (if (null e) (broken! (cat "unknown staging buffer " (dec h))) (mock-with-hosts y (cons (list h (nth 1 e) b) (without (mock-hosts y) e))))))
+
+  ;; ---- shards ----
+
+  ;; n bytes of shard fd at off, or nil behind the end of the file. Shard i has descriptor 40 + i.
+  (def- file-bytes ((x Mock) (fd int) (off int) (n int)) -> any
+    (let ((e (nth (m/fx (- fd 40)) (mock-shards x))))
+      (if (> (+ off n) (car e)) nil (let ((o (m/fx off))) (sub (cdr e) o (fx+ o (m/fx n)))))))
+  ;; Reads each (buffer-offset file-offset length), which must be dense and in order.
+  (def- read-list ((x Mock) (fd int) (ps (list any)) (at int) (acc (list str))) -> any
+    (if (null ps) (string-join (reverse acc) "")
+      (let ((b (if (= (car (car ps)) at) (file-bytes x fd (nth 1 (car ps)) (nth 2 (car ps))) (broken! "read parts are not dense"))))
+        (if (null b) nil (read-list x fd (cdr ps) (+ at (nth 2 (car ps))) (cons b acc))))))
+  ;; Reads rows of n bytes at a stride.
+  (def- read-strided ((x Mock) (fd int) (off int) (stride int) (n int) (rows int) (acc (list str))) -> any
+    (if (= rows 0) (string-join (reverse acc) "")
+      (let ((b (file-bytes x fd off n))) (if (null b) nil (read-strided x fd (+ off stride) stride n (- rows 1) (cons b acc))))))
+
+  ;; ---- kernels ----
+
+  ;; Hexadecimal text of bytes i to n.
+  (def- hex ((b str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx= i n) (string-join (reverse acc) "")
+      (let ((v (byte b i)) (h "0123456789abcdef"))
+        (hex b (fx+ i 1) n (cons (cat (sub h (fxshr v 4) (fx+ 1 (fxshr v 4))) (sub h (fxand v 15) (fx+ 1 (fxand v 15)))) acc)))))
+  ;; Hexadecimal text of launch arguments, each behind a space.
+  (def- hex-args ((as (list str))) -> str (if (null as) "" (cat " " (hex (car as) 0 (len (car as)) nil) (hex-args (cdr as)))))
+  ;; Unsigned value of little-endian bytes.
+  (def- word ((b str)) -> int (if (fx= (len b) 8) (+ (m/le-u32 b 0) (* 4294967296 (m/le-u32 b 1))) (m/le-u32 b 0)))
+  ;; Values of launch arguments.
+  (def- words ((as (list str))) -> (list int) (if (null as) nil (cons (word (car as)) (words (cdr as)))))
+  ;; Bytes at an optional pointer, "" for 0.
+  (def- opt ((x Mock) (a int) (n int)) -> str (if (= a 0) "" (load x a n)))
+  ;; Writes one row of groups rows at a stride. part takes the row out of dense bytes.
+  (def- store-rows ((x Mock) (a int) (stride int) (b str) (w i64) (i i64)) -> Mock
+    (if (fx= (fx* i w) (len b)) x (store-rows (store x (+ a (* i stride)) (sub b (fx* i w) (fx* (fx+ i 1) w))) a stride b w (fx+ i 1))))
+  ;; Zero points of groups g to groups.
+  (def- all-zeros ((gptq bool) (qz str) (n i64) (g i64) (groups i64) (bias i64)) -> str
+    (if (fx= g groups) "" (cat (m/repack-zeros gptq qz n g bias) (all-zeros gptq qz n (fx+ g 1) groups bias))))
+  ;; Runtime dtype of a scale code.
+  (def- scale-dtype ((code int)) -> i64 (cond ((= code 0) 0) ((= code 1) 8) (t 7)))
+  ;; Weight repack: a is (qw packed N K row) or, for GPTQ, (qw perm packed N K row).
+  (def- do-weights ((x Mock) (gptq bool) (qw int) (perm int) (a (list int))) -> Mock
+    (let* ((n (nth 1 a)) (k (nth 2 a)))
+      (store x (+ (car a) (* 4 (nth 3 a) (/ k 8))) (m/repack-weights gptq (load x qw (/ (* n k) 2)) (opt x perm (* 4 k)) (m/fx n) (m/fx k)))))
+  ;; Scale and zero repack: a is (qz sc sdt scales zeros N G bias? total row).
+  (def- do-scales ((x Mock) (gptq bool) (a (list int)) (bias int) (total int) (row int)) -> Mock
+    (let* ((n (m/fx (nth 5 a))) (g (m/fx (nth 6 a))) (dt (scale-dtype (nth 2 a))) (w (if (fx= dt 0) 4 2)))
+      (store-rows (store-rows x (+ (nth 3 a) (* 4 row)) (* 4 total) (m/repack-scales (load x (nth 1 a) (* w n g)) dt 0 (fx* n g)) (fx* 4 n) 0)
+                  (+ (nth 4 a) row) total (all-zeros gptq (load x (car a) (/ (* n g) 2)) n 0 g (m/fx bias)) n 0)))
+  ;; GEMM or GEMV: x, packed, scales, zeros, residual, out, M, N, K, output is f32, input is f32.
+  (def- do-gemm ((x Mock) (px int) (pk int) (sc int) (zr int) (res int) (out int) (mm int) (n int) (k int) (o32 int) (i32 bool)) -> Mock
+    (store x out
+      (m/gemm-w4 (load x px (* mm k (if i32 4 2))) (if i32 0 8) (load x pk (* 4 (m/packed-words n k))) (load x sc (* 4 n (/ k 128)))
+                 (load x zr (* n (/ k 128))) (opt x res (* 2 mm n)) (m/fx mm) (m/fx n) (m/fx k) (= o32 1))))
+  ;; Applies kernel idx to memory through the host reference. The KV writer has no exact host form and writes nothing.
+  (def- run-kernel ((x Mock) (idx i64) (a (list int))) -> Mock
+    (case idx
+      ((0) (do-weights x nil (car a) 0 (cdr a)))
+      ((1) (do-scales x nil a 0 (nth 7 a) (nth 8 a)))
+      ((2) (do-weights x t (car a) (nth 1 a) (cddr a)))
+      ((3) (do-scales x t a (nth 7 a) (nth 8 a) (nth 9 a)))
+      ((4) (let ((w (if (= (nth 5 a) 1) 4 2)) (n (* (nth 3 a) (nth 4 a))))
+             (store x (nth 1 a) (m/permute-rows (load x (car a) (* w n)) (load x (nth 2 a) (* 4 (nth 4 a))) (m/fx (nth 3 a)) (m/fx (nth 4 a)) w))))
+      ((5) (let* ((n (nth 5 a)) (k (nth 6 a)) (g (/ k 128)))
+             (store x (nth 4 a) (m/dequant-w4 (load x (car a) (* 4 (m/packed-words n k))) (load x (nth 1 a) (* 4 n g)) (load x (nth 2 a) (* n g))
+                                              (opt x (nth 3 a) (* 4 k)) (m/fx n) (m/fx k) (= (nth 7 a) 1)))))
+      ((6) (store x (nth 1 a) (m/group-sums (load x (car a) (* 2 (nth 2 a) (nth 3 a))) (m/fx (nth 2 a)) (m/fx (nth 3 a)))))
+      ((7) (do-gemm x (car a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) 1 (nth 6 a) (nth 7 a) (nth 8 a) nil))
+      ((8 9 10) (do-gemm x (car a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 5 a) (nth 6 a) (nth 9 a) (nth 10 a) (nth 11 a) (nth 12 a) nil))
+      ((11) (do-gemm x (car a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a) (nth 7 a) (nth 8 a) (nth 9 a) t))
+      (else x)))
+  ;; Marks each live allocation that a launch names.
+  (def- mark-all ((x Mock) (stream int) (vs (list int))) -> Mock
+    (cond ((null vs) x) ((member (car vs) (mock-live x)) (mark-all (mark x stream (car vs)) stream (cdr vs))) (t (mark-all x stream (cdr vs)))))
+
+  ;; ---- traits ----
+
+  (impl (d/CudaDriver Mock)
+    (def capture-state ((x Mock) (stream int)) -> (tuple Mock int any)
+      (let ((e (enter (note x (cat "cap s" (dec stream))) "cap"))) (vec (car e) (cdr e) (mock-ext x))))
+    (def stream-sync ((x Mock) (stream int)) -> (tuple Mock int any)
+      (let* ((e (enter (note x (cat "sync s" (dec stream))) "sync")) (y (car e)))
+        (vec (if (= (cdr e) 0) (mock-with-busy y (other-streams (mock-busy y) stream)) y) (cdr e) nil)))
+    (def ctx-sync ((x Mock)) -> (tuple Mock int any)
+      (let ((e (enter (note x "ctxsync") "ctxsync"))) (vec (if (= (cdr e) 0) (mock-with-busy (car e) nil) (car e)) (cdr e) nil)))
+    (def mem-alloc ((x Mock) (nbytes int)) -> (tuple Mock int any)
+      (let* ((e (enter x "alloc")) (rc (cdr e)) (y (car e)) (a (mock-next y)))
+        (if (not (= rc 0)) (vec (note y (cat "alloc " (dec nbytes) " !" (dec rc))) rc nil)
+          (vec (add-segment (bump (mock-with-live (note y (cat "alloc " (dec nbytes) " @" (dec a))) (cons a (mock-live y))) nbytes) a
+                            (if (mock-exec y) (fill-byte 170 (m/fx nbytes)) ""))
+               0 (told y "alloc" (if (> a 9223372036854775807) (- a 18446744073709551616) a))))))
+    (def mem-free ((x Mock) (addr int)) -> (tuple Mock int any)
+      (if (not (member addr (mock-live x))) (broken! (cat "free of unknown address " (dec addr))))
+      (let ((e (enter (note (idle! x addr "address") (cat "free @" (dec addr))) "free")))
+        (vec (if (= (cdr e) 0) (mock-with-live (car e) (without (mock-live (car e)) addr)) (car e)) (cdr e) nil)))
+    (def host-alloc ((x Mock) (nbytes int) (pinned bool)) -> (tuple Mock int any)
+      (let* ((e (enter (count-buffer x) (if pinned "pin" "heap"))) (y (car e)) (rc (cdr e)) (n (mock-pinned y)) (h (if pinned (+ 8796093022208 n) (+ 35184372088832 (* 4096 (get-or (mock-counts y) "buffers" 0))))))
+        (if (not (= rc 0)) (vec (note y (cat (if pinned "pin " "~heap ") (dec nbytes) " !")) rc nil)
+          (let ((z (mock-with-hosts (note y (cat (if pinned "pin " "~heap ") (dec nbytes))) (cons (list h (if pinned (cat "pin" (str n)) "heap") "") (mock-hosts y)))))
+            (vec (if pinned (mock-with-pinned z (fx+ n 1)) z) 0 (told y (if pinned "pin" "heap") h))))))
+    (def host-free ((x Mock) (host int) (pinned bool)) -> (tuple Mock int any)
+      (let* ((h (host-entry (mock-hosts x) host)) (y (idle! x host "staging buffer")))
+        (if (null h) (broken! (cat "free of unknown staging buffer " (dec host))))
+        (let ((e (enter (note y (if pinned (cat "unpin " (nth 1 h)) "~unheap")) "hostfree")))
+          (vec (if (= (cdr e) 0) (mock-with-hosts (car e) (without (mock-hosts (car e)) h)) (car e)) (cdr e) nil))))
+    (def memcpy-h2d ((x Mock) (dst int) (host int) (nbytes int) (stream int)) -> (tuple Mock int any)
+      (let* ((h (host-entry (mock-hosts x) host)) (data (host-data x host))
+             (e (enter (note x (cat "h2d @" (dec dst) " " (nth 1 h) " " (dec nbytes) " s" (dec stream))) "h2d")))
+        (if (not (= (len data) nbytes)) (broken! "copy size differs from the staged bytes"))
+        (vec (if (= (cdr e) 0) (mark (mark-all (store (car e) dst data) stream (list dst)) stream host) (car e)) (cdr e) nil)))
+    (def memcpy-d2h ((x Mock) (host int) (src int) (nbytes int) (stream int)) -> (tuple Mock int any)
+      (let* ((e (enter (note x (cat "d2h @" (dec src) " " (dec nbytes) " s" (dec stream))) "d2h"))
+             (data (if (mock-exec x) (load x src nbytes) (m/i64s->le32 (group-codes (i64-vec-make (m/fx (/ nbytes 4)) 0) 0)))))
+        (vec (if (= (cdr e) 0) (mark (host-put (car e) host data) stream host) (car e)) (cdr e) nil)))
+    (def memset-d32 ((x Mock) (dst int) (value int) (count int) (stream int)) -> (tuple Mock int any)
+      (let ((e (enter (note x (cat "memset @" (dec dst) " " (dec value) " " (dec count) " s" (dec stream))) "memset")))
+        (vec (if (and (= (cdr e) 0) (mock-exec x)) (store (car e) dst (fill-byte 0 (m/fx (* 4 count)))) (car e)) (cdr e) nil)))
+    (def event-create ((x Mock)) -> (tuple Mock int any)
+      (let* ((e (enter x "evnew")) (y (car e)) (rc (cdr e)) (n (fx+ 1 (get-or (mock-counts y) "events" 0))) (z (note y (if (= rc 0) "evnew" "evnew !"))))
+        (if (= rc 0) (vec (mock-with-events (mock-with-counts z (put (mock-counts z) "events" n)) (cons (+ 700 n) (mock-events z))) 0 (told y "evnew" (+ 700 n))) (vec z rc nil))))
+    (def event-record ((x Mock) (event int) (stream int)) -> (tuple Mock int any)
+      (let ((e (enter (note (known-event! x event) (cat "evrec e" (dec event) " s" (dec stream))) "evrec")))
+        (vec (if (= (cdr e) 0) (mock-with-busy (car e) (cons (cons (- 0 event) (cdr (car (mock-busy (car e))))) (mock-busy (car e)))) (car e)) (cdr e) nil)))
+    (def event-sync ((x Mock) (event int)) -> (tuple Mock int any)
+      (let* ((e (enter (note (known-event! x event) (cat "evsync e" (dec event))) "evsync")) (y (car e)))
+        (vec (if (= (cdr e) 0) (mock-with-busy y (settle-event (mock-busy y) event)) y) (cdr e) nil)))
+    (def event-destroy ((x Mock) (event int)) -> (tuple Mock int any)
+      (let ((e (enter (note (known-event! x event) (cat "evdel e" (dec event))) "evdel")))
+        (vec (if (= (cdr e) 0) (mock-with-events (car e) (without (mock-events (car e)) event)) (car e)) (cdr e) nil)))
+    (def module-load ((x Mock) (ptx str)) -> (tuple Mock int any)
+      (let ((e (enter (note x "load") "load")) )
+        (vec (mock-with-sigs (car e) (signatures ptx (l/kernel-names))) (cdr e) (told (car e) "load" 500))))
+    (def module-function ((x Mock) (mod int) (name str)) -> (tuple Mock int any)
+      (let ((e (enter (note x (cat "fn " name)) "fn"))) (vec (car e) (cdr e) (told (car e) "fn" (+ 600 (index-of (l/kernel-names) name 0))))))
+    (def module-unload ((x Mock) (mod int)) -> (tuple Mock int any)
+      (if (not (= mod 500)) (broken! "unload of an unknown module"))
+      (let ((e (enter (note x "unload") "unload"))) (vec (car e) (cdr e) nil)))
+    (def launch-kernel ((x Mock) (fn int) (grid (list int)) (block (list int)) (shared int) (stream int) (args (list str))) -> (tuple Mock int any)
+      (let* ((idx (m/fx (- fn 600))) (name (nth idx (l/kernel-names)))
+             (line (cat "launch " name " " (dims grid) (dims block) (dec shared) " s" (dec stream) (hex-args args))) (e (enter (note x line) "launch")) (y (car e)))
+        (if (not (equal (nth idx (mock-sigs x)) (cons (car block) (sizes args)))) (broken! (cat "launch of " name " does not match its PTX parameters")))
+        (vec (if (= (cdr e) 0) (mark-all (if (mock-exec y) (run-kernel y idx (words args)) y) stream (words args)) y) (cdr e) nil)))
+    (def graph-scratch ((x Mock) (graph int) (stream int) (nbytes int)) -> (tuple Mock int any)
+      (let* ((e (enter (note x (cat "gws g" (dec graph) " s" (dec stream) " " (dec nbytes))) "gws")) (y (car e)) (a (mock-next y)))
+        (if (not (= (cdr e) 0)) (vec y (cdr e) nil)
+          (vec (add-segment (bump y nbytes) a (if (mock-exec y) (fill-byte 170 (m/fx nbytes)) "")) 0 (told y "gws" a)))))
+    (def prepare-peer ((x Mock) (family str)) -> (tuple Mock int any)
+      (let ((e (enter (note x (cat "peer " family)) "peer"))) (vec (car e) (cdr e) nil))))
+
+  (impl (d/AwqHost Mock)
+    (def host-read ((x Mock) (host int) (nbytes int)) -> (tuple Mock int any)
+      (vec (idle! x host "staging buffer read, not") 0 (host-data x host)))
+    (def host-write ((x Mock) (host int) (data str)) -> (tuple Mock int any) (vec (host-put x host data) 0 nil))
+    (def shard-size ((x Mock) (fd int)) -> (tuple Mock int any) (vec x 0 (car (nth (m/fx (- fd 40)) (mock-shards x)))))
+    (def shard-parts ((x Mock) (fd int) (host int) (parts (list any))) -> (tuple Mock int any)
+      (let* ((e (enter x "read")) (b (if (= (cdr e) 0) (read-list x fd parts 0 nil) nil))) (if (null b) (vec (car e) 5 nil) (vec (host-put (car e) host b) 0 nil))))
+    (def shard-rows ((x Mock) (fd int) (host int) (off int) (stride int) (nbytes int) (rows int)) -> (tuple Mock int any)
+      (let* ((e (enter x "read")) (b (if (= (cdr e) 0) (read-strided x fd off stride nbytes rows nil) nil)))
+        (if (null b) (vec (car e) 5 nil) (vec (host-put (car e) host b) 0 nil))))
+    (def shard-bytes ((x Mock) (fd int) (off int) (nbytes int)) -> (tuple Mock int any)
+      (let* ((e (enter x "read")) (b (if (= (cdr e) 0) (file-bytes x fd off nbytes) nil))) (vec (car e) (if (null b) 5 0) b))))
+
+  ;; Sizes of launch arguments.
+  (def- sizes ((as (list str))) -> (list i64) (if (null as) nil (cons (len (car as)) (sizes (cdr as)))))
+  ;; Parameter sizes declared from i on, up to the end of a parameter list.
+  (def- param-sizes ((ptx str) (i i64) (end i64)) -> (list i64)
+    (let ((at (string-find ptx ".param ." i)))
+      (if (or (fx< at 0) (fx> at end)) nil (cons (if (equal (sub ptx (fx+ at 9) (fx+ at 11)) "64") 8 4) (param-sizes ptx (fx+ at 9) end)))))
+  ;; Threads in a block and parameter sizes of each kernel, as the module text declares them.
+  (def- signatures ((ptx str) (names (list str))) -> (list any)
+    (if (null names) nil
+      (let* ((at (string-find ptx (cat "entry " (car names) "(") 0)) (end (if (fx< at 0) (broken! (cat "module lacks " (car names))) (string-find ptx ")" at)))
+             (m (fx+ 9 (string-find ptx ".maxntid " end))))
+        (cons (cons (int (sub ptx m (string-find ptx "," m))) (param-sizes ptx at end)) (signatures ptx (cdr names))))))
+  ;; Numbers one more staging buffer, so that no address comes back.
+  (def- count-buffer ((x Mock)) -> Mock (mock-with-counts x (put (mock-counts x) "buffers" (fx+ 1 (get-or (mock-counts x) "buffers" 0)))))
+  ;; Raises for an event that the mock did not create.
+  (def- known-event! ((x Mock) (event int)) -> Mock (if (member event (mock-events x)) x (broken! (cat "unknown event " (dec event)))))
+  ;; Drops what an event guarded: its own entry and the stream entry of the same buffer.
+  (def- settle-event ((xs (list any)) (event int)) -> (list any) (let ((v (event-object xs event))) (if (= v 0) xs (other-objects xs v))))
+  ;; Buffer that an event guards, or 0.
+  (def- event-object ((xs (list any)) (event int)) -> int (cond ((null xs) 0) ((= (car (car xs)) (- 0 event)) (cdr (car xs))) (t (event-object (cdr xs) event))))
+  ;; Position of a name.
+  (def- index-of ((xs (list str)) (v str) (i i64)) -> i64 (cond ((null xs) (broken! (cat "unknown kernel " v))) ((equal (car xs) v) i) (t (index-of (cdr xs) v (fx+ i 1)))))
+  ;; Three dimensions, each with a space behind it.
+  (def- dims ((xs (list int))) -> str (if (null xs) "" (cat (dec (car xs)) " " (dims (cdr xs)))))
+  ;; Group of each column, the g_idx of an unpermuted tensor.
+  (def- group-codes ((v !i64-vec) (i i64)) -> !i64-vec (if (fx= i (len v)) v (group-codes (put v i (fxshr i 7)) (fx+ i 1))))
+
+  ;; ---- scenario text ----
+
+  ;; Next state of the fill generator, and its value in the upper 24 bits.
+  (def- rng ((r i64)) -> i64 (fxand (fx+ (fx* r 1664525) 1013904223) 4294967295))
+  ;; Words of a fill: s and f are dyadic f32 values, i the group of a column.
+  (def- fill-words! ((v !i64-vec) (kind i64) (r i64) (i i64)) -> !i64-vec
+    (if (fx= i (len v)) v
+      (let* ((q (rng r)) (x (fxshr q 8)))
+        (fill-words! (put v i (cond ((fx= kind 115) (f64->f32-bits (f64/ (f64 (fx+ 1 (fxmod x 15))) 16.0))) ((fx= kind 102) (f64->f32-bits (f64/ (f64 (fx- (fxmod x 17) 8)) 4.0)))
+                                    ((fx= kind 105) (fxshr i 7)) (t i)))
+                     kind q (fx+ i 1)))))
+  ;; Half words of a fill: h is f16, b and e are bf16.
+  (def- fill-halves! ((b !strbuf) (kind i64) (r i64) (n i64)) -> !strbuf
+    (if (fx= n 0) b
+      (let* ((q (rng r)) (q2 (rng q)) (x (fxshr q 8))
+             (v (cond ((fx= kind 104) (fxor (fxshl (fx+ 9 (fxmod x 6)) 10) (fxshl (fxand (fxshr q2 8) 15) 6)))
+                      ((fx= kind 98) (m/f32->bf16-bits (f64->f32-bits (f64/ (f64 (fx- (fxmod x 17) 8)) 4.0))))
+                      (t (m/f32->bf16-bits (f64->f32-bits (f64/ (f64 (fx+ 1 (fxmod x 15))) 16.0)))))))
+        (fill-halves! (strbuf-push-byte! (strbuf-push-byte! b (fxand v 255)) (fxshr v 8)) kind (if (fx= kind 104) q2 q) (fx- n 1)))))
+  ;; Bytes of a fill: r is random and z a zero point up to 16.
+  (def- fill-bytes! ((b !strbuf) (kind i64) (r i64) (n i64)) -> !strbuf
+    (if (fx= n 0) b
+      (let* ((q (rng r)) (x (fxshr q 8))) (fill-bytes! (strbuf-push-byte! b (if (fx= kind 114) (fxand x 255) (fxmod x 17))) kind q (fx- n 1)))))
+  ;; Shuffles elements below i.
+  (def- shuffle! ((v !i64-vec) (r i64) (i i64)) -> !i64-vec
+    (if (fx<= i 1) v
+      (let* ((q (rng r)) (j (fxmod (fxshr q 8) i)) (a (i64-vec-ref v (fx- i 1))) (b (i64-vec-ref v j))) (shuffle! (put (put v (fx- i 1) b) j a) q (fx- i 1)))))
+  ;; Constant words with word odd replaced.
+  (def- const-words! ((v !i64-vec) (w i64) (odd i64) (i i64)) -> !i64-vec
+    (if (fx= i (len v)) v (const-words! (put v i (if (fx= i odd) 305419896 w)) w odd (fx+ i 1))))
+  ;; Value of hexadecimal digits from i on.
+  (def- hex-value ((x str) (i i64) (acc i64)) -> i64
+    (if (fx= i (len x)) acc (let ((c (byte x i))) (hex-value x (fx+ i 1) (fx+ (fx* acc 16) (if (fx< c 58) (fx- c 48) (fx- c 87)))))))
+  ;; n bytes of a fill specification: one letter and a seed, as the oracle defines them.
+  (def- fill ((spec str) (n i64)) -> str
+    (let* ((kind (byte spec 0))
+           (arg (sub spec 1 (len spec)))
+           (words (/ n 4))
+           (seed (if (or (fx= kind 119) (fx= (len arg) 0)) 0 (int arg)))
+           (r (fxand (fx+ (fx* seed 2654435761) 12345) 4294967295)))
+      (cond
+        ((fx= kind 45) (fill-byte 0 n))
+        ((or (fx= kind 114) (fx= kind 122)) (strbuf-to-str (fill-bytes! (strbuf-new (fx+ n 16)) kind r n)))
+        ((or (fx= kind 104) (fx= kind 98) (fx= kind 101))
+         (strbuf-to-str (fill-halves! (strbuf-new (fx+ n 16)) kind r (/ n 2))))
+        ((fx= kind 119) (m/i64s->le32 (const-words! (i64-vec-make words 0) (hex-value arg 0 0) -1 0)))
+        ((fx= kind 120) (m/i64s->le32 (const-words! (i64-vec-make words 0) 2004318071 seed 0)))
+        ((or (fx= kind 103) (fx= kind 112)) (m/i64s->le32 (shuffle! (fill-words! (i64-vec-make words 0) (if (fx= kind 103) 105 107) r 0) r words)))
+        (t (m/i64s->le32 (fill-words! (i64-vec-make words 0) kind r 0))))))
+
+  ;; Interpreter state. files collects shards and header entries until the first verb opens the checkpoint.
+  (struct World (rt (d/Rt Mock)) (shards (list any)) (entries (list any)) (open bool) (out (list str)))
+  ;; World of a new case: an sm_90 device with 132 SMs and stream 7.
+  (def new-world () -> World
+    (make-world (d/make-rt (new-mock 4294967296) (d/open-session (d/make-device t t nil 90 132) 7)) nil nil nil nil))
+  ;; World with another driver state.
+  (def- with-mock ((w World) (x Mock)) -> World (world-with-rt w (d/make-rt x (d/rt-s (world-rt w)))))
+  ;; World with another session.
+  (def- with-s ((w World) (q d/Session)) -> World (world-with-rt w (d/with-session (world-rt w) q)))
+  ;; Integer token i.
+  (def- num ((a (list str)) (i i64)) -> int (int (nth i a)))
+  ;; Writes a fill into shard bytes when it fits.
+  (def- fill-shard ((e any) (sh p/Shard) (lo int) (hi int) (spec str)) -> any
+    (let ((o (m/fx (+ (p/shard-dataoff sh) lo))) (n (m/fx (- hi lo))))
+      (if (or (fx< n 0) (fx> (fx+ o n) (len (cdr e)))) e (cons (car e) (cat (sub (cdr e) 0 o) (fill spec n) (sub (cdr e) (fx+ o n) (len (cdr e))))))))
+  ;; xs with element i replaced.
+  (def- replace ((xs (list any)) (i i64) (v any)) -> (list any) (if (fx= i 0) (cons v (cdr xs)) (cons (car xs) (replace (cdr xs) (fx- i 1) v))))
+  ;; Set-up lines about the device and the session.
+  (def- setup-session ((w World) (op str) (a (list str))) -> any
+    (let ((q (d/rt-s (world-rt w))) (x (d/rt-drv (world-rt w))))
+      (cond
+        ((equal op "dev")
+         (let ((arch (nth 4 a)))
+           (with-s w (d/open-session (d/make-device (= (num a 1) 1) (= (num a 2) 1) (= (num a 3) 1) (if (s/starts-with arch "sm_") (int (sub arch 3 (len arch))) 0) (num a 5)) (num a 6)))))
+        ((equal op "graph") (with-s w (d/session-with-graph (d/session-with-capturing q (not (= (num a 1) 0))) (num a 1))))
+        ((equal op "aux") (with-s w (d/session-with-extra q (list (num a 1) (num a 2)))))
+        ((equal op "poison") (with-s w (d/rt-s (d/poison! (world-rt w) 1))))
+        ((equal op "base") (with-mock w (mock-with-next x (num a 1))))
+        ((equal op "exec") (with-mock w (mock-with-exec x t)))
+        ((equal op "ext") (with-mock w (mock-with-ext x (num a 1))))
+        ((equal op "fault") (with-mock w (if (equal (nth 1 a) "clear") (with-faults x nil) (mock-with-faults x (append (mock-faults x) (list (list (nth 1 a) (num a 2) (num a 3))))))))
+        (t nil))))
+  ;; Set-up lines about tensors and checkpoints.
+  (def- setup-data ((w World) (op str) (a (list str))) -> any
+    (let ((x (d/rt-drv (world-rt w))))
+      (cond
+        ((equal op "slot")
+         (let* ((y (d/register-slot (world-rt w) (num a 1) (num a 2) (num a 3) (num a 4) (num a 5))) (z (d/rt-drv (d/step-rt y))))
+           (if (not (null (d/step-err y))) (error (cat "slot refused: " (d/rterr-msg (d/step-err y)))))
+           (with-mock (world-with-rt w (d/step-rt y))
+             (if (mock-exec z) (add-segment z (num a 5) (if (fx> (len a) 6) (fill (nth 6 a) (m/fx (num a 4))) (fill-byte 170 (m/fx (num a 4))))) z))))
+        ((equal op "shard")
+         (let ((i (len (world-shards w))))
+           (world-with-shards (with-mock w (mock-with-shards x (append (mock-shards x) (list (cons (num a 3) (fill-byte 0 (m/fx (num a 1))))))))
+             (append (world-shards w) (list (p/make-shard (fx+ 40 i) (num a 1) (num a 2)))))))
+        ((equal op "tensor")
+         (let* ((i (m/fx (num a 6))) (w1 (world-with-entries w (cons (list (nth 1 a) (nth 2 a) (num a 3) (num a 4) (num a 5) i (num a 7) (num a 8)) (world-entries w)))))
+           (if (fx< (len a) 10) w1
+             (with-mock w1 (mock-with-shards x (replace (mock-shards x) i (fill-shard (nth i (mock-shards x)) (nth i (world-shards w)) (num a 7) (num a 8) (nth 9 a))))))))
+        (t nil))))
+  ;; Opens the checkpoint of a case as file 1.
+  (def- open-file ((w World)) -> World
+    (if (or (world-open w) (null (world-shards w))) w
+      (let ((y (l/register-file (world-rt w) 1 (world-shards w) (reverse (world-entries w)))))
+        (if (not (null (d/step-err y))) (error (d/rterr-msg (d/step-err y))) (world-with-open (world-with-rt w (d/step-rt y)) t)))))
+  ;; Wire token: $n is tensor n and %f the checkpoint.
+  (def- wire ((tok str)) -> str (cond ((equal tok "%f") "1") ((fx= (byte tok 0) 36) (sub tok 1 (len tok))) (t tok)))
+  ;; Wire tokens of a line.
+  (def- wires ((xs (list str))) -> (list str) (if (null xs) nil (cons (wire (car xs)) (wires (cdr xs)))))
+  ;; Reply line of a step.
+  (def- reply ((x (d/Step Mock))) -> str
+    (let ((e (d/step-err x)))
+      (cond ((not (null e)) (cat "err " (d/rterr-code e) " " (d/rterr-msg e))) ((eq (d/step-val x) 'none) "none") ((equal (d/step-val x) "") "ok") (t (cat "ok " (str (d/step-val x)))))))
+  ;; Runs a verb and appends its reply, its tape and the session counters.
+  (def- run-verb ((w0 World) (a (list str))) -> World
+    (let* ((w (open-file w0)) (r (world-rt w)) (before (d/session-launches (d/rt-s r))) (drv (d/rt-drv r))
+           (clean (calm drv))
+           (x (g/dispatch! (d/make-rt (mock-with-log clean nil) (d/rt-s r)) (nth 1 a) (wires (cddr a)))) (r1 (d/step-rt x)) (q (d/rt-s r1)))
+      (world-with-rt
+        (world-with-out w
+          (cons (cat "st p" (if (d/session-poison q) "1" "0") " l" (str (- (d/session-launches q) before)) " t" (str (d/session-tensors q)) " b" (str (d/session-bytes q)))
+                (append (mock-log (d/rt-drv r1)) (cons (reply x) (world-out w)))))
+        r1)))
+  ;; FNV-1a digest of bytes i on.
+  (def fnv ((b str) (i i64) (h int)) -> int
+    (if (fx= i (len b)) h (fnv b (fx+ i 1) (u64-and (* (u64-xor h (byte b i)) 1099511628211) 18446744073709551615))))
+  ;; Digest and first 32 bytes of device memory.
+  (def- dump-line ((x Mock) (a int) (n int)) -> str
+    (let* ((b (load x a n)) (h (fnv b 0 14695981039346656037)) (be (reverse-bytes (m/le-bytes h 8))))
+      (cat "mem " (hex be 0 8 nil) " " (hex b 0 (if (fx< (len b) 32) (len b) 32) nil))))
+  ;; Bytes in reverse order.
+  (def- reverse-bytes ((b any)) -> str (string-join (reverse-loop (str b) 0 nil) ""))
+  ;; Single bytes from i on, last first.
+  (def- reverse-loop ((b str) (i i64) (acc (list str))) -> (list str) (if (fx= i (len b)) acc (reverse-loop b (fx+ i 1) (cons (sub b i (fx+ i 1)) acc))))
+  ;; Runs one line.
+  (def- run-line ((w World) (line str)) -> World
+    (let ((a (s/split-char line 32)))
+      (cond
+        ((fx= (len line) 0) w)
+        ((equal (car a) "case") (world-with-out (new-world) (cons line (world-out w))))
+        ((equal (car a) "verb") (run-verb w a))
+        ((equal (car a) "dump") (world-with-out w (cons (dump-line (d/rt-drv (world-rt w)) (num a 1) (num a 2)) (world-out w))))
+        (t (let* ((u (setup-session w (car a) a)) (v (if (null u) (setup-data w (car a) a) u))) (if (null v) (error (cat "unknown scenario line: " line)) v))))))
+  ;; Runs lines from a world on.
+  (def run-lines ((w World) (xs (list str))) -> World (if (null xs) w (run-lines (run-line w (car xs)) (cdr xs))))
+  ;; Lines that the C oracle also prints. A leading ~ marks heap staging, which C takes from malloc.
+  (def tape-only ((xs (list str)) (acc (list str))) -> (list str)
+    (cond ((null xs) acc) ((s/starts-with (car xs) "~") (tape-only (cdr xs) acc)) (t (tape-only (cdr xs) (cons (car xs) acc)))))
+  ;; Runs scenario text and returns the output lines in order, without heap staging.
+  (def run-text ((text str)) -> (list str) (tape-only (world-out (run-lines (new-world) (s/split-lines text))) nil)))

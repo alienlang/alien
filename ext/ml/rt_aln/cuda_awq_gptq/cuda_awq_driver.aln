@@ -1,0 +1,372 @@
+;;; ext/ml/rt_aln/cuda_awq_gptq/cuda_awq_driver.aln -- Driver traits, session state and the one CUDA gate of the
+;;; Pure-Alien AWQ/GPTQ CUDA runtime core, which is ready for Phase-3 router and native driver wiring.
+;;;
+;;; The runtime replaces ext/ml/rt_cuda_awq_gptq.h. It holds no function pointer and no stored closure: a native driver,
+;;; or a mock, implements CudaDriver and AwqHost for its own state type, and the compiler resolves each call. The effect
+;;; variable !e of the traits lets a mock stay pure while a native driver uses FFI.
+;;;
+;;; Every method returns #(driver status value). Status is a CUresult, 0 for success. Device and host addresses are exact
+;;; unsigned 64-bit integers above 0, and an address that a driver returns as a negative i64 is read as unsigned. Streams,
+;;; events, modules, functions and tensor handles are opaque integers in (0, 2^60).
+;;;
+;;; Safety rules, all enforced by cu:
+;;;   - A sticky CUDA status, or any failed wait except 900, poisons the session. A poisoned session makes no driver call.
+;;;   - Status 900 means that a stream capture refused the call. The verb makes no further driver call after it.
+;;;   - The first fatal status stays in the session, and the first error of a verb is what the verb returns.
+;;;   - A buffer that queued work may still use is freed only after a successful drain. If that drain is refused, the
+;;;     buffer becomes an orphan of the session, and the next successful join frees it. A buffer that the driver fails to
+;;;     free becomes one too. A poisoned session abandons everything to the teardown of its context.
+
+(module cuda_awq_driver
+  (import cuda_awq_math :as m)
+  (export CudaDriver capture-state stream-sync ctx-sync mem-alloc mem-free host-alloc host-free memcpy-h2d memcpy-d2h
+          memset-d32 event-create event-record event-sync event-destroy module-load module-function module-unload
+          launch-kernel graph-scratch prepare-peer AwqHost host-read host-write shard-size shard-parts shard-rows
+          shard-bytes make-device device-cuda device-loaded device-mock device-arch device-sms slot-dtype slot-numel
+          slot-nbytes slot-addr Pins make-pins pins-tried pins-bufs pins-events pins-pending pins-turn
+          pins-with-pending pins-with-turn Session session-device session-stream session-poison session-halted
+          session-status session-orphans session-pins session-files session-launches session-tensors session-bytes
+          session-module session-fns session-capturing session-graph session-extra session-default-stream
+          session-with-files session-with-module session-with-fns session-with-pins session-with-tensors
+          session-with-bytes session-with-capturing session-with-graph session-with-stream session-with-extra
+          session-with-default-stream rterr-code rterr-msg rterr-status Rt make-rt rt-drv rt-s Step make-step step-rt
+          step-err step-val step-let open-session with-session begin-verb ok fail fail-rc fail-poison poison! sticky?
+          cu cu! ready! sync! join! side-stream? scratch! trim! host-stage! host-unstage! release! refuse io close!
+          register-slot find-slot launch! ptr-arg u32-arg)
+
+  ;; CUDA calls. launch-kernel takes the grid and block as three-element lists, the dynamic shared memory size, and the
+  ;; arguments as exact little-endian byte strings in PTX parameter order. graph-scratch returns memory that the graph
+  ;; runtime owns until the graph is freed. prepare-peer loads the kernels of another family (l3, q3, w4t).
+  (trait (CudaDriver d !e)
+    (capture-state ((x d) (stream int)) -> (tuple d int any) !e)
+    (stream-sync ((x d) (stream int)) -> (tuple d int any) !e)
+    (ctx-sync ((x d)) -> (tuple d int any) !e)
+    (mem-alloc ((x d) (nbytes int)) -> (tuple d int any) !e)
+    (mem-free ((x d) (addr int)) -> (tuple d int any) !e)
+    (host-alloc ((x d) (nbytes int) (pinned bool)) -> (tuple d int any) !e)
+    (host-free ((x d) (host int) (pinned bool)) -> (tuple d int any) !e)
+    (memcpy-h2d ((x d) (dst int) (host int) (nbytes int) (stream int)) -> (tuple d int any) !e)
+    (memcpy-d2h ((x d) (host int) (src int) (nbytes int) (stream int)) -> (tuple d int any) !e)
+    (memset-d32 ((x d) (dst int) (value int) (count int) (stream int)) -> (tuple d int any) !e)
+    (event-create ((x d)) -> (tuple d int any) !e)
+    (event-record ((x d) (event int) (stream int)) -> (tuple d int any) !e)
+    (event-sync ((x d) (event int)) -> (tuple d int any) !e)
+    (event-destroy ((x d) (event int)) -> (tuple d int any) !e)
+    (module-load ((x d) (ptx str)) -> (tuple d int any) !e)
+    (module-function ((x d) (mod int) (name str)) -> (tuple d int any) !e)
+    (module-unload ((x d) (mod int)) -> (tuple d int any) !e)
+    (launch-kernel ((x d) (fn int) (grid (list int)) (block (list int)) (shared int) (stream int) (args (list str)))
+      -> (tuple d int any) !e)
+    (graph-scratch ((x d) (graph int) (stream int) (nbytes int)) -> (tuple d int any) !e)
+    (prepare-peer ((x d) (family str)) -> (tuple d int any) !e))
+
+  ;; Host memory and checkpoint shards. shard-parts fills one buffer from a list of (buffer-offset file-offset length),
+  ;; which a native driver may read in parallel. shard-rows gathers rows of nbytes at a file stride into dense rows.
+  (trait (AwqHost d !e) :super (CudaDriver d !e)
+    (host-read ((x d) (host int) (nbytes int)) -> (tuple d int any) !e)
+    (host-write ((x d) (host int) (data str)) -> (tuple d int any) !e)
+    (shard-size ((x d) (fd int)) -> (tuple d int any) !e)
+    (shard-parts ((x d) (fd int) (host int) (parts (list any))) -> (tuple d int any) !e)
+    (shard-rows ((x d) (fd int) (host int) (off int) (stride int) (nbytes int) (rows int)) -> (tuple d int any) !e)
+    (shard-bytes ((x d) (fd int) (off int) (nbytes int)) -> (tuple d int any) !e))
+
+  ;; Device facts, which the router reads once. arch is the number in "sm_<n>" and sms the count of SMs, 0 if unknown.
+  (struct Device (cuda bool) (loaded bool) (mock bool) (arch int) (sms int))
+  ;; Tensor of the router's table. addr is unsigned and nbytes the size of the whole allocation.
+  (struct Slot (dtype int) (numel int) (nbytes int) (addr int))
+  ;; Two pinned staging buffers with their events. A pending entry is nil, t for the event, or a stream to drain. turn is the
+  ;; buffer that the next pipelined chunk takes.
+  (struct Pins (tried bool) (bufs (list int)) (events (list int)) (pending (list any)) (turn i64))
+  ;; Everything that outlives a verb. halted lasts for one verb. extra lists forked streams that may use session scratch.
+  (struct Session
+    (device Device) (stream int) (default-stream int) (extra (list int)) (capturing bool) (graph int)
+    (poison bool) (halted bool) (status int) (module int) (fns (list int))
+    (scratch (map str any)) (orphans (list any)) (pins Pins) (slots (map int any)) (files (map int any))
+    (launches int) (tensors int) (bytes int))
+  ;; A wire error: stable code, exact message, and the CUresult behind it or 0.
+  (struct RtErr (code str) (msg str) (status int))
+  ;; The one threaded value: driver plus session.
+  (struct (Rt d) (drv d) (s Session))
+  ;; Outcome of a step. err is nil on success, a CUresult from cu, or an RtErr from everything else.
+  (struct (Step d) (rt (Rt d)) (err any) (val any))
+
+  ;; Runs call, rebinds the runtime to r, and stops at the first error. v names the value for the body.
+  (defmacro step-let (r v call &rest body)
+    `(let* ((s# ,call) (,r (step-rt s#)))
+       (if (null (step-err s#)) (let ((,v (step-val s#))) ,@body) s#)))
+
+  ;; ---- session ----
+
+  ;; Session on one stream with no scratch, no module and no tensors.
+  (def open-session ((dev Device) (stream int)) -> Session
+    (make-session dev stream stream nil nil 0 nil nil 0 0 nil (map) nil (make-pins nil nil nil '(nil nil) 0) (map) (map) 0 0 0))
+  ;; The runtime with another session.
+  (def (with-session d) ((r (Rt d)) (s Session)) -> (Rt d) (make-rt (rt-drv r) s))
+  ;; Success with a value.
+  (def (ok d) ((r (Rt d)) (v any)) -> (Step d) (make-step r nil v))
+  ;; Wire error. Its status is 900 after a refusal, what poisoned the session, or 0 for a plain argument error.
+  (def (fail d) ((r (Rt d)) (code str) (msg str)) -> (Step d)
+    (let ((s (rt-s r)))
+      (make-step r (make-rterr code msg (cond ((session-poison s) (session-status s)) ((session-halted s) 900) (t 0))) nil)))
+  ;; Wire error of a failed call, with its CUresult.
+  (def (fail-rc d) ((r (Rt d)) (code str) (msg str) (rc any)) -> (Step d) (make-step r (make-rterr code msg rc) nil))
+  ;; Error of a poisoned session.
+  (def (fail-poison d) ((r (Rt d)) (what str)) -> (Step d)
+    (fail r "ERR_SESSION_POISONED" (cat what ": CUDA session is poisoned")))
+  ;; A verb starts with the refusal of the last one cleared.
+  (def (begin-verb d) ((r (Rt d))) -> (Rt d) (with-session r (session-with-halted (rt-s r) nil)))
+  ;; Marks the session unusable because of status rc, unless an earlier failure did.
+  (def (poison! d) ((r (Rt d)) (rc int)) -> (Rt d)
+    (let ((s (rt-s r))) (if (session-poison s) r (with-session r (session-with-status (session-with-poison s t) rc)))))
+  ;; True when new work runs on a stream other than the session default.
+  (def side-stream? ((s Session)) -> bool
+    (or (not (null (session-extra s))) (not (= (session-stream s) (session-default-stream s)))))
+
+  ;; CUresults after which the context cannot go on: lost device or context, ECC and NVLink errors, kernel exceptions,
+  ;; version mismatch and the unknown error.
+  (def sticky? ((rc int)) -> bool
+    (not (null (member rc '(3 4 46 201 214 700 702 709 710 714 715 716 717 718 719 803 810 911 999)))))
+
+  ;; ---- the gate ----
+
+  ;; True for an opaque handle.
+  (def- handle? ((v any)) -> bool (and (integerp v) (> v 0) (< v 1152921504606846976)))
+  ;; Statically dispatches one CUDA call.
+  (def- (issue d !e :where (CudaDriver d !e)) ((x d) (op sym) (a (list any))) -> (tuple d int any) !e
+    (case op
+      ((capture-state) (capture-state x (car a)))
+      ((stream-sync) (stream-sync x (car a)))
+      ((ctx-sync) (ctx-sync x))
+      ((mem-alloc) (mem-alloc x (car a)))
+      ((mem-free) (mem-free x (car a)))
+      ((host-alloc) (host-alloc x (car a) (nth 1 a)))
+      ((host-free) (host-free x (car a) (nth 1 a)))
+      ((memcpy-h2d) (memcpy-h2d x (car a) (nth 1 a) (nth 2 a) (nth 3 a)))
+      ((memcpy-d2h) (memcpy-d2h x (car a) (nth 1 a) (nth 2 a) (nth 3 a)))
+      ((memset-d32) (memset-d32 x (car a) (nth 1 a) (nth 2 a) (nth 3 a)))
+      ((event-create) (event-create x))
+      ((event-record) (event-record x (car a) (nth 1 a)))
+      ((event-sync) (event-sync x (car a)))
+      ((event-destroy) (event-destroy x (car a)))
+      ((module-load) (module-load x (car a)))
+      ((module-function) (module-function x (car a) (nth 1 a)))
+      ((module-unload) (module-unload x (car a)))
+      ((launch-kernel) (launch-kernel x (car a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a)))
+      ((graph-scratch) (graph-scratch x (car a) (nth 1 a) (nth 2 a)))
+      ((prepare-peer) (prepare-peer x (car a)))
+      (else (error (cat "cuda_awq_driver: unknown op " (str op))))))
+  ;; Checks what a successful call returned: a usable address range, an opaque handle, or anything. Returns the value or 'bad.
+  (def- checked-value ((op sym) (a (list any)) (v any)) -> any
+    (case op
+      ((mem-alloc host-alloc) (address-value v (car a)))
+      ((graph-scratch) (address-value v (nth 2 a)))
+      ((event-create module-load module-function) (if (handle? v) v 'bad))
+      ((capture-state) (if (integerp v) v 'bad))
+      (else v)))
+  ;; Unsigned address of a returned allocation of nbytes, or 'bad.
+  (def- address-value ((v any) (nbytes int)) -> any
+    (let ((p (m/u64-addr v))) (if (m/range-ok? p nbytes) p 'bad)))
+  ;; Session after a status. A refusal lasts for the verb. The first fatal status stays, whatever comes later.
+  (def- note-status ((s Session) (op sym) (rc int)) -> Session
+    (cond
+      ((= rc 0) s)
+      ((= rc 900) (session-with-halted s t))
+      ((session-poison s) s)
+      ((or (sticky? rc) (eq op 'stream-sync) (eq op 'ctx-sync) (eq op 'event-sync))
+       (session-with-status (session-with-poison s t) rc))
+      (t s)))
+  ;; One CUDA call through the gate. The error is the CUresult: 999 for a poisoned session and 900 after a refusal, both
+  ;; without a call, and 999 for a driver that reports success with an unusable result.
+  (def (cu d !e :where (CudaDriver d !e)) ((r (Rt d)) (op sym) (a (list any))) -> (Step d) !e
+    (let ((s (rt-s r)))
+      (cond
+        ((session-poison s) (make-step r 999 nil))
+        ((session-halted s) (make-step r 900 nil))
+        (t (let* ((x (issue (rt-drv r) op a)) (rc0 (at x 1))
+                  (v (if (= rc0 0) (checked-value op a (at x 2)) (at x 2)))
+                  (rc (if (eq v 'bad) 999 rc0)))
+             (make-step (make-rt (at x 0) (note-status s op rc)) (if (= rc 0) nil rc) v))))))
+  ;; Statically dispatches one host or shard operation.
+  (def- (issue-io d !e :where (AwqHost d !e)) ((x d) (op sym) (a (list any))) -> (tuple d int any) !e
+    (case op
+      ((host-read) (host-read x (car a) (nth 1 a)))
+      ((host-write) (host-write x (car a) (nth 1 a)))
+      ((shard-size) (shard-size x (car a)))
+      ((shard-parts) (shard-parts x (car a) (nth 1 a) (nth 2 a)))
+      ((shard-rows) (shard-rows x (car a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a)))
+      ((shard-bytes) (shard-bytes x (car a) (nth 1 a) (nth 2 a)))
+      (else (error (cat "cuda_awq_driver: unknown host op " (str op))))))
+  ;; One host operation. It obeys poison and refusal like cu, but its status is no CUresult and changes no session state.
+  (def (io d !e :where (AwqHost d !e)) ((r (Rt d)) (op sym) (a (list any))) -> (Step d) !e
+    (let ((s (rt-s r)))
+      (cond
+        ((session-poison s) (make-step r 999 nil))
+        ((session-halted s) (make-step r 900 nil))
+        (t (let ((x (issue-io (rt-drv r) op a)))
+             (make-step (make-rt (at x 0) s) (if (= (at x 1) 0) nil (at x 1)) (at x 2)))))))
+  ;; The same call with an ERR_CUDA message. post is nil for a message without the status.
+  (def (cu! d !e :where (CudaDriver d !e)) ((r (Rt d)) (pre str) (post any) (op sym) (a (list any))) -> (Step d) !e
+    (let* ((x (cu r op a)) (e (step-err x)))
+      (if (null e) x
+        (make-step (step-rt x) (make-rterr "ERR_CUDA" (if (null post) pre (cat pre (str e) post)) e) nil))))
+
+  ;; ---- capture, waits and joins ----
+
+  ;; Capture state of the selected stream: 0 idle, 1 open capture. A stream fault poisons the session and is the error.
+  ;; A capture that this runtime began needs no query, and 906 is an implicit capture.
+  (def- (capture! d !e :where (CudaDriver d !e)) ((r (Rt d))) -> (Step d) !e
+    (if (and (session-capturing (rt-s r)) (not (session-poison (rt-s r)))) (ok r 1)
+      (let* ((x (cu r 'capture-state (list (session-stream (rt-s r))))) (e (step-err x)) (r1 (step-rt x)))
+        (cond
+          ((null e) (ok r1 (if (= (step-val x) 0) 0 1)))
+          ((or (= e 906) (= e 900)) (ok (with-session r1 (session-with-halted (rt-s r1) nil)) 1))
+          (t (make-step (poison! r1 e) e nil))))))
+  ;; A refusal by an open capture: status 900, no driver call behind it, and none after it in this verb.
+  (def (refuse d) ((r (Rt d)) (code str) (msg str)) -> (Step d)
+    (let ((s (note-status (rt-s r) 'none 900))) (make-step (with-session r s) (make-rterr code msg 900) nil)))
+  ;; Scratch needs a healthy session. During a capture only graph-owned scratch may be recorded, so a capture that the
+  ;; caller or a plan opened is refused.
+  (def (ready! d !e :where (CudaDriver d !e)) ((r (Rt d)) (graph-ok bool) (verb str)) -> (Step d) !e
+    (let* ((x (capture! r)) (r1 (step-rt x)) (s (rt-s r1)))
+      (cond
+        ((or (session-poison s) (not (null (step-err x)))) (fail-poison r1 verb))
+        ((and (= (step-val x) 1) (not (and graph-ok (session-capturing s) (> (session-graph s) 0))))
+         (refuse r1 "ERR_CAPTURE" (cat verb ": scratch is unavailable during this stream capture")))
+        (t (ok r1 nil)))))
+  ;; Waits for the selected stream. An open capture refuses the wait with 900 instead of invalidating the capture.
+  (def (sync! d !e :where (CudaDriver d !e)) ((r (Rt d))) -> (Step d) !e
+    (let* ((x (capture! r)) (r1 (step-rt x)))
+      (cond
+        ((not (null (step-err x))) x)
+        ((= (step-val x) 1) (make-step (step-rt (refuse r1 "" "")) 900 nil))
+        (t (cu r1 'stream-sync (list (session-stream (rt-s r1))))))))
+  ;; Waits for each stream of xs that is not done yet.
+  (def- (sync-streams d !e :where (CudaDriver d !e)) ((r (Rt d)) (xs (list int)) (done (list int))) -> (Step d) !e
+    (cond
+      ((null xs) (ok r nil))
+      ((member (car xs) done) (sync-streams r (cdr xs) done))
+      (t (step-let r1 _ (cu r 'stream-sync (list (car xs))) (sync-streams r1 (cdr xs) (cons (car xs) done))))))
+  ;; Joins every stream that may still use session scratch, then frees the orphans, which no stream can use any more.
+  (def (join! d !e :where (CudaDriver d !e)) ((r (Rt d)) (verb str)) -> (Step d) !e
+    (step-let r0 _ (ready! r nil verb)
+      (let* ((s (rt-s r0))
+             (x (sync-streams r0 (cons (session-stream s) (cons (session-default-stream s) (session-extra s))) nil)))
+        (cond
+          ((null (step-err x)) (ok (retire-orphans! (step-rt x)) nil))
+          (t (fail (step-rt x) (if (session-poison (rt-s (step-rt x))) "ERR_SESSION_POISONED" "ERR_DIST_TIMEOUT")
+                   (cat verb ": scratch stream join failed")))))))
+
+  ;; ---- buffers ----
+
+  ;; Keeps an object that queued work may still use.
+  (def- (orphan! d) ((r (Rt d)) (kind sym) (addr int)) -> (Rt d)
+    (if (session-poison (rt-s r)) r
+      (with-session r (session-with-orphans (rt-s r) (cons (list kind addr) (session-orphans (rt-s r)))))))
+  ;; Operation that gives one object back.
+  (def- release-op ((kind sym)) -> sym
+    (case kind ((dev) 'mem-free) ((event) 'event-destroy) ((module) 'module-unload) (else 'host-free)))
+  ;; Gives back a device buffer (dev), host buffer (heap or pinned), event or module that no queued work uses. What the driver
+  ;; does not take back stays with the session as an orphan, and a poisoned session abandons it.
+  (def (release! d !e :where (CudaDriver d !e)) ((r (Rt d)) (kind sym) (addr int)) -> (Rt d) !e
+    (let ((x (cu r (release-op kind) (cons addr (case kind ((heap) (list nil)) ((pinned) (list t)) (else nil))))))
+      (if (null (step-err x)) (step-rt x) (orphan! (step-rt x) kind addr))))
+  ;; Gives back all orphans after a drain. What fails again stays an orphan.
+  (def- (retire-orphans! d !e :where (CudaDriver d !e)) ((r (Rt d))) -> (Rt d) !e
+    (let ((os (session-orphans (rt-s r)))) (retire-loop! (with-session r (session-with-orphans (rt-s r) nil)) os)))
+  ;; Gives back each orphan of a list.
+  (def- (retire-loop! d !e :where (CudaDriver d !e)) ((r (Rt d)) (os (list any))) -> (Rt d) !e
+    (if (null os) r (retire-loop! (release! r (car (car os)) (nth 1 (car os))) (cdr os))))
+  ;; Heap staging memory. A failure is ERR_OOM with the given message.
+  (def (host-stage! d !e :where (CudaDriver d !e)) ((r (Rt d)) (nbytes int) (msg str)) -> (Step d) !e
+    (let ((x (cu r 'host-alloc (list nbytes nil)))) (if (null (step-err x)) x (fail (step-rt x) "ERR_OOM" msg))))
+  ;; Gives staging memory back once no copy can use it.
+  (def (host-unstage! d !e :where (CudaDriver d !e)) ((r (Rt d)) (host int)) -> (Rt d) !e (release! r 'heap host))
+
+  ;; Session scratch under key with room for need bytes. It grows behind a drain and never shrinks. A buffer that
+  ;; survives a failed growth means that its stream could not be drained, so the code is not ERR_OOM.
+  (def (scratch! d !e :where (CudaDriver d !e)) ((r (Rt d)) (key str) (need int) (verb str)) -> (Step d) !e
+    (let* ((s (rt-s r)) (b (get-or (session-scratch s) key nil)))
+      (cond
+        ((session-poison s) (fail-poison r verb))
+        ((and (not (null b)) (>= (cdr b) need)) (ok r (car b)))
+        ((null b) (scratch-new r key need verb))
+        (t (let* ((x (sync! r)) (r1 (step-rt x)))
+             (cond
+               ((session-poison (rt-s r1)) (fail-poison r1 verb))
+               ((not (null (step-err x))) (fail r1 "ERR_DIST_TIMEOUT" (cat verb ": scratch stream sync failed")))
+               (t (let* ((r2 (with-session r1 (session-with-scratch (rt-s r1) (del (session-scratch (rt-s r1)) key))))
+                         (r3 (release! r2 'dev (car b))))
+                    (if (session-poison (rt-s r3)) (fail-poison r3 verb) (scratch-new r3 key need verb))))))))))
+  ;; Allocates session scratch with the pool's size classes.
+  (def- (scratch-new d !e :where (CudaDriver d !e)) ((r (Rt d)) (key str) (need int) (verb str)) -> (Step d) !e
+    (let* ((size (m/align-alloc need)) (x (cu r 'mem-alloc (list size))) (r1 (step-rt x)))
+      (cond
+        ((session-poison (rt-s r1)) (fail-poison r1 verb))
+        ((not (null (step-err x))) (fail r1 "ERR_OOM" (cat verb ": scratch device buffer allocation failed")))
+        (t (ok (with-session r1 (session-with-scratch (rt-s r1) (put (session-scratch (rt-s r1)) key (cons (step-val x) size))))
+               (step-val x))))))
+  ;; Frees the named scratch buffers in order, behind a join.
+  (def- (release-keys d !e :where (CudaDriver d !e)) ((r (Rt d)) (keys (list str)) (verb str)) -> (Step d) !e
+    (if (null keys) (ok r "")
+      (let* ((s (rt-s r)) (b (get-or (session-scratch s) (car keys) nil)))
+        (if (null b) (release-keys r (cdr keys) verb)
+          (let ((r1 (release! (with-session r (session-with-scratch s (del (session-scratch s) (car keys)))) 'dev (car b))))
+            (if (session-poison (rt-s r1)) (fail r1 "ERR_SESSION_POISONED" (cat verb ": scratch release failed"))
+              (release-keys r1 (cdr keys) verb)))))))
+  ;; Keys of session scratch in release order.
+  (def- scratch-keys () -> (list str) '("qw" "qz" "sc" "xperm"))
+  ;; AWQ_TRIM_SCRATCH: joins every user of session scratch and frees it. Graph scratch belongs to its graph.
+  (def (trim! d !e :where (CudaDriver d !e)) ((r (Rt d))) -> (Step d) !e
+    (step-let r1 _ (ready! r nil "AWQ_TRIM_SCRATCH")
+      (if (and (= (len (session-scratch (rt-s r1))) 0) (null (session-orphans (rt-s r1)))) (ok r1 "")
+        (step-let r2 _ (join! r1 "AWQ_TRIM_SCRATCH") (release-keys r2 (scratch-keys) "AWQ_TRIM_SCRATCH")))))
+
+  ;; Gives back each object of a list.
+  (def- (release-all! d !e :where (CudaDriver d !e)) ((r (Rt d)) (kind sym) (xs (list int))) -> (Rt d) !e
+    (if (null xs) r (release-all! (release! r kind (car xs)) kind (cdr xs))))
+  ;; Ends the session: waits for the whole context, then gives back scratch, orphans, staging and the module. A wait that
+  ;; fails or is refused frees nothing, because queued work may still use all of it. A close that could not give back every
+  ;; object is an error, and the next close tries the rest again.
+  (def (close! d !e :where (CudaDriver d !e)) ((r (Rt d))) -> (Step d) !e
+    (step-let r1 _ (ready! (begin-verb r) nil "AWQ_CLOSE")
+      (let* ((x (cu r1 'ctx-sync nil)) (r2 (step-rt x)))
+        (if (not (null (step-err x)))
+          (fail-rc r2 (if (session-poison (rt-s r2)) "ERR_SESSION_POISONED" "ERR_DIST_TIMEOUT") "AWQ_CLOSE: context drain failed" (step-err x))
+          (step-let r3 _ (release-keys (retire-orphans! r2) (scratch-keys) "AWQ_CLOSE")
+            (let* ((s0 (rt-s r3)) (p (session-pins s0)) (mod (session-module s0))
+                   (s1 (session-with-pins (session-with-fns (session-with-module s0 0) nil) (make-pins nil nil nil '(nil nil) 0)))
+                   (r4 (release-all! (release-all! (with-session r3 s1) 'pinned (pins-bufs p)) 'event (pins-events p)))
+                   (r5 (if (= mod 0) r4 (release! r4 'module mod))))
+              (cond
+                ((session-poison (rt-s r5)) (fail-poison r5 "AWQ_CLOSE"))
+                ((not (null (session-orphans (rt-s r5)))) (fail r5 "ERR_CUDA" "AWQ_CLOSE: some objects were not released"))
+                (t (ok r5 "")))))))))
+
+  ;; ---- tensors and launches ----
+
+  ;; Adds a tensor under an opaque handle. The address may arrive as a negative i64.
+  (def (register-slot d) ((r (Rt d)) (h int) (dtype int) (numel int) (nbytes int) (addr int)) -> (Step d)
+    (let ((p (m/u64-addr addr)))
+      (if (and (handle? h) (>= numel 0) (>= nbytes 0) (m/range-ok? p nbytes))
+        (let ((s (rt-s r)))
+          (ok (with-session r (session-with-slots s (put (session-slots s) h (make-slot dtype numel nbytes p)))) h))
+        (fail r "ERR_INVALID_ARG" "tensor handle, size or device address is out of range"))))
+  ;; Tensor behind a handle, or nil.
+  (def find-slot ((s Session) (h int)) -> any (get-or (session-slots s) h nil))
+  ;; Eight-byte little-endian pointer argument.
+  (def ptr-arg ((p int)) -> any (m/le-bytes p 8))
+  ;; Four-byte little-endian argument.
+  (def u32-arg ((v int)) -> any (m/le-bytes v 4))
+  ;; True when each dimension is in [1, top].
+  (def- dims-ok? ((ds (list int)) (tops (list int))) -> bool
+    (if (null ds) (null tops)
+      (and (not (null tops)) (>= (car ds) 1) (<= (car ds) (car tops)) (dims-ok? (cdr ds) (cdr tops)))))
+  ;; One launch by kernel index. A grid outside CUDA's limits or an argument outside its width never reaches the driver.
+  (def (launch! d !e :where (CudaDriver d !e)) ((r (Rt d)) (idx i64) (name str) (grid (list int)) (bx int) (args (list any))) -> (Step d) !e
+    (let ((fn (let ((v (nth idx (session-fns (rt-s r))))) (if (null v) 0 v))))
+      (cond
+        ((or (not (handle? fn)) (not (dims-ok? grid '(2147483647 65535 65535))) (not (null (member nil args))))
+         (fail r "ERR_INVALID_ARG" (cat name ": launch grid, function or argument out of range")))
+        (t (step-let r1 _ (cu! r (cat name " launch failed (CUresult=") ")" 'launch-kernel
+                                (list fn grid (list bx 1 1) 0 (session-stream (rt-s r)) args))
+             (let ((s (rt-s r1))) (ok (with-session r1 (session-with-launches s (+ (session-launches s) 1))) nil))))))))
