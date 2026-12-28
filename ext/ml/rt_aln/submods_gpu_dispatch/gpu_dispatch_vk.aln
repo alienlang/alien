@@ -1,0 +1,182 @@
+;;; Pure-Alien Vulkan GPU dispatch runtime core for Phase-3 native driver/daemon wiring.
+;;; Native C stays in service until the Phase-3 switchover. The driver implements Vulkan calls,
+;;; not math kernels. One serialized owner uses the latest Session and one reusable command path.
+
+(module gpu_dispatch_vk
+  (import gpu_dispatch_core :as c)
+  (import gpu_dispatch_plan :as p)
+  (import gpu_dispatch_execute :as x)
+  (import emit_vulkan_spirv :as spv)
+  (export VulkanDriver vk-loader-platform vk-open-loader vk-close-loader vk-create-device vk-limits vk-alloc-buf
+    vk-free-buf vk-read-buf vk-write-buf vk-zero-buf vk-compile-spirv-pipeline vk-begin-cmd
+    vk-push-constants vk-bind-buffers vk-dispatch vk-barrier vk-submit-fence vk-wait-fence
+    vk-abort-cmd vk-quiesce vk-destroy-pipeline vk-destroy-device
+    VkLimits make-vklimits vk-memory vk-open vk-run vk-close)
+
+  ;; Raw Vulkan X/Y group-count limits and the user allocation limit after reserving the dummy.
+  ;; The native device constructor rejects devices below the C compute capability minima.
+  (struct VkLimits (gx i64) (gy i64) (max-buffers i64))
+
+  ;; Non-buffer IDs are positive. Buffer allocation returns status and full-width token separately.
+  ;; The driver checks maxStorageBufferRange before allocating padded storage.
+  ;; -8 is driver-only device-lost; ordinary -5 is a recoverable command failure.
+  ;; open-loader only loads the library (-1 for a miss). create-device checks symbols and
+  ;; Vulkan version, taking ownership of the loader only on success. destroy-device closes it.
+  ;; Compile consumes words synchronously; the SPIR-V entry point is main. A pipeline owns
+  ;; its descriptor and pipeline layouts. begin-cmd selects it; binding sets all offsets to 0.
+  ;; submit consumes the command on success. wait consumes/resets its fence even on failure.
+  ;; quiesce must make teardown safe after a failed submit/wait before buffers are released.
+  ;; A false quiesce result reports a cleanup error after doing so, not live GPU work.
+  (trait (VulkanDriver d !e)
+    (vk-loader-platform ((driver d)) -> sym !e)
+    (vk-open-loader ((driver d) (path str)) -> i64 !e)
+    (vk-close-loader ((driver d) (loader i64)) -> bool !e)
+    (vk-create-device ((driver d) (loader i64)) -> i64 !e)
+    (vk-limits ((driver d) (dev i64)) -> VkLimits !e)
+    (vk-alloc-buf ((driver d) (dev i64) (logical i64) (physical i64)) -> (pair i64 int) !e)
+    (vk-free-buf ((driver d) (dev i64) (buf int)) -> bool !e)
+    (vk-read-buf ((driver d) (dev i64) (buf int) (n i64)) -> (? str) !e)
+    (vk-write-buf ((driver d) (dev i64) (buf int) (bytes str)) -> i64 !e)
+    (vk-zero-buf ((driver d) (dev i64) (buf int) (n i64)) -> i64 !e)
+    (vk-compile-spirv-pipeline ((driver d) (dev i64) (index i64) (words (list i64)) (bindings i64) (push-size i64)) -> i64 !e)
+    (vk-begin-cmd ((driver d) (dev i64) (pipe i64)) -> i64 !e)
+    (vk-push-constants ((driver d) (cmd i64) (bytes str)) -> i64 !e)
+    (vk-bind-buffers ((driver d) (cmd i64) (buffers (list int))) -> i64 !e)
+    (vk-dispatch ((driver d) (cmd i64) (gx i64) (gy i64) (gz i64)) -> i64 !e)
+    (vk-barrier ((driver d) (cmd i64) (src-stage i64) (dst-stage i64) (src-access i64) (dst-access i64)) -> i64 !e)
+    (vk-submit-fence ((driver d) (cmd i64)) -> i64 !e)
+    (vk-wait-fence ((driver d) (dev i64) (fence i64) (timeout-ns i64)) -> i64 !e)
+    (vk-abort-cmd ((driver d) (cmd i64)) -> bool !e)
+    (vk-quiesce ((driver d) (dev i64)) -> bool !e)
+    (vk-destroy-pipeline ((driver d) (dev i64) (pipe i64)) -> bool !e)
+    (vk-destroy-device ((driver d) (dev i64)) -> bool !e))
+
+  ;; Present delay-free Vulkan storage calls to the shared slot manager.
+  (struct (VkMemory d) (driver d))
+
+  ;; Route shared storage calls to the concrete native implementation, preserving effects.
+  (impl (d !e :where (VulkanDriver d !e)) (c/GpuMemory (VkMemory d) !e)
+    (def gpu-new-native ((m (VkMemory d)) (dev i64) (n i64) (size i64)) -> (pair i64 int) !e
+      (vk-alloc-buf (vkmemory-driver m) dev n size))
+    (def gpu-free-native ((m (VkMemory d)) (dev i64) (buf int)) -> bool !e
+      (vk-free-buf (vkmemory-driver m) dev buf))
+    (def gpu-read-native ((m (VkMemory d)) (dev i64) (buf int) (n i64)) -> (? str) !e
+      (vk-read-buf (vkmemory-driver m) dev buf n))
+    (def gpu-write-native ((m (VkMemory d)) (dev i64) (buf int) (bytes str)) -> i64 !e
+      (vk-write-buf (vkmemory-driver m) dev buf bytes))
+    (def gpu-zero-native ((m (VkMemory d)) (dev i64) (buf int) (n i64)) -> i64 !e
+      (vk-zero-buf (vkmemory-driver m) dev buf n)))
+
+  ;; Adapter for shared alloc-buffer/free-buffer/upload/download.
+  (def (vk-memory d) ((driver d)) -> (VkMemory d) (make-vkmemory driver))
+
+  ;; Probe the platform defaults only when no explicit path was supplied.
+  (def- loader-paths ((platform sym)) -> (list str)
+    (case platform
+      ((android) '("libvulkan.so"))
+      ((apple) '("libvulkan.1.dylib" "libMoltenVK.dylib"))
+      (else '("libvulkan.so.1" "libvulkan.so" "libMoltenVK.dylib"))))
+
+  ;; An Alien string with an embedded NUL is not a single native loader path.
+  (def- path-ok? ((path str) (i i64)) -> bool
+    (or (= i (len path)) (and (not (= (byte path i) 0)) (path-ok? path (+ i 1)))))
+
+  ;; Only a library load miss advances the default search.
+  (def- (open-loader d !e :where (VulkanDriver d !e)) ((driver d) (paths (list str))) -> i64 !e
+    (if (null paths) -1
+      (let ((loader (vk-open-loader driver (car paths))))
+        (if (= loader -1) (open-loader driver (cdr paths)) loader))))
+
+  ;; Destroy pipelines in the same slot order used by the native teardown.
+  (def- (release-pipes d !e :where (VulkanDriver d !e))
+    ((driver d) (dev i64) (pipes (vec i64)) (i i64) (ok bool)) -> bool !e
+    (if (= i (len pipes)) ok
+      (let* ((pipe (at pipes i)) (rc (if (> pipe 0) (vk-destroy-pipeline driver dev pipe) t)))
+        (release-pipes driver dev pipes (+ i 1) (and ok rc)))))
+
+  ;; Device teardown is unconditional; cleanup errors never replace the original failure.
+  (def- (destroy d !e :where (VulkanDriver d !e))
+    ((driver d) (dev i64) (dummy int) (pipes (vec i64)) (slots (pvec c/Slot))) -> bool !e
+    (let* ((idle (vk-quiesce driver dev)) (buffers (x/release-buffers (vk-memory driver) dev slots 0 t))
+           (db (if (= dummy 0) t (vk-free-buf driver dev dummy)))
+           (ps (release-pipes driver dev pipes 0 t)) (dd (vk-destroy-device driver dev)))
+      (and idle buffers db ps dd)))
+
+  ;; Build native pipelines in registry order, using the shader's exact descriptor layout.
+  (def- (build-pipes d !e :where (VulkanDriver d !e))
+    ((driver d) (dev i64) (k i64) (pipes (vec i64))) -> (pair i64 (vec i64)) !e
+    (if (= k 15) (cons 0 pipes)
+      (let* ((bindings (at #(3 3 3 2 4 3 3 4 3 4 4 2 2 2 4) k))
+             (bytes (* 4 (at #(1 1 4 2 4 5 3 2 4 3 10 1 1 9 4) k)))
+             (code (spv/emit-spv-kernel k))
+             (pipe (vk-compile-spirv-pipeline driver dev k code bindings bytes)))
+        (if (> pipe 0) (build-pipes driver dev (+ k 1) (vec-set pipes k pipe))
+          (cons (cond ((= pipe -8) -5) ((= pipe -3) -3) (t -4)) pipes)))))
+
+  ;; The C planner normalizes both device limits before using them for clamping.
+  (def- group-cap ((n i64)) -> i64 (if (or (= n 0) (> n 65535)) 65535 n))
+
+  ;; On partial construction only acquired resources are destroyed.
+  (def- (open-device d !e :where (VulkanDriver d !e))
+    ((driver d) (sid i64) (loader i64)) -> (pair i64 (? c/Session)) !e
+    (let ((dev (vk-create-device driver loader)))
+      (if (<= dev 0)
+        (let ((_closed (vk-close-loader driver loader))) (cons (cond ((= dev -8) -5) ((< dev 0) dev) (t -1)) nil))
+        (let* ((lim (vk-limits driver dev))
+               (caps-ok (and (>= (vklimits-gx lim) 0) (>= (vklimits-gy lim) 0) (>= (vklimits-max-buffers lim) 0)))
+               (build (if caps-ok (build-pipes driver dev 0 (vec-make 15 0)) (cons -1 #())))
+               (pipes (cdr build)) (allocation (if (= (car build) 0) (vk-alloc-buf driver dev 16 16) (cons (car build) 0)))
+               (dummy (cdr allocation))
+               (status (cond ((not (= (car allocation) 0)) (car allocation)) ((= dummy 0) -3)
+                         (t (vk-zero-buf driver dev dummy 16)))))
+          (if (= status 0)
+            (cons 0 (c/new-session sid nil dev dummy pipes (group-cap (vklimits-gx lim)) (group-cap (vklimits-gy lim))
+                      (vklimits-max-buffers lim) nil))
+            (let ((_closed (destroy driver dev dummy pipes (pvec-empty)))) (cons (if (= status -8) -5 status) nil)))))))
+
+  ;; Open a loader and construct all fifteen independent pipeline objects.
+  (def (vk-open d !e :where (VulkanDriver d !e)) ((driver d) (sid int) (custom (? str))) -> (pair i64 (? c/Session)) !e
+    (if (or (not (c/valid-session-id? sid)) (and custom (not (path-ok? custom 0)))) (cons -2 nil)
+      (let ((loader (open-loader driver (if custom (list custom) (loader-paths (vk-loader-platform driver))))))
+        (if (> loader 0) (open-device driver (c/narrow sid) loader) (cons (cond ((= loader -8) -5) ((< loader 0) loader) (t -1)) nil)))))
+
+  ;; Convert resolved slots to an ordered descriptor buffer list.
+  (def- tokens ((slots (list c/Slot))) -> (list int)
+    (if (null slots) nil (cons (c/slot-native (car slots)) (tokens (cdr slots)))))
+
+  ;; Encode the C barriers, binding order, push bytes, and 3-D dispatch. Stop at first failure.
+  (def- (record-command d !e :where (VulkanDriver d !e)) ((driver d) (cmd i64) (plan p/Plan)) -> i64 !e
+    (let* ((pre (vk-barrier driver cmd 18432 2048 16448 96))
+           (bind (if (= pre 0) (vk-bind-buffers driver cmd (tokens (p/plan-buffers plan))) pre))
+           (push (if (= bind 0) (vk-push-constants driver cmd (p/plan-bytes plan)) bind))
+           (run (if (= push 0) (vk-dispatch driver cmd (p/plan-gx plan) (p/plan-gy plan) (p/plan-gz plan)) push)))
+      (if (= run 0) (vk-barrier driver cmd 2048 16384 64 8192) run)))
+
+  ;; Return command status independently of whether failed cleanup makes reuse unsafe.
+  (def- (encode d !e :where (VulkanDriver d !e)) ((driver d) (s c/Session) (plan p/Plan)) -> (pair i64 bool) !e
+    (let* ((dev (c/session-device s))
+           (pipe (at (c/session-pipelines s) (p/plan-pipeline plan)))
+           (cmd (vk-begin-cmd driver dev pipe)))
+      (if (<= cmd 0)
+        (cons (if (< cmd 0) cmd -5) nil)
+        (let* ((rc (record-command driver cmd plan))
+               (fence (if (= rc 0) (vk-submit-fence driver cmd) rc)))
+          (cond
+            ((or (not (= rc 0)) (<= fence 0))
+             (cons (if (< fence 0) fence -5) (not (vk-abort-cmd driver cmd))))
+            ((= (vk-wait-fence driver dev fence 120000000000) 0) (cons 0 nil))
+            (t (cons -5 t)))))))
+
+  ;; Validate, then dispatch through the native Vulkan interface.
+  (def (vk-run d !e :where (VulkanDriver d !e)) ((driver d) (s c/Session) (op sym) (hs (list int)) (ps (list int)))
+    -> (pair c/Session i64) !e
+    (cond ((= (c/session-state s) -6) (cons s -6))
+      ((c/session-metal s) (c/record-error s -2 nil))
+      (t (x/run-plan (vk-memory driver) s op hs ps (lambda ((ctx c/Session) (plan p/Plan)) -> (pair i64 bool)
+        (encode driver ctx plan))))))
+
+  ;; Close is idempotent. The returned closed snapshot is used for subsequent calls.
+  (def (vk-close d !e :where (VulkanDriver d !e)) ((driver d) (s c/Session)) -> (pair c/Session bool) !e
+    (if (or (= (c/session-state s) -6) (c/session-metal s)) (cons s nil)
+      (let ((ok (destroy driver (c/session-device s) (c/session-dummy s) (c/session-pipelines s) (c/session-buffers s))))
+        (cons (c/close-session (if ok s (car (c/record-error s -5 nil)))) ok)))))

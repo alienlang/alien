@@ -1,0 +1,171 @@
+;;; Pure-Alien Metal and Vulkan GPU dispatch runtime core for Phase-3 native driver/daemon wiring.
+;;; Native C/ObjC stays in service until the Phase-3 switchover. No host kernel execution here.
+;;; A serialized owner threads the latest Session through transitions. Do not replay old snapshots.
+;;; Session IDs must be issued once across both backends by the daemon's session allocator.
+
+(module gpu_dispatch_core
+  (export Session Slot GpuMemory gpu-new-native gpu-free-native gpu-read-native gpu-write-native
+    gpu-zero-native new-session close-session session-state session-device session-dummy session-pipelines
+    session-metal session-gx session-gy session-sg session-split configure session-first-error
+    session-buffers record-error valid-session-id? next-generation make-handle resolve-slot
+    resolve-dummy slot-native slot-bytes slot-physical alloc-buffer free-buffer upload download encode-u32 ceil-div narrow)
+
+  ;; A successful allocation returns (0 . nonzero-token) with at least physical bytes.
+  ;; Tokens are full-width opaque integers, independent of status. Cleanup consumes a token.
+  (trait (GpuMemory d !e)
+    (gpu-new-native ((driver d) (device i64) (logical i64) (physical i64)) -> (pair i64 int) !e)
+    (gpu-free-native ((driver d) (device i64) (buffer int)) -> bool !e)
+    (gpu-read-native ((driver d) (device i64) (buffer int) (size i64)) -> (? str) !e)
+    (gpu-write-native ((driver d) (device i64) (buffer int) (bytes str)) -> i64 !e)
+    (gpu-zero-native ((driver d) (device i64) (buffer int) (size i64)) -> i64 !e))
+
+  ;; An unused slot has native=0; a retired slot is never linked into the free list.
+  (struct Slot (native int) (bytes i64) (physical i64) (generation i64) (next i64))
+
+  ;; Up to 4096 slots in a persistent radix tree, with O(1) free-list selection.
+  (struct Table (slots (pvec Slot)) (free i64) (live i64))
+
+  ;; State is 0 (open), -5 (poisoned), or -6 (closed). The first failure is sticky.
+  (struct Session (id i64) (metal bool) (device i64) (dummy int) (pipelines (vec i64))
+    (gx i64) (gy i64) (max-buffers i64) (sg bool) (split i64) (table Table)
+    (state i64) (first-error i64))
+
+  ;; IDs are 29 bits. Generation and slot occupy the remaining 19 and 12 bits.
+  (def valid-session-id? ((id int)) -> bool (and (>= id 0) (< id 536870912)))
+
+  ;; Advance only the generation field, reserving zero as the wrap marker.
+  (def next-generation ((old i64)) -> i64 (fxand (fx+ old 1) 524287))
+
+  ;; No generation bit may carry into the session prefix.
+  (def make-handle ((id i64) (generation i64) (index i64)) -> i64
+    (fxor (fxshl id 31) (fxor (fxshl (fxand generation 524287) 12) index)))
+
+  ;; A zero-capacity table needs no preallocation, but never grows beyond 4096 entries.
+  (def new-session ((id i64) (metal bool) (dev i64) (dummy int) (pipes (vec i64))
+                    (gx i64) (gy i64) (max-buffers i64) (sg bool)) -> Session
+    (make-session id metal dev dummy pipes gx gy max-buffers sg 0 (make-table (pvec-empty) -1 0) 0 0))
+
+  ;; Update persistent state without copying the buffer table.
+  (def- replace-state ((s Session) (table Table) (state i64) (first i64)) -> Session
+    (make-session (session-id s) (session-metal s) (session-device s) (session-dummy s)
+      (session-pipelines s) (session-gx s) (session-gy s) (session-max-buffers s)
+      (session-sg s) (session-split s) table state first))
+
+  ;; Retain the earliest error even if a later failure poisons the device.
+  ;; Driver status -8 denotes explicit device loss and is never returned to callers.
+  (def record-error ((s Session) (code i64) (poison bool)) -> (pair Session i64)
+    (let ((status (if (= code -8) -5 code)))
+      (cons (if (and (< status 0) (not (= (session-state s) -6)))
+              (replace-state s (session-table s) (if (or poison (= code -8)) -5 (session-state s))
+                (if (= (session-first-error s) 0) status (session-first-error s)))
+              s)
+        status)))
+
+  ;; The closed snapshot carries no live buffers, even after a poisoned close.
+  (def close-session ((s Session)) -> Session
+    (make-session (session-id s) (session-metal s) 0 0 #() 0 0 0 nil 0
+      (make-table (pvec-empty) -1 0) -6 (session-first-error s)))
+
+  ;; Expose the slots only for ordered shutdown. Inactive entries have token zero.
+  (def session-buffers ((s Session)) -> (pvec Slot) (table-slots (session-table s)))
+
+  ;; A Metal session may select supported SIMD-group GEMM and a native SDPA split.
+  (def configure ((s Session) (sg bool) (split i64)) -> Session
+    (make-session (session-id s) (session-metal s) (session-device s) (session-dummy s)
+      (session-pipelines s) (session-gx s) (session-gy s) (session-max-buffers s)
+      sg split (session-table s) (session-state s) (session-first-error s)))
+
+  ;; Narrow quantities already bounded by caller-side validation.
+  (def narrow ((n int)) -> i64 (if (fixnump n) (fx+ n 0) -1))
+
+  ;; Reject wide and negative inputs before narrowing to fixnum shifts.
+  (def resolve-slot ((s Session) (handle int)) -> (? Slot)
+    (if (or (= (session-state s) -6) (<= handle 0) (>= handle 1152921504606846976))
+      nil
+      (let* ((index (fxand (narrow handle) 4095))
+             (slot (pvec-get-or (session-buffers s) index nil)))
+        (if (and slot (not (= (slot-native slot) 0))
+                 (= handle (make-handle (session-id s) (slot-generation slot) index)))
+          slot nil))))
+
+  ;; Optional RMSNorm reads this private binding only when its weight flag is set.
+  (def resolve-dummy ((s Session)) -> Slot (make-slot (session-dummy s) 0 16 0 -1))
+
+  ;; Metal keeps its legacy power-of-two size classes through one page.
+  (def- small-metal ((n i64) (size i64)) -> i64
+    (if (>= size n) size (small-metal n (fx* size 2))))
+
+  ;; Round the physical size independently of the logical extent seen by every operation.
+  (def- allocation-size ((metal bool) (n i64)) -> i64
+    (cond
+      ((< n 0) -2)
+      ((and metal (<= n 4096)) (small-metal n 16))
+      ((< n 16) 16)
+      (metal (+ n (mod (- 4096 (mod n 4096)) 4096)))
+      (t (+ n (mod (- 16 (mod n 16)) 16)))))
+
+  ;; Claim a slot only after native allocation succeeds. A failed allocation changes no ownership.
+  (def (alloc-buffer d !e :where (GpuMemory d !e)) ((driver d) (s Session) (n int)) -> (pair Session i64) !e
+    (let* ((table (session-table s)) (slots (table-slots table))
+           (head (table-free table)) (fresh (< head 0)) (index (if fresh (pvec-len slots) head)))
+      (cond
+        ((< (session-state s) 0) (cons s (session-state s)))
+        ((< n 0) (record-error s -2 nil))
+        ((or (>= index 4096) (>= (table-live table) (session-max-buffers s))) (record-error s -3 nil))
+        ((and (not (session-metal s)) (>= n 18446744073709551601)) (record-error s -7 nil))
+        ((> n (if (session-metal s) 1152921504606842880 4294967280)) (record-error s -3 nil))
+        (t (let* ((logical (narrow n)) (physical (allocation-size (session-metal s) logical))
+                  (result (gpu-new-native driver (session-device s) logical physical))
+                  (rc (car result)) (native (cdr result)))
+             (if (or (not (= rc 0)) (= native 0))
+               (record-error s (if (= rc 0) -3 rc) nil)
+               (let* ((old (if fresh (make-slot 0 0 0 0 -1) (pvec-ref slots index)))
+                      (gen (next-generation (slot-generation old)))
+                      (slot (make-slot native logical physical gen -1))
+                      (table1 (make-table (if fresh (pvec-push slots slot) (pvec-set slots index slot))
+                                (if fresh -1 (slot-next old)) (fx+ (table-live table) 1))))
+                 (cons (replace-state s table1 0 (session-first-error s))
+                   (make-handle (session-id s) gen index)))))))))
+
+  ;; Retire before wrapping a slot, so no stale handle becomes valid in the same session.
+  ;; A poisoned device defers physical release until its backend quiesces during close.
+  (def (free-buffer d !e :where (GpuMemory d !e)) ((driver d) (s Session) (handle int)) -> (pair Session i64) !e
+    (let ((slot (resolve-slot s handle)))
+      (cond
+        ((not slot) (record-error s -6 nil))
+        ((= (session-state s) -5) (cons s -5))
+        (t (let* ((released (gpu-free-native driver (session-device s) (slot-native slot)))
+                  (table (session-table s)) (index (fxand (narrow handle) 4095))
+                  (gen (slot-generation slot)) (retired (= (next-generation gen) 0))
+                  (slots (pvec-set (table-slots table) index (make-slot 0 0 0 gen (table-free table))))
+                  (next (make-table slots (if retired (table-free table) index) (fx- (table-live table) 1))))
+             (record-error (replace-state s next 0 (session-first-error s)) (if released 0 -5) (not released)))))))
+
+  ;; Transfer bytes only within the logical extent of a live slot.
+  (def (upload d !e :where (GpuMemory d !e)) ((driver d) (s Session) (handle int) (bytes str)) -> (pair Session i64) !e
+    (let ((slot (resolve-slot s handle)))
+      (cond
+        ((not slot) (record-error s -6 nil))
+        ((= (session-state s) -5) (cons s -5))
+        ((> (len bytes) (slot-bytes slot)) (record-error s -2 nil))
+        ((= (len bytes) 0) (cons s 0))
+        (t (record-error s (gpu-write-native driver (session-device s) (slot-native slot) bytes) nil)))))
+
+  ;; A read must return the exact requested byte count or fail without exposing a partial value.
+  (def (download d !e :where (GpuMemory d !e)) ((driver d) (s Session) (handle int) (n int)) -> (pair Session (pair i64 str)) !e
+    (let* ((slot (resolve-slot s handle))
+           (rc (cond ((not slot) -6) ((= (session-state s) -5) -5)
+                 ((or (< n 0) (> n (slot-bytes slot))) -2) (t 0))))
+      (cond ((< rc 0) (cons (car (record-error s rc nil)) (cons rc "")))
+        ((= n 0) (cons s (cons 0 "")))
+        (slot (let ((data (gpu-read-native driver (session-device s) (slot-native slot) (narrow n))))
+                (if (and data (= (len data) n)) (cons s (cons 0 data))
+                  (cons (car (record-error s -5 nil)) (cons -5 "")))))
+        (t (cons s (cons -6 ""))))))
+
+  ;; Encode a small native parameter block with the runtime's little-endian builders.
+  (def encode-u32 ((words (list int))) -> str
+    (if (null words) "" (cat (bytes-u32 (car words)) (encode-u32 (cdr words)))))
+
+  ;; Round up without relying on n+d-1 fitting the argument width.
+  (def ceil-div ((n i64) (d i64)) -> i64 (if (= n 0) 0 (fx+ 1 (fx/ (fx- n 1) d)))))

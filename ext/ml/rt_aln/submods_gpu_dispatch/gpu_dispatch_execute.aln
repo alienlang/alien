@@ -1,0 +1,41 @@
+;;; Shared execution boundary for Phase-3 Vulkan and Metal native driver wiring.
+;;; No FFI closures are stored. The typed encoder is called only after shared validation.
+
+(module gpu_dispatch_execute
+  (import gpu_dispatch_core :as c)
+  (import gpu_dispatch_plan :as p)
+  (export run-plan release-buffers)
+
+  ;; Read only the checked ID extent, before issuing any GPU commands.
+  (def- (check-embed d !e :where (c/GpuMemory d !e))
+    ((driver d) (s c/Session) (plan p/Plan) (ps (list int))) -> i64 !e
+    (let* ((slot (nth 1 (p/plan-buffers plan))) (kind (c/narrow (nth 3 ps)))
+           (tokens (c/narrow (car ps))) (n (fx* tokens (if (= kind 2) 8 4)))
+           (data (c/gpu-read-native driver (c/session-device s) (c/slot-native slot) n)))
+      (cond ((or (not data) (not (= (len data) n))) -5)
+        ((not (p/embed-ids-ok? data tokens (c/narrow (nth 2 ps)) kind 0)) -2)
+        (t 0))))
+
+  ;; Invoke a native command, mapped fill, or mapped read as dictated by the checked plan.
+  (def (run-plan d !e :where (c/GpuMemory d !e))
+    ((driver d) (s c/Session) (op sym) (hs (list int)) (ps (list int))
+     (encode (fn (c/Session p/Plan) (pair i64 bool) !e))) -> (pair c/Session i64) !e
+    (let* ((plan (p/plan-op s op hs ps)) (status (p/plan-code plan)))
+      (cond
+        ((= status -6) (cons s -6))
+        ((< status 0) (c/record-error s status nil))
+        ((= status 1) (cons s 0))
+        ((= status 2)
+         (let ((slot (nth (- (len hs) 1) (p/plan-buffers plan))))
+           (c/record-error s (c/gpu-zero-native driver (c/session-device s) (c/slot-native slot) (p/plan-zero plan)) nil)))
+        (t (let* ((valid (if (eq op 'embed) (check-embed driver s plan ps) 0))
+                  (result (if (= valid 0) (funcall encode s plan) (cons valid nil))))
+             (c/record-error s (car result) (cdr result)))))))
+
+  ;; Close releases every live slot, even when cleanup of an earlier slot reports failure.
+  (def (release-buffers d !e :where (c/GpuMemory d !e))
+    ((driver d) (device i64) (slots (pvec c/Slot)) (i i64) (ok bool)) -> bool !e
+    (if (>= i (pvec-len slots)) ok
+      (let* ((token (c/slot-native (pvec-ref slots i)))
+             (released (if (= token 0) t (c/gpu-free-native driver device token))))
+        (release-buffers driver device slots (+ i 1) (and ok released))))))

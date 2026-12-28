@@ -1,0 +1,787 @@
+#!/usr/bin/env alien-run
+;;; Runner: alien-run
+;;; C oracle: Vulkan rows captured rt_vulkan_ops.c with recording PFN callbacks.
+;;; Metal rows use the native C ABI planner/header and launch arithmetic from rt_metal_ops.m.
+;;; These are command and status checks, not numerical GPU execution on a mock device.
+;;; Buffer handles and scalar inputs are checked before conversion to the native ABI.
+
+(import gpu_dispatch_core :as c)
+(import gpu_dispatch_plan :as p)
+(import gpu_dispatch_vk :as vk)
+(import gpu_dispatch_metal :as m)
+(import gpu_dispatch_tape :as tape)
+(import sh :as sh)
+(import str :as strlib)
+
+;; Every assertion contributes exactly one check or terminates the process with its name.
+(def- check (name expected actual)
+  (if (equal expected actual) 1
+    (error (cat "GPU_ASSERT " name " expected " (str expected) " got " (str actual)))))
+
+;; Assert a complete, ordered tape and clear it for the next command (not the allocator).
+(def- check-tape ((d tape/Tape) (name str) (expected str)) -> i64 (!fs !fs-ro)
+  (let ((count (check name expected (read-file (tape/tape-path d)))))
+    (write-file (tape/tape-path d) "")
+    count))
+
+;; Stop immediately if opening or allocating did not produce an owned token.
+(def- opened ((r (pair i64 (? c/Session)))) -> c/Session
+  (let ((a (cdr r))) (if (and (= (car r) 0) a) a (error (cat "GPU_ASSERT open-success " (str (car r)))))))
+
+;; Bind fresh test buffers at predictable native slots without assuming public handle values.
+(def- (allocate-four d !e :where (c/GpuMemory d !e)) ((driver d) (s c/Session) (n i64) (hs (list int)))
+  -> (pair c/Session (list int)) !e
+  (if (= (len hs) 4) (cons s (reverse hs))
+    (let ((q (c/alloc-buffer driver s n)))
+      (if (> (cdr q) 0) (allocate-four driver (car q) n (cons (cdr q) hs))
+        (error "GPU_ASSERT four-buffers")))))
+
+;; C registry: binding count, exact byte size, and monotonic distinct pipeline indices.
+(def- vk-pipes ((k i64) (end i64)) -> str
+  (if (= k end) ""
+    (cat (tape/event-line 'vk-compile (list 21 k (at #(3 3 3 2 4 3 3 4 3 4 4 2 2 2 4) k)
+           (at #(4 4 16 8 16 20 12 8 16 12 40 4 4 36 16) k) t))
+      (vk-pipes (+ k 1) end))))
+
+;; The native Metal entry point list, including both optional GEMM pipelines.
+(def- metal-pipes ((names (list str)) (k i64)) -> str
+  (if (null names) ""
+    (cat (tape/event-line 'mtl-compile (list 22 k (car names))) (metal-pipes (cdr names) (+ k 1)))))
+
+;; Match native initialization and cleanup order without hiding missing releases.
+(def- release-pipes ((event sym) (dev i64) (i i64) (end i64)) -> str
+  (if (= i end) "" (cat (tape/event-line event (list dev i)) (release-pipes event dev (+ i 1) end))))
+
+;; Exactly one bind, parameter upload, and dispatch, delimited by the native Vulkan barriers.
+(def- vk-command ((pipe i64) (hex str) (grid (list i64)) (bufs (list int))) -> str
+  (cat (tape/event-line 'vk-begin (list 21 pipe)) (tape/event-line 'vk-barrier '(41 18432 2048 16448 96))
+    (tape/event-line 'vk-bind (cons 41 bufs)) (tape/event-line 'vk-push (list 41 hex))
+    (tape/event-line 'vk-dispatch (cons 41 grid)) (tape/event-line 'vk-barrier '(41 2048 16384 64 8192))
+    (tape/event-line 'vk-submit '(41)) (tape/event-line 'vk-wait '(21 51 120000000000))))
+
+;; Metal buffers bind individually, with zero byte offset; parameters follow the last slot.
+(def- metal-bind ((bufs (list int)) (i i64)) -> str
+  (if (null bufs) ""
+    (cat (tape/event-line 'mtl-bind (list 42 i (car bufs) 0)) (metal-bind (cdr bufs) (+ i 1)))))
+
+;; Grid and threadgroup sizes are separate native arguments, including both Z dimensions.
+(def- metal-command ((pipe i64) (hex str) (dims (list i64)) (bufs (list int))) -> str
+  (cat (tape/event-line 'mtl-begin (list 22 pipe)) (metal-bind bufs 0)
+    (tape/event-line 'mtl-bytes (list 42 (len bufs) hex))
+    (tape/event-line 'mtl-dispatch (cons 42 dims)) (tape/event-line 'mtl-wait '(42))))
+
+;; Each nonempty backend column is (native pipeline, literal payload hex, native dimensions).
+(def- oracle-rows ()
+  '((add add 3 (257) (200 "01010000" 5 1 1) (311 "01010000" 2 1 1 256 1 1))
+    (swiglu swiglu 3 (129) (201 "81000000" 3 1 1) (310 "81000000" 1 1 1 256 1 1))
+    (rmsnorm rmsnorm 3 (3 7 981467136) (202 "03000000070000000000803a01000000" 3 1 1) (306 "03000000070000000000803a01000000" 3 1 1 256 1 1))
+    (softmax softmax 2 (5 7) (203 "0500000007000000" 5 1 1) (308 "0500000007000000" 5 1 1 256 1 1))
+    (rope rope 4 (65 3 6 2 1) (204 "41000000030000000600000001000000" 4 1 1) (307 "4100000003000000060000000100000002000000" 1 1 1 256 1 1))
+    (gemm gemm 3 (33 65 17 1 0) (205 "2100000041000000110000000100000000000000" 5 3 1) (300 "2100000041000000110000000100000000000000" 5 3 1 16 16 1))
+    (gemv gemv 3 (17 11 1) (206 "110000000b00000001000000" 17 1 1) (302 "110000000b0000000100000000000000" 5 1 1 128 1 1))
+    (q8-gemv q8-gemv 4 (17 11) (207 "110000000b000000" 17 1 1) (304 "110000000b0000000100000000000000" 3 1 1 128 1 1))
+    (embed embed 3 (3 87 8 2) (208 "03000000570000000800000002000000" 5 1 1) (312 "03000000570000000800000002000000" 2 1 1 256 1 1))
+    (q4-gemv q4-gemv 4 (17 12 6) (209 "110000000c00000006000000" 17 1 1) (305 "110000000c0000000100000006000000" 3 1 1 128 1 1))
+    (sdpa sdpa 4 (2 4 2 3 5 7 9 1048576000 1) (210 "18000000040000000200000002000000030000000500000007000000090000000000803e01000000" 24 1 1)
+      (309 "0200000004000000020000000300000005000000090000000000803e010000000700000004000000" 6 4 1 128 1 1))
+    (f32-f16 f32-f16 2 (257) (211 "01010000" 3 1 1) (313 "01010000" 2 1 1 256 1 1))
+    (f16-f32 f16-f32 2 (129) (212 "81000000" 2 1 1) (314 "81000000" 1 1 1 256 1 1))
+    (copy copy 2 (2 5 33 1 260 40 3 193 40) (213 "02000000050000002100000001000000040100002800000003000000c100000028000000" 6 1 1)
+      (315 "020000000500000021000000000000000100000000000000040100000000000028000000000000000300000000000000c1000000000000002800000000000000" 2 2 2 32 4 1))
+    (q4-gemm q4-gemm 4 (3 17 12 6) (214 "03000000110000000c00000006000000" 51 1 1) nil)
+    (gemm-f16 gemm-f16 3 (33 65 17 0 1) nil (301 "2100000041000000110000000000000001000000" 5 3 1 16 16 1))
+    (gemv-f16 gemv-f16 3 (17 11 1) nil (303 "110000000b0000000100000000000000" 5 1 1 128 1 1))
+    (gemm-sg gemm 3 (33 65 17 1 0) nil (316 "2100000041000000110000000100000000000000" 2 1 1 128 1 1))
+    (gemm-f16-sg gemm-f16 3 (33 65 17 0 1) nil (317 "2100000041000000110000000000000001000000" 2 1 1 128 1 1))
+    (rmsnorm-dummy rmsnorm 3 (3 7 981467136) (202 "03000000070000000000803a00000000" 3 1 1) (306 "03000000070000000000803a00000000" 3 1 1 256 1 1))))
+
+;; Limit a fixture binding list to the number expected by a native op.
+(def- take (n xs) (if (= n 0) nil (cons (car xs) (take (- n 1) (cdr xs)))))
+
+;; Compare all launches against their captured byte, pipeline and dimension oracle.
+(def- test-launches ((d tape/Tape) (s c/Session) (hs (list int)) (rows (list (list any)))) -> i64 (!fs !fs-ro)
+  (if (null rows) 0
+    (let* ((row (car rows)) (name (car row)) (op (nth 1 row)) (nb (nth 2 row))
+           (metal (c/session-metal s)) (e (nth (if metal 5 4) row)))
+      (+ (if (null e) 0
+           (let* ((dummy (eq name 'rmsnorm-dummy)) (bufs (take nb (if dummy '(101 100 103) '(101 102 103 104))))
+                  (handles (take nb (if dummy (list (car hs) 0 (nth 2 hs)) hs)))
+                  (sg (or (eq name 'gemm-sg) (eq name 'gemm-f16-sg)))
+                  (ctx (if metal (car (m/mtl-configure s sg 0)) s))
+                  (ps (if (and (not metal) (eq op 'rope)) '(65 3 6 0 1) (nth 3 row)))
+                  (tag (cat (if metal "m-" "v-") (str name)))
+                  (res (if metal (m/mtl-run d ctx op handles ps) (vk/vk-run d ctx op handles ps)))
+                  (read (if (eq op 'embed) (tape/event-line (if metal 'mtl-read 'vk-read) (list (if metal 22 21) 102 24)) ""))
+                  (expected (cat read (if metal (metal-command (car e) (nth 1 e) (cdr (cdr e)) bufs)
+                                            (vk-command (car e) (nth 1 e) (cdr (cdr e)) bufs)))))
+             (+ (check (cat tag "-status") 0 (cdr res)) (check-tape d (cat tag "-tape") expected))))
+        (test-launches d s hs (cdr rows))))))
+
+;; C ABI extents plus shared alias and handle rules. IDs refer to slots of
+;; 16384 bytes, 16384 bytes, 16384 bytes, 16384 bytes, 12 bytes, 20 bytes and 0 bytes.
+(def- bound-rows ()
+  '((copy-tight copy (4 5) (2 1 1 0 1 91 0 4 93) 0)
+    (copy-src-offset copy (4 5) (2 1 1 3 1 0 0 4 0) -2)
+    (copy-src-stride copy (4 5) (2 1 1 0 3 0 0 4 0) -2)
+    (copy-dst-offset copy (4 5) (2 1 1 0 1 0 5 4 0) -2)
+    (copy-dst-stride copy (4 5) (2 1 1 0 1 0 0 5 0) -2)
+    (copy-dst-negative copy (4 5) (2 1 1 0 1 0 -1 4 0) -2)
+    (copy-src-inner copy (4 5) (1 2 1 0 0 3 0 0 2) -2)
+    (copy-dst-inner copy (4 5) (1 2 1 0 0 2 0 0 5) -2)
+    (copy-row-overlap copy (0 1) (1 2 3 0 0 3 0 0 2) -2)
+    (copy-plane-overlap copy (0 1) (2 2 3 0 6 3 0 5 3) -2)
+    (copy-overflow copy (0 1) (2 2 3 0 18446744073709551615 3 0 6 3) -7)
+    (gemv-B gemv (0 4 2) (4 4 1) -2)
+    (gemv-Y gemv (0 1 4) (4 4 1) -2)
+    (gemv-A gemv (4 1 2) (4 4 1) -2)
+    (gemm-B gemm (0 4 2) (2 5 3 1 0) -2)
+    (gemm-C gemm (0 1 4) (2 5 3 1 0) -2)
+    (rope-cos rope (0 4 2 3) (3 3 4 0 1) -2)
+    (rope-sin rope (0 1 5 3) (3 3 4 0 1) -2)
+    (rope-pos-cos rope (0 5 2 3) (3 2 4 1 1) -2)
+    (rope-pos-sin rope (0 1 5 3) (3 2 4 1 1) -2)
+    (rope-odd rope (0 1 2 3) (3 2 5 0 0) -2)
+    (embed-T embed (0 5 2) (3 4 4 2) -2)
+    (embed-V embed (4 1 2) (1 4 4 1) -2)
+    (embed-D embed (0 1 4) (2 4 4 1) -2)
+    (embed-kind embed (0 1 2) (1 4 4 3) -2)
+    (q4-K-mod-gs q4-gemv (0 1 2 3) (17 13 6) -2)
+    (q4-scale q4-gemv (0 1 4 3) (17 12 6) -2)
+    (q8-weight q8-gemv (0 4 2 3) (17 11) -2)
+    (sdpa-empty-invalid-handle sdpa (0 -1 2 3) (0 4 2 3 5 7 9 1048576000 1) -6)
+    (sdpa-empty sdpa (0 1 2 3) (0 4 2 3 5 7 9 1048576000 1) 1)
+    (sdpa-K-capacity sdpa (0 5 2 3) (1 2 1 1 1 4 4 1048576000 1) -2)
+    (sdpa-V-capacity sdpa (0 1 5 3) (1 2 1 1 1 4 4 1048576000 1) -2)
+    (sdpa-heads sdpa (0 1 2 3) (1 5 2 1 1 4 4 1048576000 1) -2)
+    (sdpa-prefix sdpa (0 1 2 3) (1 2 1 1 5 4 4 1048576000 1) -2)
+    (alias-down f32-f16 (0 0) (4) -2)
+    (alias-up f16-f32 (1 1) (4) -2)
+    (alias-add-A add (0 1 0) (3) 0)
+    (alias-add-B add (0 1 1) (3) 0)
+    (alias-copy copy (0 0) (1 1 1 0 0 0 0 0 0) -2)
+    (bad-rms-weight rmsnorm (0 -1 2) (3 7 981467136) -6)
+    (rms-weight-bounds rmsnorm (0 5 2) (3 7 981467136) -2)
+    (logical-zero add (0 1 6) (1) -2)))
+
+;; -1 is a forged handle; every other index uses a live public handle.
+(def- handles (ids hs)
+  (if (null ids) nil (cons (if (= (car ids) -1) 1152921504606846976 (nth (car ids) hs)) (handles (cdr ids) hs))))
+
+;; Test planner statuses separately to distinguish no-op, fill and dispatch.
+(def- test-bounds (s hs rows)
+  (if (null rows) 0
+    (let* ((r (car rows)) (plan (p/plan-op s (nth 1 r) (handles (nth 2 r) hs) (nth 3 r))))
+      (+ (check (str (car r)) (nth 4 r) (p/plan-code plan)) (test-bounds s hs (cdr rows))))))
+
+;; Allocate one small view for each independent bound and test all byte formulas.
+(def- (test-small d !e :where (c/GpuMemory d !e)) ((driver d) (s c/Session) (hs (list int)))
+  -> (pair c/Session i64) !e
+  (let* ((a (c/alloc-buffer driver s 12)) (b (c/alloc-buffer driver (car a) 20))
+         (z (c/alloc-buffer driver (car b) 0)))
+    (if (and (> (cdr a) 0) (> (cdr b) 0) (> (cdr z) 0))
+      (cons (car z) (test-bounds (car z) (append hs (list (cdr a) (cdr b) (cdr z))) (bound-rows)))
+      (error "GPU_ASSERT small-buffers"))))
+
+;; End-to-end Vulkan checks include fallback, all shader indices, calls and teardown order.
+(def- test-vk ((d tape/Tape)) -> i64 (!fs !fs-ro)
+  (let* ((s0 (opened (vk/vk-open d 268435456 nil)))
+         (init (check-tape d "v-loader-pipelines-init"
+                 (cat (tape/event-line 'vk-loader '("libvulkan.so.1"))
+                   (tape/event-line 'vk-loader '("libvulkan.so")) (tape/event-line 'vk-loader '("libMoltenVK.dylib"))
+                   (tape/event-line 'vk-create '(11)) (tape/event-line 'vk-limits '(21)) (vk-pipes 0 15)
+                   (tape/event-line 'vk-alloc '(21 16 16 100)) (tape/event-line 'vk-zero '(21 100 16)))))
+         (a (allocate-four (vk/vk-memory d) s0 16384 nil)) (s1 (car a)) (hs (cdr a))
+         (allocs (check-tape d "v-user-buffer-lifetimes"
+                   (cat (tape/event-line 'vk-alloc '(21 16384 16384 101)) (tape/event-line 'vk-alloc '(21 16384 16384 102))
+                     (tape/event-line 'vk-alloc '(21 16384 16384 103)) (tape/event-line 'vk-alloc '(21 16384 16384 104)))))
+         (launch (test-launches d s1 hs (oracle-rows))) (small (test-small (vk/vk-memory d) s1 hs))
+         (tiny (check-tape d "v-padding-and-zero-byte"
+                 (cat (tape/event-line 'vk-alloc '(21 12 16 105)) (tape/event-line 'vk-alloc '(21 20 32 106))
+                   (tape/event-line 'vk-alloc '(21 0 16 107)))))
+         (freed (c/free-buffer (vk/vk-memory d) (car small) (car hs)))
+         (closed (vk/vk-close d (car freed))) (again (vk/vk-close d (car closed)))
+         (after (vk/vk-run d (car again) 'add hs '(1))))
+    (+ init allocs launch (cdr small) tiny (check "v-free" 0 (cdr freed)) (check "v-close" t (cdr closed))
+      (check "v-close-twice" nil (cdr again)) (check "v-after-close" -6 (cdr after))
+      (check-tape d "v-close-order" (cat (tape/event-line 'vk-free '(21 101)) (tape/event-line 'vk-quiesce '(21))
+        (release-pipes 'vk-free 21 102 108) (tape/event-line 'vk-free '(21 100))
+        (release-pipes 'vk-destroy-pipe 21 200 215) (tape/event-line 'vk-destroy '(21)))))))
+
+;; Metal tests pin the independent Metal registry and its asynchronous driver boundary.
+(def- test-metal ((d tape/Tape)) -> i64 (!fs !fs-ro)
+  (let* ((s0 (opened (m/mtl-open d 7 "metal:00")))
+         (init (check-tape d "m-ordinal-library-pipelines"
+                 (cat (tape/event-line 'mtl-create '(0)) (tape/event-line 'mtl-library '(22 t))
+                   (tape/event-line 'mtl-alloc '(22 16 16 100))
+                   (metal-pipes '("alien_gemm_f32" "alien_gemm_f16" "alien_gemv_f32" "alien_gemv_f16" "alien_q8_0_gemv"
+                     "alien_q4_g32_gemv" "alien_rmsnorm_f32" "alien_rope_f32" "alien_softmax_f32" "alien_causal_sdpa_f32"
+                     "alien_swiglu_f32" "alien_add_f32" "alien_embed_f32" "alien_cast_f32_to_f16" "alien_cast_f16_to_f32"
+                     "alien_copy_strided_f32" "alien_gemm_f32_sg" "alien_gemm_f16_sg") 0))))
+         (a (allocate-four (m/mtl-memory d) s0 16384 nil)) (s1 (car a)) (hs (cdr a))
+         (allocs (check-tape d "m-user-buffer-lifetimes"
+                   (cat (tape/event-line 'mtl-alloc '(22 16384 16384 101)) (tape/event-line 'mtl-alloc '(22 16384 16384 102))
+                     (tape/event-line 'mtl-alloc '(22 16384 16384 103)) (tape/event-line 'mtl-alloc '(22 16384 16384 104)))))
+         (launch (test-launches d s1 hs (oracle-rows))) (small (test-small (m/mtl-memory d) s1 hs))
+         (tiny (check-tape d "m-padding-and-zero-byte"
+                 (cat (tape/event-line 'mtl-alloc '(22 12 16 105)) (tape/event-line 'mtl-alloc '(22 20 32 106))
+                   (tape/event-line 'mtl-alloc '(22 0 16 107)))))
+         (fill (m/mtl-run d (car small) 'gemm (take 3 hs) '(3 5 0 0 0)))
+         (zero (check-tape d "m-zero-reduction-fill" (tape/event-line 'mtl-zero '(22 103 60))))
+         (closed (m/mtl-close d (car fill))) (again (m/mtl-close d (car closed))))
+    (+ init allocs launch (cdr small) tiny zero (check "m-zero-fill-status" 0 (cdr fill))
+      (check "m-close" t (cdr closed)) (check "m-close-twice" nil (cdr again))
+      (check "m-after-close" -6 (cdr (m/mtl-run d (car again) 'copy (take 2 hs) '(1 1 1 0 0 0 0 0 0))))
+      (check-tape d "m-close-order" (cat (release-pipes 'mtl-free 22 101 108)
+        (release-pipes 'mtl-release-pipe 22 300 318) (tape/event-line 'mtl-free '(22 100)) (tape/event-line 'mtl-release '(22)))))))
+
+;; Compile errors release only acquired pipelines; OOM does not poison, unlike a failed wait.
+(def- test-vk-errors ((file str) (raw str)) -> i64 (!fs !fs-ro)
+  (let* ((d (tape/make-tape file "custom.so" 'ok raw))
+         (dc (tape/make-tape file "custom.so" 'vk-compile-third raw))
+         (dw (tape/make-tape file "custom.so" 'vk-wait raw))
+         (db (tape/make-tape file "custom.so" 'vk-bind raw))
+         (opened-bad (vk/vk-open dc 0 "custom.so"))
+         (unwind (check-tape d "v-compile-unwind-first-error"
+                   (cat (tape/event-line 'vk-loader '("custom.so")) (tape/event-line 'vk-create '(11))
+                     (tape/event-line 'vk-limits '(21)) (vk-pipes 0 4) (tape/event-line 'vk-quiesce '(21))
+                     (release-pipes 'vk-destroy-pipe 21 200 203) (tape/event-line 'vk-destroy '(21)))))
+         (s0 (opened (vk/vk-open d 0 "custom.so")))
+         (init (check-tape d "v-custom-stops-fallback" (cat (tape/event-line 'vk-loader '("custom.so"))
+                   (tape/event-line 'vk-create '(11)) (tape/event-line 'vk-limits '(21)) (vk-pipes 0 15)
+                   (tape/event-line 'vk-alloc '(21 16 16 100)) (tape/event-line 'vk-zero '(21 100 16)))))
+         (bad (c/alloc-buffer (vk/vk-memory d) s0 7777))
+         (oom (check-tape d "v-oom-physical-size" (tape/event-line 'vk-alloc '(21 7777 7792 101))))
+         (a (allocate-four (vk/vk-memory d) (car bad) 16 nil)) (hs (take 3 (cdr a)))
+         (ub (c/upload (vk/vk-memory d) (car a) (car hs) (bytes-u32 9)))
+         (readback (c/download (vk/vk-memory d) (car ub) (car hs) 4))
+         (alloc (check-tape d "v-oom-retry-allocates-and-transfers" (cat
+                    (tape/event-line 'vk-alloc '(21 16 16 101)) (tape/event-line 'vk-alloc '(21 16 16 102))
+                    (tape/event-line 'vk-alloc '(21 16 16 103)) (tape/event-line 'vk-alloc '(21 16 16 104))
+                    (tape/event-line 'vk-write '(21 101 "09000000")) (tape/event-line 'vk-read '(21 101 4)))))
+         (bind (vk/vk-run db (car readback) 'add hs '(1)))
+         (abort-count (check-tape d "v-abort-first-recording-failure" (cat (tape/event-line 'vk-begin '(21 200))
+                    (tape/event-line 'vk-barrier '(41 18432 2048 16448 96)) (tape/event-line 'vk-bind '(41 101 102 103))
+                    (tape/event-line 'vk-abort '(41)))))
+         (good (vk/vk-run d (car bind) 'add hs '(1)))
+         (good-tape (check-tape d "v-recovered-oom-dispatch" (vk-command 200 "01000000" '(1 1 1) '(101 102 103))))
+         (lost (vk/vk-run dw (car good) 'add hs '(1)))
+         (wait-tape (check-tape d "v-failed-wait-order" (vk-command 200 "01000000" '(1 1 1) '(101 102 103))))
+         (again (vk/vk-run d (car lost) 'add hs '(1)))
+         (no-more (check-tape d "v-poison-skips-driver" ""))
+         (cl (vk/vk-close d (car again))))
+    (+ unwind init oom alloc abort-count good-tape wait-tape no-more
+      (check "v-compile-is-compile" -4 (car opened-bad)) (check "v-compile-no-session" nil (cdr opened-bad))
+      (check "v-OOM-status" -3 (cdr bad)) (check "v-OOM-not-poison" 0 (c/session-state (car bad)))
+      (check "v-upload" 0 (cdr ub)) (check "v-download" (cons 0 (bytes-u32 1)) (cdr readback))
+      (check "v-first-recording-failure" -3 (cdr bind)) (check "v-dispatch-after-OOM" 0 (cdr good))
+      (check "v-wait-is-exec" -5 (cdr lost)) (check "v-wait-poisons" -5 (c/session-state (car lost)))
+      (check "v-lost-sticky" -5 (cdr again)) (check "v-first-error-preserved" -3 (c/session-first-error (car cl)))
+      (check "v-close-poisoned" t (cdr cl))
+      (check-tape d "v-poisoned-quiesces-before-free" (cat (tape/event-line 'vk-quiesce '(21))
+        (release-pipes 'vk-free 21 101 105) (tape/event-line 'vk-free '(21 100))
+        (release-pipes 'vk-destroy-pipe 21 200 215) (tape/event-line 'vk-destroy '(21)))))))
+
+;; Out-of-range IDs are rejected after the mapped read and before any GPU command.
+(def- test-metal-errors ((file str)) -> i64 (!fs !fs-ro)
+  (let* ((d (tape/make-tape file "" 'ok (bytes-u64 8)))
+         (compile-bad (tape/make-tape file "" 'mtl-library ""))
+         (wait-bad (tape/make-tape file "" 'mtl-wait ""))
+         (r (m/mtl-open compile-bad 3 "metal"))
+         (unwind (check-tape d "m-library-fail-unwind" (cat (tape/event-line 'mtl-create '(0))
+                       (tape/event-line 'mtl-library '(22 t)) (tape/event-line 'mtl-release '(22)))))
+         (s0 (opened (m/mtl-open d 3 "metal")))
+         (a (allocate-four (m/mtl-memory d) s0 64 nil)) (hs (take 3 (cdr a)))
+         (_cleared (write-file file ""))
+         (invalid (m/mtl-run d (car a) 'embed hs '(1 1 8 2)))
+         (read-only (check-tape d "m-invalid-id-no-dispatch" (tape/event-line 'mtl-read '(22 102 8))))
+         (lost (m/mtl-run wait-bad (car invalid) 'add hs '(1)))
+         (tape-count (check-tape d "m-failed-wait-order" (metal-command 311 "01000000" '(1 1 1 256 1 1) '(101 102 103))))
+         (after (m/mtl-run d (car lost) 'add hs '(1)))
+         (poison-skips (check-tape d "m-poison-skips-driver" ""))
+         (cl (m/mtl-close d (car after))))
+    (+ unwind read-only tape-count poison-skips
+      (check "m-library-failure-is-compile" -4 (car r)) (check "m-invalid-id" -2 (cdr invalid))
+      (check "m-wait-failure-is-exec" -5 (cdr lost)) (check "m-wait-poisons" -5 (c/session-state (car lost)))
+      (check "m-poison-sticky" -5 (cdr after)) (check "m-close-after-wait" t (cdr cl))
+      (check "m-first-error-preserved" -2 (c/session-first-error (car cl))))))
+
+;; Pin signed ID checks and the exact Vulkan group-count clamps independently of work sizes.
+(def- test-numeric-edges () -> i64
+  (let* ((d (make-stress 1)) (s (c/new-session 1 nil 1 2 #() 7 3 4096 nil))
+         (a (allocate-four d s 37000 nil)) (hs (take 3 (cdr a)))
+         (gemm (p/plan-op (car a) 'gemm hs '(65 129 2 0 0)))
+         (cast (p/plan-op (car a) 'f32-f16 (take 2 hs) '(8192))))
+    (+ (check "v-gemm-clamp-status" 0 (p/plan-code gemm))
+      (check "v-gemm-clamp-X-Y" '(7 3 1) (list (p/plan-gx gemm) (p/plan-gy gemm) (p/plan-gz gemm)))
+      (check "v-cast-clamp-status" 0 (p/plan-code cast))
+      (check "v-cast-clamp-X" '(7 1 1) (list (p/plan-gx cast) (p/plan-gy cast) (p/plan-gz cast)))
+      (check "embed-i32-negative" nil (p/embed-ids-ok? (bytes-u32 2147483648) 1 4294967295 1 0))
+      (check "embed-i64-high-word" nil (p/embed-ids-ok? (bytes-u64 4294967297) 1 8 2 0))
+      (check "embed-u32-limit-minus-one" t (p/embed-ids-ok? (bytes-u32 4294967294) 1 4294967295 0 0)))))
+
+;; Real calls and tape assertions share the same backend selection.
+(def- invoke ((d tape/Tape) (s c/Session) (op sym) (hs (list int)) (ps (list int))) -> (pair c/Session i64) (!fs !fs-ro)
+  (if (c/session-metal s) (m/mtl-run d s op hs ps) (vk/vk-run d s op hs ps)))
+
+;; Cases with no expected driver call include valid zero-work requests and validation errors.
+(def- no-command ((d tape/Tape) (s c/Session) (name str) (op sym) (hs (list int)) (ps (list int)) (rc i64)) -> i64 (!fs !fs-ro)
+  (+ (check name rc (cdr (invoke d s op hs ps))) (check-tape d (cat name "-tape") "")))
+
+;; C planners disagree on which destination aliases are allowed even when every slot is live.
+;; Last two columns are the Vulkan and Metal plan statuses, including zero-work and fill.
+(def- parity-rows ()
+  '((swiglu-inplace-g swiglu (0 1 0) (1) 0 0)
+    (swiglu-inplace-u swiglu (0 1 1) (1) 0 0)
+    (add-all-inplace add (0 0 0) (1) 0 0)
+    (softmax-inplace softmax (0 0) (1 2) 0 0)
+    (rms-x-inplace rmsnorm (0 1 0) (1 2 0) 0 0)
+    (rms-weight-alias rmsnorm (0 1 1) (1 2 0) -2 0)
+    (rms-weight-alias-empty rmsnorm (0 1 1) (0 2 0) -2 1)
+    (rms-input-weight-alias rmsnorm (0 0 1) (1 2 0) 0 0)
+    (rope-x-inplace rope (0 1 2 0) (1 2 4 0 0) 0 0)
+    (rope-cos-alias rope (0 1 2 1) (1 2 4 0 0) -2 0)
+    (rope-sin-alias rope (0 1 2 2) (1 2 4 0 0) -2 0)
+    (rope-zero-seq rope (0 1 2 3) (1 0 4 0 0) -2 -2)
+    (rope-d-one rope (0 1 2 3) (1 1 1 0 0) -2 1)
+    (rope-pair-cap rope (0 1 2 3) (4294966783 1 4 0 0) -7 -7)
+    (rope-window-cap rope (0 1 2 3) (1 2 2 4294966783 0) -2 -7)
+    (rope-noop rope (0 1 2 3) (1 0 0 0 0) 1 1)
+    (gemm-alias-a gemm (0 1 0) (2 2 2 0 0) -2 0)
+    (gemm-alias-b gemm (0 1 1) (2 2 2 0 0) -2 0)
+    (gemm-alias-noop gemm (0 1 0) (0 2 2 0 0) -2 1)
+    (gemm-f16-alias gemm-f16 (0 1 0) (2 2 2 0 0) -2 0)
+    (gemv-alias-a gemv (0 1 0) (2 2 0) -2 0)
+    (gemv-alias-b gemv (0 1 1) (2 2 0) -2 0)
+    (gemv-f16-alias gemv-f16 (0 1 1) (2 2 0) -2 0)
+    (q8-alias-x q8-gemv (0 1 2 0) (2 2) -2 0)
+    (q8-alias-w q8-gemv (0 1 2 1) (2 2) -2 0)
+    (q8-alias-scale q8-gemv (0 1 2 2) (2 2) -2 0)
+    (q4-alias-x q4-gemv (0 1 2 0) (2 2 2) -2 0)
+    (q4-alias-w q4-gemv (0 1 2 1) (2 2 2) -2 0)
+    (q4-alias-scale q4-gemv (0 1 2 2) (2 2 2) -2 0)
+    (q4-gemm-alias q4-gemm (0 1 2 2) (2 2 2 2) -2 -2)
+    (q4-zero-g q4-gemv (0 1 2 3) (2 2 0) -2 -2)
+    (q4-odd-g q4-gemv (0 1 2 3) (2 6 3) -2 -2)
+    (q4-empty-n q4-gemv (0 1 2 3) (0 2 0) 1 1)
+    (q4-gemm-bad-g q4-gemm (0 1 2 3) (1 1 6 4) -2 -2)
+    (q4-gemm-cap q4-gemm (0 1 2 3) (1 1 2147483648 2) -7 -2)
+    (sdpa-hkv-zero sdpa (0 1 2 3) (1 2 0 1 1 4 4 0 0) -2 -2)
+    (sdpa-output-bound sdpa (0 1 2 4) (1 2 1 1 1 2 2 0 0) -2 -2)
+    (sdpa-query-bound sdpa (4 1 2 3) (1 2 1 1 1 2 2 0 0) -2 -2)
+    (sdpa-row-cap sdpa (0 1 2 3) (1 2 1 2147483648 1 1 1 0 0) -7 -7)
+    (sdpa-empty-keys sdpa (0 1 2 3) (1 2 1 1 0 2 2 0 0) 0 2)
+    (alias-sdpa-Q sdpa (0 1 2 0) (1 2 1 1 1 2 2 0 0) -2 0)
+    (alias-sdpa-K sdpa (0 1 2 1) (1 2 1 1 1 2 2 0 0) -2 0)
+    (alias-sdpa-V sdpa (0 1 2 2) (1 2 1 1 1 2 2 0 0) -2 0)
+    (embed-alias-table embed (0 1 0) (1 1 1 0) -2 -2)
+    (embed-alias-ids embed (0 1 1) (1 1 1 0) -2 -2)
+    (embed-alias-overflow embed (0 1 0) (4294967295 2 1 0) -2 -7)
+    (embed-bad-kind-empty embed (0 1 0) (0 1 1 3) -2 -2)
+    (embed-work-cap embed (0 1 2) (65536 65536 1 0) -7 -7)
+    (cast-empty-down f32-f16 (0 0) (0) -2 1)
+    (cast-empty-up f16-f32 (0 0) (0) -2 1)
+    (cast-cap-precedence f16-f32 (0 0) (4294967295) -2 -7)
+    (copy-empty-alias copy (0 0) (0 1 1 0 0 0 0 0 0) -2 -2)
+    (copy-empty-wide copy (0 1) (0 4294967295 1 18446744073709551615 0 0 0 0 0) 1 1)
+    (copy-vk-element-cap copy (0 1) (2 32768 32768 0 0 0 0 0 0) -7 -2)
+    (copy-unused-u64 copy (0 1) (1 1 1 0 18446744073709551615 18446744073709551615 0 0 0) 0 0)
+    (copy-u64-plus-one copy (0 1) (1 1 1 18446744073709551616 0 0 0 0 0) -2 -2)
+    (shape-handle-count add (0 1) (1) -2 -2)
+    (shape-params-count add (0 1 2) () -2 -2)
+    (shape-invalid-op missing (0 1 2) (1) -2 -2)
+    (shape-negative add (0 1 2) (-1) -2 -2)
+    (shape-u32-plus-one add (0 1 2) (4294967296) -2 -2)
+    (shape-add-cap add (0 1 2) (4294967295) -7 -7)
+    (shape-gemm-overflow gemm (0 1 2) (4294966783 4294966783 1 0 0) -7 -7)
+    (shape-gemv-overflow gemv (0 1 2) (4294966783 4294966783 0) -7 -7)
+    (shape-rms-overflow rmsnorm (0 1 2) (4294966783 4294966783 0) -7 -7)))
+
+;; Compare backend-specific statuses without requiring a GPU to perform impractically large launches.
+(def- parity-statuses (s hs rows)
+  (if (null rows) 0
+    (let* ((row (car rows)) (plan (p/plan-op s (nth 1 row) (handles (nth 2 row) hs) (nth 3 row)))
+           (expected (nth (if (c/session-metal s) 5 4) row)))
+      (+ (check (cat (if (c/session-metal s) "m-" "v-") (str (car row))) expected (p/plan-code plan))
+        (parity-statuses s hs (cdr rows))))))
+
+;; Fail real lifecycle calls with a freed handle before and after recycling the same slot.
+(def- (lifetime d !e :where (c/GpuMemory d !e)) ((mem d) (driver tape/Tape) (s c/Session) (hs (list int)))
+  -> i64 (!fs !fs-ro !e)
+  (let* ((h (car hs)) (metal (c/session-metal s)) (prefix (if metal "m-" "v-"))
+         (bounds (+ (check (cat prefix "oversize-upload") -2 (cdr (c/upload mem s h (cat (bytes-u64 0) (bytes-u64 0) "a"))))
+                   (check (cat prefix "oversize-download") (cons -2 "") (cdr (c/download mem s h 17)))
+                   (check (cat prefix "negative-download") (cons -2 "") (cdr (c/download mem s h -1)))
+                   (check (cat prefix "zero-upload") 0 (cdr (c/upload mem s h "")))
+                   (check (cat prefix "zero-download") (cons 0 "") (cdr (c/download mem s h 0)))
+                   (check-tape driver (cat prefix "transfer-refused") "")))
+         (f (c/free-buffer mem s h)) (freed (car f))
+         (free-tape (check-tape driver (cat prefix "native-free-once") (if metal
+                     (tape/event-line 'mtl-free '(22 101)) (tape/event-line 'vk-free '(21 101)))))
+         (stale (invoke driver freed 'rmsnorm (list (nth 1 hs) h (nth 2 hs)) '(0 2 0)))
+         (with-error (car (c/record-error freed -3 nil)))
+         (sticky (invoke driver with-error 'rmsnorm (list (nth 1 hs) h (nth 2 hs)) '(2 2 0)))
+         (dead (+ (no-command driver freed (cat prefix "use-after-free") 'add (take 3 hs) '(0) -6)
+                 (no-command driver freed (cat prefix "use-after-free-work") 'add (take 3 hs) '(1) -6)
+                 (check (cat prefix "use-after-free-upload") -6 (cdr (c/upload mem freed h "")))
+                 (check (cat prefix "use-after-free-download") (cons -6 "") (cdr (c/download mem freed h 0)))
+                 (check (cat prefix "use-after-free-free") -6 (cdr (c/free-buffer mem freed h)))
+                 (check (cat prefix "stale-rms-weight") -6 (cdr stale))
+                 (check (cat prefix "stale-rms-first-untouched") 0 (c/session-first-error (car stale)))
+                 (check (cat prefix "stale-rms-existing-error") -3 (c/session-first-error (car sticky)))
+                 (check-tape driver (cat prefix "no-driver-on-stale-rms-or-transfers") "")))
+         (again (c/alloc-buffer mem freed 16)) (live (car again)) (new (cdr again))
+         (reused (check-tape driver (cat prefix "recycle-uses-new-native-buffer") (if metal
+                    (tape/event-line 'mtl-alloc '(22 16 16 106)) (tape/event-line 'vk-alloc '(21 16 16 106)))))
+         (rejected (no-command driver live (cat prefix "recycled-stale") 'add (take 3 hs) '(1) -6))
+         (closed (car (if metal (m/mtl-close driver live) (vk/vk-close driver live))))
+         (_clear (write-file (tape/tape-path driver) ""))
+         (poison-closed (c/record-error closed -8 t)))
+    (+ bounds free-tape dead reused rejected (check (cat prefix "release-status") 0 (cdr f))
+      (check (cat prefix "recycled-index") (mod h 4096) (mod new 4096))
+      (check (cat prefix "recycled-generation") t (not (= h new)))
+      (check (cat prefix "recycled-live") 106 (let ((slot (c/resolve-slot live new))) (if slot (c/slot-native slot) 0)))
+      (check (cat prefix "closed-stays-closed") -6 (c/session-state (car poison-closed)))
+      (check (cat prefix "closed-keeps-first-error") 0 (c/session-first-error (car poison-closed)))
+      (check (cat prefix "closed-alloc") -6 (cdr (c/alloc-buffer mem closed 1)))
+      (check (cat prefix "closed-free") -6 (cdr (c/free-buffer mem closed new)))
+      (check (cat prefix "closed-upload") -6 (cdr (c/upload mem closed new "")))
+      (check (cat prefix "closed-download") (cons -6 "") (cdr (c/download mem closed new 0)))
+      (no-command driver closed (cat prefix "closed-run") 'add (take 3 hs) '(0) -6))))
+
+;; Test both sides of the native alias/no-work boundary through the actual encoders.
+(def- test-inplace ((d tape/Tape) (ctx c/Session) (hs (list int))) -> i64 (!fs !fs-ro)
+  (let* ((metal (c/session-metal ctx)) (prefix (if metal "m-" "v-"))
+         (x (car hs)) (y (nth 1 hs))
+         (empty (+ (no-command d ctx (cat prefix "embed-alias-zero-t") 'embed (list x y x) '(0 2 1 0) 0)
+                  (no-command d ctx (cat prefix "embed-alias-zero-d") 'embed (list x y y) '(2 0 1 2) 0)
+                  (no-command d ctx (cat prefix "embed-alias-nonzero") 'embed (list x y x) '(1 2 1 0) -2)
+                  (no-command d ctx (cat prefix "embed-empty-stale") 'embed (list x 0 x) '(0 2 1 0) -6)))
+         (inplace (invoke d ctx 'add (list x y x) '(3))))
+    (+ empty (check (cat prefix "add-inplace-status") 0 (cdr inplace))
+      (check-tape d (cat prefix "add-inplace-tape") (if metal
+        (metal-command 311 "03000000" '(1 1 1 256 1 1) '(101 102 101))
+        (vk-command 200 "03000000" '(1 1 1) '(101 102 101)))))))
+
+;; Skip an already-counted prefix of the binding list.
+(def- skip (n xs) (if (= n 0) xs (skip (- n 1) (cdr xs))))
+
+;; Replace one live binding at a time with a two-byte allocation, enough to catch
+;; omitted bounds on either input, packed weights, scale vectors, IDs, and destinations.
+(def- short-binding ((d tape/Tape) (ctx c/Session) (hs (list int)) (h int) (row (list any)) (i i64)) -> i64 (!fs !fs-ro)
+  (if (= i (nth 1 row)) 0
+    (let* ((op (car row)) (nb (nth 1 row)) (tag (cat (if (c/session-metal ctx) "m-" "v-") (str op) "-short-" (str i)))
+           (args (append (take i hs) (cons h (take (- nb i 1) (skip (+ i 1) hs))))))
+      (+ (no-command d ctx tag op args (nth 2 row) -2) (short-binding d ctx hs h row (+ i 1))))))
+
+;; Each row uses live views that fit before injecting a short buffer.
+(def- short-bindings ((d tape/Tape) (ctx c/Session) (hs (list int)) (h int) (rows (list (list any)))) -> i64 (!fs !fs-ro)
+  (if (null rows) 0
+    (+ (short-binding d ctx hs h (car rows) 0) (short-bindings d ctx hs h (cdr rows)))))
+
+;; A compact fixture covers actual tape calls alongside the broad planner matrix.
+(def- test-validation ((d tape/Tape) (metal bool)) -> i64 (!fs !fs-ro)
+  (let* ((file (tape/tape-path d)) (_reset (tape/reset-tape file))
+         (s (opened (if metal (m/mtl-open d 4 "metal") (vk/vk-open d 4 "custom.so"))))
+         (a (if metal (allocate-four (m/mtl-memory d) s 16 nil) (allocate-four (vk/vk-memory d) s 16 nil)))
+         (ctx (car a)) (hs (cdr a)) (_clear (write-file file ""))
+         (inplace (test-inplace d ctx hs))
+         (commands (if metal 0 (test-recoverable d ctx (take 3 hs)
+                     '((vk-begin -5 nil) (vk-barrier -5 t) (vk-push -4 t) (vk-dispatch -5 t) (vk-submit -4 t)))))
+         (small (if metal (c/alloc-buffer (m/mtl-memory d) ctx 2) (c/alloc-buffer (vk/vk-memory d) ctx 2)))
+         (plan (parity-statuses (car small) (append hs (list (cdr small))) (parity-rows)))
+         (cast (invoke d (car small) 'f32-f16 (list (car hs) (cdr small)) '(1)))
+         (rounding (check-tape d (if metal "m-odd-cast-alignment" "v-odd-cast-alignment")
+                     (if metal (cat (tape/event-line 'mtl-alloc '(22 2 16 105))
+                                 (metal-command 313 "01000000" '(1 1 1 256 1 1) '(101 105)))
+                       (cat (tape/event-line 'vk-alloc '(21 2 16 105)) (vk-command 211 "01000000" '(1 1 1) '(101 105))))))
+         (up (invoke d (car cast) 'f16-f32 (list (cdr small) (car hs)) '(1)))
+         (up-tape (check-tape d (if metal "m-odd-up-alignment" "v-odd-up-alignment")
+                    (if metal (metal-command 314 "01000000" '(1 1 1 256 1 1) '(105 101))
+                      (vk-command 212 "01000000" '(1 1 1) '(105 101)))))
+         (cast-bound (no-command d (car up) (if metal "m-odd-logical-bounds" "v-odd-logical-bounds")
+                       'f32-f16 (list (car hs) (cdr small)) '(2) -2))
+         (shared '((add 3 (1)) (swiglu 3 (1)) (softmax 2 (1 2)) (rmsnorm 3 (1 2 0))
+                   (rope 4 (1 2 4 0 0)) (gemm 3 (2 2 2 0 0)) (gemv 3 (2 2 0))
+                   (q4-gemv 4 (4 2 2)) (q8-gemv 4 (2 2)) (sdpa 4 (1 2 1 1 1 2 2 0 0))
+                   (embed 3 (1 2 2 0)) (f32-f16 2 (2)) (f16-f32 2 (2)) (copy 2 (1 1 1 0 0 0 0 0 0))))
+         (specific (if metal '((gemm-f16 3 (2 2 2 0 0)) (gemv-f16 3 (2 2 0))) '((q4-gemm 4 (1 3 2 2)))))
+         (bounds (short-bindings d (car small) hs (cdr small) (append shared specific))))
+    (+ inplace commands plan rounding up-tape cast-bound bounds (check "odd-down-status" 0 (cdr cast)) (check "odd-up-status" 0 (cdr up))
+      (if metal (lifetime (m/mtl-memory d) d (car small) hs) (lifetime (vk/vk-memory d) d (car small) hs)))))
+
+;; Loader defaults are observable even when all candidates fail.
+(def- loader-lines ((paths (list str))) -> str
+  (if (null paths) "" (cat (tape/event-line 'vk-loader (list (car paths))) (loader-lines (cdr paths)))))
+
+;; An explicit path never falls back; a library that loads but fails probe is closed once.
+(def- test-vk-open-edges ((file str) (rows (list (list any)))) -> i64 (!fs !fs-ro)
+  (if (null rows) 0
+    (let* ((r (car rows)) (tag (str (car r))) (d (tape/make-tape file (nth 1 r) (nth 2 r) ""))
+           (opened (vk/vk-open d (nth 3 r) (nth 4 r)))
+           (suffix (if (= (len r) 8) (nth 7 r) "")))
+      (+ (check tag (cons (nth 5 r) nil) opened)
+        (check-tape d (cat tag "-tape") (cat (loader-lines (nth 6 r)) suffix))
+        (test-vk-open-edges file (cdr rows))))))
+
+;; Compare complete early unwind tapes, including device, library and pipeline error codes.
+(def- test-metal-open-edges ((file str) (rows (list (list any)))) -> i64 (!fs !fs-ro)
+  (if (null rows) 0
+    (let* ((row (car rows)) (tag (str (car row))) (d (tape/make-tape file "" (nth 1 row) ""))
+           (_reset (tape/reset-tape file)) (result (m/mtl-open d (nth 2 row) (nth 3 row))))
+      (+ (check tag (cons (nth 4 row) nil) result) (check-tape d (cat tag "-tape") (nth 5 row))
+        (test-metal-open-edges file (cdr rows))))))
+
+;; Native failures at open and caller validation never publish a partial session.
+(def- test-open-edges ((file str)) -> i64 (!fs !fs-ro)
+  (let* ((_reset (tape/reset-tape file)) (loader "libvulkan.so.1") (path-list (list loader))
+         (probe (cat (tape/event-line 'vk-create '(11)) (tape/event-line 'vk-close-loader '(11))))
+         (create (tape/event-line 'mtl-create '(0))) (library (tape/event-line 'mtl-library '(22 t)))
+         (release (tape/event-line 'mtl-release '(22))) (lib-fail (cat create library release))
+         (alloc (tape/event-line 'mtl-alloc '(22 16 16 100)))
+         (mtl-fail (cat create library alloc (tape/event-line 'mtl-compile '(22 0 "alien_gemm_f32"))
+                     (tape/event-line 'mtl-free '(22 100)) release)))
+    (+ (test-vk-open-edges file
+         (list (list 'v-explicit-miss loader 'ok 9 "missing.so" -1 '("missing.so"))
+           (list 'v-explicit-empty loader 'ok 9 "" -1 '(""))
+           (list 'v-explicit-nul loader 'ok 9 (cat loader (bytes-u32 0)) -2 nil)
+           (list 'v-bad-session loader 'ok 536870912 nil -2 nil)
+           (list 'v-android-default "libMoltenVK.dylib" 'android 9 nil -1 '("libvulkan.so"))
+           (list 'v-apple-default loader 'apple 9 nil -1 '("libvulkan.1.dylib" "libMoltenVK.dylib"))
+           (list 'v-default-terminal-probe loader 'vk-create 9 nil -1 path-list probe)
+           (list 'v-explicit-create-oom "odd file.so" 'vk-create-oom 9 "odd file.so" -3 '("odd file.so") probe)
+           (list 'v-hard-load-error loader 'vk-loader 9 nil -3 path-list)
+           (list 'v-invalid-device-limits loader 'vk-limits 9 nil -1 path-list
+             (cat (tape/event-line 'vk-create '(11)) (tape/event-line 'vk-limits '(21))
+               (tape/event-line 'vk-quiesce '(21)) (tape/event-line 'vk-destroy '(21))))))
+      (test-metal-open-edges file
+        (list (list 'm-nondefault-ordinal 'ok 9 "metal:13" -1 "")
+          (list 'm-invalid-device 'ok 9 "vulkan" -2 "")
+          (list 'm-invalid-session 'ok -1 "metal" -2 "")
+          (list 'm-invalid-ordinal 'ok 9 "metal:+0" -2 "")
+          (list 'm-device-unavailable 'mtl-create 9 "metal" -1 create)
+          (list 'm-device-oom 'mtl-create-oom 9 "metal" -3 create)
+          (list 'm-msl-unavailable 'mtl-unavailable 9 "metal" -1 lib-fail)
+          (list 'm-msl-oom 'mtl-lib-oom 9 "metal" -3 lib-fail)
+          (list 'm-msl-exec 'mtl-exec 9 "metal" -5 lib-fail)
+          (list 'm-msl-lost 'mtl-lost 9 "metal" -5 lib-fail)
+          (list 'm-dummy-oom 'mtl-alloc 9 "metal" -3 (cat create library alloc release))
+          (list 'm-pipeline-unsupported 'pipe-unsupported 9 "metal" -1 mtl-fail)
+          (list 'm-pipeline-compile 'mtl-compile 9 "metal" -4 mtl-fail))))))
+
+;; No optional pipeline survives an incomplete pair. Both may be explicitly enabled after an env disable.
+(def- test-sg-open ((file str) (fault sym) (suffix str) (have bool)) -> i64 (!fs !fs-ro)
+  (let* ((d (tape/make-tape file "" fault "")) (_reset (tape/reset-tape file))
+         (s (opened (m/mtl-open d 6 "metal"))) (tag (str fault))
+         (tail (check (cat tag "-open-tail") t (strlib/ends-with (read-file file) suffix)))
+         (config (m/mtl-configure s t 4)) (_clear (write-file file ""))
+         (closed (m/mtl-close d (car config))) (log (read-file file)))
+    (+ tail (check (cat tag "-sg-default") nil (c/session-sg s))
+      (check (cat tag "-configure") (if have 0 -1) (cdr config))
+      (check (cat tag "-close") t (cdr closed))
+      (check (cat tag "-release16-on-close") have (strlib/contains log (tape/event-line 'mtl-release-pipe '(22 316)))))))
+
+;; Inject recording or submit failure and, independently, failure of the abort itself.
+(def- test-abort ((file str) (fault sym) (metal bool) (primary i64) (prior i64)) -> i64 (!fs !fs-ro)
+  (let* ((d (tape/make-tape file "custom.so" 'ok "")) (bad (tape/make-tape file "custom.so" fault ""))
+         (_reset (tape/reset-tape file)) (s (opened (if metal (m/mtl-open d 5 "metal") (vk/vk-open d 5 "custom.so"))))
+         (a (if metal (allocate-four (m/mtl-memory d) s 16 nil) (allocate-four (vk/vk-memory d) s 16 nil)))
+         (ctx (car (c/record-error (car a) prior nil))) (hs (take 3 (cdr a))) (tag (str fault))
+         (_clear (write-file file "")) (r (invoke bad ctx 'add hs '(1)))
+         (aborted (check (cat tag "-called") t (strlib/ends-with (read-file file)
+                    (if metal (tape/event-line 'mtl-abort '(42)) (tape/event-line 'vk-abort '(41))))))
+         (_clear2 (write-file file ""))
+         (blocked (no-command d (car r) (cat tag "-refuses-reuse") 'add hs '(1) -5))
+         (close (if metal (m/mtl-close d (car r)) (vk/vk-close d (car r)))))
+    (+ aborted blocked (check (cat tag "-primary") primary (cdr r))
+      (check (cat tag "-poisons") -5 (c/session-state (car r)))
+      (check (cat tag "-sticky-first") (if (= prior 0) primary prior) (c/session-first-error (car close)))
+      (check (cat tag "-close") t (cdr close)))))
+
+;; Distinguish a recoverable recording or synchronous execution failure from device loss.
+(def- test-recoverable ((d tape/Tape) (s c/Session) (hs (list int)) (rows (list (list any)))) -> i64 (!fs !fs-ro)
+  (if (null rows) 0
+    (let* ((row (car rows)) (fault (car row)) (tag (str fault)) (file (tape/tape-path d))
+           (bad (tape/make-tape file "custom.so" fault "")) (metal (c/session-metal s))
+           (_clear (write-file file "")) (r (invoke bad s 'add hs '(1)))
+           (count (+ (check (cat tag "-recoverable-status") (nth 1 row) (cdr r))
+                    (check (cat tag "-recoverable-state") 0 (c/session-state (car r)))
+                    (check (cat tag "-recoverable-first") (nth 1 row) (c/session-first-error (car r)))
+                    (check (cat tag "-recoverable-abort") (nth 2 row)
+                      (strlib/ends-with (read-file file) (if metal
+                        (tape/event-line 'mtl-abort '(42)) (tape/event-line 'vk-abort '(41)))))))
+           (_clear2 (write-file file "")) (good (invoke d (car r) 'add hs '(1))))
+      (+ count (check (cat tag "-recoverable-retry") 0 (cdr good))
+        (check-tape d (cat tag "-retry-tape") (if metal
+          (metal-command 311 "01000000" '(1 1 1 256 1 1) '(101 102 103))
+          (vk-command 200 "01000000" '(1 1 1) '(101 102 103))))
+        (test-recoverable d s hs (cdr rows))))))
+
+;; The backend owns available workgroup and allocation limits; the wrapper clamps just like C.
+(def- test-vk-memory-edges ((file str) (raw str)) -> i64 (!fs !fs-ro)
+  (let* ((d (tape/make-tape file "custom.so" 'caps raw)) (mem (vk/vk-memory d))
+         (_reset (tape/reset-tape file)) (s (opened (vk/vk-open d 8 "custom.so")))
+         (gx (check "v-raw-zero-gx" 65535 (c/session-gx s))) (gy (check "v-max-gy" 65535 (c/session-gy s)))
+         (_clear (write-file file ""))
+         (count (+ (check "v-negative-alloc" -2 (cdr (c/alloc-buffer mem s -1)))
+                  (check "v-round-overflow" -7 (cdr (c/alloc-buffer mem s 18446744073709551615)))
+                  (check "v-round-overflow-edge" -3 (cdr (c/alloc-buffer mem s 18446744073709551600)))
+                  (check "v-api-range" -3 (cdr (c/alloc-buffer mem s 4294967281)))
+                  (check-tape d "v-invalid-alloc-no-driver" "")))
+         (r (c/alloc-buffer mem s 4294967280))
+         (wide (check-tape d "v-api-range-aligned" (tape/event-line 'vk-alloc '(21 4294967280 4294967280 101))))
+         (b (c/alloc-buffer mem (car r) 17)) (ctx (car b)) (h (cdr b))
+         (packed (check-tape d "v-round-17" (tape/event-line 'vk-alloc '(21 17 32 102))))
+         (cap (check "v-device-buffer-limit" -3 (cdr (c/alloc-buffer mem ctx 0))))
+         (nothing (check-tape d "v-device-limit-no-driver" ""))
+         (w (c/upload (vk/vk-memory (tape/make-tape file "" 'vk-write raw)) ctx h (bytes-u32 1)))
+         (read (c/download (vk/vk-memory (tape/make-tape file "" 'read-short raw)) (car w) h 4))
+         (dropped (c/free-buffer (vk/vk-memory (tape/make-tape file "" 'vk-free raw)) (car read) h))
+         (lost (c/alloc-buffer (vk/vk-memory (tape/make-tape file "" 'alloc-lost raw)) s 1))
+         (null-buf (c/alloc-buffer (vk/vk-memory (tape/make-tape file "" 'alloc-null raw)) s 1)))
+    (+ gx gy count wide packed cap nothing
+      (check "v-write-error" -5 (cdr w)) (check "v-short-read-error" (cons -5 "") (cdr read))
+      (check "v-free-error" -5 (cdr dropped)) (check "v-free-error-poisons" -5 (c/session-state (car dropped)))
+      (check "v-free-error-consumes-slot" nil (c/resolve-slot (car dropped) h))
+      (check "v-alloc-lost" -5 (cdr lost)) (check "v-alloc-lost-poisons" -5 (c/session-state (car lost)))
+      (check "v-alloc-null" -3 (cdr null-buf)) (check "v-alloc-null-recoverable" 0 (c/session-state (car null-buf)))
+      (check "v-memory-edge-close" t (cdr (vk/vk-close d (car dropped)))))))
+
+;; Check Metal size classes, zero-fill byte counts and the configured split payload via real calls.
+(def- test-metal-special ((file str) (raw str)) -> i64 (!fs !fs-ro)
+  (let* ((d (tape/make-tape file "" 'ok raw)) (mem (m/mtl-memory d)) (_reset (tape/reset-tape file))
+         (s (opened (m/mtl-open d 7 "metal"))) (a (allocate-four mem s 64 nil))
+         (ctx (car a)) (hs (cdr a)) (h3 (take 3 hs)) (_clear (write-file file ""))
+         (small (c/alloc-buffer mem ctx 17)) (page (c/alloc-buffer mem (car small) 4097))
+         (sizes (check-tape d "m-size-classes" (cat (tape/event-line 'mtl-alloc '(22 17 32 105))
+                                                  (tape/event-line 'mtl-alloc '(22 4097 8192 106)))))
+         (state (car page))
+         (fills (+ (check "m-gemv-zero" 0 (cdr (m/mtl-run d state 'gemv h3 '(5 0 0))))
+                  (check "m-gemv-f16-zero" 0 (cdr (m/mtl-run d state 'gemv-f16 h3 '(3 0 0))))
+                  (check "m-q8-zero" 0 (cdr (m/mtl-run d state 'q8-gemv hs '(2 0))))
+                  (check "m-q4-zero" 0 (cdr (m/mtl-run d state 'q4-gemv hs '(3 0 2))))
+                  (check "m-sdpa-zero" 0 (cdr (m/mtl-run d state 'sdpa hs '(1 2 1 1 0 2 2 0 0))))
+                  (check-tape d "m-zero-fill-abi" (cat (tape/event-line 'mtl-zero '(22 103 20))
+                    (tape/event-line 'mtl-zero '(22 103 6)) (tape/event-line 'mtl-zero '(22 104 8))
+                    (tape/event-line 'mtl-zero '(22 104 12)) (tape/event-line 'mtl-zero '(22 104 16))))))
+         (mode (m/mtl-configure state nil 1))
+         (run (m/mtl-run d (car mode) 'sdpa hs '(1 2 1 1 1 2 2 0 0)))
+         (split (check-tape d "m-sdpa-configured-split" (metal-command 309
+                   "01000000020000000100000001000000010000000200000000000000000000000200000001000000" '(1 1 1 128 1 1) '(101 102 103 104))))
+         (zero-bad (m/mtl-run (tape/make-tape file "" 'mtl-zero raw) (car run) 'gemm h3 '(1 1 0 0 0))))
+    (+ sizes fills split (check "m-invalid-split" -2 (cdr (m/mtl-configure state nil 3)))
+      (check "m-valid-split" 0 (cdr mode)) (check "m-sdpa-split-run" 0 (cdr run))
+      (check "m-zero-fill-error" -5 (cdr zero-bad))
+      (test-recoverable d state h3 '((mtl-begin -5 nil) (mtl-bind -3 t) (mtl-bytes -4 t) (mtl-dispatch -5 t) (mtl-wait-recoverable -5 nil)))
+      (check "m-special-close" t (cdr (m/mtl-close d state))))))
+
+;; Keep high-bit native handles intact through dummy setup, bindings, transfers, free and close.
+(def- test-wide-vk ((file str)) -> i64 (!fs !fs-ro)
+  (let* ((raw (bytes-u32 7)) (d (tape/make-tape file "custom.so" 'wide-vk raw))
+         (_reset (tape/reset-tape file)) (s (opened (vk/vk-open d 10 "custom.so")))
+         (zero (check "v-wide-dummy-zero" t (strlib/ends-with (read-file file)
+                    (tape/event-line 'vk-zero '(21 -9223372036854775808 16)))))
+         (mem (vk/vk-memory d)) (a (allocate-four mem s 16 nil)) (hs (cdr a)) (_clear (write-file file ""))
+         (up (c/upload mem (car a) (car hs) raw)) (down (c/download mem (car up) (nth 1 hs) 4))
+         (run (vk/vk-run d (car down) 'rmsnorm (list (car hs) 0 (nth 2 hs)) '(1 2 0)))
+         (calls (check-tape d "v-wide-transfers-and-bind" (cat (tape/event-line 'vk-write '(21 -3 "07000000"))
+                    (tape/event-line 'vk-read '(21 -8 4))
+                    (vk-command 202 "01000000020000000000000000000000" '(1 1 1) '(-3 -9223372036854775808 -9223372036854775805)))))
+         (free (c/free-buffer mem (car run) (nth 2 hs))) (cl (vk/vk-close d (car free))))
+    (+ zero calls (check "v-wide-upload" 0 (cdr up)) (check "v-wide-download" (cons 0 raw) (cdr down))
+      (check "v-wide-run" 0 (cdr run)) (check "v-wide-free" 0 (cdr free)) (check "v-wide-close" t (cdr cl))
+      (check-tape d "v-wide-free-and-close" (cat (tape/event-line 'vk-free '(21 -9223372036854775805))
+        (tape/event-line 'vk-quiesce '(21)) (tape/event-line 'vk-free '(21 -3)) (tape/event-line 'vk-free '(21 -8))
+        (tape/event-line 'vk-free '(21 -9223372036854775804)) (tape/event-line 'vk-free '(21 -9223372036854775808))
+        (release-pipes 'vk-destroy-pipe 21 200 215) (tape/event-line 'vk-destroy '(21)))))))
+
+;; Native-free storage trait exercises the full slot table and million-allocation lifetime.
+(struct Stress (tag i64))
+
+;; All requested allocations succeed, without keeping or executing data.
+(impl (c/GpuMemory Stress)
+  (def gpu-new-native ((d Stress) (dev i64) (n i64) (phys i64)) -> (pair i64 int) (cons 0 1))
+  (def gpu-free-native ((d Stress) (dev i64) (buf int)) -> bool t)
+  (def gpu-read-native ((d Stress) (dev i64) (buf int) (n i64)) -> (? str) nil)
+  (def gpu-write-native ((d Stress) (dev i64) (buf int) (s str)) -> i64 0)
+  (def gpu-zero-native ((d Stress) (dev i64) (buf int) (n i64)) -> i64 0))
+
+;; Reuse the real slot manager with intentionally equal dummy and user native tokens.
+(def- test-weight-identification ((metal bool)) -> i64
+  (let* ((d (make-stress 0)) (s (c/new-session 1 metal 1 1 #() 1 1 4096 nil))
+         (a (allocate-four d s 32 nil)) (hs (take 3 (cdr a)))
+         (p (p/plan-op (car a) 'rmsnorm hs '(1 4 0)))
+         (small (c/alloc-buffer d (car a) 1))
+         (bound (p/plan-op (car small) 'rmsnorm (list (car hs) (cdr small) (nth 2 hs)) '(1 4 0))))
+    (+ (check (if metal "m-weight-by-handle" "v-weight-by-handle") 1 (bytes-u32-at (p/plan-bytes p) 12))
+      (check (if metal "m-weight-by-handle-bound" "v-weight-by-handle-bound") -2 (p/plan-code bound)))))
+
+;; Fill every slot and check execution reaches the last index, then run the overflow case.
+(def- full-table ((d Stress) (s c/Session) (i i64)) -> (pair c/Session i64)
+  (let* ((a (c/alloc-buffer d s 0))
+         (h (cdr a)))
+    (cond
+      ((= i 4096) a)
+      ((and (> h 0) (= (fxand h 4095) i)) (full-table d (car a) (+ i 1)))
+      (t (error "GPU_ASSERT 4096-live-slots")))))
+
+;; Cross the old 2^20 allocation limit with real slot-table transitions. Check every handle
+;; against the issued session and a prior handle, not just the final iteration.
+(def- soak ((d Stress) (s c/Session) (i i64) (past i64) (other c/Session)) -> i64
+  (if (= i 1048581) i
+    (let* ((a (c/alloc-buffer d s 0)) (s1 (car a)) (h (cdr a)))
+      (if (and (> h 0) (< h 1152921504606846976) (= (fxshr h 31) 268435456)
+               (c/resolve-slot s1 h) (not (c/resolve-slot other h)) (not (c/resolve-slot s1 past)))
+        (let ((f (c/free-buffer d s1 h)))
+          (if (= (cdr f) 0) (soak d (car f) (+ i 1) (if (= i 0) h past) other)
+            (error "GPU_ASSERT generation-free")))
+        (error "GPU_ASSERT generation-no-spill-no-stale-reuse")))))
+
+;; Use two live sessions straddling the signed-28-bit range and reject forged wide inputs.
+(def- test-handles () -> i64
+  (let* ((d (make-stress 1)) (a (c/new-session 268435456 nil 1 2 #() 1 1 4096 nil))
+         (b (car (c/alloc-buffer d (c/new-session 268435457 t 1 2 #() 1 1 4096 nil) 0)))
+         (f (full-table d a 0)) (n (soak d a 0 0 b))
+         (edge (c/alloc-buffer d (c/new-session 536870911 nil 1 2 #() 1 1 4096 nil) 0)))
+    (+ (check "handle-generation-wrap" 0 (c/next-generation 524287))
+      (check "handle-packed-generation-masked" (c/make-handle 268435456 0 0) (c/make-handle 268435456 524288 0))
+      (check "handle-capacity" -3 (cdr f)) (check "handle-max-session" t (< (cdr edge) 1152921504606846976))
+      (check "handle-top-bit" nil (c/resolve-slot (car edge) 1152921504606846976))
+      (check "handle-wide-input" nil (c/resolve-slot (car edge) 18446744073709551615))
+      (check "handle-closed" -6 (cdr (c/alloc-buffer d (c/close-session a) 1)))
+      (check "handle-more-than-2^20-allocations" t (> n 1048576)))))
+
+;; Run isolated fault tapes and the C parity matrix for both backends.
+(def- test-round-two ((file str) (raw str)) -> i64 (!fs !fs-ro)
+  (let* ((d (tape/make-tape file "custom.so" 'ok raw))
+         (sg16 (tape/event-line 'mtl-compile '(22 16 "alien_gemm_f32_sg")))
+         (sg17 (tape/event-line 'mtl-compile '(22 17 "alien_gemm_f16_sg"))))
+    (+ (test-validation d nil) (test-validation d t) (test-open-edges file)
+      (test-sg-open file 'sg-first sg16 nil)
+      (test-sg-open file 'sg-second (cat sg16 sg17 (tape/event-line 'mtl-release-pipe '(22 316))) nil)
+      (test-sg-open file 'sg-disabled (cat sg16 sg17) t)
+      (test-abort file 'vk-bind-abort nil -3 0) (test-abort file 'vk-submit-abort nil -4 -2)
+      (test-abort file 'mtl-bind-abort t -3 0) (test-wide-vk file)
+      (test-vk-memory-edges file raw) (test-metal-special file raw)
+      (test-weight-identification nil) (test-weight-identification t))))
+
+;; Test only with isolated on-disk tape files. All modes print the same observed assertion count.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((count (sh/with-temp-dir "metal-vulkan-dispatch"
+                 (lambda ((dir str)) -> i64
+                   (let* ((file (cat dir "/tape")) (raw (cat (bytes-u64 1) (bytes-u64 2) (bytes-u64 0)))
+                          (d (tape/make-tape file "libMoltenVK.dylib" 'ok raw)))
+                     (tape/reset-tape file)
+                     (let ((v (test-vk d)))
+                       (tape/reset-tape file)
+                       (let ((metal (test-metal d)))
+                         (tape/reset-tape file)
+                         (let ((vk-errors (test-vk-errors file raw)))
+                           (tape/reset-tape file)
+                           (+ v metal vk-errors (test-metal-errors file) (test-handles) (test-numeric-edges)
+                             (test-round-two file raw)
+                             (check "m-default" 0 (m/mtl-ordinal "metal"))
+                           (check "m-ordinal-leading-zero" 12 (m/mtl-ordinal "metal:0012"))
+                           (check "m-ordinal-empty" -2 (m/mtl-ordinal "metal:"))
+                             (check "m-ordinal-overflow" -2 (m/mtl-ordinal "metal:2147483648")))))))))))
+    (print (cat "[PASS] Metal Vulkan dispatch: " (str count) " checks"))
+    0))

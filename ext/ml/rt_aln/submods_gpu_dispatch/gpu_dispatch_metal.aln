@@ -1,0 +1,173 @@
+;;; Pure-Alien Metal GPU dispatch runtime core for Phase-3 native driver/daemon wiring.
+;;; Native ObjC stays in service until the Phase-3 switchover. This module compiles the
+;;; existing Pure-Alien shader library through a native driver, never on the CPU.
+
+(module gpu_dispatch_metal
+  (import gpu_dispatch_core :as c)
+  (import gpu_dispatch_plan :as p)
+  (import gpu_dispatch_execute :as x)
+  (import emit_metal_msl :as msl)
+  (export MetalDriver mtl-create-device mtl-release-device mtl-new-buffer mtl-release-buffer mtl-read-buffer
+    mtl-write-buffer mtl-zero-buffer mtl-prepare-msl mtl-simdgroup-default? mtl-compile-msl-pipeline mtl-release-pipeline mtl-begin-cmdbuf
+    mtl-set-bytes mtl-set-buffer mtl-dispatch-threadgroups mtl-commit-wait mtl-abort-cmdbuf
+    mtl-memory mtl-ordinal mtl-open mtl-run mtl-configure mtl-close)
+
+  ;; Non-buffer IDs are positive. Buffer allocation returns status and token separately.
+  ;; Check maxBufferLength against the padded allocation. -8 means device lost. Use shared
+  ;; storage, safe FP math, SIMD width 32, and 256 base or 128 optional threads per group.
+  ;; prepare-msl selects the library: 1 for scalar fallback, 2 for simdgroup support, or a
+  ;; negative status. Try simdgroups only on supported hardware, then retry without them.
+  ;; The driver reads the native SIMD-group default (disabled by ALIEN_METAL_NO_SIMDGROUP=1).
+  ;; commit-wait consumes the command and leaves submitted work quiescent, even on error.
+  ;; A pre-commit failure must discard the command itself, reporting -8 if reuse is unsafe.
+  (trait (MetalDriver d !e)
+    (mtl-create-device ((driver d) (ordinal i64)) -> i64 !e)
+    (mtl-release-device ((driver d) (dev i64)) -> bool !e)
+    (mtl-new-buffer ((driver d) (dev i64) (logical i64) (physical i64)) -> (pair i64 int) !e)
+    (mtl-release-buffer ((driver d) (dev i64) (buf int)) -> bool !e)
+    (mtl-read-buffer ((driver d) (dev i64) (buf int) (size i64)) -> (? str) !e)
+    (mtl-write-buffer ((driver d) (dev i64) (buf int) (bytes str)) -> i64 !e)
+    (mtl-zero-buffer ((driver d) (dev i64) (buf int) (size i64)) -> i64 !e)
+    (mtl-prepare-msl ((driver d) (dev i64) (source str)) -> i64 !e)
+    (mtl-simdgroup-default? ((driver d)) -> bool !e)
+    (mtl-compile-msl-pipeline ((driver d) (dev i64) (index i64) (name str)) -> i64 !e)
+    (mtl-release-pipeline ((driver d) (dev i64) (pipe i64)) -> bool !e)
+    (mtl-begin-cmdbuf ((driver d) (dev i64) (pipe i64)) -> i64 !e)
+    (mtl-set-bytes ((driver d) (cmd i64) (index i64) (bytes str)) -> i64 !e)
+    (mtl-set-buffer ((driver d) (cmd i64) (index i64) (buf int) (offset i64)) -> i64 !e)
+    (mtl-dispatch-threadgroups ((driver d) (cmd i64) (gx i64) (gy i64) (gz i64) (tx i64) (ty i64) (tz i64)) -> i64 !e)
+    (mtl-commit-wait ((driver d) (cmd i64)) -> i64 !e)
+    (mtl-abort-cmdbuf ((driver d) (cmd i64)) -> bool !e))
+
+  ;; Present Metal shared-storage calls to the common slot manager.
+  (struct (MtlMemory d) (driver d))
+
+  ;; Route shared storage calls to the concrete native implementation, preserving effects.
+  (impl (d !e :where (MetalDriver d !e)) (c/GpuMemory (MtlMemory d) !e)
+    (def gpu-new-native ((m (MtlMemory d)) (dev i64) (n i64) (size i64)) -> (pair i64 int) !e
+      (mtl-new-buffer (mtlmemory-driver m) dev n size))
+    (def gpu-free-native ((m (MtlMemory d)) (dev i64) (buf int)) -> bool !e
+      (mtl-release-buffer (mtlmemory-driver m) dev buf))
+    (def gpu-read-native ((m (MtlMemory d)) (dev i64) (buf int) (size i64)) -> (? str) !e
+      (mtl-read-buffer (mtlmemory-driver m) dev buf size))
+    (def gpu-write-native ((m (MtlMemory d)) (dev i64) (buf int) (bytes str)) -> i64 !e
+      (mtl-write-buffer (mtlmemory-driver m) dev buf bytes))
+    (def gpu-zero-native ((m (MtlMemory d)) (dev i64) (buf int) (size i64)) -> i64 !e
+      (mtl-zero-buffer (mtlmemory-driver m) dev buf size)))
+
+  ;; Adapter for shared alloc-buffer/free-buffer/upload/download.
+  (def (mtl-memory d) ((driver d)) -> (MtlMemory d) (make-mtlmemory driver))
+
+  ;; Parse decimal ordinals without invoking a permissive integer reader.
+  (def- ordinal-loop ((name str) (i i64) (n i64)) -> i64
+    (if (= i (len name)) n
+      (let* ((digit (- (byte name i) 48)) (nn (+ (* n 10) digit)))
+        (if (or (< digit 0) (> digit 9) (> nn 2147483647)) -2 (ordinal-loop name (+ i 1) nn)))))
+
+  ;; The unqualified spelling selects the system default (ordinal 0).
+  (def mtl-ordinal ((name str)) -> i64
+    (cond ((equal name "metal") 0)
+      ((and (> (len name) 6) (string-eq-at name 0 "metal:")) (ordinal-loop name 6 0))
+      (t -2)))
+
+  ;; The shader entry point names follow the native pipeline index registry.
+  (def- kernel-name ((k i64)) -> str
+    (at #("alien_gemm_f32" "alien_gemm_f16" "alien_gemv_f32" "alien_gemv_f16"
+          "alien_q8_0_gemv" "alien_q4_g32_gemv" "alien_rmsnorm_f32" "alien_rope_f32"
+          "alien_softmax_f32" "alien_causal_sdpa_f32" "alien_swiglu_f32" "alien_add_f32"
+          "alien_embed_f32" "alien_cast_f32_to_f16" "alien_cast_f16_to_f32" "alien_copy_strided_f32"
+          "alien_gemm_f32_sg" "alien_gemm_f16_sg") k))
+
+  ;; Release known pipeline tokens in index order, including partially built libraries.
+  (def- (release-pipes d !e :where (MetalDriver d !e)) ((driver d) (dev i64) (pipes (vec i64)) (i i64) (ok bool)) -> bool !e
+    (if (= i (len pipes)) ok
+      (let* ((pipe (at pipes i)) (rc (if (> pipe 0) (mtl-release-pipeline driver dev pipe) t)))
+        (release-pipes driver dev pipes (+ i 1) (and ok rc)))))
+
+  ;; Metal waits synchronously, so buffer and pipeline ownership can be released in order.
+  (def- (destroy d !e :where (MetalDriver d !e))
+    ((driver d) (dev i64) (dummy int) (pipes (vec i64)) (slots (pvec c/Slot))) -> bool !e
+    (let* ((buffers (x/release-buffers (mtl-memory driver) dev slots 0 t))
+           (ps (release-pipes driver dev pipes 0 t))
+           (db (if (= dummy 0) t (mtl-release-buffer driver dev dummy)))
+           (dd (mtl-release-device driver dev)))
+      (and buffers ps db dd)))
+
+  ;; Optional SIMD-group pipelines may fail without making the scalar library unusable.
+  (def- (build-pipes d !e :where (MetalDriver d !e))
+    ((driver d) (dev i64) (k i64) (end i64) (pipes (vec i64))) -> (pair i64 (vec i64)) !e
+    (if (= k end) (cons 0 pipes)
+      (let ((pipe (mtl-compile-msl-pipeline driver dev k (kernel-name k))))
+        (cond ((> pipe 0) (build-pipes driver dev (+ k 1) end (vec-set pipes k pipe)))
+          ((>= k 16)
+           (let ((kept (if (= k 17)
+                         (let ((_released (mtl-release-pipeline driver dev (at pipes 16)))) (vec-set pipes 16 0))
+                         pipes)))
+             (cons (if (= pipe -8) -5 0) kept)))
+          ((= pipe -8) (cons -5 pipes))
+          (t (cons (if (or (= pipe -3) (= pipe -1)) pipe -4) pipes))))))
+
+  ;; The loader can retain one native library per device rather than recompiling per pipeline.
+  (def- (open-device d !e :where (MetalDriver d !e)) ((driver d) (sid i64) (dev i64)) -> (pair i64 (? c/Session)) !e
+    (let* ((lib (mtl-prepare-msl driver dev (msl/emit-metal-msl-source)))
+           (allocation (if (or (= lib 1) (= lib 2)) (mtl-new-buffer driver dev 16 16)
+                         (cons (if (< lib 0) lib -4) 0)))
+           (dummy (cdr allocation)) (rc (car allocation))
+           (built (cond ((not (= rc 0)) (cons (if (= rc -8) -5 rc) #()))
+                    ((= dummy 0) (cons -3 #()))
+                    (t (build-pipes driver dev 0 (if (= lib 2) 18 16) (vec-make 18 0)))))
+           (pipes (cdr built)))
+      (if (= (car built) 0)
+        (cons 0 (c/new-session sid t dev dummy pipes 0 0 4096
+                  (and (> (at pipes 16) 0) (> (at pipes 17) 0) (mtl-simdgroup-default? driver))))
+        (let ((_released (destroy driver dev dummy pipes (pvec-empty)))) (cons (car built) nil)))))
+
+  ;; Like the native session selector, Metal only opens the system default device.
+  (def (mtl-open d !e :where (MetalDriver d !e)) ((driver d) (sid int) (name str)) -> (pair i64 (? c/Session)) !e
+    (let ((ord (mtl-ordinal name)))
+      (cond ((or (< ord 0) (not (c/valid-session-id? sid))) (cons -2 nil))
+        ((not (= ord 0)) (cons -1 nil))
+        (t (let ((dev (mtl-create-device driver ord)))
+             (if (> dev 0) (open-device driver (c/narrow sid) dev)
+               (cons (cond ((= dev -8) -5) ((< dev 0) dev) (t -1)) nil)))))))
+
+  ;; Bind every storage token at the compiler-defined buffer index, with offset zero.
+  (def- (bind-buffers d !e :where (MetalDriver d !e))
+    ((driver d) (cmd i64) (slots (list c/Slot)) (i i64)) -> i64 !e
+    (if (null slots) 0
+      (let ((rc (mtl-set-buffer driver cmd i (c/slot-native (car slots)) 0)))
+        (if (= rc 0) (bind-buffers driver cmd (cdr slots) (+ i 1)) rc))))
+
+  ;; Record exact setBytes and dispatchThreadgroups arguments before commit and wait.
+  (def- (encode d !e :where (MetalDriver d !e)) ((driver d) (s c/Session) (plan p/Plan)) -> (pair i64 bool) !e
+    (let* ((pipe (at (c/session-pipelines s) (p/plan-pipeline plan)))
+           (cmd (mtl-begin-cmdbuf driver (c/session-device s) pipe)))
+      (if (<= cmd 0) (cons (if (< cmd 0) cmd -5) nil)
+        (let* ((bs (p/plan-buffers plan)) (bind (bind-buffers driver cmd bs 0))
+               (params (if (= bind 0) (mtl-set-bytes driver cmd (len bs) (p/plan-bytes plan)) bind))
+               (rc (if (= params 0)
+                     (mtl-dispatch-threadgroups driver cmd (p/plan-gx plan) (p/plan-gy plan) (p/plan-gz plan)
+                       (p/plan-tx plan) (p/plan-ty plan) (p/plan-tz plan)) params)))
+          (if (= rc 0) (cons (mtl-commit-wait driver cmd) nil)
+            (cons rc (not (mtl-abort-cmdbuf driver cmd))))))))
+
+  ;; Validate, then dispatch through the native Metal interface.
+  (def (mtl-run d !e :where (MetalDriver d !e)) ((driver d) (s c/Session) (op sym) (hs (list int)) (ps (list int)))
+    -> (pair c/Session i64) !e
+    (cond ((= (c/session-state s) -6) (cons s -6))
+      ((not (c/session-metal s)) (c/record-error s -2 nil))
+      (t (x/run-plan (mtl-memory driver) s op hs ps (lambda ((ctx c/Session) (plan p/Plan)) -> (pair i64 bool)
+        (encode driver ctx plan))))))
+
+  ;; Configure optional native modes only when the requisite pipelines exist.
+  (def mtl-configure ((s c/Session) (simdgroup bool) (split i64)) -> (pair c/Session i64)
+    (cond ((< (c/session-state s) 0) (cons s (c/session-state s)))
+      ((or (not (c/session-metal s)) (not (or (= split 0) (= split 1) (= split 2) (= split 4)))) (c/record-error s -2 nil))
+      ((and simdgroup (or (= (at (c/session-pipelines s) 16) 0) (= (at (c/session-pipelines s) 17) 0))) (c/record-error s -1 nil))
+      (t (cons (c/configure s simdgroup split) 0))))
+
+  ;; Close once, releasing slots, pipelines, dummy buffer and the device.
+  (def (mtl-close d !e :where (MetalDriver d !e)) ((driver d) (s c/Session)) -> (pair c/Session bool) !e
+    (if (or (= (c/session-state s) -6) (not (c/session-metal s))) (cons s nil)
+      (let ((ok (destroy driver (c/session-device s) (c/session-dummy s) (c/session-pipelines s) (c/session-buffers s))))
+        (cons (c/close-session (if ok s (car (c/record-error s -5 nil)))) ok)))))
