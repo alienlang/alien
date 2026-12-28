@@ -1,12 +1,12 @@
-;;; ext/ml/rt_aln/cuda/cuda_kv_grammar.aln -- Grammar constrained decoding.
+;;; ext/ml/rt_aln/cuda_kv/cuda_kv_grammar.aln -- Grammar constrained decoding.
 ;;;
 ;;; The seven GRAMMAR_* verbs from rt_cuda_grammar.h. PTX comes from
 ;;; emit_grammar, and every driver effect goes through the gated actor
 ;;; context in cuda_kv_ctx.
 
-(module cuda.cuda_kv_grammar
-  (import cuda.cuda_kv_ctx :as c)
-  (import cuda.cuda_kv_ctx :only (map-list any-p find-idx max min find-byte))
+(module cuda_kv.cuda_kv_grammar
+  (import cuda_kv.cuda_kv_ctx :as c)
+  (import cuda_kv.cuda_kv_ctx :only (map-list any-p find-idx max min find-byte))
   (import emit_grammar :as gr-emit)
   (export kv-grammar-verb-names kv-grammar-try-dispatch grammar-prepare-capture!)
 

@@ -1,4 +1,4 @@
-#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/cuda
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/cuda_llm
 ;;; tests/ml/rt_aln/cuda/cuda_llm_test.aln -- CUDA LLM verbs of the Pure-Alien runtime against a mock driver, without a GPU.
 ;;;
 ;;; The mock keeps devices, tensors, graphs, NCCL records and files in a map and logs every driver call. It checks each launch against the
@@ -14,7 +14,7 @@
 ;;; still in use. The world records which PTX entry points were launched, and the test ends with the exact set that this module can reach.
 ;;;
 ;;; Run from the repository root:
-;;;   build/alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/cuda tests/ml/rt_aln/cuda/cuda_llm_test.aln
+;;;   build/alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/cuda_llm tests/ml/rt_aln/cuda/cuda_llm_test.aln
 
 (import cuda_llm :as l)
 (import cuda_llm_plan :as p)
@@ -58,7 +58,7 @@
     (lambda ((d str)) -> any
       (let* ((f (sh/path-join d "sigs.aln")) (_w (write-file f (sig-program)))
              (r (sh/exec-cmd
-                  (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "--lib-dir" "ext/ml/rt_aln/cuda" f)
+                  (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "--lib-dir" "ext/ml/rt_aln/cuda_llm" f)
                   "")))
         (if (not (fx= (at r 0) 0)) (error (cat "PTX child failed: " (at r 2))) (sig-map (at r 1) 0 (map)))))))
 ;; Adds the lines of text from i on.

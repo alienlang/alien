@@ -1,4 +1,4 @@
-;;; ext/ml/rt_aln/cuda/cuda_attn_jagged.aln -- Attention over sequences of different lengths for the Pure-Alien CUDA runtime:
+;;; ext/ml/rt_aln/cuda_attn/cuda_attn_jagged.aln -- Attention over sequences of different lengths for the Pure-Alien CUDA runtime:
 ;;; FlashAttention and HSTU attention with offsets, row LayerNorm, conversion between jagged and padded tensors, and the
 ;;; direct products of the jagged Tensor Core engine. It replaces the host logic of rt_cuda_jagged_attn.h and
 ;;; rt_cuda_jagged_bmm_attn.h.

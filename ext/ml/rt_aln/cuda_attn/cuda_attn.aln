@@ -1,4 +1,4 @@
-;;; ext/ml/rt_aln/cuda/cuda_attn.aln -- Attention and transformer verbs of the Pure-Alien CUDA runtime.
+;;; ext/ml/rt_aln/cuda_attn/cuda_attn.aln -- Attention and transformer verbs of the Pure-Alien CUDA runtime.
 ;;;
 ;;; This is the entry point: the verb table, the PTX modules and the dispatcher. The paged KV cache and the MLA verbs live
 ;;; here (rt_cuda_paged_attn.h, rt_cuda_mla_fp8.h); FlashAttention, jagged attention and the transformer operations have

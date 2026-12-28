@@ -1,14 +1,14 @@
-;;; ext/ml/rt_aln/cuda/cuda_kv_streams.aln -- CUDA streams and collectives.
+;;; ext/ml/rt_aln/cuda_kv/cuda_kv_streams.aln -- CUDA streams and collectives.
 ;;;
 ;;; The twenty-five stream, event and NCCL verbs from rt_cuda_streams.h, plus
 ;;; the pool helpers that capture, distribution and teardown call directly.
 ;;; Native maps and lists hold the pool. Distribution ownership, DMA, P2P and
 ;;; cuBLAS stay named hooks because those modules own the corresponding state.
 
-(module cuda.cuda_kv_streams
-  (import cuda.cuda_kv_ctx :as c)
-  (import cuda.cuda_kv_ctx :only (in-p find-byte map-list any-p find-idx max min mf sdt snum sptr drv-rc drv-v))
-  (import cuda.cuda_kv_quant :as kvq)
+(module cuda_kv.cuda_kv_streams
+  (import cuda_kv.cuda_kv_ctx :as c)
+  (import cuda_kv.cuda_kv_ctx :only (in-p find-byte map-list any-p find-idx max min mf sdt snum sptr drv-rc drv-v))
+  (import cuda_kv.cuda_kv_quant :as kvq)
   (import emit_streams :as stm-emit)
   (export kv-streams-verb-names kv-streams-try-dispatch cuda-streams-ensure!
           cuda-streams-resolve cuda-streams-cap-reset! cuda-streams-has-unjoined-p

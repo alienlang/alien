@@ -1,4 +1,4 @@
-;;; ext/ml/rt_aln/cuda/cuda_kv_ctx.aln -- The runtime context that every CUDA
+;;; ext/ml/rt_aln/cuda_kv/cuda_kv_ctx.aln -- The runtime context that every CUDA
 ;;; KV, SSM, streams, graph and serve-ext module shares.
 ;;;
 ;;; The context is an actor, named by the "__pid" entry of a map. The runtime
@@ -40,8 +40,8 @@
 ;;; 61-bit fixnums. In Alien the integer 0 is true in a condition, so this
 ;;; code compares numbers explicitly instead of testing them for truthiness.
 
-(module cuda.cuda_kv_ctx
-  (import cuda.cuda_kv_float :as fl)
+(module cuda_kv.cuda_kv_ctx
+  (import cuda_kv.cuda_kv_float :as fl)
   (export RtErr make-rterr rterr-code rterr-msg TensorSlot make-tensorslot
           tensorslot-handle tensorslot-dtype tensorslot-numel tensorslot-nbytes
           tensorslot-shape tensorslot-is-cuda tensorslot-host-ptr tensorslot-dev-ptr

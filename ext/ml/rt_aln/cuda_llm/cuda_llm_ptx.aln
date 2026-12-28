@@ -1,4 +1,4 @@
-;;; ext/ml/rt_aln/cuda/cuda_llm_ptx.aln -- PTX modules of the CUDA LLM runtime module.
+;;; ext/ml/rt_aln/cuda_llm/cuda_llm_ptx.aln -- PTX modules of the CUDA LLM runtime module.
 ;;;
 ;;; Maps the module keys that cuda_llm.aln loads to the Pure-Alien kernel emitters. Emitted text is deterministic, so a runtime may keep it.
 ;;; Needs --lib-dir lib and --lib-dir ext/ml/kernels.

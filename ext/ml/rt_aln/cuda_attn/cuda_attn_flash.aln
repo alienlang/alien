@@ -1,4 +1,4 @@
-;;; ext/ml/rt_aln/cuda/cuda_attn_flash.aln -- FlashAttention verbs of the Pure-Alien CUDA runtime: forward, decode, training,
+;;; ext/ml/rt_aln/cuda_attn/cuda_attn_flash.aln -- FlashAttention verbs of the Pure-Alien CUDA runtime: forward, decode, training,
 ;;; IEEE and deterministic backward, and the FP8 forward. It replaces the host logic of rt_cuda_flash_attn.h,
 ;;; rt_cuda_flash_b128.h, rt_cuda_flash_bwd_v2.h and rt_cuda_flash_det.h.
 ;;;

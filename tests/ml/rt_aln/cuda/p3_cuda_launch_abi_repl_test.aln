@@ -1,4 +1,4 @@
-#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/kernels --lib-dir ext/ml/rt_aln/cuda
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/kernels --lib-dir ext/ml/rt_aln/cuda --lib-dir ext/ml/rt_aln/cuda_attn
 ;;; tests/ml/rt_aln/cuda/p3_cuda_launch_abi_repl_test.aln -- Launch ABI of the FlashAttention, paged attention, MLA,
 ;;; XFORM and FP8 verbs of the Pure-Alien CUDA runtime, without a GPU.
 ;;;

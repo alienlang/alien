@@ -1,13 +1,13 @@
-;;; ext/ml/rt_aln/cuda/cuda_kv_ssm.aln -- Mamba-2 and direct conv1d.
+;;; ext/ml/rt_aln/cuda_kv/cuda_kv_ssm.aln -- Mamba-2 and direct conv1d.
 ;;;
 ;;; The twelve M2_* verbs from rt_cuda_mamba2.h and the five C1D_* verbs from
 ;;; rt_cuda_conv1d_direct.h, including the measured tile and split-K cost
 ;;; model. PTX comes from emit_mamba2 and emit_conv1d_direct, and every driver
 ;;; effect goes through the gated actor context in cuda_kv_ctx.
 
-(module cuda.cuda_kv_ssm
-  (import cuda.cuda_kv_ctx :as c)
-  (import cuda.cuda_kv_ctx :only (map-list any-p find-idx max min sdt snum sptr parg fits-p fits-all-p ov-range-p ov-any-p mulok ptrs-of u32s))
+(module cuda_kv.cuda_kv_ssm
+  (import cuda_kv.cuda_kv_ctx :as c)
+  (import cuda_kv.cuda_kv_ctx :only (map-list any-p find-idx max min sdt snum sptr parg fits-p fits-all-p ov-range-p ov-any-p mulok ptrs-of u32s))
   (import emit_mamba2 :as m2-emit)
   (import emit_conv1d_direct :as c1d-emit)
   (export kv-ssm-verb-names kv-ssm-try-dispatch)

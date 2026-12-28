@@ -1,4 +1,4 @@
-;;; ext/ml/rt_aln/cuda/cuda_llm.aln -- CUDA LLM verbs of the Pure-Alien ML runtime.
+;;; ext/ml/rt_aln/cuda_llm/cuda_llm.aln -- CUDA LLM verbs of the Pure-Alien ML runtime.
 ;;;
 ;;; Token sampling and SwiGLU, sharded argmax, expert-parallel localization, LoRA / QLoRA, RL losses, symbolic and skinny
 ;;; GEMM routes, the two-pass top-K and the Llama-3 tensor-parallel engine. cuda_llm_plan.aln validates and plans,

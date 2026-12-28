@@ -1,4 +1,4 @@
-;;; ext/ml/rt_aln/cuda/cuda_llm_plan.aln -- Pure planning core (--caps none) of the CUDA LLM runtime module.
+;;; ext/ml/rt_aln/cuda_llm/cuda_llm_plan.aln -- Pure planning core (--caps none) of the CUDA LLM runtime module.
 ;;;
 ;;; Validation, launch geometry, workspace sizing and reply text for the verbs of cuda_llm.aln: token sampling and SwiGLU,
 ;;; the two-pass top-K, sharded argmax, skinny and symbolic GEMM, LoRA / QLoRA, RL losses and the Llama-3 TP engine.

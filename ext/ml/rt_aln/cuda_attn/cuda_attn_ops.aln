@@ -1,4 +1,4 @@
-;;; ext/ml/rt_aln/cuda/cuda_attn_ops.aln -- Transformer verbs of the Pure-Alien CUDA runtime: the 34 XFORM_ operations and
+;;; ext/ml/rt_aln/cuda_attn/cuda_attn_ops.aln -- Transformer verbs of the Pure-Alien CUDA runtime: the 34 XFORM_ operations and
 ;;; three CUDA_ aliases. It replaces the host logic of rt_cuda_xform_ops.h.
 ;;;
 ;;; A request stays a record of tensor views, exact integers and floats from parsing through planning to the launch

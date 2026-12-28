@@ -30,11 +30,11 @@
 ;;;     --lib-dir ext/ml/kernels --lib-dir ext/ml \
 ;;;     tests/ml/rt_aln/cuda/cuda_kv_test.aln
 
-(import cuda.cuda_kv :as k)
-(import cuda.cuda_kv_ctx :as c)
-(import cuda.cuda_kv_graph :as graph)
-(import cuda.cuda_kv_streams :as streams)
-(import cuda.cuda_kv_xfer :as xfer)
+(import cuda_kv.cuda_kv :as k)
+(import cuda_kv.cuda_kv_ctx :as c)
+(import cuda_kv.cuda_kv_graph :as graph)
+(import cuda_kv.cuda_kv_streams :as streams)
+(import cuda_kv.cuda_kv_xfer :as xfer)
 
 ;; ---- the mock runtime ----
 
