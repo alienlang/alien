@@ -33,16 +33,96 @@
 /* Resize admission in lib/touch/am_core_leaf_s.aln and the turn fields it writes; am_codec.c pins AmEvRec. */
 #pragma GCC visibility push(hidden)
 int64_t am_core_s_vp_admit(uint8_t *env_base, int64_t env_len, const uint8_t *v_base, int64_t v_len, const uint8_t *r_base, int64_t r_len, int64_t tree);
+#define IN const uint8_t *, int64_t
+#define IO uint8_t *, int64_t
+int64_t am_core_s_batch_route(IN, IN, IN);
+int64_t am_core_s_async(IO, int64_t, int64_t, int64_t, int64_t);
+int64_t am_core_s_table_cap(int64_t, int64_t);
+int64_t am_core_s_measure_replies(IO, IN);
+int64_t am_core_s_turn_begin(IO, IO, int64_t);
+int64_t am_core_s_turn_guard(IN, IN, int64_t, uint64_t, int64_t);
+int64_t am_core_s_turn_commit(IO, IO, IO, IN);
+int64_t am_core_s_turn_finish(IO, IO);
+int64_t am_core_s_scroll_candidate(IN, IN, int64_t, int64_t, int64_t);
+int64_t am_core_s_scroll_window(IN, IN, int64_t, int64_t, int64_t *);
+int64_t am_core_s_event_route(IN, IN, int64_t);
+#undef IN
+#undef IO
 #pragma GCC visibility pop
-#define AM_ENV_AT(f, T, o) (offsetof(AmTurn, f) == offsetof(AmTurn, measure_env_gen) + (o) && \
-                            _Generic(((AmTurn *)0)->f, T: 1, default: 0))
-_Static_assert(sizeof(AmViewport) == 32U && AM_ENV_AT(measure_env_gen, uint32_t, 0U) && AM_ENV_AT(vp.w, int32_t, 4U) &&
-               AM_ENV_AT(vp.h, int32_t, 8U) && AM_ENV_AT(vp.safe_top, int32_t, 12U) && AM_ENV_AT(vp.safe_bot, int32_t, 16U) &&
-               AM_ENV_AT(vp.scale, int32_t, 20U) && AM_ENV_AT(vp.safe_left, int32_t, 24U) &&
-               AM_ENV_AT(vp.safe_right, int32_t, 28U) && AM_ENV_AT(vp.keyboard_bot, int32_t, 32U), "turn environment leaf view");
 _Static_assert(AM_SCALE_Q4_MIN == 16 && AM_SCALE_Q4_MAX == 128 && AM_Q4_COORD_MAX == 0x1FFFFFFF && AM_ROLLOVER_LIMIT == 0xFFFFFF00U &&
                AM_OK == 0 && AM_ERR_INVALID == -1 && AM_ERR_MEASURE_ENV == -15, "resize leaf constants");
-#undef AM_ENV_AT
+
+/* Layouts used by the core runtime leaves: offset and C type, so also width and sign, of every field they touch.
+ * The committed view runs from code_active through turn_state. The turn view stops before ef and the record view
+ * before str, so neither covers a pointer. In the ev_recs array each str lies between two records' views, and
+ * am_core_s_batch_route reads only the first 56 bytes of a record. */
+#define AM_READ(p) (const uint8_t *)(p), sizeof(*(p))
+/* The measurement generation and the viewport right after it, which C copies as one run. */
+#define AM_ENV_BYTES (4U + sizeof(AmViewport))
+#define AM_TURN_ENV(t) ((uint8_t *)(t) + offsetof(AmTurn, measure_env_gen))
+#define AM_APP_ENV(app) ((uint8_t *)(app) + offsetof(AmApp, committed_measure_env_gen))
+#define AM_COMMITTED(app) ((uint8_t *)(app) + offsetof(AmApp, code_active)), 2172U
+#define AM_TURN_VIEW(t) (uint8_t *)(t), offsetof(AmTurn, ef)
+#define AM_EVENT_VIEW(r) (const uint8_t *)(r), offsetof(AmEvRec, str)
+#define U32 uint32_t
+#define I32 int32_t
+#define WORD sizeof(size_t)
+#define AT(T, W, f, o) (offsetof(T, f) == (o) && _Generic(((T *)0)->f, W: 1, default: 0))
+#define APP(W, f, o) AT(AmApp, W, f, offsetof(AmApp, code_active) + (o))
+#define TURN(W, f, o) AT(AmTurn, W, f, o)
+_Static_assert(sizeof(AmTurnState) == 4 && sizeof(AmTurnKind) == 4 && sizeof(bool) == 1 && APP(bool, has_tree, 16) &&
+               APP(bool, force_full_reset, 17) && APP(bool, unacked_effects, 18) && APP(uint8_t, profile, 19) &&
+               APP(bool, has_mismatch, 2144) && APP(U32, code_active, 0) && APP(U32, state_active, 4) &&
+               APP(U32, old_active, 8) && APP(U32, tree_active, 12) && APP(U32, committed_view_epoch, 20) &&
+               APP(U32, committed_code_epoch, 28) && APP(U32, committed_frame_seq, 32) &&
+               APP(U32, committed_measure_env_gen, 36) && APP(AmViewport, committed_vp, 40) && APP(U32, next_effect_id, 80) &&
+               APP(U32, pending_async_count, 84) && APP(U32, last_mismatch_epoch, 2136) && APP(U32, last_mismatch_seq, 2140) &&
+               APP(U32, effect_len, 2148) && APP(U32, staged_effect_len, 2152) && APP(AmVal, committed_state, 72) &&
+               APP(uint64_t, next_token, 2160) && APP(AmTurnState, turn_state, 2168), "committed runtime leaf view");
+_Static_assert(offsetof(AmTurn, ef) == (WORD == 8 ? 2240 : 2232) && TURN(AmTurnKind, kind, 0) && TURN(uint64_t, token, 8) &&
+               TURN(bool, is_full_reset, 16) && TURN(bool, want_full_reset, 17) && TURN(bool, state_changed, 18) &&
+               TURN(bool, compacted, 19) && TURN(bool, tree_changed, 20) && TURN(bool, has_old_tree, 21) &&
+               TURN(U32, staged_view_epoch, 24) && TURN(U32, staged_frame_seq, 28) && TURN(U32, staged_code_epoch, 32) &&
+               TURN(U32, staged_code_slot, 36) && TURN(U32, measure_env_gen, 40) && TURN(AmVal, staged_state, 80) &&
+               TURN(AmVal, view_root, 88) && TURN(U32, staged_next_effect_id, 120 + WORD) &&
+               TURN(U32, pending_async_count, 124 + WORD) && TURN(U32, consumed_count, 2176 + WORD) &&
+               TURN(U32, staged_scroll_count, 2188 + WORD) && TURN(U32, staged_sv_count, 2192 + WORD) &&
+               TURN(U32, staged_edit_count, 2196 + WORD) && TURN(U32, effect_count, 2200 + WORD) &&
+               TURN(U32, next_req_id, 2212 + WORD) && TURN(U32, mismatch_epoch, 2216 + WORD) &&
+               TURN(U32, mismatch_seq, 2220 + WORD) && TURN(bool, record_mismatch, 2224 + WORD) &&
+               TURN(uint8_t, fast_scroll_state, 2227 + WORD), "turn leaf view");
+_Static_assert(sizeof(AmViewport) == 32 && TURN(I32, vp.w, 44) && TURN(I32, vp.h, 48) && TURN(I32, vp.safe_top, 52) &&
+               TURN(I32, vp.safe_bot, 56) && TURN(I32, vp.scale, 60) && TURN(I32, vp.safe_left, 64) &&
+               TURN(I32, vp.safe_right, 68) && TURN(I32, vp.keyboard_bot, 72), "turn environment leaf view");
+_Static_assert(sizeof(AmAsyncSlot) == 8 && AT(AmAsyncSlot, uint8_t, kind, 0) && AT(AmAsyncSlot, U32, id, 4) &&
+               sizeof(AmEvHdr) == 16 && AT(AmEvHdr, uint16_t, flags, 0) && AT(AmEvHdr, U32, view_epoch, 4) &&
+               AT(AmEvHdr, U32, last_applied_frame_seq, 8) && AT(AmEvHdr, U32, event_count, 12) && sizeof(AmEvRec) == 64 &&
+               offsetof(AmEvRec, str) == 56 && AT(AmEvRec, uint8_t, kind, 0) && AT(AmEvRec, U32, timestamp_ms, 12) &&
+               AT(AmEvRec, U32, arg3_u, 44) && AT(AmEvRec, U32, aux_seq, 52), "event and completion layouts");
+_Static_assert(sizeof(AmTreeHdr) == 64 && AT(AmTreeHdr, U32, node_count, 4) && sizeof(AmTNode) == 144 &&
+               AT(AmTNode, U32, node_id, 8) && AT(AmTNode, uint8_t, kind, 32) && AT(AmTNode, uint8_t, flags, 33) &&
+               AT(AmTNode, U32, list_id, 40) && AT(AmTNode, I32, h, 56) && AT(AmTNode, U32, total_items, 68) &&
+               AT(AmTNode, I32, item_h, 72) && AT(AmTNode, U32, scroll_gen, 88) && AT(AmTNode, U32, last_sample_seq, 92) &&
+               AT(AmTNode, U32, jump_seq, 96) && AT(AmTNode, I32, velocity, 100) && AT(AmTNode, int64_t, eff_scroll, 104) &&
+               AT(AmTNode, int64_t, max_scroll, 112) && AT(AmTNode, U32, req_jump_seq, 136), "tree layout");
+_Static_assert(sizeof(AmStagedScroll) == 32 && AT(AmStagedScroll, U32, list_id, 0) && AT(AmStagedScroll, int64_t, scroll_y, 8) &&
+               AT(AmStagedScroll, I32, velocity, 16) && AT(AmStagedScroll, U32, sample_seq, 20) &&
+               AT(AmStagedScroll, U32, origin_gen, 24) && sizeof(AmMReq) == 40 && AT(AmMReq, U32, req_id, 0) &&
+               AT(AmMReq, U32, answered, 32), "staging and measure layouts");
+_Static_assert(AM_TURN_IDLE == 0 && AM_TURN_MEASURE == 1 && AM_TURN_PATCH == 2 && AM_ERR_PENDING == -16 &&
+               AM_ERR_EFFECTS_PENDING == -17 && AM_ABORT_VALIDATION == 1 && AM_ABORT_HOST_RESET == 2 && AM_NIL == 1 &&
+               AM_PENDING_ASYNC_MAX == 256 && AM_MAX_EVENTS_PER_BATCH == 1024 && AM_MAX_MEASURE_BATCH == 512 &&
+               AM_PROFILE_LEGACY_V1 == 0 && AM_PROFILE_WAVE3_V1 == 1 && AM_PROFILE_UI_V1 == 2 && AM_AMMR_HDR_SIZE == 24 &&
+               AM_EV_VIEWPORT == 1 && AM_EV_NAV_POP == 7 && AM_EV_KIND_MAX == 9 && AM_EV_TIMER == 8 && AM_EV_EFFECT_RESULT == 9 &&
+               AM_EV_INSETS == 13 && AM_EV_KIND_MAX_WAVE3 == 14 && AM_EV_DEEP_LINK == 14 && AM_EV_LIFECYCLE == 19 &&
+               AM_EV_FLAG_REQUEST_RESET == 1 && AM_EV_FLAG_QUARANTINE_ASYNC == 2 && AM_VIEW_SCROLL_VIEW == 8 &&
+               AM_VIEW_LAZY_LIST == 9 && AM_TN_NEW_JUMP == 4, "runtime leaf constants");
+#undef TURN
+#undef APP
+#undef AT
+#undef WORD
+#undef I32
+#undef U32
 
 #if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__)
 _Static_assert(offsetof(AmExecCtx, arena) == 8U, "AmExecCtx.arena offset changed (sync aot_arm64_stubs.aln)");
@@ -290,11 +370,13 @@ AM_WASM_NOINLINE void am_app_leave(AmApp *app) {
 #endif
 }
 
-AM_WASM_NOINLINE int am_app_guard_turn(AmApp *app) {
-    if (app->turn_state != AM_TURN_IDLE) return AM_ERR_PENDING;
-    if (app->unacked_effects) return AM_ERR_EFFECTS_PENDING;
-    return AM_OK;
+enum { AM_GUARD_IDLE, AM_GUARD_MEASURE, AM_GUARD_COMMIT, AM_GUARD_ABORT };
+
+AM_WASM_NOINLINE static int turn_guard(AmApp *app, int op, uint64_t token, int mode) {
+    return (int)am_core_s_turn_guard(AM_COMMITTED(app), AM_TURN_VIEW(&app->turn), op, token, mode);
 }
+
+int am_app_guard_turn(AmApp *app) { return turn_guard(app, AM_GUARD_IDLE, 0, 0); }
 
 /* ========================================================================= */
 /* Execution context and engine dispatch                                     */
@@ -479,25 +561,10 @@ int am_engine_migrate(AmApp *app, AmCodeSlot *slot, AmVal amst, AmVal hex, AmVal
 int am_turn_begin(AmApp *app, AmTurnKind kind) {
     AmTurn *t = &app->turn;
     am_memset(t, 0, sizeof(*t));
-    t->kind = kind;
-    t->token = app->next_token++;
-    if (app->next_token == 0U) app->next_token = 1U;
-    t->staged_code_slot = app->code_active;
-    t->staged_code_epoch = app->committed_code_epoch;
-    t->staged_view_epoch = app->committed_view_epoch;
-    t->staged_frame_seq = app->committed_frame_seq;
-    t->measure_env_gen = app->committed_measure_env_gen;
-    t->vp = app->committed_vp;
-    t->staged_state = app->committed_state;
-    t->view_root = AM_NIL;
+    (void)am_core_s_turn_begin(AM_COMMITTED(app), AM_TURN_VIEW(t), kind);
+    am_memcpy(AM_TURN_ENV(t), AM_APP_ENV(app), AM_ENV_BYTES);
+    am_memcpy(t->pending_async, app->pending_async, (size_t)t->pending_async_count * sizeof(AmAsyncSlot));
     t->old_watermark = app->old_gen[app->old_active].used;
-    t->staged_next_effect_id = app->next_effect_id;
-    t->pending_async_count = app->pending_async_count;
-    if (app->pending_async_count > 0U)
-        am_memcpy(t->pending_async, app->pending_async, (size_t)app->pending_async_count * sizeof(AmAsyncSlot));
-    t->has_old_tree = app->has_tree;
-    t->want_full_reset = app->force_full_reset || !app->has_tree;
-    t->next_req_id = 1;
     am_arena_reset(&app->frame); am_arena_reset(&app->scratch);
     app->mreq_count = 0; app->mmq_len = 0; app->staged_effect_len = 0;
     AmExecCtx *ctx = &app->ctx;
@@ -514,9 +581,8 @@ AM_WASM_NOINLINE void am_turn_rollback(AmApp *app) {
     am_arena_reset(&app->nursery[1U - app->state_active]);
     am_arena_reset(&app->frame); am_arena_reset(&app->scratch);
     if (t->staged_code_slot != app->code_active) app->code[t->staged_code_slot].loaded = false;
-    app->mreq_count = 0; app->mmq_len = 0; app->staged_effect_len = 0; app->ctx.depth = 0;
-    t->token = 0; t->state_changed = false; t->compacted = false;
-    app->turn_state = AM_TURN_IDLE;
+    app->mreq_count = 0; app->mmq_len = 0; app->ctx.depth = 0;
+    (void)am_core_s_turn_finish(AM_COMMITTED(app), AM_TURN_VIEW(t));
 }
 
 static void env_clear(AmPatchEnvelope *p, AmMeasureEnvelope *m) {
@@ -527,7 +593,6 @@ static void env_clear(AmPatchEnvelope *p, AmMeasureEnvelope *m) {
 static int turn_stage_patch(AmApp *app, uint32_t patch_len, AmPatchEnvelope *out) {
     AmTurn *t = &app->turn;
     if (t->effect_count > 0U) { am_amef_finish(&t->ef, t->staged_code_epoch); app->staged_effect_len = t->ef.len; }
-    else app->staged_effect_len = 0;
     app->turn_state = AM_TURN_PATCH;
     out->pending_token = t->token; out->code_epoch = t->staged_code_epoch;
     out->measure_env_gen = t->measure_env_gen; out->patch_bytes = app->patch_buf; out->patch_len = patch_len;
@@ -554,6 +619,7 @@ static int am_turn_pipeline(AmApp *app, AmPatchEnvelope *out_patch, AmMeasureEnv
     return turn_stage_patch(app, (uint32_t)len, out_patch);
 }
 
+/* am_turn_begin has staged the committed state, which stands unless the caller brings a new one. */
 int am_turn_view_and_pipeline(AmApp *app, AmVal new_state, bool state_changed,
                               AmPatchEnvelope *out_patch, AmMeasureEnvelope *out_measure) {
     AmTurn *t = &app->turn;
@@ -564,10 +630,6 @@ int am_turn_view_and_pipeline(AmApp *app, AmVal new_state, bool state_changed,
             am_turn_rollback(app);
             return rc;
         }
-    } else {
-        t->staged_state = app->committed_state;
-        t->state_changed = false;
-        t->compacted = false;
     }
     ctx_use_staged(app);
     rc = am_engine_view(app, &app->code[t->staged_code_slot], t->staged_state, &t->view_root);
@@ -585,13 +647,10 @@ int am_turn_view_and_pipeline(AmApp *app, AmVal new_state, bool state_changed,
 /* Event admission                                                           */
 /* ========================================================================= */
 
-static bool q4_in_env(int64_t v) { return (uint64_t)v <= (uint64_t)AM_Q4_COORD_MAX; }
-
 /* One VIEWPORT record, or the VIEWPORT and INSETS pair of one resize (R15 H-1). */
 static int vp_admit(AmApp *app, const AmEvRec *vp, const AmEvRec *in) {
     AmTurn *t = &app->turn;
-    int rc = (int)am_core_s_vp_admit((uint8_t *)t + offsetof(AmTurn, measure_env_gen), 4U + sizeof(t->vp), (const uint8_t *)vp, sizeof(*vp),
-                                     (const uint8_t *)in, sizeof(*in), app->has_tree);
+    int rc = (int)am_core_s_vp_admit(AM_TURN_ENV(t), AM_ENV_BYTES, AM_EVENT_VIEW(vp), AM_EVENT_VIEW(in), app->has_tree);
     if (rc == AM_OK) t->fast_scroll_state = 1U;
     return rc;
 }
@@ -687,9 +746,8 @@ int am_ev_to_val(AmExecCtx *ctx, const AmEvRec *r, AmVal *out) {
     return err;
 }
 
-/* update(state, ev) -> (new_state . effects), conformance-checked. */
+/* update(state, ev) -> (new_state . effects), conformance-checked. The event leaf or a resize pair has admitted r. */
 static int run_update(AmApp *app, const AmEvRec *r, AmVal *state) {
-    if (!am_profile_event_admitted((uint32_t)app->profile, (uint32_t)r->kind)) return AM_ERR_INVALID;
     AmTurn *t = &app->turn;
     uint8_t prev_fast = t->fast_scroll_state;
     uint32_t prev_effects = t->effect_count;
@@ -720,25 +778,17 @@ static int run_update(AmApp *app, const AmEvRec *r, AmVal *state) {
  * effect was issued by an earlier, committed turn and delivered to the host
  * before the current batch began. Effects emitted inside the current turn
  * live only in the staged table and are not completable yet. */
-static bool async_committed(const AmApp *app, uint8_t kind, uint32_t id) {
-    for (uint32_t i = 0; i < app->pending_async_count; ++i) {
-        if (app->pending_async[i].kind == kind && app->pending_async[i].id == id) return true;
-    }
-    return false;
+static bool async_committed(AmApp *app, uint8_t kind, uint32_t id) {
+    return am_core_s_async((uint8_t *)app->pending_async, sizeof(app->pending_async),
+                           app->pending_async_count, kind, id, 0) >= 0;
 }
 
-/* Retire (kind, id) from the staged pending_async table. Returns true only
- * when the slot existed and was removed, so callers can drop completions
- * that were never issued or were already consumed (R15 H-8). */
+/* Only the staged queue is retired. The committed queue survives abort. */
 static bool async_remove(AmTurn *t, uint8_t kind, uint32_t id) {
-    for (uint32_t i = 0; i < t->pending_async_count; ++i) {
-        if (t->pending_async[i].kind == kind && t->pending_async[i].id == id) {
-            for (uint32_t j = i + 1U; j < t->pending_async_count; ++j) t->pending_async[j - 1U] = t->pending_async[j];
-            t->pending_async_count -= 1U;
-            return true;
-        }
-    }
-    return false;
+    if (am_core_s_async((uint8_t *)t->pending_async, sizeof(t->pending_async),
+                        t->pending_async_count, kind, id, 1) < 0) return false;
+    t->pending_async_count -= 1U;
+    return true;
 }
 
 /* node_id -> committed tree index + turn-local staged event HTs (scratch-backed). */
@@ -756,11 +806,13 @@ static uint32_t nidx_hash(uint32_t id, uint32_t mask) {
 }
 
 uint32_t *am_alloc_ht32(AmArena *s, uint32_t n, uint32_t *out_cap) {
-    uint32_t cap = 8U;
-    while (cap < n * 2U) cap <<= 1;
-    uint32_t *ht = (uint32_t *)am_arena_alloc_raw(s, 4U * (size_t)cap);
-    if (ht != NULL) am_memset(ht, 0, 4U * (size_t)cap);
+    uint32_t cap = (uint32_t)am_core_s_table_cap(n, 8);
     *out_cap = cap;
+    /* No table for a refused count (cap 0), or on 32-bit targets when its byte size would wrap. */
+    if (cap - 1U >= (uint32_t)(SIZE_MAX / sizeof(uint32_t))) return NULL;
+    size_t bytes = sizeof(uint32_t) * (size_t)cap;
+    uint32_t *ht = (uint32_t *)am_arena_alloc_raw(s, bytes);
+    if (ht != NULL) am_memset(ht, 0, bytes);
     return ht;
 }
 
@@ -926,31 +978,22 @@ static int process_ui_event(AmApp *app, NodeIdx *ix, const AmTNode *n,
 }
 
 static int process_event(AmApp *app, NodeIdx *ix, const AmEvRec *r, bool allow_ui, AmVal *state) {
-    AmTurn *t = &app->turn;
-    if (!am_profile_event_admitted((uint32_t)app->profile, (uint32_t)r->kind)) return AM_ERR_INVALID;
-    switch (r->kind) {
-        case AM_EV_VIEWPORT: return am_viewport_admit(app, r);
-        case AM_EV_INSETS:   return AM_ERR_INVALID;
-        case AM_EV_DEEP_LINK:
-        case AM_EV_LIFECYCLE:
-            if (!app->has_tree || !allow_ui || r->arg3_u != app->committed_code_epoch) return AM_ERR_INVALID;
-            return run_update(app, r, state);
-        /* R15 H-8: drop stale-epoch or unmatched async completions without side effects. */
-        case AM_EV_TIMER:
-        case AM_EV_EFFECT_RESULT: {
-            if (r->arg3_u != app->committed_code_epoch ||
-                !async_committed(app, r->kind, r->arg1_u) ||
-                !async_remove(t, r->kind, r->arg1_u)) return AM_OK;
+    enum { DROP, VIEWPORT, UPDATE, COMPLETE, LOOKUP };
+    switch (am_core_s_event_route(AM_COMMITTED(app), AM_EVENT_VIEW(r), allow_ui)) {
+        case DROP: return AM_OK;
+        case VIEWPORT: return am_viewport_admit(app, r);
+        case UPDATE: return run_update(app, r, state);
+        case COMPLETE: {
+            AmTurn *t = &app->turn;
+            if (!async_committed(app, r->kind, r->arg1_u) || !async_remove(t, r->kind, r->arg1_u)) return AM_OK;
             AmAsyncReceipt *rc = &app->consumed[t->consumed_count++];
             am_memset(rc, 0, sizeof(*rc));
             rc->kind = r->kind; rc->id = r->arg1_u;
             return run_update(app, r, state);
         }
-        default: break;
+        case LOOKUP: break;
+        default: return AM_ERR_INVALID;
     }
-    if (!allow_ui || r->arg3_u != app->committed_view_epoch) return AM_OK;
-    if (r->kind == AM_EV_NAV_POP) return run_update(app, r, state);
-    if (!app->has_tree) return AM_OK;
     if (!ix->built) {
         int rc = nidx_build(app, ix);
         if (rc != AM_OK) return rc;
@@ -982,7 +1025,6 @@ static int boot_init(AmApp *app, AmCodeSlot *slot) {
     if (t->compacted) app->old_active ^= 1U;
     am_arena_reset(&app->frame);
     t->token = 0;
-    app->turn_state = AM_TURN_IDLE;
     am_ctx_setup(app, &app->ctx, slot);
     app->stats.old_gen_used = (uint32_t)app->old_gen[app->old_active].used;
     return AM_OK;
@@ -1091,10 +1133,10 @@ static int recovery_inner(AmApp *app, AmPatchEnvelope *op, bool record, uint32_t
     return turn_stage_patch(app, (uint32_t)len, op);
 }
 
-static int step_quarantine(AmApp *app, const AmEvHdr *h, AmPatchEnvelope *op) {
+/* The batch leaf routes only a lone event here. */
+static int step_quarantine(AmApp *app, AmPatchEnvelope *op) {
     const AmEvRec *r = &app->ev_recs[0];
-    if (h->event_count != 1U ||
-        (r->kind != AM_EV_TIMER && r->kind != AM_EV_EFFECT_RESULT) ||
+    if ((r->kind != AM_EV_TIMER && r->kind != AM_EV_EFFECT_RESULT) ||
         r->arg3_u != app->committed_code_epoch ||
         !async_committed(app, r->kind, r->arg1_u)) return AM_ERR_INVALID;
     am_turn_begin(app, AM_TK_QUARANTINE);
@@ -1107,8 +1149,6 @@ static int step_quarantine(AmApp *app, const AmEvHdr *h, AmPatchEnvelope *op) {
     AmPw w;
     am_pw_begin(&w, app->patch_buf, app->cfg.patch_buf_bytes, false);
     am_pw_finish(&w, 0, app->committed_view_epoch, app->committed_frame_seq);
-    t->tree_changed = false;
-    t->state_changed = false;
     return turn_stage_patch(app, w.len, op);
 }
 
@@ -1121,75 +1161,32 @@ static int step_quarantine(AmApp *app, const AmEvHdr *h, AmPatchEnvelope *op) {
  * falls back cleanly. */
 AM_WASM_NOINLINE static bool try_fast_intra_window_scroll(AmApp *app, AmPatchEnvelope *op, int *out_rc) {
     AmTurn *t = &app->turn;
-    /* t->want_full_reset already implies !app->has_tree || app->force_full_reset || req_reset;
-     * step_inner never changes staged_code_slot. */
-    if (t->want_full_reset ||
-        (t->staged_scroll_count + t->staged_sv_count) != 1U ||
-        (t->staged_edit_count | t->effect_count | t->consumed_count) != 0U ||
-        app->mcache_env_gen != t->measure_env_gen ||
-        app->committed_frame_seq + 1U >= AM_ROLLOVER_LIMIT) {
-        return false;
-    }
-    bool is_sv = (t->staged_sv_count != 0U);
     uint8_t *cb = app->tree_buf[app->tree_active];
-    const AmTreeHdr *ch = am_tree_hdr(cb);
-    const AmTNode *cn = am_tree_nodes(cb);
-    uint32_t list_idx = UINT32_MAX;
-    for (uint32_t i = 0; i < ch->node_count; ++i) {
-        const AmTNode *c = &cn[i];
-        uint8_t k = c->kind;
-        if (k == AM_VIEW_SCROLL_VIEW || k == AM_VIEW_LAZY_LIST) {
-            if (c->req_jump_seq > c->jump_seq || (c->flags & AM_TN_NEW_JUMP) != 0U) return false;
-            if (k == AM_VIEW_SCROLL_VIEW) {
-                if (is_sv && c->node_id == app->staged_sv[0].old_node_id) list_idx = i;
-            } else if (is_sv) {
-                if (c->velocity != 0) return false;
-            } else {
-                if (list_idx != UINT32_MAX) return false;
-                list_idx = i;
-            }
-        }
-    }
-    if (list_idx == UINT32_MAX) return false;
-    const AmTNode *o = &cn[list_idx];
+    int64_t list_idx = am_core_s_scroll_candidate(AM_TURN_VIEW(t), cb, app->cfg.tree_snapshot_bytes,
+                                                  app->staged_sv[0].old_node_id,
+                                                  app->mcache_env_gen, app->committed_frame_seq);
+    if (list_idx < 0) return false;
+    const AmTNode *o = &am_tree_nodes(cb)[list_idx];
     AmStagedScroll *ss = &app->staged_scroll[0];
+    bool is_sv = t->staged_sv_count != 0U;
     int64_t raw_y = is_sv ? app->staged_sv[0].scroll_y : ss->scroll_y;
-    int64_t clamped = am_clamp_i64(raw_y, 0, o->max_scroll);
+    int64_t scroll[3];
+    if (!am_core_s_scroll_window(AM_READ(o), AM_READ(ss), raw_y, is_sv, scroll)) return false;
+    int64_t clamped = scroll[0];
     AmPw w;
     am_pw_begin(&w, app->patch_buf, app->cfg.patch_buf_bytes, false);
     if (!is_sv) {
-        if (o->list_id != ss->list_id) return false;
-        int64_t nv = ss->velocity < 0 ? -(int64_t)ss->velocity : (int64_t)ss->velocity;
-        int64_t ov = o->velocity < 0 ? -(int64_t)o->velocity : (int64_t)o->velocity;
-        if ((uint64_t)nv / 256U != (uint64_t)ov / 256U) return false;
-        if (o->total_items > 0U && o->h > 0) {
-            if (o->item_h <= 0) return false;
-            uint64_t ih = (uint64_t)o->item_h;
-            uint64_t vh = (uint64_t)o->h;
-            uint64_t tot = (uint64_t)o->total_items;
-            uint64_t oc = (uint64_t)o->eff_scroll;
-            uint64_t nc = (uint64_t)clamped;
-            if (nc / ih != oc / ih) return false;
-            uint64_t ove = (oc + vh + ih - 1U) / ih;
-            uint64_t nve = (nc + vh + ih - 1U) / ih;
-            if (ove > tot) ove = tot;
-            if (nve > tot) nve = tot;
-            if (nve != ove) return false;
-        }
-        uint32_t sample = ss->sample_seq;
-        bool bumped = (clamped < ss->scroll_y) || (sample >= AM_ROLLOVER_LIMIT);
-        uint32_t next_gen = o->scroll_gen + (bumped ? 1U : 0U);
-        if (next_gen >= AM_ROLLOVER_LIMIT) return false;
+        uint32_t next_gen = (uint32_t)scroll[1];
         if (clamped != o->eff_scroll || next_gen != o->scroll_gen) {
             am_pw_list_window(&w, o->node_id, o->list_id, o->total_items, o->first_idx, o->end_idx,
                               o->item_h, o->content_h, (int64_t)o->first_idx * o->item_h,
                               clamped, next_gen, o->jump_seq);
             if (w.overflow) return false;
         }
-        ss->sample_seq = bumped ? 0U : sample;
+        ss->sample_seq = (uint32_t)scroll[2];
         ss->origin_gen = next_gen;
     }
-    ss->list_id = list_idx;
+    ss->list_id = (uint32_t)list_idx;
     ss->scroll_y = clamped;
     t->fast_scroll_state = is_sv ? 3U : 2U;
     t->staged_frame_seq = app->committed_frame_seq + 1U;
@@ -1210,46 +1207,27 @@ static int step_inner(AmApp *app, const uint8_t *amev, size_t len, AmPatchEnvelo
     AmEvHdr hdr;
     if ((rc = am_amev_decode_profile((uint32_t)app->profile, amev, len, &hdr, app->ev_recs,
                                      AM_MAX_EVENTS_PER_BATCH)) != AM_OK) return rc;
-    bool req_reset = (hdr.flags & AM_EV_FLAG_REQUEST_RESET) != 0U;
-    bool quar = (hdr.flags & AM_EV_FLAG_QUARANTINE_ASYNC) != 0U;
-    bool has_committed = app->has_tree;
-    bool in_sync = hdr.view_epoch == app->committed_view_epoch &&
-                   hdr.last_applied_frame_seq == app->committed_frame_seq;
-    bool has_vp = false, has_insets = false, has_dl = false;
-    for (uint32_t i = 0; i < hdr.event_count; ++i) {
-        uint8_t k = app->ev_recs[i].kind;
-        if (k == AM_EV_VIEWPORT) has_vp = true;
-        else if (k == AM_EV_INSETS) has_insets = true;
-        else if (k == AM_EV_DEEP_LINK || k == AM_EV_LIFECYCLE) has_dl = true;
-    }
-    if (has_dl && (hdr.event_count != 1U || hdr.flags != 0U || !has_committed || !in_sync ||
-                   app->ev_recs[0].arg3_u != app->committed_code_epoch)) return AM_ERR_INVALID;
-    bool pair_req = (app->profile == AM_PROFILE_WAVE3_V1 && (!has_committed || has_vp || has_insets)) ||
-                    (app->profile == AM_PROFILE_UI_V1 && has_insets);
-    if (pair_req && (quar || hdr.event_count != 2U ||
-                     app->ev_recs[0].kind != AM_EV_VIEWPORT || app->ev_recs[1].kind != AM_EV_INSETS ||
-                     app->ev_recs[0].aux_seq != app->ev_recs[1].aux_seq ||
-                     app->ev_recs[0].timestamp_ms != app->ev_recs[1].timestamp_ms)) return AM_ERR_INVALID;
-    /* Opus M-6: hoist mandatory single-event QUARANTINE_ASYNC check before turn staging. */
-    if (quar) return hdr.event_count == 1U ? step_quarantine(app, &hdr, op) : AM_ERR_INVALID;
-    if (req_reset && in_sync && hdr.event_count == 0U && has_committed) return recovery_inner(app, op, false, 0, 0);
-    if (!in_sync && has_committed && !(req_reset && has_vp)) {
-        if (app->has_mismatch && app->last_mismatch_epoch == hdr.view_epoch &&
-            app->last_mismatch_seq == hdr.last_applied_frame_seq) return AM_OK;
-        return recovery_inner(app, op, true, hdr.view_epoch, hdr.last_applied_frame_seq);
+    enum { PAIR = 1, QUARANTINE, RECOVER, RECORD_MISMATCH, REPEAT_MISMATCH, ALLOW_UI = 8, RESET = 16 };
+    int64_t route = am_core_s_batch_route(AM_COMMITTED(app), AM_READ(&hdr),
+                                         (const uint8_t *)app->ev_recs, sizeof(app->ev_recs));
+    if (route < 0) return (int)route;
+    switch (route) {
+        case QUARANTINE: return step_quarantine(app, op);
+        case RECOVER: return recovery_inner(app, op, false, 0, 0);
+        case RECORD_MISMATCH: return recovery_inner(app, op, true, hdr.view_epoch, hdr.last_applied_frame_seq);
+        case REPEAT_MISMATCH: return AM_OK;
+        default: break;
     }
     am_turn_begin(app, AM_TK_STEP);
     AmTurn *t = &app->turn;
-    if (req_reset) t->want_full_reset = true;
+    if (route & RESET) t->want_full_reset = true;
     AmVal state = app->committed_state;
-    if (pair_req) {
+    if (route & PAIR) {
         rc = am_insets_admit(app, &app->ev_recs[0], &app->ev_recs[1]);
         if (rc == AM_OK) rc = run_update(app, &app->ev_recs[1], &state);
     } else {
-        bool allow_ui = in_sync || !has_committed;
-        NodeIdx ix = {0};
-        ix.ev_cap = 16U;
-        while (ix.ev_cap < hdr.event_count * 2U) ix.ev_cap <<= 1;
+        bool allow_ui = (route & ALLOW_UI) != 0;
+        NodeIdx ix = { .ev_cap = (uint32_t)am_core_s_table_cap(hdr.event_count, 16) };
         for (uint32_t i = 0; i < hdr.event_count && rc == AM_OK; ++i)
             rc = process_event(app, &ix, &app->ev_recs[i], allow_ui, &state);
     }
@@ -1301,27 +1279,15 @@ static int measures_validate(AmApp *app, uint64_t token, const uint8_t *ammr, si
     if (tok != token || round != (uint16_t)t->measure_round) return AM_ERR_INVALID;
     if (gen != t->measure_env_gen) return AM_ERR_MEASURE_ENV;
     if (count != app->mreq_count) return AM_ERR_INVALID;
-    for (uint32_t i = 0; i < app->mreq_count; ++i) app->mreqs[i].answered = 0;
-    uint32_t first = app->mreq_count > 0U ? app->mreqs[0].req_id : 0U;
-    for (uint32_t i = 0; i < count && rc == AM_OK; ++i) {
-        const uint8_t *p = ammr + AM_AMMR_HDR_SIZE + 12U * (size_t)i;
-        uint32_t id = am_rd_u32(p), k = id - first;
-        int32_t w = am_rd_i32(p + 4), h = am_rd_i32(p + 8);
-        if (k >= app->mreq_count || app->mreqs[k].req_id != id || app->mreqs[k].answered != 0U ||
-            !q4_in_env(w) || !q4_in_env(h)) rc = AM_ERR_INVALID;
-        else app->mreqs[k].answered = 1U;
-    }
-    for (uint32_t i = 0; i < app->mreq_count; ++i) app->mreqs[i].answered = 0;
-    return rc;
+    return (int)am_core_s_measure_replies((uint8_t *)app->mreqs, (size_t)count * sizeof(AmMReq), ammr, len);
 }
 
 int am_app_provide_measures(AmApp *app, uint64_t token, const uint8_t *ammr, size_t ammr_len,
                             AmPatchEnvelope *out_patch, AmMeasureEnvelope *out_measure) {
     int rc = am_app_enter(app);
     if (rc != AM_OK) return rc;
-    AmTurn *t = &app->turn;
     if (out_patch == NULL || out_measure == NULL || ammr == NULL ||
-        app->turn_state != AM_TURN_MEASURE || token == 0U || token != t->token) {
+        turn_guard(app, AM_GUARD_MEASURE, token, 0) != AM_OK) {
         rc = AM_ERR_INVALID;
     } else {
         rc = measures_validate(app, token, ammr, ammr_len);
@@ -1349,57 +1315,28 @@ int am_app_commit(AmApp *app, uint64_t token) {
     int rc = am_app_enter(app);
     if (rc != AM_OK) return rc;
     AmTurn *t = &app->turn;
-    if (app->turn_state != AM_TURN_PATCH || token == 0U || token != t->token
 #ifdef AM_RT_AOT_ONLY
-        || t->staged_code_slot != app->code_active
+    const int aot_only = 1;
+#else
+    const int aot_only = 0;
+    const uint32_t old_slot = app->code_active;
 #endif
-    ) { am_app_leave(app); return AM_ERR_INVALID; }
-    app->committed_measure_env_gen = t->measure_env_gen;
-    app->committed_vp = t->vp;
-    if (t->tree_changed) {
-        if (t->fast_scroll_state >= 2U) {
-            AmTNode *n = &am_tree_nodes(app->tree_buf[app->tree_active])[app->staged_scroll[0].list_id];
-            n->eff_scroll = app->staged_scroll[0].scroll_y;
-            if (t->fast_scroll_state == 2U) {
-                n->velocity = app->staged_scroll[0].velocity;
-                n->last_sample_seq = app->staged_scroll[0].sample_seq;
-                n->scroll_gen = app->staged_scroll[0].origin_gen;
-            }
-        } else {
-            app->tree_active ^= 1U;
-        }
-        app->has_tree = true;
-        app->committed_view_epoch = t->staged_view_epoch;
-        app->committed_frame_seq = t->staged_frame_seq;
-        if (t->is_full_reset) app->force_full_reset = false;
+    AmTNode *n = t->tree_changed && t->fast_scroll_state >= 2U
+        ? &am_tree_nodes(app->tree_buf[app->tree_active])[app->staged_scroll[0].list_id] : NULL;
+    if (turn_guard(app, AM_GUARD_COMMIT, token, aot_only) != AM_OK ||
+        am_core_s_turn_commit(AM_COMMITTED(app), AM_TURN_VIEW(t), (uint8_t *)n, n != NULL ? sizeof(*n) : 0U,
+                              AM_READ(&app->staged_scroll[0])) != AM_OK) {
+        am_app_leave(app);
+        return AM_ERR_INVALID;
     }
-    if (t->state_changed) { app->state_active ^= 1U; app->committed_state = t->staged_state; }
-    if (t->compacted) app->old_active ^= 1U;
 #ifndef AM_RT_AOT_ONLY
-    if (t->staged_code_slot != app->code_active) {
-        app->code[app->code_active].loaded = false;
-        app->code_active = t->staged_code_slot;
-    }
+    if (app->code_active != old_slot) app->code[old_slot].loaded = false;
 #endif
-    app->committed_code_epoch = t->staged_code_epoch;
-    app->pending_async_count = t->pending_async_count;
-    if (t->pending_async_count > 0U) {
-        am_memcpy(app->pending_async, t->pending_async,
-                  (size_t)t->pending_async_count * sizeof(AmAsyncSlot));
-    }
-    app->next_effect_id = t->staged_next_effect_id;
-    if (t->record_mismatch) {
-        app->has_mismatch = true;
-        app->last_mismatch_epoch = t->mismatch_epoch;
-        app->last_mismatch_seq = t->mismatch_seq;
-    }
-    app->effect_len = t->effect_count > 0U ? app->staged_effect_len : 0U;
-    if (t->effect_count > 0U) app->unacked_effects = true;
+    am_memcpy(AM_APP_ENV(app), AM_TURN_ENV(t), AM_ENV_BYTES);
+    am_memcpy(app->pending_async, t->pending_async, (size_t)t->pending_async_count * sizeof(AmAsyncSlot));
     am_arena_reset(&app->frame);
     am_ctx_setup(app, &app->ctx, &app->code[app->code_active]);
     app->stats.old_gen_used = (uint32_t)app->old_gen[app->old_active].used;
-    t->token = 0;
-    app->turn_state = AM_TURN_IDLE;
     am_app_leave(app);
     return AM_OK;
 }
@@ -1407,8 +1344,7 @@ int am_app_commit(AmApp *app, uint64_t token) {
 int am_app_abort(AmApp *app, uint64_t token, AmAbortReason reason) {
     int rc = am_app_enter(app);
     if (rc != AM_OK) return rc;
-    if ((app->turn_state != AM_TURN_MEASURE && app->turn_state != AM_TURN_PATCH) || token == 0U ||
-        token != app->turn.token || (reason != AM_ABORT_VALIDATION && reason != AM_ABORT_HOST_RESET)) {
+    if (turn_guard(app, AM_GUARD_ABORT, token, (int)reason) != AM_OK) {
         am_app_leave(app);
         return AM_ERR_INVALID;
     }

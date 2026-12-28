@@ -103,16 +103,17 @@ static inline int am_memcmp(const void *a, const void *b, size_t n) {
 }
 #else
 #if defined(AM_WASM_AOT_ONLY) && defined(__wasm32__) && defined(__wasm_bulk_memory__)
+/* memory.copy and memory.fill accept a zero length. */
 static inline void *am_memcpy(void *dst, const void *src, size_t n) {
-    if (n != 0) __builtin_memcpy(dst, src, n);
+    __builtin_memcpy(dst, src, n);
     return dst;
 }
 static inline void *am_memmove(void *dst, const void *src, size_t n) {
-    if (n != 0) __builtin_memmove(dst, src, n);
+    __builtin_memmove(dst, src, n);
     return dst;
 }
 static inline void *am_memset(void *dst, int v, size_t n) {
-    if (n != 0) __builtin_memset(dst, v, n);
+    __builtin_memset(dst, v, n);
     return dst;
 }
 #if defined(AM_WASM_OUTLINE_HELPERS) && !defined(AM_WASM_OUTLINE_IMPL)

@@ -9,37 +9,34 @@
     (let ((code i64 (bit-and (ptr-load-u64 a 24133) 1)))
       (return (+ 1 (bit-and 1 (ptr-load-u64 a (+ 24103 (* code 15)))))))))
 
-;; Turn policy by operation, in the order of AmWasmOp. Each hex byte holds the allowed states
-;; in bits 1..4 (no code, ready, measure, patch) and whether in-flight effects block the
-;; call in bit 0, so 0x05 means ready only and blocked by effects. From low byte to high,
-;; the two words cover step through reload, then delta through stream feed.
-(def- turn-mask ((op i64)) -> i64
-  (return (bit-and 255 (if (< op 8)
-                         (shr 0x0502040518100805 (shl op 3))
-                         (shr 0x1e1e0504 (shl (- op 8) 3))))))
-
 ;; Evaluate the operation's arguments after the turn and effects checks have passed.
 ;; x and y are zero-extended u32 values except for the full-width token in operations 1..3.
+;; b holds the bytecode, event and measure buffer capacities at 3, 4 and 5.
 (def- bad-args ((a (ptr u64)) (b (ptr u32)) (op i64) (x i64) (y i64)) -> i64
-  (return (if (cond
-           ((or (= op 0) (= op 10)) (u> x (ptr-load-u32 b 4)))
-           ((= op 1) (or (!= x (ptr-load-u64 a 24406)) (u> y (ptr-load-u32 b 5))))
-           ((= op 2) (!= x (ptr-load-u64 a 24406)))
-           ((= op 3) (or (!= x (ptr-load-u64 a 24406)) (= y 0) (u> y 2)))
-           ((= op 4) (= (bit-and (ptr-load-u64 a 24135) 255) 0))
-           ((= op 6) (u> x (ptr-load-u32 b 3)))
-           ((= op 7) (or (u> x (ptr-load-u32 b 3)) (u> y (ptr-load-u32 b 4))))
-           ((= op 8) (or (= x 0) (= y 0) (u> (+ x y) (ptr-load-u32 b 4))))
-           ((= op 9) (or (u> x (ptr-load-u32 b 3)) (= y 0)))
-           ((= op 11) (or (= x 0) (u> x (ptr-load-u32 b 4))))
-           (else (= 0 1))) 1 0)))
+  (let ((events i64 (ptr-load-u32 b 4)))
+    ;; Measures, commit and abort name the pending token. An abort reason is 1 or 2.
+    (if (u<= (- op 1) 2)
+      (return (if (or (!= x (ptr-load-u64 a 24406))
+                      (and (= op 1) (u> y (ptr-load-u32 b 5)))
+                      (and (= op 3) (u> (- y 1) 1))) 1 0)))
+    ;; Recovery needs a tree, and readiness has no arguments.
+    (if (= op 4) (return (if (= (bit-and (ptr-load-u64 a 24135) 255) 0) 1 0)))
+    (if (= op 5) (return 0))
+    ;; A step and both stream feeds, of which only the second refuses an empty span.
+    (if (or (= op 0) (>= op 10)) (return (if (or (u> x events) (and (= op 11) (= x 0))) 1 0)))
+    ;; A delta, then load, reload with a viewport event, and replay.
+    (if (= op 8) (return (if (or (= x 0) (= y 0) (u> (+ x y) events)) 1 0)))
+    (return (if (or (u> x (ptr-load-u32 b 3)) (and (= op 7) (u> y events)) (and (= op 9) (= y 0))) 1 0))))
 
 ;; Reject in state/effects/argument order, preserving every byte of the old output on rejection.
+;; Operations are in the order of AmWasmOp. Five bits each, from operation 0 up, hold the allowed
+;; states in bits 1..4 (no code, ready, measure, patch) and in bit 0 whether in-flight effects
+;; block the call, so 0x05 means ready only and blocked by effects.
 (def am_wasm_s_admit ((a (ptr u64)) (o (ptr i64 mut)) (b (ptr u32)) (op i64) (x i64) (y i64)) -> i64
   (if (ptr-null? a) (return -1))
-  (let ((need i64 (call-leaf turn-mask op)) (st i64 (call-leaf am_wasm_s_state a)))
+  (let ((need i64 (bit-and (shr 0xf78a428885c4105 (* op 5)) 31)) (st i64 (call-leaf am_wasm_s_state a)))
     (if (= (bit-and need (shl 1 st)) 0)
-      (return (cond ((or (= st 1) (and (>= op 1) (<= op 3)) (>= op 10)) -1)
+      (return (cond ((or (= st 1) (u<= (- op 1) 2) (>= op 10)) -1)
                     ((= op 6) -21)
                     (else -16))))
     (if (!= (bit-and (bit-and need 1) (shr (ptr-load-u64 a 24135) 16)) 0) (return -17))

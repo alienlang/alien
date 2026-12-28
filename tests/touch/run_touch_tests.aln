@@ -636,6 +636,7 @@
       "ext/touch/android/gen_android_leaf_jni.aln"
       "lib/touch/gen_proto_ids.aln"
       "tests/touch/leaf_s/test_core_leaf_s.aln"
+      "tests/touch/leaf_s/test_runtime_leaf_s.aln"
       "tests/touch/leaf_s/test_reload_leaf_s.aln"
       "tests/touch/leaf_s/test_codec_leaf_s.aln"
       "tests/touch/leaf_s/test_anim_leaf_s.aln"
@@ -1830,6 +1831,9 @@
                (list "build/alien-run" "--no-cache" "tests/touch/test_wave2_aot_reload.aln" wave2-aot)))
          (f7c (run "Core Typed Alien-S leaf 5-target/ABI/sanitizer suite"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_core_leaf_s.aln")))
+         (fruntime (run "Runtime leaf differential parity and planted faults"
+                       (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/touch"
+                             "--lib-dir" "tests/tooling" "tests/touch/leaf_s/test_runtime_leaf_s.aln")))
          (fcodec (run "Codec leaf parity and exact-exit mutants"
                    (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_codec_leaf_s.aln")))
          (f7d (run "am_anim slot-pool Typed Alien-S leaf 8-target/ABI/sanitizer/qemu/Wasm32 suite"
@@ -1857,7 +1861,7 @@
          (f26 (diff-reload-suite r15))
          (f28 (run "R80 ARM64 AOT Milestone 4 adversarial fuzz"
                 (list "build/alien-run" "--no-cache" "tests/touch/aot/test_r80_arm64_m4_fuzz.aln" (cat root "/r80_arm64_m4")))))
-    (+ fw fcodec f4 f5 f7c f7d f7e f7i f7f f7g f7h f9 f10 f11 f14 f24 f26 f28)))
+    (+ fw fruntime fcodec f4 f5 f7c f7d f7e f7i f7f f7g f7h f9 f10 f11 f14 f24 f26 f28)))
 
 ;; Shard 4 (disjoint scratch root/r15_s4, root/r48_s4, root/s4_sub): parity, UI v1, MVC, inc_compile, anim, layout_v2, DB.
 ;; Disjointness invariant: root/assets is written ONLY by emit-fixtures before any shard starts and read-only thereafter;

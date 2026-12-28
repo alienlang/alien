@@ -433,3 +433,290 @@
         (set! ign (call-leaf am_core_s_wr_le buf 20 (ptr-load-i64 meta 3) 4))
         (return 24)))
     (return -1)))
+
+;;; Runtime admission and staging. The C runtime pins the type and offset of
+;;; every field and owns the lock, arena allocation, codec and engine calls.
+;;; A C bool is one byte that holds 0 or 1.
+
+;; Classify a decoded batch before mutating a turn. Low bits select the route:
+;; 0 regular, 1 viewport pair, 2 quarantine, 3 recovery, 4 record mismatch,
+;; 5 repeated mismatch. Bit 3 allows UI dispatch and bit 4 requests a reset.
+;; events is the whole record table, of which the header counts the used part.
+;; seen has bit k for event kind k: 540672 is deep link 14 or lifecycle 19, and
+;; 8194 is viewport 1 or insets 13.
+(def am_core_s_batch_route ((app (slice u8)) (hdr (slice u8)) (events (slice u8))) -> i64
+  (if (or (slice-null? app) (slice-null? hdr) (slice-null? events)
+          (< (len app) 2148) (< (len hdr) 16) (< (len events) 65536)) (return -1))
+  (let* ((count i64 (load-u32 hdr 12))
+         (flags i64 (load-u16 hdr 0))
+         (profile i64 (load-u8 app 19))
+         (tree i64 (load-u8 app 16))
+         (stale i64 (bit-or (bit-xor (load-u32 hdr 4) (load-u32 app 20))
+                            (bit-xor (load-u32 hdr 8) (load-u32 app 32))))
+         (seen i64 0)
+         (i i64 0)
+         (pair i64 0))
+    (if (> count 1024) (return -1))
+    (while (< i count)
+      (let ((kind i64 (load-u8 events (shl i 6))))
+        (if (< kind 20) (set! seen (bit-or seen (shl 1 kind)))))
+      (set! i (+ i 1)))
+    (if (and (!= (bit-and seen 540672) 0)
+             (or (!= count 1) (!= flags 0) (= tree 0) (!= stale 0)
+                 (!= (load-u32 events 44) (load-u32 app 28))))
+      (return -1))
+    (if (= profile 1) (set! pair (bit-or (bit-xor tree 1) (bit-and seen 8194))))
+    (if (= profile 2) (set! pair (bit-and seen 8192)))
+    (if (!= pair 0)
+      (progn
+        (if (or (!= count 2)
+                (!= (load-u8 events 0) 1) (!= (load-u8 events 64) 13)
+                (!= (load-u32 events 52) (load-u32 events 116))
+                (!= (load-u32 events 12) (load-u32 events 76)))
+          (return -1))
+        (set! pair 1)))
+    (if (!= (bit-and flags 2) 0) (return (if (= count 1) 2 -1)))
+    (set! flags (bit-and flags 1))
+    (if (!= tree 0)
+      (cond
+        ((= stale 0) (if (and (!= flags 0) (= count 0)) (return 3)))
+        ((or (= flags 0) (= (bit-and seen 2) 0))
+         (return (if (and (!= (load-u8 app 2144) 0) (= (load-u64 app 2136) (load-u64 hdr 4))) 5 4)))
+        (t (return (+ pair 16)))))
+    (return (+ (+ pair 8) (shl flags 4)))))
+
+;; Find the first committed (kind, id), or retire it from the staged queue.
+;; Return the original index on a hit. Keep slot padding and order intact.
+;; slots is the whole 256-entry queue.
+(def am_core_s_async ((slots (slice u8 mut)) (count i64) (kind i64) (id i64) (retire i64)) -> i64
+  (if (or (slice-null? slots) (u> count 256) (< (len slots) 2048)) (return -1))
+  (let ((i i64 0) (j i64 0) (want i64 (bit-or (shl id 32) kind)))
+    (while (< i count)
+      (set! j (+ i 1))
+      (if (= (bit-and (load-u64 slots (shl i 3)) 0xffffffff000000ff) want)
+        (progn
+          (while (and (!= retire 0) (< j count))
+            (put-u64! slots (shl (- j 1) 3) (load-u64 slots (shl j 3)))
+            (set! j (+ j 1)))
+          (return i)))
+      (set! i j))
+    (return -1)))
+
+;; Pick the first power of two that holds twice the entry count and is at least
+;; mincap, itself a power of two. Return 0 for a negative count and for one above
+;; 2^30, whose table would not fit a 32-bit capacity.
+(def am_core_s_table_cap ((count i64) (mincap i64)) -> i64
+  (if (u> count 1073741824) (return 0))
+  (let ((need i64 (shl count 1)))
+    (return (shl 1 (- 64 (clz (- (if (> need mincap) need mincap) 1)))))))
+
+;; Clear the answer mark of every measure request, then return rc.
+(def- clear-answers ((reqs (slice u8 mut)) (rc i64)) -> i64
+  (let ((i i64 32) (end i64 (- (len reqs) 4)))
+    (while (<= i end)
+      (put-u32! reqs i 0)
+      (set! i (+ i 40)))
+    (return rc)))
+
+;; Validate response IDs and unsigned Q4 dimensions, then clear the scratch
+;; answer marks even on rejection. The codec has already checked the header.
+(def am_core_s_measure_replies ((reqs (slice u8 mut)) (replies (slice u8))) -> i64
+  (if (or (slice-null? reqs) (slice-null? replies) (< (len replies) 24)) (return -1))
+  (let* ((count i64 (load-u32 replies 20)) (p i64 24))
+    (if (or (> count 512) (!= (len reqs) (* count 40)) (!= (len replies) (+ 24 (* count 12))))
+      (return -1))
+    (if (= count 0) (return 0))
+    (call-leaf clear-answers reqs 0)
+    (let ((first i64 (load-u32 reqs 0)))
+      (while (< p (len replies))
+        (slice-sub reply replies p 12)
+        (let* ((id i64 (load-u32 reply 0)) (k i64 (bit-and (- id first) 4294967295)))
+          (if (>= k count) (return (call-leaf clear-answers reqs -1)))
+          (slice-sub req reqs (* k 40) 40)
+          (if (or (!= (load-u32 req 0) id) (!= (load-u32 req 32) 0)
+                  (!= (bit-and (load-u64 reply 4) 0xe0000000e0000000) 0))
+            (return (call-leaf clear-answers reqs -1)))
+          (put-u32! req 32 1))
+        (set! p (+ p 12))))
+    (return (call-leaf clear-answers reqs 0))))
+
+;; The only ABI-dependent displacement in the staging fields follows a size_t.
+(struct-layout AmRuntimeWord (word usize))
+
+;; Stage the committed epochs, state and queue length. The caller has cleared
+;; the turn and will copy the viewport with its generation and the queue, and
+;; initialize arenas and codecs.
+;; Like the C enum store, the kind keeps its low 32 bits, so -1 does not trap.
+(def am_core_s_turn_begin ((app (slice u8 mut)) (turn (slice u8 mut)) (kind i64)) -> i64
+  (let ((word i64 (sizeof AmRuntimeWord)))
+    (if (or (slice-null? app) (slice-null? turn) (< (len app) 2168) (< (len turn) (+ 2216 word))) (return -1))
+    (let ((token i64 (load-u64 app 2160)) (tree i64 (load-u8 app 16)))
+      (if (> (load-u32 app 84) 256) (return -1))
+      (put-u32! turn 0 (bit-and kind 4294967295))
+      (put-u64! turn 8 token)
+      (set! token (+ token 1))
+      (put-u64! app 2160 (if (= token 0) 1 token))
+      (put-u8! turn 17 (bit-or (load-u8 app 17) (bit-xor tree 1)))
+      (put-u8! turn 21 tree)
+      (put-u32! turn 24 (load-u32 app 20))
+      (put-u32! turn 28 (load-u32 app 32))
+      (put-u32! turn 32 (load-u32 app 28))
+      (put-u32! turn 36 (load-u32 app 0))
+      (put-u64! turn 80 (load-u64 app 72))
+      (put-u64! turn 88 1)
+      ;; The next effect ID and the number of pending completions are adjacent.
+      (put-u64! turn (+ 120 word) (load-u64 app 80))
+      (put-u32! turn (+ 2212 word) 1)
+      (return 0))))
+
+;; Guard transitions. op 0 checks idle and reports what is pending, 1 admits
+;; measures, 2 a commit and 3 an abort. Measures and commits are named by the
+;; turn state they need. mode is the AOT-only flag of a commit, the reason of
+;; an abort, else 0.
+(def am_core_s_turn_guard ((app (slice u8)) (turn (slice u8)) (op i64) (token u64) (mode i64)) -> i64
+  (if (or (slice-null? app) (slice-null? turn) (< (len app) 2172) (< (len turn) 40)) (return -1))
+  (let ((state i64 (load-u32 app 2168)))
+    (if (= op 0) (return (if (!= state 0) -16 (* (load-u8 app 18) -17))))
+    (if (or (= token 0) (!= token (load-u64 turn 8))) (return -1))
+    (if (= op 3) (return (if (and (u<= (- state 1) 1) (u<= (- mode 1) 1)) 0 -1)))
+    (return (if (and (= op state) (or (= mode 0) (= (load-u32 app 0) (load-u32 turn 36)))) 0 -1))))
+
+;; Publish the staged tree, epochs, state, queue length and effects, then retire
+;; the token. The caller then copies the viewport with its generation and the
+;; queue, unloads a replaced code slot and resets the execution context.
+;; AOT-only admission forbids slot changes. An in-place scroll also needs its
+;; node and sample. Every slice is checked before the first store, so an error
+;; leaves the committed state alone.
+(def am_core_s_turn_commit ((app (slice u8 mut)) (turn (slice u8 mut))
+                           (node (slice u8 mut)) (scroll (slice u8))) -> i64
+  (let ((word i64 (sizeof AmRuntimeWord)))
+    (if (or (slice-null? app) (slice-null? turn) (< (len app) 2172) (< (len turn) (+ 2228 word))) (return -1))
+    (let ((tree i64 (load-u8 turn 20)) (fast i64 (load-u8 turn (+ 2227 word))))
+      (if (and (!= tree 0) (>= fast 2))
+        (progn
+          (if (or (slice-null? node) (slice-null? scroll) (< (len node) 112) (< (len scroll) 28)) (return -1))
+          (put-u64! node 104 (load-u64 scroll 8))
+          (if (= fast 2)
+            (progn
+              (put-u32! node 100 (load-u32 scroll 16))
+              (put-u32! node 92 (load-u32 scroll 20))
+              (put-u32! node 88 (load-u32 scroll 24))))))
+      (if (!= tree 0)
+        (progn
+          (if (< fast 2) (put-u32! app 12 (bit-xor (load-u32 app 12) 1)))
+          (put-u8! app 16 1)
+          (put-u32! app 20 (load-u32 turn 24))
+          (put-u32! app 32 (load-u32 turn 28))
+          (if (!= (load-u8 turn 16) 0) (put-u8! app 17 0)))))
+    (if (!= (load-u8 turn 18) 0)
+      (progn
+        (put-u32! app 4 (bit-xor (load-u32 app 4) 1))
+        (put-u64! app 72 (load-u64 turn 80))))
+    (put-u32! app 8 (bit-xor (load-u32 app 8) (load-u8 turn 19)))
+    (put-u32! app 0 (load-u32 turn 36))
+    (put-u32! app 28 (load-u32 turn 32))
+    ;; The next effect ID and queue length are adjacent, as is the mismatch pair.
+    (put-u64! app 80 (load-u64 turn (+ 120 word)))
+    (if (!= (load-u8 turn (+ 2224 word)) 0)
+      (progn
+        (put-u8! app 2144 1)
+        (put-u64! app 2136 (load-u64 turn (+ 2216 word)))))
+    (if (!= (load-u32 turn (+ 2200 word)) 0)
+      (progn (put-u32! app 2148 (load-u32 app 2152)) (put-u8! app 18 1))
+      (put-u32! app 2148 0))
+    ;; The other turn fields stay readable until the next turn begins.
+    (put-u64! turn 8 0)
+    (put-u32! app 2168 0)
+    (return 0)))
+
+;; Retire a rolled-back turn: clear its token, its state and compaction flags,
+;; the staged effects and the turn state.
+(def am_core_s_turn_finish ((app (slice u8 mut)) (turn (slice u8 mut))) -> i64
+  (if (or (slice-null? app) (slice-null? turn) (< (len app) 2172) (< (len turn) 20)) (return -1))
+  (put-u16! turn 18 0)
+  (put-u32! app 2152 0)
+  (put-u64! turn 8 0)
+  (put-u32! app 2168 0)
+  (return 0))
+
+;; Choose an in-place scroll target only when layout has no other work.
+;; Multiple lists, pending jumps, and active list velocity can force layout.
+(def am_core_s_scroll_candidate ((turn (slice u8)) (tree (slice u8)) (sv_id i64)
+                                (cache_gen i64) (frame_seq i64)) -> i64
+  (let ((word i64 (sizeof AmRuntimeWord)))
+    (if (or (slice-null? turn) (slice-null? tree) (< (len turn) (+ 2204 word)) (< (len tree) 64)) (return -1))
+    (let ((sv i64 (load-u32 turn (+ 2192 word))) (n i64 (load-u32 tree 4)) (i i64 0) (found i64 -1))
+      (if (or (!= (bit-and (+ sv (load-u32 turn (+ 2188 word))) 4294967295) 1)
+              ;; Staged edits, effects, completions, a reset or a new environment.
+              (!= (bit-or (bit-or (load-u64 turn (+ 2196 word)) (load-u32 turn (+ 2176 word)))
+                          (bit-or (load-u8 turn 17) (bit-xor cache_gen (load-u32 turn 40)))) 0)
+              (>= (bit-and (+ frame_seq 1) 4294967295) 4294967040)
+              (> (+ 64 (* n 144)) (len tree)))
+        (return -1))
+      (while (< i n)
+        (slice-sub node tree (+ 64 (* i 144)) 144)
+        (let ((kind i64 (load-u8 node 32)))
+          (if (= (bit-and kind -2) 8)
+            (progn
+              (if (or (> (load-u32 node 136) (load-u32 node 96)) (!= (bit-and (load-u8 node 33) 4) 0)) (return -1))
+              (if (!= sv 0)
+                (if (= kind 8)
+                  (if (= (load-u32 node 8) sv_id) (set! found i))
+                  (if (!= (load-u32 node 100) 0) (return -1)))
+                (if (= kind 9)
+                  (progn
+                    (if (>= found 0) (return -1))
+                    (set! found i)))))))
+        (set! i (+ i 1)))
+      (return found))))
+
+;; A signed 32-bit field.
+(struct-layout AmRuntimeI32 (v i32))
+
+;; Read a staged scroll sample and stage its clamped offset, generation and
+;; sequence only if it fits the committed materialized window.
+(def am_core_s_scroll_window ((node (slice u8)) (scroll (slice u8)) (raw i64)
+                             (is_sv i64) (out (ptr i64 mut))) -> i64
+  (if (or (ptr-null? out) (slice-null? node) (slice-null? scroll) (< (len node) 120) (< (len scroll) 24)) (return 0))
+  (let* ((max_y i64 (load-u64 node 112))
+         (y i64 (cond ((< raw 0) 0) ((> raw max_y) max_y) (t raw))))
+    (if (= is_sv 0)
+      (let* ((nv i64 (field-get AmRuntimeI32 v scroll 16))
+             (ov i64 (field-get AmRuntimeI32 v node 100))
+             (total i64 (load-u32 node 68))
+             (h i64 (field-get AmRuntimeI32 v node 56))
+             (ih i64 (field-get AmRuntimeI32 v node 72))
+             (old_y i64 (load-u64 node 104))
+             (sample i64 (load-u32 scroll 20))
+             (next i64 (load-u32 node 88)))
+        (if (or (< y raw) (>= sample 4294967040))
+          (progn (set! next (bit-and (+ next 1) 4294967295)) (set! sample 0)))
+        (if (or (!= (load-u32 node 40) (load-u32 scroll 0))
+                (!= (shr (if (< nv 0) (- 0 nv) nv) 8) (shr (if (< ov 0) (- 0 ov) ov) 8))
+                (>= next 4294967040))
+          (return 0))
+        (if (and (!= total 0) (> h 0))
+          (progn
+            (if (or (<= ih 0) (!= (udiv old_y ih) (udiv y ih))) (return 0))
+            (set! h (- (+ h ih) 1))
+            (let ((old_end i64 (udiv (+ old_y h) ih)) (end i64 (udiv (+ y h) ih)))
+              (if (and (!= old_end end) (or (u< old_end total) (u< end total))) (return 0)))))
+        (ptr-put-i64! out 1 next)
+        (ptr-put-i64! out 2 sample)))
+    (ptr-put-i64! out 0 y)
+    (return 1)))
+
+;; Admit an event to its app's profile and route it before resolving nodes or
+;; invoking the engine. Profile p has event kinds 1 to 9 + 5p except 10. Return
+;; -1 to refuse, 0 to drop, 1 for viewport, 2 for update, 3 for an async
+;; completion, and 4 for UI target lookup.
+(def am_core_s_event_route ((app (slice u8)) (event (slice u8)) (allow_ui i64)) -> i64
+  (if (or (slice-null? app) (slice-null? event) (< (len app) 32) (< (len event) 48)) (return -1))
+  (let ((kind i64 (load-u8 event 0)) (epoch i64 (load-u32 event 44)) (tree i64 (load-u8 app 16)) (code i64 (load-u32 app 28)))
+    (if (= kind 1) (return 1))
+    (if (or (= kind 10) (= kind 13) (u> (- kind 1) (+ (* (load-u8 app 19) 5) 8))) (return -1))
+    (if (= (bit-and kind -2) 8) (return (if (= epoch code) 3 0)))
+    (if (or (= kind 14) (= kind 19))
+      (return (if (and (!= (bit-and tree allow_ui) 0) (= epoch code)) 2 -1)))
+    (if (or (= allow_ui 0) (!= epoch (load-u32 app 20))) (return 0))
+    (return (if (= kind 7) 2 (shl tree 2)))))
