@@ -1749,6 +1749,106 @@
              (bind ((v3 i64) (p3 i64)) (wb/rd-u32le "abcd" 1 100) (and (fx= v3 0) (fx= p3 -1))))))))
 
 ;; ---------------------------------------------------------------------------
+;; Packed section tables (type indices and body ranges decoded straight into index vectors)
+;; ---------------------------------------------------------------------------
+
+;; Error of decoding bytes with at most max-body bytes per function body ("ok" when it decodes).
+(def- dec-err ((max-body i64) (bytes str)) -> str
+  (match (w/wasm-decode-with (w/make-wasmconfig nil 256 1024 1048576 1000 67108864 1000 1000 100 100 100 100 100 100 max-body 100 100) bytes)
+    ((r/Ok _m) "ok")
+    ((r/Err e) e)))
+
+;; Error of decoding section id with a declared count of n under limits of 3 types, 2 functions and 1 export.
+(def- count-err ((id i64) (n i64)) -> str
+  (match (w/wasm-decode-with (w/make-wasmconfig nil 256 1024 1048576 1000 67108864 3 2 100 1 100 100 100 100 100 100 100) (raw (sec id (list n))))
+    ((r/Ok _m) "ok")
+    ((r/Err e) e)))
+
+;; Module importing a tag of type [] and defining one of type [i32], with one function of type [] -> [] running code.
+(def- tag-mod ((code (list i64))) -> str
+  (raw (append (sec 1 (vecb (list (ft nil nil) (ft (list 127) nil)))) (sec 2 (vecb (list (append (nm "m") (nm "t") (list 4 0 0)))))
+               (sec 3 (list 1 0)) (sec 13 (list 1 0 1)) (sec 7 (vecb (list (ex "t" 4 1)))) (sec 10 (vecb (list (fbody nil code)))))))
+
+;; Checks (label max-body bytes want) decode rows in order.
+(def- ck-decodes ((rows (list (tuple str i64 str str))) (tl Tally)) -> Tally
+  (if (null rows) tl
+    (let ((row (car rows))) (ck-decodes (cdr rows) (ck (at row 0) (at row 3) (dec-err (at row 1) (at row 2)) tl)))))
+
+;; Host import doubling its i32 argument.
+(def- host-double ((args (list w/WasmVal))) -> (r/Result (list w/WasmVal) str)
+  (match (car args) ((w/WI32 x) (r/Ok (list (w/wasm-i32 (* x 2))))) (_ (r/Err "bad argument"))))
+
+;; Two function imports (types 1 and 0) before three defined functions of types 0, 2 and 1 whose indices use one, two and
+;; five LEB128 bytes,: a shifted type index or body range fails validation or changes a result.
+(def- joined-mod () -> str
+  (raw (append (sec 1 (vecb (list (ft (list 127) (list 127)) (ft nil nil) (ft (list 126 127) (list 126)))))
+               (sec 2 (vecb (list (append (nm "m") (nm "nop") (list 0 1)) (append (nm "m") (nm "dbl") (list 0 0)))))
+               (sec 3 (list 3 0 130 0 129 128 128 128 0))
+               (sec 7 (vecb (list (ex "one" 0 2) (ex "two" 0 3) (ex "none" 0 4) (ex "dbl" 0 1))))
+               (sec 10 (vecb (list (fbody nil (list 32 0 16 1 65 1 106)) (fbody nil (list 32 0 32 1 16 2 172 124)) (fbody nil nil)))))))
+
+;; Result of calling fname of joined-mod with args.
+(def- run-joined ((fname str) (args (list w/WasmVal))) -> str
+  (match (w/wasm-compile (joined-mod))
+    ((r/Err e) (cat "invalid: " e))
+    ((r/Ok m)
+     (match (w/wasm-instantiate m (put (put (map) "m.nop" host-none) "m.dbl" host-double))
+       ((r/Err e) e)
+       ((r/Ok inst)
+        (match (w/wasm-invoke inst fname args) ((r/Ok o) (cat "ok " (w/wasm-vals-str (w/wasmoutcome-vals o)))) ((r/Err e) e)))))))
+
+;; Section count, size and body-range diagnostics (including which of two faults is reported) and import/definition joins.
+(def- t-packed-sections ((tl Tally)) -> Tally
+  (let* ((ty (sec 1 (vecb (list (ft nil nil)))))
+         (fns (lambda ((xs (list i64))) (raw (append ty (sec 3 xs)))))
+         (cod (lambda ((xs (list i64))) (raw (append ty (sec 3 (list 2 0 0)) (sec 10 xs)))))
+         (b2 (list 2 0 11)) (b5 (list 5 0 1 1 1 11)))
+    (->> tl
+      (ck-decodes
+        (list
+          (vec "function count past the section" 99 (funcall fns (list 3 0 0)) "wasm: malformed: unexpected end (function type index at offset 19)")
+          (vec "function count far past the section" 99 (funcall fns (list 232 7 0 0)) "wasm: malformed: unexpected end (function type index at offset 20)")
+          (vec "function count past a multi-byte entry" 99 (funcall fns (list 2 128 0)) "wasm: malformed: unexpected end (function type index at offset 19)")
+          (vec "function count short of the section" 99 (funcall fns (list 1 0 0)) "wasm: malformed: section size mismatch (function section, offset 18)")
+          (vec "function index overlong" 99 (funcall fns (list 2 0 128 128 128 128 128 0)) "wasm: malformed: integer representation too long (function type index at offset 18)")
+          (vec "code count past the section" 99 (funcall cod (append (list 3) b2 b2)) "wasm: malformed: unexpected end (function body size at offset 28)")
+          (vec "code count far past the section" 99 (funcall cod (append (list 232 7) b2 b2)) "wasm: malformed: unexpected end (function body size at offset 29)")
+          (vec "code count short of the section" 99 (funcall cod (append (list 1) b2 b2)) "wasm: malformed: section size mismatch (code section, offset 25)")
+          (vec "code size overlong" 99 (funcall cod (append (list 2) b2 (list 130 128 128 128 128 0) (cdr b2))) "wasm: malformed: integer representation too long (function body size at offset 25)")
+          (vec "code size past the section" 99 (funcall cod (append (list 2) b2 (list 3 0 11))) "wasm: malformed: unexpected end (function body at offset 26)")
+          (vec "code bodies at the size limit" 5 (funcall cod (append (list 2) b2 b5)) "ok")
+          (vec "second code body over the size limit" 4 (funcall cod (append (list 2) b2 b5)) "wasm: malformed: function body too large at offset 25")
+          (vec "first of two code bodies over the size limit" 4 (funcall cod (append (list 2) b5 b5)) "wasm: malformed: function body too large at offset 22")
+          (vec "body limit before a later truncated body" 4 (funcall cod (append (list 2) b5 (list 9 0 11))) "wasm: malformed: function body too large at offset 22")
+          (vec "truncated body before a later size limit" 4 (funcall cod (append (list 2) (list 99) b5)) "wasm: malformed: unexpected end (function body at offset 23)")
+          (vec "body limit before a bad code count" 4 (funcall cod (append (list 1) b5 b2)) "wasm: malformed: function body too large at offset 22")
+          (vec "negative body limit" -1 (funcall cod (append (list 2) (list 0) b2)) "wasm: malformed: function body too large at offset 22")
+          (vec "truncated body under a negative limit" -1 (funcall cod (list 2 9 0 11 0)) "wasm: malformed: unexpected end (function body at offset 23)")
+          (vec "fewer bodies than functions" 99 (funcall cod (append (list 1) b2)) "wasm: malformed: function and code section have inconsistent lengths")
+          (vec "bodies without functions" 99 (raw (append ty (sec 10 (append (list 1) b2)))) "wasm: malformed: function and code section have inconsistent lengths")
+          (vec "empty function and code sections" 99 (raw (append (sec 3 (list 0)) (sec 10 (list 0)))) "ok")
+          (vec "type count short of the section" 99 (raw (sec 1 (list 0 96 0 0))) "wasm: malformed: section size mismatch (type section, offset 11)")
+          (vec "export count short of the section" 99 (raw (sec 7 (list 0 1 102 0 0))) "wasm: malformed: section size mismatch (export section, offset 11)")))
+      (ck "imported and defined functions keep their types: i32" "ok i32:15" (run-joined "one" (list (w/wasm-i32 7))))
+      (ck "imported and defined functions keep their types: i64" "ok i64:17" (run-joined "two" (list (w/wasm-i64 10) (w/wasm-i32 3))))
+      (ck "imported and defined functions keep their types: empty" "ok " (run-joined "none" nil))
+      (ck "re-exported import keeps its type" "ok i32:42" (run-joined "dbl" (list (w/wasm-i32 21))))
+      (ck "defined tag after imported tags" "wasm: invalid: unknown type 9"
+        (validity (raw (append ty (sec 2 (vecb (list (append (nm "m") (nm "t") (list 4 0 0))))) (sec 13 (list 2 0 0 0 9)))) nil))
+      (ck "imported tag keeps index 0" "ok" (validity (tag-mod (list 8 0)) nil))
+      (ck "defined tag follows the imported one" "ok" (validity (tag-mod (list 65 1 8 1)) nil))
+      (ckb "defined tag keeps its payload type" (>= (string-find (validity (tag-mod (list 8 1)) nil) "stack empty" 0) 0))
+      (ck "exported table after an imported table" "ok"
+        (validity (raw (append (sec 2 (vecb (list (append (nm "m") (nm "t") (list 1 112 0 1))))) (sec 4 (list 1 112 0 1)) (sec 7 (vecb (list (ex "t" 1 1)))))) nil))
+      (ck "imported and defined memories both count" "wasm: unsupported: multiple memories"
+        (validity (raw (append (sec 2 (vecb (list (append (nm "m") (nm "t") (list 2 0 1))))) (sec 5 (list 1 0 1)))) nil))
+      (ck "type count limit" "wasm: malformed: too many entries (section 1 count at offset 10)" (count-err 1 4)) (ck "type count at the limit" "wasm: malformed: unexpected end (type at offset 11)" (count-err 1 3))
+      (ck "function count limit" "wasm: malformed: too many entries (section 3 count at offset 10)" (count-err 3 3)) (ck "function count at the limit" "wasm: malformed: unexpected end (function type index at offset 11)" (count-err 3 2))
+      (ck "export count limit" "wasm: malformed: too many entries (section 7 count at offset 10)" (count-err 7 2)) (ck "export count at the limit" "wasm: malformed: unexpected end (export name at offset 11)" (count-err 7 1))
+      (ck "code count limit" "wasm: malformed: too many entries (section 10 count at offset 10)" (count-err 10 3)) (ck "code count at the limit" "wasm: malformed: unexpected end (function body size at offset 11)" (count-err 10 2))
+      (ck "exported tag past the tags" "wasm: invalid: unknown tag 0" (validity (raw (append ty (sec 7 (vecb (list (ex "t" 4 0)))))) nil)))))
+
+;; ---------------------------------------------------------------------------
 ;; Fixture dump (for replaying the expectations against another engine) and entry points
 ;; ---------------------------------------------------------------------------
 
@@ -1840,6 +1940,7 @@
               (t-super-regress)
               (t-modes)
               (t-work-bounds)
+              (t-packed-sections)
               (t-wasm-checked-strict))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-n tl)) " checks")
