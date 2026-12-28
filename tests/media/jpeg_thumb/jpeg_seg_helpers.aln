@@ -1,0 +1,94 @@
+;;; Checks and JPEG segment builders shared by the JPEG thumbnail suites.
+(module jpeg_thumb.jpeg_seg_helpers
+  (export check unwrap-ok check-err check-work-err check-err-sub check-img-dims check-frame-dims u16be rep-byte rep-str bytes-of
+          jpg-seg jpg-dqt16 jpg-dht jpg-dht-1 jpg-sof jpg-sos jpg-dri jpg-std-tables jpg-std-hdr)
+
+  (import result :as res)
+  (import image :as img)
+  (import media_frame :as mf)
+
+  ;; Asserts cond is true or aborts with diagnostic message.
+  (def check ((ok bool) (msg str)) -> i64 (!io)
+    (if ok 0 (error (cat "FAIL: " msg))))
+
+  ;; Unwraps (res/Ok v) or aborts with msg.
+  (def (unwrap-ok a) ((r (res/Result a str)) (msg str)) -> a (!io)
+    (match r ((res/Ok v) v) ((res/Err e) (error (cat "FAIL " msg ": " e)))))
+
+  ;; Asserts r is (res/Err _).
+  (def (check-err a) ((r (res/Result a str)) (msg str)) -> i64 (!io)
+    (match r ((res/Ok _) (error (cat "FAIL expected Err: " msg))) ((res/Err _) 0)))
+
+  ;; Asserts r failed with exact "jpeg: work budget exceeded" error.
+  (def (check-work-err a) ((r (res/Result a str)) (msg str)) -> i64 (!io)
+    (match r
+      ((res/Err e) (check (equal e "jpeg: work budget exceeded") (cat msg " work err, got: " e)))
+      ((res/Ok _) (error (cat "FAIL: " msg " must fail with work budget exceeded")))))
+
+  ;; Asserts r failed with an error containing want-sub.
+  (def (check-err-sub a) ((r (res/Result a str)) (want str) (msg str)) -> i64 (!io)
+    (match r
+      ((res/Ok _) (error (cat "FAIL: " msg " must fail")))
+      ((res/Err e) (check (fx>= (string-find e want 0) 0) (cat msg ", got: " e)))))
+
+  ;; Asserts decoded Image matches expected width, height, and (when exp-ch > 0) channel count.
+  (def check-img-dims ((im img/Image) (w i64) (h i64) (ch i64) (msg str)) -> i64 (!io)
+    (check (and (fx= (img/image-width im) w) (fx= (img/image-height im) h)
+                (or (fx<= ch 0) (fx= (img/image-channels im) ch))) msg))
+
+  ;; Asserts thumbnail Frame matches expected width and height.
+  (def check-frame-dims ((fr mf/Frame) (w i64) (h i64) (msg str)) -> i64 (!io)
+    (check (and (fx= (mf/frame-width fr) w) (fx= (mf/frame-height fr) h)) msg))
+
+  ;; Encodes unsigned 16-bit big-endian integer.
+  (def u16be ((v i64)) -> str
+    (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+  ;; Returns n copies of byte b as a binary string.
+  (def rep-byte ((n i64) (b i64)) -> str
+    (bytes-from-tvec (u8-vec-make n b) 0 n))
+
+  ;; Repeats string s exactly k times into affine strbuf.
+  (def rep-str ((s str) (k i64) (sb !strbuf)) -> str
+    (if (fx<= k 0) (strbuf-to-str sb) (rep-str s (fx- k 1) (strbuf-push-str! sb s))))
+
+  ;; Builds a byte string from a list of byte integers 0..255.
+  (def bytes-of ((bs (list i64))) -> str
+    (bytes-of-loop bs (strbuf-new (len bs))))
+
+  ;; Appends byte integers from bs into affine strbuf sb.
+  (def- bytes-of-loop ((bs (list i64)) (sb !strbuf)) -> str
+    (if (null bs) (strbuf-to-str sb) (bytes-of-loop (cdr bs) (strbuf-push-byte! sb (car bs)))))
+
+  ;; Builds a JPEG marker segment (0xFF mk len16 body).
+  (def jpg-seg ((mk i64) (body str)) -> str
+    (cat (bytes-byte 255) (bytes-byte mk) (u16be (fx+ 2 (len body))) body))
+
+  ;; Standard 8-bit quantization table 0 filled with q=16.
+  (def jpg-dqt16 () -> str
+    (jpg-seg 219 (cat (bytes-byte 0) (rep-byte 64 16))))
+
+  ;; Builds a DHT segment with class/id tc-th, leading bit-length counts (zero-padded to 16), and symbols.
+  (def jpg-dht ((tc-th i64) (counts (list i64)) (vals (list i64))) -> str
+    (jpg-seg 196 (cat (bytes-byte tc-th) (bytes-of counts) (rep-byte (fx- 16 (len counts)) 0) (bytes-of vals))))
+
+  ;; Builds a minimal 1-symbol DHT segment mapping '0' -> 0 for class/id tc-th.
+  (def jpg-dht-1 ((tc-th i64)) -> str (jpg-dht tc-th '(1) '(0)))
+
+  ;; Builds an 8-bit SOF segment (192=SOF0, 194=SOF2) for dimensions w x h and component descriptor bytes.
+  (def jpg-sof ((mk i64) (w i64) (h i64) (comps (list i64))) -> str
+    (jpg-seg mk (cat (bytes-byte 8) (u16be h) (u16be w) (bytes-of comps))))
+
+  ;; Builds an SOS segment from raw component/spectral bytes.
+  (def jpg-sos ((bs (list i64))) -> str (jpg-seg 218 (bytes-of bs)))
+
+  ;; Builds a DRI restart-interval segment.
+  (def jpg-dri ((n i64)) -> str (jpg-seg 221 (u16be n)))
+
+  ;; Standard DQT(q=16) + 1-sym DC DHT (and optional 1-sym AC DHT when ac? is true), without SOI.
+  (def jpg-std-tables ((ac? bool)) -> str
+    (cat (jpg-dqt16) (jpg-dht-1 0) (if ac? (jpg-dht-1 16) "")))
+
+  ;; Standard minimal SOI + DQT(q=16) + 1-sym DC DHT (and optional AC DHT when ac? is true).
+  (def jpg-std-hdr ((ac? bool)) -> str
+    (cat (bytes-of '(255 216)) (jpg-std-tables ac?))))

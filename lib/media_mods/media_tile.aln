@@ -114,7 +114,7 @@
     (let ((r (res/Err msg)))
       (if (fx< (len msg) 0) (err-r msg) r)))
 
-  ;; Non-acyclic builder of the two budget errors (k 0 = work, 1 = working memory): one copy of their string loads for 47 callers.
+  ;; Non-acyclic builder of the two budget errors (k 0 = work, 1 = working memory): one copy of their string loads for 49 callers.
   (def- (err-budget a) ((k i64)) -> (res/Result a str)
     (if (fx< k 0) (err-budget 0)
       (err-r (if (fx= k 0) "tile: work budget exceeded" "tile: working memory budget exceeded"))))
@@ -288,44 +288,46 @@
          (err-r "tile: missing JPEG SOF header")))
       ((fx< rw 1) (err-budget 0))
       ((not (fx= (byte data pos) 255)) (err-r "tile: expected JPEG marker prefix 0xFF"))
-      (t (bind ((mk i64) (p1 i64) (rw1 i64)) (probe-jpg-skip-ff data n (fx+ pos 1) (fx- rw 1))
-           (cond
-             ((fx= mk -3) (err-budget 0))
-             ((fx= mk -1) (err-r "tile: unexpected end of JPEG header"))
-             ((fx= mk -2) (err-r "tile: invalid JPEG marker"))
-             ((or (fx= mk 217) (fx= mk 218))
-              (if (fx> w 0) (res/Ok (make-mediaprobe 'jpeg w h (fxand nf-fl 15) 8 nil (not (fx= (fxand nf-fl 16) 0)) (if (fx> ori 0) ori 1)))
-                (err-r "tile: missing JPEG SOF header")))
-             ((fx= mk 216) (err-r "tile: duplicate JPEG SOI marker"))
-             ((or (and (fx>= mk 208) (fx<= mk 215)) (fx= mk 1))
-              (probe-jpeg-loop data n p1 lim w h nf-fl ori segs rw1))
-             ((or (fx= mk 222) (and (fx>= mk 195) (fx<= mk 207) (not (or (fx= mk 196) (fx= mk 200)))))
-              (err-r "tile: unsupported JPEG SOF marker"))
-             ((fx> (fx+ p1 2) n) (err-r "tile: truncated JPEG segment"))
-             ((fx< rw1 2) (err-budget 0))
-             (t (let ((slen (be16 data p1)))
-                  (cond
-                    ((or (fx< slen 2) (fx> (fx+ p1 slen) n)) (err-r "tile: invalid JPEG segment length"))
-                    ((fx< rw1 slen) (err-budget 0))
-                    (t (let ((off (fx+ p1 2)) (end (fx+ p1 slen)) (rw2 (fx- rw1 slen)))
-                         (cond
-                           ((or (fx= mk 192) (fx= mk 193) (fx= mk 194))
-                            (cond
-                              ((fx> w 0) (err-r "tile: duplicate JPEG SOF header"))
-                              ((fx< (fx- end off) 6) (err-r "tile: truncated JPEG SOF"))
-                              (t (let ((prec (byte data off)) (sh (be16 data (fx+ off 1)))
-                                       (sw (be16 data (fx+ off 3))) (snf (byte data (fx+ off 5))))
-                                   (cond
-                                     ((not (fx= prec 8)) (err-r "tile: unsupported JPEG sample precision"))
-                                     ((not (dims-in-lim? sw sh lim)) (err-r "tile: JPEG dimensions out of bounds"))
-                                     ((not (or (fx= snf 1) (fx= snf 3) (fx= snf 4))) (err-r "tile: unsupported JPEG component count"))
-                                     ((not (fx= (fx- end off) (fx+ 6 (fx* 3 snf)))) (err-r "tile: invalid JPEG SOF length"))
-                                     (t (probe-jpeg-loop data n end lim sw sh (fxor snf (if (fx= mk 194) 16 0)) ori (fx+ segs 1) rw2)))))))
-                           ((and (fx= mk 225) (fx= ori 0) (fx<= segs 256) (fx<= end 1048576)
-                                 (fx>= (fx- end off) 6) (fx= (be32 data off) 1165519206) (fx= (be16 data (fx+ off 4)) 0))
-                            (let ((r (jcol/parse-exif-orientation data off end)))
-                              (probe-jpeg-loop data n end lim w h nf-fl (if (fx> r 0) r -1) (fx+ segs 1) rw2)))
-                           (t (probe-jpeg-loop data n end lim w h nf-fl ori (fx+ segs 1) rw2)))))))))))))
+      (t (bind ((mk i64) (p1 i64) (left i64)) (probe-jpg-skip-ff data n (fx+ pos 1) (fx- rw 1))
+           (let ((rw1 (fx- left (jpg/jpeg-marker-work))))
+             (cond
+               ((fx= mk -3) (err-budget 0))
+               ((fx= mk -1) (err-r "tile: unexpected end of JPEG header"))
+               ((fx= mk -2) (err-r "tile: invalid JPEG marker"))
+               ((fx< rw1 0) (err-budget 0))
+               ((or (fx= mk 217) (fx= mk 218))
+                (if (fx> w 0) (res/Ok (make-mediaprobe 'jpeg w h (fxand nf-fl 15) 8 nil (not (fx= (fxand nf-fl 16) 0)) (if (fx> ori 0) ori 1)))
+                  (err-r "tile: missing JPEG SOF header")))
+               ((fx= mk 216) (err-r "tile: duplicate JPEG SOI marker"))
+               ((or (and (fx>= mk 208) (fx<= mk 215)) (fx= mk 1))
+                (probe-jpeg-loop data n p1 lim w h nf-fl ori segs rw1))
+               ((or (fx= mk 222) (and (fx>= mk 195) (fx<= mk 207) (not (or (fx= mk 196) (fx= mk 200)))))
+                (err-r "tile: unsupported JPEG SOF marker"))
+               ((fx> (fx+ p1 2) n) (err-r "tile: truncated JPEG segment"))
+               ((fx< rw1 2) (err-budget 0))
+               (t (let ((slen (be16 data p1)))
+                    (cond
+                      ((or (fx< slen 2) (fx> (fx+ p1 slen) n)) (err-r "tile: invalid JPEG segment length"))
+                      ((fx< rw1 slen) (err-budget 0))
+                      (t (let ((off (fx+ p1 2)) (end (fx+ p1 slen)) (rw2 (fx- rw1 slen)))
+                           (cond
+                             ((or (fx= mk 192) (fx= mk 193) (fx= mk 194))
+                              (cond
+                                ((fx> w 0) (err-r "tile: duplicate JPEG SOF header"))
+                                ((fx< (fx- end off) 6) (err-r "tile: truncated JPEG SOF"))
+                                (t (let ((prec (byte data off)) (sh (be16 data (fx+ off 1)))
+                                         (sw (be16 data (fx+ off 3))) (snf (byte data (fx+ off 5))))
+                                     (cond
+                                       ((not (fx= prec 8)) (err-r "tile: unsupported JPEG sample precision"))
+                                       ((not (dims-in-lim? sw sh lim)) (err-r "tile: JPEG dimensions out of bounds"))
+                                       ((not (or (fx= snf 1) (fx= snf 3) (fx= snf 4))) (err-r "tile: unsupported JPEG component count"))
+                                       ((not (fx= (fx- end off) (fx+ 6 (fx* 3 snf)))) (err-r "tile: invalid JPEG SOF length"))
+                                       (t (probe-jpeg-loop data n end lim sw sh (fxor snf (if (fx= mk 194) 16 0)) ori (fx+ segs 1) rw2)))))))
+                             ((and (fx= mk 225) (fx= ori 0) (fx<= segs 256) (fx<= end 1048576)
+                                   (fx>= (fx- end off) 6) (fx= (be32 data off) 1165519206) (fx= (be16 data (fx+ off 4)) 0))
+                              (let ((r (jcol/parse-exif-orientation data off end)))
+                                (probe-jpeg-loop data n end lim w h nf-fl (if (fx> r 0) r -1) (fx+ segs 1) rw2)))
+                             (t (probe-jpeg-loop data n end lim w h nf-fl ori (fx+ segs 1) rw2))))))))))))))
 
   ;; Refusal of an animated file, for thumbnails or for regions, which take no ALPH plane either.
   (def- still-only-err ((thumb? bool)) -> (res/Result WebpChunk str)
@@ -922,21 +924,23 @@
   ;; Post-scan JPEG marker validator for validate-tail=t: inspects pending-mk + trailing markers to EOI, rejecting second SOS.
   (def- jpg-validate-eoi ((data str) (n i64) (pos i64) (pmk i64) (rw i64)) -> (res/Result i64 str)
     (cond
+      ((fx= pmk -1) (err-r "tile: truncated JPEG (missing EOI)"))
       ((not (fx= pmk 0))
-       (cond
-         ((fx= pmk 216) (err-r "tile: unexpected SOI after JPEG scan"))
-         ((fx= pmk 217) (res/Ok rw))
-         ((fx= pmk 218) (err-r "tile: multi-scan JPEG unsupported in streaming mode"))
-         ((or (and (fx>= pmk 208) (fx<= pmk 215)) (fx= pmk 1))
-          (jpg-validate-eoi data n pos 0 rw))
-         ((fx= pmk -1) (err-r "tile: truncated JPEG (missing EOI)"))
-         ((fx> (fx+ pos 2) n) (err-r "tile: truncated JPEG trailing marker"))
-         ((fx< rw 2) (err-budget 0))
-         (t (let ((slen (be16 data pos)))
-              (cond
-                ((or (fx< slen 2) (fx> (fx+ pos slen) n)) (err-r "tile: invalid JPEG trailing segment"))
-                ((fx< rw slen) (err-budget 0))
-                (t (jpg-validate-eoi data n (fx+ pos slen) 0 (fx- rw slen))))))))
+       (let ((left (fx- rw (jpg/jpeg-marker-work))))
+         (cond
+           ((fx< left 0) (err-budget 0))
+           ((fx= pmk 216) (err-r "tile: unexpected SOI after JPEG scan"))
+           ((fx= pmk 217) (res/Ok left))
+           ((fx= pmk 218) (err-r "tile: multi-scan JPEG unsupported in streaming mode"))
+           ((or (and (fx>= pmk 208) (fx<= pmk 215)) (fx= pmk 1))
+            (jpg-validate-eoi data n pos 0 left))
+           ((fx> (fx+ pos 2) n) (err-r "tile: truncated JPEG trailing marker"))
+           ((fx< left 2) (err-budget 0))
+           (t (let ((slen (be16 data pos)))
+                (cond
+                  ((or (fx< slen 2) (fx> (fx+ pos slen) n)) (err-r "tile: invalid JPEG trailing segment"))
+                  ((fx< left slen) (err-budget 0))
+                  (t (jpg-validate-eoi data n (fx+ pos slen) 0 (fx- left slen)))))))))
       ((fx>= pos n) (err-r "tile: truncated JPEG (missing EOI)"))
       ((fx< rw 1) (err-budget 0))
       (t (let ((b (byte data pos)) (rw1 (fx- rw 1)))
@@ -1559,19 +1563,49 @@
     (if (or (fx= scale 1) (and (fx> w (fx* x scale)) (fx> h (fx* y scale)))) scale
       (preview-scale w h x y (fxshr scale 1))))
 
+  ;; Coefficient blocks alive at once: a scaled progressive decode holds one MCU row, a full-size one the whole picture.
+  (def- jpeg-live-blocks ((lay jpg/JpegSofLayout) (scale i64)) -> i64
+    (let ((all (jpg/jpegsoflayout-total-blocks lay)))
+      (if (and (jpg/jpegsoflayout-prog lay) (fx> scale 1)) (fx/ all (jpeg-mcu-rows lay)) all)))
+
+  ;; MCU rows of the frame, from the first component's block rows and its own vertical factor.
+  (def- jpeg-mcu-rows ((lay jpg/JpegSofLayout)) -> i64
+    (fx/ (i64-vec-ref (jpg/jpegsoflayout-comp-bh lay) 0) (i64-vec-ref (jpg/jpegsoflayout-comp-v lay) 0)))
+
+  ;; Admits a JPEG decode with its scaled planes, output, orientation and resize; the preview reserve shares this exact check.
+  (def- thumb-jpeg-admission ((lay jpg/JpegSofLayout) (eff-s i64) (tw i64) (th i64) (ori i64)
+                              (auto-orient bool) (lim TileLimits)) -> (res/Result i64 str)
+    (let* ((prog (jpg/jpegsoflayout-prog lay)) (w (jpg/jpegsoflayout-w lay)) (h (jpg/jpegsoflayout-h lay))
+           (nf (jpg/jpegsoflayout-ncomp lay)) (mh (jpg/jpegsoflayout-max-h lay)) (mv (jpg/jpegsoflayout-max-v lay))
+           (swap (and auto-orient (fx>= ori 5) (fx<= ori 8))) (tot-blks (jpeg-live-blocks lay eff-s))
+           (ew (jtg/jpeg-scaled-dim w eff-s)) (eh (jtg/jpeg-scaled-dim h eff-s))
+           (disp-ew (if swap eh ew)) (disp-eh (if swap ew eh)) (out-ch (if (fx= nf 1) 1 3))
+           (planes-b (jth/scaled-planes-bytes nf (jpg/jpegsoflayout-comp-h lay)
+                                              (jpg/jpegsoflayout-comp-bw lay) (jpg/jpegsoflayout-comp-bh lay)
+                                              mh eff-s))
+           (dec-out (fx* (fx* ew eh) out-ch)) (raw-out (fx* (fx* ew eh) nf))
+           (dec-peak (if prog
+                       (fx+ (fx+ (jtg/tile-jpeg-scratch-bytes w mv) (fx+ (fx* 16 nf) (fx* 132 tot-blks)))
+                            (fx+ planes-b (if (fx= nf 4) (fx+ raw-out dec-out) dec-out)))
+                       (fx+ 393216 (if (fx= nf 4)
+                                     (imax (fx+ planes-b raw-out) (fx+ raw-out dec-out))
+                                     (fx+ planes-b dec-out)))))
+           (ori-c (if (and auto-orient (fx> ori 1)) dec-out 0))
+           (dec-work (fx+ (fx* (jpg/jpegsoflayout-total-blocks lay) 64) raw-out)))
+      (thumb-admit-composed disp-ew disp-eh tw th out-ch (fx+ dec-peak ori-c) (fx+ dec-work ori-c)
+                            (tilelimits-max-work lim) lim)))
+
   ;; Shares the JPEG working-memory admission and normalized output between primary and preview decodes.
   (def- thumb-jpeg ((data str) (lay jpg/JpegSofLayout) (max-w i64) (max-h i64)
                            (tw i64) (th i64) (ori i64) (auto-orient bool) (exact-scale i64)
                            (lim TileLimits)) -> (res/Result ThumbResult str)
     (let* ((prog (jpg/jpegsoflayout-prog lay)) (w (jpg/jpegsoflayout-w lay)) (h (jpg/jpegsoflayout-h lay))
-           (nf (jpg/jpegsoflayout-ncomp lay)) (mh (jpg/jpegsoflayout-max-h lay)) (mv (jpg/jpegsoflayout-max-v lay))
-           (tot-blks (jpg/jpegsoflayout-total-blocks lay)) (fast? (jpg/jpegsoflayout-fast-layout lay))
+           (nf (jpg/jpegsoflayout-ncomp lay)) (mv (jpg/jpegsoflayout-max-v lay))
+           (fast? (jpg/jpegsoflayout-fast-layout lay))
            (mwb (tilelimits-max-working-bytes lim)) (mwrk (tilelimits-max-work lim))
-           (swap (and auto-orient (fx>= ori 5) (fx<= ori 8)))
            (req-s (if (fx> exact-scale 0) exact-scale (jtg/jpeg-choose-scale w h ori auto-orient max-w max-h)))
-           (eff-s (if fast? req-s 1))
+           (eff-s (if fast? req-s 1)) (tot-blks (jpeg-live-blocks lay eff-s))
            (ew (jtg/jpeg-scaled-dim w eff-s)) (eh (jtg/jpeg-scaled-dim h eff-s))
-           (disp-ew (if swap eh ew)) (disp-eh (if swap ew eh))
            (out-ch (if (fx= nf 1) 1 3)))
       (cond
         ((not (or (fx= nf 1) (fx= nf 3) (fx= nf 4))) (err-r "tile: unsupported JPEG component count"))
@@ -1579,19 +1613,8 @@
          (err-r "tile: thumbnail exceeds pixel or byte limit"))
         ((and prog (not (jtg/tile-prog-work-ok? w mv tot-blks nf mwb)))
          (err-budget 1))
-        (t (let* ((planes-b (jth/scaled-planes-bytes nf (jpg/jpegsoflayout-comp-h lay)
-                                                     (jpg/jpegsoflayout-comp-bw lay) (jpg/jpegsoflayout-comp-bh lay)
-                                                     mh eff-s))
-                  (dec-out (fx* (fx* ew eh) out-ch)) (raw-out (fx* (fx* ew eh) nf))
-                  (dec-peak (if prog
-                              (fx+ (fx+ (jtg/tile-jpeg-scratch-bytes w mv) (fx+ (fx* 16 nf) (fx* 132 tot-blks)))
-                                   (fx+ planes-b (if (fx= nf 4) (fx+ raw-out dec-out) dec-out)))
-                              (fx+ 393216 (if (fx= nf 4)
-                                            (imax (fx+ planes-b raw-out) (fx+ raw-out dec-out))
-                                            (fx+ planes-b dec-out)))))
-                  (ori-c (if (and auto-orient (fx> ori 1)) dec-out 0))
-                  (dec-work (fx+ (fx* tot-blks 64) raw-out))
-                  (ad (thumb-admit-composed disp-ew disp-eh tw th out-ch (fx+ dec-peak ori-c) (fx+ dec-work ori-c) mwrk lim)))
+        (t (let* ((dec-out (fx* (fx* ew eh) out-ch))
+                  (ad (thumb-jpeg-admission lay eff-s tw th ori auto-orient lim)))
              (if (res/err-p ad) (re-err ad)
                (let* ((ilim (img/image-limits-i64 (tilelimits-max-img-w lim) (tilelimits-max-img-h lim) 67108864 mwb))
                       (dr (jth/jpeg-decode-scaled-work data eff-s ilim mwrk)))
@@ -1617,14 +1640,15 @@
     (if (and (fx< p n) (fx= (byte s p) 255)) (skip-jpeg-marker-fill s (fx+ p 1) n) p))
 
   ;; For previews, requires complete baseline component coverage and an exact EOI.
-  ;; For the primary tail, bounds Huffman table work and declines uncertain scans.
+  ;; For the primary tail, bounds marker dispatch and Huffman table work and declines uncertain scans.
   (def- jpeg-check-scans ((s str) (n i64) (pos i64) (entropy bool) (sof i64) (state i64) (nf i64)) -> i64
     (decreases (fx- n pos))
     (let* ((ff (if entropy (bytes-find-byte-in s pos n 255) pos))
            (p (if (and (fx>= ff 0) (fx< ff n) (or entropy (fx= (byte s ff) 255)))
                 (skip-jpeg-marker-fill s (fx+ ff 1) n) n))
            (off (fx+ p 1))
-           (mk (if (fx< p n) (byte s p) -1)))
+           (mk (if (fx< p n) (byte s p) -1))
+           (state (if (and (fx= nf 0) (fx> mk 0)) (fx+ state (jpg/jpeg-marker-work)) state)))
       (cond
         ((fx= mk 217) (if (or (fx= nf 0) (and (fx= off n) (fx= state sof) (fx> sof 0))) state -1))
         ((or (fx= mk 0) (fx= (fxand mk 248) 208))
@@ -1652,24 +1676,32 @@
 
   ;; Bounds a fallback after the shared probe, including its header, scans, orientation and resize.
   ;; Full-resolution fallback can rescan up to 256 scans. An oversized baseline fails at SOF.
-  (def- thumb-primary-work ((data str) (n i64) (header i64) (lay jpg/JpegSofLayout)
-                             (dw i64) (dh i64) (tw i64) (th i64)
+  ;; probed is what the shared probe cost, which each header walk pays again, and prim-s is the primary's IDCT divisor.
+  ;; A progressive primary that fails the decoder's full admission keeps nothing, because a fallback to it stops there.
+  (def- thumb-primary-work ((data str) (n i64) (probed i64) (prim-s i64) (lay jpg/JpegSofLayout)
+                             (dw i64) (dh i64) (tw i64) (th i64) (ori i64) (turn bool)
                              (lim TileLimits)) -> i64
-    (let* ((nf (jpg/jpegsoflayout-ncomp lay)) (prog (jpg/jpegsoflayout-prog lay))
+    (let* ((nf (jpg/jpegsoflayout-ncomp lay)) (prog (jpg/jpegsoflayout-prog lay)) (header (jpg/jpegsoflayout-sos-pos lay))
            (total (jpg/jpegsoflayout-total-blocks lay)) (mwb (tilelimits-max-working-bytes lim))
            (full? (fx<= (fx* dw (fx* dh nf)) mwb)))
-      (if (and prog (not (jtg/tile-prog-work-ok? (jpg/jpegsoflayout-w lay) (jpg/jpegsoflayout-max-v lay) total nf mwb)))
+      (if (and prog (or (not (jtg/tile-prog-work-ok? (jpg/jpegsoflayout-w lay) (jpg/jpegsoflayout-max-v lay)
+                                                     (jpeg-live-blocks lay prim-s) nf mwb))
+                        (res/err-p (thumb-jpeg-admission lay prim-s tw th ori turn lim))))
         0
         (let* ((scale (if (or full? (not (jpg/jpegsoflayout-fast-layout lay))) 1
                        (preview-scale dw dh (fx- tw 1) (fx- th 1) 8)))
                (sh (jtg/jpeg-scaled-dim dh scale))
                (raster (fx* (fx* (jtg/jpeg-scaled-dim dw scale) sh) nf))
                (blocks (fxshl total 6))
-               (scans (cond (prog 514) (full? 257) (t 1)))
-               ;; At most two DHT parses plus the scaled header's per-table segment charge.
-               (headers (fx+ (fx* (if full? n header) 276) (fxshl header 6)))
+               ;; A scaled progressive decode may index its scans twice and then either repeat them in the scalar decoder or go on to
+               ;; whole planes, tried natively first. That is up to 238 units per block and scan, 512 per MCU row and scan, four
+               ;; renders, and five walks of up to 138 per byte.
+               (scans (cond (prog 960) (full? 257) (t 1)))
+               (prog-extra (if prog (fx+ (fx* 700 n) (fx+ (fxshl (jpeg-mcu-rows lay) 17) (fx* 2 raster))) 0))
+               ;; At most two DHT parses plus the scaled header's per-table segment charge, and three walks that dispatch markers.
+               (headers (fx+ (fx+ (fx* (if full? n header) 276) (fxshl header 6)) (fx* 3 probed)))
                (resize (fx+ (fx+ 80 (fxshl (fx+ tw th) 1)) (fx* (fx* (fx+ sh (fx* 3 th)) tw) (fx* 2 nf))))
-               (base (fx+ (fx+ headers (fxshl n 3))
+               (base (fx+ (fx+ (fx+ headers prog-extra) (fxshl n 3))
                           (fx+ (fx* scans blocks) (fx+ (fx* raster (if full? 3 2)) resize))))
                (limit (tilelimits-max-work lim)) (suffix (fx- n header)))
           (cond
@@ -1681,30 +1713,70 @@
                       (tail (jpeg-check-scans data n start t 0 0 0)))
                  (if (fx< tail 0) limit (fx+ (fx+ base suffix) tail)))))))))
 
-  ;; Shares the scaled baseline decoder, and debits framing, the span copy and the extra SOF probe.
+  ;; Marker and table work of one checked-preview walk, without its bytes: a table takes at least 17 payload bytes and costs 2336 plus its segment.
+  (def- jpeg-walk-work ((s str) (n i64) (pos i64) (entropy bool) (acc i64)) -> i64
+    (decreases (fx- n pos))
+    (let* ((ff (if entropy (bytes-find-byte-in s pos n 255) pos))
+           (q (if (and (fx>= ff 0) (fx< ff n) (or entropy (fx= (byte s ff) 255))) (skip-jpeg-marker-fill s (fx+ ff 1) n) n))
+           (off (fx+ q 1)) (mk (if (fx< q n) (byte s q) -1)))
+      (cond
+        ((or (fx< mk 0) (and (or (fx= mk 0) (fx= (fxand mk 248) 208)) (not entropy))) acc)
+        ((or (fx= mk 0) (fx= (fxand mk 248) 208)) (jpeg-walk-work s n off t acc))
+        ((fx= mk 217) (fx+ acc (jpg/jpeg-marker-work)))
+        ((fx= mk 1) (jpeg-walk-work s n off nil (fx+ acc (jpg/jpeg-marker-work))))
+        ((fx> (fx+ off 2) n) acc)
+        (t (let* ((nb (be16 s off)) (end (fx+ off nb)) (pay (fx- nb 2))
+                  (tabs (if (and (fx= mk 196) (fx> pay 0)) (imin 64 (fx/ (fx+ pay 16) 17)) 0))
+                  (charge (fx+ (jpg/jpeg-marker-work) (if (fx> tabs 0) (fx+ (fx* 138 pay) (fx* tabs nb)) 0))))
+             (if (or (fx< nb 2) (fx> end n)) acc (jpeg-walk-work s n end (fx= mk 218) (fx+ acc charge))))))))
+
+  ;; Bounds a checked preview decode on its own: its blocks, at most a full raster with orientation and the larger resize,
+  ;; the header probe for probed, and one walk in all, since complete coverage leaves no second scan to fall back on.
+  (def- preview-decode-work ((preview str) (n i64) (lay jpg/JpegSofLayout) (probed i64) (pw i64) (ph i64)
+                             (tw i64) (th i64) (ori i64) (turn bool) (scale i64)) -> i64
+    (let* ((w (jpg/jpegsoflayout-w lay)) (h (jpg/jpegsoflayout-h lay)) (nf (jpg/jpegsoflayout-ncomp lay))
+           (eff (if (jpg/jpegsoflayout-fast-layout lay) scale 1)) (swap (and turn (fx>= ori 5))) (full (fx* (fx* w h) nf))
+           (ew (jtg/jpeg-scaled-dim w eff)) (eh (jtg/jpeg-scaled-dim h eff))
+           (rz (lambda ((a i64) (b i64)) -> i64
+                 (if (and (fx= a tw) (fx= b th)) 0 (fx+ (fx+ 80 (fxshl (fx+ tw th) 1)) (fx* (fx* (fx+ b (fx* 3 th)) tw) (fx* 2 nf))))))
+           (resize (imax (funcall rz (if swap eh ew) (if swap ew eh)) (funcall rz pw ph))))
+      (fx+ (fx+ (fxshl (jpg/jpegsoflayout-total-blocks lay) 6) full)
+           (fx+ (if (and turn (fx> ori 1)) full 0) (fx+ resize (fx+ probed (fx+ (fx+ n (jpeg-walk-work preview n 2 nil 0)) 512)))))))
+
+  ;; The same limits with only the work budget replaced.
+  (def- tile-limits-work ((lim TileLimits) (work i64)) -> TileLimits
+    (make-tilelimits (tilelimits-max-input-bytes lim) (tilelimits-max-img-w lim) (tilelimits-max-img-h lim)
+                     (tilelimits-max-roi-pixels lim) (tilelimits-max-roi-bytes lim) (tilelimits-max-working-bytes lim) work (tilelimits-validate-tail lim)))
+
+  ;; Shares the scaled baseline decoder, and debits framing and the span copy up front, then what the extra SOF probe costs.
+  ;; A bounded attempt starts only when framing and its probe both fit, and admission decides before its slice is taken.
   (def- decode-jpeg-preview ((data str) (off i64) (n i64) (main-w i64) (main-h i64) (nf i64) (tw i64) (th i64)
-                              (ori i64) (turn bool) (lim TileLimits) (work i64)) -> (res/Result ThumbResult str)
-    (let ((overhead (fx* 16 n)) (scratch (fx+ 4096 n)))
-      (if (or (fx<= work overhead) (fx<= (tilelimits-max-working-bytes lim) scratch)) (err-r "")
+                              (ori i64) (turn bool) (lim TileLimits) (work i64)
+                              (bounded bool)) -> (pair (res/Result ThumbResult str) i64)
+    (let* ((overhead (fx* 16 n)) (scratch (fx+ 4096 n)) (room (if bounded (fx+ (fx* 200 n) 1024) 0)))
+      (if (or (fx<= work overhead) (fx< work (fx+ overhead room)) (fx<= (tilelimits-max-working-bytes lim) scratch)) (cons (err-r "") work)
         (let* ((preview (sub data off (fx+ off n)))
                (mwb (fx- (tilelimits-max-working-bytes lim) scratch))
-               (mw (tilelimits-max-img-w lim)) (mh (tilelimits-max-img-h lim)))
+               (mw (tilelimits-max-img-w lim)) (mh (tilelimits-max-img-h lim)) (rest (fx- work overhead))
+               (probe-cap (if bounded room rest)))
           (if (not (and (fx= (be16 preview 0) 65496) (fx>= (jpeg-check-scans preview n 2 nil 0 0 nf) 0)))
-            (err-r "")
-            (match (jpg/jpeg-probe-sof-layout-work preview mw mh n)
-              ((res/Err _) (err-r ""))
+            (cons (err-r "") rest)
+            (match (jpg/jpeg-probe-sof-layout-work preview mw mh probe-cap)
+              ((res/Err _) (cons (err-r "") (fx- rest probe-cap)))
               ((res/Ok p)
                (let* ((lay (car p)) (w (jpg/jpegsoflayout-w lay)) (h (jpg/jpegsoflayout-h lay))
                       (swap (and turn (fx>= ori 5))) (pw (if swap h w)) (ph (if swap w h))
-                      (plim (make-tilelimits n mw mh (tilelimits-max-roi-pixels lim) (tilelimits-max-roi-bytes lim)
-                                              mwb (fx- work overhead) t)))
-                 (if (and (fx>= pw tw) (fx>= ph th)
-                          (preview-aspect-ok? pw ph main-w main-h))
-                   (thumb-jpeg preview lay tw th tw th ori turn (preview-scale pw ph (fx- tw 1) (fx- th 1) 8) plim)
-                   (err-r ""))))))))))
+                      (probed (fx- probe-cap (cdr p))) (after (fx- rest probed))
+                      (scale (preview-scale pw ph (fx- tw 1) (fx- th 1) 8))
+                      (slice (if bounded (imin after (preview-decode-work preview n lay probed pw ph tw th ori turn scale)) after))
+                      (plim (make-tilelimits n mw mh (tilelimits-max-roi-pixels lim) (tilelimits-max-roi-bytes lim) mwb slice t))
+                      (ad (thumb-jpeg-admission lay (if (jpg/jpegsoflayout-fast-layout lay) scale 1) tw th ori turn plim)))
+                 (if (and (fx>= pw tw) (fx>= ph th) (preview-aspect-ok? pw ph main-w main-h) (res/ok-p ad))
+                   (cons (thumb-jpeg preview lay tw th tw th ori turn scale plim) (fx- after slice))
+                   (cons (err-r "") after))))))))))
 
-  ;; Only starts the speculative work when the entire failed attempt and the primary decoder
-  ;; can share one budget. Fall back with the original limits and error precedence.
+  ;; Starts the speculative work on the old terms when the failed attempt and the primary can share one budget.
+  ;; Otherwise the preview runs first in its bounded slice, and a progressive primary gets what's left after the header span scan.
   (def- thumb-jpeg-source ((data str) (max-w i64) (max-h i64) (turn bool) (prefer bool)
                            (lim TileLimits)) -> (res/Result ThumbResult str)
     (let ((work (tilelimits-max-work lim)) (n (len data)))
@@ -1715,18 +1787,22 @@
                 (w (jpg/jpegsoflayout-w lay)) (h (jpg/jpegsoflayout-h lay))
                 (dw (if swap h w)) (dh (if swap w h))
                 (tw (jtg/jpeg-thumb-fit-w dw dh max-w max-h)) (th (jtg/jpeg-thumb-fit-h dw dh max-w max-h))
-                (nf (jpg/jpegsoflayout-ncomp lay))
-                (extra (if (and prefer (or (fx= nf 1) (fx= nf 3)))
-                         (fx- (fx- (cdr p) (fxshl (imin n 1048576) 3))
-                              (thumb-primary-work data n (fx- work (cdr p)) lay dw dh tw th lim))
-                         0))
-                (span (if (fx> extra 0) (mex/exif-jpeg-preview-span data ori) (cons 0 0)))
+                (nf (jpg/jpegsoflayout-ncomp lay)) (want (and prefer (or (fx= nf 1) (fx= nf 3))))
+                (prim-s (if (jpg/jpegsoflayout-fast-layout lay) (jtg/jpeg-choose-scale w h ori turn max-w max-h) 1))
+                (avail (fx- (cdr p) (fxshl (imin n 1048576) 3)))
+                (extra (if want (fx- avail (thumb-primary-work data n (fx- work (cdr p)) prim-s lay dw dh tw th ori turn lim)) 0))
+                (share (fx- (cdr p) (fxshl (imin (jpg/jpegsoflayout-sos-pos lay) 1048576) 3)))
+                (doomed (and want (jpg/jpegsoflayout-prog lay) (fx<= extra 0) (fx> share 0)))
+                (span (if (or (fx> extra 0) doomed) (mex/exif-jpeg-preview-span data ori) (cons 0 0)))
                 (attempt (if (fx> (cdr span) 0)
-                           (decode-jpeg-preview data (car span) (cdr span) dw dh nf tw th ori turn lim extra)
-                           (err-r ""))))
-           (match attempt
-             ((res/Ok _) attempt)
-             ((res/Err _) (thumb-jpeg data lay max-w max-h tw th ori turn 0 lim))))))))
+                           (decode-jpeg-preview data (car span) (cdr span) dw dh nf tw th ori turn lim
+                                                (if doomed share extra) doomed)
+                           (cons (err-r "") share))))
+           (cond
+             ((and (not doomed) (res/ok-p (car attempt))) (car attempt))
+             ((not doomed) (thumb-jpeg data lay max-w max-h tw th ori turn 0 lim))
+             (t (let ((main (thumb-jpeg data lay max-w max-h tw th ori turn 0 (tile-limits-work lim (cdr attempt)))))
+                  (if (or (res/ok-p main) (res/err-p (car attempt))) main (car attempt))))))))))
 
   ;; Wraps the pixels of a thumbnail that was sampled from rows, already turned by EXIF orientation ori when turn.
   (def- thumb-of-rows ((tw i64) (th i64) (fmt sym) (buf u8-vec) (ori i64) (turn bool)) -> (res/Result ThumbResult str)

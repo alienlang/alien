@@ -1,7 +1,10 @@
 ;;; Large crops, scratch limits, adversarial work budgets, and tail validation for the media tile suite.
 
 (module tile_suite.work
-  (export test-48mp-and-scratch-caps test-adversarial-work test-validate-tail)
+  (export test-48mp-and-scratch-caps test-adversarial-work test-jpeg-marker-work-edge test-jpeg-marker-work
+            test-validate-tail)
+  (import result :as res)
+  (import jpeg :as jpg)
   (import deflate :as defl)
   (import media_frame :as mf)
   (import media_tile :as mt)
@@ -153,10 +156,55 @@
     (let* ((ent (make-sharp-boundary-entropy 4 2 6 0))
            (jb (build-custom-jpeg 192 64 32 (list (vec 1 2 2 0) (vec 2 1 1 0) (vec 3 1 1 0))
                                   0 nil -1 ent (cat (bytes-byte 255) (bytes-byte 217))))
-           ;; Header ~5200 work + 1 MCU row (4*400=1600) + 1 rendered row (192) ~= 7000; 2 MCU rows needs +1600 more!
-           (lim-1row (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 7400 nil)))
+           ;; Reserve dispatch work for DQT, SOF0, DHT and SOS beside the one-row budget.
+           (work (fx+ 7400 (fx* 4 (jpg/jpeg-marker-work))))
+           (lim-1row (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 work nil)))
       (unwrap-ok (mt/media-decode-region jb 0 0 1 1 lim-1row) "JPEG ry=0 fits in 1-MCU-row budget")
       (check-err (mt/media-decode-region jb 0 15 1 1 lim-1row) "JPEG ry=15 needs bottom halo MCU row mr=1"))
+    0)
+
+  ;; Pins the last dispatch guard in each JPEG tile walk: SOS in the probe, EOI in the tail.
+  (def test-jpeg-marker-work-edge () -> i64 (!io)
+    (let* ((eoi (cat (bytes-byte 255) (bytes-byte 217)))
+           (j (build-custom-jpeg 192 8 8 (list (vec 1 1 1 0)) 0 nil -1 (bytes-byte 0) eoi))
+           (fee (jpg/jpeg-marker-work))
+           ;; Probe stops after the SOS code, before the 8-byte SOS body, entropy byte and EOI.
+           (probe (fx+ (fx- (len j) 11) (fx* 4 fee)))
+           ;; Full file, five dispatches, two DHT builds (42-byte segment), one MCU and one rendered gray row.
+           (tail (fx+ (len j) (fx+ (fx* 5 fee) (fx+ (fx* 2 (fx+ 2336 42)) 88))))
+           (at (lambda ((work i64)) -> mt/TileLimits (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 work t))))
+      (unwrap-ok (mt/media-probe j (funcall at probe)) "JPEG probe exact dispatch budget")
+      (let ((r (mt/media-probe j (funcall at (fx- probe 1)))))
+        (check (and (res/err-p r) (equal (res/err-err r) "tile: work budget exceeded")) "JPEG probe dispatch one unit short"))
+      (unwrap-ok (mt/media-decode-region j 0 0 1 1 (funcall at tail)) "JPEG tail exact dispatch budget")
+      (let ((r (mt/media-decode-region j 0 0 1 1 (funcall at (fx- tail 1)))))
+        (check (and (res/err-p r) (equal (res/err-err r) "tile: work budget exceeded")) "JPEG tail dispatch one unit short")))
+    0)
+
+  ;; Charges marker dispatch in the header probe and while validating a streamed JPEG's tail.
+  (def test-jpeg-marker-work () -> i64 (!io)
+    (let* ((tem (cat (bytes-byte 255) (bytes-byte 1)))
+           (tems (repeat-str tem 128))
+           (eoi (cat (bytes-byte 255) (bytes-byte 217)))
+           (com (jpg-seg 254 ""))
+           (j (build-custom-jpeg 192 8 8 (list (vec 1 1 1 0)) 0 nil -1 (bytes-byte 0) eoi))
+           (header (cat (sub j 0 2) tems (sub j 2 (len j))))
+           ;; A first COM can already be prefetched by the entropy decoder.
+           (tail (cat (sub j 0 (fx- (len j) 2)) com tems eoi))
+           (tight (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 16000 t))
+           (fast (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 16000 nil))
+           (ample (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 40000 t)))
+      (unwrap-ok (mt/media-probe j tight) "clean JPEG probe fits")
+      (unwrap-ok (mt/media-probe header ample) "JPEG probe with TEM fits with dispatch work")
+      (let ((probe (mt/media-probe header tight)))
+        (check (and (res/err-p probe) (equal (res/err-err probe) "tile: work budget exceeded"))
+               "JPEG probe charges TEM dispatch"))
+      (unwrap-ok (mt/media-decode-region j 0 0 1 1 tight) "clean JPEG validated tail fits")
+      (unwrap-ok (mt/media-decode-region tail 0 0 1 1 fast) "JPEG without tail validation leaves TEM alone")
+      (unwrap-ok (mt/media-decode-region tail 0 0 1 1 ample) "JPEG validated tail fits with dispatch work")
+      (let ((region (mt/media-decode-region tail 0 0 1 1 tight)))
+        (check (and (res/err-p region) (equal (res/err-err region) "tile: work budget exceeded"))
+               "JPEG validated tail charges TEM dispatch")))
     0)
 
   ;; Tests validate-tail=false vs validate-tail=true on PNG (bad tail filter/palette/Adler) and JPEG (SOS+SOS, EOI prefetch, trunc).

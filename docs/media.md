@@ -332,17 +332,15 @@ and applies EXIF orientation. Ordinary baseline
 4:4:4 (`1x1, 1x1, 1x1`) also works in the 12 MP control. Baseline 4:2:2 with
 `2x1, 1x1, 1x1` factors can use scaled decoding.
 
-Progressive JPEG exceeds the 16 MiB working-memory budget with its coefficient
-buffers. WebP files and PNG files that are not interlaced are decoded row by row into
-the thumbnail, so all four WebP and all six PNG fixtures work; an interlaced PNG of
-this size still needs its full raster.
+Progressive JPEG is decoded one row of blocks at a time. WebP files and PNG files that
+are not interlaced are decoded row by row into the thumbnail. All four progressive JPEG,
+all four WebP and all six PNG fixtures work; an interlaced PNG of this size still needs
+its full raster.
 On the web, a file larger than the 16 MiB input buffer needs a larger `inCap`.
 HEIC is unsupported.
 
 The [thumbnail test](../tests/media/photo_thumbnail_test.aln) runs all 38 requests at the original
-12 MP and 48 MP sizes. Thirty-four work. The four rejections, all for progressive
-JPEG, report `AMM_ERR_LIMIT_EXCEEDED` with a working-memory diagnostic. Row-wise
-decoding of progressive JPEG is in progress within the same budgets.
+12 MP and 48 MP sizes, and all of them work within the default budgets.
 
 For images that hit these limits, try a full decode and resize the decoded pixels.
 
@@ -417,14 +415,24 @@ The preview must fit in its EXIF segment and be a baseline JPEG with every compo
 The main image and preview must both be grayscale or both have three components. Their aspect
 ratios must match within one pixel of rounding. The main image's orientation
 also applies to the preview. A preview must cover the requested output on both axes. The decoder
-skips previews that would require upscaling or an ambiguous crop. It reserves work for the main
-image before attempting the preview so a failed attempt can fall back with the same result or error
-under the original work limit. For a reduced baseline decode, the reserve charges the byte walk
-after the first scan header and the Huffman tables found there. For a full baseline decode, the
-reserve assumes up to 257 scans, so some medium-size photos can skip a valid preview even if their
-main image has one scan. The reserve can also rule out a preview for progressive JPEGs or files
-with many trailing tables. If the main image would fail working-memory admission before decoding,
-the decoder reserves no work for its pixels.
+skips previews that would require upscaling or an ambiguous crop. When the main image's worst case
+fits beside a preview attempt, the decoder reserves that work first, so a failed attempt can fall
+back with the same result or error under the original work limit. For a reduced baseline decode,
+the reserve charges the byte walk after the first scan header and the Huffman tables found there.
+For a full baseline decode, it assumes up to 257 scans, so some medium-size photos can skip a
+valid preview even if their main image has one scan. It can also rule out a preview for files with
+many trailing tables. If the main image would fail working-memory admission before decoding, the
+decoder reserves no work for its pixels.
+
+A progressive photo isn't guaranteed to finish when its worst case doesn't fit, because the reserve
+assumes up to 256 scans and a second decode. The preview then runs first within the slice that its
+checked bytes can need, and the main image gets exactly what's left. A main image that still fits
+keeps its selection, while the preview rescues one that runs out of work, and the two decodes never
+spend the caller's budget twice. The decoder doesn't start that attempt unless framing and the
+preview probe both fit, and a preview that admission refuses doesn't take a slice
+from the main image. One limit remains, and it's worth naming plainly: a damaged preview may use
+up its share of the work budget. Preferring a preview can therefore lose a thumbnail whose main
+image would barely have fit on its own.
 
 ## 6. Security and Formal Verification
 

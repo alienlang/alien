@@ -6,7 +6,7 @@
 ;;; fused strip-by-strip progressive IDCT->color conversion (zero full-frame 8-bit plane allocation).
 
 (module jpeg_scan
-  (export ScanCtx make-scanctx scanctx-end scanctx-sc-idx scanctx-ns scanctx-sc-td scanctx-sc-ta
+  (export ScanCtx make-scanctx scanctx-end scanctx-sc-idx scanctx-ns scanctx-sc-td scanctx-sc-ta scanctx-dc-tabs scanctx-ac-tabs scanctx-qts
           BaseScanOut basescanout-pos basescanout-marker basescanout-planes
           ProgDcOut progdcout-pos progdcout-marker progdcout-coefs
           McuRowState make-mcurowstate
@@ -17,7 +17,7 @@
           consume-rst-blk!
           scan-err-msg huff-slow decode-baseline-scan decode-baseline-1comp-inplace
           decode-base-mcu-row!
-          decode-prog-dc-flat decode-prog-ac-inplace decode-prog-ac-u8 decode-prog-ac-u8-scalar ac-u8-span-ok? assemble-prog-image)
+          scan-min-bytes-ok? index-scan scan-stop RowScan rowscan-start rowscan-price rowscan-held rowscan-ctx keep-scan init-cursor! init-words! ac-scan? prog-scan-row! prog-row-err prog-ac-row-scalar! merge-row! clear-row! prog-first-row decode-prog-dc-flat decode-prog-ac-inplace decode-prog-ac-u8 decode-prog-ac-u8-scalar ac-u8-span-ok? assemble-prog-image)
 
   (import result :as res)
   (import image_ops :as ops)
@@ -905,6 +905,10 @@
              (s (if (fx>= u 32768) (fx- u 65536) u)))
         (i32-vec-set coef wi (fxor (fxshl s 16) (fxand w 65535))))))
 
+  ;; @opt-hot Index of the first nonzero word in v[i..end), or end.
+  (def- next-nonzero ((v &i32-vec) (i i64) (end i64)) -> i64
+    (if (or (fx>= i end) (not (fx= (i32-vec-ref v i) 0))) i (next-nonzero v (fx+ i 1) end)))
+
   ;; Unified strictly self-tail-recursive single-block progressive AC refinement loop (Annex G.1.2.3).
   ;; Merges symbol decode (r < 0), zero-skip+refine (0 <= r <= 15), and EOBRUN tail-refine (r >= 64) into one self-loop:
   ;; zero mutual tail-calls, zero per-symbol TLS spills, zero per-symbol pac-save! (O(1) Wasm stack).
@@ -917,7 +921,10 @@
          (let* ((wi (fx+ bidx32 (fxshr k 1))) (w (i32-vec-ref coef wi)) (even (fx= (fxand k 1) 0)))
            (cond
              ((and (fx= w 0) even (fx>= r 2) (fx< k se))
-              (pac-ref-blk data end ac-tab bidx32 (fx+ k 2) se p1v (if (fx>= r 64) 64 (fx- r 2)) val pos bb bc mk eb coef))
+              ;; Passes the zero words that the band and, before an insertion, the run r allow.
+              (let* ((tail (fx>= r 64)) (stop (fx+ bidx32 (fxshr (fx+ se 1) 1))) (run-end (fx+ wi (fxshr r 1)))
+                     (nk (fxshl (fx- (next-nonzero coef (fx+ wi 1) (if (or tail (fx< stop run-end)) stop run-end)) bidx32) 1)))
+                (pac-ref-blk data end ac-tab bidx32 nk se p1v (if tail 64 (fx- r (fx- nk k))) val pos bb bc mk eb coef)))
              ((and (fx= w 0) (fx>= r 64))
               (pac-ref-blk data end ac-tab bidx32 (fx+ k 1) se p1v 64 0 pos bb bc mk eb coef))
              (t
@@ -974,7 +981,13 @@
                               (pac-ref-blk data end ac-tab bidx32 k se p1v 64 0 p3 b3 c4 m3 neb coef)))))
                        (t (pac-save! coef p1 b1 c1 m1 0 4)))))))))))))
 
+  ;; @opt-hot Counts the one-block EOB symbols at the front of the bit buffer, at most lim, as (count << 8) | bits left.
+  (def- eob-run ((tab i64-vec) (bb i64) (bc i64) (n i64) (lim i64)) -> i64
+    (let ((e (if (or (fx>= n lim) (fx< bc 10)) 0 (i64-vec-ref tab (fx+ 1312 (fxand (fxshr bb (fx- bc 10)) 1023))))))
+      (if (or (fx<= e 0) (fx>= e 32)) (fxor (fxshl n 8) bc) (eob-run tab bb (fx- bc e) (fx+ n 1) lim))))
+
   ;; Strictly self-tail-recursive progressive AC block loop across blk = 0..tot-1 (O(1) stack under --wasm-no-tail-call).
+  ;; Leaves the pac-save! words in the trailer, so a later call can go on from there.
   (def- pac-block-loop ((data str) (end i64) (ac-tab i64-vec) (pm i64-vec) (blk i64) (bx i64) (by i64)
                         (rt i64) (pos i64) (bb i64) (bc i64) (mk i64) (eb i64) (coef !i32-vec)) -> !i32-vec
     (let* ((bw (i64-vec-ref pm 0))
@@ -983,7 +996,10 @@
            (ah (i64-vec-ref pm 6))
            (al (i64-vec-ref pm 7))
            (bidx32 (fxshl (fx+ (fx* by bw) bx) 5))
-           (skip-eb (and (fx= ah 0) (fx> eb 0)))
+           (dri (i64-vec-ref pm 3)) (todo (fxand rt 4294967295)) (left (fx- (i64-vec-ref pm 2) blk))
+           ;; First passes skip n empty blocks at once, up to the next restart: inside an end-of-band run, or one one-block EOB after the other.
+           (lim (if (and (fx> dri 0) (fx< todo left)) todo left)) (eobs (if (or (fx> ah 0) (fx> eb 0)) 0 (eob-run ac-tab bb bc 0 lim)))
+           (eob1 (fx>= eobs 256)) (skip-eb (or eob1 (and (fx= ah 0) (fx> eb 0)))) (n (cond (eob1 (fxshr eobs 8)) (skip-eb (imin eb lim)) (t 1)))
            ((cf1 !i32-vec)
             (cond
               (skip-eb coef)
@@ -995,52 +1011,487 @@
            (p0 (if skip-eb pos (fxand w0 134217727)))
            (b0 (if skip-eb bb (fxor (i32-vec-ref cf1 (fx+ tl 1)) (fxshl (i32-vec-ref cf1 (fx+ tl 2)) 30))))
            (w3 (if skip-eb 0 (i32-vec-ref cf1 (fx+ tl 3))))
-           (c0 (if skip-eb bc (fxshr w3 24)))
+           (c0 (cond (eob1 (fxand eobs 255)) (skip-eb bc) (t (fxshr w3 24))))
            (m0 (if skip-eb mk (fx- (fxand (fxshr w3 15) 511) 1)))
-           (eb0 (if skip-eb (fx- eb 1) (fxand w3 32767))))
+           (eb0 (cond (eob1 0) (skip-eb (fx- eb n)) (t (fxand w3 32767)))))
       (if (not (fx= err 0))
-        (i32-finish cf1 p0 m0 err)
-        (let ((nblk (fx+ blk 1)))
+        cf1
+        (let ((nblk (fx+ blk n)))
           (if (fx>= nblk (i64-vec-ref pm 2))
-            (i32-finish cf1 p0 m0 0)
-            (let* ((cbw (i64-vec-ref pm 1))
-                   (nbx (if (fx< (fx+ bx 1) cbw) (fx+ bx 1) 0))
-                   (nby (if (fx= nbx 0) (fx+ by 1) by))
-                   (dri (i64-vec-ref pm 3))
-                   (todo (fxand rt 4294967295))
+            (pac-save! cf1 p0 b0 c0 m0 eb0 0)
+            (let* ((cbw (i64-vec-ref pm 1)) (x (fx+ bx n)) (turn (fx>= x cbw))
+                   (nby (if turn (fx+ by (fx/ x cbw)) by)) (nbx (if turn (fxmod x cbw) x))
                    (rst-idx (fxshr rt 32)))
-              (if (and (fx> dri 0) (fx= todo 1))
+              (if (and (fx> dri 0) (fx= todo n))
                 (bind ((p1 i64) (m1 i64) (rerr i64))
                       (consume-rst-reg data end rst-idx p0 m0)
                   (if (not (fx= rerr 0))
-                    (i32-finish cf1 p1 m1 rerr)
+                    (pac-save! cf1 p1 0 0 m1 0 rerr)
                     (pac-block-loop data end ac-tab pm nblk nbx nby (fxor (fxshl (fxand (fx+ rst-idx 1) 7) 32) dri)
                                     p1 0 0 m1 0 cf1)))
-                (let ((nrt (if (fx> dri 0) (fxor (fxshl rst-idx 32) (fx- todo 1)) 0)))
+                (let ((nrt (if (fx> dri 0) (fxor (fxshl rst-idx 32) (fx- todo n)) 0)))
                   (pac-block-loop data end ac-tab pm nblk nbx nby nrt p0 b0 c0 m0 eb0 cf1)))))))))
+
+  ;; Turns the pac-save! trailer into the (pos, mk, err) form that whole-scan callers read.
+  (def- pac-finish ((buf !i32-vec)) -> !i32-vec
+    (let* ((tl (fx- (i32-vec-len buf) 4)) (w0 (i32-vec-ref buf tl)) (w3 (i32-vec-ref buf (fx+ tl 3))))
+      (i32-finish buf (fxand w0 134217727) (fx- (fxand (fxshr w3 15) 511) 1) (fxshr w0 27))))
+
+  ;; Packs the pac-block-loop scan constants of component ci.
+  (def- pac-meta ((ctx ScanCtx) (ci i64)) -> i64-vec
+    (let* ((cbw (i64-vec-ref (scanctx-comp-cbw ctx) ci))
+           ((p0 !i64-vec) (i64-vec-set (i64-vec-make 8 0) 0 (i64-vec-ref (scanctx-comp-bw ctx) ci)))
+           ((p1 !i64-vec) (i64-vec-set p0 1 cbw))
+           ((p2 !i64-vec) (i64-vec-set p1 2 (fx* cbw (i64-vec-ref (scanctx-comp-cbh ctx) ci))))
+           ((p3 !i64-vec) (i64-vec-set p2 3 (scanctx-dri ctx)))
+           ((p4 !i64-vec) (i64-vec-set p3 4 (scanctx-ss ctx)))
+           ((p5 !i64-vec) (i64-vec-set p4 5 (scanctx-se ctx)))
+           ((p6 !i64-vec) (i64-vec-set p5 6 (scanctx-ah ctx))))
+      (i64-vec-set p6 7 (scanctx-al ctx))))
 
   ;; Decodes one progressive AC SOS scan directly in place on 16-bit packed affine coef (+4 trailing status slots).
   (def decode-prog-ac-inplace ((ctx ScanCtx) (pos i64) (coef !i32-vec)) -> !i32-vec
-    (let* ((ci (i64-vec-ref (scanctx-sc-idx ctx) 0))
-           (ta (i64-vec-ref (scanctx-sc-ta ctx) 0))
-           (ac-tab (vec-ref (scanctx-ac-tabs ctx) ta))
-           (bw (i64-vec-ref (scanctx-comp-bw ctx) ci))
-           (cbw (i64-vec-ref (scanctx-comp-cbw ctx) ci))
-           (cbh (i64-vec-ref (scanctx-comp-cbh ctx) ci))
-           (tot (fx* cbw cbh))
-           (dri (scanctx-dri ctx)))
-      (if (fx<= tot 0)
+    (let* ((ac-tab (vec-ref (scanctx-ac-tabs ctx) (i64-vec-ref (scanctx-sc-ta ctx) 0)))
+           (pm (pac-meta ctx (i64-vec-ref (scanctx-sc-idx ctx) 0))) (data (scanctx-data ctx)) (end (scanctx-end ctx)))
+      (if (fx<= (i64-vec-ref pm 2) 0)
         (i32-finish coef pos 0 0)
-        (let* (((p0 !i64-vec) (i64-vec-set (i64-vec-make 8 0) 0 bw))
-               ((p1 !i64-vec) (i64-vec-set p0 1 cbw))
-               ((p2 !i64-vec) (i64-vec-set p1 2 tot))
-               ((p3 !i64-vec) (i64-vec-set p2 3 dri))
-               ((p4 !i64-vec) (i64-vec-set p3 4 (scanctx-ss ctx)))
-               ((p5 !i64-vec) (i64-vec-set p4 5 (scanctx-se ctx)))
-               ((p6 !i64-vec) (i64-vec-set p5 6 (scanctx-ah ctx)))
-               (pm (i64-vec-set p6 7 (scanctx-al ctx))))
-          (i32-map-budget-eof (scanctx-data ctx) (scanctx-end ctx)
-                              (pac-block-loop (scanctx-data ctx) (scanctx-end ctx) ac-tab pm 0 0 0 dri pos 0 0 0 0 coef))))))
+        (i32-map-budget-eof data end
+                            (pac-finish (pac-block-loop data end ac-tab pm 0 0 0 (scanctx-dri ctx) pos 0 0 0 0 coef))))))
+
+  ;; Pre-allocation scan checks: can the entropy bytes that are left encode the blocks of a scan at all
+
+  ;; Scans symbols in ac-tab[1056+i .. 1056+hi) at code length l, tracking best (run, bits) maximizing run/bits.
+  (def- ac-sym-best ((tab i64-vec) (i i64) (hi i64) (l i64) (brun i64) (bbits i64)) -> (values i64 i64)
+    (if (fx>= i hi)
+      (values brun bbits)
+      (let* ((sym (i64-vec-ref tab (fx+ 1056 i)))
+             (r (fxshr sym 4))
+             (eob? (and (fx= (fxand sym 15) 0) (fx<= r 14)))
+             (run (if eob? (fx- (fxshl 1 (fx+ r 1)) 1) 1))
+             (bits (if eob? (fx+ l r) l)))
+        (if (or (fx= brun 0) (fx> (fx* run bbits) (fx* brun bits)))
+          (ac-sym-best tab (fx+ i 1) hi l run bits)
+          (ac-sym-best tab (fx+ i 1) hi l brun bbits)))))
+
+  ;; Walks code lengths l = 1..16 of ac-tab to find the maximum blocks/bit ratio (brun, bbits) for progressive AC scans.
+  (def- ac-tab-best ((tab i64-vec) (l i64) (idx i64) (brun i64) (bbits i64)) -> (values i64 i64)
+    (if (fx> l 16)
+      (values brun bbits)
+      (let ((lim (i64-vec-ref tab (fx+ 1024 (fx- l 1)))))
+        (if (fx< lim 0)
+          (ac-tab-best tab (fx+ l 1) idx brun bbits)
+          (let ((hi (fx+ lim (i64-vec-ref tab (fx+ 1040 (fx- l 1))))))
+            (bind ((br1 i64) (bb1 i64)) (ac-sym-best tab idx hi l brun bbits)
+              (ac-tab-best tab (fx+ l 1) hi br1 bb1)))))))
+
+  ;; Skips repeated 0xFF fill bytes inside entropy scanning, returning (cons marker next-pos) or (cons -1 n).
+  (def- ent-skip-ff ((data str) (pos i64) (n i64)) -> (pair i64 i64)
+    (cond
+      ((fx>= pos n) (cons -1 n))
+      ((fx= (byte data pos) 255) (ent-skip-ff data (fx+ pos 1) n))
+      (t (cons (byte data pos) (fx+ pos 1)))))
+
+  ;; True iff at least need unstuffed entropy bytes exist in data[pos..n) before the first non-RST marker (SIMD scan).
+  (def- entropy-bytes-at-least? ((data str) (pos i64) (n i64) (need i64)) -> bool
+    (cond
+      ((fx<= need 0) t)
+      ((fx>= pos n) nil)
+      (t (let* ((ff (bytes-find-byte data pos 255))
+                (stop (if (or (fx< ff 0) (fx>= ff n)) n ff))
+                (run (fx- stop pos)))
+           (cond
+             ((fx>= run need) t)
+             ((fx>= (fx+ stop 1) n) nil)
+             (t (let ((b1 (byte data (fx+ stop 1))) (rem (fx- need run)))
+                  (cond
+                    ((fx= b1 0) (entropy-bytes-at-least? data (fx+ stop 2) n (fx- rem 1)))
+                    ((and (fx>= b1 208) (fx<= b1 215)) (entropy-bytes-at-least? data (fx+ stop 2) n rem))
+                    ((fx= b1 255)
+                     (let ((mp (ent-skip-ff data (fx+ stop 2) n)))
+                       (if (and (fx>= (car mp) 208) (fx<= (car mp) 215))
+                         (entropy-bytes-at-least? data (cdr mp) n rem)
+                         nil)))
+                    (t nil)))))))))
+
+  ;; Refills dry-run bit buffer (pos, bb, bc, mk) until bc >= 16 or marker/EOF.
+  (def- dry-refill ((data str) (n i64) (pos i64) (bb i64) (bc i64) (mk i64)) -> (values i64 i64 i64 i64)
+    (if (or (fx>= bc 16) (not (fx= mk 0)) (fx>= pos n))
+      (values pos bb bc mk)
+      (let ((b (byte data pos)))
+        (cond
+          ((not (fx= b 255)) (dry-refill data n (fx+ pos 1) (fxor (fxshl bb 8) b) (fx+ bc 8) 0))
+          ((fx>= (fx+ pos 1) n) (values (fx+ pos 1) bb bc -1))
+          (t (let ((b1 (byte data (fx+ pos 1))))
+               (cond
+                 ((fx= b1 0) (dry-refill data n (fx+ pos 2) (fxor (fxshl bb 8) 255) (fx+ bc 8) 0))
+                 ((fx= b1 255)
+                  (let ((mp (ent-skip-ff data (fx+ pos 2) n)))
+                    (values (cdr mp) bb bc (car mp))))
+                 (t (values (fx+ pos 2) bb bc b1)))))))))
+
+  ;; Slow 1..16-bit Huffman symbol decode for zero-alloc progressive AC dry-run.
+  (def- dry-huff-slow ((data str) (n i64) (tab i64-vec) (l i64) (cd i64)
+                       (pos i64) (bb i64) (bc i64) (mk i64)) -> (values i64 i64 i64 i64 i64)
+    (if (fx> l 16)
+      (values -2 pos bb bc mk)
+      (bind ((p1 i64) (b1 i64) (c1 i64) (m1 i64))
+            (if (fx< bc 1) (dry-refill data n pos bb bc mk) (values pos bb bc mk))
+        (if (fx< c1 1)
+          (values -1 p1 b1 c1 m1)
+          (let* ((c2 (fx- c1 1))
+                 (cd1 (fxor (fxshl cd 1) (fxand (fxshr b1 c2) 1)))
+                 (lim (i64-vec-ref tab (fx+ 1024 (fx- l 1)))))
+            (if (and (fx>= lim 0) (fx< cd1 lim))
+              (values (i64-vec-ref tab (fx+ 1056 (fx+ (i64-vec-ref tab (fx+ 1040 (fx- l 1))) cd1))) p1 b1 c2 m1)
+              (dry-huff-slow data n tab (fx+ l 1) cd1 p1 b1 c2 m1)))))))
+
+  ;; Decodes one AC Huffman symbol for zero-alloc progressive AC dry-run.
+  (def- dry-huff ((data str) (n i64) (tab i64-vec)
+                  (pos i64) (bb i64) (bc i64) (mk i64)) -> (values i64 i64 i64 i64 i64)
+    (bind ((p1 i64) (b1 i64) (c1 i64) (m1 i64))
+          (if (fx< bc 10) (dry-refill data n pos bb bc mk) (values pos bb bc mk))
+      (if (fx>= c1 10)
+        (let ((e (i64-vec-ref tab (fxand (fxshr b1 (fx- c1 10)) 1023))))
+          (if (fx> e 0) (values (fxshr e 5) p1 b1 (fx- c1 (fxand e 31)) m1)
+            (dry-huff-slow data n tab 1 0 p1 b1 c1 m1)))
+        (dry-huff-slow data n tab 1 0 p1 b1 c1 m1))))
+
+  ;; Reads k unsigned bits (0..14) for zero-alloc progressive AC dry-run; returns (-1 ...) on EOF/marker.
+  (def- dry-bits ((data str) (n i64) (k i64) (pos i64) (bb i64) (bc i64) (mk i64)) -> (values i64 i64 i64 i64 i64)
+    (if (fx= k 0)
+      (values 0 pos bb bc mk)
+      (bind ((p1 i64) (b1 i64) (c1 i64) (m1 i64))
+            (if (fx< bc k) (dry-refill data n pos bb bc mk) (values pos bb bc mk))
+        (if (fx< c1 k)
+          (values -1 p1 b1 c1 m1)
+          (let ((c2 (fx- c1 k)))
+            (values (fxand (fxshr b1 c2) (fx- (fxshl 1 k) 1)) p1 b1 c2 m1))))))
+
+  ;; Scans forward in data[p..n) for the next non-stuffed JPEG marker (libjpeg-tolerant DRI parity with jpeg_scan).
+  (def- dry-find-rst ((data str) (p i64) (n i64)) -> (values i64 i64)
+    (let ((ff (bytes-find-byte data p 255)))
+      (if (or (fx< ff 0) (fx>= ff n))
+        (values -1 n)
+        (let ((mp (ent-skip-ff data (fx+ ff 1) n)))
+          (if (fx= (car mp) 0)
+            (dry-find-rst data (cdr mp) n)
+            (values (car mp) (cdr mp)))))))
+
+  ;; Consumes one expected RST marker (0xD0..0xD7) during zero-alloc progressive AC dry-run.
+  (def- dry-consume-rst ((data str) (n i64) (pos i64) (mk i64) (exp-rst i64)) -> (values bool i64)
+    (let ((want (fx+ 208 exp-rst)))
+      (if (not (fx= mk 0))
+        (values (fx= mk want) pos)
+        (bind ((m1 i64) (p1 i64)) (dry-find-rst data pos n)
+          (values (fx= m1 want) p1)))))
+
+  ;; Zero-allocation progressive AC (Ah=0) bitstream dry-run validating all tot-blks before allocating huge planes.
+  (def- prog-ac-dry-loop ((data str) (n i64) (tab i64-vec) (ss i64) (se i64) (dri i64)
+                          (blk i64) (tot-blks i64) (k i64) (eobrun i64) (rst-rem i64) (exp-rst i64)
+                          (pos i64) (bb i64) (bc i64) (mk i64)) -> bool
+    (cond
+      ((fx>= blk tot-blks) t)
+      ((and (fx> dri 0) (fx= rst-rem 0))
+       (bind ((ok bool) (p2 i64)) (dry-consume-rst data n pos mk exp-rst)
+         (if (not ok) nil
+           (prog-ac-dry-loop data n tab ss se dri blk tot-blks ss 0 dri (fxand (fx+ exp-rst 1) 7) p2 0 0 0))))
+      ((fx> eobrun 0)
+       (let* ((rem-blk (fx- tot-blks blk))
+              (lim1 (if (fx> dri 0) (if (fx< rst-rem rem-blk) rst-rem rem-blk) rem-blk))
+              (take (if (fx< eobrun lim1) eobrun lim1)))
+         (prog-ac-dry-loop data n tab ss se dri (fx+ blk take) tot-blks ss (fx- eobrun take)
+                           (if (fx> dri 0) (fx- rst-rem take) 0) exp-rst pos bb bc mk)))
+      ((fx> k se)
+       (prog-ac-dry-loop data n tab ss se dri (fx+ blk 1) tot-blks ss 0
+                         (if (fx> dri 0) (fx- rst-rem 1) 0) exp-rst pos bb bc mk))
+      (t (bind ((rs i64) (p1 i64) (b1 i64) (c1 i64) (m1 i64)) (dry-huff data n tab pos bb bc mk)
+           (if (fx< rs 0)
+             nil
+             (let ((r (fxshr rs 4)) (sz (fxand rs 15)))
+               (cond
+                 ((fx= sz 0)
+                  (cond
+                    ((fx= r 15)
+                     (if (not (mg/jpeg-ac-step-ok k 16 se t)) nil
+                       (prog-ac-dry-loop data n tab ss se dri blk tot-blks (fx+ k 16) 0 rst-rem exp-rst p1 b1 c1 m1)))
+                    (t (bind ((ex i64) (p2 i64) (b2 i64) (c2 i64) (m2 i64)) (dry-bits data n r p1 b1 c1 m1)
+                         (if (fx< ex 0) nil
+                           (let ((run (fx- (fx+ (fxshl 1 r) ex) 1)))
+                             (prog-ac-dry-loop data n tab ss se dri (fx+ blk 1) tot-blks ss run
+                                               (if (fx> dri 0) (fx- rst-rem 1) 0) exp-rst p2 b2 c2 m2)))))))
+                 ((or (fx> sz 11) (not (mg/jpeg-ac-step-ok k r se nil))) nil)
+                 (t (bind ((ex i64) (p2 i64) (b2 i64) (c2 i64) (m2 i64)) (dry-bits data n sz p1 b1 c1 m1)
+                      (if (fx< ex 0) nil
+                        (prog-ac-dry-loop data n tab ss se dri blk tot-blks (fx+ (fx+ k r) 1) 0 rst-rem exp-rst p2 b2 c2 m2)))))))))))
+
+  ;; True iff trailing entropy bytes can mathematically encode tot-blks blocks for this SOS scan before plane allocation.
+  (def scan-min-bytes-ok? ((data str) (end i64) (n i64) (ac i64-vec) (dri i64)
+                           (prog bool) (ss i64) (se i64) (ah i64) (tot-blks i64)) -> bool
+    (let ((rem (fx- n end)))
+      (cond
+        ((fx<= rem 0) nil)
+        ((not prog) (fx>= rem (fxshr (fx+ tot-blks 3) 2)))
+        ((fx= ss 0) (fx>= rem (fxshr (fx+ tot-blks 7) 3)))
+        ((fx>= rem (fxshr (fx+ tot-blks 7) 3)) t)
+        (t (bind ((brun i64) (bbits i64)) (ac-tab-best ac 1 0 0 1)
+               (if (fx<= brun 0)
+                 nil
+                 (let* ((need-bits (fx/ (fx+ (fx* tot-blks bbits) (fx- brun 1)) brun))
+                        (need-bytes (fxshr (fx+ need-bits 7) 3)))
+                   (and (fx>= rem need-bytes)
+                        (entropy-bytes-at-least? data end n need-bytes)
+                        (or (fx< tot-blks 16384)
+                            (not (fx= ah 0))
+                            (prog-ac-dry-loop data n ac ss se dri 0 tot-blks ss 0 dri 0 end 0 0 0))))))))))
+
+  ;; Row-wise progressive decoding: every scan keeps a cursor and all scans advance together by one MCU row
+
+  ;; Offset of the next marker that ends a scan in data[pos..n), or n: passes stuffing, fill bytes, restart markers and TEM. Returns -3 instead of
+  ;; reading past lim, the last offset that the work left can pay for, or more than rw fill bytes.
+  (def scan-stop ((data str) (pos i64) (n i64) (lim i64) (rw i64)) -> i64
+    (let* ((stop (if (fx< lim n) (fx+ lim 1) n)) (ff (jcol/find-ff-in data pos stop)))
+      (if (fx< ff 0)
+        (if (fx<= n lim) n -3)
+        (let* ((far (jcol/prog-budget-end n ff rw)) (q (scan-skip-ff data ff far)))
+          (cond
+            ((fx>= q far) (if (and (fx= far n) (fx<= n lim)) n -3))
+            ((or (fx<= (byte data q) 1) (and (fx>= (byte data q) 208) (fx<= (byte data q) 215)))
+             (scan-stop data (fx+ q 1) n lim rw))
+            (t ff))))))
+
+  ;; Passes a scan without decoding it: the offset of its end and the work left. A kept scan pays here for all that decoding its rows and unpacking
+  ;; its coefficients will do: each MCU row and block before anything is read, then each entropy byte. A unit is about 20 instructions of the
+  ;; native AC decoder and at most twice that of the scalar one. A refinement block may walk its whole band for a few ZRL bits, and a byte can add
+  ;; four coefficients or hold eight correction bits. AC that 1/8 drops (keep=nil) pays per byte, stuffed pair and restart marker.
+  ;; An offset of -3 means that the work ran out, -1 any other framing, and -2 that the bytes are too few for the blocks.
+  (def index-scan ((ctx ScanCtx) (n i64) (end i64) (keep bool) (rw i64)) -> (values i64 i64)
+    (let* ((ci (i64-vec-ref (scanctx-sc-idx ctx) 0)) (data (scanctx-data ctx)) (ss (scanctx-ss ctx)) (se (scanctx-se ctx)) (ah (scanctx-ah ctx))
+           (dri (scanctx-dri ctx)) (lone (fx* (i64-vec-ref (scanctx-comp-cbw ctx) ci) (i64-vec-ref (scanctx-comp-cbh ctx) ci))))
+      (if (not keep) (jcol/prog-skip-ac-count data n end dri rw lone)
+        (let* ((rows (scanctx-mcu-rows ctx)) (blks (if (fx= (scanctx-ns ctx) 1) lone (fx* (fx* (scanctx-mcu-cols ctx) rows) (scan-mcu-blocks ctx 0 0))))
+               (per-blk (cond ((fx= ss 0) 8) ((fx= ah 0) 4) (t (fx+ 8 (fxshr (fx* 3 (fx- se ss)) 2)))))
+               (per-byte (cond ((fx= ss 0) 8) ((fx= ah 0) 40) (t 32))) (left (fx- rw (fx+ (fx* 128 rows) (fx* blks per-blk)))))
+          (if (fx< left 0) (values -3 0)
+            (let ((p (scan-stop data end n (fx+ end (fx/ left per-byte)) left)))
+              (cond
+                ((fx< p 0) (values -3 0))
+                ((not (scan-min-bytes-ok? data end p (vec-ref (scanctx-ac-tabs ctx) (i64-vec-ref (scanctx-sc-ta ctx) 0)) dri t ss se ah blks)) (values -2 0))
+                (t (values p (fx- left (fx* per-byte (fx- p end))))))))))))
+
+  ;; One scan of a row-wise decode: where its entropy data starts, the work index-scan charged for it, the bytes that it and the scans before it
+  ;; hold, its context and, for AC, the packed table of the native decoder.
+  (struct RowScan (start i64) (price i64) (held i64) (ctx ScanCtx) (htab u8-vec))
+
+  ;; The first scan of q that holds this very AC table, with those after it, or nil.
+  (def- tab-owner ((q (list RowScan)) (tab i64-vec)) -> (list RowScan)
+    (if (or (null q) (eq tab (vec-ref (scanctx-ac-tabs (rowscan-ctx (car q))) 0))) q
+      (tab-owner (cdr q) tab)))
+
+  ;; Copies the DC tables that scan components j.. read to out.
+  (def- dc-tabs-read ((x ScanCtx) (j i64) (out (vec i64-vec))) -> (vec i64-vec)
+    (if (fx>= j (scanctx-ns x)) out
+      (let ((td (i64-vec-ref (scanctx-sc-td x) j)))
+        (dc-tabs-read x (fx+ j 1) (vec-set out td (vec-ref (scanctx-dc-tabs x) td))))))
+
+  ;; Keeps a scan for rows with nothing but the Huffman tables that it reads. AC scans share a table with those of q that hold it already. DC
+  ;; tables count once per component and need no sharing, since each component has only one first DC pass.
+  (def keep-scan ((start i64) (price i64) (x ScanCtx) (q (list RowScan))) -> RowScan
+    (let* ((e (i64-vec-make 0 0)) (none (vec e e e e)) (h0 (fx+ 1024 (if (null q) 0 (rowscan-held (car q))))) (ac (fx> (scanctx-ss x) 0))
+           (dc1 (not (or ac (fx> (scanctx-ah x) 0))))
+           (a (if ac (vec-ref (scanctx-ac-tabs x) (i64-vec-ref (scanctx-sc-ta x) 0)) e)) (own (if ac (tab-owner q a) nil)))
+      (make-rowscan start price (fx+ h0 (cond (dc1 (fx* 18720 (scanctx-ns x))) ((and ac (null own)) 23360) (t 0)))
+                    (make-scanctx (scanctx-data x) (scanctx-end x) (scanctx-ncomp x) (scanctx-ns x) (scanctx-sc-idx x) (scanctx-sc-td x) (scanctx-sc-ta x)
+                                  (scanctx-comp-h x) (scanctx-comp-v x) (scanctx-comp-qt x) (scanctx-comp-bw x) (scanctx-comp-cbw x) (scanctx-comp-cbh x)
+                                  (scanctx-mcu-cols x) (scanctx-mcu-rows x) (scanctx-dri x) (scanctx-ss x) (scanctx-se x) (scanctx-ah x) (scanctx-al x)
+                                  none (if dc1 (dc-tabs-read x 0 none) none) (vec a a a a))
+                    (cond ((not ac) (u8-vec-make 0 0)) ((null own) (jcol/prog-ac-r5-table a)) (t (rowscan-htab (car own)))))))
+
+  ;; First block row of component ci in a one-MCU-row buffer that holds the components in order. Needs 1x1 chroma.
+  (def prog-first-row ((hs i64-vec) (vs i64-vec) (ci i64)) -> i64
+    (if (fx= ci 0) 0 (fx+ (fx* (i64-vec-ref hs 0) (i64-vec-ref vs 0)) (fx- ci 1))))
+
+  ;; The row buffer cf holds 16-bit coefficients, 128 bytes per block, then a 64-byte cursor per scan. A cursor is the footer of the native AC
+  ;; decoder: 0=position, 8=bit buffer, 16=bit count, 24=first block, 32=end block, 40=EOB run, 48=parameters, 56=status. DC scans
+  ;; keep three DC predictors at 24 and the pending marker plus one at 60. Status is 1 for success, 2 for a native refusal, else 16 plus an error code.
+
+  ;; Points the cursor at cf[cb..] to entropy data.
+  (def init-cursor! ((cf !u8-vec) (cb i64) (start i64)) -> !u8-vec
+    (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-fill cf cb 64 0) cb start) (fx+ cb 56) 1) (fx+ cb 60) 1))
+
+  ;; Status of the last prog-scan-row! call: 0 for success, -1 if the scalar decoder must judge the scan, else an error code.
+  (def prog-row-err ((cf &u8-vec) (cb i64)) -> i64
+    (let ((s (u8-vec-u32-at cf (fx+ cb 56)))) (cond ((fx= s 1) 0) ((fx= s 2) -1) (t (fx- s 16)))))
+
+  ;; Parks a scalar bit reader and its error code in a cursor.
+  (def- park-reader! ((cf !u8-vec) (cb i64) (pos i64) (bb i64) (bc i64) (mk i64) (err i64)) -> !u8-vec
+    (let* ((bm (if (fx<= bc 0) 0 (fxand bb (fx- (fxshl 1 bc) 1))))
+           ((c1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 cf cb pos) (fx+ cb 8) (fxand bm 4294967295)))
+           ((c2 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 c1 (fx+ cb 12) (fxshr bm 32)) (fx+ cb 16) bc)))
+      (u8-vec-set-u32 (u8-vec-set-u32 c2 (fx+ cb 60) (fx+ mk 1)) (fx+ cb 56) (if (fx= err 0) 1 (fx+ 16 err)))))
+
+  ;; Lists the blocks of one MCU as (byte offset in the row buffer, bytes per MCU step, component, table slot), four slots each from m[8].
+  (def- dc-row-map! ((ctx ScanCtx) (one bool) (j i64) (bx i64) (by i64) (o i64) (m !i64-vec)) -> i64-vec
+    (if (fx>= j (scanctx-ns ctx))
+      (i64-vec-set m 0 o)
+      (let* ((ci (i64-vec-ref (scanctx-sc-idx ctx) j)) (hs (scanctx-comp-h ctx)) (vs (scanctx-comp-v ctx))
+             (h (if one 1 (i64-vec-ref hs ci))) (v (if one 1 (i64-vec-ref vs ci)))
+             (at (fxshl (fx+ (fx* (fx+ (prog-first-row hs vs ci) by) (i64-vec-ref (scanctx-comp-bw ctx) ci)) bx) 7))
+             ((m1 !i64-vec) (i64-vec-set (i64-vec-set m o at) (fx+ o 1) (fxshl h 7)))
+             ((m2 !i64-vec) (i64-vec-set (i64-vec-set m1 (fx+ o 2) ci) (fx+ o 3) (i64-vec-ref (scanctx-sc-td ctx) j))))
+        (cond
+          ((fx< (fx+ bx 1) h) (dc-row-map! ctx one j (fx+ bx 1) by (fx+ o 4) m2))
+          ((fx< (fx+ by 1) v) (dc-row-map! ctx one j 0 (fx+ by 1) (fx+ o 4) m2))
+          (t (dc-row-map! ctx one (fx+ j 1) 0 0 (fx+ o 4) m2))))))
+
+  ;; Parks the reader and the DC predictors, which keep 16 bits, all that a stored value can show.
+  (def- dc-row-end! ((cb i64) (pos i64) (bb i64) (bc i64) (mk i64) (st &i64-vec) (cf !u8-vec)) -> !u8-vec
+    (let* (((c1 !u8-vec) (u8-vec-set-u32 cf (fx+ cb 24) (fxand (i64-vec-ref st 8) 65535)))
+           ((c2 !u8-vec) (u8-vec-set-u32 c1 (fx+ cb 28) (fxand (i64-vec-ref st 9) 65535)))
+           ((c3 !u8-vec) (u8-vec-set-u32 c2 (fx+ cb 32) (fxand (i64-vec-ref st 10) 65535))))
+      (park-reader! c3 cb pos bb bc mk (i64-vec-ref st 5))))
+
+  ;; @opt-hot Decodes the DC values of one MCU row into cf with the bit reader in registers. m holds the MCU blocks from slot 8 and, before them,
+  ;; 0=end of blocks, 1=MCUs per row, 2=bytes per block row, 3=bytes in all rows, 4=dri, 5=ah, 6=al, 7=cursor. ro is the byte offset of the
+  ;; current block row (only a lone component has more than one) and rt packs the restart index over the MCUs left to the next restart.
+  ;; Refinement bits and fused table hits stay here. Everything else takes one prog-dc-step through st.
+  (def- prog-dc-row! ((data str) (end i64) (tabs (vec i64-vec)) (m i64-vec) (ro i64) (mx i64) (o i64) (rt i64)
+                      (pos i64) (bb i64) (bc i64) (mk i64) (st !i64-vec) (cf !u8-vec)) -> !u8-vec
+    (cond
+      ((fx< o (i64-vec-ref m 0))
+       (bind ((p1 i64) (b1 i64) (c1 i64) (m1 i64))
+             (if (fx>= bc 16) (values pos bb bc mk) (jrefill-lt data end pos bb bc mk 16))
+         (let* ((at (fx+ ro (fx+ (i64-vec-ref m o) (fx* mx (i64-vec-ref m (fx+ o 1))))))
+                (ref (fx> (i64-vec-ref m 5) 0)) (al (i64-vec-ref m 6)) (ci (i64-vec-ref m (fx+ o 2)))
+                (ent (if (or ref (fx< c1 10)) 0
+                       (i64-vec-ref (vec-ref tabs (i64-vec-ref m (fx+ o 3))) (fx+ 1312 (fxand (fxshr b1 (fx- c1 10)) 1023))))))
+           (cond
+             ((and ref (fx>= c1 1))
+              (let ((c2 (fx- c1 1)))
+                (prog-dc-row! data end tabs m ro mx (fx+ o 4) rt p1 b1 c2 m1 st
+                              (if (fx= (fxand (fxshr b1 c2) 1) 0) cf (u8-vec-set-u16 cf at (fxor (u8-vec-u16-at cf at) (fxshl 1 al)))))))
+             ((and (fx> ent 0) (fx= (fxand ent 32) 32))
+              (let ((dc (fx+ (i64-vec-ref st (fx+ 8 ci)) (fx- (fxshr ent 10) 2048))))
+                (prog-dc-row! data end tabs m ro mx (fx+ o 4) rt p1 b1 (fx- c1 (fxand ent 31)) m1 (i64-vec-set st (fx+ 8 ci) dc)
+                              (u8-vec-set-u16 cf at (fxand (fxshl dc al) 65535)))))
+             (t
+              (let* (((s1 !i64-vec) (prog-dc-step data end (vec-ref tabs (i64-vec-ref m (fx+ o 3))) (i64-vec-ref m 5) al ci
+                                                  (save-bits-err st p1 b1 c1 m1 0)))
+                     (p2 (i64-vec-ref s1 0)) (b2 (i64-vec-ref s1 1)) (c2 (i64-vec-ref s1 2)) (m2 (i64-vec-ref s1 3)))
+                (if (not (fx= (i64-vec-ref s1 5) 0))
+                  (dc-row-end! (i64-vec-ref m 7) p2 b2 c2 m2 s1 cf)
+                  (let ((v (fxand (i64-vec-ref s1 6) 65535)))
+                    (prog-dc-row! data end tabs m ro mx (fx+ o 4) rt p2 b2 c2 m2 s1 (u8-vec-set-u16 cf at v))))))))))
+      (t
+       (let* ((turn (fx>= (fx+ mx 1) (i64-vec-ref m 1))) (nmx (if turn 0 (fx+ mx 1)))
+              (nro (if turn (fx+ ro (i64-vec-ref m 2)) ro)) (dri (i64-vec-ref m 4)) (rst (fxshr rt 32)))
+         (cond
+           ((fx>= nro (i64-vec-ref m 3)) (dc-row-end! (i64-vec-ref m 7) pos bb bc mk st cf))
+           ((fx= dri 0) (prog-dc-row! data end tabs m nro nmx 8 0 pos bb bc mk st cf))
+           ((fx> (fxand rt 4294967295) 1) (prog-dc-row! data end tabs m nro nmx 8 (fx- rt 1) pos bb bc mk st cf))
+           (t
+            (let* (((s1 !i64-vec) (consume-rst-st data end rst (save-bits-err st pos bb bc mk 0)))
+                   (p2 (i64-vec-ref s1 0)) (m2 (i64-vec-ref s1 3)))
+              (if (not (fx= (i64-vec-ref s1 5) 0))
+                (dc-row-end! (i64-vec-ref m 7) p2 0 0 m2 s1 cf)
+                (prog-dc-row! data end tabs m nro nmx 8 (fxor (fxshl (fx+ rst 1) 32) dri) p2 0 0 m2 s1 cf)))))))))
+
+  ;; Runs the native AC decoder (R5 flt=19, mode 0 first pass, 1 refinement) over blocks blk..lim-1 of the row buffer. todo counts the blocks
+  ;; before the next restart marker, whose index is rst. The leaf leaves the cursor ready for the next row.
+  (def- ac-row-native! ((data str) (end i64) (htab u8-vec) (mode i64) (dri i64) (cb i64)
+                        (blk i64) (lim i64) (todo i64) (rst i64) (cf !u8-vec)) -> !u8-vec
+    (cond
+      ((fx>= blk lim) cf)
+      ((and (fx> dri 0) (fx= todo 0))
+       (bind ((p i64) (_m i64) (err i64)) (consume-rst-reg data end rst (u8-vec-u32-at cf cb) 0)
+         (if (not (fx= err 0)) (u8-vec-set-u32 cf (fx+ cb 56) 2)
+           (let (((c1 !u8-vec) (u8-vec-set-u32 (u8-vec-fill (u8-vec-fill cf cb 24 0) (fx+ cb 40) 8 0) cb p)))
+             (ac-row-native! data end htab mode dri cb blk lim dri (fx+ rst 1) c1)))))
+      (t
+       (let* ((stop (if (fx= dri 0) lim (imin lim (fx+ blk todo))))
+              ((c1 !u8-vec) (u8-vec-fill (u8-vec-set-u32 (u8-vec-set-u32 cf (fx+ cb 24) blk) (fx+ cb 32) stop) (fx+ cb 56) 8 0))
+              ((c2 !u8-vec) (u8-vec-png-unfilter-row 19 mode c1 cb data end htab 0 0)))
+         (if (not (fx= (u8-vec-u32-at c2 (fx+ cb 56)) 1)) (u8-vec-set-u32 c2 (fx+ cb 56) 2)
+           (ac-row-native! data end htab mode dri cb stop lim (fx- todo (fx- stop blk)) rst c2))))))
+
+  ;; Which part of a scan belongs to MCU row my: the block rows, the blocks or MCUs in each, the restarts before it, the MCUs left to the next one
+  ;; and whether that restart is due first.
+  (def- row-share ((ctx ScanCtx) (my i64)) -> (values i64 i64 i64 i64 bool)
+    (let* ((one (fx= (scanctx-ns ctx) 1)) (ci (i64-vec-ref (scanctx-sc-idx ctx) 0)) (dri (scanctx-dri ctx))
+           (vi (i64-vec-ref (scanctx-comp-v ctx) ci)) (y (if one (fx* my vi) my)) (w (if one (i64-vec-ref (scanctx-comp-cbw ctx) ci) (scanctx-mcu-cols ctx)))
+           (done (fx* w y)) (k (if (fx> dri 0) (fx/ done dri) 0)) (todo (fx- dri (fx- done (fx* k dri)))))
+      (values (if one (imin vi (fx- (i64-vec-ref (scanctx-comp-cbh ctx) ci) y)) 1) w k todo (and (fx> k 0) (fx= todo dri)))))
+
+  ;; Copies the pac-save! trailer words i..3 to rw[cb..].
+  (def- park-words! ((rw !i32-vec) (cb i64) (i i64)) -> !i32-vec
+    (if (fx>= i 4) rw
+      (let ((v (i32-vec-ref rw (fx+ (fx- (i32-vec-len rw) 4) i))))
+        (park-words! (i32-vec-set rw (fx+ cb i) v) cb (fx+ i 1)))))
+
+  ;; Scalar counterpart of the native AC decoder for one scan and MCU row my. rw holds a row of packed coefficient words without DC, then four
+  ;; pac-save! words per scan at rw[cb..], and a trailer. An error code stays in bits 27.. of rw[cb].
+  (def prog-ac-row-scalar! ((rs RowScan) (cb i64) (my i64) (rw !i32-vec)) -> !i32-vec
+    (let* ((ctx (rowscan-ctx rs)) (data (scanctx-data ctx)) (end (scanctx-end ctx)) (ci (i64-vec-ref (scanctx-sc-idx ctx) 0)) (pm (pac-meta ctx ci))
+           (tab (vec-ref (scanctx-ac-tabs ctx) (i64-vec-ref (scanctx-sc-ta ctx) 0)))
+           (w0 (i32-vec-ref rw cb)) (w3 (i32-vec-ref rw (fx+ cb 3))) (mk0 (fx- (fxand (fxshr w3 15) 511) 1)))
+      (bind ((rows i64) (w i64) (k i64) (todo i64) (due bool)) (row-share ctx my)
+        (bind ((pos i64) (mk i64) (err i64)) (if due (consume-rst-reg data end (fx- k 1) w0 mk0) (values w0 mk0 0))
+          (cond
+            ((fx<= rows 0) rw)
+            ((not (fx= err 0)) (park-words! (pac-save! rw pos 0 0 mk 0 err) cb 0))
+            (t (let ((bb (if due 0 (fxor (i32-vec-ref rw (fx+ cb 1)) (fxshl (i32-vec-ref rw (fx+ cb 2)) 30)))))
+                 (park-words! (pac-block-loop data end tab pm (fx- (i64-vec-ref pm 2) (fx* rows w)) 0
+                                              (prog-first-row (scanctx-comp-h ctx) (scanctx-comp-v ctx) ci) (fxor (fxshl (fxand k 7) 32) todo)
+                                              pos bb (if due 0 (fxshr w3 24)) mk (if due 0 (fxand w3 32767)) rw)
+                              cb 0))))))))
+
+  ;; Adds the coefficient words i..n-1 to the row buffer from byte o on. Lanes that hold zero there or here keep the other value.
+  (def merge-row! ((rw &i32-vec) (i i64) (n i64) (o i64) (cf !u8-vec)) -> !u8-vec
+    (let ((j (next-nonzero rw i n)))
+      (if (fx>= j n) cf
+        (let ((p (fx+ o (fxshl (fx- j i) 2))))
+          (merge-row! rw (fx+ j 1) n (fx+ p 4) (u8-vec-set-u32 cf p (fxor (u8-vec-u32-at cf p) (fxand (i32-vec-ref rw j) 4294967295))))))))
+
+  ;; Clears words i..n-1 for the next MCU row.
+  (def clear-row! ((rw !i32-vec) (i i64) (n i64)) -> !i32-vec
+    (let ((j (next-nonzero rw i n)))
+      (if (fx>= j n) rw (clear-row! (i32-vec-set rw j 0) (fx+ j 1) n))))
+
+  ;; Points the scalar cursor at rw[cb..] to entropy data.
+  (def init-words! ((rw !i32-vec) (cb i64) (start i64)) -> !i32-vec
+    (i32-vec-set (i32-vec-set rw cb start) (fx+ cb 3) 32768))
+
+  ;; True iff a scan codes AC coefficients.
+  (def ac-scan? ((rs RowScan)) -> bool (fx> (scanctx-ss (rowscan-ctx rs)) 0))
+
+  ;; Decodes one scan's share of MCU row my into cf, going on from and advancing the scan's cursor at cf[cb..]. AC goes to the native decoder.
+  (def prog-scan-row! ((rs RowScan) (cb i64) (my i64) (cf !u8-vec)) -> !u8-vec
+    (let* ((ctx (rowscan-ctx rs)) (data (scanctx-data ctx)) (end (scanctx-end ctx)) (dri (scanctx-dri ctx)) (ah (scanctx-ah ctx)) (al (scanctx-al ctx))
+           (ci (i64-vec-ref (scanctx-sc-idx ctx) 0)) (bw (i64-vec-ref (scanctx-comp-bw ctx) ci)))
+      (bind ((rows i64) (w i64) (k i64) (todo i64) (due bool)) (row-share ctx my)
+        (cond
+          ((fx<= rows 0) cf)
+          ((ac-scan? rs)
+           (let ((prm (fxor (scanctx-ss ctx) (fxor (fxshl (scanctx-se ctx) 8) (fxor (fxshl al 16) (fxshl (fxand bw 255) 24)))))
+                 (r0 (prog-first-row (scanctx-comp-h ctx) (scanctx-comp-v ctx) ci)))
+             (ac-row-native! data end (rowscan-htab rs) (if (fx> ah 0) 1 0) dri cb (fx* r0 w) (fx* (fx+ r0 rows) w)
+                             (if due 0 todo) (if due (fx- k 1) k)
+                             (u8-vec-set-u32 (u8-vec-set-u32 cf (fx+ cb 48) prm) (fx+ cb 52) (fxor (fxshr bw 8) (fxshl w 8))))))
+          (t
+           (bind ((pos i64) (mk i64) (err i64))
+                 (let ((p (u8-vec-u32-at cf cb)) (m (fx- (u8-vec-u32-at cf (fx+ cb 60)) 1)))
+                   (if due (consume-rst-reg data end (fx- k 1) p m) (values p m 0)))
+             (if (not (fx= err 0))
+               (park-reader! cf cb pos 0 0 mk err)
+               (let* (((c0 !u8-vec) (if due (u8-vec-fill cf cb 64 0) cf)) (bb (fxor (u8-vec-u32-at c0 (fx+ cb 8)) (fxshl (u8-vec-u32-at c0 (fx+ cb 12)) 32)))
+                      (bytes (fxshl bw 7)) (bc (u8-vec-u32-at c0 (fx+ cb 16)))
+                      ((s0 !i64-vec) (i64-vec-set (i64-vec-make 12 0) 8 (u8-vec-u32-at c0 (fx+ cb 24))))
+                      ((s1 !i64-vec) (i64-vec-set s0 9 (u8-vec-u32-at c0 (fx+ cb 28))))
+                      ((s2 !i64-vec) (i64-vec-set s1 10 (u8-vec-u32-at c0 (fx+ cb 32))))
+                      ((m0 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make 48 0) 1 w) 2 bytes))
+                      ((m1 !i64-vec) (i64-vec-set (i64-vec-set m0 3 (fx* rows bytes)) 4 dri))
+                      ((m2 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set m1 5 ah) 6 al) 7 cb)))
+                 (prog-dc-row! data end (scanctx-dc-tabs ctx) (dc-row-map! ctx (fx= (scanctx-ns ctx) 1) 0 0 0 8 m2) 0 0 8 (fxor (fxshl (fxand k 7) 32) todo)
+                               pos bb bc mk s2 c0)))))))))
 
   ;; Bridges checked R5 coefficient bytes to the scalar decoder's packed signed-i32 workspace.
   (def- ac-u8-load! ((coef &u8-vec) (cf !i32-vec) (i i64) (n i64)) -> !i32-vec

@@ -9,9 +9,9 @@
           assemble-jpeg-image decode-420-r5-direct decode-420-r5-direct-work
           decode-444-r5-direct-work decode-422-r5-direct-work decode-gray-r5-direct-work
           decode-420-scaled-r5-direct decode-444-scaled-r5-direct
-          prog-idct-r5-hw-ok? prog-ac-r5-scan prog-dc-r5-scan prog-dc-scatter-r5!
+          prog-idct-r5-hw-ok? prog-ac-r5-scan prog-ac-r5-table prog-ac-r5-hw-ok? prog-dc-r5-scan prog-dc-scatter-r5!
           prog-render-420-r5 prog-render-420-r5-i32 prog-render-420-r5-into! prog-render-420-scaled-r5
-          prog-budget-end prog-skip-ac prog-skip-ac-count prog-scatter-dc! prog-copy-dc! prog-render-dc8 prog-dc8-memory-ok?
+          prog-budget-end find-ff-in prog-skip-ac prog-skip-ac-count prog-scatter-dc! prog-copy-dc! prog-render-dc8 prog-dc8-memory-ok?
           decode-420-r5-dri-par
           jdec-pad-ranges jdec-wave-end jdec-bal-ranges jdec-peek-work-bytes jdec-batch-waves)
 
@@ -876,11 +876,22 @@
                (put-s64-le! c4 (fx+ st-off 56) 0)
                (prog-ac-r5-dri-loop! data end p-next htab mode prm bend nblks dri (fxand (fx+ ridx 1) 7) st-off c4)))))))
 
+  ;; Packs an AC Huffman table into the 4608-byte form of R5 flt=19 modes 0 and 1.
+  (def prog-ac-r5-table ((ac i64-vec)) -> u8-vec
+    (ops/freeze-u8-local (pack-jh-slow! ac 4096 (pack-jh-unfused! ac 0 (u8-vec-make 4608 0)))))
+
+  ;; Probes whether the native AC decoder runs on this host, with one empty block: ten bits of "@@" select table entry 257, a one-bit EOB. It does nothing on Wasm32 and on CPUs without the SIMD leaf.
+  (def prog-ac-r5-hw-ok? () -> bool
+    (let* ((tab (ops/freeze-u8-local (u8-vec-set (u8-vec-make 4608 0) 1028 1)))
+           ((c0 !u8-vec) (u8-vec-set (u8-vec-make 192 0) 160 1)) ((c1 !u8-vec) (put-s64-le! c0 176 1099528421121))
+           (out (ops/freeze-u8-local (u8-vec-png-unfilter-row 19 0 c1 128 "@@@@@@@@" 8 tab 0 0))))
+      (fx= (u8-vec-ref out 184) 1)))
+
   ;; Runs one progressive AC First (ah==0) or AC Refine (ah>0) scan with DRI>=0 in place on coef !u8-vec via R5 flt=19.
   (def prog-ac-r5-scan ((data str) (end i64) (pos i64) (ac i64-vec)
                         (ss i64) (se i64) (ah i64) (al i64) (dri i64)
                         (bw i64) (cbw i64) (nblks i64) (st-off i64) (coef !u8-vec)) -> !u8-vec
-    (let* ((htab (ops/freeze-u8-local (pack-jh-slow! ac 4096 (pack-jh-unfused! ac 0 (u8-vec-make 4608 0)))))
+    (let* ((htab (prog-ac-r5-table ac))
            (prm (fxor ss (fxor (fxshl se 8) (fxor (fxshl al 16) (fxor (fxshl bw 24) (fxshl cbw 40))))))
            (mode (if (fx> ah 0) 1 0)))
       (prog-ac-r5-dri-loop! data end pos htab mode prm 0 nblks dri 0 st-off coef)))
@@ -1100,7 +1111,7 @@
       ((and (fx>= rw 0) (fx< rw (fx- n pos))) (fx+ pos rw)) (t n)))
 
   ;; Scans data[pos..stop) for byte 255 using SIMD bytes-find-byte when unbounded and 4-byte SWAR when bounded.
-  (def- find-ff-in ((data str) (pos i64) (stop i64)) -> i64
+  (def find-ff-in ((data str) (pos i64) (stop i64)) -> i64
     (cond
       ((fx>= pos stop) -1)
       ((fx= stop (len data)) (bytes-find-byte data pos 255))
@@ -1111,32 +1122,53 @@
       ((fx= (byte data pos) 255) pos)
       (t (find-ff-in data (fx+ pos 1) stop))))
 
+  ;; Finds the marker code after an FF run, staying inside the paid window.
+  (def- prog-skip-ac-fill ((data str) (pos i64) (limit i64)) -> i64
+    (cond
+      ((fx>= pos limit) pos)
+      ((and (fx>= (fx- limit pos) 4) (fx= (bytes-u32-at data pos) 4294967295))
+       (prog-skip-ac-fill data (fx+ pos 4) limit))
+      ((fx= (byte data pos) 255) (prog-skip-ac-fill data (fx+ pos 1) limit))
+      (t pos)))
+
+  ;; On a framing error, reserve the rest of the file without losing work already spent.
+  (def- prog-skip-ac-error ((n i64) (pos i64) (rw i64)) -> (values i64 i64)
+    (values -1
+      (cond
+        ((fx< rw 0) -1)
+        ((fx> rw (fx- n pos)) (fx- rw (fx- n pos)))
+        (t 0))))
+
   ;; Skips unused AC symbols without Huffman validation, checking framing and exact restart count in bounded spans.
-  ;; @opt-hot Returns the marker prefix unconsumed, -1 for bad framing/truncation, or -3 for exhausted work.
+  ;; @opt-hot Returns the marker prefix unconsumed, -1 for bad framing/truncation, or -3 for exhausted work, plus work left.
   (def- prog-skip-ac-loop ((data str) (n i64) (pos i64) (dri i64) (rst i64) (seen bool) (rw i64) (need i64)) -> (values i64 i64)
     (if (or (fx< pos 0) (fx< n pos) (fx> n (len data)) (fx< dri 0) (fx> dri 65535) (fx< rst 0) (fx> rst 7))
       (values -1 0)
-    (let* ((limit (if (and (fx>= rw 0) (fx< rw (fx- n pos))) (fx+ pos rw) n))
-             (ff (find-ff-in data pos limit)))
-      (cond
-          ((fx< ff 0) (values (if (fx< limit n) -3 -1) 0))
-        ((fx>= (fx+ ff 1) n) (values -1 0))
-        ((and (fx>= rw 0) (fx< (fx- limit ff) 2)) (values -3 0))
-        (t (let* ((mk (byte data (fx+ ff 1)))
-                  (used (fx+ (fx- ff pos) 2))
-                  (rw1 (if (fx>= rw 0) (fx- rw used) -1))
-                  (had (or seen (fx> ff pos))))
-             (cond
-               ((fx= mk 0) (prog-skip-ac-loop data n (fx+ ff 2) dri rst t rw1 need))
-               ((fx= mk 255) (prog-skip-ac-loop data n (fx+ ff 1) dri rst had (if (fx>= rw 0) (fx+ rw1 1) -1) need))
-               ((and (fx>= mk 208) (fx<= mk 215))
-                (if (or (fx= dri 0) (fx= need 0) (not (fx= mk (fx+ 208 rst))) (not had))
-                  (values -1 0)
-                  (prog-skip-ac-loop data n (fx+ ff 2) dri (fxand (fx+ rst 1) 7) nil rw1 (if (fx> need 0) (fx- need 1) -1))))
-               ((or (not had) (fx> need 0)
-                    (not (or (fx= mk 217) (fx= mk 218) (fx= mk 196) (fx= mk 219) (fx= mk 221)
-                      (and (fx>= mk 224) (fx<= mk 239)) (fx= mk 254)))) (values -1 0))
-               (t (values ff (if (fx>= rw 0) (fx- rw (fx- ff pos)) -1))))))))))
+      (let* ((limit (prog-budget-end n pos rw))
+             (ff (find-ff-in data pos limit))
+             (code (if (fx< ff 0) limit (prog-skip-ac-fill data (fx+ ff 1) limit))))
+        (if (fx>= code limit)
+          (if (fx< limit n) (values -3 0) (prog-skip-ac-error n pos rw))
+          (let* ((mk (byte data code))
+                 (next (fx+ code 1))
+                 (rw1 (if (fx>= rw 0) (fx- rw (fx- next pos)) -1))
+                 (had (or seen (fx> ff pos))))
+            (cond
+              ;; Stuffing adds a framing iteration even though the entropy is discarded.
+              ((fx= mk 0)
+               (let ((left (fx- rw1 16)))
+                 (if (and (fx>= rw 0) (fx< left 0)) (values -3 0)
+                   (prog-skip-ac-loop data n next dri rst t (if (fx>= rw 0) left -1) need))))
+              ((and (fx>= mk 208) (fx<= mk 215))
+               (let ((left (if (fx>= rw 0) (fx- rw1 16) -1)))
+                 (cond
+                   ((and (fx>= rw 0) (fx< left 0)) (values -3 0))
+                   ((or (fx= dri 0) (fx= need 0) (not (fx= mk (fx+ 208 rst))) (not had)) (prog-skip-ac-error n next left))
+                   (t (prog-skip-ac-loop data n next dri (fxand (fx+ rst 1) 7) nil left (if (fx> need 0) (fx- need 1) -1))))))
+              ((or (not had) (fx> need 0)
+                   (not (or (fx= mk 217) (fx= mk 218) (fx= mk 196) (fx= mk 219) (fx= mk 221)
+                            (and (fx>= mk 224) (fx<= mk 239)) (fx= mk 254)))) (prog-skip-ac-error n next rw1))
+              (t (values (fx- code 1) (if (fx>= rw 0) (fx+ rw1 2) -1)))))))))
 
   ;; Framing-only skip for direct callers that do not know the scan's block count; entropy symbols are discarded.
   (def prog-skip-ac ((data str) (n i64) (pos i64) (dri i64) (rst i64) (seen bool) (rw i64)) -> (values i64 i64)

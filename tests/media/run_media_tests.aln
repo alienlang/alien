@@ -46,6 +46,7 @@
         (list "tests/media/png_rows_test.aln" "MEDIA_PNG_ROWS_OK")
         (list "tests/media/webp/webp_rows_test.aln" "MEDIA_WEBP_ROWS_OK")
         (list "tests/media/jpeg_thumb_test.aln" "MEDIA_JPEG_THUMB_OK")
+        (list "tests/media/jpeg_thumb/jpeg_prog_rows_test.aln" "MEDIA_JPEG_PROG_ROWS_OK")
         (list "tests/media/photo_thumbnail_test.aln" "MEDIA_PHOTO_THUMBNAIL_OK")
         (list "tests/media/gif_bmp_hardening_test.aln" "MEDIA_GIF_BMP_HARDENING_OK")
         (list "tests/media/webp_meta_hardening_test.aln" "MEDIA_WEBP_META_HARDENING_OK")

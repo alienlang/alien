@@ -1,0 +1,723 @@
+;;; tests/media/jpeg_thumb/jpeg_prog_rows_test.aln -- Row-by-row decoding of progressive JPEG thumbnails.
+;;; A small encoder writes the same coefficients as a baseline file and with progressive scan scripts, and both must give the same pixels under the
+;;; smallest memory limit that admits a row. Also covers scan prices, the scalar second pass, damaged and hostile files, and phone-size frames.
+
+(import result :as res)
+(import image :as img)
+(import jpeg :as jpg)
+(import jpeg_color :as jcol)
+(import jpeg_scan :as jscan)
+(import jpeg_thumb :as jth)
+(import jpeg_thumb_geom :as jtg)
+(import media_tile :as mt)
+(import jpeg_thumb.jpeg_seg_helpers :only (check unwrap-ok check-err check-work-err check-err-sub check-img-dims
+                                           check-frame-dims rep-byte rep-str jpg-seg bytes-of jpg-dqt16 jpg-dht
+                                           jpg-dht-1 jpg-sof jpg-sos jpg-dri jpg-std-hdr))
+
+;; Applies fn to each argument-list row in rows sequentially.
+(defmacro run-cases! (fn &rest rows)
+  (let* ((go (lambda (self xs)
+               (if (null xs) nil
+                 (cons `(,fn ,@(car xs)) (self self (cdr xs)))))))
+    `(progn ,@(go go rows))))
+
+;; Unrolls body once per compile-time value in vals bound to var.
+(defmacro for-vals! (var vals &rest body)
+  (let* ((go (lambda (self xs)
+               (if (null xs) nil
+                 (cons `(let ((,var ,(car xs))) ,@body) (self self (cdr xs)))))))
+    `(progn ,@(go go vals))))
+
+;; Frame under test: dims, factors of component 0 (chroma is 1x1), component count, restart interval, and peak DC step.
+(struct RowFx (w i64) (h i64) (h0 i64) (v0 i64) (nf i64) (dri i64) (dc i64))
+
+;; Ceiling division for block and MCU counts.
+(def- cdiv ((a i64) (b i64)) -> i64 (fx/ (fx+ a (fx- b 1)) b))
+
+;; Quantized coefficient k of block (bx, by): a fixed pseudorandom value, sparse in AC and empty past k=40 in every third column.
+(def- row-coef ((fx RowFx) (ci i64) (bx i64) (by i64) (k i64)) -> i64
+  (let* ((r (fxand (fx* (fx+ (fx* (fx+ (fx* by 131) bx) 67) (fx+ (fx* ci 8191) (fx+ k 7))) 1103515245) 2147483647))
+         (v (fxmod (fxshr r 9) 15)) (hit (fxmod (fxshr r 16) (if (fx< k 6) 2 9))))
+    (cond
+      ((fx= k 0) (if (fx> (rowfx-dc fx) 100) (fx* (rowfx-dc fx) (fx+ bx (fxand by 1))) (fx- (fxmod (fxshr r 8) (rowfx-dc fx)) (fxshr (rowfx-dc fx) 1))))
+      ((or (not (fx= hit 0)) (and (fx> k 40) (fx= (fxmod bx 3) 0)) (fx= (fxmod (fx+ bx by) 5) 4)) 0)
+      (t (fx- v 7)))))
+
+;; One entropy token per value: (bits . count). Count -1 ends a restart interval.
+(type Toks (list (pair i64 i64)))
+
+;; Number of bits in the magnitude |v|.
+(def- mag-bits ((v i64) (n i64)) -> i64 (if (fx= v 0) n (mag-bits (fxshr v 1) (fx+ n 1))))
+
+;; Absolute value.
+(def- iabs ((v i64)) -> i64 (if (fx< v 0) (fx- 0 v) v))
+
+;; Pushes symbol sym as its 8-bit code (AC symbols follow all-sizes order: run * 16 + size, sizes 0..11) then n raw bits.
+(def- push-sym ((sym i64) (bits i64) (n i64) (acc Toks)) -> Toks
+  (let ((a1 (cons (cons (fx+ (fx* (fxshr sym 4) 12) (fxand sym 15)) 8) acc)))
+    (if (fx= n 0) a1 (cons (cons bits n) a1))))
+
+;; Pushes symbol (run, size of v) and the sign-coded bits of v.
+(def- push-val ((run i64) (v i64) (acc Toks)) -> Toks
+  (let ((n (mag-bits (iabs v) 0)))
+    (push-sym (fx+ (fxshl run 4) n) (if (fx< v 0) (fx+ v (fx- (fxshl 1 n) 1)) v) n acc)))
+
+;; Pushes a pending end-of-band run and the correction bits it carries.
+(def- push-eobrun ((eob i64) (be Toks) (acc Toks)) -> Toks
+  (if (fx= eob 0) acc
+    (let ((n (fx- (mag-bits eob 0) 1)))
+      (append be (push-sym (fxshl n 4) (fx- eob (fxshl 1 n)) n acc)))))
+
+;; Codes AC k..se of one block as a first pass (or baseline when eob<0): returns tokens and the pending end-of-band run.
+(def- ac-first ((fx RowFx) (ci i64) (bx i64) (by i64) (k i64) (se i64) (al i64) (run i64) (eob i64) (acc Toks)) -> (pair i64 Toks)
+  (if (fx> k se)
+    (cond ((fx= run 0) (cons eob acc)) ((fx< eob 0) (cons -1 (push-sym 0 0 0 acc))) (t (cons (fx+ eob 1) acc)))
+    (let* ((c (row-coef fx ci bx by k)) (m (fxshr (iabs c) al)))
+      (cond
+        ((fx= m 0) (ac-first fx ci bx by (fx+ k 1) se al (fx+ run 1) eob acc))
+        ((fx> eob 0) (ac-first fx ci bx by k se al run 0 (push-eobrun eob nil acc)))
+        ((fx> run 15) (ac-first fx ci bx by k se al (fx- run 16) eob (push-sym 240 0 0 acc)))
+        (t (ac-first fx ci bx by (fx+ k 1) se al 0 eob (push-val run (if (fx< c 0) (fx- 0 m) m) acc)))))))
+
+;; Highest k in ss..k whose magnitude first shows at bit plane al, or 0.
+(def- last-new ((fx RowFx) (ci i64) (bx i64) (by i64) (k i64) (ss i64) (al i64)) -> i64
+  (cond ((fx< k ss) 0) ((fx= (fxshr (iabs (row-coef fx ci bx by k)) al) 1) k) (t (last-new fx ci bx by (fx- k 1) ss al))))
+
+;; Refinement coder state: pending end-of-band run, correction bits it carries, and tokens so far.
+(struct RefSt (eob i64) (be Toks) (acc Toks))
+
+;; Codes AC k..se of one block as a refinement pass; br holds correction bits since the last symbol and ln the last new coefficient.
+(def- ac-refine ((fx RowFx) (ci i64) (bx i64) (by i64) (k i64) (se i64) (al i64) (ln i64) (run i64) (br Toks) (st RefSt)) -> RefSt
+  (let ((eob (refst-eob st)) (be (refst-be st)) (acc (refst-acc st)))
+    (if (fx> k se)
+      (if (or (fx> run 0) (not (null br))) (make-refst (fx+ eob 1) (append br be) acc) st)
+      (let* ((c (row-coef fx ci bx by k)) (m (fxshr (iabs c) al)))
+        (cond
+          ((fx= m 0) (ac-refine fx ci bx by (fx+ k 1) se al ln (fx+ run 1) br st))
+          ((and (fx> run 15) (fx<= k ln))
+           (ac-refine fx ci bx by k se al ln (fx- run 16) nil
+                      (make-refst 0 nil (append br (push-sym 240 0 0 (push-eobrun eob be acc))))))
+          ((fx> m 1) (ac-refine fx ci bx by (fx+ k 1) se al ln run (cons (cons (fxand m 1) 1) br) st))
+          (t (ac-refine fx ci bx by (fx+ k 1) se al ln 0 nil
+                        (make-refst 0 nil (append br (push-sym (fx+ (fxshl run 4) 1) (if (fx< c 0) 0 1) 1 (push-eobrun eob be acc)))))))))))
+
+;; Scan under construction: components, spectral band, approximation bits, and whether this is the baseline file.
+(struct RowScan (cs (list i64)) (ss i64) (se i64) (ah i64) (al i64) (base bool))
+
+;; Codes the block (bx, by) of component ci; dcs maps components to DC predictors kept by the caller.
+(def- row-block ((fx RowFx) (sc RowScan) (ci i64) (bx i64) (by i64) (pred i64) (st RefSt)) -> RefSt
+  (let* ((al (rowscan-al sc)) (dc (fxshr (row-coef fx ci bx by 0) al)) (acc (refst-acc st)) (ss (rowscan-ss sc)) (se (rowscan-se sc)))
+    (cond
+      ((rowscan-base sc) (make-refst 0 nil (cdr (ac-first fx ci bx by 1 63 0 0 -1 (push-val 0 (fx- dc pred) acc)))))
+      ((and (fx= ss 0) (fx= (rowscan-ah sc) 0)) (make-refst 0 nil (push-val 0 (fx- dc pred) acc)))
+      ((fx= ss 0) (make-refst 0 nil (cons (cons (fxand dc 1) 1) acc)))
+      ((fx= (rowscan-ah sc) 0)
+       (let ((r (ac-first fx ci bx by ss se al 0 (refst-eob st) acc))) (make-refst (car r) nil (cdr r))))
+      (t (ac-refine fx ci bx by ss se al (last-new fx ci bx by se ss al) 0 nil st)))))
+
+;; Codes the blocks of one MCU: component list q, block (x, y) inside the component, predictors p.
+(def- row-mcu! ((fx RowFx) (sc RowScan) (mx i64) (my i64) (q (list i64)) (x i64) (y i64) (p !i64-vec) (st RefSt)) -> (pair i64-vec RefSt)
+  (if (null q) (cons p st)
+    (let* ((ci (car q)) (one (null (cdr (rowscan-cs sc)))) (h (if (or one (fx> ci 0)) 1 (rowfx-h0 fx))) (v (if (or one (fx> ci 0)) 1 (rowfx-v0 fx)))
+           (bx (fx+ (fx* mx h) x)) (by (fx+ (fx* my v) y)) (s1 (row-block fx sc ci bx by (i64-vec-ref p ci) st))
+           ((p1 !i64-vec) (i64-vec-set p ci (fxshr (row-coef fx ci bx by 0) (rowscan-al sc)))))
+      (cond
+        ((fx< (fx+ x 1) h) (row-mcu! fx sc mx my q (fx+ x 1) y p1 s1))
+        ((fx< (fx+ y 1) v) (row-mcu! fx sc mx my q 0 (fx+ y 1) p1 s1))
+        (t (row-mcu! fx sc mx my (cdr q) 0 0 p1 s1))))))
+
+;; Codes MCUs i.. of a scan of cols x rows MCUs with restarts.
+(def- row-scan-toks ((fx RowFx) (sc RowScan) (i i64) (cols i64) (rows i64) (p i64-vec) (st RefSt)) -> Toks
+  (let ((done (push-eobrun (refst-eob st) (refst-be st) (refst-acc st))) (dri (rowfx-dri fx)))
+    (cond
+      ((fx= i (fx* cols rows)) done)
+      ((and (fx> dri 0) (fx> i 0) (fx= (fxmod i dri) 0) (not (and (not (null done)) (fx= (cdr (car done)) -1))))
+       (row-scan-toks fx sc i cols rows (i64-vec-make 3 0) (make-refst 0 nil (cons (cons (fxand (fx- (fx/ i dri) 1) 7) -1) done))))
+      (t (let ((r (row-mcu! fx sc (fxmod i cols) (fx/ i cols) (rowscan-cs sc) 0 0 (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 3 0)
+                    0 (i64-vec-ref p 0)) 1 (i64-vec-ref p 1)) 2 (i64-vec-ref p 2)) st)))
+           (row-scan-toks fx sc (fx+ i 1) cols rows (car r) (cdr r)))))))
+
+;; Appends the full bytes of an n-bit buffer with stuffing, returning the buffer.
+(def- flush-bits! ((bb i64) (n i64) (sb !strbuf)) -> !strbuf
+  (if (fx< n 8) sb
+    (let* ((b (fxand (fxshr bb (fx- n 8)) 255)) ((s1 !strbuf) (strbuf-push-byte! sb b)))
+      (flush-bits! bb (fx- n 8) (if (fx= b 255) (strbuf-push-byte! s1 0) s1)))))
+
+;; Packs tokens into entropy bytes, padding with ones before each restart marker and at the end.
+(def- pack-toks ((q Toks) (bb i64) (n i64) (sb !strbuf)) -> str
+  (let ((pad (fxand (fx- 0 n) 7)))
+    (cond
+      ((null q) (strbuf-to-str (flush-bits! (fx+ (fxshl bb pad) (fx- (fxshl 1 pad) 1)) (fx+ n pad) sb)))
+      ((fx< (cdr (car q)) 0)
+       (let (((s1 !strbuf) (flush-bits! (fx+ (fxshl bb pad) (fx- (fxshl 1 pad) 1)) (fx+ n pad) sb)))
+         (pack-toks (cdr q) 0 0 (strbuf-push-byte! (strbuf-push-byte! s1 255) (fx+ 208 (car (car q)))))))
+      (t (let* ((k (cdr (car q))) (nb (fx+ (fxshl bb k) (car (car q)))) (nn (fx+ n k)) ((s1 !strbuf) (flush-bits! nb nn sb)) (left (fxand nn 7)))
+           (pack-toks (cdr q) (fxand nb (fx- (fxshl 1 left) 1)) left s1))))))
+
+;; Interleaved (component . 0) selectors of an SOS header.
+(def- sos-sel ((cs (list i64))) -> (list i64)
+  (if (null cs) nil (cons (fx+ (car cs) 1) (cons 0 (sos-sel (cdr cs))))))
+
+;; Encodes one scan (header and entropy data).
+(def- row-scan ((fx RowFx) (sc RowScan)) -> str
+  (let* ((cs (rowscan-cs sc)) (one (null (cdr cs))) (lum (fx= (car cs) 0)) (mw (fxshl (rowfx-h0 fx) 3)) (mh (fxshl (rowfx-v0 fx) 3))
+         (cols (cdiv (rowfx-w fx) (if (and one lum) 8 mw))) (rows (cdiv (rowfx-h fx) (if (and one lum) 8 mh))))
+    (cat (jpg-sos (append (cons (len cs) (sos-sel cs))
+                          (list (rowscan-ss sc) (if (rowscan-base sc) 63 (rowscan-se sc)) (fx+ (fxshl (rowscan-ah sc) 4) (rowscan-al sc)))))
+         (pack-toks (reverse (row-scan-toks fx sc 0 cols rows (i64-vec-make 3 0) (make-refst 0 nil nil))) 0 0 (strbuf-new 1024)))))
+
+;; Numbers lo..hi-1.
+(def- upto ((lo i64) (hi i64)) -> (list i64) (if (fx>= lo hi) nil (cons lo (upto (fx+ lo 1) hi))))
+
+;; AC symbols in the order of their 8-bit codes.
+(def- ac-syms ((rs (list i64))) -> (list i64)
+  (if (null rs) nil (cons (fx+ (fxshl (fx/ (car rs) 12) 4) (fxmod (car rs) 12)) (ac-syms (cdr rs)))))
+
+;; The Huffman tables of every file here: all DC sizes and all AC symbols with 8-bit codes.
+(def- row-tables () -> str
+  (cat (jpg-dht 0 '(0 0 0 0 0 0 0 12) (upto 0 12)) (jpg-dht 16 '(0 0 0 0 0 0 0 192) (ac-syms (upto 0 192)))))
+
+;; Concatenates the scans of a script given as ((components...) ss se ah al) rows; fresh repeats the tables before each.
+(def- row-scans ((fx RowFx) (q (list (tuple (list i64) i64 i64 i64 i64))) (fresh bool)) -> str
+  (if (null q) ""
+    (let ((r (car q)))
+      (cat (if fresh (row-tables) "") (row-scan fx (make-rowscan (vec-ref r 0) (vec-ref r 1) (vec-ref r 2) (vec-ref r 3) (vec-ref r 4) nil)) (row-scans fx (cdr q) fresh)))))
+
+;; Encodes the frame as a progressive file with the given script, or as an equal baseline file when the script is empty.
+(def- row-jpeg ((fx RowFx) (q (list (tuple (list i64) i64 i64 i64 i64)))) -> str (row-jpeg-tabs fx q nil))
+
+;; The same with the tables sent again before each scan when fresh.
+(def- row-jpeg-tabs ((fx RowFx) (q (list (tuple (list i64) i64 i64 i64 i64))) (fresh bool)) -> str
+  (let ((hv (fx+ (fxshl (rowfx-h0 fx) 4) (rowfx-v0 fx))) (nf (rowfx-nf fx)))
+    (cat (bytes-of '(255 216)) (jpg-dqt16) (row-tables)
+         (jpg-sof (if (null q) 192 194) (rowfx-w fx) (rowfx-h fx) (if (fx= nf 1) (list 1 1 hv 0) (list 3 1 hv 0 2 17 0 3 17 0)))
+         (if (fx> (rowfx-dri fx) 0) (jpg-dri (rowfx-dri fx)) "")
+         (if (null q) (row-scan fx (make-rowscan (upto 0 nf) 0 0 0 0 t)) (row-scans fx q fresh)) (bytes-of '(255 217)))))
+
+;; Scripts for three components: interleaved DC in two passes with split AC bands three passes deep, then lone DC scans with AC before chroma DC.
+(def- row-scripts () -> (list (list (tuple (list i64) i64 i64 i64 i64)))
+  (list (list (vec '(0 1 2) 0 0 0 1) (vec '(0) 1 5 0 2) (vec '(2) 1 63 0 1) (vec '(1) 1 63 0 1) (vec '(0) 6 63 0 2) (vec '(0) 1 63 2 1)
+              (vec '(0 1 2) 0 0 1 0) (vec '(2) 1 63 1 0) (vec '(1) 1 63 1 0) (vec '(0) 1 63 1 0))
+        (list (vec '(0) 0 0 0 0) (vec '(0) 1 1 0 0) (vec '(0) 2 40 0 0) (vec '(1 2) 0 0 0 2) (vec '(1) 1 63 0 3) (vec '(0) 41 63 0 0) (vec '(1) 1 63 3 2)
+              (vec '(2) 1 20 0 0) (vec '(1 2) 0 0 2 1) (vec '(1) 1 63 2 1) (vec '(2) 0 0 1 0) (vec '(1) 0 0 1 0) (vec '(1) 1 63 1 0) (vec '(2) 21 63 0 0))))
+
+;; Keeps the scans of component 0 for a grayscale file.
+(def- gray-script ((q (list (tuple (list i64) i64 i64 i64 i64)))) -> (list (tuple (list i64) i64 i64 i64 i64))
+  (cond ((null q) nil)
+        ((fx= (car (vec-ref (car q) 0)) 0) (cons (vec '(0) (vec-ref (car q) 1) (vec-ref (car q) 2) (vec-ref (car q) 3) (vec-ref (car q) 4)) (gray-script (cdr q))))
+        (t (gray-script (cdr q)))))
+
+;; Smallest max-bytes that admits the row decoder: output, planes, and one MCU row of coefficients beside the fixed scratch.
+(def- row-need ((j str) (sc i64)) -> i64 (!io)
+  (let* ((lay (unwrap-ok (jpg/jpeg-probe-sof-layout j 16384 16384) "row layout")) (nf (jpg/jpegsoflayout-ncomp lay)) (mv (jpg/jpegsoflayout-max-v lay))
+         (bh (jpg/jpegsoflayout-comp-bh lay)) (w (jpg/jpegsoflayout-w lay)) (rows (fx/ (i64-vec-ref bh 0) mv)))
+    (fx+ (fx+ (fx* (fx* (jtg/jpeg-scaled-dim w sc) (jtg/jpeg-scaled-dim (jpg/jpegsoflayout-h lay) sc)) nf)
+              (jth/scaled-planes-bytes nf (jpg/jpegsoflayout-comp-h lay) (jpg/jpegsoflayout-comp-bw lay) bh (jpg/jpegsoflayout-max-h lay) sc))
+         (fx+ (jtg/tile-jpeg-scratch-bytes w mv) (fx+ (fx* 16 nf) (fx* 132 (fx/ (jpg/jpegsoflayout-total-blocks lay) rows)))))))
+
+;; Compares one progressive file with its baseline twin at 1/2, 1/4 and 1/8, with ample memory and with just enough for rows, and checks both limits.
+(def- check-rows ((prog str) (base str) (tag str)) -> i64 (!io)
+  (for-vals! sc (2 4 8)
+    (let* ((big (img/image-default-limits)) (need (row-need prog sc)) (low (img/image-limits-i64 16384 16384 268435456 need))
+           (t1 (cat tag " s" (str sc))) (ref (unwrap-ok (jth/jpeg-decode-scaled base sc big) (cat t1 " baseline")))
+           (pr (unwrap-ok (jth/jpeg-decode-scaled-work prog sc low 100000000) (cat t1 " rows"))) (spent (fx- 100000000 (cdr pr))))
+      (check (img/image-equal? ref (car pr)) (cat t1 " rows == baseline"))
+      (check (img/image-equal? ref (unwrap-ok (jth/jpeg-decode-scaled prog sc big) t1)) (cat t1 " ample == baseline"))
+      (check (img/image-equal? ref (unwrap-ok (jth/jpeg-decode-scaled-lenient (sub prog 0 (fx- (len prog) 2)) sc low) t1)) (cat t1 " lenient == baseline"))
+      (check-err-sub (jth/jpeg-decode-scaled (sub prog 0 (fx- (len prog) 2)) sc low) "missing EOI" (cat t1 " no EOI"))
+      ;; At 1/8, or with a single MCU row, the whole-frame decoder can need less than rows do.
+      (if (or (fx= sc 8) (fx< (img/image-height ref) (fx/ 17 sc))) 0
+        (check-err-sub (jth/jpeg-decode-scaled prog sc (img/image-limits-i64 16384 16384 268435456 (fx- need 1))) "memory" (cat t1 " need-1")))
+      (check-work-err (jth/jpeg-decode-scaled-work prog sc low (fx- spent 1)) (cat t1 " spent-1"))))
+  0)
+
+;; Runs both scripts over one frame.
+(def- check-row-frame ((w i64) (h i64) (h0 i64) (v0 i64) (nf i64) (dri i64) (dc i64)) -> i64 (!io)
+  (let* ((fx (make-rowfx w h h0 v0 nf dri dc)) (base (row-jpeg fx nil)) (tag (str (list w h h0 v0 nf dri dc))) (qs (row-scripts)))
+    (for-vals! i (0 1)
+      (check-rows (row-jpeg fx (if (fx= nf 1) (gray-script (nth i qs)) (nth i qs))) base (cat tag (if (fx= i 0) " A" " B")))))
+  0)
+
+;; Every progressive layout, odd sizes, restarts inside and at the end of MCU rows, and grayscale with padded sampling factors.
+(def- test-prog-rows-exact () -> i64 (!io)
+  (run-cases! check-row-frame
+    (65 41 2 2 3 0 60)
+    (65 41 2 2 3 5 60)
+    (33 50 1 1 3 0 60)
+    (33 50 1 1 3 7 60)
+    (49 20 2 1 3 4 60)
+    (17 49 1 2 3 3 60)
+    (70 17 4 1 3 1 60)
+    (43 37 1 1 1 0 60)
+    (43 37 2 2 1 6 60)
+    (1 1 2 2 3 0 60)))
+
+;; Builds a w x h gray file of four blocks whose first restart interval of k=1 is one end-of-band run (bits: '0' then the run's low bit) and whose second sets k=1.
+(def- eob-over-rst ((w i64) (h i64) (run-bits i64)) -> str
+  (cat (bytes-of '(255 216)) (jpg-dqt16) (jpg-dht-1 0) (jpg-dht 16 '(1 1) '(16 1)) (jpg-dri 2) (jpg-sof 194 w h '(1 1 17 0))
+       (jpg-sos '(1 1 0 0 0 0)) (bytes-of '(0 255 208 0)) (jpg-sos '(1 1 0 1 1 3)) (bytes-byte run-bits) (bytes-of '(255 208 183 255 217))))
+
+;; Missing refinement and AC scans, DC sums past 16 bits, and a stray restart that the framing check of dropped AC refuses.
+(def- test-prog-rows-odd () -> i64 (!io)
+  (let* ((big (img/image-default-limits)) (fx (make-rowfx 65 41 2 2 3 0 60)) (qa (nth 0 (row-scripts)))
+         (cut (row-jpeg fx (list (nth 0 qa) (nth 1 qa) (nth 2 qa)))) (wide (row-jpeg (make-rowfx 900 40 2 2 3 57 700) qa))
+         (f422 (make-rowfx 49 20 2 1 3 4 60)) (j422 (row-jpeg f422 qa)) (body (sub j422 0 (fx- (len j422) 2)))
+         (exact (unwrap-ok (jth/jpeg-decode-scaled (eob-over-rst 16 16 63) 2 big) "run of 2")) (over (unwrap-ok (jth/jpeg-decode-scaled (eob-over-rst 16 16 127) 2 big) "run of 3"))
+         (stray (cat body (bytes-of '(255 215 255 217)))))
+    (check (and (img/image-equal? exact over) (not (fx= (img/image-byte-at exact 32) (img/image-byte-at exact 35)))) "restart ends an end-of-band run that is too long")
+    ;; Whole-frame and row decoding must agree where no baseline twin exists.
+    (for-vals! sc (2 4)
+      (for-vals! j (cut wide)
+        (check (img/image-equal? (unwrap-ok (jth/jpeg-decode-scaled j sc big) "odd ample")
+                                 (unwrap-ok (jth/jpeg-decode-scaled j sc (img/image-limits-i64 16384 16384 268435456 (row-need j sc))) "odd rows"))
+               (cat "odd rows == ample s" (str sc)))))
+    (for-vals! sc (2 8)
+      (check (img/image-equal? (unwrap-ok (jth/jpeg-decode-scaled j422 sc big) "422") (unwrap-ok (jth/jpeg-decode-scaled stray sc big) "stray RST"))
+             (cat "stray RST keeps the tolerant result s" (str sc))))
+    ;; The framing attempt charges through EOF, even for bytes beyond the EOI found by the retry.
+    (check (fx= (fx- (row-spent (cat stray (rep-byte 1000 0)) 8) (row-spent stray 8)) 1000) "failed dropped scan charges trailing bytes")
+    ;; A walk or attempt that gives up is charged. Each walk pays for the new DHT marker and its bytes.
+    ;; The initial geometry probe skips the table definitions, and each subsequent walk pays 2336 per table.
+    (let* ((more (jpg-seg 196 (rep-str (cat (bytes-byte 16) (cat (bytes-byte 1) (rep-byte 16 0))) 50 (strbuf-new 1000)))) (marker (fx+ (len more) (jpg/jpeg-marker-work))) (walk (fx+ (fx* 50 2336) marker))
+           (put (lambda ((j str)) -> str (cat (sub j 0 2) (cat more (sub j 2 (len j)))))))
+      (check (fx= (fx- (row-spent (funcall put j422) 8) (row-spent j422 8)) (fx+ marker walk)) "tables at 1/8, one walk")
+      (check (fx= (fx- (row-spent (funcall put stray) 8) (row-spent stray 8)) (fx+ marker (fx* 2 walk))) "tables at 1/8 after a stray RST, two walks")
+      (check (fx= (fx- (row-spent (funcall put wide) 4) (row-spent wide 4)) (fx+ marker walk)) "tables at 1/4 by rows")
+      ;; At 1/2 these DC values leave the range of the SIMD IDCT, so the whole-frame decoder gives up at the very end; without SIMD it does at the header.
+      (check (fx= (fx- (cdr (unwrap-ok (jth/jpeg-decode-scaled-work wide 2 big 536870912) "wide")) (cdr (unwrap-ok (jth/jpeg-decode-scaled-work (funcall put wide) 2 big 536870912) "wide with tables")))
+                  (fx+ marker (fx* 2 walk))) "tables at 1/2 after a whole-frame attempt")))
+  0)
+
+;; Every prefix of a file must fail in strict mode, at full and at row memory.
+(def- check-prefixes ((j str) (n i64) (low img/ImageLimits)) -> i64 (!io)
+  (if (fx< n 1) 0
+    (let ((s (sub j 0 n)))
+      (for-vals! sc (2 8)
+        (check-err (jth/jpeg-decode-scaled s sc (img/image-default-limits)) (cat "prefix " (str n)))
+        (check-err (jth/jpeg-decode-scaled s sc low) (cat "prefix rows " (str n))))
+      (check-prefixes j (fx- n 1) low))))
+
+;; Emits one AC first pass and al refinements for each k in lo..hi, all empty blocks.
+(def- empty-ac-scans ((lo i64) (hi i64) (al i64)) -> str
+  (if (fx> lo hi) ""
+    (cat (jpg-sos (list 1 1 0 lo lo (if (fx= al 3) 3 (fx+ (fxshl (fx+ al 1) 4) al)))) (bytes-of '(0))
+         (if (fx> al 0) (empty-ac-scans lo hi (fx- al 1)) (empty-ac-scans (fx+ lo 1) hi 3)))))
+
+;; Work that decoding j at 1/2 takes under row memory.
+(def- row-spent ((j str) (sc i64)) -> i64 (!io)
+  (fx- 536870912 (cdr (unwrap-ok (jth/jpeg-decode-scaled-work j sc (img/image-limits-i64 16384 16384 268435456 (row-need j sc)) 536870912) "row work"))))
+
+;; The price of a scan: 128 per MCU row, a price per block that depends on the kind of scan and its band, and a price per entropy byte.
+(def- test-prog-rows-prices () -> i64 (!io)
+  (let* ((head (cat (jpg-std-hdr t) (jpg-sof 194 64 40 '(1 1 17 0)) (jpg-sos '(1 1 0 0 0 1)) (rep-byte 5 0))) (eoi (bytes-of '(255 217)))
+         (first (cat (jpg-sos '(1 1 0 1 63 1)) (rep-byte 5 0))) (base (row-spent (cat head eoi) 2)) (with-ac (row-spent (cat head (cat first eoi)) 2))
+         (rows (fx* 5 128)) (sos (fx+ 10 (jpg/jpeg-marker-work))))
+    ;; 40 blocks in 5 rows. One zero byte codes 8 empty blocks, and bytes after the last block cost the same as the ones before it.
+    (check (fx= (fx- with-ac base) (fx+ (fx+ rows sos) (fx+ (fx* 40 4) (fx* 5 40)))) "price of a first AC scan")
+    (check (fx= (fx- (row-spent (cat head (cat first (cat (jpg-sos '(1 1 0 1 63 16)) (cat (rep-byte 5 0) eoi)))) 2) with-ac)
+                (fx+ (fx+ rows sos) (fx+ (fx* 40 54) (fx* 5 32)))) "price of a refinement scan")
+    (check (fx= (fx- (row-spent (cat head (cat first (cat (jpg-sos '(1 1 0 1 63 16)) (cat (rep-byte 905 0) eoi)))) 2) with-ac)
+                (fx+ (fx+ rows sos) (fx+ (fx* 40 54) (fx* 905 32)))) "price of refinement bytes")
+    (check (fx= (fx- (row-spent (cat head (cat first (cat (jpg-sos '(1 1 0 1 63 16)) (cat (rep-byte 5 0) (cat (bytes-of '(255 208)) (cat (rep-byte 898 0) eoi)))))) 2)
+                     with-ac)
+                (fx+ (fx+ rows sos) (fx+ (fx* 40 54) (fx* 905 32)))) "bytes after a stray restart marker cost the same")
+    (check (fx= (fx- (row-spent (cat head (cat (jpg-sos '(1 1 0 0 0 16)) (cat (rep-byte 5 0) eoi))) 2) base)
+                (fx+ (fx+ rows sos) (fx+ (fx* 40 8) (fx* 5 8)))) "price of a DC scan")
+    ;; At 1/8 a clean end is enough for a scan that no pixel uses. Without EOI the AC must decode, and one byte is too short for 40 blocks.
+    (let* ((last (cat (jpg-sos '(1 1 0 0 0 16)) (rep-byte 5 0))) (j (cat head (cat (jpg-sos '(1 1 0 1 63 0)) (cat (rep-byte 1 0) last)))) (big (img/image-default-limits)))
+      (unwrap-ok (jth/jpeg-decode-scaled-lenient (cat j eoi) 8 big) "short dropped scan")
+      (check-err-sub (jth/jpeg-decode-scaled-lenient (cat j (bytes-of '(255 66))) 8 big) "truncated" "short dropped scan without EOI")
+      (unwrap-ok (jth/jpeg-decode-scaled-lenient (cat head (cat (jpg-sos '(1 1 0 1 63 0)) (cat (rep-byte 5 0) (cat last (bytes-of '(255 66)))))) 8 big) "full dropped scan without EOI"))
+    ;; At 1/8 the AC of this layout is dropped: only its bytes count, and a block renders for 8 instead of 64.
+    (check (fx= (fx- (row-spent (cat head (cat first eoi)) 8) (row-spent (cat head eoi) 8)) (fx+ sos 5)) "price of a dropped scan")
+    (check (fx= (fx- base (row-spent (cat head eoi) 8)) (fx+ (fx* 40 56) (fx- (fx* 32 20) (fx* 8 5)))) "price of rendering")
+    ;; Rows and blocks are priced before the bytes are counted, so little work says so even where the scan is too short. Rendering takes 3200 of base.
+    (let ((short (cat head (cat (jpg-sos '(1 1 0 1 63 1)) (cat (rep-byte 1 0) eoi)))))
+      (check-err-sub (jpg/jpeg-index-prog short 16384 16384 1000000 536870912 5) "truncated entropy-coded scan" "index rejects short scan")
+      (check-err-sub (jth/jpeg-decode-scaled short 2 (img/image-default-limits)) "truncated" "short scan")
+      (check-work-err (jth/jpeg-decode-scaled-work short 2 (img/image-limits-i64 16384 16384 268435456 (row-need short 2)) (fx- base 3000)) "short scan with little work")))
+  ;; Chroma AC at 1/8 is read only where luma has twice the lines in both directions.
+  (run-cases! check-chroma-price (2 1 nil) (1 2 nil) (4 1 nil) (1 1 nil) (2 2 t))
+  0)
+
+;; Price of one empty chroma AC scan at 1/8, with 8 entropy bytes or full kept-scan work beside the SOS.
+(def- check-chroma-price ((h0 i64) (v0 i64) (kept bool)) -> i64 (!io)
+  (let* ((head (cat (jpg-std-hdr t) (jpg-sof 194 64 32 (list 3 1 (fx+ (fxshl h0 4) v0) 0 2 17 0 3 17 0)) (jpg-sos '(3 1 0 2 0 3 0 0 0 0)) (rep-byte 16 0)))
+         (eoi (bytes-of '(255 217))) (rows (cdiv 32 (fxshl v0 3))) (blks (fx* rows (cdiv 64 (fxshl h0 3)))))
+    (check (fx= (fx- (row-spent (cat head (cat (jpg-sos '(1 2 0 1 63 0)) (cat (rep-byte 8 0) eoi))) 8) (row-spent (cat head eoi) 8))
+                (fx+ (fx+ 10 (jpg/jpeg-marker-work)) (if kept (fx+ (fx* 128 rows) (fx+ (fx* blks 4) (fx* 8 40))) 8)))
+           (cat "price of chroma AC at 1/8 " (str (list h0 v0))))))
+
+;; Marker search from offset 0 with lim, the last offset that the work pays for, and rw fill bytes.
+(def- check-stop ((d (list i64)) (lim i64) (rw i64) (want i64)) -> i64 (!io)
+  (let ((s (bytes-of d)))
+    (check (fx= (jscan/scan-stop s 0 (len s) lim rw) want) (cat "scan stop " (str (list d lim rw want))))))
+
+;; The end of a scan is found past stuffing, fill bytes, TEM and restart markers, and never past what the work pays for.
+(def- test-prog-scan-stop () -> i64 (!io)
+  ;; Table segments after the image: an empty DQT or DHT is fine, an empty DRI is not.
+  (for-vals! mk (219 196)
+    (check (match (jpg/jpeg-check-table-seg mk "" 0 0 7) ((res/Ok rw) (fx= rw 7)) ((res/Err _) nil)) (cat "empty table segment " (str mk))))
+  (check-err-sub (jpg/jpeg-check-table-seg 221 "" 0 0 7) "DRI" "empty DRI")
+  (run-cases! check-stop
+    ('(1 2 3 255 217) 99 99 3)
+    ('(1 2 3 255 217) 3 99 3)
+    ('(1 2 3 255 217) 2 99 -3)
+    ('(1 255 0 2 255 218) 99 99 4)
+    ('(1 255 1 2 255 218) 99 99 4)
+    ('(1 255 208 2 255 215 255 196) 99 99 6)
+    ('(1 255 208 2 255 215 255 196) 5 99 -3)
+    ('(1 255 255 255 217) 99 99 1)
+    ('(1 255 255 255 217) 99 4 1)
+    ('(1 255 255 255 217) 99 3 -3)
+    ('(1 2 3) 99 99 3)
+    ('(1 2 255) 99 99 3)
+    ('(1 2 3 4) 2 99 -3)
+    ('(1 2 3 4) 3 99 -3)
+    ('(255 255 255 255) 1 99 -3))
+  (let ((j (cat (jpg-std-hdr t) (jpg-sof 194 8 8 '(1 1 17 0)) (jpg-sos '(1 1 0 0 0 0)) (bytes-byte 0)
+                (jpg-sos '(1 1 0 1 63 0)) (rep-byte 2000 255))))
+    (check-work-err (jpg/jpeg-index-prog j 16384 16384 1000000 8000 7) "index runs out of work in fill bytes at EOF")
+    (check-work-err (jth/jpeg-decode-scaled-work j 2 (img/image-default-limits) 15000) "strict thumbnail runs out of work in fill bytes at EOF"))
+  0)
+
+;; Number of nonempty tables in a vector.
+(def- filled ((v (vec i64-vec)) (i i64) (n i64)) -> i64
+  (if (fx>= i (len v)) n (filled v (fx+ i 1) (if (fx> (len (vec-ref v i)) 0) (fx+ n 1) n))))
+
+;; Checks the listed scans against what each must hold: bytes so far, DC tables and AC tables.
+(def- check-held ((q (list jscan/RowScan)) (want (list (tuple i64 i64 i64))) (tag str)) -> i64 (!io)
+  (if (null q) (check (null want) (cat tag " scan count"))
+    (let* ((s (car q)) (x (jscan/rowscan-ctx s)) (w (car want))
+           (got (list (jscan/rowscan-held s) (filled (jscan/scanctx-dc-tabs x) 0 0) (filled (jscan/scanctx-ac-tabs x) 0 0) (filled (jscan/scanctx-qts x) 0 0))))
+      (check (equal got (list (vec-ref w 0) (vec-ref w 1) (vec-ref w 2) 0)) (cat tag (cat " holds " (str got))))
+      (check-held (cdr q) (cdr want) tag))))
+
+;; Lists the scans of j with mwb bytes for them.
+(def- index ((j str) (mwb i64)) -> jpg/JpegProgParsed (!io) (unwrap-ok (jpg/jpeg-index-prog j 16384 16384 mwb 536870912 5) "index"))
+
+;; A listed scan holds the tables that it reads and no other. An AC table counts once however many scans read it, a DC table once per component, and eight tables stay free for the walk.
+(def- test-prog-scans-hold () -> i64 (!io)
+  (let* ((sof (jpg-sof 194 16 16 '(3 1 33 0 2 17 0 3 17 0))) (eoi (bytes-of '(255 217))) (z2 (rep-byte 2 0))
+         (head (cat (bytes-of '(255 216)) (cat (jpg-dqt16) (cat (jpg-dht-1 0) (cat (jpg-dht-1 1) (cat (jpg-dht-1 2) (cat (jpg-dht-1 16) (cat (jpg-dht-1 17) sof))))))))
+         ;; Interleaved DC with tables 0, 1, 1; its refinement; AC with table 0, again, with table 1, and with a table 0 sent again.
+         (j (cat head (cat (cat (jpg-sos '(3 1 0 2 16 3 16 0 0 1)) z2) (cat (cat (jpg-sos '(3 1 0 2 16 3 16 0 0 16)) z2) (cat (cat (jpg-sos '(1 1 0 1 5 0)) z2)
+              (cat (cat (jpg-sos '(1 2 0 1 5 0)) z2) (cat (cat (jpg-sos '(1 3 1 1 5 0)) z2) (cat (jpg-dht-1 16) (cat (cat (jpg-sos '(1 3 0 6 9 0)) z2) eoi)))))))))
+         (all (index j 1000000)))
+    (check-held (jpg/jpegprogparsed-scans all) (list (vec 57184 2 0) (vec 58208 0 0) (vec 82592 0 4) (vec 83616 0 4) (vec 108000 0 4) (vec 132384 0 4)) "shared tables")
+    (check (fx= (jpg/jpegprogparsed-stop all) 0) "index with room")
+    ;; One byte less than the last scan needs. The bound of 393216 for any progressive work is above it, so pad with scans of their own.
+    (let* ((pad (cat (sub j 0 (fx- (len j) 2)) (cat (fresh-scans 10 25) eoi))) (need (fx+ (fx+ 132384 (fx* 16 24384)) 149760)))
+      (check (fx= (jpg/jpegprogparsed-stop (index pad need)) 0) "index with just enough room")
+      (check (fx= (jpg/jpegprogparsed-stop (index pad (fx- need 1))) 2) "index one byte short")))
+  0)
+
+;; One empty AC scan of component 1 for each k in lo..hi, each after a table of its own.
+(def- fresh-scans ((lo i64) (hi i64)) -> str
+  (if (fx> lo hi) "" (cat (jpg-dht-1 16) (cat (jpg-sos (list 1 1 0 lo lo 0)) (cat (rep-byte 2 0) (fresh-scans (fx+ lo 1) hi))))))
+
+;; Minimum memory for the whole renderer on the standard sampling layouts below.
+(def- whole-need ((lay jpg/JpegSofLayout) (sc i64)) -> i64
+  (let* ((w (jpg/jpegsoflayout-w lay)) (h (jpg/jpegsoflayout-h lay)) (nf (jpg/jpegsoflayout-ncomp lay))
+         (mv (jpg/jpegsoflayout-max-v lay)) (bhs (jpg/jpegsoflayout-comp-bh lay)) (blocks (jpg/jpegsoflayout-total-blocks lay))
+         (out (fx* (fx* (jtg/jpeg-scaled-dim w sc) (jtg/jpeg-scaled-dim h sc)) nf))
+         (planes (jth/scaled-planes-bytes nf (jpg/jpegsoflayout-comp-h lay) (jpg/jpegsoflayout-comp-bw lay) bhs (jpg/jpegsoflayout-max-h lay) sc))
+         (row (fx* 128 (fx/ blocks (fx/ (i64-vec-ref bhs 0) mv)))))
+    (fx+ (fx+ (jtg/tile-jpeg-scratch-bytes w mv) (fx* 16 nf)) (fx+ (fx* 132 blocks) (fx+ out (fx+ planes row))))))
+
+;; Files whose scans hold too many tables for rows decode with whole planes: the same pixels as the baseline twin, from the memory that these need.
+(def- check-row-whole ((w i64) (h i64) (h0 i64) (v0 i64) (nf i64) (dri i64)) -> i64 (!io)
+  (let* ((fx (make-rowfx w h h0 v0 nf dri 60)) (q (nth 1 (row-scripts))) (prog (row-jpeg-tabs fx q t)) (base (row-jpeg fx nil))
+         (lay (unwrap-ok (jpg/jpeg-probe-sof-layout prog 16384 16384) "whole layout")) (scans (len (jpg/jpegprogparsed-scans (index prog 100000000)))))
+    (for-vals! sc (2 4)
+      (let* ((tag (cat "whole " (str (list w h h0 v0 nf dri sc)))) (big (img/image-default-limits)) (ref (unwrap-ok (jth/jpeg-decode-scaled base sc big) tag))
+             (need (whole-need lay sc)) (no-eoi (sub prog 0 (fx- (len prog) 2)))
+             (low (img/image-limits-i64 16384 16384 268435456 need)))
+        (check (fx> (fx* scans 24384) (fx+ (fx- need (row-need prog sc)) 243456)) (cat tag " rows have no room"))
+        (check (img/image-equal? ref (unwrap-ok (jth/jpeg-decode-scaled prog sc low) tag)) (cat tag " == baseline"))
+        (check (img/image-equal? ref (unwrap-ok (jth/jpeg-decode-scaled-lenient no-eoi sc low) tag)) (cat tag " lenient"))
+        (check-err-sub (jth/jpeg-decode-scaled-lenient no-eoi sc (img/image-limits-i64 16384 16384 268435456 (fx- need 1))) "memory" (cat tag " need-1"))
+        (let ((spent (fx- 100000000 (cdr (unwrap-ok (jth/jpeg-decode-scaled-work prog sc low 100000000) tag)))))
+          (check-work-err (jth/jpeg-decode-scaled-work prog sc low (fx- spent 1)) (cat tag " spent-1")))))
+    ;; At 1/8 only a file without a clean end needs all of its scans, and then their tables have no room either.
+    (let ((low (img/image-limits-i64 16384 16384 268435456 (whole-need lay 8))))
+      (check (img/image-equal? (unwrap-ok (jth/jpeg-decode-scaled base 8 (img/image-default-limits)) "whole s8")
+                               (unwrap-ok (jth/jpeg-decode-scaled-lenient (sub prog 0 (fx- (len prog) 2)) 8 low) "whole s8 lenient"))
+             (cat "whole s8 lenient " (str (list w h h0 v0 nf dri))))))
+  0)
+
+;; Single-coefficient scans with distinct tables, including the refinement of a previously empty band.
+(def- tall-scans ((ci i64) (k i64) (approx i64) (entropy str) (sb !strbuf)) -> str
+  (if (fx> k 63) (strbuf-to-str sb)
+    (tall-scans ci (fx+ k 1) approx entropy
+                (strbuf-push-str! sb (cat (jpg-dht-1 16) (jpg-sos (list 1 ci 0 k k approx)) entropy)))))
+
+;; 253 scans force a fallback at the old whole-plane limit. A separate work budget isolates memory admission.
+(def- test-prog-whole-tall () -> i64 (!io)
+  (let* ((luma (rep-byte 4000 0)) (chroma (rep-byte 1000 0))
+         (j (cat (jpg-std-hdr t) (jpg-sof 194 128 16000 '(3 1 34 0 2 17 0 3 17 0))
+                 (jpg-sos '(3 1 0 2 0 3 0 0 0 0)) (rep-byte 6000 0)
+                 (tall-scans 1 1 1 luma (strbuf-new 260000)) (tall-scans 1 1 16 luma (strbuf-new 260000))
+                 (tall-scans 2 1 0 chroma (strbuf-new 66000)) (tall-scans 3 1 0 chroma (strbuf-new 66000))))
+         (low (img/image-limits-i64 16384 16384 268435456 8303664)) (work 2000000000))
+    (check-err-sub (jth/jpeg-decode-scaled-work-lenient j 2 low work t) "progressive working memory budget exceeded" "tall whole planes exceed 8.3 MB")
+    (check-img-dims (car (unwrap-ok (jth/jpeg-decode-scaled-work-lenient j 2 (img/image-default-limits) work t) "tall with room")) 64 8000 3 "tall with room")))
+
+;; Whole planes over the layouts and restarts, and many scans in one megabyte, with one table for all and with one for each.
+(def- test-prog-rows-whole () -> i64 (!io)
+  (run-cases! check-row-whole
+    (33 50 1 1 3 0)
+    (49 20 2 1 3 4)
+    (17 49 1 2 3 3)
+    (70 17 4 1 3 1)
+    (65 41 2 2 3 5))
+  (let* ((head (cat (jpg-std-hdr t) (cat (jpg-sof 194 16 16 '(3 1 33 0 2 17 0 3 17 0)) (cat (jpg-sos '(3 1 0 2 0 3 0 0 0 0)) (rep-byte 2 0))))) (eoi (bytes-of '(255 217)))
+         (mb (img/image-limits-i64 16384 16384 268435456 1000000)) (big (img/image-default-limits)))
+    (for-vals! sc (2 4 8)
+      (for-vals! j ((cat head (cat (empty-ac-scans 1 40 3) eoi)) (cat head (cat (fresh-scans 1 63) eoi)))
+        (check (img/image-equal? (unwrap-ok (jth/jpeg-decode-scaled j sc mb) "many scans in 1 MB") (unwrap-ok (jth/jpeg-decode-scaled j sc big) "many scans"))
+               (cat "many scans in 1 MB s" (str sc)))))
+    ;; Whole planes come after two walks that gave up: the SIMD decoder at the header, since it does not take this layout, and rows for want of room.
+    ;; The geometry probe and the three walks each pay for the DHT marker and bytes. The walks also build fifty tables.
+    ;; Rendering charges each component of the scaled output.
+    (let* ((j (cat head (cat (fresh-scans 1 63) eoi))) (tabs (jpg-seg 196 (rep-str (cat (bytes-byte 16) (cat (bytes-byte 1) (rep-byte 16 0))) 50 (strbuf-new 1000))))
+           (marker (fx+ (len tabs) (jpg/jpeg-marker-work)))
+           (used (lambda ((d str) (sc i64)) -> i64 (match (jth/jpeg-decode-scaled-work d sc mb 536870912) ((res/Ok pr) (fx- 536870912 (cdr pr))) ((res/Err _) -1)))))
+      (check (fx= (fx- (funcall used (cat (sub j 0 2) (cat tabs (sub j 2 (len j)))) 2) (funcall used j 2)) (fx+ marker (fx* 3 (fx+ marker (fx* 50 2336))))) "whole planes pay for the walks before")
+      (check (fx= (fx- (funcall used j 2) (funcall used j 4)) (fx- (fx* 64 3) (fx* 16 3))) "whole planes pay for rendering")))
+  0)
+
+;; A scan of zero bits that changes nothing: Ah=1, Al=0 over the whole band of component ci, n blocks, with restarts. A block is '0' symbols and
+;; '0' correction bits. The symbol is EOB (0) or ZRL (240), and a ZRL that runs off the band is what the native decoder refuses.
+(def- idle-refine ((ci i64) (sym i64) (n i64) (dri i64) (i i64) (sb !strbuf)) -> str
+  (let ((m
+          (cond
+            ((fx= dri 0) n)
+            ((fx< dri (fx- n i)) dri)
+            (t (fx- n i)))))
+    (if (fx>= i n) (cat (jpg-dht 16 '(1) (list sym)) (cat (jpg-sos (list 1 (fx+ ci 1) 0 1 63 16)) (strbuf-to-str sb)))
+      (let (((s1 !strbuf) (strbuf-push-str! sb (rep-byte (fx* 9 m) 0))))
+        (idle-refine ci sym n dri (fx+ i m)
+                     (if (fx>= (fx+ i m) n) s1 (strbuf-push-byte! (strbuf-push-byte! s1 255) (fx+ 208 (fxand (fx/ i dri) 7)))))))))
+
+;; Files that the native AC decoder refuses take a second, scalar pass: the same pixels, three times the scan work, and no pass without the work.
+;; Hosts without that decoder make one scalar pass at the usual price.
+;; At 1/8 only 4:2:0 still reads chroma AC.
+(def- check-row-refused ((w i64) (h i64) (h0 i64) (v0 i64) (nf i64) (dri i64)) -> i64 (!io)
+  (let* ((fx (make-rowfx w h h0 v0 nf dri 60)) (q (nth 0 (row-scripts))) (ci (fx- (if (fx= nf 1) 1 2) 1)) (g (gray-script q))
+         ;; Everything but the last refinement of component ci.
+         (cut (row-jpeg fx (if (fx= nf 1) (list (nth 0 g) (nth 1 g) (nth 2 g) (nth 3 g) (nth 4 g))
+                             (list (nth 0 q) (nth 1 q) (nth 2 q) (nth 3 q) (nth 4 q) (nth 5 q) (nth 6 q) (nth 7 q) (nth 9 q)))))
+         (body (sub cut 0 (fx- (len cut) 2))) (n (fx* (cdiv w (if (fx= nf 1) 8 (fxshl h0 3))) (cdiv h (if (fx= nf 1) 8 (fxshl v0 3))))) (eoi (bytes-of '(255 217)))
+         (eob (cat body (cat (idle-refine ci 0 n dri 0 (strbuf-new 1024)) eoi))) (zrl (cat body (cat (idle-refine ci 240 n dri 0 (strbuf-new 1024)) eoi))))
+    (for-vals! sc (2 4 8)
+      (let* ((tag (cat "refused " (str (list w h h0 v0 nf dri sc)))) (low (img/image-limits-i64 16384 16384 268435456 (row-need cut sc)))
+             (ref (unwrap-ok (jth/jpeg-decode-scaled cut sc low) tag)) (a (unwrap-ok (jth/jpeg-decode-scaled-work eob sc low 100000000) tag))
+             (b (unwrap-ok (jth/jpeg-decode-scaled-work zrl sc low 100000000) tag)) (spent (fx- 100000000 (cdr b))))
+        (check (and (img/image-equal? ref (car a)) (img/image-equal? ref (car b))) (cat tag " pixels"))
+        ;; With room for whole planes the SIMD decoder of 4:2:0 fails in that scan first, and pays for all bytes up to the end of the input.
+        (if (or (fx= sc 8) (fx= h0 1) (fx= v0 1) (not (jcol/prog-idct-r5-hw-ok?))) 0
+          (let ((left (lambda ((j str)) -> i64 (cdr (unwrap-ok (jth/jpeg-decode-scaled-work j sc (img/image-default-limits) 100000000) tag)))))
+            (check (fx= (fx- (funcall left zrl) (funcall left (cat zrl (rep-byte 1000 0)))) 1000) (cat tag " failed scan is charged to the end"))))
+        (if (and (fx= sc 8) (or (fx= h0 1) (fx= v0 1))) 0
+          (progn
+            (check (if (jcol/prog-ac-r5-hw-ok?) (fx> spent (fx* 2 (fx- 100000000 (cdr a)))) (fx= (cdr a) (cdr b))) (cat tag " second pass is charged"))
+            (check-work-err (jth/jpeg-decode-scaled-work zrl sc low (fx- spent 1)) (cat tag " spent-1")))))))
+  0)
+
+;; One row of two 8x8 blocks, each its own restart interval, with coefficient 1 set. In the refinement, block 0 adds a bit to it after the symbol
+;; in ref0: EOB ('0', byte 127) or a ZRL that runs off the band ('10', byte 191). Only the first interval is refused.
+(def- refused-once ((ref0 i64)) -> str
+  (cat (bytes-of '(255 216)) (jpg-dqt16) (jpg-dht-1 0) (jpg-dht 16 '(1 1) '(1 0)) (jpg-dri 1) (jpg-sof 194 16 8 '(1 1 17 0))
+       (jpg-sos '(1 1 0 0 0 0)) (bytes-of '(0 255 208 0)) (jpg-sos '(1 1 0 1 2 1)) (bytes-of '(111 255 208 111))
+       (jpg-dht 16 '(1 1) '(0 240)) (jpg-sos '(1 1 0 1 2 16)) (bytes-byte ref0) (bytes-of '(255 208 127 255 217))))
+
+;; Four 8x8 blocks whose only AC symbol (run 0, size 1) has a code of 2 or 10 bits, then a refinement that the native decoder refuses.
+(def- one-coef ((long bool)) -> str
+  (cat (bytes-of '(255 216)) (jpg-dqt16) (jpg-dht-1 0) (jpg-dht 16 (if long '(1 0 0 0 0 0 0 0 0 1) '(1 1)) '(0 1)) (jpg-sof 194 32 8 '(1 1 17 0))
+       (jpg-sos '(1 1 0 0 0 0)) (bytes-of '(0)) (jpg-sos '(1 1 0 1 1 1)) (bytes-of (if long '(128 48 6 0 192 31) '(182 223)))
+       (jpg-dht 16 '(1) '(240)) (jpg-sos '(1 1 0 1 1 16)) (bytes-of '(0 255 217))))
+
+;; Adds an idle refinement of k=2 to eob-over-rst, coded with symbol sym: a ZRL sends the whole file through the scalar pass.
+(def- eob-over-rst-with ((w i64) (h i64) (run-bits i64) (sym i64)) -> str
+  (let ((j (eob-over-rst w h run-bits)))
+    (cat (sub j 0 (fx- (len j) 2)) (jpg-dht-1 16) (jpg-sos '(1 1 0 2 2 1)) (bytes-of '(0 255 208 0))
+         (jpg-dht 16 '(1) (list sym)) (jpg-sos '(1 1 0 2 2 16)) (bytes-of '(0 255 208 0 255 217)))))
+
+;; Runs the refusal check over layouts, restarts inside MCU rows, and grayscale.
+(def- test-prog-rows-refused () -> i64 (!io)
+  (let* ((big (img/image-default-limits)) (once (unwrap-ok (jth/jpeg-decode-scaled (refused-once 191) 2 big) "refused once"))
+         (clean (unwrap-ok (jth/jpeg-decode-scaled (refused-once 127) 2 big) "not refused")))
+    (check (and (img/image-equal? once clean) (not (fx= (img/image-byte-at clean 0) (img/image-byte-at clean 3)))) "a refusal in one restart interval counts")
+    (let ((long (unwrap-ok (jth/jpeg-decode-scaled (one-coef t) 2 big) "10-bit code")))
+      (check (and (img/image-equal? long (unwrap-ok (jth/jpeg-decode-scaled (one-coef nil) 2 big) "2-bit code"))
+                  (not (fx= (img/image-byte-at long 0) (img/image-byte-at long 3)))) "a 10-bit code is not an end of band"))
+    (check (or (not (jcol/prog-idct-r5-hw-ok?)) (jcol/prog-ac-r5-hw-ok?)) "hosts with the SIMD IDCT use the native AC decoder")
+    ;; The restart falls between two MCU rows, then inside one.
+    (for-vals! sym (0 240)
+      (check (and (img/image-equal? (unwrap-ok (jth/jpeg-decode-scaled (eob-over-rst-with 16 16 63 sym) 2 big) "run of 2, idle scan")
+                                    (unwrap-ok (jth/jpeg-decode-scaled (eob-over-rst-with 16 16 127 sym) 2 big) "run of 3, idle scan"))
+                  (img/image-equal? (unwrap-ok (jth/jpeg-decode-scaled (eob-over-rst-with 32 8 63 sym) 2 big) "run of 2 in a row")
+                                    (unwrap-ok (jth/jpeg-decode-scaled (eob-over-rst-with 32 8 127 sym) 2 big) "run of 3 in a row")))
+             (cat "restart ends an end-of-band run, last symbol " (str sym))))
+    ;; Two zero bytes leave enough lookahead for the scalar fast EOB count to overrun DRI=2 without the clamp.
+    (let* ((j (cat (jpg-std-hdr nil) (jpg-dht 16 '(1 1) '(0 1)) (jpg-dri 2) (jpg-sof 194 32 8 '(1 1 17 0))
+                   (jpg-sos '(1 1 0 0 0 0)) (bytes-of '(0 255 208 0))
+                   (jpg-sos '(1 1 0 1 1 0)) (bytes-of '(0 0 255 208 175 255 217))))
+           (full (unwrap-ok (jpg/jpeg-decode-image j) "single EOBs at a restart")))
+      (check (and (fx= (img/image-byte-at full 16) 131) (fx= (img/image-byte-at full 23) 125)) "one-block EOB count stops at restart"))
+    ;; Ten blocks in five rows: seven empty ones, coded as one run or one by one, then three with a coefficient.
+    (let* ((head (cat (bytes-of '(255 216)) (jpg-dqt16) (jpg-dht-1 0) (jpg-sof 194 16 40 '(1 1 17 0)) (jpg-sos '(1 1 0 0 0 0)) (bytes-of '(0 0))))
+           (run (cat head (jpg-dht 16 '(1 1) '(32 1)) (jpg-sos '(1 1 0 1 1 0)) (bytes-of '(118 223 255 217))))
+           (each (cat head (jpg-dht 16 '(1 1) '(0 1)) (jpg-sos '(1 1 0 1 1 0)) (bytes-of '(1 109 255 217))))
+           (full (unwrap-ok (jpg/jpeg-decode-image run) "run over rows, full")))
+      (check (and (img/image-equal? full (unwrap-ok (jpg/jpeg-decode-image each) "seven EOBs, full"))
+                  (not (fx= (img/image-byte-at full (fx- (fx* 16 40) 1)) (img/image-byte-at full (fx- (fx* 16 40) 8))))) "an end-of-band run crosses block rows, full")
+      ;; Also as a file that the native decoder refuses, so that the scalar one has to stop its count of EOBs at the end of each row.
+      (let* ((idle (cat (jpg-dht-1 16) (cat (jpg-sos '(1 1 0 2 2 1)) (cat (rep-byte 2 0) (cat (jpg-dht 16 '(1) '(240)) (cat (jpg-sos '(1 1 0 2 2 16)) (cat (rep-byte 2 0) (bytes-of '(255 217)))))))))
+             (ref (unwrap-ok (jth/jpeg-decode-scaled run 2 big) "run over rows")))
+        (for-vals! j (each (cat (sub run 0 (fx- (len run) 2)) idle) (cat (sub each 0 (fx- (len each) 2)) idle))
+          (check (img/image-equal? ref (unwrap-ok (jth/jpeg-decode-scaled j 2 big) "seven EOBs")) "an end-of-band run crosses block rows"))))
+    ;; The second pass costs the scans twice more and the rendering once more: 64 for each of two blocks and 32 pixels.
+    (let* ((j (refused-once 191)) (q (jpg/jpegprogparsed-scans (index j 1000000))) (price (fx+ (jscan/rowscan-price (nth 0 q)) (fx+ (jscan/rowscan-price (nth 1 q)) (jscan/rowscan-price (nth 2 q))))))
+      (check (fx= (fx- (row-spent j 2) (row-spent (refused-once 127) 2)) (if (jcol/prog-ac-r5-hw-ok?) (fx+ (fx* 2 price) (fx+ (fx* 2 64) 32)) 0)) "price of the second pass")))
+  (run-cases! check-row-refused
+    (65 41 2 2 3 0)
+    (65 41 2 2 3 5)
+    (33 50 1 1 3 7)
+    (17 49 1 2 3 3)
+    (70 17 4 1 3 1)
+    (43 37 1 1 1 6)))
+
+;; Truncation, a scan count that would pin too many tables, and work limits on files with very many empty scans.
+(def- test-prog-rows-hostile () -> i64 (!io)
+  (let* ((fx (make-rowfx 17 17 1 1 3 2 60)) (j (row-jpeg fx (nth 1 (row-scripts)))) (low (img/image-limits-i64 16384 16384 268435456 (row-need j 2)))
+         ;; One 8x8 block: DC then 4 scans for each of k=1..40, 161 in all. A lone '0' bit codes EOB.
+         (many (cat (jpg-std-hdr t) (jpg-sof 194 8 8 '(1 1 17 0)) (jpg-sos '(1 1 0 0 0 0)) (bytes-of '(0)) (empty-ac-scans 1 40 3) (bytes-of '(255 217))))
+         (need (row-need many 2)))
+    (check-prefixes j (fx- (len j) 1) low)
+    (check-img-dims (unwrap-ok (jth/jpeg-decode-scaled many 2 (img/image-limits-i64 16384 16384 268435456 need)) "161 scans") 4 4 1 "161 scans of one table fit where a row does")
+    (check-work-err (jth/jpeg-decode-scaled-work many 2 (img/image-default-limits) 9000) "161 empty scans are charged"))
+  0)
+
+;; Pins the added work of a repeated segment in the progressive marker walk.
+(def- check-prog-marker-edge ((head str) (seg str) (tail str) (msg str)) -> i64 (!io)
+  (let* ((count 300) (run (rep-str seg count (strbuf-new (fx* count (len seg)))))
+         (raw (cat head run tail))
+         (clean (unwrap-ok (jpg/jpeg-index-prog (cat head tail) 32 32 1000000 1000000 5) msg))
+         (edge (fx+ (fx- 1000000 (jpg/jpegprogparsed-rem-work clean)) (fx* count (fx+ (len seg) 256))))
+         (exact (unwrap-ok (jpg/jpeg-index-prog raw 32 32 1000000 edge 5) msg)))
+    (check (fx= (jpg/jpegprogparsed-rem-work exact) 0) (cat msg " spends exactly the marker work and bytes"))
+    (check-work-err (jpg/jpeg-index-prog raw 32 32 1000000 (fx- edge 1) 5) msg))
+  0)
+
+;; Small segments must exhaust dispatch work even when they carry no new decoder state.
+(def- test-marker-budget () -> i64 (!io)
+  (let* ((hdr (jpg-std-hdr t)) (soi (sub hdr 0 2)) (tabs (sub hdr 2 (len hdr)))
+         (dht (jpg-seg 196 "")) (eoi (bytes-of '(255 217))) (gray '(1 1 17 0))
+         (dc (cat (jpg-sof 194 8 8 gray) (jpg-sos '(1 1 0 0 0 0)) (bytes-byte 0)))
+         (ac (cat (jpg-sos '(1 1 0 1 63 0)) (bytes-byte 0) eoi))
+         (base (cat tabs (jpg-sof 192 8 8 gray) (jpg-sos '(1 1 0 0 63 0)) (bytes-byte 0) eoi))
+         (dhts (rep-str dht 300 (strbuf-new 1200)))
+         (clean (unwrap-ok (jpg/jpeg-parse-header (cat soi base) 32 32 1000000 1000000) "baseline header"))
+         (edge (fx+ (fx- 1000000 (cdr clean)) (fx* 300 (fx+ (len dht) 256))))
+         (raw (cat soi dhts base)))
+    (check-prog-marker-edge soi (jpg-dri 0) (cat tabs dc ac) "repeated unchanged DRI")
+    (check-prog-marker-edge soi (cat (bytes-byte 255) dht) (cat tabs dc ac) "fill-byte empty DHT")
+    (check-prog-marker-edge (cat hdr dc) dht ac "empty DHT between scans")
+    (check (fx= (cdr (unwrap-ok (jpg/jpeg-parse-header raw 32 32 1000000 edge) "empty DHT before baseline SOS")) 0)
+           "empty DHT before baseline SOS spends exactly the marker work and bytes")
+    (check-work-err (jpg/jpeg-parse-header raw 32 32 1000000 (fx- edge 1)) "baseline header work limit"))
+  0)
+
+;; Times indexing only, excluding fixture allocation, and requires exact remaining work.
+(def- dropped-ac-index-fast? ((raw str) (work i64)) -> bool (!io)
+  (let* ((start (sys-time-ns))
+         (parsed (unwrap-ok (jpg/jpeg-index-prog raw 8 8 1000000 work 13) "large dropped AC exact budget"))
+         (elapsed (fx- (sys-time-ns) start)))
+    (check (fx= (jpg/jpegprogparsed-rem-work parsed) 0) "large dropped AC spends the fill bytes and stuffed-pair work")
+    (fx< elapsed 40000000)))
+
+;; Drops a large AC scan at 1/8, covering bulk fill and the extra debit per stuffed pair.
+(def- test-dropped-ac-work () -> i64 (!io)
+  (let* ((head (cat (jpg-std-hdr t) (jpg-sof 194 8 8 '(1 1 17 0)) (jpg-sos '(1 1 0 0 0 0)) (bytes-byte 0)
+                    (jpg-sos '(1 1 0 1 63 0)) (bytes-byte 0)))
+         (eoi (bytes-of '(255 217)))
+         (nfill 8388608)
+         (nstuff 32768)
+         (fill (rep-byte nfill 255))
+         (stuff (rep-str (bytes-of '(255 0)) nstuff (strbuf-new (fx* 2 nstuff))))
+         (raw (cat head stuff fill eoi))
+         (budget 1000000)
+         (clean (unwrap-ok (jpg/jpeg-index-prog (cat head eoi) 8 8 1000000 budget 13) "clean dropped AC"))
+         (exact (fx+ (fx- budget (jpg/jpegprogparsed-rem-work clean)) (fx+ nfill (fx* 18 nstuff)))))
+    ;; Retry slow samples to tolerate preemption.
+    (check (or (dropped-ac-index-fast? raw exact) (dropped-ac-index-fast? raw exact) (dropped-ac-index-fast? raw exact))
+           "large dropped AC bulk fill exceeded 40 ms in three runs")
+    (check-work-err (jpg/jpeg-index-prog raw 8 8 1000000 (fx- exact 1) 13) "large dropped AC one unit short")
+    (check-work-err (jpg/jpeg-index-prog raw 8 8 1000000 (fx+ budget (len stuff)) 13) "large dropped AC stops inside fill"))
+  0)
+
+;; Missing EOI must not refund the extra work of framing the discarded AC scan.
+(def- test-dropped-ac-error-work () -> i64 (!io)
+  (let* ((head (cat (jpg-std-hdr t) (jpg-sof 194 16 8 '(1 1 17 0))
+                    (jpg-sos '(1 1 0 0 0 0)) (bytes-byte 0) (jpg-dri 1) (jpg-sos '(1 1 0 1 63 0))))
+         (plain (cat head (bytes-of '(1 255 208 1 1))))
+         (stuffed (cat head (bytes-of '(1 255 208 255 0))))
+         (work 1000000)
+         (lim (img/image-default-limits))
+         (plain-index (unwrap-ok (jpg/jpeg-index-prog plain 32 32 work work 13) "truncated plain AC index"))
+         (stuffed-index (unwrap-ok (jpg/jpeg-index-prog stuffed 32 32 work work 13) "truncated stuffed AC index"))
+         (plain-r5 (unwrap-ok (jpg/jpeg-try-prog-scaled-r5 plain 8 lim work) "truncated plain AC fallback"))
+         (stuffed-r5 (unwrap-ok (jpg/jpeg-try-prog-scaled-r5 stuffed 8 lim work) "truncated stuffed AC fallback")))
+    (check (and (fx= (jpg/jpegprogparsed-stop plain-index) 3) (fx= (jpg/jpegprogparsed-stop stuffed-index) 3)
+                (fx= (fx- (jpg/jpegprogparsed-rem-work plain-index) (jpg/jpegprogparsed-rem-work stuffed-index)) 16))
+           "dropped AC index error retains stuffing work")
+    (check (and (fx= (len (car plain-r5)) 0) (fx= (len (car stuffed-r5)) 0)
+                (fx= (fx- (cdr plain-r5) (cdr stuffed-r5)) 16))
+           "dropped AC fallback retains stuffing work"))
+  0)
+
+;; Builds a w x h 4:2:0 progressive file with flat content: two DC passes and one AC pass per component, all in zero bits.
+(def- flat-prog-420 ((w i64) (h i64)) -> str
+  (let* ((mcus (fx* (cdiv w 16) (cdiv h 16))) (dc (rep-byte (fx+ 1 (fx/ (fx* mcus 6) 8)) 0))
+         (ac (rep-byte (fx+ 1 (fx/ (fx* (cdiv w 8) (cdiv h 8)) 8)) 0)) (cac (rep-byte (fx+ 1 (fx/ mcus 8)) 0)))
+    (cat (jpg-std-hdr t) (jpg-sof 194 w h '(3 1 34 0 2 17 0 3 17 0)) (jpg-sos '(3 1 0 2 0 3 0 0 0 1)) dc
+         (jpg-sos '(1 1 0 1 63 0)) ac (jpg-sos '(1 2 0 1 63 0)) cac (jpg-sos '(1 3 0 1 63 0)) cac (jpg-sos '(3 1 0 2 0 3 0 0 0 16)) dc (bytes-of '(255 217)))))
+
+;; Phone-size progressive photos give thumbnails under the default limits, and one byte less than the admitted peak is refused.
+(def- test-prog-default-thumbs () -> i64 (!io)
+  (let ((lim (mt/tile-default-limits)) (p12 (flat-prog-420 4000 3000)) (p48 (flat-prog-420 8000 6000)))
+    (run-cases! check-frame-dims
+      ((unwrap-ok (mt/media-decode-thumbnail p12 256 256 t lim) "12 MP prog 256") 256 192 "12 MP prog 256")
+      ((unwrap-ok (mt/media-decode-thumbnail p12 512 512 t lim) "12 MP prog 512") 512 384 "12 MP prog 512")
+      ((unwrap-ok (mt/media-decode-thumbnail p48 256 256 t lim) "48 MP prog 256") 256 192 "48 MP prog 256")
+      ((unwrap-ok (mt/media-decode-thumbnail p48 512 512 t lim) "48 MP prog 512") 512 384 "48 MP prog 512"))
+    (check (fx< (row-spent p48 8) (fx/ (mt/tilelimits-max-work lim) 8)) "48 MP prog leaves most of the default work")
+    ;; At full size all 11400 blocks count at 132 bytes each beside planes and output, not one row of them.
+    (let ((p1 (flat-prog-420 800 600)) (at (lambda ((mb i64)) -> mt/TileLimits (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 mb 536870912 nil))))
+      (check-err-sub (mt/media-decode-thumbnail p1 800 600 t (funcall at 3500000)) "tile: working memory" "full-size progressive is refused before decoding")
+      (check-frame-dims (unwrap-ok (mt/media-decode-thumbnail p1 400 300 t (funcall at 3500000)) "half size in 3.5 MB") 400 300 "half size in 3.5 MB"))
+    (check-err-sub (mt/media-decode-thumbnail p48 1000 750 t (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 (fx- (row-need p48 8) 1) 536870912 nil))
+                   "tile: working memory" "48 MP prog one byte under is refused before decoding")
+    (check-frame-dims (unwrap-ok (mt/media-decode-thumbnail p48 1000 750 t (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 (row-need p48 8) 536870912 nil))
+                                 "48 MP prog exact") 1000 750 "48 MP prog exact peak"))
+  0)
+
+;; Runs the row suite and returns "MEDIA_JPEG_PROG_ROWS_OK".
+(def main () -> str (!io)
+  (test-dropped-ac-error-work)
+  (test-prog-rows-exact)
+  (test-prog-rows-odd)
+  (test-prog-rows-prices)
+  (test-prog-scan-stop)
+  (test-prog-scans-hold)
+  (test-prog-rows-whole)
+  (test-prog-whole-tall)
+  (test-prog-rows-refused)
+  (test-prog-rows-hostile)
+  (test-marker-budget)
+  (test-dropped-ac-work)
+  (test-prog-default-thumbs)
+  (print "MEDIA_JPEG_PROG_ROWS_OK")
+  "MEDIA_JPEG_PROG_ROWS_OK")

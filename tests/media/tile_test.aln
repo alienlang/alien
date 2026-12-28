@@ -5,7 +5,8 @@
 
 (import tile.png_cases :as tp)
 (import tile_suite.roi :only (test-geom test-png-roi-parity test-jpeg-roi-parity))
-(import tile_suite.work :only (test-48mp-and-scratch-caps test-adversarial-work test-validate-tail))
+(import tile_suite.work :only (test-48mp-and-scratch-caps test-adversarial-work test-jpeg-marker-work-edge
+        test-jpeg-marker-work test-validate-tail))
 (import tile_suite.probe :only (test-decode-strips test-probe-and-refusals))
 (import tile_suite.hardening :only (test-adversarial-tile-hardening test-w13c-sof2-vp8-vp8l
                             test-w13-adversarial-hardening))
@@ -19,6 +20,8 @@
   (test-jpeg-roi-parity)
   (test-48mp-and-scratch-caps)
   (test-adversarial-work)
+  (test-jpeg-marker-work-edge)
+  (test-jpeg-marker-work)
   (test-validate-tail)
   (test-decode-strips)
   (test-probe-and-refusals)
