@@ -496,31 +496,63 @@
 (def- tally-at-ord (tally ord)
   (append (list (at tally 0) (at tally 1) (at tally 2) ord) (cddr (cddr tally))))
 
-;; m45 with its GC64K row right after its -O2 row in the same part. The 12 child compiler checks of m45 do not depend on
-;; the mode, so GC64K runs only the in-process checks once -O2 has passed here, and everything when it has not. Both
-;; rows keep their two places in the check count, so no other check changes part.
-(def- run-m45-rows (repo-dir alien file marker tally) (!io !exec)
-  (let* ((name "m45_cpu_opt_hot_batch2_test")
-         (full (vec 'strict-tail marker "0"))
-         (t0 (if (ml-fast-p) tally (run-modes repo-dir alien name file nil full (list 'o1) tally)))
-         (t1 (run-modes repo-dir alien name file nil full (list 'o2) t0))
-         (again (tally-at-ord t1 (at t0 3)))
-         (t2 (if (fx> (at t1 0) (at t0 0))
-               (run-modes-entry repo-dir alien name file nil "main-in-process"
-                 (vec 'strict-tail "M45_CPU_OPT_HOT_B2_IN_PROCESS_OK" "0") (list 'o1gc) again)
-               (run-modes repo-dir alien name file nil full (list 'o1gc) again))))
-    (tally-at-ord t2 (fx+ (at t0 3) 2))))
+;; M0 suites whose compiler checks run in child processes with fixed flags, so every mode would repeat the same work. Each
+;; has a second entry, main-in-process, with everything except those children; run-gate-rows decides when it is enough. A
+;; suite that is not listed here runs everything in every mode.
+(def- m0-gate-suites () -> (list str)
+  '("m45_cpu_opt_hot_batch2_test"))
+
+;; The name of a suite file: its base name without ".aln".
+(def- suite-name ((file str)) -> str
+  (let ((base (sh/basename file))) (sub base 0 (fx- (len base) 4))))
+
+;; How many (file . marker) rows belong to the suite name.
+(def- count-suite-rows ((rows (list (pair str str))) (name str) (n i64)) -> i64
+  (if (null rows) n
+    (count-suite-rows (cdr rows) name (if (equal (suite-name (caar rows)) name) (fx+ n 1) n))))
+
+;; Returns rows after checking that each suite of gates has exactly one row, so a renamed or dropped suite cannot leave a
+;; stale entry behind.
+(def- check-gate-suites ((gates (list str)) (rows (list (pair str str)))) -> (list (pair str str))
+  (if (null gates) rows
+    (let ((n (count-suite-rows rows (car gates) 0)))
+      (if (fx= n 1)
+        (check-gate-suites (cdr gates) rows)
+        (error (cat "gate suites: " (car gates) " has " (str n) " rows in m0-strict-suites, expected exactly one"))))))
+
+;; The last line that main-in-process prints: the marker of main with _IN_PROCESS before its final _OK.
+(def- in-process-marker ((marker str)) -> str
+  (if (s/ends-with marker "_OK")
+    (cat (sub marker 0 (fx- (len marker) 3)) "_IN_PROCESS_OK")
+    (error (cat "gate suites: marker " marker " does not end with _OK"))))
+
+;; Runs one suite of m0-gate-suites in modes. A GC64K row that comes right after the -O2 row runs in the same part, directly
+;; after it. It uses main-in-process only when this process has just seen that -O2 row pass, and main in every other case.
+;; o2 says what came before: 'passed, 'not-passed (failed, or not in this part), or nil when it was not an -O2 row. Both rows
+;; keep their two places in the check count, so no other check changes part.
+(def- run-gate-rows ((repo-dir str) (alien str) (file str) (marker str) (modes (list any)) (o2 any) (tally (list i64)))
+    -> (list i64) (!io !exec)
+  (if (null modes) tally
+    (let* ((m (car modes))
+           (pair-p (and (eq m 'o1gc) (not (null o2))))
+           (t0 (if pair-p (tally-at-ord tally (fx- (at tally 3) 1)) tally))
+           (short-p (and pair-p (eq o2 'passed)))
+           (last-line (if short-p (in-process-marker marker) marker))
+           (t1 (run-modes-entry repo-dir alien (suite-name file) file nil (if short-p "main-in-process" "main")
+                 (vec 'strict-tail last-line "0") (list m) t0)))
+      (run-gate-rows repo-dir alien file marker (cdr modes)
+        (if (eq m 'o2) (if (fx> (at t1 0) (at tally 0)) 'passed 'not-passed) nil)
+        (if pair-p (tally-at-ord t1 (fx+ (at t1 3) 1)) t1)))))
 
 ;; Runs each (file . marker) suite in every mode with a strict final-lines check, labelled by its file name.
 (def- run-strict-suites (repo-dir alien rows tally) (!io !exec)
   (if (null rows)
     tally
-    (let* ((file (caar rows)) (base (sh/basename file)))
+    (let* ((file (caar rows)) (name (suite-name file)) (marker (cdar rows)))
       (run-strict-suites repo-dir alien (cdr rows)
-        (if (equal base "m45_cpu_opt_hot_batch2_test.aln")
-          (run-m45-rows repo-dir alien file (cdar rows) tally)
-          (run-modes repo-dir alien (sub base 0 (fx- (len base) 4)) file
-            nil (vec 'strict-tail (cdar rows) "0") (ml-modes) tally))))))
+        (if (member name (m0-gate-suites))
+          (run-gate-rows repo-dir alien file marker (ml-modes) nil tally)
+          (run-modes repo-dir alien name file nil (vec 'strict-tail marker "0") (ml-modes) tally))))))
 
 ;; Run the M0 suite: --caps none purity check on all 4 M0 modules plus m0_num_test across all modes.
 (def run-m0 (repo-dir alien tmp-dir tally) (!io !fs !exec !try)
@@ -531,7 +563,7 @@
       nil "M0_ALL_TESTS_PASSED" (ml-modes))
     (run-modes repo-dir alien "ml_num_cast_test" "tests/ml/core/ml_num_cast_test.aln"
       (list "--strict-types" "--caps" "io") "ML_NUM_CAST_PASSED" (ml-modes))
-    (run-strict-suites repo-dir alien (m0-strict-suites))
+    (run-strict-suites repo-dir alien (check-gate-suites (m0-gate-suites) (m0-strict-suites)))
     (run-modes repo-dir alien "ml_deferred_ops --caps none" "tests/ml/cpu/ml_deferred_ops.aln"
       (list "--caps" "none") "ML_DEFERRED_OPS_CAPS_NONE_OK" (list 'o1))))
 
@@ -3441,7 +3473,9 @@
        (print "No rt_aln suite PASSED across split parts: every rt_aln suite was skipped (FAIL)")
        1)
       ((fx> skips 0)
-       (print (cat "All executed ML CPU tests PASSED-WITH-SKIPS (" (str skips) " distinct skipped checks above are NOT verified)"))
+       ;; The runner starts main-in-process only after -O2 has passed, so its "compiler checks" lines are not missing checks.
+       (print (cat "All executed ML CPU tests PASSED-WITH-SKIPS (" (str skips) " distinct skipped checks above; the ones named "
+                   "'compiler checks' ran in the -O2 row of their suite, the others are NOT verified)"))
        0)
       (t 0))))
 
