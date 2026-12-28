@@ -58,10 +58,8 @@
 (extern-c c-set-avail-hook "ampk_test_set_avail_hook" ((fn c-ptr) (ctx c-ptr)) -> void)
 (extern-c c-set-cgroup-hook "ampk_test_set_cgroup_hook" ((fn c-ptr) (ctx c-ptr)) -> void)
 (extern-c c-ledger-totals "ampk_test_ledger_totals" ((out-res c-ptr) (out-cg c-ptr)) -> void)
-(extern-c c-find-cg2-mount-fd "ampk_test_find_cgroup2_mount_fd"
-  ((fd i32) (mnt c-ptr) (mnt-cap u64) (root c-ptr) (root-cap u64)) -> i32)
 (extern-c c-open-probe "ampk_open_probe"
-  ((p c-ptr) (plen i64) (text c-ptr) (tn i64) (path c-ptr) (pn i64) (r i64)) -> i64)
+  ((p c-ptr) (plen i64) (text c-ptr) (tn i64) (tail c-ptr) (tailn i64) (r i64)) -> i64)
 (extern-c c-open-admit "ampk_open_admit"
   ((tab c-ptr) (tlen i64) (bi c-ptr) (blen i64) (opts c-ptr) (olen i64) (avail u64) (cgh u64) (flags i64)) -> i64)
 (extern-c c-open-ledger-set "ampk_open_ledger_set"
@@ -297,11 +295,14 @@
         (ffi-write-ptr out-m 0 (ffi-null-ptr))
         (let* ((r-fifo (checked-failed-open "FIFO"
                   (lambda () -> i64 (c-open-path fifo opts out-m err))))
-               (m-fifo (ffi-read-ptr out-m 0)))
+               (m-fifo (ffi-read-ptr out-m 0))
+               (why (fc/err-msg err))
+               (r-fd (c-open-fd -1 opts out-m err)))
           (fc/close-if-open out-m)
           (c-unlink fifo)
-          (if (or (not (fx= r-fifo (err-format))) (not (= m-fifo 0)))
-            (progn (print-err "[FAIL] ampk_open_path accepted FIFO") nil)
+          (if (or (not (fx= r-fifo (err-format))) (not (= m-fifo 0)) (not (equal why "path is not a regular file"))
+                  (not (fx= r-fd (err-arg))) (not (equal (fc/err-msg err) "invalid fd or output pointer")))
+            (progn (print-err (cat "[FAIL] FIFO or negative descriptor: " why ", " (fc/err-msg err))) nil)
             (progn
               (xor-byte0 raw off)
               (let ((wrote (write-raw-file badp raw fsz)))
@@ -600,40 +601,33 @@
          (fc/xfree raw)
          rc)))))
 
-;; Verify mountinfo cgroup2 parsing when the entry crosses a 4096-byte read() chunk boundary (portable POSIX file FD).
-(def- check-mountinfo-cg2 ((pkg str)) -> bool (!io !fs !ffi)
+;; Find the cgroup2 entry of the n bytes at buf, scanned in 4096-byte chunks from offset off and then the end of the file.
+(def- find-cgroup2 ((buf int) (n i64) (off i64) (line int) (st int) (mnt int) (root int)) -> bool !ffi
+  (let* ((left (fx- n off)) (size (if (fx< left 4096) left 4096)))
+    (ffi-write-i32 st 0 0)
+    (cond
+      ((scan-chunk (+ buf off) size line st mnt root) t)
+      ((fx= size 0) nil)
+      (t (find-cgroup2 buf n (fx+ off size) line st mnt root)))))
+
+;; Parse every line that ends in one chunk until the cgroup2 entry.
+(def- scan-chunk ((chunk int) (size i64) (line int) (st int) (mnt int) (root int)) -> bool !ffi
+  (cond
+    ((fx= (c-e6-scan-line chunk size line 4096 st 16) 0) nil)
+    ((fx= (c-open-parse-cg2-mount line (ffi-read-u32 st 12) mnt 256 root 256) 1) t)
+    (t (scan-chunk chunk size line st mnt root))))
+
+;; Verify mountinfo cgroup2 parsing when the entry crosses a 4096-byte chunk boundary.
+(def- check-mountinfo-cg2 () -> bool (!io !ffi)
   (let* ((dummy "22 1 0:21 / /proc rw,nosuid - proc proc rw\n")
-         (n-rep (fx/ 4070 (len dummy)))
-         (txt (build-mountinfo-text dummy n-rep nil))
-         (tlen (len txt))
-         (tbuf (fc/xalloc-bytes txt))
-         (mnt-path (pid-scratch-path pkg ".mountinfo"))
-         (mnt (fc/xalloc 256))
-         (root (fc/xalloc 256))
-         (ok
-           (cond
-             ((or (= tbuf 0) (= mnt 0) (= root 0))
-              (progn (print-err "[FAIL] mountinfo regression OOM") nil))
-             ((not (write-raw-file mnt-path tbuf tlen))
-              (progn (c-unlink mnt-path) (print-err "[FAIL] mountinfo temp file write failed") nil))
-             (t
-              (let ((fd (fc/open-ro mnt-path)))
-                (c-unlink mnt-path)
-                (if (fx< fd 0)
-                  (progn (print-err "[FAIL] mountinfo temp file open failed") nil)
-                  (let* ((found (c-find-cg2-mount-fd fd mnt 256 root 256))
-                         (ms (ffi-read-cstr mnt 256))
-                         (rs (ffi-read-cstr root 256)))
-                    (fc/fd-close fd)
-                    (if (or (not (fx= found 1))
-                            (not (equal ms "/sys/fs/cgroup"))
-                            (not (equal rs "/sub")))
-                      (progn (print-err "[FAIL] mountinfo cgroup2 line across 4096 B chunk boundary failed") nil)
-                      t))))))))
-    (fc/xfree root)
-    (fc/xfree mnt)
-    (fc/xfree tbuf)
-    ok))
+         (txt (build-mountinfo-text dummy (fx/ 4070 (len dummy)) nil))
+         (buf (fc/xalloc-bytes txt)) (line (fc/xalloc 4096)) (st (fc/xalloc 16)) (mnt (fc/xalloc 256)) (root (fc/xalloc 256))
+         (ok (and (not (= buf 0)) (not (= line 0)) (not (= st 0)) (not (= mnt 0)) (not (= root 0))
+                  (progn (ffi-memset st 0 16) (find-cgroup2 buf (len txt) 0 line st mnt root))
+                  (equal (ffi-read-cstr mnt 256) "/sys/fs/cgroup")
+                  (equal (ffi-read-cstr root 256) "/sub"))))
+    (fc/xfree root) (fc/xfree mnt) (fc/xfree st) (fc/xfree line) (fc/xfree buf)
+    (if ok t (progn (print-err "[FAIL] mountinfo cgroup2 line across 4096 B chunk boundary failed") nil))))
 
 ;; Build a synthetic mountinfo string whose cgroup2 line crosses the 4096-byte read() boundary.
 (def- build-mountinfo-text ((dummy str) (n i64) (acc (list str))) -> str
@@ -649,48 +643,42 @@
 (def- long-name ((n i64)) -> str
   (if (fx= n 0) "" (cat "a" (long-name (fx- n 1)))))
 
-;; The file names of ampk_open.c, by index.
-(def- probe-names () -> (list str)
-  (list "/proc/meminfo" "/proc/self/cgroup" "/proc/self/mountinfo" "/memory.max" "/memory.current"))
-
-;; Drive the headroom probe in rec (128 B, then five 4 KiB buffers and 16 B) as ampk_open.c does, serving its opens and
+;; Drive the headroom probe in rec (192 B, then five 4 KiB buffers and 16 B) as ampk_open.c does, serving its opens and
 ;; reads from files, at most chunk bytes per read. cur is what is left of the open file, or nil when none is open, and
 ;; "EIO" at the end of a file fails the read that reaches it. Returns the final operation, -1 when the probe does not
-;; finish, or -2 when it opens a second file, uses a closed one, or finishes with one open.
+;; finish, or -2 when it opens a second file, uses a closed or different one, or finishes with one open.
 (def- probe-steps ((rec int) (files (list (pair str str))) (chunk i64) (cur (? str)) (r i64) (left i64)) -> i64 !ffi
-  (let* ((path (+ rec 16512)) (op (c-open-probe rec 8320 (+ rec 8320) 8192 path 4112 r)))
+  (let* ((op (c-open-probe rec 20688 (+ rec 8384) 8192 (+ rec 16576) 4112 r)) (a (ffi-read-ptr rec 8)))
     (cond
       ((fx= left 0) -1)
       ((not (eq (null cur) (or (fx= op 0) (fx= op 1)))) -2)
       ((fx= op 1)
-       (let ((name (cat (nth (ffi-read-u32 rec 48) (probe-names)) (bytes-byte 0))))
-         (ffi-write-bytes (+ path (ffi-read-u64 rec 56)) (len name) name)
-         (let ((f (fake-file files (str (ffi-read-cstr path 4096)))))
-           (if (null f) (probe-steps rec files chunk nil -2 (fx- left 1)) (probe-steps rec files chunk (str f) 3 (fx- left 1))))))
-      ((fx= op 2)
+       (let ((f (fake-file files (str (ffi-read-cstr a 4096)))))
+         (if (null f) (probe-steps rec files chunk nil -1 (fx- left 1)) (probe-steps rec files chunk (str f) 3 (fx- left 1)))))
+      ((and (fx= op 4) (fx= (ffi-read-u32 rec 24) 3) (fx= (ffi-read-i32 rec 36) -1))
        (let* ((text (str cur)) (fault (and (fx>= (len text) 3) (equal (sub text (fx- (len text) 3) (len text)) "EIO"))) (size (if fault (fx- (len text) 3) (len text)))
-              (want (ffi-read-u32 rec 24)) (cap (if (fx< want chunk) want chunk)) (n (if (fx< size cap) size cap)))
-         (if (fx> n 0) (ffi-write-bytes (+ rec (ffi-read-u64 rec 16)) n (sub text 0 n)) nil)
+              (want (ffi-read-u32 rec 16)) (cap (if (fx< want chunk) want chunk)) (n (if (fx< size cap) size cap)))
+         (if (fx> n 0) (ffi-write-bytes a n (sub text 0 n)) nil)
          (probe-steps rec files chunk (sub text n (len text)) (if (and fault (fx= n 0)) -1 n) (fx- left 1))))
-      ((fx= op 3) (probe-steps rec files chunk nil 0 (fx- left 1)))
-      (t op))))
+      ((fx= op 2) (if (= a 3) (probe-steps rec files chunk nil 0 (fx- left 1)) -2))
+      (t (if (fx= op 0) 0 -2)))))
 
 ;; Whether probe pc (0 = host memory, 1 = cgroup v2) over files ends with ok and, when found, the wanted bytes, for
 ;; whole-buffer reads and for short reads that split every token.
 (def- probe-is ((rec int) (pc i64) (files (list (pair str str))) (ok i64) (want i64)) -> bool !ffi
   (let ((one (lambda ((chunk i64)) -> bool
                (progn
-                 (ffi-memset rec 165 20624)
+                 (ffi-memset rec 165 20688)
                  (ffi-write-u64 rec 0 pc)
-                 (and (fx= (probe-steps rec files chunk nil 0 20000) 0) (= (ffi-read-u64 rec 32) ok)
-                      (or (fx= ok 0) (= (ffi-read-u64 rec 40) want)))))))
+                 (and (fx= (probe-steps rec files chunk nil 0 20000) 0) (= (ffi-read-u64 rec 8) ok)
+                      (or (fx= ok 0) (= (ffi-read-u64 rec 16) want)))))))
     (and (one 4096) (one 7))))
 
 ;; Verify the headroom probe end to end: a mountinfo entry across the 4096-byte read boundary, the tightest limit of
 ;; every level up to the mount root, unlimited and unreadable levels, exhausted groups, fail-closed truncation, and read
 ;; errors at the start and in the middle of each file.
 (def- check-headroom-probe () -> bool (!io !ffi)
-  (let* ((rec (fc/xalloc 20624)) (dummy "22 1 0:21 / /proc rw,nosuid - proc proc rw\n")
+  (let* ((rec (fc/xalloc 20688)) (dummy "22 1 0:21 / /proc rw,nosuid - proc proc rw\n")
          (mounts (cons "/proc/self/mountinfo" (build-mountinfo-text dummy (fx/ 4070 (len dummy)) nil)))
          (self (lambda ((path str)) -> (pair str str) (cons "/proc/self/cgroup" (cat "4:cpu:/x\n0::" path "\n"))))
          (file (lambda ((dir str) (name str) (v str)) -> (pair str str) (cons (cat "/sys/fs/cgroup" dir "/memory." name) v)))
@@ -1245,7 +1233,7 @@
                                      ((or (not (= (ffi-read-u64 res-p 0) 0)) (not (= (ffi-read-u64 cg-p 0) 0)))
                                       (progn (print-err "[FAIL] ledger dirty after rejected open") 1))
                                      ((and (check-admission-hooks pkg tot-b mar-b b-cg map-tot map-mwb map-cg opts out-m1 out-m2 err)
-                                           (check-mountinfo-cg2 pkg)
+                                           (check-mountinfo-cg2)
                                            (check-headroom-probe)
                                            (check-hostile-files pkg raw fsz opts out-m1 bi err)
                                            (check-open-native-bounds)

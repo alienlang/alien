@@ -84,8 +84,9 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
     Every symbol is hidden except the seven C entry points of the validators:
     - 8 built via `ext/ml/kernels/build_fs_leaf_obj.aln` (`--strict-unpriv --verify-ir`):
       - `open_native_{fits,proc}.o` from `ext/ml_mobile/open/ampk_open_{layout,proc}_s.als`.
-      - `ampk_open_s.o` runs the native open sequence and `open_native_proc.o` handles Linux headroom probing.
-        `ampk_open.c` executes the requested OS calls and reader callbacks, admits under the ledger lock and closes.
+      - `ampk_open_s.o` decides every step of a native budget, open and close, including admission, cleanup after errors
+        and the Metal fallback. `open_native_proc.o` does the same for Linux headroom probing. `ampk_open.c` makes the
+        OS calls and C callbacks that they ask for, and holds the ledger and its lock.
       - `metal_meta_native.o` from `ext/ml_mobile/ampk_metal_meta_s.als`: qualification, eligibility, plan gate
         and stats. `ampk_run.c` keeps the open and hook mutexes, the test hooks and the host probe.
       - `metal_e3_native.o` from `ampk_metal_e3_s.als` and `host_e3_native.o` from `open/ampk_host_s.als`.
