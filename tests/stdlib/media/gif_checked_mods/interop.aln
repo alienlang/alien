@@ -1,0 +1,83 @@
+;;; Bidirectional bit-exact interop with the production GIF codec for the checked GIF suite.
+
+(module gif_checked_mods.interop
+  (export test-lib-gif-interop)
+  (import result :as res)
+  (import image :as img)
+  (import gif :as gif_ref)
+  (import gif_checked :as gif)
+  (import gif_checked_mods.fixtures :only (u8-from-str u8-slice-to-str u8-eq?))
+
+  ;; Build a deterministic `w x h` 2-color pattern pixel vector (`0` or `1`).
+  (def- make-pattern-loop ((out !u8-vec) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n)
+      out
+      (make-pattern-loop (u8-vec-set out i (fxand (fx+ i (fxshr i 3)) 1)) (fx+ i 1) n)))
+
+  ;; Build expected RGBA byte buffer from 2-color pixel indices `pixels[0..n)`.
+  (def- fill-expected-rgba ((out !u8-vec) (pixels u8-vec) (i i64) (n i64) (c0 i64) (c1 i64)) -> !u8-vec
+    (if (fx>= i n)
+      out
+      (let ((c (if (fx= (fxand (u8-vec-ref pixels i) 1) 0) c0 c1)))
+        (fill-expected-rgba (u8-vec-set-u32 out (fx* i 4) c) pixels (fx+ i 1) n c0 c1))))
+
+  ;; Verify every decoded RGBA pixel in `bs` matches `pixels[0..n)` (`0 -> c0`, `1 -> c1`, packed RGBA32).
+  (def- check-decoded-pixels ((bs u8-vec) (pixels u8-vec) (n i64) (c0 i64) (c1 i64)) -> bool
+    (u8-eq? bs (fill-expected-rgba (u8-vec-make (fx* n 4) 0) pixels 0 n c0 c1)))
+
+  ;; Build a solid RGBA `img/Image` of size `w x h` for `lib/image_mods/gif.aln` encoding.
+  (def- fill-rgba-loop ((out !u8-vec) (i i64) (n i64) (r i64) (g i64) (b i64)) -> !u8-vec
+    (if (fx>= i n)
+      out
+      (let* ((off (fx* i 4))
+             ((o0 !u8-vec) (u8-vec-set out off r))
+             ((o1 !u8-vec) (u8-vec-set o0 (fx+ off 1) g))
+             ((o2 !u8-vec) (u8-vec-set o1 (fx+ off 2) b)))
+        (fill-rgba-loop (u8-vec-set o2 (fx+ off 3) 255) (fx+ i 1) n r g b))))
+
+  (def- make-solid-img ((w i64) (h i64) (r i64) (g i64) (b i64)) -> img/Image
+    (let* ((bs (fill-rgba-loop (u8-vec-make (fx* (fx* w h) 4) 0) 0 (fx* w h) r g b))
+           (ir (img/image-make w h 4 8 bs)))
+      (if (res/ok-p ir) (res/ok-val ir) (error "make-solid-img failed"))))
+
+  ;; Test bidirectional round-trip interop with production `lib/image_mods/gif.aln`.
+  (def test-lib-gif-interop () -> bool
+    (let* (;; Direction A: lib/image_mods/gif.aln encodes real 1-frame & 2-frame GIFs -> gif_checked validates
+           (im1 (make-solid-img 6 4 12 180 90))
+           (im2 (make-solid-img 6 4 220 40 160))
+           (r-enc1 (gif_ref/gif-encode im1))
+           (r-enca (gif_ref/gif-encode-anim (list im1 im2) (list 5 10) 0))
+           (b1 (if (res/ok-p r-enc1) (u8-from-str (res/ok-val r-enc1)) (u8-vec-make 0 0)))
+           (ba (if (res/ok-p r-enca) (u8-from-str (res/ok-val r-enca)) (u8-vec-make 0 0)))
+           ((m1 !i64-vec) (gif/gif-validate-into b1 0 (u8-vec-len b1) 0 64 4096 8 4096 65536 256 (gif/gif-meta-new)))
+           (rc1 (gif/gif-meta-rc m1)) (w1 (i64-vec-ref m1 2)) (h1 (i64-vec-ref m1 3)) (f1 (i64-vec-ref m1 4))
+           ((ma !i64-vec) (gif/gif-validate-into ba 0 (u8-vec-len ba) 0 64 4096 8 4096 65536 256 m1))
+           (rca (gif/gif-meta-rc ma)) (fa (i64-vec-ref ma 4)) (fseena (i64-vec-ref ma 8))
+           ;; Direction B1: gif_checked 1x1 into 0xAA-filled buffer at wp=7 -> lib/image_mods/gif.aln decodes bit-exact
+           (e1 (gif/gif-encode-1x1-into 77 155 233 (u8-vec-make 45 170) 7))
+           (d1 (gif_ref/gif-decode (u8-slice-to-str e1 7 35)))
+           (ok-d1 (if (res/ok-p d1)
+                    (let* ((im (res/ok-val d1)) (bs (img/image-bytes im)))
+                      (and (fx= (img/image-width im) 1) (fx= (img/image-height im) 1)
+                           (fx= (u8-vec-ref bs 0) 77) (fx= (u8-vec-ref bs 1) 155)
+                           (fx= (u8-vec-ref bs 2) 233) (fx= (u8-vec-ref bs 3) 255)))
+                    nil))
+           ;; Direction B2: gif_checked 24x24 multi-sub-block rect (325 LZW bytes -> 2 sub-blocks) at wp=5
+           (px576 (make-pattern-loop (u8-vec-make 576 0) 0 576))
+           (sz576 (gif/gif-encode-rect-size 24 24))
+           (e24 (gif/gif-encode-rect-into 24 24 17 85 204 238 119 34 px576 (u8-vec-make (fx+ sz576 11) 170) 5))
+           (v24 (gif/gif-validate e24 5 (fx+ 5 sz576) 0 64 4096 4 4096 65536 64))
+           (d24 (gif_ref/gif-decode (u8-slice-to-str e24 5 sz576)))
+           (ok-d24 (if (res/ok-p d24)
+                     (let ((im (res/ok-val d24)))
+                       (and (fx= (img/image-width im) 24) (fx= (img/image-height im) 24)
+                            (check-decoded-pixels (img/image-bytes im) px576 576
+                                                  (fxor 17 (fxor (fxshl 85 8) (fxor (fxshl 204 16) (fxshl 255 24))))
+                                                  (fxor 238 (fxor (fxshl 119 8) (fxor (fxshl 34 16) (fxshl 255 24)))))))
+                     nil)))
+      (and (res/ok-p r-enc1) (res/ok-p r-enca)
+           (fx= rc1 (u8-vec-len b1)) (fx= w1 6) (fx= h1 4) (fx= f1 1)
+           (fx= rca (u8-vec-len ba)) (fx= fa 2) (not (fx= (fxand fseena 2) 0))
+           ok-d1
+           (fx= v24 (fx+ 5 sz576))
+           ok-d24))))

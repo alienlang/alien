@@ -1,0 +1,98 @@
+;;; Morphology, connected components, corners and template matching checks for the vision suite.
+
+(module vision_mods.features
+  (export test-feat)
+  (import vision.vision :as vis)
+  (import vision_mods.fixtures :only (assert! ok-gray ok-cc ok-corners ok-tm near? corners-eq? push-u8v push-i32v
+            push-f64v-q gen-scene gen-square-loop gen-square has-corner-near?))
+
+  ;; Tests Morphology, Connected Components (4 & 8), Harris, FAST-9, and NCC Template Matching.
+  (def test-feat ((sb !strbuf)) -> !strbuf
+    (let* ((sc (gen-scene 160 160 303))
+           (sq (gen-square 64 64 20 20 44 44 0 255))
+           ;; Morphology: erode shrinks 24x24 -> 20x20 (area 400); dilate grows 24x24 -> 28x28 (area 784)
+           (er2 (ok-gray (vis/vision-erode sq 2) "er2"))
+           (di2 (ok-gray (vis/vision-dilate sq 2) "di2"))
+           (_m1 (assert! (fx= (fx/ (u8-vec-sum (vis/grayimg-data er2)) 255) 400) "erode r=2 shrinks 24x24 to 20x20"))
+           (_m2 (assert! (fx= (fx/ (u8-vec-sum (vis/grayimg-data di2)) 255) 784) "dilate r=2 grows 24x24 to 28x28"))
+           (er1-s (ok-gray (vis/vision-erode sc 1) "er1-s"))
+           (er1-p (ok-gray (vis/vision-erode-par sc 1) "er1-p"))
+           (di3-s (ok-gray (vis/vision-dilate sc 3) "di3-s"))
+           (di3-p (ok-gray (vis/vision-dilate-par sc 3) "di3-p"))
+           (_m3 (assert! (vis/vision-gray-equal? er1-s er1-p) "erode r=1 seq == par"))
+           (_m4 (assert! (vis/vision-gray-equal? di3-s di3-p) "dilate r=3 seq == par"))
+           ;; Open removes isolated bright speck; Close fills isolated dark pinhole
+           (speck-d (u8-vec-set (vis/grayimg-data sq) (fx+ (fx* 5 64) 5) 255))
+           (speck-img (ok-gray (vis/vision-gray-new 64 64 speck-d) "speck"))
+           (opened (ok-gray (vis/vision-open speck-img 1) "open"))
+           (_m5 (assert! (and (fx= (vis/vision-gray-at opened 5 5) 0) (fx= (vis/vision-gray-at opened 30 30) 255))
+                         "open removes speck and keeps square"))
+           (hole-d (u8-vec-set (vis/grayimg-data sq) (fx+ (fx* 32 64) 32) 0))
+           (hole-img (ok-gray (vis/vision-gray-new 64 64 hole-d) "hole"))
+           (closed (ok-gray (vis/vision-close hole-img 1) "close"))
+           (_m6 (assert! (and (fx= (vis/vision-gray-at closed 32 32) 255) (fx= (vis/vision-gray-at closed 5 5) 0))
+                         "close fills pinhole and keeps background"))
+           ;; Connected Components: diagonal squares separate in 4-conn (2), merge in 8-conn (1)
+           (cc-d0 (gen-square-loop (u8-vec-make (fx* 20 20) 0) 20 20 2 2 6 6 0 0 0 255))
+           (cc-d1 (gen-square-loop (u8-vec-make (fx* 20 20) 0) 20 20 6 6 10 10 0 0 0 255))
+           (cc-u8 (u8-or-loop cc-d0 cc-d1 0 400 (u8-vec-make 400 0)))
+           (cc-img (ok-gray (vis/vision-gray-new 20 20 cc-u8) "cc-img"))
+           (cc4 (ok-cc (vis/vision-connected-components cc-img 4) "cc4"))
+           (cc8 (ok-cc (vis/vision-connected-components cc-img 8) "cc8"))
+           (_cc1 (assert! (fx= (vis/ccresult-count cc4) 2) "4-conn separates diagonal squares"))
+           (_cc2 (assert! (fx= (vis/ccresult-count cc8) 1) "8-conn merges diagonal squares"))
+           (_cc3 (assert! (and (fx= (i32-vec-ref (vis/ccresult-areas cc4) 0) 16)
+                               (fx= (i32-vec-ref (vis/ccresult-areas cc4) 1) 16)
+                               (fx= (i32-vec-ref (vis/ccresult-areas cc8) 0) 32)) "exact CC areas"))
+           (_cc4 (assert! (and (near? (f64-vec-ref (vis/ccresult-cx cc4) 0) 3.5 1.0e-9)
+                               (near? (f64-vec-ref (vis/ccresult-cy cc4) 0) 3.5 1.0e-9)
+                               (fx= (i32-vec-ref (vis/ccresult-bboxes cc8) 0) 2)
+                               (fx= (i32-vec-ref (vis/ccresult-bboxes cc8) 2) 9)) "exact CC bboxes & centroids"))
+           ;; Harris & FAST-9 corners on bright square [20, 44) x [20, 44) -> 4 corners near (20,20),(43,20),(20,43),(43,43)
+           (hc (ok-corners (vis/vision-harris-corners sq 1.2 0.04 1.0e-4) "harris-sq"))
+           (hc-s (ok-corners (vis/vision-harris-corners sc 1.5 0.04 1.0e-5) "harris-sc"))
+           (hc-p (ok-corners (vis/vision-harris-corners-par sc 1.5 0.04 1.0e-5) "harris-sc-p"))
+           (_hr1 (assert! (and (has-corner-near? hc 20 20 2 0 (vec-len hc))
+                               (has-corner-near? hc 43 20 2 0 (vec-len hc))
+                               (has-corner-near? hc 20 43 2 0 (vec-len hc))
+                               (has-corner-near? hc 43 43 2 0 (vec-len hc))) "Harris detects all 4 square corners"))
+           (_hr2 (assert! (corners-eq? hc-s hc-p) "Harris seq == par"))
+           (f9 (ok-corners (vis/vision-fast9-corners sq 30 t) "fast9-sq"))
+           (_f91 (assert! (and (has-corner-near? f9 20 20 2 0 (vec-len f9))
+                               (has-corner-near? f9 43 20 2 0 (vec-len f9))
+                               (has-corner-near? f9 20 43 2 0 (vec-len f9))
+                               (has-corner-near? f9 43 43 2 0 (vec-len f9))) "FAST-9 detects all 4 90-deg square corners"))
+           ;; ZNCC template matching (with affine intensity shift verifying zero-mean normalization invariance)
+           (small (gen-scene 64 64 505))
+           (templ (crop-scaled-patch small 23 19 16 14))
+           (tm (ok-tm (vis/vision-match-template small templ) "ncc"))
+           (_tm1 (assert! (and (fx= (vis/templatematchresult-best-x tm) 23)
+                               (fx= (vis/templatematchresult-best-y tm) 19)
+                               (f64> (vis/templatematchresult-best-score tm) 0.995))
+                          "ZNCC recovers exact patch location under affine brightness/contrast shift"))
+           ((sb1 !strbuf) (push-u8v sb (vis/grayimg-data er1-s) 0 (u8-vec-len (vis/grayimg-data er1-s))))
+           ((sb2 !strbuf) (push-u8v sb1 (vis/grayimg-data di3-s) 0 (u8-vec-len (vis/grayimg-data di3-s))))
+           ((sb3 !strbuf) (push-i32v sb2 (vis/ccresult-labels cc8) 0 (i32-vec-len (vis/ccresult-labels cc8))))
+           ((sb4 !strbuf) (strbuf-push-u32! sb3 (vec-len hc-s)))
+           ((sb5 !strbuf) (strbuf-push-u32! sb4 (vec-len f9))))
+      (push-f64v-q sb5 (vis/templatematchresult-scores tm) 0 (f64-vec-len (vis/templatematchresult-scores tm)))))
+
+  ;; Bitwise OR of two equal-length u8-vecs.
+  (def- u8-or-loop ((a u8-vec) (b u8-vec) (i i64) (n i64) (dst !u8-vec)) -> u8-vec
+    (if (fx>= i n) dst (u8-or-loop a b (fx+ i 1) n (u8-vec-set dst i (fxor (u8-vec-ref a i) (u8-vec-ref b i))))))
+
+  ;; Extracts patch [x0..x0+tw) x [y0..y0+th) scaled by 0.5 + 40 to test ZNCC illumination invariance.
+  (def- crop-scaled-loop ((src u8-vec) (w i64) (x0 i64) (y0 i64) (tw i64) (th i64) (ty i64) (tx i64)
+                          (dst !u8-vec)) -> u8-vec
+    (cond
+      ((fx>= ty th) dst)
+      ((fx>= tx tw) (crop-scaled-loop src w x0 y0 tw th (fx+ ty 1) 0 dst))
+      (t (let* ((v (u8-vec-ref src (fx+ (fx* (fx+ y0 ty) w) (fx+ x0 tx))))
+                (sv (fx+ 40 (fxshr v 1))))
+           (crop-scaled-loop src w x0 y0 tw th ty (fx+ tx 1) (u8-vec-set dst (fx+ (fx* ty tw) tx) sv))))))
+
+  ;; Builds illumination-shifted template patch from g.
+  (def- crop-scaled-patch ((g vis/GrayImg) (x0 i64) (y0 i64) (tw i64) (th i64)) -> vis/GrayImg
+    (ok-gray (vis/vision-gray-new tw th
+               (crop-scaled-loop (vis/grayimg-data g) (vis/grayimg-w g) x0 y0 tw th 0 0 (u8-vec-make (fx* tw th) 0)))
+             "crop-patch")))

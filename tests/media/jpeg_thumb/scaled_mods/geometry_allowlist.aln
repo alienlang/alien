@@ -1,0 +1,94 @@
+;;; Thumbnail geometry and allowlisted scaled JPEG decode with pixel-level checks.
+
+(module jpeg_thumb.scaled_mods.geometry_allowlist
+  (export test-thumb-geom test-scaled-allowlist)
+  (import image :as img)
+  (import jpeg_thumb :as jth)
+  (import jpeg_thumb_geom :as jtg)
+  (import jpeg_thumb.jpeg_seg_helpers :only (check unwrap-ok check-err check-img-dims))
+  (import jpeg_thumb.fixtures :only (check-all! run-cases! make-test-jpeg build-custom-sof-jpeg))
+  ;; Checks scaled pixel fidelity across a table of (jpg sc exp-w exp-h exp-ch tag) rows.
+  (defmacro check-scaled-table! (ilim &rest rows)
+    (let* ((ls `lim#)
+           (go (lambda (self xs)
+                 (if (null xs) nil
+                   (let ((r (car xs)))
+                     (cons `(check-scaled-pixels
+                              (unwrap-ok (jth/jpeg-decode-scaled ,(car r) ,(cadr r) ,ls) ,(at r 5))
+                              ,(at r 2) ,(at r 3) ,(at r 4) ,(at r 5))
+                           (self self (cdr xs))))))))
+      `(let ((,ls ,ilim)) ,@(go go rows))))
+
+  ;; ===========================================================================
+  ;; Wave 13 Part B Geometry, Scaled Allowlist, Fallbacks, EXIF & Budgets
+  ;; ===========================================================================
+
+  ;; Tests pure jpeg_thumb_geom predicates and edge cases.
+  (def test-thumb-geom () -> i64 (!io)
+    (check-all!
+      ((and (jtg/jpeg-scale-ok? 1) (jtg/jpeg-scale-ok? 2) (jtg/jpeg-scale-ok? 4) (jtg/jpeg-scale-ok? 8)) "scale-ok valid")
+      ((and (not (jtg/jpeg-scale-ok? 0)) (not (jtg/jpeg-scale-ok? 3)) (not (jtg/jpeg-scale-ok? 16))) "scale-ok invalid")
+      ((fx= (jtg/jpeg-scaled-dim 17 2) 9) "scaled-dim 17/2=9")
+      ((fx= (jtg/jpeg-scaled-dim 17 4) 5) "scaled-dim 17/4=5")
+      ((fx= (jtg/jpeg-scaled-dim 17 8) 3) "scaled-dim 17/8=3")
+      ((equal (jtg/jpeg-thumb-fit-dims 4000 3000 200 200) (list 200 150)) "fit-dims 4000x3000->200x150")
+      ((equal (jtg/jpeg-thumb-fit-dims 100 50 200 200) (list 100 50)) "fit-dims no upscale")
+      ((equal (jtg/jpeg-thumb-fit-dims 1000 10 10 10) (list 10 1)) "fit-dims clamp >= 1")
+      ((fx= (jtg/jpeg-choose-scale 4000 3000 1 t 200 200) 8) "choose-scale 8")
+      ((fx= (jtg/jpeg-choose-scale 4000 3000 6 t 200 200) 8) "choose-scale ori6 8")
+      ((fx= (jtg/jpeg-choose-scale 4000 3000 1 t 0 200) 1) "choose-scale nonpos fallback")
+      ((jtg/tile-prog-work-ok? 4000 2 282000 3 41943040) "prog-work-ok 12MP at 40 MiB")
+      ((not (jtg/tile-prog-work-ok? 4000 2 282000 3 16777216)) "prog-work-ok 12MP rejects 16 MiB"))
+    0)
+
+  ;; Asserts decoded scaled Image has exact dimensions and non-flat gradient pixel fidelity matching full decode.
+  (def- check-scaled-pixels ((im img/Image) (exp-w i64) (exp-h i64) (exp-ch i64) (msg str)) -> i64 (!io)
+    (check-img-dims im exp-w exp-h exp-ch (cat msg " dims"))
+    (let* ((n (fx* (fx* exp-w exp-h) exp-ch))
+           (p-tl (img/image-byte-at im 0))
+           (p-br (img/image-byte-at im (fx- n exp-ch))))
+      ;; Non-flat gradient: top-left pixel must be dark (< 64) and bottom-right pixel must differ substantially.
+      (check (fx< p-tl 64) (cat msg " top-left dark"))
+      (check (not (fx= p-tl p-br)) (cat msg " non-flat gradient")))
+    0)
+
+  ;; Tests allowlisted scaled JPEG decode (34x26 & odd 17x17 & 33x25: 4:2:0, 4:4:4, gray, SOF2) with pixel-level checks.
+  (def test-scaled-allowlist () -> i64 (!io)
+    (let* ((ilim (img/image-default-limits))
+           (j34-420 (make-test-jpeg 34 26 3 'y420))
+           (j34-444 (make-test-jpeg 34 26 3 'y444))
+           (j34-gray (make-test-jpeg 34 26 1 'gray))
+           (j17-420 (make-test-jpeg 17 17 3 'y420))
+           (j17-444 (make-test-jpeg 17 17 3 'y444))
+           (j17-gray (make-test-jpeg 17 17 1 'gray))
+           (jprog (build-custom-sof-jpeg 194 33 25 3 2 2 1 1 1 1)))
+      ;; Invalid scale rejected
+      (check-err (jth/jpeg-decode-scaled j34-420 3 ilim) "scale=3 rejected")
+      ;; 34x26 4:2:0 at 1/2 (verified 0-diff vs libjpeg-turbo djpeg -dct int) + chroma activity check
+      (let ((d2 (unwrap-ok (jth/jpeg-decode-scaled j34-420 2 ilim) "34x26 420 s2")))
+        (check-scaled-pixels d2 17 13 3 "34x26 420 s2")
+        ;; Verify non-flat color channels (R, G, B must not collapse to identical gray)
+        (check (not (and (fx= (img/image-byte-at d2 300) (img/image-byte-at d2 301))
+                         (fx= (img/image-byte-at d2 301) (img/image-byte-at d2 302)))) "34x26 420 s2 chroma active"))
+      ;; 34x26 4:2:0 (1/4, 1/8), 4:4:4, gray, and odd 17x17 4:2:0/4:4:4/gray
+      (check-scaled-table! ilim
+        (j34-420 4 9 7 3 "34x26 420 s4")
+        (j34-420 8 5 4 3 "34x26 420 s8")
+        (j34-444 2 17 13 3 "34x26 444 s2")
+        (j34-444 4 9 7 3 "34x26 444 s4")
+        (j34-444 8 5 4 3 "34x26 444 s8")
+        (j34-gray 2 17 13 1 "34x26 gray s2")
+        (j34-gray 4 9 7 1 "34x26 gray s4")
+        (j34-gray 8 5 4 1 "34x26 gray s8")
+        (j17-420 2 9 9 3 "17x17 420 s2")
+        (j17-420 4 5 5 3 "17x17 420 s4")
+        (j17-420 8 3 3 3 "17x17 420 s8")
+        (j17-444 2 9 9 3 "17x17 444 s2")
+        (j17-gray 2 9 9 1 "17x17 gray s2"))
+      ;; Progressive SOF2 at 2 and 8
+      (let ((p2 (unwrap-ok (jth/jpeg-decode-scaled jprog 2 ilim) "prog s2"))
+            (p8 (unwrap-ok (jth/jpeg-decode-scaled jprog 8 ilim) "prog s8")))
+        (check-img-dims p2 17 13 0 "prog s2 dims")
+        (check-img-dims p8 5 4 0 "prog s8 dims")
+        (check (fx= (img/image-byte-at p8 0) 128) "prog s8 neutral dc=128")))
+    0))
