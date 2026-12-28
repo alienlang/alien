@@ -1,0 +1,64 @@
+;;; tests/media/r5_simd/primitives_mods/lpf_reference.aln -- Scalar RFC 6386 VP8 loop filter reference.
+
+(module r5_simd.primitives_mods.lpf_reference
+  (export ref-lpf-loop)
+  (import r5_simd.common :only (iabs clamp255 clamp-s8))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. u8-vec-vp8-lpf tests
+  ;; ---------------------------------------------------------------------------
+
+  ;; Exact RFC 6386 scalar reference for one VP8 normal edge line.
+  (def- ref-lpf-line ((is-mb bool) (pl !u8-vec) (p i64) (step i64) (thresh2 i64) (lim i64) (hev i64)) -> !u8-vec
+    (let* ((s2 (fxshl step 1)) (s3 (fx+ s2 step)) (s4 (fxshl step 2))
+           (p3 (u8-vec-ref pl (fx- p s4))) (p2 (u8-vec-ref pl (fx- p s3)))
+           (p1 (u8-vec-ref pl (fx- p s2))) (p0 (u8-vec-ref pl (fx- p step)))
+           (q0 (u8-vec-ref pl p)) (q1 (u8-vec-ref pl (fx+ p step)))
+           (q2 (u8-vec-ref pl (fx+ p s2))) (q3 (u8-vec-ref pl (fx+ p s3))))
+      (if (or (fx> (fx+ (fxshl (iabs (fx- p0 q0)) 2) (iabs (fx- p1 q1))) thresh2)
+              (fx> (iabs (fx- p1 p0)) lim) (fx> (iabs (fx- q1 q0)) lim)
+              (fx> (iabs (fx- p2 p1)) lim) (fx> (iabs (fx- q2 q1)) lim)
+              (fx> (iabs (fx- p3 p2)) lim) (fx> (iabs (fx- q3 q2)) lim))
+        pl
+        (let ((is-hev (or (fx> (iabs (fx- p1 p0)) hev) (fx> (iabs (fx- q1 q0)) hev))))
+          (cond
+            (is-hev
+             (let* ((a (clamp-s8 (fx+ (fx* 3 (fx- q0 p0)) (clamp-s8 (fx- p1 q1)))))
+                    (a1 (fxshr (clamp-s8 (fx+ a 4)) 3))
+                    (a2 (fxshr (clamp-s8 (fx+ a 3)) 3))
+                    ((pl1 !u8-vec) (u8-vec-set pl (fx- p step) (clamp255 (fx+ p0 a2)))))
+               (u8-vec-set pl1 p (clamp255 (fx- q0 a1)))))
+            (is-mb
+             (let* ((a (clamp-s8 (fx+ (fx* 3 (fx- q0 p0)) (clamp-s8 (fx- p1 q1)))))
+                    (a1 (fxshr (fx+ (fx* 27 a) 63) 7))
+                    (a2 (fxshr (fx+ (fx* 18 a) 63) 7))
+                    (a3 (fxshr (fx+ (fx* 9 a) 63) 7))
+                    ((pa !u8-vec) (u8-vec-set pl (fx- p s3) (clamp255 (fx+ p2 a3))))
+                    ((pb !u8-vec) (u8-vec-set pa (fx- p s2) (clamp255 (fx+ p1 a2))))
+                    ((pc !u8-vec) (u8-vec-set pb (fx- p step) (clamp255 (fx+ p0 a1))))
+                    ((pd !u8-vec) (u8-vec-set pc p (clamp255 (fx- q0 a1))))
+                    ((pe !u8-vec) (u8-vec-set pd (fx+ p step) (clamp255 (fx- q1 a2)))))
+               (u8-vec-set pe (fx+ p s2) (clamp255 (fx- q2 a3)))))
+            (t
+             (let* ((fw (clamp-s8 (fx* 3 (fx- q0 p0))))
+                    (a1 (fxshr (clamp-s8 (fx+ fw 4)) 3))
+                    (a2 (fxshr (clamp-s8 (fx+ fw 3)) 3))
+                    (a3 (fxshr (fx+ a1 1) 1))
+                    ((pa !u8-vec) (u8-vec-set pl (fx- p s2) (clamp255 (fx+ p1 a3))))
+                    ((pb !u8-vec) (u8-vec-set pa (fx- p step) (clamp255 (fx+ p0 a2))))
+                    ((pc !u8-vec) (u8-vec-set pb p (clamp255 (fx- q0 a1)))))
+               (u8-vec-set pc (fx+ p step) (clamp255 (fx- q1 a3))))))))))
+
+  ;; Scalar reference over count lines.
+  (def ref-lpf-loop ((mode i64) (pl !u8-vec) (doff i64) (st i64) (cnt i64) (blh i64) (i i64)) -> u8-vec
+    (if (fx>= i cnt) pl
+      (let* ((is-mb (fx< mode 2))
+             (is-v (fx= (fxand mode 1) 1))
+             (tap (if is-v 1 st))
+             (lstep (if is-v st 1))
+             (blim (fxand (fxshr blh 16) 255))
+             (lim (fxand (fxshr blh 8) 255))
+             (hev (fxand blh 255)))
+        (ref-lpf-loop mode (ref-lpf-line is-mb pl (fx+ doff (fx* i lstep)) tap (fx+ (fxshl blim 1) 1) lim hev)
+                      doff st cnt blh (fx+ i 1)))))
+)

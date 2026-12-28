@@ -1219,6 +1219,14 @@
       "tests/game/test_nebula_drop_mods/saves.aln"
       "tests/game/test_void_sentinel_3d_mods/packets.aln"
       "tests/game/test_void_sentinel_3d_mods/snapshots.aln"
+      "tests/media/exif/preview_mods/fallback_ifd.aln"
+      "tests/media/exif/preview_mods/fallback_mutants.aln"
+      "tests/media/golden_mods/codec_edges_png.aln"
+      "tests/media/golden_mods/codec_edges_webp.aln"
+      "tests/media/r5_simd/primitives_mods/lpf_cases.aln"
+      "tests/media/r5_simd/primitives_mods/lpf_reference.aln"
+      "tests/media/w5_camera/cases_a_mods/lut_cube_cases.aln"
+      "tests/media/w5_camera/cases_a_mods/lut_cube_identity.aln"
     ))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).
