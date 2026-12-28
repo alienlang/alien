@@ -4,10 +4,10 @@
 ;;;     (--wasm-strip --wasm-no-eh --wasm-compact --strict-c-abi) and drives the full section 5.4 ABI live in Node
 ;;;     (zero imports, open/exec/short-read/read/close, out-of-i61 2^62 / -2^62 -> -4, null ptr -> -2, ResponsePending
 ;;;     -> -6, Idle -> -5, post-read poison latch -> -7, double-close -> -1, plus end-to-end ADMQ OP-STATS/OP-NEW-ID).
-;;; (2) Compiles profile_core_native.aln to an x86-64 Linux --lib object, links it with the Pure-Alien host queue in
-;;;     tests/db_mobile/abi_shell_hosts/abi_serve_host.aln, and verifies adm_serve_loop live across open, exec, short-read, read,
-;;;     out-of-i61 64-bit host values (INT64_MAX, INT64_MIN -> ADM-ABI-ERR-RANGE without trapping),
-;;;     close, and clean shutdown (prints [SKIP] when cc or node is unavailable).
+;;; (2) Compiles profile_{local,core,full}_native.aln to x86-64 Linux --lib objects, links each with the Pure-Alien
+;;;     host queue in tests/db_mobile/abi_shell_hosts/abi_serve_host.aln, and verifies adm_serve_loop live across open,
+;;;     exec, pending-reply exec, short-read, read, exact i61/u32 boundaries (2^60, -2^60 - 1, 1 << 32, INT64_MAX,
+;;;     INT64_MIN), op 23 mlen=292/293 on full, close, and clean shutdown (prints [SKIP] when cc or node is unavailable).
 
 (import devtools.mod_path :as mp)
 (import sh :as sh)
@@ -147,7 +147,7 @@
           (progn (print (s/rstrip-nl (at rr 1))) 0)
           (progn (print-err (cat "[FAIL] " label " run: " (cat (at rr 1) (at rr 2)))) 1))))))
 
-;; Compile and run one native serve-loop profile (local=0 or core=1) against the Pure-Alien host. The
+;; Compile and run one native serve-loop profile (local=0, core=1, or full=3) against the Pure-Alien host. The
 ;; profile carries a library prefix to keep its lifecycle symbols distinct from other linked Alien libraries.
 (def- run-native-profile-check ((root str) (wd str) (cc str) (prof str) (want-lvl i64)) -> i64
     (!io !fs !fs-ro !exec !try)
@@ -165,14 +165,17 @@
       (t (let ((r (link-run cc (list host obj) (sh/path-join wd (cat "host_stub_" prof)) (list (str want-lvl))
                             "[PASS] native serve-loop" (cat "native serve-loop (" prof ")"))))
            (if (fx= r 0) (progn (print (cat "[PASS] native serve-loop profile " prof)) 0) r))))))
-;; Compile and run the live native serve-loop host tests for both local and core profiles.
+;; Compile and run the live native serve-loop host tests for local, core, and full profiles.
 (def- run-native-abi-check ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let ((cc (sh/sys-which "cc"))
         (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
     (if (or (null cc) (not (equal arch "x86_64")))
       (progn (print "[SKIP] abi_shell_test native serve-loop: cc or x86_64 host unavailable") 0)
       (let ((r0 (run-native-profile-check root wd cc "local" 0)))
-        (if (fx= r0 0) (run-native-profile-check root wd cc "core" 1) r0)))))
+        (if (fx= r0 0)
+          (let ((r1 (run-native-profile-check root wd cc "core" 1)))
+            (if (fx= r1 0) (run-native-profile-check root wd cc "full" 3) r1))
+          r0)))))
 
 ;; Alien source for Wasm32 M2/M3 (f64 x) safety + Wasm reset busy-handle trap-poisoning regression test.
 (def- wasm-diet-r1-aln-src () -> str
