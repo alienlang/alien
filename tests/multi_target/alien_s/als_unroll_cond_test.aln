@@ -1,0 +1,429 @@
+#!/usr/bin/env alien-run
+;;; Check Typed Alien-S source unrolling before AIR lowering and execute the same
+;;; leaves on x86-64, AArch64 and Wasm32 with independent expected results.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Run a build or check, retaining the command and diagnostics on failure.
+(def- run-ok ((argv (list str))) -> str (!exec !io)
+  (let ((r (sys-exec argv "")))
+    (if (fx= (at r 0) 0) (at r 1)
+      (error (cat (string-join argv " ") " (exit " (str (at r 0)) ")\n" (at r 1) (at r 2))))))
+
+;; The original loop, with a nonconstant threshold so that each cloned test must use its own index.
+(def- touch-form ()
+  '(def touch ((sc (slice u8 mut)) (left i64)) -> i64
+     (let ((i i64 0))
+       (while (< i 64)
+         (put-u64! sc i (cond ((<= i left) 1) (else 0)))
+         (set! i (+ i 8)))
+       (return i))))
+
+;; Positive cases for slice aliases/bulk ops, field operands and value versus lane SIMD operands.
+(def- extra-unrolled ()
+  '((struct-layout Cell (value u64))
+    (struct-layout Box (xs (array u64 4)))
+    (def- views () -> i64
+      (local-buf d 32)
+      (let ((acc i64 0) (i i64 0))
+        (while (< i 4)
+          (slice-memset! d i (+ i 48) 1)
+          (slice-memcpy! d (+ i 4) (bytes "1234") i 1)
+          (slice-memmove! d (+ i 8) d (+ i 4) 1)
+          (if (< (slice-memcmp d i d (+ i 4) 1) 0) (set! acc (+ acc 1)))
+          (slice-set! d (+ i 12) (slice-ref d (+ i 8)))
+          (set! i (+ i 1)))
+        (return (+ acc (slice-ref d 15)))))
+    (def- fields () -> i64
+      (local-buf d 32)
+      (let ((acc i64 0) (i i64 0))
+        (while (< i 4)
+          (field-put! Cell value d (* i 8) (+ i 2))
+          (set! acc (+ acc (+ (field-get Cell value d (* i 8)) (+ (sizeof Cell) (offsetof Cell value)))))
+          (set! i (+ i 1)))
+        (return acc)))
+    (def- array-fields () -> i64
+      (local-buf d 32)
+      (let ((acc i64 0) (i i64 1))
+        (while (<= i 4)
+          (field-at-put! Box xs d 0 (- i 1) (+ i 2))
+          (set! acc (+ acc (field-at Box xs d 0 (- i 1))))
+          (set! i (+ i 1)))
+        (return acc)))
+    (def- fp-literals () -> i64
+      (local-buf d 32)
+      (let ((acc i64 0) (i i64 0))
+        (while (< i 4)
+          (put-f64! d (* i 8) 1.5)
+          (set! acc (+ acc (f64->i64 (f64+ (load-f64 d (* i 8)) (f64 2.5)))))
+          (set! acc (+ acc (f32->i64 (f32 1.5))))
+          (set! i (+ i 1)))
+        (return acc)))
+    (def- inner-unrolled ((n i64)) -> i64
+      (let ((acc i64 0) (outer i64 0))
+        (while (< outer n)
+          (let ((i i64 0))
+            (while (< i 3)
+              (set! acc (+ acc (cond ((< i outer) (+ i 1)) (else 0))))
+              (set! i (+ i 1))))
+          (set! outer (+ outer 1)))
+        (return acc)))
+    (def- simd () -> i64
+      (local-buf d 32)
+      (let ((acc i64 0) (i i64 0))
+        (while (< i 4)
+          (put-v128-u8! d 0 (v128-splat-u8 (+ i 10)))
+          (set! acc (+ acc (v128-extract-i32 (v128-insert-i32 (v128-splat-i32 0) 1 i) 1)))
+          (set! i (+ i 1)))
+        (return (+ acc (at d 15)))))
+    (def- atomics ((sc (slice u8 mut))) -> i64
+      (let ((acc i64 0) (i i64 0))
+        (while (< i 4)
+          (atomic-store-u8! sc i (+ i 1) :relaxed)
+          (set! acc (+ acc (atomic-load-u8 sc i :relaxed)))
+          (set! i (+ i 1)))
+        (return acc)))))
+
+;; All loops here meet the trip-count gate. Each has a construct that must keep the outer loop rolled.
+(def- rolled-forms ()
+  '((struct-layout ShortBox (xs (array u64 2)))
+    (def- guarded-array () -> i64
+      (local-buf d 16)
+      (let ((acc i64 0) (i i64 0))
+        (while (< i 4)
+          (if (< i 2)
+            (progn
+              (field-at-put! ShortBox xs d 0 i (+ i 3))
+              (set! acc (+ acc (field-at ShortBox xs d 0 i)))))
+          (set! i (+ i 1)))
+        (return acc)))
+    (def- shadow-parallel () -> i64
+      (let ((acc i64 0) (i i64 0))
+        (while (< i 3)
+          (let ((i i64 (+ i 10)) (y i64 i))
+            (set! acc (+ acc (+ i y))))
+          (set! i (+ i 1)))
+        (return acc)))
+    (def- shadow-sequential () -> i64
+      (let ((acc i64 0) (i i64 0))
+        (while (< i 3)
+          (let* ((i i64 (+ i 10)) (y i64 i))
+            (set! i (+ i 1))
+            (set! acc (+ acc (+ i y))))
+          (set! i (+ i 1)))
+        (return acc)))
+    (def- inner-loop () -> i64
+      (let ((acc i64 0) (i i64 0))
+        (while (< i 4)
+          (let ((j i64 0))
+            (while (< j i)
+              (set! acc (+ acc (+ j i)))
+              (set! j (+ j 1))))
+          (set! i (+ i 1)))
+        (return acc)))
+    (def- exits ((stop i64)) -> i64
+      (let ((acc i64 0) (i i64 0))
+        (while (< i 7)
+          (cond ((= i stop) (break))
+                ((= i 1) (set! i (+ i 1)) (continue))
+                (else (set! acc (+ acc i))))
+          (set! i (+ i 1)))
+        (return (+ acc i))))
+    (def- writes-iv () -> i64
+      (let ((acc i64 0) (i i64 0))
+        (while (< i 5)
+          (if (= i 2) (set! i 4))
+          (set! acc (+ acc i))
+          (set! i (+ i 1)))
+        (return acc)))
+    (def- bump ((x i64)) -> i64 (return (+ x 1)))
+    (def- calls () -> i64
+      (let ((acc i64 0) (i i64 0))
+        (while (< i 3)
+          (set! acc (+ acc (call-leaf bump i)))
+          (set! i (+ i 1)))
+        (return acc)))
+    (def- views-bind ((d (slice u8 mut))) -> i64
+      (let ((i i64 0))
+        (while (< i 4)
+          (slice-sub sub d i 1)
+          (put! sub 0 (+ i 7))
+          (set! i (+ i 1)))
+        (return (at d 3))))))
+
+;; A runtime-bound 2x early-exit scan shares the same substitution walker, including array reads.
+(def- scan-form (name term)
+  `(def- ,name ((s (slice u8)) (key i64)) -> i64
+     (let* ((bound i64 (len s)) (i i64 0))
+       (while (<= (+ i 8) bound)
+         (if (= ,term key) (return 0x63))
+         (set! i (+ i 8)))
+       (return i))))
+
+;; Both field ops must clone dynamic indexes and keep the ordinary bounds checks.
+(def- array-index-case (name idx)
+  `(def- ,name ((n i64)) -> i64
+     (local-buf d 32)
+     (let ((acc i64 0) (i i64 0))
+       (while (< i 4)
+         (let ((j i64 (+ n (shr i 1))))
+           (field-at-put! Box xs d 0 ,idx (+ i 3))
+           (set! acc (+ acc (field-at Box xs d 0 ,idx))))
+         (set! i (+ i 1)))
+       (return acc))))
+
+;; Materialize the four index shapes for the structural and execution checks.
+(def- array-index-forms ()
+  (list (array-index-case 'array-div '(/ i 2))
+        (array-index-case 'array-shr '(shr i 1))
+        (array-index-case 'array-let 'j)
+        (array-index-case 'array-param 'n)))
+
+;; A deterministic 128-program grid: 2..8 iterations, strides 1..7, signed starts, both bounds, four body shapes.
+(def- shape ((id i64))
+  (let* ((lo (fx- (mod id 11) 5))
+         (step (fx+ 1 (mod (fx/ id 3) 7)))
+         (trips (fx+ 2 (mod id 7)))
+         (inclusive (fx= (mod (fx/ id 4) 2) 0)))
+    (vec lo step trips (if inclusive '<= '<) (fx+ lo (fx- (fx* trips step) (if inclusive step 0))))))
+
+;; Give each generated kernel its own lowered routine so we can prove that all 128 unrolled.
+(def- kernel-name ((id i64)) -> sym (string-to-symbol (cat "grid-" (str id))))
+
+;; Generate a body with IV uses in tests, arms, parallel/sequential bindings and carried assignments.
+(def- grid-body ((id i64))
+  (case (mod id 4)
+    (0 '(set! acc (+ (* acc 3)
+                     (cond ((<= i seed) (+ i 7)) ((= (bit-and i 1) 0) (- i seed)) (else (- 0 i))))))
+    (1 '(set! acc (+ (* acc 3)
+                     (if (and (not (> i seed)) (or (< i 0) (!= (bit-and i 1) 0))) (+ i 7) (- i seed)))))
+    (2 '(cond ((<= i seed) (set! acc (* acc 3)) (set! acc (+ acc (+ i 7))))
+              ((= (bit-and i 1) 0) (set! acc (+ (* acc 3) (- i seed))))
+              (t (progn (set! acc (* acc 3)) (set! acc (- acc i))))))
+    (else '(let ((x i64 (+ i 7)) (y i64 (* i 2)))
+             (let* ((z i64 (+ y i)) (w i64 (- x seed)))
+               (set! acc (+ (* acc 3) (if (< z 0) w (+ z w)))))))))
+
+;; Assemble one tiny loop with a constant trip count and a dynamic seed.
+(def- kernel ((id i64))
+  (let ((row (shape id)))
+    `(def- ,(kernel-name id) ((seed i64)) -> i64
+       (let ((i i64 ,(at row 0)) (acc i64 seed))
+         (while (,(at row 3) i ,(at row 4))
+           ,(grid-body id)
+           (set! i (+ i ,(at row 1))))
+         (return (+ acc i))))))
+
+;; Evaluate one term independently in Alien, without executing the generated Alien-S source.
+(def- term ((kind i64) (i i64) (seed i64)) -> i64
+  (let ((odd (not (fx= (mod i 2) 0))))
+    (case kind
+      (1 (if (and (fx<= i seed) (or (fx< i 0) odd)) (fx+ i 7) (fx- i seed)))
+      (3 (fx+ (fx- (fx+ i 7) seed) (if (fx< i 0) 0 (fx* 3 i))))
+      (else (cond ((fx<= i seed) (fx+ i 7)) (odd (fx- 0 i)) (else (fx- i seed)))))))
+
+;; Reference enumerates mathematical indices rather than evaluating a source while test or step.
+(def- reference ((kind i64) (lo i64) (step i64) (trip i64) (seed i64) (j i64) (acc i64)) -> i64
+  (let ((i (fx+ lo (fx* j step))))
+    (if (fx= j trip) (fx+ acc i)
+      (reference kind lo step trip seed (fx+ j 1) (fx+ (fx* acc 3) (term kind i seed))))))
+
+;; Emit a distinct status per case, including the final IV value in the grid comparison.
+(def- grid-check ((id i64))
+  (let* ((row (shape id))
+         (seed (fx- (mod id 17) 8))
+         (want (reference (mod id 4) (at row 0) (at row 1) (at row 2) seed 0 seed)))
+    `(if (!= (call-leaf ,(kernel-name id) ,seed) ,want) (return ,(fx+ 32 id)))))
+
+;; Materialize consecutive grid cases in ascending order.
+(def- grid ((f (fn (i64) any)) (id i64) acc)
+  (if (fx< id 0) acc (grid f (fx- id 1) (cons (funcall f id) acc))))
+
+;; Invoke each leaf and compare every word of the original repro, including all four thresholds.
+(def- driver ()
+  `(def check_all ((sc (slice u8 mut))) -> i64
+     (if (!= (call-leaf touch sc 0) 64) (return 1))
+     ,@(touch-check 0 0 2 nil)
+     (if (!= (call-leaf touch sc 8) 64) (return 1))
+     ,@(touch-check 0 8 3 nil)
+     (if (!= (call-leaf touch sc 24) 64) (return 1))
+     ,@(touch-check 0 24 4 nil)
+     (if (!= (call-leaf touch sc 64) 64) (return 1))
+     ,@(touch-check 0 64 5 nil)
+     (if (!= (call-leaf views) 56) (return 6))
+     (if (!= (call-leaf fields) 46) (return 7))
+     (if (!= (call-leaf simd) 19) (return 8))
+     (if (!= (call-leaf guarded-array) 7) (return 9))
+     (if (!= (call-leaf shadow-parallel) 36) (return 10))
+     (if (!= (call-leaf shadow-sequential) 69) (return 11))
+     (if (!= (call-leaf inner-loop) 18) (return 12))
+     (if (!= (call-leaf exits 4) 9) (return 13))
+     (if (!= (call-leaf writes-iv) 5) (return 14))
+     (if (!= (call-leaf calls) 6) (return 15))
+     (if (!= (call-leaf views-bind sc) 10) (return 16))
+     (put-u64! sc 8 8)
+     (put-u64! sc 16 16)
+     (put-u64! sc 32 32)
+     (if (!= (call-leaf stride-scan sc 8) 99) (return 17))
+     (if (!= (call-leaf stride-scan sc 16) 99) (return 18))
+     (if (!= (call-leaf stride-scan sc 32) 99) (return 19))
+     (if (!= (call-leaf stride-scan sc 48) 64) (return 20))
+     (if (!= (call-leaf array-fields) 18) (return 21))
+     (if (!= (call-leaf fp-literals) 20) (return 22))
+     (if (!= (call-leaf inner-unrolled 4) 10) (return 23))
+     (if (!= (call-leaf atomics sc) 10) (return 24))
+     (if (!= (call-leaf array-div 0) 18) (return 25))
+     (if (!= (call-leaf array-shr 0) 18) (return 26))
+     (if (!= (call-leaf array-let 1) 18) (return 27))
+     (if (!= (call-leaf array-param 3) 18) (return 28))
+     (put-u64! sc 0 0)
+     (if (!= (call-leaf field-scan sc 16) 99) (return 29))
+     ,@(grid grid-check 127 nil)
+     (return 0)))
+
+;; Generate exact u64 checks at distinct byte offsets, not just a sum or checksum.
+(def- touch-check ((i i64) (left i64) (fail i64) acc)
+  (if (fx= i 64) (reverse acc)
+    (touch-check (fx+ i 8) left fail
+      (cons `(if (!= (load-u64 sc ,i) ,(if (fx<= i left) 1 0)) (return ,fail)) acc))))
+
+;; Match a write to a source induction variable, not one of the generated bulk-memory loop locals.
+(def- writes-iv-p (tree iv) -> bool
+  (and (pairp tree)
+    (or (and (eq (car tree) 'set!) (eq (nth 1 tree) iv)) (writes-iv-p (car tree) iv) (writes-iv-p (cdr tree) iv))))
+
+;; A surviving loop has a direct source IV update; inner-loop clones may assign inside a rolled outer loop.
+(def- has-iv-loop (tree iv) -> bool
+  (and (pairp tree)
+    (or (and (eq (car tree) 'while) (writes-iv-p (cdr (cdr tree)) iv)
+             (or (eq iv 'outer) (not (writes-iv-p (cdr (cdr tree)) 'outer))))
+        (has-iv-loop (car tree) iv) (has-iv-loop (cdr tree) iv))))
+
+;; Index the expanded routines by their emitted names.
+(def- routine-map (rs acc)
+  (if (null rs) acc
+    (let ((r (car rs)))
+      (routine-map (cdr rs) (if (eq (car r) 'routine) (put acc (nth 1 r) r) acc)))))
+
+;; Confirm the expected source unroll decision for each named routine.
+(def- check-loops (rs names (rolled bool)) -> bool !io
+  (if (null names) t
+    (let* ((name (str (car names))) (r (get rs name)))
+      (if (and (not (null r)) (equal (has-iv-loop r 'i) rolled))
+        (check-loops rs (cdr names) rolled)
+        (error (cat "wrong source unroll decision for " name ": " (format-sexp r)))))))
+
+;; Check that the regression cannot pass merely because the compiler stopped unrolling eligible loops.
+(def- check-expansion ((compiler str) (src str)) -> bool (!exec !io)
+  (let* ((out (run-ok (list compiler "--call" "xa-air-rt-s-expand-mod" "--aln-file-arg" src)))
+         (parsed (try-parse-lisp out)))
+    (if (not (eq (at parsed 0) 'ok)) (error out)
+      (let* ((rs (routine-map (car (at parsed 1)) (map)))
+             (positive (append '(touch views fields simd array-fields fp-literals inner-unrolled atomics
+                                  array-div array-shr array-let array-param) (grid kernel-name 127 nil)))
+             (negative '(guarded-array shadow-parallel shadow-sequential inner-loop exits writes-iv calls views-bind)))
+        (check-loops rs positive nil)
+        (check-loops rs negative t)
+        (if (not (has-iv-loop (get rs "inner-unrolled") 'outer))
+          (error "the dynamic outer loop did not stay rolled") nil)
+        (if (not (and (s/contains (format-sexp (get rs "stride-scan")) "xa-s-inv2-")
+                      (s/contains (format-sexp (get rs "field-scan")) "xa-s-inv2-")))
+          (error "the runtime-bound stride-8 scans did not both 2x-unroll") nil)
+        (print "[PASS] source expansion: 128 generated loops, checked array indexes, atomics and 2x scans; ineligible loops stay rolled")
+        t))))
+
+;; Malformed forms keep their source diagnostics.
+(def- check-rejections ((compiler str) rows) -> bool (!exec !io)
+  (if (null rows) t
+    (let* ((row (car rows))
+           (leaf `(def rejected () -> i64
+                    (let ((i i64 0) (acc i64 0))
+                      (while (< i 4) ,(car row) (set! i (+ i 1))) (return acc))))
+           (r (sys-exec (list compiler "--call" "xa-air-rt-s-expand" "--args" (format-sexp (list leaf))) "")))
+      (if (and (not (fx= (at r 0) 0)) (s/contains (cat (at r 1) (at r 2)) (nth 1 row)))
+        (check-rejections compiler (cdr rows))
+        (error (cat "unexpected result for " (format-sexp row) ": " (at r 1) (at r 2)))))))
+
+;; Link AArch64 without a cross libc or sysroot: the ABI shim just supplies scratch space and exits with the status.
+(def- run-aarch64 ((obj str) (exe str) (d str) (host str)) -> bool (!fs-ro !exec !io)
+  (let* ((native (equal host "aarch64"))
+         (as (sh/which (if native "as" "aarch64-linux-gnu-as")))
+         (ld (sh/which (if native "ld" "aarch64-linux-gnu-ld")))
+         (qemu (if native nil (sh/find-qemu-aarch64)))
+         (shim (cat obj ".shim.o")))
+    (if (and as ld (or native qemu))
+      (progn
+        (run-ok (list as (cat d "/start-a64.s") "-o" shim))
+        (run-ok (list ld "-o" exe shim obj))
+        (run-ok (if qemu (list qemu exe) (list exe))) t)
+      (progn (print "[SKIP] AArch64 execution: assembler, linker or runner not found") nil))))
+
+;; Link and run already verified objects using only a thin C-ABI or module-loader boundary.
+(def- run-target ((target str) (obj str) (d str) (host str)) -> bool (!fs-ro !exec !io)
+  (let ((exe (cat obj ".exe")))
+    (cond
+      ((equal target "wasm32-none")
+       (let ((ld (sh/which "wasm-ld")) (node (sh/which "node")))
+         (if (and ld node)
+           (progn
+             (run-ok (list ld "--no-entry" "--export=check_all" "--export=__heap_base" "--export-memory" "-o" exe obj))
+             (run-ok (list node (cat d "/run.cjs") exe)) t)
+           (progn (print "[SKIP] Wasm32 execution: wasm-ld or Node not found") nil))))
+      ((equal target "aarch64-linux") (run-aarch64 obj exe d host))
+      (else
+       (let ((cc (sh/which "cc")))
+         (if (and (equal host "x86_64") cc)
+           (progn (run-ok (list cc (cat d "/run.c") obj "-o" exe)) (run-ok (list exe)) t)
+           (progn (print "[SKIP] x86-64 execution: x86-64 host or cc not found") nil)))))))
+
+;; Build each profile with the independent verifier, and execute when tools are present.
+(def- matrix-target ((alien str) (src str) (d str) (host str) (target str) (opts (list str)) (ran i64)) -> i64 (!fs-ro !exec !io)
+  (if (null opts) ran
+    (let* ((opt (car opts)) (obj (cat d "/" target opt ".o")))
+      (run-ok (list alien "--target" target opt "--allow-fp-simd" "--verify-ir" "--file" src "--out-obj" obj))
+      (let ((live (run-target target obj d host)))
+        (print (cat "[PASS] " target " " opt
+                 (if live ": 4 threshold rows, audited forms, 128 differential cases" ": verified object only")))
+        (matrix-target alien src d host target (cdr opts) (if live (fx+ ran 1) ran))))))
+
+;; Serialize generated forms as a source file.
+(def- source-lines (forms acc) -> (list str)
+  (if (null forms) (reverse acc) (source-lines (cdr forms) (cons (format-sexp (car forms)) acc))))
+
+;; Run structural and live checks in isolated scratch storage.
+(def- suite ((d str)) -> i64 (!fs !exec !io)
+  (let* ((src (cat d "/unroll.als"))
+         (scans (list (scan-form 'stride-scan '(load-u64 s i))
+                      (scan-form 'field-scan '(+ (load-u64 s i) (field-at Box xs s 0 0)))))
+         (indexes (array-index-forms))
+         (forms (append (extra-unrolled) (list (touch-form)) scans indexes (rolled-forms) (grid kernel 127 nil) (list (driver))))
+         (compiler (sh/getenv-or "COMPILER" "build/alien-compiler"))
+         (alien (sh/getenv-or "ALIEN_BIN" "build/alien")))
+    (write-file src (cat (string-join (source-lines forms nil) "\n") "\n"))
+    (check-expansion compiler src)
+    ;; case/when/unless are hosted Alien forms, not part of the Typed Alien-S grammar.
+    (check-rejections compiler
+      '(((case i (0 (progn))) "unsupported statement")
+        ((when (< i 2) (progn)) "unsupported statement")
+        ((unless (< i 2) (progn)) "unsupported statement")
+        ((set! acc (unknown-op i)) "unsupported expression")
+        ((set! acc (v128-extract-i32 (v128-splat-i32 i) acc)) "bad v128 imm")
+        ((set! acc (v128-extract-i32 (v128-insert-i32 (v128-splat-i32 0) acc i) 0)) "bad v128 imm")))
+    (write-file (cat d "/run.c")
+      "#include <stdint.h>\n#include <stdio.h>\nextern int64_t check_all(uint8_t *, int64_t);\nint main(void) { uint64_t sc[8] = {0}; int64_t rc = check_all((uint8_t *)sc, 64); if (rc) fprintf(stderr, \"unroll case %lld\\n\", (long long)rc); return rc != 0; }\n")
+    (write-file (cat d "/start-a64.s")
+      ".text\n.globl _start\n_start:\n sub sp, sp, #64\n mov x0, sp\n mov x1, #64\n bl check_all\n mov x8, #93\n svc #0\n.section .note.GNU-stack,\"\",%progbits\n")
+    (write-file (cat d "/run.cjs")
+      "const bytes = require('node:fs').readFileSync(process.argv[2]);\nconst wasm = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;\nconst sc = wasm.__heap_base.value;\nif (sc + 64 > wasm.memory.buffer.byteLength) wasm.memory.grow(1);\nconst rc = wasm.check_all(sc, 64n);\nif (rc !== 0n) throw Error(`unroll case ${rc}`);\n")
+    (let* ((host (s/rstrip-nl (run-ok '("uname" "-m"))))
+           (opts '("-O1" "-O2" "-Os"))
+           (ran (+ (matrix-target alien src d host "x86-64-linux" opts 0)
+                   (matrix-target alien src d host "aarch64-linux" opts 0)
+                   (matrix-target alien src d host "wasm32-none" opts 0))))
+      (print (if (fx= ran 9) "[PASSED] Alien-S unroll" "[PASSED-WITH-SKIPS] Alien-S unroll"))
+      0)))
+
+;; Entry for the multi-target test runner.
+(def xa-cli-main () -> i64 (!fs !exec !io !try)
+  (sh/with-temp-dir "als-unroll-cond" suite))
