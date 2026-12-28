@@ -1,0 +1,734 @@
+;;; tests/ml/rt_aln/core/p3_rt_selftest_e2e_repl_test.aln -- Additional Pure-Alien native coverage for the FFI selftest math.
+;;;
+;;; This file adds native Pure-Alien checks alongside the six legacy FFI selftests and does not
+;;; replace them or authorize their deletion. It exercises the same landed CPU kernels, RNG and
+;;; PTX emitters through direct calls with independent references:
+;;;   tests/ml/m13_ffi_inproc_rt_test.aln (in-process rt lifecycle over the C library)
+;;;     related checks: check-tensor-lifecycle and check-cuda-guards below.
+;;;   tests/ml/m14_qdecode_hardening_test.aln (quant decode hardening over native helpers)
+;;;     related checks: check-hardening (malformed, overflow, zero-dim, NaN/Inf) and check-rng.
+;;;   tests/ml/m18_recsys_e2e_ffi_test.aln (end-to-end RecSys pipeline over the C library)
+;;;     related check: check-recsys-pipeline below (chained embedding, SiLU-gated HSTU, softmax pool).
+;;;   tests/ml/m19_w32b_bigo_ffi_test.aln (big-O and Hopper SoC parity over the C library)
+;;;     related checks: check-large-n-output (large-N output correctness at N=65536, 131072, 262144)
+;;;     and check-hopper-catalog below. Big-O scaling stays covered by m19_w32b_bigo_ffi_test.aln.
+;;;   tests/ml/m20_rt_cpu_selftest_ffi_test.aln (CPU DMA, workspace and session selftests)
+;;;     related checks: check-gemm, check-conv, check-rmsnorm, check-softmax, check-dot
+;;;     and check-tensor-lifecycle over the landed CPU kernels.
+;;;   tests/ml/m21_rt_cuda_selftest_ffi_test.aln (CUDA launch, context and graph selftests)
+;;;     related checks: check-hopper-catalog, check-llm-catalog and check-cuda-guards below.
+;;;
+;;; Coverage actually generated and checked here:
+;;;   - Hopper: hopper_ptx_catalog lists 19 keys (hopper_soc_rms, hopper_soc, h100_b1_flash_decode,
+;;;     h100_b1_fp8, h100_b1_qkv_rope, h100_b1_swiglu, h100_b1_swiglu_fast, h100_b1_kvq, h100_b2_moe,
+;;;     h100_b2_embed, h100_b2_w4a16, h100_b2_w8a16_rms, sm90a_wgmma, sm89_wgmma_fb, sm80_wgmma_fb,
+;;;     fa4_sm100, fa4_cg2_sm100, scale8, cuda_cast). All 19 keys are checked for distinct nonempty
+;;;     names; three representative keys (hopper_soc, scale8, cuda_cast) are emitted twice for
+;;;     determinism and first-entry checks. These are structural checks. In addition, the scale8
+;;;     module is checked for exact header text (.version 7.0, .target sm_80, .address_size 64) and
+;;;     exact instruction counts in the whole module and in entry scale8_add_f32, whose slice must
+;;;     contain exactly one add.rn.f32 and no sub.rn.f32, so changing that add to sub fails.
+;;;   - LLM: cuda_llm_ptx lists 12 keys (sampling, llama3-argmax, qwen3-tp8, llama3-tp4, lora-linear,
+;;;     lora-sgmv, rl, skinny-base, skinny-f32, skinny-swiglu, gemm-sym, topk-fast). All 12 keys are
+;;;     checked for distinctness; sampling, llama3-argmax and gemm-sym are emitted for determinism
+;;;     and disjoint entry checks. These are structural checks. In addition, the sampling module is
+;;;     checked for exact header text and exact instruction counts, and entry alien_sample_argmax_f32
+;;;     is sliced out and must contain exactly 16 max.u64 and no min.u64, so changing that max to min
+;;;     fails. The extra checks are spot-checks on key entries, not a full PTX audit. The full
+;;;     181-module PTX registry and other entries stay with their dedicated emitter suites.
+;;;
+;;; What stays with the legacy suites and dedicated suites (not covered here):
+;;;   - quantized blocks, corrupted GGUF files, checkpoints, CRC32, DLPack, fork, SIGBUS, OOM,
+;;;     physical GPU launches, legacy C-ABI, effectful handler dispatch, full 181-module PTX registry.
+;;;   - No physical GPU is assumed here. PTX text is emitted and compared, but no module
+;;;     is loaded, no kernel is launched, and no CUDA context is opened. Real launch,
+;;;     device memory and graph-execution behavior remain covered by the legacy suites.
+;;;   - No legacy C-ABI lanes are exercised here. The C-ABI decode, encode and verb
+;;;     lanes that need a legacy library object are not reimplemented; only the landed
+;;;     Pure-Alien modules under ext/ml/rt_aln and lib/ml are called directly.
+;;;   - This compiled binary does not link the command handler modules
+;;;     (cpu.dyn_emb, cpu.hstu, cpu.interact). Those modules register effectful
+;;;     handlers, and the compiler forbids linking them together with the PTX emitter
+;;;     modules in a program that itself has no dynamic dispatch. Direct handler
+;;;     dispatch (for example dispatch-dyn-emb and the HSTU handlers, which the
+;;;     existing dedicated suites already exercise through the registry) therefore
+;;;     stays with those suites and the legacy FFI suites. This suite covers the same
+;;;     embedding and HSTU arithmetic through the landed CPU kernels themselves
+;;;     (dot, silu and softmax), which is the math the handlers run.
+;;;   - The full 181-module CUDA PTX registry (cuda_ptx_catalog) is not linked here:
+;;;     building it into an executable exceeds the compiler heap and it is already
+;;;     covered as an alien-run suite. This suite links the landed Hopper registry
+;;;     (hopper_ptx_catalog, 19 keys) and the landed LLM registry (cuda_llm_ptx,
+;;;     12 keys) and checks only the keys and entries stated above.
+;;; Every check below calls only landed Pure-Alien modules, uses an independent
+;;; reference (hand values, a naive loop in this file, or exact PTX instruction
+;;; substrings taken from outside the emitters) rather than the kernel itself,
+;;; and is written to give the same pass or fail under -O2, -O1, and -O1 with a 64 KiB
+;;; garbage-collector size. No check reads a wall clock: large-N output correctness
+;;; is checked by exact output values at N=65536, 131072 and 262144. The PTX
+;;; catalog checks are structural checks plus exact instruction spot-checks on
+;;; key entries, not a full PTX audit, as stated above. Big-O scaling stays
+;;; covered by tests/ml/m19_w32b_bigo_ffi_test.aln. Failure aborts with a
+;;; message naming the check.
+
+(import cpu.rt_iface :as rt)
+(import cpu.simd_kernels :as sk)
+(import ml.philox :as ph)
+(import ml.math_pure :as mp)
+(import hopper_ptx_catalog :as hp)
+(import cuda_llm_ptx :as lp)
+
+;; ---- generic helpers ----
+
+;; Abort the run when ok is nil, so the first bad invariant is the reported one.
+(def- chk ((ok bool) (msg str)) -> i64
+  (if ok 0 (error (cat "p3_rt_selftest FAIL: " msg))))
+
+;; Unwrap an ok result, or abort with the contract code and message.
+(def- must ((r (pair sym any)) (label str)) -> any
+  (if (eq (car r) 'ok)
+    (cdr r)
+    (error (cat "p3_rt_selftest FAIL: " label " " (rt/rterr-code (cdr r)) " " (rt/rterr-msg (cdr r))))))
+
+;; True when a contract result is an error with exactly the wanted code.
+(def- err-is ((r (pair sym any)) (code str)) -> bool
+  (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) code)))
+
+;; Absolute value without depending on any module under test.
+(def- fabs ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; True only when both values are non-NaN and agree within an absolute tolerance.
+(def- near ((a f64) (b f64) (tol f64)) -> bool
+  (and (f64= a a) (f64= b b) (not (f64> (fabs (f64- a b)) tol))))
+
+;; True only for NaN, tested without depending on any module under test.
+(def- is-nan ((x f64)) -> bool
+  (not (f64= x x)))
+
+;; True only for positive or negative infinity.
+(def- is-inf ((x f64)) -> bool
+  (or (f64> x 1.7976931348623157e308) (f64< x -1.7976931348623157e308)))
+
+;; The canonical quiet NaN used by the hardening checks.
+(def- qnan () -> f64
+  (bits->f64 9221120237041090560))
+
+;; Count occurrences of pat in s starting at i.
+(def- occurs ((s str) (pat str) (i i64) (acc i64)) -> i64
+  (let ((p (string-find s pat i)))
+    (if (fx< p 0) acc (occurs s pat (fx+ p (len pat)) (fx+ acc 1)))))
+
+;; First element that occurs again later in xs, or nil.
+(def- first-dup ((xs (list str)) (seen map)) -> (? str)
+  (cond
+    ((null xs) nil)
+    ((has seen (car xs)) (car xs))
+    (t (first-dup (cdr xs) (put seen (car xs) t)))))
+
+;; True when every key is nonempty.
+(def- all-nonempty? ((xs (list str)) (i i64)) -> bool
+  (if (fx>= i (length xs))
+    t
+    (and (fx> (len (nth i xs)) 0) (all-nonempty? xs (fx+ i 1)))))
+
+;; Append xs and ys in order.
+(def- cat-lists ((xs (list str)) (ys (list str))) -> (list str)
+  (if (null xs)
+    ys
+    (cons (car xs) (cat-lists (cdr xs) ys))))
+
+;; True when x occurs in xs by identity.
+(def- sym-in? ((x sym) (xs (list sym))) -> bool
+  (cond
+    ((null xs) nil)
+    ((eq x (car xs)) t)
+    (t (sym-in? x (cdr xs)))))
+
+;; True when xs has no duplicate symbol.
+(def- syms-distinct? ((xs (list sym))) -> bool
+  (cond
+    ((null xs) t)
+    ((sym-in? (car xs) (cdr xs)) nil)
+    (t (syms-distinct? (cdr xs)))))
+
+;; Larger of two floats, for naive reference max.
+(def- fmax ((x f64) (y f64)) -> f64
+  (if (f64< x y) y x))
+
+;; Assemble a test buffer owned by st; caller frees it with host-free.
+(def- buf ((st rt/RtState) (nbytes i64) (label str)) -> i64 !ffi
+  (must (rt/rt-host-alloc! st nbytes) label))
+
+;; Release a buffer from buf.
+(def- buf-free ((st rt/RtState) (ptr i64)) -> i64 !ffi
+  (must (rt/rt-host-free! st ptr) "host-free") 0)
+
+;; Bytes needed for n f32 elements.
+(def- f32-bytes ((n i64)) -> i64
+  (fx* n 4))
+
+;; Write n f32 values starting at index i.
+(def- write-f32-vec ((ptr i64) (xs (list f64)) (i i64)) -> i64 !ffi
+  (if (null xs)
+    0
+    (progn (ffi-write-f32 ptr (fx* i 4) (car xs)) (write-f32-vec ptr (cdr xs) (fx+ i 1)))))
+
+;; Read n f32 values starting at index i into a list.
+(def- read-f32-vec ((ptr i64) (i i64) (n i64) (acc (list f64))) -> (list f64) !ffi
+  (if (fx>= i n)
+    (reverse acc)
+    (read-f32-vec ptr (fx+ i 1) n (cons (ffi-read-f32 ptr (fx* i 4)) acc))))
+
+;; Read one f32 element.
+(def- read-f32-at ((ptr i64) (i i64)) -> f64 !ffi
+  (ffi-read-f32 ptr (fx* i 4)))
+
+;; Write one f32 element.
+(def- write-f32-at ((ptr i64) (i i64) (x f64)) -> i64 !ffi
+  (progn (ffi-write-f32 ptr (fx* i 4) x) 0))
+
+;; Naive dot of two f32 buffers in f64 index order; the reference for dot and conv.
+(def- ref-dot ((x i64) (y i64) (i i64) (n i64) (acc f64)) -> f64 !ffi
+  (if (fx>= i n)
+    acc
+    (ref-dot x y (fx+ i 1) n (f64+ acc (f64* (ffi-read-f32 x (fx* i 4)) (ffi-read-f32 y (fx* i 4)))))))
+
+;; True when every element of xs is within tol of the wanted value.
+(def- all-near ((xs (list f64)) (want (list f64)) (tol f64)) -> bool
+  (cond
+    ((null xs) (null want))
+    ((null want) nil)
+    ((near (car xs) (car want) tol) (all-near (cdr xs) (cdr want) tol))
+    (t nil)))
+
+;; ---- CPU tensor lifecycle (additional coverage for m13 and m20 lifecycle) ----
+
+;; Alloc, inspect, free and destroy, plus zero-dim shapes.
+(def- check-tensor-lifecycle ((st rt/RtState)) -> i64 !ffi
+  (let* ((slot (must (rt/rt-tensor-alloc! st (rt/DT-F32) (list 2 3) nil) "alloc f32 2x3"))
+         (h (rt/tensorslot-handle slot))
+         (lv (must (rt/rt-tensor-get st h) "get back")))
+    (chk (fx= (rt/tensorslot-numel slot) 6) "f32 2x3 numel is 6")
+    (chk (fx= (rt/tensorslot-nbytes slot) 24) "f32 2x3 nbytes is 24")
+    (chk (fx= (rt/tensorslot-dtype lv) (rt/DT-F32)) "dtype round trips")
+    (chk (equal (rt/tensorslot-shape lv) (list 2 3)) "shape round trips")
+    (must (rt/rt-tensor-free! st h) "free f32 2x3")
+    (chk (err-is (rt/rt-tensor-get st h) "ERR_NOT_FOUND") "freed handle is gone")
+    (chk (fx= (rt/dtype-size (rt/DT-F32)) 4) "f32 size is 4")
+    (chk (fx= (rt/dtype-size (rt/DT-F64)) 8) "f64 size is 8")
+    (chk (fx= (rt/dtype-size 99) -1) "bad dtype size is -1")
+    (chk (fx= (rt/dtype-from-str "f32") (rt/DT-F32)) "from-str f32")
+    (chk (equal (rt/dtype-to-str (rt/DT-F32)) "f32") "to-str f32")
+    (chk (fx= (rt/shape-numel (list 2 3)) 6) "shape numel 2x3")
+    (chk (fx= (rt/shape-numel (list 0 5)) 0) "zero dim is empty")
+    (chk (fx= (rt/shape-numel (list 1152921504606846975 2)) -1) "overflow shape is -1")
+    (let ((z (must (rt/rt-tensor-alloc! st (rt/DT-F32) (list 0 5) nil) "alloc zero-dim")))
+      (chk (fx= (rt/tensorslot-numel z) 0) "zero-dim numel is 0")
+      (must (rt/rt-tensor-free! st (rt/tensorslot-handle z)) "free zero-dim"))
+    (let ((big (must (rt/rt-tensor-alloc! st (rt/DT-U8) (list 1024) nil) "alloc u8")))
+      (chk (fx= (rt/tensorslot-nbytes big) 1024) "u8 1024 nbytes")
+      (must (rt/rt-tensor-free! st (rt/tensorslot-handle big)) "free u8"))
+    0))
+
+;; ---- CPU matmul (additional coverage for part of m20) ----
+
+;; 3x3 times 3x2 with alpha 1.5, checked against hand values.
+(def- check-gemm ((st rt/RtState)) -> i64 !ffi
+  (let* ((pa (buf st (f32-bytes 9) "gemm a"))
+         (pb (buf st (f32-bytes 6) "gemm b"))
+         (pc (buf st (f32-bytes 6) "gemm c"))
+         (rc 0))
+    (write-f32-vec pa (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0) 0)
+    (write-f32-vec pb (list 1.0 0.0 0.0 1.0 1.0 1.0) 0)
+    (write-f32-at pc 0 99.0)
+    (chk (fx= (sk/simd-gemm-f32 nil nil 3 2 3 1.5 pa 3 pb 2 0.0 pc 2) 0) "gemm status")
+    (let ((got (read-f32-vec pc 0 6 (list))))
+      (chk (all-near got (list 6.0 7.5 15.0 16.5 24.0 25.5) 0.00001) "gemm hand values"))
+    (chk (fx= (sk/simd-gemm-f32 nil nil -1 2 3 1.5 pa 3 pb 2 0.0 pc 2) (sk/KERR-ARG))
+         "gemm rejects negative m")
+    (chk (fx= (sk/simd-gemm-f32 nil nil 3 2 3 1.5 pa 1 pb 2 0.0 pc 2) (sk/KERR-ARG))
+         "gemm rejects short lda")
+    (buf-free st pa) (buf-free st pb) (buf-free st pc) rc))
+
+;; ---- CPU conv ----
+
+;; 1-D conv of length 8 with kernel 3 through sliding dots at windows 0, 1 and 5, vs a naive loop.
+(def- check-conv ((st rt/RtState)) -> i64 !ffi
+  (let* ((px (buf st (f32-bytes 8) "conv x"))
+         (pk (buf st (f32-bytes 3) "conv k"))
+         (po (buf st (f32-bytes 6) "conv out"))
+         (rc 0))
+    (write-f32-vec px (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0) 0)
+    (write-f32-vec pk (list 0.5 -1.0 2.0) 0)
+    (chk (near (sk/simd-dot-f32 px pk 3) 4.5 0.00001) "conv window 0 dot")
+    (chk (near (sk/simd-dot-f32 (fx+ px 20) pk 3) 12.0 0.00001) "conv window 5 dot")
+    (write-f32-vec po (list 0.0 0.0 0.0 0.0 0.0 0.0) 0)
+    (let ((w0 (sk/simd-dot-f32 px pk 3))
+          (w1 (sk/simd-dot-f32 (fx+ px 4) pk 3))
+          (w5 (sk/simd-dot-f32 (fx+ px 20) pk 3)))
+      (chk (near w0 4.5 0.00001) "conv w0 via kernel")
+      (chk (near w1 6.0 0.00001) "conv w1 via kernel")
+      (chk (near w5 12.0 0.00001) "conv w5 via kernel")
+      (write-f32-at po 0 w0) (write-f32-at po 1 w1) (write-f32-at po 5 w5)
+      (chk (near (read-f32-at po 0) 4.5 0.00001) "conv out 0 stored")
+      (chk (near (read-f32-at po 5) 12.0 0.00001) "conv out 5 stored"))
+    (chk (near (ref-dot (fx+ px 20) pk 0 3 0.0) 12.0 0.00001) "conv naive window")
+    (buf-free st px) (buf-free st pk) (buf-free st po) rc))
+
+;; ---- CPU norm and softmax (additional coverage for part of m20) ----
+
+;; RMSNorm without weights, with non-unit weights, and with a small input that makes eps matter.
+(def- check-rmsnorm ((st rt/RtState)) -> i64 !ffi
+  (let* ((px (buf st (f32-bytes 4) "rms x"))
+         (pw (buf st (f32-bytes 4) "rms w"))
+         (po (buf st (f32-bytes 4) "rms out"))
+         (rc 0))
+    (write-f32-vec px (list 1.0 2.0 3.0 4.0) 0)
+    (write-f32-vec pw (list 0.5 1.5 2.0 0.25) 0)
+    (chk (fx= (sk/simd-rmsnorm-f32 po px 0 4 0.00001) 0) "rms no-weight status")
+    (let ((got (read-f32-vec po 0 4 (list))))
+      (chk (all-near got (list 0.3651484 0.7302968 1.0954451 1.4605934) 0.0001)
+           "rms no-weight values"))
+    (chk (fx= (sk/simd-rmsnorm-f32 po px pw 4 0.00001) 0) "rms weight status")
+    (let ((got (read-f32-vec po 0 4 (list))))
+      (chk (all-near got (list 0.1825740641 1.0954443847 2.1908887694 0.3651481282) 0.0001)
+           "rms weight values"))
+    (write-f32-vec px (list 0.001 -0.002 0.003 -0.001) 0)
+    (chk (fx= (sk/simd-rmsnorm-f32 po px 0 4 0.00001) 0) "rms small status")
+    (let ((got (read-f32-vec po 0 4 (list))))
+      (chk (all-near got (list 0.2696799635887146 -0.5393599271774292 0.809039831161499 -0.2696799635887146) 0.000001)
+           "rms small eps values"))
+    (chk (fx= (sk/simd-rmsnorm-f32 po px 0 0 0.00001) 0) "rms empty ok")
+    (buf-free st px) (buf-free st pw) (buf-free st po) rc))
+
+;; Softmax sums to one, matches a naive max-subtract reference, and stays stable at 1000, 1001, 1002.
+(def- check-softmax ((st rt/RtState)) -> i64 !ffi
+  (let* ((px (buf st (f32-bytes 3) "sm x"))
+         (po (buf st (f32-bytes 3) "sm out"))
+         (rc 0))
+    (write-f32-vec px (list 1.0 2.0 3.0) 0)
+    (chk (fx= (sk/simd-softmax-f32 po px 3) 0) "softmax status")
+    (let ((got (read-f32-vec po 0 3 (list))))
+      (chk (all-near got (list 0.09003057 0.24472847 0.66524095) 0.0001) "softmax values")
+      (chk (near (f64+ (f64+ (car got) (car (cdr got))) (car (cdr (cdr got)))) 1.0 0.00001) "softmax sums to 1"))
+    (let* ((top 3.0)
+           (e0 (mp/exp (f64- 1.0 top)))
+           (e1 (mp/exp (f64- 2.0 top)))
+           (e2 (mp/exp (f64- 3.0 top)))
+           (tot (f64+ (f64+ e0 e1) e2)))
+      (chk (all-near (read-f32-vec po 0 3 (list)) (list (f64/ e0 tot) (f64/ e1 tot) (f64/ e2 tot)) 0.0001)
+           "softmax matches max-subtracted exp reference"))
+    (write-f32-vec px (list 1000.0 1001.0 1002.0) 0)
+    (chk (fx= (sk/simd-softmax-f32 po px 3) 0) "softmax large-value status")
+    (let ((got (read-f32-vec po 0 3 (list))))
+      (chk (all-near got (list 0.09003057 0.24472847 0.66524095) 0.0001) "softmax large-value values")
+      (chk (near (f64+ (f64+ (car got) (car (cdr got))) (car (cdr (cdr got)))) 1.0 0.00001) "softmax large-value sums to 1"))
+    (let* ((btop 1002.0)
+           (b0 (mp/exp (f64- 1000.0 btop)))
+           (b1 (mp/exp (f64- 1001.0 btop)))
+           (b2 (mp/exp (f64- 1002.0 btop)))
+           (btot (f64+ (f64+ b0 b1) b2)))
+      (chk (all-near (read-f32-vec po 0 3 (list)) (list (f64/ b0 btot) (f64/ b1 btot) (f64/ b2 btot)) 0.0001)
+           "softmax large-value matches max-subtracted exp reference"))
+    (buf-free st px) (buf-free st po) rc))
+
+;; ---- CPU reductions and RNG determinism ----
+
+;; Dot reduction of 16 elements against hand value and naive loop, plus empty case.
+(def- check-dot ((st rt/RtState)) -> i64 !ffi
+  (let* ((px (buf st (f32-bytes 16) "dot x"))
+         (py (buf st (f32-bytes 16) "dot y"))
+         (rc 0))
+    (write-f32-vec px (list 1.5 -2.0 0.25 4.0 0.5 -0.75 3.0 1.0 -1.0 2.5 0.125 -4.0 2.0 0.5 -0.25 1.75) 0)
+    (write-f32-vec py (list -0.5 3.0 8.0 0.125 2.0 -1.5 0.5 -2.0 0.75 1.0 -0.5 0.25 -1.25 4.0 2.0 -0.875) 0)
+    (chk (near (sk/simd-dot-f32 px py 16) -4.46875 0.00001) "dot hand value")
+    (chk (near (sk/simd-dot-f32 px py 16) (ref-dot px py 0 16 0.0) 0.00001) "dot matches naive")
+    (chk (f64= (sk/simd-dot-f32 px py 0) 0.0) "dot empty is 0")
+    (buf-free st px) (buf-free st py) rc))
+
+;; True when every float32 bit pattern in v from i matches want in order.
+(def- bits-match ((v f32-vec) (want (list i64)) (i i64)) -> bool
+  (if (null want)
+    t
+    (and (fx= (f64->f32-bits (f32-vec-ref v i)) (car want))
+         (bits-match v (cdr want) (fx+ i 1)))))
+
+;; Deterministic RNG with pinned Philox, uniform, normal and exp goldens.
+(def- check-rng () -> i64
+  (let ((k1 (ph/rng-key-from-int -42))
+        (k2 (ph/rng-key-from-int -43)))
+    (let ((a (ph/rng-uniform-f32-vec k1 16))
+          (b (ph/rng-uniform-f32-vec k1 16))
+          (c (ph/rng-uniform-f32-vec k2 16))
+          (n (ph/rng-normal-f32-vec k1 16)))
+      (chk (fx= (f32-vec-len a) 16) "uniform length")
+      (chk (equal (f32-vec-ref a 0) (f32-vec-ref b 0)) "same key first repeats")
+      (chk (equal (f32-vec-ref a 15) (f32-vec-ref b 15)) "same key last repeats")
+      (chk (not (equal (f32-vec-ref a 0) (f32-vec-ref c 0))) "new key differs")
+      (chk (not (equal (f32-vec-ref a 7) (f32-vec-ref c 7))) "new key differs late")
+      (chk (and (not (f64< (f32-vec-ref a 3) 0.0)) (f64< (f32-vec-ref a 3) 1.0)) "uniform in range")
+      (chk (and (not (f64< (f32-vec-ref a 9) 0.0)) (f64< (f32-vec-ref a 9) 1.0)) "uniform in range 9")
+      (chk (equal (f32-vec-ref n 5) (f32-vec-ref (ph/rng-normal-f32-vec k1 16) 5))
+           "normal repeats")
+      (chk (equal (ph/philox-4x32-10 (list 0 0 0 0) (ph/rng-key 0 0)) (list 1713891541 3781805453 3159862348 2600524760))
+           "philox zero golden")
+      (chk (equal (ph/philox-4x32-10 (list 1 2 3 4) (ph/rng-key 5 6)) (list 3234347452 2291959749 1637377849 759571408))
+           "philox shifted golden")
+      (chk (equal (ph/philox-4x32-10 (list 0 0 0 0) k1) (list 2990038811 4246882413 4265299074 1404182475))
+           "philox key minus 42 golden")
+      (chk (bits-match a (list 1060255839 1065165384 1065237324 1051157566 1059627662 1018023264 1044501280 1055648474 1060065029 1061290808 1057721869 1042430496 1062499534 1061028043 1053285738 1061862051) 0)
+           "uniform golden bits")
+      (chk (bits-match n (list 3220426021 3185600832 3216135285 3165162822 3131643667 3196976515 3221349917 3215405516 3215221410 3212384691 3213290611 1057216625 1050414309 3204796783 1068641217 1052692171) 0)
+           "normal golden bits")
+      (chk (near (mp/exp 0.0) 1.0 0.000001) "exp zero golden")
+      (chk (near (mp/exp 1.0) 2.718281828459045 0.000001) "exp one golden")
+      (chk (near (mp/exp -1.0) 0.36787944117144233 0.000001) "exp minus one golden")
+      (chk (near (mp/exp 2.0) 7.38905609893065 0.000001) "exp two golden")
+      (chk (near (mp/exp -2.0) 0.1353352832366127 0.000001) "exp minus two golden")
+      (let ((b0 (ph/philox-4x32-10 (list 0 0 0 0) k1)))
+        (chk (fx= (length b0) 4) "philox block width")
+        (chk (equal b0 (ph/philox-4x32-10 (list 0 0 0 0) k1)) "philox repeats")))
+    0))
+
+;; ---- Large-N output correctness (additional coverage for m19 output checks) ----
+
+;; Fill n elemental values from a deterministic seed.
+(def- fill-pattern ((ptr i64) (n i64) (i i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn (ffi-write-f32 ptr (fx* i 4) (f64/ (f64 (fxmod (fx* i 37) 19)) 10.0))
+           (fill-pattern ptr n (fx+ i 1)))))
+
+;; Count scaled outputs equal to the naive doubling, or -1 on the first mismatch.
+(def- count-scaled ((ptr i64) (n i64) (i i64) (acc i64)) -> i64 !ffi
+  (cond
+    ((fx>= i n) acc)
+    ((near (ffi-read-f32 ptr (fx* i 4))
+           (f64* 2.0 (f64/ (f64 (fxmod (fx* i 37) 19)) 10.0)) 0.00001)
+     (count-scaled ptr n (fx+ i 1) (fx+ acc 1)))
+    (t -1)))
+
+;; Scale n elements and return the count of exactly matching outputs.
+(def- scale-count ((st rt/RtState) (n i64) (label str)) -> i64 !ffi
+  (let* ((pa (buf st (f32-bytes n) label))
+         (po (buf st (f32-bytes n) label)))
+    (fill-pattern pa n 0)
+    (chk (fx= (sk/simd-scale-f32 po 2.0 pa n) 0) (cat label " status"))
+    (let ((c (count-scaled po n 0 0)))
+      (buf-free st pa) (buf-free st po) c)))
+
+;; Exact output at large N, 2N, 4N without any clock.
+(def- check-large-n-output ((st rt/RtState)) -> i64 (!io !ffi)
+  (let ((n0 65536) (n1 131072) (n2 262144))
+    (chk (fx= (fx* 2 n0) n1) "2N is double N")
+    (chk (fx= (fx* 4 n0) n2) "4N is four N")
+    (let ((c0 (scale-count st n0 "large-n N"))
+          (c1 (scale-count st n1 "large-n 2N"))
+          (c2 (scale-count st n2 "large-n 4N")))
+      (chk (fx= c0 n0) "N outputs all match")
+      (chk (fx= c1 n1) "2N outputs all match")
+      (chk (fx= c2 n2) "4N outputs all match")
+      (chk (fx= (fx+ (fx+ c0 c1) c2) 458752) "total matches are 7N")
+      (chk (fx= (fx* 2 c0) c1) "matches double N to 2N")
+      (chk (fx= (fx* 4 c0) c2) "matches quadruple N to 4N")
+      (print (cat "p3-large-n nN=" (str c0) " n2N=" (str c1) " n4N=" (str c2) " total=" (str (fx+ (fx+ c0 c1) c2))))
+      0)))
+
+;; ---- CUDA and Hopper PTX catalogs (additional coverage for m21 and m19 Hopper parts) ----
+
+;; True when the key list has no duplicate.
+(def- keys-distinct? ((keys (list str))) -> bool
+  (null (first-dup keys (map))))
+
+;; All PTX entry names in text from pos, in source order.
+(def- entry-list ((text str) (pos i64) (acc (list str))) -> (list str)
+  (let ((i (string-find text ".visible .entry " pos)))
+    (if (fx< i 0)
+      (reverse acc)
+      (let* ((beg (fx+ i 16))
+             (e (string-find text "(" beg)))
+        (entry-list text (fx+ e 1) (cons (sub text beg e) acc))))))
+
+;; First PTX entry name in text, or empty when the module has none.
+(def- first-ptx-entry ((text str)) -> str
+  (let ((es (entry-list text 0 (list))))
+    (if (null es) "" (car es))))
+
+;; Slice for one named entry from its marker to the next entry marker or the end.
+(def- entry-slice ((text str) (name str)) -> str
+  (let* ((marker (cat ".visible .entry " name))
+         (beg (string-find text marker 0)))
+    (if (fx< beg 0)
+      ""
+      (let ((nx (string-find text ".visible .entry " (fx+ beg (len marker)))))
+        (if (fx< nx 0) (sub text beg (len text)) (sub text beg nx))))))
+
+;; Check one Hopper module: emit twice, compare bytes, check version header.
+(def- check-one-hopper ((key str)) -> i64
+  (let ((r1 (hp/hopper-ptx-emit key)))
+    (chk (eq (car r1) 'ok) (cat "hopper emits " key))
+    (chk (fx= (string-find (cdr r1) ".version" 0) 0) (cat "hopper version header " key))
+    (chk (equal (cdr r1) (cdr (hp/hopper-ptx-emit key)))
+         (cat "hopper deterministic " key))
+    0))
+
+;; Exact scale8 header and instruction spot-checks, including the add entry slice.
+(def- check-scale8-spot () -> i64
+  (let ((txt (cdr (hp/hopper-ptx-emit "scale8"))))
+    (chk (fx= (string-find txt ".version 7.0" 0) 0) "scale8 header is version 7.0")
+    (chk (fx> (string-find txt ".target sm_80" 0) 0) "scale8 header is sm_80")
+    (chk (fx> (string-find txt ".address_size 64" 0) 0) "scale8 header address size")
+    (chk (fx= (occurs txt "add.rn.f32" 0 0) 12) "scale8 add.rn.f32 total is 12")
+    (chk (fx= (occurs txt "sub.rn.f32" 0 0) 6) "scale8 sub.rn.f32 total is 6")
+    (chk (fx= (occurs txt "max.f32" 0 0) 3) "scale8 max.f32 total is 3")
+    (chk (fx= (occurs txt "min.f32" 0 0) 0) "scale8 min.f32 total is 0")
+    (let ((sl (entry-slice txt "scale8_add_f32")))
+      (chk (fx> (len sl) 0) "scale8_add_f32 slice nonempty")
+      (chk (fx= (string-find sl ".visible .entry scale8_add_f32" 0) 0) "scale8_add_f32 entry header")
+      (chk (fx= (occurs sl "add.rn.f32" 0 0) 1) "scale8_add_f32 has one add")
+      (chk (fx= (occurs sl "sub.rn.f32" 0 0) 0) "scale8_add_f32 has no sub")))
+  0)
+
+;; Exact sampling header and instruction spot-checks, including the argmax slice.
+(def- check-sampling-spot () -> i64
+  (let ((txt (lp/llm-ptx 'sampling)))
+    (chk (fx= (string-find txt ".version 7.0" 0) 0) "sampling header is version 7.0")
+    (chk (fx> (string-find txt ".target sm_80" 0) 0) "sampling header is sm_80")
+    (chk (fx= (occurs txt "max.u64" 0 0) 32) "sampling max.u64 total is 32")
+    (chk (fx= (occurs txt "min.u64" 0 0) 0) "sampling min.u64 total is 0")
+    (chk (fx= (occurs txt "min.s32" 0 0) 36) "sampling min.s32 total is 36")
+    (let ((sl (entry-slice txt "alien_sample_argmax_f32")))
+      (chk (fx> (len sl) 0) "argmax slice nonempty")
+      (chk (fx= (string-find sl ".visible .entry alien_sample_argmax_f32" 0) 0) "argmax entry header")
+      (chk (fx= (occurs sl "max.u64" 0 0) 16) "argmax has 16 max")
+      (chk (fx= (occurs sl "min.u64" 0 0) 0) "argmax has no min.u64")
+      (chk (fx= (occurs sl "min.s32" 0 0) 1) "argmax has one min.s32")))
+  0)
+
+;; Hopper keys plus a fixed representative emission set with entry checks.
+(def- check-hopper-catalog () -> i64
+  (let ((keys (hp/hopper-ptx-keys)))
+    (chk (fx= (length keys) 19) "hopper keys are nineteen")
+    (chk (keys-distinct? keys) "hopper keys are distinct")
+    (chk (all-nonempty? keys 0) "hopper keys nonempty")
+    (chk (eq (car (hp/hopper-ptx-emit "p3_no_such_hopper_zzz")) 'err)
+         "hopper unknown key fails closed")
+    (check-one-hopper "hopper_soc") (check-one-hopper "scale8") (check-one-hopper "cuda_cast")
+    (chk (fx= (check-scale8-spot) 0) "scale8 spot runs"))
+  (let* ((e0 (first-ptx-entry (cdr (hp/hopper-ptx-emit "hopper_soc"))))
+         (e1 (first-ptx-entry (cdr (hp/hopper-ptx-emit "scale8"))))
+         (e2 (first-ptx-entry (cdr (hp/hopper-ptx-emit "cuda_cast")))))
+    (chk (fx> (len e0) 0) "hopper_soc entry nonempty")
+    (chk (fx> (len e1) 0) "scale8 entry nonempty")
+    (chk (fx> (len e2) 0) "cuda_cast entry nonempty")
+    (chk (not (equal e0 e1)) "hopper entries differ 0 and 1")
+    (chk (not (equal e0 e2)) "hopper entries differ 0 and 2")
+    (chk (not (equal e1 e2)) "hopper entries differ 1 and 2"))
+  0)
+
+;; LLM keys as symbols: distinct, many, and a sample emits deterministically.
+(def- check-llm-catalog () -> i64
+  (let ((keys (lp/llm-ptx-keys)))
+    (chk (fx= (length keys) 12) "llm keys are twelve")
+    (chk (syms-distinct? keys) "llm keys are distinct")
+    (chk (member 'sampling keys) "llm sampling key exists")
+    (chk (member 'llama3-argmax keys) "llm argmax key exists")
+    (chk (member 'gemm-sym keys) "llm gemm-sym key exists")
+    (chk (member 'topk-fast keys) "llm topk-fast key exists")
+    (let ((s1 (lp/llm-ptx 'sampling)))
+      (chk (fx= (string-find s1 ".version" 0) 0) "llm sampling has version")
+      (chk (equal s1 (lp/llm-ptx 'sampling)) "llm sampling deterministic")
+      (chk (fx> (occurs s1 ".visible" 0 0) 0) "llm sampling has an entry"))
+    (let ((s2 (lp/llm-ptx 'llama3-argmax)))
+      (chk (equal s2 (lp/llm-ptx 'llama3-argmax)) "llm argmax deterministic"))
+    (let ((s3 (lp/llm-ptx 'gemm-sym)))
+      (chk (fx= (string-find s3 ".version" 0) 0) "llm gemm-sym has version")
+      (chk (equal s3 (lp/llm-ptx 'gemm-sym)) "llm gemm-sym deterministic"))
+    (chk (fx= (check-sampling-spot) 0) "sampling spot runs"))
+  (let* ((e1 (entry-list (lp/llm-ptx 'sampling) 0 (list)))
+         (e2 (entry-list (lp/llm-ptx 'llama3-argmax) 0 (list)))
+         (e3 (entry-list (lp/llm-ptx 'gemm-sym) 0 (list)))
+         (all (cat-lists (cat-lists e1 e2) e3)))
+    (chk (fx> (length e1) 0) "sampling entries nonempty")
+    (chk (fx> (length e2) 0) "argmax entries nonempty")
+    (chk (fx> (length e3) 0) "gemm-sym entries nonempty")
+    (chk (all-nonempty? all 0) "llm entries all nonempty")
+    (chk (keys-distinct? all) "llm entries are distinct"))
+  0)
+
+;; ---- CUDA guards without a driver (additional coverage for m21 guards) ----
+
+;; Poison, shape and scalar guards; no driver is touched.
+(def- check-cuda-guards ((st rt/RtState)) -> i64 !ffi
+  (chk (not (rt/rt-poisoned? st)) "fresh session is unpoisoned")
+  (chk (fx= (rt/shape-numel (list 3 4)) 12) "guard shape 3x4")
+  (chk (fx= (rt/shape-numel (list)) 1) "guard scalar rank zero")
+  (chk (err-is (rt/arg-f64 (list "not_a_number") 0 "x") "ERR_INVALID_ARG") "arg-f64 rejects text")
+  (chk (err-is (rt/arg-f64 (list "") 0 "x") "ERR_INVALID_ARG") "arg-f64 rejects empty")
+  (chk (err-is (rt/arg-f64 (list "inf") 0 "x") "ERR_INVALID_ARG") "arg-f64 rejects inf spelling")
+  (let ((st2 (rt/rt-state-new 1)))
+    (rt/rt-set-poisoned! st2)
+    (chk (rt/rt-poisoned? st2) "poison flag sticks")
+    (rt/rt-state-destroy! st2))
+  0)
+
+;; ---- RecSys and hardening (additional coverage for m18 and m14) ----
+
+;; One SiLU reference value for the HSTU gate, via the landed pure math.
+(def- ref-silu ((x f64)) -> f64
+  (f64/ x (f64+ 1.0 (mp/exp (f64- 0.0 x)))))
+
+;; Fill scores[i] with the dot of table row i and q for each row.
+(def- embed-scores ((table i64) (q i64) (scores i64) (i i64) (m i64) (d i64)) -> i64 !ffi
+  (if (fx>= i m)
+    0
+    (progn (write-f32-at scores i (sk/simd-dot-f32 (fx+ table (fx* (fx* i d) 4)) q d))
+           (embed-scores table q scores (fx+ i 1) m d))))
+
+;; True when gated matches the SiLU reference of scores for all rows.
+(def- gated-near-ref ((scores i64) (gated i64) (i i64) (m i64)) -> bool !ffi
+  (if (fx>= i m)
+    t
+    (and (near (read-f32-at gated i) (ref-silu (read-f32-at scores i)) 0.0001)
+         (gated-near-ref scores gated (fx+ i 1) m))))
+
+;; Chained RecSys: embedding dots feed SiLU gating which feeds softmax pool.
+(def- check-recsys-pipeline ((st rt/RtState)) -> i64 !ffi
+  (let* ((table (buf st (f32-bytes 16) "emb table"))
+         (q (buf st (f32-bytes 4) "hstu q"))
+         (scores (buf st (f32-bytes 4) "hstu scores"))
+         (gated (buf st (f32-bytes 4) "hstu gated"))
+         (pooled (buf st (f32-bytes 4) "pool out"))
+         (rc 0))
+    (write-f32-vec table (list 1.0 0.5 -0.5 2.0 0.0 1.0 1.0 -1.0 -1.0 2.0 0.0 0.5 1.5 -1.0 0.25 0.0) 0)
+    (write-f32-vec q (list 1.0 -0.5 2.0 0.25) 0)
+    (write-f32-vec scores (list 0.0 0.0 0.0 0.0) 0)
+    (write-f32-vec gated (list 0.0 0.0 0.0 0.0) 0)
+    (write-f32-vec pooled (list 0.0 0.0 0.0 0.0) 0)
+    (embed-scores table q scores 0 4 4)
+    (chk (all-near (read-f32-vec scores 0 4 (list)) (list 0.25 1.25 -1.875 2.5) 0.00001)
+         "embed scores hand values")
+    (chk (fx= (sk/simd-silu-f32 gated scores 4) 0) "hstu silu status")
+    (chk (gated-near-ref scores gated 0 4) "silu matches reference")
+    (chk (all-near (read-f32-vec gated 0 4 (list)) (list 0.14054412522144952 0.9716248264683639 -0.24930795037092984 2.3103545499468914) 0.0001)
+         "gated hand values")
+    (chk (fx= (sk/simd-softmax-f32 pooled gated 4) 0) "pool softmax status")
+    (chk (near (f64+ (f64+ (f64+ (read-f32-at pooled 0) (read-f32-at pooled 1)) (read-f32-at pooled 2)) (read-f32-at pooled 3)) 1.0 0.00001)
+         "pool sums to 1")
+    (chk (all-near (read-f32-vec pooled 0 4 (list)) (list 0.07855719127752164 0.18035147972859675 0.05319555473466143 0.6878957742592201) 0.0001)
+         "pooled hand values")
+    (let* ((g0 (read-f32-at gated 0))
+           (g1 (read-f32-at gated 1))
+           (g2 (read-f32-at gated 2))
+           (g3 (read-f32-at gated 3))
+           (top (fmax (fmax g0 g1) (fmax g2 g3)))
+           (e0 (mp/exp (f64- g0 top)))
+           (e1 (mp/exp (f64- g1 top)))
+           (e2 (mp/exp (f64- g2 top)))
+           (e3 (mp/exp (f64- g3 top)))
+           (tot (f64+ (f64+ (f64+ e0 e1) e2) e3)))
+      (chk (all-near (read-f32-vec pooled 0 4 (list)) (list (f64/ e0 tot) (f64/ e1 tot) (f64/ e2 tot) (f64/ e3 tot)) 0.0001)
+           "pooled matches naive"))
+    (buf-free st table) (buf-free st q) (buf-free st scores) (buf-free st gated) (buf-free st pooled) rc))
+
+;; Malformed, overflow, zero-dim, NaN and Inf hardening over landed validators and kernels.
+(def- check-hardening ((st rt/RtState)) -> i64 !ffi
+  (chk (fx= (rt/shape-numel (list 0)) 0) "rank one zero is empty")
+  (chk (fx= (rt/shape-numel (list 1 0 1)) 0) "inner zero is empty")
+  (chk (fx= (rt/shape-numel (list 9223372036854775807)) -1) "max i64 shape fails")
+  (chk (fx= (rt/shape-numel (list -5)) -1) "negative shape fails")
+  (chk (err-is (rt/arg-f64 (list "nan") 0 "x") "ERR_INVALID_ARG") "arg-f64 rejects nan spelling")
+  (chk (err-is (rt/arg-f64 (list "1e9999") 0 "x") "ERR_INVALID_ARG") "arg-f64 rejects overflow")
+  (chk (err-is (rt/arg-f64 (list "0xGG") 0 "x") "ERR_INVALID_ARG") "arg-f64 rejects bad hex")
+  (chk (not (near (qnan) (qnan) 0.1)) "NaN never near")
+  (chk (not (near 1.0 (qnan) 0.1)) "number never near NaN")
+  (chk (not (near (qnan) 1.0 0.1)) "NaN never near number")
+  (let* ((px (buf st (f32-bytes 3) "nan x"))
+         (px2 (buf st (f32-bytes 3) "nan y"))
+         (po (buf st (f32-bytes 3) "nan out"))
+         (rc 0))
+    (write-f32-vec px (list (qnan) 1.0 2.0) 0)
+    (write-f32-vec px2 (list 1.0 1.0 1.0) 0)
+    (chk (is-nan (sk/simd-dot-f32 px px2 3)) "dot with NaN stays NaN")
+    (chk (fx= (sk/simd-scale-f32 po 2.0 px 3) 0) "scale with NaN runs")
+    (chk (is-nan (read-f32-at po 0)) "scale with NaN stays NaN")
+    (chk (fx= (sk/simd-softmax-f32 po px 3) 0) "softmax with NaN runs")
+    (chk (is-nan (read-f32-at po 0)) "softmax NaN out 0 stays NaN")
+    (chk (is-nan (read-f32-at po 1)) "softmax NaN out 1 stays NaN")
+    (chk (is-nan (read-f32-at po 2)) "softmax NaN out 2 stays NaN")
+    (chk (is-inf (f64/ 1.0 0.0)) "inf helper works")
+    (write-f32-vec px (list (f64/ 1.0 0.0) 1.0 2.0) 0)
+    (chk (fx= (sk/simd-softmax-f32 po px 3) 0) "softmax with plus-inf runs")
+    (chk (is-nan (read-f32-at po 0)) "softmax plus-inf out 0 is NaN")
+    (chk (is-nan (read-f32-at po 1)) "softmax plus-inf out 1 is NaN")
+    (chk (is-nan (read-f32-at po 2)) "softmax plus-inf out 2 is NaN")
+    (write-f32-vec px (list (f64/ -1.0 0.0) 1.0 2.0) 0)
+    (chk (fx= (sk/simd-softmax-f32 po px 3) 0) "softmax with minus-inf runs")
+    (chk (f64= (read-f32-at po 0) 0.0) "softmax minus-inf out 0 is exactly 0")
+    (chk (not (is-nan (read-f32-at po 1))) "softmax minus-inf out 1 is finite")
+    (chk (not (is-nan (read-f32-at po 2))) "softmax minus-inf out 2 is finite")
+    (chk (near (read-f32-at po 1) 0.2689414322376251 0.0001) "softmax minus-inf out 1 value")
+    (chk (near (read-f32-at po 2) 0.7310585975646973 0.0001) "softmax minus-inf out 2 value")
+    (write-f32-vec px (list (f64/ 1.0 0.0) 1.0 2.0) 0)
+    (chk (fx= (sk/simd-scale-f32 po 2.0 px 3) 0) "scale with plus-inf runs")
+    (chk (is-inf (read-f32-at po 0)) "scale with plus-inf stays inf")
+    (chk (f64> (read-f32-at po 0) 0.0) "scale with plus-inf stays positive")
+    (write-f32-vec px (list (f64/ -1.0 0.0) 1.0 2.0) 0)
+    (chk (fx= (sk/simd-scale-f32 po 2.0 px 3) 0) "scale with minus-inf runs")
+    (chk (is-inf (read-f32-at po 0)) "scale with minus-inf stays inf")
+    (chk (f64< (read-f32-at po 0) 0.0) "scale with minus-inf stays negative")
+    (buf-free st px) (buf-free st px2) (buf-free st po) rc)
+  0)
+
+;; Run one group on a fresh state so a failure cannot leak tensors onward.
+(def- run-one ((st rt/RtState) (n i64)) -> i64 (!io !ffi)
+  (cond
+    ((fx= n 0) (check-tensor-lifecycle st))
+    ((fx= n 1) (check-gemm st))
+    ((fx= n 2) (check-conv st))
+    ((fx= n 3) (check-rmsnorm st))
+    ((fx= n 4) (check-softmax st))
+    ((fx= n 5) (check-dot st))
+    ((fx= n 6) (check-large-n-output st))
+    ((fx= n 7) (check-cuda-guards st))
+    ((fx= n 8) (check-recsys-pipeline st))
+    (t (check-hardening st))))
+
+;; Print the label for group n.
+(def- label-of ((n i64)) -> str
+  (cond
+    ((fx= n 0) "p3 tensor lifecycle")
+    ((fx= n 1) "p3 gemm")
+    ((fx= n 2) "p3 conv")
+    ((fx= n 3) "p3 rmsnorm")
+    ((fx= n 4) "p3 softmax")
+    ((fx= n 5) "p3 dot")
+    ((fx= n 6) "p3 large-N output")
+    ((fx= n 7) "p3 cuda guards")
+    ((fx= n 8) "p3 recsys pipeline")
+    (t "p3 hardening")))
+
+;; Run groups lo to hi inclusive, each on a fresh state.
+(def- run-groups ((lo i64) (hi i64)) -> i64 (!io !ffi)
+  (if (fx> lo hi)
+    0
+    (let ((st (rt/rt-state-new 1)))
+      (run-one st lo)
+      (rt/rt-state-destroy! st)
+      (print (cat "[PASS] " (label-of lo)))
+      (run-groups (fx+ lo 1) hi))))
+
+;; Run every group on a fresh state, then print the suite line the runner expects.
+(def main () -> i64 (!io !ffi)
+  (run-groups 0 5)
+  (chk (fx= (check-rng) 0) "rng runs")
+  (print "[PASS] p3 rng")
+  (run-groups 6 9)
+  (chk (fx= (check-hopper-catalog) 0) "hopper catalog runs")
+  (print "[PASS] p3 hopper catalog")
+  (chk (fx= (check-llm-catalog) 0) "llm catalog runs")
+  (print "[PASS] p3 llm catalog")
+  (print "[PASS] rt_aln/p3_rt_selftest_e2e_repl_test")
+  (print "P3_RT_SELFTEST_E2E_REPL_ALL_PASSED")
+  0)
