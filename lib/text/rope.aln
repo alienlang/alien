@@ -480,27 +480,32 @@
   ;; Construction and conversion
   ;; ---------------------------------------------------------------------------
 
-  ;; Leaves of s[i..n) in reverse onto acc, each about target bytes and cut at a char boundary.
-  (def- chunk-loop ((s str) (i i64) (n i64) (acc (list Rope))) -> (list Rope)
-    (if (fx>= i n)
-      acc
-      (let* ((want (fx+ i (leaf-target)))
-             (e (if (fx>= (fx+ want (leaf-min)) n) n (back-to-boundary s want))))
-        (chunk-loop s e n (cons (leaf (sub s i e)) acc)))))
+  ;; Cuts the next chunk at a scalar boundary, keeping the last chunk under the leaf limit.
+  (def- chunk-end ((s str) (i i64) (n i64)) -> i64
+    (let ((want (fx+ i (leaf-target))))
+      (if (fx>= (fx+ want (leaf-min)) n) n (back-to-boundary s want))))
 
-  ;; Balanced tree over the leaves v[lo..hi) (hi > lo).
-  (def- build ((v (vec Rope)) (lo i64) (hi i64)) -> Rope
-    (if (fx= (fx- hi lo) 1)
-      (vec-ref v lo)
-      (let ((m (fxshr (fx+ lo hi) 1)))
-        (node (build v lo m) (build v m hi)))))
+  ;; Counts chunks by inspecting only the bytes near each cut.
+  (def- chunk-count ((s str) (i i64) (n i64) (count i64)) -> i64
+    (if (fx>= i n) count (chunk-count s (chunk-end s i n) n (fx+ count 1))))
 
-  ;; Rope of a string already known valid and within limits.
+  ;; Builds count leaves in order, returning the tree and its exclusive end offset.
+  (def- build ((s str) (i i64) (n i64) (count i64)) -> (values Rope i64)
+    (if (fx= count 1)
+      (let ((end (chunk-end s i n)))
+        (values (leaf (sub s i end)) end))
+      (let ((m (fxshr count 1)))
+        (bind ((left Rope) (mid i64)) (build s i n m)
+          (bind ((right Rope) (end i64)) (build s mid n (fx- count m))
+            (values (node left right) end))))))
+
+  ;; Reuses the input string for single-leaf ropes and builds larger trees without temporary collections.
   (def- of-str ((s str)) -> Rope
-    (if (fx= (len s) 0)
-      (rope-empty)
-      (let ((v (apply vec (reverse (chunk-loop s 0 (len s) nil)))))
-        (build v 0 (len v)))))
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) (rope-empty))
+        ((fx<= n (fx+ (leaf-target) (leaf-min))) (leaf s))
+        (t (bind ((tree Rope) (_end i64)) (build s 0 n (chunk-count s 0 n 0)) tree)))))
 
   ;; Rope of s under lim; Err when s is not valid UTF-8 or exceeds max-bytes.
   (def rope-from-str-with ((lim RopeLimits) (s str)) -> (res/Result Rope str)
