@@ -1,0 +1,192 @@
+;;; Multi-container probe, ROI/metadata/258-APP15 parity, and synthetic Wasm32 emitter checks.
+
+(module sdk_contract_mods.media_contracts
+  (import result :as res)
+  (import image :as img)
+  (import jpeg_enc :as jenc)
+  (import png_enc :as penc)
+  (import media_tile :as mt)
+  (import media_meta :as mm)
+  (import sdk_contract_mods.common :only (chk push-bytes! bytes-of w12-fn-names remove-str build-synth-w12-wasm build-synth-many-wasm))
+  (export test-multicontainer-probe test-roi-meta-and-258-app15 test-synth-wasm-emitter emit-synth-wasm)
+
+  ;; Builds minimal valid TIFF IFD0 EXIF orientation payload (26 bytes, little-endian).
+  (def- mk-exif-tiff ((ori i64)) -> str
+    (bytes-of (list 73 73 42 0 8 0 0 0 1 0 18 1 3 0 1 0 0 0 ori 0 0 0 0 0 0 0)))
+
+  ;; Prepends APP1 Exif, optional APP1 XMP, and optional APP2 ICC segments after JPEG SOI.
+  (def- inject-jpeg-meta ((jpg str) (ori i64) (xmp str) (icc str)) -> str
+    (let* ((tiff (mk-exif-tiff ori))
+           (exif-len (fx+ 8 (len tiff)))
+           ((sb !strbuf) (strbuf-new (fx+ (len jpg) 256)))
+           ((sb !strbuf) (push-bytes! sb (list 255 216)))
+           ((sb !strbuf) (if (fx> (len icc) 0)
+                           (let ((ilen (fx+ 16 (len icc))))
+                             (strbuf-push-str!
+                               (push-bytes!
+                                 (strbuf-push-str!
+                                   (push-bytes! sb (list 255 226 (fxand (fxshr ilen 8) 255) (fxand ilen 255)))
+                                   "ICC_PROFILE")
+                                 (list 0 1 1))
+                               icc))
+                           sb))
+           ((sb !strbuf) (if (fx> (len xmp) 0)
+                           (let ((xlen (fx+ 31 (len xmp))))
+                             (strbuf-push-str!
+                               (strbuf-push-byte!
+                                 (strbuf-push-str!
+                                   (push-bytes! sb (list 255 225 (fxand (fxshr xlen 8) 255) (fxand xlen 255)))
+                                   "http://ns.adobe.com/xap/1.0/")
+                                 0)
+                               xmp))
+                           sb))
+           ((sb !strbuf) (strbuf-push-str!
+                           (push-bytes!
+                             (strbuf-push-str!
+                               (push-bytes! sb (list 255 225 (fxand (fxshr exif-len 8) 255) (fxand exif-len 255)))
+                               "Exif")
+                             (list 0 0))
+                           tiff))
+           ((sb !strbuf) (strbuf-push-str! sb (sub jpg 2 (len jpg)))))
+      (strbuf-to-str sb)))
+
+  ;; Prepends n empty APP15 segments immediately after JPEG SOI in O(n) time.
+  (def- prepend-app15-loop ((i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (prepend-app15-loop (fx+ i 1) n (push-bytes! sb (list 255 239 0 2)))))
+
+  ;; Tests multi-container probe (indexed PNG, SOF2 JPEG, CMYK JPEG, 12-bit err, GIF, BMP, animated WebP).
+  (def test-multicontainer-probe ((errs (list str))) -> (list str)
+    (let* ((lim (mt/tile-default-limits))
+           (idx-png (bytes-of (list 137 80 78 71 13 10 26 10 0 0 0 13 73 72 68 82 0 0 0 2 0 0 0 3
+                                    8 3 0 0 0 0 0 0 0 0 0 0 3 80 76 84 69 17 34 51 0 0 0 0
+                                    0 0 0 1 116 82 78 83 128 0 0 0 0 0 0 0 0 73 68 65 84 0 0 0 0)))
+           (sof2-jpg (bytes-of (list 255 216 255 194 0 17 8 0 6 0 10 3
+                                     1 17 0 2 17 1 3 17 1 255 217)))
+           (cmyk-jpg (bytes-of (list 255 216 255 192 0 20 8 0 8 0 12 4
+                                     1 17 0 2 17 1 3 17 1 4 17 0 255 217)))
+           (jpg-12b (bytes-of (list 255 216 255 193 0 17 12 0 6 0 10 3
+                                    1 17 0 2 17 1 3 17 1 255 217)))
+           (gif89 (bytes-of (list 71 73 70 56 57 97 4 0 3 0 0 0 0 59)))
+           (bmp24 (bytes-of (list 66 77 54 0 0 0 0 0 0 0 54 0 0 0
+                                  40 0 0 0 2 0 0 0 2 0 0 0 1 0 24 0
+                                  0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)))
+           (anim-webp (bytes-of (list 82 73 70 70 22 0 0 0 87 69 66 80 86 80 56 88 10 0 0 0
+                                      2 0 0 0 4 0 0 3 0 0)))
+           (e0 (match (mt/media-probe idx-png lim)
+                 ((res/Ok pr) (chk (and (eq (mt/mediaprobe-format pr) 'png) (fx= (mt/mediaprobe-width pr) 2)
+                                        (fx= (mt/mediaprobe-height pr) 3) (fx= (mt/mediaprobe-channels pr) 4)
+                                        (fx= (mt/mediaprobe-bit-depth pr) 8))
+                                   "probe indexed PNG mismatch" errs))
+                 ((res/Err e) (cons (cat "probe indexed PNG err: " e) errs))))
+           (e1 (match (mt/media-probe sof2-jpg lim)
+                 ((res/Ok pr) (chk (and (eq (mt/mediaprobe-format pr) 'jpeg) (fx= (mt/mediaprobe-width pr) 10)
+                                        (fx= (mt/mediaprobe-height pr) 6) (fx= (mt/mediaprobe-channels pr) 3)
+                                        (fx= (mt/mediaprobe-bit-depth pr) 8) (mt/mediaprobe-progressive pr))
+                                   "probe SOF2 JPEG mismatch" e0))
+                 ((res/Err e) (cons (cat "probe SOF2 JPEG err: " e) e0))))
+           (e2 (match (mt/media-probe cmyk-jpg lim)
+                 ((res/Ok pr) (chk (and (eq (mt/mediaprobe-format pr) 'jpeg) (fx= (mt/mediaprobe-width pr) 12)
+                                        (fx= (mt/mediaprobe-height pr) 8) (fx= (mt/mediaprobe-channels pr) 4)
+                                        (fx= (mt/mediaprobe-bit-depth pr) 8) (not (mt/mediaprobe-progressive pr)))
+                                   "probe CMYK JPEG mismatch" e1))
+                 ((res/Err e) (cons (cat "probe CMYK JPEG err: " e) e1))))
+           (e3 (chk (res/err-p (mt/media-probe jpg-12b lim)) "probe 12-bit JPEG must fail" e2))
+           (e4 (match (mt/media-probe gif89 lim)
+                 ((res/Ok pr) (chk (and (eq (mt/mediaprobe-format pr) 'gif) (fx= (mt/mediaprobe-width pr) 4)
+                                        (fx= (mt/mediaprobe-height pr) 3) (fx= (mt/mediaprobe-channels pr) 4))
+                                   "probe GIF mismatch" e3))
+                 ((res/Err e) (cons (cat "probe GIF err: " e) e3))))
+           (e5 (match (mt/media-probe bmp24 lim)
+                 ((res/Ok pr) (chk (and (eq (mt/mediaprobe-format pr) 'bmp) (fx= (mt/mediaprobe-width pr) 2)
+                                        (fx= (mt/mediaprobe-height pr) 2) (fx= (mt/mediaprobe-channels pr) 3))
+                                   "probe BMP mismatch" e4))
+                 ((res/Err e) (cons (cat "probe BMP err: " e) e4))))
+           (e6 (match (mt/media-probe anim-webp lim)
+                 ((res/Ok pr) (chk (and (eq (mt/mediaprobe-format pr) 'webp-anim) (fx= (mt/mediaprobe-width pr) 5)
+                                        (fx= (mt/mediaprobe-height pr) 4) (fx= (mt/mediaprobe-channels pr) 4))
+                                   "probe anim WebP mismatch" e5))
+                 ((res/Err e) (cons (cat "probe anim WebP err: " e) e5)))))
+      e6))
+
+  ;; Fills an 8x4 RGBA8 gradient buffer for ROI / limit parity checks.
+  (def- fill-rgba8x4 ((v !u8-vec) (i i64)) -> u8-vec
+    (if (fx>= i 32)
+      v
+      (let* ((x (fxand i 7)) (y (fxshr i 3)) (off (fxshl i 2))
+             ((v !u8-vec) (u8-vec-set v off (fxand (fx* x 31) 255)))
+             ((v !u8-vec) (u8-vec-set v (fx+ off 1) (fxand (fx* y 63) 255)))
+             ((v !u8-vec) (u8-vec-set v (fx+ off 2) (fxand (fx* (fx+ x y) 19) 255)))
+             ((v !u8-vec) (u8-vec-set v (fx+ off 3) 255)))
+        (fill-rgba8x4 v (fx+ i 1)))))
+
+  ;; Tests asymmetric ROI limits, exact max-output-bytes 59/60, ICC+EXIF+XMP extraction, and 258-APP15 cap=1 parity.
+  (def test-roi-meta-and-258-app15 ((errs (list str))) -> (list str)
+    (let* ((rgba (fill-rgba8x4 (u8-vec-make 128 0) 0))
+           (png-r (penc/png-encode-raw 8 4 4 8 'rgba rgba (vec-make 0 (u8-vec-make 0 0)) 0 6 'adaptive))
+           (rgb (u8-vec-make 48 96))
+           (im-r (img/image-make-cs 4 4 3 8 'rgb rgb)))
+      (match png-r
+        ((res/Err e) (cons (cat "encode png fixture err: " e) errs))
+        ((res/Ok png)
+         (let* ((asym-bad (mt/make-tilelimits 67108864 7 10 16777216 67108864 16777216 536870912 nil))
+                (asym-ok (mt/make-tilelimits 67108864 8 4 16777216 67108864 16777216 536870912 nil))
+                (cap-59 (mt/make-tilelimits 67108864 16384 16384 16777216 59 16777216 536870912 nil))
+                (cap-60 (mt/make-tilelimits 67108864 16384 16384 16777216 60 16777216 536870912 nil))
+                (e0 (chk (res/err-p (mt/media-decode-region png 0 0 2 2 asym-bad)) "asym max_width=7 must fail" errs))
+                (e1 (chk (res/ok-p (mt/media-decode-region png 0 0 2 2 asym-ok)) "asym 8x4 must pass" e0))
+                (e2 (chk (res/err-p (mt/media-decode-region png 2 1 5 3 cap-59)) "max_bytes=59 must fail 60B ROI" e1))
+                (e3 (chk (res/ok-p (mt/media-decode-region png 2 1 5 3 cap-60)) "max_bytes=60 must pass 60B ROI" e2)))
+           (match im-r
+             ((res/Err e) (cons (cat "image-make err: " e) e3))
+             ((res/Ok im)
+              (match (jenc/jpeg-encode-opts im (jenc/jpeg-enc-opts 85 'auto t 0 65536))
+                ((res/Err e) (cons (cat "jpeg encode err: " e) e3))
+                ((res/Ok jpg)
+                 (let* ((xmp-xml "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">AlienMediaW14</x:xmpmeta>")
+                        (icc-raw "0123456789ABCDEF")
+                        (j-meta (inject-jpeg-meta jpg 6 xmp-xml icc-raw))
+                        (e4 (match (mm/media-extract-meta j-meta (mm/meta-default-limits))
+                              ((res/Err e) (cons (cat "extract-meta err: " e) e3))
+                              ((res/Ok m)
+                               (chk (and (equal (mm/mediameta-icc m) icc-raw)
+                                         (equal (mm/mediameta-xmp m) xmp-xml)
+                                         (not (null (mm/mediameta-exif m)))
+                                         (fx= (len (mm/mediameta-exif m)) 26))
+                                    "extract-meta ICC+EXIF+XMP mismatch" e3))))
+                        ((sb258 !strbuf) (strbuf-new (fx+ (len j-meta) 1040)))
+                        ((sb258 !strbuf) (strbuf-push-str! sb258 (sub j-meta 0 2)))
+                        ((sb258 !strbuf) (prepend-app15-loop 0 258 sb258))
+                        ((sb258 !strbuf) (strbuf-push-str! sb258 (sub j-meta 2 (len j-meta))))
+                        (j258 (strbuf-to-str sb258)))
+                   (match (mt/media-decode-thumbnail-meta j258 4 4 t (mt/tile-default-limits))
+                     ((res/Err e) (cons (cat "258-app15 thumb err: " e) e4))
+                     ((res/Ok tr)
+                      (chk (and (fx= (mt/thumbresult-orientation tr) 1)
+                                (not (mt/thumbresult-orient-applied tr)))
+                           "258-APP15 must cap EXIF orientation to 1" e4)))))))))))))
+
+  ;; Verifies the 4 synthetic Wasm32 manifest fixtures start with valid Wasm v1 magic and expected relative sizes.
+  (def test-synth-wasm-emitter ((errs (list str))) -> (list str)
+    (let* ((w12 (build-synth-w12-wasm (w12-fn-names) t ""))
+           (pre (build-synth-w12-wasm (remove-str (w12-fn-names) "alien_gc_stats" nil) nil ""))
+           (bad (build-synth-w12-wasm (w12-fn-names) t "alien_gc_stats"))
+           (many (build-synth-many-wasm 2000))
+           (hdr (bytes-of (list 0 97 115 109 1 0 0 0))))
+      (chk (and (string-eq-at w12 0 hdr) (string-eq-at pre 0 hdr)
+                (string-eq-at bad 0 hdr) (string-eq-at many 0 hdr)
+                (fx> (len w12) (len pre))
+                (fx= (len w12) (len bad))
+                (fx> (len many) 10000))
+           "synthetic wasm32 emitter header/size invariant failed" errs)))
+
+  ;; Writes the 4 synthetic Wasm32 manifest test modules into out-dir for tests/media/web_sdk_suite.aln.
+  (def emit-synth-wasm ((out-dir str)) -> i64 (!fs !io)
+    (let ((names (w12-fn-names)))
+      (write-file (cat out-dir "/w12_legacy.wasm") (build-synth-w12-wasm names t ""))
+      (write-file (cat out-dir "/pre_gc_26.wasm") (build-synth-w12-wasm (remove-str names "alien_gc_stats" nil) nil ""))
+      (write-file (cat out-dir "/bad_kind.wasm") (build-synth-w12-wasm names t "alien_gc_stats"))
+      (write-file (cat out-dir "/many_2000.wasm") (build-synth-many-wasm 2000))
+      0))
+)

@@ -1,0 +1,134 @@
+;;; Shared contract check helper, LEB128/Wasm encoders, and synthetic Wasm32 emitters.
+
+(module sdk_contract_mods.common
+  (export chk push-uleb! push-bytes! push-wasm-sec! push-wasm-name! bytes-of w12-fn-names remove-str build-synth-w12-wasm build-synth-many-wasm)
+
+  ;; Prepends msg to errs when cond-ok is false.
+  (def chk ((ok bool) (msg str) (errs (list str))) -> (list str)
+    (if ok errs (cons msg errs)))
+
+  ;; Appends unsigned LEB128 encoding of non-negative v into sb.
+  (def push-uleb! ((sb !strbuf) (v i64)) -> !strbuf
+    (let ((b (fxand v 127))
+          (rest (fxshr v 7)))
+      (if (fx> rest 0)
+        (push-uleb! (strbuf-push-byte! sb (fxor b 128)) rest)
+        (strbuf-push-byte! sb b))))
+
+  ;; Appends a raw byte list into sb in linear time.
+  (def push-bytes! ((sb !strbuf) (bs (list i64))) -> !strbuf
+    (if (null bs)
+      sb
+      (push-bytes! (strbuf-push-byte! sb (car bs)) (cdr bs))))
+
+  ;; Appends a Wasm section (id + uleb(len) + body) into sb.
+  (def push-wasm-sec! ((sb !strbuf) (id i64) (body str)) -> !strbuf
+    (strbuf-push-str! (push-uleb! (strbuf-push-byte! sb id) (len body)) body))
+
+  ;; Appends a length-prefixed UTF-8 name into sb.
+  (def push-wasm-name! ((sb !strbuf) (nm str)) -> !strbuf
+    (strbuf-push-str! (push-uleb! sb (len nm)) nm))
+
+  ;; Encodes a raw byte list as a string.
+  (def bytes-of ((bs (list i64))) -> str
+    (strbuf-to-str (push-bytes! (strbuf-new (length bs)) bs)))
+
+  ;; Frozen Wave 12 full-profile function export names (26 functions; excludes memory).
+  (def w12-fn-names () -> (list str)
+    (list "alien_wasm_alloc" "alien_wasm_free" "alien_wasm_reset" "alien_abi_version"
+          "alien_last_error" "alien_wasm_gc_stress" "alien_wasm_gc_stress_count"
+          "alien_out_ptr" "alien_out_len" "alien_out_reset" "alien_exit_code"
+          "alien_lib_init" "alien_lib_thread_detach" "alien_lib_thread_trim"
+          "alien_lib_shutdown" "alien_gc_stats" "amm_profile_level"
+          "amm_wasm_exif_orient" "amm_wasm_decode" "amm_wasm_last_error_len"
+          "amm_wasm_last_error_copy" "amm_wasm_encode" "amm_wasm_camera_grade"
+          "amm_wasm_probe" "amm_wasm_decode_region" "amm_wasm_extract_meta"))
+
+  ;; Removes target string from xs preserving order.
+  (def remove-str ((xs (list str)) (target str) (acc (list str))) -> (list str)
+    (cond
+      ((null xs) (reverse acc))
+      ((equal (car xs) target) (remove-str (cdr xs) target acc))
+      (t (remove-str (cdr xs) target (cons (car xs) acc)))))
+
+  ;; Maps a synthetic Wasm function name to its type index (0:()->i32, 1:()->i64, 2:(i32)->i32).
+  (def- w12-func-type ((nm str)) -> i64
+    (cond
+      ((or (equal nm "amm_profile_level") (equal nm "alien_lib_thread_trim")) 1)
+      ((or (equal nm "alien_wasm_alloc") (equal nm "alien_gc_stats")) 2)
+      (t 0)))
+
+  ;; Encodes the Wasm function section body for fn-names.
+  (def- mk-func-sec-body ((names (list str)) (sb !strbuf)) -> str
+    (if (null names)
+      (strbuf-to-str sb)
+      (mk-func-sec-body (cdr names) (strbuf-push-byte! sb (w12-func-type (car names))))))
+
+  ;; Encodes the Wasm export section body for memory + fn-names, optionally corrupting bad-mem-name's kind to memory.
+  (def- mk-exp-sec-loop ((names (list str)) (idx i64) (bad-mem-name str) (sb !strbuf)) -> str
+    (if (null names)
+      (strbuf-to-str sb)
+      (let* ((nm (car names))
+             (is-bad (and (fx> (len bad-mem-name) 0) (equal nm bad-mem-name)))
+             (kind (if is-bad 2 0))
+             (eidx (if is-bad 0 idx))
+             ((sb1 !strbuf) (push-uleb! (strbuf-push-byte! (push-wasm-name! sb nm) kind) eidx)))
+        (mk-exp-sec-loop (cdr names) (fx+ idx 1) bad-mem-name sb1))))
+
+  ;; Encodes one Wasm function body for fn-name (bump allocator for alien_wasm_alloc when bump? is true).
+  (def- push-fn-body! ((sb !strbuf) (nm str) (bump? bool)) -> !strbuf
+    (cond
+      ((equal nm "amm_profile_level") (push-bytes! sb (list 4 0 66 1 11)))
+      ((equal nm "alien_lib_thread_trim") (push-bytes! sb (list 4 0 66 0 11)))
+      ((and bump? (equal nm "alien_wasm_alloc"))
+       (push-bytes! sb (list 21 1 1 127 35 0 34 1 32 0 65 15 106 65 112 113 106 36 0 32 1 11)))
+      (t (push-bytes! sb (list 4 0 65 0 11)))))
+
+  ;; Encodes the Wasm code section body for fn-names.
+  (def- mk-code-sec-loop ((names (list str)) (bump? bool) (sb !strbuf)) -> str
+    (if (null names)
+      (strbuf-to-str sb)
+      (mk-code-sec-loop (cdr names) bump? (push-fn-body! sb (car names) bump?))))
+
+  ;; Builds a synthetic W12-family Wasm32 module with the given function list, bump-alloc mode, and optional bad-kind export.
+  (def build-synth-w12-wasm ((names (list str)) (bump? bool) (bad-mem-name str)) -> str
+    (let* ((type-body (bytes-of (list 3 96 0 1 127 96 0 1 126 96 1 127 1 127)))
+           (func-body (mk-func-sec-body names (push-uleb! (strbuf-new 64) (length names))))
+           (mem-body (bytes-of (list 1 0 64)))
+           (glob-body (bytes-of (list 1 127 1 65 128 8 11)))
+           ((exp-init !strbuf) (push-uleb! (strbuf-push-byte!
+                                             (push-wasm-name! (push-uleb! (strbuf-new 1024) (fx+ (length names) 1)) "memory")
+                                             2)
+                                           0))
+           (exp-body (mk-exp-sec-loop names 0 bad-mem-name exp-init))
+           (code-body (mk-code-sec-loop names bump? (push-uleb! (strbuf-new 256) (length names))))
+           ((sb !strbuf) (push-bytes! (strbuf-new 2048) (list 0 97 115 109 1 0 0 0)))
+           ((sb !strbuf) (push-wasm-sec! sb 1 type-body))
+           ((sb !strbuf) (push-wasm-sec! sb 3 func-body))
+           ((sb !strbuf) (push-wasm-sec! sb 5 mem-body))
+           ((sb !strbuf) (push-wasm-sec! sb 6 glob-body))
+           ((sb !strbuf) (push-wasm-sec! sb 7 exp-body))
+           ((sb !strbuf) (push-wasm-sec! sb 10 code-body)))
+      (strbuf-to-str sb)))
+
+  ;; Appends export entries x0..x(n-1) pointing to func 0 into sb.
+  (def- push-many-exps! ((i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let* ((nm (cat "x" (str i)))
+             ((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (push-wasm-name! sb nm) 0) 0)))
+        (push-many-exps! (fx+ i 1) n sb1))))
+
+  ;; Builds a synthetic Wasm32 module exporting n dummy functions (for O(1) oversized-export rejection tests).
+  (def build-synth-many-wasm ((n i64)) -> str
+    (let* ((type-body (bytes-of (list 1 96 0 0)))
+           (func-body (bytes-of (list 1 0)))
+           (exp-body (push-many-exps! 0 n (push-uleb! (strbuf-new (fx* n 8)) n)))
+           (code-body (bytes-of (list 1 2 0 11)))
+           ((sb !strbuf) (push-bytes! (strbuf-new (fx+ (fx* n 8) 64)) (list 0 97 115 109 1 0 0 0)))
+           ((sb !strbuf) (push-wasm-sec! sb 1 type-body))
+           ((sb !strbuf) (push-wasm-sec! sb 3 func-body))
+           ((sb !strbuf) (push-wasm-sec! sb 7 exp-body))
+           ((sb !strbuf) (push-wasm-sec! sb 10 code-body)))
+      (strbuf-to-str sb)))
+)
