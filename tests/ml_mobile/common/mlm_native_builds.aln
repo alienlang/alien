@@ -213,7 +213,7 @@
 
   ;; Use the link list itself for both the member and binding audits.
   (def e10-member-names () -> (list str)
-    (e10-paths "" (e10-specs-for "all")))
+    (e10-paths "" (append (e10-specs-for "all") (fenv-specs "x86-64-none"))))
 
   ;; A direct .als source has an empty quoted definition name.
   ;; Return Wave E10 (src qdef basename) specs for profile ("all", "shipping", "text", "scalar", "rows", "vision",
@@ -234,6 +234,12 @@
         ((equal prof "vision") (list sc ma sm vi cpu tx fa))
         ((equal prof "speech") (list sc ma sm sp cpu tx fa))
         (t (list sc ma sm vi sp cpu tx fa)))))
+
+  ;; The FP-environment registers of a native target. Every native profile links them last, and Wasm32 has none.
+  (def- fenv-specs ((etgt str)) -> (list (list str))
+    (if (equal etgt "wasm32-none") nil
+      (list (list (if (s/starts-with etgt "aarch64") "ext/ml_mobile/runtime/ampk_fenv_a64_s.als"
+                    "ext/ml_mobile/runtime/ampk_fenv_x64_s.als") "" "ampk_fenv_s.o"))))
 
   ;; Full attention is built for speed, with leaf frames bounded to 768 bytes.
   (def- e10-opt-flags ((src str)) -> (list str)
@@ -268,7 +274,7 @@
     (let ((etgt (e10-target tgt)))
       (if (fx= (len etgt) 0)
         (cons (vec 1 "" (cat "unsupported E10 target: " tgt)) nil)
-        (build-e10-loop (e10-specs-for prof) etgt dir pfx nil))))
+        (build-e10-loop (append (e10-specs-for prof) (fenv-specs etgt)) etgt dir pfx nil))))
 
   ;; Build Wave E10 FP/SIMD leaf objects for target tgt and profile prof into dir; returns (rc-vec . objs).
   (def build-e10-leaves ((tgt str) (prof str) (dir str)) -> (pair (vec any) (list str)) (!io !fs-ro !exec)
@@ -278,18 +284,22 @@
   (def- e10-paths ((dir str) (specs (list (list str)))) -> (list str)
     (if (null specs) nil (cons (sh/path-join dir (nth 2 (car specs))) (e10-paths dir (cdr specs)))))
 
-  ;; Reuse the full build across footprint links.
+  ;; Reuse the full Wasm32 build across footprint links.
   (def e10-shipping-objs ((dir str)) -> (list str)
     (e10-paths dir (e10-specs-for "shipping")))
 
-  ;; Shipping order: scalar, math, sample, vision, speech, CPU dispatch, text operators, full attention.
+  ;; Shipping order: scalar, math, sample, vision, speech, CPU dispatch, text operators, full attention, then the native
+  ;; FP environment, which belongs to the core and not to the kernels.
   (def e10-prof-objs ((e10 (list str)) (prof str)) -> (list str)
     (cond
       ((equal prof "kernels") (list (car e10) (nth 1 e10) (nth 5 e10) (nth 6 e10)))
-      ((equal prof "text") (list (car e10) (nth 1 e10) (nth 5 e10) (nth 2 e10) (nth 6 e10)))
-      ((equal prof "vision") (list (car e10) (nth 1 e10) (nth 5 e10) (nth 2 e10) (nth 3 e10) (nth 6 e10) (nth 7 e10)))
-      ((equal prof "speech") (list (car e10) (nth 1 e10) (nth 5 e10) (nth 2 e10) (nth 4 e10) (nth 6 e10) (nth 7 e10)))
+      ((equal prof "text") (append (list (car e10) (nth 1 e10) (nth 5 e10) (nth 2 e10) (nth 6 e10)) (e10-fenv e10)))
+      ((equal prof "vision")
+       (append (list (car e10) (nth 1 e10) (nth 5 e10) (nth 2 e10) (nth 3 e10) (nth 6 e10) (nth 7 e10)) (e10-fenv e10)))
+      ((equal prof "speech")
+       (append (list (car e10) (nth 1 e10) (nth 5 e10) (nth 2 e10) (nth 4 e10) (nth 6 e10) (nth 7 e10)) (e10-fenv e10)))
       (t e10)))
+  (def- e10-fenv ((e10 (list str))) -> (list str) (cddr (cddr (cddr (cddr e10)))))
 
   ;; Match the AArch64 GNU/Linux Clang driver and size_report: one GNU symbol hash, not LLD's two tables.
   (def fp-link-a64 ((lld str) (out str) (fsc (list str)) (e10 (list str)) (prof str) (objs (list str)))
@@ -354,7 +364,7 @@
   ;; Hosted integration tests link all the same native objects as the archive.
   (def open-native-objs ((dir str)) -> (list str)
     (append (fs-core-objs dir) (list (cat dir "/ampk_ffi_state_s.o") (cat dir "/pool.o"))
-      (e10-paths dir (e10-specs-for "all"))))
+      (e10-paths dir (append (e10-specs-for "all") (fenv-specs "x86-64-none")))))
 
   ;; Compile freestanding Typed Alien-S metal_meta_native.o from src for target tgt into out.
   (def build-metal-native-obj ((src str) (tgt str) (out str)) -> (vec any) (!io !fs-ro !exec)

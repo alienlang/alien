@@ -131,12 +131,16 @@
     (ffi-write-i32 r 132 (quant r 8 (o-big-ones) 32))
     0))
 
-;; Arm the environment, run the probes inside ampk_fenv_call, observe what it restored, then reset and observe that.
+;; Bracketed work that puts the caller's registers back by itself, so ampk_fenv_leave finds them equal to its saved pair.
+(def- rearm ((r int)) -> i64 !ffi (fe/set-env (ffi-read-u64 r 0) (ffi-read-u64 r 8)))
+
+;; Arm the environment, run both callbacks inside ampk_fenv_call, observe what it restored, then reset and observe that.
 (def- run-case ((r int) (control i64) (status i64)) -> i64 !ffi
-  (let ((cb (ffi-callback probes ((r c-ptr)) -> i32)))
+  (let ((cb (ffi-callback probes ((r c-ptr)) -> i32))
+        (cb-rearm (ffi-callback rearm ((r c-ptr)) -> i32)))
     (fe/set-env control status)
     (fe/observe r 0)
-    (let ((rc (c-fenv-call cb r)))
+    (let ((rc (fx+ (c-fenv-call cb-rearm r) (c-fenv-call cb r))))
       (fe/observe r 16)
       (fe/reset)
       (fe/observe r 32)
@@ -204,7 +208,7 @@
           (x-buf-free r (case-bytes))
           bad)))))
 
-;; Run all 5 AArch64 hostile FPCR/FPSR cases (mandatory ARMv8-A FPCR mask 0x07C00000, FPSR mask 0x0800009F).
+;; Run all 6 AArch64 hostile FPCR/FPSR cases (mandatory ARMv8-A FPCR mask 0x07C00000, FPSR mask 0x0800009F).
 (def- run-aarch64-cases ((tr int)) -> i64 (!io !ffi)
   (let ((rc 130023424)
         (rs 134217887))
@@ -212,15 +216,17 @@
               (check-one-case tr 0 rc rs "flush, toward zero, default NaN" 130023424 134217880))
          (fx+ (check-one-case tr 0 rc rs "toward minus, traps" 8917248 3)
               (fx+ (check-one-case tr 0 rc rs "toward plus, every flag" 4194304 31)
-                   (check-one-case tr 0 rc rs "alternate FP behavior" 16777223 0))))))
+                   (fx+ (check-one-case tr 0 rc rs "alternate FP behavior" 16777223 0)
+                        (check-one-case tr 0 rc rs "legacy vector length and stride" 3604480 0)))))))
 
-;; Run all 4 x86-64 hostile MXCSR cases (all 16 architectural MXCSR bits mandatory writable, mask 0xFFFF).
+;; Run all 5 x86-64 hostile MXCSR cases (all 16 architectural MXCSR bits mandatory writable, mask 0xFFFF).
 (def- run-x64-cases ((tr int)) -> i64 (!io !ffi)
   (let ((rc 65535))
     (fx+ (fx+ (check-one-case tr 8064 rc 0 "default" 8064 0)
               (check-one-case tr 8064 rc 0 "flush, toward zero, sticky flags" 65528 0))
          (fx+ (check-one-case tr 8064 rc 0 "toward minus, traps unmasked" 9089 0)
-              (check-one-case tr 8064 rc 0 "toward plus, flush" 57216 0)))))
+              (fx+ (check-one-case tr 8064 rc 0 "toward plus, flush" 57216 0)
+                   (check-one-case tr 8064 rc 0 "default controls, every flag" 8127 0))))))
 
 ;; Entrypoint: verify caller FP environment preservation and contract execution for one tier.
 (def xa-cli-main () -> i64 (!io !ffi)

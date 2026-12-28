@@ -88,13 +88,12 @@
   (def- ext-c-files () -> (list str) !fs-ro (s/sort-strings (c-only (sys-readdir "ext/ml_mobile"))))
 
   ;; Every ext/ml_mobile/*.c must be an audited unit here and a unit the Makefile builds (MLM_UNITS, the cold
-  ;; MLM_COLD_UNITS, the DotProd unit or the FP wrapper), so no new unit escapes the audits. Returns the failure count.
+  ;; MLM_COLD_UNITS, or the DotProd and I8MM units), so no new unit escapes the audits. Returns the failure count.
   (def check-unit-lists () -> i64 (!io !fs-ro)
     (let* ((audited (unit-paths (units)))
            (built (append (append (mk-unit-paths (mk-flags "" "MLM_UNITS")) (mk-unit-paths (mk-flags ""
                "MLM_COLD_UNITS")))
-                          (list "ext/ml_mobile/ampk_tier_dotprod.c" "ext/ml_mobile/ampk_tier_i8mm.c"
-                              "ext/ml_mobile/ampk_fenv.c")))
+                          (list "ext/ml_mobile/ampk_tier_dotprod.c" "ext/ml_mobile/ampk_tier_i8mm.c")))
            (fails (fx+ (missing-units (ext-c-files) audited built) (check-cold-units))))
       (if (fx= fails 0) (print
           "[PASS] unit lists: every ext/ml_mobile/*.c is audited and built by the Makefile, the cold units at -Oz") nil)
@@ -111,7 +110,7 @@
           (hot (mk-flags "" "MLM_UNITS"))
           (mk (read-file "Makefile"))
           (want (list "ampk_cpu" "ampk_run"
-              "ampk_tok" "ampk_pool" "ampk_open" "ampk_wasm" "ampk_wasi"))
+              "ampk_tok" "ampk_pool" "ampk_open" "ampk_wasm" "ampk_wasi" "ampk_fenv"))
           (rule
               (cat "COLD_F=\"$(MLM_COLD_FLAGS)\"; echo 'int x;' | $(CC) -x c $$COLD_F -c - -o"
                    " /dev/null 2>/dev/null || COLD_F=-Os; for u in $(MLM_COLD_UNITS); do"

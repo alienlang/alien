@@ -50,7 +50,7 @@ Byte layouts: [Appendix A](#appendix-a-byte-layouts).
 
 All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
 
-- **FP environment (`ampk_fenv.c`, `-frounding-math`, `-fno-lto`):** IEEE-754 binary32 (binary64 in sampler), RNE, no FMA (`-ffp-contract=off -fno-fast-math`, `#pragma STDC FP_CONTRACT OFF`). Every entry/worker saves, forces (`FPCR = 0`, `MXCSR = 0x1F80`), and restores FP control/status registers; exact `sqrt`/`div` only (no `frecpe`/`frsqrte`).
+- **FP environment (`runtime/ampk_fenv_{a64,x64}_s.als`, callback frame `ampk_fenv.c`, `-fno-lto`):** IEEE-754 binary32 (binary64 in sampler), RNE, no FMA (`-ffp-contract=off -fno-fast-math`, `#pragma STDC FP_CONTRACT OFF`). Every entry/worker saves, forces (`FPCR = 0`, `MXCSR = 0x1F80`), and restores FP control/status registers; exact `sqrt`/`div` only (no `frecpe`/`frsqrte`).
 - **Comparisons & elementary ops:** checked-finite `max`/`min`/`relu` with fixed signed-zero bits; libm-free fixed binary32 polynomials for `exp`/`log`/`tanh`/`erf`/`sigmoid`; overflow-safe `expdiff(a, b)` for `a <= b`; packer-precomputed RoPE/trig tables; exact integer `f32 -> f16` RNE routine.
 - **Weights & activations:** GGUF `Q8_0` (`34 B`/32), `Q4_0` (`18 B`/32), `Q4_K` (`144 B`/256), `Q6_K` (`210 B`/256), `F16`, `F32`. AMPK activation blocks:
   - `A8_32` (`36 B`: `f16 d`, `i16 s`, `i8 q[32]`, for `Q4_0`/`Q8_0`/`Q8_0` KV): any NaN/inf input -> `AMPK_ERR_NONFINITE`; `amax = max |x|`, `h = f16(amax / 127)` via the integer narrowing routine (`h` infinite -> `AMPK_ERR_RANGE`; `h == 0` -> all-zero block, `d = 0`, every `q = 0`). Otherwise `d = f32(h)` and the exact `s = sum q[j]` (int32) is recorded.

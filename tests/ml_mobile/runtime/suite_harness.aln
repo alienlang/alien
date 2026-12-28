@@ -701,7 +701,7 @@
                        "-Wl,--defsym=__wrap_ampk_pool_host=mlm_wrap_pool_host"
                        "-Wl,--defsym=mlm_real_pool_host=__real_ampk_pool_host"
                        "-Wl,--defsym=xa_leafsig_mlm_real_pool_host_975a923d94cd522e=xa_leafsig_ampk_pool_host_975a923d94cd522e"
-                       "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_fenv.c" pool "-lm" "-o" bin))
+                       "ext/ml_mobile/ampk_pool.c" (cat dir "/ampk_fenv_s.o") pool "-lm" "-o" bin))
            (r (sh/exec-cmd (cons cl (append (tc/prod-flags) (append defs (append objs link)))) "")))
       (if (fx= (at r 0) 0)
         (run-expect-marker (cat "pool host probe " tag) marker (cons bin args))
