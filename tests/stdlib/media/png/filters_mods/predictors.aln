@@ -1,0 +1,41 @@
+;;; Exhaustive byte-cost check and Paeth predictor equivalence with RFC 2083.
+
+(module png.filters_mods.predictors
+  (export check-byte-cost-256 rfc-paeth check-paeth-grid)
+
+  ;; Exhaustive 256-value equivalence check for branchless byte-cost.
+  (def check-byte-cost-256 ((b i64)) -> bool
+    (if (fx>= b 256)
+      t
+      (let* ((s (fx- (fxxor b 128) 128))
+             (m (fxshr s 60))
+             (fast (fx- (fxxor s m) m))
+             (ref (if (fx< b 128) b (fx- 256 b))))
+        (and (fx= fast ref) (check-byte-cost-256 (fx+ b 1))))))
+
+  ;; RFC 2083 reference Paeth predictor for tie-breaking equivalence verification.
+  (def rfc-paeth ((a i64) (b i64) (c i64)) -> i64
+    (let* ((p (fx- (fx+ a b) c))
+           (pa (let ((d (fx- p a))) (if (fx< d 0) (fx- 0 d) d)))
+           (pb (let ((d (fx- p b))) (if (fx< d 0) (fx- 0 d) d)))
+           (pc (let ((d (fx- p c))) (if (fx< d 0) (fx- 0 d) d))))
+      (cond ((and (fx<= pa pb) (fx<= pa pc)) a)
+            ((fx<= pb pc) b)
+            (t c))))
+
+  ;; Fast t3 Paeth formula matching lib/image_mods/png_enc.aln.
+  (def- fast-paeth ((a i64) (b i64) (c i64)) -> i64
+    (let* ((a-lo (fx<= a b)) (lo (if a-lo a b)) (hi (if a-lo b a))
+           (t3 (fx- (fx* c 3) (fx+ a b))))
+      (cond ((fx<= t3 lo) hi) ((fx>= t3 hi) lo) (t c))))
+
+  ;; Checks fast-paeth == rfc-paeth over a 17-point grid covering boundaries and all tie surfaces.
+  (def check-paeth-grid ((ai i64) (bi i64) (ci i64)) -> bool
+    (let ((vals #(0 1 2 15 16 63 64 127 128 129 191 192 240 252 253 254 255)))
+      (cond
+        ((fx>= ai 17) t)
+        ((fx>= bi 17) (check-paeth-grid (fx+ ai 1) 0 0))
+        ((fx>= ci 17) (check-paeth-grid ai (fx+ bi 1) 0))
+        (t (let ((a (vec-ref vals ai)) (b (vec-ref vals bi)) (c (vec-ref vals ci)))
+             (and (fx= (fast-paeth a b c) (rfc-paeth a b c))
+                  (check-paeth-grid ai bi (fx+ ci 1)))))))))

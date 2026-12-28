@@ -1,0 +1,67 @@
+;;; tests/stdlib/media/audio_oracle_mods/generation.aln -- Reference tool lookup and the reference and Alien corpus files.
+
+(module audio_oracle_mods.generation
+  (export find-flac find-python py-script gen-ref gen-alien gen-flac-dec)
+  (import result :as res)
+  (import flac_enc :as fe)
+  (import sh :as sh)
+  (import audio_oracle_mods.sources :only (sources src-pcm find-src))
+  (import audio_oracle_mods.settings :only (alien-opts))
+  (import audio_oracle_mods.lines :only (split-sp))
+
+  ;; The flac CLI: $ALIEN_FLAC_BIN or flac on PATH.
+  (def find-flac () -> (? str) (!fs-ro !exec)
+    (let ((e (sh/getenv "ALIEN_FLAC_BIN")))
+      (if (and (stringp e) (sh/exec-p e)) e (sh/which "flac"))))
+
+  ;; A Python interpreter that imports soundfile, or nil.
+  (def find-python () -> (? str) (!fs-ro !exec)
+    (let* ((e (sh/getenv "ALIEN_PYTHON_BIN"))
+           (py (cond ((and (stringp e) (sh/exec-p e)) e) ((sh/exec-p "/usr/bin/python3") "/usr/bin/python3") (t (sh/which "python3")))))
+      (if (and (stringp py) (fx= (at (sh/exec-cmd (list py "-c" "import soundfile") "") 0) 0)) py nil)))
+
+  ;; The soundfile job runner: "enc SRC OUT LEVEL BITS" and "dec IN OUT" lines from a job file.
+  (def py-script () -> str
+    (string-join
+      (list "import sys, soundfile as sf, numpy as np"
+            "for line in open(sys.argv[1]).read().split(chr(10)):"
+            "    f = line.split(' ')"
+            "    if f[0] == 'enc':"
+            "        d, r = sf.read(f[1], dtype='int32', always_2d=True)"
+            "        st = {'8': 'PCM_S8', '16': 'PCM_16', '24': 'PCM_24'}[f[4]]"
+            "        sf.write(f[2], d, r, format='FLAC', subtype=st, compression_level=float(f[3]) / 8.0)"
+            "    elif f[0] == 'dec':"
+            "        d, r = sf.read(f[1], dtype='int32', always_2d=True)"
+            "        d.astype('<i4').tofile(f[2])")
+      (bytes-byte 10)))
+
+  ;; Runs the flac CLI cases; returns manifest lines (failures become "fail" lines).
+  (def gen-ref ((dir str) (fl str) (cs (list (list str))) (i i64) (acc (list str))) -> (list str) (!fs-ro !exec)
+    (if (null cs) acc
+      (let* ((c (car cs)) (out (cat "ref_" (str i) ".flac"))
+             (r (sh/exec-cmd (append (list fl "-s" "-f") (append (cdr c) (list "-o" (sh/path-join dir out) (sh/path-join dir (cat "src_" (car c) ".wav"))))) "")))
+        (gen-ref dir fl (cdr cs) (fx+ i 1)
+                 (cons (if (fx= (at r 0) 0) (cat "ref " (car c) " " out " flac" (case-args (cdr c))) (cat "fail flac-encode " (car c) (case-args (cdr c)) ": " (at r 2))) acc)))))
+
+  ;; Arguments joined with underscores for labels.
+  (def- case-args ((xs (list str))) -> str
+    (if (null xs) "" (cat "_" (car xs) (case-args (cdr xs)))))
+
+  ;; Encodes the Alien cases; returns manifest lines.
+  (def gen-alien ((dir str) (cs (list (pair str i64))) (i i64) (acc (list str))) -> (list str) !fs
+    (if (null cs) acc
+      (let* ((c (car cs)) (out (cat "alien_" (str i) ".flac")))
+        (match (fe/flac-encode-opts (src-pcm (find-src (sources) (car c))) (alien-opts (cdr c)))
+          ((res/Ok f) (progn (bytes-write-file f (sh/path-join dir out) 420)
+                             (gen-alien dir (cdr cs) (fx+ i 1) (cons (cat "alien " (car c) " " out " " (str (cdr c))) acc))))
+          ((res/Err e) (gen-alien dir (cdr cs) (fx+ i 1) (cons (cat "fail alien-encode " (car c) ": " e) acc)))))))
+
+  ;; Decodes every Alien file with flac -d (MD5 checked); returns manifest lines.
+  (def gen-flac-dec ((dir str) (fl str) (lines (list str)) (acc (list str))) -> (list str) (!fs-ro !exec)
+    (if (null lines) acc
+      (let ((w (split-sp (car lines))))
+        (if (not (equal (car w) "alien")) (gen-flac-dec dir fl (cdr lines) acc)
+          (let* ((in (nth 2 w)) (out (cat in ".dec.wav"))
+                 (r (sh/exec-cmd (list fl "-d" "-s" "-f" "-o" (sh/path-join dir out) (sh/path-join dir in)) "")))
+            (gen-flac-dec dir fl (cdr lines)
+                          (cons (if (fx= (at r 0) 0) (cat "flacdec " (nth 1 w) " " out " " in) (cat "fail flac-decode " in ": " (at r 2))) acc))))))))

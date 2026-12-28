@@ -1,0 +1,114 @@
+;;; Column-tiled Harris response and corners compared bit for bit with untiled crops, seams and heap caps included.
+
+(module vision_regress.gaussian_harris_mods.harris_tiling
+  (export crop-u8 fill-rich-band cs-prefix-eq? check-harris-tiled-nms test-harris-tiled-resp-and-heap)
+  (import vision.vision :as vis)
+  (import media_stdlib_helpers :only (lcg))
+  (import vision_regress.common :only (assert! ok-fv ok-cs fill-lcg))
+  (import vision_regress.gaussian_harris_mods.harris_oracle :only (corners-match-resp?))
+
+  ;; Extracts column crop [x0, x0+cw) x [0, h) from row-major w x h grayscale buffer src.
+  (def crop-u8 ((src u8-vec) (w i64) (h i64) (x0 i64) (cw i64) (y i64) (x i64) (dst !u8-vec)) -> u8-vec
+    (cond
+      ((fx>= y h) dst)
+      ((fx>= x cw) (crop-u8 src w h x0 cw (fx+ y 1) 0 dst))
+      (t (crop-u8 src w h x0 cw y (fx+ x 1)
+           (u8-vec-set dst (fx+ (fx* y cw) x) (u8-vec-ref src (fx+ (fx* y w) (fx+ x0 x))))))))
+
+  ;; Verifies full tiled response matches untiled crop response bitwise across columns [cx0, cx1) of crop for all rows.
+  (def- resp-crop-match? ((full f64-vec) (w i64) (crop f64-vec) (cw i64) (h i64)
+                          (x0 i64) (cx0 i64) (cx1 i64) (y i64) (x i64)) -> bool
+    (cond
+      ((fx>= y h) t)
+      ((fx>= x cx1) (resp-crop-match? full w crop cw h x0 cx0 cx1 (fx+ y 1) cx0))
+      ((= (f64->bits (f64-vec-ref full (fx+ (fx* y w) (fx+ x0 x))))
+          (f64->bits (f64-vec-ref crop (fx+ (fx* y cw) x))))
+       (resp-crop-match? full w crop cw h x0 cx0 cx1 y (fx+ x 1)))
+      (t nil)))
+
+  ;; Fills vertical band [x0, x1) x [0, h) with dithered checkerboard + LCG noise producing dense Harris corners at sigma=11.
+  (def fill-rich-band ((d !u8-vec) (w i64) (h i64) (x0 i64) (x1 i64) (cell-shift i64) (hi i64) (y i64) (x i64) (st i64)) -> !u8-vec
+    (cond
+      ((fx>= y h) d)
+      ((fx>= x x1) (fill-rich-band d w h x0 x1 cell-shift hi (fx+ y 1) x0 st))
+      (t (let* ((s1 (lcg st))
+                (chk (fxand (fx+ (fxshr x cell-shift) (fxshr y cell-shift)) 1))
+                (noise (fxand (fxshr s1 16) 63))
+                (v (if (fx= chk 0) noise (fx- hi noise))))
+           (fill-rich-band (u8-vec-set d (fx+ (fx* y w) x) v) w h x0 x1 cell-shift hi y (fx+ x 1) s1)))))
+
+  ;; Checks that corners in full with x in [lo, hi) match corners in crop (offset x0) with x+x0 in [lo, hi) in exact order; returns count or -1.
+  (def- band-corners-match ((full (vec vis/Corner)) (fi i64) (fn i64) (crop (vec vis/Corner)) (ci i64) (cn i64)
+                            (x0 i64) (lo i64) (hi i64) (cnt i64)) -> i64
+    (cond
+      ((and (fx< fi fn) (let ((fx (vis/corner-x (vec-ref full fi)))) (or (fx< fx lo) (fx>= fx hi))))
+       (band-corners-match full (fx+ fi 1) fn crop ci cn x0 lo hi cnt))
+      ((and (fx< ci cn) (let ((gx (fx+ x0 (vis/corner-x (vec-ref crop ci))))) (or (fx< gx lo) (fx>= gx hi))))
+       (band-corners-match full fi fn crop (fx+ ci 1) cn x0 lo hi cnt))
+      ((and (fx>= fi fn) (fx>= ci cn)) cnt)
+      ((or (fx>= fi fn) (fx>= ci cn)) -1)
+      (t (let ((cf (vec-ref full fi)) (cc (vec-ref crop ci)))
+           (if (and (fx= (vis/corner-x cf) (fx+ x0 (vis/corner-x cc)))
+                    (fx= (vis/corner-y cf) (vis/corner-y cc))
+                    (= (f64->bits (vis/corner-response cf)) (f64->bits (vis/corner-response cc))))
+             (band-corners-match full (fx+ fi 1) fn crop (fx+ ci 1) cn x0 lo hi (fx+ cnt 1))
+             -1)))))
+
+  ;; Checks pre[0..n) equals full[0..n) bit-for-bit.
+  (def cs-prefix-eq? ((pre (vec vis/Corner)) (full (vec vis/Corner)) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((ca (vec-ref pre i)) (cb (vec-ref full i)))
+        (if (and (fx= (vis/corner-x ca) (vis/corner-x cb))
+                 (fx= (vis/corner-y ca) (vis/corner-y cb))
+                 (= (f64->bits (vis/corner-response ca)) (f64->bits (vis/corner-response cb))))
+          (cs-prefix-eq? pre full (fx+ i 1) n)
+          nil))))
+
+  ;; Checks tiled corners vs 4 untiled crops (left edge, seam 0|1, seam 1|2, right edge) at one nms radius.
+  (def check-harris-tiled-nms ((g vis/GrayImg) (c0 vis/GrayImg) (c1 vis/GrayImg) (c2 vis/GrayImg) (c3 vis/GrayImg)
+                                (nms i64) (lim vis/VisionLimits) (tag str)) -> (vec vis/Corner)
+    (let* ((full (ok-cs (vis/vision-harris-corners-opts g 11.0 0.04 0.0 nms 100000 lim) (cat tag "-full")))
+           (k0 (ok-cs (vis/vision-harris-corners-opts c0 11.0 0.04 0.0 nms 100000 lim) (cat tag "-c0")))
+           (k1 (ok-cs (vis/vision-harris-corners-opts c1 11.0 0.04 0.0 nms 100000 lim) (cat tag "-c1")))
+           (k2 (ok-cs (vis/vision-harris-corners-opts c2 11.0 0.04 0.0 nms 100000 lim) (cat tag "-c2")))
+           (k3 (ok-cs (vis/vision-harris-corners-opts c3 11.0 0.04 0.0 nms 100000 lim) (cat tag "-c3")))
+           (m0 (band-corners-match full 0 (vec-len full) k0 0 (vec-len k0) 0 0 380 0))
+           (m1 (band-corners-match full 0 (vec-len full) k1 0 (vec-len k1) 15400 15500 15810 0))
+           (m2 (band-corners-match full 0 (vec-len full) k2 0 (vec-len k2) 31050 31150 31460 0))
+           (m3 (band-corners-match full 0 (vec-len full) k3 0 (vec-len k3) 32256 32370 32768 0)))
+      (assert! (fx> m0 0) (cat tag " left-edge tiled==untiled exact"))
+      (assert! (fx> m1 0) (cat tag " seam01 tiled==untiled exact"))
+      (assert! (fx> m2 0) (cat tag " seam12 tiled==untiled exact"))
+      (assert! (fx> m3 0) (cat tag " right-edge tiled==untiled exact"))
+      full))
+
+  ;; Verifies column-tiled Harris response parity, nms=0 response match, and inter-tile exact-full heap boundary (caps 32, 224).
+  (def test-harris-tiled-resp-and-heap () -> bool
+    (let* (;; 16384x66 noise (sigma=21.5 -> r=65 < h=66, slots=131, slots*w=2,146,304 > 2M; seams at 8004 and 16008).
+           (w2 16384) (h2 66) (px2 (fx* w2 h2)) (lim2 (vis/vision-default-limits))
+           (d2 (fill-lcg (u8-vec-make px2 0) 0 px2 424242))
+           (g2 (vis/make-grayimg w2 h2 d2))
+           (gl (vis/make-grayimg 300 h2 (crop-u8 d2 w2 h2 0 300 0 0 (u8-vec-make (fx* 300 h2) 0))))
+           (gm (vis/make-grayimg 600 h2 (crop-u8 d2 w2 h2 7700 600 0 0 (u8-vec-make (fx* 600 h2) 0))))
+           (gr (vis/make-grayimg 600 h2 (crop-u8 d2 w2 h2 15784 600 0 0 (u8-vec-make (fx* 600 h2) 0))))
+           (rmap (ok-fv (vis/vision-harris-response g2 21.5 0.04) "harris-tiled-resp"))
+           (rl (ok-fv (vis/vision-harris-response gl 21.5 0.04) "harris-untiled-resp-l"))
+           (rm (ok-fv (vis/vision-harris-response gm 21.5 0.04) "harris-untiled-resp-m"))
+           (rr (ok-fv (vis/vision-harris-response gr 21.5 0.04) "harris-untiled-resp-r"))
+           ;; Exact-full heap boundary across column tiles (backing 64 -> 192 -> 448 lanes -> caps 32, 224).
+           (g2-32 (ok-cs (vis/vision-harris-corners-opts g2 21.5 0.04 0.0 0 32 lim2) "harris-g2-cap32"))
+           (g2-224 (ok-cs (vis/vision-harris-corners-opts g2 21.5 0.04 0.0 0 224 lim2) "harris-g2-cap224"))
+           (g2-ref (ok-cs (vis/vision-harris-corners-opts g2 21.5 0.04 0.0 0 300 lim2) "harris-g2-cap300")))
+      (assert! (resp-crop-match? rmap w2 rl 300 h2 0 0 220 0 0)
+               "column-tiled Harris response bit-exact vs untiled left edge [0..220)")
+      (assert! (resp-crop-match? rmap w2 rm 600 h2 7700 80 520 0 80)
+               "column-tiled Harris response bit-exact vs untiled seam 0|1 [7780..8220)")
+      (assert! (resp-crop-match? rmap w2 rr 600 h2 15784 80 600 0 80)
+               "column-tiled Harris response bit-exact vs untiled seam 1|2 + right edge [15864..16384)")
+      (assert! (and (fx= (vec-len g2-32) 32) (fx= (vec-len g2-224) 224) (fx= (vec-len g2-ref) 300))
+               "column-tiled Harris g2 nms=0 exact heap-boundary counts")
+      (assert! (and (cs-prefix-eq? g2-32 g2-ref 0 32) (cs-prefix-eq? g2-224 g2-ref 0 224))
+               "column-tiled Harris g2 nms=0 cap 32/224 exact prefixes across inter-tile heap copy")
+      (assert! (corners-match-resp? g2-ref rmap w2 0 300)
+               "column-tiled Harris g2 nms=0 corners match tiled response map bit-for-bit")
+      t)))

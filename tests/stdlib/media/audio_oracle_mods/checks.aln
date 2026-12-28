@@ -1,0 +1,41 @@
+;;; tests/stdlib/media/audio_oracle_mods/checks.aln -- Comparisons of Alien and reference decodes with the source PCM.
+
+(module audio_oracle_mods.checks
+  (export check-decode check-wav check-raw)
+  (import result :as res)
+  (import audio_pcm :as pcm)
+  (import wav :as wav)
+  (import flac :as flac)
+
+  ;; Decodes a FLAC file in Alien (MD5 verified) sequentially and in 4 runs and compares with the source PCM.
+  (def check-decode ((f str) (p pcm/Pcm)) -> str
+    (match (flac/flac-decode-full f (flac/default-flac-opts))
+      ((res/Err e) (cat "alien decode error: " e))
+      ((res/Ok d)
+       (cond
+         ((not (pcm/pcm-equal (flac/flacdecoded-pcm d) p)) "alien decode differs from source")
+         ((not (flac/flacdecoded-md5-checked d)) "STREAMINFO MD5 missing or unchecked")
+         (t (match (flac/flac-decode-opts f (flac/flac-opts (pcm/default-limits) t 4))
+              ((res/Ok q) (if (pcm/pcm-equal q p) "" "parallel decode differs"))
+              ((res/Err e) (cat "parallel decode error: " e))))))))
+
+  ;; Compares a reference-decoded WAV with the source samples.
+  (def check-wav ((w str) (p pcm/Pcm)) -> str
+    (match (wav/wav-decode w)
+      ((res/Err e) (cat "reference WAV unreadable: " e))
+      ((res/Ok q) (if (and (fx= (pcm/pcm-frames q) (pcm/pcm-frames p)) (equal (pcm/pcm-md5 q) (pcm/pcm-md5 p))) "" "reference decode differs"))))
+
+  ;; Compares raw int32 little-endian samples (scaled to 32 bits) with the source samples.
+  (def check-raw ((r str) (p pcm/Pcm)) -> str
+    (let ((n (pcm/pcm-count p))
+          (sh (fx- 32 (pcm/pcm-bits p))))
+      (cond
+        ((not (fx= (len r) (fx* 4 n))) "soundfile decode length differs")
+        ((raw-eq r (pcm/pcm-samples p) 0 n sh) "")
+        (t "soundfile decode differs"))))
+
+  ;; True when raw[i] equals v[i] << sh as 32-bit words over [i, n).
+  (def- raw-eq ((r str) (v i64-vec) (i i64) (n i64) (sh i64)) -> bool
+    (cond ((fx>= i n) t)
+          ((fx= (bytes-u32-at r (fx* 4 i)) (fxand (fxshl (i64-vec-ref v i) sh) 4294967295)) (raw-eq r v (fx+ i 1) n sh))
+          (t nil))))

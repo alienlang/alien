@@ -1,0 +1,110 @@
+;;; Independent scalar PNG encoder filter oracle, for flat and chunked pixel storage.
+
+(module png.filters_mods.enc_oracle
+  (export ref-enc-pick check-enc-oracle-one check-all-6-modes)
+  (import result :as res)
+  (import deflate :as z)
+  (import png_geom :as pg)
+  (import png_enc :as penc)
+  (import image :as img)
+  (import png :as png)
+
+  ;; Independent scalar PNG encoder filter predictor for bit-exact residual oracle.
+  (def- ref-enc-byte ((ft i64) (buf u8-vec) (rb i64) (y i64) (i i64) (bpp i64)) -> i64
+    (let* ((x (u8-vec-ref buf (fx+ (fx* y rb) i)))
+           (a (if (fx>= i bpp) (u8-vec-ref buf (fx+ (fx* y rb) (fx- i bpp))) 0))
+           (b (if (fx> y 0) (u8-vec-ref buf (fx+ (fx* (fx- y 1) rb) i)) 0))
+           (c (if (and (fx> y 0) (fx>= i bpp)) (u8-vec-ref buf (fx+ (fx* (fx- y 1) rb) (fx- i bpp))) 0))
+           (pred (cond ((fx= ft 0) 0) ((fx= ft 1) a) ((fx= ft 2) b) ((fx= ft 3) (fxshr (fx+ a b) 1)) (t (pg/paeth a b c)))))
+      (fxand (fx- x pred) 255)))
+
+  ;; Independent scalar sum-of-abs score for filter ft on row y.
+  (def- ref-enc-score ((ft i64) (buf u8-vec) (rb i64) (y i64) (i i64) (bpp i64) (acc i64)) -> i64
+    (if (fx>= i rb)
+      acc
+      (let ((d (ref-enc-byte ft buf rb y i bpp)))
+        (ref-enc-score ft buf rb y (fx+ i 1) bpp (fx+ acc (if (fx< d 128) d (fx- 256 d)))))))
+
+  ;; Picks adaptive filter type via independent scalar oracle (strict < preserves tie-break order 0..4).
+  (def ref-enc-pick ((buf u8-vec) (rb i64) (y i64) (bpp i64) (ft i64) (best-ft i64) (best-c i64)) -> i64
+    (if (fx>= ft 5)
+      best-ft
+      (let ((c (ref-enc-score ft buf rb y 0 bpp 0)))
+        (if (fx< c best-c)
+          (ref-enc-pick buf rb y bpp (fx+ ft 1) ft c)
+          (ref-enc-pick buf rb y bpp (fx+ ft 1) best-ft best-c)))))
+
+  ;; Emits reference filtered row bytes (tag + rb residuals) into affine strbuf.
+  (def- ref-enc-row ((sb !strbuf) (ft i64) (buf u8-vec) (rb i64) (y i64) (i i64) (bpp i64)) -> !strbuf
+    (if (fx>= i rb)
+      sb
+      (ref-enc-row (strbuf-push-byte! sb (ref-enc-byte ft buf rb y i bpp)) ft buf rb y (fx+ i 1) bpp)))
+
+  ;; Builds complete reference filtered scanlines for all h rows.
+  (def- ref-enc-all ((sb !strbuf) (buf u8-vec) (rb i64) (h i64) (bpp i64) (fmode i64) (y i64)) -> str
+    (if (fx>= y h)
+      (strbuf-to-str sb)
+      (let* ((ft (if (fx< fmode 0) (ref-enc-pick buf rb y bpp 0 0 922337203685477580) fmode))
+             ((s1 !strbuf) (strbuf-push-byte! sb ft))
+             ((s2 !strbuf) (ref-enc-row s1 ft buf rb y 0 bpp)))
+        (ref-enc-all s2 buf rb h bpp fmode (fx+ y 1)))))
+
+  ;; Extracts the IDAT payload from a single-IDAT encoded PNG (offset 8 + 25 IHDR = 33).
+  (def- extract-idat-zlib ((raw str)) -> str
+    (let* ((clen (fxor (fxor (fxshl (byte raw 33) 24) (fxshl (byte raw 34) 16))
+                       (fxor (fxshl (byte raw 35) 8) (byte raw 36)))))
+      (sub raw 41 (fx+ 41 clen))))
+
+  ;; Checks that png-encode-opts emits bit-exact filter tags and residuals vs scalar oracle for one image + mode.
+  (def check-enc-oracle-one ((w i64) (h i64) (ch i64) (cs sym) (buf u8-vec) (fm sym) (fmode i64)) -> bool
+    (match (img/image-make-cs w h ch 8 cs buf)
+      ((res/Err _) nil)
+      ((res/Ok im)
+       (match (png/png-encode-opts im 1 fm)
+         ((res/Err _) nil)
+         ((res/Ok raw)
+          (match (z/zlib-decompress (extract-idat-zlib raw))
+            ((res/Err _) nil)
+            ((res/Ok got)
+             (equal got (ref-enc-all (strbuf-new (fx* h (fx+ 1 (fx* w ch)))) buf (fx* w ch) h ch fmode 0)))))))))
+
+  ;; Splits flat pixel buffer buf into chunks of at most crows rows each for chunked-storage testing.
+  (def- split-chunks ((buf u8-vec) (rb i64) (h i64) (crows i64) (y i64) (ci i64) (out (vec u8-vec))) -> (vec u8-vec)
+    (if (fx>= y h)
+      out
+      (let* ((rem (fx- h y))
+             (rows (if (fx< rem crows) rem crows))
+             (nb (fx* rows rb))
+             (off (fx* y rb))
+             (filled (copy-u8-span buf off (u8-vec-make nb 0) 0 nb)))
+        (split-chunks buf rb h crows (fx+ y rows) (fx+ ci 1) (vec-set out ci filled)))))
+
+  ;; Copies nb bytes from src[soff..soff+nb) into affine dst[0..nb).
+  (def- copy-u8-span ((src u8-vec) (soff i64) (dst !u8-vec) (i i64) (nb i64)) -> u8-vec
+    (if (fx>= i nb) dst (copy-u8-span src soff (u8-vec-set dst i (u8-vec-ref src (fx+ soff i))) (fx+ i 1) nb)))
+
+  ;; Checks bit-exact filtered scanline equivalence vs scalar oracle for any (w, h, ch, depth, cs, crows, fm).
+  (def- check-enc-oracle-full ((w i64) (h i64) (ch i64) (depth i64) (cs sym) (buf u8-vec)
+                               (crows i64) (fm sym) (fmode i64)) -> bool
+    (let* ((bpp (fx* ch (fxshr depth 3)))
+           (rb (fx* w bpp))
+           (empty (vec-make 0 buf))
+           (nch (if (fx> crows 0) (fx+ 1 (fx/ (fx- h 1) crows)) 0))
+           (chunks (if (fx> crows 0) (split-chunks buf rb h crows 0 0 (vec-make nch buf)) empty))
+           (raw-in (if (fx> crows 0) (u8-vec-make 0 0) buf)))
+      (match (penc/png-encode-raw w h ch depth cs raw-in chunks crows 0 fm)
+        ((res/Err _) nil)
+        ((res/Ok raw)
+         (match (z/zlib-decompress (extract-idat-zlib raw))
+           ((res/Err _) nil)
+           ((res/Ok got)
+            (equal got (ref-enc-all (strbuf-new (fx* h (fx+ 1 rb))) buf rb h bpp fmode 0))))))))
+
+  ;; Checks all 6 filter modes for one geometry and storage layout.
+  (def check-all-6-modes ((w i64) (h i64) (ch i64) (depth i64) (cs sym) (buf u8-vec) (crows i64)) -> bool
+    (and (check-enc-oracle-full w h ch depth cs buf crows 'adaptive -1)
+         (check-enc-oracle-full w h ch depth cs buf crows 'none 0)
+         (check-enc-oracle-full w h ch depth cs buf crows 'sub 1)
+         (check-enc-oracle-full w h ch depth cs buf crows 'up 2)
+         (check-enc-oracle-full w h ch depth cs buf crows 'avg 3)
+         (check-enc-oracle-full w h ch depth cs buf crows 'paeth 4))))

@@ -1,0 +1,71 @@
+;;; tests/media/studio_suite/codec_mods/decode_steps.aln -- Steps that read decoded frames, metadata, thumbnails, and crops.
+
+(module studio_suite.codec_mods.decode_steps
+  (export dims-of meta-of probed source crop-steps thumb-steps)
+  (import web_bridge :as b)
+  (import studio_suite.support :only (st md ref text-refs))
+
+  ;; Size and orientation of decoded frame variable d as a JSON array.
+  (def dims-of ((d str)) -> any
+    (b/jlist (list (ref (list d "width")) (ref (list d "height")) (ref (list d "orientation"))
+                   (ref (list d "orientationApplied")))))
+
+  ;; Every metadata field but the raw bytes of extractMeta result m as a JSON array. The size excludes the EXIF bytes.
+  (def meta-of ((m str)) -> any
+    (b/jlist (list (ref (list m "hasExif")) (ref (list m "hasXmp")) (ref (list m "hasIcc"))
+                   (b/jsub (ref (list m "totalBytes")) (b/jlen (ref (list m "exif")))) (b/jlen (ref (list m "xmp")))
+                   (ref (list m "xmpText")))))
+
+  ;; Step: probe source expression src into output k as [format, width, height, channels, orientation].
+  (def probed ((k str) (src any)) -> any
+    (b/s-sync (list (md "pr" "probe" (list src))
+                    (b/s-out k (b/jlist (list (ref (list "pr" "format")) (ref (list "pr" "width")) (ref (list "pr" "height"))
+                                              (ref (list "pr" "channels")) (ref (list "pr" "orientation"))))))))
+
+  ;; Step: decode source expression src with options opts through decodeStudioSource and emit under k [width, height,
+  ;; orientation, orientation applied, metadata refused, first three pixel bytes, wanted frame texts...].
+  (def source ((k str) (src any) (opts (list any)) (ids (list str))) -> any
+    (b/s-sync
+      (list (st "d" "decodeStudioSource" (list (b/r "media") src (b/jmap opts))) (b/s-let "dd" (ref (list "d" "decoded")))
+            (st "tx" "frameTexts" (list (b/r "d") (b/jmap (list (cons "name" "src") (cons "bytes" src))) 0 0))
+            (st "px" "toRgba8" (list (b/r "dd")))
+            (b/s-out k (b/jarray-cat (list (dims-of "dd") (b/jlist (list (b/jisnull (ref (list "d" "meta")))))
+                                           (b/jslice (b/r "px") 0 3)
+                                           (b/jlist (text-refs ids nil))))))))
+
+  ;; Step: crop decode source src with preset id crop, and emit under k whether the decode reports the plan's origin and
+  ;; size x y cw ch and equals that rectangle of the full RGBA8 frame, w pixels wide, in variable full, then its mode and
+  ;; EXIF texts.
+  (def- cropped ((k str) (src any) (crop str) (full str) (w i64) (rect (tuple i64 i64 i64 i64))) -> any
+    (let* ((x (at rect 0)) (y (at rect 1)) (cw (at rect 2)) (ch (at rect 3))
+           (off (b/jadd (b/jmul (b/jadd y (b/r "row")) (fx* w 4)) (fx* x 4))))
+      (b/s-sync
+        (list (st "d" "decodeStudioSource" (list (b/r "media") src (b/jmap (list (cons "autoOrient" (b/jt)) (cons "crop" crop)))))
+              (st "px" "toRgba8" (list (ref (list "d" "decoded")))) (b/s-let "rows" (b/jvec))
+              (b/s-for "row" 0 ch (list (b/s-push "rows" (b/jslice (b/r full) off (b/jadd off (fx* cw 4))))))
+              (b/s-let "dd" (ref (list "d" "decoded")))
+              (st "tx" "frameTexts" (list (b/r "d") (b/jmap (list (cons "name" "src") (cons "bytes" src))) 0 0))
+              (b/s-out k (b/jarray-cat (list (b/jlist (list (ref (list "d" "q" "mode")) (ref (list "d" "q" "x"))
+                                                            (ref (list "d" "q" "y"))))
+                                             (dims-of "dd")
+                                             (b/jlist (list (b/jbufeq (b/jmap (list (cons "$arrayCat" (b/r "rows"))))
+                                                                      (b/r "px"))))
+                                             (b/jlist (text-refs (list "meta-mode" "meta-exif" "exif-detail") nil)))))))))
+
+  ;; Steps cropping source src (key prefix k, full RGBA8 frame full of w x h) with every preset, then decoding the region
+  ;; that covers the whole frame.
+  (def crop-steps ((k str) (src any) (full str) (w i64) (h i64)) -> (list any)
+    (let ((hw (fx/ w 2)) (hh (fx/ h 2)))
+      (list (cropped (cat k "center50") src "center50" full w (vec (fx/ w 4) (fx/ h 4) hw hh))
+            (cropped (cat k "tl50") src "tl50" full w (vec 0 0 hw hh))
+            (cropped (cat k "br50") src "br50" full w (vec hw hh hw hh))
+            (md "dd" "decodeRegion" (list src 0 0 w h)) (st "px" "toRgba8" (list (b/r "dd")))
+            (b/s-out (cat k "all") (b/jarray-cat (list (dims-of "dd") (b/jlist (list (b/jbufeq (b/r "px") (b/r full))))))))))
+
+  ;; Steps calling decodeThumbnail without options, as the SDK allows: the sticker pg at every scale, then the EXIF-6 JPEG ex,
+  ;; which is auto-oriented by default.
+  (def thumb-steps ((pg any) (ex any)) -> (list any)
+    (list (b/s-let "th" (b/jvec))
+          (b/s-each "n" (b/jlist (list 80 40 20)) (list (md "t" "decodeThumbnail" (list pg (b/r "n") (b/r "n")))
+                                                        (b/s-push "th" (dims-of "t"))))
+          (md "t" "decodeThumbnail" (list ex 64 96)) (b/s-push "th" (dims-of "t")) (b/s-out "thumb-default" (b/r "th")))))
