@@ -267,7 +267,7 @@
       (vec "two blocked families cannot make a secondary Claude model count"
            (cat setup "ci f 'Reviewed-By: claude-sonnet-5-5, muse (0C/0H/0M)\nProvider-Block-Fallback: gemini, openai'") (to-pr "m0" nil) 1 "requires two designated")
       (vec "a blocked family overlaps even a secondary reviewer model"
-           (cat setup "ci f 'Reviewed-By: claude-opus-5-6, muse, gemini-4-carbon (0C/0H/0M)\nProvider-Block-Fallback: gemini'") (to-pr "m0" nil) 1 "overlaps")
+           (cat setup "ci f 'Reviewed-By: claude-opus-5-6, muse, gemini-4-argon (0C/0H/0M)\nProvider-Block-Fallback: gemini'") (to-pr "m0" nil) 1 "overlaps")
       (vec "Claude can be the blocked family on Tier 3"
            (cat setup "ci f 'Reviewed-By: muse, gemini-4-neon (0C/0H/0M)\nProvider-Block-Fallback: claude'") (to-pr "m0" nil) 0 "0 violations")
       (vec "reviewer overlap" (cat setup "ci f '" two "\nProvider-Block-Fallback: muse" "'") (to-pr "m0" nil) 1 "overlaps")

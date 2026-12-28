@@ -292,12 +292,11 @@
          (t1 "222222222222bbbbbbbbbbbbbbbbbbbbbbbbbbbb")
          (all-revs (list "gemini-4-neon" "neon" "claude-opus-5-6" "opus" "claude-opus-5-5"
                          "gpt-6.3-astra" "gpt-6.3-astra-aws" "muse"
-                         "gpt-6.2-sol" "sol" "gemini-4-carbon" "gemini-4-argon"
+                         "gpt-6.2-sol" "sol" "gemini-4-carbon" "gemini-helium" "gemini-4-argon"
                          "gemini-3.8-flash" "claude-opus-5" "claude-opus-4-8"
                          "claude-opus-4-7" "claude-sonnet-5-5" "claude-sonnet-5"
                          "gpt-6-luna" "gpt-6.1-sol" "gpt-5.6-sol"))
-         (np-triples (list (list "gemini-4-carbon" "claude-opus-5-6" "gpt-6.3-astra")
-                           (list "gemini-4-argon" "claude-opus-5-6" "gpt-6.3-astra")
+         (np-triples (list (list "gemini-4-argon" "claude-opus-5-6" "gpt-6.3-astra")
                            (list "gemini-3.8-flash" "claude-opus-5-6" "gpt-6.3-astra")
                            (list "gemini-4-neon" "claude-opus-5" "gpt-6.3-astra")
                            (list "gemini-4-neon" "claude-opus-4-8" "gpt-6.3-astra")
@@ -306,6 +305,8 @@
                            (list "gemini-4-neon" "claude-sonnet-5" "gpt-6.3-astra")
                            (list "gemini-4-neon" "claude-opus-5-6" "gpt-5.6-sol")))
          (ok-triples (list (list "gemini-4-neon" "claude-opus-5-6" "gpt-6.3-astra")
+                           (list "gemini-4-carbon" "claude-opus-5-6" "gpt-6.3-astra")
+                           (list "gemini-helium" "claude-opus-5-6" "muse")
                            (list "gemini-4-neon" "claude-opus-5-6" "gpt-6.3-astra-aws")
                            (list "gemini-4-neon" "claude-opus-5-6" "muse")
                            (list "claude-opus-5-6" "gpt-6.2-sol" "muse")
@@ -407,7 +408,7 @@
                        "perf-exempt-confirmed" (list (cat mx " gemini-4-neon"))
                        "reviewed-by" (list "gemini-4-neon (0C/0H/0M)"))
                   nil t nil (map mx t)))
-         (seat2 "claude-opus-5-6, gpt-6.3-astra, gemini-4-carbon")
+         (seat2 "claude-opus-5-6, gpt-6.3-astra, gemini-4-argon")
          (rb3 (cat seat2 " (0C/0H/0M)"))
          (e-2st (pgt/validate-commit-perf-trailers-ex pol "t2s" (list p1) t1
                   (map "perf-exempt" (list "o2_compile_time feature: t")
