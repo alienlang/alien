@@ -49,6 +49,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - `--fail-on-opt-fallback` and `--opt-notes` see definitions emitted by macros that expand in the JIT sandbox, such as
   one that reads a vector literal. With `--no-cache`, a fallback in such a definition passed the gate with exit 0 and
   wrote the output. It now exits 2 and writes nothing, like the same definition written by hand.
+- **x86-64 `-O2` vectorizes 4-lane `u64` hash loops again:** since `1a0d6948c1` the untagged loop index was stepped as
+  `((i << 3) + 256) >> 3`, which hid the stride from the AVX-512 (`vpmullq`) and AVX2 stripe loops. The compiler now
+  proves from the range of the loop limit that the step cannot wrap, and emits `i + 32`. A 16 KiB stripe hash runs about
+  1.1x faster than before this fix. Steps that can pass `2^60` keep the exact wrapping form.
 - **`alien-ir-verify` accepts the newest builtins:** `fd-fchmod`, `proc-spawn-pgrp` and `proc-kill-pgrp` verify on
   x86-64 and AArch64 when called right after a user function, which was refused as a stale argument register. The
   tracing builtins (`trace-event` and the rest of the 25 `--otel` closures) verify as first-class values. The reference

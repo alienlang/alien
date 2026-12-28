@@ -595,6 +595,99 @@
         ((and (fx= (at rp 0) 0) (s/contains op "(l.add sx (i 1))") (not (s/contains op "(l.shl sx (i 3))")))
          "AIR-L: xa-air-r1-sole-entries still folds non-handler sole-entry loop header" (cat op (at rp 2)))))))
 
+;; AIR-L fixture: `x + k` behind `x < n - d`, where `n` is a fixnum with range `[lo, hi]`. The tagged sum `8x + 8k` keeps
+;; its top three bits, so `(l.sar _ 3)` equals `x + k`, only while `x + k < 2^60`. A limit with `d > 0` is re-boxed first.
+(def- range-width-ir ((lo i64) (hi i64) (d i64) (k i64)) -> str
+  (let ((ps (cat "((x i64) (n val ((range " (str lo) " " (str hi) ") fix)))")))
+    (cat "(air-module m (func f " ps " -> (i64) (attrs (effects read) loop-opt) "
+         "(block entry " ps " (= (sx i64) (l.sar x (i 3))) (= (nb i64) (l.val.bits n)) (= (nu i64) (l.sar nb (i 3))) "
+         "(= (sh i64) (l.shl sx (i 3))) "
+         (if (fx= d 0) "(= (c b1) (l.lt sx nu)) (br c body ex)) "
+           (cat "(= (lm i64) (l.sub nu (i " (str d) "))) (= (uk b1) (l.lt lm nu)) (br uk hdr ex)) "
+                "(block hdr () (= (lb i64) (l.shl lm (i 3))) (= (lu i64) (l.sar lb (i 3))) (= (c b1) (l.lt sx lu)) (br c body ex)) "))
+         "(block body () (= (a i64) (l.add sh (i " (str (fx* k 8)) "))) (= (r i64) (l.sar a (i 3))) (ret r)) "
+         "(block ex () (ret sx))))")))
+
+;; Evaluates `f(8 * sx, n)` in AIR-L module `ir`.
+(def- eval-range-width ((ae str) (ir str) (n i64) (sx i64)) -> str !exec
+  (let ((r (sh/exec-cmd (list ae "--eval" ir "--call" "f" "--args" (cat "(" (str (* 8 sx)) " " (str n) ")")) "")))
+    (if (fx= (at r 0) 0) (s/trim (at r 1)) (cat "rc=" (str (at r 0)) " " (at r 1) (at r 2)))))
+
+;; One row: `xa-air-opt-r1-sar3-fn` folds exactly when `want`, and its output still computes `exp` at the edge input.
+(def- check-range-width-row ((st str) (ae str) (lo i64) (hi i64) (d i64) (k i64) (want bool) (n i64) (sx i64) (exp str)) -> i64 (!io !fs-ro !exec)
+  (let* ((ir (range-width-ir lo hi d k))
+         (r (sh/exec-cmd (list st "--call" "xa-air-opt-r1-sar3-text" "--args" (cat "(\"" ir "\")") "--raw") "")) (out (at r 1))
+         (hit (s/contains out (cat "(l.add sx (i " (str k) "))")))
+         (lbl (cat "AIR-L: x < n - " (str d) ", n in [" (str lo) " " (str hi) "]: x + " (str k) (if want " folds" " stays tagged"))))
+    (fx+ (ck (and (fx= (at r 0) 0) (if want hit (and (not hit) (s/contains out "(l.sar a (i 3))")))) lbl (cat out (at r 2)))
+         (if (not (sh/exec-p ae))
+           (progn (print (cat "[SKIP] " lbl " edge value: " ae " not found")) 0)
+           (let ((v0 (eval-range-width ae ir n sx)) (v1 (eval-range-width ae out n sx)))
+             (ck (and (equal v0 exp) (equal v1 exp)) (cat lbl ", exact at the edge") (cat v0 " / " v1)))))))
+
+;; Pins the widest ranges that untag `x + k`, and the first ones past them that must not, at the largest `x` each allows.
+(def- check-range-width () -> i64 (!io !fs-ro !exec)
+  (with-selftest st "range-width sar3 pins"
+    (let ((ae (env-or "AIR_EVAL" "build/alien-air-eval")))
+      (sum-fails
+        (check-range-width-row st ae 0 144115188075855871 0 32 t 144115188075855871 144115188075855870 "144115188075855902")
+        (check-range-width-row st ae 0 144115188075855871 0 1024 t 144115188075855871 144115188075855870 "144115188075856894")
+        (check-range-width-row st ae -144115188075855872 0 0 32 t 0 -1 "31")
+        (check-range-width-row st ae 0 144115188075855872 0 32 nil 144115188075855872 144115188075855871 "144115188075855903")
+        (check-range-width-row st ae -144115188075855873 0 0 32 nil 0 -1 "31")
+        (check-range-width-row st ae 0 1152921504606846975 0 32 nil 1152921504606846975 1152921504606846974 "-1152921504606846946")
+        (check-range-width-row st ae 0 1152921504606846975 32 33 t 1152921504606846975 1152921504606846942 "1152921504606846975")
+        (check-range-width-row st ae 0 1152921504606846975 32 34 nil 1152921504606846975 1152921504606846942 "-1152921504606846976")
+        (check-range-width-row st ae -1 1152921504606846975 32 33 nil -1 -34 "-1")
+        (check-range-width-row st ae -1152921504606846976 1152921504606846975 32 33 nil -1152921504606846976 1152921504606846943 "-1152921504606846976")))))
+
+;; Appends one `(nm b 0 (n masked by m) 1 2 3 4)` call per length `n` in `ns`.
+(def- range-hash-calls ((nm str) (m str) (ns (list i64)) (acc str)) -> str
+  (if (null ns) acc
+    (range-hash-calls nm m (cdr ns)
+      (cat acc " (" nm " b 0 (fxand (fx+ z " (str (car ns)) ") " m ") (u64 1) (u64 2) (u64 3) (u64 4))"))))
+
+;; Loops whose limit has range `[0, 2^57 - 1]` or `[0, 2^60 - 1]`: `walk*` steps past the limit (and wraps at `2^60`),
+;; `stripe*` is a 4-lane hash whose index is untagged and unrolled.
+(def- range-limit-src () -> str
+  (let ((walk (lambda (nm)
+                (cat "(def- " nm " ((i i64) (lim i64) (c i64) (h int)) -> int\n"
+                     "  (if (fx>= i lim) (u64-xor h (u64 c)) (if (fx<= c 0) (u64-xor h (u64 i))\n"
+                     "    (" nm " (fx+ i 32) lim (fx- c 1) (u64+ (u64* h 11400714785074694791) (u64 i))))))\n")))
+        (lane (lambda (v off)
+                (cat " (u64* (u64-rotl (u64+ " v " (u64* (bytes-u64-at b (fx+ i " off ")) 14029467366897019727)) 31) 11400714785074694791)")))
+        (runs (lambda (nm m)
+                (cat " (" nm " (fx- " m " 100) " m " 9 (u64 7)) (" nm " (fx- " m " 33) " m " 9 (u64 7)) (" nm " (fx- " m " 32) " m " 9 (u64 7))"
+                     " (" nm " (fx- " m " 31) " m " 9 (u64 7)) (" nm " (fx- " m " 1) " m " 9 (u64 7))"))))
+    (let ((stripe (lambda (nm)
+                    (cat "(def- " nm " ((b str) (i i64) (lim i64) (v1 int) (v2 int) (v3 int) (v4 int)) -> int\n"
+                         "  (if (fx>= i lim) (u64-xor (u64-xor v1 v2) (u64-xor v3 v4))\n    (" nm " b (fx+ i 32) lim"
+                         (lane "v1" "0") (lane "v2" "8") (lane "v3" "16") (lane "v4" "24") ")))\n"))))
+      (cat (walk "walk57") (walk "walk60") (stripe "stripe57") (stripe "stripe60")
+           "(def- fill ((i i64) (n i64) (sb !strbuf)) -> str\n"
+           "  (if (fx>= i n) (strbuf-to-str sb) (fill (fx+ i 1) n (strbuf-push-byte! sb (fxand (fx+ (fx* i 37) 13) 255)))))\n"
+           "(def xa-cli-main () -> i64 (!io)\n"
+           "  (let* ((z (len (cli-args))) (b (fill 0 1024 (strbuf-new 1024)))\n"
+           "         (m57 (fxand (fx- z 1) 144115188075855871)) (m60 (fxand (fx- z 1) 1152921504606846975)))\n"
+           "    (print (list" (runs "walk57" "m57") (runs "walk60" "m60")
+           (range-hash-calls "stripe57" "144115188075855871" (list 0 32 96 128 192 512 992 1024) "") (range-hash-calls "stripe60" "1152921504606846975" (list 0 32 96 128 192 512 992 1024) "") ")) 0))\n"))))
+
+;; Runs `range-limit-src` at every level against values from an independent 61-bit and 64-bit integer model.
+(def- check-range-limit-loops ((alien str) (comp str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((src (join-path dir "range_limit.aln")) (_ (write-file src (range-limit-src)))
+         (exp "(14009466867661929746 3720961196111061088 6162142388760512920 6162142388760512921 6162142388760512935 4111537445142954903 1938666807560150513 7170948705291504024 3973154602886564305 4514512413004748849 4 1599646382615881993 5508715270646339167 3033448798895770633 9781862667287375513 15670878791004164560 12143930720976578182 1361787812994171433 4 1599646382615881993 5508715270646339167 3033448798895770633 9781862667287375513 15670878791004164560 12143930720976578182 1361787812994171433)")
+         (build (lambda (opt) (let ((b (join-path dir (cat "range_limit" opt))))
+                  (compile-run-gc (list alien "--compiler" comp opt "-g" "--verify-ir" "--file" src "--bin" b) (list b) (list b "--gc-size" "65536")))))
+         (r1 (build "-O1")) (r2 (build "-O2")) (rs (build "-Os")) (od (sh/which "objdump"))
+         (evex (lambda (fn-nm) (s/contains (at (sh/exec-cmd (list od "-d" (cat "--disassemble=" fn-nm) (join-path dir "range_limit-O2")) "") 1) "vpmullq"))))
+    (fx+ (if (or (not (stringp od)) (fx= (len od) 0)) (progn (print "[SKIP] range-limit stripe disassembly: objdump not found") 0)
+           (ck (and (evex "stripe57") (evex "stripe60")) "x86-64 -O2 stripe loops use vpmullq for limits up to 2^57 and up to 2^60" "vpmullq missing"))
+     (ck-table
+      ((and (car (car r1)) (equal (cdr (car r1)) exp)) "x86-64 -O1 --verify-ir range-limit loops, wrap at 2^60" (cdr (car r1)))
+      ((and (car (car r2)) (equal (cdr (car r2)) exp)) "x86-64 -O2 --verify-ir range-limit loops, wrap at 2^60" (cdr (car r2)))
+      ((and (car (car rs)) (equal (cdr (car rs)) exp)) "x86-64 -Os --verify-ir range-limit loops, wrap at 2^60" (cdr (car rs)))
+      ((and (car (cdr r2)) (equal (cdr (cdr r2)) exp)) "x86-64 -O2 GC64K range-limit loops" (cdr (cdr r2)))))))
+
 ;; End-to-end Alien source testing escaped fresh-f64 returns (direct + diamond join), pure fresh-f64 return, and catch-return.
 (def- cwclo-e2e-src () -> str
   (cat
@@ -1830,6 +1923,8 @@
                     (car r1)
                     (check-other alien comp ev dir full-p pure-p (cdr r1))
                     (check-r1-sole-handler)
+                    (check-range-width)
+                    (check-range-limit-loops alien comp dir)
                     (check-cwclo-soundness alien comp dir)
                     (check-desc-bce-and-wasi alien comp dir)
                     (check-r3-dom-arena-and-lut alien comp dir)

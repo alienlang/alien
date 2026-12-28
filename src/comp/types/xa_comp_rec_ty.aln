@@ -2169,6 +2169,14 @@
     ((and (pairp opnd) (eq (car opnd) 'var)) (has m8-m (xa-air-v-op-arg1 opnd)))
     (t nil)))
 
+;; True when operand is a proven non-negative `i64` (`(nn . v)` entries of `m8-m`).
+(def- xa-air-r1-op-nn-p (opnd m8-m)
+  (cond
+    ((not (pairp opnd)) nil)
+    ((eq (car opnd) 'imm-i) (let ((k (xa-air-v-op-arg1 opnd))) (and (xa-air-s3-fixnum-p k) (fx>= k 0))))
+    ((eq (car opnd) 'var) (has m8-m (cons 'nn (xa-air-v-op-arg1 opnd))))
+    (t nil)))
+
 ;; Collect single-dst defs (`def-m`), `(blk . idx)` (`dpos-m`), existing `(l.sar v 3)` lists (`s3e-m`), and shifted
 ;; Unified in-place `!map` scan of `blocks[b..nb)`: builds `def-m`, `dpos-m`, `s3e-m` (`l.sar v 3`), `s3a-m` (`l.sar (l.add b 8*K) 3`).
 (def- xa-air-r1-scan-u ((blocks vec) (b i64) (nb i64) insts (i i64) (ni i64) (def-m !map) (dpos-m !map) (s3e-m !map) (s3a-m !map))
@@ -2211,7 +2219,8 @@
 (def xa-air-r1-scan-blks ((blocks vec) (b i64) (nb i64) (def-m !map) (dpos-m !map) (s3e-m !map) (s3a-m !map))
   (xa-air-r1-scan-u blocks b nb nil 0 0 def-m dpos-m s3e-m s3a-m))
 
-;; Compute packed signed bit-width `sw` (`1..63`, else `64`) | `(m8 ? 128 : 0)` for one `i64` instruction (zero cons).
+;; Compute packed signed bit-width `sw` (`1..63`, else `64`) | `(m8 ? 128 : 0)` | `(nn ? 256 : 0)` for one `i64`
+;; instruction (zero cons). `nn` (`>= 0`) comes from a fixnum range fact and passes through `l.sar`.
 (def- xa-air-r1-inst-sw-m8 (op as sw-m m8-m vt) -> i64
   (let ((ol (len op)))
     (if (or (fx< ol 4) (not (fx= (byte op 0) 108)) (not (fx= (byte op 1) 46))) 64
@@ -2255,9 +2264,11 @@
            ((and (fx= ol 5) (pairp as) (pairp (cdr as)) (null (cddr as)))
             (cond
               ((equal op "l.sub")
-               (let ((wa (xa-air-r1-op-sw (car as) sw-m)) (wb (xa-air-r1-op-sw (cadr as) sw-m))
-                     (m8 (and (xa-air-r1-op-m8-p (car as) m8-m) (xa-air-r1-op-m8-p (cadr as) m8-m))))
-                 (fxor (if (and (fx<= wa 61) (fx<= wb 61)) (fx+ (if (fx>= wa wb) wa wb) 1) 64) (if m8 128 0))))
+               (let* ((wa (xa-air-r1-op-sw (car as) sw-m)) (wb (xa-air-r1-op-sw (cadr as) sw-m))
+                      (m8 (and (xa-air-r1-op-m8-p (car as) m8-m) (xa-air-r1-op-m8-p (cadr as) m8-m)))
+                      ;; A difference of two non-negative values never needs an extra bit.
+                      (wx (if (and (xa-air-r1-op-nn-p (car as) m8-m) (xa-air-r1-op-nn-p (cadr as) m8-m)) 0 1)))
+                 (fxor (if (and (fx<= wa 61) (fx<= wb 61)) (fx+ (if (fx>= wa wb) wa wb) wx) 64) (if m8 128 0))))
               ((equal op "l.shl")
                (if (and (eq (xa-air-v-op-tag (cadr as)) 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (cadr as))))
                  (let* ((k (xa-air-v-op-arg1 (cadr as))) (w0 (xa-air-r1-op-sw (car as) sw-m))
@@ -2266,7 +2277,8 @@
               ((equal op "l.sar")
                (if (and (eq (xa-air-v-op-tag (cadr as)) 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (cadr as))))
                  (let ((k (xa-air-v-op-arg1 (cadr as))) (w0 (xa-air-r1-op-sw (car as) sw-m)))
-                   (if (and (fx>= k 1) (fx<= k 63)) (let ((w1 (fx- w0 k))) (if (fx< w1 1) 1 w1)) 64)) 64))
+                   (if (and (fx>= k 1) (fx<= k 63))
+                     (let ((w1 (fx- w0 k))) (fxor (if (fx< w1 1) 1 w1) (if (xa-air-r1-op-nn-p (car as) m8-m) 256 0))) 64)) 64))
               ((equal op "l.shr")
                (if (and (eq (xa-air-v-op-tag (cadr as)) 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (cadr as))))
                  (let ((k (xa-air-v-op-arg1 (cadr as)))) (if (and (fx>= k 2) (fx<= k 63)) (fx- 65 k) 64)) 64))
@@ -2288,9 +2300,9 @@
            (let* ((fs (xa-air-v-val-facts (xa-air-v-op-arg1 (car as)) vt)) (is-fix (xa-air-opt-tags-has-p fs "fix"))
                   (rg (if is-fix (xa-air-opt-bw-range-fact fs) nil))
                   (sw (if (and (not (null rg)) (xa-air-s3-fixnum-p (car rg)) (xa-air-s3-fixnum-p (cdr rg))
-                               (>= (car rg) -1000000000000) (<= (cdr rg) 1000000000000))
+                               (>= (car rg) -144115188075855872) (<= (cdr rg) 144115188075855871))
                         (let ((wa (xa-air-r1-imm-sw (fx* (car rg) 8))) (wb (xa-air-r1-imm-sw (fx* (cdr rg) 8)))) (if (fx>= wa wb) wa wb)) 64)))
-             (fxor sw (if is-fix 128 0))) 64))
+             (fxor sw (fxor (if is-fix 128 0) (if (and (not (null rg)) (xa-air-s3-fixnum-p (car rg)) (fx>= (car rg) 0)) 256 0)))) 64))
         (120
          (if (and (fx= ol 5) (equal op "l.xor") (pairp as) (pairp (cdr as)) (null (cddr as)))
            (let ((wa (xa-air-r1-op-sw (car as) sw-m)) (wb (xa-air-r1-op-sw (cadr as) sw-m))
@@ -2314,7 +2326,8 @@
                 (w (fxand r 127)) (m8 (not (fx= (fxand r 128) 0))) (old (if (fx< w 64) (get sw-m dn) nil)))
            (xa-air-r1-prop-s blocks b nb insts (fx+ i 1) n
              (if (and (fx< w 64) (or (null old) (fx< w old))) (put sw-m dn w) sw-m)
-             (if (and m8 (not (has m8-m dn))) (put m8-m dn t) m8-m) vt)))))
+             (let ((m1 (if (and m8 (not (has m8-m dn))) (put m8-m dn t) m8-m)))
+               (if (fx>= r 256) (put m1 (cons 'nn dn) t) m1)) vt)))))
     ((fx>= b nb) (cons sw-m m8-m))
     (t (let ((nis (vec-ref (vec-ref blocks b) 4))) (xa-air-r1-prop-s blocks (fx+ b 1) nb nis 0 (vec-len nis) sw-m m8-m vt)))))
 
