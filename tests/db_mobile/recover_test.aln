@@ -99,6 +99,9 @@
 (def- set-b ((s str) (idx i64) (val i64)) -> str
   (cat (sub s 0 idx) (cat (bytes-byte val) (sub s (fx+ idx 1) (len s)))))
 
+;; Flip the low bit of one byte. XOR always changes the byte, whatever its old value.
+(def- flip-b ((s str) (idx i64)) -> str (set-b s idx (fxxor (at s idx) 1)))
+
 ;; Reseal trailing 4-byte CRC32C on a manifest slot or ADMS segment.
 (def- reseal ((b str)) -> str
   (let* ((n (len b)) (crc (bytes-crc32c b 0 (fx- n 4)))
@@ -161,7 +164,7 @@
          (h-hdr (mk-log 7 "SALT0007" 20 19)) (h-torn (cat h-hdr "short-torn-bytes"))
          (h-valid (mk-log 7 "SALT0007" 20 20))
          (h-zero-eof (cat h-hdr (ok-lg (lg/adml-frame-encode "SALT0007" 1 20 ""))))
-         (h-bad-magic (cat "XXXX" (sub h-valid 4 (len h-valid)))) (h-bad-hcrc (set-b h-valid 32 99))
+         (h-bad-magic (cat "XXXX" (sub h-valid 4 (len h-valid)))) (h-bad-hcrc (flip-b h-valid 32))
          (h-hidden (cat h-hdr (cat "GARBAGE-PREFIX-BYTES!!" (ok-lg (lg/adml-frame-encode "SALT0007" 1 21 "x")))))
          (h-over16m (cat (pow2-str "A" 24) "X")))
     (and (let* ((p (must (rc/open-select s1 s2)))) (fx= (sg/slotpick-slot p) 1)) (err= (rc/open-select "bad" "bad") 2)
@@ -532,7 +535,57 @@
            (equal new-sizes (put (map) 4 (lg/ADML-HEADER-BYTES)))
            (equal name "log-4.adml") (equal header (mk-log 4 "SALT0004" 16 15))))))
 
+;; Group 5: ADMS v1 segments other than ROWS. A payload flip must fail even when the stored trailer
+;; and the manifest still agree on the old CRC. A resealed segment must match its declared length.
+(def- g-non-rows-damage () -> bool
+  (let* ((gb (mk-genesis-seg 2 2 1048576 1))
+         (gs (seg-entry (sg/SEG-KIND-GENESIS) "genesis.adms" gb 0 0 0))
+         (sb (mk-owned-seg (sg/SEG-KIND-SEARCH) 42 1 7 1 5 2 "srch"))
+         (sd (mk-owned-seg (sg/SEG-KIND-SEARCH-DEL) 42 1 7 1 10 5 "sdel"))
+         (vb (mk-owned-seg (sg/SEG-KIND-VECTOR) 42 1 9 1 5 2 "vecs"))
+         (structs (list (sg/make-structentry 7 1 (sg/STRUCT-KIND-SEARCH) t)
+                        (sg/make-structentry 9 1 (sg/STRUCT-KIND-VECTOR) t)))
+         (ss (seg-entry (sg/SEG-KIND-SEARCH) "seg-2-0.adms" sb 5 7 1))
+         (sse (seg-entry (sg/SEG-KIND-SEARCH-DEL) "seg-5-1.adms" sd 10 7 1))
+         (sv (seg-entry (sg/SEG-KIND-VECTOR) "seg-2-2.adms" vb 5 9 1)) (logs (list (log-at 1 1 0)))
+         (m (manifest 1 (fp32 42) 1 10 10 1 structs (list gs ss sse sv) logs))
+         (rows (list (cons "genesis.adms" gb) (cons "seg-2-0.adms" sb)
+                     (cons "seg-5-1.adms" sd) (cons "seg-2-2.adms" vb)))
+         (files (file-map rows)))
+    (and (err= (rc/verify-segments m files) 0)
+         ;; Flip the last payload byte: every header field and the genesis parameters still decode.
+         (all-of rows
+           (lambda (row)
+             (let* ((b (cdr row)) (bad (flip-b b (fx- (len b) (fx+ (sg/ADMS-TRAILER-BYTES) 1)))))
+               (err= (rc/verify-segments m (put files (car row) bad)) 7))))
+         ;; Declare 3, 4 and 5 bytes for the 4-byte search payload, then reseal both CRCs.
+         (all-of (list (cons 3 7) (cons 4 0) (cons 5 7))
+           (lambda (row)
+             (let* ((b (reseal (set-b sb 64 (car row))))
+                    (e (seg-entry (sg/SEG-KIND-SEARCH) "seg-2-0.adms" b 5 7 1)))
+               (err= (rc/verify-segments (manifest 1 (fp32 42) 1 10 10 1 structs (list gs e) logs)
+                       (put files "seg-2-0.adms" b)) (cdr row))))))))
+
+;; Encode a frame with any 32-bit opcode and valid salted CRCs. The encoder refuses bad opcodes.
+(def- raw-frame ((salt str) (op i64) (lsn i64) (p str)) -> str
+  (let* (((hb !strbuf)
+          (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 16) (len p)) op) lsn))
+         (head (strbuf-to-str hb)) (hcrc (crc32c-str (crc32c-str 0 salt 0 8) head 0 16))
+         ((sb !strbuf)
+          (strbuf-push-u32! (strbuf-push-str! (strbuf-new (fx+ (len p) 24)) head) hcrc)))
+    (strbuf-to-str (strbuf-push-u32! (strbuf-push-str! sb p) (crc32c-str hcrc p 0 (len p))))))
+
+;; Group 6: the opcode is all 32 bits. A frame with low byte 1 and a nonzero upper byte is invalid,
+;; so an unlisted log holding only that frame passes. The same frame with opcode 1 fails the check.
+(def- g-wide-opcode () -> bool
+  (let ((hdr (mk-log 7 "SALT0007" 20 19)))
+    (and (equal (raw-frame "SALT0007" 1 20 "x") (ok-lg (lg/adml-frame-encode "SALT0007" 1 20 "x")))
+         (all-of (list (cons 1 6) (cons 257 0) (cons 65537 0) (cons 16777217 0))
+           (lambda (row)
+             (let ((log (cat hdr (raw-frame "SALT0007" (car row) 20 "x"))))
+               (err= (rc/check-higher-unlisted-log log 7) (cdr row))))))))
+
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (run-groups (list g-basics g-select-inspect g-verify-segs g-replay-open-end g-non-rows-v1-integrity g-log-sizes
-                    g-genesis-fields g-split-sizes) 1))
+                    g-genesis-fields g-split-sizes g-non-rows-damage g-wide-opcode) 1))
