@@ -292,6 +292,40 @@
          ;; Prefix-free 0x00/0x01 liveness tag eliminates bottom-vs-live preimage collision!
          (not (rg/digest-eq (rg/cell-row-digest 1 c-bot-live) (rg/cell-row-digest 1 c-real-live))))))
 
+;; Group 3: a -0.0 cell that only the left row has comes out of the join as +0.0, and the left row keeps its own cell.
+(def- g-join-one-sided-zero () -> bool
+  (let* ((v (rg/make-regver 100 1)) (name (cons 2 (text-cell v "ok")))
+         (a (alive-cells 10 v (col-map (list name (cons 3 (cell-of v (dbt/DbReal (f64* -1.0 0.0))))))))
+         (joined (rg/cell-row-join a (alive-cells 10 v (col-map (list name)))))
+         (zero-bits (lambda ((row rg/CellRow)) -> int
+                      (match (rg/cellreg-val (get (rg/cellrow-cols row) 3))
+                        ((rg/CellValVal (dbt/DbReal x)) (f64->bits x))
+                        (_ -1)))))
+    (and (= (zero-bits joined) 0) (= (zero-bits a) (f64->bits (f64* -1.0 0.0))))))
+
+;; Group 4: the highest clock of a row whose only stamp is its liveness or one column. (0, 0) is no stamp but (0, 1) is
+;; one; negative stamps and those from the ceiling on don't count. When the stamps differ, the highest one wins wherever
+;; it is: in the first, middle or last column, or in the liveness.
+(def- g-highest-hlc () -> bool
+  (let ((ceil (fxshl (rg/HLC-CEILING-MS) 16)) (last-ms (fx- (rg/HLC-CEILING-MS) 1))
+        (at-ms (lambda ((ms i64)) -> rg/RegVer (rg/make-regver (fxshl ms 16) 1))))
+    (and
+     (all-of (list (vec 1 5 12 12) (vec 1 12 5 12) (vec 1 5 12 7 12) (vec 20 5 12 20) (vec 7 5 12 12))
+       (lambda (row)
+         (let* ((n (vec-len row)) (cell (lambda ((i i64)) (text-cell (at-ms (vec-ref row i)) "x")))
+                (cols (cons (cons 2 (cell 1)) (cons (cons 3 (cell 2)) (if (fx= n 5) (list (cons 4 (cell 3))) nil))))
+                (p (rg/highest-hlc-of-cellrow (alive-cells 1 (at-ms (vec-ref row 0)) (col-map cols)))))
+           (and (car p) (clock-is (cdr p) (vec-ref row (fx- n 1)) 0)))))
+     (all-of (list (vec 0 0 0 0 0) (vec 0 1 1 0 0) (vec -2 1 0 0 0) (vec (fx- ceil 1) 1 1 last-ms 65535)
+                  (vec ceil 1 0 0 0) (vec (dbt/DB-U60-MAX) 1 0 0 0))
+      (lambda (row)
+        (let* ((v (rg/make-regver (at row 0) (at row 1)))
+               (want (lambda ((cr rg/CellRow)) -> bool
+                       (let ((p (rg/highest-hlc-of-cellrow cr)))
+                         (and (eq (car p) (fx= (at row 2) 1)) (clock-is (cdr p) (at row 3) (at row 4)))))))
+          (and (want (alive-cells 1 v (map)))
+               (want (alive-cells 1 (rg/regver-bottom) (col-map (list (cons 2 (text-cell v "x")))))))))))))
+
 ;; Verify unmix-pk(mix-pk(pk)) == pk and 16-level digit reconstruction for every pk in xs (tail-rec).
 (def- check-mix-list ((xs (list i64))) -> bool
   (if (null xs) t
@@ -299,7 +333,7 @@
       (if (and (fx= (rg/unmix-pk mk) pk) (fx= (rg/mixedkey-cmp mk rec) 0) (fx= (rg/mixedkey-digit mk -1) -1)
                (fx= (rg/mixedkey-digit mk 16) -1)) (check-mix-list (cdr xs)) nil))))
 
-;; Group 3: Non-key RowGranRow tuples (incl. pk-idx=1!), -0.0 commutativity, SHA-256 golden, and mix-pk golden.
+;; Group 5: Non-key RowGranRow tuples (incl. pk-idx=1!), -0.0 commutativity, SHA-256 golden, and mix-pk golden.
 (def- g-row-gran-and-mix () -> bool
   (let* ((tbl (mk-tbl4 (val/SyncRow) 'row)) (tbl-cell (mk-tbl4 (val/SyncCell) 'cell)) (tbl-pk1 (mk-row-tbl-pk1))
          (v1 (rg/make-regver (ok-i64 (rg/hlc-pack (rg/make-hlc 100 0))) 1))
@@ -380,4 +414,4 @@
          (fx= (rg/mixedkey-hi31 mk42) 766491888) (fx= (rg/mixedkey-lo30 mk42) 63841826) (check-mix-list pks))))
 
 ;; Return 0 when all groups pass, else 1-based failing group index.
-(def main () -> i64 (run-groups (list g-hlc g-cell-join-val g-row-gran-and-mix) 1))
+(def main () -> i64 (run-groups (list g-hlc g-cell-join-val g-join-one-sided-zero g-highest-hlc g-row-gran-and-mix) 1))

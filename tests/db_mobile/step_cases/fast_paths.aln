@@ -18,7 +18,8 @@
   (import step_cases.wire :as wire)
   (export test-wave-a-fast-path-parity test-text-fast-path test-wave-a-audit-regressions
           test-chunk-range-and-iit-parity test-write-ok-crc-edge-lengths test-patch-row-vals-linear
-          test-direct-write-ok-resp-parity test-get-wire-guards test-sparse-range-count)
+          test-direct-write-ok-resp-parity test-get-wire-guards test-sparse-range-count
+          test-packed-range-size-limit)
   ;; Double the source chunk at each step to build a large fixture.
   (def- repeat-bytes ((chunk str) (n i64) (acc str)) -> str
     (cond ((fx= n 0) acc) ((fx= n 1) (cat chunk acc))
@@ -228,6 +229,27 @@
                     (match (loc/fast-range-body st15 1 lo (fx+ lo 4) 5)
                       ((res/Err c) (fx= c (sl/ADM-ABI-ERR-TOO-LARGE))) (_ nil)))
                   300 (list -5))))))
+
+  ;; A range body of exactly 4,194,304 bytes, the documented ADMR limit, is returned and one byte more is refused, when a
+  ;; packed chunk is what reaches the limit. The literal pins the library constant, which would otherwise move the fixture
+  ;; with it. The body has 5 bytes, 42 for each of 21 rows, and their text: 4,150,000 bytes in five unpacked rows, then a
+  ;; packed chunk of 15 rows of one byte and a row that fills the rest. Only a batch of 8 or more rows packs a chunk.
+  (def test-packed-range-size-limit () -> bool
+    (let* ((st0 (car (fx/l-call (fx/local-state) (wire/create-iit 1000000 "saltCH02")))) (mb (repeat-bytes "m" 1000000 ""))
+           (st1 (l-commit-ops st0 (vec (iit-op-mv 0 0 mb) (iit-op-mv 1 0 mb) (iit-op-mv 2 0 mb)) 1))
+           (st2 (l-commit-ops st1 (vec (iit-op-mv 3 0 mb) (iit-op-mv 4 0 (sub mb 0 150000))) 2))
+           (small (mk-iit-ops-vec 64 0 16 "p" (vec-make 16 (pr/MvNull))))
+           (fill (fx- 4194304 (fx+ 5 (fx+ (fx* 42 21) 4150015))))
+           (with-fill (lambda ((n i64)) -> loc/LocalState (l-commit-ops st2 (vec-set small 15 (iit-op-mv 79 0 (sub mb 0 n))) 3)))
+           (packed (lambda ((st loc/LocalState)) -> bool
+                     (let ((ts (published-table st)))
+                       (and (not (null ts)) (has (en/tablesnap-packed-chunks ts) 1) (not (has (en/tablesnap-packed-chunks ts) 0))))))
+           (fits (with-fill fill)) (over (with-fill (fx+ fill 1))))
+      (and (fx/chk "only the chunk at the size limit is packed" (and (packed fits) (packed over)))
+           (fx/chk "packed range of 4,194,304 bytes"
+                (match (loc/fast-range-body fits 1 0 127 0) ((res/Ok s) (fx= (len s) 4194304)) (_ nil)))
+           (fx/chk "packed range of 4,194,305 bytes"
+                (match (loc/fast-range-body over 1 0 127 0) ((res/Err c) (fx= c (sl/ADM-ABI-ERR-TOO-LARGE))) (_ nil))))))
 
   ;; Build a deterministic n-byte test payload for incremental CRC32C verification.
   (def- make-crc-payload ((n i64) (i i64) (sb !strbuf)) -> str

@@ -5,13 +5,14 @@
   (import db_mobile.proto :as pr)
   (import db_mobile.log :as lg)
   (import db_mobile.segment :as sg)
+  (import db_mobile.engine :as en)
   (import db_mobile.step_codec :as sc)
   (import db_mobile.step_state :as ss)
   (import db_mobile.step_local :as loc)
   (import db_mobile.step_core :as core)
   (import step_cases.fixtures :as fx)
   (import step_cases.wire :as wire)
-  (export test-checkpoint-and-reopen test-ckpt-read-chunk-i61-wrap test-full-dur-out-of-order-flush)
+  (export test-checkpoint-and-reopen test-read-only-degraded test-ckpt-read-chunk-i61-wrap test-full-dur-out-of-order-flush)
 
   ;; Select manifest slot 0 and begin the open with the given capacity and write requirement.
   (def- begin-recovery ((manifest str) (writable bool) (free i64) (handle i64)) -> core/CoreState
@@ -40,7 +41,10 @@
            ;; Writable OP-OPEN-END enters PHASE-OPEN-FINISHING (MUST refuse OP-WRITE/OP-GET until OP-MANIFEST-PUBLISHED!).
            (oe (fx/c-call (car ld2) (wire/end-open 10 "salt0010"))) (st-fin (car oe))
            (premature-w (fx/c-call st-fin (wire/write-op (wire/note-insert 8 "early" 1))))
-           (mpub (fx/c-call st-fin (wire/publish 2))) (st-re (car mpub)) (g7 (fx/c-call st-re (wire/get-note 7)))
+           ;; A report for any generation but the one just written is refused and leaves the open waiting for the right one.
+           (gen-lo (fx/c-call st-fin (wire/publish 1))) (gen-hi (fx/c-call (car gen-lo) (wire/publish 3)))
+           (gen-get (fx/c-call (car gen-hi) (wire/get-note 7)))
+           (mpub (fx/c-call (car gen-hi) (wire/publish 2))) (st-re (car mpub)) (g7 (fx/c-call st-re (wire/get-note 7)))
            (w2 (fx/c-call st-re (wire/write-op (wire/note-insert 8 "after" 123))))
            (g8 (fx/c-call (fx/flush fx/c-call (car w2) 2) (wire/get-note 8)))
            ;; Low-storage open (free-bytes=16) with require-writable=nil MUST degrade to non-mutating RO (M3).
@@ -53,10 +57,38 @@
              (list (cons "bad-ld2" (cdr bad-ld2)) (cons "dup-ld" (cdr dup-ld))))
            (fx/chk "oe-ok" (and (wire/ok (cdr oe)) (equal (fx/list-str (cdr oe) 4) "log-10.adml")))
            (fx/check-status "premature-w-rej" (cdr premature-w) (sc/STATUS-NOT-OPEN))
+           (fx/check-statuses (sc/status-from-eng (en/EngBadArg)) (cons "open-gen-low" (cdr gen-lo))
+             (list (cons "open-gen-high" (cdr gen-hi))))
+           (fx/check-status "open-gen-still-finishing" (cdr gen-get) (sc/STATUS-NOT-OPEN))
            (fx/check-ok "mpub-ok" (cdr mpub)) (fx/chk "g7" (fx/list-bool (cdr g7) 0))
            (fx/check-int "w2-ok" (cdr w2) 0 2) (fx/chk "g8" (fx/list-bool (cdr g8) 0))
            (fx/chk "low-storage-ro" (and (wire/ok (cdr ro-oe))
                                       (not (fx/list-bool (cdr ro-oe) 0)) (fx/list-bool (cdr ro-oe) 1))))))
+
+  ;; Boolean tag of one reply cell, or -1 when the cell is missing or not a MvBool. Unlike fx/list-bool, a wrong-typed
+  ;; or missing flag never reads as false.
+  (def- flag-tag ((m pr/Msg) (idx i64)) -> i64
+    (let ((xs (sc/mv-as-list (pr/msg-body m))))
+      (if (null xs) -1 (sc/mv-as-bool-tag (or (sc/mv-at xs idx) (pr/MvNull))))))
+
+  ;; An adapter below the manifest's durability class opens it read-only and degraded, in both replies and in the state.
+  ;; An adapter of the right class gets neither flag from OP-OPEN-BEGIN.
+  (def test-read-only-degraded () -> bool
+    (let* ((cr (cdr (fx/c-call (fx/core-state) (wire/create-notes 0 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-TERM) 42 "salt0001" 11))))
+           (sel (car (fx/c-call (fx/core-state) (wire/select-manifest (fx/list-bytes cr 2) ""))))
+           (begin (lambda ((cls i64)) -> (pair core/CoreState pr/Msg)
+                    (fx/c-call sel (wire/begin-open 1 nil cls 67108864 24))))
+           (weak (begin (sg/DUR-CLASS-NONE))) (full (begin (sg/DUR-CLASS-TERM)))
+           (end (fx/run-steps fx/c-call (car weak) (wire/inspect (list "manifest.0" "genesis.adms" "log-1.adml"))
+                  (list (wire/load 0 "genesis.adms" (fx/list-bytes cr 0) nil)
+                        (wire/load 1 "log-1.adml" (fx/list-bytes cr 1) t) (wire/end-open 2 "salt0002"))))
+           (flags (lambda ((name str) (r (pair core/CoreState pr/Msg)) (writable bool) (degraded bool)) -> bool
+                    (fx/chk name (and (wire/ok (cdr r))
+                                      (fx= (flag-tag (cdr r) 0) (if writable 1 0))
+                                      (fx= (flag-tag (cdr r) 1) (if degraded 1 0))
+                                      (eq (core/corestate-dur-degraded (car r)) degraded))))))
+      (and (flags "begin weak adapter" weak nil t) (flags "begin matching adapter" full t nil)
+           (flags "end weak adapter" end nil t))))
 
   ;; Exercise the chunk handler directly, including offsets near the i61 boundary.
   (def- read-chunk ((st loc/LocalState) (offset i64) (limit i64)) -> pr/Msg

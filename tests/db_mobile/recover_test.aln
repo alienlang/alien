@@ -139,9 +139,11 @@
 (def- g-select-inspect () -> bool
   (let* ((gb (mk-genesis-seg 2 2 1048576 1)) (rb (mk-row-seg 42 5 10 1 "rows"))
          (gs (seg-entry (sg/SEG-KIND-GENESIS) "genesis.adms" gb 0 0 0))
-         (rs (seg-entry (sg/SEG-KIND-ROWS) "seg-5-0.adms" rb 10 0 0)) (l1 (log-at 2 11 0))
+         (rs (seg-entry (sg/SEG-KIND-ROWS) "seg-5-0.adms" rb 10 0 0)) (l1 (log-at 2 11 0)) (l2 (log-at 3 12 0))
          (m1 (manifest 1 (fp32 42) 1 10 10 2 nil (list gs rs) (list l1)))
          (m2 (manifest 2 (fp32 42) 1 10 10 2 nil (list gs rs) (list l1)))
+         (m-two (manifest 2 (fp32 42) 1 10 10 3 nil (list gs rs) (list l1 l2)))
+         (m-nogen (manifest 2 (fp32 42) 1 10 10 2 nil (list rs) (list l1)))
          (m2b (manifest 2 (fp32 42) 1 10 11 2 nil (list gs rs) (list l1))) (s1 (admn m1)) (s2 (admn m2))
          (s2b (admn m2b)) (s2-sem-bad (reseal (set-b s2 18 1)))
          (files (list "manifest.0" "manifest.1" "genesis.adms" "seg-5-0.adms" "log-2.adml" "log-1.adml" "log-1.adml"
@@ -163,6 +165,19 @@
                (and (err= (rc/inspect-dir m2 partial 0) 5)
                     (err= (rc/inspect-dir m2 (reverse partial) 0) 5)
                     (err= (rc/inspect-dir m2 partial -1) 1)))))
+         ;; Every listed file must exist. The two-log manifest leaves each log out in turn, so a checker that stops
+         ;; after the first listed log still fails. The manifest-without-genesis case is helper-only: inspect-dir
+         ;; requires genesis.adms in the directory even when the manifest doesn't list it, while verify-segments
+         ;; below rejects the same manifest with RecInconsistentManifest for having no genesis segment.
+         (all-of (list (cons m-two (cons (list "genesis.adms" "seg-5-0.adms" "log-3.adml") 5))
+                       (cons m-two (cons (list "genesis.adms" "seg-5-0.adms" "log-2.adml") 5))
+                       (cons m-two (cons (list "genesis.adms" "seg-5-0.adms" "log-2.adml" "log-3.adml") 0))
+                       (cons m2 (cons (list "genesis.adms" "log-2.adml") 5))
+                       (cons m2 (cons (list "genesis.adms" "seg-5-0.adms") 5))
+                       (cons m-nogen (cons (list "seg-5-0.adms" "log-2.adml") 5))
+                       (cons m-nogen (cons (list "genesis.adms" "seg-5-0.adms" "log-2.adml") 0)))
+           (lambda (row) (err= (rc/inspect-dir (car row) (car (cdr row)) 10) (cdr (cdr row)))))
+         (err= (rc/verify-segments m-nogen (file-map (list (cons "seg-5-0.adms" rb)))) 11)
          (let* ((sum (must (rc/inspect-dir m2 files 2))) (obs (rc/inspectsummary-obsolete-files sum)))
            (and (fx= (rc/inspectsummary-max-log-seq sum) 7) (fx= (rc/inspectsummary-max-ckpt-id sum) 9)
                 (fx= (len (rc/inspectsummary-suspect-higher-logs sum)) 1)

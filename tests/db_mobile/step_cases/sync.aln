@@ -15,7 +15,8 @@
   (import db_mobile.step_core :as core)
   (import step_cases.fixtures :as fx)
   (import step_cases.wire :as wire)
-  (export test-two-peer-sync test-sync-persist-hardening test-sync-merge-quarantine-replay test-sync-heap-clamp-accounting)
+  (export test-two-peer-sync test-sync-persist-hardening test-sync-merge-quarantine-replay
+          test-sync-heap-clamp-accounting test-sync-capacity-refusal test-group-confirm-replay)
 
   ;; Persist and flush any staged frame emitted by OP-SYNC-STEP (lsn > 0) and append frame bytes to log-acc.
   (def- persist-sync-stage ((st core/CoreState) (log-acc str) (lsn i64) (fb str)) -> (pair core/CoreState str)
@@ -65,19 +66,20 @@
   ;; Send the group ID and 64 MiB free space for either create or join.
   (def- group-body ((gid i64)) -> pr/Mv (sc/i64-list-to-mv (list gid 67108864)))
 
-  ;; Drive open through manifest selection, inspection, and the ordered loads.
-  (def- load-core ((man str) (handle i64) (names (list str)) (loads (list wire/Request))) -> core/CoreState
+  ;; Drive open through manifest selection, inspection, and the ordered loads. An adapter below DUR-CLASS-TERM, the class
+  ;; of every peer here, gets a read-only open.
+  (def- load-core ((man str) (cls i64) (handle i64) (names (list str)) (loads (list wire/Request))) -> core/CoreState
     (car (fx/run-steps fx/c-call (fx/core-state) (wire/select-manifest man "")
-           (cons (wire/begin-open 1 t (sg/DUR-CLASS-TERM) 67108864 handle) (cons (wire/inspect names) loads)))))
+           (cons (wire/begin-open 1 (fx= cls (sg/DUR-CLASS-TERM)) cls 67108864 handle) (cons (wire/inspect names) loads)))))
   ;; Reopen the normal manifest, genesis and first log without checkpoint segments.
   (def- load-first-log ((man str) (handle i64) (gen str) (log str)) -> core/CoreState
-    (load-core man handle (list "manifest.0" "genesis.adms" "log-1.adml")
+    (load-core man (sg/DUR-CLASS-TERM) handle (list "manifest.0" "genesis.adms" "log-1.adml")
                (list (wire/load 0 "genesis.adms" gen nil) (wire/load 1 "log-1.adml" log t))))
   ;; Open the genesis, row segment and register segment from a checkpoint plus its case-specific logs.
   (def- load-checkpoint ((man str) (handle i64) (gen str) (ck pr/Msg) (logs (list str))
                          (loads (list wire/Request))) -> core/CoreState
     (let ((row (fx/list-str ck 0)) (reg (fx/list-str ck 5)))
-      (load-core man handle (append (list "manifest.0" "genesis.adms" row reg) logs)
+      (load-core man (sg/DUR-CLASS-TERM) handle (append (list "manifest.0" "genesis.adms" row reg) logs)
         (append (list (wire/load 0 "genesis.adms" gen nil) (wire/load 0 row (fx/list-bytes ck 1) nil)
                       (wire/load 0 reg (fx/list-bytes ck 6) nil)) loads))))
   ;; Publish the manifest from a successful writable open.
@@ -88,6 +90,27 @@
     (let ((row (lambda ((off i64)) -> pr/Mv
                  (pr/MvList (vec (pr/MvInt op) (pr/MvInt 1) (wire/note-row-mv (fx+ pk off) title 1))))))
       (vec (row 0) (row 1) (row 2) (row 3) (row 4))))
+
+  ;; Compare the group binding of a state's replica.
+  (def- bound-as ((st core/CoreState) (want sy/GroupBind)) -> bool
+    (let ((rep (core/corestate-sync-rep st))) (and (not (null rep)) (equal (sy/syncreplica-bind rep) want))))
+
+  ;; Replay confirms a group only when the manifest's durable frontier covers its frame. A read-only open shows this,
+  ;; because a writable one confirms the group itself: the group at LSN 1 is pending under the frontier 0 of the first
+  ;; manifest and confirmed under the frontier 1 of the manifest that a writable open wrote.
+  (def test-group-confirm-replay () -> bool
+    (let* ((cr (create-peer 501 "saltG001" 41)) (gen (fx/list-bytes (cdr cr) 0)) (man (fx/list-bytes (cdr cr) 2))
+           (log1 (cdr (bind-peer cr (pr/OP-SYNC-CREATE-GROUP) 999)))
+           (opened (cdr (fx/c-call (load-first-log man 42 gen log1) (wire/end-open 2 "saltG002"))))
+           (read-only (lambda ((m str) (names (list str)) (logs (list wire/Request))) -> (pair core/CoreState pr/Msg)
+                        (fx/c-call (load-core m (sg/DUR-CLASS-NONE) 43 (append (list "manifest.0" "genesis.adms") names)
+                                              (cons (wire/load 0 "genesis.adms" gen nil) logs)) (wire/end-open 3 "saltG003"))))
+           (before (read-only man (list "log-1.adml") (list (wire/load 1 "log-1.adml" log1 t))))
+           (after (read-only (fx/list-bytes opened 3) (list "log-1.adml" "log-2.adml")
+                    (list (wire/load 1 "log-1.adml" log1 nil) (wire/load 1 "log-2.adml" (fx/list-bytes opened 5) t)))))
+      (and (fx/check-ok "group before the frontier opens" (cdr before)) (fx/check-ok "group at the frontier opens" (cdr after))
+           (fx/chk "group before the frontier is pending" (bound-as (car before) (sy/BindPending 999)))
+           (fx/chk "group at the frontier is confirmed" (bound-as (car after) (sy/BindConfirmed 999))))))
 
   ;; Verify durable ADML-OP-GROUP (unflushed cannot sync!), atomic ADML-OP-SYNC-MERGE updating Engine DbSnap on BOTH
   ;; peers, AND full reopen of peer B verifying both merged row pk=1 AND confirmed group survive crash/reopen!
@@ -189,6 +212,38 @@
     (let ((e (ss/corestate-eng st)))
       (if (null e) -1 (ad/heapledger-sync-bytes (en/engine-heap-ledger e)))))
 
+  ;; Heap left for sync registers under an engine's budget.
+  (def- sync-cap ((hl ad/HeapLedger)) -> i64
+    (fx- (fx- (ad/heapledger-budget hl) (ad/heapledger-gc-headroom hl))
+         (fx+ (fx+ (ad/heapledger-live-bytes hl) (ad/heapledger-retained-snap-bytes hl))
+              (fx+ (ad/heapledger-shard-peak-bytes hl)
+                   (fx+ (ad/heapledger-query-transient-bytes hl) (ad/heapledger-exchange-bytes hl))))))
+
+  ;; Sync heap limits, with literal sizes so that a changed charge or limit can't move the expected value with it.
+  ;; Five new rows charge 15,290 bytes for their registers and the copies kept until publication, and the engine needs
+  ;; 2,503 more for the rows and its checkpoint reserve. So 17,793 bytes are exactly enough and 17,792 are refused. With
+  ;; 15,289 bytes the engine's part would fit, and the register charge alone refuses the write.
+  ;; Rewriting the five rows at the same size charges 12,445 bytes of copies when they fit the limit, which then leaves
+  ;; the engine nothing, and none when they don't. That switch happens at the exact byte of the register limit.
+  (def test-sync-capacity-refusal () -> bool
+    (let* ((cr (create-peer 402 "saltC002" 16)) (st (car (bind-peer cr (pr/OP-SYNC-CREATE-GROUP) 889))) (eng (ss/corestate-eng st))
+           (req (wire/timed-write (five-notes 1 1 "a") 1000)) (free (fx/c-call st req))
+           (st5 (fx/flush fx/c-call (car free) 2)) (rewrite (wire/timed-write (five-notes 2 1 "b") 2000))
+           (full (sc/status-from-eng (en/EngAdmitCapacityExceeded))))
+      (if (null eng) nil
+        (let ((at-left (lambda ((from core/CoreState) (r wire/Request) (left i64)) -> pr/Msg
+                         (let ((e (ss/corestate-eng from)))
+                           (if (null e) (error "sync-capacity: no engine")
+                             (cdr (fx/c-call (ss/core-state-with-eng from
+                                               (en/eng-with-sync-bytes e (fx- (sync-cap (en/engine-heap-ledger e)) left))) r)))))))
+          (and (fx/check-ok "growing synced write with room" (cdr free))
+               (fx/chk "five rows charge exactly 15290 sync bytes" (fx= (state-sync-bytes (car free)) 15290))
+               (fx/check-ok "growing synced write that exactly fits" (at-left st req 17793))
+               (fx/check-status "growing synced write one byte short" (at-left st req 17792) full)
+               (fx/check-status "growing synced write one register byte short" (at-left st req 15289) full)
+               (fx/check-status "rewrite whose copies exactly fill the limit" (at-left st5 rewrite 12445) full)
+               (fx/check-ok "rewrite whose copies are one byte over the limit" (at-left st5 rewrite 12444)))))))
+
   ;; Group 15: Clamped non-growing synced writes preserve exact HeapLedger.sync-bytes on publish (zero ledger bypass).
   (def test-sync-heap-clamp-accounting () -> bool
     (let* ((a "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
@@ -197,11 +252,7 @@
            (p0 (bind-peer cr (pr/OP-SYNC-CREATE-GROUP) 888))
            (p1 (commit p0 (wire/timed-write (five-notes 1 1 s200a) 1000))) (st1 (car p1)) (eng1 (ss/corestate-eng st1)))
       (if (null eng1) nil
-        (let* ((hl1 (en/engine-heap-ledger eng1))
-               (non-sync (fx+ (fx+ (ad/heapledger-live-bytes hl1) (ad/heapledger-retained-snap-bytes hl1))
-                              (fx+ (ad/heapledger-shard-peak-bytes hl1)
-                                   (fx+ (ad/heapledger-query-transient-bytes hl1) (ad/heapledger-exchange-bytes hl1)))))
-               (cap (fx- (fx- (ad/heapledger-budget hl1) (ad/heapledger-gc-headroom hl1)) non-sync))
+        (let* ((cap (sync-cap (en/engine-heap-ledger eng1)))
                ;; Leave 8 KiB headroom (> open-pk) while 5-row rewrite has ret-b > 11 KiB (> 8 KiB -> clamped!).
                (base-sb (fx- cap 8192))
                (st-tight (ss/core-state-with-eng st1 (en/eng-with-sync-bytes eng1 base-sb)))

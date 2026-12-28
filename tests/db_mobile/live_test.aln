@@ -156,7 +156,23 @@
                 (err= (lv/live-deliver rs4 4 11 "clean-unrelated") 1)
                 (err= (lv/live-reeval-check rs4-lo 4 11 "clean-unrelated") 1))) (check-dedup-flow rs))))
 
-;; Group 3: 3-state clean close fence (Open -> Closing -> Closed, unsubscribe preserves closing, double-finish -> 5).
+;; Group 3: any publication makes a clean subscription dirty again, even one at its snapshot or below its last
+;; invalidation, which stays the floor. A dirty subscription moves its floor up to a newer publication.
+(def- g-invalidate-after-deliver () -> bool
+  (let* ((s1 (must (lv/live-subscribe (must (lv/live-empty 1)) (list 1) nil 1 "a")))
+         (dirty5 (lv/live-invalidate-tables (lv/subresult-registry s1) 5 (list 1)))
+         (clean5 (must (lv/live-deliver dirty5 1 5 "a"))) (clean7 (must (lv/live-deliver dirty5 1 7 "a")))
+         (dirty9 (lv/live-invalidate-tables dirty5 9 (list 1))))
+    (and (all-of (list (cons clean5 5) (cons clean5 3) (cons clean7 7) (cons clean7 3))
+           (lambda (row)
+             (and (null (lv/live-dirty-ids (car row)))
+                  (equal (lv/live-dirty-ids (lv/live-invalidate-tables (car row) (cdr row) (list 1))) (list 1)))))
+         (equal (sub-of (lv/live-invalidate-tables clean5 3 (list 1)) 1)
+                (sub-of (lv/live-invalidate-tables clean5 5 (list 1)) 1))
+         (err= (lv/live-reeval-check dirty9 1 8 "a") 1) (err= (lv/live-deliver dirty9 1 8 "a") 1)
+         (err= (lv/live-deliver dirty9 1 9 "a") 0))))
+
+;; Group 4: 3-state clean close fence (Open -> Closing -> Closed, unsubscribe preserves closing, double-finish -> 5).
 (def- g-close-fence () -> bool
   (let* ((r0 (must (lv/live-empty 4))) (s1 (must (lv/live-subscribe r0 (list 1) nil 1 "a")))
          (s2 (must (lv/live-subscribe (lv/subresult-registry s1) (list 2) nil 1 "b")))
@@ -187,7 +203,7 @@
   (equal (loc/live-visible-bytes (sc/i64-list-to-mv (mk-id-range 1 n nil)))
          (sc/mv-ok-resp (sc/i64-list-to-mv (mk-id-range from to nil)))))
 
-;; Group 4: a row envelope (7 fields) counts by fields 3..5 and an aggregate or group envelope (5) by field 3. Every
+;; Group 5: a row envelope (7 fields) counts by fields 3..5 and an aggregate or group envelope (5) by field 3. Every
 ;; other length and a value that isn't a list count as a whole, so a changed envelope can't hide a change.
 (def- g-visible-bytes () -> bool
   (and (visible-is 7 3 5) (visible-is 5 3 3) (visible-is 0 1 0) (visible-is 1 1 1) (visible-is 2 1 2)
@@ -195,4 +211,4 @@
        (equal (loc/live-visible-bytes (pr/MvInt 7)) (sc/mv-ok-resp (pr/MvInt 7)))))
 
 ;; Return 0 when all groups pass, else 1-based failing group index.
-(def main () -> i64 (run-groups (list g-sub-bounds g-invalidate-dedup g-close-fence g-visible-bytes) 1))
+(def main () -> i64 (run-groups (list g-sub-bounds g-invalidate-dedup g-invalidate-after-deliver g-close-fence g-visible-bytes) 1))
