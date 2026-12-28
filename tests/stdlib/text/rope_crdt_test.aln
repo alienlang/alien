@@ -85,6 +85,47 @@
 (def- is-err ((x str)) -> bool
   (string-eq-at x 0 "ERR:"))
 
+;; List the byte length of each leaf in traversal order.
+(def- chunk-lengths ((chunks (list str))) -> (list i64)
+  (if (null chunks) nil (cons (len (car chunks)) (chunk-lengths (cdr chunks)))))
+
+;; Check the exact leaf lengths in traversal order and the height of the built tree.
+(def- check-rope-shape ((label str) (s str) (sizes str) (height i64) (tl Tally)) -> Tally
+  (let ((tree (rope s)))
+    (->> tl
+      (ck (cat label " chunk lengths") sizes (format-sexp (chunk-lengths (rp/rope-chunks tree))))
+      (ck (cat label " height") (str height) (str (rp/rope-height tree))))))
+
+;; The three-leaf tree splits at its floor-left cut and shares its untouched right subtree.
+(def- rope-split-shares-right? ((tree rp/Rope)) -> bool
+  (match (rp/rope-split tree 512)
+    ((r/Ok p)
+     (and (fx= (rp/rope-height (car p)) 1)
+          (fx= (rp/rope-height (cdr p)) 2)
+          (match (rp/rope-split tree 256)
+            ((r/Ok q)
+             (match (rp/rope-split (cdr q) 256)
+               ((r/Ok rest) (eq (cdr p) (cdr rest)))
+               ((r/Err _e) nil)))
+            ((r/Err _e) nil))))
+    ((r/Err _e) nil)))
+
+;; Pin the ASCII cut thresholds and backtracking across all multibyte scalar widths.
+(def- t-rope-shape ((tl Tally)) -> Tally
+  (let ((suffix (rep "b" 287)))
+    (->> tl
+      (check-rope-shape "ASCII 768" (rep "a" 768) "(768)" 1)
+      (check-rope-shape "ASCII 769" (rep "a" 769) "(512 257)" 2)
+      (check-rope-shape "ASCII 1025" (rep "a" 1025) "(512 513)" 2)
+      (check-rope-shape "ASCII 1280" (rep "a" 1280) "(512 768)" 2)
+      (check-rope-shape "ASCII 1281" (rep "a" 1281) "(512 512 257)" 3)
+      (check-rope-shape "ASCII 1537" (rep "a" 1537) "(512 512 513)" 3)
+      (check-rope-shape "ASCII 1793" (rep "a" 1793) "(512 512 512 257)" 3)
+      (check-rope-shape "UTF-8 width 2" (cat (rep "a" 511) (bb 195) (bb 169) suffix) "(511 289)" 2)
+      (check-rope-shape "UTF-8 width 3" (cat (rep "a" 510) (bb 226) (bb 130) (bb 172) suffix) "(510 290)" 2)
+      (check-rope-shape "UTF-8 width 4" (cat (rep "a" 509) (bb 240) (bb 159) (bb 152) (bb 128) suffix) "(509 291)" 2)
+      (ckb "three-leaf split shares right subtree" (rope-split-shares-right? (rope (rep "a" 1281)))))))
+
 ;; Rope unit cases: construction, edits, lines, columns, chars, search and every rejection.
 (def- t-rope-units ((tl Tally)) -> Tally
   (let* ((e (rp/rope-empty))
@@ -895,6 +936,7 @@
 (def main () -> str
   (let* ((cov (sec-runs 0 2000 20261206 (make-seccov 0 0 0)))
          (tl (->> (make-tally 0 nil)
+              (t-rope-shape)
               (t-rope-units)
               (t-rope-find)
               (t-rope-oracle)
