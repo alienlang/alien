@@ -9,29 +9,41 @@
   (import audio_rt_host_helpers :only (find-tool))
   (export run-web-r2-regress)
 
+  ;; Imports, the two production modules and the mock AudioWorklet base that every generated script starts with.
+  (def- web-prelude ((root str)) -> str
+    (cat
+      "import assert from 'node:assert/strict';\n"
+      "import { readFileSync, writeSync } from 'node:fs';\n"
+      "import { pathToFileURL } from 'node:url';\n"
+      "import v8 from 'node:v8';\n"
+      "const procUrl = pathToFileURL(\"" (sh/path-join root "ext/audio_rt/web/adsp_processor.mjs") "\");\n"
+      "const ringMod = await import(new URL('adsp_ring.mjs', procUrl).href), procMod = await import(procUrl.href);\n"
+      "class MockBase { constructor() { this.sent = []; this.port = { onmessage: null, postMessage: (m) => this.sent.push(m) }; } }\n"
+      "const mkClass = (base) => procMod.createAdspProcessorClass(base, () => 48000, () => 0);\n"))
+
   ;; Generate Node.js functional/negative Web R2/R3 unit tests:
   ;; 10k UnsharedGrantProducer FIFO, non-vacuous unshared whole-batch rejection (mailbox untouched),
   ;; strict boolean partial & {toString: null} swap rejection, private primed bank index & O(B + U) batch bank lookup.
   (def- web-r2-unit-source ((root str)) -> str
     (cat
-      "import assert from 'node:assert/strict';\n"
-      "import { pathToFileURL } from 'node:url';\n"
-      "const ringMod = await import(pathToFileURL(\"" (sh/path-join root "ext/audio_rt/web/adsp_ring.mjs") "\").href);\n"
-      "const procUrl = pathToFileURL(\"" (sh/path-join root "ext/audio_rt/web/adsp_processor.mjs") "\");\n"
-      "const procMod = await import(procUrl);\n"
+      (web-prelude root)
       "const { UnsharedGrantProducer, classifyEventUnit, validateEventBatch, freezeBanks, primeBankIndex, EV_PARAM, EV_BANK, EV_BANK_COEF, EV_FLAG_SINGLE, EV_FLAG_HEAD, EV_FLAG_MEMBER, ADSP_OK, ADSP_ERR_MALFORMED } = ringMod;\n"
-      "const { createAdspProcessorClass } = procMod;\n\n"
+      "// One single parameter record, and a bank head for bank `id` followed by one member per value. `at` holds its time.\n"
+      "const param = (target, value, at = { offset: 0 }) => ({ kind: EV_PARAM, flags: EV_FLAG_SINGLE, target, ...at, group: 0, value });\n"
+      "const bankUnit = (id, values, at = { when: 0 }) => [{ kind: EV_BANK, flags: EV_FLAG_HEAD, target: id, ...at, group: values.length + 1, value: 0 },\n"
+      "  ...values.map((value, target) => ({ kind: EV_BANK_COEF, flags: EV_FLAG_MEMBER, target, ...at, group: 0, value }))];\n"
+      "const classify = (banks, evs, cap = 4) => classifyEventUnit({ param_count: 1, group_cap: cap, banks }, evs, 0, false);\n"
       "// 1. 10,000-cycle sustained-backlog UnsharedGrantProducer bounded-queue + exact FIFO test.\n"
       "{\n"
       "  const m = { param_count: 4, group_cap: 1, banks: [] }, delivered = [];\n"
       "  const port = { postMessage(msg) { if (msg.type === 'answer') for (const e of msg.events) delivered.push(e.value); } };\n"
       "  const prod = new UnsharedGrantProducer(port, m, { maxQueuedUnits: 2 });\n"
-      "  assert.equal(prod.enqueueUnit([{ kind: EV_PARAM, flags: EV_FLAG_SINGLE, target: 0, offset: 0, group: 0, value: 0 }]), ADSP_OK);\n"
-      "  assert.equal(prod.enqueueUnit([{ kind: EV_PARAM, flags: EV_FLAG_SINGLE, target: 0, offset: 0, group: 0, value: 1 }]), ADSP_OK);\n"
+      "  assert.equal(prod.enqueueUnit([param(0, 0)]), ADSP_OK);\n"
+      "  assert.equal(prod.enqueueUnit([param(0, 1)]), ADSP_OK);\n"
       "  let maxLen = prod.queue.length;\n"
       "  for (let i = 2; i < 10002; i++) {\n"
       "    prod.onGrant();\n"
-      "    assert.equal(prod.enqueueUnit([{ kind: EV_PARAM, flags: EV_FLAG_SINGLE, target: 0, offset: 0, group: 0, value: i }]), ADSP_OK);\n"
+      "    assert.equal(prod.enqueueUnit([param(0, i)]), ADSP_OK);\n"
       "    if (prod.queue.length > maxLen) maxLen = prod.queue.length;\n"
       "  }\n"
       "  prod.onGrant(); prod.onGrant();\n"
@@ -39,8 +51,7 @@
       "  assert.equal(delivered.length, 10002);\n"
       "  for (let i = 0; i < delivered.length; i++) assert.equal(delivered[i], i);\n"
       "}\n\n"
-      "class MockBase { constructor() { this.sent = []; this.port = { onmessage: null, postMessage: (m) => this.sent.push(m) }; } }\n"
-      "const Cls = createAdspProcessorClass(MockBase, () => 48000, () => 0);\n"
+      "const Cls = mkClass(MockBase);\n"
       "const mkSlotB = (groupCap, banks) => {\n"
       "  const buf = new ArrayBuffer(512), u8 = new Uint8Array(buf); u8.fill(0xA5);\n"
       "  let pushed = 0;\n"
@@ -50,63 +61,37 @@
       "    ex: { position: () => 0, ring_push_n: (n) => { pushed += n; return ADSP_OK; } }, getPushed: () => pushed,\n"
       "  };\n"
       "};\n\n"
+      "// Replicate `events` into a fresh slot B and require that nothing was pushed and the mailbox stayed untouched.\n"
+      "function rejectsBatch(why, banks, groupCapB, banksB, events) {\n"
+      "  const p = new Cls({}); p._manifest = { param_count: 4, group_cap: 8, banks };\n"
+      "  p._paramMapAtoB = new Int32Array([0, 1, 2, 3]); p._bankMapAtoB = new Int32Array(banks.length);\n"
+      "  p._slotB = mkSlotB(groupCapB, banksB);\n"
+      "  p._replicateEventsToSlotB(events);\n"
+      "  assert.equal(p._slotB.getPushed(), 0, why);\n"
+      "  assert.ok(p._slotB.u8.every((b) => b === 0xA5), 'Slot B mailbox must stay untouched');\n"
+      "}\n"
       "// 2a. Unshared whole-batch rejection: 3 individually valid units exceeding Slot B cap=2 -> 0 pushed & mailbox untouched.\n"
-      "{\n"
-      "  const p = new Cls({}); p._manifest = { param_count: 4, group_cap: 8, banks: [] };\n"
-      "  p._paramMapAtoB = new Int32Array([0, 1, 2, 3]); p._bankMapAtoB = new Int32Array(0);\n"
-      "  p._slotB = mkSlotB(2, []);\n"
-      "  p._replicateEventsToSlotB([\n"
-      "    { kind: EV_PARAM, flags: EV_FLAG_SINGLE, target: 0, offset: 0, group: 0, value: 1 },\n"
-      "    { kind: EV_PARAM, flags: EV_FLAG_SINGLE, target: 1, offset: 0, group: 0, value: 2 },\n"
-      "    { kind: EV_PARAM, flags: EV_FLAG_SINGLE, target: 2, offset: 0, group: 0, value: 3 },\n"
-      "  ]);\n"
-      "  assert.equal(p._slotB.getPushed(), 0, 'combined units > group_cap must reject whole batch');\n"
-      "  assert.ok(p._slotB.u8.every((b) => b === 0xA5), 'Slot B mailbox must stay untouched');\n"
-      "}\n\n"
+      "rejectsBatch('combined units > group_cap must reject whole batch', [], 2, [], [param(0, 1), param(1, 2), param(2, 3)]);\n"
       "// 2b. Unshared whole-batch rejection: valid 1st unit + genuinely mismatched 2nd bank (size 2 vs 4) -> 0 pushed & mailbox untouched.\n"
-      "{\n"
-      "  const p = new Cls({});\n"
-      "  p._manifest = { param_count: 4, group_cap: 8, banks: [{ id: 0, name: 'eq', size: 2, unit_size: 2, partial: false }] };\n"
-      "  p._paramMapAtoB = new Int32Array([0, 1, 2, 3]); p._bankMapAtoB = new Int32Array([0]);\n"
-      "  p._slotB = mkSlotB(8, [{ id: 0, name: 'eq', size: 4, unit_size: 2, partial: false }]);\n"
-      "  p._replicateEventsToSlotB([\n"
-      "    { kind: EV_PARAM, flags: EV_FLAG_SINGLE, target: 0, offset: 0, group: 0, value: 0.5 },\n"
-      "    { kind: EV_BANK, flags: EV_FLAG_HEAD, target: 0, offset: 0, group: 3, value: 0 },\n"
-      "    { kind: EV_BANK_COEF, flags: EV_FLAG_MEMBER, target: 0, offset: 0, group: 0, value: 1 },\n"
-      "    { kind: EV_BANK_COEF, flags: EV_FLAG_MEMBER, target: 1, offset: 0, group: 0, value: 2 },\n"
-      "  ]);\n"
-      "  assert.equal(p._slotB.getPushed(), 0, 'valid 1st unit + mismatched 2nd bank must reject whole batch');\n"
-      "  assert.ok(p._slotB.u8.every((b) => b === 0xA5), 'Slot B mailbox must stay untouched');\n"
-      "}\n\n"
+      "rejectsBatch('valid 1st unit + mismatched 2nd bank must reject whole batch',\n"
+      "  [{ id: 0, name: 'eq', size: 2, unit_size: 2, partial: false }], 8, [{ id: 0, name: 'eq', size: 4, unit_size: 2, partial: false }],\n"
+      "  [param(0, 0.5), ...bankUnit(0, [1, 2], { offset: 0 })]);\n"
       "// 3. Strict boolean partial rejection (undefined, 'false', {toString:null}) in classifyEventUnit & _handleSwap,\n"
       "//    private primed index + getter-safe frozen copies + O(B + U) batch read-count proof, mutable-array mutation safety, and atomic mirror-pool throw+retry.\n"
       "{\n"
       "  const evil = { toString: null, valueOf: null };\n"
       "  for (const badPart of [undefined, 'false', evil]) {\n"
-      "    const mb = { param_count: 1, group_cap: 8, banks: [{ id: 0, name: 'b', size: 2, unit_size: 2, partial: badPart }] };\n"
-      "    assert.equal(classifyEventUnit(mb, [\n"
-      "      { kind: EV_BANK, flags: EV_FLAG_HEAD, target: 0, when: 0, group: 3, value: 0 },\n"
-      "      { kind: EV_BANK_COEF, flags: EV_FLAG_MEMBER, target: 0, when: 0, group: 0, value: 1 },\n"
-      "      { kind: EV_BANK_COEF, flags: EV_FLAG_MEMBER, target: 1, when: 0, group: 0, value: 2 },\n"
-      "    ], 0, false), -1, 'missing/non-boolean partial must be rejected');\n"
+      "    const banks = [{ id: 0, name: 'b', size: 2, unit_size: 2, partial: badPart }];\n"
+      "    assert.equal(classify(banks, bankUnit(0, [1, 2]), 8), -1, 'missing/non-boolean partial must be rejected');\n"
       "  }\n"
       (web-r5-bank-index-source)
       "  // Mutable unfrozen bank array mutation safety: mutating id in place never serves stale cached IDs.\n"
       "  const mutB = [{ id: 7, size: 1, unit_size: 1, partial: false }];\n"
-      "  assert.equal(classifyEventUnit({ param_count: 1, group_cap: 4, banks: mutB }, [\n"
-      "    { kind: EV_BANK, flags: EV_FLAG_HEAD, target: 7, when: 0, group: 2, value: 0 },\n"
-      "    { kind: EV_BANK_COEF, flags: EV_FLAG_MEMBER, target: 0, when: 0, group: 0, value: 1 },\n"
-      "  ], 0, false), 2);\n"
+      "  assert.equal(classify(mutB, bankUnit(7, [1])), 2);\n"
       "  mutB[0].id = 9;\n"
-      "  assert.equal(classifyEventUnit({ param_count: 1, group_cap: 4, banks: mutB }, [\n"
-      "    { kind: EV_BANK, flags: EV_FLAG_HEAD, target: 7, when: 0, group: 2, value: 0 },\n"
-      "    { kind: EV_BANK_COEF, flags: EV_FLAG_MEMBER, target: 0, when: 0, group: 0, value: 1 },\n"
-      "  ], 0, false), -1, 'mutated unfrozen bank id must not match stale cache');\n"
-      "  assert.equal(classifyEventUnit({ param_count: 1, group_cap: 4, banks: mutB }, [\n"
-      "    { kind: EV_BANK, flags: EV_FLAG_HEAD, target: 9, when: 0, group: 2, value: 0 },\n"
-      "    { kind: EV_BANK_COEF, flags: EV_FLAG_MEMBER, target: 0, when: 0, group: 0, value: 1 },\n"
-      "  ], 0, false), 2);\n"
-    "  // Direct _handleSwap admission test: missing/'false'/{toString:null} bank.partial -> BANK_META rejection,\n"
+      "  assert.equal(classify(mutB, bankUnit(7, [1])), -1, 'mutated unfrozen bank id must not match stale cache');\n"
+      "  assert.equal(classify(mutB, bankUnit(9, [1])), 2);\n"
+      "  // Direct _handleSwap admission test: missing/'false'/{toString:null} bank.partial -> BANK_META rejection,\n"
       "  // plus GPT M6 atomic mirror-pool throw-injection & clean retry with working SAB mirroring.\n"
       (web-r4-swap-unit-source)
       "}\n"
@@ -116,7 +101,6 @@
   ;; Exercise fresh Wasm instances at each swap, with and without permission to compile the cursor helper.
   (def- web-kernel-swap-source () -> str
     (cat
-      "import { readFileSync } from 'node:fs';\n"
       "const Module = WebAssembly.Module, bytes = readFileSync(process.argv[2]), wasmModule = new Module(bytes);\n"
       "const manifest = JSON.parse(readFileSync(process.argv[3], 'utf8'));\n"
       "const opts = { wasmModule, manifest, variant: 'shared', rackMode: true };\n"
@@ -143,8 +127,7 @@
       "    Atomics.store(p._hdrI32, pos, a); Atomics.store(sb.hdrI32, pos, b);\n"
       "    for (let q = 0; q < 5; ++q) {\n"
       "      const when = (a + q * 128 + 7) >>> 0;\n"
-      "      const event = {kind: EV_PARAM, flags: EV_FLAG_SINGLE, target: 0, when, group: 0, value: 0.25};\n"
-      "      assert.equal(src.pushBatch([event]), ADSP_OK);\n"
+      "      assert.equal(src.pushBatch([param(0, 0.25, { when })]), ADSP_OK);\n"
       "      assert.equal(p.process([], outs), true);\n"
       "      assert.equal(Atomics.load(sb.hdrI32, sb.consIdx), q + 1);\n"
       "      const stamp = sb.mbDv.getUint32(sb.ringBase + q * ringMod.ADSP_EV_STRIDE + 8, true);\n"
@@ -217,27 +200,21 @@
   ;; and raw-bytes-only CSP load rejects f64 0.0/1.0 while accepting valid gain_mix and typed-ref bytes.
   (def- web-trap-and-csp-bytes-source () -> str
     (cat
-      "    const ev1 = [{ kind: EV_PARAM, flags: EV_FLAG_SINGLE, target: 0, when: 7, group: 0, value: 0.5 }];\n"
-      "    const pTrapB = new Processor({ processorOptions: opts });\n"
-      "    assert.ok(pTrapB._ready && (pTrapB._cursors === null) === blocked);\n"
-      "    pTrapB._handleSwap({ ...opts, wasmModule: trapOnNonzeroMod, swapId: 91 });\n"
-      "    assert.ok(pTrapB._slotB !== null, 'trap-on-nonzero slot B must pass admission');\n"
-      "    Atomics.store(pTrapB._slotB.hdrI32, pos, 1);\n"
-      "    assert.equal(new ringMod.SharedRingProducer(pTrapB._memBuf, manifest).pushBatch(ev1), ADSP_OK);\n"
-      "    const errB0 = pTrapB.kernelErrors;\n"
-      "    assert.equal(pTrapB.process([], outs), true, 'trapping slot B position() must not throw');\n"
-      "    assert.equal(pTrapB.kernelErrors, errB0 + 1);\n"
-      "    assert.equal(Atomics.load(pTrapB._slotB.hdrI32, pTrapB._slotB.prodIdx), 0);\n"
-      "    const pTrapA = new Processor({ processorOptions: { ...opts, wasmModule: trapOnNonzeroMod } });\n"
-      "    assert.ok(pTrapA._ready && (pTrapA._cursors === null) === blocked);\n"
-      "    pTrapA._handleSwap({ ...opts, swapId: 92 });\n"
-      "    assert.ok(pTrapA._slotB !== null, 'swap from trap-on-nonzero slot A must pass admission');\n"
-      "    Atomics.store(pTrapA._hdrI32, pos, 1);\n"
-      "    assert.equal(new ringMod.SharedRingProducer(pTrapA._memBuf, manifest).pushBatch(ev1), ADSP_OK);\n"
-      "    const errA0 = pTrapA.kernelErrors;\n"
-      "    assert.equal(pTrapA.process([], outs), true, 'trapping slot A position() must not throw');\n"
-      "    assert.equal(pTrapA.kernelErrors, errA0 + 1);\n"
-      "    assert.equal(Atomics.load(pTrapA._slotB.hdrI32, pTrapA._slotB.prodIdx), 0);\n"
+      "    // One slot runs a module whose position() traps once its clock is nonzero, and process() has to absorb the trap.\n"
+      "    for (const [name, optsA, optsB, header] of [\n"
+      "      ['B', opts, { ...opts, wasmModule: trapOnNonzeroMod, swapId: 91 }, (p) => p._slotB.hdrI32],\n"
+      "      ['A', { ...opts, wasmModule: trapOnNonzeroMod }, { ...opts, swapId: 92 }, (p) => p._hdrI32]]) {\n"
+      "      const pt = new Processor({ processorOptions: optsA });\n"
+      "      assert.ok(pt._ready && (pt._cursors === null) === blocked);\n"
+      "      pt._handleSwap(optsB);\n"
+      "      assert.ok(pt._slotB !== null, `swap with trap-on-nonzero slot ${name} must pass admission`);\n"
+      "      Atomics.store(header(pt), pos, 1);\n"
+      "      assert.equal(new ringMod.SharedRingProducer(pt._memBuf, manifest).pushBatch([param(0, 0.5, { when: 7 })]), ADSP_OK);\n"
+      "      const errors = pt.kernelErrors;\n"
+      "      assert.equal(pt.process([], outs), true, `trapping slot ${name} position() must not throw`);\n"
+      "      assert.equal(pt.kernelErrors, errors + 1);\n"
+      "      assert.equal(Atomics.load(pt._slotB.hdrI32, pt._slotB.prodIdx), 0);\n"
+      "    }\n"
       "    if (blocked) {\n"
       "      WebAssembly.Module = Module;\n"
       "      const rawOpts = (wb) => ({ manifest, variant: 'shared', rackMode: true, wasmBytes: wb });\n"
@@ -433,22 +410,21 @@
       "  assert.equal(primeBankIndex(dense1k), false, 'caller-frozen arrays must never be cached');\n"
       "  for (const v of [fb, dense1k, null, 7]) assert.equal(typeof primeBankIndex(v), 'boolean', 'primeBankIndex must not leak descriptors');\n"
       "  assert.ok(Object.isFrozen(fb) && Object.isFrozen(fb[0]) && fb !== dense1k && fb[0] !== dense1k[0]);\n"
-      "  const unit1 = (tgt) => [{ kind: EV_BANK, flags: EV_FLAG_HEAD, target: tgt, when: 0, group: 2, value: 0 },\n"
-      "    { kind: EV_BANK_COEF, flags: EV_FLAG_MEMBER, target: 0, when: 0, group: 0, value: 1 }];\n"
-      "  assert.equal(classifyEventUnit({ param_count: 1, group_cap: 4, banks: fb }, unit1(999), 0, false), 2);\n"
-      "  assert.equal(classifyEventUnit({ param_count: 1, group_cap: 4, banks: fb }, unit1(9999), 0, false), -1);\n"
+      "  const unit1 = (tgt) => bankUnit(tgt, [1]);\n"
+      "  assert.equal(classify(fb, unit1(999)), 2);\n"
+      "  assert.equal(classify(fb, unit1(9999)), -1);\n"
       "  // (b) Getter-backed frozen sparse bank: live ids are honored (never a stale cached Map), freezeBanks snapshots plain data.\n"
       "  let liveId = 7;\n"
       "  const gBank = Object.freeze(Object.defineProperty({ size: 1, unit_size: 1, partial: false }, 'id', { get: () => liveId, enumerable: true }));\n"
-      "  const gBanks = Object.freeze([gBank]), gm = { param_count: 1, group_cap: 4, banks: gBanks };\n"
-      "  assert.equal(classifyEventUnit(gm, unit1(7), 0, false), 2);\n"
+      "  const gBanks = Object.freeze([gBank]);\n"
+      "  assert.equal(classify(gBanks, unit1(7)), 2);\n"
       "  assert.equal(primeBankIndex(gBanks), false, 'getter-backed frozen banks must never enter the cache');\n"
       "  const gSnap = freezeBanks(gBanks);\n"
       "  assert.equal(Object.getOwnPropertyDescriptor(gSnap[0], 'id').value, 7, 'freezeBanks must copy plain data fields');\n"
       "  liveId = 9;\n"
-      "  assert.equal(classifyEventUnit(gm, unit1(7), 0, false), -1, 'getter-backed bank must not be stale-cached');\n"
-      "  assert.equal(classifyEventUnit(gm, unit1(9), 0, false), 2);\n"
-      "  assert.equal(classifyEventUnit({ param_count: 1, group_cap: 4, banks: gSnap }, unit1(7), 0, false), 2);\n"
+      "  assert.equal(classify(gBanks, unit1(7)), -1, 'getter-backed bank must not be stale-cached');\n"
+      "  assert.equal(classify(gBanks, unit1(9)), 2);\n"
+      "  assert.equal(classify(gSnap, unit1(7)), 2);\n"
       "  // (c) 100-unit batch over 1,000 mutable banks (dense and sparse): one index build per batch, O(B + U) < 5,000 reads.\n"
       "  for (const off of [0, 5]) {\n"
       "    let reads = 0;\n"
@@ -476,7 +452,7 @@
       "  }\n"
       "  // (e) Relative batch reads each head and its offset once (hostile flipping offset 5 -> 20 after 10 must fail closed).\n"
       "  let offReads = 0, slotReads = 0;\n"
-      "  const h0 = { kind: EV_PARAM, flags: EV_FLAG_SINGLE, target: 0, offset: 10, group: 0, value: 1 };\n"
+      "  const h0 = param(0, 1, { offset: 10 });\n"
       "  const h1 = { kind: EV_PARAM, flags: EV_FLAG_SINGLE, target: 0, group: 0, value: 1, get offset() { return offReads++ === 0 ? 5 : 20; } };\n"
       "  const relPx = new Proxy([h0, h1], { get(t, k, r) { if (k === '0' || k === '1') slotReads++; return Reflect.get(t, k, r); } });\n"
       "  assert.equal(validateEventBatch({ param_count: 1, group_cap: 4, banks: [] }, relPx, true), ADSP_ERR_MALFORMED, 'flipping relative offset must reject');\n"
@@ -572,16 +548,10 @@
   ;; and zero-allocation retirement, all inside the window with no forced pre-window GC, plus a negative control.
   (def- web-r2-gc-source ((root str)) -> str
     (cat
-      "import assert from 'node:assert/strict';\n"
-      "import { pathToFileURL } from 'node:url';\n"
-      "import v8 from 'node:v8';\n"
-      "import { writeSync } from 'node:fs';\n"
-      "const ringMod = await import(pathToFileURL(\"" (sh/path-join root "ext/audio_rt/web/adsp_ring.mjs") "\").href);\n"
-      "const procMod = await import(pathToFileURL(\"" (sh/path-join root "ext/audio_rt/web/adsp_processor.mjs") "\").href);\n"
+      (web-prelude root)
       "const { EV_PARAM, EV_PARAM_GROUP, EV_BANK, EV_BANK_COEF, EV_FLAG_SINGLE, EV_FLAG_HEAD, EV_FLAG_MEMBER, ADSP_EV_STRIDE, freezeBanks, writeEventRecord } = ringMod;\n"
-      "const { createAdspProcessorClass, ADSP_RACK_LATENCY, ADSP_SWAP_FADE_FRAMES, buildSwapFadeTable } = procMod;\n"
-      "class MockBase { constructor() { this.port = { onmessage: null, postMessage() {} }; } }\n"
-      "const Cls = createAdspProcessorClass(MockBase, () => 48000, () => 0);\n"
+      "const { ADSP_RACK_LATENCY, ADSP_SWAP_FADE_FRAMES, buildSwapFadeTable } = procMod;\n"
+      "const Cls = mkClass(class { constructor() { this.port = { onmessage: null, postMessage() {} }; } });\n"
       "const p = new Cls({});\n"
       "const memory = () => new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });\n"
       "const ringBase = 512, ringCap = 16, prodIdx = 32, consIdx = 64, frames = 128, CYCLE = 64, DELAY_A = 160, DELAY_B = 64, PER = 509;\n"
@@ -773,19 +743,12 @@
   ;; slots per swap without pre-calling p() or s/l/h.value and requires exactly zero net new-space growth.
   (def- web-fresh-wasm-gc-source ((root str)) -> str
     (cat
-      "import assert from 'node:assert/strict';\n"
-      "import { readFileSync, writeSync } from 'node:fs';\n"
-      "import v8 from 'node:v8';\n"
-      "import { pathToFileURL } from 'node:url';\n"
-      "const ringMod = await import(pathToFileURL(\"" (sh/path-join root "ext/audio_rt/web/adsp_ring.mjs") "\").href);\n"
-      "const procPath = \"" (sh/path-join root "ext/audio_rt/web/adsp_processor.mjs") "\";\n"
-      "const procMod = await import(pathToFileURL(procPath).href);\n"
+      (web-prelude root)
       "const { EV_PARAM, EV_FLAG_SINGLE, writeEventRecord } = ringMod;\n"
       "const bytes = readFileSync(process.argv[2]), wasmModule = new WebAssembly.Module(bytes);\n"
       "const manifest = JSON.parse(readFileSync(process.argv[3], 'utf8'));\n"
       "const posIdx = (manifest.slab_offset + manifest.header_offsets.pos) >>> 2;\n"
-      "class MockBase { constructor() { this.port = { onmessage: null, postMessage() {} }; } }\n"
-      "const Cls = procMod.createAdspProcessorClass(MockBase, () => 48000, () => 0);\n"
+      "const Cls = mkClass(class { constructor() { this.port = { onmessage: null, postMessage() {} }; } });\n"
       "const opts = { wasmModule, manifest, variant: 'shared', rackMode: true };\n"
       "const ins = [], outs = [[new Float32Array(128), new Float32Array(128)]];\n"
       "const p = new Cls({ processorOptions: opts });\n"
@@ -860,6 +823,15 @@
       "assert.equal(nsGrowth, 0, `190 fresh Wasm swaps grew new_space by ${nsGrowth} B (want 0 B)`);\n"
       "console.log(`WEB_R2_FRESH_GC_OK swaps=${N - 10} new_space_growth=${nsGrowth}`);\n"))
 
+  ;; Everything a run printed.
+  (def- run-text ((r (tuple i64 str str))) -> str (cat (at r 1) "\n" (at r 2)))
+
+  ;; True when a run exited with `rc`, printed `marker` and both window markers, and collected no garbage in the window.
+  (def- gc-free-p ((r (tuple i64 str str)) (rc i64) (marker str)) -> bool
+    (let ((out (run-text r)))
+      (and (fx= (at r 0) rc) (s/contains out marker) (s/contains out "GC_SWAP_BEGIN") (s/contains out "GC_SWAP_END")
+           (not (gc-window-has-gc-p (s/split-lines out) nil)))))
+
   ;; Run the Node.js R2/R3 web regression suite and the zero-GC swap gates with their negative controls. The shared
   ;; gate runs with and without `--no-turbo-inlining`. The fresh gate runs with `--no-turbo-inlining` to catch boxing.
   (def run-web-r2-regress ((root str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
@@ -878,48 +850,30 @@
              (manifest (sh/path-join tmp "gain_mix.manifest.json"))
              (_w3 (write-file wasm (mf/wbundle-shared bundle)))
              (_w4 (write-file manifest (mf/wbundle-manifest bundle)))
+             (gc-node (list node "--trace-gc" "--min-semi-space-size=1" "--max-semi-space-size=1"))
+             (fresh-cmd (append gc-node (list "--no-turbo-inlining" "--expose-gc" "--no-concurrent-recompilation" fjs wasm manifest)))
              (ru (sh/exec-cmd (list node ujs wasm manifest) ""))
-             (rg (sh/exec-cmd (list node "--trace-gc" "--min-semi-space-size=1" "--max-semi-space-size=1" gjs) ""))
-             (rb (sh/exec-cmd (list node "--trace-gc" "--min-semi-space-size=1" "--max-semi-space-size=1"
-                                    "--no-turbo-inlining" gjs) ""))
-             (fresh-cmd (list node "--trace-gc" "--min-semi-space-size=1" "--max-semi-space-size=1"
-                              "--no-turbo-inlining" "--expose-gc" "--no-concurrent-recompilation" fjs wasm manifest))
+             (rg (sh/exec-cmd (append gc-node (list gjs)) ""))
+             (rb (sh/exec-cmd (append gc-node (list "--no-turbo-inlining" gjs)) ""))
              (rf (sh/exec-cmd fresh-cmd ""))
              (rfn (sh/exec-cmd (append fresh-cmd (list "alloc-control")) ""))
-             (neg-cmd (cat "ADSP_SWAP_GC_NEG=1 " node " --trace-gc --min-semi-space-size=1 --max-semi-space-size=1 " gjs))
-             (rn (sh/exec-cmd (list "sh" "-c" neg-cmd) ""))
-             (gout (cat (at rg 1) "\n" (at rg 2)))
-             (bout (cat (at rb 1) "\n" (at rb 2)))
-             (fout (cat (at rf 1) "\n" (at rf 2)))
-             (fnout (cat (at rfn 1) "\n" (at rfn 2)))
-             (nout (cat (at rn 1) "\n" (at rn 2))))
-        (cond
-          ((or (not (fx= (at ru 0) 0)) (not (s/contains (at ru 1) "WEB_R2_UNIT_OK")))
-           (progn (print-err (cat "[FAIL] web_r2_unit:\n" (at ru 1) (at ru 2))) 1))
-          ((or (not (fx= (at rg 0) 0))
-               (not (and (s/contains gout "GC_SWAP_BEGIN") (s/contains gout "GC_SWAP_END") (s/contains gout "WEB_R2_GC_OK"))))
-           (progn (print-err (cat "[FAIL] web_r2_gc:\n" gout)) 1))
-          ((gc-window-has-gc-p (s/split-lines gout) nil)
-           (progn (print-err (cat "[FAIL] shared swap process() triggered GC inside zero-GC window:\n" gout)) 1))
-          ((or (not (fx= (at rb 0) 0)) (not (s/contains bout "WEB_R2_GC_OK"))
-               (not (and (s/contains bout "GC_SWAP_BEGIN") (s/contains bout "GC_SWAP_END")))
-               (gc-window-has-gc-p (s/split-lines bout) nil))
-           (progn (print-err (cat "[FAIL] shared swap process() allocates when helpers are not inlined:\n" bout)) 1))
-          ((or (not (fx= (at rf 0) 0)) (not (s/contains fout "WEB_R2_FRESH_GC_OK"))
-               (not (and (s/contains fout "GC_SWAP_BEGIN") (s/contains fout "GC_SWAP_END")))
-               (gc-window-has-gc-p (s/split-lines fout) nil))
-           (progn (print-err (cat "[FAIL] fresh Wasm swap process() allocated under --no-turbo-inlining:\n" fout)) 1))
-          ((or (not (fx= (at rfn 0) 1))
-               (not (and (s/contains fnout "AssertionError [ERR_ASSERTION]: 190 fresh Wasm swaps grew new_space by 16 B (want 0 B)")
-                         (s/contains fnout "GC_SWAP_BEGIN") (s/contains fnout "GC_SWAP_END")))
-               (gc-window-has-gc-p (s/split-lines fnout) nil))
-           (progn (print-err (cat "[FAIL] fresh Wasm swap gate missed the deliberate allocation:\n" fnout)) 1))
-          ((or (not (fx= (at rn 0) 0)) (not (gc-window-has-gc-p (s/split-lines nout) nil)))
-           (progn (print-err (cat "[FAIL] web_r2_gc negative control failed to detect deliberate allocation:\n" nout)) 1))
-          (t (progn
-               (print (cat "[OK] plugin_shim_test (Web R2/R3: 10k FIFO, non-vacuous whole-batch reject, strict partial, "
-                           "O(B + U) banks, shared gain_mix swaps, position admission/f64/late-trap and CSP fallback, "
-                           "3,125 exact 64-frame raised-cosine + A/B-delay swaps + 190 fresh-Wasm 0-B swaps under "
-                           "--no-turbo-inlining, wrapped clocks/cursors, high tags, exact wire bytes, 0 GC + neg)"))
-               0))))
+             (rn (sh/exec-cmd (append (list "env" "ADSP_SWAP_GC_NEG=1") gc-node (list gjs)) ""))
+             (fault (lambda ((ok bool) (what str) (r (tuple i64 str str))) -> str
+                      (if ok "" (cat "[FAIL] " what " (rc=" (str (at r 0)) "):\n" (run-text r) "\n"))))
+             (faults
+               (cat (funcall fault (and (fx= (at ru 0) 0) (s/contains (at ru 1) "WEB_R2_UNIT_OK")) "web_r2_unit" ru)
+                    (funcall fault (gc-free-p rg 0 "WEB_R2_GC_OK") "web_r2_gc: shared swap process() must finish without GC inside the window" rg)
+                    (funcall fault (gc-free-p rb 0 "WEB_R2_GC_OK") "shared swap process() allocates when helpers are not inlined" rb)
+                    (funcall fault (gc-free-p rf 0 "WEB_R2_FRESH_GC_OK") "fresh Wasm swap process() allocated under --no-turbo-inlining" rf)
+                    (funcall fault (gc-free-p rfn 1 "AssertionError [ERR_ASSERTION]: 190 fresh Wasm swaps grew new_space by 16 B (want 0 B)")
+                             "fresh Wasm swap gate missed the deliberate allocation" rfn)
+                    (funcall fault (and (fx= (at rn 0) 0) (gc-window-has-gc-p (s/split-lines (run-text rn)) nil))
+                             "web_r2_gc negative control failed to detect deliberate allocation" rn))))
+        (if (not (equal faults "")) (progn (print-err faults) 1)
+          (progn
+            (print (cat "[OK] plugin_shim_test (Web R2/R3: 10k FIFO, non-vacuous whole-batch reject, strict partial, "
+                        "O(B + U) banks, shared gain_mix swaps, position admission/f64/late-trap and CSP fallback, "
+                        "3,125 exact 64-frame raised-cosine + A/B-delay swaps + 190 fresh-Wasm 0-B swaps under "
+                        "--no-turbo-inlining, wrapped clocks/cursors, high tags, exact wire bytes, 0 GC + neg)"))
+            0)))
       (progn (print "[SKIP] plugin_shim_test (Web R2/R3 regressions): node not found") 0))))

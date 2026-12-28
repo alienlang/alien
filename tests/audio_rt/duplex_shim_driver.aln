@@ -51,17 +51,62 @@
 (extern-c b-rt-inside "dup_rt_inside" () -> i32)
 (extern-c b-gate-word "dup_gate_word" ((ctx c-ptr)) -> u32)
 
-;; Direct `adsp_ca_duplex_ctx_init` over the spy (`is-w9` 0) or W9 vtable with the mock sine capture pull,
-;; opening the gate on success.
-(def- b-ca-init ((ctx int) (is-w9 i64) (slab int) (sr i64) (hmax i64) (cc i64) (fc i64) (sc i64) (nc i64)
+;; Map a macro-time list of forms.
+(def- map-forms (f xs) (if (null xs) nil (cons (funcall f (car xs)) (map-forms f (cdr xs)))))
+
+;; The `let*` bindings of one `with-mem` entry.
+(def- mem-bindings (entry)
+  (let ((init (if (null (cdr (cdr entry))) (nth 1 entry) (cons 'c-calloc (cdr entry)))))
+    (map-forms (lambda (name) (list name init)) (if (pairp (car entry)) (car entry) (list (car entry))))))
+
+;; Bind the heap blocks of `entries` in order, run `body`, and free them. An entry is `(names count size)` for
+;; zeroed blocks or `(names allocation)`, where `names` is one name or a list of names that each get a block.
+(defmacro with-mem (entries &rest body)
+  (let ((bindings (apply append (map-forms mem-bindings entries))))
+    `(let* ,bindings
+       (let ((result# (progn ,@body)))
+         ,@(map-forms (lambda (binding) (list 'c-free (car binding))) bindings)
+         result#))))
+
+;; Bind `slab` to a spy (`is-w9` 0) or W9 slab for 16 kHz, run `body`, and release the slab.
+(defmacro with-slab (slab is-w9 &rest body)
+  `(with-mem ((locked# 1 4))
+     (let* ((,slab (if (= locked# 0) 0 (b-slab-alloc ,is-w9 16000 locked#))) (result# (progn ,@body)))
+       (if (not (= ,slab 0)) (b-slab-free ,is-w9 ,slab (ffi-read-i32 locked# 0)) nil)
+       result#)))
+
+;; Bind a spy slab and three 1024-frame mono FIFOs, with `ready` true when all of them were set up.
+(defmacro with-duplex (slab cf ff sf ready &rest body)
+  `(with-slab ,slab 0
+     (with-mem (((cb# fb# sb#) 1024 4) ((,cf ,ff ,sf) (b-new 0)))
+       (let ((,ready (and (live? ,slab) (zeros? (c-fifo-init ,cf cb# 1024 1) (c-fifo-init ,ff fb# 1024 1)
+                                                (c-fifo-init ,sf sb# 1024 1)))))
+         ,@body))))
+
+;; True when every allocation succeeded, when every call returns 0, or when every call returns -1.
+(defmacro live? (&rest ptrs) (cons 'and (map-forms (lambda (p) `(not (= ,p 0))) ptrs)))
+(defmacro zeros? (&rest calls) (cons 'and (map-forms (lambda (call) `(fx= ,call 0)) calls)))
+(defmacro rejected? (&rest calls) (cons 'and (map-forms (lambda (call) `(fx= ,call -1)) calls)))
+
+;; Add up the failure counts of `counts`, evaluating them in order.
+(defmacro total (&rest counts) (if (null (cdr counts)) (car counts) (list 'fx+ (car counts) (cons 'total (cdr counts)))))
+
+;; Report a suite's `[PASS]` line when it had no failures, and return its status.
+(def- suite-status ((fails i64) (name str)) -> i64 !io
+  (if (fx= fails 0) (progn (print (cat "[PASS] " name)) 0) 1))
+
+;; Direct `adsp_ca_duplex_ctx_init` over the spy (`is-w9` 0) or W9 vtable with the mock sine capture pull and 512-frame
+;; blocks, opening the gate on success.
+(def- b-ca-init ((ctx int) (is-w9 i64) (slab int) (sr i64) (cc i64) (fc i64)
                  (cap int) (ff int) (sf int) (st int) (dst int)) -> i64 !ffi
-  (let ((rc (c-ca-dup-init ctx (b-get-vt is-w9) slab sr hmax cc fc sc nc (b-fn 0) cap ff sf st dst)))
+  (let ((rc (c-ca-dup-init ctx (b-get-vt is-w9) slab sr 512 cc fc 1 1 (b-fn 0) cap ff sf st dst)))
     (if (fx= rc 0) (b-gate-open ctx) 0)
     rc))
 
 ;; Direct 19-arg `adsp_aa_duplex_ctx_init` over the spy vtable with mock input ops `{mi, read, xrun, frames_read
-;; (mode 0 only)}` (copied by init) and stream 0x1111, opening the gate on success when `open-g` != 0.
-(def- b-aa-init ((ctx int) (slab int) (sr i64) (hmax i64) (sc i64) (nc i64) (mi int) (icap i64) (lo i64) (hi i64)
+;; (mode 0 only)}` (copied by init), stream 0x1111, a 256-frame input, and `sc` and `nc` for the send and speaker widths,
+;; opening the gate on success when `open-g` != 0.
+(def- b-aa-init ((ctx int) (slab int) (sr i64) (hmax i64) (sc i64) (nc i64) (mi int) (lo i64) (hi i64)
                  (cf int) (ff int) (sf int) (st int) (acct int) (open-g i64)) -> i64 !ffi
   (let ((ops (if (or (= ctx 0) (= slab 0) (= mi 0)) 0 (c-calloc 1 32))))
     (if (= ops 0)
@@ -69,7 +114,7 @@
       (progn
         (ffi-write-ptr ops 0 mi) (ffi-write-ptr ops 8 (b-fn 1)) (ffi-write-ptr ops 16 (b-fn 2))
         (ffi-write-ptr ops 24 (if (fx= (ffi-read-i32 mi 0) 0) (b-fn 3) (ffi-null-ptr)))
-        (let ((rc (c-aa-dup-init ctx (b-get-vt 0) slab sr hmax 1 1 sc nc 4369 ops icap lo hi cf ff sf st acct)))
+        (let ((rc (c-aa-dup-init ctx (b-get-vt 0) slab sr hmax 1 1 sc nc 4369 ops 256 lo hi cf ff sf st acct)))
           (c-free ops)
           (if (and (fx= rc 0) (not (fx= open-g 0))) (b-gate-open ctx) 0)
           rc)))))
@@ -122,6 +167,12 @@
 (def- close-order-p ((o int)) -> bool !ffi
   (and (= (stop-u o 0) 2) (= (stop-u o 1) 8738) (= (stop-u o 2) 4369) (= (stop-u o 6) 2)))
 
+;; A teardown that returned `rc` 0 closed both streams in order, cleared the manager's context and streams, and left
+;; its retry result, fatal flag, producer gate and ownership at 0.
+(def- clean-stop-p ((rc i64) (o int)) -> bool !ffi
+  (and (fx= rc 0) (close-order-p o) (= (stop-u o 3) 0) (= (stop-u o 4) 0) (= (stop-u o 5) 0)
+       (zeros? (stop-i o 0) (stop-i o 1) (stop-i o 2) (stop-i o 3))))
+
 ;; Pure-Alien slab alloc/free for spy_slab (16400 B, align 128) and W9 AEC kernel.
 (def- b-slab-alloc ((is-w9 i64) (sr i64) (ml-out int)) -> int !ffi
   (let* ((sb (if (fx= is-w9 0) 16400 (c-w9-sbytes)))
@@ -140,6 +191,9 @@
   (cond ((fx= w 0) 384) ((fx= w 1) 96) ((fx= w 2) 48) ((fx= w 3) 320)
         ((fx= w 4) 112) ((fx= w 5) 400) ((fx= w 6) 336) (t 0)))
 
+;; Zeroed 128-byte-aligned struct of kind `w`.
+(def- b-new ((w i64)) -> int !ffi (zalloc128 (b-sizeof w)))
+
 ;; Read `spy_slab.val_len` at offset 16384.
 (def- b-spy-val-len ((s int)) -> i64 !ffi
   (if (= s 0) 0 (ffi-read-u32 s 16384)))
@@ -154,19 +208,14 @@
 
 ;; Construct malformed SPSC FIFO variant `kind` directly in Pure Alien.
 (def- b-make-bad-fifo ((f int) (kind i64) (bk int)) -> i64 !ffi
-  (if (= f 0)
-    0
-    (progn
+  (if (= f 0) 0
+    (let* ((row (case kind   ; capacity, channels, mask
+                  (0 (vec 0 1 0)) (1 (vec 1024 1 1023)) (2 (vec 1 1 0)) (3 (vec 1000 1 999)) (4 (vec 512 1 1023))
+                  (else (vec 512 0 511)))))
       (ffi-memset f 0 384)
-      (cond
-        ((fx= kind 0) (ffi-write-i32 f 12 1))
-        ((fx= kind 1)
-         (ffi-write-i32 f 8 1024) (ffi-write-i32 f 12 1) (ffi-write-i32 f 16 1023)
-         (ffi-write-i32 f 128 600) (ffi-write-i32 f 256 596))
-        ((fx= kind 2) (ffi-write-ptr f 0 bk) (ffi-write-i32 f 8 1) (ffi-write-i32 f 12 1) (ffi-write-i32 f 16 0))
-        ((fx= kind 3) (ffi-write-ptr f 0 bk) (ffi-write-i32 f 8 1000) (ffi-write-i32 f 12 1) (ffi-write-i32 f 16 999))
-        ((fx= kind 4) (ffi-write-ptr f 0 bk) (ffi-write-i32 f 8 512) (ffi-write-i32 f 12 1) (ffi-write-i32 f 16 1023))
-        (t (ffi-write-ptr f 0 bk) (ffi-write-i32 f 8 512) (ffi-write-i32 f 12 0) (ffi-write-i32 f 16 511)))
+      (if (fx< kind 2) nil (ffi-write-ptr f 0 bk))
+      (ffi-write-i32 f 8 (at row 0)) (ffi-write-i32 f 12 (at row 1)) (ffi-write-i32 f 16 (at row 2))
+      (if (fx= kind 1) (progn (ffi-write-i32 f 128 600) (ffi-write-i32 f 256 596)) nil)
       0)))
 
 ;; Invoke CoreAudio duplex render callback inside RT-interposer scope directly from Pure Alien.
@@ -185,21 +234,12 @@
           (c-free buf)
           rc)))))
 
-;; Read CoreAudio duplex u64 stats (ts_disc@24, cap_pull_err@0, far_underflow@8, valid@32, invalid@40) into out5[0..4].
-(def- b-ca-dstats ((d int) (out5 int)) -> i64 !ffi
-  (ffi-write-u64 out5 0 (ffi-read-u64 d 24))
-  (ffi-write-u64 out5 8 (ffi-read-u64 d 0))
-  (ffi-write-u64 out5 16 (ffi-read-u64 d 8))
-  (ffi-write-u64 out5 24 (ffi-read-u64 d 32))
-  (ffi-write-u64 out5 32 (ffi-read-u64 d 40))
-  0)
+;; One 128-frame render at sample time `ts` with a full-size buffer, whose timestamp is valid when `ts-fl` is 1.
+(def- ca-block ((ctx int) (ts f64) (ts-fl i64) (spk int)) -> i64 !ffi (b-ca-render-rt ctx ts ts-fl 128 spk 512))
 
-;; Read shim stats frames_rendered@72 (u64), min_cb@88 and max_cb@92 (u32) into out3[0..2].
-(def- b-shim-stats ((s int) (out3 int)) -> i64 !ffi
-  (ffi-write-u64 out3 0 (ffi-read-u64 s 72))
-  (ffi-write-u64 out3 8 (ffi-read-u32 s 88))
-  (ffi-write-u64 out3 16 (ffi-read-u32 s 92))
-  0)
+;; Check shim stats frames_rendered@72 (u64), min_callback_frames@88 and max_callback_frames@92 (u32).
+(def- shim-frames-p ((s int) (rendered i64) (lo i64) (hi i64)) -> bool !ffi
+  (and (= (ffi-read-u64 s 72) rendered) (fx= (ffi-read-u32 s 88) lo) (fx= (ffi-read-u32 s 92) hi)))
 
 ;; Populate mock_aa_in.src[0..4096) with `(i + 1) * 0.0001f`.
 (def- init-mock-src ((m int) (i i64)) -> i64 !ffi
@@ -214,21 +254,12 @@
   (let ((m (c-calloc 1 16424)))
     (if (= m 0) 0 (progn (ffi-write-i32 m 0 mode) (init-mock-src m 0) m))))
 
-;; Mutate one field of `struct mock_aa_in` in Pure Alien.
+;; Mutate one field of `struct mock_aa_in` in Pure Alien: 0 mode, 1 available frames, 3 xruns, 5 xruns after a drain,
+;; 6 disconnect, 7 read limit. Fields 2 and 4 add to the available frames and the xruns.
 (def- b-aa-mock-set ((m int) (fld i64) (val i64)) -> i64 !ffi
-  (if (= m 0)
-    0
-    (progn
-      (cond
-        ((fx= fld 0) (ffi-write-i32 m 0 val))
-        ((fx= fld 1) (ffi-write-i32 m 8 val))
-        ((fx= fld 2) (ffi-write-i32 m 8 (fx+ (ffi-read-u32 m 8) val)))
-        ((fx= fld 3) (ffi-write-i32 m 16 val))
-        ((fx= fld 4) (ffi-write-i32 m 16 (fx+ (ffi-read-i32 m 16) val)))
-        ((fx= fld 5) (ffi-write-i32 m 20 val))
-        ((fx= fld 6) (ffi-write-i32 m 24 val))
-        ((fx= fld 7) (ffi-write-i32 m 28 val))
-        (t nil))
+  (if (= m 0) 0
+    (let ((off (at (vec 0 8 8 16 16 20 24 28) fld)))
+      (ffi-write-i32 m off (if (or (fx= fld 2) (fx= fld 4)) (fx+ (ffi-read-i32 m off) val) val))
       0)))
 
 ;; Read `frames_read_R` (fld=0) or `calls` (fld=1) from `struct mock_aa_in`.
@@ -297,30 +328,26 @@
          (fifo-consume-loop fifo out (fx+ got n) total 0))
         (t nil)))))
 
+;; All four data calls treat `f` as an empty FIFO.
+(def- fifo-inert-p ((f int) (buf int)) -> bool !ffi
+  (zeros? (c-fifo-avail-r f) (c-fifo-avail-w f) (c-fifo-push f buf 4) (c-fifo-pop f buf 4)))
+
 ;; Test 1: SPSC FIFO multi-threaded TSan stress + null/uninit/bad-arg guards.
 (def- test-spsc-fifo-stress () -> i64 (!io !ffi)
-  (let* ((f-sz (b-sizeof 0))
-         (backing (c-calloc 256 4))
-         (out (c-calloc 32 4))
-         (fifo (zalloc128 f-sz))
-         (zf (zalloc128 f-sz))
-         (nilp (ffi-null-ptr))
-         (r0 (chk (fx= (c-fifo-init fifo backing 256 1) 0) "fifo_init"))
-         (th (if (fx= r0 0) (b-fifo-start-prod fifo 10000) 0))
-         (r1 (chk (not (= th 0)) "fifo_start_prod"))
-         (ok-c (if (and (fx= r0 0) (fx= r1 0)) (fifo-consume-loop fifo out 0 10000 0) nil))
-         (_ (b-fifo-join-prod th (if ok-c 0 1)))
-         (r2 (chk ok-c "fifo_consume sequence"))
-         (r3 (chk (fx= (c-fifo-avail-r fifo) 0) "fifo empty after stress"))
-         (r4 (chk (and (fx= (c-fifo-avail-r nilp) 0) (fx= (c-fifo-avail-w nilp) 0)
-                       (fx= (c-fifo-push nilp out 4) 0) (fx= (c-fifo-pop nilp out 4) 0)) "fifo NULL guards"))
-         (r5 (chk (and (fx= (c-fifo-avail-r zf) 0) (fx= (c-fifo-avail-w zf) 0)
-                       (fx= (c-fifo-push zf out 4) 0) (fx= (c-fifo-pop zf out 4) 0)) "fifo zeroed guards"))
-         (r6 (chk (and (fx= (c-fifo-init zf backing 0 1) -1) (fx= (c-fifo-init zf backing 3 1) -1)
-                       (fx= (c-fifo-init zf backing 256 0) -1) (fx= (c-fifo-init zf backing 256 33) -1)) "fifo bad init"))
-         (fails (fx+ (fx+ r0 r1) (fx+ (fx+ r2 r3) (fx+ r4 (fx+ r5 r6))))))
-    (c-free zf) (c-free fifo) (c-free out) (c-free backing)
-    (if (fx= fails 0) (progn (print "[PASS] test_spsc_fifo_stress (10,000 frames + null/uninit guards)") 0) 1)))
+  (with-mem ((backing 256 4) (out 32 4) ((fifo zf) (b-new 0)))
+    (let* ((r0 (chk (fx= (c-fifo-init fifo backing 256 1) 0) "fifo_init"))
+           (th (if (fx= r0 0) (b-fifo-start-prod fifo 10000) 0))
+           (r1 (chk (not (= th 0)) "fifo_start_prod"))
+           (ok-c (if (and (fx= r0 0) (fx= r1 0)) (fifo-consume-loop fifo out 0 10000 0) nil)))
+      (b-fifo-join-prod th (if ok-c 0 1))
+      (suite-status
+        (total r0 r1 (chk ok-c "fifo_consume sequence")
+          (chk (fx= (c-fifo-avail-r fifo) 0) "fifo empty after stress")
+          (chk (fifo-inert-p 0 out) "fifo NULL guards")
+          (chk (fifo-inert-p zf out) "fifo zeroed guards")
+          (chk (rejected? (c-fifo-init zf backing 0 1) (c-fifo-init zf backing 3 1)
+                          (c-fifo-init zf backing 256 0) (c-fifo-init zf backing 256 33)) "fifo bad init"))
+        "test_spsc_fifo_stress (10,000 frames + null/uninit guards)"))))
 
 ;; Loop 8 blocks of 128 frames through real W9 PFDAF AEC via CoreAudio duplex.
 (def- ca-w9-loop ((ctx int) (far-f int) (send-f int) (far-in int) (send-out int) (spk int) (b i64)) -> i64 !ffi
@@ -333,167 +360,136 @@
              (g-ok (fx= (c-fifo-pop send-f send-out 128) 128)))
         (if (and p-ok r-ok g-ok) (ca-w9-loop ctx far-f send-f far-in send-out spk (fx+ b 1)) 1)))))
 
+;; Check `spy_slab.last_val` over the half-open ranges from 0 to each end in `ends`, which alternate between 0.0f and 1.0f.
+(def- spy-val-runs-p ((s int) (lo i64) (bits i64) (ends (list i64))) -> bool !ffi
+  (or (null ends)
+      (and (fx= (b-spy-val-check s lo (car ends) bits) 1)
+           (spy-val-runs-p s (car ends) (if (fx= bits 0) 1065353216 0) (cdr ends)))))
+
+;; Spy half of test 2: validity mask, one TS jump, a failed pull, bad inits, and invalid timestamps or buffers.
+(def- ca-spy-checks ((ctx int) (slab int) (cap int) (far-f int) (send-f int) (stats int) (dstats int)
+                     (spk int) (far-in int) (send-out int)) -> i64 (!io !ffi)
+  (with-mem (((bad-ca) (b-new 3)) (uninit-f (b-new 0)))
+    (fill-f32 far-in 0 256 0.4)
+    (b-make-bad-fifo uninit-f 0 far-in)
+    (total
+      (chk (live? bad-ca uninit-f) "ca bad-init blocks")
+      (chk (fx= (c-fifo-push far-f far-in 256) 256) "ca far push")
+      (chk (zeros? (ca-block ctx 0.0 1 spk) (ca-block ctx 128.0 1 spk) (ca-block ctx 300.0 1 spk)) "ca calls 0..2")
+      (progn (ffi-write-i32 cap 0 1) ;; fail_next = 1
+             (chk (zeros? (ca-block ctx 428.0 1 spk) (ca-block ctx 556.0 1 spk)) "ca calls 3..4"))
+      ;; Frame 512 starts a second invalid run right after [384, 512), so the two are one run of zeros.
+      (chk (and (fx= (b-spy-val-len slab) 640) (spy-val-runs-p slab 0 0 (list 1 256 257 384 513 640)))
+           "ca validity mask 640 frames")
+      (chk (and (= (ffi-read-u64 dstats 24) 1) (= (ffi-read-u64 dstats 0) 1) (= (ffi-read-u64 dstats 8) 384)
+                (fx= (c-fifo-pop send-f send-out 256) 256)) "ca dstats + send pop")
+      (chk (rejected? (b-ca-init bad-ca 0 slab 16000 4294967295 3 cap far-f send-f stats dstats)
+                      (b-ca-init bad-ca 0 slab 0 1 1 cap far-f send-f stats dstats)
+                      (b-ca-init bad-ca 0 slab 16000 1 1 cap far-f far-f stats dstats)
+                      (b-ca-init bad-ca 0 slab 16000 1 1 cap uninit-f send-f stats dstats)) "ca bad inits")
+      (chk (and (zeros? (ca-block ctx 0.0 0 spk) (ca-block ctx 900.0 1 spk) (ca-block ctx (f64/ 0.0 0.0) 1 spk)
+                        (ca-block ctx 1200.0 1 spk) (ca-block ctx (f64/ 1.0 0.0) 1 spk) (ca-block ctx 1500.0 1 spk))
+                (fx= (b-ca-render-rt ctx 1628.0 1 128 spk 16) -50) (zeros? (ca-block ctx 1756.0 1 spk)))
+           "ca NaN/Inf/bad-buf TS")
+      (chk (= (ffi-read-u64 dstats 24) 1) "ca ts_discontinuities stays 1"))))
+
+;; W9 half of test 2: the real compiled PFDAF echo canceller end to end through CoreAudio duplex.
+(def- ca-w9-checks ((ctx int) (cap int) (far-f int) (send-f int) (stats int) (dstats int)
+                    (spk int) (far-in int) (send-out int)) -> i64 (!io !ffi)
+  (with-slab w9-slab 1
+    (c-fifo-reset far-f) (c-fifo-reset send-f)
+    (ffi-memset cap 0 8) (ffi-memset stats 0 (b-sizeof 1)) (ffi-memset dstats 0 (b-sizeof 2))
+    (if (not (and (live? w9-slab) (zeros? (b-ca-init ctx 1 w9-slab 16000 1 1 cap far-f send-f stats dstats))))
+      (chk nil "ca w9 init")
+      (let ((fails (total (chk (fx= (ca-w9-loop ctx far-f send-f far-in send-out spk 0) 0) "ca w9 8 blocks")
+                          (chk (and (= (ffi-read-u64 dstats 32) 1023) (= (ffi-read-u64 dstats 40) 1)) "ca w9 valid=1023 invalid=1"))))
+        (c-ca-destroy ctx)
+        fails))))
+
 ;; Test 2: CoreAudio Full-Duplex (spy validity, TS jump, failed pull, NaN/Inf TS, bad-buf TS, live W9 AEC).
 (def- test-coreaudio-duplex () -> i64 (!io !ffi)
-  (let* ((ml-p (c-calloc 1 4))
-         (slab (b-slab-alloc 0 16000 ml-p))
-         (ml0 (ffi-read-i32 ml-p 0))
-         (far-b (c-calloc 1024 4)) (send-b (c-calloc 1024 4))
-         (far-f (zalloc128 (b-sizeof 0))) (send-f (zalloc128 (b-sizeof 0)))
-         (uninit-f (zalloc128 (b-sizeof 0)))
-         (cap (c-calloc 2 4))
-         (stats (zalloc128 (b-sizeof 1))) (dstats (zalloc128 (b-sizeof 2)))
-         (ctx (zalloc128 (b-sizeof 3))) (bad-ca (zalloc128 (b-sizeof 3)))
-         (spk (c-calloc 256 4)) (far-in (c-calloc 256 4)) (send-out (c-calloc 256 4))
-         (ds5 (c-calloc 5 8))
-         (nan-v (f64/ 0.0 0.0)) (inf-v (f64/ 1.0 0.0))
-         (f0-bits 0) (f1-bits 1065353216)
-         (fi1 (c-fifo-init far-f far-b 1024 1))
-         (fi2 (c-fifo-init send-f send-b 1024 1))
-         (init-ok (and (not (= slab 0)) (not (= bad-ca 0)) (not (= uninit-f 0)) (not (= ctx 0)) (not (= cap 0))
-                       (not (= stats 0)) (not (= dstats 0)) (not (= ds5 0)) (not (= spk 0)) (not (= far-in 0)) (not (= send-out 0))
-                       (fx= fi1 0) (fx= fi2 0)
-                       (fx= (b-ca-init ctx 0 slab 16000 512 1 1 1 1 cap far-f send-f stats dstats) 0)))
-         (fails
-           (if (not init-ok)
-             (chk nil "ca init")
-             (let* ((_ (fill-f32 far-in 0 256 0.4))
-                    (e1 (chk (fx= (c-fifo-push far-f far-in 256) 256) "ca far push"))
-                    (e2 (chk (and (fx= (b-ca-render-rt ctx 0.0 1 128 spk 512) 0)
-                                  (fx= (b-ca-render-rt ctx 128.0 1 128 spk 512) 0)
-                                  (fx= (b-ca-render-rt ctx 300.0 1 128 spk 512) 0)) "ca calls 0..2"))
-                    (_ (ffi-write-i32 cap 0 1)) ;; fail_next = 1
-                    (e3 (chk (and (fx= (b-ca-render-rt ctx 428.0 1 128 spk 512) 0)
-                                  (fx= (b-ca-render-rt ctx 556.0 1 128 spk 512) 0)) "ca calls 3..4"))
-                    (e4 (chk (and (fx= (b-spy-val-len slab) 640)
-                                  (fx= (b-spy-val-check slab 0 1 f0-bits) 1)
-                                  (fx= (b-spy-val-check slab 1 256 f1-bits) 1)
-                                  (fx= (b-spy-val-check slab 256 257 f0-bits) 1)
-                                  (fx= (b-spy-val-check slab 257 384 f1-bits) 1)
-                                  (fx= (b-spy-val-check slab 384 512 f0-bits) 1)
-                                  (fx= (b-spy-val-check slab 512 513 f0-bits) 1)
-                                  (fx= (b-spy-val-check slab 513 640 f1-bits) 1)) "ca validity mask 640 frames"))
-                    (_ (b-ca-dstats dstats ds5))
-                    (e5 (chk (and (= (ffi-read-u64 ds5 0) 1) (= (ffi-read-u64 ds5 8) 1) (= (ffi-read-u64 ds5 16) 384)
-                                  (fx= (c-fifo-pop send-f send-out 256) 256)) "ca dstats + send pop"))
-                    (_ (b-make-bad-fifo uninit-f 0 far-b))
-                    (e6 (chk (and (fx= (b-ca-init bad-ca 0 slab 16000 512 4294967295 3 1 1 cap far-f send-f stats dstats) -1)
-                                  (fx= (b-ca-init bad-ca 0 slab 0 512 1 1 1 1 cap far-f send-f stats dstats) -1)
-                                  (fx= (b-ca-init bad-ca 0 slab 16000 512 1 1 1 1 cap far-f far-f stats dstats) -1)
-                                  (fx= (b-ca-init bad-ca 0 slab 16000 512 1 1 1 1 cap uninit-f send-f stats dstats) -1)) "ca bad inits"))
-                    (e7 (chk (and (fx= (b-ca-render-rt ctx 0.0 0 128 spk 512) 0)
-                                  (fx= (b-ca-render-rt ctx 900.0 1 128 spk 512) 0)
-                                  (fx= (b-ca-render-rt ctx nan-v 1 128 spk 512) 0)
-                                  (fx= (b-ca-render-rt ctx 1200.0 1 128 spk 512) 0)
-                                  (fx= (b-ca-render-rt ctx inf-v 1 128 spk 512) 0)
-                                  (fx= (b-ca-render-rt ctx 1500.0 1 128 spk 512) 0)
-                                  (fx= (b-ca-render-rt ctx 1628.0 1 128 spk 16) -50)
-                                  (fx= (b-ca-render-rt ctx 1756.0 1 128 spk 512) 0)) "ca NaN/Inf/bad-buf TS"))
-                    (_ (b-ca-dstats dstats ds5))
-                    (e8 (chk (= (ffi-read-u64 ds5 0) 1) "ca ts_discontinuities stays 1"))
-                    (_ (c-ca-destroy ctx))
-                    (_ (b-slab-free 0 slab ml0))
-                    ;; Real compiled W9 PFDAF Echo Canceller end-to-end through CoreAudio duplex.
-                    (w9-slab (b-slab-alloc 1 16000 ml-p))
-                    (ml1 (ffi-read-i32 ml-p 0))
-                    (_ (c-fifo-reset far-f)) (_ (c-fifo-reset send-f))
-                    (_ (ffi-write-i32 cap 0 0)) (_ (ffi-write-i32 cap 4 0))
-                    (_ (ffi-memset stats 0 (b-sizeof 1))) (_ (ffi-memset dstats 0 (b-sizeof 2)))
-                    (w9-ok (and (not (= w9-slab 0))
-                                (fx= (b-ca-init ctx 1 w9-slab 16000 512 1 1 1 1 cap far-f send-f stats dstats) 0)))
-                    (w9-fails
-                      (if (not w9-ok)
-                        (chk nil "ca w9 init")
-                        (let* ((e10 (chk (fx= (ca-w9-loop ctx far-f send-f far-in send-out spk 0) 0) "ca w9 8 blocks"))
-                               (_ (b-ca-dstats dstats ds5))
-                               (e11 (chk (and (= (ffi-read-u64 ds5 24) 1023) (= (ffi-read-u64 ds5 32) 1)) "ca w9 valid=1023 invalid=1"))
-                               (_ (c-ca-destroy ctx)))
-                          (fx+ e10 e11))))
-                    (_ (if (not (= w9-slab 0)) (b-slab-free 1 w9-slab ml1) nil)))
-               (fx+ (fx+ e1 (fx+ e2 e3)) (fx+ (fx+ (fx+ e4 e5) (fx+ e6 e7)) (fx+ e8 w9-fails))))))
-         (_ (if (and (not init-ok) (not (= slab 0))) (b-slab-free 0 slab ml0) nil)))
-    (c-free ds5) (c-free send-out) (c-free far-in) (c-free spk) (c-free bad-ca) (c-free ctx)
-    (c-free dstats) (c-free stats) (c-free cap) (c-free uninit-f) (c-free send-f) (c-free far-f)
-    (c-free send-b) (c-free far-b) (c-free ml-p)
-    (if (fx= fails 0) (progn (print "[PASS] test_coreaudio_duplex (validity, TS jump, failed pull, live W9 AEC)") 0) 1)))
+  (with-duplex slab _cf far-f send-f ready
+    (with-mem ((cap 2 4) (stats (b-new 1)) (dstats (b-new 2)) (ctx (b-new 3)) ((spk far-in send-out) 256 4))
+      (suite-status
+        (if (not (and ready (live? ctx cap stats dstats spk far-in send-out)
+                      (zeros? (b-ca-init ctx 0 slab 16000 1 1 cap far-f send-f stats dstats))))
+          (chk nil "ca init")
+          (let ((spy-fails (ca-spy-checks ctx slab cap far-f send-f stats dstats spk far-in send-out)))
+            (c-ca-destroy ctx)
+            (fx+ spy-fails (ca-w9-checks ctx cap far-f send-f stats dstats spk far-in send-out))))
+        "test_coreaudio_duplex (validity, TS jump, failed pull, live W9 AEC)"))))
+
+;; Destroy and free an owned context that a paired teardown returning `rc` left active or never reached.
+(def- drop-active-ctx ((ctx int) (rc i64) (obs int)) -> i64 !ffi
+  (if (or (= (stop-u obs 3) ctx) (fx= rc -1)) (progn (c-aa-destroy ctx) (c-free ctx) 0) 0))
+
+;; Teardown half of test 3 on the owned context `ctx`.
+(def- aa-stop-pair-checks ((ctx int) (bad-aa int) (slab int) (mi int) (cf int) (ff int) (sf int) (stats int) (obs int))
+    -> i64 (!io !ffi)
+  (let* ((e1 (chk (rejected? (b-aa-init bad-aa slab 16000 512 4294967295 3 mi 0 0 cf ff sf stats 0 0)) "aa H1 wrap"))
+         (sp-bad (b-aa-stop-pair ctx 0 0 0 obs))
+         ;; A missing close operation fails before the producer pauses, and the retry stays fatal.
+         (e2 (chk (and (fx= sp-bad -4) (= (stop-u obs 0) 0) (= (stop-u obs 3) ctx)
+                       (= (stop-u obs 4) 0) (= (stop-u obs 5) 8738) (= (stop-u obs 6) 0)
+                       (fx= (stop-i obs 0) -3) (fx= (stop-i obs 1) 1) (fx= (stop-i obs 2) 1))
+                  "aa H2 null close fail closed"))
+         ;; Paired manager teardown with owned=1 frees ctx on success; clean up if it stayed active.
+         (sp-ok (b-aa-stop-pair ctx 1 1 0 obs))
+         (e3 (chk (clean-stop-p sp-ok obs) "aa stop_pair closes output then input")))
+    (drop-active-ctx ctx sp-ok obs)
+    (total e1 e2 e3)))
+
+;; Test 3 on an open context: calls 0..6, the conservation identity over the account they leave, and the teardown.
+(def- aa-accounting-checks ((ctx int) (bad-aa int) (slab int) (mi int) (cf int) (ff int) (sf int) (stats int) (acct int)
+                              (prime int) (spk int) (a13 int) (obs int)) -> i64 (!io !ffi)
+  (b-aa-mock-set mi 1 400)
+  (fill-f32 prime 0 150 0.05)
+  (let* ((e1 (chk (fx= (c-fifo-push cf prime 150) 150) "aa prime push"))
+         (fifo-start (c-fifo-avail-r cf))
+         (r-start (b-aa-mock-get mi 0))
+         ;; Calls 0..1: high-water drop
+         (e2 (chk (zeros? (b-aa-cb-rt ctx spk 128) (b-aa-cb-rt ctx spk 128)) "aa calls 0..1"))
+         ;; Call 2: xrun=1 + mid-drain rise to 2; avail=500 > 256
+         (_ (total (b-aa-mock-set mi 1 500) (b-aa-mock-set mi 3 1) (b-aa-mock-set mi 5 2)))
+         (e3 (chk (fx= (b-aa-cb-rt ctx spk 128) 0) "aa call 2 xrun"))
+         ;; Call 3: xrun=2 drain
+         (_ (b-aa-mock-set mi 1 60))
+         (e4 (chk (fx= (b-aa-cb-rt ctx spk 128) 0) "aa call 3 xrun2"))
+         ;; Call 4: short read 40; Call 5: steady 128; Call 6: disconnect -> STOP (1)
+         (_ (b-aa-mock-set mi 1 40))
+         (c4 (b-aa-cb-rt ctx spk 128))
+         (_ (b-aa-mock-set mi 1 128))
+         (c5 (b-aa-cb-rt ctx spk 128))
+         (_ (b-aa-mock-set mi 6 1))
+         (c6 (b-aa-cb-rt ctx spk 128))
+         (e5 (chk (and (zeros? c4 c5) (fx= c6 1) (fx= (b-aa-td-req ctx) 1)) "aa calls 4..6 + teardown"))
+         (_ (b-aa-acct acct a13))
+         (handoff (ffi-read-i64 a13 0))
+         (zero-f (ffi-read-i64 a13 32)) (rep-f (ffi-read-i64 a13 40))
+         (drop-f (ffi-read-i64 a13 48)) (disc-f (ffi-read-i64 a13 56))
+         (resync-ev (ffi-read-i64 a13 64)) (xrun-sum (ffi-read-i64 a13 72))
+         (r-delta (fx- (b-aa-mock-get mi 0) r-start))
+         (rhs (fx- (fx- (fx- (fx+ (fx+ r-delta zero-f) rep-f) drop-f) disc-f) (fx- (c-fifo-avail-r cf) fifo-start)))
+         (e6 (chk (and (fx= drop-f 2) (fx= resync-ev 2) (fx= xrun-sum 2) (fx= handoff rhs))
+                  "aa accounting conservation identity"))
+         (fails (total e1 e2 e3 e4 e5 e6 (aa-stop-pair-checks ctx bad-aa slab mi cf ff sf stats obs))))
+    (if (fx= fails 0)
+      (print (cat "[PASS] test_aaudio_duplex_accounting_and_recovery (handoff=" (str handoff)
+                  " == R=" (str r-delta) "+z-d-resync-dFifo, resync=" (str resync-ev) ")"))
+      nil)
+    fails))
 
 ;; Test 3: Android AAudio Full-Duplex accounting conservation equation, xrun drain, disconnect, stop_pair.
 (def- test-aaudio-accounting () -> i64 (!io !ffi)
-  (let* ((ml-p (c-calloc 1 4))
-         (slab (b-slab-alloc 0 16000 ml-p))
-         (ml2 (ffi-read-i32 ml-p 0))
-         (cb (c-calloc 1024 4)) (fb (c-calloc 1024 4)) (sb (c-calloc 1024 4))
-         (cf (zalloc128 (b-sizeof 0))) (ff (zalloc128 (b-sizeof 0))) (sf (zalloc128 (b-sizeof 0)))
-         (mi (b-aa-mock-new 0))
-         (stats (zalloc128 (b-sizeof 1))) (acct (zalloc128 (b-sizeof 4)))
-         (ctx (zalloc128 (b-sizeof 5))) (bad-aa (zalloc128 (b-sizeof 5)))
-         (prime (c-calloc 150 4)) (spk (c-calloc 256 4))
-         (a13 (c-calloc 13 8)) (obs (c-calloc 1 72))
-         (fi1 (c-fifo-init cf cb 1024 1)) (fi2 (c-fifo-init ff fb 1024 1)) (fi3 (c-fifo-init sf sb 1024 1))
-         (init-ok (and (not (= slab 0)) (not (= mi 0)) (not (= bad-aa 0)) (not (= ctx 0))
-                       (not (= stats 0)) (not (= acct 0)) (not (= prime 0)) (not (= spk 0))
-                       (not (= a13 0)) (not (= obs 0))
-                       (fx= fi1 0) (fx= fi2 0) (fx= fi3 0)
-                       (fx= (b-aa-init ctx slab 16000 512 1 1 mi 256 64 200 cf ff sf stats acct 1) 0)))
-         (fails
-           (if (not init-ok)
-             (progn (c-free ctx) (chk nil "aa init"))
-             (let* ((_ (b-aa-mock-set mi 1 400))
-                    (_ (fill-f32 prime 0 150 0.05))
-                    (e1 (chk (fx= (c-fifo-push cf prime 150) 150) "aa prime push"))
-                    (fifo-start (c-fifo-avail-r cf))
-                    (r-start (b-aa-mock-get mi 0))
-                    ;; Calls 0..1: high-water drop
-                    (e2 (chk (and (fx= (b-aa-cb-rt ctx spk 128) 0) (fx= (b-aa-cb-rt ctx spk 128) 0)) "aa calls 0..1"))
-                    ;; Call 2: xrun=1 + mid-drain rise to 2; avail=500 > 256
-                    (_ (b-aa-mock-set mi 1 500)) (_ (b-aa-mock-set mi 3 1)) (_ (b-aa-mock-set mi 5 2))
-                    (e3 (chk (fx= (b-aa-cb-rt ctx spk 128) 0) "aa call 2 xrun"))
-                    ;; Call 3: xrun=2 drain
-                    (_ (b-aa-mock-set mi 1 60))
-                    (e4 (chk (fx= (b-aa-cb-rt ctx spk 128) 0) "aa call 3 xrun2"))
-                    ;; Call 4: short read 40; Call 5: steady 128; Call 6: disconnect -> STOP (1)
-                    (_ (b-aa-mock-set mi 1 40))
-                    (c4 (b-aa-cb-rt ctx spk 128))
-                    (_ (b-aa-mock-set mi 1 128))
-                    (c5 (b-aa-cb-rt ctx spk 128))
-                    (_ (b-aa-mock-set mi 6 1))
-                    (c6 (b-aa-cb-rt ctx spk 128))
-                    (e5 (chk (and (fx= c4 0) (fx= c5 0) (fx= c6 1) (fx= (b-aa-td-req ctx) 1)) "aa calls 4..6 + teardown"))
-                    (_ (b-aa-acct acct a13))
-                    (handoff (ffi-read-i64 a13 0))
-                    (zero-f (ffi-read-i64 a13 32)) (rep-f (ffi-read-i64 a13 40))
-                    (drop-f (ffi-read-i64 a13 48)) (disc-f (ffi-read-i64 a13 56))
-                    (resync-ev (ffi-read-i64 a13 64)) (xrun-sum (ffi-read-i64 a13 72))
-                    (fifo-end (c-fifo-avail-r cf))
-                    (r-delta (fx- (b-aa-mock-get mi 0) r-start))
-                    (rhs (fx- (fx- (fx- (fx+ (fx+ r-delta zero-f) rep-f) drop-f) disc-f) (fx- fifo-end fifo-start)))
-                    (e6 (chk (and (fx= drop-f 2) (fx= resync-ev 2) (fx= xrun-sum 2) (fx= handoff rhs))
-                             "aa accounting conservation identity"))
-                    (e7 (chk (fx= (b-aa-init bad-aa slab 16000 512 4294967295 3 mi 256 0 0 cf ff sf stats (ffi-null-ptr) 0) -1) "aa H1 wrap"))
-                    (sp-bad (b-aa-stop-pair ctx 0 0 0 obs))
-                    ;; A missing close operation fails before the producer pauses, and the retry stays fatal.
-                    (e8 (chk (and (fx= sp-bad -4) (= (stop-u obs 0) 0) (= (stop-u obs 3) ctx)
-                                  (= (stop-u obs 4) 0) (= (stop-u obs 5) 8738) (= (stop-u obs 6) 0)
-                                  (fx= (stop-i obs 0) -3) (fx= (stop-i obs 1) 1) (fx= (stop-i obs 2) 1))
-                             "aa H2 null close fail closed"))
-                    ;; Paired manager teardown with owned=1 frees ctx on success; clean up if it stayed active.
-                    (sp-ok (b-aa-stop-pair ctx 1 1 0 obs))
-                    (e9 (chk (and (fx= sp-ok 0) (close-order-p obs) (= (stop-u obs 3) 0)
-                                  (= (stop-u obs 4) 0) (= (stop-u obs 5) 0) (fx= (stop-i obs 0) 0)
-                                  (fx= (stop-i obs 1) 0) (fx= (stop-i obs 2) 0) (fx= (stop-i obs 3) 0))
-                             "aa stop_pair closes output then input"))
-                    (_ (if (= (stop-u obs 3) ctx) (progn (c-aa-destroy ctx) (c-free ctx)) nil))
-                    (f (fx+ (fx+ e1 (fx+ e2 e3)) (fx+ (fx+ e4 e5) (fx+ (fx+ e6 e7) (fx+ e8 e9))))))
-               (if (fx= f 0)
-                 (print (cat "[PASS] test_aaudio_duplex_accounting_and_recovery (handoff=" (str handoff)
-                             " == R=" (str r-delta) "+z-d-resync-dFifo, resync=" (str resync-ev) ")"))
-                 nil)
-               f))))
-    (if (not (= slab 0)) (b-slab-free 0 slab ml2) nil)
-    (c-free obs) (c-free a13) (c-free spk) (c-free prime)
-    (c-free bad-aa) (c-free acct) (c-free stats) (c-free mi)
-    (c-free sf) (c-free ff) (c-free cf) (c-free sb) (c-free fb) (c-free cb) (c-free ml-p)
-    (if (fx= fails 0) 0 1)))
+  (with-duplex slab cf ff sf ready
+    (with-mem ((mi (b-aa-mock-new 0)) (stats (b-new 1)) (acct (b-new 4)) (bad-aa (b-new 5))
+               (prime 150 4) (spk 256 4) (a13 13 8) (obs 1 72))
+      (let* ((ctx (b-new 5))
+             ;; Every buffer is checked before the context opens, so a failed allocation stops here with nothing to undo.
+             (ok (and ready (live? mi bad-aa ctx stats acct prime spk a13 obs)
+                      (zeros? (b-aa-init ctx slab 16000 512 1 1 mi 64 200 cf ff sf stats acct 1)))))
+        (if ok (if (fx= (aa-accounting-checks ctx bad-aa slab mi cf ff sf stats acct prime spk a13 obs) 0) 0 1)
+          (progn (c-free ctx) (chk nil "aa init")))))))
 
 ;; Loop n callbacks on AAudio duplex context.
 (def- aa-cb-loop ((ctx int) (spk int) (i i64) (n i64)) -> bool !ffi
@@ -502,67 +498,48 @@
     ((fx= (b-aa-cb-rt ctx spk 128) 0) (aa-cb-loop ctx spk (fx+ i 1) n))
     (t nil)))
 
+;; True when 128-frame AAudio init rejects this rate, watermark pair and FIFO triple.
+(def- aa-init-rejects ((ctx int) (slab int) (mi int) (sr i64) (lo i64) (hi i64) (cf int) (ff int) (sf int)) -> bool !ffi
+  (rejected? (b-aa-init ctx slab sr 128 1 1 mi lo hi cf ff sf 0 0 0)))
+
 ;; Test 4: AAudio duplex hardening (overread clamp, drain bound, account reads during callbacks, init guards).
 (def- test-aaudio-hardening () -> i64 (!io !ffi)
-  (let* ((ml-p (c-calloc 1 4))
-         (slab (b-slab-alloc 0 16000 ml-p))
-         (ml (ffi-read-i32 ml-p 0))
-         (cb (c-calloc 1024 4)) (fb (c-calloc 1024 4)) (sb (c-calloc 1024 4))
-         (cf (zalloc128 (b-sizeof 0))) (ff (zalloc128 (b-sizeof 0))) (sf (zalloc128 (b-sizeof 0)))
-         (uf (zalloc128 (b-sizeof 0)))
-         (mi (b-aa-mock-new 1))
-         (bad (zalloc128 (b-sizeof 5))) (ctx (zalloc128 (b-sizeof 5)))
-         (acct (zalloc128 (b-sizeof 4))) (a13 (c-calloc 13 8)) (spk (c-calloc 128 4))
-         (nilp (ffi-null-ptr))
-         (fi1 (c-fifo-init cf cb 1024 1)) (fi2 (c-fifo-init ff fb 1024 1)) (fi3 (c-fifo-init sf sb 1024 1))
-         (setup-ok (and (not (= slab 0)) (not (= mi 0)) (not (= uf 0)) (not (= bad 0)) (not (= ctx 0))
-                        (not (= acct 0)) (not (= a13 0)) (fx= fi1 0) (fx= fi2 0) (fx= fi3 0)))
-         (fails
-           (if (not setup-ok)
-             (chk nil "aa hardening setup")
-             (let* ((_ (b-make-bad-fifo uf 0 cb))
-                    (_ (b-aa-mock-set mi 7 512))
-                    (e0 (chk (and (fx= (b-aa-init bad slab 0 128 1 1 mi 256 0 0 cf ff sf nilp nilp 0) -1)
-                                  (fx= (b-aa-init bad slab 16000 128 1 1 mi 256 0 0 cf cf sf nilp nilp 0) -1)
-                                  (fx= (b-aa-init bad slab 16000 128 1 1 mi 256 0 0 uf ff sf nilp nilp 0) -1)
-                                  (fx= (b-aa-init bad slab 16000 128 1 1 mi 256 200 100 cf ff sf nilp nilp 0) -1)
-                                  (fx= (b-aa-init bad slab 16000 128 1 1 mi 256 0 2048 cf ff sf nilp nilp 0) -1)) "aa hardening bad inits"))
-                    (ctx-ok (fx= (b-aa-init ctx slab 16000 128 1 1 mi 256 0 0 cf ff sf nilp acct 1) 0)))
-               (if (not ctx-ok)
-                 (fx+ e0 (chk nil "aa hardening init"))
-                 (let* ((rth (b-acct-start acct 4))
-                        (_ (b-aa-mock-set mi 3 1))
-                        (e2 (chk (and (not (= rth 0)) (fx= (b-aa-cb-rt ctx spk 128) 0)) "aa hardening xrun cb"))
-                        (_ (b-aa-acct acct a13))
-                        (e3 (chk (and (fx= (b-aa-mock-get mi 1) 3) (= (ffi-read-u64 a13 56) 384)) "aa overread clamp 3 calls / 384 disc"))
-                        (e4 (chk (aa-cb-loop ctx spk 0 64) "aa 64 callbacks"))
-                        ;; An input that gives one frame per call and never runs dry: the drain stops after 16 reads, plus one read for the block
-                        (_ (b-aa-mock-set mi 7 1)) (c0 (b-aa-mock-get mi 1)) (_ (b-aa-mock-set mi 4 1))
-                        (e5 (chk (and (fx= (b-aa-cb-rt ctx spk 128) 0) (fx= (fx- (b-aa-mock-get mi 1) c0) 17)) "aa drain stops after 16 reads"))
-                        (_ (if (not (= rth 0)) (b-acct-stop rth) nil))
-                        (_ (c-aa-destroy ctx)))
-                   (fx+ e0 (fx+ e2 (fx+ e3 (fx+ e4 e5))))))))))
-    (if (not (= slab 0)) (b-slab-free 0 slab ml) nil)
-    (c-free spk) (c-free a13) (c-free acct) (c-free ctx) (c-free bad) (c-free mi)
-    (c-free uf) (c-free sf) (c-free ff) (c-free cf) (c-free sb) (c-free fb) (c-free cb) (c-free ml-p)
-    (if (fx= fails 0)
-      (progn (print "[PASS] test_aaudio_duplex_hardening (overread clamp, drain bound, account reads during callbacks, init guards)") 0)
-      1)))
+  (with-duplex slab cf ff sf ready
+    (with-mem ((uf (b-new 0)) (mi (b-aa-mock-new 1)) ((bad ctx) (b-new 5)) (acct (b-new 4)) (a13 13 8) (spk 128 4))
+      (suite-status
+        (if (not (and ready (live? mi uf bad ctx acct a13)))
+          (chk nil "aa hardening setup")
+          (let* ((_ (b-make-bad-fifo uf 0 a13))
+                 (_ (b-aa-mock-set mi 7 512))
+                 (e0 (chk (and (aa-init-rejects bad slab mi 0 0 0 cf ff sf) (aa-init-rejects bad slab mi 16000 0 0 cf cf sf)
+                               (aa-init-rejects bad slab mi 16000 0 0 uf ff sf) (aa-init-rejects bad slab mi 16000 200 100 cf ff sf)
+                               (aa-init-rejects bad slab mi 16000 0 2048 cf ff sf)) "aa hardening bad inits")))
+            (if (not (zeros? (b-aa-init ctx slab 16000 128 1 1 mi 0 0 cf ff sf 0 acct 1)))
+              (fx+ e0 (chk nil "aa hardening init"))
+              (let* ((rth (b-acct-start acct 4))
+                     (_ (b-aa-mock-set mi 3 1))
+                     (e2 (chk (and (live? rth) (fx= (b-aa-cb-rt ctx spk 128) 0)) "aa hardening xrun cb"))
+                     (_ (b-aa-acct acct a13))
+                     (e3 (chk (and (fx= (b-aa-mock-get mi 1) 3) (= (ffi-read-u64 a13 56) 384)) "aa overread clamp 3 calls / 384 disc"))
+                     (e4 (chk (aa-cb-loop ctx spk 0 64) "aa 64 callbacks"))
+                     ;; An input that gives one frame per call and never runs dry: the drain stops after 16 reads, plus one read for the block
+                     (_ (b-aa-mock-set mi 7 1)) (c0 (b-aa-mock-get mi 1)) (_ (b-aa-mock-set mi 4 1))
+                     (e5 (chk (and (fx= (b-aa-cb-rt ctx spk 128) 0) (fx= (fx- (b-aa-mock-get mi 1) c0) 17)) "aa drain stops after 16 reads")))
+                (if (live? rth) (b-acct-stop rth) nil)
+                (c-aa-destroy ctx)
+                (total e0 e2 e3 e4 e5)))))
+        "test_aaudio_duplex_hardening (overread clamp, drain bound, account reads during callbacks, init guards)"))))
 
 ;; Helper checking all 5 malformed FIFOs rejected in all AA/CA slots.
 (def- check-malformed-fifos ((i i64) (slab int) (mi int) (cap int) (bad-ctx int) (bad-ca int)
                               (cf int) (ff int) (sf int) (bf int) (bk int)) -> bool !ffi
-  (if (fx> i 5)
-    t
-    (let ((nilp (ffi-null-ptr)))
-      (b-make-bad-fifo bf i bk)
-      (if (and (fx= (b-aa-init bad-ctx slab 16000 128 1 1 mi 256 0 0 bf ff sf nilp nilp 0) -1)
-               (fx= (b-aa-init bad-ctx slab 16000 128 1 1 mi 256 0 0 cf bf sf nilp nilp 0) -1)
-               (fx= (b-aa-init bad-ctx slab 16000 128 1 1 mi 256 0 0 cf ff bf nilp nilp 0) -1)
-               (fx= (b-ca-init bad-ca 0 slab 16000 512 1 1 1 1 cap ff bf nilp nilp) -1)
-               (fx= (b-ca-init bad-ca 0 slab 16000 512 1 1 1 1 cap bf sf nilp nilp) -1))
-        (check-malformed-fifos (fx+ i 1) slab mi cap bad-ctx bad-ca cf ff sf bf bk)
-        nil))))
+  (or (fx> i 5)
+      (progn
+        (b-make-bad-fifo bf i bk)
+        (and (aa-init-rejects bad-ctx slab mi 16000 0 0 bf ff sf) (aa-init-rejects bad-ctx slab mi 16000 0 0 cf bf sf)
+             (aa-init-rejects bad-ctx slab mi 16000 0 0 cf ff bf)
+             (rejected? (b-ca-init bad-ca 0 slab 16000 1 1 cap ff bf 0 0) (b-ca-init bad-ca 0 slab 16000 1 1 cap bf sf 0 0))
+             (check-malformed-fifos (fx+ i 1) slab mi cap bad-ctx bad-ca cf ff sf bf bk)))))
 
 ;; 40-iteration alternating loop exercising all 12 AAudio accounting counters under concurrent reader.
 (def- pin-40-loop ((ctx int) (mi int) (cf int) (prime int) (spk int) (it i64)) -> bool !ffi
@@ -590,56 +567,34 @@
 ;; in the Alien-S leaves, which carry no TSan hooks. The two-thread race in aaudio_duplex_leaf_s_test.aln checks
 ;; that the duplex leaf's adds are atomic.
 (def- test-duplex-guard-pins () -> i64 (!io !ffi)
-  (let* ((ml-p (c-calloc 1 4))
-         (slab (b-slab-alloc 0 16000 ml-p))
-         (ml (ffi-read-i32 ml-p 0))
-         (cb (c-calloc 1024 4)) (fb (c-calloc 1024 4)) (sb (c-calloc 1024 4))
-         (sb2 (c-calloc 256 4)) (bk (c-calloc 1024 4)) (t4 (c-calloc 4 4))
-         (cf (zalloc128 (b-sizeof 0))) (ff (zalloc128 (b-sizeof 0))) (sf (zalloc128 (b-sizeof 0)))
-         (sf2 (zalloc128 (b-sizeof 0))) (cf2 (zalloc128 (b-sizeof 0))) (bf (zalloc128 (b-sizeof 0)))
-         (mi (b-aa-mock-new 2)) (cap (c-calloc 2 4))
-         (bad-ctx (zalloc128 (b-sizeof 5))) (bad-ca (zalloc128 (b-sizeof 3))) (ctx (zalloc128 (b-sizeof 5)))
-         (acct (zalloc128 (b-sizeof 4))) (a13 (c-calloc 13 8)) (spk (c-calloc 128 4)) (prime (c-calloc 400 4))
-         (nilp (ffi-null-ptr))
-         (fi1 (c-fifo-init cf cb 1024 1)) (fi2 (c-fifo-init ff fb 1024 1)) (fi3 (c-fifo-init sf sb 1024 1))
-         (fi4 (c-fifo-init sf2 sb2 256 1)) (fi5 (c-fifo-init cf2 bk 512 2))
-         (setup-ok (and (not (= slab 0)) (not (= mi 0)) (not (= bf 0)) (not (= bad-ctx 0)) (not (= bad-ca 0))
-                        (not (= ctx 0)) (not (= cap 0)) (not (= t4 0)) (not (= bk 0))
-                        (not (= acct 0)) (not (= a13 0))
-                        (fx= fi1 0) (fx= fi2 0) (fx= fi3 0) (fx= fi4 0) (fx= fi5 0)))
-         (fails
-           (if (not setup-ok)
-             (chk nil "pin setup")
-             (let* ((_ (b-make-bad-fifo bf 1 bk))
-                    (e0 (chk (and (fx= (c-fifo-push bf t4 4) 0) (fx= (c-fifo-pop bf t4 4) 0)
-                                  (fx= (c-fifo-init nilp bk 512 1) -1) (fx= (c-fifo-init bf nilp 512 1) -1)
-                                  (fx= (c-fifo-init bf bk 1 1) -1) (fx= (c-fifo-init bf bk 1000 1) -1)
-                                  (fx= (c-fifo-init bf bk 512 0) -1) (fx= (c-fifo-init bf bk 512 33) -1)) "pin fifo init/null-buf"))
-                    (_ (b-aa-mock-set mi 7 -1))
-                    (e1 (chk (and (fx= (b-aa-init bad-ctx slab 16000 128 1 1 mi 256 0 0 cf ff cf nilp nilp 0) -1)
-                                  (fx= (b-aa-init bad-ctx slab 16000 128 1 1 mi 256 0 0 cf ff ff nilp nilp 0) -1)
-                                  (fx= (b-aa-init bad-ctx slab 16000 128 1 1 mi 256 0 0 cf2 ff sf nilp nilp 0) -1)
-                                  (fx= (b-aa-init bad-ctx slab 16000 128 1 1 mi 256 2048 0 cf ff sf nilp nilp 0) -1)
-                                  (fx= (b-aa-init bad-ctx slab 16000 128 1 1 mi 256 100 300 cf ff sf nilp nilp 0) 0)) "pin aliasing + wm"))
-                    (_ (c-aa-destroy bad-ctx))
-                    (e2 (chk (check-malformed-fifos 1 slab mi cap bad-ctx bad-ca cf ff sf bf bk) "pin 5 malformed FIFOs"))
-                    (ctx-ok (fx= (b-aa-init ctx slab 16000 128 1 1 mi 256 100 300 cf ff sf2 nilp acct 1) 0)))
-               (if (not ctx-ok)
-                 (fx+ (fx+ e0 e1) (fx+ e2 (chk nil "pin 12-counter init")))
-                 (let* ((rth (b-acct-start acct 12))
-                        (e4 (chk (and (not (= rth 0)) (pin-40-loop ctx mi cf prime spk 0)) "pin 40-iter loop"))
-                        (_ (if (not (= rth 0)) (b-acct-stop rth) nil))
-                        (_ (b-aa-acct acct a13))
-                        (e5 (chk (check-12-nonzero a13 0) "pin all 12 counters > 0"))
-                        (_ (c-aa-destroy ctx)))
-                   (fx+ (fx+ e0 e1) (fx+ e2 (fx+ e4 e5))))))))
-         (_ (if (not (= slab 0)) (b-slab-free 0 slab ml) nil)))
-    (c-free prime) (c-free spk) (c-free a13) (c-free acct) (c-free ctx) (c-free bad-ca) (c-free bad-ctx)
-    (c-free cap) (c-free mi) (c-free bf) (c-free cf2) (c-free sf2) (c-free sf) (c-free ff) (c-free cf)
-    (c-free t4) (c-free bk) (c-free sb2) (c-free sb) (c-free fb) (c-free cb) (c-free ml-p)
-    (if (fx= fails 0)
-      (progn (print "[PASS] test_duplex_guard_pins (aliasing, malformed FIFOs, watermark bounds, 12 counters move under a concurrent reader)") 0)
-      1)))
+  (with-duplex slab cf ff sf ready
+    (with-mem ((sb2 256 4) (bk 1024 4) (t4 4 4) ((sf2 cf2 bf) (b-new 0)) (mi (b-aa-mock-new 2)) (cap 2 4)
+               ((bad-ctx ctx) (b-new 5)) (bad-ca (b-new 3)) (acct (b-new 4)) (a13 13 8) (spk 128 4) (prime 400 4))
+      (suite-status
+        (if (not (and ready (live? mi bf bad-ctx bad-ca ctx cap t4 bk acct a13)
+                      (zeros? (c-fifo-init sf2 sb2 256 1) (c-fifo-init cf2 bk 512 2))))
+          (chk nil "pin setup")
+          (let* ((_ (b-make-bad-fifo bf 1 bk))
+                 (e0 (chk (and (zeros? (c-fifo-push bf t4 4) (c-fifo-pop bf t4 4))
+                               (rejected? (c-fifo-init 0 bk 512 1) (c-fifo-init bf 0 512 1) (c-fifo-init bf bk 1 1)
+                                          (c-fifo-init bf bk 1000 1) (c-fifo-init bf bk 512 0) (c-fifo-init bf bk 512 33)))
+                          "pin fifo init/null-buf"))
+                 (_ (b-aa-mock-set mi 7 -1))
+                 (e1 (chk (and (aa-init-rejects bad-ctx slab mi 16000 0 0 cf ff cf) (aa-init-rejects bad-ctx slab mi 16000 0 0 cf ff ff)
+                               (aa-init-rejects bad-ctx slab mi 16000 0 0 cf2 ff sf) (aa-init-rejects bad-ctx slab mi 16000 2048 0 cf ff sf)
+                               (zeros? (b-aa-init bad-ctx slab 16000 128 1 1 mi 100 300 cf ff sf 0 0 0))) "pin aliasing + wm"))
+                 (_ (c-aa-destroy bad-ctx))
+                 (e2 (chk (check-malformed-fifos 1 slab mi cap bad-ctx bad-ca cf ff sf bf bk) "pin 5 malformed FIFOs")))
+            (if (not (zeros? (b-aa-init ctx slab 16000 128 1 1 mi 100 300 cf ff sf2 0 acct 1)))
+              (total e0 e1 e2 (chk nil "pin 12-counter init"))
+              (let* ((rth (b-acct-start acct 12))
+                     (e4 (chk (and (live? rth) (pin-40-loop ctx mi cf prime spk 0)) "pin 40-iter loop"))
+                     (_ (if (live? rth) (b-acct-stop rth) nil))
+                     (_ (b-aa-acct acct a13))
+                     (e5 (chk (check-12-nonzero a13 0) "pin all 12 counters > 0")))
+                (c-aa-destroy ctx)
+                (total e0 e1 e2 e4 e5)))))
+        "test_duplex_guard_pins (aliasing, malformed FIFOs, watermark bounds, 12 counters move under a concurrent reader)"))))
 
 ;; H3 drift loop: 10 callbacks, feeding +160 frames each (first cb=64, rest=128).
 (def- h3-drift-loop ((ctx int) (mi int) (spk int) (k i64)) -> bool !ffi
@@ -653,62 +608,37 @@
 
 ;; Test 6: H3 drift drop, M2 non-disconnect fault, M5 stats + non-owned ctx + paused prod_gate.
 (def- test-h3-m2-m5 () -> i64 (!io !ffi)
-  (let* ((ml-p (c-calloc 1 4))
-         (slab (b-slab-alloc 0 16000 ml-p))
-         (ml (ffi-read-i32 ml-p 0))
-         (cb (c-calloc 1024 4)) (fb (c-calloc 1024 4)) (sb (c-calloc 1024 4))
-         (cf (zalloc128 (b-sizeof 0))) (ff (zalloc128 (b-sizeof 0))) (sf (zalloc128 (b-sizeof 0)))
-         (mi (b-aa-mock-new 0))
-         (stats (zalloc128 (b-sizeof 1))) (dstats (zalloc128 (b-sizeof 2)))
-         (acct (zalloc128 (b-sizeof 4))) (ctx (zalloc128 (b-sizeof 5))) (ca-ctx (zalloc128 (b-sizeof 3)))
-         (cap (c-calloc 2 4)) (spk (c-calloc 256 4))
-         (a13 (c-calloc 13 8)) (s3 (c-calloc 3 8))
-         (obs (c-calloc 1 72))
-         (fi1 (c-fifo-init cf cb 1024 1)) (fi2 (c-fifo-init ff fb 1024 1)) (fi3 (c-fifo-init sf sb 1024 1))
-         (_ (c-shim-stats-init stats))
-         (e0 (chk (and (fx= fi1 0) (fx= fi2 0) (fx= fi3 0)
-                       (fx= (b-aa-init ctx slab 16000 512 1 1 mi 256 32 180 cf ff sf stats acct 1) 0)) "h3m2m5 init"))
-         (e1 (chk (h3-drift-loop ctx mi spk 0) "h3 10 drift cbs"))
-         (_ (b-aa-acct acct a13))
-         (_ (b-shim-stats stats s3))
-         (e2 (chk (and (> (ffi-read-u64 a13 48) 0)
-                       (= (ffi-read-u64 s3 0) (fx+ 64 (fx* 9 128)))
-                       (= (ffi-read-u64 s3 8) 64) (= (ffi-read-u64 s3 16) 128)) "h3 drop + m5 aa stats"))
-         ;; M2: non-disconnect ADSP_AA_ERR_INVALID_STATE (-895)
-         (_ (b-aa-mock-set mi 0 1)) (_ (b-aa-mock-set mi 7 -895))
-         (c-err (b-aa-cb-rt ctx spk 128))
-         (_ (b-aa-acct acct a13))
-         (e3 (chk (and (fx= c-err 1) (fx= (b-aa-td-req ctx) 1) (= (ffi-read-u64 a13 96) 1)) "m2 non-disconn fault"))
-         ;; M5: non-owned ctx (owned=0) must NOT be freed by stop_pair; prod_gate must be paused (0).
-         (sp-rc (b-aa-stop-pair ctx 0 1 0 obs))
-         (e4 (chk (and (fx= sp-rc 0) (close-order-p obs) (= (stop-u obs 3) 0)
-                       (= (stop-u obs 4) 0) (= (stop-u obs 5) 0) (fx= (stop-i obs 0) 0)
-                       (fx= (stop-i obs 1) 0) (fx= (stop-i obs 2) 0) (fx= (stop-i obs 3) 0))
-                  "m5 non-owned stop_pair + prod_gate"))
-         (_ (if (= (stop-u obs 3) ctx) (c-aa-destroy ctx) nil))
-         ;; M5: CoreAudio duplex updates frames_rendered=256, min=64, max=192.
-         (_ (c-shim-stats-init stats))
-         (_ (c-fifo-reset ff)) (_ (c-fifo-reset sf))
-         (e5 (chk (and (fx= (b-ca-init ca-ctx 0 slab 16000 512 1 1 1 1 cap ff sf stats dstats) 0)
-                       (fx= (b-ca-render-rt ca-ctx 0.0 1 64 spk 1024) 0)
-                       (fx= (b-ca-render-rt ca-ctx 64.0 1 192 spk 1024) 0)) "m5 ca render 64+192"))
-         (_ (b-shim-stats stats s3))
-         (e6 (chk (and (= (ffi-read-u64 s3 0) 256) (= (ffi-read-u64 s3 8) 64) (= (ffi-read-u64 s3 16) 192)) "m5 ca stats"))
-         (_ (c-ca-destroy ca-ctx))
-         (_ (b-slab-free 0 slab ml))
-         (fails (fx+ (fx+ (fx+ e0 e1) (fx+ e2 e3)) (fx+ e4 (fx+ e5 e6)))))
-    (c-free obs) (c-free s3) (c-free a13) (c-free spk) (c-free cap)
-    (c-free ca-ctx) (c-free ctx) (c-free acct) (c-free dstats) (c-free stats) (c-free mi)
-    (c-free sf) (c-free ff) (c-free cf) (c-free sb) (c-free fb) (c-free cb) (c-free ml-p)
-    (if (fx= fails 0)
-      (progn (print "[PASS] test_duplex_h3_m2_m5_regressions (H3 drift drop, M2 non-disconn fault, M5 stats+ownership+gate)") 0)
-      1)))
+  (with-duplex slab cf ff sf ready
+    (with-mem ((mi (b-aa-mock-new 0)) (stats (b-new 1)) (dstats (b-new 2)) (acct (b-new 4)) (ctx (b-new 5)) (ca-ctx (b-new 3))
+               (cap 2 4) (spk 256 4) (a13 13 8) (obs 1 72))
+      (c-shim-stats-init stats)
+      (let* ((e0 (chk (and ready (zeros? (b-aa-init ctx slab 16000 512 1 1 mi 32 180 cf ff sf stats acct 1))) "h3m2m5 init"))
+             (e1 (chk (h3-drift-loop ctx mi spk 0) "h3 10 drift cbs"))
+             (_ (b-aa-acct acct a13))
+             (e2 (chk (and (> (ffi-read-u64 a13 48) 0) (shim-frames-p stats (fx+ 64 (fx* 9 128)) 64 128)) "h3 drop + m5 aa stats"))
+             ;; M2: non-disconnect ADSP_AA_ERR_INVALID_STATE (-895)
+             (_ (b-aa-mock-set mi 0 1)) (_ (b-aa-mock-set mi 7 -895))
+             (c-err (b-aa-cb-rt ctx spk 128))
+             (_ (b-aa-acct acct a13))
+             (e3 (chk (and (fx= c-err 1) (fx= (b-aa-td-req ctx) 1) (= (ffi-read-u64 a13 96) 1)) "m2 non-disconn fault"))
+             ;; M5: non-owned ctx (owned=0) must NOT be freed by stop_pair; prod_gate must be paused (0).
+             (e4 (chk (clean-stop-p (b-aa-stop-pair ctx 0 1 0 obs) obs) "m5 non-owned stop_pair + prod_gate"))
+             (_ (if (= (stop-u obs 3) ctx) (c-aa-destroy ctx) nil))
+             ;; M5: CoreAudio duplex updates frames_rendered=256, min=64, max=192.
+             (_ (c-shim-stats-init stats))
+             (_ (c-fifo-reset ff)) (_ (c-fifo-reset sf))
+             (e5 (chk (zeros? (b-ca-init ca-ctx 0 slab 16000 1 1 cap ff sf stats dstats)
+                              (b-ca-render-rt ca-ctx 0.0 1 64 spk 1024) (b-ca-render-rt ca-ctx 64.0 1 192 spk 1024)) "m5 ca render 64+192"))
+             (e6 (chk (shim-frames-p stats 256 64 192) "m5 ca stats")))
+        (c-ca-destroy ca-ctx)
+        (suite-status (total e0 e1 e2 e3 e4 e5 e6)
+          "test_duplex_h3_m2_m5_regressions (H3 drift drop, M2 non-disconn fault, M5 stats+ownership+gate)")))))
 
 ;; Open a fresh 128-frame AAudio duplex context over reset FIFOs, or return null.
 (def- aa-teardown-ctx ((slab int) (mi int) (cf int) (ff int) (sf int) (stats int) (acct int)) -> int !ffi
   (c-fifo-reset cf) (c-fifo-reset ff) (c-fifo-reset sf)
   (let ((ctx (zalloc128 (b-sizeof 5))))
-    (if (and (not (= ctx 0)) (fx= (b-aa-init ctx slab 16000 128 1 1 mi 256 0 0 cf ff sf stats acct 1) 0))
+    (if (and (live? ctx) (zeros? (b-aa-init ctx slab 16000 128 1 1 mi 0 0 cf ff sf stats acct 1)))
       ctx
       (progn (c-free ctx) 0))))
 
@@ -716,6 +646,11 @@
 ;; as a failed check instead of trapping on the next allocation.
 (def- rt-restore ((inside i64)) -> i64 !ffi
   (progn (if (fx= inside 1) (b-rt-scope 0)) 0))
+
+;; The shim counters: admitted callbacks, held rejections, rendered frames and the smallest callback.
+(def- aa-counts-p ((stats int) (admitted i64) (held i64) (rendered i64) (min-cb i64)) -> bool !ffi
+  (and (= (ffi-read-u64 stats 0) admitted) (= (ffi-read-u64 stats 24) held)
+       (= (ffi-read-u64 stats 72) rendered) (fx= (ffi-read-u32 stats 88) min-cb)))
 
 ;; Empty callbacks must leave the gate and the RT scope exactly as they found
 ;; them. Gate bits are B=1, C=2 and GAP=4, and the fixture starts untouched.
@@ -729,30 +664,24 @@
          (_ (rt-restore rt1))
          (_ (b-aa-acct acct a13))
          (e1 (chk (and (fx= word0 4) (fx= rc-empty1 0) (fx= (b-gate-word ctx) 4) (fx= rt1 rt0)
-                       (= (ffi-read-f32 spk 0) 0.75) (= (ffi-read-f32 spk 508) 0.75)
-                       (= (ffi-read-u64 stats 0) 0) (= (ffi-read-u64 stats 24) 0)
-                       (= (ffi-read-u64 stats 72) 0) (fx= (ffi-read-u32 stats 88) 4294967295)
+                       (= (ffi-read-f32 spk 0) 0.75) (= (ffi-read-f32 spk 508) 0.75) (aa-counts-p stats 0 0 0 4294967295)
                        (fx= (b-aa-mock-get mi 1) 0) (fx= (ffi-read-i64 a13 0) 0))
                   "aa empty callback restores GAP and renders nothing"))
          (rc1 (b-aa-cb-rt ctx spk 128))
          (word1 (b-gate-word ctx))
          ;; Without a pending GAP the empty call must not invent one, even with no audio buffer at all.
-         (rc-empty2 (b-aa-cb-rt ctx (ffi-null-ptr) 0))
+         (rc-empty2 (b-aa-cb-rt ctx 0 0))
          (rt2 (b-rt-inside))
          (_ (rt-restore rt2))
          (_ (b-aa-acct acct a13))
-         (e2 (chk (and (fx= rc1 0) (fx= word1 0) (fx= rc-empty2 0) (fx= (b-gate-word ctx) 0) (fx= rt2 rt0)
-                       (= (ffi-read-u64 stats 0) 1) (= (ffi-read-u64 stats 24) 0)
-                       (= (ffi-read-u64 stats 72) 128) (fx= (ffi-read-u32 stats 88) 128)
+         (e2 (chk (and (zeros? rc1 word1 rc-empty2 (b-gate-word ctx)) (fx= rt2 rt0) (aa-counts-p stats 1 0 128 128)
                        (fx= (b-aa-mock-get mi 1) 1) (fx= (ffi-read-i64 a13 0) 128))
                   "aa empty null callback leaves a clean gate clean"))
          ;; The real proof that both empty calls left: the next block is admitted, not held.
-         (rc2 (b-aa-cb-rt ctx spk 128))
-         (e3 (chk (and (fx= rc2 0) (fx= (b-gate-word ctx) 0) (= (ffi-read-u64 stats 0) 2)
-                       (= (ffi-read-u64 stats 24) 0) (= (ffi-read-u64 stats 72) 256)
+         (e3 (chk (and (zeros? (b-aa-cb-rt ctx spk 128) (b-gate-word ctx)) (aa-counts-p stats 2 0 256 128)
                        (fx= (b-aa-mock-get mi 1) 2))
                   "aa callback after empty calls is admitted")))
-    (fx+ e1 (fx+ e2 e3))))
+    (total e1 e2 e3)))
 
 ;; One failed close still attempts both streams in order, keeps the failed
 ;; stream and the owned context, and turns every retry into a fatal -3.
@@ -768,50 +697,29 @@
                       (fx= (stop-i obs 0) -3) (fx= (stop-i obs 1) 1)
                       (fx= (stop-i obs 2) 0) (fx= (stop-i obs 3) 1)
                       (fx= (b-gate-word ctx) 6) (fx= (ffi-read-u32 ctx 16) 128)))
-             (_ (if (or (= (stop-u obs 3) ctx) (fx= rc -1)) (progn (c-aa-destroy ctx) (c-free ctx) 0) 0)))
+             (_ (drop-active-ctx ctx rc obs)))
         ok))))
 
 ;; Test 7: empty callbacks leave the AAudio gate, and paired teardown closes
 ;; output before input on success and on either stream's failure.
 (def- test-aaudio-teardown-gate () -> i64 (!io !ffi)
-  (let* ((ml-p (c-calloc 1 4))
-         (slab (b-slab-alloc 0 16000 ml-p))
-         (ml (ffi-read-i32 ml-p 0))
-         (cb (c-calloc 1024 4)) (fb (c-calloc 1024 4)) (sb (c-calloc 1024 4))
-         (cf (zalloc128 (b-sizeof 0))) (ff (zalloc128 (b-sizeof 0))) (sf (zalloc128 (b-sizeof 0)))
-         (mi (b-aa-mock-new 2))
-         (stats (zalloc128 (b-sizeof 1))) (acct (zalloc128 (b-sizeof 4)))
-         (a13 (c-calloc 13 8)) (obs (c-calloc 1 72)) (spk (c-calloc 128 4))
-         (fi1 (if (and (not (= cf 0)) (not (= cb 0))) (c-fifo-init cf cb 1024 1) -1))
-         (fi2 (if (and (not (= ff 0)) (not (= fb 0))) (c-fifo-init ff fb 1024 1) -1))
-         (fi3 (if (and (not (= sf 0)) (not (= sb 0))) (c-fifo-init sf sb 1024 1) -1))
-         (setup-ok (and (not (= slab 0)) (not (= mi 0)) (not (= stats 0)) (not (= acct 0))
-                        (not (= a13 0)) (not (= obs 0)) (not (= spk 0))
-                        (fx= fi1 0) (fx= fi2 0) (fx= fi3 0)))
-         (_ (if setup-ok (progn (c-shim-stats-init stats) (b-aa-mock-set mi 7 -1)) 0))
-         (ctx (if setup-ok (aa-teardown-ctx slab mi cf ff sf stats acct) 0))
-         (fails
-           (if (= ctx 0)
-             (chk nil "aa teardown gate setup")
-             (let* ((e0 (aa-empty-gate-checks ctx mi stats acct a13 spk))
-                    (sp (b-aa-stop-pair ctx 1 1 0 obs))
-                    (e1 (chk (and (fx= sp 0) (close-order-p obs) (= (stop-u obs 3) 0)
-                                  (= (stop-u obs 4) 0) (= (stop-u obs 5) 0) (fx= (stop-i obs 0) 0)
-                                  (fx= (stop-i obs 1) 0) (fx= (stop-i obs 2) 0) (fx= (stop-i obs 3) 0))
-                             "aa teardown closes output then input"))
-                    (_ (if (or (= (stop-u obs 3) ctx) (fx= sp -1)) (progn (c-aa-destroy ctx) (c-free ctx) 0) 0))
-                    ;; A failed output close must not stop the input close, and vice versa.
-                    (e2 (chk (aa-failed-close 8738 0 8738 slab mi cf ff sf stats acct obs)
-                             "aa failed output close keeps output and context"))
-                    (e3 (chk (aa-failed-close 4369 4369 0 slab mi cf ff sf stats acct obs)
-                             "aa failed input close keeps input and context")))
-               (fx+ e0 (fx+ e1 (fx+ e2 e3)))))))
-    (if (not (= slab 0)) (b-slab-free 0 slab ml) nil)
-    (c-free spk) (c-free obs) (c-free a13) (c-free acct) (c-free stats) (c-free mi)
-    (c-free sf) (c-free ff) (c-free cf) (c-free sb) (c-free fb) (c-free cb) (c-free ml-p)
-    (if (fx= fails 0)
-      (progn (print "[PASS] test_aaudio_teardown_gate (empty callbacks leave gate and RT scope, close order, failed closes)") 0)
-      1)))
+  (with-duplex slab cf ff sf ready
+    (with-mem ((mi (b-aa-mock-new 2)) (stats (b-new 1)) (acct (b-new 4)) (a13 13 8) (obs 1 72) (spk 128 4))
+      (let* ((setup-ok (and ready (live? mi stats acct a13 obs spk)))
+             (_ (if setup-ok (progn (c-shim-stats-init stats) (b-aa-mock-set mi 7 -1)) 0))
+             (ctx (if setup-ok (aa-teardown-ctx slab mi cf ff sf stats acct) 0)))
+        (suite-status
+          (if (= ctx 0)
+            (chk nil "aa teardown gate setup")
+            (let* ((e0 (aa-empty-gate-checks ctx mi stats acct a13 spk))
+                   (sp (b-aa-stop-pair ctx 1 1 0 obs))
+                   (e1 (chk (clean-stop-p sp obs) "aa teardown closes output then input")))
+              (drop-active-ctx ctx sp obs)
+              ;; A failed output close must not stop the input close, and vice versa.
+              (total e0 e1
+                (chk (aa-failed-close 8738 0 8738 slab mi cf ff sf stats acct obs) "aa failed output close keeps output and context")
+                (chk (aa-failed-close 4369 4369 0 slab mi cf ff sf stats acct obs) "aa failed input close keeps input and context"))))
+          "test_aaudio_teardown_gate (empty callbacks leave gate and RT scope, close order, failed closes)")))))
 
 ;; Exercise both real constructors for one pair, destroying each successful context.
 (def- check-pack-case ((k i64) (vt int) (slab int) (aa int) (ca int) (ops int)
@@ -828,39 +736,21 @@
 
 ;; Reject pairs (65539, 2), (3, 65538), (131075, 0) and accept control (3, 2).
 (def- test-channel-packing () -> i64 (!io !ffi)
-  (let* ((vt (c-calloc 1 144)) (slab (zalloc128 128))
-         (aa (zalloc128 (b-sizeof 5))) (ca (zalloc128 (b-sizeof 3)))
-         (ops (c-calloc 1 32))
-         (cf (zalloc128 (b-sizeof 0))) (ff (zalloc128 (b-sizeof 0))) (sf (zalloc128 (b-sizeof 0)))
-         (cb (c-calloc 64 4)) (fb (c-calloc 64 4)) (sb (c-calloc 64 4))
-         (ready (and (not (= vt 0)) (not (= slab 0)) (not (= aa 0)) (not (= ca 0)) (not (= ops 0))
-                     (fx= (c-fifo-init cf cb 64 1) 0) (fx= (c-fifo-init ff fb 64 1) 0)
-                     (fx= (c-fifo-init sf sb 64 1) 0)))
-         (fails (if ready
-                  (progn
-                    (ffi-write-ptr ops 8 (b-pack-fn 0))
-                    (fx+ (fx+ (check-pack-case 0 vt slab aa ca ops cf ff sf)
-                              (check-pack-case 1 vt slab aa ca ops cf ff sf))
-                         (fx+ (check-pack-case 2 vt slab aa ca ops cf ff sf)
-                              (check-pack-case 3 vt slab aa ca ops cf ff sf))))
-                  (chk nil "channel-count packing setup"))))
-    (c-free sb) (c-free fb) (c-free cb) (c-free sf) (c-free ff) (c-free cf)
-    (c-free ops) (c-free ca) (c-free aa) (c-free slab) (c-free vt)
-    (if (fx= fails 0)
-      (progn (print "[PASS] test_duplex_channel_packing (three bad pairs and positive control on both constructors)") 0)
-      1)))
+  (with-mem ((vt 1 144) (slab (zalloc128 128)) (aa (b-new 5)) (ca (b-new 3)) (ops 1 32) ((cf ff sf) (b-new 0)) ((cb fb sb) 64 4))
+    (suite-status
+      (if (and (live? vt slab aa ca ops)
+               (zeros? (c-fifo-init cf cb 64 1) (c-fifo-init ff fb 64 1) (c-fifo-init sf sb 64 1)))
+        (progn
+          (ffi-write-ptr ops 8 (b-pack-fn 0))
+          (total (check-pack-case 0 vt slab aa ca ops cf ff sf) (check-pack-case 1 vt slab aa ca ops cf ff sf)
+                 (check-pack-case 2 vt slab aa ca ops cf ff sf) (check-pack-case 3 vt slab aa ca ops cf ff sf)))
+        (chk nil "channel-count packing setup"))
+      "test_duplex_channel_packing (three bad pairs and positive control on both constructors)")))
 
 ;; Run all eight certification suites with the linked native adapters.
 (def main () -> i64 (!io !ffi)
   (if (fx= (b-setup (if (= (c-getenv "ALIEN_DUPLEX_REQUIRE_RT") 0) 0 1)) 0)
     (chk nil "initialize native vtables and requested RT interposer")
-    (let* ((pack (test-channel-packing))
-           (f1 (test-spsc-fifo-stress))
-           (f2 (test-coreaudio-duplex))
-           (f3 (test-aaudio-accounting))
-           (f4 (test-aaudio-hardening))
-           (f5 (test-duplex-guard-pins))
-           (f6 (test-h3-m2-m5))
-           (f7 (test-aaudio-teardown-gate))
-           (tot (fx+ pack (fx+ (fx+ f1 f2) (fx+ (fx+ f3 f4) (fx+ (fx+ f5 f6) f7))))))
-      (if (fx= tot 0) (progn (print "ALL DUPLEX SHIM TESTS PASSED!") 0) 1))))
+    (let ((fails (total (test-channel-packing) (test-spsc-fifo-stress) (test-coreaudio-duplex) (test-aaudio-accounting)
+                        (test-aaudio-hardening) (test-duplex-guard-pins) (test-h3-m2-m5) (test-aaudio-teardown-gate))))
+      (if (fx= fails 0) (progn (print "ALL DUPLEX SHIM TESTS PASSED!") 0) 1))))
