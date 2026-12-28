@@ -4,16 +4,16 @@
 ;;; Verifies all 3 freestanding Typed Alien-S leaf modules under ext/ml/kernels/:
 ;;;   - rt_w8a_cublas_leaves_a.aln (16 exports: cuBLAS policy/ws/BMM-Ex + cuBLASLt graph lease/reap/drain/bufs)
 ;;;   - rt_w8a_cublas_leaves_b.aln (16 exports: cuBLASLt heuristic/commit/tune/sweep/desc/family/route/verb)
-;;;   - rt_w8a_cublas_leaves_c.aln (21 exports: FP8 caps/capture/pool/heur/tune/desc/bind/path + FP4 caps/desc/heur/ws/toks)
+;;;   - rt_w8a_cublas_leaves_c.aln (20 exports: FP8 caps/capture/pool/heur/tune/desc/bind/path + FP4 caps/desc/heur/ws)
 ;;;
 ;;; Gates:
 ;;;   Gate 1: Fail-closed #error on all 4 headers + alien_ml_rt.c without -DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES
 ;;;   Gate 2: Fail-closed Pure-Alien ELF64 + Mach-O 64 binary parsers (target-specific e_machine/cputype, .text
-;;;           SHT_PROGBITS, Mach-O section bounds, 32 negative mutated-object self-tests), 53/53 GLOBAL HIDDEN /
-;;;           N_PEXT, 0 UND, 0 relocs, 53/53 live production callers across 4 build configs, 0 .so dynamic leaks
-;;;   Gate 3: 53-leaf unit parity + exhaustive base-C reference differential oracles (sym_route, init policies,
+;;;           SHT_PROGBITS, Mach-O section bounds, 32 negative mutated-object self-tests), 52/52 GLOBAL HIDDEN /
+;;;           N_PEXT, 0 UND, 0 relocs, 52/52 live production callers across 4 build configs, 0 .so dynamic leaks
+;;;   Gate 3: 52-leaf unit parity + exhaustive base-C reference differential oracles (sym_route, init policies,
 ;;;           SM89/SM90/SM100 caps, launch/algo/ws plans, reclaim/drain/wrap regressions) + full-size hostile fuzz
-;;;           across ALL 53 leaves under Clang trapping-UBSan AND Valgrind Memcheck (0 errors, 0 leaks)
+;;;           across ALL 52 leaves under Clang trapping-UBSan AND Valgrind Memcheck (0 errors, 0 leaks)
 ;;;   Gate 4: Standalone runtime build (--batch w8a-cublas + w2) & live --backend cpu verification
 
 (import sh :as sh)
@@ -53,16 +53,16 @@
         "w8a_lt_heur_query_plan" "w8a_lt_heur_scan" "w8a_lt_hot_tune_step" "w8a_lt_init_policy"
         "w8a_lt_sweep_init_step" "w8a_lt_sym_route_policy" "w8a_lt_verb_parse" "w8a_lt_wait_event_step"))
 
-;; Expected 21 exports of rt_w8a_cublas_leaves_c.aln.
+;; Expected 20 exports of rt_w8a_cublas_leaves_c.aln.
 (def- w8a-syms-c () -> (list str)
   (list "w8a_fp4_desc_plan" "w8a_fp4_entry_commit" "w8a_fp4_heur_scan" "w8a_fp4_init_caps"
-        "w8a_fp4_parse_tokens" "w8a_fp4_ws_select" "w8a_fp8_bind_attrs_plan" "w8a_fp8_capture_classify"
+        "w8a_fp4_ws_select" "w8a_fp8_bind_attrs_plan" "w8a_fp8_capture_classify"
         "w8a_fp8_desc_attr_plan" "w8a_fp8_ensure_scratch_plan" "w8a_fp8_exec_algo_plan" "w8a_fp8_heur_select"
         "w8a_fp8_init_caps" "w8a_fp8_pack_plan_req" "w8a_fp8_path_plan" "w8a_fp8_pick_workspace"
         "w8a_fp8_reclaim_dead" "w8a_fp8_stream_detach" "w8a_fp8_tune_collect" "w8a_fp8_tune_h2h_step"
         "w8a_fp8_warm_scratch_mask"))
 
-;; All 53 expected Wave 8A leaf exports, sorted.
+;; All 52 expected Wave 8A leaf exports, sorted.
 (def- w8a-all-syms () -> (list str)
   (s/sort-strings (append (w8a-syms-a) (append (w8a-syms-b) (w8a-syms-c)))))
 
@@ -692,7 +692,7 @@
       (chk! (cat lbl " failed (rc=" (str rc) "): " err (if (fx> (len out) 0) (cat " | out=" out) "")) (fx= rc 0))
       (check-par-ok! (cdr res)))))
 
-;; Runs Gate 2: dual-target parsers, 32 negative self-tests, 53/53 live callers (4 configs), 0 .so leaks.
+;; Runs Gate 2: dual-target parsers, 32 negative self-tests, 52/52 live callers (4 configs), 0 .so leaks.
 (def- gate2-binary-and-liveness! ((ar str) (alien str) (comp str) (vf str) (cc str) (tmp str)) -> (vec any) (!io !fs !fs-ro !exec !actors !try)
   (check-leaf-loc-caps! (list "ext/ml/kernels/rt_w8a_cublas_leaves_a.aln"
                               "ext/ml/kernels/rt_w8a_cublas_leaves_b.aln"
@@ -710,10 +710,10 @@
          (darwin (darwin-p))
          (nm (find-tool "nm"))
          (host-objs (if darwin (list (at va 1) (at vb 1) (at vc 1)) (list (at va 0) (at vb 0) (at vc 0)))))
-    (chk! "expected exact 53 Wave 8A exports" (fx= (len all-syms) 53))
+    (chk! "expected exact 52 Wave 8A exports" (fx= (len all-syms) 52))
     (selftest-elf64-negative! (read-file (at va 0)))
     (selftest-macho64-negative! (read-file (at va 1)))
-    (print "[PASS] Gate 2c: dual-target ELF64 + Mach-O 64 verified 53/53 GLOBAL HIDDEN / N_PEXT, 0 UND, 0 relocs")
+    (print "[PASS] Gate 2c: dual-target ELF64 + Mach-O 64 verified 52/52 GLOBAL HIDDEN / N_PEXT, 0 UND, 0 relocs")
     (let* ((defs (list "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
                        "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES" "-DALIEN_ML_HAVE_QDECODE_LEAVES"
                        "-DALIEN_ML_HAVE_W2C_LEAVES" "-DALIEN_ML_HAVE_W2D_LEAVES" "-DALIEN_ML_HAVE_W2G_LEAVES"
@@ -744,7 +744,7 @@
       (check-all-called! nm o-nat "alien_ml_rt.o (-O2 -march=native)" all-syms)
       (check-all-called! nm o-lib "alien_ml_rt_lib.o (-O2 -fPIC)" all-syms)
       (check-all-called! nm o-lib-nat "alien_ml_rt_lib.o (-O2 -march=native -fPIC)" all-syms)
-      (print "[PASS] Gate 2d: 53/53 live production callers verified in alien_ml_rt.o & alien_ml_rt_lib.o (-O2 & -march=native)")
+      (print "[PASS] Gate 2d: 52/52 live production callers verified in alien_ml_rt.o & alien_ml_rt_lib.o (-O2 & -march=native)")
       (audit-fresh-so! cc nm darwin tmp host-objs all-syms)
       (vec host-objs o-rt))))
 
@@ -775,11 +775,11 @@
                          ((sh/file-p "ext/ml/build/libalien_ml_rt.dylib") "ext/ml/build/libalien_ml_rt.dylib")
                          (t ""))))
       (if (fx> (len repo-so) 0) (check-so-zero-leaks! nm darwin repo-so syms) t))
-    (print "[PASS] Gate 2e: 0 of 53 w8a_* dynamic symbol leaks in fresh .so and ext/ml/build/libalien_ml_rt.so")
+    (print "[PASS] Gate 2e: 0 of 52 w8a_* dynamic symbol leaks in fresh .so and ext/ml/build/libalien_ml_rt.so")
     t))
 
 ;; ---------------------------------------------------------------------------
-;; Gate 3: 53-Leaf Unit Parity + Key-Leaf Base-C Oracles + H1/M1 + Hostile Fuzz
+;; Gate 3: 52-Leaf Unit Parity + Key-Leaf Base-C Oracles + H1/M1 + Hostile Fuzz
 ;; ---------------------------------------------------------------------------
 
 ;; C11 parity + hostile-fuzz harness part 1: headers, stubs, and Module A (16 leaves) parity tests.
@@ -889,7 +889,7 @@
       "}")
     "\n"))
 
-;; C11 parity + hostile-fuzz harness part 2: Module B (16 leaves) & Module C (21 leaves) parity tests.
+;; C11 parity + hostile-fuzz harness part 2: Module B (16 leaves) & Module C (20 leaves) parity tests.
 (def- gate3-c-part2 () -> str
   (string-join
     (list
@@ -975,7 +975,7 @@
       "  CHK(w8a_fp8_tune_h2h_step(0, 0, 1, 2, 0x3F800000, (uint8_t *)ra, 16, (uint8_t *)rb, 16) == 1 && ra[0] == 0x3F800000, \"fp8 h2h\");"
       "  uint64_t pp[4] = {0};"
       "  CHK(w8a_fp8_path_plan((const uint8_t *)&po, sizeof(po), 2, 0x8000, (uint8_t *)pp, sizeof(pp)) == 1 && pp[0] > 0, \"fp8 path_plan\");"
-      "  /* FP4 leaves (6 exports) */"
+      "  /* FP4 leaves (5 exports) */"
       "  uint64_t ws_try[3] = {0};"
       "  CHK(w8a_fp4_init_caps(10, 120800, (uint8_t *)ws_try, sizeof(ws_try)) == 1 && ws_try[0] > 0, \"fp4 caps sm100\");"
       "  CHK(w8a_fp4_init_caps(9, 120800, (uint8_t *)ws_try, sizeof(ws_try)) == 0, \"fp4 caps sm90\");"
@@ -987,8 +987,6 @@
       "  CHK(w8a_fp4_entry_commit((uint8_t *)&fe, sizeof(fe), (const uint8_t *)hs, sizeof(hs), (const uint8_t *)&h0, sizeof(h0), (const uint8_t *)creq, sizeof(creq)) == 1 && fe.valid && fe.has_no_ws, \"fp4 commit\");"
       "  int64_t wp[3] = {0};"
       "  CHK(w8a_fp4_ws_select(2 | 4, 512, 512, 0x1000, 0, (uint8_t *)wp, sizeof(wp)) == 1 && wp[0] == 2 && wp[1] == 0, \"fp4 ws_sel\");"
-      "  const char *tstr = \"42 -7 999\"; RtLtTokSpan tsp[3] = {{0, 2}, {3, 2}, {6, 3}}; int64_t tv[3] = {0};"
-      "  CHK(w8a_fp4_parse_tokens((const uint8_t *)tstr, 9, (const uint8_t *)tsp, sizeof(tsp), 1, 3, (uint8_t *)tv, sizeof(tv)) == 1 && tv[0] == 42 && tv[1] == -7 && tv[2] == 999, \"fp4 parse_toks\");"
       "  free(ps);"
       "}")
     "\n"))
@@ -1430,11 +1428,11 @@
       "}")
     "\n"))
 
-;; C11 parity + hostile-fuzz harness part 3: full-size + short/negative seeded hostile fuzz across ALL 53 leaves.
+;; C11 parity + hostile-fuzz harness part 3: full-size + short/negative seeded hostile fuzz across ALL 52 leaves.
 (def- gate3-c-part3 () -> str
   (string-join
     (list
-      "static void hostile_fuzz_all_53(void) {"
+      "static void hostile_fuzz_all_52(void) {"
       "  uint8_t *big = (uint8_t *)malloc(200000); uint8_t *big2 = (uint8_t *)malloc(90000);"
       "  uint8_t *cgb = (uint8_t *)malloc(sizeof(RtCudaGraph) * RT_MAX_CGRAPHS);"
       "  uint8_t *o1 = (uint8_t *)malloc(4300); uint8_t *o2 = (uint8_t *)malloc(1280);"
@@ -1514,7 +1512,6 @@
       "    (void)w8a_fp4_heur_scan(b1, full ? 720 : l1, full ? 7 : x, y, o1, full ? 88 : l2);"
       "    (void)w8a_fp4_entry_commit(o1, f4_l, b1, full ? 720 : l2, b2, full ? 96 : l3, b3, full ? 40 : l1);"
       "    (void)w8a_fp4_ws_select(x, y, z, (int64_t)xnext(), r, o1, full ? 24 : l1);"
-      "    (void)w8a_fp4_parse_tokens(b1, full ? 256 : l1, b2, full ? 80 : l2, x, full ? ((r % 10) + 1) : y, o1, full ? 80 : l3);"
       "  }"
       "  free(o2); free(o1); free(cgb); free(big2); free(big);"
       "}"
@@ -1522,8 +1519,8 @@
       "  test_mod_a(); test_mod_b(); test_mod_c();"
       "  oracle_sym_route(); oracle_wait_and_nan(); oracle_verb_and_tokens(); oracle_desc_launch_fp8_fp4(); oracle_policy_and_caps();"
       "  oracle_driver_feedback(); oracle_launch_retry(); oracle_wire_dispatch();"
-      "  hostile_fuzz_all_53();"
-      "  printf(\"W8A_PARITY_FUZZ_53_OK\\n\");"
+      "  hostile_fuzz_all_52();"
+      "  printf(\"W8A_PARITY_FUZZ_52_OK\\n\");"
       "  return 0;"
       "}")
     "\n"))
@@ -1550,8 +1547,8 @@
              (_c (chk! (cat "Clang UBSan build failed: " (at cb 2)) (fx= (at cb 0) 0)))
              (rb1 (sh/exec-cmd (list ub-bin) "")))
         (chk! (cat "Clang UBSan run failed: " (at rb1 1) (at rb1 2))
-              (and (fx= (at rb1 0) 0) (s/contains (at rb1 1) "W8A_PARITY_FUZZ_53_OK")))
-        (print "[PASS] Gate 3a: Clang trapping-UBSan 53-leaf parity + exhaustive key-leaf base-C oracles + H1/M1 regressions + 53-leaf fuzz")))
+              (and (fx= (at rb1 0) 0) (s/contains (at rb1 1) "W8A_PARITY_FUZZ_52_OK")))
+        (print "[PASS] Gate 3a: Clang trapping-UBSan 52-leaf parity + exhaustive key-leaf base-C oracles + H1/M1 regressions + 52-leaf fuzz")))
     (let* ((pl-bin (sh/path-join tmp "w8a_plain"))
            (cp (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-g" "-ffp-contract=off" "-fno-fast-math"
                                           "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-Iext/ml" csrc)
@@ -1560,12 +1557,12 @@
       (if (null vg)
         (let ((rp (sh/exec-cmd (list pl-bin) "")))
           (chk! (cat "plain Gate 3 run failed: " (at rp 1) (at rp 2))
-                (and (fx= (at rp 0) 0) (s/contains (at rp 1) "W8A_PARITY_FUZZ_53_OK")))
+                (and (fx= (at rp 0) 0) (s/contains (at rp 1) "W8A_PARITY_FUZZ_52_OK")))
           (print "[SKIP] Gate 3b Valgrind Memcheck: valgrind not found (plain run passed)"))
         (let ((rv (sh/exec-cmd (list (str vg) "--error-exitcode=1" "--leak-check=full" "--show-leak-kinds=all" pl-bin) "")))
           (chk! (cat "Valgrind Memcheck failed: " (at rv 1) (at rv 2))
-                (and (fx= (at rv 0) 0) (s/contains (at rv 1) "W8A_PARITY_FUZZ_53_OK")))
-          (print "[PASS] Gate 3b: Valgrind Memcheck 0 errors, 0 leaks (53-leaf parity + exhaustive key-leaf base-C oracles + H1/M1 + 53-leaf fuzz)"))))
+                (and (fx= (at rv 0) 0) (s/contains (at rv 1) "W8A_PARITY_FUZZ_52_OK")))
+          (print "[PASS] Gate 3b: Valgrind Memcheck 0 errors, 0 leaks (52-leaf parity + exhaustive key-leaf base-C oracles + H1/M1 + 52-leaf fuzz)"))))
     t))
 
 ;; ---------------------------------------------------------------------------

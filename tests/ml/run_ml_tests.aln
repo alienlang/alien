@@ -2400,7 +2400,7 @@
 ;; check-part-cuts can see a merge that keeps two entries for one section.
 (def- part-cut-table () -> (list (pair str (list i64)))
   (list (cons "cpu" '(0 23 34 48 58))
-        (cons "pure_gpu" '(0 3 23 27 30 32 38 40 41 44 45 46 48 49 50 51 52 53 54 55 61 62 64 65 67 69))))
+        (cons "pure_gpu" '(0 3 23 27 30 32 40 42 43 46 47 48 50 51 52 53 54 55 56 57 63 64 66 67 69 71))))
 
 ;; Sections split into parts named <base>_a, <base>_b, ...: (base . parts). Together the parts run every check once.
 (def- section-parts () -> (list (pair str i64))
@@ -2658,6 +2658,7 @@
              ("Wave 7C CPU PR #1 freestanding Typed Alien-S leaves (m18_w7c_cpu_pr1_fs_test)" "runtime_leaves" "m18_w7c_cpu_pr1_fs_test" ok)
              ("Wave 9B CUDA KV quant + xfer freestanding Typed Alien-S leaves (m18_w9b)" "ffi/cuda_leaves" "m18_w9b_cuda_kv_fs_test" ok)
              ("Mamba-2/MXFP4/QS/W8A8/VITF verb frames against C reference traces (m18_quant_verb_frames)" "ffi/cuda_leaves" "m18_quant_verb_frames_fs_test" ok)
+             ("Sampling, KV-quant and FP4 launch trace parity (m18_gpu_launch_trace)" "ffi/cuda_leaves" "m18_gpu_launch_trace_fs_test" ok)
              ("Wave 9A CPU BF16 + FFI freestanding Typed Alien-S leaves (m18_w9a)" "ffi/host_leaves" "m18_w9a_cpu_bf16_fs_test" ok)
              ("CPU BF16 conversion, packing and HSTU freestanding leaves (m18_rt_cpu_bf16)" "ffi/host_leaves" "m18_rt_cpu_bf16_fs_test" ok)
              ("QUANT_MATMUL/Q3 BF16 dispatch traces and packed CPU GEMM (m18_gemm_qmm_dispatch)" "ffi/host_leaves" "m18_gemm_qmm_dispatch_fs_test" ok)

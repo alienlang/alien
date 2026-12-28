@@ -205,7 +205,7 @@
        "    case 12: return f_sync(CM);\n"
        "    case 13: { RtPagedAttnState *pa = (RtPagedAttnState *)st->cu.paged_attn; if (!pa) { pa = (RtPagedAttnState *)calloc(1, sizeof(*pa)); st->cu.paged_attn = pa; } return rt_pa_ensure_ws(st, pa, (size_t)a, g_code, g_msg, sizeof(g_msg)) != 0; }\n"
        "    case 14: rt_cuda_paged_attn_teardown(st); return 0;\n"
-       "    case 15: { RtCudaSamplingCtx cx = {0}; st->cu.sampling = &cx; RtSlot x = {.is_cuda=true,.dev_ptr=256,.dtype=DT_F32,.numel=16}, h = {.is_cuda=true,.dev_ptr=512,.dtype=DT_I32,.numel=INT32_MAX}; int r = rt_sampling_rep_penalty(st, &x, &h, 1, 16, a, 1.0f, 0.0f, 0.0f, g_code, g_msg, sizeof(g_msg)); st->cu.sampling = NULL; return r; }\n"
+       "    case 15: { RtCudaSamplingCtx cx = {0}; st->cu.sampling = &cx; RtSlot x = {.is_cuda=true,.dev_ptr=256,.dtype=DT_F32,.numel=16}, h = {.is_cuda=true,.dev_ptr=512,.dtype=DT_I32,.numel=INT32_MAX}; W4bSmpReq rq; rt_smp_req_init(&rq, 2u); rq.p[0] = 1; rq.p[1] = 16; rq.p[2] = a; rq.f[0] = 1.0f; rt_smp_pack_slot(&rq.slots[0], &x); rt_smp_pack_slot(&rq.slots[1], &h); int r = rt_smp_exec(st, &rq, g_code, g_msg, sizeof(g_msg)); st->cu.sampling = NULL; return r; }\n"
        "    case 16: st->cu.cuThreadExchangeStreamCaptureMode = f_cm; return 0;\n"
        "    case 17: rt_cgraph_shutdown_all(st); return 0;\n"
        "    case 18: st->cublas.loaded = true; st->cublas.handle = (cublasHandle_t)&t_b; st->cublas.cublasSetStream_v2 = f_bs; st->cublas.cublasDestroy_v2 = f_bd; st->cublas.n_ws = 1; return f_al(&st->cublas.ws[0].ptr, 64);\n"

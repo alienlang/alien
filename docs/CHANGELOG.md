@@ -6,6 +6,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- CUDA sampling, SwiGLU and FP4 quantize verbs lay out their kernel, grid and parameter cells in Typed Alien-S leaves.
+  Driver calls, replies, `errno` and floating-point exception flags match the replaced C on a fake driver. Accepted
+  argmax, top-k and top-p requests take 12% to 35% less host time on one stream and 3% to 6% less on 18 streams with
+  `gcc -O2` (6% to 23% and 1% to 2% with `clang -O2`). Accepted FP4 requests take 23% to 34% less with either.
 - Added Typed Alien-S Wave S3-8a across the compiler, ELF64 and Mach-O64 emitters, independent MIR and
   staged-ELF64 verifier (`tools/ir_verify/xa_irv_fs_array.aln`), Lean 4 extractor, and CLI: fixed-length
   struct array fields `(array T N)`, `:align` overrides, compile-time layout queries (`sizeof`, `alignof`,

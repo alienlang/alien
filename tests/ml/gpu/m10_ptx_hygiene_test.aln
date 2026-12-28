@@ -344,9 +344,19 @@
       (format-dump-calls (cdr syms)
                          (cons (cat "  dump_if_ptx(d, \"" sym "\", " sym ");") acc)))))
 
-;; Return the C11 helper that dumps all dynamically generated paged-attention and KV-quant decode variants.
+;; Return the C11 helper that dumps every paged-attention and KV-quant decode variant. A variant that is packed,
+;; missing or lacks its named entry fails the extraction.
 (def- decode-variants-c-src () -> str
-  (cat "static void dump_decode_variants(const char *d) {\n"
+  (cat "static void dump_variant(const char *d, const char *kname, const char *ptx) {\n"
+       "  char entry[128];\n"
+       "  snprintf(entry, sizeof(entry), \".entry %s(\", kname);\n"
+       "  if (!ptx || !strstr(ptx, \".version\") || !strstr(ptx, \".target\") || !strstr(ptx, entry)) {\n"
+       "    fprintf(stderr, \"decode variant %s is not raw PTX with that entry\\n\", kname);\n"
+       "    exit(3);\n"
+       "  }\n"
+       "  dump_if_ptx(d, kname, ptx);\n"
+       "}\n\n"
+       "static void dump_decode_variants(const char *d) {\n"
        "  int Ds[2] = {64, 128}, GCs[4] = {1, 2, 4, 8};\n"
        "  for (int bf16 = 0; bf16 <= 1; ++bf16) {\n"
        "    for (int di = 0; di < 2; ++di) {\n"
@@ -359,12 +369,12 @@
        "        if (!ok) { fprintf(stderr, \"pa gen failed\\n\"); exit(2); }\n"
        "        char kname[96];\n"
        "        rt_pa_kernel_name(kname, sizeof(kname), bf16, D, GC);\n"
-       "        dump_if_ptx(d, kname, buf.p);\n"
+       "        dump_variant(d, kname, buf.p);\n"
        "        free(buf.p);\n"
        "      }\n"
        "    }\n"
        "  }\n"
-       "  int seen[RT_KVQ_NVAR] = {0};\n"
+       "  int seen[RT_KVQ_NVAR] = {0}, dumped = 0;\n"
        "  for (int fp8 = 0; fp8 < 2; ++fp8)\n"
        "    for (int bf16 = 0; bf16 < 2; ++bf16)\n"
        "      for (int sc_f16 = 0; sc_f16 < 2; ++sc_f16)\n"
@@ -374,15 +384,12 @@
        "            if (!bf16 && D == 128 && GC == 8) continue;\n"
        "            int v = rt_kvq_variant_idx(fp8, bf16, sc_f16, D, GC);\n"
        "            if (v < 0 || v >= RT_KVQ_NVAR || seen[v]++) continue;\n"
-       "            RtKvqBuf buf = {0};\n"
-       "            bool ok = bf16 ? rt_kvq_gen_decode_mma_ptx(&buf, fp8, sc_f16, D, true)\n"
-       "                           : rt_kvq_gen_decode_f32_ptx(&buf, fp8, sc_f16, D, GC, true);\n"
-       "            if (!ok) { fprintf(stderr, \"kvq gen failed\\n\"); exit(3); }\n"
        "            char kname[96];\n"
        "            rt_kvq_kernel_name(kname, sizeof(kname), fp8, bf16, sc_f16, D, GC);\n"
-       "            dump_if_ptx(d, kname, buf.p);\n"
-       "            free(buf.p);\n"
+       "            dump_variant(d, kname, RT_KVQ_DEC_PTX[v]);\n"
+       "            ++dumped;\n"
        "          }\n"
+       "  if (dumped != 36) { fprintf(stderr, \"%d of 36 kvq decode variants dumped\\n\", dumped); exit(3); }\n"
        "}\n\n"))
 
 ;; Return the C11 compile-and-link command shared by every PTX extractor, so the runtime and
