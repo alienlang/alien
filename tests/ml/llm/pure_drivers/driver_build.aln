@@ -1,0 +1,149 @@
+;;; tests/ml/llm/pure_drivers/driver_build.aln -- Compiles and links the Typed Alien-S test drivers under tests/ml.
+;;;
+;;; A driver is one module: prelude.als, the leaves that this file generates, and the parts of the driver in order. The link
+;;; needs three symbols that a Typed Alien-S module can't define, so a few lines of assembly supply them: `main`, the signature
+;;; marks (xa_leafsig_*) of the C functions that the driver imports, and a mallinfo2 that takes the address of its result.
+
+(module pure_drivers.driver_build
+  (import sh :as sh)
+  (import str :as s)
+  (import pure_drivers.record_layout :as rl)
+  (export host-target driver-target? source! compile! support! layout-image! step!)
+
+  ;; Run one build step and return its stdout, or raise with its output.
+  (def step! ((what str) (argv (list str))) -> str !exec
+    (let ((r (sh/exec-timeout 240 nil argv "")))
+      (if (fx= (at r 0) 0) (at r 1) (error (cat what " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+  ;; Compiler target of this host by `uname -sm`, or nil for a host that this module doesn't know.
+  (def host-target () -> (? str) !exec
+    (let ((m (s/trim (step! "uname" (list "uname" "-sm")))))
+      (cond ((equal m "Linux x86_64") "x86-64-linux")
+            ((equal m "Linux aarch64") "aarch64-linux")
+            ((equal m "Darwin x86_64") "x86-64-apple-darwin")
+            ((equal m "Darwin arm64") "aarch64-apple-darwin")
+            (t nil))))
+
+  ;; Whether the drivers can be built for a target. Typed Alien-S has no x86-64-apple-darwin and no table of leaf addresses,
+  ;; which thread.als needs, on aarch64-apple-darwin.
+  (def driver-target? ((target (? str))) -> bool (and (stringp target) (s/ends-with target "-linux")))
+
+  ;; Values of the Linux C library, as leaves.
+  (def- platform () -> str
+    (cat "(def- clock_monotonic () -> i64 (return 1))\n"
+         ";; MAP_PRIVATE | MAP_ANONYMOUS\n"
+         "(def- map_private_anon () -> i64 (return 34))\n"))
+
+  ;; Text of the driver whose parts are the files in dir. `image` holds the debug information of the C records that it uses.
+  (def source! ((image str) (dir str) (parts (list str))) -> str (!fs-ro)
+    (let ((body (join-parts dir parts "")))
+      (cat (read-file "tests/ml/llm/pure_drivers/prelude.als") "\n" (platform) (rl/accessors (read-file image) body) "\n" body)))
+  ;; Append each part and a newline.
+  (def- join-parts ((dir str) (parts (list str)) (acc str)) -> str !fs-ro
+    (if (null parts) acc
+      (join-parts dir (cdr parts) (cat acc (read-file (sh/path-join dir (cat (car parts) ".als"))) "\n"))))
+
+  ;; General and float registers of a parameter list, as one --allow-extern-leaf entry needs them.
+  (def- param-words (ps (g i64) (f i64)) -> (pair i64 i64)
+    (if (null ps) (cons g f)
+      (let ((ty (cadr (car ps))))
+        (cond ((or (eq ty 'f32) (eq ty 'f64)) (param-words (cdr ps) g (fx+ f 1)))
+              ((and (pairp ty) (eq (car ty) 'slice)) (param-words (cdr ps) (fx+ g 2) f))
+              (t (param-words (cdr ps) (fx+ g 1) f))))))
+
+  ;; Allowlist of the C functions that the driver imports. The compiler checks every access and call of the driver itself and
+  ;; trusts only these.
+  (def- imports (forms (acc (list str))) -> str
+    (cond ((null forms) (string-join (reverse acc) ","))
+          ((eq (car (car forms)) 'extern-leaf)
+           (let* ((f (car forms)) (named (stringp (nth 2 f))) (sym (if named (nth 2 f) (str (cadr f))))
+                  (w (param-words (nth (if named 3 2) f) 0 0)) (ret (nth (if named 5 4) f)))
+             (imports (cdr forms)
+                      (cons (cat sym ":" (str (car w)) ":" (if (or (eq ret 'f32) (eq ret 'f64)) "fp" "gpr") ":" (str (cdr w))) acc))))
+          (t (imports (cdr forms) acc))))
+
+  ;; Compile one module to dir/stem.o with its imports allowed.
+  (def- compile-module! ((alien str) (target str) (text str) (flags (list str)) (dir str) (stem str)) -> str (!fs !exec)
+    (let ((src (sh/path-join dir (cat stem ".als"))) (obj (sh/path-join dir (cat stem ".o"))) (used (imports (parse-lisp text) nil)))
+      (write-file src text)
+      (step! (cat stem " build")
+             (append (list alien "--file" src "--target" target "-O2" "--verify-ir" "--emit-leaf-sigs" "--out-obj" obj)
+                     (append flags (if (equal used "") nil (list "--allow-extern-leaf" used)))))
+      obj))
+
+  ;; Compile driver text to dir/stem.o for the target, and cells.als. A driver that defines `drv_thread` gets thread.als as
+  ;; well, and one that calls `drv_heap_start` gets heap_ledger.als. Returns the objects, the driver first.
+  (def compile! ((alien str) (target str) (text str) (dir str) (stem str)) -> (list str) (!fs !fs-ro !exec)
+    (append
+      (list (compile-module! alien target text (list "--allow-fp-simd") dir stem)
+            (compile-module! alien target (read-file "tests/ml/llm/pure_drivers/cells.als") (list "--allow-static-mut") dir (cat stem "_cells")))
+      (if (s/contains text "(def drv_thread ")
+        (list (compile-module! alien target (read-file "tests/ml/llm/pure_drivers/thread.als") nil dir (cat stem "_thread")))
+        nil)
+      (if (s/contains text "(call-leaf drv_heap_start)")
+        (list (compile-module! alien target (read-file "tests/ml/llm/pure_drivers/heap_ledger.als") (list "--allow-static-mut") dir
+                               (cat stem "_heap")))
+        nil)))
+
+  ;; Position after the C name at i.
+  (def- name-end ((o str) (i i64)) -> i64
+    (let ((c (byte o i)))
+      (if (or (and (fx>= c 48) (fx<= c 57))
+            (and (fx>= c 97) (fx<= c 122))
+            (and (fx>= c 65) (fx<= c 90))
+            (fx= c 95))
+        (name-end o (fx+ i 1))
+        i)))
+  ;; Labels for the signature marks that object bytes o name, from position i, except those of drv_* leaves, which the driver's own
+  ;; modules define.
+  (def- marks ((o str) (i i64) (acc str)) -> str
+    (let ((k (string-find o "xa_leafsig_" i)))
+      (if (fx< k 0) acc
+        (let* ((e (name-end o k)) (n (sub o k e)))
+          (marks o e (if (or (s/starts-with n "xa_leafsig_drv_") (s/contains acc (cat n ":"))) acc (cat acc ".globl " n "\n" n ":\n")))))))
+
+  ;; Labels that jump to other symbols, from (label . symbol) pairs. Valgrind replaces only functions
+  ;; with a type and a size.
+  (def- jumps ((jump str) (pairs (list (pair str str)))) -> str
+    (if (null pairs) ""
+      (let ((name (car (car pairs))))
+        (cat ".globl " name "\n.type " name ",%function\n" name ":\n" jump (cdr (car pairs)) "\n.size " name ",.-" name "\n"
+             (jumps jump (cdr pairs))))))
+
+  ;; The allocator functions of the process, which are leaves of heap_ledger.als, and the glibc functions that those call.
+  (def- ledger-jumps ((jump str) (plt str)) -> str
+    (cat (jumps jump '(("malloc" . "drv_malloc") ("free" . "drv_free") ("realloc" . "drv_realloc") ("memalign" . "drv_memalign")
+                       ("aligned_alloc" . "drv_memalign") ("posix_memalign" . "drv_posix_memalign")))
+         (jumps jump (list (cons "libc_malloc" (cat "__libc_malloc" plt)) (cons "libc_free" (cat "__libc_free" plt))
+                           (cons "libc_realloc" (cat "__libc_realloc" plt)) (cons "libc_memalign" (cat "__libc_memalign" plt))))))
+
+  ;; Bytes of all files.
+  (def- read-all ((paths (list str))) -> str !fs-ro
+    (if (null paths) "" (cat (read-file (car paths)) (read-all (cdr paths)))))
+
+  ;; Assemble what the driver objects lack: `main`, which jumps to the driver's leaf `drv_main`, the signature marks, w_mallinfo2
+  ;; and, for a driver with a heap ledger, the allocator functions.
+  ;; Returns the object.
+  (def support! ((cc str) (target str) (objs (list str)) (dir str) (stem str)) -> str (!fs !fs-ro !exec)
+    (let* ((src (sh/path-join dir (cat stem "_support.s"))) (obj (sh/path-join dir (cat stem "_support.o")))
+           (x64 (s/starts-with target "x86-64")) (jump (if x64 "  jmp " "  b ")) (code (read-all objs)))
+      (write-file src
+                  (cat ".text\n.p2align 4\n.globl main\nmain:\n" jump "drv_main\n"
+                       ".globl w_mallinfo2\nw_mallinfo2:\n" (if x64 "" "  mov x8, x0\n") jump (if x64 "mallinfo2@PLT\n" "mallinfo2\n")
+                       (if (s/contains code "drv_heap_start") (ledger-jumps jump (if x64 "@PLT" "")) "")
+                       (marks code 0 "") ".section .note.GNU-stack,\"\",%progbits\n"))
+      (step! (cat stem " support build") (list cc "-c" src "-o" obj))
+      obj))
+
+  ;; Compile the header names with debug information for every type, and return the image. The C text is empty: `-include`
+  ;; brings in the headers.
+  (def layout-image! ((cc str) (flags (list str)) (headers (list str)) (dir str)) -> str !exec
+    (let ((out (sh/path-join dir "record_layout.bin")))
+      (step! "record layout build"
+             (append (list cc "-x" "c" "-std=c11" "-O0" "-g" "-gdwarf-4" "-gstrict-dwarf" "-gz=none"
+                           "-fno-eliminate-unused-debug-types" "-w" "-fPIC" "-shared" "-nostdlib")
+                     (append flags (append (includes headers) (list "/dev/null" "-o" out)))))
+      out))
+  ;; `-include` before each header.
+  (def- includes ((headers (list str))) -> (list str)
+    (if (null headers) nil (cons "-include" (cons (car headers) (includes (cdr headers)))))))

@@ -287,8 +287,8 @@ ALIEN_SERVE_ROOT=DIR build/alien-run bench/ml/serve/probe_spec_tiebreak.aln
   child cleanup, unsearchable cwd safety, atomic `--out-json` fault probes, and `RLIMIT_FSIZE` / `SIGXFSZ` stdio guards.
 - **GPU-free Pure-Alien suites (`make test-ml-serve`, `make -C ext/ml/serve test-pure`):** M40
   ([`tests/ml/llm/m40_serve_cuda_pure_aln_test.aln`](../../tests/ml/llm/m40_serve_cuda_pure_aln_test.aln))
-  verifies all emitted PTX kernels on both targets, the nullable-pointer CFG gate over a strict line whitelist, and the full C11 ABI
-  through the real driver shim and the strict mock `libcuda.so.1`
+  verifies all emitted PTX kernels on both targets, the nullable-pointer CFG gate over a strict line whitelist, and the full C ABI
+  from a Typed Alien-S driver through the real driver shim and the strict mock `libcuda.so.1`
   ([`tests/ml/llm/alien_serve_mock_libcuda.aln`](../../tests/ml/llm/alien_serve_mock_libcuda.aln)); the
   public-ABI host suite
   ([`tests/ml/llm/alien_serve_host_test.aln`](../../tests/ml/llm/alien_serve_host_test.aln)) runs against

@@ -1,0 +1,215 @@
+;;; tests/ml/llm/pure_drivers/record_layout.aln -- Accessors for C records, made from a compiler's debug information.
+;;;
+;;; The drivers are Alien, so they can't include a C header, yet they fill and read records of the C code under test. A driver
+;;; names a field in the leaf that it calls, and `accessors` writes those leaves:
+;;;   (call-leaf get.AsModelInfo.hidden_size p)   load the field with its width and sign
+;;;   (call-leaf put.AsTpConfig.tp_size p v)       store it
+;;;   (call-leaf at.AsTpConfig.device_ids p)       its address, for arrays and nested records
+;;;   (call-leaf size.AsModelInfo)                 size of the type
+;;; No offset is written down anywhere: a field that moves or changes width is followed, and one that disappears fails the
+;;; suite by name.
+;;;
+;;; The input is a linked ELF64 image with uncompressed DWARF 4 (`-gdwarf-4 -gstrict-dwarf -gz=none`). This module decodes the
+;;; bytes itself, so it needs neither readelf nor llvm-dwarfdump nor dwarfdump. Only entries directly below the compilation unit
+;;; count as types, so a type local to a function can't stand in for one of the same name.
+
+(module pure_drivers.record_layout
+  (import str :as s)
+  (export accessors)
+
+  ;; Debug sections as start offsets in the image: the image, .debug_info, its end, .debug_abbrev, .debug_str.
+  (data Dbg (Dbg (image str) (info i64) (end i64) (abbrev i64) (strings i64)))
+
+  ;; ---- Bytes ----
+
+  ;; Little-endian unsigned number of n bytes at i.
+  (def- num ((b str) (i i64) (n i64)) -> i64
+    (if (fx= n 0) 0 (fx+ (byte b i) (fx* 256 (num b (fx+ i 1) (fx- n 1))))))
+
+  ;; NUL-terminated text at i.
+  (def- text-at ((b str) (i i64)) -> str (sub b i (bytes-find-byte b i 0)))
+
+  ;; Unsigned LEB128 value at i, and the position after it.
+  (def- uleb ((b str) (i i64) (shift i64) (v i64)) -> (pair i64 i64)
+    (let* ((c (byte b i)) (w (fxor v (fxshl (fxand c 127) shift))))
+      (if (fx< c 128) (cons w (fx+ i 1)) (uleb b (fx+ i 1) (fx+ shift 7) w))))
+
+  ;; ---- Sections ----
+
+  ;; Offset and size of an ELF64 section by name, searching from header k.
+  (def- elf-section ((b str) (name str) (k i64)) -> (pair i64 i64)
+    (let* ((shoff (num b 40 8)) (names (fx+ shoff (fx* 64 (num b 62 2)))) (h (fx+ shoff (fx* 64 k))))
+      (cond ((fx>= k (num b 60 2)) (error (cat "record layout: no section " name)))
+            ((equal (text-at b (fx+ (num b (fx+ names 24) 8) (num b h 4))) name) (cons (num b (fx+ h 24) 8) (num b (fx+ h 32) 8)))
+            (t (elf-section b name (fx+ k 1))))))
+
+  ;; Debug section `kind`: info, abbrev or str.
+  (def- section ((b str) (kind str)) -> (pair i64 i64)
+    (if (equal (sub b 1 4) "ELF") (elf-section b (cat ".debug_" kind) 0) (error "record layout: not an ELF image")))
+
+  ;; Debug sections of an image.
+  (def- open-debug ((b str)) -> Dbg
+    (let* ((info (section b "info")) (i (car info)))
+      (if (not (fx= (num b (fx+ i 4) 2) 4)) (error "record layout: the debug information isn't DWARF 4"))
+      (Dbg b i (fx+ i (fx+ 4 (num b i 4))) (fx+ (car (section b "abbrev")) (num b (fx+ i 6) 4)) (car (section b "str")))))
+
+  ;; ---- Entries ----
+
+  ;; Abbreviations from position i: code -> (list tag children (attribute . form) ...).
+  (def- abbrevs ((b str) (i i64) (m (map i64 any))) -> (map i64 any)
+    (let ((code (uleb b i 0 0)))
+      (if (fx= (car code) 0) m
+        (let* ((tag (uleb b (cdr code) 0 0)) (specs (attr-specs b (fx+ (cdr tag) 1) nil)))
+          (abbrevs b (cdr specs) (put m (car code) (cons (car tag) (cons (byte b (cdr tag)) (car specs)))))))))
+  ;; Attribute and form pairs from i, and the position after the 0 0 that ends them.
+  (def- attr-specs ((b str) (i i64) (acc (list (pair i64 i64)))) -> (pair (list (pair i64 i64)) i64)
+    (let* ((a (uleb b i 0 0)) (f (uleb b (cdr a) 0 0)))
+      (if (fx= (car a) 0) (cons (reverse acc) (cdr f)) (attr-specs b (cdr f) (cons (cons (car a) (car f)) acc)))))
+
+  ;; Value of a form at i and the position after it. Text is an offset in the image.
+  (def- form-value ((d Dbg) (form i64) (i i64)) -> (pair i64 i64)
+    (match d
+      ((Dbg b base _ _ strs)
+       (let ((fixed (lambda ((n i64)) -> (pair i64 i64) (cons (num b i n) (fx+ i n)))))
+         (case form
+           ((11 12) (fixed 1))
+           ((5) (fixed 2))
+           ((6 23) (fixed 4))
+           ((1 7 32) (cons 0 (fx+ i 8)))
+           ((14) (cons (fx+ strs (num b i 4)) (fx+ i 4)))
+           ((8) (cons i (fx+ (bytes-find-byte b i 0) 1)))
+           ((13 15) (uleb b i 0 0))
+           ((25) (cons 1 i))
+           ((17) (cons (fx+ base (num b i 1)) (fx+ i 1)))
+           ((18) (cons (fx+ base (num b i 2)) (fx+ i 2)))
+           ((19) (cons (fx+ base (num b i 4)) (fx+ i 4)))
+           ((10) (block-value b (fx+ i 1) (num b i 1)))
+           ((3) (block-value b (fx+ i 2) (num b i 2)))
+           ((4) (block-value b (fx+ i 4) (num b i 4)))
+           ((9 24) (let ((n (uleb b i 0 0))) (block-value b (cdr n) (car n))))
+           (else (error (cat "record layout: unknown DWARF form " (str form)))))))))
+  ;; A block of n bytes at i: the operand of a leading DW_OP_plus_uconst, else 0.
+  (def- block-value ((b str) (i i64) (n i64)) -> (pair i64 i64)
+    (cons (if (and (fx> n 1) (fx= (byte b i) 35)) (car (uleb b (fx+ i 1) 0 0)) 0) (fx+ i n)))
+
+  ;; Entry at i as a map: attribute -> value, 0 -> tag, -1 -> whether it has children, -2 -> next position. A 0 byte, which ends
+  ;; a list of children, has tag 0.
+  (def- entry ((d Dbg) (abbr (map i64 any)) (i i64)) -> (map i64 i64)
+    (match d
+      ((Dbg b _ _ _ _)
+       (let ((code (uleb b i 0 0)))
+         (if (fx= (car code) 0) (map 0 0 -1 0 -2 (cdr code))
+           (let ((a (get abbr (car code))))
+             (attrs d (cddr a) (cdr code) (map 0 (car a) -1 (cadr a)))))))))
+  ;; Read the attributes in specs from i.
+  (def- attrs ((d Dbg) (specs (list (pair i64 i64))) (i i64) (m (map i64 i64))) -> (map i64 i64)
+    (if (null specs) (put m -2 i)
+      (let ((v (form-value d (cdr (car specs)) i)))
+        (attrs d (cdr specs) (cdr v) (put m (car (car specs)) (car v))))))
+
+  ;; Attribute a of entry e, or -1. 3 name, 11 byte size, 56 member location, 62 encoding, 73 type, 107 bit offset.
+  (def- attr ((e (map i64 i64)) (a i64)) -> i64 (if (has e a) (get e a) -1))
+
+  ;; Typedef name -> position, for the entries at depth 1 from position i.
+  (def- typedefs ((d Dbg) (abbr (map i64 any)) (i i64) (depth i64) (m (map str i64))) -> (map str i64)
+    (match d
+      ((Dbg b _ end _ _)
+       (if (fx>= i end) m
+         (let* ((e (entry d abbr i)) (tag (get e 0)) (next (get e -2)))
+           (typedefs d abbr next (if (fx= tag 0) (fx- depth 1) (fx+ depth (get e -1)))
+                     (if (and (fx= tag 22) (fx= depth 1) (has e 73)) (put m (text-at b (get e 3)) i) m)))))))
+
+  ;; ---- Fields ----
+
+  ;; Entry of the type at i behind typedefs (22), const (38), volatile (53) and atomic (71), as (position . entry).
+  (def- bare-type ((d Dbg) (abbr (map i64 any)) (i i64)) -> (pair i64 (map i64 i64))
+    (let* ((e (entry d abbr i))
+           (tag (get e 0)))
+      (if (or (fx= tag 22) (fx= tag 38) (fx= tag 53) (fx= tag 71))
+        (bare-type d abbr (get e 73))
+        (cons i e))))
+
+  ;; Entry of the member `want` among the children that start at i, which are at depth 0.
+  (def- member-entry ((d Dbg) (abbr (map i64 any)) (i i64) (depth i64) (want str) (path str)) -> (map i64 i64)
+    (match d
+      ((Dbg b _ _ _ _)
+        (let* ((e (entry d abbr i))
+               (tag (get e 0)))
+          (cond
+            ((and (fx= tag 0) (fx= depth 0)) (error (cat "record layout: no field " path)))
+            ((and (fx= tag 13)
+               (fx= depth 0)
+               (has e 3)
+               (equal (text-at b (get e 3)) want))
+             e)
+            (t (member-entry d abbr (get e -2) (if (fx= tag 0) (fx- depth 1) (fx+ depth (get e -1))) want path)))))))
+
+  ;; Offset and type entry of a member path below the record type at i.
+  (def- field-of ((d Dbg) (abbr (map i64 any)) (i i64) (names (list str)) (off i64) (path str)) -> (pair i64 (map i64 i64))
+    (let* ((ty (bare-type d abbr i)))
+      (if (null names) (cons off (cdr ty))
+        (let* ((e (cdr ty))
+               (m (if (fx= (get e 0) 19) (member-entry d abbr (get e -2) 0 (car names) path) (error (cat "record layout: not a record: " path)))))
+          (if (has m 107) (error (cat "record layout: bit-field " path)))
+          (field-of d abbr (get m 73) (cdr names) (fx+ off (if (has m 56) (get m 56) 0)) path)))))
+
+  ;; Suffix of the load leaf in prelude.als, the store leaf and the Alien type for a scalar type entry.
+  (def- scalar ((e (map i64 i64)) (path str)) -> (list str)
+    (let ((tag (get e 0))
+          (size (attr e 11))
+          (enc (attr e 62)))
+      (cond
+        ((or (fx= tag 15) (and (fx= tag 36) (fx= size 8) (not (fx= enc 4)))) (list "i64_at" "put64" "i64"))
+        ((and (fx= tag 36) (fx= enc 4)) (if (fx= size 4) (list "f32_at" "putf32" "f32") (list "f64_at" "putf64" "f64")))
+        ((and (fx= tag 36) (fx= size 4) (fx= enc 5))
+         (list "i32_at" "put32" "i64"))
+        ((and (or (fx= tag 36) (fx= tag 4)) (fx= size 4)) (list "u32_at" "put32" "i64"))
+        ((and (fx= tag 36) (fx= size 2) (fx= enc 7))
+         (list "u16_at" "put16" "i64"))
+        ((and (fx= tag 36) (fx= size 1) (not (fx= enc 6)))
+         (list "u8_at" "put8" "i64"))
+        (t (error (cat "record layout: not a scalar field: " path))))))
+
+  ;; Leaf for one name such as get.AsModelInfo.hidden_size.
+  (def- accessor ((d Dbg) (abbr (map i64 any)) (types (map str i64)) (name str)) -> str
+    (let* ((parts (s/split-char name 46)) (kind (car parts)) (ty (cadr parts))
+           (f (field-of d abbr (if (has types ty) (get types ty) (error (cat "record layout: no C type " ty))) (cddr parts) 0 name))
+           (at (cat "(+ p " (str (car f)) ")")))
+      (cond ((equal kind "size") (cat "(def- " name " () -> i64 (return " (str (attr (cdr f) 11)) "))\n"))
+            ((equal kind "at") (cat "(def- " name " ((p c-ptr)) -> c-ptr (return " at "))\n"))
+            ((equal kind "get")
+             (let ((k (scalar (cdr f) name)))
+               (cat "(def- " name " ((p c-ptr)) -> " (nth 2 k) " (return (call-leaf " (nth 0 k) " " at " 0)))\n")))
+            (t (let ((k (scalar (cdr f) name)))
+                 (cat "(def- " name " ((p c-ptr) (v " (nth 2 k) ")) -> i64 (return (call-leaf " (nth 1 k) " " at " 0 v)))\n"))))))
+
+  ;; Names after "(call-leaf " in the text that start with get., put., at. or size., each once.
+  (def- used-names ((calls (list str)) (seen (map str bool)) (acc (list str))) -> (list str)
+    (if (null calls)
+      (reverse acc)
+      (let* ((c (car calls))
+             (n (name-end c 0))
+             (w (sub c 0 n)))
+        (if (and
+              (or (s/starts-with w "get.")
+                (s/starts-with w "put.")
+                (s/starts-with w "at.")
+                (s/starts-with w "size."))
+              (not (has seen w)))
+          (used-names (cdr calls) (put seen w t) (cons w acc))
+          (used-names (cdr calls) seen acc)))))
+  ;; Position of the first space, parenthesis or newline at or after i.
+  (def- name-end ((c str) (i i64)) -> i64
+    (if (or (fx>= i (len c)) (member (byte c i) '(10 32 41))) i (name-end c (fx+ i 1))))
+
+  ;; Alien-S leaves for every record field and type size that the driver text calls, from the debug information in image.
+  (def accessors ((image str) (text str)) -> str
+    (let* ((d (open-debug image))
+           (names (used-names (cdr (s/split-str text "(call-leaf ")) (map) nil)))
+      (match d
+        ((Dbg b base _ ab _)
+         (let* ((abbr (abbrevs b ab (map))) (types (typedefs d abbr (fx+ base 11) 0 (map))))
+           (string-join (map-names d abbr types names nil) ""))))))
+  ;; Leaves of all names in order.
+  (def- map-names ((d Dbg) (abbr (map i64 any)) (types (map str i64)) (names (list str)) (acc (list str))) -> (list str)
+    (if (null names) (reverse acc) (map-names d abbr types (cdr names) (cons (accessor d abbr types (car names)) acc)))))
