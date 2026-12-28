@@ -1164,6 +1164,106 @@
       (th/ck "80 low-8-bit collisions plus 65456 blank lines"
              "--- a\n+++ b\n@@ -65534,3 +65534,4 @@\n \n \n \n+x\n" (uf coll (cat coll "x\n"))))))
 
+;; Enumerates every binary line sequence of length 0..4, including NUL/CRLF and no final LF.
+(def- hostile-doc ((id i64)) -> str
+  (let* ((k (fxshr id 1))
+         (s (hostile-lines k)))
+    (if (and (fx= (fxand id 1) 1) (fx> (len s) 0)) (sub s 0 (fx- (len s) 1)) s)))
+
+;; Heap-indexed binary tree: parent precedes one of two byte-exact line tokens.
+(def- hostile-lines ((k i64)) -> str
+  (if (fx= k 0) ""
+    (let ((p (fx- k 1)))
+      (cat (hostile-lines (fxshr p 1)) (if (fx= (fxand p 1) 0) (cat "a" (bytes-byte 0) "\r\n") "b\n")))))
+
+;; Independent insertion/deletion DP oracle, storing the full tiny matrix in row-major order.
+(def- ref-distance ((a (vec str)) (b (vec str)) (v !i32-vec) (i i64) (cols i64)) -> i64
+  (if (fx>= i (len v)) (i32-vec-ref v (fx- (len v) 1))
+    (let* ((row (fx/ i cols)) (col (fxmod i cols))
+           (d (cond
+                ((fx= row 0) col)
+                ((fx= col 0) row)
+                ((equal (vec-ref a (fx- row 1)) (vec-ref b (fx- col 1))) (i32-vec-ref v (fx- i (fx+ cols 1))))
+                (t (let ((up (i32-vec-ref v (fx- i cols))) (left (i32-vec-ref v (fx- i 1))))
+                     (fx+ 1 (if (fx< up left) up left)))))))
+      (ref-distance a b (put v i d) (fx+ i 1) cols))))
+
+;; Checks GNU and word script reconstruction, plus shortest Myers distance against independent DP.
+(def- hostile-scripts ((a str) (b str)) -> bool
+  (let* ((va (df/split-lines a)) (vb (df/split-lines b)) (cols (fx+ (len vb) 1))
+         (want (ref-distance va vb (i32-vec-make (fx* (fx+ (len va) 1) cols) 0) 0 cols)))
+    (and (fx= (dist a b) want)
+         (match (df/diff-lines-gnu-with (df/default-limits) 0 a b)
+           ((r/Ok d) (equal (df/diff-apply-edits d) (r/Ok b))) ((r/Err _) nil))
+         (match (df/diff-words a b)
+           ((r/Ok d) (equal (df/diff-apply-edits d) (r/Ok b))) ((r/Err _) nil))
+         (round-trip a b))))
+
+;; Both merge implementations must preserve unilateral edits and converge on equal edited sides.
+(def- hostile-merge-clean ((base str) (ours str) (theirs str) (want str)) -> bool
+  (and (match (df/merge3 base ours theirs)
+         ((r/Ok m) (and (df/merge3-clean m) (fx= (df/merge3-conflicts m) 0)
+                        (equal (df/merge3-format m t "o" "b" "t") (r/Ok want))))
+         ((r/Err _) nil))
+       (match (mg3/merge3-with (mg3/mergeopts-with-text (mg3/merge3-default-opts) t) base ours theirs)
+         ((r/Ok m) (and (fx= (mg3/mergeresult-conflicts m) 0) (equal (mg3/mergeresult-text m) want)))
+         ((r/Err _) nil))))
+
+;; All 3,844 pairs cover repeated-line graphs, empty inputs, mixed terminators, NUL and missing LF.
+(def- hostile-pairs ((i i64) (j i64) (f th/Tally)) -> th/Tally
+  (cond
+    ((fx>= i 62) f)
+    ((fx>= j 62) (hostile-pairs (fx+ i 1) 0 f))
+    (t (let ((a (hostile-doc i)) (b (hostile-doc j)))
+         (hostile-pairs i (fx+ j 1)
+           (th/ckb (cat "hostile reconstruction and merge " (str i) ":" (str j))
+             (and (hostile-scripts a b) (hostile-merge-clean a a b b)
+                  (hostile-merge-clean a b a b) (hostile-merge-clean a b b b)) f))))))
+
+;; Checks actual string identity in a Same span, including the unshared prefix before realignment.
+(def- sharing-span ((a (vec str)) (b (vec str)) (x i64) (y i64) (n i64) (from i64) (share bool)) -> bool
+  (or (fx= n 0)
+      (and (equal (eq (vec-ref a x) (vec-ref b y)) (and share (fx>= y from)))
+           (sharing-span a b (fx+ x 1) (fx+ y 1) (fx- n 1) from share))))
+
+;; Visits every Same pair and requires at least one, so an empty or entirely changed script cannot pass.
+(def- sharing-edits ((a (vec str)) (b (vec str)) (es (list df/Edit)) (from i64) (share bool) (seen i64)) -> bool
+  (if (null es) (fx> seen 0)
+    (match (car es)
+      ((df/Same x y n)
+       (and (sharing-span a b x y n from share)
+            (sharing-edits a b (cdr es) from share (fx+ seen n))))
+      (_ (sharing-edits a b (cdr es) from share seen)))))
+
+;; Shifts 1..15 reuse handles after alignment; shifts 16 and 17 fall back without sharing.
+(def- sharing-shift ((d df/Diff) (shift i64)) -> bool
+  (sharing-edits (df/diff-a d) (df/diff-b d) (df/diff-edits d) shift (fx< shift 16) 0))
+
+;; Pins replay, minimum distance and object sharing around the tokenizer's 16-miss fallback boundary.
+(def- t-sharing-shifts ((i i64) (f th/Tally)) -> th/Tally
+  (if (fx> i 17) f
+    (let* ((a (mk-seq 0 80 0 0 "" (strbuf-new 1024)))
+           (head (mk-seq 0 i 0 1 "header_" (strbuf-new 256)))
+           (b (cat head a)) (c (mk-seq i 80 0 0 "" (strbuf-new 1024))))
+      (t-sharing-shifts (fx+ i 1)
+        (->> f
+          (th/ckb (cat "insert shift " (str i)) (and (fx= (dist a b) i) (round-trip a b)))
+          (th/ckb (cat "delete shift " (str i)) (and (fx= (dist a c) i) (round-trip a c)))
+          (th/ckb (cat "insert shift object identity " (str i)) (sharing-shift (dl a b) i))
+          (th/ckb (cat "delete shift object identity " (str i)) (sharing-shift (dl a c) i)))))))
+
+;; The last Myers box charges five steps after the middle search's 22: 26 fails, 27 succeeds.
+(def- t-final-box-work ((f th/Tally)) -> th/Tally
+  (let ((a "a\nb\na\nb\n") (b "b\na\nb\na\n"))
+    (->> f
+      (ckerr "final Myers box enforces work 26" "max-work"
+        (match (df/diff-lines-with (lim 100 100 1000 26) a b)
+          ((r/Ok _) "ok") ((r/Err e) (cat "ERR:" e))))
+      (th/ck "final Myers box work 27 reconstructs" b
+        (match (df/diff-lines-with (lim 100 100 1000 27) a b)
+          ((r/Ok d) (th/result-text (df/diff-apply-edits d) "ERR:")) ((r/Err e) e)))
+      (ckerr "unified final Myers box enforces work 26" "max-work" (uf-err-str (lim 100 100 1000 26) nil a b)))))
+
 (def main () -> str
   (let ((tl (->> (th/make-tally 0 nil)
               (t-split)
@@ -1187,7 +1287,10 @@
               (t-review-f)
               (t-myers-hostile)
               (t-r2-boundaries)
-              (t-r2-memory))))
+              (t-r2-memory)
+              (t-final-box-work)
+              (t-sharing-shifts 1)
+              (hostile-pairs 0 0))))
     (if (null (th/tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (th/tally-n tl)) " checks")
       (cat "FAIL: " (string-join (reverse (th/tally-fails tl)) "; ")))))

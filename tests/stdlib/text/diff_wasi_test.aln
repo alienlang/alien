@@ -152,12 +152,15 @@
          (st-a (cat hdr "0123456X89abcdefghijklmno\n" tail60))
          (st-b (cat hdr "0123456Y89abcdefghijklmno\n" tail60))
          (ok-m1 (and (rt-ok? st-a st-b) (match (df/diff-lines st-a st-b) ((r/Ok d) (fx= (df/diff-distance d) 2)) (_ nil))))
-         ;; M2: unique-subseq (ad=61, dx+dy=2101, L==R) exact max-work gate: 8000 must Err (kills dropping 24*(dx+dy)), 9238 Ok.
+         ;; M2: unique-subseq (ad=61, dx+dy=2101, L==R): 8000 fails (pins the unique-work gate).
+         ;; The final box charges two more steps than the middle search: 9239 fails, 9240 succeeds.
          (m2-a (cat (mk-t-tail 0 (mk-m2-blocks 0 t (strbuf-new 16384))) "T_0\n"))
          (m2-b (mk-t-tail 0 (mk-m2-blocks 0 nil (strbuf-new 16384))))
          (ok-m2 (and (match (df/unified-format-with (df/make-difflimits 10000 500 1000000 8000) 3 nil "a" "b" m2-a m2-b)
                        ((r/Err e) (fx>= (string-find e "max-work" 0) 0)) (_ nil))
-                     (match (df/unified-format-with (df/make-difflimits 10000 500 1000000 9238) 3 nil "a" "b" m2-a m2-b)
+                     (match (df/unified-format-with (df/make-difflimits 10000 500 1000000 9239) 3 nil "a" "b" m2-a m2-b)
+                       ((r/Err e) (fx>= (string-find e "max-work" 0) 0)) (_ nil))
+                     (match (df/unified-format-with (df/make-difflimits 10000 500 1000000 9240) 3 nil "a" "b" m2-a m2-b)
                        ((r/Ok _) t) (_ nil))))
          ;; D12: na = 70 without trailing NL, b extends last line -> must NOT match line 69 via match-bytes-u56.
          (no-nl-a (mk-shape 70 "line_payload_" "\n" nil 0 0 (strbuf-new 2048)))

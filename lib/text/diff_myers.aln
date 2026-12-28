@@ -804,8 +804,9 @@
   (def- mm-run ((xyv i32-vec) (xyi i32-vec) (cnt i32-vec) (ybase i64) (m i64) (mb i64) (bo i64) (maxd i64) (maxw i64)
                 (stk !i32-vec) (sp i64) (vv !i32-vec) (mk !u8-vec) (w i64)) -> !u8-vec
     (cond
-      ((fx<= sp 0) mk)
+      ;; The final box can charge work too: enforce its cost before accepting an empty stack.
       ((fx> w maxw) (mm-fail mk 1))
+      ((fx<= sp 0) mk)
       (t
        (let* ((sp0 (fx- sp 5))
               (bx0 (i32-vec-ref stk sp0))

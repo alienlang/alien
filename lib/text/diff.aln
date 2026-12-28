@@ -129,7 +129,8 @@
         ((fx= nref 0) (split-lines-loop s 0 n nil 0))
         (t (split-share-loop s 0 n ref nref 0 0 nil 0)))))
 
-  ;; Counted line tokenizer reusing ref[cnt+off] (and +/-1 shifts); bails to split-lines-loop after 16 misses.
+  ;; Reuses ref[cnt+off], then +/-miss: shifts 1..15 realign, while 16 misses fall back to splitting.
+  ;; Fewer probes trade less sharing on scattered deletions/swaps for longer shift alignment.
   (def- split-share-loop ((s str) (i i64) (n i64) (ref (vec str)) (nref i64) (off i64) (miss i64)
                            (acc (list str)) (cnt i64)) -> (vec str)
     (let* ((k (bytes-find-byte s i 10))
@@ -138,15 +139,17 @@
            (ai (fx+ cnt off)))
       (bind ((tok str) (off2 i64) (m2 i64))
         (let ((same (matching-line ref ai nref s i w)))
-          (if (not (null same))
-            (values same off 0)
-            (let ((next (matching-line ref (fx+ ai 1) nref s i w)))
-              (if (not (null next))
-                (values next (fx+ off 1) 0)
-                (let ((prev (matching-line ref (fx- ai 1) nref s i w)))
-                  (if (not (null prev))
-                    (values prev (fx- off 1) 0)
-                    (values (sub s i end) off (fx+ miss 1))))))))
+          (cond
+            ((not (null same)) (values same off 0))
+            ((fx= miss 0) (values (sub s i end) off 1))
+            (t
+             (let ((next (matching-line ref (fx+ ai miss) nref s i w)))
+               (if (not (null next))
+                 (values next (fx+ off miss) 0)
+                 (let ((prev (matching-line ref (fx- ai miss) nref s i w)))
+                   (if (not (null prev))
+                     (values prev (fx- off miss) 0)
+                     (values (sub s i end) off (fx+ miss 1)))))))))
         (cond
           ((or (fx< k 0) (fx>= end n))
            (fill-rev-str acc (vec-make (fx+ cnt 1) tok) (fx- cnt 1)))

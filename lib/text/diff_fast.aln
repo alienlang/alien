@@ -1,5 +1,5 @@
 ;;; lib/text/diff_fast.aln -- Zero-substring offset scanning, open-addressed interning, and direct unified diff rendering
-;;; Internal helper sub-module imported by lib/text/diff.aln (not a public API).
+;;; Internal scanning and unified-rendering helpers for text.diff (not a public API).
 
 (module text.diff_fast
   (export unified-format-fast hash-range count-lines-lim)
