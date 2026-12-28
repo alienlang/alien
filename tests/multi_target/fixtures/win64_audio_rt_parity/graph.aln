@@ -1,0 +1,334 @@
+;;; Typed DSP graph validation, routing and lowering, for win64_audio_rt_parity_test.aln.
+;;; Certified Wave 1, Wave 2 and Wave 3 graphs must validate and lower to programs with no violations.
+;;; That includes the 64-voice `w3-synth64` graph (0 inputs, 2 outputs, 134 parameters), lowered through
+;;; `audio_rt.lower` like the 4-input gain-mix (4 -> 2), 2-input biquad/delay/complim (2 -> 2) and 1-input
+;;; SVF (1 -> 1) graphs. Graph outputs must equal `channels_out` (at most 64) and every output port must
+;;; be a valid input or node output.
+;;; Every rejection below breaks exactly one rule of `audio_rt.graph` and pins the full violation list
+;;; (or the `audio_rt.lower:` prefix), so the cases fail independently. Limit edges pin
+;;; max_frames, channel counts, rates, ring exponents and bank sections at `N` versus `N+1`.
+
+(import ar_show :as w)
+(import audio_rt.graph :as gr)
+(import audio_rt.kernels_w1 :as k1)
+(import audio_rt.kernels_w2 :as k2)
+(import audio_rt.lower :as lw)
+(import audio_rt.sched :as sc)
+(import audio_rt.ir :as ir)
+(import result :as res)
+
+;; A minimal valid gain graph, the base every single-rule negative mutates.
+(def- mini () -> gr/Graph
+  (gr/make-graph "mini" 128 1 1 (list 44100 48000) 6 16 8 t 16384
+                 (list (gr/make-gparam 0 "g" 0.0 2.0 1.0 0.0))
+                 nil
+                 (list (gr/make-gnode 0 "n0" (gr/NGain 1 0) (list (gr/GIn 0))))
+                 (list (gr/GNodePort 0 0))))
+
+;; Mini graph with one header field replaced, everything else valid.
+(def- mini-with ((name str) (mf i64) (ci i64) (co i64) (rates (list i64)) (rl i64) (eb i64) (gb i64) (ceil i64)) -> gr/Graph
+  (gr/make-graph name mf ci co rates rl eb gb t ceil
+                 (list (gr/make-gparam 0 "g" 0.0 2.0 1.0 0.0))
+                 nil
+                 (list (gr/make-gnode 0 "n0" (gr/NGain 1 0) (list (gr/GIn 0))))
+                 (list (gr/GNodePort 0 0))))
+
+;; View of output wires as data, so swapped outputs fail.
+(def- wire-views ((ws (list sc/Wire))) -> (list (list i64))
+  (if (null ws) nil (cons (match (car ws) ((sc/WireOut s po) (list s po)) ((sc/WireIn c) (list -1 c)))
+    (wire-views (cdr ws)))))
+
+;; Program view of a lowered graph, with an error if lowering failed.
+;; Includes the exact output wiring (step and port), so swapped outputs cannot pass.
+(def- prog-view ((r (res/Result sc/Program str))) -> any
+  (match r
+    ((res/Ok p) (list "Ok" (ir/kernel-name (sc/program-kernel p)) (sc/program-latency p) (len (sc/program-params p))
+                      (sc/program-violations p) (wire-views (sc/program-out-wires p))))
+    ((res/Err e) (list "Err" e))))
+
+;; The same graph with its node list reversed, so topological sorting actually acts.
+(def- rev-nodes ((g gr/Graph)) -> gr/Graph
+  (gr/make-graph (gr/graph-name g) (gr/graph-max-frames g) (gr/graph-chans-in g) (gr/graph-chans-out g)
+    (gr/graph-rates g) (gr/graph-ring-log2 g) (gr/graph-budget-e g) (gr/graph-group-g g) (gr/graph-fused g)
+    (gr/graph-ceiling g) (gr/graph-params g) (gr/graph-banks g) (reverse (gr/graph-nodes g)) (gr/graph-outputs g)))
+
+;; Node ids of a graph, in stored order.
+(def- node-ids ((ns (list gr/GNode)) (acc (list i64))) -> (list i64)
+  (if (null ns) (reverse acc) (node-ids (cdr ns) (cons (gr/gnode-id (car ns)) acc))))
+
+;; `n` copies of the same output port, for channel-count edges.
+(def- outs-n ((n i64) (acc (list gr/GPort))) -> (list gr/GPort)
+  (if (fx<= n 0) acc (outs-n (fx- n 1) (cons (gr/GNodePort 0 0) acc))))
+
+;; Input and output port counts of every node kind.
+(def- kind-cases () -> str
+  (let ((t (lambda ((nk gr/NodeKind)) -> (pair i64 i64) (cons (gr/node-kind-ins nk) (gr/node-kind-outs nk)))))
+    (cat
+      (w/check "kind gain" (funcall t (gr/NGain 2 0)) (cons 2 2))
+      (w/check "kind mix" (funcall t (gr/NMix 3 2)) (cons 6 2))
+      (w/check "kind pan" (funcall t (gr/NPan 0)) (cons 1 2))
+      (w/check "kind dc" (funcall t (gr/NDcBlock 2 0)) (cons 2 2))
+      (w/check "kind smooth" (funcall t (gr/NSmooth 0 0.5)) (cons 0 1))
+      (w/check "kind biquad" (funcall t (gr/NBiquad 2 8 0)) (cons 2 2))
+      (w/check "kind svf" (funcall t (gr/NSvf 16 0 1 (gr/SvfLP) (list 1.0))) (cons 1 1))
+      (w/check "kind delay int" (funcall t (gr/NDelayInt 2 4096 0 1)) (cons 2 2))
+      (w/check "kind delay frac" (funcall t (gr/NDelayFrac 2 4096 0 1)) (cons 2 2))
+      (w/check "kind blep" (funcall t (gr/NPolyBlep 0 0)) (cons 0 1))
+      (w/check "kind sine" (funcall t (gr/NPolySine 0)) (cons 0 1))
+      (w/check "kind xorshift" (funcall t (gr/NXorshift 1)) (cons 0 1))
+      (w/check "kind adsr" (funcall t (gr/NAdsr 0 1 2 3 4)) (cons 0 1))
+      (w/check "kind shaper" (funcall t (gr/NWaveshaper 2 0 1)) (cons 2 2))
+      (w/check "kind voicebank" (funcall t (gr/NVoiceBank 64 0 64 128 129 130 131 132 133 (list 0.0))) (cons 0 2))
+      (w/check "kind comp" (funcall t (gr/NComp 2 32 16 0 1 2 3 4)) (cons 2 2))
+      (w/check "kind limiter" (funcall t (gr/NLimiter 2 32 16 5 6)) (cons 2 2))
+      (w/check "kind meter" (funcall t (gr/NMeter 2 0)) (cons 2 2)))))
+
+;; Certified graphs validate, order, latency and lower without violations.
+(def- cert-cases () -> str
+  (let* ((gm (k1/w1-gain-mix-graph t)) (bq (k1/w1-biquad8-graph t)) (sv (k1/w2-svf16-graph t))
+         (dl (k1/w1-delay-graph t)) (sy (k2/w3-synth64-graph t)) (cl (k2/w6-comp-lim-graph t)))
+    (cat
+      (w/check "cert gain valid" (gr/graph-violations gm) (list))
+      (w/check "cert biquad valid" (gr/graph-violations bq) (list))
+      (w/check "cert svf valid" (gr/graph-violations sv) (list))
+      (w/check "cert delay valid" (gr/graph-violations dl) (list))
+      (w/check "cert synth valid" (gr/graph-violations sy) (list))
+      (w/check "cert complim valid" (gr/graph-violations cl) (list))
+      (w/check "cert gain unfused valid" (gr/graph-violations (k1/w1-gain-mix-graph nil)) (list))
+      (w/check "gain topo" (gr/topo-order gm) (list 0 1 2))
+      (w/check "gain topo reversed" (gr/topo-order (rev-nodes gm)) (list 1 0 2))
+      (w/check "gain rev nodes order" (node-ids (gr/graph-nodes (rev-nodes gm)) nil) (list 2 1 0))
+      (w/check "complim topo" (gr/topo-order cl) (list 0 1))
+      (w/check "complim topo reversed" (gr/topo-order (rev-nodes cl)) (list 0 1))
+      (w/check "complim rev nodes order" (node-ids (gr/graph-nodes (rev-nodes cl)) nil) (list 1 0))
+      (w/check "biquad topo" (gr/topo-order bq) (list 0))
+      (w/check "biquad topo reversed" (gr/topo-order (rev-nodes bq)) (list 0))
+      (w/check "gain latency" (gr/graph-output-latency gm) 0)
+      (w/check "biquad latency" (gr/graph-output-latency bq) 0)
+      (w/check "svf latency" (gr/graph-output-latency sv) 0)
+      (w/check "delay latency" (gr/graph-output-latency dl) 0)
+      (w/check "synth latency" (gr/graph-output-latency sy) 0)
+      (w/check "complim latency" (gr/graph-output-latency cl) 32)
+      (w/check "gain no cyclic delays" (gr/graph-cyclic-delays gm) (list))
+      (w/check "gain cyclic reversed" (gr/graph-cyclic-delays (rev-nodes gm)) (list))
+      (w/check "complim no cyclic delays" (gr/graph-cyclic-delays cl) (list))
+      (w/check "complim cyclic reversed" (gr/graph-cyclic-delays (rev-nodes cl)) (list))
+      (w/check "mini valid" (gr/graph-violations (mini)) (list))
+      (w/check "mini topo" (gr/topo-order (mini)) (list 0))
+      (w/check "mini topo reversed" (gr/topo-order (rev-nodes (mini))) (list 0))
+      (w/check "mini latency" (gr/graph-output-latency (mini)) 0)
+      (w/check "lower mini" (prog-view (lw/lower-graph (mini))) (list "Ok" "mini" 0 1 nil (list (list 0 0))))
+      (w/check "lower bad graph" (w/err-of (lw/lower-graph (mini-with "mini" 0 1 1 (list 44100 48000) 6 16 8 0)))
+        "audio_rt.lower: graph max_frames must be in 1 .. 4096")
+      (cat
+        (w/check "gain param a" (let ((p (k1/w1-gain-mix t))) (list (sc/paramspec-def (car (sc/program-params p))) (sc/paramspec-def (car (cdr (sc/program-params p))))))
+          (list 1.0 0.5))
+        (w/check "gain params names" (let ((p (k1/w1-gain-mix t))) (list (sc/paramspec-name (car (sc/program-params p))) (sc/paramspec-name (car (cdr (sc/program-params p))))))
+          (list "gain_a" "gain_b"))
+        (w/check "lower gain" (prog-view (lw/lower-graph gm)) (list "Ok" "adsp_w1_gain_mix" 0 2 nil (list (list 2 0) (list 2 1))))
+        (w/check "lower biquad" (prog-view (lw/lower-graph bq)) (list "Ok" "adsp_w1_biquad8" 0 0 nil (list (list 0 0) (list 0 1))))
+        (w/check "lower svf" (prog-view (lw/lower-graph sv)) (list "Ok" "adsp_w2_svf16" 0 2 nil (list (list 0 0))))
+        (w/check "lower delay" (prog-view (lw/lower-graph dl)) (list "Ok" "adsp_w1_delay" 0 2 nil (list (list 0 0) (list 0 1))))
+        (w/check "lower synth" (prog-view (lw/lower-graph sy)) (list "Ok" "adsp_w3_synth64" 0 134 nil (list (list 0 0) (list 0 1))))
+        (w/check "lower complim" (prog-view (lw/lower-graph cl)) (list "Ok" "adsp_w6_comp_lim" 32 7 nil (list (list 1 0) (list 1 1))))))))
+
+;; Header rule singletons, each pinned to the exact first violation.
+(def- header-cases () -> str
+  (cat
+    (w/check "name reserved" (gr/graph-violations (mini-with "_adsp_i_x" 128 1 1 (list 44100 48000) 6 16 8 0))
+      (list "graph name must be a C identifier not starting with '_adsp_i_'"))
+    (w/check "name digit" (gr/graph-violations (mini-with "1bad" 128 1 1 (list 44100 48000) 6 16 8 0))
+      (list "graph name must be a C identifier not starting with '_adsp_i_'"))
+    (w/check "frames 0" (gr/graph-violations (mini-with "mini" 0 1 1 (list 44100 48000) 6 16 8 0))
+      (list "graph max_frames must be in 1 .. 4096"))
+    (w/check "frames 4097" (gr/graph-violations (mini-with "mini" 4097 1 1 (list 44100 48000) 6 16 8 0))
+      (list "graph max_frames must be in 1 .. 4096"))
+    (w/check "frames 4096 ok" (gr/graph-violations (mini-with "mini" 4096 1 1 (list 44100 48000) 6 16 8 0)) (list))
+    (w/check "chans 65" (gr/graph-violations (mini-with "mini" 128 65 1 (list 44100 48000) 6 16 8 0))
+      (list "graph channel counts must be in 0 .. 64"))
+    (w/check "chans 64 inputs ok" (gr/graph-violations (mini-with "mini" 128 64 1 (list 44100 48000) 6 16 8 0))
+      (list))
+    (w/check "chans 64 outputs ok" (gr/graph-violations
+        (gr/make-graph "mini" 128 1 64 (list 44100 48000) 6 16 8 t 0
+          (list (gr/make-gparam 0 "g" 0.0 2.0 1.0 0.0)) nil
+          (list (gr/make-gnode 0 "n0" (gr/NGain 1 0) (list (gr/GIn 0)))) (outs-n 64 nil)))
+      (list))
+    (w/check "chans 65 outputs" (gr/graph-violations
+        (gr/make-graph "mini" 128 1 65 (list 44100 48000) 6 16 8 t 0
+          (list (gr/make-gparam 0 "g" 0.0 2.0 1.0 0.0)) nil
+          (list (gr/make-gnode 0 "n0" (gr/NGain 1 0) (list (gr/GIn 0)))) (outs-n 65 nil)))
+      (list "graph channel counts must be in 0 .. 64"))
+    (w/check "chans -1"
+      (gr/graph-violations
+        (gr/make-graph "mini" 128 -1 0 (list 44100 48000) 6 16 8 t 0
+          (list (gr/make-gparam 0 "g" 0.0 2.0 1.0 0.0)) nil
+          (list (gr/make-gnode 0 "n0" (gr/NSmooth 0 0.5) nil)) nil))
+      (list "graph channel counts must be in 0 .. 64"))
+    (w/check "rates empty" (gr/graph-violations (mini-with "mini" 128 1 1 (list) 6 16 8 0))
+      (list "graph rates must be non-empty, unique, in 1 .. 384000"))
+    (w/check "rates dup" (gr/graph-violations (mini-with "mini" 128 1 1 (list 44100 44100) 6 16 8 0))
+      (list "graph rates must be non-empty, unique, in 1 .. 384000"))
+    (w/check "rates zero" (gr/graph-violations (mini-with "mini" 128 1 1 (list 0) 6 16 8 0))
+      (list "graph rates must be non-empty, unique, in 1 .. 384000"))
+    (w/check "rates high" (gr/graph-violations (mini-with "mini" 128 1 1 (list 384001) 6 16 8 0))
+      (list "graph rates must be non-empty, unique, in 1 .. 384000"))
+    (w/check "rates 384000 ok" (gr/graph-violations (mini-with "mini" 128 1 1 (list 384000) 6 16 8 0)) (list))
+    (w/check "ring 3" (gr/graph-violations (mini-with "mini" 128 1 1 (list 44100 48000) 3 16 8 0))
+      (list "graph ring_log2 must be in 4 .. 12 with 1 <= G <= E <= 2^ring_log2"))
+    (w/check "ring 12 ok" (gr/graph-violations (mini-with "mini" 128 1 1 (list 44100 48000) 12 16 8 0)) (list))
+    (w/check "ring 13" (gr/graph-violations (mini-with "mini" 128 1 1 (list 44100 48000) 13 16 8 0))
+      (list "graph ring_log2 must be in 4 .. 12 with 1 <= G <= E <= 2^ring_log2"))
+    (w/check "group 0" (gr/graph-violations (mini-with "mini" 128 1 1 (list 44100 48000) 6 16 0 0))
+      (list "graph ring_log2 must be in 4 .. 12 with 1 <= G <= E <= 2^ring_log2"))
+    (w/check "group over budget" (gr/graph-violations (mini-with "mini" 128 1 1 (list 44100 48000) 6 4 8 0))
+      (list "graph ring_log2 must be in 4 .. 12 with 1 <= G <= E <= 2^ring_log2"))
+    (w/check "budget over cap" (gr/graph-violations (mini-with "mini" 128 1 1 (list 44100 48000) 4 32 1 0))
+      (list "graph ring_log2 must be in 4 .. 12 with 1 <= G <= E <= 2^ring_log2"))
+    (w/check "budget 16 cap 16 ok" (gr/graph-violations (mini-with "mini" 128 1 1 (list 44100 48000) 4 16 16 0)) (list))
+    (w/check "budget 17 cap 16" (gr/graph-violations (mini-with "mini" 128 1 1 (list 44100 48000) 4 17 1 0))
+      (list "graph ring_log2 must be in 4 .. 12 with 1 <= G <= E <= 2^ring_log2"))
+    (w/check "ceiling -1" (gr/graph-violations (mini-with "mini" 128 1 1 (list 44100 48000) 6 16 8 -1))
+      (list "graph ceiling must be non-negative"))))
+
+;; Parameter and node singletons.
+(def- param-node-cases () -> str
+  (let ((with-params (lambda ((ps (list gr/GParam))) -> gr/Graph
+                       (gr/make-graph "mini" 128 1 1 (list 44100 48000) 6 16 8 t 0 ps nil
+                         (list (gr/make-gnode 0 "n0" (gr/NGain 1 0) (list (gr/GIn 0))))
+                         (list (gr/GNodePort 0 0)))))
+         (with-nodes (lambda ((ns (list gr/GNode))) -> gr/Graph
+                       (gr/make-graph "mini" 128 1 1 (list 44100 48000) 6 16 8 t 0
+                         (list (gr/make-gparam 0 "g" 0.0 2.0 1.0 0.0)) nil ns (list (gr/GNodePort 0 0))))))
+    (cat
+      (w/check "param id" (gr/graph-violations (funcall with-params (list (gr/make-gparam 1 "g" 0.0 2.0 1.0 0.0))))
+        (list "graph param 'g': invalid, duplicate, or non-sequential"))
+      (w/check "param dup name" (gr/graph-violations (funcall with-params
+          (list (gr/make-gparam 0 "g" 0.0 2.0 1.0 0.0) (gr/make-gparam 1 "g" 0.0 2.0 1.0 0.0))))
+        (list "graph param 'g': invalid, duplicate, or non-sequential"))
+      (w/check "param default out" (gr/graph-violations (funcall with-params (list (gr/make-gparam 0 "g" 0.0 2.0 3.0 0.0))))
+        (list "graph param 'g': default outside [lo, hi]"))
+      (w/check "param stab" (gr/graph-violations (funcall with-params (list (gr/make-gparam 0 "g" 0.0 2.0 1.0 0.5))))
+        (list "graph param 'g': invalid or violated stability limit"))
+      (w/check "param nonfinite" (gr/graph-violations (funcall with-params (list (gr/make-gparam 0 "g" (w/inf) 2.0 1.0 0.0))))
+        (list "graph param 'g': non-finite range or default"))
+      (w/check "node id"
+        (gr/graph-violations
+          (gr/make-graph "mini" 128 1 1 (list 44100 48000) 6 16 8 t 0
+            (list (gr/make-gparam 0 "g" 0.0 2.0 1.0 0.0)) nil
+            (list (gr/make-gnode 1 "n0" (gr/NGain 1 0) (list (gr/GIn 0))))
+            (list (gr/GNodePort 1 0))))
+        (list "node 'n0': non-sequential id"))
+      (w/check "node reserved name" (gr/graph-violations (funcall with-nodes (list (gr/make-gnode 0 "_sched" (gr/NGain 1 0) (list (gr/GIn 0))))))
+        (list "node '_sched': invalid, reserved, or duplicate name"))
+      (w/check "node gain chans"
+        (gr/graph-violations
+          (gr/make-graph "mini" 128 1 0 (list 44100 48000) 6 16 8 t 0
+            (list (gr/make-gparam 0 "g" 0.0 2.0 1.0 0.0)) nil
+            (list (gr/make-gnode 0 "n0" (gr/NGain 0 0) nil)) nil))
+        (list "node 'n0': NGain chans must be 1..16"))
+      (w/check "node gain param" (gr/graph-violations (funcall with-nodes (list (gr/make-gnode 0 "n0" (gr/NGain 1 9) (list (gr/GIn 0))))))
+        (list "node 'n0': NGain invalid param id"))
+      (w/check "node input count" (gr/graph-violations (funcall with-nodes (list (gr/make-gnode 0 "n0" (gr/NGain 1 0) (list)))))
+        (list "node 'n0': input count mismatch"))
+      (w/check "node input port" (gr/graph-violations (funcall with-nodes (list (gr/make-gnode 0 "n0" (gr/NGain 1 0) (list (gr/GIn 9))))))
+        (list "node 'n0': invalid input port"))
+      (w/check "outputs missing" (gr/graph-violations
+          (gr/make-graph "mini" 128 1 1 (list 44100 48000) 6 16 8 t 0
+            (list (gr/make-gparam 0 "g" 0.0 2.0 1.0 0.0)) nil
+            (list (gr/make-gnode 0 "n0" (gr/NGain 1 0) (list (gr/GIn 0)))) nil))
+        (list "graph outputs length must equal channels_out"))
+      (w/check "outputs bad port" (gr/graph-violations
+          (gr/make-graph "mini" 128 1 1 (list 44100 48000) 6 16 8 t 0
+            (list (gr/make-gparam 0 "g" 0.0 2.0 1.0 0.0)) nil
+            (list (gr/make-gnode 0 "n0" (gr/NGain 1 0) (list (gr/GIn 0)))) (list (gr/GNodePort 9 0))))
+        (list "graph outputs contain an invalid port")))))
+
+;; Zero-delay cycle and biquad-bank ownership singletons.
+(def- cycle-cases () -> str
+  (let ((with-bank (lambda ((ns (list gr/GNode))) -> gr/Graph
+                      (let* ((bq (k1/w1-biquad8-graph t)) (bank (car (gr/graph-banks bq))))
+                        (gr/make-graph "mini" 128 2 2 (list 44100 48000) 6 16 8 t 393216 nil (list bank) ns
+                          (list (gr/GNodePort 0 0) (gr/GNodePort 0 1)))))))
+    (cat
+      (w/check "zero-delay cycle" (gr/graph-violations
+          (gr/make-graph "mini" 128 1 1 (list 44100 48000) 6 16 8 t 0
+            (list (gr/make-gparam 0 "g" 0.0 2.0 1.0 0.0)) nil
+            (list (gr/make-gnode 0 "n0" (gr/NGain 1 0) (list (gr/GNodePort 1 0)))
+                  (gr/make-gnode 1 "n1" (gr/NGain 1 0) (list (gr/GNodePort 0 0))))
+            (list (gr/GNodePort 0 0))))
+        (list "graph contains a zero-delay cycle (every feedback cycle must pass through NDelayInt or NDelayFrac)"))
+      (w/check "delay breaks cycle" (gr/graph-violations
+          (gr/make-graph "mini" 128 1 1 (list 44100 48000) 6 16 8 t 0
+            (list (gr/make-gparam 0 "d" 1.0 4096.0 256.0 0.0) (gr/make-gparam 1 "fb" -0.95 0.95 0.45 1.0)) nil
+            (list (gr/make-gnode 0 "n0" (gr/NGain 1 0) (list (gr/GNodePort 1 0)))
+                  (gr/make-gnode 1 "n1" (gr/NDelayInt 1 4096 0 1) (list (gr/GNodePort 0 0))))
+            (list (gr/GNodePort 0 0))))
+        (list))
+      (w/check "bank two owners" (gr/graph-violations (funcall with-bank (list (gr/make-gnode 0 "n0" (gr/NBiquad 2 8 0) (list (gr/GIn 0) (gr/GIn 1))) (gr/make-gnode 1 "n1" (gr/NBiquad 2 8 0) (list (gr/GIn 0) (gr/GIn 1))))))
+        (list "node 'n1': bank 0 is already owned by another biquad node"))
+      (w/check "bank unused"
+        (gr/graph-violations
+          (let* ((bq (k1/w1-biquad8-graph t)) (bank (car (gr/graph-banks bq))))
+            (gr/make-graph "mini" 128 2 2 (list 44100 48000) 6 16 8 t 393216 nil (list bank) nil
+              (list (gr/GIn 0) (gr/GIn 1)))))
+        (list "graph bank 'eq8': bank is unused (no NBiquad node owns it)")))))
+
+;; Biquad bank singletons against the certified bank, one rule each.
+(def- bank-cases () -> str
+  (let* ((bq (k1/w1-biquad8-graph t))
+         (bank (car (gr/graph-banks bq)))
+         (defs (gr/gbank-defaults bank))
+         (with-banks (lambda ((bs (list gr/GBank))) -> gr/Graph
+                       (gr/make-graph "adsp_w1_biquad8" 128 2 2 (list 44100 48000 96000) 6 16 8 t 393216 nil bs
+                         (gr/graph-nodes bq) (gr/graph-outputs bq))))
+         (mk (lambda ((id i64) (secs i64) (mb f64) (mg f64) (ds (list f64)) (fl i64) (wh i64)) -> gr/GBank
+               (gr/make-gbank id "eq8" secs t mb mg ds fl wh))))
+    (cat
+      (w/check "bank sections 0" (gr/graph-violations
+          (gr/make-graph "adsp_w1_biquad8" 128 2 2 (list 44100 48000 96000) 6 16 8 t 393216 nil
+            (list (gr/make-gbank 0 "eq8" 0 t 100.0 0.001 nil 64 64))
+            (list (gr/make-gnode 0 "bq8" (gr/NBiquad 2 0 0) (list (gr/GIn 0) (gr/GIn 1))))
+            (list (gr/GNodePort 0 0) (gr/GNodePort 0 1))))
+        (list "graph bank 'eq8': sections must be in 1..32" "node 'bq8': NBiquad sections must be 1..32"))
+      (w/check "bank sections 33" (gr/graph-violations
+          (gr/make-graph "adsp_w1_biquad8" 128 2 2 (list 44100 48000 96000) 6 16 8 t 393216 nil
+            (list (gr/make-gbank 0 "eq8" 33 t 100.0 0.001
+              (append defs (append defs (append defs (append defs (list 0.0 0.0 0.0 0.0 0.0))))) 64 64))
+            (list (gr/make-gnode 0 "bq8" (gr/NBiquad 2 33 0) (list (gr/GIn 0) (gr/GIn 1))))
+            (list (gr/GNodePort 0 0) (gr/GNodePort 0 1))))
+        (list "graph bank 'eq8': sections must be in 1..32" "node 'bq8': NBiquad sections must be 1..32"))
+      (w/check "node sections 0" (gr/graph-violations
+          (gr/make-graph "adsp_w1_biquad8" 128 2 2 (list 44100 48000 96000) 6 16 8 t 393216 nil
+            (list (funcall mk 0 0 100.0 0.001 nil 64 64))
+            (list (gr/make-gnode 0 "bq8" (gr/NBiquad 2 0 0) (list (gr/GIn 0) (gr/GIn 1))))
+            (list (gr/GNodePort 0 0) (gr/GNodePort 0 1))))
+        (list "graph bank 'eq8': sections must be in 1..32" "node 'bq8': NBiquad sections must be 1..32"))
+      (w/check "node sections 33" (gr/graph-violations
+          (gr/make-graph "adsp_w1_biquad8" 128 2 2 (list 44100 48000 96000) 6 16 8 t 393216 nil
+            (list (funcall mk 0 33 100.0 0.001 (append defs (append defs (append defs (append defs (list 0.0 0.0 0.0 0.0 0.0))))) 64 64))
+            (list (gr/make-gnode 0 "bq8" (gr/NBiquad 2 33 0) (list (gr/GIn 0) (gr/GIn 1))))
+            (list (gr/GNodePort 0 0) (gr/GNodePort 0 1))))
+        (list "graph bank 'eq8': sections must be in 1..32" "node 'bq8': NBiquad sections must be 1..32"))
+      (w/check "bank sections 32 ok" (gr/graph-violations
+          (gr/make-graph "adsp_w1_biquad8" 128 2 2 (list 44100 48000 96000) 6 16 8 t 393216 nil
+            (list (funcall mk 0 32 100.0 0.001 (append defs (append defs (append defs defs))) 64 64))
+            (list (gr/make-gnode 0 "bq8" (gr/NBiquad 2 32 0) (list (gr/GIn 0) (gr/GIn 1))))
+            (list (gr/GNodePort 0 0) (gr/GNodePort 0 1))))
+        (list))
+      (w/check "bank sections 32 node mismatch" (gr/graph-violations (funcall with-banks (list (funcall mk 0 32 100.0 0.001 (append defs (append defs (append defs defs))) 64 64))))
+        (list "node 'bq8': NBiquad bank id missing or section count mismatch"))
+      (w/check "bank defaults short" (gr/graph-violations (funcall with-banks (list (funcall mk 0 8 100.0 0.001 (cdr defs) 64 64))))
+        (list "graph bank 'eq8': defaults length must equal 5 * sections"))
+      (w/check "bank fade high" (gr/graph-violations (funcall with-banks (list (funcall mk 0 8 100.0 0.001 defs 4097 64))))
+        (list "graph bank 'eq8': fade_len must be in 0..4096"))
+      (w/check "bank warm without fade" (gr/graph-violations (funcall with-banks (list (funcall mk 0 8 100.0 0.001 defs 0 64))))
+        (list "graph bank 'eq8': warm_hist must be 0 when fade_len is 0"))
+      (w/check "bank warm not pow2" (gr/graph-violations (funcall with-banks (list (funcall mk 0 8 100.0 0.001 defs 64 3))))
+        (list "graph bank 'eq8': warm_hist must be 0 or a power of two in 1..256"))
+      (w/check "bank margin 1" (gr/graph-violations (funcall with-banks (list (funcall mk 0 8 100.0 1.0 defs 64 64))))
+        (list "graph bank 'eq8': invalid mag_bound, margin, or unstable defaults")))))
+
+;; Print every case and assert the exact total so a dropped group or case fails.
+(def xa-cli-main () -> i64 (!io !exec)
+  (let ((cases (cat (kind-cases) (cert-cases) (header-cases) (param-node-cases) (cycle-cases) (bank-cases))))
+    (w/finish (cat cases (w/check "total cases" (w/count-lines cases) 109)))))

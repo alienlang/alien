@@ -1,0 +1,111 @@
+;;; Lossless text form and known-answer assertions, for win64_audio_rt_parity_test.aln.
+;;; Every value the fixtures judge is printed through `check` (exact), `check-close` (positive
+;;; tolerance) or `holds` (boolean with evidence). There are no print-only lines: `finish` prints
+;;; the recorded cases plus `complete`, and every other entry point stops the program on a mismatch.
+
+(module ar_show
+  (export show same? check holds check-close check-bits count-lines err-of finish inf nan hex)
+
+  (import result :as res)
+  (import str :as s)
+
+  ;; Positive infinity, made at run time so no compiler folds it into a literal.
+  (def inf () -> f64 (f64/ 1.0 0.0))
+
+  ;; A quiet NaN with the payload the hardware gives 0.0 / 0.0.
+  (def nan () -> f64 (f64/ 0.0 0.0))
+
+  ;; Append every element of an indexable value between delimiters.
+  (def- put-items! ((b !strbuf) (x any) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) b
+      (put-items! (put! (strbuf-push-str! b (if (fx= i 0) "" " ")) (at x i)) x (fx+ i 1) n)))
+
+  ;; Append list elements and an improper tail.
+  (def- put-list! ((b !strbuf) (x any) (first bool)) -> !strbuf
+    (cond
+      ((null x) (strbuf-push-str! b ")"))
+      ((pairp x) (put-list! (put! (strbuf-push-str! b (if first "" " ")) (car x)) (cdr x) nil))
+      (t (strbuf-push-str! (put! (strbuf-push-str! b " . ") x) ")"))))
+
+  ;; Append map entries in the order map-keys returns, which is the canonical total order on keys.
+  (def- put-keys! ((b !strbuf) (m any) (ks any)) -> !strbuf
+    (if (null ks) (strbuf-push-str! b "}")
+      (put-keys! (strbuf-push-str! (put! (strbuf-push-str! (put! b (car ks)) "=") (get m (car ks))) ";") m (cdr ks))))
+
+  ;; Append x. A float carries its decimal text and its IEEE bits, so a NaN payload, a subnormal and
+  ;; the sign of a zero all stay visible, and a string carries its byte length.
+  (def- put! ((b !strbuf) (x any)) -> !strbuf
+    (match x
+      ((res/Ok v) (put! (strbuf-push-str! b "Ok ") v))
+      ((res/Err e) (put! (strbuf-push-str! b "Err ") e))
+      ((res/Some v) (put! (strbuf-push-str! b "Some ") v))
+      ((res/None) (strbuf-push-str! b "None"))
+      (_ (put-plain! b x))))
+
+  ;; Append a value that is not a Result or an Option.
+  ;; Integers print bare and symbols print `'`-prefixed, so int `7` (`7`) and symbol `7` (`'7`) differ.
+  (def- put-plain! ((b !strbuf) (x any)) -> !strbuf
+    (cond
+      ((null x) (strbuf-push-str! b "nil"))
+      ((stringp x) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! b (str (len x))) ":") x))
+      ((symbolp x) (strbuf-push-str! (strbuf-push-str! b "'") (str x)))
+      ((f64p x) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! b (str x)) "/") (str (f64->bits x))))
+      ((pairp x) (put-list! (strbuf-push-str! b "(") x t))
+      ((or (vecp x) (pvecp x) (i64-vecp x) (i32-vecp x) (f64-vecp x) (f32-vecp x) (u8-vecp x))
+       (strbuf-push-str! (put-items! (strbuf-push-str! b "#(") x 0 (len x)) ")"))
+      ((mapp x) (put-keys! (strbuf-push-str! b "{") x (map-keys x)))
+      (t (strbuf-push-str! b (str x)))))
+
+  ;; Render any value; Ok, Err, Some and None are named at every depth.
+  (def show ((x any)) -> str (strbuf-to-str (put! (strbuf-new 256) x)))
+
+  ;; One named case.
+  (def- line ((name str) (x any)) -> str (cat name " = " (show x) "\n"))
+
+  ;; True when both values print the same text, so a zero whose sign changed is a difference.
+  (def same? ((a any) (b any)) -> bool (equal (show a) (show b)))
+
+  ;; Record a case whose answer is known independently, and stop the program when it is wrong.
+  (def check ((name str) (got any) (want any)) -> str
+    (if (same? got want) (line name got)
+      (error (cat "wrong " name ": " (show got) ", expected " (show want)))))
+
+  ;; Record a case that must hold, printing the value it was judged on.
+  (def holds ((name str) (ok-p bool) (x any)) -> str
+    (if ok-p (line name x) (error (cat "wrong " name ": " (show x)))))
+
+  ;; Absolute difference of two floats (NaN stays NaN).
+  (def- gap ((a f64) (b f64)) -> f64
+    (let ((d (f64- a b)))
+      (if (f64< d 0.0) (f64- 0.0 d) d)))
+
+  ;; Record a float case within tol of an independent value. The test is the positive form
+  ;; `(or (f64< d tol) (f64= d tol))`, so a NaN on either side fails instead of passing.
+  (def check-close ((name str) (got f64) (want f64) (tol f64)) -> str
+    (let ((d (gap got want)))
+      (if (or (f64< d tol) (f64= d tol))
+        (line name got)
+        (error (cat "wrong " name ": " (show got) ", expected " (show want) " within " (show tol))))))
+
+  ;; Record a float case whose IEEE f64 bits equal an independent word, and stop on any mismatch.
+  (def check-bits ((name str) (got f64) (want int)) -> str
+    (if (= (f64->bits got) want) (line name got)
+      (error (cat "wrong " name ": " (show got) ", expected bits " (show want)))))
+
+  ;; Number of newline-terminated lines in `s`; one per recorded case.
+  (def count-lines ((s str)) -> i64 (count-lines-loop s 0 0))
+
+  ;; Count `\n` in `s[i..]` onto `acc`.
+  (def- count-lines-loop ((s str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len s)) acc
+      (count-lines-loop s (fx+ i 1) (if (fx= (byte s i) 10) (fx+ acc 1) acc))))
+
+  ;; Error text of a result, or a marker when the call wrongly succeeded.
+  (def (err-of a) ((r (res/Result a str))) -> str (match r ((res/Err e) e) ((res/Ok _) "wrongly ok")))
+
+  ;; Lowercase hex of bytes.
+  (def hex ((x str)) -> str (s/bytes-to-hex x))
+
+  ;; Print the cases and a last line that shows that nothing is missing.
+  (def finish ((cases str)) -> i64 (!io !exec)
+    (progn (write-stdout cases) (write-stdout "complete\n") 0)))

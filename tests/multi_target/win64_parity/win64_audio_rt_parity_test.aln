@@ -1,0 +1,122 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/win64_parity/win64_audio_rt_parity_test.aln -- the audio real-time core
+;;; prints the same bytes on Linux and Windows x64
+;;; The programs in fixtures/win64_audio_rt_parity cover 18 of the 118 modules under lib/audio_rt/
+;;; (641 exported symbols, 771 definitions across the 18: bounds, check, eval, f32_exact,
+;;; gain_kernel, graph, guards, internal_helpers, ir, kernels_w1, kernels_w2, layout, lower,
+;;; midi_ump, pack_common, sched, voice_alloc, xfade; 100 modules left out: all 9 a64_mods,
+;;; all 11 x64_mods, all 23 emit_mods, all 13 opus_mods, all 23 nodes_mods, plus top-level
+;;; adsp_native_leaf_s, celt_common, cert, cert_emit, fft_common, hrtf_synth, kernels_w4,
+;;; kernels_w5, manifest, obj_common, obj_elf, obj_macho, opt_licm, os_media_bridge,
+;;; regalloc_common, wasm_audit, wasm_audit_flow, wasm_dec, wasm_enc, wasm_layout and work,
+;;; exercised only through the listed 18)
+;;; with 646 known cases (313 exported functions called, 13 exported types referenced only
+;;; as annotations (GBank, GNode, GParam, GPort, Graph, NodeKind, Program, Event, Wire,
+;;; SchedState, MidiEvent, MpeSlot, VoiceCmd), 326 distinct exports referenced in total;
+;;; nullary constants are functions, so there is no separate uncalled constant count;
+;;; 315 omitted are ir 141, sched 96, graph 20, eval 17, bounds 14, layout 9, midi_ump 6,
+;;; kernels_w1 4, internal_helpers 3, kernels_w2 3, pack_common 2: the omitted ir are most
+;;; Expr/Stmt/Ty/Elem variants and region/kernel helpers beyond the 45 referenced, the
+;;; omitted sched are BankSpec/ParamSpec/SchedOut/Event accessors and builders and program
+;;; parts beyond gain-mix, the omitted graph are SvfBP/HP/Mode and gbank/gnode/gparam
+;;; accessors, the omitted eval are Prims/Run/Slab and eval-step, the omitted bounds are
+;;; AccessSite/Range/VarInfo accessors, the omitted layout are header offsets and
+;;; Layout/Placed, the omitted midi_ump are Midi1State/MpeAlloc, the omitted kernels are
+;;; programs and certified lists, the omitted internal_helpers are append-chunks!,
+;;; expr-uses-var-p and used-delays-expr, the omitted pack_common are RoTable and
+;;; param-meta bytes; f32 189, sched 186 printing 198 lines including the 13-line
+;;; layout description, voice 162, graph 109, plus each fixture's total-cases assertion).
+;;; Each fixture ends with the line `complete`, keeps its total-cases assertion, and the
+;;; outer driver asserts the exact physical line counts (f32 191, graph 111, sched 200,
+;;; voice 164), so dropping a group fails the suite instead of passing early. Coverage is exact binary32 arithmetic,
+;;; bit casts and crossfade blends with their wrapping evaluator integers and IR type spellings; the
+;;; modular polyphonic voice allocator with MIDI 1.0 and UMP parsing and the MPE allocator; typed
+;;; graph validation, routing, latency and lowering of the certified Wave 1, Wave 2 and Wave 3 kernels
+;;; (including 64-voice `w3-synth64` lowering, 0 -> 2 with 134 parameters) with single-rule rejections;
+;;; and program layout, access bounds, guards, little-endian constant packing and the call-level
+;;; scheduler (init, parameter and ring status codes with one processed frame). Floats carry their
+;;; IEEE bits, violation texts and status codes are exact, and every value is judged by `check`,
+;;; `check-close` (positive tolerance) or `holds` inside the programs and by an exact total-cases line.
+;;; Ordinary print-only values would let a fault both targets share pass unnoticed.
+;;; Byte-for-byte parity compares Linux at -O1 with Linux at -O2 and stock Windows at -O1 and -O2 to
+;;; catch target or optimization differences, while the known-answer assertions inside each program
+;;; check for bugs shared by both targets. A tampered copy of a real reference output must not
+;;; compare equal.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_audio_rt_parity_test.aln [--no-skip]
+;;; win64_parity_harness.aln finds the tools, builds, links, runs and compares, stops Wine and cleans
+;;; up, also after a signal. Its header has the variables, the exit codes and when a missing tool is
+;;; a skip. The Linux programs always run, and the Windows objects are always compiled and checked.
+
+(import mt_test_helpers :only (tally3-check))
+(import sh :as sh)
+(import win64_parity_harness :as h)
+
+;; Programs of this suite, slowest compile first.
+(def- programs () -> (list str) (list "graph" "sched" "voice" "f32"))
+
+;; Directory of the programs.
+(def- fixtures () -> str "tests/multi_target/fixtures/win64_audio_rt_parity")
+
+;; Text with the bytes at offset i replaced by those of new.
+(def- patch ((text str) (i i64) (new str)) -> str (cat (sub text 0 i) new (sub text (fx+ i (len new)) (len text))))
+
+;; Damaged copies of a real output: its first byte changed, as a program that disagreed in one byte
+;; would print, one byte added and the last byte cut off.
+(def- damaged ((out str)) -> (list str)
+  (list (patch out 0 (bytes-byte (fxxor (byte out 0) 1))) (cat out "x") (sub out 0 (fx- (len out) 1))))
+
+;; True when `h/same?`, which decides whether two outputs are the same, refuses each of the texts.
+(def- refused? ((out str) (texts (list str))) -> bool !io
+  (or (null texts) (and (not (h/same? out (car texts))) (refused? out (cdr texts)))))
+
+;; Negative control on a real reference output. The damaged copies go through `h/same?` itself, not
+;; only through the silent `h/same-bytes?` behind it, so a comparison that accepted everything could
+;; not pass. It prints what `h/same?` says of them.
+(def- deciding-ok ((out str)) -> bool !io
+  (and (not (equal out "")) (h/tampered-ok out) (h/same? out out)
+       (progn (print "    planted changes, which the comparison must refuse:") (refused? out (damaged out)))))
+
+;; Negative control: the comparison must refuse damaged copies of the output of each build.
+;; `h/tampered-ok` has no copy with more bytes.
+(def- check-damage ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (out (sh/read-file-or (h/file-of env b ".run.out") ""))
+           (ok (and (h/tampered-ok out) (not (h/same-bytes? out (cat out "x"))))))
+      (check-damage (tally3-check st (cat (h/label b) " fails when its output is changed") ok) env (cdr bs)))))
+
+;; Exact physical line count of a text, so a fixture truncated after its first group fails even
+;; though every build still agrees on the short output and still ends with `complete`.
+(def- count-nl ((s str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len s)) acc
+    (count-nl s (fx+ i 1) (if (fx= (byte s i) 10) (fx+ acc 1) acc))))
+
+;; Exact physical line count of each fixture output (cases plus total-cases line plus `complete`).
+(def- want-lines ((name str)) -> i64
+  (cond ((equal name "graph") 111)
+        ((equal name "sched") 200)
+        ((equal name "voice") 164)
+        (t 191)))
+
+;; Assert the exact line count of each reference output, so truncating any fixture fails.
+(def- check-lines ((st (list i64)) (wants (map str str)) (names (list str))) -> (list i64) !io
+  (if (null names) st
+    (let* ((name (car names)) (out (get-or wants name "")))
+      (check-lines (tally3-check st (cat "fixture " name " prints exactly " (str (want-lines name)) " lines")
+                                 (fx= (count-nl out 0 0) (want-lines name))) wants (cdr names)))))
+
+;; Compile everything, run the Linux programs, then link and run the Windows programs as far as the
+;; tools allow. When a tool is missing, the harness counts the skip.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (programs)) (l1 (h/builds names "-O1" nil)) (l2 (h/builds names "-O2" nil)) (w1 (h/builds names "-O1" t)) (w2 (h/builds names "-O2" t))
+         (wins (append w1 w2)) (all (append w2 l2 w1 l1)) (st1 (h/check-compiled (list 0 0 0) env all (h/compile-all env (fixtures) all)))
+         (ref (h/references st1 env l1 (map)))
+         (st2 (check-lines (tally3-check (car ref) "a tampered reference output does not compare equal" (deciding-ok (get-or (cdr ref) (car names) ""))) (cdr ref) names))
+         (st3 (check-damage (h/check-outputs st2 env l2 nil nil (cdr ref)) env (append l1 l2))))
+    (if (not (equal (h/tools-no-linker tools) "")) st3
+      (let ((st4 (h/link-all st3 env wins tools)))
+        (if (not (equal (h/tools-no-runner tools) "")) st4
+          (check-damage (h/check-outputs st4 env wins (h/wine-vars env tools) (list (h/tools-runner tools)) (cdr ref)) env wins))))))
+
+;; Exit code as for every suite of the harness. Its commands have 520 seconds.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (h/suite-main "win64_audio_rt_parity" (cdr (sys-argv)) 520 suite))
