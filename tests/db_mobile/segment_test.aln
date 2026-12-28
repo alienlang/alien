@@ -334,6 +334,7 @@
          (all-of (list 2147483648 4294967296 9007199254740992 1152921504606846975)
            (lambda (row) (select-boundary-ok row))) (err= (sg/admn-select s-badpad s-badpad) 8)
          (err= (sg/admn-select s-base s-badpad) 16) (err= (sg/admn-select (cat s-base "x") s-base) 0)
+         (err= (sg/admn-decode (cat s-base "x")) 1)
          (all-of (list 15 27 71 79 87 143 159 175 191 199) (lambda (row) (admn-top4-all-fail s-base row)))
          (err= (sg/adms-header-decode b-64m) 0) (err= (sg/adms-decode b-64m) 1)
          (err= (sg/adms-header-decode b-64m1) 17) (err= (sg/adms-decode b-64m1) 17)
@@ -370,12 +371,13 @@
     (and (ok= (sg/admn-decode s) m)
          (all-of offsets (lambda (i) (err= (sg/admn-decode (reseal (flip s i))) 8))))))
 
-;; Base padding has 255 full 256-byte blocks in [232,65512), then two 7-byte chunks and six single bytes.
+;; Base padding starts at byte 232 and ends just before the CRC. Probe used+27/28 and the block and tail edges.
 ;; Adding 18 structures leaves a 60-byte tail at 65472; probe both 28-byte iterations and their 7-byte loads.
 (def- admn-pad-bytes-checked () -> bool
-  (let ((long-tail (sg/make-manifest 5 2 2 16777216 (fp32) 5 100 150 1
-                     (mk-structs 1 18 nil) (mk-segs 0 1 nil) (mk-logs 1 1 nil))))
-    (and (admn-pad-flips-rejected (base-manifest 5 2 2) (list 232 487 488 65511 65512 65518 65519 65525 65526 65531))
+  (let ((used 232) (long-tail (sg/make-manifest 5 2 2 16777216 (fp32) 5 100 150 1
+                               (mk-structs 1 18 nil) (mk-segs 0 1 nil) (mk-logs 1 1 nil))))
+    (and (admn-pad-flips-rejected (base-manifest 5 2 2)
+           (list used (fx+ used 27) (fx+ used 28) 487 488 65511 65512 65518 65519 65525 65526 65531))
          (admn-pad-flips-rejected long-tail
            (list 65472 65478 65479 65485 65486 65492 65493 65499 65500 65506 65507 65513 65514 65520 65521 65527)))))
 
