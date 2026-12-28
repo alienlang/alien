@@ -5127,7 +5127,11 @@
         (alien "-O2" "--caps" "none" "--strict-types" "--check-only" "--opt-notes" "--fail-on-opt-fallback" "--target" "aarch64-linux"
           "--lib-dir" "lib" "--file" "lib/data/csv_par.aln") nil nil)
       (ra run-modes "csv --strict-types --caps none" "tests/stdlib/formats/csv_test.aln" strict "ALL_TESTS_PASSED" all)
+      (ra run-modes "csv parallel randomized, split, BOM, and hostile parity" "tests/stdlib/formats/json/csv_par_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "csv" "tests/stdlib/formats/csv_test.aln")
+      (rat run-pure-wasm32-compact "csv" "tests/stdlib/formats/csv_test.aln")
+      (rat run-pure-wasm32-opts "csv_par" "tests/stdlib/formats/json/csv_par_test.aln"
+        ("--wasm-compact" "--wasm-no-tail-call" "--wasm-max-pages" "8192") " compact/no-tail-call" "_cmp")
       (ra run-modes-call "csv hard allocation ceilings" "tests/stdlib/formats/csv_test.aln" strict "main-caps" nil "CSV_CAPS_OK" (o2))
       (ra run-modes "csv 100k rows in <100 ms" "tests/stdlib/formats/csv_scale_test.aln" ("--strict-types" "--caps" "io") "CSV_SCALE_OK" (o2))))
     (section-row-template)
