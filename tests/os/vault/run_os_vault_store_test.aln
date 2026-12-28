@@ -12,10 +12,12 @@
 (import crypto_safe :as cs)
 (import crypto_p256 :as p256)
 (import webauth :as wa)
+(import base64 :as b64)
 (import os.vault_ui_abi :as ui)
 (import os.vault_abi :as abi)
 (import os.vault_profiles :as prof)
 (import os.vault_store :as vs)
+(import os.vault_ssh :as vssh)
 
 ;; Pass/fail tally in pure (pair i64 i64).
 (def- chk ((b (pair i64 i64)) (ok bool) (lbl str)) -> (pair i64 i64) !io
@@ -646,7 +648,1131 @@
                   "Ed25519 passkey cold-unlock empty -> rebind -> warmed cache verify cleanly")))
     (chk b3 b64-ok "vlt-b64url-encode !strbuf matches RFC 4648 unpadded vectors (rem 0/1/2, -/_)")))
 
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+;; ---------------------------------------------------------------------------
+;; 6. Vault text codecs: byte parity and the static --ct-check
+;; ---------------------------------------------------------------------------
+;; The parity half compares the shipped encoders with the general codecs, which share no code with them, over every
+;; byte value, every short length, every password alphabet, and the 64 MiB boundary. The static half runs
+;; alien-ir-verify --ct-check for x86-64 and AArch64, at -O1 and at -O2, next to planted leaks that must fail
+;; only for the reason each one was planted. The encoders, sample-alpha-byte, the meta-only check, and origin
+;; equality pass the compiled check cleanly. The sampler's real body, extracted from the store with its random
+;; byte replaced by a secret parameter, fails with exactly the rejection branch at each level and nothing else,
+;; because unbiased sampling has to decide whether a byte is in range. The whole comparison callers in the app
+;; sink, browser, browser v17, hardware, ABI, and SSH modules do not pass as constant-time functions, and this
+;; test does not claim they do: their phases, parsers, and allocations draw thousands of secret-branch and
+;; secret-address violations once an entry field carries taint. What the compiled check pins for each caller is
+;; the exact multiset of unaudited runtime helpers the taint reaches, so a comparison that moves onto equal or
+;; string-eq-at, renamed helper or not, changes that multiset and fails. A source audit covers the rest, namely
+;; the network callers, the store's passkey commit, and the exact call heads of every audited function. Two
+;; limits stay open and are worth naming plainly. A hand-written byte loop in a new helper calls no runtime
+;; helper, so the caller pin cannot see it, and a comparison built solely from helpers already in a caller's
+;; pinned multiset, in counts that happen to match, would slip past both halves. The static check also reads
+;; compiler dumps rather than shipped bytes, -Os is not covered, and a pass says nothing about timing. Lengths
+;; stay public throughout, and password rejection, when an alphabet length does not divide 256, still shows
+;; how many random bytes were needed. Three further limits stay open. A helper wrapping bytes-byte inside
+;; gen-pass-loop addresses its 256-entry table with password bytes; the shipped loop writes byte values directly
+;; to a u8-vec and avoids the table, but the check does not cover that helper shape. The network module
+;; vault_net.aln is source-audited only and is not compiled-checked, so its callers never reach the helper pin.
+;; Skipping the credential compare in vault_hw_uv.aln when the relying party mismatches is not covered by the
+;; static pin. The exact per-caller helper pins can break on harmless unrelated edits in those vault callers and
+;; must be updated when intentionally refactoring them.
+
+;; Bytes 0, 1, 2, ... wrapping at 256, as a string of length n.
+(def- codec-ramp-loop ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (codec-ramp-loop (fx+ i 1) n (strbuf-push-byte! sb (fxand i 255)))))
+
+;; The first n bytes of 0, 1, 2, ... wrapping at 256, so only n=256 holds each value exactly once.
+(def- codec-ramp ((n i64)) -> str (codec-ramp-loop 0 n (strbuf-new n)))
+
+;; True when the vault encoder and the general unpadded base64url encoder agree on x.
+(def- b64-same ((x str)) -> bool (equal (vs/vlt-b64url-encode x) (b64/base64url-nopad-encode x)))
+
+;; Agreement at every length from 0 through n, on a ramp, so each remainder class appears many times.
+(def- b64-lengths-ok ((n i64)) -> bool
+  (or (fx< n 0) (and (b64-same (codec-ramp n)) (b64-lengths-ok (fx- n 1)))))
+
+;; Agreement for every byte value from v on, alone and in each position of a two- and a three-byte input. The fixed
+;; neighbours cover the sextet boundaries, and the inputs together produce every base64url character, '-' and '_'
+;; included.
+(def- b64-bytes-ok ((v i64)) -> bool
+  (or (fx> v 255)
+      (let ((x (bytes-byte v)) (lo (bytes-byte 0)) (hi (bytes-byte 255)))
+        (and (b64-same x) (b64-same (cat x hi)) (b64-same (cat lo x))
+             (b64-same (cat x lo hi)) (b64-same (cat hi x lo)) (b64-same (cat lo hi x))
+             (b64-bytes-ok (fx+ v 1))))))
+
+;; sb with block appended k more times.
+(def- codec-fill ((block str) (sb !strbuf) (k i64)) -> !strbuf
+  (if (fx<= k 0) sb (codec-fill block (strbuf-push-str! sb block) (fx- k 1))))
+
+;; The largest input the cap allows: 50331648 bytes, holding every byte value many times.
+(def- codec-at-cap () -> str
+  (strbuf-to-str (codec-fill (codec-ramp 256) (strbuf-new 50331648) 196608)))
+
+;; Fingerprint agreement for inputs k on, against the general padded encoder with its one pad byte dropped.
+(def- fingerprint-ok ((k i64)) -> bool
+  (or (fx>= k 64)
+      (let* ((x (cat "fingerprint" (bytes-byte k) (codec-ramp (fx* k 3))))
+             (padded (b64/base64-encode (cr/sha256 x))))
+        (and (equal (vssh/vlt-ssh-fingerprint x) (cat "SHA256:" (sub padded 0 43)))
+             (fingerprint-ok (fx+ k 1))))))
+
+;; Password alphabet for a class mask, spelled out here so the test does not borrow it from the code under test.
+(def- codec-alpha ((bits i64)) -> str
+  (cat (if (fx= (fxand bits 1) 1) "ABCDEFGHJKLMNPQRSTUVWXYZ" "")
+       (if (fx= (fxand bits 2) 2) "abcdefghijkmnopqrstuvwxyz" "")
+       (if (fx= (fxand bits 4) 4) "23456789" "")
+       (if (fx= (fxand bits 8) 8) "!@#$%^&*-_=+" "")))
+
+;; n copies of one byte.
+(def- codec-repeat-loop ((c i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (codec-repeat-loop c (fx- n 1) (strbuf-push-byte! sb c))))
+
+;; Every random byte from v on chooses the character the old division and table lookup chose, and a byte that
+;; rejection refuses still exhausts the budget with the same error. The source always returns v, so an accepted
+;; password is twelve copies of one character.
+(def- sample-bytes-ok ((bits i64) (alpha str) (v i64)) -> bool
+  (or (fx> v 255)
+      (let* ((m (len alpha)) (lim (fx- 256 (fxmod 256 m)))
+             (rng (lambda ((_n i64) (_l str)) -> (res/Result str str) (res/Ok (bytes-byte v))))
+             (got (vs/vlt-generate-password 12 (fx= (fxand bits 1) 1) (fx= (fxand bits 2) 2)
+                                            (fx= (fxand bits 4) 4) (fx= (fxand bits 8) 8) rng))
+             (want (if (fx< v lim)
+                     (res/Ok (codec-repeat-loop (byte alpha (fxmod v m)) 12 (strbuf-new 12)))
+                     (res/Err "ERR_RNG: rejection budget exhausted"))))
+        (and (equal got want) (sample-bytes-ok bits alpha (fx+ v 1))))))
+
+;; A label-keyed source keeps each position's character. The label is "pw:" plus the position as a little-endian
+;; u32, so returning that position byte makes the digits-only password spell the positions the old loop spelled.
+(def- sample-order-ok () -> bool
+  (equal (vs/vlt-generate-password 12 nil nil t nil
+           (lambda ((_n i64) (lbl str)) -> (res/Result str str) (res/Ok (bytes-byte (byte lbl 3)))))
+         (res/Ok "345678923456")))
+
+;; A failing source reports the error the old downward loop reported, because position n is drawn first. When
+;; every position fails, the error names position n rather than position 1, and when only positions 5 and 9
+;; fail, the error names 9, the first of the two that a downward loop reaches. The label is "pw:" plus the
+;; position as a little-endian u32, so byte 3 of the label is the position itself at these lengths.
+(def- sample-fail-ok () -> bool
+  (let ((fail-all (lambda ((_n i64) (lbl str)) -> (res/Result str str)
+                    (res/Err (cat "fail-" (str (byte lbl 3))))))
+        (fail-two (lambda ((_n i64) (lbl str)) -> (res/Result str str)
+                    (let ((p (byte lbl 3)))
+                      (if (or (fx= p 5) (fx= p 9))
+                        (res/Err (cat "fail-" (str p)))
+                        (res/Ok (bytes-byte 0)))))))
+    (and (equal (vs/vlt-generate-password 12 t t t t fail-all) (res/Err "ERR_RNG: fail-12"))
+         (equal (vs/vlt-generate-password 64 t t t t fail-all) (res/Err "ERR_RNG: fail-64"))
+         (equal (vs/vlt-generate-password 24 t t t t fail-two) (res/Err "ERR_RNG: fail-9")))))
+
+;; The sampler check for every non-empty combination of character classes, from bits on.
+(def- sample-classes-ok ((bits i64)) -> bool
+  (or (fx> bits 15) (and (sample-bytes-ok bits (codec-alpha bits) 0) (sample-classes-ok (fx+ bits 1)))))
+
+;; A passkey entry whose text fields the meta-only check can vary one at a time.
+(def- codec-pk-entry ((label str) (user str) (target str) (path str) (rp str) (cred str) (handle str) (secret str))
+    -> abi/VaultPlainEntry
+  (abi/make-vaultplainentry (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSKEY) 3 1 0 0 4000
+    0 0 0 (abi/VLT-PK-ED25519) 0 0 0 0 0 label user target path rp cred handle secret))
+
+;; True when every entry of xs is refused as a meta-only update, with the unchanged error text.
+(def- meta-rejects ((be vs/VaultSlotBackend) (sess vs/VaultUnlockedSession)
+                    (rng (fn (i64 str) (res/Result str str))) (xs (list abi/VaultPlainEntry))) -> bool
+  (or (null xs)
+      (and (equal (vs/vlt-store-update-entry be sess 1 1 t (car xs) rng)
+                  (res/Err "ERR_ARG: meta-only update attempted to mutate sensitive fields"))
+           (meta-rejects be sess rng (cdr xs)))))
+
+;; A rename still goes through, while changing any one decrypted text field, the credential id and the user handle
+;; included, is refused. This part pins the verdicts, and the source audit and --ct-check below observe how the
+;; comparisons themselves run.
+(def- meta-only-ok () -> bool
+  (let* ((rng (make-det-rng "codec-meta-only")) (pol (make-fast-test-policy))
+         (ir (res/ok-val (vs/vlt-store-init-new (vs/vlt-backend-empty) pol "MetaPass#1"
+                                                (abi/AOSVLT1-FLAG-TEST-KDF) 64 1 1 rng)))
+         (cred "0123456789abcdef0123456789abcdef") (secret "fedcba9876543210fedcba9876543210")
+         (base (codec-pk-entry "BankPK" "alice" "https://bank.example" "" "bank.example" cred "uid-1" secret))
+         (cr1 (res/ok-val (vs/vlt-store-create-entry (car ir) (cdr ir) base rng)))
+         (be (cdr (car cr1))) (sess (cdr cr1))
+         (renamed (vs/vlt-store-update-entry be sess 1 1 t
+                    (codec-pk-entry "BankPK Renamed" "alice" "https://bank.example" "" "bank.example" cred "uid-1" secret) rng))
+         (variants (list (codec-pk-entry "BankPK" "alicf" "https://bank.example" "" "bank.example" cred "uid-1" secret)
+                         (codec-pk-entry "BankPK" "alice" "https://evil.example" "" "bank.example" cred "uid-1" secret)
+                         (codec-pk-entry "BankPK" "alice" "https://bank.example" "/x" "bank.example" cred "uid-1" secret)
+                         (codec-pk-entry "BankPK" "alice" "https://bank.example" "" "evil.example" cred "uid-1" secret)
+                         (codec-pk-entry "BankPK" "alice" "https://bank.example" "" "bank.example"
+                                         "0123456789abcdef0123456789abcdeg" "uid-1" secret)
+                         (codec-pk-entry "BankPK" "alice" "https://bank.example" "" "bank.example" cred "uid-2" secret)
+                         (codec-pk-entry "BankPK" "alice" "https://bank.example" "" "bank.example" cred "uid-1"
+                                         "fedcba9876543210fedcba9876543211")))
+         (rejected (meta-rejects be sess rng variants))
+         (_w (vs/vlt-store-lock-wipe! sess)))
+    (and (res/ok-p renamed) rejected)))
+
+;; Origin and path verdicts at every boundary the earlier `equal` version had: equal paths, the root prefix,
+;; a trailing slash, a shorter request, a last-byte difference, and invalid shapes on either side.
+(def- origin-path-ok () -> bool
+  (let ((a (abi/make-vaultorigin "bank.example" 443)))
+    (and (abi/vlt-origin-equal-p a (abi/make-vaultorigin "bank.example" 443))
+         (not (abi/vlt-origin-equal-p a (abi/make-vaultorigin "bank.examplf" 443)))
+         (not (abi/vlt-origin-equal-p a (abi/make-vaultorigin "bank.example.co" 443)))
+         (not (abi/vlt-origin-equal-p a (abi/make-vaultorigin "bank.example" 8443)))
+         (abi/vlt-path-prefix-match-p "/team" "/team")
+         (abi/vlt-path-prefix-match-p "/team/1" "/team")
+         (not (abi/vlt-path-prefix-match-p "/team2" "/team"))
+         (abi/vlt-path-prefix-match-p "/anything" "/")
+         (abi/vlt-path-prefix-match-p "/" "/")
+         (abi/vlt-path-prefix-match-p "/team/1" "/team/")
+         (abi/vlt-path-prefix-match-p "/team/" "/team/")
+         (not (abi/vlt-path-prefix-match-p "/tea" "/team"))
+         (not (abi/vlt-path-prefix-match-p "/team" "/team/1"))
+         (not (abi/vlt-path-prefix-match-p "/tean/1" "/team"))
+         (not (abi/vlt-path-prefix-match-p "/team/../x" "/team"))
+         (not (abi/vlt-path-prefix-match-p "/team/1" "team"))
+         (not (abi/vlt-path-prefix-match-p "/team/1" ""))
+         (not (abi/vlt-path-prefix-match-p "" "/team")))))
+
+;; ---------------------------------------------------------------------------
+;; Source audit tying every live caller to the helper the static check reads
+;; ---------------------------------------------------------------------------
+;; The audit parses each whole module with try-parse-lisp. A file must hold exactly one top-level form, the module
+;; itself, and that module must hold exactly one definition of each audited name anywhere inside it, so a trailing
+;; form on the same line, a duplicate definition, and a nested look-alike all fail before any call gets counted.
+;; Call counts are exact, including the zero counts, and the counter walks expressions rather than raw lists, so
+;; only the head of a call counts. Arguments, parameters, binders, match patterns, types, and quoted symbols never
+;; do, which the self-check below pins down. Replacing one ct-eq with `equal` therefore drops a ct-eq count, while
+;; the compiled caller pin further down catches the swaps and renamed helpers that keep every count in place. The
+;; module-wide checks also refuse any `equal` that touches a decrypted entry or origin accessor directly.
+
+;; The one module form in path when the file holds nothing else at top level, or nil.
+(def- audit-module ((path str) (mod sym)) -> any (!fs-ro !try)
+  (let* ((parsed (try-parse-lisp (sh/read-file-or path "")))
+         (forms (if (eq (at parsed 0) 'ok) (at parsed 1) nil)))
+    (if (and (pairp forms) (null (cdr forms)) (pairp (car forms)) (eq (car (car forms)) 'module)
+             (pairp (cdr (car forms))) (eq (car (cdr (car forms))) mod))
+      (car forms)
+      nil)))
+
+;; True when f defines name, whether it uses def, def-, or the parenthesized name form.
+(def- audit-def-p ((f any) (name sym)) -> bool
+  (and (pairp f) (or (eq (car f) 'def) (eq (car f) 'def-)) (pairp (cdr f))
+       (let ((n (car (cdr f)))) (or (eq n name) (and (pairp n) (eq (car n) name))))))
+
+;; Definitions of name anywhere in x, nested forms included.
+(def- audit-def-count ((x any) (name sym)) -> i64
+  (if (not (pairp x)) 0
+    (fx+ (if (audit-def-p x name) 1 0) (fx+ (audit-def-count (car x) name) (audit-def-count (cdr x) name)))))
+
+;; Top-level definitions of name in the module body forms.
+(def- audit-top-defs ((forms any) (name sym) (acc (list any))) -> (list any)
+  (if (not (pairp forms)) acc
+    (audit-top-defs (cdr forms) name (if (audit-def-p (car forms) name) (cons (car forms) acc) acc))))
+
+;; The unique definition of name in module m, or nil when m holds any other number of them.
+(def- audit-unique-def ((m any) (name sym)) -> any
+  (if (null m) nil
+    (let ((tops (audit-top-defs (cdr (cdr m)) name nil)))
+      (if (and (fx= (len tops) 1) (fx= (audit-def-count m name) 1)) (car tops) nil))))
+
+;; True when x is an effect annotation, either one !name or a parenthesized list of them.
+(def- audit-effect-p ((x any)) -> bool
+  (cond ((symbolp x) (let ((s (str x))) (and (fx> (len s) 0) (fx= (byte s 0) 33))))
+        ((pairp x) (audit-effect-p (car x)))
+        (t nil)))
+
+;; Body forms from what follows a parameter list, dropping an arrow, a return type, and any effects. Types hold
+;; fn forms and qualified names, and none of that is a call.
+(def- audit-sig-body ((xs any)) -> any
+  (cond ((not (pairp xs)) nil)
+        ((eq (car xs) '->) (audit-sig-body (cdr (cdr xs))))
+        ((audit-effect-p (car xs)) (cdr xs))
+        (t xs)))
+
+;; Body forms of a def or def-, past its name, its parameter list, and its signature.
+(def- audit-def-body ((f any)) -> any
+  (if (and (pairp f) (pairp (cdr f)) (pairp (cdr (cdr f)))) (audit-sig-body (cdr (cdr (cdr f)))) nil))
+
+;; Every call form in the expressions xs, added to acc.
+(def- audit-collect-many ((xs any) (acc (list any))) -> (list any)
+  (if (not (pairp xs)) acc (audit-collect-many (cdr xs) (audit-collect (car xs) acc))))
+
+;; Calls in let or let* binding values. A binder, typed or not, is never a call, whatever it is named.
+(def- audit-collect-bindings ((bs any) (acc (list any))) -> (list any)
+  (if (not (pairp bs)) acc
+    (audit-collect-bindings (cdr bs) (if (pairp (car bs)) (audit-collect-many (cdr (car bs)) acc) acc))))
+
+;; Calls in cond clauses, where each clause is a list of expressions rather than a call of its own.
+(def- audit-collect-clauses ((cs any) (acc (list any))) -> (list any)
+  (if (not (pairp cs)) acc (audit-collect-clauses (cdr cs) (audit-collect-many (car cs) acc))))
+
+;; Calls in match clause bodies. The pattern at the head of each clause binds names and calls nothing.
+(def- audit-collect-match ((cs any) (acc (list any))) -> (list any)
+  (if (not (pairp cs)) acc
+    (audit-collect-match (cdr cs) (if (pairp (car cs)) (audit-collect-many (cdr (car cs)) acc) acc))))
+
+;; Calls under unquote inside quasiquoted data, since the rest of that data is quoted. Only quasiquote raises the
+;; depth: quote leaves it alone, so an unquote inside (quote ...) in a quasiquote still runs at depth 1, while
+;; quote at depth 0 skips its datum and never runs at all (see audit-collect).
+;; Every element of vector v from index i on, collected at depth.
+(def- audit-collect-quasi-vec ((v any) (acc (list any)) (depth i64) (i i64)) -> (list any)
+  (if (fx>= i (vec-len v)) acc
+    (audit-collect-quasi-vec v (audit-collect-quasi (vec-ref v i) acc depth) depth (fx+ i 1))))
+(def- audit-collect-quasi ((x any) (acc (list any)) (depth i64)) -> (list any)
+  (cond ((vecp x) (audit-collect-quasi-vec x acc depth 0))
+        ((not (pairp x)) acc)
+        ((eq (car x) 'quasiquote)
+         (audit-collect-quasi (cdr x) (audit-collect-quasi (car x) acc (fx+ depth 1)) (fx+ depth 1)))
+        ((eq (car x) 'quote)
+         (audit-collect-quasi (cdr x) (audit-collect-quasi (car x) acc depth) depth))
+        ((or (eq (car x) 'unquote) (eq (car x) 'unquote-splicing))
+         (if (fx= depth 1)
+           (audit-collect-many (cdr x) acc)
+           (audit-collect-quasi (cdr x) (audit-collect-quasi (car x) acc (fx- depth 1)) (fx- depth 1))))
+        (t (audit-collect-quasi (cdr x) (audit-collect-quasi (car x) acc depth) depth))))
+
+;; Every call form in expression x, added to acc. The walk knows the forms that are not calls: quoted data, fn
+;; types, imports, exports, structs, and type aliases hold none at all, while a module, a definition, a lambda, and
+;; a bind contribute only their bodies. Special forms such as if, and, let, match, and cond count as calls to
+;; their own heads, because the counts below pin some of them. Anything else is a call, including a form whose
+;; head is itself an expression. The binder list of a bind is never a call, whatever it is named.
+(def- audit-collect ((x any) (acc (list any))) -> (list any)
+  (if (not (pairp x)) acc
+    (let ((h (car x)))
+      (cond
+        ((or (eq h 'quote) (eq h 'fn) (eq h 'import) (eq h 'export) (eq h 'struct) (eq h 'type)) acc)
+        ((eq h 'quasiquote) (audit-collect-quasi (cdr x) acc 1))
+        ((eq h 'module) (audit-collect-many (cdr (cdr x)) acc))
+        ((or (eq h 'def) (eq h 'def-)) (audit-collect-many (audit-def-body x) acc))
+        ((eq h 'lambda) (audit-collect-many (audit-sig-body (cdr (cdr x))) acc))
+        ((or (eq h 'let) (eq h 'let*))
+         (audit-collect-many (cdr (cdr x)) (audit-collect-bindings (car (cdr x)) (cons x acc))))
+        ((eq h 'bind) (audit-collect-many (cdr (cdr x)) (cons x acc)))
+        ((eq h 'match) (audit-collect-match (cdr (cdr x)) (audit-collect (car (cdr x)) (cons x acc))))
+        ((eq h 'cond) (audit-collect-clauses (cdr x) (cons x acc)))
+        (t (audit-collect-many (cdr x) (if (pairp h) (audit-collect h (cons x acc)) (cons x acc))))))))
+
+;; Every call form in x.
+(def- audit-call-forms ((x any)) -> (list any) (audit-collect x nil))
+
+;; How many forms in xs call name at their head.
+(def- audit-count-head ((xs (list any)) (name sym)) -> i64
+  (if (null xs) 0 (fx+ (if (eq (car (car xs)) name) 1 0) (audit-count-head (cdr xs) name))))
+
+;; Calls to name in x, counting call heads only.
+(def- audit-calls ((x any) (name sym)) -> i64 (audit-count-head (audit-call-forms x) name))
+
+;; True when any form in xs calls one of names.
+(def- audit-calls-any ((xs (list any)) (names (list sym))) -> bool
+  (and (not (null names)) (or (fx> (audit-count-head xs (car names)) 0) (audit-calls-any xs (cdr names)))))
+
+;; True when a call to outer in xs has inner among the calls in its arguments.
+(def- audit-call-in-forms ((xs (list any)) (outer sym) (inner sym)) -> bool
+  (and (not (null xs))
+       (or (and (eq (car (car xs)) outer)
+                (fx> (audit-count-head (audit-collect-many (cdr (car xs)) nil) inner) 0))
+           (audit-call-in-forms (cdr xs) outer inner))))
+
+;; True when x holds a call to outer whose arguments also call inner, as the old (byte alpha (fxmod v m)) did.
+(def- audit-call-in-call ((x any) (outer sym) (inner sym)) -> bool
+  (audit-call-in-forms (audit-call-forms x) outer inner))
+
+;; True when an `equal` call in xs has one of the decrypted accessors in names among its argument calls.
+(def- audit-equal-in-forms ((xs (list any)) (names (list sym))) -> bool
+  (and (not (null xs))
+       (or (and (eq (car (car xs)) 'equal) (audit-calls-any (audit-collect-many (cdr (car xs)) nil) names))
+           (audit-equal-in-forms (cdr xs) names))))
+
+;; True when x holds an `equal` call that touches one of the decrypted accessors in names.
+(def- audit-equal-on ((x any) (names (list sym))) -> bool
+  (audit-equal-in-forms (audit-call-forms x) names))
+
+;; True when h is one of the quasiquote family heads.
+(def- audit-qq-head-p ((h any)) -> bool
+  (or (eq h 'quasiquote) (eq h 'unquote) (eq h 'unquote-splicing)))
+
+;; Every element of vector v from index i on holds a quasiquote family form.
+(def- audit-vec-qq-from ((v any) (i i64)) -> bool
+  (if (fx>= i (vec-len v)) nil (or (audit-qq-present (vec-ref v i)) (audit-vec-qq-from v (fx+ i 1)))))
+;; True when x holds a quasiquote family form anywhere in its raw AST, quoted data included, in lists, dotted
+;; pairs, or vector literals at any depth.
+(def- audit-qq-present ((x any)) -> bool
+  (cond ((vecp x) (audit-vec-qq-from x 0))
+        ((not (pairp x)) nil)
+        (t (or (audit-qq-head-p (car x)) (audit-qq-present (car x)) (audit-qq-present (cdr x))))))
+
+;; The one form in src, or nil when src does not parse to exactly one.
+(def- audit-parse-one ((src str)) -> any
+  (let* ((p (try-parse-lisp src)) (forms (if (eq (at p 0) 'ok) (at p 1) nil)))
+    (if (and (pairp forms) (null (cdr forms))) (car forms) nil)))
+
+;; True when the counter reads call heads and nothing else. The same name appears below as a parameter, a typed
+;; binder, a plain binder, an argument, a match pattern, a quoted symbol, inside an fn type, in the binder list
+;; of a bind, and inside a doubly-quoted form at depth 0, and none of those may move its count, while a call in
+;; a binding value, a match body, a cond clause, a lambda body, an unquote, and the value of a bind all must.
+;; An unquote under (quote ...) inside a quasiquote still runs at depth 1, and any quasiquote family form in a
+;; module fails the module audit outright.
+(def- audit-calls-ok () -> bool
+  (let* ((none (audit-parse-one
+                 (cat "(def- f ((equal i64) (g (fn (i64) i64))) -> i64"
+                      " (let* (((equal i64) 1) (h equal) (q 'equal))"
+                      " (match h ((equal y) y) (_ (k equal 'equal)))))")))
+         (some (audit-parse-one
+                 (cat "(def- f ((x i64)) -> i64 (let* ((a (equal x x)))"
+                      " (cond ((equal x 1) ((lambda ((y i64)) -> i64 (equal y y)) x))"
+                      " (t (quasiquote (m (unquote (equal x x))))))))")))
+         (mod1 (audit-parse-one
+                 (cat "(module m (import equal :as e) (export equal) (struct equal (f i64))"
+                      " (def- f ((x i64)) -> i64 x))")))
+         (bind1 (audit-parse-one "(bind (equal y) (values 1 2) y)"))
+         (dq1 (audit-parse-one "(def- f () -> i64 ''(equal a b))"))
+         (qq1 (audit-parse-one "(quasiquote (m (quote (unquote (equal a a)))))"))
+         (qq2 (audit-parse-one "(quasiquote (quote (unquote (equal a b))))"))
+         (qmod (audit-parse-one "(module m (def- f ((x i64)) -> i64 (quasiquote (quote (unquote (equal x x))))))"))
+         (qvec1 (audit-parse-one "(module m (def- f ((x i64)) -> i64 '#((quasiquote (quote (unquote (equal 1 1)))))))"))
+         (qvec2 (audit-parse-one "(module m (def- f ((x i64)) -> i64 #(#((unquote x)))))"))
+         (qvec3 (audit-parse-one "(quasiquote #((unquote (equal a a))))")))
+    (and (not (null none)) (not (null some)) (not (null mod1))
+         (not (null bind1)) (not (null dq1)) (not (null qq1)) (not (null qq2)) (not (null qmod))
+         (not (null qvec1)) (not (null qvec2)) (not (null qvec3))
+         (fx= (audit-calls none 'equal) 0)
+         (fx= (audit-calls none 'k) 1)
+         (fx= (audit-calls none 'match) 1)
+         (fx= (audit-calls some 'equal) 4)
+         (fx= (audit-calls mod1 'equal) 0)
+         (fx= (audit-calls bind1 'equal) 0)
+         (fx= (audit-calls bind1 'values) 1)
+         (fx= (audit-calls bind1 'bind) 1)
+         (fx= (audit-calls dq1 'equal) 0)
+         (fx= (audit-calls qq1 'equal) 1)
+         (fx= (audit-calls qq2 'equal) 1)
+         (fx= (audit-calls qvec3 'equal) 1)
+         (audit-qq-present qvec1)
+         (audit-qq-present qvec2)
+         (not (audit-module-clean qmod))
+         (not (audit-module-clean qvec1))
+         (not (audit-module-clean qvec2))
+         (audit-call-in-call (audit-parse-one "(def- f ((a str) (v i64)) -> i64 (byte a (fxmod v 8)))") 'byte 'fxmod)
+         (not (audit-call-in-call (audit-parse-one "(def- f ((fxmod i64)) -> i64 (byte \"ab\" fxmod))") 'byte 'fxmod)))))
+
+;; True when x makes every (name . count) call of xs exactly that many times.
+(def- audit-counts-ok ((x any) (xs (list (pair sym i64)))) -> bool
+  (or (null xs)
+      (and (fx= (audit-calls x (car (car xs))) (cdr (car xs))) (audit-counts-ok x (cdr xs)))))
+
+;; True when the unique definition of name in m has the exact call counts in xs and no divided table index.
+(def- audit-fn ((m any) (name sym) (xs (list (pair sym i64)))) -> bool
+  (let ((d (audit-unique-def m name)))
+    (and (not (null d)) (audit-counts-ok d xs) (not (audit-call-in-call d 'byte 'fxmod)))))
+
+;; Decrypted text accessors that `equal` may not touch, spelled as their own module and their callers spell them.
+(def- audit-secret-accessors () -> (list sym)
+  (list 'vaultplainentry-username 'vaultplainentry-target 'vaultplainentry-path 'vaultplainentry-rp-id
+        'vaultplainentry-webauthn-cred-id 'vaultplainentry-webauthn-user-handle 'vaultplainentry-secret
+        'abi/vaultplainentry-username 'abi/vaultplainentry-target 'abi/vaultplainentry-path 'abi/vaultplainentry-rp-id
+        'abi/vaultplainentry-webauthn-cred-id 'abi/vaultplainentry-webauthn-user-handle 'abi/vaultplainentry-secret
+        'vaultorigin-host 'abi/vaultorigin-host))
+
+;; True when m exists, holds no quasiquote family form anywhere, and keeps every `equal` call off decrypted
+;; accessors. None of the eight shipped modules uses that family, so one appearing there fails closed.
+(def- audit-module-clean ((m any)) -> bool
+  (and (not (null m)) (not (audit-qq-present m)) (not (audit-equal-on m (audit-secret-accessors)))))
+
+;; True when m is clean and holds exactly n `equal` calls. The remaining `equal` calls in these modules cover wire
+;; formats, identifiers, public keys, and request contexts. The network module gets no such budget, because its
+;; header and wire comparisons have nothing to do with decrypted entries and a whole-file count there would only
+;; break on unrelated work, so its audited functions carry the check on their own.
+(def- audit-module-ok ((m any) (n i64)) -> bool
+  (and (audit-module-clean m) (fx= (audit-calls m 'equal) n)))
+
+;; The self-check for the extractor: duplicates, a trailing fake, and a nested look-alike must all give nil, while
+;; the clean module gives its one definition. Same-line text is where a line-based extractor would have gone wrong.
+(def- audit-extractor-ok () -> bool (!fs !fs-ro !exec !try)
+  (sh/with-temp-dir "vlt_audit_"
+    (lambda ((td str)) -> bool
+      (let* ((p (sh/path-join td "m.aln"))
+             (cases (list (cons "(module m (def- f ((x i64)) -> i64 x))\n" t)
+                          (cons "(module m (def- f ((x i64)) -> i64 x) (def- f ((x i64)) -> i64 0))\n" nil)
+                          (cons "(module m (def- f ((x i64)) -> i64 x)) (def- f ((x i64)) -> i64 0)\n" nil)
+                          (cons "(module m (def- f ((x i64)) -> i64 x) (def- f ((x i64)) -> i64 0) (def- g () -> i64 1))\n" nil)
+                          (cons "(module m (def- g () -> i64 (def- f ((x i64)) -> i64 x)))\n" nil))))
+        (audit-cases-ok p cases)))))
+
+;; Every extractor case in xs, written to p in turn, gives the verdict it carries.
+(def- audit-cases-ok ((p str) (xs (list (pair str bool)))) -> bool (!fs !fs-ro !exec !try)
+  (or (null xs)
+      (let* ((_w (write-file p (car (car xs))))
+             (got (not (null (audit-unique-def (audit-module p 'm) 'f)))))
+        (and (equal got (cdr (car xs))) (audit-cases-ok p (cdr xs))))))
+
+;; The sampler, the password loop, the challenge encoder, and every ct-eq caller in the store.
+(def- audit-store-ok () -> bool (!fs-ro !try)
+  (let ((m (audit-module "lib/os/vault_mods/vault_store.aln" 'os.vault_store)))
+    (and (audit-module-ok m 5)
+         (audit-fn m 'sample-char (list (cons 'sample-alpha-byte 1) (cons 'fxmod 1) (cons 'byte 1)
+                                        (cons 'bytes-byte 0) (cons 'equal 0) (cons 'string-eq-at 0)))
+         (audit-fn m 'pass-u8-str-loop (list (cons 'u8-vec-ref 1) (cons 'strbuf-push-byte! 1) (cons 'strbuf-to-str 1)
+                                             (cons 'bytes-byte 0) (cons 'equal 0)))
+         (audit-fn m 'gen-pass-loop (list (cons 'sample-char 1) (cons 'pass-u8-str-loop 1) (cons 'u8-vec-set 1)
+                                          (cons 'u8-vec-fill 2) (cons 'strbuf-new 1) (cons 'strbuf-push-byte! 0)
+                                          (cons 'strbuf-to-str 0) (cons 'bytes-from-tvec 0) (cons 'u8-vec-make 0)
+                                          (cons 'byte 0) (cons 'fxmod 0)
+                                          (cons 'bytes-byte 0) (cons 'bytes-concat 0) (cons 'cons 0) (cons 'equal 0)
+                                          (cons 'string-eq-at 0)))
+         (audit-fn m 'vlt-generate-password (list (cons 'gen-pass-loop 1) (cons 'u8-vec-make 1) (cons 'strbuf-new 0)
+                                                  (cons 'bytes-byte 0)))
+         (audit-fn m 'vlt-b64url-encode (list (cons 'b64/base64-encode-ct 1) (cons 'b64u-copy 1) (cons 'byte 0)
+                                              (cons 'bytes-byte 0) (cons 'equal 0)))
+         (audit-fn m 'b64u-copy (list (cons 'b64u-byte 1) (cons 'strbuf-push-byte! 1) (cons 'bytes-byte 0)))
+         (audit-fn m 'meta-only-unchanged-p (list (cons 'cr/ct-eq 7) (cons 'b2i 21) (cons 'fxand 20)
+                                                  (cons 'and 0) (cons 'or 0) (cons 'equal 0)))
+         (audit-fn m 'passkey-assert-commit-core (list (cons 'cr/ct-eq 3) (cons 'equal 0) (cons 'string-eq-at 0))))))
+
+;; The hex encoder and the two comparisons a decrypted host or path can reach in the ABI.
+(def- audit-abi-ok () -> bool (!fs-ro !try)
+  (let ((m (audit-module "lib/os/vault_mods/vault_abi.aln" 'os.vault_abi)))
+    (and (audit-module-ok m 8)
+         (audit-fn m 'vlt-bytes-to-hex (list (cons 'hex-loop 1) (cons 'byte 0) (cons 'equal 0)))
+         (audit-fn m 'hex-loop (list (cons 'hex-char 2) (cons 'strbuf-push-byte! 2) (cons 'bytes-byte 0)))
+         (audit-fn m 'hex-char (list (cons 'fxand 1) (cons 'if 0) (cons 'byte 0) (cons 'equal 0)))
+         (audit-fn m 'vlt-origin-equal-p (list (cons 'ct/ct-eq 1) (cons 'b2i 2) (cons 'fxand 1)
+                                               (cons 'and 0) (cons 'equal 0) (cons 'string-eq-at 0)))
+         (audit-fn m 'vlt-path-prefix-match-p (list (cons 'ct/ct-eq 1) (cons 'sub 1) (cons 'b2i 4) (cons 'equal 0)
+                                                   (cons 'string-eq-at 0))))))
+
+;; The SSH and network callers. SSH keeps its `equal` budget, while the network module is only checked through
+;; its two audited functions, for the reason given at audit-module-ok.
+(def- audit-ssh-net-ok () -> bool (!fs-ro !try)
+  (let ((ssh (audit-module "lib/os/vault_mods/vault_ssh.aln" 'os.vault_ssh))
+        (net (audit-module "lib/os/vault_mods/vault_net.aln" 'os.vault_net)))
+    (and (audit-module-ok ssh 6)
+         (audit-fn ssh 'vlt-ssh-fingerprint (list (cons 'b64/base64-encode-ct 1) (cons 'byte 0)
+                                                  (cons 'bytes-byte 0) (cons 'equal 0)))
+         (audit-fn ssh 'vlt-ssh-sign-blind (list (cons 'cr/ct-eq 2) (cons 'equal 0) (cons 'string-eq-at 0)))
+         (audit-fn ssh 'vlt-ssh-sign-blind-ed25519 (list (cons 'cr/ct-eq 2) (cons 'equal 0) (cons 'string-eq-at 0)))
+         (audit-module-clean net)
+         (audit-fn net 'vlt-net-build-blind-wire (list (cons 'abi/vlt-origin-equal-p 1)
+                                                       (cons 'abi/vlt-path-prefix-match-p 1) (cons 'equal 0)
+                                                       (cons 'string-eq-at 0)))
+         (audit-fn net 'net-run-phases (list (cons 'abi/vlt-origin-equal-p 1)
+                                             (cons 'abi/vlt-path-prefix-match-p 1) (cons 'equal 0)
+                                             (cons 'string-eq-at 0))))))
+
+;; The app sink, browser, browser v17, and hardware user-verification callers. The app sink keeps its one `equal`,
+;; which compares two public application identifiers, and the module check keeps it off decrypted accessors.
+(def- audit-sinks-ok () -> bool (!fs-ro !try)
+  (let ((app (audit-module "lib/os/vault_mods/vault_app_sink.aln" 'os.vault_app_sink))
+        (br (audit-module "lib/os/vault_mods/vault_browser.aln" 'os.vault_browser))
+        (v17 (audit-module "lib/os/vault_mods/vault_browser_v17.aln" 'os.vault_browser_v17))
+        (hw (audit-module "lib/os/vault_mods/vault_hw_uv.aln" 'os.vault_hw_uv)))
+    (and (audit-module-ok app 1)
+         (audit-fn app 'app-run-phases (list (cons 'cr/ct-eq 3) (cons 'equal 1) (cons 'string-eq-at 0)))
+         (audit-module-ok br 10)
+         (audit-fn br 'browser-run-phases (list (cons 'cr/ct-eq 4) (cons 'abi/vlt-origin-equal-p 2) (cons 'equal 0) (cons 'string-eq-at 0)))
+         (audit-module-ok v17 0)
+         (audit-fn v17 'vlt-v17-passkey-get (list (cons 'cr/ct-eq 2) (cons 'equal 0) (cons 'string-eq-at 0)))
+         (audit-module-ok hw 8)
+         (audit-fn hw 'vlt-hw-passkey-assert-uv1 (list (cons 'cr/ct-eq 3) (cons 'fxand 1) (cons 'equal 0)
+                                               (cons 'string-eq-at 0)))
+         (audit-fn hw 'vlt-hw-passkey-assert-uv1-ed25519 (list (cons 'cr/ct-eq 2) (cons 'fxand 2) (cons 'equal 0)
+                                                       (cons 'string-eq-at 0))))))
+
+;; ---------------------------------------------------------------------------
+;; The compiled check: the sampler's real body and every comparison caller
+;; ---------------------------------------------------------------------------
+;; The sampler cannot be checked through sample-alpha-byte alone, because sample-char could call that helper,
+;; throw the answer away, and let a renamed helper index the alphabet instead. So the test extracts sample-char's
+;; whole body from the store, together with every store-local helper that body calls, however deep the calls go.
+;; The one change replaces the random draw with a secret i64 parameter: the match on rng-exact gives way to its
+;; Ok clause, the byte that clause read becomes the parameter, and the recursive retry passes the parameter on.
+;; Everything else is the shipped text, which is why a discarded sample-alpha-byte next to a renamed
+;; (byte alpha (fxmod v (len alpha))) fails here with a secret memory index and a secret division.
+
+;; True when x is one of xs.
+(def- ct-sym-in ((x any) (xs (list sym))) -> bool
+  (and (not (null xs)) (or (eq x (car xs)) (ct-sym-in x (cdr xs)))))
+
+;; Symbol call heads of xs, added to acc. Duplicates stay, since the closure below tracks what it has seen.
+(def- ct-call-heads ((xs (list any)) (acc (list sym))) -> (list sym)
+  (if (null xs) acc
+    (ct-call-heads (cdr xs) (if (symbolp (car (car xs))) (cons (car (car xs)) acc) acc))))
+
+;; Definitions in module m for every name in todo and, transitively, for every store-local helper those
+;; definitions call. A name the module does not define uniquely contributes nothing, so a renamed helper that
+;; hides behind a duplicate definition leaves the driver without it and the compile fails instead.
+(def- ct-local-closure ((m any) (todo (list sym)) (seen (list sym)) (acc (list any))) -> (list any)
+  (if (null todo) acc
+    (let ((name (car todo)))
+      (if (ct-sym-in name seen)
+        (ct-local-closure m (cdr todo) seen acc)
+        (let ((d (audit-unique-def m name)))
+          (if (null d)
+            (ct-local-closure m (cdr todo) (cons name seen) acc)
+            (ct-local-closure m (append (ct-call-heads (audit-call-forms d) nil) (cdr todo))
+                              (cons name seen) (cons d acc))))))))
+
+;; The match clause in cs whose pattern is a res/Ok, or nil.
+(def- ct-ok-clause ((cs any)) -> any
+  (cond ((not (pairp cs)) nil)
+        ((and (pairp (car cs)) (pairp (car (car cs))) (eq (car (car (car cs))) 'res/Ok)) (car cs))
+        (t (ct-ok-clause (cdr cs)))))
+
+;; Forms xs with the sampler rewrite applied to each.
+(def- ct-rewrite-many ((xs any) (bsym any)) -> any
+  (if (not (pairp xs)) (ct-sample-rewrite xs bsym)
+    (cons (ct-sample-rewrite (car xs) bsym) (ct-rewrite-many (cdr xs) bsym))))
+
+;; The sampler body with its random draw replaced by the secret ct-byte parameter. Inside the draw's Ok clause,
+;; bsym names the drawn string, and reading its one byte becomes the parameter. Any other use of that string is
+;; left as it is, so it stops compiling rather than quietly leaving the check.
+(def- ct-sample-rewrite ((x any) (bsym any)) -> any
+  (cond
+    ((eq x 'rng) 'ct-byte)
+    ((not (pairp x)) x)
+    ((eq (car x) 'quote) x)
+    ((and (not (null bsym)) (equal x (list 'byte bsym 0))) 'ct-byte)
+    ((and (eq (car x) 'match) (pairp (car (cdr x))) (eq (car (car (cdr x))) 'rng-exact))
+     (let* ((cl (ct-ok-clause (cdr (cdr x)))) (b (car (cdr (car cl)))) (body (cdr cl)))
+       (if (and (pairp body) (null (cdr body)))
+         (ct-sample-rewrite (car body) b)
+         (cons 'progn (ct-rewrite-many body b)))))
+    (t (ct-rewrite-many x bsym))))
+
+;; Source text for forms xs, one per line.
+(def- ct-forms-src ((xs (list any)) (acc str)) -> str
+  (if (null xs) acc (ct-forms-src (cdr xs) (cat acc (format-sexp (car xs)) "\n"))))
+
+;; The extracted sampler and its local helper closure as source, or "" when the store no longer holds exactly
+;; one sample-char making exactly one random draw. An empty result leaves the checked function missing, which
+;; fails the run rather than skipping it.
+(def- ct-sample-src () -> str (!fs-ro !try)
+  (let* ((m (audit-module "lib/os/vault_mods/vault_store.aln" 'os.vault_store))
+         (d (audit-unique-def m 'sample-char)))
+    (if (or (null d) (not (fx= (audit-calls d 'rng-exact) 1)))
+      ""
+      (let* ((body (ct-rewrite-many (audit-def-body d) nil))
+             (probe (append (list 'def 'sample-char '((alpha str) (ct-byte i64) (idx i64) (tries i64))
+                                  '-> '(res/Result i64 str))
+                            body))
+             (helpers (ct-local-closure m (ct-call-heads (audit-call-forms probe) nil) (list 'sample-char) nil)))
+        (if (fx= (audit-calls probe 'rng-exact) 0) (ct-forms-src (cons probe helpers) "") "")))))
+
+;; Program that keeps the checked functions alive, next to the extracted sampler and planted leaks. Each leak
+;; wrapper allocates its own !strbuf, so no leak can fail for a !strbuf parameter the checker cannot model. The
+;; sampler leak indexes the shipped digits alphabet with masked bits and never divides, so its only sin is the
+;; table lookup.
+(def- ct-driver () -> str (!fs-ro !try)
+  (cat "(import result :as res)\n(import os.vault_store :as vs)\n(import os.vault_abi :as abi)\n(import os.vault_ssh :as vssh)\n"
+       "(import os.vault_app_sink :as vapp)\n(import os.vault_browser :as vbr)\n(import os.vault_browser_v17 :as v17)\n"
+       "(import os.vault_hw_uv :as vhw)\n"
+       (ct-sample-src)
+       "(def- neg-b64u-loop ((s str) (i i64) (out !strbuf)) -> str\n"
+       "  (if (fx>= i (len s)) (strbuf-to-str out)\n"
+       "    (neg-b64u-loop s (fx+ i 1) (strbuf-push-byte! out (byte \"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_\" (fxand (byte s i) 63))))))\n"
+       "(def neg-b64u-table ((s str)) -> str (neg-b64u-loop s 0 (strbuf-new (len s))))\n"
+       "(def- neg-hex-loop ((s str) (i i64) (out !strbuf)) -> str\n"
+       "  (if (fx>= i (len s)) (strbuf-to-str out)\n"
+       "    (neg-hex-loop s (fx+ i 1) (strbuf-push-byte! out (byte \"0123456789abcdef\" (fxand (byte s i) 15))))))\n"
+       "(def neg-hex-table ((s str)) -> str (neg-hex-loop s 0 (strbuf-new (len s))))\n"
+       "(def neg-sample-table ((v i64)) -> i64 (byte \"23456789\" (fxand v 7)))\n"
+       "(def neg-meta-equal ((a str) (b str)) -> bool (equal a b))\n"
+       "(def xa-cli-main () -> i64 !io\n"
+       "  (let ((k \"0123456789abcdef0123456789abcdef\"))\n"
+       "    (print (vs/vlt-b64url-encode k)) (print (abi/vlt-bytes-to-hex k)) (print (vssh/vlt-ssh-fingerprint k))\n"
+       "    (print (abi/vlt-origin-equal-p (abi/make-vaultorigin \"a.example\" 443) (abi/make-vaultorigin \"b.example\" 443)))\n"
+       "    (print (res/ok-p (vs/vlt-generate-password 12 t t t t (lambda ((_n i64) (_l str)) -> (res/Result str str) (res/Ok \"x\")))))\n"
+       "    (print (neg-b64u-table k)) (print (neg-hex-table k))\n"
+       "    (print (neg-sample-table 3)) (print (neg-meta-equal k k)) (print (sample-char \"23456789\" 3 1 64)) 0))\n"))
+
+;; What the verifier must report: (verdict, spec, function, secret description, violation class, violation count).
+;; The meta-only spec marks all sixteen integers and all eight strings of both entries secret, and it needs no
+;; --ct-declassify, because arithmetic combines the verdicts. The extracted sample-char fails with exactly one
+;; secret branch at each level, the rejection decision itself, and that exactness is the point: any secret
+;; address, division, or unaudited helper in its body or its helpers adds a violation. The planted leaks fail
+;; beside the shipped functions, so a verifier that stops seeing secret addresses or `equal` cannot make this
+;; test pass.
+(def- ct-specs () -> (list (tuple str str str str str i64))
+  (list (vec "PASS" "os.vault_store/vlt-b64url-encode:0s" "os.vault_store/vlt-b64url-encode" "#0:str" "" 0)
+        (vec "PASS" "os.vault_abi/vlt-bytes-to-hex:0s" "os.vault_abi/vlt-bytes-to-hex" "#0:str" "" 0)
+        (vec "PASS" "os.vault_ssh/vlt-ssh-fingerprint:0s" "os.vault_ssh/vlt-ssh-fingerprint" "#0:str" "" 0)
+        (vec "PASS" "os.vault_store/sample-alpha-byte:1x" "os.vault_store/sample-alpha-byte" "#1:fix" "" 0)
+        (vec "PASS" "os.vault_store/meta-only-unchanged-p:0[xxxxxxxxxxxxxxxxssssssss],1[xxxxxxxxxxxxxxxxssssssss]"
+             "os.vault_store/meta-only-unchanged-p" "#0:struct,#1:struct" "" 0)
+        (vec "PASS" "os.vault_abi/vlt-origin-equal-p:0[sx],1[sx]" "os.vault_abi/vlt-origin-equal-p" "#0:struct,#1:struct" "" 0)
+        (vec "FAIL" "sample-char:1x" "sample-char" "#1:fix" "secret branch" 2)
+        (vec "FAIL" "neg-b64u-table:0s" "neg-b64u-table" "#0:str" "secret memory index" 2)
+        (vec "FAIL" "neg-hex-table:0s" "neg-hex-table" "#0:str" "secret memory index" 2)
+        (vec "FAIL" "neg-sample-table:0x" "neg-sample-table" "#0:fix" "secret memory index" 2)
+        (vec "FAIL" "neg-meta-equal:0s,1s" "neg-meta-equal" "#0:str,#1:str" "unaudited call" 3)))
+
+;; "--ct-check spec" pairs for xs.
+(def- ct-args ((xs (list (tuple str str str str str i64)))) -> (list str)
+  (if (null xs) nil (cons "--ct-check" (cons (at (car xs) 1) (ct-args (cdr xs))))))
+
+;; Occurrences of needle in s from i on.
+(def- ct-count ((s str) (needle str) (i i64)) -> i64
+  (let ((k (string-find s needle i))) (if (fx< k 0) 0 (fx+ 1 (ct-count s needle (fx+ k 1))))))
+
+;; The report block for spec at tag: its CT-CHECK header through the line before the next CT-CHECK line. Cutting
+;; the block out first keeps one spec's violations from satisfying another spec's expectations.
+(def- ct-block ((out str) (tag str) (verdict str) (spec str)) -> str
+  (let ((k (string-find out (cat "CT-CHECK " verdict " [" tag "] " spec " ") 0)))
+    (if (fx< k 0) ""
+      (let ((e (string-find out "\nCT-CHECK " (fx+ k 1)))) (sub out k (if (fx< e 0) (len out) e))))))
+
+;; True when c can appear after rt_ in a runtime helper name: a letter, a digit, or the underscore.
+(def- ct-rt-ok-p ((c i64)) -> bool
+  (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 48) (fx<= c 57)) (fx= c 95)))
+
+;; Phrase-free rt_ tokens in line from i on, where a token is rt_ plus at least one letter, digit, or underscore.
+(def- ct-rt-from ((line str) (i i64)) -> i64
+  (let ((k (string-find line "rt_" i)))
+    (if (fx< k 0)
+      0
+      (let ((j (fx+ k 3)))
+        (if (and (fx< j (len line)) (ct-rt-ok-p (byte line j)))
+          (fx+ 1 (ct-rt-from line (fx+ j 1)))
+          (ct-rt-from line (fx+ k 1)))))))
+
+;; The line after the line that ends at ve, without its trailing newline, or "" when there is none.
+(def- ct-after-line ((b str) (ve i64)) -> str
+  (if (fx>= ve (len b))
+    ""
+    (let ((ns (fx+ ve 1)))
+      (if (fx>= ns (len b))
+        ""
+        (let ((ne (string-find b "\n" ns))) (sub b ns (if (fx< ne 0) (len b) ne)))))))
+
+;; True when line is a class line: four spaces, "class: ", then the class and its hint.
+(def- ct-class-line-p ((line str)) -> bool (s/starts-with line "    class: "))
+
+;; Class named by a class line, between "class: " and ";", or "" when the line holds none.
+(def- ct-class-of ((line str)) -> str
+  (let ((k (string-find line "class: " 0)))
+    (if (fx< k 0)
+      ""
+      (let* ((a (fx+ k 7)) (e (string-find line ";" a)))
+        (if (fx< e 0) "" (sub line a e))))))
+
+;; True when cls may appear with no rt_ token. The verifier names a helper for an unaudited call and for its
+;; fallback constant-time violation, so those two must be named; every other class may legitimately be unnamed.
+(def- ct-unnamed-ok-p ((cls str)) -> bool
+  (and (not (equal cls "unaudited call")) (not (equal cls "constant-time violation")) (fx> (len cls) 0)))
+
+;; True when the single violation whose line starts at vs and ends at ve carries its class directly below it,
+;; and any unnamed class it carries may be unnamed. Every violation, whether it names an rt_ helper or not,
+;; needs a class line directly below it with non-empty trimmed class text. The caller passes vs and ve in a block.
+(def- ct-viol-one-ok ((b str) (vs i64) (ve i64)) -> bool
+  (let* ((line (sub b vs ve)) (next (ct-after-line b ve)))
+    (and (ct-class-line-p next)
+         (let ((cls (ct-class-of next)))
+           (and (fx> (len (s/trim cls)) 0)
+                (or (fx> (ct-rt-from line 0) 0) (ct-unnamed-ok-p cls)))))))
+
+;; True when every violation in b from i on obeys the rule of ct-viol-one-ok.
+(def- ct-viol-rule-loop ((b str) (i i64)) -> bool
+  (let ((vs (string-find b "  violation:" i)))
+    (if (fx< vs 0)
+      t
+      (let* ((e (string-find b "\n" vs)) (ve (if (fx< e 0) (len b) e)))
+        (and (ct-viol-one-ok b vs ve) (ct-viol-rule-loop b (if (fx< e 0) (len b) (fx+ ve 1))))))))
+
+;; True when every violation in block b carries its class directly below it and names a helper wherever its class
+;; requires one, judged by the phrase-free rt_ scan of ct-rt-from rather than by any verifier phrase.
+(def- ct-viol-rule-ok ((b str)) -> bool (ct-viol-rule-loop b 0))
+
+;; True when the parser rejects what it must and accepts what it must: a stripped caller row with no violations at
+;; either level, a sampler row with two Level A violations and none at Level B, an unaudited call that names no
+;; helper, a constant-time violation that names no helper, a violation with no class line directly below it, a
+;; named-helper violation with empty class text, and a named-helper violation with no class line all fail, while
+;; a named unaudited call and two named branches at one per level pass.
+(def- ct-viol-self-ok () -> bool
+  (let* ((empty "CT-CHECK FAIL [O1] os.vault_abi/vlt-path-prefix-match-p:1s levelA=fail levelB=fail isa=x86-64 opt=-O1 fn=os.vault_abi/vlt-path-prefix-match-p secret=#1:str\n")
+         (bad-sampler (cat "CT-CHECK FAIL [O1] sample-char:1x levelA=fail levelB=fail isa=x86-64 opt=-O1 fn=sample-char secret=#1:fix\n"
+                           "  violation: [A] sample-char: block entry: secret branch condition (br c1)\n"
+                           "    class: secret branch; hint: x\n"
+                           "  violation: [A] sample-char: block entry: secret branch condition (br c2)\n"
+                           "    class: secret branch; hint: x\n"))
+         (unnamed-unaudited (cat "  violation: [A] x: call to unaudited helper with secret input\n"
+                                 "    class: unaudited call; hint: x\n"))
+         (unnamed-constant (cat "  violation: [A] x: timing depends on secret data\n"
+                                "    class: constant-time violation; hint: x\n"))
+         (missing-class (cat "  violation: [A] x: secret branch condition (br c1)\n"
+                             "  violation: [B] x: secret branch condition (br c2)\n"
+                             "    class: secret branch; hint: x\n"))
+         (good-sampler (cat "  violation: [A] sample-char: block entry: secret branch condition (br c1)\n"
+                            "    class: secret branch; hint: x\n"
+                            "  violation: [B] sample-char (xfn_1): jcc on secret flags (secret branch)\n"
+                            "    class: secret branch; hint: x\n"))
+         (named (cat "  violation: [A] x: call to non-CT-summarized function rt_b_str_eq with secret input\n"
+                     "    class: unaudited call; hint: x\n"))
+         (empty-class-named (cat "  violation: [A] x: call to non-CT-summarized function rt_b_str_eq with secret input\n"
+                                 "    class: ; hint: x\n"))
+         (missing-class-named (cat "  violation: [A] x: call to non-CT-summarized function rt_b_str_eq with secret input\n"
+                                   "  violation: [B] x: call to non-CT-summarized function rt_b_str_eq with secret input\n"
+                                   "    class: unaudited call; hint: x\n")))
+    (and (fx= (ct-count empty "  violation: [A]" 0) 0)
+         (fx= (ct-count empty "  violation: [B]" 0) 0)
+         (not (and (fx= (ct-count bad-sampler "  violation: [A]" 0) 1) (fx= (ct-count bad-sampler "  violation: [B]" 0) 1)))
+         (not (ct-viol-rule-ok unnamed-unaudited))
+         (not (ct-viol-rule-ok unnamed-constant))
+         (not (ct-viol-rule-ok missing-class))
+         (not (ct-viol-rule-ok empty-class-named))
+         (not (ct-viol-rule-ok missing-class-named))
+         (ct-viol-rule-ok good-sampler)
+         (ct-viol-rule-ok named))))
+
+;; True when one block holds exactly the violations its spec allows. A table leak gets one secret memory index at
+;; each level and nothing else. The `equal` leak gets one unaudited call at each level, naming rt_b_str_eq (the
+;; runtime function behind `equal`) three times, plus the Level B note that an unaudited call always carries. A
+;; failing block needs a violation at each level, and the sampler needs exactly one at each level, so two at Level
+;; A and none at Level B fails even though the total matches; every block also obeys the general class rule.
+(def- ct-block-ok ((out str) (tag str) (sp (tuple str str str str str i64))) -> bool
+  (let* ((b (ct-block out tag (at sp 0) (at sp 1)))
+         (n (at sp 5))
+         (na (ct-count b "  violation: [A]" 0))
+         (nb (ct-count b "  violation: [B]" 0)))
+    (and (fx> (len b) 0)
+      (fx= (ct-count b "  violation:" 0) n)
+      (fx= (ct-count b "class: " 0) n)
+      (ct-viol-rule-ok b)
+      (if (fx= n 0)
+        (and (fx= na 0) (fx= nb 0) (fx= (ct-count b "rt_b_str_eq" 0) 0))
+        (and (fx> na 0)
+          (fx> nb 0)
+          (if (equal (at sp 1) "sample-char:1x")
+            (and (fx= na 1) (fx= nb 1))
+            t)
+          (fx= (ct-count b (cat "class: " (at sp 4) ";") 0) 2)
+          (if (fx= n 2)
+            (fx= (ct-count b "rt_b_str_eq" 0) 0)
+            (and (fx= (ct-count b "class: unmodeled (fail closed);" 0) 1)
+                 (fx= (ct-count b "rt_b_str_eq" 0) 3))))))))
+
+;; True when out holds the exact CT-CHECK row for every spec of xs at one level, newline included, and each
+;; anchored block holds only its expected violations.
+(def- ct-rows-ok ((out str) (tag str) (arch str) (opt str) (xs (list (tuple str str str str str i64)))) -> bool
+  (or (null xs)
+      (let* ((sp (car xs)) (lvl (if (equal (at sp 0) "PASS") "pass" "fail"))
+             (row (cat "CT-CHECK " (at sp 0) " [" tag "] " (at sp 1) " levelA=" lvl " levelB=" lvl
+                       " isa=" arch " opt=" opt " fn=" (at sp 2) " secret=" (at sp 3) "\n")))
+        (and (s/contains out row) (ct-block-ok out tag sp) (ct-rows-ok out tag arch opt (cdr xs))))))
+
+;; The whole comparison callers, each with the unaudited runtime helpers its taint may reach at -O1 and at -O2:
+;; (spec, function, secret description, -O1 helpers, -O2 helpers). Entry fields carry the taint where a caller
+;; takes an entry. The v17, hardware, and SSH callers decrypt their entry inside, so the relying party,
+;; credential id, or host they compare it against carries the taint instead, since taint on either side of a
+;; comparison is what makes an unaudited helper show up. Level A entries (A:, after "non-CT-summarized function",
+;; and C:, after "unaudited call to") pin exact counts, while Level B entries (B:, after "unaudited runtime
+;; helper") pin the name set, because instruction counts there differ between the two targets. A swapped equal
+;; in the app sink keeps the source counts in place and still moves taint onto helpers at Level B that are not
+;; in its set. A renamed string-eq-at helper in v17 adds rt_b_string_eq_at at both levels. Either way the string
+;; below no longer matches, and neither does a comparison that simply disappears.
+(def- ct-caller-specs-a () -> (list (tuple str str str str str))
+  (list
+    (vec "os.vault_app_sink/app-run-phases:4[ppppppppppppppppSSsSSSSS]"
+         "os.vault_app_sink/app-run-phases" "#4:struct"
+         (cat "A:rt_add2=1 A:rt_b_bytes_byte=3 A:rt_b_bytes_concat=1 A:rt_b_bytes_find_byte=2 "
+              "A:rt_b_bytes_u32=2 A:rt_b_bytes_u64=3 A:rt_b_f64_to_int=1 A:rt_b_funcall=1 "
+              "A:rt_b_gt=1 A:rt_b_map_get_raw=1 A:rt_b_map_has=1 A:rt_b_number_to_string=4 "
+              "A:rt_b_reverse=4 A:rt_b_secret_slot_aead_open=1 "
+              "A:rt_b_secret_slot_hkdf_expand=1 A:rt_b_secret_slot_len=1 "
+              "A:rt_b_secret_slot_live_p=2 A:rt_b_secret_slot_wipe=1 A:rt_b_str_eq=1 "
+              "A:rt_b_string_append=11 A:rt_b_string_eq_at=4 A:rt_b_vec=11 A:rt_b_vec_ref=62 "
+              "A:rt_div2=1 A:rt_f64_from_i64_u=1 A:rt_mod2=1 A:rt_mul2=1 A:rt_sub2=1 "
+              "B:rt_b_map_has B:rt_b_str_eq")
+         (cat "A:rt_add2=2 A:rt_b_bytes_byte=4 A:rt_b_bytes_concat=1 A:rt_b_bytes_find_byte=2 "
+              "A:rt_b_bytes_u32=2 A:rt_b_bytes_u64=3 A:rt_b_f64_to_int=1 A:rt_b_funcall=1 "
+              "A:rt_b_gt=1 A:rt_b_map_get_id_sub=1 A:rt_b_map_get_raw=1 A:rt_b_map_has=1 "
+              "A:rt_b_number_to_string=4 A:rt_b_secret_slot_aead_open=1 "
+              "A:rt_b_secret_slot_hkdf_expand=1 A:rt_b_secret_slot_len=1 "
+              "A:rt_b_secret_slot_live_p=2 A:rt_b_secret_slot_wipe=1 A:rt_b_str_eq=1 "
+              "A:rt_b_string_append=11 A:rt_b_string_eq_at=4 A:rt_b_vec=11 A:rt_b_vec_ref=56 "
+              "A:rt_div2=1 A:rt_f64_from_i64_u=1 A:rt_fbip_reverse=4 A:rt_mod2=1 A:rt_mul2=2 "
+              "A:rt_sub2=1 B:rt_b_map_has B:rt_b_str_eq"))
+    (vec "os.vault_browser_v17/vlt-v17-passkey-get:3[pppppppSSSSPPPPPpsSPPp]"
+         "os.vault_browser_v17/vlt-v17-passkey-get" "#3:struct"
+         (cat "A:rt_add2=1 A:rt_b_bytes_byte=3 A:rt_b_bytes_concat=1 A:rt_b_bytes_find_byte=2 "
+              "A:rt_b_bytes_u32=2 A:rt_b_bytes_u64=3 A:rt_b_f64_to_int=1 A:rt_b_funcall=1 "
+              "A:rt_b_gt=1 A:rt_b_map_get_raw=1 A:rt_b_map_has=1 A:rt_b_number_to_string=4 "
+              "A:rt_b_reverse=3 A:rt_b_secret_slot_aead_open=1 "
+              "A:rt_b_secret_slot_hkdf_expand=1 A:rt_b_secret_slot_len=1 "
+              "A:rt_b_secret_slot_live_p=2 A:rt_b_secret_slot_wipe=1 A:rt_b_string_append=11 "
+              "A:rt_b_string_eq_at=4 A:rt_b_vec=11 A:rt_b_vec_ref=64 A:rt_div2=1 "
+              "A:rt_f64_from_i64_u=1 A:rt_mod2=1 A:rt_mul2=1 A:rt_sub2=1 B:rt_b_bytes_byte "
+              "B:rt_b_bytes_u64 B:rt_b_map_has B:rt_b_reverse B:rt_b_secret_slot_live_p "
+              "B:rt_b_vec B:rt_b_vec_ref B:rt_call_clo")
+         (cat "A:rt_add2=2 A:rt_b_bytes_byte=4 A:rt_b_bytes_concat=1 A:rt_b_bytes_find_byte=2 "
+              "A:rt_b_bytes_u32=2 A:rt_b_bytes_u64=3 A:rt_b_f64_to_int=1 A:rt_b_funcall=1 "
+              "A:rt_b_gt=1 A:rt_b_map_get_id_sub=1 A:rt_b_map_get_raw=1 A:rt_b_map_has=1 "
+              "A:rt_b_number_to_string=4 A:rt_b_secret_slot_aead_open=1 "
+              "A:rt_b_secret_slot_hkdf_expand=1 A:rt_b_secret_slot_len=1 "
+              "A:rt_b_secret_slot_live_p=2 A:rt_b_secret_slot_wipe=1 A:rt_b_string_append=11 "
+              "A:rt_b_string_eq_at=4 A:rt_b_vec=11 A:rt_b_vec_ref=58 A:rt_div2=1 "
+              "A:rt_f64_from_i64_u=1 A:rt_fbip_reverse=3 A:rt_mod2=1 A:rt_mul2=2 A:rt_sub2=1 "
+              "B:rt_b_bytes_byte B:rt_b_bytes_u64 B:rt_b_map_has B:rt_b_secret_slot_live_p "
+              "B:rt_b_vec B:rt_b_vec_ref B:rt_call_clo B:rt_fbip_reverse"))
+    (vec "os.vault_browser/browser-run-phases:3[ppppppppppppppppSSsssSSS]"
+         "os.vault_browser/browser-run-phases" "#3:struct"
+         (cat "A:rt_add2=1 A:rt_b_bytes_byte=3 A:rt_b_bytes_concat=1 A:rt_b_bytes_find_byte=2 "
+              "A:rt_b_bytes_u32=2 A:rt_b_bytes_u64=3 A:rt_b_equal=5 A:rt_b_f64_to_int=1 "
+              "A:rt_b_funcall=1 A:rt_b_ge=1 A:rt_b_gt=1 A:rt_b_lt=1 A:rt_b_map_get_raw=1 "
+              "A:rt_b_map_has=1 A:rt_b_number_to_string=4 A:rt_b_reverse=3 "
+              "A:rt_b_secret_slot_aead_open=1 A:rt_b_secret_slot_hkdf_expand=1 "
+              "A:rt_b_secret_slot_len=1 A:rt_b_secret_slot_live_p=2 A:rt_b_secret_slot_wipe=1 "
+              "A:rt_b_str_eq=5 A:rt_b_string_append=11 A:rt_b_string_eq_at=4 A:rt_b_vec=11 "
+              "A:rt_b_vec_ref=62 A:rt_div2=1 A:rt_f64_from_i64_u=1 A:rt_mod2=1 A:rt_mul2=1 "
+              "A:rt_sub2=1 B:rt_b_bytes_byte B:rt_b_bytes_u64 B:rt_b_ge B:rt_b_lt "
+              "B:rt_b_map_has B:rt_b_reverse B:rt_b_secret_slot_live_p B:rt_b_string_eq_at "
+              "B:rt_b_vec B:rt_b_vec_ref B:rt_call_clo")
+         (cat "A:rt_add2=2 A:rt_b_bytes_byte=4 A:rt_b_bytes_concat=1 A:rt_b_bytes_find_byte=2 "
+              "A:rt_b_bytes_u32=2 A:rt_b_bytes_u64=3 A:rt_b_equal=5 A:rt_b_f64_to_int=1 "
+              "A:rt_b_funcall=1 A:rt_b_gt=1 A:rt_b_map_get_id_sub=1 A:rt_b_map_get_raw=1 "
+              "A:rt_b_map_has=1 A:rt_b_number_to_string=4 A:rt_b_secret_slot_aead_open=1 "
+              "A:rt_b_secret_slot_hkdf_expand=1 A:rt_b_secret_slot_len=1 "
+              "A:rt_b_secret_slot_live_p=2 A:rt_b_secret_slot_wipe=1 A:rt_b_str_eq=5 "
+              "A:rt_b_string_append=11 A:rt_b_string_eq_at=4 A:rt_b_vec=11 A:rt_b_vec_ref=61 "
+              "A:rt_div2=1 A:rt_f64_from_i64_u=1 A:rt_fbip_reverse=3 A:rt_mod2=1 A:rt_mul2=2 "
+              "A:rt_sub2=1 B:rt_b_bytes_byte B:rt_b_bytes_u64 B:rt_b_map_has "
+              "B:rt_b_secret_slot_live_p B:rt_b_string_eq_at B:rt_b_vec B:rt_b_vec_ref "
+              "B:rt_call_clo B:rt_fbip_reverse"))
+    (vec "os.vault_hw_uv/vlt-hw-passkey-assert-uv1:7s,10s"
+         "os.vault_hw_uv/vlt-hw-passkey-assert-uv1" "#7:str,#10:str"
+         (cat "A:rt_add2=1 A:rt_b_bytes_ascii_downcase=1 A:rt_b_bytes_byte=3 "
+              "A:rt_b_bytes_concat=1 A:rt_b_bytes_find_byte=1 A:rt_b_bytes_u32=2 "
+              "A:rt_b_bytes_u64=2 A:rt_b_f64_to_int=1 A:rt_b_funcall=1 A:rt_b_gt=1 "
+              "A:rt_b_map_del=1 A:rt_b_map_get_raw=1 A:rt_b_map_has=2 "
+              "A:rt_b_number_to_string=1 A:rt_b_secret_slot_aead_open=1 "
+              "A:rt_b_secret_slot_hkdf_expand=1 A:rt_b_secret_slot_len=1 "
+              "A:rt_b_secret_slot_live_p=3 A:rt_b_secret_slot_wipe=2 A:rt_b_string_append=10 "
+              "A:rt_b_string_eq_at=3 A:rt_b_vec=1 A:rt_b_vec_ref=56 A:rt_div2=1 "
+              "A:rt_f64_from_i64_u=1 A:rt_mod2=1 A:rt_mul2=1 A:rt_sub2=1 "
+              "B:rt_b_bytes_ascii_downcase")
+         (cat "A:rt_add2=2 A:rt_b_bytes_ascii_downcase=1 A:rt_b_bytes_byte=4 "
+              "A:rt_b_bytes_concat=1 A:rt_b_bytes_find_byte=1 A:rt_b_bytes_u32=2 "
+              "A:rt_b_bytes_u64=2 A:rt_b_f64_to_int=1 A:rt_b_funcall=1 A:rt_b_gt=1 "
+              "A:rt_b_map_del=1 A:rt_b_map_get_raw=1 A:rt_b_map_get_str_sub=1 "
+              "A:rt_b_map_has=2 A:rt_b_number_to_string=1 A:rt_b_secret_slot_aead_open=1 "
+              "A:rt_b_secret_slot_hkdf_expand=1 A:rt_b_secret_slot_len=1 "
+              "A:rt_b_secret_slot_live_p=3 A:rt_b_secret_slot_wipe=2 A:rt_b_string_append=10 "
+              "A:rt_b_string_eq_at=3 A:rt_b_vec=1 A:rt_b_vec_ref=50 A:rt_div2=1 "
+              "A:rt_f64_from_i64_u=1 A:rt_mod2=1 A:rt_mul2=2 A:rt_sub2=1 "
+              "B:rt_b_bytes_ascii_downcase"))
+    ))
+
+;; The remaining hardware, ABI, and SSH callers, in the shape ct-caller-specs-a describes.
+(def- ct-caller-specs-b () -> (list (tuple str str str str str))
+  (list
+    (vec "os.vault_hw_uv/vlt-hw-passkey-assert-uv1-ed25519:7s,10s"
+         "os.vault_hw_uv/vlt-hw-passkey-assert-uv1-ed25519" "#7:str,#10:str"
+         (cat "A:rt_b_bytes_ascii_downcase=2 A:rt_b_bytes_byte=1 A:rt_b_bytes_find_byte=1 "
+              "A:rt_b_bytes_u32=2 A:rt_b_bytes_u64=2 A:rt_b_funcall=1 A:rt_b_map_del=1 "
+              "A:rt_b_map_get_raw=1 A:rt_b_map_has=2 A:rt_b_number_to_string=1 "
+              "A:rt_b_secret_slot_aead_open=1 A:rt_b_secret_slot_hkdf_expand=1 "
+              "A:rt_b_secret_slot_len=1 A:rt_b_secret_slot_live_p=3 A:rt_b_secret_slot_wipe=2 "
+              "A:rt_b_string_append=8 A:rt_b_string_eq_at=3 A:rt_b_vec=1 A:rt_b_vec_ref=44 "
+              "B:rt_b_bytes_ascii_downcase")
+         (cat "A:rt_b_bytes_ascii_downcase=2 A:rt_b_bytes_byte=1 A:rt_b_bytes_find_byte=1 "
+              "A:rt_b_bytes_u32=2 A:rt_b_bytes_u64=2 A:rt_b_funcall=1 A:rt_b_map_del=1 "
+              "A:rt_b_map_get_raw=1 A:rt_b_map_get_str_sub=1 A:rt_b_map_has=2 "
+              "A:rt_b_number_to_string=1 A:rt_b_secret_slot_aead_open=1 "
+              "A:rt_b_secret_slot_hkdf_expand=1 A:rt_b_secret_slot_len=1 "
+              "A:rt_b_secret_slot_live_p=3 A:rt_b_secret_slot_wipe=2 A:rt_b_string_append=7 "
+              "A:rt_b_string_eq_at=3 A:rt_b_vec=1 A:rt_b_vec_ref=40 "
+              "B:rt_b_bytes_ascii_downcase"))
+    (vec "os.vault_abi/vlt-path-prefix-match-p:1s"
+         "os.vault_abi/vlt-path-prefix-match-p" "#1:str"
+         ""
+         "")
+    (vec "os.vault_ssh/vlt-ssh-sign-blind:4s"
+         "os.vault_ssh/vlt-ssh-sign-blind" "#4:str"
+         (cat "A:rt_b_bytes_ascii_downcase=1 A:rt_b_bytes_byte=3 A:rt_b_bytes_find_byte=1 "
+              "A:rt_b_bytes_u32=1 A:rt_b_bytes_u64=2 A:rt_b_funcall=2 "
+              "A:rt_b_secret_slot_aead_open=1 A:rt_b_secret_slot_hkdf_expand=1 "
+              "A:rt_b_secret_slot_len=1 A:rt_b_secret_slot_live_p=3 A:rt_b_secret_slot_wipe=2 "
+              "A:rt_b_string_append=11 A:rt_b_string_eq_at=3 A:rt_b_vec=11 A:rt_b_vec_ref=48 "
+              "B:rt_b_bytes_ascii_downcase")
+         (cat "A:rt_b_bytes_ascii_downcase=1 A:rt_b_bytes_byte=1 A:rt_b_bytes_find_byte=1 "
+              "A:rt_b_bytes_u32=1 A:rt_b_bytes_u64=2 A:rt_b_funcall=2 "
+              "A:rt_b_secret_slot_aead_open=1 A:rt_b_secret_slot_hkdf_expand=1 "
+              "A:rt_b_secret_slot_len=1 A:rt_b_secret_slot_live_p=3 A:rt_b_secret_slot_wipe=2 "
+              "A:rt_b_string_append=11 A:rt_b_string_eq_at=3 A:rt_b_vec=4 A:rt_b_vec_ref=38 "
+              "B:rt_b_bytes_ascii_downcase"))
+    (vec "os.vault_ssh/vlt-ssh-sign-blind-ed25519:4s"
+         "os.vault_ssh/vlt-ssh-sign-blind-ed25519" "#4:str"
+         (cat "A:rt_b_bytes_ascii_downcase=1 A:rt_b_bytes_byte=1 A:rt_b_bytes_find_byte=1 "
+              "A:rt_b_bytes_u32=1 A:rt_b_bytes_u64=2 A:rt_b_funcall=2 "
+              "A:rt_b_secret_slot_aead_open=1 A:rt_b_secret_slot_hkdf_expand=1 "
+              "A:rt_b_secret_slot_len=1 A:rt_b_secret_slot_live_p=3 A:rt_b_secret_slot_wipe=2 "
+              "A:rt_b_string_append=7 A:rt_b_string_eq_at=3 A:rt_b_vec=1 A:rt_b_vec_ref=36 "
+              "B:rt_b_bytes_ascii_downcase")
+         (cat "A:rt_b_bytes_ascii_downcase=1 A:rt_b_bytes_byte=1 A:rt_b_bytes_find_byte=1 "
+              "A:rt_b_bytes_u32=1 A:rt_b_bytes_u64=2 A:rt_b_funcall=2 "
+              "A:rt_b_secret_slot_aead_open=1 A:rt_b_secret_slot_hkdf_expand=1 "
+              "A:rt_b_secret_slot_len=1 A:rt_b_secret_slot_live_p=3 A:rt_b_secret_slot_wipe=2 "
+              "A:rt_b_string_append=7 A:rt_b_string_eq_at=3 A:rt_b_vec=1 A:rt_b_vec_ref=32 "
+              "B:rt_b_bytes_ascii_downcase"))
+    ))
+
+;; Every whole comparison caller, in module order.
+(def- ct-caller-specs () -> (list (tuple str str str str str))
+  (append (ct-caller-specs-a) (ct-caller-specs-b)))
+
+;; "--ct-check spec" pairs for the callers in xs.
+(def- ct-caller-args ((xs (list (tuple str str str str str)))) -> (list str)
+  (if (null xs) nil (cons "--ct-check" (cons (at (car xs) 0) (ct-caller-args (cdr xs))))))
+
+;; True when c can appear in a runtime helper name.
+(def- ct-name-char-p ((c i64)) -> bool
+  (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 48) (fx<= c 57))
+      (fx= c 95) (fx= c 46) (fx= c 47) (fx= c 45)))
+
+;; Index just past the helper name in s starting at i.
+(def- ct-name-end ((s str) (i i64)) -> i64
+  (if (and (fx< i (len s)) (ct-name-char-p (byte s i))) (ct-name-end s (fx+ i 1)) i))
+
+;; Tagged helper names after every occurrence of marker in s from i on, added to acc.
+(def- ct-scan-helpers ((s str) (marker str) (tag str) (i i64) (acc (list str))) -> (list str)
+  (let ((k (string-find s marker i)))
+    (if (fx< k 0) acc
+      (let* ((a (fx+ k (len marker))) (e (ct-name-end s a)))
+        (ct-scan-helpers s marker tag (fx+ k 1) (if (fx> e a) (cons (cat tag (sub s a e)) acc) acc))))))
+
+;; How many times x appears in xs.
+(def- ct-count-str ((xs (list str)) (x str)) -> i64
+  (if (null xs) 0 (fx+ (if (equal (car xs) x) 1 0) (ct-count-str (cdr xs) x))))
+
+;; Canonical helper string for the sorted unique names xs against every entry in entries.
+(def- ct-canon-loop ((xs (list str)) (entries (list str)) (acc str)) -> str
+  (if (null xs) acc
+    (let* ((x (car xs))
+           (item (if (s/starts-with x "B:") x (cat x "=" (str (ct-count-str entries x))))))
+      (ct-canon-loop (cdr xs) entries (if (fx= (len acc) 0) item (cat acc " " item))))))
+
+;; Every unaudited runtime helper a report block names, as one sorted string. The parser reads all three phrases
+;; the verifier uses for such a call, so a wording change at either level cannot quietly empty the pin.
+(def- ct-helper-canon ((b str)) -> str
+  (let ((entries (ct-scan-helpers b "unaudited call to " "C:" 0
+                   (ct-scan-helpers b "unaudited runtime helper " "B:" 0
+                     (ct-scan-helpers b "non-CT-summarized function " "A:" 0 nil)))))
+    (ct-canon-loop (s/uniq-sorted (s/sort-strings entries)) entries "")))
+
+;; True when every caller in xs has its exact FAIL row at this level and exactly its pinned helpers. The row
+;; matters as much as the helpers do, because a caller the checker could not take at all would name no helpers
+;; and the path-prefix caller legitimately names none. Every caller block also needs non-empty output at both
+;; levels and obeys the general class rule, so stripping the body of the path-prefix row fails instead of
+;; matching its empty helper set.
+(def- ct-callers-ok ((out str) (tag str) (arch str) (opt str) (xs (list (tuple str str str str str)))) -> bool
+  (or (null xs)
+      (let* ((sp (car xs))
+             (row (cat "CT-CHECK FAIL [" tag "] " (at sp 0) " levelA=fail levelB=fail isa=" arch " opt=" opt
+                       " fn=" (at sp 1) " secret=" (at sp 2) "\n"))
+             (want (if (equal opt "-O1") (at sp 3) (at sp 4)))
+             (cb (ct-block out tag "FAIL" (at sp 0))))
+        (and (s/contains out row)
+             (equal (ct-helper-canon cb) want)
+             (fx> (ct-count cb "  violation: [A]" 0) 0)
+             (fx> (ct-count cb "  violation: [B]" 0) 0)
+             (ct-viol-rule-ok cb)
+             (ct-callers-ok out tag arch opt (cdr xs))))))
+
+;; What the callers in xs actually named at tag, for the failure report. The full verifier output runs to
+;; megabytes of phase and parser violations, and none of that helps anyone fix a moved helper.
+(def- ct-caller-debug ((out str) (tag str) (xs (list (tuple str str str str str))) (acc str)) -> str
+  (if (null xs) acc
+    (ct-caller-debug out tag (cdr xs)
+                     (cat acc "  [" tag "] " (at (car xs) 1) " helpers: "
+                          (ct-helper-canon (ct-block out tag "FAIL" (at (car xs) 0))) "\n"))))
+
+;; The blocks for the clean and planted specs in xs at tag, which stay small enough to print whole.
+(def- ct-spec-debug ((out str) (tag str) (xs (list (tuple str str str str str i64))) (acc str)) -> str
+  (if (null xs) acc
+    (ct-spec-debug out tag (cdr xs) (cat acc (ct-block out tag (at (car xs) 0) (at (car xs) 1)) "\n"))))
+
+;; Arguments of the verifier for one target, shared by the parallel run.
+(def- ct-arch-argv ((ivf str) (comp str) (driver str) (arch str)) -> (list str)
+  (append (list ivf "--compiler" comp "--arch" arch "--lib-dir" "lib" "--file" driver)
+          (append (ct-args (ct-specs)) (ct-caller-args (ct-caller-specs)))))
+
+;; One target: exit code 1, no missing function, every exact row and block at -O1 and again at -O2, every
+;; caller's pinned helpers at both levels, and the exact summary.
+(def- ct-arch-check ((rc i64) (out str) (arch str)) -> bool (!io)
+  (let* ((pre (if (equal arch "aarch64") "a64-" ""))
+         (ok (and (fx= rc 1)
+                  (not (s/contains out "function not found"))
+                  (ct-rows-ok out (cat pre "O1") arch "-O1" (ct-specs))
+                  (ct-rows-ok out (cat pre "O2") arch "-O2" (ct-specs))
+                  (ct-callers-ok out (cat pre "O1") arch "-O1" (ct-caller-specs))
+                  (ct-callers-ok out (cat pre "O2") arch "-O2" (ct-caller-specs))
+                  (s/contains out (cat "CT-CHECK SUMMARY FAIL: 12 of 38 checks passed, 26 failed (isa=" arch
+                                       ", -O1 and -O2, Level A AIR-L + Level B post-RA MIR)\n")))))
+    (if ok t
+      (progn
+        (print-err (cat "  [CT-DBG] arch=" arch " rc=" (str rc) "\n"
+                        (ct-spec-debug out (cat pre "O1") (ct-specs) "")
+                        (ct-spec-debug out (cat pre "O2") (ct-specs) "")
+                        (ct-caller-debug out (cat pre "O1") (ct-caller-specs) "")
+                        (ct-caller-debug out (cat pre "O2") (ct-caller-specs) "")))
+        nil))))
+
+;; Why path cannot run, or "" when it can. A missing tool and a tool that exists without safe executable
+;; permissions are different problems, and the skip line should say which one happened.
+(def- ct-tool-problem ((path str) (resolved (? str))) -> str (!fs-ro !exec)
+  (cond ((null resolved) (cat path " not found"))
+        ((sh/safe-exe-p resolved) "")
+        (t (cat path " not executable / unsafe permissions"))))
+
+;; Static check of the shipped codecs and comparisons on both targets, returning the tally and the skip count.
+;; Tool availability is decided once, before either target runs, and an unusable tool skips the whole check with
+;; its exact reason rather than passing half of it. The two targets run together under sh/run-parallel, the same
+;; shape as two background jobs joined by wait, so the wall clock is the slower target and not their sum.
+(def- run-codec-ct-tests ((b (pair i64 i64))) -> (pair (pair i64 i64) i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((ivf (sh/realpath-existing "build/alien-ir-verify"))
+         (comp (sh/realpath-existing "build/alien-compiler"))
+         (p1 (ct-tool-problem "build/alien-ir-verify" ivf))
+         (p2 (ct-tool-problem "build/alien-compiler" comp))
+         (why (if (and (fx> (len p1) 0) (fx> (len p2) 0)) (cat p1 "; " p2) (cat p1 p2))))
+    (if (fx> (len why) 0)
+      (progn (print (cat "  [SKIP] vault codec --ct-check: " why)) (cons b 1))
+      (let ((oks (sh/with-temp-dir "vlt_codec_ct_"
+                   (lambda ((td str)) -> (pair bool bool)
+                     (let* ((driver (sh/path-join td "driver.aln")) (_w (write-file driver (ct-driver)))
+                            (res (sh/run-parallel 2
+                                   (list (vec "x86-64" (ct-arch-argv ivf comp driver "x86-64") nil nil nil)
+                                         (vec "aarch64" (ct-arch-argv ivf comp driver "aarch64") nil nil nil)))))
+                       (cons (ct-arch-check (at (car res) 1) (cat (at (car res) 2) (at (car res) 3)) "x86-64")
+                             (ct-arch-check (at (car (cdr res)) 1) (cat (at (car (cdr res)) 2) (at (car (cdr res)) 3)) "aarch64")))))))
+        (cons (chk (chk b (car oks) "--ct-check x86-64 -O1/-O2: codecs pass, the extracted sampler and leaks fail exactly, callers keep their helpers")
+                   (cdr oks) "--ct-check AArch64 -O1/-O2: codecs pass, the extracted sampler and leaks fail exactly, callers keep their helpers")
+              0)))))
+
+;; Codec parity, the cap, meta-only and origin/path verdicts, the source audit, and then the static check.
+(def- run-codec-tests ((b (pair i64 i64))) -> (pair (pair i64 i64) i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((big (codec-at-cap))
+         (over (res/from-try (xa-try (lambda () -> str (vs/vlt-b64url-encode (cat big (bytes-byte 0)))))))
+         (b1 (chk b (and (b64-lengths-ok 130) (b64-bytes-ok 0) (b64-same (codec-ramp 768)))
+                  "vlt-b64url-encode matches the general encoder at lengths 0..130 and for every byte value"))
+         (b2 (chk b1 (and (b64-same big) (b64-same (sub big 0 50331647)) (b64-same (sub big 0 50331646))
+                          (fx= (len (vs/vlt-b64url-encode big)) 67108864)
+                          (equal over (res/Err "String length limit exceeded (limit 67108864 bytes)\n")))
+                  "vlt-b64url-encode keeps the 64 MiB cap, its exact error text, and parity at the boundary"))
+         (b3 (chk b2 (and (equal (abi/vlt-bytes-to-hex (codec-ramp 256)) (cr/hex-encode (codec-ramp 256)))
+                          (equal (abi/vlt-bytes-to-hex "") "") (fingerprint-ok 0))
+                  "vlt-bytes-to-hex and the SSH fingerprint match the general hex and Base64 encoders"))
+         (b4 (chk b3 (and (sample-classes-ok 1) (sample-order-ok) (sample-fail-ok))
+                  "password sampler keeps every character, rejection, position, and the downward draw order a failing source sees"))
+         (b5 (chk b4 (meta-only-ok)
+                  "meta-only update allows a rename and refuses a change to any decrypted text field"))
+         (b6 (chk b5 (origin-path-ok)
+                  "origin equality and segment-boundary path prefix keep every earlier verdict"))
+         (b7 (chk b6 (and (audit-extractor-ok) (audit-calls-ok) (ct-viol-self-ok))
+                  "source audit refuses duplicates and fakes, its counter reads call heads only, and the CT parser rejects unnamed and classless violations"))
+         (b8 (chk b7 (and (audit-store-ok) (audit-abi-ok))
+                  "live store and ABI callers use the checked helpers with exact call counts"))
+         (b9 (chk b8 (and (audit-ssh-net-ok) (audit-sinks-ok))
+                  "SSH, network, app-sink, browser, v17, and hardware callers keep every ct-eq")))
+    (run-codec-ct-tests b9)))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((b0 (cons 0 0))
          (b1 (run-lifecycle-tests b0))
          (b2 (run-tamper-and-cas-tests b1))
@@ -654,8 +1780,10 @@
          (b4 (run-wasm-parity-test b3))
          (b5 (run-rotate-live-test b4))
          (b6 (run-passkey-bound-pub-cache-tests b5))
-         (pass (car b6))
-         (fail (cdr b6)))
-    (print (cat (if (fx= fail 0) "[PASS] " "[FAIL] ")
-                "run_os_vault_store_test: " (str pass) " passed, " (str fail) " failed"))
+         (b7 (run-codec-tests b6))
+         (pass (car (car b7)))
+         (fail (cdr (car b7)))
+         (skipped (cdr b7)))
+    (print (cat (cond ((fx> fail 0) "[FAIL] ") ((fx> skipped 0) "[PASS-WITH-SKIPS] ") (t "[PASS] "))
+                "run_os_vault_store_test: " (str pass) " passed, " (str fail) " failed, skipped=" (str skipped)))
     (if (fx= fail 0) 0 1)))

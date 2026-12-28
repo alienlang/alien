@@ -8,6 +8,7 @@
   (import crypto_safe :as cs)
   (import crypto_p256 :as p256)
   (import argon2 :as a2)
+  (import base64 :as b64)
   (import webauth :as wa)
   (import os.vault_access :as va)
   (import os.vault_ui_abi :as ui)
@@ -955,29 +956,43 @@
           ((fx= (ui/vaultentrysummary-entry-id (car rows)) eid) (replace-summary (cdr rows) eid nrow (cons nrow acc)))
           (t (replace-summary (cdr rows) eid nrow (cons (car rows) acc)))))
 
-  ;; Verify meta-only update modifies strictly label, group_id, and updated_ms.
+  ;; A boolean verdict as a 0/1 bit, so several verdicts can combine arithmetically instead of through `and`.
+  (def- b2i ((b bool)) -> i64 (if b 1 0))
+
+  ;; Verify meta-only update modifies strictly label, group_id, and updated_ms. Every decrypted text field goes through
+  ;; crypto/ct-eq first, and arithmetic then combines all seven text verdicts with the integer verdicts, so no field
+  ;; comparison stops at its first differing byte and the combination cannot reveal which field differed first.
+  ;; Lengths still show, because ct-eq answers at once when they differ.
   (def- meta-only-unchanged-p ((a abi/VaultPlainEntry) (b abi/VaultPlainEntry)) -> bool
-    (and (fx= (abi/vaultplainentry-category a) (abi/vaultplainentry-category b))
-         (fx= (abi/vaultplainentry-cred-kind a) (abi/vaultplainentry-cred-kind b))
-         (fx= (abi/vaultplainentry-conf-cls a) (abi/vaultplainentry-conf-cls b))
-         (fx= (abi/vaultplainentry-delegable a) (abi/vaultplainentry-delegable b))
-         (fx= (abi/vaultplainentry-rec-flags a) (abi/vaultplainentry-rec-flags b))
-         (fx= (abi/vaultplainentry-method-mask a) (abi/vaultplainentry-method-mask b))
-         (fx= (abi/vaultplainentry-header-kind a) (abi/vaultplainentry-header-kind b))
-         (fx= (abi/vaultplainentry-ssh-alg a) (abi/vaultplainentry-ssh-alg b))
-         (fx= (abi/vaultplainentry-passkey-alg a) (abi/vaultplainentry-passkey-alg b))
-         (fx= (abi/vaultplainentry-totp-alg a) (abi/vaultplainentry-totp-alg b))
-         (fx= (abi/vaultplainentry-totp-period a) (abi/vaultplainentry-totp-period b))
-         (fx= (abi/vaultplainentry-totp-digits a) (abi/vaultplainentry-totp-digits b))
-         (fx= (abi/vaultplainentry-vol-id a) (abi/vaultplainentry-vol-id b))
-         (fx= (abi/vaultplainentry-prof-id a) (abi/vaultplainentry-prof-id b))
-         (equal (abi/vaultplainentry-username a) (abi/vaultplainentry-username b))
-         (equal (abi/vaultplainentry-target a) (abi/vaultplainentry-target b))
-         (equal (abi/vaultplainentry-path a) (abi/vaultplainentry-path b))
-         (equal (abi/vaultplainentry-rp-id a) (abi/vaultplainentry-rp-id b))
-         (equal (abi/vaultplainentry-webauthn-cred-id a) (abi/vaultplainentry-webauthn-cred-id b))
-         (equal (abi/vaultplainentry-webauthn-user-handle a) (abi/vaultplainentry-webauthn-user-handle b))
-         (cr/ct-eq (abi/vaultplainentry-secret a) (abi/vaultplainentry-secret b))))
+    (let* ((user-eq (cr/ct-eq (abi/vaultplainentry-username a) (abi/vaultplainentry-username b)))
+           (target-eq (cr/ct-eq (abi/vaultplainentry-target a) (abi/vaultplainentry-target b)))
+           (path-eq (cr/ct-eq (abi/vaultplainentry-path a) (abi/vaultplainentry-path b)))
+           (rp-eq (cr/ct-eq (abi/vaultplainentry-rp-id a) (abi/vaultplainentry-rp-id b)))
+           (cred-eq (cr/ct-eq (abi/vaultplainentry-webauthn-cred-id a) (abi/vaultplainentry-webauthn-cred-id b)))
+           (handle-eq (cr/ct-eq (abi/vaultplainentry-webauthn-user-handle a) (abi/vaultplainentry-webauthn-user-handle b)))
+           (secret-eq (cr/ct-eq (abi/vaultplainentry-secret a) (abi/vaultplainentry-secret b)))
+           (text-ok (fxand (b2i user-eq)
+                    (fxand (b2i target-eq)
+                    (fxand (b2i path-eq)
+                    (fxand (b2i rp-eq)
+                    (fxand (b2i cred-eq)
+                    (fxand (b2i handle-eq)
+                    (b2i secret-eq))))))))
+           (ints-a (fxand (b2i (fx= (abi/vaultplainentry-category a) (abi/vaultplainentry-category b)))
+                   (fxand (b2i (fx= (abi/vaultplainentry-cred-kind a) (abi/vaultplainentry-cred-kind b)))
+                   (fxand (b2i (fx= (abi/vaultplainentry-conf-cls a) (abi/vaultplainentry-conf-cls b)))
+                   (fxand (b2i (fx= (abi/vaultplainentry-delegable a) (abi/vaultplainentry-delegable b)))
+                   (fxand (b2i (fx= (abi/vaultplainentry-rec-flags a) (abi/vaultplainentry-rec-flags b)))
+                   (fxand (b2i (fx= (abi/vaultplainentry-method-mask a) (abi/vaultplainentry-method-mask b)))
+                   (b2i (fx= (abi/vaultplainentry-header-kind a) (abi/vaultplainentry-header-kind b))))))))))
+           (ints-b (fxand (b2i (fx= (abi/vaultplainentry-ssh-alg a) (abi/vaultplainentry-ssh-alg b)))
+                   (fxand (b2i (fx= (abi/vaultplainentry-passkey-alg a) (abi/vaultplainentry-passkey-alg b)))
+                   (fxand (b2i (fx= (abi/vaultplainentry-totp-alg a) (abi/vaultplainentry-totp-alg b)))
+                   (fxand (b2i (fx= (abi/vaultplainentry-totp-period a) (abi/vaultplainentry-totp-period b)))
+                   (fxand (b2i (fx= (abi/vaultplainentry-totp-digits a) (abi/vaultplainentry-totp-digits b)))
+                   (fxand (b2i (fx= (abi/vaultplainentry-vol-id a) (abi/vaultplainentry-vol-id b)))
+                   (b2i (fx= (abi/vaultplainentry-prof-id a) (abi/vaultplainentry-prof-id b)))))))))))
+      (fx= (fxand text-ok (fxand ints-a ints-b)) 1)))
 
   ;; Update an existing entry checking exact base policy_ver, category/kind immutability, meta-only & STORE-UNCERTAIN.
   (def vlt-store-update-entry-ex ((be VaultSlotBackend) (sess VaultUnlockedSession)
@@ -1074,7 +1089,25 @@
       ((res/Err ce) (res/Err (vaultstorecommiterr-msg ce)))
       ((res/Ok p) (res/Ok p))))
 
-  ;; Unbiased rejection sampling of one character from alphabet using VaultRngPort.
+  ;; v mod m for a random byte v and a public alphabet length m of at least 2. A fixed 128 masked subtractions
+  ;; replace the division, and 128 covers every byte because the smallest m needs at most 127 of them.
+  (def- sample-mod ((v i64) (m i64) (k i64)) -> i64
+    (if (fx<= k 0) v (sample-mod (fx- v (fxand m (fxshr (fx- (fx- m 1) v) 60))) m (fx- k 1))))
+
+  ;; The alphabet byte at idx, picked by scanning every public position and masking, so no address depends on idx.
+  (def- sample-pick ((alpha str) (i i64) (idx i64) (acc i64)) -> i64
+    (if (fx>= i (len alpha)) acc
+      (sample-pick alpha (fx+ i 1) idx (fxor acc (fxand (byte alpha i) (fxshr (fx- (fxxor i idx) 1) 60))))))
+
+  ;; Alphabet byte that a random byte chooses, without a division or an address that depends on the byte. The static
+  ;; check in the store test reads compiler dumps at -O1 and -O2; -Os is not covered, and a pass says nothing about timing.
+  (def- sample-alpha-byte ((alpha str) (v i64)) -> i64
+    (sample-pick alpha 0 (sample-mod v (len alpha) 128) 0))
+
+  ;; Unbiased rejection sampling of one character from alphabet using VaultRngPort. Only an alphabet whose length does
+  ;; not divide 256 rejects bytes, so the shipped digits-only alphabet of 8 accepts every byte, while a length-10
+  ;; alphabet would reject 250 through 255. When rejection does happen, it shows how many bytes the random source had
+  ;; to supply, which is inherent to unbiased sampling from whole bytes.
   (def- sample-char ((alpha str) (rng (fn (i64 str) (res/Result str str))) (idx i64) (tries i64)) -> (res/Result i64 str)
     (if (fx<= tries 0) (res/Err "ERR_RNG: rejection budget exhausted")
       (let* ((m (len alpha)) (lim (fx- 256 (fxmod 256 m))))
@@ -1082,14 +1115,27 @@
           ((res/Err e) (res/Err e))
           ((res/Ok b1)
            (let ((v (byte b1 0)))
-             (if (fx< v lim) (res/Ok (byte alpha (fxmod v m))) (sample-char alpha rng idx (fx- tries 1)))))))))
+             (if (fx< v lim) (res/Ok (sample-alpha-byte alpha v)) (sample-char alpha rng idx (fx- tries 1)))))))))
 
-  ;; Sample rem random characters from alpha into acc.
-  (def- gen-pass-loop ((alpha str) (rem i64) (rng (fn (i64 str) (res/Result str str))) (acc (list str))) -> (res/Result str str)
-    (if (fx<= rem 0) (res/Ok (bytes-concat acc))
-      (match (sample-char alpha rng rem 64)
-        ((res/Err e) (res/Err e))
-        ((res/Ok ch) (gen-pass-loop alpha (fx- rem 1) rng (cons (bytes-byte ch) acc))))))
+  ;; Copy n bytes of v into sb by borrowing reads, so the caller can wipe its buffer after the copy.
+  (def- pass-u8-str-loop ((v &u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb) (pass-u8-str-loop v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+  ;; Sample the password from alpha in the old list loop's exact draw order: the idx-th draw (idx counting 1..n) asks
+  ;; for position n-idx+1, so position n is drawn first and position 1 last, and a random source that fails at some
+  ;; position reports the very error the old loop reported. Chosen characters go straight into buf, a single
+  ;; u8-vec sized for the whole password at index n-idx, which those two publics alone decide, so they never
+  ;; address the 256-entry table behind bytes-byte. Once every draw has landed, idx beyond n copies buf to the
+  ;; result once and zeroes buf, so no reversed copy remains on the heap.
+  (def- gen-pass-loop ((alpha str) (idx i64) (n i64) (rng (fn (i64 str) (res/Result str str))) (buf !u8-vec))
+      -> (res/Result str str)
+    (cond
+      ((fx> idx n)
+       (let* ((s (pass-u8-str-loop buf 0 n (strbuf-new n))) (_w (u8-vec-fill buf 0 n 0))) (res/Ok s)))
+      (t
+       (match (sample-char alpha rng (fx- (fx+ n 1) idx) 64)
+         ((res/Err e) (let ((_w (u8-vec-fill buf 0 n 0))) (res/Err e)))
+         ((res/Ok ch) (gen-pass-loop alpha (fx+ idx 1) n rng (u8-vec-set buf (fx- n idx) ch)))))))
 
   ;; Generate a cryptographically random password (12..64 chars, unbiased rejection sampling).
   (def vlt-generate-password ((length i64) (use-upper bool) (use-lower bool)
@@ -1100,7 +1146,7 @@
       (cond
         ((or (fx< length 12) (fx> length 64)) (res/Err "ERR_ARG: password length must be 12..64"))
         ((fx< (len alpha) 2) (res/Err "ERR_ARG: at least one character class required"))
-        (t (gen-pass-loop alpha length rng nil)))))
+        (t (gen-pass-loop alpha 1 length rng (u8-vec-make length 0))))))
 
   ;; Compute 4-bit character-class presence mask for ASCII password s.
   (def- pw-classes-mask ((s str) (i i64) (n i64) (mask i64)) -> i64
@@ -1191,37 +1237,27 @@
                   ((fx= alg (abi/VLT-TOTP-LEGACY)) (wa/totp-sha1 seed now-sec per dig))
                   (t (res/Err "ERR_FORMAT: unknown totp_alg"))))))))))
 
-  ;; Encode bytes b[i..n) directly into one pre-sized !strbuf as unpadded RFC 4648 base64url.
-  (def- b64u-loop ((alpha str) (b str) (i i64) (n i64) (sb !strbuf)) -> str
-    (let ((rem (fx- n i)))
-      (cond
-        ((fx<= rem 0) (strbuf-to-str sb))
-        ((fx>= rem 3)
-         (let* ((x (fxor (fxor (fxshl (byte b i) 16) (fxshl (byte b (fx+ i 1)) 8)) (byte b (fx+ i 2))))
-                ((s1 !strbuf) (strbuf-push-byte! sb (byte alpha (fxand (fxshr x 18) 63))))
-                ((s2 !strbuf) (strbuf-push-byte! s1 (byte alpha (fxand (fxshr x 12) 63))))
-                ((s3 !strbuf) (strbuf-push-byte! s2 (byte alpha (fxand (fxshr x 6) 63))))
-                ((s4 !strbuf) (strbuf-push-byte! s3 (byte alpha (fxand x 63)))))
-           (b64u-loop alpha b (fx+ i 3) n s4)))
-        ((fx= rem 2)
-         (let* ((x (fxor (fxshl (byte b i) 16) (fxshl (byte b (fx+ i 1)) 8)))
-                ((s1 !strbuf) (strbuf-push-byte! sb (byte alpha (fxand (fxshr x 18) 63))))
-                ((s2 !strbuf) (strbuf-push-byte! s1 (byte alpha (fxand (fxshr x 12) 63))))
-                ((s3 !strbuf) (strbuf-push-byte! s2 (byte alpha (fxand (fxshr x 6) 63)))))
-           (strbuf-to-str s3)))
-        (t
-         (let* ((x (fxshl (byte b i) 16))
-                ((s1 !strbuf) (strbuf-push-byte! sb (byte alpha (fxand (fxshr x 18) 63))))
-                ((s2 !strbuf) (strbuf-push-byte! s1 (byte alpha (fxand (fxshr x 12) 63)))))
-           (strbuf-to-str s2))))))
+  ;; One standard Base64 byte as its base64url counterpart: '+' (43) becomes '-' (45) and '/' (47) becomes '_' (95),
+  ;; by masked arithmetic alone. The shift gives all ones exactly when the xor is zero, and zero otherwise.
+  (def- b64u-byte ((c i64)) -> i64
+    (fx+ c (fx+ (fxand 2 (fxshr (fx- (fxxor c 43) 1) 60)) (fxand 48 (fxshr (fx- (fxxor c 47) 1) 60)))))
 
-  ;; Base64url (RFC 4648 Section 5, unpadded) encoder for WebAuthn clientDataJSON challenges (64 MiB output cap).
+  ;; Copy s[i..n) into sb with each byte translated to the base64url alphabet; i and n depend only on the length.
+  (def- b64u-copy ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb) (b64u-copy s (fx+ i 1) n (strbuf-push-byte! sb (b64u-byte (byte s i))))))
+
+  ;; Base64url (RFC 4648 Section 5, unpadded) encoder for WebAuthn clientDataJSON challenges, with the same 64 MiB
+  ;; output cap and error text as before. The padded standard text comes from base64/base64-encode-ct, which computes
+  ;; its characters instead of looking them up, and copying only out-len bytes drops the padding. This base has no
+  ;; base64url-nopad-encode-ct, so the alphabet change happens here. The static check in the store test reads compiler
+  ;; dumps at -O1 and -O2 for x86-64 and AArch64; -Os is not covered, and a pass says nothing about timing. The
+  ;; temporary padded string lives on the garbage-collected heap until collection reclaims it, and the callers today
+  ;; encode WebAuthn challenges, whose text goes into clientDataJSON rather than holding a long-lived secret.
   (def vlt-b64url-encode ((b str)) -> str
     (let* ((n (len b)) (out-len (fx/ (fx+ (fx* n 4) 2) 3)))
       (if (fx> out-len 67108864)
         (error "String length limit exceeded (limit 67108864 bytes)\n")
-        (b64u-loop "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-                   b 0 n (strbuf-new out-len)))))
+        (b64u-copy (b64/base64-encode-ct b) 0 out-len (strbuf-new out-len)))))
 
   ;; Encode canonical CBOR byte-string header (major type 2).
   (def- cbor-bstr ((b str)) -> str
@@ -1464,8 +1500,8 @@
                      (ce-err be sess "ERR_ARG: entry is not CRED-SITE-PASSKEY"))
                     ((and ed-only (not (fx= (abi/vaultplainentry-passkey-alg ent) (abi/VLT-PK-ED25519))))
                      (ce-err be sess "ERR_ARG: entry is not Ed25519 Passkey"))
-                    ((not (equal (abi/vaultplainentry-rp-id ent) rp-id)) (ce-err be sess "ERR_PERM: rp_id mismatch"))
-                    ((not (equal (abi/vaultplainentry-target ent) disp-org)) (ce-err be sess "ERR_PERM: origin mismatch"))
+                    ((not (cr/ct-eq (abi/vaultplainentry-rp-id ent) rp-id)) (ce-err be sess "ERR_PERM: rp_id mismatch"))
+                    ((not (cr/ct-eq (abi/vaultplainentry-target ent) disp-org)) (ce-err be sess "ERR_PERM: origin mismatch"))
                     ((not (cr/ct-eq (abi/vaultplainentry-webauthn-cred-id ent) expected-cred-id))
                      (ce-err be sess "ERR_PERM: webauthn_cred_id mismatch"))
                     ((fx>= sc (MAX-SIGN-COUNT)) (ce-err be sess "ERR_LIMIT: sign_count exhausted"))
