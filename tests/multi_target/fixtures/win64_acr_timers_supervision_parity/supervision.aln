@@ -1,0 +1,313 @@
+;;; tests/multi_target/fixtures/win64_acr_timers_supervision_parity/supervision.aln -- strategies at every position
+;;; win64_acr_otp already crashes the middle child of three under each strategy. This program goes where the position
+;;; changes the answer: five children crashed at the ends and in the middle, a normal exit that reshapes the roster
+;;; before the next crash, restart counts shared across children and across whole-group restarts, a sliding window that
+;;; expires, and a supervisor inside a supervisor. Death order is only checked where the supervisor itself enforces it,
+;;; because it stops children one at a time and waits for each. Built for Linux and Win64 by
+;;; win64_acr_timers_supervision_parity_test.aln.
+
+(import acr_supervisor :as sup)
+(import acr_parity :only (chk pause await-down await-tag leftover in-green))
+
+;; Send m to an actor whose static protocol does not list it.
+(def- post ((p pid) m) !actors (send p m))
+
+;; Supervised child: reports (up id pid), then waits for commands.
+(def- child ((boss pid) (id sym)) !actors
+  (send boss (list 'up id (self)))
+  (child-loop boss id))
+
+;; crash and quit end the child. Anything else is echoed back with the id.
+(def- child-loop ((boss pid) (id sym)) !actors
+  (let ((m (recv)))
+    (cond ((eq m 'crash) (error "deliberate child crash"))
+      ((eq m 'quit) 'done)
+      (t (send boss (list 'echo (list id m))) (child-loop boss id)))))
+
+;; Typed specs for ids that report to boss.
+(def- specs-for ((boss pid) (ids (list sym))) !actors
+  (if (null ids) nil
+    (let ((id (car ids))) (cons (sup/acr-child-spec id (lambda () (child boss id))) (specs-for boss (cdr ids))))))
+
+;; Pid of the next child that reports as id.
+(def- await-up ((id sym)) !actors
+  (recv-match ((list 'up i p) :when (eq i id) p) ((:after 30000) (error (cat "no start of " (str id))))))
+
+;; Await every id and monitor its pid, returning ((id pid) ...). The caller is the first watcher of each child, and a
+;; supervisor stops children one at a time and waits for the DOWN of each, so those deaths arrive here in that order.
+(def- watch-up ((ids (list sym)) acc) !actors
+  (if (null ids) (reverse acc)
+    (let ((p (await-up (car ids)))) (monitor p) (watch-up (cdr ids) (cons (list (car ids) p) acc)))))
+
+;; Id under which pid p is listed, or nil.
+(def- id-of (roster p)
+  (cond ((null roster) nil) ((equal (nth 1 (car roster)) p) (car (car roster))) (t (id-of (cdr roster) p))))
+
+;; Pid listed under id.
+(def- pid-of (roster (id sym))
+  (cond ((null roster) (error "unknown child")) ((eq (car (car roster)) id) (nth 1 (car roster))) (t (pid-of (cdr roster) id))))
+
+;; Ids and reasons of the next n deaths of roster members, in arrival order.
+(def- deaths (roster (n i64) acc) !actors
+  (if (fx= n 0) (reverse acc)
+    (deaths roster (fx- n 1)
+      (cons (recv-match ((list 'down p why) :when (not (null (id-of roster p))) (list (id-of roster p) why))
+              ((:after 30000) 'lost)) acc))))
+
+;; Each id of now with whether it still has its old pid.
+(def- compare (now old acc)
+  (if (null now) (reverse acc)
+    (let ((e (car now)))
+      (compare (cdr now) old (cons (list (car e) (if (equal (nth 1 e) (pid-of old (car e))) 'kept 'new)) acc)))))
+
+;; Ask a supervisor for its ((id pid) ...) roster.
+(def- roster-of (s) !actors
+  (post s (list 'which-children (self)))
+  (await-tag 'children))
+
+;; Next supervisor notice without its pids.
+(def- notice () !actors
+  (recv-match
+    ((list 'child-restarted id _ _ n) (list 'child-restarted id n))
+    ((list 'children-restarted how id _ _ n) (list how id n))
+    ((list 'child-done id _) (list 'child-done id))
+    ((list 'sup-max-restarts id _ n) (list 'max-restarts id n))
+    ((list 'sup-stopped _) 'stopped)
+    ((:after 30000) 'lost)))
+
+;; Take the ready notice of a supervisor the caller started.
+(def- await-ready () !actors (recv-match ((list 'sup-ready _ xs) xs) ((:after 30000) 'lost)))
+
+;; Crash a monitored child and return the reason in its DOWN.
+(def- crash-child (p) !actors (post p 'crash) (await-down p))
+
+;; Stop supervisor s, checking the order in which it ends roster and its own exit.
+(def- stop-sup ((label str) s roster (killed str)) (!io !actors)
+  (monitor s)
+  (post s 'stop)
+  (chk (cat label " stop order") killed (deaths roster (len roster) nil))
+  (chk (cat label " stop notice") "stopped" (notice))
+  (chk (cat label " supervisor exit") "normal" (await-down s)))
+
+;; Crash one of five children under a strategy, then stop the supervisor. back lists the ids that report again.
+(def- test-strategy ((how sym) (victim sym) (extra i64) (killed str) (told str) (after str) (back (list sym)))
+                     (!io !actors !dyn)
+  (let* ((name (cat (str how) " " (str victim))) (s (sup/start-supervisor-typed how (specs-for (self) '(a b c d e)) 5))
+         (_r (await-ready)) (old (watch-up '(a b c d e) nil)))
+    (chk (cat name " crash reason") "error" (crash-child (pid-of old victim)))
+    (chk (cat name " siblings stopped") killed (deaths old extra nil))
+    (chk (cat name " notice") told (notice))
+    (watch-up back nil)
+    (let ((now (roster-of s)))
+      (chk (cat name " roster") after (compare now old nil))
+      (post (pid-of now victim) 7)
+      (chk (cat name " restarted child works") (cat "(" (str victim) " 7)") (await-tag 'echo))
+      (stop-sup name s now "((e error) (d error) (c error) (b error) (a error))")))
+  (chk (cat (str how) " " (str victim) " leaves no mail") "none" (leftover)))
+
+;; The restart count belongs to the supervisor, not to a child: three different children count 1, 2, 3.
+(def- test-shared-count () (!io !actors !dyn)
+  (let* ((s (sup/start-supervisor-typed 'one-for-one (specs-for (self) '(a b c d e)) 5)) (_r (await-ready))
+         (old (watch-up '(a b c d e) nil)))
+    (chk "first child crashes" "error" (crash-child (pid-of old 'a)))
+    (chk "count one" "(child-restarted a 1)" (notice))
+    (watch-up '(a) nil)
+    (chk "second child crashes" "error" (crash-child (pid-of old 'c)))
+    (chk "count two for another child" "(child-restarted c 2)" (notice))
+    (watch-up '(c) nil)
+    (chk "third child crashes" "error" (crash-child (pid-of old 'e)))
+    (chk "count three" "(child-restarted e 3)" (notice))
+    (watch-up '(e) nil)
+    (let ((now (roster-of s)))
+      (chk "only the crashed children are new" "((a new) (b kept) (c new) (d kept) (e new))" (compare now old nil))
+      (stop-sup "shared count" s now "((e error) (d error) (c error) (b error) (a error))"))
+    (chk "shared count leaves no mail" "none" (leftover))))
+
+;; A child that returns normally leaves even a one-for-all roster, and the next crash acts on what is left.
+(def- test-normal-reshapes () (!io !actors !dyn)
+  (let* ((s (sup/start-supervisor-typed 'one-for-all (specs-for (self) '(a b c d e)) 5)) (_r (await-ready))
+         (old (watch-up '(a b c d e) nil)))
+    (post (pid-of old 'b) 'quit)
+    (chk "normal exit reason" "normal" (await-down (pid-of old 'b)))
+    (chk "normal exit notice" "(child-done b)" (notice))
+    (let ((left (roster-of s)))
+      (chk "one-for-all keeps the rest after a normal exit" "((a kept) (c kept) (d kept) (e kept))" (compare left old nil))
+      (chk "crash after the normal exit" "error" (crash-child (pid-of left 'd)))
+      (chk "the remaining siblings stop" "((e error) (c error) (a error))" (deaths left 3 nil))
+      (chk "group restart notice" "(one-for-all d 1)" (notice))
+      (watch-up '(a c d e) nil)
+      (let ((now (roster-of s)))
+        (chk "the done child does not come back" "((a new) (c new) (d new) (e new))" (compare now old nil))
+        (stop-sup "normal reshapes" s now "((e error) (d error) (c error) (a error))")))
+    (chk "normal reshapes leaves no mail" "none" (leftover))))
+
+;; A whole-group restart is one restart for the intensity budget, however many children it replaces.
+(def- test-group-intensity () (!io !actors !dyn)
+  (let* ((s (sup/start-supervisor-typed 'one-for-all (specs-for (self) '(a b c d e)) 2)) (_r (await-ready))
+         (old (watch-up '(a b c d e) nil)))
+    (monitor s)
+    (chk "group first crash" "error" (crash-child (pid-of old 'a)))
+    (deaths old 4 nil)
+    (chk "five children, one restart" "(one-for-all a 1)" (notice))
+    (let ((second (watch-up '(a b c d e) nil)))
+      (chk "group second crash" "error" (crash-child (pid-of second 'a)))
+      (deaths second 4 nil)
+      (chk "ten children, two restarts" "(one-for-all a 2)" (notice))
+      (let ((third (watch-up '(a b c d e) nil)))
+        (chk "group third crash" "error" (crash-child (pid-of third 'a)))
+        (chk "giving up stops the group" "((e error) (d error) (c error) (b error))" (deaths third 4 nil))
+        (chk "group max restarts" "(max-restarts a 2)" (notice))
+        (chk "group supervisor exit" "normal" (await-down s))))
+    (chk "group intensity leaves no mail" "none" (leftover))))
+
+;; Junk, forged exits and requests without a reply address change nothing, and an empty supervisor is still one.
+(def- test-junk () (!io !actors !dyn)
+  (let* ((dead (spawn (lambda () 'done) nil)) (_m (monitor dead)))
+    (await-down dead)
+    (let* ((s (sup/start-supervisor-typed 'one-for-one (specs-for (self) '(a b)) 3)) (_r (await-ready)) (old (watch-up '(a b) nil)))
+      (post s 'hello)
+      (post s (list 'exit "not a pid" 'error))
+      (post s (list 'exit dead 'error))
+      (post s (list 'which-children))
+      (post s (list 'stop))
+      (post s (list 'unknown (self)))
+      (chk "junk changes no roster" "((a kept) (b kept))" (compare (roster-of s) old nil))
+      (chk "a real crash still restarts" "error" (crash-child (pid-of old 'a)))
+      (chk "restart after junk" "(child-restarted a 1)" (notice))
+      (watch-up '(a) nil)
+      ;; The (stop reply-to) form answers the asker, which need not be the parent.
+      (let ((now (roster-of s)))
+        (monitor s)
+        (post s (list 'stop (self)))
+        (chk "stop with a reply address" "((b error) (a error))" (deaths now 2 nil))
+        (chk "the asker is answered" "stopped" (notice))
+        (chk "junk supervisor exit" "normal" (await-down s)))))
+  (let* ((s (sup/start-supervisor-typed 'rest-for-one nil 1)) (ready (await-ready)))
+    (chk "empty supervisor starts with nobody" "nil" ready)
+    (chk "empty roster" "nil" (roster-of s))
+    (monitor s)
+    (post s 'stop)
+    (chk "empty supervisor stops" "stopped" (notice))
+    (chk "empty supervisor exit" "normal" (await-down s)))
+  (chk "junk leaves no mail" "none" (leftover)))
+
+;; With one restart allowed per second, a crash after the window starts the count again, and two inside it end it.
+;; The pause begins after the restart notice, so the timestamp it has to outlive is already in the past.
+(def- test-window () (!io !actors !dyn)
+  (let* ((s (sup/start-supervisor-typed-opts 'one-for-one (specs-for (self) '(a b)) 1 1)) (_r (await-ready))
+         (old (watch-up '(a b) nil)))
+    (monitor s)
+    (chk "window first crash" "error" (crash-child (pid-of old 'b)))
+    (chk "window first restart" "(child-restarted b 1)" (notice))
+    (let ((b2 (pid-of (watch-up '(b) nil) 'b)))
+      (pause 1300)
+      (chk "crash after the window" "error" (crash-child b2))
+      (chk "the count starts again" "(child-restarted b 1)" (notice))
+      (let ((b3 (pid-of (watch-up '(b) nil) 'b)))
+        (chk "second crash inside the new window" "error" (crash-child b3))
+        (chk "giving up stops the sibling" "((a error))" (deaths old 1 nil))
+        (chk "window max restarts" "(max-restarts b 1)" (notice))
+        (chk "window supervisor exit" "normal" (await-down s))))
+    (chk "window leaves no mail" "none" (leftover))))
+
+;;; A supervisor inside a supervisor -------------------------------------------------------------------------------
+
+;; Forward the inner supervisor's notices to boss. Its abnormal end becomes this actor's own crash, so the outer
+;; supervisor replaces the whole tree; a normal end (it gave up) ends this actor normally instead.
+(def- inner-loop ((boss pid) s) !actors
+  (recv-match
+    ((list 'sup-ready _ _) (send boss '(inner-ready t)) (inner-loop boss s))
+    ((list 'child-restarted id _ _ n) (send boss (list 'inner-notice (list 'child-restarted id n))) (inner-loop boss s))
+    ((list 'sup-max-restarts id _ n) (send boss (list 'inner-notice (list 'max-restarts id n))) (inner-loop boss s))
+    ((list 'exit p why) :when (equal p s)
+     (send boss (list 'inner-exit why))
+     (if (eq why 'normal) 'done (error "the inner supervisor died")))
+    ((:after 30000) (error "the inner supervisor went quiet"))))
+
+;; Own an inner supervisor over x and y, linked so neither can outlive the other.
+(def- inner-owner ((boss pid) (max i64)) (!io !actors !dyn)
+  (sup/trap-exit t)
+  (let ((s (sup/start-supervisor-typed 'one-for-one (specs-for boss '(x y)) max)))
+    (sup/link s)
+    (send boss (list 'inner s))
+    (inner-loop boss s)))
+
+;; Start an outer supervisor over the inner tree and a sibling z, with everything monitored and reported.
+(def- start-nested ((max i64)) (!io !actors !dyn)
+  (let* ((me (self))
+         (outer (sup/start-supervisor-typed 'one-for-one
+                  (list (sup/acr-child-spec 'inner (lambda () (inner-owner me max)))
+                        (sup/acr-child-spec 'z (lambda () (child me 'z)))) 5))
+         (_r (await-ready)) (inner (await-tag 'inner)) (_i (await-tag 'inner-ready)) (kids (watch-up '(x y z) nil)))
+    (monitor inner)
+    (list outer inner kids (roster-of outer))))
+
+;; Killing the inner supervisor takes its children with it, and the outer one brings the whole tree back.
+(def- test-nested-kill () (!io !actors !dyn)
+  (let* ((n (start-nested 5)) (outer (nth 0 n)) (inner (nth 1 n)) (kids (nth 2 n)) (old (nth 3 n)))
+    (sup/exit-actor inner 'kill)
+    (chk "inner supervisor killed" "error" (await-down inner))
+    (chk "its children go with it" "(error error)" (list (await-down (pid-of kids 'x)) (await-down (pid-of kids 'y))))
+    (chk "the owner reports the abnormal end" "error" (await-tag 'inner-exit))
+    (chk "the outer supervisor restarts the tree" "(child-restarted inner 1)" (notice))
+    (let* ((inner2 (await-tag 'inner)) (_i (await-tag 'inner-ready)) (fresh (watch-up '(x y) nil)))
+      (monitor inner2)
+      (let ((now (roster-of outer)))
+        (chk "the sibling kept its pid" "((inner new) (z kept))" (compare now old nil))
+        (chk "the new inner tree is really new" "nil" (equal (pid-of fresh 'x) (pid-of kids 'x)))
+        (post (pid-of fresh 'x) 9)
+        (chk "the rebuilt child works" "(x 9)" (await-tag 'echo))
+        (monitor outer)
+        ;; Stopping the outer supervisor kills the owner, whose death ends the inner supervisor and its children.
+        (post outer 'stop)
+        (chk "outer stop notice" "stopped" (notice))
+        (chk "outer supervisor exit" "normal" (await-down outer))
+        (chk "the whole tree is gone" "(error error error error)"
+          (list (await-down (pid-of kids 'z)) (await-down inner2) (await-down (pid-of fresh 'x)) (await-down (pid-of fresh 'y)))))))
+  (chk "nested kill leaves no mail" "none" (leftover)))
+
+;; An inner supervisor that gives up ends normally, so the outer one records a done child and restarts nothing.
+(def- test-nested-gives-up () (!io !actors !dyn)
+  (let* ((n (start-nested 1)) (outer (nth 0 n)) (inner (nth 1 n)) (kids (nth 2 n)) (old (nth 3 n)))
+    (chk "inner first crash" "error" (crash-child (pid-of kids 'x)))
+    (chk "inner first restart" "(child-restarted x 1)" (await-tag 'inner-notice))
+    (let ((x2 (pid-of (watch-up '(x) nil) 'x)))
+      (chk "inner second crash" "error" (crash-child x2))
+      (chk "giving up stops the inner sibling" "error" (await-down (pid-of kids 'y)))
+      (chk "inner max restarts" "(max-restarts x 1)" (await-tag 'inner-notice))
+      (chk "the inner supervisor ends normally" "normal" (await-tag 'inner-exit))
+      (chk "its monitor agrees" "normal" (await-down inner))
+      (chk "the outer supervisor only records a done child" "(child-done inner)" (notice))
+      (let ((now (roster-of outer)))
+        (chk "nothing was restarted" "((z kept))" (compare now old nil))
+        (post (pid-of now 'z) 3)
+        (chk "the sibling still works" "(z 3)" (await-tag 'echo))
+        (stop-sup "nested gives up" outer now "((z error))"))))
+  (chk "nested gives up leaves no mail" "none" (leftover)))
+
+;; Strategies and rosters, from either kind of caller.
+(def- run-all ((from str)) (!io !actors !dyn)
+  (print (cat "--- from " from))
+  (test-strategy 'rest-for-one 'a 4 "((e error) (d error) (c error) (b error))" "(rest-for-one a 1)"
+    "((a new) (b new) (c new) (d new) (e new))" '(a b c d e))
+  (test-strategy 'rest-for-one 'c 2 "((e error) (d error))" "(rest-for-one c 1)"
+    "((a kept) (b kept) (c new) (d new) (e new))" '(c d e))
+  (test-strategy 'rest-for-one 'e 0 "nil" "(rest-for-one e 1)" "((a kept) (b kept) (c kept) (d kept) (e new))" '(e))
+  (test-strategy 'one-for-all 'c 4 "((e error) (d error) (b error) (a error))" "(one-for-all c 1)"
+    "((a new) (b new) (c new) (d new) (e new))" '(a b c d e))
+  (test-strategy 'one-for-all 'e 4 "((d error) (c error) (b error) (a error))" "(one-for-all e 1)"
+    "((a new) (b new) (c new) (d new) (e new))" '(a b c d e))
+  (test-shared-count)
+  (test-normal-reshapes)
+  (test-group-intensity)
+  (test-junk))
+
+(def xa-cli-main () -> i64 (!io !actors !dyn)
+  (run-all "main")
+  (in-green (lambda () (run-all "green")))
+  (test-window)
+  (test-nested-kill)
+  (test-nested-gives-up)
+  (print "PASS supervision")
+  (print "complete")
+  0)

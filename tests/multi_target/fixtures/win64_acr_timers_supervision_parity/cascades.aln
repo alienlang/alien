@@ -1,0 +1,334 @@
+;;; tests/multi_target/fixtures/win64_acr_timers_supervision_parity/cascades.aln -- links, monitors and death cascades
+;;; A crash at any height of a linked tree ends the tree, a trapping actor is a boundary that sees the exact reason, and
+;;; monitors stay exact at scale: no notice lost, none duplicated, none left by a watcher that died first. Arrival order
+;;; across actors is checked only where causality forces it (mail an actor sent before it crashed, a chain walked one
+;;; level at a time), because nothing promises more than that on four workers. Local monitors carry no reference, so
+;;; demonitor cannot cancel one; the flush below shows the notices that really arrive. Built for Linux and Win64 by
+;;; win64_acr_timers_supervision_parity_test.aln.
+
+(import acr_supervisor :as sup)
+(import acr_parity :only (chk alive demonitor await-down await-tag leftover in-green))
+
+;;; Nodes of a linked tree -------------------------------------------------------------------------------------------------
+
+;; Report ready, then take commands. A trapped exit is reported with its sender and its exact reason.
+(def- node ((boss pid) (id sym) (trap bool)) !actors
+  (sup/trap-exit trap)
+  (send boss (list 'ready (list id (self))))
+  (node-loop boss id))
+
+;; Commands act on this actor and are acknowledged, so the caller never has to guess what has taken effect.
+(def- node-loop ((boss pid) (id sym)) !actors
+  (recv-match
+    ((list 'exit p why) (send boss (list 'trapped (list id p why))) (node-loop boss id))
+    ((list 'link p) (sup/link p) (send boss (list 'ack id)) (node-loop boss id))
+    ((list 'unlink p) (sup/unlink p) (send boss (list 'ack id)) (node-loop boss id))
+    ((list 'trap flag) (send boss (list 'trap-was (sup/trap-exit flag))) (node-loop boss id))
+    ('ping (send boss (list 'pong id)) (node-loop boss id))
+    ('crash (error "deliberate node crash"))
+    ('quit 'done)))
+
+;; Start and monitor one node.
+(def- start-node ((id sym) (trap bool)) !actors
+  (let* ((me (self)) (p (spawn (lambda () (node me id trap)) nil)))
+    (monitor p)
+    (await-tag 'ready)
+    (list id p)))
+
+;; Start nodes from (id trap) pairs, in order.
+(def- start-nodes (specs acc) !actors
+  (if (null specs) (reverse acc) (start-nodes (cdr specs) (cons (start-node (car (car specs)) (nth 1 (car specs))) acc))))
+
+;; Pid listed under id.
+(def- pid-of (roster (id sym))
+  (cond ((null roster) (error "unknown node")) ((eq (car (car roster)) id) (nth 1 (car roster))) (t (pid-of (cdr roster) id))))
+
+;; Id under which pid p is listed, boss for the caller, or nil.
+(def- id-of (roster p (me pid))
+  (cond ((equal p me) 'boss) ((null roster) nil) ((equal (nth 1 (car roster)) p) (car (car roster))) (t (id-of (cdr roster) p me))))
+
+;; Run a command on a node and wait for its acknowledgement.
+(def- tell (roster (id sym) m) !actors (send (pid-of roster id) m) (await-tag 'ack))
+
+;; Link two nodes, from the first one's side.
+(def- join (roster (a sym) (b sym)) !actors (tell roster a (list 'link (pid-of roster b))))
+
+;; Reasons in the DOWN of every node in roster, in roster order rather than arrival order.
+(def- all-down (roster acc) !actors
+  (if (null roster) (reverse acc) (all-down (cdr roster) (cons (await-down (nth 1 (car roster))) acc))))
+
+;; Next trapped exit, as (node sender reason) with pids translated to ids.
+(def- await-trapped (roster) !actors
+  (let ((r (await-tag 'trapped))) (list (car r) (id-of roster (nth 1 r) (self)) (nth 2 r))))
+
+;; Three plain levels, root a through b to leaf c, crashed at one height.
+(def- test-chain ((victim sym)) (!io !actors)
+  (let ((r (start-nodes (list (list 'a nil) (list 'b nil) (list 'c nil)) nil)))
+    (join r 'a 'b) (join r 'b 'c)
+    (send (pid-of r victim) 'crash)
+    (chk (cat "crashing " (str victim) " ends all three levels") "(error error error)" (all-down r nil))
+    (chk (cat "chain " (str victim) " leaves one notice each") "none" (leftover))))
+
+;; A branching tree and a diamond, where one actor can be reached by two paths and still dies once.
+(def- test-trees () (!io !actors)
+  (let ((r (start-nodes (list (list 'a nil) (list 'b nil) (list 'c nil) (list 'd nil) (list 'e nil) (list 'f nil) (list 'g nil)) nil)))
+    (join r 'a 'b) (join r 'a 'c) (join r 'b 'd) (join r 'b 'e) (join r 'c 'f) (join r 'c 'g)
+    (send (pid-of r 'd) 'crash)
+    (chk "a leaf ends the whole branching tree" "(error error error error error error error)" (all-down r nil))
+    (chk "the tree leaves no extra notice" "none" (leftover)))
+  (let ((r (start-nodes (list (list 'a nil) (list 'b nil) (list 'c nil) (list 'd nil)) nil)))
+    (join r 'a 'b) (join r 'a 'c) (join r 'b 'd) (join r 'c 'd)
+    (send (pid-of r 'a) 'crash)
+    (chk "a diamond dies once per actor" "(error error error error)" (all-down r nil))
+    (chk "the diamond leaves no extra notice" "none" (leftover))))
+
+;; Walk a crash up a trapping chain one level at a time. Each boundary sees error from below and stays alive until the
+;; caller moves the crash on, which is the ordering causality really promises.
+(def- test-boundary () (!io !actors)
+  (let ((r (start-nodes (list (list 'a t) (list 'b t) (list 'c nil)) nil)))
+    (join r 'a 'b) (join r 'b 'c)
+    (send (pid-of r 'c) 'crash)
+    (chk "the leaf died" "error" (await-down (pid-of r 'c)))
+    (chk "the middle trapped the leaf" "(b c error)" (await-trapped r))
+    (send (pid-of r 'b) 'ping)
+    (chk "the middle is still alive" "b" (await-tag 'pong))
+    (send (pid-of r 'b) 'crash)
+    (chk "the middle died when told" "error" (await-down (pid-of r 'b)))
+    (chk "the root trapped the middle" "(a b error)" (await-trapped r))
+    (send (pid-of r 'a) 'ping)
+    (chk "the root is still alive" "a" (await-tag 'pong))
+    (sup/exit-actor (pid-of r 'a) 'kill)
+    (chk "kill ignores the boundary" "error" (await-down (pid-of r 'a)))
+    (chk "the boundary leaves no mail" "none" (leftover))))
+
+;; Unlinking one edge saves the far side, and linking it again restores the cascade.
+(def- test-unlink () (!io !actors)
+  (let ((r (start-nodes (list (list 'a nil) (list 'b nil) (list 'c nil)) nil)))
+    (join r 'a 'b) (join r 'b 'c)
+    (tell r 'b (list 'unlink (pid-of r 'c)))
+    (send (pid-of r 'a) 'crash)
+    (chk "the linked pair died" "(error error)" (list (await-down (pid-of r 'a)) (await-down (pid-of r 'b))))
+    (send (pid-of r 'c) 'ping)
+    (chk "the unlinked leaf survived" "c" (await-tag 'pong))
+    (let ((d (start-node 'd nil)))
+      (send (pid-of r 'c) (list 'link (nth 1 d)))
+      (await-tag 'ack)
+      (send (nth 1 d) 'crash)
+      (chk "a fresh link cascades again" "(error error)" (list (await-down (nth 1 d)) (await-down (pid-of r 'c)))))
+    (chk "unlinking leaves no mail" "none" (leftover))))
+
+;; A trapping actor sees exit reasons of every shape exactly as sent. Turning trapping off makes the same signal fatal,
+;; and the toggle answers with the state it replaced.
+(def- test-reasons () (!io !actors)
+  (let ((r (list (start-node 'r t))))
+    (sup/exit-actor (pid-of r 'r) (list 'shutdown 7))
+    (chk "a structured reason arrives intact" "(r boss (shutdown 7))" (await-trapped r))
+    (sup/exit-actor (pid-of r 'r) "bye")
+    (chk "a text reason arrives intact" "(r boss \"bye\")" (await-trapped r))
+    (sup/exit-actor (pid-of r 'r) 42)
+    (chk "a numeric reason arrives intact" "(r boss 42)" (await-trapped r))
+    (sup/exit-actor (pid-of r 'r) 'normal)
+    (chk "normal is also a message while trapping" "(r boss normal)" (await-trapped r))
+    (send (pid-of r 'r) (list 'trap t))
+    (chk "trapping was already on" "t" (await-tag 'trap-was))
+    (send (pid-of r 'r) (list 'trap nil))
+    (chk "turning it off reports the old state" "t" (await-tag 'trap-was))
+    (send (pid-of r 'r) (list 'trap nil))
+    (chk "and now it was off" "nil" (await-tag 'trap-was))
+    (sup/exit-actor (pid-of r 'r) 'normal)
+    (send (pid-of r 'r) 'ping)
+    (chk "normal does nothing to a plain actor" "r" (await-tag 'pong))
+    (sup/exit-actor (pid-of r 'r) (list 'shutdown 7))
+    (chk "the same structured signal is fatal now" "error" (await-down (pid-of r 'r)))
+    (chk "reasons leave no mail" "none" (leftover))))
+
+;;; Spawn-link and immediate ends -------------------------------------------------------------------------------------------
+
+;; Collect exit messages for pids, removing each sender once. Returns (left bad), where bad counts a sender that was
+;; not expected or a reason that was not want.
+(def- collect-exits (pids (want sym) (bad i64)) !actors
+  (if (null pids) (list 0 bad)
+    (let* ((m (recv-match ((list 'exit p why) (list p why)) ((:after 30000) nil)))
+           (known (and (not (null m)) (not (null (member-pid (car m) pids))))))
+      (if (null m) (list (len pids) (fx+ bad 1))
+        (collect-exits (if known (drop-pid (car m) pids nil) pids) want
+          (if (and known (eq (nth 1 m) want)) bad (fx+ bad 1)))))))
+
+;; True when pid p is in pids.
+(def- member-pid (p pids) (and (not (null pids)) (or (equal p (car pids)) (member-pid p (cdr pids)))))
+
+;; pids without its first copy of p.
+(def- drop-pid (p pids acc)
+  (cond ((null pids) (reverse acc))
+    ((equal p (car pids)) (append (reverse acc) (cdr pids)))
+    (t (drop-pid p (cdr pids) (cons (car pids) acc)))))
+
+;; Spawn-link n children that end at once, crashing or returning, and collect exactly their exits.
+(def- spawn-link-wave ((n i64) (crash bool) (acc (list pid))) !actors
+  (if (fx= n 0) acc
+    (spawn-link-wave (fx- n 1) crash
+      (cons (sup/spawn-link (lambda () (if crash (error "immediate") 'done))) acc))))
+
+;; The parent of the immediate waves, because links belong to the actor that made them. It waits for go, since a
+;; monitor installed after it finished would report noproc rather than its real end.
+(def- immediate-parent ((boss pid)) !actors
+  (recv-match ('go t))
+  (sup/trap-exit t)
+  (let ((crashed (collect-exits (spawn-link-wave 128 t nil) 'error 0))
+        (returned (collect-exits (spawn-link-wave 64 nil nil) 'normal 0)))
+    (send boss (list 'immediate (list crashed returned (leftover))))))
+
+;; No child can end before its link exists, however fast it dies.
+(def- test-immediate () (!io !actors)
+  (let* ((me (self)) (p (spawn (lambda () (immediate-parent me)) nil)))
+    (monitor p)
+    (send p 'go)
+    (chk "128 immediate crashes and 64 immediate returns, one exit each" "((0 0) (0 0) none)" (await-tag 'immediate))
+    (chk "the parent ends normally" "normal" (await-down p))))
+
+;;; Monitors at scale -------------------------------------------------------------------------------------------------------
+
+;; An actor that waits to be told to die.
+(def- victim () !actors (recv-match ('die (error "deliberate victim")) ('quit 'done)))
+
+;; Start and monitor n victims.
+(def- start-victims ((n i64) (acc (list pid))) !actors
+  (if (fx= n 0) acc
+    (let ((p (spawn victim nil))) (monitor p) (start-victims (fx- n 1) (cons p acc)))))
+
+;; Send msg to every pid.
+(def- tell-all (pids msg) !actors
+  (if (null pids) t (progn (send (car pids) msg) (tell-all (cdr pids) msg))))
+
+;; Kill every pid.
+(def- kill-all (pids) !actors
+  (if (null pids) t (progn (sup/exit-actor (car pids) 'kill) (kill-all (cdr pids)))))
+
+;; Collect a DOWN for each pid in pids, removing senders once. Returns (left bad) as collect-exits does.
+(def- collect-down-pids (pids (want sym) (bad i64)) !actors
+  (if (null pids) (list 0 bad)
+    (let* ((m (recv-match ((list 'down p why) (list p why)) ((:after 30000) nil)))
+           (known (and (not (null m)) (not (null (member-pid (car m) pids))))))
+      (if (null m) (list (len pids) (fx+ bad 1))
+        (collect-down-pids (if known (drop-pid (car m) pids nil) pids) want
+          (if (and known (eq (nth 1 m) want)) bad (fx+ bad 1)))))))
+
+;; Monitor p n more times.
+(def- monitor-more (p (n i64)) !actors (if (fx= n 0) t (progn (monitor p) (monitor-more p (fx- n 1)))))
+
+;; Take n DOWN messages about p with one reason, counting the ones that matched.
+(def- flush-downs (p (why sym) (n i64) (got i64)) !actors
+  (if (fx= n 0) got
+    (flush-downs p why (fx- n 1) (fx+ got (if (eq (await-down p) why) 1 0)))))
+
+;; 256 monitors on 256 actors, then 32 on one actor, then monitors of the dead.
+(def- test-monitor-scale () (!io !actors)
+  (let ((pids (start-victims 256 nil)))
+    (kill-all pids)
+    (chk "256 killed actors gave one DOWN each" "(0 0)" (collect-down-pids pids 'error 0))
+    (chk "no notice was duplicated" "none" (leftover)))
+  (let ((p (spawn victim nil)))
+    (monitor-more p 32)
+    ;; Local monitors have no reference, so there is nothing demonitor can cancel. It accepts the calls, and the
+    ;; flush still has all 32 notices to take.
+    (chk "demonitor without a local reference" "(t t)" (list (demonitor 0) (demonitor 1073741823)))
+    (send p 'die)
+    (chk "32 monitors flushed 32 notices" "32" (flush-downs p 'error 32 0))
+    (chk "the flush left nothing" "none" (leftover))
+    (monitor-more p 8)
+    (chk "eight monitors of the dead gave noproc" "8" (flush-downs p 'noproc 8 0))
+    (chk "the dead actor is not alive" "nil" (alive p))
+    (send p 'die)
+    (sup/exit-actor p 'kill)
+    (chk "mail and signals to the dead are dropped" "none" (leftover))))
+
+;; Watch a victim, tell boss, and quit when released.
+(def- watcher ((boss pid) (victim pid)) !actors
+  (monitor victim)
+  (send boss (list 'watching (self)))
+  (recv-match ('go 'done)))
+
+;; Start n watchers of victim.
+(def- start-watchers ((boss pid) (victim pid) (n i64)) !actors
+  (if (fx= n 0) t (progn (spawn (lambda () (watcher boss victim)) nil) (start-watchers boss victim (fx- n 1)))))
+
+;; Collect n watcher pids, monitoring each.
+(def- collect-watchers ((n i64) (acc (list pid))) !actors
+  (if (fx= n 0) acc
+    (let ((p (await-tag 'watching))) (monitor p) (collect-watchers (fx- n 1) (cons p acc)))))
+
+;; Watchers that die first must not lose or duplicate the notice of the one that stayed.
+(def- test-dead-watchers () (!io !actors)
+  (let ((v (spawn victim nil)))
+    (monitor v)
+    (start-watchers (self) v 64)
+    (let ((ws (collect-watchers 64 nil)))
+      (tell-all ws 'go)
+      (chk "64 watchers quit first" "(0 0)" (collect-down-pids ws 'normal 0))
+      (send v 'die)
+      (chk "the surviving watcher got its notice" "error" (await-down v))
+      (chk "and only that one" "none" (leftover)))))
+
+;;; Mail sent before a crash --------------------------------------------------------------------------------------------
+
+;; Wait for go, send one message, and crash.
+(def- mail-then-crash ((boss pid) (id i64)) !actors
+  (recv-match ('go t))
+  (send boss (list 'mail id))
+  (error "deliberate crash after mail"))
+
+;; Start mailers [from, to), returning ((id pid) ...).
+(def- start-mailers ((boss pid) (from i64) (to i64) acc) !actors
+  (if (fx>= from to) (reverse acc)
+    (let ((p (spawn (lambda () (mail-then-crash boss from)) nil)))
+      (monitor p)
+      (start-mailers boss (fx+ from 1) to (cons (list from p) acc)))))
+
+;; Id of pid p in a mailer roster, or -1.
+(def- mailer-id (roster p)
+  (cond ((null roster) -1) ((equal (nth 1 (car roster)) p) (car (car roster))) (t (mailer-id (cdr roster) p))))
+
+;; Read n raw messages. A DOWN counts as bad unless its actor's mail came first, and so does a duplicate of either.
+(def- read-raw (roster (n i64) (mailed (map i64 bool)) (down (map i64 bool)) (bad i64)) !actors
+  (if (fx= n 0) (list (len mailed) (len down) bad)
+    (let ((m (recv-match ((list 'mail id) (list 'mail id)) ((list 'down p why) (list 'down (mailer-id roster p) why))
+               ((:after 30000) nil))))
+      (cond ((null m) (list (len mailed) (len down) (fx+ bad 1)))
+        ((eq (car m) 'mail)
+         (read-raw roster (fx- n 1) (put mailed (nth 1 m) t) down
+           (if (null (get-or mailed (nth 1 m) nil)) bad (fx+ bad 1))))
+        (t (read-raw roster (fx- n 1) mailed (put down (nth 1 m) t)
+             (if (and (not (null (get-or mailed (nth 1 m) nil))) (null (get-or down (nth 1 m) nil)) (eq (nth 2 m) 'error))
+               bad (fx+ bad 1))))))))
+
+;; 128 actors mail the caller and crash. Interleaving is free, but each notice has to follow its own message.
+(def- test-mail-first () (!io !actors)
+  (let ((roster (start-mailers (self) 0 128 nil)))
+    (tell-all (map-pids roster nil) 'go)
+    (chk "every DOWN followed its actor's mail" "(128 128 0)" (read-raw roster 256 (make-map) (make-map) 0))
+    (chk "mail first leaves no mail" "none" (leftover))))
+
+;; The pids of a roster.
+(def- map-pids (roster acc) (if (null roster) (reverse acc) (map-pids (cdr roster) (cons (nth 1 (car roster)) acc))))
+
+;; All sections, from either kind of caller.
+(def- run-all ((from str)) (!io !actors)
+  (print (cat "--- from " from))
+  (test-chain 'c)
+  (test-chain 'b)
+  (test-chain 'a)
+  (test-trees)
+  (test-boundary)
+  (test-unlink)
+  (test-reasons)
+  (test-immediate)
+  (test-monitor-scale)
+  (test-dead-watchers)
+  (test-mail-first))
+
+(def xa-cli-main () -> i64 (!io !actors !dyn)
+  (run-all "main")
+  (in-green (lambda () (run-all "green")))
+  (print "PASS cascades")
+  (print "complete")
+  0)

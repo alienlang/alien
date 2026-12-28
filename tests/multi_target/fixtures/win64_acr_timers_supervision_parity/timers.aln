@@ -1,0 +1,232 @@
+;;; tests/multi_target/fixtures/win64_acr_timers_supervision_parity/timers.aln -- receive deadlines at scale
+;;; ACR has no standalone send-after timer: a timer is the deadline of a timed receive, kept in a per-worker heap, and
+;;; cancelling one means mail (or death) ends that receive first. The checks here read that contract as it stands. No
+;;; line depends on wakeups arriving in deadline order, because lateness under load may reorder close deadlines. Each
+;;; actor instead checks its own deadline against the monotonic clock, which is what a heap that swaps two deadlines
+;;; gets wrong. Built for Linux and Win64 by win64_acr_timers_supervision_parity_test.aln.
+
+(import acr_supervisor :as sup)
+(import acr_parity :only (chk pause await-down await-tag leftover in-green))
+
+;; True when at least ms milliseconds have passed since t0.
+(def- waited ((t0 i64) (ms i64)) -> bool !io (fx>= (fx- (sys-time-ns) t0) (fx* ms 1000000)))
+
+;; Run f and report its value with whether at least ms milliseconds went by.
+(def- timed ((ms i64) f) (!io !dyn)
+  (let* ((t0 (sys-time-ns)) (v (funcall f))) (list v (waited t0 ms))))
+
+;; Queue (noise i) for i in [from, to) in the caller's own mailbox.
+(def- queue-noise ((me pid) (from i64) (to i64)) !actors
+  (if (fx>= from to) t (progn (send me (list 'noise from)) (queue-noise me (fx+ from 1) to))))
+
+;; Take mail until the mailbox is empty, checking that (noise i) messages keep counting up from want.
+(def- drain-noise ((want i64) (bad i64)) !actors
+  (let ((m (recv-timeout 0)))
+    (if (null m) (list want bad)
+      (drain-noise (fx+ want 1) (if (equal (cdr m) (list 'noise want)) bad (fx+ bad 1))))))
+
+;; Hold a reply until released, so the caller's timeout cannot depend on speed.
+(def- holder ((boss pid)) !actors
+  (send boss '(holding t))
+  (recv-match ('release (send boss '(reply 41)))))
+
+;; Deadlines of the caller itself: polls, zero and negative delays, late mail, and a mailbox that stays intact.
+(def- test-direct () (!io !actors !dyn)
+  (let ((me (self)))
+    (chk "zero delay on an empty mailbox" "nil" (recv-timeout 0))
+    (chk "negative delay polls too" "nil" (recv-timeout -5))
+    (chk "after zero with nothing queued" "late" (recv-match ('never 'found) ((:after 0) 'late)))
+    (chk "after negative with nothing queued" "late" (recv-match ('never 'found) ((:after -5) 'late)))
+    (send me 'kept)
+    (chk "after zero loses to queued mail that matches" "kept" (recv-match (m m) ((:after 0) 'late)))
+    (send me 'kept)
+    (chk "after zero wins over mail that does not match" "late" (recv-match ('never 'found) ((:after 0) 'late)))
+    (chk "negative delay still takes queued mail" "(ok . kept)" (recv-timeout -5))
+    (send me nil)
+    (chk "zero delay finds nil rather than timing out" "(ok)" (recv-timeout 0))
+    (chk "deadline is not early" "(late t)" (timed 40 (lambda () (recv-match ('never 'found) ((:after 40) 'late)))))
+    (chk "recv-timeout deadline is not early" "(nil t)" (timed 25 (lambda () (recv-timeout 25))))
+    ;; A reply that arrives after its receive gave up is ordinary mail for the next receive, not lost and not early.
+    (let ((h (spawn (lambda () (holder me)) nil)))
+      (monitor h)
+      (await-tag 'holding)
+      (chk "receive times out first" "(late t)" (timed 40 (lambda () (recv-match ((list 'reply n) n) ((:after 40) 'late)))))
+      (send h 'release)
+      (chk "late reply reaches the next receive" "41" (await-tag 'reply))
+      (chk "holder ends" "normal" (await-down h)))
+    ;; Queued mail ends even a huge deadline at once, and unmatched volume does not extend a short one.
+    (send me '(reply 7))
+    (chk "queued mail beats a huge deadline" "7" (recv-match ((list 'reply n) n) ((:after 1000000000) 'late)))
+    (queue-noise me 0 300)
+    (chk "300 unmatched messages do not end a deadline early or late in value" "(late t)"
+      (timed 40 (lambda () (recv-match ('never 'found) ((:after 40) 'late)))))
+    (chk "the unmatched mail kept its order behind the deadline" "(300 0)" (drain-noise 0 0))
+    (chk "sequential deadlines add up" "(t t)" (timed 60 (lambda () (progn (pause 15) (pause 15) (pause 15) (pause 15)))))
+    (chk "direct deadlines leave no mail" "none" (leftover))))
+
+;;; Fanout -------------------------------------------------------------------------------------------------
+
+;; A ready actor waits for one bare go, so a whole wave can arm its deadlines together.
+(def- await-go () !actors (recv-match ('go t) ((:after 30000) (error "no go"))))
+
+;; Collect n (ready (id pid)) reports into a map from id to pid.
+(def- collect-ready ((n i64) (acc (map i64 pid))) !actors
+  (if (fx= n 0) acc
+    (let ((r (await-tag 'ready))) (collect-ready (fx- n 1) (put acc (car r) (nth 1 r))))))
+
+;; Send msg to every pid in roster whose id is in [from, to).
+(def- tell-range ((roster (map i64 pid)) (from i64) (to i64) msg) !actors
+  (if (fx>= from to) t (progn (send (get roster from) msg) (tell-range roster (fx+ from 1) to msg))))
+
+;; Collect n (tag (id ok)) reports. Exact means every id in [0, total) reported once with ok true, so the result is
+;; (count bad), where bad counts duplicates, ids out of range and reports that were not ok.
+(def- collect-reports ((tag sym) (n i64) (total i64) (seen (map i64 bool)) (bad i64)) !actors
+  (if (fx= n 0) (list (len seen) bad)
+    (let* ((r (await-tag tag)) (id (car r))
+           (bad? (or (fx< id 0) (fx>= id total) (not (null (get-or seen id nil))) (not (nth 1 r)))))
+      (collect-reports tag (fx- n 1) total (if (and (fx>= id 0) (fx< id total)) (put seen id t) seen) (if bad? (fx+ bad 1) bad)))))
+
+;; Stagger id by a permutation of 16 steps of 10 ms, starting far enough out that the go broadcast arms the wave first.
+(def- delay-of ((id i64)) -> i64 (fx+ 100 (fx* (mod (fx* id 37) 16) 10)))
+
+;; One deadline of the wave. A selective actor queues noise first: its deadline has to fire behind that noise, and the
+;; noise has to come back in order afterwards.
+(def- timer-actor ((boss pid) (id i64) (selective bool)) (!io !actors)
+  (if selective (queue-noise (self) 0 4) nil)
+  (send boss (list 'ready (list id (self))))
+  (await-go)
+  (let* ((ms (delay-of id)) (t0 (sys-time-ns))
+         (r (if selective (recv-match ('never 'found) ((:after ms) 'late)) (recv-timeout ms)))
+         (ok (and (equal r (if selective 'late nil)) (waited t0 ms)
+                (or (not selective) (equal (drain-noise 0 0) (list 4 0))))))
+    (send boss (list 'fired (list id ok)))))
+
+;; Start ids [from, to) of one wave.
+(def- start-wave ((boss pid) (from i64) (to i64) (selective bool)) (!io !actors)
+  (if (fx>= from to) t
+    (progn (spawn (lambda () (timer-actor boss from selective)) nil) (start-wave boss (fx+ from 1) to selective))))
+
+;; Arm n deadlines together behind a barrier and check that each one fired once, by timeout and never early.
+(def- test-wave ((label str) (n i64) (selective bool)) (!io !actors)
+  (start-wave (self) 0 n selective)
+  (let ((roster (collect-ready n (make-map))))
+    (tell-range roster 0 n 'go)
+    (chk label (cat "(" (str n) " 0)") (collect-reports 'fired n n (make-map) 0))))
+
+;; Sleep on a deadline that depends on id, reporting how the receive ended. The last quarter keeps a real deadline of
+;; 400 to 600 ms that nobody wakes by mail, so only its own heap entry can end it, and never before its time. The other
+;; quarters sleep for a minute or more, until mail or death unlinks them. Death reports nothing.
+(def- sleeper ((boss pid) (id i64)) (!io !actors)
+  (send boss (list 'ready (list id (self))))
+  (await-go)
+  (let* ((short (fx= (mod id 4) 3))
+         (ms (if short (fx+ 400 (fx* (mod (fx* id 53) 9) 25)) (fx+ 60000 (fx* (mod (fx* id 53) 64) 1000))))
+         (t0 (sys-time-ns)) (r (recv-match ('wake 'mail) ((:after ms) 'timer))))
+    ;; A killed quarter reporting here would be a fault in itself, so it is not ok.
+    (send boss (list 'woke (list id (if short (and (eq r 'timer) (waited t0 ms))
+                                      (and (eq r 'mail) (not (fx= (mod id 4) 1)))))))))
+
+;; Start sleepers [from, to), monitoring each one before it can do anything else.
+(def- start-sleepers ((boss pid) (from i64) (to i64)) (!io !actors)
+  (if (fx>= from to) t
+    (let ((p (spawn (lambda () (sleeper boss from)) nil))) (monitor p) (start-sleepers boss (fx+ from 1) to))))
+
+;; Wake or kill the sleepers whose id has remainder r modulo 4, for ids in [from, to).
+(def- touch-quarters ((roster (map i64 pid)) (from i64) (to i64) (r i64) (kill bool)) !actors
+  (cond ((fx>= from to) t)
+    ((fx= (mod from 4) r)
+     (if kill (sup/exit-actor (get roster from) 'kill) (send (get roster from) 'wake))
+     (touch-quarters roster (fx+ from 1) to r kill))
+    (t (touch-quarters roster (fx+ from 1) to r kill))))
+
+;; Take n DOWN messages with one reason. Selective, because woken sleepers are ending normally at the same time and
+;; their notices must not be mistaken for the killed ones.
+(def- collect-downs ((why sym) (n i64) (got i64)) !actors
+  (if (fx= n 0) got
+    (collect-downs why (fx- n 1)
+      (fx+ got (if (eq (recv-match ((list 'down _ w) :when (eq w why) w) ((:after 30000) 'lost)) why) 1 0)))))
+
+;; Unlink most of a heap from the middle, by mail and by death, and leave the last quarter to its short deadlines with
+;; no wake mail at all. Waking that quarter by mail would prove nothing about the heap, because mail ends a receive
+;; whose entry is gone. A heap that loses a neighbour on removal, or never puts an entry where expiry can reach it,
+;; leaves its owner asleep, and the report count says so.
+(def- test-heap-churn () (!io !actors)
+  (start-sleepers (self) 0 256)
+  (let ((roster (collect-ready 256 (make-map))))
+    (tell-range roster 0 256 'go)
+    (pause 150)
+    (touch-quarters roster 0 256 0 nil)
+    (touch-quarters roster 0 256 2 nil)
+    (touch-quarters roster 0 256 1 t)
+    (chk "killed sleepers all report error" "64" (collect-downs 'error 64 0))
+    ;; The 192 survivors report once each. The last quarter can report only by timing out at its own deadline, because
+    ;; nothing sent it mail, and a killed id counts as bad in its own report.
+    (chk "survivors woke by mail or, for the last quarter, by their own deadlines" "(192 0)"
+      (collect-reports 'woke 192 256 (make-map) 0))
+    (chk "woken sleepers ended normally" "192" (collect-downs 'normal 192 0))
+    (chk "heap churn leaves no mail" "none" (leftover))))
+
+;; Mail ends a 700 ms receive, then a fresh 900 ms deadline has to run its full course. A cancelled deadline that
+;; stayed in the heap would cut the second receive short, which waited catches on either target.
+(def- cancel-actor ((boss pid) (id i64)) (!io !actors)
+  (send boss (list 'ready (list id (self))))
+  (await-go)
+  (let ((me (self)))
+    ;; The waker waits first, so the deadline is really in the heap before mail cancels it.
+    (spawn (lambda () (pause 80) (send me 'wake)) nil)
+    (let* ((first (recv-match ('wake 'mail) ((:after 700) 'timer))) (t0 (sys-time-ns))
+           (second (recv-match ('never 'found) ((:after 900) 'late))))
+      (send boss (list 'cancelled (list id (and (eq first 'mail) (eq second 'late) (waited t0 900))))))))
+
+;; Start cancellation actors [from, to).
+(def- start-cancellers ((boss pid) (from i64) (to i64)) (!io !actors)
+  (if (fx>= from to) t
+    (progn (spawn (lambda () (cancel-actor boss from)) nil) (start-cancellers boss (fx+ from 1) to))))
+
+;; Cancel a wave of deadlines by mail and prove none of them disturbs the receive that follows.
+(def- test-cancellation () (!io !actors)
+  (start-cancellers (self) 0 96)
+  (let ((roster (collect-ready 96 (make-map))))
+    (tell-range roster 0 96 'go)
+    (chk "cancelled deadlines leave the next receive alone" "(96 0)" (collect-reports 'cancelled 96 96 (make-map) 0))))
+
+;; A DOWN is mail like any other: it ends a 700 ms selective receive, and a fresh 900 ms deadline then has to run its
+;; full course, as in cancel-actor. A deadline that the DOWN failed to cancel would still be due about 620 ms into
+;; that second receive, so it would cut the receive short and waited would catch it.
+(def- down-actor ((boss pid) (id i64)) (!io !actors)
+  (let ((victim (spawn (lambda () (recv-match ('die (error "deliberate")) ((:after 60000) 'ok))) nil)))
+    (monitor victim)
+    (send boss (list 'ready (list id (self))))
+    (await-go)
+    ;; The killer waits first, so the deadline is really in the heap before the DOWN exists.
+    (spawn (lambda () (pause 80) (send victim 'die)) nil)
+    (let* ((why (recv-match ((list 'down p w) :when (equal p victim) w) ((:after 700) 'timer))) (t0 (sys-time-ns))
+           (second (recv-match ('never 'found) ((:after 900) 'late))))
+      (send boss (list 'down-woke (list id (and (eq why 'error) (eq second 'late) (waited t0 900))))))))
+
+;; Start DOWN actors [from, to).
+(def- start-down-actors ((boss pid) (from i64) (to i64)) (!io !actors)
+  (if (fx>= from to) t
+    (progn (spawn (lambda () (down-actor boss from)) nil) (start-down-actors boss (fx+ from 1) to))))
+
+;; Death notices wake timed receives across a whole wave.
+(def- test-down-wakes () (!io !actors)
+  (start-down-actors (self) 0 64)
+  (let ((roster (collect-ready 64 (make-map))))
+    (tell-range roster 0 64 'go)
+    (chk "a DOWN ends a deadline and spares the next receive" "(64 0)" (collect-reports 'down-woke 64 64 (make-map) 0))
+    (chk "timers leave no mail" "none" (leftover))))
+
+(def xa-cli-main () -> i64 (!io !actors !dyn)
+  (print "--- direct from main")
+  (test-direct)
+  (print "--- direct from green")
+  (in-green test-direct)
+  (test-wave "384 staggered deadlines fired once each and never early" 384 nil)
+  (test-wave "256 selective deadlines fired behind queued noise" 256 t)
+  (test-heap-churn)
+  (test-cancellation)
+  (test-down-wakes)
+  (print "PASS timers")
+  (print "complete")
+  0)

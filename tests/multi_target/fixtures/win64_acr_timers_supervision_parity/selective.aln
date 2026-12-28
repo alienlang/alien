@@ -1,0 +1,168 @@
+;;; tests/multi_target/fixtures/win64_acr_timers_supervision_parity/selective.aln -- out-of-order mail at volume
+;;; Selective receive has to find one message behind thousands, in an order the receiver chooses rather than the order
+;;; of arrival, and leave everything it skipped exactly as it was. The sections check that with one producer (where
+;;; arrival order is fixed), with eight (where only each sender's own order is), and with death notices and deadlines
+;;; mixed into the backlog. Built for Linux and Win64 by win64_acr_timers_supervision_parity_test.aln.
+
+(import acr_supervisor :as sup)
+(import acr_parity :only (chk await-down leftover in-green))
+
+;;; One producer, three classes ------------------------------------------------------------------------------------
+
+;; Send (item class seq square) for seq in [from, to), where class is seq modulo 3.
+(def- produce-items ((to pid) (from i64) (end i64)) !actors
+  (if (fx>= from end) (send to '(produced t))
+    (progn (send to (list 'item (mod from 3) from (fx* from from))) (produce-items to (fx+ from 1) end))))
+
+;; Take one class in order while the other two stay queued. want is the next sequence number that class should give.
+(def- take-class ((class i64) (want i64) (end i64) (bad i64)) !actors
+  (if (fx>= want end) bad
+    (let ((r (recv-match ((list 'item c seq sq) :when (fx= c class) (list seq sq)) ((:after 30000) nil))))
+      (take-class class (fx+ want 3) end
+        (if (equal r (list want (fx* want want))) bad (fx+ bad 1))))))
+
+;; Extracting the last class first makes every receive scan past the whole backlog of the other two.
+(def- test-classes () (!io !actors)
+  (let ((me (self)))
+    (spawn (lambda () (produce-items me 0 6000)) nil)
+    (chk "class 2 of 6000 in order behind the rest" "0" (take-class 2 2 6000 0))
+    (chk "class 0 next, still in order" "0" (take-class 0 0 6000 0))
+    (chk "class 1 last, still in order" "0" (take-class 1 1 6000 0))
+    (chk "the producer finished" "t" (recv-match ((list 'produced x) x) ((:after 30000) 'lost)))
+    (chk "classes leave no mail" "none" (leftover))))
+
+;;; Replies that arrive backwards ---------------------------------------------------------------------------------
+
+;; Send (reply id payload) for id counting down from n-1, with noise between replies.
+(def- produce-backwards ((to pid) (id i64)) !actors
+  (if (fx< id 0) t
+    (progn
+      (send to (list 'noise id))
+      (send to (list 'reply id (cat "r" (str id))))
+      (produce-backwards to (fx- id 1)))))
+
+;; Ask for replies in the opposite order to their arrival, so each one is the deepest match in the mailbox.
+(def- take-replies ((want i64) (end i64) (bad i64)) !actors
+  (if (fx>= want end) bad
+    (let ((r (recv-match ((list 'reply id payload) :when (fx= id want) payload) ((:after 30000) nil))))
+      (take-replies (fx+ want 1) end (if (equal r (cat "r" (str want))) bad (fx+ bad 1))))))
+
+;; Drain the noise that was skipped, checking it still counts down from want.
+(def- drain-down ((want i64) (bad i64)) !actors
+  (let ((m (recv-timeout 0)))
+    (if (null m) (list want bad)
+      (drain-down (fx- want 1) (if (equal (cdr m) (list 'noise want)) bad (fx+ bad 1))))))
+
+;; 512 replies backwards, read forwards, with the skipped noise checked afterwards.
+(def- test-backwards () (!io !actors)
+  (let ((me (self)))
+    (spawn (lambda () (produce-backwards me 511)) nil)
+    (chk "512 backwards replies read forwards" "0" (take-replies 0 512 0))
+    (chk "skipped noise kept its arrival order" "(-1 0)" (drain-down 511 0))))
+
+;;; Eight senders, read by round -----------------------------------------------------------------------------------
+
+;; One sender: (round r sender square) for every round, as fast as it can.
+(def- sender ((to pid) (id i64) (r i64) (rounds i64)) !actors
+  (if (fx>= r rounds) t
+    (progn (send to (list 'round r id (fx* id id))) (sender to id (fx+ r 1) rounds))))
+
+;; Start senders [from, to).
+(def- start-senders ((to pid) (from i64) (end i64) (rounds i64)) !actors
+  (if (fx>= from end) t
+    (progn (spawn (lambda () (sender to from 0 rounds)) nil) (start-senders to (fx+ from 1) end rounds))))
+
+;; Take the n messages of one round. The senders interleave as they like, so the check is the exact set: a map of
+;; sender ids, plus a bad count for duplicates and payloads that do not belong to their sender.
+(def- take-round ((r i64) (n i64) (seen (map i64 bool)) (bad i64)) !actors
+  (if (fx= n 0) (cons (len seen) bad)
+    (let* ((m (recv-match ((list 'round rr id sq) :when (fx= rr r) (list id sq)) ((:after 30000) nil)))
+           (bad? (or (null m) (not (null (get-or seen (car m) nil))) (not (fx= (nth 1 m) (fx* (car m) (car m)))))))
+      (take-round r (fx- n 1) (if (null m) seen (put seen (car m) t)) (if bad? (fx+ bad 1) bad)))))
+
+;; Read every round in order, which leaves later rounds stashed while earlier ones are still arriving.
+(def- take-rounds ((r i64) (rounds i64) (senders i64) (bad i64)) !actors
+  (if (fx>= r rounds) bad
+    (let ((one (take-round r senders (make-map) 0)))
+      (take-rounds (fx+ r 1) rounds senders (fx+ bad (fx+ (cdr one) (if (fx= (car one) senders) 0 1)))))))
+
+;; 4096 messages from eight senders, regrouped into 512 rounds by the receiver alone.
+(def- test-rounds () (!io !actors)
+  (start-senders (self) 0 8 512)
+  (chk "eight senders regrouped into 512 exact rounds" "0" (take-rounds 0 512 8 0))
+  (chk "rounds leave no mail" "none" (leftover)))
+
+;;; Shapes, guards and notices in the backlog ----------------------------------------------------------------------
+
+;; Every message now queued, in arrival order.
+(def- drain (acc) !actors
+  (let ((m (recv-timeout 0))) (if (null m) (reverse acc) (drain (cons (cdr m) acc)))))
+
+;; Patterns have to tell shapes apart, guards have to see the right binding, and a failed guard must not consume mail.
+(def- test-shapes () (!io !actors)
+  (let ((me (self)))
+    (send me '(pair 1 2)) (send me '(pair 3)) (send me (vec 1 2)) (send me "text") (send me 'sym) (send me nil)
+    (send me (list 'deep (list 'inner (list 7 "seven")))) (send me 2.5) (send me -17) (send me t)
+    (chk "guard sees both bindings" "2" (recv-match ((list 'pair a b) :when (fx< a b) b)))
+    (chk "shorter list of the same tag" "3" (recv-match ((list 'pair a) a)))
+    (chk "nested pattern" "\"seven\"" (recv-match ((list 'deep (list 'inner (list 7 s))) s)))
+    (chk "vector is not a list" "#(1 2)" (drain-first-vector))
+    (chk "what no pattern asked for stayed in order" "(\"text\" sym nil 2.5 -17 t)" (drain nil))
+    ;; A guard that refuses everything leaves the whole mailbox for the next receive.
+    (send me '(n 1)) (send me '(n 2)) (send me '(n 3))
+    (chk "a refusing guard consumes nothing" "late" (recv-match ((list 'n x) :when (fx> x 99) x) ((:after 20) 'late)))
+    (chk "the refused mail is intact" "((n 1) (n 2) (n 3))" (drain nil))
+    ;; Three levels of selective receive, each seeing what the outer ones skipped.
+    (send me 'a) (send me '(l1 1)) (send me 'b) (send me '(l2 2)) (send me 'c) (send me '(l3 3)) (send me 'd)
+    (chk "three nested selective receives" "(1 2 3 a)"
+      (recv-match ((list 'l1 x) (recv-match ((list 'l2 y) (recv-match ((list 'l3 z) (list x y z (recv)))))))))
+    (chk "nested receives leave the rest in order" "(b c d)" (drain nil))))
+
+;; Take the queued vector, which list patterns must not have matched.
+(def- drain-first-vector () !actors
+  (recv-match (m :when (vecp m) m) ((:after 30000) 'lost)))
+
+;; Queue (noise i) for i in [from, to) in the caller's own mailbox.
+(def- queue-noise ((me pid) (from i64) (to i64)) !actors
+  (if (fx>= from to) t (progn (send me (list 'noise from)) (queue-noise me (fx+ from 1) to))))
+
+;; Take mail until the mailbox is empty, checking that (noise i) messages keep counting up from want.
+(def- drain-noise ((want i64) (bad i64)) !actors
+  (let ((m (recv-timeout 0)))
+    (if (null m) (list want bad)
+      (drain-noise (fx+ want 1) (if (equal (cdr m) (list 'noise want)) bad (fx+ bad 1))))))
+
+;; Death notices are selectable like ordinary mail, however much backlog sits in front of them, and a trapped exit is
+;; too. The backlog is checked afterwards, because finding the notice is only half of the contract.
+(def- test-notices () (!io !actors)
+  (let* ((me (self))
+         (victim (spawn (lambda () (recv-match ('die (error "deliberate")))) nil))
+         (peer (spawn (lambda () (recv-match ('die (error "deliberate")))) nil)))
+    (monitor victim)
+    (sup/trap-exit t)
+    (sup/link peer)
+    (queue-noise me 0 800)
+    (send victim 'die)
+    (send peer 'die)
+    (chk "a DOWN behind 800 messages" "error" (await-down victim))
+    (chk "a trapped exit behind 800 messages" "error"
+      (recv-match ((list 'exit p why) :when (equal p peer) why) ((:after 30000) 'lost)))
+    (chk "the backlog kept its order" "(800 0)" (drain-noise 0 0))
+    (sup/trap-exit nil)
+    (chk "notices leave no mail" "none" (leftover))))
+
+;; All sections. The native main thread and a green actor keep their mailboxes in different places, so both run it.
+(def- run-all ((from str)) (!io !actors)
+  (print (cat "--- from " from))
+  (test-classes)
+  (test-backwards)
+  (test-rounds)
+  (test-shapes)
+  (test-notices))
+
+(def xa-cli-main () -> i64 (!io !actors !dyn)
+  (run-all "main")
+  (in-green (lambda () (run-all "green")))
+  (print "PASS selective")
+  (print "complete")
+  0)
