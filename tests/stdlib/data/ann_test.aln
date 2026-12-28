@@ -869,6 +869,22 @@
          (_6 (test-subspace-mutation-and-extreme-oracles)))
     t))
 
+;; Equal coarse distances select the lower list ID, even when the final hit IDs have a different order.
+(def- test-ivfpq-probe-ties () -> bool
+  (let* ((data (f32-vec-set (f32-vec-make 2 -1.0) 1 1.0))
+         (query (f32-vec-make 1 0.0))
+         (idx (must-ok "ivf-tie-build" (ann/ivfpq-build data 1 (ann/ivfpq-config 2 1 1 3 3 42))))
+         (ids (ann/ivfpqindex-list-ids idx))
+         (one (must-ok "ivf-tie-one" (ann/ivfpq-search idx query 2 1 0)))
+         (both (must-ok "ivf-tie-both" (ann/ivfpq-search idx query 2 2 0))))
+    (check! (and (fx= (vec-len one) 1)
+                 (= (ann/annhit-id (vec-ref one 0)) (i32-vec-ref ids 0))
+                 (fx= (vec-len both) 2)
+                 (= (ann/annhit-id (vec-ref both 0)) 0)
+                 (= (ann/annhit-id (vec-ref both 1)) 1))
+      "IVF-PQ coarse-list ties and final hit ties use their own ID order")
+    t))
+
 ;; Runs all exact, HNSW, PQ, IVF-PQ, and extreme-conditioning oracle suites and emits a deterministic parity digest.
 (def main () -> str
   (let* ((he (test-exact-suite))
@@ -876,6 +892,7 @@
          (pr (test-pq-suite))
          (hc (test-conditioning-suite))
          (_par (test-par-parity-suite))
+         (_probe-ties (test-ivfpq-probe-ties))
          (dig (mix (mix (mix he (at hr 0)) (at pr 0)) hc)))
     (cat "ANN_ORACLES_OK digest=" (str dig)
          " hnsw_gauss=" (fmt4 (at hr 1))

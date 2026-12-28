@@ -1668,29 +1668,23 @@
                   (h/ann-fix (ivfpqindex-ksub idx)) 0 0 base))))))))
 
   ;; Computes exact f64 query residual rq[j] = query[qoff + j] - coarse-cents[lid*d + j] in place.
-  (def- fill-query-res! ((q f32-vec) (qoff i64) (ccents f64-vec) (lid i64) (d i64) (j i64)
+  (def- fill-query-res! ((q f32-vec) (qoff i64) (ccents f64-vec) (coff i64) (d i64) (j i64)
                          (rq !f64-vec)) -> !f64-vec
     (if (fx>= j d)
       rq
-      (fill-query-res! q qoff ccents lid d (fx+ j 1)
-        (f64-vec-set rq j (f64- (f32-vec-ref q (fx+ qoff j)) (f64-vec-ref ccents (fx+ (fx* lid d) j)))))))
+      (fill-query-res! q qoff ccents coff d (fx+ j 1)
+        (f64-vec-set rq j (f64- (f32-vec-ref q (fx+ qoff j)) (f64-vec-ref ccents (fx+ coff j)))))))
 
-  ;; Scores all nl coarse centroids in exact f64 and collects sorted (lid . d2) hits.
-  (def- score-coarse-f64 ((q f32-vec) (qoff i64) (ccents f64-vec) (d i64) (c i64) (nl i64)
-                          (acc (list h/AnnHit))) -> (vec h/AnnHit)
+  ;; Keeps only the nearest coarse lists in the beam, with exact f64 keys and centroid IDs as tie breakers.
+  (def- select-probes-exact! ((s !f64-vec) (q f32-vec) (qoff i64) (ccents f64-vec) (d i64)
+                              (c i64) (nl i64) (b i64)) -> !f64-vec
     (if (fx>= c nl)
-      (h/ann-sort-hits acc)
+      s
       (let ((d2 (f32-f64-l2-at q qoff (fx+ qoff d) ccents (fx* c d) 0.0)))
-        (score-coarse-f64 q qoff ccents d (fx+ c 1) nl (cons (h/make-annhit c d2) acc)))))
-
-  ;; Extracts first np hit ids from sorted AnnHit vector into an i32-vec.
-  (def- hits-to-i32! ((hs (vec h/AnnHit)) (j i64) (np i64) (out !i32-vec)) -> i32-vec
-    (if (fx>= j np)
-      out
-      (hits-to-i32! hs (fx+ j 1) np (i32-vec-set out j (h/ann-fix (h/annhit-id (vec-ref hs j)))))))
+        (select-probes-exact! (beam-push-tie! s b d2 c) q qoff ccents d (fx+ c 1) nl b))))
 
   ;; Extracts up to cand candidate ids from beam b into i32-vec cands[0..cnt).
-  (def- extract-beam-ids! ((s f64-vec) (b i64) (j i64) (cand i64) (cands !i32-vec)) -> i32-vec
+  (def- extract-beam-ids! ((s &f64-vec) (b i64) (j i64) (cand i64) (cands !i32-vec)) -> !i32-vec
     (if (fx>= j cand)
       cands
       (extract-beam-ids! s b (fx+ j 1) cand
@@ -1707,37 +1701,38 @@
           (fx+ start cnt) nl b ei eu))))
 
   ;; Finds the top np closest coarse lists (exact f64 for nl <= 64 or large q, else centered-scaled AVX2 + f64).
-  (def- select-probes ((idx IvfPqIndex) (q f32-vec) (qoff i64) (np i64)
-                       (ei i32-vec) (eu u8-vec)) -> i32-vec
+  (def- select-probes! ((s !f64-vec) (idx IvfPqIndex) (q f32-vec) (qoff i64) (np i64)
+                        (ei i32-vec) (eu u8-vec)) -> !f64-vec
     (let* ((d (h/ann-fix (ivfpqindex-dim idx)))
            (nl (h/ann-fix (ivfpqindex-nlist idx)))
            (stride (h/ann-fix (ivfpqindex-stride idx)))
            (ccents (ivfpqindex-coarse-cents idx))
            (mu (ivfpqindex-coarse-center idx))
            (sc (ivfpqindex-coarse-scale idx))
-           (qn2 (f64* (f32-f64-l2-at q qoff (fx+ qoff d) mu 0 0.0) (f64* sc sc))))
-      (if (or (fx<= nl 64) (not (h/ann-finite? qn2)) (f64> qn2 1.0e30))
-        (hits-to-i32! (score-coarse-f64 q qoff ccents d 0 nl nil) 0 np (i32-vec-make np 0))
-        (let* ((qf (fill-f32-qf-cent! q qoff mu sc d stride 0 (f32-vec-make stride 0.0)))
-               (slanes (fx+ (adc-beam) (fx+ 4 (fx* 2 np))))
-               ((s0 !f64-vec) (f64-beam-reset (f64-vec-make slanes 0.0) (adc-beam) np 0))
-               ((s1 !f64-vec) (select-probes-scan s0 qf (ivfpqindex-coarse-slab idx) stride 0 nl (adc-beam) ei eu))
-               ((s2 !f64-vec) (f64-beam-sort s1 (adc-beam) np)))
-          (extract-beam-ids! s2 (adc-beam) 0 np (i32-vec-make np 0))))))
+           (b (adc-beam))
+           ((s0 !f64-vec) (f64-beam-reset s b np 0)))
+      (f64-beam-sort
+        (if (or (fx<= nl 64)
+                (let ((qn2 (f64* (f32-f64-l2-at q qoff (fx+ qoff d) mu 0 0.0) (f64* sc sc))))
+                  (or (not (h/ann-finite? qn2)) (f64> qn2 1.0e30))))
+          (select-probes-exact! s0 q qoff ccents d 0 nl b)
+          (let ((qf (fill-f32-qf-cent! q qoff mu sc d stride 0 (f32-vec-make stride 0.0))))
+            (select-probes-scan s0 qf (ivfpqindex-coarse-slab idx) stride 0 nl b ei eu)))
+        b np)))
 
-  ;; Scans each probed inverted list p in [0..np) with residual ADC into beam b, reusing affine rq and lut across lists,
-  ;; and finishes query qi before resuming ivfpq-batch-loop (zero per-list/per-query scratch allocations!).
+  ;; Scans inverted lists with residual ADC, reusing the probe IDs, residual vector, LUT and beam across queries.
   ;; Unified self-tail-recursive IVF-PQ batch loop (p < 0 starts query qi; p >= 0 probes list p; O(1) Wasm32 stack).
   (def- ivfpq-batch-run ((s !f64-vec) (rq !f64-vec) (lut !f64-vec) (idx IvfPqIndex) (queries f32-vec)
                          (qi i64) (nq i64) (d i64) (ki i64) (np i64) (cand i64) (do-rerank bool)
-                         (probes i32-vec) (p i64) (ei i32-vec) (eu u8-vec) (e32 f32-vec)
+                         (probes !i32-vec) (p i64) (ei i32-vec) (eu u8-vec) (e32 f32-vec)
                          (acc (list (vec h/AnnHit)))) -> (list (vec h/AnnHit))
     (cond
       ((fx< p 0)
        (if (fx>= qi nq)
          (reverse acc)
-         (let* ((pr (select-probes idx queries (fx* qi d) np ei eu))
-                ((s0 !f64-vec) (f64-beam-reset s (adc-beam) cand 0)))
+         (let* (((sp !f64-vec) (select-probes! s idx queries (fx* qi d) np ei eu))
+                ((pr !i32-vec) (extract-beam-ids! sp (adc-beam) 0 np probes))
+                ((s0 !f64-vec) (f64-beam-reset sp (adc-beam) cand 0)))
            (ivfpq-batch-run s0 rq lut idx queries qi nq d ki np cand do-rerank pr 0 ei eu e32 acc))))
       ((fx>= p np)
        (let* (((s2 !f64-vec) (finish-beam! s (ivfpqindex-raw-slab idx) queries qi d ki do-rerank))
@@ -1750,7 +1745,7 @@
          (if (fx>= lo hi)
            (ivfpq-batch-run s rq lut idx queries qi nq d ki np cand do-rerank probes (fx+ p 1) ei eu e32 acc)
            (let* ((m (h/ann-fix (ivfpqindex-m idx)))
-                  ((rq1 !f64-vec) (fill-query-res! queries (fx* qi d) (ivfpqindex-coarse-cents idx) lid d 0 rq))
+                  ((rq1 !f64-vec) (fill-query-res! queries (fx* qi d) (ivfpqindex-coarse-cents idx) (fx* lid d) d 0 rq))
                   ((lut1 !f64-vec) (fill-lut! e32 rq1 0 (ivfpqindex-soa idx) m
                                      (h/ann-fix (ivfpqindex-dsub idx)) (h/ann-fix (ivfpqindex-ksub idx)) nil 0 lut))
                   ((s1 !f64-vec) (scan-adc-range! s (ivfpqindex-list-codes idx) m lut1
@@ -1798,7 +1793,7 @@
                                 (let ((ei (i32-vec-make 0 0)))
                                   (ivfpq-batch-run (f64-vec-make slanes 0.0) (f64-vec-make d 0.0)
                                     (f64-vec-make (fx* m 256) 0.0) idx queries lo hi d ki np cand (fx> rk 0)
-                                    ei -1 ei (u8-vec-make 0 0) (f32-vec-make 0 0.0) nil)))))))))))))))
+                                    (i32-vec-make np 0) -1 ei (u8-vec-make 0 0) (f32-vec-make 0 0.0) nil)))))))))))))))
 
   ;; Batch IVF-PQ search over flat queries[0..nq*dim).
   (def ivfpq-search-batch ((idx IvfPqIndex) (queries f32-vec) (k int) (nprobe int) (rerank-k int)) -> (res/Result (vec (vec h/AnnHit)) str)
