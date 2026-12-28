@@ -1,0 +1,325 @@
+;;; Typed requests and replies between the AlienDB Mobile host and its engine (pure, --caps none --strict-types).
+;;; Replaces the byte-offset tables of adm_s_parse_*, adm_s_open_select_{plan,index}, adm_s_ckpt_names, and
+;;; adm_s_obs_name, and the frame writers adm_s_admq_*, with values of db_mobile.proto. The engine codec has already
+;;; checked framing, lengths, UTF-8, and depth.
+(module direct_reply
+  (export CreateReply createreply-genesis createreply-log createreply-manifest create-reply
+    SelectReply make-selectreply selectreply-slot selectreply-gen selectreply-mode selectreply-cls selectreply-heap selectreply-schema
+    selectreply-cut selectreply-frontier selectreply-active selectreply-segs selectreply-log-count
+    selectreply-first-lsn select-reply
+    OpenEndReply openendreply-ok openendreply-writable openendreply-degraded openendreply-slot openendreply-manifest
+    openendreply-name openendreply-header openendreply-fence open-end-reply
+    RotateReply rotatereply-name rotatereply-header rotatereply-slot rotatereply-gen rotatereply-manifest rotate-reply
+    DurableFrame durableframe-lsn durableframe-frame durableframe-flush write-reply sync-reply sealed-sync-reply
+    CkptReply ckptreply-seg ckptreply-seg-bytes ckptreply-slot ckptreply-gen ckptreply-manifest ckptreply-reg
+    ckptreply-new-log ckpt-reply
+    InspectReply inspectreply-max-log inspectreply-max-ckpt inspectreply-obsolete inspectreply-required
+    inspectreply-suspects inspectreply-more inspect-reply short-names
+    Chunk chunk-bytes chunk-total chunk-done chunk-reply published-reply load-reply
+    ask-begin ask-inspect ask-suspects ask-load ask-load-chunk ask-load-done ask-open-end ask-open-end-deferred
+    ask-open-end-late ask-rotate ask-checkpoint ask-checkpoint-cut ask-chunk ask-gen ask-reclaimed PIECE-BYTES)
+
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.store :as st)
+  (import db_mobile.step_codec :as sc)
+  (import direct_state :as ds)
+
+  ;; Bytes of one streamed piece of a file, either way.
+  (def PIECE-BYTES () -> i64 1048576)
+
+  ;; ---- Shapes ----
+
+  ;; True iff v has the kind c: b bool, i integer, s string, y bytes, n bytes or null, l list, _ anything.
+  (def- kind-p ((v pr/Mv) (c i64)) -> bool
+    (match v
+      ((pr/MvBool _) (or (fx= c 98) (fx= c 95)))
+      ((pr/MvInt _) (or (fx= c 105) (fx= c 95)))
+      ((pr/MvStr _) (or (fx= c 115) (fx= c 95)))
+      ((pr/MvBytes _) (or (fx= c 121) (fx= c 110) (fx= c 95)))
+      ((pr/MvNull) (or (fx= c 110) (fx= c 95)))
+      ((pr/MvList _) (or (fx= c 108) (fx= c 95)))
+      (_ (fx= c 95))))
+
+  ;; Number of leading values of xs whose kinds follow shape.
+  (def- shape-len ((xs (vec pr/Mv)) (shape str) (i i64)) -> i64
+    (if (or (fx>= i (len shape)) (fx>= i (len xs)) (not (kind-p (at xs i) (at shape i)))) i
+      (shape-len xs shape (fx+ i 1))))
+
+  ;; Items of a list body that has at least the kinds of shape, or nil.
+  (def- shaped ((body pr/Mv) (shape str)) -> (? (vec pr/Mv))
+    (match body
+      ((pr/MvList xs) (if (fx= (shape-len xs shape 0) (len shape)) xs nil))
+      (_ nil)))
+
+  ;; Items of a list body that has exactly the kinds of shape, or nil.
+  (def- shaped= ((body pr/Mv) (shape str)) -> (? (vec pr/Mv))
+    (let ((xs (shaped body shape))) (if (and xs (fx= (len xs) (len shape))) xs nil)))
+
+  ;; Integer i of xs, or 0.
+  (def- int-at ((xs (vec pr/Mv)) (i i64)) -> i64 (match (at xs i) ((pr/MvInt n) n) (_ 0)))
+
+  ;; Text or bytes i of xs, or "".
+  (def- text-at ((xs (vec pr/Mv)) (i i64)) -> str (match (at xs i) ((pr/MvStr s) s) ((pr/MvBytes b) b) (_ "")))
+
+  ;; Boolean i of xs, or false.
+  (def- bool-at ((xs (vec pr/Mv)) (i i64)) -> bool (match (at xs i) ((pr/MvBool b) b) (_ nil)))
+
+  ;; Items of list i of xs, or none.
+  (def- list-at ((xs (vec pr/Mv)) (i i64)) -> (vec pr/Mv) (match (at xs i) ((pr/MvList ys) ys) (_ (vec))))
+
+  ;; File names xs[0..n), each under 64 bytes and free of NUL, or None.
+  (def short-names ((xs (vec pr/Mv)) (n i64)) -> (res/Option (list str)) (names-loop xs (fx- n 1) nil))
+
+  ;; Collect names from the last one back.
+  (def- names-loop ((xs (vec pr/Mv)) (i i64) (acc (list str))) -> (res/Option (list str))
+    (if (fx< i 0)
+      (res/Some acc)
+      (match (at xs i)
+        ((pr/MvStr s) (if (and (fx< (len s) 64) (fx< (bytes-find-byte-in s 0 (len s) 0) 0)) (names-loop xs (fx- i 1) (cons s acc)) (res/None)))
+        (_ (res/None)))))
+
+  ;; True for a manifest slot target.
+  (def- slot-p ((n i64)) -> bool (or (fx= n 0) (fx= n 1)))
+
+  ;; True iff s is as long as a manifest slot.
+  (def- slot-sized-p ((s str)) -> bool (fx= (len s) (sg/ADMN-SLOT-BYTES)))
+
+  ;; ---- Replies ----
+
+  ;; Files of a new database.
+  (struct CreateReply (genesis str) (log str) (manifest str))
+
+  ;; Decode OP-CREATE, or nil.
+  (def create-reply ((body pr/Mv)) -> (? CreateReply)
+    (let ((xs (shaped= body "yyy__")))
+      (if (and xs (slot-sized-p (text-at xs 2))) (make-createreply (text-at xs 0) (text-at xs 1) (text-at xs 2)) nil)))
+
+  ;; The manifest an open chose, with the kind and length of each segment by name. first-lsn is that of the only log, or
+  ;; -1 when it lists none or several.
+  (struct SelectReply (slot i64) (gen i64) (mode i64) (cls i64) (heap i64) (schema i64) (cut i64) (frontier i64)
+    (active i64) (segs (map str (pair i64 i64))) (log-count i64) (first-lsn i64))
+
+  ;; Validate every segment row. Retain only the first 448 rows, keeping the first entry for each name.
+  (def- index-segs ((xs (vec pr/Mv)) (i i64) (acc (map str (pair i64 i64)))) -> (? (map str (pair i64 i64)))
+    (if (fx>= i (len xs))
+      acc
+      (let* ((r (shaped= (at xs i) "isi____")) (name (if r (text-at r 1) "")))
+        (if (or (null r) (fx< (len name) 1) (fx> (len name) 63) (fx< (int-at r 2) 0))
+          nil
+          (index-segs xs (fx+ i 1)
+            (if (or (fx>= i 448) (has acc name)) acc (put acc name (cons (int-at r 0) (int-at r 2)))))))))
+
+  ;; First LSN of the only log row in logs, or -1.
+  (def- only-first-lsn ((logs (vec pr/Mv))) -> i64
+    (let ((r (if (fx= (len logs) 1) (shaped= (at logs 0) "i__i_") nil)))
+      (if (or (null r) (fx< (int-at r 3) 0)) -1 (int-at r 3))))
+
+  ;; Decode OP-OPEN-SELECT, or nil. gen is the generation of an unsealed copy, used when the engine reports none.
+  (def select-reply ((body pr/Mv) (gen i64)) -> (? SelectReply)
+    (let ((xs (shaped= body "l_i_l_")))
+      (if (null xs)
+        nil
+        (let ((h (shaped= (at xs 0) "iiiiiiii")) (segs (index-segs (list-at xs 4) 0 (map))) (logs (list-at xs 5)))
+          (if (or (null h) (fx< (int-at h 7) 0) (null segs))
+            nil
+            (make-selectreply (int-at h 0) (if (fx< (int-at h 1) 1) gen (int-at h 1)) (int-at h 2) (int-at h 3)
+              (int-at h 4)
+                              (if (fx< (int-at h 5) 1) 1 (int-at h 5)) (int-at h 6) (int-at h 7) (int-at xs 2) segs
+                              (len logs) (only-first-lsn logs)))))))
+
+  ;; How the engine ends an open. A reply that breaks off keeps what came before, so the host can still name the
+  ;; generation it must fail.
+  (struct OpenEndReply (ok bool) (writable bool) (degraded bool) (slot i64) (manifest str) (name str) (header str)
+    (fence bool))
+
+  ;; Decode OP-OPEN-END.
+  (def open-end-reply ((body pr/Mv)) -> OpenEndReply
+    (let* ((xs (match body ((pr/MvList ys) (if (fx= (len ys) 8) ys (vec))) (_ (vec)))) (n (shape-len xs "bbiysy_b" 0)))
+      (make-openendreply (and (fx= n 8) (fx< (len (text-at xs 4)) 64)) (and (fx> n 0) (bool-at xs 0))
+                         (and (fx> n 1) (bool-at xs 1)) (if (fx> n 2) (int-at xs 2) -1) (if (fx> n 3) (text-at xs 3) "")
+                         (if (fx> n 4) (text-at xs 4) "") (if (fx> n 5) (text-at xs 5)
+                                                            "") (and (fx= n 8) (bool-at xs 7)))))
+
+  ;; A new log and the manifest that lists it.
+  (struct RotateReply (name str) (header str) (slot i64) (gen i64) (manifest str))
+
+  ;; Decode the rotation reply of OP-MAINTAIN. The error is the generation it had already named, or nil.
+  (def rotate-reply ((body pr/Mv)) -> (res/Result RotateReply (? i64))
+    (let ((xs (match body ((pr/MvList ys) (if (fx= (len ys) 5) ys (vec))) (_ (vec)))))
+      (if (or (fx< (shape-len xs "syii" 0) 4) (fx< (len (text-at xs 0)) 1) (fx> (len (text-at xs 0)) 63)
+              (fx> (len (text-at xs 1)) 256) (not (slot-p (int-at xs 2))))
+        (res/Err nil)
+        (let ((gen (int-at xs 3)))
+          (if (or (fx< gen 1) (not (kind-p (at xs 4) 121)) (not (slot-sized-p (text-at xs 4))))
+            (res/Err gen)
+            (res/Ok (make-rotatereply (text-at xs 0) (text-at xs 1) (int-at xs 2) gen (text-at xs 4))))))))
+
+  ;; One log frame to append, and whether it must be flushed before its write is published.
+  (struct DurableFrame (lsn i64) (frame str) (flush bool))
+
+  ;; Decode OP-WRITE, or nil.
+  (def write-reply ((body pr/Mv)) -> (? DurableFrame)
+    (let ((xs (shaped body "iyb"))) (if (null xs) nil (make-durableframe (int-at xs 0) (text-at xs 1) (bool-at xs 2)))))
+
+  ;; Decode the durable part of a sync reply, or nil: creating or joining a group is 48 or 49, a pass or step 50 or 51.
+  (def sync-reply ((op i64) (body pr/Mv)) -> (? DurableFrame)
+    (let* ((early (fx<= op 49)) (i (if early 1 3)) (xs (shaped= body (if early "iiyb" "___iyb"))))
+      (if (null xs) nil (make-durableframe (int-at xs i) (text-at xs (fx+ i 1)) (bool-at xs (fx+ i 2))))))
+
+  ;; Message to seal for a peer, or nil on a bad reply: the pending request of a pass, or the answer of a step ("" when
+  ;; there is none), with its two or one status flags.
+  (def sealed-sync-reply ((pass bool) (body pr/Mv)) -> (? (pair str (pair bool bool)))
+    (let ((xs (shaped body (if pass "inb" "nbb"))))
+      (cond
+        ((or (null xs) (not (fx= (len xs) 6))) nil)
+        (pass (cons (text-at xs 1) (cons (bool-at xs 2) nil)))
+        (t (cons (text-at xs 0) (cons (bool-at xs 1) (bool-at xs 2)))))))
+
+  ;; Files of one checkpoint: the row segment, its manifest, and maybe a register segment and a new log, by name. Empty
+  ;; segment bytes mean that the host reads them in chunks.
+  (struct CkptReply (seg str) (seg-bytes str) (slot i64) (gen i64) (manifest str) (reg (? (pair str str)))
+    (new-log (? (pair str str))))
+
+  ;; Decode the checkpoint reply of OP-MAINTAIN, or nil. Every name must be an engine file name, and a new log needs its
+  ;; 36-byte header.
+  (def ckpt-reply ((body pr/Mv)) -> (? CkptReply)
+    (let* ((xs (or (shaped= body "syiiysy") (shaped= body "syiiysysy"))))
+      (if (or (null xs) (not (st/engine-file-name-p (text-at xs 0))) (not (slot-p (int-at xs 2)))
+              (not (slot-sized-p (text-at xs 4))))
+        nil
+        (let* ((rn (text-at xs 5)) (ln (if (fx= (len xs) 9) (text-at xs 7) ""))
+               (lh (if (fx= (len xs) 9) (text-at xs 8) "")))
+          (if (or (not (or (equal rn "") (st/engine-file-name-p rn))) (fx> (len lh) 64)
+                  (not (or (equal ln "") (and (st/engine-file-name-p ln) (fx= (len lh) 36)))))
+            nil
+            (make-ckptreply (text-at xs 0) (text-at xs 1) (int-at xs 2) (int-at xs 3) (text-at xs 4)
+                            (if (equal rn "") nil (cons rn (text-at xs 6))) (if (equal ln "") nil (cons ln lh))))))))
+
+  ;; One round of the directory check: highest log and checkpoint seen, files to delete, files to load, and higher logs
+  ;; to prove empty. more says that further obsolete files exist.
+  (struct InspectReply (max-log i64) (max-ckpt i64) (obsolete (list str)) (required (list str)) (suspects (vec pr/Mv))
+    (more bool))
+
+  ;; Decode OP-INSPECT. Only the first round reads the obsolete names, and more than 512 files to load are too many.
+  (def inspect-reply ((body pr/Mv) (first bool)) -> (res/Result InspectReply i64)
+    (let* ((bad (ds/ADM-BAD-RECORD)) (xs (shaped body (if first "iilll" "ii_ll"))))
+      (if (or (null xs) (not (fx= (len xs) 6)))
+        (res/Err bad)
+        (let ((obs (if first (list-at xs 2) (vec))) (rq (list-at xs 3)) (su (list-at xs 4)))
+          (if (fx> (len obs) 32768)
+            (res/Err bad)
+            (match (short-names obs (len obs))
+              ((res/None) (res/Err bad))
+              ((res/Some os)
+               (if (fx> (len rq) 512)
+                 (res/Err (ds/ADM-CAPACITY))
+                 (match (short-names rq (len rq))
+                   ((res/None) (res/Err bad))
+                   ((res/Some rs)
+                    (res/Ok (make-inspectreply (int-at xs 0) (int-at xs 1) os rs su
+                              (and (fx= (len su) 0) (bool-at xs 5))))))))))))))
+
+  ;; One piece of a checkpoint file.
+  (struct Chunk (bytes str) (total i64) (done bool))
+
+  ;; Decode OP-CHECKPOINT-READ-CHUNK at offset off, or nil. want is the total known so far (-1 at the start), and an
+  ;; empty piece must be the last one.
+  (def chunk-reply ((body pr/Mv) (want i64) (off i64) (max i64)) -> (? Chunk)
+    (let ((xs (shaped= body "yib")))
+      (if (null xs)
+        nil
+        (let ((b (text-at xs 0)) (total (int-at xs 1)) (done (bool-at xs 2)))
+          (if (or (fx< total 1) (fx> total max) (and (equal b "") (not done)) (and (fx>= want 0) (not (fx= total want)))
+                  (fx> off total) (fx> (len b) (fx- total off)))
+            nil
+            (make-chunk b total done))))))
+
+  ;; Files that a published manifest made obsolete. An unreadable name ends the list, as the next open finds the rest.
+  (def published-reply ((body pr/Mv)) -> (list str)
+    (let ((xs (shaped= body "l"))) (if (null xs) nil (published-loop (list-at xs 0) 0 nil))))
+
+  ;; Collect names until one is not a string under 64 bytes.
+  (def- published-loop ((xs (vec pr/Mv)) (i i64) (acc (list str))) -> (list str)
+    (if (fx>= i (len xs))
+      (reverse acc)
+      (match (at xs i)
+        ((pr/MvStr s) (if (fx< (len s) 64) (published-loop xs (fx+ i 1) (cons s acc)) (reverse acc)))
+        (_ (reverse acc)))))
+
+  ;; Last LSN replayed once every file is loaded, or nil.
+  (def load-reply ((body pr/Mv)) -> (? i64)
+    (let ((xs (shaped body "i"))) (if (or (null xs) (fx< (int-at xs 0) 0)) nil (int-at xs 0))))
+
+  ;; ---- Requests ----
+
+  ;; OP-OPEN-BEGIN from the schema version, access, durability class, free bytes, and incarnation. An open that overrides
+  ;; the verification or the segment format says both.
+  (def ask-begin ((schema i64) (require-writable bool) (writable bool) (cls i64) (free i64) (tag i64) (verify i64)
+                  (fmt i64)) -> pr/Mv
+    (let ((a (pr/MvInt schema)) (b (pr/MvBool require-writable)) (c (pr/MvBool writable)) (d (pr/MvInt cls))
+          (e (pr/MvInt free)) (f (pr/MvInt 0)) (g (pr/MvInt tag)))
+      (pr/MvList (if (and (fx= verify 0) (fx= fmt 0)) (vec a b c d e f g)
+                   (vec a b c d e f g (pr/MvInt verify) (pr/MvInt fmt))))))
+
+  ;; Obsolete files that one inspection may return.
+  (def- obsolete-room ((n i64)) -> pr/Mv (pr/MvInt (if (fx> n 64) n 64)))
+
+  ;; First OP-INSPECT: every engine file of the edition.
+  (def ask-inspect ((names (list str))) -> pr/Mv
+    (pr/MvList (vec (sc/str-list-to-mv names) (sc/mv-list-0) (obsolete-room (len names)))))
+
+  ;; Later OP-INSPECT: the bytes that prove each suspect log empty, for a directory of n files.
+  (def ask-suspects ((logs (list (pair i64 str))) (n i64)) -> pr/Mv
+    (pr/MvList (vec (sc/mv-list-0) (pr/MvList (suspect-rows logs 0 (vec-make (len logs) (pr/MvNull))))
+                 (obsolete-room n))))
+
+  ;; Fill rows [sequence, bytes] of logs from row i on.
+  (def- suspect-rows ((logs (list (pair i64 str))) (i i64) (out (!vec pr/Mv))) -> (vec pr/Mv)
+    (if (null logs)
+      out
+      (suspect-rows (cdr logs) (fx+ i 1)
+                    (put out i (pr/MvList (vec (pr/MvInt (car (car logs))) (pr/MvBytes (cdr (car logs)))))))))
+
+  ;; OP-LOAD of one whole file; final ends the load.
+  (def ask-load ((log bool) (name str) (bytes str) (final bool)) -> pr/Mv
+    (pr/MvList (vec (pr/MvInt (if log 1 0)) (pr/MvStr name) (pr/MvBytes bytes) (pr/MvBool final))))
+
+  ;; OP-LOAD that only ends the load, after a last file that was mapped or sent in pieces.
+  (def ask-load-done () -> pr/Mv (ask-load nil "" "" t))
+
+  ;; OP-LOAD-CHUNK: bytes at offset off of a file of total bytes.
+  (def ask-load-chunk ((name str) (off i64) (total i64) (bytes str)) -> pr/Mv
+    (pr/MvList (vec (pr/MvStr name) (pr/MvInt off) (pr/MvInt total) (pr/MvBytes bytes) (pr/MvBool nil))))
+
+  ;; OP-OPEN-END that starts log seq at once.
+  (def ask-open-end ((seq i64) (nonce str)) -> pr/Mv (pr/MvList (vec (pr/MvInt seq) (pr/MvBytes nonce))))
+
+  ;; OP-OPEN-END that leaves starting log seq to the first write.
+  (def ask-open-end-deferred ((seq i64)) -> pr/Mv (pr/MvList (vec (pr/MvInt seq) (pr/MvBytes "") (pr/MvBool t))))
+
+  ;; OP-OPEN-END of that first write, with the free bytes of the moment.
+  (def ask-open-end-late ((seq i64) (nonce str) (free i64)) -> pr/Mv
+    (pr/MvList (vec (pr/MvInt seq) (pr/MvBytes nonce) (pr/MvInt free))))
+
+  ;; OP-MAINTAIN that rotates to log seq.
+  (def ask-rotate ((seq i64) (nonce str)) -> pr/Mv (pr/MvList (vec (pr/MvInt 2) (pr/MvInt seq) (pr/MvBytes nonce))))
+
+  ;; OP-MAINTAIN that starts checkpoint id.
+  (def ask-checkpoint ((id i64) (free i64)) -> pr/Mv (pr/MvList (vec (pr/MvInt 1) (pr/MvInt id) (pr/MvInt free))))
+
+  ;; OP-MAINTAIN that starts checkpoint id and cuts the log over to seq with it.
+  (def ask-checkpoint-cut ((id i64) (free i64) (seq i64) (salt str)) -> pr/Mv
+    (pr/MvList (vec (pr/MvInt 1) (pr/MvInt id) (pr/MvInt free) (pr/MvInt 0) (pr/MvInt seq) (pr/MvBytes salt))))
+
+  ;; OP-CHECKPOINT-READ-CHUNK of a checkpoint file.
+  (def ask-chunk ((name str) (off i64)) -> pr/Mv
+    (pr/MvList (vec (pr/MvStr name) (pr/MvInt off) (pr/MvInt (PIECE-BYTES)))))
+
+  ;; OP-MANIFEST-PUBLISHED, OP-MANIFEST-FAILED, OP-PERSISTED, or OP-FLUSHED of one generation or LSN.
+  (def ask-gen ((n i64)) -> pr/Mv (pr/MvList (vec (pr/MvInt n))))
+
+  ;; OP-MAINTAIN that reports bytes freed by deleting obsolete files.
+  (def ask-reclaimed ((freed i64) (more bool))
+        -> pr/Mv (pr/MvList (vec (pr/MvInt 5) (pr/MvInt freed) (pr/MvBool more)))))

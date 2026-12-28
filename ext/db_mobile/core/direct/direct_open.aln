@@ -1,0 +1,404 @@
+;;; Recovery of an AlienDB Mobile database at open, in plain sequence (pure, --caps none --strict-types).
+;;; Replaces the resumable walkers adm_s_open_scan_walk, adm_s_load_walk, and adm_s_susp_log_walk with the request loops
+;;; that ran them, and adm_s_open_can_defer, adm_s_seal_pack_unseal_log_req, and adm_s_seal_lookup_seg_meta.
+;;; The caller has selected the manifest, reserved its heap, and sent OP-OPEN-BEGIN.
+(module direct_open
+  (export OpenPlan make-openplan Opened opened-active opened-active-name opened-next-seq opened-deferred opened-gen
+    opened-salts opened-lsn opened-next-ckpt opened-writable opened-degraded opened-fence opened-kept opened-more
+    open-run open-run-rescue open-can-defer-p suspect-log-clean-p log-window MAX-FILES)
+
+  (import macros :only (let-result))
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.scalar :as sl)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.log :as lg)
+  (import db_mobile.recover :as rc)
+  (import db_mobile.store :as st)
+  (import direct_state :as ds)
+  (import direct_host :as dh)
+  (import direct_reply :as rp)
+  (import direct_budget :as bg)
+  (import direct_rotate :as rot)
+
+  ;; Most engine files that one edition may hold.
+  (def MAX-FILES () -> i64 32768)
+
+  ;; Highest log or checkpoint number that still leaves two free ones below 2^60.
+  (def- NUMBER-MAX () -> i64 1152921504606846973)
+
+  ;; Bytes of one directory message before its suspects are split into another one.
+  (def- BATCH-BYTES () -> i64 16776192)
+
+  ;; What the open knows before it reads the directory: the chosen manifest, the salts and feature flags it lists, how the
+  ;; store opened, and what the app asked for. clean says that a deferred start is safe: the edition was stable, on this
+  ;; boot, without garbage, and its engine runs in process. defs are search or vector definitions to install, or nil.
+  (struct OpenPlan (sel rp/SelectReply) (salts (list dh/LogSalt)) (feat i64) (writable bool) (require-writable bool)
+    (clean bool) (flush bool) (mmap bool) (defs (? pr/Mv)))
+
+  ;; A recovered database. deferred is the log its first write starts, or 0. fence asks for a checkpoint before the open
+  ;; returns, kept holds obsolete files to delete later, and more says that the engine knows of others.
+  (struct Opened (active i64) (active-name str) (next-seq i64) (deferred i64) (gen i64) (salts (list dh/LogSalt))
+    (lsn i64)
+    (next-ckpt i64) (writable bool) (degraded bool) (fence bool) (kept (list str)) (more bool))
+
+  ;; ---- Suspect logs ----
+
+  ;; First offset from off on whose bytes could start a frame: a plausible header, and room for its payload and CRC. Past
+  ;; the last such offset it is above end, the last one where a header fits. Most bytes fail on the operation alone.
+  (def- next-frame ((b str) (off i64) (end i64)) -> i64
+    (if (fx> off end)
+      off
+      (let ((op (bytes-u32-at b (fx+ off 4))))
+        (if (and (fx>= op 1) (fx<= op 5) (frame-fits-p b off)) off (next-frame b (fx+ off 1) end)))))
+
+  ;; True iff the LSN at off is one and the frame, at most 3.5 MiB long, ends inside the log.
+  (def- frame-fits-p ((b str) (off i64)) -> bool
+    (let ((n (fx+ (bytes-u32-at b off) 24)))
+      (and (fx<= n (lg/ADML-MAX-FRAME-BYTES)) (fx<= n (fx- (len b) off)) (fx>= (sg/read-u60 b (fx+ off 8)) 1))))
+
+  ;; Look for a frame with two good CRCs from off on. A log with 1024 good frame headers, or more good headers than room
+  ;; bytes of payload, counts as dirty, which bounds the work on hostile bytes.
+  (def- scan-frames ((b str) (seed i64) (from i64) (left i64) (room i64)) -> bool
+    (let* ((end (fx- (len b) 24)) (off (next-frame b from end)))
+      (if (fx> off end)
+        t
+        (let ((n (bytes-u32-at b off)) (hc (crc32c-str seed b off 16)))
+          (cond
+            ((not (fx= hc (bytes-u32-at b (fx+ off 16)))) (scan-frames b seed (fx+ off 1) left room))
+            ((or (fx<= left 0) (fx> n room)) nil)
+            ((fx= (crc32c-str hc b (fx+ off 20) n) (bytes-u32-at b (fx+ off (fx+ 20 n)))) nil)
+            (t (scan-frames b seed (fx+ off 1) (fx- left 1) (fx- room n))))))))
+
+  ;; True iff no frame anywhere in a higher plaintext log is intact, so nothing acknowledged is lost by ignoring it.
+  (def suspect-log-clean-p ((b str)) -> bool
+    (let ((n (len b)))
+      (or (fx< n 60) (scan-frames b (crc32c-str 0 b 16 8) 36 1024 (if (fx> n 16384) (fx* 4 n) 65536)))))
+
+  ;; Require the whole advertised span before sending bytes or handing them to the seal adapter.
+  (def- (read-exact !e) ((io (dh/CoreIo !e)) (name str) (off i64) (want i64)) -> (res/Result str i64) !e
+    (let-result ((b (dh/checked-result (funcall (dh/coreio-read io) name off want))))
+      (if (fx= (len b) want) (res/Ok b) (res/Err (ds/ADM-CORRUPT)))))
+
+  ;; Bytes that prove suspect log name empty to the engine: all of a small plaintext log, or only a good header.
+  (def- (suspect-proof !e) ((io (dh/CoreIo !e)) (name str) (size i64)) -> (res/Result (pair i64 str) i64) !e
+    (let-result ((b (read-exact io name 0 size)))
+      (let ((seq (log-seq-prefix name)) (sl (dh/coreio-seal io)))
+        (cond
+          (sl (let-result ((h (dh/checked-result (funcall (dh/sealio-open-suspect sl) seq b))))
+                (if (fx= (len h) (lg/ADML-HEADER-BYTES)) (res/Ok (cons seq h)) (res/Err (ds/ADM-CORRUPT)))))
+          ((fx<= (len b) (BATCH-BYTES)) (res/Ok (cons seq b)))
+          ((not (suspect-log-clean-p b)) (res/Err (ds/ADM-CORRUPT)))
+          (t (res/Ok (cons seq (if (good-header-p b) (sub b 0 (lg/ADML-HEADER-BYTES)) ""))))))))
+
+  ;; True iff b starts with an intact plaintext log header.
+  (def- good-header-p ((b str)) -> bool
+    (and (string-eq-at b 0 "ADML") (fx= (bytes-u32-at b 4) 1) (fx= (bytes-u32-at b 32) (crc32c-str 0 b 0 32))))
+
+  ;; Sequence of a log file name, or 0 for any other name.
+  (def- log-seq-prefix ((name str)) -> i64 (let ((n (rc/parse-log-seq name))) (if (fx< n 0) 0 n)))
+
+  ;; Sizes of the suspects that fit one message, in order: at least one, and more while the message stays below
+  ;; BATCH-BYTES. Sealed logs and oversized ones send only a header.
+  (def- (fit-batch !e) ((io (dh/CoreIo !e)) (names (list str)) (used i64) (acc (list (pair str i64))))
+      -> (res/Result (list (pair str i64)) i64) !e
+    (if (null names)
+      (res/Ok (reverse acc))
+      (let-result ((n (dh/checked-result (funcall (dh/coreio-size io) (car names)))))
+        (let* ((sealed (not (null (dh/coreio-seal io))))
+               (cost (if (or sealed (fx> n (BATCH-BYTES))) 68 (fx+ n 32))))
+          (cond
+            ((or (fx< n 0) (fx> n (if sealed 28311552 (lg/ADML-MAX-LOG-BYTES)))) (res/Err (ds/ADM-CORRUPT)))
+            ((and acc (fx> (fx+ used cost) (BATCH-BYTES))) (res/Ok (reverse acc)))
+            (t (fit-batch io (cdr names) (fx+ used cost) (cons (cons (car names) n) acc))))))))
+
+  ;; Proofs of a batch of suspects, in order.
+  (def- (prove-batch !e) ((io (dh/CoreIo !e)) (batch (list (pair str i64))) (acc (list (pair i64 str))))
+      -> (res/Result (list (pair i64 str)) i64) !e
+    (if (null batch)
+      (res/Ok (reverse acc))
+      (let-result ((p (suspect-proof io (car (car batch)) (cdr (car batch)))))
+        (prove-batch io (cdr batch) (cons p acc)))))
+
+  ;; ---- Directory ----
+
+  ;; What the directory check found: files to load, obsolete names (each once, newest first), and the highest log and
+  ;; checkpoint numbers in use.
+  (struct Scan (required (list str)) (obsolete (list str)) (seen (map str bool)) (max-log i64) (max-ckpt i64)
+    (more bool))
+
+  ;; Add names not seen yet to the obsolete files of s.
+  (def- add-obsolete ((s Scan) (names (list str))) -> Scan
+    (cond
+      ((null names) s)
+      ((or (equal (car names) "") (has (scan-seen s) (car names))) (add-obsolete s (cdr names)))
+      (t (add-obsolete (scan-with-seen (scan-with-obsolete s (cons (car names) (scan-obsolete s)))
+                         (put (scan-seen s) (car names) t))
+                       (cdr names)))))
+
+  ;; Merge one reply of the directory check into s.
+  (def- merge-round ((s Scan) (r rp/InspectReply)) -> Scan
+    (add-obsolete (make-scan (rp/inspectreply-required r) (scan-obsolete s) (scan-seen s)
+                             (if (fx> (rp/inspectreply-max-log r) (scan-max-log s)) (rp/inspectreply-max-log r)
+                               (scan-max-log s))
+                             (if (fx> (rp/inspectreply-max-ckpt r) (scan-max-ckpt s)) (rp/inspectreply-max-ckpt r)
+                               (scan-max-ckpt s))
+                             (rp/inspectreply-more r))
+                  (rp/inspectreply-obsolete r)))
+
+  ;; Prove the engine's suspects empty, one message a round, until it has none. Their number must fall below prev every
+  ;; round, which also bounds the rounds.
+  (def- (inspect-rounds !e) ((io (dh/CoreIo !e)) (nfiles i64) (body pr/Mv) (first bool) (prev i64) (s0 Scan))
+        -> (res/Result Scan i64) !e
+    (let-result ((r (rp/inspect-reply body first)))
+      (let* ((s (merge-round s0 r)) (sus (rp/inspectreply-suspects r)) (n (len sus)))
+        (cond
+          ((fx= n 0) (res/Ok s))
+          ((fx>= n prev) (res/Err (ds/ADM-CORRUPT)))
+          (t (match (rp/short-names sus (if (fx> n 32) 32 n))
+               ((res/None) (res/Err (ds/ADM-BAD-RECORD)))
+               ((res/Some names)
+                (let-result ((batch (fit-batch io names 256 nil))
+                             (proofs (prove-batch io batch nil))
+                             (next (dh/ask io (pr/OP-INSPECT) (rp/ask-suspects proofs nfiles))))
+                  (inspect-rounds io nfiles next nil n (add-obsolete s (firsts batch nil)))))))))))
+
+  ;; Names of a batch, in order.
+  (def- firsts ((xs (list (pair str i64))) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (firsts (cdr xs) (cons (car (car xs)) acc))))
+
+  ;; ---- Loading ----
+
+  ;; How a file reached the engine: mapped, in pieces, or whole, with its length and the engine's reply.
+  (data Loaded (LoadedMapped) (LoadedPieces) (LoadedWhole (bytes i64) (body pr/Mv)))
+
+  ;; The next listed log or the manifest bounds the replay. An ordinary open must replay through the next log's start
+  ;; minus one, or through the frontier in the last log. Only rescue may end early, without changing the end bound.
+  (def log-window ((salts (list dh/LogSalt)) (seq i64) (cut i64) (frontier i64) (rescue bool)) -> (? dh/LogWindow)
+    (cond
+      ((or (null salts) (fx< frontier 0)) nil)
+      ((not (fx= (dh/logsalt-seq (car salts)) seq)) (log-window (cdr salts) seq cut frontier rescue))
+      (t (let* ((s (car salts)) (end (dh/logsalt-end s)) (next (cdr salts)))
+           (if (null next)
+             (dh/make-logwindow seq (dh/logsalt-salt s) (dh/logsalt-first s) cut (if rescue -1 frontier)
+               (if (fx> end 0) end -1) (fx> end 0))
+             (let ((last (if (fx> (dh/logsalt-first (car next)) 0) (fx- (dh/logsalt-first (car next)) 1) 0)))
+               (dh/make-logwindow seq (dh/logsalt-salt s) (dh/logsalt-first s) cut (if rescue -1 last) last
+                 (and (fx> end 0) (fx= end last)))))))))
+
+  ;; Send bytes off.. of a file in pieces. Each piece must have the requested length.
+  (def- (send-pieces !e) ((io (dh/CoreIo !e)) (name str) (off i64) (total i64)
+                          (piece (fn (i64 i64) (res/Result str i64) !e)))
+      -> (res/Result Loaded i64) !e
+    (if (fx>= off total)
+      (res/Ok (LoadedPieces))
+      (let* ((left (fx- total off)) (want (if (fx> left (rp/PIECE-BYTES)) (rp/PIECE-BYTES) left)))
+        (let-result ((b (funcall piece off want))
+                     (_ (if (not (fx= (len b) want)) (res/Err (ds/ADM-CORRUPT)) (res/Ok t)))
+                     (_ (dh/ask io (pr/OP-LOAD-CHUNK) (rp/ask-load-chunk name off total b))))
+          (send-pieces io name (fx+ off (len b)) total piece)))))
+
+  ;; Send a file whose bytes are in memory, whole or in pieces.
+  (def- (send-bytes !e) ((io (dh/CoreIo !e)) (name str) (log bool) (final bool) (b str)) -> (res/Result Loaded i64) !e
+    (if (fx> (len b) (rp/PIECE-BYTES))
+      (send-pieces io name 0 (len b) (lambda ((off i64) (n i64))
+                                           -> (res/Result str i64) (res/Ok (sub b off (fx+ off n)))))
+      (let-result ((body (dh/ask io (pr/OP-LOAD) (rp/ask-load log name b final))))
+        (res/Ok (LoadedWhole (len b) body)))))
+
+  ;; Send a plaintext file of n bytes, reading a large one in pieces.
+  (def- (send-plain !e) ((io (dh/CoreIo !e)) (name str) (log bool) (final bool) (n i64)) -> (res/Result Loaded i64) !e
+    (if (fx> n (rp/PIECE-BYTES))
+      (send-pieces io name 0 n (lambda ((off i64) (k i64))
+                                     -> (res/Result str i64) (dh/checked-result (funcall (dh/coreio-read io) name off k))))
+      (let-result ((b (read-exact io name 0 n))) (send-bytes io name log final b))))
+
+  ;; Open a sealed file of n bytes and send its plaintext.
+  (def- (send-sealed !e) ((io (dh/CoreIo !e)) (sl (dh/SealIo !e)) (p OpenPlan) (name str) (final bool) (kind i64)
+                          (n i64) (rescue bool))
+      -> (res/Result Loaded i64) !e
+    (let ((log (string-eq-at name 0 "log-")) (sel (openplan-sel p)) (bad (ds/ADM-CORRUPT)))
+      (if (and (not log) (fx= kind 0))
+        (res/Err bad)
+        (let-result ((ct (read-exact io name 0 n))
+                     (pt (if log
+                           (let ((w (log-window (openplan-salts p) (log-seq-prefix name) (rp/selectreply-cut sel)
+                                      (rp/selectreply-frontier sel) rescue)))
+                             (if (null w) (res/Err bad) (dh/checked-result (funcall (dh/sealio-open-log sl) ct w))))
+                           (dh/checked-result (funcall (dh/sealio-open-segment sl) kind name ct)))))
+          (if (if log
+                (fx> (len pt) (pr/ADMQ-MAX-BYTES))
+                (or (fx< (len pt) (sg/ADMS-MIN-BYTES)) (fx> (len pt) (sg/ADMS-MAX-FILE-BYTES))
+                  (not (string-eq-at pt 0 "ADMS"))
+                    (not (fx= (bytes-u32-at pt 4) (sg/ADMS-VERSION)))))
+            (res/Err bad)
+            (send-bytes io name log final pt))))))
+
+  ;; Size of a file, which may not pass max.
+  (def- (size-within !e) ((io (dh/CoreIo !e)) (name str) (max i64)) -> (res/Result i64 i64) !e
+    (let-result ((n (dh/checked-result (funcall (dh/coreio-size io) name))))
+      (if (or (fx< n 0) (fx> n max)) (res/Err (ds/ADM-CORRUPT)) (res/Ok n))))
+
+  ;; Send a plaintext file of unknown size: in one short read when it is small.
+  (def- (send-small-first !e) ((io (dh/CoreIo !e)) (name str) (log bool) (final bool) (max i64))
+        -> (res/Result Loaded i64) !e
+    (match (funcall (dh/coreio-read-small io) name max)
+      ((dh/SmallAll b) (if (fx> (len b) max) (res/Err (ds/ADM-CORRUPT)) (send-bytes io name log final b)))
+      ((dh/SmallSize n) (if (or (fx< n 0) (fx> n max)) (res/Err (ds/ADM-CORRUPT)) (send-plain io name log final n)))
+      ((dh/SmallBusy) (let-result ((n (size-within io name max))) (send-plain io name log final n)))
+      ((dh/SmallFail s) (res/Err (ds/fail-st s)))))
+
+  ;; Give one engine file to the engine. Plaintext mapping follows the same rules for ordinary opens and rescue.
+  (def- (load-file !e) ((io (dh/CoreIo !e)) (p OpenPlan) (name str) (final bool) (mapped i64) (rescue bool))
+        -> (res/Result Loaded i64) !e
+    (let* ((sl (dh/coreio-seal io)) (log (string-eq-at name 0 "log-"))
+           (row (if log nil (get (rp/selectreply-segs (openplan-sel p)) name)))
+           (kind (cond ((equal name "genesis.adms") (sg/SEG-KIND-GENESIS)) ((null row) 0)
+                   (t (car row)))) (known (if (null row) 0 (cdr row)))
+           (lp (bg/load-policy (not (null sl)) log kind (openplan-feat p))) (max (bg/loadpolicy-max-raw lp)))
+      (cond
+        (sl (let-result ((n (size-within io name max))) (send-sealed io sl p name final kind n rescue)))
+        ((not (and (openplan-mmap p) (not log) (fx< mapped 448)
+                (or (fx= kind (sg/SEG-KIND-ROWS)) (fx= kind (sg/SEG-KIND-SEARCH)))))
+         (send-small-first io name log final max))
+        (t (let-result ((n (if (fx= known 0) (size-within io name max) (res/Ok known)))
+                        (done (if (or (fx< n (sg/ADMS-MIN-BYTES)) (fx> n max))
+                                (res/Ok nil)
+                                (dh/checked-result
+                                  (funcall (dh/coreio-attach io) name n
+                                    (if (bg/loadpolicy-v2 lp) (fx+ kind 256) kind) nil)))))
+             (cond
+               (done (res/Ok (LoadedMapped)))
+               ((fx= known 0) (send-plain io name log final n))
+               (t (send-small-first io name log final max))))))))
+
+  ;; What loading learned: the last LSN replayed and the size of the active log if it was sent whole.
+  (struct LoadEnd (lsn i64) (active-bytes i64))
+
+  ;; Load names in order. The last one ends the load, by itself when it is sent whole.
+  (def- (load-all !e) ((io (dh/CoreIo !e)) (p OpenPlan) (names (list str)) (mapped i64) (acc LoadEnd) (rescue bool))
+        -> (res/Result LoadEnd i64) !e
+    (if (null names)
+      (res/Ok acc)
+      (let ((name (car names)) (final (null (cdr names))))
+        (let-result ((l (load-file io p name final mapped rescue)))
+          (match l
+            ((LoadedWhole n body)
+             (let*
+               ((act (if (and (string-eq-at name 0 "log-")
+                           (fx= (log-seq-prefix name) (rp/selectreply-active (openplan-sel p)))) n
+                             (loadend-active-bytes acc)))
+                    (lsn (if final (rp/load-reply body) nil)))
+               (load-all io p (cdr names) mapped (make-loadend (if (null lsn) (loadend-lsn acc) lsn) act) rescue)))
+            (_ (if final
+                 (let-result ((body (dh/ask io (pr/OP-LOAD) (rp/ask-load-done))))
+                   (let ((lsn (rp/load-reply body)))
+                     (res/Ok (if (null lsn) acc (make-loadend lsn (loadend-active-bytes acc))))))
+                 (load-all io p (cdr names) (match l ((LoadedMapped) (fx+ mapped 1)) (_ mapped)) acc rescue))))))))
+
+  ;; ---- Ending the open ----
+
+  ;; True iff nothing is left to recover, so the new log can wait for the first write: one empty active log right above
+  ;; the checkpoint, nothing to delete, and a manifest past its first generation.
+  (def open-can-defer-p ((p OpenPlan) (s-obsolete bool) (more bool) (seq i64) (lsn i64) (active-bytes i64)
+                         (sealed bool)) -> bool
+    (let* ((sel (openplan-sel p)) (cut (rp/selectreply-cut sel)) (max (sl/DBM-U60-MAX)))
+      (and (openplan-writable p) (openplan-clean p) (not sealed) (not s-obsolete) (not more)
+           (fx>= (rp/selectreply-gen sel) 2) (fx< (rp/selectreply-gen sel) max) (fx= (rp/selectreply-log-count sel) 1)
+           (fx>= cut 0) (fx< cut max) (fx<= seq max) (fx= (rp/selectreply-frontier sel) cut) (fx= lsn cut)
+           (fx= (rp/selectreply-first-lsn sel) (fx+ cut 1)) (fx= active-bytes (lg/ADML-HEADER-BYTES)))))
+
+  ;; End the open in the engine with a nonce, which only a writable open needs to be random.
+  (def- (end-now !e) ((io (dh/CoreIo !e)) (writable bool) (seq i64)) -> (res/Result pr/Mv i64) !e
+    (let-result ((nonce (if writable (dh/checked-result (funcall (dh/coreio-random io) 8))
+                          (res/Ok (strbuf-to-str (strbuf-push-u64! (strbuf-new 8) 0))))))
+      (dh/ask io (pr/OP-OPEN-END) (rp/ask-open-end seq nonce))))
+
+  ;; End the open in the engine for next log seq. The reply says whether the start of the log was deferred.
+  (def- (end-open !e) ((io (dh/CoreIo !e)) (writable bool) (defer bool) (seq i64))
+        -> (res/Result (pair bool pr/Mv) i64) !e
+    (if (not defer)
+      (let-result ((b (end-now io writable seq))) (res/Ok (cons nil b)))
+      (match (dh/ask io (pr/OP-OPEN-END) (rp/ask-open-end-deferred seq))
+        ((res/Ok b) (res/Ok (cons t b)))
+        ((res/Err e) (if (fx= e (ds/ADM-BUSY)) (let-result ((b (end-now io writable seq))) (res/Ok (cons nil b)))
+                       (res/Err e))))))
+
+  ;; An engine's end of the open that starts no log: read-only, or deferred to the first write.
+  (def- quiet-end ((p OpenPlan) (s Scan) (r rp/OpenEndReply) (lsn i64) (deferred i64)) -> Opened
+    (let* ((sel (openplan-sel p)) (a (if (fx> (rp/selectreply-active sel) 0) (rp/selectreply-active sel) 1)))
+      (make-opened a (log-name a) (if (fx> deferred 0) (fx+ deferred 1) (fx+ a 1)) deferred (rp/selectreply-gen sel)
+        (openplan-salts p)
+                   lsn (fx+ (scan-max-ckpt s) 1) (and (openplan-writable p) (rp/openendreply-writable r))
+                   (rp/openendreply-degraded r) (rp/openendreply-fence r) nil (scan-more s))))
+
+  ;; File name of log seq.
+  (def- log-name ((seq i64)) -> str (sl/dbm-cat3 "log-" (rc/u60-to-dec seq) ".adml"))
+
+  ;; Start the new log now, publish it, and delete what the open found obsolete.
+  (def- (start-log !e) ((io (dh/CoreIo !e)) (p OpenPlan) (s0 Scan) (r rp/OpenEndReply) (lsn i64))
+        -> (res/Result Opened i64) !e
+    (let ((seq (log-seq-prefix (rp/openendreply-name r))) (sel (openplan-sel p)))
+      (let-result ((d (rot/rotate-open io (rot/make-wallog (openplan-flush p) (rp/selectreply-gen sel)
+                                            (openplan-salts p)) r seq))
+                   (body (dh/ask io (pr/OP-MANIFEST-PUBLISHED) (rp/ask-gen (rot/rotated-gen d)))))
+        (let* ((s (add-obsolete s0 (rp/published-reply body))) (name (rot/rotated-name d))
+               (any (or (scan-obsolete s) (scan-more s)))
+               (g (if any (dh/reclaim-obsolete io name (reverse (scan-obsolete s))) (dh/make-reclaim nil 0)))
+               (more (or (scan-more s) (not (null (dh/reclaim-kept g))))))
+          (let-result ((_ (if any (dh/ask io (pr/OP-MAINTAIN) (rp/ask-reclaimed (dh/reclaim-freed g) more))
+                            (res/Ok (pr/MvNull)))))
+            (res/Ok (make-opened seq name (fx+ seq 1) 0 (rot/rotated-gen d) (rot/rotated-salts d) lsn
+                                 (fx+ (scan-max-ckpt s) 1) t (rp/openendreply-degraded r) (rp/openendreply-fence r)
+                                 (dh/reclaim-kept g) more)))))))
+
+  ;; Act on the engine's end of the open. A writable reply must name a new log unless its start was deferred.
+  (def- (finish !e) ((io (dh/CoreIo !e)) (p OpenPlan) (s Scan) (r rp/OpenEndReply) (lsn i64) (deferred i64))
+        -> (res/Result Opened i64) !e
+    (let ((name (rp/openendreply-name r)) (slot (rp/openendreply-slot r)) (man (rp/openendreply-manifest r)))
+      (cond
+        ((not (rp/openendreply-ok r)) (res/Err (ds/ADM-BAD-RECORD)))
+        ((not (rp/openendreply-writable r)) (res/Ok (quiet-end p s r lsn 0)))
+        ((and (fx> deferred 0) (not (rp/openendreply-fence r)) (fx= slot -1) (equal man "") (equal name ""))
+         (res/Ok (quiet-end p s r lsn deferred)))
+        ((or (not (openplan-writable p)) (not (or (fx= slot 0) (fx= slot 1))) (not (fx= (len man) (sg/ADMN-SLOT-BYTES)))
+             (fx< (log-seq-prefix name) 1))
+         (res/Err (ds/ADM-BAD-RECORD)))
+        (t (start-log io p s r lsn)))))
+
+  ;; Recover the database: check the directory, prove unlisted logs empty, install definitions, load every file, and end
+  ;; the open. Nothing is written before the engine has accepted all of it.
+  (def- (run-open !e) ((io (dh/CoreIo !e)) (p OpenPlan) (files (list str)) (rescue bool))
+      -> (res/Result Opened i64) !e
+    (let* ((n (len files)) (act (rp/selectreply-active (openplan-sel p))) (a (if (fx> act 0) act 0)))
+      (if (fx> n (MAX-FILES))
+        (res/Err (ds/ADM-CAPACITY))
+        (let-result ((first (dh/ask io (pr/OP-INSPECT) (rp/ask-inspect files)))
+                     (s (inspect-rounds io n first t 4294967295 (make-scan nil nil (map) a 0 nil)))
+                     (_ (let ((d (openplan-defs p)))
+                          (if (null d) (res/Ok (pr/MvNull)) (dh/ask io (pr/OP-OPEN-DEFS) d))))
+                     (l (load-all io p (scan-required s) 0 (make-loadend 0 0) rescue))
+                     (_ (dh/when-ok (if (or (fx> (scan-max-log s) (NUMBER-MAX)) (fx> (scan-max-ckpt s) (NUMBER-MAX)))
+                                      (ds/ADM-CORRUPT)
+                                      (ds/ADM-OK))
+                                    t)))
+          (let* ((seq (if (fx> (scan-max-log s) 0) (fx+ (scan-max-log s) 1) 2)) (lsn (loadend-lsn l))
+                 (defer (open-can-defer-p p (not (null (scan-obsolete s))) (scan-more s) seq lsn
+                          (loadend-active-bytes l)
+                                          (not (null (dh/coreio-seal io))))))
+            (let-result ((e (end-open io (openplan-writable p) defer seq))
+                         (o (finish io p s (rp/open-end-reply (cdr e)) lsn (if (car e) seq 0))))
+              (if (and (openplan-require-writable p) (not (opened-writable o))) (res/Err (ds/ADM-DUR-UNAVAILABLE))
+                (res/Ok o))))))))
+
+  ;; Recover an ordinary open after the engine accepts OP-OPEN-BEGIN.
+  (def (open-run !e) ((io (dh/CoreIo !e)) (p OpenPlan) (files (list str))) -> (res/Result Opened i64) !e
+    (if (fx< (rp/selectreply-frontier (openplan-sel p)) 0)
+      (res/Err (ds/ADM-BAD-RECORD))
+      (run-open io p files nil)))
+
+  ;; Recover read-only after OP-OPEN-BEGIN with verify mode 3. The engine replays through the first gap.
+  (def (open-run-rescue !e) ((io (dh/CoreIo !e)) (p OpenPlan) (files (list str))) -> (res/Result Opened i64) !e
+    (if (openplan-require-writable p)
+      (res/Err (ds/ADM-BAD-ARG))
+      (run-open io (openplan-with-writable p nil) files t))))

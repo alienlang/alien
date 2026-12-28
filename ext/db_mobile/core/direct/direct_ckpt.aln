@@ -1,0 +1,269 @@
+;;; Checkpoint files of an AlienDB Mobile database, written and proved in plain sequence (pure, --caps none
+;;; --strict-types). Replaces the resumable walkers adm_s_ckpt_persist_walk and adm_s_ckpt_rb_walk (with its ADRS walker),
+;;; and the request loops that ran them. The caller still owns the last cancel check, OP-WRITTEN, and the manifest.
+(module direct_ckpt
+  (export CkptPlan ckptplan-fmt ckpt-plan ckpt-persist verify-readback sealed-inner-ok-p)
+
+  (import macros :only (let-result))
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.recover :as rc)
+  (import direct_state :as ds)
+  (import direct_host :as dh)
+  (import direct_reply :as rp)
+
+  ;; What to persist: the engine's reply, the manifest rows of its row and register segments, whether to flush, how many
+  ;; files are mapped (nil when segments are not mapped), the row segment format, and the salts of a sealed database.
+  (struct CkptPlan (reply rp/CkptReply) (seg sg/SegEntry) (reg (? sg/SegEntry)) (flush bool) (mapped (? i64)) (fmt i64)
+    (salts (list dh/LogSalt)))
+
+  ;; Row of the manifest for file name if it has the given segment kind, or nil.
+  (def- row-of ((m sg/Manifest) (name str) (kind i64)) -> (? sg/SegEntry)
+    (let ((e (rc/find-seg-by-name (sg/manifest-segs m) name))) (if (and e (fx= (sg/segentry-kind e) kind)) e nil)))
+
+  ;; Plan a checkpoint from its reply, or nil when its manifest doesn't list the new segments.
+  (def ckpt-plan ((r rp/CkptReply) (flush bool) (mapped (? i64)) (salts (list dh/LogSalt))) -> (? CkptPlan)
+    (match (sg/admn-decode (rp/ckptreply-manifest r))
+      ((res/Err _) nil)
+      ((res/Ok m)
+       (let* ((e (row-of m (rp/ckptreply-seg r) (sg/SEG-KIND-ROWS))) (reg (rp/ckptreply-reg r))
+              (re (if (null reg) nil (row-of m (car reg) (sg/SEG-KIND-REGISTERS)))))
+         (if (or (null e) (and reg (null re)))
+           nil
+           (make-ckptplan r e re flush mapped (if (fx= (fxand (sg/manifest-feat-flags m) (sg/ADMN-FEAT-ADMS-V2)) 0) 1
+                                                2) salts))))))
+
+  ;; BUSY when the checkpoint was asked to stop, else ADM-OK.
+  (def- (go-on !e) ((io (dh/CoreIo !e))) -> i64 !e
+    (if (funcall (dh/coreio-cancelled io)) (ds/ADM-BUSY) (ds/ADM-OK)))
+
+  ;; Flush a file if the database keeps any durability.
+  (def- (flush-if !e) ((io (dh/CoreIo !e)) (flush bool) (name str)) -> i64 !e
+    (if flush (funcall (dh/coreio-flush io) name) (ds/ADM-OK)))
+
+  ;; Read a checkpoint file from the engine piece by piece, checking for a cancel before each one. take folds every
+  ;; nonempty piece and its offset into acc, and ends the read with its own error.
+  (def- (stream a !e) ((io (dh/CoreIo !e)) (name str) (max i64) (off i64) (want i64) (acc a)
+                       (take (fn (a i64 str) (res/Result a i64) !e))) -> (res/Result (pair i64 a) i64) !e
+    (let-result ((_ (dh/when-ok (go-on io) t))
+                 (body (dh/ask io (pr/OP-CHECKPOINT-READ-CHUNK) (rp/ask-chunk name off))))
+      (let ((c (rp/chunk-reply body want off max)))
+        (if (null c)
+          (res/Err (ds/ADM-BAD-RECORD))
+          (let* ((b (rp/chunk-bytes c)) (total (rp/chunk-total c)) (end (fx+ off (len b))))
+            (let-result ((next (if (equal b "") (res/Ok acc) (funcall take acc off b))))
+              (cond
+                ((not (rp/chunk-done c)) (stream io name max end total next take))
+                ((fx= end total) (res/Ok (cons end next)))
+                (t (res/Err (ds/ADM-BAD-RECORD))))))))))
+
+  ;; A new plaintext file that does not read back as written is a failed write: the manifest still names the old files, so
+  ;; the database itself is not corrupt.
+  (def- unwritten ((st i64)) -> i64 (if (fx= st (ds/ADM-CORRUPT)) (ds/ADM-PERSIST-FAILED) st))
+
+  ;; Write one plaintext file, whole or piece by piece, then flush and close it. Returns its length.
+  (def- (write-plain !e) ((io (dh/CoreIo !e)) (flush bool) (name str) (bytes str)) -> (res/Result i64 i64) !e
+    (let-result ((n (if (equal bytes "")
+                      (res/result-map (stream io name (sg/ADMS-V2-MAX-FILE-BYTES) 0 -1 t
+                                              (lambda ((_a bool) (off i64) (b str)) -> (res/Result bool i64)
+                                                (dh/when-ok (funcall (dh/coreio-write io) name off b) t)))
+                                      (lambda ((r (pair i64 bool))) -> i64 (car r)))
+                      (dh/when-ok (unwritten (funcall (dh/coreio-write io) name 0 bytes)) (len bytes)))))
+      (dh/when-ok (unwritten (ds/try-ok (flush-if io flush name) (funcall (dh/coreio-close io) name))) n)))
+
+  ;; Prove the written row segment of n bytes: hand it to the engine as a mapping, or read it back.
+  (def- (prove-seg !e) ((io (dh/CoreIo !e)) (p CkptPlan) (n i64)) -> i64 !e
+    (let ((name (sg/segentry-name (ckptplan-seg p))) (mapped (ckptplan-mapped p)))
+      (cond
+        ((null mapped) (unwritten (verify-readback io (ckptplan-seg p) (ckptplan-fmt p))))
+        ((or (fx< n (sg/ADMS-MIN-BYTES)) (fx> n (sg/ADMS-V2-MAX-FILE-BYTES))) (ds/ADM-PERSIST-FAILED))
+        ((fx>= mapped 448) (ds/ADM-CAPACITY))
+        (t (match (funcall (dh/coreio-attach io) name n (if (fx= (ckptplan-fmt p) 2) 258 2) t)
+             ((res/Ok attached) (if attached (ds/ADM-OK) (ds/ADM-CAPACITY)))
+             ((res/Err s) (unwritten (ds/fail-st s))))))))
+
+  ;; Persist a plaintext checkpoint: row segment, register segment (proved at once), proof of the row segment, new log.
+  (def- (persist-plain !e) ((io (dh/CoreIo !e)) (p CkptPlan)) -> i64 !e
+    (let* ((r (ckptplan-reply p)) (fl (ckptplan-flush p)) (reg (rp/ckptreply-reg r)) (log (rp/ckptreply-new-log r))
+           (re (ckptplan-reg p)))
+      (match (write-plain io fl (rp/ckptreply-seg r) (rp/ckptreply-seg-bytes r))
+        ((res/Err s) s)
+        ((res/Ok n)
+         (ds/try-ok (go-on io)
+           (ds/try-ok (if (or (null reg) (null re))
+                        (ds/ADM-OK)
+                        (match (write-plain io fl (car reg) (cdr reg))
+                          ((res/Err s) s)
+                          ((res/Ok _) (unwritten (verify-readback io re 1)))))
+             (ds/try-ok (go-on io)
+               (ds/try-ok (prove-seg io p n)
+                 (if (null log)
+                   (ds/ADM-OK)
+                   (unwritten (ds/try-ok (funcall (dh/coreio-write io) (car log) 0 (cdr log))
+                                (flush-if io fl (car log)))))))))))))
+
+  ;; Collect the pieces of a sealed database's segment, which must never reach a file in plaintext.
+  (def- (stream-text !e) ((io (dh/CoreIo !e)) (name str)) -> (res/Result str i64) !e
+    (res/result-map (stream io name (sg/ADMS-MAX-FILE-BYTES) 0 -1 nil
+                            (lambda ((acc (list str)) (_off i64) (b str)) -> (res/Result (list str) i64)
+                              (res/Ok (cons b acc))))
+                    (lambda ((r (pair i64 (list str)))) -> str (join-parts (reverse (cdr r)) (strbuf-new (car r))))))
+
+  ;; Join parts in order.
+  (def- join-parts ((parts (list str)) (sb !strbuf)) -> str
+    (if (null parts) (strbuf-to-str sb) (join-parts (cdr parts) (strbuf-push-str! sb (car parts)))))
+
+  ;; Seal one segment, write it, and prove that the file opens to the same plaintext.
+  (def- (write-sealed !e) ((io (dh/CoreIo !e)) (sl (dh/SealIo !e)) (flush bool) (e sg/SegEntry) (bytes str))
+      -> (res/Result bool i64) !e
+    (let ((name (sg/segentry-name e)) (kind (sg/segentry-kind e)))
+      (let-result ((plain (if (equal bytes "") (stream-text io name) (res/Ok bytes)))
+                   (_ (proved (sealed-inner-ok-p plain e)))
+                   (ct (dh/checked-result (funcall (dh/sealio-segment sl) kind name plain)))
+                   (_ (dh/when-ok (ds/try-ok (funcall (dh/coreio-write io) name 0 ct) (flush-if io flush name)) t))
+                   (n (dh/checked-result (funcall (dh/coreio-size io) name)))
+                   (_ (proved (and (fx= n (len ct)) (fx> n 0) (fx<= n 67371192))))
+                   (back (dh/checked-result (funcall (dh/coreio-read io) name 0 n)))
+                   (_ (proved (fx= (len back) n)))
+                   (again (dh/checked-result (funcall (dh/sealio-open-segment sl) kind name back))))
+        (proved (sealed-inner-ok-p again e)))))
+
+  ;; CORRUPT unless ok holds.
+  (def- proved ((ok bool)) -> (res/Result bool i64) (dh/when-ok (if ok (ds/ADM-OK) (ds/ADM-CORRUPT)) t))
+
+  ;; Persist a sealed checkpoint and return its sealed manifest.
+  (def- (persist-sealed !e) ((io (dh/CoreIo !e)) (sl (dh/SealIo !e)) (p CkptPlan)) -> (res/Result str i64) !e
+    (let* ((r (ckptplan-reply p)) (fl (ckptplan-flush p)) (reg (rp/ckptreply-reg r)) (re (ckptplan-reg p)))
+      (if (rp/ckptreply-new-log r)
+        (res/Err (ds/ADM-BAD-RECORD))
+        (let-result ((_ (write-sealed io sl fl (ckptplan-seg p) (rp/ckptreply-seg-bytes r)))
+                     (_ (dh/when-ok (go-on io) t))
+                     (_ (if (or (null reg) (null re)) (res/Ok t) (write-sealed io sl fl re (cdr reg)))))
+          (dh/checked-result (funcall (dh/sealio-manifest sl) (rp/ckptreply-manifest r) (ckptplan-salts p)))))))
+
+  ;; Write and prove every file of a checkpoint. Returns the manifest to publish, which is sealed for a sealed database.
+  ;; On an error nothing refers to the new files yet, and the caller abandons and deletes them.
+  (def (ckpt-persist !e) ((io (dh/CoreIo !e)) (p CkptPlan)) -> (res/Result str i64) !e
+    (let ((go (go-on io)) (sl (dh/coreio-seal io)))
+      (cond
+        ((not (fx= go 0)) (res/Err go))
+        ((null sl) (dh/when-ok (persist-plain io p) (rp/ckptreply-manifest (ckptplan-reply p))))
+        (t (persist-sealed io sl p)))))
+
+  ;; ---- Readback ----
+
+  ;; Reads exactly n bytes at an offset of the segment under test, or answers nil.
+  (type (Reader !e) (fn (i64 i64) (? str) !e))
+
+  ;; Read the segment that row e lists back from its file in 64 KiB pieces and check format fmt, length, every CRC, and,
+  ;; for rows, the ADRS v2 structure. Anything else is CORRUPT.
+  (def (verify-readback !e) ((io (dh/CoreIo !e)) (e sg/SegEntry) (fmt i64)) -> i64 !e
+    (let ((f (funcall (dh/coreio-open-readback io) (sg/segentry-name e))))
+      (if (null f)
+        (ds/ADM-CORRUPT)
+        (let ((want (sg/segentry-length e)) (read (dh/readback-read f)))
+          (defer (funcall (dh/readback-close f)))
+          (if (and (fx= (dh/readback-size f) want)
+                   (verify-file (lambda ((off i64) (k i64)) -> (? str)
+                                  (match (funcall read off k)
+                                    ((res/Ok b) (if (fx= (len b) k) b nil))
+                                    ((res/Err _) nil)))
+                                e fmt)
+                   (match (funcall read want 1)
+                     ((res/Ok b) (fx= (len b) 0))
+                     ((res/Err _) nil)))
+            (ds/ADM-OK)
+            (ds/ADM-CORRUPT))))))
+
+  ;; True iff plaintext b is the whole segment that row e lists. Sealed segments keep the ADMS v1 form.
+  (def sealed-inner-ok-p ((b str) (e sg/SegEntry)) -> bool
+    (and (fx= (len b) (sg/segentry-length e))
+         (verify-file (lambda ((off i64) (k i64)) -> (? str) (if (fx> k (fx- (len b) off)) nil (sub b off (fx+ off k))))
+                      e (sg/ADMS-VERSION))))
+
+  ;; Check the header, then the payload in the way of its format, then the row structure.
+  (def- (verify-file !e) ((rd (Reader !e)) (e sg/SegEntry) (fmt i64)) -> bool !e
+    (let* ((n (sg/segentry-length e)) (want (sg/segentry-crc32c e))
+           (hdr (if (or (fx< n (sg/ADMS-MIN-BYTES)) (fx> n (sg/ADMS-V2-MAX-FILE-BYTES))) nil (funcall rd 0 80))))
+      (if (or (null hdr) (not (fx= (bytes-u32-at hdr 4) fmt)))
+        nil
+        (match (sg/adms-header-decode hdr)
+          ((res/Err _) nil)
+          ((res/Ok h)
+           (let ((pay (sg/segheader-payload-len h)) (kind (sg/segheader-kind h)) (crc (crc32c-str 0 hdr 0 80)))
+             (and (fx= kind (sg/segentry-kind e))
+                  (if (fx= fmt (sg/ADMS-V2-VERSION))
+                    (and (fx= n (sg/adms-v2-file-len pay)) (verify-v2 rd pay crc want))
+                    (and (fx= n (fx+ pay (sg/ADMS-MIN-BYTES))) (verify-v1 rd 0 pay crc want)))
+                  (or (not (fx= kind (sg/SEG-KIND-ROWS))) (verify-rows rd pay)))))))))
+
+  ;; Continue the CRC of a v1 file over its payload from cur, then compare it with the trailer and the manifest.
+  (def- (verify-v1 !e) ((rd (Reader !e)) (cur i64) (pay i64) (crc i64) (want i64)) -> bool !e
+    (if (fx>= cur pay)
+      (let ((tail (funcall rd (fx+ 80 pay) 4))) (and tail (fx= crc (bytes-u32-at tail 0)) (fx= crc want)))
+      (let* ((k (if (fx> (fx- pay cur) 65536) 65536 (fx- pay cur))) (b (funcall rd (fx+ 80 cur) k)))
+        (and b (verify-v1 rd (fx+ cur k) pay (crc32c-str crc b 0 k) want)))))
+
+  ;; Check the footer of a v2 file against the manifest, then every payload block against the footer.
+  (def- (verify-v2 !e) ((rd (Reader !e)) (pay i64) (crc i64) (want i64)) -> bool !e
+    (let* ((nb (sg/adms-v2-block-count pay)) (fl (fx+ 20 (fx* 4 nb))) (ft (funcall rd (fx+ 80 pay) fl)))
+      (and ft (string-eq-at ft 0 "ADMB") (fx= (bytes-u32-at ft 4) 65536) (fx= (bytes-u32-at ft 8) nb)
+           (fx= (bytes-u32-at ft 12) 0) (fx= (bytes-u32-at ft (fx- fl 4)) want)
+           (fx= (crc32c-str crc ft 0 (fx- fl 4)) want) (verify-blocks rd ft pay 0 nb))))
+
+  ;; Compare blocks b..nb with the CRC table of footer ft.
+  (def- (verify-blocks !e) ((rd (Reader !e)) (ft str) (pay i64) (b i64) (nb i64)) -> bool !e
+    (or (fx>= b nb)
+        (let* ((off (fx* b 65536)) (k (if (fx> (fx- pay off) 65536) 65536 (fx- pay off)))
+               (d (funcall rd (fx+ 80 off) k)))
+          (and d (fx= (crc32c-str 0 d 0 k) (bytes-u32-at ft (fx+ 16 (fx* 4 b))))
+               (verify-blocks rd ft pay (fx+ b 1) nb)))))
+
+  ;; Check the ADRS v2 payload of pay bytes: header, embedded schema tag, then each table in turn.
+  (def- (verify-rows !e) ((rd (Reader !e)) (pay i64)) -> bool !e
+    (let ((h (if (fx< pay 32) nil (funcall rd 80 32))))
+      (and h (string-eq-at h 0 "ADRS") (fx= (bytes-u32-at h 4) 2) (string-eq-at h 24 "ADSC") (fx= (bytes-u32-at h 28) 1)
+           (let* ((nt (bytes-u32-at h 8)) (dir (bytes-u32-at h 12)) (rows (bytes-u32-at h 16)) (sl (bytes-u32-at h 20)))
+             (and (fx<= nt 256) (fx>= sl 14) (fx= dir (fx+ 24 sl)) (fx= rows (fx+ dir (fx* 24 nt))) (fx<= rows pay)
+                  (verify-tables rd pay dir nt 0 rows))))))
+
+  ;; Check tables tid.. of the directory at dir. Table ids rise, and each table starts where the last one ended.
+  (def- (verify-tables !e) ((rd (Reader !e)) (pay i64) (dir i64) (left i64) (tid i64) (at0 i64)) -> bool !e
+    (if (fx= left 0)
+      (fx= at0 pay)
+      (let ((d (funcall rd (fx+ 80 dir) 24)))
+        (and d (let* ((id (sg/read-u60 d 0)) (nr (bytes-u32-at d 8)) (pk (bytes-u32-at d 12)) (offs (bytes-u32-at d 16))
+                      (end (bytes-u32-at d 20)) (data (fx+ offs (fx* 4 (fx+ nr 1)))))
+                 (and (fx> id tid) (fx<= id 2147483647) (fx<= nr 1000000) (fx= pk at0) (fx= offs (fx+ pk (fx* 8 nr)))
+                      (fx<= data end) (fx<= end pay) (fx>= (fx- end data) (fx* 2 nr))
+                      (verify-keys rd pk nr nil)
+                      (verify-offsets rd offs (fx+ nr 1) data end -1)
+                      (verify-tables rd pay (fx+ dir 24) (fx- left 1) id end)))))))
+
+  ;; Check that n primary keys at off rise, reading 8192 at a time.
+  (def- (verify-keys !e) ((rd (Reader !e)) (off i64) (n i64) (prev (? i64))) -> bool !e
+    (or (fx= n 0)
+        (let* ((k (if (fx> n 8192) 8192 n)) (b (funcall rd (fx+ 80 off) (fx* 8 k))))
+          (and b (let ((last (last-key b 0 k prev)))
+                   (and last (verify-keys rd (fx+ off (fx* 8 k)) (fx- n k) last)))))))
+
+  ;; Last of the rising keys b[i..k), or nil when one does not rise or leaves the key range.
+  (def- last-key ((b str) (i i64) (k i64) (prev (? i64))) -> (? i64)
+    (if (fx= i k)
+      prev
+      (let ((v (bytes-i64-at b (fx* 8 i)))) (if (and (fixnump v) (or (null prev) (fx> v prev)))
+                                              (last-key b (fx+ i 1) k v) nil))))
+
+  ;; Check that n row offsets at off never fall, start at data, and end at end, reading 16384 at a time.
+  (def- (verify-offsets !e) ((rd (Reader !e)) (off i64) (n i64) (data i64) (end i64) (prev i64)) -> bool !e
+    (if (fx= n 0)
+      (fx= prev end)
+      (let* ((k (if (fx> n 16384) 16384 n)) (b (funcall rd (fx+ 80 off) (fx* 4 k))))
+        (and b (or (fx>= prev 0) (fx= (bytes-u32-at b 0) data))
+             (let ((last (last-offset b 0 k prev)))
+               (and (fx>= last 0) (verify-offsets rd (fx+ off (fx* 4 k)) (fx- n k) data end last)))))))
+
+  ;; Last of the offsets b[i..k), or -1 when one falls.
+  (def- last-offset ((b str) (i i64) (k i64) (prev i64)) -> i64
+    (if (fx= i k) prev (let ((v (bytes-u32-at b (fx* 4 i)))) (if (fx< v prev) -1 (last-offset b (fx+ i 1) k v))))))

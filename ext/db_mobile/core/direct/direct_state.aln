@@ -1,0 +1,262 @@
+;;; Host status codes, checkpoint gate, and live handle table for AlienDB Mobile (pure, --caps none --strict-types).
+;;; Replaces the packed-word leaves adm_s_ckpt_state_op, adm_s_rotate_err_is_fatal, and adm_s_rw_fatal with typed values,
+;;; and gives the direct host one table for handle lifecycle, trap drain, and isolation between databases.
+(module direct_state
+  (export
+    ADM-OK ADM-BAD-ARG ADM-BAD-RECORD ADM-NOT-FOUND ADM-EXISTS ADM-LOCKED ADM-CORRUPT ADM-PERSIST-FAILED
+    ADM-DUR-UNAVAILABLE ADM-DUR-DEGRADED ADM-QUOTA-FULL ADM-CAPACITY ADM-UNSUP-PLATFORM ADM-POISONED
+    ADM-UNKNOWN-OUTCOME ADM-DUR-LOST ADM-IO ADM-UNSUP-PROFILE ADM-AUTH-FAILED ADM-WRONG-KEY ADM-BUSY
+    ADM-UNMAP-FAILED
+    try-ok fail-st fatal-status-p admr->adm vec-admr->adm abi->adm seal->adm
+    CkptGate ckptgate-cancel ckptgate-publish gate-new gate-word gate-from-word gate-request-cancel
+    gate-consume-cancel gate-enter-publish gate-leave-publish
+    DbState DbLive DbClosing DbDraining DbDrained DbClosed DbPoisoned db-state-code MAX-LIVE-DBS
+    HandleTable HandleRow handlerow-state handlerow-db handles-new handles-open handles-get handles-update
+    handles-poison handles-check-live handles-drain handles-drained handles-begin-close handles-end-close
+    handles-count)
+
+  ;; AdmStatus codes of the public C ABI (ext/db_mobile/core/adm_types.h).
+  (def ADM-OK () -> i64 0)
+  ;; Invalid argument.
+  (def ADM-BAD-ARG () -> i64 -1)
+  ;; A reply or record this host cannot read.
+  (def ADM-BAD-RECORD () -> i64 -2)
+  ;; Missing database, file, or row.
+  (def ADM-NOT-FOUND () -> i64 -3)
+  ;; The database already exists.
+  (def ADM-EXISTS () -> i64 -4)
+  ;; Held by another owner.
+  (def ADM-LOCKED () -> i64 -5)
+  ;; Stored bytes are proven bad.
+  (def ADM-CORRUPT () -> i64 -6)
+  ;; A write or flush failed.
+  (def ADM-PERSIST-FAILED () -> i64 -7)
+  ;; The required durability is not available.
+  (def ADM-DUR-UNAVAILABLE () -> i64 -8)
+  ;; The database opened below its durability class.
+  (def ADM-DUR-DEGRADED () -> i64 -9)
+  ;; No storage left.
+  (def ADM-QUOTA-FULL () -> i64 -10)
+  ;; A memory, slot, or table limit refused the operation.
+  (def ADM-CAPACITY () -> i64 -11)
+  ;; The operation has no transport on this platform.
+  (def ADM-UNSUP-PLATFORM () -> i64 -12)
+  ;; The handle can no longer be used.
+  (def ADM-POISONED () -> i64 -13)
+  ;; The engine trapped before it replied.
+  (def ADM-UNKNOWN-OUTCOME () -> i64 -14)
+  ;; Acknowledged writes were lost.
+  (def ADM-DUR-LOST () -> i64 -15)
+  ;; Any other input or output failure.
+  (def ADM-IO () -> i64 -16)
+  ;; The operation needs another engine profile.
+  (def ADM-UNSUP-PROFILE () -> i64 -17)
+  ;; Sealed bytes failed authentication.
+  (def ADM-AUTH-FAILED () -> i64 -18)
+  ;; The key does not match the sealed database.
+  (def ADM-WRONG-KEY () -> i64 -19)
+  ;; Cancelled or in use; retry later.
+  (def ADM-BUSY () -> i64 -20)
+  ;; A host mapping could not be removed.
+  (def ADM-UNMAP-FAILED () -> i64 -21)
+
+  ;; Status of a failed step: negative codes pass, while a positive one (never sent by a sound host) is a bad argument.
+  (def fail-st ((st i64)) -> i64 (if (fx< st 0) st (ADM-BAD-ARG)))
+
+  ;; Run body when form returns ADM-OK, else return its status through fail-st.
+  (defmacro try-ok (form &rest body)
+    `(let ((st# ,form)) (if (fx= st# 0) (progn ,@body) (fail-st st#))))
+
+  ;; True for a rotation failure that is returned as is; any other one poisons the handle.
+  (def fatal-status-p ((st i64)) -> bool
+    (case st ((-6 -7 -9 -10 -13 -14 -15 -16 -21) t) (else nil)))
+
+  ;; True iff lo <= c <= hi.
+  (def- in-p ((c i64) (lo i64) (hi i64)) -> bool (and (fx>= c lo) (fx<= c hi)))
+
+  ;; AdmStatus of an ADMR status. Apps may delete a database on CORRUPT, so only proof of bad stored bytes maps to it.
+  (def admr->adm ((c i64)) -> i64
+    (case c
+      ((0) 0)
+      ((1 14 109 111 113 203 204 205 410 412 516 705) (ADM-CAPACITY))
+      ((103 912) (ADM-NOT-FOUND))
+      ((105 909) (ADM-POISONED))
+      ((106 107 108 206 913) (ADM-BUSY))
+      ((110 515) (ADM-QUOTA-FULL))
+      ((112 207 706 914) (ADM-CORRUPT))
+      ((115 904 910) (ADM-UNSUP-PROFILE))
+      ((101 102 104 201 202 401 651 901 902 908) (ADM-BAD-ARG))
+      ((903) (ADM-LOCKED))
+      ((905) (ADM-DUR-UNAVAILABLE))
+      ((911) (ADM-EXISTS))
+      (else (cond
+              ((or (in-p c 501 514) (in-p c 701 704)) (ADM-BAD-ARG))
+              ((or (in-p c 402 411) (in-p c 652 663)) (ADM-CORRUPT))
+              (t (ADM-BAD-RECORD))))))
+
+  ;; AdmStatus of the ADMR status of a vector call, whose missing index is NOT_FOUND and whose busy state is a bad call.
+  (def vec-admr->adm ((c i64)) -> i64
+    (case c ((103 908) (ADM-NOT-FOUND)) ((106) (ADM-BAD-ARG)) (else (admr->adm c))))
+
+  ;; AdmStatus of an engine ABI error (lib/db_mobile/ffi_slot.aln).
+  (def abi->adm ((c i64)) -> i64
+    (case c
+      ((-1 -2 -4) (ADM-BAD-ARG))
+      ((-5) (ADM-BAD-RECORD))
+      ((-6 -8) (ADM-LOCKED))
+      ((-7 -11) (ADM-POISONED))
+      ((-9 -12 -13) (ADM-CAPACITY))
+      ((-10) (ADM-NOT-FOUND))
+      ((-14) (ADM-CORRUPT))
+      (else (ADM-IO))))
+
+  ;; AdmStatus of an encryption error (lib/db_mobile/seal_ffi.aln).
+  (def seal->adm ((c i64)) -> i64
+    (case c
+      ((-1 -18) (ADM-UNSUP-PROFILE))
+      ((-2 -3 -6 -19) (ADM-WRONG-KEY))
+      ((-7 -8 -20) (ADM-AUTH-FAILED))
+      ((-23 -104 -105) (ADM-CAPACITY))
+      ((-101 -102 -103) (ADM-BAD-ARG))
+      ((-4 -9 -10 -11 -12 -13 -14 -15 -16 -17 -21 -22) (ADM-CORRUPT))
+      (else (ADM-BAD-RECORD))))
+
+  ;; ---- Checkpoint gate ----
+
+  ;; Checkpoint cancel state: gen counts finished attempts, so a late cancel never reaches the next one.
+  (struct CkptGate (gen i64) (cancel bool) (publish bool))
+
+  ;; The gate of a new handle.
+  (def gate-new () -> CkptGate (make-ckptgate 0 nil nil))
+
+  ;; Largest generation that fits in the packed i61 word with two flag bits.
+  (def- GATE-MAX-GEN () -> i64 288230376151711743)
+
+  ;; Both flags at the last generation mark exhaustion, after which the gate refuses new attempts.
+  (def- gate-exhausted-p ((g CkptGate)) -> bool
+    (and (fx= (ckptgate-gen g) (GATE-MAX-GEN)) (ckptgate-cancel g) (ckptgate-publish g)))
+
+  ;; Atomic-cell form of a gate (bit 0 cancel, bit 1 publish), for hosts whose cancel call runs on another thread.
+  (def gate-word ((g CkptGate)) -> i64
+    (let ((gen (ckptgate-gen g)))
+      (if (or (fx< gen 0) (fx> gen (GATE-MAX-GEN)))
+        (error "invalid checkpoint gate generation")
+        (fx+ (fx* 4 gen) (fx+ (if (ckptgate-cancel g) 1 0) (if (ckptgate-publish g) 2 0))))))
+
+  ;; Inverse of gate-word.
+  (def gate-from-word ((w i64)) -> CkptGate
+    (make-ckptgate (fxshr w 2) (fx= (fxand w 1) 1) (fx= (fxand w 2) 2)))
+
+  ;; The gate of the next attempt.
+  (def- gate-next ((g CkptGate)) -> CkptGate
+    (if (fx>= (ckptgate-gen g) (GATE-MAX-GEN))
+      (make-ckptgate (GATE-MAX-GEN) t t)
+      (make-ckptgate (fx+ (ckptgate-gen g) 1) nil nil)))
+
+  ;; Ask the current attempt to stop; refused when a cancel is pending or the manifest is being published.
+  (def gate-request-cancel ((g CkptGate)) -> (pair CkptGate bool)
+    (if (or (ckptgate-cancel g) (ckptgate-publish g)) (cons g nil) (cons (make-ckptgate (ckptgate-gen g) t nil) t)))
+
+  ;; Take a pending cancel, ending the attempt; false when there is none.
+  (def gate-consume-cancel ((g CkptGate)) -> (pair CkptGate bool)
+    (if (and (ckptgate-cancel g) (not (gate-exhausted-p g))) (cons (gate-next g) t) (cons g nil)))
+
+  ;; Start publishing, after which a cancel is refused; false when a pending cancel ended the attempt instead.
+  (def gate-enter-publish ((g CkptGate)) -> (pair CkptGate bool)
+    (cond
+      ((gate-exhausted-p g) (cons g nil))
+      ((ckptgate-cancel g) (cons (gate-next g) nil))
+      (t (cons (make-ckptgate (ckptgate-gen g) nil t) t))))
+
+  ;; End the attempt after its manifest was published or refused.
+  (def gate-leave-publish ((g CkptGate)) -> CkptGate (gate-next g))
+
+  ;; ---- Handle table ----
+
+  ;; Lifecycle of one open database.
+  (data DbState (DbLive) (DbClosing) (DbDraining) (DbDrained) (DbClosed) (DbPoisoned))
+
+  ;; AdmDbState code of the C ABI.
+  (def db-state-code ((s DbState)) -> i64
+    (match s ((DbLive) 0) ((DbClosing) 1) ((DbDraining) 2) ((DbDrained) 3) ((DbClosed) 4) ((DbPoisoned) 5)))
+
+  ;; Most databases one shell can hold open.
+  (def MAX-LIVE-DBS () -> i64 64)
+
+  ;; One open database and the value its host keeps for it.
+  (struct (HandleRow d) (state DbState) (db d))
+
+  ;; Open databases by handle. Handles are never reused, so a stale one cannot name a newer database.
+  (struct (HandleTable d) (rows (map i64 (HandleRow d))) (next i64))
+
+  ;; An empty table; the first handle is 1.
+  (def (handles-new d) () -> (HandleTable d) (make-handletable (map) 1))
+
+  ;; Number of databases in the table.
+  (def (handles-count d) ((ht (HandleTable d))) -> i64 (len (handletable-rows ht)))
+
+  ;; Add a live database and return its handle, or handle 0 when the table is full.
+  (def (handles-open d) ((ht (HandleTable d)) (db d)) -> (pair (HandleTable d) i64)
+    (let ((h (handletable-next ht)))
+      (if (fx>= (handles-count ht) (MAX-LIVE-DBS))
+        (cons ht 0)
+        (cons (make-handletable (put (handletable-rows ht) h (make-handlerow (DbLive) db)) (fx+ h 1)) h))))
+
+  ;; Row of handle h, or nil.
+  (def (handles-get d) ((ht (HandleTable d)) (h i64)) -> (? (HandleRow d)) (get (handletable-rows ht) h))
+
+  ;; Store row r under h.
+  (def- (with-row d) ((ht (HandleTable d)) (h i64) (r (HandleRow d))) -> (HandleTable d)
+    (make-handletable (put (handletable-rows ht) h r) (handletable-next ht)))
+
+  ;; Replace the value of handle h, keeping its state; an unknown handle changes nothing.
+  (def (handles-update d) ((ht (HandleTable d)) (h i64) (db d)) -> (HandleTable d)
+    (let ((r (handles-get ht h))) (if (null r) ht (with-row ht h (make-handlerow (handlerow-state r) db)))))
+
+  ;; Move handle h to state s.
+  (def- (to-state d) ((ht (HandleTable d)) (h i64) (r (HandleRow d)) (s DbState)) -> (HandleTable d)
+    (with-row ht h (make-handlerow s (handlerow-db r))))
+
+  ;; Poison a live handle; every other state is left alone.
+  (def (handles-poison d) ((ht (HandleTable d)) (h i64)) -> (HandleTable d)
+    (let ((r (handles-get ht h)))
+      (if (null r) ht (match (handlerow-state r) ((DbLive) (to-state ht h r (DbPoisoned))) (_ ht)))))
+
+  ;; ADM-OK for a live handle, POISONED for any other state, BAD_ARG for an unknown handle.
+  (def (handles-check-live d) ((ht (HandleTable d)) (h i64)) -> i64
+    (let ((r (handles-get ht h)))
+      (if (null r) (ADM-BAD-ARG) (match (handlerow-state r) ((DbLive) (ADM-OK)) (_ (ADM-POISONED))))))
+
+  ;; Claim the live and poisoned handles among hs for a trap drain, returning them in no set order.
+  (def- (drain-loop d) ((ht (HandleTable d)) (hs (list i64)) (acc (list i64))) -> (pair (HandleTable d) (list i64))
+    (if (null hs)
+      (cons ht acc)
+      (let* ((h (car hs)) (r (get (handletable-rows ht) h)) (c (if (null r) 4 (db-state-code (handlerow-state r)))))
+        (if (and r (or (fx= c 0) (fx= c 5)))
+          (drain-loop (to-state ht h r (DbDraining)) (cdr hs) (cons h acc))
+          (drain-loop ht (cdr hs) acc)))))
+
+  ;; After an engine trap, claim every live or poisoned handle exactly once.
+  (def (handles-drain d) ((ht (HandleTable d))) -> (pair (HandleTable d) (list i64))
+    (drain-loop ht (map-keys (handletable-rows ht)) nil))
+
+  ;; Record that the resources of draining handle h are released.
+  (def (handles-drained d) ((ht (HandleTable d)) (h i64)) -> (HandleTable d)
+    (let ((r (handles-get ht h)))
+      (if (null r) ht (match (handlerow-state r) ((DbDraining) (to-state ht h r (DbDrained))) (_ ht)))))
+
+  ;; Start closing h. Returns the state it left (a drained one has nothing left to release), or nil when h is unknown,
+  ;; already closing, or still draining.
+  (def (handles-begin-close d) ((ht (HandleTable d)) (h i64)) -> (pair (HandleTable d) (? DbState))
+    (let ((r (handles-get ht h)))
+      (if (null r)
+        (cons ht nil)
+        (match (handlerow-state r)
+          ((DbClosing) (cons ht nil))
+          ((DbDraining) (cons ht nil))
+          ((DbClosed) (cons ht nil))
+          (s (cons (to-state ht h r (DbClosing)) s))))))
+
+  ;; Remove closed handle h.
+  (def (handles-end-close d) ((ht (HandleTable d)) (h i64)) -> (HandleTable d)
+    (make-handletable (del (handletable-rows ht) h) (handletable-next ht))))

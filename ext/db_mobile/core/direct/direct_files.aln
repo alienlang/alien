@@ -1,0 +1,262 @@
+;;; File, path, and lock policy of the POSIX store below the AlienDB Mobile host (pure, --caps none --strict-types).
+;;; Replaces the leaves of adm_core_leaf_s.aln that only the store calls. Its handle cache and early flush table are
+;;; HandleCache of db_mobile.store, and directory listing is a runtime builtin.
+(module direct_files
+  (export span-ok-p free-bytes sealed-log-header-ok-p SlotChoice PickGuess PickOther PickSlow fast-slot-pick
+    ReadPlan readplan-head readplan-tail-off readplan-tail readplan-large read-plan middle-blocks
+    EditionQuar edition-quar-new edition-quar-mark edition-quar-has-p edition-quar-name-p edition-quar-latched-p
+    LockTable locks-new locks-take locks-release
+    LedgerRow make-ledgerrow ledgerrow-seq ledgerrow-offset ledgerrow-appended ledgerrow-flushed LogLedger ledger-new
+    ledger-find ledger-claim ledger-put ledger-drop
+    random-name path-normalize path-parts path-split path-parent RootPlan rootplan-start rootplan-rest rootplan-single
+    root-plan EntryKind EntryDestroying EntryCreated EntryStable EntryWriteFailed EntryStaging EntryManifest EntryFirstLog
+    EntryGenesis EntryOther entry-kind)
+
+  (import result :as res)
+  (import db_mobile.scalar :as sl)
+  (import direct_state :as ds)
+
+  ;; ---- Sizes and headers ----
+
+  ;; True iff n bytes at offset off lie in a file the host can address.
+  (def span-ok-p ((off i64) (n i64)) -> bool (and (fx>= off 0) (fx>= n 0) (fx<= off (fx- (sl/DBM-U60-MAX) n))))
+
+  ;; Free bytes of a volume with blocks free blocks of size bytes, at most 2^60 - 1.
+  (def free-bytes ((blocks i64) (size i64)) -> i64
+    (cond ((or (fx< blocks 1) (fx< size 1)) 0) ((fx> blocks (fx/ (sl/DBM-U60-MAX) size)) (sl/DBM-U60-MAX))
+      (t (fx* blocks size))))
+
+  ;; True iff b is the intact 100-byte header of a sealed log.
+  (def sealed-log-header-ok-p ((b str)) -> bool
+    (and (fx= (len b) 100) (string-eq-at b 0 "ADME") (fx= (bytes-u32-at b 4) 66049)
+      (fx= (bytes-u32-at b 96) (crc32c-str 0 b 0 96))))
+
+  ;; Which manifest slot a quick open may use: the one it guessed, the other, or neither, so that it checks both in full.
+  (data SlotChoice (PickGuess) (PickOther) (PickSlow))
+
+  ;; Generation of a plaintext slot header, or -1 for anything else.
+  (def- plain-gen ((h str)) -> i64
+    (if (or (fx< (len h) 32) (not (string-eq-at h 0 "ADMN")) (not (fx= (bytes-u32-at h 4) 1)))
+      -1
+      (let ((f (bytes-u16-at h 18)) (g (bytes-u64-at h 8)))
+        (if (or (and (fx= (fxand f 1) 1) (not (fx= (fxand f 14) 0))) (not (fixnump g))) -1 g))))
+
+  ;; Choose from the header of the guessed slot and that of the other one (nil when it has no file).
+  (def fast-slot-pick ((guess str) (other (? str))) -> SlotChoice
+    (let ((g (plain-gen guess)) (o (if (null other) -1 (plain-gen other))))
+      (cond
+        ((fx< g 0) (PickSlow))
+        ((null other) (PickGuess))
+        ((or (fx< o 0) (fx= o g)) (PickSlow))
+        ((fx> o g) (PickOther))
+        (t (PickGuess)))))
+
+  ;; First and last bytes to read ahead of a segment that is checked block by block; large ones also need their middle.
+  (struct ReadPlan (head i64) (tail-off i64) (tail i64) (large bool))
+
+  ;; Plan for a segment of n bytes: its header with the first block, and the page-aligned footer unless the head has it.
+  (def read-plan ((n i64)) -> ReadPlan
+    (let* ((head (if (fx< n 65616) n 65616)) (foot (fxand (fx- n (if (fx> n 4116) 4116 n)) -4096)))
+      (make-readplan head foot (if (fx>= foot head) (fx- n foot) 0) (fx>= n 262144))))
+
+  ;; Blocks that a binary search in the first four tables of an ADRS v2 segment reads first, as (offset . length) pairs.
+  ;; head holds the payload from its start on.
+  (def middle-blocks ((head str) (n i64)) -> (list (pair i64 i64))
+    (if (or (fx< n 65616) (fx< (len head) 48) (not (string-eq-at head 0 "ADRS")) (not (fx= (bytes-u32-at head 4) 2)))
+      nil
+      (let ((nt (bytes-u32-at head 8)) (dir (bytes-u32-at head 12)))
+        (if (fx< dir 24) nil (reverse (middle-loop head n dir (if (fx> nt 4) 4 nt) nil))))))
+
+  ;; Add the key and offset blocks in the middle of each table with 1024 rows or more.
+  (def- middle-loop ((head str) (n i64) (dir i64) (left i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (or (fx= left 0) (fx> (fx+ dir 24) (len head)))
+      acc
+      (let ((mid (fxshr (bytes-u32-at head (fx+ dir 8)) 1)))
+        (middle-loop head n (fx+ dir 24) (fx- left 1)
+                     (if (fx< mid 512)
+                       acc
+                       (add-block n (fx+ (bytes-u32-at head (fx+ dir 16)) (fx* 4 mid))
+                                  (add-block n (fx+ (bytes-u32-at head (fx+ dir 12)) (fx* 8 mid)) acc)))))))
+
+  ;; Add the 64 KiB block that holds payload byte pos, unless the head already has it or the file ends before it.
+  (def- add-block ((n i64) (pos i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (let ((b (fx+ 80 (fxand pos -65536))))
+      (if (or (fx< b 65616) (fx>= b n)) acc (cons (cons b (if (fx> (fx+ b 65536) n) (fx- n b) 65536)) acc))))
+
+  ;; ---- Tables ----
+
+  ;; Editions that a failed write or unmap has made unusable until the process ends, by database and edition. When the 64
+  ;; rows are used up, every edition counts as quarantined.
+  (struct EditionQuar (rows (map str (map str bool))) (count i64) (latched bool))
+
+  ;; No quarantined edition.
+  (def edition-quar-new () -> EditionQuar (make-editionquar (map) 0 nil))
+
+  ;; Quarantine one edition of a database.
+  (def edition-quar-mark ((q EditionQuar) (name str) (ed str)) -> EditionQuar
+    (let ((eds (get-or (editionquar-rows q) name (map))))
+      (cond
+        ((has eds ed) q)
+        ((fx>= (editionquar-count q) 64) (make-editionquar (editionquar-rows q) (editionquar-count q) t))
+        (t (make-editionquar (put (editionquar-rows q) name (put eds ed t)) (fx+ (editionquar-count q) 1)
+             (editionquar-latched q))))))
+
+  ;; True iff this edition may not be used.
+  (def edition-quar-has-p ((q EditionQuar) (name str) (ed str)) -> bool
+    (or (editionquar-latched q) (has (get-or (editionquar-rows q) name (map)) ed)))
+
+  ;; True iff any edition of the database may not be used.
+  (def edition-quar-name-p ((q EditionQuar) (name str))
+        -> bool (or (editionquar-latched q) (has (editionquar-rows q) name)))
+
+  ;; True once a quarantine did not fit.
+  (def edition-quar-latched-p ((q EditionQuar)) -> bool (editionquar-latched q))
+
+  ;; Databases that this process has open; a file lock does not keep one process from opening a database twice.
+  (type LockTable (map str bool))
+
+  ;; No open database.
+  (def locks-new () -> LockTable (map))
+
+  ;; Take the lock of name: ADM-OK, LOCKED while it is held, or CAPACITY_EXCEEDED past 128 databases.
+  (def locks-take ((l LockTable) (name str)) -> (pair LockTable i64)
+    (cond ((has l name) (cons l (ds/ADM-LOCKED))) ((fx>= (len l) 128) (cons l (ds/ADM-CAPACITY)))
+      (t (cons (put l name t) (ds/ADM-OK)))))
+
+  ;; Release the lock of name.
+  (def locks-release ((l LockTable) (name str)) -> LockTable (del l name))
+
+  ;; Append state of one log: its next offset, and the last LSN appended and flushed.
+  (struct LedgerRow (seq i64) (offset i64) (appended i64) (flushed i64))
+
+  ;; Logs the store has written to, at most 16.
+  (type LogLedger (map i64 LedgerRow))
+
+  ;; A store that has written nothing.
+  (def ledger-new () -> LogLedger (map))
+
+  ;; Row of log seq, or nil.
+  (def ledger-find ((l LogLedger) (seq i64)) -> (? LedgerRow) (get l seq))
+
+  ;; Store row r.
+  (def ledger-put ((l LogLedger) (r LedgerRow)) -> LogLedger (put l (ledgerrow-seq r) r))
+
+  ;; Forget log seq.
+  (def ledger-drop ((l LogLedger) (seq i64)) -> LogLedger (del l seq))
+
+  ;; First log of ks other than active whose frames are all flushed, or -1.
+  (def- idle-log ((l LogLedger) (ks (list i64)) (active i64)) -> i64
+    (if (null ks)
+      -1
+      (let ((r (get l (car ks))))
+        (if (and r (not (fx= (car ks) active)) (fx>= (ledgerrow-flushed r) (ledgerrow-appended r))) (car ks)
+          (idle-log l (cdr ks) active)))))
+
+  ;; Make sure log seq has a row, which starts at offset off. A full ledger forgets one flushed log other than active; nil
+  ;; means that there is none, so the append must fail.
+  (def ledger-claim ((l LogLedger) (seq i64) (active i64) (off i64)) -> (? LogLedger)
+    (let ((new (make-ledgerrow seq off 0 0)))
+      (cond
+        ((has l seq) l)
+        ((fx< (len l) 16) (put l seq new))
+        (t (let ((old (idle-log l (map-keys l) active))) (if (fx< old 0) nil (put (del l old) seq new)))))))
+
+  ;; ---- Names and paths ----
+
+  ;; prefix and the 16 lowercase hex digits of 8 random bytes.
+  (def random-name ((prefix str) (b str)) -> str
+    (hex-loop b 0 (strbuf-push-str! (strbuf-new (fx+ (len prefix) 16)) prefix)))
+
+  ;; Append the hex digits of b[i..].
+  (def- hex-loop ((b str) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i (len b))
+      (strbuf-to-str sb)
+      (let ((c (at b i)) (d "0123456789abcdef"))
+        (hex-loop b (fx+ i 1) (strbuf-push-byte! (strbuf-push-byte! sb (at d (fxshr c 4))) (at d (fxand c 15)))))))
+
+  ;; s without the slashes at its end, but never empty.
+  (def- trim-slashes ((s str)) -> str (let ((n (kept-len s (len s)))) (if (fx= n (len s)) s (sub s 0 n))))
+
+  ;; Length of s[0..n) without the slashes at its end, but at least 1 unless it is empty.
+  (def- kept-len ((s str) (n i64)) -> i64
+    (if (and (fx> n 1) (fx= (at s (fx- n 1)) 47)) (kept-len s (fx- n 1)) n))
+
+  ;; True iff path is dir or lies below it.
+  (def- below-p ((path str) (dir str)) -> bool
+    (let ((n (len dir))) (and (fx>= (len path) n) (string-eq-at path 0 dir)
+                           (or (equal dir "/") (fx= (len path) n) (fx= (at path n) 47)))))
+
+  ;; Root and container without slashes at their ends, or nil when the root is empty or outside a given container ("" for
+  ;; none).
+  (def path-normalize ((root str) (container str)) -> (? (pair str str))
+    (let ((r (trim-slashes root)) (c (trim-slashes container)))
+      (if (or (equal r "") (not (or (equal c "") (below-p r c)))) nil (cons r c))))
+
+  ;; First slash of s[i..], or its length.
+  (def- slash-at ((s str) (i i64)) -> i64 (if (or (fx>= i (len s)) (fx= (at s i) 47)) i (slash-at s (fx+ i 1))))
+
+  ;; True for a name that stays in its directory.
+  (def- plain-part-p ((s str)) -> bool (not (or (equal s "") (equal s ".") (equal s ".."))))
+
+  ;; Names along a relative path, or None for NUL, . or .., or a component longer than 255 bytes.
+  (def path-parts ((rel str)) -> (res/Option (list str))
+    (if (fx>= (bytes-find-byte-in rel 0 (len rel) 0) 0) (res/None) (parts-loop rel 0 nil)))
+
+  ;; Split s[i..] at its slashes.
+  (def- parts-loop ((s str) (i i64) (acc (list str))) -> (res/Option (list str))
+    (cond
+      ((fx>= i (len s)) (res/Some (reverse acc)))
+      ((fx= (at s i) 47) (parts-loop s (fx+ i 1) acc))
+      (t (let* ((e (slash-at s i)) (p (sub s i e)))
+           (if (and (plain-part-p p) (fx< (len p) 256)) (parts-loop s e (cons p acc)) (res/None))))))
+
+  ;; Last slash of s at or before i, or -1.
+  (def- last-slash ((s str) (i i64)) -> i64 (if (or (fx< i 0) (fx= (at s i) 47)) i (last-slash s (fx- i 1))))
+
+  ;; Directory above path, or nil when it names none.
+  (def path-parent ((path str)) -> (? str)
+    (let ((k (last-slash path (fx- (len path) 1)))) (cond ((fx< k 0) nil) ((fx= k 0) "/") (t (sub path 0 k)))))
+
+  ;; Directory and last name of path, or nil when that name is empty, . or .., or cap bytes or longer.
+  (def path-split ((path str) (cap i64)) -> (? (pair str str))
+    (let* ((k (last-slash path (fx- (len path) 1))) (leaf (sub path (fx+ k 1) (len path))) (dir (path-parent path)))
+      (if (and (plain-part-p leaf) (fx< (len leaf) cap)) (cons (if (null dir) "." dir) leaf) nil)))
+
+  ;; How to reach the root directory without following links: the trusted directory to start from, the path left below it,
+  ;; and whether that is at most one name, which one system call can open.
+  (struct RootPlan (start str) (rest str) (single bool))
+
+  ;; Index of the first byte of s[i..] that is not a slash.
+  (def- skip-slashes ((s str) (i i64)) -> i64 (if (and (fx< i (len s)) (fx= (at s i) 47)) (skip-slashes s (fx+ i 1)) i))
+
+  ;; Start at the container when the root lies in it, else at / or the working directory.
+  (def root-plan ((root str) (container str)) -> RootPlan
+    (let ((n (len container)))
+      (cond
+        ((and (fx> n 0) (fx>= (len root) n) (string-eq-at root 0 container)
+           (or (fx= (len root) n) (fx= (at root n) 47)))
+         (let ((rest (sub root (skip-slashes root n) (len root))))
+           (make-rootplan container rest (or (equal rest "")
+                                           (and (plain-part-p rest) (fx= (slash-at rest 0) (len rest)))))))
+        ((and (fx> (len root) 0) (fx= (at root 0) 47))
+         (make-rootplan "/" (sub root 1 (len root)) nil))
+        (t (make-rootplan "." root nil)))))
+
+  ;; What a file in an edition directory says about the edition.
+  (data EntryKind (EntryDestroying) (EntryCreated) (EntryStable) (EntryWriteFailed) (EntryStaging)
+    (EntryManifest (slot i64))
+    (EntryFirstLog) (EntryGenesis) (EntryOther))
+
+  ;; Classify one name of an edition directory.
+  (def entry-kind ((name str)) -> EntryKind
+    (cond
+      ((equal name ".destroying") (EntryDestroying))
+      ((equal name ".created") (EntryCreated))
+      ((equal name ".stable") (EntryStable))
+      ((equal name ".write-failed") (EntryWriteFailed))
+      ((equal name "vec_staging") (EntryStaging))
+      ((equal name "manifest.0") (EntryManifest 0))
+      ((equal name "manifest.1") (EntryManifest 1))
+      ((equal name "log-1.adml") (EntryFirstLog))
+      ((equal name "genesis.adms") (EntryGenesis))
+      (t (EntryOther)))))

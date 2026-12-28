@@ -1,0 +1,87 @@
+#!/usr/bin/env alien-run
+;;; tests/db_mobile/direct/direct_core_test.aln -- Gate for the direct host core ext/db_mobile/core/direct.
+;;; First runs its contracts on a pure host without capabilities at -O1, at -O2, and with a 64 KiB nursery. Then links the
+;;; Typed Alien-S leaves that it replaces beside two drivers, which ask both sides the same questions and stop at the first
+;;; difference: direct_core_leaf_driver.aln for single decisions, and direct_core_walk_driver.aln for whole checkpoints,
+;;; rotations, and opens. The cutover that deletes those leaves deletes both drivers, direct_core_kit.aln, and run-old.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Checkout root above dir, or nil.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir "ext/db_mobile/core/direct/direct_state.aln")) dir)
+    (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; Run argv; print a failure under label and return whether it succeeded.
+(def- ok ((label str) (argv (list str))) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd argv "")))
+    (or (fx= (at r 0) 0) (progn (print-err (cat "[FAIL] direct_core " label ":\n" (at r 1) (at r 2))) nil))))
+
+;; Compiler flags that find the direct core and the shared test code.
+(def- flags ((root str) (file str)) -> (list str)
+  (list "--strict-types" "--lib-dir" (sh/path-join root "lib") "--lib-dir"
+    (sh/path-join root "ext/db_mobile/core/direct") "--lib-dir"
+        (sh/path-join root "tests/db_mobile/direct") "--file" (sh/path-join root (cat "tests/db_mobile/direct/" file))))
+
+;; Run the contracts with extra compiler flags. They need no capability and print only their result, 0.
+(def- contracts ((root str) (label str) (extra (list str))) -> bool (!io !exec)
+  (let*
+    ((r (sh/exec-cmd (cons (sh/path-join root "build/alien")
+                       (append (flags root "direct_core_unit_driver.aln")
+                         (append extra (list "--caps" "none" "--run" "main")))) ""))
+         (lines (s/split-lines (s/trim (at r 1)))) (last (if (null lines) "" (car (reverse lines)))))
+    (or (and (fx= (at r 0) 0) (equal last "0"))
+        (progn (print-err (cat "[FAIL] direct_core contracts " label ":\n" (at r 1) (at r 2))) nil))))
+
+;; Compile the old leaf at path into wd/name.
+(def- old-leaf ((root str) (wd str) (tgt str) (path str) (name str)) -> bool (!io !exec)
+  (ok name (list (sh/path-join root "build/alien") "--alien-s" "--target" tgt "--file" (sh/path-join root path)
+             "--out-obj" (sh/path-join wd name))))
+
+;; Build one driver, link it with the old leaves, and run it. Its last line must report success. The large nursery keeps
+;; the megabytes of simulated files out of the old generation.
+(def- run-driver ((root str) (wd str) (cc str) (tgt str) (name str)) -> bool (!io !exec)
+  (let ((exe (sh/path-join wd name)) (obj (sh/path-join wd (cat name ".o"))))
+    (and (ok name (cons (sh/path-join root "build/alien")
+                    (append (flags root (cat name ".aln"))
+                      (list "--target" tgt "-O2" "--gc-size" "268435456" "--out-obj" obj))))
+         (ok (cat "link " name) (list cc obj (sh/path-join wd "core.o") (sh/path-join wd "walk.o")
+                                  (sh/path-join wd "store.o") "-lm"
+                                  "-pthread" "-o" exe))
+         (let* ((r (sh/exec-cmd (list exe) "")) (out (s/trim (at r 1))))
+           (if (and (fx= (at r 0) 0) (s/starts-with out "[PASS] direct_core "))
+             (progn (print out) t)
+             (progn (print-err (cat "[FAIL] direct_core " name " rc=" (str (at r 0)) ":\n" out (at r 2))) nil))))))
+
+;; Compare the direct core with the old leaves on a Linux host with a C linker.
+(def- run-old ((root str) (wd str)) -> bool (!io !fs-ro !exec)
+  (let ((cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
+        (arch (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1))))
+    (cond
+      ((not (or (equal arch "Linux x86_64") (equal arch "Linux aarch64")))
+       (print (cat "[SKIP] direct_core differential: Linux host required (detected " arch ")")) t)
+      ((null cc) (print "[SKIP] direct_core differential: C linker not found") t)
+      (t (let ((tgt (if (equal arch "Linux aarch64") "aarch64-linux" "x86-64-linux")))
+           (and (old-leaf root wd tgt "lib/db_mobile/adm_core_leaf_s.aln" "core.o")
+             (old-leaf root wd tgt "ext/db_mobile/core/adm_core_s.aln" "walk.o")
+                (old-leaf root wd tgt "lib/db_mobile/adm_store_leaf_s.aln"
+                  "store.o") (run-driver root wd cc tgt
+                               "direct_core_leaf_driver") (run-driver root wd cc tgt "direct_core_walk_driver")))))))
+
+;; Contracts first, as they say what is wrong in words.
+(def- run () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (root (or (find-root (if (null script) nil (sh/dirname script))) (find-root (sh/cwd)))))
+    (cond
+      ((null root) (print-err "[FAIL] direct_core: run from the Alien checkout") 1)
+      ((not (and (contracts root "-O1" (list "-O1")) (contracts root "-O2" (list "-O2"))
+              (contracts root "-O2 with a 64 KiB nursery" (list "-O2" "--gc-size" "65536")))) 1)
+      (t (print "[PASS] direct_core contracts: -O1 == -O2 == GC64K without capabilities")
+         (sh/with-temp-dir "adm-direct-core" (lambda ((wd str)) (if (run-old root wd) 0 1)))))))
+
+;; Entry point; the runner reads the printed result.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((rc (run))) (print rc) rc))

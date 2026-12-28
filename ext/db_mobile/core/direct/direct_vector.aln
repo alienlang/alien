@@ -1,0 +1,206 @@
+;;; Host mappings and vector reservations of one open AlienDB Mobile database (pure, --caps none --strict-types).
+;;; Replaces the 224-byte mapping rows, the 16-byte heap rows, and their leaves: adm_s_mapped_{put_entry,find_name,find_sid},
+;;; adm_s_next_staged, adm_s_revoke_plan, adm_s_vec_{heap_need,heap_find,heap_op,heap_upsert,heap_budget_check},
+;;; adm_s_vec_{export_cap,export_next,commit,parse_commit,bind_check}.
+(module direct_vector
+  (export VEC-MAX-ROWS VEC-MAX-BYTES
+    MapKind MapSegment MapCopied MapExternal MappedRow make-mappedrow mappedrow-kind mappedrow-name mappedrow-stage
+    mappedrow-sid mappedrow-bytes mappedrow-token
+    Mapped mapped-new mapped-add mapped-del mapped-find mapped-vector mapped-any-vector-p mapped-staged mapped-count
+    revoke-verdict bind-ok-p
+    VecHeap vecheap-retained vecheap-extra vec-heap-new vec-heap-count vec-heap-bytes vec-heap-admits-p vec-heap-cost
+    vec-heap-record vec-heap-drop
+    vec-export-cap ExportStep ExportDone ExportGrow vec-export-next
+    VecMode VecReopen VecRebuild VecDrop VecReceipt vecreceipt-live vecreceipt-shards vecreceipt-retired vec-receipt
+    retired-ok-p VecPlan vecplan-poison vecplan-keep-token vecplan-revoke vecplan-drop-heap vecplan-retain
+    vecplan-refund vecplan-retire vec-commit)
+
+  (import db_mobile.proto :as pr)
+  (import db_mobile.step_codec :as sc)
+  (import direct_state :as ds)
+
+  ;; Most mappings, and most vector heap rows, of one database.
+  (def VEC-MAX-ROWS () -> i64 448)
+
+  ;; Largest vector shard file.
+  (def VEC-MAX-BYTES () -> i64 67108864)
+
+  ;; ---- Mappings ----
+
+  ;; A mapping holds a manifest segment, a staged copy of a vector import that the engine owns, or the app's own file.
+  (data MapKind (MapSegment) (MapCopied) (MapExternal))
+
+  ;; One mapped file. stage is the staged copy to unlink after the mapping is revoked, or "".
+  (struct MappedRow (kind MapKind) (name str) (stage str) (sid i64) (bytes i64) (token i64))
+
+  ;; Mappings of a database by name.
+  (type Mapped (map str MappedRow))
+
+  ;; A database with no mapping.
+  (def mapped-new () -> Mapped (map))
+
+  ;; Number of mappings.
+  (def mapped-count ((m Mapped)) -> i64 (len m))
+
+  ;; Record a mapping, or nil when its token is not positive, its name is taken, or the table is full. The caller then
+  ;; revokes the new mapping.
+  (def mapped-add ((m Mapped) (r MappedRow)) -> (? Mapped)
+    (if (or (fx< (mappedrow-token r) 1) (has m (mappedrow-name r)) (fx>= (len m) (VEC-MAX-ROWS)))
+      nil
+      (put m (mappedrow-name r) r)))
+
+  ;; Mapping of file name, or nil.
+  (def mapped-find ((m Mapped) (name str)) -> (? MappedRow) (get m name))
+
+  ;; Forget the mapping of file name after its revoke succeeded.
+  (def mapped-del ((m Mapped) (name str)) -> Mapped (del m name))
+
+  ;; True for a vector import.
+  (def- vector-row-p ((r MappedRow)) -> bool (match (mappedrow-kind r) ((MapSegment) nil) (_ t)))
+
+  ;; Rows of m under names ks that pred accepts.
+  (def- pick-rows ((m Mapped) (ks (list str)) (pred (fn (MappedRow) bool ())) (acc (list MappedRow)))
+        -> (list MappedRow)
+    (if (null ks)
+      acc
+      (let ((r (get m (car ks)))) (pick-rows m (cdr ks) pred (if (and r (funcall pred r)) (cons r acc) acc)))))
+
+  ;; The vector import of structure sid, or nil.
+  (def mapped-vector ((m Mapped) (sid i64)) -> (? MappedRow)
+    (let ((rs (pick-rows m (map-keys m) (lambda ((r MappedRow))
+                                              -> bool (and (vector-row-p r) (fx= (mappedrow-sid r) sid))) nil)))
+      (if (null rs) nil (car rs))))
+
+  ;; True while any vector import is mapped; such a handle refuses requests that could drop it unseen.
+  (def mapped-any-vector-p ((m Mapped)) -> bool (not (null (pick-rows m (map-keys m) vector-row-p nil))))
+
+  ;; Staged copies to unlink after every mapping is revoked. The app's own files are never among them.
+  (def mapped-staged ((m Mapped)) -> (list str)
+    (staged-loop (pick-rows m (map-keys m) (lambda ((r MappedRow)) -> bool
+                                             (match (mappedrow-kind r)
+                                               ((MapCopied) (not (equal (mappedrow-stage r) ""))) (_ nil)))
+                            nil)
+                 nil))
+
+  ;; Stage names of rs.
+  (def- staged-loop ((rs (list MappedRow)) (acc (list str))) -> (list str)
+    (if (null rs) acc (staged-loop (cdr rs) (cons (mappedrow-stage (car rs)) acc))))
+
+  ;; After a revoke: ADM-OK lets the file go, UNMAP_FAILED quarantines the edition, and nil keeps the row for a retry.
+  ;; Strict cleanup has no row left to retry, so any failure quarantines.
+  (def revoke-verdict ((call-st i64) (rc i64) (strict bool)) -> (? i64)
+    (cond
+      ((not (fx= call-st 0)) (ds/ADM-UNMAP-FAILED))
+      ((fx= rc 0) (ds/ADM-OK))
+      ((or strict (fx= rc -13)) (ds/ADM-UNMAP-FAILED))
+      (t nil)))
+
+  ;; True iff a mapping callback names exactly the pending single-use token, owner, and import.
+  (def bind-ok-p ((want-token i64) (want-owner i64) (want-name str) (token i64) (owner i64) (name str)) -> bool
+    (and (fx> token 0) (fx> owner 0) (fx= token want-token) (fx= owner want-owner) (fx> (len name) 0)
+         (equal name want-name)))
+
+  ;; ---- Heap reservations ----
+
+  ;; Heap bytes kept for vectors that are not mapped: per structure, in total, and the part charged on top of the open.
+  (struct VecHeap (rows (map i64 i64)) (retained i64) (extra i64))
+
+  ;; A database with no vector on the heap.
+  (def vec-heap-new () -> VecHeap (make-vecheap (map) 0 0))
+
+  ;; Number of structures with heap bytes.
+  (def vec-heap-count ((vh VecHeap)) -> i64 (len (vecheap-rows vh)))
+
+  ;; Heap bytes kept for sid, or 0.
+  (def vec-heap-bytes ((vh VecHeap) (sid i64)) -> i64 (get-or (vecheap-rows vh) sid 0))
+
+  ;; True iff sid could still fall back to the heap: a free row, or its own. A mapped import needs none once all are used.
+  (def vec-heap-admits-p ((vh VecHeap) (sid i64) (mapped bool)) -> bool
+    (or (fx< (vec-heap-count vh) (VEC-MAX-ROWS)) mapped (has (vecheap-rows vh) sid)))
+
+  ;; Bytes kept and peak bytes of loading a file onto the heap, or nil when the file passes max or the peak passes what
+  ;; the open's reservation has left (0 for no reservation).
+  (def vec-heap-cost ((file i64) (max i64) (reserved i64) (retained i64)) -> (? (pair i64 i64))
+    (if (or (fx< file 0) (fx> file max) (fx> file 288230376151711743))
+      nil
+      (let ((peak (fx+ (fx* 2 file) 65536)) (left (if (fx> reserved retained) (fx- reserved retained) 0)))
+        (if (and (not (fx= reserved 0)) (fx> peak left)) nil (cons (fx+ file 65536) peak)))))
+
+  ;; Forget the heap bytes of sid. Returns the ledger and how much of the extra charge to give back.
+  (def vec-heap-drop ((vh VecHeap) (sid i64)) -> (pair VecHeap i64)
+    (let* ((old (vec-heap-bytes vh sid)) (rt (vecheap-retained vh)) (ex (vecheap-extra vh))
+           (rel (if (fx>= ex old) old ex)))
+      (cons (make-vecheap (del (vecheap-rows vh) sid) (if (fx>= rt old) (fx- rt old) 0) (fx- ex rel)) rel)))
+
+  ;; Replace the heap bytes of sid, or nil when no row is free or the accounting would overflow. Returns the ledger and the old extra charge to give back.
+  (def vec-heap-record ((vh VecHeap) (sid i64) (bytes i64)) -> (? (pair VecHeap i64))
+    (let* ((d (vec-heap-drop vh sid)) (v (car d)))
+      (if (or (fx< bytes 0) (fx>= (vec-heap-count v) (VEC-MAX-ROWS))
+              (fx> bytes (fx- 1152921504606846975 (vecheap-retained v)))
+              (fx> bytes (fx- 1152921504606846975 (vecheap-extra v))))
+        nil
+        (cons (make-vecheap (put (vecheap-rows v) sid bytes) (fx+ (vecheap-retained v) bytes)
+                (fx+ (vecheap-extra v) bytes))
+              (cdr d)))))
+
+  ;; ---- Export ----
+
+  ;; First buffer for exporting sid: the size it has now, mapped or on the heap, else 4 MiB; at most one shard.
+  (def vec-export-cap ((m Mapped) (vh VecHeap) (sid i64)) -> i64
+    (let* ((r (mapped-vector m sid)) (mb (if (null r) 0 (mappedrow-bytes r)))
+           (hint (if (fx> mb 0) mb (vec-heap-bytes vh sid))))
+      (cond ((fx<= hint 0) 4194304) ((fx> hint (VEC-MAX-BYTES)) (VEC-MAX-BYTES)) (t hint))))
+
+  ;; Next step of an export: finish with a status, or call once more with a bigger buffer after reserving extra bytes.
+  (data ExportStep (ExportDone (st i64)) (ExportGrow (cap i64) (extra i64)))
+
+  ;; Take one export reply. short is the size it asked for, or nil when it ended with st. Only the first may grow.
+  (def vec-export-next ((retry bool) (st i64) (short (? i64)) (held i64)) -> ExportStep
+    (cond
+      ((null short) (ExportDone (if (fx> st 0) (ds/ADM-BAD-ARG) st)))
+      (retry (ExportDone (ds/ADM-IO)))
+      ((or (fx< short 1) (fx> short (VEC-MAX-BYTES))) (ExportDone (ds/ADM-CAPACITY)))
+      (t (ExportGrow short (if (fx> short held) (fx- short held) 0)))))
+
+  ;; ---- Commit ----
+
+  ;; The engine call a receipt answers.
+  (data VecMode (VecReopen) (VecRebuild) (VecDrop))
+
+  ;; A validated receipt: live rows, shards that hold them, and the import the call retired ("" for none).
+  (struct VecReceipt (live i64) (shards i64) (retired str))
+
+  ;; Decode the reply of a vector call, or nil when it isn't one this call can send.
+  (def vec-receipt ((mode VecMode) (body pr/Mv)) -> (? VecReceipt)
+    (match (cons mode body)
+      ((cons (VecDrop) (pr/MvList (vec (pr/MvBool b) (pr/MvStr old))))
+       (if (and b (fx< (len old) 96)) (make-vecreceipt 0 0 old) nil))
+      ((cons (VecReopen) (pr/MvList (vec (pr/MvInt live) (pr/MvInt shards) (pr/MvStr old))))
+       (if (and (fx>= live 0) (fx>= shards 0) (fx<= shards 1) (fx< (len old) 96)) (make-vecreceipt live shards old)
+         nil))
+      ((cons (VecRebuild) (pr/MvList (vec (pr/MvInt shards) (pr/MvInt live) (pr/MvStr old))))
+       (if (and (fx>= live 0) (fx>= shards 0) (fx<= shards 4294967295) (fx< (len old) 96))
+         (make-vecreceipt live shards old) nil))
+      (_ nil)))
+
+  ;; True iff the receipt retires exactly the import now mapped for sid, or none when none is.
+  (def retired-ok-p ((m Mapped) (sid i64) (r VecReceipt)) -> bool
+    (let ((old (mapped-vector m sid))) (equal (vecreceipt-retired r) (if (null old) "" (mappedrow-name old)))))
+
+  ;; What the host does after a vector call.
+  (struct VecPlan (poison bool) (keep-token bool) (revoke bool) (drop-heap bool) (retain bool) (refund bool)
+    (retire bool))
+
+  ;; Plan the commit of a vector call that mapped its shard under token or holds it on the heap (held). An unreadable
+  ;; receipt poisons the handle, keeps a token that may still be in use, and gives back only the new heap charge.
+  (def vec-commit ((mode VecMode) (token bool) (held bool) (r (? VecReceipt))) -> VecPlan
+    (if (or (null r) (match mode ((VecReopen) (eq token held)) (_ (or token held))))
+      (make-vecplan t token nil nil nil held nil)
+      (let ((retire (not (equal (vecreceipt-retired r) ""))) (empty (fx= (vecreceipt-shards r) 0)))
+        (match mode
+          ((VecReopen)
+           (cond
+             ((and empty (fx> (vecreceipt-live r) 0)) (make-vecplan t token nil nil nil held nil))
+             (token (make-vecplan nil (not empty) empty t nil nil retire))
+             (t (make-vecplan nil nil nil empty (not empty) empty retire))))
+          (_ (make-vecplan nil nil nil t nil nil retire)))))))

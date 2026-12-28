@@ -1,0 +1,52 @@
+;;; tests/db_mobile/direct/direct_core_kit.aln -- Memory, random numbers, and comparison for the direct core drivers.
+;;; One zeroed block m holds the random state at word 0, the number of checks at word 1, inputs from byte 128, outputs from
+;;; byte 512, and eight 1 MiB buffers from byte 65536 on.
+(module direct_core_kit
+  (export buf vp outp out lend words wipe small rnd one-of b01 same times)
+
+  ;; x as a small integer; nothing larger is stored in the block.
+  (def small ((x int)) -> i64 (if (fixnump x) x (error "large word")))
+
+  ;; Pointer to buffer k.
+  (def buf ((m int) (k i64)) -> int (+ m (fx+ 65536 (fx* k 1048576))))
+  ;; Pointer to the input words.
+  (def vp ((m int)) -> int (+ m 128))
+  ;; Pointer to the output words.
+  (def outp ((m int)) -> int (+ m 512))
+  ;; Output word i.
+  (def out ((m int) (i i64)) -> int !ffi (ffi-read-i64 (outp m) (fx* 8 i)))
+
+  ;; Copy s into buffer k and return its address.
+  (def lend ((m int) (k i64) (s str)) -> int !ffi (progn (if (equal s "") nil (ffi-write-bytes (buf m k) (len s) s))
+                                                    (buf m k)))
+
+  ;; Store words xs at p.
+  (def words ((p int) (xs (list int)) (i i64)) -> int !ffi
+    (if (null xs) p (progn (ffi-write-i64 p (fx* 8 i) (car xs)) (words p (cdr xs) (fx+ i 1)))))
+
+  ;; Zero n words at p.
+  (def wipe ((p int) (n i64)) -> i64 !ffi (if (fx= n 0) 0
+                                            (progn (ffi-write-i64 p (fx* 8 (fx- n 1)) 0) (wipe p (fx- n 1)))))
+
+  ;; Next random number below n, from a 60-bit xorshift state. A linear generator is too regular here: its low bits repeat
+  ;; within one scenario, so some combinations would never come up.
+  (def rnd ((m int) (n i64)) -> i64 !ffi
+    (let* ((x (small (ffi-read-i64 m 0))) (a (fxxor x (fxshl (fxand x 140737488355327) 13))) (b (fxxor a (fxshr a 7)))
+           (c (fxxor b (fxshl (fxand b 8796093022207) 17))))
+      (ffi-write-i64 m 0 c)
+      (fxmod (fxshr c 9) n)))
+
+  ;; One random element.
+  (def (one-of a) ((m int) (xs (vec a))) -> a !ffi (at xs (rnd m (len xs))))
+
+  ;; 1 for true.
+  (def b01 ((b bool)) -> i64 (if b 1 0))
+
+  ;; Count one check, or stop with both answers.
+  (def (same v w) ((m int) (what str) (new v) (old w) (input str)) -> i64 !ffi
+    (if (equal new old)
+      (progn (ffi-write-i64 m 8 (+ (ffi-read-i64 m 8) 1)) 0)
+      (error (cat "[FAIL] direct_core " what ": direct " (format-sexp new) ", leaf " (format-sexp old) " on " input))))
+
+  ;; Run f with n, n - 1, and so on down to 1.
+  (def (times !e) ((n i64) (f (fn (i64) i64 !e))) -> i64 !e (if (fx= n 0) 0 (progn (f n) (times (fx- n 1) f)))))
