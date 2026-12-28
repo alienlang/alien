@@ -1,7 +1,7 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/cuda_leaves/m18_c7d_dw_stream_hsoc_fs_test.aln
 ;;; Certification suite for Wave C7D freestanding zero-UND hidden leaves:
-;;;   - ext/ml/kernels/rt_dw_stream_leaves.aln (36 GLOBAL HIDDEN dw_fs_* symbols)
+;;;   - ext/ml/kernels/rt_core_mods/rt_dw_stream_leaves.aln (36 GLOBAL HIDDEN dw_fs_* symbols)
 ;;;   - ext/ml/kernels/rt_cuda_mods/rt_hopper_soc_leaves.aln (13 GLOBAL HIDDEN hsoc_fs_* symbols)
 ;;; Verifies:
 ;;;   1. 3-target cross-compile & visibility audit (x86-64 ELF64, AArch64 ELF64, AArch64 Mach-O 64):
@@ -22,7 +22,7 @@
 (def- chk! ((msg str) (ok bool)) -> bool
   (if ok t (error (cat "m18_c7d_dw_stream_hsoc_fs_test FAIL: " msg))))
 
-;; Exact list of all 36 GLOBAL HIDDEN exports in ext/ml/kernels/rt_dw_stream_leaves.aln.
+;; Exact list of all 36 GLOBAL HIDDEN exports in ext/ml/kernels/rt_core_mods/rt_dw_stream_leaves.aln.
 (def- dw-syms () -> (list str)
   (list "dw_fs_dense_bits" "dw_fs_hash_ref" "dw_fs_uhm_ref" "dw_fs_options_bytes"
         "dw_fs_pack_options" "dw_fs_plan" "dw_fs_init_slots" "dw_fs_decode_column"
@@ -1437,7 +1437,7 @@
 
 ;; Runs the complete Wave C7D certification suite inside tmp.
 (def- run-all! ((alien str) (arun str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((dw-o (audit-leaf-3targets! alien tmp "rt_dw_stream_leaves" "ext/ml/kernels/rt_dw_stream_leaves.aln" (dw-syms)))
+  (let* ((dw-o (audit-leaf-3targets! alien tmp "rt_dw_stream_leaves" "ext/ml/kernels/rt_core_mods/rt_dw_stream_leaves.aln" (dw-syms)))
          (hs-o (audit-leaf-3targets! alien tmp "rt_hopper_soc_leaves" "ext/ml/kernels/rt_cuda_mods/rt_hopper_soc_leaves.aln" (hsoc-syms)))
          (_dyn (audit-runtime-exports!))
          (orc-c (sh/path-join tmp "c7d_oracle.c"))

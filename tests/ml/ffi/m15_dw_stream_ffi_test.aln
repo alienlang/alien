@@ -417,7 +417,7 @@
              (target (ch/host-target))
              (ok-leaves (run-step! "compile freestanding rt_dw_stream_leaves.aln"
                                    (list alien "--target" target "--lib" "--freestanding" "--hidden" "-O2" "--caps" "ffi" "--verify-ir"
-                                         "--file" "ext/ml/kernels/rt_dw_stream_leaves.aln"
+                                         "--file" "ext/ml/kernels/rt_core_mods/rt_dw_stream_leaves.aln"
                                          "--out-obj" leaves-o)
                                    nil nil))
              (ok-rt (and ok-leaves

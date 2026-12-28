@@ -1434,7 +1434,7 @@
          (text (cat pre "\n"
                     (read-file "ext/ml/kernels/rt_cuda_mods/rt_safetensors_parse_leaves.aln") "\n"
                     (read-file "ext/ml/kernels/rt_cuda_mods/rt_safetensors_leaves.aln") "\n"
-                    (read-file "ext/ml/kernels/rt_bulk_io_leaves.aln") "\n"
+                    (read-file "ext/ml/kernels/rt_core_mods/rt_bulk_io_leaves.aln") "\n"
                     (read-file "ext/ml/kernels/rt_cuda_mods/rt_st_bulkio_leaves.aln")))
          (src (sh/path-join tmp (cat target ".aln")))
          (hdr (sh/path-join tmp (cat target ".h")))

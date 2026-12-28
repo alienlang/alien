@@ -5,7 +5,7 @@
 ;;; Wave 2F freestanding Typed Alien-S leaves:
 ;;;   - ext/ml/kernels/rt_cuda_mods/rt_nvfp4_leaves.aln (nv_as_*)
 ;;;   - ext/ml/kernels/rt_cuda_mods/rt_tts_leaves.aln (tts_as_*)
-;;;   - ext/ml/kernels/rt_flux_leaves.aln (flx_as_*)
+;;;   - ext/ml/kernels/rt_core_mods/rt_flux_leaves.aln (flx_as_*)
 ;;;   - ext/ml/kernels/rt_cuda_mods/rt_vit_leaves.aln (vit_as_*)
 ;;;   - ext/ml/kernels/rt_cuda_mods/rt_quant_suite_leaves.aln (qs_as_*)
 
@@ -346,7 +346,7 @@
                                        "xa-tts-layout-src,xa-tts-util-src,xa-tts-util-b-src,xa-tts-mega-src,xa-tts-mega-b-src,xa-tts-dec-ops-src,xa-tts-prefill-src,xa-tts-codec-ops-src,xa-tts-codec-b-src"
                                        (sh/path-join tmp "rt_tts_leaves.o")))
                               (flx-o (wa/build-leaf!
-                                       "ext/ml/kernels/rt_flux_leaves.aln"
+                                       "ext/ml/kernels/rt_core_mods/rt_flux_leaves.aln"
                                        "xa-flx-layout-src,xa-flx-util-src,xa-flx-cache-ops-src,xa-flx-mmdit-src,xa-flx-mmdit-b-src,xa-flx-vae-src,xa-flx-vae-b-src"
                                        (sh/path-join tmp "rt_flux_leaves.o")))
                               (vit-o (wa/build-leaf!

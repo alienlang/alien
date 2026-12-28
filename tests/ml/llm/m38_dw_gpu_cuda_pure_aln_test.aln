@@ -429,7 +429,7 @@
          (leaf-o (sh/path-join dir "c9d_leaves.o"))
          (r0 (sh/exec-timeout 60 nil
                (list alien "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir" "--target" (host-target)
-                     "--file" "ext/ml/kernels/rt_c9d_dw_arena_guards_leaves.aln" "--out-obj" leaf-o) ""))
+                     "--file" "ext/ml/kernels/rt_core_mods/rt_c9d_dw_arena_guards_leaves.aln" "--out-obj" leaf-o) ""))
          (r1 (sh/exec-timeout 180 nil
                (list alien "--lib" "-O2" "--strict-c-abi" "--lib-prefix" "dw_"
                      "--lib-dir" "ext/ml/dw_gpu" "--lib-dir" "lib"

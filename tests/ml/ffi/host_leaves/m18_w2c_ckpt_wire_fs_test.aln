@@ -4,7 +4,7 @@
 ;;; nm -u / portable .so/.dylib symbol-leak audit, negative #error checks,
 ;;; and Clang UBSan host-integration suite for Wave 2C freestanding Typed Alien-S leaves:
 ;;;   - ext/ml/kernels/rt_cuda_mods/rt_path_wire_leaves.aln (pg_as_*, fp8_as_*)
-;;;   - ext/ml/kernels/rt_ckpt_e2e_leaves.aln (ckpt_as_*, rse_as_*)
+;;;   - ext/ml/kernels/rt_core_mods/rt_ckpt_e2e_leaves.aln (ckpt_as_*, rse_as_*)
 
 (import sh :as sh)
 (import str :as s)
@@ -799,7 +799,7 @@
          (tr (xa-try (lambda () -> i64
                        (let* ((pw-o (build-and-audit-leaf! tmp "ext/ml/kernels/rt_cuda_mods/rt_path_wire_leaves.aln"
                                                            "rt_path_wire_leaves.o"))
-                              (ce-o (build-and-audit-leaf! tmp "ext/ml/kernels/rt_ckpt_e2e_leaves.aln"
+                              (ce-o (build-and-audit-leaf! tmp "ext/ml/kernels/rt_core_mods/rt_ckpt_e2e_leaves.aln"
                                                            "rt_ckpt_e2e_leaves.o"))
                               (_so (audit-so-no-leaks! (list pw-o ce-o)))
                               (drv-src (sh/path-join tmp "w2c_drv.aln"))

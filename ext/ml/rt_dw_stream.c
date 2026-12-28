@@ -3,7 +3,7 @@
 #endif
 /* System adapter for the ALDW stream: file descriptors, threads, memory and typed CUDA driver calls. Wire
  * validation, layouts, transforms, worker state machines and queue transitions are the dw_fs_* leaves in
- * ext/ml/kernels/rt_dw_stream_leaves.aln. */
+ * rt_core_mods/rt_dw_stream_leaves.aln. */
 #include "rt_dw_stream.h"
 #include "rt_device_abi.h"
 
@@ -103,7 +103,7 @@ struct rt_dw_stream {
     bool started, have_producer, have_uploader, stopping, input_ended, finished, cuda_faulted;
 };
 
-/* Freestanding zero-UND Alien leaves (ext/ml/kernels/rt_dw_stream_leaves.aln). */
+/* Freestanding zero-UND Alien leaves (rt_core_mods/rt_dw_stream_leaves.aln). */
 extern uint32_t dw_fs_dense_bits(uint32_t xb, uint32_t mb, uint32_t ib);
 extern uint64_t dw_fs_hash_ref(uint64_t id, uint64_t seed, uint64_t rows);
 extern int32_t dw_fs_uhm_ref(int64_t *out, uint64_t max_len, const int64_t *ids, uint64_t ilen);
@@ -128,7 +128,7 @@ extern int32_t dw_fs_release_match(const DwOutput *o, uint64_t os, const rt_dw_g
 extern int32_t dw_fs_release_commit(void *q, DwOutput *o, uint64_t os, uint32_t slot, int32_t faulted);
 extern int32_t dw_fs_any_leased(const DwOutput *o, uint64_t os);
 
-/* C-ABI layout pins matching ext/ml/kernels/rt_dw_stream_leaves.aln. */
+/* C-ABI layout pins matching rt_core_mods/rt_dw_stream_leaves.aln. */
 #define AT(T, f) offsetof(T, f)
 #define QUEUE(f) (AT(rt_dw_stream_t, f) - AT(rt_dw_stream_t, produced))
 typedef rt_dw_stream_config_t DwCfg;

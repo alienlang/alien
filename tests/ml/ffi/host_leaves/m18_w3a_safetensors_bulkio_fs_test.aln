@@ -5,7 +5,7 @@
 ;;; and trapping UBSan host-integration suite for Wave 3A freestanding Typed Alien-S leaves:
 ;;;   - ext/ml/kernels/rt_cuda_mods/rt_safetensors_parse_leaves.aln (stp_as_*)
 ;;;   - ext/ml/kernels/rt_cuda_mods/rt_safetensors_leaves.aln       (st_as_*)
-;;;   - ext/ml/kernels/rt_bulk_io_leaves.aln           (bio_as_*)
+;;;   - ext/ml/kernels/rt_core_mods/rt_bulk_io_leaves.aln           (bio_as_*)
 ;;;   - ext/ml/kernels/rt_cuda_mods/rt_st_bulkio_leaves.aln         (stio_* adapters, same hidden object)
 
 (import sh :as sh)
@@ -708,6 +708,144 @@
       (print "[OK] Trapping UBSan host-integration + safetensors/HF-index/MLB1/septet parity")
       t)))
 
+;; Asserts one command's result: exit 0 when `want` is "", else a failure whose output contains `want`.
+(def- chk-run! ((msg str) (r (tuple i64 str str)) (want str)) -> bool
+  (let ((out (cat (at r 1) (at r 2))))
+    (chk! (cat msg ": rc=" (str (at r 0)) " " out)
+          (if (equal want "") (fx= (at r 0) 0) (and (not (fx= (at r 0) 0)) (s/contains out want))))))
+
+;; Copies each named repo leaf file from ext/ml/kernels/ (or a topic folder) into directory `to` under its base name.
+(def- cp-leaves! ((names (list str)) (to str)) -> bool (!fs !exec)
+  (if (null names) t
+    (progn
+      (chk! (cat "mkdir " to) (sh/mkdir-p to))
+      (chk! (cat "copy " (car names))
+            (sh/cp-file (sh/path-join "ext/ml/kernels" (car names)) (sh/path-join to (sh/basename (car names)))))
+      (cp-leaves! (cdr names) to))))
+
+;; Moves `from` to `to`, then links `from` to it.
+(def- swap-link! ((from str) (to str)) -> bool !exec
+  (chk! "move folder" (fx= (at (sh/exec-cmd (list "mv" from to) "") 0) 0))
+  (chk! "link folder" (fx= (at (sh/exec-cmd (list "ln" "-s" to from) "") 0) 0)))
+
+;; Environment of every make run here: unsets the variables through which a caller could pass flags such as -B.
+(def- make-env () -> (list (pair str (? str)))
+  (list (cons "MAKEFLAGS" nil) (cons "GNUMAKEFLAGS" nil) (cons "MAKELEVEL" nil)))
+
+;; Builds one leaf with the root Makefile in checkout `sb`. `-o` keeps make from rebuilding the compiler.
+(def- make-leaf! ((sb str) (leaf str)) -> (tuple i64 str str) (!fs-ro !exec)
+  (sh/exec-env (make-env)
+               (list "make" "-C" sb "-f" (sh/realpath "Makefile") "-B" "-o" "build/alien" "-o" "Makefile"
+                     (cat "ext/ml/build/" leaf ".o")) ""))
+
+;; Builds one leaf by name with ext/ml/build_rt_lib_leaves.aln in checkout `sb`.
+(def- rt-lib-leaf! ((sb str)) -> (tuple i64 str str) (!fs-ro !exec)
+  (sh/exec-cmd (list (find-tool "alien-run") "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--repo" sb
+                     "--out-dir" (sh/path-join sb "out") "--alien" (sh/path-join sb "build/alien")
+                     "--leaf" "rt_dlpack_leaves") ""))
+
+;; Runs build_fs_leaf_obj.aln on checkout `sb`.
+(def- fs-leaf! ((sb str) (args (list str))) -> (tuple i64 str str) (!fs-ro !exec)
+  (sh/exec-cmd (append (list (find-tool "alien-run") "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                             "--repo-root" sb "--visibility" "hidden" "--alien" (sh/path-join sb "build/alien")
+                             "--verifier" (find-tool "alien-ir-verify")) args) ""))
+
+;; Builds the W3A bundle from the sources in `dir`, with the shared prelude read from `pre`.
+(def- w3a-leaf! ((sb str) (dir str) (pre str)) -> (tuple i64 str str) (!fs-ro !exec)
+  (fs-leaf! sb (list "--prelude" (sh/path-join pre "rt_w3_common_leaves.aln") "--src" (cat dir "/rt_st_bulkio_leaves.aln")
+                     "--quoted-def" "w3a" "--out" (sh/path-join sb "out/w3a.o"))))
+
+;; Builds the flat leaf in checkout `sb` while its kernel folder `k` has mode 311, so it can be searched but not listed.
+;; Only a folder with the TOPIC-FOLDERS marker needs the listing. Root can always list, so it skips. Restores the mode and
+;; the marker before any check can fail.
+(def- check-unlistable! ((sb str) (k str)) -> bool (!io !fs !fs-ro !exec)
+  (if (equal (s/trim (at (sh/exec-cmd (list "id" "-u") "") 1)) "0")
+    (progn (print "[SKIP] W3A mode 311 kernel folder: running as root") t)
+    (let* ((c1 (sh/exec-cmd (list "chmod" "311" k) ""))
+           (marked (rt-lib-leaf! sb))
+           (_u (sys-unlink (sh/path-join k "TOPIC-FOLDERS")))
+           (plain (rt-lib-leaf! sb))
+           (c2 (sh/exec-cmd (list "chmod" "755" k) "")))
+      (cp-leaves! (list "TOPIC-FOLDERS") k)
+      (chk-run! "chmod 311" c1 "")
+      (chk-run! "chmod 755" c2 "")
+      (chk-run! "mode 311 folder with a marker" marked "cannot read directory")
+      (chk-run! "mode 311 folder without a marker" plain "")
+      (print "[OK] Mode 311 kernel folder: flat leaf builds without a marker, refused with one")
+      t)))
+
+;; Topic folder guards of the two leaf builders and of the two Makefile recipes that call the compiler directly. Works in
+;; a small checkout `sb`, and pairs every refusal with a build that succeeds without the fault.
+(def- check-topic-guards! ((tmp str) (stio-o str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((sb (sh/path-join (str (sh/realpath tmp)) "topic_sb"))
+         (k (sh/path-join sb "ext/ml/kernels"))
+         (mods (sh/path-join k "rt_core_mods"))
+         (vend (sh/path-join sb "vendor/vendor_mods"))
+         (out (sh/path-join sb "out"))
+         (cuda (sh/path-join k "rt_cuda_mods"))
+         (w3 (list "rt_cuda_mods/rt_st_bulkio_leaves.aln" "rt_cuda_mods/rt_safetensors_parse_leaves.aln"
+                   "rt_cuda_mods/rt_safetensors_leaves.aln"))
+         (alien (str (sh/realpath (find-tool "alien"))))
+         (_cp (progn (cp-leaves! (list "TOPIC-FOLDERS" "build_fs_leaf_obj.aln" "rt_w3_common_leaves.aln") k)
+                     (cp-leaves! w3 cuda)
+                     (cp-leaves! (list "rt_core_mods/rt_bulk_io_leaves.aln" "rt_core_mods/rt_dlpack_leaves.aln"
+                                       "rt_core_mods/rt_dw_stream_leaves.aln" "rt_core_mods/rt_cuda_kv_leaves.aln") mods)
+                     (cp-leaves! (cons "rt_core_mods/rt_bulk_io_leaves.aln" w3) vend)
+                     (sh/mkdir-p (sh/path-join sb "lib")) (sh/mkdir-p (sh/path-join sb "build")) (sh/mkdir-p out)
+                     (sh/exec-cmd (list "ln" "-s" alien (sh/path-join sb "build/alien")) "")))
+         (batch (list "--batch-w2" "w9b" "--out-dir" out))
+         (obj (sh/path-join out "w3a.o"))
+         (flat (sh/path-join k "rt_dlpack_leaves.aln"))
+         (flat-als (sh/path-join k "rt_dlpack_leaves.als"))
+         (dup "flat and topic-folder copies of one leaf refused")
+         ;; Looks make up as make-leaf! does: fixed system folders first, then the absolute folders on PATH.
+         (make? (fx= (at (sh/exec-env (make-env) (list "make" "--version") "") 0) 0)))
+    ;; A stale flat copy must not win over the topic-folder file, and an .als file is not the .aln leaf.
+    (chk-run! "topic leaf by name" (rt-lib-leaf! sb) "")
+    (cp-leaves! (list "rt_core_mods/rt_dlpack_leaves.aln") k)
+    (chk-run! "flat + topic leaf" (rt-lib-leaf! sb) dup)
+    (sys-unlink (sh/path-join k "TOPIC-FOLDERS"))
+    (chk-run! "flat + topic leaf without a marker" (rt-lib-leaf! sb) dup)
+    (cp-leaves! (list "TOPIC-FOLDERS") k)
+    (sys-rename flat flat-als)
+    (chk-run! "flat .als + topic .aln" (rt-lib-leaf! sb) "two files hold the same module")
+    (sys-unlink (sh/path-join mods "rt_dlpack_leaves.aln"))
+    (chk-run! "only .als" (rt-lib-leaf! sb) "leaf source is not rt_dlpack_leaves.aln")
+    (sys-rename flat-als flat)
+    (check-unlistable! sb k)
+    (sys-unlink flat)
+    (cp-leaves! (list "rt_core_mods/rt_dlpack_leaves.aln") mods)
+    ;; The W3A bundle finds its parts in topic folders, or beside src in an ordinary folder whose name ends in _mods.
+    (chk-run! "W3A parts in topic folders" (w3a-leaf! sb cuda k) "")
+    (chk! "topic W3A object" (equal (read-file obj) (read-file stio-o)))
+    (sys-unlink obj)
+    (chk-run! "W3A source with a doubled slash" (w3a-leaf! sb (cat cuda "/") k) "")
+    (chk! "doubled slash W3A object" (equal (read-file obj) (read-file stio-o)))
+    (sys-unlink obj)
+    (chk-run! "W3A parts in vendor_mods" (w3a-leaf! sb vend k) "")
+    (chk! "vendor_mods W3A object" (equal (read-file obj) (read-file stio-o)))
+    (cp-leaves! (list "rt_core_mods/rt_bulk_io_leaves.aln") k)
+    (chk-run! "W3A flat + topic part" (w3a-leaf! sb cuda k) dup)
+    (sys-unlink (sh/path-join k "rt_bulk_io_leaves.aln"))
+    (sh/exec-cmd (list "ln" "-s" k (sh/path-join sb "klink")) "")
+    (chk-run! "symlinked prelude folder" (w3a-leaf! sb cuda (sh/path-join sb "klink")) "symlinked ancestor directory refused")
+    ;; A symlinked topic folder stops batch builds and make, even over a warm object. Only the make checks need make.
+    (if (not make?) (print "[SKIP] W3A Makefile leaf guards: make not found"))
+    (chk-run! "batch with a real topic folder" (fs-leaf! sb batch) "")
+    (if make?
+      (progn
+        (chk-run! "make rt_dlpack_leaves" (make-leaf! sb "rt_dlpack_leaves") "")
+        (chk-run! "make rt_dw_stream_leaves" (make-leaf! sb "rt_dw_stream_leaves") "")))
+    (swap-link! mods (sh/path-join sb "real_mods"))
+    (chk-run! "batch with a symlinked topic folder" (fs-leaf! sb batch) "symlinked ancestor directory refused")
+    (if make?
+      (progn
+        (chk-run! "make symlinked rt_dlpack folder" (make-leaf! sb "rt_dlpack_leaves") "symlinked or missing leaf source refused")
+        (chk-run! "make symlinked rt_dw_stream folder" (make-leaf! sb "rt_dw_stream_leaves") "symlinked or missing leaf source refused")))
+    (print (cat "[OK] Topic folder guards: duplicate leaf, .als leaf, vendor_mods siblings, symlinked folder in batch"
+                (if make? " and make" "")))
+    t))
+
 ;; Audit the composed object, then run the Pure-Alien C-ABI driver and trapping UBSan host test.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((un (sh/exec-cmd (list "uname" "-s") ""))
@@ -719,6 +857,7 @@
                                                         "rt_st_bulkio_leaves.o" darwin))
                               (stio-o (car r))
                               (all-syms (cdr r))
+                              (_tg (check-topic-guards! tmp stio-o))
                               (al (find-tool "alien"))
                               (cc (ch/cc-command))
                               (_cc (chk! "C compiler required for link" (pairp cc)))

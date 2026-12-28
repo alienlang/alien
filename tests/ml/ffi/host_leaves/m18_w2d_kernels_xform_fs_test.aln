@@ -2,8 +2,8 @@
 ;;; tests/ml/ffi/host_leaves/m18_w2d_kernels_xform_fs_test.aln
 ;;; Direct Pure-Alien C-ABI, parity, adversarial edge-case, nm -u / .so symbol-leak,
 ;;; and Clang UBSan host-integration suite for Wave 2D freestanding Typed Alien-S leaves:
-;;;   - ext/ml/kernels/rt_cuda_kernels_leaves.aln (ck_as_*)
-;;;   - ext/ml/kernels/rt_cuda_xform_leaves.aln (xf_as_*)
+;;;   - ext/ml/kernels/rt_core_mods/rt_cuda_kernels_leaves.aln (ck_as_*)
+;;;   - ext/ml/kernels/rt_core_mods/rt_cuda_xform_leaves.aln (xf_as_*)
 
 (import devtools.mod_path :as mp)
 (import fs_safe :as fss)
@@ -1052,11 +1052,11 @@
          (_chk (chk! "mktemp-dir failed" (stringp tmp)))
          (tr (xa-try (lambda () -> i64
                        (let* ((ck-o (build-and-audit-leaf!
-                                      tmp "ext/ml/kernels/rt_cuda_kernels_leaves.aln"
+                                      tmp "ext/ml/kernels/rt_core_mods/rt_cuda_kernels_leaves.aln"
                                       "xa-ck-layout-src,xa-ck-util-src,xa-ck-str-src,xa-ck-hwcaps-src,xa-ck-ldcache-src,xa-ck-ptx-src,xa-ck-hash-src,xa-ck-ht-src,xa-ck-smem-src,xa-ck-launch-src,xa-ck-errtext-src,xa-ck-launch-err-src,xa-ck-half-src,xa-ck-strided-src,xa-ck-strided-err-src,xa-ck-vec-src"
                                       "rt_cuda_kernels_leaves.o"))
                               (xf-o (build-and-audit-leaf!
-                                      tmp "ext/ml/kernels/rt_cuda_xform_leaves.aln"
+                                      tmp "ext/ml/kernels/rt_core_mods/rt_cuda_xform_leaves.aln"
                                       "xa-xf-layout-src,xa-xf-util-src,xa-xf-geom-src,xa-xf-verb-src,xa-xf-arg-src,xa-xf-norm-src,xa-xf-norm-bwd-src,xa-xf-swiglu-src,xa-xf-elem-src,xa-xf-seq-a-src,xa-xf-seq-b-src,xa-xf-opt-attn-src,xa-xf-gemm-src"
                                       "rt_cuda_xform_leaves.o"))
                               (_so (audit-so-no-leaks! (list ck-o xf-o)))

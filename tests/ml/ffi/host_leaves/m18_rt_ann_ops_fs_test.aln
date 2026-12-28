@@ -252,7 +252,7 @@
                              "#include <fenv.h>\nint ann_fe_downward(void) { return FE_DOWNWARD; }\n"))
          (_env (wa/chk! (cat "compile fenv macro: " (at macro 2)) (fx= (at macro 0) 0)))
          (build (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                                   "--src" "ext/ml/kernels/rt_ann_ops_leaves.aln" "--quoted-def" "auto"
+                                   "--src" "ext/ml/kernels/rt_core_mods/rt_ann_ops_leaves.aln" "--quoted-def" "auto"
                                    "--visibility" "hidden" "--allow-fp-simd" "--out" obj
                                    "--alien" "build/alien" "--verifier" "build/alien-ir-verify") "")))
     (wa/chk! (cat "build ANN leaf: " (at build 1) (at build 2)) (fx= (at build 0) 0))

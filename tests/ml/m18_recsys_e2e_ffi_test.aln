@@ -186,12 +186,12 @@
                                      "--file" "ext/ml/kernels/rt_cuda_mods/rt_recsys_math_leaves.aln")))
             (ok3 (ch/run-step! "build rt_ckpt_e2e_leaves.o (--strict-unpriv)"
                                (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                                     "--src" "ext/ml/kernels/rt_ckpt_e2e_leaves.aln"
+                                     "--src" "ext/ml/kernels/rt_core_mods/rt_ckpt_e2e_leaves.aln"
                                      "--quoted-def" "auto" "--visibility" "hidden"
                                      "--out" ce-o "--alien" alien "--compiler" (str comp) "--verifier" ver)))
             (ok4 (ch/run-step! "build rt_c7b_recsys_e2e_leaves.o (--strict-unpriv --visibility hidden)"
                                (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                                     "--src" "ext/ml/kernels/rt_c7b_recsys_e2e_leaves.aln"
+                                     "--src" "ext/ml/kernels/rt_core_mods/rt_c7b_recsys_e2e_leaves.aln"
                                      "--quoted-def" "auto" "--visibility" "hidden"
                                      "--out" c7b-o "--alien" alien "--compiler" (str comp) "--verifier" ver))))
         (and ok1 ok2 ok3 ok4

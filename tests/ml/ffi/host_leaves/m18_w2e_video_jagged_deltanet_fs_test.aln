@@ -5,7 +5,7 @@
 ;;; and Clang UBSan host-integration suite for Wave 2E freestanding Typed Alien-S leaves:
 ;;;   - ext/ml/kernels/rt_cuda_mods/rt_video_dit_leaves.aln (vd_as_*)
 ;;;   - ext/ml/kernels/rt_cuda_mods/rt_jagged_attn_leaves.aln (jag_as_*)
-;;;   - ext/ml/kernels/rt_deltanet_leaves.aln (dn_as_*)
+;;;   - ext/ml/kernels/rt_core_mods/rt_deltanet_leaves.aln (dn_as_*)
 
 (import sh :as sh)
 (import str :as s)
@@ -1288,7 +1288,7 @@
                                        "xa-jag-layout-src,xa-jag-util-a-src,xa-jag-util-b-src,xa-jag-core-a-src,xa-jag-core-b-src,xa-jag-verbs-a-src,xa-jag-verbs-b-src,xa-jag-verbs-c-src"
                                        (sh/path-join tmp "rt_jagged_attn_leaves.o")))
                               (dn-o (wa/build-leaf!
-                                      "ext/ml/kernels/rt_deltanet_leaves.aln"
+                                      "ext/ml/kernels/rt_core_mods/rt_deltanet_leaves.aln"
                                       "xa-dn-layout-src,xa-dn-util-src,xa-dn-core-a-src,xa-dn-core-b-src,xa-dn-attn-a-src,xa-dn-attn-b-src,xa-dn-moe-a-src,xa-dn-moe-b-src,xa-dn-entry-src"
                                       (sh/path-join tmp "rt_deltanet_leaves.o")))
                               (w2e-objs (list vd-o jag-o dn-o))

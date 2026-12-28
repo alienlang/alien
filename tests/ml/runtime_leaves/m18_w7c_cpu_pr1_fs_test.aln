@@ -1,8 +1,8 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml
 ;;; tests/ml/runtime_leaves/m18_w7c_cpu_pr1_fs_test.aln
 ;;; Certification suite for Wave 7C freestanding Typed Alien-S CPU PR #1 leaves:
-;;;   - ext/ml/kernels/rt_cpu_pr1_leaves.aln (17 GLOBAL HIDDEN pr1_as_* symbols)
-;;;   - ext/ml/kernels/rt_cpu_pr1_istft_leaves.aln (19 GLOBAL HIDDEN pr1_as_istft_* symbols: 13 planners and steps here, 6 FP kernels in m70)
+;;;   - ext/ml/kernels/rt_core_mods/rt_cpu_pr1_leaves.aln (17 GLOBAL HIDDEN pr1_as_* symbols)
+;;;   - ext/ml/kernels/rt_core_mods/rt_cpu_pr1_istft_leaves.aln (19 GLOBAL HIDDEN pr1_as_istft_* symbols: 13 planners and steps here, 6 FP kernels in m70)
 ;;; Verifies x86-64-none (elf64) + aarch64-none (elf64 + macho64) --strict-unpriv, 0 UND, 0 relocs,
 ;;; exact 17+19=36 symbol-name census across ELF64 and Mach-O64 (LC_SYMTAB), --batch-w2 w7c & w1b,
 ;;; 5-source freshness + .o SHA-256 sidecars + 36/36 local presence + 0/36 leaked dynsyms on BOTH
@@ -19,7 +19,7 @@
 (def- chk! ((msg str) (ok bool)) -> bool
   (if ok t (error (cat "m18_w7c_cpu_pr1_fs_test FAIL: " msg))))
 
-;; Exact list of 17 live GLOBAL HIDDEN exports in ext/ml/kernels/rt_cpu_pr1_leaves.aln.
+;; Exact list of 17 live GLOBAL HIDDEN exports in ext/ml/kernels/rt_core_mods/rt_cpu_pr1_leaves.aln.
 (def- w7c-pr1-syms () -> (list str)
   (list "pr1_as_worker_range" "pr1_as_pad1d_plan" "pr1_as_pad2d_plan"
         "pr1_as_rope_plan" "pr1_as_sdpa_plan" "pr1_as_sdpa_causal_nkeys" "pr1_as_has_any_nf_f32"
@@ -27,7 +27,7 @@
         "pr1_as_conv2d_co_bounds" "pr1_as_conv2d_job_coords" "pr1_as_conv_t2d_plan"
         "pr1_as_pack" "pr1_as_gemm" "pr1_as_sparse"))
 
-;; Exact list of 19 GLOBAL HIDDEN exports in ext/ml/kernels/rt_cpu_pr1_istft_leaves.aln.
+;; Exact list of 19 GLOBAL HIDDEN exports in ext/ml/kernels/rt_core_mods/rt_cpu_pr1_istft_leaves.aln.
 (def- w7c-istft-syms () -> (list str)
   (list "pr1_as_istft_plan" "pr1_as_istft_fill_seam_slots" "pr1_as_istft_scan_win"
         "pr1_as_istft_pass2_seg" "pr1_as_istft_ext_plan" "pr1_as_istft_ext_build_max_tabs"
@@ -183,8 +183,8 @@
 (def- artifact-stale-p ((bin str)) -> bool (!fs-ro)
   (let ((mt (path-mtime bin))
         (s1 (path-mtime "ext/ml/rt_cpu_pr1_ops.h"))
-        (s2 (path-mtime "ext/ml/kernels/rt_cpu_pr1_leaves.aln"))
-        (s3 (path-mtime "ext/ml/kernels/rt_cpu_pr1_istft_leaves.aln"))
+        (s2 (path-mtime "ext/ml/kernels/rt_core_mods/rt_cpu_pr1_leaves.aln"))
+        (s3 (path-mtime "ext/ml/kernels/rt_core_mods/rt_cpu_pr1_istft_leaves.aln"))
         (s4 (path-mtime "ext/ml/kernels/rt_w3_common_leaves.aln"))
         (s5 (path-mtime "ext/ml/kernels/build_fs_leaf_obj.aln")))
     (or (fx<= mt 0) (fx<= s1 0) (fx<= s2 0) (fx<= s3 0) (fx<= s4 0) (fx<= s5 0)
@@ -1358,7 +1358,7 @@
 
 ;; Rebuild the compute object without cache hits and require identical bytes.
 (def- check-repeat! ((tmp str) (obj str) (tgt str) (fmt str)) -> bool (!io !fs !fs-ro !exec)
-  (let ((second (build-audit-leaf! tmp "ext/ml/kernels/rt_cpu_pr1_leaves.aln" "repeat.o" tgt fmt)))
+  (let ((second (build-audit-leaf! tmp "ext/ml/kernels/rt_core_mods/rt_cpu_pr1_leaves.aln" "repeat.o" tgt fmt)))
     (chk! (cat "non-deterministic PR1 object: " obj) (equal (read-file obj) (read-file second)))))
 
 ;; Entrypoint for Wave 7C freestanding Typed Alien-S CPU PR #1 leaf certification suite.
@@ -1370,12 +1370,12 @@
                         (is-mac (equal os-name "Darwin"))
                         (host-arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
                         (is-a64 (or (equal host-arch "aarch64") (equal host-arch "arm64")))
-                        (x64-1 (build-audit-leaf! tmp "ext/ml/kernels/rt_cpu_pr1_leaves.aln" "pr1_x64.o" "x86-64-none" "elf64"))
-                        (x64-2 (build-audit-leaf! tmp "ext/ml/kernels/rt_cpu_pr1_istft_leaves.aln" "istft_x64.o" "x86-64-none" "elf64"))
-                        (a64-1 (build-audit-leaf! tmp "ext/ml/kernels/rt_cpu_pr1_leaves.aln" "pr1_a64.o" "aarch64-none" "elf64"))
-                        (a64-2 (build-audit-leaf! tmp "ext/ml/kernels/rt_cpu_pr1_istft_leaves.aln" "istft_a64.o" "aarch64-none" "elf64"))
-                        (mac-1 (build-audit-leaf! tmp "ext/ml/kernels/rt_cpu_pr1_leaves.aln" "pr1_m64.o" "aarch64-none" "macho64"))
-                        (mac-2 (build-audit-leaf! tmp "ext/ml/kernels/rt_cpu_pr1_istft_leaves.aln" "istft_m64.o" "aarch64-none" "macho64"))
+                        (x64-1 (build-audit-leaf! tmp "ext/ml/kernels/rt_core_mods/rt_cpu_pr1_leaves.aln" "pr1_x64.o" "x86-64-none" "elf64"))
+                        (x64-2 (build-audit-leaf! tmp "ext/ml/kernels/rt_core_mods/rt_cpu_pr1_istft_leaves.aln" "istft_x64.o" "x86-64-none" "elf64"))
+                        (a64-1 (build-audit-leaf! tmp "ext/ml/kernels/rt_core_mods/rt_cpu_pr1_leaves.aln" "pr1_a64.o" "aarch64-none" "elf64"))
+                        (a64-2 (build-audit-leaf! tmp "ext/ml/kernels/rt_core_mods/rt_cpu_pr1_istft_leaves.aln" "istft_a64.o" "aarch64-none" "elf64"))
+                        (mac-1 (build-audit-leaf! tmp "ext/ml/kernels/rt_core_mods/rt_cpu_pr1_leaves.aln" "pr1_m64.o" "aarch64-none" "macho64"))
+                        (mac-2 (build-audit-leaf! tmp "ext/ml/kernels/rt_core_mods/rt_cpu_pr1_istft_leaves.aln" "istft_m64.o" "aarch64-none" "macho64"))
                         (h1 (cond (is-mac mac-1) (is-a64 a64-1) (t x64-1)))
                         (h2 (cond (is-mac mac-2) (is-a64 a64-2) (t x64-2))))
                    (check-repeat! tmp x64-1 "x86-64-none" "elf64")

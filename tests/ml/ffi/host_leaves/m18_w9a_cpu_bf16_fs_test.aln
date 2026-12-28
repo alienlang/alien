@@ -1,7 +1,7 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/host_leaves/m18_w9a_cpu_bf16_fs_test.aln
 ;;; Certification suite for Wave 9A freestanding Typed Alien-S CPU BF16 + FFI leaves:
-;;;   - ext/ml/kernels/rt_cpu_bf16_ffi_leaves.aln (14 GLOBAL HIDDEN bf16ffi_as_* symbols)
+;;;   - ext/ml/kernels/rt_core_mods/rt_cpu_bf16_ffi_leaves.aln (14 GLOBAL HIDDEN bf16ffi_as_* symbols)
 ;;; Verifies x86-64-none (elf64) + aarch64-none (elf64 + macho64) --strict-unpriv, 0 UND, 0 relocs,
 ;;; 0 w3_* symbols, 0 rt_prim_oob/ud2 traps, Mach-O64 LC_SEGMENT_64 nreloc == 0 + LC_SYMTAB exact
 ;;; 14/14 N_PEXT census, ELF64 exact 14/14 GLOBAL HIDDEN census, --batch-w2 w9a & w1b, standalone
@@ -22,7 +22,7 @@
 (def- chk! ((msg str) (ok bool)) -> bool
   (if ok t (error (cat "m18_w9a_cpu_bf16_fs_test FAIL: " msg))))
 
-;; Exact list of 14 live GLOBAL HIDDEN exports in ext/ml/kernels/rt_cpu_bf16_ffi_leaves.aln.
+;; Exact list of 14 live GLOBAL HIDDEN exports in ext/ml/kernels/rt_core_mods/rt_cpu_bf16_ffi_leaves.aln.
 (def- w9a-syms () -> (list str)
   (list "bf16ffi_as_work_range" "bf16ffi_as_ws_round_page" "bf16ffi_as_scratch_grow_cap"
         "bf16ffi_as_hugepage_span" "bf16ffi_as_wpack_bf16_bytes"
@@ -109,7 +109,7 @@
          (vf (find-tool "alien-ir-verify"))
          (out-o (sh/path-join tmp name))
          (argv (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                     "--src" "ext/ml/kernels/rt_cpu_bf16_ffi_leaves.aln"
+                     "--src" "ext/ml/kernels/rt_core_mods/rt_cpu_bf16_ffi_leaves.aln"
                      "--quoted-def" "auto" "--visibility" "hidden"
                      "--target" tgt "--format" fmt "--platform" "macos" "--minos" "14.0"
                      "--out" out-o "--alien" al "--compiler" comp "--verifier" vf))
@@ -161,7 +161,7 @@
 (def- artifact-stale-p ((bin str)) -> bool (!fs-ro)
   (let ((mt (path-mtime bin))
         (s1 (path-mtime "ext/ml/rt_cpu_bf16.h"))
-        (s2 (path-mtime "ext/ml/kernels/rt_cpu_bf16_ffi_leaves.aln"))
+        (s2 (path-mtime "ext/ml/kernels/rt_core_mods/rt_cpu_bf16_ffi_leaves.aln"))
         (s3 (path-mtime "ext/ml/kernels/build_fs_leaf_obj.aln"))
         (s4 (path-mtime "ext/ml/kernels/rt_w3_common_leaves.aln")))
     (or (fx<= mt 0) (fx<= s1 0) (fx<= s2 0) (fx<= s3 0) (fx<= s4 0)

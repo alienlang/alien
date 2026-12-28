@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; Production C11 caller, differential fuzz, hostile-input totality, Valgrind Memcheck,
 ;;; Clang trapping UBSan (incl. float-divide-by-zero), and 50-mutant campaign for Wave BD13:
-;;;   - ext/ml/rt_nccl_opt.h      + ext/ml/kernels/rt_dist_llm_leaves.aln
+;;;   - ext/ml/rt_nccl_opt.h      + ext/ml/kernels/rt_core_mods/rt_dist_llm_leaves.aln
 ;;;   - ext/ml/rt_cuda_lora.h     + ext/ml/kernels/rt_tail_mods/rt_w4e_cuda_ops_leaves.aln
 ;;;   - ext/ml/rt_cuda_dcn_prod.h + ext/ml/kernels/rt_w4c_qwen3_dcn_leaves.aln
 ;;; Set ALIEN_ML_BD13_MUTANTS=1 to run the full 50-mutant GCC SSP + Valgrind + Clang UBSan gate.
@@ -1314,38 +1314,38 @@
 ;; 50 non-equivalent mutants spanning ALL 3 modified leaf .aln files (27) AND ALL 3 C headers (23).
 (def- mutants () -> (list (list str))
   (list
-    ;; 1..9: ext/ml/kernels/rt_dist_llm_leaves.aln
-    (list "nccl-leaf-op-avg-code" "kernels/rt_dist_llm_leaves.aln"
+    ;; 1..9: ext/ml/kernels/rt_core_mods/rt_dist_llm_leaves.aln
+    (list "nccl-leaf-op-avg-code" "kernels/rt_core_mods/rt_dist_llm_leaves.aln"
           "(nop i64 (if (= rop 0) 0 (if (= rop 1) 4 2)))"
           "(nop i64 (if (= rop 0) 0 (if (= rop 1) 0 2)))")
-    (list "nccl-leaf-cap-cpu-allow" "kernels/rt_dist_llm_leaves.aln"
+    (list "nccl-leaf-cap-cpu-allow" "kernels/rt_core_mods/rt_dist_llm_leaves.aln"
           "(if (and (!= is_cap 0) (= is_cuda 0)) (return -2))"
           "(if (and (!= is_cap 0) (= is_cuda 0) (= 1 0)) (return -2))")
-    (list "nccl-leaf-alias-second-pair" "kernels/rt_dist_llm_leaves.aln"
+    (list "nccl-leaf-alias-second-pair" "kernels/rt_core_mods/rt_dist_llm_leaves.aln"
           "(if (< prev bi_best) (progn (set! bi_best prev) (set! bj_best i)))"
           "(if (<= prev bi_best) (progn (set! bi_best i) (set! bj_best prev)))")
-    (list "nccl-leaf-skip-epoch-stamp" "kernels/rt_dist_llm_leaves.aln"
+    (list "nccl-leaf-skip-epoch-stamp" "kernels/rt_core_mods/rt_dist_llm_leaves.aln"
           "(if (and (>= bi 1) (< bi 32768)) (ptr-put-u64! tbl (+ (* bi 28) 20) sep))"
           "(if (= 1 0) (ptr-put-u64! tbl (+ (* bi 28) 20) sep))")
-    (list "nccl-leaf-unpack-off-zero" "kernels/rt_dist_llm_leaves.aln"
+    (list "nccl-leaf-unpack-off-zero" "kernels/rt_core_mods/rt_dist_llm_leaves.aln"
           "(field-put! DllmNcclExecPlan unpack_off out 0 (shr tb 1))"
           "(field-put! DllmNcclExecPlan unpack_off out 0 0)")
-    (list "nccl-leaf-pack-policy-owner" "kernels/rt_dist_llm_leaves.aln"
+    (list "nccl-leaf-pack-policy-owner" "kernels/rt_core_mods/rt_dist_llm_leaves.aln"
           "(own_ok i64 (if (and (or (= pk_o 0) (= pk_o st_a)) (or (= pk_c 0) (= pk_c ctx_a))) 1 0))"
           "(own_ok i64 1)")
-    (list "nccl-leaf-stale-gen-accept" "kernels/rt_dist_llm_leaves.aln"
+    (list "nccl-leaf-stale-gen-accept" "kernels/rt_core_mods/rt_dist_llm_leaves.aln"
           "(!= (ptr-load-u64 tbl (+ w 1)) gen)"
           "(= 1 0)")
-    (list "nccl-leaf-prep-overlap-skip" "kernels/rt_dist_llm_leaves.aln"
+    (list "nccl-leaf-prep-overlap-skip" "kernels/rt_core_mods/rt_dist_llm_leaves.aln"
           (cat "(if (!= (call-leaf dllm_nccl_prep_overlap (ptr-addr tbl) (ptr-addr in_hs) (ptr-addr out_hs)\n"
                "                             (ptr-addr op) (ptr-addr meta_out) (ptr-addr work)\n"
                "                             hn has_out oplen sn wneed) 0)\n"
                "            (return -10))")
           "(if (= 1 0) (return -10))")
-    (list "nccl-leaf-numel-mismatch-ok" "kernels/rt_dist_llm_leaves.aln"
+    (list "nccl-leaf-numel-mismatch-ok" "kernels/rt_core_mods/rt_dist_llm_leaves.aln"
           "(!= out_n in_n)"
           "(= 1 0)")
-    (list "nccl-leaf-fnv-hash-const" "kernels/rt_dist_llm_leaves.aln"
+    (list "nccl-leaf-fnv-hash-const" "kernels/rt_core_mods/rt_dist_llm_leaves.aln"
           "(set! h (call-leaf dllm_fnv_u64 h in_n))"
           "(set! h h)")
     ;; 10..17: ext/ml/rt_nccl_opt.h

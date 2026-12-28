@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/ffi/host_leaves/m18_c7b_interact_recsys_fs_test.aln
 ;;; Comprehensive certification gate for Wave C7B freestanding Typed Alien-S leaves:
-;;;   - ext/ml/kernels/rt_c7b_interact_leaves.aln (2 live GLOBAL HIDDEN c7b_interact_* -> alien-ml-rt/.so only)
+;;;   - ext/ml/kernels/rt_core_mods/rt_c7b_interact_leaves.aln (2 live GLOBAL HIDDEN c7b_interact_* -> alien-ml-rt/.so only)
 ;;;   - RecSys: 5 checked CUDA/ABI leaves and 3 regular Alien control exports -> alien-recsys-e2e only
 ;;;   - Target C/H files: ext/ml/rt_interact_ops.h, ext/ml/rt_recsys_e2e_cuda.h, ext/ml/alien_recsys_e2e.c
 ;;; Gates:
@@ -1063,8 +1063,8 @@
          (rs-tgt (sh/path-join ml-build "alien-recsys-e2e"))
          (mk2 (sh/exec-cmd (list "make" mk-b rs-tgt) ""))
          (_m2 (chk! (cat "bootstrap make alien-recsys-e2e failed: " (at mk2 2)) (fx= (at mk2 0) 0)))
-         (i-src "ext/ml/kernels/rt_c7b_interact_leaves.aln")
-         (r-src "ext/ml/kernels/rt_c7b_recsys_e2e_leaves.aln")
+         (i-src "ext/ml/kernels/rt_core_mods/rt_c7b_interact_leaves.aln")
+         (r-src "ext/ml/kernels/rt_core_mods/rt_c7b_recsys_e2e_leaves.aln")
          (i-syms (interact-syms))
          (r-syms (recsys-syms))
          (ix1 (build-and-audit-leaf! tmp i-src "c7b_i_x64_1.o" "x86-64-none" "elf64" 62 i-syms))
@@ -2047,7 +2047,7 @@
          (po (sh/path-join tmp "c7b_parity.o"))
          (cr (sh/exec-cmd (list cc "-std=c11" "-O2" "-ffp-contract=off" "-c" (sh/path-join tmp "c7b_parity.c") "-o" po) ""))
          (_c (chk! (cat "Gate 5 oracle compile failed: " (at cr 2)) (fx= (at cr 0) 0)))
-         (n (kill-mutants! (report-mutants) 0 cc tmp (read-file "ext/ml/kernels/rt_c7b_recsys_e2e_leaves.aln") host
+         (n (kill-mutants! (report-mutants) 0 cc tmp (read-file "ext/ml/kernels/rt_core_mods/rt_c7b_recsys_e2e_leaves.aln") host
                            (list po i-o (sh/path-join ml-build "rt_recsys_math_leaves.o") (sh/path-join ml-build "rt_w7_interact_leaves.o")))))
     (print (cat "[OK] Gate 5: " (str n) "/" (str (len (report-mutants))) " planted report-packing faults killed"))
     t))

@@ -2,8 +2,8 @@
 ;;; tests/ml/ffi/cuda_leaves/m18_w3c_nccl_oneshot_8gpu_fs_test.aln
 ;;; Direct Pure-Alien C-ABI, bit-exact parity, adversarial edge-case, nm -u / .so symbol-leak,
 ;;; and trapping UBSan host-integration suite for Wave 3 Lane C freestanding Typed Alien-S leaves:
-;;;   - ext/ml/kernels/rt_dist_hostred_8gpu_leaves.aln (hr_as_*, s8_as_*)
-;;;   - ext/ml/kernels/rt_dist_oneshot_leaves.aln      (os_as_*)
+;;;   - ext/ml/kernels/rt_core_mods/rt_dist_hostred_8gpu_leaves.aln (hr_as_*, s8_as_*)
+;;;   - ext/ml/kernels/rt_core_mods/rt_dist_oneshot_leaves.aln      (os_as_*)
 ;;;   - ext/ml/kernels/rt_tail_mods/rt_nccl_p2p_leaves.aln (p2p_as_*)
 
 (import sh :as sh)
@@ -1199,8 +1199,8 @@
          (batch (append (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln" "--repo-root" sb "--batch" "w3c" "--out-dir" out) tools))
          (_cp (cp-tree! "." sb (list "lib/sh.aln" "lib/str.aln" "lib/devtools/mod_path.aln" "ext/ml/kernels/TOPIC-FOLDERS"
                                      "ext/ml/kernels/build_fs_leaf_obj.aln"
-                                     "ext/ml/kernels/rt_w3_common_leaves.aln" "ext/ml/kernels/rt_dist_hostred_8gpu_leaves.aln"
-                                     "ext/ml/kernels/rt_dist_oneshot_leaves.aln" "ext/ml/kernels/rt_tail_mods/rt_nccl_p2p_leaves.aln"
+                                     "ext/ml/kernels/rt_w3_common_leaves.aln" "ext/ml/kernels/rt_core_mods/rt_dist_hostred_8gpu_leaves.aln"
+                                     "ext/ml/kernels/rt_core_mods/rt_dist_oneshot_leaves.aln" "ext/ml/kernels/rt_tail_mods/rt_nccl_p2p_leaves.aln"
                                      "ext/ml/kernels/rt_tail_mods/rt_dist_leaves.aln" "ext/ml/kernels/rt_tail_mods/rt_w2g_awq_leaves.aln")))
          (_mk (chk! "mkdir sandbox" (and (sh/mkdir-p out) (sh/mkdir-p (sh/path-join sb "build")))))
          (_ln (link-tools! (sh/path-join sb "build") (list "alien" "alien-run" "alien-compiler" "alien-ir-verify"))))
@@ -1231,11 +1231,11 @@
          (tr (xa-try (lambda () -> i64
                        (let* ((_tg (check-topic-guards! tmp))
                               (hr8-o (build-and-audit-leaf!
-                                       tmp "ext/ml/kernels/rt_dist_hostred_8gpu_leaves.aln"
+                                       tmp "ext/ml/kernels/rt_core_mods/rt_dist_hostred_8gpu_leaves.aln"
                                        "xa-w3-parse-i64-src,xa-hr8-layout-src,xa-hr-core-src,xa-s8-util-src,xa-s8-ops-src,xa-s8-moe-src"
                                        "rt_dist_hostred_8gpu_leaves.o"))
                               (os-o (build-and-audit-leaf!
-                                      tmp "ext/ml/kernels/rt_dist_oneshot_leaves.aln"
+                                      tmp "ext/ml/kernels/rt_core_mods/rt_dist_oneshot_leaves.aln"
                                       "xa-w3-parse-i64-src,xa-os-layout-src,xa-os-cfg-src,xa-os-setup-src,xa-os-sched-src"
                                       "rt_dist_oneshot_leaves.o"))
                               (p2p-o (build-and-audit-leaf!

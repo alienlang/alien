@@ -1,7 +1,7 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/host_leaves/m18_wave5_dlpack_fs_test.aln
 ;;; Comprehensive Pure-Alien C-ABI unit and integration suite for the freestanding DLPack leaves of ext/ml/alien_ml_dlpack.c:
-;;; the pool-trim export of ext/ml/kernels/rt_dlpack_leaves.aln and 10 validation and planning exports of rt_w7_dlpack_leaves.aln.
+;;; the pool-trim export of ext/ml/kernels/rt_core_mods/rt_dlpack_leaves.aln and 10 validation and planning exports of rt_w7_dlpack_leaves.aln.
 ;;; Exercises all 11 of these freestanding leaves directly via C-ABI (dtypes, alignment, range/overflow,
 ;;; interval overlap/MSD radix sort/merge, candidate/ref/static planners, op-kind classification,
 ;;; pool-trim math over MiB env strings, buffer/arg/DLPack validation, ref compaction/capacity growth), asserts nm -u is 100% empty, and runs a live libalien_ml_rt.so
@@ -523,7 +523,7 @@
          (leaf-o (sh/path-join tmp "rt_dlpack_leaves.o"))
          (r1 (sh/exec-cmd (list alien "--target" target "--lib" "--freestanding" "--hidden" "-O2" "--caps" "ffi" "--verify-ir"
                                 "--lib-dir" "lib" "--out-obj" leaf-o
-                                "--file" "ext/ml/kernels/rt_dlpack_leaves.aln") ""))
+                                "--file" "ext/ml/kernels/rt_core_mods/rt_dlpack_leaves.aln") ""))
          (_c1 (if (fx= (at r1 0) 0) t (error (cat "build rt_dlpack_leaves.o failed: " (at r1 1) (at r1 2)))))
          (nm-bin (sh/which "nm"))
          (_nm (if (null nm-bin)

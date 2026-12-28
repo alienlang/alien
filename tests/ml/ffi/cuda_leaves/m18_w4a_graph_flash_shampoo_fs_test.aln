@@ -3,11 +3,11 @@
 ;;; Direct Pure-Alien C-ABI, parity, adversarial edge-case, zero-UND nm -u,
 ;;; required libalien_ml_rt.so hidden-symbol leak audit, and Clang trapping UBSan
 ;;; host-integration suite for all 5 Wave 4A freestanding Typed Alien-S leaf modules:
-;;;   - ext/ml/kernels/rt_cuda_graph_leaves.aln      (w4a_cg_*)
-;;;   - ext/ml/kernels/rt_cuda_flash_attn_leaves.aln (w4a_fa_*)
-;;;   - ext/ml/kernels/rt_cuda_shampoo_leaves.aln    (w4a_sh_*)
-;;;   - ext/ml/kernels/rt_cuda_mxfp4_leaves.aln      (w4a_mx_*)
-;;;   - ext/ml/kernels/rt_cuda_cg_patch_leaves.aln   (w4a_cgp_*)
+;;;   - ext/ml/kernels/rt_core_mods/rt_cuda_graph_leaves.aln      (w4a_cg_*)
+;;;   - ext/ml/kernels/rt_core_mods/rt_cuda_flash_attn_leaves.aln (w4a_fa_*)
+;;;   - ext/ml/kernels/rt_core_mods/rt_cuda_shampoo_leaves.aln    (w4a_sh_*)
+;;;   - ext/ml/kernels/rt_core_mods/rt_cuda_mxfp4_leaves.aln      (w4a_mx_*)
+;;;   - ext/ml/kernels/rt_core_mods/rt_cuda_cg_patch_leaves.aln   (w4a_cgp_*)
 
 (import fs_safe :as fs-safe)
 (import sh :as sh)
