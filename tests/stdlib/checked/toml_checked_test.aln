@@ -1,0 +1,487 @@
+;;; Comprehensive tests for lib/checked_mods/toml_checked.aln:
+;;;   - Boundary-value tests for UTF-8, controls, bare CR, comments, headers, keys,
+;;;     all 4 string kinds/escapes, booleans, ints/floats/inf/nan, RFC 3339 datetimes,
+;;;     arrays, inline tables, and all 5 DoS caps.
+;;;   - Exact error-code assertions (-1,-2,-4..-13; -3 is unreachable after pre-scan) and all 8 meta slots.
+;;;   - Canary-checked canonical emitter tests (dst untouched on any error).
+;;;   - Parity & round-trip tests against lib/document_mods/toml.aln.
+(import toml_checked :as tc)
+(import toml :as toml)
+(import result :as res)
+
+;; Copy raw string bytes into `dst` without Unicode conversion.
+(def- fill-str ((s str) (dst !u8-vec) (i i64)) -> !u8-vec
+  (if (>= i (len s)) dst (fill-str s (u8-vec-set dst i (byte s i)) (+ i 1))))
+
+;; Build a borrowable `u8-vec` from raw wire literal string `s`.
+(def- wire ((s str)) -> u8-vec
+  (fill-str s (u8-vec-make (len s) 0) 0))
+
+;; Convert a `u8-vec` byte slice `[start, end)` back into a `str` for parity checks.
+(def- vec-to-str ((b &u8-vec) (start i64) (end i64)) -> str
+  (vec-to-str-loop b start end (strbuf-new (if (> end start) (- end start) 0))))
+
+;; Byte-by-byte copy into a `!strbuf`.
+(def- vec-to-str-loop ((b &u8-vec) (i i64) (end i64) (sb !strbuf)) -> str
+  (if (>= i end)
+    (strbuf-to-str sb)
+    (vec-to-str-loop b (+ i 1) end (strbuf-push-byte! sb (u8-vec-ref b i)))))
+
+;; Assert `got == want`, returning 0 on pass or 1 on failure (with diagnostic).
+(def- chk-eq ((label str) (got i64) (want i64)) -> i64
+  (if (= got want)
+    0
+    (error (cat "FAIL " label ": got=" (str got) " want=" (str want)))))
+
+;; Assert boolean condition `ok` is true.
+(def- chk ((label str) (ok bool)) -> i64
+  (if ok 0 (error (cat "FAIL " label))))
+
+;; Assert `wire(s)` validates to exact error code `want` under ample limits.
+(def- chk-rc ((label str) (s str) (want i64)) -> i64
+  (let ((b (wire s)))
+    (chk-eq label (tc/toml-validate-doc b 0 (u8-vec-len b) 64 4096 4096 256 4096) want)))
+
+;; Assert byte vector `v` validates to exact error code `want` under ample limits.
+(def- chk-vec-rc ((label str) (v &u8-vec) (want i64)) -> i64
+  (chk-eq label (tc/toml-validate-doc v 0 (u8-vec-len v) 64 4096 4096 256 4096) want))
+
+;; Assert every wire string in `xs` returns exact error code `want`.
+(def- chk-all ((label str) (want i64) (xs (list str))) -> i64
+  (if (null xs)
+    0
+    (+ (chk-rc (cat label ": " (car xs)) (car xs) want)
+       (chk-all label want (cdr xs)))))
+
+;; Assert two `u8-vec` byte ranges are byte-for-byte equal.
+(def- vec-eq? ((a &u8-vec) (b &u8-vec)) -> bool
+  (if (not (= (u8-vec-len a) (u8-vec-len b)))
+    nil
+    (vec-eq-loop a b 0 (u8-vec-len a))))
+
+;; Byte-wise equality loop over `[i, n)`.
+(def- vec-eq-loop ((a &u8-vec) (b &u8-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((>= i n) t)
+    ((= (u8-vec-ref a i) (u8-vec-ref b i)) (vec-eq-loop a b (+ i 1) n))
+    (t nil)))
+
+;; Build a wire vector containing a prefix, payload, and suffix for slice-bounds tests.
+(def- wrap-slice ((pre &u8-vec) (mid &u8-vec) (suf &u8-vec)) -> u8-vec
+  (let* ((np (u8-vec-len pre))
+         (nm (u8-vec-len mid))
+         (ns (u8-vec-len suf))
+         ((out !u8-vec) (u8-vec-make (+ (+ np nm) ns) 0))
+         ((o1 !u8-vec) (copy-into out 0 pre 0 np))
+         ((o2 !u8-vec) (copy-into o1 np mid 0 nm)))
+    (copy-into o2 (+ np nm) suf 0 ns)))
+
+;; Copy `n` bytes from `src[sp..)` to `dst[wp..)`.
+(def- copy-into ((dst !u8-vec) (wp i64) (src &u8-vec) (sp i64) (n i64)) -> !u8-vec
+  (if (<= n 0)
+    dst
+    (copy-into (u8-vec-set dst wp (u8-vec-ref src sp)) (+ wp 1) src (+ sp 1) (- n 1))))
+
+;; True iff all bytes in `buf[lo..hi)` equal sentinel value `c`.
+(def- all-byte? ((buf &u8-vec) (lo i64) (hi i64) (c i64)) -> bool
+  (cond
+    ((>= lo hi) t)
+    ((= (u8-vec-ref buf lo) c) (all-byte? buf (+ lo 1) hi c))
+    (t nil)))
+
+;; Assert emitter output on `dst` matches `want` surrounded by untouched `0xA5` canaries.
+(def- chk-canary-eq ((buf &u8-vec) (wp i64) (want &u8-vec) (label str)) -> i64
+  (let ((wn (u8-vec-len want)))
+    (+ (chk (cat label " prefix canary") (all-byte? buf 0 wp 165))
+       (+ (chk (cat label " suffix canary") (all-byte? buf (+ wp wn) (u8-vec-len buf) 165))
+          (chk (cat label " body") (match-at? buf wp want 0 wn))))))
+
+;; True iff `buf[wp..wp+n)` equals `want[0..n)`.
+(def- match-at? ((buf &u8-vec) (wp i64) (want &u8-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((>= i n) t)
+    ((= (u8-vec-ref buf (+ wp i)) (u8-vec-ref want i)) (match-at? buf wp want (+ i 1) n))
+    (t nil)))
+
+;; Helper checking `s` wrapped inside a `toml` comment `#...` against expected rc.
+(def- chk-comment-bytes ((label str) (bs (list i64)) (want i64)) -> i64
+  (chk-vec-rc label (u8-vec-from-list (cons 35 bs)) want))
+
+;; Build a wire vector from string `s` followed by raw bytes `bs`.
+(def- wire-cat ((a &u8-vec) (b &u8-vec)) -> u8-vec
+  (let* ((na (u8-vec-len a)) (nb (u8-vec-len b))
+         ((o0 !u8-vec) (u8-vec-make (+ na nb) 0))
+         ((o1 !u8-vec) (copy-into o0 0 a 0 na)))
+    (copy-into o1 na b 0 nb)))
+
+;; Helper: sum a list of check results (each 0 on pass).
+(def- sum-i64 ((xs (list i64))) -> i64
+  (if (null xs) 0 (+ (car xs) (sum-i64 (cdr xs)))))
+
+;; 1. Invalid args, extreme i64 bounds, short meta/stack, and slice isolation tests.
+(def- test-args-and-slices () -> i64
+  (let* ((ok (wire "a = 1\n"))
+         (bad (u8-vec-from-list (list 0 255 13 1 2)))
+         (sl (wrap-slice bad ok bad))
+         ((short-m !i64-vec) (i64-vec-make 7 -99))
+         ((short-ms !i64-vec) (i64-vec-make 11 0))
+         (fix-max 1152921504606846975)
+         (fix-min -1152921504606846976)
+         (fix-max-1 1152921504606846974)
+         (fix-min-1 -1152921504606846975)
+         (p2-59 576460752303423488))
+    (sum-i64 (list
+      (chk-eq "neg-start" (tc/toml-validate-doc ok -1 5 4 10 10 10 10) -1)
+      (chk-eq "start-gt-end" (tc/toml-validate-doc ok 3 2 4 10 10 10 10) -1)
+      (chk-eq "end-gt-len" (tc/toml-validate-doc ok 0 99 4 10 10 10 10) -1)
+      (chk-eq "val-fix-max" (tc/toml-validate-doc ok 0 fix-max 4 10 10 10 10) -1)
+      (chk-eq "val-fix-min" (tc/toml-validate-doc ok fix-min 6 4 10 10 10 10) -1)
+      (chk-eq "val-2p59" (tc/toml-validate-doc ok 0 p2-59 4 10 10 10 10) -1)
+      (chk-eq "val-fix-min-1" (tc/toml-validate-doc ok fix-min-1 6 4 10 10 10 10) -1)
+      (chk-eq "val-fix-max-span" (tc/toml-validate-doc ok fix-max-1 fix-max 4 10 10 10 10) -1)
+      (chk-eq "ksize-fix-max" (tc/toml-key-wire-size ok 0 fix-max) -1)
+      (chk-eq "ksize-fix-min" (tc/toml-key-wire-size ok fix-min 0) -1)
+      (chk-eq "ssize-2p59" (tc/toml-str-wire-size ok 0 p2-59) -1)
+      (chk-eq "ssize-fix-min-1" (tc/toml-str-wire-size ok fix-min-1 0) -1)
+      (chk-eq "emit-kchk-fix-max" (tc/toml-emit-key-check ok 0 1 6 fix-max) -1)
+      (chk-eq "emit-schk-fix-min" (tc/toml-emit-str-check ok 0 1 fix-max fix-min) -1)
+      (chk-eq "emit-kvchk-2p59" (tc/toml-emit-kv-check ok 0 1 ok 0 1 p2-59 fix-max) -1)
+      (chk-eq "emit-kvchk-neg-dlen" (tc/toml-emit-kv-check ok 0 1 ok 0 1 fix-min 0) -1)
+      (chk-eq "depth-0" (tc/toml-validate-doc ok 0 6 0 10 10 10 10) -1)
+      (chk-eq "depth-over" (tc/toml-validate-doc ok 0 6 1025 10 10 10 10) -1)
+      (chk-eq "keys-neg" (tc/toml-validate-doc ok 0 6 4 -1 10 10 10) -1)
+      (chk-eq "lines-neg" (tc/toml-validate-doc ok 0 6 4 10 -1 10 10) -1)
+      (chk-eq "klen-neg" (tc/toml-validate-doc ok 0 6 4 10 10 -1 10) -1)
+      (chk-eq "slen-neg" (tc/toml-validate-doc ok 0 6 4 10 10 10 -1) -1)
+      (chk-eq "short-meta-rc" (tc/toml-meta-rc (tc/toml-validate-into ok 0 6 4 10 10 10 10 short-m)) -1)
+      (chk-eq "short-meta-stack" (tc/toml-meta-rc (tc/toml-validate-into ok 0 6 4 10 10 10 10 short-ms)) -1)
+      (chk-eq "slice-valid" (tc/toml-validate-doc sl 5 11 4 10 10 10 10) 0)
+      (chk-eq "empty-doc" (tc/toml-validate-doc (wire "") 0 0 1 0 0 0 0) 0)))))
+
+;; 2. Strict RFC 3629 UTF-8, forbidden C0/DEL control bytes, and bare CR tests.
+(def- test-utf8-and-controls () -> i64
+  (sum-i64 (list
+    (chk-comment-bytes "utf8-min-2" (list 194 128) 0)
+    (chk-comment-bytes "utf8-max-2" (list 223 191) 0)
+    (chk-comment-bytes "utf8-min-3" (list 224 160 128) 0)
+    (chk-comment-bytes "utf8-pre-surr" (list 237 159 191) 0)
+    (chk-comment-bytes "utf8-post-surr" (list 238 128 128) 0)
+    (chk-comment-bytes "utf8-max-3" (list 239 191 191) 0)
+    (chk-comment-bytes "utf8-min-4" (list 240 144 128 128) 0)
+    (chk-comment-bytes "utf8-max-4" (list 244 143 191 191) 0)
+    (chk-comment-bytes "tab-ok" (list 9 120) 0)
+    (chk-comment-bytes "crlf-ok" (list 120 13 10) 0)
+    (chk-comment-bytes "nul-bad" (list 0) -2)
+    (chk-comment-bytes "c0-01" (list 1) -2)
+    (chk-comment-bytes "c0-08" (list 8) -2)
+    (chk-comment-bytes "c0-0b" (list 11) -2)
+    (chk-comment-bytes "c0-0c" (list 12) -2)
+    (chk-comment-bytes "c0-1f" (list 31) -2)
+    (chk-comment-bytes "del-7f" (list 127) -2)
+    (chk-comment-bytes "bare-cr-eof" (list 13) -2)
+    (chk-comment-bytes "bare-cr-mid" (list 120 13 121) -2)
+    (chk-comment-bytes "lone-cont" (list 128) -2)
+    (chk-comment-bytes "overlong-2a" (list 192 128) -2)
+    (chk-comment-bytes "overlong-2b" (list 193 191) -2)
+    (chk-comment-bytes "overlong-3" (list 224 159 191) -2)
+    (chk-comment-bytes "surr-lo" (list 237 160 128) -2)
+    (chk-comment-bytes "surr-hi" (list 237 191 191) -2)
+    (chk-comment-bytes "overlong-4" (list 240 143 191 191) -2)
+    (chk-comment-bytes "above-max" (list 244 144 128 128) -2)
+    (chk-comment-bytes "lead-f5" (list 245 128 128 128) -2)
+    (chk-comment-bytes "trunc-2" (list 194) -2)
+    (chk-comment-bytes "trunc-3" (list 225 128) -2)
+    (chk-comment-bytes "trunc-4" (list 241 128 128) -2))))
+
+;; 3. Comments, table headers, and key/value line tests.
+(def- test-headers-and-keys () -> i64
+  (let ((utf-key (u8-vec-from-list (list 99 97 102 195 169 32 61 32 49))))
+    (sum-i64 (list
+      (chk-all "valid-headers" 0
+        (list "#" "# comment\n" "  # indented\r\n" "[a]" "[a.b.c]\n" "[ a . b ] # ok\n"
+              "[\"a.b\".'c d']\n" "[\"\"]\n" "['']\n" "[[items]]\n" "[[a.\"b\".'c']]\r\n"
+              "bare = 1\n" "123 = 4\n" "-_- = 5\n" "\"\" = 1\n" "'' = 2\n"
+              "a . b . \"c d\" = 3\n" "a = 1#inline-comment\n"))
+      (chk-all "bad-headers" -4
+        (list "[]" "[.]" "[.a]" "[a.]" "[a..b]" "[a" "[[a]" "[a]]" "[a] extra"
+              "[[a]] extra" "[ ] " "[[]]" "[1 = 2]" "[\"\"\"a\"\"\"]" "['''a''']" "[[a.]"))
+      (chk-rc "bad-hdr-str-nl" "[\"a\nb\"]" -6)
+      (chk-vec-rc "utf8-bare-key" utf-key -5)
+      (chk-all "bad-keys" -5
+        (list "a" "a b = 1" ".a = 1" "a. = 1" "a..b = 1" "= 1" "a. = 1"
+              "\"\"\"a\"\"\" = 1" "'''a''' = 1" "a:b = 1"))))))
+
+;; 4. Basic, literal, multiline basic, and multiline literal strings & escapes.
+(def- test-strings () -> i64
+  (sum-i64 (list
+    (chk-all "valid-str" 0
+      (list "a = \"\"" "a = \"hello\\t\\n\\r\\b\\f\\\"\\\\\"" "a = \"tab\there\""
+            "a = \"\\u0000\\u0041\\uFFFF\\U0001F600\\U0010FFFF\""
+            "a = 'literal \\n \"quotes\" \there'" "a = ''"
+            "a = \"\"\"\nline1\r\nline2\"\"\"" "a = \"\"\"one\" two\"\" end\"\"\""
+            "a = \"\"\"four\"\"\"\"" "a = \"\"\"five\"\"\"\"\""
+            "a = \"\"\"\\\n   hello \\\r\n   world\\\n\"\"\""
+            "a = '''\nraw \\n \"\"\" '' ok'''" "a = '''four''''" "a = '''five'''''"
+            "a = \"\"\"a\\\"\\\"\\\"\"\"\""))
+    (chk-all "bad-str" -6
+      (list "a = \"unterm" "a = \"bad\nline\"" "a = \"\\a\"" "a = \"\\x41\""
+            "a = \"\\uD800\"" "a = \"\\uDFFF\"" "a = \"\\UD8000000\""
+            "a = \"\\U00110000\"" "a = \"\\u123\"" "a = \"\\U1234567\"" "a = \"\\\""
+            "a = 'unterm" "a = 'bad\nline'"
+            "a = \"\"\"unterm" "a = \"\"\"six\"\"\"\"\"\""
+            "a = \"\"\"\\   not-nl\"\"\"" "a = \"\"\"\\q\"\"\""
+            "a = '''unterm" "a = '''six''''''")))))
+
+;; 5. Booleans, integers (exact signed 64-bit bounds), floats, special floats, and RFC 3339 dates/times.
+(def- test-scalars () -> i64
+  (sum-i64 (list
+    (chk-all "valid-scalars" 0
+      (list "a = true" "a = false" "a = 0" "a = +0" "a = -0" "a = 42" "a = +1_000" "a = -1_2_3"
+            "a = 9223372036854775807" "a = +9223372036854775807" "a = -9223372036854775808"
+            "a = 0xdead_beef" "a = 0x0" "a = 0x7fffffffffffffff" "a = 0x7fff_ffff_ffff_ffff"
+            "a = 0x000000000000000000001"
+            "a = 0o7_5_5" "a = 0o777777777777777777777" "a = 0o00000000000000000000001"
+            "a = 0b1010_0101"
+            "a = 0b111111111111111111111111111111111111111111111111111111111111111"
+            "a = 0b0111111111111111111111111111111111111111111111111111111111111111"
+            "a = 0.0" "a = -0.0" "a = +1.5" "a = 0.5" "a = 0e0" "a = 1e10" "a = 1E+06"
+            "a = 1e-05" "a = 1.2_3e+1_0" "a = inf" "a = +inf" "a = -inf"
+            "a = nan" "a = +nan" "a = -nan"
+            "a = 1e309" "a = 1.7976931348623159e308" "a = 99999999999999999999.0"
+            "a = 99999999999999999999e0"
+            "a = 2024-02-29" "a = 2000-02-29" "a = 0000-02-29" "a = 1979-05-27 # ok"
+            "a = 1979-05-27T07:32:00Z" "a = 1979-05-27t07:32:00.123456-08:00"
+            "a = 1979-05-27 07:32:00" "a = 07:32:00" "a = 07:32:00.9999999999"))
+    (chk-all "bad-scalars" -7
+      (list "a = True" "a = FALSE" "a = true1" "a = fals" "a = " "a = 1 2" "a = \"x\" y"
+            "a = 00" "a = 01" "a = +00" "a = +01" "a = -01" "a = 0_0" "a = _1" "a = 1_" "a = 1__2"
+            "a = 9223372036854775808" "a = +9223372036854775808" "a = -9223372036854775809"
+            "a = -92233720368547758080" "a = 1234567890123456789012345"
+            "a = +0x1" "a = -0o1" "a = -0b1" "a = 0X1" "a = 0x" "a = 0x_1" "a = 0x1_"
+            "a = 0x8000000000000000" "a = 0xfffffffffffffffff" "a = 0x10000000000000000"
+            "a = 0xgg" "a = 0x1.2" "a = 0o8" "a = 0o1000000000000000000000"
+            "a = 0b2" "a = 0b1000000000000000000000000000000000000000000000000000000000000000"
+            "a = 1." "a = .5" "a = +.5" "a = 1_.0" "a = 1._0" "a = 1e" "a = 1e+"
+            "a = 1_e2" "a = 1e_2" "a = 1e2_" "a = Inf" "a = NaN" "a = infinity"
+            "a = 2023-02-29" "a = 1900-02-29" "a = 2024-13-01" "a = 2024-00-01"
+            "a = 24:00:00" "a = 12:60:00" "a = 12:00:60" "a = 12:00:00."
+            "a = 1979-05-27T" "a = 1979-05-27T12:00:00+24:00" "a = 1979-05-27 1")))))
+
+;; 6. Arrays and inline tables (valid nesting + structural rejections).
+(def- test-containers () -> i64
+  (sum-i64 (list
+    (chk-all "valid-containers" 0
+      (list "a = []" "a = [1, 2, 3,]" "a = [\n  1, # first\r\n  [2, 3],\n]"
+            "a = {}" "a = { x = 1, y = \"hi\" }"
+            "a = { a = { b = [1, 2] }, c = \"\"\"\nml\n\"\"\" }"
+            "a = [{ k = 1 }, { k = 2 },]"))
+    (chk-all "bad-containers" -8
+      (list "a = [" "a = {" "a = [1" "a = { x = 1" "a = [1}" "a = { x = 1]"
+            "a = [,1]" "a = [1,,2]" "a = {, x = 1}" "a = { x = 1,, y = 2 }"
+            "a = { x = 1, }" "a = { x = 1\n }" "a = {\nx = 1}"
+            "a = { x = 1 # comment\n }"))
+    (chk-rc "tbl-missing-eq" "a = { x }" -5)
+    (chk-rc "arr-trailing" "a = [1] foo" -7)
+    (chk-rc "tbl-trailing" "a = { x = 1 } foo" -7)
+    (chk-rc "arr-extra-close" "a = [1] ]" -7)
+    (chk-rc "tbl-extra-close" "a = { x = 1 } ]" -7))))
+
+;; 7. Hard DoS bounds, exact meta slots, and reusable buffer isolation.
+(def- test-limits-and-meta () -> i64
+  (let* ((d3 (wire "a = [[[1]]]"))
+         (dk (wire "[a.b.c]\n"))
+         (ks (wire "a = 1\nb = 2\nc = 3\n"))
+         (ls (wire "a = 1\nb = 2\nc = 3"))
+         (klen (wire "abcde = 1"))
+         (slen (wire "a = \"abcde\""))
+         (u1 (wire "a = \"\\u0041\""))
+         (u4 (wire "a = \"\\U0001F600\""))
+         (doc (wire "# top\n[t]\na = [1, { b = 2 }] # c2\n[[arr]]\nc = \"hi\"\r\n"))
+         ((m0 !i64-vec) (tc/toml-meta-new 8))
+         ((m1 !i64-vec) (tc/toml-validate-into doc 0 (u8-vec-len doc) 8 100 100 64 64 m0))
+         (meta-ok (sum-i64 (list
+           (chk-eq "meta-rc" (i64-vec-ref m1 0) 0)
+           (chk-eq "meta-consumed" (i64-vec-ref m1 1) (u8-vec-len doc))
+           (chk-eq "meta-lines" (i64-vec-ref m1 2) 5)
+           (chk-eq "meta-keys" (i64-vec-ref m1 3) 3)
+           (chk-eq "meta-tables" (i64-vec-ref m1 4) 1)
+           (chk-eq "meta-aots" (i64-vec-ref m1 5) 1)
+           (chk-eq "meta-depth" (i64-vec-ref m1 6) 2)
+           (chk-eq "meta-comments" (i64-vec-ref m1 7) 2))))
+         (bad (wire "a = [\n"))
+         ((m2 !i64-vec) (tc/toml-validate-into bad 0 (u8-vec-len bad) 8 100 100 64 64 m1))
+         (reuse-bad (chk-eq "reuse-bad-rc" (i64-vec-ref m2 0) -8))
+         ((m3 !i64-vec) (tc/toml-validate-into doc 0 (u8-vec-len doc) 8 100 100 64 64 m2))
+         (reuse-ok (+ (chk-eq "reuse-ok-rc" (i64-vec-ref m3 0) 0)
+                      (chk-eq "reuse-ok-keys" (i64-vec-ref m3 3) 3))))
+    (sum-i64 (list
+      meta-ok reuse-bad reuse-ok
+      (chk-eq "depth-exact" (tc/toml-validate-doc d3 0 (u8-vec-len d3) 3 10 10 10 10) 0)
+      (chk-eq "depth-over" (tc/toml-validate-doc d3 0 (u8-vec-len d3) 2 10 10 10 10) -9)
+      (chk-eq "dot-depth-exact" (tc/toml-validate-doc dk 0 (u8-vec-len dk) 3 10 10 10 10) 0)
+      (chk-eq "dot-depth-over" (tc/toml-validate-doc dk 0 (u8-vec-len dk) 2 10 10 10 10) -9)
+      (chk-eq "keys-exact" (tc/toml-validate-doc ks 0 (u8-vec-len ks) 4 3 10 10 10) 0)
+      (chk-eq "keys-over" (tc/toml-validate-doc ks 0 (u8-vec-len ks) 4 2 10 10 10) -10)
+      (chk-eq "lines-exact" (tc/toml-validate-doc ls 0 (u8-vec-len ls) 4 10 3 10 10) 0)
+      (chk-eq "lines-over" (tc/toml-validate-doc ls 0 (u8-vec-len ls) 4 10 2 10 10) -11)
+      (chk-eq "klen-exact" (tc/toml-validate-doc klen 0 (u8-vec-len klen) 4 10 10 5 10) 0)
+      (chk-eq "klen-over" (tc/toml-validate-doc klen 0 (u8-vec-len klen) 4 10 10 4 10) -12)
+      (chk-eq "slen-exact" (tc/toml-validate-doc slen 0 (u8-vec-len slen) 4 10 10 10 5) 0)
+      (chk-eq "slen-over" (tc/toml-validate-doc slen 0 (u8-vec-len slen) 4 10 10 10 4) -12)
+      (chk-eq "u1-exact" (tc/toml-validate-doc u1 0 (u8-vec-len u1) 4 10 10 10 1) 0)
+      (chk-eq "u4-exact" (tc/toml-validate-doc u4 0 (u8-vec-len u4) 4 10 10 10 4) 0)
+      (chk-eq "u4-over" (tc/toml-validate-doc u4 0 (u8-vec-len u4) 4 10 10 10 3) -12)
+      (chk-err-off "off-hdr" "[a] bad" -4 4)
+      (chk-err-off "off-key" "a = 1\nbad" -5 6)
+      (chk-err-off "off-str" "a = \"\\q\"" -6 4)
+      (chk-err-off "off-scalar" "a = 9223372036854775808" -7 4)
+      (chk-err-off "off-leap-utc" "a = 2016-12-31T23:59:60Z" -7 4)
+      (chk-err-off "off-leap-tz" "a = 2017-01-01T00:59:60+01:00" -7 4)
+      (chk-eq "leap-59-ok" (tc/toml-validate-doc (wire "a = 2016-12-31T23:59:59Z") 0 24 1 1 1 4 4) 0)
+      (chk-err-off "off-arr" "a = [1, 2" -8 9)
+      (chk-err-off "off-depth" "a = [[1]]" -9 5)
+      (chk-err-off "off-keys" "a = 1\nb = 2" -10 6)
+      (chk-err-off "off-klen" "abcdef = 1" -12 0)
+      (chk-err-off "off-slen" "a = \"abcdef\"" -12 4)
+      (chk-slice-err-off "off-slice-cr" (wire-cat (wire "aaa") (wire "x=1\n#ok\rx")) 3 12 10 -2 10)
+      (chk-slice-err-off "off-slice-utf8"
+        (wire-cat (wire "aaa") (wire-cat (wire "x=1\n") (u8-vec-from-list (list 237 160 128 121))))
+        3 11 10 -2 7)
+      (chk-slice-err-off "off-slice-lines-nl" (wire-cat (wire "aaa") (wire "a=1\nb=2\nc=3")) 3 14 1 -11 10)
+      (chk-slice-err-off "off-slice-lines-eof" (wire-cat (wire "aaa") (wire "a=1\nb=2")) 3 10 1 -11 10)))))
+
+;; Assert exact error code `want-rc` and exact byte offset `want-off` in `meta[1]` on slice `[start, end)`.
+(def- chk-slice-err-off ((label str) (b &u8-vec) (start i64) (end i64) (max-lines i64)
+                          (want-rc i64) (want-off i64)) -> i64
+  (let (((m !i64-vec) (tc/toml-validate-into b start end 1 10 max-lines 10 10 (tc/toml-meta-new 1))))
+    (+ (chk-eq (cat label " rc") (i64-vec-ref m 0) want-rc)
+       (chk-eq (cat label " off") (i64-vec-ref m 1) want-off))))
+
+;; Assert exact error code `want-rc` and exact byte offset `want-off` in `meta[1]`.
+(def- chk-err-off ((label str) (s str) (want-rc i64) (want-off i64)) -> i64
+  (let* ((b (wire s))
+         ((m !i64-vec) (tc/toml-validate-into b 0 (u8-vec-len b) 1 1 10 4 4 (tc/toml-meta-new 1))))
+    (+ (chk-eq (cat label " rc") (i64-vec-ref m 0) want-rc)
+       (chk-eq (cat label " off") (i64-vec-ref m 1) want-off))))
+
+;; 8. Canary-checked canonical emitters & error preservation.
+(def- test-emitters () -> i64
+  (let* ((k-bare (wire "foo-bar_123"))
+         (k-empty (wire ""))
+         (k-dot (wire "a.b c"))
+         (emoji (u8-vec-from-list (list 240 159 152 128)))
+         (val-esc (u8-vec-from-list (list 0 8 9 10 12 13 31 34 92 127 240 159 152 128)))
+         (want-esc (wire-cat (wire "\"\\u0000\\b\\t\\n\\f\\r\\u001F\\\"\\\\\\u007F")
+                             (wire-cat emoji (wire "\""))))
+         (want-kv (wire-cat (wire "\"a.b c\" = \"\\u0000\\b\\t\\n\\f\\r\\u001F\\\"\\\\\\u007F")
+                            (wire-cat emoji (wire "\"\n"))))
+         (bad-utf8 (u8-vec-from-list (list 237 160 128)))
+         (d-bare (tc/toml-emit-key-checked k-bare 0 (u8-vec-len k-bare) (u8-vec-make 19 165) 4))
+         (d-empty (tc/toml-emit-key-checked k-empty 0 0 (u8-vec-make 10 165) 4))
+         (d-dot (tc/toml-emit-key-checked k-dot 0 (u8-vec-len k-dot) (u8-vec-make 15 165) 4))
+         (d-str (tc/toml-emit-str-checked val-esc 0 (u8-vec-len val-esc) (u8-vec-make (+ (u8-vec-len want-esc) 8) 165) 4))
+         (ksz (tc/toml-key-wire-size k-dot 0 (u8-vec-len k-dot)))
+         (vsz (tc/toml-str-wire-size val-esc 0 (u8-vec-len val-esc)))
+         (kvsz (tc/toml-kv-wire-size k-dot 0 (u8-vec-len k-dot) val-esc 0 (u8-vec-len val-esc)))
+         (d-kv (tc/toml-emit-kv-checked k-dot 0 (u8-vec-len k-dot) val-esc 0 (u8-vec-len val-esc) (u8-vec-make (+ kvsz 8) 165) 4))
+         (d-short (tc/toml-emit-kv-checked k-dot 0 (u8-vec-len k-dot) val-esc 0 (u8-vec-len val-esc) (u8-vec-make (- kvsz 1) 165) 0))
+         (d-badu (tc/toml-emit-str-checked bad-utf8 0 3 (u8-vec-make 16 165) 2)))
+    (sum-i64 (list
+      (chk-eq "size-bare" (tc/toml-key-wire-size k-bare 0 (u8-vec-len k-bare)) 11)
+      (chk-eq "size-empty" (tc/toml-key-wire-size k-empty 0 0) 2)
+      (chk-eq "size-dot" ksz 7)
+      (chk-eq "size-esc" vsz (u8-vec-len want-esc))
+      (chk-eq "size-kv" kvsz (u8-vec-len want-kv))
+      (chk-eq "bad-utf8-size" (tc/toml-str-wire-size bad-utf8 0 3) -13)
+      (chk-eq "bad-bounds-size" (tc/toml-key-wire-size k-bare 4 2) -1)
+      (chk-eq "short-check" (tc/toml-emit-kv-check k-dot 0 5 val-esc 0 14 (- kvsz 1) 0) -1)
+      (chk-canary-eq d-bare 4 k-bare "emit-bare")
+      (chk-canary-eq d-empty 4 (wire "\"\"") "emit-empty")
+      (chk-canary-eq d-dot 4 (wire "\"a.b c\"") "emit-dot")
+      (chk-canary-eq d-str 4 want-esc "emit-str")
+      (chk-canary-eq d-kv 4 want-kv "emit-kv")
+      (chk "short-untouched" (all-byte? d-short 0 (u8-vec-len d-short) 165))
+      (chk "badu-untouched" (all-byte? d-badu 0 (u8-vec-len d-badu) 165))))))
+
+;; 9. Parity & round-trip tests against lib/document_mods/toml.aln.
+(def- chk-parity-valid ((label str) (doc str)) -> i64
+  (let* ((w (wire doc))
+         (c-ok (tc/toml-valid? w 0 (u8-vec-len w) 64 4096 4096 256 4096))
+         (p-ok (res/ok-p (toml/toml-parse doc))))
+    (chk (cat "parity-valid " label) (and c-ok p-ok))))
+
+;; Assert both `toml_checked` and `lib/document_mods/toml.aln` reject `doc`.
+(def- chk-parity-invalid ((label str) (doc str)) -> i64
+  (let* ((w (wire doc))
+         (c-bad (not (tc/toml-valid? w 0 (u8-vec-len w) 64 4096 4096 256 4096)))
+         (p-bad (not (res/ok-p (toml/toml-parse doc)))))
+    (chk (cat "parity-invalid " label) (and c-bad p-bad))))
+
+;; Round-trip emitted KV through both `toml_checked` and `toml/toml-parse`, plus `toml-format` output.
+(def- test-parity () -> i64
+  (let* ((rich (cat "title = \"Alien\"\npi = 3.14\nflag = true\nnums = [1, 2, 0x10, 0o10, 0b1010]\n"
+                    "when = 2024-02-29T12:34:56Z\ninline = { a = 1, b = 'raw\\path' }\n"
+                    "[owner]\nname = \"dev\"\n[[items]]\nid = 1\n[[items]]\nid = 2\n"))
+         (parsed (toml/toml-parse rich))
+         (fmtd (match parsed
+                 ((res/Ok doc) (match (toml/toml-format doc)
+                                 ((res/Ok s) s)
+                                 ((res/Err e) (error (cat "toml-format failed: " e)))))
+                 ((res/Err e) (error (cat "toml-parse rich failed: " e)))))
+         (fw (wire fmtd))
+         (k (wire "my key"))
+         (v (wire-cat (wire "line1\n\t\"q\"\\end") (u8-vec-from-list (list 1))))
+         (v-str (vec-to-str v 0 (u8-vec-len v)))
+         (kvsz (tc/toml-kv-wire-size k 0 (u8-vec-len k) v 0 (u8-vec-len v)))
+         (kv-buf (tc/toml-emit-kv-checked k 0 (u8-vec-len k) v 0 (u8-vec-len v) (u8-vec-make kvsz 0) 0))
+         (kv-str (vec-to-str kv-buf 0 kvsz))
+         (kv-rt (match (toml/toml-parse kv-str)
+                  ((res/Ok doc) (match (toml/toml-get-str doc "my key")
+                                  ((res/Some s) (equal s v-str))
+                                  ((res/None) nil)))
+                  ((res/Err _) nil))))
+    (sum-i64 (list
+      (chk-parity-valid "empty" "")
+      (chk-parity-valid "rich" rich)
+      (chk-parity-valid "ml" "s = \"\"\"\n  a\\\n  b\"\"\"\nl = '''c\\d'''\n")
+      (chk-parity-valid "i64-max" "a = 9223372036854775807")
+      (chk-parity-valid "i64-min" "a = -9223372036854775808")
+      (chk-parity-valid "hex-max" "a = 0x7fffffffffffffff")
+      (chk-parity-valid "oct-max" "a = 0o777777777777777777777")
+      (chk-parity-valid "bin-max" "a = 0b0111111111111111111111111111111111111111111111111111111111111111")
+      (chk-parity-invalid "i64-max-plus-1" "a = 9223372036854775808")
+      (chk-parity-invalid "i64-min-minus-1" "a = -9223372036854775809")
+      (chk-parity-invalid "hex-over" "a = 0x8000000000000000")
+      (chk-parity-invalid "oct-over" "a = 0o1000000000000000000000")
+      (chk-parity-invalid "bin-over" "a = 0b1000000000000000000000000000000000000000000000000000000000000000")
+      (chk-parity-invalid "bad-esc" "a = \"\\q\"")
+      (chk-parity-invalid "bad-surr" "a = \"\\uD800\"")
+      (chk-parity-invalid "lead-zero" "a = 01")
+      (chk-parity-invalid "bad-us" "a = 1__2")
+      (chk-parity-invalid "inline-nl" "a = { x = 1\n }")
+      (chk-parity-invalid "trailing-tbl-comma" "a = { x = 1, }")
+      (chk-parity-valid "leap-59" "a = 2016-12-31T23:59:59Z")
+      (chk-parity-invalid "leap-60-utc" "a = 2016-12-31T23:59:60Z")
+      (chk-parity-invalid "leap-60-tz" "a = 2017-01-01T00:59:60+01:00")
+      (chk-parity-invalid "bad-date" "a = 2023-02-29")
+      (chk-parity-invalid "unclosed-hdr" "[a.b")
+      (chk "fmt-passes-checked" (tc/toml-valid? fw 0 (u8-vec-len fw) 64 4096 4096 256 4096))
+      (chk-eq "emitted-kv-valid" (tc/toml-validate-doc kv-buf 0 kvsz 8 8 8 64 64) 0)
+      (chk "emitted-kv-rt" kv-rt)
+      (chk "err-msg-nonempty" (> (len (tc/toml-err-msg -13)) 0))))))
+
+;; Run all `toml_checked` conformance, hostile, emitter-canary, and parity tests.
+(def main () -> str
+  (let ((fails (sum-i64 (list
+                 (test-args-and-slices)
+                 (test-utf8-and-controls)
+                 (test-headers-and-keys)
+                 (test-strings)
+                 (test-scalars)
+                 (test-containers)
+                 (test-limits-and-meta)
+                 (test-emitters)
+                 (test-parity)))))
+    (if (= fails 0)
+      "TOML_CHECKED_OK ALL_TESTS_PASSED"
+      (error (cat "toml_checked_test failed: " (str fails) " failures")))))

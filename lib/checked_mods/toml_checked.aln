@@ -1,0 +1,1310 @@
+;;; Pure, zero-GC, single-pass O(n) TOML v1.0 lexical & structural wire validator
+;;; and canonical zero-GC bare/quoted key & basic-string emitter
+;;; (`--caps none --strict-types --fail-on-opt-fallback`, ZERO imports, non-mutual
+;;; DAG scanners, explicit iterative stack, Wasm32 `--wasm-no-tail-call` safe).
+;;;
+;;; Note: This module validates UTF-8, control characters, bare CR, comments, table
+;;; headers, keys, strings/escapes, booleans, numbers (dec/hex/oct/bin/float/inf/nan),
+;;; RFC 3339 dates/times/datetimes, arrays, inline tables, and hard DoS bounds in
+;;; O(n) time and zero heap allocations (via `toml-validate-into`). Semantic duplicate
+;;; key and table-redefinition checks belong to `lib/document_mods/toml.aln`.
+;;; Leap second `60` (e.g. `23:59:60`) is intentionally refused (`second` restricted
+;;; to `00..59`) to match `lib/document_mods/toml.aln`.
+;;;
+;;; Error codes (`0` = OK, `-1..-13` = error):
+;;;   -1  invalid args (OOB span, DoS cap out of range, undersized meta/stack/dst)
+;;;   -2  invalid RFC 3629 UTF-8, NUL, forbidden C0/DEL control byte, or bare CR
+;;;   -3  malformed comment (defense-in-depth; controls/CR are caught by pre-scan as -2)
+;;;   -4  malformed table header (`[a.b]` / `[[a.b]]`)
+;;;   -5  malformed key or missing `=` in key/value pair
+;;;   -6  malformed string literal or escape sequence
+;;;   -7  malformed scalar value (bool, int, float, inf/nan, datetime) or trailing token
+;;;   -8  malformed array or inline table (unclosed, mismatched, newline, bad comma)
+;;;   -9  max-depth exceeded (nested arrays/inline tables or dotted key segments)
+;;;  -10  max-keys exceeded
+;;;  -11  max-lines exceeded
+;;;  -12  max-key-len or max-str-len exceeded
+;;;  -13  canonical emitter error (invalid UTF-8 input; leaves dst untouched)
+;;;
+;;; Meta `!i64-vec` layout (`len >= 8 + max-depth` via `toml-meta-new`):
+;;;   [0]=rc (0 on OK, -1..-12 on failure), [1]=consumed bytes (OK) or exact error offset,
+;;;   [2]=lines, [3]=keys, [4]=tables, [5]=aot-count,
+;;;   [6]=max-depth-seen (containers only; dotted-key segments not counted), [7]=comments,
+;;;   [8..8+max-depth-1]=iterative container return-state stack.
+;;;
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module toml_checked
+  (export toml-meta-len toml-meta-new toml-meta-rc
+          toml-utf8-valid? toml-bare-key?
+          toml-validate-into toml-validate-doc toml-valid?
+          toml-key-wire-size toml-str-wire-size toml-kv-wire-size
+          toml-emit-key-check toml-emit-str-check toml-emit-kv-check
+          toml-emit-key-checked toml-emit-str-checked toml-emit-kv-checked
+          toml-err-msg)
+
+  ;; ==========================================================================
+  ;; 1. Bounds, Buffer Access, Limits & Metadata Helpers
+  ;; ==========================================================================
+
+  ;; Maximum safe non-negative fixnum bound preventing 61-bit signed overflow.
+  (def- max-fixnum () -> i64 1152921504606846975)
+
+  ;; True iff `[start, end)` is a valid subrange of a buffer of length `n`.
+  (def- check-bounds ((n i64) (start i64) (end i64)) -> bool
+    (and (>= n 0) (>= start 0) (<= start end) (<= end n)))
+
+  ;; True iff `[pos, pos + k)` fits inside a buffer of length `n`.
+  (def- check-span ((n i64) (pos i64) (k i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos))))
+
+  ;; Non-negative saturating sum returning `-1` on negative input or overflow.
+  (def- add-bounded ((a i64) (b i64)) -> i64
+    (if (or (< a 0) (< b 0) (> b (max-fixnum)) (> a (- (max-fixnum) b))) -1 (+ a b)))
+
+  ;; Safe unsigned byte load returning `0` when `i` is out of bounds.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Safe unsigned byte store leaving `out` unchanged if `wp` or `b` is out of range.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  ;; Safe metadata/stack slot read returning `-1` when `i` is out of bounds.
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+
+  ;; Safe metadata/stack slot store leaving `m` unchanged when `i` is out of bounds.
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; Guarded positive division returning `0` when `den <= 0`.
+  (def- div-pos ((num i64) (den i64)) -> i64
+    (if (<= den 0) 0 (/ num den)))
+
+  ;; True iff configurable DoS limits are within safe supported ranges.
+  (def- limits-valid? ((max-depth i64) (max-keys i64) (max-lines i64)
+                        (max-key-len i64) (max-str-len i64)) -> bool
+    (and (>= max-depth 1) (<= max-depth 1024)
+         (>= max-keys 0) (<= max-keys 1048576)
+         (>= max-lines 0) (<= max-lines 1048576)
+         (>= max-key-len 0) (<= max-key-len 65536)
+         (>= max-str-len 0) (<= max-str-len 67108864)))
+
+  ;; Required `!i64-vec` length for reusable metadata + iterative stack buffer (`8 + max-depth`).
+  (def toml-meta-len ((max-depth i64)) -> i64
+    (if (and (>= max-depth 1) (<= max-depth 1024)) (+ 8 max-depth) 0))
+
+  ;; Allocate a fresh reusable `!i64-vec` metadata+stack buffer for `max-depth` nesting levels.
+  (def toml-meta-new ((max-depth i64)) -> !i64-vec
+    (if (and (>= max-depth 1) (<= max-depth 1024))
+      (i64-vec-make (+ 8 max-depth) -1)
+      (i64-vec-make 0 -1)))
+
+  ;; Read validator status code from `meta[0]` without consuming `meta` (`-1` if `< 8` slots).
+  (def toml-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 8) -1 (get-i64 meta 0)))
+
+  ;; Write all 8 metadata slots atomically when `meta` has at least 8 slots.
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64)
+                    (s4 i64) (s5 i64) (s6 i64) (s7 i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 8)
+      meta
+      (put-i64
+        (put-i64
+          (put-i64
+            (put-i64
+              (put-i64
+                (put-i64
+                  (put-i64 (put-i64 meta 0 s0) 1 s1)
+                  2 s2)
+                3 s3)
+              4 s4)
+            5 s5)
+          6 s6)
+        7 s7)))
+
+  ;; ==========================================================================
+  ;; 2. Byte Classifiers & Strict RFC 3629 UTF-8 / Control / CR Validation
+  ;; ==========================================================================
+
+  ;; True iff `b` is an ASCII decimal digit `'0'..'9'`.
+  (def- digit? ((b i64)) -> bool
+    (and (>= b 48) (<= b 57)))
+
+  ;; True iff `b` is a valid byte for a TOML bare key `[A-Za-z0-9_-]`.
+  (def- bare-byte? ((b i64)) -> bool
+    (or (and (>= b 65) (<= b 90))
+        (and (>= b 97) (<= b 122))
+        (and (>= b 48) (<= b 57))
+        (= b 45)
+        (= b 95)))
+
+  ;; True iff `b` is a TOML horizontal whitespace byte (space or tab).
+  (def- hws? ((b i64)) -> bool
+    (or (= b 32) (= b 9)))
+
+  ;; True iff `b` can legally terminate an unquoted TOML scalar token.
+  (def- term? ((b i64)) -> bool
+    (or (= b 10) (= b 44) (= b 32) (= b 93) (= b 125) (= b 9) (= b 13) (= b 35)))
+
+  ;; True iff `b` is a valid unquoted token terminator at position `p`.
+  (def- term-ok? ((buf &u8-vec) (p i64) (end i64)) -> bool
+    (or (>= p end) (term? (get-u8 buf p))))
+
+  ;; Convert an ASCII hex digit byte to `0..15`, or `-1` if not hex.
+  (def- hex-val ((b i64)) -> i64
+    (cond
+      ((and (>= b 48) (<= b 57)) (- b 48))
+      ((and (>= b 65) (<= b 70)) (- b 55))
+      ((and (>= b 97) (<= b 102)) (- b 87))
+      (t -1)))
+
+  ;; Convert a byte in radix `base` (`2`, `8`, or `16`) to its digit value, or `-1`.
+  (def- radix-val ((b i64) (base i64)) -> i64
+    (let ((d (hex-val b)))
+      (if (and (>= d 0) (< d base)) d -1)))
+
+  ;; True iff `buf[i]` lies in `[lo, hi]` and `i < end`.
+  (def- utf8-cont? ((buf &u8-vec) (i i64) (end i64) (lo i64) (hi i64)) -> bool
+    (if (and (>= i 0) (< i end) (< i (u8-vec-len buf)))
+      (let ((b (u8-vec-ref buf i)))
+        (and (>= b lo) (<= b hi)))
+      nil))
+
+  ;; Return valid RFC 3629 UTF-8 codepoint width (`1..4`) at `buf[i..end)`, or `0` on error.
+  (def- utf8-step ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (if (or (< i 0) (>= i end) (>= i (u8-vec-len buf)))
+      0
+      (let ((b (u8-vec-ref buf i)))
+        (cond
+          ((< b 128) 1)
+          ((< b 194) 0)
+          ((< b 224)
+           (if (and (<= (+ i 2) end) (utf8-cont? buf (+ i 1) end 128 191)) 2 0))
+          ((< b 240)
+           (if (and (<= (+ i 3) end)
+                    (utf8-cont? buf (+ i 1) end (if (= b 224) 160 128) (if (= b 237) 159 191))
+                    (utf8-cont? buf (+ i 2) end 128 191))
+             3
+             0))
+          ((< b 245)
+           (if (and (<= (+ i 4) end)
+                    (utf8-cont? buf (+ i 1) end (if (= b 240) 144 128) (if (= b 244) 143 191))
+                    (utf8-cont? buf (+ i 2) end 128 191)
+                    (utf8-cont? buf (+ i 3) end 128 191))
+             4
+             0))
+          (t 0)))))
+
+  ;; Iterative RFC 3629 UTF-8 check over `buf[i..end)` (allows C0/NUL/DEL for emitter input).
+  (def- utf8-valid-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) (= i end))
+      ((<= rem 0) nil)
+      (t
+       (let ((st (utf8-step buf i end)))
+         (if (and (> st 0) (<= st (- end i)))
+           (utf8-valid-loop buf (+ i st) end (- rem 1))
+           nil)))))
+
+  ;; True iff `buf[start..end)` is well-formed RFC 3629 UTF-8 (rejects overlongs, surrogates, >U+10FFFF).
+  (def toml-utf8-valid? ((buf &u8-vec) (start i64) (end i64)) -> bool
+    (if (not (check-bounds (u8-vec-len buf) start end))
+      nil
+      (utf8-valid-loop buf start end (- end start))))
+
+  ;; Pre-scan TOML document bytes enforcing strict UTF-8, no NUL/C0/DEL controls outside TAB/LF/CR,
+  ;; no bare CR, and exact line count <= `max-lines`. Writes `meta[0]=0, meta[2]=lines` on OK or
+  ;; `meta[0]=-2/-11, meta[1]=exact offending byte offset` on failure.
+  (def- prescan-loop ((buf &u8-vec) (i i64) (end i64) (nl-cnt i64) (max-lines i64)
+                      (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end)
+       (if (= i end)
+         (let ((lines
+                 (cond
+                   ((= nl-cnt 0) 1)
+                   ((= (get-u8 buf (- end 1)) 10) nl-cnt)
+                   (t (add-bounded nl-cnt 1)))))
+           (if (or (< lines 0) (> lines max-lines))
+             (meta-write meta -11 end 0 0 0 0 0 0)
+             (meta-write meta 0 end lines 0 0 0 0 0)))
+         (meta-write meta -2 i 0 0 0 0 0 0)))
+      ((<= rem 0) (meta-write meta -2 i 0 0 0 0 0 0))
+      (t
+       (let ((b (get-u8 buf i)))
+         (cond
+           ((< b 128)
+            (cond
+              ((= b 10)
+               (let ((nl1 (add-bounded nl-cnt 1)))
+                 (if (or (< nl1 0) (> nl1 max-lines))
+                   (meta-write meta -11 i 0 0 0 0 0 0)
+                   (prescan-loop buf (+ i 1) end nl1 max-lines meta (- rem 1)))))
+              ((= b 13)
+               (if (and (< (+ i 1) end) (= (get-u8 buf (+ i 1)) 10))
+                 (let ((nl1 (add-bounded nl-cnt 1)))
+                   (if (or (< nl1 0) (> nl1 max-lines))
+                     (meta-write meta -11 i 0 0 0 0 0 0)
+                     (prescan-loop buf (+ i 2) end nl1 max-lines meta (- rem 1))))
+                 (meta-write meta -2 i 0 0 0 0 0 0)))
+              ((or (= b 9) (and (>= b 32) (< b 127)))
+               (prescan-loop buf (+ i 1) end nl-cnt max-lines meta (- rem 1)))
+              (t (meta-write meta -2 i 0 0 0 0 0 0))))
+           (t
+            (let ((st (utf8-step buf i end)))
+              (if (and (> st 0) (<= st (- end i)))
+                (prescan-loop buf (+ i st) end nl-cnt max-lines meta (- rem 1))
+                (meta-write meta -2 i 0 0 0 0 0 0)))))))))
+
+  ;; Check whether `buf[start..end)` is a valid non-empty TOML bare key `[A-Za-z0-9_-]+`.
+  (def- bare-key-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) (= i end))
+      ((<= rem 0) nil)
+      ((bare-byte? (get-u8 buf i)) (bare-key-loop buf (+ i 1) end (- rem 1)))
+      (t nil)))
+
+  ;; True iff `buf[start..end)` is a non-empty TOML bare key `[A-Za-z0-9_-]+`.
+  (def toml-bare-key? ((buf &u8-vec) (start i64) (end i64)) -> bool
+    (if (or (not (check-bounds (u8-vec-len buf) start end)) (>= start end))
+      nil
+      (bare-key-loop buf start end (- end start))))
+
+  ;; ==========================================================================
+  ;; 3. Whitespace, Comment & String/Escape Scanners
+  ;; ==========================================================================
+
+  ;; Skip TOML horizontal whitespace (` ` and `\t`).
+  (def- skip-hws-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((or (<= rem 0) (>= i end)) i)
+      ((hws? (get-u8 buf i)) (skip-hws-loop buf (+ i 1) end (- rem 1)))
+      (t i)))
+
+  ;; Skip TOML horizontal whitespace starting at `i`.
+  (def- skip-hws ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (if (or (< i 0) (>= i end)) i (skip-hws-loop buf i end (- end i))))
+
+  ;; Skip horizontal whitespace and newlines (LF and CRLF) after a line-ending backslash.
+  (def- skip-ws-nl-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (or (<= rem 0) (>= i end))
+      i
+      (let ((b (get-u8 buf i)))
+        (cond
+          ((or (= b 32) (= b 9) (= b 10)) (skip-ws-nl-loop buf (+ i 1) end (- rem 1)))
+          ((and (= b 13) (< (+ i 1) end) (= (get-u8 buf (+ i 1)) 10))
+           (skip-ws-nl-loop buf (+ i 2) end (- rem 1)))
+          (t i)))))
+
+  ;; Skip a `#...` comment body up to (but not consuming) `\r`, `\n`, or EOF.
+  (def- skip-comment-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (or (<= rem 0) (>= i end))
+      i
+      (let ((b (get-u8 buf i)))
+        (cond
+          ((or (= b 10) (= b 13)) i)
+          ((or (= b 127) (and (< b 32) (not (= b 9)))) -3)
+          (t (skip-comment-loop buf (+ i 1) end (- rem 1)))))))
+
+  ;; Return UTF-8 byte width of a valid Unicode scalar value `0..0x10FFFF`.
+  (def- cp-utf8-len ((cp i64)) -> i64
+    (cond
+      ((<= cp 127) 1)
+      ((<= cp 2047) 2)
+      ((<= cp 65535) 3)
+      (t 4)))
+
+  ;; Decode `digits` (`4` or `8`) hex digits at `buf[i..i+digits)`. Returns codepoint `>= 0` or `-1`.
+  (def- read-hex-n ((buf &u8-vec) (i i64) (end i64) (digits i64) (acc i64)) -> i64
+    (requires (>= digits 0))
+    (decreases digits)
+    (cond
+      ((<= digits 0) acc)
+      ((>= i end) -1)
+      (t
+       (let ((d (hex-val (get-u8 buf i))))
+         (if (< d 0)
+           -1
+           (read-hex-n buf (+ i 1) end (- digits 1) (+ (* acc 16) d)))))))
+
+  ;; Validate one escape sequence starting right after `\`. Returns decoded UTF-8 byte len (`1..4`) or `-6`.
+  (def- esc-decoded-len ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (if (>= i end)
+      -6
+      (let ((c (get-u8 buf i)))
+        (cond
+          ((or (= c 98) (= c 116) (= c 110) (= c 102) (= c 114) (= c 34) (= c 92)) 1)
+          ((= c 117)
+           (let ((cp (read-hex-n buf (+ i 1) end 4 0)))
+             (if (or (< cp 0) (and (>= cp 55296) (<= cp 57343)))
+               -6
+               (cp-utf8-len cp))))
+          ((= c 85)
+           (let ((cp (read-hex-n buf (+ i 1) end 8 0)))
+             (if (or (< cp 0) (and (>= cp 55296) (<= cp 57343)) (> cp 1114111))
+               -6
+               (cp-utf8-len cp))))
+          (t -6)))))
+
+  ;; Byte length consumed after `\` for a valid basic-string escape sequence.
+  (def- esc-wire-step ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (let ((c (get-u8 buf i)))
+      (cond
+        ((= c 117) (if (<= (+ i 5) end) 5 0))
+        ((= c 85) (if (<= (+ i 9) end) 9 0))
+        (t 1))))
+
+  ;; Scan a single-line basic string body starting right after `"`. Returns `next_pos >= 0`, `-6`, or `-12`.
+  (def- scan-basic-str-loop ((buf &u8-vec) (i i64) (end i64) (dlen i64) (max-len i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((or (<= rem 0) (>= i end)) -6)
+      (t
+       (let ((b (get-u8 buf i)))
+         (cond
+           ((= b 34) (if (> dlen max-len) -12 (+ i 1)))
+           ((= b 92)
+            (let ((dl (esc-decoded-len buf (+ i 1) end)))
+              (if (< dl 0)
+                -6
+                (let ((d1 (add-bounded dlen dl))
+                      (st (esc-wire-step buf (+ i 1) end)))
+                  (cond
+                    ((or (< d1 0) (> d1 max-len)) -12)
+                    ((<= st 0) -6)
+                    (t (scan-basic-str-loop buf (+ i (+ 1 st)) end d1 max-len (- rem 1))))))))
+           ((or (= b 10) (= b 13) (= b 127) (and (< b 32) (not (= b 9)))) -6)
+           (t
+            (let ((d1 (add-bounded dlen 1)))
+              (if (or (< d1 0) (> d1 max-len))
+                -12
+                (scan-basic-str-loop buf (+ i 1) end d1 max-len (- rem 1))))))))))
+
+  ;; Count consecutive occurrences of byte `ch` starting at `i`.
+  (def- count-quotes ((buf &u8-vec) (i i64) (end i64) (ch i64) (acc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (and (> rem 0) (< i end) (= (get-u8 buf i) ch))
+      (count-quotes buf (+ i 1) end ch (+ acc 1) (- rem 1))
+      acc))
+
+  ;; Skip one optional LF or CRLF immediately after opening `"""` or `'''`.
+  (def- trim-open-nl ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (cond
+      ((and (< i end) (= (get-u8 buf i) 10)) (+ i 1))
+      ((and (< (+ i 1) end) (= (get-u8 buf i) 13) (= (get-u8 buf (+ i 1)) 10)) (+ i 2))
+      (t i)))
+
+  ;; Scan a multi-line basic string body starting after opening `"""` + optional newline.
+  (def- scan-ml-basic-loop ((buf &u8-vec) (i i64) (end i64) (dlen i64) (max-len i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((or (<= rem 0) (>= i end)) -6)
+      (t
+       (let ((b (get-u8 buf i)))
+         (cond
+           ((= b 34)
+            (let ((q (count-quotes buf i end 34 0 (- end i))))
+              (cond
+                ((< q 3)
+                 (let ((d1 (add-bounded dlen q)))
+                   (if (or (< d1 0) (> d1 max-len))
+                     -12
+                     (scan-ml-basic-loop buf (+ i q) end d1 max-len (- rem 1)))))
+                ((> q 5) -6)
+                (t
+                 (let ((d1 (add-bounded dlen (- q 3))))
+                   (if (or (< d1 0) (> d1 max-len)) -12 (+ i q)))))))
+           ((= b 92)
+            (let ((k (+ i 1)))
+              (if (>= k end)
+                -6
+                (let ((c (get-u8 buf k)))
+                  (if (or (= c 32) (= c 9) (= c 10) (= c 13))
+                    (let ((j (skip-hws buf k end)))
+                      (cond
+                        ((and (< j end) (= (get-u8 buf j) 10))
+                         (let ((nxt (skip-ws-nl-loop buf (+ j 1) end (- end (+ j 1)))))
+                           (scan-ml-basic-loop buf nxt end dlen max-len (- rem 1))))
+                        ((and (< (+ j 1) end) (= (get-u8 buf j) 13) (= (get-u8 buf (+ j 1)) 10))
+                         (let ((nxt (skip-ws-nl-loop buf (+ j 2) end (- end (+ j 2)))))
+                           (scan-ml-basic-loop buf nxt end dlen max-len (- rem 1))))
+                        (t -6)))
+                    (let ((dl (esc-decoded-len buf k end)))
+                      (if (< dl 0)
+                        -6
+                        (let ((d1 (add-bounded dlen dl))
+                              (st (esc-wire-step buf k end)))
+                          (cond
+                            ((or (< d1 0) (> d1 max-len)) -12)
+                            ((<= st 0) -6)
+                            (t (scan-ml-basic-loop buf (+ k st) end d1 max-len (- rem 1))))))))))))
+           ((= b 13)
+            (if (and (< (+ i 1) end) (= (get-u8 buf (+ i 1)) 10))
+              (let ((d1 (add-bounded dlen 1)))
+                (if (or (< d1 0) (> d1 max-len))
+                  -12
+                  (scan-ml-basic-loop buf (+ i 2) end d1 max-len (- rem 1))))
+              -6))
+           ((or (= b 127) (and (< b 32) (not (= b 9)) (not (= b 10)))) -6)
+           (t
+            (let ((d1 (add-bounded dlen 1)))
+              (if (or (< d1 0) (> d1 max-len))
+                -12
+                (scan-ml-basic-loop buf (+ i 1) end d1 max-len (- rem 1))))))))))
+
+  ;; Scan a single-line literal string body starting right after `'`. Returns `next_pos >= 0`, `-6`, or `-12`.
+  (def- scan-lit-str-loop ((buf &u8-vec) (i i64) (end i64) (dlen i64) (max-len i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((or (<= rem 0) (>= i end)) -6)
+      (t
+       (let ((b (get-u8 buf i)))
+         (cond
+           ((= b 39) (if (> dlen max-len) -12 (+ i 1)))
+           ((or (= b 10) (= b 13) (= b 127) (and (< b 32) (not (= b 9)))) -6)
+           (t
+            (let ((d1 (add-bounded dlen 1)))
+              (if (or (< d1 0) (> d1 max-len))
+                -12
+                (scan-lit-str-loop buf (+ i 1) end d1 max-len (- rem 1))))))))))
+
+  ;; Scan a multi-line literal string body starting after opening `'''` + optional newline.
+  (def- scan-ml-lit-loop ((buf &u8-vec) (i i64) (end i64) (dlen i64) (max-len i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((or (<= rem 0) (>= i end)) -6)
+      (t
+       (let ((b (get-u8 buf i)))
+         (cond
+           ((= b 39)
+            (let ((q (count-quotes buf i end 39 0 (- end i))))
+              (cond
+                ((< q 3)
+                 (let ((d1 (add-bounded dlen q)))
+                   (if (or (< d1 0) (> d1 max-len))
+                     -12
+                     (scan-ml-lit-loop buf (+ i q) end d1 max-len (- rem 1)))))
+                ((> q 5) -6)
+                (t
+                 (let ((d1 (add-bounded dlen (- q 3))))
+                   (if (or (< d1 0) (> d1 max-len)) -12 (+ i q)))))))
+           ((= b 13)
+            (if (and (< (+ i 1) end) (= (get-u8 buf (+ i 1)) 10))
+              (let ((d1 (add-bounded dlen 1)))
+                (if (or (< d1 0) (> d1 max-len))
+                  -12
+                  (scan-ml-lit-loop buf (+ i 2) end d1 max-len (- rem 1))))
+              -6))
+           ((or (= b 127) (and (< b 32) (not (= b 9)) (not (= b 10)))) -6)
+           (t
+            (let ((d1 (add-bounded dlen 1)))
+              (if (or (< d1 0) (> d1 max-len))
+                -12
+                (scan-ml-lit-loop buf (+ i 1) end d1 max-len (- rem 1))))))))))
+
+  ;; True iff `buf[i..i+3)` equals three copies of quote byte `q`.
+  (def- triple-q? ((buf &u8-vec) (i i64) (end i64) (q i64)) -> bool
+    (and (<= (+ i 3) end)
+         (= (get-u8 buf i) q)
+         (= (get-u8 buf (+ i 1)) q)
+         (= (get-u8 buf (+ i 2)) q)))
+
+  ;; ==========================================================================
+  ;; 4. Keys, Scalars (Bool, Numbers, Special Floats, RFC 3339 Dates/Times)
+  ;; ==========================================================================
+
+  ;; Scan contiguous bare-key bytes enforcing `max-key-len`. Returns `next_pos >= 0` or `-12`.
+  (def- scan-bare-key-loop ((buf &u8-vec) (i i64) (end i64) (klen i64) (max-key-len i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((or (<= rem 0) (>= i end)) i)
+      ((bare-byte? (get-u8 buf i))
+       (let ((k1 (add-bounded klen 1)))
+         (if (or (< k1 0) (> k1 max-key-len))
+           -12
+           (scan-bare-key-loop buf (+ i 1) end k1 max-key-len (- rem 1)))))
+      (t i)))
+
+  ;; Parse one simple key segment (bare, basic-quoted, or literal-quoted; rejects multiline quotes).
+  (def- parse-simple-key ((buf &u8-vec) (i i64) (end i64) (max-key-len i64) (key-err i64)) -> i64
+    (if (>= i end)
+      key-err
+      (let ((b (get-u8 buf i)))
+        (cond
+          ((bare-byte? b)
+           (if (< max-key-len 1)
+             -12
+             (scan-bare-key-loop buf (+ i 1) end 1 max-key-len (- end (+ i 1)))))
+          ((= b 34)
+           (if (triple-q? buf i end 34)
+             key-err
+             (scan-basic-str-loop buf (+ i 1) end 0 max-key-len (- end (+ i 1)))))
+          ((= b 39)
+           (if (triple-q? buf i end 39)
+             key-err
+             (scan-lit-str-loop buf (+ i 1) end 0 max-key-len (- end (+ i 1)))))
+          (t key-err)))))
+
+  ;; Parse one or more dot-separated simple keys bounded by `max-depth` segments and `max-key-len`.
+  (def- parse-dotted-key-loop ((buf &u8-vec) (i i64) (end i64) (max-depth i64) (seg-cnt i64)
+                               (max-key-len i64) (key-err i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((> seg-cnt max-depth) -9)
+      ((<= rem 0) key-err)
+      (t
+       (let ((p1 (parse-simple-key buf i end max-key-len key-err)))
+         (if (< p1 0)
+           p1
+           (let ((j (skip-hws buf p1 end)))
+             (if (and (< j end) (= (get-u8 buf j) 46))
+               (let ((p2 (skip-hws buf (+ j 1) end)))
+                 (if (>= p2 end)
+                   key-err
+                   (parse-dotted-key-loop buf p2 end max-depth (+ seg-cnt 1) max-key-len key-err (- rem 1))))
+               p1)))))))
+
+  ;; Parse a simple or dotted key starting at `i` (returns `next_pos >= 0` or error code).
+  (def- parse-dotted-key ((buf &u8-vec) (i i64) (end i64) (max-depth i64)
+                          (max-key-len i64) (key-err i64)) -> i64
+    (if (>= i end)
+      key-err
+      (parse-dotted-key-loop buf i end max-depth 1 max-key-len key-err (- end i))))
+
+  ;; True iff Gregorian year `y` (`0..9999`) is a leap year.
+  (def- leap-year? ((y i64)) -> bool
+    (and (= (mod y 4) 0) (or (not (= (mod y 100) 0)) (= (mod y 400) 0))))
+
+  ;; Days in calendar month `m` (`1..12`) for year `y`, or `0` if invalid.
+  (def- days-in-month ((y i64) (m i64)) -> i64
+    (case m
+      (1 31) (2 (if (leap-year? y) 29 28)) (3 31) (4 30) (5 31) (6 30)
+      (7 31) (8 31) (9 30) (10 31) (11 30) (12 31) (else 0)))
+
+  ;; True iff `(y, m, d)` is a valid proleptic Gregorian date in `0000..9999`.
+  (def- valid-date? ((y i64) (m i64) (d i64)) -> bool
+    (and (>= y 0) (<= y 9999) (>= m 1) (<= m 12) (>= d 1) (<= d (days-in-month y m))))
+
+  ;; Read exact 2 ASCII digits at `buf[i..i+2)`. Returns `0..99` or `-1`.
+  (def- read-2d ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (if (> (+ i 2) end)
+      -1
+      (let ((d0 (- (get-u8 buf i) 48))
+            (d1 (- (get-u8 buf (+ i 1)) 48)))
+        (if (and (>= d0 0) (<= d0 9) (>= d1 0) (<= d1 9))
+          (+ (* d0 10) d1)
+          -1))))
+
+  ;; Read exact 4 ASCII digits at `buf[i..i+4)`. Returns `0..9999` or `-1`.
+  (def- read-4d ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (let ((hi (read-2d buf i end))
+          (lo (read-2d buf (+ i 2) end)))
+      (if (or (< hi 0) (< lo 0)) -1 (+ (* hi 100) lo))))
+
+  ;; Scan one or more contiguous ASCII decimal digits (for RFC 3339 fractional seconds).
+  (def- scan-digits-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (and (> rem 0) (< i end) (digit? (get-u8 buf i)))
+      (scan-digits-loop buf (+ i 1) end (- rem 1))
+      i))
+
+  ;; Parse `HH:MM:SS[.frac]` starting at `i`. Returns `next_pos >= 0` or `-7`.
+  (def- parse-time-body ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (if (> (+ i 8) end)
+      -7
+      (let ((h (read-2d buf i end))
+            (mi (read-2d buf (+ i 3) end))
+            (sc (read-2d buf (+ i 6) end)))
+        (cond
+          ((or (< h 0) (not (= (get-u8 buf (+ i 2)) 58))
+               (< mi 0) (not (= (get-u8 buf (+ i 5)) 58))
+               (< sc 0)
+               (> h 23) (> mi 59) (> sc 59))
+           -7)
+          ((and (< (+ i 8) end) (= (get-u8 buf (+ i 8)) 46))
+           (let ((p1 (+ i 9)))
+             (if (or (>= p1 end) (not (digit? (get-u8 buf p1))))
+               -7
+               (scan-digits-loop buf (+ p1 1) end (- end (+ p1 1))))))
+          (t (+ i 8))))))
+
+  ;; Parse optional RFC 3339 timezone suffix (`Z`/`z` or `[+-]HH:MM`) after date-time.
+  (def- parse-tz-suffix ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (if (>= p end)
+      p
+      (let ((b (get-u8 buf p)))
+        (cond
+          ((term? b) p)
+          ((or (= b 90) (= b 122))
+           (if (term-ok? buf (+ p 1) end) (+ p 1) -7))
+          ((or (= b 43) (= b 45))
+           (if (> (+ p 6) end)
+             -7
+             (let ((oh (read-2d buf (+ p 1) end))
+                   (om (read-2d buf (+ p 4) end)))
+               (if (or (< oh 0) (not (= (get-u8 buf (+ p 3)) 58)) (< om 0)
+                       (> oh 23) (> om 59)
+                       (not (term-ok? buf (+ p 6) end)))
+                 -7
+                 (+ p 6)))))
+          (t -7)))))
+
+  ;; Parse local date, local date-time, or offset date-time starting at `i`.
+  (def- parse-date-or-dt ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (if (> (+ i 10) end)
+      -7
+      (let ((y (read-4d buf i end))
+            (mo (read-2d buf (+ i 5) end))
+            (d (read-2d buf (+ i 8) end)))
+        (cond
+          ((or (< y 0) (not (= (get-u8 buf (+ i 4)) 45))
+               (< mo 0) (not (= (get-u8 buf (+ i 7)) 45))
+               (< d 0)
+               (not (valid-date? y mo d)))
+           -7)
+          (t
+           (let* ((p (+ i 10))
+                  (sep (if (< p end) (get-u8 buf p) 10)))
+             (cond
+               ((or (= sep 84) (= sep 116)
+                    (and (= sep 32) (< (+ p 1) end) (digit? (get-u8 buf (+ p 1)))))
+                (let ((p2 (parse-time-body buf (+ p 1) end)))
+                  (if (< p2 0) -7 (parse-tz-suffix buf p2 end))))
+               ((term-ok? buf p end) p)
+               (t -7))))))))
+
+  ;; True iff `buf[i..end)` starts with `YYYY-` (four ASCII digits then `-`).
+  (def- looks-like-date? ((buf &u8-vec) (i i64) (end i64)) -> bool
+    (and (<= (+ i 5) end)
+         (= (get-u8 buf (+ i 4)) 45)
+         (digit? (get-u8 buf i))
+         (digit? (get-u8 buf (+ i 1)))
+         (digit? (get-u8 buf (+ i 2)))
+         (digit? (get-u8 buf (+ i 3)))))
+
+  ;; True iff `buf[i..end)` starts with `HH:` (two ASCII digits then `:`).
+  (def- looks-like-time? ((buf &u8-vec) (i i64) (end i64)) -> bool
+    (and (<= (+ i 3) end)
+         (= (get-u8 buf (+ i 2)) 58)
+         (digit? (get-u8 buf i))
+         (digit? (get-u8 buf (+ i 1)))))
+
+  ;; Scan 1+ digits in `base` (`2`, `8`, `10`, `16`) allowing single `_` strictly between digits.
+  (def- scan-num-seg-loop ((buf &u8-vec) (i i64) (end i64) (base i64)
+                           (has-d bool) (prev-us bool) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((or (<= rem 0) (>= i end))
+       (if (and has-d (not prev-us)) i -7))
+      (t
+       (let ((b (get-u8 buf i)))
+         (cond
+           ((>= (radix-val b base) 0)
+            (scan-num-seg-loop buf (+ i 1) end base t nil (- rem 1)))
+           ((= b 95)
+            (if (or (not has-d) prev-us)
+              -7
+              (scan-num-seg-loop buf (+ i 1) end base t t (- rem 1))))
+           ((or (not has-d) prev-us) -7)
+           (t i))))))
+
+  ;; Parse a decimal exponent tail starting at `e`/`E`.
+  (def- parse-exp-tail ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (let* ((p0 (+ i 1))
+           (p1 (if (and (< p0 end) (let ((sb (get-u8 buf p0))) (or (= sb 43) (= sb 45))))
+                 (+ p0 1)
+                 p0))
+           (p2 (scan-num-seg-loop buf p1 end 10 nil nil (- end p1))))
+      (if (or (< p2 0) (not (term-ok? buf p2 end))) -7 p2)))
+
+  ;; True iff unsigned magnitude `(hi * 2^32 + lo)` overflows signed 64-bit `[-2^63, 2^63 - 1]`.
+  (def- int64-over? ((neg bool) (hi i64) (lo i64)) -> bool
+    (or (> hi 2147483648) (and (= hi 2147483648) (or (not neg) (not (= lo 0))))))
+
+  ;; Accumulate validated digits in `buf[i..end)` (skipping `_`) into two 32-bit limbs `(hi, lo)`,
+  ;; failing closed on any overflow outside signed 64-bit `[-2^63, 2^63 - 1]`.
+  (def- int-range-loop ((buf &u8-vec) (i i64) (end i64) (base i64) (neg bool)
+                         (hi i64) (lo i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) (= i end))
+      ((<= rem 0) nil)
+      (t
+       (let ((b (get-u8 buf i)))
+         (cond
+           ((= b 95) (int-range-loop buf (+ i 1) end base neg hi lo (- rem 1)))
+           (t
+            (let ((d (radix-val b base)))
+              (if (< d 0)
+                nil
+                (let* ((nlo (+ (* lo base) d))
+                       (lo2 (mod nlo 4294967296))
+                       (nhi (+ (* hi base) (div-pos nlo 4294967296))))
+                  (if (int64-over? neg nhi lo2)
+                    nil
+                    (int-range-loop buf (+ i 1) end base neg nhi lo2 (- rem 1))))))))))))
+
+  ;; True iff integer digits in `buf[start..end)` (already syntax-checked) fit in signed 64-bit range.
+  (def- int-range-ok? ((buf &u8-vec) (start i64) (end i64) (base i64) (neg bool)) -> bool
+    (if (or (< start 0) (< end start) (> end (u8-vec-len buf)))
+      nil
+      (int-range-loop buf start end base neg 0 0 (- end start))))
+
+  ;; Parse optional `.frac` and `e/E[+-]exp` after decimal segment `buf[dig-start..p1)`.
+  ;; Pure decimal integers (no `.` and no `e`/`E`) enforce exact signed 64-bit bounds `[-2^63, 2^63 - 1]`.
+  (def- parse-dec-tail ((buf &u8-vec) (dig-start i64) (p1 i64) (end i64) (neg bool)) -> i64
+    (cond
+      ((>= p1 end)
+       (if (int-range-ok? buf dig-start p1 10 neg) p1 -7))
+      (t
+       (let ((b1 (get-u8 buf p1)))
+         (cond
+           ((= b1 46)
+            (let ((p2 (scan-num-seg-loop buf (+ p1 1) end 10 nil nil (- end (+ p1 1)))))
+              (cond
+                ((< p2 0) -7)
+                ((>= p2 end) p2)
+                ((let ((be (get-u8 buf p2))) (or (= be 101) (= be 69)))
+                 (parse-exp-tail buf p2 end))
+                ((term? (get-u8 buf p2)) p2)
+                (t -7))))
+           ((or (= b1 101) (= b1 69))
+            (parse-exp-tail buf p1 end))
+           ((term? b1)
+            (if (int-range-ok? buf dig-start p1 10 neg) p1 -7))
+           (t -7))))))
+
+  ;; Match exact 3-byte ASCII word `(c0, c1, c2)` followed by a valid terminator.
+  (def- match-word3 ((buf &u8-vec) (p i64) (end i64) (c0 i64) (c1 i64) (c2 i64)) -> i64
+    (if (and (<= (+ p 3) end)
+             (= (get-u8 buf p) c0)
+             (= (get-u8 buf (+ p 1)) c1)
+             (= (get-u8 buf (+ p 2)) c2)
+             (term-ok? buf (+ p 3) end))
+      (+ p 3)
+      -7))
+
+  ;; Parse an unquoted TOML scalar (bool, inf/nan, radix int, dec int/float, or date/time).
+  (def- parse-scalar ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (if (>= i end)
+      -7
+      (let ((b0 (get-u8 buf i)))
+        (cond
+          ((= b0 116)
+           (if (and (<= (+ i 4) end) (= (get-u8 buf (+ i 1)) 114)
+                    (= (get-u8 buf (+ i 2)) 117) (= (get-u8 buf (+ i 3)) 101)
+                    (term-ok? buf (+ i 4) end))
+             (+ i 4)
+             -7))
+          ((= b0 102)
+           (if (and (<= (+ i 5) end) (= (get-u8 buf (+ i 1)) 97)
+                    (= (get-u8 buf (+ i 2)) 108) (= (get-u8 buf (+ i 3)) 115)
+                    (= (get-u8 buf (+ i 4)) 101)
+                    (term-ok? buf (+ i 5) end))
+             (+ i 5)
+             -7))
+          ((and (looks-like-date? buf i end))
+           (parse-date-or-dt buf i end))
+          ((and (looks-like-time? buf i end))
+           (let ((pt (parse-time-body buf i end)))
+             (if (or (< pt 0) (not (term-ok? buf pt end))) -7 pt)))
+          (t
+           (let* ((has-sign (or (= b0 43) (= b0 45)))
+                  (neg (= b0 45))
+                  (p (if has-sign (+ i 1) i)))
+             (if (>= p end)
+               -7
+               (let ((bp (get-u8 buf p)))
+                 (cond
+                   ((= bp 48)
+                    (let ((p1 (+ p 1)))
+                      (cond
+                        ((and (not has-sign) (< p1 end) (= (get-u8 buf p1) 120))
+                         (let ((px (scan-num-seg-loop buf (+ p1 1) end 16 nil nil (- end (+ p1 1)))))
+                           (if (or (< px 0) (not (term-ok? buf px end))
+                                   (not (int-range-ok? buf (+ p1 1) px 16 nil)))
+                             -7
+                             px)))
+                        ((and (not has-sign) (< p1 end) (= (get-u8 buf p1) 111))
+                         (let ((po (scan-num-seg-loop buf (+ p1 1) end 8 nil nil (- end (+ p1 1)))))
+                           (if (or (< po 0) (not (term-ok? buf po end))
+                                   (not (int-range-ok? buf (+ p1 1) po 8 nil)))
+                             -7
+                             po)))
+                        ((and (not has-sign) (< p1 end) (= (get-u8 buf p1) 98))
+                         (let ((pb (scan-num-seg-loop buf (+ p1 1) end 2 nil nil (- end (+ p1 1)))))
+                           (if (or (< pb 0) (not (term-ok? buf pb end))
+                                   (not (int-range-ok? buf (+ p1 1) pb 2 nil)))
+                             -7
+                             pb)))
+                        ((and (< p1 end) (let ((nb (get-u8 buf p1))) (or (digit? nb) (= nb 95)))) -7)
+                        (t (parse-dec-tail buf p p1 end neg)))))
+                   ((and (>= bp 49) (<= bp 57))
+                    (let ((p1 (scan-num-seg-loop buf p end 10 nil nil (- end p))))
+                      (if (< p1 0) -7 (parse-dec-tail buf p p1 end neg))))
+                   ((= bp 105) (match-word3 buf p end 105 110 102))
+                   ((= bp 110) (match-word3 buf p end 110 97 110))
+                   (t -7))))))))))
+
+  ;; Parse a single string literal value (basic, multiline basic, literal, or multiline literal).
+  (def- parse-string-val ((buf &u8-vec) (i i64) (end i64) (max-str-len i64)) -> i64
+    (let ((b (get-u8 buf i)))
+      (cond
+        ((= b 34)
+         (if (triple-q? buf i end 34)
+           (let ((s0 (trim-open-nl buf (+ i 3) end)))
+             (scan-ml-basic-loop buf s0 end 0 max-str-len (- end s0)))
+           (scan-basic-str-loop buf (+ i 1) end 0 max-str-len (- end (+ i 1)))))
+        ((= b 39)
+         (if (triple-q? buf i end 39)
+           (let ((s0 (trim-open-nl buf (+ i 3) end)))
+             (scan-ml-lit-loop buf s0 end 0 max-str-len (- end s0)))
+           (scan-lit-str-loop buf (+ i 1) end 0 max-str-len (- end (+ i 1)))))
+        (t -6))))
+
+  ;; ==========================================================================
+  ;; 5. Iterative Single-Pass Document Validator (O(1) Native Stack)
+  ;; ==========================================================================
+  ;; States:
+  ;;   0 = ST_LINE            (top-level line start: blank, comment, header, or kv)
+  ;;   1 = ST_ARR_START       (inside `[`, expecting value or `]`, newlines/comments ok)
+  ;;   2 = ST_ARR_AFTER_VAL   (inside `[`, expecting `,` or `]`, newlines/comments ok)
+  ;;   3 = ST_ARR_AFTER_COMMA (inside `[`, expecting value or `]`, newlines/comments ok)
+  ;;   4 = ST_TBL_START       (inside `{`, expecting key or `}`, no newlines/comments)
+  ;;   5 = ST_TBL_AFTER_VAL   (inside `{`, expecting `,` or `}`, no newlines/comments)
+  ;;   6 = ST_TBL_AFTER_COMMA (inside `{`, expecting key only, no newlines/comments)
+  ;;   7 = ST_EXPECT_EOL      (after top-level value, expecting optional comment + NL/EOF)
+  ;;   8 = ST_VAL_EXPECT_EOL  (expecting value with return state ST_EXPECT_EOL)
+  ;;   9 = ST_VAL_IN_ARR      (expecting value with return state ST_ARR_AFTER_VAL)
+  ;;  10 = ST_VAL_IN_TBL      (expecting value with return state ST_TBL_AFTER_VAL)
+
+  ;; Write failure metadata and return `meta`.
+  (def- fail-meta ((meta !i64-vec) (rc i64) (off i64) (lines i64) (keys i64)
+                   (tables i64) (aots i64) (max-d i64) (comments i64)) -> !i64-vec
+    (meta-write meta rc off lines keys tables aots max-d comments))
+
+  ;; Parse a `[table]` or `[[aot]]` header starting at `[` at `i`.
+  ;; Returns `next_pos >= 0` (at closing EOL start) or negative error code (`-4`, `-6`, `-9`, `-12`).
+  (def- parse-hdr-line ((buf &u8-vec) (i i64) (end i64) (max-depth i64) (max-key-len i64)) -> i64
+    (let* ((is-aot (and (< (+ i 1) end) (= (get-u8 buf (+ i 1)) 91)))
+           (p0 (skip-hws buf (+ i (if is-aot 2 1)) end))
+           (p1 (parse-dotted-key buf p0 end max-depth max-key-len -4)))
+      (if (< p1 0)
+        p1
+        (let ((q (skip-hws buf p1 end)))
+          (cond
+            (is-aot
+             (if (and (<= (+ q 2) end) (= (get-u8 buf q) 93) (= (get-u8 buf (+ q 1)) 93))
+               (+ q 2)
+               -4))
+            ((and (< q end) (= (get-u8 buf q) 93)) (+ q 1))
+            (t -4))))))
+
+  ;; Parse `key =` at `i` (with `key-err = -5`). Returns value start offset `>= 0` or error code.
+  (def- parse-key-eq ((buf &u8-vec) (i i64) (end i64) (max-depth i64) (max-key-len i64)) -> i64
+    (let ((p1 (parse-dotted-key buf i end max-depth max-key-len -5)))
+      (if (< p1 0)
+        p1
+        (let ((q (skip-hws buf p1 end)))
+          (if (and (< q end) (= (get-u8 buf q) 61))
+            (skip-hws buf (+ q 1) end)
+            -5)))))
+
+  ;; Advance past a newline (`\n` -> +1, `\r\n` -> +2) when `buf[p]` is LF or CR.
+  (def- nl-step ((b i64)) -> i64
+    (if (= b 13) 2 1))
+
+  ;; Update max-depth watermark.
+  (def- max-i64 ((a i64) (b i64)) -> i64
+    (if (> a b) a b))
+
+  ;; Skip a `#...` comment body and optional trailing horizontal ws. Returns end offset `>= 0` or `-3`.
+  (def- consume-comment ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (let ((q (skip-comment-loop buf (+ p 1) end (- end (+ p 1)))))
+      (if (< q 0) q (skip-hws buf q end))))
+
+  ;; Check whether header at `[` is an array-of-tables (`1`) or standard table (`0`).
+  (def- hdr-kind ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (if (and (< (+ p 1) end) (= (get-u8 buf (+ p 1)) 91)) 1 0))
+
+  ;; Single-pass iterative TOML v1.0 validator loop (O(1) native stack, zero heap allocations).
+  ;; Uses `meta[8..8+max-depth-1]` as the return-state stack and writes `meta[0..7]` on completion.
+  (def- validate-loop ((buf &u8-vec) (pos i64) (end i64) (state i64) (depth i64)
+                       (max-depth i64) (max-keys i64) (max-key-len i64) (max-str-len i64)
+                       (lines i64) (keys i64) (tables i64) (aots i64) (max-d i64) (comments i64)
+                       (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (let* ((p (skip-hws buf pos end))
+           (b (if (< p end) (get-u8 buf p) -1)))
+      (cond
+        ((<= rem 0)
+         (if (and (>= p end) (= depth 0) (or (= state 0) (= state 7)))
+           (meta-write meta 0 end lines keys tables aots max-d comments)
+           (fail-meta meta (if (> depth 0) -8 -7) p lines keys tables aots max-d comments)))
+        ((= state 0)
+         (cond
+           ((< b 0) (meta-write meta 0 end lines keys tables aots max-d comments))
+           ((or (= b 10) (= b 13))
+            (validate-loop buf (+ p (nl-step b)) end 0 depth max-depth max-keys max-key-len max-str-len
+                           lines keys tables aots max-d comments meta (- rem 1)))
+           ((= b 35)
+            (let ((q (consume-comment buf p end)))
+              (if (< q 0) (fail-meta meta q p lines keys tables aots max-d comments)
+                (validate-loop buf q end 7 depth max-depth max-keys max-key-len max-str-len
+                               lines keys tables aots max-d (+ comments 1) meta (- rem 1)))))
+           ((= b 91)
+            (let* ((ak (hdr-kind buf p end))
+                   (q (parse-hdr-line buf p end max-depth max-key-len))
+                   (qe (if (< q 0) -1 (skip-hws buf q end))))
+              (cond
+                ((< q 0) (fail-meta meta q p lines keys tables aots max-d comments))
+                ((or (>= qe end) (= (get-u8 buf qe) 10) (= (get-u8 buf qe) 13) (= (get-u8 buf qe) 35))
+                 (validate-loop buf qe end 7 depth max-depth max-keys max-key-len max-str-len
+                                lines keys (+ tables (- 1 ak)) (+ aots ak) max-d comments meta (- rem 1)))
+                (t (fail-meta meta -4 qe lines keys tables aots max-d comments)))))
+           (t
+            (let ((vp (parse-key-eq buf p end max-depth max-key-len)))
+              (cond
+                ((< vp 0) (fail-meta meta vp p lines keys tables aots max-d comments))
+                ((>= keys max-keys) (fail-meta meta -10 p lines keys tables aots max-d comments))
+                (t (validate-loop buf vp end 8 depth max-depth max-keys max-key-len max-str-len
+                                  lines (+ keys 1) tables aots max-d comments meta (- rem 1))))))))
+        ((= state 7)
+         (cond
+           ((< b 0) (meta-write meta 0 end lines keys tables aots max-d comments))
+           ((or (= b 10) (= b 13))
+            (validate-loop buf (+ p (nl-step b)) end 0 depth max-depth max-keys max-key-len max-str-len
+                           lines keys tables aots max-d comments meta (- rem 1)))
+           ((= b 35)
+            (let ((q (consume-comment buf p end)))
+              (cond
+                ((< q 0) (fail-meta meta q p lines keys tables aots max-d comments))
+                ((>= q end) (meta-write meta 0 end lines keys tables aots max-d (+ comments 1)))
+                ((let ((qb (get-u8 buf q))) (or (= qb 10) (= qb 13)))
+                 (validate-loop buf (+ q (nl-step (get-u8 buf q))) end 0 depth max-depth max-keys max-key-len
+                                max-str-len lines keys tables aots max-d (+ comments 1) meta (- rem 1)))
+                (t (fail-meta meta -3 q lines keys tables aots max-d comments)))))
+           (t (fail-meta meta -7 p lines keys tables aots max-d comments))))
+        ((and (>= state 1) (<= state 3))
+         (cond
+           ((< b 0) (fail-meta meta -8 p lines keys tables aots max-d comments))
+           ((or (= b 10) (= b 13))
+            (validate-loop buf (+ p (nl-step b)) end state depth max-depth max-keys max-key-len max-str-len
+                           lines keys tables aots max-d comments meta (- rem 1)))
+           ((= b 35)
+            (let ((q (consume-comment buf p end)))
+              (if (< q 0) (fail-meta meta q p lines keys tables aots max-d comments)
+                (validate-loop buf q end state depth max-depth max-keys max-key-len max-str-len
+                               lines keys tables aots max-d (+ comments 1) meta (- rem 1)))))
+           ((= b 93)
+            (if (<= depth 0) (fail-meta meta -8 p lines keys tables aots max-d comments)
+              (validate-loop buf (+ p 1) end (get-i64 meta (+ 8 (- depth 1))) (- depth 1) max-depth max-keys
+                             max-key-len max-str-len lines keys tables aots max-d comments meta (- rem 1))))
+           ((= state 2)
+            (if (= b 44)
+              (validate-loop buf (+ p 1) end 3 depth max-depth max-keys max-key-len max-str-len
+                             lines keys tables aots max-d comments meta (- rem 1))
+              (fail-meta meta -8 p lines keys tables aots max-d comments)))
+           ((= b 44) (fail-meta meta -8 p lines keys tables aots max-d comments))
+           (t (validate-loop buf p end 9 depth max-depth max-keys max-key-len max-str-len
+                             lines keys tables aots max-d comments meta (- rem 1)))))
+        ((and (>= state 4) (<= state 6))
+         (cond
+           ((or (< b 0) (= b 10) (= b 13) (= b 35)) (fail-meta meta -8 p lines keys tables aots max-d comments))
+           ((and (= b 125) (or (= state 4) (= state 5)))
+            (if (<= depth 0) (fail-meta meta -8 p lines keys tables aots max-d comments)
+              (validate-loop buf (+ p 1) end (get-i64 meta (+ 8 (- depth 1))) (- depth 1) max-depth max-keys
+                             max-key-len max-str-len lines keys tables aots max-d comments meta (- rem 1))))
+           ((= state 5)
+            (if (= b 44)
+              (validate-loop buf (+ p 1) end 6 depth max-depth max-keys max-key-len max-str-len
+                             lines keys tables aots max-d comments meta (- rem 1))
+              (fail-meta meta -8 p lines keys tables aots max-d comments)))
+           ((or (= b 44) (= b 125) (= b 93)) (fail-meta meta -8 p lines keys tables aots max-d comments))
+           (t
+            (let ((vp (parse-key-eq buf p end max-depth max-key-len)))
+              (cond
+                ((< vp 0) (fail-meta meta vp p lines keys tables aots max-d comments))
+                ((>= keys max-keys) (fail-meta meta -10 p lines keys tables aots max-d comments))
+                (t (validate-loop buf vp end 10 depth max-depth max-keys max-key-len max-str-len
+                                  lines (+ keys 1) tables aots max-d comments meta (- rem 1))))))))
+        (t
+         (let ((ret (case state (8 7) (9 2) (else 5))))
+           (cond
+             ((or (< b 0) (= b 10) (= b 13) (= b 35) (= b 44) (= b 93) (= b 125))
+              (fail-meta meta (if (= state 8) -7 -8) p lines keys tables aots max-d comments))
+             ((or (= b 91) (= b 123))
+              (if (>= depth max-depth)
+                (fail-meta meta -9 p lines keys tables aots max-d comments)
+                (validate-loop buf (+ p 1) end (if (= b 91) 1 4) (+ depth 1)
+                               max-depth max-keys max-key-len max-str-len
+                               lines keys tables aots (max-i64 max-d (+ depth 1)) comments
+                               (put-i64 meta (+ 8 depth) ret) (- rem 1))))
+             (t
+              (let ((nxt (if (or (= b 34) (= b 39))
+                           (parse-string-val buf p end max-str-len)
+                           (parse-scalar buf p end))))
+                (if (< nxt 0) (fail-meta meta nxt p lines keys tables aots max-d comments)
+                  (validate-loop buf nxt end ret depth max-depth max-keys max-key-len max-str-len
+                                 lines keys tables aots max-d comments meta (- rem 1)))))))))))
+
+  ;; Zero-alloc checked TOML v1.0 lexical/structural wire validator writing metadata into `meta[0..7]`.
+  ;; Requires `meta` length `>= 8 + max-depth` (via `toml-meta-new`). Does NOT check duplicate keys/tables.
+  ;; Leap second `60` (e.g. `23:59:60`) is intentionally refused (`00..59`) to match `lib/document_mods/toml.aln`.
+  (def toml-validate-into ((buf &u8-vec) (start i64) (end i64)
+                           (max-depth i64) (max-keys i64) (max-lines i64)
+                           (max-key-len i64) (max-str-len i64)
+                           (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 8) meta)
+      ((or (not (check-bounds (u8-vec-len buf) start end))
+           (not (limits-valid? max-depth max-keys max-lines max-key-len max-str-len))
+           (< (i64-vec-len meta) (+ 8 max-depth)))
+       (meta-write meta -1 start 0 0 0 0 0 0))
+      ((= start end)
+       (meta-write meta 0 0 0 0 0 0 0 0))
+      (t
+       (let* (((mp !i64-vec) (prescan-loop buf start end 0 max-lines meta (- end start)))
+              (prc (get-i64 mp 0)))
+         (if (< prc 0)
+           mp
+           (let* ((lines (get-i64 mp 2))
+                  (span (- end start))
+                  (budget (add-bounded (add-bounded span span) 16))
+                  ((m1 !i64-vec)
+                   (validate-loop buf start end 0 0 max-depth max-keys max-key-len max-str-len
+                                  lines 0 0 0 0 0 mp
+                                  (if (< budget 0) span budget))))
+             (if (= (get-i64 m1 0) 0)
+               (put-i64 m1 1 span)
+               m1)))))))
+
+  ;; Validate `buf[start..end)` as TOML v1.0 wire syntax under explicit DoS bounds (`0` OK or `-1..-12`).
+  ;; Lexical and structural only: duplicate keys and duplicate/redefined tables are NOT checked here.
+  ;; Leap second `60` (e.g. `23:59:60`) is intentionally refused (`00..59`) to match `lib/document_mods/toml.aln`.
+  (def toml-validate-doc ((buf &u8-vec) (start i64) (end i64)
+                          (max-depth i64) (max-keys i64) (max-lines i64)
+                          (max-key-len i64) (max-str-len i64)) -> i64
+    (if (or (not (check-bounds (u8-vec-len buf) start end))
+            (not (limits-valid? max-depth max-keys max-lines max-key-len max-str-len)))
+      -1
+      (let* (((meta !i64-vec) (toml-meta-new max-depth))
+             ((m1 !i64-vec)
+              (toml-validate-into buf start end max-depth max-keys max-lines
+                                  max-key-len max-str-len meta)))
+        (toml-meta-rc m1))))
+
+  ;; True iff `buf[start..end)` passes `toml-validate-doc` under the supplied DoS bounds.
+  ;; Lexical and structural only: duplicate keys and duplicate/redefined tables are NOT checked here.
+  ;; Leap second `60` (e.g. `23:59:60`) is intentionally refused (`00..59`) to match `lib/document_mods/toml.aln`.
+  (def toml-valid? ((buf &u8-vec) (start i64) (end i64)
+                    (max-depth i64) (max-keys i64) (max-lines i64)
+                    (max-key-len i64) (max-str-len i64)) -> bool
+    (= (toml-validate-doc buf start end max-depth max-keys max-lines max-key-len max-str-len) 0))
+
+  ;; ==========================================================================
+  ;; 6. Canonical Zero-GC Key, Basic-String & KV Wire Size / Emitters
+  ;; ==========================================================================
+
+  ;; Short 2-byte escape second char for byte `b` (`"` `\` `\b` `\t` `\n` `\f` `\r`), or `0`.
+  (def- short-esc-char ((b i64)) -> i64
+    (case b
+      (34 34) (92 92) (8 98) (9 116) (10 110) (12 102) (13 114) (else 0)))
+
+  ;; Uppercase ASCII hex digit byte for nibble `0..15`.
+  (def- hex-upper ((n i64)) -> i64
+    (if (< n 10) (+ 48 n) (+ 55 n)))
+
+  ;; Wire byte count contributed by one byte `b` inside a canonical basic string.
+  (def- esc-byte-size ((b i64)) -> i64
+    (cond
+      ((> (short-esc-char b) 0) 2)
+      ((or (< b 32) (= b 127)) 6)
+      (t 1)))
+
+  ;; Validate UTF-8 and compute total quoted basic-string wire size (`2 + escaped body`).
+  (def- str-wire-size-loop ((buf &u8-vec) (i i64) (end i64) (acc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) (if (= i end) (add-bounded acc 2) -13))
+      ((<= rem 0) -13)
+      (t
+       (let ((b (get-u8 buf i)))
+         (cond
+           ((< b 128)
+            (let ((a1 (add-bounded acc (esc-byte-size b))))
+              (if (< a1 0) -1 (str-wire-size-loop buf (+ i 1) end a1 (- rem 1)))))
+           (t
+            (let ((st (utf8-step buf i end)))
+              (if (and (> st 0) (<= st (- end i)))
+                (let ((a1 (add-bounded acc st)))
+                  (if (< a1 0) -1 (str-wire-size-loop buf (+ i st) end a1 (- rem 1))))
+                -13))))))))
+
+  ;; Exact canonical basic-string wire size for `src[start..end)` (including quotes).
+  ;; Returns `>= 2`, `-1` on invalid bounds/overflow, or `-13` on invalid UTF-8.
+  (def toml-str-wire-size ((src &u8-vec) (start i64) (end i64)) -> i64
+    (if (not (check-bounds (u8-vec-len src) start end))
+      -1
+      (str-wire-size-loop src start end 0 (- end start))))
+
+  ;; Exact canonical key wire size for `src[start..end)` (bare if `[A-Za-z0-9_-]+`, else quoted).
+  ;; Returns `>= 1`, `-1` on invalid bounds/overflow, or `-13` on invalid UTF-8.
+  (def toml-key-wire-size ((src &u8-vec) (start i64) (end i64)) -> i64
+    (cond
+      ((not (check-bounds (u8-vec-len src) start end)) -1)
+      ((toml-bare-key? src start end) (- end start))
+      (t (str-wire-size-loop src start end 0 (- end start)))))
+
+  ;; Exact canonical `<key> = "<val>"\n` wire size, or `-1` / `-13` on error.
+  (def toml-kv-wire-size ((key &u8-vec) (k-start i64) (k-end i64)
+                          (val &u8-vec) (v-start i64) (v-end i64)) -> i64
+    (let ((ksz (toml-key-wire-size key k-start k-end)))
+      (if (< ksz 0)
+        ksz
+        (let ((vsz (toml-str-wire-size val v-start v-end)))
+          (if (< vsz 0)
+            vsz
+            (let ((s1 (add-bounded ksz 4)))
+              (if (< s1 0) -1 (add-bounded s1 vsz))))))))
+
+  ;; Preflight check for `toml-emit-str-checked`. Returns exact bytes to write, or `-1`/`-13`.
+  (def toml-emit-str-check ((src &u8-vec) (start i64) (end i64) (dst-len i64) (wp i64)) -> i64
+    (let ((sz (toml-str-wire-size src start end)))
+      (cond
+        ((< sz 0) sz)
+        ((not (check-span dst-len wp sz)) -1)
+        (t sz))))
+
+  ;; Preflight check for `toml-emit-key-checked`. Returns exact bytes to write, or `-1`/`-13`.
+  (def toml-emit-key-check ((src &u8-vec) (start i64) (end i64) (dst-len i64) (wp i64)) -> i64
+    (let ((sz (toml-key-wire-size src start end)))
+      (cond
+        ((< sz 0) sz)
+        ((not (check-span dst-len wp sz)) -1)
+        (t sz))))
+
+  ;; Preflight check for `toml-emit-kv-checked`. Returns exact bytes to write, or `-1`/`-13`.
+  (def toml-emit-kv-check ((key &u8-vec) (k-start i64) (k-end i64)
+                           (val &u8-vec) (v-start i64) (v-end i64)
+                           (dst-len i64) (wp i64)) -> i64
+    (let ((sz (toml-kv-wire-size key k-start k-end val v-start v-end)))
+      (cond
+        ((< sz 0) sz)
+        ((not (check-span dst-len wp sz)) -1)
+        (t sz))))
+
+  ;; Copy raw bytes from `src[i..end)` into `dst[wp..)` without modifying anything else.
+  (def- copy-raw-loop ((src &u8-vec) (i i64) (end i64) (dst !u8-vec) (wp i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (or (<= rem 0) (>= i end))
+      dst
+      (copy-raw-loop src (+ i 1) end (put-u8 dst wp (get-u8 src i)) (+ wp 1) (- rem 1))))
+
+  ;; Write `\u00XX` (uppercase hex) for control byte `b` at `dst[wp..wp+6)`.
+  (def- put-u00xx ((dst !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (let* (((d0 !u8-vec) (put-u8 dst wp 92))
+           ((d1 !u8-vec) (put-u8 d0 (+ wp 1) 117))
+           ((d2 !u8-vec) (put-u8 d1 (+ wp 2) 48))
+           ((d3 !u8-vec) (put-u8 d2 (+ wp 3) 48))
+           ((d4 !u8-vec) (put-u8 d3 (+ wp 4) (hex-upper (div-pos b 16)))))
+      (put-u8 d4 (+ wp 5) (hex-upper (mod b 16)))))
+
+  ;; Emit canonical escaped basic-string body (caller already verified UTF-8 and room).
+  (def- emit-str-body-loop ((src &u8-vec) (i i64) (end i64) (dst !u8-vec) (wp i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (or (<= rem 0) (>= i end))
+      (put-u8 dst wp 34)
+      (let* ((b (get-u8 src i))
+             (ec (short-esc-char b)))
+        (cond
+          ((> ec 0)
+           (let (((d1 !u8-vec) (put-u8 (put-u8 dst wp 92) (+ wp 1) ec)))
+             (emit-str-body-loop src (+ i 1) end d1 (+ wp 2) (- rem 1))))
+          ((or (< b 32) (= b 127))
+           (let (((d1 !u8-vec) (put-u00xx dst wp b)))
+             (emit-str-body-loop src (+ i 1) end d1 (+ wp 6) (- rem 1))))
+          (t
+           (emit-str-body-loop src (+ i 1) end (put-u8 dst wp b) (+ wp 1) (- rem 1)))))))
+
+  ;; Emit canonical TOML basic string `"..."` into `dst[wp..)`; leaves `dst` untouched on error.
+  (def toml-emit-str-checked ((src &u8-vec) (start i64) (end i64) (dst !u8-vec) (wp i64)) -> !u8-vec
+    (if (< (toml-emit-str-check src start end (u8-vec-len dst) wp) 0)
+      dst
+      (emit-str-body-loop src start end (put-u8 dst wp 34) (+ wp 1) (- end start))))
+
+  ;; Emit canonical TOML key (bare or quoted) into `dst[wp..)`; leaves `dst` untouched on error.
+  (def toml-emit-key-checked ((src &u8-vec) (start i64) (end i64) (dst !u8-vec) (wp i64)) -> !u8-vec
+    (cond
+      ((< (toml-emit-key-check src start end (u8-vec-len dst) wp) 0) dst)
+      ((toml-bare-key? src start end)
+       (copy-raw-loop src start end dst wp (- end start)))
+      (t
+       (emit-str-body-loop src start end (put-u8 dst wp 34) (+ wp 1) (- end start)))))
+
+  ;; Emit canonical `<key> = "<val>"\n` into `dst[wp..)`; leaves `dst` untouched on error.
+  (def toml-emit-kv-checked ((key &u8-vec) (k-start i64) (k-end i64)
+                             (val &u8-vec) (v-start i64) (v-end i64)
+                             (dst !u8-vec) (wp i64)) -> !u8-vec
+    (let ((tsz (toml-emit-kv-check key k-start k-end val v-start v-end (u8-vec-len dst) wp)))
+      (if (< tsz 0)
+        dst
+        (let* ((ksz (toml-key-wire-size key k-start k-end))
+               (p-eq (+ wp ksz))
+               (p-val (+ p-eq 3))
+               ((d1 !u8-vec)
+                (if (toml-bare-key? key k-start k-end)
+                  (copy-raw-loop key k-start k-end dst wp (- k-end k-start))
+                  (emit-str-body-loop key k-start k-end (put-u8 dst wp 34) (+ wp 1) (- k-end k-start))))
+               ((d2 !u8-vec) (put-u8 (put-u8 (put-u8 d1 p-eq 32) (+ p-eq 1) 61) (+ p-eq 2) 32))
+               ((d3 !u8-vec) (emit-str-body-loop val v-start v-end (put-u8 d2 p-val 34) (+ p-val 1) (- v-end v-start))))
+          (put-u8 d3 (+ wp (- tsz 1)) 10)))))
+
+  ;; Human-readable static diagnostic string for a `toml_checked` error code.
+  (def toml-err-msg ((rc i64)) -> str
+    (case rc
+      (0 "ok")
+      (-1 "invalid argument, bounds, or undersized buffer")
+      (-2 "invalid UTF-8, forbidden control byte, or bare CR")
+      (-3 "malformed comment")
+      (-4 "malformed table header")
+      (-5 "malformed key or missing '='")
+      (-6 "malformed string literal or escape sequence")
+      (-7 "malformed scalar value or trailing token")
+      (-8 "malformed array or inline table")
+      (-9 "max-depth exceeded")
+      (-10 "max-keys exceeded")
+      (-11 "max-lines exceeded")
+      (-12 "max-key-len or max-str-len exceeded")
+      (-13 "invalid UTF-8 in emitter input")
+      (else "unknown toml_checked error"))))
