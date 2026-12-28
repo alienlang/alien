@@ -1,0 +1,70 @@
+#!/usr/bin/env -S alien-run --lib-dir lib
+;;; Runner: alien-run
+;;; The CPU tensor table and HSTU use libc/libm. Emit Alien objects and link
+;;; them directly with the host linker so no C compiler or C test shim runs.
+;;; Run from the repository root, as tests/ml/run_ml_tests.aln rt_aln does.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Checks exit status and returns stdout, preserving linker/test diagnostics on failure.
+(def- run! ((label str) (argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0)
+      (at r 1)
+      (error (cat label ": exit " (str (at r 0)) "\n" (at r 1) (at r 2))))))
+
+;; Checks exact stdout as well as the exit code.
+(def- expect-output ((label str) (argv (list str)) (want str)) -> bool !exec
+  (let ((out (run! label argv)))
+    (if (equal out want) t (error (cat label ": unexpected stdout: " (format-sexp out))))))
+
+;; Runs the pure GPU planning and dispatch fixtures with no capabilities.
+(def- run-gpu ((alien str) (flags (list str))) -> bool !exec
+  (let* ((out (run! "GPU host contracts"
+                    (append (cons alien flags)
+                            '("--caps" "none" "--lib-dir" "lib" "--lib-dir" "ext/ml/rt_aln/cuda"
+                              "--lib-dir" "ext/ml/rt_aln/cuda_frontier_llms"
+                              "--lib-dir" "ext/ml/rt_aln/engines" "--file"
+                              "tests/ml/rt_aln/engines/p3_frontier_dw_contracts.aln" "--run" "main"))))
+         (end (string-find out "\n" 0))
+         (result (if (and (s/starts-with out "Built ") (fx>= end 0)) (sub out (fx+ end 1) (len out)) out)))
+    (if (equal result "t\n") t (error (cat "GPU host contracts: unexpected stdout: " (format-sexp out))))))
+
+;; Builds the CPU fixtures without invoking the CLI's C compiler driver.
+(def- run-cpu ((alien str) (ld str) (loader str) (dir str) (flags (list str))) -> bool !exec
+  (let ((obj (sh/path-join dir "cases.o")) (exe (sh/path-join dir "cases")))
+    (run! "Alien object emission"
+          (append (cons alien flags)
+                  (list "--lib-dir" "lib" "--lib-dir" "ext/ml/rt_aln" "--file"
+                        "tests/ml/rt_aln/engines/p3_recsys_contracts.aln" "--out-obj" obj)))
+    (run! "native link" (list ld "-z" "noexecstack" "--dynamic-linker" loader "-o" exe "-l:crt1.o" obj "-lm" "-lpthread" "-lc"))
+    (expect-output "RecSys host contracts" (list exe) "PASS RecSys host contracts (5 groups)\n")))
+
+;; Executes each mode against both payloads before advancing to the next.
+(def- run-modes ((alien str) (ld str) (loader str) (dir str) (modes (list (list str)))) -> bool !exec
+  (if (null modes)
+    t
+    (progn
+      (run-gpu alien (car modes))
+      (run-cpu alien ld loader dir (car modes))
+      (run-modes alien ld loader dir (cdr modes)))))
+
+;; Selects a Linux glibc host, then requires identical results in all three compiler modes.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
+  (let* ((ld (sh/sys-which "ld")) (uname (sh/sys-which "uname"))
+         (arch (if uname (s/trim (run! "host detection" (list uname "-sm"))) ""))
+         (loader (cond ((equal arch "Linux x86_64") "/lib64/ld-linux-x86-64.so.2")
+                       ((equal arch "Linux aarch64") "/lib/ld-linux-aarch64.so.1")
+                       (t nil)))
+         (alien (sh/getenv-or "ALIEN_BIN" (sh/getenv-or "ALIEN" "./build/alien"))))
+    (cond ((null uname) (print "[SKIP-SUITE] engine host contracts: uname not found") 0)
+          ((null ld) (print "[SKIP-SUITE] engine host contracts: ld not found") 0)
+          ((or (null loader) (not (sh/file-p loader)))
+           (print "[SKIP-SUITE] engine host contracts: x86-64 or AArch64 glibc Linux required") 0)
+          ((not (sh/exec-p alien)) (error (cat "engine host contracts: Alien CLI not executable: " alien)))
+          (t (sh/with-temp-dir "ml-engine-contracts"
+               (lambda ((dir str)) -> i64
+                 (run-modes alien ld loader dir '(("-O2") ("-O1") ("-O1" "--gc-size" "65536")))
+                 (print "[PASS] LLM, DW-GPU and RecSys host contracts: 11 groups in all 3 modes")
+                 0))))))

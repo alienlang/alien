@@ -51,7 +51,8 @@
 
 (module cpu.interact
   (import cpu.rt_iface :as rt)
-  (export register-interact-verbs! interact-verb-names)
+  (export register-interact-verbs! interact-verb-names
+          interact-dot-fwd-handler interact-pool-fwd-handler interact-gather-fwd-handler)
 
   ;; Element counts stop here so byte offsets can't overflow the fixnum range.
   ;; Every size product goes through the division-first checks below (or the
@@ -1004,7 +1005,7 @@
       (if (err? g) g (read-cross-args st args verb k))))
 
   ;; Handler for DLRM dot forward in Frozen Contract v1 form.
-  (def- h-dot-fwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+  (def interact-dot-fwd-handler ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
     (let ((r (call-args st args "INTERACT_DOT_FWD" 2 (list 5 8))))
       (if (err? r) r (dot-fwd-run st (car (cdr r)) (cdr (cdr r))))))
 
@@ -1034,7 +1035,7 @@
       (if (err? r) r (cross-run st "INTERACT_CROSS_V1_BWD" 1 1 (car (cdr r)) (cdr (cdr r))))))
 
   ;; Handler for feature pooling forward in Frozen Contract v1 form.
-  (def- h-pool-fwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+  (def interact-pool-fwd-handler ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
     (let ((r (call-args st args "INTERACT_POOL_FWD" 1 (list 5))))
       (if (err? r) r (pool-run st "INTERACT_POOL_FWD" 0 (car (cdr r)) (cdr (cdr r))))))
 
@@ -1054,7 +1055,7 @@
       (if (err? r) r (concat-run st "INTERACT_CONCAT_BWD" 1 (car (cdr r)) (cdr (cdr r))))))
 
   ;; Handler for embedding gather forward in Frozen Contract v1 form.
-  (def- h-gather-fwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+  (def interact-gather-fwd-handler ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
     (let ((r (call-args st args "INTERACT_GATHER_FWD" 2 (list 6))))
       (if (err? r) r (gather-run st "INTERACT_GATHER_FWD" 0 (car (cdr r)) (cdr (cdr r))))))
 
@@ -1086,17 +1087,17 @@
   ;; Registers all interaction verbs. The registry is functional, so this
   ;; returns the extended registry rather than changing the one passed in.
   (def register-interact-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
-    (let* ((r1 (rt/verb-register! reg "INTERACT_DOT_FWD" h-dot-fwd))
+    (let* ((r1 (rt/verb-register! reg "INTERACT_DOT_FWD" interact-dot-fwd-handler))
            (r2 (rt/verb-register! r1 "INTERACT_DOT_BWD" h-dot-bwd))
            (r3 (rt/verb-register! r2 "INTERACT_CROSS_FWD" h-cross-fwd))
            (r4 (rt/verb-register! r3 "INTERACT_CROSS_BWD" h-cross-bwd))
            (r5 (rt/verb-register! r4 "INTERACT_CROSS_V1_FWD" h-cross-v1-fwd))
            (r6 (rt/verb-register! r5 "INTERACT_CROSS_V1_BWD" h-cross-v1-bwd))
-           (r7 (rt/verb-register! r6 "INTERACT_POOL_FWD" h-pool-fwd))
+           (r7 (rt/verb-register! r6 "INTERACT_POOL_FWD" interact-pool-fwd-handler))
            (r8 (rt/verb-register! r7 "INTERACT_POOL_BWD" h-pool-bwd))
            (r9 (rt/verb-register! r8 "INTERACT_CONCAT_FWD" h-concat-fwd))
            (r10 (rt/verb-register! r9 "INTERACT_CONCAT_BWD" h-concat-bwd))
-           (r11 (rt/verb-register! r10 "INTERACT_GATHER_FWD" h-gather-fwd))
+           (r11 (rt/verb-register! r10 "INTERACT_GATHER_FWD" interact-gather-fwd-handler))
            (r12 (rt/verb-register! r11 "INTERACT_GATHER_BWD" h-gather-bwd))
            (r13 (rt/verb-register! r12 "INTERACT_GATHER_DOT_FWD" h-gather-dot-fwd)))
       (rt/verb-register! r13 "INTERACT_GATHER_DOT_BWD" h-gather-dot-bwd))))

@@ -1,0 +1,134 @@
+;;; CPU tensor handler tests with hand-calculated pooling, gradient and masking oracles.
+;;; Calls use the production handlers, not registry lookup or the wire transport.
+;;; GPU parity, checkpoint serving and sharded training remain integration tests.
+
+(import cpu.rt_iface :as rt)
+(import cpu.tbe :as tbe)
+(import cpu.hstu :as hstu)
+(import cpu.interact :as ix)
+;; Compares a result with a fixture, naming the first differing assertion.
+(def- same ((label str) (want any) (got any)) -> bool
+  (if (equal want got) t (error (cat label ": expected " (format-sexp want) ", got " (format-sexp got)))))
+
+;; Extracts a CPU contract payload, preserving diagnostic text on failure.
+(def- value ((r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat (rt/rterr-code (cdr r)) ": " (rt/rterr-msg (cdr r))))))
+
+;; Checks the exact CPU contract refusal, not just a truthy result.
+(def- cpu-error ((code str) (msg str) (r (pair sym any))) -> bool
+  (if (eq (car r) 'err)
+    (same msg (list code msg) (list (rt/rterr-code (cdr r)) (rt/rterr-msg (cdr r))))
+    (error (cat msg ": expected CPU error"))))
+
+;; Builds a small host tensor from exact values, keeping the wire token for calls.
+(def- tensor ((st rt/RtState) (dt i64) (xs (list any))) -> str !ffi
+  (let ((s (value (rt/rt-tensor-alloc! st dt (list (len xs)) nil))))
+    (fill dt (rt/tensorslot-host-ptr s) xs 0)
+    (str (rt/tensorslot-handle s))))
+
+;; Fills the fixture's flat f32, i32, i64 or byte storage.
+(def- fill ((dt i64) (p i64) (xs (list any)) (i i64)) -> bool !ffi
+  (if (null xs)
+    t
+    (let ((x (car xs)))
+      (cond ((fx= dt (rt/DT-F32)) (ffi-write-f32 p (fx* i 4) x))
+            ((fx= dt (rt/DT-I32)) (ffi-write-i32 p (fx* i 4) x))
+            ((fx= dt (rt/DT-I64)) (ffi-write-i64 p (fx* i 8) x))
+            (t (ffi-write-u8 p i x)))
+      (fill dt p (cdr xs) (fx+ i 1)))))
+
+;; Compares all f32 elements with a hand oracle, rejecting NaN as well as large differences.
+(def- f32-out ((st rt/RtState) (h i64) (shape (list i64)) (want (list f64)) (tol f64)) -> bool !ffi
+  (let ((s (value (rt/rt-tensor-get st h))))
+    (same "output dtype, shape and count" (list (rt/DT-F32) shape (len want))
+          (list (rt/tensorslot-dtype s) (rt/tensorslot-shape s) (rt/tensorslot-numel s)))
+    (f32-lanes (rt/tensorslot-host-ptr s) want tol 0)))
+
+;; Compares lanes using both bounds rather than accepting an unordered comparison.
+(def- f32-lanes ((p i64) (want (list f64)) (tol f64) (i i64)) -> bool !ffi
+  (if (null want)
+    t
+    (let* ((got (ffi-read-f32 p (fx* i 4))) (delta (f64- got (car want))))
+      (if (or (f64= delta 0.0) (and (f64< delta tol) (f64> delta (f64- 0.0 tol))))
+        (f32-lanes p (cdr want) tol (fx+ i 1))
+        (same (cat "f32 output lane " (str i)) (car want) got)))))
+
+;; Checks CSR subviews, per-sample weights, per-table local bounds and empty bags.
+(def- test-pooling ((st rt/RtState)) -> bool !ffi
+  (let* ((w (tensor st (rt/DT-F32) '(2.0 4.0 6.0 8.0 10.0 20.0 30.0 40.0)))
+         (ro (tensor st (rt/DT-I64) '(0 2 4))) (idx (tensor st (rt/DT-I32) '(9 1 0 1 1 0 9)))
+         (bo (tensor st (rt/DT-I32) '(1 4 4 5 6))) (sw (tensor st (rt/DT-F32) '(0.0 2.0 0.5 -1.0 3.0 -2.0 0.0)))
+         (csr (list ro idx bo sw "2" "2")))
+    (same "active window ignores unused, invalid indices at both ends" '(4 . 5) (value (tbe/tbe-validate-csr st csr)))
+    (f32-out st (value (tbe/tbe-fwd st (cons w (append csr '("2" "0"))))) '(2 2 2)
+             '(7.0 10.0 90.0 120.0 0.0 0.0 -20.0 -40.0) 0.0)
+    (let ((bad (tensor st (rt/DT-I32) '(9 1 0 1 2 0 9))) (decreasing (tensor st (rt/DT-I32) '(1 4 3 5 6))))
+      (cpu-error "ERR_RANGE" "TBE index out of table bounds"
+                 (tbe/tbe-validate-csr st (list ro bad bo sw "2" "2")))
+      (cpu-error "ERR_RANGE" "TBE bag_offsets non-monotonic or out of range"
+                 (tbe/tbe-validate-csr st (list ro idx decreasing sw "2" "2"))))))
+
+;; Checks independent INT4 input bytes: low nibble first, odd width with a poisoned padding nibble.
+(def- test-quant ((st rt/RtState)) -> bool !ffi
+  (let* ((q (tensor st (rt/DT-U8) '(33 227 84 166))) (short (tensor st (rt/DT-U8) '(33 227 84)))
+         (p (tensor st (rt/DT-F32) '(2.0 -1.0 0.5 10.0)))
+         (ro (tensor st (rt/DT-I32) '(0 2))) (idx (tensor st (rt/DT-I32) '(1 0 1)))
+         (bo (tensor st (rt/DT-I32) '(0 3 3))) (args (list p ro idx bo "none" "2" "1" "3" "4" "0")))
+    ;; Rows [1,3,5] and [12,12.5,13]; the first bag takes row 1 twice.
+    (f32-out st (value (tbe/tbe-quant-fwd st (cons q args))) '(2 1 3) '(25.0 28.0 31.0 0.0 0.0 0.0) 0.0)
+    (cpu-error "ERR_RANGE" "TBE_QUANT_FWD buffer size mismatch" (tbe/tbe-quant-fwd st (cons short args)))))
+
+;; Checks sparse Adagrad deduplication before squaring and that copy mode leaves inputs unchanged.
+(def- test-adagrad ((st rt/RtState)) -> bool !ffi
+  (let* ((w (tensor st (rt/DT-F32) '(10.0 20.0))) (a (tensor st (rt/DT-F32) '(0.0 9.0)))
+         (g (tensor st (rt/DT-F32) '(2.0))) (ro (tensor st (rt/DT-I32) '(0 2)))
+         (idx (tensor st (rt/DT-I32) '(0 0))) (bo (tensor st (rt/DT-I32) '(0 2)))
+         (prefix (list w a g ro idx bo "none" "1" "1" "1" "0.5"))
+         (out (value (tbe/tbe-bwd-adagrad st (append prefix '("4" "0" "0" "0"))))))
+    ;; g=4 for row zero, acc=16, delta=0.5*4/(sqrt(16)+4)=0.25.
+    (f32-out st (car out) '(2) '(9.75 20.0) 0.0)
+    (f32-out st (cdr out) '(2) '(16.0 9.0) 0.0)
+    (f32-out st (value (rt/arg-i64 (list w) 0 "weights")) '(2) '(10.0 20.0) 0.0)
+    (f32-out st (value (rt/arg-i64 (list a) 0 "row_acc")) '(2) '(0.0 9.0) 0.0)
+    (cpu-error "ERR_INVALID_ARG" "TBE_BWD_ADAGRAD eps must be positive in f32"
+               (tbe/tbe-bwd-adagrad st (append prefix '("0" "0" "0" "1"))))))
+
+;; Checks dot order, zero-feature sum versus max, and out-of-range gather indices.
+(def- test-interact ((st rt/RtState)) -> bool !ffi
+  (let* ((d (tensor st (rt/DT-F32) '(1.0 2.0))) (sp (tensor st (rt/DT-F32) '(3.0 5.0 -2.0 7.0)))
+         (bad (tensor st (rt/DT-I64) '(2))))
+    (f32-out st (value (ix/interact-dot-fwd-handler st (list d sp "1" "2" "2"))) '(1 5)
+             '(1.0 2.0 13.0 12.0 29.0) 0.0)
+    (f32-out st (value (ix/interact-pool-fwd-handler st (list sp "2" "0" "2" "0"))) '(2 2)
+             '(0.0 0.0 0.0 0.0) 0.0)
+    (cpu-error "ERR_INVALID_ARG" "INTERACT_POOL_FWD invalid or overflowing dims"
+               (ix/interact-pool-fwd-handler st (list sp "2" "0" "2" "2")))
+    (cpu-error "ERR_RANGE" "INTERACT_GATHER_FWD index out of range"
+               (ix/interact-gather-fwd-handler st (list sp bad "2" "1" "1" "2")))))
+
+;; Checks ragged target isolation, the empty sequence, and truncation/zero fill on conversion.
+(def- test-jagged ((st rt/RtState)) -> bool !ffi
+  (let* ((one (tensor st (rt/DT-F32) '(1.0 1.0 1.0 1.0 1.0))) (v (tensor st (rt/DT-F32) '(2.0 4.0 8.0 16.0 32.0)))
+         (off (tensor st (rt/DT-I32) '(0 3 3 5))) (bad (tensor st (rt/DT-I32) '(0 3 2 5)))
+         (a '("-1" "3" "5" "1" "1" "3" "0" "1" "2" "1" "0" "2"))
+         (padded (value (hstu/hstu-jagged-to-padded-handler st (list v off "3" "5" "2" "1")))))
+    ;; SiLU(1) = 0.7310585786. Sequence 0 has one history row; sequence 2 has only targets.
+    (f32-out st (value (hstu/hstu-fwd-handler st (append (list one one v off) a))) '(5 1 1)
+             '(1.46211716 4.38635147 7.31058579 11.69693726 23.39387452) 0.000003)
+    (f32-out st padded '(3 2 1) '(2.0 4.0 0.0 0.0 16.0 32.0) 0.0)
+    (f32-out st (value (hstu/hstu-padded-to-jagged-handler st (list (str padded) off "3" "5" "2" "1"))) '(5 1)
+             '(2.0 4.0 0.0 16.0 32.0) 0.0)
+    (cpu-error "ERR_INVALID_ARG" "HSTU offsets are not monotonic"
+               (hstu/hstu-fwd-handler st (append (list one one v bad) a)))))
+
+;; Runs the five CPU groups and drops the tensor table at the boundary.
+(def main () -> i64 (!io !ffi)
+  (let ((st (rt/rt-state-new 1)))
+    (test-pooling st)
+    (test-quant st)
+    (test-adagrad st)
+    (test-interact st)
+    (test-jagged st)
+    (rt/rt-state-destroy! st))
+  (print "PASS RecSys host contracts (5 groups)")
+  0)
