@@ -1,0 +1,526 @@
+;;; Checked Wasm32 wire codec boundary, hostile-input and differential tests.
+;;; Pure (--caps none --strict-types); envelope checks intentionally do not validate
+;;; non-custom section bodies. wasm_bin envelope wrappers share checked production
+;;; logic, so independent byte fixtures and wasm's ordinary decoder are also tested.
+;;; Fixed parity cases include standard sections and non-MVP modules; exhaustive
+;;; byte-replacement parity is limited to custom-only modules (excluding section IDs).
+
+(import wasm_checked :as wc)
+(import wasm_bin :as wb)
+(import wasm :as w)
+(import result :as res)
+
+;; Fail with a useful family/case label instead of returning a false success marker.
+(def- expect ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "wasm_checked_test: " label))))
+
+;; Decode a fixture's ASCII hex digit; fixtures contain only valid lowercase hex.
+(def- nib ((b i64)) -> i64
+  (if (fx<= b 57) (fx- b 48) (fx- b 87)))
+
+;; Fill a fixture buffer once, in linear time.
+(def- hex-fill ((s str) (out !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) out
+    (hex-fill s (u8-vec-set out i (fx+ (fx* (nib (byte s (fx* i 2))) 16)
+                                                (nib (byte s (fx+ (fx* i 2) 1))))) (fx+ i 1) n)))
+
+;; Convert an independently specified wire fixture to bytes.
+(def- unhex ((s str)) -> u8-vec
+  (hex-fill s (u8-vec-make (fx/ (len s) 2) 0) 0 (fx/ (len s) 2)))
+
+;; Freeze a byte vector as a binary string for differential readers.
+(def- wire-str ((b u8-vec)) -> str
+  (bytes-from-tvec b 0 (u8-vec-len b)))
+
+;; Copy a span to a fresh affine destination, preserving source immutability.
+(def- copy-span ((src u8-vec) (out !u8-vec) (sp i64) (wp i64) (n i64)) -> !u8-vec
+  (if (fx<= n 0) out
+    (copy-span src (u8-vec-set out wp (u8-vec-ref src sp)) (fx+ sp 1) (fx+ wp 1) (fx- n 1))))
+
+;; Copy only the prefix for true truncation and mutation tests.
+(def- prefix ((src u8-vec) (n i64)) -> !u8-vec
+  (copy-span src (u8-vec-make n 0) 0 0 n))
+
+;; Compare all bytes rather than vector identity.
+(def- same-loop ((a u8-vec) (b u8-vec) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t)
+        ((not (fx= (u8-vec-ref a i) (u8-vec-ref b i))) nil)
+        (t (same-loop a b (fx+ i 1) n))))
+
+;; Exact wire equality includes the length, so no trailing bytes escape checks.
+(def- same? ((a u8-vec) (b u8-vec)) -> bool
+  (and (fx= (u8-vec-len a) (u8-vec-len b)) (same-loop a b 0 (u8-vec-len a))))
+
+;; Independent signed encoder oracle: arithmetic shift and termination sign bit.
+(def- ref-sleb ((v i64) (acc (list str))) -> str
+  (let ((lo (fxand v 127)) (rest (fxshr v 7)))
+    (if (or (and (fx= rest 0) (fx< lo 64)) (and (fx= rest -1) (fx>= lo 64)))
+      (bytes-concat (reverse (cons (bytes-byte lo) acc)))
+      (ref-sleb rest (cons (bytes-byte (fxor lo 128)) acc)))))
+
+;; Independent unsigned encoder oracle, bounded to five digits by test inputs.
+(def- ref-uleb ((v i64) (acc (list str))) -> str
+  (let ((lo (fxand v 127)) (rest (fxshr v 7)))
+    (if (fx= rest 0) (bytes-concat (reverse (cons (bytes-byte lo) acc)))
+      (ref-uleb rest (cons (bytes-byte (fxor lo 128)) acc)))))
+
+;; Check a reader result and normalize wasm_bin's signed two's-complement pattern.
+(def- leb-case ((s str) (signed bool) (want i64) (next i64)) -> bool
+  (let* ((b (unhex s)) (n (u8-vec-len b))
+         (r (if signed (wc/read-s32-leb b 0 n) (wc/read-u32-leb b 0 n))))
+    (bind ((v i64) (q i64)) (if signed (wb/rd-s32 (wire-str b) 0 n) (wb/rd-u32 (wire-str b) 0 n))
+      (expect (cat "LEB " s (if signed " signed" " unsigned"))
+        (and (wc/wasmlebres-p r) (fx= (wc/wasmlebres-val r) want) (fx= (wc/wasmlebres-next r) next)
+             (fx= q next) (fx= v (if (and signed (fx>= q 0) (fx< want 0)) (fx+ want 4294967296) want)))))))
+
+;; Each canonical fixture checks size, both independent decoders, and exact emission.
+(def- canonical-cases ((xs (list (pair i64 str))) (signed bool)) -> bool
+  (if (null xs) t
+    (let* ((v (car (car xs))) (hx (cdr (car xs))) (b (unhex hx)) (n (u8-vec-len b))
+           (sz (if signed (wc/leb-s32-size v) (wc/leb-u32-size v)))
+           (out (if signed (wc/write-s32-leb (u8-vec-make n 170) 0 v)
+                           (wc/write-u32-leb (u8-vec-make n 170) 0 v))))
+      (and (expect (cat "canonical " hx) (and (fx= sz n) (same? out b)))
+           (leb-case hx signed v n) (canonical-cases (cdr xs) signed)))))
+
+;; Exhaust the small signed/unsigned domain against an independent minimal encoder.
+(def- small-roundtrips ((v i64)) -> bool
+  (if (fx> v 256) t
+    (let* ((s (ref-sleb v nil)) (sz (len s))
+           (out (wc/write-s32-leb (u8-vec-make (fx+ sz 2) 170) 1 v))
+           (r (wc/read-s32-leb out 1 (fx+ sz 1))))
+      (and (expect (cat "small signed " (str v))
+             (and (fx= (wc/leb-s32-size v) sz) (equal (bytes-from-tvec out 1 sz) s)
+                  (fx= (u8-vec-ref out 0) 170) (fx= (u8-vec-ref out (fx+ sz 1)) 170)
+                  (fx= (wc/wasmlebres-val r) v) (fx= (wc/wasmlebres-next r) (fx+ sz 1))))
+           (if (fx< v 0) t
+             (let* ((u (ref-uleb v nil)) (us (len u))
+                    (uo (wc/write-u32-leb (u8-vec-make (fx+ us 2) 170) 1 v))
+                    (ur (wc/read-u32-leb uo 1 (fx+ us 1))))
+               (expect (cat "small unsigned " (str v))
+                 (and (fx= (wc/leb-u32-size v) us) (equal (bytes-from-tvec uo 1 us) u)
+                      (fx= (u8-vec-ref uo 0) 170) (fx= (u8-vec-ref uo (fx+ us 1)) 170)
+                      (fx= (wc/wasmlebres-val ur) v) (fx= (wc/wasmlebres-next ur) (fx+ us 1))))))
+           (small-roundtrips (fx+ v 1))))))
+
+;; Exhaust all 256 fifth bytes with zero and all-one low digits, including continuation priority.
+(def- fifth-bytes ((b i64) (low i64)) -> bool
+  (if (fx>= b 256) t
+    (let* ((buf (u8-vec-set (u8-vec-make 5 (fx+ 128 low)) 4 b))
+           (acc (if (fx= low 0) 0 268435455))
+           (ur (wc/read-u32-leb buf 0 5)) (sr (wc/read-s32-leb buf 0 5))
+           (uq (cond ((fx>= b 128) -2) ((fx> b 15) -3) (t 5)))
+           (sq (cond ((fx>= b 128) -2) ((and (fx>= b 8) (fx< b 120)) -3) (t 5)))
+           (uv (if (fx< uq 0) 0 (fx+ acc (fx* b 268435456))))
+           (sv (if (fx< sq 0) 0 (fx+ acc (fx* (if (fx>= b 120) (fx- b 128) b) 268435456)))))
+      (bind ((bv i64) (bq i64)) (wb/rd-u32 (wire-str buf) 0 5)
+        (bind ((bs i64) (bp i64)) (wb/rd-s32 (wire-str buf) 0 5)
+          (and (expect (cat "fifth byte " (str b) " low " (str low))
+                 (and (fx= (wc/wasmlebres-next ur) uq) (fx= (wc/wasmlebres-val ur) uv)
+                      (fx= (wc/wasmlebres-next sr) sq) (fx= (wc/wasmlebres-val sr) sv)
+                      (fx= bq uq) (fx= bv uv) (fx= bp sq)
+                      (fx= bs (if (fx< sv 0) (fx+ sv 4294967296) sv))))
+               (fifth-bytes (fx+ b 1) low)))))))
+
+;; Exact canonical bytes at every unsigned and signed width transition.
+(def- test-leb-boundaries () -> bool
+  (and
+    (canonical-cases
+      (list (cons 0 "00") (cons 127 "7f") (cons 128 "8001") (cons 16383 "ff7f") (cons 16384 "808001")
+            (cons 2097151 "ffff7f") (cons 2097152 "80808001") (cons 268435455 "ffffff7f")
+            (cons 268435456 "8080808001") (cons 2147483647 "ffffffff07") (cons 4294967295 "ffffffff0f")) nil)
+    (canonical-cases
+      (list (cons 0 "00") (cons -1 "7f") (cons -64 "40") (cons 63 "3f") (cons -65 "bf7f") (cons 64 "c000")
+            (cons 127 "ff00") (cons 128 "8001") (cons -8192 "8040") (cons 8191 "ff3f")
+            (cons -8193 "ffbf7f") (cons 8192 "80c000") (cons -1048576 "808040") (cons 1048575 "ffff3f")
+            (cons -1048577 "ffffbf7f") (cons 1048576 "8080c000")
+            (cons -134217728 "80808040") (cons 134217727 "ffffff3f")
+            (cons -134217729 "ffffffbf7f") (cons 134217728 "808080c000")
+            (cons -2147483648 "8080808078") (cons 2147483647 "ffffffff07")) t)
+    (small-roundtrips -256) (fifth-bytes 0 0) (fifth-bytes 0 127)
+    (expect "size out of domain"
+      (and (fx= (wc/leb-u32-size -1) 0) (fx= (wc/leb-u32-size 4294967296) 0)
+           (fx= (wc/leb-s32-size -2147483649) 0) (fx= (wc/leb-s32-size 2147483648) 0)
+           (fx= (wc/leb-u32-size 1152921504606846975) 0)
+           (fx= (wc/leb-s32-size -1152921504606846976) 0)))))
+
+;; EOF, over-width encodings and spec-permitted nonminimal encodings must remain distinct.
+(def- test-leb-errors () -> bool
+  (let ((b (unhex "8001")) (r (wc/WasmLebRes 42 7)))
+    (and (expect "public result constructor/accessors"
+           (and (wc/wasmlebres-p r) (fx= (wc/wasmlebres-val r) 42) (fx= (wc/wasmlebres-next r) 7)))
+         (leb-case "8000" nil 0 2) (leb-case "ff00" nil 127 2) (leb-case "8080808000" nil 0 5)
+         (leb-case "8000" t 0 2) (leb-case "ff7f" t -1 2) (leb-case "8080808000" t 0 5)
+         (leb-case "ffffffff7f" t -1 5) (leb-case "c080808000" t 64 5)
+         (leb-case "" nil 0 -1) (leb-case "" t 0 -1)
+         (leb-case "80" nil 0 -1) (leb-case "80" t 0 -1)
+         (leb-case "80808080" nil 0 -1) (leb-case "80808080" t 0 -1)
+         (leb-case "808080808000" nil 0 -2) (leb-case "ffffffffffff" t 0 -2)
+         (leb-case "8080808010" nil 0 -3) (leb-case "8080808008" t 0 -3)
+         (leb-case "ffffffff77" t 0 -3)
+         (expect "LEB invalid span and bounded EOF"
+           (and (fx= (wc/wasmlebres-next (wc/read-u32-leb b -1 2)) -1)
+                (fx= (wc/wasmlebres-next (wc/read-s32-leb b -1 2)) -1)
+                (fx= (wc/wasmlebres-next (wc/read-u32-leb b 0 -1)) -1)
+                (fx= (wc/wasmlebres-next (wc/read-s32-leb b 0 -1)) -1)
+                (fx= (wc/wasmlebres-next (wc/read-u32-leb b 0 3)) -1)
+                (fx= (wc/wasmlebres-next (wc/read-s32-leb b 0 3)) -1)
+                (fx= (wc/wasmlebres-next (wc/read-u32-leb b 2 2)) -1)
+                (fx= (wc/wasmlebres-next (wc/read-s32-leb b 2 2)) -1)
+                (fx= (wc/wasmlebres-next (wc/read-u32-leb b 0 1)) -1)
+                (fx= (wc/wasmlebres-next (wc/read-s32-leb b 0 1)) -1)
+                (fx= (wc/wasmlebres-next (wc/read-u32-leb b 1 2)) 2)
+                (fx= (wc/wasmlebres-val (wc/read-s32-leb b 1 2)) 1)
+                (fx= (wc/wasmlebres-next (wc/read-u32-leb b 1152921504606846975 2)) -1))))))
+
+;; Every invalid writer request must preserve all sentinel bytes, not just the prefix.
+(def- test-leb-writer-errors () -> bool
+  (let ((sent (u8-vec-make 6 170)))
+    (expect "LEB writes are atomic on invalid value/span"
+      (and (same? sent (wc/write-u32-leb (prefix sent 6) 0 -1))
+           (same? sent (wc/write-u32-leb (prefix sent 6) 0 4294967296))
+           (same? sent (wc/write-s32-leb (prefix sent 6) 0 -2147483649))
+           (same? sent (wc/write-s32-leb (prefix sent 6) 0 2147483648))
+           (same? sent (wc/write-u32-leb (prefix sent 6) -1 0))
+           (same? sent (wc/write-s32-leb (prefix sent 6) -1 -1))
+           (same? sent (wc/write-u32-leb (prefix sent 6) 6 0))
+           (same? sent (wc/write-s32-leb (prefix sent 6) 6 0))
+           (same? sent (wc/write-u32-leb (prefix sent 6) 2 4294967295))
+           (same? sent (wc/write-s32-leb (prefix sent 6) 2 -2147483648))
+           (same? sent (wc/write-u32-leb (prefix sent 6) 1152921504606846975 0))
+           (same? sent (wc/write-s32-leb (prefix sent 6) 1152921504606846975 0))))))
+
+;; UTF-8 byte fixtures exercise the scalar boundaries and the independent string reader.
+(def- utf8-cases ((xs (list str)) (want bool)) -> bool
+  (if (null xs) t
+    (let* ((hx (car xs)) (b (unhex hx)) (n (u8-vec-len b)))
+      (and (expect (cat "UTF-8 " hx)
+             (and (equal (wc/wasm-utf8-valid? b 0 n) want) (equal (wb/utf8-ok (wire-str b) 0 n) want)))
+           (utf8-cases (cdr xs) want)))))
+
+;; Custom names validate only their declared name; arbitrary trailing payload is allowed.
+(def- test-utf8-and-names () -> bool
+  (let ((span (unhex "ff61ff")) (name (unhex "0161ffff")))
+    (and
+      (utf8-cases (list "" "00" "7f" "c280" "dfbf" "e0a080" "ed9fbf" "ee8080" "efbfbf"
+                        "e18080" "f0908080" "f1808080" "f48fbfbf" "616263c3bce6b0b4f0908080") t)
+      (utf8-cases (list "80" "bf" "c080" "c1bf" "c2" "c27f" "dfc0" "e08080" "e09fbf" "eda080"
+                        "edbfbf" "e0a0" "e18080ff" "f0808080" "f08fbfbf" "f4908080" "f5808080"
+                        "e18041" "e0a07f" "e0a0c0" "e1c080" "e14180"
+                        "f8" "ff" "f0908080bf" "f09080" "f090807f" "f090c080"
+                        "f1c08080" "f180c080" "f1808041" "f1418080") nil)
+      (expect "UTF-8 spans"
+        (and (wc/wasm-utf8-valid? span 1 2) (wc/wasm-utf8-valid? span 2 2)
+             (not (wc/wasm-utf8-valid? span -1 2)) (not (wc/wasm-utf8-valid? span 0 -1))
+             (not (wc/wasm-utf8-valid? span 2 1)) (not (wc/wasm-utf8-valid? span 0 4))
+             (not (wc/wasm-utf8-valid? (unhex "c280") 5 5))
+             (not (wc/wasm-utf8-valid? (unhex "c280") 0 1))))
+      (expect "custom-name framing"
+        (and (wc/wasm-custom-name-valid? (unhex "00ffff") 0 3)
+             (wc/wasm-custom-name-valid? name 0 4) (wc/wasm-custom-name-valid? name 0 2)
+             (wc/wasm-custom-name-valid? (unhex "8000ff") 0 3)
+             (wc/wasm-custom-name-valid? (unhex "8080808000") 0 5)
+             (not (wc/wasm-custom-name-valid? name 0 1))
+             (not (wc/wasm-custom-name-valid? (unhex "02c2ff") 0 3))
+             (not (wc/wasm-custom-name-valid? (unhex "03eda080") 0 4))
+             (not (wc/wasm-custom-name-valid? (unhex "04f4908080") 0 5))
+             (not (wc/wasm-custom-name-valid? (unhex "ffffffff0f") 0 5))
+             (not (wc/wasm-custom-name-valid? (unhex "808080808000") 0 6))
+             (not (wc/wasm-custom-name-valid? name -1 4))
+             (not (wc/wasm-custom-name-valid? name 0 -1))
+             (not (wc/wasm-custom-name-valid? name 2 1))
+             (not (wc/wasm-custom-name-valid? name 0 5))
+             (not (wc/wasm-custom-name-valid? name 4 4)))))))
+
+;; Independently specified rank table catches numeric-ID ordering and MVP gating errors.
+(def- ranks ((id i64) (xs (list i64))) -> bool
+  (if (null xs) t
+    (and (expect (cat "section rank " (str id))
+           (and (fx= (wc/wasm-sec-rank id nil) (car xs))
+                (fx= (wc/wasm-sec-rank id t) (if (or (fx= id 12) (fx= id 13)) -1 (car xs)))
+                (fx= (wb/sec-rank id nil) (car xs))))
+         (ranks (fx+ id 1) (cdr xs)))))
+
+;; Module cases compare checked framing with both wrappers and independent ordinary decoding.
+(def- module-case ((hx str) (mvp bool) (want bool)) -> bool
+  (let* ((b (unhex hx)) (s (wire-str b)) (n (u8-vec-len b))
+         (cfg (if mvp (w/wasm-mvp-config) (w/wasm-default-config)))
+         (env (wc/wasm-module-envelope-valid? b mvp)))
+    (expect (cat "module " hx (if mvp " MVP" " extensions"))
+      (and (equal env want) (equal (wb/wasm-envelope-valid? s mvp) want)
+           (equal (res/ok-p (wb/wasm-validate-envelope s mvp)) want)
+           (equal (res/ok-p (w/wasm-decode-with cfg s)) want)
+           (equal (res/ok-p (w/wasm-decode-strict-with cfg s)) want)
+           (if want (fx= (wc/wasm-validate-sections b 8 n 0 mvp) n) t)))))
+
+;; Replay a compact independent corpus in both modes.
+(def- module-cases ((xs (list str)) (mvp bool) (want bool)) -> bool
+  (if (null xs) t
+    (and (module-case (car xs) mvp want) (module-cases (cdr xs) mvp want))))
+
+;; Empty module, repeated customs, every section rank, nonminimal framing and hostile lengths.
+(def- test-modules () -> bool
+  (and
+    (module-cases
+      (list "0061736d01000000" "0061736d01000000000100" "0061736d0100000000030161ff000100"
+            "0061736d01000000000100010100000100020100000100"
+            "0061736d010000000082008000" "0061736d0100000001028000"
+            "0061736d0100000000068000000000ff"
+            "0061736d01000000000504f48fbfbf" "0061736d0100000000020161000100"
+            "0061736d010000000101000201000301000401000501000601000701000901000a01000b0100") t t)
+    (module-cases
+      (list "0061736d010000000501000d01000601000701000901000c01000a01000b0100"
+            "0061736d01000000010401600000030201000801000a040102000b") nil t)
+    (module-cases
+      (list "" "00" "0061736d" "0061736d010000" "0161736d01000000" "0062736d01000000"
+            "0061736d00000000" "0061736d02000000" "0061736d01000001"
+            "0061736d010000000e00" "0061736d01000000ff00" "0061736d0100000001"
+            "0061736d010000000180" "0061736d0100000001ffffffff0f"
+            "0061736d01000000018080808010" "0061736d0100000001808080808000"
+            ;; The name must not borrow the following section's bytes, even when file bounds permit it.
+            "0061736d01000000000101000100"
+            "0061736d01000000000180" "0061736d010000000000" "0061736d0100000000020261"
+            "0061736d01000000000302c080" "0061736d01000000000403eda080"
+            "0061736d01000000000504f4908080" "0061736d010000000005ffffffff0f"
+            "0061736d01000000010100010100" "0061736d01000000020100010100"
+            "0061736d01000000010100000100010100" "0061736d010000000a01000c0100"
+            "0061736d010000000601000d0100" "0061736d010000000b010000") nil nil)
+    (module-cases (list "0061736d010000000c0100" "0061736d010000000d0100") t nil)))
+
+;; Public section validator codes and continuation rank are checked independently of headers.
+(def- test-section-spans () -> bool
+  (let ((b (unhex "010100000100020100")))
+    (expect "section spans/error codes"
+      (and (fx= (wc/wasm-validate-sections b 0 9 0 t) 9)
+           (fx= (wc/wasm-validate-sections b 3 9 1 t) 9)
+           (fx= (wc/wasm-validate-sections b 6 9 2 t) -2)
+           (fx= (wc/wasm-validate-sections b 9 9 13 t) 9)
+           (fx= (wc/wasm-validate-sections b -1 9 0 t) -1)
+           (fx= (wc/wasm-validate-sections b 0 -1 0 t) -1)
+           (fx= (wc/wasm-validate-sections b 4 3 0 t) -1)
+           (fx= (wc/wasm-validate-sections b 0 10 0 t) -1)
+           (fx= (wc/wasm-validate-sections b 0 2 0 t) -3)
+           (fx= (wc/wasm-validate-sections (unhex "0e00") 0 2 0 nil) -1)
+           (fx= (wc/wasm-validate-sections (unhex "01000100") 0 4 0 nil) -2)
+           (fx= (wc/wasm-validate-sections (unhex "00") 0 1 0 nil) -3)
+           (fx= (wc/wasm-validate-sections (unhex "018080808010") 0 6 0 nil) -3)
+           (fx= (wc/wasm-validate-sections (unhex "01ffffffff0f") 0 6 0 nil) -3)
+           (fx= (wc/wasm-validate-sections b 1152921504606846975 9 0 t) -1)))))
+
+;; A flat triple plan uses one compact vector and zero-copy source offsets.
+(def- plan ((xs (list i64))) -> i32-vec
+  (i32-vec-from-list xs))
+
+;; Invalid plans must agree across boolean, empty-vector and Result-returning APIs.
+(def- bad-plan ((payload u8-vec) (xs (list i64)) (n i64) (mvp bool)) -> bool
+  (let ((p (plan xs)))
+    (expect (cat "invalid plan " (format-sexp xs) " count " (str n))
+      (and (not (wc/wasm-sec-plan-valid? payload p n mvp))
+           (fx= (u8-vec-len (wc/wasm-emit-module payload p n mvp)) 0)
+           (match (wc/wasm-emit-module-checked payload p n mvp)
+             ((res/Err e) (equal e "wasm_checked: invalid section plan or >64 MiB")) (_ nil))))))
+
+;; Emission checks exact bytes, empty plans, offset copying, ordering and every invalid triple field.
+(def- test-plans () -> bool
+  (let* ((payload (unhex "ff0161ff00ff"))
+         (p (plan '(0 1 3 1 4 1 0 4 1 2 4 1)))
+         (out (wc/wasm-emit-module payload p 4 t))
+         (empty (plan nil)))
+    (and (expect "valid plan and exact emission"
+           (and (wc/wasm-sec-plan-valid? payload p 4 t)
+                (same? out (unhex "0061736d0100000000030161ff010100000100020100"))
+                (wc/wasm-module-envelope-valid? out t)
+                (res/ok-p (w/wasm-decode (wire-str out)))
+                (match (wc/wasm-emit-module-checked payload p 4 t)
+                  ((res/Ok b) (same? b out)) (_ nil))
+                (wc/wasm-sec-plan-valid? payload empty 0 t)
+                (same? (wc/wasm-emit-module payload empty 0 t) (unhex "0061736d01000000"))
+                (res/ok-p (wc/wasm-emit-module-checked payload empty 0 t))))
+         (bad-plan payload nil -1 t) (bad-plan payload nil 1 t)
+         (bad-plan payload '(1) 0 t) (bad-plan payload '(1 0) 1 t)
+         (bad-plan payload '(1 4 1) 0 t) (bad-plan payload '(1 4 1) 2 t)
+         (bad-plan payload '(1 4 1) 1152921504606846975 t)
+         (bad-plan payload '(-1 4 1) 1 t) (bad-plan payload '(14 4 1) 1 nil)
+         (bad-plan payload '(12 4 1) 1 t) (bad-plan payload '(13 4 1) 1 t)
+         (bad-plan payload '(1 -1 1) 1 t) (bad-plan payload '(1 7 0) 1 t)
+         (bad-plan payload '(1 6 1) 1 t) (bad-plan payload '(1 4 -1) 1 t)
+         (bad-plan payload '(1 4 3) 1 t) (bad-plan payload '(1 0 67108865) 1 t)
+         (bad-plan payload '(1 2147483647 2147483647) 1 t)
+         (bad-plan payload '(0 0 1) 1 t) (bad-plan payload '(0 4 0) 1 t)
+         (bad-plan payload '(1 4 1 1 4 1) 2 t)
+         (bad-plan payload '(2 4 1 0 4 1 1 4 1) 3 t)
+         (expect "extended rank plan"
+           (and (wc/wasm-sec-plan-valid? payload (plan '(5 4 1 13 4 1 6 4 1 12 4 1 10 4 1 11 4 1)) 6 nil)
+                (not (wc/wasm-sec-plan-valid? payload (plan '(10 4 1 12 4 1)) 2 nil)))))))
+
+;; A two-byte custom length precedes an empty type section at exactly byte 141.
+;; Both emitter APIs must agree, including non-MVP mode and independent full decoding.
+(def- test-multi-section-length () -> bool
+  (let* ((payload (u8-vec-set (wc/write-u32-leb (u8-vec-make 131 97) 0 128) 130 0))
+         (p (plan '(0 0 130 1 130 1 13 130 1)))
+         (out (wc/wasm-emit-module payload p 3 nil))
+         (first (wc/read-u32-leb out 9 (u8-vec-len out))))
+    (expect "multi-section two-byte length and non-MVP emission"
+      (and (wc/wasm-sec-plan-valid? payload p 3 nil) (fx= (u8-vec-len out) 147)
+           (equal (bytes-from-tvec out 8 5) (wire-str (unhex "0082018001")))
+           (fx= (wc/wasmlebres-val first) 130) (fx= (wc/wasmlebres-next first) 11)
+           (equal (bytes-from-tvec out 11 130) (bytes-from-tvec payload 0 130))
+           (equal (bytes-from-tvec out 141 6) (wire-str (unhex "0101000d0100")))
+           (fx= (wc/wasm-validate-sections out 141 147 0 nil) 147)
+           (wc/wasm-module-envelope-valid? out nil) (not (wc/wasm-module-envelope-valid? out t))
+           (res/ok-p (w/wasm-decode (wire-str out)))
+           (res/ok-p (w/wasm-decode-strict (wire-str out)))
+           (match (wc/wasm-emit-module-checked payload p 3 nil)
+             ((res/Ok b) (same? b out)) (_ nil))))))
+
+;; Reuse one 1 MiB payload in 64 custom frames to test total-size limits without a large output allocation.
+(def- cap-plan ((n i64) (last-len i64) (acc (list i64))) -> i32-vec
+  (if (fx<= n 0) (plan acc)
+    (cap-plan (fx- n 1) last-len (append (list 0 0 (if (fx= n 64) last-len 1048576)) acc))))
+
+;; These emitters allocate their own exact output, with no caller-buffer capacity parameter.
+;; Exact 64 MiB and one-byte-over plans expose the accumulator boundary, not just per-section bounds.
+(def- test-plan-cap () -> bool
+  (let* ((payload (u8-vec-make 1048576 0))
+         (exact (cap-plan 64 1048312 nil)) (over (cap-plan 64 1048313 nil)))
+    (expect "total envelope cap"
+      (and (wc/wasm-sec-plan-valid? payload exact 64 t)
+           (not (wc/wasm-sec-plan-valid? payload over 64 t))
+           (fx= (u8-vec-len (wc/wasm-emit-module payload over 64 t)) 0)
+           (res/err-p (wc/wasm-emit-module-checked payload over 64 t))))))
+
+;; Exercise multi-byte payload/name lengths, offset sentinels, and source immutability.
+(def- long-section ((n i64)) -> bool
+  (let* ((name-size (fx- n (wc/leb-u32-size n)))
+         (src (wc/write-u32-leb (u8-vec-make n 97) 0 name-size))
+         (wsz (wc/wasm-section-wire-size 0 n t))
+         (out (wc/write-wasm-section (u8-vec-make (fx+ wsz 2) 170) 1 0 src 0 n t))
+         (lr (wc/read-u32-leb out 2 (fx+ wsz 1))))
+    (expect (cat "long section " (str n))
+      (and (fx= (u8-vec-ref out 0) 170) (fx= (u8-vec-ref out (fx+ wsz 1)) 170)
+           (fx= (wc/wasmlebres-val lr) n)
+           (fx= (wc/wasm-validate-sections out 1 (fx+ wsz 1) 0 t) (fx+ wsz 1))
+           (same? src (wc/write-u32-leb (u8-vec-make n 97) 0 name-size))
+           (equal (bytes-from-tvec out 2 (wc/leb-u32-size n)) (ref-uleb n nil))
+           (equal (bytes-from-tvec out (wc/wasmlebres-next lr) n) (wire-str src))))))
+
+;; Verify every canary in a large destination without allocating a second reference buffer.
+(def- all-canaries ((b u8-vec) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t)
+        ((not (fx= (u8-vec-ref b i) 170)) nil)
+        (t (all-canaries b (fx+ i 1) n))))
+
+;; Valid source/destination spans ensure only the payload cap can reject this request.
+;; Two bounded vectors are necessary to distinguish the cap from redundant span checks.
+(def- test-section-size-cap () -> bool
+  (let* ((src (u8-vec-make 67108865 0))
+         (out (wc/write-wasm-section (u8-vec-make 67108870 170) 0 1 src 0 67108865 nil)))
+    (expect "section payload cap independent of source/destination bounds"
+      (and (fx= (u8-vec-len out) 67108870) (all-canaries out 0 67108870)
+           (fx= (u8-vec-ref src 0) 0) (fx= (u8-vec-ref src 67108864) 0)))))
+
+;; Exactly one byte short must refuse the whole write, including every destination canary.
+(def- test-one-byte-short () -> bool
+  (let ((src (unhex "0161ffff")) (sent (u8-vec-make 5 170))
+        (header (u8-vec-make 7 170)) (offset (u8-vec-make 8 170)))
+    (expect "one-byte-short header and section capacity"
+      (and (same? header (wc/write-wasm-header (u8-vec-make 7 170) 0))
+           (same? offset (wc/write-wasm-header (u8-vec-make 8 170) 1))
+           (same? sent (wc/write-wasm-section (u8-vec-make 5 170) 0 0 src 0 4 t))
+           (same? offset (wc/write-wasm-section (u8-vec-make 8 170) 3 0 src 0 4 t))))))
+
+;; Invalid header and section writes are fully atomic, including huge positive offsets.
+(def- test-writers () -> bool
+  (let* ((sent (u8-vec-make 16 170)) (src (unhex "ff0161ffff"))
+         (head (wc/write-wasm-header (prefix sent 16) 3))
+         (section (wc/write-wasm-section (prefix sent 16) 2 0 src 1 4 t)))
+    (and (expect "header at nonzero offset"
+           (and (equal (bytes-from-tvec head 3 8) (wire-str (unhex "0061736d01000000")))
+                (fx= (u8-vec-ref head 2) 170) (fx= (u8-vec-ref head 11) 170)
+                (same? (wc/write-wasm-header (u8-vec-make 8 170) 0) (unhex "0061736d01000000"))
+                (same? sent (wc/write-wasm-header (prefix sent 16) -1))
+                (same? sent (wc/write-wasm-header (prefix sent 16) 9))
+                (same? sent (wc/write-wasm-header (prefix sent 16) 1152921504606846975))))
+         (expect "section nonzero source/destination offsets"
+           (and (equal (bytes-from-tvec section 2 6) (wire-str (unhex "00040161ffff")))
+                (fx= (u8-vec-ref section 1) 170) (fx= (u8-vec-ref section 8) 170)
+                (same? (wc/write-wasm-section (u8-vec-make 6 170) 0 0 src 1 4 t) (unhex "00040161ffff"))
+                (same? (wc/write-wasm-section (u8-vec-make 2 170) 0 1 src 5 0 t) (unhex "0100"))))
+         (expect "invalid section writes preserve entire destination"
+           (and (same? sent (wc/write-wasm-section (prefix sent 16) -1 1 src 0 1 t))
+                (same? sent (wc/write-wasm-section (prefix sent 16) 15 1 src 0 1 t))
+                (same? sent (wc/write-wasm-section (prefix sent 16) 0 -1 src 0 1 t))
+                (same? sent (wc/write-wasm-section (prefix sent 16) 0 14 src 0 1 nil))
+                (same? sent (wc/write-wasm-section (prefix sent 16) 0 12 src 0 1 t))
+                (same? sent (wc/write-wasm-section (prefix sent 16) 0 13 src 0 1 t))
+                (same? sent (wc/write-wasm-section (prefix sent 16) 0 1 src -1 1 t))
+                (same? sent (wc/write-wasm-section (prefix sent 16) 0 1 src 6 0 t))
+                (same? sent (wc/write-wasm-section (prefix sent 16) 0 1 src 5 1 t))
+                (same? sent (wc/write-wasm-section (prefix sent 16) 0 1 src 0 -1 t))
+                (same? sent (wc/write-wasm-section (prefix sent 16) 0 1 src 0 67108865 t))
+                (same? sent (wc/write-wasm-section (prefix sent 16) 0 0 src 0 1 t))
+                (same? sent (wc/write-wasm-section (prefix sent 16) 0 0 src 1 0 t))
+                (same? sent (wc/write-wasm-section (prefix sent 16) 1152921504606846975 1 src 0 0 t))
+                (same? sent (wc/write-wasm-section (prefix sent 16) 0 1 src 1152921504606846975 1 t))))
+         (expect "section wire size and ranks"
+           (and (ranks 0 '(0 1 2 3 4 5 7 8 9 10 12 13 11 6))
+                (fx= (wc/wasm-sec-rank -1 nil) -1) (fx= (wc/wasm-sec-rank 14 nil) -1)
+                (fx= (wc/wasm-sec-rank 256 nil) -1)
+                (fx= (wc/wasm-section-wire-size 1 0 t) 2)
+                (fx= (wc/wasm-section-wire-size 1 127 t) 129)
+                (fx= (wc/wasm-section-wire-size 1 128 t) 131)
+                (fx= (wc/wasm-section-wire-size 1 16383 t) 16386)
+                (fx= (wc/wasm-section-wire-size 1 16384 t) 16388)
+                (fx= (wc/wasm-section-wire-size 1 67108864 t) 67108869)
+                (fx= (wc/wasm-section-wire-size 1 67108865 t) -1)
+                (fx= (wc/wasm-section-wire-size 1 -1 t) -1)
+                (fx= (wc/wasm-section-wire-size -1 0 nil) -1)
+                (fx= (wc/wasm-section-wire-size 14 0 nil) -1)
+                (fx= (wc/wasm-section-wire-size 12 0 t) -1)
+                (fx= (wc/wasm-section-wire-size 13 0 nil) 2))))))
+
+;; The envelope's documented scope permits opaque bodies which full decoders must reject.
+(def- test-scope () -> bool
+  (let ((b (unhex "0061736d010000000101ff")))
+    (expect "opaque non-custom body is not full Wasm validation"
+      (and (wc/wasm-header-valid? b) (wc/wasm-module-envelope-valid? b t)
+           (res/ok-p (wb/wasm-validate-envelope (wire-str b) t))
+           (res/err-p (w/wasm-decode (wire-str b)))
+           (res/err-p (w/wasm-decode-strict (wire-str b)))))))
+
+;; For custom-only modules, full ordinary decoding and envelope validity must coincide.
+(def- custom-parity ((b u8-vec)) -> bool
+  (let ((s (wire-str b)))
+    (expect (cat "custom differential " (format-sexp s))
+      (and (equal (wc/wasm-module-envelope-valid? b t) (res/ok-p (w/wasm-decode s)))
+           (equal (wc/wasm-module-envelope-valid? b t) (res/ok-p (w/wasm-decode-strict s)))
+           (equal (wc/wasm-module-envelope-valid? b t) (wb/wasm-envelope-valid? s t))))))
+
+;; Exhaust every replacement byte in header, section length, name length and name bytes.
+;; Section ID is excluded here because non-custom bodies have intentionally different scope.
+(def- mutate-bytes ((src u8-vec) (i i64) (b i64)) -> bool
+  (cond ((fx>= i (u8-vec-len src)) t)
+        ((fx= i 8) (mutate-bytes src 9 0))
+        ((fx>= b 256) (mutate-bytes src (fx+ i 1) 0))
+        (t (and (custom-parity (u8-vec-set (prefix src (u8-vec-len src)) i b))
+                (mutate-bytes src i (fx+ b 1))))))
+
+;; Every prefix is a real shortened buffer, so EOF cannot read the original trailing bytes.
+(def- truncate-module ((src u8-vec) (n i64)) -> bool
+  (if (fx> n (u8-vec-len src)) t
+    (and (custom-parity (prefix src n)) (truncate-module src (fx+ n 1)))))
+
+;; A few thousand deterministic hostile trials remain tiny and require no randomness or effects.
+(def- test-differential () -> bool
+  (let ((b (unhex "0061736d01000000000504f0908080")))
+    (and (mutate-bytes b 0 0) (truncate-module b 0)
+         (truncate-module (unhex "0061736d0100000000030161ff000100") 0))))
+
+;; Every exported checked operation is exercised above; the marker is exact in all build modes.
+(def main () -> str
+  (if (and (test-leb-boundaries) (test-leb-errors) (test-leb-writer-errors)
+           (test-utf8-and-names) (test-modules) (test-section-spans) (test-plans)
+           (test-multi-section-length) (test-plan-cap) (long-section 128) (long-section 16383) (long-section 16384)
+           (test-one-byte-short) (test-section-size-cap) (test-writers) (test-scope) (test-differential))
+    "WASM_CHECKED_OK ALL_TESTS_PASSED"
+    (error "wasm_checked_test: failed")))
