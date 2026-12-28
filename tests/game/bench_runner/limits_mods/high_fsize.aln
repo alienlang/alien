@@ -1,0 +1,84 @@
+;;; tests/game/bench_runner/limits_mods/high_fsize.aln -- Live RLIMIT_FSIZE checks above INT64_MAX.
+
+(module bench_runner.limits_mods.high_fsize
+  (import sh :as sh)
+  (import bench_runner.support :only (chk Ctx ctx-dir ctx-elf expect-fail has-text src strict-build))
+  (import bench_runner.limits_mods.proc_trunc :only (run-redir))
+  (export check-high-fsize)
+
+  ;; ---- Limits above INT64_MAX ----
+
+  ;; Program that calls host/publish on argv[1] with a 100-byte JSON document ("<97 digits>"\n), exiting 0 on success
+  ;; or 1 with stderr on failure.
+  (def- pubprobe-source () -> str
+    (string-join
+      (list "(import games_bench_host :as host)"
+            "(import games_bench_json :as js)"
+            "(import result :as res)"
+            "(import result_io :as rio)"
+            "(def- body97 () -> str"
+            "  (cat \"01234567890123456789012345678901234567890123456789\""
+            "       \"01234567890123456789012345678901234567890123456\"))"
+            "(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)"
+            "  (let ((path (nth 1 (sys-argv))))"
+            "    (match (rio/try-result (lambda () -> bool (host/publish path (js/JStr (body97)))))"
+            "      ((res/Ok _) 0)"
+            "      ((res/Err e) (progn (host/write-stderr (cat \"[FAIL] pubprobe: \" e \"\\n\")) 1)))))\n")
+      "\n"))
+
+  ;; Verify live prlimit with finite soft RLIMIT_FSIZE > INT64_MAX fails closed (exit 1/2, never 153 SIGXFSZ, 0 bytes
+  ;; written, 0 .tmp.* leftovers, old report intact).
+  (def- check-high-fsize-refuses ((root str) (elf str) (pub-elf str) (specs (list str)) (i i64))
+      -> bool (!io !fs !fs-ro !exec)
+    (if (null specs)
+      t
+      (let* ((spec (car specs))
+             (tag (str i))
+             (out (cat root "/hi-" tag ".out"))
+             (err (cat root "/hi-" tag ".err"))
+             (pdir (cat root "/hi-pub-" tag))
+             (pfile (cat pdir "/report.json"))
+             (_prep (progn (sh/mkdir-p pdir) (write-file pfile "old")))
+             (r-out (run-redir root "prlimit --fsize=\"$1\" \"$2\" --self-test >\"$3\"" (list spec elf out)))
+             (r-err (run-redir root "prlimit --fsize=\"$1\" \"$2\" --bogus 2>\"$3\"" (list spec elf err)))
+             (r-pub (run-redir root "prlimit --fsize=\"$1\" \"$2\" \"$3\"" (list spec pub-elf pfile))))
+        (and (expect-fail (cat "--self-test > under RLIMIT_FSIZE=" spec) r-out 1 "exceeds RLIMIT_FSIZE")
+             (chk (has-text (at r-out 2) "[FAIL] run_all_benchmarks: ") (cat "--self-test > stderr: " (at r-out 2)))
+             (chk (equal (read-file out) "") (cat "--self-test > under RLIMIT_FSIZE=" spec " wrote bytes"))
+             (chk (and (fx= (at r-err 0) 2) (equal (at r-err 1) "") (equal (read-file err) ""))
+                  (cat "--bogus 2> under RLIMIT_FSIZE=" spec ": rc=" (str (at r-err 0)) " " (at r-err 1) (at r-err 2)))
+             (expect-fail (cat "publish under RLIMIT_FSIZE=" spec) r-pub 1 "exceeds RLIMIT_FSIZE")
+             (chk (has-text (at r-pub 2) "[FAIL] pubprobe: ") (cat "publish stderr: " (at r-pub 2)))
+             (chk (and (equal (read-file pfile) "old") (equal (sys-readdir pdir) (list "report.json")))
+                  (cat "publish under RLIMIT_FSIZE=" spec " modified target or left .tmp.* files"))
+             (check-high-fsize-refuses root elf pub-elf (cdr specs) (fx+ i 1))))))
+
+  ;; Verify live prlimit with finite soft RLIMIT_FSIZE > INT64_MAX fails closed and 4096:9223372036854775808 succeeds.
+  (def check-high-fsize ((ctx Ctx) (root str)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((elf (ctx-elf ctx))
+           (pub-src (sh/path-join (ctx-dir ctx) "pubprobe.aln"))
+           (pub-elf (sh/path-join (ctx-dir ctx) "pubprobe"))
+           (want100 (cat "\"01234567890123456789012345678901234567890123456789"
+                         "01234567890123456789012345678901234567890123456\"\n"))
+           (ok-out (cat root "/hi-ok.out"))
+           (ok-dir (cat root "/hi-pub-ok"))
+           (ok-file (cat ok-dir "/report.json"))
+           (_prep (progn (write-file pub-src (pubprobe-source)) (sh/mkdir-p ok-dir) (write-file ok-file "old")))
+           (built (strict-build ctx pub-src (list "--lib-dir" (src ctx "bench/games") "--out-elf" pub-elf))))
+      (and built
+           (check-high-fsize-refuses root elf pub-elf
+                                     (list "9223372036854775808:unlimited" "9223372036854775808:18446744073709551614") 0)
+           (let ((r-ok (run-redir root "prlimit --fsize=4096:9223372036854775808 \"$1\" --self-test >\"$2\""
+                                  (list elf ok-out)))
+                 (r-pok (run-redir root "prlimit --fsize=4096:9223372036854775808 \"$1\" \"$2\""
+                                   (list pub-elf ok-file))))
+             (and (chk (and (fx= (at r-ok 0) 0) (equal (at r-ok 1) "") (equal (at r-ok 2) "")
+                            (equal (read-file ok-out) "[PASS] run_all_benchmarks validator self-test\n"))
+                       (cat "--self-test > under RLIMIT_FSIZE=4096:9223372036854775808: rc=" (str (at r-ok 0)) " "
+                            (at r-ok 1) (at r-ok 2)))
+                  (chk (and (fx= (at r-pok 0) 0) (equal (at r-pok 1) "") (equal (at r-pok 2) "")
+                            (equal (read-file ok-file) want100)
+                            (equal (sys-readdir ok-dir) (list "report.json")))
+                       (cat "publish under RLIMIT_FSIZE=4096:9223372036854775808: rc=" (str (at r-pok 0)) " "
+                            (at r-pok 1) (at r-pok 2))))))))
+)

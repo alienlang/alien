@@ -1,0 +1,10 @@
+;;; tests/media/wasm_web_sdk_mods/reach_js_source.aln -- Assemble the Wasm reachability readers and command-line modes.
+
+(module wasm_web_sdk_mods.reach_js_source
+  (import wasm_web_sdk_mods.reach_js_parse :only (wasm-reach-parse-js))
+  (import wasm_web_sdk_mods.reach_js_modes :only (wasm-reach-modes-js))
+  (export wasm-reach-audit-js-src)
+
+  ;; JS helper for W13-D Section 6.2 emitted-Wasm non-custom-section identity & call-graph reachability audit.
+  (def wasm-reach-audit-js-src () -> str
+    (cat (wasm-reach-parse-js) (wasm-reach-modes-js))))
