@@ -1,0 +1,61 @@
+;;; Search segment forgeries and structural error helpers.
+
+(module step.search_seg_edits
+  (import result :as res)
+  (import db_mobile.search :as srch)
+  (import db_mobile.search_seg :as sseg)
+  (import step.search_seg_fixtures)
+  (export err-code Edit b1 b4 patch forge rewrap-code envelope-failure open-code with-maps omitted-adj-admd)
+
+
+  ;; Error code of a segment or deletion record result, 0 for Ok.
+  (def (err-code a) ((r (res/Result a sseg/SearchSegErr))) -> i64
+    (match r ((res/Ok _) 0) ((res/Err e) (sseg/search-seg-err-code e))))
+
+  ;; One edit of a forged buffer: one byte, or a little-endian u32, at off.
+  (struct Edit (off i64) (bytes str))
+  (def b1 ((off i64) (v i64)) -> Edit (make-edit off (bytes-byte v)))
+  (def b4 ((off i64) (v i64)) -> Edit (make-edit off (bytes-u32 v)))
+
+  ;; Apply edits in order; every edit must lie inside raw.
+  (def patch ((raw str) (es (list Edit))) -> str
+    (if (null es) raw
+      (let* ((off (edit-off (car es))) (bs (edit-bytes (car es))) (end (fx+ off (len bs))))
+        (if (or (fx< off 0) (fx> end (len raw))) (error "edit outside the buffer")
+          (patch (cat (sub raw 0 off) bs (sub raw end (len raw))) (cdr es))))))
+
+  ;; Apply edits and recompute the trailing CRC32C, so that a structural guard has to refuse the result.
+  (def forge ((raw str) (es (list Edit))) -> str
+    (let* ((n (fx- (len raw) 4)) (body (sub (patch raw es) 0 n)))
+      (if (null es) (error "a forgery needs an edit") (cat body (bytes-u32 (bytes-crc32c body 0 n))))))
+
+  ;; Error code of raw after wrapping it as table owner's segment (or deletion record) and unwrapping it as a segment.
+  (def rewrap-code ((owner i64) (del bool) (raw str)) -> i64
+    (err-code (sseg/search-seg-unwrap-adms
+                (need "wrap" (if del (sseg/search-del-wrap-adms (dummy-fp) 2 owner 3 100 1 raw)
+                               (sseg/search-seg-wrap-adms (dummy-fp) 2 owner 3 100 1 raw))))))
+
+  ;; Length, magic, version and CRC guards shared by ADMF and ADMD: errors 2 to 5 give codes first to first + 3.
+  (def envelope-failure ((open-code (fn (str) i64)) (raw str) (short-len i64) (first i64)) -> i64
+    (let ((last (fx- (len raw) 1)))
+      (first-failure
+        (list (cons (sub raw 0 short-len) 2) (cons (patch raw (list (b1 0 88))) 3) (cons (forge raw (list (b4 4 2))) 4)
+              (cons (patch raw (list (b1 last (fxxor (char-code-at raw last) 1)))) 5))
+        (lambda ((r (pair str i64))) -> bool (fx= (open-code (car r)) (cdr r)))
+        (lambda ((r (pair str i64))) -> i64 (fx+ first (fx- (cdr r) 2))))))
+
+  ;; Error code of the verifying opener.
+  (def open-code ((raw str)) -> i64 (err-code (sseg/search-seg-open raw)))
+
+  ;; A copy of sg with other ids, prefix maps and deletions, which the encoders have to check.
+  (def with-maps ((sid i64) (sg srch/SearchSeg) (pref (map str (list i64))) (top (map str (list i64)))
+                   (deleted (map i64 bool)) (adj (map str i64))) -> srch/SearchSeg
+    (srch/make-searchseg sid (srch/searchseg-docs sg) (srch/searchseg-doc-terms sg) (srch/searchseg-pk-to-ord sg)
+                         (srch/searchseg-terms sg) (srch/searchseg-postings sg) pref top deleted adj))
+
+  ;; ADMD record of a 2-doc segment that deletes doc 0 but omits its term adjustments.
+  (def omitted-adj-admd ((tid i64)) -> str
+    (forge (cat "ADMD" (bytes-u32 0) (bytes-u64 tid) (bytes-u64 1) (bytes-u64 1) (bytes-u32 2) (bytes-u32 1) (bytes-u32 0)
+                (bytes-u32 53) (bytes-byte 1) (bytes-u32 0))
+           (list (b4 4 1))))
+)

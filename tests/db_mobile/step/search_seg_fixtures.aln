@@ -1,0 +1,124 @@
+;;; Shared search segment row, index and byte fixtures.
+
+(module step.search_seg_fixtures
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.search :as srch)
+  (export steps first-failure need bytes-of Row row mk-def new-index put-rows flush-rows seg-of one-seg delete-range dummy-fp synth-word term-rows al-rows tabulate def-16 repeat row5 lean-fixture many-rows)
+
+
+  ;; Run check steps in order and return 0, or the code of the first step that fails. The steps are
+  ;;   (ok name code result)   bind the Ok value; an Err fails with code
+  ;;   (let name expr)         bind a value
+  ;;   (run expr)              fail with the code that expr returns, unless it is 0
+  ;;   (is code got want ...)  each got must equal its want
+  ;;   (yes code cond ...)     each cond must hold
+  ;;   (no code cond ...)      no cond may hold
+  (defmacro steps (&rest xs)
+    (if (or (null xs) (not (pairp (car xs))) (null (cdr (car xs)))) (error "steps needs a step with operands")
+      (let* ((x (car xs)) (k (car x)) (a (cdr x)) (rest (if (null (cdr xs)) 0 (cons 'steps (cdr xs))))
+             (n (case k (is 3) (ok 3) (run 1) (t 2)))
+             (more (cond ((fx< (len a) n) (error "steps: missing operand")) ((fx= n 1) (cdr a)) ((fx= n 2) (cddr a)) (t (cdr (cddr a)))))
+             (next (cond ((null more) rest) ((eq (case k (is t) (yes t) (no t) (t nil)) t) (cons 'steps (cons (cons k more) (cdr xs))))
+                         (t (error "steps: extra operand"))))
+             (code (case k (ok (cadr a)) (is (car a)) (yes (car a)) (no (car a)) (t 1))))
+        (if (or (not (integerp code)) (<= code 0)) (error "steps: a failure code must be a positive literal") nil)
+        (case k
+          (ok `(match ,(nth 2 a) ((res/Err _) ,code) ((res/Ok ,(car a)) ,rest)))
+          (let `(let ((,(car a) ,(cadr a))) ,rest))
+          (run `(let ((step-rc ,(car a))) (if (fx= step-rc 0) ,rest step-rc)))
+          (is `(if (equal ,(cadr a) ,(nth 2 a)) ,next ,code))
+          (yes `(if ,(cadr a) ,next ,code))
+          (no `(if ,(cadr a) ,code ,next))
+          (t (error "steps: unknown step"))))))
+
+  ;; Return the code of the first row that does not pass, or 0. The table must not be empty and every code must be positive.
+  (def (first-failure a) ((rows (list a)) (pass? (fn (a) bool)) (code (fn (a) i64))) -> i64
+    (if (null rows) (error "empty test table")
+      (let ((rc (code (car rows))))
+        (cond ((fx<= rc 0) (error "nonpositive failure code")) ((not (pass? (car rows))) rc) ((null (cdr rows)) 0)
+              (t (first-failure (cdr rows) pass? code))))))
+
+  ;; Unwrap a fixture step that must succeed.
+  (def (need a e) ((what str) (r (res/Result a e))) -> a (match r ((res/Ok x) x) ((res/Err _) (error what))))
+
+  ;; The bytes of xs. Non-ASCII fixtures are built from bytes, so this source stays ASCII.
+  (def bytes-of ((xs (list i64))) -> str (if (null xs) "" (cat (bytes-byte (car xs)) (bytes-of (cdr xs)))))
+
+  ;; A row and its primary key.
+  (type Row (pair i64 (vec dbt/DbVal)))
+
+  ;; Row (title, body, rank or NULL) under key pk.
+  (def row ((pk i64) (title str) (body str) (rank (? i64))) -> Row
+    (cons pk (vec (dbt/DbText title) (dbt/DbText body) (if (null rank) (dbt/DbNull) (dbt/DbInt rank)))))
+
+  ;; Standard 2-field SearchDef with an optional static rank on column 2.
+  (def mk-def ((tid i64) (dver i64) (has-rk bool) (desc bool)) -> srch/SearchDef
+    (srch/make-searchdef tid dver (vec (srch/make-fieldspec 0 2.5) (srch/make-fieldspec 1 1.0))
+                         (srch/make-staticrankspec has-rk 2 desc)))
+
+  ;; Index fixtures: an empty index (a refused one fails with its table id), one with more rows, one with its delta
+  ;; flushed, and its first segment.
+  (def new-index ((sd srch/SearchDef)) -> srch/SearchIndex (need (str (srch/searchdef-tid sd)) (srch/search-index-new sd)))
+  (def put-rows ((idx srch/SearchIndex) (rows (list Row))) -> srch/SearchIndex
+    (if (null rows) idx (put-rows (need "put" (srch/search-put idx (car (car rows)) (cdr (car rows)) nil)) (cdr rows))))
+  (def flush-rows ((idx srch/SearchIndex) (rows (list Row))) -> srch/SearchIndex (srch/search-flush-delta (put-rows idx rows)))
+  (def seg-of ((idx srch/SearchIndex)) -> srch/SearchSeg (car (srch/search-index-segs idx)))
+  (def one-seg ((sd srch/SearchDef) (rows (list Row))) -> srch/SearchSeg (seg-of (flush-rows (new-index sd) rows)))
+
+  ;; Delete the keys pk, pk + step, ... below end.
+  (def delete-range ((idx srch/SearchIndex) (pk i64) (end i64) (step i64)) -> srch/SearchIndex
+    (if (fx>= pk end) idx (delete-range (srch/search-delete idx pk) (fx+ pk step) end step)))
+
+  ;; A 32-byte dummy schema fingerprint.
+  (def dummy-fp () -> str "0123456789abcdef0123456789abcdef")
+
+  ;; Three-letter synthetic token of n.
+  (def synth-word ((n i64)) -> str
+    (bytes-of (list (fx+ 97 (fxmod (fx/ n 26) 26)) (fx+ 97 (fxmod n 26)) (fx+ 97 (fxmod (fx+ n 7) 26)))))
+
+  ;; Rows i to n-1 with distinct synthetic terms; every fifth has no rank.
+  (def term-rows ((i i64) (n i64)) -> (list Row)
+    (if (fx>= i n) nil
+      (cons (row (fx+ 1000 (fx* i 3)) (cat "alpha " (synth-word i) " " (synth-word (fx+ i 100)))
+                 (cat "common beta " (synth-word (fx+ i 200))) (if (fx= (fxmod i 5) 0) nil (fx- (fx* i 17) 300)))
+            (term-rows (fx+ i 1) n))))
+
+  ;; Rows i to n-1 from key base on that share the prefix "al", with rising ranks.
+  (def al-rows ((base i64) (i i64) (n i64)) -> (list Row)
+    (if (fx>= i n) nil
+      (cons (row (fx+ base i) (cat (at (vec "alphabet" "alpine" "almond") (fxmod i 3)) " " (synth-word (fxmod i 80)))
+                 (cat "project search " (if (fx= (fxmod i 4) 0) "mobile engine" "local sync")) (fx+ 10000 i))
+            (al-rows base (fx+ i 1) n))))
+
+  ;; Fill v from index i on with f of the index.
+  (def (tabulate a) ((v (!vec a)) (i i64) (f (fn (i64) a))) -> (vec a)
+    (if (fx>= i (vec-len v)) v (tabulate (vec-set v i (f i)) (fx+ i 1) f)))
+
+  ;; SearchDef over 16 fields, the largest field mask.
+  (def def-16 ((tid i64) (dver i64)) -> srch/SearchDef
+    (srch/make-searchdef tid dver (tabulate (vec-make 16 (srch/make-fieldspec 0 1.0)) 0
+                                            (lambda ((i i64)) -> srch/FieldSpec (srch/make-fieldspec i 1.0)))
+                         (srch/make-staticrankspec nil 0 nil)))
+
+  ;; s repeated n times.
+  (def repeat ((s str) (n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (repeat s (fx- n 1) (strbuf-push-str! sb s))))
+
+  ;; Row (pk, three texts, rank).
+  (def row5 ((pk i64) (a str) (b str) (c str) (rank i64)) -> Row
+    (cons pk (vec (dbt/DbInt pk) (dbt/DbText a) (dbt/DbText b) (dbt/DbText c) (dbt/DbInt rank))))
+
+  ;; Build the exact 208 bytes pinned by Lean's admfCanonicalLiveFixture.
+  (def lean-fixture () -> str
+    (bytes-of
+      (list 65 68 77 70 1 0 0 0 1 0 0 0 0 0 0 0 1 0 0 0 1 0 0 0 1 0 0 0 2 0 0 0 88 0 0 0 120 0 0 0 128 0 0 0
+            140 0 0 0 144 0 0 0 200 0 0 0 0 0 0 0 208 0 0 0 7 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 42
+            0 0 0 0 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 2 104 105 1 0 3 0 0 0 0 0 0 2 0 0 0 1
+            1 0 0 0 1 0 0 1 0 0 0 104 0 0 0 0 0 0 0 0 0 0 0 1 0 0 0 1 0 0 0 1 0 0 0 2 0 0 0 104 105 0 0 0 0 0 0
+            2 0 0 0 1 0 0 0 3 0 0 0 1 0 0 0 0 0 0 0 126 191 123 63)))
+
+  ;; Rows i to n-1 with one distinct term each, prepended to acc in order.
+  (def many-rows ((i i64) (acc (list Row))) -> (list Row)
+    (if (fx< i 0) acc (many-rows (fx- i 1) (cons (row (fx+ i 1) (cat "w" (str i) "z") "" nil) acc))))
+)

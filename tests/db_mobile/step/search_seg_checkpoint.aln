@@ -1,0 +1,91 @@
+;;; Bit-exact checkpoint, reopen and scale oracles.
+
+(module step.search_seg_checkpoint
+  (import result :as res)
+  (import db_mobile.search :as srch)
+  (import db_mobile.search_seg :as sseg)
+  (import step.search_seg_fixtures)
+  (export queries-code g4-reopen-bit-exact-oracle g6-wasm32-scale-stress)
+
+
+  ;; Keys and exact score bits of hits.
+  (def- hit-bits ((hs (list srch/SearchHit))) -> (list (pair i64 int))
+    (if (null hs) nil (cons (cons (srch/searchhit-pk (car hs)) (f64->bits (srch/searchhit-score (car hs)))) (hit-bits (cdr hs)))))
+
+  ;; Run the queries qs in order on a and b, each with the prefix cache that the one before left. True when hits, score
+  ;; bits and cache use agree each time, and every query but the last leaves a cache.
+  (def- same-chain? ((a srch/SearchIndex) (b srch/SearchIndex) (o srch/SearchOpts) (qs (list str))
+                     (ca (? srch/SearchCache)) (cb (? srch/SearchCache))) -> bool
+    (match (srch/search-query a (car qs) o ca)
+      ((res/Err _) nil)
+      ((res/Ok ra)
+       (match (srch/search-query b (car qs) o cb)
+         ((res/Err _) nil)
+         ((res/Ok rb)
+          (let ((na (srch/searchqueryresult-next-cache ra)) (nb (srch/searchqueryresult-next-cache rb)))
+            (and (equal (hit-bits (srch/searchqueryresult-hits ra)) (hit-bits (srch/searchqueryresult-hits rb)))
+                 (eq (srch/searchqueryresult-cache-hit ra) (srch/searchqueryresult-cache-hit rb))
+                 (or (null (cdr qs)) (and (not (null na)) (not (null nb)) (same-chain? a b o (cdr qs) na nb))))))))))
+
+  ;; Return code unless a and b answer every query alike: exact BM25 hits and search-matches.
+  (def queries-code ((a srch/SearchIndex) (b srch/SearchIndex) (qs (list str)) (k i64) (all-pref bool) (code i64)) -> i64
+    (first-failure qs
+      (lambda ((q str)) -> bool
+        (and (same-chain? a b (srch/make-searchopts k all-pref 42) (list q) nil nil)
+             (match (srch/search-matches a q k all-pref)
+               ((res/Err _) nil)
+               ((res/Ok ma) (match (srch/search-matches b q k all-pref) ((res/Err _) nil) ((res/Ok mb) (equal ma mb)))))))
+      (lambda ((_q str)) -> i64 code)))
+
+  ;; Reopen the persisted segments ps of idx.
+  (def- reopen ((sd srch/SearchDef) (idx srch/SearchIndex) (ps (list sseg/PersistedSearchSeg)))
+      -> (res/Result srch/SearchIndex sseg/SearchSegErr)
+    (sseg/search-index-reopen sd t (srch/search-index-gen idx) (srch/search-index-next-seg-id idx) ps))
+
+  ;; Group 4: full SearchIndex checkpoint + reopen bit-exact BM25 oracle.
+  (def g4-reopen-bit-exact-oracle () -> i64
+    (let* ((sd (mk-def 4 5 t t))
+           ;; Segment 1 has 225 docs with "al", so its top-200 list is full. Segment 2 replaces keys 1..10 and adds 500..519.
+           ;; Deleting keys 31..225 leaves 5 live entries in that list, so a short prefix with k = 15 must fall back to the
+           ;; full prefix postings.
+           (idx (delete-range (flush-rows (flush-rows (new-index sd) (al-rows 1 0 225)) (append (al-rows 1 0 10) (al-rows 500 0 20)))
+                              31 226 1))
+           (qs (list "a" "al" "alp" "alpha" "alpine" "almond" "mobile" "project mobile" "project alp" "local sync" "alp " "zzz" "")))
+      (steps
+        ;; A delta that is not flushed must be refused.
+        (no 401 (res/ok-p (sseg/search-index-encode-segs (put-rows idx (list (row 9999 "extra" "doc" 1))))))
+        (ok ps 402 (sseg/search-index-encode-segs idx))
+        (ok re 403 (reopen sd idx ps))
+        (is 404 (srch/search-index-live-n re) (srch/search-index-live-n idx)
+            405 (srch/search-index-field-len-sums re) (srch/search-index-field-len-sums idx))
+        (run (queries-code idx re qs 15 nil 406))
+        (run (queries-code idx re qs 200 nil 407))
+        (run (queries-code idx re qs 10 t 408))
+        ;; Keystrokes that extend a cached prefix.
+        (yes 409 (same-chain? idx re (srch/make-searchopts 20 nil 77) (list "project alp" "project alph" "project alpha") nil nil))
+        ;; Merge the reopened index, persist it again, and compare it with the merged live one.
+        (let merged (srch/search-merge-all re))
+        (ok p2 410 (sseg/search-index-encode-segs merged))
+        (is 411 (len p2) 1)
+        (ok dr 412 (sseg/search-del-decode (sseg/persistedsearchseg-del-bytes (car p2))))
+        (is 413 (sseg/searchdelrec-deleted-count dr) 0)
+        (ok re2 414 (reopen sd merged p2))
+        (run (queries-code (srch/search-merge-all idx) re2 qs 20 nil 415)))))
+
+  ;; Group 6: 600-doc multi-block scale stress with deletes, reopen parity, and deterministic merge.
+  (def g6-wasm32-scale-stress () -> i64
+    (let* ((sd (mk-def 8 1 t t))
+           ;; 300 docs with over 240 terms, 300 that share "al", and 160 deletes over both segments.
+           (idx (flush-rows (flush-rows (new-index sd) (term-rows 0 300)) (al-rows 5000 0 300)))
+           (cut (delete-range (delete-range idx 5140 5300 1) 1000 1120 6)))
+      (steps
+        (ok ps 601 (sseg/search-index-encode-segs cut))
+        (ok v 602 (sseg/search-seg-open (sseg/persistedsearchseg-seg-bytes (cadr ps))))
+        (no 603 (fx< (sseg/search-seg-view-block-count v) 15))
+        (ok re 604 (reopen sd cut ps))
+        (run (queries-code cut re (list "a" "al" "alp" "alpha" "common" "beta" "project mobile" "local sync") 25 nil 605))
+        (ok m1 606 (sseg/search-index-encode-segs (srch/search-merge-all cut)))
+        (ok m2 607 (sseg/search-index-encode-segs (srch/search-merge-all re)))
+        (is 608 (sseg/persistedsearchseg-seg-bytes (car m1)) (sseg/persistedsearchseg-seg-bytes (car m2))
+            608 (sseg/persistedsearchseg-del-bytes (car m1)) (sseg/persistedsearchseg-del-bytes (car m2))))))
+)

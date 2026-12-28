@@ -1,0 +1,73 @@
+;;; Native scalar parity driver source.
+
+(module step.web_wasm_scalars
+  (import step.web_wasm_wal)
+  (export native-driver-scalars-src)
+
+
+  ;; Emit native parity driver header (module imports, chk helper) and pure scalar export checks.
+  (def native-driver-scalars-src () -> str
+    (cat
+      "(import web_host_codec :as wc)\n"
+      "(import web_host_state :as ws)\n"
+      "(import web_host_seg :as wg)\n"
+      "(import web_host_rpc :as wr)\n"
+      "(import web_host_opfs :as wo)\n"
+      "(import web_host_ctl :as wctl)\n"
+      "(def- chk ((ok bool) (msg str)) -> i64 (if ok 0 (error msg)))\n"
+      (wal-driver-src)
+      "(def- test-corrupt ((s i64)) -> i64\n"
+      "  (if (fx= s 70000) 0\n"
+      "    (progn (chk (eq (fx= (wc/web-error-code-id s) 12)\n"
+      "                    (or (fx= s 112) (fx= s 207) (and (fx>= s 402) (fx<= s 411) (not (fx= s 410)))\n"
+      "                        (and (fx>= s 652) (fx<= s 663)) (fx= s 706) (fx= s 914))) \"corrupt\")\n"
+      "           (test-corrupt (fx+ s 1)))))\n"
+      "(def- test-scalars () -> i64\n"
+      "  (test-wal)\n"
+      "  (chk (fx= (wc/web-error-code-id 901) 1) \"err 901\")\n"
+      "  (chk (fx= (wc/web-error-code-id 914) 12) \"err 914\")\n"
+      "  (chk (fx= (wc/web-error-code-id 207) 12) \"err 207\")\n"
+      "  (chk (fx= (wc/web-error-code-id 115) 3) \"err 115\")\n"
+      "  (chk (fx= (wc/web-error-code-id 116) 21) \"err 116\")\n"
+      ;; Id 12 is database-corrupt: the same engine statuses as CORRUPT of the C core.
+      "  (test-corrupt 1)\n"
+      "  (chk (fx= (wc/web-error-code-id 401) 1) \"err 401\")\n"
+      "  (chk (fx= (wc/web-error-code-id 410) 18) \"err 410\")\n"
+      "  (chk (fx= (wc/web-error-code-id 412) 15) \"err 412\")\n"
+      "  (chk (and (fx= (wc/web-error-code-id 14) 18) (fx= (wc/web-error-code-id 516) 18) (fx= (wc/web-error-code-id 705) 18)) \"ADMR capacity\")\n"
+      "  (chk (fx= (wc/web-error-code-id 515) 17) \"ADMR storage full\")\n"
+      "  (chk (and (fx= (wc/web-error-code-id 501) 1) (fx= (wc/web-error-code-id 509) 1) (fx= (wc/web-error-code-id 514) 1)\n"
+      "            (fx= (wc/web-error-code-id 651) 1) (fx= (wc/web-error-code-id 701) 1) (fx= (wc/web-error-code-id 704) 1)) \"ADMR bad argument\")\n"
+      "  (chk (fx= (wc/web-abi-err-id -1) 0) \"abi -1\")\n"
+      "  (chk (fx= (wc/web-abi-err-id -9) 7) \"abi -9\")\n"
+      "  (chk (fx= (wc/web-abi-err-id -99) 8) \"abi unk\")\n"
+      "  (chk (fx= (wc/web-seal-err-id -18) 0) \"seal -18\")\n"
+      "  (chk (fx= (wc/web-seal-err-id -19) 1) \"seal -19\")\n"
+      "  (chk (fx= (wc/web-seal-err-id -20) 2) \"seal -20\")\n"
+      "  (chk (fx= (wc/web-seal-err-id -104) 3) \"seal -104\")\n"
+      "  (chk (fx= (wc/web-seal-err-id -102) 4) \"seal -102\")\n"
+      "  (chk (fx= (wc/web-seal-err-id -23) 3) \"seal log over budget\")\n"
+      "  (chk (and (fx= (wc/web-seal-err-id -4) 5) (fx= (wc/web-seal-err-id -13) 5) (fx= (wc/web-seal-err-id -22) 5)) \"seal damage\")\n"
+      "  (chk (and (fx= (wc/web-seal-err-id -5) 6) (fx= (wc/web-seal-err-id -555) 6)) \"seal unexpected status\")\n"
+      "  (chk (fx= (wc/web-parse-opt 0 2) 2) \"opt ov\")\n"
+      "  (chk (fx= (wc/web-parse-opt 0 3) 3) \"opt ov rescue\")\n"
+      "  (chk (fx= (wc/web-parse-opt 0 4) -1) \"opt ov bad\")\n"
+      "  (chk (fx= (wc/web-parse-opt 1 3) -1) \"opt sf bad\")\n"
+      "  (chk (fx= (wc/web-parse-opt 2 30) 1) \"opt act30\")\n"
+      "  (chk (fx= (wc/web-parse-opt 2 6) 0) \"opt act6\")\n"
+      "  (chk (fx= (ws/web-plan-open-policy 0 1 1 1 1 1 65536 65536) 1) \"open ok\")\n"
+      "  (chk (fx= (ws/web-plan-open-policy 3 1 1 1 0 0 0 0) -2) \"open unst quar\")\n"
+      "  (chk (fx= (ws/web-plan-open-policy 4 1 1 1 2 1 65536 65536) -1) \"open mismatch\")\n"
+      "  (chk (fx= (ws/web-check-ckpt-chunk 0 1024 2048 -1 65536 0) 0) \"ckpt ok1\")\n"
+      "  (chk (fx= (ws/web-check-ckpt-chunk 1024 1024 2048 2048 65536 1) 0) \"ckpt ok2\")\n"
+      "  (chk (fx= (ws/web-check-ckpt-chunk 0 0 2048 2048 65536 0) -3) \"ckpt zero\")\n"
+      "  (chk (fx= (ws/web-check-ckpt-chunk 1024 512 2048 2048 65536 1) -5) \"ckpt trunc\")\n"
+      "  (chk (fx= (ws/web-admission-check 4 4 0 1000 10 0) -1) \"adm slot\")\n"
+      "  (chk (fx= (ws/web-admission-check 1 4 900 1000 200 1) -2) \"adm mem\")\n"
+      "  (chk (fx= (ws/web-admission-check 1 4 900 1000 100 1) 0) \"adm ok\")\n"
+      "  (chk (fx= (ws/web-clamp-free-space 1000 200 150) 650) \"clamp 650\")\n"
+      "  (chk (fx= (ws/web-clamp-free-space 100 500 0) 0) \"clamp 0\")\n"
+      "  (chk (fx= (ws/web-open-opts-validate 1 0 2 0 0 1 1 1) -4) \"open opts sealed v2\")\n"
+      "  (chk (fx= (ws/web-open-opts-validate 0 1 2 0 0 1 1 1) 1) \"open opts unsealed v2\")\n"
+      "  0)\n"))
+)

@@ -1,0 +1,84 @@
+;;; Driver assembly and native optimization/GC parity execution.
+
+(module step.web_wasm_parity
+  (import sh :as sh)
+  (import str :as s)
+  (import step.web_wasm_wal)
+  (import step.web_wasm_scalars)
+  (import step.web_wasm_codecs)
+  (import step.web_wasm_ctl)
+  (import step.web_wasm_mv)
+  (import step.web_wasm_numbers)
+  (import step.web_wasm_plan)
+  (import step.web_wasm_inspect)
+  (export run-parity-tiers)
+
+
+  ;; Emit native Alien parity driver exercising web_host_codec, web_host_state, and adm_web_ctl exports.
+  (def- native-driver-src () -> str
+    (cat (native-driver-scalars-src) (native-driver-codecs-src) (native-driver-ctl-src) (native-driver-mv-src)
+         (native-driver-num-src) (native-driver-plan-src) (native-driver-inspect-src)
+         "(def xa-cli-main () -> i64 (!io !ffi)\n"
+         "  (test-scalars) (test-ffi-codecs) (test-ffi-ctl) (test-ffi-num) (test-ffi-plan) (test-ffi-plan-ctl)\n"
+         "  (test-ffi-inspect)\n"
+         "  (print \"PARITY_OK\") 0)\n"))
+
+  ;; Emit pure (--caps none -O2) scalar verification driver exercising pure web_host_{codec,state} logic.
+  (def- pure-driver-src () -> str
+    (cat
+      "(import web_host_codec :as wc)\n"
+      "(import web_host_state :as ws)\n"
+      "(def- chk ((ok bool) (msg str)) -> i64 (if ok 0 (error msg)))\n"
+      (wal-driver-src)
+      "(def main () -> i64\n"
+      "  (test-wal)\n"
+      "  (chk (fx= (wc/web-error-code-id 914) 12) \"pure err 914\")\n"
+      "  (chk (fx= (wc/web-proto-query 1 16 0) 1) \"pure op write\")\n"
+      "  (chk (fx= (wc/web-proto-query 3 1 1) 1) \"pure dur valid\")\n"
+      "  (chk (fx= (ws/web-open-opts-validate 1 0 2 0 0 1 1 1) -4) \"pure sealed v2\")\n"
+      "  (chk (fx= (ws/web-check-ckpt-chunk 0 1024 1024 -1 4096 1) 0) \"pure ckpt\")\n"
+      "  (chk (fx= (ws/web-admission-check 0 4 100 1000 500 0) 0) \"pure adm\")\n"
+      "  (chk (fx= (ws/web-clamp-free-space 1000 250 100) 650) \"pure clamp\")\n"
+      "  0)\n"))
+
+  ;; Compile and run the native parity driver under -O1, -O2, and -O2 + GC64K and assert identical output.
+  (def run-parity-tiers ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec !try)
+    (let* ((alien-bin (sh/path-join root "build/alien"))
+           (lib-dir (sh/path-join root "lib"))
+           (drv (sh/path-join wd "driver.aln"))
+           (exe1 (sh/path-join wd "drv_o1"))
+           (exe2 (sh/path-join wd "drv_o2"))
+           (_c1 (write-file (sh/path-join wd "web_host_codec.aln") (read-file (sh/path-join root "ext/db_mobile/web/web_host_codec.aln"))))
+           (_c2 (write-file (sh/path-join wd "web_host_state.aln") (read-file (sh/path-join root "ext/db_mobile/web/web_host_state.aln"))))
+           (_c3 (write-file (sh/path-join wd "web_host_seg.aln") (read-file (sh/path-join root "ext/db_mobile/web/web_host_seg.aln"))))
+           (_c4 (write-file (sh/path-join wd "web_host_rpc.aln") (read-file (sh/path-join root "ext/db_mobile/web/web_host_rpc.aln"))))
+           (_c5 (write-file (sh/path-join wd "web_host_opfs.aln") (read-file (sh/path-join root "ext/db_mobile/web/web_host_opfs.aln"))))
+           (_c6 (write-file (sh/path-join wd "web_host_ctl.aln")
+                            (read-file (sh/path-join root "ext/db_mobile/web/web_host_ctl.aln"))))
+           (pdrv (sh/path-join wd "pure_drv.aln"))
+           (_pd (write-file pdrv (pure-driver-src)))
+           (p-res (sh/exec-cmd (list alien-bin "-O2" "--caps" "none" "--strict-types" "--lib-dir" lib-dir
+                                     "--file" pdrv "--run" "main") ""))
+           (p-lines (s/split-lines (s/trim (at p-res 1))))
+           (p-last (if (null p-lines) "" (car (reverse p-lines))))
+           (_d (write-file drv (native-driver-src)))
+           (b1 (if (and (fx= (at p-res 0) 0) (equal p-last "0"))
+                 (sh/exec-cmd (list alien-bin "-O1" "--strict-types" "--lib-dir" lib-dir
+                                    "--file" drv "--out-elf" exe1) "")
+                 (list 1 "" (cat "pure --caps none -O2 failed: " (at p-res 1) (at p-res 2)))))
+           (b2 (if (fx= (at b1 0) 0)
+                 (sh/exec-cmd (list alien-bin "-O2" "--strict-types" "--lib-dir" lib-dir "--file" drv "--out-elf" exe2) "")
+                 b1)))
+      (if (not (and (fx= (at b1 0) 0) (fx= (at b2 0) 0)))
+        (progn (print-err (cat "[FAIL] web_host_wasm_test native build: " (at b1 2) (at b2 2))) 1)
+        (let* ((r1 (sh/exec-cmd (list exe1) ""))
+               (r2 (sh/exec-cmd (list exe2) ""))
+               (r3 (sh/exec-env (list (cons "ALIEN_GC_THRESHOLD" "65536")) (list exe2) "")))
+          (if (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at r3 0) 0)
+                   (equal (at r1 1) (at r2 1)) (equal (at r2 1) (at r3 1))
+                   (s/contains (at r1 1) "PARITY_OK"))
+            (progn (print "[PASS] web_host_codec + web_host_state native -O1 == -O2 == GC64K parity") 0)
+            (progn (print-err (cat "[FAIL] web_host_wasm_test parity mismatch: rc="
+                                   (str (at r1 0)) "/" (str (at r2 0)) "/" (str (at r3 0))
+                                   " out=" (at r1 1) " err=" (at r1 2) (at r2 2) (at r3 2))) 1))))))
+)

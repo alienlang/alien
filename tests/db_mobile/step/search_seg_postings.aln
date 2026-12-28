@@ -1,0 +1,94 @@
+;;; Deletion term walks and materialized posting slices.
+
+(module step.search_seg_postings
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.search_attach :as sa)
+  (import db_mobile.search :as srch)
+  (import db_mobile.search_seg :as sseg)
+  (import step.search_seg_fixtures)
+  (import step.search_seg_edits)
+  (export g15-delete-term-walk g16-materialize-posting-slices)
+
+
+  ;; True when raw fails the verifying open with error code, while its fast view lists exactly terms for doc 0.
+  (def- partial-terms? ((raw str) (code i64) (terms (list str))) -> bool
+    (and (fx= (open-code raw) code)
+         (match (sa/search-seg-open-view raw) ((res/Err _) nil) ((res/Ok v) (equal (sa/mseg-doc-terms v 0) terms)))))
+
+  ;; Group 15: pin the term order and overlay adjustments across a front-coded block boundary. A corrupt block ends the
+  ;; sequential scan at the entry where indexed lookup stops, and a redundant mask byte hides the posting.
+  (def g15-delete-term-walk () -> i64
+    (let* ((sd (def-16 15 1)) (text "aa ab ac ad ae af ag ah ai aj ak al am an ao ap aq ar")
+           (terms (list "aa" "ab" "ac" "ad" "ae" "af" "ag" "ah" "ai" "aj" "ak" "al" "am" "an" "ao" "ap" "aq" "ar"))
+           (cells (vec-set (vec-set (vec-make 16 (dbt/DbNull)) 0 (dbt/DbText text)) 15 (dbt/DbText "aa aa"))))
+      (steps
+        (ok raw 1501 (sseg/search-seg-encode sd (one-seg sd (list (cons 42 cells)))))
+        (ok v 1502 (sa/search-seg-open raw))
+        (is 1503 (sa/mseg-doc-terms v 0) terms)
+        (let overlay (sa/mseg-with-delete (sa/make-searchsegattached v
+          (sa/make-searchdelrec 15 1 (sa/searchsegview-seg-id v) 1 0 "" (map))) (map) (map "aa" 3) 0))
+        (is 1504 (car overlay) (map 0 t) 1504 (map-keys (cdr overlay)) terms
+            1504 (get (cdr overlay) "aa") 4 1504 (get (cdr overlay) "ar") 1)
+        (let bi (bytes-u32-at raw 40))
+        (yes 1505 (partial-terms? (forge raw (list (b1 (fx+ bi 9) 3))) 8 (list "aa" "ab" "ac"))
+             1505 (partial-terms? (forge raw (list (b1 (fx+ bi 21) 0))) 8 (reverse (cddr (reverse terms)))))
+        ;; "aa" has a sparse posting in fields 0 and 15.
+        (let ti (sa/search-seg-view-find-term v "aa"))
+        (no 1506 (null ti))
+        (is 1506 (sa/search-seg-view-posting-tfs v ti 0) (vec 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 2)
+            1506 (sa/search-seg-view-posting-ords v ti) (list 0))
+        (let bad (forge raw (list (b1 (fx+ (bytes-u32-at raw 44) 3) 0))))
+        (is 1506 (open-code bad) 9)
+        (ok bv 1506 (sa/search-seg-open-view bad))
+        (let bt (sa/search-seg-view-find-term bv "aa"))
+        (no 1506 (null bt))
+        (is 1506 (sa/search-seg-view-posting-tfs bv bt 0) nil 1506 (sa/search-seg-view-posting-ords bv bt) nil))))
+
+  ;; The segment raw, materialized through the fast view.
+  (def- materialized ((raw str)) -> (res/Result srch/SearchSeg sseg/SearchSegErr)
+    (match (sseg/search-seg-open-view raw)
+      ((res/Err e) (res/Err e))
+      ((res/Ok v) (sseg/search-seg-materialize v (sseg/search-seg-view-seg-id v) nil))))
+
+  ;; True when raw materializes with both postings of "alpha", or with none, and always with "omega" in docs 1 and 2.
+  (def- alpha-ok? ((raw str) (whole bool)) -> bool
+    (match (materialized raw)
+      ((res/Err _) nil)
+      ((res/Ok sg)
+       (let* ((ps (srch/searchseg-postings sg)) (alpha (vec-ref ps 0)) (omega (vec-ref ps 1)))
+         (and (if whole (equal alpha (vec (srch/make-posting 0 1 (vec 2 0)) (srch/make-posting 2 3 (vec 1 3)))) (fx= (vec-len alpha) 0))
+              (fx= (vec-len omega) 2) (fx= (srch/posting-ord (vec-ref omega 0)) 1) (fx= (srch/posting-ord (vec-ref omega 1)) 2)
+              (equal (srch/searchseg-doc-terms sg)
+                     (if whole (vec (list "alpha") (list "omega") (list "omega" "alpha")) (vec nil (list "omega") (list "omega")))))))))
+
+  ;; Group 16: a posting error must leave the whole affected term empty without losing later terms.
+  (def g16-materialize-posting-slices () -> i64
+    (let* ((sd (mk-def 15 1 nil nil))
+           (sg (one-seg sd (list (row 1 "alpha alpha" "" nil) (row 2 "" "omega" nil) (row 3 "alpha omega" "alpha alpha alpha" nil)))))
+      (steps
+        (ok raw 1601 (sseg/search-seg-encode sd sg))
+        (let po (bytes-u32-at raw 44))
+        (let tb (bytes-u32-at raw 36))
+        (let empty? (lambda ((es (list Edit))) -> bool (alpha-ok? (forge raw es) nil)))
+        (yes 1602 (alpha-ok? raw t)
+             ;; A cut varint, a redundant last byte, trailing bytes, a mask bit past the fields, and a delta past the docs.
+             1603 (empty? (list (b1 (fx+ po 6) 128)))
+             1604 (empty? (list (b1 (fx+ po 4) 2) (b1 (fx+ po 5) 128) (b1 (fx+ po 6) 0)))
+             1605 (empty? (list (b1 (fx+ tb 8) 8))) 1606 (empty? (list (b1 (fx+ po 4) 4))) 1607 (empty? (list (b1 (fx+ po 3) 2))))
+        ;; The Lean fixture's posting grows into its pad byte: a canonical two-byte frequency.
+        (let wide (forge (lean-fixture) (list (b1 125 4) (b1 142 128) (b1 143 1))))
+        (ok wide-v 1608 (sseg/search-seg-open wide))
+        (is 1608 (sseg/search-seg-view-seg-id wide-v) 1)
+        (ok wide-seg 1608 (sseg/search-seg-materialize wide-v 1 nil))
+        (let ps (vec-ref (srch/searchseg-postings wide-seg) 0))
+        (is 1608 (vec-len ps) 1 1608 (srch/posting-tfs (vec-ref ps 0)) (vec 129))
+        ;; One posting whose five-byte frequency passes u32 in its last byte. The odd end offset already has the bit that
+        ;; would spill into it without the guard. Then a second posting that ends at its empty mask, without trailing bytes.
+        (yes 1609 (empty? (list (b4 (fx+ po 2) 2155905152) (b1 (fx+ po 6) 16) (b1 (fx+ tb 6) 1)))
+             1610 (empty? (list (b1 (fx+ po 4) 0) (b1 (fx+ tb 8) 5))))
+        ;; The first byte of the prefix index would end the frequency, but the slice may not cross into it.
+        (ok crossed 1611 (materialized (forge (lean-fixture) (list (b1 125 5) (b1 142 128) (b1 143 128)))))
+        (is 1611 (vec-ref (srch/searchseg-terms crossed) 0) "hi" 1611 (vec-len (vec-ref (srch/searchseg-postings crossed) 0)) 0
+            1611 (vec-ref (srch/searchseg-doc-terms crossed) 0) nil))))
+)

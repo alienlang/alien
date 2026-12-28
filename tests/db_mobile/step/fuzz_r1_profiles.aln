@@ -1,0 +1,96 @@
+;;; Profile dispatch fixtures and checkpoint downgrade cases.
+
+(module step.fuzz_r1_profiles
+  (import db_mobile.proto :as pr)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.step_codec :as sc)
+  (import db_mobile.step_local :as loc)
+  (import db_mobile.step_core :as core)
+  (import db_mobile.step_search :as sstep)
+  (import db_mobile.step_full :as fstep)
+  (import step.fuzz_r1_fixtures)
+  (export c-call create-local-body test-profile-downgrade)
+
+  ;; True iff a profile step replied with exactly this status, whatever state it carried.
+  (def- status-is ((label str) (msg pr/Msg) (want i64)) -> bool
+    (chk label (and (fx>= want (sc/STATUS-OK)) (fx= (pr/msg-code msg) want))))
+  ;; Open a manifest by selecting its slot and beginning the open on the same profile.
+  (defmacro open-profile (call state man hid)
+    `(cdr (,call (car (,call ,state (pr/OP-OPEN-SELECT) (mv-list (pr/MvBytes ,man) (pr/MvBytes ""))))
+            (pr/OP-OPEN-BEGIN) (open-begin-body ,hid))))
+  ;; Run one ADMQ request with the selected profile's state and wire codec.
+  (defmacro profile-call (step state-out response-out st op body)
+    `(let ((out# (,step ,st (enc-req ,op ,body))))
+       (cons (,state-out out#) (dec-resp (,response-out out#)))))
+  ;; Dispatch an ADMQ request through the full profile.
+  (def- f-call ((st fstep/FullState) (op i64) (body pr/Mv)) -> (pair fstep/FullState pr/Msg)
+    (profile-call fstep/full-step-raw fstep/fullstepout-state fstep/fullstepout-resp st op body))
+  ;; Dispatch through the search profile.
+  (def- s-call ((st sstep/SearchState) (op i64) (body pr/Mv)) -> (pair sstep/SearchState pr/Msg)
+    (profile-call sstep/search-step-raw sstep/searchstepout-state sstep/searchstepout-resp st op body))
+  ;; Dispatch through the core profile.
+  (def c-call ((st core/CoreState) (op i64) (body pr/Mv)) -> (pair core/CoreState pr/Msg)
+    (profile-call core/core-step-raw core/stepout-state core/stepout-resp st op body))
+  ;; Dispatch through the local profile.
+  (def- l-call ((st loc/LocalState) (op i64) (body pr/Mv)) -> (pair loc/LocalState pr/Msg)
+    (profile-call loc/local-step-raw loc/local-stepout-state loc/local-stepout-resp st op body))
+  ;; Build a sample local-only notes table OP-CREATE body (gran = 0 so local profile can reopen after downgrade!).
+  (def create-local-body () -> pr/Mv
+    (let* ((col (lambda ((id i64) (name str) (ty i64) (lim i64)) -> pr/Mv
+                     (mv-list (pr/MvInt id) (pr/MvStr name) (pr/MvInt ty) (pr/MvBool nil)
+                                     (pr/MvBool (fx> lim 0)) (pr/MvInt lim) (pr/MvBool nil) (pr/MvInt 0) (pr/MvInt 0))))
+           (tbl (mv-list (pr/MvInt 1) (pr/MvStr "notes") (pr/MvInt 1) (pr/MvStr "id") (pr/MvInt 0) (pr/MvInt 0)
+                                (mv-list (col 1 "id" 0 0) (col 2 "title" 3 256)))))
+      (mv-list (mv-list tbl) (pr/MvInt 1) (pr/MvInt (sg/DUR-MODE-FULL)) (pr/MvInt (sg/DUR-CLASS-TERM))
+                      (pr/MvInt 16777216) (pr/MvInt 1048576) (pr/MvInt 7) (pr/MvBytes "salt0001") (pr/MvInt 1))))
+  ;; Encode and begin a checkpoint. Publishing is optional for the final downgrade probe.
+  (def- downgrade-checkpoint ((st fstep/FullState) (id i64) (publish bool)) -> (pair fstep/FullState str)
+    (let* ((ck (f-call st (pr/OP-MAINTAIN) (mv-list (pr/MvInt 1) (pr/MvInt id) (pr/MvInt 67108864))))
+           (man (list-bytes (cdr ck) 4)))
+      (cons (if publish
+              (car (f-call (car (f-call (car ck) (pr/OP-WRITTEN) (pr/MvNull)))
+                           (pr/OP-MANIFEST-PUBLISHED) (mv-list (pr/MvInt (fx+ id 1)))))
+              (car ck))
+            man)))
+  ;; Build an OP-OPEN-BEGIN body for downgrade probe against a selected manifest.
+  (def- open-begin-body ((hid i64)) -> pr/Mv
+    (mv-list (pr/MvInt 1) (pr/MvBool nil) (pr/MvBool t) (pr/MvInt (sg/DUR-CLASS-TERM)) (pr/MvInt 67108864)
+                    (pr/MvInt 1048576) (pr/MvInt hid)))
+
+  ;; Verify full -> drop vector + checkpoint -> search succeeds (core/local fail) -> drop search + checkpoint ->
+  ;; core AND local both succeed!
+  (def test-profile-downgrade () -> bool
+    (let* ((f0 (fstep/full-state-new (pr/ADMP-MAX-HEAP-BYTES)))
+           (f1 (car (f-call f0 (pr/OP-CREATE) (create-local-body))))
+           ;; Register search index on table 1 (act 10: [10, tid, dv, [[col-idx, weight]], rank-has, rank-col, rank-desc]).
+           (sf1 (mv-list (mv-list (pr/MvInt 1) (pr/MvReal 1.0))))
+           (r-sr (f-call f1 (pr/OP-MAINTAIN)
+                         (mv-list (pr/MvInt 10) (pr/MvInt 1) (pr/MvInt 1) sf1 (pr/MvBool nil) (pr/MvInt 0)
+                                         (pr/MvBool nil))))
+           ;; Register vector index sid=2 (act 20: [20, sid, tid, dim, max-bytes, metric]).
+           (r-vr (f-call (car r-sr) (pr/OP-MAINTAIN)
+                         (mv-list (pr/MvInt 20) (pr/MvInt 2) (pr/MvInt 1) (pr/MvInt 4) (pr/MvInt 4194304)
+                                         (pr/MvInt 1))))
+           ;; The first checkpoint still requires the full profile.
+           (heap (pr/ADMP-MAX-HEAP-BYTES)) (search (sc/PROFILE-SEARCH)) (core (sc/PROFILE-CORE))
+           (ck1 (downgrade-checkpoint (car r-vr) 1 t)) (man1 (cdr ck1))
+           (s-rej1 (open-profile s-call (sstep/search-state-new search heap) man1 2))
+           (c-rej1 (open-profile c-call (core/core-state-new core heap) man1 3))
+           (l-rej1 (open-profile l-call (loc/local-state-new heap) man1 4))
+           ;; Drop vector (27), then search (15), checkpointing after each removal.
+           (f3 (car (f-call (car ck1) (pr/OP-MAINTAIN) (mv-list (pr/MvInt 27) (pr/MvInt 2)))))
+           (ck2 (downgrade-checkpoint f3 2 t)) (man2 (cdr ck2))
+           (s-ok2 (open-profile s-call (sstep/search-state-new search heap) man2 5))
+           (c-rej2 (open-profile c-call (core/core-state-new core heap) man2 6))
+           (l-rej2 (open-profile l-call (loc/local-state-new heap) man2 7))
+           (f5 (car (f-call (car ck2) (pr/OP-MAINTAIN) (mv-list (pr/MvInt 15) (pr/MvInt 1)))))
+           (man3 (cdr (downgrade-checkpoint f5 3 nil)))
+           (c-ok3 (open-profile c-call (core/core-state-new core heap) man3 8))
+           (l-ok3 (open-profile l-call (loc/local-state-new heap) man3 9)))
+      (let ((ok (sc/STATUS-OK)) (refused (sc/STATUS-UNSUPPORTED-PROFILE)))
+        (and (status-is "dg-reg-sr" (cdr r-sr) ok) (status-is "dg-reg-vr" (cdr r-vr) ok)
+             (status-is "dg-man1-s-rej" s-rej1 refused) (status-is "dg-man1-c-rej" c-rej1 refused)
+             (status-is "dg-man1-l-rej" l-rej1 refused) (status-is "dg-man2-s-ok" s-ok2 ok)
+             (status-is "dg-man2-c-rej" c-rej2 refused) (status-is "dg-man2-l-rej" l-rej2 refused)
+             (status-is "dg-man3-c-ok" c-ok3 ok) (status-is "dg-man3-l-ok" l-ok3 ok)))))
+)

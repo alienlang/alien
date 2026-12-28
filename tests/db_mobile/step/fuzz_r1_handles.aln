@@ -1,0 +1,118 @@
+;;; R1 handle rooting, isolation and shell response cases.
+
+(module step.fuzz_r1_handles
+  (import db_mobile.proto :as pr)
+  (import db_mobile.ffi_slot :as sl)
+  (import db_mobile.ffi_lib :as flib)
+  (import db_mobile.step_local :as loc)
+  (import step.fuzz_r1_fixtures)
+  (export test-r1-handle-primitives test-r1-db-shell-isolation test-slot-commit-short-response)
+
+  ;; Allocate temporary heap garbage to force minor and major GC collections (especially under --gc-size 64K).
+  (def- gc-churn ((n i64) (acc i64)) -> i64
+    (if (fx<= n 0) acc
+      (let* ((s (cat "churn-payload-" (if (fx= (fxand n 1) 0) "even-0123456789abcdef" "odd-fedcba9876543210")))
+             (v (vec n s (cons n (cons s nil)))) (m (put (put (map) "k1" v) "k2" s)))
+        (gc-churn (fx- n 1) (fx+ acc (len (get m "k2")))))))
+  ;; A handle graph combines a string and a separate list allocation.
+  (def- handle-value ((id str) (nums (list i64))) -> (map str any)
+    (put (put (map) "id" id) "nums" nums))
+
+  ;; Verify R1 per-thread handle primitives: multi-handle isolation, GC rooting across churn, poison, free,
+  ;; stale token rejection after slot reuse, and with-arena dirty-marking.
+  (def test-r1-handle-primitives () -> bool !ffi
+    (let* ((g1 (handle-value "handle-one" (list 10 20 30)))
+           (g2 (handle-value "handle-two" (list 40 50 60)))
+           (g3 (handle-value "handle-three" (list 70 80 90))) (h1 (ffi-handle-new g1))
+           (h2 (ffi-handle-new g2)) (h3 (ffi-handle-new g3))
+           (ok-alloc (and (fx> h1 0) (fx> h2 0) (fx> h3 0) (not (fx= h1 h2)) (not (fx= h2 h3)) (not (fx= h1 h3))))
+           (ok-vp0 (all-of (list (cons h1 1) (cons h2 1) (cons h3 1) (cons 0 0) (cons -5 0) (cons 999999 0))
+                     (lambda (row) (fx= (ffi-handle-valid-p (car row)) (cdr row)))))
+           ;; Force heavy GC churn across all 3 live handle graphs!
+           (_c1 (gc-churn 2500 0)) (r1 (ffi-handle-get h1)) (r2 (ffi-handle-get h2)) (r3 (ffi-handle-get h3))
+           (ok-gc1 (and (equal r1 g1) (equal r2 g2) (equal r3 g3)))
+           ;; Update h2 inside with-arena to verify arena-dirty marking preserves stored graph after arena exit + GC!
+           (g2-new (with-arena (let ((ar-val (handle-value "arena-updated-h2" (list 101 202 303))))
+                                 (ffi-handle-set h2 ar-val)
+                                 "done"))) (_c2 (gc-churn 2500 0))
+           (ok-arena (and (equal g2-new "done") (equal (get (ffi-handle-get h2) "id") "arena-updated-h2")
+                          (equal (get (ffi-handle-get h2) "nums") (list 101 202 303))))
+           ;; Verify take/put busy state: while taken, valid-p == 2, reentrant take/get/set/free all fail closed,
+           ;; payload stays GC-rooted across churn, and put commits + returns handle to idle (valid-p == 1).
+           (t2 (ffi-handle-take h2)) (_cb (gc-churn 1500 0))
+           (ok-busy (and (equal (get t2 "id") "arena-updated-h2") (fx= (ffi-handle-valid-p h2) 2)
+                         (null (ffi-handle-take h2)) (null (ffi-handle-get h2)) (fx= (ffi-handle-set h2 g1) 0)
+                         (fx= (ffi-handle-free h2) 0) (fx= (ffi-handle-valid-p h3) 1)))
+           (g2-put (handle-value "put-updated-h2" (list 7 8 9)))
+           (ok-put (and (fx= (ffi-handle-put h2 g2-put) 1) (fx= (ffi-handle-put h2 g2-put) 0)
+                        (fx= (ffi-handle-valid-p h2) 1) (equal (get (ffi-handle-get h2) "id") "put-updated-h2")))
+           ;; Poison h1: h1 must fail closed (-1), drop its value, while h2 and h3 keep working!
+           (ok-p1 (fx= (ffi-handle-poison h1) 1)) (_c3 (gc-churn 1500 0))
+           (ok-pois-iso (and (fx= (ffi-handle-valid-p h1) -1) (null (ffi-handle-get h1)) (null (ffi-handle-take h1))
+                             (fx= (ffi-handle-set h1 g1) 0) (fx= (ffi-handle-put h1 g1) 0)
+                             (fx= (ffi-handle-valid-p h2) 1) (fx= (ffi-handle-valid-p h3) 1)
+                             (equal (get (ffi-handle-get h2) "id") "put-updated-h2") (equal (ffi-handle-get h3) g3)))
+           ;; Free poisoned h1, verify double-free rejected, then allocate h4 (reuses slot 0 with bumped generation!).
+           (ok-f1 (fx= (ffi-handle-free h1) 1)) (ok-df1 (fx= (ffi-handle-free h1) 0))
+           (h4 (ffi-handle-new (put (map) "id" "reused-slot"))) (_c4 (gc-churn 1500 0))
+           (ok-reuse (and (fx> h4 0) (not (fx= h4 h1)) (fx= (ffi-handle-valid-p h1) 0) (null (ffi-handle-get h1))
+                          (fx= (ffi-handle-set h1 g1) 0) (fx= (ffi-handle-poison h1) 0) (fx= (ffi-handle-free h1) 0)
+                          (fx= (ffi-handle-valid-p h4) 1) (equal (get (ffi-handle-get h4) "id") "reused-slot")))
+           ;; Clean up all remaining handles.
+           (ok-clean (and (fx= (ffi-handle-free h2) 1) (fx= (ffi-handle-free h3) 1) (fx= (ffi-handle-free h4) 1))))
+      (and (chk "r1-alloc" ok-alloc) (chk "r1-vp0" ok-vp0)
+           (chk "r1-gc1" ok-gc1) (chk "r1-arena" ok-arena)
+           (chk "r1-busy" ok-busy) (chk "r1-put" ok-put) (chk "r1-p1" ok-p1)
+           (chk "r1-pois-iso" ok-pois-iso) (chk "r1-f1" ok-f1)
+           (chk "r1-df1" ok-df1) (chk "r1-reuse" ok-reuse)
+           (chk "r1-clean" ok-clean))))
+  ;; Step adapter bridging LocalState to flib/r1-adm-step.
+  (def- local-step-cb ((st loc/LocalState) (raw str)) -> (pair loc/LocalState (pair str bool))
+    (let ((o (loc/local-step-raw st raw)))
+      (cons (loc/local-stepout-state o) (cons (loc/local-stepout-resp o) (loc/local-stepout-poisoned o)))))
+  ;; Write a request, then send it through the local-profile ABI callback.
+  (def- local-send ((h i64) (qbuf int) (req str)) -> i64 !ffi
+    (ffi-write-bytes qbuf (len req) req)
+    (flib/r1-adm-step h qbuf (len req) local-step-cb))
+
+  ;; Verify end-to-end R1 C-ABI shell (r1-adm-open/step/read/close) across 2 concurrent DB handles + poison isolation.
+  (def test-r1-db-shell-isolation () -> bool !ffi
+    (let* ((req-stats (ok-str (pr/admq-encode (pr/OP-STATS) (pr/MvNull))))
+           (req-pf (ok-str (pr/admq-encode (pr/OP-PERSIST-FAILED) (pr/MvNull)))) (qbuf (ffi-alloc-buf 4096))
+           (rbuf (ffi-alloc-buf 4096)) (h1 (flib/r1-adm-open (loc/local-state-new (pr/ADMP-MAX-HEAP-BYTES))))
+           (h2 (flib/r1-adm-open (loc/local-state-new (pr/ADMP-MAX-HEAP-BYTES))))
+           ;; Idle read returns ADM-ABI-ERR-NO-RESP (-5).
+           (r-idle (flib/r1-adm-read h1 rbuf 4096))
+           ;; Step h1 with OP-STATS, verify short-read returns -rlen, then full read succeeds.
+           (s1 (local-send h1 qbuf req-stats))
+           (s1-dup (flib/r1-adm-step h1 qbuf (len req-stats) local-step-cb)) (r1-short (flib/r1-adm-read h1 rbuf 4))
+           (r1-full (flib/r1-adm-read h1 rbuf 4096))
+           ;; Force GC between calls on h1 and h2.
+           (_c (gc-churn 1500 0))
+           ;; Poison h1 via OP-PERSIST-FAILED; consume its response -> h1 transitions to poisoned!
+           (sp1 (local-send h1 qbuf req-pf))
+           (rp1 (flib/r1-adm-read h1 rbuf 4096))
+           ;; Subsequent step on poisoned h1 MUST fail closed with ADM-ABI-ERR-POISONED (-7)!
+           (s1-pois (local-send h1 qbuf req-stats))
+           ;; Meanwhile h2 MUST continue serving OP-STATS cleanly!
+           (s2 (flib/r1-adm-step h2 qbuf (len req-stats) local-step-cb)) (r2 (flib/r1-adm-read h2 rbuf 4096))
+           ;; Out-of-i61 handle returns ADM-ABI-ERR-RANGE (-4); close h1 (poisoned) + h2 (idle) succeeds; double-close -> -1.
+           (r-oob (flib/r1-adm-close 4611686018427387904)) (c1 (flib/r1-adm-close h1)) (c1-dup (flib/r1-adm-close h1))
+           (c2 (flib/r1-adm-close h2)) (_f1 (ffi-free-buf qbuf 4096)) (_f2 (ffi-free-buf rbuf 4096)))
+      (and (chk "r1db-open" (and (fx> h1 0) (fx> h2 0) (not (fx= h1 h2))))
+           (chk "r1db-idle" (fx= r-idle (sl/ADM-ABI-ERR-NO-RESP)))
+           (chk "r1db-s1" (fx> s1 20)) (chk "r1db-dup" (fx= s1-dup (sl/ADM-ABI-ERR-RESP-PENDING)))
+           (chk "r1db-short" (fx= r1-short (fx- 0 s1))) (chk "r1db-full" (fx= r1-full s1))
+           (chk "r1db-pf" (and (fx> sp1 20) (fx= rp1 sp1)))
+           (chk "r1db-pois" (fx= s1-pois (sl/ADM-ABI-ERR-POISONED)))
+           (chk "r1db-h2-live" (and (fx> s2 20) (fx= r2 s2)))
+           (chk "r1db-oob" (fx= r-oob (sl/ADM-ABI-ERR-RANGE)))
+           (chk "r1db-close" (and (fx= c1 0) (fx= c1-dup (sl/ADM-ABI-ERR-BAD-HANDLE)) (fx= c2 0))))))
+  ;; A response one byte short of the minimum ADMR envelope must poison the handle in the returned table.
+  (def test-slot-commit-short-response () -> bool
+    (let* ((opened (sl/ffi-table-open (sl/ffi-table-empty 1) 0)) (h (cdr opened))
+           (commit (sl/ffi-table-commit-exec (car opened) h 0 "01234567890123456789" nil))
+           (after (sl/ffi-table-get-for-exec (car commit) h)))
+      (and (chk "ffi-slot-commit-short-response" (fx= (cdr commit) (sl/ADM-ABI-ERR-POISONED)))
+           (chk "ffi-slot-short-response-poisoned-handle" (fx= (car after) (sl/ADM-ABI-ERR-POISONED))))))
+)

@@ -1,0 +1,60 @@
+;;; UTF-8 and ADMQ linearity and ADML bound cases.
+
+(module step.fuzz_r1_linearity
+  (import result :as res)
+  (import db_mobile.scalar :as dsc)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.log :as lg)
+  (import step.fuzz_r1_fixtures)
+  (export test-utf8-range-linearity)
+
+  ;; Validate interior slice raw[0..slen) k times via dsc/dbm-utf8-range-p (tail-recursive).
+  (def- scan-utf8-prefix-slice ((raw str) (slen i64) (k i64)) -> bool
+    (cond ((fx<= k 0) t) ((dsc/dbm-utf8-range-p raw 0 slen) (scan-utf8-prefix-slice raw slen (fx- k 1))) (t nil)))
+  ;; Take the minimum elapsed ns across reps runs of a check (-1 if any run fails).
+  (def- min-ns ((check (fn () bool)) (reps i64) (best i64)) -> i64 !io
+    (if (fx<= reps 0) best
+      (let* ((t0 (sys-time-ns)) (ok (check)) (dt (fx- (sys-time-ns) t0)))
+        (if (not ok) -1 (min-ns check (fx- reps 1) (if (or (fx< best 0) (fx< dt best)) dt best))))))
+  ;; Time k interior-slice validations of raw[0..len(chunk)) followed by k*8 pure-ASCII tail bytes (min of 5 runs).
+  (def- time-utf8-slices-ns ((chunk str) (k i64)) -> i64 !io
+    (let* ((st (len chunk)) (tail (repeat-chunk-loop "aaaaaaaa" k (strbuf-new (fx* k 8)))) (raw (cat chunk tail)))
+      (min-ns (lambda () (scan-utf8-prefix-slice raw st k)) 5 -1)))
+  ;; Build the uniform payload used only to measure ADMQ pre-scan scaling.
+  (def- ascii-request ((n i64)) -> str
+    (ok-str (pr/admq-encode (pr/OP-WRITE) (pr/MvList (vec-make n (pr/MvStr "abcd"))))))
+  ;; Record the same small and large sample sizes for every UTF-8 fixture.
+  (def- time-pair ((chunk str)) -> (pair i64 i64) !io
+    (cons (time-utf8-slices-ns chunk 4000) (time-utf8-slices-ns chunk 16000)))
+  ;; Require two successful measurements and the original noise floor or scaling bound.
+  (def- linear-p ((label str) (times (pair i64 i64)) (factor i64)) -> bool
+    (let ((small (car times)) (large (cdr times)))
+      (chk label (and (fx>= small 0) (fx>= large 0)
+                      (or (fx< large 1500000) (fx< large (fx* small factor)))))))
+  ;; Probe an empty scan with a fixed first LSN, required frontier and torn-tail policy.
+  (def- scan-end0-msg ((first i64) (required i64) (torn bool)) -> str
+    (let ((hdr (ok-str (lg/adml-header-encode 1 "12345678" first))))
+      (match (lg/adml-scan hdr 1 "12345678" first 0 required 0 torn 16)
+        ((res/Err e) (lg/log-err-msg e)) ((res/Ok _) ""))))
+
+  ;; Guard strict O(N) linearity of dbm-utf8-range-p (ASCII, 2B, 3B, and 4B prefixes) and admq-decode.
+  (def test-utf8-range-linearity () -> bool !io
+    (let* ((c-asc "abcdefgh") (c-2b (cat (bytes-byte 195) (bytes-byte 169) "abcdef"))
+           (c-3b (cat (bytes-byte 226) (bytes-byte 130) (bytes-byte 172) "abcde"))
+           (c-4b (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128) "abcd"))
+           ;; 4x input size (4k -> 16k slices, 32 KiB -> 128 KiB): O(N) is ~4x (< 9x), O(N^2) is ~15-16x (> 10 ms).
+           (asc (time-pair c-asc)) (two (time-pair c-2b)) (three (time-pair c-3b)) (four (time-pair c-4b))
+           ;; ADMQ wire pre-scan linearity on 4k vs 16k short ASCII strings (min of 5 runs; O(N) ~4x, O(N^2) ~11-16x):
+           (e1 (ascii-request 4000))
+           (e2 (ascii-request 16000))
+           (dt1 (min-ns (lambda () (ok-with (pr/admq-decode e1 (pr/ADMP-MAX-HEAP-BYTES)) (lambda (_) t))) 5 -1))
+           (dt2 (min-ns (lambda () (ok-with (pr/admq-decode e2 (pr/ADMP-MAX-HEAP-BYTES)) (lambda (_) t))) 5 -1))
+           ;; Pin adml-scan end = 0 bound rejections (first-lsn >= 2 and first-lsn = 1 with required = 1):
+           (adml-end0-msg (scan-end0-msg 10 0 t))
+           (adml-req1-msg (scan-end0-msg 1 1 nil)))
+      (and (linear-p "utf8-lin-asc-ok" asc 9) (linear-p "utf8-lin-2b-ok" two 9)
+           (linear-p "utf8-lin-3b-ok" three 9) (linear-p "utf8-lin-4b-ok" four 9)
+           (linear-p "admq-lin-ok" (cons dt1 dt2) 8)
+           (chk "adml-end0-before-first" (equal adml-end0-msg "adml: bad bounds: end before the first LSN"))
+           (chk "adml-end0-below-req" (equal adml-req1-msg "adml: bad bounds: end below the required LSN")))))
+)
