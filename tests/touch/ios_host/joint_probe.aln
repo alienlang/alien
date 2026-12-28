@@ -1,0 +1,87 @@
+;;; tests/touch/ios_host/joint_probe.aln -- The joined UIKit host against AMUIKitHost.m, over whole pages.
+;;;
+;;; - joint_expected.aln has one number for each step of the story and for each random run. This same probe printed them when it was linked with
+;;;   the Objective-C host, compiled for Linux over the same double. A number stands for the text of joint_script.aln.
+;;; - HOST_CASE=folds prints the numbers, HOST_CASE=story the text of the story, and HOST_CASE=seed-N the text of random run N.
+;;; - The numbers leave out where the hosts differ on purpose: a sheet has the page's light or dark style and another delegate class, a push
+;;;   without a transition does not lay out at once, and a picture view that never had a picture does not get nil.
+
+(import objc_rt :as o)
+(import probe_kit :as k)
+(import objc_blocks :as ob)
+(import joint_script :as j)
+(import joint_text :as t0)
+(import joint_expected :as want)
+
+;; The start of the next step in the text of a story, or its end.
+(def- next-step ((x str) (i i64)) -> i64 (cond ((fx>= i (len x)) (len x)) ((t0/starts-p x i "= ") i) (t (next-step x (fx+ (t0/line-end x i) 1)))))
+
+;; ---- Runs ----
+
+(def- pooled ((body (fn (int) i64 !ffi))) -> i64 !ffi (let* ((pool (o/pool-push)) (c (j/boot t)) (_t (j/text-now)) (r (body c))) (j/end! c) (o/pool-pop pool) (j/settle) (j/text-now) r))
+;; Each step of the story by its number.
+(def- story ((print-p bool)) -> i64 !ffi
+  (pooled (lambda ((c int)) -> i64 (progn (j/story! c) (steps (j/text-now) 0 0 print-p)))))
+(def- steps ((x str) (i i64) (n i64) (print-p bool)) -> i64 !ffi
+  (if (fx>= i (len x)) (k/check (cat "the story has " (str n) " steps") (fx= n (len (want/story))))
+    (let* ((e (next-step x (fx+ (t0/line-end x i) 1))) (got (t0/fold (sub x i e))) (name (sub x i (t0/line-end x i))))
+      (if print-p (o/log (cat "fold " (str got))) nil)
+      (fx+ (if (or print-p (>= n (len (want/story)))) 0 (k/check (cat "step differs from Objective-C: " name) (fx= got (at (want/story) n)))) (steps x e (fx+ n 1) print-p)))))
+(def- seed ((i i64)) -> i64 !ffi (pooled (lambda ((c int)) -> i64 (progn (j/random! c i 200 t (lambda ((n i64)) -> bool t)) (t0/fold (j/text-now))))))
+(def- seeds ((i i64) (print-p bool)) -> i64 !ffi
+  (if (fx> i 24) 0
+    (let ((got (seed i)))
+      (if print-p (o/log (cat "fold " (str got))) nil)
+      (fx+ (if print-p 0 (k/check (cat "random run " (str i) " differs from Objective-C") (fx= got (at (want/runs) (fx- i 1))))) (seeds (fx+ i 1) print-p)))))
+
+;; ---- Where two parts meet ----
+
+(extern-c x-stack-block "x_stack_block" () -> c-ptr)
+(extern-c x-autorelease "objc_autorelease" ((o c-ptr)) -> c-ptr)
+(def- block ((f int) (context int)) -> int !ffi (ob/make-block (ob/block-descriptor (k/alloc 32)) (x-stack-block) f context))
+;; The app's create block gives the view that it was made for.
+(def- on-create ((b int) (kind int) (config int) (parent int) (emit int)) -> int !ffi (x-autorelease (k/retain (ffi-read-ptr b 32))))
+(def- label-of ((v int)) -> str !ffi (let ((x (k/word v "accessibilityLabel"))) (if (= x 0) "" (or (ffi-read-cstr (ffi-read-ptr (k/addr x) 48) 256) ""))))
+;; A hosted view that the app keeps has the node's label while it is hosted, and its own again once the controller has gone.
+(def- labels () -> i64 !ffi
+  (let* ((pool (o/pool-push)) (c (j/boot t)) (v (k/new "UIView")) (make (block (ffi-callback on-create ((b c-ptr) (k0 c-ptr) (f c-ptr) (p c-ptr) (e c-ptr)) -> c-ptr) v)))
+    (k/send-1 v "setAccessibilityLabel:" (o/nsstr "its own")) (o/msg-4 c "registerNativeViewKind:create:update:destroy:" (o/nsstr "map") make 0 0) (k/release make)
+    (j/create c 1 12) (j/root c 1) (j/text c 1 103 "the node's") (j/text c 1 108 "map")
+    (let* ((hosted (label-of v)) (again (progn (j/text c 1 103 "another") (label-of v))) (_e (j/end! c)) (_d (j/settle)) (after (label-of v)))
+      (o/pool-pop pool) (k/release v)
+      (k/total (list (k/check "a hosted view has the label of its node" (equal hosted "the node's")) (k/check "and a new label at once" (equal again "another"))
+                 (k/check (cat "and its own when the controller has gone, not " after) (equal after "its own")))))))
+;; Answers of an operation while message or allocation 1, 2 and so on fails, as text. After each one the operation works again.
+(def- failing ((kind i64) (n i64) (last i64) (body (fn () i64 !ffi))) -> str !ffi
+  (if (fx> n last) ""
+    (let* ((_a (k/arm kind n)) (rc (body)) (_z (k/arm 0 0)) (again (body))) (cat (str rc) (if (fx= again 0) " " "! ") (failing kind (fx+ n 1) last body)))))
+;; A text that UIKit can't measure answers AM_ERR_OOM, and its size stays unwritten: the engine would take a zero for good.
+(def- measures () -> i64 !ffi
+  (let* ((pool (o/pool-push)) (c (j/boot t)) (out (+ (k/area) 1000)) (got (failing 1 1 5 (lambda () -> i64 (progn (ffi-write-i64 out 0 0) (let ((rc (j/measure c (long 200) out))) (if (and (not (fx= rc 0)) (not (= (ffi-read-i64 out 0) 0))) 99 rc))))))
+         (rc (j/measure c "text" out)) (w (ffi-read-i32 out 0)) (h (ffi-read-i32 out 4)))
+    (j/end! c) (o/pool-pop pool) (j/settle)
+    (k/total (list (k/check (cat "measuring while a message fails answers " got) (equal got "0 0 -7 -7 -7 ")) (k/check (cat "a size of " (str w) " by " (str h)) (and (fx= rc 0) (fx= w 1600) (fx= h 448)))))))
+;; The app's block gets the config that comes with it, and a hosted view without memory answers AM_ERR_OOM. The first allocation is the text,
+;; which is empty then, as in Objective-C.
+(def- on-update ((b int) (view int) (config int)) -> bool !ffi (progn (ffi-write-ptr (k/area) 1000 (o/retain config)) t))
+(def- configs () -> i64 !ffi
+  (let* ((pool (o/pool-push)) (c (j/boot t)) (v (k/new "UIView")) (seen (+ (k/area) 1000)) (_z (ffi-write-i64 seen 0 0))
+         (make (block (ffi-callback on-create ((b c-ptr) (k0 c-ptr) (f c-ptr) (p c-ptr) (e c-ptr)) -> c-ptr) v))
+         (update (block (ffi-callback on-update ((b c-ptr) (v c-ptr) (f c-ptr)) -> void) v))
+         (_r (o/msg-4 c "registerNativeViewKind:create:update:destroy:" (o/nsstr "map") make update 0)) (_1 (j/create c 1 0)) (_2 (j/root c 1))
+         (_3 (j/create c 2 12)) (_4 (j/insert c 1 2 0)) (rc (j/text c 2 108 "map")) (up (j/text c 2 109 "{1}")) (x (ffi-read-ptr seen 0))
+         (config (if (= x 0) "" (or (ffi-read-cstr (ffi-read-ptr (k/addr x) 48) 16) "")))
+         (fails (lambda ((i i64)) -> i64 (let ((n (fx+ 10 i))) (j/create c n 12) (j/insert c 1 n 0) (k/arm 2 i) (let ((rc (j/text c n 108 "map"))) (k/arm 0 0) rc))))
+         (got (cat (str (fails 1)) " " (str (fails 2)) " " (str (fails 3)))) (again (fails 40)))
+    (k/release x) (k/release make) (k/release update) (j/end! c) (o/pool-pop pool) (k/release v) (j/settle)
+    (k/total (list (k/check (cat "an update gets its config, not '" config "'") (and (fx= rc 0) (fx= up 0) (equal config "{1}")))
+               (k/check (cat "a hosted view without memory answers " got) (and (equal got "0 -7 -7") (fx= again 0)))))))
+;; A text that is too long to be kept.
+(def- long ((n i64)) -> str (if (fx= n 0) "" (cat "w" (long (fx- n 1)))))
+(def- probe ((name int)) -> i64 !ffi
+  (let ((what (or (ffi-read-cstr name 16) "")))
+    (cond ((equal what "story") (pooled (lambda ((c int)) -> i64 (progn (j/story! c) (t0/print-lines (j/text-now) 0)))))
+          ((t0/starts-p what 0 "seed-")
+           (pooled (lambda ((c int)) -> i64 (progn (j/random! c (t0/digits what 5 0) 200 t (lambda ((i i64)) -> bool (progn (t0/print-lines (j/text-now) 0) (j/text-now) t))) 0))))
+          ((equal what "folds") (progn (story t) (seeds 1 t))) (t (k/total (list (story nil) (seeds 1 nil) (labels) (measures) (configs)))))))
+(export-c "host_probe" probe ((name c-ptr)) -> i32 :on-error 99)

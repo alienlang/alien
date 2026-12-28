@@ -1,0 +1,365 @@
+;;; tests/touch/ios_host/chrome_present_cases.aln -- What tint, chrome and presentation do, as text that a second host can repeat.
+;;;
+;;; - Each step does something and dumps the views, layers and controllers that it leaves. chrome_present_probe.aln compares the text.
+;;; - Only functions of probe_kit and host_api with a counterpart in the Objective-C host are used here, and no field of a record. So the same
+;;;   file ran against AMUIKitHost.m, and the text differs only where that is intended. See chrome_present_expected.aln.
+
+(module chrome_present_cases
+  (import host_api :as h)
+  (import probe_kit :as k)
+  (export run Item make-item item-n item-v node note dump show fresh-stack fault! control! stock-top authored! entry! window! role!)
+
+  (extern-c d-dump "double_dump" ((o c-ptr)) -> c-ptr)
+  (extern-c d-event "double_event" ((line c-str)) -> c-ptr)
+
+  ;; ---- Steps ----
+
+  (def note ((line str)) -> bool !ffi (progn (d-event line) t))
+  (def dump ((o int)) -> bool !ffi (progn (d-dump o) t))
+  (def- step ((name str)) -> bool !ffi (note (cat "= " name)))
+  ;; Words of the double: 0 failure mode, 1 hook of the presentation wrapper, 2 mock engine, 6 its answer. Word 10 is the view that image-source shows.
+  (def control! ((i i64) (x int)) -> bool !ffi (h/put! (+ (k/area) (fx+ 1920 (fx* 8 i))) x))
+  (def fault! ((name str)) -> bool !ffi
+    (let ((p (+ (k/area) 832)))
+      (ffi-memset p 0 64)
+      (if (fx= (len name) 0) (control! 0 0) (progn (ffi-write-bytes p (len name) name) (control! 0 p)))))
+
+  (def- engine ((s int)) -> int !ffi (h/part-c-state s 3))
+
+  ;; ---- Nodes ----
+
+  ;; A node with its view, which the node owns.
+  (struct Item (n int) (v int))
+  (def node ((s int) (id i64) (kind i64) (class str)) -> Item !ffi
+    (let* ((v (k/new class)) (_r (h/reserve s)) (n (h/node-new s id kind v))) (h/add s n) (h/mark s v id) (k/release v) (make-item n v)))
+  (def- in ((s int) (parent Item) (x Item)) -> Item !ffi (progn (h/link s (item-n parent) (item-n x)) x))
+  (def- bytes-at ((text str)) -> int !ffi (let ((p (+ (k/area) 700))) (if (fx= (len text) 0) p (progn (ffi-write-bytes p (len text) text) p))))
+  (def role! ((s int) (x Item) (role str)) -> i64 !ffi
+    (let* ((p (bytes-at role)) (o (h/string s p (len role))) (rc (h/chrome-role (item-n x) o p (len role)))) (k/release o) rc))
+  (def- object! ((x Item) (field i64) (o int)) -> bool !ffi (progn (h/set-node (item-n x) field o) (k/release o)))
+  (def- color! ((s int) (x Item) (rgba i64)) -> bool !ffi
+    (progn (h/set-prop (item-n x) 2 rgba) (object! x 4 (k/retain (h/color s rgba)))))
+
+  ;; ---- Roles ----
+
+  (def- roles () -> (vec str)
+    (vec "chrome:root" "chrome:nav" "chrome:tabbar" "chrome:glass_pill" "chrome:tab_active" "chrome:chip" "chrome:chip_active" "chrome:action_btn"
+      "chrome:fab"
+      "chrome:card" "chrome:heart_burst" "chrome:unknown"))
+  ;; Each role on a plain view, and on one that has a color, a border, a radius and clipping of its own. Then no role again.
+  (def- each-role ((s int) (i i64)) -> bool !ffi
+    (if (fx= i 12) t
+      (let* ((r (at (roles) i)) (a (node s (fx+ 100 i) 0 "UIView")) (b (node s (fx+ 200 i) 0 "UIView")))
+        (step r)
+        (k/set-rect (item-v a) "setBounds:" 0.0 0.0 300.0 48.0) (k/set-rect (item-v b) "setBounds:" 5.0 6.0 199.0 43.0)
+        (own-look b)
+        (note (cat "rc " (str (role! s a r)) " " (str (role! s b r)) " again " (str (role! s a r)))) (dump (item-v a)) (dump (item-v b))
+        (note (cat "clear " (str (h/chrome-clear (item-n a))) " " (str (h/chrome-clear (item-n b))) " again " (str (h/chrome-clear (item-n b)))))
+        (if (fx= i 2) (progn (dump (item-v a)) (part-look s)) t) (dump (item-v b))
+        (each-role s (fx+ i 1)))))
+  ;; A radius alone, and a border alone.
+  (def- part-look ((s int)) -> bool !ffi
+    (let* ((a (node s 90 0 "UIView")) (b (node s 91 0 "UIView")))
+      (h/set-prop (item-n a) 5 40) (h/set-prop (item-n b) 6 24) (h/set-prop (item-n b) 7 1432778632)
+      (role! s a "chrome:fab") (role! s b "chrome:fab") (h/chrome-clear (item-n a)) (h/chrome-clear (item-n b)) (dump (item-v a)) (dump (item-v b))))
+  (def- own-look ((x Item)) -> bool !ffi
+    (progn (h/set-prop (item-n x) 1 287454020) (h/set-prop (item-n x) 5 40) (h/set-prop (item-n x) 6 24) (h/set-prop (item-n x) 7 1432778632)
+      (h/set-node (item-n x) 1 1) t))
+  ;; Chrome bars against the safe area, small and large, and when the view changes afterwards.
+  (def- bar-sizes ((s int) (view int)) -> bool !ffi
+    (let* ((nav (node s 120 0 "UIView")) (tab (node s 121 0 "UIView")) (pill (node s 122 0 "UIView")))
+      (step "bars follow bounds and safe area")
+      (safe! view 47.0 9.0 34.0 7.0)
+      (size! nav 390.0 56.0) (size! tab 390.0 83.0) (size! pill 120.0 40.0) (k/set-prop (k/send (item-v pill) "layer") "cornerRadius" 13.0)
+      (role! s nav "chrome:nav") (role! s tab "chrome:tabbar") (role! s pill "chrome:glass_pill")
+      (dump (item-v nav)) (dump (item-v tab)) (dump (item-v pill))
+      (safe! view 20.0 0.0 21.0 0.0) (size! nav 820.0 44.0) (size! tab 199.0 83.0) (size! pill 60.0 20.0)
+      (h/chrome-sync (item-n nav)) (h/chrome-sync (item-n tab)) (h/chrome-sync (item-n pill))
+      (dump (item-v nav)) (dump (item-v tab)) (dump (item-v pill))
+      (role! s nav "chrome:glass_pill") (dump (item-v nav))))
+  (def- size! ((x Item) (w f64) (h0 f64)) -> bool !ffi (progn (k/set-rect (item-v x) "setBounds:" 0.0 0.0 w h0) t))
+  (def- safe! ((view int) (top f64) (left f64) (bottom f64) (right f64)) -> bool !ffi
+    (progn (k/set-rect view "setSafeAreaInsets:" top left bottom right) t))
+
+  ;; ---- Tint ----
+
+  ;; A tab with text, a title, an icon, a photo, a field, a nested chip and views that the app made. The chip keeps its own tint.
+  (def- tints ((s int)) -> bool !ffi
+    (let* ((tab (node s 130 0 "UIView")) (text (in s tab (node s 131 4 "UILabel"))) (chip (in s tab (node s 132 0 "UIView")))
+           (inner (in s chip (node s 133 4 "UILabel")))
+           (button (in s tab (node s 134 5 "UIButton"))) (icon (in s tab (node s 135 7 "UIImageView")))
+           (photo (in s tab (node s 136 7 "UIImageView")))
+           (field (in s tab (node s 137 6 "UITextField"))) (host (in s tab (node s 138 12 "UIView"))) (app (k/new "UIView"))
+           (app-button (k/new "UIButton"))
+           (app-label (k/new "UILabel")) (app-image (k/new "UIImageView")) (in-button (k/new "UILabel")) (in-label (k/new "UILabel")))
+      (k/send-1 app-button "addSubview:" in-button) (k/send-1 app-label "addSubview:" in-label) (k/send-1 app "addSubview:" app-button)
+      (k/send-1 app "addSubview:" app-label) (k/send-1 (item-v host) "addSubview:" app) (k/send-1 app "addSubview:" app-image)
+      (k/release app) (k/release app-button) (k/release app-label) (k/release app-image) (k/release in-button) (k/release in-label)
+      (h/set-node (item-n icon) 0 1)
+      (color! s text 4278190335) (color! s button 16711935) (color! s icon 65535) (color! s field 2155905279)
+      (step "a chip inside a tab") (role! s chip "chrome:chip_active") (dump (item-v tab))
+      (step "the tab tints all but the chip") (role! s tab "chrome:tab_active") (dump (item-v tab))
+      (step "a new color of a node under a tint")
+      (note (cat "slots" (foreground text 0) (foreground button 0) (foreground icon 0) (foreground photo 0) (foreground field 0) (foreground inner 0)
+              (foreground tab 0)))
+      (dump (item-v tab))
+      ;; Text that comes after the role gets its tint with the next frame, but only once.
+      (step "a frame tints once more")
+      (let ((late (in s tab (node s 139 4 "UILabel"))))
+        (h/chrome-sync (item-n tab)) (dump (item-v late)) (k/send-1 (item-v late) "setTextColor:" 0) (h/chrome-sync (item-n tab)) (dump (item-v late))
+        (role! s tab "chrome:tab_active") (k/send-1 (item-v late) "setTextColor:" 0) (h/chrome-sync (item-n tab)) (dump (item-v late)))
+      (step "the chip inherits") (h/chrome-clear (item-n chip)) (dump (item-v chip))
+      (step "own colors come back") (h/chrome-clear (item-n tab)) (dump (item-v tab))
+      (note (cat "slots" (foreground text 0) (foreground button 2) (foreground icon 1) (foreground photo 2) (foreground photo 1)
+              (foreground field 1)))
+      (dump (item-v tab))
+      (step "a tint and a restore from outside") (role! s tab "chrome:tab_active") (k/send-1 (item-v photo) "setTintColor:" (h/color s 9))
+      (h/tint-apply (item-n photo)) (dump (item-v photo)) (h/chrome-clear (item-n tab))
+      (h/tint-apply (item-n inner)) (h/tint-restore (item-n photo)) (h/tint-restore (item-n tab)) (dump (item-v tab))
+      (step "tinted text, title and icon roots") (role! s text "chrome:tab_active") (role! s button "chrome:chip_active")
+      (role! s icon "chrome:tab_active") (dump (item-v tab))
+      (h/chrome-clear (item-n text)) (h/chrome-clear (item-n button)) (h/chrome-clear (item-n icon)) (dump (item-v tab))
+      (step "a restore under a tint, and text inside a button")
+      (let ((title (in s button (node s 80 4 "UILabel")))) (color! s title 16711935) (k/send-1 (item-v title) "setTextColor:" 0)
+        (role! s tab "chrome:tab_active") (h/tint-restore (item-n tab)) (dump (item-v tab)) (h/chrome-clear (item-n tab)))
+      (step "a role without a tint keeps the text, and lets a tint through")
+      (role! s text "chrome:fab") (dump (item-v text)) (h/chrome-clear (item-n text))
+      (role! s tab "chrome:tab_active") (role! s host "chrome:fab")
+      (let ((deep (in s host (node s 81 4 "UILabel")))) (h/tint-fg (item-n deep) 0 0) (dump (item-v deep)))
+      (h/chrome-clear (item-n host)) (h/chrome-clear (item-n tab)) t))
+  (def- foreground ((x Item) (mode i64)) -> str !ffi (cat " " (str (h/tint-fg (item-n x) 0 mode))))
+
+  ;; ---- Page color ----
+
+  (def- theme-line ((s int)) -> bool !ffi (note (cat "held back " (str (h/part-c-state s 0)))))
+  (def- themes ((s int) (c int)) -> bool !ffi
+    (let* ((many (k/alloc 320)) (page (node s 140 0 "UIView")) (card (node s 141 0 "UIView")) (chip (node s 142 0 "UIView")))
+      (h/chrome-theme (item-n page) 0) (k/drain) (more-cards! s many 0)
+      (step "a card on a light page") (role! s card "chrome:card") (dump (item-v card))
+      (role! s chip "chrome:chip") (k/send-1 (item-v chip) "setBackgroundColor:" (h/color s 5))
+      (step "a dark page") (h/set-prop (item-n page) 1 336860415) (note (cat "rc " (str (role! s page "chrome:root")))) (theme-line s)
+      (note (cat "ran " (str (k/drain)))) (theme-line s)
+      (dump c) (dump (item-v page)) (dump (item-v card)) (dump (item-v chip))
+      (step "the same page again") (note (cat "rc " (str (role! s page "chrome:root")))) (theme-line s) (note (cat "ran " (str (k/drain))))
+      (step "a card on a dark page") (h/chrome-clear (item-n card)) (role! s card "chrome:card") (dump (item-v card))
+      (step "a light page") (note (cat "rc " (str (h/chrome-theme (item-n page) 0)))) (theme-line s) (k/drain) (theme-line s) (dump c)
+      (dump (item-v page)) (dump (item-v card)) (dump (item-v chip))
+      (step "a light page by its color") (h/chrome-theme (item-n page) 1) (k/drain) (h/set-prop (item-n page) 1 -1) (h/chrome-clear (item-n page))
+      (role! s page "chrome:root") (k/drain) (dump c) (dump (item-v card))
+      (note (cat "dark cards " (str (dark-cards many 0)))) (h/chrome-theme (item-n page) 1) (k/drain)
+      (note (cat "dark cards " (str (dark-cards many 0)))) (h/chrome-theme (item-n page) 0) (k/drain)
+      (step "a page without a color") (role! s (node s 143 0 "UIView") "chrome:root") (note (cat "ran " (str (k/drain)))) (k/free many)))
+
+  ;; Forty cards, so that every bucket of the registry has one, with their views from address `at0` on.
+  (def- more-cards! ((s int) (at0 int) (i i64)) -> bool !ffi
+    (if (fx= i 40) t (let ((x (node s (fx+ 300 i) 0 "UIView"))) (h/put! (+ at0 (fx* 8 i)) (item-v x)) (role! s x "chrome:card")
+                       (more-cards! s at0 (fx+ i 1)))))
+  (def- dark-cards ((at0 int) (i i64)) -> i64 !ffi
+    (if (fx= i 40) 0 (fx+ (if (f64= (k/prop (k/send (ffi-read-ptr at0 (fx* 8 i)) "layer") "borderWidth" 0) 0.5) 1 0) (dark-cards at0 (fx+ i 1)))))
+
+  ;; The source of a covered image comes back. The hook stands for the image part, which sets the clipping of a photo.
+  (def- image-source ((n int) (p int) (text int) (len0 int)) -> int !ffi
+    (progn (note (cat "image source " (str p) " '" (if (= len0 0) "" (ffi-read-str text (f64->int (f64 len0)))) "'")) (h/set-node n 1 1)
+      (let ((v (ffi-read-ptr (k/area) 2000))) (if (= v 0) 0 (progn (note (cat "symbol gone " (if (= (k/word v "image") 0) "yes" "no")))
+                                                             (k/send-1 v "setImage:" v)))) 0))
+  (def- bursts ((s int)) -> bool !ffi
+    (let* ((heart (node s 150 7 "UIImageView")) (empty (node s 151 7 "UIImageView")) (box (node s 152 0 "UIView")))
+      (h/image-hook s (ffi-callback image-source ((n c-ptr) (p i64) (text c-ptr) (len0 i64)) -> i64))
+      (object! heart 5 (h/string s (bytes-at "photo-7") 7)) (h/set-node (item-n heart) 3 1002) (k/send-1 (item-v heart) "setImage:" (item-v box))
+      (step "a burst covers an image") (role! s heart "chrome:heart_burst") (role! s empty "chrome:heart_burst") (role! s box "chrome:heart_burst")
+      (dump (item-v heart)) (dump (item-v box))
+      (step "the image comes back, not its clipping") (k/send-1 (item-v heart) "setImage:" (item-v box)) (control! 10 (item-v heart))
+      (note (cat "rc " (str (h/chrome-clear (item-n heart))) " " (str (h/chrome-clear (item-n empty))) " " (str (h/chrome-clear (item-n box)))))
+      (k/send-1 (item-v heart) "setImage:" 0) (control! 10 0) (dump (item-v heart)) (dump (item-v empty))))
+
+  ;; ---- The stack ----
+
+  ;; Entry i: screen, root node, kind and title, in the 32 bytes of AmIosPresentation.
+  (def entry! ((i i64) (screen i64) (root i64) (kind i64) (title str)) -> bool !ffi
+    (let ((e (+ (k/area) (fx* i 32))) (p (+ (k/area) (fx+ 320 (fx* i 32)))))
+      (ffi-memset e 0 32) (ffi-write-i64 e 0 (+ screen (* root 4294967296))) (ffi-write-i64 e 8 kind)
+      (if (fx= (len title) 0) t (progn (ffi-write-bytes p (len title) title) (ffi-write-ptr e 16 p) (ffi-write-i64 e 24 (len title)) t))))
+  ;; Presents the first n entries, and dumps everything on the screen.
+  (def show ((s int) (n i64) (epoch i64)) -> bool !ffi
+    (let* ((c (h/controller s)) (rc (h/pres-show s (k/area) n epoch)))
+      (note (cat "rc " (str rc) " entries " (str (h/part-c-state s 1)) " sheets " (str (h/part-c-state s 2)) " tag "
+              (str (k/send c "topPresentationTag")) " epoch "
+              (str (k/send c "presentationEpoch")) " instance " (str (k/send c "activeInstanceId"))
+              (if (= (k/send c "topPresentationOverlay") 0) "" " overlay")
+              (if (= (k/send c "topPresentationSheet") 0) "" " sheet")))
+      (dump c)))
+  (def- settle ((s int)) -> bool !ffi (progn (note (cat "settled " (str (k/drain)))) (dump (h/controller s))))
+  (def fresh-stack ((s int)) -> bool !ffi (progn (h/pres-show s 0 0 0) (k/drain) (fault! "") t))
+  ;; The Back button of the top screen, and the bar.
+  (def stock-top ((s int)) -> int !ffi (child (child (k/send (h/controller s) "topPresentationOverlay") 1) 1))
+  (def- child ((view int) (i i64)) -> int !ffi (k/send-1 (k/send view "subviews") "objectAtIndex:" i))
+  ;; A nav screen that draws its own bar.
+  (def authored! ((s int) (x Item) (id i64)) -> bool !ffi (progn (role! s (in s x (node s id 0 "UIView")) "chrome:nav") t))
+  (def- moves! ((x Item) (tx i64)) -> bool !ffi (progn (h/set-prop (item-n x) 21 tx) (h/pres-transition (item-n x) tx) t))
+
+  (def- navs ((s int) (view int)) -> bool !ffi
+    (let* ((a (node s 31 0 "UIView")) (b (node s 32 0 "UIView")) (c (node s 33 0 "UIView")) (d (node s 34 0 "UIView")))
+      (safe! view 62.0 0.0 34.0 0.0)
+      (in s b (node s 37 0 "UIView")) (authored! s b 35) (h/set-prop (item-n b) 21 1) (h/set-prop (item-n c) 21 0) (role! s d "chrome:nav")
+      (entry! 0 70 31 1 "Inbox") (entry! 1 71 32 1 "Mail") (entry! 2 72 33 1 "") (entry! 3 268435455 34 1 "D")
+      (step "push a screen with a stock bar") (show s 1 19) (step "its shadow goes") (settle s)
+      (step "push a fade under an authored bar") (moves! a 5) (show s 2 20) (settle s)
+      (step "push without a transition") (show s 3 21) (step "push a root that is a bar") (show s 4 22) (settle s)
+      (step "pop a slide") (show s 3 23) (step "the snapshot goes") (settle s)
+      (step "pop without a transition") (show s 2 24) (step "pop a fade") (show s 1 25) (settle s)
+      (step "a new transition of a screen with a stock bar") (moves! a 2) (dump view)
+      (step "pop the last one with a parallax") (show s 0 26) (settle s)
+      (step "a new stack animates its last screen only") (show s 3 27) (settle s)
+      (step "another screen of the same depth") (entry! 2 73 34 1 "Other") (show s 3 28)
+      (step "a pop without a snapshot") (fault! "snapshot") (show s 2 29)
+      (step "reduce motion") (fault! "reduce-motion") (h/set-prop (item-n b) 21 2) (moves! b 2) (show s 1 30) (show s 2 31) (settle s) (fault! "")
+      (fresh-stack s)
+      (step "a slide moves the screen below, too") (in s a (node s 36 0 "UIView")) (moves! a 2) (moves! d 2) (entry! 1 74 34 1 "Own")
+      (entry! 2 72 33 1 "Stock") (moves! c 2) (show s 1 32) (settle s) (show s 2 33) (settle s)
+      (show s 3 34) (settle s)
+      (step "a pop puts the snapshot where the screen was") (k/set-rect (k/send (h/controller s) "topPresentationOverlay") "setFrame:" 3.0 4.0 380.0
+                                                              800.0) (show s 2 35) (settle s)
+      (step "a transition for an authored screen, and for a view that is none") (moves! d 7) (moves! (make-item (h/find s 36) 0) 9) (dump view)
+      (step "a pop leaves the tags of the kept screens") (h/set-prop (item-n a) 21 4) (h/set-prop (item-n d) 21 6) (show s 1 36)
+      (step "a push reads them again") (h/set-prop (item-n a) 21 3) (show s 2 37) (h/set-prop (item-n d) 21 8) (show s 3 38)
+      (step "a pop while the host is still") (h/pres-fixture s (engine s) (h/part-c-state s 4) 2 1) (show s 2 39) (settle s)
+      (h/pres-fixture s (engine s) (h/part-c-state s 4) 2 0) (fresh-stack s)
+      (step "a new stack slides in over the root view") (show s 2 40) (settle s)
+      (fresh-stack s)))
+  ;; A stock bar and the body below it, when the phone turns, and without a top inset.
+  (def- turns ((s int) (view int)) -> bool !ffi
+    (let* ((a (node s 41 0 "UIView")) (b (node s 42 0 "UIView")) (c (node s 43 0 "UIView")))
+      (authored! s b 44)
+      (h/pres-fixture s (engine s) (h/part-c-state s 4) 1 1)
+      (entry! 0 80 41 1 "Turn") (entry! 1 81 42 1 "") (entry! 2 82 43 3 "Alert")
+      (step "bars before the phone turns") (show s 2 40)
+      (step "after") (resize! view 820.0 390.0) (turned s view 0.0 62.0 21.0 62.0) (dump view)
+      (step "and back") (resize! view 390.0 820.0) (turned s view 62.0 0.0 34.0 0.0) (dump view)
+      (step "no room between the insets") (turned s view 62.0 200.0 900.0 200.0) (dump view)
+      (step "a little room, and a sliver of an inset") (turned s view 0.5 1.0 763.0 2.0) (dump view)
+      (step "three screens, two stock bars, moved bounds") (fresh-stack s) (safe! view 62.0 0.0 34.0 0.0) (entry! 1 83 45 1 "Second")
+      (entry! 2 81 42 1 "") (node s 45 0 "UIView") (h/pres-show s (k/area) 3 43) (show s 2 43)
+      (k/set-rect (k/send (h/controller s) "topPresentationOverlay") "setBounds:" 5.0 6.0 300.0 500.0) (turned s view 10.0 11.0 12.0 13.0) (dump view)
+      (h/pres-show s (k/area) 1 44) (dump view)
+      (step "an alert has no bar") (fresh-stack s) (safe! view 62.0 0.0 34.0 0.0) (entry! 0 82 43 3 "Alert") (show s 1 41)
+      (turned s view 0.0 0.0 0.0 0.0) (dump view)
+      (step "a stock bar without a top inset") (safe! view 0.0 5.0 34.0 6.0) (entry! 0 80 41 1 "Turn") (show s 1 42)
+      (fresh-stack s)))
+  (def- turned ((s int) (view int) (top f64) (left f64) (bottom f64) (right f64)) -> bool !ffi
+    (progn (safe! view top left bottom right) (h/pres-layout s top left bottom right) t))
+  (def- resize! ((view int) (w f64) (h0 f64)) -> bool !ffi
+    (progn (k/set-rect view "setBounds:" 0.0 0.0 w h0) (resize-kids! view w h0 0)))
+  ;; Autoresizing: every overlay fills the view.
+  (def- resize-kids! ((view int) (w f64) (h0 f64) (i i64)) -> bool !ffi
+    (let ((kids (k/send view "subviews")))
+      (if (>= i (k/send kids "count")) t (progn (k/set-rect (k/send-1 kids "objectAtIndex:" i) "setBounds:" 0.0 0.0 w h0)
+                                           (resize-kids! view w h0 (fx+ i 1))))))
+
+  (def- cards ((s int) (view int)) -> bool !ffi
+    (let* ((a (node s 51 0 "UIView")) (b (node s 52 0 "UIView")))
+      (h/pres-fixture s (engine s) (h/part-c-state s 4) 1 0)
+      (safe! view 62.0 0.0 34.0 0.0)
+      (step "a sheet card") (entry! 0 90 51 2 "Sheet") (show s 1 50) (settle s)
+      (step "an alert over it") (entry! 1 91 52 3 "Over it") (show s 2 51)
+      (step "the alert alone, with a bad title") (entry! 0 91 52 3 (bytes-concat (list "a" (bytes-byte 255)))) (show s 1 52)
+      (step "cards without motion") (fresh-stack s) (fault! "reduce-motion") (entry! 0 90 51 2 "") (show s 1 53) (fresh-stack s)
+      (step "no motion while the host is still") (h/pres-fixture s (engine s) (h/part-c-state s 4) 1 1) (entry! 0 91 52 3 "Still") (show s 1 54)
+      (fresh-stack s)
+      (step "a card whose content has a bar") (fault! "") (authored! s b 53) (entry! 0 91 52 3 "Bar") (show s 1 54) (fresh-stack s)
+      (step "cards on a tiny screen") (k/set-rect view "setBounds:" 3.0 4.0 39.0 90.0) (entry! 0 90 51 2 "S") (entry! 1 91 52 3 "A") (show s 2 55)
+      (k/set-rect view "setBounds:" 0.0 0.0 390.0 820.0)
+      (fresh-stack s)))
+
+  ;; ---- Native sheets ----
+
+  (def window! ((view int) (on bool)) -> bool !ffi (progn (k/send-1 view "setWindow:" (if on view 0)) t))
+  (def- sheets ((s int) (c int) (view int)) -> bool !ffi
+    (let* ((a (node s 61 0 "UIView")) (b (node s 62 0 "UIView")) (d (node s 63 0 "UIView")))
+      (h/pres-fixture s (engine s) (h/part-c-state s 4) 2 0)
+      (h/set-node (item-n a) 2 400) (h/set-node (item-n b) 2 80) (h/set-node (item-n d) 2 121) (h/set-prop (item-n a) 29 2)
+      (h/set-prop (item-n b) 29 1)
+      (entry! 0 95 61 2 "First") (entry! 1 96 62 2 "Second") (entry! 2 97 63 3 "Alert")
+      (step "no window, no native sheet") (show s 1 60) (fresh-stack s) (window! view t)
+      (step "a native sheet") (show s 1 61)
+      (step "a sheet on a sheet") (show s 2 62)
+      (step "the lower one alone again") (show s 1 63)
+      (step "none") (show s 0 64)
+      (step "two at once, an alert on them") (h/set-prop (item-n a) 29 0) (show s 3 65)
+      (step "three sheets, and the page turns dark under them") (entry! 2 97 63 2 "Third") (show s 3 65)
+      (h/chrome-theme (item-n (node s 64 0 "UIView")) 1) (k/drain) (dump c) (h/chrome-theme (h/find s 64) 0) (k/drain)
+      (step "a screen instead") (entry! 0 98 61 1 "Screen") (show s 1 66)
+      (step "a screen slides in over a sheet and the root view") (fresh-stack s) (h/set-prop (item-n b) 21 2) (entry! 0 95 61 2 "First")
+      (entry! 1 98 62 1 "Screen") (show s 2 66) (fresh-stack s)
+      (step "above what the app presents")
+      (let ((mine (k/new "UIViewController")))
+        (k/send-1 c "setPresentedViewController:" mine) (entry! 0 95 61 2 "First") (show s 1 67) (show s 0 68)
+        (k/send-1 c "setPresentedViewController:" 0) (k/release mine))
+      (step "a sheet of a page that has no color") (k/send-1 c "setOverrideUserInterfaceStyle:" 0) (show s 1 69) (fresh-stack s)
+      (k/send-1 c "setOverrideUserInterfaceStyle:" 1)
+      (step "without the system's custom heights") (fault! "no-native") (show s 1 69) (fresh-stack s)
+      (step "a legacy app") (h/pres-fixture s (engine s) (h/part-c-state s 4) 1 0) (show s 1 70) (fresh-stack s) (window! view nil)))
+
+  ;; ---- Dismissal ----
+
+  ;; Each tap or swipe asks the engine again: it may refuse, and the app may keep the screen.
+  (def- dismissals ((s int) (c int) (view int)) -> bool !ffi
+    (let* ((a (node s 71 0 "UIView")) (b (node s 72 0 "UIView")) (d (node s 73 0 "UIView")) (hosted (k/new "UIButton")))
+      (h/pres-fixture s (engine s) (h/part-c-state s 4) 2 1) (control! 2 1)
+      (entry! 0 75 71 1 "A") (entry! 1 76 72 1 "B") (h/pres-show s (k/area) 1 80)
+      (let ((back-a (k/retain (stock-top s))))
+        (h/pres-show s (k/area) 2 81)
+        (step "Back, twice, as the app keeps the screen") (tap c (stock-top s)) (tap c (stock-top s))
+        (step "a refused pop") (control! 6 -102) (tap c (stock-top s)) (control! 6 0)
+        (step "Back of the covered screen") (tap c back-a)
+        (step "a control of the app with the same tag") (k/send-1 hosted "setTag:" (k/send c "topPresentationTag")) (tap c hosted)
+        (step "no sender, no tag") (tap c 0) (k/send-1 hosted "setTag:" 0) (tap c hosted)
+        (step "a tag of another screen") (k/send-1 hosted "setTag:" (fx+ 2 (fxshl 77 4)))
+        (k/send-1 (k/send c "topPresentationOverlay") "addSubview:" hosted) (tap c hosted)
+        (step "Back of a screen that is gone") (h/pres-show s (k/area) 0 82) (tap c back-a)
+        (h/pres-show s (k/area) 1 83) (tap c back-a) (k/release back-a))
+      (step "an alert's backdrop and button") (entry! 0 75 73 3 "") (h/pres-show s (k/area) 1 84)
+      (let ((overlay (k/send c "topPresentationOverlay"))) (tap c (child overlay 0)) (tap c (child (child overlay 1) 2)))
+      (window! view t) (entry! 0 78 71 2 "") (h/pres-show s (k/area) 1 85)
+      (let* ((sheet (k/send c "topPresentationSheet")) (pc (k/retain (k/send sheet "sheetPresentationController")))
+             (swipe (k/retain (k/send pc "delegate"))))
+        (step "a swipe, twice, as the app keeps the sheet") (attempt swipe pc) (attempt swipe pc)
+        (step "a swipe of a sheet under an alert") (entry! 1 79 73 3 "") (h/pres-show s (k/area) 2 86) (attempt swipe pc)
+        (let* ((pc2 (k/send (k/send c "topPresentationSheet") "sheetPresentationController"))) (attempt (k/send pc2 "delegate") pc2))
+        (step "a swipe of a sheet on a sheet") (entry! 1 79 73 2 "") (h/pres-show s (k/area) 2 86)
+        (let* ((pc2 (k/send (k/send c "topPresentationSheet") "sheetPresentationController"))) (attempt (k/send pc2 "delegate") pc2))
+        (entry! 1 79 73 3 "") (h/pres-show s (k/area) 2 86)
+        (step "other sheets and instances") (dismiss-sheet c 0 0 86 0) (dismiss-sheet c view 0 86 0)
+        (dismiss-sheet c (k/send c "topPresentationSheet") 5 86 0)
+        (dismiss-sheet c (k/send c "topPresentationSheet") 0 4294967382 8589934593)
+        (step "a swipe after the sheet") (h/pres-show s (k/area) 0 87) (attempt swipe pc)
+        (k/release swipe) (k/release pc))
+      (window! view nil) (k/release hosted) (control! 2 0)))
+  (def- tap ((c int) (sender int)) -> bool !ffi (progn (k/send-1 c "dismissPresentation:" sender) t))
+  (def- attempt ((delegate int) (pc int)) -> bool !ffi (progn (k/send-1 delegate "presentationControllerDidAttemptToDismiss:" pc) t))
+  (def- dismiss-sheet ((c int) (sheet int) (instance int) (epoch int) (depth int)) -> bool !ffi
+    (progn (k/send-4 c "dismissSheet:instance:epoch:depth:" sheet instance epoch depth) t))
+
+  ;; ---- Refusals ----
+
+  (def- refusals ((s int) (c int)) -> bool !ffi
+    (let ((a (node s 81 0 "UIView")))
+      (h/pres-fixture s (engine s) (h/part-c-state s 4) 2 1)
+      (step "refused stacks leave nothing") (entry! 0 85 81 9 "") (note (str (h/pres-show s (k/area) 1 90))) (entry! 0 85 777 1 "")
+      (note (str (h/pres-show s (k/area) 1 90)))
+      (note (str (h/pres-show s (k/area) 9 90))) (note (str (h/pres-show s 0 1 90))) (dump c)))
+
+  ;; UIKit's defaults of a class, which a cleared role restores.
+  (def- defaults! ((s int) (class str)) -> bool !ffi
+    (let* ((v (k/new class)) (d (h/unused-like s v)) (ly (k/send d "layer")))
+      (k/send-1 d "setBackgroundColor:" (h/color s 16909060)) (k/send-1 ly "setCornerCurve:" (h/color s 1))
+      (k/send-1 ly "setBorderColor:" (h/color s 2)) (k/send-1 ly "setShadowColor:" (h/color s 3))
+      (k/set-prop ly "shadowRadius" 3.0) (k/set-rect ly "setShadowOffset:" 0.5 -3.0 0.0 0.0) (k/release v)))
+
+  ;; A root view for the parallax of the first screen, below everything that is presented.
+  (def run ((s int) (c int) (view int)) -> bool !ffi
+    (let ((root (k/new "UIView")))
+      (k/send-1 view "addSubview:" root) (h/pres-fixture s (engine s) root 2 0) (k/release root)
+      (defaults! s "UIView") (defaults! s "UILabel") (defaults! s "UIButton") (defaults! s "UIImageView")
+      (each-role s 0) (bar-sizes s view) (tints s) (themes s c) (bursts s)
+      (navs s view) (turns s view) (cards s view) (sheets s c view) (dismissals s c view) (refusals s c)
+      (step "end"))))

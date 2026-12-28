@@ -1,0 +1,26 @@
+;;; tests/touch/ios_host/tree_parity.aln -- Random runs of tree_script.aln against the numbers that the Objective-C host gave.
+;;;
+;;; They come from the functions of AMUIKitHost.m and AMUIKitHostChrome.h that part A ports, as they stood, compiled by clang on Linux for
+;;; the double of these tests. A change of tree_script.aln or of the double needs new ones, or this test proves nothing.
+
+(import probe_kit :as k)
+(import host_api :as h)
+(import tree_script :as script)
+
+(extern-c plain-frames "double_plain_frames" () -> i64)
+
+;; The fold after 200 steps, for each seed from 1 on.
+(def- reference () -> (vec i64) (vec 997401265 1798890157 1759296044 1510424957 424514895 2046335638 293035497 1054142555))
+(def- parity ((i i64)) -> i64 !ffi
+  (if (fx= i 8) 0
+    (let* ((s (k/setup)) (c (h/controller s)) (view (k/new "UIView")) (_v (k/send-1 c "setView:" view)) (_f (ffi-write-ptr (+ s (h/host-at 15)) 0 (k/new "NSMutableDictionary")))
+           (got (script/run! s (h/ops-calls s) c view (fx+ i 1) 200)))
+      (k/finish s) (fx+ (k/check (cat "seed " (str (fx+ i 1)) " differs from Objective-C: " (str got)) (fx= got (at (reference) i))) (parity (fx+ i 1))))))
+;; A hosted update moves a sibling and changes its own name; capture the observable tree before, during and after teardown.
+(def- edges () -> i64 !ffi
+  (let* ((s (k/setup)) (c (h/controller s)) (view (k/new "UIView")) (_v (k/send-1 c "setView:" view))
+         (_f (ffi-write-ptr (+ s (h/host-at 15)) 0 (k/new "NSMutableDictionary"))) (got (script/edges! s (h/ops-calls s) c view)))
+    (k/finish s)
+    (k/check (cat "edge replay differs from Objective-C: " (str got)) (fx= got 1359572944))))
+(def- probe ((name int)) -> i64 !ffi (progn (plain-frames) (fx+ (parity 0) (edges))))
+(export-c "host_probe" probe ((name c-ptr)) -> i32 :on-error 99)

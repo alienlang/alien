@@ -1,0 +1,22 @@
+;;; tests/touch/ios_host/faults/joint_faults.aln -- Planted faults where the parts of the host meet. Probe, file, old text and new text.
+
+(module faults.joint_faults
+  (export all)
+
+  (def all () -> (list (vec str))
+    (list
+      (vec "joint_probe" "host_props.als" "(return (call-leaf host_present_transition n arg))" "(return 0)")
+      (vec "joint_probe" "host_control.als" "(call-leaf host_present_layout s (ptr-load-f64 r 0) (ptr-load-f64 r 1) (ptr-load-f64 r 2) (ptr-load-f64 r 3))" "(call-leaf control-main)")
+      (vec "joint_probe" "host_control.als" "(call-leaf host_present_layout s (ptr-load-f64 r 0) (ptr-load-f64 r 1)" "(call-leaf host_present_layout s (ptr-load-f64 r 1) (ptr-load-f64 r 0)")
+      (vec "joint_probe" "host_control.als" "(return (call-leaf host_access_release_name n))" "(return 0)")
+      (vec "joint_probe" "host_scroll.als" "(if (= packed -1) (return -7))" "(if (= packed -1) (return 0))")
+      (vec "joint_probe" "host_scroll.als" "(sar packed 32)" "(sar packed 31)")
+      (vec "joint_probe" "host_scroll.als" "font_id weight size_q4 max_w max_lines utf8)))\n    (if" "font_id size_q4 weight max_w max_lines utf8)))\n    (if")
+      (vec "chrome_present_probe" "host_image.als" "(if (= burst 2) (l_sf_symbol (bytes \"heart.fill\") 1 kb)" "(if (= burst 2) (l_sf_symbol (bytes \"heart.fill\") 0 kb)")
+      (vec "chrome_present_probe" "host_chrome.als" "(call-leaf host_image_symbol s utf8 2)" "(call-leaf host_image_symbol s utf8 1)")
+      (vec "joint_probe" "host_props.als" "(call-leaf host_native_update n)" "(call-leaf tree-has n)")
+      (vec "joint_probe" "host_props.als" "(return (call-leaf host_native_mount n))" "(progn (call-leaf host_native_mount n) (return 0))")
+      (vec "joint_probe" "host_props.als" "(c_store (ptr-field Node native_config n) text0) (return" "(return")
+      (vec "live_probe" "host_control.als" "(set! rc (e_send_viewport e w ht top bottom scale))" "(set! rc -1)")
+      (vec "live_probe" "host_present.als" "(c_marked overlay (+ key 8)) top left bottom right))\n        (c_release overlay))" "(c_marked overlay (+ key 8)) top left bottom right)))")
+      (vec "fault_joint" "host_ops.als" "    (call-leaf node-retain n)\n    (return n)))" "    (return n)))"))))

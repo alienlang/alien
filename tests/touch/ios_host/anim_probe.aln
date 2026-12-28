@@ -135,6 +135,54 @@
          (frames (run! s 1 (lambda ((i i64)) -> i64 0) 0)) (_m (k/view-node s 11 0 "UIView")) (_i (spring s 11 8 1 0.0 1.0 400.0)) (_r (h/anim-reset s)))
     (k/total (list (k/check "ends without its node" (fx> frames 12)) (k/check "reset" (and (fx= (active s) 0) (= (h/display-link s) 0)))))))
 
+;; App code takes the node away after one of the messages of a frame, as an observer of a view's bounds can. Its view may be another node's from
+;; then on, so nothing more is written to it. Word 0 is the state, 1 the view, 2 whether the hook ran, 3 to 6 what the view had then.
+(def- word! ((i i64) (v int)) -> bool !ffi (progn (ffi-write-ptr (k/area) (fx+ 800 (fx* 8 i)) v) t))
+(def- word ((i i64)) -> int !ffi (ffi-read-ptr (k/area) (fx+ 800 (fx* 8 i))))
+(def- looks ((v int) (i i64)) -> f64 !ffi
+  (cond ((fx= i 0) (k/prop v "bounds" 2)) ((fx= i 1) (k/prop v "center" 0)) ((fx= i 2) (k/prop v "alpha" 0)) (t (k/prop (o/msg v "layer" 0) "cornerRadius" 0))))
+(def- on-lost () -> bool !ffi
+  (let ((v (word 1))) (h/erase (word 0) 15) (word! 2 1) (note-looks v 0)))
+(def- note-looks ((v int) (i i64)) -> bool !ffi (if (fx= i 4) t (progn (ffi-write-f64 (k/area) (fx+ 824 (fx* 8 i)) (looks v i)) (note-looks v (fx+ i 1)))))
+(def- same-looks ((v int) (i i64)) -> bool !ffi (or (fx= i 4) (and (f64= (looks v i) (ffi-read-f64 (k/area) (fx+ 824 (fx* 8 i)))) (same-looks v (fx+ i 1)))))
+(def- lost ((s int) (hero? bool) (place i64) (bad i64)) -> i64 !ffi
+  (let* ((v (k/retain (h/node-view (k/view-node s 15 7 "UIImageView")))) (b (ffi-alloc-buf 48))
+         (h (if hero? (hero s 15 (rect! b 10.0 20.0 100.0 50.0 8.0 0.5) (rect! (+ b 24) 0.0 0.0 390.0 844.0 0.0 1.0)) (spring s 15 5 0 0.0 20.0 400.0))) (link (k/retain (h/display-link s))))
+    (frame! link 0) (word! 0 s) (word! 1 v) (word! 2 0) (k/hooks (ffi-callback on-lost () -> void) 0) (k/arm 3 place) (frame! link 1) (k/arm 0 0) (k/hooks 0 0)
+    (let* ((ran (= (word 2) 1)) (same (same-looks v 0))
+           (now (if ran (fx+ bad (k/check (cat "a view that has gone after message " (str place) " is left alone") same)) bad)))
+      (cancel s h) (h/erase s 15) (k/release link) (k/release v) (ffi-free-buf b 48)
+      (if ran (lost s hero? (fx+ place 1) now) (fx+ now (k/check "a frame has messages" (fx> place 5)))))))
+;; The first write of a frame puts a new node under the id of the second. It does not get the old one's value.
+(def- on-renewed () -> bool !ffi (progn (h/erase (word 0) 14) (k/set-prop (h/node-view (k/view-node (word 0) 14 0 "UIView")) "alpha" 0.75) (word! 2 1)))
+(def- renewed ((s int) (place i64)) -> i64 !ffi
+  (k/view-node s 13 0 "UIView")
+  (k/view-node s 14 0 "UIView")
+  (let* ((h1 (spring s 13 8 1 0.0 1.0 400.0))
+         (h2 (spring s 14 8 1 0.0 1.0 400.0))
+         (link (k/retain (h/display-link s))))
+    (frame! link 0)
+    (word! 0 s)
+    (word! 2 0)
+    (k/hooks (ffi-callback on-renewed () -> void) 0)
+    (k/arm 3 place)
+    (frame! link 1)
+    (k/arm 0 0)
+    (k/hooks 0 0)
+    (let* ((ran (= (word 2) 1))
+           (v (h/node-view (h/find s 14)))
+           (kept-value (or (not ran) (f64= (k/prop v "alpha" 0) 0.75))))
+      (cancel s h1)
+      (cancel s h2)
+      (h/erase s 13)
+      (h/erase s 14)
+      (k/release link)
+      (cond
+        ((not kept-value)
+         (k/check (cat "a new node keeps its own values, message " (str place)) nil))
+        (ran (renewed s (fx+ place 1)))
+        (t (k/check "a new node keeps its own values" (fx> place 5)))))))
+
 ;; The pure functions of the public API, and the engine's answer without a host.
 (def- engine-calls ((s int)) -> i64 !ffi
   (let ((c (h/controller s)) (b (k/area)))
@@ -144,12 +192,14 @@
       (k/check "sheet" (= (call-c-fn (c-fn (c-ptr c-ptr i64 u32 i64 i64 i64 i64 i64 i64 bool) -> i64)
                             (k/imp "sheetStepState:event:yQ4:velocityQ4:viewportHQ4:keyboardQ4:peekQ4:topQ4:dismiss:") c 0 0 5 1 2 13504 4 1920 800 nil)
                           (c-sheet 0 5 1 2 13504 4 1920 800 nil)))
-      (k/check "swipe" (= (call-c-fn (c-fn (c-ptr c-ptr i64 u32 i64 i64 i64) -> i64) (k/imp "swipeStepState:event:travelQ4:rowWidthQ4:actionWidthQ4:") c 0 0 0 -900 6240 1200)
-                          (c-swipe 0 0 -900 6240 1200)))
+      (k/check "swipe" (= (swipe c 0 0 900) (c-swipe 0 0 900 6240 1200)))
+      (k/check "swipe commits at half the row" (= (swipe c 1 1 3200) 49923))
       (k/check "varlist without a host" (fx= (call-c-fn (c-fn (c-ptr c-ptr u32 i32) -> i32) (k/imp "varlistInitCount:defaultHeightQ4:") c 0 10 640) -1))
       (k/check "window without a host" (fx= (call-c-fn (c-fn (c-ptr c-ptr i64 i64 u32 c-ptr) -> i32) (k/imp "varlistWindowForScrollYQ4:viewportHQ4:overscan:outWindow:") c 0 0 640 2 b) -1))
       (k/check "ambs without a host" (fx= (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> i32) (k/imp "applyAmbsChunk:") c 0 (o/nsstr "x")) -1))
       (sticky c b)))))
+(def- swipe ((c int) (state i64) (event i64) (travel i64)) -> int !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr i64 u32 i64 i64 i64) -> i64) (k/imp "swipeStepState:event:travelQ4:rowWidthQ4:actionWidthQ4:") c 0 state event travel 6240 1200))
 (def- sticky ((c int) (b int)) -> i64 !ffi
   (ffi-write-i64 b 0 1) (ffi-write-i64 b 8 0) (ffi-write-i64 b 16 320) (ffi-write-i64 b 24 2) (ffi-write-i64 b 32 3200) (ffi-write-i64 b 40 320)
   (let ((rc (call-c-fn (c-fn (c-ptr c-ptr c-ptr u64 i64 c-ptr) -> i32) (k/imp "stickyHeaderForSections:count:scrollYQ4:outPinned:") c 0 b 2 3000 (+ b 48)))
@@ -170,7 +220,7 @@
   (let* ((s (k/setup))
          (base (k/live))
          (pool (o/pool-push))
-         (bad (k/total (list (opacity s) (frame-cost s) (transforms s) (heroes s) (control s) (no-clock s) (node-gone s) (engine-calls s)))))
+         (bad (k/total (list (opacity s) (frame-cost s) (transforms s) (heroes s) (control s) (no-clock s) (node-gone s) (lost s t 1 0) (lost s nil 1 0) (renewed s 1) (engine-calls s)))))
     (h/clear s)
     (o/pool-pop pool)
     (let ((gone (fx+ (k/check (cat "leaks " (str (- (k/live) base))) (= (k/live) base))

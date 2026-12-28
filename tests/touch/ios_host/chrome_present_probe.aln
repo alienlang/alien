@@ -1,0 +1,384 @@
+;;; Tint, chrome and presentation: the text of chrome_present_cases.aln, then what a text can't show. Failed allocations leave the stack as it
+;;; was, app code destroys what it is called for, UIKit throws, work ends after the controller, and nothing leaks. fault_c.aln has the sweeps.
+;;;
+;;; HOST_CASE=text prints the text of the cases, for chrome_present_expected.aln.
+
+(import objc_rt :as o)
+(import host_api :as h)
+(import probe_kit :as k)
+(import chrome_present_cases :as cs)
+(import chrome_present_expected :as want)
+
+(extern-c c-create "am_ios_host_create_with_config_profile" ((profile u32) (mask u32) (ops c-ptr) (ctx c-ptr) (cfg c-ptr)) -> c-ptr)
+(extern-c c-destroy "am_ios_host_destroy" ((eng c-ptr)) -> void)
+(extern-c c-slab "am_sdk_s_slab" ((i i64)) -> i64)
+(extern-c d-text "double_text" () -> c-ptr)
+(extern-c d-count "double_count" ((i i32)) -> i64)
+
+;; A controller with an engine and a view of a phone's size.
+(struct Rig (s int) (c int) (view int) (eng int))
+(def- rig () -> Rig !ffi
+  (let* ((s (k/setup)) (c (h/controller s)) (v (k/send c "view")) (eng (c-create 2 0 (h/ops-calls s) s (c-slab 1))))
+    (k/set-rect v "setBounds:" 0.0 0.0 390.0 820.0)
+    (h/put! (+ s (h/host-at 1)) eng)
+    (make-rig s c v eng)))
+(def- done ((r Rig)) -> bool !ffi (progn (c-destroy (rig-eng r)) (k/finish (rig-s r)) (k/drain) t))
+(def- text () -> str !ffi (or (ffi-read-cstr (d-text) 4194304) ""))
+
+;; ---- The text ----
+
+;; Compares from byte i on, and reports the first line that differs with the step that it belongs to.
+(def- compare ((got str) (exp str) (i i64) (line i64) (at0 i64)) -> i64 !ffi
+  (let ((a (if (fx< i (len got)) (byte got i) 10)) (b (if (fx< i (len exp)) (byte exp i) 10)) (end-p (and (fx>= i (len got)) (fx>= i (len exp)))))
+    (cond (end-p 0)
+          ((or (not (fx= a b)) (fx>= i (len got)) (fx>= i (len exp)))
+           (progn (o/log (cat "FAIL " (line-at got at0) "\n  got  " (line-at got line) "\n  want " (line-at exp line))) 1))
+          ((fx= a 10) (compare got exp (fx+ i 1) (fx+ i 1) (if (and (fx< (fx+ i 1) (len got)) (fx= (byte got (fx+ i 1)) 61)) (fx+ i 1) at0)))
+          (t (compare got exp (fx+ i 1) line at0)))))
+(def- line-at ((x str) (i i64)) -> str (if (fx>= i (len x)) "nothing" (sub x i (line-end x i))))
+(def- line-end ((x str) (i i64)) -> i64 (if (or (fx>= i (len x)) (fx= (byte x i) 10)) i (line-end x (fx+ i 1))))
+(def- has ((x str) (y str) (i i64)) -> bool (and (fx<= (fx+ i (len y)) (len x)) (or (equal (sub x i (fx+ i (len y))) y) (has x y (fx+ i 1)))))
+(def- print-lines ((x str) (i i64)) -> i64 !ffi (if (fx>= i (len x)) 0 (progn (o/log (cat "|" (line-at x i)))
+                                                                         (print-lines x (fx+ (line-end x i) 1)))))
+(def- cases ((print-p bool)) -> i64 !ffi
+  (let* ((r (rig)) (_t (text)) (_r (cs/run (rig-s r) (rig-c r) (rig-view r))) (got (text)) (_d (done r)))
+    (if print-p (print-lines got 0) (compare got (want/text) 0 0 0))))
+
+;; ---- Failed allocations ----
+
+;; What a refused push or pop may have done: at most made a snapshot that nobody sees.
+(def- quiet ((x str)) -> bool (or (equal x "") (equal x "snapshot 0\n")))
+;; Every failed allocation of a push is refused before anything on the screen changes. `refused` counts them, since a stub's log line allocates
+;; too, after the push. Kind 0 is a pop, 4 one
+;; without a transition, and 1 to 3 a push of that kind.
+(def- kept ((n i64) (kind i64) (refused i64) (want-refused i64)) -> i64 !ffi
+  (let* ((blocks (k/blocks)) (r (rig)) (s (rig-s r)) (a (cs/node s 1 0 "UIView")) (b (cs/node s 2 0 "UIView")) (pop (or (fx= kind 0) (fx= kind 4)))
+         (before (if pop 2 1)))
+    (h/pres-fixture s (rig-eng r) 0 2 0) (h/set-prop (cs/item-n a) 21 2) (h/set-prop (cs/item-n b) 21 (if (fx= kind 4) 0 2))
+    (cs/window! (rig-view r) (fx= kind 2))
+    (cs/entry! 0 11 1 1 "Nav") (cs/entry! 1 12 2 (if pop 1 kind) "Next") (h/pres-show s (k/area) before 1) (k/drain)
+    (let* ((top (k/send (rig-c r) "topPresentationOverlay")) (_n (text)) (_c (k/arm 2 n)) (rc (h/pres-show s (k/area) (fx- 3 before) 2))
+           (missed (< (d-count 136) n)) (_u (k/arm 0 0))
+           (same (and (= (k/send (rig-c r) "topPresentationOverlay") top) (= (h/part-c-state s 1) before) (= (k/send top "superview") (rig-view r))
+                   (quiet (text))))
+           (done-p (and (fx= rc 0) (= (h/part-c-state s 1) (fx- 3 before)))))
+      (done r) (text)
+      (cond ((and (fx= rc -7) (not (= (k/blocks) blocks))) (k/check (cat "failed allocation " (str n) " leaves a block, kind " (str kind)) nil))
+        ((not (if (fx= rc -7) same done-p)) (k/check (cat "failed allocation " (str n) " answers " (str rc) " with a changed stack, kind " (str kind))
+                                              nil))
+        (missed (k/check (cat (str refused) " failed allocations refuse a push of kind " (str kind)) (fx= refused want-refused)))
+        (t (kept (fx+ n 1) kind (if (fx= rc -7) (fx+ refused 1) refused) want-refused))))))
+;; A page color without memory changes nothing.
+(def- color-kept () -> i64 !ffi
+  (let* ((r (rig)) (s (rig-s r)) (a (cs/node s 1 0 "UIView")) (n (cs/item-n a)) (_a (k/arm 2 1)) (theme (h/chrome-theme n 1)) (_z (k/arm 0 0))
+         (held (h/part-c-state s 0)) (alone (= (k/refs (rig-c r)) 1))
+         (style (k/word (rig-c r) "overrideUserInterfaceStyle")) (_d (done r)))
+    (k/check "a page color without memory changes nothing" (and (fx= theme -7) alone (= held 0) (= style 0)))))
+
+;; ---- An answer of nil at each message ----
+
+;; Does one thing on a fresh host, with the nil answer or failed allocation number n in it. Work: 1 slide, 2 fade, 3 alert, 4 sheet, 5 pop, 6 a role
+;; with a blur, 7 a dark page, 8 a tint, 9 its end, 10 the same role again, 11 a frame of a plain node, 12 the page's own color again, 13 a turn of the phone,
+;; 14 the same without a stock bar, 15 a frame after a tint, 16 an unknown role, 17 the last pop.
+;; Without a count of messages: 18 a page color under a sheet, 19 an image under a burst, 20 a new transition, 21 a sheet that iOS gives no presentation.
+(def- work ((r Rig) (what i64) (n i64)) -> i64 !ffi
+  (let* ((s (rig-s r)) (a (cs/node s 1 0 "UIView")) (b (cs/node s 2 0 "UIView")) (x (cs/node s 3 4 "UILabel")) (an (cs/item-n a)) (bn (cs/item-n b))
+         (e (k/area)))
+    (h/pres-fixture s (rig-eng r) (cs/item-v x) 2 0) (h/set-prop an 21 2) (h/set-prop bn 21 (if (fx= what 2) 1 2)) (cs/window! (rig-view r) t)
+    (h/link s bn (cs/item-n x))
+    (cs/entry! 0 11 1 1 "Nav") (cs/entry! 1 12 2 (cond ((fx= what 3) 3) ((fx= what 4) 2) (t 1)) "Next")
+    (if (fx< what 6) (progn (h/pres-show s e (if (fx= what 5) 2 1) 1) (k/drain) t) t)
+    (cond ((fx< what 5) (k/arm 1 n) (h/pres-show s e 2 2)) ((fx= what 5) (k/arm 1 n) (h/pres-show s e 1 2))
+      ((fx= what 6) (roled s a "chrome:tabbar" n)) ((fx= what 7) (cs/role! s a "chrome:card") (k/arm 1 n) (h/chrome-theme bn 1))
+      ((fx= what 8) (roled s b "chrome:tab_active" n)) ((fx= what 9) (cs/role! s b "chrome:tab_active") (k/arm 1 n) (h/chrome-clear bn))
+      ((fx= what 10) (cs/role! s a "chrome:tabbar") (roled s a "chrome:tabbar" n)) ((fx= what 11) (k/arm 1 n) (h/chrome-sync an))
+      ((fx= what 12) (cs/role! s a "chrome:card") (h/chrome-theme bn 1) (k/drain) (k/arm 1 n) (h/chrome-theme bn 1))
+      ((fx= what 15) (cs/role! s b "chrome:tab_active") (k/arm 1 n) (h/chrome-sync bn)) ((fx= what 16) (roled s a "chrome:unknown" n))
+      ((fx= what 17) (h/pres-show s e 1 1) (k/drain) (k/arm 1 n) (h/pres-show s e 0 2))
+      ((fx= what 18) (cs/entry! 0 11 1 2 "Sheet") (h/pres-show s e 1 1) (h/chrome-theme bn 1))
+      ((fx= what 19) (let* ((i (cs/node s 4 7 "UIImageView")) (o (k/new "NSString"))) (h/set-node (cs/item-n i) 5 o) (k/release o)
+                       (cs/role! s i "chrome:heart_burst") (h/chrome-clear (cs/item-n i))))
+      ((fx= what 20) (h/pres-show s e 1 1) (h/pres-transition an 1))
+      ((fx= what 21) (cs/fault! "no-presentation") (cs/entry! 0 11 1 2 "Sheet") (let ((rc (h/pres-show s e 1 1))) (cs/fault! "") rc))
+      ((fx= what 0) 0)
+      (t (if (fx= what 14) (cs/authored! s a 9) t) (h/pres-show s e 1 1) (k/arm 1 n) (h/pres-layout s 1.0 2.0 3.0 4.0)))))
+;; A role whose string is made before the count starts.
+(def- roled ((s int) (x cs/Item) (name str) (n i64)) -> i64 !ffi
+  (let ((p (+ (k/area) 700))) (ffi-write-bytes p (len name) name) (let ((o (h/string s p (len name)))) (k/arm 1 n)
+                                                                    (let ((rc (h/chrome-role (cs/item-n x) o p (len name)))) (k/release o) rc))))
+;; Counts over all places: messages, results -7 and -1, entries and sheets on the stack afterwards. A refused push leaves its one entry.
+(def- messages ((what i64)) -> i64 !ffi (let* ((r (rig)) (_1 (work r what 1000000)) (n (f64->int (f64 (d-count 136))))) (k/arm 0 0) (done r) (text)
+                                          n))
+(def- tally ((what i64) (n i64) (last i64) (memory i64) (invalid i64) (entries i64) (sheets i64)) -> str !ffi
+  (if (fx> n last) (cat (str what) ": " (str last) " messages, " (str memory) " " (str invalid) ", " (str entries) " " (str sheets))
+    (let* ((r (rig)) (rc (work r what n)) (_z (k/arm 0 0)) (up (f64->int (f64 (h/part-c-state (rig-s r) 1))))
+           (on (f64->int (f64 (h/part-c-state (rig-s r) 2)))))
+      (done r) (text)
+      (tally what (fx+ n 1) last (if (fx= rc -7) (fx+ memory 1) memory) (if (fx= rc -1) (fx+ invalid 1) invalid) (fx+ entries up) (fx+ sheets on)))))
+(def- tallies ((wants (list str)) (what i64)) -> i64 !ffi
+  (if (null wants) 0 (let ((got (tally what 1 (messages what) 0 0 0 0)))
+                       (fx+ (k/check (cat "got  " got "\n  want " (car wants)) (equal got (car wants))) (tallies (cdr wants) (fx+ what 1))))))
+
+;; Objects that are left when a host and its stack have gone, after some work, and the references of its view. The double never frees the controller itself and its view.
+(def- left-over ((what i64)) -> int !ffi
+  (let* ((pool (o/pool-push)) (before (k/live)) (r (rig)) (_w (work r what 1000000)) (_z (k/arm 0 0)) (_g (cs/window! (rig-view r) nil))
+         (_s (h/pres-show (rig-s r) (k/area) 0 9)) (_d (k/drain)) (_b (k/send-1 (rig-view r) "setBackgroundColor:" 0)))
+    (done r) (text) (o/pool-pop pool) (+ (k/refs (rig-view r)) (- (k/live) before))))
+(def- lets-go ((what i64) (idle int)) -> i64 !ffi
+  (if (fx> what 21) 0 (let ((n (left-over what))) (fx+ (k/check (cat "work " (str what) " leaves " (str (- n idle)) " objects") (= n idle))
+                                                    (lets-go (fx+ what 1) idle)))))
+
+;; A screen whose node goes while it comes up is taken down again, at each message.
+(def- cleared-push ((n i64) (kind i64)) -> i64 !ffi
+  (let* ((r (rig)) (s (rig-s r)) (x (cs/node s 1 0 "UIView")) (v (k/retain (cs/item-v x))) (_f (h/pres-fixture s (rig-eng r) 0 2 1))
+         (_e (cs/entry! 0 11 1 kind "A")) (_h (h/put! (+ (k/area) 2032) s))
+         (_k (d-hook 0 (ffi-callback on-clear () -> void))) (_a (k/arm 3 n)) (rc (h/pres-show s (k/area) 1 1)) (missed (< (d-count 136) n))
+         (_z (k/arm 0 0)) (kids (k/send (k/send (rig-view r) "subviews") "count"))
+         (ok (if (fx= rc 0) (and (= kids 1) (= (h/part-c-state s 1) 1))
+               (and (fx= rc -1) (= kids 0) (= (h/part-c-state s 1) 0) (= (k/send v "superview") 0)))))
+    (done r) (text) (k/release v)
+    (cond ((not ok) (k/check (cat "a node that goes at message " (str n) " of a push, kind " (str kind)) nil)) (missed 0)
+      (t (cleared-push (fx+ n 1) kind)))))
+(def- on-clear () -> bool !ffi (progn (h/clear (ffi-read-ptr (k/area) 2032)) t))
+(extern-c d-hook "double_hook" ((i i64) (f c-ptr)) -> i64)
+
+;; ---- Null and missing arguments ----
+
+(def- nulls () -> i64 !ffi
+  (let* ((r (rig)) (s (rig-s r)) (c (rig-c r)) (x (cs/node s 1 0 "UIView")) (n (cs/item-n x)) (p (+ (k/area) 700)) (_e (cs/entry! 0 11 1 1 "A"))
+         (calls (lambda ((n int)) -> str (cat (str (h/chrome-role n 0 p 0)) (str (h/chrome-clear n)) (str (h/chrome-sync n))
+                                           (str (h/chrome-theme n 1)) (str (h/tint-fg n 0 0)) (str (h/tint-apply n)) (str (h/tint-restore n)))))
+         (null-node (cat (calls 0) (str (h/tint-for 0)))) (_n (cs/role! s x "chrome:nav")) (owner (+ n (h/node-at 4))) (_o (h/put! owner 0))
+         (lost (cat (calls n) (str (h/pres-transition n 1)) (str (h/tint-for n)))) (_b (h/put! owner s)) (_u (h/chrome-clear n))
+         (no-state (cat (str (h/pres-show 0 (k/area) 1 1)) (str (h/pres-drop 0 0)) (str (h/pres-layout 0 1.0 1.0 1.0 1.0))))
+         (view (h/node-view n)) (_v (h/put! (+ n (h/node-at 5)) 0)) (bare (h/pres-show s (k/area) 1 1)) (_w (h/put! (+ n (h/node-at 5)) view))
+         (_l (ffi-write-i64 (k/area) 16 0)) (_m (ffi-write-i64 (k/area) 24 5)) (up (h/pres-show s (k/area) 1 1)) (back (cs/stock-top s))
+         (_c (cs/control! 2 1)) (_t (text)) (_a (k/arm 1 2)) (_off (k/send-1 c "dismissPresentation:" back)) (_z (k/arm 0 0))
+         (off-main (equal (text) "")) (_on (k/send-1 c "dismissPresentation:" back)) (on-main (has (text) "pop to 0" 0))
+         (_ap (h/attach c 0)) (quiet (and (= (k/send c "topPresentationTag") 0) (= (k/send c "topPresentationOverlay") 0)
+                                       (= (k/send c "topPresentationSheet") 0) (= (k/send c "presentationEpoch") 0)))
+         (_d (k/send-1 c "dismissPresentation:" back)) (_s (k/send-4 c "dismissSheet:instance:epoch:depth:" c 0 0 0)) (silent (equal (text) ""))
+         (_q (h/attach c s)) (_c2 (cs/control! 2 0)))
+    (done r)
+    (k/total (list (k/check (cat "no node: " null-node) (equal null-node "-1-10-10000"))
+               (k/check (cat "a node without a host: " lost) (equal lost "-1-10-1000-10"))
+               (k/check (cat "no state: " no-state) (equal no-state "-1-1-1"))
+      (k/check "a node without a view is refused" (and (fx= bare -1) (fx= up 0)))
+      (k/check "a tap off the main thread is ignored" (and off-main on-main))
+      (k/check "a controller without a state answers 0" (and quiet silent))))))
+
+;; ---- App code ----
+
+;; What the hook of the shell's wrapper does, by word 15 of the controls: 1 destroys node 2, 2 empties the registry, 3 destroys node 3 at the
+;; second sheet, and 4 at the first. The state is in word 14.
+(def- on-present ((presenter int) (next int)) -> bool !ffi
+  (let* ((what (ffi-read-i64-fx (k/area) 2040)) (s (ffi-read-ptr (k/area) 2032)) (first (= presenter (h/controller s))))
+    (cond ((= next 0) t) ((and (fx= what 1) first) (progn (h/erase s 2) t)) ((fx= what 2) (progn (h/clear s) t))
+      ((or (and (fx= what 3) (not first)) (fx= what 4)) (progn (h/erase s 3) t)) (t t))))
+(def- app-code () -> i64 !ffi
+  (let* ((r (rig)) (s (rig-s r)) (c (rig-c r)) (_b (cs/node s 2 0 "UIView")) (_d (cs/node s 3 0 "UIView")) (_f (h/pres-fixture s (rig-eng r) 0 2 0))
+         (_w (cs/window! (rig-view r) t))
+         (_e (cs/entry! 0 12 2 2 "Sheet")) (_e2 (cs/entry! 1 13 3 2 "Second")) (_g (h/put! (+ (k/area) 2032) s))
+         (_h (cs/control! 1 (ffi-callback on-present ((p c-ptr) (n c-ptr)) -> void)))
+         (gone (lambda () -> bool (and (= (h/part-c-state s 1) 0) (= (h/part-c-state s 2) 0) (= (k/word c "presentedViewController") 0))))
+         (_1 (cs/control! 15 1)) (_t1 (text)) (died (h/pres-show s (k/area) 2 1))
+         (ok1 (and (gone) (= (h/find s 2) 0) (not (has (text) "present animated 1\ndismiss animated 0\npresent" 0))))
+         (_n (cs/node s 2 0 "UIView")) (_3 (cs/control! 15 3)) (second (h/pres-show s (k/area) 2 1)) (ok3 (and (gone) (= (h/find s 3) 0)))
+         (_n3 (cs/node s 3 0 "UIView")) (_4 (cs/control! 15 4)) (before (h/pres-show s (k/area) 2 1)) (ok5 (gone)) (_2 (cs/control! 15 2))
+         (emptied (h/pres-show s (k/area) 1 2)) (ok2 (gone))
+         (view3 (k/retain (cs/item-v (cs/node s 2 0 "UIView")))) (_5 (cs/control! 1 0)) (_t (cs/fault! "presentation"))
+         (threw (h/pres-show s (k/area) 1 3)) (ok4 (and (gone) (= (k/send view3 "superview") 0))) (_o (cs/fault! "")))
+    (k/release view3)
+    (h/pres-show s (k/area) 1 4)
+    (let* ((plain (< (k/prop (k/send c "topPresentationSheet") "overrideUserInterfaceStyle" 0) -1.0)) (_p1 (cs/fault! "presentation"))
+           (stuck (h/pres-show s (k/area) 0 5)) (_p (cs/fault! "")) (empty (= (h/part-c-state s 2) 0)))
+      (done r)
+      (k/total (list (k/check "a node destroyed while its sheet comes up" (and (fx= died -1) ok1))
+                 (k/check "the second node destroyed while its sheet comes up" (and (fx= second -1) ok3))
+        (k/check "a node destroyed before its own sheet comes up" (and (fx= before -1) ok5))
+        (k/check "a registry emptied while a sheet comes up" (and (fx= emptied -1) ok2))
+        (k/check "UIKit throws at a presentation" (and (fx= threw -26) ok4)) (k/check "UIKit throws at a dismissal" (and (fx= stuck -26) empty)))))))
+(def- default-source () -> i64 !ffi
+  (let* ((r (rig)) (s (rig-s r)) (image (cs/node s 1 7 "UIImageView")) (n (cs/item-n image)) (v (cs/item-v image)) (p (+ (k/area) 700))
+         (_w (ffi-write-bytes p 9 "icon:home")) (o (h/string s p 9)) (_s (h/set-node n 5 o)) (_p (h/set-node n 3 102)) (_r (k/release o))
+         (_b (cs/role! s image "chrome:heart_burst")) (heart (and (equal (shown-name v) "heart.fill") (f64= (symbol-size v) 68.0)))
+         (_c (h/chrome-clear n)) (back (and (equal (shown-name v) "house") (f64= (symbol-size v) 20.0))) (_t (text)))
+    (done r) (k/total (list (k/check "a burst shows the filled heart, 68 points large" heart) (k/check "the image part gets the source again" back)))))
+;; The name of the picture in an image view, and the point size of its symbol.
+(def- shown-name ((v int)) -> str !ffi (let ((x (k/word v "image"))) (if (= x 0) "" (or (ffi-read-cstr (ffi-read-ptr (k/addr x) 48) 64) ""))))
+(def- symbol-size ((v int)) -> f64 !ffi (let ((x (k/word v "image"))) (if (= x 0) 0.0 (k/prop (k/word x "configuration") "pointSize" 0))))
+;; A kept screen whose root is gone keeps its tag. An image source that destroys its own node ends the change of the role.
+(def- image-source ((n int) (p int) (text0 int) (len0 int)) -> int !ffi (let ((s (h/node-owner n))) (progn (h/erase s 1) 0)))
+(def- gone-nodes () -> i64 !ffi
+  (let* ((r (rig))
+         (s (rig-s r))
+         (image (cs/node s 1 7 "UIImageView"))
+         (b (cs/node s 2 0 "UIView"))
+         (d (cs/node s 3 0 "UIView"))
+         (n (cs/item-n image))
+         (_h (h/image-hook s (ffi-callback image-source ((n c-ptr) (p i64) (text c-ptr) (len0 i64)) -> i64)))
+         (o (k/new "NSString"))
+         (_s (h/set-node n 5 o))
+         (_r (k/release o))
+         (_b (cs/role! s image "chrome:heart_burst"))
+         (_t (text))
+         (rc (cs/role! s image "chrome:card"))
+         (after (text))
+         (ok (and (fx= rc -1) (= (h/find s 1) 0) (equal after "")))
+         (_f (h/pres-fixture s (rig-eng r) 0 2 1))
+         (_e (cs/entry! 0 12 2 1 "A"))
+         (_e2 (cs/entry! 1 13 3 1 "B"))
+         (_p (h/set-prop (cs/item-n b) 21 4))
+         (_1 (h/pres-show s (k/area) 1 1))
+         (_x (h/erase s 2))
+         (rc2 (h/pres-show s (k/area) 2 2))
+         (tag (k/word (k/send (cs/item-v d) "superview") "tag"))
+         (first (k/send-1 (k/send (rig-view r) "subviews") "objectAtIndex:" 0))
+         (kept-tag (= (k/word first "tag") 4)))
+    (done r)
+    (k/total (list (k/check "an image source that destroys its node" ok) (k/check "a kept screen without its root" (and (fx= rc2 0) kept-tag))))))
+
+;; A bulk update and a full reset don't animate, and a tap carries the engine's epoch. The words of the engine are found by what its getters say.
+(extern-c e-bulk "am_ios_host_is_bulk_update" ((h c-ptr)) -> i32)
+(extern-c e-reset "am_ios_host_is_full_reset" ((h c-ptr)) -> i32)
+(extern-c e-epoch "am_ios_host_view_epoch" ((h c-ptr)) -> u32)
+(def- word-of ((eng int) (i i64) (hit (fn () bool !ffi))) -> int !ffi
+  (let ((old (ffi-read-u32 eng i))) (ffi-write-i32 eng i 5) (let ((ok (hit))) (ffi-write-i32 eng i old)
+                                                              (if (or ok (fx> i 2000)) (+ eng i) (word-of eng (fx+ i 4) hit)))))
+(def- engine-words () -> i64 !ffi
+  (let* ((r (rig)) (s (rig-s r)) (eng (rig-eng r)) (a (cs/node s 1 0 "UIView")) (_f (h/pres-fixture s eng 0 2 0)) (_p (h/set-prop (cs/item-n a) 21 2))
+         (_e (cs/entry! 0 11 1 1 "A"))
+         (bulk (word-of eng 0 (lambda () -> bool (not (fx= (fxand (e-bulk eng) 255) 0)))))
+         (reset (word-of eng 0 (lambda () -> bool (not (fx= (fxand (e-reset eng) 255) 0)))))
+         (epoch (word-of eng 0 (lambda () -> bool (fx= (e-epoch eng) 5))))
+         (still (lambda ((w int)) -> bool (progn (text) (ffi-write-i32 w 0 1) (h/pres-show s (k/area) 1 1) (ffi-write-i32 w 0 0)
+                                            (let ((x (text))) (h/pres-show s (k/area) 0 1) (not (has x "spring" 0))))))
+         (ok (and (still bulk) (still reset))) (moves (progn (text) (h/pres-show s (k/area) 1 1) (has (text) "spring" 0))) (_c (cs/control! 2 1))
+         (_w (ffi-write-i32 epoch 0 77)) (_t (k/send-1 (rig-c r) "dismissPresentation:" (cs/stock-top s)))
+         (_z (ffi-write-i32 epoch 0 0)) (tapped (has (text) "pop to 0 at epoch 77" 0)) (_c2 (cs/control! 2 0)))
+    (done r)
+    (k/total (list (k/check "no motion in a bulk update or a full reset" (and ok moves)) (k/check "a tap carries the committed epoch" tapped)))))
+
+;; A page color restyles the card in each bucket of a small registry.
+(def- fill-cards ((s int) (i i64)) -> i64 !ffi (let ((x (cs/node s i 0 "UIView"))) (cs/role! s x "chrome:card")
+                                                 (if (= (h/entry-node s 0) 0) (fill-cards s (fx+ i 1)) i)))
+(def- dark-p ((s int) (i i64)) -> bool !ffi (or (fx= i 1) (and (f64= (k/prop (k/send (h/node-view (h/find s i)) "layer") "borderWidth" 0) 0.5)
+                                                            (dark-p s (fx- i 1)))))
+(def- every-card () -> i64 !ffi
+  (let* ((r (rig)) (s (rig-s r)) (page (cs/node s 1 0 "UIView")) (last (fill-cards s 2)) (_t (h/chrome-theme (cs/item-n page) 1))
+         (ok (dark-p s last))) (done r) (k/check "every card turns dark" ok)))
+;; Without a view to read the defaults from, a role stays as it is. The class is one that nothing else here uses.
+(def- no-defaults () -> i64 !ffi
+  (let* ((r (rig)) (s (rig-s r)) (x (cs/node s 1 0 "UISlider")) (n (cs/item-n x)) (_r (cs/role! s x "chrome:fab")) (bits (h/node-chrome-bits n))
+         (bg (k/word (h/node-view n) "backgroundColor"))
+         (_a (k/arm 1 2)) (cleared (h/chrome-clear n)) (_z (k/arm 0 0)) (changed (roled s x "chrome:chip" 4)) (_z2 (k/arm 0 0))
+         (same (and (= (h/node-chrome-bits n) bits) (= (k/word (h/node-view n) "backgroundColor") bg))))
+    (done r) (k/check "a role stays without its defaults" (and (fx= cleared -7) (fx= changed -7) same))))
+
+;; An app instance other than 0, as TouchKit has: a sheet's swipe counts only for the instance that pushed it.
+(extern-c d-implement "double_implement" ((c c-str) (s c-str) (i c-ptr)) -> i64)
+(def- instance-id ((self int) (cmd int)) -> int !ffi (ffi-read-i64 (k/area) 1992))
+(def- instances () -> i64 !ffi
+  (let* ((_i (d-implement "AMUIKitViewController" "activeInstanceId" (ffi-callback instance-id ((self c-ptr) (cmd c-ptr)) -> u64))) (r (rig))
+         (s (rig-s r)) (_a (cs/node s 1 0 "UIView")) (_f (h/pres-fixture s (rig-eng r) 0 2 0))
+         (_w (cs/window! (rig-view r) t)) (_e (cs/entry! 0 11 1 2 "S")) (_9 (cs/control! 9 6)) (_s (h/pres-show s (k/area) 1 3))
+         (pc (k/send (k/send (rig-c r) "topPresentationSheet") "sheetPresentationController")) (_c (cs/control! 2 1))
+         (swipe (lambda () -> bool (progn (text) (k/send-1 (k/word pc "delegate") "presentationControllerDidAttemptToDismiss:" pc)
+                                     (has (text) "pop to 0 at epoch 3" 0)))) (same (swipe)) (_8 (cs/control! 9 7)) (other (swipe))
+                                     (_0 (cs/control! 9 0)) (_c2 (cs/control! 2 0)))
+    (done r) (k/check "a swipe counts for its own instance" (and same (not other)))))
+
+;; UIKit needs a turn to take a sheet down. A new stack is there at once, and its sheets come up after that: once, in order, and only those of
+;; the last stack. A sheet that closes meanwhile never comes up, and a controller can go.
+(extern-c d-left "double_part_c_left" () -> i64)
+(def- slow-sheets () -> i64 !ffi
+  (let* ((r (rig)) (s (rig-s r)) (c (rig-c r)) (_n (nodes! s 1)) (_f (h/pres-fixture s (rig-eng r) 0 2 0)) (_w (cs/window! (rig-view r) t))
+         (_e (cs/entry! 0 11 1 2 "A")) (_1 (h/pres-show s (k/area) 1 1)) (_m (cs/control! 11 1)) (_t (text))
+         (up (lambda ((i i64)) -> int (let* ((a (k/word c "presentedViewController")) (b (if (= a 0) 0 (k/word a "presentedViewController")))) (if (fx= i 0) a b))))
+         (old (up 0)) (_e2 (cs/entry! 0 12 2 2 "B")) (_e3 (cs/entry! 1 13 3 2 "C")) (rc (h/pres-show s (k/area) 2 2)) (waits (= (up 0) old))
+         (rc2 (h/pres-show s (k/area) 1 3)) (_e4 (cs/entry! 0 14 4 2 "D")) (rc3 (h/pres-show s (k/area) 2 4)) (one (fx= (d-left) 1)) (x (text))
+         (two (and (not (= (up 0) 0)) (not (= (up 0) old)) (= (up 1) (k/send c "topPresentationSheet"))))
+         (order (and (has x "dismiss, not done yet" 0) (not (has x "UIKit refuses" 0)) (= (k/word (up 1) "presentedViewController") 0)))
+         (rc4 (h/pres-show s (k/area) 1 5)) (rc5 (h/pres-show s (k/area) 0 6)) (_l (d-left)) (none (= (up 0) 0))
+         (_m0 (cs/control! 11 0)) (rc6 (h/pres-show s (k/area) 1 7)) (again (= (up 0) (k/send c "topPresentationSheet")))
+         (_m1 (cs/control! 11 1)) (_p (cs/fault! "presentation")) (rc7 (h/pres-show s (k/area) 0 8)) (_p0 (cs/fault! ""))
+         (_m2 (cs/control! 11 0)) (_x (k/send-1 c "setPresentedViewController:" 0)) (rc8 (h/pres-show s (k/area) 1 9)) (after (not (= (up 0) 0)))
+         (_m3 (cs/control! 11 1)) (rc9 (h/pres-show s (k/area) 1 10)))
+    (done r)
+    (text)
+    (d-left)
+    (let ((quiet (not (has (text) "present animated 1" 0))))
+      (cs/control! 11 0)
+      (k/total (list (k/check "a stack is there before its sheets are" (and (fx= rc 0) (fx= rc2 0) (fx= rc3 0) waits one))
+                 (k/check "only the last stack's sheets come up" (and two order))
+                 (k/check "a sheet that closed meanwhile does not come up" (and (fx= rc4 0) (fx= rc5 0) none))
+                 (k/check "the next one comes at once" (and (fx= rc6 0) again))
+                 (k/check "a dismissal that throws leaves nothing waiting" (and (fx= rc7 -26) (fx= rc8 0) after))
+                 (k/check "a controller that goes meanwhile shows nothing" (and (fx= rc9 0) quiet)))))))
+
+;; UIKit throws when the new sheet comes up late. The engine hears that it is gone, as after a swipe.
+(def- late-throw () -> i64 !ffi
+  (let* ((r (rig)) (s (rig-s r)) (_n (nodes! s 1)) (_f (h/pres-fixture s (rig-eng r) 0 2 0)) (_w (cs/window! (rig-view r) t))
+         (_e (cs/entry! 0 11 1 2 "A")) (_1 (h/pres-show s (k/area) 1 1)) (_m (cs/control! 11 1)) (_e2 (cs/entry! 0 12 2 2 "B")) (rc (h/pres-show s (k/area) 1 2))
+         (_c (cs/control! 2 1)) (_t (text)) (_p (cs/fault! "presentation")) (_l (d-left)) (_p0 (cs/fault! "")) (told (has (text) "pop to 0 at epoch 2" 0)))
+    (cs/control! 2 0) (cs/control! 11 0) (done r)
+    (k/check "a late sheet that UIKit refuses is taken back" (and (fx= rc 0) told))))
+;; Completions, a theme turn, a detent and a swipe that come after the controller. Everything is freed in the end.
+(def- late () -> i64 !ffi
+  (let* ((warm (rig)) (_w (done warm)) (pool (o/pool-push)) (r (rig)) (s (rig-s r)) (c (rig-c r)) (base-blocks (k/blocks))
+         (a (cs/node s 1 0 "UIView")) (b (cs/node s 2 0 "UIView")))
+    (h/pres-fixture s (rig-eng r) 0 2 0) (h/set-prop (cs/item-n a) 21 2) (h/set-prop (cs/item-n b) 21 2) (cs/entry! 0 11 1 1 "A")
+    (cs/entry! 1 12 2 1 "B")
+    (h/pres-show s (k/area) 1 1) (h/pres-show s (k/area) 2 2) (h/pres-show s (k/area) 1 3) (h/chrome-theme (cs/item-n a) 1)
+    (cs/window! (rig-view r) t) (cs/entry! 0 11 1 2 "Sheet") (h/pres-show s (k/area) 1 4)
+    (let* ((pc (k/retain (k/send (k/send c "topPresentationSheet") "sheetPresentationController"))) (swipe (k/retain (k/send pc "delegate")))
+           (_x (cs/window! (rig-view r) nil)))
+      (k/send-1 c "setPresentedViewController:" 0) (c-destroy (rig-eng r)) (k/finish s) (o/pool-pop pool)
+      (let* ((pool-2 (o/pool-push)) (_t (text)) (_s (k/send-1 swipe "presentationControllerDidAttemptToDismiss:" pc)) (quiet (equal (text) ""))
+             (ran (k/drain)) (_p (cs/dump pc)) (heights (has (text) "custom alien.sheet.large' 100.0 120.0" 0)))
+        (k/release swipe) (k/release pc) (o/pool-pop pool-2)
+        (k/total (list (k/check "a late swipe finds no controller" quiet) (k/check (cat "late work ran " (str ran)) (fx= ran 4))
+                   (k/check "a detent works without its controller" heights)
+          (k/check (cat "blocks left " (str (- (k/blocks) base-blocks))) (= (k/blocks) base-blocks))))))))
+
+;; A stack of eight, dropped and built again, leaves no object behind.
+(def- leaks ((s int) (view int) (i i64) (kind i64)) -> int !ffi
+  (if (fx= i 8) 0 (progn (cs/entry! i (fx+ 40 i) (fx+ 1 i) (if (fx= kind 0) (fx+ 1 (mod i 3)) kind) "T") (leaks s view (fx+ i 1) kind))))
+(def- nodes! ((s int) (i i64)) -> bool !ffi (if (fx> i 8) t (progn (cs/node s i 0 "UIView") (nodes! s (fx+ i 1)))))
+(def- churn ((r Rig) (kind i64)) -> i64 !ffi
+  (let ((s (rig-s r)))
+    (nodes! s 1) (h/pres-fixture s (rig-eng r) 0 2 0) (leaks s 0 0 kind)
+    (let* ((round (lambda () -> int (let ((pool (o/pool-push))) (h/pres-show s (k/area) 8 1) (h/pres-show s (k/area) 3 2) (h/pres-show s (k/area) 8 3)
+                                      (h/pres-show s (k/area) 0 4) (k/drain) (text) (o/pool-pop pool) (k/live))))
+           (_1 (round)) (live (round)) (again (round)))
+      (h/clear s)
+      (k/check (cat "a stack of kind " (str kind) " leaks " (str (- again live))) (= again live)))))
+
+(def- churn-roles () -> i64 !ffi
+  (let* ((r (rig)) (s (rig-s r)) (a (cs/node s 1 0 "UIView")) (b (cs/node s 2 0 "UIView")) (x (cs/node s 3 4 "UILabel"))
+         (_l (h/link s (cs/item-n a) (cs/item-n x)))
+         (round (lambda () -> int (let ((pool (o/pool-push))) (cs/role! s a "chrome:tab_active") (cs/role! s a "chrome:tabbar")
+                                    (cs/role! s a "chrome:tabbar") (h/chrome-sync (cs/item-n a)) (cs/role! s b "chrome:unknown")
+                                    (h/chrome-theme (cs/item-n b) 1)
+                                    (h/chrome-theme (cs/item-n b) 1) (h/chrome-theme (cs/item-n b) 0) (h/chrome-clear (cs/item-n a))
+                                    (h/chrome-clear (cs/item-n b)) (k/drain) (text) (o/pool-pop pool) (k/live))))
+         (_1 (round)) (live (round)) (again (round)) (_t (cs/role! s a "chrome:tab_active")) (_f (h/chrome-sync (cs/item-n a)))
+         (_c (h/chrome-clear (cs/item-n a)))
+         (clean (and (= (h/node-chrome-bits (cs/item-n a)) 0) (= (h/node-tinted (cs/item-n a)) 0) (= (h/node-blur (cs/item-n a)) 0)
+                  (= (h/node-chrome-role (cs/item-n a)) 0))))
+    (done r) (k/total (list (k/check (cat "roles leak " (str (- again live))) (= again live)) (k/check "a cleared role leaves no bits" clean)))))
+
+(def- probe ((name int)) -> i64 !ffi
+  (if (equal (or (ffi-read-cstr name 16) "") "text") (cases t)
+    (let* ((pool (o/pool-push)) (first (default-source)) (bad (fx+ first (cases nil))) (_p (o/pool-pop pool)) (pool-2 (o/pool-push)) (r (rig))
+           (_w (cs/window! (rig-view r) t)))
+      (k/total (list bad (churn r 1) (churn r 2) (churn r 0) (progn (cs/window! (rig-view r) nil) (churn r 0)) (progn (done r) (o/pool-pop pool-2) 0)
+        (app-code) (gone-nodes) (engine-words) (nulls) (slow-sheets) (late-throw) (late) (churn-roles) (every-card) (no-defaults) (lets-go 1 (progn (left-over 0) (left-over 0)))
+        (cleared-push 1 1) (cleared-push 1 3) (kept 1 1 0 5) (kept 1 2 0 6) (kept 1 3 0 6) (kept 1 0 0 4) (kept 1 4 0 1) (color-kept)
+        (tallies
+          (list "1: 85 messages, 12 1, 157 0" "2: 74 messages, 10 1, 137 0" "3: 147 messages, 23 1, 270 0" "4: 109 messages, 17 1, 200 87"
+            "5: 23 messages, 2 1, 26 0" "6: 25 messages, 3 0, 0 0" "7: 17 messages, 0 0, 0 0" "8: 22 messages, 0 0, 0 0" "9: 33 messages, 0 0, 0 0"
+            "10: 21 messages, 0 0, 0 0" "11: 0 messages, 0 0, 0 0" "12: 8 messages, 0 0, 0 0" "13: 5 messages, 0 0, 5 0" "14: 0 messages, 0 0, 0 0"
+            "15: 15 messages, 0 0, 0 0" "16: 1 messages, 0 0, 0 0"
+            "17: 22 messages, 2 0, 2 0") 1) (instances) (k/check "nothing waits for a time" (= (d-count 80) 0)))))))
+(export-c "host_probe" probe ((name c-ptr)) -> i32 :on-error 99)

@@ -3,20 +3,24 @@
 ;;;
 ;;; A native .als build has no imports, so the files are joined in the order below. Every build list calls this script:
 ;;; - `join OUT.als [EXTRA.als ...]` writes the joined source, with extra files at its end (tests add their own leaves).
-;;; - `objects ALIEN TARGET MINOS PREFIX` compiles PREFIXuikit_host.o and PREFIXuikit_host_symbols.o for arm64 iOS. Link both.
+;;; - `objects ALIEN TARGET MINOS PREFIX` compiles PREFIXuikit_host.o and PREFIXuikit_host_symbols.o for arm64 iOS. Every app links both.
+;;; - `dev ALIEN TARGET MINOS PREFIX` compiles PREFIXuikit_host_dev.o: hot reload, gesture tapes and the error label. A build of AMUIKitHost.m
+;;;   without ALIEN_TOUCH_RELEASE and ALIEN_TOUCH_AOT_ONLY needs it too, and no other build refers to it, so an archive can hold all three.
+;;; - `join-dev OUT.als` writes the source of that object.
+;;; - `pick OUT.als NAME ...` writes only these definitions, in the host's order, for another module that uses the same ones: the SDK app,
+;;;   AlienPic and the opt-in Kit. A name that the host does not define is an error.
 ;;; - `where ALIEN OUT.als [EXTRA.als ...]` names the definition of a compile error, since the compiler does not. It replaces one body
 ;;;   at a time by a stub until the error goes away or changes. If several have the same error, it names those that fail on their own.
-;;; HOST_BUILD=release in the environment leaves host_dev.als out, for a release or AOT-only app. Default is a debug build.
 ;;; S31A_ALIEN in the environment names a compiler with S3-1a in place of ALIEN, until every build/alien has it.
 ;;; HOST_DIR in the environment replaces the folder of the files, for planted faults.
 
 (import sh :as sh)
 (import str :as s)
 
-(def- files () -> (list str) !exec
+(def- files () -> (list str)
   (list "layout" "c" "rt" "block" "state" "node" "geom" "table"
     "tree" "frame" "access" "native" "bind" "props" "visual" "text" "font" "image" "tint" "chrome" "present" "control" "effects" "input"
-    "scroll" (if (equal (sh/getenv-or "HOST_BUILD" "debug") "release") "dev_none" "dev") "anim" "ops" "attach"))
+    "scroll" "anim" "ops" "attach"))
 (def- dir () -> str !exec (sh/getenv-or "HOST_DIR" "ext/touch/ios/host"))
 (def- read-all ((paths (list str)) (acc (list str))) -> str !fs-ro
   (if (null paths) (bytes-concat (reverse acc)) (read-all (cdr paths) (cons "\n" (cons (read-file (car paths)) acc)))))
@@ -25,18 +29,46 @@
 (def- map-list ((f (fn (str) str)) (xs (list str))) -> (list str) (if (null xs) nil (cons (f (car xs)) (map-list f (cdr xs)))))
 (def- write-joined ((out str) (extra (list str))) -> i64 (!exec !fs !fs-ro !try) (progn (sh/write-atomic out (joined extra) 420) 0))
 
+;; The first definition of each name, and an error for names that are left over.
+(def- picked ((forms (list any)) (names (list str)) (acc (list str))) -> str
+  (if (null forms) (if (null names) (bytes-concat (reverse acc)) (error (cat "the UIKit host does not define " (str names))))
+    (let* ((f (car forms)) (n (if (and (pairp f) (symbolp (nth 1 f))) (str (nth 1 f)) "")) (hit (member n names)))
+      (picked (cdr forms) (if hit (without n names) names) (if hit (cons "\n" (cons (format-sexp f) acc)) acc)))))
+(def- without ((n str) (xs (list str))) -> (list str) (cond ((null xs) nil) ((equal n (car xs)) (cdr xs)) (t (cons (car xs) (without n (cdr xs))))))
+(def- pick ((out str) (names (list str))) -> i64 (!exec !fs !fs-ro !try) (progn (sh/write-atomic out (picked (parse-lisp (joined nil)) names nil) 420) 0))
+
+;; What host_dev.als uses of the host. Its object has a copy of each, and works on the table and the states of the host's object.
+(def- dev-uses () -> (list str)
+  (list "herorect" "animout" "host" "context" "msg" "c_sel" "c_class" "c_add_method" "c_retain" "c_release" "c_autorelease" "c_store" "c_mark" "c_calloc" "c_string"
+    "c_format_number" "c_format_numbers" "c_format_text" "l_delta_cap" "sendgetf" "send" "send-1" "send-2" "send-f" "send-f2" "send-f4"
+    "to-words" "to-host" "load-word" "call-word" "add-methods" "process-table" "alien-variable" "table" "publish" "state-of"
+    "host-hold" "let-go" "effect-flush" "engine-of" "args-at" "geom-bounds" "geom-center" "geom-frame" "geom-content-size"
+    "geom-content-offset" "geom-safe-insets" "geom-transform" "geom-shadow-offset" "geom-layer-class" "invocation" "to-slot"
+    "getter-slot" "getter-take" "getter-keep" "getter-new" "fetch" "fetch-kept" "six-4" "bounds" "safe-insets"))
+(def- write-dev ((out str)) -> i64 (!exec !fs !fs-ro !try)
+  (progn (pick out (dev-uses)) (sh/write-atomic out (cat (read-file out) (read-file (cat (dir) "/host_dev.als"))) 420) 0))
+
 ;; macOS has no timeout command.
 (def- limited () -> (list str) !exec (if (null (sh/which "timeout")) nil (list "timeout" "120")))
 ;; Compiles one object, and returns the compiler's text on failure, else "".
 (def- compile ((alien str) (flags (list str)) (src str) (out str)) -> str !exec
   (let ((r (sh/exec-cmd (append (limited) (cons (sh/getenv-or "S31A_ALIEN" alien) (list "--alien-s" "--allow-extern-c")) (append flags (list "--file" src "--out-obj" out))) "")))
     (if (= (at r 0) 0) "" (cat (at r 1) (at r 2) "failed"))))
+(def- ios-flags ((target str) (minos str)) -> (list str) (list "--target" target "--minos" minos "-Os"))
+(def- checked () -> (list str) (list "--allow-fp-simd" "--allow-static-mut" "--verify-ir"))
+;; The host's object is not --hidden: am_uikit_host_ops and am_uikit_build_transform are public, also in a dynamic framework.
 (def- objects ((alien str) (target str) (minos str) (prefix str)) -> i64 (!exec !fs !fs-ro !io !try)
-  (let* ((src (cat prefix "uikit_host.als")) (_w (write-joined src nil)) (ios (list "--hidden" "--target" target "--minos" minos "-Os"))
-         (a (compile alien (append ios (list "--allow-fp-simd" "--allow-static-mut" "--verify-ir")) src (cat prefix "uikit_host.o")))
-         (b (compile alien ios (cat (dir) "/host_symbols.als") (cat prefix "uikit_host_symbols.o"))))
+  (let* ((src (cat prefix "uikit_host.als")) (_w (write-joined src nil)) (ios (ios-flags target minos))
+         (a (compile alien (append ios (checked)) src (cat prefix "uikit_host.o")))
+         (b (compile alien (cons "--hidden" ios) (cat (dir) "/host_symbols.als") (cat prefix "uikit_host_symbols.o"))))
     (sh/exec-cmd (list "rm" "-f" src) "")
     (if (equal (cat a b) "") 0 (progn (print-err (cat a b)) 1))))
+;; The object of a debug build.
+(def- dev-object ((alien str) (target str) (minos str) (prefix str)) -> i64 (!exec !fs !fs-ro !io !try)
+  (let* ((src (cat prefix "uikit_host_dev.als")) (_w (write-dev src))
+         (a (compile alien (cons "--hidden" (append (ios-flags target minos) (checked))) src (cat prefix "uikit_host_dev.o"))))
+    (sh/exec-cmd (list "rm" "-f" src) "")
+    (if (equal a "") 0 (progn (print-err a) 1))))
 
 ;; ---- where ----
 
@@ -87,6 +119,9 @@
 (def xa-cli-main () -> i64 (!exec !fs !fs-ro !io !try)
   (let* ((v (sys-argv)) (n (len v)) (mode (if (> n 1) (at v 1) "")))
     (cond ((and (equal mode "join") (>= n 3)) (write-joined (at v 2) (args-from v 3)))
+          ((and (equal mode "join-dev") (= n 3)) (write-dev (at v 2)))
+          ((and (equal mode "dev") (= n 6)) (dev-object (at v 2) (at v 3) (at v 4) (at v 5)))
+          ((and (equal mode "pick") (>= n 4)) (pick (at v 2) (args-from v 3)))
           ((and (equal mode "objects") (= n 6)) (objects (at v 2) (at v 3) (at v 4) (at v 5)))
           ((and (equal mode "where") (>= n 4)) (where (at v 2) (at v 3) (args-from v 4)))
-          (t (print-err "usage: join_host.aln join OUT.als [EXTRA.als ...] | objects ALIEN TARGET MINOS PREFIX | where ALIEN OUT.als [EXTRA.als ...]") 1))))
+          (t (print-err "usage: join_host.aln join OUT.als [EXTRA.als ...] | join-dev OUT.als | pick OUT.als NAME ... | objects ALIEN TARGET MINOS PREFIX | dev ALIEN TARGET MINOS PREFIX | where ALIEN OUT.als [EXTRA.als ...]") 1))))

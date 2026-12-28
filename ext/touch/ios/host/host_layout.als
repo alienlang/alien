@@ -18,7 +18,7 @@
   ;; UIKit variables: weights light to heavy, the ten traits that the a11y-project leaf reads, then objects. The slab is an address.
   (weights (array f64 6)) (trait_none i64) (traits_rest (array i64 9)) (curve_continuous i64) (font_name i64) (size_category_note i64)
   (keyboard_change_note i64) (keyboard_hide_note i64) (keyboard_end_key i64) (detent_medium i64) (common_modes i64) (slab_max i64)
-  ;; One kept NSInvocation for each struct that UIKit returns often. See host_geom.als.
+  ;; One kept NSInvocation for each struct that UIKit returns often, in the process table only: host_geom.als takes it out for a read.
   (get_bounds i64) (get_center i64) (get_frame i64) (get_content_size i64) (get_content_offset i64) (get_safe_insets i64)
   (get_transform i64) (get_shadow_offset i64)
   ;; Each part's own table of implementations and callbacks. See `call-word` in host_rt.als.
@@ -152,6 +152,8 @@
   (hero_from HeroRect) (hero_from_rest (array HeroRect 63)) (hero_to HeroRect) (hero_to_rest (array HeroRect 63))
   (anim_outs AnimOut) (anim_outs_rest (array AnimOut 63)) (anim_engine_words (array i64 2)) (anim_next_gen u32) (anim_pad2 u32)
   (anim_engine_rest (array i64 897))
+  ;; The node of each tick record as the tick began, by serial, 0 for none.
+  (anim_serials (array i64 64))
   ;; Memory whose address goes to UIKit for the length of one call. Only host_geom.als and host_anim.als use it.
   (six f64) (six_rest (array f64 5)) (call_args (array f64 8)) (anim_unused (array u32 4))
   (tree_resetting i64) (tree_reset_serial i64) (root_serial i64)

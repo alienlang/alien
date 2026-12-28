@@ -1,0 +1,117 @@
+;;; tests/touch/ios_host/fault_b.aln -- What properties, text, fonts and images do, one step after another, for the sweeps.
+;;;
+;;; - As in fault_probe.aln, a run has one fault: a message answers 0, an allocation fails, every node is freed, or the controller goes.
+;;;   Here that can also happen while a worker decodes or a download ends.
+;;; - Each run goes through all steps twice, the first time without the fault. The second time may leave no more objects, blocks and memory than the
+;;;   first: a leak after a failure is a violation too.
+
+(import probe_kit :as k)
+(import objc_rt :as o)
+(import host_api :as h)
+(import part_b_api :as b)
+
+(extern-c c-auto "objc_autorelease" ((o c-ptr)) -> c-ptr)
+(extern-c c-block-release "_Block_release" ((b c-ptr)) -> void)
+
+;; The controller, in the first word of the probe buffer, 0 once it was let go.
+(def- controller () -> int !ffi (ffi-read-i64 (k/area) 0))
+(def- on-clear () -> bool !ffi (let ((s (h/of (controller)))) (if (= s 0) t (progn (h/clear s) t))))
+(def- on-gone () -> bool !ffi (let ((c (controller))) (h/put! (k/area) 0) (k/release c)))
+;; The end of the controller, until host_control has its own. Unlike the one of probe_kit it gives the object back too.
+(extern-c b-implement "double_implement" ((c c-str) (s c-str) (i c-ptr)) -> i64)
+(extern-c b-super "objc_msgSendSuper" ((info c-ptr) (sel c-ptr) (a u64) (b u64) (c u64) (e u64)) -> u64)
+(extern-c b-anim-stop "p_anim_stop" ((s c-ptr)) -> i64)
+(def- on-dealloc ((self int) (cmd int)) -> bool !ffi
+  (let ((s (h/of self)) (info (k/alloc 16)))
+    (if (= s 0) t (progn (b-anim-stop s) (h/attach self 0) (h/free s) t))
+    (ffi-write-ptr info 0 self) (ffi-write-ptr info 8 (o/cls "UIViewController")) (b-super info cmd 0 0 0 0) (k/free info)))
+(def- state () -> int !ffi (h/of (controller)))
+
+;; A step finds the state again, and does nothing once it has gone.
+(def- num ((id i64) (p i64) (x i64)) -> i64 !ffi (let ((s (state))) (if (= s 0) 0 (b/num s id p x))))
+(def- text ((id i64) (p i64) (x str)) -> i64 !ffi (let ((s (state))) (if (= s 0) 0 (b/text s id p x))))
+(def- unset ((id i64) (p i64)) -> i64 !ffi (let ((s (state))) (if (= s 0) 0 (b/unset s id p))))
+(def- node! ((id i64) (kind i64) (class str)) -> i64 !ffi
+  (let ((s (state)))
+    (if (= s 0) 0
+      (let* ((v (k/new class)) (room (h/reserve s)) (n (if (fx= room 0) (h/node-new s id kind v) 0)))
+        (if (= n 0) 0 (progn (b/init n) (h/add s n) (b/put-word n 15 1) (h/put-handler n 4 1) 0)) (k/release v) 0))))
+(def- view ((id i64)) -> int !ffi (let* ((s (state)) (n (if (= s 0) 0 (h/find s id)))) (if (= n 0) 0 (h/node-view n))))
+(def- send ((id i64) (name str) (x int)) -> i64 !ffi (let ((v (view id))) (if (= v 0) 0 (progn (k/send-1 v name x) 0))))
+(def- to-controller ((name str) (x int)) -> i64 !ffi (let ((c (controller))) (if (= c 0) 0 (progn (k/retain c) (k/send-1 c name x) (k/release c) 0))))
+(def- settle () -> i64 !ffi (progn (b/work 100) (k/drain)))
+
+(def- nodes () -> i64 !ffi
+  (progn (node! 1 0 "UIView") (node! 4 4 "UILabel") (node! 5 5 "UIButton") (node! 6 6 "UITextField") (node! 7 7 "UIImageView") (node! 8 8 "UIScrollView") (node! 10 10 "UISwitch") (node! 17 7 "UIImageView")
+    (let* ((s (state)) (p (if (= s 0) 0 (h/find s 1))) (n (if (= s 0) 0 (h/find s 4)))) (if (or (= p 0) (= n 0)) 0 (progn (h/kid-insert p 0 n) (h/put! (+ n (h/node-at 6)) p) 0)))))
+;; Every number that a node of this kind takes, then a default.
+(def- numbers ((id i64) (ps (list i64))) -> i64 !ffi (if (null ps) 0 (progn (num id (car ps) 3) (numbers id (cdr ps)))))
+(def- all-numbers () -> i64 !ffi
+  (progn (numbers 1 (list 1 2 5 6 7 8 9 12 20 21 22 23)) (numbers 4 (list 3 4 9 14 15 22)) (numbers 5 (list 3 11)) (numbers 6 (list 3 15 11 30 31)) (numbers 7 (list 18)) (numbers 8 (list 17)) (numbers 10 (list 10 11)) (unset 4 3) (unset 1 5)))
+(def- moves () -> i64 !ffi
+  (progn (num 1 27 200) (num 1 28 3) (num 1 8 100) (num 1 1 77) (num 1 24 32) (num 1 23 300) (k/drain) (num 1 8 100) (num 1 27 0) (num 1 24 0)))
+(def- strings () -> i64 !ffi
+  (progn (text 4 100 "one") (text 5 100 "two") (text 6 100 "three") (num 6 13 2) (text 6 101 "type") (text 4 103 "name") (text 4 104 "header") (text 4 105 "id") (unset 4 103) (text 4 100 (bytes-byte 255))))
+(def- focus () -> i64 !ffi
+  (let ((w (k/new "UIWindow")))
+    (num 6 11 1) (num 6 32 1) (send 6 "setWindow:" w) (k/drain) (unset 6 32) (send 6 "setRefuses:" 1) (num 6 32 1) (send 6 "setRefuses:" 0) (to-controller "viewDidAppear:" 1) (to-controller "textFieldDidBeginEditing:" 0) (send 6 "setWindow:" 0) (k/release w) 0))
+(def- measures () -> i64 !ffi
+  (let* ((c (k/retain (controller))) (s (h/of c)))
+    (if (= s 0) 0 (progn (b/measure s 0 400 224 512 1 "word") (let ((s2 (h/of c))) (if (= s2 0) 0 (b/measure s2 0 400 224 512 1 "word"))))) (k/release c) 0))
+(def- caches () -> i64 !ffi
+  ;; The controller makes them itself, so it is there.
+  (let* ((c (controller)) (s (h/of c)))
+    (if (= s 0) 0 (progn (k/retain c) (h/put! (+ s (h/host-at 18)) (b/new-cache s 9 0)) (h/put! (+ s (h/host-at 19)) (b/new-cache s 9 0)) (b/hosts! s "img.test") (k/release c) 0))))
+
+(def- photos () -> i64 !ffi
+  (progn
+    (b/files " photo_001.jpg photo_002.png bad:photo_003.jpg named:hero p.jpg ")
+    (text 7 102 "photo_001") (settle) (text 17 102 "photo_001") (text 17 107 "p") (text 7 102 "hero") (text 7 102 "icon:home") (text 7 102 "icon:home")
+    (text 17 102 "photo_003") (settle) (text 17 106 "bundle://photo_002") (settle) (text 17 102 "") (settle)
+    ;; Forgotten again, so that the next time decodes too.
+    (to-controller "didReceiveMemoryWarning" 0)))
+(def- jpeg () -> str (b/octets (list 255 216 255 224 0 1 2 3 4 5 6 7 8 9 10 11 12) ""))
+(def- on-answer ((block int) (request int)) -> bool !ffi (progn (h/put! (+ (k/area) 24) (+ (ffi-read-i64 (k/area) 24) 1)) t))
+;; Ends the download of a node, if it has one.
+(def- ends ((id i64) (status i64)) -> i64 !ffi
+  (let* ((s (state)) (n (if (= s 0) 0 (h/find s id))) (t0 (if (= n 0) 0 (k/retain (h/node-image-task n)))))
+    (if (= t0 0) 0
+      (let ((r (c-auto (k/new "NSHTTPURLResponse")))) (k/send-1 r "setStatusCode:" status) (b/complete t0 (b/data (jpeg)) r 0) (b/complete t0 0 0 1) (k/release t0) (k/drain) 0))))
+(def- downloads () -> i64 !ffi
+  (progn (text 7 106 "https://img.test/a") (ends 7 200) (text 17 106 "https://img.test/a") (text 17 106 "https://img.test/b") (ends 17 404) (text 17 106 "https://other.test/a") (text 17 106 "https://img.test/c") (redirects) (text 17 102 "hero") (settle)
+    (to-controller "didReceiveMemoryWarning" 0)))
+;; Whatever fails, the completion of a redirect is called once.
+(def- redirects () -> i64 !ffi
+  (let* ((s (state)) (session (if (= s 0) 0 (h/image-session s))) (delegate (if (= session 0) 0 (k/retain (k/word session "delegate")))) (c (if (= delegate 0) 0 (h/context-new s))) (done (if (= c 0) 0 (h/block s (ffi-callback on-answer ((block c-ptr) (request c-ptr)) -> void) c))))
+    (k/release c)
+    (if (= done 0) 0
+      (let ((request (c-auto (k/new "NSURLRequest"))))
+        (k/send-1 request "setURL:" (k/send-1 (o/cls "NSURL") "URLWithString:" (b/data "https://img.test/d"))) (h/put! (+ (k/area) 24) 0)
+        (b/redirect delegate request done) (k/drain) (c-block-release done) (if (= (ffi-read-i64 (k/area) 24) 1) 0 (b/bad (cat "a redirect was answered " (str (ffi-read-i64 (k/area) 24)) " times")))))
+    (k/release delegate) 0))
+;; What is under way when the controller goes.
+(def- farewell () -> i64 !ffi
+  (progn (b/files " y1.jpg y2.jpg ") (text 7 102 "y1") (text 17 107 "y2") (num 1 27 200) (num 1 24 160) (unset 6 32) (num 6 32 1)
+    (let ((c (controller))) (h/put! (k/area) 0) (k/release c)) (settle)))
+
+;; What a process keeps is empty after each round. Twice, since the fault can be here.
+(def- empty! () -> int !ffi (progn (k/send (b/cell (h/table) 6) "removeAllObjects") (k/send (b/cell (h/table) 7) "removeAllObjects") (k/send (b/cell (h/table) 9) "removeAllObjects")))
+(def- round ((kind i64) (place i64)) -> i64 !ffi
+  (let* ((s (k/setup)) (_a (k/arm kind place)) (_c (h/put! (k/area) (h/controller s))) (pool (o/pool-push)))
+    (caches) (nodes) (all-numbers) (moves) (strings) (focus) (measures) (photos) (downloads) (k/drain) (farewell)
+    (empty!) (empty!) (o/pool-pop pool) 0))
+(def- grown ((what str) (from int) (to int)) -> i64 !ffi (if (<= to from) 0 (b/bad (cat (str (- to from)) " more " what))))
+;; The first 40 places of the allocation sweep are in the attachment, which must refuse: k/setup then ends the run with an error. The others count
+;; from the second time on, and the same number of strings at the end makes up for the 40.
+(def- first-setup ((kind i64) (place i64)) -> int !ffi
+  (if (or (not (fx= kind 2)) (fx> place 40)) (progn (k/arm 0 0) (k/setup))
+    (let ((s (k/setup))) (if (>= (b/counted) place) (b/bad "the host attached without memory") 0) (k/arm 0 0) s)))
+(def- strings-of ((s int) (n i64)) -> i64 !ffi (if (fx= n 0) 0 (progn (k/release (h/string s 0 0)) (strings-of s (fx- n 1)))))
+(def- probe ((name int)) -> i64 !ffi
+  (let* ((kind (b/fault 0)) (place0 (b/fault 1)) (s0 (first-setup kind place0)) (_f (k/finish s0)) (place (if (fx= kind 2) (if (fx> place0 40) (fx- place0 40) 1000000) place0)) (_m (b/mark)) (_h (k/hooks (ffi-callback on-clear () -> void) (ffi-callback on-gone () -> void)))
+         (_d (b-implement "AMUIKitViewController" "dealloc" (ffi-callback on-dealloc ((self c-ptr) (cmd c-ptr)) -> void)))
+         (_r (round 0 0)) (live (k/live)) (blocks (k/blocks)) (memory (k/memory)) (_s (round kind place)))
+    (if (fx= kind 2) (strings-of (h/table) (if (fx> place0 40) 40 100)) 0)
+    (grown "objects" live (k/live)) (grown "blocks" blocks (k/blocks)) (grown "pieces of memory" memory (k/memory))
+    (k/check "no violation" (= (k/violations) 0))))
+(export-c "host_probe" probe ((name c-ptr)) -> i32 :on-error 99)

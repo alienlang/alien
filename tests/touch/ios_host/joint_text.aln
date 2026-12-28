@@ -1,0 +1,29 @@
+;;; tests/touch/ios_host/joint_text.aln -- One number for the text of a run. It leaves out where the hosts differ on purpose.
+;;;
+;;; - A native sheet has the page's light or dark style, and another class of delegate.
+;;; - A push without a transition does not lay out at once.
+;;; - A picture view that never had a picture does not get nil. The sign of a zero is not compared.
+
+(module joint_text
+  (import objc_rt :as o)
+  (export fold line-end starts-p print-lines digits)
+
+  (def fold ((x str)) -> i64 (fold-text x 0 0))
+  (def line-end ((x str) (i i64)) -> i64 (if (or (fx>= i (len x)) (fx= (byte x i) 10)) i (line-end x (fx+ i 1))))
+  (def- word-end ((x str) (i i64) (e i64)) -> i64 (if (or (fx>= i e) (fx= (byte x i) 32)) i (word-end x (fx+ i 1) e)))
+  (def starts-p ((x str) (i i64) (y str)) -> bool (and (fx<= (fx+ i (len y)) (len x)) (equal (sub x i (fx+ i (len y))) y)))
+  (def- fold-word ((x str) (i i64) (e i64) (acc i64)) -> i64 (if (fx>= i e) (mod (fx+ (fx* acc 31) 7) 2147483647) (fold-word x (fx+ i 1) e (mod (fx+ (fx* acc 257) (byte x i)) 2147483647))))
+  ;; Folds the words of one line from i on. sheet-p is true for the line of a controller that is presented.
+  (def- fold-words ((x str) (i i64) (e i64) (sheet-p bool) (acc i64)) -> i64
+    (if (fx>= i e) (fx+ acc 1)
+      (let ((w (word-end x i e)))
+        (fold-words x (fx+ w 1) e sheet-p
+          (cond ((or (equal (sub x i w) "image=nil") (and sheet-p (starts-p x i "overrideUserInterfaceStyle="))) acc)
+                ((starts-p x i "delegate=AMUIKitSheetDelegate") (fold-word "delegate=AMUIKitContext" 0 23 acc))
+                ((equal (sub x i w) "-0.0") (fold-word "0.0" 0 3 acc)) (t (fold-word x i w acc)))))))
+  (def- fold-text ((x str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len x)) acc
+      (let ((e (line-end x i)))
+        (fold-text x (fx+ e 1) (if (equal (sub x i e) "UIView layoutIfNeeded") acc (mod (fold-words x i e (starts-p x i "UIViewController ") acc) 2147483647))))))
+  (def print-lines ((x str) (i i64)) -> i64 !ffi (if (fx>= i (len x)) 0 (let ((e (line-end x i))) (o/log (cat "|" (sub x i e))) (print-lines x (fx+ e 1)))))
+  (def digits ((x str) (i i64) (acc i64)) -> i64 (if (fx>= i (len x)) acc (digits x (fx+ i 1) (fx+ (fx* 10 acc) (fx- (byte x i) 48))))))

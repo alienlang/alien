@@ -38,6 +38,18 @@
   (k/total (list (attached (selectors) 0) (k/check "a second attach does nothing" (fx= (c-attach 0) 0))
              (k/check "dev methods need their C functions" (and (= (k/imp "loadBytecodeData:") 0) (= (k/imp "startGestureTape") 0))))))
 
+;; A category of the app gives the class two methods before the host comes: one that UIKit calls, and one with a private name of the host. They
+;; stay, the host attaches, and it adds the rest.
+(extern-c c-pair "objc_allocateClassPair" ((super c-ptr) (name c-str) (extra u64)) -> c-ptr)
+(extern-c c-method "class_addMethod" ((c c-ptr) (s c-ptr) (imp c-ptr) (types c-str)) -> bool)
+(def- on-category ((self int) (cmd int)) -> bool !ffi t)
+(def- category-imp () -> int !ffi (ffi-callback on-category ((self c-ptr) (cmd c-ptr)) -> void))
+(def- category! () -> int !ffi
+  (let ((f (category-imp)) (c (o/cls "AMUIKitViewController")))
+    (c-method c (o/sel "viewDidAppear:") f "v@:B") (c-method c (o/sel "touchFired:") f "v@:@") f))
+(def- category-stays ((f int)) -> i64 !ffi
+  (k/check "the methods of a category stay" (and (= (k/imp "viewDidAppear:") f) (= (k/imp "touchFired:") f) (not (= (k/imp "controlChanged:") f)))))
+
 ;; ---- Table ----
 
 ;; The object in a font weight or trait slot: the double keeps doubles and bits there.
@@ -136,6 +148,17 @@
       (k/check (cat "a struct read sends 2, not " (str cost)) (= cost 2)) (k/check "bounds" (and rect zero)) (k/check "transform" (and same differs moved))
       (k/check "an unused view is kept" (and (= u (h/unused-like s v)) (not (= u v)))) (k/check "a presentation body is weak" (and (= b1 body) (= (h/body x) 0)))
       (k/check "no body" (= (h/body other) 0)) (arguments s v w)))))
+;; An app's view reads the bounds of another view in its own getter, through the state in word 160 of the buffer: of the same controller, then of
+;; a second one. Both answers stay right, and the kept invocation is back at the end.
+(def- on-own-bounds ((self int) (cmd int)) -> bool !ffi (progn (h/bounds (ffi-read-ptr (k/area) 160) (ffi-read-ptr (k/area) 168) (+ (k/area) 176)) t))
+(def- nested ((s int)) -> i64 !ffi
+  (let* ((c2 (k/new "AMUIKitViewController")) (s2 (h/new c2)) (_a (h/attach c2 s2)) (class0 (c-pair (o/cls "UIView") "AMOwnBounds" 0))
+         (_m (c-method class0 (o/sel "bounds") (ffi-callback on-own-bounds ((self c-ptr) (cmd c-ptr)) -> void) "{CGRect=dddd}@:"))
+         (v (k/new "AMOwnBounds")) (other (k/new "UIView")) (_v (k/set-rect v "setBounds:" 0.0 0.0 320.0 5.0)) (_o (k/set-rect other "setBounds:" 0.0 0.0 1024.0 6.0)) (w (k/area))
+         (one (lambda ((inner int)) -> bool (progn (ffi-write-ptr w 160 inner) (ffi-write-ptr w 168 other) (h/bounds s v w) (and (f64= (ffi-read-f64 w 16) 320.0) (f64= (ffi-read-f64 w 24) 5.0) (f64= (ffi-read-f64 w 192) 1024.0)))))
+         (same (one s)) (second (one s2)) (live (k/live)) (before (k/sends)) (_r (h/bounds s other w)) (cost (- (k/sends) before)) (kept (= (k/live) live)))
+    (k/release v) (k/release other) (h/attach c2 0) (h/free s2) (k/release c2)
+    (k/total (list (k/check "a getter that reads bounds again leaves the outer answer alone" same) (k/check "also through another controller" second) (k/check "a kept invocation is back" (and kept (= cost 2)))))))
 ;; Struct results of methods with arguments. The double answers with the arguments themselves.
 (def- arguments ((s int) (v int) (w int)) -> i64 !ffi
   (let* ((_p (h/point-in s v (o/sel "locationInView:") v w)) (point (and (= (ffi-read-ptr w 0) v) (f64= (ffi-read-f64 w 8) 0.0)))
@@ -176,6 +199,13 @@
          (_a (held-by c 0)) (_b (held-by c 1)) (_c (held-by c 2)) (held (= (k/live) (+ live 4))) (_r (k/release c)))
     (fx+ (k/check "a context lets go of its three objects" (and held (= (k/live) live)))
       (k/check "a context gives its weak slot back" (and named (= (slots) before))))))
+;; The context's dealloc under another selector, as after a swizzle, and in an object whose class was changed to a subclass, as an observer does.
+(def- odd-end ((s int) (name str) (odd (fn (int) i64 !ffi))) -> i64 !ffi
+  (let* ((live (k/live)) (bad (k/violations)) (c (h/context-new s)) (v (held-by c 0)) (_o (odd c)))
+    (k/check (cat name " still frees a context") (and (= (k/live) live) (= (k/violations) bad) (= (ffi-read-ptr (k/addr v) 0) 0)))))
+(def- odd-ends ((s int)) -> i64 !ffi
+  (fx+ (odd-end s "a swizzled dealloc" (lambda ((c int)) -> i64 (let ((name (or (ffi-read-cstr (ffi-read-ptr (ffi-read-ptr (k/addr c) 0) 16) 64) ""))) (call-c-fn (c-fn (c-ptr c-ptr) -> void) (d-imp name "dealloc") c (o/sel "case_dealloc")) 0)))
+    (odd-end s "a changed class" (lambda ((c int)) -> i64 (progn (ffi-write-ptr (k/addr c) 0 (c-pair (ffi-read-ptr (k/addr c) 0) "ObservedContext" 0)) (k/release c) 0)))))
 (def- contexts ((s int)) -> i64 !ffi
   (let* ((_a (schedule! s 1 0)) (now (h/keyboard s)) (_b (schedule! s 10 1)) (_c (schedule! s 100 2)) (held (h/keyboard s)) (ran (k/drain)) (then (h/keyboard s))
          (c (h/context-new s)) (v (k/new "UIView")) (_k (h/context-keep c 2 v)) (_v (k/release v)) (kept (and (= (h/context-object c 2) v) (= (k/refs v) 1))) (live (k/live))
@@ -212,7 +242,8 @@
          (measure (call-c-fn (c-fn (c-ptr u16 u16 i32 i32 u16 c-ptr u16 c-ptr c-ptr) -> i32) (op h0 12) s 0 400 256 1000 0 w 3 w (+ w 8))))
     (k/total (list (k/check "the engine accepts the table" (not (= h0 0))) (k/check "17 operations" (filled h0 s 0)) (k/check "with the state as context" (= (ffi-read-ptr h0 728) s))
       (k/check "an unknown node is invalid" (and (fx= (call-3 8 41 8 1) -1) (fx= (call-3 4 41 40 0) -1) (fx= (call-3 4 40 41 0) -1) (fx= (call-3 10 41 8 0) -1) (fx= (text 41) -1)))
-      (k/check "a part that is missing refuses" (and (fx= (call-1 1 50) -100) (fx= (call-3 8 40 8 1) -100) (fx= (text 40) -100) (fx= measure -100)))
+      (k/check "properties arrive" (and (fx= (call-3 8 40 8 51) 0) (f64= (k/prop (h/node-view n) "alpha" 0) 0.2) (fx= (text 40) 0)))
+      (k/check "a text is measured" (fx= measure 0))
       (k/check "wrong kinds and places are invalid" (and (fx= (call-3 15 40 0 0) -1) (fx= (call-3 16 40 0 0) -1) (fx= (call-3 4 40 42 1) -1)))
       (k/check "operations let go of the node and the controller" (and (= (h/node-refs n) 1) (= (h/node-refs list0) 1) (= (k/refs (h/controller s)) 1)))
       (progn (c-destroy h0) 0)))))
@@ -237,10 +268,10 @@
         (k/release x) (k/release v) r))))
 
 (def- probe ((name int)) -> i64 !ffi
-  (let* ((s (k/setup)) (plain (k/new "UIView")) (_d (h/unused-like s plain)) (_p (k/release plain)) (_c (h/color s 1)) (base (k/live)) (pool (o/pool-push))
-         (bad (k/total (list (attachment) (registry s) (children s) (deep s) (owned s) (failures s) (contexts s) (context-ends s))))
+  (let* ((f (category!)) (s (k/setup)) (plain (k/new "UIView")) (_d (h/unused-like s plain)) (_p (k/release plain)) (_c (h/color s 1)) (base (k/live)) (pool (o/pool-push))
+         (bad (k/total (list (attachment) (category-stays f) (registry s) (children s) (deep s) (owned s) (failures s) (contexts s) (context-ends s) (odd-ends s))))
          (_p2 (o/pool-pop pool)) (_q (h/clear s)) (gone (k/check (cat "leaks " (str (- (k/live) base))) (= (k/live) base)))
-         (pool-2 (o/pool-push)) (more (k/total (list (table s) (views s) (orphan) (app-blocks s) (operations s) (shapes)))))
+         (pool-2 (o/pool-push)) (more (k/total (list (table s) (views s) (nested s) (orphan) (app-blocks s) (operations s) (shapes)))))
     (o/pool-pop pool-2) (k/finish s)
     (k/total (list bad gone more (k/check "blocks freed" (= (k/blocks) 0))))))
 (export-c "host_probe" probe ((name c-ptr)) -> i32 :on-error 99)

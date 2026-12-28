@@ -409,22 +409,27 @@
       (set! i (+ i 1)))
     (return (if (< off n) off 0))))
 
-;; ui_present card spec, phase 1 (kind 1 nav bar, 2 sheet, 3 alert; io[0..1] = overlay W, H). Writes io[0..3] frame
-;; (sheet: CGRectInset(20, 48), CGRectNull when negative), io[4] backdrop alpha, io[5] corner radius, io[6] spring
-;; damping, io[7] duration, io[8] entry scale, io[9] entry ty, io[10] alert width (all 0 for the nav bar). Returns
-;; UIViewAutoresizing masks card | label << 8 | dismiss << 16 | center-aligned label << 24 (-1 on bad kind / NULL).
+;; ui_present card spec, phase 1 (kind 1 nav bar, 2 sheet, 3 alert; io[0..1] = overlay W, H; for the nav bar io[2..4] =
+;; safe top, left, right). Writes io[0..3] frame (sheet: CGRectInset(20, 48), CGRectNull when negative), io[4] backdrop
+;; alpha, io[5] corner radius, io[6] spring damping, io[7] duration, io[8] entry scale, io[9] entry ty, io[10] alert width
+;; (all 0 for the nav bar), and for the nav bar io[11] = where the screen's body starts: below the bar. Returns UIViewAutoresizing masks card | label << 8 | dismiss << 16 | center-aligned label << 24 (-1 on bad kind / NULL).
 ;; MAX/MIN follow Foundation's NSObjCRuntime.h (`a < b ? b : a`, `a < b ? a : b`).
 (def- am_uikit_pres_card ((kind i64) (io (ptr f64 mut))) -> i64
   (let ((w f64 (ptr-load-f64 io 0)) (h f64 (ptr-load-f64 io 1)) (k i64 4))
     (cond
       ((= kind 1)
-       (while (< k 11)
-         (ptr-put-f64! io k 0.0)
-         (set! k (+ k 1)))
-       (ptr-put-f64! io 0 0.0)
-       (ptr-put-f64! io 1 0.0)
-       (ptr-put-f64! io 2 w)
-       (ptr-put-f64! io 3 56.0)
+       (let* ((top f64 (ptr-load-f64 io 2))
+              (left f64 (ptr-load-f64 io 3))
+              (right f64 (ptr-load-f64 io 4))
+              (safe-w f64 (f64- (f64- w left) right)))
+         (while (< k 11)
+           (ptr-put-f64! io k 0.0)
+           (set! k (+ k 1)))
+         (ptr-put-f64! io 0 left)
+         (ptr-put-f64! io 1 top)
+         (ptr-put-f64! io 2 (if (= (f64-lt 0.0 safe-w) 1) safe-w 0.0))
+         (ptr-put-f64! io 3 56.0)
+         (ptr-put-f64! io 11 (f64+ top 56.0)))
        ;; Bar and title label FlexibleWidth, centered title (the removed addDefaultNavBar setup).
        (return (bit-or 2 (bit-or (shl 2 8) (shl 1 24)))))
       ((= kind 2)

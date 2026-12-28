@@ -1,0 +1,48 @@
+;;; tests/touch/ios_host/trace_text.aln -- The part of a trace that two hosts must have in common.
+;;;
+;;; - It keeps log lines, calls of the scripted engine, and messages that change something. How a host reads UIKit is its own affair.
+;;; - Fonts and their caches belong to another part, and so do dictionaries that are not mutable. part_d_kit.aln logs setString: and
+;;;   setSourceView: with what they get, so the double's lines for them are left out.
+;;; - Who presents whom is read from UIKit too. Only the presentation itself is in the text.
+;;; - Objects are numbered again by their first appearance, since the hosts create helper objects of their own.
+
+(module trace_text
+  (import str :as s)
+  (export common)
+
+  (def- lines ((t0 str) (i i64) (acc (list str))) -> (list str)
+    (let ((e (s/index-of (sub t0 i (len t0)) "\n"))) (if (or (null e) (< e 0)) (reverse acc) (lines t0 (+ (+ i e) 1) (cons (sub t0 i (+ i e)) acc)))))
+  (def- verbs () -> (list str)
+    (list "set" "add" "remove" "insert" "bring" "end" "begin" "commit" "stop" "present" "dismiss" "impact" "selection" "invalidate" "resign" "become" "super "))
+  (def- starts-any ((x str) (vs (list str))) -> bool (and (pairp vs) (or (s/starts-with x (car vs)) (starts-any x (cdr vs)))))
+  (def- keep-p ((x str)) -> bool
+    (if (s/starts-with x "log: ") (not (s/contains x "host stub"))
+      (let ((i (s/index-of x " ")))
+        (and (not (null i)) (> i 0) (not (starts-any x (list "NSInvocation" "NSCache" "NSDictionary" "UIFont"))) (not (s/contains x " setString: ")) (not (s/contains x " setSourceView: ")) (not (s/ends-with x " presentedViewController")) (not (s/ends-with x " presentingViewController")) (starts-any (sub x (+ i 1) (len x)) (verbs))))))
+  ;; Between the two marks of the probe.
+  (def- inside ((xs (list str)) (on bool) (acc (list str))) -> (list str)
+    (cond ((null xs) (reverse acc)) ((equal (car xs) "log: trace begins") (inside (cdr xs) t acc)) ((equal (car xs) "log: trace ends") (reverse acc))
+          (t (inside (cdr xs) on (if (and on (keep-p (car xs))) (cons (car xs) acc) acc)))))
+  (def- digits ((x str) (i i64)) -> i64 (if (and (< i (len x)) (>= (byte x i) 48) (<= (byte x i) 57)) (digits x (+ i 1)) i))
+  (def- place ((xs (list str)) (x str) (i i64)) -> i64 (cond ((null xs) -1) ((equal (car xs) x) i) (t (place (cdr xs) x (+ i 1)))))
+  ;; A message whose last word is a whole number of six digits or more.
+  (def- no-address ((x str)) -> str
+    (let ((i (s/last-index-of x " ")) (n (len x)))
+      (if (or (s/starts-with x "log: ") (null i) (< i 0) (< (- n i) 7) (< (digits x (+ i 1)) n)) x (cat (sub x 0 i) " an address"))))
+  ;; Bytes that are not ASCII as numbers.
+  (def- plain-p ((x str) (i i64)) -> bool (or (= i (len x)) (and (< (byte x i) 128) (plain-p x (+ i 1)))))
+  (def- numbered ((x str) (i i64) (acc (list str))) -> str
+    (if (= i (len x)) (bytes-concat (reverse acc)) (numbered x (+ i 1) (cons (if (< (byte x i) 128) (sub x i (+ i 1)) (cat "<" (str (byte x i)) ">")) acc))))
+  (def- ascii ((x str)) -> str (if (plain-p x 0) x (numbered x 0 nil)))
+  (def- short ((x str)) -> str (if (> (len x) 400) (cat (sub x 0 60) " and more") x))
+  ;; One line with its numbers replaced; seen holds the old numbers, the latest first.
+  (def- renumber ((x str) (seen (list str)) (acc (list str))) -> (vec any)
+    (let ((i (s/index-of x "#")))
+      (if (or (null i) (< i 0) (= (digits x (+ i 1)) (+ i 1)))
+        (vec (bytes-concat (reverse (cons x acc))) seen)
+        (let* ((e (digits x (+ i 1))) (old (sub x (+ i 1) e)) (at0 (place seen old 0)) (n (len seen)) (now (if (< at0 0) (+ n 1) (- n at0))))
+          (renumber (sub x e (len x)) (if (< at0 0) (cons old seen) seen) (cons (cat (sub x 0 i) "#" (str now)) acc))))))
+  (def- all ((xs (list str)) (seen (list str)) (acc (list str))) -> str
+    (if (null xs) (bytes-concat (reverse acc))
+      (let ((r (renumber (no-address (car xs)) seen nil))) (all (cdr xs) (at r 1) (cons "\n" (cons (ascii (short (at r 0))) acc))))))
+  (def common ((text str)) -> str (all (inside (lines text 0 nil) nil nil) nil nil)))

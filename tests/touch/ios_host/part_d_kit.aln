@@ -1,0 +1,326 @@
+;;; tests/touch/ios_host/part_d_kit.aln -- A scripted engine and the UIKit that part_d_probe.aln needs.
+;;;
+;;; - The link gives the host these functions in place of the engine's (--wrap). Each one logs its call and answers what the probe has
+;;;   planned for it, else 0. A plan can also run an action of the probe in the middle of the call, as app code does in a real turn.
+;;; - on-message answers the messages for which host_double.aln would need to know UIKit. It passes all others on.
+;;; - The leaves are the real ones, and so is the check of a deep link's route.
+
+(module part_d_kit
+  (import objc_rt :as o)
+  (import probe_kit :as k)
+  (export say cell cell! word-at plan! action! effects! record text-of label auto string-of data-of array-of set-4! cells-clear answers! answers answered)
+
+  ;; ---- Cells: 0 to 27 planned answers, then named ones ----
+
+  ;; 28 function whose call runs the action, 29 the action, 30 its callback, 31 code epoch, 32 view epoch, 33 frame, 34 batch and 35 its
+  ;; size, 36 pending y, 37 off the main thread, 38 an iOS before 17.4, 39 reduced motion, 40 completion of openURL, 41 of the share sheet,
+  ;; 42 a popover, 43 no engine, 44 the turn that a replay names, 45 to 47 the
+  ;; app, the pasteboard and the notification center, 48 to 55 for the probe,
+  ;; 56 measured texts, 57 what fails: 1 objects of ours, 2 memory of the size in
+  ;; cell 58, 3 blocks, 4 data, 5 room for data, 6 dictionaries, 11 arrays, 12 nothing, but calls to super are answers, 7 the init of UIKit, 9 a presentation, and it watches the wipe of the service's buffer;
+  ;; 58 how many calls work before that one, 60 logged
+  ;; lines, 61 an object that
+  ;; a sweep asks something in front of each of these messages.
+  (def cell ((i i64)) -> int !ffi
+    (let ((v (ffi-read-i64 (k/area) (fx+ 512 (fx* 8 i))))) (if (< v -4611686018427387904) (+ v 18446744073709551616) v)))
+  ;; A number, or an object, whose bit 63 is set.
+  (def cell! ((i i64) (v int)) -> bool !ffi
+    (let ((at0 (fx+ 512 (fx* 8 i)))) (if (> v 9223372036854775807) (ffi-write-ptr (k/area) at0 v) (ffi-write-i64 (k/area) at0 v)) t))
+  ;; A word of an object of the double, by its plain address.
+  (def word-at ((x int) (at0 i64)) -> int !ffi (ffi-read-ptr (k/addr x) at0))
+  (def- word! ((x int) (at0 i64) (v int)) -> bool !ffi (progn (ffi-write-ptr (k/addr x) at0 v) t))
+  (def cells-clear ((i i64)) -> bool !ffi (if (fx= i 40) (progn (cell! 31 7) (cell! 32 3) (cell! 33 9)) (progn (if (fx= i 30) t (cell! i 0)) (cells-clear (fx+ i 1)))))
+  ;; Each line costs one message, which cell 60 counts.
+  (def say ((line str)) -> i64 !ffi (progn (cell! 60 (+ (cell 60) 1)) (o/log line) 0))
+
+  ;; Function i answers these, one for each call, each above -120. Then 0 again.
+  (def plan! ((i i64) (rcs (list int))) -> bool !ffi (cell! i (packed rcs)))
+  (def- packed ((rcs (list int))) -> int (if (null rcs) 0 (+ (+ (car rcs) 128) (* 256 (packed (cdr rcs))))))
+  (def- answer ((i i64)) -> i64 !ffi
+    (let ((v (cell i))) (if (= v 0) 0 (progn (cell! i (/ v 256)) (fx- (f64->int (f64 (mod v 256))) 128)))))
+  (def action! ((i i64) (a int)) -> bool !ffi (progn (cell! 28 (+ i 1)) (cell! 29 a)))
+  ;; Logs a call, runs its action once, and answers.
+  (def- call ((i i64) (line str)) -> i64 !ffi
+    (say (cat "engine " line))
+    (if (= (cell 28) (+ i 1)) (progn (cell! 28 0) (call-c-fn (c-fn (i64) -> void) (cell 30) (cell 29))) nil)
+    (answer i))
+
+  ;; Whether text has a part, without the string library, which strict types refuse.
+  (def- same-p ((x str) (part str) (at0 i64) (i i64)) -> bool (or (fx= i (len part)) (and (fx= (byte x (fx+ at0 i)) (byte part i)) (same-p x part at0 (fx+ i 1)))))
+  (def- find-part ((x str) (part str) (at0 i64)) -> bool (and (fx<= (fx+ at0 (len part)) (len x)) (or (same-p x part at0 0) (find-part x part (fx+ at0 1)))))
+  (def has-p ((x str) (part str)) -> bool (find-part x part 0))
+
+  ;; What the engine was told about effects since the last answers!, for a probe that checks it. Text at the address in cell 62, its length in 63.
+  (def answers! () -> bool !ffi (progn (if (= (cell 62) 0) (cell! 62 (k/alloc 4096)) nil) (cell! 63 0)))
+  (def answers () -> str !ffi (if (= (cell 63) 0) "" (ffi-read-str (cell 62) (f64->int (f64 (cell 63))))))
+  (def answered ((line str)) -> i64 !ffi
+    (if (or (= (cell 62) 0) (> (+ (cell 63) (len line)) 4000)) 0
+      (progn (ffi-write-bytes (+ (cell 62) (cell 63)) (len line) line) (cell! 63 (+ (cell 63) (len line))) 0)))
+
+  ;; ---- Effects ----
+
+  (def- le ((x int) (n i64)) -> str (if (fx= n 0) "" (cat (bytes-byte (mod x 256)) (le (/ x 256) (fx- n 1)))))
+  (def record ((id int) (kind int) (body str)) -> str (cat (le id 4) (le kind 1) (le 0 1) (le (len body) 2) body))
+  ;; Commits a batch of n records for the next dispatch.
+  (def effects! ((epoch int) (n int) (records str)) -> bool !ffi
+    (let* ((text (cat "AMEF" (le 1 4) (le epoch 4) (le n 4) records)) (p (k/alloc (fx+ (len text) 1)))) (ffi-write-bytes p (len text) text) (cell! 34 p) (cell! 35 (len text))))
+
+  ;; ---- The engine ----
+
+  (def- bytes-at ((p int) (n int)) -> str !ffi
+    (cond
+      ((or (= p 0) (<= n 0)) "")
+      ((> n 60) (cat (str n) " bytes"))
+      (t (ffi-read-str p (f64->int (f64 n))))))
+  (def- i4 ((q int) (i i64)) -> str !ffi (if (fx= i 4) "" (cat " " (str (ffi-read-i32 q (fx* 4 i))) (i4 q (fx+ i 1)))))
+  (def e-create ((profile i64) (mask i64) (ops int) (ctx int) (cfg int)) -> int !ffi
+    (say (cat "engine create " (str profile) " " (str mask) (if (= (ffi-read-u32 cfg 0) 0) " empty slab" " slab")))
+    (if (= (cell 43) 0) (+ (k/area) 1000) 0))
+  (def e-destroy ((h0 int)) -> i64 !ffi
+    (if (= (cell 57) 8) (answered (if (= (cell 37) 0) "destroy on main, " "destroy off main, ")) 0)
+    (say (if (= h0 0) "engine destroy nothing" "engine destroy")))
+  (def e-app ((h0 int)) -> int h0)
+  (def e-code-epoch ((a int)) -> i64 !ffi (f64->int (f64 (cell 31))))
+  (def e-view-epoch ((h0 int)) -> i64 !ffi (f64->int (f64 (cell 32))))
+  (def e-frame-seq ((h0 int)) -> i64 !ffi (f64->int (f64 (cell 33))))
+  (def e-zero ((h0 int)) -> i64 0)
+  (def- nums ((xs (list i64))) -> str (if (null xs) "" (cat " " (str (car xs)) (nums (cdr xs)))))
+  (def e-viewport ((h0 int) (w i64) (ht i64) (a i64) (b i64) (scale i64)) -> i64 !ffi (call 1 (cat "viewport" (nums (list w ht a b scale)))))
+  (def e-viewport-reset ((h0 int) (w i64) (ht i64) (a i64) (b i64) (scale i64)) -> i64 !ffi (call 1 (cat "viewport reset" (nums (list w ht a b scale)))))
+  (def e-viewport-insets ((h0 int) (w i64) (ht i64) (a i64) (b i64) (l i64) (r i64) (kb i64) (scale i64) (reset i64) (ms i64)) -> i64 !ffi
+    (call 1 (cat "viewport insets" (nums (list w ht a b l r kb scale reset ms)))))
+  (def e-scroll ((h0 int) (id i64) (hd i64) (ep i64) (inc int) (gen i64) (jump i64) (seq i64) (y int) (vh i64) (vel i64) (ms i64)) -> i64 !ffi
+    (call 2 (cat "scroll" (nums (list id hd ep)) " " (str inc) (nums (list gen jump seq)) " " (str y) (nums (list vh vel ms)))))
+  ;; 1 as planned answer means that a scroll is pending.
+  (def e-scroll-state ((h0 int) (id i64) (inc int) (gen int) (jump int) (y int) (pending int)) -> i64 !ffi
+    (let ((r (call 21 (cat "scroll state " (str id)))))
+      (if (fx< r 0) r
+        (progn (if (= y 0) nil (ffi-write-i64 y 0 (cell 36))) (if (= pending 0) nil (ffi-write-u8 pending 0 r)) 0))))
+  (def e-text ((h0 int) (id i64) (hd i64) (ep i64) (rev int) (p int) (n i64) (ms i64)) -> i64 !ffi
+    (call 3 (cat "text" (nums (list id hd ep)) " " (str rev) " '" (bytes-at p (mod n 65536)) "'" (nums (list ms)))))
+  (def e-toggle ((h0 int) (id i64) (hd i64) (ep i64) (on i64) (ms i64)) -> i64 !ffi (call 4 (cat "toggle" (nums (list id hd ep (mod on 256) ms)))))
+  (def e-gesture ((h0 int) (ev i64) (id i64) (hd i64) (ep i64) (q int) (ms i64)) -> i64 !ffi
+    (call 5 (cat "gesture" (nums (list (mod ev 256) id hd ep)) ":" (i4 q 0) (nums (list ms)))))
+  (def e-result ((h0 int) (id i64) (status i64) (ep i64) (p int) (n i64) (ms i64)) -> i64 !ffi
+    (let ((text (bytes-at p (mod n 65536))))
+      (answered (cat (str id) " " (str status) " '" text "', "))
+      (call 6 (cat "result" (nums (list id status ep)) " '" text "'" (nums (list ms))))))
+  (def- hex ((p int) (i i64) (n i64)) -> str !ffi (if (fx= i n) "" (cat (str (ffi-read-u8 p i)) (if (fx= (mod i 4) 3) " " ".") (hex p (fx+ i 1) n))))
+  (def e-raw ((h0 int) (p int) (n int)) -> i64 !ffi
+    (answered (cat "event " (str (ffi-read-u32 p 20)) " for " (str (ffi-read-u32 p 44)) ", "))
+    (call 7 (cat "raw " (hex p 0 64))))
+  (def e-enqueue ((h0 int) (p int) (n i64)) -> i64 !ffi (call 8 (cat "link '" (bytes-at p (mod n 65536)) "'")))
+  (def e-drain ((h0 int) (ms i64)) -> i64 !ffi (call 9 "drain links"))
+  (def e-read ((h0 int) (out int) (n int)) -> i64 !ffi
+    (if (= h0 0) -1 (progn (ffi-write-ptr out 0 (cell 34)) (ffi-write-i32 n 0 (cell 35)) (answer 10))))
+  (def e-ack ((h0 int)) -> i64 !ffi (let ((r (call 11 "ack"))) (if (fx= r 0) (progn (cell! 34 0) (cell! 35 0)) nil) r))
+  (def e-aot ((h0 int) (v int)) -> i64 !ffi (call 12 (cat "aot " (str v) (if (= h0 0) " without an engine" ""))))
+  (def e-invalidate ((h0 int)) -> i64 !ffi (call 20 "measures again"))
+  (def e-load ((h0 int) (p int) (n int)) -> i64 !ffi (call 13 (cat "load '" (bytes-at p n) "'")))
+  (def e-diff ((h0 int) (p int) (n int) (v int) (vn int)) -> i64 !ffi (call 14 (cat "diff '" (bytes-at p n) "' " (str v) " " (str vn))))
+  (def e-live ((h0 int) (p int) (n int) (flags i64) (report int)) -> i64 !ffi (call 15 (cat "live '" (bytes-at p n) "'" (nums (list flags)) " " (str report))))
+  ;; The patched code is "patched", if there is room for it.
+  (def e-delta ((base int) (bn int) (d0 int) (dn int) (out int) (cap int) (n int)) -> i64 !ffi
+    (let ((r (call 16 (cat "delta '" (bytes-at base bn) "' '" (bytes-at d0 dn) "' " (str cap))))) (ffi-write-bytes out 7 "patched") (ffi-write-i64 n 0 7) r))
+  (def e-tape-start ((h0 int)) -> i64 !ffi (call 17 "tape start"))
+  (def e-tape-stop ((h0 int)) -> i64 !ffi (call 18 "tape stop"))
+  (def e-tape-count ((h0 int)) -> i64 !ffi (call 19 "tape count"))
+  (def e-replay ((h0 int) (p int) (n int) (flags i64) (report int)) -> i64 !ffi
+    (let ((r (call 22 (cat "replay '" (bytes-at p n) "'" (nums (list flags)) (if (= (ffi-read-i32 report 4) -1) "" " bad report")))))
+      (if (= (cell 44) 0) nil (ffi-write-i32 report 4 (cell 44))) r))
+  (def reduce-motion () -> i64 !ffi (f64->int (f64 (cell 39))))
+
+  ;; ---- Objects ----
+
+  (def text-of ((x0 int)) -> str !ffi (let ((x (k/addr x0))) (if (= x 0) "nil" (or (ffi-read-cstr (word-at x 48) 200000) ""))))
+  (def label ((x int)) -> str !ffi
+    (cond ((= x 0) "nil") ((= (word-at x 0) 4243) "a block") ((= (word-at x 0) 1) (or (ffi-read-cstr (word-at x 16) 200) ""))
+          (t (cat (or (ffi-read-cstr (word-at (word-at x 0) 16) 200) "") "#" (str (word-at x 24))))))
+  ;; Not by a message, so that it is no place for a fault.
+  (extern-c c-autorelease "objc_autorelease" ((x c-ptr)) -> c-ptr)
+  (def auto ((x int)) -> int !ffi (c-autorelease x))
+  ;; An autoreleased string of any length and any bytes.
+  (def string-of ((text str)) -> int !ffi
+    (let ((x (k/new "NSString")) (p (k/alloc (fx+ (len text) 8)))) (if (fx= (len text) 0) nil (ffi-write-bytes p (len text) text))
+      (word! x 48 p) (word! x 56 (len text)) (auto x)))
+  ;; An autoreleased NSData.
+  (def data-of ((text str)) -> int !ffi
+    (let ((d0 (k/new "NSData")) (p (k/alloc (fx+ (len text) 8)))) (if (fx= (len text) 0) nil (ffi-write-bytes p (len text) text))
+      (word! d0 48 p) (word! d0 56 (len text)) (auto d0)))
+  (def array-of ((xs (list str))) -> int !ffi (let ((a (auto (k/new "NSMutableArray")))) (add-all a xs) a))
+  (def- add-all ((a int) (xs (list str))) -> i64 !ffi
+    (if (null xs) 0 (let ((x (o/nsstr (car xs)))) (if (= x 0) 0 (o/msg-2 a "setObject:forKey:" x x)) (add-all a (cdr xs)))))
+  ;; Four numbers that a struct getter of key answers.
+  (def set-4! ((x int) (key str) (a f64) (b f64) (c f64) (d0 f64)) -> bool !ffi
+    (k/set-prop x (cat key "0") a) (k/set-prop x (cat key "1") b) (k/set-prop x (cat key "2") c) (k/set-prop x (cat key "3") d0))
+  (def- num ((x int) (key str)) -> f64 !ffi (let ((v (k/prop x key 0))) (if (f64= v -1.0e9) 0.0 v)))
+  (def- fill! ((x int) (key str) (out int) (i i64) (n i64)) -> int !ffi
+    (if (fx= i n) 0 (progn (ffi-write-f64 out (fx* 8 i) (num x (cat key (str i)))) (fill! x key out (fx+ i 1) n))))
+  ;; The one object of a class, made at the first request.
+  (def- the-one ((class int)) -> int !ffi
+    (let* ((name (label class)) (i (cond ((equal name "UIApplication") 45) ((equal name "UIPasteboard") 46) (t 47))))
+      (if (= (cell i) 0) (cell! i (k/new name)) nil) (cell i)))
+
+  ;; ---- Functions of the runtime ----
+
+  (extern-c real-retain "real_objc_retain" ((x c-ptr)) -> c-ptr)
+  (extern-c real-release "real_objc_release" ((x c-ptr)) -> void)
+  (extern-c real-init-weak "real_objc_initWeak" ((slot c-ptr) (x c-ptr)) -> c-ptr)
+  (extern-c real-instance "real_class_createInstance" ((c c-ptr) (extra i64)) -> c-ptr)
+  (extern-c real-calloc "real_guard_calloc" ((n i64) (size i64)) -> c-ptr)
+  ;; An object whose dealloc runs ignores a retain and a release, and iOS ends the app for a weak reference to it.
+  (def- going-p ((x0 int)) -> bool !ffi
+    (and (not (= x0 0)) (> (k/addr (word-at x0 0)) 4243) (= (word-at x0 8) 0)))
+  (def f-init-weak ((slot int) (x int)) -> int !ffi
+    (progn (if (going-p x) (say "FAIL a weak reference to an object that goes") 0) (real-init-weak slot x)))
+  (def f-retain ((x int)) -> int !ffi (if (going-p x) x (real-retain x)))
+  (def f-release ((x int)) -> bool !ffi (progn (if (going-p x) nil (real-release x)) t))
+  ;; True once, for call number (cell 58) of function i, counted from 0.
+  (def- fails-p ((i int)) -> bool !ffi
+    (and (= (cell 57) i)
+      (progn (cell! 58 (- (cell 58) 1)) (= (cell 58) -1))))
+  (extern-c real-super "real_objc_msgSendSuper" ((info c-ptr) (sel c-ptr) (a u64) (b u64) (c u64) (d u64)) -> u64)
+  ;; UIKit gives no controller if this fails, and lets go of the one that it got. Its dealloc asks the probe's controller something.
+  (def f-super ((info int) (sel int) (a int) (b int) (c int) (d0 int)) -> int !ffi
+    (if (and (equal (or (ffi-read-cstr sel 100) "") "init") (fails-p 7)) (progn (real-release (ffi-read-ptr info 0)) 0)
+      (progn (if (= (cell 57) 12) (answered (cat "super " (or (ffi-read-cstr sel 100) "") ", ")) 0) (if (and (= (ffi-read-ptr info 0) (cell 48)) (equal (or (ffi-read-cstr sel 100) "") "dealloc")) (k/send (cell 48) "alienHost") 0) (real-super info sel a b c d0))))
+  (def f-instance ((c int) (extra int)) -> int !ffi (if (fails-p 1) 0 (real-instance c extra)))
+  (def f-calloc ((n int) (size int)) -> int !ffi
+    (if (and (= (cell 57) 2) (= size (cell 58))) 0
+      (let ((p (real-calloc n size))) (if (and (= size 10056) (= (cell 57) 9)) (cell! 59 p) t) p)))
+  (extern-c real-free "real_guard_free" ((p c-ptr)) -> void)
+  ;; The native-service parser's staging bytes must be zero at free, not merely unreachable.
+  (def- wiped-p ((p int) (at0 i64)) -> bool !ffi
+    (or (fx= at0 10056) (and (= (ffi-read-i64 p at0) 0) (wiped-p p (fx+ at0 8)))))
+  (def- f-free ((p int)) -> bool !ffi
+    (if (and (not (= p 0)) (= (cell 57) 9) (= p (cell 59)))
+      (answered (if (wiped-p p 0) "wiped, " "not wiped, ")) 0)
+    (real-free p) t)
+  (def- main-thread () -> i64 !ffi (if (= (cell 37) 0) 1 0))
+  (def f-block-copy ((b int)) -> int !ffi (if (fails-p 3) 0 (block-keep b)))
+
+  ;; ---- Messages ----
+
+  (extern-c real-send "real_objc_msgSend"
+    ((x c-ptr) (sel c-ptr) (a u64) (b u64) (c u64) (d u64) (f0 f64) (f1 f64) (f2 f64) (f3 f64) (f4 f64) (f5 f64) (f6 f64) (f7 f64)) -> u64)
+  (extern-c block-keep "objc_retainBlock" ((b c-ptr)) -> c-ptr)
+  (def- known () -> str
+    (cat " dataUsingEncoding: dataWithBytes:length: dataWithLength: mutableBytes setLength: setWithArray: containsObject: addObject: new isMainThread respondsToSelector: "
+         "sharedApplication generalPasteboard defaultCenter addObserver:selector:name:object: removeObserver: numberWithUnsignedLongLong: unsignedLongLongValue "
+         "URLWithString: systemBackgroundColor whiteColor monospacedSystemFontOfSize:weight: setOn:animated: getReturnValue: initWithStyle: "
+         "initWithActivityItems:applicationActivities: setCompletionWithItemsHandler: popoverPresentationController setSourceRect: setSourceView: setString: removeAllObjects openURL:options:completionHandler: "
+         "animateWithDuration:delay:options:animations:completion: colorWithRed:green:blue:alpha: "
+         "animateWithDuration:delay:usingSpringWithDamping:initialSpringVelocity:options:animations:completion: copy "))
+  ;; In a sweep these messages have a fault of their own too: the double answers 1 to this one unless it is the place.
+  (def- broken-p () -> bool !ffi (and (not (= (cell 61) 0)) (= (pass (cell 61) (o/sel "respondsToSelector:") 0) 0)))
+  (def on-message ((x int) (sel int) (a int) (b int) (c int) (d0 int) (f0 f64) (f1 f64) (f2 f64) (f3 f64) (f4 f64) (f5 f64) (f6 f64) (f7 f64)) -> int !ffi
+    (let ((n (or (ffi-read-cstr sel 200) "")))
+      (if (and (not (= x 0)) (has-p (known) (cat " " n " "))) (if (broken-p) 0 (known-message x sel n a b c f0 f1 f2 f3))
+        (real-send x sel a b c d0 f0 f1 f2 f3 f4 f5 f6 f7))))
+  (def- pass ((x int) (sel int) (a int)) -> int !ffi (real-send x sel a 0 0 0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))
+  (def- said ((r int) (line str)) -> int !ffi (progn (say line) r))
+  (def- known-message ((x int) (sel int) (n str) (a int) (b int) (c int) (f0 f64) (f1 f64) (f2 f64) (f3 f64)) -> int !ffi
+    (cond
+      ((equal n "dataUsingEncoding:") (let ((text (text-of x)))
+          (if (> (len text) 2000) (say (cat "converts " (str (len text)) " bytes")) 0) (if (has-p text (bytes-byte 255)) 0 (data-of text))))
+      ((equal n "dataWithBytes:length:") (if (fails-p 4) 0 (data-of (ffi-read-str a (f64->int (f64 b))))))
+      ((equal n "dataWithLength:") (if (fails-p 5) 0 (let ((d0 (k/new "NSData"))) (word! d0 48 (k/alloc (f64->int (f64 a)))) (word! d0 56 a) (auto d0))))
+      ((equal n "mutableBytes") (word-at x 48)) ((equal n "setLength:") (progn (word! x 56 a) 0))
+      ((equal n "new") (if (or (and (equal (label x) "NSMutableDictionary") (fails-p 6)) (and (equal (label x) "NSMutableArray") (fails-p 11))) 0 (pass x sel a)))
+      ((equal n "setWithArray:") (progn (if (= a 0) (say "FAIL a set of no array") 0) a)) ((equal n "containsObject:") (if (= (o/msg x "objectForKey:" a) 0) 0 1)) ((equal n "addObject:") (o/msg-2 x "setObject:forKey:" a a))
+      ((equal n "isMainThread") (- 1 (cell 37)))
+      ((equal n "respondsToSelector:") (if (and (not (= (cell 38) 0)) (equal (or (ffi-read-cstr a 100) "") "stopScrollingAndZooming")) 0 1))
+      ((or (equal n "sharedApplication") (equal n "generalPasteboard") (equal n "defaultCenter")) (the-one x))
+      ((equal n "addObserver:selector:name:object:") (said 0 (cat (label x) " observes " (text-of c) " with " (or (ffi-read-cstr b 100) ""))))
+      ((equal n "removeObserver:")
+       (progn
+         (if (= (cell 57) 8) (call 27 "observer removed") 0)
+         (said 0 (cat (label x) " forgets " (label a)))))
+      ((equal n "numberWithUnsignedLongLong:") (let ((v (k/new "NSNumber"))) (word! v 88 a) (auto v)))
+      ((equal n "unsignedLongLongValue") (word-at x 88))
+      ((equal n "URLWithString:") (if (equal (text-of a) "https://bad") 0 (let ((v (auto (k/new "NSURL")))) (word! v 48 (word-at a 48)) (word! v 56 (word-at a 56)) v)))
+      ((or (equal n "systemBackgroundColor") (equal n "whiteColor")) (auto (k/new "UIColor")))
+      ((equal n "colorWithRed:green:blue:alpha:") (said (auto (k/new "UIColor")) (cat "color " (str f0) " " (str f1) " " (str f2) " " (str f3))))
+      ((equal n "monospacedSystemFontOfSize:weight:") (said (auto (k/new "UIFont")) (cat "fixed font " (str f0) " " (str f1))))
+      ((equal n "setOn:animated:") (progn (pass x (o/sel "setOn:") (mod a 256)) (said 0 (cat (label x) " switched " (if (= (mod b 256) 0) "at once" "slowly")))))
+      ((equal n "getReturnValue:") (struct-of x sel a)) ((equal n "initWithStyle:") (said x (cat (label x) " style " (str a))))
+      ((equal n "copy") (cond ((= (word-at x 0) 4243) (block-keep x)) ((has-p (label x) "AMTornText") (pass x sel a)) ((has-p (label x) "NSMutableString") (k/retain (string-of (text-of x)))) (t (k/retain x))))
+      (t (sheet-message x sel n a b c f0 f1 f2 f3))))
+  (def- struct-of ((x int) (sel int) (out int)) -> int !ffi
+    (let ((what (or (ffi-read-cstr (word-at x 48) 200) "")) (o0 (word-at x 88)))
+      (cond ((equal what "safeAreaInsets") (fill! o0 "insets" out 0 4)) ((equal what "CGRectValue") (fill! o0 "rect" out 0 4))
+            ((equal what "locationInView:") (fill! o0 "location" out 0 2)) ((equal what "translationInView:") (progn (say (cat "moves in " (label (word-at x 264)))) (fill! o0 "translation" out 0 2)))
+            ;; The view starts 4 points above the window.
+            ((equal what "convertRect:fromView:") (progn (pass x sel out) (ffi-write-f64 out 8 (f64+ (ffi-read-f64 out 8) 4.0)) 0))
+            ((equal what "velocityInView:") (fill! o0 "velocity" out 0 2))
+            ((has-p what "boundingRect") (progn (ffi-write-f64 out 0 0.0) (ffi-write-f64 out 8 0.0) (ffi-write-f64 out 16 (f64/ (ffi-read-f64 (k/addr x) 264) 2.0)) (cell! 56 (+ (cell 56) 1)) (ffi-write-f64 out 24 (f64+ (f64+ 13.25 (ffi-read-f64 (k/addr x) 264)) (f64 (cell 56)))) 0))
+            (t (pass x sel out)))))
+  (def- run-block ((b int)) -> int !ffi (if (= b 0) 0 (progn (call-c-fn (c-fn (c-ptr) -> void) (ffi-read-ptr b 16) b) 0)))
+  (def- sheet-message ((x int) (sel int) (n str) (a int) (b int) (c int) (f0 f64) (f1 f64) (f2 f64) (f3 f64)) -> int !ffi
+    (cond
+      ((equal n "initWithActivityItems:applicationActivities:") (said x (cat (label x) " shares from " (label a) " " (str b))))
+      ((equal n "setCompletionWithItemsHandler:") (progn (cell! 41 (block-keep a)) (said 0 (cat (label x) " has a completion"))))
+      ((equal n "popoverPresentationController") (cell 42))
+      ((equal n "removeAllObjects") (progn (answered "emptied, ") (pass x sel a)))
+      ((equal n "setString:") (progn (say (cat (label x) " holds '" (text-of a) "'")) (pass x sel a)))
+      ((equal n "setSourceView:") (progn (say (cat (label x) " points at " (label a))) (pass x sel a)))
+      ((equal n "setSourceRect:") (said 0 (cat "popover at " (str f0) " " (str f1) " " (str f2) " " (str f3))))
+      ((equal n "openURL:options:completionHandler:") (progn (cell! 40 (block-keep c)) (said 0 (cat "open " (text-of a) " with " (label b)))))
+      ((has-p n "Spring") (progn (say (cat (label x) " spring " (str f0) " " (str f1) " " (str f2) " " (str f3) " options " (str a) " " (str c))) (run-block b)))
+      (t (progn (say (cat (label x) " curve " (str f0) " " (str f1) " options " (str a) " " (str c))) (run-block b)))))
+
+  ;; The shell's wrapper. It throws if 9 is what fails.
+  (def p-present ((owner int) (next int) (animate i64) (done int)) -> i64 !ffi
+    (say (cat (label owner) " presents " (label next) " " (str animate) " " (str done)))
+    (if (= (cell 57) 9) 0
+      (progn (k/trace 0) (o/msg owner "setPresentedViewController:" next) (o/msg next "setPresentingViewController:" owner) (k/trace 1) 1)))
+
+  ;; ---- What the link puts in place of the engine and of objc_msgSend ----
+
+  (export-c "wrap_objc_msgSend" on-message
+    ((x c-ptr) (sel c-ptr) (a u64) (b u64) (c u64) (d u64) (f0 f64) (f1 f64) (f2 f64) (f3 f64) (f4 f64) (f5 f64) (f6 f64) (f7 f64)) -> u64)
+  (export-c "wrap_am_host_try_present" p-present ((owner c-ptr) (next c-ptr) (a i32) (done c-ptr)) -> i32)
+  (export-c "wrap_objc_initWeak" f-init-weak ((p c-ptr) (x c-ptr)) -> c-ptr)
+  (export-c "wrap_objc_msgSendSuper" f-super ((i c-ptr) (s c-ptr) (a u64) (b u64) (c u64) (d u64)) -> u64)
+  (export-c "wrap_objc_retain" f-retain ((x c-ptr)) -> c-ptr)
+  (export-c "wrap_objc_release" f-release ((x c-ptr)) -> void)
+  (export-c "wrap_class_createInstance" f-instance ((c c-ptr) (x i64)) -> c-ptr)
+  (export-c "wrap_guard_calloc" f-calloc ((n i64) (s i64)) -> c-ptr)
+  (export-c "wrap_guard_free" f-free ((p c-ptr)) -> void)
+  (export-c "wrap_pthread_main_np" main-thread () -> i32)
+  (export-c "wrap__Block_copy" f-block-copy ((b c-ptr)) -> c-ptr)
+  (export-c "wrap_UIAccessibilityIsReduceMotionEnabled" reduce-motion () -> i32)
+  (export-c "wrap_am_ios_host_create_with_config_profile" e-create ((p u32) (m u32) (o c-ptr) (x c-ptr) (c c-ptr)) -> c-ptr)
+  (export-c "wrap_am_ios_host_destroy" e-destroy ((h c-ptr)) -> void)
+  (export-c "wrap_am_ios_host_app" e-app ((h c-ptr)) -> c-ptr)
+  (export-c "wrap_am_app_committed_code_epoch" e-code-epoch ((a c-ptr)) -> u32)
+  (export-c "wrap_am_ios_host_view_epoch" e-view-epoch ((h c-ptr)) -> u32)
+  (export-c "wrap_am_ios_host_frame_seq" e-frame-seq ((h c-ptr)) -> u32)
+  (export-c "wrap_am_ios_host_is_bulk_update" e-zero ((h c-ptr)) -> i32)
+  (export-c "wrap_am_ios_host_is_full_reset" e-zero ((h c-ptr)) -> i32)
+  (export-c "wrap_am_ios_host_send_viewport" e-viewport ((h c-ptr) (w i32) (t i32) (a i32) (b i32) (s i32)) -> i32)
+  (export-c "wrap_am_ios_host_send_viewport_reset" e-viewport-reset ((h c-ptr) (w i32) (t i32) (a i32) (b i32) (s i32)) -> i32)
+  (export-c "wrap_am_ios_host_send_viewport_insets" e-viewport-insets
+    ((h c-ptr) (w i32) (t i32) (a i32) (b i32) (l i32) (r i32) (k i32) (s i32) (x i32) (m u32)) -> i32)
+  (export-c "wrap_am_ios_host_invalidate_measure_env" e-invalidate ((h c-ptr)) -> i32)
+  (export-c "wrap_am_ios_host_send_scroll_provenance" e-scroll
+    ((h c-ptr) (i u32) (d u32) (e u32) (n u64) (g u32) (j u32) (s u32) (y i64) (v i32) (w i32) (m u32)) -> i32)
+  (export-c "wrap_am_ios_host_get_scroll_state" e-scroll-state ((h c-ptr) (i u32) (n c-ptr) (g c-ptr) (j c-ptr) (y c-ptr) (p c-ptr)) -> i32)
+  (export-c "wrap_am_ios_host_send_text_change" e-text ((h c-ptr) (i u32) (d u32) (e u32) (r u32) (p c-ptr) (n u32) (m u32)) -> i32)
+  (export-c "wrap_am_ios_host_send_toggle" e-toggle ((h c-ptr) (i u32) (d u32) (e u32) (o u32) (m u32)) -> i32)
+  (export-c "wrap_am_ios_host_send_gesture" e-gesture ((h c-ptr) (v u32) (i u32) (d u32) (e u32) (q c-ptr) (m u32)) -> i32)
+  (export-c "wrap_am_ios_host_send_effect_result" e-result ((h c-ptr) (i u32) (s i32) (e u32) (p c-ptr) (n u32) (m u32)) -> i32)
+  (export-c "wrap_am_ios_host_step_raw" e-raw ((h c-ptr) (p c-ptr) (n u64)) -> i32)
+  (export-c "wrap_am_ios_host_enqueue_deep_link" e-enqueue ((h c-ptr) (p c-ptr) (n u32)) -> i32)
+  (export-c "wrap_am_ios_host_drain_deep_link" e-drain ((h c-ptr) (m u32)) -> i32)
+  (export-c "wrap_am_ios_host_read_effects" e-read ((h c-ptr) (o c-ptr) (n c-ptr)) -> i32)
+  (export-c "wrap_am_ios_host_ack_effects" e-ack ((h c-ptr)) -> i32)
+  (export-c "wrap_am_ios_host_register_aot" e-aot ((h c-ptr) (v c-ptr)) -> i32)
+  (export-c "wrap_am_ios_host_load_bytecode" e-load ((h c-ptr) (p c-ptr) (n u64)) -> i32)
+  (export-c "wrap_am_ios_host_hot_reload_diff" e-diff ((h c-ptr) (p c-ptr) (n u64) (v c-ptr) (w u64)) -> i32)
+  (export-c "wrap_am_ios_host_hot_reload_live" e-live ((h c-ptr) (p c-ptr) (n u64) (f u32) (r c-ptr)) -> i32)
+  (export-c "wrap_am_bc_apply_delta_unverified" e-delta ((b c-ptr) (n u64) (d c-ptr) (m u64) (o c-ptr) (c u64) (z c-ptr)) -> i32)
+  (export-c "wrap_am_ios_host_tape_start" e-tape-start ((h c-ptr)) -> i32)
+  (export-c "wrap_am_ios_host_tape_stop" e-tape-stop ((h c-ptr)) -> i32)
+  (export-c "wrap_am_ios_host_tape_count" e-tape-count ((h c-ptr)) -> u32)
+  (export-c "wrap_am_ios_host_tape_replay_reload" e-replay ((h c-ptr) (p c-ptr) (n u64) (f u32) (r c-ptr)) -> i32))

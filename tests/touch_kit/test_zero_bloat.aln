@@ -618,6 +618,15 @@
 (def- core-shared-ext-exceptions () -> (list str)
   (list "applyDeltaAmdp" "dispose" "hotReloadLive" "loadBytecode" "sendTap" "setNativeEventListener"))
 
+;; A method of the Kit that the iOS host calls after a reload if a controller has it (case-sensitive).
+(def- core-hooks () -> (list str) (list "notifyCodeEpochCommitted"))
+
+;; Count the hooks that host_dev.als, of text `host`, or the Kit no longer names.
+(def- stale-hooks ((names (list str)) (ext (map str bool)) (host str) (fails i64)) -> i64 !io
+  (if (null names) fails
+    (stale-hooks (cdr names) ext host
+      (+ fails (chk (and (map-has ext (car names)) (s/contains host (cat "\"" (car names) "\""))) (cat "core hook '" (car names) "' is stale"))))))
+
 ;; Truncate diagnostic output to at most max-n bytes so failure lines stay compact.
 (def- clip-msg ((s0 str) (max-n i64)) -> str
   (let ((t0 (s/trim s0)))
@@ -1544,9 +1553,10 @@
          (f-idx (at idx 9))
          (ext-excs (core-shared-ext-exceptions))
          (f-exc (fx+ (verify-exceptions-on-base excs "-iE" aln base-sha 0)
-                     (verify-exceptions-on-base ext-excs "-E" ext base-sha 0)))
+                     (+ (verify-exceptions-on-base ext-excs "-E" ext base-sha 0)
+                        (stale-hooks (core-hooks) ext (or (source-of "ext/touch/ios/host/host_dev.als") "") 0))))
          (act-aln (active-map (map-keys aln) exc-map (map)))
-         (act-ext (active-map (map-keys ext) (list-to-bool-map ext-excs (map)) (map)))
+         (act-ext (active-map (map-keys ext) (list-to-bool-map (append (core-hooks) ext-excs) (map)) (map)))
          (acnt (len act-aln))
          (ecnt (len act-ext))
          (tot-act (fx+ acnt ecnt))

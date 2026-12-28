@@ -1,6 +1,7 @@
 ;;; Every shipped UIKit leaf over drawn inputs that favor its limits. Each group folds results and output buffers into one number, which
 ;;; must equal the value in GRID: recorded from these leaves while the C reference programs still agreed with them. The other case files
-;;; say what an answer means; this one notices any change to it.
+;;; say what an answer means; this one notices any change to it. Group 2 was recorded again when the nav bar got its safe area, and when a page without a top inset moved below it: with
+;;; every other kind of am_uikit_s_pres_layout it folds to the same value as before.
 
 ;; Limits of the leaves and of the integer types, drawn with an offset of -1, 0 or 1.
 (const-table EDGES (array i64 40)
@@ -380,7 +381,7 @@
 (const-table PNG (array u8 28) (137 80 78 71 13 10 26 10 0 0 0 0 73 72 68 82 97 99 84 76 73 68 65 84 73 69 78 68))
 
 ;; What each group folds to.
-(const-table GRID (array i64 11) (1867417490641602310 -3461502277729224974 5456600230333750655 -1945054528770222233 4486917909741284774 7372058625924138106 -5230091864375901045 -5416702390956436784 8015705658616583585 953223781485839978 4912827713536939929))
+(const-table GRID (array i64 11) (1867417490641602310 -3461502277729224974 3759372427201843873 -1945054528770222233 4486917909741284774 7372058625924138106 -5230091864375901045 -5416702390956436784 8015705658616583585 953223781485839978 4912827713536939929))
 ;; Run every group; 1 + its index names the first that changed.
 (def- g_check ((m i64)) -> i64
   (let-mv ((q (ptr i64 mut)) (z i64)) (call-leaf pq m)

@@ -1,0 +1,86 @@
+;;; tests/touch/ios_host/fault_c.aln -- Tint, chrome and presentation, one step after another, for the sweeps. See fault_probe.aln.
+;;;
+;;; The probe buffer holds the stack's entries, so the controller is in its word 95 here.
+
+(import probe_kit :as k)
+(import objc_rt :as o)
+(import host_api :as h)
+(import chrome_present_cases :as cs)
+
+(extern-c c-create "am_ios_host_create_with_config_profile" ((profile u32) (mask u32) (ops c-ptr) (ctx c-ptr) (cfg c-ptr)) -> c-ptr)
+(extern-c c-destroy "am_ios_host_destroy" ((eng c-ptr)) -> void)
+(extern-c c-slab "am_sdk_s_slab" ((i i64)) -> i64)
+
+(def- cell () -> int !ffi (+ (k/area) 760))
+(def- controller () -> int !ffi (ffi-read-i64 (cell) 0))
+(def- on-clear () -> bool !ffi (let ((s (h/of (controller)))) (if (= s 0) t (progn (h/clear s) t))))
+;; The engine goes first, as in the controller's dealloc.
+(def- on-gone () -> bool !ffi
+  (let ((c (controller)) (eng (ffi-read-i64 (cell) 8))) (h/put! (cell) 0) (h/put! (+ (cell) 8) 0) (if (= eng 0) t (progn (c-destroy eng) t))
+    (k/release c)))
+
+;; An operation holds the controller and its node.
+(def- step ((what (fn (int int) bool !ffi))) -> bool !ffi
+  (let* ((c (controller)) (s (h/of c)))
+    (if (= s 0) t (let* ((_h (k/retain c)) (ok (what s c))) (k/release c) ok))))
+(def- with ((id i64) (what (fn (int int) bool !ffi))) -> bool !ffi
+  (step (lambda ((s int) (c int)) -> bool
+    (let ((n (h/find s id)))
+      (if (= n 0) t
+        (progn (h/put! (+ n (h/node-at 2)) (+ (h/node-refs n) 1)) (what s n) (h/release-node n) t))))))
+(def- node! ((id i64) (kind i64) (class str)) -> bool !ffi
+  (step (lambda ((s int) (c int)) -> bool
+    (let* ((v (k/new class)) (room (h/reserve s)) (n (if (fx= room 0) (h/node-new s id kind v) 0)))
+      (if (= n 0) t (progn (h/add s n) (h/mark s v id) t))
+      (k/release v)))))
+(def- link! ((p i64) (id i64)) -> bool !ffi (with p (lambda ((s int) (n int)) -> bool (let ((b (h/find s id)))
+                                                                                        (if (= b 0) t (progn (h/link s n b) t))))))
+(def- role ((id i64) (name str)) -> bool !ffi (with id (lambda ((s int) (n int)) -> bool (progn (cs/role! s (cs/make-item n 0) name) t))))
+(def- clear ((id i64)) -> bool !ffi (with id (lambda ((s int) (n int)) -> bool (progn (h/chrome-clear n) t))))
+(def- show ((n i64) (epoch i64)) -> bool !ffi (step (lambda ((s int) (c int)) -> bool (progn (h/pres-show s (k/area) n epoch) t))))
+(def- tap () -> bool !ffi
+  (step (lambda ((s int) (c int)) -> bool
+    (let* ((v (k/send c "topPresentationOverlay")) (bar (k/send-1 (k/send v "subviews") "lastObject" 0)))
+      (k/send-1 c "dismissPresentation:" (k/send-1 (k/send bar "subviews") "lastObject" 0)) t))))
+(def- swipe () -> bool !ffi
+  (step (lambda ((s int) (c int)) -> bool
+    (let* ((pc (k/send (k/send c "topPresentationSheet") "sheetPresentationController")))
+      (k/send-1 (k/word pc "delegate") "presentationControllerDidAttemptToDismiss:" pc) t))))
+(def- window ((on bool)) -> bool !ffi (step (lambda ((s int) (c int)) -> bool (cs/window! (k/send c "view") on))))
+
+(def- all-steps ((eng int)) -> bool !ffi
+  (node! 1 0 "UIView") (node! 2 0 "UIView") (node! 3 0 "UIView") (node! 4 4 "UILabel") (node! 5 7 "UIImageView") (link! 1 4) (link! 1 5)
+  (step (lambda ((s int) (c int)) -> bool (let ((root (k/new "UIView"))) (h/pres-fixture s eng root 2 0) (k/release root))))
+  (with 2 (lambda ((s int) (n int)) -> bool (progn (h/set-prop n 1 255) (h/set-prop n 7 255) t)))
+  (role 1 "chrome:tab_active") (role 4 "chrome:chip_active") (role 3 "chrome:card") (role 2 "chrome:root") (k/drain) (role 1 "chrome:tabbar")
+  (role 5 "chrome:heart_burst")
+  (with 1 (lambda ((s int) (n int)) -> bool (progn (h/chrome-sync n) t)))
+  (clear 5) (clear 4) (clear 1) (role 1 "chrome:nav") (clear 2)
+  ;; Screens: one with its own bar, two with the stock bar.
+  (cs/entry! 0 11 1 1 "Own") (cs/entry! 1 12 2 1 "Stock") (cs/entry! 2 13 3 1 "Top")
+  (show 1 1) (show 3 2) (tap)
+  (step (lambda ((s int) (c int)) -> bool (progn (h/pres-layout s 1.0 2.0 3.0 4.0) t)))
+  (with 2 (lambda ((s int) (n int)) -> bool (progn (h/pres-transition n 1) t)))
+  (show 2 3) (k/drain) (show 1 4)
+  ;; Cards, then native sheets, one on the other, while the page changes its color.
+  (cs/entry! 0 14 2 2 "Card") (cs/entry! 1 15 3 3 "Alert") (show 2 5) (tap)
+  (window t) (cs/entry! 1 15 3 2 "Sheet") (show 2 6) (swipe) (show 1 7)
+  (with 2 (lambda ((s int) (n int)) -> bool (progn (h/chrome-theme n 1) t)))
+  (show 0 8) (show 2 9)
+  ;; The controller goes with sheets, a snapshot and a theme turn on their way.
+  (let* ((c (controller)) (pc (k/retain (k/send (k/send c "topPresentationSheet") "sheetPresentationController")))
+         (d (k/retain (k/word pc "delegate"))))
+    (on-gone) (k/send-1 d "presentationControllerDidAttemptToDismiss:" pc) (k/drain) (k/release d) (k/release pc)
+    ;; The double never frees a controller.
+    (k/send-1 c "setPresentedViewController:" 0) t))
+
+(def- probe ((name int)) -> i64 !ffi
+  (let* ((s (k/setup)) (eng (c-create 2 0 (h/ops-calls s) s (c-slab 1)))
+         (_h (k/hooks (ffi-callback on-clear () -> void) (ffi-callback on-gone () -> void))) (memory (k/memory))
+         (_c (h/put! (cell) (h/controller s))) (_e (h/put! (+ (cell) 8) eng))
+         (_v (k/set-rect (k/send (h/controller s) "view") "setBounds:" 0.0 0.0 390.0 820.0)) (pool (o/pool-push)) (_a (all-steps eng))
+         (_p (o/pool-pop pool)))
+    (k/total (list (k/check "the state is gone" (= (controller) 0)) (k/check (cat "the host keeps " (str (- (k/memory) memory)) " blocks of memory")
+                                                                      (= (k/memory) (- memory 1)))
+      (k/check "no copied block is left" (= (k/blocks) 0))))))
+(export-c "host_probe" probe ((name c-ptr)) -> i32 :on-error 99)

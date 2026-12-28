@@ -1,0 +1,443 @@
+;;; tests/touch/ios_host/part_b_props_probe.aln -- Every property operation of the UIKit host, with its animations, text fields and fonts.
+;;;
+;;; - Calls into other parts of the host are only noted (part_b_leaves.als). Images have part_b_image_probe.aln.
+;;; - The double knows no layout and draws nothing: text shaping and what an animation looks like need UIKit.
+
+(import probe_kit :as k)
+(import host_api :as h)
+(import objc_rt :as o)
+(import part_b_api :as b)
+
+(extern-c c-slab "am_sdk_s_slab" ((i i64)) -> i64)
+(extern-c c-create "am_ios_host_create_with_config_profile" ((profile u32) (mask u32) (ops c-ptr) (ctx c-ptr) (cfg c-ptr)) -> c-ptr)
+(extern-c c-auto "objc_autorelease" ((o c-ptr)) -> c-ptr)
+(extern-c c-destroy "am_ios_host_destroy" ((h c-ptr)) -> void)
+
+;; An operation succeeds, sends so many messages and makes no block.
+(def- cost ((name str) (want i64) (body (fn () i64 !ffi))) -> i64 !ffi
+  (let* ((before (k/sends)) (blocks (k/blocks)) (live (k/live)) (rc (body)) (sent (- (k/sends) before)))
+    (fx+ (k/check (cat name " answers " (str rc)) (fx= rc 0))
+      (k/check (cat name " sends " (str sent) ", not " (str want)) (and (= sent want) (= blocks (k/blocks)) (= live (k/live)))))))
+(def- near ((x f64) (y f64)) -> bool (and (f64< (f64- x y) 0.000001) (f64< (f64- y x) 0.000001)))
+(def- set-to ((name str) (s int) (id i64) (p i64) (x i64) (ok (fn () bool !ffi))) -> i64 !ffi
+  (let ((rc (b/num s id p x))) (k/check (cat name " = " (str x)) (and (fx= rc 0) (ok)))))
+(def- unset ((name str) (s int) (id i64) (p i64) (ok (fn () bool !ffi))) -> i64 !ffi
+  (let ((rc (b/unset s id p))) (k/check (cat name " unset") (and (fx= rc 0) (ok)))))
+;; A layer with a running animation, or none. The list of keys is an object with a count.
+(def- animate! ((layer int) (n i64)) -> bool !ffi
+  (let ((keys (c-auto (k/new "NSArray")))) (k/send-1 keys "setCount:" n) (k/send-1 layer "setAnimationKeys:" keys) t))
+(def- frame-it ((n int)) -> bool !ffi (b/put-word n 15 1))
+
+;; ---- Color, opacity, radius, border ----
+
+(def- visual ((s int)) -> i64 !ffi
+  (let* ((n (b/node s 1 0 "UIView")) (v (h/node-view n)) (layer (k/send v "layer")) (c7 (h/color s 7)) (c0 (h/color s 0)) (_9 (h/color s 9)))
+    (k/total (list
+      (cost "a new background" 1 (lambda () -> i64 (b/num s 1 1 7))) (k/check "background" (= (k/word v "backgroundColor") c7))
+      (cost "a repeated background" 0 (lambda () -> i64 (b/num s 1 1 7)))
+      (unset "background" s 1 1 (lambda () -> bool (= (k/word v "backgroundColor") c0)))
+      (cost "opacity" 2 (lambda () -> i64 (b/num s 1 8 51))) (k/check "opacity 51 is 0.2" (f64= (k/prop v "alpha" 0) 0.2))
+      (cost "a repeated opacity" 0 (lambda () -> i64 (b/num s 1 8 51)))
+      (unset "opacity" s 1 8 (lambda () -> bool (f64= (k/prop v "alpha" 0) 1.0)))
+      ;; cornerCurve goes with the first radius of a node only: a new or pooled layer has the default curve.
+      (cost "a first radius" 3 (lambda () -> i64 (b/num s 1 5 24)))
+      (k/check "radius and curve" (and (f64= (k/prop layer "cornerRadius" 0) 1.5) (equal (b/text-of (k/word layer "cornerCurve")) "constant 16")))
+      (cost "a second radius" 2 (lambda () -> i64 (b/num s 1 5 64))) (cost "a repeated radius" 0 (lambda () -> i64 (b/num s 1 5 64)))
+      (unset "radius" s 1 5 (lambda () -> bool (f64= (k/prop layer "cornerRadius" 0) 0.0)))
+      (cost "a border width" 2 (lambda () -> i64 (b/num s 1 6 24))) (k/check "border width" (f64= (k/prop layer "borderWidth" 0) 1.5))
+      (unset "border width" s 1 6 (lambda () -> bool (f64= (k/prop layer "borderWidth" 0) 0.0)))
+      (border s v layer c7) (roles s n v layer) (k/check "no call into another part" (fx= (b/calls) 0))))))
+(def- border ((s int) (v int) (layer int) (c7 int)) -> i64 !ffi
+  (let ((cg (k/new "CGColor")))
+    (k/send-1 c7 "setCGColor:" cg)
+    (let ((r (k/total (list (cost "a border color" 3 (lambda () -> i64 (b/num s 1 7 7))) (k/check "border color" (= (k/word layer "borderColor") cg))
+               (unset "border color" s 1 7 (lambda () -> bool (= (k/word layer "borderColor") 0)))))))
+      (k/release cg) r)))
+;; Chrome roles own some of a node's looks. chrome_bits: the role in the low byte, 256 owns the background, 512 the border.
+(def- roles ((s int) (n int) (v int) (layer int)) -> i64 !ffi
+  (let ((bits! (lambda ((x i64)) -> bool (b/put-word n 20 x))) (was (k/prop layer "cornerRadius" 0)))
+    (k/total (list
+      (progn (bits! 1) (b/calls) (set-to "background of a root" s 1 1 255 (lambda () -> bool (and (fx= (b/calls) 6) (= (b/called-node) n) (= (b/called-arg 1) 1)))))
+      (set-to "a light one" s 1 1 -1 (lambda () -> bool (and (fx= (b/calls) 6) (= (b/called-arg 1) 0))))
+      (progn (bits! 256) (set-to "a background that the role owns" s 1 1 7 (lambda () -> bool (= (k/word v "backgroundColor") (h/color s 0)))))
+      (progn (bits! 5) (set-to "radius of an active tab" s 1 5 96 (lambda () -> bool (and (f64= (k/prop layer "cornerRadius" 0) was) (fx= (b/calls) 7) (= (b/called-node) n)))))
+      (progn (bits! 4) (set-to "radius of a pill" s 1 5 80 (lambda () -> bool (and (f64= (k/prop layer "cornerRadius" 0) 5.0) (fx= (b/calls) 7)))))
+      ;; Tinted and without a blur view: nothing to lay out.
+      (progn (b/put-word n 18 1) (set-to "radius of a tinted pill" s 1 5 81 (lambda () -> bool (fx= (b/calls) 0))))
+      (progn (h/put! (+ n (h/node-at 34)) 1) (let ((r (set-to "radius with a blur view" s 1 5 82 (lambda () -> bool (fx= (b/calls) 7))))) (h/put! (+ n (h/node-at 34)) 0) r))
+      (progn (b/put-word n 18 0) (bits! 0) 0)))))
+
+;; ---- Animation ----
+
+(def- started () -> int !ffi (b/d-word 112))
+(def- animation ((s int)) -> i64 !ffi
+  (let* ((n (b/node s 9 0 "UIView")) (v (h/node-view n)) (layer (k/send v "layer")) (blocks (k/blocks)) (c7 (h/color s 7)) (c9 (h/color s 9)))
+    (b/num s 9 27 300)
+    (k/total (list
+      (k/check "no animation before the first frame" (progn (b/num s 9 8 10) (= (started) 0)))
+      (k/check "nor a question about one" (progn (animate! layer 1) (let ((r (and (fx= (b/sent (lambda () -> i64 (b/num s 9 8 10))) 0) (fx= (b/sent (lambda () -> i64 (b/num s 9 24 0))) 4)))) (animate! layer 0) r)))
+      (k/check "an opacity animates" (progn (frame-it n) (b/num s 9 8 102)
+        (and (= (started) 1) (f64= (k/prop v "alpha" 0) 0.4) (f64= (b/d-double 120) 0.3) (= (b/d-word 128) 3))))
+      (k/check "nothing is left of it" (= (k/blocks) blocks))
+      (k/check "linear" (progn (b/num s 9 28 0) (b/num s 9 1 9) (and (= (started) 2) (= (b/d-word 128) 3) (= (k/word v "backgroundColor") c9))))
+      (k/check "a color never springs" (progn (b/num s 9 28 3) (b/num s 9 1 7) (and (= (started) 3) (= (b/d-word 128) 0) (= (k/word v "backgroundColor") c7))))
+      (springs s n v) (repeats s n v layer) (held-back s n v) (reduced s v) (fallbacks s v) (transforms s)))))
+;; Curves 2 and 3 are springs of mass 1. One turn of the undamped spring takes the duration.
+(def- springs ((s int) (n int) (v int)) -> i64 !ffi
+  (let ((k0 (f64/ (f64* 39.47841760435743 1.0) 0.09)))
+    (k/total (list
+      (k/check "a bouncing transform" (progn (b/num s 9 24 32)
+        (and (= (started) 4) (= (b/d-word 128) 99) (near (b/d-double 136) 1.0) (near (b/d-double 144) k0) (near (b/d-double 152) (f64* 1.24 20.943951023931955))
+          (f64= (k/prop v "transform" 4) 2.0) (= (b/moving n) 1))))
+      (k/check "it ends with its completion" (progn (k/drain) (= (b/moving n) 0)))
+      (k/check "a second one before the first ends" (progn (b/num s 9 28 2) (b/num s 9 25 16) (let ((q (near (b/d-double 152) (f64* 1.72 20.943951023931955)))) (b/num s 9 26 1440)
+        (h/put! (+ s (h/host-at 5)) 0) (and q (= (started) 6) (= (b/moving n) 1) (= (b/move-gen n) 4)))))
+      (k/check "transform of all four" (progn (b/num s 9 23 512) (and (near (k/prop v "transform" 1) 2.0) (near (k/prop v "transform" 2) -2.0) (f64= (k/prop v "transform" 5) 1.0))))
+      (k/check "only the last completion counts" (progn (k/drain) (and (= (b/moving n) 0) (= (b/move-gen n) 5))))
+      (late s n v)))))
+;; The completion of an older transform runs while a newer one is under way, and one runs after its node has gone.
+(def- late ((s int) (n int) (v int)) -> i64 !ffi
+  (let* ((_a (b/num s 9 24 48)) (_g (h/put! (b/gen-address n) 77)) (_d (k/drain)) (kept (= (b/moving n) 1)) (_b (b/num s 9 24 64)) (_e (k/drain)))
+    (k/total (list (k/check "an old completion clears nothing" kept) (k/check "the newest one does" (= (b/moving n) 0)) (gone s)))))
+(def- gone ((s int)) -> i64 !ffi
+  (let ((x (b/node s 8 0 "UIView")))
+    (frame-it x) (b/num s 8 27 100) (b/num s 8 24 16) (h/erase s 8)
+    (let* ((y (b/node s 8 0 "UIView")) (_m (h/put! (b/gen-address y) 1)) (_n (h/put! (b/moving-address y) 1)) (_d (k/drain)))
+      (k/total (list (k/check "a completion leaves the next node with this id alone" (= (b/moving y) 1)) (later-change s))))))
+;; UIKit runs the changes at once. If they came later, they would find that the node or the controller has gone, or the node's next transform.
+(def- later-change ((s int)) -> i64 !ffi
+  (let* ((_l (b/d-put 208 1)) (x (b/node s 6 0 "UIView")) (_f (frame-it x)) (v (k/retain (h/node-view x))) (_a (b/num s 6 27 100)) (_b (b/num s 6 8 51)) (_c (b/num s 6 24 16)) (_g (h/put! (b/gen-address x) 9)) (_d (k/drain)) (ran (and (f64= (k/prop v "alpha" 0) 0.2) (f64< (k/prop v "transform" 4) 0.5)))
+         (_e (b/num s 6 8 102)) (_h (h/erase s 6)) (_i (k/drain)) (still (f64= (k/prop v "alpha" 0) 0.2)) (_r (k/release v)))
+    (b/d-put 208 0) (k/check "a change that comes late" (and ran still))))
+(def- orphaned () -> i64 !ffi
+  (let* ((s (k/setup)) (x (b/node s 6 0 "UIView"))) (b/d-put 208 1) (frame-it x) (b/num s 6 27 100) (b/num s 6 24 16) (b/node s 7 6 "UITextField") (b/num s 7 32 1) (k/finish s) (k/drain) (b/d-put 208 0) (b/d-put 112 0) (k/check "a change and a wish for focus without a controller" (= (k/violations) 0))))
+;; Equal values are written again only while an animation runs that they could end.
+(def- repeats ((s int) (n int) (v int) (layer int)) -> i64 !ffi
+  (let ((from (started)))
+    (b/num s 9 8 103) (b/num s 9 8 102)
+    (let* ((quiet (b/sent (lambda () -> i64 (b/num s 9 8 102)))) (first (started)) (_a (animate! layer 2)) (_r (b/num s 9 8 102)) (second (started)) (_g (b/num s 9 1 7)) (third (started))
+           (_x (k/set-prop v "alpha" 0.6)) (_e (b/num s 9 8 153)) (fourth (started)) (_f (animate! layer 0)) (_h (b/num s 9 8 102)) (_y (k/set-prop v "alpha" 0.6)) (fifth (started)) (_i (b/num s 9 8 153)))
+      (k/total (list (k/check "a repeat looks for animations only" (and (fx= quiet 3) (= first (+ from 2)))) (k/check "a repeated opacity restarts one" (= second (+ first 1)))
+        (k/check "a repeated background too" (= third (+ second 1))) (k/check "an alpha that the view has, while one runs" (= fourth (+ third 1)))
+        (k/check "an alpha that the view has, while none runs" (= fifth (started)))
+        (k/check "without a duration nobody asks" (progn (b/num s 9 27 0) (animate! layer 1) (let ((r (fx= (b/sent (lambda () -> i64 (b/num s 9 8 153))) 0))) (animate! layer 0) (b/num s 9 27 300) r))))))))
+;; What holds animations back: the reset, the engine's bulk update and the theme.
+(def- held-back ((s int) (n int) (v int)) -> i64 !ffi
+  (let ((from (started)))
+    (b/put-still s 1) (b/num s 9 8 1) (b/put-still s 0) (b/flags s 6 1) (b/num s 9 8 2) (b/flags s 6 0)
+    (k/total (list (k/check "nothing animates while the host is still or changes its theme" (and (= (started) from) (f64= (k/prop v "alpha" 0) (f64/ 2.0 255.0)))) (bulk s v from)))))
+;; The engine keeps its two flags in words 87 and 88 of AmIosHost.
+(def- bulk ((s int) (v int) (from int)) -> i64 !ffi
+  (let* ((e (c-create 2 0 (h/ops-calls s) s (c-slab 1))) (_e (h/put! (+ s (h/host-at 1)) e)) (flag (lambda ((at0 i64) (x i64)) -> bool (progn (ffi-write-i32 e at0 1) (b/num s 9 8 x) (ffi-write-i32 e at0 0) (= (started) from))))
+         (still (flag 348 3)) (reset (flag 352 4)) (_a (b/num s 9 8 5)) (moves (= (started) (+ from 1))))
+    (h/put! (+ s (h/host-at 1)) 0) (c-destroy e)
+    (k/check "nothing animates in a bulk update or a full reset" (and still reset moves))))
+(def- reduced ((s int) (v int)) -> i64 !ffi
+  (let ((from (started)))
+    (b/d-put 16 1)
+    (b/num s 9 28 1) (b/num s 9 8 204)
+    (let ((short (and (= (started) (+ from 1)) (f64= (b/d-double 120) 0.15)))) (b/num s 9 24 160)
+      (let ((still (and (= (started) (+ from 1)) (f64= (k/prop v "transform" 4) 10.0)))) (b/d-put 16 0)
+        (k/total (list (k/check "reduced motion shortens a color" short) (k/check "and moves nothing" still)))))))
+;; Without memory or an animator the value is written at once.
+(def- fallbacks ((s int) (v int)) -> i64 !ffi
+  (let ((from (started)))
+    (k/total (list
+      (without 2 1 s v 51 from "a context") (without 2 2 s v 102 from "a block")
+      (k/check "a transform needs both blocks" (progn (k/arm 2 3) (b/num s 9 24 320) (k/arm 0 0) (and (= (started) from) (f64= (k/prop v "transform" 4) 20.0))))
+      (without 1 2 s v 153 from "a timing curve") (without 1 5 s v 204 from "an animator")))))
+(def- without ((kind i64) (place i64) (s int) (v int) (x i64) (from int) (what str)) -> i64 !ffi
+  (let ((_a (k/arm kind place)) (rc (b/num s 9 8 x)))
+    (k/arm 0 0) (k/check (cat "an opacity without " what) (and (fx= rc 0) (= (started) from) (f64= (k/prop v "alpha" 0) (f64/ (f64 x) 255.0))))))
+;; A transform that ends its duration removes the running one first.
+(def- on-write () -> i64 !ffi (progn (h/put! (k/area) 1) 0))
+(def- transforms ((s int)) -> i64 !ffi
+  (let* ((n (b/node s 7 0 "UIView")) (v (h/node-view n)) (layer (k/send v "layer")))
+    (frame-it n)
+    (k/total (list
+      (cost "a first transform" 6 (lambda () -> i64 (b/num s 7 24 32))) (k/check "is written" (and (f64= (k/prop v "transform" 4) 2.0) (= (b/move-gen n) 1) (= (b/moving n) 0)))
+      (k/check "an equal one is not" (progn (b/num s 7 24 32) (and (= (b/move-gen n) 2) (= (b/moving n) 0))))
+      (k/check "a running one is removed" (progn (animate! layer 1) (b/num s 7 24 32) (and (= (k/word layer "animationKeys") 0) (= (b/moving n) 0))))
+      (k/check "another animation is left, and the transform written over it" (progn (animate! layer 2) (h/put! (k/area) 0) (b/on-message "setTransform:" (ffi-callback on-write () -> i64)) (b/num s 7 24 32) (let ((r (= (ffi-read-i64 (k/area) 0) 1))) (b/on-message "none" 0) (animate! layer 0) r)))
+      (k/check "with a duration it is replaced" (progn (b/num s 7 27 1) (animate! layer 1) (let ((from (started))) (b/num s 7 24 32) (k/drain) (let ((r (and (= (started) (+ from 1)) (not (= (k/word layer "animationKeys") 0))))) (animate! layer 0) r))))
+      (unset "scale" s 7 23 (lambda () -> bool (f64= (k/prop v "transform" 0) 1.0))) (unset "x" s 7 24 (lambda () -> bool (f64= (k/prop v "transform" 4) 0.0)))))))
+
+;; ---- Other properties ----
+
+(def- tree ((s int) (p i64) (c i64)) -> bool !ffi
+  (let ((a (h/find s p)) (d (h/find s c))) (h/kid-insert a (f64->int (f64 (h/node-kid-count a))) d) (h/put! (+ d (h/node-at 6)) a)))
+(def- others ((s int)) -> i64 !ffi
+  (let* ((n (b/node s 20 0 "UIView")) (v (h/node-view n)) (p (b/node s 21 1 "UIView")) (n2 (b/node s 22 0 "UIView")) (tog (b/node s 23 10 "UISwitch")) (tv (h/node-view tog)) (_t (tree s 21 20)) (_u (tree s 21 22)))
+    (k/total (list
+      (k/check "foreground" (and (fx= (b/num s 20 2 7) 0) (= (h/node-fg-color n) (h/color s 7)) (fx= (b/calls) 10) (= (b/called-node) n) (= (b/called-arg 1) 0) (= (b/called-arg 2) 0)))
+      (k/check "z index" (and (fx= (b/num s 22 9 5) 0) (fx= (b/calls) 5) (= (b/called-node) p) (= (b/called-arg 1) n2) (= (b/called-arg 2) 1) (= (h/node-z-count p) 1)))
+      (k/check "another z index" (progn (b/num s 22 9 6) (and (fx= (b/calls) 5) (= (h/node-z-count p) 1))))
+      (k/check "z index 0 again" (progn (b/num s 22 9 0) (and (fx= (b/calls) 5) (= (h/node-z-count p) 0))))
+      (k/check "z index without a parent" (progn (b/num s 21 9 3) (and (fx= (b/calls) 0) (= (h/node-z-count p) 0))))
+      (k/check "z index of a node that its parent lost" (progn (h/put! (+ tog (h/node-at 6)) p) (let ((rc (b/num s 23 9 3))) (h/put! (+ tog (h/node-at 6)) 0) (and (fx= rc 0) (fx= (b/calls) 0) (= (h/node-z-count p) 0)))))
+      (k/check "a failed placement is reported" (progn (b/answer 0 -7) (let ((rc (b/num s 22 9 4))) (b/answer 0 0) (b/calls) (and (fx= rc -7) (fx= (h/prop n2 9) 4)))))
+      (set-to "checked" s 23 10 5 (lambda () -> bool (and (= (k/word tv "on") 1) (= (k/word tv "onAnimated") 0)))) (unset "checked" s 23 10 (lambda () -> bool (= (k/word tv "on") 0)))
+      (suppression s tog) (enabled s n v tog tv) (clips s n v) (lines s) (scroll s) (fields s) (overlay s) (access s) (refresh s)))))
+;; UIKit callbacks of a switch or a content size are held back during the write, and an outer hold stays.
+(def- held-flag () -> i64 !ffi (progn (ffi-write-i64 (k/area) 8 (h/suppressed (ffi-read-ptr (k/area) 0))) 0))
+(def- watch! ((s int) (message str)) -> i64 !ffi (progn (h/put! (k/area) s) (b/on-message message (ffi-callback held-flag () -> i64))))
+(def- suppression ((s int) (tog int)) -> i64 !ffi
+  (let* ((_w (watch! s "setOn:animated:")) (_a (b/num s 23 10 1)) (held (= (ffi-read-i64 (k/area) 8) 1)) (after (= (h/suppressed s) 0)) (_o (b/flags s 5 1)) (_b (b/num s 23 10 0)) (outer (= (h/suppressed s) 1)) (_f (b/flags s 5 0))
+         (_x (watch! s "setEnabled:")) (_c (b/num s 23 11 0)) (free (= (ffi-read-i64 (k/area) 8) 0)))
+    (b/calls) (k/check "callbacks are held back" (and held after outer free))))
+(def- enabled ((s int) (n int) (v int) (tog int) (tv int)) -> i64 !ffi
+  (k/total (list
+    (set-to "a view that takes no touches" s 20 11 0 (lambda () -> bool (and (= (k/word v "userInteractionEnabled") 0) (= (k/word v "enabled") 0) (fx= (b/calls) 1) (= (b/called-node) n))))
+    (unset "enabled" s 20 11 (lambda () -> bool (and (= (k/word v "userInteractionEnabled") 1) (fx= (b/calls) 1))))
+    (set-to "a control" s 23 11 2 (lambda () -> bool (and (= (k/word tv "enabled") 1) (= (k/word tv "userInteractionEnabled") 0) (fx= (b/calls) 1))))
+    (set-to "a control that is off" s 23 11 0 (lambda () -> bool (and (= (k/word tv "enabled") 0) (fx= (b/calls) 1)))))))
+(def- clips ((s int) (n int) (v int)) -> i64 !ffi
+  (k/total (list
+    (set-to "clip" s 20 12 3 (lambda () -> bool (and (= (k/word v "clipsToBounds") 1) (= (h/node-clips n) 1))))
+    (progn (b/put-word n 20 2048) (set-to "clip under a role that lets its shadow out" s 20 12 1 (lambda () -> bool (and (= (k/word v "clipsToBounds") 0) (= (h/node-clips n) 1)))))
+    (progn (b/put-word n 20 0) (unset "clip" s 20 12 (lambda () -> bool (and (= (k/word v "clipsToBounds") 0) (= (h/node-clips n) 0))))))))
+(def- lines ((s int)) -> i64 !ffi
+  (let* ((n (b/node s 24 4 "UILabel")) (v (h/node-view n)) (_i (b/node s 25 7 "UIImageView")) (iv (h/node-view (h/find s 25))))
+    (k/total (list (set-to "lines" s 24 14 3 (lambda () -> bool (= (k/word v "numberOfLines") 3))) (unset "lines" s 24 14 (lambda () -> bool (= (k/word v "numberOfLines") 0)))
+      (set-to "centered text" s 24 15 1 (lambda () -> bool (= (k/word v "textAlignment") 1))) (set-to "right-aligned text" s 24 15 2 (lambda () -> bool (= (k/word v "textAlignment") 2))) (set-to "an unknown alignment" s 24 15 7 (lambda () -> bool (= (k/word v "textAlignment") 0))) (set-to "right again" s 24 15 2 (lambda () -> bool (= (k/word v "textAlignment") 2))) (unset "alignment" s 24 15 (lambda () -> bool (= (k/word v "textAlignment") 0)))
+      (set-to "image fit" s 25 18 1 (lambda () -> bool (= (k/word iv "contentMode") 2))) (set-to "image fill" s 25 18 2 (lambda () -> bool (= (k/word iv "contentMode") 0))) (unset "image fit" s 25 18 (lambda () -> bool (= (k/word iv "contentMode") 1)))
+      (progn (b/put-word (h/find s 25) 17 1) (set-to "fit of an icon" s 25 18 2 (lambda () -> bool (= (k/word iv "contentMode") 1))))))))
+(def- scroll ((s int)) -> i64 !ffi
+  (let* ((n (b/node s 26 8 "UIScrollView")) (v (h/node-view n)))
+    (k/set-rect v "setBounds:" 0.0 50.0 390.0 700.0) (watch! s "setContentSize:")
+    (let ((r (set-to "content height" s 26 17 32008 (lambda () -> bool (and (f64= (k/prop v "contentSize" 0) 390.0) (f64= (k/prop v "contentSize" 1) 2000.5) (= (b/content-h n) 32008))))))
+      (fx+ r (k/check "its callback is held back" (= (ffi-read-i64 (k/area) 8) 1))))))
+(def- keys-are ((v int) (secure i64) (keys i64) (caps i64) (fix i64)) -> bool !ffi
+  (and (= (k/word v "secureTextEntry") secure) (= (k/word v "keyboardType") keys) (= (k/word v "autocapitalizationType") caps) (= (k/word v "autocorrectionType") fix)))
+(def- fields ((s int)) -> i64 !ffi
+  (let* ((n (b/node s 27 6 "UITextField")) (v (h/node-view n)))
+    (k/total (list
+      (set-to "an email field" s 27 30 1 (lambda () -> bool (keys-are v 0 7 0 1))) (set-to "a number field" s 27 30 2 (lambda () -> bool (keys-are v 0 4 2 0)))
+      (set-to "a password field" s 27 30 4 (lambda () -> bool (keys-are v 1 0 0 1))) (unset "input type" s 27 30 (lambda () -> bool (keys-are v 0 0 2 0)))
+      (set-to "return key" s 27 31 1 (lambda () -> bool (= (k/word v "returnKeyType") 9))) (unset "return key" s 27 31 (lambda () -> bool (= (k/word v "returnKeyType") 0)))))))
+;; The transition of a screen is the tag of its overlay, up to 8 deep. Another superview keeps its tag.
+(def- overlay ((s int)) -> i64 !ffi
+  (let* ((n (b/node s 28 0 "UIView")) (v (h/node-view n)) (a (k/new "UIView")) (z (k/new "UIView")) (slot (h/modals s)))
+    (h/put! slot a) (h/put! (+ slot 56) z) (h/put! (+ s (h/host-at 8)) 8)
+    (let* ((alone (b/num s 28 21 1)) (_p (k/send-1 z "addSubview:" v)) (_i (b/num s 28 21 257)) (last (= (k/word z "tag") 1)) (_u (b/unset s 28 21)) (default (= (k/word z "tag") 2))
+           (_m (h/put! (+ s (h/host-at 8)) 7)) (_j (b/num s 28 21 1)) (deep (= (k/word z "tag") 2)) (first (= (k/word a "tag") 0)) (_q (k/send-1 a "addSubview:" v)) (_k (b/num s 28 21 3)) (found (= (k/word a "tag") 3)))
+      (let ((w (k/new "UIView"))) (k/send-1 w "addSubview:" v) (h/put! (+ s (h/host-at 8)) 9) (b/num s 28 21 1) (k/send v "removeFromSuperview") (k/release w)) (h/put! slot 0) (h/put! (+ slot 56) 0) (h/put! (+ s (h/host-at 8)) 0) (k/send v "removeFromSuperview") (k/release a) (k/release z)
+      (k/check "transition tag" (and (fx= alone 0) last default deep first found)))))
+(def- access ((s int)) -> i64 !ffi
+  (let* ((p (b/node s 30 1 "UIView")) (n (b/node s 31 4 "UILabel")) (_t (tree s 30 31)))
+    (k/total (list (set-to "traits of a lone text" s 31 22 1 (lambda () -> bool (and (fx= (b/calls) 17) (= (b/called-node) p))))
+      (progn (b/node s 32 4 "UILabel") (tree s 30 32) (set-to "traits of one of two" s 31 22 2 (lambda () -> bool (and (fx= (b/calls) 1) (= (b/called-node) n)))))
+      (progn (b/node s 34 1 "UIView") (b/node s 35 0 "UIView") (tree s 34 35) (set-to "traits of a lone box" s 35 22 1 (lambda () -> bool (fx= (b/calls) 1))))
+      (set-to "traits of a box" s 30 22 2 (lambda () -> bool (and (fx= (b/calls) 1) (= (b/called-node) p))))))))
+(def- refresh ((s int)) -> i64 !ffi
+  (let* ((n (b/node s 33 9 "UIScrollView")) (none (b/num s 33 20 1)) (control (k/new "UIRefreshControl")))
+    (h/put! (+ n (h/node-at 27)) control)
+    (let* ((count (lambda ((name str) (x i64)) -> bool (progn (h/put! (+ (k/area) 8) 9) (watch! s name) (b/num s 33 20 x) (let ((r (= (ffi-read-i64 (k/area) 8) 0))) (b/on-message "none" 0) r)))) (on (count "beginRefreshing" 1)) (off (count "endRefreshing" 0)))
+      (k/check "refreshing" (and (fx= none 0) on off)))))
+
+;; ---- Each number ----
+
+(def- default-of ((p i64)) -> i64
+  (cond ((or (fx= p 2) (fx= p 8)) 255) ((fx= p 3) 224) ((fx= p 4) 400) ((fx= p 11) 1) ((fx= p 21) 2) ((fx= p 23) 256) (t 0)))
+;; Each property keeps what was set, goes back to its default, and stays a set one, on every kind of view.
+(def- defaults ((s int) (n int) (p i64) (bad i64)) -> i64 !ffi
+  (if (fx> p 32) bad
+    (let* ((d (default-of p)) (x (if (fx= d 1) 0 1)) (id (f64->int (f64 (h/node-id n))))
+           (ok (and (fx= (h/prop n p) d) (fx= (h/prop-set n p) 0) (fx= (b/num s id p x) 0) (fx= (h/prop n p) x) (fx= (b/num s id p x) 0) (fx= (b/unset s id p) 0) (fx= (h/prop n p) d) (fx= (h/prop-set n p) 1))))
+      (defaults s n (fx+ p 1) (fx+ bad (k/check (cat "set, repeat and unset " (str p) " on " (str (h/node-kind n))) ok))))))
+(def- kinds ((s int) (i i64) (names (list str))) -> i64 !ffi
+  (if (null names) 0 (fx+ (defaults s (b/node s (fx+ 60 i) i (car names)) 1 0) (kinds s (fx+ i 1) (cdr names)))))
+(def- numbers ((s int)) -> i64 !ffi
+  (let* ((r (kinds s 0 (list "UIView" "UIView" "UIView" "UIView" "UILabel" "UIButton" "UITextField" "UIImageView" "UIScrollView" "UIScrollView" "UISwitch" "UIView" "UIView"))) (n (b/node s 90 0 "UIView")))
+    (b/calls)
+    (k/total (list r (k/check "a number that no property has" (and (fx= (b/num s 90 0 1) 0) (fx= (b/num s 90 33 1) 0) (fx= (b/num s 90 65535 1) 0) (fx= (b/unset s 90 0) 0) (fx= (b/unset s 90 33) 0)))
+      (k/check "no such node, no such host" (and (fx= (b/num s 444 1 0) -1) (fx= (b/num 0 1 1 0) -1) (fx= (b/unset s 444 1) -1) (fx= (b/text s 444 100 "a") -1) (fx= (b/text 0 1 100 "a") -1)))
+      (nothing) (resources s) (orphan s)))))
+;; Leaves that other parts call take no node.
+(def- nothing () -> i64 !ffi
+  (k/check "no node" (and (fx= (b/alpha 0 0.5) -1) (fx= (b/background 0 0) -1) (fx= (b/font 0) -1) (fx= (b/pending 0) 0) (fx= (b/focus 0 1) 0) (fx= (b/cancel 0) 0) (fx= (b/placeholder 0) -1) (fx= (b/source 0 102 "a") -1))))
+;; A node whose host has let go of it.
+(def- orphan ((s int)) -> i64 !ffi
+  (let* ((n (b/node s 91 7 "UIImageView")) (_h (h/put! (+ n (h/node-at 4)) 0)) (ok (and (fx= (b/alpha n 0.5) -1) (fx= (b/background n 0) -1) (fx= (b/font n) -1) (fx= (b/pending n) 0) (fx= (b/focus n 1) 0) (fx= (b/placeholder n) -1) (fx= (b/source n 102 "a") -1) (fx> (b/cancel n) 0))))
+    (h/put! (+ n (h/node-at 4)) s)
+    (let* ((f (b/node s 93 6 "UITextField")) (_t (b/text s 93 100 "a")) (_o (h/put! (+ f (h/node-at 4)) 0)) (quiet (and (fx= (b/pending f) 0) (fx= (b/focus f 1) 0))))
+      (h/put! (+ f (h/node-at 4)) s) (k/check "a node without a host" (and ok quiet)))))
+;; UIKit gives no color, or no font: -7, and the property is what it was, so that the next write tries again.
+(def- resources ((s int)) -> i64 !ffi
+  (let* ((n (b/node s 92 4 "UILabel")) (v (h/node-view n)) (_a (k/arm 1 1)) (rc (b/num s 92 1 19088743)) (_z (k/arm 0 0)) (kept (and (fx= (h/prop n 1) 0) (fx= (h/prop-set n 1) 0) (= (k/word v "backgroundColor") 0)))
+         (again (and (fx= (b/num s 92 1 19088743) 0) (not (= (k/word v "backgroundColor") 0)))) (_s (b/num s 92 3 320)) (font (k/word v "font")) (_b (k/arm 1 4)) (rc2 (b/num s 92 3 336)) (_y (k/arm 0 0)) (_c (k/arm 1 1)) (rc3 (b/num s 92 7 19088744)) (_x (k/arm 0 0)))
+    (k/total (list (k/check "no color" (and (fx= rc -7) kept again)) (k/check "no color for a border" (and (fx= rc3 -7) (fx= (h/prop n 7) 0) (fx= (h/prop-set n 7) 0))) (k/check "no font" (and (fx= rc2 -7) (fx= (h/prop n 3) 320) (fx= (h/prop-set n 3) 1) (= (k/word v "font") font)))))))
+
+;; ---- Strings ----
+
+(def- bom () -> str (b/octets (list 239 187 191) ""))
+(def- strings ((s int)) -> i64 !ffi
+  (let* ((p (b/node s 40 1 "UIView")) (n (b/node s 41 4 "UILabel")) (v (h/node-view n)) (_t (tree s 40 41)) (btn (b/node s 42 5 "UIButton")) (bv (h/node-view btn)) (set0 (lambda ((id i64) (q i64) (x str)) -> bool (fx= (b/text s id q x) 0))) (long (sub (many "abcdefgh" 13) 0 65535)))
+    (b/calls)
+    (k/total (list
+      (k/check "text of a label" (and (set0 41 100 "one") (b/is-text v "text" "one") (fx= (b/calls) 1) (= (b/called-node) p)))
+      (k/check "the same text" (and (fx= (b/sent (lambda () -> i64 (b/text s 41 100 "one"))) 3) (fx= (b/calls) 0)))
+      (k/check "a byte order mark" (and (set0 41 100 (cat (bom) "two")) (b/is-text v "text" "two"))) (k/check "bad UTF-8" (and (set0 41 100 (bytes-byte 255)) (b/is-text v "text" "")))
+      (k/check "a long text" (and (set0 41 100 long) (b/is-text v "text" long))) (k/check "text unset" (and (fx= (b/unset s 41 100) 0) (b/is-text v "text" "") (= (h/node-refs n) 2)))
+      (k/check "a button's title" (and (set0 42 100 "go") (b/is-text bv "title" "go") (= (b/d-word 8) 0)))
+      (k/check "the same title" (fx= (b/sent (lambda () -> i64 (b/text s 42 100 "go"))) 3))
+      (k/check "a title while animations are off" (progn (b/d-put 8 1) (let ((r (and (set0 42 100 "on") (b/is-text bv "title" "on") (= (b/d-word 8) 1)))) (b/d-put 8 0) r)))
+      (k/check "text of a box" (and (set0 40 100 "x") (= (k/word (h/node-view p) "text") 0)))
+      (progn (b/calls) (names s n v)) (k/check "no such string" (and (set0 41 99 "x") (set0 41 110 "x"))) (native s) (no-string s)))))
+(def- many ((x str) (n i64)) -> str (if (fx= n 0) x (many (cat x x) (fx- n 1))))
+(def- plain-role ((s int) (x str)) -> bool !ffi (progn (b/calls) (b/text s 41 104 x) (fx= (b/calls) 145)))
+(def- no-role ((s int) (n int) (xs (list i64))) -> bool !ffi (progn (b/text s 41 104 "link") (b/text s 41 104 (cat (b/octets xs "") "header")) (= (h/node-role n) 0)))
+(def- names ((s int) (n int) (v int)) -> i64 !ffi
+  (let ((set0 (lambda ((q i64) (x str)) -> bool (fx= (b/text s 41 q x) 0))) (f (b/node s 43 6 "UITextField")))
+    (k/total (list
+      (k/check "label" (and (set0 103 "name") (equal (b/text-of (h/node-label n)) "name") (fx= (b/calls) 18) (= (b/called-node) n) (= (b/called-arg 1) (h/node-label n))))
+      (k/check "an empty label is none" (and (set0 103 "") (= (h/node-label n) 0) (fx= (b/calls) 18) (= (b/called-arg 1) 0)))
+      (k/check "a role" (and (set0 104 "header") (= (h/node-role n) 3) (fx= (b/calls) 145)))
+      (k/check "another role" (and (set0 104 "nothing") (= (h/node-role n) 0) (fx= (b/calls) 145)))
+      (k/check "a chrome role" (and (set0 104 "link") (set0 104 (cat (bom) "chrome:nav")) (= (h/node-role n) 0) (fx= (b/calls) 37249) (= (b/called-node) n)))
+      (k/check "the shortest one" (and (set0 104 "chrome:") (fx= (b/calls) 129)))
+      (k/check "almost a chrome role" (and (plain-role s "chrome") (plain-role s "chromE:nav") (plain-role s "Chrome:nav") (plain-role s "chrome.nav") (plain-role s "cxrome:x") (plain-role s "chxome:x") (plain-role s "chrxme:x") (plain-role s "chroxe:x") (plain-role s (cat "chrome:x" (bytes-byte 255)))))
+      ;; A byte order mark is these three bytes and no others.
+      (k/check "almost a byte order mark" (and (no-role s n (list 239 188 191)) (no-role s n (list 239 188 129)) (no-role s n (list 227 187 191)) (no-role s n (list 239 187 180)) (set0 104 (b/octets (list 239 187) "")) (= (h/node-role n) 0)))
+      (k/check "test identifier" (and (set0 105 "item") (b/is-text v "accessibilityIdentifier" "item") (set0 105 "") (= (k/word v "accessibilityIdentifier") 0)))
+      (k/check "placeholder of a field" (and (fx= (b/text s 43 101 "type") 0) (b/is-text (h/node-view f) "placeholder" "type") (set0 101 "x") (= (k/word v "placeholder") 0) (fx= (b/text s 43 107 "x") 0) (b/is-text (h/node-view f) "placeholder" "type")))))))
+(def- native ((s int)) -> i64 !ffi
+  (let ((n (b/node s 44 12 "UIView")) (set0 (lambda ((id i64) (q i64) (x str)) -> i64 (b/text s id q x))))
+    (b/calls)
+    (k/total (list (k/check "kind of a hosted view" (and (fx= (set0 44 108 "map") 0) (equal (b/text-of (h/node-native-kind n)) "map") (fx= (b/calls) 3) (= (b/called-node) n)))
+      (k/check "its settings" (and (fx= (set0 44 109 "{}") 0) (equal (b/text-of (h/node-native-config n)) "{}") (fx= (b/calls) 4) (= (b/called-node) n)))
+      (k/check "nor another string" (and (fx= (set0 44 101 "x") 0) (equal (b/text-of (h/node-native-config n)) "{}")))
+      (k/check "neither for a label" (and (fx= (set0 41 108 "x") 0) (fx= (set0 41 109 "x") 0) (fx= (b/calls) 0) (= (h/node-native-kind (h/find s 41)) 0) (= (h/node-native-config (h/find s 41)) 0)))
+      (k/check "what they answer" (progn (b/answer 0 -7) (let ((r (and (fx= (set0 44 108 "a") -7) (fx= (set0 44 109 "b") -7)))) (b/answer 0 0) (b/calls) r)))))))
+;; Neither Core Foundation nor NSString has memory.
+(def- no-string ((s int)) -> i64 !ffi
+  (let* ((_a (b/text s 41 100 "kept")) (_x (k/arm 1 1)) (rc (b/text s 41 100 (bytes-byte 255))) (_z (k/arm 0 0)))
+    (k/check "no string" (and (fx= rc -7) (b/is-text (h/node-view (h/find s 41)) "text" "kept")))))
+
+;; ---- Text fields ----
+
+;; What the app does inside the setter: another pending text.
+(def- type-again () -> i64 !ffi (b/text (ffi-read-ptr (k/area) 0) 50 100 "newer"))
+(def- typing ((s int)) -> i64 !ffi
+  (let* ((n (b/node s 50 6 "UITextField")) (v (h/node-view n)) (set0 (lambda ((x str)) -> i64 (b/text s 50 100 x))) (shows (lambda ((x str)) -> bool (b/is-text v "text" x))) (committed (lambda ((x str)) -> bool (equal (b/text-of (h/node-committed-text n)) x))))
+    (k/total (list
+      (k/check "a text waits for its revision" (and (fx= (set0 "first") 0) (= (k/word v "text") 0) (equal (b/text-of (h/node-pending-text n)) "first") (committed "nil")))
+      (k/check "the revision writes it" (progn (watch! s "setText:") (and (fx= (b/num s 50 13 1) 0) (shows "first") (= (h/node-pending-text n) 0) (committed "first") (= (ffi-read-i64 (k/area) 8) 1) (= (h/suppressed s) 0))))
+      (k/check "marked text waits, and is committed" (progn (k/send-1 v "setMarkedTextRange:" (k/area)) (set0 "marked") (b/num s 50 13 2) (and (committed "marked") (shows "first") (equal (b/text-of (h/node-pending-text n)) "marked"))))
+      (k/check "until the input method is done" (progn (k/send-1 v "setMarkedTextRange:" 0) (b/pending n) (and (= (h/node-pending-text n) 0) (shows "marked"))))
+      ;; An edit of revision 6 is newer than revision 4: the text is committed and not shown.
+      (k/check "an older text is not shown" (progn (ffi-write-i32 (h/node-text-local n) 0 6) (set0 "old") (b/num s 50 13 4) (and (shows "marked") (committed "old") (= (h/node-pending-text n) 0))))
+      (k/check "an outer hold stays" (progn (b/flags s 5 1) (b/num s 50 13 8) (set0 "a") (let ((r (and (shows "a") (= (h/suppressed s) 1)))) (b/flags s 5 0) r)))
+      (k/check "a revision that was shown before" (progn (set0 "b") (b/num s 50 13 8) (and (shows "a") (committed "b"))))
+      (k/check "a revision before its text" (progn (b/num s 50 13 9) (set0 "next") (and (shows "next") (= (h/node-pending-text n) 0))))
+      (k/check "text that the app sets inside the setter" (progn (h/put! (k/area) s) (set0 "outer") (b/on-message "setText:" (ffi-callback type-again () -> i64)) (b/num s 50 13 11) (and (= (k/violations) 0) (shows "newer") (committed "nil"))))
+      (k/check "references" (and (= (h/node-refs n) 1) (= (k/refs (h/controller s)) 1))) (enabling s n v)))))
+(def- enabling ((s int) (n int) (v int)) -> i64 !ffi
+  (k/total (list (set-to "a field without a handler" s 50 11 2 (lambda () -> bool (= (k/word v "enabled") 0)))
+    (progn (h/put-handler n 4 1) (set-to "a field with one" s 50 11 1 (lambda () -> bool (= (k/word v "enabled") 1)))))))
+
+(def- lose-node () -> i64 !ffi (progn (h/clear (ffi-read-ptr (k/area) 0)) 0))
+(def- focus ((s int)) -> i64 !ffi
+  (let* ((n (b/node s 51 6 "UITextField")) (v (h/node-view n)) (c (h/controller s)) (window (k/new "UIWindow")) (first (lambda () -> bool (= (k/word v "firstResponder") 1))) (waits (lambda () -> bool (= (h/pending-focus s) n))) (want (lambda ((x i64)) -> i64 (b/num s 51 32 x))))
+    (k/drain)
+    (h/put-handler n 4 1) (b/num s 51 11 1)
+    (k/total (list
+      (k/check "focus waits for a window" (and (fx= (want 1) 0) (waits) (not (first))))
+      (k/check "a repeat does nothing" (fx= (b/sent (lambda () -> i64 (b/num s 51 32 2))) 0))
+      (k/check "the next turn asks again" (progn (k/send-1 v "setWindow:" window) (fx= (k/drain) 1)))
+      (k/check "and gets it" (and (first) (not (waits))))
+      (k/check "focus unset" (progn (b/unset s 51 32) (and (not (first)) (fx= (h/prop n 32) 0) (= (h/pending-focus s) 0))))
+      (k/check "focus at once" (progn (want 1) (and (first) (not (waits)) (fx= (k/drain) 0))))
+      (k/check "a field that has it already" (progn (b/unset s 51 32) (k/send v "becomeFirstResponder") (want 1) (and (first) (not (waits)) (fx= (k/drain) 0))))
+      (k/check "a refusal waits" (progn (b/unset s 51 32) (k/send-1 v "setRefuses:" 1) (want 1) (and (waits) (not (first)))))
+      (k/check "until the view appears" (progn (k/drain) (k/send-1 v "setRefuses:" 0) (k/send-1 c "viewDidAppear:" 1) (and (first) (not (waits)))))
+      (k/check "a disabled field waits until it is enabled" (progn (b/unset s 51 32) (b/num s 51 11 0) (want 1) (k/drain) (let ((w (waits))) (b/num s 51 11 1) (and w (first)))))
+      (k/check "the user's own choice wins" (progn (b/unset s 51 32) (k/send-1 v "setWindow:" 0) (want 1) (k/send-1 c "textFieldDidBeginEditing:" v) (k/send-1 v "setWindow:" window) (k/drain) (and (not (first)) (not (waits)))))
+      (k/check "enabling takes no focus away" (progn (b/unset s 51 32) (k/drain) (k/send v "becomeFirstResponder") (b/num s 51 11 0) (b/num s 51 11 1) (first)))
+      (k/check "appearing asks once" (progn (k/send v "resignFirstResponder") (k/send-1 v "setRefuses:" 1) (want 1) (k/drain) (k/send-1 c "viewDidAppear:" 4294967041) (let ((r (and (waits) (fx= (k/drain) 0) (= (b/d-word 184) 1)))) (k/send-1 v "setRefuses:" 0) r)))
+      (k/check "another field that the app chose meanwhile" (meanwhile s n))
+      (others-wait s n v) (lost s window)))))
+;; While UIKit makes one field first, the app wants another that has no window.
+(def- want-other () -> i64 !ffi (b/num (ffi-read-ptr (k/area) 0) 55 32 1))
+(def- meanwhile ((s int) (n int)) -> bool !ffi
+  (let* ((m (b/node s 55 6 "UITextField")) (_u (b/unset s 51 32)) (_s (h/put! (k/area) s)) (_m (b/on-message "becomeFirstResponder" (ffi-callback want-other () -> i64))) (_w (b/num s 51 32 1)) (r (= (h/pending-focus s) m)))
+    (b/unset s 55 32) (k/drain) r))
+;; UIKit can call a controller that has no state yet.
+(def- stateless () -> i64 !ffi
+  (let* ((c (k/new "AMUIKitViewController")) (before (b/d-word 192)))
+    (k/send-1 c "textFieldDidBeginEditing:" 0) (k/send-1 c "viewDidAppear:" 0) (k/release c) (k/check "a controller without a state" (= (b/d-word 192) (+ before 1)))))
+(def- others-wait ((s int) (n int) (v int)) -> i64 !ffi
+  (let* ((m (b/node s 52 6 "UITextField")) (_u (b/unset s 51 32)) (_a (b/num s 52 32 1)) (waits (= (h/pending-focus s) m)) (_b (b/unset s 51 32)) (still (= (h/pending-focus s) m)) (_i (b/focus n 0)) (kept (and (= (k/word v "firstResponder") 0) (= (h/pending-focus s) m)))
+         (_c (b/unset s 52 32)) (free (= (h/pending-focus s) 0)) (_k (k/arm 2 1)) (rc (b/num s 52 32 1)) (_z (k/arm 0 0)) (_d (k/drain)) (_e (b/unset s 52 32)) (label (b/node s 53 4 "UILabel")) (_l (h/put! (+ s (h/host-at 7)) label)) (none (b/sent (lambda () -> i64 (b/focus label 0)))) (_o (h/put! (+ s (h/host-at 7)) 0)))
+    (k/total (list (k/check "one field waits, and another leaves it alone" (and waits still kept free)) (k/check "no memory for a retry" (fx= rc -7)) (k/check "only a field takes focus" (fx= none 0))))))
+;; A node that goes while UIKit answers does not become the one that waits. A retry finds no node.
+(def- lost ((s int) (window int)) -> i64 !ffi
+  (let* ((x (b/node s 54 6 "UITextField")) (_a (b/num s 54 32 1)) (_e (h/erase s 54)) (none (= (h/pending-focus s) 0)) (ran (fx= (k/drain) 1)) (y (b/node s 54 6 "UITextField")) (_w (h/put! (k/area) s)) (_m (b/on-message "isFirstResponder" (ffi-callback lose-node () -> i64))) (rc (b/num s 54 32 1)))
+    (k/release window) (k/check "a field that has gone" (and none ran (fx= rc 0) (= (h/pending-focus s) 0) (= (h/find s 54) 0)))))
+
+;; ---- Fonts and measuring ----
+
+(def- line ((v int)) -> f64 !ffi (k/prop (k/word v "font") "lineHeight" 0))
+(def- weight ((v int)) -> f64 !ffi (k/prop (k/word v "font") "weight" 0))
+(def- fonts ((s int)) -> i64 !ffi
+  (let* ((n (b/node s 70 4 "UILabel")) (v (h/node-view n)) (btn (b/node s 71 5 "UIButton")) (title (k/send (h/node-view btn) "titleLabel")) (box (b/node s 72 0 "UIView")) (weigh (lambda ((w i64) (x f64)) -> bool (progn (b/num s 70 4 w) (f64= (weight v) x)))))
+    (k/total (list
+      (k/check "font size" (and (fx= (b/num s 70 3 312) 0) (f64= (line v) 19.5) (f64= (weight v) 0.2)))
+      (k/check "weights" (and (weigh 300 0.1) (weigh 401 0.2) (weigh 500 0.3) (weigh 600 0.4) (weigh 700 0.5) (weigh 800 0.6)))
+      (k/check "font unset" (and (fx= (b/unset s 70 3) 0) (fx= (b/unset s 70 4) 0) (f64= (line v) 14.0) (f64= (weight v) 0.2)))
+      (k/check "font of a button" (and (fx= (b/num s 71 3 160) 0) (f64= (line title) 10.0) (= (k/word (h/node-view btn) "font") 0)))
+      (k/check "font of a field" (let ((f (b/node s 73 6 "UITextField"))) (and (fx= (b/num s 73 3 288) 0) (f64= (line (h/node-view f)) 18.0))))
+      (k/check "a negative size keeps its weights apart" (progn (b/num s 70 3 -16) (b/num s 70 4 700) (let ((x (weight v))) (b/unset s 70 3) (b/unset s 70 4) (f64= x 0.5))))
+      (k/check "a box has none" (and (fx= (b/sent (lambda () -> i64 (b/num s 72 3 160))) 0) (fx= (b/font box) 0)))
+      (k/check "larger text" (progn (b/d-put 0 1) (b/num s 70 3 176) (b/d-put 0 0) (f64= (line v) 22.0)))
+      (k/check "no metrics" (progn (k/arm 1 2) (b/num s 70 3 192) (k/arm 0 0) (f64= (line v) 12.0)))
+      (k/check "a button without a label" (progn (k/arm 1 1) (let ((rc (b/num s 71 3 176))) (k/arm 0 0) (fx= rc 0)))) (caches s n v)))))
+;; The two caches of a state, as its controller makes them.
+(def- caches ((s int) (n int) (v int)) -> i64 !ffi
+  (let* ((name (k/new "NSString")) (a (b/new-cache s 128 name)) (z (b/new-cache s 256 0)) (_a (h/put! (+ s (h/host-at 18)) a)) (_z (h/put! (+ s (h/host-at 19)) z)) (_f (b/num s 70 3 208)) (font (k/word v "font")) (_g (b/num s 70 3 224)) (_h (b/num s 70 3 208)))
+    (k/total (list
+      (k/check "a cache with a limit" (and (= (k/word a "countLimit") 128) (= (k/word a "name") name) (= (k/word z "countLimit") 256) (= (k/word z "name") 0) (= (b/new-cache 0 1 0) 0)))
+      (k/check "no cache" (progn (k/arm 1 1) (let ((r (b/new-cache s 1 name))) (k/arm 0 0) (k/release name) (= r 0))))
+      (k/check "a font is made once" (= (k/word v "font") font))
+      (k/check "the same font is not written" (progn (h/put! (k/area) 0) (b/on-message "setFont:" (ffi-callback on-write () -> i64)) (b/font n) (b/on-message "none" 0) (= (ffi-read-i64 (k/area) 0) 0)))
+      (k/check "an entry for each font" (and (f64= (progn (b/num s 70 4 700) (weight v)) 0.5) (f64= (progn (b/unset s 70 4) (weight v)) 0.2)))
+      (k/check "no number for the key" (progn (k/arm 1 1) (let ((rc (b/num s 70 3 240))) (k/arm 0 0) (and (fx= rc 0) (f64= (line v) 15.0)))))
+      (measuring s)))))
+;; Width and height in sixteenths of a point.
+(def- wide ((x i64)) -> i64 (fxshr x 32))
+(def- high ((x i64)) -> i64 (fxand x 4294967295))
+(def- measuring ((s int)) -> i64 !ffi
+  (let* ((_j (b/junk! s)) (m (lambda ((x str) (w i64) (lines0 i64)) -> i64 (b/measure s 0 400 224 w lines0 x))) (again (lambda ((x str) (w i64)) -> i64 (b/sent (lambda () -> i64 (b/measure s 0 400 224 w 0 x))))) (one (m "word" 512 1)) (all (m "word" 512 0)))
+    (k/total (list
+      (k/check "an empty text" (and (fx= (m "" 512 1) 0) (fx= (m (bytes-byte 255) 512 1) 0)))
+      (k/check "one line" (and (fx= (high one) 224) (fx= (wide one) 256))) (k/check "all lines" (fx= (high all) 1600)) (k/check "seven lines" (fx= (high (m "word" 512 7)) 1568)) (k/check "eight lines are more than it has" (fx= (high (m "word" 512 8)) 1600))
+      (k/check "origin at the line and the font's leading" (= (b/d-word 176) 3))
+      (k/check "at least a point wide" (progn (m "thin" 8 0) (and (= (b/d-word 168) (f64->bits 1.0)) (fx= (wide (m "thin" 8 0)) 8)))) (k/check "a hair less than a point" (progn (m "hair" 15 0) (= (b/d-word 168) (f64->bits 1.0)))) (k/check "a point and a half" (progn (m "thin" 24 0) (= (b/d-word 168) (f64->bits 1.5))))
+      (k/check "weight and size of the text" (and (fx= (high (b/measure s 0 400 320 512 1 "word")) 320) (fx= (high (b/measure s 7 700 224 512 1 "word")) 224)))
+      ;; A second measurement finds the first: one message for the text's bytes and so on, but no invocation.
+      (k/check "a repeat is found" (and (fx= (high (m "seen" 640 0)) 1600) (fx< (again "seen" 640) 12) (fx= (wide (m "seen" 640 0)) 320)))
+      (k/check "another width is measured" (and (fx> (again "seen" 656) 12) (fx= (wide (m "seen" 656 0)) 336))) (k/check "other lines are measured" (fx= (high (m "seen" 640 2)) 448))
+      (k/check "another text of this length is measured" (fx> (again "sees" 640) 12))
+      (k/check "another font is measured" (and (fx= (high (b/measure s 0 400 240 640 1 "seen")) 240) (fx> (b/sent (lambda () -> i64 (b/measure s 3 400 224 640 0 "seen"))) 12) (fx> (b/sent (lambda () -> i64 (b/measure s 0 500 224 640 0 "seen"))) 12)))
+      (k/check "160 bytes are kept" (let ((x (sub (many "abcdefgh" 5) 0 160))) (m x 640 0) (fx< (again x 640) 12))) (k/check "161 are not" (let ((x (sub (many "abcdefgh" 5) 0 161))) (m x 640 0) (fx> (again x 640) 12)))
+      (failed s)))))
+(def- failed ((s int)) -> i64 !ffi
+  (let ((m (lambda ((kind i64) (place i64) (x str)) -> i64 (progn (k/arm kind place) (let ((r (b/measure s 0 400 (fx+ 256 (fxand place 15)) 512 1 x))) (k/arm 0 0) r)))))
+    (k/total (list (k/check "no host" (fx= (b/measure 0 0 400 224 512 1 "a") -1)) (k/check "no string to measure" (fx= (m 1 1 (bytes-byte 255)) -1))
+      (k/check "no invocation" (and (fx= (m 1 15 "ki") -1) (fx= (m 1 16 "kj") -1) (fx= (high (m 0 15 "ki")) 272) (fx= (high (m 0 16 "kj")) 256)))
+      (k/check "an entry without its text would answer for every text" (and (fx= (high (m 1 1 "kx")) 272) (fx= (m 0 1 "") 0)))
+      (k/check "no bytes for the key" (and (fx= (high (m 1 1 "ka")) 272) (fx= (high (m 1 3 "kc")) 272))) (k/check "no font to measure" (fx< (m 1 11 "kf") 0))))))
+
+(def- probe ((name int)) -> i64 !ffi
+  (let* ((s0 (k/setup)) (_f (k/finish s0)) (s (k/setup)) (_w (warm s)) (early (fx+ (stateless) (orphaned))) (base (k/live)) (memory (k/memory)) (pool (o/pool-push))
+         (bad (k/total (list (visual s) (animation s) (others s) (numbers s) (strings s) (typing s) (focus s) (fonts s)))))
+    (k/drain) (h/clear s) (forget s) (o/pool-pop pool)
+    (k/total (list bad early ;; The color cache holds one more.
+      (k/check (cat "objects left: " (str (- (k/live) base))) (= (k/live) (+ base 1))) (k/check "blocks left" (= (k/blocks) 0)) (k/check (cat "memory left: " (str (- (k/memory) memory))) (<= (k/memory) (+ memory 1)))
+      (progn (k/finish s) (k/check "no violation" (= (k/violations) 0)))))))
+;; What a process makes once: all 64 colors that the cache can hold.
+(def- warm ((s int)) -> i64 !ffi (colors s 0))
+(def- colors ((s int) (i i64)) -> i64 !ffi (if (fx= i 0) (progn (h/color s 7) (h/color s 9) (h/color s 0) (h/color s 1) (h/color s 255) 0) i))
+(def- forget ((s int)) -> i64 !ffi
+  (let ((a (h/attr-cache s)) (z (h/size-cache s))) (h/put! (+ s (h/host-at 18)) 0) (h/put! (+ s (h/host-at 19)) 0) (k/release a) (k/release z) 0))
+(export-c "host_probe" probe ((name c-ptr)) -> i32 :on-error 99)

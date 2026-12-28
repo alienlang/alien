@@ -1,0 +1,22 @@
+;;; tests/touch/ios_host/fault_joint.aln -- Breaks the joined host in the middle of whole pages: a page with every kind of node, roles, motion, a
+;;; stack with a stock Back bar, a turn of the phone, an alert, and back again.
+;;;
+;;; test_ios_host.aln runs it again for each message and each allocation, with a fault there. fault_probe.aln explains the kinds.
+
+(import objc_rt :as o)
+(import probe_kit :as k)
+(import joint_script :as j)
+
+(extern-c x-clear "x_clear" ((c c-ptr)) -> i64)
+
+(def- controller () -> int !ffi (ffi-read-ptr (k/area) 896))
+(def- on-clear () -> bool !ffi (let ((c (controller))) (if (= c 0) t (progn (x-clear c) t))))
+(def- on-gone () -> bool !ffi (let ((c (controller))) (if (= c 0) t (progn (ffi-write-i64 (k/area) 896 0) (k/release c) t))))
+(def- probe ((name int)) -> i64 !ffi
+  (let* ((pool (o/pool-push)) (c (j/boot t)))
+    (hooks!) (ffi-write-ptr (k/area) 896 c) (ffi-write-i64 (k/area) 904 1)
+    (j/opening c) (on-gone) (o/pool-pop pool) (j/settle)
+    0))
+(extern-c fj-hook "double_hook" ((i i64) (f0 c-ptr)) -> i64)
+(def- hooks! () -> i64 !ffi (progn (fj-hook 0 (ffi-callback on-clear () -> void)) (fj-hook 1 (ffi-callback on-gone () -> void))))
+(export-c "host_probe" probe ((name c-ptr)) -> i32 :on-error 99)

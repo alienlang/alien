@@ -1,0 +1,123 @@
+;;; tests/touch/ios_host/part_b_api.aln -- Names in hosted Alien for part_b_leaves.als and for what host_double.aln adds for these probes.
+
+(module part_b_api
+  (import probe_kit :as k)
+  (import host_api :as h)
+  (import objc_rt :as o)
+  (export num text raw unset init cancel placeholder source symbol alpha background font pending focus measure new-cache moving move-gen moving-address gen-address ticket
+    content-h put-still hosts! cell calls called-node called-arg answer node text-of is-text put-word d-word d-double d-put files data on-message mark
+    work complete redirect sent flags octets image-of bad fault counted junk!)
+
+  (extern-c pb-i32 "p_b_i32" ((s c-ptr) (id i64) (p i64) (x i64)) -> i64)
+  (def num ((s int) (id i64) (p i64) (x i64)) -> i64 !ffi (pb-i32 s id p x))
+  (extern-c pb-text "p_b_str" ((s c-ptr) (id i64) (p i64) (data c-ptr) (n i64)) -> i64)
+  ;; The bytes of a text at a fresh address. The body gets the address and the length.
+  (def raw ((x str) (body (fn (int i64) i64 !ffi))) -> i64 !ffi
+    (let* ((n (len x)) (p (k/alloc (fx+ n 1)))) (if (fx> n 0) (ffi-write-bytes p n x) nil) (let ((r (body p n))) (k/free p) r)))
+  (def text ((s int) (id i64) (p i64) (x str)) -> i64 !ffi (raw x (lambda ((b int) (n i64)) -> i64 (pb-text s id p b n))))
+  (extern-c pb-unset "p_b_unset" ((s c-ptr) (id i64) (p i64)) -> i64)
+  (def unset ((s int) (id i64) (p i64)) -> i64 !ffi (pb-unset s id p))
+  (extern-c pb-init "p_b_init" ((n c-ptr)) -> i64)
+  (def init ((n int)) -> i64 !ffi (pb-init n))
+  (extern-c pb-cancel "p_b_cancel" ((n c-ptr)) -> i64)
+  (def cancel ((n int)) -> i64 !ffi (pb-cancel n))
+  (extern-c pb-placeholder "p_b_placeholder" ((n c-ptr)) -> i64)
+  (def placeholder ((n int)) -> i64 !ffi (pb-placeholder n))
+  (extern-c pb-source "p_b_source" ((n c-ptr) (p i64) (b c-ptr) (len0 i64)) -> i64)
+  (def source ((n int) (p i64) (x str)) -> i64 !ffi (raw x (lambda ((b int) (z i64)) -> i64 (pb-source n p b z))))
+  (extern-c pb-symbol "p_b_symbol" ((h c-ptr) (b c-ptr) (n i64) (burst i64)) -> c-ptr)
+  (def symbol ((h int) (b int) (n i64) (burst i64)) -> int !ffi (pb-symbol h b n burst))
+  (extern-c pb-alpha "p_b_alpha" ((n c-ptr) (x f64)) -> i64)
+  (def alpha ((n int) (x f64)) -> i64 !ffi (pb-alpha n x))
+  (extern-c pb-background "p_b_background" ((n c-ptr) (c c-ptr)) -> i64)
+  (def background ((n int) (c int)) -> i64 !ffi (pb-background n c))
+  (extern-c pb-font "p_b_font" ((n c-ptr)) -> i64)
+  (def font ((n int)) -> i64 !ffi (pb-font n))
+  (extern-c pb-pending "p_b_pending" ((n c-ptr)) -> i64)
+  (def pending ((n int)) -> i64 !ffi (pb-pending n))
+  (extern-c pb-focus "p_b_focus" ((n c-ptr) (direct i64)) -> i64)
+  (def focus ((n int) (direct i64)) -> i64 !ffi (pb-focus n direct))
+  (extern-c pb-measure "p_b_measure" ((s c-ptr) (fid i64) (weight i64) (size i64) (w i64) (lines i64) (b c-ptr) (n i64)) -> i64)
+  (def measure ((s int) (fid i64) (weight i64) (size i64) (w i64) (lines i64) (x str)) -> i64 !ffi
+    (raw x (lambda ((b int) (n i64)) -> i64 (pb-measure s fid weight size w lines b n))))
+  (extern-c pb-new-cache "p_b_new_cache" ((h c-ptr) (limit i64) (name c-ptr)) -> c-ptr)
+  (def new-cache ((h int) (limit i64) (name int)) -> int !ffi (pb-new-cache h limit name))
+
+  ;; ---- Fields ----
+
+  (extern-c pb-at "p_b_at" ((i i64)) -> i64)
+  (def- word ((p int)) -> int !ffi (ffi-read-ptr p 0))
+  (def moving ((n int)) -> int !ffi (word (+ n (pb-at 0))))
+  (def move-gen ((n int)) -> int !ffi (word (+ n (pb-at 1))))
+  (def moving-address ((n int)) -> int !ffi (+ n (pb-at 0)))
+  (def gen-address ((n int)) -> int !ffi (+ n (pb-at 1)))
+  (def ticket ((n int)) -> int !ffi (word (+ n (pb-at 2))))
+  (def content-h ((n int)) -> int !ffi (word (+ n (pb-at 3))))
+  (def put-still ((s int) (x int)) -> bool !ffi (h/put! (+ s (pb-at 5)) x))
+  ;; Word 6 to 10 of the shared cells, by the numbers of p_b_at.
+  (def cell ((s int) (i i64)) -> int !ffi (word (+ (h/cells s) (pb-at i))))
+  ;; Fills the eight words that a state lends to calls with an address that is none.
+  (def junk! ((s int)) -> bool !ffi (junk-from (+ s (pb-at 11)) 0))
+  (def- junk-from ((p int) (i i64)) -> bool !ffi (if (fx= i 8) t (progn (h/put! (+ p (fx* 8 i)) 4369) (junk-from p (fx+ i 1)))))
+  (def put-word ((n int) (i i64) (x int)) -> bool !ffi (h/put! (+ n (h/node-at i)) x))
+  ;; Suppressed callbacks 5 and theme switching 6 of a state.
+  (def flags ((s int) (i i64) (x int)) -> bool !ffi (h/put! (+ s (h/host-at i)) x))
+  ;; The only host that images may come from, or none.
+  (def hosts! ((s int) (name str)) -> bool !ffi
+    (let ((set0 (if (equal name "") 0 (k/new "NSMutableSet"))) (old (word (+ s (pb-at 4)))))
+      (if (= set0 0) t (let ((x (d-text s name))) (k/send-1 set0 "addObject:" x) (k/release x)))
+      (h/put! (+ s (pb-at 4)) set0) (k/release old)))
+  (def- d-text ((s int) (x str)) -> int !ffi (let* ((n (len x)) (p (k/alloc (fx+ n 1)))) (ffi-write-bytes p n x) (let ((r (h/string s p n))) (k/free p) r)))
+
+  ;; ---- Calls into other parts ----
+
+  ;; 1 access sync, 2 name hosted, 3 mount, 4 update, 5 place, 6 root theme, 7 sync layout, 8 apply role, 9 clear role, 10 set fg, 11 tint.
+  (extern-c pb-log "p_rec_log" () -> i64)
+  (def calls () -> i64 !ffi (pb-log))
+  (extern-c pb-arg "p_rec_arg" ((i i64)) -> c-ptr)
+  (def called-node () -> int !ffi (pb-arg 0))
+  (def called-arg ((i i64)) -> int !ffi (pb-arg i))
+  (extern-c pb-answer "p_rec_answer" ((tint c-ptr) (code i64)) -> i64)
+  (def answer ((tint int) (code i64)) -> i64 !ffi (pb-answer tint code))
+
+  ;; ---- The double ----
+
+  (extern-c pb-d-word "double_b_word" ((i i64)) -> c-ptr)
+  (def d-word ((i i64)) -> int !ffi (pb-d-word i))
+  (extern-c pb-d-double "double_b_double" ((i i64)) -> f64)
+  (def d-double ((i i64)) -> f64 !ffi (pb-d-double i))
+  (extern-c pb-d-put "double_b_put" ((i i64) (v c-ptr)) -> i64)
+  (def d-put ((i i64) (v int)) -> i64 !ffi (pb-d-put i v))
+  (extern-c pb-files "double_b_files" ((p c-str)) -> i64)
+  ;; What the app's bundle has, as names with a space around each.
+  (def files ((x str)) -> i64 !ffi (pb-files x))
+  (extern-c pb-data "double_b_data" ((p c-ptr) (n i64)) -> c-ptr)
+  (def data ((x str)) -> int !ffi (let* ((n (len x)) (p (k/alloc (fx+ n 1)))) (if (fx> n 0) (ffi-write-bytes p n x) nil) (let ((r (pb-data p n))) (k/free p) r)))
+  (extern-c pb-bad "double_b_bad" ((what c-str)) -> i64)
+  (def bad ((what str)) -> i64 !ffi (pb-bad what))
+  (extern-c pb-count "double_count" ((i i32)) -> i64)
+  ;; The kind and the place of the fault that this run was given.
+  (def fault ((i i64)) -> i64 !ffi (f64->int (f64 (pb-count (if (fx= i 0) 120 128)))))
+  ;; Messages or allocations since the fault was armed.
+  (def counted () -> int !ffi (pb-count 136))
+  (extern-c pb-on-message "double_b_on_message" ((n c-str) (f c-ptr)) -> i64)
+  (def on-message ((n str) (f int)) -> i64 !ffi (pb-on-message n f))
+  (extern-c pb-mark "double_b_mark" () -> i64)
+  (def mark () -> i64 !ffi (pb-mark))
+  (extern-c pb-work "double_b_work" ((n i64)) -> i64)
+  (def work ((n i64)) -> i64 !ffi (pb-work n))
+  (extern-c pb-complete "double_b_complete" ((task c-ptr) (data c-ptr) (response c-ptr) (error c-ptr)) -> i64)
+  (def complete ((task int) (data0 int) (response int) (error0 int)) -> i64 !ffi (pb-complete task data0 response error0))
+  (extern-c pb-redirect "double_b_redirect" ((o c-ptr) (r c-ptr) (d c-ptr)) -> i64)
+  (def redirect ((delegate int) (request int) (done int)) -> i64 !ffi (pb-redirect delegate request done))
+
+  ;; A node with a new view and the property values that every new node has.
+  (def node ((s int) (id i64) (kind i64) (class str)) -> int !ffi (let ((n (k/view-node s id kind class))) (init n) n))
+  ;; The text of a string object, "nil" for none.
+  (def text-of ((x int)) -> str !ffi (if (= x 0) "nil" (let ((n (f64->int (f64 (k/send x "length"))))) (if (fx= n 0) "" (ffi-read-str (k/send x "bytes") n)))))
+  (def is-text ((o int) (k0 str) (want str)) -> bool !ffi (equal (text-of (k/word o k0)) want))
+  ;; What the image that a view shows was made from, "nil" for none.
+  (def image-of ((v int)) -> str !ffi (text-of (k/word v "image")))
+  ;; Messages that a body sends.
+  (def sent ((body (fn () i64 !ffi))) -> i64 !ffi (let* ((before (k/sends)) (_r (body))) (f64->int (f64 (- (k/sends) before)))))
+  (def octets ((xs (list i64)) (acc str)) -> str (if (null xs) acc (octets (cdr xs) (cat acc (bytes-byte (car xs)))))))

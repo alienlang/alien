@@ -1,0 +1,221 @@
+;;; tests/touch/ios_host/part_b_trace_kit.aln -- Writes down what a UIKit host tells UIKit about properties, text and images.
+;;;
+;;; - listen! takes the place of objc_msgSend in the host's table. Each message that changes something becomes a line with its arguments, and an
+;;;   object is described by what it is made of. How a host reads UIKit is its own affair.
+;;; - A line starts with `+` for work that nobody sees: files read, fonts and symbols made, and what the caches keep. These lines stand at the end of
+;;;   their step and in alphabetical order, since this host looks an image up before it changes the view, and the Objective-C host in between.
+;;; - A message that sets what is set already is left out if UIKit does nothing for it: see `idle`. HOST_CASE=strict shows these lines too.
+;;; - AMUIKitHost.m wrote the same lines through the same code. So a difference is one of behavior.
+
+(module part_b_trace_kit
+  (import objc_rt :as o)
+  (import probe_kit :as k)
+  (import part_b_api :as b)
+  (export listen! say step cell cell! size reset! hash-from kept has-p describe tagged state-of view-of cache-of string-of then! name!)
+
+  ;; Cells: 0 the text, 1 its length, 2 the controller, 3 an animator runs, 4 idle messages too, 5 messages, 6 idle ones, 7 tasks, 8 to 71 the
+  ;; tasks, 72 and 73 what `then!` waits for, 77 the app is
+  ;; inside of a step, 78 the `+` lines. The others belong to the probe.
+  (def cell ((i i64)) -> int !ffi (ffi-read-ptr (k/area) (fx* 8 i)))
+  (def cell! ((i i64) (v int)) -> bool !ffi (progn (ffi-write-ptr (k/area) (fx* 8 i) v) t))
+  (def- small ((v int)) -> i64 (f64->int (f64 v)))
+  (def- room () -> i64 4194304)
+  (def say ((line str)) -> i64 !ffi
+    (let* ((n (small (cell 1))) (m (len line)))
+      (if (fx> (fx+ (fx+ n m) 1) (room)) (error "the trace is too long") nil)
+      (if (fx> m 0) (ffi-write-bytes (+ (cell 0) n) m line) nil)
+      (ffi-write-u8 (+ (cell 0) (fx+ n m)) 0 10) (cell! 1 (fx+ (fx+ n m) 1)) 0))
+  ;; Begins a step, unless the app is inside of another one.
+  (def step ((line str)) -> i64 !ffi (progn (if (= (cell 77) 0) (unseen! (cell 78)) nil) (say line)))
+  ;; The `+` lines of a step: a list of {next, text}, sorted.
+  (def- later ((line str)) -> i64 !ffi (let ((e (k/alloc 16)) (s (string-of line))) (ffi-write-ptr e 8 s) (place! (addr-of 78) e line) 0))
+  (def- addr-of ((i i64)) -> int !ffi (+ (k/area) (fx* 8 i)))
+  (def- place! ((slot int) (e int) (line str)) -> bool !ffi
+    (let ((n (ffi-read-ptr slot 0)))
+      (if (or (= n 0) (not (before-p (text-at (ffi-read-ptr n 8)) line 0))) (progn (ffi-write-ptr e 0 n) (ffi-write-ptr slot 0 e) t) (place! n e line))))
+  (def- unseen! ((e int)) -> bool !ffi (if (= e 0) (cell! 78 0) (progn (say (text-at (ffi-read-ptr e 8))) (k/release (ffi-read-ptr e 8)) (unseen! (ffi-read-ptr e 0)))))
+  (def size () -> i64 !ffi (small (cell 1)))
+  (def reset! () -> bool !ffi (cell! 1 0))
+  (def kept ((from i64)) -> str !ffi (let ((n (size))) (if (fx= n from) "" (ffi-read-str (+ (cell 0) from) (fx- n from)))))
+  ;; 32 bits of what was written since byte i.
+  (def hash-from ((i i64)) -> i64 !ffi (hash (cell 0) i (size) 2166136261))
+  (def- hash ((p int) (i i64) (n i64) (h i64)) -> i64 !ffi (if (fx= i n) h (hash p (fx+ i 1) n (mod (fx* (fxxor h (ffi-read-u8 p i)) 16777619) 4294967296))))
+
+  ;; ---- Text, without the string library, which strict types refuse ----
+
+  (def- same-p ((x str) (part str) (at0 i64) (i i64)) -> bool (or (fx= i (len part)) (and (fx= (byte x (fx+ at0 i)) (byte part i)) (same-p x part at0 (fx+ i 1)))))
+  (def- find-part ((x str) (part str) (at0 i64)) -> bool (and (fx<= (fx+ at0 (len part)) (len x)) (or (same-p x part at0 0) (find-part x part (fx+ at0 1)))))
+  (def has-p ((x str) (part str)) -> bool (find-part x part 0))
+  (def- one-of ((names str) (n str)) -> bool (has-p names (cat " " (cat n " "))))
+  (def- plain-p ((x str) (i i64)) -> bool (or (fx= i (len x)) (and (fx< (byte x i) 127) (fx> (byte x i) 31) (plain-p x (fx+ i 1)))))
+  (def- numbered ((x str) (i i64) (acc str)) -> str
+    (if (fx= i (len x)) acc (numbered x (fx+ i 1) (cat acc (if (plain-p (sub x i (fx+ i 1)) 0) (sub x i (fx+ i 1)) (cat "<" (str (byte x i)) ">"))))))
+  (def- quoted ((x str)) -> str
+    (cond ((fx> (len x) 60) (cat "'" (numbered (sub x 0 24) 0 "") "...' of " (str (len x)))) ((plain-p x 0) (cat "'" x "'")) (t (cat "'" (numbered x 0 "") "'"))))
+  (def- before-p ((x str) (y str) (i i64)) -> bool
+    (cond ((fx= i (len y)) nil) ((fx= i (len x)) t) ((fx= (byte x i) (byte y i)) (before-p x y (fx+ i 1))) (t (fx< (byte x i) (byte y i)))))
+  (def- insert ((x str) (xs (list str))) -> (list str) (if (or (null xs) (before-p x (car xs) 0)) (cons x xs) (cons (car xs) (insert x (cdr xs)))))
+  (def- joined ((xs (list str))) -> str (if (null xs) "" (cat " " (car xs) (joined (cdr xs)))))
+
+  ;; ---- Objects ----
+
+  (def- word ((x int) (at0 i64)) -> int !ffi (ffi-read-ptr (k/addr x) at0))
+  (def- cstr ((p int)) -> str !ffi (if (= p 0) "" (or (ffi-read-cstr p 200000) "")))
+  ;; A copied block has 4243 in place of a class. One on the stack or a constant one has a class that begins with 4242 or 4244.
+  (def- class-of ((x int)) -> str !ffi
+    (let ((c (word x 0))) (cond ((= c 0) "a freed object") ((= c 1) (cstr (word x 16))) ((= c 4243) "a block") ((or (= (word c 0) 4242) (= (word c 0) 4244)) "a block") (t (cstr (word c 16))))))
+  ;; The number of a node, which `tagged` writes on its views and layers.
+  (def- tag-of ((x int)) -> str !ffi (let ((v (k/prop x "probeTag" 0))) (if (f64< v 0.0) "" (cat " " (str (f64->int v))))))
+  (def tagged ((x int) (id i64)) -> int !ffi (progn (k/set-prop x "probeTag" (f64 id)) x))
+  (def- text-at ((x int)) -> str !ffi (let ((n (small (word x 56)))) (if (fx= n 0) "" (ffi-read-str (word x 48) n))))
+  (def name! ((x int) (text str)) -> int !ffi
+    (if (= x 0) 0 (let ((p (k/alloc (fx+ (len text) 1)))) (ffi-write-bytes p (len text) text) (ffi-write-ptr (k/addr x) 48 p) (ffi-write-i64 (k/addr x) 56 (len text)) x)))
+  (def string-of ((text str)) -> int !ffi (let ((x (k/new "NSString"))) (if (fx= (len text) 0) (progn (ffi-write-ptr (k/addr x) 48 (k/alloc 1)) x) (name! x text))))
+  (def describe ((x int)) -> str !ffi
+    (if (= x 0) "nil"
+      (let ((class (class-of x)))
+        (cond
+          ((or (= (word x 0) 1) (equal class "a block")) class) ((equal class "NSString") (quoted (text-at x))) ((one-of " UIColor CGColor " class) (text-at x)) ((one-of " NSNumber NSURL " class) (text-at x))
+          ((equal class "UIFont") (cat "font " (str (k/prop x "lineHeight" 0)) " " (str (k/prop x "weight" 0))))
+          ((equal class "UIImage") (image x)) ((equal class "UICubicTimingParameters") (cat "curve " (str (k/word x "curve"))))
+          ((equal class "UISpringTimingParameters") (cat "spring" (doubles (word-node x "spring") 0 3)))
+          ((equal class "NSDictionary") (cat "attributes" (joined (entries (word x 16) nil))))
+          (t (cat class (tag-of x)))))))
+  (def- image ((x int)) -> str !ffi
+    (let ((c (k/word x "configuration")))
+      (cat "image " (quoted (text-at x)) (if (= (k/word x "prepared") 0) "" " prepared") (if (= (k/word x "renderingMode") 0) "" (cat " mode " (str (k/word x "renderingMode"))))
+        (if (= c 0) "" (cat " " (str (k/prop c "pointSize" 0)) " " (str (k/word c "weight")))))))
+  ;; A property of the double is {next, name, kind, six words}: kind 1 doubles, 2 an object.
+  (def- node-in ((n int) (name str)) -> int !ffi (if (or (= n 0) (equal (cstr (word n 8)) name)) n (node-in (word n 0) name)))
+  (def- word-node ((x int) (name str)) -> int !ffi (node-in (word x 16) name))
+  ;; A zero has no sign: the two hosts multiply a transform in another order.
+  (def- float ((x f64)) -> str (if (f64= x 0.0) "0.0" (str x)))
+  (def- doubles ((p int) (i i64) (n i64)) -> str !ffi (if (or (= p 0) (fx= i n)) "" (cat " " (float (ffi-read-f64 p (fx+ 24 (fx* 8 i)))) (doubles p (fx+ i 1) n))))
+  ;; The entries of a dictionary or cache, sorted by key. A size has another key in each host, and shows only its value.
+  (def- entries ((n int) (acc (list str))) -> (list str) !ffi
+    (if (= n 0) acc
+      (let ((key (cstr (word n 8))))
+        (entries (word n 0) (if (not (find-part key "entry " 0)) acc (insert (cat (if (equal (class-of (word n 24)) "NSNumber") "" (cat "[" (numbered (sub key 6 (len key)) 0 "") "] ")) (describe (word n 24)) (cost n)) acc))))))
+  (def- cost ((n int)) -> str !ffi (if (= (word n 32) 0) "" (cat " cost " (bytes-of (word n 24) (word n 32)))))
+  ;; An image without a bitmap costs 1 here. AMUIKitHost.m took its size, which is all that differs.
+  (def- bytes-of ((x int) (n int)) -> str !ffi (if (= (k/word x "none") 1) "of no bitmap" (str n)))
+  (def cache-of ((name str) (x int)) -> i64 !ffi (say (cat name (if (= x 0) " none" (cat " limit " (str (k/word x "countLimit")) " " (str (k/word x "totalCostLimit")) (joined (entries (word x 16) nil)))))))
+
+  ;; ---- The state of a view ----
+
+  (def- values-of ((n int) (name str)) -> str !ffi
+    (let ((v (word n 24)))
+      (cond ((= (word n 16) 1) (doubles n 0 (cond ((equal name "transform") 6) ((equal name "bounds") 4) ((equal name "contentSize") 2) (t 1))))
+        ((= (word n 16) 2) (cat " " (describe v))) ((equal name "animationKeys") (cat " " (str (if (= v 0) 0 (k/word v "count"))))) ((one-of " contents cornerCurve markedTextRange window " name) (cat " " (describe v)))
+        ((one-of " clipsToBounds enabled userInteractionEnabled secureTextEntry on onAnimated " name) (cat " " (str (mod v 256)))) (t (cat " " (str (signed v)))))))
+  (def- signed ((v int)) -> int (if (>= v 9223372036854775808) (- v 18446744073709551616) v))
+  ;; What is nil or opaque counts as never set.
+  (def- properties ((n int) (acc (list str))) -> (list str) !ffi
+    (if (= n 0) acc
+      (let* ((name (cstr (word n 8))) (shows (values-of n name))) (properties (word n 0) (if (or (equal shows " nil") (and (equal name "alpha") (equal shows " 1.0")) (one-of " probeTag layer titleLabel " name)) acc (insert (cat name shows) acc))))))
+  (def- commas ((xs (list str))) -> str (if (null xs) "" (cat ", " (car xs) (commas (cdr xs)))))
+  (def view-of ((x int)) -> i64 !ffi
+    (progn (say (cat (describe x) (commas (properties (word x 16) nil))))
+      (let ((l (k/word x "titleLabel"))) (if (= l 0) 0 (say (cat " title " (describe l) (commas (properties (word l 16) nil))))))
+      (let* ((l (k/word x "layer")) (all0 (if (= l 0) "" (commas (properties (word l 16) nil))))) (if (equal all0 "") 0 (say (cat " layer" all0))))))
+
+  ;; ---- Messages ----
+
+  (extern-c msg-send "am_sdk_s_msg_send" () -> i64)
+  (extern-c c-state "y_state" ((c c-ptr) (i i64)) -> i64)
+  ;; Off the main thread nobody may ask.
+  (def state-of ((i i64)) -> i64 !ffi (if (= (b/d-word 32) 1) 0 (c-state (cell 2) i)))
+  ;; What only reads, or makes an object that shows where it is used.
+  (def- reads () -> str
+    (cat " layer text titleForState: titleLabel font alpha superview window isEnabled isFirstResponder markedTextRange image contentMode contents animationKeys count length bytes "
+         "isEqualToString: isKindOfClass: respondsToSelector: containsObject: objectForKey: alloc new init retain release autorelease copy class isMainThread host URL absoluteString "
+         "dataUsingEncoding: mutableBytes dataWithLength: labelColor URLWithString: mainBundle setWithCapacity: imageByPreparingForDisplay defaultMetrics scaledValueForValue: "
+         "numberWithUnsignedLongLong: unsignedLongLongValue lineHeight dictionaryWithObjects:forKeys:count: configurationWithPointSize:weight: imageWithRenderingMode: "
+         "areAnimationsEnabled setAnimationsEnabled: getReturnValue: setArgument:atIndex: setSelector: instanceMethodSignatureForSelector: invocationWithMethodSignature: statusCode "
+         "bounds hasPrefix: substringFromIndex: initWithBytes:length:encoding: size scale ephemeralSessionConfiguration initWithAnimationCurve: "
+         "initWithMass:stiffness:damping:initialVelocity: colorWithRed:green:blue:alpha: viewDidAppear: textFieldDidBeginEditing: pathForResource:ofType: "))
+  (def- objects () -> str
+    (cat " setBackgroundColor: setText: setFont: setImage: setTintColor: setBorderColor: setCornerCurve: setPlaceholder: setAccessibilityIdentifier: setName: setURLCache: "
+         "addAnimations: addCompletion: removeAnimationForKey: addOperationWithBlock: "))
+  (def- bools () -> str " setClipsToBounds: setEnabled: setUserInteractionEnabled: setSecureTextEntry: ")
+  (def- floats () -> str " setAlpha: setCornerRadius: setBorderWidth: ")
+  (def- actions () -> str " startAnimation beginRefreshing endRefreshing becomeFirstResponder resignFirstResponder resume cancel ")
+  (def- work () -> str " imageNamed: imageWithContentsOfFile: imageWithData: ")
+  (def- on-off ((v int)) -> str (if (= (mod v 256) 0) " no" " yes"))
+  (def- line-of ((x int) (n str) (a int) (b0 int) (c int) (f0 f64) (f1 f64)) -> str !ffi
+    (let ((who (cat (describe x) " " n)))
+      (cond
+        ((one-of (objects) n) (cat who " " (describe a))) ((one-of (bools) n) (cat who (on-off a))) ((one-of (floats) n) (cat who " " (str f0)))
+        ((one-of (actions) n) who) ((one-of (work) n) (cat "+ " who " " (describe a)))
+        ((equal n "setContentSize:") (cat who " " (str f0) " " (str f1))) ((equal n "setTransform:") (cat who (doubles (- a 24) 0 6)))
+        ((equal n "setTitle:forState:") (cat who " " (describe a) " " (str b0) (if (= (b/d-word 8) 0) " animated" ""))) ((equal n "setOn:animated:") (cat who (on-off a) (on-off b0)))
+        ((equal n "initWithDuration:timingParameters:") (cat who " " (str f0) " " (describe a)))
+        ((equal n "setObject:forKey:") (cat "+ " (class-of x) " keeps " (describe a) (if (equal (class-of a) "NSNumber") "" (cat " for " (describe b0)))))
+        ((equal n "setObject:forKey:cost:") (cat "+ " (class-of x) " keeps " (describe a) " for " (describe b0) " cost " (bytes-of a c)))
+        ((equal n "addObject:") (cat "+ " (class-of x) " has " (describe a)))
+        ((equal n "systemFontOfSize:weight:") (cat "+ " who " " (str f0) " " (str f1))) ((equal n "systemImageNamed:withConfiguration:") (cat "+ " who " " (describe a)))
+        ((equal n "sessionWithConfiguration:delegate:delegateQueue:")
+         (cat who " cookies " (str (k/word a "hTTPCookieAcceptPolicy")) " cache " (describe (k/word a "uRLCache")) (if (= b0 0) " no delegate" "") (if (= c 0) "" " a queue")))
+        ((equal n "dataTaskWithURL:completionHandler:") (cat who " " (describe a)))
+        ;; Any other setter has a number.
+        ((and (same-p n "set" 0 0) (fx= (byte n (fx- (len n) 1)) 58)) (cat (if (equal (class-of x) "NSCache") "+ " "") who " " (str (signed a))))
+        (t (cat who " ?")))))
+  ;; UIKit does nothing for these: a value that a view, a layer or an image view has already, outside an animator, and the end of a finished task.
+  (def- idle ((x int) (n str) (a int) (f0 f64)) -> bool !ffi
+    (cond ((equal n "setCornerCurve:") (equal (describe (k/word x "cornerCurve")) (describe a)))
+      ((equal n "cancel") (= (k/word x "completion") 0)) ((equal n "setImage:") (and (= a 0) (= (k/word x "image") 0)))
+      ((not (= (cell 3) 0)) nil)
+      ((equal n "setAlpha:") (let ((v (k/prop x "alpha" 0))) (f64= (if (f64< v -1.0e8) 1.0 v) f0)))
+      ((equal n "setBackgroundColor:") (and (not (= a 0)) (equal (describe (k/word x "backgroundColor")) (describe a))))
+      ((equal n "setTransform:") (let ((p (word-node x "transform"))) (equal (doubles (- a 24) 0 6) (if (= p 0) " 1.0 0.0 0.0 1.0 0.0 0.0" (doubles p 0 6)))))
+      (t nil)))
+  (def- on-message ((x int) (sel int) (a int) (b0 int) (c int) (d int) (f0 f64) (f1 f64) (f2 f64) (f3 f64) (f4 f64) (f5 f64) (f6 f64) (f7 f64)) -> int !ffi
+    (let ((n (or (ffi-read-cstr sel 200) "")) (pass (lambda () -> int (call-c-fn (c-fn (c-ptr c-ptr u64 u64 u64 u64 f64 f64 f64 f64 f64 f64 f64 f64) -> u64) (msg-send) x sel a b0 c d f0 f1 f2 f3 f4 f5 f6 f7))))
+      (cond
+        ((= x 0) (pass))
+        ((equal n "CGColor") (bitmap-color x)) ((equal n "CGImage") (pass)) ((equal n "invokeWithTarget:") (progn (invoked x a) (pass)))
+        ((one-of (reads) n) (after x n f0 f1 f2 f3 (pass)))
+        (t (note x n a b0 c f0 f1)
+           (let* ((app (and (not (= (cell 72) 0)) (equal (cstr (cell 72)) n) (not (idle x n a f0)))) (was (cell 3)) (_s (if (equal n "startAnimation") (cell! 3 1) nil))
+                  (r (after x n f0 f1 f2 f3 (pass))))
+             (cell! 3 was) (if app (let ((f0 (cell 73))) (cell! 72 0) (call-c-fn (c-fn () -> i64) f0)) 0) r)))))
+  ;; Calls the function f once, after the next message with this name that is not idle, as UIKit calls the app.
+  (def then! ((n str) (f int)) -> i64 !ffi (let ((p (k/alloc (fx+ (len n) 1)))) (ffi-write-bytes p (len n) n) (cell! 73 f) (cell! 72 p) 0))
+  ;; The CGColor of a color, an object of its own.
+  (def- bitmap-color ((x int)) -> int !ffi
+    (let ((c (k/word x "cGColor"))) (if (= c 0) (let ((n (name! (k/new "CGColor") (cat "CG " (text-at x))))) (k/send-1 x "setCGColor:" n) n) c)))
+  (def- note ((x int) (n str) (a int) (b0 int) (c int) (f0 f64) (f1 f64)) -> i64 !ffi
+    (let ((no (idle x n a f0)))
+      (cell! 5 (+ (cell 5) 1)) (if no (cell! 6 (+ (cell 6) 1)) nil)
+      (if (and no (= (cell 4) 0)) 0
+        (let ((line (line-of x n a b0 c f0 f1))) (if (same-p line "+ " 0 0) (later line) (say (cat (if no "~ " "") line (if (fx= (state-of 0) 0) "" " quietly"))))))))
+  (def- after ((x int) (n str) (f0 f64) (f1 f64) (f2 f64) (f3 f64) (r int)) -> int !ffi
+    (cond ((= r 0) r)
+      ((equal n "layer") (tag-like r x)) ((equal n "titleLabel") (tag-like r x))
+      ((equal n "colorWithRed:green:blue:alpha:") (name! r (cat "rgba" (byte-of f0) (byte-of f1) (byte-of f2) (byte-of f3)))) ((equal n "labelColor") (name! r "label"))
+      ((equal n "dataTaskWithURL:completionHandler:") (let ((i (small (cell 7)))) (if (fx< i 64) (progn (cell! (fx+ 8 i) (k/retain r)) (cell! 7 (fx+ i 1)) (tagged r (fx+ i 1))) r)))
+      (t r)))
+  (def- tag-like ((r int) (x int)) -> int !ffi (let ((v (k/prop x "probeTag" 0))) (if (f64< v 0.0) r (progn (k/set-prop r "probeTag" v) r))))
+  (def- byte-of ((x f64)) -> str (cat " " (str (f64->int (f64+ (f64* x 255.0) 0.5)))))
+  ;; The one invocation with arguments here measures text: width and height at 264, options 304, attributes 344.
+  (def- invoked ((inv int) (x int)) -> i64 !ffi
+    (if (find-part (cat (cstr (word inv 48)) "            ") "boundingRect" 0)
+      (measured x (ffi-read-f64 (k/addr inv) 264) (word inv 304) (word inv 344)) 0))
+  (def- measured ((text int) (w f64) (options int) (attributes int)) -> i64 !ffi (later (cat "+ measures " (describe text) " in " (str w) " with " (str options) " " (describe attributes))))
+
+  ;; ---- Calls into other parts of the host ----
+
+  ;; The numbers are those of part_b_leaves.als. Call 5 has the child times 1,000 and its place, and 20 is not a part: AMUIKitHost.m measured without an invocation.
+  (def- on-call ((which0 int) (id0 int) (a int) (b0 int)) -> i64 !ffi
+    (let* ((which (small which0)) (id (small id0)) (what (lambda ((x str)) -> i64 (say (cat x " " (str id) (if (fx= (state-of 0) 0) "" " quietly"))))))
+      (cond ((fx= which 1) (what "> accessibility")) ((fx= which 2) (what (cat "> name " (describe a)))) ((fx= which 3) (what "> mount")) ((fx= which 4) 0)
+        ((fx= which 5) (what (cat "> place " (str b0) " in"))) ((fx= which 6) (what (cat "> theme " (str b0)))) ((fx= which 7) (what "> chrome layout"))
+        ((fx= which 8) (what (cat "> role " (describe a) " " (str b0)))) ((fx= which 9) (what "> no role")) ((fx= which 10) (what (cat "> color " (describe a) " " (str b0))))
+        ((fx= which 11) (what "> tint")) ((fx= which 20) (measured (ffi-read-ptr b0 8) (ffi-read-f64 b0 0) id a)) (t 0))))
+  (extern-c c-hook "y_hook" ((p c-ptr)) -> i64)
+  ;; Before the first state of the host is made, which copies the table.
+  (def listen! ((table int) (strict bool)) -> bool !ffi
+    (cell! 0 (k/alloc (room))) (cell! 4 (if strict 1 0))
+    (let ((f (ffi-callback on-message ((x c-ptr) (sel c-ptr) (a u64) (b u64) (c u64) (d u64) (f0 f64) (f1 f64) (f2 f64) (f3 f64) (f4 f64) (f5 f64) (f6 f64) (f7 f64)) -> u64)))
+      (ffi-write-ptr table 0 f) (b/d-put 216 f))
+    (let ((p (k/alloc 8))) (ffi-write-ptr p 0 (ffi-callback on-call ((which i64) (id i64) (a c-ptr) (b i64)) -> i64)) (c-hook p) t)))
