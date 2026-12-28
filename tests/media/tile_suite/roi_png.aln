@@ -1,0 +1,51 @@
+;;; PNG region parity against whole-image decode for Gray8, RGB8, RGBA8, and Palette8.
+
+(module tile_suite.roi_png
+  (export test-png-roi-parity)
+  (import png :as png)
+  (import png_decode :as pngd)
+  (import deflate :as defl)
+  (import media_tile :as mt)
+  (import tile.helpers :only (make-pattern-image make-raw-png png-chunk unwrap-ok))
+  (import tile_suite.fixtures :only (verify-roi-vs-image))
+
+  ;; Builds filtered raw scanline bytes for a 21x19 Palette8 test image.
+  (def- make-pal-rows-x ((y i64) (x i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= x 21) sb (make-pal-rows-x y (fx+ x 1) (strbuf-push-byte! sb (fxand (fx+ x y) 3)))))
+
+  ;; Builds all 19 filtered scanlines for the Palette8 test image.
+  (def- make-pal-rows ((y i64) (sb !strbuf)) -> str
+    (if (fx>= y 19)
+      (strbuf-to-str sb)
+      (make-pal-rows (fx+ y 1) (make-pal-rows-x y 0 (strbuf-push-byte! sb 0)))))
+
+  ;; Tests PNG ROI bit-exactness across Gray8, RGB8, RGBA8, Palette8 (w/ and w/o tRNS), and odd dims.
+  (def test-png-roi-parity () -> i64 (!io)
+    (let ((lim (mt/tile-default-limits)))
+      ;; Gray8, RGB8, RGBA8 odd dimensions 37x35
+      (let* ((ig (make-pattern-image 37 35 1))
+             (pg (unwrap-ok (png/png-encode ig) "enc gray8"))
+             (ir (make-pattern-image 37 35 3))
+             (pr (unwrap-ok (png/png-encode ir) "enc rgb8"))
+             (ia (make-pattern-image 37 35 4))
+             (pa (unwrap-ok (png/png-encode ia) "enc rgba8")))
+        (verify-roi-vs-image pg ig 0 0 11 9 lim "png-gray-tl")
+        (verify-roi-vs-image pg ig 13 15 1 1 lim "png-gray-1x1")
+        (verify-roi-vs-image pr ir 10 12 19 17 lim "png-rgb-mid")
+        (verify-roi-vs-image pr ir 30 28 7 7 lim "png-rgb-br")
+        (verify-roi-vs-image pa ia 5 7 25 23 lim "png-rgba-mid"))
+      ;; Palette8 with and without tRNS
+      (let* ((plte (cat (bytes-byte 200) (bytes-byte 10) (bytes-byte 20)
+                        (bytes-byte 30) (bytes-byte 210) (bytes-byte 40)
+                        (bytes-byte 50) (bytes-byte 60) (bytes-byte 220)
+                        (bytes-byte 240) (bytes-byte 250) (bytes-byte 15)))
+             (trns (cat (bytes-byte 255) (bytes-byte 128) (bytes-byte 64)))
+             (raw-rows (make-pal-rows 0 (strbuf-new 512)))
+             (z (defl/zlib-compress-level raw-rows 1))
+             (p-no-t (make-raw-png 21 19 8 3 0 (list (png-chunk "PLTE" plte) (png-chunk "IDAT" z))))
+             (p-trns (make-raw-png 21 19 8 3 0 (list (png-chunk "PLTE" plte) (png-chunk "tRNS" trns) (png-chunk "IDAT" z))))
+             (im-no-t (unwrap-ok (pngd/png-decode-image p-no-t) "dec pal8"))
+             (im-trns (unwrap-ok (pngd/png-decode-image p-trns) "dec pal8+trns")))
+        (verify-roi-vs-image p-no-t im-no-t 3 4 15 11 lim "png-pal8")
+        (verify-roi-vs-image p-trns im-trns 2 5 17 13 lim "png-pal8-trns")))
+    0))

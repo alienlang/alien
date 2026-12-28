@@ -1,0 +1,42 @@
+;;; ELF and Mach-O AArch64 disassembler discovery by tool capability.
+
+(module core_leaf_s.objects_mods.disasm_tools
+  (export find-elf-a64-disasm find-macho-a64-disasm)
+  (import sh :as sh)
+  (import str :as s)
+  (import core_leaf_s.objects_mods.formats :only (find-tool))
+
+  ;; Return true iff running `tool flag` exits 0 and stdout contains `needle`.
+  (def- tool-supports-p ((tool str) (flag str) (needle str)) -> bool !exec
+    (let ((r (sh/exec-cmd (list tool flag) "")))
+      (and (fx= (at r 0) 0) (s/contains (at r 1) needle))))
+
+  ;; Probe an ELF AArch64 disassembler purely by tool capability (independent of generated objects).
+  (def find-elf-a64-disasm () -> (? (list str)) !exec
+    (let ((lo (find-tool "llvm-objdump"))
+          (ao (find-tool "aarch64-linux-gnu-objdump"))
+          (od (find-tool "objdump")))
+      (cond
+        ((and (not (null lo)) (tool-supports-p lo "--version" "aarch64")) (list lo "-d"))
+        ((and (not (null ao)) (tool-supports-p ao "-i" "elf64-littleaarch64")) (list ao "-d"))
+        ((and (not (null od)) (tool-supports-p od "-i" "elf64-littleaarch64")) (list od "-d"))
+        (t nil))))
+
+  ;; Return true iff `otool --version` exits 0 and prints a recognized Apple/cctools/LLVM version banner.
+  (def- otool-capable-p ((ot str)) -> bool !exec
+    (let ((r (sh/exec-cmd (list ot "--version") "")))
+      (and (fx= (at r 0) 0)
+           (or (s/contains (at r 1) "Apple Inc.")
+               (s/contains (at r 1) "cctools-")
+               (s/contains (at r 1) "LLVM version ")))))
+
+  ;; Probe a Mach-O AArch64 disassembler purely by tool capability (independent of generated objects).
+  (def find-macho-a64-disasm () -> (? (list str)) !exec
+    (let ((lo (find-tool "llvm-objdump"))
+          (ot (find-tool "otool"))
+          (od (find-tool "objdump")))
+      (cond
+        ((and (not (null lo)) (tool-supports-p lo "--version" "aarch64")) (list lo "-d"))
+        ((and (not (null ot)) (otool-capable-p ot)) (list ot "-tV"))
+        ((and (not (null od)) (tool-supports-p od "-i" "mach-o-arm64")) (list od "-d"))
+        (t nil)))))

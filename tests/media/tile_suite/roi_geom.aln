@@ -1,0 +1,28 @@
+;;; Geometry predicate and fixnum boundary checks for the media tile suite.
+
+(module tile_suite.roi_geom
+  (export test-geom)
+  (import media_tile_geom :as mtg)
+  (import media_tile :as mt)
+  (import tile.helpers :only (check))
+
+  ;; Tests all 6 pure media_tile_geom predicates including boundary and overflow probes.
+  (def test-geom () -> i64 (!io)
+    (check (mtg/roi-valid? 8000 6000 0 0 512 512) "roi-valid basic")
+    (check (mtg/roi-valid? 32768 32768 32767 32767 1 1) "roi-valid max corner")
+    (check (not (mtg/roi-valid? 8000 6000 7489 0 512 512)) "roi-valid rx+rw > iw")
+    (check (not (mtg/roi-valid? 8000 6000 -1 0 1 1)) "roi-valid neg rx")
+    (check (not (mtg/roi-valid? 32769 10 0 0 1 1)) "roi-valid iw > 32768")
+    (check (not (mtg/roi-valid? 100 100 0 0 0 10)) "roi-valid rw=0")
+    (check (mtg/roi-admit? 512 512 4 16777216 16777216) "roi-admit 512x512 RGBA")
+    (check (not (mtg/roi-admit? 512 512 2 16777216 16777216)) "roi-admit bpp=2 rejected")
+    (check (not (mtg/roi-admit? 2048 2048 4 16777216 16777215)) "roi-admit 1 byte under")
+    (check (mtg/roi-pixel-offset-ok? 512 512 3 511 511) "roi-pixel-offset max")
+    (check (not (mtg/roi-pixel-offset-ok? 512 512 3 512 0)) "roi-pixel-offset x==rw")
+    (check (fx= (mtg/strip-height-for 100 0 7) 7) "strip-height normal")
+    (check (fx= (mtg/strip-height-for 100 98 7) 2) "strip-height tail")
+    (check (mtg/tile-png-work-mem-ok? 8000 1 1 16777216) "png-work-mem 48MP")
+    (check (not (mtg/tile-png-work-mem-ok? 8000 1 16385 16777216)) "png-work-mem >16384 spans")
+    (check (mtg/tile-jpeg-work-mem-ok? 8000 2 16777216) "jpeg-work-mem 48MP")
+    (check (not (mtg/tile-jpeg-work-mem-ok? 8000 2 (fx- (mt/tile-jpeg-scratch-bytes 8000 2) 1))) "jpeg-work-mem 1 under")
+    0))

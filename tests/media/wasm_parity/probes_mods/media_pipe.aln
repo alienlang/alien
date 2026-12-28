@@ -1,0 +1,64 @@
+;;; Promoted media resize, filter, pipeline, image, decode, and soak probes.
+
+(module wasm_parity.probes_mods.media_pipe
+  (export promoted-media-pipe-probes)
+  (import wasm_parity.probes_mods.codecs :only (probe-table))
+
+  ;; Promoted W5 resize, filter, pipeline, image bridge, decode, and near-limit soak probes (6 probes).
+  (def promoted-media-pipe-probes () -> (list (list str))
+    (probe-table
+      (probe "media_resize" ((result res) (media_frame mf) (media_resize m))
+        (cat "(let* ((fl (mf/frame-default-limits)) (pl (mf/pipeline-default-limits)) "
+             "(b (u8-vec-set (u8-vec-make 64 100) 0 240)) "
+             "(r (match (mf/frame-make-packed 4 4 'rgba8 b fl) ((res/Err e) e) "
+             "((res/Ok f) (let ((a (match (m/resize-frame f 3 2 (m/ResizeBilinear) fl pl) ((res/Ok o) (bytes-from-tvec (mf/frame-buffer o 0) 0 24)) ((res/Err e) e))) "
+             "(c (match (m/resize-frame f 2 2 (m/ResizeArea) fl pl) ((res/Ok o) (bytes-from-tvec (mf/frame-buffer o 0) 0 16)) ((res/Err e) e)))) "
+             "(cat a \"|\" c)))))) r)")
+        "48215fdb0f33ea45bda6a24d3f9700509defb7c0ff8e3f03974de59b5301a35f")
+      (probe "media_filter" ((result res) (media_frame mf) (media_filter m))
+        (cat "(let* ((fl (mf/frame-default-limits)) (pl (mf/pipeline-default-limits)) "
+             "(b (u8-vec-set (u8-vec-make 64 140) 4 220)) "
+             "(st (list (m/FilterContrast 282) (m/FilterVignette 90 96 256) (m/FilterGrain 8 77)))) "
+             "(match (mf/frame-make-packed 4 4 'rgba8 b fl) ((res/Err e) e) "
+             "((res/Ok f) (match (m/filter-frame f st fl pl) ((res/Ok o) (bytes-from-tvec (mf/frame-buffer o 0) 0 64)) ((res/Err e) e)))))")
+        "c2475b01d5613fbc8b159614001b87b9d15e4aed7a8f0b9cf15ad0425283a24e")
+      (probe "media_pipeline" ((result res) (media_frame mf) (media_yuv my) (media_lut ml) (media_resize mr) (media_pipeline m))
+        (cat "(let* ((fl (mf/frame-default-limits)) (pl (mf/pipeline-default-limits)) "
+             "(by (u8-vec-make 64 160)) (bvu (u8-vec-make 32 140)) "
+             "(f0 (mf/frame-make 8 8 'nv21 (pu8v2 by bvu) (vec (mf/plane-make 0 0 8 1 8 8 1) (mf/plane-make 1 0 8 2 4 4 2)) fl)) "
+             "(st (match (m/preset-stages \"warm-film\" 9) ((res/Ok s) s) ((res/Err _) nil))) "
+             "(sp (m/pipe-spec (m/OrderGradeThenResize) (my/YuvLibyuvBt601) (res/Some (ml/lut-g5-reference-33)) st (m/DoResize 5 4 (mr/ResizeArea))))) "
+             "(match f0 ((res/Err e) e) "
+             "((res/Ok f) (match (m/pipeline-run-bands f sp 2 fl pl) ((res/Ok o) (bytes-from-tvec (mf/frame-buffer o 0) 0 80)) ((res/Err e) e)))))")
+        "b0d09814cd67bf3151db089799c99bee2e2302c78205e9a7786f542c66994be9")
+      (probe "media_image" ((result res) (image img) (media_frame mf) (media_image m))
+        (cat "(let* ((fl (mf/frame-default-limits)) "
+             "(b (u8-vec-set (u8-vec-set (u8-vec-make 4 255) 0 10) 2 30))) "
+             "(match (mf/frame-make-packed 1 1 'bgra8 b fl) ((res/Err e) e) "
+             "((res/Ok f) (match (m/frame-to-image f fl) ((res/Err e) e) "
+             "((res/Ok im) (match (m/image-to-frame im fl) ((res/Err e) e) "
+             "((res/Ok f2) (bytes-from-tvec (mf/frame-buffer f2 0) 0 4))))))))")
+        "c8af1ce82c7943a16a8a12755f9694e66ad00285ac4a019fd29499127f9370b4")
+      (probe "media_decode" ((result res) (image img) (png png) (bmp bmp) (gif gif) (webp_lossless webp) (media_frame mf) (media_decode m))
+        (cat "(let* ((ml (m/wasm32-default-limits)) "
+             "(ej (match (m/decode-image (cat (bytes-byte 255) (bytes-byte 216) (bytes-byte 255) \"x\") ml) ((res/Ok _) \"bad\") ((res/Err e) e))) "
+             "(im2 (match (img/image-make 2 2 4 8 (u8-vec-set (u8-vec-make 16 150) 0 42)) ((res/Ok x) x) ((res/Err _) (error \"im2\")))) "
+             "(fhash (lambda ((f mf/Frame)) (cat (str (mf/frame-width f)) \"x\" (str (mf/frame-height f)) \":\" (psha (bytes-from-tvec (mf/frame-buffer f 0) 0 (u8-vec-len (mf/frame-buffer f 0))))))) "
+             "(dec-r (lambda ((r (res/Result str str))) (match r ((res/Ok s) (match (m/decode-image-raster-limits-only s ml) ((res/Ok f) (fhash f)) ((res/Err e) e))) ((res/Err e) e)))) "
+             "(rt (match (img/image-make 8 5 4 8 (u8-vec-make 160 180)) ((res/Err e) e) "
+             "((res/Ok im) (match (png/png-encode im) ((res/Err e) e) "
+             "((res/Ok enc) (match (m/thumbnail enc 4 4 ml) ((res/Err e) e) ((res/Ok tf) (fhash tf))))))))) "
+             "(cat ej \"|\" (dec-r (bmp/bmp-encode im2)) \"|\" (dec-r (gif/gif-encode im2)) \"|\" (dec-r (webp/webp-lossless-encode im2)) \"|\" rt))")
+        "9a0981a4d1f442c5b0bfdb30b1ac6e5487b3499e7467f0f958413f2b701e42c1")
+      (probe "media_wasm_soak" ((result res) (media_frame mf) (media_yuv my) (media_lut ml) (media_resize mr) (media_pipeline mp))
+        (cat "(let* ((fl (mf/frame-limits 4096 4096 8388608 33554432)) (pl (mf/pipeline-limits 67108864 4294967296)) "
+             "(by (u8-vec-make 2097152 160)) (bvu (u8-vec-make 1048576 140)) "
+             "(f0 (mf/frame-make 2048 1024 'nv21 (pu8v2 by bvu) (vec (mf/plane-make 0 0 2048 1 2048 1024 1) (mf/plane-make 1 0 2048 2 1024 512 2)) fl)) "
+             "(st (match (mp/preset-stages \"warm-film\" 7) ((res/Ok s) s) ((res/Err _) nil))) "
+             "(sp (mp/pipe-spec (mp/OrderGradeThenResize) (my/YuvLibyuvBt601) (res/Some (ml/lut-g5-reference-33)) st (mp/DoResize 1280 720 (mr/ResizeArea))))) "
+             "(match f0 ((res/Err e) (error e)) "
+             "((res/Ok f) (let* ((wb (match (mp/pipeline-admit f sp 1 nil fl pl) ((res/Ok p) (mp/pipeplan-working-bytes p)) ((res/Err e) (error e)))) "
+             "(_ (if (fx< wb 30000000) (error \"soak-too-small\") 0)) "
+             "(step (lambda ((acc str)) (match (mp/pipeline-run f sp fl pl) ((res/Err e) (error e)) ((res/Ok o) (psha (cat acc (bytes-from-tvec (mf/frame-buffer o 0) 0 256)))))))) "
+             "(cat (str wb) \":\" (step (step (step \"soak40m\"))))))))")
+        "30391735de62098e065a725ed2000852b10c7d9cd41450d0234ccafebab1afef"))))
