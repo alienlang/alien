@@ -23,7 +23,7 @@
   (import speech.common :as h)
   (export run-ffi-speech run-a64-speech run-wasm-speech)
 
-  (def run-ffi-speech ((inputs (list (pair str (list str)))) (dir str) (sig-en str) (v100 str)) -> i64 (!io !fs-ro !exec)
+  (def run-ffi-speech ((inputs (list (pair str (list str)))) (dir str) (fixtures str) (sig-en str) (v100 str)) -> i64 (!io !fs-ro !exec)
     (let ((mk (sh/sys-which "make")))
       (cond
         ((null mk) (tc/skip "speech alien ffi e2e: make not found"))
@@ -38,7 +38,7 @@
                                     "--link-exe" bin "--link-lib" "ampk" "--link-dir" arch "--link-lib" "pthread") "")
                         mr))
                   (rr (if (fx= (at al 0) 0)
-                        (sh/exec-cmd (list bin "--speech" (cat dir "/whisper_en_f16kv.ampk") (cat dir "/vad_biased.ampk")
+                        (sh/exec-cmd (list bin "--speech" (cat fixtures "/whisper_en_f16kv.ampk") (cat fixtures "/vad_biased.ampk")
                             "1600" "191") "")
                         al))
                   (out (at rr 1)))
@@ -60,7 +60,7 @@
   ;; ---- AArch64 and WebAssembly builders & runners ----
 
   ;; Build & run freestanding AArch64 speech E2E across scalar, neon, dotprod, i8mm under qemu-aarch64.
-  (def run-a64-speech ((inputs (list (pair str (list str)))) (dir str) (sig-en str) (sig-mu str) (v100 str)) -> i64 (!io !fs !fs-ro !exec)
+  (def run-a64-speech ((inputs (list (pair str (list str)))) (dir str) (fixtures str) (sig-en str) (sig-mu str) (v100 str)) -> i64 (!io !fs !fs-ro !exec)
     (let ((cl (sh/sys-which "clang")) (lld (tc/find-lld)) (qemu (sh/find-qemu-aarch64)))
       (cond
         ((null cl) (tc/skip "speech AArch64 E2E parity: clang not found"))
@@ -102,7 +102,7 @@
                         (car e10r))))
              (if (not (fx= (at c3 0) 0))
                (progn (print-err (cat "[FAIL] speech AArch64 build: " (at c3 2))) 1)
-               (let* ((wen (cat dir "/whisper_en_f16kv.ampk")) (wmu (cat dir "/whisper_multi_q8kv.ampk")) (vb (cat dir
+               (let* ((wen (cat fixtures "/whisper_en_f16kv.ampk")) (wmu (cat fixtures "/whisper_multi_q8kv.ampk")) (vb (cat fixtures
                    "/vad_biased.ampk"))
                       (fp (sh/exec-cmd (list qemu "-cpu" "max" bin "--check-fpcr") ""))
                       (ffp (if (and (fx= (at fp 0) 0) (not (fx< (string-find (at fp 1) "[PASS] a64-speech-fpcr" 0) 0)))
@@ -165,7 +165,7 @@
          (tc/skip (cat "speech wasm single memory.grow audit: " why))))
 
   ;; Build ampk_speech_simd128.wasm and run Whisper + Silero VAD E2E in Node & Bun (verifying 0 memory.grow after open).
-  (def run-wasm-speech ((inputs (list (pair str (list str)))) (dir str) (en-fnv str) (en-dec str) (mu-fnv str) (mu-dec str) (vad-fnv str))
+  (def run-wasm-speech ((inputs (list (pair str (list str)))) (dir str) (fixtures str) (en-fnv str) (en-dec str) (mu-fnv str) (mu-dec str) (vad-fnv str))
     -> i64 (!io !fs !fs-ro !exec)
     (let ((cl (tc/find-wasm-clang dir)) (wld (tc/find-wasm-ld)) (nd (sh/which "node")) (bn (sh/which "bun")))
       (cond
@@ -227,8 +227,8 @@
                (progn (print-err (cat "[FAIL] speech wasm32 link: " (at lkw 2))) 1)
                (let* ((drv (cat dir "/wasm_speech_e2e.mjs"))
                       (_ (write-file drv (wasm-speech-driver-js)))
-                      (args (list drv (tc/input-from "loader" inputs) wasm-p wasm-r wasm-w (cat dir "/whisper_en_f16kv.ampk")
-                                  (cat dir "/whisper_multi_q8kv.ampk") (cat dir "/vad_biased.ampk")
+                      (args (list drv (tc/input-from "loader" inputs) wasm-p wasm-r wasm-w (cat fixtures "/whisper_en_f16kv.ampk")
+                                  (cat fixtures "/whisper_multi_q8kv.ampk") (cat fixtures "/vad_biased.ampk")
                                   en-fnv en-dec mu-fnv mu-dec vad-fnv)))
                  (fx+ (fx+ (check-speech-wasm-grow wasm-p) (fx+ (check-speech-wasm-grow wasm-r) (check-speech-wasm-grow
                      wasm-w)))

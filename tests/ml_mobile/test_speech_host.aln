@@ -193,7 +193,7 @@
             (progn (print-err (cat "[FAIL] rt_speech_e2e.o build: " (cat (at r 1) (at r 2)))) (cons 1 "")))))))
 
   ;; Build the auxiliary ISA objects (ampk_fenv, ampk_tier_dotprod, ampk_tier_i8mm) plus open_native_{fits,proc}.o; returns list or nil.
-  (def- aux-objs ((cc str) (opt str) (extra (list str)) (dir str) (tag str)) -> (? (list str)) (!io !fs-ro !exec)
+  (def- aux-objs ((cc str) (opt str) (extra (list str)) (dir str) (shared str) (tag str)) -> (? (list str)) (!io !fs-ro !exec)
     (let* ((fenv (cat dir (cat "/fenv_" (cat tag ".o"))))
            (dp (cat dir (cat "/dp_" (cat tag ".o"))))
            (i8 (cat dir (cat "/i8_" (cat tag ".o"))))
@@ -206,105 +206,26 @@
                  (sh/exec-cmd (cons cc (append (tc/base-flags) (cons opt (append (tc/host-isa-feat "i8mm") (append extra (list "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8)))))) "")
                  c1)))
       (if (fx= (at c2 0) 0)
-        (append (tc/open-native-objs dir)
-                (list dp i8 fenv (tc/counters-path dir)))
+        (append (tc/open-native-objs shared)
+                (list dp i8 fenv (tc/counters-path shared)))
         (progn (print-err (cat "[FAIL] speech aux build " (cat tag (cat ": " (at c2 2))))) nil))))
 
-  ;; The speech entry point consumes the mode and scratch first. An explicit width overrides the environment.
-  (def- hosted-jobs ((args (list str))) -> i64 !exec
-    (cond
-      ((null args) (or (s/parse-pos-int (sh/getenv-or "MLM_TEST_JOBS" "")) 4))
-      ((equal (car args) "--jobs")
-       (or (and (pairp (cdr args)) (s/parse-pos-int (cadr args))) (error "speech --jobs needs a positive integer")))
-      (t (hosted-jobs (cdr args)))))
-
-  ;; A unique object and compiler temp directory for each translation unit.
-  (def- hosted-unit-dir ((dir str) (src str)) -> str
-    (sh/path-join dir (sh/basename src)))
-
-  ;; Submit compile jobs in the order in which their objects will be linked.
-  (def- hosted-compile-specs ((srcs (list str)) (cc str) (flags (list str)) (dir str)) -> (list (vec any)) (!io !fs !fs-ro)
-    (if (null srcs)
-      nil
-      (let* ((src (car srcs))
-             (job-dir (hosted-unit-dir dir src))
-             (obj (sh/path-join job-dir "unit.o")))
-        (if (not (sh/mkdir-p job-dir)) (error (cat "speech compile scratch: " job-dir)) nil)
-        (cons (vec obj (cons cc (append flags (list "-c" src "-o" obj)))
-                   (list (cons "TMPDIR" job-dir)) nil 300)
-              (hosted-compile-specs (cdr srcs) cc flags dir)))))
-
-  ;; Isolate the pool's actor and supervision effects from callers of this module.
-  (def- hosted-worker-source () -> str
-    (string-join
-      (list
-        (str '(import sh :as sh))
-        (str '(import str :as s))
-        (str
-          '(def- compile-failures ((results (list (vec any))) (fails i64)) -> i64 (!io !fs-ro)
-             (if (null results)
-               fails
-               (let* ((r (car results)) (obj (at r 0))
-                      (ok (and (fx= (at r 1) 0) (sh/file-p obj) (fx> (or (sh/file-size obj) 0) 0))))
-                 (if (not (equal (at r 2) "")) (print (s/trim-right (at r 2))) nil)
-                 (if (not (equal (at r 3) "")) (print-err (s/trim-right (at r 3))) nil)
-                 (if (not ok) (print-err (cat "[FAIL] speech compile " obj " (rc=" (str (at r 1)) ")")) nil)
-                 (compile-failures (cdr results) (fx+ fails (if ok 0 1)))))))
-        (str
-          '(def xa-cli-main () -> i64 (!io !fs-ro !exec !actors !try)
-             (let* ((args (cdr (sys-argv)))
-                    (jobs (s/parse-pos-int (car args)))
-                    (specs (car (parse-lisp (read-file (cadr args))))))
-               (cond
-                 ((or (null jobs) (null specs)) 2)
-                 ((fx= (compile-failures (sh/run-parallel jobs specs) 0) 0)
-                  (print "speech objects complete") 0)
-                 (t 1))))))
-      "\n"))
-
-  ;; Collect fresh objects in link order. Missing outputs also fail at the link boundary.
-  (def- hosted-object-paths ((dir str) (srcs (list str))) -> (list str)
-    (if (null srcs)
-      nil
-      (cons (sh/path-join (hosted-unit-dir dir (car srcs)) "unit.o") (hosted-object-paths dir (cdr srcs)))))
-
-  ;; Build a hosted binary with the existing C flags, Alien objects and allocation-audit link flags.
-  ;; wrap is the source of the --wrap leaves, or nil to link without them.
+  ;; The suite pools whole compiler variants, so the compiler driver runs
+  ;; serially within each leg. Keep the existing source/link order and flags.
   (def build-speech-hosted ((cc str) (opt str) (extra (list str)) (wrap (? str))
                             (rt-obj str) (dir str) (tag str))
-    -> (pair bool str) (!io !fs-ro !fs !exec)
+    -> (pair bool str) (!io !fs-ro !exec)
     (let* ((ebin (cat dir "/speech_e2e_" tag))
-           (aux (aux-objs cc opt extra dir tag))
-           (flags (append (tc/base-flags) (cons opt (append (tc/host-isa nil) (append extra (list "-DAMPK_SPEECH_STRONG=1"))))))
-           (scratch (if (null aux) nil (sh/mktemp-dir "mlm-speech-objects"))))
-      (cond
-        ((null aux) (cons nil ""))
-        ((null scratch) (print-err "[FAIL] speech: cannot allocate compiler scratch") (cons nil ""))
-        (t
-         (let* ((worker (cat scratch "/compile_hosted.aln"))
-                (plan (cat scratch "/compile_jobs.sexp"))
-                (srcs (hosted-c-srcs))
-                (specs (hosted-compile-specs srcs cc flags scratch))
-                (_w (write-file worker (hosted-worker-source)))
-                (_p (write-file plan (str specs)))
-                (cmd (list "build/alien-run" "--lib-dir" "lib" worker
-                           (str (hosted-jobs (cdr (sys-argv)))) plan))
-                (c (sh/exec-cmd cmd ""))
-                (out (s/trim-right (at c 1)))
-                (lines (reverse (s/split-lines out)))
-                (complete (and (fx= (at c 0) 0) (equal (car lines) "speech objects complete")))
-                (r (if complete
-                     (let* ((objs (hosted-object-paths scratch srcs))
-                            (wsrc (if (null wrap) nil (ip/wrap-inputs wrap dir)))
-                            (lflags (append (tc/host-link-libs) (list "-lm" "-o" ebin)))
-                            (inputs (cons rt-obj (cons (car objs) (append wsrc (append (cdr objs) (append aux lflags)))))))
-                       (sh/exec-cmd (cons cc (append flags inputs)) ""))
-                     (vec 1 "" out))))
-           (sh/rm-rf scratch)
-           (if (not (equal (at c 2) "")) (print-err (s/trim-right (at c 2))) nil)
-           (if (fx= (at r 0) 0)
-             (cons t ebin)
-             (progn (print-err (cat "[FAIL] speech build " tag ": " (at r 1) (at r 2))) (cons nil ""))))))))
+           (aux (aux-objs cc opt extra dir (sh/dirname rt-obj) tag))
+           (flags (append (tc/base-flags) (cons opt (append (tc/host-isa nil) extra (list "-DAMPK_SPEECH_STRONG=1")))))
+           (wsrc (if (null wrap) nil (ip/wrap-inputs wrap dir)))
+           (srcs (hosted-c-srcs))
+           (r (if (null aux) (vec 1 "" "auxiliary objects")
+                (sh/exec-cmd (cons cc (append flags (list rt-obj (car srcs)) wsrc (cdr srcs) aux
+                                              (tc/host-link-libs) (list "-lm" "-o" ebin))) ""))))
+      (if (and (fx= (at r 0) 0) (fx> (or (sh/file-size ebin) 0) 0))
+        (cons t ebin)
+        (progn (print-err (cat "[FAIL] speech build " tag ": " (at r 1) (at r 2))) (cons nil "")))))
 
   ;; Build pure-Alien rt_speech_e2e binary alone (for --full opt-level parity): (ok . path).
   (def build-speech-e2e-only ((cc str) (opt str) (rt-obj str) (dir str) (tag str))
@@ -446,7 +367,7 @@
            (r-wsnt (sh/exec-cmd (append ws-pfx (list (cat dir "/bad_wmeta_notok.ampk"))) ""))
            (fifo-p (cat dir "/bad_wmeta_fifo.ampk"))
            (mkf (sh/sys-which "mkfifo"))
-           (to-bin (sh/sys-which "timeout"))
+           (to-bin (sh/find-timeout))
            (f-fifo (cond
                      ((null mkf) (tc/skip "speech whisper-state FIFO check: mkfifo not found"))
                      ((null to-bin) (tc/skip "speech whisper-state FIFO check: timeout not found"))
@@ -454,7 +375,7 @@
                           (sh/rm-rf fifo-p)
                           (let* ((cm (sh/exec-cmd (list mkf fifo-p) ""))
                                  (rf (if (fx= (at cm 0) 0)
-                                       (sh/exec-cmd (append (list to-bin "5") (append ws-pfx (list fifo-p))) "")
+                                       (sh/exec-cmd (append (list to-bin "--foreground" "-k" "2" "--" "5") (append ws-pfx (list fifo-p))) "")
                                        cm)))
                             (sh/rm-rf fifo-p)
                             (if (and (fx= (at cm 0) 0) (fx= (at rf 0) 1) (s/contains (at rf 2) "not a regular"))
@@ -524,14 +445,14 @@
            (rg (sh/exec-cmd (list ebin "diff-ops" gpath) ""))
            (fg (if (fx= (at rg 0) 0) 0 (progn (print-err (cat "[FAIL] speech diff-ops GRAMMAR OOV: " (at rg 2))) 1)))
            (mkf (sh/sys-which "mkfifo"))
-           (tmo (sh/sys-which "timeout"))
+           (tmo (sh/find-timeout))
            (ff (cond
                  ((or (null mkf) (null tmo))
                   (tc/skip "speech diff-ops FIFO non-blocking check: mkfifo or timeout not found"))
                  (t (let* ((fp (cat dir "/dv_fifo.pipe"))
                            (_rm (sh/rm-rf fp))
                            (rmk (sh/exec-cmd (list mkf fp) ""))
-                           (rf (if (fx= (at rmk 0) 0) (sh/exec-cmd (list tmo "5" ebin "diff-ops" fp) "") (vec 1 "" "mkfifo failed")))
+                           (rf (if (fx= (at rmk 0) 0) (sh/exec-cmd (list tmo "--foreground" "-k" "2" "--" "5" ebin "diff-ops" fp) "") (vec 1 "" "mkfifo failed")))
                            (_rm2 (sh/rm-rf fp)))
                       (if (and (fx= (at rf 0) 1) (s/contains (at rf 2) "cannot open"))
                         0
@@ -559,7 +480,7 @@
                (cmd (list "build/alien" "--alien-s" "--allow-fp-simd" "--hidden" "-Os" "--verify-ir"
                           "--target" (tc/host-alien-target) "--file" mut "--out-obj" mobj))
                (cm (sh/exec-cmd cmd ""))
-               (aux (swap-object (aux-objs cl "-O0" nil dir (cat "p_" tag)) (cat dir "/" obj) mobj))
+               (aux (swap-object (aux-objs cl "-O0" nil dir dir (cat "p_" tag)) (cat dir "/" obj) mobj))
                (base (append (tc/base-flags) (cons "-O0" (tc/host-isa nil))))
                (defs (list "-DAMPK_SPEECH_STRONG=1"))
                (lflags (append (tc/host-link-libs) (list "-lm")))

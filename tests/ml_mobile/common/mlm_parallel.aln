@@ -1,0 +1,128 @@
+;; Shared process boundary and ordered reporting for speech and vision.
+(module common.mlm_parallel
+  (export supervise spec collect finish hosted-specs ubsan-flags)
+  (import sh :as sh)
+  (import str :as s)
+  (import mlm_test_common :as tc)
+
+  ;; One supervised process group, not a shell worker pool. All Alien jobs and
+  ;; their tools inherit this group; a nested GNU timeout must use --foreground.
+  ;; Check the caller and its parent (alien-run, when present) as alien-run can
+  ;; be signalled directly without first signalling the compiled suite. A dead
+  ;; parent may remain a zombie until its own caller finishes reading our pipes.
+  (def- supervisor () -> str
+    (cat "base=$1 suite=$2 limit=$3 exe=$4 mode=$5 jobs=$6\n"
+         "owner=${7:-$PPID}; read -r runner <<< \"$(ps -o ppid= -p \"$owner\")\" || exit 1\n"
+         "stop=; body=; dir=\n"
+         "trap 'stop=130' INT; trap 'stop=143' TERM; trap 'stop=129' HUP\n"
+         "alive() { local st; if [[ -r /proc/$$/stat ]]; then\n"
+         "  { IFS= read -r st <\"/proc/$1/stat\"; } 2>/dev/null || return 1; st=${st##*) }\n"
+         "else st=$(ps -o stat= -p \"$1\") || return 1; st=${st//[[:space:]]/}; fi\n"
+         "[[ -n $st && $st != Z* && $st != X* ]]; }\n"
+         "cleanup() { if [[ -n $body ]]; then\n"
+         "  for sig in TERM KILL; do kill -$sig -- -\"$body\" 2>/dev/null || break\n"
+         "    for ((i=0; i<20; i++)); do kill -0 -- -\"$body\" 2>/dev/null || break; sleep .1; done\n"
+         "  done; wait \"$body\" 2>/dev/null || :\n"
+         "fi; if [[ -n $dir ]]; then rm -rf -- \"$dir\"; fi; }\n"
+         "trap cleanup EXIT\n"
+         "dir=$(mktemp -d \"$base/ampk-$suite.XXXXXXXX\") || exit 1\n"
+         "[[ -z $stop ]] || exit \"$stop\"\n"
+         "set -m\n"
+         "TMPDIR=\"$dir\" \"$exe\" --body \"$mode\" \"$dir\" \"$jobs\" & body=$!\n"
+         "set +m\n"
+         "while [[ -z $stop ]] && kill -0 \"$body\" 2>/dev/null; do\n"
+         "  if ! alive \"$owner\" || ! alive \"$runner\"; then stop=143\n"
+         "  elif ((SECONDS >= limit)); then echo \"[FAIL] $suite: timed out after ${limit}s\" >&2; stop=124\n"
+         "  else sleep .1; fi\n"
+         "done\n"
+         "[[ -z $stop ]] || exit \"$stop\"\n"
+         "wait \"$body\"; rc=$?; exit \"${stop:-$rc}\"\n"))
+
+  ;; Command prefix that keeps the supervisor out of the caller's process group,
+  ;; so a deadline that kills that whole group cannot kill cleanup. Without
+  ;; setsid (macOS), bash job control makes the group; the last argument names
+  ;; the suite as owner, and a signal to the wrapper is passed on.
+  (def- own-group () -> (list str) (!fs-ro !exec)
+    (let ((sid (sh/sys-which "setsid")))
+      (if (null sid)
+        (list "/bin/bash" "-c"
+              (cat "set -m; \"$@\" \"$PPID\" & sup=$!; set +m\n"
+                   "trap 'kill -TERM \"$sup\" 2>/dev/null' INT TERM HUP\n"
+                   "while wait \"$sup\"; rc=$?; kill -0 \"$sup\" 2>/dev/null; do :; done; exit \"$rc\"\n")
+              "mlm-group")
+        (list sid))))
+
+  ;; Exact byte replay, including the last LF and any blank lines.
+  (def- replay ((out str) (err str)) -> nil !io
+    (if (equal out "") nil (progn (write-stdout out) nil))
+    (if (equal err "") nil (progn (sys-fd-write-bytes 2 err 0 (len err)) nil)))
+
+  (def- parse-cli ((args (list str)) (mode str) (base (? str)) (jobs (? str))) -> (tuple str (? str) (? str))
+    (cond
+      ((null args) (vec (if (equal mode "") "--fast" mode) base jobs))
+      ((equal (car args) "--jobs")
+       (if (or (null (cdr args)) (not (null jobs))) (vec "" nil nil)
+         (parse-cli (cdr (cdr args)) mode base (cadr args))))
+      ((or (equal (car args) "--fast") (equal (car args) "--full"))
+       (if (equal mode "") (parse-cli (cdr args) (car args) base jobs) (vec "" nil nil)))
+      ((or (s/starts-with (car args) "--") (not (null base))) (vec "" nil nil))
+      (t (parse-cli (cdr args) mode (car args) jobs))))
+
+  ;; This wrapper owns the scratch directory even if the suite is interrupted.
+  ;; The CLI override wins over the environment; the pool is capped at 8. The
+  ;; digit bound keeps n a fixnum. The archive legs pass the scratch path to make,
+  ;; which splits on whitespace and would build into the checkout: refuse it first.
+  (def supervise ((name str) (args (list str))) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((p (parse-cli args "" nil nil))
+           (raw (or (at p 2) (sh/getenv-or "MLM_TEST_JOBS" "4")))
+           (n (if (fx> (len raw) 9) nil (s/parse-pos-int raw)))
+           (base0 (or (at p 1) (sh/getenv-or "TMPDIR" "/tmp")))
+           (base (if (s/starts-with base0 "/") base0 (sh/path-join (sh/cwd) base0))))
+      (cond
+        ((or (equal (at p 0) "") (null n))
+         (print-err (cat "usage: " name " [--fast|--full] [--jobs N] [scratch-parent] (N must be 1 to 999999999)")) 2)
+        ((not (equal (s/split-ws base) (list base)))
+         (print-err (cat "[FAIL] " name ": scratch path must not contain whitespace: " base)) 2)
+        ((not (sh/mkdir-p base)) (print-err (cat "[FAIL] cannot create scratch parent: " base)) 1)
+        (t (let* ((argv (list "/bin/bash" "-c" (supervisor) "mlm-supervisor" base name "600" (car (sys-argv))
+                              (at p 0) (str (if (fx> n 8) 8 n))))
+                  (r (sh/exec-cmd (append (own-group) argv) "")))
+             (replay (at r 1) (at r 2))
+             (at r 0))))))
+
+  (type LegSpec (tuple str (list str) (list (pair str str)) (? str) (? i64)))
+
+  ;; Work output belongs to a private leg directory. The run-wide supervisor
+  ;; owns cancellation/deadline, so the pool does not start separate groups.
+  (def spec ((root str) (id str) (args (list str))) -> LegSpec (!io !fs)
+    (let ((dir (cat root "/leg-" id)))
+      (if (sh/mkdir-p dir)
+        (vec id (append (list (car (sys-argv)) "--leg" id dir root) args) (list (cons "TMPDIR" dir)) nil nil)
+        (error (cat "cannot create leg directory: " dir)))))
+
+  ;; The hosted reference is first, even if UBSan or GCC finishes before it.
+  (def hosted-specs ((root str) (cl str) (gcc (? str)) (rt-obj str) (wrap bool)) -> (list LegSpec) (!io !fs)
+    (append (list (spec root "clang" (list cl rt-obj (if wrap "wrap" "plain")))
+                  (spec root "ubsan" (list cl rt-obj "plain")))
+            (if (null gcc) nil (list (spec root "gcc" (list gcc rt-obj "plain"))))))
+
+  (def ubsan-flags () -> (list str)
+    (list "-fsanitize=undefined" "-fno-sanitize-recover=undefined" "-fsanitize-trap=undefined"))
+
+  ;; A successful process exit alone is not proof that it reached the end.
+  ;; Write the full tally (including skip marks) only after all checks return.
+  (def finish ((dir str) (tally i64)) -> i64 (!fs)
+    (write-file (cat dir "/complete") (str tally))
+    (if (fx> (tc/fails-of tally) 0) 1 0))
+
+  (def collect ((root str) (results (list (tuple str i64 str str i64)))) -> i64 (!io !fs-ro !try)
+    (if (null results) 0
+      (let* ((r (car results)) (id (at r 0)) (rc (at r 1))
+             (tally (s/parse-uint (sh/read-file-or (cat root "/leg-" id "/complete") ""))))
+        (replay (at r 2) (at r 3))
+        (fx+ (cond
+               ((null tally) (print-err (cat "[FAIL] " id ": missing completion marker (rc=" (str rc) ")")) 1)
+               ((not (fx= rc (if (fx> (tc/fails-of tally) 0) 1 0)))
+                (print-err (cat "[FAIL] " id ": exit status disagrees with completion marker (rc=" (str rc) ")")) 1)
+               (t tally))
+             (collect root (cdr results)))))))

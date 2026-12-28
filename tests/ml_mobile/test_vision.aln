@@ -22,7 +22,8 @@
 ;;;      and WASI E2E under Node & Bun (0 memory.grow after open; UNSUPPORTED from a text-only module), the text
 ;;;      profile linking 0 vision bytes, the Alien FFI (rt-image-embed) and the mock Android JNI imageEmbed path.
 ;;;
-;;; Usage: test_vision.aln [--fast|--full|--emit] SCRATCH_DIR
+;;; Usage: test_vision.aln [--fast|--full] [--jobs N] [SCRATCH_PARENT]
+;;;        test_vision.aln --emit FIXTURE_DIR
 
 (import sh :as sh)
 (import common.mlm_interpose :as ip)
@@ -42,6 +43,7 @@
 (import mlm_abi_check :as abi)
 (import mlm_c_probes :as cp)
 (import mlm_test_common :as tc)
+(import common.mlm_parallel :as par)
 
 ;; Suite inputs table audited statically by tools/scripts/check-test-hygiene.aln.
 (def- suite-inputs () -> (list (pair str (list str)))
@@ -716,7 +718,7 @@
 
 ;; The DotProd, I8MM and FP-environment objects every hosted build links, compiled with cc, opt and extra flags:
 ;; (dp i8 fenv) or nil after printing the compiler error.
-(def- aux-objs ((cc str) (opt str) (extra (list str)) (dir str) (tag str)) -> (? (list str)) (!io !fs-ro !exec)
+(def- aux-objs ((cc str) (opt str) (extra (list str)) (dir str) (shared str) (tag str)) -> (? (list str)) (!io !fs-ro !exec)
   (let* ((fenv (cat dir (cat "/vfenv_" (cat tag ".o")))) (dp (cat dir (cat "/vdp_" (cat tag ".o")))) (i8 (cat dir (cat
       "/vi8_" (cat tag ".o"))))
          (base (append (tc/base-flags) (cons opt (append (tc/host-isa nil) extra))))
@@ -730,7 +732,7 @@
                (sh/exec-cmd (cons cc (append (tc/base-flags) (cons opt (append (tc/host-isa-feat "i8mm") (append extra
                    (list "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8)))))) "")
                c1)))
-    (if (fx= (at c2 0) 0) (append (tc/open-native-objs dir)
+    (if (fx= (at c2 0) 0) (append (tc/open-native-objs shared)
           (list dp i8 fenv (tc/counters-obj (input-of "counters") (tc/host-alien-target) dir)))
       (progn (print-err (cat
         "[FAIL] vision build " (cat tag (cat ": " (at c2 2))))) nil))))
@@ -839,7 +841,7 @@
 (def- build-hosted ((cc str) (opt str) (extra (list str)) (with-wrap bool) (rt-obj str) (dir str) (tag str))
   -> (pair bool str) (!io !fs-ro !exec)
   (let* ((ebin (cat dir (cat "/vision_e2e_" tag)))
-         (aux (aux-objs cc opt extra dir tag))
+         (aux (aux-objs cc opt extra dir (sh/dirname rt-obj) tag))
          (base (append (tc/base-flags) (cons opt (append (tc/host-isa nil) extra))))
          (defs (list "-DAMPK_SPEECH_STRONG=1" "-DAMPK_VISION_STRONG=1"))
          (wsrc (if with-wrap (ip/wrap-inputs (input-of "interpose") dir) nil))
@@ -847,7 +849,7 @@
          (c-e (if (null aux) (vec 1 "" "auxiliary objects")
                 (sh/exec-cmd (cons cc (append base defs (list rt-obj) wsrc (hosted-c-srcs)
                                               aux lflags (list "-o" ebin))) ""))))
-    (if (fx= (at c-e 0) 0)
+    (if (and (fx= (at c-e 0) 0) (fx> (or (sh/file-size ebin) 0) 0))
       (cons t ebin)
       (progn (print-err (cat "[FAIL] vision build " (cat tag (cat ": " (at c-e 2))))) (cons nil "")))))
 
@@ -873,7 +875,7 @@
          (flags (append (tc/base-flags) (cons "-O2" (tc/host-isa nil))))
          (objs (vision-objs cc (if with-speech (cons "-DAMPK_SPEECH_STRONG=1" flags) flags)
                             (hosted-c-srcs) dir tag nil))
-         (aux (if (null objs) nil (aux-objs cc "-O2" nil dir tag)))
+         (aux (if (null objs) nil (aux-objs cc "-O2" nil dir (sh/dirname rt-obj) tag)))
          (a (if (or (null objs) (null aux))
               (vec 1 "" "compile failed")
               (sh/exec-cmd (cons arb (cons "rcs" (cons lib (append objs aux)))) "")))
@@ -911,11 +913,11 @@
 ;; Run pure-Alien --vision-ffi against the make-independent both-strong runtime (AMPK_VISION_STRONG +
 ;; AMPK_SPEECH_STRONG)
 ;; and, when `ar` is present, against both the vision-only archive and the whole-runtime vision-strong archive.
-(def- run-vision-profile ((cc str) (rt-obj str) (dir str) (ssig str) (csig str)) -> i64 (!io !fs-ro !exec)
+(def- run-vision-profile ((cc str) (rt-obj str) (dir str) (fixtures str) (ssig str) (csig str)) -> i64 (!io !fs-ro !exec)
   (let* ((arb (sh/sys-which "ar"))
          (ob (build-vision-ffi-obj dir))
          (flags (append (tc/base-flags) (cons "-O2" (tc/host-isa nil))))
-         (aux-both (if (fx= (car ob) 0) (aux-objs cc "-O2" nil dir "vboth") nil))
+         (aux-both (if (fx= (car ob) 0) (aux-objs cc "-O2" nil dir (sh/dirname rt-obj) "vboth") nil))
          (ub-flags (list "-fsanitize=undefined" "-fno-sanitize-recover=undefined" "-fsanitize-trap=undefined"))
          (f-both (cond
                    ((not (fx= (car ob) 0)) (car ob))
@@ -923,12 +925,12 @@
                    (t (fx+ (link-and-run-vffi cc (cdr ob)
                              (append flags (append (list "-DAMPK_SPEECH_STRONG=1" "-DAMPK_VISION_STRONG=1")
                                                    (append (hosted-c-srcs) aux-both)))
-                             (cat dir "/rt_ffi_vboth") "vision-ffi both-strong" (fx dir "clip_q8l1") (fx dir "vad"))
+                             (cat dir "/rt_ffi_vboth") "vision-ffi both-strong" (fx fixtures "clip_q8l1") (fx fixtures "vad"))
                            (link-and-run-vffi cc (cdr ob)
                              (append (append flags ub-flags)
                                      (append (list "-DAMPK_SPEECH_STRONG=1" "-DAMPK_VISION_STRONG=1")
                                              (append (hosted-c-srcs) aux-both)))
-                             (cat dir "/rt_ffi_vubsan") "vision-ffi trapping-ubsan" (fx dir "clip_q8l1") (fx dir
+                             (cat dir "/rt_ffi_vubsan") "vision-ffi trapping-ubsan" (fx fixtures "clip_q8l1") (fx fixtures
                                  "vad")))))))
     (if (null arb)
       (fx+ f-both (tc/skip "vision standalone profile: ar not found"))
@@ -938,20 +940,20 @@
           (fx+ f-both 1)
           (let* ((f-vo (if (fx= (car ob) 0)
                          (link-and-run-vffi cc (cdr ob) (list (cat dir "/libampk_vonly.a"))
-                           (cat dir "/rt_ffi_vonly") "vision-ffi vision-only" (fx dir "sig_f16") (fx dir "vad"))
+                           (cat dir "/rt_ffi_vonly") "vision-ffi vision-only" (fx fixtures "sig_f16") (fx fixtures "vad"))
                          0))
                  (f-va (if (fx= (car ob) 0)
                          (link-and-run-vffi cc (cdr ob) (list (cat dir "/libampk_vall.a"))
-                           (cat dir "/rt_ffi_vall") "vision-ffi vision-strong" (fx dir "clip_q8l1") (fx dir "vad"))
+                           (cat dir "/rt_ffi_vall") "vision-ffi vision-strong" (fx fixtures "clip_q8l1") (fx fixtures "vad"))
                          0))
-                 (f (fx+ (fx+ (check-field "vision-only archive SigLIP" (list (cdr bo) "vision-e2e" (fx dir "sig_f16")
-                     "2" (fx dir "vad")) "sig=" ssig)
-                              (check-field "vision-only archive CLIP" (list (cdr bo) "vision-e2e" (fx dir "clip_q8l1")
+                 (f (fx+ (fx+ (check-field "vision-only archive SigLIP" (list (cdr bo) "vision-e2e" (fx fixtures "sig_f16")
+                     "2" (fx fixtures "vad")) "sig=" ssig)
+                              (check-field "vision-only archive CLIP" (list (cdr bo) "vision-e2e" (fx fixtures "clip_q8l1")
                                   "2") "sig=" csig))
-                         (fx+ (fx+ (check-field "vision-strong archive SigLIP" (list (cdr ba) "vision-e2e" (fx dir
+                         (fx+ (fx+ (check-field "vision-strong archive SigLIP" (list (cdr ba) "vision-e2e" (fx fixtures
                              "sig_f16") "2") "sig=" ssig)
-                                  (check-field "vision-strong archive CLIP" (list (cdr ba) "vision-e2e" (fx dir
-                                      "clip_q8l1") "2" (fx dir "vad")) "sig=" csig))
+                                  (check-field "vision-strong archive CLIP" (list (cdr ba) "vision-e2e" (fx fixtures
+                                      "clip_q8l1") "2" (fx fixtures "vad")) "sig=" csig))
                               (fx+ f-both (fx+ f-vo f-va))))))
             (cond
               ((fx= f 0)
@@ -1158,7 +1160,7 @@
 ;; ---- AArch64, WebAssembly, FFI and JNI ----
 
 ;; Build and run the freestanding AArch64 vision harness on every tier: failures plus skip marks.
-(def- run-a64 ((dir str) (ssig str) (csig str)) -> i64 (!io !fs !fs-ro !exec)
+(def- run-a64 ((dir str) (fixtures str) (ssig str) (csig str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((cl (sh/sys-which "clang")) (lld (tc/find-lld)) (qemu (sh/find-qemu-aarch64)))
     (cond
       ((null cl) (tc/skip "vision AArch64 E2E parity: clang not found"))
@@ -1201,8 +1203,8 @@
                       (car e10r))))
            (if (not (fx= (at c3 0) 0))
              (progn (print-err (cat "[FAIL] vision AArch64 build: " (at c3 2))) 1)
-             (let ((f (fx+ (a64-tiers qemu bin (fx dir "sig_f16") (list "scalar" "neon" "dotprod" "i8mm") ssig)
-                           (a64-tiers qemu bin (fx dir "clip_q8l1") (list "scalar" "neon" "dotprod" "i8mm") csig))))
+             (let ((f (fx+ (a64-tiers qemu bin (fx fixtures "sig_f16") (list "scalar" "neon" "dotprod" "i8mm") ssig)
+                           (a64-tiers qemu bin (fx fixtures "clip_q8l1") (list "scalar" "neon" "dotprod" "i8mm") csig))))
                (if (fx= f 0) (print
                    (cat "[PASS] vision AArch64 E2E parity: scalar, neon, dotprod and i8mm"
                         " bit-exact with x86-64 on SigLIP F16 and CLIP Q8_0 layout 1")) nil)
@@ -1543,7 +1545,7 @@
                " non-vision UNSUPPORTED first, 0 memory.grow after open');\n"))))
 
 ;; Build the wasm modules and run the driver under Node and Bun: failures plus skip marks.
-(def- run-wasm ((dir str) (ss (list str)) (cs (list str))) -> i64 (!io !fs !fs-ro !exec)
+(def- run-wasm ((dir str) (fixtures str) (ss (list str)) (cs (list str))) -> i64 (!io !fs !fs-ro !exec)
   (let ((cl (tc/find-wasm-clang dir)) (wld (tc/find-wasm-ld)) (nd (sh/which "node")) (bn (sh/which "bun")))
     (cond
       ((null cl) (tc/skip "vision wasm32 E2E: no clang with wasm32 target (set WASM_CC)"))
@@ -1553,7 +1555,7 @@
              (cdr bw)
              (let* ((drv (cat dir "/wasm_vision_e2e.mjs")) (_ (write-file drv (wasm-driver-js)))
                     (args (append (list drv (input-of "loader"))
-                                  (append ps0 (list (fx dir "sig_f16") (fx dir "clip_q8l1") (fx dir "vad") (at-s ss 1)
+                                  (append ps0 (list (fx fixtures "sig_f16") (fx fixtures "clip_q8l1") (fx fixtures "vad") (at-s ss 1)
                                       (at-s cs 2)
                                                     (at-s ss 2) (at-s cs 3) (at-s cs 4)))))
                     (fg (fx+ (cdr bw) (check-wasm-grow ps0))))
@@ -1580,7 +1582,7 @@
         (t (report-js-lines name (cdr ls) acc))))
 
 ;; Under --acr, embed a hex image from a spawned actor against the built archive: 0, 1 on failure, or a skip mark.
-(def- run-actor-image ((cc str) (tgt str) (dir str) (lib str)) -> i64 (!io !fs-ro !exec)
+(def- run-actor-image ((cc str) (tgt str) (dir str) (fixtures str) (lib str)) -> i64 (!io !fs-ro !exec)
   (if (not (or (equal tgt "x86-64-linux") (equal tgt "aarch64-linux")))
     (tc/skip "vision ffi guard --acr: this host target has no --acr object output")
     (let* ((obj (cat dir "/rt_ffi_guard_acr.o")) (bin (cat dir "/rt_ffi_guard_acr"))
@@ -1590,12 +1592,12 @@
                 (sh/exec-cmd (cons cc (append (list obj lib (tc/counters-obj (input-of "counters") tgt dir)) (append (tc/host-link-libs) (list "-o" bin)))) "") a)))
       (if (not (fx= (at l 0) 0))
         (progn (print-err (cat "[FAIL] vision ffi guard --acr build: " (at l 1) (at l 2))) 1)
-        (let ((r (run-pass "vision ffi guard --acr" (list bin "--vision" (fx dir "clip_q8l1")))))
+        (let ((r (run-pass "vision ffi guard --acr" (list bin "--vision" (fx fixtures "clip_q8l1")))))
           (if (car r) (progn (print (cdr r)) 0) 1))))))
 
 ;; Build libampk.a and link pure-Alien rt_ffi_e2e via `cc`, then drive --vision and --vision-ffi: failures plus skip
 ;; marks.
-(def- run-ffi ((cc str) (dir str) (clip-xa str)) -> i64 (!io !fs-ro !exec)
+(def- run-ffi ((cc str) (dir str) (fixtures str) (clip-xa str)) -> i64 (!io !fs-ro !exec)
   (let ((mk (sh/sys-which "make")) (tgt (tc/host-alien-target)))
     (cond
       ((null mk) (tc/skip "vision alien ffi e2e: make not found"))
@@ -1610,18 +1612,18 @@
                     ((not (fx= (car ob) 0)) (vec 1 "" "rt_ffi_e2e.o build failed"))
                     (t (sh/exec-cmd (cons cc (append (list obj (cat arch "/libampk.a")) (append (tc/host-link-libs)
                         (list "-o" bin)))) ""))))
-              (rr (if (fx= (at al 0) 0) (sh/exec-cmd (list bin "--vision" (fx dir "clip_q8l1") (fx dir "vad")) "") al))
+              (rr (if (fx= (at al 0) 0) (sh/exec-cmd (list bin "--vision" (fx fixtures "clip_q8l1") (fx fixtures "vad")) "") al))
               (vis-ok (and (fx= (at rr 0) 0) (equal (field (at rr 1) "vision_xa=") clip-xa)
                            (fx> (len (input-of "rt-mod")) 0))))
          (if (not vis-ok)
            (progn (print-err (cat "[FAIL] vision alien ffi e2e (--vision): " (cat (at rr 1) (at rr 2)))) 1)
-           (let ((rf (run-pass "vision-ffi libampk" (list bin "--vision-ffi" (fx dir "clip_q8l1") (fx dir "vad")))))
+           (let ((rf (run-pass "vision-ffi libampk" (list bin "--vision-ffi" (fx fixtures "clip_q8l1") (fx fixtures "vad")))))
              (if (not (car rf))
                1
                (progn
                  (print (cdr rf))
                  (print (cat "[PASS] vision alien ffi e2e: rt-image-embed matches C (" (cat (s/trim (at rr 1)) ")")))
-                 (run-actor-image cc tgt dir (cat arch "/libampk.a")))))))))))
+                 (run-actor-image cc tgt dir fixtures (cat arch "/libampk.a")))))))))))
 
 ;; ---- File-backed packing (ml_mobile.gguf_pack_io pack-safetensors-vision-file) ----
 
@@ -1838,7 +1840,7 @@
 (def- run-native-no-alien-obj ((dir str) (pk (list (pair str str))) (r-ao i64)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((rsf (ref-sigs (pkg-of pk "sig_f16")))
          (rcq (ref-sigs (pkg-of pk "clip_q8l0")))
-         (fa64 (if (or (null rsf) (null rcq)) 1 (run-a64 dir (car rsf) (car rcq))))
+         (fa64 (if (or (null rsf) (null rcq)) 1 (run-a64 dir dir (car rsf) (car rcq))))
          (wcl (tc/find-wasm-clang dir))
          (wld (tc/find-wasm-ld))
          (fw (cond ((null wcl) (tc/skip "vision wasm32 E2E: no clang with wasm32 target"))
@@ -1863,8 +1865,23 @@
                                 (fx+ (tc/skip "vision wasm32 E2E: no C compiler")
                                      (tc/skip "vision alien ffi e2e: no C compiler")))))))))
 
+;; Workers write only in their own directory and read the coordinator's
+;; immutable packages and Alien objects once their producer stage is done.
+(def- run-leg ((id str) (dir str) (root str) (args (list str))) -> i64 (!io !fs !fs-ro !exec)
+  (par/finish dir
+    (cond
+      ((equal id "profile") (run-vision-profile (car args) (cadr args) dir root (nth 2 args) (nth 3 args)))
+      ((equal id "a64") (run-a64 dir root (car args) (cadr args)))
+      ((equal id "wasm") (run-wasm dir root (s/split-lines (car args)) (s/split-lines (cadr args))))
+      ((equal id "ffi") (run-ffi (car args) dir root (cadr args)))
+      ((member id (list "clang" "ubsan" "gcc"))
+       (let* ((extra (if (equal id "ubsan") (par/ubsan-flags) nil))
+              (r (build-hosted (car args) "-O2" extra (equal (nth 2 args) "wrap") (cadr args) dir id)))
+         (if (car r) 0 1)))
+      (t (error (cat "unknown vision leg: " id))))))
+
 ;; Hosted builds, differential ops, the E2E matrix and the cross-target checks: total (failures + skip marks).
-(def- run-native ((dir str) (pk (list (pair str str))) (full bool)) -> i64 (!io !fs !fs-ro !exec)
+(def- run-native ((dir str) (pk (list (pair str str))) (full bool) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((gap (tc/audit-gap))
          (cl-opt (or (sh/sys-which "clang") (sh/sys-which "cc")))
          (gcc-raw (sh/sys-which "gcc"))
@@ -1880,15 +1897,12 @@
            (cond
              ((fx> (tc/fails-of r-ao) 0) 1)
              ((fx= (len rt-obj) 0) (run-native-no-alien-obj dir pk r-ao))
-             (t (let* ((b-cl (build-hosted cl "-O2" nil (null gap) rt-obj dir "clang"))
-                       (b-ub (build-hosted cl "-O2" (list "-fsanitize=undefined" "-fno-sanitize-recover=undefined"
-                           "-fsanitize-trap=undefined") nil rt-obj dir "ubsan"))
-                       (b-gc (if (null gcc-opt) (cons nil "") (build-hosted gcc-opt "-O2" nil nil rt-obj dir "gcc"))))
-                  (if (or (not (car b-cl)) (not (car b-ub)) (and (not (null gcc-opt)) (not (car b-gc))))
+             (t (let ((builds (par/hosted-specs dir cl gcc-opt rt-obj (null gap))))
+                  (if (fx> (par/collect dir (sh/run-parallel jobs builds)) 0)
                     1
-                    (let* ((e-cl (cdr b-cl))
-                           (e-ub (cdr b-ub))
-                           (e-gc (if (null gcc-opt) nil (cdr b-gc)))
+                    (let* ((e-cl (cat dir "/leg-clang/vision_e2e_clang"))
+                           (e-ub (cat dir "/leg-ubsan/vision_e2e_ubsan"))
+                           (e-gc (if (null gcc-opt) nil (cat dir "/leg-gcc/vision_e2e_gcc")))
                            (fd (run-diff dir (append (list e-cl e-ub) (if (null e-gc) nil (list e-gc)))))
                            (sk-g (if (null gcc-opt) (tc/skip "vision GCC-O2 parity: gcc not found") 0))
                            (sk-a (if (null gap) 0 (tc/skip (cat "vision zero-alloc hot interval: " gap))))
@@ -1896,27 +1910,23 @@
                            (ss (car (cdr me))) (cs (cdr (cdr me))))
                       (if (or (null ss) (null cs))
                         (fx+ 1 (fx+ fd (car me)))
-                        (fx+ (fx+ (fx+ fd (fx+ sk-g sk-a)) (run-vision-profile cl rt-obj dir (car ss) (car cs)))
-                             (fx+ (car me) (fx+ (run-a64 dir (car ss) (car cs)) (fx+ (run-wasm dir ss cs) (run-ffi cl
-                                 dir (at-s cs 1)))))))))))))))))
+                        (let* ((legs (list (par/spec dir "profile" (list cl rt-obj (car ss) (car cs)))
+                                           (par/spec dir "a64" (list (car ss) (car cs)))
+                                           (par/spec dir "wasm" (list (string-join ss "\n") (string-join cs "\n")))
+                                           (par/spec dir "ffi" (list cl (at-s cs 1)))))
+                               (cross (par/collect dir (sh/run-parallel jobs legs))))
+                          (fx+ fd (fx+ sk-g (fx+ sk-a (fx+ (car me) cross))))))))))))))))
 
 ;; Entry point (supports --emit DIR for tests/tooling/run_sanitizers_test.aln, --fast DIR, --full DIR).
-(def- run-cli () -> i64 (!io !fs !fs-ro !exec)
-  (let* ((args (cdr (sys-argv)))
-         (emit-only (and (pairp args) (equal (car args) "--emit")))
-         (full (and (pairp args) (equal (car args) "--full")))
-         (rest (if (and (pairp args) (s/starts-with (car args) "--")) (cdr args) args))
-         (dir0 (if (null rest) "/tmp/ampk-vision" (car rest)))
-         (dir (if (s/starts-with dir0 "/") dir0 (sh/path-join (sh/cwd) dir0)))
-         (_mk (sh/mkdir-p dir))
-         (nv (emit-diff-vectors (cat dir "/vision_diff.txt")))
+(def- run-cli ((dir str) (emit-only bool) (full bool) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((nv (emit-diff-vectors (cat dir "/vision_diff.txt")))
          (bf (build-fixtures dir)))
     (cond
       ((not (car bf)) (progn (print-err (cat "[FAIL] vision fixtures: " (car (cdr bf)))) 1))
       (emit-only (progn (print (cat "[PASS] vision fixtures written (" (cat (str nv)
           " diff cases + synthetic SigLIP & CLIP packages)"))) 0))
       (t (let* ((pk (cdr (cdr bf)))
-                (tot (fx+ (fx+ (run-pure-checks pk) (check-file-pack dir pk)) (run-native dir pk full)))
+                (tot (fx+ (fx+ (run-pure-checks pk) (check-file-pack dir pk)) (run-native dir pk full jobs)))
                 (fails (tc/fails-of tot)) (skips (tc/skips-of tot)))
            (cond
              ((fx> fails 0) (print-err (cat "[FAIL] vision: " (cat (str fails) " check(s) failed"))) 1)
@@ -1929,6 +1939,15 @@
                  "[PASS] vision: all reader, packer, differential, E2E, AArch64, Wasm and FFI checks passed, 0 skipped")
                  0)))))))
 
-;; Refuse to run with a harness literal that differs from the headers.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
-  (if (abi/layouts-ok-p "") (run-cli) 1))
+;; ABI checking runs once, before fixtures or jobs. --emit still writes
+;; directly into the caller's directory for the sanitizer and runtime gates.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((equal (car args) "--leg") (run-leg (nth 1 args) (nth 2 args) (nth 3 args) (cdr (cdr (cdr (cdr args))))))
+      ((equal (car args) "--body")
+       (if (abi/layouts-ok-p "") (run-cli (nth 2 args) nil (equal (cadr args) "--full") (s/parse-pos-int (nth 3 args))) 1))
+      ((equal (car args) "--emit")
+       (if (and (fx= (len args) 2) (sh/mkdir-p (cadr args)) (abi/layouts-ok-p ""))
+         (run-cli (sh/abs-path (cadr args)) t nil 1) 1))
+      (t (par/supervise "vision" args)))))
