@@ -30,11 +30,6 @@ typedef struct { uint64_t ptr; int64_t numel; uint64_t nbytes, off_elems, meta; 
 typedef struct { int64_t p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11; } W2gAwqIn;
 typedef struct { int64_t v0, v1, v2, v3, v4, v5, v6, v7; } W2gAwqOut;
 typedef struct { int64_t sliced; uint64_t r0, nr, c0, nc; int64_t pfx_len; } W2gAwqTokOut;
-typedef struct {
-    int64_t w_rank; uint64_t w_s0, w_s1; int64_t w_dt;
-    int64_t z_rank; uint64_t z_s0, z_s1; int64_t z_dt;
-    int64_t s_rank; uint64_t s_s0, s_s1; int64_t s_dt;
-} W2gAwqStMeta;
 typedef struct { uint64_t dst_off, file_off, slice_len; } W8fAwqPreadSlice;
 typedef struct { uint64_t nr, nc, qw_bytes, qz_bytes, sc_bytes; int64_t sdt; } W8fAwqProjIn;
 typedef struct { uint64_t row_off, gx1, gx2, u_n; } W8fAwqProjOut;
@@ -48,8 +43,7 @@ _Static_assert(sizeof(W2gAwqSlot) == 40 && offsetof(W2gAwqSlot, ptr) == 0 &&
                    offsetof(W2gAwqOut, v3) == 24 && offsetof(W2gAwqOut, v4) == 32 &&
                    offsetof(W2gAwqOut, v5) == 40 && offsetof(W2gAwqOut, v6) == 48 &&
                    offsetof(W2gAwqOut, v7) == 56 && sizeof(W2gAwqTokOut) == 48 &&
-                   offsetof(W2gAwqTokOut, pfx_len) == 40 && sizeof(W2gAwqStMeta) == 96 &&
-                   offsetof(W2gAwqStMeta, s_dt) == 88, "W2gAwq ABI layout mismatch");
+                   offsetof(W2gAwqTokOut, pfx_len) == 40, "W2gAwq ABI layout mismatch");
 _Static_assert(sizeof(W8fAwqPreadSlice) == 24 && offsetof(W8fAwqPreadSlice, dst_off) == 0 &&
                    offsetof(W8fAwqPreadSlice, file_off) == 8 &&
                    offsetof(W8fAwqPreadSlice, slice_len) == 16 && sizeof(W8fAwqProjIn) == 48 &&
@@ -88,30 +82,32 @@ extern AWQ_HID int64_t w2ga_as_split_policy(int64_t, int64_t, int64_t, int64_t);
 extern AWQ_HID int64_t w2ga_as_gemm_launch(AWQ_SRC, AWQ_SRC, AWQ_SRC, AWQ_DST);
 extern AWQ_HID int64_t w2ga_as_repack_launch(int64_t, int64_t, int64_t, int64_t, AWQ_DST);
 extern AWQ_HID int64_t w2ga_as_perm_route(int64_t, int64_t, int64_t);
-extern AWQ_HID int64_t w2ga_as_gidx_covers(AWQ_SRC);
 extern AWQ_HID int64_t w2ga_as_st_destinations(AWQ_SRC, int64_t, int64_t, int64_t);
-extern AWQ_HID int64_t w2ga_as_projection(AWQ_SRC, AWQ_SRC, int64_t, AWQ_DST);
-extern AWQ_HID int64_t w2ga_as_storage_plan(AWQ_SRC, AWQ_DST);
 extern AWQ_HID int64_t w2ga_as_scale_dt_code(int64_t);
 extern AWQ_HID int64_t w2ga_as_w4t_packed_words(int64_t, int64_t);
 extern AWQ_HID int64_t w2ga_as_parse_sym_tok(AWQ_SRC, AWQ_DST, AWQ_DST);
-extern AWQ_HID int64_t w2ga_as_check_sym_qzeros(AWQ_SRC, int64_t);
-extern AWQ_HID int64_t w2ga_as_check_sym_gidx(AWQ_SRC, int64_t, int64_t);
-extern AWQ_HID int64_t w2ga_as_transpose_scales_row(AWQ_SRC, AWQ_DST, AWQ_SRC);
 extern AWQ_HID int64_t w2ga_as_plan(int64_t, int64_t, int64_t, int64_t, AWQ_DST);
 extern AWQ_HID int64_t w2ga_as_repack_validate(AWQ_SRC, AWQ_SRC, AWQ_DST);
 extern AWQ_HID int64_t w2ga_as_w4_dequant_validate(AWQ_SRC, int64_t, int64_t, AWQ_DST);
 extern AWQ_HID int64_t w2ga_as_qknorm_rope_fp8_validate(AWQ_SRC, AWQ_SRC, AWQ_DST);
 extern AWQ_HID int64_t w2ga_as_symgptq_moe_plan(AWQ_SRC, AWQ_SRC, AWQ_DST);
-extern AWQ_HID int64_t w2ga_as_st_proj_check(AWQ_SRC, AWQ_SRC, AWQ_DST);
 extern AWQ_HID int64_t w2ga_as_fmt_plan(int64_t, AWQ_SRC, AWQ_DST);
 extern AWQ_HID int64_t w2ga_as_dispatch_err(AWQ_SRC, int64_t, AWQ_DST);
 extern AWQ_HID int64_t w2ga_as_gemm_prep(AWQ_SRC, AWQ_SRC, AWQ_DST, AWQ_DST);
 extern AWQ_HID int64_t w2ga_as_st_triplet_names(AWQ_SRC, int64_t, AWQ_DST, AWQ_DST);
-extern AWQ_HID int64_t w2ga_as_sym_proj_plans(AWQ_SRC, AWQ_SRC, AWQ_DST);
 extern AWQ_HID int64_t w2ga_as_st_err_msg(int64_t, int64_t, AWQ_DST);
 extern AWQ_HID int64_t w2ga_as_moe_proj_step(AWQ_SRC, AWQ_SRC, int64_t, int64_t, AWQ_DST, AWQ_DST);
 extern AWQ_HID int64_t w2ga_as_perm_step(int64_t, int64_t, int64_t, AWQ_SRC, AWQ_DST, AWQ_DST);
+
+extern AWQ_HID int64_t w2ga_as_gidx_at(AWQ_SRC, AWQ_SRC, int64_t, int64_t, int64_t, int64_t);
+extern AWQ_HID int64_t w2ga_as_proj_at(AWQ_SRC, AWQ_SRC, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, AWQ_DST, AWQ_DST);
+extern AWQ_HID int64_t w2ga_as_storage_at(AWQ_SRC, AWQ_SRC, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, AWQ_DST);
+extern AWQ_HID int64_t w2ga_as_sym_plans_at(AWQ_SRC, AWQ_SRC, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, AWQ_DST, AWQ_DST);
+extern AWQ_HID int64_t w2ga_as_sym_check_at(AWQ_SRC, AWQ_SRC, int64_t, int64_t, int64_t, int64_t, int64_t, AWQ_DST, AWQ_DST);
+extern AWQ_HID int64_t w2ga_as_sym_row_step(AWQ_SRC, AWQ_SRC, AWQ_SRC, AWQ_DST, AWQ_SRC, AWQ_DST, int64_t, int64_t, int64_t, int64_t);
+extern AWQ_HID int64_t w2ga_as_gidx_batch(AWQ_SRC, AWQ_SRC, AWQ_SRC, AWQ_SRC, AWQ_SRC, int64_t, int64_t);
+#define AWQ_RECS(f) (const uint8_t *)(f)->tensors, (int64_t)((f)->n * sizeof(RtStTensor)), \
+                    (const uint8_t *)(f)->shards, (int64_t)((f)->nshards * sizeof(RtStShard))
 
 extern int64_t w8f_awq_classify_verb(AWQ_SRC, int64_t);
 extern int64_t w8f_awq_pread_partition(int64_t, int64_t, AWQ_DST);
@@ -132,12 +128,6 @@ static inline W2gAwqSlot w2ga_pack_slot(const RtSlot *s, uint64_t off) {
     return (W2gAwqSlot){s->dev_ptr, s->numel, s->nbytes, off, ((unsigned)s->dtype & 255u) | 256u};
 }
 
-static inline W2gAwqStMeta w2ga_pack_st_meta(const RtStTensor *tw, const RtStTensor *tz, const RtStTensor *ts) {
-    return (W2gAwqStMeta){tw->rank, tw->shape[0], tw->shape[1], rt_st_dtypes[tw->dtype].rt,
-                          tz->rank, tz->shape[0], tz->shape[1], rt_st_dtypes[tz->dtype].rt,
-                          ts->rank, ts->shape[0], ts->shape[1], rt_st_dtypes[ts->dtype].rt};
-}
-
 static inline int64_t w2ga_f64_bits(double v) {
     uint64_t u = 0;
     memcpy(&u, &v, sizeof(u));
@@ -151,15 +141,6 @@ static bool rt_awq_parse_ints(char **a, int count, int64_t *out) {
         out[i] = v;
     }
     return true;
-}
-
-/* kind = weight, zero or scale. The same logical slice is used for all three tensors. */
-static bool rt_awq_storage(const RtStFile *f, int index, int kind, bool gptq, uint64_t r, uint64_t n,
-                           uint64_t c, uint64_t k, W2gAwqOut *plan) {
-    const RtStTensor *t = &f->tensors[index];
-    W2gAwqIn in = {.p0 = kind, gptq, (int64_t)r, (int64_t)n, (int64_t)c, (int64_t)k, (int64_t)t->shape[1],
-                   rt_st_dtypes[t->dtype].size, (int64_t)f->shards[t->shard].data_off, (int64_t)t->begin};
-    return !w2ga_as_storage_plan(AWQ_IN(in), AWQ_OUT(*plan));
 }
 
 /* True when work can run on a stream other than the session default. */
@@ -389,29 +370,6 @@ static bool rt_awq_st_lookup_triplet(const RtStFile *f, const char *pfx, bool wa
     return true;
 }
 
-/* Optional g_idx metadata: a vector covering [c0, c0 + nc), and nothing else when whole. */
-static bool rt_awq_gidx_ok(const RtStFile *f, int index, uint64_t c0, uint64_t nc, bool whole) {
-    if (index < 0) return true;
-    const RtStTensor *t = &f->tensors[index];
-    W2gAwqIn in = {.p0 = t->rank, rt_st_dtypes[t->dtype].rt, (int64_t)t->shape[0], (int64_t)t->begin,
-                   (int64_t)t->end, (int64_t)f->shards[t->shard].data_off, (int64_t)c0, (int64_t)nc, whole};
-    return w2ga_as_gidx_covers(AWQ_IN(in)) != 0;
-}
-
-/* Parses a symmetric GPTQ / sliced AWQ token "PREFIX" or "PREFIX@r0:nr:c0:nc" (percent-decoded). */
-static inline bool rt_awq_parse_sym_tok(const char *tok, char *pfx, size_t pfx_sz, bool *sliced,
-                                        uint64_t *r0, uint64_t *nr, uint64_t *c0, uint64_t *nc) {
-    W2gAwqTokOut to = {0};
-    bool ok = w2ga_as_parse_sym_tok(AWQ_STR(tok), (uint8_t *)pfx, (int64_t)pfx_sz, AWQ_OUT(to)) != 0;
-    if (!ok) to = (W2gAwqTokOut){0};
-    *sliced = to.sliced != 0;
-    *r0 = to.r0;
-    *nr = to.nr;
-    *c0 = to.c0;
-    *nc = to.nc;
-    return ok;
-}
-
 /* A fused projection batch shares one input permutation. Check every g_idx before publishing it. */
 static bool rt_awq_gptq_perm_prep(RtState *st, RtStState *s, const RtStFile *f, const int *igi,
                                   int np, const RtSlot *gidx, const RtSlot *pout, uint32_t uK,
@@ -571,7 +529,7 @@ static bool rt_awq_st_err(int64_t kind, int64_t code, char *errcode, char *errbu
 
 /* Shared multi-projection safetensors token/triplet lookup + W8F batch planner.
  * mode: 0=AWQ unsliced, 1=GPTQ unsliced, 2=SYMGPTQ W4 sliced, 3=AWQ sliced. */
-static bool rt_awq_st_prepare_projs(RtState *st, int mode, const RtStFile *f, char **toks, int np,
+RT_NOINLINE static bool rt_awq_st_prepare_projs(RtState *st, int mode, const RtStFile *f, char **toks, int np,
                                     int gsz, int zbias, const RtSlot *pk, const RtSlot *so,
                                     const RtSlot *zo, const RtSlot *pout, int *iw, int *iz,
                                     int *isc, int *igi, uint64_t *r0, uint64_t *nr, uint64_t *c0,
@@ -586,25 +544,21 @@ static bool rt_awq_st_prepare_projs(RtState *st, int mode, const RtStFile *f, ch
     W8fAwqProjIn pin[8];
     for (int i = 0; i < np; ++i) {
         char pfx[512];
-        bool sliced = false;
+        W2gAwqTokOut to = {0};
         const char *pfx_p = toks[i];
-        r0[i] = nr[i] = c0[i] = nc[i] = 0;
         if (mode == 2 || mode == 3) {
-            if (!rt_awq_parse_sym_tok(pfx_p, pfx, sizeof(pfx), &sliced, &r0[i], &nr[i], &c0[i], &nc[i]))
+            if (!w2ga_as_parse_sym_tok(AWQ_STR(pfx_p), (uint8_t *)pfx, sizeof(pfx), AWQ_OUT(to)))
                 AWQ_REJECT("ERR_INVALID_ARG", "AWQ_LOAD: invalid projection token");
             pfx_p = pfx;
         }
+        r0[i] = to.r0; nr[i] = to.nr; c0[i] = to.c0; nc[i] = to.nc;
         if (!rt_awq_st_lookup_triplet(f, pfx_p, mode == 1 || mode == 2,
                                       &iw[i], &iz[i], &isc[i], &igi[i], AWQ_ERR_ARGS)) return false;
-        const RtStTensor *tw = &f->tensors[iw[i]], *tz = &f->tensors[iz[i]], *ts = &f->tensors[isc[i]];
-        W2gAwqStMeta stm = w2ga_pack_st_meta(tw, tz, ts);
-        W2gAwqIn in = {0, sliced, (int64_t)r0[i], (int64_t)nr[i], (int64_t)c0[i], (int64_t)nc[i], 0, 0,
-                       rt_st_dtypes[ts->dtype].size, (int64_t)(tw->end - tw->begin),
-                       (int64_t)(tz->end - tz->begin), (int64_t)(ts->end - ts->begin)};
-        W2gAwqOut proj;
-        if (w2ga_as_projection(AWQ_IN(stm), AWQ_IN(in), mode, AWQ_OUT(proj)))
+        W2gAwqOut *proj = (W2gAwqOut *)pout_p;
+        if (w2ga_as_proj_at(AWQ_RECS(f), iw[i], iz[i], isc[i], mode * 2 + (to.sliced != 0), r0[i], nr[i], c0[i], nc[i],
+                            AWQ_OUT(proj[0]), (uint8_t *)(proj + 1), 192))
             AWQ_REJECT("ERR_INVALID_ARG", "AWQ_LOAD: bad rank/dtype/shape/slice for %.160s", pfx_p);
-        memcpy(&pin[i], &proj, sizeof(pin[i]));
+        memcpy(&pin[i], proj, sizeof(pin[i]));
         nr[i] = pin[i].nr;
         nc[i] = pin[i].nc;
     }
@@ -612,12 +566,11 @@ static bool rt_awq_st_prepare_projs(RtState *st, int mode, const RtStFile *f, ch
                                         (uint8_t *)bp, (int64_t)sizeof(*bp),
                                         (uint8_t *)pout_p, (int64_t)(8 * sizeof(*pout_p)));
     if (brc != 0) return rt_awq_st_err(1, brc, AWQ_ERR_ARGS);
-    for (int i = 0; (mode == 1 || mode == 2) && i < np; ++i) {
-        if (!rt_awq_gidx_ok(f, igi[i], c0[i], nc[i], mode == 1)) {
-            AWQ_REJECT("ERR_INVALID_ARG", "%s", mode == 1 ? "AWQ_LOAD_SAFETENSORS_GPTQ: bad g_idx shape/dtype"
-                                 : "SYMGPTQ: invalid g_idx tensor");
-        }
-    }
+    if ((mode == 1 || mode == 2) &&
+        !w2ga_as_gidx_batch(AWQ_RECS(f), (const uint8_t *)igi, np * 4, (const uint8_t *)c0, np * 8,
+                            (const uint8_t *)nc, np * 8, np, mode == 1))
+        AWQ_REJECT("ERR_INVALID_ARG", "%s", mode == 1 ? "AWQ_LOAD_SAFETENSORS_GPTQ: bad g_idx shape/dtype"
+                             : "SYMGPTQ: invalid g_idx tensor");
     return true;
 }
 
@@ -672,7 +625,7 @@ static int rt_awq_finish(RtState *st, RtStState *s, uint64_t launches, bool ok, 
  * joined earlier scratch users in rt_awq_begin and drains its own work here, so no other stream
  * can overwrite queued repack input. Default-stream loads stay pipelined, except for sliced loads,
  * which count tensors only on success. */
-static int rt_awq_load_safetensors(RtState *st, int mode, char **a, int nargs,
+RT_NOINLINE static int rt_awq_load_safetensors(RtState *st, int mode, char **a, int nargs,
                                    char *errcode, char *errbuf, size_t errsz) {
     const char *verb = (mode == 3) ? "AWQ_LOAD_SAFETENSORS_AWQ_SLICED" : "AWQ_LOAD_SAFETENSORS";
     uint64_t launches = st->cuda_launches;
@@ -701,7 +654,7 @@ static int rt_awq_load_safetensors(RtState *st, int mode, char **a, int nargs,
     for (int i = 0; mode == 3 && i < np; ++i) {
         int idx[3] = {iw[i], iz[i], isc[i]};
         for (int k = 0; k < 3; ++k)
-            if (!rt_awq_storage(f, idx[k], k, false, r0[i], nr[i], c0[i], nc[i], &sl_pl[i][k]))
+            if (w2ga_as_storage_at(AWQ_RECS(f), idx[k], k, 0, r0[i], nr[i], c0[i], nc[i], AWQ_OUT(sl_pl[i][k])))
                 AWQ_FAIL("ERR_INVALID_ARG", "AWQ_LOAD_SAFETENSORS_AWQ_SLICED: shard offset overflow");
     }
     if (!rt_awq_begin(st, s, mode == 3, verb, AWQ_ERR_ARGS) ||
@@ -870,7 +823,7 @@ static bool rt_awq_sym_read_row(const RtStShard *sh, int64_t base_off, int64_t g
 /* Validates symmetric GPTQ qzeros == 0x77777777 (z = 7 + 1 = 8) first, then identity g_idx
  * (preserving ERR_IO on truncated g_idx shards), transposes scales to W4T [nr, G] f32, and
  * uploads/repacks qweight slice [c0/8..+nc/8, r0..+nr] into W4T L3 packed at (dst_pk, row_off). */
-static bool rt_awq_sym_exec_proj(RtState *st, RtStState *s, const RtStFile *f, int iw, int iz,
+RT_NOINLINE static bool rt_awq_sym_exec_proj(RtState *st, RtStState *s, const RtStFile *f, int iw, int iz,
                                  int isc, int igi, uint64_t r0, uint64_t nr, uint64_t c0,
                                  uint64_t nc, float *dst_sc, CUdeviceptr dst_pk, uint32_t row_off,
                                  char *errcode, char *errbuf, size_t errsz) {
@@ -880,55 +833,32 @@ static bool rt_awq_sym_exec_proj(RtState *st, RtStState *s, const RtStFile *f, i
     const RtStShard *shs = &f->shards[ts->shard];
     const RtStTensor *tg = igi >= 0 ? &f->tensors[igi] : NULL;
     const RtStShard *shg = tg ? &f->shards[tg->shard] : NULL;
-    int64_t meta4[16] = {
-        (int64_t)tw->shape[1], rt_st_dtypes[tw->dtype].size, (int64_t)shw->data_off, (int64_t)tw->begin,
-        (int64_t)tz->shape[1], rt_st_dtypes[tz->dtype].size, (int64_t)shz->data_off, (int64_t)tz->begin,
-        (int64_t)ts->shape[1], rt_st_dtypes[ts->dtype].size, (int64_t)shs->data_off, (int64_t)ts->begin,
-        tg != NULL, shg ? (int64_t)shg->data_off : 0, tg ? (int64_t)tg->begin : 0, 0
-    };
-    int64_t sl_in[4] = {(int64_t)r0, (int64_t)nr, (int64_t)c0, (int64_t)nc};
-    W2gAwqOut pl[4] = {0}, rp = {0};
-    int64_t em = w2ga_as_sym_proj_plans(AWQ_IN(meta4), AWQ_IN(sl_in), AWQ_OUT(pl));
+    int64_t plbuf[52] = {0}; W2gAwqOut *pl = (W2gAwqOut *)plbuf, rp = {0};
+    int64_t em = w2ga_as_sym_plans_at(AWQ_RECS(f), iw, iz, isc, igi, r0, nr, c0, nc, (uint8_t *)pl, 256, (uint8_t *)plbuf + 256, 160);
     if (!rt_st_check_size(shz, AWQ_ERR_ARGS)) return false;
     if (em < 0 || (em & 2)) AWQ_REJECT("ERR_INVALID_ARG", "SYMGPTQ: qzeros size overflow");
     uint8_t *hbuf = (uint8_t *)malloc((size_t)(pl[3].v7 ? pl[3].v7 : 1));
     if (!hbuf) AWQ_REJECT("ERR_OOM", "SYMGPTQ: host row scratch OOM");
+    const RtStShard *sh[4] = {shw, shz, shs, shg};
+    int64_t *work = plbuf + 32; memset(work, 0, 80); work[3] = em;
     bool ok = true;
-    for (int64_t g = 0; ok && g < pl[1].v4; ++g) {
-        ok = rt_awq_sym_read_row(shz, pl[1].v3, g, pl[1].v0, pl[1].v2, pl[1].v1, hbuf, "qzeros", AWQ_ERR_ARGS);
-        int64_t bad = ok ? w2ga_as_check_sym_qzeros(hbuf, pl[1].v1, pl[1].v6) : -1;
-        if (bad >= 0) {
-            uint32_t zv = 0;
-            memcpy(&zv, hbuf + (size_t)bad * 4u, 4u);
-            RT_AWQ_ERR("ERR_INVALID_ARG", "SYMGPTQ: non-symmetric qzeros 0x%08x (expected 0x77777777)", zv);
-            ok = false;
+    for (int64_t op; ok && (op = w2ga_as_sym_row_step(AWQ_RECS(f), (const uint8_t *)pl, 256, (uint8_t *)work, 80,
+                                                       hbuf, pl[3].v7 ? pl[3].v7 : 1, (uint8_t *)dst_sc,
+                                                       (int64_t)(nr * (uint64_t)pl[2].v4 * 4u), igi, c0, nc, nr)) != 0;) {
+        if (op > 0) {
+            ok = op == 2 ? rt_st_check_size(sh[work[4]], AWQ_ERR_ARGS)
+                         : rt_awq_sym_read_row(sh[work[4]], work[5], work[6], work[7], work[8], work[9], hbuf,
+                                               work[4] == 1 ? "qzeros" : work[4] == 3 ? "g_idx" : "scales",
+                                               AWQ_ERR_ARGS);
+            continue;
         }
-    }
-    if (ok && tg) {
-        if (!rt_st_check_size(shg, AWQ_ERR_ARGS)) ok = false;
-        else if (!rt_awq_gidx_ok(f, igi, c0, nc, false) || (em & 8)) {
-            RT_AWQ_ERR("ERR_INVALID_ARG", "SYMGPTQ: invalid g_idx tensor");
-            ok = false;
-        } else if ((ok = rt_awq_sym_read_row(shg, pl[3].v3, 0, 0, 0, pl[3].v1, hbuf, "g_idx", AWQ_ERR_ARGS)) &&
-                   w2ga_as_check_sym_gidx(hbuf, pl[3].v1, (int64_t)c0, (int64_t)nc) != 0) {
-            RT_AWQ_ERR("ERR_INVALID_ARG", "SYMGPTQ: desc_act / non-identity g_idx not supported");
-            ok = false;
-        }
-    }
-    if (ok && !rt_st_check_size(shs, AWQ_ERR_ARGS)) ok = false;
-    else if (ok && (em & 4)) {
-        RT_AWQ_ERR("ERR_INVALID_ARG", "SYMGPTQ: scales size overflow");
+        static const char *const k_why[6] = {"", "", "SYMGPTQ: invalid g_idx tensor",
+            "SYMGPTQ: desc_act / non-identity g_idx not supported", "SYMGPTQ: scales size overflow",
+            "SYMGPTQ: non-finite scale"};
+        if (op == -1) RT_AWQ_ERR("ERR_INVALID_ARG", "SYMGPTQ: non-symmetric qzeros 0x%08x (expected 0x77777777)",
+                                 (unsigned)work[4]);
+        else RT_AWQ_ERR("ERR_INVALID_ARG", "%s", k_why[-op >= 2 && -op <= 5 ? -op : 2]);
         ok = false;
-    }
-    int rts = rt_st_dtypes[ts->dtype].rt;
-    int64_t ng = pl[2].v4, dst_bytes = (int64_t)(nr * (uint64_t)ng * 4u);
-    for (int64_t g = 0; ok && g < ng; ++g) {
-        W2gAwqIn ti = {.p0 = (int64_t)nr, ng, g, rts};
-        ok = rt_awq_sym_read_row(shs, pl[2].v3, g, pl[2].v0, pl[2].v2, pl[2].v1, hbuf, "scales", AWQ_ERR_ARGS);
-        if (ok && w2ga_as_transpose_scales_row(hbuf, pl[2].v1, (uint8_t *)dst_sc, dst_bytes, AWQ_IN(ti)) != 0) {
-            RT_AWQ_ERR("ERR_INVALID_ARG", "SYMGPTQ: non-finite scale");
-            ok = false;
-        }
     }
     free(hbuf);
     if (!ok) return false;
@@ -954,19 +884,17 @@ static bool rt_awq_symgptq_lookup(const RtStFile *f, const char *pfx, uint64_t e
                                   uint64_t exp_k, int *iw, int *iz, int *isc, int *igi,
                                   uint64_t *out_n, uint64_t *out_k, char *errcode, char *errbuf, size_t errsz) {
     if (!rt_awq_st_lookup_triplet(f, pfx, true, iw, iz, isc, igi, AWQ_ERR_ARGS)) return false;
-    W2gAwqStMeta stm = w2ga_pack_st_meta(&f->tensors[*iw], &f->tensors[*iz], &f->tensors[*isc]);
-    W2gAwqIn stin = {.p0 = 1, 0, 0, 0, 0, 0, (int64_t)exp_n, (int64_t)exp_k};
-    W2gAwqOut sto = {0};
-    if (w2ga_as_st_proj_check(AWQ_IN(stm), AWQ_IN(stin), AWQ_OUT(sto)) != 0)
+    W2gAwqOut sto[4] = {0};
+    if (w2ga_as_sym_check_at(AWQ_RECS(f), *iw, *iz, *isc, exp_n, exp_k, AWQ_OUT(sto[0]), (uint8_t *)(sto + 1), 192) != 0)
         AWQ_REJECT("ERR_INVALID_ARG", "SYMGPTQ: bad rank/dtype/shape for %.200s", pfx);
-    *out_n = (uint64_t)sto.v0;
-    *out_k = (uint64_t)sto.v1;
+    *out_n = (uint64_t)sto[0].v0;
+    *out_k = (uint64_t)sto[0].v1;
     return true;
 }
 
 /* AWQ_LOAD_SYMGPTQ_W4 fid packed scales tok1 [tok2 ...]:
  * Repacks 1..8 sliced symmetric GPTQ projections into W4T L3 packed + [N_tot, K/128] f32. */
-static int rt_awq_load_symgptq_w4(RtState *st, char **a, int nargs, char *errcode, char *errbuf, size_t errsz) {
+RT_NOINLINE static int rt_awq_load_symgptq_w4(RtState *st, char **a, int nargs, char *errcode, char *errbuf, size_t errsz) {
     RtStState *s = NULL;
     RtStFile *f = NULL;
     if (!rt_awq_st_enter(st, "AWQ_LOAD_SYMGPTQ_W4", true, (nargs >= 4) ? a[0] : NULL, &s, &f, AWQ_ERR_ARGS))
@@ -1006,7 +934,7 @@ static int rt_awq_load_symgptq_w4(RtState *st, char **a, int nargs, char *errcod
 
 /* AWQ_LOAD_SYMGPTQ_MOE_W4 fid layer E e0 I i0 I_full D gu_p gu_s dn_p dn_s:
  * Repacks E symmetric GPTQ experts e0..e0+E-1 of one Qwen3-MoE layer into Q3 W4T layout. */
-static int rt_awq_load_symgptq_moe_w4(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
+RT_NOINLINE static int rt_awq_load_symgptq_moe_w4(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
     RtStState *s = NULL;
     RtStFile *f = NULL;
     if (!rt_awq_st_enter(st, "AWQ_LOAD_SYMGPTQ_MOE_W4", true, a[0], &s, &f, AWQ_ERR_ARGS)) return -1;

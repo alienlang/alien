@@ -627,6 +627,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   `io_uring`, and `acr-net-splice` returns `nil`. Three socket suites written for the Linux reactor join the Windows
   live suite. On Apple, which has no `splice` either, `acr-net-splice` of zero bytes now returns `nil` instead of `0`, and
   no call opens a pipe first.
+- **ANN and AWQ loaders in Typed Alien-S:** ANN creation, training checks, growth, index writing and load
+  materialization use Typed Alien-S leaves, with index writing, load materialization and symmetric AWQ rows running as the three sealed step programs, and the AWQ and GPTQ loaders read safetensors records where
+  they live instead of packing copies in C. C keeps files, allocation, threads, handles and driver calls. A
+  parent-digest test covers damaged and truncated indexes, failing allocations and I/O, and a failing mock
+  CUDA driver, with no change to file images, errors or driver call order, apart from ANN_SAVE on a damaged HNSW index, which now reports an error instead of writing from bad levels.
 - **Hopper `sm_90a` WGMMA grouped GEMM serpentine swizzle, TMA L2 hints, FA3 hoist, and FP8 autotune:**
   Added serpentine (zigzag) `GROUP_M=16` N-tile swizzle, TMA `.L2::cache_hint` (`evict_last` for A,
   `evict_normal` for B via `wgmma_isa/tma-l2`), fast shift/mask decoding for `gmr in {8, 16}`, and
