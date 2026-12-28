@@ -1,0 +1,383 @@
+#!/usr/bin/env alien-run
+;;; tests/otel/w6_loadgen_test.aln -- The W6 load generator against a recording Pure Alien loopback server.
+;;; The server (w6_loadgen_server.aln) keeps every fault socket open, so a client that only fails when a server
+;;; hangs up cannot pass here. Planted faults in copies of the client prove the checks catch a dying actor, a
+;;; skipped request, a wrong percentile, and a missing status check, and two runner runs in a scratch tree
+;;; prove the published client metadata and the request-count check.
+;;; usage: alien-run --lib-dir lib tests/otel/w6_loadgen_test.aln
+
+(import otel_test_kit :only (run-cmd check has-sub-p which-path trim-nl))
+(import str :as s)
+(import sh :as sh)
+
+;; Built programs and the client source every planted fault starts from.
+(struct Kit (dir str) (server str) (loadgen str) (source str))
+
+;; One finished trial: both exits, the client's output and wall time, its port, and the recorded wires.
+(struct Case (rc i64) (srv-rc i64) (ms i64) (port str) (out str) (err str) (records (list str)))
+
+;; Count non-overlapping occurrences of needle in txt from i.
+(def- count-occ ((txt str) (needle str) (i i64) (acc i64)) -> i64
+  (let ((p (string-find txt needle i)))
+    (if (fx< p 0) acc (count-occ txt needle (fx+ p (len needle)) (fx+ acc 1)))))
+
+;; Requests recorded on one connection.
+(def- record-reqs ((record str)) -> i64
+  (count-occ record "GET /bench HTTP/1.1\r\n" 0 0))
+
+;; True when every record holds exactly want requests.
+(def- records-count-p ((records (list str)) (want i64)) -> bool
+  (and (pairp records)
+       (fx= (record-reqs (car records)) want)
+       (or (null (cdr records)) (records-count-p (cdr records) want))))
+
+;; Value of key= in a RESULT line, or "" when the key is absent.
+(def- field ((out str) (key str)) -> str
+  (let ((p (string-find out (cat key "=") 0)))
+    (if (fx< p 0)
+      ""
+      (let* ((v0 (fx+ p (fx+ (len key) 1)))
+             (sp (string-find out " " v0))
+             (nl (string-find out "\n" v0))
+             (v1 (cond ((and (fx>= sp 0) (or (fx< nl 0) (fx< sp nl))) sp)
+                       ((fx>= nl 0) nl)
+                       (t (len out)))))
+        (sub out v0 v1)))))
+
+;; An integer RESULT field, or -1 when it is missing.
+(def- field-i64 ((out str) (key str)) -> i64
+  (let ((v (field out key)))
+    (if (fx= (len v) 0) -1 (int v))))
+
+;; A decimal RESULT field, or -1 when it is missing.
+(def- field-f64 ((out str) (key str)) -> f64
+  (let ((v (field out key)))
+    (if (fx= (len v) 0) -1.0 (f64 v))))
+
+;; True when a trial succeeded and its own numbers agree: the exact request count, a positive clock, ordered
+;; percentiles inside it, and a throughput that really is requests over elapsed time.
+(def- result-sane-p ((c Case) (reqs i64)) -> bool
+  (let* ((out (case-out c))
+         (elapsed (field-i64 out "elapsed_ns"))
+         (rps (field-f64 out "rps"))
+         (p50 (field-f64 out "p50_us"))
+         (p99 (field-f64 out "p99_us"))
+         (want-rps (if (fx> elapsed 0) (f64/ (f64* (f64 reqs) 1000000000.0) (f64 elapsed)) 0.0))
+         (rps-err (if (f64> rps want-rps) (f64- rps want-rps) (f64- want-rps rps))))
+    (and (fx= (case-rc c) 0) (fx= (case-srv-rc c) 0)
+         (has-sub-p out "RESULT workload=w6_loadgen ")
+         (fx= (field-i64 out "reqs") reqs)
+         (fx> elapsed 0)
+         (f64> p50 0.0) (not (f64< p99 p50))
+         (not (f64> (f64* p99 1000.0) (f64+ (f64 elapsed) 1000000.0)))
+         (not (f64> rps-err (f64+ 0.02 (f64* want-rps 0.01)))))))
+
+;; Short description of a trial, for the failure line of whichever check rejected it.
+(def- case-detail ((c Case)) -> str
+  (cat "rc=" (str (case-rc c)) " srv=" (str (case-srv-rc c)) " ms=" (str (case-ms c))
+       " out=" (trim-nl (case-out c)) " err=" (trim-nl (case-err c))
+       " recorded=" (str (record-reqs (if (pairp (case-records c)) (car (case-records c)) "")))))
+
+;; Read connection records i..n-1, using "" for one the server never wrote.
+(def- read-records ((prefix str) (i i64) (n i64) (acc (list str))) -> (list str) !fs-ro
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((path (cat prefix "." (str i))))
+      (read-records prefix (fx+ i 1) n (cons (if (sh/file-p path) (read-file path) "") acc)))))
+
+;; Run one trial of bin against a fresh server in mode, bounded by timeouts on both sides so a hang becomes a
+;; failed check rather than a stuck suite. The server is always reaped, whatever the client did.
+(def- run-case ((k Kit) (name str) (mode str) (bin str) (clients i64) (reqs i64) (warmup i64) (expect i64))
+  -> Case (!io !fs !exec)
+  (let* ((dir (cat (kit-dir k) "/" name))
+         (_m (run-cmd (list "mkdir" "-p" dir)))
+         (prefix (cat dir "/rec"))
+         (h (proc-spawn (list "timeout" "-s" "KILL" "25" (kit-server k) mode (str clients) prefix)))
+         (line (proc-read-line h))
+         (port (if (and (stringp line) (s/starts-with line "READY ")) (sub line 6 (len line)) "0"))
+         (t0 (sys-time-ns))
+         (r (run-cmd (list "timeout" "-s" "KILL" "15" bin port (str expect) (str clients) (str reqs) (str warmup))))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (srv-rc (proc-wait h)))
+    (make-case (nth 0 r) srv-rc ms port (nth 1 r) (nth 2 r) (read-records prefix 0 clients nil))))
+
+;; Compile src as an ACR program at out, returning the compiler result.
+(def- compile-acr ((src str) (out str)) -> (list any) (!io !exec)
+  (run-cmd (list "build/alien" "--acr" "--lib-dir" "lib" "-O2" "--file" src "--out-elf" out)))
+
+;; One expected request wire. The trace and span ids below were worked out from the trial definition, not
+;; copied from a run, so a client that invents its own traces cannot match them by construction.
+(def- expected-wire ((port str) (tid str) (sid str)) -> str
+  (cat "GET /bench HTTP/1.1\r\nHost: 127.0.0.1:" port "\r\ntraceparent: 00-" tid "-" sid
+       "-00\r\ntracestate: vendor=abc,congo=t61rcWkgMzE\r\nConnection: keep-alive\r\n\r\n"))
+
+;; The five wires, warmup first, that client 0 and client 1 each owe a two-client trial.
+(def- expected-connections ((port str)) -> (pair str str)
+  (cons
+    (cat (expected-wire port "4bf92f3477b34da69e3779b97f4a7c15" "00f067aa0ba90001")
+         (expected-wire port "4bf92f3477b34da63c6ef372fe94f82a" "00f067aa0ba90002")
+         (expected-wire port "4bf92f3477b34da6daa66d2c7ddf743f" "00f067aa0ba90003")
+         (expected-wire port "4bf92f3477b34da678dde6e5fd29f054" "00f067aa0ba90004")
+         (expected-wire port "4bf92f3477b34da61715609f7c746c69" "00f067aa0ba90005"))
+    (cat (expected-wire port "4bf92f3777b34da69e377ab97f4a7c15" "00f067aa0baa86a1")
+         (expected-wire port "4bf92f3777b34da63c6ef472fe94f82a" "00f067aa0baa86a2")
+         (expected-wire port "4bf92f3777b34da6daa66e2c7ddf743f" "00f067aa0baa86a3")
+         (expected-wire port "4bf92f3777b34da678dde7e5fd29f054" "00f067aa0baa86a4")
+         (expected-wire port "4bf92f3777b34da61715619f7c746c69" "00f067aa0baa86a5"))))
+
+;; Exact wires and exact counts. Accept order does not have to follow client order, so the two recordings may
+;; match either way round, but nothing else about them is negotiable.
+(def- test-exact ((k Kit) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((c (run-case k "exact" "ok" (kit-loadgen k) 2 3 2 1))
+         (want (expected-connections (case-port c)))
+         (a (nth 0 (case-records c))) (b (nth 1 (case-records c)))
+         (f1 (check "w6-loadgen-exact-request-wires"
+               (and (result-sane-p c 6)
+                    (or (and (equal a (car want)) (equal b (cdr want)))
+                        (and (equal a (cdr want)) (equal b (car want)))))
+               (case-detail c) fails))
+         (big (run-case k "counts" "ok" (kit-loadgen k) 4 50 5 1))
+         (f2 (check "w6-loadgen-exact-request-counts"
+               (and (result-sane-p big 200) (records-count-p (case-records big) 55))
+               (case-detail big) f1))
+         (off (run-case k "no-trace" "ok" (kit-loadgen k) 3 20 4 0)))
+    (check "w6-loadgen-without-traceparent-check"
+      (and (result-sane-p off 60) (records-count-p (case-records off) 24)) (case-detail off) f2)))
+
+;; How many of xs equal want.
+(def- count-eq ((xs (list i64)) (want i64) (acc i64)) -> i64
+  (if (null xs) acc (count-eq (cdr xs) want (fx+ acc (if (fx= (car xs) want) 1 0)))))
+
+;; One fault trial must fail cleanly and quickly while the server is still holding its sockets open.
+(def- expect-fault ((k Kit) (name str) (mode str) (clients i64) (reqs i64) (warmup i64) (max-ms i64) (fails i64))
+  -> i64 (!io !fs !exec)
+  (let ((c (run-case k name mode (kit-loadgen k) clients reqs warmup 1)))
+    (check (cat "w6-loadgen-fault-" name)
+      (and (fx= (case-rc c) 1) (fx= (case-srv-rc c) 0)
+           (has-sub-p (case-err c) "w6_loadgen FAIL:")
+           (fx< (string-find (case-out c) "RESULT " 0) 0)
+           (fx< (case-ms c) max-ms))
+      (case-detail c) fails)))
+
+;; Framing at the edges: responses arriving in pieces, each size cap accepted exactly, and each cap refused
+;; one byte past it or far past it. The huge cases would hang a client that read before it checked.
+(def- test-framing ((k Kit) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((split (run-case k "split" "split" (kit-loadgen k) 2 5 2 1))
+         (f1 (check "w6-loadgen-split-response-framing"
+               (and (result-sane-p split 10) (records-count-p (case-records split) 7))
+               (case-detail split) fails))
+         (hdr (run-case k "max-header" "max-header" (kit-loadgen k) 1 2 0 1))
+         (f2 (check "w6-loadgen-header-at-64kib"
+               (and (result-sane-p hdr 2) (records-count-p (case-records hdr) 2)) (case-detail hdr) f1))
+         (body (run-case k "max-body" "max-body" (kit-loadgen k) 1 1 0 1)))
+    (->> (check "w6-loadgen-body-at-16mib" (result-sane-p body 1) (case-detail body) f2)
+      (expect-fault k "header-over-64kib" "header-over" 1 2 0 5000)
+      (expect-fault k "body-over-16mib" "body-over" 1 2 0 5000)
+      (expect-fault k "huge-unfinished-header" "huge-header" 1 5 2 5000)
+      (expect-fault k "huge-declared-body" "huge-body" 2 5 2 5000))))
+
+;; Ordinary bad answers, each repeated by the server because the client asks again after a refused warmup.
+;; The measured status case warms up not at all, so only the timed phase's own check can refuse it.
+(def- test-faults ((k Kit) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((f0 (expect-fault k "bad-status" "status" 2 5 2 10000 fails))
+         (f1 (expect-fault k "bad-status-measured" "status" 2 5 0 10000 f0))
+         (f2 (expect-fault k "bad-traceparent" "bad-trace" 2 5 2 10000 f1))
+         (f3 (expect-fault k "same-span-id" "same-span" 2 5 2 10000 f2))
+         (f4 (expect-fault k "empty-body" "empty" 2 5 2 10000 f3))
+         (f5 (expect-fault k "closed-without-answer" "close" 2 5 2 10000 f4))
+         (usage (run-cmd (list "timeout" "-s" "KILL" "10" (kit-loadgen k)))))
+    (check "w6-loadgen-usage-without-arguments"
+      (and (fx= (nth 0 usage) 2) (has-sub-p (nth 2 usage) "Usage: w6_loadgen")) (nth 3 usage) f5)))
+
+;; True when the delay trial's percentiles describe the answers the server gave. Of 200 answers, 60 waited
+;; 15 ms, 8 waited 35 ms, and single answers waited 65 and 115 ms, so p99 has to land on that 65 ms answer:
+;; the maximum, the p90 band, arrival order, and a shifted clock all fall outside the range below.
+(def- delay-ok-p ((c Case)) -> bool
+  (and (result-sane-p c 200)
+       (records-count-p (case-records c) 200)
+       (f64< (field-f64 (case-out c) "p50_us") 5000.0)
+       (f64> (field-f64 (case-out c) "p99_us") 50000.0)
+       (f64< (field-f64 (case-out c) "p99_us") 95000.0)
+       (fx>= (field-i64 (case-out c) "elapsed_ns") 1200000000)))
+
+;; Replace old with new in src, refusing a needle that no longer exists so a planted fault can never quietly
+;; stop being planted.
+(def- planted-in ((src str) (old str) (new str)) -> str
+  (if (fx< (string-find src old 0) 0)
+    (error (cat "w6_loadgen_test: planted-fault needle is gone: " old))
+    (s/replace-all src old new)))
+
+;; Plant one fault in the client source.
+(def- planted ((k Kit) (old str) (new str)) -> str
+  (planted-in (kit-source k) old new))
+
+;; Build a client copy carrying one planted fault, returning its path or "" when it does not compile.
+(def- build-planted ((k Kit) (name str) (source str)) -> (pair str str) (!io !fs !exec)
+  (let* ((src (cat (kit-dir k) "/" name ".aln"))
+         (out (cat (kit-dir k) "/" name))
+         (_w (write-file src source))
+         (r (compile-acr src out)))
+    (if (fx= (nth 0 r) 0) (cons out "") (cons "" (nth 3 r)))))
+
+;; Build one planted client, run it in mode, and check its trial against ok.
+(def- planted-fault ((k Kit) (name str) (source str) (mode str) (clients i64) (reqs i64) (warmup i64)
+                     (ok (fn (Case) bool)) (fails i64)) -> i64 (!io !fs !exec)
+  (let ((built (build-planted k name source)))
+    (if (fx= (len (car built)) 0)
+      (check (cat "w6-loadgen-planted-" name) nil (cdr built) fails)
+      (let ((c (run-case k (cat name "-case") mode (car built) clients reqs warmup 1)))
+        (check (cat "w6-loadgen-planted-" name) (ok c) (case-detail c) fails)))))
+
+;; A client whose actor dies must say so and exit 1, whether the death came before the barrier or after it.
+;; The surviving clients still finish, which the recordings show.
+(def- test-death ((k Kit) (name str) (needle str) (kept i64) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((built (build-planted k name
+                  (planted k needle (cat needle "\n  (if (fx= c 1) (error \"planted client crash\") t)"))))
+         (bin (car built)))
+    (if (fx= (len bin) 0)
+      (check (cat "w6-loadgen-" name) nil (cdr built) fails)
+      (let* ((c (run-case k (cat name "-case") "ok" bin 3 20 5 1))
+             (counts (list (record-reqs (nth 0 (case-records c)))
+                           (record-reqs (nth 1 (case-records c)))
+                           (record-reqs (nth 2 (case-records c))))))
+        (check (cat "w6-loadgen-" name)
+          (and (fx= (case-rc c) 1) (fx= (case-srv-rc c) 0)
+               (has-sub-p (case-err c) "1 client actor(s) died or exited without reporting")
+               (fx< (string-find (case-out c) "RESULT " 0) 0)
+               (fx< (case-ms c) 10000)
+               (fx= (count-eq counts 25 0) 2)
+               (fx= (count-eq counts kept 0) 1))
+          (case-detail c) fails)))))
+
+;; Percentiles from a known distribution, then the faults that prove the checks have teeth: a skipped final
+;; request, percentiles read from the wrong ranks, a shifted clock, and missing status and span-id checks.
+(def- test-percentiles-and-faults ((k Kit) (fails i64)) -> i64 (!io !fs !exec)
+  (let ((delay (run-case k "delay" "delay" (kit-loadgen k) 1 200 0 1)))
+    (->> (check "w6-loadgen-percentiles-and-clock" (delay-ok-p delay) (case-detail delay) fails)
+      (planted-fault k "skipped-request"
+        (planted k "(if (fx>= r reqs)" "(if (fx>= r (fx- reqs 1))") "ok" 2 20 5
+        (lambda ((c Case)) -> bool
+          (and (fx= (case-rc c) 1)
+               (fx= (field-i64 (case-out c) "reqs") 38)
+               (has-sub-p (case-err c) "recorded 38 of 40 measured requests")
+               (not (records-count-p (case-records c) 25)))))
+      (planted-fault k "wrong-percentile"
+        (planted k "(p50 (if (fx> n 0) (i64-vec-ref flat (fx/ n 2)) 0))"
+                   "(p50 (if (fx> n 0) (i64-vec-ref flat (fx- n 1)) 0))") "delay" 1 200 0
+        (lambda ((c Case)) -> bool (and (fx= (case-rc c) 0) (not (delay-ok-p c)))))
+      (planted-fault k "p99-as-maximum"
+        (planted k "(fx/ (fx* n 99) 100)" "(fx- n 1)") "delay" 1 200 0
+        (lambda ((c Case)) -> bool (and (fx= (case-rc c) 0) (not (delay-ok-p c)))))
+      (planted-fault k "p99-as-p90"
+        (planted k "(fx/ (fx* n 99) 100)" "(fx/ (fx* n 90) 100)") "delay" 1 200 0
+        (lambda ((c Case)) -> bool (and (fx= (case-rc c) 0) (not (delay-ok-p c)))))
+      (planted-fault k "shifted-clock"
+        (planted k "(total-ns (if (fx<= elapsed 0) 1 elapsed))" "(total-ns (fx/ elapsed 2))") "delay" 1 200 0
+        (lambda ((c Case)) -> bool (and (fx= (case-rc c) 0) (not (delay-ok-p c)))))
+      (planted-fault k "missing-status-check"
+        (planted k "(fx= (resp-status resp) 200)" "(fx> (resp-status resp) 0)") "status" 2 5 2
+        (lambda ((c Case)) -> bool (fx= (case-rc c) 0)))
+      (planted-fault k "missing-span-id-check"
+        (planted k "(not (string-eq-at tp 36 sid))" "t") "same-span" 2 5 2
+        (lambda ((c Case)) -> bool (fx= (case-rc c) 0))))))
+
+;; Link the tools a stripped PATH may keep. Compilers and taskset stay out on purpose, so the runner has to
+;; measure Alien without them and cannot claim a pinning this host may not honour.
+(def- link-tools ((names (list str)) (dir str)) -> bool (!io !fs !exec)
+  (if (null names)
+    t
+    (let ((path (which-path (car names))))
+      (if (fx> (len path) 0) (run-cmd (list "ln" "-s" path (cat dir "/" (car names)))) nil)
+      (link-tools (cdr names) dir))))
+
+;; Build the scratch tree the runner runs in: this tree's bench/otel and toolchain, a real lib, and the
+;; stripped PATH. Hardlinks keep lib cheap where the filesystem allows them.
+(def- scratch-tree ((k Kit)) -> str (!io !fs !exec)
+  (let* ((root (let ((c (sh/cwd))) (if (stringp c) c ".")))
+         (fake (cat (kit-dir k) "/runner"))
+         (_m (run-cmd (list "mkdir" "-p" (cat fake "/bench") (cat fake "/binpath"))))
+         (_c (run-cmd (list "cp" "-r" (cat root "/bench/otel") (cat fake "/bench/"))))
+         (_b (run-cmd (list "ln" "-s" (cat root "/build") (cat fake "/build"))))
+         (linked (run-cmd (list "cp" "-al" (cat root "/lib") (cat fake "/lib")))))
+    (if (not (fx= (nth 0 linked) 0))
+      (progn (run-cmd (list "rm" "-rf" (cat fake "/lib")))
+             (run-cmd (list "cp" "-r" (cat root "/lib") (cat fake "/lib"))))
+      nil)
+    (link-tools '("sh" "env" "nice" "rm" "grep" "awk" "seq" "sleep" "cat" "mktemp" "nproc" "setsid" "stat")
+                (cat fake "/binpath"))
+    fake))
+
+;; Run W6 once in the scratch tree with a hostile ambient client width. The client copy in the tree decides
+;; what else the run proves, because the runner builds it there itself. The timeout sends TERM first and only
+;; kills five seconds later, so the runner's own trap gets to stop its server cleanly.
+(def- run-runner ((fake str) (out str)) -> (list any) (!io !exec)
+  (run-cmd (list "timeout" "-k" "5" "240" "env" (cat "PATH=" fake "/binpath")
+                 "ALIEN_ACR_WORKERS=7" "ALIEN_ACR_NURSERY_KB=16" "ALIEN_ACR_SIM_SEED=12345"
+                 "sh" "-c" "cd \"$1\" && shift && exec \"$@\"" "_" fake
+                 "build/alien-run" "--lib-dir" "lib" "bench/otel/run_bench.aln" "--"
+                 "--only" "W6" "--runs" "1" "--out-json" out)))
+
+;; The runner has to pin the client's workers and nursery and clear the simulator seed from both sides itself,
+;; name the client and its workers in the JSON, manage without a C++ compiler, and refuse a wrong count.
+(def- test-runner ((k Kit) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((fake (scratch-tree k))
+         (client (cat fake "/bench/otel/w6_loadgen.aln"))
+         (guard (planted k "(def xa-cli-main () -> i64 (!io !actors)"
+                  (cat "(def xa-cli-main () -> i64 (!io !fs-ro !actors)\n"
+                       "  (let ((env (read-file \"/proc/self/environ\")))\n"
+                       "    (if (or (fx< (string-find env \"ALIEN_ACR_WORKERS=4\" 0) 0)\n"
+                       "            (fx< (string-find env \"ALIEN_ACR_NURSERY_KB=8192\" 0) 0)\n"
+                       "            (fx>= (string-find env \"ALIEN_ACR_SIM_SEED=\" 0) 0))\n"
+                       "      (error \"the runner did not pin the client environment\") t))")))
+         (_w (write-file client guard))
+         (server (cat fake "/bench/otel/alien_w6_http.aln"))
+         (_ws (write-file server
+                (planted-in (read-file server) "(def xa-cli-main () -> i64 (!trace !io !actors)"
+                  (cat "(def xa-cli-main () -> i64 (!trace !io !fs-ro !actors)\n"
+                       "  (let ((env (read-file \"/proc/self/environ\")))\n"
+                       "    (if (or (fx< (string-find env \"ALIEN_ACR_WORKERS=4\" 0) 0)\n"
+                       "            (fx>= (string-find env \"ALIEN_ACR_SIM_SEED=\" 0) 0))\n"
+                       "      (error \"the runner did not pin the server environment\") t))"))))
+         (good (run-runner fake "out.json"))
+         (json (if (sh/file-p (cat fake "/out.json")) (read-file (cat fake "/out.json")) ""))
+         (f1 (check "w6-runner-pins-and-names-the-client"
+               (and (fx= (nth 0 good) 0)
+                    (has-sub-p (nth 1 good) "[SKIP] W6 C++: g++ not found")
+                    (has-sub-p json "\"client\":\"w6_loadgen.aln\"")
+                    (has-sub-p json "\"client_workers\":4")
+                    (has-sub-p json "\"reqs_per_trial\":40000")
+                    (has-sub-p json "\"cpp\":\"skipped\""))
+               (cat (nth 3 good) " json=" json) fails))
+         (_w2 (write-file client (planted k "reqs=\" (str n)" "reqs=1\" \"\"")))
+         (bad (run-runner fake "bad.json")))
+    (check "w6-runner-rejects-wrong-request-count"
+      (and (not (fx= (nth 0 bad) 0))
+           (has-sub-p (nth 3 bad) "load generator reported reqs=1, expected 40000")
+           (not (sh/file-p (cat fake "/bad.json"))))
+      (nth 3 bad) f1)))
+
+;; Entry point: build the real client and server once, then run every group. A build failure stops here,
+;; since trials against a missing program would only repeat the same news.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((dir (trim-nl (nth 1 (run-cmd (list "mktemp" "-d")))))
+         (server (cat dir "/w6_loadgen_server"))
+         (loadgen (cat dir "/w6_loadgen"))
+         (a (compile-acr "tests/otel/w6_loadgen_server.aln" server))
+         (b (compile-acr "bench/otel/w6_loadgen.aln" loadgen)))
+    (if (or (not (fx= (nth 0 a) 0)) (not (fx= (nth 0 b) 0)))
+      (progn
+        (print (cat "[FAIL] w6-loadgen-build: " (nth 3 a) (nth 3 b)))
+        (run-cmd (list "rm" "-rf" dir))
+        1)
+      (let* ((k (make-kit dir server loadgen (read-file "bench/otel/w6_loadgen.aln")))
+             (f1 (test-exact k 0))
+             (f2 (test-framing k f1))
+             (f3 (test-faults k f2))
+             (f4 (test-death k "actor-death-before-barrier" "(recv-match ('start t))" 0 f3))
+             (f5 (test-death k "actor-death-after-barrier" "(recv-match ('go t))" 5 f4))
+             (f6 (test-percentiles-and-faults k f5))
+             (fails (test-runner k f6)))
+        (run-cmd (list "rm" "-rf" dir))
+        (if (fx= fails 0)
+          (progn (print "[OK] w6_loadgen_test") 0)
+          (progn (print (cat "[FAIL] w6_loadgen_test: " (str fails) " check(s) failed")) 1))))))

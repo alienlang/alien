@@ -2193,6 +2193,7 @@
       (xrt-aln-script repo "tests/otel/otel_wave3_sdk_test.aln" nil) env-s wd 180)
     (xrt-cmd-job "otel-wave4-grpc" ""
       (xrt-aln-script repo "tests/otel/otlp_grpc_test.aln" nil) env-s wd 180)
+    (xrt-cmd-job "otel-w6-loadgen" "" (xrt-aln-script repo "tests/otel/w6_loadgen_test.aln" nil) env-s wd 600)
     (xrt-cmd-job "pgo-profile-suite" ""
       (xrt-aln-script repo "tests/pgo/run_pgo_tests.aln" nil) env-s wd 300)
     (xrt-cmd-job "check-test-hygiene" "" (xrt-aln-script repo "tools/scripts/check-test-hygiene.aln" nil) env-s wd nil)

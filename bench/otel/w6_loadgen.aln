@@ -1,0 +1,609 @@
+;;; bench/otel/w6_loadgen.aln -- Shared high-speed HTTP/1.1 keep-alive + W3C traceparent load generator
+;;; Drives Alien ACR HTTP, C++ POSIX HTTP/1.1, and Go net/http servers with identical loopback traffic.
+;;; Usage: w6_loadgen <port> <expect_tp:0|1> [clients=16] [reqs_per_client=2500] [warmup=200]
+;;; Compile with: build/alien --acr --lib-dir lib -O2 --file bench/otel/w6_loadgen.aln --out-elf w6_loadgen
+
+(import acr_net :as net)
+
+(export xa-cli-main)
+
+;; ---------------------------------------------------------------------------
+;; Exact C-Library Number Syntax For Arguments, Status Codes, and Lengths
+;; ---------------------------------------------------------------------------
+
+;; Narrow an exact integer that the caller has already bounded to the fixnum range.
+(def- fx-of ((x int)) -> i64
+  (if (fixnump x) x 0))
+
+;; True for the bytes the C locale calls whitespace.
+(def- c-ws-p ((b i64)) -> bool
+  (or (fx= b 32) (and (fx>= b 9) (fx<= b 13))))
+
+;; Skip C whitespace starting at i, stopping at n.
+(def- skip-c-ws ((txt str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (c-ws-p (byte txt i)))
+    (skip-c-ws txt (fx+ i 1) n)
+    i))
+
+;; Scan decimal digits into a magnitude. Accumulation stops once the value is past limit, so a long run of digits
+;; stays cheap while the caller still sees that it overflowed.
+(def- scan-magnitude ((txt str) (i i64) (n i64) (acc int) (limit int)) -> int
+  (if (fx>= i n)
+    acc
+    (let ((b (byte txt i)))
+      (if (and (fx>= b 48) (fx<= b 57))
+        (scan-magnitude txt (fx+ i 1) n (if (> acc limit) acc (+ (* acc 10) (fx- b 48))) limit)
+        acc))))
+
+;; Split an optional sign off txt at i, returning (negative . first-byte-after-the-sign).
+(def- scan-sign ((txt str) (i i64) (n i64)) -> (pair bool i64)
+  (let ((j (skip-c-ws txt i n)))
+    (cond
+      ((and (fx< j n) (fx= (byte txt j) 45)) (cons t (fx+ j 1)))
+      ((and (fx< j n) (fx= (byte txt j) 43)) (cons nil (fx+ j 1)))
+      (t (cons nil j)))))
+
+;; Parse like atoi: strtol clamping at the 64-bit long bounds, then a wrapping cast to 32-bit int. No digits
+;; means zero, and trailing junk is ignored.
+(def- parse-c-int ((txt str) (i i64)) -> i64
+  (let* ((n (len txt))
+         (sg (scan-sign txt i n))
+         (neg (car sg))
+         (mag (scan-magnitude txt (cdr sg) n 0 9223372036854775808))
+         (val (cond
+                ((and (not neg) (> mag 9223372036854775807)) 9223372036854775807)
+                ((and neg (> mag 9223372036854775808)) -9223372036854775808)
+                (neg (- 0 mag))
+                (t mag)))
+         (r (mod val 4294967296)))
+    (fx-of (if (>= r 2147483648) (- r 4294967296) r))))
+
+;; Parse like strtoull with base 10: overflow clamps to 2^64 - 1 whatever the sign, and an in-range negative
+;; value wraps modulo 2^64.
+(def- parse-c-u64 ((txt str) (i i64)) -> int
+  (let* ((n (len txt))
+         (sg (scan-sign txt i n))
+         (mag (scan-magnitude txt (cdr sg) n 0 18446744073709551615)))
+    (cond
+      ((> mag 18446744073709551615) 18446744073709551615)
+      ((car sg) (mod (- 0 mag) 18446744073709551616))
+      (t mag))))
+
+;; ---------------------------------------------------------------------------
+;; HTTP/1.1 Response Framing On One Keep-Alive Socket
+;; ---------------------------------------------------------------------------
+
+;; One read outcome. The buffer and offset carry the socket state into the next request even on failure, so a
+;; failed warmup leaves exactly the bytes the measured phase should see.
+(struct Resp (ok bool) (buf str) (off i64) (status i64) (body-len i64) (tp str))
+
+;; Header fields the load generator cares about: the last content-length and the last traceparent byte range.
+(struct Hdrs (content-len int) (tp-start i64) (tp-end i64))
+
+;; Largest response header block accepted, counting the closing CRLFCRLF. The measured servers send a few
+;; hundred bytes, so 64 KiB leaves ample room while keeping a hostile or broken header cheap to refuse.
+(def- max-header-bytes () -> i64 65536)
+
+;; Largest declared response body accepted. This stays well below the string limit, and the client checks it
+;; from the header alone, so an oversized body fails closed without reading or allocating any of it.
+(def- max-body-bytes () -> i64 16777216)
+
+;; Lowercase one ASCII byte, leaving every other byte alone.
+(def- lower-byte ((b i64)) -> i64
+  (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+
+;; True when txt at pos spells the lowercase literal lit, ignoring ASCII case.
+(def- hdr-name-eq ((txt str) (pos i64) (lit str) (i i64)) -> bool
+  (or (fx>= i (len lit))
+      (and (fx= (lower-byte (byte txt (fx+ pos i))) (byte lit i))
+           (hdr-name-eq txt pos lit (fx+ i 1)))))
+
+;; Advance i past spaces and tabs, stopping at nl.
+(def- trim-value-start ((buf str) (i i64) (nl i64)) -> i64
+  (if (and (fx< i nl) (or (fx= (byte buf i) 32) (fx= (byte buf i) 9)))
+    (trim-value-start buf (fx+ i 1) nl)
+    i))
+
+;; Pull end back past spaces and tabs, stopping at start.
+(def- trim-value-end ((buf str) (start i64) (end i64)) -> i64
+  (if (and (fx> end start) (or (fx= (byte buf (fx- end 1)) 32) (fx= (byte buf (fx- end 1)) 9)))
+    (trim-value-end buf start (fx- end 1))
+    end))
+
+;; Walk header lines in buf[pos..hdr-end). A repeated field replaces the earlier one, a line without a colon
+;; before its end is skipped, and the content-length digits may run on from the trimmed value start.
+(def- parse-headers ((buf str) (pos i64) (hdr-end i64) (cl int) (tp-start i64) (tp-end i64)) -> Hdrs
+  (if (fx>= pos hdr-end)
+    (make-hdrs cl tp-start tp-end)
+    (let ((nl (string-find buf "\r\n" pos)))
+      (if (or (fx< nl 0) (fx> nl hdr-end))
+        (make-hdrs cl tp-start tp-end)
+        (let ((colon (bytes-find-byte buf pos 58)))
+          (if (or (fx< colon 0) (fx>= colon nl))
+            (parse-headers buf (fx+ nl 2) hdr-end cl tp-start tp-end)
+            (let* ((klen (fx- colon pos))
+                   (vstart (trim-value-start buf (fx+ colon 1) nl))
+                   (vend (trim-value-end buf vstart nl)))
+              (cond
+                ((and (fx= klen 14) (hdr-name-eq buf pos "content-length" 0))
+                 (parse-headers buf (fx+ nl 2) hdr-end (parse-c-u64 buf vstart) tp-start tp-end))
+                ((and (fx= klen 11) (hdr-name-eq buf pos "traceparent" 0))
+                 (parse-headers buf (fx+ nl 2) hdr-end cl vstart vend))
+                (t (parse-headers buf (fx+ nl 2) hdr-end cl tp-start tp-end))))))))))
+
+;; Append one socket read to buf, or report failure with buf untouched. An empty buffer takes the chunk as it
+;; is, which is the common case when a whole response arrives at once.
+(def- recv-more ((fd i64) (buf str)) -> (pair bool str) !io
+  (let ((chunk (net/acr-tcp-read-opt fd 4096 -1)))
+    (if (or (null chunk) (fx= (len chunk) 0))
+      (cons nil buf)
+      (cons t (if (fx= (len buf) 0) chunk (cat buf chunk))))))
+
+;; Read until buf holds a complete header block at or after off, returning (header-end . buf) or (-1 . buf).
+;; scan resumes three bytes before the previous end, since only a terminator that straddles the new chunk can
+;; start earlier. That keeps the search linear, and the size cap refuses an unfinished header as soon as the
+;; buffered bytes reach it rather than reading a broken server's whole flood.
+(def- read-until-header ((fd i64) (buf str) (off i64) (scan i64)) -> (pair i64 str) !io
+  (let ((hdr-end (string-find buf "\r\n\r\n" scan)))
+    (cond
+      ((fx>= hdr-end 0)
+       (cons (if (fx<= (fx+ (fx- hdr-end off) 4) (max-header-bytes)) hdr-end -1) buf))
+      ((fx>= (fx- (len buf) off) (max-header-bytes)) (cons -1 buf))
+      (t (let ((r (recv-more fd buf)))
+           (if (car r)
+             (read-until-header fd (cdr r) off (if (fx> (fx- (len buf) 3) off) (fx- (len buf) 3) off))
+             (cons -1 (cdr r))))))))
+
+;; Read body chunks until have reaches want, joining them once at the end so a long body in many socket reads
+;; costs one copy rather than one per read.
+(def- read-body-chunks ((fd i64) (buf str) (want i64) (have i64) (chunks (list str))) -> (pair bool str) !io
+  (if (fx>= have want)
+    (cons t (bytes-concat (cons buf (reverse chunks))))
+    (let ((chunk (net/acr-tcp-read-opt fd 4096 -1)))
+      (if (or (null chunk) (fx= (len chunk) 0))
+        (cons nil (bytes-concat (cons buf (reverse chunks))))
+        (read-body-chunks fd buf want (fx+ have (len chunk)) (cons chunk chunks))))))
+
+;; Read until buf holds at least want bytes.
+(def- read-at-least ((fd i64) (buf str) (want i64)) -> (pair bool str) !io
+  (if (fx>= (len buf) want)
+    (cons t buf)
+    (read-body-chunks fd buf want (len buf) nil)))
+
+;; Build a failed response that keeps buf and off for the next attempt.
+(def- resp-fail ((buf str) (off i64) (status i64) (tp str)) -> Resp
+  (make-resp nil buf off status 0 tp))
+
+;; Finish a response whose header block ends at hdr-end: status from the first space, then the exact
+;; content-length body. A declared body past the cap fails closed from the header alone, so its bytes are
+;; never read and a length too large to address cannot wrap either.
+(def- finish-response ((fd i64) (buf str) (off i64) (hdr-end i64)) -> Resp !io
+  (let ((sp1 (bytes-find-byte buf off 32)))
+    (if (or (fx< sp1 0) (fx>= sp1 hdr-end))
+      (resp-fail buf off 0 "")
+      (let* ((status (parse-c-int buf (fx+ sp1 1)))
+             (line (string-find buf "\r\n" off)))
+        (if (fx< line 0)
+          (resp-fail buf off status "")
+          (let* ((h (parse-headers buf (fx+ line 2) hdr-end 0 -1 -1))
+                 (cl (hdrs-content-len h))
+                 (tp (if (fx>= (hdrs-tp-start h) 0) (sub buf (hdrs-tp-start h) (hdrs-tp-end h)) ""))
+                 (body-start (fx+ hdr-end 4)))
+            (if (> cl (max-body-bytes))
+              (resp-fail buf off status tp)
+              (let* ((need (fx+ body-start (fx-of cl)))
+                     (r (read-at-least fd buf need))
+                     (full (cdr r)))
+                (cond
+                  ((not (car r)) (resp-fail full off status tp))
+                  ((fx= need (len full)) (make-resp t "" 0 status (fx-of cl) tp))
+                  ((fx> need 4096) (make-resp t (sub full need (len full)) 0 status (fx-of cl) tp))
+                  (t (make-resp t full need status (fx-of cl) tp)))))))))))
+
+;; Read one HTTP response from fd, resuming from the buffered bytes in buf at off.
+(def- read-http-response ((fd i64) (buf str) (off i64)) -> Resp !io
+  (let ((r (read-until-header fd buf off off)))
+    (if (fx>= (car r) 0)
+      (finish-response fd (cdr r) off (car r))
+      (resp-fail (cdr r) off 0 ""))))
+
+;; True when every byte of wire reached the socket.
+(def- send-all ((fd i64) (wire str)) -> bool !io
+  (let ((n (net/acr-tcp-write-opt fd wire -1)))
+    (and (not (null n)) (fx= n (len wire)))))
+
+;; Connect to loopback, retrying 50 times with 10 ms between attempts, or return -1. The port wraps to 16 bits
+;; the way a socket address holds it, and the runtime sets TCP_NODELAY on the socket.
+(def- connect-loopback ((port i64) (attempt i64)) -> i64 (!io !actors)
+  (if (fx>= attempt 50)
+    -1
+    (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" (fxand port 65535) -1)))
+      (if (not (null fd))
+        fd
+        (progn (recv-timeout 10) (connect-loopback port (fx+ attempt 1)))))))
+
+;; ---------------------------------------------------------------------------
+;; Prebuilt Requests: One Deterministic Trace Per Client and Request
+;; ---------------------------------------------------------------------------
+
+;; Everything one client sends and checks, built before warmup so the timed phase allocates no requests.
+(struct Work (wires (vec str)) (tids (vec str)) (sids (vec str)))
+
+;; Push the hex digits of x from shift down onto sb.
+(def- hex16-loop ((x int) (shift i64) (sb !strbuf)) -> str
+  (if (fx< shift 0)
+    (strbuf-to-str sb)
+    (hex16-loop x (fx- shift 4)
+      (strbuf-push-byte! sb (byte "0123456789abcdef" (fx-of (u64-and (u64-shr x shift) 15)))))))
+
+;; Format a 64-bit value as 16 lowercase hex digits.
+(def- hex16 ((x int)) -> str
+  (hex16-loop x 60 (strbuf-new 16)))
+
+;; Build requests r..total-1 for client c. The trace id mixes the client into both halves, the low half steps
+;; by 0x9e3779b97f4a7c15 per request and never stays zero, and span ids count up from a fixed base.
+(def- build-work ((port i64) (c i64) (r i64) (total i64) (wires (!vec str)) (tids (!vec str)) (sids (!vec str))) -> Work
+  (if (fx>= r total)
+    (make-work wires tids sids)
+    (let* ((hi (u64-xor 5474458728733560230 (u64-shl (fx+ c 1) 32)))
+           (lo0 (u64+ (u64-shl c 40) (u64* (fx+ r 1) 11400714819323198485)))
+           (lo (if (u64= lo0 0) 1 lo0))
+           (tid (cat (hex16 hi) (hex16 lo)))
+           (sid (hex16 (u64+ 67667974448283649 (u64+ (u64* c 100000) r))))
+           (wire (cat "GET /bench HTTP/1.1\r\nHost: 127.0.0.1:" (str port)
+                      "\r\ntraceparent: 00-" tid "-" sid
+                      "-00\r\ntracestate: vendor=abc,congo=t61rcWkgMzE\r\nConnection: keep-alive\r\n\r\n"))
+           ((w1 (!vec str)) (vec-set wires r wire))
+           ((t1 (!vec str)) (vec-set tids r tid))
+           ((s1 (!vec str)) (vec-set sids r sid)))
+      (build-work port c (fx+ r 1) total w1 t1 s1))))
+
+;; ---------------------------------------------------------------------------
+;; Clients: Warmup, A Barrier, Then The Measured Requests
+;; ---------------------------------------------------------------------------
+
+;; Socket state and error count a phase hands to the next one.
+(struct Phase (buf str) (off i64) (errors i64))
+
+;; Messages a client sends the main actor, each naming its client index so the main actor can match a report
+;; against that client's monitor notice whatever order the two arrive in.
+(data Note (Ready (c i64)) (Done (c i64) (errors i64) (lats i64-vec)))
+
+;; Run warmup requests from r, stopping at the first failure. Warmup only asks for status 200.
+(def- run-warmup ((fd i64) (w Work) (r i64) (warmup i64) (buf str) (off i64)) -> Phase !io
+  (cond
+    ((fx>= r warmup) (make-phase buf off 0))
+    ((not (send-all fd (vec-ref (work-wires w) r))) (make-phase buf off 1))
+    (t (let ((resp (read-http-response fd buf off)))
+         (if (and (resp-ok resp) (fx= (resp-status resp) 200))
+           (run-warmup fd w (fx+ r 1) warmup (resp-buf resp) (resp-off resp))
+           (make-phase (resp-buf resp) (resp-off resp) 1))))))
+
+;; True when the response traceparent is 55 bytes, carries this request's trace id, and carries a different
+;; span id, which is the proof that the server started its own span.
+(def- tp-ok-p ((tp str) (tid str) (sid str)) -> bool
+  (and (fx= (len tp) 55)
+       (string-eq-at tp 3 tid)
+       (not (string-eq-at tp 36 sid))))
+
+;; Report the samples a client really recorded. A full trial keeps its vector untouched, while an early stop
+;; drops the unused lanes so the main actor can count samples from vector lengths alone.
+(def- done-note ((c i64) (errors i64) (lats !i64-vec) (r i64) (reqs i64)) -> Note
+  (Done c errors (if (fx= r reqs) lats (copy-lats lats 0 r (i64-vec-make r 0) 0))))
+
+;; Run measured requests from r with the same clock boundary as the C++ client this replaces. A latency covers
+;; the send, the whole response, and the status and body-length checks, while the traceparent check runs after
+;; the clock stops and still has to pass before the next request. The first failure ends the client with one
+;; more error.
+(def- run-measured ((fd i64) (c i64) (w Work) (expect-tp bool) (warmup i64) (reqs i64)
+                    (r i64) (buf str) (off i64) (errors i64) (lats !i64-vec)) -> Note !io
+  (if (fx>= r reqs)
+    (done-note c errors lats r reqs)
+    (let* ((idx (fx+ warmup r))
+           (t0 (net/acr-monotonic-ns))
+           (sent (send-all fd (vec-ref (work-wires w) idx)))
+           (resp (if sent (read-http-response fd buf off) (resp-fail buf off 0 "")))
+           (basic-ok (and (resp-ok resp) (fx= (resp-status resp) 200) (fx> (resp-body-len resp) 0)))
+           (t1 (net/acr-monotonic-ns))
+           (ok (and basic-ok
+                    (or (not expect-tp)
+                        (tp-ok-p (resp-tp resp) (vec-ref (work-tids w) idx) (vec-ref (work-sids w) idx))))))
+      (if ok
+        (run-measured fd c w expect-tp warmup reqs (fx+ r 1) (resp-buf resp) (resp-off resp)
+                      errors (i64-vec-set lats r (fx- t1 t0)))
+        (done-note c (fx+ errors 1) lats r reqs)))))
+
+;; One client actor: wait until the main actor has installed its monitor, prebuild its requests, warm up, wait
+;; at the barrier, then measure and close the socket. The first wait matters because a client that died before
+;; its monitor existed could only be reported as absent, with no reason.
+(def- client-actor ((fd i64) (c i64) (port i64) (expect-tp bool) (reqs i64) (warmup i64) (parent (pid Note))) -> bool (!io !actors)
+  (recv-match ('start t))
+  (let* ((total (fx+ warmup reqs))
+         (w (build-work port c 0 total (vec-make total "") (vec-make total "") (vec-make total "")))
+         (ph (run-warmup fd w 0 warmup "" 0))
+         ((lats !i64-vec) (i64-vec-make reqs 0)))
+    (send parent (Ready c))
+    (recv-match ('go t))
+    (let ((done (run-measured fd c w expect-tp warmup reqs 0 (phase-buf ph) (phase-off ph) (phase-errors ph) lats)))
+      (net/acr-tcp-close fd)
+      (send parent done)
+      t)))
+
+;; ---------------------------------------------------------------------------
+;; Reporting: Sorted Latencies And Printf-Exact Two-Decimal Numbers
+;; ---------------------------------------------------------------------------
+
+;; Exact power of two for a non-negative exponent.
+(def- pow2 ((e i64) (acc int)) -> int
+  (if (fx<= e 0) acc (pow2 (fx- e 1) (* acc 2))))
+
+;; Round the exact rational num/den to an integer, ties to even.
+(def- round-half-even ((num int) (den int)) -> int
+  (let* ((q (/ num den))
+         (r (- num (* q den)))
+         (twice (* r 2)))
+    (cond
+      ((> twice den) (+ q 1))
+      ((< twice den) q)
+      ((= (mod q 2) 0) q)
+      (t (+ q 1)))))
+
+;; Format a finite f64 the way printf %.2f does: the exact binary value rounded once to two decimals, ties to
+;; even, with the sign kept even when the digits round to zero.
+(def- fmt-2f ((x f64)) -> str
+  (let* ((bits (f64->bits x))
+         (neg (>= bits 9223372036854775808))
+         (exp (fx-of (mod (/ bits 4503599627370496) 2048)))
+         (frac (mod bits 4503599627370496))
+         (mant (if (fx= exp 0) frac (+ frac 4503599627370496)))
+         (e (if (fx= exp 0) -1074 (fx- exp 1075)))
+         (scaled (if (fx>= e 0)
+                   (* (* mant 100) (pow2 e 1))
+                   (round-half-even (* mant 100) (pow2 (fx- 0 e) 1))))
+         (cents (fx-of (mod scaled 100))))
+    (cat (if neg "-" "") (str (/ scaled 100)) "." (if (fx< cents 10) "0" "") (str cents))))
+
+;; Copy v[i..n) into out at dst, so every sample stays in a packed vector from client to percentile.
+(def- copy-lats ((v i64-vec) (i i64) (n i64) (out !i64-vec) (dst i64)) -> !i64-vec
+  (if (fx>= i n)
+    out
+    (copy-lats v (fx+ i 1) n (i64-vec-set out dst (i64-vec-ref v i)) (fx+ dst 1))))
+
+;; Copy every client's latencies into out from dst onward.
+(def- flatten-lats ((vs (list i64-vec)) (out !i64-vec) (dst i64)) -> !i64-vec
+  (if (null vs)
+    out
+    (flatten-lats (cdr vs) (copy-lats (car vs) 0 (i64-vec-len (car vs)) out dst) (fx+ dst (i64-vec-len (car vs))))))
+
+;; Restore the max-heap property of v[0..end) below root, swapping packed lanes in place.
+(def- sift-down-lats ((v !i64-vec) (root i64) (end i64)) -> !i64-vec
+  (let ((left (fx+ (fxshl root 1) 1)))
+    (if (fx>= left end)
+      v
+      (let* ((right (fx+ left 1))
+             (best (if (and (fx< right end) (fx> (i64-vec-ref v right) (i64-vec-ref v left))) right left))
+             (rv (i64-vec-ref v root))
+             (bv (i64-vec-ref v best)))
+        (if (fx> bv rv)
+          (sift-down-lats (i64-vec-set (i64-vec-set v root bv) best rv) best end)
+          v)))))
+
+;; Build a max-heap in place over v[0..n), starting at the last parent i.
+(def- heapify-lats ((v !i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx< i 0)
+    v
+    (heapify-lats (sift-down-lats v i n) (fx- i 1) n)))
+
+;; Move each heap maximum to the end, leaving v ascending once end reaches the first lane.
+(def- drain-heap-lats ((v !i64-vec) (end i64)) -> !i64-vec
+  (if (fx<= end 0)
+    v
+    (let* ((top (i64-vec-ref v 0))
+           ((v1 !i64-vec) (i64-vec-set (i64-vec-set v 0 (i64-vec-ref v end)) end top)))
+      (drain-heap-lats (sift-down-lats v1 0 end) (fx- end 1)))))
+
+;; Sort the packed samples ascending with heapsort, which holds O(n log n) whatever order a server produced.
+(def- sort-lats ((v !i64-vec) (n i64)) -> !i64-vec
+  (if (fx<= n 1)
+    v
+    (drain-heap-lats (heapify-lats v (fx- (fx/ n 2) 1) n) (fx- n 1))))
+
+;; ---------------------------------------------------------------------------
+;; Main: Connect Everyone, Spawn, Release The Barrier, Report
+;; ---------------------------------------------------------------------------
+
+;; What the command line asked for.
+(struct Cfg (port i64) (expect-tp bool) (clients i64) (reqs i64) (warmup i64))
+
+;; Connect clients i..n-1 in order, returning (failed-client . sockets). Nobody sends a request until every
+;; socket is open, and a failure names the client it stopped at.
+(def- connect-all ((port i64) (i i64) (n i64) (acc (list i64))) -> (pair i64 (list i64)) (!io !actors)
+  (if (fx>= i n)
+    (cons -1 (reverse acc))
+    (let ((fd (connect-loopback port 0)))
+      (if (fx< fd 0)
+        (cons i nil)
+        (connect-all port (fx+ i 1) n (cons fd acc))))))
+
+;; What the main actor knows about its clients. Each state value holds bits for ready (1), reported (2),
+;; exited (4), and exited abnormally (8); settled counts clients that reached the barrier or exited first.
+(struct Clients (state (map i64 i64)) (settled i64) (downs i64) (errors i64) (vs (list i64-vec)))
+
+;; Spawn one client actor per socket, numbering them from c. The monitor goes on before the client is told to
+;; start, so no client can crash, run out of memory, or exit unobserved.
+(def- spawn-clients ((fds (list i64)) (c i64) (cfg Cfg) (parent (pid Note)) (acc (list (pid sym)))) -> (list (pid sym)) (!io !actors)
+  (if (null fds)
+    (reverse acc)
+    (let (((p (pid sym)) (spawn client-actor
+                           (list (car fds) c (cfg-port cfg) (cfg-expect-tp cfg) (cfg-reqs cfg) (cfg-warmup cfg) parent))))
+      (monitor p)
+      (send p 'start)
+      (spawn-clients (cdr fds) (fx+ c 1) cfg parent (cons p acc)))))
+
+;; Map each client pid to its index, which is how a monitor notice finds the client it belongs to.
+(def- clients-by-pid ((ps (list (pid sym))) (c i64) (acc (map (pid sym) i64))) -> (map (pid sym) i64)
+  (if (null ps)
+    acc
+    (clients-by-pid (cdr ps) (fx+ c 1) (put acc (car ps) c))))
+
+;; State bits recorded for client c, or zero when nothing has been heard from it yet.
+(def- client-bits ((st Clients) (c i64)) -> i64
+  (get-or (clients-state st) c 0))
+
+;; Rebuild st with client c holding bits and the given counters, keeping the reports already collected.
+(def- clients-with ((st Clients) (c i64) (bits i64) (settled i64) (downs i64)) -> Clients
+  (make-clients (put (clients-state st) c bits) settled downs (clients-errors st) (clients-vs st)))
+
+;; Record client c reaching the barrier. A repeat changes nothing, and a client that already exited stays
+;; counted once, so one client's death can never stand in for another client's warmup.
+(def- note-ready ((st Clients) (c i64)) -> Clients
+  (let ((bits (client-bits st c)))
+    (if (fx> (fxand bits 1) 0)
+      st
+      (clients-with st c (fxor bits 1)
+        (fx+ (clients-settled st) (if (fx= (fxand bits 5) 0) 1 0)) (clients-downs st)))))
+
+;; Record a monitor notice for c, or ignore a pid this trial did not spawn. Any reason other than normal is
+;; abnormal, including a client that vanished before the runtime could name a reason.
+(def- note-down ((st Clients) (by (map (pid sym) i64)) (p (pid sym)) (reason sym)) -> Clients
+  (if (not (has by p))
+    st
+    (let* ((c (get-or by p 0))
+           (bits (client-bits st c)))
+      (if (fx> (fxand bits 4) 0)
+        st
+        (clients-with st c (fxor bits (if (eq reason 'normal) 4 12))
+          (fx+ (clients-settled st) (if (fx= (fxand bits 5) 0) 1 0)) (fx+ (clients-downs st) 1))))))
+
+;; Record client c's report once, adding its errors and keeping its packed latencies.
+(def- note-done ((st Clients) (c i64) (errors i64) (lats i64-vec)) -> Clients
+  (let ((bits (client-bits st c)))
+    (if (fx> (fxand bits 2) 0)
+      st
+      (make-clients (put (clients-state st) c (fxor bits 2)) (clients-settled st) (clients-downs st)
+                    (fx+ (clients-errors st) errors) (cons lats (clients-vs st))))))
+
+;; Wait until every client has reached the barrier or exited. A dead client therefore releases the barrier
+;; instead of hanging the trial, and its death stays recorded for the verdict.
+(def- await-ready ((by (map (pid sym) i64)) (n i64) (st Clients)) -> Clients !actors
+  (if (fx>= (clients-settled st) n)
+    st
+    (recv-match
+      ((Ready c) (await-ready by n (note-ready st c)))
+      ((list 'down p reason) (await-ready by n (note-down st by p reason))))))
+
+;; Release every client from the barrier. Sending to a client that already exited is harmless.
+(def- release-all ((ps (list (pid sym)))) -> bool !actors
+  (or (null ps) (progn (send (car ps) 'go) (release-all (cdr ps)))))
+
+;; Collect reports until every client actor has exited, which is the join the C++ client timed. Reports also
+;; arrive here, but the loop does not depend on one arriving before its sender's exit notice.
+(def- collect-exits ((by (map (pid sym) i64)) (n i64) (st Clients)) -> Clients !actors
+  (if (fx>= (clients-downs st) n)
+    st
+    (recv-match
+      ((Ready c) (collect-exits by n (note-ready st c)))
+      ((Done c errors lats) (collect-exits by n (note-done st c errors lats)))
+      ((list 'down p reason) (collect-exits by n (note-down st by p reason))))))
+
+;; Take reports that were already queued when the last client exited, without waiting for anything new. A
+;; client sends its report before it returns, so nothing it reported can still be in flight at this point.
+(def- drain-reports ((by (map (pid sym) i64)) (st Clients)) -> Clients !actors
+  (recv-match
+    ((Ready c) (drain-reports by (note-ready st c)))
+    ((Done c errors lats) (drain-reports by (note-done st c errors lats)))
+    ((list 'down p reason) (drain-reports by (note-down st by p reason)))
+    ((:after 0) st)))
+
+;; Count clients c..n-1 that exited abnormally or never reported. Each one is an error in its own right,
+;; even when it managed to send a report before dying.
+(def- count-dead-clients ((st Clients) (c i64) (n i64) (acc i64)) -> i64
+  (if (fx>= c n)
+    acc
+    (let ((bits (client-bits st c)))
+      (count-dead-clients st (fx+ c 1) n
+        (fx+ acc (if (or (fx> (fxand bits 8) 0) (fx= (fxand bits 2) 0)) 1 0))))))
+
+;; Samples the clients really recorded, summed from their vector lengths.
+(def- recorded-samples ((vs (list i64-vec)) (acc i64)) -> i64
+  (if (null vs) acc (recorded-samples (cdr vs) (fx+ acc (i64-vec-len (car vs))))))
+
+;; Print what the clients recorded, then fail unless that's the whole trial. The request count, throughput,
+;; and percentiles all come from the recorded samples, so a client that quietly stops early can't borrow
+;; the requested total for its numbers.
+(def- print-result ((cfg Cfg) (elapsed i64) (vs (list i64-vec))) -> i64 !io
+  (let* ((total-ns (if (fx<= elapsed 0) 1 elapsed))
+         (expected (fx* (cfg-clients cfg) (cfg-reqs cfg)))
+         (n (recorded-samples vs 0))
+         ((flat !i64-vec) (sort-lats (flatten-lats vs (i64-vec-make n 0) 0) n))
+         (p50 (if (fx> n 0) (i64-vec-ref flat (fx/ n 2)) 0))
+         (p99 (if (fx> n 0) (i64-vec-ref flat (fx/ (fx* n 99) 100)) 0)))
+    (print (cat "RESULT workload=w6_loadgen reqs=" (str n)
+                " elapsed_ns=" (str total-ns)
+                " rps=" (fmt-2f (f64/ (f64* (f64 n) 1000000000.0) (f64 total-ns)))
+                " p50_us=" (fmt-2f (f64/ (f64 p50) 1000.0))
+                " p99_us=" (fmt-2f (f64/ (f64 p99) 1000.0))))
+    (if (fx= n expected)
+      0
+      (progn
+        (print-err (cat "w6_loadgen FAIL: recorded " (str n) " of " (str expected) " measured requests"))
+        1))))
+
+;; Report a clean trial, or fail it with the reason. A client that died is named separately from the request
+;; errors, since a missing report would otherwise look like an ordinary bad response.
+(def- report-trial ((cfg Cfg) (elapsed i64) (st Clients)) -> i64 !io
+  (let* ((dead (count-dead-clients st 0 (cfg-clients cfg) 0))
+         (errors (fx+ (clients-errors st) dead)))
+    (cond
+      ((fx> dead 0)
+       (print-err (cat "w6_loadgen FAIL: " (str dead) " client actor(s) died or exited without reporting; "
+                       (str errors) " errors"))
+       1)
+      ((fx> errors 0)
+       (print-err (cat "w6_loadgen FAIL: " (str errors) " errors"))
+       1)
+      (t (print-result cfg elapsed (clients-vs st))))))
+
+;; Drive the whole trial: connect, spawn, then time from just before the barrier release until the last client
+;; actor has exited, as the C++ client timed its thread joins. Retrieving queued reports and sorting samples
+;; happen after that clock stops.
+(def- run-trial ((cfg Cfg)) -> i64 (!io !actors)
+  (let ((conns (connect-all (cfg-port cfg) 0 (cfg-clients cfg) nil)))
+    (if (fx>= (car conns) 0)
+      (progn
+        (print-err (cat "w6_loadgen: connect failed for client " (str (car conns))))
+        1)
+      (let* (((me (pid Note)) (self))
+             (ps (spawn-clients (cdr conns) 0 cfg me nil))
+             (by (clients-by-pid ps 0 (map)))
+             (ready (await-ready by (cfg-clients cfg) (make-clients (map) 0 0 0 nil)))
+             (t-start (net/acr-monotonic-ns))
+             (_go (release-all ps))
+             (exited (collect-exits by (cfg-clients cfg) ready))
+             (t-end (net/acr-monotonic-ns)))
+        (report-trial cfg (fx- t-end t-start) (drain-reports by exited))))))
+
+;; Argument at idx parsed like atoi, or the fallback when the argument is absent.
+(def- arg-int ((args (list str)) (idx i64) (fallback i64)) -> i64
+  (if (fx< idx (len args))
+    (parse-c-int (nth idx args) 0)
+    fallback))
+
+;; Print usage to stderr and return the usage exit code.
+(def- usage () -> i64 !io
+  (print-err "Usage: w6_loadgen <port> <expect_tp:0|1> [clients=16] [reqs=2500] [warmup=200]")
+  2)
+
+;; Entry point. Arguments are the raw positional ones, so the binary takes the same command line as any other
+;; load generator: no separator, defaults for the trailing counts, and extra arguments ignored. Counts that
+;; cannot describe a trial are a usage error rather than a crash.
+(def xa-cli-main () -> i64 (!io !actors)
+  (let ((args (cdr (sys-argv))))
+    (if (fx< (len args) 2)
+      (usage)
+      (let* ((clients (arg-int args 2 16))
+             (reqs (arg-int args 3 2500))
+             (warmup (arg-int args 4 200)))
+        (if (or (fx< clients 1) (fx< reqs 1) (fx< warmup 0) (fx> (fx+ warmup reqs) 33554432))
+          (usage)
+          (run-trial (make-cfg (arg-int args 0 0) (not (fx= (arg-int args 1 0) 0)) clients reqs warmup)))))))
