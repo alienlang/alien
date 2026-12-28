@@ -116,7 +116,7 @@
        (let ((node-bin (sh/which "node")))
          (if (or (null node-bin) (fx= (len node-bin) 0))
            (progn (print-err "[FAIL] node not found in PATH") 1)
-           (let ((r (sh/exec-cmd (list alien-run "--lib-dir" "lib"
+           (let ((r (sh/exec-cmd (list alien-run "--lib-dir" "lib" "--lib-dir" "tests/game"
                                        "tests/game/test_games_wasm_e2e.aln" "--only" "hotreload") "")))
              (print (s/trim (at r 1)))
              (if (not (fx= (at r 0) 0)) (print-err (at r 2)) 0)

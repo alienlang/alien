@@ -1,0 +1,33 @@
+;;; tests/game/e2e_mods/e2e_support.aln -- Shared E2E assertions for test_games_wasm_e2e.aln.
+
+(module e2e_mods.e2e_support
+  (import sjson :as j)
+  (export check-all-true check-canonical-exports chk)
+
+  ;; Fail loudly when an E2E assertion fails.
+  (def chk ((ok bool) (msg str)) -> bool
+    (if ok t (error (cat "FAIL: " msg))))
+
+  ;; Check that string needle appears in JSON string vector xs.
+  (def- vec-has-str ((xs (vec any)) (needle str) (i i64)) -> bool
+    (cond
+      ((fx>= i (len xs)) nil)
+      ((equal (str (at xs i)) needle) t)
+      (t (vec-has-str xs needle (fx+ i 1)))))
+
+  ;; Verify all 13 required canonical Wasm32 exports exist on the compiled game module.
+  (def check-canonical-exports ((exps (vec any)) (reqs (list str))) -> bool
+    (if (null reqs)
+      t
+      (progn
+        (chk (vec-has-str exps (car reqs) 0) (cat "missing canonical Wasm32 export: " (car reqs)))
+        (check-canonical-exports exps (cdr reqs)))))
+
+  ;; Verify every boolean in a JSON vector is true.
+  (def check-all-true ((xs (vec any)) (i i64) (label str)) -> bool
+    (if (fx>= i (len xs))
+      t
+      (progn
+        (chk (eq (at xs i) (j/json-true)) (cat label " idx=" (str i) " failed"))
+        (check-all-true xs (fx+ i 1) label))))
+)
