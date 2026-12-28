@@ -70,10 +70,10 @@
 
   ;; Stop the process with one exact code, after printing it. Callbacks can't raise through C, so faults end here. The
   ;; line tells the smoke test that a check chose the code. _exit doesn't flush stdio, so it goes straight to stdout.
+  ;; Without memory for the line, the process still ends with the code, and the smoke test reports the missing line.
   (def die ((rc i64)) -> i64 !ffi
     (let* ((line (abi/exit-line rc)) (n (len line)) (p (c-calloc 1 n)))
-      (ffi-write-bytes p n line)
-      (c-write 1 p n)
+      (if (= p 0) 0 (progn (ffi-write-bytes p n line) (c-write 1 p n)))
       (c-exit rc)
       rc))
 
