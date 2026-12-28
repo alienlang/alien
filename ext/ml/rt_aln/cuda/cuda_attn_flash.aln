@@ -1,0 +1,651 @@
+;;; ext/ml/rt_aln/cuda/cuda_attn_flash.aln -- FlashAttention verbs of the Pure-Alien CUDA runtime: forward, decode, training,
+;;; IEEE and deterministic backward, and the FP8 forward. It replaces the host logic of rt_cuda_flash_attn.h,
+;;; rt_cuda_flash_b128.h, rt_cuda_flash_bwd_v2.h and rt_cuda_flash_det.h.
+;;;
+;;; A request is a vector of eleven tensor roles and a shape. The roles are Q K V O dO LSE delta dQ dK dV norm, in that
+;;; order. The checks, the error texts, the choice of kernel and the parameters follow the C runtime. The Hopper and
+;;; Blackwell kernels belong to other subsystems and are offered through rt-accel.
+
+(module cuda_attn_flash
+  (import cuda_attn_ctx :as c)
+  (export flash-verb-names flash-dispatch)
+
+  ;; Verbs in the order of their kinds 1 to 9.
+  (def flash-verb-names () -> (list str)
+    (list "FLASH_ATTN_PREPARE" "FLASH_ATTN_FWD" "FLASH_ATTN_BWD" "FLASH_ATTN_IEEE_FWD" "FLASH_ATTN_IEEE_BWD"
+          "FLASH_ATTN_TRAIN_FWD" "FLASH_ATTN_TRAIN_BWD" "FLASH_ATTN_FP8_PREPARE" "FLASH_ATTN_FP8_FWD"))
+
+  ;; Shape of a request: batch, query heads, KV heads, query and key rows, head dimension, causal, BSHD and accumulate flags,
+  ;; and the binary32 scale.
+  (struct Shape (b int) (hq int) (hkv int) (sq int) (sk int) (d int) (causal int) (bshd int) (accum int) (scale f64))
+
+  ;; ------------------------------------------------------------------ kernels
+
+  ;; Names of the training kernels.
+  (def- train-names () -> (list str)
+    (list "flash_ieee_fwd_f32_d64" "flash_ieee_bwd_f32_d64" "flash_train_bwd_bf16_d64" "flash_train_bwd_bf16_d128"
+          "flash_train_bwd_bf16_bshd_d64" "flash_train_bwd_bf16_bshd_d128" "flash_train_prep_bf16" "flash_train_fwd_bf16_d64"
+          "flash_train_fwd_bf16_d128" "flash_train_fwd_bf16_bshd_d64" "flash_train_fwd_bf16_bshd_d128"))
+  ;; Names of the deterministic backward kernels: dQ first, then dK and dV.
+  (def- det-names () -> (list str)
+    (list "flash_det_dq_f32_d64" "flash_det_dq_bf16_d64" "flash_det_dq_bf16_d128" "flash_det_dq_bf16_bshd_d64"
+          "flash_det_dq_bf16_bshd_d128" "flash_det_kv_bf16_d64" "flash_det_kv_bf16_d128" "flash_det_kv_bf16_bshd_d64"
+          "flash_det_kv_bf16_bshd_d128"))
+  ;; Shared memory of training kernel i.
+  (def- train-smem ((i i64)) -> i64
+    (cond ((= i 0) 68608)
+          ((= i 1) 61312)
+          ((= i 6) 0)
+          ((>= i 7) (if (or (= i 8) (= i 10)) 81920 40960))
+          (t (let* ((d (if (or (= i 3) (= i 5)) 128 64)) (bm (if (= d 128) 16 32)))
+               (+ (* 2 (+ (* 128 d) (* 64 (+ bm 8)) (* 4 bm d))) (* 24 bm) (* 4 bm (+ d 4)))))))
+  ;; Shared memory of deterministic kernel i.
+  (def- det-smem ((i i64)) -> i64
+    (if (= i 0)
+      87808
+      (let* ((d (if (= (mod i 2) 0) 128 64)) (bm (if (= d 128) 16 32)))
+        (if (<= i 4) (* 768 d) (+ (* 2 (+ (* 128 d) (* 4 bm d))) (* 24 bm))))))
+  ;; Shared memory of the FP32 forward kernel of a head dimension.
+  (def- f32-smem ((d int)) -> int (+ (* 640 d) (if (< d 128) 8192 0)))
+
+  ;; Pairs the names with the shared memory that f gives for their position.
+  (def- entries ((names (list str)) (i i64) (f (fn (i64) i64 !pure))) -> (list any)
+    (if (null names) nil (cons (list (car names) (f i)) (entries (cdr names) (+ i 1) f))))
+  ;; Pairs the names with no shared memory.
+  (def- plain-entries ((names (list str))) -> (list any) (entries names 0 (lambda ((i i64)) -> i64 0)))
+  ;; Entries of the main module: forward, decode, dQ and dK/dV of each head dimension, for f32 and then bf16.
+  (def- main-entries () -> (list any)
+    (append (type-entries "f32") (append (type-entries "bf16") (entries (train-names) 0 train-smem))))
+  ;; Entries of one dtype.
+  (def- type-entries ((ty str)) -> (list any)
+    (cons (list (cat "s3_flash_delta_" ty) 0)
+          (append (dim-entries ty 32) (append (dim-entries ty 64) (dim-entries ty 128)))))
+  ;; Entries of one dtype and head dimension.
+  (def- dim-entries ((ty str) (d int)) -> (list any)
+    (let ((n (str d)))
+      (list (list (cat "flash_fwd_" ty "_d" n) (if (equal ty "f32") (f32-smem d) 0)) (list (cat "flash_decode_" ty "_d" n) 0)
+            (list (cat "s3_flash_dq_" ty "_" n) 0) (list (cat "s3_flash_dkv_" ty "_" n) 0))))
+  ;; Suffixes of the split-K kernels.
+  (def- splitk-names ((tags (list str))) -> (list str)
+    (if (null tags)
+      nil
+      (cons (cat "flash_decode_splitk_bf16_" (car tags))
+            (cons (cat "flash_decode_splitk_reduce_bf16_" (car tags)) (splitk-names (cdr tags))))))
+
+  ;; Loads the main module and, when that succeeds, the modules that FlashAttention can do without.
+  (def- (prepare! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w))) -> (pair sym any) !e
+    (cond
+      ((c/rt-loaded? st "flash") (c/ok ""))
+      ((not (c/rtstate-is-cuda st)) (c/err "ERR_NO_CUDA" "FlashAttention requires a CUDA session"))
+      ((or (c/rtstate-mock st) (< (c/sm-num (c/rtstate-sm-arch st)) 80))
+       (c/err "ERR_UNSUPPORTED" "FlashAttention requires a physical sm_80 or later device"))
+      ((c/rt-capturing? st) (c/err "ERR_INVALID_ARG" "run FLASH_ATTN_PREPARE before CUDA Graph capture"))
+      (t (let ((f (c/rt-load! st "flash" (main-entries))))
+           (if (null f) (progn (prepare-optional! st) (c/ok "")) (main-fault f))))))
+  ;; Message of a failed load of the main module.
+  (def- main-fault ((f (list any))) -> (pair sym any)
+    (let* ((name (nth 1 f)) (rc (nth 2 f)) (d (cond ((equal name "flash_fwd_f32_d64") 64) (t 128))))
+      (c/errf "ERR_CUDA"
+              (cond ((eq (car f) 'load) (list "cuModuleLoadDataEx(FlashAttention) failed: " rc))
+                    ((not (null (member name (train-names))))
+                     (list "FlashAttention training kernel " name " setup failed: " rc))
+                    ((eq (car f) 'attr)
+                     (list "cuFuncSetAttribute(" name ", " (f32-smem d) " B shared) failed: " rc))
+                    (t (list "cuModuleGetFunction(" name ") failed: " rc))))))
+  ;; Loads the D=128 backward with large blocks, the split decoders and, on Blackwell, the forward with large blocks.
+  (def- (prepare-optional! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w))) -> any !e
+    (c/rt-load! st "flash-bwd-v2"
+                (list (list "flash_train_bwd_bf16_d128_v2" 150016) (list "flash_train_bwd_bf16_bshd_d128_v2" 150016)))
+    (splitk-ready! st)
+    (c/rt-accel st "flash-prepare" nil)
+    (b128-ready! st))
+  ;; True when the split-K decoders are loaded. Tries to load them outside a capture.
+  (def- (splitk-ready! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w))) -> bool !e
+    (cond
+      ((c/rt-loaded? st "flash-splitk") t)
+      ((c/rt-capturing? st) nil)
+      ((not (null (c/rt-load! st "flash-splitk"
+                              (plain-entries (splitk-names (list "d64_g1" "d64_g2" "d64_g4" "d128_g1" "d128_g2" "d128_g4"))))))
+       nil)
+      (t (c/rt-load! st "flash-tc-gqa8"
+                     (plain-entries (list "flash_decode_tc_gqa8_d128_bf16" "flash_decode_tc_gqa8_reduce_d128_bf16"
+                                          "flash_decode_tc_gqa16_d128_bf16")))
+         t)))
+  ;; True when the bf16 kernels with blocks of 128 rows are loaded. Only Blackwell uses them; they are tried once.
+  (def- (b128-ready! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w))) -> bool !e
+    (cond
+      ((c/rt-loaded? st "flash-b128-bf16") t)
+      ((or (< (c/rtstate-cc-major st) 10) (< (c/rtstate-max-smem st) 65536) (c/rt-capturing? st)
+           (not (null (c/rt-state-get st "flash-b128-tried"))))
+       nil)
+      (t (c/rt-state-put! st "flash-b128-tried" t)
+         (null (c/rt-load! st "flash-b128-bf16"
+                           (list (list "flash_fwd_bf16_b128_d128" 65536) (list "flash_fwd_bf16_b128_bshd_d128" 65536)
+                                 (list "flash_decode_gqa8_bf16_d128" 0) (list "flash_decode_gqa16_bf16_d128" 0)))))))
+
+  ;; Launches a kernel; what is the error text before the driver rc.
+  (def- (launch! w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w)) (key str) (entry str) (grid (list any)) (params (list any)) (what str)) -> (pair sym any) !e
+    (let ((rc (c/rt-launch! st key entry grid params)))
+      (if (= rc 0) (c/ok "") (progn (c/rt-graph-failed! st) (c/errf "ERR_CUDA" (list what rc))))))
+
+  ;; ------------------------------------------------------------------ parsing and checks
+
+  ;; Parses B Hq Hkv Sq Sk D scale causal.
+  (def- shape-of ((args (list any)) (bshd i64) (accum i64)) -> Shape
+    (let ((v (c/parse-ints args (list 0 1 2 3 4 5 7))) (sc (c/parse-f32 (c/at-or args 6 nil))))
+      (c/fail-if (or (null v) (null sc)) (c/err "ERR_PARSE" "expected B Hq Hkv Sq Sk D scale causal"))
+      (let ((b (nth 0 v)) (hq (nth 1 v)) (hkv (nth 2 v)) (sq (nth 3 v)) (sk (nth 4 v)) (d (nth 5 v)) (ca (nth 6 v)))
+        (c/fail-if (or (<= b 0) (<= hq 0) (<= hkv 0) (<= sq 0) (<= sk 0) (not (c/member-int d (list 32 64 128)))
+                       (not (c/member-int ca (list 0 1))) (not (c/f64-finite-p sc)) (not (= (mod hq hkv) 0))
+                       (> (* b hq) 65535) (> (* b hq sq) 2147483520) (> (* b hkv sk) 2147483520))
+                   (c/err "ERR_INVALID_ARG" "invalid FlashAttention shape, scale or causal flag"))
+        (make-shape b hq hkv sq sk d ca bshd accum sc))))
+  ;; Query heads per KV head.
+  (def- groups ((sh Shape)) -> int (/ (shape-hq sh) (shape-hkv sh)))
+  ;; Batch times query heads.
+  (def- bhq ((sh Shape)) -> int (* (shape-b sh) (shape-hq sh)))
+  ;; Batch times KV heads.
+  (def- bhkv ((sh Shape)) -> int (* (shape-b sh) (shape-hkv sh)))
+
+  ;; Role names for messages.
+  (def- role-name ((i i64)) -> str (nth i (list "Q" "K" "V" "O" "dO" "LSE" "delta" "dQ" "dK" "dV" "norm")))
+  ;; Resolves the handles of the roles in argument order. A forward may pass 0 for the norm.
+  (def- (roles-of w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w)) (args (list any)) (roles (list i64)) (i i64) (s (list any)) (bwd bool)) -> (list any) !e
+    (if (null roles)
+      s
+      (let ((h (c/parse-u64 (c/at-or args i nil))))
+        (c/fail-if (null h) (c/errf "ERR_PARSE" (list "invalid FlashAttention slot argument " (+ i 1))))
+        (if (and (not bwd) (= (car roles) 10) (= h 0))
+          (roles-of st args (cdr roles) (+ i 1) s bwd)
+          (let ((x (c/rt-tensor st h)))
+            (c/fail-if (null x) (c/errf "ERR_STALE_HANDLE" (list "stale FlashAttention slot argument " (+ i 1))))
+            (roles-of st args (cdr roles) (+ i 1) (c/list-set s (car roles) x) bwd))))))
+  ;; Tensor of role i, or nil.
+  (def- role ((s (list any)) (i i64)) -> any (c/at-or s i nil))
+  ;; Device address of role i, or 0 without a tensor.
+  (def- addr ((s (list any)) (i i64)) -> int (let ((x (role s i))) (if (null x) 0 (c/tensorslot-ptr x))))
+  ;; True when the addresses of the roles are all multiples of n.
+  (def- aligned? ((s (list any)) (is (list i64)) (n int)) -> bool
+    (or (null is) (and (= (mod (addr s (car is)) n) 0) (aligned? s (cdr is) n))))
+  ;; True when the queries are bf16.
+  (def- bf16? ((s (list any))) -> bool (= (c/tensorslot-dtype (role s 0)) 8))
+
+  ;; Alignment in bytes that the vector loads of a kernel need for role i.
+  (def- role-align ((kind i64) (det bool) (bf bool) (sq int) (d int) (norm bool) (i i64)) -> int
+    (cond
+      ((>= kind 6) (if (or (<= i 4) (and (>= i 7) (<= i 9))) 16 0))
+      ((>= kind 4)
+       (cond ((<= i 2) 16)
+             ((= kind 4) (if (= i 3) 16 0))
+             ((or (= i 4) (= i 8) (= i 9) (and (= i 7) det)) 16)
+             (t 0)))
+      ((= kind 3) (cond ((and bf (or (<= i 2) (= i 4))) 16) ((= i 10) 8) (t 0)))
+      ((or (not (= sq 1)) norm) (cond ((<= i 2) 16) ((= i 3) (if bf 4 8)) (t 0)))
+      ((= i 1) (if bf 8 16))
+      ((= i 2) (if bf (if (= d 32) 2 4) (/ d 8)))
+      (t 0)))
+  ;; Elements that role i must have.
+  (def- role-numel ((sh Shape) (i i64)) -> int
+    (let ((rows (* (bhq sh) (shape-sq sh))))
+      (cond ((or (= i 5) (= i 6)) rows)
+            ((= i 10) (* rows 2))
+            ((c/member-int i (list 1 2 8 9)) (* (bhkv sh) (shape-sk sh) (shape-d sh)))
+            (t (* rows (shape-d sh))))))
+  ;; True when a backward or a forward writes role i.
+  (def- written? ((bwd bool) (i i64)) -> bool (if bwd (and (>= i 6) (<= i 9)) (c/member-int i (list 3 5 10))))
+  ;; True when two tensors are the same or share allocated bytes.
+  (def- shares? ((a any) (b any)) -> bool
+    (and (not (null a)) (not (null b))
+         (or (= (c/tensorslot-handle a) (c/tensorslot-handle b))
+             (c/ranges-overlap-p (c/tensorslot-ptr a) (c/imax (c/tensorslot-nbytes a) (c/tensorslot-alloc a))
+                                 (c/tensorslot-ptr b) (c/imax (c/tensorslot-nbytes b) (c/tensorslot-alloc b))))))
+
+  ;; Checks the constraints of the training verbs, then every role.
+  (def- (check-request! w) ((st (c/RtState w)) (verb str) (kind i64) (s (list any)) (sh Shape)) -> any
+    (let* ((dt (c/tensorslot-dtype (role s 0))) (d (shape-d sh)) (bf (>= kind 6))
+           (tiled (if (or (= kind 4) (= kind 6)) (shape-sq sh) (shape-sk sh))))
+      (c/fail-if (and (>= kind 4)
+                      (or (not (= dt (if bf 8 0))) (not (or (= d 64) (and bf (= d 128)))) (null (role s 10))
+                          (and (= (shape-causal sh) 1) (not (= (shape-sq sh) (shape-sk sh))))
+                          (> (c/ceil-div tiled 64) 65535)))
+                 (c/errf "ERR_INVALID_ARG"
+                         (list verb " needs " (if bf "bf16" "f32") " tensors, head dim " (if bf "64 or 128" "64")
+                               ", a norm slot, Sq == Sk when causal and at most 65535 * 64 rows")))
+      (c/fail-if (not (or (= dt 0) (= dt 8))) (c/err "ERR_INVALID_ARG" "FlashAttention requires f32 or bf16 queries"))
+      (check-roles! st kind s sh dt 0)))
+  ;; Checks location, dtype, elements, alignment and aliasing of role i and those after it.
+  (def- (check-roles! w) ((st (c/RtState w)) (kind i64) (s (list any)) (sh Shape) (dt i64) (i i64)) -> any
+    (cond
+      ((> i 10) nil)
+      ((null (role s i)) (check-roles! st kind s sh dt (+ i 1)))
+      (t (let* ((x (role s i)) (want (if (>= i 5) 0 dt))
+                (al (c/imax (role-align kind (c/rtstate-deterministic st) (= dt 8) (shape-sq sh) (shape-d sh)
+                                        (not (null (role s 10))) i)
+                            (c/dtype-size want))))
+           (c/fail-if (or (not (c/tensorslot-is-cuda x)) (= (c/tensorslot-ptr x) 0) (not (= (c/tensorslot-dtype x) want))
+                          (not (= (c/tensorslot-numel x) (role-numel sh i))) (not (= (mod (c/tensorslot-ptr x) al) 0)))
+                      (c/errf "ERR_INVALID_ARG"
+                              (list "FlashAttention slot " (role-name i)
+                                    " has incorrect device, dtype, alignment or element count")))
+           (check-aliases! (or (= kind 3) (= kind 5) (= kind 7)) s i 0)
+           (check-roles! st kind s sh dt (+ i 1))))))
+  ;; Refuses role i when it shares memory with an earlier role and one of the two is written.
+  (def- check-aliases! ((bwd bool) (s (list any)) (i i64) (j i64)) -> any
+    (if (>= j i)
+      nil
+      (progn (c/fail-if (and (or (written? bwd i) (written? bwd j)) (shares? (role s i) (role s j)))
+                        (c/errf "ERR_INVALID_ARG"
+                                (list "FlashAttention slots " (role-name j) " and " (role-name i) " alias a writable slot")))
+             (check-aliases! bwd s i (+ j 1)))))
+
+  ;; ------------------------------------------------------------------ forward
+
+  ;; Address parameters of roles.
+  (def- role-ptrs ((s (list any)) (is (list i64))) -> (list any)
+    (if (null is) nil (cons (c/ptr-spec (addr s (car is))) (role-ptrs s (cdr is)))))
+  ;; Parameters Sq Sk Hq and the group size, then the scale and the causal flag. The kernels with blocks of 128 rows declare
+  ;; the integers signed and all others unsigned.
+  (def- shape-params ((sh Shape) (signed bool)) -> (list any)
+    (let ((dims (list (shape-sq sh) (shape-sk sh) (shape-hq sh) (groups sh))) (ca (shape-causal sh)))
+      (append (if signed (c/i32-specs dims) (c/u32-specs dims))
+              (list (c/f32-spec (shape-scale sh)) (if signed (c/i32-spec ca) (c/u32-spec ca))))))
+  ;; Request as other subsystems take it: addresses of Q K V O LSE norm, then the shape.
+  (def- accel-args ((s (list any)) (sh Shape)) -> (list any)
+    (list (addr s 0) (addr s 1) (addr s 2) (addr s 3) (addr s 5) (addr s 10) (shape-b sh) (shape-hq sh) (shape-hkv sh)
+          (shape-sq sh) (shape-sk sh) (shape-d sh) (shape-scale sh) (shape-causal sh) (shape-bshd sh)))
+  ;; First result of the two that is not unhandled. The second runs only when the first declines.
+  (defmacro or-else (a b) `(let ((r# ,a)) (if (eq r# 'unhandled) ,b r#)))
+
+  ;; Forward or decode. The specialized decoders come first, then the kernels of other subsystems, then the default. The C
+  ;; runtime splits a decode as for 108 stream processors until the first XFORM verb; here the split does not depend on earlier
+  ;; requests. For four KV heads on a device with 132, that is 66 parts where C starts with 54.
+  (def- (forward! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (s (list any)) (sh Shape)) -> any !e
+    (let* ((bf (bf16? s)) (d (shape-d sh)) (sq (shape-sq sh)) (sk (shape-sk sh)) (g (groups sh)) (norm (not (null (role s 10))))
+           (decode (and (= sq 1) (not norm))) (arch (c/sm-num (c/rtstate-sm-arch st)))
+           (split (and decode bf (= (shape-bshd sh) 0) (= (shape-causal sh) 0))) (gqa (or (= g 8) (= g 16)))
+           (tc (and split (= d 128) gqa (>= sk 64) (aligned? s (list 0 1 2 3) 16)
+                    (or (>= arch 90) (equal (c/rt-env st "ALIEN_ML_FORCE_GQA8_TC") "1"))
+                    (not (and (>= arch 100) (equal (c/rt-env st "ALIEN_ML_FA_GQA_DECODE") "1")))))
+           (parts (c/imin 256 (c/imin (/ sk 128) (c/ceil-div (* (c/device-sms st) 2) (bhkv sh)))))
+           (sp (and split (>= d 64) (>= sk 256) (c/member-int g (list 1 2 4)) (aligned? s (list 0 1 2) (if (= d 128) 16 8))
+                    (>= parts 2))))
+      (or-else
+        (if (and tc (splitk-ready! st) (c/rt-loaded? st "flash-tc-gqa8")) (decode-tc! st s sh g) 'unhandled)
+        (or-else
+          (if (and sp (splitk-ready! st)) (decode-splitk! st s sh g parts) 'unhandled)
+          (or-else
+            (if (and (not decode) bf (= (shape-bshd sh) 1) (= d 128) (>= sq 128) (or (= (shape-causal sh) 0) (= sq sk)))
+              (c/rt-accel st "flash-fwd-sm90a" (accel-args s sh))
+              'unhandled)
+            (or-else
+              (if (and split (= d 128) gqa (>= sk 64)) (decode-gqa! st s sh g) 'unhandled)
+              (or-else
+                (if (and (not decode) bf (= d 128) (>= sq 128) (not norm)) (forward-b128! st s sh) 'unhandled)
+                (forward-default! st s sh bf decode))))))))
+  ;; Default forward and decode kernels.
+  (def- (forward-default! w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w)) (s (list any)) (sh Shape) (bf bool) (decode bool)) -> (pair sym any) !e
+    (let ((d (shape-d sh)))
+      (launch! st "flash" (cat (if decode "flash_decode_" "flash_fwd_") (if bf "bf16_d" "f32_d") (str d))
+               (list (if decode 1 (c/ceil-div (shape-sq sh) 64)) (bhq sh) 1 (cond (decode 1024) ((or bf (= d 128)) 128) (t 256)) 1
+                     (if (or decode bf) 0 (f32-smem d)))
+               (append (role-ptrs s (list 0 1 2 3 5))
+                       (append (shape-params sh nil) (list (c/ptr-spec (addr s 10)) (c/u32-spec (shape-bshd sh)))))
+               "FlashAttention forward launch failed: ")))
+  ;; Scratch for n partial results per row group: addresses of the vectors, maxima and sums, or nil when it is unavailable. A
+  ;; poisoned session is not a session without scratch: it leaves with the error, so no fallback kernel runs.
+  (def- (partials! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (n int) (rows int) (d int)) -> any !e
+    (let ((meta (* n rows 4)) (vecs (* n rows d 4)))
+      (if (or (> meta 134217728) (> (+ vecs (* 2 meta)) 268435456))
+        nil
+        (let ((o (c/rt-workspace! st "flash-splitk-o" vecs)))
+          (if (symbolp o)
+            (no-scratch st o)
+            (let ((m (c/rt-workspace! st "flash-splitk-m" meta)))
+              (if (symbolp m)
+                (no-scratch st m)
+                (let ((x (c/rt-workspace! st "flash-splitk-s" meta))) (if (symbolp x) (no-scratch st x) (list o m x))))))))))
+  ;; nil for scratch that is missing for the reason why, or leaves with the error of a poisoned session.
+  (def- (no-scratch w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (why sym)) -> any !e
+    (c/fail-if (or (eq why 'poisoned) (c/rt-poisoned? st))
+               (c/err "ERR_SESSION_POISONED" "FlashAttention decode scratch unavailable: session is poisoned")))
+  ;; Tensor Core decode for 8 or 16 query heads per KV head, split over the key rows when scratch is available.
+  (def- (decode-tc! w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w)) (s (list any)) (sh Shape) (g int)) -> (pair sym any) !e
+    (let* ((kv (bhkv sh)) (sk (shape-sk sh)) (most (c/imax 1 (/ sk (if (<= kv 4) 32 64))))
+           (n0 (c/imax 1 (c/imin 64 (c/imin most (c/ceil-div (* (c/device-sms st) 3) kv)))))
+           (scr (if (> n0 1) (partials! st n0 (* kv g) 128) nil)) (n (if (null scr) 1 n0))
+           (ps (if (null scr) (list 0 0 0) scr)) (tag (if (= g 16) "tc_gqa16" "tc_gqa8")))
+      (c/must (launch! st "flash-tc-gqa8" (if (= g 16) "flash_decode_tc_gqa16_d128_bf16" "flash_decode_tc_gqa8_d128_bf16")
+                       (list n kv 1 64 1 0)
+                       (append (role-ptrs s (list 0 1 2 3 5))
+                               (append (c/ptr-specs ps) (append (c/u32-specs (list sk n)) (list (c/f32-spec (shape-scale sh))))))
+                       (cat tag " p1 launch: ")))
+      (if (= n 1)
+        (c/ok "")
+        (launch! st "flash-tc-gqa8" "flash_decode_tc_gqa8_reduce_d128_bf16" (list (bhq sh) 1 1 128 1 0)
+                 (append (c/ptr-specs ps) (append (role-ptrs s (list 3 5)) (c/u32-specs (list n)))) (cat tag " p2 launch: ")))))
+  ;; Decode split into n parts of the key rows, for up to 4 query heads per KV head. Declines without scratch.
+  (def- (decode-splitk! w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w)) (s (list any)) (sh Shape) (g int) (n int)) -> any !e
+    (let ((scr (partials! st n (* (bhkv sh) g) (shape-d sh))) (tag (cat "d" (str (shape-d sh)) "_g" (str g))))
+      (if (null scr)
+        'unhandled
+        (progn
+          (c/must (launch! st "flash-splitk" (cat "flash_decode_splitk_bf16_" tag) (list n (bhkv sh) 1 256 1 0)
+                           (append (role-ptrs s (list 0 1 2))
+                                   (append (c/ptr-specs scr)
+                                           (append (c/u32-specs (list (shape-sk sh) (shape-hq sh) n))
+                                                   (list (c/f32-spec (shape-scale sh))))))
+                           "splitk p1 launch: "))
+          (launch! st "flash-splitk" (cat "flash_decode_splitk_reduce_bf16_" tag) (list (bhq sh) 1 1 256 1 0)
+                   (append (c/ptr-specs scr) (append (role-ptrs s (list 3 5)) (c/u32-specs (list n (shape-hq sh)))))
+                   "splitk p2 launch: ")))))
+  ;; Single-pass decode on Blackwell that reads each KV head once.
+  (def- (decode-gqa! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (s (list any)) (sh Shape) (g int)) -> any !e
+    (let ((env (c/rt-env st "ALIEN_ML_FA_GQA_DECODE")))
+      (if (or (equal env "0") (not (aligned? s (list 1 2 3) 8)) (not (b128-ready! st))
+              (and (< (bhkv sh) 32) (not (equal env "1"))))
+        'unhandled
+        (launch! st "flash-b128-bf16" (if (= g 8) "flash_decode_gqa8_bf16_d128" "flash_decode_gqa16_bf16_d128")
+                 (list (bhkv sh) 1 1 256 1 0)
+                 (append (role-ptrs s (list 0 1 2 3 5))
+                         (append (c/i32-specs (list (shape-sk sh) (shape-hq sh) (shape-hkv sh)))
+                                 (list (c/f32-spec (shape-scale sh)))))
+                 (if (= g 8) "FlashDecode GQA-8 launch failed: " "FlashDecode GQA-16 launch failed: ")))))
+  ;; True when the scale times log2(e), rounded to binary32, is positive and finite.
+  (def- log2-scale-ok? ((v f64)) -> bool (and (f64< 0.0 v) (c/f32-finite-p (f64* v (c/f32-of 1.4426950408889634)))))
+  ;; bf16 forward with blocks of 128 rows. The Blackwell tensor kernels are offered the request first.
+  (def- (forward-b128! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (s (list any)) (sh Shape)) -> any !e
+    (if (or (equal (c/rt-env st "ALIEN_ML_FA_B128") "0") (not (log2-scale-ok? (shape-scale sh)))
+            (not (aligned? s (list 0 1 2 3) 16)))
+      'unhandled
+      (or-else
+        (c/rt-accel st "flash-fwd-fa4" (accel-args s sh))
+        (if (b128-ready! st)
+          (launch! st "flash-b128-bf16" (if (= (shape-bshd sh) 1) "flash_fwd_bf16_b128_bshd_d128" "flash_fwd_bf16_b128_d128")
+                   (list (c/ceil-div (shape-sq sh) 128) (bhq sh) 1 256 1 65536)
+                   (append (role-ptrs s (list 0 1 2 3 5 10)) (shape-params sh t)) "FlashAttention Br=128 launch failed: ")
+          'unhandled))))
+  ;; Training forward, which keeps the statistics of the backward. The IEEE kernel swaps the grid axes.
+  (def- (train-forward! w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w)) (s (list any)) (sh Shape) (ieee bool)) -> any !e
+    (let* ((big (= (shape-d sh) 128)) (sq (shape-sq sh)) (tiles (c/ceil-div sq 64))
+           (i (cond (ieee 0) ((= (shape-bshd sh) 1) (if big 10 9)) (big 8) (t 7))))
+      (or-else
+        (if (and (not ieee) (= (shape-bshd sh) 1) (>= sq 128) (or (= (shape-causal sh) 0) (= sq (shape-sk sh))))
+          (c/rt-accel st "flash-fwd-sm90a" (accel-args s sh))
+          'unhandled)
+        (or-else
+          (if (and (not ieee) big (>= sq 128)) (forward-b128! st s sh) 'unhandled)
+          (launch! st "flash" (nth i (train-names))
+                   (if ieee (list (bhq sh) tiles 1 128 1 (train-smem i)) (list tiles (bhq sh) 1 128 1 (train-smem i)))
+                   (append (role-ptrs s (list 0 1 2 3 5 10)) (shape-params sh nil))
+                   (if ieee "FlashAttention IEEE forward launch failed: " "FlashAttention training forward launch failed: "))))))
+
+  ;; ------------------------------------------------------------------ backward
+
+  ;; Session key of the delta that a backward leaves in a tensor.
+  (def- delta-key ((h any)) -> str (cat "flash-delta-" (str h)))
+  ;; What a delta was computed from: layout, dtype, shape, and the addresses of O, dO and the delta.
+  (def- delta-of ((s (list any)) (sh Shape)) -> (list any)
+    (list (shape-bshd sh) (c/tensorslot-dtype (role s 0)) (shape-b sh) (shape-hq sh) (shape-sq sh) (addr s 3) (addr s 4)
+          (addr s 6)))
+  ;; Forgets the deltas of the written roles is.
+  (def- (forget-deltas! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (s (list any)) (is (list i64))) -> any !e
+    (cond ((null is) nil)
+          ((null (role s (car is))) (forget-deltas! st s (cdr is)))
+          (t (let ((k (delta-key (c/tensorslot-handle (role s (car is))))))
+               (if (null (c/rt-state-get st k)) nil (c/rt-state-put! st k nil)))
+             (forget-deltas! st s (cdr is)))))
+  ;; Parameters of a gradient kernel; grads lists the gradient roles it writes.
+  (def- grad-params ((s (list any)) (sh Shape) (grads (list i64))) -> (list any)
+    (append (role-ptrs s (list 0 1 2 4 10 6)) (append (role-ptrs s grads) (shape-params sh nil))))
+  ;; Clears gradient role i.
+  (def- (clear! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (s (list any)) (i i64)) -> (pair sym any) !e
+    (if (= (c/rt-memset! st (addr s i) 0 (c/tensorslot-numel (role s i)) 4) 0)
+      (c/ok "")
+      (progn (c/rt-graph-failed! st) (c/err "ERR_CUDA" "FlashAttention gradient memset failed"))))
+  ;; Loads the deterministic backward kernels.
+  (def- (det-ready! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w))) -> (pair sym any) !e
+    (cond
+      ((c/rt-loaded? st "flash-det") (c/ok ""))
+      ((c/rt-capturing? st)
+       (c/rt-graph-failed! st)
+       (c/err "ERR_INVALID_ARG"
+              "deterministic FlashAttention backward not loaded yet: run it once under SET_DETERMINISTIC 1 before CGRAPH_BEGIN"))
+      (t (let ((f (c/rt-load! st "flash-det" (entries (det-names) 0 det-smem))))
+           (if (null f)
+             (c/ok "")
+             (c/errf "ERR_CUDA"
+                     (list "deterministic FlashAttention backward setup failed ("
+                           (if (eq (car f) 'load) "module load" (nth 1 f)) "): " (nth 2 f))))))))
+
+  ;; Steps of a backward in order. Each is (delta), (prep), (zero role), (grads entry-kind ...), which step! runs.
+  (def- backward-steps ((sh Shape) (train bool) (ieee bool) (det bool) (v2 bool)) -> (list any)
+    (let* ((shared (> (groups sh) 1)))
+      (cond
+        ((not train) (list (list 'delta) (list 's3-dq) (list 's3-kv)))
+        (ieee (append (list (list 'delta) (list 'zero 7) (list 'fused nil)) (if det (list (list 'det-dq)) nil)))
+        (t (append (cond ((= (shape-accum sh) 0) (list (list 'prep (and shared (not det)))))
+                         ((and shared (not det)) (list (list 'zero 8) (list 'zero 9)))
+                         (t nil))
+                   (if det (list (list 'det-kv) (list 'det-dq)) (list (list 'fused v2))))))))
+  ;; Runs one step.
+  (def- (step! w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w)) (s (list any)) (sh Shape) (ieee bool) (x (list any))) -> (pair sym any) !e
+    (let* ((d (shape-d sh)) (big (= d 128)) (bshd (= (shape-bshd sh) 1)) (rows (* (bhq sh) (shape-sq sh)))
+           (qt (c/ceil-div (shape-sq sh) 64)) (kt (c/ceil-div (shape-sk sh) 64)) (ty (if (and (bf16? s) (not ieee)) "bf16" "f32"))
+           (layout (+ (if bshd 2 0) (if big 1 0))))
+      (case (car x)
+        (zero (clear! st s (nth 1 x)))
+        (delta
+         (launch! st "flash" (cat "s3_flash_delta_" ty) (list (c/ceil-div rows 4) 1 1 128 1 0)
+                  (append (role-ptrs s (list 3 4 6)) (c/u32-specs (list rows d))) "FlashAttention delta launch failed: "))
+        (prep
+         (launch! st "flash" "flash_train_prep_bf16" (list (c/imin 1728 (+ (/ (* rows (/ d 8)) 256) 1)) 1 1 256 1 0)
+                  (append (role-ptrs s (list 3 4 6 7 8 9))
+                          (append (c/u32-specs (list rows d))
+                                  (list (c/u64-spec (if (nth 1 x) (* (bhkv sh) (shape-sk sh) d) 0)))))
+                  "FlashAttention fused backward prologue launch failed: "))
+        (s3-dq
+         (launch! st "flash" (cat "s3_flash_dq_" ty "_" (str d)) (list (* (bhq sh) qt) 1 1 128 1 0) (grad-params s sh (list 7))
+                  "FlashAttention dQ launch failed: "))
+        (s3-kv
+         (launch! st "flash" (cat "s3_flash_dkv_" ty "_" (str d)) (list (* (bhkv sh) kt) 1 1 128 1 0)
+                  (grad-params s sh (list 8 9)) "FlashAttention dK/dV launch failed: "))
+        (det-kv
+         (launch! st "flash-det" (nth (+ 5 layout) (det-names)) (list (bhkv sh) kt 1 128 1 (det-smem (+ 5 layout)))
+                  (grad-params s sh (list 8 9)) "FlashAttention deterministic dK / dV launch failed: "))
+        (det-dq
+         (let ((i (if ieee 0 (+ 1 layout))))
+           (launch! st "flash-det" (nth i (det-names)) (list qt (bhq sh) 1 128 1 (det-smem i)) (grad-params s sh (list 7))
+                    "FlashAttention deterministic dQ launch failed: ")))
+        (else (fused! st s sh ieee (nth 1 x) (if ieee 1 (+ 2 layout)) kt)))))
+  ;; Fused dQ, dK and dV of a training backward. Blackwell kernels are offered D=128 requests first.
+  (def- (fused! w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w)) (s (list any)) (sh Shape) (ieee bool) (v2 bool) (i i64) (kt int)) -> any !e
+    (or-else
+      (if (and (not ieee) (= (shape-d sh) 128))
+        (c/rt-accel st "flash-bwd-fa4"
+                    (append (list (addr s 0) (addr s 1) (addr s 2) (addr s 4) (addr s 10) (addr s 6) (addr s 7) (addr s 8) (addr s 9))
+                            (c/drop-n (accel-args s sh) 6)))
+        'unhandled)
+      (if v2
+        (launch! st "flash-bwd-v2"
+                 (if (= (shape-bshd sh) 1) "flash_train_bwd_bf16_bshd_d128_v2" "flash_train_bwd_bf16_d128_v2")
+                 (list (bhq sh) (c/ceil-div (shape-sk sh) 128) 1 256 1 150016) (grad-params s sh (list 7 8 9))
+                 "FlashAttention fused backward launch failed: ")
+        (launch! st "flash" (nth i (train-names)) (list (if ieee (bhkv sh) (bhq sh)) kt 1 128 1 (train-smem i))
+                 (grad-params s sh (list 7 8 9))
+                 (if ieee "FlashAttention IEEE backward launch failed: " "FlashAttention fused backward launch failed: ")))))
+  ;; Runs steps until one fails. A failure after a write leaves gradients half done, so it poisons an eager session.
+  (def- (steps! w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w)) (s (list any)) (sh Shape) (ieee bool) (xs (list any)) (dirty bool)) -> (pair sym any) !e
+    (if (null xs)
+      (c/ok "")
+      (let ((r (step! st s sh ieee (car xs))))
+        (cond
+          ((c/ok-p r) (steps! st s sh ieee (cdr xs) t))
+          (t
+           (cond
+             ((not dirty) nil)
+             ((c/rt-capturing? st) (c/rt-graph-failed! st))
+             (t (c/rt-poison! st)))
+           r)))))
+  ;; Backward of the plain, IEEE and training forms.
+  (def- (backward! w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w)) (s (list any)) (sh Shape) (train bool) (ieee bool)) -> (pair sym any) !e
+    (let* ((key (delta-key (c/tensorslot-handle (role s 6)))) (keep (and train (= (shape-accum sh) 1)))
+           (det (and train (c/rtstate-deterministic st)))
+           (v2 (and train (not det) (not ieee) (= (shape-d sh) 128) (>= (shape-sk sh) 256) (aligned? s (list 0 1 2 4) 16)
+                    (aligned? s (list 8 9) 8) (c/rt-loaded? st "flash-bwd-v2")
+                    (not (equal (c/rt-env st "ALIEN_ML_FLASH_BWD_V2") "0")))))
+      (c/fail-if (and keep (not (equal (c/rt-state-get st key) (delta-of s sh))))
+                 (c/err "ERR_INVALID_ARG"
+                        "FLASH_ATTN_TRAIN_BWD accum/bshd_accum requires delta initialized by a prior non-accum backward with matching layout, dtype, shape, O and dO"))
+      (if det (c/must (det-ready! st)) nil)
+      (if keep nil (forget-deltas! st s (list 6)))
+      (c/must (steps! st s sh ieee (backward-steps sh train ieee det v2) (and train (not det))))
+      (if keep nil (c/rt-state-put! st key (delta-of s sh)))
+      (c/ok "")))
+
+  ;; ------------------------------------------------------------------ dispatch
+
+  ;; First n handles, 0 for the absent norm.
+  (def- handles ((args (list any)) (n i64)) -> (list any)
+    (if (<= n 0) nil (cons (c/parse-u64 (car args)) (handles (cdr args) (- n 1)))))
+  ;; Runs a verb of kind 2 to 7: tensors, eight shape arguments and an optional layout.
+  (def- (attention! w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w)) (verb str) (kind i64) (args (list any))) -> any !e
+    (let* ((bwd (= (mod kind 2) 1)) (ns (if bwd 10 6)) (n (length args)) (opt (if (= n (+ ns 9)) (nth (+ ns 8) args) ""))
+           (layouts (c/member-int kind (list 2 6 7)))
+           (accum (if (and (= kind 7) (or (equal opt "accum") (equal opt "bshd_accum"))) 1 0))
+           (bshd (if (and layouts (or (equal opt "bshd") (and (= kind 7) (equal opt "bshd_accum")))) 1 0)))
+      (c/fail-if (and (not (= n (+ ns 8))) (= bshd 0) (= accum 0))
+                 (c/errf "ERR_PARSE"
+                         (list verb " expects " ns " slot handles and 8 shape/scale arguments"
+                               (cond ((= kind 7)
+                                      ", optionally followed by bshd, accum (reuses delta and accumulates dQ in-place), or bshd_accum")
+                                     (layouts ", optionally followed by bshd")
+                                     (t "")))))
+      (c/fail-if (not (c/rtstate-is-cuda st)) (c/err "ERR_NO_CUDA" "FlashAttention requires a CUDA session"))
+      (let* ((sh (shape-of (c/drop-n args ns) bshd accum))
+             (s (roles-of st args (if bwd (list 0 1 2 3 4 10 6 7 8 9) (list 0 1 2 3 5 10)) 0 (c/list-pad nil 11 nil) bwd)))
+        (check-request! st verb kind s sh)
+        (c/must (prepare! st))
+        (c/must (c/rt-graph-capture! st (handles args ns)))
+        (forget-deltas! st s (if bwd (list 7 8 9) (list 3 5 10)))
+        (cond (bwd (backward! st s sh (>= kind 5) (= kind 5)))
+              ((= kind 2) (forward! st s sh))
+              (t (train-forward! st s sh (= kind 4)))))))
+
+  ;; Loads the FP8 kernels.
+  (def- (fp8-ready! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w))) -> (pair sym any) !e
+    (cond
+      ((or (not (c/rtstate-is-cuda st)) (c/rtstate-mock st))
+       (c/err "ERR_UNSUPPORTED" "FLASH_ATTN_FP8 requires a physical sm_89+ CUDA device"))
+      ((c/rt-loaded? st "flash-b128-fp8") (c/ok ""))
+      ((c/rt-capturing? st) (c/err "ERR_CAPTURE" "call FLASH_ATTN_FP8_PREPARE before CUDA Graph capture"))
+      ((or (< (c/rtstate-cc-major st) 8) (and (= (c/rtstate-cc-major st) 8) (< (c/rtstate-cc-minor st) 9)))
+       (c/err "ERR_UNSUPPORTED" "FLASH_ATTN_FP8 requires sm_89 or newer"))
+      (t (let ((f (c/rt-load! st "flash-b128-fp8"
+                              (plain-entries (list "flash_fwd_fp8_b128_d128" "alien_fp8_transpose_v_128")))))
+           (cond ((null f) (c/rt-accel st "flash-prepare-fa4" nil) (c/ok ""))
+                 ((eq (car f) 'load) (c/errf "ERR_CUDA" (list "FLASH_ATTN_FP8 PTX load failed: " (nth 2 f))))
+                 (t (c/err "ERR_CUDA" "FLASH_ATTN_FP8 kernel lookup failed")))))))
+  ;; Handles at the front of the arguments, in order, or nil when one is malformed.
+  (def- fp8-handles ((args (list any)) (n i64) (acc (list any))) -> any
+    (if (= n 0)
+      (reverse acc)
+      (let ((h (c/parse-u64 (car args)))) (if (null h) nil (fp8-handles (cdr args) (- n 1) (cons h acc))))))
+  ;; True when tensor x is on the device with dtype dt, at least n elements and an aligned address. A BSHD output must also
+  ;; be writable.
+  (def- fp8-fits? ((x any) (dt i64) (n int) (al int) (output bool)) -> bool
+    (and (not (null x)) (c/tensorslot-is-cuda x) (not (= (c/tensorslot-ptr x) 0)) (= (c/tensorslot-dtype x) dt)
+         (>= (c/tensorslot-numel x) n) (= (mod (c/tensorslot-ptr x) al) 0) (not (and output (c/tensorslot-readonly x)))))
+  ;; True when x shares its bytes with one of ys.
+  (def- fp8-shares? ((x any) (ys (list any))) -> bool
+    (and (not (null ys)) (not (null x))
+         (or (and (not (null (car ys)))
+                  (c/ranges-overlap-p (c/tensorslot-ptr x) (c/tensorslot-nbytes x) (c/tensorslot-ptr (car ys))
+                                      (c/tensorslot-nbytes (car ys))))
+             (fp8-shares? x (cdr ys)))))
+  ;; Tensors of the handles; 0 and stale handles give nil.
+  (def- (tensors w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (hs (list any))) -> (list any) !e
+    (if (null hs) nil (cons (c/rt-tensor st (car hs)) (tensors st (cdr hs)))))
+
+  ;; FLASH_ATTN_FP8_FWD q k v o lse B Hq Hkv Sq Sk D qk_scale v_scale causal [vt|bshd]
+  (def- (fp8! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (args (list any))) -> any !e
+    (let* ((tail (c/at-or args 14 "0")) (bshd (equal tail "bshd")) (hs5 (fp8-handles args 5 nil))
+           (h5 (if bshd 0 (c/parse-u64 tail))) (v (c/parse-ints args (list 5 6 7 8 9 10 13)))
+           (qk (c/parse-f64 (nth 11 args))) (vs (c/parse-f64 (nth 12 args))))
+      (c/fail-if (or (null hs5) (null h5) (null v) (null qk) (null vs) (not (c/f64-finite-p qk)) (not (c/f64-finite-p vs))
+                     (not (log2-scale-ok? (c/f32-of qk))) (not (c/f32-finite-p vs)))
+                 (c/err "ERR_INVALID_ARG"
+                        "FLASH_ATTN_FP8_FWD: bad args/shape (requires D=128, Sk%16==0, positive finite f32 qk_scale, finite f32 v_scale)"))
+      (let* ((b (nth 0 v)) (hq (nth 1 v)) (hkv (nth 2 v)) (sq (nth 3 v)) (sk (nth 4 v)) (ca (nth 6 v))
+             (s (tensors st (append hs5 (list h5)))))
+        (c/fail-if (or (< b 1) (< hq 1) (< hkv 1) (not (= (mod hq hkv) 0)) (< sq 1) (< sk 16) (not (= (mod sk 16) 0))
+                       (not (= (nth 5 v) 128)) (not (c/member-int ca (list 0 1))))
+                   (c/err "ERR_INVALID_ARG" "FLASH_ATTN_FP8_FWD: bad args/shape"))
+        (c/fail-if (or (> (* b hq) 65535) (> (* b hkv) 65535)) (c/err "ERR_INVALID_ARG" "FLASH_ATTN_FP8_FWD: shape overflow"))
+        (if bshd
+          (c/fail-if (not (c/rtstate-is-cuda st)) (c/err "ERR_NO_CUDA" "FLASH_ATTN_FP8_FWD(bshd): requires CUDA session"))
+          (c/must (fp8-ready! st)))
+        (let* ((rows (* b hq sq)) (qn (* rows 128)) (kn (* b hkv sk 128)) (lse (role s 4)) (vt (role s 5)))
+          (c/fail-if (or (not (fp8-fits? (role s 0) 9 qn 16 nil)) (not (fp8-fits? (role s 1) 9 kn 16 nil))
+                         (not (fp8-fits? (role s 2) 9 kn 16 nil)) (not (fp8-fits? (role s 3) 8 qn (if bshd 2 16) bshd))
+                         (and (or (not bshd) (not (= (nth 4 hs5) 0))) (not (fp8-fits? lse 0 rows 4 bshd)))
+                         (and (not (= h5 0)) (not (fp8-fits? vt 9 kn 16 nil)))
+                         (fp8-shares? (role s 3) (list (role s 0) (role s 1) (role s 2) lse vt))
+                         (fp8-shares? lse (list (role s 0) (role s 1) (role s 2) vt)))
+                     (c/err "ERR_INVALID_ARG" "FLASH_ATTN_FP8_FWD: bad slot dtype, size, alignment or alias"))
+          (let ((call (list (addr s 0) (addr s 1) (addr s 2) (addr s 3) (addr s 4) b hq hkv sq sk (c/f32-of qk) (c/f32-of vs) ca)))
+            (if bshd (fp8-bshd! st s call) (fp8-bhsd! st s call kn)))))))
+  ;; BSHD forward, which only the Hopper kernels of another subsystem run.
+  (def- (fp8-bshd! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (s (list any)) (call (list any))) -> any !e
+    (let ((sq (nth 8 call)) (sk (nth 9 call)))
+      (c/fail-if (or (c/rtstate-mock st) (not (equal (c/rtstate-sm-arch st) "sm_90")) (< sq 128) (< sk 128)
+                     (and (= (nth 12 call) 1) (not (= sq sk))))
+                 (c/err "ERR_UNSUPPORTED" "FLASH_ATTN_FP8_FWD(bshd): requires Hopper sm_90a with Sq,Sk>=128"))
+      (let ((r (c/rt-accel st "flash-fp8-sm90a" call)))
+        (if (c/ok-p r) (forget-deltas! st s (list 3 4)) nil)
+        (if (eq r 'unhandled) (c/err "ERR_UNSUPPORTED" "FLASH_ATTN_FP8_FWD(bshd): Hopper sm_90a FA3 unavailable") r))))
+  ;; BHSD forward. The kernel reads V transposed: the caller passes that copy, or scratch receives it first.
+  (def- (fp8-bhsd! w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w)) (s (list any)) (call (list any)) (kn int)) -> any !e
+    (let* ((given (not (null (role s 5)))) (b (nth 5 call)) (hq (nth 6 call)) (hkv (nth 7 call)) (sq (nth 8 call))
+           (sk (nth 9 call)))
+      (or-else
+        (if given 'unhandled (c/rt-accel st "flash-fp8-fa4" call))
+        (let ((vt (if given (addr s 5) (c/rt-workspace! st "flash-fp8-vt" kn))))
+          (c/fail-if (eq vt 'poisoned) (c/err "ERR_SESSION_POISONED" "FLASH_ATTN_FP8_FWD: vt scratch unavailable: session is poisoned"))
+          (c/fail-if (eq vt 'cold) (c/err "ERR_CAPTURE" "FLASH_ATTN_FP8_FWD: warm up or pass vt_scratch before capture"))
+          (c/fail-if (eq vt 'retired) (c/err "ERR_OOM" "FLASH_ATTN_FP8_FWD: vt retire list OOM"))
+          (c/fail-if (symbolp vt) (c/err "ERR_OOM" "FLASH_ATTN_FP8_FWD: vt scratch OOM"))
+          (if given
+            nil
+            (c/must (launch! st "flash-b128-fp8" "alien_fp8_transpose_v_128" (list (c/ceil-div sk 32) 4 (* b hkv) 32 8 0)
+                             (append (c/ptr-specs (list (addr s 2) vt)) (c/i32-specs (list sk)))
+                             "FLASH_ATTN_FP8_FWD V transpose failed: ")))
+          (launch! st "flash-b128-fp8" "flash_fwd_fp8_b128_d128" (list (c/ceil-div sq 128) (* b hq) 1 256 1 32768)
+                   (append (c/ptr-specs (list (addr s 0) (addr s 1) vt (addr s 3) (addr s 4)))
+                           (append (c/i32-specs (list sq sk hq (/ hq hkv)))
+                                   (list (c/f32-spec (nth 10 call)) (c/f32-spec (nth 11 call)) (c/i32-spec (nth 12 call)))))
+                   "FLASH_ATTN_FP8_FWD launch failed: ")))))
+
+  ;; Runs a FlashAttention verb, or returns unhandled for another one.
+  (def (flash-dispatch w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (verb str) (args (list any))) -> any !e
+    (let ((kind (c/name-index verb (flash-verb-names) 1)) (n (length args)))
+      (cond
+        ((= kind 0) 'unhandled)
+        ((= kind 1) (if (= n 0) (prepare! st) (c/err "ERR_PARSE" "FLASH_ATTN_PREPARE takes no arguments")))
+        ((<= kind 7) (catch-return (attention! st verb kind args)))
+        (t (let ((r (cond ((= kind 8) (if (= n 0) (fp8-ready! st) (c/err "ERR_PARSE" "FLASH_ATTN_FP8_PREPARE takes 0 args")))
+                          ((or (= n 14) (= n 15)) (catch-return (fp8! st args)))
+                          (t (c/err "ERR_PARSE" "FLASH_ATTN_FP8_FWD takes 14 or 15 args")))))
+             (if (c/ok-p r) nil (c/rt-graph-failed! st))
+             r))))))

@@ -1,0 +1,450 @@
+;;; ext/ml/rt_aln/cuda/cuda_attn_ctx.aln -- Contract between the Pure-Alien CUDA attention modules and the runtime core.
+;;;
+;;; An RtState carries the facts of one session and the driver, a value of any type that implements the trait AttnDriver.
+;;; The driver is a trait instance and not a table of closures, because the compiler rejects the dynamic calls inside the
+;;; PTX emitters in any program that stores an effectful closure, and the core links these modules and the emitters into one
+;;; binary. The instance decides the effects: a mock can use actors while the real driver uses FFI.
+;;;
+;;; Results are (ok . value) or (err . RtErr). Codes and messages keep the spelling of the C runtime. Device addresses,
+;;; element counts and handles are exact integers of any size, so products are computed first and compared with their limit
+;;; afterwards. 0 is a null address and never a live handle. Alien treats 0 as true, so every test on such a value compares
+;;; it with 0.
+;;;
+;;; attn-op runs one operation, (attn-op driver op args). The driver must implement all of them:
+;;;
+;;;   poisoned?, capturing?  () -> bool
+;;;   tensor-get  (handle) -> TensorSlot, or nil for a handle that is not live
+;;;   env         (name) -> string or nil
+;;;   state-get   (key) -> value or nil            state-put!  (key value)
+;;;                 plain data the core keeps for the session, such as the delta of a flash backward
+;;;   loaded?     (key) -> bool
+;;;   load!       (key entries) -> nil, or (stage name rc) with stage load, fn or attr. The core takes the PTX text of a
+;;;                 module from cuda-attn-ptx, resolves each (name bytes) entry, and sets the attribute
+;;;                 MAX_DYNAMIC_SHARED_SIZE_BYTES of the entry to bytes when smem-opt-in? holds. A failed module is unloaded
+;;;                 and stays not loaded.
+;;;   unload!     (key) -> anything. Unloads a loaded module, so that a later load! can load it again.
+;;;   launch!     (key entry gx gy gz bx by bz smem params) -> driver rc. params lists (tag value) in PTX order; tags are
+;;;                 ptr, i32, u32, i64, u64, f32 and f64. The jagged kernels take one struct by value, given as
+;;;                 (struct fields) with explicit padding fields.
+;;;   memset!     (address value count width) -> driver rc, asynchronous on the current stream
+;;;   copy!       (dst src bytes) -> driver rc, asynchronous on the current stream
+;;;   workspace!  (key bytes) -> address of scratch for the current stream, or a symbol that says why there is none: cold
+;;;                 (a capture may not size it), oom, streams, retired, overflow, sync, release, full, poisoned. The keys
+;;;                 are jagged, paged-decode, flash-fp8-vt, flash-splitk-o, flash-splitk-m and flash-splitk-s, and
+;;;                 workspace-bytes gives the size to allocate. A block that a live graph may read is retired, not freed,
+;;;                 and a capture of paged-decode gets scratch private to the graph.
+;;;   workspace-stats  (key) -> (bytes streams retired)
+;;;   poison!, graph-failed!  () -> anything
+;;;   graph-capture!  (handles) -> nil, or an RtErr. Keeps the tensors with the graph under capture; 0 entries are skipped.
+;;;   accel       (name args) -> unhandled, (ok . "") or (err . RtErr). Fast paths of other subsystems: Hopper and Blackwell
+;;;                 FlashAttention, skinny GEMM and argmax, residual RMSNorm. unhandled sends the request to the kernels here.
+;;;                 fp4-rmsnorm-wide-bf16, a bf16 RMSNorm wider than 8192, has no kernel here and must be handled.
+;;;   blas-caps   () -> (loaded gemm-ex strided-ex sgemm-strided)
+;;;   blas-packed!  (a b c m n k ta tb ieee) -> result; a, b and c are (address elements dtype)
+;;;   blas-gemm!  (spec) -> cuBLAS status, in default math mode; the core restores pedantic mode
+;;;   allreduce!  (group sequence src dst elements dtype) -> result, recorded into the graph under capture
+;;;   static-weights!  (on) -> result
+;;;   embedding-reset!  (handle) -> anything; forgets the update history of a cleared embedding table
+
+(module cuda_attn_ctx
+  (export
+    AttnDriver attn-op RtErr make-rterr rterr-p rterr-code rterr-msg
+    TensorSlot make-tensorslot tensorslot-p tensorslot-handle tensorslot-dtype tensorslot-numel tensorslot-nbytes
+    tensorslot-alloc tensorslot-is-cuda tensorslot-ptr tensorslot-readonly
+    RtState make-rtstate rtstate-drv rtstate-is-cuda rtstate-sm-arch rtstate-sm-count rtstate-max-smem rtstate-cc-major
+    rtstate-cc-minor rtstate-mock rtstate-deterministic rtstate-tf32 rt-state-new rtstate-with-is-cuda rtstate-with-sm-arch
+    rtstate-with-sm-count rtstate-with-max-smem rtstate-with-cc-major rtstate-with-cc-minor rtstate-with-mock
+    rtstate-with-deterministic rtstate-with-tf32
+    DT-F32 DT-I32 DT-U32 DT-I64 DT-F16 DT-BF16 DT-U8 dtype-size
+    ok err errf ok-p result-val must fail-if bail
+    rt-poisoned? rt-capturing? rt-tensor rt-env rt-state-get rt-state-put! rt-loaded? rt-load! rt-unload! rt-launch! rt-memset! rt-copy!
+    rt-workspace! rt-workspace-stats rt-poison! rt-graph-failed! rt-graph-capture! rt-accel rt-blas-caps rt-blas-packed!
+    rt-blas-gemm! rt-allreduce! rt-static-weights! rt-embedding-reset! workspace-bytes smem-opt-in? device-sms
+    load-message
+    ptr-spec i32-spec u32-spec i64-spec u64-spec f32-spec f64-spec ptr-specs i32-specs u32-specs
+    at-or list-set list-pad drop-n ceil-div round-up imin imax fits-i64? ranges-overlap-p align-up256 name-index member-int
+    parse-u64 parse-i64 parse-int parse-ints parse-f64 parse-f32 f32-of f32-finite-p f64-finite-p f64-underflow-p f64-floor sm-num find-char
+    trunc-str)
+
+  ;; ------------------------------------------------------------------ records
+
+  ;; The runtime core as these modules see it. The header lists the operations.
+  (trait (AttnDriver w !e)
+    (attn-op ((x w) (op sym) (args (list any))) -> any !e))
+
+  ;; One wire error: the code and the message the client reads.
+  (struct RtErr (code str) (msg str))
+
+  ;; A live tensor: generation-tagged handle, dtype code, elements, used and allocated bytes, whether it is on the device,
+  ;; device address, and whether writes must be refused.
+  (struct TensorSlot
+    (handle int) (dtype i64) (numel int) (nbytes int) (alloc int) (is-cuda bool) (ptr int) (readonly bool))
+
+  ;; One session: the driver, then device facts and the settings of SET_DETERMINISTIC and SET_TF32. sm-count is the number
+  ;; of stream processors and max-smem the largest shared memory a kernel may opt into.
+  (struct (RtState w)
+    (drv w) (is-cuda bool) (sm-arch str) (sm-count i64) (max-smem i64) (cc-major i64) (cc-minor i64) (mock bool)
+    (deterministic bool) (tf32 bool))
+
+  ;; A session on an sm_80 device with 108 stream processors.
+  (def (rt-state-new w) ((drv w)) -> (RtState w) (make-rtstate drv t "sm_80" 108 166912 8 0 nil nil nil))
+
+  ;; Dtype codes of the wire protocol that attention verbs accept.
+  (def DT-F32 () -> i64 0)
+  (def DT-I32 () -> i64 2)
+  (def DT-U32 () -> i64 3)
+  (def DT-I64 () -> i64 4)
+  (def DT-F16 () -> i64 7)
+  (def DT-BF16 () -> i64 8)
+  (def DT-U8 () -> i64 9)
+
+  ;; Bytes per element of a dtype code (f32 f64 i32 u32 i64 u64 bool f16 bf16 u8), or 0 for an unknown code.
+  (def dtype-size ((dt i64)) -> i64
+    (if (and (>= dt 0) (<= dt 9)) (nth dt (list 4 8 4 4 8 8 1 2 2 1)) 0))
+
+  ;; ------------------------------------------------------------------ results
+
+  ;; Successful result.
+  (def ok ((v any)) -> (pair sym any) (cons 'ok v))
+  ;; Failed result with a wire code and message.
+  (def err ((code str) (msg str)) -> (pair sym any) (cons 'err (make-rterr code msg)))
+  ;; Failed result whose message is the text of all parts.
+  (def errf ((code str) (parts (list any))) -> (pair sym any) (err code (string-join (texts parts) "")))
+  ;; Text of each part.
+  (def- texts ((xs (list any))) -> (list str)
+    (if (null xs) nil (cons (if (stringp (car xs)) (car xs) (str (car xs))) (texts (cdr xs)))))
+  ;; True for a successful result.
+  (def ok-p ((r any)) -> bool (and (pairp r) (eq (car r) 'ok)))
+  ;; Value of a successful result, else nil.
+  (def result-val ((r any)) -> any (if (ok-p r) (cdr r) nil))
+  ;; Leaves the enclosing catch-return with r.
+  (def bail ((r any)) -> any (return-val r))
+  ;; Value of a result, or leaves the enclosing catch-return with its error.
+  (def must ((r any)) -> any (if (ok-p r) (cdr r) (return-val r)))
+  ;; Leaves the enclosing catch-return with r when bad holds.
+  (def fail-if ((bad any) (r any)) -> any (if bad (return-val r) nil))
+
+  ;; ------------------------------------------------------------------ driver operations
+
+  ;; Runs one operation of the driver.
+  (def- (op w !e :where (AttnDriver w !e)) ((st (RtState w)) (name sym) (args (list any))) -> any !e
+    (attn-op (rtstate-drv st) name args))
+  ;; True after a fault left device memory in an unknown state.
+  (def (rt-poisoned? w !e :where (AttnDriver w !e)) ((st (RtState w))) -> bool !e (if (op st 'poisoned? nil) t nil))
+  ;; True while the current stream records a CUDA graph.
+  (def (rt-capturing? w !e :where (AttnDriver w !e)) ((st (RtState w))) -> bool !e (if (op st 'capturing? nil) t nil))
+  ;; Live tensor of a handle, or nil. The null handle never reaches the driver.
+  (def (rt-tensor w !e :where (AttnDriver w !e)) ((st (RtState w)) (h any)) -> any !e
+    (if (or (null h) (<= h 0)) nil (op st 'tensor-get (list h))))
+  ;; Environment variable, or nil.
+  (def (rt-env w !e :where (AttnDriver w !e)) ((st (RtState w)) (name str)) -> any !e (op st 'env (list name)))
+  ;; Session value of a key, or nil.
+  (def (rt-state-get w !e :where (AttnDriver w !e)) ((st (RtState w)) (key str)) -> any !e (op st 'state-get (list key)))
+  ;; Stores a session value.
+  (def (rt-state-put! w !e :where (AttnDriver w !e)) ((st (RtState w)) (key str) (v any)) -> any !e
+    (op st 'state-put! (list key v)))
+  ;; True when a PTX module is loaded.
+  (def (rt-loaded? w !e :where (AttnDriver w !e)) ((st (RtState w)) (key str)) -> bool !e
+    (if (op st 'loaded? (list key)) t nil))
+  ;; Loads a PTX module; returns nil or (stage name rc).
+  (def (rt-load! w !e :where (AttnDriver w !e)) ((st (RtState w)) (key str) (entries (list any))) -> any !e
+    (op st 'load! (list key entries)))
+  ;; Unloads a PTX module.
+  (def (rt-unload! w !e :where (AttnDriver w !e)) ((st (RtState w)) (key str)) -> any !e (op st 'unload! (list key)))
+  ;; Launches a kernel of a loaded module on grid (gx gy gz bx by smem); returns the driver rc.
+  (def (rt-launch! w !e :where (AttnDriver w !e)) ((st (RtState w)) (key str) (entry str) (grid (list any)) (params (list any)))
+    -> any !e
+    (op st 'launch!
+        (list key entry (nth 0 grid) (nth 1 grid) (nth 2 grid) (nth 3 grid) (nth 4 grid) 1 (nth 5 grid) params)))
+  ;; Fills count elements of width bytes; returns the driver rc.
+  (def (rt-memset! w !e :where (AttnDriver w !e)) ((st (RtState w)) (p any) (v any) (count any) (width i64)) -> any !e
+    (op st 'memset! (list p v count width)))
+  ;; Copies device memory; returns the driver rc.
+  (def (rt-copy! w !e :where (AttnDriver w !e)) ((st (RtState w)) (dst any) (src any) (n any)) -> any !e
+    (op st 'copy! (list dst src n)))
+  ;; Scratch address of at least n bytes, or the symbol that says why there is none. A null address counts as oom.
+  (def (rt-workspace! w !e :where (AttnDriver w !e)) ((st (RtState w)) (key str) (n any)) -> any !e
+    (let ((p (op st 'workspace! (list key n)))) (cond ((null p) 'oom) ((symbolp p) p) ((= p 0) 'oom) (t p))))
+  ;; Bytes, streams and retired blocks of a workspace.
+  (def (rt-workspace-stats w !e :where (AttnDriver w !e)) ((st (RtState w)) (key str)) -> any !e
+    (op st 'workspace-stats (list key)))
+  ;; Refuses all further work of the session.
+  (def (rt-poison! w !e :where (AttnDriver w !e)) ((st (RtState w))) -> any !e (op st 'poison! nil))
+  ;; Marks the graph under capture as failed, so that it cannot be instantiated.
+  (def (rt-graph-failed! w !e :where (AttnDriver w !e)) ((st (RtState w))) -> any !e (op st 'graph-failed! nil))
+  ;; Keeps tensors with the graph under capture. Does nothing outside a capture.
+  (def (rt-graph-capture! w !e :where (AttnDriver w !e)) ((st (RtState w)) (handles (list any))) -> (pair sym any) !e
+    (let ((e (if (rt-capturing? st) (op st 'graph-capture! (list handles)) nil))) (if (null e) (ok "") (cons 'err e))))
+  ;; Offers a request to a fast path of another subsystem.
+  (def (rt-accel w !e :where (AttnDriver w !e)) ((st (RtState w)) (name str) (args (list any))) -> any !e
+    (op st 'accel (list name args)))
+  ;; What the cuBLAS library offers.
+  (def (rt-blas-caps w !e :where (AttnDriver w !e)) ((st (RtState w))) -> any !e (op st 'blas-caps nil))
+  ;; Dense product of packed row-major matrices.
+  (def (rt-blas-packed! w !e :where (AttnDriver w !e)) ((st (RtState w)) (args (list any))) -> any !e
+    (op st 'blas-packed! args))
+  ;; Strided or batched product; returns the cuBLAS status.
+  (def (rt-blas-gemm! w !e :where (AttnDriver w !e)) ((st (RtState w)) (spec (list any))) -> any !e
+    (op st 'blas-gemm! (list spec)))
+  ;; Records an all-reduce into the graph under capture.
+  (def (rt-allreduce! w !e :where (AttnDriver w !e)) ((st (RtState w)) (args (list any))) -> any !e (op st 'allreduce! args))
+  ;; Allows or revokes transposed copies of FP32 weights.
+  (def (rt-static-weights! w !e :where (AttnDriver w !e)) ((st (RtState w)) (on bool)) -> any !e
+    (op st 'static-weights! (list on)))
+  ;; Forgets the update history of a cleared embedding table.
+  (def (rt-embedding-reset! w !e :where (AttnDriver w !e)) ((st (RtState w)) (h any)) -> any !e
+    (op st 'embedding-reset! (list h)))
+
+  ;; True when a kernel with n bytes of dynamic shared memory needs the opt-in attribute. A kernel may use 49152 bytes without
+  ;; it, and its static shared memory counts against them: flash_fwd_f32_d64 has 49152 dynamic and 4 static bytes.
+  (def smem-opt-in? ((n int)) -> bool (>= n 49152))
+  ;; Stream processors that the planners divide work over. An unknown count, 0 or less, is taken as 108, as in the C runtime.
+  (def (device-sms w) ((st (RtState w))) -> i64 (if (> (rtstate-sm-count st) 0) (rtstate-sm-count st) 108))
+
+  ;; Bytes to allocate for a workspace that needs n bytes and has cur, by the size classes of the C runtime. The split-K
+  ;; blocks have floors, the FP8 block is exact, and the others grow by doubling.
+  (def workspace-bytes ((key str) (n any) (cur any)) -> any
+    (cond
+      ((equal key "flash-fp8-vt") n)
+      ((equal key "flash-splitk-o") (imax n 8388608))
+      ((or (equal key "flash-splitk-m") (equal key "flash-splitk-s")) (imax n 65536))
+      ((equal key "paged-decode") (double-to 1048576 n))
+      ((> n 16777216) (round-up n 1048576))
+      ((>= cur 8388608) (if (>= cur n) cur 16777216))
+      (t (double-to (if (= cur 0) 1048576 (* cur 2)) n))))
+  ;; Doubles v until it covers n.
+  (def- double-to ((v any) (n any)) -> any (if (< v n) (double-to (* v 2) n) v))
+
+  ;; Error of a failed load!: the three format parts are texts around the entry name and the rc.
+  (def load-message ((fault (list any)) (load-text str) (fn-pre str) (fn-post str)) -> (pair sym any)
+    (if (eq (car fault) 'load)
+      (errf "ERR_CUDA" (list load-text (nth 2 fault)))
+      (errf "ERR_CUDA" (list fn-pre (nth 1 fault) fn-post (if (equal fn-post ") failed") "" (nth 2 fault))))))
+
+  ;; ------------------------------------------------------------------ kernel parameters
+
+  ;; Device address parameter.
+  (def ptr-spec ((p any)) -> (list any) (list 'ptr p))
+  ;; Signed 32-bit parameter.
+  (def i32-spec ((v any)) -> (list any) (list 'i32 v))
+  ;; Unsigned 32-bit parameter.
+  (def u32-spec ((v any)) -> (list any) (list 'u32 v))
+  ;; Signed 64-bit parameter.
+  (def i64-spec ((v any)) -> (list any) (list 'i64 v))
+  ;; Unsigned 64-bit parameter.
+  (def u64-spec ((v any)) -> (list any) (list 'u64 v))
+  ;; Binary32 parameter, already rounded to the value the kernel reads.
+  (def f32-spec ((v f64)) -> (list any) (list 'f32 (f32-of v)))
+  ;; Binary64 parameter.
+  (def f64-spec ((v f64)) -> (list any) (list 'f64 v))
+  ;; Address parameters.
+  (def ptr-specs ((ps (list any))) -> (list any) (if (null ps) nil (cons (ptr-spec (car ps)) (ptr-specs (cdr ps)))))
+  ;; Signed 32-bit parameters.
+  (def i32-specs ((vs (list any))) -> (list any) (if (null vs) nil (cons (i32-spec (car vs)) (i32-specs (cdr vs)))))
+  ;; Unsigned 32-bit parameters.
+  (def u32-specs ((vs (list any))) -> (list any) (if (null vs) nil (cons (u32-spec (car vs)) (u32-specs (cdr vs)))))
+
+  ;; ------------------------------------------------------------------ lists and arithmetic
+
+  ;; Element i, or dflt past the end.
+  (def at-or ((xs (list any)) (i i64) (dflt any)) -> any
+    (cond ((null xs) dflt) ((<= i 0) (car xs)) (t (at-or (cdr xs) (- i 1) dflt))))
+  ;; Replaces element i, growing the list with nil when needed.
+  (def list-set ((xs (list any)) (i i64) (v any)) -> (list any)
+    (cond ((<= i 0) (cons v (if (null xs) nil (cdr xs))))
+          ((null xs) (cons nil (list-set nil (- i 1) v)))
+          (t (cons (car xs) (list-set (cdr xs) (- i 1) v)))))
+  ;; First n elements, filled up with v.
+  (def list-pad ((xs (list any)) (n i64) (v any)) -> (list any)
+    (cond ((<= n 0) nil)
+          ((null xs) (cons v (list-pad nil (- n 1) v)))
+          (t (cons (car xs) (list-pad (cdr xs) (- n 1) v)))))
+  ;; List without its first n elements.
+  (def drop-n ((xs (list any)) (n i64)) -> (list any) (if (or (null xs) (<= n 0)) xs (drop-n (cdr xs) (- n 1))))
+  ;; Quotient rounded up, for a >= 0 and b > 0.
+  (def ceil-div ((a any) (b any)) -> any (/ (+ a (- b 1)) b))
+  ;; Smallest multiple of b that covers a.
+  (def round-up ((a any) (b any)) -> any (* (ceil-div a b) b))
+  ;; Smaller of two integers.
+  (def imin ((a any) (b any)) -> any (if (< a b) a b))
+  ;; Larger of two integers.
+  (def imax ((a any) (b any)) -> any (if (> a b) a b))
+  ;; True when an exact integer fits a signed 64-bit word.
+  (def fits-i64? ((v any)) -> bool (and (>= v -9223372036854775808) (<= v 9223372036854775807)))
+  ;; True when [a, a+na) meets [b, b+nb).
+  (def ranges-overlap-p ((a any) (na any) (b any) (nb any)) -> bool
+    (and (> na 0) (> nb 0) (< a (+ b nb)) (< b (+ a na))))
+  ;; Rounds up to 256 bytes.
+  (def align-up256 ((n any)) -> any (round-up n 256))
+  ;; Position of s in xs counted from i, or 0.
+  (def name-index ((s str) (xs (list str)) (i i64)) -> i64
+    (cond ((null xs) 0) ((equal s (car xs)) i) (t (name-index s (cdr xs) (+ i 1)))))
+  ;; True when an integer is in a list.
+  (def member-int ((v any) (xs (list any))) -> bool
+    (cond ((null xs) nil) ((= v (car xs)) t) (t (member-int v (cdr xs)))))
+
+  ;; ------------------------------------------------------------------ wire tokens
+
+  ;; True for an ASCII digit.
+  (def- digit-p ((b i64)) -> bool (and (>= b 48) (<= b 57)))
+  ;; Decimal digits s[i..n) added to v, or nil for another byte or a value above lim.
+  (def- digits ((s str) (i i64) (n i64) (v any) (lim any)) -> any
+    (cond ((>= i n) v)
+          ((not (digit-p (byte s i))) nil)
+          (t (let ((w (+ (* v 10) (- (byte s i) 48)))) (if (> w lim) nil (digits s (+ i 1) n w lim))))))
+  ;; Unsigned 64-bit decimal without sign or separators, or nil.
+  (def parse-u64 ((s any)) -> any
+    (if (or (null s) (= (len s) 0)) nil (digits s 0 (len s) 0 18446744073709551615)))
+  ;; Signed 64-bit decimal with an optional minus sign, or nil.
+  (def parse-i64 ((s any)) -> any
+    (let ((n (if (null s) 0 (len s))))
+      (cond ((= n 0) nil)
+            ((not (= (byte s 0) 45)) (digits s 0 n 0 9223372036854775807))
+            ((= n 1) nil)
+            (t (let ((v (digits s 1 n 0 9223372036854775808))) (if (null v) nil (- 0 v)))))))
+  ;; Signed decimal that fits a C int, or nil.
+  (def parse-int ((s any)) -> any
+    (let ((v (parse-i64 s))) (if (or (null v) (< v -2147483648) (> v 2147483647)) nil v)))
+  ;; C ints at positions is of the argument list, or nil when any is bad.
+  (def parse-ints ((args (list any)) (is (list i64))) -> any (ints-go args is nil))
+  ;; Collects the parsed integers in order.
+  (def- ints-go ((args (list any)) (is (list i64)) (acc (list any))) -> any
+    (if (null is)
+      (reverse acc)
+      (let ((v (parse-int (at-or args (car is) nil)))) (if (null v) nil (ints-go args (cdr is) (cons v acc))))))
+
+  ;; First index from i on whose byte is not a digit of the base.
+  (def- skip-digits ((s str) (i i64) (n i64) (hex bool)) -> i64
+    (if (and (< i n) (>= (digit-value (byte s i) hex) 0)) (skip-digits s (+ i 1) n hex) i))
+  ;; Value of a decimal or hexadecimal digit, or -1.
+  (def- digit-value ((b i64) (hex bool)) -> i64
+    (cond ((digit-p b) (- b 48)) ((not hex) -1) ((and (>= b 97) (<= b 102)) (- b 87)) ((and (>= b 65) (<= b 70)) (- b 55)) (t -1)))
+  ;; True when s[i..n) is empty or a complete exponent after the letter e or, in a hexadecimal float, p.
+  (def- exponent-p ((s str) (i i64) (n i64) (hex bool)) -> bool
+    (cond ((= i n) t)
+          ((= (u64-or (byte s i) 32) (if hex 112 101))
+           (let* ((j (exponent-start s i n)) (k (skip-digits s j n nil))) (and (> k j) (= k n))))
+          (t nil)))
+  ;; Index of the first digit of the exponent whose letter is at i.
+  (def- exponent-start ((s str) (i i64) (n i64)) -> i64
+    (if (and (< (+ i 1) n) (or (= (byte s (+ i 1)) 43) (= (byte s (+ i 1)) 45))) (+ i 2) (+ i 1)))
+  ;; Parts of a float token of C: (negative hexadecimal first-digit point end-of-digits), or nil when it is malformed. point is
+  ;; the index of the point, or of the end of the digits without one.
+  (def- float-parts ((s str)) -> any
+    (let* ((n (len s)) (neg (and (> n 0) (= (byte s 0) 45))) (j (if (or neg (and (> n 0) (= (byte s 0) 43))) 1 0))
+           (hex (and (> n (+ j 2)) (= (byte s j) 48) (= (u64-or (byte s (+ j 1)) 32) 120))) (i0 (if hex (+ j 2) j))
+           (i1 (skip-digits s i0 n hex)) (dot (and (< i1 n) (= (byte s i1) 46))) (i2 (if dot (skip-digits s (+ i1 1) n hex) i1)))
+      (if (and (or (> i1 i0) (> i2 (+ i1 1))) (exponent-p s i2 n hex)) (list neg hex i0 i1 i2) nil)))
+  ;; Signed exponent of a token that float-parts accepted. Digits past 10^12 cannot change the value of any token that fits in
+  ;; memory, so they are not added.
+  (def- exponent-of ((s str) (i i64) (n i64)) -> int
+    (if (= i n) 0 (let ((v (exponent-digits s (exponent-start s i n) n 0))) (if (= (byte s (+ i 1)) 45) (- 0 v) v))))
+  ;; Decimal digits s[i..n) added to v while v stays below 10^12.
+  (def- exponent-digits ((s str) (i i64) (n i64) (v int)) -> int
+    (if (or (>= i n) (>= v 1000000000000)) v (exponent-digits s (+ i 1) n (+ (* v 10) (- (byte s i) 48)))))
+
+  ;; Significand m of a token and its scale e, as (m . e) for m * base^e, from the digits s[i..end) with the point at dot. It
+  ;; takes at most room digits after the leading zeros. A digit 1 behind them stands for a rest that is not zero, so the pass
+  ;; is linear and m keeps its place between any two borders of rounding.
+  (def- significand ((s str) (i i64) (dot i64) (end i64) (hex bool) (room int) (m int) (e int) (rest bool)) -> (pair int int)
+    (cond
+      ((>= i end) (if rest (cons (+ (* m (if hex 16 10)) 1) (- e 1)) (cons m e)))
+      ((= i dot) (significand s (+ i 1) dot end hex room m e rest))
+      (t (let ((d (digit-value (byte s i) hex)) (down (if (> i dot) 1 0)))
+           (cond ((and (= m 0) (= d 0)) (significand s (+ i 1) dot end hex room 0 (- e down) nil))
+                 ((> room 0) (significand s (+ i 1) dot end hex (- room 1) (+ (* m (if hex 16 10)) d) (- e down) nil))
+                 (t (significand s (+ i 1) dot end hex 0 m (+ e (- 1 down)) (or rest (not (= d 0))))))))))
+  ;; Bits of a positive integer.
+  (def- bit-count ((n int)) -> int
+    (if (< n 9007199254740992) (- (u64-shr (f64->bits (f64 n)) 52) 1022) (bit-count-from n 4096)))
+  ;; Bits of n, which is below 2^(2k). Halves k in each step.
+  (def- bit-count-from ((n int) (k int)) -> int
+    (cond ((< n 9007199254740992) (bit-count n))
+          ((>= n (pow 2 k)) (+ k (bit-count-from (/ n (pow 2 k)) k)))
+          (t (bit-count-from n (/ k 2)))))
+  ;; Integer power, for n >= 0.
+  (def- pow ((b any) (n any)) -> any
+    (cond ((= n 0) 1) ((= (mod n 2) 0) (pow (* b b) (/ n 2))) (t (* b (pow b (- n 1))))))
+  ;; Nearest integer to q / 2^r for r > 0, ties to even.
+  (def- shift-even ((q int) (r int)) -> int
+    (let* ((u (pow 2 r)) (n (/ q u)) (twice (* 2 (- q (* n u))))) (if (or (> twice u) (and (= twice u) (= (mod n 2) 1))) (+ n 1) n)))
+  ;; Exact n * 2^u for an integer n up to 2^53, when the result is a binary64.
+  (def- scaled ((n int) (u int)) -> f64
+    (f64* (f64 n) (bits->f64 (if (< u -1022) (pow 2 (+ u 1074)) (* (+ u 1023) 4503599627370496)))))
+  ;; Rounds num / den once to a format with p bits, smallest exponent emin and values below 2^top, as (value . lost). lost says
+  ;; that the result is inexact and below the normal range, where strtod reports ERANGE.
+  (def- round-ratio ((num int) (den int) (p int) (emin int) (top int)) -> (pair f64 bool)
+    (let* ((s (- (+ p 2) (- (bit-count num) (bit-count den)))) (a (* num (pow 2 (imax 0 s)))) (b (* den (pow 2 (imax 0 (- 0 s))))) (k (/ a b))
+           (q (+ (* 2 k) (if (= (* k b) a) 0 1))) (e (- -1 s)) (free (- (+ e (bit-count q)) p)) (u (imax free emin))
+           (n (shift-even q (- u e))))
+      (cons (if (>= n (pow 2 (imax 0 (- top u)))) (f64 "inf") (scaled n u))
+            (and (< free emin) (not (= (* n (pow 2 (- u e))) q)) (< (+ free (bit-count (shift-even q (- free e)))) (+ emin p))))))
+  ;; Value of a token that float-parts accepted, as round-ratio gives it. Magnitudes far outside binary64 end at once, so the
+  ;; integers stay below 2^8192. 800 digits are more than any border between two binary64 numbers has.
+  (def- rounded-token ((s str) (ps (list any)) (p int) (emin int) (top int)) -> (pair f64 bool)
+    (let* ((hex (nth 1 ps)) (m (significand s (nth 2 ps) (nth 3 ps) (nth 4 ps) hex (if hex 32 800) 0 0 nil)) (n (car m))
+           (x (exponent-of s (nth 4 ps) (len s))) (e (if hex (+ x (* 4 (cdr m))) (+ x (cdr m)))) (base (if hex 2 10))
+           (size (+ e (if hex (bit-count (imax n 1)) (/ (* 301 (bit-count (imax n 1))) 1000)))))
+      (cond ((= n 0) (cons 0.0 nil))
+            ((> size (if hex 1100 320)) (cons (f64 "inf") nil))
+            ((< size (if hex -1100 -340)) (cons 0.0 t))
+            (t (round-ratio (* n (pow base (imax 0 e))) (pow base (imax 0 (- 0 e))) p emin top)))))
+  ;; Value of a float token in a format, or nil. A decimal or hexadecimal number is rounded once; the other tokens are the
+  ;; spellings of infinity and NaN.
+  (def- parse-float ((s any) (p int) (emin int) (top int)) -> any
+    (let ((ps (if (null s) nil (float-parts s))))
+      (cond ((null s) nil)
+            ((null ps) (special-float s))
+            (t (let ((v (car (rounded-token s ps p emin top)))) (if (car ps) (f64* -1.0 v) v))))))
+  ;; Infinity or NaN for one of its C spellings in any case, or nil. nan may carry a payload of word characters in parentheses.
+  (def- special-float ((s str)) -> any
+    (let* ((n (len s)) (j (if (and (> n 0) (or (= (byte s 0) 43) (= (byte s 0) 45))) 1 0)) (low (lower s j (imin n (+ j 9)) "")))
+      (cond ((or (equal low "inf") (equal low "infinity")) (if (= (byte s 0) 45) (f64 "-inf") (f64 "inf")))
+            ((or (equal low "nan") (and (> n (+ j 4)) (equal (sub low 0 4) "nan(") (= (byte s (- n 1)) 41) (word-p s (+ j 4) (- n 1)))) (f64 "nan"))
+            (t nil))))
+  ;; Lowercase copy of s[i..end), for the short spellings above.
+  (def- lower ((s str) (i i64) (end i64) (acc str)) -> str
+    (if (>= i end)
+      acc
+      (let ((b (byte s i))) (lower s (+ i 1) end (cat acc (bytes-byte (if (and (>= b 65) (<= b 90)) (+ b 32) b)))))))
+  ;; True when s[i..end) holds only letters, digits and underscores.
+  (def- word-p ((s str) (i i64) (end i64)) -> bool
+    (or (>= i end)
+        (let ((b (byte s i)))
+          (and (or (digit-p b) (= b 95) (and (>= (u64-or b 32) 97) (<= (u64-or b 32) 122))) (word-p s (+ i 1) end)))))
+  ;; Binary64 value of a float token, as strtod gives it, or nil unless the token is a whole C float.
+  (def parse-f64 ((s any)) -> any (parse-float s 53 -1074 1024))
+  ;; Binary32 value of a float token, as strtof gives it, or nil. It never passes through binary64, where a decimal could land
+  ;; on the border between two binary32 numbers and round a second time.
+  (def parse-f32 ((s any)) -> any (parse-float s 24 -149 128))
+  ;; True for a token that lost bits below the normal binary64 range, where strtod sets ERANGE. v is its value.
+  (def f64-underflow-p ((s str) (v f64)) -> bool
+    (let ((ps (if (f64< 2.2250738585072014e-308 (if (f64< v 0.0) (f64- 0.0 v) v)) nil (float-parts s))))
+      (if (null ps) nil (cdr (rounded-token s ps 53 -1074 1024)))))
+
+  ;; Rounds to binary32, as a C cast to float does.
+  (def f32-of ((v f64)) -> f64 (f32-bits->f64 (f64->f32-bits v)))
+  ;; True when a value stays finite in binary32.
+  (def f32-finite-p ((v f64)) -> bool (< (u64-and (f64->f32-bits v) 2139095040) 2139095040))
+  ;; True for a finite binary64.
+  (def f64-finite-p ((v f64)) -> bool (f64= (f64- v v) 0.0))
+  ;; Largest integer not above a finite v, as an exact integer. Values from 2^53 on are integers already.
+  (def f64-floor ((v f64)) -> any
+    (if (f64< (if (f64< v 0.0) (f64- 0.0 v) v) 9007199254740992.0)
+      (let ((n (int v))) (if (f64< v (f64 n)) (- n 1) n))
+      (let* ((b (f64->bits v)) (m (+ (u64-and b 4503599627370495) 4503599627370496))
+             (e (- (u64-and (u64-shr b 52) 2047) 1075)))
+        (if (f64< v 0.0) (- 0 (* m (pow 2 e))) (* m (pow 2 e))))))
+
+  ;; Number of an architecture name such as sm_90a, or 0.
+  (def sm-num ((s str)) -> i64
+    (if (and (>= (len s) 4) (equal (sub s 0 3) "sm_"))
+      (let* ((j (skip-digits s 3 (len s) nil)) (v (if (> j 3) (parse-int (sub s 3 j)) nil))) (if (null v) 0 v))
+      0))
+  ;; Index of a byte in a token, or -1.
+  (def find-char ((s str) (b i64)) -> i64 (find-from s b 0))
+  ;; Index of a byte from i on, or -1.
+  (def- find-from ((s str) (b i64) (i i64)) -> i64
+    (cond ((>= i (len s)) -1) ((= (byte s i) b) i) (t (find-from s b (+ i 1)))))
+  ;; First n bytes of a token, for an error message.
+  (def trunc-str ((s str) (n i64)) -> str (if (> (len s) n) (sub s 0 n) s)))

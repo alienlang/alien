@@ -1,0 +1,1789 @@
+;;; ext/ml/rt_aln/cuda/cuda_attn_ops.aln -- Transformer verbs of the Pure-Alien CUDA runtime: the 34 XFORM_ operations and
+;;; three CUDA_ aliases. It replaces the host logic of rt_cuda_xform_ops.h.
+;;;
+;;; A request stays a record of tensor views, exact integers and floats from parsing through planning to the launch
+;;; parameters. The order of the checks, the error texts, the choice of kernel and the grids follow the C runtime.
+;;; Kernels come from the modules xform and xform-det of cuda-attn-ptx.
+
+(module cuda_attn_ops
+  (import cuda_attn_ctx :as c)
+  (export xform-verb-names xform-dispatch xform-norm-fwd xform-rmsnorm-bwd xform-swiglu-bwd)
+
+  ;; ------------------------------------------------------------------
+  ;; Shared request helpers
+  ;; ------------------------------------------------------------------
+
+  ;; Element i of a list that is known to be long enough.
+  (def- at ((xs (list any)) (i i64)) -> any (c/at-or xs i nil))
+  ;; True when a product does not fit a signed 64-bit word.
+  (def- ovf ((a any) (b any)) -> bool (not (c/fits-i64? (* a b))))
+
+  ;; ==================================================================
+  ;; XFORM: 34 operations, plus three CUDA_ aliases
+  ;; ==================================================================
+
+  ;; One tensor view: the slot, its offset device pointer, the elements
+  ;; still available from there, and the wire handle and offset.
+  (struct Xv (slot any) (ptr int) (avail int) (dt i64) (handle int) (eoff int))
+
+  ;; One parsed request. p holds the integers in planner order, e the few
+  ;; extras that only the executor reads, and sub picks an operation inside
+  ;; a shared planner as the verb field of the C runtime did.
+  (struct Xq
+    (vid i64) (verb str) (args (list any)) (p (list any)) (e (list any))
+    (floats (list any)) (planner i64) (ensure bool) (sub i64) (flags any))
+
+  ;; A finished plan: return code, fast-path choice, dtype bits, grid and
+  ;; the ten derived values launches read.
+  (struct Xp
+    (rc i64) (path i64) (dtbits any) (gx i64) (gy i64) (bx i64) (by i64)
+    (smem i64) (o (list any)))
+
+  ;; Canonical names by operation id, 1 through 34.
+  (def- xform-names () -> (list str)
+    (list "XFORM_BF16_GEMV" "XFORM_RMSNORM_FWD" "XFORM_RESIDUAL_RMSNORM_FWD"
+          "XFORM_LAYERNORM_FWD" "XFORM_RMSNORM_BWD" "XFORM_SOFTMAX_FWD"
+          "XFORM_SOFTMAX_BWD" "XFORM_XENT_FWD_BWD" "XFORM_BIAS_ACT"
+          "XFORM_GELU_FWD" "XFORM_ACT_BWD" "XFORM_GELU_BWD" "XFORM_SWIGLU_FWD"
+          "XFORM_SWIGLU_BWD" "XFORM_ROPE_FWD" "XFORM_ROPE_BWD" "XFORM_KV_APPEND"
+          "XFORM_DECODE_ATTN" "XFORM_EMBED_FWD" "XFORM_EMBED_BWD"
+          "XFORM_POS_ADVANCE" "XFORM_POS_SET" "XFORM_OPT_BEGIN"
+          "XFORM_GRAD_SUMSQ" "XFORM_ADAMW" "XFORM_CAST" "XFORM_ARGMAX"
+          "XFORM_ZERO" "XFORM_GEMM" "XFORM_GEMM_SWIGLU" "XFORM_ROPE_QKV_BSHD"
+          "XFORM_STATIC_WEIGHTS" "XFORM_ATTN_FWD" "XFORM_ATTN_BWD"))
+
+  ;; Every name this family answers to, aliases included.
+  (def xform-verb-names () -> (list str)
+    (append (xform-names)
+            (list "CUDA_BF16_GEMV" "CUDA_RMS_NORM_RESIDUAL"
+                  "CUDA_BF16_GATE_UP_SWIGLU")))
+
+  ;; Operation id of a verb name, or 0 when the family does not own it.
+  (def- xform-vid ((verb str)) -> i64
+    (cond ((equal verb "CUDA_BF16_GEMV") 1)
+          ((equal verb "CUDA_RMS_NORM_RESIDUAL") 3)
+          ((equal verb "CUDA_BF16_GATE_UP_SWIGLU") 13)
+          (t (c/name-index verb (xform-names) 1))))
+  ;; Kernel names in the order of the C runtime: 25 base kernels, then 9 hot ones.
+  (def- xf-fn-names () -> (list str)
+    (list "alien_xf_norm_fwd" "alien_xf_rmsnorm_bwd" "alien_xf_softmax_fwd"
+          "alien_xf_softmax_bwd" "alien_xf_xent_fwd_bwd" "alien_xf_bias_act"
+          "alien_xf_act_bwd" "alien_xf_swiglu_fwd" "alien_xf_swiglu_bwd"
+          "alien_xf_rope" "alien_xf_kv_append" "alien_xf_decode_attn"
+          "alien_xf_embed_fwd" "alien_xf_embed_bwd" "alien_xf_pos_advance"
+          "alien_xf_opt_begin" "alien_xf_grad_sumsq" "alien_xf_adamw"
+          "alien_xf_cast" "alien_xf_argmax" "alien_xf_attn_fwd"
+          "alien_xf_attn_bwd_dq" "alien_xf_attn_bwd_dkdv" "alien_xf_fast"
+          "alien_xf_rope_bf16_v8" "alien_xf_rope_v4" "alien_xf_swiglu_bwd_v4"
+          "alien_xf_swiglu_fwd_v4" "alien_xf_rmsnorm_dx_v4"
+          "alien_xf_rmsnorm_dw_v4" "alien_xf_norm_fwd_v4"
+          "alien_xf_norm_fwd_v8" "alien_xf_rmsnorm_dx_v8"
+          "alien_xf_rmsnorm_dw_v8"))
+
+  ;; Loads the transformer module once. A first load is refused during a capture, and a driver that cannot compile the PTX
+  ;; at all is not asked again.
+  (def- (xf-ensure! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w))) -> (pair sym any) !e
+    (cond
+      ((c/rt-loaded? st "xform") (c/ok ""))
+      ((not (c/rtstate-is-cuda st)) (c/err "ERR_NO_CUDA" "CUDA not initialized"))
+      ((not (null (c/rt-state-get st "xform-fault")))
+       (c/errf "ERR_CUDA" (list "XFORM PTX unavailable (cached CUDA error " (c/rt-state-get st "xform-fault") ")")))
+      ((c/rt-capturing? st)
+       (c/rt-graph-failed! st)
+       (c/err "ERR_INVALID_ARG" "XFORM kernels not loaded yet: run any XFORM verb once before CGRAPH_BEGIN"))
+      (t (let ((f (c/rt-load! st "xform" (entries (xf-fn-names)))))
+           (cond
+             ((null f) (c/ok ""))
+             (t (if (and (eq (car f) 'load) (c/member-int (nth 2 f) (list 209 218 221 222 223)))
+                  (c/rt-state-put! st "xform-fault" (nth 2 f))
+                  nil)
+                (c/load-message f "cuModuleLoadDataEx(xform) failed: " "cuModuleGetFunction(" ") failed")))))))
+  ;; Entries that need no opt-in shared memory.
+  (def- entries ((names (list str))) -> (list any)
+    (if (null names) nil (cons (list (car names) 0) (entries (cdr names)))))
+
+  ;; Loads the deterministic embedding kernel, which only a deterministic session needs.
+  (def- (xf-det-ensure! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w))) -> (pair sym any) !e
+    (cond
+      ((c/rt-loaded? st "xform-det") (c/ok ""))
+      ((c/rt-capturing? st)
+       (c/rt-graph-failed! st)
+       (c/err "ERR_INVALID_ARG" "deterministic XFORM_EMBED_BWD not loaded before CGRAPH_BEGIN"))
+      (t (let ((f (c/rt-load! st "xform-det" (entries (list "alien_xf_embed_bwd_det")))))
+           (if (null f)
+             (c/ok "")
+             (c/errf "ERR_CUDA" (list "deterministic XFORM_EMBED_BWD module load failed: " (nth 2 f))))))))
+
+  ;; Launches a kernel of a loaded module; an empty grid is a request without work.
+  (def- (xf-launch! w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w)) (key str) (entry str) (grid (list any)) (params (list any)) (what str)) -> (pair sym any) !e
+    (if (or (= (nth 0 grid) 0) (= (nth 1 grid) 0))
+      (c/ok "")
+      (let ((rc (c/rt-launch! st key entry grid params)))
+        (if (= rc 0) (c/ok "") (progn (c/rt-graph-failed! st) (c/errf "ERR_CUDA" (list what " launch failed: " rc)))))))
+
+  ;; ------------------------------------------------------------------
+  ;; XFORM parsing. One table per operation: allowed token counts after
+  ;; the verb, tensor references as (arg destination), integers as
+  ;; (arg low high destination), floats as (arg kind), then the planner,
+  ;; whether the module loads right after planning, and the sub-operation.
+  ;; Destinations below 100 are p fields; 100 and up are executor extras.
+  ;; ------------------------------------------------------------------
+
+  ;; The shared integer ceiling for dimensions.
+  (def- mx () -> i64 1073741824)
+  ;; Tensor references for consecutive arguments and destinations.
+  (def- refs-range ((a0 i64) (d0 i64) (n i64)) -> (list any)
+    (if (<= n 0) nil (cons (list a0 d0) (refs-range (+ a0 1) (+ d0 1) (- n 1)))))
+  ;; Integer specs for consecutive arguments with one range.
+  (def- ints-range ((a0 i64) (lo any) (hi any) (d0 i64) (n i64)) -> (list any)
+    (if (<= n 0)
+      nil
+      (cons (list a0 lo hi d0) (ints-range (+ a0 1) lo hi (+ d0 1) (- n 1)))))
+
+  ;; The schema of one operation.
+  (def- xf-schema ((vid i64)) -> (list any)
+    (let ((m (mx)) (big 9223372036854775807))
+      (cond
+        ((= vid 1)
+         (list (list 6) (refs-range 0 0 3)
+               (list (list 3 1 8 0) (list 4 1 2147483647 1) (list 5 1 2147483647 2))
+               nil 9 nil 0))
+        ((= vid 2)
+         (list (list 7) (list (list 0 0) (list 1 3) (list 2 6) (list 3 7))
+               (list (list 4 1 m 1) (list 5 1 m 2)) (list (list 6 2)) 1 nil 0))
+        ((= vid 3)
+         (list (list 10)
+               (list (list 0 0) (list 1 1) (list 2 2) (list 3 3) (list 4 5)
+                     (list 5 6) (list 6 7))
+               (list (list 7 1 m 1) (list 8 1 m 2)) (list (list 9 2)) 1 nil 0))
+        ((= vid 4)
+         (list (list 10) (refs-range 0 0 7)
+               (list (list 7 1 m 1) (list 8 1 m 2)) (list (list 9 2)) 1 nil 0))
+        ((= vid 5)
+         (list (list 11) (refs-range 0 0 8)
+               (list (list 8 1 m 0) (list 9 1 m 1) (list 10 0 1 2)) nil 2 t 0))
+        ((= vid 6)
+         (list (list 9) (list (list 0 0) (list 1 1) (list 7 2))
+               (list (list 2 1 big 0) (list 3 1 m 1) (list 5 0 1 100)
+                     (list 6 1 m 101) (list 8 -1000000000 1000000000 102))
+               (list (list 4 0)) 3 t 0))
+        ((= vid 7)
+         (list (list 6) (refs-range 0 0 3)
+               (list (list 3 1 big 0) (list 4 1 m 1)) (list (list 5 0)) 3 t 1))
+        ((= vid 8)
+         (list (list 8) (refs-range 0 0 4)
+               (list (list 4 1 m 0) (list 5 1 m 1) (list 6 -9223372036854775808 big 100))
+               (list (list 7 0)) 3 t 2))
+        ((or (= vid 9) (= vid 10))
+         (let ((ga (= vid 10)))
+           (list (list (if ga 6 7))
+                 (if ga (list (list 0 0) (list 1 1) (list 2 3)) (refs-range 0 0 4))
+                 (list (list (if ga 3 4) 1 m 0) (list (if ga 4 5) 1 m 1)
+                       (list (if ga 5 6) 0 (if ga 1 4) 2))
+                 nil 3 t 3)))
+        ((or (= vid 11) (= vid 12))
+         (list (list 9) (refs-range 0 0 5)
+               (list (list 5 1 m 0) (list 6 1 m 1)
+                     (list 7 0 (if (= vid 12) 1 4) 2) (list 8 0 1 3))
+               nil 3 t 4))
+        ((= vid 13)
+         (list (list 6) (refs-range 0 0 3) (ints-range 3 1 m 0 3) nil 4 nil 0))
+        ((= vid 14)
+         (list (list 9) (refs-range 0 0 5) (ints-range 5 1 m 0 4) nil 4 t 1))
+        ((or (= vid 15) (= vid 16))
+         (list (list 19) (append (refs-range 0 0 8) (list (list 17 8)))
+               (list (list 8 1 m 0) (list 9 1 m 1) (list 10 1 m 2)
+                     (list 11 2 65536 3) (list 12 0 3 4) (list 13 0 1 5)
+                     (list 14 0 m 6) (list 15 0 1 7) (list 16 0 m 8)
+                     (list 18 -1000000000 1000000000 9))
+               nil 5 t 0))
+        ((= vid 17)
+         (list (list 16) (refs-range 0 0 8)
+               (list (list 8 1 m 0) (list 9 1 m 1) (list 10 1 65536 2)
+                     (list 11 1 65536 3) (list 12 2 65536 4) (list 13 1 m 5)
+                     (list 14 1 m 6) (list 15 0 1 7))
+               nil 6 t 1))
+        ((= vid 18)
+         (list (list 12) (refs-range 0 0 5)
+               (list (list 5 1 m 0) (list 6 1 m 1) (list 7 1 65536 2)
+                     (list 8 1 65536 3) (list 9 1 256 4) (list 10 1 8192 5))
+               (list (list 11 0)) 6 t 2))
+        ((= vid 19)
+         (list (list 9 11) (list (list 0 0) (list 1 1) (list 2 2) (list 3 3) (list 8 4))
+               (append (ints-range 4 1 m 0 4)
+                       (list (list 9 0 m 4) (list 10 0 m 5)))
+               nil 6 t 3))
+        ((= vid 20)
+         (list (list 8 9) (refs-range 0 0 3)
+               (append (ints-range 3 1 m 0 4)
+                       (list (list 7 0 1 4) (list 8 0 m 5)))
+               nil 6 t 4))
+        ((or (= vid 21) (= vid 22))
+         (list (list 2) (refs-range 0 0 1)
+               (list (list 1 (if (= vid 22) 0 -1000000000) 1000000000 100))
+               nil 7 t 0))
+        ((= vid 23)
+         (list (list 4) (refs-range 0 0 1) nil
+               (list (list 1 1) (list 2 3) (list 3 3)) 7 t 1))
+        ((= vid 24)
+         (list (list 3) (list (list 0 0) (list 2 1))
+               (list (list 1 0 big 0)) nil 7 t 2))
+        ((= vid 25)
+         (list (list 13) (append (refs-range 0 0 5) (list (list 6 5)))
+               (list (list 5 0 big 0))
+               (list (list 7 1) (list 8 3) (list 9 3) (list 10 2)
+                     (list 11 1) (list 12 2))
+               7 t 3))
+        ((= vid 26)
+         (list (list 3) (refs-range 0 0 2) (list (list 2 0 big 0)) nil 7 t 4))
+        ((= vid 27)
+         (list (list 7) (list (list 0 0) (list 1 1) (list 5 2))
+               (append (ints-range 2 1 m 0 3)
+                       (list (list 6 -1000000000 1000000000 100)))
+               nil 7 t 5))
+        ((= vid 28)
+         (list (list 2) (refs-range 0 0 1) (list (list 1 0 big 0)) nil 7 nil 6))
+        ((= vid 29)
+         (list (list 17 18) (refs-range 0 0 3)
+               (ints-range 3 -9223372036854775808 big 0 12)
+               (list (list 15 0) (list 16 0)) 9 nil 1))
+        ((= vid 30)
+         (list (list 7) (refs-range 0 0 4) (ints-range 4 1 m 0 3) nil 9 nil 2))
+        ((= vid 31)
+         (list (list 12) (refs-range 0 0 6)
+               (list (list 6 1 m 0) (list 7 1 m 1) (list 8 1 m 2)
+                     (list 9 2 65536 3) (list 10 1 m 4) (list 11 0 1000000000 5))
+               nil 9 nil 3))
+        ((= vid 32)
+         (list (list 1) nil (list (list 0 0 1 100)) nil 0 nil 0))
+        ((or (= vid 33) (= vid 34))
+         (let ((np (if (= vid 34) 10 5)))
+           (list (list (+ np 6)) (refs-range 0 0 np)
+                 (list (list np 1 m 0) (list (+ np 1) 1 65535 1)
+                       (list (+ np 2) 1 m 2) (list (+ np 3) 1 4096 3)
+                       (list (+ np 5) 0 1 100))
+                 (list (list (+ np 4) 0)) 8 t (if (= vid 34) 1 0))))
+        (t nil))))
+
+  ;; Integers a schema implies rather than reads, such as the norm kind.
+  (def- xf-implied ((vid i64) (p (list any))) -> (list any)
+    (cond ((and (>= vid 2) (<= vid 4)) (c/list-set p 0 (- vid 2)))
+          ((or (= vid 9) (= vid 10)) (c/list-set p 3 (if (= vid 10) 1 0)))
+          ((or (= vid 11) (= vid 12)) (c/list-set p 4 (if (= vid 12) 1 0)))
+          (t p)))
+
+  ;; Cross-field integer rules: even head sizes and divisible head counts.
+  (def- xf-ints-ok-p ((vid i64) (p (list any))) -> bool
+    (cond ((or (= vid 15) (= vid 16)) (= (mod (at p 3) 2) 0))
+          ((= vid 17) (and (= (mod (at p 2) (at p 3)) 0) (= (mod (at p 4) 2) 0)))
+          ((= vid 18) (= (mod (at p 2) (at p 3)) 0))
+          ((= vid 31) (= (mod (at p 3) 2) 0))
+          (t t)))
+
+  ;; Reads schema integers that are present, flagging any bad one instead of
+  ;; stopping, because slot binding errors outrank integer errors.
+  (def- xf-read-ints ((args (list any)) (specs (list any)) (p (list any))
+                      (e (list any)) (bad bool)) -> (list any)
+    (if (null specs)
+      (list p e bad)
+      (let* ((s (car specs)) (i (car s)))
+        (if (>= i (length args))
+          (xf-read-ints args (cdr specs) p e bad)
+          (let ((v (c/parse-i64 (at args i))))
+            (if (or (null v) (< v (nth 1 s)) (> v (nth 2 s)))
+              (xf-read-ints args (cdr specs) p e t)
+              (let ((d (nth 3 s)))
+                (xf-read-ints args (cdr specs)
+                              (if (< d 100) (c/list-set p d v) p)
+                              (if (< d 100) e (c/list-set e (- d 100) v))
+                              bad))))))))
+
+  ;; Integer specs of the arguments from n on. They are optional, and a bad one outranks a slot binding error.
+  (def- ints-from ((specs (list any)) (n i64)) -> (list any)
+    (cond ((null specs) nil)
+          ((< (car (car specs)) n) (ints-from (cdr specs) n))
+          (t (cons (car specs) (ints-from (cdr specs) n)))))
+
+  ;; Parses "<handle>", "<handle>+<offset>" or "0". Returns the pair, nil
+  ;; for an absent optional tensor, or 'bad for a malformed token.
+  (def- xf-ref-token ((tok str)) -> any
+    (cond ((equal tok "0") nil)
+          (t (let* ((plus (c/find-char tok 43))
+                    (hs (if (>= plus 0) (sub tok 0 plus) tok))
+                    (h (and (> (len hs) 0) (< (len hs) 32) (c/parse-u64 hs))))
+               (cond ((null h) 'bad)
+                     ((< plus 0) (list h 0))
+                     (t (let* ((rest (sub tok (+ plus 1) (len tok)))
+                               (neg (and (> (len rest) 0) (= (byte rest 0) 45)))
+                               (v (c/parse-u64 (if neg (sub rest 1 (len rest)) rest))))
+                          (if (or (null v) (> v 9223372036854775807)
+                                  (and neg (not (= v 0))))
+                            'bad
+                            (list h v)))))))))
+
+  ;; Binds references in order, compacting absent ones the way the C runtime
+  ;; does so its rc values keep pointing at the same operand.
+  (def- (xf-bind w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (args (list any)) (refs (list any))
+                 (views (list any)) (i i64)) -> any !e
+    (if (null refs)
+      (list views nil)
+      (let* ((r (car refs)) (tok (at args (car r))) (parsed (xf-ref-token tok)))
+        (cond ((eq parsed 'bad) (list views tok))
+              ((null parsed) (xf-bind st args (cdr refs) views i))
+              (t (let* ((h (car parsed)) (off (nth 1 parsed))
+                        (slot (c/rt-tensor st h)))
+                   (cond ((or (null slot) (not (c/tensorslot-is-cuda slot))
+                              (= (c/tensorslot-ptr slot) 0))
+                          (c/bail (list 'bind (- 0 (+ i 1)))))
+                         ((> off (c/tensorslot-numel slot))
+                          (c/bail (list 'bind (- 0 (+ 1000 i)))))
+                         (t (xf-bind st args (cdr refs)
+                                     (c/list-set views (nth 1 r)
+                                                 (make-xv slot
+                                                          (+ (c/tensorslot-ptr slot)
+                                                             (* off (c/dtype-size (c/tensorslot-dtype slot))))
+                                                          (- (c/tensorslot-numel slot) off)
+                                                          (c/tensorslot-dtype slot) h off))
+                                     (+ i 1))))))))))
+
+  ;; Validates and narrows the float arguments, including the AdamW decay
+  ;; rewrite, with the range rules of each kind.
+  (def- xf-read-floats ((vid i64) (verb str) (args (list any)) (specs (list any))) -> (list any)
+    (let ((vals (float-vals vid verb args specs nil)))
+      (if (= vid 25)
+        (let ((decay (f64- 1.0 (f64* (at vals 0) (at vals 4)))))
+          (c/fail-if (not (c/f32-finite-p decay))
+                   (c/err "ERR_PARSE" "XFORM_ADAMW: bad decay"))
+          (list (c/f32-of decay) (c/f32-of (f64- 1.0 (at vals 1)))
+                (c/f32-of (at vals 2)) (c/f32-of (f64- 1.0 (at vals 2)))
+                (c/f32-of (at vals 3)) (c/f32-of (at vals 5))))
+        vals)))
+  ;; Reads each float and checks its kind: 1 and up are non-negative, 3 is
+  ;; also below one, and kinds 0 and 2 must survive binary32.
+  (def- float-vals ((vid i64) (verb str) (args (list any)) (specs (list any))
+                    (acc (list any))) -> (list any)
+    (if (null specs)
+      (reverse acc)
+      (let* ((s (car specs)) (k (nth 1 s)) (v (c/parse-f64 (at args (car s)))))
+        (c/fail-if (or (null v) (not (c/f64-finite-p v)) (c/f64-underflow-p (at args (car s)) v)
+                     (and (>= k 1) (f64< v 0.0))
+                     (and (= k 3) (not (f64< v 1.0))))
+                 (c/err "ERR_PARSE" (cat verb ": bad float arg")))
+        (c/fail-if (and (or (= k 0) (= k 2)) (not (c/f32-finite-p v)))
+                 (c/err (if (and (>= vid 2) (<= vid 4)) "ERR_INVALID_ARG" "ERR_PARSE")
+                        (cat verb ": float out of f32 range")))
+        (float-vals vid verb args (cdr specs) (cons v acc)))))
+
+  ;; Parses one XFORM request, or bails with its exact wire error.
+  (def- (xf-parse w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (vid i64) (verb str) (args (list any))) -> Xq !e
+    (let* ((n (length args)) (schema (xf-schema vid)))
+      (c/fail-if (or (< (+ n 3) 4) (> (+ n 3) 24))
+               (c/err "ERR_PARSE" (cat verb ": bad arg count")))
+      (c/fail-if (not (c/member-int n (car schema)))
+               (c/err "ERR_PARSE" (cat verb ": bad arguments")))
+      (c/fail-if (and (= vid 29) (= n 18) (not (equal (at args 17) "ieee")))
+               (c/err "ERR_PARSE" (cat verb ": bad arguments")))
+      (c/fail-if (nth 2 (xf-read-ints args (ints-from (nth 2 schema) (car (car schema))) nil nil nil))
+               (c/err "ERR_PARSE" (cat verb ": bad arguments")))
+      (let* ((bound (catch-bind st verb args (nth 1 schema)))
+             (ints (xf-read-ints args (nth 2 schema)
+                                 (c/list-pad nil 12 0) (c/list-pad nil 6 0) nil))
+             (p (xf-implied vid (car ints))))
+        (if (nth 1 bound)
+          (c/bail (c/err "ERR_PARSE" (cat "bad tensor token '" (nth 1 bound) "'"))) nil)
+        (c/fail-if (or (nth 2 ints) (not (xf-ints-ok-p vid p)))
+                 (c/err "ERR_PARSE" (cat verb ": bad arguments")))
+        (make-xq vid verb (car bound) p
+                 (if (= vid 29)
+                   (c/list-set (nth 1 ints) 0 (if (= n 18) 1 0))
+                   (nth 1 ints))
+                 (xf-read-floats vid verb args (nth 3 schema))
+                 (nth 4 schema) (nth 5 schema) (nth 6 schema) 0))))
+  ;; Turns a binding fault into the message that carries its rc.
+  (def- (catch-bind w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w)) (verb str) (args (list any)) (refs (list any))) -> any !e
+    (let ((r (catch-return (xf-bind st args refs (c/list-pad nil 10 nil) 0))))
+      (if (and (pairp r) (eq (car r) 'bind))
+        (c/bail (c/errf "ERR_INVALID_ARG"
+                      (list verb ": invalid CUDA slot or offset (rc=" (nth 1 r) ")")))
+        r)))
+  ;; ------------------------------------------------------------------
+  ;; XFORM planning helpers. Return codes keep the meanings of C: 1 is
+  ;; an invalid argument, 2 a dtype fault and 3 a parse-class overflow.
+  ;; ------------------------------------------------------------------
+
+  ;; Tensor view i of a request, or nil.
+  (def- xv ((q Xq) (i i64)) -> any (at (xq-args q) i))
+  ;; True when view i is present.
+  (def- xp-p ((q Xq) (i i64)) -> bool (if (xv q i) t nil))
+  ;; Device pointer of view i, or 0.
+  (def- xp-ptr ((q Xq) (i i64)) -> int (let ((v (xv q i))) (if v (xv-ptr v) 0)))
+  ;; Dtype of view i, or -1.
+  (def- xp-dt ((q Xq) (i i64)) -> i64 (let ((v (xv q i))) (if v (xv-dt v) -1)))
+  ;; Available elements of view i, or 0.
+  (def- xp-av ((q Xq) (i i64)) -> int (let ((v (xv q i))) (if v (xv-avail v) 0)))
+  ;; Integer p i of a request.
+  (def- pp ((q Xq) (i i64)) -> any (at (xq-p q) i))
+  ;; Dtype class mask: f32, bf16, i32, i64 and f16.
+  (def- dtmask ((dt i64)) -> i64
+    (cond ((= dt 0) 1) ((= dt 8) 2) ((= dt 2) 4) ((= dt 4) 8)
+          ((= dt 7) 16) (t 0)))
+  ;; Checks presence, dtype class and available elements of one view.
+  (def- xf-need ((q Xq) (i i64) (req bool) (allow i64) (need any)) -> i64
+    (let ((v (xv q i)))
+      (cond ((null v) (if req 1 0))
+            ((= (u64-and (dtmask (xv-dt v)) allow) 0) 2)
+            ((or (< need 0) (< (xv-avail v) need)) 1)
+            (t 0))))
+  ;; The first failing need check in a list of (i required allow need).
+  (def- xf-needs ((q Xq) (specs (list any))) -> i64
+    (if (null specs)
+      0
+      (let* ((s (car specs)) (e (xf-need q (car s) (nth 1 s) (nth 2 s) (nth 3 s))))
+        (if (= e 0) (xf-needs q (cdr specs)) e))))
+  ;; True when two view ranges overlap.
+  (def- xf-ov ((q Xq) (i i64) (ni any) (j i64) (nj any)) -> bool
+    (let ((a (xv q i)) (b (xv q j)))
+      (and a b
+           (c/ranges-overlap-p (xv-ptr a) (* (int ni) (c/dtype-size (xv-dt a)))
+                               (xv-ptr b) (* (int nj) (c/dtype-size (xv-dt b)))))))
+  ;; True when an output overlaps an input in a forbidden way. An exact
+  ;; in-place range of the same element size stays allowed where noted.
+  (def- xf-alias-p ((q Xq) (i i64) (ni any) (j i64) (nj any) (exact bool)) -> bool
+    (and (xf-ov q i ni j nj)
+         (not (and exact (= (xp-ptr q i) (xp-ptr q j)) (= ni nj)
+                   (= (c/dtype-size (xp-dt q i)) (c/dtype-size (xp-dt q j)))))))
+  ;; Equal-stride rectangular overlap, which lets interleaved rows share a
+  ;; buffer when their columns never meet.
+  (def- xf-strided-ov ((q Xq) (i i64) (j i64) (ld any) (w any) (rows any)) -> bool
+    (let ((a (xv q i)) (b (xv q j)))
+      (and a b (> w 0) (> rows 0) (> ld 0)
+           (let* ((esa (c/dtype-size (xv-dt a))) (esb (c/dtype-size (xv-dt b)))
+                  (pa (xv-ptr a)) (pb (xv-ptr b))
+                  (delta (if (< pa pb) (- pb pa) (- pa pb))))
+             (if (or (= esa 0) (not (= (xv-dt a) (xv-dt b)))
+                     (not (= (mod delta esa) 0)))
+               (let ((span (+ (* (- rows 1) ld) w)))
+                 (c/ranges-overlap-p pa (* span esa) pb (* span esb)))
+               (let* ((diff (/ delta esa)) (r (/ diff ld)) (rem (- diff (* r ld))))
+                 (or (and (< r rows) (< rem w))
+                     (and (< (+ r 1) rows) (< (- ld rem) w)))))))))
+  ;; One dtype bit when a view is bf16 or i64.
+  (def- xf-bit ((q Xq) (i i64) (bit i64)) -> any
+    (let ((v (xv q i)))
+      (if (and v (or (= (xv-dt v) 8) (= (xv-dt v) 4))) (u64-shl 1 bit) 0)))
+  ;; Dtype bits for (view bit) pairs.
+  (def- xf-bits ((q Xq) (pairs (list any))) -> any
+    (if (null pairs)
+      0
+      (u64-or (xf-bit q (car (car pairs)) (nth 1 (car pairs)))
+              (xf-bits q (cdr pairs)))))
+  ;; True when a view is absent or aligned for four elements.
+  (def- xf-al4 ((q Xq) (i i64)) -> bool
+    (let ((v (xv q i)))
+      (or (null v) (= (mod (xv-ptr v) (* 4 (c/dtype-size (xv-dt v)))) 0))))
+  ;; True when every listed view has four-element alignment.
+  (def- xf-all-al4 ((q Xq) (is (list any))) -> bool
+    (or (null is) (and (xf-al4 q (car is)) (xf-all-al4 q (cdr is)))))
+  ;; Strided matrix extent, or -1.
+  (def- mat-ext ((rows any) (cols any) (ld any)) -> any
+    (if (or (<= rows 0) (<= cols 0) (< ld cols) (ovf (- rows 1) ld)
+            (not (c/fits-i64? (+ (* (- rows 1) ld) cols))))
+      -1
+      (+ (* (- rows 1) ld) cols)))
+  ;; Head-layout extent for BSHD (layout 0) or packed BHSD, or -1.
+  (def- head-ext ((layout any) (b any) (s any) (h any) (dh any) (ld any)) -> any
+    (cond
+      ((or (<= b 0) (<= s 0) (<= h 0) (<= dh 0) (ovf h dh) (ovf b s)) -1)
+      ((= layout 0) (mat-ext (* b s) (* h dh) ld))
+      ((ovf (* b s) (* h dh)) -1)
+      (t (* (* b s) (* h dh)))))
+  ;; A failed plan with one of the return codes.
+  (def- xf-fail ((rc i64)) -> any
+    (c/bail (make-xp rc 0 0 0 0 0 0 0 (c/list-pad nil 10 0))))
+  ;; Fails planning when a check produced a code.
+  (def- xf-check ((rc i64)) -> any (if (= rc 0) nil (xf-fail rc)))
+  ;; Fails planning when a condition holds.
+  (def- xf-require ((bad any) (rc i64)) -> any (if bad (xf-fail rc) nil))
+  ;; Builds a plan, padding derived values to ten.
+  (def- mk-plan ((path i64) (dt any) (g (list any)) (o (list any))) -> Xp
+    (make-xp 0 path dt (at-or0 g 0) (at-or0 g 1) (at-or0 g 2) (at-or0 g 3)
+             (at-or0 g 4) (c/list-pad o 10 0)))
+  ;; Grid element with a zero default.
+  (def- at-or0 ((xs (list any)) (i i64)) -> any (c/at-or xs i 0))
+  ;; Column-strip elementwise grid for M rows of N.
+  (def- ew-grid ((sm i64) (m any) (n any)) -> (list any)
+    (let* ((s (c/imin sm 65535)) (gx (c/ceil-div n 128))
+           (w (c/imax 1 (/ (+ (- (* s 32) 1) gx) gx))))
+      (list gx (c/imin (c/imin w m) 65535))))
+  ;; Norm threads per row and rows per block, or nil for a bad width.
+  (def- norm-geom ((d any) (m any)) -> any
+    (let* ((t0 (c/ceil-div d 8))
+           (t1 (if (<= m 64) (c/imax t0 (c/imin (c/ceil-div d 2) 1024)) t0))
+           (tpr (c/imax 32 (c/round-up t1 32))))
+      (if (or (> tpr 1024) (> d (* tpr 8)))
+        nil
+        (list tpr (c/imin 32 (c/imax 1 (/ 256 tpr)))))))
+  ;; Pairwise output checks shared by the norm planners. Sizes come from a
+  ;; function of the view index, and exact tells which inputs may alias.
+  (def- xf-alias-scan ((q Xq) (i i64) (hi i64) (size-fn any) (exact-fn any)) -> any
+    (if (< i hi)
+      (progn (alias-scan-j q i 0 size-fn exact-fn)
+             (xf-alias-scan q (+ i 1) hi size-fn exact-fn))
+      nil))
+  ;; One output against every earlier view.
+  (def- alias-scan-j ((q Xq) (i i64) (j i64) (size-fn any) (exact-fn any)) -> any
+    (if (< j i)
+      (progn (xf-require (xf-alias-p q i (funcall size-fn i t) j (funcall size-fn j nil)
+                                     (funcall exact-fn i j))
+                         1)
+             (alias-scan-j q i (+ j 1) size-fn exact-fn))
+      nil))
+
+  ;; Plans norm forward. The wide bf16 and fast residual paths come before
+  ;; the vectorized kernels, as in the C runtime.
+  (def- (plan-norm-fwd w) ((st (c/RtState w)) (q Xq)) -> Xp
+    (catch-return
+      (let* ((kind (pp q 0)) (m (pp q 1)) (d (pp q 2))
+             (wide (and (not (= kind 2)) (> d 8192) (<= d 65536) (= (mod d 8) 0))))
+        (xf-require (or (< m 1) (< d 1) (> d 65536) (ovf m d)) 1)
+        (let* ((md (* m d)) (geom (if wide nil (norm-geom d m))))
+          (xf-require (and (not wide) (null geom)) 1)
+          (xf-check (xf-needs q (list (list 0 t 3 md) (list 1 nil 3 md)
+                                      (list 2 nil 3 d) (list 3 nil 3 d)
+                                      (list 4 nil 3 d) (list 5 nil 3 md)
+                                      (list 6 t 3 md) (list 7 nil 1 m))))
+          (xf-alias-scan q 5 8
+                         (lambda (i out-p) (cond ((= i 7) m)
+                                                 ((and (not out-p) (>= i 2) (<= i 4)) d)
+                                                 (t md)))
+                         (lambda (i j) (and (< i 7) (< j 2))))
+          (cond
+            (wide
+             (let ((al (mod (u64-or (u64-or (xp-ptr q 0) (xp-ptr q 1))
+                                    (u64-or (xp-ptr q 3) (u64-or (xp-ptr q 5) (xp-ptr q 6)))) 16)))
+               (xf-require (or (not (= (xp-dt q 0) 8)) (not (= (xp-dt q 6) 8))
+                               (xp-p q 2) (xp-p q 7)
+                               (and (xp-p q 1) (not (= (xp-dt q 1) 8)))
+                               (and (xp-p q 3) (not (= (xp-dt q 3) 8)))
+                               (and (xp-p q 5) (not (= (xp-dt q 5) 8)))
+                               (not (= al 0)))
+                           1)
+               (mk-plan 4 0 (list 0 0 0 0 0) nil)))
+            (t
+             (let* ((xdt (xp-dt q 0)) (pack (if (= xdt 8) 8 4))
+                    (width (/ d pack))
+                    (al (mod (u64-or (u64-or (xp-ptr q 0) (xp-ptr q 1))
+                                     (u64-or (xp-ptr q 3) (u64-or (xp-ptr q 6) (xp-ptr q 5)))) 16))
+                    (dt (xf-bits q (list (list 0 0) (list 1 1) (list 2 2) (list 3 3)
+                                         (list 4 4) (list 5 5) (list 6 6))))
+                    (o (c/list-set (c/list-pad nil 10 0) 1 (if (= kind 2) 1 0))))
+               (cond
+                 ((and (= kind 1) (xp-p q 1) (not (xp-p q 2)) (xp-p q 3)
+                       (not (xp-p q 7)) (= (xp-dt q 1) xdt) (= (xp-dt q 3) xdt)
+                       (= (xp-dt q 6) xdt)
+                       (or (not (xp-p q 5)) (= (xp-dt q 5) xdt))
+                       (= (mod d pack) 0) (<= width 1024) (= al 0))
+                  (mk-plan 3 dt (list m 1 (c/round-up width 32) 1 0)
+                           (list width (if (= xdt 8) 4 3))))
+                 ((and (xf-all-al4 q (list 0 1 2 3 4 5 6)) (= (mod d 8) 0)
+                       (<= (/ d 8) 1024) (> (/ d 4) 1024))
+                  (mk-plan 2 dt (list m 1 (c/round-up (/ d 8) 32) 1 0) o))
+                 ((and (xf-all-al4 q (list 0 1 2 3 4 5 6)) (>= m 256)
+                       (= (mod d 4) 0) (<= (/ d 4) 1024))
+                  (mk-plan 1 dt (list m 1 (c/round-up (/ d 4) 32) 1 0) o))
+                 (t (mk-plan 0 dt
+                             (list (c/ceil-div m (nth 1 geom)) 1 (car geom) (nth 1 geom) 0)
+                             o))))))))))
+
+  ;; Plans RMSNorm backward, including its split dW reduction geometry.
+  (def- (plan-rms-bwd w) ((st (c/RtState w)) (q Xq)) -> Xp
+    (catch-return
+      (let* ((m (pp q 0)) (d (pp q 1)) (accum (pp q 2))
+             (sm (c/imin (c/device-sms st) 65535)))
+        (xf-require (or (< m 1) (< d 1) (> d 8192) (ovf m d)) 1)
+        (let* ((md (* m d)) (tpr (c/imax 32 (c/round-up (c/ceil-div d 8) 32))))
+          (xf-require (or (> tpr 1024) (> d (* tpr 8))) 1)
+          (let ((rpb (c/imin 32 (c/imax 1 (/ 256 tpr)))))
+            (xf-check (xf-needs q (list (list 0 t 3 md) (list 1 t 3 md)
+                                        (list 2 nil 3 d) (list 3 t 1 m)
+                                        (list 4 nil 3 md) (list 5 t 3 md)
+                                        (list 6 nil 3 md) (list 7 nil 1 d))))
+            (xf-require (and (xp-p q 7) (not (xp-p q 2))) 1)
+            (xf-alias-scan q 5 8
+                           (lambda (i out-p) (cond ((= i 7) d)
+                                                   ((and (not out-p) (= i 2)) d)
+                                                   ((and (not out-p) (= i 3)) m)
+                                                   (t md)))
+                           (lambda (i j) (and (< i 7) (or (= j 0) (= j 1)
+                                                          (= j 4) (= j 5)))))
+            (let* ((dt (xf-bits q (list (list 0 0) (list 1 1) (list 2 2)
+                                        (list 4 3) (list 5 4) (list 6 5))))
+                   (al (xf-all-al4 q (list 0 1 2 4 5 6)))
+                   (v8 (and al (= (mod d 8) 0) (<= (/ d 8) 1024) (> (/ d 4) 1024)))
+                   (v4 (and al (= (mod d 4) 0) (<= (/ d 4) 1024)))
+                   (zero (if (and (xp-p q 7) (= accum 0)) 1 0)))
+              (if (or v8 v4)
+                (let* ((cb (if v8 (c/ceil-div d 256) (c/ceil-div d 128)))
+                       (target (if (< cb 8) (* sm 4) (* sm 6)))
+                       (want (/ (+ (- target 1) cb) cb))
+                       (ms (c/ceil-div m 8))
+                       (sp (c/imin ms (c/imax 1 want)))
+                       (rows (c/ceil-div m sp)))
+                  (mk-plan (if v8 2 1) dt
+                           (list m 1 (c/round-up (if v8 (/ d 8) (/ d 4)) 32) 1 0)
+                           (list zero cb (c/ceil-div m rows) rows)))
+                (mk-plan 0 dt
+                         (list (c/imin (c/ceil-div m rpb) (* sm 2)) 1 tpr rpb
+                               (if (xp-p q 7) (* rpb tpr 32) 0))
+                         (list zero)))))))))
+
+  ;; Plans softmax, cross entropy and activation operations.
+  (def- (plan-elem w) ((st (c/RtState w)) (q Xq)) -> Xp
+    (catch-return
+      (let ((v (xq-sub q)) (p0 (pp q 0)) (p1 (pp q 1)) (p2 (pp q 2)) (p3 (pp q 3)))
+        (cond
+          ((or (= v 0) (= v 1))
+           (xf-require (or (ovf p0 p1) (> p0 17179869176)) 1)
+           (let ((rc (* p0 p1)))
+             (xf-check (xf-needs q (list (list 0 t 3 rc) (list 1 t 3 rc)
+                                         (if (= v 0) (list 2 nil 4 1) (list 2 t 3 rc)))))
+             (xf-require (if (= v 0)
+                           (xf-alias-p q 1 rc 0 rc t)
+                           (or (xf-alias-p q 2 rc 0 rc t) (xf-alias-p q 2 rc 1 rc t)))
+                         1)
+             (mk-plan 0 (xf-bits q (if (= v 1)
+                                     (list (list 0 0) (list 1 1) (list 2 2))
+                                     (list (list 0 0) (list 1 1))))
+                      (list (c/ceil-div p0 8) 1 256 1 0) nil)))
+          ((= v 2)
+           (xf-require (ovf p0 p1) 3)
+           (let ((nv (* p0 p1)))
+             (xf-check (xf-needs q (list (list 0 t 3 nv) (list 1 t 12 p0)
+                                         (list 2 t 1 1) (list 3 nil 3 nv))))
+             (xf-require (or (xf-ov q 2 1 0 nv) (xf-ov q 2 1 3 nv)
+                             (xf-alias-p q 3 nv 0 nv t))
+                         1)
+             (mk-plan 0 (xf-bits q (list (list 0 0) (list 1 1) (list 3 2)))
+                      (list (c/imin p0 (* (c/device-sms st) 4)) 1 256 1 0) nil)))
+          (t
+           (xf-require (ovf p0 p1) 3)
+           (let* ((mn (* p0 p1))
+                  (gelu (if (= v 3) p3 (pp q 4)))
+                  (act (if (not (= gelu 0)) (if (not (= p2 0)) 2 1) p2))
+                  (o1 (if (and (= v 4) (xp-p q 4) (= p3 0)) 1 0)))
+             (if (= v 3)
+               (progn
+                 (xf-check (xf-needs q (list (list 0 t 3 mn) (list 1 nil 3 p1)
+                                             (list 2 nil 3 mn) (list 3 t 3 mn))))
+                 (xf-require (or (xf-alias-p q 3 mn 0 mn t)
+                                 (xf-alias-p q 3 mn 2 mn t) (xf-ov q 3 mn 1 p1))
+                             1))
+               (progn
+                 (xf-check (xf-needs q (list (list 0 t 3 mn) (list 1 nil 3 p1)
+                                             (list 2 t 3 mn) (list 3 nil 3 mn)
+                                             (list 4 nil 1 p1))))
+                 (xf-alias-scan q 3 5
+                                (lambda (i out-p) (if (or (= i 4) (and (not out-p) (= i 1))) p1 mn))
+                                (lambda (i j) (and (= i 3) (not (= j 1)))))
+))
+             (let ((g (ew-grid (c/device-sms st) p0 p1)))
+               (mk-plan 0 (xf-bits q (list (list 0 0) (list 1 1) (list 2 2) (list 3 3)))
+                        (list (car g) (nth 1 g) 128 1 0) (list act o1)))))))))
+
+  ;; Plans SwiGLU forward and backward.
+  (def- (plan-swiglu w) ((st (c/RtState w)) (q Xq)) -> Xp
+    (catch-return
+      (let ((m (pp q 0)) (f (pp q 1)) (ld (pp q 2)))
+        (if (= (xq-sub q) 0)
+          (let ((ext (mat-ext m f ld)))
+            (xf-require (or (< ext 0) (ovf m f)) 3)
+            (let ((mf (* m f)))
+              (xf-check (xf-needs q (list (list 0 t 3 ext) (list 1 t 3 ext)
+                                          (list 2 t 3 mf))))
+              (xf-require (or (swiglu-fwd-alias q 0 mf ext f ld)
+                              (swiglu-fwd-alias q 1 mf ext f ld))
+                          1)
+              (let* ((tiles (c/ceil-div f 1024)) (grid (* m tiles))
+                     (dt (xf-bits q (list (list 0 0) (list 1 1) (list 2 2)))))
+                (cond
+                  ((and (= (xp-dt q 0) 8) (= (xp-dt q 1) 8) (= (xp-dt q 2) 8)
+                        (= (mod f 8) 0) (= (mod ld 8) 0)
+                        (= (mod (u64-or (xp-ptr q 0) (u64-or (xp-ptr q 1) (xp-ptr q 2))) 16) 0)
+                        (<= grid 2147483647))
+                   (mk-plan 2 dt (list grid 1 128 1 0) (list (/ f 8) (/ ld 8) tiles)))
+                  ((and (= (mod f 4) 0) (= (mod ld 4) 0) (< (/ mf 4) 2147483648)
+                        (xf-all-al4 q (list 0 1 2)))
+                   (mk-plan 1 dt (list (c/ceil-div (/ mf 4) 256) 1 256 1 0) nil))
+                  (t (let ((g (ew-grid (c/device-sms st) m f)))
+                       (mk-plan 0 dt (list (car g) (nth 1 g) 128 1 0) nil)))))))
+          (let* ((lo (pp q 3)) (exi (mat-ext m f ld)) (exo (mat-ext m f lo)))
+            (xf-require (or (< exi 0) (< exo 0) (ovf m f)) 3)
+            (let ((mf (* m f)))
+              (xf-check (xf-needs q (list (list 0 t 3 exi) (list 1 t 3 exi)
+                                          (list 2 t 3 mf) (list 3 t 3 exo)
+                                          (list 4 t 3 exo))))
+              (swiglu-bwd-alias q m f ld lo exi exo mf)
+              (let ((dt (xf-bits q (list (list 0 0) (list 1 1) (list 2 2)
+                                         (list 3 3) (list 4 4)))))
+                (if (and (xf-all-al4 q (list 0 1 2 3 4)) (= (mod f 4) 0)
+                         (= (mod ld 4) 0) (= (mod lo 4) 0) (< (/ mf 4) 2147483648))
+                  (mk-plan 1 dt (list (c/ceil-div (/ mf 4) 256) 1 256 1 0) nil)
+                  (let ((g (ew-grid (c/device-sms st) m f)))
+                    (mk-plan 0 dt (list (car g) (nth 1 g) 128 1 0) nil))))))))))
+  ;; One SwiGLU forward input against the output.
+  (def- swiglu-fwd-alias ((q Xq) (i i64) (mf any) (ext any) (f any) (ld any)) -> bool
+    (and (xf-ov q 2 mf i ext)
+         (not (and (= (xp-ptr q 2) (xp-ptr q i)) (= ld f)
+                   (= (xp-dt q 2) (xp-dt q i))))))
+  ;; SwiGLU backward outputs, with strided checks where strides agree.
+  (def- swiglu-bwd-alias ((q Xq) (m any) (f any) (ld any) (lo any) (exi any)
+                          (exo any) (mf any)) -> any
+    (progn (swiglu-bwd-out q 3 m f ld lo exi exo mf)
+           (swiglu-bwd-out q 4 m f ld lo exi exo mf)))
+  ;; One backward output against earlier views.
+  (def- swiglu-bwd-out ((q Xq) (i i64) (m any) (f any) (ld any) (lo any)
+                        (exi any) (exo any) (mf any)) -> any
+    (swiglu-bwd-j q i 0 m f ld lo exi exo mf))
+  ;; Walks earlier views for one backward output.
+  (def- swiglu-bwd-j ((q Xq) (i i64) (j i64) (m any) (f any) (ld any) (lo any)
+                      (exi any) (exo any) (mf any)) -> any
+    (if (< j i)
+      (let* ((wj (cond ((< j 2) ld) ((= j 2) f) (t lo)))
+             (sj (cond ((< j 2) exi) ((= j 2) mf) (t exo)))
+             (same (= lo wj))
+             (hit (if same (xf-strided-ov q i j lo f m) (xf-ov q i exo j sj))))
+        (xf-require (and hit (not (and (< j 3) same
+                                       (= (xp-ptr q i) (xp-ptr q j)))))
+                    1)
+        (swiglu-bwd-j q i (+ j 1) m f ld lo exi exo mf))
+      nil))
+  ;; Plans RoPE, with its group, table and in-place rules.
+  (def- (plan-rope w) ((st (c/RtState w)) (q Xq)) -> Xp
+    (catch-return
+      (let* ((b (pp q 0)) (s (pp q 1)) (h (pp q 2)) (dh (pp q 3))
+             (nrot (pp q 4)) (il (pp q 5)) (ild (pp q 6)) (ol (pp q 7))
+             (old (pp q 8)) (poff (pp q 9)) (half (/ dh 2))
+             (ein (head-ext il b s h dh ild)) (eout (head-ext ol b s h dh old)))
+        (xf-require (or (< ein 0) (< eout 0) (< nrot 0) (> nrot 3)
+                        (not (= (mod dh 2) 0)) (ovf h half)
+                        (ovf (* b s) (* h half)))
+                    1)
+        (let ((tot (* (* b s) (* h half))))
+          (xf-require (> tot 549755813632) 1)
+          (let ((ng (rope-groups q 0 0 ein eout)))
+            (xf-require (or (= ng 0) (not (xp-p q 0))) 1)
+            (let ((prows (rope-table-rows q nrot half s poff)))
+              (xf-check (xf-need q 8 nil 4 1))
+              (rope-alias q 0 ein eout il ild ol old h dh b s)
+              (let* ((dt (xf-bits q (list (list 0 0) (list 3 1))))
+                     (o (list ng prows))
+                     (v8 (and (= dt 3) (= (mod half 8) 0) (<= (* b s) 2147483647)
+                              (<= (* h (/ half 8)) 2147483647)
+                              (or (= il 1) (= (mod ild 8) 0))
+                              (or (= ol 1) (= (mod old 8) 0))
+                              (or (= nrot 0)
+                                  (= (mod (u64-or (xp-ptr q 6) (xp-ptr q 7)) 16) 0))
+                              (rope-aligned q 0))))
+                (cond
+                  (v8 (mk-plan 2 dt (list (* b s) ng 128 1 0) o))
+                  ((and (xf-all-al4 q (list 0 1 2 3 4 5 6 7)) (= (mod dh 8) 0)
+                        (< (/ tot 4) 2147483648)
+                        (or (= il 1) (= (mod ild 4) 0))
+                        (or (= ol 1) (= (mod old 4) 0)))
+                   (mk-plan 1 dt (list (c/ceil-div (/ tot 4) 256) ng 256 1 0) o))
+                  (t (mk-plan 0 dt (list (c/ceil-div tot 256) ng 256 1 0) o))))))))))
+  ;; Validates RoPE groups and returns how many are present.
+  (def- rope-groups ((q Xq) (g i64) (ng i64) (ein any) (eout any)) -> i64
+    (if (>= g 3)
+      ng
+      (progn (xf-require (not (eq (xp-p q g) (xp-p q (+ g 3)))) 1)
+             (xf-check (xf-need q g nil 3 ein))
+             (xf-check (xf-need q (+ g 3) nil 3 eout))
+             (xf-require (and (xp-p q g)
+                              (or (not (= (xp-dt q g) (xp-dt q 0)))
+                                  (not (= (xp-dt q (+ g 3)) (xp-dt q 3)))))
+                         2)
+             (rope-groups q (+ g 1) (if (xp-p q g) (+ g 1) ng) ein eout))))
+  ;; Rows of cosine and sine table a RoPE request may read.
+  (def- rope-table-rows ((q Xq) (nrot any) (half any) (s any) (poff any)) -> any
+    (if (= nrot 0)
+      0
+      (progn (xf-check (xf-need q 6 t 1 half))
+             (xf-check (xf-need q 7 t 1 half))
+             (let ((rows (c/imin 2147483647 (c/imin (/ (xp-av q 6) half) (/ (xp-av q 7) half)))))
+               (xf-require (and (not (xp-p q 8))
+                                (or (< poff 0) (not (c/fits-i64? (+ poff s))) (> (+ poff s) rows)))
+                           1)
+               rows))))
+  ;; True when every present RoPE group is 16-byte aligned.
+  (def- rope-aligned ((q Xq) (g i64)) -> bool
+    (or (>= g 3)
+        (and (or (not (xp-p q g))
+                 (= (mod (u64-or (xp-ptr q g) (xp-ptr q (+ g 3))) 16) 0))
+             (rope-aligned q (+ g 1)))))
+  ;; RoPE outputs against every other view.
+  (def- rope-alias ((q Xq) (g i64) (ein any) (eout any) (il any) (ild any)
+                    (ol any) (old any) (h any) (dh any) (b any) (s any)) -> any
+    (if (< g 3)
+      (progn (if (xp-p q (+ g 3))
+               (progn (rope-alias-k q g 0 ein eout il ild ol old h dh b s)
+                      (xf-require (xf-ov q (+ g 3) eout 8 1) 1))
+               nil)
+             (rope-alias q (+ g 1) ein eout il ild ol old h dh b s))
+      nil))
+  ;; One RoPE output against views k onward.
+  (def- rope-alias-k ((q Xq) (g i64) (k i64) (ein any) (eout any) (il any)
+                      (ild any) (ol any) (old any) (h any) (dh any) (b any) (s any)) -> any
+    (if (< k 8)
+      (progn
+        (if (not (= k (+ g 3)))
+          (let* ((ek (cond ((< k 3) ein) ((< k 6) eout) (t (xp-av q k))))
+                 (strided (and (= ol 0)
+                               (or (and (>= k 3) (< k 6))
+                                   (and (< k 3) (= il 0) (= ild old)))))
+                 (hit (if strided
+                        (xf-strided-ov q (+ g 3) k old (* h dh) (* b s))
+                        (xf-ov q (+ g 3) eout k ek)))
+                 (inplace (and (= k g) (= (xp-ptr q (+ g 3)) (xp-ptr q g))
+                               (= il ol) (or (= il 1) (= ild old))
+                               (= (c/dtype-size (xp-dt q (+ g 3)))
+                                    (c/dtype-size (xp-dt q g))))))
+            (xf-require (and hit (not inplace)) 1))
+          nil)
+        (rope-alias-k q g (+ k 1) ein eout il ild ol old h dh b s))
+      nil))
+
+  ;; Plans KV append, decode attention and embedding operations.
+  (def- (plan-seq w) ((st (c/RtState w)) (q Xq)) -> Xp
+    (catch-return
+      (let ((v (xq-sub q)))
+        (cond ((= v 1) (plan-kv-append q))
+              ((= v 2) (plan-decode q))
+              ((= v 3) (plan-embed-fwd q))
+              (t (plan-embed-bwd q))))))
+  ;; Fused QKV split, optional RoPE and KV-cache append.
+  (def- plan-kv-append ((q Xq)) -> Xp
+    (let* ((b (pp q 0)) (s (pp q 1)) (hq (pp q 2)) (hkv (pp q 3)) (dh (pp q 4))
+           (cap (pp q 5)) (ld (pp q 6)) (rope (pp q 7)))
+      (xf-require (or (< b 1) (< s 1) (< hq 1) (< hkv 1) (< dh 2) (< cap 1) (< ld 1)
+                      (> hkv 1073741823) (ovf b s) (ovf (+ hq (* hkv 2)) dh)
+                      (ovf hq dh) (ovf b hkv) (ovf cap dh)
+                      (ovf (+ hq (* hkv 2)) (/ dh 2)))
+                  1)
+      (let* ((bs (* b s)) (cols (* (+ hq (* hkv 2)) dh))
+             (ext (if (and (<= bs 2147483647) (<= cols ld)) (mat-ext bs cols ld) -1)))
+        (xf-require (or (< ext 0) (ovf bs (* hq dh)) (ovf (* b hkv) (* cap dh))
+                        (ovf bs (* (+ hq (* hkv 2)) (/ dh 2))))
+                    1)
+        (let* ((qn (* bs (* hq dh))) (cn (* (* b hkv) (* cap dh)))
+               (tot (* bs (* (+ hq (* hkv 2)) (/ dh 2)))))
+          (xf-check (xf-needs q (list (list 0 t 3 ext) (list 1 nil 3 cols)
+                                      (list 2 t 3 qn) (list 3 t 3 cn)
+                                      (list 4 t 3 cn) (list 7 nil 4 1))))
+          (let ((prows (if (= rope 0)
+                          0
+                          (let ((half (/ dh 2)))
+                            (xf-check (xf-need q 5 t 1 half))
+                            (xf-check (xf-need q 6 t 1 half))
+                            (c/imin 2147483647 (c/imin (/ (xp-av q 5) half)
+                                                   (/ (xp-av q 6) half)))))))
+            (xf-require (or (xf-ov q 2 qn 3 cn) (xf-ov q 2 qn 4 cn) (xf-ov q 3 cn 4 cn)) 1)
+            (kv-alias q 2 qn cn ext cols)
+            (mk-plan 0 (xf-bits q (list (list 0 0) (list 1 1) (list 2 2)
+                                        (list 3 3) (list 4 4)))
+                     (list (c/ceil-div tot 256) 1 256 1 0) (list prows)))))))
+  ;; KV outputs against inputs, tables and the position pointer.
+  (def- kv-alias ((q Xq) (i i64) (qn any) (cn any) (ext any) (cols any)) -> any
+    (if (< i 5)
+      (let ((n (if (= i 2) qn cn)))
+        (xf-require (or (xf-ov q i n 0 ext) (xf-ov q i n 1 cols)
+                        (xf-ov q i n 5 (xp-av q 5)) (xf-ov q i n 6 (xp-av q 6))
+                        (xf-ov q i n 7 1))
+                    1)
+        (kv-alias q (+ i 1) qn cn ext cols))
+      nil))
+  ;; Fused causal KV-cache decode attention.
+  (def- plan-decode ((q Xq)) -> Xp
+    (let* ((b (pp q 0)) (s (pp q 1)) (hq (pp q 2)) (hkv (pp q 3))
+           (dh (pp q 4)) (cap (pp q 5)))
+      (xf-require (or (< b 1) (< s 1) (< hq 1) (< hkv 1) (< dh 1) (< cap 1)
+                      (ovf b s) (ovf hq dh) (ovf b hkv) (ovf cap dh))
+                  1)
+      (let ((bs (* b s)))
+        (xf-require (or (ovf bs hq) (> (* bs hq) 2147483647) (ovf bs (* hq dh))
+                        (ovf (* b hkv) (* cap dh)))
+                    1)
+        (let* ((qn (* bs (* hq dh))) (cn (* (* b hkv) (* cap dh))))
+          (xf-check (xf-needs q (list (list 0 t 3 qn) (list 1 t 3 cn)
+                                      (list 2 t 3 cn) (list 3 t 3 qn)
+                                      (list 4 nil 4 1))))
+          (xf-require (or (xf-alias-p q 3 qn 0 qn t) (xf-ov q 3 qn 1 cn)
+                          (xf-ov q 3 qn 2 cn))
+                      1)
+          (mk-plan 0 (xf-bits q (list (list 0 0) (list 1 1) (list 2 2) (list 3 3)))
+                   (list (* bs hq) 1 128 1 (* (+ (+ cap 32) (c/imax dh 128)) 4))
+                   (list (next-pow2-capped dh)))))))
+  ;; Threads per key for decode: 32, or the next power of two below it.
+  (def- next-pow2-capped ((dh any)) -> any
+    (if (>= dh 32) 32 (pow2-go 1 dh)))
+  ;; Doubles until a value is covered.
+  (def- pow2-go ((v any) (dh any)) -> any (if (< v dh) (pow2-go (* v 2) dh) v))
+  ;; Embedding forward with optional position table.
+  (def- plan-embed-fwd ((q Xq)) -> Xp
+    (let* ((n (pp q 0)) (d (pp q 1)) (s (pp q 2)))
+      (xf-require (or (< n 1) (< d 1) (< s 1) (not (= (mod n s) 0)) (ovf n d)) 3)
+      (let ((nd (* n d)))
+        (xf-check (xf-needs q (list (list 0 t 3 d) (list 1 t 12 1)
+                                    (list 2 nil 3 d) (list 3 t 3 nd)
+                                    (list 4 nil 4 1))))
+        (let* ((v0 (/ (xp-av q 0) d)) (p0 (if (xp-p q 2) (/ (xp-av q 2) d) 0)))
+          (xf-require (or (and (> (pp q 4) 0) (> (pp q 4) v0))
+                          (and (> (pp q 5) 0) (> (pp q 5) p0)))
+                      1)
+          (let* ((vv (c/imin 1073741824 (if (> (pp q 4) 0) (pp q 4) v0)))
+                 (rows (c/imin 1073741824 (if (> (pp q 5) 0) (pp q 5) p0))))
+            (xf-require (or (ovf vv d) (ovf rows d) (xf-ov q 3 nd 0 (* vv d))
+                            (xf-ov q 3 nd 1 (xp-av q 1)) (xf-ov q 3 nd 2 (* rows d)))
+                        1)
+            (mk-plan 0 (xf-bits q (list (list 0 0) (list 1 1) (list 2 2) (list 3 3)))
+                     (list (c/ceil-div d 128) (c/imin n 65535) 128 1 0)
+                     (list vv rows (xp-av q 1))))))))
+  ;; Embedding backward, atomic or deterministic by session mode.
+  (def- plan-embed-bwd ((q Xq)) -> Xp
+    (let* ((n (pp q 0)) (d (pp q 1)) (s (pp q 2)) (ld (pp q 3)))
+      (xf-require (or (< n 1) (< d 1) (< s 1) (< ld 1)) 3)
+      (let ((iext (if (= (mod n s) 0) (mat-ext (/ n s) s ld) -1)))
+        (xf-require (or (< iext 0) (ovf n d)) 3)
+        (let ((nd (* n d)))
+          (xf-check (xf-needs q (list (list 0 t 3 nd) (list 1 t 12 iext)
+                                      (list 2 t 1 d))))
+          (let ((v0 (/ (xp-av q 2) d)))
+            (xf-require (and (> (pp q 5) 0) (> (pp q 5) v0)) 1)
+            (let ((vv (c/imin 1073741824 (if (> (pp q 5) 0) (pp q 5) v0))))
+              (xf-require (or (ovf vv d) (xf-ov q 2 (* vv d) 0 nd)
+                              (xf-ov q 2 (* vv d) 1 iext))
+                          1)
+              (mk-plan 0 (xf-bits q (list (list 0 0) (list 1 1)))
+                       (list (c/ceil-div d 128) (c/imin n 65535) 128 1 0)
+                       (list vv (c/imin (c/ceil-div vv 32) 65535)))))))))
+
+  ;; Plans position, optimizer, cast, argmax and zero operations.
+  (def- (plan-opt w) ((st (c/RtState w)) (q Xq)) -> Xp
+    (catch-return
+      (let* ((v (xq-sub q)) (n (pp q 0))
+             (sm (c/imin (c/device-sms st) 65535)))
+        (cond
+          ((= v 0) (xf-check (xf-need q 0 t 4 1)) (mk-plan 0 0 nil nil))
+          ((= v 1) (xf-check (xf-need-state q 0)) (mk-plan 0 0 nil nil))
+          ((= v 2)
+           (xf-check (xf-need q 0 t 1 n))
+           (xf-check (xf-need-state q 1))
+           (xf-require (xf-ov q 1 8 0 n) 1)
+           (mk-plan 0 0 (list (c/imin (c/imax 1 (c/ceil-div n 256)) (* sm 2)) 1 256 1 0) nil))
+          ((= v 3)
+           (xf-check (xf-needs q (list (list 0 t 1 n) (list 1 t 1 n)
+                                       (list 2 t 1 n) (list 3 t 1 n)
+                                       (list 4 nil 2 n))))
+           (xf-check (xf-need-state q 5))
+           (xf-require (or (xf-ov q 0 n 5 8) (xf-alias-p q 0 n 1 n t)
+                           (xf-ov q 2 n 5 8) (xf-alias-p q 2 n 1 n t)
+                           (xf-ov q 3 n 5 8) (xf-alias-p q 3 n 1 n t)
+                           (xf-ov q 4 n 5 8) (xf-alias-p q 4 n 1 n t)
+                           (xf-ov q 2 n 0 n) (xf-ov q 3 n 0 n) (xf-ov q 3 n 2 n)
+                           (xf-ov q 4 n 0 n) (xf-ov q 4 n 2 n) (xf-ov q 4 n 3 n))
+                       1)
+           (mk-plan 0 0 (list (c/imin (c/imax 1 (c/ceil-div n 256)) (* sm 8)) 1 256 1 0) nil))
+          ((= v 4)
+           (xf-check (xf-needs q (list (list 0 t 3 n) (list 1 t 3 n))))
+           (xf-require (xf-alias-p q 1 n 0 n t) 1)
+           (mk-plan 0 (xf-bits q (list (list 0 0) (list 1 1)))
+                    (list (c/imin (c/ceil-div n 256) (* sm 8)) 1 256 1 0) nil))
+          ((= v 5)
+           (let ((ext (mat-ext n (pp q 2) (pp q 2))))
+             (xf-require (or (< ext 0) (ovf n (pp q 1))) 3)
+             (let ((nv (* n (pp q 1))))
+               (xf-check (xf-needs q (list (list 0 t 3 nv) (list 1 t 12 ext)
+                                           (list 2 nil 4 1))))
+               (xf-require (or (xf-ov q 1 ext 2 1) (xf-ov q 1 ext 0 nv)) 1)
+               (mk-plan 0 (xf-bits q (list (list 0 0) (list 1 1)))
+                        (list n 1 256 1 0) nil))))
+          (t (xf-check (xf-need q 0 t 15 n)) (mk-plan 0 0 nil nil))))))
+  ;; Optimizer state: eight aligned f32 values.
+  (def- xf-need-state ((q Xq) (i i64)) -> i64
+    (let ((e (xf-need q i t 1 8)))
+      (if (or (not (= e 0)) (= (mod (xp-ptr q i) 8) 0)) e 1)))
+
+  ;; Plans the fused D=32 training attention.
+  (def- (plan-attn w) ((st (c/RtState w)) (q Xq)) -> Xp
+    (catch-return
+      (let* ((b (pp q 0)) (h (pp q 1)) (s (pp q 2)) (dh (pp q 3)))
+        (xf-require (or (< b 1) (< h 1) (< s 1) (not (= dh 32)) (ovf b h)
+                        (> (* b h) 65535) (ovf (* b h) s))
+                    1)
+        (let ((rows (* (* b h) s)))
+          (xf-require (or (ovf rows 32) (> (c/ceil-div s 32) 67107840)) 1)
+          (let ((n (* rows 32)))
+            (if (= (xq-sub q) 0)
+              (progn
+                (xf-check (xf-needs q (list (list 0 t 3 n) (list 1 t 3 n)
+                                            (list 2 t 3 n) (list 3 t 3 n)
+                                            (list 4 t 1 rows))))
+                (xf-require (or (xf-ov q 3 n 4 rows) (xf-ov q 3 n 0 n)
+                                (xf-ov q 3 n 1 n) (xf-ov q 3 n 2 n)
+                                (xf-ov q 4 rows 0 n) (xf-ov q 4 rows 1 n)
+                                (xf-ov q 4 rows 2 n))
+                            1)
+                (mk-plan 0 (xf-bits q (list (list 0 0) (list 1 1) (list 2 2) (list 3 3)))
+                         (list (c/ceil-div s 32) (* b h) 256 1 0) nil))
+              (progn
+                (attn-bwd-needs q 0 rows n)
+                (xf-alias-scan q 6 10
+                               (lambda (i out-p) (if (or (= i 5) (= i 6)) rows n))
+                               (lambda (i j) nil))
+                (mk-plan 0 (xf-bits q (list (list 0 0) (list 1 1) (list 2 2)
+                                            (list 3 3) (list 4 4) (list 7 5)
+                                            (list 8 6) (list 9 7)))
+                         (list (c/ceil-div s 32) (* b h) 256 1 0) nil))))))))
+  ;; Ten attention backward views; lse and dsum are f32 rows.
+  (def- attn-bwd-needs ((q Xq) (i i64) (rows any) (n any)) -> any
+    (if (< i 10)
+      (let ((stats (or (= i 5) (= i 6))))
+        (xf-check (xf-need q i t (if stats 1 3) (if stats rows n)))
+        (attn-bwd-needs q (+ i 1) rows n))
+      nil))
+  ;; Plans BF16 GEMV, GEMM and the two composite operations.
+  (def- (plan-gemm w) ((st (c/RtState w)) (q Xq)) -> Xp
+    (catch-return
+      (let ((v (xq-sub q)))
+        (cond ((= v 0) (plan-gemv q))
+              ((= v 1) (plan-gemm-op q))
+              ((= v 2) (plan-gemm-swiglu q))
+              (t (plan-rope-qkv q))))))
+  ;; Batched extent from one matrix and a stride.
+  (def- batch-ext ((batch any) (stride any) (one any)) -> any
+    (if (or (< stride 0) (ovf (- batch 1) stride)
+            (not (c/fits-i64? (+ (* (- batch 1) stride) one))))
+      -1
+      (+ (* (- batch 1) stride) one)))
+  ;; Small-M bf16 matrix-vector work.
+  (def- plan-gemv ((q Xq)) -> Xp
+    (let ((m (pp q 0)) (n (pp q 1)) (k (pp q 2)))
+      (xf-require (or (< m 1) (< n 1) (< k 1) (ovf m k) (ovf n k) (ovf m n)) 1)
+      (xf-check (xf-needs q (list (list 0 t 2 (* m k)) (list 1 t 2 (* n k))
+                                  (list 2 t 2 (* m n)))))
+      (xf-require (or (xf-ov q 2 (* m n) 0 (* m k)) (xf-ov q 2 (* m n) 1 (* n k))) 1)
+      (mk-plan 0 0 nil nil)))
+  ;; General GEMM with leading dimensions and batch strides.
+  (def- plan-gemm-op ((q Xq)) -> Xp
+    (let* ((batch (pp q 0)) (m (pp q 1)) (n (pp q 2)) (k (pp q 3))
+           (ta (if (= (pp q 4) 0) 0 1)) (tb (if (= (pp q 5) 0) 0 1)))
+      (xf-require (or (< batch 1) (< m 1) (< n 1) (< k 1)
+                      (> batch 2147483647) (> m 2147483647)
+                      (> n 2147483647) (> k 2147483647))
+                  1)
+      (let* ((ar (if (= ta 1) k m)) (ac (if (= ta 1) m k))
+             (br (if (= tb 1) n k)) (bc (if (= tb 1) k n))
+             (lda (if (< (pp q 6) 0) ac (pp q 6)))
+             (ldb (if (< (pp q 7) 0) bc (pp q 7)))
+             (ldc (if (< (pp q 8) 0) n (pp q 8)))
+             (ea1 (if (<= lda 2147483647) (mat-ext ar ac lda) -1))
+             (eb1 (if (<= ldb 2147483647) (mat-ext br bc ldb) -1))
+             (ec1 (if (<= ldc 2147483647) (mat-ext m n ldc) -1)))
+        (xf-require (or (< ea1 0) (< eb1 0) (< ec1 0)) 1)
+        (let* ((sa (if (< (pp q 9) 0) ea1 (pp q 9)))
+               (sb (if (< (pp q 10) 0) eb1 (pp q 10)))
+               (sc (if (< (pp q 11) 0) ec1 (pp q 11))))
+          (xf-require (and (> batch 1) (< sc ec1)) 1)
+          (let* ((ea (batch-ext batch sa ea1)) (eb (batch-ext batch sb eb1))
+                 (ec (batch-ext batch sc ec1)))
+            (xf-require (or (< ea 0) (< eb 0) (< ec 0)) 1)
+            (xf-check (xf-needs q (list (list 0 t 19 ea) (list 1 t 19 eb)
+                                        (list 2 t 19 ec))))
+            (let ((dab (xp-dt q 0)) (dc (xp-dt q 2)))
+              (xf-require (or (not (= (xp-dt q 1) dab))
+                              (and (not (= dc dab))
+                                   (not (and (= dab 8) (= dc 0)))))
+                          2)
+              (xf-require (or (xf-ov q 2 ec 0 ea) (xf-ov q 2 ec 1 eb)) 1)
+              (mk-plan 0 0 nil
+                       (list lda ldb ldc sa sb sc
+                             (if (and (= batch 1) (= lda ac) (= ldb bc)
+                                      (= ldc n) (= (xq-flags q) 96)) 1 0)
+                             (if (and (<= m 8) (= ta 0) (= tb 1)
+                                      (= dab 8) (= dc 8)) 1 0)
+                             ac bc))))))))
+  ;; GEMM followed by SwiGLU, validated as one request.
+  (def- plan-gemm-swiglu ((q Xq)) -> Xp
+    (let ((m (pp q 0)) (f (pp q 1)) (k (pp q 2)))
+      (xf-require (or (< m 1) (< f 1) (< k 1) (> (* f 2) 1073741824)
+                      (ovf m k) (ovf (* f 2) k) (ovf m f) (ovf m (* f 2)))
+                  1)
+      (let* ((mk (* m k)) (f2k (* (* f 2) k)) (mf (* m f)) (mf2 (* m (* f 2))))
+        (xf-check (xf-needs q (list (list 0 t 3 mk) (list 1 t 3 f2k)
+                                    (list 2 t 3 mf) (list 3 t 3 mf2))))
+        (xf-require (or (not (= (xp-dt q 1) (xp-dt q 0)))
+                        (not (= (xp-dt q 2) (xp-dt q 0)))
+                        (not (= (xp-dt q 3) (xp-dt q 0))))
+                    2)
+        (xf-require (or (xf-ov q 2 mf 0 mk) (xf-ov q 2 mf 1 f2k)
+                        (xf-ov q 2 mf 3 mf2) (xf-ov q 3 mf2 0 mk)
+                        (xf-ov q 3 mf2 1 f2k))
+                    1)
+        (mk-plan 0 0 nil (list (* f 2))))))
+  ;; Packed QKV RoPE into separate BSHD outputs.
+  (def- plan-rope-qkv ((q Xq)) -> Xp
+    (let* ((s (pp q 0)) (hq (pp q 1)) (hkv (pp q 2)) (dh (pp q 3))
+           (ld (pp q 4)) (poff (pp q 5)))
+      (xf-require (or (< s 1) (< hq 1) (< hkv 1) (< dh 2) (not (= (mod dh 2) 0))
+                      (< ld 1) (< poff 0) (> hkv 1073741823))
+                  1)
+      (let* ((half (/ dh 2)) (htot (+ hq (* hkv 2))))
+        (xf-require (or (ovf hq dh) (ovf hkv dh) (> (* hq dh) 1073741824)
+                        (> (* hkv dh) 1073741824) (> htot 1073741824)
+                        (ovf htot dh) (< ld (* htot dh)))
+                    1)
+        (let* ((qcols (* hq dh)) (kvcols (* hkv dh))
+               (eqkv (mat-ext s (* htot dh) ld))
+               (einq (head-ext 0 1 s hq dh ld))
+               (einkv (head-ext 0 1 s hkv dh ld)))
+          (xf-require (or (< eqkv 0) (< einq 0) (< einkv 0) (ovf s qcols)
+                          (ovf s kvcols) (> (+ poff s) 2147483647)
+                          (ovf (+ poff s) half))
+                      1)
+          (let* ((eq (* s qcols)) (ekv (* s kvcols)) (tn (* (+ poff s) half)))
+            (xf-require (or (> (/ eq 2) 549755813632) (> (/ ekv 2) 549755813632)) 1)
+            (xf-check (xf-needs q (list (list 0 t 3 eqkv) (list 1 t 3 eq)
+                                        (list 2 t 3 ekv) (list 3 t 3 ekv)
+                                        (list 4 t 1 tn) (list 5 t 1 tn))))
+            (xf-require (or (not (= (xp-dt q 1) (xp-dt q 0)))
+                            (not (= (xp-dt q 2) (xp-dt q 0)))
+                            (not (= (xp-dt q 3) (xp-dt q 0))))
+                        2)
+            (rope-qkv-alias q 1 eqkv eq ekv)
+            (mk-plan 0 0 nil (list qcols kvcols einq einkv)))))))
+  ;; QKV outputs against every other view.
+  (def- rope-qkv-alias ((q Xq) (o i64) (eqkv any) (eq any) (ekv any)) -> any
+    (if (< o 4)
+      (progn (rope-qkv-h q o 0 eqkv eq ekv)
+             (rope-qkv-alias q (+ o 1) eqkv eq ekv))
+      nil))
+  ;; One QKV output against views h onward.
+  (def- rope-qkv-h ((q Xq) (o i64) (h i64) (eqkv any) (eq any) (ekv any)) -> any
+    (if (< h 6)
+      (progn (if (not (= h o))
+               (xf-require (xf-ov q o (if (= o 1) eq ekv) h
+                                  (cond ((= h 0) eqkv) ((= h 1) eq)
+                                        ((< h 4) ekv) (t (xp-av q h))))
+                           1)
+               nil)
+             (rope-qkv-h q o (+ h 1) eqkv eq ekv))
+      nil))
+
+  ;; Runs the planner a schema selected, then loads the module when the
+  ;; schema says so. Validation messages keep the planner return code.
+  (def- (xf-run-plan w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (q Xq)) -> any !e
+    (let* ((id (xq-planner q))
+           (pl (cond ((= id 1) (plan-norm-fwd st q))
+                     ((= id 2) (plan-rms-bwd st q))
+                     ((= id 3) (plan-elem st q))
+                     ((= id 4) (plan-swiglu st q))
+                     ((= id 5) (plan-rope st q))
+                     ((= id 6) (plan-seq st q))
+                     ((= id 7) (plan-opt st q))
+                     ((= id 8) (plan-attn st q))
+                     (t (plan-gemm st q)))))
+      (c/fail-if (not (= (xp-rc pl) 0))
+               (c/errf (cond ((= (xp-rc pl) 2) "ERR_DTYPE")
+                             ((= (xp-rc pl) 3) "ERR_PARSE")
+                             (t "ERR_INVALID_ARG"))
+                       (list (xq-verb q) ": validation failed (rc=" (xp-rc pl) ")")))
+      (if (xq-ensure q) (c/must (xf-ensure! st)) nil)
+      pl))
+
+  ;; ------------------------------------------------------------------
+  ;; XFORM launches. A launch is (list kernel-name grid specs), and an
+  ;; action list carries memset and fast-path work in order.
+  ;; ------------------------------------------------------------------
+
+  ;; Pointer specs for views lo through hi.
+  (def- view-ptrs ((q Xq) (lo i64) (hi i64)) -> (list any)
+    (if (> lo hi) nil (cons (c/ptr-spec (xp-ptr q lo)) (view-ptrs q (+ lo 1) hi))))
+  ;; Integer specs for p fields lo through hi.
+  (def- p-i32s ((q Xq) (lo i64) (hi i64)) -> (list any)
+    (if (> lo hi) nil (cons (c/i32-spec (pp q lo)) (p-i32s q (+ lo 1) hi))))
+  ;; One launch from a kernel index in the base or hot table.
+  (def- xf-kernel ((hot bool) (idx i64) (g (list any)) (specs (list any))) -> (list any)
+    (list (nth (if hot (+ 25 idx) idx) (xf-fn-names)) g specs))
+  ;; Derived plan value i.
+  (def- oo ((pl Xp) (i i64)) -> any (at (xp-o pl) i))
+  ;; Grid fields of a plan with a chosen block.
+  (def- plan-grid ((pl Xp) (gx any) (gy any) (bx any) (by any) (smem any)) -> (list any)
+    (list gx gy 1 bx by smem))
+
+  ;; The fast multiplexed kernel shared by GEMV, residual norm and SwiGLU.
+  (def- (xf-fast! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (ps (list any)) (a any) (b any) (cc any)
+                  (eps f64) (scale f64) (mode any) (gx any) (gy any) (bx any)
+                  (name str)) -> (pair sym any) !e
+    (c/must (xf-ensure! st))
+    (xf-launch! st "xform" "alien_xf_fast" (list gx gy 1 bx 1 0)
+                     (append (c/ptr-specs (c/list-pad ps 5 0))
+                             (list (c/u32-spec a) (c/u32-spec b) (c/u32-spec cc)
+                                   (c/f32-spec eps) (c/f32-spec scale)
+                                   (c/u32-spec mode)))
+                     name))
+
+  ;; BF16 GEMV mode and grid from alignment and shape.
+  (def- (xf-bf16-gemv! w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w)) (views (list any)) (m any) (n any) (k any)) -> (pair sym any) !e
+    (let* ((a (at views 0)) (b (at views 1)) (cc (at views 2))
+           (al (u64-or (xv-ptr a) (xv-ptr b)))
+           (mma (and (> m 1) (= (mod k 16) 0) (= (mod al 4) 0)))
+           (mode (cond (mma (if (and (= (mod k 32) 0) (= (mod al 16) 0)) 6 2))
+                       ((and (= (mod k 8) 0) (= (mod al 16) 0)) 0)
+                       (t 1)))
+           (cols (if mma 16 4)))
+      (xf-fast! st (list (xv-ptr a) (xv-ptr b) (xv-ptr cc)) n k m 0.0 0.0 mode
+                (c/ceil-div n cols) (if mma 1 m) 128 "CUDA_BF16_GEMV")))
+
+  ;; Launches for operations 2 through 16, as (list action launches).
+  ;; Actions 1 to 3 are the wide norm, residual norm and fast SwiGLU paths.
+  (def- xf-launches-lo ((q Xq) (pl Xp)) -> (list any)
+    (let* ((vid (xq-vid q)) (path (xp-path pl)) (dt (xp-dtbits pl))
+           (gx (xp-gx pl)) (gy (xp-gy pl)) (bx (xp-bx pl)) (by (xp-by pl))
+           (fb (xq-floats q)))
+      (cond
+        ((and (>= vid 2) (<= vid 4))
+         (cond ((= path 4) (list 1 nil nil))
+               ((= path 3) (list 2 nil nil))
+               (t (list 0 nil
+                        (list (xf-kernel (or (= path 1) (= path 2))
+                                         (cond ((= path 2) 6) ((= path 1) 5) (t 0))
+                                         (list gx 1 1 bx (if (= path 0) by 1) 0)
+                                         (append (view-ptrs q 0 7)
+                                                 (list (c/i32-spec (pp q 1))
+                                                       (c/i32-spec (pp q 2))
+                                                       (c/f32-spec (at fb 0))
+                                                       (c/u32-spec dt)
+                                                       (c/i32-spec (oo pl 1))))))))))
+        ((= vid 5) (rms-bwd-launches q pl))
+        ((= vid 6)
+         (list 0 nil (list (xf-kernel nil 2 (list gx 1 1 256 1 0)
+                                      (list (c/ptr-spec (xp-ptr q 0))
+                                            (c/ptr-spec (xp-ptr q 1))
+                                            (c/i64-spec (pp q 0)) (c/i32-spec (pp q 1))
+                                            (c/f32-spec (at fb 0))
+                                            (c/i32-spec (at (xq-e q) 0))
+                                            (c/i32-spec (at (xq-e q) 1))
+                                            (c/ptr-spec (xp-ptr q 2))
+                                            (c/i32-spec (at (xq-e q) 2))
+                                            (c/u32-spec dt))))))
+        ((= vid 7)
+         (list 0 nil (list (xf-kernel nil 3 (list gx 1 1 256 1 0)
+                                      (append (view-ptrs q 0 2)
+                                              (list (c/i64-spec (pp q 0))
+                                                    (c/i32-spec (pp q 1))
+                                                    (c/f32-spec (at fb 0))
+                                                    (c/u32-spec dt)))))))
+        ((= vid 8)
+         (list 0 (list 2 1)
+               (list (xf-kernel nil 4 (list gx 1 1 256 1 0)
+                                (append (view-ptrs q 0 3)
+                                        (list (c/i32-spec (pp q 0)) (c/i32-spec (pp q 1))
+                                              (c/i64-spec (at (xq-e q) 0))
+                                              (c/f32-spec (at fb 0)) (c/u32-spec dt)))))))
+        ((or (= vid 9) (= vid 10))
+         (list 0 nil (list (xf-kernel nil 5 (list gx gy 1 128 1 0)
+                                      (append (view-ptrs q 0 3)
+                                              (list (c/i32-spec (pp q 0))
+                                                    (c/i32-spec (pp q 1))
+                                                    (c/i32-spec (oo pl 0))
+                                                    (c/u32-spec dt)))))))
+        ((or (= vid 11) (= vid 12))
+         (list 0 (if (= (oo pl 1) 0) nil (list 4 (pp q 1)))
+               (list (xf-kernel nil 6 (list gx gy 1 128 1 0)
+                                (append (view-ptrs q 0 4)
+                                        (list (c/i32-spec (pp q 0)) (c/i32-spec (pp q 1))
+                                              (c/i32-spec (oo pl 0)) (c/u32-spec dt)))))))
+        ((= vid 13)
+         (if (= path 2)
+           (list 3 nil nil)
+           (list 0 nil (list (xf-kernel (= path 1) (if (= path 1) 2 7)
+                                        (list gx (if (= path 1) 1 gy) 1
+                                              (if (= path 1) 256 128) 1 0)
+                                        (append (view-ptrs q 0 2)
+                                                (append (p-i32s q 0 2)
+                                                        (list (c/u32-spec dt)))))))))
+        ((= vid 14)
+         (list 0 nil (list (xf-kernel (= path 1) (if (= path 1) 1 8)
+                                      (list gx (if (= path 1) 1 gy) 1
+                                            (if (= path 1) 256 128) 1 0)
+                                      (append (view-ptrs q 0 4)
+                                              (append (p-i32s q 0 3)
+                                                      (list (c/u32-spec dt))))))))
+        (t (rope-launch q pl)))))
+
+  ;; RMSNorm backward: an optional dW clear, its reduction, then dX.
+  (def- rms-bwd-launches ((q Xq) (pl Xp)) -> (list any)
+    (let* ((path (xp-path pl)) (dt (xp-dtbits pl))
+           (pre (if (= (oo pl 0) 0) nil (list 7 (pp q 1)))))
+      (if (or (= path 1) (= path 2))
+        (list 0 pre
+              (append
+                (if (xp-p q 7)
+                  (list (xf-kernel t (if (= path 2) 8 4)
+                                   (list (oo pl 1) (oo pl 2) 1 32 8 0)
+                                   (list (c/ptr-spec (xp-ptr q 0))
+                                         (c/ptr-spec (xp-ptr q 1))
+                                         (c/ptr-spec (xp-ptr q 3))
+                                         (c/ptr-spec (xp-ptr q 7))
+                                         (c/i32-spec (pp q 0)) (c/i32-spec (pp q 1))
+                                         (c/i32-spec (oo pl 3))
+                                         (c/u32-spec (u64-and dt 3)))))
+                  nil)
+                (list (xf-kernel t (if (= path 2) 7 3)
+                                 (list (xp-gx pl) 1 1 (xp-bx pl) 1 0)
+                                 (append (view-ptrs q 0 6)
+                                         (list (c/i32-spec (pp q 0))
+                                               (c/i32-spec (pp q 1))
+                                               (c/u32-spec dt)))))))
+        (list 0 pre
+              (list (xf-kernel nil 1
+                               (list (xp-gx pl) 1 1 (xp-bx pl) (xp-by pl) (xp-smem pl))
+                               (append (view-ptrs q 0 7)
+                                       (list (c/i32-spec (pp q 0))
+                                             (c/i32-spec (pp q 1))
+                                             (c/u32-spec dt)))))))))
+
+  ;; RoPE launch in its scalar, v4 or bf16 v8 form.
+  (def- rope-launch ((q Xq) (pl Xp)) -> (list any)
+    (let* ((path (xp-path pl)) (sign (if (= (xq-vid q) 16) -1.0 1.0)))
+      (list 0 nil
+            (list (if (= path 2)
+                    (xf-kernel nil 24 (list (xp-gx pl) (xp-gy pl) 1 128 1 0)
+                               (append (view-ptrs q 0 7)
+                                       (append (p-i32s q 1 8)
+                                               (list (c/ptr-spec (xp-ptr q 8))
+                                                     (c/i32-spec (pp q 9))
+                                                     (c/i32-spec (oo pl 1))
+                                                     (c/f32-spec sign)))))
+                    (xf-kernel (= path 1) (if (= path 1) 0 9)
+                               (list (xp-gx pl) (xp-gy pl) 1 256 1 0)
+                               (append (view-ptrs q 0 7)
+                                       (append (p-i32s q 0 8)
+                                               (list (c/ptr-spec (xp-ptr q 8))
+                                                     (c/i32-spec (pp q 9))
+                                                     (c/i32-spec (oo pl 1))
+                                                     (c/f32-spec sign)
+                                                     (c/u32-spec (xp-dtbits pl)))))))))))
+
+  ;; Launches for operations 17 through 28 and the fused attention.
+  (def- xf-launches-hi ((q Xq) (pl Xp)) -> (list any)
+    (let* ((vid (xq-vid q)) (dt (xp-dtbits pl)) (gx (xp-gx pl)) (gy (xp-gy pl))
+           (fb (xq-floats q)) (e (xq-e q)))
+      (cond
+        ((= vid 17)
+         (list 0 nil (list (xf-kernel nil 10 (list gx 1 1 256 1 0)
+                                      (append (view-ptrs q 0 7)
+                                              (append (p-i32s q 0 7)
+                                                      (list (c/i32-spec (oo pl 0))
+                                                            (c/u32-spec dt))))))))
+        ((= vid 18)
+         (list 0 nil (list (xf-kernel nil 11 (list gx 1 1 128 1 (xp-smem pl))
+                                      (append (view-ptrs q 0 4)
+                                              (append (p-i32s q 0 5)
+                                                      (list (c/f32-spec (at fb 0))
+                                                            (c/i32-spec (oo pl 0))
+                                                            (c/u32-spec dt))))))))
+        ((= vid 19)
+         (list 0 nil (list (xf-kernel nil 12 (list gx gy 1 128 1 0)
+                                      (append (view-ptrs q 0 3)
+                                              (append (p-i32s q 0 3)
+                                                      (list (c/i32-spec (oo pl 0))
+                                                            (c/i32-spec (oo pl 1))
+                                                            (c/i64-spec (oo pl 2))
+                                                            (c/ptr-spec (xp-ptr q 4))
+                                                            (c/u32-spec dt))))))))
+        ((= vid 20)
+         (list 7 (if (= (pp q 4) 0) (list 2 (* (oo pl 0) (pp q 1))) nil)
+               (list (xf-kernel nil 13 (list gx gy 1 128 1 0)
+                                (append (view-ptrs q 0 2)
+                                        (append (p-i32s q 0 3)
+                                                (list (c/i32-spec (oo pl 0))
+                                                      (c/u32-spec dt))))))))
+        ((= vid 22) (list 4 nil nil))
+        ((= vid 21)
+         (list 0 nil (list (xf-kernel nil 14 (list 1 1 1 32 1 0)
+                                      (list (c/ptr-spec (xp-ptr q 0))
+                                            (c/i32-spec (at e 0)))))))
+        ((= vid 23)
+         (list 0 nil (list (xf-kernel nil 15 (list 1 1 1 32 1 0)
+                                      (list (c/ptr-spec (xp-ptr q 0))
+                                            (c/f64-spec (at fb 0))
+                                            (c/f64-spec (at fb 1))
+                                            (c/f64-spec (at fb 2)))))))
+        ((= vid 24)
+         (list 0 nil (list (xf-kernel nil 16 (list gx 1 1 256 1 0)
+                                      (list (c/ptr-spec (xp-ptr q 0))
+                                            (c/i64-spec (pp q 0))
+                                            (c/ptr-spec (xp-ptr q 1)))))))
+        ((= vid 25)
+         (list 0 nil (list (xf-kernel nil 17 (list gx 1 1 256 1 0)
+                                      (append (view-ptrs q 0 4)
+                                              (append (list (c/i64-spec (pp q 0))
+                                                            (c/ptr-spec (xp-ptr q 5)))
+                                                      (f32-specs fb)))))))
+        ((= vid 26)
+         (list 0 nil (list (xf-kernel nil 18 (list gx 1 1 256 1 0)
+                                      (append (view-ptrs q 0 1)
+                                              (list (c/i64-spec (pp q 0))
+                                                    (c/u32-spec dt)))))))
+        ((= vid 27)
+         (list 6 nil (list (xf-kernel nil 19 (list gx 1 1 256 1 0)
+                                      (append (view-ptrs q 0 1)
+                                              (append (p-i32s q 0 2)
+                                                      (list (c/ptr-spec (xp-ptr q 2))
+                                                            (c/i32-spec (at e 0))
+                                                            (c/i32-spec (pp q 2))
+                                                            (c/u32-spec dt))))))))
+        ((= vid 28) (list 5 (list 0 (pp q 0)) nil))
+        ((= vid 33)
+         (list 0 nil (list (xf-kernel nil 20 (list gx gy 1 256 1 0)
+                                      (append (view-ptrs q 0 4)
+                                              (attn-tail q pl))))))
+        (t
+         (list 0 nil
+               (list (xf-kernel nil 21 (list gx gy 1 256 1 0)
+                                (append (view-ptrs q 0 7) (attn-tail q pl)))
+                     (xf-kernel nil 22 (list gx gy 1 256 1 0)
+                                (append (list (c/ptr-spec (xp-ptr q 0))
+                                              (c/ptr-spec (xp-ptr q 1))
+                                              (c/ptr-spec (xp-ptr q 2))
+                                              (c/ptr-spec (xp-ptr q 4))
+                                              (c/ptr-spec (xp-ptr q 5))
+                                              (c/ptr-spec (xp-ptr q 6))
+                                              (c/ptr-spec (xp-ptr q 8))
+                                              (c/ptr-spec (xp-ptr q 9)))
+                                        (attn-tail q pl)))))))))
+  ;; Shared fused-attention scalar tail.
+  (def- attn-tail ((q Xq) (pl Xp)) -> (list any)
+    (list (c/i32-spec (pp q 1)) (c/i32-spec (pp q 2))
+          (c/f32-spec (at (xq-floats q) 0)) (c/i32-spec (at (xq-e q) 0))
+          (c/u32-spec (xp-dtbits pl))))
+  ;; Binary32 specs for a float list.
+  (def- f32-specs ((xs (list any))) -> (list any)
+    (if (null xs) nil (cons (c/f32-spec (car xs)) (f32-specs (cdr xs)))))
+  ;; Executes a planned operation: fast actions first, then the optional
+  ;; clear, then launches. A fault after a write poisons an eager session.
+  (def- (xf-exec! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (q Xq) (pl Xp)) -> (pair sym any) !e
+    (let* ((built (if (<= (xq-vid q) 16) (xf-launches-lo q pl) (xf-launches-hi q pl)))
+           (action (car built)) (pre (nth 1 built)) (launches (nth 2 built)))
+      (cond
+        ((or (= action 1) (= action 2)) (xf-norm-fast! st q pl action))
+        ((= action 3)
+         (xf-fast! st (list (xp-ptr q 0) (xp-ptr q 1) (xp-ptr q 2))
+                   (oo pl 0) (oo pl 1) (oo pl 2) 0.0 0.0 5 (xp-gx pl) 1 128
+                   "CUDA_BF16_GATE_UP_SWIGLU"))
+        ((= action 4)
+         (if (= (c/rt-memset! st (xp-ptr q 0) (at (xq-e q) 0) 1 4) 0)
+           (c/ok "")
+           (progn (c/rt-graph-failed! st)
+                  (c/err "ERR_CUDA" "XFORM_POS_SET memset failed"))))
+        ((= action 5)
+         (c/must (xf-clear! st q pre))
+         (if (not (c/rt-capturing? st))
+           (c/rt-embedding-reset! st (xv-handle (xv q 0)))
+           nil)
+         (c/ok ""))
+        ((and (= action 6)
+              (let ((r (c/rt-accel st "skinny-argmax"
+                                   (list (xp-ptr q 0) (= (xp-dt q 0) 8)
+                                         (xp-ptr q 1) (= (xp-dt q 1) 4)
+                                         (pp q 0) (pp q 1) (pp q 2) (xp-ptr q 2)
+                                         (at (xq-e q) 0) (pp q 2)))))
+                (if (eq r 'unhandled) nil (c/bail r))))
+         (c/ok ""))
+        (t (xf-launch-all! st q pl action pre launches)))))
+
+  ;; Wide and residual norm fast paths, with the Hopper hook in between.
+  (def- (xf-norm-fast! w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w)) (q Xq) (pl Xp) (action i64)) -> (pair sym any) !e
+    (let ((eps (at (xq-floats q) 0)))
+      (if (= action 1)
+        (let ((r (c/rt-accel st "fp4-rmsnorm-wide-bf16"
+                             (list (xp-ptr q 0) (xp-ptr q 1) (xp-ptr q 3)
+                                   (xp-ptr q 5) (xp-ptr q 6) (pp q 1) (pp q 2) eps))))
+          (if (eq r 'unhandled)
+            (c/err "ERR_UNSUPPORTED" "wide bf16 RMSNorm is not wired in this session")
+            r))
+        (let ((r (if (= (xp-dt q 0) 8)
+                   (c/rt-accel st "hopper-res-rmsnorm-bf16"
+                               (list (xp-ptr q 0) (xp-ptr q 1) (xp-ptr q 3)
+                                     (xp-ptr q 5) (xp-ptr q 6) (pp q 1) (pp q 2) eps
+                                     (c/rt-capturing? st)))
+                   'unhandled)))
+          (if (eq r 'unhandled)
+            (xf-fast! st (list (xp-ptr q 0) (xp-ptr q 1) (xp-ptr q 3)
+                               (xp-ptr q 6) (xp-ptr q 5))
+                      (oo pl 0) 0 0 eps (f64/ 1.0 (f64 (pp q 2))) (oo pl 1)
+                      (xp-gx pl) 1 (xp-bx pl) "CUDA_RMS_NORM_RESIDUAL")
+            r)))))
+
+  ;; Clears the view a launch plan named.
+  (def- (xf-clear! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (q Xq) (pre any)) -> (pair sym any) !e
+    (if (null pre)
+      (c/ok "")
+      (let ((v (xv q (car pre))))
+        (if (or (null v) (<= (nth 1 pre) 0))
+          (c/ok "")
+          (let* ((es (c/dtype-size (xv-dt v))) (wide (if (or (= es 4) (= es 2)) es 1))
+                 (rc (c/rt-memset! st (xv-ptr v) 0 (/ (* (nth 1 pre) es) wide) wide)))
+            (if (= rc 0) (c/ok "") (progn (c/rt-graph-failed! st) (c/errf "ERR_CUDA" (list "async memset failed: " rc)))))))))
+
+  ;; Loads the module if planning deferred it, clears, then launches.
+  (def- (xf-launch-all! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (q Xq) (pl Xp) (action i64) (pre any)
+                        (launches (list any))) -> (pair sym any) !e
+    (if (xq-ensure q) nil (c/must (xf-ensure! st)))
+    (let* ((det (and (= action 7) (c/rtstate-deterministic st)))
+           (ls (if det
+                 (progn (c/must (xf-det-ensure! st))
+                        (list (list "alien_xf_embed_bwd_det"
+                                    (c/list-set (nth 1 (car launches)) 1
+                                                (c/imax 0 (oo pl 1)))
+                                    (nth 2 (car launches)))))
+                 launches))
+           (verb (if det "XFORM_EMBED_BWD (deterministic)" (xq-verb q))))
+      (c/must (xf-clear! st q pre))
+      (launch-seq! st verb ls (if pre t nil) det)))
+  ;; Launches in order, poisoning after a partial write.
+  (def- (launch-seq! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (verb str) (ls (list any)) (prior bool)
+                     (det bool)) -> (pair sym any) !e
+    (if (null ls)
+      (c/ok "")
+      (let* ((l (car ls))
+             (r (xf-launch! st (if det "xform-det" "xform") (car l) (nth 1 l) (nth 2 l) verb)))
+        (if (c/ok-p r)
+          (launch-seq! st verb (cdr ls) t det)
+          (progn (if prior
+                   (if (c/rt-capturing? st) (c/rt-graph-failed! st) (c/rt-poison! st))
+                   nil)
+                 r)))))
+
+  ;; GEMM backend choice: skinny hooks, bf16 GEMV, packed cuBLAS, then the
+  ;; general cuBLAS forms, with the TF32 rules of the C runtime.
+  (def- (xf-gemm! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (q Xq) (fa f64) (fb f64) (ieee bool)
+                  (bslot any)) -> (pair sym any) !e
+    (let* ((pl (xf-run-plan st (xq-with-verb q "XFORM_GEMM")))
+           (batch (pp q 0))
+           (m (pp q 1))
+           (n (pp q 2))
+           (k (pp q 3))
+           (ta (if (= (pp q 4) 0) 0 1))
+           (tb (if (= (pp q 5) 0) 0 1))
+           (dab (xp-dt q 0))
+           (dc (xp-dt q 2))
+           (tf32 (and (c/rtstate-tf32 st) (not ieee)))
+           (packed (= (oo pl 6) 1))
+           (bfdec (= (oo pl 7) 1))
+           (wide (and (= dab 8) (= dc 8) (>= m 2)
+                      (>= (c/sm-num (c/rtstate-sm-arch st)) 100)))
+           (sk1 (and (= batch 1) (= dab 0) (= dc 0) (= ta 0)
+                     (<= m 64) (not tf32)))
+           (sk2 (and packed (= ta 0) (not wide) (= tb 1) (<= m 8)))
+           (sk4 (and packed (= ta 0) (not wide) (not sk2) (> m 8)
+                     (= dab dc) (or (= tb 1) (= dab 0))))
+           (r (cond (sk1 (c/rt-accel st "skinny-gemm-f32"
+                                     (list (xp-ptr q 0) (xp-ptr q 1) (xp-ptr q 2)
+                                           m n k (= tb 1) (oo pl 0) (oo pl 1)
+                                           (oo pl 2) fa fb t)))
+                    (t 'unhandled))))
+      (if (not (eq r 'unhandled))
+        r
+        (let ((r2 (cond (sk2 (c/rt-accel st "skinny-gemm"
+                                         (list dab dc (xp-ptr q 0) (xp-ptr q 1)
+                                               (xp-ptr q 2) m n k)))
+                        (sk4 (c/rt-accel st "skinny-prefill"
+                                         (list dab (xp-ptr q 0) (xp-ptr q 1)
+                                               (xp-ptr q 2) m n k (= tb 1) bslot)))
+                        (t 'unhandled))))
+          (cond ((not (eq r2 'unhandled)) r2)
+                ((and packed bfdec (= m 1) (c/ok-p (xf-ensure! st)))
+                 (xf-bf16-gemv! st (xq-args q) m n k))
+                (t (xf-cublas! st q pl fa fb ieee tf32 packed bfdec)))))))
+
+  ;; Dense product of the packed views 0 and 1 into view 2.
+  (def- (xf-packed! w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w)) (q Xq) (m any) (n any) (k any) (ta bool) (tb bool) (ieee bool)) -> (pair sym any) !e
+    (let ((r (c/rt-blas-packed! st (append (operands q 0) (list m n k ta tb ieee)))))
+      (if (c/ok-p r) nil (c/rt-graph-failed! st))
+      r))
+  ;; Address, elements and dtype of views i to 2.
+  (def- operands ((q Xq) (i i64)) -> (list any)
+    (if (> i 2) nil (cons (list (xp-ptr q i) (xp-av q i) (xp-dt q i)) (operands q (+ i 1)))))
+
+  ;; The cuBLAS tail of GEMM routing.
+  (def- (xf-cublas! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (q Xq) (pl Xp) (fa f64) (fb f64) (ieee bool)
+                    (tf32 bool) (packed bool) (bfdec bool)) -> (pair sym any) !e
+    (let* ((caps (c/rt-blas-caps st))
+           (batch (pp q 0))
+           (m (pp q 1))
+           (dab (xp-dt q 0))
+           (dc (xp-dt q 2)))
+      (cond
+        ((not (car caps)) (c/err "ERR_NO_CUBLAS" "cuBLAS not initialized"))
+        ((and packed (= dab dc) (or (> m 8) bfdec))
+         (xf-packed! st q m (pp q 2) (pp q 3) (not (= (pp q 4) 0)) (not (= (pp q 5) 0)) ieee))
+        (t
+         (let* ((mock (c/rtstate-mock st))
+                (mode (cond ((= dab 0)
+                             (cond ((and tf32 (not mock) (= batch 1) (nth 1 caps)) 1)
+                                   ((and tf32 (not mock) (> batch 1) (nth 2 caps)) 2)
+                                   ((= batch 1) 3)
+                                   ((nth 3 caps) 4)
+                                   (t 0)))
+                            ((and (= batch 1) (nth 1 caps)) 5)
+                            ((nth 2 caps) 6)
+                            (t 0)))
+                (tab
+                  (cond
+                    ((= dab 0) 0)
+                    ((= dab 7) 2)
+                    (t 14)))
+                (tc
+                  (cond
+                    ((= dab 0) 0)
+                    ((= dc 0) 0)
+                    (t tab)))
+                (status (if (not (= mode 0))
+                          (c/rt-blas-gemm! st (list mode (if (= (pp q 5) 0) 0 1)
+                                           (if (= (pp q 4) 0) 0 1)
+                                           (pp q 2) m (pp q 3) fa (xp-ptr q 1) tab
+                                           (oo pl 1) (oo pl 4) (xp-ptr q 0) (oo pl 0)
+                                           (oo pl 3) fb (xp-ptr q 2) tc (oo pl 2)
+                                           (oo pl 5) batch))
+                          15)))
+           (if (= status 0)
+             (c/ok "")
+             (progn (c/rt-graph-failed! st)
+                    (c/errf "ERR_CUDA"
+                            (list "XFORM_GEMM cuBLAS failed: status=" status)))))))))
+
+  ;; A request with replaced views, integers and operation fields, which is
+  ;; how composites reuse ordinary planners without copying their rules.
+  (def- xf-sub ((q Xq) (vid i64) (views (list any)) (p (list any))
+                (planner i64) (ensure bool) (sub i64) (flags any)) -> Xq
+    (make-xq vid (xq-verb q) (c/list-pad views 10 nil) (c/list-pad p 12 0)
+             (xq-e q) (xq-floats q) planner ensure sub flags))
+  ;; Handle of a view that starts at its tensor, else 0.
+  (def- whole-handle ((v any)) -> any (if (or (null v) (not (= (xv-eoff v) 0))) 0 (xv-handle v)))
+  ;; A view shifted by elements, for gate/up and packed QKV slices.
+  (def- view-shift ((v any) (elems any)) -> any
+    (make-xv (xv-slot v) (+ (xv-ptr v) (* elems (c/dtype-size (xv-dt v))))
+             (- (xv-avail v) elems) (xv-dt v) (xv-handle v) (+ (xv-eoff v) elems)))
+
+  ;; GEMM_SWIGLU and ROPE_QKV_BSHD through their ordinary sub-plans.
+  (def- (xf-composite! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (q Xq) (pl Xp)) -> (pair sym any) !e
+    (if (= (xq-vid q) 30)
+      (let* ((m (pp q 0)) (f (pp q 1)) (k (pp q 2))
+             (r (if (and (= (xp-dt q 0) 8) (>= m 16) (<= m 128))
+                  (c/rt-accel st "skinny-bf16-gemm-swiglu"
+                              (list (xp-ptr q 0) (xp-ptr q 1) (xp-ptr q 2) m f k))
+                  'unhandled)))
+        (if (not (eq r 'unhandled))
+          r
+          (let ((gemm (xf-sub q 29 (list (xv q 0) (xv q 1) (xv q 3))
+                              (list 1 m (oo pl 0) k 0 1 -1 -1 -1 -1 -1 -1)
+                              9 nil 1 96)))
+            (c/must (xf-gemm! st gemm 1.0 0.0 nil
+                            (whole-handle (xv q 1))))
+            (let ((sub (xf-sub q 13
+                               (list (xv q 3) (view-shift (xv q 3) f) (xv q 2))
+                               (list m f (oo pl 0)) 4 nil 0 0)))
+              (xf-exec! st sub (xf-run-plan st sub))))))
+      (let* ((r (c/rt-accel st "skinny-rope-qkv-bshd"
+                            (append (view-ptrs-raw q 0 5)
+                                    (list (pp q 0) (pp q 1) (pp q 2) (pp q 3)
+                                          (pp q 4) (pp q 5) (= (xp-dt q 0) 8))))))
+        (if (not (eq r 'unhandled))
+          r
+          (progn (c/must (xf-ensure! st))
+                 (let* ((s (pp q 0)) (dh (pp q 3)) (ld (pp q 4)) (poff (pp q 5))
+                        (qsub (xf-sub q 15
+                                      (rope-sub-views (xv q 0) nil nil (xv q 1) nil nil q)
+                                      (list 1 s (pp q 1) dh 1 0 ld 0 (oo pl 0) poff)
+                                      5 t 0 0))
+                        (kvsub (xf-sub q 15
+                                       (rope-sub-views (view-shift (xv q 0) (oo pl 0))
+                                                       (view-shift (xv q 0)
+                                                                   (+ (oo pl 0) (oo pl 1)))
+                                                       nil (xv q 2) (xv q 3) nil q)
+                                       (list 1 s (pp q 2) dh 1 0 ld 0 (oo pl 1) poff)
+                                       5 t 0 0)))
+                   (c/must (xf-exec! st qsub (xf-run-plan st qsub)))
+                   (xf-exec! st kvsub (xf-run-plan st kvsub))))))))
+  ;; Raw pointers of views lo through hi.
+  (def- view-ptrs-raw ((q Xq) (lo i64) (hi i64)) -> (list any)
+    (if (> lo hi) nil (cons (xp-ptr q lo) (view-ptrs-raw q (+ lo 1) hi))))
+  ;; RoPE sub-request views with the parent cosine and sine tables.
+  (def- rope-sub-views ((a any) (b any) (cc any) (d any) (e any) (f any)
+                        (q Xq)) -> (list any)
+    (list a b cc d e f (xv q 4) (xv q 5)))
+
+  ;; One XFORM operation from parsed request to queued work.
+  (def- (xf-dispatch-vid w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w)) (vid i64) (verb str) (args (list any))) -> (pair sym any) !e
+    (catch-return
+      (let ((q (xf-parse st vid verb args)))
+        (cond
+          ((= vid 32)
+           (if (c/rt-capturing? st)
+             (progn (c/rt-graph-failed! st)
+                    (c/err "ERR_INVALID_STATE"
+                           "XFORM_STATIC_WEIGHTS illegal during capture"))
+             (c/rt-static-weights! st (not (= (at (xq-e q) 0) 0)))))
+          ((= vid 29)
+           (let* ((fa (at (xq-floats q) 0)) (fb (at (xq-floats q) 1))
+                  (q2 (xq-with-flags q (u64-or (if (f64= fa 1.0) 32 0)
+                                               (if (f64= fb 0.0) 64 0)))))
+             (xf-gemm! st q2 (c/f32-of fa) (c/f32-of fb)
+                       (not (= (at (xq-e q) 0) 0))
+                       (whole-handle (xv q 1)))))
+          (t
+           (let ((pl (xf-run-plan st q)))
+             (cond
+               ((= vid 1)
+                (let* ((m (pp q 0)) (n (pp q 1)) (k (pp q 2))
+                       (r (if (> m 1)
+                            (c/rt-accel st "skinny-gemm"
+                                        (list 8 8 (xp-ptr q 0) (xp-ptr q 1)
+                                              (xp-ptr q 2) m n k))
+                            'unhandled))
+                       (caps (c/rt-blas-caps st)))
+                  (cond ((not (eq r 'unhandled)) r)
+                        ((and (> m 1) (car caps))
+                         (xf-packed! st q m n k nil t nil))
+                        (t (xf-bf16-gemv! st (xq-args q) m n k)))))
+               ((or (= vid 30) (= vid 31)) (xf-composite! st q pl))
+               (t (xf-exec! st q pl)))))))))
+
+  ;; Answers an XFORM or CUDA_ alias verb, or 'unhandled.
+  (def (xform-dispatch w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (verb str) (args (list any))) -> any !e
+    (let ((vid (xform-vid verb)))
+      (if (= vid 0) 'unhandled (xf-dispatch-vid st vid verb args))))
+
+  ;; Direct norm entry point other subsystems call by kind.
+  (def (xform-norm-fwd w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w)) (kind i64) (args (list any))) -> (pair sym any) !e
+    (if (or (< kind 0) (> kind 2))
+      (c/err "ERR_INVALID_ARG" "XFORM_NORM_FWD: invalid kind")
+      (xf-dispatch-vid st (+ 2 kind)
+                       (nth kind (list "XFORM_RMSNORM_FWD" "XFORM_RES_RMSNORM_FWD"
+                                       "XFORM_LAYERNORM_FWD"))
+                       args)))
+  ;; Direct RMSNorm backward entry point.
+  (def (xform-rmsnorm-bwd w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (args (list any))) -> (pair sym any) !e
+    (xf-dispatch-vid st 5 "XFORM_RMSNORM_BWD" args))
+  ;; Direct SwiGLU backward entry point.
+  (def (xform-swiglu-bwd w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (args (list any))) -> (pair sym any) !e
+    (xf-dispatch-vid st 14 "XFORM_SWIGLU_BWD" args)))

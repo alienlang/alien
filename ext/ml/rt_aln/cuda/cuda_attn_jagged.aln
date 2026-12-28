@@ -1,0 +1,914 @@
+;;; ext/ml/rt_aln/cuda/cuda_attn_jagged.aln -- Attention over sequences of different lengths for the Pure-Alien CUDA runtime:
+;;; FlashAttention and HSTU attention with offsets, row LayerNorm, conversion between jagged and padded tensors, and the
+;;; direct products of the jagged Tensor Core engine. It replaces the host logic of rt_cuda_jagged_attn.h and
+;;; rt_cuda_jagged_bmm_attn.h.
+;;;
+;;; A request holds 14 integers, 4 floats and 25 optional tensors at the positions the C runtime uses, because the argument
+;;; tables, the option keys and the plan codes in the error texts refer to them. Planning is pure and ends in a map of named
+;;; values or in a code. Execution first maps the sequences to tiles on the device and then runs one pass per tile map.
+;;;
+;;; Kernels take one struct by value. attn-params, norm-params and reduce-params list its fields in order.
+
+(module cuda_attn_jagged
+  (import cuda_attn_ctx :as c)
+  (export jagged-verb-names jagged-dispatch jagged-group-entries jag-bmm-entries jag-bmm-init! jag-dense-bmm jag-attn-fwd
+          jag-attn-bwd)
+
+  ;; Verbs in the order of their numbers 1 to 10.
+  (def jagged-verb-names () -> (list str)
+    (list "FLASH_ATTN_VARLEN_FWD" "FLASH_ATTN_VARLEN_BWD" "HSTU_ATTN_FWD" "HSTU_ATTN_BWD" "JAGGED_LAYERNORM_FWD"
+          "JAGGED_LAYERNORM_BWD" "JAGGED_TO_PADDED" "PADDED_TO_JAGGED" "JAGGED_ATTN_PREPARE" "JAGGED_ATTN_INFO"))
+
+  ;; A parsed request. Integers 5 to 8 are P and NB, each followed by whether it was given; 11 and 12 say so for eps and
+  ;; ts_div; 13 is the deterministic mode. The others are dimensions or range checks of the floats.
+  (struct Req (vid i64) (d (list any)) (f (list f64)) (slots (list any)))
+
+  ;; ------------------------------------------------------------------ kernels
+
+  ;; Dtype part of a kernel name.
+  (def- type-name ((bf int)) -> str (if (= bf 1) "bf16" "f32"))
+  ;; Dtype and head dimension part of a kernel name.
+  (def- type-dim ((bf int) (dim int)) -> str (cat (type-name bf) "_d" (str dim)))
+  ;; Shared memory of a forward kernel.
+  (def- fwd-smem ((bf int) (dim int) (hstu bool)) -> int
+    (let* ((ld (if (= bf 1) dim (+ dim 4))) (blocks (if (= bf 1) 64 32)) (bufs (if (and (= bf 1) (or hstu (= dim 64))) 2 1))
+           (q (if (and (= bf 1) (not hstu) (= dim 64)) 0 (* 64 ld))))
+      (+ (* (+ q (* 2 bufs blocks ld)) (if (= bf 1) 2 4)) (if hstu 5128 0))))
+  ;; Shared memory of a separate backward kernel; kv selects dK and dV instead of dQ.
+  (def- bwd-smem ((bf int) (dim int) (hstu bool) (kv bool)) -> int
+    (let* ((wide (and (= bf 1) (= dim 128) (not hstu) (not kv)))
+           (rows (cond (wide 64) ((and (= bf 1) (= dim 64) hstu) 64) ((= dim 128) (if (= bf 1) 32 8)) (t 32)))
+           (ld (if (= bf 1) dim (+ dim 4))))
+      (+ (* (+ (* 128 ld) (* (if wide 2 4) rows ld)) (if (= bf 1) 2 4))
+         (cond (hstu (+ 5128 (if kv 0 (+ 1024 (* 256 (+ rows 1)) (* 64 (+ rows 4)))))) (kv (* 16 rows)) (t 0)))))
+  ;; Shared memory of the bf16 backward that computes all gradients in one pass.
+  (def- fused-smem ((dim int)) -> int (+ (* 1024 dim) 17408))
+  ;; Shared memory of the LayerNorm backward on a device with an opt-in limit.
+  (def- norm-smem ((limit int)) -> int (c/imin (c/imax 49152 limit) 131072))
+  ;; Module group of a dtype, head dimension and direction; group 0 holds the kernels that all share.
+  (def- group-of ((bf int) (dim int) (bwd bool)) -> int (+ 1 (* 4 bf) (if (= dim 128) 2 0) (if bwd 1 0)))
+  ;; Module key of a group.
+  (def- group-key ((g int)) -> str (cat "jagged-" (str g)))
+  ;; Entries (name shared-memory) of group g on a device with an opt-in limit.
+  (def jagged-group-entries ((g int) (limit int)) -> (list any)
+    (if (= g 0)
+      (append (list (list "jag_tile_map" 0) (list "jag_fa_delta_f32_d64" 0) (list "jag_fa_delta_f32_d128" 0)
+                    (list "jag_fa_delta_bf16_d64" 0) (list "jag_fa_delta_bf16_d128" 0) (list "jag_fa_delta_zero_bf16_d64" 0)
+                    (list "jag_fa_delta_zero_bf16_d128" 0) (list "jag_fa_dq_conv_bf16_d64" 0) (list "jag_fa_dq_conv_bf16_d128" 0)
+                    (list "jag_norm_fwd_f32" 0) (list "jag_norm_fwd_bf16" 0))
+              (list (list "jag_norm_bwd_f32" (norm-smem limit)) (list "jag_norm_bwd_bf16" (norm-smem limit))
+                    (list "jag_norm_bwd_part_f32" 0) (list "jag_norm_bwd_part_bf16" 0) (list "jag_reduce_cta_f32" 0)
+                    (list "jag_to_padded_v16" 0) (list "jag_to_padded_v4" 0) (list "jag_to_padded_v2" 0)
+                    (list "jag_to_jagged_v16" 0) (list "jag_to_jagged_v4" 0) (list "jag_to_jagged_v2" 0)))
+      (let* ((bf (/ (- g 1) 4)) (dim (if (= (mod (/ (- g 1) 2) 2) 1) 128 64)) (td (type-dim bf dim)))
+        (if (= (mod (- g 1) 2) 0)
+          (list (list (cat "jag_fa_fwd_" td) (fwd-smem bf dim nil)) (list (cat "jag_hstu_fwd_" td) (fwd-smem bf dim t)))
+          (append (list (list (cat "jag_fa_dq_" td) (bwd-smem bf dim nil nil)) (list (cat "jag_fa_dkv_" td) (bwd-smem bf dim nil t))
+                        (list (cat "jag_hstu_dq_" td) (bwd-smem bf dim t nil)) (list (cat "jag_hstu_dkv_" td) (bwd-smem bf dim t t)))
+                  (if (= bf 1) (list (list (cat "jag_fa_bwd5_" td) (fused-smem dim))) nil))))))
+
+  ;; Loads module group g once.
+  (def- (load-group! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (g int)) -> (pair sym any) !e
+    (let ((limit (c/imax 49152 (c/rtstate-max-smem st))))
+      (cond
+        ((c/rt-loaded? st (group-key g)) (c/ok ""))
+        ((c/rt-capturing? st)
+         (c/err "ERR_INVALID_ARG"
+                "jagged attention kernels must be loaded before CGRAPH_BEGIN (JAGGED_ATTN_PREPARE or one eager call)"))
+        (t (let* ((es (jagged-group-entries g limit)) (big (too-big es limit)))
+             (if (null big) (load-fault g (c/rt-load! st (group-key g) es) es limit) (smem-fault big limit)))))))
+  ;; First entry that needs more shared memory than the device allows, or nil.
+  (def- too-big ((es (list any)) (limit int)) -> any
+    (cond ((null es) nil) ((> (nth 1 (car es)) limit) (car es)) (t (too-big (cdr es) limit))))
+  ;; Error of a kernel whose shared memory the device refuses.
+  (def- smem-fault ((e any) (limit int)) -> (pair sym any)
+    (c/errf "ERR_UNSUPPORTED" (list (car e) " needs " (nth 1 e) " bytes of shared memory (opt-in " limit ")")))
+  ;; Result of loading group g from what the driver returned.
+  (def- load-fault ((g int) (f any) (es (list any)) (limit int)) -> (pair sym any)
+    (cond ((null f) (c/ok ""))
+          ((eq (car f) 'load) (c/errf "ERR_CUDA" (list "jagged PTX group " g " JIT failed: " (nth 2 f) " ")))
+          ((eq (car f) 'attr) (smem-fault (assoc (nth 1 f) es) limit))
+          (t (c/errf "ERR_CUDA" (list "cuModuleGetFunction(" (nth 1 f) ") failed")))))
+  ;; Checks the device and loads group 0 and group g; g is -1 for a verb without attention.
+  (def- (ready! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (g int)) -> any !e
+    (c/fail-if (not (c/rtstate-is-cuda st)) (c/err "ERR_NO_CUDA" "jagged attention requires a CUDA session"))
+    (c/fail-if (or (c/rtstate-mock st) (< (c/sm-num (c/rtstate-sm-arch st)) 80))
+               (c/err "ERR_UNSUPPORTED" "jagged attention requires a physical sm_80+ GPU"))
+    (c/must (load-group! st 0))
+    (if (>= g 0) (c/must (load-group! st g)) nil))
+
+  ;; ------------------------------------------------------------------ parsing
+
+  ;; Tensor roles by the letters of the argument tables.
+  (def- role-names () -> (list str)
+    (list "q" "k" "v" "cu_seqlens_q" "cu_seqlens_k" "out" "lse" "dout" "dq" "dk" "dv" "cu_seqlens" "x" "y" "dy" "dx" "mean"
+          "rstd" "values" "padded"))
+  ;; Arguments of a verb. A letter is a tensor, in upper case when 0 is allowed; 0 is an integer, 1 a float and 2 a flag.
+  (def- arg-table ((vid i64)) -> str
+    (nth (- vid 1) (list "abcdefG00012" "abcfhgdeijk00012" "abclf00112" "abclhijk00112" "mn01" "mop0qr" "slt00" "tls00")))
+  ;; Error of malformed positional arguments.
+  (def- expects ((vid i64)) -> (pair sym any)
+    (c/err "ERR_PARSE"
+           (nth (- vid 1)
+                (list "FLASH_ATTN_VARLEN_FWD expects ... Hq Hkv D scale causal(0|1)"
+                      "FLASH_ATTN_VARLEN_BWD expects ... Hq Hkv D scale causal(0|1)"
+                      "HSTU_ATTN_FWD expects q k v cu out H D alpha inv_n causal [k=v...]"
+                      "HSTU_ATTN_BWD expects q k v cu dout dq dk dv H D alpha inv_n causal [k=v...]"
+                      "JAGGED_LAYERNORM_FWD expects x y N eps [k=v...]"
+                      "JAGGED_LAYERNORM_BWD expects x dy dx N mean rstd [k=v...]"
+                      "JAGGED_TO_PADDED expects src cu dst max_len F [pad=v]" "PADDED_TO_JAGGED expects src cu dst max_len F"))))
+  ;; Tensor of a handle token. An optional one may be 0.
+  (def- (tensor-arg w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (tok str) (optional bool) (what str)) -> any !e
+    (let ((h (c/parse-u64 tok)))
+      (c/fail-if (null h) (c/errf "ERR_PARSE" (list "invalid " what " handle '" (c/trunc-str tok 32) "'")))
+      (if (= h 0)
+        (c/fail-if (not optional) (c/err "ERR_INVALID_ARG" (cat what " handle is required")))
+        (let ((x (c/rt-tensor st h)))
+          (c/fail-if (null x) (c/err "ERR_STALE_HANDLE" (cat "stale " what " handle")))
+          (c/fail-if (not (c/tensorslot-is-cuda x)) (c/err "ERR_INVALID_ARG" (cat what " must be a CUDA tensor")))
+          x))))
+  ;; Finite float token, or nil.
+  (def- finite-arg ((tok any)) -> any (let ((v (c/parse-f64 tok))) (if (or (null v) (not (c/f64-finite-p v))) nil v)))
+  ;; Reads the positional arguments from table position i on; ns, nd and nf count the tensors, integers and floats so far.
+  (def- (positional w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w)) (q Req) (args (list any)) (table str) (i i64) (ns i64) (nd i64) (nf i64)) -> Req !e
+    (if (or (null args) (>= i (len table)))
+      q
+      (let ((ch (byte table i)) (tok (car args)))
+        (cond
+          ((>= ch 65)
+           (let ((x (tensor-arg st tok (< ch 97) (nth (- (if (< ch 97) (+ ch 32) ch) 97) (role-names)))))
+             (positional st (req-with-slots q (c/list-set (req-slots q) ns x)) (cdr args) table (+ i 1) (+ ns 1) nd nf)))
+          ((= ch 49)
+           (let ((v (finite-arg tok)))
+             (c/fail-if (null v) (expects (req-vid q)))
+             (positional st (req-with-f q (c/list-set (req-f q) nf v)) (cdr args) table (+ i 1) ns nd (+ nf 1))))
+          (t
+           (let ((v (c/parse-int tok)))
+             (c/fail-if (or (null v) (and (= ch 50) (not (c/member-int v (list 0 1))))) (expects (req-vid q)))
+             (positional st (req-with-d q (c/list-set (req-d q) nd v)) (cdr args) table (+ i 1) ns (+ nd 1) nf)))))))
+
+  ;; Tensor options in the order of their numbers.
+  (def- option-keys () -> (list str)
+    (list "pos_w" "ts_w" "ts" "ts_q" "dpos_w" "dts_w" "u" "y" "mean" "rstd" "gamma" "beta" "attn" "dy" "du" "dgamma" "dbeta"))
+  ;; Tensor position of option k in verb vid, or -1 when the verb does not take it.
+  (def- option-slot ((k i64) (vid i64)) -> i64
+    (case vid
+      (3 (if (c/member-int k (list 0 1 2 3 6 7 8 9 10 11)) (+ 5 k) -1))
+      (4 (if (= k 7) -1 (+ 8 k)))
+      (5 (case k (6 2) (10 3) (11 4) (8 5) (9 6) (else -1)))
+      (else (case k (6 5) (10 7) (11 8) (14 6) (15 9) (16 10) (else -1)))))
+  ;; Meaning of an option key in verb vid: a tensor position, 32 P, 33 NB, 34 ts_div, 35 eps, or -1.
+  (def- match-option ((key str) (vid i64)) -> i64
+    (cond ((equal key "eps") 35)
+          ((not (null (member key (list "P" "NB" "ts_div"))))
+           (if (<= vid 4) (+ 31 (c/name-index key (list "P" "NB" "ts_div") 1)) -1))
+          (t (let ((k (c/name-index key (option-keys) 1))) (if (= k 0) -1 (option-slot (- k 1) vid))))))
+  ;; Reads the key=value options.
+  (def- (options w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (q Req) (args (list any))) -> Req !e
+    (if (null args)
+      q
+      (let* ((tok (car args)) (eq-at (c/find-char tok 61)))
+        (c/fail-if (<= eq-at 0) (c/errf "ERR_PARSE" (list "expected key=value, got '" (c/trunc-str tok 32) "'")))
+        (let ((m (match-option (sub tok 0 eq-at) (req-vid q))) (value (sub tok (+ eq-at 1) (len tok))))
+          (options st (if (and (>= m 0) (< m 32)) (tensor-option st q tok m value) (number-option q tok (- m 32) value))
+                   (cdr args))))))
+  ;; Stores a tensor option.
+  (def- (tensor-option w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w)) (q Req) (tok str) (m i64) (value str)) -> Req !e
+    (c/fail-if (not (null (nth m (req-slots q)))) (c/errf "ERR_PARSE" (list "duplicate key '" (c/trunc-str tok 32) "'")))
+    (req-with-slots q (c/list-set (req-slots q) m (tensor-arg st value t "option"))))
+  ;; Stores number k: P, NB, ts_div or eps. A negative k is an unknown key.
+  (def- number-option ((q Req) (tok str) (k i64) (value str)) -> Req
+    (let ((v (finite-arg value)) (given (if (< k 0) 0 (nth k (list 6 8 12 11)))))
+      (c/fail-if (or (null v) (< k 0) (and (< k 2) (not (f64= v (f64 (c/f64-floor v))))) (= (nth given (req-d q)) 1))
+                 (c/errf "ERR_PARSE" (list "unknown, duplicate or invalid option '" (c/trunc-str tok 40) "'")))
+      (let ((d (c/list-set (req-d q) given 1)))
+        (if (< k 2)
+          (req-with-d q (c/list-set d (- given 1) (c/imax -1 (c/imin 1000000000 (c/f64-floor v)))))
+          (req-with-f (req-with-d q d) (c/list-set (req-f q) k v))))))
+
+  ;; 1 for true and 0 for false.
+  (def- flag ((x any)) -> i64 (if x 1 0))
+  ;; Magnitude of a float.
+  (def- magnitude ((v f64)) -> f64 (if (f64< v 0.0) (f64- 0.0 v) v))
+  ;; Stores the range checks of the floats that planning reads.
+  (def- with-checks ((q Req)) -> Req
+    (let* ((vid (req-vid q)) (d (req-d q)) (a (nth 0 (req-f q))) (b (nth 1 (req-f q))) (div (nth 2 (req-f q))) (eps (nth 3 (req-f q))))
+      (req-with-d q
+                  (cond
+                    ((<= vid 2) (c/list-set d 4 (flag (and (f64< 0.0 a) (f64< (f64* a 1.4426950408889634) 1.0e30)))))
+                    ((<= vid 4)
+                     (c/list-set
+                       (c/list-set (c/list-set (c/list-set d 3 (flag (f64< (magnitude a) 1.0e30))) 4 (flag (f64< (magnitude b) 1.0e30)))
+                                   9 (flag (and (not (f64< div 0.01)) (not (f64< 100.0 div)))))
+                       10 (flag (and (f64< 0.0 eps) (f64< eps 1.0)))))
+                    ((= vid 5) (c/list-set d 1 (flag (and (f64< 0.0 a) (f64< a 1.0)))))
+                    (t d)))))
+  ;; Parses the arguments of verb vid.
+  (def- (parse w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (vid i64) (args (list any))) -> Req !e
+    (let* ((table (arg-table vid)) (extra (c/drop-n args (len table)))
+           (d (c/list-set (c/list-pad nil 14 0) 13 (flag (c/rtstate-deterministic st))))
+           (q (positional st (make-req vid d (list 0.0 0.0 0.301 0.00001) (c/list-pad nil 25 nil)) args table 0 0 0 0)))
+      (cond
+        ((and (= vid 7) (not (null extra)))
+         (let* ((tok (car extra)) (v (if (and (>= (len tok) 4) (equal (sub tok 0 4) "pad=")) (finite-arg (sub tok 4 (len tok))) nil)))
+           (c/fail-if (null v) (expects vid))
+           (req-with-f q (c/list-set (req-f q) 0 v))))
+        ((and (>= vid 3) (<= vid 6)) (with-checks (options st q extra)))
+        (t (with-checks q)))))
+
+  ;; ------------------------------------------------------------------ planning
+
+  ;; Tensor i, or nil.
+  (def- slot ((q Req) (i i64)) -> any (nth i (req-slots q)))
+  ;; True when tensor i was given.
+  (def- has? ((q Req) (i i64)) -> bool (not (null (slot q i))))
+  ;; True when one of the tensors was given.
+  (def- any? ((q Req) (is (list i64))) -> bool (and (not (null is)) (or (has? q (car is)) (any? q (cdr is)))))
+  ;; Dtype of tensor i, or -1.
+  (def- dt ((q Req) (i i64)) -> i64 (if (has? q i) (c/tensorslot-dtype (slot q i)) -1))
+  ;; Elements of tensor i, or 0.
+  (def- num ((q Req) (i i64)) -> int (if (has? q i) (c/tensorslot-numel (slot q i)) 0))
+  ;; Address of tensor i, or 0.
+  (def- ptr ((q Req) (i i64)) -> int (if (has? q i) (c/tensorslot-ptr (slot q i)) 0))
+  ;; Integer i.
+  (def- int-at ((q Req) (i i64)) -> int (nth i (req-d q)))
+  ;; True when tensor i has the dtype and element count.
+  (def- is? ((q Req) (i i64) (ty i64) (n int)) -> bool (and (has? q i) (= (dt q i) ty) (= (num q i) n)))
+  ;; True when tensor i is absent or has the dtype and element count.
+  (def- maybe? ((q Req) (i i64) (ty i64) (n int)) -> bool (or (not (has? q i)) (is? q i ty n)))
+  ;; Ends planning with a code when bad holds.
+  (def- refuse-if ((bad any) (code i64)) -> any (if bad (c/bail (list 'code code)) nil))
+  ;; Named value of a plan, 0 when absent.
+  (def- val ((pl (map str any)) (k str)) -> int (get-or pl k 0))
+
+  ;; True when tensors i and j are the same or share bytes.
+  (def- overlap? ((q Req) (i i64) (j i64)) -> bool
+    (and (has? q i) (has? q j)
+         (or (= (c/tensorslot-handle (slot q i)) (c/tensorslot-handle (slot q j)))
+             (c/ranges-overlap-p (ptr q i) (c/tensorslot-nbytes (slot q i)) (ptr q j) (c/tensorslot-nbytes (slot q j))))))
+  ;; True when tensor i overlaps one of the list.
+  (def- overlaps-any? ((q Req) (i i64) (js (list i64))) -> bool
+    (and (not (null js)) (or (overlap? q i (car js)) (overlaps-any? q i (cdr js)))))
+  ;; Refuses outputs that overlap an input (code -20) or a later output (code -21).
+  (def- refuse-aliases ((q Req) (outs (list i64)) (ins (list i64))) -> any
+    (if (null outs)
+      nil
+      (progn (refuse-if (overlaps-any? q (car outs) ins) -20)
+             (refuse-if (overlaps-any? q (car outs) (cdr outs)) -21)
+             (refuse-aliases q (cdr outs) ins))))
+
+  ;; Position of the query offsets and of the key offsets of an attention verb.
+  (def- offsets-q ((vid i64)) -> i64 (if (= vid 2) 6 3))
+  (def- offsets-k ((vid i64)) -> i64 (case vid (1 4) (2 7) (else 3)))
+  ;; Shape of an attention request: dtype, heads, batch and token counts.
+  (def- shape-plan ((q Req)) -> (map str any)
+    (let* ((hstu (>= (req-vid q) 3)) (cq (offsets-q (req-vid q))) (ck (offsets-k (req-vid q))) (hq (int-at q 0))
+           (hkv (if hstu hq (int-at q 1))) (dim (int-at q (if hstu 1 2))) (ty (dt q 0)) (qn (num q 0)) (kn (num q 1)))
+      (refuse-if (not (or (= ty 0) (= ty 8))) -1)
+      (refuse-if (or (not (= (dt q 1) ty)) (not (= (dt q 2) ty))) -2)
+      (refuse-if (not (or (= dim 64) (= dim 128))) -3)
+      (refuse-if (or (<= hq 0) (<= hkv 0) (> hq 65535) (not (= (mod hq hkv) 0))) -4)
+      (refuse-if (or (not (= (dt q cq) 2)) (not (= (dt q ck) 2)) (< (num q cq) 1) (not (= (num q cq) (num q ck)))) -5)
+      (refuse-if (or (not (= (num q 2) kn)) (not (= (mod qn (* hq dim)) 0)) (not (= (mod kn (* hkv dim)) 0))) -6)
+      (let* ((tq (/ qn (* hq dim))) (tk (/ kn (* hkv dim))) (nb (- (num q cq) 1)) (l0 (+ (c/ceil-div tq 64) nb))
+             (l1 (+ (c/ceil-div tk 64) nb)))
+        (refuse-if (or (> tq 2147479551) (> tk 2147479551) (> nb 536870911) (> l0 1073741823) (> l1 1073741823)
+                       (> (* l0 hq) 2147483647) (> (* l1 hkv) 2147483647))
+                   -7)
+        (map "bf" (flag (= ty 8)) "dim" dim "hq" hq "hkv" hkv "nb" nb "tq" tq "tk" tk))))
+  ;; Adds the tile maps: one, two over the same tiles, or two with wide key tiles (kind 1, 2 or 3), then scratch bytes.
+  (def- with-maps ((pl (map str any)) (causal int) (kind i64) (scratch int)) -> (map str any)
+    (let* ((nb (val pl "nb")) (l0 (+ (c/ceil-div (val pl "tq") 64) nb)) (l1 (+ (c/ceil-div (val pl "tk") (if (= kind 3) 128 64)) nb))
+           (b0 (c/align-up256 (* 8 (c/imax 1 l0)))) (b1 (if (= kind 1) 0 (c/align-up256 (* 8 (c/imax 1 l1))))))
+      (refuse-if (> (+ b0 b1 scratch) 18446744073709551615) -22)
+      (put-all pl
+               (list (cons "causal" causal) (cons "maps" (if (= kind 1) 1 2)) (cons "mode" (if (= kind 3) 2 1)) (cons "l0" l0)
+                     (cons "l1" (if (= kind 1) l0 l1)) (cons "map1" (if (= kind 1) 0 b0)) (cons "scratch" (+ b0 b1))
+                     (cons "extra" scratch)))))
+  ;; Adds named values to a plan.
+  (def- put-all ((pl (map str any)) (kvs (list any))) -> (map str any)
+    (if (null kvs) pl (put-all (put pl (car (car kvs)) (cdr (car kvs))) (cdr kvs))))
+  ;; Scratch bytes of n words, or the code when they do not fit 64 bits.
+  (def- word-bytes ((n int) (code i64)) -> int (progn (refuse-if (> (* 4 n) 18446744073709551360) code) (c/align-up256 (* 4 n))))
+
+  ;; Plan of FLASH_ATTN_VARLEN_FWD: q k v cu_q cu_k out lse.
+  (def- plan-flash-fwd ((q Req)) -> (map str any)
+    (let* ((pl (shape-plan q)) (rows (* (val pl "hq") (val pl "tq"))))
+      (refuse-if (or (not (is? q 5 (dt q 0) (num q 0))) (not (maybe? q 6 0 rows)) (= (int-at q 4) 0)) -10)
+      (refuse-aliases q (list 5 6) (list 0 1 2 3 4))
+      (with-maps pl (int-at q 3) 1 0)))
+  ;; Plan of FLASH_ATTN_VARLEN_BWD: q k v out dout lse cu_q cu_k dq dk dv. A bf16 request that need not be deterministic
+  ;; computes all gradients in one pass and accumulates dQ in f32 scratch.
+  (def- plan-flash-bwd ((q Req)) -> (map str any)
+    (let* ((pl (shape-plan q)) (ty (dt q 0)) (qn (num q 0)) (kn (num q 1)) (rows (* (val pl "hq") (val pl "tq")))
+           (fused (and (= ty 8) (= (int-at q 13) 0))))
+      (refuse-if (or (not (is? q 3 ty qn)) (not (is? q 4 ty qn)) (not (is? q 5 0 rows)) (not (is? q 8 ty qn)) (not (is? q 9 ty kn))
+                     (not (is? q 10 ty kn)) (= (int-at q 4) 0))
+                 -11)
+      (refuse-aliases q (list 8 9 10) (list 0 1 2 3 4 5 6 7))
+      (let* ((delta (word-bytes rows -22)) (dq (if fused (word-bytes (* rows (val pl "dim")) -22) 0)))
+        (put-all (with-maps pl (int-at q 3) (if fused 3 2) (+ delta dq)) (list (cons "delta" delta) (cons "fused" (flag fused)))))))
+  ;; Heads of a bias table with n elements and w entries per head: 1 or all nh, else 0.
+  (def- table-heads ((n int) (w int) (nh int)) -> int (cond ((= n w) 1) ((= n (* w nh)) nh) (t 0)))
+  ;; Adds the relative bias tables of an HSTU request. The tables start at tensor b: pos_w ts_w ts ts_q dpos_w dts_w.
+  (def- with-bias ((pl (map str any)) (q Req) (b i64) (bwd bool)) -> (map str any)
+    (let* ((nh (val pl "hq")) (tot (val pl "tq")) (pos (has? q b)) (tim (has? q (+ b 1))) (p (int-at q 5)) (nb (int-at q 7)))
+      (refuse-if (and pos (or (= (int-at q 6) 0) (< p 1) (> p 268435456) (not (= (dt q b) 0)))) -30)
+      (let ((hp (if pos (table-heads (num q b) (- (* 2 p) 1) nh) 0)))
+        (refuse-if (and pos (= hp 0)) -31)
+        (refuse-if (and tim (or (= (int-at q 8) 0) (< nb 0) (> nb 255) (not (= (dt q (+ b 1)) 0)) (= (int-at q 9) 0)
+                                (not (is? q (+ b 2) 4 tot)) (not (maybe? q (+ b 3) 4 tot))))
+                   -32)
+        (let ((ht (if tim (table-heads (num q (+ b 1)) (+ nb 1) nh) 0)))
+          (refuse-if (and tim (= ht 0)) -33)
+          (refuse-if (and (not tim) (any? q (list (+ b 2) (+ b 3)))) -34)
+          (refuse-if (and pos tim (not (= hp ht))) -35)
+          (refuse-if (and bwd (has? q (+ b 4)) (or (not pos) (not (is? q (+ b 4) 0 (num q b))))) -36)
+          (refuse-if (and bwd (has? q (+ b 5)) (or (not tim) (not (is? q (+ b 5) 0 (num q (+ b 1)))))) -37)
+          (put-all pl
+                   (list (cons "table-heads" (c/imax 1 (if pos hp ht)))
+                         (cons "table-grad" (flag (and bwd (any? q (list (+ b 4) (+ b 5))))))))))))
+
+  ;; Rows of a LayerNorm over x with n features. ix is x, and u gamma beta are optional.
+  (def- norm-rows ((q Req) (ix i64) (n int) (u i64) (gamma i64) (beta i64)) -> int
+    (let ((ty (dt q ix)) (xn (num q ix)))
+      (refuse-if (not (or (= ty 0) (= ty 8))) -40)
+      (refuse-if (or (<= n 0) (not (= (mod xn n) 0)) (> n 2147479551)) -41)
+      (refuse-if (or (not (maybe? q u ty xn)) (not (maybe? q gamma 0 n)) (not (maybe? q beta 0 n))) -42)
+      (let ((rows (/ xn n))) (refuse-if (> (c/ceil-div rows 8) 2147483647) -43) rows)))
+  ;; Adds a LayerNorm forward with tensors is = (x y u gamma beta mean rstd).
+  (def- with-norm-fwd ((pl (map str any)) (q Req) (is (list i64)) (n int) (eps-ok bool)) -> (map str any)
+    (let* ((x (nth 0 is)) (y (nth 1 is)) (mean (nth 5 is)) (rstd (nth 6 is))
+           (rows (norm-rows q x n (nth 2 is) (nth 3 is) (nth 4 is))))
+      (refuse-if (or (not (is? q y (dt q x) (num q x))) (not eps-ok) (not (maybe? q mean 0 rows)) (not (maybe? q rstd 0 rows))) -44)
+      (refuse-aliases q (sorted (list y mean rstd)) (sorted (list x (nth 2 is) (nth 3 is) (nth 4 is))))
+      (put-all pl (list (cons "norm-rows" rows) (cons "norm-blocks" (c/ceil-div rows 8)) (cons "norm-n" n)))))
+  ;; Adds a LayerNorm backward with tensors is = (x dy dx mean rstd u du gamma beta dgamma dbeta). limit is the shared memory
+  ;; of the kernel, or nil while the device is unknown.
+  (def- with-norm-bwd ((pl (map str any)) (q Req) (is (list i64)) (n int) (limit any) (sms int)) -> (map str any)
+    (let* ((x (nth 0 is)) (dy (nth 1 is)) (dx (nth 2 is)) (mean (nth 3 is)) (rstd (nth 4 is)) (u (nth 5 is)) (du (nth 6 is))
+           (gamma (nth 7 is)) (beta (nth 8 is)) (dg (nth 9 is)) (db (nth 10 is)) (rows (norm-rows q x n u gamma beta)) (ty (dt q x))
+           (xn (num q x)) (sums (any? q (list dg db))))
+      (refuse-if (or (not (is? q dy ty xn)) (not (is? q dx ty xn)) (and (has? q du) (or (not (has? q u)) (not (is? q du ty xn))))
+                     (not (maybe? q dg 0 n)) (not (maybe? q db 0 n)) (not (is? q mean 0 rows)) (not (is? q rstd 0 rows)))
+                 -45)
+      (refuse-if (and sums (or (> n 16384) (and (not (null limit)) (> (* 8 n) limit)))) -46)
+      (refuse-aliases q (sorted (list dx du dg db)) (sorted (list x dy mean rstd u gamma beta)))
+      (let* ((chunks (if (<= rows 512) 1 (c/imin 64 (c/ceil-div rows 256))))
+             (one (if (and (= (int-at q 13) 1) (> rows 0) sums (> chunks 1)) (c/align-up256 (* 4 chunks n)) 0)))
+        (put-all pl
+                 (list (cons "norm-rows" rows) (cons "norm-blocks" (c/imin (c/ceil-div rows 8) (* 4 sms))) (cons "norm-n" n)
+                       (cons "chunks" chunks) (cons "part" one)
+                       (cons "parts" (* one (+ (flag (has? q dg)) (flag (has? q db))))))))))
+  ;; Ascending copy of a short list, so that the first overlap found is the one the C runtime reports.
+  (def- sorted ((xs (list i64))) -> (list i64) (if (null xs) nil (insert (car xs) (sorted (cdr xs)))))
+  ;; Inserts x into an ascending list.
+  (def- insert ((x i64) (xs (list i64))) -> (list i64)
+    (if (or (null xs) (<= x (car xs))) (cons x xs) (cons (car xs) (insert x (cdr xs)))))
+
+  ;; Tensors of the gated LayerNorm in an HSTU forward and backward, and of the two LayerNorm verbs.
+  (def- gate-fwd () -> (list i64) (list 4 12 11 15 16 13 14))
+  (def- gate-bwd () -> (list i64) (list 20 21 4 16 17 14 22 18 19 23 24))
+  (def- norm-fwd () -> (list i64) (list 0 1 2 3 4 5 6))
+  (def- norm-bwd () -> (list i64) (list 0 1 2 3 4 5 6 7 8 9 10))
+
+  ;; Plan of HSTU_ATTN_FWD: q k v cu out, then the options from tensor 5 on. y asks for the gated LayerNorm of out.
+  (def- plan-hstu-fwd ((q Req)) -> (map str any)
+    (let* ((pl (shape-plan q)) (ty (dt q 0)) (qn (num q 0)))
+      (refuse-if (or (not (= (num q 1) qn)) (not (is? q 4 ty qn)) (= (int-at q 3) 0) (= (int-at q 4) 0)) -12)
+      (refuse-if (and (not (has? q 12)) (or (any? q (list 11 13 14 15 16)) (= (int-at q 11) 1))) -13)
+      (refuse-aliases q (list 4 12 13 14) (list 0 1 2 3 5 6 7 8 11 15 16))
+      (let ((pl2 (if (has? q 12) (with-norm-fwd pl q (gate-fwd) (* (val pl "hq") (val pl "dim")) (= (int-at q 10) 1)) pl)))
+        (with-maps (with-bias pl2 q 5 nil) (int-at q 2) 1 0))))
+  ;; Plan of HSTU_ATTN_BWD: q k v cu dout dq dk dv, then the options from tensor 8 on. dy asks for the backward of the gated
+  ;; LayerNorm, which writes dout first. A deterministic request sums the bias gradients of each tile in scratch.
+  (def- plan-hstu-bwd ((q Req) (limit any) (sms int)) -> (map str any)
+    (let* ((pl (shape-plan q)) (ty (dt q 0)) (qn (num q 0)) (gate (has? q 21)) (nh (val pl "hq")))
+      (refuse-if (or (not (= (num q 1) qn)) (not (is? q 4 ty qn)) (not (is? q 5 ty qn)) (not (is? q 6 ty qn)) (not (is? q 7 ty qn))
+                     (= (int-at q 3) 0) (= (int-at q 4) 0))
+                 -14)
+      (refuse-if (and gate (or (not (has? q 20)) (not (has? q 16)) (not (has? q 17)))) -15)
+      (refuse-if (and (not gate) (any? q (list 20 14 22 23 24 16 17 18 19))) -16)
+      (refuse-if (and gate (not (is? q 20 ty qn))) -17)
+      (refuse-aliases q (if gate (list 4 5 6 7 12 13 22 23 24) (list 5 6 7 12 13 22 23 24))
+                      (append (list 0 1 2 3) (append (if gate nil (list 4)) (list 8 9 10 11 14 16 17 18 19 20 21))))
+      (let* ((p1 (if gate (with-norm-bwd pl q (gate-bwd) (* nh (val pl "dim")) limit sms) pl)) (p2 (with-bias p1 q 8 t))
+             (tiles (* nh (+ (c/ceil-div (val pl "tq") 64) (val pl "nb"))))
+             (det (and (= (int-at q 13) 1) (= (val p2 "table-grad") 1) (> tiles 0)))
+             (pos (if (and det (has? q 12)) (* tiles (- (* 2 (int-at q 5)) 1)) 0))
+             (tim (if (and det (has? q 13)) (* tiles (+ (int-at q 7) 1)) 0)) (pb (word-bytes pos -23)) (tb (word-bytes tim -24))
+             (extra (+ pb tb (val p2 "parts"))))
+        (put-all (with-maps p2 (int-at q 2) 2 extra)
+                 (list (cons "det" (flag det)) (cons "pos" pos) (cons "pos-bytes" pb) (cons "time" tim) (cons "time-bytes" tb))))))
+  ;; Plan of the conversion between jagged and padded: tensors src cu dst, max_len and the row width.
+  (def- plan-pad ((q Req) (sms int)) -> (map str any)
+    (let* ((pack (= (req-vid q) 7)) (iv (if pack 0 2)) (ip (if pack 2 0)) (ty (dt q iv)) (es (c/dtype-size ty)) (mlen (int-at q 0))
+           (width (int-at q 1)) (vn (num q iv)) (a (nth 0 (req-f q))))
+      (refuse-if (not (c/member-int es (list 2 4 8))) -50)
+      (refuse-if (not (= (dt q ip) ty)) -51)
+      (refuse-if (or (not (= (dt q 1) 2)) (< (num q 1) 1)) -52)
+      (refuse-if (or (< mlen 0) (<= width 0) (not (= (mod vn width) 0))) -53)
+      (let* ((nb (- (num q 1) 1)) (tot (/ vn width)))
+        (refuse-if (or (not (= (num q ip) (* nb mlen width))) (> tot 2147483647) (> nb 2147483647)) -54)
+        (refuse-aliases q (list 2) (list 0 1))
+        (refuse-if (and (= ty 2) (or (f64< a -2147483648.0) (f64< 2147483647.0 a))) -55)
+        (refuse-if (and (not (c/member-int ty (list 0 2 8))) (not (f64= a 0.0))) -56)
+        (let* ((row (* width es)) (unit (cond ((= (mod row 16) 0) 16) ((= (mod row 4) 0) 4) (t 2))) (vpr (/ row unit))
+               (n (* (if pack (* nb mlen) tot) vpr)))
+          (map "nb" nb "tq" tot "unit" unit "vpr" vpr "n" n "blocks" (c/imin (c/ceil-div n 256) (* 16 sms)) "bits" (pad-bits ty a))))))
+  ;; Fill value as the kernel reads it: the f32 or i32 bits, or the rounded bf16 bits twice.
+  (def- pad-bits ((ty i64) (a f64)) -> int
+    (case ty
+      (0 (f64->f32-bits a))
+      (2 (let ((v (int a))) (if (< v 0) (+ v 4294967296) v)))
+      (8 (let* ((u (f64->f32-bits a)) (hi (u64-shr u 16))
+                (h (if (> (u64-and u 2147483647) 2139095040) (u64-or hi 64) (u64-and (u64-shr (+ u 32767 (u64-and hi 1)) 16) 65535))))
+           (* h 65537)))
+      (else 0)))
+  ;; Plans the request, or ends with a code. limit is the shared memory of the LayerNorm backward, nil when unknown.
+  (def- plan ((q Req) (limit any) (sms int)) -> any
+    (catch-return
+      (case (req-vid q)
+        (1 (plan-flash-fwd q))
+        (2 (plan-flash-bwd q))
+        (3 (plan-hstu-fwd q))
+        (4 (plan-hstu-bwd q limit sms))
+        (5 (refuse-if (= (int-at q 11) 1) -47) (with-norm-fwd (map) q (norm-fwd) (int-at q 0) (= (int-at q 1) 1)))
+        (6 (with-norm-bwd (map) q (norm-bwd) (int-at q 0) limit sms))
+        (else (plan-pad q sms)))))
+  ;; Plan of the request, or leaves with the error of its code.
+  (def- planned ((q Req) (limit any) (sms int)) -> (map str any)
+    (let ((r (plan q limit sms)))
+      (if (pairp r)
+        (c/bail (c/errf "ERR_INVALID_ARG"
+                        (list (case (nth 1 r)
+                                (-20 "jagged attention output aliases an input")
+                                (-21 "jagged attention outputs alias each other")
+                                ((-22 -23 -24) "jagged workspace size overflow")
+                                (-46 "N too large for the dgamma/dbeta reduction")
+                                (-55 "i32 pad value out of range")
+                                (-56 "nonzero pad only supported for f32/bf16/i32")
+                                (else "invalid jagged attention arguments"))
+                              " (code " (nth 1 r) ")")))
+        r)))
+
+  ;; ------------------------------------------------------------------ time buckets
+
+  ;; Constants of the logarithm: 128 pairs (1/c, log c), c near the middle of a part of [0.6875, 1.375), then log(2) in two
+  ;; parts and five coefficients. The values come from log in Arm Optimized Routines (MIT license), which is also log in glibc.
+  (defmacro log-table ()
+    (let ((pack (lambda (self ws acc) (if (null ws) (bytes-concat (reverse acc)) (self self (cdr ws) (cons (bytes-u64 (car ws)) acc))))))
+      (pack pack
+            '(
+              4609210952320081567 13823742429115092992 4609174151535323423 13823640652485558272 4609137762941711776
+              13823539447239663616 4609101780076432509 13823438808184027136 4609066195948516561 13823338728338257920
+              4609031003647708346 13823239200618053632 4608996196778918435 13823140219078086656 4608961770493910745
+              13823041781908066304 4608927715981993156 13822943875669114880 4608894029497490452 13822846501147660288
+              4608860704429464652 13822749650639759360 4608827733622991951 13822653314525870080 4608795113711964382
+              13822557493987864576 4608762837695273592 13822462179321683968 4608730900845713031 13822367367239729152
+              4608699297346055123 13822273050981228544 4608668021725560723 13822179224546084864 4608637069496305027
+              13822085884644134912 4608606436072799711 13821993027486939136 4608576115407380183 13821900644610078720
+              4608546104468711488 13821808736507762688 4608516395921613768 13821717290277343232 4608486988337653130
+              13821626310950369280 4608457874380981300 13821524313851228160 4608429050692185355 13821344166540980224
+              4608400513723603028 13821164919435833344 4608372259037676634 13820986562460626944 4608344281559988475
+              13820809081066614784 4608316577295561905 13820632467097620480 4608289143243931279 13820456718410780672
+              4608261974399864041 13820281819674775552 4608235066966982955 13820107762892525568 4608208418496699064
+              13819934548492980224 4608182024348356610 13819762162364444672 4608155880746416668 13819590595620384768
+              4608129984310884066 13819419841628848128 4608104331790373952 13819249894299545600 4608078919386516260
+              13819080743594389504 4608053745083813193 13818912391057334272 4608028803162061200 13818744813135568896
+              4608004092140582977 13818578014346424320 4607979607715064273 13818411979930480640 4607955348240203050
+              13818246712844746752 4607931308525231019 13818082191617490944 4607907488200963376 13817918427446706176
+              4607883882914095605 13817755403999789056 4607860489364257727 13817593111812612096 4607837304735659453
+              13817431544482799616 4607814327318677563 13817270703104663552 4607791553269285046 13817110573604577280
+              4607768980718633266 13816858654215471104 4607746606204386459 13816541216839319552 4607724427722704907
+              13816225174501539840 4607702441940444521 13815910503988895744 4607680648182201980 13815597219701547008
+              4607659041870259945 13815285279565053952 4607637621113100982 13814974679547559936 4607616384371159229
+              13814665420431163392 4607595329002388662 13814357486602813440 4607574451424080346 13814050848089014272
+              4607553751206027229 13813745520761495552 4607533225893614156 13813441490475196416 4607512871202519514
+              13813138715335548928 4607492687924081969 13812837228489089024 4607472672061011119 13812533925724160000
+              4607452821607836595 13811935932589752320 4607433134784028622 13811340407893983232 4607413609963496737
+              13810747343165898752 4607394244387313690 13810156694749233152 4607375037409146577 13809568482684469248
+              4607355985284043577 13808982631454703616 4607337087808759775 13808399173480169472 4607318342423685371
+              13807599678720278528 4607299746773962521 13806442102614294528 4607281300320876844 13805289202348294144
+              4607263000134495376 13804140868705845248 4607244845192359337 13802461362887655424 4607226833383535273
+              13800182875165425664 4607208962367583048 13796797265813962752 4607191232174928277 13790026497742077952
+              4607147371718441498 4571135975984463872 4607078088715659892 4577869718869573632 4607009867155216686
+              4581232448741998592 4606942683337764301 4583432697401638912 4606876514109166567 4585140340856520704
+              4606811335652258219 4586223922483150848 4606747126592769179 4587299414251962368 4606683865489775029
+              4588366935595909120 4606621530588224086 4589297319838007296 4606560103363492760 4589823285785337856
+              4606499562142339331 4590345449255731200 4606439889401765070 4590863851743330304 4606381066660273821
+              4591378546364645376 4606323074200710349 4591889600642572288 4606265896982771970 4592397044266393600
+              4606209516050516077 4592900944725221376 4606153914748590084 4593401352421269504 4606099078592044940
+              4593784960540819456 4606044990914488127 4594031733641490432 4605991636799559361 4594276827212165120
+              4605939000208149032 4594520269598838784 4605887068574268972 4594762074469634048 4605835828034898059
+              4595002262718939136 4605785262199222346 4595240868508725248 4605735360665939838 4595477899084623872
+              4605686108857056674 4595713382617092096 4605637494364657831 4595947338221678592 4605589505339650955
+              4596179783459962880 4605542130267147047 4596410735360753664 4605495355974611665 4596640220181168128
+              4605449172481162267 4596868249655824384 4605403567997038992 4597094845431726080 4605358530648067631
+              4597320030710423552 4605314051900459893 4597543812985176064 4605270121620391992 4597766208615342080
+              4605226727711920870 4597987244934402048 4605183861247170461 4598191076868601856 4605141513151447164
+              4598300254877765632 4605099672569037582 4598408778231476224 4605058332693305339 4598516648831078400
+              4605017483302377992 4598623877854349312 4604977115906260565 4598730472393834496 4604937222866862688
+              4598836437669079040 4604897794226955049 4598941785460615168 4604858822028998061 4599046522653597696
+              4604820300194325954 4599150651412060160 4604782219042948695 4599254183977103360 4604744573281243916
+              4599357121047289856 4604418534313441280 4408728642709317424 13826050856027422721 4599676419420794971
+              13821547256398693776 4596373889406271761 13818544996498196639)
+            nil)))
+  ;; Constant i of the table.
+  (defmacro log-const (i) `(bytes-f64-at (log-table) (* 8 ,i)))
+  ;; Natural logarithm of x >= 2 with the rounding errors of log in glibc on x86-64 with fused multiply-add. It is off by at
+  ;; most 0.52 units in the last place, and where C rounds the wrong way this has to as well: a time bucket starts at the first
+  ;; gap whose C logarithm reaches it, and log(9170) is one unit above the nearest binary64.
+  (def- c-log ((x f64)) -> f64
+    (let* ((b (f64->bits x)) (off (- b 4604367669032910848)) (part (u64-and (u64-shr off 45) 127)) (i (if (fixnump part) (* 2 part) 0)) (k (f64 (u64-shr off 52)))
+           (z (bits->f64 (- b (u64-and off 18442240474082181120)))) (r (f64-fma z (log-const i) -1.0))
+           (w (f64-fma k (log-const 256) (log-const (+ i 1)))) (hi (f64+ w r)) (r2 (f64* r r))
+           (lo (f64-fma r2 (log-const 258) (f64-fma k (log-const 257) (f64+ (f64- w hi) r))))
+           (p (f64-fma (f64-fma r (log-const 262) (log-const 261)) r2 (f64-fma r (log-const 260) (log-const 259)))))
+      (f64+ (f64-fma (f64* r r2) p lo) hi)))
+
+  ;; The 257 thresholds of the time buckets: entry k is the first gap t with log(t) / div >= k, for k up to nb. Unused
+  ;; entries are the largest gap. The session keeps the last table.
+  (def- (thresholds! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (nb int) (div f64)) -> (list any) !e
+    (let* ((id (list nb (f64->bits div))) (hit (c/rt-state-get st "jagged-time-buckets")))
+      (if (and (pairp hit) (equal (car hit) id))
+        (cdr hit)
+        (let ((v (cons 0 (threshold-list nb div 1)))) (c/rt-state-put! st "jagged-time-buckets" (cons id v)) v))))
+  ;; Thresholds from bucket k on.
+  (def- threshold-list ((nb int) (div f64) (k int)) -> (list any)
+    (cond ((> k 256) nil)
+          ((or (> k nb) (f64< (f64/ (c-log 18446744073709551616.0) div) (f64 k))) (cons 18446744073709551615 (threshold-list 0 div (+ k 1))))
+          ((not (f64< (f64/ (c-log 2.0) div) (f64 k))) (cons 2 (threshold-list nb div (+ k 1))))
+          (t (cons (first-gap div (f64 k) 2 18446744073709551613) (threshold-list nb div (+ k 1))))))
+  ;; Smallest gap of a bucket, which lies in (lo, lo + n].
+  (def- first-gap ((div f64) (k f64) (lo int) (n int)) -> int
+    (if (<= n 1)
+      (+ lo n)
+      (let ((half (/ n 2)))
+        (if (f64< (f64/ (c-log (f64 (+ lo half))) div) k) (first-gap div k (+ lo half) (- n half)) (first-gap div k lo half)))))
+
+  ;; ------------------------------------------------------------------ launches
+
+  ;; Launches a kernel of group g on (gx gy 1) blocks of bx threads. A failure poisons the session when dirty holds, because
+  ;; earlier steps already wrote results.
+  (def- (launch! w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w)) (g int) (entry str) (gx int) (gy int) (bx int) (smem int) (fields (list any)) (what str) (dirty bool)) -> any !e
+    (let ((rc (c/rt-launch! st (group-key g) entry (list gx gy 1 bx 1 smem) (list (list 'struct fields)))))
+      (if (= rc 0) nil (failed! st dirty (c/errf "ERR_CUDA" (list what " launch failed: " rc))))))
+  ;; Leaves with an error, after poisoning the session when dirty holds.
+  (def- (failed! w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w)) (dirty bool) (e any)) -> any !e (progn (if dirty (c/rt-poison! st) nil) (c/bail e)))
+  ;; Clears n words at p; a null address or an empty range needs no work.
+  (def- (clear! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (p int) (n int) (what str) (dirty bool)) -> any !e
+    (if (or (= p 0) (<= n 0) (= (c/rt-memset! st p 0 n 4) 0)) nil (failed! st dirty (c/err "ERR_CUDA" what))))
+  ;; Scratch of n bytes for the current stream.
+  (def- (lease! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (n int) (dirty bool)) -> int !e
+    (let ((p (c/rt-workspace! st "jagged" n)))
+      (if (symbolp p)
+        (failed! st dirty
+                 (case p
+                   (cold (c/err "ERR_INVALID_ARG"
+                                "jagged attention workspace must be sized before CGRAPH_BEGIN (run one eager call first)"))
+                   (poisoned (c/err "ERR_SESSION_POISONED" "jagged workspace unavailable: session is poisoned"))
+                   (streams (c/err "ERR_OOM" "jagged attention used on too many streams (max 32)"))
+                   (retired (c/err "ERR_OOM" "jagged workspace retire list full"))
+                   (overflow (c/errf "ERR_OOM" (list "jagged workspace size overflow (" n ")")))
+                   (sync (c/err "ERR_CUDA" "jagged workspace sync failed"))
+                   (else (c/errf "ERR_OOM" (list "jagged workspace cuMemAlloc(" n ") failed")))))
+        p)))
+
+  ;; Address fields of the tensors at positions is; -1 gives 0.
+  (def- ptrs ((q Req) (is (list i64))) -> (list any)
+    (if (null is) nil (cons (c/ptr-spec (if (< (car is) 0) 0 (ptr q (car is)))) (ptrs q (cdr is)))))
+  ;; Attention struct: 13 addresses, 6 bias addresses, 12 integers, 5 floats, padding and the time buckets. over replaces
+  ;; addresses by position: 3 out, 6 delta, 7 dq, 12 tile map, 17 dpos and 18 dts.
+  (def- attn-params ((q Req) (pl (map str any)) (n int) (det int) (over (list any)) (buckets (list any))) -> (list any)
+    (let* ((vid (req-vid q)) (a (nth 0 (req-f q))) (fa (<= vid 2)) (b (if (= vid 3) 5 8)) (cq (offsets-q vid)) (ck (offsets-k vid))
+           (bias (if fa (list -1 -1 -1 -1 -1 -1)
+                     (list b (+ b 1) (if (has? q (+ b 3)) (+ b 3) (+ b 2)) (+ b 2) (if (= vid 4) 12 -1) (if (= vid 4) 13 -1))))
+           (tensors (case vid
+                      (1 (list 0 1 2 5 6 -1 -1 -1 -1 -1 cq ck -1))
+                      (2 (list 0 1 2 3 5 4 -1 8 9 10 cq ck -1))
+                      (3 (list 0 1 2 4 -1 -1 -1 -1 -1 -1 cq ck -1))
+                      (else (list 0 1 2 -1 -1 4 -1 5 6 7 cq ck -1)))))
+      (append
+        (replaced (ptrs q (append tensors bias)) over)
+        (append
+          (c/i32-specs (list (val pl "tq") (val pl "tk") (val pl "hq") (val pl "hkv") (/ (val pl "hq") (val pl "hkv")) (val pl "causal")
+                             (if (and (not fa) (has? q b)) (int-at q 5) 0) (if (and (not fa) (has? q (+ b 1))) (int-at q 7) 0)
+                             (if fa 1 (val pl "table-heads")) (val pl "table-grad") n det))
+          (append
+            (list (c/f32-spec (if fa a 0.0)) (c/f32-spec (if fa (f64* a 1.4426950408889634) 0.0)) (c/f32-spec (if fa 0.0 a))
+                  (c/f32-spec (if fa 0.0 (nth 1 (req-f q))))
+                  (c/f32-spec (if (null buckets) 0.0 (f64/ 0.6931471805599453 (nth 2 (req-f q))))) (c/i32-spec 0))
+            (words (if (null buckets) (c/list-pad nil 257 0) buckets)))))))
+  ;; Unsigned 64-bit fields.
+  (def- words ((xs (list any))) -> (list any) (if (null xs) nil (cons (c/u64-spec (car xs)) (words (cdr xs)))))
+  ;; Address fields with some replaced; over alternates position and address.
+  (def- replaced ((ps (list any)) (over (list any))) -> (list any)
+    (if (null over) ps (replaced (c/list-set ps (nth 0 over) (c/ptr-spec (nth 1 over))) (c/drop-n over 2))))
+  ;; LayerNorm struct: addresses of x u gamma beta y mean rstd dy dx du dgamma dbeta, then rows, width, whether the kernel
+  ;; leaves partial sums, epsilon and padding.
+  (def- norm-params ((q Req) (is (list i64)) (rows int) (n int) (det int) (eps f64)) -> (list any)
+    (append (ptrs q is) (list (c/i64-spec rows) (c/i32-spec n) (c/i32-spec det) (c/f32-spec eps) (c/i32-spec 0))))
+  ;; Adds up n partial tables of stride words at src into dst, for some of the heads.
+  (def- (reduce! w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w)) (src int) (dst int) (heads int) (tables int) (n int) (stride int) (what str) (dirty bool)) -> any !e
+    (launch! st 0 "jag_reduce_cta_f32" (c/ceil-div stride 256) tables 256 0
+             (append (c/ptr-specs (list src dst)) (c/i32-specs (list heads tables n stride))) what dirty))
+
+  ;; Runs a LayerNorm forward over tensors is = (x y u gamma beta mean rstd).
+  (def- (run-norm-fwd! w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w)) (q Req) (pl (map str any)) (is (list i64)) (eps f64) (dirty bool)) -> any !e
+    (if (= (val pl "norm-rows") 0)
+      nil
+      (launch! st 0 (cat "jag_norm_fwd_" (type-name (flag (= (dt q 0) 8)))) (val pl "norm-blocks") 1 256 0
+               (norm-params q (append (list (nth 0 is) (nth 2 is) (nth 3 is) (nth 4 is) (nth 1 is) (nth 5 is) (nth 6 is)) (list -1 -1 -1 -1 -1))
+                            (val pl "norm-rows") (val pl "norm-n") 0 eps)
+               "JAGGED layernorm fwd" dirty)))
+  ;; Runs a LayerNorm backward over tensors is = (x dy dx mean rstd u du gamma beta dgamma dbeta). A deterministic one leaves
+  ;; partial sums of dgamma and dbeta at parts, or in a lease of its own when parts is 0, and adds them up afterwards.
+  (def- (run-norm-bwd! w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w)) (q Req) (pl (map str any)) (is (list i64)) (parts int) (dirty bool)) -> any !e
+    (let* ((dg (nth 9 is)) (db (nth 10 is)) (rows (val pl "norm-rows")) (n (val pl "norm-n")) (chunks (val pl "chunks"))
+           (ty (type-name (flag (= (dt q 0) 8)))) (sums (any? q (list dg db))) (det (and sums (= (int-at q 13) 1)))
+           (split (and det (> chunks 1)))
+           (order (list (nth 0 is) (nth 5 is) (nth 7 is) (nth 8 is) -1 (nth 3 is) (nth 4 is) (nth 1 is) (nth 2 is) (nth 6 is) dg db)))
+      (clear! st (ptr q dg) (num q dg) "jagged gradient memset failed" dirty)
+      (clear! st (ptr q db) (num q db) "jagged gradient memset failed" dirty)
+      (if (= rows 0)
+        nil
+        (progn
+          (launch! st 0 (cat "jag_norm_bwd_" ty) (val pl "norm-blocks") 1 256 (if (and sums (not det)) (* 8 n) 0)
+                   (norm-params q order rows n (flag det) 0.0) "JAGGED layernorm bwd" dirty)
+          (if (not det)
+            nil
+            (let* ((at (if (and split (= parts 0)) (lease! st (val pl "parts") dirty) parts))
+                   (pg (if (and split (has? q dg)) at 0))
+                   (pb (if (and split (has? q db)) (+ at (if (has? q dg) (val pl "part") 0)) 0)))
+              (launch! st 0 (cat "jag_norm_bwd_part_" ty) (c/ceil-div n 256) chunks 256 0
+                       (append (norm-params q order rows n 1 0.0)
+                               (list (c/ptr-spec pg) (c/ptr-spec pb) (c/i32-spec chunks) (c/i32-spec 0)))
+                       "JAGGED layernorm bwd det part" dirty)
+              (if (= pg 0) nil (reduce! st pg (ptr q dg) 1 1 chunks n "JAGGED layernorm bwd det reduce g" dirty))
+              (if (= pb 0) nil (reduce! st pb (ptr q db) 1 1 chunks n "JAGGED layernorm bwd det reduce b" dirty))))))))
+
+  ;; Shared memory that the entry table gives a kernel of group g.
+  (def- (entry-smem w) ((st (c/RtState w)) (g int) (entry str)) -> int
+    (nth 1 (assoc entry (jagged-group-entries g (c/rtstate-max-smem st)))))
+  ;; Runs an attention kernel over the n tiles of a map for each of the heads. A map without tiles needs no launch.
+  (def- (pass! w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w)) (q Req) (pl (map str any)) (g int) (entry str) (heads int) (bx int) (at int) (n int) (det int)
+               (over (list any)) (buckets (list any)) (what str)) -> any !e
+    (if (<= n 0)
+      nil
+      (launch! st g entry (* n heads) 1 bx (entry-smem st g entry) (attn-params q pl n det (append (list 12 at) over) buckets) what t)))
+  ;; Runs an attention verb: maps the sequences to tiles in scratch, then the passes of the verb.
+  (def- (run-attention! w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w)) (q Req) (pl (map str any)) (g int)) -> any !e
+    (let* ((vid (req-vid q)) (ws (lease! st (+ (val pl "scratch") (val pl "extra")) nil)) (m1 (+ ws (val pl "map1"))) (l0 (val pl "l0"))
+           (l1 (val pl "l1")) (ex (+ ws (val pl "scratch"))) (hq (val pl "hq")) (td (type-dim (val pl "bf") (val pl "dim")))
+           (tb (if (and (>= vid 3) (has? q (if (= vid 3) 6 9))) (thresholds! st (int-at q 7) (nth 2 (req-f q))) nil)))
+      (if (and (= l0 0) (= l1 0))
+        nil
+        (launch! st 0 "jag_tile_map" (val pl "maps") 1 1024 0
+                 (append (c/ptr-specs (list (ptr q (offsets-q vid)) (ptr q (offsets-k vid)) ws m1))
+                         (c/i32-specs (list (val pl "nb") (val pl "tq") (val pl "tk") (+ (val pl "causal") (* 2 (int-at q 13))) 0
+                                            (val pl "mode") l0 l1)))
+                 "JAGGED tile map" nil))
+      (case vid
+        (1 (pass! st q pl g (cat "jag_fa_fwd_" td) hq 128 ws l0 0 nil nil "FLASH_ATTN_VARLEN_FWD"))
+        (2 (run-flash-bwd! st q pl g ws m1 ex td))
+        (3 (pass! st q pl g (cat "jag_hstu_fwd_" td) hq 128 ws l0 0 nil tb "HSTU_ATTN_FWD")
+           (if (has? q 12) (run-norm-fwd! st q pl (gate-fwd) (nth 3 (req-f q)) t) nil))
+        (else (run-hstu-bwd! st q pl g ws m1 ex td tb)))))
+  ;; Passes of FLASH_ATTN_VARLEN_BWD. m0 and m1 are the tile maps and ex the delta, followed by the f32 dQ of a fused pass.
+  (def- (run-flash-bwd! w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w)) (q Req) (pl (map str any)) (g int) (m0 int) (m1 int) (ex int) (td str)) -> any !e
+    (let* ((rows (* (val pl "tq") (val pl "hq"))) (l0 (val pl "l0")) (l1 (val pl "l1")) (hq (val pl "hq")) (hkv (val pl "hkv"))
+           (fused (= (val pl "fused") 1)) (dq (+ ex (val pl "delta"))) (acc (if fused (list 6 ex 7 dq) (list 6 ex))))
+      (if (and (> rows 0) (> l0 0))
+        (launch! st 0 (cat (if fused "jag_fa_delta_zero_" "jag_fa_delta_") td) (c/ceil-div rows 8) 1 256 0
+                 (attn-params q pl 0 0 acc nil) (if fused "FLASH_ATTN_VARLEN_BWD delta+zero" "FLASH_ATTN_VARLEN_BWD delta") t)
+        nil)
+      (if fused
+        (progn
+          (pass! st q pl g (cat "jag_fa_bwd5_" td) hkv 256 m1 l1 0 acc nil "FLASH_ATTN_VARLEN_BWD 5-GEMM")
+          (pass! st q pl 0 (cat "jag_fa_dq_conv_" td) hq 128 m0 l0 0 (list 6 ex 3 dq) nil "FLASH_ATTN_VARLEN_BWD dQ conv"))
+        (progn
+          (pass! st q pl g (cat "jag_fa_dq_" td) hq 128 m0 l0 0 acc nil "FLASH_ATTN_VARLEN_BWD dQ")
+          (pass! st q pl g (cat "jag_fa_dkv_" td) hkv 128 m1 l1 0 acc nil "FLASH_ATTN_VARLEN_BWD dK/dV")))))
+  ;; Passes of HSTU_ATTN_BWD. A deterministic request first collects the bias gradients of each tile at ex.
+  (def- (run-hstu-bwd! w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w)) (q Req) (pl (map str any)) (g int) (m0 int) (m1 int) (ex int) (td str) (tb (list any))) -> any !e
+    (let* ((hq (val pl "hq")) (tables (val pl "table-heads")) (l0 (val pl "l0")) (det (val pl "det")) (pos (val pl "pos"))
+           (tim (val pl "time")) (et (+ ex (val pl "pos-bytes")))
+           (over (append (if (> pos 0) (list 17 ex) nil) (if (> tim 0) (list 18 et) nil))))
+      (clear! st (ptr q 12) (num q 12) "jagged gradient memset failed" t)
+      (clear! st (ptr q 13) (num q 13) "jagged gradient memset failed" t)
+      (clear! st (if (> pos 0) ex 0) pos "jagged det pos partial memset failed" t)
+      (clear! st (if (> tim 0) et 0) tim "jagged det ts partial memset failed" t)
+      (if (has? q 21) (run-norm-bwd! st q pl (gate-bwd) (+ et (val pl "time-bytes")) t) nil)
+      (pass! st q pl g (cat "jag_hstu_dq_" td) hq 128 m0 l0 det over tb "HSTU_ATTN_BWD dQ")
+      (if (> pos 0)
+        (reduce! st ex (ptr q 12) hq tables l0 (- (* 2 (int-at q 5)) 1) "HSTU_ATTN_BWD dpos_w det reduce" t)
+        nil)
+      (if (> tim 0) (reduce! st et (ptr q 13) hq tables l0 (+ (int-at q 7) 1) "HSTU_ATTN_BWD dts_w det reduce" t) nil)
+      (pass! st q pl g (cat "jag_hstu_dkv_" td) hq 128 m1 (val pl "l1") det over tb "HSTU_ATTN_BWD dK/dV")))
+  ;; Runs a conversion between jagged and padded.
+  (def- (run-pad! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (q Req) (pl (map str any))) -> any !e
+    (let ((pack (= (req-vid q) 7)))
+      (if (or (= (val pl "n") 0) (= (val pl "nb") 0))
+        nil
+        (launch! st 0 (cat (if pack "jag_to_padded_v" "jag_to_jagged_v") (str (val pl "unit"))) (val pl "blocks") 1 256 0
+                 (append (ptrs q (if pack (list 0 1 2) (list 2 1 0)))
+                         (append (list (c/i64-spec (val pl "vpr")))
+                                 (append (c/i32-specs (list (val pl "nb") (val pl "tq") (int-at q 0))) (list (c/u32-spec (val pl "bits"))))))
+                 (if pack "JAGGED_TO_PADDED" "PADDED_TO_JAGGED") nil))))
+
+  ;; ------------------------------------------------------------------ dispatch
+
+  ;; Runs verb vid from 1 to 8. The limit on the LayerNorm backward depends on the device, so verb 4 is planned again after
+  ;; the device was checked, and verb 6 only then.
+  (def- (run! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (vid i64) (args (list any))) -> any !e
+    (let* ((q (parse st vid args)) (limit (norm-smem (c/rtstate-max-smem st))) (sms (c/device-sms st)))
+      (if (= vid 6) (ready! st -1) nil)
+      (let* ((pl (planned q (if (= vid 6) limit nil) sms))
+             (g (if (<= vid 4) (group-of (val pl "bf") (val pl "dim") (or (= vid 2) (= vid 4))) -1)))
+        (if (= vid 6) nil (ready! st g))
+        (if (= vid 4) (planned q limit sms) nil)
+        (case vid
+          (5 (run-norm-fwd! st q pl (norm-fwd) (nth 0 (req-f q)) nil))
+          (6 (run-norm-bwd! st q pl (norm-bwd) 0 (any? q (list 9 10))))
+          ((7 8) (run-pad! st q pl))
+          (else (run-attention! st q pl g)))
+        (c/ok ""))))
+  ;; JAGGED_ATTN_PREPARE [f32|bf16 64|128]: loads every group, or both directions of one dtype and head dimension.
+  (def- (prepare! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (args (list any))) -> any !e
+    (progn
+      (ready! st -1)
+      (if (null args)
+        (load-from! st 1)
+        (let ((bf (if (= (length args) 2) (c/name-index (car args) (list "f32" "bf16") 1) 0)) (dim (c/parse-int (c/at-or args 1 nil))))
+          (if (or (= bf 0) (null dim) (not (c/member-int dim (list 64 128))))
+            (c/err "ERR_PARSE" "JAGGED_ATTN_PREPARE takes no args or f32|bf16 64|128")
+            (progn (c/must (load-group! st (group-of (- bf 1) dim nil))) (load-group! st (group-of (- bf 1) dim t))))))))
+  ;; Loads the groups from g to 8.
+  (def- (load-from! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (g int)) -> any !e
+    (if (> g 8) (c/ok "") (progn (c/must (load-group! st g)) (load-from! st (+ g 1)))))
+  ;; JAGGED_ATTN_INFO: loaded groups, scratch and the opt-in limit of shared memory.
+  (def- (info w !e :where (c/AttnDriver w !e)) ((st (c/RtState w))) -> (pair sym any) !e
+    (let ((n (loaded-groups st 0)) (ws (c/rt-workspace-stats st "jagged")))
+      (c/ok (cat "groups=" (str n) " ws_bytes=" (str (nth 0 ws)) " ws_streams=" (str (nth 1 ws)) " retired=" (str (nth 2 ws))
+                 " optin_smem=" (str (if (= n 0) 0 (c/imax 49152 (c/rtstate-max-smem st))))))))
+  ;; Loaded groups from g on.
+  (def- (loaded-groups w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (g int)) -> i64 !e
+    (if (> g 8) 0 (+ (if (c/rt-loaded? st (group-key g)) 1 0) (loaded-groups st (+ g 1)))))
+  ;; Error of a wrong argument count, or nil.
+  (def- count-fault ((vid i64) (n i64)) -> any
+    (case vid
+      (1 (if (= n 12) nil "FLASH_ATTN_VARLEN_FWD expects 12 args"))
+      (2 (if (= n 16) nil "FLASH_ATTN_VARLEN_BWD expects 16 args"))
+      (3 (if (>= n 10) nil "HSTU_ATTN_FWD expects >= 10 args"))
+      (4 (if (>= n 13) nil "HSTU_ATTN_BWD expects >= 13 args"))
+      (5 (if (>= n 4) nil "JAGGED_LAYERNORM_FWD: too few arguments"))
+      (6 (if (>= n 6) nil "JAGGED_LAYERNORM_BWD: too few arguments"))
+      (7 (if (or (= n 5) (= n 6)) nil "JAGGED_TO_PADDED: bad arg count"))
+      (else (if (= n 5) nil "PADDED_TO_JAGGED: bad arg count"))))
+  ;; Runs a jagged verb, or returns unhandled for another one.
+  (def (jagged-dispatch w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (verb str) (args (list any))) -> any !e
+    (let* ((vid (c/name-index verb (jagged-verb-names) 1)) (bad (if (or (= vid 0) (> vid 8)) nil (count-fault vid (length args)))))
+      (cond ((= vid 0) 'unhandled)
+            ((= vid 10) (info st))
+            ((not (null bad)) (c/err "ERR_PARSE" bad))
+            ((= vid 9) (catch-return (prepare! st args)))
+            (t (catch-return (run! st vid args))))))
+
+  ;; ------------------------------------------------------------------ jagged Tensor Core engine
+
+  ;; Kernels of the engine without the prefix alien_ and the architecture. The first letter tells the module: 8 the sm_80 one,
+  ;; 9 only the sm_89 one, F the sm_89 one when it is loaded. The 15 products come first, then 9 kernels per head dimension.
+  (def- engine-names () -> (list str)
+    (list "Ffp8_quant_e4m3_bf16" "Ffp8_quant_e5m2_bf16" "Ffp8_dequant_e4m3_bf16" "Ffp8_dequant_e5m2_bf16"
+          "8jag_dense_bmm_bf16_bf16_ty0_b0_none" "8jag_dense_bmm_bf16_bf16_ty1_b0_none" "8jag_dense_bmm_bf16_bf16_ty0_b0_silu"
+          "Fjag_dense_bmm_e4m3_bf16_ty0_b0_none" "Fjag_dense_bmm_e4m3_bf16_ty1_b0_none" "9jag_dense_bmm_e4m3_e4m3_ty0_b0_none"
+          "Fjag_dense_bmm_e5m2_bf16_ty0_b0_none" "8jag_jagged_bmm_bf16_bf16_bf16" "8jag_jagged_bmm_bf16_bf16_f32"
+          "Fjag_jagged_bmm_e4m3_e4m3_bf16" "Fjag_jagged_bmm_e4m3_e5m2_f32" "8jag_attn_fwd_bf16_bf16_d" "Fjag_attn_fwd_e4m3_bf16_d"
+          "9jag_attn_fwd_e4m3_e4m3_d" "8jag_attn_bwd_delta_bf16_bf16_d" "Fjag_attn_bwd_delta_bf16_e5m2_d"
+          "8jag_attn_bwd_dq_bf16_bf16_bf16_d" "Fjag_attn_bwd_dq_e4m3_e5m2_bf16_d" "8jag_attn_bwd_dkv_bf16_bf16_bf16_d"
+          "Fjag_attn_bwd_dkv_e4m3_e5m2_bf16_d"))
+  ;; Module key and entry of kernel i for head dimension d, or nil when the device cannot run it.
+  (def- engine-kernel ((i i64) (d int) (fp8 bool)) -> any
+    (let* ((n (nth i (engine-names))) (from (byte n 0)) (new (and fp8 (not (= from 56)))))
+      (if (and (= from 57) (not new))
+        nil
+        (list (if new "jag-bmm-sm89" "jag-bmm-sm80")
+              (cat "alien_" (sub n 1 (len n)) (if (< i 15) "" (str d)) (if new "_sm_89" "_sm_80"))))))
+  ;; Entries that the engine takes from a module, with or without native FP8.
+  (def jag-bmm-entries ((key str) (fp8 bool)) -> (list any) (engine-entries key fp8 0 0))
+  ;; Entries of kernel i from head dimension number j on.
+  (def- engine-entries ((key str) (fp8 bool) (i i64) (j i64)) -> (list any)
+    (cond ((>= i 24) nil)
+          ((>= j (if (< i 15) 1 3)) (engine-entries key fp8 (+ i 1) 0))
+          (t (let ((k (engine-kernel i (nth j (list 32 64 128)) fp8)) (rest (engine-entries key fp8 i (+ j 1))))
+               (if (or (null k) (not (equal (nth 0 k) key))) rest (cons (list (nth 1 k) 0) rest))))))
+  ;; True when the engine runs FP8 with native kernels.
+  (def- (native-fp8? w !e :where (c/AttnDriver w !e)) ((st (c/RtState w))) -> bool !e (c/rt-loaded? st "jag-bmm-sm89"))
+  ;; Loads the engine. The sm_80 module is required and comes first, with every kernel that it has. A device from sm_89 on then
+  ;; gets the native FP8 kernels, and works without them when their module does not load. After any other fault both modules are
+  ;; unloaded, so a second call starts afresh.
+  (def (jag-bmm-init! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w))) -> (pair sym any) !e
+    (let ((maj (c/rtstate-cc-major st)))
+      (cond
+        ((not (c/rtstate-is-cuda st)) (c/err "ERR_NO_CUDA" "jag_bmm_attn: CUDA runtime not initialized"))
+        ((c/rt-loaded? st "jag-bmm-sm80") (c/ok ""))
+        ((c/rt-capturing? st) (c/err "ERR_CAPTURE" "jag_bmm_attn: call init before CGRAPH_BEGIN"))
+        (t (let* ((f (c/rt-load! st "jag-bmm-sm80" (jag-bmm-entries "jag-bmm-sm80" nil)))
+                  (fp8 (and (null f) (or (> maj 8) (and (= maj 8) (>= (c/rtstate-cc-minor st) 9)))))
+                  (g (if fp8 (c/rt-load! st "jag-bmm-sm89" (jag-bmm-entries "jag-bmm-sm89" t)) nil)))
+             (cond ((and (null f) (or (null g) (eq (car g) 'load))) (c/ok ""))
+                   (t (unload-engine! st (list "jag-bmm-sm89" "jag-bmm-sm80"))
+                      (if (and (pairp f) (eq (car f) 'load))
+                        (c/errf "ERR_CUDA" (list "jag_bmm_attn: sm_80 module load failed (" (nth 2 f) ")"))
+                        (c/err "ERR_CUDA" "jag_bmm_attn: cuModuleGetFunction failed")))))))))
+  ;; Unloads those of the modules that are loaded.
+  (def- (unload-engine! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (keys (list str))) -> any !e
+    (if (null keys) nil (progn (if (c/rt-loaded? st (car keys)) (c/rt-unload! st (car keys)) nil) (unload-engine! st (cdr keys)))))
+  ;; Launches kernel i. The rc is 1 (invalid value) when the engine is not loaded, the kernel does not exist on the device or
+  ;; a required address is null.
+  (def- (engine-launch! w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w)) (i i64) (d int) (gx int) (gy int) (bx int) (required (list any)) (params (list any))) -> any !e
+    (let ((k (if (or (c/member-int 0 required) (not (c/rt-loaded? st "jag-bmm-sm80"))) nil (engine-kernel i d (native-fp8? st)))))
+      (if (null k) 1 (c/rt-launch! st (nth 0 k) (nth 1 k) (list gx gy 1 bx 1 0) params))))
+  ;; True when a grid of b * cols by rows fits the driver limits.
+  (def- grid-ok? ((b int) (cols int) (rows int)) -> bool (and (<= (* b cols) 2147483647) (<= rows 65535)))
+  ;; Signed 64-bit fields.
+  (def- longs ((xs (list any))) -> (list any) (if (null xs) nil (cons (c/i64-spec (car xs)) (longs (cdr xs)))))
+
+  ;; Product of a jagged matrix [total, K] with a dense one per batch, into [total, N]. Formats are 0 bf16, 1 e4m3, 2 e5m2.
+  ;; Returns a driver rc. An empty reduction, K = 0, still launches, because it has to write zeros.
+  (def (jag-dense-bmm w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w)) (in-dt i64) (out-dt i64) (trans-y bool) (silu bool) (x int) (y int) (offsets int) (out int)
+                      (b int) (total int) (max-l int) (k int) (n int) (scale f64) (out-scale f64)) -> any !e
+    (let ((i (cond ((and trans-y silu) -1)
+                   ((and (= in-dt 0) (= out-dt 0)) (cond (silu 6) (trans-y 5) (t 4)))
+                   (silu -1)
+                   ((and (= in-dt 1) (= out-dt 0)) (if trans-y 8 7))
+                   (trans-y -1)
+                   ((and (= in-dt 1) (= out-dt 1)) 9)
+                   ((and (= in-dt 2) (= out-dt 0)) 10)
+                   (t -1))))
+      (cond ((or (< k 0) (not (c/rt-loaded? st "jag-bmm-sm80"))) 1)
+            ((or (<= b 0) (<= total 0) (<= max-l 0) (<= n 0)) 0)
+            ((or (< i 0) (not (grid-ok? b (c/ceil-div n 64) (c/ceil-div max-l 64)))) 1)
+            (t (engine-launch! st i 0 (* b (c/ceil-div n 64)) (c/ceil-div max-l 64) 128 (list x y offsets out)
+                               (append (c/ptr-specs (list x y offsets out))
+                                       (append (longs (list b total k n)) (list (c/f32-spec scale) (c/f32-spec out-scale)))))))))
+  ;; Jagged attention forward. ptrs lists q k v cu_q cu_k out lse, and lse may be 0. Modes are softmax full, softmax causal,
+  ;; HSTU full and HSTU causal. Returns a driver rc.
+  (def (jag-attn-fwd w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w)) (in-dt i64) (out-dt i64) (d int) (ptrs (list any)) (b int) (tq int) (tk int) (max-q int) (h int)
+                     (hkv int) (scale f64) (out-scale f64) (mode i64)) -> any !e
+    (cond ((or (not (c/member-int d (list 32 64 128))) (<= h 0) (<= hkv 0) (not (= (mod h hkv) 0)) (< tk 0) (< mode 0) (> mode 3)
+               (not (c/rt-loaded? st "jag-bmm-sm80")))
+           1)
+          ((or (<= b 0) (<= tq 0) (<= max-q 0)) 0)
+          ((not (or (and (= in-dt 0) (= out-dt 0)) (and (= in-dt 1) (or (= out-dt 0) (= out-dt 1))))) 1)
+          ((not (grid-ok? b h (c/ceil-div max-q 64))) 1)
+          (t (engine-launch! st (+ 15 in-dt out-dt) d (* b h) (c/ceil-div max-q 64) 128 (c/list-pad ptrs 6 0)
+                             (append (c/ptr-specs ptrs)
+                                     (append (longs (list b tq tk h hkv))
+                                             (list (c/f32-spec scale) (c/f32-spec out-scale) (c/i32-spec mode))))))))
+  ;; Jagged attention backward: delta for the softmax modes, dQ, then dK and dV. ptrs lists q k v out dout lse delta cu_q cu_k
+  ;; dq dk dv and scales the factors of qk, dp, dq, dk, dv and o*do. All grids are checked before the first launch.
+  (def (jag-attn-bwd w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w)) (fp8 bool) (d int) (ptrs (list any)) (b int) (tq int) (tk int) (max-q int) (max-k int) (h int)
+                     (hkv int) (scales (list any)) (mode i64)) -> any !e
+    (let* ((f (if fp8 1 0)) (softmax (< mode 2)) (qt (if (and (> tq 0) (> max-q 0)) (c/ceil-div max-q 64) 0))
+           (kt (if (and (> tk 0) (> max-k 0)) (c/ceil-div max-k (if (= d 128) 32 64)) 0))
+           (gd (if (and softmax (> tq 0)) (c/imin 65535 (c/ceil-div (* tq h) 8)) 0)) (p (lambda ((i i64)) -> any (c/ptr-spec (nth i ptrs))))
+           (s (lambda ((i i64)) -> any (c/f32-spec (nth i scales)))))
+      (cond
+        ((or (not (c/member-int d (list 32 64 128))) (<= h 0) (<= hkv 0) (not (= (mod h hkv) 0)) (< mode 0) (> mode 3)
+             (not (c/rt-loaded? st "jag-bmm-sm80")))
+         1)
+        ((<= b 0) 0)
+        ((or (not (c/fits-i64? (+ (* tq h) 7))) (and (> qt 0) (not (grid-ok? b h qt))) (and (> kt 0) (not (grid-ok? b hkv kt)))) 1)
+        ((c/member-int 0 (if softmax ptrs (append (list (nth 0 ptrs) (nth 1 ptrs) (nth 2 ptrs) (nth 4 ptrs)) (c/drop-n ptrs 7)))) 1)
+        (t
+         (let* ((common (list (p 0) (p 1) (p 2) (p 4) (p 5) (p 6) (p 7) (p 8))) (sizes (longs (list b tq tk h hkv)))
+                (r1 (if (= gd 0)
+                      0
+                      (engine-launch! st (+ 18 f) d gd 1 256 nil (append (list (p 3) (p 4) (p 6)) (append (longs (list tq h)) (list (s 5)))))))
+                (r2 (if (or (not (= r1 0)) (= qt 0))
+                      r1
+                      (engine-launch! st (+ 20 f) d (* b h) qt 128 nil
+                                      (append common (cons (p 9) (append sizes (list (s 0) (s 1) (s 2) (c/i32-spec mode)))))))))
+           (if (or (not (= r2 0)) (= kt 0))
+             r2
+             (engine-launch! st (+ 22 f) d (* b hkv) kt 128 nil
+                             (append common
+                                     (cons (p 10)
+                                           (cons (p 11) (append sizes (list (s 0) (s 1) (s 3) (s 4) (c/i32-spec mode))))))))))))))
