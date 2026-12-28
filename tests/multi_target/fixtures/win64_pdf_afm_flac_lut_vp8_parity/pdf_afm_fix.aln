@@ -1,0 +1,193 @@
+;;; Parity fixture for pdf_afm (all 15 exports: Adobe Core 14 AFM metrics, descriptors, encodings, records).
+;;; Note: reference values come from the Adobe Core 14 AFM specification (Courier 600 fixed, Helvetica/Times/Symbol
+;;; metrics, WinAnsi 0xA0/0xAD overrides, and out-of-range fallbacks), EXCEPT ZapfDingbats glyph-width which carries
+;;; a known legacy library deviation (glyph-name numeric suffixes like a87 -> 87 keyed as code points in both
+;;; glyph-width and font-records of font 13, not built-in encoding codes; 201 of 201 glyphs fit that rule;
+;;; 87 -> 234, U+2772/U+2701 -> -1), pinned here for Win64-vs-Linux parity only and NOT as an Adobe value.
+(import pdf_afm :as pa)
+(import w :as w)
+
+;; Format bbox as comma-separated llx,lly,urx,ury.
+(def- fmt-bbox ((i i64)) -> str
+  (let ((bb (pa/font-bbox i)))
+    (cat (str (at bb 0)) "," (str (at bb 1)) "," (str (at bb 2)) "," (str (at bb 3)))))
+
+;; Build a 1024-char 4-hex-digit encoding table filled with cp0 except slot s1->cp1 and s2->cp2.
+(def- hex4 ((cp i64)) -> str
+  (let ((d0 (fxand (fxshr cp 12) 15)) (d1 (fxand (fxshr cp 8) 15))
+        (d2 (fxand (fxshr cp 4) 15)) (d3 (fxand cp 15))
+        (hc (lambda ((d i64)) -> i64 (if (fx< d 10) (fx+ d 48) (fx+ d 55)))))
+    (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
+      (strbuf-push-byte! (strbuf-new 4) (hc d0)) (hc d1)) (hc d2)) (hc d3)))))
+
+;; Build a 256-slot hex encoding table with distinct non-ASCII code points at slots 37, 130, 211.
+(def- custom-enc-loop ((c i64) (sb !strbuf)) -> str
+  (if (fx>= c 256) (strbuf-to-str sb)
+    (let ((cp (cond ((fx= c 37) 8364) ((fx= c 130) 352) ((fx= c 211) 64257) (t (if (fx= c 19) 1000 65)))))
+      (custom-enc-loop (fx+ c 1) (strbuf-push-str! sb (hex4 cp))))))
+
+;; Compute a simple weighted rolling hash of all 256 widths to avoid unprinted entries.
+(def- vec-sum-weighted ((v i64-vec) (i i64) (acc i64)) -> i64
+  (if (fx>= i (i64-vec-len v)) acc
+    (vec-sum-weighted v (fx+ i 1) (fx+ acc (fx* (fx+ i 3) (i64-vec-ref v i))))))
+
+;; FNV-1a 32-bit digest over a string so any single-byte/width/name/descriptor mutation fails.
+(def- fnv-str ((h i64) (s str) (i i64) (n i64)) -> i64
+  (if (fx>= i n) h
+    (fnv-str (fxand (fx* (fxxor h (byte s i)) 16777619) 4294967295) s (fx+ i 1) n)))
+
+;; Digest all 14 font-name -> font-index mappings.
+(def- fnv-names ((i i64) (h i64)) -> i64
+  (if (fx>= i 14) h
+    (let* ((nm (pa/font-name i))
+           (s (cat (str i) ":" nm ":" (str (pa/font-index nm)) ";")))
+      (fnv-names (fx+ i 1) (fnv-str h s 0 (len s))))))
+
+;; Digest all 14 * 10 = 140 descriptor fields plus fixed-pitch?.
+(def- fnv-descs ((i i64) (h i64)) -> i64
+  (if (fx>= i 14) h
+    (let ((s (cat (str i) ":" (str (pa/font-flags i)) ":" (if (pa/fixed-pitch? i) "t" "nil") ":"
+                  (str (pa/font-ascent i)) ":" (str (pa/font-descent i)) ":"
+                  (str (pa/font-cap-height i)) ":" (str (pa/font-x-height i)) ":"
+                  (str (pa/font-italic-angle i)) ":" (fmt-bbox i) ";")))
+      (fnv-descs (fx+ i 1) (fnv-str h s 0 (len s))))))
+
+;; Digest font-records (every code point and glyph width) for all 14 fonts.
+(def- fnv-records ((i i64) (h i64)) -> i64
+  (if (fx>= i 14) h
+    (let ((r (pa/font-records i)))
+      (fnv-records (fx+ i 1) (fnv-str (fnv-str h r 0 (len r)) "|" 0 1)))))
+
+;; Digest writer-widths (all 256 byte-code widths) for all 14 fonts.
+(def- fnv-ww-vec ((h i64) (v i64-vec) (k i64)) -> i64
+  (if (fx>= k 256) h
+    (let ((s (cat (str (i64-vec-ref v k)) ",")))
+      (fnv-ww-vec (fnv-str h s 0 (len s)) v (fx+ k 1)))))
+
+(def- fnv-writer-widths ((i i64) (h i64)) -> i64
+  (if (fx>= i 14) h
+    (let ((pfx (cat (str i) ":")))
+      (fnv-writer-widths (fx+ i 1) (fnv-ww-vec (fnv-str h pfx 0 (len pfx)) (pa/writer-widths i) 0)))))
+
+(def- check-names-and-indices () -> str
+  (cat
+    (w/check "font-count" (str (pa/font-count)) "14")
+    (w/check "idx-courier" (str (pa/font-index "Courier")) "0")
+    (w/check "idx-helv-bold-obl" (str (pa/font-index "Helvetica-BoldOblique")) "7")
+    (w/check "idx-times-italic" (str (pa/font-index "Times-Italic")) "10")
+    (w/check "idx-zapf" (str (pa/font-index "ZapfDingbats")) "13")
+    (w/check "idx-unknown" (str (pa/font-index "Helvetica-Narrow")) "-1")
+    (w/check "name-0" (pa/font-name 0) "Courier")
+    (w/check "name-9" (pa/font-name 9) "Times-Bold")
+    (w/check "name-13" (pa/font-name 13) "ZapfDingbats")
+    (w/check "name-oob-neg" (pa/font-name -1) "Helvetica")
+    (w/check "name-oob-hi" (pa/font-name 14) "Helvetica")
+    (w/check "afm-names-fnv" (str (fnv-names 0 2166136261)) "1183184087")))
+
+(def- check-descriptors () -> str
+  (cat
+    (w/check "flags-courier-obl" (str (pa/font-flags 2)) "97")
+    (w/check "flags-helv-bold" (str (pa/font-flags 5)) "32")
+    (w/check "flags-times-roman" (str (pa/font-flags 8)) "34")
+    (w/check "flags-symbol" (str (pa/font-flags 12)) "4")
+    (w/check "flags-oob-neg" (str (pa/font-flags -1)) "32")
+    (w/check "flags-oob-hi" (str (pa/font-flags 14)) "32")
+    (w/check "fixed-courier-3" (str (pa/fixed-pitch? 3)) "t")
+    (w/check "fixed-helv-4" (str (pa/fixed-pitch? 4)) "nil")
+    (w/check "fixed-times-11" (str (pa/fixed-pitch? 11)) "nil")
+    (w/check "ascent-courier" (str (pa/font-ascent 1)) "629")
+    (w/check "ascent-helv" (str (pa/font-ascent 4)) "718")
+    (w/check "ascent-times" (str (pa/font-ascent 8)) "683")
+    (w/check "descent-courier" (str (pa/font-descent 1)) "-157")
+    (w/check "descent-helv" (str (pa/font-descent 6)) "-207")
+    (w/check "descent-times" (str (pa/font-descent 10)) "-217")
+    (w/check "cap-courier" (str (pa/font-cap-height 2)) "562")
+    (w/check "cap-helv" (str (pa/font-cap-height 5)) "718")
+    (w/check "cap-times-italic" (str (pa/font-cap-height 10)) "653")
+    (w/check "xh-courier-bold" (str (pa/font-x-height 1)) "439")
+    (w/check "xh-helv-bold" (str (pa/font-x-height 7)) "532")
+    (w/check "xh-times-bi" (str (pa/font-x-height 11)) "462")
+    (w/check "italic-courier-obl" (str (pa/font-italic-angle 2)) "-12.0")
+    (w/check "italic-times-italic" (str (pa/font-italic-angle 10)) "-15.5")
+    (w/check "italic-times-bi" (str (pa/font-italic-angle 11)) "-15.0")
+    (w/check "italic-times-roman" (str (pa/font-italic-angle 8)) "0.0")
+    (w/check "bbox-courier-obl" (fmt-bbox 2) "-27,-250,849,805")
+    (w/check "bbox-helv-bold" (fmt-bbox 5) "-170,-228,1003,962")
+    (w/check "bbox-times-bi" (fmt-bbox 11) "-200,-218,996,921")
+    (w/check "bbox-symbol" (fmt-bbox 12) "-180,-293,1090,1010")
+    (w/check "bbox-zapf" (fmt-bbox 13) "-1,-143,981,820")
+    (w/check "afm-desc-fnv" (str (fnv-descs 0 2166136261)) "1609625768")))
+
+(def- check-glyphs-and-records () -> str
+  (let ((rec4 (pa/font-records 4))
+        (rec12 (pa/font-records 12))
+        (rec13 (pa/font-records 13)))
+    (cat
+      (w/check "gw-courier-W" (str (pa/glyph-width 0 87)) "600")
+      (w/check "gw-courier-euro" (str (pa/glyph-width 3 8364)) "600")
+      (w/check "gw-helv-space" (str (pa/glyph-width 4 32)) "278")
+      (w/check "gw-helv-W" (str (pa/glyph-width 4 87)) "944")
+      (w/check "gw-helv-i" (str (pa/glyph-width 4 105)) "222")
+      (w/check "gw-helv-euro" (str (pa/glyph-width 4 8364)) "556")
+      (w/check "gw-helv-bold-A" (str (pa/glyph-width 5 65)) "722")
+      (w/check "gw-times-W" (str (pa/glyph-width 8 87)) "944")
+      (w/check "gw-times-bold-W" (str (pa/glyph-width 9 87)) "1000")
+      (w/check "gw-times-italic-A" (str (pa/glyph-width 10 65)) "611")
+      (w/check "gw-times-bi-W" (str (pa/glyph-width 11 87)) "889")
+      (w/check "gw-sym-A-miss" (str (pa/glyph-width 12 65)) "-1")
+      (w/check "gw-sym-euro" (str (pa/glyph-width 12 8364)) "750")
+      ;; Known legacy library deviation (pinned for Win64-vs-Linux parity only, NOT an Adobe value):
+      ;; pdf_afm parses the numeric suffix of ZapfDingbats glyph names (a87 -> 87, matching font-records of font 13;
+      ;; 201 of 201 glyphs fit that rule, not built-in encoding codes), so U+2772/U+2701 return -1.
+      (w/check "gw-zapf-legacy-code57-parity" (str (pa/glyph-width 13 87)) "234")
+      (w/check "gw-zapf-U2772-miss" (str (pa/glyph-width 13 10098)) "-1")
+      (w/check "gw-zapf-U2701-miss" (str (pa/glyph-width 13 9985)) "-1")
+      (w/check "gw-zapf-euro-miss" (str (pa/glyph-width 13 8364)) "-1")
+      (w/check "gw-neg-cp" (str (pa/glyph-width 4 -1)) "-1")
+      (w/check "gw-bmp-max-miss" (str (pa/glyph-width 4 65535)) "-1")
+      (w/check "gw-above-bmp" (str (pa/glyph-width 4 65536)) "-1")
+      (w/check "gw-above-bmp-A" (str (pa/glyph-width 4 65601)) "-1")
+      (w/check "gw-fi-lig" (str (pa/glyph-width 8 64257)) "556")
+      (w/check "gw-Scaron" (str (pa/glyph-width 4 352)) "667")
+      (w/check "rec4-len" (str (len rec4)) "2520")
+      (w/check "rec4-head" (sub rec4 0 24) "002002780021027800220355")
+      (w/check "rec4-tail" (sub rec4 2496 2520) "F6C30250FB010500FB020500")
+      (w/check "rec12-len" (str (len rec12)) "1520")
+      (w/check "rec13-len" (str (len rec13)) "1608")
+      (w/check "afm-records-fnv" (str (fnv-records 0 2166136261)) "2323873252"))))
+
+(def- check-code-and-writer-widths () -> str
+  (let* ((ctbl (custom-enc-loop 0 (strbuf-new 1024)))
+         (cw4 (pa/code-widths 4 ctbl))
+         (cw-short (pa/code-widths 4 "short"))
+         (ww4 (pa/writer-widths 4))
+         (ww8 (pa/writer-widths 8))
+         (ww12 (pa/writer-widths 12))
+         (ww13 (pa/writer-widths 13)))
+    (cat
+      (w/check "cw4-len" (str (i64-vec-len cw4)) "256")
+      (w/check "cw4-slot19-miss" (str (i64-vec-ref cw4 19)) "-1")
+      (w/check "cw4-slot37-euro" (str (i64-vec-ref cw4 37)) "556")
+      (w/check "cw4-slot130-Scaron" (str (i64-vec-ref cw4 130)) "667")
+      (w/check "cw4-slot211-fi" (str (i64-vec-ref cw4 211)) "500")
+      (w/check "cw4-slot42-A" (str (i64-vec-ref cw4 42)) "667")
+      (w/check "cw-short-65" (str (i64-vec-ref cw-short 65)) "667")
+      (w/check "cw-short-19" (str (i64-vec-ref cw-short 19)) "-1")
+      (w/check "ww4-nbsp" (str (i64-vec-ref ww4 160)) "278")
+      (w/check "ww4-shy" (str (i64-vec-ref ww4 173)) "333")
+      (w/check "ww4-euro" (str (i64-vec-ref ww4 128)) "556")
+      (w/check "ww8-nbsp" (str (i64-vec-ref ww8 160)) "250")
+      (w/check "ww8-shy" (str (i64-vec-ref ww8 173)) "333")
+      (w/check "ww12-65" (str (i64-vec-ref ww12 65)) "722")
+      (w/check "ww12-160" (str (i64-vec-ref ww12 160)) "750")
+      (w/check "ww12-173" (str (i64-vec-ref ww12 173)) "603")
+      (w/check "ww13-65" (str (i64-vec-ref ww13 65)) "692")
+      (w/check "ww13-160" (str (i64-vec-ref ww13 160)) "0")
+      (w/check "ww13-173" (str (i64-vec-ref ww13 173)) "788")
+      (w/check "ww4-wsum" (str (vec-sum-weighted ww4 0 0)) "17649767")
+      (w/check "ww6-wsum" (str (vec-sum-weighted (pa/writer-widths 6) 0 0)) "17649767")
+      (w/check "afm-writer-widths-fnv" (str (fnv-writer-widths 0 2166136261)) "3084146721"))))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (check-names-and-indices) (check-descriptors)
+                 (check-glyphs-and-records) (check-code-and-writer-widths))))

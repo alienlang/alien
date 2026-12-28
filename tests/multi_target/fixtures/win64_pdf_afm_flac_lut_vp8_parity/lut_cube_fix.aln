@@ -1,0 +1,143 @@
+;;; Parity fixture for media_lut_cube (all 8 exports: .cube scanners, exact 44-slot decimal->Q8, domain checks).
+;;; Expected values computed independently in Python using decimal.Decimal ROUND_HALF_EVEN.
+(import media_lut_cube :as lc)
+(import w :as w)
+
+(def- check-clamp-and-scan () -> str
+  (let ((line " \t\rTITLE \t\"look\"\r\nNEXT"))
+    (cat
+      (w/check "clamp-neg" (str (lc/clamp-q8 -7)) "0")
+      (w/check "clamp-lo" (str (lc/clamp-q8 0)) "0")
+      (w/check "clamp-mid" (str (lc/clamp-q8 32641)) "32641")
+      (w/check "clamp-hi" (str (lc/clamp-q8 65280)) "65280")
+      (w/check "clamp-over" (str (lc/clamp-q8 65281)) "65280")
+      (w/check "skip-ws-hit" (str (lc/skip-ws line 0 (len line))) "3")
+      (w/check "skip-ws-lim" (str (lc/skip-ws line 0 2)) "2")
+      (w/check "skip-ws-stops-lf" (str (lc/skip-ws " \t\nX" 0 4)) "2")
+      (w/check "scan-tok-end" (str (lc/scan-tok-end line 3 (len line))) "8")
+      (w/check "scan-tok-lim" (str (lc/scan-tok-end line 3 6)) "6")
+      (w/check "find-lf-hit" (str (lc/find-lf line 0 (len line))) "17")
+      (w/check "find-lf-end" (str (lc/find-lf "DOMAIN_MIN 0 0 0" 0 16)) "16")
+      (w/check "kw-eq-hit" (str (lc/kw-eq? line 3 8 "TITLE")) "t")
+      (w/check "kw-eq-short" (str (lc/kw-eq? line 3 7 "TITLE")) "nil")
+      (w/check "kw-eq-long" (str (lc/kw-eq? line 3 9 "TITLE")) "nil")
+      (w/check "kw-eq-diff" (str (lc/kw-eq? line 3 8 "TITLX")) "nil"))))
+
+(def- check-parse-uint () -> str
+  (cat
+    (w/check "uint-33" (str (lc/parse-uint "size=33" 5 7 0)) "33")
+    (w/check "uint-init-acc" (str (lc/parse-uint "42" 0 2 7)) "742")
+    (w/check "uint-limit-ok" (str (lc/parse-uint "1000000" 0 7 0)) "1000000")
+    (w/check "uint-limit-over" (str (lc/parse-uint "10000000" 0 8 0)) "-1")
+    (w/check "uint-bad-char" (str (lc/parse-uint "12a4" 0 4 0)) "-1")))
+
+(def- check-rgb-triples () -> str
+  (let* ((t32 "0.123456789012345678901234567890")
+         (t33 "0.1234567890123456789012345678905")
+         (line32 (cat t32 " 0.487129365481927364518293746501 0.876543210987654321098765432109"))
+         (line33 (cat t33 " 0.5 0.5")))
+    (cat
+      (w/check "rgb-tie-odd-even"
+        (str (w/accepted "tie" (lc/parse-rgb-triple "0.000390625 0.001171875 0.001171876" 0 35)))
+        "1322859888666")
+      (w/check "rgb-normal"
+        (str (w/accepted "normal" (lc/parse-rgb-triple "0.1843137 0.5372549 0.9137255" 0 29)))
+        "1024749434056448")
+      (w/check "rgb-sci-edge"
+        (str (w/accepted "sci" (lc/parse-rgb-triple "1.25e-2 7.5E-1 9.99999e-1" 0 25)))
+        "1121508277617456")
+      (w/check "rgb-mag-m6-round"
+        (str (w/accepted "m6" (lc/parse-rgb-triple "7.6593e-6 7.6594e-6 9.999999e-7" 0 31)))
+        "131072")
+      (w/check "rgb-clamp-edges"
+        (str (w/accepted "clamp" (lc/parse-rgb-triple "-0.001 0.00001 1.00001" 0 22)))
+        "1121501860462592")
+      (w/check "rgb-len32-ok"
+        (str (w/accepted "len32" (lc/parse-rgb-triple line32 0 (len line32))))
+        "983053462675323")
+      (w/refused "rgb-len33-err"
+        (lc/parse-rgb-triple line33 0 (len line33))
+        "media: .cube token length out of 1..32")
+      (w/refused "rgb-two-toks"
+        (lc/parse-rgb-triple "0.2 0.4" 0 7)
+        "media: .cube data line must have exactly 3 values")
+      (w/refused "rgb-four-toks"
+        (lc/parse-rgb-triple "0.2 0.4 0.6 0.8" 0 15)
+        "media: .cube data line must have exactly 3 values")
+      (w/refused "rgb-trailing-dot"
+        (lc/parse-rgb-triple "1. 0.4 0.6" 0 10)
+        "media: invalid .cube float token")
+      (w/refused "rgb-leading-dot"
+        (lc/parse-rgb-triple ".5 0.4 0.6" 0 10)
+        "media: invalid .cube float token")
+      (w/refused "rgb-empty-exp"
+        (lc/parse-rgb-triple "0.5e 0.4 0.6" 0 12)
+        "media: invalid .cube exponent")
+      (w/refused "rgb-exp-4digits"
+        (lc/parse-rgb-triple "0.5e1234 0.4 0.6" 0 16)
+        "media: invalid .cube exponent")
+      (w/refused "rgb-exp-garbage"
+        (lc/parse-rgb-triple "0.5e-2x 0.4 0.6" 0 15)
+        "media: invalid .cube exponent")
+      (w/refused "rgb-sign-only"
+        (lc/parse-rgb-triple "- 0.4 0.6" 0 9)
+        "media: invalid .cube float token")
+      (w/check "rgb-trailing-space"
+        (str (w/accepted "trail-sp" (lc/parse-rgb-triple "0.25 0.5 0.75   " 0 16)))
+        "841130673455040")
+      (w/check "rgb-crlf"
+        (str (w/accepted "crlf" (lc/parse-rgb-triple "0.25 0.5 0.75\r" 0 14)))
+        "841130673455040")
+      (w/check "rgb-multi-ws"
+        (str (w/accepted "multi-ws" (lc/parse-rgb-triple "0.25   0.5\t\t0.75" 0 16)))
+        "841130673455040")
+      (w/refused "rgb-bad-second-tok"
+        (lc/parse-rgb-triple "0.2 1. 0.6" 0 10)
+        "media: invalid .cube float token")
+      (w/refused "rgb-bad-third-tok-alpha"
+        (lc/parse-rgb-triple "0.2 0.4 x" 0 9)
+        "media: invalid .cube float token")
+      (w/refused "rgb-bad-third-tok-dot"
+        (lc/parse-rgb-triple "0.2 0.4 1." 0 10)
+        "media: invalid .cube float token")
+      (w/refused "rgb-double-dot"
+        (lc/parse-rgb-triple "1.2.3 0.4 0.6" 0 13)
+        "media: invalid .cube float token")
+      (w/refused "rgb-dot-exp"
+        (lc/parse-rgb-triple "1.e2 0.4 0.6" 0 12)
+        "media: invalid .cube float token"))))
+
+(def- check-domain-lines () -> str
+  (cat
+    (w/check "dom-min-ok" (str (w/accepted "dmin" (lc/check-domain-line "0 0.000 -0.0" 0 12 0))) "t")
+    (w/check "dom-min-sci-ok" (str (w/accepted "dmin-sci" (lc/check-domain-line "0e5 0.0e-3 +0" 0 13 0))) "t")
+    (w/check "dom-max-exact-ok" (str (w/accepted "dmax-exact" (lc/check-domain-line "1 1 1" 0 5 1))) "t")
+    (w/check "dom-max-ok" (str (w/accepted "dmax" (lc/check-domain-line "1 1.000 10e-1" 0 13 1))) "t")
+    (w/check "dom-max-sci-ok" (str (w/accepted "dmax-sci" (lc/check-domain-line "0.1e+1 +1.0 1e0" 0 15 1))) "t")
+    (w/refused "dom-min-neg-tiny" (lc/check-domain-line "-1e-9 0 0" 0 9 0)
+      "media: .cube only supports [0, 1] domain")
+    (w/refused "dom-min-pos-tiny" (lc/check-domain-line "0 1e-9 0" 0 8 0)
+      "media: .cube only supports [0, 1] domain")
+    (w/refused "dom-max-low" (lc/check-domain-line "1 0.999999 1" 0 12 1)
+      "media: .cube only supports [0, 1] domain")
+    (w/refused "dom-max-high" (lc/check-domain-line "1 1 1.000001" 0 12 1)
+      "media: .cube only supports [0, 1] domain")
+    (w/refused "dom-max-neg" (lc/check-domain-line "-1 1 1" 0 6 1)
+      "media: .cube only supports [0, 1] domain")
+    (w/refused "dom-max-axis0" (lc/check-domain-line "10 1 1" 0 6 1)
+      "media: .cube only supports [0, 1] domain")
+    (w/refused "dom-max-axis1" (lc/check-domain-line "1 0.1 1" 0 7 1)
+      "media: .cube only supports [0, 1] domain")
+    (w/refused "dom-max-axis2" (lc/check-domain-line "1 1 2" 0 5 1)
+      "media: .cube only supports [0, 1] domain")
+    (w/refused "dom-max-k2-a0" (lc/check-domain-line "11 1 1" 0 6 1)
+      "media: .cube only supports [0, 1] domain")
+    (w/refused "dom-max-k2-a1" (lc/check-domain-line "1 12 1" 0 6 1)
+      "media: .cube only supports [0, 1] domain")
+    (w/refused "dom-bad-arity" (lc/check-domain-line "0 0" 0 3 0)
+      "media: invalid .cube domain line")
+    (w/refused "dom-bad-sign" (lc/check-domain-line "+ 0 0" 0 5 0)
+      "media: invalid .cube domain token")))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (check-clamp-and-scan) (check-parse-uint) (check-rgb-triples) (check-domain-lines))))

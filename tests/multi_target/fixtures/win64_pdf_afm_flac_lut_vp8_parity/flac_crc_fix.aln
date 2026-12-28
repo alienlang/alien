@@ -1,0 +1,161 @@
+;;; Parity fixture for flac_crc (all 17 exports: RFC 9639 CRC-8, slicing-by-8/16 CRC-16, RFC 1321 MD5).
+;;; Expected values computed independently in Python (bit-by-bit CRC-8 0x07, CRC-16 0x8005, hashlib.md5).
+(import flac_crc :as fc)
+(import w :as w)
+
+(def- msg17 () -> str (w/raw "5a7fa4c9ee13385d82a7ccf1163b6085aa"))
+(def- msg55 () -> str
+  (w/raw "1f68b1fa438cd51e67b0f9428bd41d66aff8418ad31c65aef74089d21b64adf63f88d11a63acf53e87d01962abf43d86cf1861aaf33c85"))
+(def- msg56 () -> str
+  (w/raw "1f68b1fa438cd51e67b0f9428bd41d66aff8418ad31c65aef74089d21b64adf63f88d11a63acf53e87d01962abf43d86cf1861aaf33c85ce"))
+(def- msg63 () -> str
+  (w/raw "c3e0fd1a3754718eabc8e5021f3c597693b0cdea0724415e7b98b5d2ef0c294663809dbad7f4112e4b6885a2bfdcf91633506d8aa7c4e1fe1b3855728facc9"))
+(def- msg64 () -> str
+  (w/raw "c3e0fd1a3754718eabc8e5021f3c597693b0cdea0724415e7b98b5d2ef0c294663809dbad7f4112e4b6885a2bfdcf91633506d8aa7c4e1fe1b3855728facc9e6"))
+(def- msg65 () -> str
+  (w/raw "c3e0fd1a3754718eabc8e5021f3c597693b0cdea0724415e7b98b5d2ef0c294663809dbad7f4112e4b6885a2bfdcf91633506d8aa7c4e1fe1b3855728facc9e603"))
+(def- msg129 () -> str
+  (w/raw "a7dc11467bb0e51a4f84b9ee236ba0d50a3f74a9de13487db2e72f6499ce03386da2d70c4176abf3285d92c7fc31669bd0053a6fb7ec21568bc0f52a5f94c9fe337bb0e51a4f84b9ee23588dc2f73f74a9de13487db2e71c5186bb03386da2d70c4176abe0154a7fc7fc31669bd0053a6fa4d90e438bc0f52a5f94c9fe33689dd2"))
+
+;; Copy an i64-vec element-by-element so we can mutate one slot without touching the source table.
+(def- copy-i64 ((src i64-vec) (i i64) (n i64) (dst !i64-vec)) -> !i64-vec
+  (if (fx>= i n) dst (copy-i64 src (fx+ i 1) n (i64-vec-set dst i (i64-vec-ref src i)))))
+
+(def- check-crc8 () -> str
+  (let* ((tb (fc/crc8-table))
+         (m17 (msg17))
+         (m129 (msg129))
+         (tb-short (i64-vec-make 255 9))
+         (tb-mod (i64-vec-set (copy-i64 tb 0 256 (i64-vec-make 256 0)) 90 37)))
+    (cat
+      (w/check "crc8-tb-len" (str (i64-vec-len tb)) "256")
+      (w/check "crc8-msg17" (str (fc/crc8 m17 0 17)) "178")
+      (w/check "crc8-msg17-sub" (str (fc/crc8 m17 3 14)) "248")
+      (w/check "crc8-msg55" (str (fc/crc8 (msg55) 0 55)) "221")
+      (w/check "crc8-msg56" (str (fc/crc8 (msg56) 0 56)) "121")
+      (w/check "crc8-msg63" (str (fc/crc8 (msg63) 0 63)) "150")
+      (w/check "crc8-msg64" (str (fc/crc8 (msg64) 0 64)) "87")
+      (w/check "crc8-msg65" (str (fc/crc8 (msg65) 0 65)) "171")
+      (w/check "crc8-msg129" (str (fc/crc8 m129 0 129)) "118")
+      (w/check "crc8-clamp" (str (fc/crc8-with tb m17 -5 999)) "178")
+      (w/check "crc8-from-eq-to" (str (fc/crc8 m129 5 5)) "0")
+      (w/check "crc8-from-gt-to" (str (fc/crc8 m129 9 5)) "0")
+      (w/check "crc8-short-tb-fallback" (str (fc/crc8-with tb-short m17 0 17)) "178")
+      (w/check "crc8-custom-tb" (str (fc/crc8-with tb-mod m17 0 1)) "37")
+      (w/check "crc8-std-b0" (str (fc/crc8 m17 0 1)) "129"))))
+
+(def- check-crc16 () -> str
+  (let* ((tb8 (fc/crc16-table))
+         (tb16 (fc/crc16-table16))
+         (m17 (msg17))
+         (m129 (msg129))
+         (tb8-short (i64-vec-make 2047 3))
+         (tb16-short (i32-vec-make 4095 3))
+         (c-part (fc/crc16 tb8 m129 0 47))
+         (c16-part (fc/crc16-update16 tb16 0 m129 0 47)))
+    (cat
+      (w/check "crc16-tb8-len" (str (i64-vec-len tb8)) "2048")
+      (w/check "crc16-tb16-len" (str (i32-vec-len tb16)) "4096")
+      (w/check "crc16-msg17" (str (fc/crc16 tb8 m17 0 17)) "55901")
+      (w/check "crc16-msg17-sub" (str (fc/crc16 tb8 m17 3 14)) "31883")
+      (w/check "crc16-msg129-s8" (str (fc/crc16 tb8 m129 0 129)) "33811")
+      (w/check "crc16-msg129-s16" (str (fc/crc16-update16 tb16 0 m129 0 129)) "33811")
+      (w/check "crc16-msg129-sub-s8" (str (fc/crc16 tb8 m129 5 122)) "51510")
+      (w/check "crc16-msg129-sub-s16" (str (fc/crc16-update16 tb16 0 m129 5 122)) "51510")
+      (w/check "crc16-split-s8" (str (fc/crc16-update tb8 c-part m129 47 129)) "33811")
+      (w/check "crc16-split-s16" (str (fc/crc16-update16 tb16 c16-part m129 47 129)) "33811")
+      (w/check "crc16-clamp-s8" (str (fc/crc16 tb8 m17 -3 999)) "55901")
+      (w/check "crc16-clamp-s16" (str (fc/crc16-update16 tb16 0 m17 -3 999)) "55901")
+      (w/check "crc16-from-eq-to-s8" (str (fc/crc16-update tb8 43981 m129 5 5)) "43981")
+      (w/check "crc16-from-gt-to-s8" (str (fc/crc16-update tb8 43981 m129 9 5)) "43981")
+      (w/check "crc16-short-tb8-fallback" (str (fc/crc16-update tb8-short 43981 m129 0 129)) "52619")
+      (w/check "crc16-short-tb16-fallback" (str (fc/crc16-update16 tb16-short 43981 m129 0 129)) "52619")
+      (w/check "crc16-tail-7" (str (fc/crc16-update16 tb16 0 m129 11 18)) "51260")
+      (w/check "crc16-tail-8" (str (fc/crc16-update16 tb16 0 m129 11 19)) "49035")
+      (w/check "crc16-tail-9" (str (fc/crc16-update16 tb16 0 m129 11 20)) "2935")
+      (w/check "crc16-tail-15" (str (fc/crc16-update16 tb16 0 m129 11 26)) "90")
+      (w/check "crc16-tail-16" (str (fc/crc16-update16 tb16 0 m129 11 27)) "56033")
+      (w/check "crc16-tail-17" (str (fc/crc16-update16 tb16 0 m129 11 28)) "57988")
+      (w/check "crc16-tail-31" (str (fc/crc16-update16 tb16 0 m129 11 42)) "27048")
+      (w/check "crc16-tail-32" (str (fc/crc16-update16 tb16 0 m129 11 43)) "10777")
+      (w/check "crc16-tail-33" (str (fc/crc16-update16 tb16 0 m129 11 44)) "7022"))))
+
+(def- check-md5 () -> str
+  (let* ((m129 (msg129))
+         (st1 (fc/md5-update (fc/md5-new) (sub m129 0 19)))
+         (st2 (fc/md5-update st1 (sub m129 19 83)))
+         (st3 (fc/md5-update st2 (sub m129 83 129)))
+         (st-empty (fc/md5-update st1 ""))
+         (st-pref (fc/md5-update (fc/md5-new) (sub m129 0 47)))
+         (pref-dig1 (fc/hex-of (fc/md5-final st-pref)))
+         (st-pref-ext (fc/md5-update st-pref (sub m129 47 129)))
+         (pref-dig2 (fc/hex-of (fc/md5-final st-pref)))
+         (raw-dig (fc/md5 (msg55))))
+    (cat
+      (w/check "md5-rfc-abc" (fc/md5-hex "abc") "900150983cd24fb0d6963f7d28e17f72")
+      (w/check "md5-rfc-digest" (fc/md5-hex "message digest") "f96b697d7cb7938d525a2f31aaf161d0")
+      (w/check "md5-rfc-alpha" (fc/md5-hex "abcdefghijklmnopqrstuvwxyz") "c3fcd3d76192e4007dfb496cca67e13b")
+      (w/check "md5-rfc-alnum" (fc/md5-hex "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
+        "d174ab98d277d9f5a5611c2c9f419d9f")
+      (w/check "md5-msg17" (fc/md5-hex (msg17)) "fdb9d16da03dac2bf59525db3c9e103b")
+      (w/check "md5-msg55" (fc/hex-of raw-dig) "bc352a1c54dd76a18cb8c93fb02a7142")
+      (w/check "md5-msg56" (fc/md5-hex (msg56)) "57ca848b8091ebf756ffddd54b3b94dd")
+      (w/check "md5-msg63" (fc/md5-hex (msg63)) "03ef10f57de0a99a4fe0beeb7676dd8f")
+      (w/check "md5-msg64" (fc/md5-hex (msg64)) "3f3e10629afba9f37eed38b51845fa6e")
+      (w/check "md5-msg65" (fc/md5-hex (msg65)) "27ab7e469a5e628dced1ac026d147527")
+      (w/check "md5-msg129" (fc/md5-hex m129) "6edc3b2e5892c319e96ce69ec7a11682")
+      (w/check "md5-empty-total" (str (fc/md5-total st-empty)) "19")
+      (w/check "md5-empty-hex" (fc/hex-of (fc/md5-final st-empty)) (fc/hex-of (fc/md5-final st1)))
+      (w/check "md5-stream-total" (str (fc/md5-total st3)) "129")
+      (w/check "md5-stream-hex" (fc/hex-of (fc/md5-final st3)) "6edc3b2e5892c319e96ce69ec7a11682")
+      (w/check "md5-prefix-nonmut" pref-dig1 "c7ac30a455254a63f2ad2d58ae4b1bbd")
+      (w/check "md5-prefix-reused-ext" (fc/hex-of (fc/md5-final st-pref-ext)) "6edc3b2e5892c319e96ce69ec7a11682")
+      (w/check "md5-prefix-after-reuse" pref-dig2 "c7ac30a455254a63f2ad2d58ae4b1bbd"))))
+
+;; Build the 65 non-degenerate 16-bit PCM samples matching reference.py: (i * 1973 + 0x1357) & 0xFFFF.
+(def- mk-samples ((i i64) (n i64) (v !i64-vec)) -> i64-vec
+  (if (fx>= i n) v
+    (mk-samples (fx+ i 1) n (i64-vec-set v i (fxand (fx+ (fx* i 1973) 4951) 65535)))))
+
+;; Build signed 16-bit PCM samples with negative values in even (low) pair slots.
+(def- mk-neg-samples ((i i64) (n i64) (v !i64-vec)) -> i64-vec
+  (if (fx>= i n) v
+    (mk-neg-samples (fx+ i 1) n (i64-vec-set v i (fx- (fxand (fx+ (fx* i 1973) 4951) 65535) 32768)))))
+
+(def- check-md5-samples () -> str
+  (let* ((s65 (mk-samples 0 65 (i64-vec-make 65 0)))
+         (sneg (mk-neg-samples 0 32 (i64-vec-make 32 0)))
+         (pneg (fc/md5-update-samples (fc/md5-new) sneg 0 32 2))
+         (p32 (fc/md5-update-samples (fc/md5-new) s65 0 32 2))
+         (p64 (fc/md5-update-samples-b (fc/md5-new) s65 0 65 2))
+         (psub (fc/md5-update-samples (fc/md5-new) s65 1 34 2))
+         (p31 (fc/md5-update-samples (fc/md5-new) s65 0 31 2))
+         (p-eq (fc/md5-update-samples (fc/md5-new) s65 4 4 2))
+         (p-gt (fc/md5-update-samples (fc/md5-new) s65 8 4 2))
+         (p-nb1 (fc/md5-update-samples (fc/md5-new) s65 0 64 1))
+         (p-nb4 (fc/md5-update-samples (fc/md5-new) s65 0 64 4))
+         (p-neg (fc/md5-update-samples (fc/md5-new) s65 -1 32 2))
+         (p-oob (fc/md5-update-samples (fc/md5-new) s65 0 66 2))
+         (p-tail (fc/md5-update-samples (fc/md5-update (fc/md5-new) "x") s65 0 32 2)))
+    (cat
+      (w/check "samp-neg-low-stop" (str (cdr pneg)) "32")
+      (w/check "samp-neg-low-md5" (fc/hex-of (fc/md5-final (car pneg))) "bfdf229bb9605a1bf750220409c27f6a")
+      (w/check "samp-32-stop" (str (cdr p32)) "32")
+      (w/check "samp-32-total" (str (fc/md5-total (car p32))) "64")
+      (w/check "samp-32-md5" (fc/hex-of (fc/md5-final (car p32))) "87e6e62d9da42537b38244395b35c0d7")
+      (w/check "samp-65-stop" (str (cdr p64)) "64")
+      (w/check "samp-65-total" (str (fc/md5-total (car p64))) "128")
+      (w/check "samp-65-md5" (fc/hex-of (fc/md5-final (car p64))) "73497b0e00a8e2e4ecf85f789fb8e407")
+      (w/check "samp-sub-stop" (str (cdr psub)) "33")
+      (w/check "samp-sub-md5" (fc/hex-of (fc/md5-final (car psub))) "266cdb9c90f4eae77b06eccee4e0f3f4")
+      (w/check "samp-31-stop" (str (cdr p31)) "0")
+      (w/check "samp-from-eq-to-refused" (str (cdr p-eq)) "4")
+      (w/check "samp-from-gt-to-refused" (str (cdr p-gt)) "8")
+      (w/check "samp-nb1-refused" (str (cdr p-nb1)) "0")
+      (w/check "samp-nb4-refused" (str (cdr p-nb4)) "0")
+      (w/check "samp-neg-refused" (str (cdr p-neg)) "-1")
+      (w/check "samp-oob-refused" (str (cdr p-oob)) "0")
+      (w/check "samp-tail-refused" (str (cdr p-tail)) "0"))))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (check-crc8) (check-crc16) (check-md5) (check-md5-samples))))
