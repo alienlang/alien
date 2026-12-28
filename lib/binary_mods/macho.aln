@@ -140,13 +140,11 @@
   ;; Sorted address-to-symbol lookup index supporting O(log N) binary search.
   (struct MachoAddrIndex (syms (vec MachoSym)))
 
-  ;; Internal accumulator while scanning load commands in one pass, carrying shared StrPool budget.
+  ;; Internal accumulator while scanning load commands in one pass, carrying shared StrPool budget. segs pairs the
+  ;; section count so far with the segments, and syms pairs the symbols with whether LC_SYMTAB was seen.
   (struct CmdAcc
-    (cmds (list MachoLoadCmd))
-    (segs (list MachoSegment64))
-    (nsects-total i64)
-    (has-symtab bool)
-    (syms (vec MachoSym))
+    (segs (pair i64 (list MachoSegment64)))
+    (syms (pair bool (vec MachoSym)))
     (main (r/Option MachoMain))
     (dylibs (list MachoDylib))
     (uuid (r/Option str))
@@ -285,14 +283,14 @@
       (let* ((segnm (w/read-fixed-cstr s (fx+ pos 8) 16))
              (vmaddr (w/u64-at s (fx+ pos 24) be))
              (vmsize (w/u64-at s (fx+ pos 32) be))
-             (fileoff (w/u64-fit-at s (fx+ pos 40) be))
-             (filesize (w/u64-fit-at s (fx+ pos 48) be))
+             (fileoff (w/u64-at s (fx+ pos 40) be))
+             (filesize (w/u64-at s (fx+ pos 48) be))
              (maxprot (w/u32-at s (fx+ pos 56) be))
              (initprot (w/u32-at s (fx+ pos 60) be))
              (nsects (w/u32-at s (fx+ pos 64) be))
              (flags (w/u32-at s (fx+ pos 68) be)))
         (cond
-          ((or (fx< fileoff 0) (fx< filesize 0) (and (fx> filesize 0) (not (w/fits? fileoff filesize (len s)))))
+          ((or (not (fixnump fileoff)) (not (fixnump filesize)) (and (fx> filesize 0) (not (w/fits? fileoff filesize (len s)))))
            (r/Err "macho: LC_SEGMENT_64 file span out of bounds"))
           ((fx> nsects (fx- (w/binfmtlimits-max-shdrs lim) used-sects))
            (r/Err "macho: section_64 count exceeds limit"))
@@ -304,9 +302,9 @@
              ((r/Ok sects)
               (r/Ok (make-machosegment64 segnm vmaddr vmsize fileoff filesize maxprot initprot nsects flags sects)))))))))
 
-  ;; Fill the bounded nlist_64 vector in wire order with per-table string interning.
+  ;; Fill the bounded nlist_64 vector in wire order, finding repeated names in the string pool (all) or in idx.
   (def- parse-nlist-loop ((s str) (base i64) (be bool) (st-off i64) (st-end i64) (max-str i64)
-                          (i i64) (cnt i64) (pool w/StrPool) (out (!vec MachoSym)))
+                          (i i64) (cnt i64) (all bool) (idx (!vec i64)) (pool w/StrPool) (out (!vec MachoSym)))
     -> (r/Result (pair (vec MachoSym) w/StrPool) str)
     (if (fx>= i cnt)
       (r/Ok (cons out pool))
@@ -317,14 +315,18 @@
              (nsec (fxand (fxshr meta 8) 255))
              (ndesc (if be (fxor (fxand (fxshr meta 8) 65280) (fxshr meta 24)) (fxshr meta 16)))
              (nval (w/u64-at s (fx+ o 8) be))
-             (hit (if (fx= strx 0) "" (get (w/strpool-cache pool) strx))))
+             (hit (cond
+                    ((fx= strx 0) "")
+                    (all (map-get (w/strpool-cache pool) strx))
+                    (t (let ((j (w/name-find idx strx))) (if (fx< j 0) nil (machosym-name (vec-ref out j))))))))
         (if (not (null hit))
-          (parse-nlist-loop s base be st-off st-end max-str (fx+ i 1) cnt pool
+          (parse-nlist-loop s base be st-off st-end max-str (fx+ i 1) cnt all idx pool
             (vec-set out i (make-machosym i strx hit nty nsec ndesc nval)))
-          (match (w/strpool-read-cstr pool s st-off st-end strx max-str)
+          (match (w/strpool-read pool s st-off st-end strx max-str all)
             ((r/Err e) (r/Err e))
             ((r/Ok pr)
-             (parse-nlist-loop s base be st-off st-end max-str (fx+ i 1) cnt (cdr pr)
+             (parse-nlist-loop s base be st-off st-end max-str (fx+ i 1) cnt all
+               (if all idx (w/name-add idx strx i)) (cdr pr)
                (vec-set out i (make-machosym i strx (car pr) nty nsec ndesc nval)))))))))
 
   ;; Parse an LC_SYMTAB command at pos, enforcing max-syms and StrPool byte budget before allocation.
@@ -341,8 +343,12 @@
           ((fx> nsyms (w/binfmtlimits-max-syms lim)) (r/Err "macho: LC_SYMTAB symbol count exceeds limit"))
           ((not (w/table-fits? symoff nsyms 16 (len s))) (r/Err "macho: LC_SYMTAB nlist_64 table out of bounds"))
           ((not (w/fits? stroff strsize (len s))) (r/Err "macho: LC_SYMTAB string table out of bounds"))
-          (t (parse-nlist-loop s symoff be stroff (fx+ stroff strsize) (w/binfmtlimits-max-str-len lim)
-               0 nsyms (w/strpool-reset-cache pool) (vec-make nsyms (make-machosym 0 0 "" 0 0 0 0))))))))
+          (t
+           ;; With under 4 table bytes per symbol, names usually repeat, which the pool handles faster than idx.
+           (let ((all (fx< strsize (fx* nsyms 4))))
+             (parse-nlist-loop s symoff be stroff (fx+ stroff strsize) (w/binfmtlimits-max-str-len lim)
+               0 nsyms all (w/name-index (if all 0 nsyms)) (w/strpool-reset-cache pool)
+               (vec-make nsyms (make-machosym 0 0 "" 0 0 0 0)))))))))
 
   ;; Parse an LC_LOAD_DYLIB (or ID/WEAK/REEXPORT/LAZY variant) load command at pos, charging StrPool.
   (def- parse-dylib ((s str) (cmd i64) (pos i64) (cmdsize i64) (be bool) (max-str i64) (pool w/StrPool))
@@ -363,64 +369,73 @@
   (def- dylib-cmd? ((cmd i64)) -> bool
     (or (fx= cmd 12) (fx= cmd 13) (fx= cmd 32) (fx= cmd 2147483672) (fx= cmd 2147483679)))
 
-  ;; Handle one decoded load command at pos and update the accumulator.
-  (def- handle-cmd ((s str) (cmd i64) (cmdsize i64) (pos i64) (be bool) (lim w/BinfmtLimits) (acc CmdAcc))
+  ;; Handle one decoded load command at pos and update the accumulator acc1.
+  (def- handle-cmd ((s str) (cmd i64) (cmdsize i64) (pos i64) (be bool) (lim w/BinfmtLimits) (acc1 CmdAcc))
     -> (r/Result CmdAcc str)
-    (let ((acc1 (cmdacc-with-cmds acc (cons (make-macholoadcmd cmd cmdsize pos) (cmdacc-cmds acc)))))
-      (cond
-        ((fx= cmd 25)
-         (match (parse-segment64 s pos cmdsize be lim (cmdacc-nsects-total acc1))
+    (cond
+      ((fx= cmd 25)
+       (let* ((segs (cmdacc-segs acc1))
+              (used (car segs)))
+         (match (parse-segment64 s pos cmdsize be lim used)
            ((r/Err e) (r/Err e))
            ((r/Ok seg)
-            (r/Ok (cmdacc-with-nsects-total
-                    (cmdacc-with-segs acc1 (cons seg (cmdacc-segs acc1)))
-                    (fx+ (cmdacc-nsects-total acc1) (machosegment64-nsects seg)))))))
-        ((fx= cmd 2)
-         (if (cmdacc-has-symtab acc1)
-           (r/Err "macho: duplicate LC_SYMTAB")
-           (match (parse-symtab s pos cmdsize be lim (cmdacc-pool acc1))
-             ((r/Err e) (r/Err e))
-             ((r/Ok pr)
-              (r/Ok (cmdacc-with-pool (cmdacc-with-syms (cmdacc-with-has-symtab acc1 t) (car pr)) (cdr pr)))))))
-        ((fx= cmd 2147483688)
-         (if (fx< cmdsize 24)
-           (r/Err "macho: truncated LC_MAIN")
-           (r/Ok (cmdacc-with-main acc1
-                   (r/Some (make-machomain (w/u64-at s (fx+ pos 8) be) (w/u64-at s (fx+ pos 16) be)))))))
-        ((dylib-cmd? cmd)
-         (match (parse-dylib s cmd pos cmdsize be (w/binfmtlimits-max-str-len lim) (cmdacc-pool acc1))
+            (r/Ok (cmdacc-with-segs acc1 (cons (fx+ used (machosegment64-nsects seg)) (cons seg (cdr segs)))))))))
+      ((fx= cmd 2)
+       (if (car (cmdacc-syms acc1))
+         (r/Err "macho: duplicate LC_SYMTAB")
+         (match (parse-symtab s pos cmdsize be lim (cmdacc-pool acc1))
            ((r/Err e) (r/Err e))
-           ((r/Ok pr)
-            (r/Ok (cmdacc-with-pool (cmdacc-with-dylibs acc1 (cons (car pr) (cmdacc-dylibs acc1))) (cdr pr))))))
-        ((fx= cmd 27)
-         (if (fx< cmdsize 24)
-           (r/Err "macho: truncated LC_UUID")
-           (r/Ok (cmdacc-with-uuid acc1 (r/Some (w/format-uuid s (fx+ pos 8)))))))
-        ((fx= cmd 50)
-         (if (fx< cmdsize 24)
-           (r/Err "macho: truncated LC_BUILD_VERSION")
-           (let ((plat (w/u32-at s (fx+ pos 8) be))
-                 (minos (w/u32-at s (fx+ pos 12) be))
-                 (sdk (w/u32-at s (fx+ pos 16) be))
-                 (ntools (w/u32-at s (fx+ pos 20) be)))
-             (if (not (w/table-fits? (fx+ pos 24) ntools 8 (fx+ pos cmdsize)))
-               (r/Err "macho: LC_BUILD_VERSION tools exceed cmdsize")
-               (r/Ok (cmdacc-with-bver acc1 (r/Some (make-machobuildversion plat minos sdk ntools))))))))
-        ((fx= cmd 29)
-         (if (fx< cmdsize 16)
-           (r/Err "macho: truncated LC_CODE_SIGNATURE")
-           (let ((doff (w/u32-at s (fx+ pos 8) be))
-                 (dsz (w/u32-at s (fx+ pos 12) be)))
-             (if (and (fx> dsz 0) (not (w/fits? doff dsz (len s))))
-               (r/Err "macho: LC_CODE_SIGNATURE span out of bounds")
-               (r/Ok (cmdacc-with-csig acc1 (r/Some (make-machocodesig doff dsz))))))))
-        (t (r/Ok acc1)))))
+           ((r/Ok pr) (r/Ok (cmdacc-with-pool (cmdacc-with-syms acc1 (cons t (car pr))) (cdr pr)))))))
+      ((fx= cmd 2147483688)
+       (if (fx< cmdsize 24)
+         (r/Err "macho: truncated LC_MAIN")
+         (r/Ok (cmdacc-with-main acc1
+                 (r/Some (make-machomain (w/u64-at s (fx+ pos 8) be) (w/u64-at s (fx+ pos 16) be)))))))
+      ((dylib-cmd? cmd)
+       (match (parse-dylib s cmd pos cmdsize be (w/binfmtlimits-max-str-len lim) (cmdacc-pool acc1))
+         ((r/Err e) (r/Err e))
+         ((r/Ok pr)
+          (r/Ok (cmdacc-with-pool (cmdacc-with-dylibs acc1 (cons (car pr) (cmdacc-dylibs acc1))) (cdr pr))))))
+      ((fx= cmd 27)
+       (if (fx< cmdsize 24)
+         (r/Err "macho: truncated LC_UUID")
+         (r/Ok (cmdacc-with-uuid acc1 (r/Some (w/format-uuid s (fx+ pos 8)))))))
+      ((fx= cmd 50)
+       (if (fx< cmdsize 24)
+         (r/Err "macho: truncated LC_BUILD_VERSION")
+         (let ((plat (w/u32-at s (fx+ pos 8) be))
+               (minos (w/u32-at s (fx+ pos 12) be))
+               (sdk (w/u32-at s (fx+ pos 16) be))
+               (ntools (w/u32-at s (fx+ pos 20) be)))
+           (if (not (w/table-fits? (fx+ pos 24) ntools 8 (fx+ pos cmdsize)))
+             (r/Err "macho: LC_BUILD_VERSION tools exceed cmdsize")
+             (r/Ok (cmdacc-with-bver acc1 (r/Some (make-machobuildversion plat minos sdk ntools))))))))
+      ((fx= cmd 29)
+       (if (fx< cmdsize 16)
+         (r/Err "macho: truncated LC_CODE_SIGNATURE")
+         (let ((doff (w/u32-at s (fx+ pos 8) be))
+               (dsz (w/u32-at s (fx+ pos 12) be)))
+           (if (and (fx> dsz 0) (not (w/fits? doff dsz (len s))))
+             (r/Err "macho: LC_CODE_SIGNATURE span out of bounds")
+             (r/Ok (cmdacc-with-csig acc1 (r/Some (make-machocodesig doff dsz))))))))
+      (t (r/Ok acc1))))
 
-  ;; Walk ncmds load commands starting at pos within [32, cmds-end), strictly rejecting cmdsize < 8.
-  (def- walk-cmds ((s str) (pos i64) (cmds-end i64) (be bool) (lim w/BinfmtLimits)
-                   (i i64) (ncmds i64) (acc CmdAcc)) -> (r/Result CmdAcc str)
+  ;; Walk ncmds load commands starting at pos within [32, cmds-end), strictly rejecting cmdsize < 8. Conses their
+  ;; headers onto cmds, last first, then builds the MachoFile.
+  (def- walk-cmds ((s str) (hdr MachoHeader) (pos i64) (cmds-end i64) (be bool) (lim w/BinfmtLimits)
+                   (i i64) (ncmds i64) (cmds (list MachoLoadCmd)) (acc CmdAcc))
+    -> (r/Result MachoFile str)
     (cond
-      ((fx>= i ncmds) (r/Ok acc))
+      ((fx>= i ncmds)
+       (r/Ok (make-machofile hdr
+               (w/list-to-vec (reverse cmds))
+               (w/list-to-vec (reverse (cdr (cmdacc-segs acc))))
+               (cdr (cmdacc-syms acc))
+               (cmdacc-main acc)
+               (w/list-to-vec (reverse (cmdacc-dylibs acc)))
+               (cmdacc-uuid acc)
+               (cmdacc-bver acc)
+               (cmdacc-csig acc))))
       ((not (w/fits? pos 8 cmds-end))
        (r/Err "macho: truncated load command header"))
       (t
@@ -430,7 +445,9 @@
            (r/Err "macho: invalid or out-of-bounds load command cmdsize")
            (match (handle-cmd s cmd cmdsize pos be lim acc)
              ((r/Err e) (r/Err e))
-             ((r/Ok acc2) (walk-cmds s (fx+ pos cmdsize) cmds-end be lim (fx+ i 1) ncmds acc2))))))))
+             ((r/Ok acc2)
+              (walk-cmds s hdr (fx+ pos cmdsize) cmds-end be lim (fx+ i 1) ncmds
+                (cons (make-macholoadcmd cmd cmdsize pos) cmds) acc2))))))))
 
   ;; Top-level Mach-O 64-bit parser
 
@@ -459,20 +476,9 @@
                 ((fx> ncmds (w/binfmtlimits-max-cmds lim)) (r/Err "macho: ncmds exceeds limit"))
                 ((not (w/fits? 32 szcmds n)) (r/Err "macho: sizeofcmds out of bounds"))
                 (t
-                 (let ((acc0 (make-cmdacc nil nil 0 nil (vec) (r/None) nil (r/None) (r/None) (r/None)
-                               (w/strpool-new (w/binfmtlimits-max-str-bytes lim)))))
-                   (match (walk-cmds s 32 (fx+ 32 szcmds) be lim 0 ncmds acc0)
-                     ((r/Err e) (r/Err e))
-                     ((r/Ok acc)
-                      (r/Ok (make-machofile hdr
-                              (w/list-to-vec (reverse (cmdacc-cmds acc)))
-                              (w/list-to-vec (reverse (cmdacc-segs acc)))
-                              (cmdacc-syms acc)
-                              (cmdacc-main acc)
-                              (w/list-to-vec (reverse (cmdacc-dylibs acc)))
-                              (cmdacc-uuid acc)
-                              (cmdacc-bver acc)
-                              (cmdacc-csig acc))))))))))))))
+                 (walk-cmds s hdr 32 (fx+ 32 szcmds) be lim 0 ncmds nil
+                   (make-cmdacc (cons 0 nil) (cons nil (vec)) (r/None) nil (r/None) (r/None) (r/None)
+                     (w/strpool-new (w/binfmtlimits-max-str-bytes lim))))))))))))
 
   ;; Parse a 64-bit Mach-O binary with default limits.
   (def macho-parse ((s str)) -> (r/Result MachoFile str)
@@ -522,12 +528,12 @@
            (fx= (fxand nty 14) 14)
            (fx> (len (machosym-name sym)) 0))))
 
-  ;; Collect defined non-STAB symbols into a list.
+  ;; Collect defined non-STAB symbols syms[0..i] into a list, last first so consing keeps wire order.
   (def- filter-macho-syms ((syms (vec MachoSym)) (i i64) (acc (list MachoSym))) -> (list MachoSym)
-    (if (fx>= i (len syms))
-      (reverse acc)
-      (let ((sym (at syms i)))
-        (filter-macho-syms syms (fx+ i 1) (if (macho-defined-sym? sym) (cons sym acc) acc)))))
+    (if (fx< i 0)
+      acc
+      (let ((sym (vec-ref syms i)))
+        (filter-macho-syms syms (fx- i 1) (if (macho-defined-sym? sym) (cons sym acc) acc)))))
 
   ;; Ordering comparator for Mach-O address index (ascending n_value, then index).
   (def- macho-sym-le? ((a MachoSym) (b MachoSym)) -> bool
@@ -537,7 +543,9 @@
 
   ;; Build an O(log N) address lookup index for Mach-O symbols.
   (def macho-build-addr-index ((mf MachoFile)) -> MachoAddrIndex
-    (make-machoaddrindex (w/list-to-vec (w/sort-list (filter-macho-syms (machofile-syms mf) 0 nil) macho-sym-le?))))
+    (let ((syms (machofile-syms mf)))
+      (make-machoaddrindex
+        (w/list-to-vec (w/sort-list (filter-macho-syms syms (fx- (vec-len syms) 1) nil) macho-sym-le?)))))
 
   ;; Binary search for the rightmost Mach-O symbol with n_value <= addr.
   (def- bsearch-macho-sym ((syms (vec MachoSym)) (addr int) (lo i64) (hi i64) (best i64)) -> i64

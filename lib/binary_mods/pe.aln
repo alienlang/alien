@@ -44,7 +44,7 @@
           PeAddrEntry make-peaddrentry peaddrentry-p
           peaddrentry-addr peaddrentry-name peaddrentry-kind
           PeAddrIndex make-peaddrindex peaddrindex-p peaddrindex-entries
-          pe-p coff-obj-p pe-parse pe-parse-opts pe-parse-coff-obj pe-parse-coff-obj-opts
+          pe-p coff-obj-p pe-parse pe-parse-opts pe-parse-coff-obj pe-parse-coff-obj-opts coff-names-repeat?
           pe-rva-to-offset pe-offset-to-rva pe-section-by-name pe-section-bytes
           pe-build-addr-index pe-addr-index-lookup pe-lookup-addr
           pe-machine-name pe-subsystem-name)
@@ -323,7 +323,7 @@
       (cond
         ((and obj? (fx>= off 0) (fx< st-off 0)) (r/Err "pe: long section name without a COFF string table"))
         ((or (fx< off 4) (fx< st-off 0)) (r/Ok (cons raw pool)))
-        (t (w/strpool-read-cstr pool s st-off st-end off max-str)))))
+        (t (w/strpool-read pool s st-off st-end off max-str t)))))
 
   ;; Parse 40-byte PE/COFF section headers i..cnt while threading StrPool for COFF long section names.
   (def- parse-secs-loop ((s str) (obj? bool) (lax? bool) (base i64) (st-off i64) (st-end i64) (syms (pair i64 i64)) (max-str i64)
@@ -352,12 +352,13 @@
              (parse-secs-loop s obj? lax? base st-off st-end syms max-str (fx+ i 1) cnt (cdr pr)
                (cons (make-pesection (car pr) vsz va rsz rptr (car rels) (cdr rels) chars) acc)))))))))
 
-  ;; Filter file-backed sections (raw-size > 0 and raw-ptr > 0) into a list.
+  ;; Filter file-backed sections (raw-size > 0 and raw-ptr > 0) of secs[0..i] into a list, last first so consing
+  ;; keeps table order.
   (def- collect-backed-secs ((secs (vec PeSection)) (i i64) (acc (list PeSection))) -> (list PeSection)
-    (if (fx>= i (len secs))
-      (reverse acc)
-      (let ((sc (at secs i)))
-        (collect-backed-secs secs (fx+ i 1)
+    (if (fx< i 0)
+      acc
+      (let ((sc (vec-ref secs i)))
+        (collect-backed-secs secs (fx- i 1)
           (if (and (fx> (pesection-raw-size sc) 0) (fx> (pesection-raw-ptr sc) 0)) (cons sc acc) acc)))))
 
   ;; Ordering comparator for PeRvaMap (virtual-address ascending).
@@ -392,7 +393,7 @@
 
   ;; Build an O(log S) RVA -> file offset lookup map over file-backed sections.
   (def pe-build-rva-map ((secs (vec PeSection))) -> PeRvaMap
-    (let ((sorted (w/list-to-vec (w/sort-list (collect-backed-secs secs 0 nil) sec-va-le?))))
+    (let ((sorted (w/list-to-vec (w/sort-list (collect-backed-secs secs (fx- (vec-len secs) 1) nil) sec-va-le?))))
       (make-pervamap sorted (build-rva-seg-tree sorted))))
 
   ;; Binary search for the rightmost section with virtual-address <= rva.
@@ -605,9 +606,9 @@
            (match (w/strpool-read-cstr-file pool s noff (len s) max-str)
              ((r/Err e) (r/Err e))
              ((r/Ok pr)
-              (let ((prev (get-or m oidx nil)))
+              (let ((prev (map-get m oidx)))
                 (build-exp-names s rmap names-off ords-off nfuncs (fx+ i 1) nnames max-str
-                  (cdr pr) (put m oidx (cons (car pr) prev)))))))))))
+                  (cdr pr) (map-put m oidx (cons (car pr) prev)))))))))))
 
   ;; Push one PeExportFn per alias name in wire order onto acc.
   (def- push-exp-aliases ((names (list str)) (ord i64) (frva i64) (fwd str) (acc (list PeExportFn))) -> (list PeExportFn)
@@ -625,7 +626,7 @@
       (let ((frva (bytes-u32-at s (fx+ funcs-off (fx* i 4)))))
         (if (fx= frva 0)
           (build-exp-fns s rmap funcs-off ord-base dir-rva dir-end nmap max-str (fx+ i 1) nfuncs pool acc)
-          (let ((nms (reverse (get-or nmap i nil)))
+          (let ((nms (reverse (map-get nmap i)))
                 (ord (fx+ ord-base i)))
             (if (and (fx>= frva dir-rva) (fx< frva dir-end))
               (let ((foff (pe-rva-map-lookup rmap frva)))
@@ -703,9 +704,20 @@
 
   ;; COFF Symbol Table parser (interned COFF string table)
 
-  ;; Walk primary 18-byte COFF symbols i..cnt, interning long names via StrPool and skipping auxiliary slots.
+  ;; False when the long-name offsets of the primary symbols in the next rem slots at p strictly ascend above prev, so
+  ;; no name repeats and none needs the cache. Tools that append names in symbol order write such tables.
+  (def coff-names-repeat? ((s str) (p i64) (rem i64) (prev i64)) -> bool
+    (if (fx<= rem 0)
+      nil
+      (let* ((long (fx= (bytes-u32-at s p) 0))
+             (off (if long (bytes-u32-at s (fx+ p 4)) prev))
+             (step (fx+ (byte s (fx+ p 17)) 1)))
+        (or (and long (fx<= off prev)) (coff-names-repeat? s (fx+ p (fx* step 18)) (fx- rem step) off)))))
+
+  ;; Walk primary 18-byte COFF symbols i..cnt, interning long names via StrPool (cached only when keep) and
+  ;; skipping auxiliary slots.
   (def- parse-coff-syms-loop ((s str) (base i64) (st-off i64) (st-end i64) (max-str i64)
-                              (i i64) (cnt i64) (pool w/StrPool) (acc (list PeCoffSym)))
+                              (i i64) (cnt i64) (keep bool) (pool w/StrPool) (acc (list PeCoffSym)))
     -> (r/Result (vec PeCoffSym) str)
     (if (fx>= i cnt)
       (r/Ok (w/list-to-vec (reverse acc)))
@@ -722,16 +734,16 @@
         (cond
           ((fx> next-i cnt) (r/Err "pe: COFF symbol auxiliary count exceeds symbol table"))
           ((not (fx= z 0))
-           (parse-coff-syms-loop s base st-off st-end max-str next-i cnt pool
+           (parse-coff-syms-loop s base st-off st-end max-str next-i cnt keep pool
              (cons (make-pecoffsym i (w/read-fixed-cstr s o 8) val sec-num styp scls naux) acc)))
           (t
            (let ((soff (bytes-u32-at s (fx+ o 4))))
              (if (or (fx< st-off 0) (fx< soff 4))
                (r/Err "pe: COFF long symbol name offset invalid")
-               (match (w/strpool-read-cstr pool s st-off st-end soff max-str)
+               (match (w/strpool-read pool s st-off st-end soff max-str keep)
                  ((r/Err e) (r/Err e))
                  ((r/Ok pr)
-                  (parse-coff-syms-loop s base st-off st-end max-str next-i cnt (cdr pr)
+                  (parse-coff-syms-loop s base st-off st-end max-str next-i cnt keep (cdr pr)
                     (cons (make-pecoffsym i (car pr) val sec-num styp scls naux) acc)))))))))))
 
   ;; Parse the COFF symbol table when symtab-ptr and num-syms are non-zero.
@@ -744,7 +756,9 @@
         ((fx> cnt (w/binfmtlimits-max-syms lim)) (r/Err "pe: COFF symbol count exceeds limit"))
         ((not (w/table-fits? ptr cnt 18 (len s))) (r/Err "pe: COFF symbol table out of bounds"))
         (t (parse-coff-syms-loop s ptr st-off st-end (w/binfmtlimits-max-str-len lim)
-             0 cnt (w/strpool-reset-cache pool) nil)))))
+             ;; A table with under 4 bytes per symbol holds few long names, so skip the scan.
+             0 cnt (or (fx< (fx- st-end st-off) (fx* cnt 4)) (coff-names-repeat? s ptr cnt 0))
+             (w/strpool-reset-cache pool) nil)))))
 
   ;; Top-level PE32/PE32+ and COFF .obj parsers
 
@@ -754,13 +768,12 @@
           (n (len s)))
       (if (fx< n 20)
         (r/Err "pe: truncated COFF object header")
-        (let* ((coff (parse-coff-hdr s 0))
-               (nsec (pecoffheader-num-sections coff))
-               (optsz (pecoffheader-opt-hdr-size coff)))
+        (let ((coff (parse-coff-hdr s 0))
+              (nsec (bytes-u16-at s 2)))
           (cond
-            ((not (known-coff-machine? (pecoffheader-machine coff)))
+            ((not (known-coff-machine? (bytes-u16-at s 0)))
              (r/Err "pe: unknown COFF machine type"))
-            ((not (fx= optsz 0)) (r/Err "pe: COFF .obj has non-zero optional header"))
+            ((not (fx= (bytes-u16-at s 16) 0)) (r/Err "pe: COFF .obj has non-zero optional header"))
             ((fx> nsec (w/binfmtlimits-max-shdrs lim)) (r/Err "pe: COFF section count exceeds limit"))
             ((not (w/table-fits? 20 nsec 40 n)) (r/Err "pe: COFF section header table out of bounds"))
             (t

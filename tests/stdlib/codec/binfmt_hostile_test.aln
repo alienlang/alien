@@ -549,9 +549,15 @@
          (opt (cat (le16 523) (rep-byte 0 106) (le32 16) (le32 va-base) (le32 40) (rep-byte 0 120))))
     (bytes-concat (list dos coff opt sh0 (rep-loop sh-tiny (fx- nsec 1)) pad-hdr sec0-data))))
 
+;; Prepend n empty section headers whose sh_name values are 65536 apart.
+(def- colliding-shdrs ((n i64) (acc (list str))) -> (list str)
+  (if (fx= n 0) acc (colliding-shdrs (fx- n 1) (cons (cat (le32 (fx* (fx- n 1) 65536)) (rep-byte 0 60)) acc))))
+
 ;; Run all H1-H5 & M3 amplification/complexity regressions under default BinfmtLimits.
 (def- test-review-bombs ((fails (list str))) -> (list str) (!io !try)
   (let* ((lim (w/binfmt-default-limits))
+         ;; e_shstrndx = 0, so sh_name is never checked against a string table.
+         (elf-col (cat (patch (patch (base-elf64) 40 (le64 64)) 60 (le16 65000)) (string-join (colliding-shdrs 65000 nil) "")))
          (cap-ms 1500000000)
          ;; H1: 16,384 ELF symbols pointing at one 16 KiB string + 400x1 MiB note dedup
          (elf-16k (build-elf-h1-syms 16384))
@@ -597,6 +603,8 @@
          (elf-ndup (build-elf-dup-notes 2000 8000))
          (elf-nsuf (build-elf-suffix-notes 1000 4000)))
     (->> fails
+      (must-ok-fast "elf 65k unnamed sections whose name offsets share low bits"
+        (lambda () -> bool (match (elf/elf-parse elf-col) ((r/Ok ef) (fx= (len (elf/elffile-shdrs ef)) 65000)) (_ nil))) cap-ms)
       (must-ok-fast "H1 elf 16k interned syms" (lambda () -> bool (r/ok-p (elf/elf-parse elf-16k))) cap-ms)
       (must-ok-fast "H1 elf 400x1MiB note dedup"
         (lambda () -> bool (match (elf/elf-parse elf-nt) ((r/Ok ef) (fx= (len (elf/elffile-notes ef)) 1)) (_ nil))) cap-ms)

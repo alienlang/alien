@@ -101,10 +101,10 @@
     (rcnt i64)
     (bud DwBudget))
 
-  ;; Result of parsing all units across .debug_line.
+  ;; Result of parsing all units across .debug_line: rows and the index of each unit's first row, both newest first.
   (struct UnitsRes
     (rows (list DwarfLineEntry))
-    (ranges (list DwarfLineRange))
+    (starts (list i64))
     (units i64))
 
   ;; Budgeted string readers and path pre-resolution with interning
@@ -678,7 +678,7 @@
                   (r/Ok (make-progstep hdr eend addr op-idx file line col is-stmt pro-end epi-beg
                           isa disc rows rcnt bud)))))))))))
 
-  ;; Handle multi-byte or cold standard opcodes (op in 1..op_base-1), returning updated state to exec-prog.
+  ;; Handle multi-byte or cold standard opcodes (op in 1..op_base-1 except 3), returning updated state to exec-prog.
   (def- exec-std-slow ((ctx LineCtx) (hdr LineHdr) (op i64) (p i64) (end i64) (addr int) (op-idx i64)
                        (file i64) (line i64) (col i64) (is-stmt bool) (pro-end bool) (epi-beg bool)
                        (isa i64) (disc i64) (rows (list DwarfLineEntry)) (rcnt i64) (bud DwBudget))
@@ -692,15 +692,6 @@
             (let ((ao (advance-pc-slow hdr addr op-idx (car pr))))
               (r/Ok (make-progstep hdr (cdr pr) (car ao) (cdr ao) file line col is-stmt pro-end epi-beg
                       isa disc rows rcnt bud))))))
-        ((3)
-         (bind (delta np err) (w/read-sleb128-values s p end)
-           (if (fx< np 0)
-             (r/Err err)
-             (let ((nl (+ line delta)))
-               (if (or (not (fixnump nl)) (not (line-in-range? nl)))
-                 (r/Err "dwarf: line number overflow")
-                 (r/Ok (make-progstep hdr np addr op-idx file (int nl) col is-stmt pro-end epi-beg
-                         isa disc rows rcnt bud)))))))
         ((4)
          (match (w/read-uleb128-u32 s p end)
            ((r/Err e) (r/Err e))
@@ -772,6 +763,9 @@
                                 file l2 col is-stmt nil pro-end epi-beg isa disc)))
                     (exec-prog ctx hdr np end (car ao) (cdr ao) file l2 col is-stmt nil nil isa 0
                       (cons row rows) (fx+ rcnt 1) bud)))))))
+          ;; DW_LNE_set_discriminator with a one-byte operand: bytes 0 2 4 disc.
+          ((and (fx= op 0) (fx<= (fx+ p 4) end) (fx= (fxand (bytes-u32-at s p) 2164260863) 262656))
+           (exec-prog ctx hdr (fx+ p 4) end addr op-idx file line col is-stmt pro-end epi-beg isa (byte s (fx+ p 3)) rows rcnt bud))
           ((fx= op 0)
            (match (exec-ext ctx hdr np end addr op-idx file line col is-stmt pro-end epi-beg isa disc rows rcnt bud)
              ((r/Err e) (r/Err e))
@@ -793,13 +787,14 @@
                   (a2 (if (and (fixnump addr) (fx< addr 576460752303423488))
                         (fx+ addr (fx* adv mi)) (+ addr (* adv mi)))))
              (exec-prog ctx hdr (fx+ np 1) end a2 0 file line col is-stmt pro-end epi-beg isa disc rows rcnt bud)))
-          ((and (fx= op 3) (fx< np end) (fx< (byte s np) 128))
-           (let* ((b (byte s np))
-                  (d (if (fx>= b 64) (fx- b 128) b))
-                  (l2 (fx+ line d)))
-             (if (line-in-range? l2)
-               (exec-prog ctx hdr (fx+ np 1) end addr op-idx file l2 col is-stmt pro-end epi-beg isa disc rows rcnt bud)
-               (r/Err "dwarf: line number overflow"))))
+          ((fx= op 3)
+           (bind (delta p2 err) (w/read-sleb128-values s np end)
+             (if (fx< p2 0)
+               (r/Err err)
+               (let ((l2 (+ line delta)))
+                 (if (and (fixnump l2) (line-in-range? l2))
+                   (exec-prog ctx hdr p2 end addr op-idx file l2 col is-stmt pro-end epi-beg isa disc rows rcnt bud)
+                   (r/Err "dwarf: line number overflow"))))))
           ((and (fx= op 4) (fx< np end) (fx< (byte s np) 128))
            (exec-prog ctx hdr (fx+ np 1) end addr op-idx (byte s np) line col is-stmt pro-end epi-beg isa disc rows rcnt bud))
           ((and (fx= op 5) (fx< np end) (fx< (byte s np) 128))
@@ -841,34 +836,32 @@
       ((fx= (byte s p) 0) (all-zeros? s (fx+ p 1) end))
       (t nil)))
 
-  ;; Emit ranges for adjacent rows in one CU, skipping pairs that cross a sequence boundary.
-  (def- build-cu-ranges ((xs (list DwarfLineEntry)) (acc (list DwarfLineRange)))
+  ;; Emit ranges for adjacent rows (i - 1, i), last pair first so consing keeps row order. Skips pairs that
+  ;; cross a sequence boundary or a unit boundary (i in starts, which is newest first and ends in 0).
+  (def- build-ranges ((rows (vec DwarfLineEntry)) (i i64) (starts (list i64)) (acc (list DwarfLineRange)))
     -> (list DwarfLineRange)
-    (if (or (null xs) (null (cdr xs)))
-      acc
-      (let* ((cur (car xs))
-             (tail (cdr xs))
-             (lo (dwarflineentry-addr cur))
-             (hi (dwarflineentry-addr (car tail))))
-        (build-cu-ranges tail
-          (if (and (not (dwarflineentry-end-seq cur)) (< lo hi))
-            (cons (make-dwarflinerange lo hi (dwarflineentry-file cur) (dwarflineentry-line cur)
-                    (dwarflineentry-column cur) (dwarflineentry-is-stmt cur)) acc)
-            acc)))))
-
-  ;; Prepend elements of xs onto tail (reversing xs onto tail).
-  (def- rev-prepend-rows ((xs (list DwarfLineEntry)) (tail (list DwarfLineEntry))) -> (list DwarfLineEntry)
-    (if (null xs) tail (rev-prepend-rows (cdr xs) (cons (car xs) tail))))
+    (cond
+      ((fx<= i 0) acc)
+      ((fx< i (car starts)) (build-ranges rows i (cdr starts) acc))
+      (t
+       (let* ((cur (vec-ref rows (fx- i 1)))
+              (lo (dwarflineentry-addr cur))
+              (hi (dwarflineentry-addr (vec-ref rows i))))
+         (build-ranges rows (fx- i 1) starts
+           (if (and (not (fx= i (car starts))) (not (dwarflineentry-end-seq cur)) (< lo hi))
+             (cons (make-dwarflinerange lo hi (dwarflineentry-file cur) (dwarflineentry-line cur)
+                     (dwarflineentry-column cur) (dwarflineentry-is-stmt cur)) acc)
+             acc))))))
 
   ;; Parse all contiguous .debug_line CU units starting at off, tolerating trailing zero padding after >= 1 CU.
   (def- parse-units ((ctx LineCtx) (off i64) (units i64) (rows (list DwarfLineEntry))
-                     (ranges (list DwarfLineRange)) (rcnt i64) (bud DwBudget)) -> (r/Result UnitsRes str)
+                     (starts (list i64)) (rcnt i64) (bud DwBudget)) -> (r/Result UnitsRes str)
     (let* ((dl (linectx-dl ctx))
            (n (len dl)))
       (cond
-        ((fx>= off n) (r/Ok (make-unitsres (reverse rows) (reverse ranges) units)))
+        ((fx>= off n) (r/Ok (make-unitsres rows starts units)))
         ((and (fx> units 0) (fx= (byte dl off) 0) (all-zeros? dl off n))
-         (r/Ok (make-unitsres (reverse rows) (reverse ranges) units)))
+         (r/Ok (make-unitsres rows starts units)))
         ((fx>= units (w/binfmtlimits-max-shdrs (linectx-lim ctx)))
          (r/Err "dwarf: compilation unit count exceeds limit"))
         (t
@@ -880,13 +873,11 @@
               (if (fx<= uend off)
                 (r/Err "dwarf: non-advancing unit")
                 (match (exec-prog ctx hdr (linehdr-prog-start hdr) uend 0 0 1 1 0 (linehdr-def-stmt hdr)
-                         nil nil 0 0 nil rcnt (cdr hpr))
+                         nil nil 0 0 rows rcnt (cdr hpr))
                   ((r/Err e) (r/Err e))
                   ((r/Ok pr)
-                   (let* ((cu-rows-fwd (reverse (progres-rows pr)))
-                          (ranges2 (build-cu-ranges cu-rows-fwd ranges))
-                          (rows2 (rev-prepend-rows cu-rows-fwd rows)))
-                     (parse-units ctx uend (fx+ units 1) rows2 ranges2 (progres-rcnt pr) (progres-bud pr)))))))))))))
+                   (parse-units ctx uend (fx+ units 1) (progres-rows pr) (cons rcnt starts)
+                     (progres-rcnt pr) (progres-bud pr))))))))))))
 
   ;; Ordering comparator for DwarfLineRange (ascending start, then ascending end).
   (def- range-le? ((a DwarfLineRange) (b DwarfLineRange)) -> bool
@@ -930,9 +921,11 @@
           (match (parse-units ctx 0 0 nil nil 0 bud)
             ((r/Err e) (r/Err e))
             ((r/Ok ures)
-             (let* ((ranges-vec (w/list-to-vec (w/sort-list (unitsres-ranges ures) range-le?)))
+             (let* ((rows (w/list-to-vec (reverse (unitsres-rows ures))))
+                    (ranges (build-ranges rows (fx- (vec-len rows) 1) (unitsres-starts ures) nil))
+                    (ranges-vec (w/list-to-vec (w/sort-list ranges range-le?)))
                     (max-ends (if (fx= (len ranges-vec) 0) (vec) (build-range-seg-tree ranges-vec))))
-               (r/Ok (make-dwarflinetable (w/list-to-vec (unitsres-rows ures)) ranges-vec max-ends
+               (r/Ok (make-dwarflinetable rows ranges-vec max-ends
                        (unitsres-units ures))))))))))
 
   ;; Parse a standalone .debug_line section without external string sections (DWARF 2/3/4/5).
@@ -972,7 +965,8 @@
         (let ((idx (bsearch-range ranges addr 0 n -1)))
           (if (fx< idx 0)
             (r/None)
-            (let ((j (seg-rightmost tree 1 0 cap idx addr)))
+            ;; Leaf idx is the rightmost candidate, so most lookups need no descent.
+            (let ((j (if (> (vec-ref tree (fx+ cap idx)) addr) idx (seg-rightmost tree 1 0 cap idx addr))))
               (if (or (fx< j 0) (fx>= j n))
                 (r/None)
                 (let ((rg (at ranges j)))

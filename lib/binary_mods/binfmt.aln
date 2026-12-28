@@ -514,14 +514,14 @@
         ((and (fx>= sh 0) (fx< sh (len shdrs))) (elf/elfshdr-name (at shdrs sh)))
         (else ""))))
 
-  ;; Append normalized ELF symbols from syms onto acc.
-  (def- norm-elf-syms ((syms (vec elf/ElfSym)) (shdrs (vec elf/ElfShdr)) (i i64) (n i64) (acc (list BinfmtSymbol)))
+  ;; Prepend normalized ELF symbols syms[0..i] onto acc in wire order.
+  (def- norm-elf-syms ((syms (vec elf/ElfSym)) (shdrs (vec elf/ElfShdr)) (i i64) (acc (list BinfmtSymbol)))
     -> (list BinfmtSymbol)
-    (if (fx>= i n)
+    (if (fx< i 0)
       acc
-      (let* ((sym (at syms i))
+      (let* ((sym (vec-ref syms i))
              (nm (elf/elfsym-name sym)))
-        (norm-elf-syms syms shdrs (fx+ i 1) n
+        (norm-elf-syms syms shdrs (fx- i 1)
           (if (fx> (len nm) 0)
             (cons (make-binfmtsymbol nm (elf/elfsym-value sym) (elf/elfsym-size sym)
                     (elf-sym-kind (elf/elfsym-type sym)) (elf-sym-bind (elf/elfsym-bind sym))
@@ -542,12 +542,12 @@
       acc
       (macho-sect-names-in secs (fx+ j 1) n (cons (macho/machosection64-sectname (at secs j)) acc))))
 
-  ;; Normalize Mach-O nlist_64 symbols into BinfmtSymbol records.
-  (def- norm-macho-syms ((syms (vec macho/MachoSym)) (snames (vec str)) (i i64) (n i64) (nsecs i64)
+  ;; Prepend normalized Mach-O nlist_64 symbols syms[0..i] onto acc in wire order.
+  (def- norm-macho-syms ((syms (vec macho/MachoSym)) (snames (vec str)) (i i64) (nsecs i64)
                          (acc (list BinfmtSymbol))) -> (list BinfmtSymbol)
-    (if (fx>= i n)
+    (if (fx< i 0)
       acc
-      (let* ((sym (at syms i))
+      (let* ((sym (vec-ref syms i))
              (nty (macho/machosym-n-type sym))
              (nm (macho/machosym-name sym)))
         (if (and (fx= (fxand nty 224) 0) (fx> (len nm) 0))
@@ -557,9 +557,9 @@
                         ((and (fx> ns 0) (fx<= ns nsecs)) (at snames (fx- ns 1)))
                         ((fx= (fxand nty 14) 0) "UND")
                         (t "ABS"))))
-            (norm-macho-syms syms snames (fx+ i 1) n nsecs
+            (norm-macho-syms syms snames (fx- i 1) nsecs
               (cons (make-binfmtsymbol nm (macho/machosym-n-value sym) 0 'other (if ext 'global 'local) sec) acc)))
-          (norm-macho-syms syms snames (fx+ i 1) n nsecs acc)))))
+          (norm-macho-syms syms snames (fx- i 1) nsecs acc)))))
 
   ;; Append PE export symbols onto acc (forwarders get addr 0 and kind 'forwarder).
   (def- norm-pe-exports ((exps (vec pe/PeExportFn)) (base int) (i i64) (n i64) (acc (list BinfmtSymbol)))
@@ -626,6 +626,13 @@
             (norm-coff-syms syms secs base (fx+ i 1) n nsecs
               (cons (make-binfmtsymbol nm addr 0 kind bind sec) acc)))))))
 
+  ;; Normalized symbols of one Mach-O image in wire order.
+  (def- macho-syms ((mf macho/MachoFile)) -> (vec BinfmtSymbol)
+    (let* ((segs (macho/machofile-segments mf))
+           (snames (macho-sect-names segs 0 (vec-len segs) nil))
+           (syms (macho/machofile-syms mf)))
+      (w/list-to-vec (norm-macho-syms syms snames (fx- (vec-len syms) 1) (vec-len snames) nil))))
+
   ;; Return normalized symbols across any supported binary format with default limits (see binfmt-symbols-opts).
   (def binfmt-symbols ((doc BinfmtDoc)) -> (vec BinfmtSymbol)
     (binfmt-symbols-opts doc (w/binfmt-default-limits)))
@@ -636,25 +643,11 @@
       ((BfElf ef _ _ _)
        (let* ((shdrs (elf/elffile-shdrs ef))
               (st (elf/elffile-symtab ef))
-              (nst (len st))
-              (ds (elf/elffile-dynsym ef))
-              (a2 (if (fx> nst 0)
-                    (norm-elf-syms st shdrs 0 nst nil)
-                    (norm-elf-syms ds shdrs 0 (len ds) nil))))
-         (w/list-to-vec (reverse a2))))
-      ((BfMacho mf _ _ _)
-       (let* ((segs (macho/machofile-segments mf))
-              (snames (macho-sect-names segs 0 (len segs) nil))
-              (syms (macho/machofile-syms mf)))
-         (w/list-to-vec (reverse (norm-macho-syms syms snames 0 (len syms) (len snames) nil)))))
+              (syms (if (fx> (vec-len st) 0) st (elf/elffile-dynsym ef))))
+         (w/list-to-vec (norm-elf-syms syms shdrs (fx- (vec-len syms) 1) nil))))
+      ((BfMacho mf _ _ _) (macho-syms mf))
       ((BfMachoFat _ slices)
-       (if (fx= (len slices) 0)
-         (vec)
-         (let* ((mf (at slices 0))
-                (segs (macho/machofile-segments mf))
-                (snames (macho-sect-names segs 0 (len segs) nil))
-                (syms (macho/machofile-syms mf)))
-           (w/list-to-vec (reverse (norm-macho-syms syms snames 0 (len syms) (len snames) nil))))))
+       (if (fx= (vec-len slices) 0) (vec) (macho-syms (vec-ref slices 0))))
       ((BfPe pf _)
        (let* ((base (match (pe/pefile-opt pf) ((r/None) 0) ((r/Some o) (pe/peoptheader-image-base o))))
               (csyms (pe/pefile-coff-syms pf))

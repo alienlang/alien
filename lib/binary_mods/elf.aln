@@ -242,6 +242,14 @@
 
   ;; Program header parser (ELF64 & ELF32)
 
+  ;; Unsigned header field: 8 bytes at o64 in ELF64 (is64), else 4 bytes at o32.
+  (def- xword ((s str) (is64 bool) (o64 i64) (o32 i64) (be bool)) -> int
+    (if is64 (w/u64-at s o64 be) (w/u32-at s o32 be)))
+
+  ;; Like xword for file offsets and sizes: -1 when an ELF64 field exceeds a fixnum.
+  (def- xword-fit ((s str) (is64 bool) (o64 i64) (o32 i64) (be bool)) -> i64
+    (if is64 (w/u64-fit-at s o64 be) (w/u32-at s o32 be)))
+
   ;; Parse one ELF64 or ELF32 program header at o and validate its file-backed extent.
   (def- parse-phdr-one ((s str) (o i64) (cls i64) (be bool)) -> (r/Result ElfPhdr str)
     (let ((n (len s)))
@@ -309,45 +317,40 @@
 
   ;; Section header parser (ELF64 & ELF32, interned .shstrtab)
 
-  ;; Read raw section header fields at o and resolve its interned name from pool.
-  (def- parse-shdr-one ((s str) (idx i64) (o i64) (cls i64) (be bool)
-                        (has-str bool) (st-off i64) (st-end i64) (max-str i64) (pool w/StrPool))
-    -> (r/Result (pair ElfShdr w/StrPool) str)
-    (let* ((n (len s))
-           (noff (w/u32-at s o be))
-           (typ (w/u32-at s (fx+ o 4) be))
-           (flg (if (fx= cls 2) (w/u64-at s (fx+ o 8) be) (w/u32-at s (fx+ o 8) be)))
-           (addr (if (fx= cls 2) (w/u64-at s (fx+ o 16) be) (w/u32-at s (fx+ o 12) be)))
-           (off (if (fx= cls 2) (w/u64-fit-at s (fx+ o 24) be) (w/u32-at s (fx+ o 16) be)))
-           (sz (if (fx= cls 2) (w/u64-at s (fx+ o 32) be) (w/u32-at s (fx+ o 20) be)))
-           (lnk (if (fx= cls 2) (w/u32-at s (fx+ o 40) be) (w/u32-at s (fx+ o 24) be)))
-           (inf (if (fx= cls 2) (w/u32-at s (fx+ o 44) be) (w/u32-at s (fx+ o 28) be)))
-           (aln (if (fx= cls 2) (w/u64-at s (fx+ o 48) be) (w/u32-at s (fx+ o 32) be)))
-           (esz (if (fx= cls 2) (w/u64-fit-at s (fx+ o 56) be) (w/u32-at s (fx+ o 36) be)))
-           (file-backed (not (or (fx= typ 0) (fx= typ 8)))))
-      (cond
-        ((or (fx< off 0) (fx< esz 0)) (r/Err "elf: section offset or entsize exceeds fixnum"))
-        ((and file-backed (or (not (fixnump sz)) (not (w/fits? off sz n))))
-         (r/Err "elf: section file span out of bounds"))
-        ((not has-str) (r/Ok (cons (make-elfshdr idx noff "" typ flg addr off sz lnk inf aln esz) pool)))
-        (t
-         (match (w/strpool-read-cstr pool s st-off st-end noff max-str)
-           ((r/Err e) (r/Err e))
-           ((r/Ok pr)
-            (r/Ok (cons (make-elfshdr idx noff (car pr) typ flg addr off sz lnk inf aln esz) (cdr pr)))))))))
-
-  ;; Parse section headers i..num into a vector while threading StrPool.
-  (def- parse-shdrs-loop ((s str) (base i64) (ent i64) (i i64) (num i64) (cls i64) (be bool)
-                          (has-str bool) (st-off i64) (st-end i64) (max-str i64)
-                          (pool w/StrPool) (acc (list ElfShdr)))
+  ;; Fill the bounded section vector in wire order, finding repeated names in idx. Without .shstrtab, st-off is negative
+  ;; and idx stays empty, since unchecked name offsets could all share one chain.
+  (def- parse-shdrs-loop ((s str) (base i64) (ent i64) (i i64) (is64 bool) (be bool)
+                          (st-off i64) (st-end i64) (max-str i64) (idx (!vec i64))
+                          (pool w/StrPool) (out (!vec ElfShdr)))
     -> (r/Result (pair (vec ElfShdr) w/StrPool) str)
-    (if (fx>= i num)
-      (r/Ok (cons (w/list-to-vec (reverse acc)) pool))
-      (match (parse-shdr-one s i (fx+ base (fx* i ent)) cls be has-str st-off st-end max-str pool)
-        ((r/Err e) (r/Err e))
-        ((r/Ok pr)
-         (parse-shdrs-loop s base ent (fx+ i 1) num cls be has-str st-off st-end max-str
-           (cdr pr) (cons (car pr) acc))))))
+    (if (fx>= i (vec-len out))
+      (r/Ok (cons out pool))
+      (let* ((o (fx+ base (fx* i ent)))
+             (noff (w/u32-at s o be))
+             (typ (w/u32-at s (fx+ o 4) be))
+             (flg (xword s is64 (fx+ o 8) (fx+ o 8) be))
+             (addr (xword s is64 (fx+ o 16) (fx+ o 12) be))
+             (off (xword-fit s is64 (fx+ o 24) (fx+ o 16) be))
+             (sz (xword s is64 (fx+ o 32) (fx+ o 20) be))
+             (lnk (w/u32-at s (fx+ o (if is64 40 24)) be))
+             (inf (w/u32-at s (fx+ o (if is64 44 28)) be))
+             (aln (xword s is64 (fx+ o 48) (fx+ o 32) be))
+             (esz (xword-fit s is64 (fx+ o 56) (fx+ o 36) be))
+             (j (w/name-find idx noff)))
+        (cond
+          ((or (fx< off 0) (fx< esz 0)) (r/Err "elf: section offset or entsize exceeds fixnum"))
+          ((and (not (or (fx= typ 0) (fx= typ 8))) (or (not (fixnump sz)) (not (w/fits? off sz (string-length s)))))
+           (r/Err "elf: section file span out of bounds"))
+          (t
+           (match (cond
+                    ((fx>= j 0) (r/Ok (cons (elfshdr-name (vec-ref out j)) pool)))
+                    ((fx< st-off 0) (r/Ok (cons "" pool)))
+                    (t (w/strpool-read pool s st-off st-end noff max-str nil)))
+             ((r/Err e) (r/Err e))
+             ((r/Ok pr)
+              (parse-shdrs-loop s base ent (fx+ i 1) is64 be st-off st-end max-str
+                (if (and (fx< j 0) (fx>= st-off 0)) (w/name-add idx noff i) idx) (cdr pr)
+                (vec-set out i (make-elfshdr i noff (car pr) typ flg addr off sz lnk inf aln esz))))))))))
 
   ;; Locate and validate the .shstrtab span as (off . end), or (-1 . 0) when e_shstrndx == 0.
   (def- shstrtab-span ((s str) (eh ElfEhdr)) -> (r/Result (pair i64 i64) str)
@@ -360,8 +363,8 @@
         ((or (fx< idx 0) (fx>= idx num)) (r/Err "elf: e_shstrndx out of range"))
         (t
          (let* ((o (fx+ (elfehdr-shoff eh) (fx* idx (elfehdr-shentsize eh))))
-                (off (if (fx= cls 2) (w/u64-fit-at s (fx+ o 24) be) (w/u32-at s (fx+ o 16) be)))
-                (sz (if (fx= cls 2) (w/u64-fit-at s (fx+ o 32) be) (w/u32-at s (fx+ o 20) be))))
+                (off (xword-fit s (fx= cls 2) (fx+ o 24) (fx+ o 16) be))
+                (sz (xword-fit s (fx= cls 2) (fx+ o 32) (fx+ o 20) be)))
            (if (or (fx< off 0) (fx< sz 0) (not (w/fits? off sz (len s))))
              (r/Err "elf: .shstrtab out of bounds")
              (r/Ok (cons off (fx+ off sz)))))))))
@@ -384,10 +387,12 @@
            ((r/Err e) (r/Err e))
            ((r/Ok sp)
             (let ((st-off (car sp))
-                  (st-end (cdr sp)))
-              (parse-shdrs-loop s off ent 0 num cls (fx= (elfehdr-data eh) 2)
-                (fx>= st-off 0) (if (fx>= st-off 0) st-off 0) st-end (w/binfmtlimits-max-str-len lim)
-                (w/strpool-reset-cache pool) nil))))))))
+                  (st-end (cdr sp))
+                  (be (fx= (elfehdr-data eh) 2)))
+              (parse-shdrs-loop s off ent 0 (fx= cls 2) be
+                st-off st-end (w/binfmtlimits-max-str-len lim)
+                (w/name-index (if (fx< st-off 0) 0 num)) (w/strpool-reset-cache pool)
+                (vec-make num (make-elfshdr 0 0 "" 0 0 0 0 0 0 0 0 0))))))))))
 
   ;; Symbol table parser (.symtab & .dynsym with SHT_SYMTAB_SHNDX & StrPool)
 
@@ -400,37 +405,41 @@
           (r/Some sh)
           (find-xshndx shdrs sym-shidx (fx+ i 1))))))
 
-  ;; Fill the bounded symbol vector in wire order with per-table string interning.
-  (def- parse-symtab-loop ((s str) (base i64) (ent i64) (i i64) (cnt i64) (be bool)
-                           (st-off i64) (st-end i64) (has-x bool) (xoff i64) (max-str i64)
+  ;; Fill the bounded symbol vector in wire order, finding repeated names in the string pool (all) or in idx.
+  (def- parse-symtab-loop ((s str) (base i64) (i i64) (cnt i64) (be bool)
+                           (st-off i64) (st-end i64) (xoff i64) (max-str i64) (all bool) (idx (!vec i64))
                            (pool w/StrPool) (out (!vec ElfSym)))
     -> (r/Result (pair (vec ElfSym) w/StrPool) str)
     (if (fx>= i cnt)
       (r/Ok (cons out pool))
-      (let* ((o (fx+ base (fx* i ent)))
-             (noff (if be (bytes-u32be-at s o) (bytes-u32-at s o)))
+      (let* ((o (fx+ base (fx* i 24)))
+             (noff (w/u32-at s o be))
              (meta (bytes-u32-at s (fx+ o 4)))
              (info (fxand meta 255))
              (other (fxand (fxshr meta 8) 255))
              (raw-sh (if be (fxor (fxand (fxshr meta 8) 65280) (fxshr meta 24)) (fxshr meta 16)))
              (val (w/u64-at s (fx+ o 8) be))
-             (sz (w/u64-at s (fx+ o 16) be)))
-        (if (and (fx= raw-sh 65535) (not has-x))
+             (sz (w/u64-at s (fx+ o 16) be))
+             (ext (fx= raw-sh 65535)))
+        (if (and ext (fx< xoff 0))
           (r/Err "elf: SHN_XINDEX without matching SHT_SYMTAB_SHNDX")
-          (let* ((shndx (if (fx= raw-sh 65535) (w/u32-at s (fx+ xoff (fx* i 4)) be) raw-sh))
-                 (spec (and (not (fx= raw-sh 65535)) (or (fx= raw-sh 0) (fx>= raw-sh 65280))))
-                 (hit (if (fx= noff 0)
-                        (if (fx= st-off st-end) "" nil)
-                        (get (w/strpool-cache pool) noff))))
+          (let* ((shndx (if ext (w/u32-at s (fx+ xoff (fx* i 4)) be) raw-sh))
+                 (spec (and (not ext) (or (fx= raw-sh 0) (fx>= raw-sh 65280))))
+                 (hit (if all
+                        (if (fx= noff 0)
+                          (if (or (fx= st-off st-end) (fx= (byte s st-off) 0)) "" nil)
+                          (map-get (w/strpool-cache pool) noff))
+                        (let ((j (w/name-find idx noff))) (if (fx< j 0) nil (elfsym-name (vec-ref out j)))))))
             (if (not (null hit))
-              (parse-symtab-loop s base ent (fx+ i 1) cnt be st-off st-end has-x xoff max-str pool
+              (parse-symtab-loop s base (fx+ i 1) cnt be st-off st-end xoff max-str all idx pool
                 (vec-set out i (make-elfsym i noff hit info (fxshr info 4) (fxand info 15) other shndx spec val sz)))
-              (match (w/strpool-read-cstr pool s st-off st-end noff max-str)
+              (match (w/strpool-read pool s st-off st-end noff max-str all)
                 ((r/Err e) (r/Err e))
                 ((r/Ok pr)
-                 (parse-symtab-loop s base ent (fx+ i 1) cnt be st-off st-end has-x xoff max-str (cdr pr)
+                 (parse-symtab-loop s base (fx+ i 1) cnt be st-off st-end xoff max-str all
+                   (if all idx (w/name-add idx noff i)) (cdr pr)
                    (vec-set out i (make-elfsym i noff (car pr) info (fxshr info 4) (fxand info 15) other
-                           shndx spec val sz)))))))))))
+                                    shndx spec val sz)))))))))))
 
   ;; Narrow an exact integer x to a non-negative 61-bit fixnum, or -1 if negative or outside fixnum range.
   (def- fit-i64 ((x int)) -> i64
@@ -443,11 +452,20 @@
       (fit-i64 (elfshdr-size sh))))
 
   ;; Allocate the symbol vector after the clamped count and both table extents have been checked.
-  (def- parse-symtab ((s str) (off i64) (ent i64) (cnt i64) (be bool)
-                     (st-off i64) (st-end i64) (has-x bool) (xoff i64) (max-str i64) (pool w/StrPool))
+  (def- parse-symtab ((s str) (off i64) (cnt i64) (be bool)
+                     (st-off i64) (st-end i64) (xoff i64) (max-str i64) (pool w/StrPool))
     -> (r/Result (pair (vec ElfSym) w/StrPool) str)
-    (parse-symtab-loop s off ent 0 cnt be st-off st-end has-x xoff max-str pool
-      (vec-make cnt (make-elfsym 0 0 "" 0 0 0 0 0 nil 0 0))))
+    ;; With under 4 table bytes per symbol, names usually repeat or are empty, which the pool handles faster than idx.
+    (let ((all (fx< (fx- st-end st-off) (fx* cnt 4))))
+      (parse-symtab-loop s off 0 cnt be st-off st-end xoff max-str all
+        (w/name-index (if all 0 cnt)) pool
+        (vec-make cnt (make-elfsym 0 0 "" 0 0 0 0 0 nil 0 0)))))
+
+  ;; File offset of extended index section xsh when it covers cnt symbols, else -2.
+  (def- xshndx-offset ((xsh ElfShdr) (cnt i64)) -> i64
+    (let ((xoff (elfshdr-offset xsh))
+          (xsz (shdr-file-size xsh)))
+      (if (or (fx< xsz 0) (not (fx= (elfshdr-entsize xsh) 4)) (not (w/table-fits? xoff cnt 4 (fx+ xoff xsz)))) -2 xoff)))
 
   ;; Validate and parse one ELF64 SHT_SYMTAB or SHT_DYNSYM section, returning (syms . updated-pool).
   (def- parse-sym-section ((s str) (shdrs (vec ElfShdr)) (sh ElfShdr) (be bool) (budget i64)
@@ -475,39 +493,31 @@
              ((or (fx< st-sz 0) (not (w/fits? st-off st-sz (len s))))
               (r/Err "elf: symbol string table out of bounds"))
              (t
-              (match (find-xshndx shdrs (elfshdr-index sh) 0)
-                ((r/None)
-                 (parse-symtab s off ent cnt be st-off (fx+ st-off st-sz) nil 0 max-str p0))
-                ((r/Some xsh)
-                 (let ((xoff (elfshdr-offset xsh))
-                       (xsz (shdr-file-size xsh))
-                       (xent (elfshdr-entsize xsh)))
-                   (if (or (fx< xsz 0) (not (fx= xent 4)) (not (w/table-fits? xoff cnt 4 (fx+ xoff xsz))))
-                     (r/Err "elf: SHT_SYMTAB_SHNDX table truncated or invalid")
-                     (parse-symtab s off ent cnt be st-off (fx+ st-off st-sz) t xoff max-str p0))))))))))))
+              (let ((xoff (match (find-xshndx shdrs (elfshdr-index sh) 0)
+                            ((r/None) -1)
+                            ((r/Some xsh) (xshndx-offset xsh cnt)))))
+                (if (fx< xoff -1)
+                  (r/Err "elf: SHT_SYMTAB_SHNDX table truncated or invalid")
+                  (parse-symtab s off cnt be st-off (fx+ st-off st-sz) xoff max-str p0))))))))))
 
   ;; Scan section headers for SHT_SYMTAB (type 2) and SHT_DYNSYM (type 11) and parse both under max-syms & StrPool.
   (def- parse-all-syms ((s str) (shdrs (vec ElfShdr)) (be bool) (lim w/BinfmtLimits)
                         (i i64) (symtab (vec ElfSym)) (dynsym (vec ElfSym)) (used i64) (pool w/StrPool))
     -> (r/Result SymRes str)
-    (if (fx>= i (len shdrs))
+    (if (fx>= i (vec-len shdrs))
       (r/Ok (make-symres symtab dynsym pool))
-      (let* ((sh (at shdrs i))
+      (let* ((sh (vec-ref shdrs i))
              (typ (elfshdr-type sh))
-             (rem (fx- (w/binfmtlimits-max-syms lim) used))
-             (ms (w/binfmtlimits-max-str-len lim)))
-        (cond
-          ((and (fx= typ 2) (fx= (len symtab) 0))
-           (match (parse-sym-section s shdrs sh be rem ms pool)
-             ((r/Err e) (r/Err e))
-             ((r/Ok pr)
-              (parse-all-syms s shdrs be lim (fx+ i 1) (car pr) dynsym (fx+ used (len (car pr))) (cdr pr)))))
-          ((and (fx= typ 11) (fx= (len dynsym) 0))
-           (match (parse-sym-section s shdrs sh be rem ms pool)
-             ((r/Err e) (r/Err e))
-             ((r/Ok pr)
-              (parse-all-syms s shdrs be lim (fx+ i 1) symtab (car pr) (fx+ used (len (car pr))) (cdr pr)))))
-          (t (parse-all-syms s shdrs be lim (fx+ i 1) symtab dynsym used pool))))))
+             (stat (fx= typ 2)))
+        (if (and (or stat (fx= typ 11)) (fx= (vec-len (if stat symtab dynsym)) 0))
+          (match (parse-sym-section s shdrs sh be (fx- (w/binfmtlimits-max-syms lim) used)
+                   (w/binfmtlimits-max-str-len lim) pool)
+            ((r/Err e) (r/Err e))
+            ((r/Ok pr)
+             (let ((syms (car pr)))
+               (parse-all-syms s shdrs be lim (fx+ i 1) (if stat syms symtab) (if stat dynsym syms)
+                 (fx+ used (vec-len syms)) (cdr pr)))))
+          (parse-all-syms s shdrs be lim (fx+ i 1) symtab dynsym used pool)))))
 
   ;; Relocation parser (SHT_RELA and SHT_REL)
 
@@ -582,17 +592,17 @@
 
   ;; Scan PT_LOAD program headers for the segment containing va.
   (def- vaddr-to-off-loop ((phdrs (vec ElfPhdr)) (va int) (i i64)) -> i64
-    (if (fx>= i (len phdrs))
+    (if (fx>= i (vec-len phdrs))
       -1
-      (let ((ph (at phdrs i)))
-        (if (and (fx= (elfphdr-type ph) 1) (>= va (elfphdr-vaddr ph)) (< (- va (elfphdr-vaddr ph)) (elfphdr-filesz ph)))
-          (let ((delta (fit-i64 (- va (elfphdr-vaddr ph)))))
-            (if (fx< delta 0) -1 (fx+ (elfphdr-offset ph) delta)))
+      (let* ((ph (vec-ref phdrs i))
+             (delta (- va (elfphdr-vaddr ph))))
+        (if (and (fx= (elfphdr-type ph) 1) (fixnump delta) (fx>= delta 0) (fx< delta (elfphdr-filesz ph)))
+          (fx+ (elfphdr-offset ph) delta)
           (vaddr-to-off-loop phdrs va (fx+ i 1))))))
 
   ;; True when dynamic tag d_tag carries an offset into DT_STRTAB (.dynstr).
   (def- dyn-str-tag? ((tag int)) -> bool
-    (or (= tag 1) (= tag 14) (= tag 15) (= tag 29)))
+    (and (fixnump tag) (case tag ((1 14 15 29) t) (else nil))))
 
   ;; First pass over PT_DYNAMIC entries to discover DT_STRTAB (5) and DT_STRSZ (10) when no section headers exist.
   (def- scan-dyn-strtab ((s str) (off i64) (end i64) (be bool) (cap i64) (cnt i64)
@@ -623,7 +633,7 @@
             (let ((sv-off (fit-i64 val)))
               (if (fx< sv-off 0)
                 (r/Err "elf: dynamic string offset out of bounds")
-                (match (w/strpool-read-cstr pool s st-off st-end sv-off max-str)
+                (match (w/strpool-read pool s st-off st-end sv-off max-str t)
                   ((r/Err e) (r/Err e))
                   ((r/Ok pr)
                    (parse-dyn-loop s (fx+ off 16) end be has-st st-off st-end max-str cap (fx+ cnt 1) (cdr pr)
@@ -632,12 +642,12 @@
             (parse-dyn-loop s (fx+ off 16) end be has-st st-off st-end max-str cap (fx+ cnt 1) pool
               (cons (make-elfdyn tag val "") acc))))))))
 
-  ;; Locate SHT_DYNAMIC (type 6) section, or None.
-  (def- find-dyn-shdr ((shdrs (vec ElfShdr)) (i i64)) -> (r/Option ElfShdr)
+  ;; Index of the first section header of type typ, or -1.
+  (def- find-shdr-type ((shdrs (vec ElfShdr)) (typ i64) (i i64)) -> i64
     (cond
-      ((fx>= i (len shdrs)) (r/None))
-      ((fx= (elfshdr-type (at shdrs i)) 6) (r/Some (at shdrs i)))
-      (t (find-dyn-shdr shdrs (fx+ i 1)))))
+      ((fx>= i (vec-len shdrs)) -1)
+      ((fx= (elfshdr-type (vec-ref shdrs i)) typ) i)
+      (t (find-shdr-type shdrs typ (fx+ i 1)))))
 
   ;; Locate PT_DYNAMIC (type 2) program header, or None.
   (def- find-dyn-phdr ((phdrs (vec ElfPhdr)) (i i64)) -> (r/Option ElfPhdr)
@@ -651,36 +661,36 @@
                        (pool w/StrPool)) -> (r/Result (pair (vec ElfDyn) w/StrPool) str)
     (let ((cap (w/binfmtlimits-max-imports lim))
           (ms (w/binfmtlimits-max-str-len lim))
-          (p0 (w/strpool-reset-cache pool)))
-      (match (find-dyn-shdr shdrs 0)
-        ((r/Some dsh)
-         (let* ((doff (elfshdr-offset dsh))
-                (dsz (shdr-file-size dsh))
-                (lnk (elfshdr-link dsh)))
-           (cond
-             ((fx< dsz 0) (r/Err "elf: .dynamic section has invalid size"))
-             ((and (fx>= lnk 0) (fx< lnk (len shdrs)))
-              (let* ((st (at shdrs lnk))
-                     (stoff (elfshdr-offset st))
-                     (stsz (shdr-file-size st)))
-                (if (or (fx< stsz 0) (not (w/fits? stoff stsz (len s))))
-                  (r/Err "elf: .dynamic linked string table out of bounds")
-                  (parse-dyn-loop s doff (fx+ doff dsz) be t stoff (fx+ stoff stsz) ms cap 0 p0 nil))))
-             (t (parse-dyn-loop s doff (fx+ doff dsz) be nil 0 0 ms cap 0 p0 nil)))))
-        ((r/None)
-         (match (find-dyn-phdr phdrs 0)
-           ((r/None) (r/Ok (cons (vec) p0)))
-           ((r/Some dph)
-            (let* ((doff (elfphdr-offset dph))
-                   (dend (fx+ doff (elfphdr-filesz dph)))
-                   (stinfo (scan-dyn-strtab s doff dend be cap 0 0 0 nil))
-                   (has-va (dynstrinfo-has-va stinfo))
-                   (st-va (dynstrinfo-str-va stinfo))
-                   (st-sz (dynstrinfo-str-sz stinfo))
-                   (st-off (if has-va (elf-vaddr-to-offset phdrs st-va) -1))
-                   (has-st (and has-va (fx>= st-off 0) (fx> st-sz 0) (w/fits? st-off st-sz (len s)))))
-              (parse-dyn-loop s doff dend be has-st (if has-st st-off 0) (if has-st (fx+ st-off st-sz) 0)
-                ms cap 0 p0 nil))))))))
+          (p0 (w/strpool-reset-cache pool))
+          (di (find-shdr-type shdrs 6 0)))
+      (if (fx>= di 0)
+        (let* ((dsh (vec-ref shdrs di))
+               (doff (elfshdr-offset dsh))
+               (dsz (shdr-file-size dsh))
+               (lnk (elfshdr-link dsh)))
+          (cond
+            ((fx< dsz 0) (r/Err "elf: .dynamic section has invalid size"))
+            ((and (fx>= lnk 0) (fx< lnk (len shdrs)))
+             (let* ((st (at shdrs lnk))
+                    (stoff (elfshdr-offset st))
+                    (stsz (shdr-file-size st)))
+               (if (or (fx< stsz 0) (not (w/fits? stoff stsz (len s))))
+                 (r/Err "elf: .dynamic linked string table out of bounds")
+                 (parse-dyn-loop s doff (fx+ doff dsz) be t stoff (fx+ stoff stsz) ms cap 0 p0 nil))))
+            (t (parse-dyn-loop s doff (fx+ doff dsz) be nil 0 0 ms cap 0 p0 nil))))
+        (match (find-dyn-phdr phdrs 0)
+          ((r/None) (r/Ok (cons (vec) p0)))
+          ((r/Some dph)
+           (let* ((doff (elfphdr-offset dph))
+                  (dend (fx+ doff (elfphdr-filesz dph)))
+                  (stinfo (scan-dyn-strtab s doff dend be cap 0 0 0 nil))
+                  (has-va (dynstrinfo-has-va stinfo))
+                  (st-va (dynstrinfo-str-va stinfo))
+                  (st-sz (dynstrinfo-str-sz stinfo))
+                  (st-off (if has-va (elf-vaddr-to-offset phdrs st-va) -1))
+                  (has-st (and has-va (fx>= st-off 0) (fx> st-sz 0) (w/fits? st-off st-sz (len s)))))
+             (parse-dyn-loop s doff dend be has-st (if has-st st-off 0) (if has-st (fx+ st-off st-sz) 0)
+               ms cap 0 p0 nil)))))))
 
   ;; ELF note parser (deduplicated SHT_NOTE / PT_NOTE, lazy desc & hex)
 
@@ -812,18 +822,11 @@
               ((r/Ok na2) (parse-phdr-notes s phdrs be lim (fx+ i 1) na2))))
           (parse-phdr-notes s phdrs be lim (fx+ i 1) na)))))
 
-  ;; True when any section header has type SHT_NOTE (7).
-  (def- has-note-shdr? ((shdrs (vec ElfShdr)) (i i64)) -> bool
-    (cond
-      ((fx>= i (len shdrs)) nil)
-      ((fx= (elfshdr-type (at shdrs i)) 7) t)
-      (t (has-note-shdr? shdrs (fx+ i 1)))))
-
   ;; Parse all notes from SHT_NOTE (preferred) or PT_NOTE fallback under pool.
   (def- parse-notes ((s str) (phdrs (vec ElfPhdr)) (shdrs (vec ElfShdr)) (be bool)
                      (lim w/BinfmtLimits) (pool w/StrPool)) -> (r/Result (vec ElfNote) str)
     (let ((na0 (make-noteacc nil 0 0 (map) (map) (w/strpool-reset-cache pool))))
-      (if (has-note-shdr? shdrs 0)
+      (if (fx>= (find-shdr-type shdrs 7 0) 0)
         (parse-shdr-notes s shdrs be lim 0 na0)
         (parse-phdr-notes s phdrs be lim 0 na0))))
 
@@ -850,6 +853,10 @@
                  ((r/Ok notes)
                   (r/Ok (make-elffile eh phdrs shdrs symtab dynsym relas (car dpr) notes interp))))))))))))
 
+  ;; Add the error of an optional table, if any, to the newest-first warnings.
+  (def- (add-warn a) ((res (r/Result a str)) (warns (list str))) -> (list str)
+    (match res ((r/Ok _) warns) ((r/Err e) (cons e warns))))
+
   ;; Leniently parse ELF64 optional tables (relocations, dynamic, notes) while keeping symbols strict.
   (def- parse-elf64-lenient ((s str) (eh ElfEhdr) (phdrs (vec ElfPhdr)) (shdrs (vec ElfShdr))
                              (interp (r/Option str)) (be bool) (lim w/BinfmtLimits)
@@ -862,14 +869,14 @@
               (p1 (symres-pool sr))
               (r-res (parse-all-relas s shdrs be lim symtab dynsym 0 0 nil))
               (relas (match r-res ((r/Ok v) v) ((r/Err _) (vec))))
-              (w1 (match r-res ((r/Ok _) warns) ((r/Err e) (cons e warns))))
+              (w1 (add-warn r-res warns))
               (d-res (parse-dynamic s phdrs shdrs be lim p1))
               (dyns (match d-res ((r/Ok pr) (car pr)) ((r/Err _) (vec))))
               (p2 (match d-res ((r/Ok pr) (cdr pr)) ((r/Err _) p1)))
-              (w2 (match d-res ((r/Ok _) w1) ((r/Err e) (cons e w1))))
+              (w2 (add-warn d-res w1))
               (n-res (parse-notes s phdrs shdrs be lim p2))
               (notes (match n-res ((r/Ok v) v) ((r/Err _) (vec))))
-              (w3 (match n-res ((r/Ok _) w2) ((r/Err e) (cons e w2)))))
+              (w3 (add-warn n-res w2)))
          (r/Ok (cons (make-elffile eh phdrs shdrs symtab dynsym relas dyns notes interp) (reverse w3)))))))
 
   ;; Strictly parse an ELF64 (or ELF32 header/phdr/shdr) image under explicit BinfmtLimits.
@@ -915,7 +922,7 @@
                 ((r/Ok spr)
                  (let* ((ires (parse-interp s phdrs 0 (w/binfmtlimits-max-str-len lim)))
                         (interp (match ires ((r/Ok o) o) ((r/Err _) (r/None))))
-                        (w0 (match ires ((r/Ok _) nil) ((r/Err e) (list e)))))
+                        (w0 (add-warn ires nil)))
                    (if is64
                      (parse-elf64-lenient s eh phdrs (car spr) interp be lim (cdr spr) w0)
                      (r/Ok (cons (make-elffile eh phdrs (car spr) (vec) (vec) (vec) (vec) (vec) interp) w0)))))))))))))
@@ -1167,12 +1174,12 @@
            (fx> (len (elfsym-name sym)) 0)
            (not (mapping-sym? mach sym)))))
 
-  ;; Collect addressable symbols from syms into a list.
+  ;; Collect addressable symbols syms[0..i] into a list, last first so consing keeps wire order.
   (def- filter-addr-syms ((mach i64) (syms (vec ElfSym)) (i i64) (acc (list ElfSym))) -> (list ElfSym)
-    (if (fx>= i (len syms))
-      (reverse acc)
-      (let ((s (at syms i)))
-        (filter-addr-syms mach syms (fx+ i 1) (if (addressable-sym? mach s) (cons s acc) acc)))))
+    (if (fx< i 0)
+      acc
+      (let ((s (vec-ref syms i)))
+        (filter-addr-syms mach syms (fx- i 1) (if (addressable-sym? mach s) (cons s acc) acc)))))
 
   ;; Priority rank of symbol type at equal address (higher sorts further right so bsearch hits it first).
   (def- sym-type-rank ((sym ElfSym)) -> i64
@@ -1213,7 +1220,7 @@
 
   ;; Build an O(log N) address lookup index from an explicit symbol vector with architecture-aware mapping filtering.
   (def elf-build-sym-index-arch ((mach i64) (syms (vec ElfSym))) -> ElfAddrIndex
-    (let ((sorted (w/list-to-vec (w/sort-list (filter-addr-syms mach syms 0 nil) sym-addr-le?))))
+    (let ((sorted (w/list-to-vec (w/sort-list (filter-addr-syms mach syms (fx- (vec-len syms) 1) nil) sym-addr-le?))))
       (make-elfaddrindex sorted (build-sym-max-ends sorted 0 0 nil))))
 
   ;; Build an O(log N) address lookup index from an explicit symbol vector (machine-agnostic).
