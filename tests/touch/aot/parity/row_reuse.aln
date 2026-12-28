@@ -8,7 +8,8 @@
   (import parity.assertions)
   (import parity.probes)
   (export check-sw-linear-wire-reconcile check-sw-noop-rows-boundary check-kt-linear-wire-reconcile
-          check-kt-noop-holder-lifecycle check-kt-full-holder-lifecycle check-sw-profile0-vp-dedup)
+          check-kt-noop-holder-lifecycle check-kt-full-holder-lifecycle check-sw-profile0-vp-dedup
+          check-migration-effect-ids)
 
   ;; Verify Swift hybrid <=64 bitmask / >64 hash WireTree reconciliation (64/65 boundary, 3000-node reorder, lazy rows, noop Store buildSub).
   (def check-sw-linear-wire-reconcile ((work-dir str) (swiftc str)) -> i64 (!io !fs !fs-ro !exec)
@@ -403,6 +404,183 @@
       (kt-run-holder-probe kotlinc java-bin (cat work-dir "/kt_life_f") "FlApp" "com.parity.fl" full-src nil
                            (kt-holder-lifecycle-driver "com.parity.fl" "FlApp" t nil "0, 2" "")
                            "full holder lifecycle")
+      0))
+
+  ;; App whose nav pop opens a timer and whose timer answer moves the state.
+  (def- effect-id-app-src () -> str
+    (lines!
+      "(caps timer)"
+      "(struct State (n i64))"
+      "(def init () -> State (make-State 0))"
+      "(def update ((st State) (ev Event)) -> (pair State (list Effect))"
+      "  (cond"
+      "    ((= (ev-kind ev) 7) (cons (make-State (+ (State-n st) 1)) (list (make-effect 1 \"50\"))))"
+      "    ((= (ev-kind ev) 8) (cons (make-State (+ (State-n st) 100)) nil))"
+      "    (t (cons st nil))))"
+      "(def view ((st State)) -> VNode (v-button 1 nil (int->str (State-n st)) 1))"))
+
+  ;; Driver for the Kotlin wire session and UI holder of effect-id-app-src.
+  (def- kt-effect-id-driver () -> str
+    (lines!
+      "package com.parity.eid"
+      "fun main() {"
+      "  val lim = EidAppRuntime.ROLLOVER_LIMIT"
+      "  fun rec(b: EidAppRuntime.ByteBuf, kind: Int, a0: Long, a1: Long, a2: Long, a3: Long, a4: Long, aux: Long) {"
+      "    b.u8(kind); b.u8(0); b.u16(0); b.u32(0L); b.u32(0L); b.u32(2L)"
+      "    b.i64(a0); b.u32(a1); b.u32(a2); b.u32(a3); b.u32(a4); b.u32(aux)"
+      "  }"
+      "  fun mount(): ByteArray {"
+      "    val b = EidAppRuntime.ByteBuf(128)"
+      "    b.u32(0x56454D41L); b.u16(1); b.u16(0); b.u32(0L); b.u32(0L); b.u32(2L)"
+      "    rec(b, 1, 32L, 6240L, 13504L, 944L, 544L, 1L); rec(b, 13, 0L, 0L, 0L, 0L, 0L, 1L)"
+      "    return b.toByteArray()"
+      "  }"
+      "  fun one(ve: Long, fs: Long, kind: Int, a1: Long, a3: Long, flags: Int = 0): ByteArray {"
+      "    val b = EidAppRuntime.ByteBuf(64)"
+      "    b.u32(0x56454D41L); b.u16(1); b.u16(flags); b.u32(ve); b.u32(fs); b.u32(1L)"
+      "    rec(b, kind, 0L, a1, 0L, a3, 0L, 0L)"
+      "    return b.toByteArray()"
+      "  }"
+      "  // Kotlin wire: migration closes the open timer but never reuses its id."
+      "  EidAppRuntime.HeadlessSession(EidAppKernel.callbacks(), 2, 63L).use { s ->"
+      "    fun pop() = s.stepAmev(one(s.committedViewEpoch, s.committedFrameSeq, 7, 0L, s.committedViewEpoch))"
+      "    fun timer(id: Long, ce: Long, flags: Int = 0) ="
+      "      if (flags == 0) s.stepAmev(one(s.committedViewEpoch, s.committedFrameSeq, 8, id, ce))"
+      "      else s.stepAmev(one(999L, 999L, 8, id, ce, flags))"
+      "    check(s.nextEffectId == 1L && s.stepAmev(mount()).status == 0)"
+      "    val t1 = pop(); check(t1.status == 0 && t1.effects.size == 1 && t1.effects[0].id == 1L && s.pendingAsync.size == 1)"
+      "    val amst = s.encodeCommittedAmst()"
+      "    check(s.migrateFromSnapshot(ByteArray(4)).status != 0 && s.nextEffectId == 2L && s.pendingAsync.size == 1)"
+      "    check(s.migrateFromSnapshot(amst).status == 0 && s.committedCodeEpoch == 2L)"
+      "    check(s.pendingAsync.isEmpty() && s.nextEffectId == 2L)"
+      "    check(timer(1L, 1L).status == 0 && s.encodeCommittedAmst().contentEquals(amst))"
+      "    check(timer(1L, s.committedCodeEpoch).status == 0 && s.encodeCommittedAmst().contentEquals(amst))"
+      "    check(timer(1L, s.committedCodeEpoch, 2).status == EidAppRuntime.AmStatus.ERR_INVALID)"
+      "    val t2 = pop(); check(t2.status == 0 && t2.effects[0].id == 2L)"
+      "    check(timer(2L, s.committedCodeEpoch).status == 0 && !s.encodeCommittedAmst().contentEquals(amst))"
+      "    check(pop().effects[0].id == 3L)"
+      "    check(s.migrateFromSnapshot(amst).status == 0 && s.nextEffectId == 4L && s.pendingAsync.isEmpty())"
+      "    check(pop().effects[0].id == 4L)"
+      "    val f = s.javaClass.getDeclaredField(\"nextEffectId\").apply { isAccessible = true }"
+      "    f.set(s, lim - 1L)"
+      "    check(pop().effects[0].id == lim - 1L)"
+      "    check(s.migrateFromSnapshot(amst).status == 0 && s.nextEffectId == lim && s.pendingAsync.isEmpty())"
+      "    check(pop().status == EidAppRuntime.AmStatus.ERR_EFFECT_CAP && s.nextEffectId == lim)"
+      "  }"
+      "  EidAppRuntime.HeadlessSession(EidAppKernel.callbacks(), 2, 63L).use { s ->"
+      "    check(s.stepAmev(mount()).status == 0)"
+      "    check(s.stepAmev(one(s.committedViewEpoch, s.committedFrameSeq, 7, 0L, s.committedViewEpoch)).effects[0].id == 1L)"
+      "  }"
+      "  // Kotlin UI holder: the same rule covers migration and the in-place reset."
+      "  EidAppStateHolder().use { h ->"
+      "    fun pop(): EidAppIssuedEffect {"
+      "      check(h.dispatchUI(7, 0L, 0L) == 0)"
+      "      return h.snapshot.value.pendingEffects.single()"
+      "    }"
+      "    val e1 = pop(); check(e1.id == 1L && e1.receipt != null)"
+      "    val r1 = h.snapshot.value.revision"
+      "    check(h.migrateFromSnapshot(ByteArray(4)) != 0 && h.snapshot.value.revision == r1)"
+      "    check(h.fireTimer(e1.receipt!!) == 0 && h.snapshot.value.revision == r1 + 1L)"
+      "    val e2 = pop(); check(e2.id == 2L)"
+      "    val amst = h.snapshot.value.stateAmst; val ce = h.snapshot.value.codeEpoch"
+      "    check(h.migrateFromSnapshot(amst) == 0 && h.snapshot.value.codeEpoch == ce + 1L)"
+      "    var rev = h.snapshot.value.revision"
+      "    check(h.fireTimer(e2.receipt!!) == 0 && h.snapshot.value.revision == rev)"
+      "    val e3 = pop(); check(e3.id == 3L)"
+      "    rev = h.snapshot.value.revision"
+      "    check(h.fireTimer(e2.receipt!!) == 0 && h.snapshot.value.revision == rev)"
+      "    check(h.fireTimer(e3.receipt!!) == 0 && h.snapshot.value.revision == rev + 1L)"
+      "    val e4 = pop(); check(e4.id == 4L)"
+      "    check(h.resetStore() == 0)"
+      "    rev = h.snapshot.value.revision"
+      "    check(h.fireTimer(e4.receipt!!) == 0 && h.snapshot.value.revision == rev)"
+      "    check(pop().id == 5L)"
+      "    val f = h.javaClass.getDeclaredField(\"nextEffectId\").apply { isAccessible = true }"
+      "    f.set(h, lim - 1L)"
+      "    check(pop().id == lim - 1L)"
+      "    check(h.migrateFromSnapshot(h.snapshot.value.stateAmst) == 0)"
+      "    rev = h.snapshot.value.revision"
+      "    check(h.dispatchUI(7, 0L, 0L) == EidAppRuntime.AmStatus.ERR_EFFECT_CAP && h.snapshot.value.revision == rev)"
+      "    check(h.resetStore() == 0)"
+      "    rev = h.snapshot.value.revision"
+      "    check(h.dispatchUI(7, 0L, 0L) == EidAppRuntime.AmStatus.ERR_EFFECT_CAP && h.snapshot.value.revision == rev)"
+      "  }"
+      "  EidAppStateHolder().use { h ->"
+      "    check(h.dispatchUI(7, 0L, 0L) == 0 && h.snapshot.value.pendingEffects.single().id == 1L)"
+      "  }"
+      "}"))
+
+  ;; Driver for the Swift wire session of effect-id-app-src.
+  (def- sw-effect-id-driver () -> str
+    (lines!
+      "@main struct EidMain {"
+      "  static func main() {"
+      "    let lim = EidSwRuntime.rolloverLimit"
+      "    func rec(_ b: EidSwRuntime.ByteBuf, _ kind: UInt8, _ a0: Int64, _ a1: UInt32, _ a2: UInt32, _ a3: UInt32, _ a4: UInt32, _ aux: UInt32) {"
+      "      try! b.u8(kind); try! b.u8(0); try! b.u16(0); try! b.u32(0); try! b.u32(0); try! b.u32(2)"
+      "      try! b.i64(a0); try! b.u32(a1); try! b.u32(a2); try! b.u32(a3); try! b.u32(a4); try! b.u32(aux)"
+      "    }"
+      "    func mount() -> [UInt8] {"
+      "      let b = EidSwRuntime.ByteBuf(cap: 128)"
+      "      try! b.u32(0x56454D41); try! b.u16(1); try! b.u16(0); try! b.u32(0); try! b.u32(0); try! b.u32(2)"
+      "      rec(b, 1, 32, 6240, 13504, 944, 544, 1); rec(b, 13, 0, 0, 0, 0, 0, 1)"
+      "      return b.bytes"
+      "    }"
+      "    func one(_ ve: UInt32, _ fs: UInt32, _ kind: UInt8, _ a1: UInt32, _ a3: UInt32, _ flags: UInt16 = 0) -> [UInt8] {"
+      "      let b = EidSwRuntime.ByteBuf(cap: 64)"
+      "      try! b.u32(0x56454D41); try! b.u16(1); try! b.u16(flags); try! b.u32(ve); try! b.u32(fs); try! b.u32(1)"
+      "      rec(b, kind, 0, a1, 0, a3, 0, 0)"
+      "      return b.bytes"
+      "    }"
+      "    // Swift wire: migration closes the open timer but never reuses its id."
+      "    let s = EidSwRuntime.HeadlessSession(EidSwKernel.defaultHooks())"
+      "    func pop() -> (Int32, [EidSwRuntime.IssuedEffect]) { s.stepAmev(one(s.viewEpoch, s.frameSeq, 7, 0, s.viewEpoch)) }"
+      "    func timer(_ id: UInt32, _ ce: UInt32, _ flags: UInt16 = 0) -> (Int32, [EidSwRuntime.IssuedEffect]) {"
+      "      flags == 0 ? s.stepAmev(one(s.viewEpoch, s.frameSeq, 8, id, ce)) : s.stepAmev(one(999, 999, 8, id, ce, flags))"
+      "    }"
+      "    precondition(s.nextEffectId == 1 && s.stepAmev(mount()).0 == 0)"
+      "    let t1 = pop(); precondition(t1.0 == 0 && t1.1.count == 1 && t1.1[0].id == 1 && s.pendingAsync.count == 1)"
+      "    let amst = s.encodeCurrentAmst()"
+      "    precondition(s.migrateFromSnapshot([0, 0, 0, 0]) != 0 && s.nextEffectId == 2 && s.pendingAsync.count == 1)"
+      "    precondition(s.migrateFromSnapshot(amst) == 0 && s.codeEpoch == 2)"
+      "    precondition(s.pendingAsync.isEmpty && s.nextEffectId == 2)"
+      "    precondition(timer(1, 1).0 == 0 && s.encodeCurrentAmst() == amst)"
+      "    precondition(timer(1, s.codeEpoch).0 == 0 && s.encodeCurrentAmst() == amst)"
+      "    precondition(timer(1, s.codeEpoch, 2).0 == EidSwRuntime.AmStatus.errInvalid)"
+      "    let t2 = pop(); precondition(t2.0 == 0 && t2.1[0].id == 2)"
+      "    precondition(timer(2, s.codeEpoch).0 == 0 && s.encodeCurrentAmst() != amst)"
+      "    precondition(pop().1[0].id == 3)"
+      "    precondition(s.migrateFromSnapshot(amst) == 0 && s.nextEffectId == 4 && s.pendingAsync.isEmpty)"
+      "    precondition(pop().1[0].id == 4)"
+      "    s.nextEffectId = lim - 1"
+      "    precondition(pop().1[0].id == lim - 1)"
+      "    precondition(s.migrateFromSnapshot(amst) == 0 && s.nextEffectId == lim && s.pendingAsync.isEmpty)"
+      "    precondition(pop().0 == EidSwRuntime.AmStatus.errEffectCap && s.nextEffectId == lim)"
+      "    let fresh = EidSwRuntime.HeadlessSession(EidSwKernel.defaultHooks())"
+      "    precondition(fresh.stepAmev(mount()).0 == 0)"
+      "    precondition(fresh.stepAmev(one(fresh.viewEpoch, fresh.frameSeq, 7, 0, fresh.viewEpoch)).1[0].id == 1)"
+      "  }"
+      "}"))
+
+  ;; Effect ids must run on when a live store migrates or resets in place.
+  ;; State can name an earlier timer, so reusing its id would let a later
+  ;; answer match the wrong call. Each compiled driver opens a timer, migrates
+  ;; and sends the late answer, and the wire drivers also send it in quarantine.
+  ;; They then check the next ids and checked exhaustion at the rollover limit.
+  ;; A fresh store is
+  ;; still allowed to start at 1.
+  (def check-migration-effect-ids ((work-dir str) (swiftc str) (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((d (cat work-dir "/effect_ids"))
+           (_ (run-ok (list "mkdir" "-p" d) "mkdir effect_ids"))
+           (src (effect-id-app-src)))
+      (kt-run-holder-probe kotlinc java-bin (cat d "/kt") "EidApp" "com.parity.eid" src nil
+                           (kt-effect-id-driver) "Kotlin wire and UI effect ids")
+      (sw-compile-run swiftc d "eid_sw"
+        (cat "import Foundation\n"
+             (sw/swift-ok-src (sw/aot-compile-swift-src src (nc/make-swiftemitopts "EidSw" nil nil 2 63)))
+             "\n" (sw-effect-id-driver))
+        nil "Swift wire effect ids")
+      (print "[PASS] migration effect ids: Kotlin UI, Kotlin wire and Swift wire keep ids running")
       0))
 
   ;; Verify Swift noop and full Store 13-step inset transition sequence across profiles 0, 1, and 2 (including failure rollback and per-component inset diffs).

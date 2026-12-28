@@ -854,7 +854,7 @@ extension " r ".HeadlessSession {
             let hx = try " r ".mkStr(ctx, " r ".u64ToHexLower(hdr.schemaHash))\n            st = try mig(ctx, av, hx)\n          } else { throw " r ".AlienTrap(" r ".AmStatus.errSchemaMismatch) }
           try " r ".amStateConforms(ctx, st, hooks.schemaDesc)
           let vt = try " r ".validateViewTree(ctx, try hooks.fnView(ctx, st), false, vp.hasNonzeroInsets)\n          try self.treeValidator?(vt)
-          try commitTree(ctx, st, vt, vp, 1, [], [:], [:], [:], true)\n          codeEpoch += 1; hasMismatch = false\n          return " r ".AmStatus.ok\n        }\n      } catch let tr as " r ".AlienTrap { return tr.code }
+          try commitTree(ctx, st, vt, vp, nextEffectId, [], [:], [:], [:], true) // effect ids run on\n          codeEpoch += 1; hasMismatch = false\n          return " r ".AmStatus.ok\n        }\n      } catch let tr as " r ".AlienTrap { return tr.code }
       catch { return " r ".AmStatus.errInvalid }\n    }\n
     fileprivate func commitTree(_ ctx: " r ".ExecCtx, _ st: " r ".AlienVal, _ vt: " r ".ValidatedViewTree,
                                 _ newVp: " r ".ViewportState,

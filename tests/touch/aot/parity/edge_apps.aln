@@ -71,13 +71,18 @@
          "(def view ((st State)) -> VNode (v-text 1 nil (int->str (State-n st))))\n"))
 
   ;; Edge fixture 3b: v2 schema with explicit migrate(AmstVal, hex) inspecting AmstList as vec!
+  ;; A tap opens a timer and its answer moves the state a lot, so the trace shows
+  ;; both the ids a migration hands out next and the late answers it drops.
   (def edge-migrate-src () -> str
-    (cat "(struct State (n i64) (label str))\n"
+    (cat "(caps timer)\n"
+         "(struct State (n i64) (label str))\n"
          "(def init () -> State (make-State 10 \"init\"))\n"
          "(def update ((st State) (ev Event)) -> (pair State (list Effect))\n"
-         "  (if (= (ev-kind ev) 2)\n"
-         "    (cons (make-State (+ (State-n st) 1) (State-label st)) nil)\n"
-         "    (cons st nil)))\n"
+         "  (cond\n"
+         "    ((= (ev-kind ev) 2)\n"
+         "     (cons (make-State (+ (State-n st) 1) (State-label st)) (list (make-effect 1 \"50\"))))\n"
+         "    ((= (ev-kind ev) 8) (cons (make-State (+ (State-n st) 100) (State-label st)) nil))\n"
+         "    (t (cons st nil))))\n"
          "(def migrate ((old AmstVal) (hex str)) -> State\n"
          "  (match old\n"
          "    ((AmstStruct _ fields)\n"

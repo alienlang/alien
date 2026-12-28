@@ -4,7 +4,7 @@
 (module parity.wire
   (import touch.aot_native_common :as nc)
   (import parity.assertions)
-  (export amev-tap step-one step-tap assert-turn-statuses assert-scroll-checks enc-u32 amev-rec amev-packet
+  (export amev-tap step-one step-tap assert-turn-statuses assert-scroll-checks assert-effect-checks enc-u32 amev-rec amev-packet
           atsc-step atsc-migrate atsc-script rd-u32 extract-atob-payload assert-atob-eq iota-list extract-turn0-amst
           std-mount-amev check-atob-envelope-cases)
 
@@ -35,6 +35,16 @@
       (let ((r (car rows)))
         (assert-atob-scroll-committed atob-path (at r 0) (at r 1) (at r 2) (at r 3) (at r 4) (at r 5))
         (assert-scroll-checks atob-path (cdr rows)))))
+
+  ;; Assert a list of (vec turn want-id msg) effect checks against an ATOB v2 file.
+  ;; A want-id of 0 means the turn issued nothing; any other value means it issued
+  ;; exactly that one effect, which is how the migration script pins its ids.
+  (def assert-effect-checks ((atob-path str) (rows (list (vec any)))) -> bool !fs-ro
+    (if (null rows)
+      t
+      (let ((r (car rows)))
+        (assert-turn-effect atob-path (at r 0) (at r 1) (at r 2))
+        (assert-effect-checks atob-path (cdr rows)))))
 
   ;; Encode u16 little-endian as a 2-byte string.
   (def- enc-u16 ((v i64)) -> str
@@ -179,6 +189,22 @@
     (let ((got (atob-turn-status (read-file atob-path) turn-idx)))
       (need (= got want)
             (cat label ": turn " (str turn-idx) " expected status " (str want) ", got " (str got)))
+      t))
+
+  ;; Effect ids of one ATOB turn, in the order the turn issued them.
+  (def- atob-effect-ids ((b str) (pos i64) (n i64) (i i64) (acc (list i64))) -> (list i64)
+    (if (>= i n)
+      (reverse acc)
+      (atob-effect-ids b (+ pos (+ 9 (rd-u32 b (+ pos 5)))) n (+ i 1) (cons (rd-u32 b pos) acc))))
+
+  ;; Assert the single effect id of a turn, or no effect at all when want is 0.
+  (def- assert-turn-effect ((atob-path str) (turn-idx i64) (want i64) (label str)) -> bool !fs-ro
+    (let* ((blob (read-file atob-path))
+           (tpos (atob-seek-turn blob 19 0 turn-idx))
+           (epos (+ tpos (+ 20 (rd-u32 blob (+ tpos 16)))))
+           (ids (atob-effect-ids blob (+ epos 4) (rd-u32 blob epos) 0 nil)))
+      (need (equal ids (if (= want 0) nil (list want)))
+            (cat label ": turn " (str turn-idx) " expected effect " (str want) ", got " (str ids)))
       t))
 
   ;; Build ascending integer list 0..n-1.

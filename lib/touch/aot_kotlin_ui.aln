@@ -537,14 +537,14 @@ public typealias " app-name "NativeViewSlot =
           val hex = " app-name "Runtime.mkStr(ctx, " app-name "Runtime.u64ToHexLower(hdr.schemaHash).toByteArray(Charsets.UTF_8), false)\n          val ns = mfn(ctx, amstVal, hex)\n          " app-name "Runtime.amStateConforms(ctx, ns, frozenSchemaDesc); ns\n        }\n        val vt = validateSupportedViewTree(" app-name "Runtime.validateViewTree(ctx, cb.entryView(ctx, stagedState), false, (vpLeft != 0 || vpRight != 0 || vpKb != 0)))
         committedState = stagedState; hasCommittedTree = true\n        committedViewEpoch = nextViewEpoch; nextViewEpoch += 1L
         committedCodeEpoch += 1L; receiptGen += 1L; revision += 1L; uiRevision += 1L; mountEpoch += 1L
-        pendingAsync.clear(); nextEffectId = 1L; rowMounts.clear()\n        resetScrollStateOnEpochBump()\n        syncBaseTreeMounts(vt, true)\n        Pair(" ams "OK, " app-name "RevisionSnapshot(storeInstanceId, revision, mountEpoch,
+        pendingAsync.clear(); rowMounts.clear() // effect ids run on: State may name an earlier effect\n        resetScrollStateOnEpochBump()\n        syncBaseTreeMounts(vt, true)\n        Pair(" ams "OK, " app-name "RevisionSnapshot(storeInstanceId, revision, mountEpoch,
           committedViewEpoch, committedCodeEpoch, modalReopenTick, uiRevision, vt, stagedState, profile, effectiveCapMask, frozenStrPool, frozenSchemaDesc, emptyList(), null))
       } catch (t: " app-name "Runtime.AlienTrap) { Pair(t.code, null) }\n    }\n    res.second?.let { _snapshot.value = it }\n    return res.first\n  }\n
   public fun migrateFromSnapshot(amstBytes: ByteArray): Int {\n    if (draining) return " app-name (kum/kt-migration-api) "    if (draining) return " ams "ERR_BUSY
     if (nextViewEpoch >= " app-name "Runtime.ROLLOVER_LIMIT || revision == Long.MAX_VALUE) return " ams "ERR_EPOCH_EXHAUSTED\n    draining = true\n    val rc = try {\n      val res = runner.runSync {\n        try {\n          val ctx = " app-name "Runtime.ExecCtx(profile, effectiveCapMask, frozenStrPool)\n          val st = cb.entryInit(ctx)\n          " app-name "Runtime.amStateConforms(ctx, st, frozenSchemaDesc)
           val vt = validateSupportedViewTree(" app-name "Runtime.validateViewTree(ctx, cb.entryView(ctx, st), false, (vpLeft != 0 || vpRight != 0 || vpKb != 0)))\n          val wasMounted = hasCommittedTree; committedState = st; hasCommittedTree = true
           committedViewEpoch = nextViewEpoch; nextViewEpoch += 1L\n          receiptGen += 1L; revision += 1L; uiRevision += 1L; if (wasMounted) mountEpoch += 1L
-          pendingAsync.clear(); nextEffectId = 1L; rowMounts.clear()\n          resetScrollStateOnEpochBump()\n          syncBaseTreeMounts(vt, true)
+          pendingAsync.clear(); rowMounts.clear() // effect ids run on: State may name an earlier effect\n          resetScrollStateOnEpochBump()\n          syncBaseTreeMounts(vt, true)
           Pair(" ams "OK, " app-name "RevisionSnapshot(storeInstanceId, revision, mountEpoch,
             committedViewEpoch, committedCodeEpoch, modalReopenTick, uiRevision, vt, st, profile, effectiveCapMask, frozenStrPool, frozenSchemaDesc, emptyList(), null))
         } catch (t: " app-name "Runtime.AlienTrap) { Pair(t.code, null) }\n      }\n      res.second?.let { _snapshot.value = it }\n      res.first\n    } finally { draining = false }
