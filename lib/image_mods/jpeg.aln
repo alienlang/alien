@@ -1508,7 +1508,8 @@
     `(prog-r5-loop ,data ,n ,pos 0 ,st ,lim ,eff-s ,rw (u8-vec-make 0 0) (u8-vec-make 0 0) (u8-vec-make 0 0)))
 
   ;; Assembles the final Image from direct R5 RGB24 fast path, decoded baseline planes, or streaming progressive IDCT->color.
-  (def- build-image-from-st ((st JpegSt) (opts JpegOpts) (rgb-fast u8-vec)) -> (res/Result JpegDecoded str)
+  ;; Metadata stays with jpeg-decode-opts, so image-only decodes pull in neither JpegDecoded nor subsampling symbols.
+  (def- build-image-from-st ((st JpegSt) (opts JpegOpts) (rgb-fast u8-vec)) -> (res/Result img/Image str)
     (let* ((w (jpegst-w st)) (h (jpegst-h st)) (nf (jpegst-ncomp st))
            (cs (st-colorspace st))
            (img-cs (cond ((fx= nf 1) 'gray) ((fx= nf 3) 'rgb) (t 'cmyk)))
@@ -1540,11 +1541,7 @@
                      (dchk (if swap? (img/image-check-dims h w nf 8 (jpegopts-limits opts)) (res/Ok 0))))
                 (match dchk
                   ((res/Err e) (jerr (jpeg-err e)))
-                  ((res/Ok _)
-                   (res/Ok (make-jpegdecoded (if apply? (img/image-apply-orientation im0 ori) im0)
-                                             ori (st-prog st)
-                                             (classify-subsampling-fields nf (jpegst-comp-h st) (jpegst-comp-v st))
-                                             (st-adobe-xform st)))))))))))))
+                  ((res/Ok _) (res/Ok (if apply? (img/image-apply-orientation im0 ori) im0))))))))))))
 
   ;; Bounded streaming header parser (no full-frame raster admission)
 
@@ -1649,8 +1646,10 @@
       ((not (soi-ok? data)) (jerr "jpeg: missing SOI signature"))
       (t (hdr-marker-loop data (len data) 2 (init-st) max-w max-h (fx- max-work 2) 0))))
 
-  ;; Shared SOI + marker-loop + build-image-from-st driver (rw < 0 = unbudgeted, rw >= 0 = explicit work budget).
-  (def- decode-opts-work ((data str) (opts JpegOpts) (rw i64)) -> (res/Result (pair JpegDecoded i64) str)
+  ;; Shared SOI + marker-loop + build-image-from-st driver returning (Image . (JpegSt . rem-work)) (rw < 0 =
+  ;; unbudgeted, rw >= 0 = explicit work budget). Keeping metadata in jpeg-decode-opts alone means this one shared
+  ;; copy serves every shape, while image-only callers never build or link JpegDecoded or subsampling symbols.
+  (def- decode-opts-work ((data str) (opts JpegOpts) (rw i64)) -> (res/Result (pair img/Image (pair JpegSt i64)) str)
     (let ((fl (if (jpegopts-allow-missing-eoi opts) 2 0)))
       (cond
         ((and (fx>= rw 0) (fx< rw 2)) (jerr "jpeg: work budget exceeded"))
@@ -1661,13 +1660,16 @@
              ((res/Ok out)
               (match (build-image-from-st (progloopout-st out) opts (progloopout-rgb-fast out))
                 ((res/Err e) (jerr e))
-                ((res/Ok d) (res/Ok (cons d (progloopout-rem-work out)))))))))))
+                ((res/Ok im) (res/Ok (cons im (cons (progloopout-st out) (progloopout-rem-work out))))))))))))
 
   ;; Decodes JPEG bytes under explicit JpegOpts, returning JpegDecoded (Image + EXIF orientation + metadata).
   (def jpeg-decode-opts ((data str) (opts JpegOpts)) -> (res/Result JpegDecoded str)
     (match (decode-opts-work data opts -1)
       ((res/Err e) (jerr e))
-      ((res/Ok pr) (res/Ok (car pr)))))
+      ((res/Ok r) (let ((st (car (cdr r))))
+                    (res/Ok (make-jpegdecoded (car r) (st-ori st) (st-prog st)
+                              (classify-subsampling-fields (jpegst-ncomp st) (jpegst-comp-h st) (jpegst-comp-v st))
+                              (st-adobe-xform st)))))))
 
   ;; Decodes JPEG bytes under default strict options (16384x16384, 256 MP, 1 GiB, EXIF orientation reported only).
   (def jpeg-decode ((data str)) -> (res/Result JpegDecoded str)
@@ -1681,7 +1683,7 @@
   (def jpeg-decode-image-opts ((data str) (opts JpegOpts)) -> (res/Result img/Image str)
     (match (decode-opts-work data opts -1)
       ((res/Err e) (jerr e))
-      ((res/Ok pr) (res/Ok (jpegdecoded-image (car pr))))))
+      ((res/Ok r) (res/Ok (car r)))))
 
   ;; Decodes JPEG bytes under explicit options and explicit work budget, returning (Image . rem-work).
   (def jpeg-decode-image-opts-work ((data str) (opts JpegOpts) (max-work i64)) -> (res/Result (pair img/Image i64) str)
@@ -1689,7 +1691,7 @@
       (jerr "jpeg: work budget exceeded")
       (match (decode-opts-work data opts max-work)
         ((res/Err e) (jerr e))
-        ((res/Ok pr) (res/Ok (cons (jpegdecoded-image (car pr)) (cdr pr)))))))
+        ((res/Ok r) (res/Ok (cons (car r) (cdr (cdr r))))))))
 
   ;; Decodes JPEG bytes under default options and returns the Image directly.
   (def jpeg-decode-image ((data str)) -> (res/Result img/Image str)
