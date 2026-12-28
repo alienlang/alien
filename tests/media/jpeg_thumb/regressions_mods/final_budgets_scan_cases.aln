@@ -4,7 +4,7 @@
   (import image :as img)
   (import jpeg :as jpg)
   (import jpeg_thumb :as jth)
-  (import jpeg_thumb.jpeg_seg_helpers :only (check unwrap-ok rep-byte))
+  (import jpeg_thumb.jpeg_seg_helpers :only (check unwrap-ok check-err-exact rep-byte))
   (import jpeg_thumb.fixtures :only (check-work-errs! check-err-sub-no-work run-cases! make-test-jpeg))
   (import jpeg_thumb.regressions_mods.final_budgets_scan_helpers
           :only (build-prog-gray-dri-ff build-base444-ff-fill build-base-dri-junk
@@ -28,9 +28,9 @@
            (tail200k (rep-byte 200000 65)))
       ;; Clean controls: the same budgets are enough without the fill, so only the fill can exceed them.
       (unwrap-ok (jpg/jpeg-decode-prog-scaled-r5 prog16-clean 8 lim 5000) "bug1a direct r5 clean @5000")
-      (run-cases! check-err-sub-no-work
-        ((jpg/jpeg-decode-prog-scaled-r5 prog1k-clean 8 lim-512k 1055000) "" "bug1b direct r5 clean @1055000")
-        ((jth/jpeg-decode-scaled-work prog1k-clean 8 lim-512k 1055000) "memory budget" "bug1b wrapper clean @1055000"))
+      (check-err-exact (jpg/jpeg-decode-prog-scaled-r5 prog1k-clean 8 lim-512k 1055000) "" "bug1b direct r5 clean @1055000")
+      (check-err-sub-no-work (jth/jpeg-decode-scaled-work prog1k-clean 8 lim-512k 1055000) "memory budget"
+                             "bug1b wrapper clean @1055000")
       ;; Bug 1a & 1b: direct r5 and wrapper must report work budget (not empty "" or progressive memory err)
       (check-work-errs!
         ((jpg/jpeg-decode-prog-scaled-r5 prog16-ff 8 lim 5000) "bug1a direct r5 @5000")

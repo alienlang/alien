@@ -16,6 +16,7 @@
           OffIdx OffIdx-idx OffIdx-off parse-locals)
 
   ;; Site and body records, as decoder_mods/body_records defines them.
+  ;; To destructure one in a match pattern, import the struct from decoder_mods.body_records; an alias is not a pattern head.
   (type OffIdx rec/OffIdx)
   (type DecBody rec/DecBody)
 

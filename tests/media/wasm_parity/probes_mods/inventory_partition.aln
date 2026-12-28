@@ -1,4 +1,4 @@
-;;; tests/media/wasm_parity/probes_mods/inventory_partition.aln -- The wasm-a and wasm-b partition check for promoted probes.
+;;; tests/media/wasm_parity/probes_mods/inventory_partition.aln -- The pinned probe inventory and the wasm-a and wasm-b partition check.
 
 (module wasm_parity.probes_mods.inventory_partition
   (export filter-probes probe-partition-check)
@@ -14,6 +14,14 @@
           "w11_media_decode_core" "w11_media_exif" "w11_webp_lossless_decode" "w11_webp_vp8_enc_bool"
           "w11_webp_vp8_enc" "w12_webp_anim_enc" "w12_media_meta" "w12_media_tile" "w13_png_rows" "w13_jpeg_thumb"
           "w14_webp_vp8_tile" "w15_webp_rows"))
+
+  ;; The pinned tags of wasm-a, in (promoted-probes) order: the even indexes plus jpeg_encode from the isolation
+  ;; trio. Counts alone cannot pin the split, because taking the odd indexes instead also gives 21 and 18 probes.
+  (def- wasm-a-inventory () -> (list str)
+    (list "png_geom" "png_zlib" "png" "webp_w7_parity" "webp_w9_encode" "webp_w8_vp8_parity" "jpeg_decode"
+          "jpeg_encode" "r4_primitives" "media_frame" "media_yuv" "media_resize" "media_pipeline" "media_decode"
+          "w11_decode_splits" "w11_media_exif" "w11_webp_vp8_enc_bool" "w12_webp_anim_enc" "w12_media_tile"
+          "w13_jpeg_thumb" "w15_webp_rows"))
 
   ;; True when xs has no duplicate.
   (def- unique-strs? ((xs (list str))) -> bool
@@ -54,19 +62,20 @@
   (def- probe-tag? ((ps (list (list str))) (tag str)) -> bool
     (cond ((null ps) nil) ((equal (nth 0 (car ps)) tag) t) (t (probe-tag? (cdr ps) tag))))
 
-  ;; 0 when the probes are exactly the pinned inventory with unique tags, wasm-a and
-  ;; wasm-b cover that inventory exactly once between them, and wasm-a holds the whole isolation trio; else
+  ;; 0 when the probes are exactly the pinned inventory with unique tags, wasm-a holds exactly its pinned tags,
+  ;; wasm-a and wasm-b cover the inventory exactly once between them, and wasm-a holds the whole isolation trio; else
   ;; 1 after printing why. This runs before any compile in every selection, and a failure stops the run.
   (def probe-partition-check ((ps (list (list str)))) -> i64 !io
     (let* ((a (filter-probes ps 0 "wasm-a" nil))
            (b (filter-probes ps 0 "wasm-b" nil))
            (ok (and (strs-equal? (probe-tags ps) (probe-inventory))
                     (unique-strs? (probe-tags ps))
+                    (strs-equal? (probe-tags a) (wasm-a-inventory))
                     (unique-strs? (append (probe-tags a) (probe-tags b)))
                     (fx= (fx+ (length a) (length b)) (length (probe-inventory)))
                     (probe-tag? a "jpeg_decode") (probe-tag? a "jpeg_encode") (probe-tag? a "media_decode"))))
       (if ok
         (progn (print (cat "[PASS] wasm32 probe partition: wasm-a=" (str (length a)) " wasm-b=" (str (length b))
                            " of " (str (length ps)) " probes, isolation trio together")) 0)
-        (progn (print "[FAIL] wasm32 probe partition: the probes are not the pinned inventory covered exactly once, isolation trio together") 1))))
+        (progn (print "[FAIL] wasm32 probe partition: the probes are not the pinned inventory and wasm-a split covered exactly once, isolation trio together") 1))))
 )

@@ -4,7 +4,7 @@
   (import result :as res)
   (import image :as img)
   (import media_frame :as mf)
-  (export check unwrap-ok check-err check-work-err check-err-sub check-img-dims check-frame-dims)
+  (export check unwrap-ok check-err check-work-err check-err-sub check-err-exact check-img-dims check-frame-dims)
 
   ;; Asserts cond is true or aborts with diagnostic message.
   (def check ((ok bool) (msg str)) -> i64 (!io)
@@ -29,6 +29,12 @@
     (match r
       ((res/Ok _) (error (cat "FAIL: " msg " must fail")))
       ((res/Err e) (check (fx>= (string-find e want 0) 0) (cat msg ", got: " e)))))
+
+  ;; Asserts r failed with exactly want. Use this for the empty handover error, since every string contains "".
+  (def (check-err-exact a) ((r (res/Result a str)) (want str) (msg str)) -> i64 (!io)
+    (match r
+      ((res/Ok _) (error (cat "FAIL: " msg " must fail")))
+      ((res/Err e) (check (equal e want) (cat msg ", want exactly [" want "], got: [" e "]")))))
 
   ;; Asserts decoded Image matches expected width, height, and (when exp-ch > 0) channel count.
   (def check-img-dims ((im img/Image) (w i64) (h i64) (ch i64) (msg str)) -> i64 (!io)

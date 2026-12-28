@@ -1,4 +1,4 @@
-;;; tests/media/wasm_parity/probes_mods/inventory_probes.aln -- The pinned inventory of promoted Wasm32 parity probes.
+;;; tests/media/wasm_parity/probes_mods/inventory_probes.aln -- The live list of promoted Wasm32 parity probes. inventory_partition.aln pins its tags.
 
 (module wasm_parity.probes_mods.inventory_probes
   (export promoted-probes)
