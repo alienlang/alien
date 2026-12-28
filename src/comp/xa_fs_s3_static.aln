@@ -775,7 +775,7 @@
 ;; Recognize only caller-supplied address provenance carried by real slice bindings.
 (def- xa-fs-s3-addressable-slice-p (sl)
   (let ((root (nth 5 sl)))
-    (and (stringp root) (xa-fs-s3-any-pfx-p root '("xa-s-param:" "xa-s-raw:")))))
+    (and (stringp root) (xa-fs-s3-any-pfx-p root '("xa-s-param:" "ptr:" "xa-s-raw:")))))
 
 ;; Expose address bits only from caller-owned views, including checked views of raw addresses.
 (def xa-fs-s3-slice-addr (sl env)
@@ -1011,27 +1011,9 @@
 (def xa-fs-s3-check-isr-args (callee-isr args env cnm)
   (let* ((sctx (xa-sb-get-val "xa-s-sctx" env))
          (psums (if (and (vecp sctx) (fx>= (vec-len sctx) 11)) (vec-ref sctx 10) nil))
-         (ps (if (mapp psums) (get psums cnm) nil))
-         (fn (xa-sb-get-val cnm (xa-sb-get-val "xa-s-fns" env)))
-         (addr-m (cond
-                   ((vecp ps) (at ps 3))
-                   ((and (mapp psums) (has psums "xa-s-has-slice-addr") fn (not (nth 4 fn))) -1)
-                   (t 0))))
-    (xa-fs-s3-check-args-loop callee-isr
-      (cond
-        ((vecp ps) (at ps 0))
-        ((pairp ps) (car ps))
-        (t 0))
-      (cond
-        ((vecp ps) (at ps 1))
-        ((pairp ps) (cdr ps))
-        (t 0))
-      (if (vecp ps) (at ps 2) 0)
-      addr-m
-      args
-      0
-      env
-      cnm)))
+         (ps0 (if (mapp psums) (get psums cnm) nil))
+         (ps (if (vecp ps0) ps0 (vec 0 0 0 0))))
+    (xa-fs-s3-check-args-loop callee-isr (at ps 0) (at ps 1) (at ps 2) (at ps 3) args 0 env cnm)))
 
 ;; Walk `call-leaf` argument expressions checking static-rooted and `:borrowed` args against direct/transitive escape masks.
 (def- xa-fs-s3-check-args-loop (callee-isr isr-m unchk-m extnb-m addr-m args idx env cnm)
@@ -1049,7 +1031,8 @@
               (or bor-p
                   (and (xa-air-rt-s-slice-b-p bnd) (not (xa-fs-s3-addressable-slice-p bnd)))
                   (and (pairp a) (xa-air-rt-in-list-p (car a) '(bytes extern-blob)))))
-         (error (cat "Alien-S: slice-addr requires caller-owned storage in leaf " cnm)))
+         (error (cat "Alien-S: slice-addr requires caller-owned storage: argument " (format-sexp a) " of leaf " cnm
+                     " reaches slice-addr directly or through its calls")))
         ((and st-p callee-isr)
          (error (cat "Alien-S: static-derived slice " (symbol-to-string a) " cannot be passed to (attrs isr) leaf " cnm)))
         ((and st-p (not (fx= (fxand isr-m bit) 0)))
@@ -1154,16 +1137,16 @@
     (fxor (xa-fs-s3-pd-src-mask (nth 1 e) pmap) (xa-fs-s3-pd-src-mask (nth 2 e) pmap))
     (xa-fs-s3-pd-src-mask e pmap)))
 
-;; Tail-recursive AST worklist collecting `(vec direct-unchk-mask pflows callees direct-extnb-mask direct-addr-mask)` for one leaf body.
+;; Tail-recursive AST worklist collecting `(vec direct-unchk-mask pflows direct-extnb-mask direct-addr-mask)` for one leaf body.
 ;; `extnb` tracks direct escapes to non-`:borrowed` `extern-leaf`, `(return ...)`, and `(ptr-addr ...)`.
-(def- xa-fs-s3-pd-walk (stk self ftbl unchk pflows seen cs extnb addr)
+(def- xa-fs-s3-pd-walk (stk ftbl unchk pflows extnb addr)
   (if (null stk)
-    (vec unchk pflows cs extnb addr)
+    (vec unchk pflows extnb addr)
     (let* ((it (car stk)) (rest (cdr stk)) (kind (car it)) (x (car (cdr it))) (pmap (cdr (cdr it))))
       (cond
         ((eq kind 'stmts)
          (if (not (pairp x))
-           (xa-fs-s3-pd-walk rest self ftbl unchk pflows seen cs extnb addr)
+           (xa-fs-s3-pd-walk rest ftbl unchk pflows extnb addr)
            (let ((hd (car x)) (tl (cdr x)))
              (cond
                ((and (pairp hd) (eq (car hd) 'slice-sub) (xa-air-rt-s-form-p hd 5) (symbolp (nth 1 hd)))
@@ -1171,138 +1154,125 @@
                   (xa-fs-s3-pd-walk
                     (cons (cons 'expr (cons (nth 3 hd) pmap))
                       (cons (cons 'expr (cons (nth 4 hd) pmap)) (cons (cons 'stmts (cons tl pm1)) rest)))
-                    self ftbl unchk pflows seen cs extnb addr)))
+                    ftbl unchk pflows extnb addr)))
                ((and (pairp hd) (eq (car hd) 'field-slice) (or (xa-air-rt-s-form-p hd 5) (xa-air-rt-s-form-p hd 6)) (symbolp (nth 1 hd)))
                 (let* ((pm1 (put pmap (symbol-to-string (nth 1 hd)) (xa-fs-s3-pd-src-mask (nth 4 hd) pmap)))
                        (s1 (cons (cons 'stmts (cons tl pm1)) rest)))
                   (xa-fs-s3-pd-walk
                     (if (xa-air-rt-s-form-p hd 6) (cons (cons 'expr (cons (nth 5 hd) pmap)) s1) s1)
-                    self ftbl unchk pflows seen cs extnb addr)))
+                    ftbl unchk pflows extnb addr)))
                ((and (pairp hd) (or (eq (car hd) 'local-buf) (eq (car hd) 'link-range) (eq (car hd) 'field-slice))
                      (pairp (cdr hd)) (symbolp (nth 1 hd)))
                 (xa-fs-s3-pd-walk (cons (cons 'stmts (cons tl (put pmap (symbol-to-string (nth 1 hd)) 0))) rest)
-                  self ftbl unchk pflows seen cs extnb addr))
+                  ftbl unchk pflows extnb addr))
                (t (xa-fs-s3-pd-walk (cons (cons 'stmt (cons hd pmap)) (cons (cons 'stmts (cons tl pmap)) rest))
-                    self ftbl unchk pflows seen cs extnb addr))))))
-        ((not (pairp x)) (xa-fs-s3-pd-walk rest self ftbl unchk pflows seen cs extnb addr))
+                    ftbl unchk pflows extnb addr))))))
+        ((not (pairp x)) (xa-fs-s3-pd-walk rest ftbl unchk pflows extnb addr))
         (t
          (let ((op (car x)))
            (cond
              ((and (eq op 'at-unchecked) (pairp (cdr x)))
-              (xa-fs-s3-pd-walk (xa-fs-s3-pd-exprs (cdr (cdr x)) pmap rest) self ftbl
-                (fxor unchk (xa-fs-s3-pd-src-mask (nth 1 x) pmap)) pflows seen cs extnb addr))
+              (xa-fs-s3-pd-walk (xa-fs-s3-pd-exprs (cdr (cdr x)) pmap rest) ftbl
+                (fxor unchk (xa-fs-s3-pd-src-mask (nth 1 x) pmap)) pflows extnb addr))
              ((and (eq op 'slice-addr) (pairp (cdr x)))
-              (xa-fs-s3-pd-walk rest self ftbl unchk pflows seen cs extnb
+              (xa-fs-s3-pd-walk rest ftbl unchk pflows extnb
                 (fxor addr (xa-fs-s3-pd-src-mask (nth 1 x) pmap))))
              ((and (eq op 'ptr-addr) (pairp (cdr x)))
-              (xa-fs-s3-pd-walk (xa-fs-s3-pd-exprs (cdr x) pmap rest) self ftbl unchk pflows seen cs
+              (xa-fs-s3-pd-walk (xa-fs-s3-pd-exprs (cdr x) pmap rest) ftbl unchk pflows
                 (fxor extnb (xa-fs-s3-pd-src-mask (nth 1 x) pmap)) addr))
              ((and (eq op 'return) (pairp (cdr x)))
-              (xa-fs-s3-pd-walk (xa-fs-s3-pd-exprs (cdr x) pmap rest) self ftbl unchk pflows seen cs
+              (xa-fs-s3-pd-walk (xa-fs-s3-pd-exprs (cdr x) pmap rest) ftbl unchk pflows
                 (fxor extnb (xa-fs-s3-pd-ret-mask (nth 1 x) pmap)) addr))
              ((and (eq op 'let-mv) (fx>= (xa-list-len x) 4))
               (let ((pm1 (xa-fs-s3-pd-mv-bs (nth 1 x) pmap)))
                 (xa-fs-s3-pd-walk
                   (cons (cons 'expr (cons (nth 2 x) pmap)) (cons (cons 'stmts (cons (cdr (cdr (cdr x))) pm1)) rest))
-                  self ftbl unchk pflows seen cs extnb addr)))
+                  ftbl unchk pflows extnb addr)))
              ((and (eq op 'call-leaf) (pairp (cdr x)) (symbolp (nth 1 x)))
               (let* ((cnm (symbol-to-string (nth 1 x)))
                      (fe (xa-sb-get cnm ftbl))
                      (is-ext (and (not (null fe)) (fx>= (xa-list-len (cdr fe)) 5) (nth 4 (cdr fe))))
                      (extnb1 (if is-ext (xa-fs-s3-pd-ext-nb (cdr (cdr x)) (nth 2 (cdr fe)) pmap extnb) extnb))
-                     (in-m (and (not is-ext) (not (equal cnm self)) (not (null fe)) (not (has seen cnm))))
                      (ca (xa-fs-s3-pd-call-args cnm (cdr (cdr x)) 0 pmap pflows rest)))
-                (xa-fs-s3-pd-walk (cdr ca) self ftbl unchk (if is-ext pflows (car ca)) (if in-m (put seen cnm t) seen)
-                  (if in-m (cons cnm cs) cs) extnb1 addr)))
+                (xa-fs-s3-pd-walk (cdr ca) ftbl unchk (if is-ext pflows (car ca)) extnb1 addr)))
              ((and (or (eq op 'let) (eq op 'let*)) (pairp (cdr x)) (xa-fs-s3-pd-slice-let-p (nth 1 x)))
               (let* ((b (car (nth 1 x))) (rhs (nth 2 b))
                      (pm1 (put pmap (symbol-to-string (car b)) (xa-fs-s3-pd-src-mask (nth 1 rhs) pmap))))
                 (xa-fs-s3-pd-walk
                   (cons (cons 'expr (cons (nth 2 rhs) pmap))
                     (cons (cons 'expr (cons (nth 3 rhs) pmap)) (cons (cons 'stmts (cons (cdr (cdr x)) pm1)) rest)))
-                  self ftbl unchk pflows seen cs extnb addr)))
+                  ftbl unchk pflows extnb addr)))
              ((and (eq op 'let) (pairp (cdr x)))
               (let ((lb (xa-fs-s3-pd-let-bs (nth 1 x) pmap pmap rest)))
                 (xa-fs-s3-pd-walk (cons (cons 'stmts (cons (cdr (cdr x)) (car lb))) (cdr lb))
-                  self ftbl unchk pflows seen cs extnb addr)))
+                  ftbl unchk pflows extnb addr)))
              ((and (eq op 'let*) (pairp (cdr x)))
               (let ((lb (xa-fs-s3-pd-lets-bs (nth 1 x) pmap rest)))
                 (xa-fs-s3-pd-walk (cons (cons 'stmts (cons (cdr (cdr x)) (car lb))) (cdr lb))
-                  self ftbl unchk pflows seen cs extnb addr)))
+                  ftbl unchk pflows extnb addr)))
              ((and (eq op 'if) (pairp (cdr x)))
               (let* ((s1 (cons (cons 'expr (cons (nth 1 x) pmap)) rest))
                      (s2 (if (pairp (cdr (cdr x))) (cons (cons 'stmt (cons (nth 2 x) pmap)) s1) s1))
                      (s3 (if (pairp (cdr (cdr (cdr x)))) (cons (cons 'stmt (cons (nth 3 x) pmap)) s2) s2)))
-                (xa-fs-s3-pd-walk s3 self ftbl unchk pflows seen cs extnb addr)))
-             ((eq op 'cond) (xa-fs-s3-pd-walk (xa-fs-s3-pd-cond (cdr x) pmap rest) self ftbl unchk pflows seen cs extnb addr))
+                (xa-fs-s3-pd-walk s3 ftbl unchk pflows extnb addr)))
+             ((eq op 'cond) (xa-fs-s3-pd-walk (xa-fs-s3-pd-cond (cdr x) pmap rest) ftbl unchk pflows extnb addr))
              ((and (eq op 'while) (pairp (cdr x)))
               (xa-fs-s3-pd-walk (cons (cons 'expr (cons (nth 1 x) pmap)) (cons (cons 'stmts (cons (cdr (cdr x)) pmap)) rest))
-                self ftbl unchk pflows seen cs extnb addr))
-             ((eq op 'progn) (xa-fs-s3-pd-walk (cons (cons 'stmts (cons (cdr x) pmap)) rest) self ftbl unchk pflows seen cs extnb addr))
-             (t (xa-fs-s3-pd-walk (xa-fs-s3-pd-exprs (cdr x) pmap rest) self ftbl unchk pflows seen cs extnb addr)))))))))
+                ftbl unchk pflows extnb addr))
+             ((eq op 'progn) (xa-fs-s3-pd-walk (cons (cons 'stmts (cons (cdr x) pmap)) rest) ftbl unchk pflows extnb addr))
+             (t (xa-fs-s3-pd-walk (xa-fs-s3-pd-exprs (cdr x) pmap rest) ftbl unchk pflows extnb addr)))))))))
 
-;; Add reverse call edges `callee -> caller` into `rev`.
-(def- xa-fs-s3-pd-add-rev (caller cs rev)
-  (if (null cs) rev (xa-fs-s3-pd-add-rev caller (cdr cs) (put rev (car cs) (cons caller (xa-fs-s3-mget rev (car cs) nil))))))
+;; Index parameter flows by callee: each `rev[callee]` entry is `#(caller callee-param-index caller-param-mask)`.
+(def- xa-fs-s3-pd-add-rev (caller flows rev)
+  (if (null flows)
+    rev
+    (let* ((e (car flows)) (c (at e 0)))
+      (xa-fs-s3-pd-add-rev caller (cdr flows) (put rev c (cons (vec caller (at e 1) (at e 2)) (xa-fs-s3-mget rev c nil)))))))
 
-;; Identify self-recursive forwarding without changing the existing call DAG.
-(def- xa-fs-s3-pd-self-flow-p (flows nm)
-  (and (pairp flows)
-       (or (equal (at (car flows) 0) nm) (xa-fs-s3-pd-self-flow-p (cdr flows) nm))))
-
-;; Pre-scan every leaf def once in O(AST) to build `info`, `outdeg`, `rev`, and initial zero-outdegree queue `q`.
-(def- xa-fs-s3-pd-scan (defs ftbl info outdeg rev q)
+;; Scan every leaf def once in O(AST) into `#(direct-summaries reverse-flows worklist)`; the worklist holds the leaves with
+;; a nonzero `#(isr-mask unchk-mask extnb-mask addr-mask)` summary.
+(def- xa-fs-s3-pd-scan (defs ftbl psums rev q)
   (if (null defs)
-    (vec info outdeg rev q)
+    (vec psums rev (reverse q))
     (let* ((f (car defs)) (nm (xa-air-rt-s-mod-fn-name (nth 1 f)))
            (pp (xa-fs-s3-pd-params (nth 2 f) 0 (map) 0))
            (ap (xa-air-rt-s-parse-def-attrs (cdr (cdr (cdr (cdr (cdr f)))))))
-           (w (xa-fs-s3-pd-walk (list (cons 'stmts (cons (cdr ap) (car pp)))) nm ftbl 0 nil (map) nil 0 0))
-           (cs (at w 2)) (deg (xa-list-len cs)))
-      (xa-fs-s3-pd-scan (cdr defs) ftbl
-        (put info nm (vec (if (car ap) (cdr pp) 0) (at w 0) (at w 1) (at w 3) (at w 4) (xa-fs-s3-pd-self-flow-p (at w 1) nm)))
-        (put outdeg nm deg) (xa-fs-s3-pd-add-rev nm cs rev) (if (fx= deg 0) (cons nm q) q)))))
+           (w (xa-fs-s3-pd-walk (list (cons 'stmts (cons (cdr ap) (car pp)))) ftbl 0 nil 0 0))
+           (isr-m (if (car ap) (cdr pp) 0)))
+      (xa-fs-s3-pd-scan (cdr defs) ftbl (put psums nm (vec isr-m (at w 0) (at w 2) (at w 3)))
+        (xa-fs-s3-pd-add-rev nm (at w 1) rev)
+        (if (fx= (fxor (fxor isr-m (at w 0)) (fxor (at w 2) (at w 3))) 0) q (cons nm q))))))
 
-;; Propagate callee `#(isr-mask unchk-mask extnb-mask addr-mask)` summaries across `pflows` of one function.
-(def- xa-fs-s3-pd-fold (pflows psums isr-m unchk-m extnb-m addr-m)
-  (if (null pflows)
-    (vec isr-m unchk-m extnb-m addr-m)
-    (let* ((e (car pflows)) (ps (get psums (at e 0))) (bit (fxshl 1 (at e 1))) (pm (at e 2)))
-      (if (null ps)
-        (xa-fs-s3-pd-fold (cdr pflows) psums isr-m unchk-m extnb-m addr-m)
-        (xa-fs-s3-pd-fold (cdr pflows) psums
-          (if (not (fx= (fxand (at ps 0) bit) 0)) (fxor isr-m pm) isr-m)
-          (if (not (fx= (fxand (at ps 1) bit) 0)) (fxor unchk-m pm) unchk-m)
-          (if (not (fx= (fxand (at ps 2) bit) 0)) (fxor extnb-m pm) extnb-m)
-          (if (not (fx= (fxand (at ps 3) bit) 0)) (fxor addr-m pm) addr-m))))))
+;; Slot `k` of caller summary `old` after adding caller mask `pm` when callee summary `ps` marks parameter `bit`.
+(def- xa-fs-s3-pd-join (old ps k bit pm)
+  (if (fx= (fxand (at ps k) bit) 0) (at old k) (fxor (at old k) pm)))
 
-;; Decrement callers' outdegrees and push newly ready callers onto `q`.
-(def- xa-fs-s3-pd-dec (callers outdeg q)
-  (if (null callers)
-    (cons outdeg q)
-    (let* ((c (car callers)) (d (fx- (xa-fs-s3-mget outdeg c 1) 1)))
-      (xa-fs-s3-pd-dec (cdr callers) (put outdeg c d) (if (fx= d 0) (cons c q) q)))))
+;; Push callee summary `ps` along flow edges `es`. A caller whose summary grows goes back on worklist `q`.
+(def- xa-fs-s3-pd-push (es ps psums q)
+  (if (null es)
+    (cons psums q)
+    (let* ((e (car es)) (nm (at e 0)) (bit (fxshl 1 (at e 1))) (pm (at e 2)) (old (get psums nm))
+           (new (vec (xa-fs-s3-pd-join old ps 0 bit pm) (xa-fs-s3-pd-join old ps 1 bit pm)
+                     (xa-fs-s3-pd-join old ps 2 bit pm) (xa-fs-s3-pd-join old ps 3 bit pm))))
+      (if (equal new old)
+        (xa-fs-s3-pd-push (cdr es) ps psums q)
+        (xa-fs-s3-pd-push (cdr es) ps (put psums nm new) (cons nm q))))))
 
-;; Kahn topological propagation over the acyclic leaf DAG in O(F + E).
-(def- xa-fs-s3-pd-kahn (q info outdeg rev psums)
+;; Least fixed point of the summaries over the whole call graph, cycles included. Masks only gain bits, so each leaf
+;; re-enters `q` at most once per mask bit and the total work stays linear in the number of flow edges.
+(def- xa-fs-s3-pd-fix (q rev psums)
   (if (null q)
     psums
-    (let* ((nm (car q)) (inf (get info nm))
-           (r (xa-fs-s3-pd-fold (at inf 2) psums (at inf 0) (at inf 1) (at inf 3) (at inf 4)))
-           (res (if (and (at inf 5) (not (fx= (at r 3) 0)))
-                  (vec (at r 0) (at r 1) (at r 2) -1)
-                  r))
-           (dq (xa-fs-s3-pd-dec (xa-fs-s3-mget rev nm nil) outdeg (cdr q))))
-      (xa-fs-s3-pd-kahn (cdr dq) info (car dq) rev (put psums nm res)))))
+    (let ((r (xa-fs-s3-pd-push (xa-fs-s3-mget rev (car q) nil) (get psums (car q)) psums (cdr q))))
+      (xa-fs-s3-pd-fix (cdr r) rev (car r)))))
 
-;; Attach per-parameter `#(isr-mask unchk-mask extnb-mask addr-mask)` DAG summaries to static context `sctx` (always computed
+;; Attach per-parameter `#(isr-mask unchk-mask extnb-mask addr-mask)` summaries to static context `sctx` (always computed
 ;; even for modules without local statics so `extern-object`, `link-range`, and `:borrowed` params enforce transitive rules).
 (def xa-fs-s3-with-psums (sctx defs ftbl)
   (if (not (vecp sctx))
     sctx
-    (let* ((sc (xa-fs-s3-pd-scan defs ftbl (map) (map) (map) nil))
-           (seed (if (xa-fs-s3-mentions-p defs 'slice-addr) (put (map) "xa-s-has-slice-addr" t) (map)))
-           (psums (xa-fs-s3-pd-kahn (at sc 3) (at sc 0) (at sc 1) (at sc 2) seed)))
+    (let* ((sc (xa-fs-s3-pd-scan defs ftbl (map) (map) nil))
+           (psums (xa-fs-s3-pd-fix (at sc 2) (at sc 1) (at sc 0))))
       (vec (vec-ref sctx 0) (vec-ref sctx 1) (vec-ref sctx 2) (vec-ref sctx 3) (vec-ref sctx 4)
            (vec-ref sctx 5) (vec-ref sctx 6) (vec-ref sctx 7) (vec-ref sctx 8) (vec-ref sctx 9) psums
            (vec-ref sctx 11) (vec-ref sctx 12) (vec-ref sctx 13) (vec-ref sctx 14) (vec-ref sctx 15)

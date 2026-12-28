@@ -173,7 +173,7 @@ __attribute__((noreturn)) void _start(void) {
   (if (null cases) t
     (let* ((c (car cases))
            (_w (write-file src (nth 2 c)))
-           (r (sys-exec (compile-args alien (nth 1 c) src obj (list profile "--allow-static-mut")) "")))
+           (r (sys-exec (compile-args alien (nth 1 c) src obj (list profile "--allow-static-mut" "--allow-bounded-recursion")) "")))
       (check (and (not (= (at r 0) 0)) (s/contains (cat (at r 1) (at r 2)) "slice-addr requires caller-owned storage"))
         (cat "reject " (car c) " " profile))
       (reject-ownership alien src obj profile (cdr cases)))))
@@ -207,7 +207,72 @@ __attribute__((noreturn)) void _start(void) {
        (def entry () -> u64 (return (call-leaf addr (bytes \"literal\"))))")
     ("address use in a non-return expression" "x86-64-linux"
       "(def- addr ((s (slice u8))) -> i64 (if (= (slice-addr s) 0) (return 1)) (return 2))
-       (def entry () -> i64 (local-buf b 16) (return (call-leaf addr b)))")))
+       (def entry () -> i64 (local-buf b 16) (return (call-leaf addr b)))")
+    ("local argument to the far leaf of a call cycle" "x86-64-linux"
+      "(def- a ((s (slice u8)) (n i64) (d i64)) -> i64 (attrs (max-depth 8))
+         (if (= n 0) (return 0)) (return (call-leaf bb s (- n 1) (+ d 1))))
+       (def- bb ((s (slice u8)) (n i64) (d i64)) -> i64 (attrs (max-depth 8))
+         (if (= (slice-addr s) 0) (return 1)) (return (call-leaf a s (- n 1) (+ d 1))))
+       (def entry () -> i64 (local-buf b 16) (return (call-leaf a b 3 0)))")
+    ("local argument to a call cycle that calls an address helper" "aarch64-linux"
+      "(def- addr ((s (slice u8))) -> u64 (return (slice-addr s)))
+       (def- a ((s (slice u8)) (n i64) (d i64)) -> u64 (attrs (max-depth 8))
+         (if (= n 0) (return (call-leaf addr s))) (return (call-leaf bb s (- n 1) (+ d 1))))
+       (def- bb ((s (slice u8)) (n i64) (d i64)) -> u64 (attrs (max-depth 8))
+         (return (call-leaf a s n (+ d 1))))
+       (def entry () -> u64 (local-buf b 16) (return (call-leaf bb b 3 0)))")
+    ("local argument that self-recursion moves into the address parameter" "x86-64-linux"
+      "(def- a ((s (slice u8)) (o (slice u8)) (n i64) (d i64)) -> u64 (attrs (max-depth 8))
+         (if (= n 0) (return (slice-addr o))) (return (call-leaf a o s (- n 1) (+ d 1))))
+       (def entry ((o (slice u8))) -> u64 (local-buf b 16) (return (call-leaf a b o 3 0)))")))
+
+;; Recursive helpers that keep private storage although another leaf of the module calls `slice-addr`.
+(def- recursion-cases () -> (list (list str))
+  '(("mutual recursion beside an unrelated slice-addr"
+      "(def- g ((s (slice u8))) -> u64 (return (slice-addr s)))
+       (def- a ((s (slice u8)) (n i64) (d i64)) -> i64 (attrs (max-depth 8))
+         (if (= n 0) (return (at s 0))) (return (call-leaf bb s (- n 1) (+ d 1))))
+       (def- bb ((s (slice u8)) (n i64) (d i64)) -> i64 (attrs (max-depth 8))
+         (if (= n 0) (return (at s 1))) (return (call-leaf a s (- n 1) (+ d 1))))
+       (def entry () -> i64 (local-buf b 16) (put-u8! b 0 7) (put-u8! b 1 9) (return (call-leaf a b 3 0)))
+       (def pub ((s (slice u8))) -> u64 (return (call-leaf g s)))")
+    ("self-recursion beside an unrelated slice-addr"
+      "(def- g ((s (slice u8))) -> u64 (return (slice-addr s)))
+       (def- a ((s (slice u8)) (n i64) (d i64)) -> i64 (attrs (max-depth 8))
+         (if (= n 0) (return (at s 0))) (return (call-leaf a s (- n 1) (+ d 1))))
+       (def entry () -> i64 (local-buf b 16) (put-u8! b 0 7) (return (call-leaf a b 3 0)))
+       (def pub ((s (slice u8))) -> u64 (return (call-leaf g s)))")
+    ("self-recursion that takes the address of another parameter"
+      "(def- a ((s (slice u8)) (o (slice u8)) (n i64) (d i64)) -> u64 (attrs (max-depth 8))
+         (if (= n 0) (return (+ (slice-addr o) (at s 0)))) (return (call-leaf a s o (- n 1) (+ d 1))))
+       (def entry ((o (slice u8))) -> u64 (local-buf b 16) (put-u8! b 0 7) (return (call-leaf a b o 3 0)))")))
+
+;; Compile every recursion case for both native targets with MIR verification.
+(def- accept-recursion ((alien str) (src str) (obj str) (profile str) (cases (list (list str)))) -> bool (!fs !exec !io)
+  (if (null cases) t
+    (let ((flags (list profile "--allow-static-mut" "--allow-bounded-recursion")))
+      (write-file src (nth 1 (car cases)))
+      (run-ok (compile-args alien "x86-64-linux" src obj flags))
+      (run-ok (compile-args alien "aarch64-linux" src obj flags))
+      (check t (cat "accept " (car (car cases)) " " profile))
+      (accept-recursion alien src obj profile (cdr cases)))))
+
+;; Leaf `f` passing struct pointer `p` of access `pm` and a slice `v` of its own field to a helper that takes them as `ps`.
+(def- alias-src ((pm str) (ps str) (args str)) -> str
+  (cat "(struct-layout S (n u64) (d (array u8 16)))
+(def- h (" ps ") -> i64 (return (+ (at s 1) (field-get S n q))))
+(def f ((p (ptr S" pm "))) -> i64 (field-slice v S d p) (return (call-leaf h " args ")))"))
+
+;; A struct pointer and a slice of its own field alias: a call may take both only when it can write through neither.
+(def- verify-field-aliases ((alien str) (src str) (obj str)) -> bool (!exec !io !fs)
+  (let ((need "twice with mutable access: ptr:p"))
+    (reject alien src obj (alias-src " mut" "(q (ptr S mut)) (s (slice u8 mut))" "p v") need)
+    (reject alien src obj (alias-src " mut" "(q (ptr S)) (s (slice u8 mut))" "p v") need)
+    (reject alien src obj (alias-src " mut" "(q (ptr S mut)) (s (slice u8))" "p v") need)
+    (reject alien src obj (alias-src " mut" "(s (slice u8 mut)) (q (ptr S))" "v p") need)
+    (write-file src (alias-src "" "(q (ptr S)) (s (slice u8))" "p v"))
+    (run-ok (compile-args alien "x86-64-linux" src obj nil))
+    (check t "accept a read-only struct pointer beside a read-only slice of its own field")))
 
 ;; Check simultaneous S3-8a pointer-table and relocated static sections in one hosted object.
 (def- verify-combined-elf ((alien str) (src str) (obj str)) -> bool (!exec !io !fs)
@@ -226,6 +291,84 @@ __attribute__((noreturn)) void _start(void) {
       "reject static struct with a floating-point field without permission"))
   (run-ok (compile-args alien "x86-64-linux" src obj '("--allow-fp-simd")))
   (check t "accept static struct with an authorized floating-point field"))
+
+;; Little-endian 32-bit field of `b` at `p`, and `b` with byte `p` replaced by `v`.
+(def- rd32 ((b str) (p i64)) -> i64
+  (fxor (byte b p) (fxor (fxshl (byte b (+ p 1)) 8) (fxor (fxshl (byte b (+ p 2)) 16) (fxshl (byte b (+ p 3)) 24)))))
+(def- poke ((b str) (p i64) (v i64)) -> str (cat (sub b 0 p) (bytes-byte v) (sub b (+ p 1) (len b))))
+
+;; Header offset of ELF section `name`, scanning headers from index `i`.
+(def- elf-sec ((b str) (name str) (i i64)) -> i64
+  (let* ((shoff (rd32 b 40)) (names (rd32 b (+ (+ shoff (* 64 (byte b 62))) 24)))
+         (h (+ shoff (* 64 i))) (p (+ names (rd32 b h))))
+    (cond ((>= i (byte b 60)) (error (cat "no ELF section " name)))
+          ((equal (sub b p (+ p (+ (len name) 1))) (cat name (bytes-byte 0))) h)
+          (t (elf-sec b name (+ i 1))))))
+
+;; Offset of the Mach-O load command `want`, walking from `p`.
+(def- macho-cmd ((b str) (want i64) (p i64)) -> i64
+  (if (= (rd32 b p) want) p (macho-cmd b want (+ p (rd32 b (+ p 4))))))
+
+;; Damaged copies of verified ELF object `b`: `(label bytes diagnostic)`.
+(def- elf-damage ((b str)) -> (list (list str))
+  (let* ((h (elf-sec b ".rela.data.rel.ro.static" 0)) (r (rd32 b (+ h 24))) (d (rd32 b (+ (elf-sec b ".data.rel.ro.static" 0) 24)))
+         (bad "ELF static address relocation differs from the verified slots"))
+    (list (list "ELF relocation addend" (poke b (+ r 16) 8) bad)
+          (list "ELF relocation slot" (poke b r (fxor (byte b r) 16)) bad)
+          (list "ELF relocation type" (poke b (+ r 8) 2) bad)
+          (list "ELF nonzero bytes in an address slot" (poke b d 1) bad)
+          (list "ELF relocation entry missing" (poke b (+ h 32) (- (byte b (+ h 32)) 24)) "missing ELF static address relocation"))))
+
+;; Damaged copies of verified COFF object `b`.
+(def- coff-damage ((b str)) -> (list (list str))
+  (let* ((h (string-find b ".rdata" 0)) (r (rd32 b (+ h 24))) (d (rd32 b (+ h 20)))
+         (bad ".rdata address relocations differ from the verified slots"))
+    (list (list "COFF .rdata relocation type" (poke b (+ r 8) 4) bad)
+          (list "COFF .rdata relocation slot" (poke b r (fxor (byte b r) 16)) bad)
+          (list "COFF .rdata relocation symbol" (poke b (+ r 4) (byte b (+ r 14))) bad)
+          (list "COFF .rdata inline addend" (poke b (+ d (rd32 b r)) 8) bad))))
+
+;; Damaged copies of verified Mach-O object `b`. Type 36 turns a symbol into an `N_FUN` debug entry.
+(def- macho-damage ((b str)) -> (list (list str))
+  (let* ((h (- (string-find b "__DATA_CONST" 0) 16)) (r (rd32 b (+ h 56))) (d (rd32 b (+ h 48)))
+         (sym (+ (rd32 b (+ (macho-cmd b 2 32) 8)) (* 16 (byte b (+ r 4)))))
+         (bad "Mach-O static address relocation differs from the verified slots"))
+    (list (list "Mach-O static relocation slot" (poke b r (fxor (byte b r) 16)) bad)
+          (list "Mach-O static relocation type and length" (poke b (+ r 7) 12) bad)
+          (list "Mach-O static relocation against an N_STAB entry" (poke b (+ sym 4) 36) bad)
+          (list "Mach-O static inline addend" (poke b (+ d (rd32 b r)) 8) bad)
+          (list "Mach-O static relocation entry missing" (poke b (+ h 60) (- (byte b (+ h 60)) 1)) "missing Mach-O static address relocation"))))
+
+;; The independent verifier must refuse each damaged object with its diagnostic.
+(def- reject-objects ((cmd (list str)) (bad str) (cases (list (list str)))) -> bool (!fs !io !exec)
+  (if (null cases) t
+    (let* ((c (car cases)) (_w (write-file bad (nth 1 c))) (r (sys-exec (append cmd (list "--obj-file" bad)) "")))
+      (check (and (not (= (at r 0) 0)) (s/contains (cat (at r 1) (at r 2)) (nth 2 c))) (cat "reject damaged object: " (car c)))
+      (reject-objects cmd bad (cdr cases)))))
+
+;; Accept the object the compiler wrote for `target`, then refuse every damaged copy of it.
+(def- verify-damage ((alien str) (verifier str) (dir str) (target str) (damage (fn (str) (list (list str)) ()))) -> bool (!fs !io !exec)
+  (let* ((src (cat dir "/damage.als")) (obj (cat dir "/damage.o")) (mir (cat dir "/damage.mir"))
+         (cmd (list verifier "--target" target "--air-file" mir "--strict-unpriv")))
+    (write-file src (statics-src))
+    (run-ok (compile-args alien target src obj (list "-O2" "--emit-mir" mir)))
+    (run-ok (append cmd (list "--obj-file" obj)))
+    (check t (cat target " object matches its verified MIR"))
+    (reject-objects cmd (cat dir "/damage.bad.o") (funcall damage (read-file obj)))))
+
+;; Moving a written table to read-only storage in the MIR must fail even when static mutation is allowed.
+(def- reject-ro-store ((alien str) (verifier str) (dir str) (target str)) -> bool (!fs !io !exec)
+  (let* ((src (cat dir "/ro.als")) (mir (cat dir "/ro.mir")) (rw "\".data\" 16 16 (data rw")
+         (cmd (list verifier "--target" target "--air-file" mir "--strict-unpriv" "--allow-static-mut")))
+    (write-file src "(static-data w (array u64 2) (1 2)) (def set ((v i64)) -> i64 (table-set! w 1 v) (return 0))")
+    (run-ok (compile-args alien target src (cat dir "/ro.o") (list "-O2" "--allow-static-mut" "--emit-mir" mir)))
+    (run-ok cmd)
+    (let ((text (read-file mir)))
+      (check (s/contains text rw) (cat target " MIR declares the writable table"))
+      (write-file mir (s/replace-all text rw "\".rodata.static\" 16 16 (data ro")))
+    (let ((r (sys-exec cmd "")))
+      (check (and (not (= (at r 0) 0)) (s/contains (cat (at r 1) (at r 2)) "write to read-only static xsd_w"))
+        (cat target " reject a store into a read-only static")))))
 
 ;; Compile non-ELF read-only data objects with no mutable-storage opt-in.
 (def- verify-portable-statics ((alien str) (src str) (obj str)) -> bool (!exec !io !fs)
@@ -261,12 +404,23 @@ __attribute__((noreturn)) void _start(void) {
            (aobj (inspect-elf readelf obj "aarch64-linux"))
            (arun (if (and (stringp cross) (stringp qemu)) (link-and-run "aarch64-linux" cross qemu cc-src obj bin) (skip "AArch64 cross-GCC or QEMU"))))
       (verify-portable-statics alien src obj)
+      (verify-damage alien verifier dir "x86-64-linux" elf-damage)
+      (verify-damage alien verifier dir "aarch64-linux" elf-damage)
+      (verify-damage alien verifier dir "x86-64-pc-windows-msvc" coff-damage)
+      (verify-damage alien verifier dir "aarch64-apple-none" macho-damage)
+      (reject-ro-store alien verifier dir "x86-64-linux")
+      (reject-ro-store alien verifier dir "aarch64-linux")
       (verify-static-fp alien src obj)
       (verify-combined-elf alien src obj)
       (let ((cases (ownership-cases)))
         (reject-ownership alien src obj "-O1" cases)
         (reject-ownership alien src obj "-O2" cases)
         (reject-ownership alien src obj "-Os" cases))
+      (let ((cases (recursion-cases)))
+        (accept-recursion alien src obj "-O1" cases)
+        (accept-recursion alien src obj "-O2" cases)
+        (accept-recursion alien src obj "-Os" cases))
+      (verify-field-aliases alien src obj)
       (reject alien src obj "(static-data a (array u64 1) ((leaf-addr missing)) :ro) (def f () -> i64 (return 0))" "unknown or ineligible static address target")
       (reject alien src obj "(static-data a (array u64 1) (1) :ro) (def f () -> i64 (table-set! a 0 2) (return 0))" "cannot modify read-only static-data")
       (reject alien src obj "(def f () -> f64 (let ((s (slice f64) (slice-from-addr 1 1))) (return 0.0)))" "literal address is misaligned")
