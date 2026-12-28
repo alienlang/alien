@@ -1,11 +1,14 @@
 ;;; tools/ci/ci_required.aln -- Commands that no `test-*` target covers and that a job of multi-target.yml must keep.
 ;;; tools/ci/check_ci_coverage.aln runs this beside ci_coverage.aln, whose YAML and shell scanners it uses. Each command in
-;;; `required-commands` must run where its failure fails the job.
+;;; `required-commands` must run where its failure fails the job. Each target in `required-recipes` has a recipe in the Makefile,
+;;; and everything there that decides what the recipe does matches a SHA-256 pin. Without a rule, but still in `.PHONY`, make says
+;;; "Nothing to be done" and ends with 0.
 
 (module ci_required
   (import ci_coverage :as cov)
+  (import crypto :as crypto)
   (import str :as s)
-  (export check-required-commands run-required-self-test)
+  (export check-required run-self-test)
 
   ;; The NEON harness as a gate. It leaves the id of this run and attempt in m13-linux.ok when both of its marker lines are there.
   (def- neon-gate () -> str
@@ -29,6 +32,7 @@
     (list (cons "core-and-mt" "build/alien-run --lib-dir lib tools/ci/run_gates.aln --self-test")
       (cons "core-and-mt" "build/alien-test --only 0 --dir src")
       (cons "core-and-mt" "make air-m2-selftest")
+      (cons "core-and-mt" "make templates-check")
       (cons "core-and-mt" "make test-umac-batch-image")
       (cons "core-and-mt" "make examples")
       (cons "core-and-mt" "make check-test-hygiene")
@@ -40,7 +44,8 @@
       (cons "core-and-mt" "build/alien-run --lib-dir lib tests/multi_target/mt_fuzz_oracle.aln --seed 42 --iters 40")
       (cons "core-and-mt" "build/alien-run --lib-dir lib tools/scripts/run-mt-ci.aln -- --jobs \"$(nproc)\" --no-skip")
       (cons "core-and-mt" (neon-gate))
-      (cons "core-and-mt" (neon-check))))
+      (cons "core-and-mt" (neon-check))
+      (cons "cold-bootstrap-x64" "make compiler-repeat-check")))
 
   ;; True for a blank line or a comment.
   (def- idle-line-p ((ln str)) -> bool (let ((tr (s/trim ln))) (or (fx= (len tr) 0) (fx= (at tr 0) 35))))
@@ -187,6 +192,69 @@
   ;; Problems with the commands that jobs of multi-target.yml must keep.
   (def check-required-commands ((yml str)) -> (list str) (required-errs yml (required-commands)))
 
+  ;; ===========================================================================
+  ;; 2. Recipes in the Makefile
+  ;; ===========================================================================
+
+  ;; Each required target with the accepted SHA-256 digests of its `rule-text`. The coverage gate runs from the trusted ref,
+  ;; so first land the digest of a new recipe beside the old one, then the recipe.
+  (def- required-recipes () -> (list (list str))
+    (list (list "templates-check" "fc141dae4fd8ea243d007b03ea641888a211f7e91ea18fdd58385790dfdf9ffe")
+          (list "compiler-repeat-check" "9697d7754bedceaf38432dbaf8483b3d0174b9c1f07ea714c345fdc7da22a358")))
+
+  ;; True when the word w is the variable name, alone or followed by something that is no letter, digit, `_` or `-`.
+  (def- names-p ((w str) (name str)) -> bool
+    (and (s/starts-with w name) (or (fx= (len w) (len name)) (not (cov/target-char-p (at w (len name)))))))
+
+  ;; True when ln sets how make runs every recipe, or includes another file, which could replace one.
+  (def- global-line-p ((ws (list str))) -> bool
+    (and (pairp ws)
+         (or (names-p (car ws) "SHELL") (names-p (car ws) ".SHELLFLAGS") (names-p (car ws) "MAKEFLAGS")
+             (names-p (car ws) "GNUMAKEFLAGS") (s/starts-with (car ws) ".IGNORE") (s/starts-with (car ws) "include")
+             (s/starts-with (car ws) "-include") (s/starts-with (car ws) "sinclude")
+             (and (not (null (member (car ws) '("override" "export")))) (global-line-p (cdr ws))))))
+
+  ;; The logical Makefile lines ls that decide what `make tgt` runs, each ended by a line feed: every rule that names tgt,
+  ;; with its recipe and the conditionals in it, its place in `.PHONY`, and the lines of global-line-p. mine is true inside
+  ;; such a rule. A rule inside a conditional gets a mark, and one inside `define` is no rule. Blank and comment lines don't
+  ;; end a recipe, so they are left out.
+  (def- rule-text ((ls (list str)) (tgt str) (depth i64) (in-def bool) (mine bool) (acc (list str))) -> str
+    (if (null ls)
+      (string-join (reverse (cons "" acc)) "\n")
+      (let* ((ln (car ls)) (recipe (s/starts-with ln "\t")) (clean (if recipe ln (cov/strip-unquoted-comment ln))) (tr (s/trim clean)))
+        (cond
+          (in-def (rule-text (cdr ls) tgt depth (not (equal tr "endef")) nil acc))
+          (recipe (rule-text (cdr ls) tgt depth nil mine (if mine (cons ln acc) acc)))
+          ((equal tr "") (rule-text (cdr ls) tgt depth nil mine acc))
+          ((cov/mk-define-start-p tr) (rule-text (cdr ls) tgt depth t nil acc))
+          ((cov/mk-directive-line-p tr) (rule-text (cdr ls) tgt (cov/mk-conditional-depth tr depth) nil mine (if mine (cons tr acc) acc)))
+          (t
+           (let* ((co (cov/find-mk-rule-colon clean 0 (len clean))) (head (if (fx> co 0) (cov/split-hws (cov/strip-grouped-amp (sub clean 0 co))) nil))
+                  (named (not (null (member tgt head)))) (mark (if (fx> depth 0) "in a conditional: " ""))
+                  (phony (and (equal head '(".PHONY")) (not (null (member tgt (cov/split-hws (sub clean (fx+ co 1) (len clean)))))))))
+             (rule-text (cdr ls) tgt depth nil named
+               (cond
+                 (phony (cons (cat mark ".PHONY") acc))
+                 ((or named (global-line-p (cov/split-hws tr))) (cons (cat mark tr) acc))
+                 (t acc)))))))))
+
+  ;; One problem for each target of reqs whose rule in the logical Makefile lines ls has no recipe or no accepted digest.
+  (def- recipe-errs ((reqs (list (list str))) (ls (list str)) (acc (list str))) -> (list str)
+    (if (null reqs)
+      (reverse acc)
+      (let* ((tgt (car (car reqs))) (txt (rule-text ls tgt 0 nil nil nil)) (h (crypto/sha256-hex txt)))
+        (recipe-errs (cdr reqs) ls
+          (cond
+            ((not (s/contains txt "\n\t")) (cons (cat "Makefile: " tgt " has no recipe, so `make " tgt "` would do nothing and succeed") acc))
+            ((null (member h (cdr (car reqs))))
+             (cons (cat "Makefile: the rule of " tgt " changed: check that it still does its work and fails when that fails, then first land its new pin beside the old one, and the recipe after it: " h) acc))
+            (t acc))))))
+
+  ;; Problems with the required commands in the workflow yml and with their recipes in the Makefile text mk.
+  (def check-required ((mk str) (yml str)) -> (list str)
+    (append (check-required-commands yml) (recipe-errs (required-recipes) (cov/join-mk-cont-loop (s/split-lines mk) nil nil nil) nil)))
+
+
   ;; Number of rows (label from to want) whose verdict on the workflow with `from` replaced by `to` is not want.
   (def- required-cases ((rows (list any)) (yml str) (fails i64)) -> i64 !io
     (if (null rows)
@@ -201,17 +269,22 @@
     (cat "      - run: |\n          # note\n          "
       (if (s/contains cmd "\n") (s/replace-all cmd "\n" "\n          ") (cat "build/alien-run --lib-dir lib tools/ci/run_gates.aln 'g@9: " cmd "'")) "\n"))
 
-  ;; Steps for each of reqs, but not for the one with number skip.
-  (def- st-steps ((reqs (list (pair str str))) (skip i64)) -> str
-    (if (null reqs) "" (cat (if (fx= skip 0) "" (st-step (cdr (car reqs)))) (st-steps (cdr reqs) (fx- skip 1)))))
+  ;; Steps for each of reqs that belongs to the job jid, but not for the one with number skip.
+  (def- st-steps ((reqs (list (pair str str))) (jid str) (skip i64)) -> str
+    (if (null reqs) "" (cat (if (or (fx= skip 0) (not (equal (car (car reqs)) jid))) "" (st-step (cdr (car reqs)))) (st-steps (cdr reqs) jid (fx- skip 1)))))
 
-  ;; Remove each required command and script of core-and-mt from a workflow that has all of them: only the error for that one may come.
+  ;; A workflow with the steps of both jobs of reqs, but not the one with number skip, and a summary that needs both jobs.
+  (def- st-table-yml ((reqs (list (pair str str))) (skip i64)) -> str
+    (cat "jobs:\n  core-and-mt:\n    steps:\n" (st-steps reqs "core-and-mt" skip) "  cold-bootstrap-x64:\n    steps:\n" (st-steps reqs "cold-bootstrap-x64" skip)
+      (s/replace-all (cov/st-sum "core-and-mt, cold-bootstrap-x64") "needs.core-and-mt, cold-bootstrap-x64.result" "needs.core-and-mt.result }}${{ needs.cold-bootstrap-x64.result")))
+
+  ;; Remove each required command and script from a workflow that has all of them: only the error for that one may come.
   (def- required-drops ((reqs (list (pair str str))) (left (list (pair str str))) (i i64) (fails i64)) -> i64 !io
     (if (null left)
       fails
-      (let ((cmd (cdr (car left))) (yml (cat "jobs:\n  core-and-mt:\n    steps:\n" (st-steps reqs i) (cov/st-sum "core-and-mt"))))
+      (let ((cmd (cdr (car left))) (yml (st-table-yml reqs i)))
         (required-drops reqs (cdr left) (fx+ i 1)
-          (cov/st-assert (equal (check-required-commands yml) (list (required-err "core-and-mt" cmd))) (cat "dropped: " cmd) fails)))))
+          (cov/st-assert (equal (check-required-commands yml) (list (required-err (car (car left)) cmd))) (cat "dropped: " cmd) fails)))))
 
   ;; Number of required texts that hold x.
   (def- count-reqs ((reqs (list (pair str str))) (x str) (n i64)) -> i64
@@ -220,7 +293,7 @@
   ;; Self-test of the table: nothing is missing with all of it, each entry is needed, and the NEON harness has its gate and its
   ;; step, whose script fails when one line of it changes.
   (def- required-table-test ((fails i64)) -> i64 !io
-    (let* ((reqs (required-commands)) (yml (cat "jobs:\n  core-and-mt:\n    steps:\n" (st-steps reqs -1) (cov/st-sum "core-and-mt")))
+    (let* ((reqs (required-commands)) (yml (st-table-yml reqs -1))
            (f1 (cov/st-assert (null (check-required-commands yml)) "all required commands are there" fails))
            (f2 (cov/st-assert (fx= (count-reqs reqs "m13-linux.ok" 0) 2) "the NEON gate and the step that checks its result are required" f1))
            (f3 (cov/st-assert (equal (check-required-commands (s/replace-all yml "  exit 1\n" "  exit 0\n")) (list (required-err "core-and-mt" (neon-check))))
@@ -265,4 +338,52 @@
       (if (fx= bad 0)
         (print (cat "[PASS] required commands self-test: " total "/" total " cases passed"))
         (print-err (cat "[FAIL] required commands self-test: " (str bad) " of " total " cases failed")))
-      bad)))
+      bad))
+
+  ;; Rule text of keep-me in the Makefile mk.
+  (def- st-rule-text ((mk str)) -> str (rule-text (cov/join-mk-cont-loop (s/split-lines mk) nil nil nil) "keep-me" 0 nil nil nil))
+
+  ;; Number of rows (label from to want) whose verdict on the Makefile with `from` replaced by `to` is not want.
+  (def- recipe-cases ((rows (list any)) (mk str) (fails i64)) -> i64 !io
+    (if (null rows)
+      fails
+      (let* ((r (car rows)) (from (nth 1 r)) (m (cov/join-mk-cont-loop (s/split-lines (s/replace-all mk from (nth 2 r))) nil nil nil))
+             (ok (null (recipe-errs (list (list "keep-me" (crypto/sha256-hex (st-rule-text mk)))) m nil))))
+        (recipe-cases (cdr rows) mk
+          (cov/st-assert (and (s/contains mk from) (equal ok (nth 3 r))) (cat "required recipe: " (nth 0 r)) fails)))))
+
+  ;; Number of required recipes that the check misses when only the `.PHONY` line of the target is left, or its recipe does nothing.
+  (def- lost-recipe-cases ((reqs (list (list str))) (fails i64)) -> i64 !io
+    (if (null reqs)
+      fails
+      (let* ((tgt (car (car reqs))) (phony (cat ".PHONY: " tgt)) (rule (cat tgt ":"))
+             (errs (lambda ((ls (list str))) -> (list str) (recipe-errs (list (car reqs)) ls nil)))
+             (f1 (cov/st-assert (pairp (errs (list phony))) (cat "required recipe: " tgt " only in .PHONY") fails))
+             (f2 (cov/st-assert (pairp (errs (list phony rule))) (cat "required recipe: " tgt " without a recipe") f1)))
+        (lost-recipe-cases (cdr reqs) (cov/st-assert (pairp (errs (list phony rule "\t@:"))) (cat "required recipe: " tgt " does nothing") f2)))))
+
+  ;; Self-test of the required recipes: edits that leave the recipe alone, and ways to drop, skip or mask it.
+  (def- run-recipe-self-test () -> i64 !io
+    (let* ((mk "X := 1\n.PHONY: all keep-me\nkeep-me: a | b\n\t@set -eu; work \\\n\t\tmore\n\t@check\n\nother: keep-me\n\t@x\n")
+           (h "keep-me: a | b\n") (r "\t@set -eu; work \\\n\t\tmore\n\t@check\n") (x "X := 1\n") (o "other: keep-me\n") (p ".PHONY: all keep-me\n")
+           (rows
+             (list (list "unchanged" x x t) (list "other recipe" "\t@x\n" "\t@y\n" t) (list "comment in the recipe" "\t@check\n" "# why\n\n\t@check\n" t)
+                   (list "one more phony target" p ".PHONY: all more keep-me\n" t) (list "rule deleted" (cat h r) "" nil) (list "recipe deleted" r "" nil)
+                   (list "recipe is a comment" r "# \t@check\n" nil) (list "no-op" r "\t@:\n" nil) (list "echo" r "\t@echo check\n" nil)
+                   (list "line dropped" "\t@check\n" "" nil) (list "|| true" "@check" "@check || true" nil) (list "failure ignored" "@check" "-@check" nil)
+                   (list "exit first" "set -eu; work" "set -eu; exit 0; work" nil) (list "skipped by a conditional" r (cat "ifdef NEVER\n" r "endif\n") nil)
+                   (list "rule in a conditional" (cat h r) (cat "ifdef NEVER\n" h r "endif\n") nil) (list "rule in a define" (cat h r) (cat "define D\n" h r "endef\n") nil)
+                   (list "later rule wins" o (cat "keep-me:\n\t@:\n" o) nil) (list "later rule for two targets" o (cat "z keep-me:\n\t@:\n" o) nil)
+                   (list "later rule on one line" o (cat "keep-me: ; @:\n" o) nil) (list "variable of the target" o (cat "keep-me: A = true\n" o) nil)
+                   (list "not phony" p ".PHONY: all\n" nil) (list "phony in a conditional" p (cat "ifdef NEVER\n" p "endif\n") nil)
+                   (list ".IGNORE" x ".IGNORE:\n" nil) (list "MAKEFLAGS" x "MAKEFLAGS += -n\n" nil) (list "exported MAKEFLAGS" x "export MAKEFLAGS := -i\n" nil)
+                   (list "variables with longer names" x "X := 1\nSHELL_HELPER := a\nMAKEFLAGS2 := b\n" t) (list "SHELL with a computed end" x "SHELL$(E) := /bin/true\n" nil)
+                   (list "SHELL" x "override SHELL := /bin/true\n" nil) (list "include" x "include other.mk\n" nil)))
+           (bad (lost-recipe-cases (required-recipes) (recipe-cases rows mk 0))) (total (str (fx+ (length rows) (fx* 3 (length (required-recipes)))))))
+      (if (fx= bad 0)
+        (print (cat "[PASS] required recipes self-test: " total "/" total " cases passed"))
+        (print-err (cat "[FAIL] required recipes self-test: " (str bad) " of " total " cases failed")))
+      bad))
+
+  ;; Self-tests of the required commands and recipes. Returns the number of failed cases.
+  (def run-self-test () -> i64 !io (fx+ (run-required-self-test) (run-recipe-self-test))))
