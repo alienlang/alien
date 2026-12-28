@@ -1,0 +1,128 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Win64/Linux bit-for-bit parity for dw.embed_wasm, dw.embed_lite_wasm, web.aml and
+;;; browser.aml_sexp. dw.udf_jit was excluded: its module header declares (!jit !try)
+;;; effects, so it is not pure (--caps none) like the four covered modules. It is replaced
+;;; by browser.aml_mods.aml_sexp (pure). Note that browser.aml_sexp is also covered on main
+;;; by win64_arrow_ipc_dump_ai_memory_web_live_aml_sexp_parity_test.aln; the 71 aml_sexp
+;;; rows here add clamp-boundary, escape-path, Unicode boundary, and depth/node edge checks
+;;; alongside dw.embed_wasm, dw.embed_lite_wasm, and web.aml.
+;;; Every export of the four is covered with an independent value check except one named
+;;; exception: the SafeAml bin bytes with their sha256 digest (replicating the .aml byte
+;;; encoder in Python is disproportionate; the open path uses verbatim text, traced tiers 0
+;;; and 2 and sha256 consistency). ew-render-len 330 is the library's own rendered SQL
+;;; length for the fixed CTE/window/having query; the rendered SQL was inspected and verified
+;;; and its byte length pinned, so no separate Python SQL renderer model is claimed.
+;;; Expected values come from an independent Python oracle (data generators, standard SQL
+;;; semantics, exact SplitMix/HLL, a faithful port of the Accept/qvalue and S-expression
+;;; readers); error strings and the -1 refusal codes are library-chosen tags in the sources.
+;;; Coverage is the named rows below: the specific limits and rules that have a row are
+;;; covered. The Not covered / Not isolated lists in this header, the fixture headers, and
+;;; the commit message name known gaps and may be incomplete. Not covered (web.aml): the exact
+;;; media-type length check at lib/web/aml.aln:151 (aml+binary variant); q=0.5- at :103;
+;;; q=1.x at :113; mixed case of the exact-mime argument to accept-parse-q; space after q=. Not
+;;; covered (aml_sexp): 1.5 read as integer 85 at lib/browser/aml_mods/aml_sexp.aln:117; the {
+;;; after \u and the bounds check before it at :88; \r and other atom delimiters; the
+;;; 128-byte atom limit inside a list; strings as nodes; end of input in a comment. Not
+;;; isolated: the params-q-loop seen-q==0 tail at lib/web/aml.aln:123 is unreachable while
+;;; the :132 latch is present (seen-q never becomes 0 on its own); seen-q==0 at :132 is
+;;; subsumed by the qv==0 half of the same latch; the item-level ok==nil at :167 is subsumed
+;;; by the header-level -2 at :183 for every DQUOTE input that reaches it; ap-pos-then-zero
+;;; breaks two rules at once (duplicate q and the q=0 latch); ap-unterm and ap-trailbs break
+;;; the quoted-string termination rule together with the header-level -2 path; cnt==0 at
+;;; lib/browser/aml_mods/aml_sexp.aln:61 is covered by acc==0 in the same or (acc is 0 when
+;;; cnt is 0). Rows ap-2hdr-carry0 and ap-2hdr-carry0-q pin q=0 carryover across a second
+;;; Accept header line for quote-free lines and for a quote-free first line followed by a
+;;; quoted second line, and ap-esc-hidden pins an escaped quote hiding a media type. Negative
+;;; sizes are probed for ew-q6 and ew-hll only. The landed harness owns
+;;; bounds, compiler sharing, exact DLL validation,
+;;; private Wine prefixes, fail-closed --no-skip and cleanup; all four builds reject
+;;; transcript tampering. The suite refuses a caller-owned WINEPREFIX fail-closed so private
+;;; cleanup always runs, and it pins the Linux O1 rowchk transcript against a hardcoded
+;;; expected table so an always-true w/check cannot pass by parity alone. Linux compiles
+;;; with --link-exe (host cc) because the two dw modules use export-c, which --bin refuses;
+;;; Win64 compiles with --out-obj as usual.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target
+;;;   tests/multi_target/win64_parity_ext/win64_dw_wasm_web_aml_sexp_parity_test.aln --no-skip
+
+(import mt_test_helpers :only (tally3-check))
+(import sh :as sh)
+(import win64_parity_harness :as h)
+
+;; Five focused programs; rowchk is the negative control for the row checker.
+(def- programs () -> (list str) (list "embdw" "litew" "webaml" "amlsexp" "rowchk"))
+
+;; Only these files are entry points; w.aln is a shared assertion helper.
+(def- fixtures () -> str "tests/multi_target/fixtures/win64_dw_wasm_web_aml_sexp_parity")
+
+;; Independent expected Linux O1 transcript for rowchk: pins w/check detection, not just parity.
+;; A mutually consistent always-true w/check prints nc-wrong = ok and fails this exact match.
+(def- rowchk-want () -> str
+  (cat "a = 1\n" "complete\n" "nc-direct-bad = err\n" "nc-direct-good = ok\n"
+        "nc-wrong = err\n" "nc-dup = err\n" "nc-miss = err\n" "nc-unknown = err\n"
+        "nc-order = err\n" "nc-good = ok\n" "complete\n"))
+
+;; Disjoint command logs and single-worker pools; no caller-owned cache is required.
+;; Linux uses --link-exe (dw modules ship export-c, refused by --bin); Win64 uses --out-obj.
+(def- compile-jobs ((env h/Env) (bs (list h/Build))) -> (list h/Job)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec (list (cons "ALIEN_POOL_MAX_WORKERS" "1")) 100 (h/file-of env b ".cc")
+              (append (list "build/alien" "--lib-dir" "lib" "--lib-dir" (fixtures) (h/build-opt b)
+                            "--file" (cat (fixtures) "/" (h/build-name b) ".aln"))
+                (if (h/build-win b) (list "--target" "win64" "--out-obj" (h/file-of env b ".obj"))
+                  (list "--link-exe" (h/file-of env b ".exe")))))
+        (compile-jobs env (cdr bs))))))
+
+;; Adapt bounded results to the landed check-compiled shape.
+(def- compiled ((bs (list h/Build)) (rs (list h/Run))) -> (list any)
+  (if (null bs) nil
+    (let ((b (car bs)) (r (car rs)))
+      (cons (vec (h/label b) (at r 0) (at r 1) (at r 2)) (compiled (cdr bs) (cdr rs))))))
+
+;; Serial execution prevents competing initialization of a private Wine prefix.
+(def- jobs ((env h/Env) (bs (list h/Build)) (vars h/Vars) (runner (list str))) -> (list h/Job)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec vars 120 (h/file-of env b ".run") (append runner (list (h/file-of env b ".exe"))))
+        (jobs env (cdr bs) vars runner)))))
+
+;; Every build rejects all five harness mutations, including CRLF and loss of completion.
+(def- checked ((st (list i64)) (b h/Build) (r h/Run) (want str)) -> (list i64) !io
+  (let* ((ok (and (fx= (at r 0) 0) (equal (at r 2) "") (h/same? want (at r 1))))
+         (st1 (h/check-run st (cat (h/label b) " runs") r))
+         (st2 (tally3-check st1 (cat (h/label b) " gives byte-identical complete output") ok)))
+    (tally3-check st2 (cat (h/label b) " refuses all transcript tampering")
+      (and ok (h/tampering-refused? (at r 1))))))
+
+;; Only successful, complete, independently asserted Linux O1 transcripts become references.
+(def- references ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (out (map str str)))
+  -> (pair (list i64) (map str str)) !io
+  (if (null bs) (cons st out)
+    (let* ((b (car bs)) (r (car rs)) (text (at r 1))
+           (ok (and (fx= (at r 0) 0) (equal (at r 2) "") (h/same? text text))))
+      (references (checked st b r text) (cdr bs) (cdr rs) (if ok (put out (h/title b) text) out)))))
+
+;; Compare every other target/optimization tuple to the checked reference of its program.
+(def- compare ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (list i64) !io
+  (if (null bs) st
+    (compare (checked st (car bs) (car rs) (get-or refs (h/title (car bs)) "")) (cdr bs) (cdr rs) refs)))
+
+;; Build each tuple once through run-files with harness-standard compiler sharing.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (programs)) (l1 (h/builds names "-O1" nil)) (l2 (h/builds names "-O2" nil))
+         (wins (append (h/builds names "-O1" t) (h/builds names "-O2" t))) (all (append l1 l2 wins))
+         (st1 (h/check-compiled (list 0 0 0) env all (compiled all (h/run-files env (h/compilers) (compile-jobs env all)))))
+         (ref (references st1 l1 (h/run-files env 1 (jobs env l1 nil nil)) (map)))
+         (st1b (tally3-check (car ref) "rowchk gives the independent expected transcript"
+                 (equal (get-or (cdr ref) "rowchk" "") (rowchk-want))))
+         (st2 (compare st1b l2 (h/run-files env 1 (jobs env l2 nil nil)) (cdr ref))))
+    (if (not (equal (h/tools-no-linker tools) "")) st2
+      (let ((st3 (h/link-all st2 env wins tools)))
+        (if (not (equal (h/tools-no-runner tools) "")) st3
+          (compare st3 wins (h/run-files env 1 (jobs env wins (h/wine-vars env tools) (list (h/tools-runner tools)))) (cdr ref)))))))
+
+;; Fail closed on --no-skip and refuse caller-owned WINEPREFIX so private cleanup always runs.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (equal (sh/getenv-or "WINEPREFIX" "") "")
+    (h/suite-main "win64_dw_wasm_web_aml_sexp_parity" (cdr (sys-argv)) 520 suite)
+    (progn (print-err "[FAIL] win64_dw_wasm_web_aml_sexp_parity: unset WINEPREFIX for private Wine cleanup") 1)))

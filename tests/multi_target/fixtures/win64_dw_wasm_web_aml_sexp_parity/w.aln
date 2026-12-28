@@ -1,0 +1,39 @@
+;;; Strict row checker for the Win64/Linux DW and AML parity suite.
+;;; w/check fails loudly on any wrong value; w/finish fails loudly when the emitted
+;;; rows are not exactly the manifest (duplicate, missing, unknown or reordered
+;;; labels all break the exact sequence match). w/must turns setup errors into loud
+;;; failures instead of silently substituting defaults.
+(module w
+  (import result :as r)
+  (export check must finish)
+  ;; Equality is against an independent expected value; success prints the actual
+  ;; value as one "label = value" row.
+  (def check ((name str) (got any) (want any)) -> str
+    (if (equal got want) (cat name " = " (str got) "\n")
+      (error (cat "wrong " name ": " (str got) ", expected " (str want)))))
+  ;; Setup refuses errors rather than substituting a default or an empty value.
+  (def (must a) ((x (r/Result a str))) -> a
+    (match x ((r/Ok v) v) ((r/Err e) (error (cat "setup: " e)))))
+  ;; Label of a row line: text before " = ", or "" when the line has no delimiter.
+  (def- row-pfx ((line str)) -> str
+    (let ((eq (string-find line " = " 0)))
+      (if (fx< eq 0) "" (sub line 0 eq))))
+  ;; Labels of every nonempty line of text, in order.
+  (def- labels-of ((text str) (acc (list str))) -> (list str)
+    (if (equal text "") (reverse acc)
+      (let ((nl (string-find text "\n" 0)))
+        (if (fx< nl 0) (reverse (cons (row-pfx text) acc))
+          (labels-of (sub text (fx+ nl 1) (len text))
+            (if (fx= nl 0) acc (cons (row-pfx (sub text 0 nl)) acc)))))))
+  ;; Exact sequence equality between got labels and the manifest.
+  (def- manifest-ok ((got (list str)) (want (list str))) -> bool
+    (if (null want)
+      (null got)
+      (and (not (null got)) (equal (car got) (car want))
+           (manifest-ok (cdr got) (cdr want)))))
+  ;; Verify the exact row manifest, then emit the transcript with the harness marker.
+  (def finish ((text str) (labels (list str))) -> i64 (!io !exec)
+    (let ((got (labels-of text nil)))
+      (if (manifest-ok got labels)
+        (progn (write-stdout text) (write-stdout "complete\n") 0)
+        (error (cat "wrong rows: got " (str (len got)) ", expected " (str (len labels))))))))

@@ -1,0 +1,154 @@
+;;; Win64/Linux parity fixture for browser.aml_sexp (pure zero-interning S-expression lexer/AST reader).
+;; Covered here: SxVal constructors SxAtom/SxStr/SxInt/SxList, sx-parse, sx-is-atom?, sx-atom-str,
+;;; sx-is-str?, sx-str-val, sx-is-int?, sx-int-val, sx-list-vals. Every export is covered.
+;; Limits: the named rows pin the clamped budgets (document bytes 1024 and string bytes
+;;; 1024 at their clamp floors, depth 16 and nodes 4096 with floors 1): depth 15 ok and 16 refused, nodes 65535 ok
+;;; and 65536 refused, string content 1024 ok and 1025 refused, document 1024 ok and 1025 refused.
+;;; The string limit is also checked on the escape path (backslash-early decoded 1024 ok and 1025
+;;; refused), plus unterminated strings via the escape path, \u 6 vs 7 hex digits, unterminated
+;;; \u{ via an escaped quote, digit overflow at 2^61 (acc path) alongside the 2^58 nxt path, and
+;;; Unicode 10FFFF/D7FF/DFFF/E000 boundaries. Depth decrease is checked with sibling (a)(b)
+;;; lists at depth 15/16. Escape bodies print actual values and list elements print actual values.
+;;; Coverage is the named rows below; the Not covered / Not isolated lists name known gaps
+;;; with no single-rule row and may be incomplete. Not covered: 1.5 read as integer 85 at lib/browser/aml_mods/aml_sexp.aln:117;
+;;; the { after \u and the bounds check before it at :88; \r and other atom delimiters; the
+;;; 128-byte atom limit inside a list; strings as nodes; end of input in a comment. Not isolated:
+;;; cnt==0 at lib/browser/aml_mods/aml_sexp.aln:61 is covered by acc==0 in the same or (acc is 0
+;;; when cnt is 0). Expected values
+;;; come from an independent Python port of the reader (bitset delimiters, bounded digit parse with
+;;; 2^58-1 maximum, escape and \u validation, node accounting at the 16x multiplier). Error strings
+;;; are library-chosen tags read from the module source.
+(import result :as res)
+(import browser.limits :as lim)
+(import browser.aml_sexp :as sx)
+(import w :as w)
+
+;; 33-slot limits with one field tightened (doc/str at clamp floor 1024; depth 16, nodes 4096); the rest stay at the defaults.
+(def- mk-lims ((f0 i64) (f4 i64) (f5 i64) (f9 i64)) -> lim/BrowserLimits
+  (lim/make-browserlimits f0 16777216 50 5 f4 f5 2048 8 32768 f9
+    3686400 8388608 4194304 33554432 524288 4194304 64 4096 8388608 100000 8
+    500000 1000000 20000000 16384 8388608 10000 32 256 200000 4 4 67108864))
+(def- d-lims () -> lim/BrowserLimits (lim/browser-default-limits))
+(def- depth-lims () -> lim/BrowserLimits (mk-lims 4194304 16 4096 1024))
+(def- nodes-lims () -> lim/BrowserLimits (mk-lims 4194304 64 4096 4194304))
+(def- str-lims () -> lim/BrowserLimits (mk-lims 4194304 64 50000 1024))
+(def- doc-lims () -> lim/BrowserLimits (mk-lims 1024 64 50000 4194304))
+
+;; Parse result as its Err string, or "OK" when it parses.
+(def- perr ((r (res/Result sx/SxVal str))) -> str
+  (match r ((res/Err e) e) ((res/Ok _) "OK")))
+(def- ok-atom ((r (res/Result sx/SxVal str))) -> str
+  (match r ((res/Ok v) (sx/sx-atom-str v)) ((res/Err e) e)))
+(def- ok-int ((r (res/Result sx/SxVal str))) -> i64
+  (match r ((res/Ok v) (sx/sx-int-val v)) ((res/Err _) 0)))
+(def- ok-str ((r (res/Result sx/SxVal str))) -> str
+  (match r ((res/Ok v) (sx/sx-str-val v)) ((res/Err e) e)))
+(def- ok-n ((r (res/Result sx/SxVal str))) -> i64
+  (match r ((res/Ok v) (len (sx/sx-list-vals v))) ((res/Err _) -1)))
+;; UTF-8 byte pairs for the check docs (avoids non-ASCII literals).
+(def- sx-pat-eacute () -> str
+  (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 8) 195) 169)))
+;; Grinning-face scalar via codepoint bytes (avoids non-ASCII literals).
+(def- sx-pat-emoji () -> str
+  (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 8) 240) 159) 152) 128)))
+;; Re-parse the dotted-list doc for the sx-dot middle-element check.
+(def- sx-pat-dot () -> (res/Result sx/SxVal str) (sx/sx-parse "(a . b)" (d-lims)))
+
+;; n copies of s concatenated (for large generated docs).
+(def- rep ((s str) (n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (rep s (fx- n 1) (cat acc s))))
+;; Flat list doc with k atoms, for the node-count boundary.
+(def- flat ((k i64)) -> str (cat "(" (rep "a " k "") ")"))
+
+;; Every label below in exact row order for w/finish.
+(def- labels () -> (list str)
+  (list "sx-ctor-list" "sx-ctor-atom" "sx-ctor-str" "sx-ctor-int"
+        "sx-mismatch1" "sx-mismatch2"
+        "sx-atom" "sx-int" "sx-neg" "sx-minus" "sx-sci" "sx-max"
+        "sx-over" "sx-overflow" "sx-ws" "sx-list" "sx-list-els" "sx-list0" "sx-nest-leaf" "sx-nest" "sx-dot" "sx-cmt" "sx-tab" "sx-ints" "sx-ints3" "sx-str" "sx-str0" "sx-strnl" "sx-strr" "sx-strt" "sx-strbs" "sx-strq" "sx-stra"
+        "sx-u6ok" "sx-u7bad" "sx-u10FFFF" "sx-uD7FF" "sx-uDFFF" "sx-uE000"
+        "sx-emoji" "sx-eacute"
+        "sx-err-empty" "sx-err-wsonly" "sx-err-nul" "sx-err-utf8"
+        "sx-err-unterm" "sx-err-unterm-esc" "sx-err-dangle" "sx-err-badesc" "sx-err-u0"
+        "sx-err-usur" "sx-err-uover" "sx-err-uhex" "sx-err-uunter" "sx-err-rp"
+        "sx-err-lp" "sx-err-trail" "sx-atom128" "sx-atom129"
+        "sx-depth15" "sx-depth16" "sx-depth-sib" "sx-depth-sibs" "sx-nodes65535" "sx-nodes65536"
+        "sx-str1024" "sx-str1025" "sx-esclen1024" "sx-esclen1025" "sx-doc1024" "sx-doc1025"))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (let* ((d (d-lims))
+         (nul-doc (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 8) 97) 0) 98)))
+         (ff-doc (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 8) 97) 255) 98))))
+    (w/finish (cat
+(w/check "sx-ctor-list" (list (sx/sx-is-atom? (sx/SxList (list (sx/SxInt 1)))) (len (sx/sx-list-vals (sx/SxList (list (sx/SxInt 1)))))) (list nil 1))
+(w/check "sx-ctor-atom" (list (sx/sx-is-atom? (sx/SxAtom "k")) (sx/sx-atom-str (sx/SxAtom "k"))) (list t "k"))
+(w/check "sx-ctor-str" (list (sx/sx-is-str? (sx/SxStr "v")) (sx/sx-str-val (sx/SxStr "v"))) (list t "v"))
+(w/check "sx-ctor-int" (list (sx/sx-is-int? (sx/SxInt 7)) (sx/sx-int-val (sx/SxInt 7))) (list t 7))
+(w/check "sx-mismatch1" (list (sx/sx-atom-str (sx/SxInt 5)) (sx/sx-int-val (sx/SxAtom "x"))) (list "" 0))
+(w/check "sx-mismatch2" (list (sx/sx-str-val (sx/SxInt 5)) (sx/sx-is-str? (sx/SxAtom "x")) (len (sx/sx-list-vals (sx/SxAtom "x")))) (list "" nil 0))
+      (w/check "sx-atom" (ok-atom (sx/sx-parse "hello" d)) "hello")
+      (w/check "sx-int" (ok-int (sx/sx-parse "123" d)) 123)
+      (w/check "sx-neg" (ok-int (sx/sx-parse "-42" d)) -42)
+      (w/check "sx-minus" (ok-atom (sx/sx-parse "-" d)) "-")
+      (w/check "sx-sci" (ok-atom (sx/sx-parse "1e5" d)) "1e5")
+      (w/check "sx-max" (ok-int (sx/sx-parse "288230376151711743" d)) 288230376151711743)
+      (w/check "sx-over" (ok-atom (sx/sx-parse "288230376151711744" d)) "288230376151711744")
+      (w/check "sx-overflow" (ok-atom (sx/sx-parse "2305843009213693960" d)) "2305843009213693960")
+      (w/check "sx-ws" (ok-n (sx/sx-parse "  (a)  " d)) 1)
+(w/check "sx-list" (ok-n (sx/sx-parse "(a b)" d)) 2)
+      (w/check "sx-list-els" (list (sx/sx-atom-str (car (sx/sx-list-vals (w/must (sx/sx-parse "(a b c)" d))))) (sx/sx-atom-str (car (cdr (sx/sx-list-vals (w/must (sx/sx-parse "(a b c)" d)))))) (sx/sx-atom-str (car (cdr (cdr (sx/sx-list-vals (w/must (sx/sx-parse "(a b c)" d)))))))) (list "a" "b" "c"))
+      (w/check "sx-list0" (ok-n (sx/sx-parse "()" d)) 0)
+      (w/check "sx-nest-leaf" (sx/sx-is-atom? (car (sx/sx-list-vals (car (sx/sx-list-vals (w/must (sx/sx-parse "((a))" d))))))) t)
+      (w/check "sx-nest" (len (sx/sx-list-vals (car (sx/sx-list-vals (w/must (sx/sx-parse "((a))" d)))))) 1)
+      (w/check "sx-dot" (match (sx-pat-dot) ((res/Ok v) (list (ok-n (res/Ok v)) (sx/sx-atom-str (car (cdr (sx/sx-list-vals v)))))) ((res/Err e) (list -999 "ERR"))) (list 3 "."))
+      (w/check "sx-cmt" (ok-n (sx/sx-parse "(a ;c\nb)" d)) 2)
+            (w/check "sx-tab" (ok-n (sx/sx-parse "(a\tb)" d)) 2)
+      (w/check "sx-ints" (sx/sx-int-val (car (sx/sx-list-vals (w/must (sx/sx-parse "(1 2 003)" d))))) 1)
+      (w/check "sx-ints3" (sx/sx-int-val (car (cdr (cdr (sx/sx-list-vals (w/must (sx/sx-parse "(1 2 003)" d))))))) 3)
+      (w/check "sx-str" (ok-str (sx/sx-parse "\"hi\"" d)) "hi")
+      (w/check "sx-str0" (ok-str (sx/sx-parse "\"\"" d)) "")
+      (w/check "sx-strnl" (list (len (sx/sx-str-val (w/must (sx/sx-parse "\"a\\nb\"" d)))) (byte (sx/sx-str-val (w/must (sx/sx-parse "\"a\\nb\"" d))) 0) (byte (sx/sx-str-val (w/must (sx/sx-parse "\"a\\nb\"" d))) 1) (byte (sx/sx-str-val (w/must (sx/sx-parse "\"a\\nb\"" d))) 2)) (list 3 97 10 98))
+      (w/check "sx-strr" (list (len (sx/sx-str-val (w/must (sx/sx-parse "\"a\\rb\"" d)))) (byte (sx/sx-str-val (w/must (sx/sx-parse "\"a\\rb\"" d))) 0) (byte (sx/sx-str-val (w/must (sx/sx-parse "\"a\\rb\"" d))) 1) (byte (sx/sx-str-val (w/must (sx/sx-parse "\"a\\rb\"" d))) 2)) (list 3 97 13 98))
+      (w/check "sx-strt" (list (len (sx/sx-str-val (w/must (sx/sx-parse "\"a\\tb\"" d)))) (byte (sx/sx-str-val (w/must (sx/sx-parse "\"a\\tb\"" d))) 0) (byte (sx/sx-str-val (w/must (sx/sx-parse "\"a\\tb\"" d))) 1) (byte (sx/sx-str-val (w/must (sx/sx-parse "\"a\\tb\"" d))) 2)) (list 3 97 9 98))
+      (w/check "sx-strbs" (list (len (sx/sx-str-val (w/must (sx/sx-parse "\"a\\\\b\"" d)))) (byte (sx/sx-str-val (w/must (sx/sx-parse "\"a\\\\b\"" d))) 0) (byte (sx/sx-str-val (w/must (sx/sx-parse "\"a\\\\b\"" d))) 1) (byte (sx/sx-str-val (w/must (sx/sx-parse "\"a\\\\b\"" d))) 2)) (list 3 97 92 98))
+      (w/check "sx-strq" (list (len (sx/sx-str-val (w/must (sx/sx-parse "\"a\\\"b\"" d)))) (byte (sx/sx-str-val (w/must (sx/sx-parse "\"a\\\"b\"" d))) 0) (byte (sx/sx-str-val (w/must (sx/sx-parse "\"a\\\"b\"" d))) 1) (byte (sx/sx-str-val (w/must (sx/sx-parse "\"a\\\"b\"" d))) 2)) (list 3 97 34 98))
+      (w/check "sx-stra" (ok-str (sx/sx-parse "\"\\u{41}\"" d)) "A")
+      (w/check "sx-u6ok" (ok-str (sx/sx-parse "\"\\u{000041}\"" d)) "A")
+      (w/check "sx-u7bad" (perr (sx/sx-parse "\"\\u{0000041}\"" d)) "ERR_SYNTAX: invalid hex digit in \\u{...}")
+      (w/check "sx-u10FFFF" (perr (sx/sx-parse "\"\\u{10FFFF}\"" d)) "OK")
+      (w/check "sx-uD7FF" (perr (sx/sx-parse "\"\\u{D7FF}\"" d)) "OK")
+      (w/check "sx-uDFFF" (perr (sx/sx-parse "\"\\u{DFFF}\"" d)) "ERR_SYNTAX: invalid Unicode scalar in \\u{...}")
+      (w/check "sx-uE000" (perr (sx/sx-parse "\"\\u{E000}\"" d)) "OK")
+      (w/check "sx-emoji" (ok-str (sx/sx-parse "\"\\u{1F600}\"" d)) (sx-pat-emoji))
+      (w/check "sx-eacute" (ok-atom (sx/sx-parse (sx-pat-eacute) d)) (sx-pat-eacute))
+                                          (w/check "sx-err-empty" (perr (sx/sx-parse "" d)) "ERR_SYNTAX: empty document")
+      (w/check "sx-err-wsonly" (perr (sx/sx-parse "   " d)) "ERR_SYNTAX: unexpected EOF")
+      (w/check "sx-err-nul" (perr (sx/sx-parse nul-doc d)) "ERR_SYNTAX: NUL byte rejected")
+      (w/check "sx-err-utf8" (perr (sx/sx-parse ff-doc d)) "ERR_UTF8: invalid UTF-8 in .aml document")
+      (w/check "sx-err-unterm" (perr (sx/sx-parse "\"abc" d)) "ERR_SYNTAX: unterminated string literal")
+      (w/check "sx-err-unterm-esc" (perr (sx/sx-parse "\"a\\\"" d)) "ERR_SYNTAX: unterminated string literal")
+      (w/check "sx-err-dangle" (perr (sx/sx-parse "\"a\\\"x\\" d)) "ERR_SYNTAX: dangling escape in string")
+      (w/check "sx-err-badesc" (perr (sx/sx-parse "\"abc\\q\"" d)) "ERR_SYNTAX: unsupported string escape")
+      (w/check "sx-err-u0" (perr (sx/sx-parse "\"\\u{0}\"" d)) "ERR_SYNTAX: invalid Unicode scalar in \\u{...}")
+      (w/check "sx-err-usur" (perr (sx/sx-parse "\"\\u{D800}\"" d)) "ERR_SYNTAX: invalid Unicode scalar in \\u{...}")
+      (w/check "sx-err-uover" (perr (sx/sx-parse "\"\\u{110000}\"" d)) "ERR_SYNTAX: invalid Unicode scalar in \\u{...}")
+      (w/check "sx-err-uhex" (perr (sx/sx-parse "\"\\u{Z}\"" d)) "ERR_SYNTAX: invalid hex digit in \\u{...}")
+      (w/check "sx-err-uunter" (perr (sx/sx-parse "\"\\\"\\u{" d)) "ERR_SYNTAX: unterminated \\u{...} escape")
+      (w/check "sx-err-rp" (perr (sx/sx-parse ")" d)) "ERR_SYNTAX: unexpected ')'")
+      (w/check "sx-err-lp" (perr (sx/sx-parse "(a" d)) "ERR_SYNTAX: unterminated '('")
+      (w/check "sx-err-trail" (perr (sx/sx-parse "(a) (b)" d)) "ERR_SYNTAX: trailing tokens after top-level (aml ...) form")
+      (w/check "sx-atom128" (perr (sx/sx-parse (rep "a" 128 "") d)) "OK")
+      (w/check "sx-atom129" (perr (sx/sx-parse (rep "a" 129 "") d)) "ERR_LIMIT: atom exceeds 128 bytes")
+      (w/check "sx-depth15" (perr (sx/sx-parse (cat (rep "(" 15 "") "a" (rep ")" 15 "")) (depth-lims))) "OK")
+      (w/check "sx-depth16" (perr (sx/sx-parse (cat (rep "(" 16 "") "a" (rep ")" 16 "")) (depth-lims))) "ERR_LIMIT: S-expression depth exceeds max_depth")
+      (w/check "sx-depth-sib" (perr (sx/sx-parse (cat (rep "(" 14 "") "(a)(b)" (rep ")" 14 "")) (depth-lims))) "OK")
+      (w/check "sx-depth-sibs" (perr (sx/sx-parse (cat "(" (rep "(a)" 20 "") ")") (depth-lims))) "OK")
+      (w/check "sx-nodes65535" (perr (sx/sx-parse (flat 65535) (nodes-lims))) "OK")
+      (w/check "sx-nodes65536" (perr (sx/sx-parse (flat 65536) (nodes-lims))) "ERR_LIMIT: S-expression token/node count exceeds limit")
+      (w/check "sx-str1024" (perr (sx/sx-parse (cat "\"" (rep "a" 1024 "") "\"") (str-lims))) "OK")
+      (w/check "sx-str1025" (perr (sx/sx-parse (cat "\"" (rep "a" 1025 "") "\"") (str-lims))) "ERR_LIMIT: string literal exceeds limit")
+      (w/check "sx-esclen1024" (perr (sx/sx-parse (cat "\"\\n" (rep "a" 1023 "") "\"") (str-lims))) "OK")
+      (w/check "sx-esclen1025" (perr (sx/sx-parse (cat "\"\\n" (rep "a" 1024 "") "\"") (str-lims))) "ERR_LIMIT: string literal exceeds limit")
+      (w/check "sx-doc1024" (perr (sx/sx-parse (cat "\"" (rep "a" 1022 "") "\"") (doc-lims))) "OK")
+      (w/check "sx-doc1025" (perr (sx/sx-parse (cat "\"" (rep "a" 1023 "") "\"") (doc-lims))) "ERR_LIMIT: document exceeds max_doc_bytes"))
+      (labels))))
