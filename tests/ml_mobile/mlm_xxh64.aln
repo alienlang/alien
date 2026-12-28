@@ -1,4 +1,11 @@
-;;; Exercise the shipping C ABI against the immutable pre-port implementation.
+;;; Checked-in deterministic XXH64 golden vectors (Quality 09:20Z anti-gaming ruling).
+;;; Verifies BOTH Pure Alien bytes-xxh64 (all 260 golden vectors) AND the actual compiled
+;;; shipping ext/ml_mobile/ampk_xxh64_e11_s.als leaf + ampk_run.c C ABI across host native,
+;;; ASan+UBSan, freestanding AArch64 (QEMU), and Wasm32 (Node), including every mid-stream
+;;; prefix digest against Pure Alien's golden table, exact pending-state shadow checks,
+;;; odd-address Wasm buffers, and ampk_verify_hash with 13-byte short reads + tamper checks. Zero history lookup, zero
+;;; retired C oracle, zero embedded C source strings. The shipping leaf exposes seed zero
+;;; only: its 32 nonzero-seed input cases use explicitly documented seed-zero projections.
 (module mlm_xxh64
   (import mlm_test_common :as tc)
   (import mlm_fixture_lib :as fx)
@@ -7,94 +14,725 @@
   (import sh :as sh)
   (export native runtime wasm)
 
-  ;; Use the exact ampk_run.c blob from the parent, not a reimplementation or a moving branch.
-  (def- reference () -> (? str) (!io !fs-ro !exec)
-    (let* ((git (sh/which "git")) (blob "71530307ef119e265df7bcd874f99ace0fd86872")
-           (r (if git (sh/exec-cmd (list git "cat-file" "blob" blob) "") (vec 1 "" ""))))
-      (if (not (fx= (at r 0) 0)) nil
-        (let* ((src (at r 1)) (a (s/index-of src "#define XXH64_P1")) (b (s/index-of src "int ampk_read_exact(")))
-          (if (or (fx< a 0) (fx<= b a)) (error "invalid pinned XXH64 reference")
-            (s/replace-all (sub src a b) "ampk_xxh64_" "base_xxh64_"))))))
+  ;; One golden vector: hash bytes-xxh64(buf, off, off+len, seed) must equal want.
+  (struct Xv (off i64) (len i64) (seed i64) (want int))
 
-  ;; Sparse C initializer for a real packer fixture, including the independently computed file digest.
-  (def- nonzero ((p str) (i i64) (acc (list str))) -> str
-    (if (fx= i (len p)) (string-join acc ",")
-      (let ((b (byte p i)))
-        (nonzero p (fx+ i 1) (if (fx= b 0) acc (cons (cat "[" (str i) "]=" (str b)) acc))))))
+  ;; One package vector: stored header hash, whole-file hash, tamper zeroed hash.
+  (struct PkgVec (stored int) (whole int) (tamper int))
 
-  ;; The C-ABI probe compares all non-padding state bytes after each update, including a null empty
-  ;; update. Repeated finalization and continuation catch accidental writes during the tail mix.
-  (def- bridge ((ref str) (pkg str)) -> str
+  ;; Old-probe split inputs: pattern at unaligned offset 1, every length 0..97 (seed 0).
+  (def- sweep98 () -> (list Xv)
+    (list
+    (make-xv 1 0 0 17241709254077376921)
+    (make-xv 1 1 0 9701871626016452848)
+    (make-xv 1 2 0 16178012860239995040)
+    (make-xv 1 3 0 6131417343888198722)
+    (make-xv 1 4 0 9341607565762634619)
+    (make-xv 1 5 0 12405441509013150959)
+    (make-xv 1 6 0 4051819925398861275)
+    (make-xv 1 7 0 9031920051697368774)
+    (make-xv 1 8 0 14575270784890119552)
+    (make-xv 1 9 0 3517875918040837869)
+    (make-xv 1 10 0 13979958332893404302)
+    (make-xv 1 11 0 11366223244343628469)
+    (make-xv 1 12 0 10135395008020158764)
+    (make-xv 1 13 0 14497620738788663436)
+    (make-xv 1 14 0 7615816441078915737)
+    (make-xv 1 15 0 10465046950239166983)
+    (make-xv 1 16 0 6627037674183115294)
+    (make-xv 1 17 0 18369242642898139221)
+    (make-xv 1 18 0 10593663894201118267)
+    (make-xv 1 19 0 13173007306652403967)
+    (make-xv 1 20 0 5916351161994654908)
+    (make-xv 1 21 0 14286856132957022001)
+    (make-xv 1 22 0 4034537692894727288)
+    (make-xv 1 23 0 5835226073952497405)
+    (make-xv 1 24 0 5932315936494051698)
+    (make-xv 1 25 0 12786295911884111058)
+    (make-xv 1 26 0 2202384281311854546)
+    (make-xv 1 27 0 17691324578366741827)
+    (make-xv 1 28 0 14466716567036309466)
+    (make-xv 1 29 0 6540598454701111428)
+    (make-xv 1 30 0 16453504042225507270)
+    (make-xv 1 31 0 16976783867321056895)
+    (make-xv 1 32 0 7245684035173314638)
+    (make-xv 1 33 0 17900826188397897648)
+    (make-xv 1 34 0 6158305226908754453)
+    (make-xv 1 35 0 940045166877499337)
+    (make-xv 1 36 0 8738723875249727143)
+    (make-xv 1 37 0 8755975159888864193)
+    (make-xv 1 38 0 2666701112419565215)
+    (make-xv 1 39 0 1314712364658532322)
+    (make-xv 1 40 0 13892643556167049762)
+    (make-xv 1 41 0 15264743802380594378)
+    (make-xv 1 42 0 9380395417309259843)
+    (make-xv 1 43 0 12201826912318869048)
+    (make-xv 1 44 0 10437312648517256573)
+    (make-xv 1 45 0 17856221673179909655)
+    (make-xv 1 46 0 15941025246914132808)
+    (make-xv 1 47 0 6288657356867649278)
+    (make-xv 1 48 0 10458926683909068568)
+    (make-xv 1 49 0 17902389641174363923)
+    (make-xv 1 50 0 15561732665400634730)
+    (make-xv 1 51 0 4614066039436704356)
+    (make-xv 1 52 0 1487724562619297169)
+    (make-xv 1 53 0 14892650308620156922)
+    (make-xv 1 54 0 9140745911510285253)
+    (make-xv 1 55 0 14002117138276959443)
+    (make-xv 1 56 0 4203265962846682553)
+    (make-xv 1 57 0 8429334379748332373)
+    (make-xv 1 58 0 9115894204338242744)
+    (make-xv 1 59 0 4293978498049360668)
+    (make-xv 1 60 0 15136533364183278304)
+    (make-xv 1 61 0 14498801084339973624)
+    (make-xv 1 62 0 6450042689294608050)
+    (make-xv 1 63 0 2629449464115195182)
+    (make-xv 1 64 0 5641412017336171411)
+    (make-xv 1 65 0 16112766797091826592)
+    (make-xv 1 66 0 15069064845146717781)
+    (make-xv 1 67 0 15249377049651508794)
+    (make-xv 1 68 0 5898344140241067489)
+    (make-xv 1 69 0 7125293517240357322)
+    (make-xv 1 70 0 15319298714634819267)
+    (make-xv 1 71 0 15341593940590864541)
+    (make-xv 1 72 0 1533591819961400509)
+    (make-xv 1 73 0 1532341709059189108)
+    (make-xv 1 74 0 11105926164694720166)
+    (make-xv 1 75 0 2139790704705921764)
+    (make-xv 1 76 0 2618324752568093870)
+    (make-xv 1 77 0 1225921329152865693)
+    (make-xv 1 78 0 13001589530817621389)
+    (make-xv 1 79 0 17360936507111130032)
+    (make-xv 1 80 0 14681901143454456681)
+    (make-xv 1 81 0 12438935236665211043)
+    (make-xv 1 82 0 5590214362035293909)
+    (make-xv 1 83 0 6939458259328717725)
+    (make-xv 1 84 0 2459566551966024713)
+    (make-xv 1 85 0 11158497754608939110)
+    (make-xv 1 86 0 4787043082372477640)
+    (make-xv 1 87 0 13668300487699487601)
+    (make-xv 1 88 0 3356477912477128481)
+    (make-xv 1 89 0 9546697141517174856)
+    (make-xv 1 90 0 5637021690220050807)
+    (make-xv 1 91 0 11528590964520864713)
+    (make-xv 1 92 0 2623686567773228650)
+    (make-xv 1 93 0 1759750864840669994)
+    (make-xv 1 94 0 11093553665148106785)
+    (make-xv 1 95 0 18356220173756650274)
+    (make-xv 1 96 0 9613706102770265261)
+    (make-xv 1 97 0 16193120380072217882)))
+
+  ;; Aligned sweep: pattern at offset 0, every length 0..64 (seed 0): empty, short 1..31,
+  ;; stripe boundaries 32, 33 and 64, and 65..97 context.
+  (def- sweep64 () -> (list Xv)
+    (list
+    (make-xv 0 0 0 17241709254077376921)
+    (make-xv 0 1 0 17695417848494312630)
+    (make-xv 0 2 0 7540140378944532153)
+    (make-xv 0 3 0 630422209713548968)
+    (make-xv 0 4 0 17334088332154548989)
+    (make-xv 0 5 0 1458160810930852792)
+    (make-xv 0 6 0 12436314466180974642)
+    (make-xv 0 7 0 4003708822078560342)
+    (make-xv 0 8 0 10512331970049221637)
+    (make-xv 0 9 0 9626252148565895676)
+    (make-xv 0 10 0 3991324683367935026)
+    (make-xv 0 11 0 5909849280080379808)
+    (make-xv 0 12 0 8207308024344780956)
+    (make-xv 0 13 0 7144642762250409496)
+    (make-xv 0 14 0 2893671175238685020)
+    (make-xv 0 15 0 4748521024185638261)
+    (make-xv 0 16 0 2574900228311475634)
+    (make-xv 0 17 0 6736115641776927392)
+    (make-xv 0 18 0 10192709279640381813)
+    (make-xv 0 19 0 10615898439593137445)
+    (make-xv 0 20 0 13921656329436749297)
+    (make-xv 0 21 0 3973111944142319638)
+    (make-xv 0 22 0 2897985551848246382)
+    (make-xv 0 23 0 13992804473793091074)
+    (make-xv 0 24 0 8681630081381796212)
+    (make-xv 0 25 0 2707845273949388215)
+    (make-xv 0 26 0 11769806125769945095)
+    (make-xv 0 27 0 13858464515318839480)
+    (make-xv 0 28 0 7953591853555608437)
+    (make-xv 0 29 0 12422510935599875756)
+    (make-xv 0 30 0 9019144471145887808)
+    (make-xv 0 31 0 7151502452249862937)
+    (make-xv 0 32 0 13706731992606704248)
+    (make-xv 0 33 0 2389286566715728735)
+    (make-xv 0 34 0 4733987177787093039)
+    (make-xv 0 35 0 6787710409149408345)
+    (make-xv 0 36 0 10322579916465231145)
+    (make-xv 0 37 0 14278865607951616292)
+    (make-xv 0 38 0 17285942041828223963)
+    (make-xv 0 39 0 7661319438315678067)
+    (make-xv 0 40 0 4434914645522719367)
+    (make-xv 0 41 0 12529965694366364735)
+    (make-xv 0 42 0 16227304288539468665)
+    (make-xv 0 43 0 13026271214382573116)
+    (make-xv 0 44 0 7914716148661067520)
+    (make-xv 0 45 0 3177772609082577362)
+    (make-xv 0 46 0 6999945521558133414)
+    (make-xv 0 47 0 1683786832847893820)
+    (make-xv 0 48 0 2088304728949232795)
+    (make-xv 0 49 0 14361957960074708340)
+    (make-xv 0 50 0 7324699344531066639)
+    (make-xv 0 51 0 13864347173250576829)
+    (make-xv 0 52 0 3139620138326498441)
+    (make-xv 0 53 0 11484352896298596205)
+    (make-xv 0 54 0 5653760540946342940)
+    (make-xv 0 55 0 13109105162911632893)
+    (make-xv 0 56 0 11829812409074462006)
+    (make-xv 0 57 0 13669747409590983111)
+    (make-xv 0 58 0 8437048372311449454)
+    (make-xv 0 59 0 8637365638001721172)
+    (make-xv 0 60 0 6603983181537066840)
+    (make-xv 0 61 0 8084859308800316194)
+    (make-xv 0 62 0 13852218227642618635)
+    (make-xv 0 63 0 2285533768846207921)
+    (make-xv 0 64 0 1596204907133954620)))
+
+  ;; Stripe and multi-stripe boundaries: offsets 0 and 1 at 65, 96, 97, 100, 128, 255, 256,
+  ;; 257, 511, 512, 1024 and 4096 bytes (seed 0).
+  (def- stripes () -> (list Xv)
+    (list
+    (make-xv 0 65 0 10489862028638169011)
+    (make-xv 1 65 0 16112766797091826592)
+    (make-xv 0 96 0 3964031693159457543)
+    (make-xv 1 96 0 9613706102770265261)
+    (make-xv 0 97 0 9683045408929725762)
+    (make-xv 1 97 0 16193120380072217882)
+    (make-xv 0 100 0 481607815944602991)
+    (make-xv 1 100 0 13501433737968263457)
+    (make-xv 0 128 0 14126947519531943255)
+    (make-xv 1 128 0 1067900448388402154)
+    (make-xv 0 255 0 2879684249331178907)
+    (make-xv 1 255 0 13049677344957985189)
+    (make-xv 0 256 0 17242364157760593516)
+    (make-xv 1 256 0 5059942837450943799)
+    (make-xv 0 257 0 15872383531181404848)
+    (make-xv 1 257 0 14885625994136934811)
+    (make-xv 0 511 0 11862146514547555593)
+    (make-xv 1 511 0 14215009557520271388)
+    (make-xv 0 512 0 5697886653497370726)
+    (make-xv 1 512 0 11385146046123892560)
+    (make-xv 0 1024 0 3586577664645624002)
+    (make-xv 1 1024 0 1582879433789402588)
+    (make-xv 0 4096 0 14718461877168228358)
+    (make-xv 1 4096 0 16127826426187662304)))
+
+  ;; Seeded vectors: seeds 0, 1, 7, 42 and -1 (2^64-1) over empty, short, stripe and large inputs.
+  (def- seeded () -> (list Xv)
+    (list
+    (make-xv 0 0 0 17241709254077376921)
+    (make-xv 0 0 1 15397730242686860875)
+    (make-xv 0 0 7 10804243736805655561)
+    (make-xv 0 0 42 11002672306508523268)
+    (make-xv 0 0 -1 2994696410035606400)
+    (make-xv 0 1 0 17695417848494312630)
+    (make-xv 0 1 1 7294960839486492561)
+    (make-xv 0 1 7 7936681167792389730)
+    (make-xv 0 1 42 1067589099684441610)
+    (make-xv 0 1 -1 4613524968433354841)
+    (make-xv 0 31 0 7151502452249862937)
+    (make-xv 0 31 1 3865129048331276947)
+    (make-xv 0 31 7 11039733502712330459)
+    (make-xv 0 31 42 5366534198754110122)
+    (make-xv 0 31 -1 9110655458311815614)
+    (make-xv 0 32 0 13706731992606704248)
+    (make-xv 0 32 1 5205830855586140109)
+    (make-xv 0 32 7 8429612006150540399)
+    (make-xv 0 32 42 7733917835999947192)
+    (make-xv 0 32 -1 10437750434876196080)
+    (make-xv 1 97 0 16193120380072217882)
+    (make-xv 1 97 1 13599982775765222992)
+    (make-xv 1 97 7 10592506463115571118)
+    (make-xv 1 97 42 6121672879638150433)
+    (make-xv 1 97 -1 7419966001237840433)
+    (make-xv 0 512 0 5697886653497370726)
+    (make-xv 0 512 1 17857767783956234304)
+    (make-xv 0 512 7 4204874766588933134)
+    (make-xv 0 512 42 13169801900059783717)
+    (make-xv 0 512 -1 13449838409973065438)
+    (make-xv 7 64 0 4012279431521362029)
+    (make-xv 7 64 1 10532844606450914267)
+    (make-xv 7 64 7 16119968718674275056)
+    (make-xv 7 64 42 13661928083352273756)
+    (make-xv 7 64 -1 15541726055503272074)
+    (make-xv 31 33 0 15603791798080900368)
+    (make-xv 31 33 1 2840778383373941190)
+    (make-xv 31 33 7 14148696391146879993)
+    (make-xv 31 33 42 5222739183650114427)
+    (make-xv 31 33 -1 17227206086695353421)))
+
+  ;; Mid-stream golden anchors at offset 1 (seed 0), covering length 98 and power-of-two/64 KiB boundaries.
+  (def- mid-goldens () -> (list Xv)
+    (list
+    (make-xv 1 98 0 757992253457670232)
+    (make-xv 1 99 0 4987907051165270881)
+    (make-xv 1 127 0 6719153601523411654)
+    (make-xv 1 128 0 1067900448388402154)
+    (make-xv 1 129 0 16434487950006134764)
+    (make-xv 1 255 0 13049677344957985189)
+    (make-xv 1 256 0 5059942837450943799)
+    (make-xv 1 257 0 14885625994136934811)
+    (make-xv 1 511 0 14215009557520271388)
+    (make-xv 1 512 0 11385146046123892560)
+    (make-xv 1 1024 0 1582879433789402588)
+    (make-xv 1 4096 0 16127826426187662304)
+    (make-xv 1 16384 0 9622913371171339115)
+    (make-xv 1 32768 0 16183555346573295998)
+    (make-xv 1 65535 0 1361716918384637988)
+    (make-xv 1 65536 0 11088555903277571076)
+    (make-xv 1 65632 0 18137396288818536889)
+    (make-xv 1 65633 0 17249383951268692337)))
+
+  ;; Chunk-regime final hash: the full 65,633-byte old-probe buffer at offset 1 (seed 0).
+  (def- chunk-want () -> int
+    17249383951268692337)
+
+  ;; 1-bit mutants: flip bit 0 of the first byte (empty becomes a single 0x01 byte), seed 0.
+  (def- mutants () -> (list Xv)
+    (list
+    (make-xv 0 32 0 6491434184998979389)
+    (make-xv 1 97 0 17411552140566534515)
+    (make-xv 0 512 0 10276551960635529929)
+    (make-xv 7 64 0 1246880295831853160)
+    (make-xv 0 0 0 9962287286179718960)))
+
+  ;; Full AMPK payloads: base-package then valid-packages 0..7, in order.
+  (def- pkg-vecs () -> (list PkgVec)
+    (list
+    (make-pkgvec 2092087410349617813 4895579563582970904 279550161168876594)
+    (make-pkgvec 18188308479360940102 4682603645310248055 16777214972962812590)
+    (make-pkgvec 6320455482456192110 2486046357549627748 9687691087285125718)
+    (make-pkgvec 6113298095541680039 1107831791032928838 16193957085578782990)
+    (make-pkgvec 14491695712725304086 17340047474905543894 15490096620329305481)
+    (make-pkgvec 13764765897178610138 6492488766798007271 13464347726393699204)
+    (make-pkgvec 3308514991578080900 18162597005586986273 13335453130301965767)
+    (make-pkgvec 6659695467752884947 17923461126009866876 12845780030369691137)
+    (make-pkgvec 18033857164339342075 13841845133848960391 3200963294970917147)))
+
+  ;; The old-probe pattern buffer: B[i] = (197*i + (i >> 5) + 11) mod 256, 65,634 bytes.
+  (def- pat-buf ((n i64) (i i64) (sb !strbuf)) -> str
+    (if (fx= i n) (strbuf-to-str sb)
+      (pat-buf n (fx+ i 1) (strbuf-push-byte! sb (fxand (fx+ (fx+ (fx* i 197) (fxshr i 5)) 11) 255)))))
+
+  ;; Check one vector in range and substring forms.
+  (def- check-vec ((buf str) (v Xv) (tag str)) -> i64 !io
+    (let* ((off (xv-off v)) (n (xv-len v)) (sd (xv-seed v)) (want (xv-want v))
+           (end (fx+ off n))
+           (got-r (bytes-xxh64 buf off end sd))
+           (got-s (bytes-xxh64 (sub buf off end) 0 n sd)))
+      (if (and (= got-r want) (= got-s want)) 0
+        (progn (print-err (cat "[FAIL] XXH64 " (cat tag (cat ": off=" (cat (str off) (cat " len=" (cat (str n)
+                                          (cat " seed=" (cat (str sd) (cat " got=" (cat (str got-r)
+                                              (cat " sub=" (cat (str got-s) " want=" (str want)))))))))))))) 1))))
+
+  ;; Run every vector of xs; returns the failure count.
+  (def- run-vecs ((buf str) (xs (list Xv)) (tag str) (bad i64)) -> i64 !io
+    (if (null xs) bad
+      (run-vecs buf (cdr xs) tag (fx+ bad (check-vec buf (car xs) tag)))))
+
+  ;; Two-piece concatenation (k, rest) must hash to the one-shot golden for covered inputs.
+  (def- check-splits ((buf str) (bad i64)) -> i64 !io
+    (let* ((cases (list (list 1 97 48) (list 0 64 32) (list 7 64 13) (list 0 512 1) (list 0 512 511)))
+           (splits (splits-loop buf cases 0)))
+      (fx+ bad (if (fx= splits 0) 0
+                 (progn (print-err "[FAIL] XXH64 splits: two-piece concatenation hash differs") 1)))))
+
+  ;; One split case: hash(cat(prefix, suffix)) must equal the one-shot golden for (off, n).
+  (def- split-case ((buf str) (off i64) (n i64) (k i64)) -> i64
+    (let ((want (bytes-xxh64 buf off (fx+ off n) 0))
+          (got (bytes-xxh64 (cat (sub buf off (fx+ off k)) (sub buf (fx+ off k) (fx+ off n))) 0 n 0)))
+      (if (= got want) 0 1)))
+
+  ;; Loop over (off n k) triples.
+  (def- splits-loop ((buf str) (cs (list (list i64))) (bad i64)) -> i64
+    (if (null cs) bad
+      (let ((c (car cs)))
+        (splits-loop buf (cdr cs) (fx+ bad (split-case buf (nth 0 c) (nth 1 c) (nth 2 c)))))))
+
+  ;; Flip bit 0 of byte 0 of s (empty becomes one 0x01 byte), then require the mutant golden.
+  (def- check-mutant ((buf str) (v Xv) (bad i64)) -> i64 !io
+    (let* ((off (xv-off v)) (n (xv-len v)) (want (xv-want v))
+           (s (sub buf off (fx+ off n)))
+           (m (if (fx= n 0) (bytes-byte 1) (cat (bytes-byte (fxxor (byte s 0) 1)) (sub s 1 n))))
+           (got (bytes-xxh64 m 0 (len m) 0))
+           (orig (bytes-xxh64 s 0 (len s) 0)))
+      (if (and (= got want) (not (= got orig))) bad
+        (progn (print-err (cat "[FAIL] XXH64 mutant: off=" (cat (str off) (cat " len=" (cat (str n) " hashed")))))
+               (fx+ bad 1)))))
+
+  ;; Loop over mutant vectors.
+  (def- run-mutants ((buf str) (xs (list Xv)) (bad i64)) -> i64 !io
+    (if (null xs) bad
+      (run-mutants buf (cdr xs) (check-mutant buf (car xs) bad))))
+
+  ;; Header hash field: little-endian u64 at byte 56.
+  (def- hdr-hash ((pkg str)) -> int
+    (bytes-u64-at pkg 56))
+
+  ;; The file with bytes 56..63 zeroed, as ampk_verify_hash hashes it.
+  (def- zeroed ((pkg str)) -> str
+    (cat (sub pkg 0 56) (cat (bytes-u32 0) (cat (bytes-u32 0) (sub pkg 64 (len pkg))))))
+
+  ;; Check one package against its golden triple, plus tamper rejection.
+  (def- check-pkg ((pkg str) (g PkgVec) (tag str) (bad i64)) -> i64 !io
+    (let* ((stored (hdr-hash pkg))
+           (got-z (bytes-xxh64 (zeroed pkg) 0 (len pkg) 0))
+           (got-w (bytes-xxh64 pkg 0 (len pkg) 0))
+           (tamp (cat (sub pkg 0 (fx- (len pkg) 1)) (bytes-byte (fxxor (byte pkg (fx- (len pkg) 1)) 1))))
+           (got-t (bytes-xxh64 (zeroed tamp) 0 (len tamp) 0)))
+      (if (and (= stored (pkgvec-stored g)) (= got-z (pkgvec-stored g))
+               (= got-w (pkgvec-whole g)) (not (= got-t (pkgvec-stored g)))
+               (= got-t (pkgvec-tamper g)))
+        bad
+        (progn (print-err (cat "[FAIL] XXH64 packages: " tag)) (fx+ bad 1)))))
+
+  ;; Check every package in order against pkg-vecs.
+  (def- run-pkgs ((pkgs (list str)) (gs (list PkgVec)) (bad i64)) -> i64 !io
+    (if (or (null pkgs) (null gs))
+      (if (and (null pkgs) (null gs)) bad
+        (progn (print-err "[FAIL] XXH64 packages: count mismatch") (fx+ bad 1)))
+      (run-pkgs (cdr pkgs) (cdr gs)
+                (check-pkg (car pkgs) (car gs) (str (len pkgs)) bad))))
+
+  ;; The shipping leaf has no seed parameter: use the checked-in seed-zero golden for that same input.
+  ;; Nonzero-seed outputs remain independently checked by bytes-xxh64; never invent a seeded leaf ABI.
+  (def- zero-for ((v Xv) (xs (list Xv))) -> Xv
+    (if (null xs) (error "missing seed-zero input golden")
+      (let ((x (car xs)))
+        (if (and (fx= (xv-off x) (xv-off v)) (fx= (xv-len x) (xv-len v)) (fx= (xv-seed x) 0)) x
+          (zero-for v (cdr xs))))))
+
+  ;; All 40 seeded input spans exercise the seed-zero shipping leaf, using explicit seed-zero projection.
+  (def- leaf-seeded ((xs (list Xv)) (acc (list Xv))) -> (list Xv)
+    (if (null xs) (reverse acc)
+      (leaf-seeded (cdr xs) (cons (zero-for (car xs) (seeded)) acc))))
+
+  ;; Return k zero bytes.
+  (def- zeros ((k i64)) -> str
+    (if (fx<= k 0) "" (cat (bytes-byte 0) (zeros (fx- k 1)))))
+
+  ;; Zero padding to bring n bytes up to an 8-byte boundary.
+  (def- pad8 ((n i64)) -> str
+    (let ((rem (fxand n 7)))
+      (if (fx= rem 0) "" (zeros (fx- 8 rem)))))
+
+  ;; Encode one Xv record as (off u32, len u32, want u64).
+  (def- enc-xv ((v Xv)) -> str
+    (bytes-concat (list (bytes-u32 (xv-off v)) (bytes-u32 (xv-len v)) (fx/u64-bytes (xv-want v)))))
+
+  ;; Encode every vector record in order.
+  (def- enc-xvs ((xs (list Xv)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc)
+      (enc-xvs (cdr xs) (cons (enc-xv (car xs)) acc))))
+
+  ;; Encode one aligned package record as (size u32, 0 u32, stored u64, whole u64, tamper u64, bytes, pad).
+  (def- enc-pkg ((pkg str) (g PkgVec)) -> str
+    (bytes-concat (list (bytes-u32 (len pkg)) (bytes-u32 0)
+                        (fx/u64-bytes (pkgvec-stored g)) (fx/u64-bytes (pkgvec-whole g))
+                        (fx/u64-bytes (pkgvec-tamper g)) pkg (pad8 (len pkg)))))
+
+  ;; Encode all package records in order.
+  (def- enc-pkgs ((pkgs (list str)) (gs (list PkgVec)) (acc (list str))) -> (list str)
+    (if (or (null pkgs) (null gs)) (reverse acc)
+      (enc-pkgs (cdr pkgs) (cdr gs) (cons (enc-pkg (car pkgs) (car gs)) acc))))
+
+  ;; Encode all 65,634 LE u64 prefix digests for pat[1..1+k), k=0..65633, via independent bytes-xxh64.
+  (def- enc-prefs ((buf str) (n i64) (i i64) (sb !strbuf)) -> str
+    (if (fx= i n) (strbuf-to-str sb)
+      (enc-prefs buf n (fx+ i 1)
+                 (strbuf-push-str! sb (fx/u64-bytes (bytes-xxh64 buf 1 (fx+ 1 i) 0))))))
+
+  ;; Emit the deterministic XXG1 golden bundle shared by native, ASan+UBSan, and AArch64 probes.
+  (def- write-bundle ((dir str)) -> str (!fs !io)
+    (let* ((path (cat dir "/xxh64-golden.bin"))
+           (buf (pat-buf 65634 0 (strbuf-new 65634)))
+           (s0 (append (append (sweep98) (sweep64))
+                       (append (stripes)
+                               (append (leaf-seeded (seeded) nil)
+                                       (list (make-xv 1 65633 0 (chunk-want)))))))
+           (ms (mutants))
+           (pkgs (cons (fx/base-package) (fx/valid-packages)))
+           (gs (pkg-vecs))
+           (prefs (enc-prefs buf 65634 0 (strbuf-new 525072)))
+           (hdr (bytes-concat (list "XXG1" (bytes-u32 (len buf)) (bytes-u32 (len s0))
+                                    (bytes-u32 (len ms)) (bytes-u32 (len pkgs))
+                                    (bytes-u32 65634) (bytes-u32 0) (bytes-u32 0))))
+           (parts (append (list hdr buf (pad8 (len buf)))
+                          (append (enc-xvs s0 nil)
+                                  (append (enc-xvs ms nil)
+                                          (append (enc-pkgs pkgs gs nil) (list prefs)))))))
+      (write-file path (bytes-concat parts))
+      (print "[INFO] XXH64 leaf seed-zero API: 260 input cases include 32 explicit seed-zero projections; bytes-xxh64 checks every newly added seeded golden")
+      path))
+
+  ;; The full Pure Alien 260-vector golden gate; returns 0 on pass and failure count otherwise.
+  (def- gate () -> i64 !io
+    (let* ((buf (pat-buf 65634 0 (strbuf-new 65634)))
+           (b0 (run-vecs buf (sweep98) "sweep98" 0))
+           (b1 (run-vecs buf (sweep64) "sweep64" b0))
+           (b2 (run-vecs buf (stripes) "stripes" b1))
+           (b3 (run-vecs buf (seeded) "seeded" b2))
+           (b3m (run-vecs buf (mid-goldens) "mid-goldens" b3))
+           (b4 (if (= (bytes-xxh64 buf 1 65634 0) (chunk-want)) b3m
+                 (progn (print-err "[FAIL] XXH64 chunk: full buffer hash differs") (fx+ b3m 1))))
+           (b5 (check-splits buf b4))
+           (b6 (run-mutants buf (mutants) b5))
+           (bad (run-pkgs (cons (fx/base-package) (fx/valid-packages)) (pkg-vecs) b6)))
+      (if (fx= bad 0)
+        (progn (print "[PASS] XXH64 golden vectors: 260 Pure Alien checks (sweep98/sweep64/stripes/seeded/mid-goldens/chunk/splits/mutants/packages)") 0)
+        (progn (print-err (cat "[FAIL] XXH64 golden vectors: " (str bad) " mismatch(es)")) bad))))
+
+  ;; Compile the Pure Alien leaf probe object for target tgt.
+  (def- build-probe ((src str) (tgt str) (dir str)) -> (pair str (? (vec any))) (!io !fs-ro !exec)
+    (let* ((obj (cat dir "/rt-xxh64-probe-" tgt ".o"))
+           (c (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir"
+                                 "--caps" "ffi,io,fs" "--target" tgt
+                                 "--file" src "--out-obj" obj) "")))
+      (if (fx= (at c 0) 0) (cons obj nil) (cons "" c))))
+
+  ;; Link and execute the shipping ampk_xxh64_e11_s.als leaf + ampk_verify_hash probe on native/ASan/AArch64.
+  (def- replay-leaf ((dir str) (label str) (tgt str) (cc str) (flags (list str)) (runner (list str))
+                     (bundle str) (tail (list str)) (src str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((po (build-probe src tgt dir))
+           (pe (cdr po))
+           (bin (cat dir "/xxh-leaf-" label))
+           (gc (if (s/contains tgt "apple") "-Wl,-dead_strip" "-Wl,--gc-sections"))
+           (c (if pe pe
+                (sh/exec-cmd
+                  (append (list cc "-std=c11" "-Iext/ml_mobile" "-Iext/ml_mobile/include"
+                                "-O2" "-ffunction-sections" "-fdata-sections" gc)
+                          flags
+                          (list "ext/ml_mobile/ampk_run.c" (car po)
+                                (tc/validators-obj tgt dir) (tc/wt-obj "xxh64" tgt dir) (tc/wt-obj "run" tgt dir))
+                          tail
+                          (list "-o" bin)) "")))
+           (r (if (fx= (at c 0) 0) (sh/exec-cmd (append runner (list bin bundle)) "") c)))
+      (if (fx= (at r 0) 0)
+        (progn (print (cat "[PASS] XXH64 leaf " label ": ampk_xxh64_e11_s.als + wrapper + splits/chunks/mutants/verify_hash")) 0)
+        (progn (print-err (cat "[FAIL] XXH64 leaf " label ": " (str (at r 0)) " " (at r 1) (at r 2))) 1))))
+
+  ;; A Wasm transport record carries bytes and update boundaries, never a second hash implementation.
+  (struct Wv (data str) (want int) (split i64) (step i64))
+
+  ;; Encode pattern inputs using the same checked-in goldens as the native bundle.
+  (def- wv-pattern ((buf str) (xs (list Xv)) (acc (list Wv))) -> (list Wv)
+    (if (null xs) (reverse acc)
+      (let* ((v (car xs)) (off (xv-off v)) (n (xv-len v)))
+        (wv-pattern buf (cdr xs) (cons (make-wv (sub buf off (fx+ off n)) (xv-want v) -1 0) acc)))))
+
+  ;; Encode each one-bit mutant as bytes in Pure Alien, before handing it to Node.
+  (def- wv-mutants ((buf str) (xs (list Xv)) (acc (list Wv))) -> (list Wv)
+    (if (null xs) (reverse acc)
+      (let* ((v (car xs)) (off (xv-off v)) (n (xv-len v)) (data (sub buf off (fx+ off n)))
+             (m (if (fx= n 0) (bytes-byte 1)
+                  (cat (bytes-byte (fxxor (byte data 0) 1)) (sub data 1 n)))))
+        (wv-mutants buf (cdr xs) (cons (make-wv m (xv-want v) -1 0) acc)))))
+
+  ;; Encode all three package digests without asking Node to interpret AMPK headers.
+  (def- wv-packages ((pkgs (list str)) (gs (list PkgVec)) (acc (list Wv))) -> (list Wv)
+    (if (null pkgs) (reverse acc)
+      (let* ((p (car pkgs)) (g (car gs)) (n (len p))
+             (tamper (cat (sub p 0 (fx- n 1)) (bytes-byte (fxxor (byte p (fx- n 1)) 1)))))
+        (wv-packages (cdr pkgs) (cdr gs)
+          (cons (make-wv (zeroed tamper) (pkgvec-tamper g) -1 0)
+            (cons (make-wv p (pkgvec-whole g) -1 0)
+              (cons (make-wv (zeroed p) (pkgvec-stored g) -1 0) acc)))))))
+
+  ;; Every two-piece split 0..97 uses the original unaligned sweep golden, not a computed oracle.
+  (def- wv-splits ((buf str) (gs (list Xv)) (n i64) (k i64) (acc (list Wv))) -> (list Wv)
+    (cond
+      ((fx> n 97) (reverse acc))
+      ((fx> k n) (wv-splits buf gs (fx+ n 1) 0 acc))
+      (t (wv-splits buf gs n (fx+ k 1)
+           (cons (make-wv (sub buf 1 (fx+ n 1)) (xv-want (nth n gs)) k 0) acc)))))
+
+  ;; All eight chunk-size schedules share the checked-in 65,633-byte golden.
+  (def- wv-chunks ((buf str) (steps (list i64)) (acc (list Wv))) -> (list Wv)
+    (if (null steps) (reverse acc)
+      (wv-chunks buf (cdr steps) (cons (make-wv (sub buf 1 65634) (chunk-want) -1 (car steps)) acc))))
+
+  ;; Encode records and expected digest lines in the same order.
+  (def- wv-encode ((xs (list Wv)) (parts (list str)) (wants (list str))) -> (pair (list str) (list str))
+    (if (null xs) (cons (reverse parts) (reverse wants))
+      (let* ((v (car xs)) (data (wv-data v)) (n (len data))
+             (record (bytes-concat (list (bytes-u32 n) (bytes-u32 (fx+ (wv-split v) 1))
+                                         (bytes-u32 (wv-step v)) (bytes-u32 0) data (pad8 n)))))
+        (wv-encode (cdr xs) (cons record parts) (cons (str (wv-want v)) wants)))))
+
+  ;; Encode raw package records (u32 size, u32 0, pkg bytes, pad8) for Wasm ampk_verify_hash checks.
+  (def- enc-wasm-pkgs ((pkgs (list str)) (acc (list str))) -> (list str)
+    (if (null pkgs) (reverse acc)
+      (let ((p (car pkgs)))
+        (enc-wasm-pkgs (cdr pkgs)
+                       (cons (bytes-concat (list (bytes-u32 (len p)) (bytes-u32 0) p (pad8 (len p)))) acc)))))
+
+  ;; Pure Alien owns every input, split schedule, prefix golden table, package bytes and expected result.
+  ;; Node only transports ABI calls into the linked Wasm32 shipping object.
+  (def- write-wasm-cases ((dir str)) -> (list any) (!fs !io)
+    (let* ((buf (pat-buf 65634 0 (strbuf-new 65634)))
+           (pkgs (cons (fx/base-package) (fx/valid-packages)))
+           (vs (append (sweep98) (sweep64) (stripes) (leaf-seeded (seeded) nil)
+                       (list (make-xv 1 65633 0 (chunk-want)))))
+           (cases (append (wv-pattern buf vs nil) (wv-mutants buf (mutants) nil)
+                          (wv-packages pkgs (pkg-vecs) nil)
+                          (wv-splits buf (sweep98) 0 0 nil)
+                          (wv-chunks buf (list 1 3 7 13 31 32 33 65536) nil)))
+           (encoded (wv-encode cases nil nil))
+           (cpath (cat dir "/xxh64-wasm-cases.bin"))
+           (ppath (cat dir "/xxh64-wasm-prefs.bin"))
+           (kpath (cat dir "/xxh64-wasm-pkgs.bin"))
+           (prefs (enc-prefs buf 65634 0 (strbuf-new 525072))))
+      (write-file cpath (bytes-concat (car encoded)))
+      (write-file ppath prefs)
+      (write-file kpath (bytes-concat (enc-wasm-pkgs pkgs nil)))
+      (print "[INFO] XXH64 Wasm leaf seed-zero API: 32 explicit seed-zero projections; Pure Alien judges 5119 direct-leaf digests + 65634 prefix goldens + ampk_verify_hash")
+      (list cpath ppath kpath (cdr encoded))))
+
+  ;; Minimal Node boundary: copy records (buffer p at an odd unaligned address), verify every mid-stream
+  ;; digest against Pure Alien's prefix golden table and pending-state shadow, and call ampk_verify_hash
+  ;; with 13-byte short reads plus last-byte and header-hash tamper checks.
+  (def- wasm-transport () -> str
     (bytes-concat
-      (list "#include \"ampk_rt_internal.h\"\ntypedef ampk_xxh64_state base_xxh64_state;\n" ref
-            "static uint8_t pkg[" (str (len pkg)) "]={" (nonzero pkg 0 nil) "};\n"
-            "static int size_cb(void *p,uint64_t *n){(void)p; *n=sizeof(pkg); return 0;}\n"
-            "static int read_cb(void *p,uint64_t off,uint8_t *d,size_t n,size_t *got){(void)p;\n"
-            " if(off>=sizeof(pkg)){*got=0;return 0;} if(n>sizeof(pkg)-off)return 1; *got=n>13?13:n;\n"
-            " AMPK_MEMCPY(d,pkg+off,*got);return 0;}\n"
-            "static int feed(ampk_xxh64_state *a,ampk_xxh64_state *b,const uint8_t *p,size_t n){\n"
-            " base_xxh64_update(a,p,n); ampk_xxh64_update(b,p,n);\n"
-            " uint64_t h=base_xxh64_final(a); if(ampk_xxh64_final(b)!=h||ampk_xxh64_final(b)!=h)return 1;\n"
-            " for(unsigned i=0;i<76;i++)if(((uint8_t*)a)[i]!=((uint8_t*)b)[i])return 2; return 0;}\n"
-            "int probe(void){static uint8_t buf[65536+98]; ampk_xxh64_state a,b;\n"
-            " for(unsigned i=0;i<sizeof(buf);i++)buf[i]=(uint8_t)(i*197+(i>>5)+11);\n"
-            " for(unsigned n=0;n<=97;n++)for(unsigned k=0;k<=n;k++){\n"
-            "  base_xxh64_init(&a);ampk_xxh64_init(&b);\n"
-            "  if(feed(&a,&b,buf+1,k)||feed(&a,&b,0,0)||feed(&a,&b,buf+1+k,n-k))return 1;}\n"
-            " const unsigned steps[]={1,3,7,13,31,32,33,65536};\n"
-            " for(unsigned j=0;j<sizeof(steps)/sizeof(*steps);j++){base_xxh64_init(&a);ampk_xxh64_init(&b);\n"
-            "  for(unsigned i=1;i<sizeof(buf);i+=steps[j]){size_t n=sizeof(buf)-i;\n"
-            "   if(feed(&a,&b,buf+i,n<steps[j]?n:steps[j]))return 2;}}\n"
-            " ampk_reader r={.read_at=read_cb,.size=size_cb};ampk_err e;\n"
-            " if(ampk_verify_hash(&r,&e)!=AMPK_OK)return 3; pkg[sizeof(pkg)-1]^=1;\n"
-            " return ampk_verify_hash(&r,&e)==AMPK_ERR_FORMAT?0:4;}\n"
-            "#ifndef __wasm__\nint main(void){return probe();}\n#endif\n")))
+      (list "const fs=require('fs'),raw=fs.readFileSync(process.argv[2]);\n"
+            "const prefsRaw=fs.readFileSync(process.argv[3]),pkgsRaw=fs.readFileSync(process.argv[4]);\n"
+            "const prefsDV=new DataView(prefsRaw.buffer,prefsRaw.byteOffset,prefsRaw.byteLength);\n"
+            "const e=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[1]))).exports;\n"
+            "const a=(Number(e.__heap_base.value)+15)&~15,b=a+80,snap=b+80,rd=snap+80,err=rd+16,og=err+16;\n"
+            "const pAligned=((og+16)&~15),p=pAligned+1,pkgPtr=((p+raw.length+16)&~15);\n"
+            "if((pAligned&15)!==0||(p&1)!==1)throw Error('expected aligned and odd buffer addresses');\n"
+            "const need=Math.ceil((pkgPtr+pkgsRaw.length+64)/65536),pages=e.memory.buffer.byteLength/65536;\n"
+            "if(need>pages)e.memory.grow(need-pages);\n"
+            "const u=new Uint8Array(e.memory.buffer),dv=new DataView(e.memory.buffer);\n"
+            "const same=(x,y)=>{for(let i=0;i<76;i++)if(u[x+i]!==u[y+i])return false;return true};\n"
+            "const initL=[2915087830,1625958382,668265295,3266489917,0,0,2048144761,1640531534];\n"
+            "const ms=new Uint8Array(32);let pos=0,mm=0;\n"
+            "const reset=()=>{e.ampk_xxh64_e11_init(a,80n);e.ampk_xxh64_init(b);ms.fill(0);pos=0;mm=0};\n"
+            "const final=()=>{u.copyWithin(snap,a,a+76);const h=BigInt.asUintN(64,e.ampk_xxh64_e11_final(a,80n));\n"
+            "if(!same(a,snap)||BigInt.asUintN(64,e.ampk_xxh64_e11_final(a,80n))!==h||!same(a,snap))throw Error('final changed state');return h};\n"
+            "const adv=(q,n)=>{if(n<=0)return;pos+=n;let i=0;while(i<n){if(mm===0){while(i+32<=n)i+=32}\n"
+            "if(i>=n)break;while(mm<32&&i<n)ms[mm++]=u[q+i++];if(mm===32)mm=0}};\n"
+            "const feed=(q,n,chkPref)=>{adv(q,n);e.ampk_xxh64_e11_update(a,32n,a+32,44n,q,BigInt(n));e.ampk_xxh64_update(b,q,n);\n"
+            "if(!same(a,b))throw Error('leaf/wrapper state mismatch');\n"
+            "if(Number(dv.getBigUint64(a+32,true))!==pos||dv.getUint32(a+40,true)!==mm)throw Error('total/memsize mismatch');\n"
+            "for(let i=0;i<32;i++)if(u[a+44+i]!==ms[i])throw Error('pending state mismatch at '+pos+'['+i+']');\n"
+            "if(pos<32)for(let i=0;i<8;i++)if(dv.getUint32(a+i*4,true)!==initL[i])throw Error('init lane mismatch');\n"
+            "const h=final();if(BigInt.asUintN(64,e.ampk_xxh64_final(b))!==h||!same(b,snap)||BigInt.asUintN(64,e.ampk_xxh64_final(b))!==h||!same(b,snap))throw Error('wrapper final mismatch/state changed');\n"
+            "if(chkPref&&h!==prefsDV.getBigUint64(pos*8,true))throw Error('mid-stream golden mismatch at '+pos)};\n"
+            "let off=0,index=0,out=[];while(off<raw.length){if(off+16>raw.length)throw Error('frame');\n"
+            "const n=raw.readUInt32LE(off),split=raw.readUInt32LE(off+4)-1,step=raw.readUInt32LE(off+8);off+=16;\n"
+            "if(off+n>raw.length||split>n)throw Error('bounds');u.set(raw.subarray(off,off+n),p);reset();\n"
+            "if(step){if(step===65536){\n"
+            "if((p&1)!==1||(pAligned&15)!==0)throw Error('64KiB piece must be tested odd and aligned');\n"
+            "for(let i=0;i<n;i+=step)feed(p+i,Math.min(step,n-i),true);\n"
+            "const oddH=final();reset();u.set(raw.subarray(off,off+n),pAligned);\n"
+            "for(let i=0;i<n;i+=step)feed(pAligned+i,Math.min(step,n-i),true);\n"
+            "if(final()!==oddH)throw Error('aligned 64KiB digest mismatch');}\n"
+            "else for(let i=0;i<n;i+=step)feed(p+i,Math.min(step,n-i),true)}\n"
+            "else if(split>=0){feed(p,split,true);feed(0,0,true);feed(p+split,n-split,true)}else feed(p,n,false);\n"
+            "out.push((index++)+' '+final().toString());off+=(n+7)&~7;}\n"
+            "const tbl=e.__indirect_function_table,fb=tbl.length;tbl.grow(2);\n"
+            "const enc=v=>{const r=[];for(;;){let c=v&127;v>>=7;if((v===0&&!(c&64))||(v===-1&&(c&64))){r.push(c);return r}r.push(c|128)}};\n"
+            "const sec=(id,s)=>[id,...enc(s.length),...s],fo=enc(fb);\n"
+            "const tr=new Uint8Array([0,97,115,109,1,0,0,0,...sec(1,[2,96,5,127,126,127,127,127,1,127,96,2,127,127,1,127]),\n"
+            "...sec(2,[3,3,101,110,118,1,114,0,0,3,101,110,118,1,115,0,1,3,101,110,118,1,116,1,112,0,0]),\n"
+            "...sec(9,[1,0,65,...fo,11,2,0,1])]);\n"
+            "let curSz=0,saw0=false,totRd=0;\n"
+            "new WebAssembly.Instance(new WebAssembly.Module(tr),{env:{t:tbl,\n"
+            "r:(c,o0,d,n,g)=>{const o=Number(o0);if(o>=curSz){dv.setUint32(g,0,true);return 0}if(n>curSz-o)return 1;\n"
+            "const got=n>13?13:n;if(o===0)saw0=true;totRd+=got;u.copyWithin(d,pkgPtr+o,pkgPtr+o+got);dv.setUint32(g,got,true);return 0},\n"
+            "s:(c,o)=>{dv.setBigUint64(o,BigInt(curSz),true);return 0}}});\n"
+            "dv.setUint32(rd,fb,true);dv.setUint32(rd+4,0,true);dv.setUint32(rd+8,fb+1,true);dv.setUint32(rd+12,0,true);\n"
+            "let po=0,pi=0;while(po<pkgsRaw.length){if(po+8>pkgsRaw.length)throw Error('pkg frame');\n"
+            "curSz=pkgsRaw.readUInt32LE(po);po+=8;if(po+curSz>pkgsRaw.length||curSz<64)throw Error('pkg bounds');\n"
+            "u.set(pkgsRaw.subarray(po,po+curSz),pkgPtr);saw0=false;totRd=0;dv.setUint32(err,0,true);dv.setUint32(err+4,0,true);\n"
+            "if(e.ampk_verify_hash(rd,err)!==0||!saw0||totRd<curSz)throw Error('verify_hash rejected valid pkg '+pi);\n"
+            "u[pkgPtr+curSz-1]^=1;dv.setUint32(err,0,true);dv.setUint32(err+4,0,true);\n"
+            "if(e.ampk_verify_hash(rd,err)!==2)throw Error('verify_hash accepted tampered last byte pkg '+pi);\n"
+            "u[pkgPtr+curSz-1]^=1;u[pkgPtr+56]^=1;dv.setUint32(err,0,true);dv.setUint32(err+4,0,true);\n"
+            "if(e.ampk_verify_hash(rd,err)!==2)throw Error('verify_hash accepted tampered hash pkg '+pi);\n"
+            "pi++;po+=(curSz+7)&~7;}\n"
+            "if(pi!==9)throw Error('pkg count '+pi);console.log(out.join('\\n'));\n")))
 
-  ;; Link the actual wrappers and validator. Section GC discards unrelated model operations.
-  (def- replay ((dir str) (label str) (tgt str) (cc str) (flags (list str)) (runner (list str)))
-    -> i64 (!io !fs !fs-ro !exec)
-    (let ((ref (reference)))
-      (if (not ref) (tc/skip "XXH64 differential: pinned ampk_run.c blob unavailable")
-        (let* ((bin (cat dir "/xxh-" label)) (src (cat bin ".c"))
-               (_ (write-file src (bridge ref (fx/base-package))))
-               (gc (if (s/contains tgt "apple") "-Wl,-dead_strip" "-Wl,--gc-sections"))
-               (cmd (append (list cc "-std=c11" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-O2" "-ffunction-sections" "-fdata-sections" gc)
-                            flags (list src "ext/ml_mobile/ampk_run.c"
-                                        (tc/view-obj tgt dir) (tc/wt-obj "xxh64" tgt dir) (tc/wt-obj "run" tgt dir) "-o" bin)))
-               (c (sh/exec-cmd cmd ""))
-               (r (if (fx= 0 (at c 0)) (sh/exec-cmd (append runner (list bin)) "") c)))
-          (if (fx= 0 (at r 0))
-            (progn (print (cat "[PASS] XXH64 " label ": C11 state + digest, every split 0..97, 8 chunk sizes, verify_hash + tamper")) 0)
-            (progn (print-err (cat "[FAIL] XXH64 " label ": " (str (at r 0)) " " (at r 1) (at r 2))) 1))))))
+  ;; Link the shipping ampk_xxh64_e11_s.als leaf + ampk_run.c into Wasm32 and run under Node.
+  (def- replay-wasm ((dir str) (cl str) (ld str) (node str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((run-o (cat dir "/xxh-ampk-run-wasm32.o"))
+           (wasm (cat dir "/xxh-leaf.wasm"))
+           (c1 (sh/exec-cmd (list cl "--target=wasm32" "-ffreestanding" "-nostdlib" "-mbulk-memory"
+                                  "-std=c11" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-O2"
+                                  "-ffunction-sections" "-fdata-sections" "-c"
+                                  "ext/ml_mobile/ampk_run.c" "-o" run-o) ""))
+           (c2 (if (fx= (at c1 0) 0)
+                 (sh/exec-cmd (list ld "--no-entry" "--gc-sections" "--export-table" "--growable-table"
+                                    "-z" "stack-size=131072"
+                                    "--export=ampk_xxh64_e11_init" "--export=ampk_xxh64_e11_update"
+                                    "--export=ampk_xxh64_e11_final" "--export=ampk_xxh64_init"
+                                    "--export=ampk_xxh64_update" "--export=ampk_xxh64_final"
+                                    "--export=ampk_verify_hash" "--export=__heap_base"
+                                    "-o" wasm run-o (tc/validators-obj "wasm32-none" dir)
+                                    (tc/wt-obj "xxh64" "wasm32-none" dir) (tc/wt-obj "run" "wasm32-none" dir)) "")
+                 c1))
+           (cases (write-wasm-cases dir)))
+      (tc/compare-verdicts "XXH64 leaf" "wasm32 shipping object (Node)"
+                          c2 (list node "-e" (wasm-transport) wasm
+                                   (nth 0 cases) (nth 1 cases) (nth 2 cases))
+                          (nth 3 cases))))
 
-  ;; Check the host ABI even on machines lacking sanitizer runtimes.
-  (def native ((dir str)) -> i64 (!io !fs !fs-ro !exec)
-    (let ((cc (sh/which "clang")) (tgt (tc/host-alien-target)))
-      (if (and cc (not (equal tgt ""))) (replay dir "native" tgt cc nil nil)
-        (tc/skip "XXH64 native: clang or host target unavailable"))))
+  ;; Host entry: 260 Pure Alien golden checks + compiled shipping leaf on host native.
+  (def native ((dir str) (src str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((fg (gate))
+           (bundle (if (fx= fg 0) (write-bundle dir) ""))
+           (cc (sh/which "clang"))
+           (tgt (tc/host-alien-target))
+           (fl
+             (cond
+               ((not (fx= fg 0)) 0)
+               ((and cc (not (equal tgt "")))
+                (replay-leaf dir "native" tgt cc nil nil bundle (append (tc/host-link-libs) (list "-lm")) src))
+               (t
+                (tc/skip "XXH64 leaf native: clang or host target unavailable")))))
+      (fx+ fg fl)))
 
-  ;; The same fixture crosses the sanitizer and freestanding AArch64 boundaries.
-  (def runtime ((dir str) (mem str) (io str)) -> i64 (!io !fs !fs-ro !exec)
-    (let ((san (sp/probe-sanitizer-cc 'asan-ubsan nil)) (host (tc/host-alien-target))
-          (cl (sh/which "clang")) (ld (tc/find-lld)) (q (sh/find-qemu-aarch64)))
-      (fx+ (if (and (equal (car san) 'ok) (not (equal host "")))
-             (replay dir "ASan-UBSan" host (cdr san) (sp/sanitizer-flags 'asan-ubsan) nil)
-             (tc/skip "XXH64 sanitizer: no supported compiler or host"))
-           (if (and cl ld q)
-             (replay dir "aarch64" "aarch64-linux" cl
-                     ;; The pinned C oracle can lower a variable-size copy to an out-of-line memcpy.
-                     (append (list "--target=aarch64-linux-gnu" "-ffreestanding" "-nostdlib" "-static"
-                                   "-fno-stack-protector" (cat "--ld-path=" ld))
-                             (tc/nolibc-objs mem io dir)) (list q))
-             (tc/skip "XXH64 AArch64: clang, ld.lld or qemu-aarch64 unavailable")))))
+  ;; Runtime entry: 260 Pure Alien golden checks + compiled shipping leaf on ASan+UBSan and AArch64.
+  (def runtime ((dir str) (mem str) (io str) (src str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((fg (gate))
+           (bundle (if (fx= fg 0) (write-bundle dir) ""))
+           (san (sp/probe-sanitizer-cc 'asan-ubsan nil))
+           (host (tc/host-alien-target))
+           (cl (sh/which "clang"))
+           (ld (tc/find-lld))
+           (q (sh/find-qemu-aarch64))
+           (fa
+             (cond
+               ((not (fx= fg 0)) 0)
+               ((and (equal (car san) 'ok) (not (equal host "")))
+                (replay-leaf dir "ASan-UBSan" host (cdr san) (sp/sanitizer-flags 'asan-ubsan) nil
+                             bundle (append (tc/host-link-libs) (list "-lm")) src))
+               (t
+                (tc/skip "XXH64 leaf sanitizer: no supported compiler or host"))))
+           (fq
+             (cond
+               ((not (fx= fg 0)) 0)
+               ((and cl ld q)
+                (replay-leaf dir "aarch64" "aarch64-linux" cl
+                             (append (list "--target=aarch64-linux-gnu" "-ffreestanding" "-nostdlib" "-static"
+                                           "-fno-stack-protector" (cat "--ld-path=" ld))
+                                     (tc/nolibc-objs mem io dir))
+                             (list q) bundle nil src))
+               (t
+                (tc/skip "XXH64 leaf AArch64: clang, ld.lld or qemu-aarch64 unavailable")))))
+      (fx+ fg (fx+ fa fq))))
 
-  ;; Node supplies only the Wasm transport. A nonzero probe result fails the suite.
+  ;; Wasm entry: 260 Pure Alien golden checks + compiled shipping Wasm32 leaf under Node.
   (def wasm ((dir str) (cl str) (ld str)) -> i64 (!io !fs !fs-ro !exec)
-    (let ((node (sh/which "node")))
-      (if node
-        (replay dir "wasm32" "wasm32-none" cl
-                (list "--target=wasm32" "-ffreestanding" "-nostdlib" "-mbulk-memory" (cat "-fuse-ld=" ld)
-                      "-Wl,--no-entry,--export=probe,-z,stack-size=131072")
-                (list node "-e" (cat "const m=new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));"
-                                    "process.exit(new WebAssembly.Instance(m).exports.probe())")))
-        (tc/skip "XXH64 wasm32: node unavailable")))))
+    (let* ((fg (gate))
+           (node (sh/which "node"))
+           (fw
+             (cond
+               ((not (fx= fg 0)) 0)
+               (node (replay-wasm dir cl ld node))
+               (t (tc/skip "XXH64 leaf wasm32: node unavailable")))))
+      (fx+ fg fw))))

@@ -28,7 +28,8 @@
 ;; The test files this suite executes, by group. The manifest audit (tools/scripts/check-test-hygiene.aln)
 ;; reads only this table, and the builds below take every tests/ml_mobile path from it through inputs-of.
 (def- suite-inputs () -> (list (pair str (list str)))
-  (list (cons "format-hosted" (list "tests/ml_mobile/harness/rt_format_harness.aln"))
+  (list (cons "xxh-probe" (list "tests/ml_mobile/harness/rt_xxh64_probe.aln"))
+        (cons "format-hosted" (list "tests/ml_mobile/harness/rt_format_harness.aln"))
         (cons "mem" (list "tests/ml_mobile/harness/rt_freestanding_mem.aln"))
         (cons "io" (list "tests/ml_mobile/harness/rt_nolibc.aln"))
         (cons "format-wasm" (list "tests/ml_mobile/harness/rt_format_wasm.aln"))
@@ -706,7 +707,7 @@
              (_e (if (fx= expect-fails 0) (print "[PASS] format expectations: every valid package accepted, every container case gives its written rule (Alien checker)") nil))
              (hosted (inputs-of "format-hosted"))
              (opts (if full (list "-O0" "-O2" "-O3" "-Os") (list "-O2")))
-             (total (fx+ (fx+ (fx+ expect-fails (fx+ (xh/native dir) (check-constants))) (fx+ (fx+ (check-golden) (check-layout-rules)) (check-refusals (refusals) 0)))
+             (total (fx+ (fx+ (fx+ expect-fails (fx+ (xh/native dir (input-of "xxh-probe")) (check-constants))) (fx+ (fx+ (check-golden) (check-layout-rules)) (check-refusals (refusals) 0)))
                          (fx+ (fx+ (fx/run-native "format" "clang" opts hosted fix want dir) (fx/run-native "format" "gcc" opts hosted fix want dir))
                               (fx+ (fx+ (fx/run-ubsan "format" hosted fix want dir) (fx/run-asan "format" hosted fix want dir))
                                    (fx+ (fx+ (fx/run-aarch64 "format" (input-of "format-hosted") (input-of "mem") (input-of "io") fix want dir)

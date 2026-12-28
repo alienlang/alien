@@ -1,0 +1,355 @@
+;;; Native / ASan+UBSan / freestanding AArch64 probe for the compiled shipping
+;;; ext/ml_mobile/ampk_xxh64_e11_s.als leaf and ampk_verify_hash C ABI.
+;;; Reads the deterministic golden-vector bundle emitted by tests/ml_mobile/mlm_xxh64.aln.
+
+(import rt_io :only (x-buf-alloc x-buf-free x-read-file x-file-free))
+(import rt_out :only (x-puts))
+
+(extern-c x-leaf-init "ampk_xxh64_e11_init" ((s c-ptr) (slen i64)) -> i64)
+(extern-c x-leaf-update "ampk_xxh64_e11_update"
+  ((lanes c-ptr) (llen i64) (body c-ptr) (blen i64) (data c-ptr) (dlen i64)) -> i64)
+(extern-c x-leaf-final "ampk_xxh64_e11_final" ((s c-ptr) (slen i64)) -> u64)
+
+(extern-c x-xxh-init "ampk_xxh64_init" ((st c-ptr)) -> void)
+(extern-c x-xxh-update "ampk_xxh64_update" ((st c-ptr) (data c-ptr) (n u64)) -> void)
+(extern-c x-xxh-final "ampk_xxh64_final" ((st c-ptr)) -> u64)
+(extern-c x-verify-hash "ampk_verify_hash" ((r c-ptr) (e c-ptr)) -> i32)
+
+;; Scratch buffers shared across checks; freed before exit so rt_nolibc leak check stays green.
+;; mctl (48 B): [0..31] expected pending bytes, [32..39] expected total u64, [40..43] expected memsize u32.
+;; prefs: pointer to 65,634 LE u64 prefix goldens for pat[1..1+pos), pos in 0..65633.
+(struct ProbeCtx (sta int) (stb int) (snap int) (hbuf int) (rd int) (err int) (rctx int)
+  (mctl int) (prefs int))
+
+;; Compare two 8-byte little-endian digests at pointers a and b (immune to signedness).
+(def- eq-u64-at ((a int) (aoff i64) (b int) (boff i64)) -> bool !ffi
+  (and (fx= (ffi-read-u32 a aoff) (ffi-read-u32 b boff))
+       (fx= (ffi-read-u32 a (fx+ aoff 4)) (ffi-read-u32 b (fx+ boff 4)))))
+
+;; Compare first 76 non-padding bytes of two ampk_xxh64_state buffers.
+(def- eq-76 ((a int) (b int) (i i64)) -> bool !ffi
+  (cond
+    ((fx>= i 76) t)
+    ((not (fx= (ffi-read-u32 a i) (ffi-read-u32 b i))) nil)
+    (t (eq-76 a b (fx+ i 4)))))
+
+;; Compare 32 bytes at (a+aoff) and (b+boff) as unsigned u32 words.
+(def- eq-32 ((a int) (aoff i64) (b int) (boff i64) (i i64)) -> bool !ffi
+  (cond
+    ((fx>= i 32) t)
+    ((not (fx= (ffi-read-u32 a (fx+ aoff i)) (ffi-read-u32 b (fx+ boff i)))) nil)
+    (t (eq-32 a aoff b boff (fx+ i 4)))))
+
+;; Check seed-zero XXH64 initial lane accumulators when total < 32 (no stripe flushed yet).
+(def- check-init-lanes ((st int)) -> bool !ffi
+  (and (fx= (ffi-read-u32 st 0) 2915087830) (fx= (ffi-read-u32 st 4) 1625958382)
+       (fx= (ffi-read-u32 st 8) 668265295) (fx= (ffi-read-u32 st 12) 3266489917)
+       (fx= (ffi-read-u32 st 16) 0) (fx= (ffi-read-u32 st 20) 0)
+       (fx= (ffi-read-u32 st 24) 2048144761) (fx= (ffi-read-u32 st 28) 1640531534)))
+
+;; Reset both leaf and wrapper streams plus the deterministic pending-buffer shadow state.
+(def- stream-reset ((ctx ProbeCtx)) -> i64 !ffi
+  (let ((a (ProbeCtx-sta ctx)) (b (ProbeCtx-stb ctx)) (mc (ProbeCtx-mctl ctx)))
+    (x-xxh-init a)
+    (x-leaf-init b 80)
+    (ffi-memset mc 0 48)
+    0))
+
+;; Copy tail bytes into shadow pending buffer (mc[0..31]) matching standard XXH64_update.
+(def- shadow-copy ((mc int) (p int) (n i64) (i i64) (m i64)) -> i64 !ffi
+  (cond
+    ((fx>= i n) m)
+    ((fx= m 32) (shadow-copy mc p n i 0))
+    ((and (fx= m 0) (fx<= (fx+ i 32) n)) (shadow-copy mc p n (fx+ i 32) 0))
+    (t (progn
+         (ffi-write-u8 mc m (ffi-read-u8 p i))
+         (shadow-copy mc p n (fx+ i 1) (fx+ m 1))))))
+
+;; Advance shadow total, memsize, and pending bytes for an update of n bytes at p.
+(def- shadow-advance ((mc int) (p int) (n i64)) -> i64 !ffi
+  (if (fx<= n 0) 0
+    (let* ((pos (fx+ (ffi-read-i64 mc 32) n))
+           (m0 (ffi-read-u32 mc 40))
+           (m1 (shadow-copy mc p n 0 m0)))
+      (ffi-write-u64 mc 32 pos)
+      (ffi-write-u64 mc 40 (if (fx= m1 32) 0 m1))
+      0)))
+
+;; Hash [p, p+n) through direct leaf ampk_xxh64_e11_*; checks repeated final() and 76-byte state invariance.
+(def- leaf-hash ((ctx ProbeCtx) (p int) (n i64) (out int)) -> bool !ffi
+  (let ((st (ProbeCtx-sta ctx)) (sn (ProbeCtx-snap ctx)) (hb (ProbeCtx-hbuf ctx)))
+    (x-leaf-init st 80)
+    (if (fx> n 0) (x-leaf-update st 32 (ffi-ptr-add st 32) 44 p n) 0)
+    (ffi-memcpy sn st 76)
+    (let ((h1 (x-leaf-final st 80)))
+      (ffi-write-u64 out 0 h1)
+      (if (not (eq-76 st sn 0))
+        nil
+        (let ((h2 (x-leaf-final st 80)))
+          (ffi-write-u64 hb 24 h2)
+          (and (eq-76 st sn 0) (eq-u64-at out 0 hb 24)))))))
+
+;; Hash [p, p+n) through shipping C-ABI wrappers ampk_xxh64_*; checks repeated final() and 76-byte state invariance.
+(def- wrap-hash ((ctx ProbeCtx) (p int) (n i64) (out int)) -> bool !ffi
+  (let ((st (ProbeCtx-stb ctx)) (sn (ProbeCtx-snap ctx)) (hb (ProbeCtx-hbuf ctx)))
+    (x-xxh-init st)
+    (x-xxh-update st p n)
+    (ffi-memcpy sn st 76)
+    (let ((h1 (x-xxh-final st)))
+      (ffi-write-u64 out 0 h1)
+      (if (not (eq-76 st sn 0))
+        nil
+        (let ((h2 (x-xxh-final st)))
+          (ffi-write-u64 hb 24 h2)
+          (and (eq-76 st sn 0) (eq-u64-at out 0 hb 24)))))))
+
+;; Feed one chunk to both leaf and wrapper; assert 76-byte parity, exact pending-state shadow,
+;; repeated final() invariance on both leaf and wrapper, and fixed Pure Alien golden prefix digest.
+(def- feed-both ((ctx ProbeCtx) (p int) (n i64)) -> bool !ffi
+  (let ((a (ProbeCtx-sta ctx)) (b (ProbeCtx-stb ctx))
+        (sn (ProbeCtx-snap ctx)) (hb (ProbeCtx-hbuf ctx))
+        (mc (ProbeCtx-mctl ctx)) (prefs (ProbeCtx-prefs ctx)))
+    (shadow-advance mc p n)
+    (x-xxh-update a p n)
+    (if (fx> n 0)
+      (x-leaf-update b 32 (ffi-ptr-add b 32) 44 p n)
+      (x-leaf-update b 32 (ffi-ptr-add b 32) 44 p 0))
+    (ffi-memcpy sn b 76)
+    (let* ((pos (ffi-read-i64 mc 32))
+           (m (ffi-read-u32 mc 40))
+           (state-ok (and (eq-76 a b 0)
+                          (eq-u64-at b 32 mc 32)
+                          (fx= (ffi-read-u32 b 40) m)
+                          (eq-32 b 44 mc 0 0)
+                          (or (fx>= pos 32) (check-init-lanes b))))
+           (ha (x-xxh-final a))
+           (wa-ok (eq-76 a sn 0))
+           (ha2 (x-xxh-final a))
+           (hb1 (x-leaf-final b 80))
+           (hb2 (x-leaf-final b 80)))
+      (ffi-write-u64 hb 0 ha)
+      (ffi-write-u64 hb 8 hb1)
+      (ffi-write-u64 hb 16 hb2)
+      (ffi-write-u64 hb 24 ha2)
+      (and state-ok
+           wa-ok
+           (eq-76 a sn 0)
+           (eq-76 b sn 0)
+           (eq-u64-at hb 0 hb 8) (eq-u64-at hb 8 hb 16) (eq-u64-at hb 0 hb 24)
+           (fx<= pos 65633)
+           (eq-u64-at hb 8 prefs (fx* pos 8))))))
+
+;; Check all seed-0 golden vectors against both direct leaf and C-ABI wrapper.
+(def- check-seed0 ((ctx ProbeCtx) (pat int) (pat-len i64) (tbl int) (n i64) (i i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let* ((e (ffi-ptr-add tbl (fx* i 16)))
+           (off (ffi-read-u32 e 0)) (ln (ffi-read-u32 e 4))
+           (hb (ProbeCtx-hbuf ctx)))
+      (cond
+        ((fx> (fx+ off ln) pat-len) 10)
+        ((not (leaf-hash ctx (ffi-ptr-add pat off) ln hb)) 11)
+        ((not (eq-u64-at hb 0 e 8)) 12)
+        ((not (wrap-hash ctx (ffi-ptr-add pat off) ln (ffi-ptr-add hb 8))) 13)
+        ((not (eq-u64-at hb 8 e 8)) 14)
+        (t (check-seed0 ctx pat pat-len tbl n (fx+ i 1)))))))
+
+;; Verify every two-piece split k=0..n for length n at pat+1, with an empty middle update.
+(def- check-split-k ((ctx ProbeCtx) (pat1 int) (n i64) (k i64) (want int)) -> bool !ffi
+  (if (fx> k n) t
+    (progn
+      (stream-reset ctx)
+      (if (and (feed-both ctx pat1 k)
+               (feed-both ctx 0 0)
+               (feed-both ctx (ffi-ptr-add pat1 k) (fx- n k)))
+        (let ((hb (ProbeCtx-hbuf ctx)))
+          (ffi-write-u64 hb 0 (x-leaf-final (ProbeCtx-stb ctx) 80))
+          (and (eq-u64-at hb 0 want 0) (check-split-k ctx pat1 n (fx+ k 1) want)))
+        nil))))
+
+;; Run all splits 0..97 at unaligned offset 1.
+(def- check-splits ((ctx ProbeCtx) (pat int) (tbl int) (n i64)) -> i64 !ffi
+  (cond
+    ((fx> n 97) 0)
+    ((not (check-split-k ctx (ffi-ptr-add pat 1) n 0 (ffi-ptr-add tbl (fx+ (fx* n 16) 8)))) 20)
+    (t (check-splits ctx pat tbl (fx+ n 1)))))
+
+;; Stream [pat+1, pat+1+total) in steps of step bytes, checking state and final digest against want-p.
+(def- stream-step ((ctx ProbeCtx) (p int) (rem i64) (step i64)) -> bool !ffi
+  (if (fx<= rem 0) t
+    (let ((chunk (if (fx< rem step) rem step)))
+      (if (not (feed-both ctx p chunk)) nil
+        (stream-step ctx (ffi-ptr-add p chunk) (fx- rem chunk) step)))))
+
+;; Check one chunk size over the full 65,633-byte buffer against the chunk golden vector.
+(def- check-chunk-one ((ctx ProbeCtx) (pat1 int) (total i64) (step i64) (want-p int)) -> bool !ffi
+  (stream-reset ctx)
+  (let ((hb (ProbeCtx-hbuf ctx)))
+    (if (not (stream-step ctx pat1 total step)) nil
+      (progn
+        (ffi-write-u64 hb 0 (x-leaf-final (ProbeCtx-stb ctx) 80))
+        (eq-u64-at hb 0 want-p 0)))))
+
+;; Check all 8 chunk sizes {1, 3, 7, 13, 31, 32, 33, 65536}.
+(def- check-chunks ((ctx ProbeCtx) (pat int) (pat-len i64) (want-p int) (steps (list i64))) -> i64 !ffi
+  (cond
+    ((null steps) 0)
+    ((not (check-chunk-one ctx (ffi-ptr-add pat 1) (fx- pat-len 1) (car steps) want-p)) 30)
+    (t (check-chunks ctx pat pat-len want-p (cdr steps)))))
+
+;; Check all 5 1-bit flip mutant vectors against leaf and wrapper (must match want and differ from orig).
+(def- check-mutants ((ctx ProbeCtx) (pat int) (pat-len i64) (tbl int) (n i64) (i i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let* ((e (ffi-ptr-add tbl (fx* i 16)))
+           (off (ffi-read-u32 e 0)) (ln (ffi-read-u32 e 4))
+           (mlen (if (fx= ln 0) 1 ln))
+           (mbuf (x-buf-alloc mlen))
+           (hb (ProbeCtx-hbuf ctx)))
+      (if (or (= mbuf 0) (fx> (fx+ off ln) pat-len))
+        (progn (if (= mbuf 0) 0 (x-buf-free mbuf mlen)) 40)
+        (progn
+          (if (fx= ln 0)
+            (ffi-write-u8 mbuf 0 1)
+            (progn
+              (ffi-memcpy mbuf (ffi-ptr-add pat off) ln)
+              (ffi-write-u8 mbuf 0 (fxxor (ffi-read-u8 mbuf 0) 1))))
+          (let ((ok (and (leaf-hash ctx mbuf mlen hb)
+                         (eq-u64-at hb 0 e 8)
+                         (wrap-hash ctx mbuf mlen (ffi-ptr-add hb 8))
+                         (eq-u64-at hb 8 e 8)
+                         (leaf-hash ctx (ffi-ptr-add pat off) ln (ffi-ptr-add hb 16))
+                         (not (eq-u64-at hb 0 hb 16)))))
+            (x-buf-free mbuf mlen)
+            (if ok (check-mutants ctx pat pat-len tbl n (fx+ i 1)) 41)))))))
+
+;; ampk_reader size callback: ctx+0 = pkg ptr, ctx+8 = pkg size.
+(def- cb-size ((rctx int) (out-n int)) -> i64 !ffi
+  (ffi-write-u64 out-n 0 (ffi-read-u64 rctx 8))
+  0)
+
+;; ampk_reader read_at callback: caps each transfer at 13 bytes to stress partial reads.
+(def- cb-read-at ((rctx int) (off int) (dst int) (n int) (out-got int)) -> i64 !ffi
+  (let ((pkg (ffi-read-ptr rctx 0)) (sz (ffi-read-u64 rctx 8)))
+    (cond
+      ((>= off sz) (ffi-write-u64 out-got 0 0) 0)
+      ((> n (- sz off)) 1)
+      (t (let ((got (if (> n 13) 13 n)))
+           (ffi-memcpy dst (ffi-ptr-add pkg off) got)
+           (ffi-write-u64 out-got 0 got)
+           0)))))
+
+;; Check one package record: stored/whole/tamper leaf digests + ampk_verify_hash accept & tamper reject.
+(def- check-pkg-one ((ctx ProbeCtx) (pkg int) (sz i64) (rec int)) -> i64 !ffi
+  (let* ((cp (x-buf-alloc sz)) (hb (ProbeCtx-hbuf ctx))
+         (rd (ProbeCtx-rd ctx)) (err (ProbeCtx-err ctx)) (rc (ProbeCtx-rctx ctx)))
+    (if (or (= cp 0) (fx< sz 64))
+      (progn (if (= cp 0) 0 (x-buf-free cp sz)) 50)
+      (progn
+        (ffi-memcpy cp pkg sz)
+        (ffi-memset (ffi-ptr-add cp 56) 0 8)
+        (ffi-write-ptr rc 0 pkg)
+        (ffi-write-u64 rc 8 sz)
+        (ffi-write-ptr rd 0 (ffi-callback cb-read-at ((c c-ptr) (o u64) (d c-ptr) (n u64) (g c-ptr)) -> i32))
+        (ffi-write-ptr rd 8 0)
+        (ffi-write-ptr rd 16 (ffi-callback cb-size ((c c-ptr) (o c-ptr)) -> i32))
+        (ffi-write-ptr rd 24 rc)
+        (ffi-memset err 0 32)
+        (let* ((ok-hashes
+                 (and (eq-u64-at pkg 56 rec 8)
+                      (leaf-hash ctx cp sz hb)
+                      (eq-u64-at hb 0 rec 8)
+                      (leaf-hash ctx pkg sz hb)
+                      (eq-u64-at hb 0 rec 16)))
+               (v-ok (fx= (x-verify-hash rd err) 0))
+               (_v (if v-ok 0 (x-puts 2 "[FAIL] XXH64 ampk_verify_hash: compiled leaf rejects valid golden package\n")))
+               (_ (ffi-write-u8 cp (fx- sz 1) (fxxor (ffi-read-u8 cp (fx- sz 1)) 1)))
+               (t-ok (if v-ok (and (leaf-hash ctx cp sz hb)
+                                   (eq-u64-at hb 0 rec 24)
+                                   (not (eq-u64-at hb 0 rec 8))) nil))
+               (_ (ffi-memcpy cp pkg sz))
+               (_ (ffi-write-u8 cp (fx- sz 1) (fxxor (ffi-read-u8 cp (fx- sz 1)) 1)))
+               (_ (ffi-write-ptr rc 0 cp))
+               (_ (ffi-memset err 0 32))
+               (v-bad (fx= (x-verify-hash rd err) 2)))
+          (x-buf-free cp sz)
+          (cond
+            ((not ok-hashes) 51)
+            ((not v-ok) 52)
+            ((not t-ok) 53)
+            ((not v-bad) 54)
+            (t 0)))))))
+
+;; Walk all n-pkg aligned variable-length package records.
+(def- check-pkgs ((ctx ProbeCtx) (cur int) (end int) (n i64) (i i64)) -> i64 !ffi
+  (cond
+    ((fx>= i n) 0)
+    ((> (ffi-ptr-add cur 32) end) 55)
+    (t
+     (let* ((sz (ffi-read-u32 cur 0))
+            (pad-sz (fxand (fx+ sz 7) -8))
+            (pkg (ffi-ptr-add cur 32))
+            (next (ffi-ptr-add pkg pad-sz)))
+       (if (> next end) 56
+         (let ((rc (check-pkg-one ctx pkg sz cur)))
+           (if (fx= rc 0) (check-pkgs ctx next end n (fx+ i 1)) rc)))))))
+
+;; Parse golden bundle header and run all checks.
+(def- run-bundle ((raw int) (flen i64) (sta int) (stb int) (snap int) (hb int)
+                  (rd int) (err int) (rc int) (mctl int)) -> i64 !ffi
+  (if (fx< flen 32) 1
+    (let* ((magic (ffi-read-u32 raw 0))
+           (pat-len (ffi-read-u32 raw 4))
+           (n-s0 (ffi-read-u32 raw 8))
+           (n-mut (ffi-read-u32 raw 12))
+           (n-pkg (ffi-read-u32 raw 16))
+           (n-pref (ffi-read-u32 raw 20))
+           (pat (ffi-ptr-add raw 32))
+           (pat-pad (fxand (fx+ pat-len 7) -8))
+           (s0-tbl (ffi-ptr-add pat pat-pad))
+           (mut-tbl (ffi-ptr-add s0-tbl (fx* n-s0 16)))
+           (pkgs-p (ffi-ptr-add mut-tbl (fx* n-mut 16)))
+           (end (ffi-ptr-add raw flen))
+           (pref-bytes (fx* n-pref 8))
+           (prefs-p (if (fx< flen pref-bytes) 0 (ffi-ptr-add raw (fx- flen pref-bytes)))))
+      (cond
+        ((not (fx= magic 826759256)) 2)
+        ((or (not (fx= pat-len 65634)) (not (fx= n-s0 228))
+             (not (fx= n-mut 5)) (not (fx= n-pkg 9)) (not (fx= n-pref 65634))
+             (= prefs-p 0) (> pkgs-p prefs-p)) 3)
+        (t (let* ((ctx (make-ProbeCtx sta stb snap hb rd err rc mctl prefs-p))
+                  (r1 (check-seed0 ctx pat pat-len s0-tbl n-s0 0))
+                  (_s (if (fx= r1 0) 0 (x-puts 2 "[FAIL] XXH64 direct native leaf golden check\n")))
+                  (r2 (if (fx= r1 0) (check-splits ctx pat s0-tbl 0) r1))
+                  (_p (if (and (fx= r1 0) (not (fx= r2 0)))
+                        (x-puts 2 "[FAIL] XXH64 mid-stream split golden/state check\n") 0))
+                  (want-chunk (ffi-ptr-add s0-tbl (fx+ (fx* (fx- n-s0 1) 16) 8)))
+                  (r3 (if (fx= r2 0) (check-chunks ctx pat pat-len want-chunk (list 1 3 7 13 31 32 33 65536)) r2))
+                  (_c (if (and (fx= r2 0) (not (fx= r3 0)))
+                        (x-puts 2 "[FAIL] XXH64 mid-stream chunk golden/state check\n") 0))
+                  (r4 (if (fx= r3 0) (check-mutants ctx pat pat-len mut-tbl n-mut 0) r3))
+                  (r5 (check-pkgs ctx pkgs-p prefs-p n-pkg 0)))
+             (if (fx= r4 0) r5 r4)))))))
+
+;; Allocate scratch buffers, read bundle file, run probe, free everything.
+(def- run-path ((path str)) -> i64 (!io !fs !ffi)
+  (let* ((box (x-buf-alloc 8)) (sta (x-buf-alloc 80)) (stb (x-buf-alloc 80))
+         (snap (x-buf-alloc 80)) (hb (x-buf-alloc 32)) (rd (x-buf-alloc 32))
+         (err (x-buf-alloc 32)) (rc (x-buf-alloc 16)) (mctl (x-buf-alloc 48))
+         (ok (not (or (= box 0) (= sta 0) (= stb 0) (= snap 0) (= hb 0)
+                      (= rd 0) (= err 0) (= rc 0) (= mctl 0))))
+         (flen (if ok (x-read-file path box) -1))
+         (raw (if (fx< flen 0) 0 (ffi-read-ptr box 0)))
+         (res (cond
+                ((not ok) (x-puts 2 "[FAIL] rt_xxh64_probe: alloc failed\n") 90)
+                ((fx< flen 0) (x-puts 2 "[FAIL] rt_xxh64_probe: cannot read golden bundle\n") 91)
+                (t (run-bundle raw flen sta stb snap hb rd err rc mctl)))))
+    (x-file-free raw flen)
+    (x-buf-free mctl 48)
+    (x-buf-free rc 16) (x-buf-free err 32) (x-buf-free rd 32) (x-buf-free hb 32)
+    (x-buf-free snap 80) (x-buf-free stb 80) (x-buf-free sta 80) (x-buf-free box 8)
+    res))
+
+(def xa-cli-main () -> i64 (!io !fs !ffi)
+  (let ((argv (sys-argv)))
+    (if (not (fx= (len argv) 2))
+      (progn (x-puts 2 "usage: rt_xxh64_probe GOLDEN_BIN\n") 2)
+      (run-path (at argv 1)))))

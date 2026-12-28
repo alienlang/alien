@@ -29,7 +29,8 @@
 
 ;; Suite inputs table audited by tools/scripts/check-test-hygiene.aln.
 (def- suite-inputs () -> (list (pair str (list str)))
-  (list (cons "pool-probe" (list "tests/ml_mobile/runtime/rt_pool_host_probe.aln"))
+  (list (cons "xxh-probe" (list "tests/ml_mobile/harness/rt_xxh64_probe.aln"))
+        (cons "pool-probe" (list "tests/ml_mobile/runtime/rt_pool_host_probe.aln"))
         (cons "pool-waits" (list "tests/ml_mobile/runtime/rt_pool_waits.aln"))
         (cons "pool-cb" (list "tests/ml_mobile/runtime/rt_pool_callbacks.aln"))
         (cons "interpose" (list "tests/ml_mobile/runtime/alloc_interpose.als"))
@@ -177,7 +178,7 @@
                      0))
              (ftag (tagged/run (input-of "tagged-a64") (input-of "mem") (input-of "io") (cat dir "/tagged-a64")))
              (fcg (if has-al (run-cgroup-evidence abin llama-p) 0))
-             (fxh (xh/runtime dir (input-of "mem") (input-of "io")))
+             (fxh (xh/runtime dir (input-of "mem") (input-of "io") (input-of "xxh-probe")))
              (f-sealed-skip
                (if (equal (cdr r-sealed) "[SKIP]") (tc/skip "sealed fd: memfd_create is not available") 0))
              (base-fails
