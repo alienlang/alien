@@ -85,15 +85,19 @@
 (def- moved-ok ((o int) (r int) (k i64)) -> bool !ffi
   (or (fx= k 15) (and (= (ffi-read-u32 r (fx* 4 (fx+ k 1))) (ffi-read-u32 o (fx* 4 k))) (moved-ok o r (fx+ k 1)))))
 
+;; Address p with the tag 0xB4 in its top byte, in place of any tag that is there already.
+(def- heap-tagged ((p int)) -> int (u64-or (u64-and p 72057594037927935) 12970366926827028480))
+
 ;; ampk_decode_op_rec splits the first two words, keeps every other word, even one that is a signaling NaN as a float,
-;; and writes 64 bytes. Both addresses carry the tag 0xB4 that Android puts on heap pointers, which sets bit 63.
+;; and writes 64 bytes. Both addresses carry the tag 0xB4 that Android puts on heap pointers, which sets bit 63. The first is
+;; tagged twice, as when the allocator tags its blocks itself.
 (def- decode-self-check () -> bool !ffi
-  (let ((b (x-calloc 1 192)) (tag 12970366926827028480))
+  (let ((b (x-calloc 1 192)))
     (if (= b 0) nil
       (let ((r (ffi-ptr-add b 64)))
         (put-words b 0 2141192193) (put-words r 0 1515870810)
         (ffi-write-u64 b 0 18422743963963097097)
-        (let ((ok (and (= (x-decode-op (+ b tag) (+ r tag)) 0)
+        (let ((ok (and (= (x-decode-op (heap-tagged (heap-tagged b)) (heap-tagged r)) 0)
                        (= (ffi-read-u32 r 0) 9) (= (ffi-read-u32 r 4) 65534) (= (ffi-read-u32 r 8) 6)
                        (moved-ok b r 2) (= (ffi-read-u32 r 64) 0))))
           (x-free b)

@@ -1,9 +1,10 @@
 ;;; Wasm kernel compilation, opcode checks and dispatch audits.
 (module kernel_builds.wasm
-  (export wasm-objs-tag wasm-run-obj run-wasm wasm-kernel-exports wasm-simd-exports wasm-relaxed-exports wasm-text-exports wasm-speech-exports wasm-vision-exports wasm-exports)
+  (export wasm-objs-tag wasm-run-obj run-wasm wasm-kernel-exports wasm-text-exports wasm-speech-exports wasm-vision-exports wasm-exports)
 
   (import devtools.mlm_wasm_build :as mwb)
   (import sh :as sh)
+  (import common.mlm_symbols :as sym)
   (import str :as s)
   (import mlm_c_probes :as cp)
   (import mlm_test_common :as tc)
@@ -106,10 +107,10 @@
 
   ;; A relaxed module whose selector returns wasm_simd128, run with that same wrong expectation.
   ;; The artifact decides what gets audited, so the run has to fail cleanly rather than pass.
-  (def- dispatch-double-fault ((eng str) (drv str) (aw str) (l (vec any)) (dw str)) -> i64 (!io !exec)
+  (def- dispatch-double-fault ((eng str) (drv str) (aw str) (l (vec any)) (dw str)) -> i64 (!io !fs !fs-ro !exec)
     (if (not (fx= (at l 0) 0))
       (progn (print-err (cat "[FAIL] dispatch double-fault canary compile: " (at l 2))) 1)
-      (let ((r (sh/exec-cmd (list eng drv "--dual" dw aw "@symbols" "wasm_simd128") "")))
+      (let ((r (sh/exec-cmd (list eng drv "--dual" dw aw (sym/write-symbols dw) "wasm_simd128") "")))
         (if (and (fx= (at r 0) 1) (s/contains (at r 2) "[FAIL] dispatch forced mask:")
                  (s/contains (at r 2) "got wasm_simd128 want wasm_relaxed"))
           (progn (print "[PASS] dispatch double-fault canary: a relaxed artifact still faces the relaxed audit") 0)
@@ -123,10 +124,10 @@
     (let* ((en (sh/basename eng))
            (one (lambda ((tag str) (l (vec any)) (dw str) (arg str)) -> i64
                   (let ((f (fenv-report (cat "dispatch test wasm32 " (cat tag (cat " " en))) l
-                                        (list eng drv "--dual" dw aw "@symbols" arg))))
+                                        (list eng drv "--dual" dw aw (sym/write-symbols dw) arg))))
                     (fx+ f (if (fx= f 0)
                              (fenv-report (cat "dispatch replay wasm32 " (cat tag (cat " " en))) l
-                                          (list eng drv "--replay" dw aw "@symbols" "15" "2048" "-" arg)) 0)))))
+                                          (list eng drv "--replay" dw aw (sym/write-symbols dw) "15" "2048" "-" arg)) 0)))))
            (f1 (one "simd128" l1 dw-s "wasm_simd128"))
            (has-rel (tc/wasm-relaxed-p eng drv dw-s))
            (f2 (if has-rel (fx+ (one "relaxed" l2 dw-r "wasm_relaxed") (dispatch-double-fault eng drv aw l3 dw-m))
@@ -161,15 +162,15 @@
                                         "--wasm-min-pages" "128" "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir"
                                         "--caps" "ffi" "--file" dispatch-src "--out-obj" aw) "")
                      c3))
-               ;; --export-if-defined keeps and names each kernel that a module has, so @symbols can list it.
-               (lexp (append (tc/wasm-ld-no-stack-first-flags ld) (kernel-exports)
+               ;; The tier tables keep every kernel, and --strip-debug keeps their names for write-symbols.
+               (lexp (append (tc/wasm-ld-no-stack-first-flags ld)
                        (s/split-ws "--no-entry --import-memory --global-base=67108864 -z stack-size=262144")
-                       (append (s/split-ws "--gc-sections --strip-all --compress-relocations -O2")
+                       (append (s/split-ws "--gc-sections --strip-debug --compress-relocations -O2")
                          (pref-exp (s/split-ws (bytes-concat
                            (list "hx_wasm_buffer hx_wasm_capacity hx_wasm_arg_buffer hx_scratch_base"
                                  " hx_scratch_cap __stack_low __indirect_function_table"
                                  " ampk_find_tier ampk_tier_scalar ampk_cpu_detect ampk_cpu_from_hwcap ampk_select_tier ampk_tier_supported"
-                                 " hx_ptr_width hx_dot_f32 hx_dot_qa hx_dot_l3 hx_typed_calls hx_quant hx_dot_l1 hx_dot_mt")))))))
+                                 " hx_ptr_width hx_dot hx_dot_l3 hx_typed_calls hx_quant hx_dot_l1 hx_dot_mt")))))))
                (dw-s (cat dir "/dispatch-simd.wasm")) (dw-r (cat dir "/dispatch-rel.wasm"))
                (l1 (if (fx= (at ca 0) 0)
                      (sh/exec-cmd (cons ld (append lexp (append (list "-o" dw-s typed-o fp) mem sc-w32 s-ob))) "") ca))
@@ -190,22 +191,6 @@
                                                                 (replace-cpu sc-w32 mut-obj) r-ob))) "") cm)))
           (fx+ (if (null nd) 0 (run-wasm-disp-eng nd driver aw l1 dw-s l2 dw-r l3 dw-m))
                (if (null bn) 0 (run-wasm-disp-eng bn driver aw l1 dw-s l2 dw-r l3 dw-m)))))))
-
-  ;; Every name a Wasm32 tier's kernel can have, as wasm-ld flags: the implementation suffixes on each slot's stem.
-  (def- kernel-exports () -> (list str)
-    (append (suffix-flags (s/split-ws (kernel-stems)) "_scalar")
-            (append (suffix-flags (s/split-ws (kernel-stems)) "_wasm") (suffix-flags (s/split-ws (kernel-stems)) "_wasm_relaxed"))))
-
-  ;; One --export-if-defined flag per kernel stem and suffix.
-  (def- suffix-flags ((xs (list str)) (sfx str)) -> (list str)
-    (if (null xs) nil (cons (cat "--export-if-defined=ampk_" (car xs) sfx) (suffix-flags (cdr xs) sfx))))
-
-  ;; The kernel name of each tier slot, without its prefix and suffix.
-  (def- kernel-stems () -> str
-    (cat "quant_a8_32 quant_a8_256 dot_f32 dot_q8_0_a8_32 dot_q8_0_4r_a8_32 dot_q4_0_a8_32 dot_q8_0_l1_a8_32 dot_q8_0_l1_mt_a8_32"
-         " dot_q4_0_l1_a8_32 dot_q4_0_l1_mt_a8_32 dot_q8_0_l2_a8_32 dot_q8_0_l2_rg_a8_32 dot_q4_0_l2_a8_32 dot_q4_k_a8_256"
-         " dot_q4_k_l3_a8_256 dot_q4_k_mt_a8_256 dot_q4_k_4r_a8_256 dot_q6_k_a8_256 dot_q6_k_l3_a8_256 dot_q6_k_mt_a8_256"
-         " dot_q6_k_4r_a8_256"))
 
   ;; Prefix every symbol name with "--export=".
   (def- pref-exp ((xs (list str))) -> (list str) (if (null xs) nil (cons (cat "--export=" (car xs)) (pref-exp (cdr xs)))))
@@ -240,7 +225,8 @@
                                     (append simd robjs)
                                     region-src mem-src dispatch-src driver))))))))
 
-  ;; The wasm-ld exports of the text kernels' entry points: scalar + dispatch + text ops (+ SIMD/relaxed when present).
+  ;; The wasm-ld exports of the text kernels' entry points: scalar + dispatch + text ops. The dispatch keeps the tier tables,
+  ;; and those keep every SIMD128 and Relaxed-SIMD kernel.
   (def wasm-kernel-exports () -> (list str)
     (pref-exp (s/split-ws (bytes-concat
       (list "ampk_quant_a8_32_scalar ampk_quant_a8_256_scalar ampk_dot_q8_0_a8_32_scalar ampk_dot_q4_0_a8_32_scalar"
@@ -248,23 +234,6 @@
             " ampk_dot_q4_0_l2_a8_32_scalar ampk_dot_q4_k_a8_256_scalar ampk_dot_q4_k_l3_a8_256_scalar"
             " ampk_dot_q6_k_a8_256_scalar ampk_dot_q6_k_l3_a8_256_scalar ampk_dot_f32_scalar"
             " ampk_select_tier ampk_tier_supported ampk_find_tier ampk_exec_step")))))
-
-  ;; Extra wasm-ld exports for SIMD128 kernels.
-  (def wasm-simd-exports () -> (list str)
-    (pref-exp (s/split-ws (bytes-concat
-      (list "ampk_quant_a8_32_wasm ampk_quant_a8_256_wasm ampk_dot_q8_0_a8_32_wasm ampk_dot_q4_0_a8_32_wasm"
-            " ampk_dot_q8_0_l1_a8_32_wasm ampk_dot_q4_0_l1_a8_32_wasm ampk_dot_q8_0_l2_a8_32_wasm"
-            " ampk_dot_q8_0_l2_rg_a8_32_wasm ampk_dot_q4_0_l2_a8_32_wasm ampk_dot_q4_k_a8_256_wasm"
-            " ampk_dot_q4_k_l3_a8_256_wasm ampk_dot_q4_k_4r_a8_256_wasm ampk_dot_q6_k_a8_256_wasm"
-            " ampk_dot_q6_k_l3_a8_256_wasm ampk_dot_q6_k_4r_a8_256_wasm ampk_dot_f32_wasm")))))
-
-  ;; Extra wasm-ld exports for Relaxed-SIMD kernels.
-  (def wasm-relaxed-exports () -> (list str)
-    (append (wasm-simd-exports)
-            (pref-exp (s/split-ws (bytes-concat
-              (list "ampk_dot_q4_0_a8_32_wasm_relaxed ampk_dot_q4_0_l1_a8_32_wasm_relaxed"
-                    " ampk_dot_q4_0_l2_a8_32_wasm_relaxed ampk_dot_q4_k_a8_256_wasm_relaxed"
-                    " ampk_dot_q4_k_l3_a8_256_wasm_relaxed ampk_dot_q4_k_4r_a8_256_wasm_relaxed"))))))
 
   ;; The wasm-ld exports of the text profile (without speech/Whisper units).
   (def wasm-text-exports () -> (list str)
@@ -334,12 +303,12 @@
                (wb (list ld "--no-entry"))
                (l0 (if (fx= (at (car e10r) 0) 0) (tc/fp-link-wasm wb (wasm-exports) w0 objs e10w "full") (car e10r)))
                (ls (if (fx= (at l0 0) 0)
-                     (tc/fp-link-wasm wb (append (wasm-exports) (wasm-simd-exports)) ws sobjs e10w "full") l0))
+                     (tc/fp-link-wasm wb (wasm-exports) ws sobjs e10w "full") l0))
                (lr (if (fx= (at ls 0) 0)
-                     (tc/fp-link-wasm wb (append (wasm-exports) (wasm-relaxed-exports)) wr robjs e10w "full") ls)))
+                     (tc/fp-link-wasm wb (wasm-exports) wr robjs e10w "full") ls)))
           (if (or (not (fx= (at l0 0) 0)) (not (fx= (at ls 0) 0)) (not (fx= (at lr 0) 0)))
             (progn (print-err (cat "[FAIL] wasm32 link: " (cat (at l0 2) (cat (at ls 2) (at lr 2))))) 1)
-            (let* ((_p (print "[PASS] wasm32 link of scalar, SIMD128 and Relaxed-SIMD modules, every kernel exported"))
+            (let* ((_p (print "[PASS] wasm32 link of scalar, SIMD128 and Relaxed-SIMD modules, every kernel kept"))
                    (f-op (fx+ (fx+ (wasm-opcode-canary cl dir) (audit-scalar-tier ld dir w0 objs e10w))
                               (fx+ (audit-wasm-opcodes ws t nil "SIMD128") (audit-wasm-opcodes wr t t "Relaxed-SIMD"))))
                    (f-obj (if (fx< (wasm-object-simd (append sobjs robjs) 0) 0) 1 0))

@@ -13,8 +13,7 @@
   (extern-c invoke-quant "hx_quant" ((fn c-ptr) (x c-ptr) (k u32) (out c-ptr)) -> i32)
   (extern-c invoke-l1 "hx_dot_l1" ((fn c-ptr) (q c-ptr) (s c-ptr) (a c-ptr) (nb u32) (out c-ptr)) -> void)
   (extern-c invoke-mt "hx_dot_mt" ((fn c-ptr) (q c-ptr) (s c-ptr) (ap c-ptr) (m u32) (nb u32) (out c-ptr)) -> void)
-  (extern-c invoke-f32 "hx_dot_f32" ((fn c-ptr) (a c-ptr) (b c-ptr) (n u32)) -> u32)
-  (extern-c invoke-qa "hx_dot_qa" ((fn c-ptr) (a c-ptr) (b c-ptr) (n u32)) -> u32)
+  (extern-c invoke-dot "hx_dot" ((fn c-ptr) (a c-ptr) (b c-ptr) (n u32) (op u32)) -> u32)
   (extern-c invoke-l3 "hx_dot_l3" ((fn c-ptr) (q c-ptr) (h c-ptr) (a c-ptr) (nb u32)) -> u32)
 
   ;; Absolute slot including name at 0, at a known pointer width. mlm_abi_pins.aln pins every
@@ -44,10 +43,9 @@
     (let* ((w (ptr-width))
            (f (slot-at w tr (cond ((fx= op 0) 21) ((fx= op 1) 3) ((fx= op 2) 5) ((fx= op 3) 13) ((fx= op 4) 16)
                                   (t (error "invalid dot op"))))))
-      (cond
-        ((not (c-calls w)) (f32/word (call-c-fn (c-fn (c-ptr c-ptr u64) -> f64) f a b n)))
-        ((fx= op 0) (invoke-f32 f a b n))
-        (t (invoke-qa f a b n)))))
+      (if (c-calls w)
+        (invoke-dot f a b n op)
+        (f32/word (call-c-fn (c-fn (c-ptr c-ptr u64) -> f64) f a b n)))))
 
   ;; K-quant split header/layout-3 dots.
   (def x-dot-l3 ((tr int) (q6 i64) (q int) (h int) (a int) (nb i64)) -> i64 !ffi

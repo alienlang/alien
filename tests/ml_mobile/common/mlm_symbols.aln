@@ -1,4 +1,4 @@
-;;; Symbol addresses of a linked test executable, for a harness that checks its own function pointers by name.
+;;; Symbol addresses of a linked test executable or Wasm module, for a harness that checks its own function pointers by name.
 
 (module common.mlm_symbols
   (import elf :as elf)
@@ -6,6 +6,7 @@
   (import result :as r)
   (import sh :as sh)
   (import str :as s)
+  (import wasm_bin :as wb)
   (export write-symbols)
 
   ;; "NAME ADDRESS" lines of the ampk_ symbols of an ELF symbol table, before acc.
@@ -22,13 +23,58 @@
         (macho-lines syms (fx+ i 1)
                      (if (s/starts-with n "_ampk_") (cons (cat (sub n 1 (len n)) " " (str (macho/machosym-n-value y)) "\n") acc) acc)))))
 
-  ;; Write the symbols of executable bin to bin.syms; returns that path. An unreadable file yields no lines, which the
+  ;; The sections of b from byte p on, by number. Of the custom sections, which share number 0, only "name" is kept.
+  (def- wasm-sections ((b str) (p i64) (m (map i64 str))) -> (map i64 str)
+    (if (fx>= p (len b)) m
+      (bind ((n i64) (q i64)) (wb/rd-u32 b (fx+ p 1) (len b))
+        (let ((id (byte b p)) (end (fx+ q n)))
+          (bind ((name str) (r i64)) (if (fx= id 0) (wb/rd-name b q end) (values "name" q))
+            (wasm-sections b end (if (equal name "name") (put m id (sub b r end)) m)))))))
+
+  ;; Function names by index, from the entries at byte p of a name section's function part.
+  (def- wasm-names ((b str) (p i64) (m (map i64 str))) -> (map i64 str)
+    (if (fx>= p (len b)) m
+      (bind ((i i64) (q i64)) (wb/rd-u32 b p (len b))
+        (bind ((name str) (r i64)) (wb/rd-name b q (len b)) (wasm-names b r (put m i name))))))
+
+  ;; The values of the globals at byte p, each a type, a mutability, i32.const, the value and end.
+  (def- wasm-globals ((b str) (p i64) (acc (list i64))) -> (list i64)
+    (if (fx>= p (len b)) (reverse acc)
+      (bind ((v i64) (q i64)) (wb/rd-s32 b (fx+ p 3) (len b)) (wasm-globals b (fx+ q 1) (cons v acc)))))
+
+  ;; The lines of the ampk_ globals among the exports at byte p: linear memory addresses.
+  (def- wasm-export-lines ((b str) (p i64) (globals (list i64)) (acc (list str))) -> (list str)
+    (if (fx>= p (len b)) acc
+      (bind ((name str) (q i64)) (wb/rd-name b p (len b))
+        (bind ((i i64) (r i64)) (wb/rd-u32 b (fx+ q 1) (len b))
+          (wasm-export-lines b r globals
+            (if (and (fx= (byte b q) 3) (s/starts-with name "ampk_")) (cons (cat name " " (str (nth i globals)) "\n") acc) acc))))))
+
+  ;; The lines of the functions at byte p of the element section, the first of them in table slot k. A static function has one.
+  (def- wasm-slot-lines ((b str) (p i64) (k i64) (names (map i64 str)) (acc (list str))) -> (list str)
+    (if (fx>= p (len b)) acc
+      (bind ((i i64) (q i64)) (wb/rd-u32 b p (len b))
+        (wasm-slot-lines b q (fx+ k 1) names (cons (cat (get-or names i "?") " " (str k) "\n") acc)))))
+
+  ;; The same for a linked Wasm module with a name section: table slots and exported addresses. wasm-ld writes one element
+  ;; segment, as a count of 1, flags 0, i32.const, the first slot and end.
+  (def- wasm-lines ((b str)) -> (list str)
+    (let* ((m (wasm-sections b 8 (map))) (part (lambda ((id i64)) -> str (get-or m id "")))
+           (names (get-or (wasm-sections (part 0) 0 (map)) 1 "")) (elems (part 9))
+           (after (lambda ((x str) (p i64)) -> i64 (bind ((n i64) (q i64)) (wb/rd-u32 x p (len x)) (if (fx< q 0) (len x) q)))))
+      (bind ((k i64) (q i64)) (wb/rd-s32 elems 3 (len elems))
+        (wasm-slot-lines elems (after elems (fx+ q 1)) k (wasm-names names (after names 0) (map))
+          (wasm-export-lines (part 7) (after (part 7) 0) (wasm-globals (part 6) (after (part 6) 0) nil) nil)))))
+
+  ;; Write the symbols of executable or module bin to bin.syms; returns that path. An unreadable file yields no lines, which the
   ;; dispatch test reports.
   (def write-symbols ((bin str)) -> str (!fs !fs-ro)
     (let* ((image (if (sh/file-p bin) (read-file bin) "")) (out (cat bin ".syms")))
       (write-file out
         (bytes-concat
-          (if (macho/macho-64-p image)
-            (match (macho/macho-parse image) ((r/Ok f) (macho-lines (macho/machofile-syms f) 0 nil)) ((r/Err e) nil))
-            (match (elf/elf-parse image) ((r/Ok f) (elf-lines (elf/elffile-symtab f) 0 nil)) ((r/Err e) nil)))))
+          (cond
+            ((macho/macho-64-p image)
+             (match (macho/macho-parse image) ((r/Ok f) (macho-lines (macho/machofile-syms f) 0 nil)) ((r/Err e) nil)))
+            ((wb/wasm-envelope-valid? image nil) (wasm-lines image))
+            (t (match (elf/elf-parse image) ((r/Ok f) (elf-lines (elf/elffile-symtab f) 0 nil)) ((r/Err e) nil))))))
       out)))

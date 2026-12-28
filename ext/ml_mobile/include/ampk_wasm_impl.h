@@ -11,17 +11,10 @@
 #define AMPK_WCAT2(a, b) a##b
 #define AMPK_WCAT(a, b) AMPK_WCAT2(a, b)
 #define AMPK_WTIER_FN(name) AMPK_WCAT(name, AMPK_WASM_TIER)
-#if defined(__clang__)
 #define AMPK_WASM_MINSIZE __attribute__((minsize))
 #define AMPK_WASM_NOINLINE __attribute__((noinline))
 #define AMPK_WASM_INLINE static inline __attribute__((always_inline))
 #define AMPK_WASM_NOUNROLL _Pragma("clang loop unroll(disable)")
-#else
-#define AMPK_WASM_MINSIZE
-#define AMPK_WASM_NOINLINE
-#define AMPK_WASM_INLINE static inline
-#define AMPK_WASM_NOUNROLL
-#endif
 
 #define W_LD(p) wasm_v128_load(p)
 #define W_ST(p, v) wasm_v128_store((p), (v))
@@ -216,7 +209,7 @@ AMPK_WASM_MINSIZE size_t ampk_dot_q8_0_l2_a8_32_wasm(const uint8_t *wq, const ui
 #endif
 
 /* ---- Q4_0, Q4_K and Q6_K kernels ---- */
-AMPK_WASM_MINSIZE float AMPK_WTIER_FN(ampk_dot_q4_0_a8_32_)(const uint8_t *w, const uint8_t *a, size_t nb) {
+AMPK_WASM_MINSIZE static float AMPK_WTIER_FN(ampk_dot_q4_0_a8_32_)(const uint8_t *w, const uint8_t *a, size_t nb) {
     float acc[2] = {0.0f, 0.0f}; const v128_t lm = W_U8(0x0Fu);
     for (size_t b = 0u; b < nb; b++) {
         const uint8_t *wb = w + b * AMPK_Q4_0_BYTES, *ab = a + b * AMPK_A8_32_BYTES; v128_t pk = W_LD(wb + 2u);
@@ -257,9 +250,9 @@ AMPK_WASM_MINSIZE static void w_q4_l12_core(int is_l2, const uint8_t *wq, const 
         }
     }
 }
-AMPK_WASM_MINSIZE size_t AMPK_WTIER_FN(ampk_dot_q4_0_l1_mt_a8_32_)(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a, size_t m, size_t nb, float *o) { w_q4_l12_core(0, wq, ws, a, m, nb, o); return 0; }
-AMPK_WASM_MINSIZE size_t AMPK_WTIER_FN(ampk_dot_q4_0_l1_a8_32_)(const uint8_t *wq, const uint8_t *ws, const uint8_t *a, size_t nb, float o[4]) { w_q4_l12_core(0, wq, ws, &a, 1u, nb, o); return 0; }
-AMPK_WASM_MINSIZE size_t AMPK_WTIER_FN(ampk_dot_q4_0_l2_a8_32_)(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a, size_t m, size_t nb, float *o) { w_q4_l12_core(1, wq, ws, a, m, nb, o); return 0; }
+AMPK_WASM_MINSIZE static size_t AMPK_WTIER_FN(ampk_dot_q4_0_l1_mt_a8_32_)(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a, size_t m, size_t nb, float *o) { w_q4_l12_core(0, wq, ws, a, m, nb, o); return 0; }
+AMPK_WASM_MINSIZE static size_t AMPK_WTIER_FN(ampk_dot_q4_0_l1_a8_32_)(const uint8_t *wq, const uint8_t *ws, const uint8_t *a, size_t nb, float o[4]) { w_q4_l12_core(0, wq, ws, &a, 1u, nb, o); return 0; }
+AMPK_WASM_MINSIZE static size_t AMPK_WTIER_FN(ampk_dot_q4_0_l2_a8_32_)(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a, size_t m, size_t nb, float *o) { w_q4_l12_core(1, wq, ws, a, m, nb, o); return 0; }
 
 AMPK_WASM_NOINLINE static v128_t w_q6k_4r_tok1(const uint8_t *hdr, size_t hs, size_t hrs, const uint8_t *qs, size_t qst, size_t qrs, const uint8_t *a, size_t nb) {
     const v128_t z = W_I32(0); v128_t acc0 = W_F32(0.0f), acc1 = acc0;
@@ -400,8 +393,8 @@ AMPK_WASM_INLINE void w_qk_4r_core(int is_q6, const uint8_t *hdr, size_t hs, siz
         }
     }
 }
-void AMPK_WTIER_FN(ampk_dot_q6_k_4r_a8_256_)(const uint8_t *h, size_t hs, size_t hrs, const uint8_t *q, size_t qs, size_t qrs, size_t n_rg, const uint8_t *const *a, size_t m, size_t nb, float *o) { w_qk_4r_core(1, h, hs, hrs, q, qs, qrs, n_rg, a, m, nb, o); }
-void AMPK_WTIER_FN(ampk_dot_q4_k_4r_a8_256_)(const uint8_t *h, size_t hs, size_t hrs, const uint8_t *q, size_t qs, size_t qrs, size_t n_rg, const uint8_t *const *a, size_t m, size_t nb, float *o) { w_qk_4r_core(0, h, hs, hrs, q, qs, qrs, n_rg, a, m, nb, o); }
+static void AMPK_WTIER_FN(ampk_dot_q6_k_4r_a8_256_)(const uint8_t *h, size_t hs, size_t hrs, const uint8_t *q, size_t qs, size_t qrs, size_t n_rg, const uint8_t *const *a, size_t m, size_t nb, float *o) { w_qk_4r_core(1, h, hs, hrs, q, qs, qrs, n_rg, a, m, nb, o); }
+static void AMPK_WTIER_FN(ampk_dot_q4_k_4r_a8_256_)(const uint8_t *h, size_t hs, size_t hrs, const uint8_t *q, size_t qs, size_t qrs, size_t n_rg, const uint8_t *const *a, size_t m, size_t nb, float *o) { w_qk_4r_core(0, h, hs, hrs, q, qs, qrs, n_rg, a, m, nb, o); }
 
 AMPK_WASM_MINSIZE static void w_qk_mt_core(int is_q6, const uint8_t *hdr, size_t hs, const uint8_t *qs, size_t qst, const uint8_t *const *a_ptrs, size_t m, size_t nb, float *out) {
     if (nb == 0u) { ampk_zero_f32(out, m); return; }
@@ -445,19 +438,10 @@ AMPK_WASM_MINSIZE static void w_qk_mt_core(int is_q6, const uint8_t *hdr, size_t
 AMPK_WASM_MINSIZE static float w_qk_1tok(int is_q6, const uint8_t *h, size_t hs, const uint8_t *q, size_t qs, const uint8_t *a, size_t nb) { float r = 0.0f; w_qk_mt_core(is_q6, h, hs, q, qs, &a, 1u, nb, &r); return r; }
 
 #define AMPK_WASM_DEF_QK(NAME, IS_Q6, HO, QO, BB, HB, QB) \
-    AMPK_WASM_MINSIZE size_t AMPK_WTIER_FN(ampk_dot_##NAME##_mt_a8_256_)(const uint8_t *h, size_t hs, const uint8_t *q, size_t qs, const uint8_t *const *a, size_t m, size_t nb, float *o) { w_qk_mt_core(IS_Q6, h, hs, q, qs, a, m, nb, o); return 0; } \
-    AMPK_WASM_MINSIZE float AMPK_WTIER_FN(ampk_dot_##NAME##_a8_256_)(const uint8_t *w, const uint8_t *a, size_t nb) { return nb ? w_qk_1tok(IS_Q6, w + (HO), BB, w + (QO), BB, a, nb) : 0.0f; } \
-    AMPK_WASM_MINSIZE float AMPK_WTIER_FN(ampk_dot_##NAME##_l3_a8_256_)(const uint8_t *wq, const uint8_t *wh, const uint8_t *a, size_t nb) { return w_qk_1tok(IS_Q6, wh, HB, wq, QB, a, nb); }
+    AMPK_WASM_MINSIZE static size_t AMPK_WTIER_FN(ampk_dot_##NAME##_mt_a8_256_)(const uint8_t *h, size_t hs, const uint8_t *q, size_t qs, const uint8_t *const *a, size_t m, size_t nb, float *o) { w_qk_mt_core(IS_Q6, h, hs, q, qs, a, m, nb, o); return 0; } \
+    AMPK_WASM_MINSIZE static float AMPK_WTIER_FN(ampk_dot_##NAME##_a8_256_)(const uint8_t *w, const uint8_t *a, size_t nb) { return nb ? w_qk_1tok(IS_Q6, w + (HO), BB, w + (QO), BB, a, nb) : 0.0f; } \
+    AMPK_WASM_MINSIZE static float AMPK_WTIER_FN(ampk_dot_##NAME##_l3_a8_256_)(const uint8_t *wq, const uint8_t *wh, const uint8_t *a, size_t nb) { return w_qk_1tok(IS_Q6, wh, HB, wq, QB, a, nb); }
 AMPK_WASM_DEF_QK(q6_k, 1, 192u, 0u, AMPK_Q6_K_BYTES, AMPK_Q6_K_HDR_BYTES, AMPK_Q6_K_Q_BYTES)
 AMPK_WASM_DEF_QK(q4_k, 0, 0u, 16u, AMPK_Q4_K_BYTES, AMPK_Q4_K_HDR_BYTES, AMPK_Q4_K_Q_BYTES)
 #undef AMPK_WASM_DEF_QK
-#undef W_LD
-#undef W_ST
-#undef W_I32
-#undef W_F32
-#undef W_U8
-#undef W_IA
-#undef W_IM
-#undef W_FA
-#undef W_AN
 #endif /* AMPK_WASM_IMPL_H */
