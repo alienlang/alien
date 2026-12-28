@@ -1,0 +1,93 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/engines --lib-dir ext/ml/kernels
+;;; tests/ml/rt_aln/engine_dw_gpu_link_test.aln -- One program with the DW-GPU engine, a driver with real effects and the
+;;; PTX emitters of ext/ml/kernels.
+;;;
+;;; The emitters emit_ann and emit_cuda_cast make dynamic calls that must stay pure. The compiler rejects them in a
+;;; program that keeps an effectful closure in a map or an untyped field, so this test fails to build if the engine ever
+;;; stores its driver that way. (Other emitters, such as emit_dw_stream, make no such calls and would not notice.) It also
+;;; runs: the engine loads its own kernels, filters a column and is destroyed, and the same driver loads the modules of
+;;; the three emitters.
+;;;
+;;; Run from the repository root:
+;;;   build/alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/engines --lib-dir ext/ml/kernels \
+;;;     tests/ml/rt_aln/engine_dw_gpu_link_test.aln
+
+(import engine_dw_gpu_plan :as p)
+(import engine_dw_gpu_ops :as o)
+(import engine_dw_gpu :as g)
+(import emit_ann :as ea)
+(import emit_cuda_cast :as ec)
+(import emit_dw_stream :as es)
+
+;; Fails the test with msg unless ok holds.
+(def- chk ((msg str) (ok bool)) -> bool (if ok t (error (cat "engine_dw_gpu_link_test FAIL: " msg))))
+
+;; Driver state: next handle, live objects made and released, calls, time of the last call and bytes of PTX loaded.
+(struct Tap (next int) (made i64) (gone i64) (calls i64) (last int) (ptx i64))
+;; Reply with a new handle. Handles are 4 GiB apart, so ranges of different blocks never meet.
+(def- fresh ((x Tap)) -> (pair o/DwRep Tap)
+  (cons (o/make-dwrep 0 (tap-next x)) (tap-with-made (tap-with-next x (+ (tap-next x) 4294967296)) (fx+ (tap-made x) 1))))
+;; Reply without a new handle.
+(def- plain ((v any) (x Tap)) -> (pair o/DwRep Tap) (cons (o/make-dwrep 0 v) x))
+;; Reply to a release.
+(def- freed ((x Tap)) -> (pair o/DwRep Tap) (plain nil (tap-with-gone x (fx+ (tap-gone x) 1))))
+;; A driver whose operations read the clock, which is a real effect. It has one sm_80 device and runs no kernels: every
+;; count that a kernel would write reads 3.
+(impl (o/DwDriver Tap !io)
+  ;; Performs one operation.
+  (def dw-exec ((x0 Tap) (cmd o/DwCmd)) -> (pair o/DwRep Tap) !io
+    (let ((x (tap-with-last (tap-with-calls x0 (fx+ (tap-calls x0) 1)) (sys-time-ns))))
+      (match cmd
+        ((o/CuDevCount) (plain 1 x))
+        ((o/CuDevGet i) (plain i x))
+        ((o/CuDevAttr a _) (plain (case a (75 8) (76 0) (16 108) (97 166912) (else 1)) x))
+        ((o/CuMemInfo) (plain (cons 85899345920 85899345920) x))
+        ((o/CuPrimRetain _) (fresh x))
+        ((o/CuMemAlloc _) (fresh x))
+        ((o/CuHostAlloc _) (fresh x))
+        ((o/CuStreamNew) (fresh x))
+        ((o/CuEventNew _) (fresh x))
+        ((o/CuModLoad ptx) (fresh (tap-with-ptx x (fx+ (tap-ptx x) (len ptx)))))
+        ((o/CuPrimRelease _) (freed x))
+        ((o/CuMemFree _) (freed x))
+        ((o/CuHostFree _) (freed x))
+        ((o/CuStreamDel _) (freed x))
+        ((o/CuEventDel _) (freed x))
+        ((o/CuModUnload _) (freed x))
+        ((o/CuModFn m _) (plain m x))
+        ((o/CuOccupancy _ _ _) (plain 4 x))
+        ((o/CuEventMs _ _) (plain 0.5 x))
+        ((o/PinWord _ _) (plain 3 x))
+        ((o/Entropy) (plain 18446744073709551615 x))
+        (_ (plain nil x))))))
+
+;; Loads and unloads each PTX text through the driver.
+(def- load-all ((d Tap) (xs (list str))) -> Tap !io
+  (if (null xs)
+    d
+    (let* ((r (o/dw-exec d (o/CuModLoad (car xs)))) (m (o/dwrep-val (car r))))
+      (load-all (cdr (o/dw-exec (cdr r) (o/CuModUnload (if (integerp m) m 0)))) (cdr xs)))))
+;; True when every text is long enough for a PTX module with a kernel.
+(def- long-texts ((xs (list str))) -> bool (or (null xs) (and (fx> (len (car xs)) 1000) (long-texts (cdr xs)))))
+
+;; Runs the engine and the emitters over one driver.
+(def xa-cli-main () -> i64 !io
+  (let* ((texts (list (ea/emit-ann-ptx) (ec/emit-cuda-cast-ptx) (es/emit-dw-stream-ptx)))
+         (d0 (make-tap 13835058055282163712 0 0 0 0 0))
+         (d1 (load-all d0 texts)) (r0 (g/dw-gpu-create (g/dw-gpu-rt d1) (p/dw-cfg-rel 0 2 100 4 1 4 9 (list 9))))
+         (h (g/dwrt-out r0))
+         (r1 (g/dw-gpu-col-upload r0 h 0 (u8-vec-make 40 1) nil 10 1))
+         (r2 (g/dw-gpu-filter r1 h
+                              (p/make-dwfilter (list (p/make-dwpred 0 1 0 5 0 0.0 0.0)) 0 1 0 10 10) t))
+         (m (g/dwrt-met r2)) (r3 (g/dw-gpu-destroy r2 h)) (x (g/dwrt-world r3)))
+    (progn (chk "emitted modules" (and (long-texts texts) (fx= (tap-made d1) 3) (fx= (tap-gone d1) 3)))
+           (chk "create" (fx= (g/dwrt-rc r0) 0))
+           (chk "upload" (fx= (g/dwrt-rc r1) 0))
+           (chk "filter" (and (fx= (g/dwrt-rc r2) 0) (equal (g/dwrt-out r2) 3)))
+           (chk "metrics" (and (not (null m)) (f64= (o/dwmet-gpu-ms m) 0.5)))
+           (chk "destroy" (fx= (g/dwrt-rc r3) 0))
+           (chk "every object released" (and (fx> (tap-made x) 40) (fx= (tap-made x) (tap-gone x))))
+           (chk "engine modules loaded" (fx> (tap-ptx x) (fx+ (tap-ptx d1) 100000)))
+           (chk "effects" (and (fx> (tap-calls x) 500) (> (tap-last x) 0)))
+           (print "engine_dw_gpu_link_test: PASS")
+           0)))

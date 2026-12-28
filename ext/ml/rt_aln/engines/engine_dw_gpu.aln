@@ -1,0 +1,833 @@
+;;; ext/ml/rt_aln/engines/engine_dw_gpu.aln -- DW-GPU engine of the Pure-Alien ML runtime: handles, lifecycle, columns
+;;; and the staging lease.
+;;;
+;;; A DwRt holds the driver state and up to 64 engines. Each function takes one and returns the next, whose rc is a DW_*
+;;; status, out the reply value and met the metrics when they were asked for. Specs and status codes come from
+;;; engine_dw_gpu_plan, the driver trait from engine_dw_gpu_ops, and the kernels from the PTX emitters in
+;;; lib/ptx_dw_mods.
+;;;
+;;; Memory: create allocates one static slab, five pinned buffers, three streams and all events, and runs each kernel
+;;; once. Later operators allocate nothing. The allocation gate checks that: arm it, run operators, read 0.
+;;;
+;;; Staging lease: one client at a time fills the pinned lease buffer and commits it chunk by chunk into a column. A
+;;; token is valid for one lease, so a call with a stale handle or token fails and changes nothing. The column is ready
+;;; only after finalize.
+;;;
+;;; The functions that end in -aln reply with one integer in out: a handle or token, 0, or the negated status. read-i32
+;;; replies with the value, or -2^31 minus the status.
+
+(module engine_dw_gpu
+  (import engine_dw_gpu_plan :as p)
+  (import engine_dw_gpu_ops :as o)
+  (import dw_gpu_engine_ptx_all :as ptx)
+  (export DwRt dwrt-world dwrt-with-world dwrt-rc dwrt-out dwrt-met dwrt-gate dw-gpu-rt dw-gpu-gate dw-gpu-engine
+          dw-compute-plan dw-arena-plan-equal DwVram dwvram-p dwvram-sm-major dwvram-sm-minor dwvram-smem dwvram-sms
+          dwvram-slab dwvram-pinned dwvram-total dwvram-free-before dwvram-free-after dwvram-used dw-gpu-create
+          dw-gpu-create-rel-aln dw-gpu-destroy dw-gpu-destroy-aln dw-gpu-sync dw-gpu-vram-stats dw-gpu-graph-invalidate
+          dw-gpu-col-upload dw-gpu-col-download dw-gpu-col-dict-meta dw-gpu-col-clear dw-gpu-filter dw-gpu-sort
+          dw-gpu-join-build dw-gpu-join-probe dw-gpu-groupby dw-gpu-query dw-gpu-vec-upload-base dw-gpu-vec-upload-queries
+          dw-gpu-vec-upload-base-fp32 dw-gpu-vec-upload-queries-fp32 dw-gpu-vec-results dw-gpu-vec-exact dw-gpu-ivf-load
+          dw-gpu-ivf-build dw-gpu-ivf-search dw-gpu-graph-load dw-gpu-graph-search dw-gpu-acquire-lease dw-gpu-abort-lease
+          dw-gpu-begin-col dw-gpu-stage-write dw-gpu-stage-read dw-gpu-commit-chunk dw-gpu-finalize-col
+          dw-gpu-acquire-lease-aln dw-gpu-abort-lease-aln dw-gpu-begin-col-aln dw-gpu-write-i32-aln dw-gpu-read-i32-aln
+          dw-gpu-commit-chunk-aln dw-gpu-finalize-col-aln)
+
+  ;; ---- runtime ----
+
+  ;; One occupied slot: its engine, the generation in the handle, the lease token (0 for none), the bytes written under
+  ;; the lease and the column that the lease uploads (-1 for none).
+  (struct DwSlot (eng o/DwEng) (gen int) (tok int) (written int) (col i64))
+  ;; Driver state, slots, the next generation and token, the allocation gate and the last reply.
+  (struct (DwRt w)
+    (world w) (slots (vec (? DwSlot))) (next-gen int) (next-tok int) (gate p/DwGate) (rc i64) (out any) (met (? o/DwMet)))
+  ;; Runtime without engines over the driver state.
+  (def (dw-gpu-rt w) ((world w)) -> (DwRt w) (make-dwrt world (vec-make 64 nil) 1 1 (p/dw-gate-new) 0 nil nil))
+  ;; Replaces the allocation gate.
+  (def (dw-gpu-gate w) ((rt (DwRt w)) (g p/DwGate)) -> (DwRt w) (dwrt-with-gate rt g))
+  ;; Arena plan of a configuration as (status . plan or nil).
+  (def dw-compute-plan ((cfg p/DwCfg)) -> (pair i64 (? p/DwPlan)) (p/dw-compute-plan cfg))
+  ;; True when two plans describe the same arena.
+  (def dw-arena-plan-equal ((a (? p/DwPlan)) (b (? p/DwPlan))) -> bool (p/dw-arena-plan-equal a b))
+
+  ;; The runtime with a new reply.
+  (def- (say w) ((rt (DwRt w)) (rc i64) (out any)) -> (DwRt w) (dwrt-with-met (dwrt-with-out (dwrt-with-rc rt rc) out) nil))
+  ;; Slot of a handle (generation x 256 + index) when the slot still holds that generation, else -1.
+  (def- (slot-of w) ((rt (DwRt w)) (h int)) -> i64
+    (let ((i (p/dw-fix (mod h 256))))
+      (if (or (<= h 0) (fx>= i 64))
+        -1
+        (let ((s (at (dwrt-slots rt) i))) (cond ((null s) -1) ((= (dwslot-gen s) (/ h 256)) i) (t -1))))))
+  ;; Engine of a handle, or nil. For inspection only.
+  (def (dw-gpu-engine w) ((rt (DwRt w)) (h int)) -> (? o/DwEng)
+    (let ((i (slot-of rt h))) (if (fx< i 0) nil (let ((s (at (dwrt-slots rt) i))) (if (null s) nil (dwslot-eng s))))))
+  ;; Operator context of an occupied slot.
+  (def- (open w) ((rt (DwRt w)) (s DwSlot)) -> (o/DwCx w) (o/dw-cx (dwrt-world rt) (dwslot-eng s) (dwrt-gate rt)))
+  ;; Stores the outcome of an operator on slot i, whose lease fields come from s.
+  (def- (shut w) ((rt (DwRt w)) (i i64) (s DwSlot) (c (o/DwCx w))) -> (DwRt w)
+    (make-dwrt (o/dwcx-world c) (put (dwrt-slots rt) i (dwslot-with-eng s (o/dwcx-eng c))) (dwrt-next-gen rt)
+               (dwrt-next-tok rt) (o/dwcx-gate c) (o/dwcx-rc c) (o/dwcx-out c) (o/dwcx-met c)))
+  ;; Occupied slot of a handle, or nil.
+  (def- (find-slot w) ((rt (DwRt w)) (h int)) -> (? DwSlot)
+    (let ((i (slot-of rt h))) (if (fx< i 0) nil (at (dwrt-slots rt) i))))
+
+  ;; ---- creation ----
+
+  ;; Creates the events of one fence and records them once, so that a first wait finds a finished event. The value is
+  ;; the fence; a partial one keeps the events that exist.
+  (def- (fence-new w !e :where (o/DwDriver w !e)) ((c (o/DwCx w))) -> (pair o/DwFence (o/DwCx w)) !e
+    (let* ((a (o/drv (o/CuEventNew nil) c)) (ea (made a)) (b (o/drv (o/CuEventNew nil) a)) (eb (made b))
+           (d (o/drv (o/CuEventNew nil) b)) (ed (made d)) (sc (o/dweng-sc (o/dwcx-eng c))))
+      (cons (o/make-dwfence ea eb ed)
+            (->> d (o/drv (o/CuEventRec ea sc)) (o/drv (o/CuEventRec eb sc)) (o/drv (o/CuEventRec ed sc))))))
+  ;; Handle or address made by the last step, 0 after a failure.
+  (def- (made w) ((c (o/DwCx w))) -> int (if (fx= (o/dwcx-st c) 0) (o/vint c) 0))
+  ;; Creates the fences of columns i to n-1.
+  (def- (col-fences w !e :where (o/DwDriver w !e)) ((i i64) (n i64) (c (o/DwCx w))) -> (o/DwCx w) !e
+    (if (or (fx>= i n) (not (fx= (o/dwcx-st c) 0)))
+      c
+      (let ((r (fence-new c)))
+        (col-fences (fx+ i 1) n (o/put-col i (o/dwcol-with-fence (o/col (o/dwcx-eng c) i) (car r)) (cdr r))))))
+  ;; Creates the fences of hash tables i to n-1.
+  (def- (hash-fences w !e :where (o/DwDriver w !e)) ((i i64) (n i64) (c (o/DwCx w))) -> (o/DwCx w) !e
+    (if (or (fx>= i n) (not (fx= (o/dwcx-st c) 0)))
+      c
+      (let* ((r (fence-new c)) (e (o/dwcx-eng (cdr r))) (hs (o/dweng-hashes e)))
+        (hash-fences (fx+ i 1) n
+                     (o/dwcx-with-eng (cdr r)
+                                      (o/dweng-with-hashes e (put hs i (o/dwhash-with-fence (at hs i) (car r)))))))))
+  ;; Creates the five fences of the vector state.
+  (def- (vec-fences w !e :where (o/DwDriver w !e)) ((c (o/DwCx w))) -> (o/DwCx w) !e
+    (let* ((b (fence-new c)) (q (fence-new (cdr b))) (r (fence-new (cdr q))) (x (fence-new (cdr r))) (g (fence-new (cdr x)))
+           (d (cdr g)) (e (o/dwcx-eng d)))
+      (o/dwcx-with-eng d
+                       (o/dweng-with-vec-state e
+                                               (o/dwvec-with-gf (o/dwvec-with-xf (o/dwvec-with-rf
+                                                                                   (o/dwvec-with-qf
+                                                                                     (o/dwvec-with-bf (o/dweng-vec-state e)
+                                                                                                      (car b))
+                                                                                     (car q))
+                                                                                   (car r))
+                                                                                 (car x))
+                                                                (car g))))))
+  ;; Uses the events of a fence once on every stream, in both roles.
+  (def- (warm-fence w !e :where (o/DwDriver w !e)) ((f o/DwFence) (c (o/DwCx w))) -> (o/DwCx w) !e
+    (let* ((e (o/dwcx-eng c)) (sc (o/dweng-sc e)) (sh (o/dweng-sh e)) (sd (o/dweng-sd e)) (ew (o/dwfence-w f))
+           (ec (o/dwfence-c f)) (ed (o/dwfence-d f)))
+      (->> c (o/drv (o/CuEventRec ew sh)) (o/drv (o/CuStreamWait sc ew)) (o/drv (o/CuEventRec ec sc))
+           (o/drv (o/CuStreamWait sh ec)) (o/drv (o/CuStreamWait sd ew)) (o/drv (o/CuEventRec ed sd))
+           (o/drv (o/CuStreamWait sc ed)))))
+  ;; Every fence of the engine: columns, hash tables, then the vector state.
+  (def- all-fences ((e o/DwEng)) -> (list o/DwFence)
+    (let ((v (o/dweng-vec-state e)))
+      (append (fences-of-cols (o/dweng-cols e) 0)
+              (append (fences-of-hashes (o/dweng-hashes e) 0)
+                      (list (o/dwvec-bf v) (o/dwvec-qf v) (o/dwvec-rf v) (o/dwvec-xf v) (o/dwvec-gf v))))))
+  ;; Fences of the columns from i on.
+  (def- fences-of-cols ((cs (pvec o/DwCol)) (i i64)) -> (list o/DwFence)
+    (if (fx>= i (pvec-len cs)) nil (cons (o/dwcol-fence (pvec-ref cs i)) (fences-of-cols cs (fx+ i 1)))))
+  ;; Fences of the hash tables from i on.
+  (def- fences-of-hashes ((hs (vec o/DwHash)) (i i64)) -> (list o/DwFence)
+    (if (fx>= i (len hs)) nil (cons (o/dwhash-fence (at hs i)) (fences-of-hashes hs (fx+ i 1)))))
+  ;; Uses every fence once.
+  (def- (warm-fences w !e :where (o/DwDriver w !e)) ((fs (list o/DwFence)) (c (o/DwCx w))) -> (o/DwCx w) !e
+    (if (null fs) c (warm-fences (cdr fs) (warm-fence (car fs) c))))
+  ;; Repeats n rounds of cross-stream event traffic, so that the driver grows its event pools now and not in an operator.
+  (def- (warm-events w !e :where (o/DwDriver w !e)) ((n i64) (c (o/DwCx w))) -> (o/DwCx w) !e
+    (if (fx<= n 0)
+      c
+      (let* ((e (o/dwcx-eng c)) (sc (o/dweng-sc e)) (sh (o/dweng-sh e)) (sd (o/dweng-sd e)) (a (o/dweng-e0 e))
+             (b (o/dweng-e1 e)))
+        (warm-events (fx- n 1)
+                     (->> c (o/drv (o/CuEventRec a sc)) (o/drv (o/CuStreamWait sh a)) (o/drv (o/CuEventRec b sh))
+                          (o/drv (o/CuStreamWait sc b)) (o/drv (o/CuStreamWait sd a)))))))
+
+  ;; Looks up the kernels ks (names in table order from k on), reads the occupancy of the lookback filter and launches
+  ;; each kernel with its warm-up flag set. Kernel 25 runs with both of its shared-memory sizes.
+  (def- (warm-kernels w !e :where (o/DwDriver w !e)) ((k i64) (names (list str)) (c (o/DwCx w))) -> (o/DwCx w) !e
+    (if (or (null names) (not (fx= (o/dwcx-st c) 0)))
+      c
+      (let* ((e (o/dwcx-eng c)) (d (o/drv (o/CuModFn (at (o/dweng-mods e) (p/dw-kernel-module k)) (car names)) c))
+             (fn (made d)) (d1 (o/dwcx-with-eng d (o/dweng-with-fns e (put (o/dweng-fns e) k fn))))
+             (d2 (if (fx= k 7) (read-occupancy fn d1) d1)) (g (if (fx= k 31) 2 1)) (d3 (warm-launch k fn g 0 d2)))
+        (warm-kernels (fx+ k 1) (cdr names) (if (fx= k 25) (warm-launch k fn 1 6168 d3) d3)))))
+  ;; Warm-up launch of kernel k over g by g blocks.
+  (def- (warm-launch w !e :where (o/DwDriver w !e)) ((k i64) (fn int) (g i64) (smem i64) (c (o/DwCx w))) -> (o/DwCx w) !e
+    (let ((args (p/dw-kernel-warm-args k)))
+      (if (null args)
+        (o/dwcx-with-st c -1)
+        (o/drv (o/CuLaunch fn g g (p/dw-kernel-block k) smem (o/dweng-sc (o/dwcx-eng c)) args) c))))
+  ;; Stores how many blocks of the lookback filter run at once; 0 (unknown) keeps it unused.
+  (def- (read-occupancy w !e :where (o/DwDriver w !e)) ((fn int) (c (o/DwCx w))) -> (o/DwCx w) !e
+    (if (not (fx= (o/dwcx-st c) 0))
+      c
+      (let ((d (o/run (o/CuOccupancy fn 256 0) c)))
+        (o/dwcx-with-st (o/dwcx-with-eng d (o/dweng-with-lookback (o/dwcx-eng d) (p/dw-fix (made d)))) 0))))
+  ;; Runs every kernel once.
+  (def- (warm-all w !e :where (o/DwDriver w !e)) ((c (o/DwCx w))) -> (o/DwCx w) !e
+    (warm-kernels 0 (ptx/dw-all-kernel-names) c))
+
+  ;; Engine without driver objects for a planned configuration.
+  (def- blank ((cfg p/DwCfg) (plan p/DwPlan)) -> o/DwEng
+    (let ((f (o/make-dwfence 0 0 0)) (z5 (vec 0 0 0 0 0)))
+      (o/make-dweng cfg plan 0 0 0 0 0 nil nil 0 (vec 0 0 0) 0 0 0 0 0 nil z5 z5 0 0 0 0 0
+                    (blank-cols (p/dwcfg-cols cfg) (o/make-dwcol 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 f) (pvec-empty))
+                    (apply vec (blank-hashes cfg 0 0 f)) (o/dw-vec-empty) (apply vec nil) (vec-make (p/dw-kernel-count) 0)
+                    0)))
+  ;; n empty column slots.
+  (def- blank-cols ((n i64) (m o/DwCol) (acc (pvec o/DwCol))) -> (pvec o/DwCol)
+    (if (fx<= n 0) acc (blank-cols (fx- n 1) m (pvec-push acc m))))
+  ;; Empty hash tables from i on; off is the offset of the next one in R1.
+  (def- blank-hashes ((cfg p/DwCfg) (i i64) (off int) (f o/DwFence)) -> (list o/DwHash)
+    (if (fx>= i (p/dwcfg-tables cfg))
+      nil
+      (cons (o/make-dwhash 0 0 0 0 0 0 0 0 0 0 off f)
+            (blank-hashes cfg (fx+ i 1)
+                          (+ off (p/dw-hash-bytes (p/dw-build-rows cfg i) (p/dwcfg-parts cfg) (p/dwcfg-key-bytes cfg)))
+                          f))))
+  ;; Fails the context with status rc without a driver failure.
+  (def- (stop-with w) ((rc i64) (c (o/DwCx w))) -> (o/DwCx w) (o/quit rc c))
+  ;; True while creation runs without a failure or a rejection.
+  (def- (going w) ((c (o/DwCx w))) -> bool (and (fx= (o/dwcx-st c) 0) (fx= (o/dwcx-rc c) 0)))
+  ;; Updates the engine of a context.
+  (def- (eng! w) ((c (o/DwCx w)) (e o/DwEng)) -> (o/DwCx w) (o/dwcx-with-eng c e))
+
+  ;; Finds the device and reads its architecture. Only sm_80 with 166912 and sm_90 with 232448 bytes of opt-in shared
+  ;; memory run the kernels.
+  (def- (find-device w !e :where (o/DwDriver w !e)) ((c (o/DwCx w))) -> (o/DwCx w) !e
+    (let* ((ord (p/dwcfg-device (o/dweng-cfg (o/dwcx-eng c)))) (n (->> c (o/run (o/CuInit)) (o/drv (o/CuDevCount)))))
+      (if (or (not (fx= (o/dwcx-st n) 0)) (>= ord (o/vint n)))
+        (stop-with (p/DW_ERR_UNSUPPORTED) (o/dwcx-with-st n 0))
+        (let* ((d (o/run (o/CuDevGet ord) n)) (dev (p/dw-fix (made d))) (a (o/drv (o/CuDevAttr 75 dev) d))
+               (b (o/drv (o/CuDevAttr 76 dev) a)) (s (o/drv (o/CuDevAttr 16 dev) b)) (l2 (o/drv (o/CuDevAttr 38 dev) s))
+               (m (o/drv (o/CuDevAttr 97 dev) l2)) (major (p/dw-fix (made a))) (minor (p/dw-fix (made b)))
+               (smem (p/dw-fix (made m))) (e (o/dweng-with-dev (o/dwcx-eng m) dev)))
+          (cond ((not (fx= (o/dwcx-st m) 0)) m)
+                ((not (and (fx= minor 0)
+                           (or (and (fx= major 8) (fx>= smem 166912)) (and (fx= major 9) (fx>= smem 232448)))))
+                 (stop-with (p/DW_ERR_UNSUPPORTED) m))
+                (t
+                 (eng! m
+                       (o/dweng-with-smem (o/dweng-with-sms (o/dweng-with-sm-minor (o/dweng-with-sm-major e major) minor)
+                                                            (p/dw-fix (made s)))
+                                          smem))))))))
+  ;; Allocates regions i to 4 one by one, for sanitizer runs that must see region bounds.
+  (def- (split-regions w !e :where (o/DwDriver w !e)) ((i i64) (sizes (list int)) (c (o/DwCx w))) -> (o/DwCx w) !e
+    (if (null sizes)
+      c
+      (let* ((d (if (= (car sizes) 0) (o/dwcx-with-val c 0) (o/drv (o/CuMemAlloc (car sizes)) c))) (e (o/dwcx-eng d)))
+        (split-regions (fx+ i 1) (cdr sizes) (eng! d (o/dweng-with-regions e (put (o/dweng-regions e) i (made d))))))))
+  ;; Allocates the arena: one slab, or five blocks when DW_SPLIT_ALLOC_MODE is 1. Then derives the R2 array addresses.
+  (def- (alloc-arena w !e :where (o/DwDriver w !e)) ((c (o/DwCx w))) -> (o/DwCx w) !e
+    (let* ((pl (o/dweng-plan (o/dwcx-eng c))) (s (o/drv (o/EnvOn "DW_SPLIT_ALLOC_MODE") c))
+           (split (and (fx= (o/dwcx-st s) 0) (eq (o/dwcx-val s) t)))
+           (d (if split
+                (split-regions 0
+                               (list (p/dwplan-sz-r0 pl) (p/dwplan-sz-r1 pl) (p/dwplan-sz-r2 pl) (p/dwplan-sz-r3 pl)
+                                     (p/dwplan-sz-r4 pl))
+                               (eng! s (o/dweng-with-split (o/dwcx-eng s) t)))
+                (o/drv (o/CuMemAlloc (p/dwplan-total pl)) s)))
+           (base (made d)) (e (o/dwcx-eng d))
+           (e1 (if split
+                 e
+                 (o/dweng-with-regions (o/dweng-with-slab e base)
+                                       (vec base (+ base (p/dwplan-off-r1 pl)) (+ base (p/dwplan-off-r2 pl))
+                                            (+ base (p/dwplan-off-r3 pl)) (+ base (p/dwplan-off-r4 pl)))))))
+      (eng! d (o/dweng-with-addrs e1 (p/dw-vec-addrs (o/dweng-cfg e1) (at (o/dweng-regions e1) 2))))))
+  ;; Allocates pinned buffers i to 4.
+  (def- (alloc-pins w !e :where (o/DwDriver w !e)) ((i i64) (c (o/DwCx w))) -> (o/DwCx w) !e
+    (if (or (fx>= i 5) (not (fx= (o/dwcx-st c) 0)))
+      c
+      (let* ((d (o/drv (o/CuHostAlloc (p/dw-staging-bytes (o/dweng-cfg (o/dwcx-eng c)))) c)) (e (o/dwcx-eng d)))
+        (alloc-pins (fx+ i 1) (eng! d (o/dweng-with-pins e (put (o/dweng-pins e) i (made d))))))))
+  ;; Memory step of creation: reads the free memory, checks the slab against the budget (or 85% of the free memory) and
+  ;; allocates. Every failure to allocate is VRAM_BUDGET. An earlier failure, such as a missing hash seed, stays and skips
+  ;; the step.
+  (def- (alloc-memory w !e :where (o/DwDriver w !e)) ((c (o/DwCx w))) -> (o/DwCx w) !e
+    (let* ((d (o/drv (o/CuMemInfo) c)) (e (o/dwcx-eng d)) (bud (p/dwcfg-budget (o/dweng-cfg e))) (v (o/dwcx-val d))
+           (free (if (and (fx= (o/dwcx-st d) 0) (pairp v)) (car v) 0))
+           (total (if (and (fx= (o/dwcx-st d) 0) (pairp v)) (cdr v) 0)))
+      (cond ((not (fx= (o/dwcx-st d) 0)) d)
+            ((> (p/dwplan-total (o/dweng-plan e)) (if (> bud 0) bud (* (/ free 100) 85)))
+             (stop-with (p/DW_ERR_VRAM_BUDGET) d))
+            (t
+             (let ((x (->> (eng! d (o/dweng-with-total (o/dweng-with-free0 e free) total)) alloc-arena (alloc-pins 0))))
+               (if (fx= (o/dwcx-st x) 0) x (stop-with (p/DW_ERR_VRAM_BUDGET) (o/dwcx-with-st x 0))))))))
+  ;; Creates the streams, the timing events, the fences and the three kernel modules.
+  (def- (make-objects w !e :where (o/DwDriver w !e)) ((c (o/DwCx w))) -> (o/DwCx w) !e
+    (let* ((a (o/drv (o/CuStreamNew) c)) (a1 (eng! a (o/dweng-with-sc (o/dwcx-eng a) (made a))))
+           (b (o/drv (o/CuStreamNew) a1)) (b1 (eng! b (o/dweng-with-sh (o/dwcx-eng b) (made b))))
+           (d (o/drv (o/CuStreamNew) b1)) (d1 (eng! d (o/dweng-with-sd (o/dwcx-eng d) (made d))))
+           (f (o/drv (o/CuEventNew t) d1)) (f1 (eng! f (o/dweng-with-e0 (o/dwcx-eng f) (made f))))
+           (g (o/drv (o/CuEventNew t) f1)) (g1 (eng! g (o/dweng-with-e1 (o/dwcx-eng g) (made g))))
+           (cfg (o/dweng-cfg (o/dwcx-eng c))) (arch (if (fx= (o/dweng-sm-major (o/dwcx-eng c)) 9) "sm_90a" "sm_80")))
+      (->> g1 (col-fences 0 (p/dwcfg-cols cfg)) (hash-fences 0 (p/dwcfg-tables cfg)) vec-fences (load-module 0 arch)
+           (load-module 1 arch) (load-module 2 arch))))
+  ;; Loads kernel module i from its emitter.
+  (def- (load-module w !e :where (o/DwDriver w !e)) ((i i64) (arch str) (c (o/DwCx w))) -> (o/DwCx w) !e
+    (if (not (fx= (o/dwcx-st c) 0))
+      c
+      (let* ((d (o/drv (o/CuModLoad (case i
+                                      (0 (ptx/dw-mod1-ptx-str arch))
+                                      (1 (ptx/dw-mod2-ptx-str arch))
+                                      (else (ptx/dw-mod3-ptx-str arch))))
+                       c))
+             (e (o/dwcx-eng d)))
+        (eng! d (o/dweng-with-mods e (put (o/dweng-mods e) i (made d)))))))
+  ;; Runs one copy in each direction, every fence, the event pools and three rounds of all kernels, so that the driver
+  ;; has made its internal allocations before the first operator.
+  (def- (warm-up w !e :where (o/DwDriver w !e)) ((c (o/DwCx w))) -> (o/DwCx w) !e
+    (let* ((e (o/dwcx-eng c)) (sc (o/dweng-sc e)) (sh (o/dweng-sh e)) (sd (o/dweng-sd e)) (a (o/dweng-e0 e))
+           (b (o/dweng-e1 e)) (r3 (at (o/dweng-regions e) 3)) (in (o/pin e 0)) (out (o/pin e 2))
+           (d (->> c (o/drv (o/PinFill in 0 256)) (o/drv (o/PinFill out 0 256)) (o/drv (o/CuMemset r3 0 2048 sc))
+                   (o/drv (o/CuEventRec a sh)) (o/drv (o/CuStreamWait sc a)) (o/drv (o/CuEventRec b sc))
+                   (o/drv (o/CuStreamWait sh b)) (o/drv (o/CuStreamWait sd b)) (o/drv (o/CuEventRec a sd))
+                   (o/drv (o/CuStreamWait sc a)) (o/drv (o/CuHtoD r3 in 8 sc)) (o/drv (o/CuDtoH out r3 8 sc))
+                   (o/drv (o/CuHtoD (+ r3 64) (+ in 64) 8 sh)) (o/drv (o/CuDtoH (+ out 128) (+ r3 128) 8 sd))
+                   (o/drv (o/CuStreamSync sh)) (o/drv (o/CuStreamSync sd)) (warm-fences (all-fences e)) (warm-events 64)
+                   (o/drv (o/CuStreamSync sc)) (o/drv (o/CuStreamSync sh)) (o/drv (o/CuStreamSync sd))
+                   (o/drv (o/CuMemset r3 0 256 sc)) (o/drv (o/CuMemset r3 0 2048 sc)))))
+      (->> d warm-all (o/drv (o/CuStreamSync sc)) warm-all (o/drv (o/CuEventRec a sc)) (o/drv (o/CuEventRec b sc))
+           (o/drv (o/CuStreamSync sc)) warm-all (o/drv (o/CuStreamSync sc)) (o/drv (o/CuEventMs a b)))))
+  ;; Seeds the hash functions with random bits.
+  (def- (draw-seed w !e :where (o/DwDriver w !e)) ((c (o/DwCx w))) -> (o/DwCx w) !e
+    (let ((d (o/drv (o/Entropy) c)))
+      (eng! d
+            (o/dweng-with-seed (o/dwcx-eng d)
+                               (u64-xor (p/dw-u64-bits (mod (made d) 18446744073709551616)) 11400714819323198485)))))
+  ;; Everything between a current driver context and a ready engine.
+  (def- (bring-up w !e :where (o/DwDriver w !e)) ((c (o/DwCx w))) -> (o/DwCx w) !e
+    (let ((m (->> c draw-seed alloc-memory)))
+      (if (not (going m))
+        m
+        (let ((x (->> m make-objects warm-up)))
+          (if (not (fx= (o/dwcx-st x) 0))
+            x
+            (let* ((y (o/run (o/CuMemInfo) x)) (v (o/dwcx-val y)))
+              (o/dwcx-with-st (if (and (fx= (o/dwcx-st y) 0) (pairp v))
+                                (eng! y (o/dweng-with-free1 (o/dwcx-eng y) (car v)))
+                                y)
+                              0)))))))
+  ;; Builds an engine for a planned configuration. On any failure everything made so far is released, and rc tells the
+  ;; reason. A failure to restore the caller's driver context is one, and its rc DW_ERR_CUDA replaces a rejection.
+  (def- (build w !e :where (o/DwDriver w !e)) ((cfg p/DwCfg) (plan p/DwPlan) (rt (DwRt w))) -> (o/DwCx w) !e
+    (let ((d (find-device (o/dw-cx (dwrt-world rt) (blank cfg plan) (dwrt-gate rt)))))
+      (cond ((not (fx= (o/dwcx-rc d) 0)) d)
+            ((not (fx= (o/dwcx-st d) 0)) (stop-with (p/DW_ERR_CUDA) d))
+            (t
+             (let* ((dev (o/dweng-dev (o/dwcx-eng d))) (r (o/run (o/CuPrimRetain dev) d))
+                    (x (o/enter (eng! r (o/dweng-with-ctx (o/dwcx-eng r) (made r))))))
+               (cond ((not (fx= (o/dwcx-st r) 0)) (stop-with (p/DW_ERR_CUDA) r))
+                     ((not (fx= (o/dwcx-st x) 0)) (stop-with (p/DW_ERR_CUDA) (o/run (o/CuPrimRelease dev) x)))
+                     (t
+                      (let* ((z (o/leave (bring-up x)))
+                             (rc (if (fx= (o/dwcx-st z) 0) (o/dwcx-rc z) (p/DW_ERR_CUDA))))
+                        (if (fx= rc 0) z (stop-with rc (release z)))))))))))
+
+  ;; ---- release ----
+
+  ;; Runs a release step for a live handle and ignores its status.
+  (def- (drop w !e :where (o/DwDriver w !e)) ((h int) (cmd o/DwCmd) (c (o/DwCx w))) -> (o/DwCx w) !e
+    (if (= h 0) c (o/run cmd c)))
+  ;; Deletes the events of the fences fs.
+  (def- (drop-fences w !e :where (o/DwDriver w !e)) ((fs (list o/DwFence)) (c (o/DwCx w))) -> (o/DwCx w) !e
+    (if (null fs)
+      c
+      (let ((f (car fs)))
+        (drop-fences (cdr fs)
+                     (->> c (drop (o/dwfence-w f) (o/CuEventDel (o/dwfence-w f)))
+                          (drop (o/dwfence-c f) (o/CuEventDel (o/dwfence-c f)))
+                          (drop (o/dwfence-d f) (o/CuEventDel (o/dwfence-d f))))))))
+  ;; Frees device blocks.
+  (def- (drop-blocks w !e :where (o/DwDriver w !e)) ((ps (list int)) (c (o/DwCx w))) -> (o/DwCx w) !e
+    (if (null ps) c (drop-blocks (cdr ps) (drop (car ps) (o/CuMemFree (car ps)) c))))
+  ;; Frees pinned buffers.
+  (def- (drop-pins w !e :where (o/DwDriver w !e)) ((ps (list int)) (c (o/DwCx w))) -> (o/DwCx w) !e
+    (if (null ps) c (drop-pins (cdr ps) (drop (car ps) (o/CuHostFree (car ps)) c))))
+  ;; Unloads kernel modules.
+  (def- (drop-mods w !e :where (o/DwDriver w !e)) ((ms (list int)) (c (o/DwCx w))) -> (o/DwCx w) !e
+    (if (null ms) c (drop-mods (cdr ms) (drop (car ms) (o/CuModUnload (car ms)) c))))
+  ;; Synchronizes the streams ss until one fails; the driver status tells the outcome.
+  (def- (drain w !e :where (o/DwDriver w !e)) ((ss (list int)) (c (o/DwCx w))) -> (o/DwCx w) !e
+    (if (null ss) c (drain (cdr ss) (if (= (car ss) 0) c (o/drv (o/CuStreamSync (car ss)) c)))))
+  ;; Elements of a vector from i on.
+  (def- items ((v (vec int)) (i i64)) -> (list int) (if (fx>= i (len v)) nil (cons (at v i) (items v (fx+ i 1)))))
+  ;; Releases everything an engine owns, complete or partial. A copy may still run after a driver failure: then the
+  ;; pinned buffers are freed only if the whole driver context can be synchronized, because a late copy into freed
+  ;; memory would corrupt the process. The driver context is pushed and popped here, on the thread that runs the release,
+  ;; even when an earlier pop failed. The driver status of the result is that of a failed pop, else 0: failures of the
+  ;; other steps are not reported.
+  (def- (release w !e :where (o/DwDriver w !e)) ((c0 (o/DwCx w))) -> (o/DwCx w) !e
+    (let* ((e (o/dwcx-eng c0)) (ctx (o/dweng-ctx e)) (c (if (= ctx 0) c0 (o/enter c0))) (dev-ok (o/dwcx-in c))
+           (sc (o/dweng-sc e)) (sh (o/dweng-sh e)) (sd (o/dweng-sd e))
+           (s (if dev-ok (drain (list sc sh sd) (o/dwcx-with-st c 0)) c))
+           (doubt (or (not dev-ok) (not (fx= (o/dwcx-st s) 0)) (o/dweng-poisoned e) (o/dweng-quarantined e)))
+           (y (if (and dev-ok doubt) (o/run (o/CuCtxSync) s) s))
+           (pins-ok (and dev-ok (or (not doubt) (fx= (o/dwcx-st y) 0))))
+           (z (->> y (drop-fences (all-fences e)) (drop (o/dweng-e0 e) (o/CuEventDel (o/dweng-e0 e)))
+                   (drop (o/dweng-e1 e) (o/CuEventDel (o/dweng-e1 e))) (drop sc (o/CuStreamDel sc))
+                   (drop sh (o/CuStreamDel sh)) (drop sd (o/CuStreamDel sd))))
+           (z1 (if pins-ok (drop-pins (items (o/dweng-pins e) 0) z) z))
+           (z2 (if dev-ok
+                 (o/leave
+                   (o/dwcx-with-st
+                     (->> z1 (drop-blocks (if (o/dweng-split e) (items (o/dweng-regions e) 0) (list (o/dweng-slab e))))
+                          (drop-mods (items (o/dweng-mods e) 0)))
+                     0))
+                 (o/dwcx-with-st z1 0))))
+      (o/dwcx-with-st (drop ctx (o/CuPrimRelease (o/dweng-dev e)) z2) (o/dwcx-st z2))))
+
+  ;; ---- handles ----
+
+  ;; First free slot from i on, or -1.
+  (def- free-slot ((ss (vec (? DwSlot))) (i i64)) -> i64
+    (cond ((fx>= i (len ss)) -1) ((null (at ss i)) i) (t (free-slot ss (fx+ i 1)))))
+  ;; Creates an engine. The reply value is its handle. The configuration and a free slot are checked before the driver
+  ;; is used.
+  (def (dw-gpu-create w !e :where (o/DwDriver w !e)) ((rt (DwRt w)) (cfg p/DwCfg)) -> (DwRt w) !e
+    (let* ((pl (p/dw-compute-plan cfg)) (plan (cdr pl)) (i (free-slot (dwrt-slots rt) 0)))
+      (cond ((null plan) (say rt (car pl) 0))
+            ((fx< i 0) (say rt (p/DW_ERR_OUT_CAPACITY) 0))
+            (t
+             (let* ((c (build cfg plan rt)) (rc (o/dwcx-rc c)) (gen (dwrt-next-gen rt)))
+               (if (fx= rc 0)
+                 (make-dwrt (o/dwcx-world c) (put (dwrt-slots rt) i (make-dwslot (o/dwcx-eng c) gen 0 0 -1)) (+ gen 1)
+                            (dwrt-next-tok rt) (o/dwcx-gate c) 0 (+ (* gen 256) i) nil)
+                 (make-dwrt (o/dwcx-world c) (dwrt-slots rt) gen (dwrt-next-tok rt) (o/dwcx-gate c) rc 0 nil)))))))
+  ;; Destroys an engine and drops its lease. A stale handle is INVALID_ARG. DW_ERR_CUDA means that the pop of the driver
+  ;; context failed; the engine is gone all the same and its handle is stale.
+  (def (dw-gpu-destroy w !e :where (o/DwDriver w !e)) ((rt (DwRt w)) (h int)) -> (DwRt w) !e
+    (let ((i (slot-of rt h)) (s (find-slot rt h)))
+      (if (null s)
+        (say rt (p/DW_ERR_INVALID_ARG) nil)
+        (let ((c (release (open rt s))))
+          (make-dwrt (o/dwcx-world c) (put (dwrt-slots rt) i nil) (dwrt-next-gen rt) (dwrt-next-tok rt) (o/dwcx-gate c)
+                     (if (fx= (o/dwcx-st c) 0) 0 (p/DW_ERR_CUDA)) nil nil)))))
+  ;; Waits for all work of an engine.
+  (def (dw-gpu-sync w !e :where (o/DwDriver w !e)) ((rt (DwRt w)) (h int)) -> (DwRt w) !e
+    (let ((s (find-slot rt h)))
+      (cond ((null s) (say rt (p/DW_ERR_INVALID_ARG) nil))
+            ((o/dweng-poisoned (dwslot-eng s)) (say rt (p/DW_ERR_POISONED) nil))
+            (t
+             (let ((e (dwslot-eng s)))
+               (shut rt (slot-of rt h) s
+                     (->> (open rt s) o/enter (o/drv (o/CuStreamSync (o/dweng-sc e)))
+                          (o/drv (o/CuStreamSync (o/dweng-sh e))) (o/drv (o/CuStreamSync (o/dweng-sd e))) o/settle)))))))
+  ;; Memory report: architecture, opt-in shared memory, processors, slab and pinned bytes, device memory and its use by
+  ;; create.
+  (struct DwVram
+    (sm-major i64) (sm-minor i64) (smem i64) (sms i64) (slab int) (pinned int) (total int) (free-before int)
+    (free-after int) (used int))
+  ;; Memory report of an engine. It works on a poisoned engine too.
+  (def (dw-gpu-vram-stats w) ((rt (DwRt w)) (h int)) -> (DwRt w)
+    (let ((s (find-slot rt h)))
+      (if (null s)
+        (say rt (p/DW_ERR_INVALID_ARG) nil)
+        (let* ((e (dwslot-eng s)) (a (o/dweng-free0 e)) (b (o/dweng-free1 e)))
+          (say rt 0
+               (make-dwvram (o/dweng-sm-major e) (o/dweng-sm-minor e) (o/dweng-smem e) (o/dweng-sms e)
+                            (p/dwplan-total (o/dweng-plan e)) (* 5 (p/dw-staging-bytes (o/dweng-cfg e))) (o/dweng-total e)
+                            a b (if (>= a b) (- a b) 0)))))))
+  ;; Forgets the loaded graph.
+  (def (dw-gpu-graph-invalidate w) ((rt (DwRt w)) (h int)) -> (DwRt w)
+    (let ((s (find-slot rt h)))
+      (cond ((null s) (say rt (p/DW_ERR_INVALID_ARG) nil))
+            ((o/dweng-poisoned (dwslot-eng s)) (say rt (p/DW_ERR_POISONED) nil))
+            (t
+             (let* ((e (dwslot-eng s)) (v (o/dweng-vec-state e))
+                    (v1 (o/dwvec-with-ggen (o/dwvec-with-g-ok v 0) (fx+ (o/dwvec-ggen v) 1))))
+               (shut rt (slot-of rt h) s (eng! (open rt s) (o/dweng-with-vec-state e v1))))))))
+
+  ;; ---- columns ----
+
+  ;; Column m as an empty slot of the next generation.
+  (def- emptied ((m o/DwCol)) -> o/DwCol
+    (o/make-dwcol 0 (o/dwcol-dtype m) 0 0 0 0 0 (fx+ (o/dwcol-gen m) 1) 0 (o/dwcol-tx-gen m) (o/dwcol-tx-n m)
+                  (o/dwcol-tx-dtype m) (o/dwcol-tx-valid m) 0 0 (o/dwcol-fence m)))
+  ;; Column m as a ready slot of n rows of dtype dt without a dictionary.
+  (def- filled ((m o/DwCol) (dt i64) (n i64) (valid i64)) -> o/DwCol
+    (o/make-dwcol 2 dt n valid 0 0 0 (fx+ (o/dwcol-gen m) 1) 0 (o/dwcol-tx-gen m) (o/dwcol-tx-n m) (o/dwcol-tx-dtype m)
+                  (o/dwcol-tx-valid m) (o/dwcol-next-data m) (o/dwcol-next-valid m) (o/dwcol-fence m)))
+  ;; Copies the values and the bitmap to column i, clears the 64 bytes behind each and masks the bits behind the last row.
+  (def- (col-copy w !e :where (o/DwDriver w !e)) ((i i64) (data u8-vec) (valid (? u8-vec)) (n i64) (eb i64) (c (o/DwCx w)))
+    -> (o/DwCx w) !e
+    (let* ((e (o/dwcx-eng c)) (sh (o/dweng-sh e)) (f (o/dwcol-fence (o/col e i))) (bytes (* n eb)) (dst (o/data-at e i))
+           (vb (p/dw-words32 n)) (vdst (o/valid-at e i)) (a (o/wait-all sh f c))
+           (b (if (= bytes 0) a (o/drv (o/CuHtoDVec dst data bytes sh) a)))
+           (queued (and (> bytes 0) (fx= (o/dwcx-st b) 0))) (d (o/drv (o/CuMemset (+ dst bytes) 0 64 sh) b))
+           (x (if (or (null valid) (= vb 0))
+                d
+                (->> d (o/drv (o/CuHtoDVec vdst valid vb sh)) (mask-last valid n vdst)
+                     (o/drv (o/CuMemset (+ vdst vb) 0 64 sh))))))
+      (->> x (o/mark-write sh f) (drain-copy sh queued))))
+  ;; Waits for stream st unless a step failed before any copy was queued. The first failure stays.
+  (def- (drain-copy w !e :where (o/DwDriver w !e)) ((st int) (queued bool) (c (o/DwCx w))) -> (o/DwCx w) !e
+    (if (or queued (fx= (o/dwcx-st c) 0)) (o/always (o/CuStreamSync st) c) c))
+  ;; Overwrites the last bitmap word of n rows with its valid bits, through input buffer 0.
+  (def- (mask-last w !e :where (o/DwDriver w !e)) ((valid u8-vec) (n i64) (vdst int) (c (o/DwCx w))) -> (o/DwCx w) !e
+    (let* ((e (o/dwcx-eng c)) (o (fx* (fxshr n 5) 4)) (rem (fxand n 31)))
+      (if (fx= rem 0)
+        c
+        (->> c (o/drv (o/PinSplat (o/pin e 0) (fxand (u8-vec-u32-at valid o) (fx- (fxshl 1 rem) 1)) 1))
+             (o/drv (o/CuHtoD (+ vdst o) (o/pin e 0) 4 (o/dweng-sh e)))))))
+  ;; Uploads n rows of dtype dt with an optional validity bitmap (one bit for each row, set for a value) to column i.
+  (def (dw-gpu-col-upload w !e :where (o/DwDriver w !e)) ((rt (DwRt w)) (h int) (i i64) (data u8-vec) (valid (? u8-vec))
+                                                          (n int) (dt i64)) -> (DwRt w) !e
+    (let ((s (find-slot rt h)))
+      (if (null s)
+        (say rt (p/DW_ERR_INVALID_ARG) nil)
+        (let* ((e (dwslot-eng s)) (cfg (o/dweng-cfg e)) (eb (p/dw-elem-bytes dt)) (m (p/dw-fix n)))
+          (cond ((or (o/col-bad e i) (fx= eb 0) (fx> eb (p/dwcfg-elem cfg)) (< n 0) (> n (p/dwcfg-rows cfg))
+                     (< (len data) (* m eb)) (and (not (null valid)) (< (len valid) (p/dw-words32 m))))
+                 (say rt (p/DW_ERR_INVALID_ARG) nil))
+                ((o/dweng-poisoned e) (say rt (p/DW_ERR_POISONED) nil))
+                ((not (o/col-idle (o/col e i))) (say rt (p/DW_ERR_BUSY) nil))
+                (t
+                 (let ((c (o/enter (open rt s))))
+                   (shut rt (slot-of rt h) s
+                         (if (not (fx= (o/dwcx-st c) 0))
+                           (o/settle c)
+                           (let ((x (o/settle (col-copy i data valid m eb (o/put-col i (emptied (o/col e i)) c)))))
+                             (if (fx= (o/dwcx-st x) 0)
+                               (o/put-col i (filled (o/col (o/dwcx-eng x) i) dt m (if (or (null valid) (fx= m 0)) 0 1)) x)
+                               x)))))))))))
+  ;; Downloads column i as a DwColData. The caps are the byte sizes of the caller's buffers; a negative bitmap cap asks
+  ;; for no bitmap.
+  (def (dw-gpu-col-download w !e :where (o/DwDriver w !e)) ((rt (DwRt w)) (h int) (i i64) (data-cap int) (valid-cap int))
+    -> (DwRt w) !e
+    (let ((s (find-slot rt h)))
+      (cond ((null s) (say rt (p/DW_ERR_INVALID_ARG) nil))
+            ((o/col-bad (dwslot-eng s) i) (say rt (p/DW_ERR_INVALID_ARG) nil))
+            ((o/dweng-poisoned (dwslot-eng s)) (say rt (p/DW_ERR_POISONED) nil))
+            (t
+             (let* ((e (dwslot-eng s)) (m (o/col e i)) (n (o/dwcol-n m)) (bytes (* n (p/dw-elem-bytes (o/dwcol-dtype m))))
+                    (vb (p/dw-words32 n)) (bits (and (fx= (o/dwcol-valid m) 1) (>= valid-cap 0))) (sd (o/dweng-sd e)))
+               (cond ((not (fx= (o/dwcol-state m) 2)) (say rt (p/DW_ERR_INVALID_ARG) nil))
+                     ((or (< data-cap bytes) (and bits (< valid-cap vb))) (say rt (p/DW_ERR_OUT_CAPACITY) nil))
+                     (t
+                      (let* ((none (u8-vec-make 0 0)) (c (->> (open rt s) o/enter (o/wait-write sd (o/dwcol-fence m))))
+                             (a (if (= bytes 0)
+                                  (o/dwcx-with-val c none)
+                                  (o/drv (o/CuDtoHVec (o/data-at e i) bytes sd) c)))
+                             (b (if (and bits (> vb 0))
+                                  (o/drv (o/CuDtoHVec (o/valid-at e i) vb sd) a)
+                                  (o/dwcx-with-val a (if bits none nil))))
+                             (x (->> b (o/mark-read sd (o/dwcol-fence m))
+                                     (drain-copy sd (and (> bytes 0) (fx= (o/dwcx-st a) 0))) o/settle)))
+                        (shut rt (slot-of rt h) s
+                              (if (fx= (o/dwcx-st x) 0)
+                                (o/dwcx-with-out x (o/make-dwcoldata (o/dwcx-val a) (o/dwcx-val b) n (o/dwcol-dtype m)))
+                                x))))))))))
+  ;; Tags column i with a dictionary (0 for none), whether its codes follow the value order, and the number of codes.
+  ;; Only U32 columns hold codes.
+  (def (dw-gpu-col-dict-meta w) ((rt (DwRt w)) (h int) (i i64) (dict int) (sorted i64) (card i64)) -> (DwRt w)
+    (let ((s (find-slot rt h)))
+      (cond ((null s) (say rt (p/DW_ERR_INVALID_ARG) nil))
+            ((or (o/col-bad (dwslot-eng s) i) (not (p/dw-bool sorted)) (not (p/dw-u64-ok dict)) (not (p/dw-u32-ok card))
+                 (and (not (= dict 0)) (fx= card 0)))
+             (say rt (p/DW_ERR_INVALID_ARG) nil))
+            ((o/dweng-poisoned (dwslot-eng s)) (say rt (p/DW_ERR_POISONED) nil))
+            (t
+             (let ((m (o/col (dwslot-eng s) i)))
+               (cond ((not (o/col-idle m)) (say rt (p/DW_ERR_BUSY) nil))
+                     ((and (not (= dict 0)) (fx= (o/dwcol-state m) 2) (not (fx= (o/dwcol-dtype m) 2)))
+                      (say rt (p/DW_ERR_INVALID_ARG) nil))
+                     (t
+                      (shut rt (slot-of rt h) s
+                            (o/put-col i
+                                       (o/dwcol-with-gen (o/dwcol-with-card (o/dwcol-with-sorted (o/dwcol-with-dict m dict)
+                                                                                                 sorted)
+                                                                            card)
+                                                         (fx+ (o/dwcol-gen m) 1))
+                                       (open rt s))))))))))
+  ;; Empties column i.
+  (def (dw-gpu-col-clear w) ((rt (DwRt w)) (h int) (i i64)) -> (DwRt w)
+    (let ((s (find-slot rt h)))
+      (cond ((null s) (say rt (p/DW_ERR_INVALID_ARG) nil))
+            ((o/col-bad (dwslot-eng s) i) (say rt (p/DW_ERR_INVALID_ARG) nil))
+            ((o/dweng-poisoned (dwslot-eng s)) (say rt (p/DW_ERR_POISONED) nil))
+            ((not (o/col-idle (o/col (dwslot-eng s) i))) (say rt (p/DW_ERR_BUSY) nil))
+            (t (shut rt (slot-of rt h) s (o/put-col i (emptied (o/col (dwslot-eng s) i)) (open rt s)))))))
+
+  ;; ---- operators ----
+
+  ;; Filter; see op-filter.
+  (def (dw-gpu-filter w !e :where (o/DwDriver w !e)) ((rt (DwRt w)) (h int) (sp p/DwFilter) (want bool)) -> (DwRt w) !e
+    (let ((s (find-slot rt h))) (if (null s) (say rt 1 nil) (shut rt (slot-of rt h) s (o/op-filter sp want (open rt s))))))
+  ;; Radix sort; see op-sort.
+  (def (dw-gpu-sort w !e :where (o/DwDriver w !e)) ((rt (DwRt w)) (h int) (sp p/DwSort) (want bool)) -> (DwRt w) !e
+    (let ((s (find-slot rt h))) (if (null s) (say rt 1 nil) (shut rt (slot-of rt h) s (o/op-sort sp want (open rt s))))))
+  ;; Hash-join build; see op-build.
+  (def (dw-gpu-join-build w !e :where (o/DwDriver w !e)) ((rt (DwRt w)) (h int) (sp p/DwBuild) (want bool)) -> (DwRt w) !e
+    (let ((s (find-slot rt h))) (if (null s) (say rt 1 nil) (shut rt (slot-of rt h) s (o/op-build sp want (open rt s))))))
+  ;; Hash-join probe; see op-probe.
+  (def (dw-gpu-join-probe w !e :where (o/DwDriver w !e)) ((rt (DwRt w)) (h int) (sp p/DwProbe) (want bool)) -> (DwRt w) !e
+    (let ((s (find-slot rt h))) (if (null s) (say rt 1 nil) (shut rt (slot-of rt h) s (o/op-probe sp want (open rt s))))))
+  ;; Hash group-by; see op-groupby.
+  (def (dw-gpu-groupby w !e :where (o/DwDriver w !e)) ((rt (DwRt w)) (h int) (sp p/DwAgg) (want bool)) -> (DwRt w) !e
+    (let ((s (find-slot rt h))) (if (null s) (say rt 1 nil) (shut rt (slot-of rt h) s (o/op-groupby sp want (open rt s))))))
+  ;; Fused query; see op-query.
+  (def (dw-gpu-query w !e :where (o/DwDriver w !e)) ((rt (DwRt w)) (h int) (sp p/DwQuery) (want bool)) -> (DwRt w) !e
+    (let ((s (find-slot rt h))) (if (null s) (say rt 1 nil) (shut rt (slot-of rt h) s (o/op-query sp want (open rt s))))))
+  ;; Uploads the base vectors; see op-vec-upload.
+  (def (dw-gpu-vec-upload-base w !e :where (o/DwDriver w !e)) ((rt (DwRt w)) (h int) (src u8-vec) (n i64) (dim i64)
+                                                               (stride i64) (dt i64) (scales (? u8-vec))) -> (DwRt w) !e
+    (let ((s (find-slot rt h)))
+      (if (null s) (say rt 1 nil) (shut rt (slot-of rt h) s (o/op-vec-upload nil src n dim stride dt scales (open rt s))))))
+  ;; Uploads the queries; see op-vec-upload.
+  (def (dw-gpu-vec-upload-queries w !e :where (o/DwDriver w !e)) ((rt (DwRt w)) (h int) (src u8-vec) (n i64) (dim i64)
+                                                                  (stride i64) (dt i64) (scales (? u8-vec))) -> (DwRt w) !e
+    (let ((s (find-slot rt h)))
+      (if (null s) (say rt 1 nil) (shut rt (slot-of rt h) s (o/op-vec-upload t src n dim stride dt scales (open rt s))))))
+  ;; Uploads the FP32 copy of the base vectors; see op-vec-upload-fp32.
+  (def (dw-gpu-vec-upload-base-fp32 w !e :where (o/DwDriver w !e)) ((rt (DwRt w)) (h int) (src u8-vec) (n i64) (dim i64)
+                                                                    (stride i64)) -> (DwRt w) !e
+    (let ((s (find-slot rt h)))
+      (if (null s) (say rt 1 nil) (shut rt (slot-of rt h) s (o/op-vec-upload-fp32 nil src n dim stride (open rt s))))))
+  ;; Uploads the FP32 copy of the queries; see op-vec-upload-fp32.
+  (def (dw-gpu-vec-upload-queries-fp32 w !e :where (o/DwDriver w !e)) ((rt (DwRt w)) (h int) (src u8-vec) (n i64) (dim i64)
+                                                                       (stride i64)) -> (DwRt w) !e
+    (let ((s (find-slot rt h)))
+      (if (null s) (say rt 1 nil) (shut rt (slot-of rt h) s (o/op-vec-upload-fp32 t src n dim stride (open rt s))))))
+  ;; Downloads the results of the last search as a DwHits; see op-vec-results.
+  (def (dw-gpu-vec-results w !e :where (o/DwDriver w !e)) ((rt (DwRt w)) (h int) (dist-cap int) (id-cap int)) -> (DwRt w) !e
+    (let ((s (find-slot rt h)))
+      (if (null s) (say rt 1 nil) (shut rt (slot-of rt h) s (o/op-vec-results dist-cap id-cap (open rt s))))))
+  ;; Exact vector search; see op-exact.
+  (def (dw-gpu-vec-exact w !e :where (o/DwDriver w !e)) ((rt (DwRt w)) (h int) (sp p/DwExact) (want bool)) -> (DwRt w) !e
+    (let ((s (find-slot rt h))) (if (null s) (say rt 1 nil) (shut rt (slot-of rt h) s (o/op-exact sp want (open rt s))))))
+  ;; Loads an IVF-PQ index; see op-ivf-load.
+  (def (dw-gpu-ivf-load w !e :where (o/DwDriver w !e)) ((rt (DwRt w)) (h int) (x p/DwIvfIndex)) -> (DwRt w) !e
+    (let ((s (find-slot rt h))) (if (null s) (say rt 1 nil) (shut rt (slot-of rt h) s (o/op-ivf-load x (open rt s))))))
+  ;; IVF-PQ training; see op-ivf-build.
+  (def (dw-gpu-ivf-build w) ((rt (DwRt w)) (h int) (nlist i64) (m-sub i64) (norm i64)) -> (DwRt w)
+    (let ((s (find-slot rt h)))
+      (if (null s) (say rt 1 nil) (shut rt (slot-of rt h) s (o/op-ivf-build nlist m-sub norm (open rt s))))))
+  ;; IVF-PQ search; see op-ivf-search.
+  (def (dw-gpu-ivf-search w !e :where (o/DwDriver w !e)) ((rt (DwRt w)) (h int) (sp p/DwIvf) (want bool)) -> (DwRt w) !e
+    (let ((s (find-slot rt h)))
+      (if (null s) (say rt 1 nil) (shut rt (slot-of rt h) s (o/op-ivf-search sp want (open rt s))))))
+  ;; Loads a graph index; see op-graph-load.
+  (def (dw-gpu-graph-load w !e :where (o/DwDriver w !e)) ((rt (DwRt w)) (h int) (x p/DwGraphIndex)) -> (DwRt w) !e
+    (let ((s (find-slot rt h))) (if (null s) (say rt 1 nil) (shut rt (slot-of rt h) s (o/op-graph-load x (open rt s))))))
+  ;; Graph search; see op-graph-search.
+  (def (dw-gpu-graph-search w !e :where (o/DwDriver w !e)) ((rt (DwRt w)) (h int) (sp p/DwGraph) (want bool)) -> (DwRt w) !e
+    (let ((s (find-slot rt h)))
+      (if (null s) (say rt 1 nil) (shut rt (slot-of rt h) s (o/op-graph-search sp want (open rt s))))))
+
+  ;; ---- staging lease ----
+
+  ;; Slot of a handle whose lease has token tok, or nil.
+  (def- (leased w) ((rt (DwRt w)) (h int) (tok int)) -> (? DwSlot)
+    (let ((s (find-slot rt h))) (cond ((null s) nil) ((or (= tok 0) (not (= (dwslot-tok s) tok))) nil) (t s))))
+  ;; True when a driver failure made the engine unusable.
+  (def- broken ((e o/DwEng)) -> bool (or (o/dweng-poisoned e) (o/dweng-quarantined e)))
+  ;; Slot s without a lease.
+  (def- unleased ((s DwSlot)) -> DwSlot (make-dwslot (dwslot-eng s) (dwslot-gen s) 0 0 -1))
+  ;; Leases the staging buffer. The reply value is the token. The buffer starts out zeroed, so a client never sees older
+  ;; data.
+  (def (dw-gpu-acquire-lease w !e :where (o/DwDriver w !e)) ((rt (DwRt w)) (h int)) -> (DwRt w) !e
+    (let ((s (find-slot rt h)))
+      (cond ((null s) (say rt (p/DW_ERR_INVALID_ARG) 0))
+            ((not (= (dwslot-tok s) 0)) (say rt (p/DW_ERR_BUSY) 0))
+            ((broken (dwslot-eng s)) (say rt (p/DW_ERR_POISONED) 0))
+            (t
+             (let* ((e (dwslot-eng s)) (tok (dwrt-next-tok rt))
+                    (c (o/run (o/PinFill (o/pin e 4) 0 (p/dw-staging-bytes (o/dweng-cfg e))) (open rt s))))
+               (if (fx= (o/dwcx-st c) 0)
+                 (say (dwrt-with-next-tok (shut rt (slot-of rt h) (make-dwslot e (dwslot-gen s) tok 0 -1) c) (+ tok 1)) 0
+                      tok)
+                 (say (shut rt (slot-of rt h) s (o/dead c)) (p/DW_ERR_CUDA) 0)))))))
+  ;; Ends a lease and empties the column that it was uploading. It works on a poisoned engine too.
+  (def (dw-gpu-abort-lease w) ((rt (DwRt w)) (h int) (tok int)) -> (DwRt w)
+    (let ((s (leased rt h tok)))
+      (if (null s)
+        (say rt (p/DW_ERR_INVALID_ARG) nil)
+        (let* ((i (dwslot-col s)) (e (dwslot-eng s)) (c (open rt s))
+               (mine (and (fx>= i 0) (fx= (o/dwcol-state (o/col e i)) 1) (= (o/dwcol-owner (o/col e i)) tok))))
+          (shut rt (slot-of rt h) (unleased s) (if mine (o/put-col i (emptied (o/col e i)) c) c))))))
+  ;; Copies n bytes of src to offset off of the staging buffer. Writes may overlap but leave no gap: off is at most the
+  ;; written length.
+  (def (dw-gpu-stage-write w !e :where (o/DwDriver w !e)) ((rt (DwRt w)) (h int) (tok int) (off int) (src u8-vec) (n int))
+    -> (DwRt w) !e
+    (let ((s (leased rt h tok)))
+      (cond ((or (null s) (< n 0) (> n (len src))) (say rt (p/DW_ERR_INVALID_ARG) nil))
+            ((broken (dwslot-eng s)) (say rt (p/DW_ERR_POISONED) nil))
+            (t
+             (let* ((e (dwslot-eng s)) (size (p/dw-staging-bytes (o/dweng-cfg e))) (end (+ off n)))
+               (if (or (< off 0) (> off (dwslot-written s)) (> end size))
+                 (say rt (p/DW_ERR_BOUNDS) nil)
+                 (let* ((c (if (= n 0) (open rt s) (o/run (o/PinStore (+ (o/pin e 4) off) src 0 n) (open rt s))))
+                        (d (if (fx= (o/dwcx-st c) 0) c (o/dead c))))
+                   (shut rt (slot-of rt h)
+                         (if (and (fx= (o/dwcx-st c) 0) (> n 0) (> end (dwslot-written s))) (dwslot-with-written s end) s)
+                         d))))))))
+  ;; Reads n written bytes from offset off of the staging buffer. The reply value is a u8-vec.
+  (def (dw-gpu-stage-read w !e :where (o/DwDriver w !e)) ((rt (DwRt w)) (h int) (tok int) (off int) (n int)) -> (DwRt w) !e
+    (let ((s (leased rt h tok)))
+      (cond ((or (null s) (< n 0)) (say rt (p/DW_ERR_INVALID_ARG) nil))
+            ((broken (dwslot-eng s)) (say rt (p/DW_ERR_POISONED) nil))
+            ((or (< off 0) (> (+ off n) (dwslot-written s))) (say rt (p/DW_ERR_BOUNDS) nil))
+            ((= n 0) (say rt 0 (u8-vec-make 0 0)))
+            (t
+             (let ((c (o/run (o/PinLoad (+ (o/pin (dwslot-eng s) 4) off) n) (open rt s))))
+               (shut rt (slot-of rt h) s (if (fx= (o/dwcx-st c) 0) (o/dwcx-with-out c (o/dwcx-val c)) (o/dead c))))))))
+  ;; Starts the upload of n rows of dtype dt to column i under a lease; has-valid 1 announces a validity bitmap.
+  (def (dw-gpu-begin-col w) ((rt (DwRt w)) (h int) (tok int) (i i64) (n int) (dt i64) (has-valid i64)) -> (DwRt w)
+    (let ((s (leased rt h tok)))
+      (cond ((or (null s) (not (p/dw-bool has-valid))) (say rt (p/DW_ERR_INVALID_ARG) nil))
+            ((not (fx= (dwslot-col s) -1)) (say rt (p/DW_ERR_BUSY) nil))
+            ((broken (dwslot-eng s)) (say rt (p/DW_ERR_POISONED) nil))
+            (t
+             (let* ((e (dwslot-eng s)) (cfg (o/dweng-cfg e)) (eb (p/dw-elem-bytes dt)))
+               (cond ((or (o/col-bad e i) (fx= eb 0) (fx> eb (p/dwcfg-elem cfg)) (< n 0) (> n (p/dwcfg-rows cfg)))
+                      (say rt (p/DW_ERR_INVALID_ARG) nil))
+                     ((fx= (o/dwcol-state (o/col e i)) 1) (say rt (p/DW_ERR_BUSY) nil))
+                     (t
+                      (let* ((m (o/col e i)) (g (fx+ (o/dwcol-gen m) 1)))
+                        (shut rt (slot-of rt h) (dwslot-with-col s i)
+                              (o/put-col i
+                                         (o/make-dwcol 1 (o/dwcol-dtype m) (o/dwcol-n m) (o/dwcol-valid m)
+                                                       (o/dwcol-sorted m) (o/dwcol-dict m) (o/dwcol-card m) g tok g
+                                                       (p/dw-fix n) dt has-valid 0 0 (o/dwcol-fence m))
+                                         (open rt s)))))))))))
+  ;; True when column m is the upload that token tok began and nothing changed it since.
+  (def- in-upload ((m o/DwCol) (tok int)) -> bool
+    (and (fx= (o/dwcol-state m) 1) (= (o/dwcol-owner m) tok) (fx= (o/dwcol-gen m) (o/dwcol-tx-gen m))))
+  ;; Marks the engine as quarantined when stream synchronization failed after a copy from or to pinned memory was queued.
+  (def- (doubt w) ((queued bool) (c (o/DwCx w))) -> (o/DwCx w)
+    (if (and queued (not (fx= (o/dwcx-st c) 0))) (eng! c (o/dweng-with-quarantined (o/dwcx-eng c) t)) c))
+  ;; Copies n staged bytes to dst of column i and waits for them.
+  (def- (push-chunk w !e :where (o/DwDriver w !e)) ((i i64) (dst int) (n int) (c0 (o/DwCx w))) -> (o/DwCx w) !e
+    (let ((c (o/enter c0)))
+      (if (not (fx= (o/dwcx-st c) 0))
+        (o/settle c)
+        (let* ((e (o/dwcx-eng c)) (sh (o/dweng-sh e)) (f (o/dwcol-fence (o/col e i))) (a (o/wait-all sh f c))
+               (b (if (= n 0) a (o/drv (o/CuHtoD dst (o/pin e 4) n sh) a))) (queued (and (> n 0) (fx= (o/dwcx-st b) 0)))
+               (d (o/mark-write sh f b)))
+          ;; A failed mark does not stop a queued copy, so the stream is still drained before the buffer is used again.
+          (cond ((fx= (o/dwcx-st d) 0) (o/settle (doubt queued (o/run (o/CuStreamSync sh) d))))
+                (queued (let ((x (o/run (o/CuStreamSync sh) d))) (o/settle (o/dwcx-with-st (doubt t x) (o/dwcx-st d)))))
+                (t (o/settle d)))))))
+  ;; Moves n staged rows, which start at offset 0 of the buffer, to rows off onward of column i. Chunks come in order. A
+  ;; bitmap chunk (is-valid 1) starts at a multiple of 32 rows and covers whole words except at the end.
+  (def (dw-gpu-commit-chunk w !e :where (o/DwDriver w !e)) ((rt (DwRt w)) (h int) (tok int) (i i64) (off int) (n int)
+                                                            (is-valid i64)) -> (DwRt w) !e
+    (let ((s (leased rt h tok)))
+      (cond ((or (null s) (not (p/dw-bool is-valid))) (say rt (p/DW_ERR_INVALID_ARG) nil))
+            ((broken (dwslot-eng s)) (say rt (p/DW_ERR_POISONED) nil))
+            ((or (o/col-bad (dwslot-eng s) i) (< off 0) (< n 0)) (say rt (p/DW_ERR_INVALID_ARG) nil))
+            (t
+             (let* ((e (dwslot-eng s)) (m (o/col e i)) (bits (fx= is-valid 1)) (rows (o/dwcol-tx-n m))
+                    (next (if bits (o/dwcol-next-valid m) (o/dwcol-next-data m))))
+               (if (or (not (in-upload m tok)) (not (= off next)) (> n (- rows off))
+                       (and bits
+                            (or (fx= (o/dwcol-tx-valid m) 0) (not (= (mod off 32) 0))
+                                (and (< (+ off n) rows) (not (= (mod n 32) 0))))))
+                 (say rt (p/DW_ERR_INVALID_ARG) nil)
+                 (let* ((k (p/dw-fix n)) (o (p/dw-fix off)) (eb (p/dw-elem-bytes (o/dwcol-tx-dtype m)))
+                        (bytes (if bits (p/dw-words32 k) (* k eb)))
+                        (dst (if bits (+ (o/valid-at e i) (fx/ o 8)) (+ (o/data-at e i) (* o eb)))))
+                   (if (or (> bytes (p/dw-staging-bytes (o/dweng-cfg e))) (> bytes (dwslot-written s)))
+                     (say rt (p/DW_ERR_INVALID_ARG) nil)
+                     (let ((c (push-chunk i dst bytes (open rt s))))
+                       (shut rt (slot-of rt h) s
+                             (if (fx= (o/dwcx-rc c) 0)
+                               (o/put-col i
+                                          (if bits
+                                            (o/dwcol-with-next-valid m (fx+ o k))
+                                            (o/dwcol-with-next-data m (fx+ o k)))
+                                          c)
+                               c)))))))))))
+  ;; Clears the bits behind row n in the last bitmap word: reads the word back through the lease buffer and writes it
+  ;; masked.
+  (def- (mask-staged w !e :where (o/DwDriver w !e)) ((i i64) (n i64) (c (o/DwCx w))) -> (o/DwCx w) !e
+    (let* ((e (o/dwcx-eng c)) (sh (o/dweng-sh e)) (b (o/pin e 4)) (word (+ (o/valid-at e i) (fx* (fxshr n 5) 4)))
+           (a (o/drv (o/CuDtoH b word 4 sh) c)))
+      (if (not (fx= (o/dwcx-st a) 0))
+        a
+        (let ((d (doubt t (o/run (o/CuStreamSync sh) a))))
+          (if (not (fx= (o/dwcx-st d) 0))
+            d
+            (let ((v (o/drv (o/PinWord b 4) d)))
+              (->> v (o/drv (o/PinSplat b (fxand (p/dw-fix (o/vint v)) (fx- (fxshl 1 (fxand n 31)) 1)) 1))
+                   (o/drv (o/CuHtoD word b 4 sh)))))))))
+  ;; Clears the padding behind the staged rows of column i, masks its bitmap and waits.
+  (def- (seal w !e :where (o/DwDriver w !e)) ((i i64) (m o/DwCol) (c0 (o/DwCx w))) -> (o/DwCx w) !e
+    (let ((c (o/enter c0)))
+      (if (not (fx= (o/dwcx-st c) 0))
+        (o/settle c)
+        (let* ((e (o/dwcx-eng c)) (sh (o/dweng-sh e)) (n (o/dwcol-tx-n m)) (f (o/dwcol-fence m))
+               (bits (and (fx= (o/dwcol-tx-valid m) 1) (fx> n 0)))
+               (a (->> c (o/wait-all sh f)
+                       (o/drv (o/CuMemset (+ (o/data-at e i) (* n (p/dw-elem-bytes (o/dwcol-tx-dtype m)))) 0 64 sh))))
+               (masks (and bits (not (fx= (fxand n 31) 0)) (fx= (o/dwcx-st a) 0))) (b (if masks (mask-staged i n a) a))
+               (d (if bits (o/drv (o/CuMemset (+ (o/valid-at e i) (p/dw-words32 n)) 0 64 sh) b) b))
+               (x (o/mark-write sh f d)) (y (o/run (o/CuStreamSync sh) (o/dwcx-with-st x 0))) (z (doubt masks y)))
+          (o/settle (if (fx= (o/dwcx-st x) 0) z (o/dwcx-with-st z (o/dwcx-st x))))))))
+  ;; Publishes the uploaded column i and ends the lease. All rows, and the whole bitmap when one was announced, must be
+  ;; committed. On an error the lease stays.
+  (def (dw-gpu-finalize-col w !e :where (o/DwDriver w !e)) ((rt (DwRt w)) (h int) (tok int) (i i64)) -> (DwRt w) !e
+    (let ((s (leased rt h tok)))
+      (cond ((null s) (say rt (p/DW_ERR_INVALID_ARG) nil))
+            ((broken (dwslot-eng s)) (say rt (p/DW_ERR_POISONED) nil))
+            ((o/col-bad (dwslot-eng s) i) (say rt (p/DW_ERR_INVALID_ARG) nil))
+            (t
+             (let* ((m (o/col (dwslot-eng s) i)) (n (o/dwcol-tx-n m)) (bits (o/dwcol-tx-valid m)))
+               (if (or (not (in-upload m tok)) (not (fx= (o/dwcol-next-data m) n))
+                       (and (fx= bits 1) (not (fx= (o/dwcol-next-valid m) n))))
+                 (say rt (p/DW_ERR_INVALID_ARG) nil)
+                 (let ((c (seal i m (open rt s))))
+                   (if (fx= (o/dwcx-rc c) 0)
+                     (shut rt (slot-of rt h) (unleased s) (o/put-col i (filled m (o/dwcol-tx-dtype m) n bits) c))
+                     (shut rt (slot-of rt h) s c)))))))))
+
+  ;; ---- integer replies ----
+
+  ;; The reply as one integer: v on success, else the negated status.
+  (def- (as-int w) ((rt (DwRt w)) (v any)) -> (DwRt w) (dwrt-with-out rt (if (fx= (dwrt-rc rt) 0) v (fx- 0 (dwrt-rc rt)))))
+  ;; Rejects a request with reply value -1.
+  (def- (refuse w) ((rt (DwRt w))) -> (DwRt w) (say rt (p/DW_ERR_INVALID_ARG) -1))
+  ;; Creates a relational engine with one hash table of 1024 rows, 16 partitions, 8-byte keys and 1024 groups.
+  (def (dw-gpu-create-rel-aln w !e :where (o/DwDriver w !e)) ((rt (DwRt w)) (dev int) (cols int) (rows int) (elem int))
+    -> (DwRt w) !e
+    (if (or (not (p/dw-u32-ok dev)) (not (p/dw-u32-ok cols)) (< rows 0) (> rows (p/DW_MAX_ROWS)) (< elem 0) (> elem 16))
+      (refuse rt)
+      (let ((r (dw-gpu-create rt
+                              (p/dw-cfg-rel (p/dw-fix dev) (p/dw-fix cols) (p/dw-fix rows) (p/dw-fix elem) 16 8 1024
+                                            (list 1024)))))
+        (as-int r (dwrt-out r)))))
+  ;; Destroys an engine.
+  (def (dw-gpu-destroy-aln w !e :where (o/DwDriver w !e)) ((rt (DwRt w)) (h int)) -> (DwRt w) !e
+    (as-int (dw-gpu-destroy rt h) 0))
+  ;; Leases the staging buffer; replies with the token.
+  (def (dw-gpu-acquire-lease-aln w !e :where (o/DwDriver w !e)) ((rt (DwRt w)) (h int)) -> (DwRt w) !e
+    (let ((r (dw-gpu-acquire-lease rt h))) (as-int r (dwrt-out r))))
+  ;; Ends a lease without publishing.
+  (def (dw-gpu-abort-lease-aln w) ((rt (DwRt w)) (h int) (tok int)) -> (DwRt w) (as-int (dw-gpu-abort-lease rt h tok) 0))
+  ;; Starts a staged column upload.
+  (def (dw-gpu-begin-col-aln w) ((rt (DwRt w)) (h int) (tok int) (i int) (n int) (dt int) (has-valid int)) -> (DwRt w)
+    (if (or (not (p/dw-u32-ok i)) (not (p/dw-u32-ok dt)) (not (p/dw-u32-ok has-valid)) (< n 0) (> n (p/DW_MAX_ROWS)))
+      (refuse rt)
+      (as-int (dw-gpu-begin-col rt h tok (p/dw-fix i) n (p/dw-fix dt) (p/dw-fix has-valid)) 0)))
+  ;; Writes a signed 32-bit integer at byte offset off of the staging buffer.
+  (def (dw-gpu-write-i32-aln w !e :where (o/DwDriver w !e)) ((rt (DwRt w)) (h int) (tok int) (off int) (v int))
+    -> (DwRt w) !e
+    (if (or (< off 0) (< v -2147483648) (> v 2147483647))
+      (refuse rt)
+      (as-int (dw-gpu-stage-write rt h tok off (u8-vec-set-u32 (u8-vec-make 4 0) 0 (p/dw-i32-bits (p/dw-fix v))) 4) 0)))
+  ;; Reads the signed 32-bit integer at byte offset off of the staging buffer.
+  (def (dw-gpu-read-i32-aln w !e :where (o/DwDriver w !e)) ((rt (DwRt w)) (h int) (tok int) (off int)) -> (DwRt w) !e
+    (let* ((r (if (< off 0) (say rt (p/DW_ERR_INVALID_ARG) nil) (dw-gpu-stage-read rt h tok off 4))) (rc (dwrt-rc r)))
+      (dwrt-with-out r
+                     (if (fx= rc 0)
+                       (let ((u (u8-vec-u32-at (dwrt-out r) 0))) (if (fx>= u 2147483648) (fx- u 4294967296) u))
+                       (fx- -2147483648 rc)))))
+  ;; Moves staged rows to the column.
+  (def (dw-gpu-commit-chunk-aln w !e :where (o/DwDriver w !e)) ((rt (DwRt w)) (h int) (tok int) (i int) (off int) (n int)
+                                                                (is-valid int)) -> (DwRt w) !e
+    (if (or (not (p/dw-u32-ok i)) (not (p/dw-u32-ok is-valid)) (< off 0) (< n 0))
+      (refuse rt)
+      (as-int (dw-gpu-commit-chunk rt h tok (p/dw-fix i) off n (p/dw-fix is-valid)) 0)))
+  ;; Publishes the column and ends the lease.
+  (def (dw-gpu-finalize-col-aln w !e :where (o/DwDriver w !e)) ((rt (DwRt w)) (h int) (tok int) (i int)) -> (DwRt w) !e
+    (if (not (p/dw-u32-ok i)) (refuse rt) (as-int (dw-gpu-finalize-col rt h tok (p/dw-fix i)) 0))))

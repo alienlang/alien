@@ -1,0 +1,1294 @@
+;;; ext/ml/rt_aln/engines/engine_dw_gpu_ops.aln -- Driver trait, engine state and the relational and vector operators.
+;;;
+;;; An operator takes a context (driver state, engine state, pending driver status) and returns the next one. Driver
+;;; steps are skipped once one has failed, so a chain reads like the straight-line launch order. rc, out and met carry
+;;; the reply. A driver failure poisons the engine; a rejected request does not.
+;;;
+;;; Handles, addresses and sizes are exact integers over the whole unsigned 64-bit range. Every operation passes run,
+;;; which refuses a command with a zero handle or a range outside its buffer before the driver sees it, and treats a
+;;; created object with handle 0 or a payload of the wrong length as a driver failure.
+;;;
+;;; The runtime supplies the driver as an implementation of DwDriver. It is a trait and not a record of closures: a
+;;; program that stores an effectful closure may not link the PTX emitters, whose dynamic calls must stay pure.
+;;;
+;;; Threads: the context is a value with one owner, which replaces the engine mutex, the slot reference counts and the
+;;; copy-active and closing flags of the C-ABI engine. A runtime that serves several threads serializes calls around it.
+
+(module engine_dw_gpu_ops
+  (import engine_dw_gpu_plan :as p)
+  (export DwCmd CuInit CuDevCount CuDevGet CuDevAttr CuPrimRetain CuPrimRelease CuCtxPush CuCtxPop CuCtxGetCurrent CuCtxSync
+          CuMemInfo
+          CuMemAlloc CuMemFree CuHostAlloc CuHostFree CuMemset CuHtoD CuDtoH CuHtoDVec CuHtoD2D CuDtoHVec CuStreamNew
+          CuStreamDel CuStreamSync CuStreamWait CuEventNew CuEventDel CuEventRec CuEventMs CuModLoad CuModUnload CuModFn
+          CuLaunch CuOccupancy PinFill PinSplat PinArgs PinStore PinLoad PinWord EnvOn Entropy DwRep make-dwrep dwrep-st
+          dwrep-val DwDriver dw-exec DwFence make-dwfence dwfence-w dwfence-c dwfence-d DwCol make-dwcol dwcol-state
+          dwcol-dtype dwcol-n dwcol-valid dwcol-sorted dwcol-dict dwcol-card dwcol-gen dwcol-owner dwcol-tx-gen dwcol-tx-n
+          dwcol-tx-dtype dwcol-tx-valid dwcol-next-data dwcol-next-valid dwcol-fence dwcol-with-card dwcol-with-dict
+          dwcol-with-fence dwcol-with-gen dwcol-with-next-data dwcol-with-next-valid dwcol-with-sorted DwHash make-dwhash
+          dwhash-fence dwhash-with-fence dwvec-with-g-ok dwvec-with-ggen dwvec-ggen dwvec-bf dwvec-qf dwvec-rf dwvec-xf
+          dwvec-gf dwvec-with-bf dwvec-with-qf dwvec-with-rf dwvec-with-xf dwvec-with-gf dw-vec-empty DwEng make-dweng
+          dweng-cfg dweng-plan dweng-dev dweng-sm-major dweng-sm-minor dweng-sms dweng-smem dweng-poisoned dweng-quarantined
+          dweng-ctx dweng-mods dweng-total dweng-free0 dweng-free1 dweng-slab dweng-split dweng-regions dweng-pins dweng-sc
+          dweng-sh dweng-sd dweng-e0 dweng-e1 dweng-cols dweng-hashes dweng-vec-state dweng-fns dweng-with-dev
+          dweng-with-sm-major dweng-with-sm-minor dweng-with-sms dweng-with-smem dweng-with-quarantined dweng-with-ctx
+          dweng-with-mods dweng-with-seed dweng-with-total dweng-with-free0 dweng-with-free1 dweng-with-slab
+          dweng-with-split dweng-with-regions dweng-with-pins dweng-with-sc dweng-with-sh dweng-with-sd dweng-with-e0
+          dweng-with-e1 dweng-with-hashes dweng-with-vec-state dweng-with-addrs dweng-with-fns
+          dweng-with-lookback DwMet
+          dwmet-arch-sm dwmet-gpu-ms dwmet-rows-in dwmet-rows-out DwCx dwcx-world dwcx-eng dwcx-st dwcx-val dwcx-gate
+          dwcx-rc dwcx-out dwcx-met dwcx-in dwcx-with-eng dwcx-with-st dwcx-with-val dwcx-with-out dw-cx
+          DwColData dwcoldata-p dwcoldata-data dwcoldata-valid dwcoldata-n dwcoldata-dtype make-dwcoldata DwHits dwhits-p
+          dwhits-dists dwhits-ids dwhits-q dwhits-k run drv always vint quit enter leave settle pin wait-all wait-write
+          mark-write
+          mark-read col put-col col-bad col-idle data-at valid-at dead op-filter op-sort op-build op-probe op-groupby
+          op-query op-vec-upload op-vec-upload-fp32 op-vec-results op-exact op-ivf-load op-ivf-build op-ivf-search
+          op-graph-load op-graph-search)
+
+  ;; ---- driver ----
+
+  ;; One driver operation. dst, src, st, ev, pin, fn and mod are driver handles or addresses. Cu operations are the
+  ;; entry points of the same name; copies and fills are asynchronous on stream st. HtoDVec, HtoD2D and DtoHVec move an
+  ;; Alien vector: the driver must be done with the vector when it returns (the garbage collector may move it), so
+  ;; DtoHVec waits for its data. HtoD and DtoH use a pinned buffer, which stays valid until the stream is synchronized.
+  ;; The Pin operations are host accesses to a pinned buffer.
+  (data DwCmd
+    (CuInit)
+    (CuDevCount)
+    (CuDevGet (ordinal i64))
+    (CuDevAttr (attr i64) (dev i64))
+    (CuPrimRetain (dev i64))
+    (CuPrimRelease (dev i64))
+    (CuCtxPush (ctx int))
+    (CuCtxPop)
+    ;; Value: the driver context that is current on the calling thread, 0 for none. The engine asks only after a failed
+    ;; CuCtxPop, whose status does not tell whether the context is still on the stack. It pops once more only when this
+    ;; succeeds with the engine's own context; after a failure or any other value a second pop could take the context of the
+    ;; caller. If the caller already had that same context current, the retry cannot tell the caller's entry from its own.
+    (CuCtxGetCurrent)
+    (CuCtxSync)
+    ;; Value (free . total).
+    (CuMemInfo)
+    (CuMemAlloc (n int))
+    (CuMemFree (addr int))
+    (CuHostAlloc (n int))
+    (CuHostFree (pin int))
+    (CuMemset (dst int) (byte i64) (n int) (st int))
+    (CuHtoD (dst int) (pin int) (n int) (st int))
+    (CuDtoH (pin int) (src int) (n int) (st int))
+    (CuHtoDVec (dst int) (src u8-vec) (n int) (st int))
+    ;; Copies h rows of w bytes, dst-pitch and src-pitch apart.
+    (CuHtoD2D (dst int) (dst-pitch int) (src u8-vec) (src-pitch int) (w int) (h int) (st int))
+    (CuDtoHVec (src int) (n int) (st int))
+    (CuStreamNew)
+    (CuStreamDel (st int))
+    (CuStreamSync (st int))
+    (CuStreamWait (st int) (ev int))
+    ;; Events that are not timed only order streams.
+    (CuEventNew (timed bool))
+    (CuEventDel (ev int))
+    (CuEventRec (ev int) (st int))
+    ;; Milliseconds from event a to event b as a double.
+    (CuEventMs (a int) (b int))
+    (CuModLoad (ptx str))
+    (CuModUnload (mod int))
+    (CuModFn (mod int) (name str))
+    ;; Launches gx by gy blocks of bx threads with smem bytes of dynamic shared memory.
+    (CuLaunch (fn int) (gx i64) (gy i64) (bx i64) (smem i64) (st int) (args (list p/DwArg)))
+    ;; Most blocks of bx threads that one processor runs at once.
+    (CuOccupancy (fn int) (bx i64) (smem i64))
+    (PinFill (pin int) (byte i64) (n int))
+    ;; Writes n copies of a 32-bit word.
+    (PinSplat (pin int) (word i64) (n int))
+    ;; Writes the fields (byte offset . value).
+    (PinArgs (pin int) (fields (list (pair i64 p/DwArg))))
+    ;; Copies n bytes of src from offset off on.
+    (PinStore (pin int) (src u8-vec) (off int) (n int))
+    ;; The n bytes at pin as a u8-vec.
+    (PinLoad (pin int) (n int))
+    ;; Unsigned little-endian integer of 4 or 8 bytes.
+    (PinWord (pin int) (width i64))
+    ;; True when the environment variable is "1".
+    (EnvOn (name str))
+    ;; 64 random bits for the hash seed.
+    (Entropy))
+  ;; Reply of the driver: its status (0 for success) and the value of the operation.
+  (struct DwRep (st i64) (val any))
+  ;; The runtime's driver state. The implementation decides the effects: a mock stays pure, a real driver uses !ffi.
+  (trait (DwDriver w !e) (dw-exec ((x w) (cmd DwCmd)) -> (pair DwRep w) !e))
+
+  ;; ---- engine state ----
+
+  ;; Events that order the three streams on one resource: w after the last write, c and d after the last read by the
+  ;; compute and download streams.
+  (struct DwFence (w int) (c int) (d int))
+  ;; A column slot. state is 0 empty, 1 uploading under lease owner, 2 ready; gen counts changes. The tx fields and the
+  ;; next row numbers belong to a staged upload.
+  (struct DwCol
+    (state i64) (dtype i64) (n i64) (valid i64) (sorted i64) (dict int) (card i64) (gen i64) (owner int) (tx-gen i64)
+    (tx-n i64) (tx-dtype i64) (tx-valid i64) (next-data i64) (next-valid i64) (fence DwFence))
+  ;; A hash table: shape of its last build, generation and dictionary of the build column, and its offset in R1.
+  (struct DwHash
+    (ready i64) (unique i64) (ordered i64) (dtype i64) (col i64) (n i64) (cap i64) (gen i64) (col-gen i64) (dict int)
+    (off int) (fence DwFence))
+  ;; Vector state: ready flags (base, queries, their FP32 copies, IVF index, graph, results), shapes, the generation of each
+  ;; upload, the base generation that each dependent object was made for, and the five fences.
+  (struct DwVec
+    (b-ok i64) (q-ok i64) (rb-ok i64) (rq-ok i64) (i-ok i64) (g-ok i64) (r-ok i64) (bn i64) (bd i64) (qn i64) (qd i64)
+    (rq i64) (rk i64) (inl i64) (ims i64) (imetric i64) (inorm i64) (imode i64) (gdeg i64) (glevels i64) (gentry i64)
+    (bgen i64) (qgen i64) (rb-gen i64) (rq-gen i64) (igen i64) (i-bgen i64) (ggen i64) (g-bgen i64) (bf DwFence)
+    (qf DwFence) (rf DwFence) (xf DwFence) (gf DwFence))
+  ;; Vector state of a fresh engine.
+  (def dw-vec-empty () -> DwVec
+    (let ((f (make-dwfence 0 0 0))) (make-dwvec 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 f f f f f)))
+  ;; One engine. regions holds the device bases of R0 to R4, pins the five staging buffers (in 0, in 1, out 0, out 1,
+  ;; lease), sc, sh and sd the compute, upload and download streams, e0 and e1 the timing events, addrs the 24 arrays of
+  ;; R2, fns the kernels.
+  (struct DwEng
+    (cfg p/DwCfg) (plan p/DwPlan) (dev i64) (sm-major i64) (sm-minor i64) (sms i64) (smem i64) (poisoned bool)
+    (quarantined bool) (ctx int) (mods (vec int)) (seed int) (total int) (free0 int) (free1 int) (slab int) (split bool)
+    (regions (vec int)) (pins (vec int)) (sc int) (sh int) (sd int) (e0 int) (e1 int) (cols (pvec DwCol))
+    (hashes (vec DwHash)) (vec-state DwVec) (addrs (vec int)) (fns (vec int)) (lookback i64))
+  ;; Measurements of one operator: architecture (80 or 90), GPU milliseconds (-1.0 when the timer failed) and row counts.
+  (struct DwMet (arch-sm i64) (gpu-ms f64) (rows-in int) (rows-out int))
+  ;; Operator context: driver state, engine, driver status and value of the last step, the allocation gate, the reply
+  ;; (status, value, metrics) and whether this operator has pushed the driver context. That flag is not in the engine,
+  ;; because the context stack belongs to a thread and the next call may run on another one.
+  (struct (DwCx w) (world w) (eng DwEng) (st i64) (val any) (gate p/DwGate) (rc i64) (out any) (met (? DwMet)) (in bool))
+  ;; Context at the start of an operator.
+  (def (dw-cx w) ((world w) (e DwEng) (g p/DwGate)) -> (DwCx w) (make-dwcx world e 0 nil g 0 nil nil nil))
+  ;; Payload of a downloaded column; valid is nil for a column without nulls.
+  (struct DwColData (data u8-vec) (valid (? u8-vec)) (n i64) (dtype i64))
+  ;; Results of the last search: q x k f32 scores and u32 ids, best first.
+  (struct DwHits (dists u8-vec) (ids u8-vec) (q i64) (k i64))
+
+  ;; ---- steps ----
+
+  ;; The gate after a driver operation: allocations count, everything else does not.
+  (def- gate-step ((g p/DwGate) (cmd DwCmd)) -> p/DwGate
+    (if (p/dwgate-armed g)
+      (match cmd
+        ((CuMemAlloc _) (p/dw-gate-cuda g))
+        ((CuHostAlloc _) (p/dw-gate-cuda g))
+        ((CuModLoad _) (p/dw-gate-cuda g))
+        (_ g))
+      g))
+  ;; True for a usable handle or address: 1 to 2^64 - 1.
+  (def- handle-ok ((h any)) -> bool (and (integerp h) (> h 0) (<= h 18446744073709551615)))
+  ;; True when the n > 0 bytes at address a are inside the address space.
+  (def- span-ok ((a any) (n int)) -> bool (and (handle-ok a) (> n 0) (<= (+ a n) 18446744073709551616)))
+  ;; True when a command names no zero handle, no empty or wrapping range and no bytes outside its Alien vector.
+  (def- cmd-ok ((cmd DwCmd)) -> bool
+    (match cmd
+      ((CuCtxPush x) (handle-ok x))
+      ((CuMemAlloc n) (> n 0))
+      ((CuMemFree a) (handle-ok a))
+      ((CuHostAlloc n) (> n 0))
+      ((CuHostFree a) (handle-ok a))
+      ((CuMemset a b n st) (and (span-ok a n) (fx>= b 0) (fx<= b 255) (handle-ok st)))
+      ((CuHtoD a h n st) (and (span-ok a n) (span-ok h n) (handle-ok st)))
+      ((CuDtoH h a n st) (and (span-ok h n) (span-ok a n) (handle-ok st)))
+      ((CuHtoDVec a v n st) (and (span-ok a n) (<= n (len v)) (handle-ok st)))
+      ((CuHtoD2D a dp v sp w h st)
+       (and (> w 0) (> h 0) (<= w dp) (<= w sp) (span-ok a (+ (* dp (- h 1)) w)) (<= (+ (* sp (- h 1)) w) (len v))
+            (handle-ok st)))
+      ((CuDtoHVec a n st) (and (span-ok a n) (handle-ok st)))
+      ((CuStreamDel st) (handle-ok st))
+      ((CuStreamSync st) (handle-ok st))
+      ((CuStreamWait st e) (and (handle-ok st) (handle-ok e)))
+      ((CuEventDel e) (handle-ok e))
+      ((CuEventRec e st) (and (handle-ok e) (handle-ok st)))
+      ((CuEventMs a b) (and (handle-ok a) (handle-ok b)))
+      ((CuModLoad x) (fx> (len x) 0))
+      ((CuModUnload m) (handle-ok m))
+      ((CuModFn m name) (and (handle-ok m) (fx> (len name) 0)))
+      ((CuLaunch f gx gy bx smem st _)
+       (and (handle-ok f) (handle-ok st) (fx>= gx 1) (fx<= gx 2147483647) (fx>= gy 1) (fx<= gy 65535) (fx>= bx 1)
+            (fx<= bx 1024) (fx>= smem 0)))
+      ((CuOccupancy f bx smem) (and (handle-ok f) (fx>= bx 1) (fx>= smem 0)))
+      ((PinFill a b n) (and (span-ok a n) (fx>= b 0) (fx<= b 255)))
+      ((PinSplat a x n) (and (span-ok a (* 4 n)) (p/dw-u32-ok x)))
+      ((PinArgs a _) (handle-ok a))
+      ((PinStore a v off n) (and (span-ok a n) (>= off 0) (<= (+ off n) (len v))))
+      ((PinLoad a n) (span-ok a n))
+      ((PinWord a n) (and (span-ok a n) (or (fx= n 4) (fx= n 8))))
+      (_ t)))
+  ;; True when v can be the value of a successful command: a created object has a handle, an allocation lies inside the
+  ;; address space, a payload has its full length, a word its width, and random bits are an integer. The driver context is
+  ;; not checked here: enter refuses a zero one, and creation then releases it.
+  (def- reply-ok ((cmd DwCmd) (v any)) -> bool
+    (match cmd
+      ((CuMemAlloc n) (span-ok v n))
+      ((CuHostAlloc n) (span-ok v n))
+      ((CuStreamNew) (handle-ok v))
+      ((CuEventNew _) (handle-ok v))
+      ((CuModLoad _) (handle-ok v))
+      ((CuModFn _ _) (handle-ok v))
+      ((CuDtoHVec _ n _) (and (u8-vecp v) (= (len v) n)))
+      ((PinLoad _ n) (and (u8-vecp v) (= (len v) n)))
+      ((PinWord _ n) (and (integerp v) (>= v 0) (< v (if (fx= n 4) 4294967296 18446744073709551616))))
+      ((Entropy) (integerp v))
+      (_ t)))
+  ;; Performs one operation, whatever happened before. A refused command and an unusable reply have status -1.
+  (def (run w !e :where (DwDriver w !e)) ((cmd DwCmd) (c (DwCx w))) -> (DwCx w) !e
+    (if (not (cmd-ok cmd))
+      (dwcx-with-st (dwcx-with-val c nil) -1)
+      (let* ((r (dw-exec (dwcx-world c) cmd)) (rep (car r)) (st (dwrep-st rep)) (v (dwrep-val rep)))
+        (make-dwcx (cdr r) (dwcx-eng c) (if (and (fx= st 0) (not (reply-ok cmd v))) -1 st) v (gate-step (dwcx-gate c) cmd)
+                   (dwcx-rc c) (dwcx-out c) (dwcx-met c) (dwcx-in c)))))
+  ;; Performs one operation unless an earlier one failed.
+  (def (drv w !e :where (DwDriver w !e)) ((cmd DwCmd) (c (DwCx w))) -> (DwCx w) !e (if (fx= (dwcx-st c) 0) (run cmd c) c))
+  ;; Performs one operation and keeps the first failure.
+  (def (always w !e :where (DwDriver w !e)) ((cmd DwCmd) (c (DwCx w))) -> (DwCx w) !e
+    (let ((d (run cmd c))) (if (fx= (dwcx-st c) 0) d (dwcx-with-st d (dwcx-st c)))))
+  ;; Integer value of the last operation, 0 when there is none.
+  (def (vint w) ((c (DwCx w))) -> int (let ((v (dwcx-val c))) (if (integerp v) v 0)))
+  ;; Ends an operator with status rc.
+  (def (quit w) ((rc i64) (c (DwCx w))) -> (DwCx w) (dwcx-with-rc c rc))
+  ;; Ends an operator with DW_ERR_CUDA, no reply value and no metrics, and poisons the engine.
+  (def (dead w) ((c (DwCx w))) -> (DwCx w)
+    (->> (dwcx-with-eng (dwcx-with-met (dwcx-with-out c nil) nil) (dweng-with-poisoned (dwcx-eng c) t))
+         (quit (p/DW_ERR_CUDA))))
+  ;; Makes the engine's driver context current, unless this operator has pushed it already.
+  (def (enter w !e :where (DwDriver w !e)) ((c (DwCx w))) -> (DwCx w) !e
+    (if (dwcx-in c) c (let ((d (run (CuCtxPush (dweng-ctx (dwcx-eng c))) c))) (dwcx-with-in d (fx= (dwcx-st d) 0)))))
+  ;; Pops the engine's driver context if this operator pushed it, whatever happened before, and keeps the first failure. A
+  ;; failed pop is tried once more at once, on the thread whose stack holds the context, but only when the driver reports
+  ;; that the engine's context is still the current one (see CuCtxGetCurrent). The first failure stays the result even when
+  ;; the second pop works. A context that is still on the stack of this thread after that stays there: a later call may run
+  ;; on another thread, and its pop would then take the context of its caller.
+  (def (leave w !e :where (DwDriver w !e)) ((c (DwCx w))) -> (DwCx w) !e
+    (if (not (dwcx-in c))
+      c
+      (let* ((a (run (CuCtxPop) c)) (st (if (fx= (dwcx-st c) 0) (dwcx-st a) (dwcx-st c)))
+             (q (if (fx= (dwcx-st a) 0) a (run (CuCtxGetCurrent) a)))
+             (kept (and (not (fx= (dwcx-st a) 0)) (fx= (dwcx-st q) 0) (= (vint q) (dweng-ctx (dwcx-eng c)))))
+             (b (if kept (run (CuCtxPop) q) q)))
+        (dwcx-with-st (dwcx-with-in b nil) st))))
+  ;; Restores the caller's driver context and turns a driver failure into a poisoned engine. A context that cannot be
+  ;; restored is such a failure too, whatever the operator's status was.
+  (def (settle w !e :where (DwDriver w !e)) ((c (DwCx w))) -> (DwCx w) !e
+    (let ((d (leave c))) (if (fx= (dwcx-st d) 0) d (dead d))))
+  ;; True when no driver step failed.
+  (def- (fine w) ((c (DwCx w))) -> bool (fx= (dwcx-st c) 0))
+  ;; Pinned buffer i: 0 and 1 hold inputs, 2 and 3 results, 4 the staging lease.
+  (def pin ((e DwEng) (i i64)) -> int (at (dweng-pins e) i))
+  ;; Device base of region i.
+  (def- region ((e DwEng) (i i64)) -> int (at (dweng-regions e) i))
+  ;; Address of R2 array i (see dw-vec-addrs).
+  (def- arr ((e DwEng) (i i64)) -> int (at (dweng-addrs e) i))
+  ;; Error word that kernels set in the control region.
+  (def- err-word ((e DwEng)) -> int (+ (region e 3) 4))
+
+  ;; Fails like a driver error when a kernel reports a count v over limit, the most that the rows of the request can give.
+  ;; The rows behind it were never written, and a larger count could address memory behind the columns.
+  (def- (plausible w) ((v int) (limit int) (c (DwCx w))) -> (DwCx w)
+    (if (and (fine c) (fx= (dwcx-rc c) 0) (or (< v 0) (> v limit))) (dwcx-with-st c -1) c))
+
+  ;; Launch of kernel k from plain parameter values. Values that do not fit the kernel's parameter list fail like a
+  ;; driver error, before the driver sees them.
+  (def (launch w !e :where (DwDriver w !e)) ((k i64) (gx i64) (gy i64) (bx i64) (smem i64) (st int) (vs (list int))
+                                             (c (DwCx w))) -> (DwCx w) !e
+    (let ((args (p/dw-kernel-args k vs)))
+      (cond ((not (fine c)) c)
+            ((null args) (dwcx-with-st c -1))
+            (t (run (CuLaunch (at (dweng-fns (dwcx-eng c)) k) gx gy bx smem st args) c)))))
+  ;; Launch of kernel k over gx blocks of 256 threads on the compute stream.
+  (def- (kern w !e :where (DwDriver w !e)) ((k i64) (gx i64) (vs (list int)) (c (DwCx w))) -> (DwCx w) !e
+    (launch k gx 1 256 0 (dweng-sc (dwcx-eng c)) vs c))
+  ;; Blocks of per rows that cover n rows.
+  (def- blocks ((n i64) (per i64)) -> i64 (fx/ (fx+ n (fx- per 1)) per))
+
+  ;; Makes stream st wait for every earlier use of a resource, as a writer must.
+  (def (wait-all w !e :where (DwDriver w !e)) ((st int) (f DwFence) (c (DwCx w))) -> (DwCx w) !e
+    (->> c (drv (CuStreamWait st (dwfence-w f))) (drv (CuStreamWait st (dwfence-c f)))
+         (drv (CuStreamWait st (dwfence-d f)))))
+  ;; Makes stream st wait for the last write, as a reader must.
+  (def (wait-write w !e :where (DwDriver w !e)) ((st int) (f DwFence) (c (DwCx w))) -> (DwCx w) !e
+    (drv (CuStreamWait st (dwfence-w f)) c))
+  ;; Records a write on stream st.
+  (def (mark-write w !e :where (DwDriver w !e)) ((st int) (f DwFence) (c (DwCx w))) -> (DwCx w) !e
+    (drv (CuEventRec (dwfence-w f) st) c))
+  ;; Records a read on stream st, which is the compute or the download stream.
+  (def (mark-read w !e :where (DwDriver w !e)) ((st int) (f DwFence) (c (DwCx w))) -> (DwCx w) !e
+    (drv (CuEventRec (if (= st (dweng-sd (dwcx-eng c))) (dwfence-d f) (dwfence-c f)) st) c))
+
+  ;; Starts the GPU timer when metrics are wanted.
+  (def- (start w !e :where (DwDriver w !e)) ((want bool) (c (DwCx w))) -> (DwCx w) !e
+    (if want (drv (CuEventRec (dweng-e0 (dwcx-eng c)) (dweng-sc (dwcx-eng c))) c) c))
+  ;; Stops the GPU timer when metrics are wanted.
+  (def- (stop w !e :where (DwDriver w !e)) ((want bool) (c (DwCx w))) -> (DwCx w) !e
+    (if want (drv (CuEventRec (dweng-e1 (dwcx-eng c)) (dweng-sc (dwcx-eng c))) c) c))
+  ;; Fills in the metrics after a successful operator. A timer failure is not an operator failure.
+  (def- (measure w !e :where (DwDriver w !e)) ((want bool) (rows-in int) (rows-out int) (c (DwCx w))) -> (DwCx w) !e
+    (if (or (not want) (not (fine c)))
+      c
+      (let* ((e (dwcx-eng c)) (d (run (CuEventMs (dweng-e0 e) (dweng-e1 e)) c)) (v (dwcx-val d))
+             (ms (if (and (fine d) (f64p v)) v -1.0)))
+        (dwcx-with-met (dwcx-with-st d 0)
+                       (make-dwmet (fx+ (fx* (dweng-sm-major e) 10) (dweng-sm-minor e)) ms rows-in rows-out)))))
+  ;; Synchronizes the compute stream.
+  (def- (sync w !e :where (DwDriver w !e)) ((c (DwCx w))) -> (DwCx w) !e (drv (CuStreamSync (dweng-sc (dwcx-eng c))) c))
+  ;; Copies n device bytes to offset off of result buffer 0.
+  (def- (fetch w !e :where (DwDriver w !e)) ((off i64) (src int) (n i64) (c (DwCx w))) -> (DwCx w) !e
+    (drv (CuDtoH (+ (pin (dwcx-eng c) 2) off) src n (dweng-sc (dwcx-eng c))) c))
+  ;; Reads an unsigned integer of result buffer 0.
+  (def- (peek w !e :where (DwDriver w !e)) ((off i64) (width i64) (c (DwCx w))) -> (DwCx w) !e
+    (drv (PinWord (+ (pin (dwcx-eng c) 2) off) width) c))
+  ;; Clears n bytes at dst on the compute stream.
+  (def- (clear w !e :where (DwDriver w !e)) ((dst int) (n int) (c (DwCx w))) -> (DwCx w) !e
+    (drv (CuMemset dst 0 n (dweng-sc (dwcx-eng c))) c))
+
+  ;; ---- columns ----
+
+  ;; Column slot i.
+  (def col ((e DwEng) (i i64)) -> DwCol (pvec-ref (dweng-cols e) i))
+  ;; Replaces column slot i.
+  (def (put-col w) ((i i64) (m DwCol) (c (DwCx w))) -> (DwCx w)
+    (let ((e (dwcx-eng c))) (dwcx-with-eng c (dweng-with-cols e (pvec-set (dweng-cols e) i m)))))
+  ;; True when i is not a column slot.
+  (def col-bad ((e DwEng) (i i64)) -> bool (or (fx< i 0) (fx>= i (p/dwcfg-cols (dweng-cfg e)))))
+  ;; True when no staged upload holds the column.
+  (def col-idle ((m DwCol)) -> bool (and (not (fx= (dwcol-state m) 1)) (= (dwcol-owner m) 0)))
+  ;; Device address of the values of column i.
+  (def data-at ((e DwEng) (i i64)) -> int
+    (+ (region e 0) (* i (+ (p/dwplan-slot-data (dweng-plan e)) (p/dwplan-slot-valid (dweng-plan e))))))
+  ;; Device address of the validity bitmap of column i.
+  (def valid-at ((e DwEng) (i i64)) -> int (+ (data-at e i) (p/dwplan-slot-data (dweng-plan e))))
+  ;; Address of the validity bitmap of column i, or 0 when it has no nulls.
+  (def- nulls-at ((e DwEng) (i i64)) -> int (if (fx= (dwcol-valid (col e i)) 0) 0 (valid-at e i)))
+  ;; Fence of column i.
+  (def- fence ((e DwEng) (i i64)) -> DwFence (dwcol-fence (col e i)))
+  ;; True when column i holds at least n rows.
+  (def- has-rows ((e DwEng) (i i64) (n int)) -> bool
+    (and (not (col-bad e i)) (fx= (dwcol-state (col e i)) 2) (>= n 0) (>= (dwcol-n (col e i)) n)))
+  ;; Whether column i can receive elements of eb bytes.
+  (def out-col-rc ((e DwEng) (i i64) (eb i64)) -> i64
+    (cond ((col-bad e i) (p/DW_ERR_INVALID_ARG))
+          ((fx< (p/dwcfg-elem (dweng-cfg e)) eb) (p/DW_ERR_PLAN_INVALID))
+          ((col-idle (col e i)) 0)
+          (t (p/DW_ERR_BUSY))))
+  ;; Publishes an operator result in column i: n rows of dtype dt with the dictionary of column like (-1 for none).
+  (def- (publish w) ((i i64) (dt i64) (n i64) (valid i64) (like i64) (c (DwCx w))) -> (DwCx w)
+    (let* ((e (dwcx-eng c)) (m (col e i)) (src (if (fx< like 0) nil (col e like))))
+      (put-col i
+               (make-dwcol 2 dt n valid (if (null src) 0 (dwcol-sorted src)) (if (null src) 0 (dwcol-dict src))
+                           (if (null src) 0 (dwcol-card src)) (fx+ (dwcol-gen m) 1) 0 (dwcol-tx-gen m) (dwcol-tx-n m)
+                           (dwcol-tx-dtype m) (dwcol-tx-valid m) (dwcol-next-data m) (dwcol-next-valid m) (dwcol-fence m))
+               c)))
+  ;; Makes the compute stream wait for the last write of each column.
+  (def- (wait-reads w !e :where (DwDriver w !e)) ((is (list i64)) (c (DwCx w))) -> (DwCx w) !e
+    (if (null is) c (wait-reads (cdr is) (wait-write (dweng-sc (dwcx-eng c)) (fence (dwcx-eng c) (car is)) c))))
+  ;; Records a compute read of each column.
+  (def- (mark-reads w !e :where (DwDriver w !e)) ((is (list i64)) (c (DwCx w))) -> (DwCx w) !e
+    (if (null is) c (mark-reads (cdr is) (mark-read (dweng-sc (dwcx-eng c)) (fence (dwcx-eng c) (car is)) c))))
+  ;; Makes the compute stream wait for every use of column i.
+  (def- (wait-out w !e :where (DwDriver w !e)) ((i i64) (c (DwCx w))) -> (DwCx w) !e
+    (wait-all (dweng-sc (dwcx-eng c)) (fence (dwcx-eng c) i) c))
+  ;; Records a compute write of column i.
+  (def- (mark-out w !e :where (DwDriver w !e)) ((i i64) (c (DwCx w))) -> (DwCx w) !e
+    (mark-write (dweng-sc (dwcx-eng c)) (fence (dwcx-eng c) i) c))
+
+  ;; ---- prefix scan ----
+
+  ;; Scans the elements from base on in waves of 128 blocks: block-local scans, a scan of the block sums that carries
+  ;; across waves, and the addition of both. total receives the grand total (0 to drop it).
+  (def- (scan-waves w !e :where (DwDriver w !e)) ((in int) (out int) (out2 int) (n i64) (mode i64) (total int) (base i64)
+                                                  (c (DwCx w))) -> (DwCx w) !e
+    (if (or (fx>= base n) (not (fine c)))
+      c
+      (let* ((ctl (region (dwcx-eng c) 3)) (sums (+ ctl 1024)) (end (p/dw-min n (fx+ base 32768)))
+             (nb (blocks (fx- end base) 256)))
+        (->> c (kern 0 nb (list in out base n mode sums)) (kern 1 1 (list sums nb (+ ctl 512) total (if (fx= end n) 1 0)))
+             (kern 2 nb (list out out2 base n mode sums)) (scan-waves in out out2 n mode total (fx+ base 32768))))))
+  ;; Exclusive prefix sum of n > 0 elements; mode selects the element types (0: u64 to u64, 1: u32 to u32 with a copy in
+  ;; out2, 2: u32 to u64).
+  (def- (scan w !e :where (DwDriver w !e)) ((in int) (out int) (out2 int) (n i64) (mode i64) (total int) (c (DwCx w)))
+    -> (DwCx w) !e
+    (scan-waves in out out2 n mode total 0 (clear (+ (region (dwcx-eng c) 3) 512) 8 c)))
+
+  ;; ---- filter ----
+
+  ;; Status of predicate q over n rows with output column out. Literals of a dictionary column must name that
+  ;; dictionary, order comparisons need it sorted, and codes must exist.
+  (def- pred-rc ((e DwEng) (q p/DwPred) (n int) (out i64)) -> i64
+    (let ((i (p/dwpred-col q)) (op (p/dwpred-op q)) (dict (p/dwpred-dict q)))
+      (if (or (fx= i out) (not (has-rows e i n)) (fx< op 1) (fx> op 9) (not (= dict (dwcol-dict (col e i)))))
+        (p/DW_ERR_INVALID_ARG)
+        (let* ((m (col e i)) (card (dwcol-card m)))
+          (cond ((not (p/dw-rel-dtype (dwcol-dtype m))) (p/DW_ERR_UNSUPPORTED))
+                ((= dict 0) 0)
+                ((and (fx>= op 3) (fx<= op 7) (fx= (dwcol-sorted m) 0)) (p/DW_ERR_INVALID_ARG))
+                ((and (fx> card 0) (fx<= op 7)
+                      (or (>= (p/dw-u64-bits (p/dwpred-u-lo q)) card)
+                          (and (fx= op 7) (>= (p/dw-u64-bits (p/dwpred-u-hi q)) card))))
+                 (p/DW_ERR_INVALID_ARG))
+                (t 0))))))
+  ;; True when the literals of every predicate have 64-bit patterns.
+  (def- lits-ok ((qs (list p/DwPred))) -> bool
+    (or (null qs) (and (p/dw-w64-ok (p/dwpred-u-lo (car qs))) (p/dw-w64-ok (p/dwpred-u-hi (car qs))) (lits-ok (cdr qs)))))
+  ;; First failing status of the predicates.
+  (def- preds-rc ((e DwEng) (qs (list p/DwPred)) (n int) (out i64)) -> i64
+    (if (null qs) 0 (let ((r (pred-rc e (car qs) n out))) (if (fx= r 0) (preds-rc e (cdr qs) n out) r))))
+  ;; Argument block of the filter kernels: eight-entry tables of column, bitmap, dtype, operator and bounds.
+  (def- pred-fields ((e DwEng) (qs (list p/DwPred)) (i i64)) -> (list (pair i64 p/DwArg))
+    (if (null qs)
+      nil
+      (let* ((q (car qs)) (b (p/dwpred-col q)) (o8 (fx* i 8)) (o4 (fx* i 4)))
+        (append (list (cons o8 (p/A64 (data-at e b))) (cons (fx+ 64 o8) (p/A64 (nulls-at e b)))
+                      (cons (fx+ 128 o4) (p/A32 (dwcol-dtype (col e b)))) (cons (fx+ 160 o4) (p/A32 (p/dwpred-op q)))
+                      (cons (fx+ 192 o8) (p/A64 (p/dw-u64-bits (p/dwpred-u-lo q))))
+                      (cons (fx+ 256 o8) (p/A64 (p/dw-u64-bits (p/dwpred-u-hi q))))
+                      (cons (fx+ 320 o8) (p/A64 (f64->bits (p/dwpred-f-lo q))))
+                      (cons (fx+ 384 o8) (p/A64 (f64->bits (p/dwpred-f-hi q)))))
+                (pred-fields e (cdr qs) (fx+ i 1))))))
+  ;; Columns that the predicates read.
+  (def- pred-cols ((qs (list p/DwPred))) -> (list i64)
+    (if (null qs) nil (cons (p/dwpred-col (car qs)) (pred-cols (cdr qs)))))
+  ;; One pass with a lookback over tile states; the count ends up behind the tile table.
+  (def- (filter-lookback w !e :where (DwDriver w !e)) ((want bool) (args int) (n i64) (out int) (c (DwCx w))) -> (DwCx w) !e
+    (let* ((work (region (dwcx-eng c) 4)) (nt (blocks n 8192)) (total (+ work (fx* nt 8))))
+      (->> c (clear work (p/dw-align256 (* (+ nt 2) 8))) (kern 7 nt (list args n nt (+ total 8) work 0 total out))
+           (stop want) (fetch 0 total 8))))
+  ;; Count, scan and scatter. The count is known before anything is written, so an impossible count or a result over cap
+  ;; (rc 6) ends here.
+  (def- (filter-steps w !e :where (DwDriver w !e)) ((args int) (n i64) (out int) (cap int) (c (DwCx w))) -> (DwCx w) !e
+    (let* ((nt (blocks n 4096)) (counts (+ (region (dwcx-eng c) 4) (p/dw-align256 (* (+ nt 1) 4))))
+           (offs (+ counts (p/dw-align256 (* (+ nt 1) 8)))) (total (+ offs (fx* nt 8)))
+           (a (->> c (kern 5 nt (list args n counts)) (scan counts offs 0 nt 0 total) (fetch 0 total 8) sync (peek 0 8)))
+           (d (plausible (vint a) n a)))
+      (if (and (fine d) (> (vint d) cap))
+        (quit (p/DW_ERR_OUT_CAPACITY) (dwcx-with-out d (vint d)))
+        (kern 6 nt (list args n offs out) d))))
+  ;; Runs an admitted filter inside the driver context.
+  (def- (filter-run w !e :where (DwDriver w !e)) ((sp p/DwFilter) (want bool) (n i64) (c0 (DwCx w))) -> (DwCx w) !e
+    (let* ((e (dwcx-eng c0)) (sc (dweng-sc e)) (out (p/dwfilter-out sp)) (qs (p/dwfilter-preds sp)) (reads (pred-cols qs))
+           (c (->> c0 (wait-reads reads) (wait-out out))))
+      (if (fx= n 0)
+        (->> c (drv (CuEventRec (dweng-e0 e) sc)) (drv (CuEventRec (dweng-e1 e) sc)) (mark-out out) sync (give 0))
+        (let* ((args (+ (region e 3) 528)) (fl (p/dwfilter-flags sp)) (rows (p/dwcfg-rows (dweng-cfg e)))
+               (cap (if (< (p/dwfilter-cap sp) rows) (p/dwfilter-cap sp) rows))
+               (lb (and (fx= (fxand fl 6) 4) (>= cap n) (fx>= (dweng-lookback e) 1)))
+               (d (->> c (drv (PinFill (pin e 0) 0 456))
+                       (drv (PinArgs (pin e 0)
+                                     (append (pred-fields e qs 0)
+                                             (list (cons 448 (p/A32 (len qs)))
+                                                   (cons 452 (p/A32 (p/dwfilter-combine sp)))))))
+                       (drv (CuHtoD args (pin e 0) 456 sc)) (start want)))
+               (x (if lb (filter-lookback want args n (data-at e out) d) (filter-steps args n (data-at e out) cap d))))
+          (if (fx= (dwcx-rc x) 0)
+            (let ((y (->> (if lb x (stop want x)) (mark-reads reads) (mark-out out) sync (peek 0 8))))
+              (give (vint y) (plausible (vint y) n y)))
+            x)))))
+  ;; Sets the reply value.
+  (def- (give w) ((v any) (c (DwCx w))) -> (DwCx w) (dwcx-with-out c v))
+  ;; Row count carried by the reply value.
+  (def- (count-of w) ((c (DwCx w))) -> i64 (let ((v (dwcx-out c))) (if (integerp v) (p/dw-fix v) 0)))
+  ;; Writes the numbers of the rows that satisfy the predicates to column out. The reply value is the match count, also
+  ;; when it does not fit (rc 6).
+  (def (op-filter w !e :where (DwDriver w !e)) ((sp p/DwFilter) (want bool) (c (DwCx w))) -> (DwCx w) !e
+    (let* ((e (dwcx-eng c)) (np (len (p/dwfilter-preds sp))) (n (p/dwfilter-n sp)) (cm (p/dwfilter-combine sp))
+           (out (p/dwfilter-out sp)))
+      (cond ((or (fx= np 0) (fx> np 8) (< n 0) (> n (p/dwcfg-rows (dweng-cfg e))) (not (p/dw-u32-ok (p/dwfilter-flags sp)))
+                 (not (p/dw-u64-ok (p/dwfilter-cap sp))) (not (lits-ok (p/dwfilter-preds sp))))
+             (quit (p/DW_ERR_INVALID_ARG) c))
+            ((fx= cm 2) (quit (p/DW_ERR_UNSUPPORTED) c))
+            ((not (p/dw-bool cm)) (quit (p/DW_ERR_INVALID_ARG) c))
+            ((dweng-poisoned e) (quit (p/DW_ERR_POISONED) c))
+            ((not (fx= (out-col-rc e out 4) 0)) (quit (out-col-rc e out 4) c))
+            ((not (fx= (preds-rc e (p/dwfilter-preds sp) n out) 0)) (quit (preds-rc e (p/dwfilter-preds sp) n out) c))
+            (t
+             (let ((d (enter c)))
+               (if (not (fine d))
+                 (settle d)
+                 (let ((x (filter-run sp want (p/dw-fix n) d)))
+                   (if (or (not (fine x)) (not (fx= (dwcx-rc x) 0)))
+                     (settle x)
+                     (->> x (publish out 2 (count-of x) 0 -1) (measure want n (count-of x)) settle)))))))))
+
+  ;; ---- radix sort ----
+
+  ;; Stable passes over 8-bit digits from pass i on: tile histograms, their scan, and the scatter from the a to the b
+  ;; buffers.
+  (def- (radix w !e :where (DwDriver w !e)) ((i i64) (passes i64) (n i64) (ka int) (kb int) (va int) (vb int) (hist int)
+                                             (offs int) (c (DwCx w))) -> (DwCx w) !e
+    (if (or (fx>= i passes) (not (fine c)))
+      c
+      (let ((nt (blocks n 4096)) (sh (fx* i 8)))
+        (->> c (kern 12 nt (list ka n sh hist)) (kern 13 1 (list hist offs nt))
+             (kern 14 nt (list ka va kb vb offs n sh hist)) (radix (fx+ i 1) passes n kb ka vb va hist offs)))))
+  ;; Moves the rows with a null key to their end of the output and the others to the sort buffers. The value is the
+  ;; number of non-null keys.
+  (def- (sort-nulls w !e :where (DwDriver w !e)) ((sp p/DwSort) (n i64) (ka int) (kb int) (va int) (vflags int) (nn int)
+                                                  (c (DwCx w))) -> (DwCx w) !e
+    (let* ((e (dwcx-eng c)) (k (p/dwsort-key sp)) (v (p/dwsort-val sp)) (hv (fx= (p/dwsort-has-val sp) 1))
+           (g (blocks n 256)) (offs (+ kb (fx* (fx+ g 1) 8))) (fl (p/dwsort-flags sp)))
+      (->> c (kern 9 g (list (valid-at e k) n kb)) (scan kb offs 0 g 0 nn)
+           (kern 10 g
+                 (list (data-at e k) (valid-at e k) (if hv (data-at e v) 0) (if hv (nulls-at e v) 0) n
+                       (dwcol-dtype (col e k)) (if hv (p/dw-elem-bytes (dwcol-dtype (col e v))) 0) (p/dwsort-has-val sp) fl
+                       offs nn ka va (data-at e (p/dwsort-out-key sp)) (if hv (data-at e (p/dwsort-out-val sp)) 0) vflags))
+           (kern 11 (blocks (blocks n 32) 256) (list n nn fl (valid-at e (p/dwsort-out-key sp)))) (fetch 0 nn 8) sync
+           (peek 0 8))))
+  ;; Sorts nv keys and gathers keys and payload into the output columns.
+  (def- (sort-keys w !e :where (DwDriver w !e)) ((sp p/DwSort) (n i64) (nv i64) (ka int) (kb int) (va int) (vb int)
+                                                 (vflags int) (hist int) (c (DwCx w))) -> (DwCx w) !e
+    (let* ((e (dwcx-eng c)) (k (p/dwsort-key sp)) (v (p/dwsort-val sp)) (hv (fx= (p/dwsort-has-val sp) 1))
+           (dt (dwcol-dtype (col e k))) (fl (p/dwsort-flags sp))
+           (offs (+ hist (p/dw-align256 (* (p/dw-max 1 (blocks n 4096)) 1024)))))
+      (if (or (fx= nv 0) (not (fine c)))
+        c
+        (->> c (radix 0 (p/dw-elem-bytes dt) nv ka kb va vb hist offs)
+             (kern 15 (blocks nv 256)
+                   (list (data-at e k) (if hv (data-at e v) 0) (if hv (nulls-at e v) 0) va nv
+                         (if (fx= (fxand fl 8) 0) 0 (fx- n nv)) dt (if hv (p/dw-elem-bytes (dwcol-dtype (col e v))) 0)
+                         (p/dwsort-has-val sp) fl (data-at e (p/dwsort-out-key sp))
+                         (if hv (data-at e (p/dwsort-out-val sp)) 0) vflags))))))
+  ;; Runs the kernels of a sort of n > 0 rows.
+  (def- (sort-run w !e :where (DwDriver w !e)) ((sp p/DwSort) (n i64) (c (DwCx w))) -> (DwCx w) !e
+    (let* ((e (dwcx-eng c)) (k (p/dwsort-key sp)) (b8 (p/dw-align256 (* (p/dwcfg-rows (dweng-cfg e)) 8)))
+           (ka (region e 4)) (kb (+ ka b8)) (va (+ kb b8)) (vb (+ va b8)) (vflags (+ vb b8)) (nn (+ vflags b8))
+           (hist (+ nn 256)) (vnull (and (fx= (p/dwsort-has-val sp) 1) (fx= (dwcol-valid (col e (p/dwsort-val sp))) 1)))
+           (d (if (fx= (dwcol-valid (col e k)) 0)
+                (dwcx-with-val (kern 8 (blocks n 1024)
+                                     (list (data-at e k) n (dwcol-dtype (col e k)) (p/dwsort-flags sp) ka va nn) c)
+                               n)
+                (sort-nulls sp n ka kb va vflags nn c)))
+           (x (sort-keys sp n (p/dw-fix (vint d)) ka kb va vb vflags hist (plausible (vint d) n d))))
+      (if vnull (kern 16 (blocks (blocks n 32) 8) (list vflags (valid-at e (p/dwsort-out-val sp)) n) x) x)))
+  ;; Status of the payload columns of a sort.
+  (def- sort-val-rc ((e DwEng) (sp p/DwSort)) -> i64
+    (let ((v (p/dwsort-val sp)) (ov (p/dwsort-out-val sp)) (ok (p/dwsort-out-key sp)))
+      (cond ((fx= (p/dwsort-has-val sp) 0) 0)
+            ((or (not (has-rows e v (p/dwsort-n sp))) (fx= ov (p/dwsort-key sp)) (fx= ov v) (fx= ov ok) (fx= ok v))
+             (p/DW_ERR_INVALID_ARG))
+            (t (out-col-rc e ov (p/dw-elem-bytes (dwcol-dtype (col e v))))))))
+  ;; Status of a sort request.
+  (def- sort-rc ((e DwEng) (sp p/DwSort)) -> i64
+    (let ((k (p/dwsort-key sp)) (ok (p/dwsort-out-key sp)) (n (p/dwsort-n sp)))
+      (cond ((or (not (p/dw-bool (p/dwsort-has-val sp))) (not (p/dw-u32-ok (p/dwsort-flags sp)))) (p/DW_ERR_INVALID_ARG))
+            ((dweng-poisoned e) (p/DW_ERR_POISONED))
+            ((or (fx= ok k) (> n (p/dwcfg-rows (dweng-cfg e))) (not (has-rows e k n))) (p/DW_ERR_INVALID_ARG))
+            ((not (p/dw-rel-dtype (dwcol-dtype (col e k)))) (p/DW_ERR_UNSUPPORTED))
+            (t
+             (let* ((m (col e k)) (r0 (out-col-rc e ok (p/dw-elem-bytes (dwcol-dtype m))))
+                    (r1 (if (fx= r0 0) (sort-val-rc e sp) r0)))
+               (cond ((not (fx= r1 0)) r1)
+                     ((or (not (p/dw-sort-flags-ok (p/dwsort-flags sp) (dwcol-dtype m)))
+                          (and (not (= (dwcol-dict m) 0)) (fx= (dwcol-sorted m) 0)))
+                      (p/DW_ERR_INVALID_ARG))
+                     (t 0)))))))
+  ;; Stable sort of a column, with the payload column when has-val is 1. Nulls keep their order at one end.
+  (def (op-sort w !e :where (DwDriver w !e)) ((sp p/DwSort) (want bool) (c (DwCx w))) -> (DwCx w) !e
+    (let* ((e (dwcx-eng c)) (rc (sort-rc e sp)) (k (p/dwsort-key sp)) (v (p/dwsort-val sp)) (ok (p/dwsort-out-key sp))
+           (ov (p/dwsort-out-val sp)) (hv (fx= (p/dwsort-has-val sp) 1)) (n (p/dw-fix (p/dwsort-n sp))))
+      (if (not (fx= rc 0))
+        (quit rc c)
+        (let* ((d (enter c)))
+          (if (not (fine d))
+            (settle d)
+            (let* ((d1 (->> d (wait-reads (list k)) (wait-out ok)))
+                   (d2 (if hv (->> d1 (wait-reads (list v)) (wait-out ov)) d1)) (d3 (start want d2))
+                   (x (->> (if (fx= n 0) d3 (sort-run sp n d3)) (stop want) (mark-reads (list k)) (mark-out ok)))
+                   (y (sync (if hv (->> x (mark-reads (list v)) (mark-out ov)) x))))
+              (if (not (fine y))
+                (settle y)
+                (let ((z (publish ok (dwcol-dtype (col e k)) n (dwcol-valid (col e k)) k y)))
+                  (->> (if hv (publish ov (dwcol-dtype (col e v)) n (dwcol-valid (col e v)) v z) z) (measure want n n)
+                       settle)))))))))
+
+  ;; ---- hash join ----
+
+  ;; Hash table i.
+  (def- table ((e DwEng) (i i64)) -> DwHash (at (dweng-hashes e) i))
+  ;; Replaces hash table i.
+  (def- (put-table w) ((i i64) (h DwHash) (c (DwCx w))) -> (DwCx w)
+    (let ((e (dwcx-eng c))) (dwcx-with-eng c (dweng-with-hashes e (put (dweng-hashes e) i h)))))
+  ;; Addresses of the arrays of table i: bucket keys, bucket counts, bucket offsets and build rows.
+  (def- table-arrays ((e DwEng) (i i64)) -> (vec int)
+    (let* ((s (at (p/dwplan-slots (dweng-plan e)) i)) (keys (+ (region e 1) (dwhash-off (table e i))))
+           (counts (+ keys (p/dw-align256 (* s (p/dwcfg-key-bytes (dweng-cfg e)))))) (b4 (p/dw-align256 (* s 4))))
+      (vec keys counts (+ counts b4) (+ counts (* 2 b4)))))
+  ;; Hash capacity for n build rows: a power of two with a load of at most one half.
+  (def- hash-cap ((n i64)) -> i64 (p/dw-next-pow2 (p/dw-max 16 (fx* 2 n))))
+  ;; Status of a build request.
+  (def- build-rc ((e DwEng) (sp p/DwBuild)) -> i64
+    (let ((i (p/dwbuild-table sp)) (k (p/dwbuild-key sp)) (n (p/dwbuild-n sp)) (cfg (dweng-cfg e)))
+      (cond ((or (not (p/dw-bool (p/dwbuild-unique sp))) (not (p/dw-u32-ok (p/dwbuild-flags sp)))) (p/DW_ERR_INVALID_ARG))
+            ((dweng-poisoned e) (p/DW_ERR_POISONED))
+            ((or (fx< i 0) (fx>= i (p/dwcfg-tables cfg)) (not (has-rows e k n))) (p/DW_ERR_INVALID_ARG))
+            ((or (fx= (p/dw-build-rows cfg i) 0) (> n (p/dw-build-rows cfg i))) (p/DW_ERR_PLAN_INVALID))
+            ((not (fx= (p/dw-elem-bytes (dwcol-dtype (col e k))) (p/dwcfg-key-bytes cfg))) (p/DW_ERR_INVALID_ARG))
+            (t 0))))
+  ;; Inserts the build rows and lists them by bucket. A deterministic table that is not unique orders the rows of a
+  ;; bucket by row number with a radix sort over the slots.
+  (def- (build-rows w !e :where (DwDriver w !e)) ((sp p/DwBuild) (n i64) (cap i64) (c (DwCx w))) -> (DwCx w) !e
+    (let* ((e (dwcx-eng c)) (k (p/dwbuild-key sp)) (dt (dwcol-dtype (col e k))) (a (table-arrays e (p/dwbuild-table sp)))
+           (g (blocks n 256)) (slots (region e 4)) (cur (+ slots (p/dw-align256 (+ (* n 4) 256))))
+           (uq (p/dwbuild-unique sp))
+           (d (->> c
+                   (kern 18 g
+                         (list (data-at e k) (nulls-at e k) n dt (p/dw-elem-bytes dt) cap (dweng-seed e) uq (at a 0)
+                               (at a 1) slots (region e 3)))
+                   (scan (at a 1) (at a 2) cur (fx+ cap 1) 1 0))))
+      (if (or (fx= (fxand (p/dwbuild-flags sp) 1) 0) (fx= uq 1))
+        (kern 19 g (list slots n cur (at a 3)) d)
+        (let* ((k1 (+ cur (p/dw-align256 (* n 8)))) (v0 (+ k1 (p/dw-align256 (* n 8))))
+               (v1 (+ v0 (p/dw-align256 (* n 4)))) (hist (+ v1 (p/dw-align256 (* n 4)))))
+          (->> d (kern 20 g (list slots n cur v0))
+               (radix 0 4 n cur k1 v0 v1 hist (+ hist (p/dw-align256 (* (blocks n 4096) 1024))))
+               (kern 21 g (list cur v0 n (at a 3))))))))
+  ;; Reads an error word that a kernel set, copied to offset 0 of result buffer 0 by an earlier fetch. A nonzero word
+  ;; becomes the status and is cleared on the device. A failed clear stays a driver failure, which replaces that status and
+  ;; poisons the engine.
+  (def- (kernel-rc w !e :where (DwDriver w !e)) ((c (DwCx w))) -> (DwCx w) !e
+    (let* ((d (peek 0 4 c)) (err (p/dw-fix (vint d))))
+      (if (or (not (fine d)) (fx= err 0)) d (quit err (clear (err-word (dwcx-eng d)) 4 d)))))
+  ;; Builds hash table `table` from a key column. The table stays invalid when a key repeats in a unique build (rc 7).
+  (def (op-build w !e :where (DwDriver w !e)) ((sp p/DwBuild) (want bool) (c (DwCx w))) -> (DwCx w) !e
+    (let* ((e (dwcx-eng c)) (rc (build-rc e sp)) (i (p/dwbuild-table sp)) (k (p/dwbuild-key sp)))
+      (if (not (fx= rc 0))
+        (quit rc c)
+        (let* ((d0 (enter c)) (h0 (table e i)) (h (dwhash-with-gen (dwhash-with-ready h0 0) (fx+ (dwhash-gen h0) 1)))
+               (n (p/dw-fix (p/dwbuild-n sp))) (cap (hash-cap n)) (sc (dweng-sc e)) (a (table-arrays e i)) (m (col e k))
+               (uq (p/dwbuild-unique sp)) (kb (p/dw-elem-bytes (dwcol-dtype m))))
+          (cond ((not (fine d0)) (settle d0))
+                ((> (+ cap 1) (at (p/dwplan-slots (dweng-plan e)) i))
+                 (settle (quit (p/DW_ERR_PLAN_INVALID) (put-table i h d0))))
+                (t
+                 (let* ((d (->> (put-table i h d0) (wait-reads (list k)) (wait-all sc (dwhash-fence h))
+                                (clear (err-word e) 4) (start want)
+                                (kern 17 (blocks (fx+ cap 1) 256) (list (at a 0) (at a 1) (fx+ cap 1) kb))))
+                        (x (->> (if (fx= n 0) d (build-rows sp n cap d)) (stop want) (fetch 0 (err-word e) 4)
+                                (mark-reads (list k)) (mark-write sc (dwhash-fence h)) sync kernel-rc)))
+                   (if (or (not (fine x)) (not (fx= (dwcx-rc x) 0)))
+                     (settle x)
+                     (->> x
+                          (put-table i
+                                     (make-dwhash 1 uq (if (or (fx= uq 1) (fx= (fxand (p/dwbuild-flags sp) 1) 1)) 1 0)
+                                                  (dwcol-dtype m) k n cap (dwhash-gen h) (dwcol-gen m) (dwcol-dict m)
+                                                  (dwhash-off h) (dwhash-fence h)))
+                          (measure want n 0) settle)))))))))
+
+  ;; Status of a probe request. The table must come from the current contents of its build column and share type and
+  ;; dictionary with the probe column.
+  (def- probe-rc ((e DwEng) (sp p/DwProbe)) -> i64
+    (let* ((i (p/dwprobe-table sp)) (k (p/dwprobe-key sp)) (op (p/dwprobe-out-probe sp)) (ob (p/dwprobe-out-build sp))
+           (mode (p/dwprobe-mode sp)) (both (fx<= mode 1)))
+      (cond ((or (fx< mode 0) (fx> mode 3) (not (p/dw-u32-ok (p/dwprobe-flags sp))) (not (p/dw-u64-ok (p/dwprobe-cap sp))))
+             (p/DW_ERR_INVALID_ARG))
+            ((dweng-poisoned e) (p/DW_ERR_POISONED))
+            ((not (fx= (out-col-rc e op 4) 0)) (out-col-rc e op 4))
+            ((and both (not (fx= (out-col-rc e ob 4) 0))) (out-col-rc e ob 4))
+            ((or (fx< i 0) (fx>= i (p/dwcfg-tables (dweng-cfg e))) (not (has-rows e k (p/dwprobe-n sp))))
+             (p/DW_ERR_INVALID_ARG))
+            (t
+             (let ((h (table e i)) (m (col e k)))
+               (if (or (fx= (dwhash-ready h) 0) (not (fx= (dwhash-col-gen h) (dwcol-gen (col e (dwhash-col h)))))
+                       (not (fx= (dwcol-dtype m) (dwhash-dtype h)))
+                       (not (p/dw-join-dicts-ok (dwcol-dict m) (dwhash-dict h)))
+                       (and (fx= (fxand (p/dwprobe-flags sp) 1) 1) (fx= (dwhash-ordered h) 0) both) (fx= op k)
+                       (and both (or (fx= ob k) (fx= ob op))))
+                 (p/DW_ERR_INVALID_ARG)
+                 0))))))
+  ;; Most rows that a probe of n rows can give: one for each probe row in a semi or anti join and with unique build keys,
+  ;; else one for each pair (an outer join keeps a probe row without a match). In a table without rows nothing matches, so an
+  ;; inner or semi join gives no row, and an outer or anti join gives each probe row once.
+  (def- probe-limit ((h DwHash) (mode i64) (n i64)) -> int
+    (cond ((and (fx= (dwhash-n h) 0) (or (fx= mode 0) (fx= mode 2))) 0)
+          ((or (fx> mode 1) (fx= (dwhash-unique h) 1)) n)
+          (t (* n (p/dw-max 1 (dwhash-n h))))))
+  ;; Counts the matches of each probe row, scans the counts and writes the pairs. An impossible total or one over cap (rc
+  ;; 6) ends here before any write.
+  (def- (probe-run w !e :where (DwDriver w !e)) ((sp p/DwProbe) (n i64) (c (DwCx w))) -> (DwCx w) !e
+    (let* ((e (dwcx-eng c)) (i (p/dwprobe-table sp)) (k (p/dwprobe-key sp)) (h (table e i)) (a (table-arrays e i))
+           (mode (p/dwprobe-mode sp)) (g (blocks n 256)) (counts (region e 4))
+           (offs (+ counts (p/dw-align256 (* (+ n 1) 4)))) (total (+ offs (fx* n 8)))
+           (rows (p/dwcfg-rows (dweng-cfg e)))
+           (key (list (data-at e k) (nulls-at e k) n (dwhash-dtype h) (p/dw-elem-bytes (dwhash-dtype h)) (dwhash-cap h)
+                      (dweng-seed e) mode (at a 0) (at a 1)))
+           (a0 (->> c (kern 22 g (append key (list counts))) (scan counts offs 0 n 2 total) (fetch 0 total 8) sync
+                    (peek 0 8)))
+           (m (vint a0)) (d (plausible m (probe-limit h mode n) a0)) (ob (p/dwprobe-out-build sp))
+           (valid (if (and (fx= mode 1) (> m 0)) (valid-at e ob) 0)))
+      (if (and (fine d) (> m (if (< (p/dwprobe-cap sp) rows) (p/dwprobe-cap sp) rows)))
+        (quit (p/DW_ERR_OUT_CAPACITY) (give m d))
+        (->> (if (= valid 0) d (clear valid (p/dw-bitmap-bytes (p/dw-fix m)) d))
+             (kern 23 g
+                   (append key
+                           (list (at a 2) (at a 3) offs (data-at e (p/dwprobe-out-probe sp))
+                                 (if (fx<= mode 1) (data-at e ob) 0) valid)))
+             (give m)))))
+  ;; Probes a hash table and writes the matching probe and build row numbers. The reply value is the match count, also
+  ;; when it does not fit (rc 6). Semi and anti joins write only the probe rows; an outer join marks missing build rows
+  ;; in the bitmap.
+  (def (op-probe w !e :where (DwDriver w !e)) ((sp p/DwProbe) (want bool) (c (DwCx w))) -> (DwCx w) !e
+    (let* ((e (dwcx-eng c)) (rc (probe-rc e sp)))
+      (if (not (fx= rc 0))
+        (quit rc c)
+        (let* ((d0 (enter c)) (k (p/dwprobe-key sp)) (op (p/dwprobe-out-probe sp)) (ob (p/dwprobe-out-build sp))
+               (both (fx<= (p/dwprobe-mode sp) 1)) (sc (dweng-sc e)) (hf (dwhash-fence (table e (p/dwprobe-table sp))))
+               (n (p/dw-fix (p/dwprobe-n sp))))
+          (if (not (fine d0))
+            (settle d0)
+            (let* ((d1 (->> d0 (wait-write sc hf) (wait-reads (list k)) (wait-out op)))
+                   (d (start want (if both (wait-out ob d1) d1))) (x (if (fx= n 0) (give 0 d) (probe-run sp n d))))
+              (if (or (not (fine x)) (not (fx= (dwcx-rc x) 0)))
+                (settle x)
+                (let* ((y (->> x (stop want) (mark-read sc hf) (mark-reads (list k)) (mark-out op)))
+                       (z (sync (if both (mark-out ob y) y))) (m (count-of z)))
+                  (if (not (fine z))
+                    (settle z)
+                    (let ((u (publish op 2 m 0 -1 z)))
+                      (->> (if both (publish ob 2 m (if (fx= (p/dwprobe-mode sp) 1) 1 0) -1 u) u) (measure want n m)
+                           settle)))))))))))
+
+  ;; ---- hash group-by ----
+
+  ;; True when column i receives an aggregate.
+  (def- agg-out-p ((as (list p/DwAggCol)) (i i64)) -> bool
+    (and as (or (fx= (p/dwaggcol-out (car as)) i) (agg-out-p (cdr as) i))))
+  ;; Input dtype of an aggregate; COUNT(*) reads none and reports I64.
+  (def- agg-dtype ((e DwEng) (a p/DwAggCol)) -> i64
+    (if (fx= (p/dwaggcol-op a) 0) 3 (dwcol-dtype (col e (p/dwaggcol-val a)))))
+  ;; Status of the aggregates as; all holds every aggregate and seen the ones before as.
+  (def- aggs-rc ((e DwEng) (sp p/DwAgg) (as (list p/DwAggCol)) (seen (list p/DwAggCol))) -> i64
+    (if (null as)
+      0
+      (let* ((a (car as)) (op (p/dwaggcol-op a)) (out (p/dwaggcol-out a)) (v (p/dwaggcol-val a)) (rc (out-col-rc e out 8))
+             (ok (p/dwagg-out-key sp)))
+        (cond ((or (fx< op 0) (fx> op 5)) (p/DW_ERR_INVALID_ARG))
+              ((not (fx= rc 0)) rc)
+              ((or (fx= out (p/dwagg-key sp)) (fx= out ok) (agg-out-p seen out)) (p/DW_ERR_INVALID_ARG))
+              ((fx= op 0) (aggs-rc e sp (cdr as) (cons a seen)))
+              ((or (fx= v ok) (agg-out-p (p/dwagg-aggs sp) v) (not (has-rows e v (p/dwagg-n sp)))) (p/DW_ERR_INVALID_ARG))
+              ((and (fx> op 1) (not (member (dwcol-dtype (col e v)) (list 1 3 5 6)))) (p/DW_ERR_UNSUPPORTED))
+              (t (aggs-rc e sp (cdr as) (cons a seen)))))))
+  ;; Status of a group-by request.
+  (def- agg-rc ((e DwEng) (sp p/DwAgg)) -> i64
+    (let ((na (len (p/dwagg-aggs sp))) (k (p/dwagg-key sp)) (ok (p/dwagg-out-key sp)))
+      (cond ((or (fx= na 0) (fx> na 8) (not (p/dw-bool (p/dwagg-nan sp))) (not (p/dw-u32-ok (p/dwagg-flags sp)))
+                 (not (p/dw-u64-ok (p/dwagg-cap sp))))
+             (p/DW_ERR_INVALID_ARG))
+            ((fx= (fxand (p/dwagg-flags sp) 1) 1) (p/DW_ERR_UNSUPPORTED))
+            ((dweng-poisoned e) (p/DW_ERR_POISONED))
+            ((or (fx= ok k) (not (has-rows e k (p/dwagg-n sp)))) (p/DW_ERR_INVALID_ARG))
+            (t
+             (let* ((eb (p/dw-elem-bytes (dwcol-dtype (col e k)))) (rc (out-col-rc e ok eb)))
+               (cond ((not (or (fx= eb 4) (fx= eb 8))) (p/DW_ERR_UNSUPPORTED))
+                     ((fx= rc 0) (aggs-rc e sp (p/dwagg-aggs sp) nil))
+                     (t rc)))))))
+  ;; Per-aggregate fields of the input argument block from entry i on.
+  (def- agg-in-fields ((e DwEng) (as (list p/DwAggCol)) (i i64)) -> (list (pair i64 p/DwArg))
+    (if (null as)
+      nil
+      (let* ((a (car as)) (v (p/dwaggcol-val a)) (star (fx= (p/dwaggcol-op a) 0)) (o8 (fx* i 8)) (o4 (fx* i 4)))
+        (append (list (cons (fx+ 32 o8) (p/A64 (if star 0 (data-at e v))))
+                      (cons (fx+ 96 o8) (p/A64 (if star 0 (nulls-at e v)))) (cons (fx+ 160 o4) (p/A32 (agg-dtype e a)))
+                      (cons (fx+ 192 o4) (p/A32 (p/dwaggcol-op a))))
+                (agg-in-fields e (cdr as) (fx+ i 1))))))
+  ;; Per-aggregate fields of the output argument block from entry i on: operators, dtypes, value and bitmap addresses.
+  (def- agg-out-fields ((e DwEng) (as (list p/DwAggCol)) (i i64)) -> (list (pair i64 p/DwArg))
+    (if (null as)
+      nil
+      (let* ((a (car as)) (out (p/dwaggcol-out a)) (o8 (fx* i 8)) (o4 (fx* i 4)))
+        (append (list (cons o4 (p/A32 (p/dwaggcol-op a))) (cons (fx+ 32 o4) (p/A32 (agg-dtype e a)))
+                      (cons (fx+ 256 o8) (p/A64 (data-at e out))) (cons (fx+ 384 o8) (p/A64 (valid-at e out))))
+                (agg-out-fields e (cdr as) (fx+ i 1))))))
+  ;; Orders the compute stream after earlier uses of the aggregate columns.
+  (def- (agg-waits w !e :where (DwDriver w !e)) ((as (list p/DwAggCol)) (c (DwCx w))) -> (DwCx w) !e
+    (if (null as)
+      c
+      (let ((a (car as)))
+        (->> (if (fx= (p/dwaggcol-op a) 0) c (wait-reads (list (p/dwaggcol-val a)) c)) (wait-out (p/dwaggcol-out a))
+             (agg-waits (cdr as))))))
+  ;; Records the uses of the aggregate columns.
+  (def- (agg-marks w !e :where (DwDriver w !e)) ((as (list p/DwAggCol)) (c (DwCx w))) -> (DwCx w) !e
+    (if (null as)
+      c
+      (let ((a (car as)))
+        (->> (if (fx= (p/dwaggcol-op a) 0) c (mark-reads (list (p/dwaggcol-val a)) c)) (mark-out (p/dwaggcol-out a))
+             (agg-marks (cdr as))))))
+  ;; Clears the bitmaps of the aggregate columns.
+  (def- (agg-clear w !e :where (DwDriver w !e)) ((as (list p/DwAggCol)) (n int) (c (DwCx w))) -> (DwCx w) !e
+    (if (null as) c (agg-clear (cdr as) n (clear (valid-at (dwcx-eng c) (p/dwaggcol-out (car as))) n c))))
+  ;; Publishes the aggregate columns: counts and integer results are I64, averages and float results F64. e0 is the
+  ;; engine before the operator, whose input dtypes decide.
+  (def- (agg-publish w) ((e0 DwEng) (as (list p/DwAggCol)) (n i64) (c (DwCx w))) -> (DwCx w)
+    (if (null as)
+      c
+      (let* ((a (car as)) (op (p/dwaggcol-op a)) (dt (agg-dtype e0 a)))
+        (agg-publish e0 (cdr as) n
+                     (publish (p/dwaggcol-out a) (if (and (fx> op 1) (or (fx= op 5) (fx= dt 5) (fx= dt 6))) 6 3) n 1 -1
+                              c)))))
+  ;; Fills the table: clears it and the slot of the null key, aggregates, then counts the groups and checks them against
+  ;; cap. The error word and the group count end up in result buffer 0.
+  (def- (agg-fill w !e :where (DwDriver w !e)) ((sp p/DwAgg) (want bool) (n i64) (cap i64) (c (DwCx w))) -> (DwCx w) !e
+    (let* ((e (dwcx-eng c)) (sc (dweng-sc e)) (r3 (region e 3)) (args (+ r3 528)) (null-slot (+ r3 16)) (slots (region e 4))
+           (as (p/dwagg-aggs sp)) (na (len as)) (k (p/dwagg-key sp)) (dt (dwcol-dtype (col e k))) (kb (p/dw-elem-bytes dt))
+           (ops (+ slots (p/dw-align256 (* (+ cap 1) 224)))) (total (+ ops 128)) (rows (p/dwcfg-rows (dweng-cfg e)))
+           (small (and (fx= na 1) (fx<= cap 256))) (gs (p/dw-min 512 (blocks (fx+ cap 2) 256)))
+           (d (->> c (drv (PinFill (pin e 0) 0 224)) (drv (PinFill (pin e 1) 0 448))
+                   (drv (PinArgs (pin e 0)
+                                 (append (list (cons 0 (p/A64 (data-at e k))) (cons 8 (p/A64 (nulls-at e k)))
+                                               (cons 16 (p/A32 dt)) (cons 20 (p/A32 kb)) (cons 24 (p/A32 na))
+                                               (cons 28 (p/A32 (p/dwagg-nan sp))))
+                                         (agg-in-fields e as 0))))
+                   (drv (PinArgs (pin e 1) (agg-out-fields e as 0))) (drv (CuHtoD args (pin e 0) 224 sc))
+                   (drv (CuHtoD ops (pin e 1) 448 sc)) (clear (err-word e) 4) (start want)
+                   (kern 24 (blocks (fx+ cap 1) 256) (list slots (fx+ cap 1) kb na ops (+ ops 32)))
+                   (launch 24 1 1 1 0 sc (list null-slot 1 kb na ops (+ ops 32)))))
+           (x (if (fx= n 0)
+                d
+                (launch 25 (if small (p/dw-min 2048 (blocks n 1024)) (blocks n 256)) 1 256 (if small 6168 0) sc
+                        (list args n cap (dweng-seed e) slots null-slot r3) d))))
+      (->> x (clear total 16) (kern 26 gs (list slots cap null-slot na ops (+ ops 32) r3 total))
+           (launch 3 1 1 1 0 sc (list total (if (< (p/dwagg-cap sp) rows) (p/dwagg-cap sp) rows) r3))
+           (fetch 0 (err-word e) 4) (fetch 8 total 8) sync)))
+  ;; Writes ng groups from the filled table to the output columns.
+  (def- (agg-emit w !e :where (DwDriver w !e)) ((sp p/DwAgg) (want bool) (cap i64) (ng i64) (c (DwCx w))) -> (DwCx w) !e
+    (let* ((e (dwcx-eng c)) (as (p/dwagg-aggs sp)) (k (p/dwagg-key sp)) (ok (p/dwagg-out-key sp)) (slots (region e 4))
+           (vb (p/dw-bitmap-bytes ng)) (ops (+ slots (p/dw-align256 (* (+ cap 1) 224)))))
+      (->> c (clear (valid-at e ok) vb) (agg-clear as vb)
+           (kern 27 (p/dw-min 512 (blocks (fx+ cap 2) 256))
+                 (list slots cap (+ (region e 3) 16) (p/dw-elem-bytes (dwcol-dtype (col e k))) (len as) (p/dwagg-nan sp) ops
+                       (+ ops 32) (+ ops 136) (data-at e ok) (valid-at e ok) (+ ops 256) (+ ops 384)))
+           (stop want) (mark-reads (list k)) (mark-out ok) (agg-marks as) sync)))
+  ;; Groups n rows by a 4- or 8-byte key. The reply value is the group count, also when a kernel rejects the result (rc
+  ;; 6 for too many groups, rc 8 for a full table or an integer overflow).
+  (def (op-groupby w !e :where (DwDriver w !e)) ((sp p/DwAgg) (want bool) (c (DwCx w))) -> (DwCx w) !e
+    (let* ((e (dwcx-eng c)) (rc (agg-rc e sp)) (k (p/dwagg-key sp)) (ok (p/dwagg-out-key sp)) (as (p/dwagg-aggs sp)))
+      (if (not (fx= rc 0))
+        (quit rc c)
+        (let* ((d (enter c)) (n (p/dw-fix (p/dwagg-n sp))) (cap (hash-cap (p/dwcfg-groups (dweng-cfg e)))))
+          (if (not (fine d))
+            (settle d)
+            (let* ((x (->> d (wait-reads (list k)) (wait-out ok) (agg-waits as) (agg-fill sp want n cap) (peek 8 8)))
+                   (ng (vint x)) (y (kernel-rc (plausible ng n (give ng x)))))
+              (if (or (not (fine y)) (not (fx= (dwcx-rc y) 0)))
+                (settle y)
+                (let ((z (agg-emit sp want cap (p/dw-fix ng) y)))
+                  (if (not (fine z))
+                    (settle z)
+                    (->> z (publish ok (dwcol-dtype (col e k)) (p/dw-fix ng) 1 k) (agg-publish e as (p/dw-fix ng))
+                         (measure want n ng) settle))))))))))
+
+  ;; ---- fused queries ----
+
+  ;; True when the columns is hold n rows of the dtypes dts and none of them is out.
+  (def- q6-cols-ok ((e DwEng) (is (list i64)) (dts (list i64)) (n int) (out i64)) -> bool
+    (or (null dts)
+        (and is (has-rows e (car is) n) (not (fx= (car is) out)) (fx= (dwcol-dtype (col e (car is))) (car dts))
+             (q6-cols-ok e (cdr is) (cdr dts) n out))))
+  ;; Status of a fused query; only TPC-H Q6 has kernels.
+  (def- query-rc ((e DwEng) (sp p/DwQuery)) -> i64
+    (let ((out (list-head-or (p/dwquery-outs sp) -1)))
+      (cond ((dweng-poisoned e) (p/DW_ERR_POISONED))
+            ((not (fx= (p/dwquery-id sp) 1)) (p/DW_ERR_UNSUPPORTED))
+            ((not (p/dw-u64-ok (p/dwquery-cap sp))) (p/DW_ERR_INVALID_ARG))
+            ((fx< (p/dwcfg-rows (dweng-cfg e)) 1) (p/DW_ERR_PLAN_INVALID))
+            ((< (p/dwquery-cap sp) 1) (p/DW_ERR_OUT_CAPACITY))
+            ((not (fx= (out-col-rc e out 8) 0)) (out-col-rc e out 8))
+            ((q6-cols-ok e (p/dwquery-ins sp) (list 1 6 6 6) (p/dwquery-n sp) out) 0)
+            (t (p/DW_ERR_INVALID_ARG)))))
+  ;; Address and bitmap of each of the four input columns.
+  (def- q6-args ((e DwEng) (is (list i64))) -> (list int)
+    (if (null is) nil (cons (data-at e (car is)) (cons (nulls-at e (car is)) (q6-args e (cdr is))))))
+  ;; Runs TPC-H Q6: partial sums on two blocks per processor, then one final sum. Writes one double to the first output
+  ;; column.
+  (def (op-query w !e :where (DwDriver w !e)) ((sp p/DwQuery) (want bool) (c (DwCx w))) -> (DwCx w) !e
+    (let* ((e (dwcx-eng c)) (rc (query-rc e sp)))
+      (if (not (fx= rc 0))
+        (quit rc c)
+        (let* ((d (enter c)) (is (take-n 4 (p/dwquery-ins sp))) (out (car (p/dwquery-outs sp)))
+               (n (p/dw-fix (p/dwquery-n sp))) (parts (region e 4)) (g (p/dw-min 512 (p/dw-max 1 (fx* 2 (dweng-sms e))))))
+          (if (not (fine d))
+            (settle d)
+            (let ((x (->> d (wait-reads is) (wait-out out) (start want) (kern 28 g (append (q6-args e is) (list n parts)))
+                          (kern 29 1 (list parts g (data-at e out))) (stop want) (mark-reads is) (mark-out out) sync)))
+              (if (fine x) (->> x (publish out 6 1 0 -1) (give 1) (measure want n 1) settle) (settle x))))))))
+  ;; First n elements of a list.
+  (def- take-n ((n i64) (xs (list i64))) -> (list i64)
+    (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (take-n (fx- n 1) (cdr xs)))))
+
+  ;; ---- vector uploads ----
+
+  ;; Vector state of the engine.
+  (def- vecs ((e DwEng)) -> DwVec (dweng-vec-state e))
+  ;; Replaces the vector state.
+  (def- (put-vecs w) ((v DwVec) (c (DwCx w))) -> (DwCx w) (dwcx-with-eng c (dweng-with-vec-state (dwcx-eng c) v)))
+  ;; Elements of a stored vector row: rows are padded to 16 bytes.
+  (def- row-pad ((dim i64) (dt i64)) -> i64 (p/dw-align dim (fx/ 16 (p/dw-elem-bytes dt))))
+  ;; Uploads the f32 scales of rows done to n-1 through input buffer 0: one for each row, one for all rows, or 1.0 when
+  ;; scales is nil.
+  (def- (put-scales w !e :where (DwDriver w !e)) ((dst int) (scales (? u8-vec)) (done i64) (n i64) (c (DwCx w)))
+    -> (DwCx w) !e
+    (if (or (fx>= done n) (not (fine c)))
+      c
+      (let* ((e (dwcx-eng c)) (m (p/dw-min (fx- n done) (p/dw-fix (/ (p/dw-staging-bytes (dweng-cfg e)) 4)))) (b (pin e 0)))
+        (->> c
+             (drv (cond ((null scales) (PinSplat b 1065353216 m))
+                        ((fx= (len scales) 4) (PinSplat b (u8-vec-u32-at scales 0) m))
+                        (t (PinStore b scales (fx* done 4) (fx* m 4)))))
+             (drv (CuHtoD (+ dst (fx* done 4)) b (fx* m 4) (dweng-sh e))) (drv (CuStreamSync (dweng-sh e)))
+             (put-scales dst scales (fx+ done m) n)))))
+  ;; Vector state while an upload runs: new queries drop the query flags; a new base also drops the index and the graph.
+  (def- drop-vecs ((v DwVec) (q bool)) -> DwVec
+    (if q
+      (dwvec-with-qgen (dwvec-with-rq-ok (dwvec-with-q-ok v 0) 0) (fx+ (dwvec-qgen v) 1))
+      (dwvec-with-bgen (dwvec-with-g-ok (dwvec-with-i-ok (dwvec-with-rb-ok (dwvec-with-b-ok v 0) 0) 0) 0)
+                       (fx+ (dwvec-bgen v) 1))))
+  ;; Copies n vectors to the device, pads the rows with zeros, stores the scales and computes the norms.
+  (def- (vec-load w !e :where (DwDriver w !e)) ((q bool) (src u8-vec) (n i64) (dim i64) (stride i64) (scales (? u8-vec))
+                                                (c (DwCx w))) -> (DwCx w) !e
+    (let* ((e (dwcx-eng c)) (o (if q 0 7)) (dt (p/dwcfg-vec-dtype (dweng-cfg e))) (eb (p/dw-elem-bytes dt))
+           (pad (row-pad dim dt)) (sh (dweng-sh e)) (dst (arr e o)) (rb (fx* pad eb)))
+      (if (fx= n 0)
+        c
+        (->> c (drv (CuMemset dst 0 (fx* n rb) sh))
+             (drv (if (and (fx= pad stride) (fx= pad dim))
+                    (CuHtoDVec dst src (fx* n rb) sh)
+                    (CuHtoD2D dst rb src (fx* stride eb) (fx* dim eb) n sh)))
+             (put-scales (arr e (fx+ o 3)) scales 0 n)
+             (launch 4 (blocks n 8) 1 256 0 sh
+                     (list dst (arr e (fx+ o 3)) (arr e (fx+ o 2)) (arr e (fx+ o 4)) n dim pad dt))))))
+  ;; Status of a vector upload. I8 and FP8 need one scale or one for each row; the other dtypes take none.
+  (def- upload-rc ((e DwEng) (q bool) (src u8-vec) (n i64) (dim i64) (stride i64) (dt i64) (scales (? u8-vec))) -> i64
+    (let* ((cfg (dweng-cfg e)) (cap (if q (p/dwcfg-queries cfg) (p/dwcfg-vec-n cfg))) (scaled (or (fx= dt 9) (fx= dt 11)))
+           (ns (if (null scales) 0 (len scales))))
+      (cond ((or (fx= (p/dwcfg-vec-dtype cfg) 0) (not (fx= dt (p/dwcfg-vec-dtype cfg))) (fx< dim 1)
+                 (fx> dim (p/dwcfg-vec-d cfg)) (fx< stride dim) (not (p/dw-u32-ok stride)) (fx= cap 0) (fx< n 0) (fx> n cap)
+                 (not (p/dw-rows-fit (len src) n stride (p/dw-elem-bytes dt))) (and (not scaled) (not (null scales)))
+                 (and scaled (fx> n 0)
+                      (or (null scales) (not (or (fx= ns 4) (fx= ns (fx* n 4))))
+                          (not (p/dw-scales-ok scales 0 (fx/ ns 4)))))
+                 (not (p/dw-elems-ok src n dim stride dt)))
+             (p/DW_ERR_INVALID_ARG))
+            ((dweng-poisoned e) (p/DW_ERR_POISONED))
+            (t 0))))
+  ;; Uploads n base vectors (q nil) or queries (q t) of dim elements, stride elements apart, with their scales.
+  (def (op-vec-upload w !e :where (DwDriver w !e)) ((q bool) (src u8-vec) (n i64) (dim i64) (stride i64) (dt i64)
+                                                    (scales (? u8-vec)) (c (DwCx w))) -> (DwCx w) !e
+    (let* ((e (dwcx-eng c)) (rc (upload-rc e q src n dim stride dt scales)) (v0 (vecs e))
+           (f (if q (dwvec-qf v0) (dwvec-bf v0))) (sh (dweng-sh e)))
+      (if (not (fx= rc 0))
+        (quit rc c)
+        (let ((d (enter c)))
+          (if (not (fine d))
+            (settle d)
+            (let ((x (->> (put-vecs (drop-vecs v0 q) d) (wait-all sh f)
+                          (vec-load q src n dim stride (if (fx= n 0) nil scales)) (mark-write sh f)
+                          (always (CuStreamSync sh)) settle)))
+              (if (not (fine x))
+                x
+                (let ((v (vecs (dwcx-eng x))))
+                  (put-vecs (if q
+                              (dwvec-with-qd (dwvec-with-qn (dwvec-with-q-ok v 1) n) dim)
+                              (dwvec-with-bd (dwvec-with-bn (dwvec-with-b-ok v 1) n) dim))
+                            x)))))))))
+  ;; Uploads the FP32 copy that reranking reads. It must have the shape of the current base vectors (q nil) or queries
+  ;; (q t).
+  (def (op-vec-upload-fp32 w !e :where (DwDriver w !e)) ((q bool) (src u8-vec) (n i64) (dim i64) (stride i64) (c (DwCx w)))
+    -> (DwCx w) !e
+    (let* ((e (dwcx-eng c)) (v (vecs e)) (f (if q (dwvec-qf v) (dwvec-bf v))) (sh (dweng-sh e)) (dst (arr e (if q 1 8)))
+           (row (fx* (p/dw-align (p/dw-max dim 0) 4) 4)))
+      (cond ((or (fx= (p/dwcfg-rerank (dweng-cfg e)) 0) (fx< n 0) (fx< stride dim) (not (p/dw-u32-ok stride))
+                 (not (p/dw-rows-fit (len src) n stride 4)))
+             (quit (p/DW_ERR_INVALID_ARG) c))
+            ((dweng-poisoned e) (quit (p/DW_ERR_POISONED) c))
+            ((or (fx= (if q (dwvec-q-ok v) (dwvec-b-ok v)) 0) (not (fx= n (if q (dwvec-qn v) (dwvec-bn v))))
+                 (not (fx= dim (if q (dwvec-qd v) (dwvec-bd v))))
+                 (and (not (fx= (p/dwcfg-vec-dtype (dweng-cfg e)) 5)) (not (p/dw-f32-finite src n dim stride))))
+             (quit (p/DW_ERR_INVALID_ARG) c))
+            (t
+             (let ((d (enter c)))
+               (if (not (fine d))
+                 (settle d)
+                 (let* ((d1 (wait-all sh f d))
+                        (d2 (if (fx= n 0)
+                              d1
+                              (->> d1 (drv (CuMemset dst 0 (fx* n row) sh))
+                                   (drv (CuHtoD2D dst row src (fx* stride 4) (fx* dim 4) n sh)))))
+                        (x (->> d2 (mark-write sh f) (always (CuStreamSync sh)) settle)))
+                   (if (not (fine x))
+                     x
+                     (put-vecs (if q
+                                 (dwvec-with-rq-gen (dwvec-with-rq-ok v 1) (dwvec-qgen v))
+                                 (dwvec-with-rb-gen (dwvec-with-rb-ok v 1) (dwvec-bgen v)))
+                               x)))))))))
+  ;; Downloads the scores and ids of the last search. The caps are element counts of the caller's buffers.
+  (def (op-vec-results w !e :where (DwDriver w !e)) ((dist-cap int) (id-cap int) (c (DwCx w))) -> (DwCx w) !e
+    (let* ((e (dwcx-eng c)) (v (vecs e)) (n (fx* (dwvec-rq v) (dwvec-rk v))) (sd (dweng-sd e)))
+      (cond ((dweng-poisoned e) (quit (p/DW_ERR_POISONED) c))
+            ((fx= (dwvec-r-ok v) 0) (quit (p/DW_ERR_INVALID_ARG) c))
+            ((or (< dist-cap n) (< id-cap n)) (quit (p/DW_ERR_OUT_CAPACITY) c))
+            (t
+             (let ((d (enter c)))
+               (if (not (fine d))
+                 (settle d)
+                 (let* ((x (->> d (wait-write sd (dwvec-rf v)) (drv (CuDtoHVec (arr e 5) (fx* n 4) sd))))
+                        (dists (dwcx-val x)) (y (drv (CuDtoHVec (arr e 6) (fx* n 4) sd) x)) (ids (dwcx-val y))
+                        (z (->> y (mark-read sd (dwvec-rf v)) (always (CuStreamSync sd)) settle)))
+                   (if (fine z) (give (make-dwhits dists ids (dwvec-rq v) (dwvec-rk v)) z) z))))))))
+
+  ;; ---- vector search ----
+
+  ;; True when a search of q queries and k results fits the loaded base and queries of dim elements.
+  (def- search-ok ((e DwEng) (q i64) (dim i64) (k i64)) -> bool
+    (let ((v (vecs e)))
+      (and (fx= (dwvec-b-ok v) 1) (fx= (dwvec-q-ok v) 1) (fx= (dwvec-bd v) (dwvec-qd v)) (fx= dim (dwvec-bd v)) (fx>= q 1)
+           (fx<= q (dwvec-qn v)) (fx>= k 1) (fx<= k (p/dwcfg-k (dweng-cfg e))))))
+  ;; True when the FP32 vectors for reranking exist and belong to the current base and queries. FP32 engines rerank on
+  ;; the vectors themselves.
+  (def- rerank-ready ((e DwEng)) -> bool
+    (let ((v (vecs e)))
+      (or (fx= (p/dwcfg-vec-dtype (dweng-cfg e)) 5)
+          (and (fx= (dwvec-rb-ok v) 1) (fx= (dwvec-rb-gen v) (dwvec-bgen v)) (fx= (dwvec-rq-ok v) 1)
+               (fx= (dwvec-rq-gen v) (dwvec-qgen v))))))
+  ;; Reranks r candidates of each of nq queries from q0 on in FP32 and stores the best k.
+  (def- (rerank w !e :where (DwDriver w !e)) ((cand int) (q0 i64) (nq i64) (dim i64) (r i64) (k i64) (metric i64) (norm i64)
+                                              (c (DwCx w))) -> (DwCx w) !e
+    (let* ((e (dwcx-eng c)) (f32 (fx= (p/dwcfg-vec-dtype (dweng-cfg e)) 5)) (row (p/dw-align dim 4)) (o (fx* (fx* q0 k) 4)))
+      (kern 33 nq
+            (list (+ (arr e (if f32 0 1)) (fx* (fx* q0 row) 4)) (arr e (if f32 7 8)) cand nq dim row r k metric norm
+                  (+ (arr e 5) o) (+ (arr e 6) o))
+            c)))
+  ;; Merges the lists partial top-ke results of each query into k results, or into ke candidates at cand (nonzero) and
+  ;; reranks them.
+  (def- (merge-hits w !e :where (DwDriver w !e)) ((parts int) (q i64) (lists i64) (ke i64) (k i64) (cand int) (dim i64)
+                                                  (metric i64) (norm i64) (c (DwCx w))) -> (DwCx w) !e
+    (let ((e (dwcx-eng c)))
+      (if (= cand 0)
+        (kern 32 q (list parts q lists ke k metric 0 (arr e 5) (arr e 6)) c)
+        (->> c (kern 32 q (list parts q lists ke ke metric cand 0 0)) (rerank cand 0 q dim ke k metric norm)))))
+  ;; Ends a search that read base, queries and an index (extra fences): marks the uses, waits and publishes q x k results.
+  (def- (search-end w !e :where (DwDriver w !e)) ((want bool) (extra (list DwFence)) (q i64) (k i64) (rows-in int)
+                                                  (c (DwCx w))) -> (DwCx w) !e
+    (let* ((e (dwcx-eng c)) (sc (dweng-sc e)) (v (vecs e))
+           (d (->> c (stop want) (mark-read sc (dwvec-bf v)) (mark-read sc (dwvec-qf v))))
+           (x (->> (if (null extra) d (mark-read sc (car extra) d)) (mark-write sc (dwvec-rf v)) sync)))
+      (if (fine x)
+        (->> x (put-vecs (dwvec-with-rk (dwvec-with-rq (dwvec-with-r-ok v 1) q) k)) (measure want rows-in (fx* q k)) settle)
+        (settle x))))
+  ;; Starts a search: orders the compute stream after the uploads and the previous results.
+  (def- (search-start w !e :where (DwDriver w !e)) ((want bool) (extra (list DwFence)) (c (DwCx w))) -> (DwCx w) !e
+    (let* ((e (dwcx-eng c)) (sc (dweng-sc e)) (v (vecs e))
+           (d (->> c (wait-write sc (dwvec-bf v)) (wait-write sc (dwvec-qf v)))))
+      (->> (if (null extra) d (wait-write sc (car extra) d)) (wait-all sc (dwvec-rf v)) (start want))))
+
+  ;; Number of base splits of an exact search: one for each 1024 vectors, at most 64. Small FP32 L2 searches of 128
+  ;; dimensions have a kernel path without barriers and use six to eight splits for each processor, up to 1024. Their
+  ;; partial results take at most 2 KiB for each split, which the work area (at least 104 MiB) always holds.
+  (def- exact-splits ((e DwEng) (n i64) (q i64) (dim i64) (ke i64) (metric i64)) -> i64
+    (let* ((fast (and (fx= (p/dwcfg-vec-dtype (dweng-cfg e)) 5) (fx= metric 0) (fx= dim 128) (fx<= ke 16) (fx<= q 16)))
+           (sms (dweng-sms e)) (wide (fx* (if (fx> sms 0) sms 32) (if (fx>= sms 32) 6 8)))
+           (cap (if fast (p/dw-min 1024 (p/dw-max 64 wide)) 64)))
+      (p/dw-max 1 (p/dw-min cap (blocks n 1024)))))
+  ;; Exact top-k of q queries over the first n base vectors; n 0 stores empty results.
+  (def (op-exact w !e :where (DwDriver w !e)) ((sp p/DwExact) (want bool) (c (DwCx w))) -> (DwCx w) !e
+    (let* ((e (dwcx-eng c)) (cfg (dweng-cfg e)) (v (vecs e)) (n (p/dwexact-n sp)) (q (p/dwexact-q sp))
+           (dim (p/dwexact-dim sp)) (k (p/dwexact-k sp)) (r (p/dwexact-r sp)) (mt (p/dwexact-metric sp))
+           (norm (p/dwexact-norm sp)) (rr (fx= (p/dwexact-rerank sp) 1)) (dt (p/dwcfg-vec-dtype cfg)))
+      (cond ((or (fx< mt 0) (fx> mt 2) (not (p/dw-bool norm)) (not (p/dw-bool (p/dwexact-rerank sp)))
+                 (not (p/dw-u32s-ok (list n q dim k r))))
+             (quit (p/DW_ERR_INVALID_ARG) c))
+            ((dweng-poisoned e) (quit (p/DW_ERR_POISONED) c))
+            ((or (not (search-ok e q dim k)) (fx< n 0) (fx> n (dwvec-bn v))) (quit (p/DW_ERR_INVALID_ARG) c))
+            ((and rr (or (fx= (p/dwcfg-rerank cfg) 0) (fx< r k) (fx> r (p/dwcfg-r cfg)))) (quit (p/DW_ERR_PLAN_INVALID) c))
+            ((and rr (not (rerank-ready e))) (quit (p/DW_ERR_INVALID_ARG) c))
+            (t
+             (let ((d0 (enter c)))
+               (if (not (fine d0))
+                 (settle d0)
+                 (let* ((d (search-start want nil d0)) (qk (fx* q k)) (ke (if rr r k)) (ns (exact-splits e n q dim ke mt))
+                        (parts (region e 4)) (cand (if rr (+ parts (p/dw-align256 (* (* (* q ns) ke) 8))) 0)))
+                   (search-end want nil q k (fx* q n)
+                               (if (fx= n 0)
+                                 (kern 30 (blocks qk 256) (list (arr e 5) (arr e 6) qk (p/dw-worst-bits mt)) d)
+                                 (->> d
+                                      (launch 31 q ns 256 0 (dweng-sc e)
+                                              (list (arr e 0) (arr e 2) (arr e 3) (arr e 4) (arr e 7) (arr e 9) (arr e 10)
+                                                    (arr e 11) n q dim (row-pad dim dt) ke dt mt norm ns parts 0))
+                                      (merge-hits parts q ns ke k cand dim mt norm)))))))))))
+
+  ;; ---- IVF-PQ ----
+
+  ;; Copies the arrays of index x (rows padded rows) to the device, then lets a kernel check that the posting ids are a
+  ;; permutation of the base rows.
+  (def- (ivf-copy w !e :where (DwDriver w !e)) ((x p/DwIvfIndex) (rows i64) (c (DwCx w))) -> (DwCx w) !e
+    (let* ((e (dwcx-eng c)) (v (vecs e)) (sc (dweng-sc e)) (d (dwvec-bd v)) (nl (p/dwivfindex-nlist x))
+           (row (fx* (p/dw-align d 4) 4)) (cents (arr e 12))
+           (d1 (->> c (wait-all sc (dwvec-xf v)) (clear cents (fx* nl row))
+                    (drv (CuHtoD2D cents row (p/dwivfindex-cents x) (fx* d 4) (fx* d 4) nl sc))
+                    (drv (CuHtoDVec (arr e 13) (p/dwivfindex-books x) (fx* d 1024) sc))
+                    (drv (CuHtoDVec (arr e 14) (p/dwivfindex-offs x) (fx* (fx+ nl 1) 4) sc))
+                    (drv (CuHtoDVec (arr e 15) (p/dwivfindex-lens x) (fx* nl 4) sc))))
+           (d2 (if (fx= rows 0)
+                 d1
+                 (->> d1 (drv (CuHtoDVec (arr e 16) (p/dwivfindex-codes x) (fx* rows (p/dwivfindex-m-sub x)) sc))
+                      (drv (CuHtoDVec (arr e 17) (p/dwivfindex-ids x) (fx* rows 4) sc))))))
+      (->> d2 (clear (region e 4) (p/dw-bitmap-bytes (dwvec-bn v))) (clear (err-word e) 4)
+           (kern 34 nl (list (arr e 14) (arr e 15) (arr e 17) nl (dwvec-bn v) (region e 4) (region e 3)))
+           (fetch 0 (err-word e) 4) (mark-write sc (dwvec-xf v)) (always (CuStreamSync sc)))))
+  ;; Loads a prebuilt IVF-PQ index for the current base vectors.
+  (def (op-ivf-load w !e :where (DwDriver w !e)) ((x p/DwIvfIndex) (c (DwCx w))) -> (DwCx w) !e
+    (let* ((e (dwcx-eng c)) (v (vecs e)) (mt (p/dwivfindex-metric x)) (norm (p/dwivfindex-norm x)))
+      (cond ((or (fx< mt 0) (fx> mt 2) (not (p/dw-bool norm)) (and (fx= mt 2) (fx= norm 0))
+                 (not (p/dw-bool (p/dwivfindex-mode x))))
+             (quit (p/DW_ERR_INVALID_ARG) c))
+            ((dweng-poisoned e) (quit (p/DW_ERR_POISONED) c))
+            ((or (fx= (dwvec-b-ok v) 0) (not (p/dw-ivf-index-ok x (dweng-cfg e) (dwvec-bn v) (dwvec-bd v))))
+             (quit (p/DW_ERR_INVALID_ARG) c))
+            ((> (p/dw-bitmap-bytes (dwvec-bn v)) (p/dwplan-sz-r4 (dweng-plan e))) (quit (p/DW_ERR_PLAN_INVALID) c))
+            (t
+             (let ((d (enter c)) (v1 (dwvec-with-igen (dwvec-with-i-ok v 0) (fx+ (dwvec-igen v) 1))))
+               (if (not (fine d))
+                 (settle d)
+                 (let ((y (->> (put-vecs v1 d) (ivf-copy x (p/dw-ivf-index-rows x)) kernel-rc)))
+                   (settle (if (or (not (fine y)) (not (fx= (dwcx-rc y) 0)))
+                             y
+                             (put-vecs (dwvec-with-i-bgen (dwvec-with-imode (dwvec-with-inorm
+                                                                              (dwvec-with-imetric
+                                                                                (dwvec-with-ims
+                                                                                  (dwvec-with-inl (dwvec-with-i-ok v1 1)
+                                                                                                  (p/dwivfindex-nlist x))
+                                                                                  (p/dwivfindex-m-sub x))
+                                                                                mt)
+                                                                              norm)
+                                                                            (p/dwivfindex-mode x))
+                                                          (dwvec-bgen v1))
+                                       y))))))))))
+  ;; Training on the device. No training kernels exist, so a valid request ends with DW_ERR_UNSUPPORTED. It calls no driver
+  ;; and, like the C-ABI engine, has the same answers on a poisoned engine.
+  (def (op-ivf-build w) ((nl i64) (ms i64) (norm i64) (c (DwCx w))) -> (DwCx w)
+    (let* ((e (dwcx-eng c)) (cfg (dweng-cfg e)) (v (vecs e)))
+      (quit (cond ((not (p/dw-bool norm)) (p/DW_ERR_INVALID_ARG))
+                  ((fx= (p/dwcfg-ivf-build cfg) 0) (p/DW_ERR_PLAN_INVALID))
+                  ((or (fx= (dwvec-b-ok v) 0) (fx< nl 1) (fx> nl (p/dwcfg-nlist cfg)) (fx< ms 1)
+                       (fx> ms (p/dwcfg-m-sub cfg)) (not (fx= (fxmod (dwvec-bd v) ms) 0)))
+                   (p/DW_ERR_INVALID_ARG))
+                  (t (p/DW_ERR_UNSUPPORTED)))
+            c)))
+  ;; Status of an IVF-PQ search. Metric, normalization and base vectors must be those of the loaded index.
+  (def- ivf-rc ((e DwEng) (sp p/DwIvf)) -> i64
+    (let* ((cfg (dweng-cfg e)) (v (vecs e)) (k (p/dwivf-k sp)) (r (p/dwivf-r sp)) (np (p/dwivf-nprobe sp))
+           (mt (p/dwivf-metric sp)) (norm (p/dwivf-norm sp)) (rr (p/dwivf-rerank sp)))
+      (cond ((or (fx< mt 0) (fx> mt 2) (not (p/dw-bool norm)) (not (p/dw-bool rr)) (not (p/dw-bool (p/dwivf-fp16-lut sp)))
+                 (not (p/dw-u32s-ok (list (p/dwivf-n sp) (p/dwivf-q sp) (p/dwivf-dim sp) k r np))))
+             (p/DW_ERR_INVALID_ARG))
+            ((fx= (p/dwivf-fp16-lut sp) 1) (p/DW_ERR_UNSUPPORTED))
+            ((dweng-poisoned e) (p/DW_ERR_POISONED))
+            ((or (not (search-ok e (p/dwivf-q sp) (p/dwivf-dim sp) k)) (fx= (dwvec-i-ok v) 0)
+                 (not (fx= (dwvec-i-bgen v) (dwvec-bgen v))) (not (fx= mt (dwvec-imetric v)))
+                 (not (fx= norm (dwvec-inorm v))) (and (fx= mt 2) (fx= norm 0)) (not (fx= (p/dwivf-n sp) (dwvec-bn v)))
+                 (fx< r k) (fx> r (p/dwcfg-r cfg)) (fx< np 1) (fx> np 256) (fx> np (dwvec-inl v)))
+             (p/DW_ERR_INVALID_ARG))
+            ((and (fx= rr 1) (fx= (p/dwcfg-rerank cfg) 0)) (p/DW_ERR_PLAN_INVALID))
+            ((and (fx= rr 1) (not (rerank-ready e))) (p/DW_ERR_INVALID_ARG))
+            (t 0))))
+  ;; Approximate top-k: picks the nprobe nearest lists of each query, scores their codes with lookup tables and merges
+  ;; the lists.
+  (def (op-ivf-search w !e :where (DwDriver w !e)) ((sp p/DwIvf) (want bool) (c (DwCx w))) -> (DwCx w) !e
+    (let* ((e (dwcx-eng c)) (rc (ivf-rc e sp)))
+      (if (not (fx= rc 0))
+        (quit rc c)
+        (let* ((d0 (enter c)) (v (vecs e)) (q (p/dwivf-q sp)) (dim (p/dwivf-dim sp)) (k (p/dwivf-k sp)) (r (p/dwivf-r sp))
+               (np (p/dwivf-nprobe sp)) (mt (p/dwivf-metric sp)) (norm (p/dwivf-norm sp))
+               (dt (p/dwcfg-vec-dtype (dweng-cfg e))) (pad (row-pad dim dt)) (row (p/dw-align dim 4)) (probes (region e 4))
+               (parts (+ probes (p/dw-align256 (* q 2048)))) (cand (+ parts (p/dw-align256 (* (* (* q np) r) 8))))
+               (luts (+ cand (p/dw-align256 (* (* q r) 8)))))
+          (if (not (fine d0))
+            (settle d0)
+            (->> d0 (search-start want (list (dwvec-xf v)))
+                 (kern 35 q (list (arr e 0) (arr e 3) (arr e 12) q (dwvec-inl v) dim pad row np dt mt norm probes))
+                 (kern 36 (p/dw-min 512 (fx* q np))
+                       (list (arr e 0) (arr e 3) (arr e 12) (arr e 13) (arr e 14) (arr e 15) (arr e 16) (arr e 17) probes q
+                             np dim pad row (dwvec-ims v) r dt mt (dwvec-imode v) luts parts))
+                 (merge-hits parts q np r k (if (fx= (p/dwivf-rerank sp) 1) cand 0) dim mt norm)
+                 (search-end want (list (dwvec-xf v)) q k (fx* q np))))))))
+
+  ;; ---- graph search ----
+
+  ;; Uploads u32 array x to R2 array i; an absent or empty one is skipped.
+  (def- (put-ids w !e :where (DwDriver w !e)) ((i i64) (x (? u8-vec)) (c (DwCx w))) -> (DwCx w) !e
+    (if (or (null x) (fx= (len x) 0)) c (drv (CuHtoDVec (arr (dwcx-eng c) i) x (len x) (dweng-sh (dwcx-eng c))) c)))
+  ;; Loads a prebuilt flat or layered graph for the current base vectors.
+  (def (op-graph-load w !e :where (DwDriver w !e)) ((x p/DwGraphIndex) (c (DwCx w))) -> (DwCx w) !e
+    (let* ((e (dwcx-eng c)) (v (vecs e)) (sh (dweng-sh e)))
+      (cond ((dweng-poisoned e) (quit (p/DW_ERR_POISONED) c))
+            ((or (fx= (dwvec-b-ok v) 0) (not (p/dw-graph-index-ok x (dweng-cfg e) (dwvec-bn v))))
+             (quit (p/DW_ERR_INVALID_ARG) c))
+            (t
+             (let ((d (enter c)) (v1 (dwvec-with-ggen (dwvec-with-g-ok v 0) (fx+ (dwvec-ggen v) 1))))
+               (if (not (fine d))
+                 (settle d)
+                 (let ((y (->> (put-vecs v1 d) (wait-all sh (dwvec-gf v)) (put-ids 18 (p/dwgraphindex-adj x))
+                               (put-ids 19 (p/dwgraphindex-offs x)) (put-ids 20 (p/dwgraphindex-rows x))
+                               (put-ids 21 (p/dwgraphindex-cols x)) (put-ids 22 (p/dwgraphindex-ids x))
+                               (put-ids 23 (p/dwgraphindex-down x)) (mark-write sh (dwvec-gf v)) (always (CuStreamSync sh))
+                               settle)))
+                   (if (not (fine y))
+                     y
+                     (put-vecs (dwvec-with-g-bgen (dwvec-with-gentry (dwvec-with-glevels
+                                                                       (dwvec-with-gdeg (dwvec-with-g-ok v1 1)
+                                                                                        (p/dwgraphindex-deg x))
+                                                                       (p/dwgraphindex-levels x))
+                                                                     (p/dwgraphindex-entry x))
+                                                  (dwvec-bgen v1))
+                               y)))))))))
+  ;; Status of a graph search.
+  (def- graph-rc ((e DwEng) (sp p/DwGraph)) -> i64
+    (let* ((cfg (dweng-cfg e)) (v (vecs e)) (k (p/dwgraph-k sp)) (r (p/dwgraph-r sp)) (it (p/dwgraph-itopk sp))
+           (wd (p/dwgraph-width sp)) (mt (p/dwgraph-metric sp)) (rr (p/dwgraph-rerank sp)))
+      (cond ((or (fx< mt 0) (fx> mt 2) (not (p/dw-bool (p/dwgraph-seed-mode sp))) (not (p/dw-bool (p/dwgraph-norm sp)))
+                 (not (p/dw-bool rr)) (not (p/dw-w64-ok (p/dwgraph-seed sp)))
+                 (not (p/dw-u32s-ok (list (p/dwgraph-n sp) (p/dwgraph-q sp) (p/dwgraph-dim sp) k r it wd
+                                          (p/dwgraph-steps sp)))))
+             (p/DW_ERR_INVALID_ARG))
+            ((dweng-poisoned e) (p/DW_ERR_POISONED))
+            ((or (not (search-ok e (p/dwgraph-q sp) (p/dwgraph-dim sp) k)) (fx= (dwvec-g-ok v) 0)
+                 (not (fx= (dwvec-g-bgen v) (dwvec-bgen v))) (not (fx= (p/dwgraph-n sp) (dwvec-bn v))) (fx< it k)
+                 (fx> it (p/dwcfg-itopk cfg)) (fx> it 256) (fx< wd 1) (fx> wd (p/dwcfg-width cfg)) (fx> wd 16)
+                 (fx> (fx* wd (dwvec-gdeg v)) 512) (fx< (p/dwcfg-visited cfg) 64))
+             (p/DW_ERR_INVALID_ARG))
+            ((and (fx= rr 1) (or (fx= (p/dwcfg-rerank cfg) 0) (fx< r k) (fx> r (p/dwcfg-r cfg)) (fx> r it)))
+             (p/DW_ERR_PLAN_INVALID))
+            ((and (fx= rr 1) (not (rerank-ready e))) (p/DW_ERR_INVALID_ARG))
+            (t 0))))
+  ;; Largest power of two up to cap, from p on.
+  (def- pow2-within ((cap i64) (p i64)) -> i64 (if (fx<= (fx* p 2) cap) (pow2-within cap (fx* p 2)) p))
+  ;; Beam search of nq queries from q0 on over g blocks. It writes keep results for each query, either as candidates at
+  ;; cand or as scores and ids at dists and ids.
+  (def- (beam w !e :where (DwDriver w !e)) ((sp p/DwGraph) (q0 i64) (nq i64) (g i64) (keep i64) (cand int) (dists int)
+                                            (ids int) (c (DwCx w))) -> (DwCx w) !e
+    (let* ((e (dwcx-eng c)) (v (vecs e)) (cfg (dweng-cfg e)) (dt (p/dwcfg-vec-dtype cfg))
+           (pad (row-pad (p/dwgraph-dim sp) dt)))
+      (kern 37 g
+            (list (+ (arr e 0) (fx* (fx* q0 pad) (p/dw-elem-bytes dt))) (+ (arr e 2) (fx* q0 4)) (+ (arr e 3) (fx* q0 4))
+                  (+ (arr e 4) (fx* q0 8)) (arr e 7) (arr e 9) (arr e 10) (arr e 11) (arr e 18) (arr e 19) (arr e 20)
+                  (arr e 21) (arr e 22) (arr e 23) (p/dwgraph-n sp) nq (p/dwgraph-dim sp) pad (dwvec-gdeg v)
+                  (dwvec-glevels v) (dwvec-gentry v) keep (p/dwgraph-itopk sp) (p/dwgraph-width sp) (p/dwgraph-steps sp) dt
+                  (p/dwgraph-metric sp) (p/dwgraph-norm sp) (p/dwgraph-seed-mode sp) (p/dw-u64-bits (p/dwgraph-seed sp)) q0
+                  (region e 4) (pow2-within (p/dwcfg-visited cfg) 64) cand dists ids)
+            c)))
+  ;; Searches and reranks chunks of 512 queries from q0 on.
+  (def- (beam-rerank w !e :where (DwDriver w !e)) ((sp p/DwGraph) (q0 i64) (cand int) (c (DwCx w))) -> (DwCx w) !e
+    (let ((nq (p/dw-min 512 (fx- (p/dwgraph-q sp) q0))))
+      (if (or (fx<= nq 0) (not (fine c)))
+        c
+        (->> c (beam sp q0 nq nq (p/dwgraph-r sp) cand 0 0)
+             (rerank cand q0 nq (p/dwgraph-dim sp) (p/dwgraph-r sp) (p/dwgraph-k sp) (p/dwgraph-metric sp)
+                     (p/dwgraph-norm sp))
+             (beam-rerank sp (fx+ q0 512) cand)))))
+  ;; Approximate top-k by beam search over the loaded graph.
+  (def (op-graph-search w !e :where (DwDriver w !e)) ((sp p/DwGraph) (want bool) (c (DwCx w))) -> (DwCx w) !e
+    (let* ((e (dwcx-eng c)) (rc (graph-rc e sp)))
+      (if (not (fx= rc 0))
+        (quit rc c)
+        (let* ((d0 (enter c)) (q (p/dwgraph-q sp)) (k (p/dwgraph-k sp)) (gf (list (dwvec-gf (vecs e)))))
+          (if (not (fine d0))
+            (settle d0)
+            (let ((d (search-start want gf d0)))
+              (search-end want gf q k q
+                          (if (fx= (p/dwgraph-rerank sp) 1)
+                            (beam-rerank sp 0 (+ (region e 4) (p/dw-align256 (* (p/dwcfg-visited (dweng-cfg e)) 4096))) d)
+                            (beam sp 0 q (p/dw-min 512 q) k 0 (arr e 5) (arr e 6) d))))))))))
