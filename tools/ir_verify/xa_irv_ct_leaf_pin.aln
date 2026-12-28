@@ -442,6 +442,26 @@
   (reverse (xav-list-fold (lambda ((acc (list str)) (nm str)) -> (list str) (if (xcl-verdicts-covered-p (xcl-policy arch nm) nm) acc (cons nm acc)))
              nil (xcl-known-leaves arch))))
 
+;; Self-test of instruction slot 10: only a 16-byte pair may hold two registers in it, and only a register compare three facts.
+;; Every other shape, which the decoder never builds, is one refusal and leaves no compare facts, not an index panic.
+(def xcl-slot10-selftest-ok-p () -> bool
+  (let* ((dec (lambda ((hx str)) -> any (xcl-a64-dec (xcl-unhex hx 0 nil) 0 4 0)))
+         (av (xcl-av-pol "aarch64" (vec 2 0)))
+         (st (xcl-set-args (xcl-init-st 31 (list (cons 31 (xcl-spv -32 -32)))) (list (cons 81 5) (cons 82 6) (cons 83 7))))
+         (facts (lambda (s) -> any (list (xcl-rv s 81) (xcl-rv s 82) (xcl-rv s 83))))
+         (bad (lambda (ins) -> bool
+                (let ((r (xcl-step st ins av)))
+                  (and (fx= (xav-list-len (cdr r)) 1) (xcl-errs-has (cdr r) "malformed slot 10") (fx= (xcl-rv (car r) 81) -1)))))
+         (wide (lambda (ins (w i64)) -> any (vec-set ins 4 (xcl-memw (at ins 4) w (at (at ins 4) 4)))))
+         (stp (dec "e827006d")) (ldp (dec "e827406d")) (cmp (dec "3f0002eb")) (r-cmp (xcl-step st cmp av)))
+    (and (equal (at stp 10) (vec 40 41)) (null (cdr (xcl-step st stp av))) (null (cdr (xcl-step st ldp av)))
+         ;; S and Q pairs carry no slot 10. A D pair whose total width is that of an S or a Q pair is malformed.
+         (null (at (dec "e827002d") 10)) (null (at (dec "e82700ad") 10))
+         (bad (wide stp 8)) (bad (wide stp 32)) (bad (wide ldp 8)) (bad (wide ldp 32))
+         (bad (vec-set stp 10 (vec 40))) (bad (vec-set stp 10 (vec 40 41 0))) (bad (vec-set ldp 10 (list 40 41)))
+         (null (cdr r-cmp)) (equal (facts (car r-cmp)) (list 1 2 0))
+         (bad (vec-set cmp 10 (vec 1 2))) (bad (vec-set cmp 10 (vec))) (bad (vec-set cmp 10 (list 1 2 0))) (bad (vec-set cmp 10 (quote cmp))))))
+
 ;; Self-test of the pinned leaf rule: the reviewed hash admits the accept/reject branch, nothing else. A small leaf passes
 ;; under its own hash with or without alignment NOPs after it, fails under the shipped hashes or after any change, also one
 ;; that leaves no secret in its branch, and its other leaks are found even with a matching hash.

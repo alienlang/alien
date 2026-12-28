@@ -246,7 +246,7 @@
               10 (list (xcl-ins 4 0 ks nil (vec rn -1 0 32 1 1) -1 "ldp/stp")
                        (vec-set (xcl-ins 4 11 (list rn) (list rn) nil -1 "add") 9 (fx* (xcl-asx (xcl-ab w 15 7) 7) 16)))))
            ((or (fx= m 1) (fx= m 3) (fx= o2 3) (and (fx= v 0) (fx= o2 1)))
-            (xcl-bad 4 (if (fx= (fxand m 1) 1) "unmodeled load/store pair (writeback)" "unmodeled load/store pair (ldpsw, stgp or unallocated)")))
+            (xcl-bad 4 (if (and (fx= (fxand m 1) 1) (not (fx= o2 3))) "unmodeled load/store pair (writeback)" "unmodeled load/store pair (ldpsw, stgp or unallocated)")))
            (t (let ((ins (xcl-ins 4 0 (if ld ks nil) (if ld nil ks)
                            (vec rn -1 (fx* (xcl-asx (xcl-ab w 15 7) 7) wd) (fx* 2 wd) (if ld 1 2) 1) -1 "ldp/stp")))
                 (if (fx= wd 8)
@@ -460,8 +460,7 @@
     ;; The secret v0:v1 pair is reloaded from the stack: the upper 16 bytes are part of the load.
     (list "aarch64" "ff8300d1 0200c03d ff7f00a9 e207803d e1030091 2004c1ac 233c084e 230000b4 00e4006f 01e4006f 02e4006f ff7f01a9 ff830091 c0035fd6"
       nil "conditional branch on secret data")
-    ;; Every other writeback pair stays unmodeled: sp base, pre-index, store, GPR pair, D pair and
-    ;; (unpredictable) equal targets.
+    ;; Every other writeback pair stays unmodeled: sp base, pre-index, store, GPR or D pair, (unpredictable) equal targets.
     (list "aarch64" "e007c1ac c0035fd6" nil "unmodeled load/store pair (writeback)")
     (list "aarch64" "2004c2ad c0035fd6" nil "unmodeled load/store pair (writeback)")
     (list "aarch64" "200482ac c0035fd6" nil "unmodeled load/store pair (writeback)")
@@ -469,6 +468,7 @@
     (list "aarch64" "2000c2ac c0035fd6" nil "pair load with equal target registers")
     (list "aarch64" "ff8300d1 e007c1ac 00e4006f 01e4006f c0035fd6" nil "unmodeled load/store pair (writeback)")
     (list "aarch64" "2004c26c c0035fd6" nil "unmodeled load/store pair (writeback)")
+    (list "aarch64" "020c80ec c0035fd6" nil "unmodeled load/store pair (ldpsw, stgp or unallocated)")
     ;; The load comes before the base update: the first 32 bytes of the frame are read, which hold a secret here and fit alone.
     (list "aarch64" "ff0301d1 0200c03d e203803d ff7f01a9 ff7f02a9 ff7f03a9 e1030091 2004c1ac 033c084e 230000b4 00e4006f 01e4006f 02e4006f e203803d ff030191 c0035fd6"
       nil "conditional branch on secret data")
@@ -493,8 +493,7 @@
            (ok (if (nth 2 c) (at r 0) (and (not (at r 0)) (xcl-errs-has (at r 1) (nth 3 c))))))
       (if ok (xcl-selftest-loop (cdr cases) (fx+ n 1) emap smap) (cons nil (cat (nth 0 c) " " (nth 1 c)))))))
 
-;; Unit regression checks for monotonic `xcl-adv-ins` cursor (exact, interior, boundary, and out-of-range offsets)
-;; and single-source map coverage for `xcl-shim-ops` and `xcl-x64-ecc-leaves`.
+;; Regressions for the monotonic `xcl-adv-ins` cursor and the single-source maps of `xcl-shim-ops` and `xcl-x64-ecc-leaves`.
 (def- xcl-bsearch-and-maps-ok-p (emap smap) -> bool
   (let* ((i0 (vec-set (xcl-ins 4 0 nil nil nil 0 "a") 11 0))
          (i1 (vec-set (xcl-ins 6 0 nil nil nil 0 "b") 11 4))
@@ -881,6 +880,7 @@
       ((not (xca-movk-selftest-ok-p)) (cons nil "xca movk kept-range facts regression"))
       ((not (xcl-envp-elf-selftest-ok-p)) (cons nil "xcl envp slot in ELF images regression"))
       ((not (xcl-pin-rela-selftest-ok-p)) (cons nil "xcl relocation in a pinned leaf regression"))
+      ((not (xcl-slot10-selftest-ok-p)) (cons nil "xcl instruction slot 10 regression"))
       ((not (xcl-pin-selftest-ok-p)) (cons nil "xcl pinned leaf regression"))
       ((not (xcl-range-gate-selftest-ok-p)) (cons nil "xcl range gate regression"))
       ((not (xcl-open-paths-selftest-ok-p)) (cons nil "xcl open path regression"))
