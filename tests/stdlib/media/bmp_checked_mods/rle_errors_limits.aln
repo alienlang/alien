@@ -1,0 +1,53 @@
+;;; tests/stdlib/media/bmp_checked_mods/rle_errors_limits.aln -- BMP size caps, truncated pixels, biSizeImage desync, encoder bounds and trailing bytes.
+
+(module bmp_checked_mods.rle_errors_limits
+  (export test-limits-and-encoder-bounds)
+  (import bmp_checked :as bmp)
+  (import bmp_checked_mods.fixtures :only (u8-eq? copy-bytes make-win-bmp val-def make-rgb-pattern))
+
+  ;; Checks errors -7, -8, -10, -11 and -12 outside the RLE command streams.
+  (def test-limits-and-encoder-bounds () -> bool
+    (let* (;; -7: bomb caps + 61-bit overflow guard
+           (ok-4x4 (make-win-bmp 40 4 4 1 24 0 48 0 54 102))
+           (ovf-hdr (make-win-bmp 40 2147483647 2147483647 1 32 0 0 0 54 70))
+           ;; -8: truncated uncompressed pixel array (need 48B, have 47B)
+           (trunc-pix (make-win-bmp 40 4 4 1 24 0 0 0 54 101))
+           ;; -10: biSizeImage desync (> avail or uncompressed >0 && < pixel_bytes)
+           (imgsz-over (make-win-bmp 40 2 2 1 24 0 17 0 54 70))
+           (imgsz-under (make-win-bmp 40 2 2 1 24 0 15 0 54 70))
+           ;; -12: trailing bytes + two chained BMPs
+           (trail (copy-bytes (u8-vec-make 107 99) 0 ok-4x4 0 102))
+           ((chain0 !u8-vec) (copy-bytes (u8-vec-make 204 0) 0 ok-4x4 0 102))
+           (chain (copy-bytes chain0 102 ok-4x4 0 102))
+           ;; -11: encoder dst too small leaves 0xAA-filled buffer untouched
+           (rgb2x2 (make-rgb-pattern 2 2))
+           (small-dst (bmp/bmp-encode-rgb24-into 2 2 rgb2x2 0 (u8-vec-make 69 170) 0))
+           (off-dst (bmp/bmp-encode-rgb24-into 2 2 rgb2x2 0 (u8-vec-make 76 170) 7)))
+      (and
+        ;; -7 bomb caps & exact boundaries + 61-bit overflow guard
+        (fx= (bmp/bmp-validate ok-4x4 0 102 0 4 16 64) 102)
+        (fx= (bmp/bmp-validate ok-4x4 0 102 0 4 15 64) -7)
+        (fx= (bmp/bmp-validate ok-4x4 0 102 0 4 16 63) -7)
+        (fx= (bmp/bmp-validate ovf-hdr 0 70 0 2147483647 1152921504606846975 1152921504606846975) -7)
+        ;; -8 truncated uncompressed pixel array
+        (fx= (val-def trunc-pix 0) -8)
+        ;; -10 biSizeImage desync
+        (fx= (val-def imgsz-over 0) -10)
+        (fx= (val-def imgsz-under 0) -10)
+        ;; -11 encoder dst too small + dst untouched
+        (fx= (bmp/bmp-encode-rgb24-size 2 2) 70)
+        (fx= (bmp/bmp-encode-rgb24-check 2 2 rgb2x2 0 69 0) -11)
+        (fx= (bmp/bmp-encode-rgb24-check 2 2 rgb2x2 0 76 7) -11)
+        (fx= (bmp/bmp-encode-rgb24-check 2 2 rgb2x2 0 77 7) 70)
+        (fx= (bmp/bmp-encode-rgb24-check 0 2 rgb2x2 0 70 0) -1)
+        (fx= (bmp/bmp-encode-rgb24-check 2 2 rgb2x2 1 70 0) -1)
+        (u8-eq? small-dst (u8-vec-make 69 170))
+        (u8-eq? off-dst (u8-vec-make 76 170))
+        ;; -12 trailing bytes rejected without flag=1, accepted + chained with flag=1
+        (fx= (val-def trail 0) -12)
+        (fx= (val-def trail 1) 102)
+        (fx= (bmp/bmp-validate chain 0 204 1 16 256 1024) 102)
+        (fx= (bmp/bmp-validate chain 102 204 0 16 256 1024) 204)
+        (bmp/bmp-valid? ok-4x4 0 102 0 16 256 1024)
+        (not (bmp/bmp-valid? trail 0 107 0 16 256 1024)))))
+)

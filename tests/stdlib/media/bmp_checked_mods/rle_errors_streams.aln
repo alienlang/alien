@@ -1,0 +1,32 @@
+;;; tests/stdlib/media/bmp_checked_mods/rle_errors_streams.aln -- Valid RLE8 and RLE4 streams and their biSizeImage bounds.
+
+(module bmp_checked_mods.rle_errors_streams
+  (export test-rle-streams-and-size-bounds)
+  (import bmp_checked_mods.fixtures :only (make-rle-bmp-imgsz make-rle-bmp val-def))
+
+  ;; Accepts valid RLE8 and RLE4 streams and rejects an end marker or size outside biSizeImage.
+  (def test-rle-streams-and-size-bounds () -> bool
+    (let* (;; -9: valid & adversarial RLE8 / RLE4 command streams
+           ;; Valid RLE8 (8x4): encoded run(3), abs(3, 3B+1pad), run(2), EOL, delta(2,1), abs(4, 4B), EOB
+           (rle8-ok (make-rle-bmp 8 4 1 (list 3 1 0 3 0 1 0 0 2 1 0 0 0 2 2 1 0 4 0 1 0 1 0 1)))
+           ;; Valid RLE4 (8x4, clr_used=2 -> nibbles in 0..1): run(3), abs(5, 3B+1pad), EOL, delta(1,1), abs(3, 2B), EOL, abs(6, 3B+1pad), EOB
+           (rle4-ok (make-rle-bmp 8 4 2 (list 3 16 0 5 1 16 1 0 0 0 0 2 1 1 0 3 1 16 0 0 0 6 1 16 17 0 0 1)))
+           ;; Valid RLE8 ending with EOL on final row (y reaches h) followed immediately by EOB
+           (rle8-eol-eob (make-rle-bmp 2 1 1 (list 2 0 0 0 0 1)))
+           ;; RLE8/RLE4 biSizeImage bounds: EOB after bfOffBits + biSizeImage -> -9 vs inside -> accepted
+           (rle8-imgsz-after-eob (make-rle-bmp-imgsz 4 2 1 2 (list 2 1 0 1)))
+           (rle8-imgsz-in-eob (make-rle-bmp-imgsz 4 2 1 4 (list 2 1 0 1 9 9)))
+           (rle4-imgsz-after-eob (make-rle-bmp-imgsz 4 2 2 2 (list 2 16 0 1)))
+           (rle4-imgsz-in-eob (make-rle-bmp-imgsz 4 2 2 4 (list 2 16 0 1 9 9)))
+           (rle8-imgsz-over-bfsz (make-rle-bmp-imgsz 4 2 1 5 (list 2 1 0 1))))
+      (and
+        ;; -9 RLE8 & RLE4 valid vs adversarial streams
+        (fx= (val-def rle8-ok 0) (u8-vec-len rle8-ok))
+        (fx= (val-def rle4-ok 0) (u8-vec-len rle4-ok))
+        (fx= (val-def rle8-eol-eob 0) (u8-vec-len rle8-eol-eob))
+        (fx= (val-def rle8-imgsz-after-eob 0) -9)
+        (fx= (val-def rle8-imgsz-in-eob 0) (u8-vec-len rle8-imgsz-in-eob))
+        (fx= (val-def rle4-imgsz-after-eob 0) -9)
+        (fx= (val-def rle4-imgsz-in-eob 0) (u8-vec-len rle4-imgsz-in-eob))
+        (fx= (val-def rle8-imgsz-over-bfsz 0) -10))))
+)

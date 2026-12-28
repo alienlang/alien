@@ -1,0 +1,20 @@
+;;; tests/stdlib/media/gif_checked_mods/fixtures_probes.aln -- Default validation call and magic byte corruption probe for the checked GIF suite.
+
+(module gif_checked_mods.fixtures_probes
+  (export val-def check-magic-flips)
+  (import gif_checked :as gif)
+  (import gif_checked_mods.fixtures_bytes :only (clone-u8))
+
+  ;; Default permissive validation helper over full buffer `buf`.
+  (def val-def ((buf u8-vec) (flags i64)) -> i64
+    (gif/gif-validate buf 0 (u8-vec-len buf) flags 16384 268435456 1024 268435456 16777216 4096))
+
+  ;; Verify flipping any of the 6 magic bytes returns `-2`.
+  (def check-magic-flips ((base u8-vec) (i i64)) -> bool
+    (if (fx>= i 6)
+      t
+      (let* (((mut !u8-vec) (clone-u8 base))
+             ((bad !u8-vec) (u8-vec-set mut i (fxxor (u8-vec-ref mut i) 1))))
+        (and (fx= (val-def bad 0) -2)
+             (check-magic-flips base (fx+ i 1))))))
+)

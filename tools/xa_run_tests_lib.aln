@@ -2437,7 +2437,19 @@
       "tests/stdlib/media/webp_checked_mods/errors_extended_checks.aln"
       "tests/stdlib/media/webp_checked_mods/errors_extended_consistency.aln"
       "tests/stdlib/media/webp_checked_mods/errors_extended_header.aln"
-      "tests/stdlib/media/webp_checked_mods/errors_extended_valid_policy.aln"))
+      "tests/stdlib/media/webp_checked_mods/errors_extended_valid_policy.aln"
+      "tests/stdlib/media/bmp_checked_mods/rle_errors_limits.aln"
+      "tests/stdlib/media/bmp_checked_mods/rle_errors_malformed.aln"
+      "tests/stdlib/media/bmp_checked_mods/rle_errors_streams.aln"
+      "tests/stdlib/media/flac_checked_mods/fixtures_bytes.aln"
+      "tests/stdlib/media/flac_checked_mods/fixtures_checks.aln"
+      "tests/stdlib/media/flac_checked_mods/fixtures_streams.aln"
+      "tests/stdlib/media/gif_checked_mods/fixtures_blocks.aln"
+      "tests/stdlib/media/gif_checked_mods/fixtures_bytes.aln"
+      "tests/stdlib/media/gif_checked_mods/fixtures_probes.aln"
+      "tests/stdlib/media/vision_regress/review_mods/stack_pins_ncc_lab.aln"
+      "tests/stdlib/media/vision_regress/review_mods/stack_pins_strips_hue.aln"
+      "tests/stdlib/media/vision_regress/review_mods/stack_pins_wasm.aln"))
 
   (def- xrt-fmt-check-test-files-native-aux () -> (list str)
     (list

@@ -1,0 +1,49 @@
+;;; tests/stdlib/media/flac_checked_mods/fixtures_streams.aln -- STREAMINFO, metadata block and frame header stream builders.
+
+(module flac_checked_mods.fixtures_streams
+  (export mk-si-only mk-stream-with-block mk-stream-with-two-blocks mk-stream-with-frame)
+  (import flac_checked :as flc)
+  (import flac_checked_mods.fixtures_bytes :only (copy-bytes set-be16 set-be24 set-be32))
+
+  ;; Build a minimal 42-byte `"fLaC"` + STREAMINFO stream (optional `is-last` flag on STREAMINFO).
+  (def mk-si-only ((is-last bool) (rate i64) (ch i64) (bps i64) (minb i64) (maxb i64)
+                    (minf i64) (maxf i64) (total i64)) -> u8-vec
+    (let* ((w (fxor (fxor (fxshl rate 12) (fxshl (fx- ch 1) 9))
+                    (fxor (fxshl (fx- bps 1) 4) (fxand (fxshr total 32) 15))))
+           ((b0 !u8-vec) (u8-vec-make 42 0))
+           ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b0 0 102) 1 76) 2 97) 3 67))
+           ((b2 !u8-vec) (set-be24 (u8-vec-set b1 4 (if is-last 128 0)) 5 34))
+           ((b3 !u8-vec) (set-be16 (set-be16 b2 8 minb) 10 maxb))
+           ((b4 !u8-vec) (set-be24 (set-be24 b3 12 minf) 15 maxf)))
+      (set-be32 (set-be32 b4 18 w) 22 (fxand total 4294967295))))
+
+  ;; Append one metadata block `(is-last, ty, payload)` after a non-LAST STREAMINFO.
+  (def mk-stream-with-block ((ty i64) (is-last bool) (payload &u8-vec)) -> u8-vec
+    (let* ((si (mk-si-only nil 44100 2 16 1152 4096 0 0 4096))
+           (plen (u8-vec-len payload))
+           ((out !u8-vec) (copy-bytes (u8-vec-make (fx+ 46 plen) 0) 0 si 0 0 42))
+           ((out1 !u8-vec) (set-be24 (u8-vec-set out 42 (fxor (if is-last 128 0) ty)) 43 plen)))
+      (copy-bytes out1 46 payload 0 0 plen)))
+
+  ;; Append two metadata blocks `(ty1, p1)` then LAST `(ty2, p2)` after a non-LAST STREAMINFO.
+  (def mk-stream-with-two-blocks ((ty1 i64) (p1 &u8-vec) (ty2 i64) (p2 &u8-vec)) -> u8-vec
+    (let* ((si (mk-si-only nil 44100 2 16 1152 4096 0 0 4096))
+           (l1 (u8-vec-len p1))
+           (l2 (u8-vec-len p2))
+           (off2 (fx+ 46 l1))
+           ((out !u8-vec) (copy-bytes (u8-vec-make (fx+ (fx+ 50 l1) l2) 0) 0 si 0 0 42))
+           ((o1 !u8-vec) (copy-bytes (set-be24 (u8-vec-set out 42 ty1) 43 l1) 46 p1 0 0 l1))
+           ((o2 !u8-vec) (set-be24 (u8-vec-set o1 off2 (fxor 128 ty2)) (fx+ off2 1) l2)))
+      (copy-bytes o2 (fx+ off2 4) p2 0 0 l2)))
+
+  ;; Append a valid CRC-8-checked frame header after a LAST STREAMINFO (`42 + hlen` bytes).
+  (def mk-stream-with-frame ((b0 i64) (b1 i64) (b2 i64) (b3 i64) (extra &u8-vec) (corrupt-crc bool)) -> u8-vec
+    (let* ((si (mk-si-only t 44100 2 16 1152 4096 0 0 4096))
+           (elen (u8-vec-len extra))
+           (hlen (fx+ 5 elen))
+           ((out !u8-vec) (copy-bytes (u8-vec-make (fx+ 42 hlen) 0) 0 si 0 0 42))
+           ((o1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set out 42 b0) 43 b1) 44 b2) 45 b3))
+           ((o2 !u8-vec) (copy-bytes o1 46 extra 0 0 elen))
+           (c8 (flc/flac-crc8 o2 42 (fx+ 4 elen))))
+      (u8-vec-set o2 (fx+ 46 elen) (if corrupt-crc (fxxor c8 1) c8))))
+)
