@@ -8473,6 +8473,10 @@
 (def- w7-green? ((h str) (x i64) (y i64)) -> bool
   (let* (((fb !u8-vec) (u8-vec-make 80000 255)) ((out !u8-vec) (wec/web-paint-page! fb 200 100 16 0 (w7-page h) nil nil nil nil nil nil)) (o (fxshl (fx+ (fx* y 200) x) 2)))
     (and (fx= (u8-vec-ref out o) 0) (fx= (u8-vec-ref out (fx+ o 1)) 128) (fx= (u8-vec-ref out (fx+ o 2)) 0))))
+;; True when CSS pixel `(x, y)` of body HTML `h` paints red (`#ff0000`) at 1x.
+(def- w7-red? ((h str) (x i64) (y i64)) -> bool
+  (let* (((fb !u8-vec) (u8-vec-make 80000 255)) ((out !u8-vec) (wec/web-paint-page! fb 200 100 16 0 (w7-page h) nil nil nil nil nil nil)) (o (fxshl (fx+ (fx* y 200) x) 2)))
+    (and (fx= (u8-vec-ref out o) 255) (fx= (u8-vec-ref out (fx+ o 1)) 0) (fx= (u8-vec-ref out (fx+ o 2)) 0))))
 
 ;; Wave 7: a float paints above the backgrounds around it whatever contains it, below positioned boxes, and stays inert on flex items;
 ;; every block formatting context encloses its floats.
@@ -8791,6 +8795,11 @@
 (def- w7-nest ((i i64) (h str)) -> str
   (if (fx>= i 13) h (cat "<ul style='display:flex;align-items:stretch;margin:0;padding:0'><li style='width:4px;height:" (str (fx- 240 (fx* i 10))) "px'></li>" (w7-nest (fx+ i 1) h))))
 
+;; Sibling reuse must not copy a style normalized against an empty table or cell onto a nonempty sibling.
+(def- test-w7-table-sibling-reuse ((p0 i64)) -> i64 !io
+  (let* ((h1 "<style>table{border-collapse:separate}td{empty-cells:hide;border:10px solid red}</style><table><tr><td></td><td></td><td>x</td></tr></table>") (h2 "<style>table{width:100px;border:10px solid red}</style><table></table><table></table><table><tr><td>x</td></tr></table>") (p (check (and (w7-at? "(80,0,48,56,'')(100,16,8,24,'x')" h1) (w7-red? h1 85 5) (w7-red? h1 85 20)) "w7-empty-cells-hide-keeps-third-cell" p0)))
+    (check (w7-at? "(0,40,120,56,'')(20,56,8,24,'x')" h2) "w7-empty-table-width-not-reused" p)))
+
 ;; main.
 (def main () -> i64 (!io !try)
   (let* ((p1 (test-css 0))
@@ -8816,7 +8825,8 @@
          (p23 (test-css-sel-grid-fx-canvas-seals (test-js-num-math-parse-seals (test-cors-cache-chunk-rx-session-seals (test-quirks-paint-budget-patch-seals (test-paint-glyph-rich-bridge-seals (test-aml-dom-grid-audio-seals (test-es6-for-of-and-forged-struct-seals (test-linear-vec-and-a11y-o1-stack-seals (test-js-media-dos-and-wasm-stack-seals (test-deep-wasm-stack-and-i61-seals (test-css-nest-url-mq4-grid-seals (test-webkit-parity-swarm (test-r730-browser-seals (test-r677-browser-seals (test-r627-browser-seals (test-r493-wasm-stack-and-v18-seals (test-r536-wasm-stack-seals (test-r504-audit-seals (test-r444-audit-seals (test-core-audit-seals (test-sec-hardening-seals (test-v17-audit-seals (test-v16-fx-dom-canvas (test-v16-legacy-grid-media p22)))))))))))))))))))))))))
          (p24 (test-js-noncallable-and-jbc-negzero-seals (test-sel-glyph-and-mq4-regressions (test-js-fn-param-and-snap-join-seals (test-js-dom-handle-and-snapshot-seals (test-js-lexer-classlist-coll-and-heap-seals (test-js-spec-and-url-seals (test-js-fuel-metering-seals (test-js-num-lit-and-methods-seals (test-js-str-tpl-escape-seals (test-css-var-nested-scan-and-cache-pins (test-css-var-cascade-budget-and-legacy-pins (test-css-var-budget-and-grid-seals (test-css-var-scale-perf-seals (test-css-var-computed-inheritance-seals (test-css-var-cycle-seals (test-v15-pad-qsa-and-rx-ranges (test-js-vm-coercion-and-cmp (test-v15-url-port-dotseg-and-ipv6 (test-es6-desugar-ternary-crlf-and-params (test-sel-root-compound-and-grid-span (test-parseint-radix-and-toint32 (test-js-regex-ws-escape-pins p23)))))))))))))))))))))))
          (p25 (test-w10l-diet-seals p24))
-         (p26 (test-w7-clip-corners-clear-and-gaps (test-w7-occlusion-shrink-to-fit-and-linear-floats (test-w7-float-widths-3d-and-item-order (test-w7-float-lines-and-paint-order (test-w7-float-paint-and-bfc (test-w7-floats-bfc-transforms p25))))))))
-    (if (< p26 0)
+         (p26 (test-w7-clip-corners-clear-and-gaps (test-w7-occlusion-shrink-to-fit-and-linear-floats (test-w7-float-widths-3d-and-item-order (test-w7-float-lines-and-paint-order (test-w7-float-paint-and-bfc (test-w7-floats-bfc-transforms p25)))))))
+         (p27 (test-w7-table-sibling-reuse p26)))
+    (if (< p27 0)
       (error "FAIL: test_browser_regress failed")
-      (progn (print (cat "[PASS] test_browser_regress: " (str p26) "/" (str p26) " regression checks PASSED\n")) 0))))
+      (progn (print (cat "[PASS] test_browser_regress: " (str p27) "/" (str p27) " regression checks PASSED\n")) 0))))
