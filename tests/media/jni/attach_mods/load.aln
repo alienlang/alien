@@ -1,7 +1,7 @@
 ;;; tests/media/jni/attach_mods/load.aln -- Library loading, export calls, and capped-memory runs for the attach driver.
 
 (module attach_mods.load
-  (export load call call-all exif-error start call-capped show)
+  (export load call exif-error start call-capped show)
   (import attach_mods.layout :only (o-calls o-thread o-result o-old o-cap o-data o-ints o-fns o-got o-said names must))
 
   (extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
@@ -36,7 +36,7 @@
         (t (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> c-ptr) f b b d)))))
 
   ;; Calls exports i..9 and stores their results.
-  (def call-all ((b int) (i i64)) -> i64 !ffi
+  (def- call-all ((b int) (i i64)) -> i64 !ffi
     (if (fx>= i 10) 0 (progn (ffi-write-ptr b (fx+ (o-got) (fx* 8 i)) (call b i)) (call-all b (fx+ i 1)))))
 
   ;; Text of the exception that nativeExifOrientation raises for data that is no image.

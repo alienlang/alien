@@ -9,7 +9,4 @@
   (def test-r1-cam-opt-parity ((errs (list str))) -> (list str) (opt/test-r1-cam-opt-parity errs))
 
   ;; Regression tests sealing R1 Camera G5 audit findings: O(N) narrow tall vignette, O(1) identity skip, and gtab validation.
-  (def test-r1-cam-audit-seals ((errs (list str))) -> (list str) (audit/test-r1-cam-audit-seals errs))
-
-  ;; Main entry point returning MEDIA_W5_CAMERA_OK on success or FAIL list on failure.
-)
+  (def test-r1-cam-audit-seals ((errs (list str))) -> (list str) (audit/test-r1-cam-audit-seals errs)))
