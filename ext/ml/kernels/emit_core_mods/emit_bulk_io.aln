@@ -6,83 +6,53 @@
 
 (module emit_bulk_io
   (import ptx_emit_cabi :as cg)
+  (import emit_gir_table :as gt)
   (import emit_ptx_common :as pc)
   (export bulk-io-kernels emit-bulk-io-ptx-result
           emit-bulk-io-ptx emit-bulk-io-ptx-header)
 
   ;; Builds the shared 32-bit word loop and 0..3-byte tail scatter body (global or param source).
   (def- bulk-copy-body ((param-p bool)) -> (list any)
-    (let* ((dst (cg/c-var 'u64 "dst"))
-           (src-base (cg/c-var 'u64 "src_base"))
-           (len-v (cg/c-var 'u32 "len"))
-           (tid (cg/c-var 'u32 "tid"))
-           (ntid (cg/c-var 'u32 "ntid"))
-           (wend (cg/c-var 'u32 "wend"))
-           (idx (cg/c-var 'u32 "idx"))
-           (step (cg/c-var 'u32 "step"))
-           (tidx (cg/c-var 'u32 "tidx"))
-           (ld-w (lambda ((o any))
+    (let* ((ld-w (lambda ((o any))
                    (if param-p
-                     (cg/c-param-ld-dyn 'u32 "blk" (cg/c-ptr-add src-base o))
-                     (cg/c-ld 'u32 'global (cg/c-ptr-add src-base o)))))
+                     (gt/g1 "~xublk,Pwsrc_base,%a" o)
+                     (gt/g1 "DugPwsrc_base,%a" o))))
            (ld-b (lambda ((o any))
                    (if param-p
-                     (cg/c-param-ld-dyn 'u8 "blk" (cg/c-ptr-add src-base o))
-                     (cg/c-ld 'u8 'global (cg/c-ptr-add src-base o))))))
-      (list
-        (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
-        (cg/c-let "ntid" 'u32 (cg/c-coord 'bdim-x))
-        (cg/c-let "wend" 'u32 (cg/c-binop 'u32 'bit-and len-v (cg/c-lit 'u32 4294967292)))
-        (cg/c-let "idx" 'u32 (cg/c-binop 'u32 'shl tid (cg/c-lit 'u32 2)))
-        (cg/c-let "step" 'u32 (cg/c-binop 'u32 'shl ntid (cg/c-lit 'u32 2)))
-        (cg/c-while (cg/c-cmp 'lt 'u32 idx wend)
-          (list
-            (cg/c-let "off64" 'u64 (cg/c-cast 'u64 'u32 idx))
-            (cg/c-st 'global 'u32 (cg/c-ptr-add dst (cg/c-var 'u64 "off64"))
-                     (ld-w (cg/c-var 'u64 "off64")))
-            (cg/c-set "idx" 'u32 (cg/c-binop 'u32 'add idx step))))
-        (cg/c-let "tidx" 'u32 (cg/c-binop 'u32 'add wend tid))
-        (cg/c-if (cg/c-cmp 'lt 'u32 tidx len-v)
-          (list
-            (cg/c-let "toff64" 'u64 (cg/c-cast 'u64 'u32 tidx))
-            (cg/c-st 'global 'u8 (cg/c-ptr-add dst (cg/c-var 'u64 "toff64"))
-                     (ld-b (cg/c-var 'u64 "toff64"))))
-          nil))))
+                     (gt/g1 "~xyblk,Pwsrc_base,%a" o)
+                     (gt/g1 "DygPwsrc_base,%a" o)))))
+      (gt/g2 "[
+Ltid,uxt
+Lntid,uxW
+Lwend,u+u&ulen,U4294967292
+Lidx,u+uLutid,U2
+Lstep,u+uLuntid,U2
+&={uuidx,uwend,[
+Loff64,wCwuuidx,
+TguPwdst,woff64,%a
+Sidx,u+u+uidx,ustep,]
+Ltidx,u+u+uwend,utid,
+?={uutidx,ulen,[
+Ltoff64,wCwuutidx,
+TgyPwdst,wtoff64,%b]_]" (ld-w (cg/c-var 'u64 "off64")) (ld-b (cg/c-var 'u64 "toff64")))))
 
   ;; Builds the alien_bulk_scatter kernel (one CTA copies one 16-byte scatter-table row).
   (def- k-bulk-scatter () -> cg/CabiKernel
-    (cg/make-cabikernel
-      "alien_bulk_scatter"
-      (list (cg/cparam-ptr "staging") (cg/cparam-ptr "table"))
-      nil nil nil
-      (append
-        (list
-          (cg/c-let "row" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "table")
-                                             (cg/c-idx-u64 (cg/c-coord 'bid-x) 16)))
-          (cg/c-let "dst" 'u64 (cg/c-ld 'u64 'global (cg/c-var 'u64 "row")))
-          (cg/c-let "off" 'u32 (cg/c-ld 'u32 'global (cg/c-ptr-add (cg/c-var 'u64 "row") (cg/c-lit 'u64 8))))
-          (cg/c-let "len" 'u32 (cg/c-ld 'u32 'global (cg/c-ptr-add (cg/c-var 'u64 "row") (cg/c-lit 'u64 12))))
-          (cg/c-let "src_base" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "staging")
-                                                  (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "off")))))
-        (bulk-copy-body nil))))
+    (gt/g1 "Nalien_bulk_scatter,[kstaging,ktable,]___[
+Lrow,wPwtable,pxx16
+Ldst,wDwgwrow,
+Loff,uDugPwrow,W8
+Llen,uDugPwrow,W12
+Lsrc_base,wPwstaging,Cwuuoff,*a]" (bulk-copy-body nil)))
 
   ;; Builds the alien_bulk_param_scatter kernel (rows and payload carried in a 4 KiB param block).
   (def- k-bulk-param-scatter () -> cg/CabiKernel
-    (cg/make-cabikernel
-      "alien_bulk_param_scatter"
-      (list (cg/cparam-struct "blk" 8 4096))
-      nil nil nil
-      (append
-        (list
-          (cg/c-let "row_off" 'u64 (cg/c-idx-u64 (cg/c-coord 'bid-x) 16))
-          (cg/c-let "dst" 'u64 (cg/c-param-ld-dyn 'u64 "blk"
-                                                  (cg/c-ptr-add (cg/c-var 'u64 "row_off") (cg/c-lit 'u64 8))))
-          (cg/c-let "off" 'u32 (cg/c-param-ld-dyn 'u32 "blk"
-                                                  (cg/c-ptr-add (cg/c-var 'u64 "row_off") (cg/c-lit 'u64 16))))
-          (cg/c-let "len" 'u32 (cg/c-param-ld-dyn 'u32 "blk"
-                                                  (cg/c-ptr-add (cg/c-var 'u64 "row_off") (cg/c-lit 'u64 20))))
-          (cg/c-let "src_base" 'u64 (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "off"))))
-        (bulk-copy-body t))))
+    (gt/g1 "Nalien_bulk_param_scatter,[~oblk,8,4096]___[
+Lrow_off,wpxx16
+Ldst,w~xwblk,Pwrow_off,W8
+Loff,u~xublk,Pwrow_off,W16
+Llen,u~xublk,Pwrow_off,W20
+Lsrc_base,wCwuuoff,*a]" (bulk-copy-body t)))
 
   ;; Returns the ordered list of both bulk scatter CabiKernel definitions.
   (def bulk-io-kernels () -> (list any)

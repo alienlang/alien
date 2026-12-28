@@ -1,0 +1,579 @@
+;;; ext/ml/kernels/emit_gir_table.aln -- Compact printable GIR templates for the PTX kernel emitters.
+;;;
+;;; A template is an ASCII string in prefix order. g reads it left to right and calls the same
+;;; ptx_emit_cabi builders the emitters called directly, so the GIR, the checks and the PTX do not change.
+;;; Templates carry GIR operations only, never PTX text. Pure: --caps none and no dynamic calls.
+;;; A template that is cut short, or has an unknown code, a bad number, a bad name or a hole without an argument, is an
+;;; error.
+;;;
+;;; gir-decode-template turns a template back into builder calls. "Lip,wPwin,+wLwidx,U5" reads:
+;;;   (cg/c-let "ip" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "in") (cg/c-binop 'u64 'shl (cg/c-var 'u64 "idx") (cg/c-lit 'u32 5))))
+;;;
+;;; Values:
+;;;   %a        hole: the first argument; %b is the second, then on to %z, %A and %Z
+;;;   [v v *b]  list; *b splices in the list that hole b holds, and a newline before an element is ignored
+;;;   _ nil     ^ true     12 or -3 integer (a comma ends it when a digit follows)     $1.5, float
+;;;   'text,    string     :s symbol
+;;;   uname, fname, wname, iname, lname, bname,
+;;;             variable of type u32, f32, u64, i32, i64, bool
+;;;   Uv Fv Wv Iv  literal of type u32, f32, u64, i32
+;;;   other     builder code, then its operands in builder order: symbols as one code from the symbol list
+;;;             ($ starts a two-character code), names as text up to a comma, everything else as a value
+;;;
+;;; Builders (c- prefix omitted):
+;;;   L let. S set. ? if. @ for. & while. Q seq. . return. B sync. v var. K lit. x coord. + binop. ! unop.
+;;;   = cmp. # cmp-u. C cast. c bitcast. X select. m mul-wide. a fma. A mad. P ptr-add. p idx-u64. M math.
+;;;   D ld. T st. V ldv. Z stv. g ra-get. r ra-set. s ra-slot. R reg-array. z smem-base. k cparam-ptr.
+;;;   j cparam-scalar. N make-cabikernel. Y csmem-static. e bf16-to-f32. E f32-to-bf16. n bf16x2-lo-f32.
+;;;   o bf16x2-hi-f32. H pack-bf16x2. q shfl. d pred-ld. t pred-st. y cp-wait. O mma. J ldmatrix.
+;;;   G warp-sum-f32. ~a cp-commit. ~b atom. ~c with-minnctapersm. ~d pred-ldv. ~e pred-stv. ~f expf-ieee.
+;;;   ~g expf-fast. ~h f16-to-f32. ~i f32-to-f16. ~j cp-async. ~k mbar-wait. ~l mbar-init. ~m csmem-extern.
+;;;   ~n red. ~o cparam-struct. ~p pack-b32-u16. ~q prmt. ~r sync-warp. ~s vote. ~t bf16x2-fma.
+;;;   ~u cvt-round. ~v red-scoped. ~w param-ld. ~x param-ld-dyn. ~y testp-finite. ~z param-addr. ~A popc.
+;;;   ~B cparam-raw. ~C membar. ~D logf-ieee. ~E clz. ~F pack-f16x2. ~G e2m1-lane. ~H warp-max-f32.
+;;;   ~I math-f64. ~J mbar-arrive. ~K fence. ~L atom-cas. ~M dp4a. ~N tf32-rna. ~O pack-e4m3x2.
+;;;   ~P e4m3x2-to-f16x2. ~Q gelu-erf-exact. ~R gelu-tanh-fast. ~S globaltimer.
+;;;
+;;; Symbols:
+;;;   u u32. f f32. w u64. i i32. l i64. b bool. h u16. s s32. d f64. y u8. z s8. k bf16. e f16. B b32.
+;;;   S s64. D b64. H b16. + add. - sub. . mul. / div. r rem. m min. M max. X max-nan. N min-nan.
+;;;   & bit-and. o bit-or. ^ bit-xor. ~ bit-not. ! not. n neg. a abs. L shl. R shr. = eq. # ne. { lt. [ le.
+;;;   } gt. ] ge. J neu. K gtu. ? nan. g global. @ shared. G global-nc. C global-cs. t tid-x. T tid-y.
+;;;   x bid-x. Y bid-y. Z bid-z. W bdim-x. V gdim-x. U gdim-y. F bfly. A up. P down. E ex2-ftz. q sqrt-rn.
+;;;   Q ex2-approx. 1 rcp-rn. 2 rcp-ftz. 6 m16n8k16. 4 x4. 5 x2. c cg. I idx. O or. 7 any. 8 ballot. 9 rni.
+;;;   $a global-cg. $b after. $c rsqrt-approx. $d gl. $e global-relaxed-sys. $f global-relaxed-gpu.
+;;;   $g global-nc-l2-256. $h lg2-approx. $i before. $j global-release-sys. $k ca. $l e4m3.
+;;;   $m global-acquire. $n acq-rel. $o gpu. $p global-volatile. $q global-ca. $r tf32.
+;;;   $s relaxed-gpu-global. $t lg2-ftz. $u gdim-z. $v bdim-y. $w global-acquire-sys. $x dynamic-smem-size.
+;;;   $y rcp-approx. $z global-nc-l2-128. $A cta. $B m16n8k32. $C global-release-gpu.
+;;;   $D global-acquire-gpu. $E m16n8k8. $F geu. $G relaxed-sys. $H exch. $I sys. $J rsqrt-ftz. $K rmi.
+;;;   $L cos-approx. $M sin-approx. $N rz. $O and. $P global-cs-l2-256. $Q lane-id. $R lanemask-lt. $S rn.
+;;;   $T rpi. $U mul-ftz. $V ltu. $W leu. $X all. $Y num. $Z release-sys. $0 acq-rel-gpu. $1 global-cv.
+;;;   $2 global-wt. $3 inc. $4 dec. $5 tanh-approx. $6 global-relaxed. $7 param. $8 generic.
+;;;   $9 acq-rel-gpu-global. $+ f32-v4. $- global-evict-first-l2-256. $/ cluster-ctarank.
+
+(module emit_gir_table
+  (import ptx_emit_cabi :as cg)
+  (export g g1 g2 g3 g4 gn gir-decode gir-decode-template)
+
+  ;; Returns the symbol for a one-character code.
+  (def- sym1 ((c i64)) -> any
+    (case c
+      (117 'u32)
+      (102 'f32)
+      (119 'u64)
+      (105 'i32)
+      (108 'i64)
+      (98 'bool)
+      (104 'u16)
+      (115 's32)
+      (100 'f64)
+      (121 'u8)
+      (122 's8)
+      (107 'bf16)
+      (101 'f16)
+      (66 'b32)
+      (83 's64)
+      (68 'b64)
+      (72 'b16)
+      (43 'add)
+      (45 'sub)
+      (46 'mul)
+      (47 'div)
+      (114 'rem)
+      (109 'min)
+      (77 'max)
+      (88 'max-nan)
+      (78 'min-nan)
+      (38 'bit-and)
+      (111 'bit-or)
+      (94 'bit-xor)
+      (126 'bit-not)
+      (33 'not)
+      (110 'neg)
+      (97 'abs)
+      (76 'shl)
+      (82 'shr)
+      (61 'eq)
+      (35 'ne)
+      (123 'lt)
+      (91 'le)
+      (125 'gt)
+      (93 'ge)
+      (74 'neu)
+      (75 'gtu)
+      (63 'nan)
+      (103 'global)
+      (64 'shared)
+      (71 'global-nc)
+      (67 'global-cs)
+      (116 'tid-x)
+      (84 'tid-y)
+      (120 'bid-x)
+      (89 'bid-y)
+      (90 'bid-z)
+      (87 'bdim-x)
+      (86 'gdim-x)
+      (85 'gdim-y)
+      (70 'bfly)
+      (65 'up)
+      (80 'down)
+      (69 'ex2-ftz)
+      (113 'sqrt-rn)
+      (81 'ex2-approx)
+      (49 'rcp-rn)
+      (50 'rcp-ftz)
+      (54 'm16n8k16)
+      (52 'x4)
+      (53 'x2)
+      (99 'cg)
+      (73 'idx)
+      (79 'or)
+      (55 'any)
+      (56 'ballot)
+      (57 'rni)
+      (else (error (cat "gir template: unknown symbol code " (str c))))))
+
+  ;; Returns the symbol for the second character of a $ code.
+  (def- sym2 ((c i64)) -> any
+    (case c
+      (97 'global-cg)
+      (98 'after)
+      (99 'rsqrt-approx)
+      (100 'gl)
+      (101 'global-relaxed-sys)
+      (102 'global-relaxed-gpu)
+      (103 'global-nc-l2-256)
+      (104 'lg2-approx)
+      (105 'before)
+      (106 'global-release-sys)
+      (107 'ca)
+      (108 'e4m3)
+      (109 'global-acquire)
+      (110 'acq-rel)
+      (111 'gpu)
+      (112 'global-volatile)
+      (113 'global-ca)
+      (114 'tf32)
+      (115 'relaxed-gpu-global)
+      (116 'lg2-ftz)
+      (117 'gdim-z)
+      (118 'bdim-y)
+      (119 'global-acquire-sys)
+      (120 'dynamic-smem-size)
+      (121 'rcp-approx)
+      (122 'global-nc-l2-128)
+      (65 'cta)
+      (66 'm16n8k32)
+      (67 'global-release-gpu)
+      (68 'global-acquire-gpu)
+      (69 'm16n8k8)
+      (70 'geu)
+      (71 'relaxed-sys)
+      (72 'exch)
+      (73 'sys)
+      (74 'rsqrt-ftz)
+      (75 'rmi)
+      (76 'cos-approx)
+      (77 'sin-approx)
+      (78 'rz)
+      (79 'and)
+      (80 'global-cs-l2-256)
+      (81 'lane-id)
+      (82 'lanemask-lt)
+      (83 'rn)
+      (84 'rpi)
+      (85 'mul-ftz)
+      (86 'ltu)
+      (87 'leu)
+      (88 'all)
+      (89 'num)
+      (90 'release-sys)
+      (48 'acq-rel-gpu)
+      (49 'global-cv)
+      (50 'global-wt)
+      (51 'inc)
+      (52 'dec)
+      (53 'tanh-approx)
+      (54 'global-relaxed)
+      (55 'param)
+      (56 'generic)
+      (57 'acq-rel-gpu-global)
+      (43 'f32-v4)
+      (45 'global-evict-first-l2-256)
+      (47 'cluster-ctarank)
+      (else (error (cat "gir template: unknown symbol code $ " (str c))))))
+
+  ;; Returns the operand kinds of a one-character builder code: s symbol, n name, e value.
+  (def- sig1 ((c i64)) -> str
+    (case c
+      ((66 69 81 101 110 111 121) "e")
+      ((71 107 122) "n")
+      ((120) "s")
+      ((38 72 80 112) "ee")
+      ((115) "ne")
+      ((106) "ns")
+      ((75 77) "se")
+      ((118) "sn")
+      ((63) "eee")
+      ((89) "nee")
+      ((76 82 83) "nse")
+      ((103) "sne")
+      ((33 67 68 99) "sse")
+      ((114) "nsee")
+      ((65 74 88 97) "seee")
+      ((35 43 61 84 109) "ssee")
+      ((116) "essee")
+      ((86 90) "sseee")
+      ((100) "eessee")
+      ((78) "neeeee")
+      ((64) "nseeee")
+      ((113) "sseeee")
+      ((79) "ssssseeee")
+      (else "")))
+
+  ;; Returns the operand kinds for the second character of a ~ builder code.
+  (def- sig2 ((c i64)) -> str
+    (case c
+      ((65 69 74 78 80 82 102 103 104 105 114 121) "e")
+      ((72 122) "n")
+      ((67) "s")
+      ((70 71 79 99 107 108 112) "ee")
+      ((68 81 109) "ne")
+      ((66) "ns")
+      ((73) "se")
+      ((75) "ss")
+      ((77 113 116) "eee")
+      ((111) "nee")
+      ((119 120) "sne")
+      ((110 115) "ssee")
+      ((117) "ssse")
+      ((106) "seeee")
+      ((118) "sssee")
+      ((76 100 101) "esseee")
+      ((98) "esssee")
+      (else "")))
+
+  ;; Calls the builder of a one-character code with its operands.
+  (def- build1 ((c i64) (a (list any))) -> any
+    (case c
+      (76 (cg/c-let (nth 0 a) (nth 1 a) (nth 2 a)))
+      (83 (cg/c-set (nth 0 a) (nth 1 a) (nth 2 a)))
+      (63 (cg/c-if (nth 0 a) (nth 1 a) (nth 2 a)))
+      (64 (cg/c-for (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a)))
+      (38 (cg/c-while (nth 0 a) (nth 1 a)))
+      (81 (cg/c-seq (nth 0 a)))
+      (46 (cg/c-return))
+      (66 (cg/c-sync (nth 0 a)))
+      (118 (cg/c-var (nth 0 a) (nth 1 a)))
+      (75 (cg/c-lit (nth 0 a) (nth 1 a)))
+      (120 (cg/c-coord (nth 0 a)))
+      (43 (cg/c-binop (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a)))
+      (33 (cg/c-unop (nth 0 a) (nth 1 a) (nth 2 a)))
+      (61 (cg/c-cmp (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a)))
+      (35 (cg/c-cmp-u (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a)))
+      (67 (cg/c-cast (nth 0 a) (nth 1 a) (nth 2 a)))
+      (99 (cg/c-bitcast (nth 0 a) (nth 1 a) (nth 2 a)))
+      (88 (cg/c-select (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a)))
+      (109 (cg/c-mul-wide (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a)))
+      (97 (cg/c-fma (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a)))
+      (65 (cg/c-mad (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a)))
+      (80 (cg/c-ptr-add (nth 0 a) (nth 1 a)))
+      (112 (cg/c-idx-u64 (nth 0 a) (nth 1 a)))
+      (77 (cg/c-math (nth 0 a) (nth 1 a)))
+      (68 (cg/c-ld (nth 0 a) (nth 1 a) (nth 2 a)))
+      (84 (cg/c-st (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a)))
+      (86 (cg/c-ldv (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a)))
+      (90 (cg/c-stv (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a)))
+      (103 (cg/c-ra-get (nth 0 a) (nth 1 a) (nth 2 a)))
+      (114 (cg/c-ra-set (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a)))
+      (115 (cg/c-ra-slot (nth 0 a) (nth 1 a)))
+      (82 (cg/c-reg-array (nth 0 a) (nth 1 a) (nth 2 a)))
+      (122 (cg/c-smem-base (nth 0 a)))
+      (107 (cg/cparam-ptr (nth 0 a)))
+      (106 (cg/cparam-scalar (nth 0 a) (nth 1 a)))
+      (78 (cg/make-cabikernel (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a)))
+      (89 (cg/csmem-static (nth 0 a) (nth 1 a) (nth 2 a)))
+      (101 (cg/c-bf16-to-f32 (nth 0 a)))
+      (69 (cg/c-f32-to-bf16 (nth 0 a)))
+      (110 (cg/c-bf16x2-lo-f32 (nth 0 a)))
+      (111 (cg/c-bf16x2-hi-f32 (nth 0 a)))
+      (72 (cg/c-pack-bf16x2 (nth 0 a) (nth 1 a)))
+      (113 (cg/c-shfl (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a)))
+      (100 (cg/c-pred-ld (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a)))
+      (116 (cg/c-pred-st (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a)))
+      (121 (cg/c-cp-wait (nth 0 a)))
+      (79 (cg/c-mma (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a) (nth 7 a) (nth 8 a)))
+      (74 (cg/c-ldmatrix (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a)))
+      (71 (cg/c-warp-sum-f32 (nth 0 a)))
+      (else (error (cat "gir template: unknown builder code " (str c))))))
+
+  ;; Calls the builder for the second character of a ~ code with its operands.
+  (def- build2 ((c i64) (a (list any))) -> any
+    (case c
+      (97 (cg/c-cp-commit))
+      (98 (cg/c-atom (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a)))
+      (99 (cg/with-minnctapersm (nth 0 a) (nth 1 a)))
+      (100 (cg/c-pred-ldv (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a)))
+      (101 (cg/c-pred-stv (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a)))
+      (102 (cg/c-expf-ieee (nth 0 a)))
+      (103 (cg/c-expf-fast (nth 0 a)))
+      (104 (cg/c-f16-to-f32 (nth 0 a)))
+      (105 (cg/c-f32-to-f16 (nth 0 a)))
+      (106 (cg/c-cp-async (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a)))
+      (107 (cg/c-mbar-wait (nth 0 a) (nth 1 a)))
+      (108 (cg/c-mbar-init (nth 0 a) (nth 1 a)))
+      (109 (cg/csmem-extern (nth 0 a) (nth 1 a)))
+      (110 (cg/c-red (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a)))
+      (111 (cg/cparam-struct (nth 0 a) (nth 1 a) (nth 2 a)))
+      (112 (cg/c-pack-b32-u16 (nth 0 a) (nth 1 a)))
+      (113 (cg/c-prmt (nth 0 a) (nth 1 a) (nth 2 a)))
+      (114 (cg/c-sync-warp (nth 0 a)))
+      (115 (cg/c-vote (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a)))
+      (116 (cg/c-bf16x2-fma (nth 0 a) (nth 1 a) (nth 2 a)))
+      (117 (cg/c-cvt-round (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a)))
+      (118 (cg/c-red-scoped (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a)))
+      (119 (cg/c-param-ld (nth 0 a) (nth 1 a) (nth 2 a)))
+      (120 (cg/c-param-ld-dyn (nth 0 a) (nth 1 a) (nth 2 a)))
+      (121 (cg/c-testp-finite (nth 0 a)))
+      (122 (cg/c-param-addr (nth 0 a)))
+      (65 (cg/c-popc (nth 0 a)))
+      (66 (cg/cparam-raw (nth 0 a) (nth 1 a)))
+      (67 (cg/c-membar (nth 0 a)))
+      (68 (cg/c-logf-ieee (nth 0 a) (nth 1 a)))
+      (69 (cg/c-clz (nth 0 a)))
+      (70 (cg/c-pack-f16x2 (nth 0 a) (nth 1 a)))
+      (71 (cg/c-e2m1-lane (nth 0 a) (nth 1 a)))
+      (72 (cg/c-warp-max-f32 (nth 0 a)))
+      (73 (cg/c-math-f64 (nth 0 a) (nth 1 a)))
+      (74 (cg/c-mbar-arrive (nth 0 a)))
+      (75 (cg/c-fence (nth 0 a) (nth 1 a)))
+      (76 (cg/c-atom-cas (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a)))
+      (77 (cg/c-dp4a (nth 0 a) (nth 1 a) (nth 2 a)))
+      (78 (cg/c-tf32-rna (nth 0 a)))
+      (79 (cg/c-pack-e4m3x2 (nth 0 a) (nth 1 a)))
+      (80 (cg/c-e4m3x2-to-f16x2 (nth 0 a)))
+      (81 (cg/c-gelu-erf-exact (nth 0 a) (nth 1 a)))
+      (82 (cg/c-gelu-tanh-fast (nth 0 a)))
+      (83 (cg/c-globaltimer))
+      (else (error (cat "gir template: unknown builder code ~ " (str c))))))
+
+  ;; Returns the name of the builder of a one-character code.
+  (def- op1 ((c i64)) -> any
+    (case c
+      (76 'cg/c-let) (83 'cg/c-set) (63 'cg/c-if) (64 'cg/c-for) (38 'cg/c-while) (81 'cg/c-seq)
+      (46 'cg/c-return) (66 'cg/c-sync) (118 'cg/c-var) (75 'cg/c-lit) (120 'cg/c-coord) (43 'cg/c-binop)
+      (33 'cg/c-unop) (61 'cg/c-cmp) (35 'cg/c-cmp-u) (67 'cg/c-cast) (99 'cg/c-bitcast) (88 'cg/c-select)
+      (109 'cg/c-mul-wide) (97 'cg/c-fma) (65 'cg/c-mad) (80 'cg/c-ptr-add) (112 'cg/c-idx-u64) (77 'cg/c-math)
+      (68 'cg/c-ld) (84 'cg/c-st) (86 'cg/c-ldv) (90 'cg/c-stv) (103 'cg/c-ra-get) (114 'cg/c-ra-set)
+      (115 'cg/c-ra-slot) (82 'cg/c-reg-array) (122 'cg/c-smem-base) (107 'cg/cparam-ptr)
+      (106 'cg/cparam-scalar) (78 'cg/make-cabikernel) (89 'cg/csmem-static) (101 'cg/c-bf16-to-f32)
+      (69 'cg/c-f32-to-bf16) (110 'cg/c-bf16x2-lo-f32) (111 'cg/c-bf16x2-hi-f32) (72 'cg/c-pack-bf16x2)
+      (113 'cg/c-shfl) (100 'cg/c-pred-ld) (116 'cg/c-pred-st) (121 'cg/c-cp-wait) (79 'cg/c-mma)
+      (74 'cg/c-ldmatrix) (71 'cg/c-warp-sum-f32)
+      (else (error (cat "gir template: unknown builder code " (str c))))))
+
+  ;; Returns the name of the builder for the second character of a ~ code.
+  (def- op2 ((c i64)) -> any
+    (case c
+      (97 'cg/c-cp-commit) (98 'cg/c-atom) (99 'cg/with-minnctapersm) (100 'cg/c-pred-ldv) (101 'cg/c-pred-stv)
+      (102 'cg/c-expf-ieee) (103 'cg/c-expf-fast) (104 'cg/c-f16-to-f32) (105 'cg/c-f32-to-f16)
+      (106 'cg/c-cp-async) (107 'cg/c-mbar-wait) (108 'cg/c-mbar-init) (109 'cg/csmem-extern) (110 'cg/c-red)
+      (111 'cg/cparam-struct) (112 'cg/c-pack-b32-u16) (113 'cg/c-prmt) (114 'cg/c-sync-warp) (115 'cg/c-vote)
+      (116 'cg/c-bf16x2-fma) (117 'cg/c-cvt-round) (118 'cg/c-red-scoped) (119 'cg/c-param-ld)
+      (120 'cg/c-param-ld-dyn) (121 'cg/c-testp-finite) (122 'cg/c-param-addr) (65 'cg/c-popc)
+      (66 'cg/cparam-raw) (67 'cg/c-membar) (68 'cg/c-logf-ieee) (69 'cg/c-clz) (70 'cg/c-pack-f16x2)
+      (71 'cg/c-e2m1-lane) (72 'cg/c-warp-max-f32) (73 'cg/c-math-f64) (74 'cg/c-mbar-arrive) (75 'cg/c-fence)
+      (76 'cg/c-atom-cas) (77 'cg/c-dp4a) (78 'cg/c-tf32-rna) (79 'cg/c-pack-e4m3x2) (80 'cg/c-e4m3x2-to-f16x2)
+      (81 'cg/c-gelu-erf-exact) (82 'cg/c-gelu-tanh-fast) (83 'cg/c-globaltimer)
+      (else (error (cat "gir template: unknown builder code ~ " (str c))))))
+
+  ;; Returns the byte at index i. A template that ends early is an error.
+  (def- ch ((s str) (i i64)) -> i64
+    (if (fx< i (len s)) (byte s i) (error (cat "gir template: ends inside a value: " s))))
+
+  ;; Returns item k of the arguments. A missing argument is an error.
+  (def- arg ((k i64) (hs (list any))) -> any
+    (cond ((null hs) (error "gir template: hole without an argument"))
+          ((fx= k 0) (car hs))
+          (t (arg (fx- k 1) (cdr hs)))))
+
+  ;; Returns the argument that the hole character at index i names. To decode, returns its name: %a to %z, then %aa to %zz.
+  (def- hole ((s str) (i i64) (hs (list any)) (dec bool)) -> any
+    (let* ((c (ch s i)) (k (cond ((and (fx>= c 97) (fx<= c 122)) (fx- c 97))
+                                 ((and (fx>= c 65) (fx<= c 90)) (fx- c 39))
+                                 (t (error (cat "gir template: unknown hole code " (str c)))))))
+      (if dec
+        (let* ((m (mod k 26)) (x (sub "abcdefghijklmnopqrstuvwxyz" m (fx+ m 1)))) (sym (cat "%" x (if (fx< k 26) "" x))))
+        (arg k hs))))
+
+  ;; Finds the comma that ends the text starting at index i. Text holds letters, digits, spaces and _ . : $ @ + = -
+  (def- text-end ((s str) (i i64)) -> i64
+    (let ((c (ch s i)))
+      (cond ((fx= c 44) i)
+            ((or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 58)) (and (fx>= c 64) (fx<= c 90)))
+             (text-end s (fx+ i 1)))
+            (t (case c
+                 ((95 46 32 36 43 45 61) (text-end s (fx+ i 1)))
+                 (else (error (cat "gir template: bad character in text: " (str c)))))))))
+
+  ;; Reads a name operand: a hole or text up to a comma.
+  (def- rd-name ((s str) (i i64) (hs (list any)) (dec bool)) -> (values any i64)
+    (if (fx= (ch s i) 37)
+      (values (hole s (fx+ i 1) hs dec) (fx+ i 2))
+      (let ((e (text-end s i)))
+        (if (fx= e i) (error (cat "gir template: empty name at " (str i) ": " s)) (values (sub s i e) (fx+ e 1))))))
+
+  ;; Reads a symbol operand: a hole or a one- or two-character code. The decoder quotes symbols.
+  (def- rd-sym ((s str) (i i64) (hs (list any)) (dec bool)) -> (values any i64)
+    (let ((c (ch s i)))
+      (case c
+        (37 (values (hole s (fx+ i 1) hs dec) (fx+ i 2)))
+        (36 (values (quoted (sym2 (ch s (fx+ i 1))) dec) (fx+ i 2)))
+        (else (values (quoted (sym1 c) dec) (fx+ i 1))))))
+
+  ;; Returns symbol x, or the expression 'x to decode.
+  (def- quoted ((x any) (dec bool)) -> any (if dec (list 'quote x) x))
+
+  ;; True when byte c is a decimal digit.
+  (def- digit? ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
+
+  ;; Reads decimal digits from index i on, then skips one comma if present.
+  (def- rd-int ((s str) (i i64) (n i64) (acc i64)) -> (values i64 i64)
+    (let ((c (if (fx< i n) (byte s i) 0)))
+      (cond
+        ((digit? c) (rd-int s (fx+ i 1) n (+ (* acc 10) (fx- c 48))))
+        ((fx= c 44) (values acc (fx+ i 1)))
+        (t (values acc i)))))
+
+  ;; Fails on the malformed number at index i.
+  (def- bad-number ((s str) (i i64)) -> any (error (cat "gir template: bad number at " (str i) ": " s)))
+
+  ;; Skips one or more digits from index i on.
+  (def- digits ((s str) (i i64)) -> i64
+    (cond ((not (digit? (ch s i))) (bad-number s i))
+          ((digit? (ch s (fx+ i 1))) (digits s (fx+ i 1)))
+          (t (fx+ i 1))))
+
+  ;; Returns index i, or the index after it when the character there is a or b.
+  (def- skip ((s str) (i i64) (a i64) (b i64)) -> i64
+    (let ((c (ch s i))) (if (or (fx= c a) (fx= c b)) (fx+ i 1) i)))
+
+  ;; Reads a float such as -1.5e-7 that a comma ends.
+  (def- rd-float ((s str) (i i64)) -> (values any i64)
+    (let* ((a (digits s (skip s i 45 45)))
+           (b (if (fx= (ch s a) 46) (digits s (fx+ a 1)) a))
+           (e (if (fx= (ch s b) 101) (digits s (skip s (fx+ b 1) 43 45)) b)))
+      (if (fx= (ch s e) 44)
+        (values (f64 (sub s i e)) (fx+ e 1))
+        (bad-number s i))))
+
+  ;; Pushes the elements of the argument xs of a splice onto the reversed list acc.
+  (def- push-all ((xs any) (acc (list any))) -> (list any)
+    (cond ((null xs) acc)
+          ((pairp xs) (push-all (cdr xs) (cons (car xs) acc)))
+          (t (error "gir template: spliced argument is not a list"))))
+
+  ;; Returns the append expression of a decoded list with splices: xs holds the items before the ones in run and rest.
+  (def- append-expr ((xs (list any)) (run (list any)) (rest (list any))) -> any
+    (let ((out (if (null run) rest (cons (cons 'list run) rest))))
+      (cond ((null xs) (cons 'append out))
+            ((and (pairp (car xs)) (eq (car (car xs)) 'splice)) (append-expr (cdr xs) nil (cons (nth 1 (car xs)) out)))
+            (t (append-expr (cdr xs) (cons (car xs) run) rest)))))
+
+  ;; Finishes a list from its reversed items. The decoder writes (list ...), or (append ...) when it has splices.
+  (def- end-list ((acc (list any)) (spliced bool) (dec bool)) -> any
+    (cond ((or (null acc) (not dec)) (reverse acc))
+          (spliced (append-expr acc nil nil))
+          (t (cons 'list (reverse acc)))))
+
+  ;; Reads list elements up to the closing bracket. spliced tells that the decoder has met a splice.
+  (def- rd-list ((s str) (i i64) (hs (list any)) (dec bool) (acc (list any)) (spliced bool)) -> (values any i64)
+    (case (ch s i)
+      (93 (values (end-list acc spliced dec) (fx+ i 1)))
+      (10 (rd-list s (fx+ i 1) hs dec acc spliced))
+      (42 (let ((v (hole s (fx+ i 1) hs dec)))
+            (if dec
+              (rd-list s (fx+ i 2) hs dec (cons (list 'splice v) acc) t)
+              (rd-list s (fx+ i 2) hs dec (push-all v acc) nil))))
+      (else (bind (v j) (rd s i hs dec) (rd-list s j hs dec (cons v acc) spliced)))))
+
+  ;; Reads operands k.. of the kinds in sig, returning them in order.
+  (def- rd-args ((s str) (i i64) (hs (list any)) (dec bool) (sig str) (k i64) (acc (list any))) -> (values any i64)
+    (if (fx>= k (len sig))
+      (values (reverse acc) i)
+      (bind (v j) (case (byte sig k) (115 (rd-sym s i hs dec)) (110 (rd-name s i hs dec)) (else (rd s i hs dec)))
+        (rd-args s j hs dec sig (fx+ k 1) (cons v acc)))))
+
+  ;; Reads one value at index i and returns it with the index after it. With dec, the value is the expression that builds
+  ;; it, so the emitters and the decoder read one grammar.
+  (def- rd ((s str) (i i64) (hs (list any)) (dec bool)) -> (values any i64)
+    (let ((c (ch s i)))
+      (case c
+        (37 (values (hole s (fx+ i 1) hs dec) (fx+ i 2)))
+        (91 (rd-list s (fx+ i 1) hs dec nil nil))
+        (95 (values nil (fx+ i 1)))
+        (94 (values t (fx+ i 1)))
+        ((48 49 50 51 52 53 54 55 56 57) (rd-int s i (len s) 0))
+        (45 (if (digit? (ch s (fx+ i 1)))
+              (bind (v j) (rd-int s (fx+ i 1) (len s) 0) (values (- 0 v) j))
+              (bad-number s i)))
+        (36 (rd-float s (fx+ i 1)))
+        (39 (let ((e (text-end s (fx+ i 1)))) (values (sub s (fx+ i 1) e) (fx+ e 1))))
+        (58 (rd-sym s (fx+ i 1) hs dec))
+        ((117 102 119 105 108 98)
+         (bind (v j) (rd-name s (fx+ i 1) hs dec)
+           (values (if dec (list 'cg/c-var (quoted (sym1 c) dec) v) (cg/c-var (sym1 c) v)) j)))
+        ((85 70 87 73)
+         (bind (v j) (rd s (fx+ i 1) hs dec)
+           (let ((ty (sym1 (fx+ c 32)))) (values (if dec (list 'cg/c-lit (quoted ty dec) v) (cg/c-lit ty v)) j))))
+        (126 (let ((d (ch s (fx+ i 1))))
+               (bind (a j) (rd-args s (fx+ i 2) hs dec (sig2 d) 0 nil)
+                 (values (if dec (cons (op2 d) a) (build2 d a)) j))))
+        (else (bind (a j) (rd-args s (fx+ i 1) hs dec (sig1 c) 0 nil)
+                (values (if dec (cons (op1 c) a) (build1 c a)) j))))))
+
+  ;; Reads the one value that template s holds.
+  (def- rd-all ((s str) (hs (list any)) (dec bool)) -> any
+    (bind (v j) (rd s 0 hs dec)
+      (if (fx= j (len s)) v (error (cat "gir template: text after the value: " s)))))
+
+  ;; Builds the GIR of template s with the hole arguments hs.
+  (def gn ((s str) (hs (list any))) -> any (rd-all s hs nil))
+
+  ;; Builds the GIR of a template without holes.
+  (def g ((s str)) -> any (gn s nil))
+  ;; Builds the GIR of a template with one hole.
+  (def g1 ((s str) (a any)) -> any (gn s (list a)))
+  ;; Builds the GIR of a template with two holes.
+  (def g2 ((s str) (a any) (b any)) -> any (gn s (list a b)))
+  ;; Builds the GIR of a template with three holes.
+  (def g3 ((s str) (a any) (b any) (c any)) -> any (gn s (list a b c)))
+  ;; Builds the GIR of a template with four holes.
+  (def g4 ((s str) (a any) (b any) (c any) (d any)) -> any (gn s (list a b c d)))
+
+  ;; ---- Decoder ----
+
+  ;; Returns the expression that template s stands for, as data: the cg/ builder calls an emitter would write by hand.
+  ;; Holes are the symbols %a, %b and on, so the expression evaluates to (gn s hs) when they are bound to hs.
+  (def gir-decode ((s str)) -> any (rd-all s nil t))
+
+  ;; True when an operand stays on the line of its call: an atom or a quoted symbol.
+  (def- short? ((x any)) -> bool (or (not (pairp x)) (eq (car x) 'quote)))
+
+  ;; Prints operands. Short ones that come first follow the call name; every other one starts with pad, a new line.
+  (def- pp-args ((xs (list any)) (pad str) (lead bool) (acc (list str))) -> str
+    (if (null xs)
+      (apply cat (reverse acc))
+      (let ((on (and lead (short? (car xs)))))
+        (pp-args (cdr xs) pad on (cons (if on (cat " " (format-sexp (car xs))) (cat pad (pp (car xs) pad))) acc)))))
+
+  ;; Prints an expression that follows pad, a new line with its indent. A call that passes column 100 is broken up.
+  (def- pp ((x any) (pad str)) -> str
+    (let ((flat (format-sexp x)))
+      (if (or (short? x) (fx<= (fx+ (len pad) (len flat)) 101))
+        flat
+        (cat "(" (str (car x)) (pp-args (cdr x) (cat pad "  ") t nil) ")"))))
+
+  ;; Decodes template s to indented source text, for people who read or debug an emitter.
+  (def gir-decode-template ((s str)) -> str (pp (gir-decode s) "\n")))

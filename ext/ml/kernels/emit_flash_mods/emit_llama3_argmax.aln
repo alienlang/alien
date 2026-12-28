@@ -6,124 +6,80 @@
 
 (module emit_llama3_argmax
   (import ptx_emit_cabi :as cg)
+  (import emit_gir_table :as gt)
   (import emit_ptx_common :as pc)
   (export llama3-argmax-kernels emit-llama3-argmax-ptx-result emit-llama3-argmax-ptx emit-llama3-argmax-ptx-header)
 
   ;; Emits one warp butterfly u64 max reduction step on variable vname with XOR offset off.
   (def- warp-max-u64-step ((vname str) (off i64)) -> (list any)
     (let ((mv (cg/c-var 'u64 vname))
-          (mask (cg/c-lit 'u32 4294967295))
-          (cl (cg/c-lit 'u32 31))
           (oe (cg/c-lit 'u32 off)))
-      (cg/c-seq
-        (list
-          (cg/c-let "_lo" 'u32 (cg/c-cast 'u32 'u64 mv))
-          (cg/c-let "_hi" 'u32 (cg/c-cast 'u32 'u64 (cg/c-binop 'u64 'shr mv (cg/c-lit 'u32 32))))
-          (cg/c-let "_a" 'u32 (cg/c-shfl 'u32 'bfly (cg/c-var 'u32 "_lo") oe cl mask))
-          (cg/c-let "_b" 'u32 (cg/c-shfl 'u32 'bfly (cg/c-var 'u32 "_hi") oe cl mask))
-          (cg/c-let "_v" 'u64
-            (cg/c-binop 'u64 'bit-or
-              (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "_b")) (cg/c-lit 'u32 32))
-              (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "_a"))))
-          (cg/c-set vname 'u64 (cg/c-binop 'u64 'max mv (cg/c-var 'u64 "_v")))))))
-
-  ;; Packs u32 key and u32 idx into composite u64 ((key << 32) | (~idx)) for max-key, min-index ordering.
-  (def- pack-key-idx ((key-e any) (idx-e any)) -> any
-    (cg/c-binop 'u64 'bit-or
-      (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'u32 key-e) (cg/c-lit 'u32 32))
-      (cg/c-cast 'u64 'u32 (cg/c-unop 'u32 'bit-not idx-e))))
+      (gt/g3 "Q[
+L_lo,uCuw%a
+L_hi,uCuw+wR%aU32
+L_a,uquFu_lo,%bU31U4294967295
+L_b,uquFu_hi,%bU31U4294967295
+L_v,w+wo+wLCwuu_b,U32Cwuu_a,
+S%cw+wM%aw_v,]" mv oe vname)))
 
   ;; Builds the l3am_shard kernel reducing each row's bf16 shard [B, V] into one 4-f32 (key_hi, key_lo, idx, 0) record.
   (def- k-l3am-shard () -> cg/CabiKernel
-    (cg/make-cabikernel "l3am_shard"
-      (list (cg/cparam-ptr "logits") (cg/cparam-ptr "rec")
-            (cg/cparam-scalar "B" 'u32) (cg/cparam-scalar "V" 'u32)
-            (cg/cparam-scalar "rank" 'u32) (cg/cparam-scalar "off" 'u32))
-      256 nil
-      (list (cg/csmem-static "warp_best" 8 64))
+    (gt/gn "Nl3am_shard,[klogits,krec,jB,ujV,ujrank,ujoff,u]256_[Ywarp_best,8,64][
+Lrow,uxx
+Ltid,uxt
+Lsm,uzwarp_best,
+Lxbase,wPwlogits,+wLmwuurow,uV,U1
+Lm,wW0
+@i,uutid,uV,U256[
+Lh,hDhGPwxbase,pui,2
+Lu,u+uLCuhvhh,U16
+Lisnan,b=}u+u&uu,U2147483647U2139095040
+Lisneg,b=#u+u&uu,U2147483648U0
+Lord,uXubisneg,!u~uu,+uouu,U2147483648
+Lkey,uXubisnan,U4294967295uord,
+Lc,w+wo+wLCwuukey,U32Cwu!u~+u+uoff,ui,
+Sm,w+wMwm,wc,]%a%b%c%d%e
+?==u+u&utid,U31U0[
+Lwa,u+u+usm,+uL+uRutid,U5U3
+T@wuwa,wm,]_
+B0
+?==uutid,U0[
+Lbest,wDw@usm,
+@w,uU1U8U1[
+Lwv,wDw@+u+usm,+uLuw,U3
+Sbest,w+wMwbest,wwv,]
+Lbkey,uCuw+wRwbest,U32
+Lbidx,u!u~Cuwwbest,
+Lrptr,wPwrec,+wL+w+mwuurank,uB,Cwuurow,U4
+Tgfwrptr,Cfu+uRubkey,U16
+TgfPwrptr,W4Cfu+u&ubkey,U65535
+TgfPwrptr,W8Cfuubidx,
+TgfPwrptr,W12F$0,]_]"
       (list
-        (cg/c-let "row" 'u32 (cg/c-coord 'bid-x))
-        (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
-        (cg/c-let "sm" 'u32 (cg/c-smem-base "warp_best"))
-        (cg/c-let "xbase" 'u64
-          (cg/c-ptr-add (cg/c-var 'u64 "logits")
-            (cg/c-binop 'u64 'shl (cg/c-mul-wide 'u64 'u32 (cg/c-var 'u32 "row") (cg/c-var 'u32 "V")) (cg/c-lit 'u32 1))))
-        (cg/c-let "m" 'u64 (cg/c-lit 'u64 0))
-        (cg/c-for "i" 'u32 (cg/c-var 'u32 "tid") (cg/c-var 'u32 "V") (cg/c-lit 'u32 256)
-          (list
-            (cg/c-let "h" 'u16 (cg/c-ld 'u16 'global-nc (cg/c-ptr-add (cg/c-var 'u64 "xbase") (cg/c-idx-u64 (cg/c-var 'u32 "i") 2))))
-            (cg/c-let "u" 'u32 (cg/c-binop 'u32 'shl (cg/c-cast 'u32 'u16 (cg/c-var 'u16 "h")) (cg/c-lit 'u32 16)))
-            (cg/c-let "isnan" 'bool (cg/c-cmp 'gt 'u32 (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "u") (cg/c-lit 'u32 2147483647)) (cg/c-lit 'u32 2139095040)))
-            (cg/c-let "isneg" 'bool (cg/c-cmp 'ne 'u32 (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "u") (cg/c-lit 'u32 2147483648)) (cg/c-lit 'u32 0)))
-            (cg/c-let "ord" 'u32
-              (cg/c-select 'u32 (cg/c-var 'bool "isneg")
-                (cg/c-unop 'u32 'bit-not (cg/c-var 'u32 "u"))
-                (cg/c-binop 'u32 'bit-or (cg/c-var 'u32 "u") (cg/c-lit 'u32 2147483648))))
-            (cg/c-let "key" 'u32 (cg/c-select 'u32 (cg/c-var 'bool "isnan") (cg/c-lit 'u32 4294967295) (cg/c-var 'u32 "ord")))
-            (cg/c-let "c" 'u64 (pack-key-idx (cg/c-var 'u32 "key") (cg/c-binop 'u32 'add (cg/c-var 'u32 "off") (cg/c-var 'u32 "i"))))
-            (cg/c-set "m" 'u64 (cg/c-binop 'u64 'max (cg/c-var 'u64 "m") (cg/c-var 'u64 "c")))))
         (warp-max-u64-step "m" 16)
         (warp-max-u64-step "m" 8)
         (warp-max-u64-step "m" 4)
         (warp-max-u64-step "m" 2)
-        (warp-max-u64-step "m" 1)
-        (cg/c-if (cg/c-cmp 'eq 'u32 (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "tid") (cg/c-lit 'u32 31)) (cg/c-lit 'u32 0))
-          (list
-            (cg/c-let "wa" 'u32
-              (cg/c-binop 'u32 'add (cg/c-var 'u32 "sm")
-                (cg/c-binop 'u32 'shl (cg/c-binop 'u32 'shr (cg/c-var 'u32 "tid") (cg/c-lit 'u32 5)) (cg/c-lit 'u32 3))))
-            (cg/c-st 'shared 'u64 (cg/c-var 'u32 "wa") (cg/c-var 'u64 "m")))
-          nil)
-        (cg/c-sync 0)
-        (cg/c-if (cg/c-cmp 'eq 'u32 (cg/c-var 'u32 "tid") (cg/c-lit 'u32 0))
-          (list
-            (cg/c-let "best" 'u64 (cg/c-ld 'u64 'shared (cg/c-var 'u32 "sm")))
-            (cg/c-for "w" 'u32 (cg/c-lit 'u32 1) (cg/c-lit 'u32 8) (cg/c-lit 'u32 1)
-              (list
-                (cg/c-let "wv" 'u64
-                  (cg/c-ld 'u64 'shared (cg/c-binop 'u32 'add (cg/c-var 'u32 "sm") (cg/c-binop 'u32 'shl (cg/c-var 'u32 "w") (cg/c-lit 'u32 3)))))
-                (cg/c-set "best" 'u64 (cg/c-binop 'u64 'max (cg/c-var 'u64 "best") (cg/c-var 'u64 "wv")))))
-            (cg/c-let "bkey" 'u32 (cg/c-cast 'u32 'u64 (cg/c-binop 'u64 'shr (cg/c-var 'u64 "best") (cg/c-lit 'u32 32))))
-            (cg/c-let "bidx" 'u32 (cg/c-unop 'u32 'bit-not (cg/c-cast 'u32 'u64 (cg/c-var 'u64 "best"))))
-            (cg/c-let "rptr" 'u64
-              (cg/c-ptr-add (cg/c-var 'u64 "rec")
-                (cg/c-binop 'u64 'shl
-                  (cg/c-binop 'u64 'add (cg/c-mul-wide 'u64 'u32 (cg/c-var 'u32 "rank") (cg/c-var 'u32 "B"))
-                                        (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "row")))
-                  (cg/c-lit 'u32 4))))
-            (cg/c-st 'global 'f32 (cg/c-var 'u64 "rptr") (cg/c-cast 'f32 'u32 (cg/c-binop 'u32 'shr (cg/c-var 'u32 "bkey") (cg/c-lit 'u32 16))))
-            (cg/c-st 'global 'f32 (cg/c-ptr-add (cg/c-var 'u64 "rptr") (cg/c-lit 'u64 4))
-                     (cg/c-cast 'f32 'u32 (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "bkey") (cg/c-lit 'u32 65535))))
-            (cg/c-st 'global 'f32 (cg/c-ptr-add (cg/c-var 'u64 "rptr") (cg/c-lit 'u64 8)) (cg/c-cast 'f32 'u32 (cg/c-var 'u32 "bidx")))
-            (cg/c-st 'global 'f32 (cg/c-ptr-add (cg/c-var 'u64 "rptr") (cg/c-lit 'u64 12)) (cg/c-lit 'f32 0.0)))
-          nil))))
+        (warp-max-u64-step "m" 1))))
 
   ;; Builds the l3am_merge kernel selecting the winning token index over W sharded records per batch row.
   (def- k-l3am-merge () -> cg/CabiKernel
-    (cg/make-cabikernel "l3am_merge"
-      (list (cg/cparam-ptr "rec") (cg/cparam-ptr "tokens")
-            (cg/cparam-scalar "B" 'u32) (cg/cparam-scalar "W" 'u32))
-      256 nil nil
-      (list
-        (cg/c-let "row" 'u32 (cg/c-binop 'u32 'add (cg/c-binop 'u32 'shl (cg/c-coord 'bid-x) (cg/c-lit 'u32 8)) (cg/c-coord 'tid-x)))
-        (cg/c-if (cg/c-cmp 'ge 'u32 (cg/c-var 'u32 "row") (cg/c-var 'u32 "B")) (list (cg/c-return)) nil)
-        (cg/c-let "m" 'u64 (cg/c-lit 'u64 0))
-        (cg/c-let "row64" 'u64 (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "row")))
-        (cg/c-for "r" 'u32 (cg/c-lit 'u32 0) (cg/c-var 'u32 "W") (cg/c-lit 'u32 1)
-          (list
-            (cg/c-let "p" 'u64
-              (cg/c-ptr-add (cg/c-var 'u64 "rec")
-                (cg/c-binop 'u64 'shl
-                  (cg/c-binop 'u64 'add (cg/c-mul-wide 'u64 'u32 (cg/c-var 'u32 "r") (cg/c-var 'u32 "B")) (cg/c-var 'u64 "row64"))
-                  (cg/c-lit 'u32 4))))
-            (cg/c-let "k0" 'u32 (cg/c-cast 'u32 'f32 (cg/c-ld 'f32 'global-nc (cg/c-var 'u64 "p"))))
-            (cg/c-let "k1" 'u32 (cg/c-cast 'u32 'f32 (cg/c-ld 'f32 'global-nc (cg/c-ptr-add (cg/c-var 'u64 "p") (cg/c-lit 'u64 4)))))
-            (cg/c-let "idx" 'u32 (cg/c-cast 'u32 'f32 (cg/c-ld 'f32 'global-nc (cg/c-ptr-add (cg/c-var 'u64 "p") (cg/c-lit 'u64 8)))))
-            (cg/c-let "key" 'u32 (cg/c-binop 'u32 'bit-or (cg/c-binop 'u32 'shl (cg/c-var 'u32 "k0") (cg/c-lit 'u32 16)) (cg/c-var 'u32 "k1")))
-            (cg/c-let "c" 'u64 (pack-key-idx (cg/c-var 'u32 "key") (cg/c-var 'u32 "idx")))
-            (cg/c-set "m" 'u64 (cg/c-binop 'u64 'max (cg/c-var 'u64 "m") (cg/c-var 'u64 "c")))))
-        (cg/c-let "win" 'u32 (cg/c-unop 'u32 'bit-not (cg/c-cast 'u32 'u64 (cg/c-var 'u64 "m"))))
-        (cg/c-st 'global 'u32 (cg/c-ptr-add (cg/c-var 'u64 "tokens") (cg/c-idx-u64 (cg/c-var 'u32 "row") 4)) (cg/c-var 'u32 "win")))))
+    (gt/g "Nl3am_merge,[krec,ktokens,jB,ujW,u]256__[
+Lrow,u+u++uLxxU8xt
+?=]uurow,uB,[
+.]_
+Lm,wW0
+Lrow64,wCwuurow,
+@r,uU0uW,U1[
+Lp,wPwrec,+wL+w+mwuur,uB,wrow64,U4
+Lk0,uCufDfGwp,
+Lk1,uCufDfGPwp,W4
+Lidx,uCufDfGPwp,W8
+Lkey,u+uo+uLuk0,U16uk1,
+Lc,w+wo+wLCwuukey,U32Cwu!u~uidx,
+Sm,w+wMwm,wc,]
+Lwin,u!u~Cuwwm,
+TguPwtokens,purow,4uwin,]"))
 
   ;; Returns the ordered list of all 2 Llama-3 argmax CabiKernel definitions.
   (def llama3-argmax-kernels () -> (list any)

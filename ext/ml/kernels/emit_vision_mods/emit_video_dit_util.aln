@@ -3,6 +3,7 @@
 
 (module emit_video_dit_util
   (import ptx_emit_cabi :as cg)
+  (import emit_gir_table :as gt)
   (export
     ;; Literal and variable helpers
     l-u32 l-i32 l-u64 l-i64 l-f32 l-f64 l-u16
@@ -147,89 +148,109 @@
   (def ra-name-idx ((row i64) (stride i64) (col i64)) -> i64 (fx+ (fx* row stride) col))
 
   ;; Rounds f32 value to bf16 and widens back to f32 (matches eager bf16 rounding vd_rbf).
-  (def vd-rbf ((x any)) -> any (cg/c-bf16-to-f32 (cg/c-f32-to-bf16 x)))
+  (def vd-rbf ((x any)) -> any (gt/g1 "eE%a" x))
 
   ;; Exact division-based SiLU matching vd_silu(x) = x / (1 + ex2(-x * log2(e))).
   (def vd-silu ((x any)) -> any
-    (f32-div x (f32+ (l-f32 1.0)
-                  (cg/c-math 'ex2-approx (f32* (cg/c-unop 'f32 'neg x) (l-f32 1.4426950408889634))))))
+    (gt/g1 "+f/%a+f+F$1,MQ+f.!fn%aF$1.4426950408889634," x))
 
   ;; Approximate-reciprocal SiLU matching vd_silu_fast(x) = x * rcp.approx(1 + ex2(-x * log2(e))).
   (def vd-silu-fast ((x any)) -> any
-    (f32* x (cg/c-math 'rcp-approx
-                       (f32+ (l-f32 1.0)
-                             (cg/c-math 'ex2-approx (f32* (cg/c-unop 'f32 'neg x) (l-f32 1.4426950408889634)))))))
+    (gt/g1 "+f.%aM$y+f+F$1,MQ+f.!fn%aF$1.4426950408889634," x))
 
   ;; Unpacks four u32 words (w0..w3) of packed bf16x2 into 8 f32 slots of reg-array dst at base offset.
   (def vd-unpack8-to-ra ((w0 str) (w1 str) (w2 str) (w3 str) (dst str) (base i64)) -> (list any)
-    (cg/c-seq
+    (gt/gn "Q[
+r%af%bnu%c
+r%af%dou%c
+r%af%enu%f
+r%af%gou%f
+r%af%hnu%i
+r%af%jou%i
+r%af%knu%l
+r%af%mou%l]"
       (list
-        (cg/c-ra-set dst 'f32 (fx+ base 0) (cg/c-bf16x2-lo-f32 (v-u32 w0)))
-        (cg/c-ra-set dst 'f32 (fx+ base 1) (cg/c-bf16x2-hi-f32 (v-u32 w0)))
-        (cg/c-ra-set dst 'f32 (fx+ base 2) (cg/c-bf16x2-lo-f32 (v-u32 w1)))
-        (cg/c-ra-set dst 'f32 (fx+ base 3) (cg/c-bf16x2-hi-f32 (v-u32 w1)))
-        (cg/c-ra-set dst 'f32 (fx+ base 4) (cg/c-bf16x2-lo-f32 (v-u32 w2)))
-        (cg/c-ra-set dst 'f32 (fx+ base 5) (cg/c-bf16x2-hi-f32 (v-u32 w2)))
-        (cg/c-ra-set dst 'f32 (fx+ base 6) (cg/c-bf16x2-lo-f32 (v-u32 w3)))
-        (cg/c-ra-set dst 'f32 (fx+ base 7) (cg/c-bf16x2-hi-f32 (v-u32 w3))))))
+        dst
+        (fx+ base 0)
+        w0
+        (fx+ base 1)
+        (fx+ base 2)
+        w1
+        (fx+ base 3)
+        (fx+ base 4)
+        w2
+        (fx+ base 5)
+        (fx+ base 6)
+        w3
+        (fx+ base 7))))
 
   ;; Packs 8 f32 slots of reg-array src at base offset into four u32 variables (w0..w3).
   (def vd-pack8-from-ra ((src str) (base i64) (w0 str) (w1 str) (w2 str) (w3 str)) -> (list any)
-    (cg/c-seq
+    (gt/gn "Q[
+S%auHgf%b%cgf%b%d
+S%euHgf%b%fgf%b%g
+S%huHgf%b%igf%b%j
+S%kuHgf%b%lgf%b%m]"
       (list
-        (cg/c-set w0 'u32 (cg/c-pack-bf16x2 (cg/c-ra-get 'f32 src (fx+ base 0)) (cg/c-ra-get 'f32 src (fx+ base 1))))
-        (cg/c-set w1 'u32 (cg/c-pack-bf16x2 (cg/c-ra-get 'f32 src (fx+ base 2)) (cg/c-ra-get 'f32 src (fx+ base 3))))
-        (cg/c-set w2 'u32 (cg/c-pack-bf16x2 (cg/c-ra-get 'f32 src (fx+ base 4)) (cg/c-ra-get 'f32 src (fx+ base 5))))
-        (cg/c-set w3 'u32 (cg/c-pack-bf16x2 (cg/c-ra-get 'f32 src (fx+ base 6)) (cg/c-ra-get 'f32 src (fx+ base 7)))))))
+        w0
+        src
+        (fx+ base 0)
+        (fx+ base 1)
+        w1
+        (fx+ base 2)
+        (fx+ base 3)
+        w2
+        (fx+ base 4)
+        (fx+ base 5)
+        w3
+        (fx+ base 6)
+        (fx+ base 7))))
 
   ;; Loads 16 bytes (8 bf16) from global addr-e via v4.u32 and unpacks into reg-array dst[base..base+7].
   (def vd-load-bf16x8-ra ((addr-e any) (dst str) (base i64)) -> (list any)
-    (cg/c-seq
-      (list
-        (cg/c-let "__q0" 'u32 (l-u32 0)) (cg/c-let "__q1" 'u32 (l-u32 0))
-        (cg/c-let "__q2" 'u32 (l-u32 0)) (cg/c-let "__q3" 'u32 (l-u32 0))
-        (cg/c-ldv 'global 'u32 4 (list "__q0" "__q1" "__q2" "__q3") addr-e)
-        (vd-unpack8-to-ra "__q0" "__q1" "__q2" "__q3" dst base))))
+    (gt/g2 "Q[
+L__q0,uU0
+L__q1,uU0
+L__q2,uU0
+L__q3,uU0
+Vgu4['__q0,'__q1,'__q2,'__q3,]%a%b]" addr-e (vd-unpack8-to-ra "__q0" "__q1" "__q2" "__q3" dst base)))
 
   ;; Packs reg-array src[base..base+7] into 8 bf16 and stores 16 bytes to global addr-e via v4.u32.
   (def vd-store-bf16x8-ra ((addr-e any) (src str) (base i64)) -> (list any)
-    (cg/c-seq
-      (list
-        (cg/c-let "__p0" 'u32 (l-u32 0)) (cg/c-let "__p1" 'u32 (l-u32 0))
-        (cg/c-let "__p2" 'u32 (l-u32 0)) (cg/c-let "__p3" 'u32 (l-u32 0))
-        (vd-pack8-from-ra src base "__p0" "__p1" "__p2" "__p3")
-        (cg/c-stv 'global 'u32 4 addr-e (list (v-u32 "__p0") (v-u32 "__p1") (v-u32 "__p2") (v-u32 "__p3"))))))
+    (gt/g2 "Q[
+L__p0,uU0
+L__p1,uU0
+L__p2,uU0
+L__p3,uU0%a
+Zgu4%b[u__p0,u__p1,u__p2,u__p3,]]" (vd-pack8-from-ra src base "__p0" "__p1" "__p2" "__p3") addr-e))
 
   ;; Warp butterfly sum reduction of f32 variable vname across 32 lanes.
   (def vd-warp-sum ((vname str)) -> (list any) (cg/c-warp-sum-f32 vname))
 
   ;; Warp butterfly max.f32 reduction of f32 variable vname across 32 lanes (matches vd_warp_max).
   (def vd-warp-max ((vname str)) -> (list any)
-    (let ((v (v-f32 vname)) (m (l-u32 4294967295)) (c (l-u32 31)))
-      (cg/c-seq
-        (list
-          (cg/c-set vname 'f32 (f32-max v (cg/c-shfl 'f32 'bfly v (l-u32 16) c m)))
-          (cg/c-set vname 'f32 (f32-max v (cg/c-shfl 'f32 'bfly v (l-u32 8) c m)))
-          (cg/c-set vname 'f32 (f32-max v (cg/c-shfl 'f32 'bfly v (l-u32 4) c m)))
-          (cg/c-set vname 'f32 (f32-max v (cg/c-shfl 'f32 'bfly v (l-u32 2) c m)))
-          (cg/c-set vname 'f32 (f32-max v (cg/c-shfl 'f32 'bfly v (l-u32 1) c m)))))))
+    (let ((v (v-f32 vname)))
+      (gt/g2 "Q[
+S%af+fM%bqfF%bU16U31U4294967295
+S%af+fM%bqfF%bU8U31U4294967295
+S%af+fM%bqfF%bU4U31U4294967295
+S%af+fM%bqfF%bU2U31U4294967295
+S%af+fM%bqfF%bU1U31U4294967295]" vname v)))
 
   ;; 128-thread CTA sum reduction storing result into dst-var using 4-float shared buffer smem-base.
   (def vd-block128-sum ((in-var str) (smem-base any) (tid-e any) (dst-var str)) -> (list any)
-    (cg/c-seq
-      (list
-        (cg/c-let "__bs" 'f32 (v-f32 in-var))
-        (vd-warp-sum "__bs")
-        (cg/c-sync 0)
-        (cg/c-if (cg/c-cmp 'eq 'u32 (u32& tid-e (l-u32 31)) (l-u32 0))
-          (list (cg/c-st 'shared 'f32 (u32+ smem-base (u32<< (u32>> tid-e (l-u32 5)) (l-u32 2))) (v-f32 "__bs")))
-          nil)
-        (cg/c-sync 0)
-        (cg/c-let "__r0" 'f32 (cg/c-ld 'f32 'shared smem-base))
-        (cg/c-let "__r1" 'f32 (cg/c-ld 'f32 'shared (u32+ smem-base (l-u32 4))))
-        (cg/c-let "__r2" 'f32 (cg/c-ld 'f32 'shared (u32+ smem-base (l-u32 8))))
-        (cg/c-let "__r3" 'f32 (cg/c-ld 'f32 'shared (u32+ smem-base (l-u32 12))))
-        (cg/c-set dst-var 'f32 (f32+ (f32+ (f32+ (v-f32 "__r0") (v-f32 "__r1")) (v-f32 "__r2")) (v-f32 "__r3"))))))
+    (gt/g4 "Q[
+L__bs,ff%a
+G__bs,
+B0
+?==u+u&%bU31U0[
+T@f+u+%c+uL+uR%bU5U2f__bs,]_
+B0
+L__r0,fDf@%c
+L__r1,fDf@+u+%cU4
+L__r2,fDf@+u+%cU8
+L__r3,fDf@+u+%cU12
+S%df+f++f++f+f__r0,f__r1,f__r2,f__r3,]" in-var tid-e smem-base dst-var))
 
   ;; Returns CabiParam for VdUni struct (align 4, 64 bytes).
   (def vd-uni-param () -> cg/CabiParam (cg/cparam-struct "u" 4 64))

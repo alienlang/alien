@@ -7,6 +7,7 @@
 
 (module emit_nvfp4
   (import ptx_emit_cabi :as cg)
+  (import emit_gir_table :as gt)
   (import emit_ptx_common :as pc)
   (import emit_nvfp4_gemv :as gemv)
   (import emit_nvfp4_gemm :as gemm)
@@ -17,62 +18,63 @@
 
   ;; Returns the ordered list of all 46 NVFP4 and Gemma-4 CabiKernel definitions.
   (def nvfp4-kernels () -> (list any)
-    (list
-      ;; 1..4: NVFP4 dequant and GEMV
-      (gemv/k-nvfp4-dequant-bf16)
-      (gemv/k-nvfp4-gemv-m1-bf16)
-      (gemv/k-nvfp4-gemv-m4-bf16)
-      (gemv/k-nvfp4-gemv-m8-bf16)
-      ;; 5..10: NVFP4 Tensor Core GEMM (BN=32 and BN=8)
-      (gemm/k-nvfp4-gemm-bn32 "nvfp4_gemm_m16_bf16" 1)
-      (gemm/k-nvfp4-gemm-bn32 "nvfp4_gemm_m32_bf16" 2)
-      (gemm/k-nvfp4-gemm-bn32 "nvfp4_gemm_m64_bf16" 4)
-      (gemm/k-nvfp4-gemm-bn8 "nvfp4_gemm_m16_bn8_bf16" 1)
-      (gemm/k-nvfp4-gemm-bn8 "nvfp4_gemm_m32_bn8_bf16" 2)
-      (gemm/k-nvfp4-gemm-bn8 "nvfp4_gemm_m64_bn8_bf16" 4)
-      ;; 11..15: Fused NVFP4 Gate+Up+GeGLU (GEMV and TC)
-      (gemv/k-nvfp4-gemv-m1-gu-geglu-bf16)
-      (gemv/k-nvfp4-gemv-m4-gu-geglu-bf16)
-      (cg/with-minnctapersm (gemm/k-nvfp4-gu-geglu-tc "nvfp4_gu_geglu_m16_bf16" 1 3) 3)
-      (cg/with-minnctapersm (gemm/k-nvfp4-gu-geglu-tc "nvfp4_gu_geglu_m32_bf16" 2 3) 3)
-      (cg/with-minnctapersm (gemm/k-nvfp4-gu-geglu-tc "nvfp4_gu_geglu_m64_bf16" 4 2) 2)
-      ;; 16..19: Split-K NVFP4 TC GEMM and reduction
-      (cg/with-minnctapersm (gemm/k-nvfp4-gemm-splitk "nvfp4_gemm_splitk_m16_bf16" 1 3) 3)
-      (cg/with-minnctapersm (gemm/k-nvfp4-gemm-splitk "nvfp4_gemm_splitk_m32_bf16" 2 3) 3)
-      (cg/with-minnctapersm (gemm/k-nvfp4-gemm-splitk "nvfp4_gemm_splitk_m64_bf16" 4 2) 2)
-      (gemv/k-nvfp4-splitk-reduce-bf16)
-      ;; 20..27: Gemma-4 embed, RMSNorm, post-norm residual, GeGLU, softcap
-      (g4/k-g4-embed-scale-bf16)
-      (g4/k-g4-rmsnorm-bf16)
-      (g4/k-g4-post-norm-res-bf16)
-      (g4/k-g4-post-norm-res-rmsnorm-bf16)
-      (g4/k-g4-geglu-bf16)
-      (g4/k-g4-softcap-bf16-to-f32)
-      (g4/k-g4-softcap-f32)
-      (g4/k-g4-softcap-bf16)
-      ;; 28..31: Gemma-4 fused QK-norm + RoPE + KV cache write
-      (qk/k-g4-qk-norm-rope-kv "g4_qk_norm_rope_kv_d256_bf16" 256 nil)
-      (qk/k-g4-qk-norm-rope-kv "g4_qk_norm_rope_kv_d512_bf16" 512 nil)
-      (qk/k-g4-qk-norm-rope-kv "g4_qk_norm_rope_kv_d256_fp8" 256 t)
-      (qk/k-g4-qk-norm-rope-kv "g4_qk_norm_rope_kv_d512_fp8" 512 t)
-      ;; 32..35: Gemma-4 FlashAttention-2 Prefill
-      (cg/with-minnctapersm (pf/k-g4-attn-prefill-bf16 "g4_attn_prefill_d256_bf16" 256) 1)
-      (cg/with-minnctapersm (pf/k-g4-attn-prefill-bf16 "g4_attn_prefill_d512_bf16" 512) 1)
-      (pf/k-g4-attn-prefill-fp8 "g4_attn_prefill_d256_fp8" 256 32)
-      (pf/k-g4-attn-prefill-fp8 "g4_attn_prefill_d512_fp8" 512 16)
-      ;; 36..40: Gemma-4 Split-KV FlashDecoding and reduction
-      (qk/k-g4-attn-decode "g4_attn_decode_d256_bf16" 256 nil)
-      (qk/k-g4-attn-decode "g4_attn_decode_d512_bf16" 512 nil)
-      (qk/k-g4-attn-decode "g4_attn_decode_d256_fp8" 256 t)
-      (qk/k-g4-attn-decode "g4_attn_decode_d512_fp8" 512 t)
-      (qk/k-g4-attn-decode-reduce)
-      ;; 41..46: Decode step inc, argmax, KV ring copy, BF16 GEMV, slice last
-      (g4/k-g4-step-inc-i32)
-      (g4/k-g4-argmax-bf16)
-      (g4/k-g4-argmax-f32)
-      (g4/k-g4-kv-copy-ring)
-      (g4/k-g4-bf16-gemv-m1)
-      (g4/k-g4-slice-last-bf16)))
+    ;; 1..4: NVFP4 dequant and GEMV
+    ;; 5..10: NVFP4 Tensor Core GEMM (BN=32 and BN=8)
+    ;; 11..15: Fused NVFP4 Gate+Up+GeGLU (GEMV and TC)
+    ;; 16..19: Split-K NVFP4 TC GEMM and reduction
+    ;; 20..27: Gemma-4 embed, RMSNorm, post-norm residual, GeGLU, softcap
+    ;; 28..31: Gemma-4 fused QK-norm + RoPE + KV cache write
+    ;; 32..35: Gemma-4 FlashAttention-2 Prefill
+    ;; 36..40: Gemma-4 Split-KV FlashDecoding and reduction
+    ;; 41..46: Decode step inc, argmax, KV ring copy, BF16 GEMV, slice last
+    (gt/gn "[%a%b%c%d%e%f%g%h%i%j%k%l~c%m3~c%n3~c%o2~c%p3~c%q3~c%r2%s%t%u%v%w%x%y%z%A%B%C%D%E~c%F1~c%G1%H%I%J%K%L%M%N%O%P%Q%R%S%T]"
+      (list
+        (gemv/k-nvfp4-dequant-bf16)
+        (gemv/k-nvfp4-gemv-m1-bf16)
+        (gemv/k-nvfp4-gemv-m4-bf16)
+        (gemv/k-nvfp4-gemv-m8-bf16)
+        (gemm/k-nvfp4-gemm-bn32 "nvfp4_gemm_m16_bf16" 1)
+        (gemm/k-nvfp4-gemm-bn32 "nvfp4_gemm_m32_bf16" 2)
+        (gemm/k-nvfp4-gemm-bn32 "nvfp4_gemm_m64_bf16" 4)
+        (gemm/k-nvfp4-gemm-bn8 "nvfp4_gemm_m16_bn8_bf16" 1)
+        (gemm/k-nvfp4-gemm-bn8 "nvfp4_gemm_m32_bn8_bf16" 2)
+        (gemm/k-nvfp4-gemm-bn8 "nvfp4_gemm_m64_bn8_bf16" 4)
+        (gemv/k-nvfp4-gemv-m1-gu-geglu-bf16)
+        (gemv/k-nvfp4-gemv-m4-gu-geglu-bf16)
+        (gemm/k-nvfp4-gu-geglu-tc "nvfp4_gu_geglu_m16_bf16" 1 3)
+        (gemm/k-nvfp4-gu-geglu-tc "nvfp4_gu_geglu_m32_bf16" 2 3)
+        (gemm/k-nvfp4-gu-geglu-tc "nvfp4_gu_geglu_m64_bf16" 4 2)
+        (gemm/k-nvfp4-gemm-splitk "nvfp4_gemm_splitk_m16_bf16" 1 3)
+        (gemm/k-nvfp4-gemm-splitk "nvfp4_gemm_splitk_m32_bf16" 2 3)
+        (gemm/k-nvfp4-gemm-splitk "nvfp4_gemm_splitk_m64_bf16" 4 2)
+        (gemv/k-nvfp4-splitk-reduce-bf16)
+        (g4/k-g4-embed-scale-bf16)
+        (g4/k-g4-rmsnorm-bf16)
+        (g4/k-g4-post-norm-res-bf16)
+        (g4/k-g4-post-norm-res-rmsnorm-bf16)
+        (g4/k-g4-geglu-bf16)
+        (g4/k-g4-softcap-bf16-to-f32)
+        (g4/k-g4-softcap-f32)
+        (g4/k-g4-softcap-bf16)
+        (qk/k-g4-qk-norm-rope-kv "g4_qk_norm_rope_kv_d256_bf16" 256 nil)
+        (qk/k-g4-qk-norm-rope-kv "g4_qk_norm_rope_kv_d512_bf16" 512 nil)
+        (qk/k-g4-qk-norm-rope-kv "g4_qk_norm_rope_kv_d256_fp8" 256 t)
+        (qk/k-g4-qk-norm-rope-kv "g4_qk_norm_rope_kv_d512_fp8" 512 t)
+        (pf/k-g4-attn-prefill-bf16 "g4_attn_prefill_d256_bf16" 256)
+        (pf/k-g4-attn-prefill-bf16 "g4_attn_prefill_d512_bf16" 512)
+        (pf/k-g4-attn-prefill-fp8 "g4_attn_prefill_d256_fp8" 256 32)
+        (pf/k-g4-attn-prefill-fp8 "g4_attn_prefill_d512_fp8" 512 16)
+        (qk/k-g4-attn-decode "g4_attn_decode_d256_bf16" 256 nil)
+        (qk/k-g4-attn-decode "g4_attn_decode_d512_bf16" 512 nil)
+        (qk/k-g4-attn-decode "g4_attn_decode_d256_fp8" 256 t)
+        (qk/k-g4-attn-decode "g4_attn_decode_d512_fp8" 512 t)
+        (qk/k-g4-attn-decode-reduce)
+        (g4/k-g4-step-inc-i32)
+        (g4/k-g4-argmax-bf16)
+        (g4/k-g4-argmax-f32)
+        (g4/k-g4-kv-copy-ring)
+        (g4/k-g4-bf16-gemv-m1)
+        (g4/k-g4-slice-last-bf16))))
 
   ;; Compiles all 46 NVFP4 and Gemma-4 kernels into a verified (ok . ptx) or (err . msg) result.
   (def emit-nvfp4-ptx-result () -> (pair sym any)

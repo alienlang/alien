@@ -5,6 +5,7 @@
 
 (module emit_p1b_util
   (import ptx_emit_cabi :as cg)
+  (import emit_gir_table :as gt)
   (export u64-hex f32-bits f64-hex strip-ptx-preamble push-c-ptx-macro!
           g-idx-u64 g-idx-u32 g-idx-s32 g-bf16-lo g-bf16-hi g-f32-to-bf16-rne-nan
           g-f32-to-f16-rne-nan g-f16-to-f32-nan g-shfl-down-f64 g-fmax64-nan)
@@ -24,7 +25,7 @@
 
   ;; Builds an exact IEEE-754 f32 literal from its 32-bit unsigned bit pattern.
   (def f32-bits ((bits i64)) -> any
-    (cg/c-bitcast 'f32 'u32 (cg/c-lit 'u32 bits)))
+    (gt/g1 "cfuU%a" bits))
 
   ;; Builds an f64 literal from the 16 hex digits of its IEEE-754 bits.
   (def f64-hex ((digits str)) -> any
@@ -67,17 +68,15 @@
 
   ;; Computes 64-bit global linear thread index (u64) = bid.x * bdim.x + tid.x.
   (def g-idx-u64 () -> any
-    (cg/c-binop 'u64 'add
-                (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'bid-x) (cg/c-coord 'bdim-x))
-                (cg/c-cast 'u64 'u32 (cg/c-coord 'tid-x))))
+    (gt/g "+w+mwuxxxWCwuxt"))
 
   ;; Computes 32-bit unsigned global linear thread index = bid.x * bdim.x + tid.x.
   (def g-idx-u32 () -> any
-    (cg/c-mad 'u32 (cg/c-coord 'bid-x) (cg/c-coord 'bdim-x) (cg/c-coord 'tid-x)))
+    (gt/g "AuxxxWxt"))
 
   ;; Computes 32-bit signed global linear thread index = bid.x * bdim.x + tid.x.
   (def g-idx-s32 () -> any
-    (cg/c-cast 'i32 'u32 (g-idx-u32)))
+    (gt/g "CiuAuxxxWxt"))
 
   ;; Unpacks low bf16 lane from packed u32 word into f32.
   (def g-bf16-lo ((w any)) -> any
@@ -89,52 +88,45 @@
 
   ;; Converts f32 bit word (u32) to bf16 bits in low 16 bits of u32 with integer RNE and NaN payload preservation.
   (def g-f32-to-bf16-rne-nan ((x-u32 any)) -> any
-    (let* ((lsb (cg/c-binop 'u32 'bit-and (cg/c-binop 'u32 'shr x-u32 (cg/c-lit 'u32 16)) (cg/c-lit 'u32 1)))
-           (rnd (cg/c-binop 'u32 'add x-u32 (cg/c-binop 'u32 'add lsb (cg/c-lit 'u32 32767))))
-           (y (cg/c-binop 'u32 'shr rnd (cg/c-lit 'u32 16)))
-           (a (cg/c-binop 'u32 'bit-and x-u32 (cg/c-lit 'u32 2147483647)))
-           (is-nan (cg/c-cmp 'gt 'u32 a (cg/c-lit 'u32 2139095040)))
-           (nan-y (cg/c-binop 'u32 'bit-or (cg/c-binop 'u32 'shr x-u32 (cg/c-lit 'u32 16)) (cg/c-lit 'u32 64))))
+    (let* ((lsb (gt/g1 "+u&+uR%aU16U1" x-u32))
+           (rnd (gt/g2 "+u+%a+u+%bU32767" x-u32 lsb))
+           (y (gt/g1 "+uR%aU16" rnd))
+           (a (gt/g1 "+u&%aU2147483647" x-u32))
+           (is-nan (gt/g1 "=}u%aU2139095040" a))
+           (nan-y (gt/g1 "+uo+uR%aU16U64" x-u32)))
       (cg/c-select 'u32 is-nan nan-y y)))
 
   ;; Converts f32 bit word (u32) to f16 bits in low 16 bits of u32 with cvt.rn and NaN payload preservation.
   (def g-f32-to-f16-rne-nan ((x-u32 any)) -> any
-    (let* ((h (cg/c-f32-to-f16 (cg/c-bitcast 'f32 'u32 x-u32)))
+    (let* ((h (gt/g1 "~icfu%a" x-u32))
            (y (cg/c-cast 'u32 'u16 h))
-           (a (cg/c-binop 'u32 'bit-and x-u32 (cg/c-lit 'u32 2147483647)))
-           (is-nan (cg/c-cmp 'gt 'u32 a (cg/c-lit 'u32 2139095040)))
-           (mant (cg/c-binop 'u32 'bit-and (cg/c-binop 'u32 'shr x-u32 (cg/c-lit 'u32 13)) (cg/c-lit 'u32 1023)))
-           (sgn (cg/c-binop 'u32 'bit-and (cg/c-binop 'u32 'shr x-u32 (cg/c-lit 'u32 16)) (cg/c-lit 'u32 32768)))
-           (nan-y (cg/c-binop 'u32 'bit-or (cg/c-binop 'u32 'bit-or mant (cg/c-lit 'u32 32256)) sgn)))
+           (a (gt/g1 "+u&%aU2147483647" x-u32))
+           (is-nan (gt/g1 "=}u%aU2139095040" a))
+           (mant (gt/g1 "+u&+uR%aU13U1023" x-u32))
+           (sgn (gt/g1 "+u&+uR%aU16U32768" x-u32))
+           (nan-y (gt/g2 "+uo+uo%aU32256%b" mant sgn)))
       (cg/c-select 'u32 is-nan nan-y y)))
 
   ;; Widens f16 value (u16) with zero-extended bits (u32) to f32 bits (u32), quieting NaNs with payload intact.
   (def g-f16-to-f32-nan ((h-u16 any) (u-u32 any)) -> any
-    (let* ((x (cg/c-bitcast 'u32 'f32 (cg/c-f16-to-f32 h-u16)))
-           (a (cg/c-binop 'u32 'bit-and u-u32 (cg/c-lit 'u32 32767)))
-           (is-nan (cg/c-cmp 'gt 'u32 a (cg/c-lit 'u32 31744)))
-           (sgn (cg/c-binop 'u32 'shl (cg/c-binop 'u32 'bit-and u-u32 (cg/c-lit 'u32 32768)) (cg/c-lit 'u32 16)))
-           (mant (cg/c-binop 'u32 'shl (cg/c-binop 'u32 'bit-and u-u32 (cg/c-lit 'u32 1023)) (cg/c-lit 'u32 13)))
-           (nan-x (cg/c-binop 'u32 'bit-or (cg/c-binop 'u32 'bit-or sgn mant) (cg/c-lit 'u32 2143289344))))
+    (let* ((x (gt/g1 "cuf~h%a" h-u16))
+           (a (gt/g1 "+u&%aU32767" u-u32))
+           (is-nan (gt/g1 "=}u%aU31744" a))
+           (sgn (gt/g1 "+uL+u&%aU32768U16" u-u32))
+           (mant (gt/g1 "+uL+u&%aU1023U13" u-u32))
+           (nan-x (gt/g2 "+uo+uo%a%bU2143289344" sgn mant)))
       (cg/c-select 'u32 is-nan nan-x x)))
 
   ;; Performs warp shfl.sync.down on an f64 expression by delta lanes using two 32-bit word shuffles.
   (def g-shfl-down-f64 ((d-e any) (delta i64)) -> any
     (let* ((bits (cg/c-bitcast 'u64 'f64 d-e))
            (lo (cg/c-cast 'u32 'u64 bits))
-           (hi (cg/c-cast 'u32 'u64 (cg/c-binop 'u64 'shr bits (cg/c-lit 'u32 32))))
-           (m (cg/c-lit 'u32 4294967295))
-           (c (cg/c-lit 'u32 31))
-           (lo2 (cg/c-shfl 'u32 'down lo (cg/c-lit 'u32 delta) c m))
-           (hi2 (cg/c-shfl 'u32 'down hi (cg/c-lit 'u32 delta) c m))
-           (b2 (cg/c-binop 'u64 'bit-or
-                           (cg/c-cast 'u64 'u32 lo2)
-                           (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'u32 hi2) (cg/c-lit 'u32 32)))))
+           (hi (gt/g1 "Cuw+wR%aU32" bits))
+           (lo2 (gt/g2 "quP%aU%bU31U4294967295" lo delta))
+           (hi2 (gt/g2 "quP%aU%bU31U4294967295" hi delta))
+           (b2 (gt/g2 "+woCwu%a+wLCwu%bU32" lo2 hi2)))
       (cg/c-bitcast 'f64 'u64 b2)))
 
   ;; NaN-propagating f64 max: (isnan(a) || isnan(b)) ? (a + b) : max(a, b).
   (def g-fmax64-nan ((a any) (b any)) -> any
-    (cg/c-select 'f64
-                 (cg/c-cmp-u 'nan 'f64 a b)
-                 (cg/c-binop 'f64 'add a b)
-                 (cg/c-binop 'f64 'max a b))))
+    (gt/g2 "Xd#?d%a%b+d+%a%b+dM%a%b" a b)))

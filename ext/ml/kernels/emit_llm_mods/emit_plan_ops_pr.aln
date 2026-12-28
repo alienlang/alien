@@ -8,6 +8,7 @@
 
 (module emit_plan_ops_pr
   (import ptx_emit_cabi :as cg)
+  (import emit_gir_table :as gt)
   (import emit_plan_ops_pr_tbe :as tbe)
   (export push-pr-prefix! push-pr-interact-smem!
           pr-prefix-kernels pr-interact-smem-kernels pr-all-kernels
@@ -16,496 +17,354 @@
 
   ;; Builds kernel 7: alien_pr_interact_fwd (DLRM upper-triangular dot interaction forward).
   (def k-pr-interact-fwd () -> cg/CabiKernel
-    (let ((pB (tbe/v-i64 "B")) (pT (tbe/v-i64 "T")) (pD (tbe/v-i64 "D"))
-          (pM (tbe/v-i64 "M")) (od (tbe/v-i64 "out_d")) (gid (tbe/v-i64 "gid"))
-          (b (tbe/v-i64 "b")) (c (tbe/v-i64 "c")) (rem (tbe/v-i64 "rem"))
-          (vi (tbe/v-i64 "vi")) (vj (tbe/v-i64 "vj")) (rl (tbe/v-i64 "rl"))
-          (pi (tbe/v-u64 "pi")) (pj (tbe/v-u64 "pj")) (k (tbe/v-i64 "k")))
-      (cg/make-cabikernel
-        "alien_pr_interact_fwd"
-        (list (cg/cparam-ptr "dense") (cg/cparam-ptr "sparse") (cg/cparam-ptr "out")
-              (cg/cparam-scalar "B" 'i64) (cg/cparam-scalar "T" 'i64) (cg/cparam-scalar "D" 'i64))
-        nil nil nil
-        (list
-          (cg/c-let "M" 'i64 (tbe/i64-add pT (tbe/i64-lit 1)))
-          (cg/c-let "out_d" 'i64 (tbe/i64-add (tbe/i64-shr (tbe/i64-mul pT pM) 1) pD))
-          (cg/c-let "gid" 'i64 (tbe/grid-1d-i64))
-          (cg/c-if (cg/c-cmp 'ge 'i64 gid (tbe/i64-mul pB od)) (list (cg/c-return)) nil)
-          (cg/c-let "b" 'i64 (tbe/i64-div gid od))
-          (cg/c-let "c" 'i64 (tbe/i64-sub gid (tbe/i64-mul b od)))
-          (cg/c-let "res" 'f32 (tbe/f32-lit 0.0))
-          (cg/c-if (cg/c-cmp 'lt 'i64 c pD)
-            (list
-              (cg/c-set "res" 'f32
-                        (cg/c-ld 'f32 'global (tbe/ptr-off-i64 (tbe/v-u64 "dense") (tbe/i64-mad b pD c) 2))))
-            (tbe/flat-stmts
-              (list
-                (tbe/triangular-pair-bsearch
-                  (cg/c-cast 'u64 'i64 (tbe/i64-sub c pD))
-                  (cg/c-cast 'u64 'i64 pM))
-                (list
-                  (cg/c-let "vi" 'i64 (cg/c-cast 'i64 'u64 (tbe/v-u64 "bs_lo")))
-                  (cg/c-let "rem" 'i64 (cg/c-cast 'i64 'u64 (tbe/v-u64 "bs_rem")))
-                  (cg/c-let "vj" 'i64 (tbe/i64-add (tbe/i64-add vi rem) (tbe/i64-lit 1)))
-                  (cg/c-let "pi" 'u64 (tbe/u64-lit 0))
-                  (cg/c-let "pj" 'u64 (tbe/u64-lit 0)))
-                (tbe/interact-vec-ptr-stmts "pi" vi b pT pD (tbe/v-u64 "dense") (tbe/v-u64 "sparse"))
-                (tbe/interact-vec-ptr-stmts "pj" vj b pT pD (tbe/v-u64 "dense") (tbe/v-u64 "sparse"))
-                (list
-                  (cg/c-for "k" 'i64 (tbe/i64-lit 0) pD (tbe/i64-lit 1)
-                    (list
-                      (cg/c-let "a" 'f32 (cg/c-ld 'f32 'global (tbe/ptr-off-i64 pi k 2)))
-                      (cg/c-let "v" 'f32 (cg/c-ld 'f32 'global (tbe/ptr-off-i64 pj k 2)))
-                      (cg/c-set "res" 'f32
-                                (tbe/f32-add (tbe/v-f32 "res") (tbe/f32-mul (tbe/v-f32 "a") (tbe/v-f32 "v"))))))))))
-          (cg/c-st 'global 'f32 (tbe/ptr-off-i64 (tbe/v-u64 "out") gid 2) (tbe/v-f32 "res"))))))
+    (let ((pT (tbe/v-i64 "T"))
+          (pD (tbe/v-i64 "D"))
+          (b (tbe/v-i64 "b"))
+          (vi (tbe/v-i64 "vi"))
+          (vj (tbe/v-i64 "vj")))
+      (gt/g2 "Nalien_pr_interact_fwd,[kdense,ksparse,kout,jB,ljT,ljD,l]___[
+LM,l+l+lT,Kl1
+Lout_d,l+l++lR+l.lT,lM,U1lD,
+Lgid,lClw+w+mwuxxxWCwuxt
+?=]llgid,+l.lB,lout_d,[
+.]_
+Lb,l+l/lgid,lout_d,
+Lc,l+l-lgid,+l.lb,lout_d,
+Lres,fF$0,
+?={llc,lD,[
+Sres,fDfg%a]%b
+TgfPwout,Cwl+lLlgid,U2fres,]"
+        (tbe/ptr-off-i64 (tbe/v-u64 "dense") (gt/g "Allb,lD,lc,") 2)
+        (tbe/flat-stmts
+          (gt/g3 "[%a[
+Lvi,lClwwbs_lo,
+Lrem,lClwwbs_rem,
+Lvj,l+l++l+lvi,lrem,Kl1
+Lpi,wW0
+Lpj,wW0]%b%c[
+@k,lKl0lD,Kl1[
+La,fDfgPwpi,Cwl+lLlk,U2
+Lv,fDfgPwpj,Cwl+lLlk,U2
+Sres,f+f+fres,+f.fa,fv,]]]"
+            (tbe/triangular-pair-bsearch
+              (gt/g "Cwl+l-lc,lD,")
+              (gt/g "CwllM,"))
+            (tbe/interact-vec-ptr-stmts "pi" vi b pT pD (tbe/v-u64 "dense") (tbe/v-u64 "sparse"))
+            (tbe/interact-vec-ptr-stmts "pj" vj b pT pD (tbe/v-u64 "dense") (tbe/v-u64 "sparse")))))))
 
   ;; Builds kernel 8: alien_pr_interact_bwd (DLRM upper-triangular dot interaction backward).
   (def k-pr-interact-bwd () -> cg/CabiKernel
-    (let ((pB (tbe/v-i64 "B")) (pT (tbe/v-i64 "T")) (pD (tbe/v-i64 "D"))
-          (pM (tbe/v-i64 "M")) (od (tbe/v-i64 "out_d")) (dn (tbe/v-i64 "dn")) (td (tbe/v-i64 "td"))
-          (gid (tbe/v-i64 "gid")) (b (tbe/v-i64 "b")) (d (tbe/v-i64 "d")) (vi (tbe/v-i64 "vi"))
-          (j (tbe/v-i64 "j")) (lo (tbe/v-i64 "lo")) (hi (tbe/v-i64 "hi"))
-          (doff (tbe/v-u64 "doff")) (drow (tbe/v-u64 "drow")) (dpair (tbe/v-u64 "dpair")))
-      (cg/make-cabikernel
-        "alien_pr_interact_bwd"
-        (list (cg/cparam-ptr "dout") (cg/cparam-ptr "dense") (cg/cparam-ptr "sparse") (cg/cparam-ptr "out")
-              (cg/cparam-scalar "B" 'i64) (cg/cparam-scalar "T" 'i64) (cg/cparam-scalar "D" 'i64))
-        nil nil nil
-        (list
-          (cg/c-let "M" 'i64 (tbe/i64-add pT (tbe/i64-lit 1)))
-          (cg/c-let "out_d" 'i64 (tbe/i64-add (tbe/i64-shr (tbe/i64-mul pT pM) 1) pD))
-          (cg/c-let "dn" 'i64 (tbe/i64-mul pB pD))
-          (cg/c-let "td" 'i64 (tbe/i64-mul pT pD))
-          (cg/c-let "total" 'i64 (tbe/i64-add (tbe/i64-mul pB td) dn))
-          (cg/c-let "gid" 'i64 (tbe/grid-1d-i64))
-          (cg/c-if (cg/c-cmp 'ge 'i64 gid (tbe/v-i64 "total")) (list (cg/c-return)) nil)
-          (cg/c-let "b" 'i64 (tbe/i64-lit 0))
-          (cg/c-let "d" 'i64 (tbe/i64-lit 0))
-          (cg/c-let "vi" 'i64 (tbe/i64-lit 0))
-          (cg/c-if (cg/c-cmp 'lt 'i64 gid dn)
-            (list
-              (cg/c-set "b" 'i64 (tbe/i64-div gid pD))
-              (cg/c-set "d" 'i64 (tbe/i64-sub gid (tbe/i64-mul b pD))))
-            (list
-              (cg/c-let "s" 'i64 (tbe/i64-sub gid dn))
-              (cg/c-set "b" 'i64 (tbe/i64-div (tbe/v-i64 "s") td))
-              (cg/c-set "s" 'i64 (tbe/i64-sub (tbe/v-i64 "s") (tbe/i64-mul b td)))
-              (cg/c-set "vi" 'i64 (tbe/i64-div (tbe/v-i64 "s") pD))
-              (cg/c-set "d" 'i64 (tbe/i64-sub (tbe/v-i64 "s") (tbe/i64-mul vi pD)))
-              (cg/c-set "vi" 'i64 (tbe/i64-add vi (tbe/i64-lit 1)))))
-          (cg/c-let "drow" 'u64 (tbe/ptr-off-i64 (tbe/v-u64 "dout") (tbe/i64-mul b od) 2))
-          (cg/c-let "doff" 'u64 (tbe/i64->u64 (tbe/i64-shl d 2)))
-          (cg/c-let "acc" 'f32 (tbe/f32-lit 0.0))
-          (cg/c-if (cg/c-cmp 'eq 'i64 vi (tbe/i64-lit 0))
-            (list (cg/c-set "acc" 'f32 (cg/c-ld 'f32 'global (cg/c-ptr-add drow doff))))
-            nil)
-          (cg/c-let "dpair" 'u64 (tbe/ptr-off-i64 drow pD 2))
-          (cg/c-let "pj" 'u64 (tbe/u64-lit 0))
-          (cg/c-for "j" 'i64 (tbe/i64-lit 0) pM (tbe/i64-lit 1)
-            (list
-              (cg/c-if (cg/c-cmp 'ne 'i64 j vi)
-                (tbe/flat-stmts
-                  (list
-                    (list
-                      (cg/c-let "lo" 'i64 (tbe/i64-min j vi))
-                      (cg/c-let "hi" 'i64 (tbe/i64-max j vi))
-                      (cg/c-let "tri" 'i64 (tbe/i64-shr (tbe/i64-mul (tbe/i64-add lo (tbe/i64-lit 1)) lo) 1))
-                      (cg/c-let "pidx" 'i64
-                                (tbe/i64-sub (tbe/i64-sub (tbe/i64-add (tbe/i64-sub (tbe/i64-mul lo pM) (tbe/v-i64 "tri")) hi) lo)
-                                           (tbe/i64-lit 1)))
-                      (cg/c-let "g" 'f32 (cg/c-ld 'f32 'global (tbe/ptr-off-i64 dpair (tbe/v-i64 "pidx") 2))))
-                    (tbe/interact-vec-ptr-stmts "pj" j b pT pD (tbe/v-u64 "dense") (tbe/v-u64 "sparse"))
-                    (list
-                      (cg/c-let "v" 'f32 (cg/c-ld 'f32 'global (cg/c-ptr-add (tbe/v-u64 "pj") doff)))
-                      (cg/c-set "acc" 'f32
-                                (tbe/f32-add (tbe/v-f32 "acc") (tbe/f32-mul (tbe/v-f32 "g") (tbe/v-f32 "v")))))))
-                nil)))
-          (cg/c-st 'global 'f32 (tbe/ptr-off-i64 (tbe/v-u64 "out") gid 2) (tbe/v-f32 "acc"))))))
+    (let ((pT (tbe/v-i64 "T"))
+          (pD (tbe/v-i64 "D"))
+          (b (tbe/v-i64 "b"))
+          (j (tbe/v-i64 "j")))
+      (gt/g2 "Nalien_pr_interact_bwd,[kdout,kdense,ksparse,kout,jB,ljT,ljD,l]___[
+LM,l+l+lT,Kl1
+Lout_d,l+l++lR+l.lT,lM,U1lD,
+Ldn,l+l.lB,lD,
+Ltd,l+l.lT,lD,
+Ltotal,l+l++l.lB,ltd,ldn,
+Lgid,lClw+w+mwuxxxWCwuxt
+?=]llgid,ltotal,[
+.]_
+Lb,lKl0
+Ld,lKl0
+Lvi,lKl0
+?={llgid,ldn,[
+Sb,l+l/lgid,lD,
+Sd,l+l-lgid,+l.lb,lD,][
+Ls,l+l-lgid,ldn,
+Sb,l+l/ls,ltd,
+Ss,l+l-ls,+l.lb,ltd,
+Svi,l+l/ls,lD,
+Sd,l+l-ls,+l.lvi,lD,
+Svi,l+l+lvi,Kl1]
+Ldrow,w%a
+Ldoff,wCwl+lLld,U2
+Lacc,fF$0,
+?==llvi,Kl0[
+Sacc,fDfgPwdrow,wdoff,]_
+Ldpair,wPwdrow,Cwl+lLlD,U2
+Lpj,wW0
+@j,lKl0lM,Kl1[
+?=#llj,lvi,%b_]
+TgfPwout,Cwl+lLlgid,U2facc,]"
+        (tbe/ptr-off-i64 (tbe/v-u64 "dout") (gt/g "+l.lb,lout_d,") 2)
+        (tbe/flat-stmts
+          (gt/g1 "[[
+Llo,l+lmlj,lvi,
+Lhi,l+lMlj,lvi,
+Ltri,l+lR+l.+l+llo,Kl1llo,U1
+Lpidx,l+l-+l-+l++l-+l.llo,lM,ltri,lhi,llo,Kl1
+Lg,fDfgPwdpair,Cwl+lLlpidx,U2]%a[
+Lv,fDfgPwpj,wdoff,
+Sacc,f+f+facc,+f.fg,fv,]]"
+            (tbe/interact-vec-ptr-stmts "pj" j b pT pD (tbe/v-u64 "dense") (tbe/v-u64 "sparse")))))))
 
   ;; Emits Abramowitz-Stegun 7.1.26 GELU-erf activation in place on val matching legacy bit constants.
   (def- gemm-epi-gelu-erf-stmts () -> (list any)
-    (let ((val (tbe/v-f32 "val")) (x2 (tbe/v-f32 "x2")) (ax (tbe/v-f32 "ax"))
-          (tv (tbe/v-f32 "gt")) (pv (tbe/v-f32 "gp")) (one (tbe/f32-bits 1065353216)))
-      (list
-        (cg/c-let "x2" 'f32 (tbe/f32-mul val (tbe/f32-bits 1060439283)))
-        (cg/c-let "ax" 'f32 (tbe/f32-abs x2))
-        (cg/c-let "gt" 'f32 (cg/c-math 'rcp-rn (tbe/f32-fma ax (tbe/f32-bits 1051179525) one)))
-        (cg/c-let "gp" 'f32 (tbe/f32-fma tv (tbe/f32-bits 1065868322) (tbe/f32-bits 3216638179)))
-        (cg/c-set "gp" 'f32 (tbe/f32-fma pv tv (tbe/f32-bits 1068888291)))
-        (cg/c-set "gp" 'f32 (tbe/f32-fma pv tv (tbe/f32-bits 3197217166)))
-        (cg/c-set "gp" 'f32 (tbe/f32-fma pv tv (tbe/f32-bits 1048738054)))
-        (cg/c-set "gp" 'f32 (tbe/f32-mul pv tv))
-        (cg/c-let "ge" 'f32
-                  (cg/c-math 'ex2-ftz (tbe/f32-mul (tbe/f32-neg (tbe/f32-mul ax ax)) (tbe/f32-bits 1069066811))))
-        (cg/c-set "gp" 'f32 (tbe/f32-sub one (tbe/f32-mul pv (tbe/v-f32 "ge"))))
-        (cg/c-if (cg/c-cmp 'lt 'f32 x2 (tbe/f32-lit 0.0))
-          (list (cg/c-set "gp" 'f32 (tbe/f32-neg pv))) nil)
-        (cg/c-set "val" 'f32
-                  (tbe/f32-mul (tbe/f32-mul val (tbe/f32-bits 1056964608)) (tbe/f32-add pv one))))))
+    (gt/g "[
+Lx2,f+f.fval,cfuU1060439283
+Lax,f!fafx2,
+Lgt,fM1affax,cfuU1051179525cfuU1065353216
+Lgp,faffgt,cfuU1065868322cfuU3216638179
+Sgp,faffgp,fgt,cfuU1068888291
+Sgp,faffgp,fgt,cfuU3197217166
+Sgp,faffgp,fgt,cfuU1048738054
+Sgp,f+f.fgp,fgt,
+Lge,fME+f.!fn+f.fax,fax,cfuU1069066811
+Sgp,f+f-cfuU1065353216+f.fgp,fge,
+?={ffx2,F$0,[
+Sgp,f!fnfgp,]_
+Sval,f+f.+f.fval,cfuU1056964608+f+fgp,cfuU1065353216]"))
 
   ;; Emits GELU-tanh activation in place on val matching legacy saturation, signed-zero, and polynomial constants.
   (def- gemm-epi-gelu-tanh-stmts () -> (list any)
-    (let ((val (tbe/v-f32 "val")) (uv (tbe/v-f32 "tu")) (th (tbe/v-f32 "th"))
-          (one (tbe/f32-bits 1065353216)))
-      (list
-        (cg/c-if (cg/c-cmp 'gt 'f32 (tbe/f32-abs val) (tbe/f32-bits 1092616192))
-          (list
-            (cg/c-if (cg/c-cmp 'lt 'f32 val (tbe/f32-lit 0.0))
-              (list (cg/c-set "val" 'f32 (tbe/f32-bits 2147483648))) nil))
-          (list
-            (cg/c-let "tu" 'f32
-                      (tbe/f32-mul (tbe/f32-add (tbe/f32-mul (tbe/f32-mul (tbe/f32-mul val val) val)
-                                                       (tbe/f32-bits 1027024659))
-                                            val)
-                                 (tbe/f32-bits 1061962282)))
-            (cg/c-let "au" 'f32 (tbe/f32-abs uv))
-            (cg/c-let "te" 'f32
-                      (cg/c-math 'ex2-ftz (tbe/f32-mul (tbe/f32-add (tbe/v-f32 "au") (tbe/v-f32 "au"))
-                                                     (tbe/f32-bits 1069066811))))
-            (cg/c-let "th" 'f32 (cg/c-math 'rcp-rn (tbe/f32-add (tbe/v-f32 "te") one)))
-            (cg/c-set "th" 'f32 (tbe/f32-sub one (tbe/f32-add th th)))
-            (cg/c-if (cg/c-cmp 'lt 'f32 uv (tbe/f32-lit 0.0))
-              (list (cg/c-set "th" 'f32 (tbe/f32-neg th))) nil)
-            (cg/c-set "val" 'f32
-                      (tbe/f32-mul (tbe/f32-mul val (tbe/f32-bits 1056964608)) (tbe/f32-add th one))))))))
+    (gt/g "[
+?=}f!fafval,cfuU1092616192[
+?={ffval,F$0,[
+Sval,fcfuU2147483648]_][
+Ltu,f+f.+f++f.+f.+f.fval,fval,fval,cfuU1027024659fval,cfuU1061962282
+Lau,f!faftu,
+Lte,fME+f.+f+fau,fau,cfuU1069066811
+Lth,fM1+f+fte,cfuU1065353216
+Sth,f+f-cfuU1065353216+f+fth,fth,
+?={fftu,F$0,[
+Sth,f!fnfth,]_
+Sval,f+f.+f.fval,cfuU1056964608+f+fth,cfuU1065353216]]"))
 
   ;; Emits the activation dispatch (1=relu, 2=silu, 3=gelu-erf, 4=gelu-tanh, 5=sigmoid) in place on val.
   (def- gemm-epi-act-stmts () -> (list any)
-    (let ((act (tbe/v-i32 "act")) (val (tbe/v-f32 "val")) (one (tbe/f32-bits 1065353216)))
-      (list
-        (cg/c-if (cg/c-cmp 'eq 'i32 act (tbe/i32-lit 1))
-          (list
-            (cg/c-set "val" 'f32
-                      (cg/c-select 'f32 (cg/c-cmp-u 'gtu 'f32 val (tbe/f32-lit 0.0)) val (tbe/f32-lit 0.0))))
-          (list
-            (cg/c-if (tbe/p-or (cg/c-cmp 'eq 'i32 act (tbe/i32-lit 2)) (cg/c-cmp 'eq 'i32 act (tbe/i32-lit 5)))
-              (list
-                (cg/c-let "se" 'f32 (cg/c-math 'ex2-ftz (tbe/f32-mul (tbe/f32-neg val) (tbe/f32-bits 1069066811))))
-                (cg/c-let "sig" 'f32 (cg/c-math 'rcp-rn (tbe/f32-add (tbe/v-f32 "se") one)))
-                (cg/c-set "val" 'f32
-                          (cg/c-select 'f32 (cg/c-cmp 'eq 'i32 act (tbe/i32-lit 5))
-                                       (tbe/v-f32 "sig") (tbe/f32-mul val (tbe/v-f32 "sig")))))
-              (list
-                (cg/c-if (cg/c-cmp 'eq 'i32 act (tbe/i32-lit 3))
-                  (gemm-epi-gelu-erf-stmts)
-                  (list
-                    (cg/c-if (cg/c-cmp 'eq 'i32 act (tbe/i32-lit 4))
-                      (gemm-epi-gelu-tanh-stmts) nil))))))))))
-
-  ;; Predicate x == v over u64.
-  (def- u64-is ((x any) (v i64)) -> any
-    (cg/c-cmp 'eq 'u64 x (tbe/u64-lit v)))
+    (gt/g2 "[
+?==iiact,I1[
+Sval,fXf#Kffval,F$0,fval,F$0,][
+?+bo==iiact,I2==iiact,I5[
+Lse,fME+f.!fnfval,cfuU1069066811
+Lsig,fM1+f+fse,cfuU1065353216
+Sval,fXf==iiact,I5fsig,+f.fval,fsig,][
+?==iiact,I3%a[
+?==iiact,I4%b_]]]]" (gemm-epi-gelu-erf-stmts) (gemm-epi-gelu-tanh-stmts)))
 
   ;; Emits act 7 / 8 (bias gradient): bias[o] = sum over q of c[o * so + q * si], M row sums of c[M, N] (act 7) or N
   ;; column sums (act 8). a / b carry the c / bias dtype codes (0 f32, 1 bf16, 2 f16): 16-bit elements are loaded
   ;; one at a time, so any element-aligned VIEW works, and bias is stored rounded to nearest even.
   (def- bgrad-sum-stmt ((pM any) (pN any)) -> any
-    (let* ((act (tbe/v-i32 "act")) (row (tbe/v-bool "bg_row")) (one (tbe/i64-lit 1))
-           (sdt (tbe/v-u64 "a")) (bdt (tbe/v-u64 "b")) (acc (tbe/v-f32 "r_acc")) (o (tbe/v-i64 "o_idx"))
-           (e (tbe/v-i64 "e_idx")) (h (cg/c-var 'u16 "e_h")) (c (tbe/v-u64 "c")) (bias (tbe/v-u64 "bias")))
-      (cg/c-if (tbe/p-or (cg/c-cmp 'eq 'i32 act (tbe/i32-lit 7)) (cg/c-cmp 'eq 'i32 act (tbe/i32-lit 8)))
-          (list
-            (cg/c-let "bg_row" 'bool (cg/c-cmp 'eq 'i32 act (tbe/i32-lit 7)))
-            (cg/c-let "bg_cnt" 'i64 (cg/c-select 'i64 row pN pM))
-            (cg/c-let "bg_so" 'i64 (cg/c-select 'i64 row pN one))
-            (cg/c-let "bg_si" 'i64 (cg/c-select 'i64 row one pN))
-            (cg/c-for "o_idx" 'i64 (tbe/grid-1d-i64) (cg/c-select 'i64 row pM pN) (tbe/v-i64 "stride")
-              (list
-                (cg/c-let "r_acc" 'f32 (tbe/f32-lit 0.0))
-                (cg/c-for "q_idx" 'i64 (tbe/i64-lit 0) (tbe/v-i64 "bg_cnt") one
-                  (list
-                    (cg/c-let "e_idx" 'i64 (tbe/i64-add (tbe/i64-mul o (tbe/v-i64 "bg_so"))
-                                                        (tbe/i64-mul (tbe/v-i64 "q_idx") (tbe/v-i64 "bg_si"))))
-                    (cg/c-if (u64-is sdt 0)
-                      (list (cg/c-set "r_acc" 'f32 (tbe/f32-add acc (cg/c-ld 'f32 'global (tbe/ptr-off-i64 c e 2)))))
-                      (list
-                        (cg/c-let "e_h" 'u16 (cg/c-ld 'u16 'global (tbe/ptr-off-i64 c e 1)))
-                        (cg/c-set "r_acc" 'f32
-                                  (tbe/f32-add acc (cg/c-select 'f32 (u64-is sdt 1)
-                                                                (cg/c-bf16-to-f32 h) (cg/c-f16-to-f32 h))))))))
-                (cg/c-if (u64-is bdt 0)
-                  (list (cg/c-st 'global 'f32 (tbe/ptr-off-i64 bias o 2) acc))
-                  (list (cg/c-st 'global 'u16 (tbe/ptr-off-i64 bias o 1)
-                                 (cg/c-select 'u16 (u64-is bdt 1) (cg/c-f32-to-bf16 acc)
-                                              (cg/c-f32-to-f16 acc)))))))
-            (cg/c-return))
-          nil)))
+    (gt/g2 "?+bo==iiact,I7==iiact,I8[
+Lbg_row,b==iiact,I7
+Lbg_cnt,lXlbbg_row,%a%b
+Lbg_so,lXlbbg_row,%aKl1
+Lbg_si,lXlbbg_row,Kl1%a
+@o_idx,lClw+w+mwuxxxWCwuxtXlbbg_row,%b%alstride,[
+Lr_acc,fF$0,
+@q_idx,lKl0lbg_cnt,Kl1[
+Le_idx,l+l++l.lo_idx,lbg_so,+l.lq_idx,lbg_si,
+?==wwa,W0[
+Sr_acc,f+f+fr_acc,DfgPwc,Cwl+lLle_idx,U2][
+Le_h,hDhgPwc,Cwl+lLle_idx,U1
+Sr_acc,f+f+fr_acc,Xf==wwa,W1evhe_h,~hvhe_h,]]
+?==wwb,W0[
+TgfPwbias,Cwl+lLlo_idx,U2fr_acc,][
+TghPwbias,Cwl+lLlo_idx,U1Xh==wwb,W1Efr_acc,~ifr_acc,]]
+.]_" pN pM))
 
   ;; Builds kernel 9: alien_pr_gemm_epi (fused bias/residual/activation + rank-1 K==1 product).
   (def k-pr-gemm-epi () -> cg/CabiKernel
-    (let ((pM (tbe/v-i64 "M")) (pN (tbe/v-i64 "N")) (i (tbe/v-i64 "i"))
-          (off4 (tbe/v-u64 "off4")) (caddr (tbe/v-u64 "caddr")) (val (tbe/v-f32 "val")))
-      (cg/make-cabikernel
-        "alien_pr_gemm_epi"
-        (list (cg/cparam-ptr "c") (cg/cparam-ptr "bias") (cg/cparam-ptr "res")
-              (cg/cparam-scalar "M" 'i64) (cg/cparam-scalar "N" 'i64) (cg/cparam-scalar "act" 'i32)
-              (cg/cparam-ptr "a") (cg/cparam-ptr "b"))
-        nil nil nil
-        (list
-          (cg/c-let "has_k1" 'bool (cg/c-cmp 'ne 'u64 (tbe/v-u64 "a") (tbe/u64-lit 0)))
-          (cg/c-let "has_bias" 'bool (cg/c-cmp 'ne 'u64 (tbe/v-u64 "bias") (tbe/u64-lit 0)))
-          (cg/c-let "has_res" 'bool (cg/c-cmp 'ne 'u64 (tbe/v-u64 "res") (tbe/u64-lit 0)))
-          (cg/c-let "total" 'i64 (tbe/i64-mul pM pN))
-          (cg/c-let "stride" 'i64
-                    (tbe/u64->i64 (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'gdim-x) (cg/c-coord 'bdim-x))))
-          (bgrad-sum-stmt pM pN)
-          (cg/c-for "i" 'i64 (tbe/grid-1d-i64) (tbe/v-i64 "total") (tbe/v-i64 "stride")
-            (list
-              (cg/c-let "off4" 'u64 (tbe/i64->u64 (tbe/i64-shl i 2)))
-              (cg/c-let "caddr" 'u64 (cg/c-ptr-add (tbe/v-u64 "c") off4))
-              (cg/c-let "val" 'f32 (tbe/f32-lit 0.0))
-              (cg/c-if (tbe/v-bool "has_k1")
-                (list
-                  (cg/c-let "row" 'i64 (tbe/i64-div i pN))
-                  (cg/c-let "col" 'i64 (tbe/i64-sub i (tbe/i64-mul (tbe/v-i64 "row") pN)))
-                  (cg/c-set "val" 'f32
-                            (tbe/f32-mul (cg/c-ld 'f32 'global (tbe/ptr-off-i64 (tbe/v-u64 "a") (tbe/v-i64 "row") 2))
-                                       (cg/c-ld 'f32 'global (tbe/ptr-off-i64 (tbe/v-u64 "b") (tbe/v-i64 "col") 2)))))
-                (list (cg/c-set "val" 'f32 (cg/c-ld 'f32 'global caddr))))
-              (cg/c-if (cg/c-cmp 'eq 'i32 (tbe/v-i32 "act") (tbe/i32-lit 6))
-                (list
-                  (cg/c-let "rv" 'f32 (cg/c-ld 'f32 'global (cg/c-ptr-add (tbe/v-u64 "res") off4)))
-                  (cg/c-if (cg/c-cmp 'le 'f32 (tbe/v-f32 "rv") (tbe/f32-lit 0.0))
-                    (list (cg/c-set "val" 'f32 (tbe/f32-lit 0.0))) nil))
-                (tbe/flat-stmts
-                  (list
-                    (list
-                      (cg/c-if (tbe/v-bool "has_bias")
-                        (list
-                          (cg/c-set "val" 'f32
-                                    (tbe/f32-add val
-                                               (cg/c-ld 'f32 'global
-                                                        (tbe/ptr-off-i64 (tbe/v-u64 "bias") (tbe/i64-rem i pN) 2)))))
-                        nil)
-                      (cg/c-if (tbe/v-bool "has_res")
-                        (list
-                          (cg/c-set "val" 'f32
-                                    (tbe/f32-add val (cg/c-ld 'f32 'global (cg/c-ptr-add (tbe/v-u64 "res") off4)))))
-                        nil))
-                    (gemm-epi-act-stmts))))
-              (cg/c-st 'global 'f32 caddr val)))))))
+    (let ((pM (tbe/v-i64 "M"))
+          (pN (tbe/v-i64 "N")))
+      (gt/g2 "Nalien_pr_gemm_epi,[kc,kbias,kres,jM,ljN,ljact,ika,kb,]___[
+Lhas_k1,b=#wwa,W0
+Lhas_bias,b=#wwbias,W0
+Lhas_res,b=#wwres,W0
+Ltotal,l+l.lM,lN,
+Lstride,lClwmwuxVxW%a
+@i,lClw+w+mwuxxxWCwuxtltotal,lstride,[
+Loff4,wCwl+lLli,U2
+Lcaddr,wPwc,woff4,
+Lval,fF$0,
+?bhas_k1,[
+Lrow,l+l/li,lN,
+Lcol,l+l-li,+l.lrow,lN,
+Sval,f+f.DfgPwa,Cwl+lLlrow,U2DfgPwb,Cwl+lLlcol,U2][
+Sval,fDfgwcaddr,]
+?==iiact,I6[
+Lrv,fDfgPwres,woff4,
+?=[ffrv,F$0,[
+Sval,fF$0,]_]%b
+Tgfwcaddr,fval,]]"
+        (bgrad-sum-stmt pM pN)
+        (tbe/flat-stmts
+          (gt/g2 "[[
+?bhas_bias,[
+Sval,f+f+fval,Dfg%a]_
+?bhas_res,[
+Sval,f+f+fval,DfgPwres,woff4,]_]%b]"
+            (tbe/ptr-off-i64 (tbe/v-u64 "bias") (gt/g "+lrli,lN,") 2)
+            (gemm-epi-act-stmts))))))
 
   ;; Builds kernel 10: alien_pr_p2j_bsearch (warp-per-row device binary-search padded-to-jagged).
   ;; Declares .extern .shared smem_pr[] at module scope when compiled into the prefix module.
   (def k-pr-p2j-bsearch ((with-smem-decl bool)) -> cg/CabiKernel
-    (let ((pD (tbe/v-i64 "D")) (pL (tbe/v-i64 "L")) (pB (tbe/v-i64 "B")) (ml (tbe/v-i64 "max_len"))
-          (l (tbe/v-i64 "l")) (lo (tbe/v-i64 "lo")) (hi (tbe/v-i64 "hi")) (mid (tbe/v-i64 "mid"))
-          (b (tbe/v-i64 "b")) (s0 (tbe/v-i64 "s0")) (s1 (tbe/v-i64 "s1")) (li (tbe/v-i64 "li"))
-          (d (tbe/v-i64 "d")) (sb (tbe/v-i64 "sbase")) (db (tbe/v-i64 "dbase")))
-      (cg/make-cabikernel
-        "alien_pr_p2j_bsearch"
-        (list (cg/cparam-ptr "pad") (cg/cparam-ptr "off") (cg/cparam-ptr "out")
-              (cg/cparam-scalar "D" 'i64) (cg/cparam-scalar "L" 'i64) (cg/cparam-scalar "B" 'i64)
-              (cg/cparam-scalar "max_len" 'i64) (cg/cparam-scalar "off64" 'i32) (cg/cparam-scalar "esz8" 'i32))
-        nil nil (if with-smem-decl (list (cg/csmem-extern "smem_pr" 16)) nil)
+    (let ((mid (tbe/v-i64 "mid"))
+          (b (tbe/v-i64 "b")))
+      (gt/gn "Nalien_pr_p2j_bsearch,[kpad,koff,kout,jD,ljL,ljB,ljmax_len,ljoff64,ijesz8,i]__%a[
+Lis_off64,b=#iioff64,I0
+Lis_esz8,b=#iiesz8,I0
+Ltid,uxt
+Lwpc,u+uRxWU5
+Lwarp,u+uRutid,U5
+Llane,u+u&utid,U31
+Ll,lClw+w+mwuxxuwpc,Cwuuwarp,
+?=]lll,lL,[
+.]_
+Llo,lKl0
+Lhi,l+l+lB,Kl1
+Lmv,lKl0
+&={lllo,lhi,%b
+Lb,l+l-llo,Kl1
+Lvalid,bKb_
+Ls0,lKl0
+Ls1,lKl0
+Lli,lKl0
+?+b&=]llb,Kl0={llb,lB,%c_
+Lsbase,l+l.Allb,lmax_len,lli,lD,
+Ldbase,l+l.ll,lD,
+@d,lClwCwuulane,lD,Kl32[
+?bis_esz8,[
+Lv64,wW0
+?bvalid,[
+Sv64,wDwg%d]_
+Tgw%ewv64,][
+Lv32,uU0
+?bvalid,[
+Sv32,uDug%f]_
+Tgu%guv32,]]]"
         (list
-          (cg/c-let "is_off64" 'bool (cg/c-cmp 'ne 'i32 (tbe/v-i32 "off64") (tbe/i32-lit 0)))
-          (cg/c-let "is_esz8" 'bool (cg/c-cmp 'ne 'i32 (tbe/v-i32 "esz8") (tbe/i32-lit 0)))
-          (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
-          (cg/c-let "wpc" 'u32 (tbe/u32-shr (cg/c-coord 'bdim-x) (tbe/u32-lit 5)))
-          (cg/c-let "warp" 'u32 (tbe/u32-shr (tbe/v-u32 "tid") (tbe/u32-lit 5)))
-          (cg/c-let "lane" 'u32 (tbe/u32-and (tbe/v-u32 "tid") (tbe/u32-lit 31)))
-          (cg/c-let "l" 'i64
-                    (tbe/u64->i64 (tbe/u64-add (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'bid-x) (tbe/v-u32 "wpc"))
-                                           (tbe/u32->u64 (tbe/v-u32 "warp")))))
-          (cg/c-if (cg/c-cmp 'ge 'i64 l pL) (list (cg/c-return)) nil)
-          (cg/c-let "lo" 'i64 (tbe/i64-lit 0))
-          (cg/c-let "hi" 'i64 (tbe/i64-add pB (tbe/i64-lit 1)))
-          (cg/c-let "mv" 'i64 (tbe/i64-lit 0))
-          (cg/c-while (cg/c-cmp 'lt 'i64 lo hi)
-            (tbe/flat-stmts
-              (list
-                (list (cg/c-let "mid" 'i64 (tbe/i64-shr (tbe/i64-add lo hi) 1)))
-                (tbe/tbe-load-idx "mv" (tbe/v-bool "is_off64") (tbe/v-u64 "off") mid)
-                (list
-                  (cg/c-if (cg/c-cmp 'gt 'i64 (tbe/v-i64 "mv") l)
-                    (list (cg/c-set "hi" 'i64 mid))
-                    (list (cg/c-set "lo" 'i64 (tbe/i64-add mid (tbe/i64-lit 1)))))))))
-          (cg/c-let "b" 'i64 (tbe/i64-sub lo (tbe/i64-lit 1)))
-          (cg/c-let "valid" 'bool (cg/c-lit 'bool nil))
-          (cg/c-let "s0" 'i64 (tbe/i64-lit 0))
-          (cg/c-let "s1" 'i64 (tbe/i64-lit 0))
-          (cg/c-let "li" 'i64 (tbe/i64-lit 0))
-          (cg/c-if (tbe/p-and (cg/c-cmp 'ge 'i64 b (tbe/i64-lit 0)) (cg/c-cmp 'lt 'i64 b pB))
-            (tbe/flat-stmts
-              (list
-                (tbe/tbe-load-idx "s0" (tbe/v-bool "is_off64") (tbe/v-u64 "off") b)
-                (tbe/tbe-load-idx "s1" (tbe/v-bool "is_off64") (tbe/v-u64 "off") (tbe/i64-add b (tbe/i64-lit 1)))
-                (list
-                  (cg/c-set "li" 'i64 (tbe/i64-sub l s0))
-                  (cg/c-set "valid" 'bool
-                            (tbe/p-and (tbe/p-and (cg/c-cmp 'ge 'i64 l s0) (cg/c-cmp 'lt 'i64 l s1))
-                                     (cg/c-cmp 'lt 'i64 li ml))))))
-            nil)
-          (cg/c-let "sbase" 'i64 (tbe/i64-mul (tbe/i64-mad b ml li) pD))
-          (cg/c-let "dbase" 'i64 (tbe/i64-mul l pD))
-          (cg/c-for "d" 'i64 (tbe/u32->i64 (tbe/v-u32 "lane")) pD (tbe/i64-lit 32)
-            (list
-              (cg/c-if (tbe/v-bool "is_esz8")
-                (list
-                  (cg/c-let "v64" 'u64 (tbe/u64-lit 0))
-                  (cg/c-if (tbe/v-bool "valid")
-                    (list (cg/c-set "v64" 'u64 (cg/c-ld 'u64 'global (tbe/ptr-off-i64 (tbe/v-u64 "pad") (tbe/i64-add sb d) 3))))
-                    nil)
-                  (cg/c-st 'global 'u64 (tbe/ptr-off-i64 (tbe/v-u64 "out") (tbe/i64-add db d) 3) (tbe/v-u64 "v64")))
-                (list
-                  (cg/c-let "v32" 'u32 (tbe/u32-lit 0))
-                  (cg/c-if (tbe/v-bool "valid")
-                    (list (cg/c-set "v32" 'u32 (cg/c-ld 'u32 'global (tbe/ptr-off-i64 (tbe/v-u64 "pad") (tbe/i64-add sb d) 2))))
-                    nil)
-                  (cg/c-st 'global 'u32 (tbe/ptr-off-i64 (tbe/v-u64 "out") (tbe/i64-add db d) 2) (tbe/v-u32 "v32"))))))))))
+          (if with-smem-decl (list (cg/csmem-extern "smem_pr" 16)) nil)
+          (tbe/flat-stmts
+            (gt/g1 "[[
+Lmid,l+lR+l+llo,lhi,U1]%a[
+?=}llmv,ll,[
+Shi,llmid,][
+Slo,l+l+lmid,Kl1]]]" (tbe/tbe-load-idx "mv" (tbe/v-bool "is_off64") (tbe/v-u64 "off") mid)))
+          (tbe/flat-stmts
+            (gt/g2 "[%a%b[
+Sli,l+l-ll,ls0,
+Svalid,b+b&+b&=]lll,ls0,={lll,ls1,={llli,lmax_len,]]"
+              (tbe/tbe-load-idx "s0" (tbe/v-bool "is_off64") (tbe/v-u64 "off") b)
+              (tbe/tbe-load-idx "s1" (tbe/v-bool "is_off64") (tbe/v-u64 "off") (gt/g "+l+lb,Kl1"))))
+          (tbe/ptr-off-i64 (tbe/v-u64 "pad") (gt/g "+l+lsbase,ld,") 3)
+          (tbe/ptr-off-i64 (tbe/v-u64 "out") (gt/g "+l+ldbase,ld,") 3)
+          (tbe/ptr-off-i64 (tbe/v-u64 "pad") (gt/g "+l+lsbase,ld,") 2)
+          (tbe/ptr-off-i64 (tbe/v-u64 "out") (gt/g "+l+ldbase,ld,") 2)))))
 
   ;; Emits shared-memory vector staging loop (and optional dense copy to out_b when copy-dense is true).
   (def- interact-smem-stage-stmts ((copy-dense bool)) -> (list any)
-    (let ((idx (tbe/v-u32 "idx")) (v (tbe/v-u32 "v")) (c (tbe/v-u32 "c"))
-          (du (tbe/v-u32 "Du")) (ss (tbe/v-u32 "sstride")) (smem (tbe/v-u32 "smem")))
-      (list
-        (cg/c-for "idx" 'u32 (tbe/v-u32 "tid") (tbe/v-u32 "totv") (tbe/v-u32 "ntid")
-          (list
-            (cg/c-let "v" 'u32 (tbe/u32-div idx du))
-            (cg/c-let "c" 'u32 (tbe/u32-sub idx (tbe/u32-mul v du)))
-            (cg/c-let "val" 'f32 (tbe/f32-lit 0.0))
-            (cg/c-if (cg/c-cmp 'eq 'u32 v (tbe/u32-lit 0))
-              (append
-                (list (cg/c-set "val" 'f32 (cg/c-ld 'f32 'global (tbe/ptr-off-u32 (tbe/v-u64 "dense_b") c 4))))
-                (if copy-dense
-                  (list (cg/c-st 'global 'f32 (tbe/ptr-off-u32 (tbe/v-u64 "out_b") c 4) (tbe/v-f32 "val")))
-                  nil))
-              (list (cg/c-set "val" 'f32
-                              (cg/c-ld 'f32 'global (tbe/ptr-off-u32 (tbe/v-u64 "sparse_b") (tbe/u32-sub idx du) 4)))))
-            (cg/c-st 'shared 'f32
-                     (tbe/u32-add smem (tbe/u32-shl (tbe/u32-mad v ss c) (tbe/u32-lit 2)))
-                     (tbe/v-f32 "val")))))))
+    (gt/g1 "[
+@idx,uutid,utotv,untid,[
+Lv,u+u/uidx,uDu,
+Lc,u+u-uidx,+u.uv,uDu,
+Lval,fF$0,
+?==uuv,U0[
+Sval,fDfgPwdense_b,puc,4*a][
+Sval,fDfgPwsparse_b,p+u-uidx,uDu,4]
+T@f+u+usmem,+uLAuuv,usstride,uc,U2fval,]]"
+      (if copy-dense
+        (gt/g "[
+TgfPwout_b,puc,4fval,]")
+        nil)))
 
   ;; Emits shared geometry prologue for interact_fwd_smem and interact_bwd_smem.
   (def- interact-smem-prologue ((row-ptr-param str) (row-ptr-var str)) -> (list any)
-    (let ((tu (tbe/v-u32 "Tu")) (du (tbe/v-u32 "Du")) (mu (tbe/v-u32 "Mu"))
-          (pu (tbe/v-u32 "Pu")) (b64 (tbe/v-i64 "b64")))
-      (list
-        (cg/c-let "Tu" 'u32 (tbe/i64->u32 (tbe/v-i64 "T")))
-        (cg/c-let "Du" 'u32 (tbe/i64->u32 (tbe/v-i64 "D")))
-        (cg/c-let "Mu" 'u32 (tbe/u32-add tu (tbe/u32-lit 1)))
-        (cg/c-let "Pu" 'u32 (tbe/u32-shr (tbe/u32-mul tu mu) (tbe/u32-lit 1)))
-        (cg/c-let "out_du" 'u32 (tbe/u32-add pu du))
-        (cg/c-let "sstride" 'u32 (tbe/u32-add du (tbe/u32-lit 1)))
-        (cg/c-let "totv" 'u32 (tbe/u32-mul mu du))
-        (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
-        (cg/c-let "ntid" 'u32 (cg/c-coord 'bdim-x))
-        (cg/c-let "smem" 'u32 (cg/c-smem-base "smem_pr"))
-        (cg/c-let "b64" 'i64 (tbe/u32->i64 (cg/c-coord 'bid-x)))
-        (cg/c-let "dense_b" 'u64 (tbe/ptr-off-i64 (tbe/v-u64 "dense") (tbe/i64-mul b64 (tbe/v-i64 "D")) 2))
-        (cg/c-let "sparse_b" 'u64
-                  (tbe/ptr-off-i64 (tbe/v-u64 "sparse") (tbe/i64-mul (tbe/i64-mul b64 (tbe/v-i64 "T")) (tbe/v-i64 "D")) 2))
-        (cg/c-let row-ptr-var 'u64
-                  (tbe/ptr-off-i64 (tbe/v-u64 row-ptr-param)
-                                 (tbe/i64-mul (tbe/u32->i64 (tbe/v-u32 "out_du")) b64) 2)))))
+    (gt/g4 "[
+LTu,uCuwCwllT,
+LDu,uCuwCwllD,
+LMu,u+u+uTu,U1
+LPu,u+uR+u.uTu,uMu,U1
+Lout_du,u+u+uPu,uDu,
+Lsstride,u+u+uDu,U1
+Ltotv,u+u.uMu,uDu,
+Ltid,uxt
+Lntid,uxW
+Lsmem,uzsmem_pr,
+Lb64,lClwCwuxx
+Ldense_b,w%a
+Lsparse_b,w%b
+L%cw%d]"
+      (tbe/ptr-off-i64 (tbe/v-u64 "dense") (gt/g "+l.lb64,lD,") 2)
+      (tbe/ptr-off-i64 (tbe/v-u64 "sparse") (gt/g "+l.+l.lb64,lT,lD,") 2)
+      row-ptr-var
+      (tbe/ptr-off-i64 (tbe/v-u64 row-ptr-param)
+                     (gt/g "+l.ClwCwuuout_du,lb64,") 2)))
 
   ;; Builds kernel 11: alien_pr_interact_fwd_smem (per-batch-row shared-memory dot interaction forward).
   (def k-pr-interact-fwd-smem () -> cg/CabiKernel
-    (let ((du (tbe/v-u32 "Du")) (mu (tbe/v-u32 "Mu")) (ss (tbe/v-u32 "sstride")) (smem (tbe/v-u32 "smem"))
-          (p (tbe/v-u32 "p")) (vi (tbe/v-u32 "vi")) (rem (tbe/v-u32 "rem")) (rl (tbe/v-u32 "rl"))
-          (pi (tbe/v-u32 "pi")) (pj (tbe/v-u32 "pj")))
-      (cg/make-cabikernel
-        "alien_pr_interact_fwd_smem"
-        (list (cg/cparam-ptr "dense") (cg/cparam-ptr "sparse") (cg/cparam-ptr "out")
-              (cg/cparam-scalar "B" 'i64) (cg/cparam-scalar "T" 'i64) (cg/cparam-scalar "D" 'i64))
-        256 nil (list (cg/csmem-extern "smem_pr" 16))
-        (tbe/flat-stmts
-          (list
-            (interact-smem-prologue "out" "out_b")
-            (interact-smem-stage-stmts t)
-            (list
-              (cg/c-sync 0)
-              (cg/c-for "p" 'u32 (tbe/v-u32 "tid") (tbe/v-u32 "Pu") (tbe/v-u32 "ntid")
-                (tbe/flat-stmts
-                  (list
-                    (tbe/triangular-pair-bsearch
-                      (cg/c-cast 'u64 'u32 p)
-                      (cg/c-cast 'u64 'u32 mu))
-                    (list
-                      (cg/c-let "vi" 'u32 (cg/c-cast 'u32 'u64 (tbe/v-u64 "bs_lo")))
-                      (cg/c-let "rem" 'u32 (cg/c-cast 'u32 'u64 (tbe/v-u64 "bs_rem")))
-                      (cg/c-let "vj" 'u32 (tbe/u32-add (tbe/u32-add vi rem) (tbe/u32-lit 1)))
-                  (cg/c-let "pi" 'u32 (tbe/u32-add smem (tbe/u32-shl (tbe/u32-mul vi ss) (tbe/u32-lit 2))))
-                  (cg/c-let "pj" 'u32 (tbe/u32-add smem (tbe/u32-shl (tbe/u32-mul (tbe/v-u32 "vj") ss) (tbe/u32-lit 2))))
-                  (cg/c-let "acc" 'f32 (tbe/f32-lit 0.0))
-                  (cg/c-for "k" 'u32 (tbe/u32-lit 0) du (tbe/u32-lit 1)
-                    (list
-                      (cg/c-let "a" 'f32 (cg/c-ld 'f32 'shared pi))
-                      (cg/c-let "b" 'f32 (cg/c-ld 'f32 'shared pj))
-                      (cg/c-set "acc" 'f32
-                                (tbe/f32-add (tbe/v-f32 "acc") (tbe/f32-mul (tbe/v-f32 "a") (tbe/v-f32 "b"))))
-                      (cg/c-set "pi" 'u32 (tbe/u32-add pi (tbe/u32-lit 4)))
-                      (cg/c-set "pj" 'u32 (tbe/u32-add pj (tbe/u32-lit 4)))))
-                      (cg/c-st 'global 'f32
-                               (tbe/ptr-off-u32 (tbe/v-u64 "out_b") (tbe/u32-add du p) 4)
-                               (tbe/v-f32 "acc"))))))))))))
+    (gt/g1 "Nalien_pr_interact_fwd_smem,[kdense,ksparse,kout,jB,ljT,ljD,l]256_[~msmem_pr,16]%a"
+      (tbe/flat-stmts
+        (gt/g3 "[%a%b[
+B0
+@p,uutid,uPu,untid,%c]]"
+          (interact-smem-prologue "out" "out_b")
+          (interact-smem-stage-stmts t)
+          (tbe/flat-stmts
+            (gt/g1 "[%a[
+Lvi,uCuwwbs_lo,
+Lrem,uCuwwbs_rem,
+Lvj,u+u++u+uvi,urem,U1
+Lpi,u+u+usmem,+uL+u.uvi,usstride,U2
+Lpj,u+u+usmem,+uL+u.uvj,usstride,U2
+Lacc,fF$0,
+@k,uU0uDu,U1[
+La,fDf@upi,
+Lb,fDf@upj,
+Sacc,f+f+facc,+f.fa,fb,
+Spi,u+u+upi,U4
+Spj,u+u+upj,U4]
+TgfPwout_b,p+u+uDu,up,4facc,]]"
+              (tbe/triangular-pair-bsearch
+                (gt/g "Cwuup,")
+                (gt/g "CwuuMu,"))))))))
 
   ;; Builds kernel 12: alien_pr_interact_bwd_smem (per-batch-row shared-memory dot interaction backward).
   (def k-pr-interact-bwd-smem () -> cg/CabiKernel
-    (let ((du (tbe/v-u32 "Du")) (mu (tbe/v-u32 "Mu")) (ss (tbe/v-u32 "sstride")) (smem (tbe/v-u32 "smem"))
-          (smem-g (tbe/v-u32 "smem_g")) (sbytes (tbe/v-u32 "sbytes")) (idx (tbe/v-u32 "idx"))
-          (v (tbe/v-u32 "v")) (c (tbe/v-u32 "c")) (pidx (tbe/v-u32 "pidx")) (vaddr (tbe/v-u32 "vaddr"))
-          (j (tbe/v-u32 "j")) (pB (tbe/v-i64 "B")) (pT (tbe/v-i64 "T")) (pD (tbe/v-i64 "D")) (b64 (tbe/v-i64 "b64")))
-      (cg/make-cabikernel
-        "alien_pr_interact_bwd_smem"
-        (list (cg/cparam-ptr "dout") (cg/cparam-ptr "dense") (cg/cparam-ptr "sparse") (cg/cparam-ptr "out")
-              (cg/cparam-scalar "B" 'i64) (cg/cparam-scalar "T" 'i64) (cg/cparam-scalar "D" 'i64))
-        256 nil (list (cg/csmem-extern "smem_pr" 16))
-        (tbe/flat-stmts
-          (list
-            (interact-smem-prologue "dout" "dout_b")
-            (list
-              (cg/c-let "smem_g" 'u32 (tbe/u32-add smem (tbe/u32-shl (tbe/u32-mul mu ss) (tbe/u32-lit 2))))
-              (cg/c-let "sbytes" 'u32 (tbe/u32-shl ss (tbe/u32-lit 2))))
-            (interact-smem-stage-stmts nil)
-            (list
-              (cg/c-for "p" 'u32 (tbe/v-u32 "tid") (tbe/v-u32 "Pu") (tbe/v-u32 "ntid")
-                (list
-                  (cg/c-st 'shared 'f32 (tbe/u32-add smem-g (tbe/u32-shl (tbe/v-u32 "p") (tbe/u32-lit 2)))
-                           (cg/c-ld 'f32 'global (tbe/ptr-off-u32 (tbe/v-u64 "dout_b") (tbe/u32-add du (tbe/v-u32 "p")) 4)))))
-              (cg/c-sync 0)
-              (cg/c-for "idx" 'u32 (tbe/v-u32 "tid") (tbe/v-u32 "totv") (tbe/v-u32 "ntid")
-                (list
-                  (cg/c-let "v" 'u32 (tbe/u32-div idx du))
-                  (cg/c-let "c" 'u32 (tbe/u32-sub idx (tbe/u32-mul v du)))
-                  (cg/c-let "acc" 'f32 (tbe/f32-lit 0.0))
-                  (cg/c-if (cg/c-cmp 'eq 'u32 v (tbe/u32-lit 0))
-                    (list (cg/c-set "acc" 'f32 (cg/c-ld 'f32 'global (tbe/ptr-off-u32 (tbe/v-u64 "dout_b") c 4))))
-                    nil)
-                  (cg/c-let "pidx" 'u32 (tbe/u32-sub v (tbe/u32-lit 1)))
-                  (cg/c-let "vaddr" 'u32 (tbe/u32-add smem (tbe/u32-shl c (tbe/u32-lit 2))))
-                  (cg/c-for "j" 'u32 (tbe/u32-lit 0) v (tbe/u32-lit 1)
-                    (list
-                      (cg/c-let "gv" 'f32 (cg/c-ld 'f32 'shared (tbe/u32-add smem-g (tbe/u32-shl pidx (tbe/u32-lit 2)))))
-                      (cg/c-let "xv" 'f32 (cg/c-ld 'f32 'shared vaddr))
-                      (cg/c-set "acc" 'f32
-                                (tbe/f32-add (tbe/v-f32 "acc") (tbe/f32-mul (tbe/v-f32 "gv") (tbe/v-f32 "xv"))))
-                      (cg/c-set "pidx" 'u32 (tbe/u32-add pidx (tbe/u32-sub (tbe/u32-sub mu j) (tbe/u32-lit 2))))
-                      (cg/c-set "vaddr" 'u32 (tbe/u32-add vaddr sbytes))))
-                  (cg/c-set "pidx" 'u32
-                            (tbe/u32-sub (tbe/u32-mul v mu)
-                                       (tbe/u32-shr (tbe/u32-mul (tbe/u32-add v (tbe/u32-lit 1)) v) (tbe/u32-lit 1))))
-                  (cg/c-set "vaddr" 'u32 (tbe/u32-add vaddr sbytes))
-                  (cg/c-for "j" 'u32 (tbe/u32-add v (tbe/u32-lit 1)) mu (tbe/u32-lit 1)
-                    (list
-                      (cg/c-let "gv" 'f32 (cg/c-ld 'f32 'shared (tbe/u32-add smem-g (tbe/u32-shl pidx (tbe/u32-lit 2)))))
-                      (cg/c-let "xv" 'f32 (cg/c-ld 'f32 'shared vaddr))
-                      (cg/c-set "acc" 'f32
-                                (tbe/f32-add (tbe/v-f32 "acc") (tbe/f32-mul (tbe/v-f32 "gv") (tbe/v-f32 "xv"))))
-                      (cg/c-set "pidx" 'u32 (tbe/u32-add pidx (tbe/u32-lit 1)))
-                      (cg/c-set "vaddr" 'u32 (tbe/u32-add vaddr sbytes))))
-                  (cg/c-let "oelm" 'i64 (tbe/i64-lit 0))
-                  (cg/c-if (cg/c-cmp 'eq 'u32 v (tbe/u32-lit 0))
-                    (list (cg/c-set "oelm" 'i64 (tbe/i64-mul b64 pD)))
-                    (list
-                      (cg/c-let "srow" 'i64
-                                (tbe/i64-sub (tbe/i64-add (tbe/i64-mul b64 pT) (tbe/u32->i64 v)) (tbe/i64-lit 1)))
-                      (cg/c-set "oelm" 'i64 (tbe/i64-mad (tbe/v-i64 "srow") pD (tbe/i64-mul pB pD)))))
-                  (cg/c-st 'global 'f32
-                           (tbe/ptr-off-i64 (tbe/v-u64 "out") (tbe/i64-add (tbe/v-i64 "oelm") (tbe/u32->i64 c)) 2)
-                           (tbe/v-f32 "acc"))))))))))
+    (gt/g1 "Nalien_pr_interact_bwd_smem,[kdout,kdense,ksparse,kout,jB,ljT,ljD,l]256_[~msmem_pr,16]%a"
+      (tbe/flat-stmts
+        (gt/g3 "[%a[
+Lsmem_g,u+u+usmem,+uL+u.uMu,usstride,U2
+Lsbytes,u+uLusstride,U2]%b[
+@p,uutid,uPu,untid,[
+T@f+u+usmem_g,+uLup,U2DfgPwdout_b,p+u+uDu,up,4]
+B0
+@idx,uutid,utotv,untid,[
+Lv,u+u/uidx,uDu,
+Lc,u+u-uidx,+u.uv,uDu,
+Lacc,fF$0,
+?==uuv,U0[
+Sacc,fDfgPwdout_b,puc,4]_
+Lpidx,u+u-uv,U1
+Lvaddr,u+u+usmem,+uLuc,U2
+@j,uU0uv,U1[
+Lgv,fDf@+u+usmem_g,+uLupidx,U2
+Lxv,fDf@uvaddr,
+Sacc,f+f+facc,+f.fgv,fxv,
+Spidx,u+u+upidx,+u-+u-uMu,uj,U2
+Svaddr,u+u+uvaddr,usbytes,]
+Spidx,u+u-+u.uv,uMu,+uR+u.+u+uv,U1uv,U1
+Svaddr,u+u+uvaddr,usbytes,
+@j,u+u+uv,U1uMu,U1[
+Lgv,fDf@+u+usmem_g,+uLupidx,U2
+Lxv,fDf@uvaddr,
+Sacc,f+f+facc,+f.fgv,fxv,
+Spidx,u+u+upidx,U1
+Svaddr,u+u+uvaddr,usbytes,]
+Loelm,lKl0
+?==uuv,U0[
+Soelm,l+l.lb64,lD,][
+Lsrow,l+l-+l++l.lb64,lT,ClwCwuuv,Kl1
+Soelm,lAllsrow,lD,+l.lB,lD,]
+Tgf%cfacc,]]]"
+          (interact-smem-prologue "dout" "dout_b")
+          (interact-smem-stage-stmts nil)
+          (tbe/ptr-off-i64 (tbe/v-u64 "out") (gt/g "+l+loelm,ClwCwuuc,") 2)))))
 
 
   ;; Advances past rem LF-terminated lines in s[pos..n) without string-matching any PTX directive.

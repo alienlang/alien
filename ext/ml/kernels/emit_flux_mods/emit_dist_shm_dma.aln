@@ -5,97 +5,84 @@
 
 (module emit_dist_shm_dma
   (import emit_ptx_common :as c)
+  (import emit_gir_table :as gt)
   (import emit_dist_shm_dma_util :as u)
   (import ptx_emit_cabi :as cg)
   (export emit-dist-shm-dma-ptx emit-dist-shm-dma-ptx-header)
 
   ;; Emits 1-thread fast spin-wait with throttled host-abort/timeout checks and delayed nanosleep backoff.
   (def- stmts-dma-wait-spin ((flag-ptr-e any) (need-e any)) -> (list any)
-    (list
-      (cg/c-let "sp_go" 'bool (cg/c-lit 'bool t))
-      (cg/c-let "sp_cnt" 'u32 (u/lu 0))
-      (cg/c-while (u/vb "sp_go")
-        (list
-          (cg/c-let "fv" 'u64 (cg/c-ld 'u64 'global-acquire-sys flag-ptr-e))
-          (cg/c-if (cg/c-cmp 'ge 'u64 (u/vp "fv") need-e)
-            (list (cg/c-set "sp_go" 'bool (cg/c-lit 'bool nil)))
-            (list
-              (cg/c-set "sp_cnt" 'u32 (u/au (u/vu "sp_cnt") (u/lu 1)))
-              (cg/c-if (cg/c-cmp 'eq 'u32 (cg/c-binop 'u32 'bit-and (u/vu "sp_cnt") (u/lu 255)) (u/lu 0))
-                (list
-                  (cg/c-let "hab" 'u32 (cg/c-ld 'u32 'global-acquire-sys (u/vp "hab_p")))
-                  (cg/c-if (cg/c-cmp 'ne 'u32 (u/vu "hab") (u/lu 0))
-                    (list
-                      (cg/c-st 'global-release-sys 'u32 (u/vp "hab_p") (u/lu 1))
-                      (cg/c-st 'global-release-gpu 'u32 (u/vp "dab_p") (u/lu 1))
-                      (cg/c-return))
-                    (list
-                      (cg/c-if (cg/c-binop 'bool 'bit-and
-                                 (cg/c-cmp 'ne 'u64 (u/vp "tmo") (u/lp 0))
-                                 (cg/c-cmp 'ge 'u64 (u/sp (cg/c-globaltimer) (u/vp "t0")) (u/vp "tmo")))
-                        (list
-                          (cg/c-st 'global-release-sys 'u32 (u/vp "hab_p") (u/lu 1))
-                          (cg/c-st 'global-release-gpu 'u32 (u/vp "dab_p") (u/lu 1))
-                          (cg/c-return))
-                        nil))))
-                nil)
-              (cg/c-if (cg/c-cmp 'ge 'u32 (u/vu "sp_cnt") (u/lu 64))
-                (list (cg/c-nanosleep (u/lu 64)))
-                nil)))))))
+    (gt/g3 "[
+Lsp_go,bKb^
+Lsp_cnt,uU0
+&bsp_go,[
+Lfv,wDw$w%a
+?=]wwfv,%b[
+Ssp_go,bKb_][
+Ssp_cnt,u+u+usp_cnt,U1
+?==u+u&usp_cnt,U255U0[
+Lhab,uDu$wwhab_p,
+?=#uuhab,U0[
+T$juwhab_p,U1
+T$Cuwdab_p,U1
+.][
+?+b&=#wwtmo,W0=]w+w-~Swt0,wtmo,[
+T$juwhab_p,U1
+T$Cuwdab_p,U1
+.]_]]_
+?=]uusp_cnt,U64[%c]_]]]" flag-ptr-e need-e (cg/c-nanosleep (u/lu 64))))
 
   ;; Kernels 1 & 3: alien_dma_wait_slot_free (is-up=nil) and alien_dma_wait_all_up (is-up=t).
   (def- mk-dma-wait ((is-up bool)) -> any
     (let* ((name (if is-up "alien_dma_wait_all_up" "alien_dma_wait_slot_free"))
            (ps (if is-up
-                 (list (cg/cparam-ptr "ctl") (cg/cparam-ptr "seq")
-                       (cg/cparam-scalar "slot" 'u32) (cg/cparam-scalar "world" 'u32)
-                       (cg/cparam-scalar "skip_rank" 'u32) (cg/cparam-scalar "tmo" 'u64))
-                 (list (cg/cparam-ptr "ctl") (cg/cparam-ptr "seq")
-                       (cg/cparam-scalar "slot" 'u32) (cg/cparam-scalar "rank" 'u32)
-                       (cg/cparam-scalar "world" 'u32) (cg/cparam-scalar "tmo" 'u64))))
-           (seq-idx (if is-up (u/au (u/vu "slot") (u/lu 4)) (u/vu "slot")))
+                 (gt/g "[kctl,kseq,jslot,ujworld,ujskip_rank,ujtmo,w]")
+                 (gt/g "[kctl,kseq,jslot,ujrank,ujworld,ujtmo,w]")))
+           (seq-idx (if is-up (gt/g "+u+uslot,U4") (u/vu "slot")))
            (skip-e (if is-up (u/vu "skip_rank") (u/vu "rank")))
            (peer-off (lambda ((q-e any)) -> any
-                       (let ((b (cg/c-binop 'u64 'shl (u/u64u (u/au (u/vu "s8") q-e)) (u/lu 6))))
-                         (if is-up (u/ap (u/vp "ctl") b) (u/ap (u/vp "ctl") (u/ap b (u/lp 2048)))))))
+                       (let ((b (gt/g1 "+wLCwu+u+us8,%aU6" q-e)))
+                         (if is-up (gt/g1 "Pwctl,%a" b) (gt/g1 "Pwctl,P%aW2048" b)))))
            (body
-             (list
-               (cg/c-let "dab_p" 'u64 (u/ap (u/vp "seq") (u/lp 328)))
-               (cg/c-if (cg/c-cmp 'ne 'u32 (cg/c-ld 'u32 'global-acquire-gpu (u/vp "dab_p")) (u/lu 0))
-                 (list (cg/c-return)) nil)
-               (cg/c-let "sq_p" 'u64 (u/ap (u/vp "seq") (cg/c-binop 'u64 'shl (u/u64u seq-idx) (u/lu 3))))
-               (cg/c-let "cur" 'u64 (cg/c-ld 'u64 'global (u/vp "sq_p")))
-               (cg/c-let "nxt" 'u64 (u/ap (u/vp "cur") (u/lp 1)))
-               (if is-up
-                 (cg/c-seq nil)
-                 (cg/c-if (cg/c-cmp 'eq 'u64 (u/vp "cur") (u/lp 0))
-                   (list (cg/c-st 'global 'u64 (u/vp "sq_p") (u/vp "nxt")) (cg/c-return)) nil))
-               (cg/c-let "hab_p" 'u64 (u/ap (u/vp "ctl") (u/lp 4096)))
-               (cg/c-let "t0" 'u64 (cg/c-globaltimer))
-               (cg/c-let "s8" 'u32 (cg/c-binop 'u32 'shl (u/vu "slot") (u/lu 3)))
-               (cg/c-for "q" 'u32 (u/lu 0) (u/vu "world") (u/lu 1)
-                 (list
-                   (cg/c-if (cg/c-cmp 'ne 'u32 (u/vu "q") skip-e)
-                     (cons (cg/c-let "fp" 'u64 (funcall peer-off (u/vu "q")))
-                           (stmts-dma-wait-spin (u/vp "fp") (if is-up (u/vp "nxt") (u/vp "cur"))))
-                     nil)))
-               (cg/c-st 'global 'u64 (u/vp "sq_p") (u/vp "nxt")))))
+             (gt/gn "[
+Ldab_p,wPwseq,W328
+?=#uDu$Dwdab_p,U0[
+.]_
+Lsq_p,wPwseq,+wLCwu%aU3
+Lcur,wDwgwsq_p,
+Lnxt,wPwcur,W1%b
+Lhab_p,wPwctl,W4096
+Lt0,w~S
+Ls8,u+uLuslot,U3
+@q,uU0uworld,U1[
+?=#uuq,%c[
+Lfp,w%d*e]_]
+Tgwwsq_p,wnxt,]"
+               (list
+                 seq-idx
+                 (if is-up
+                   (cg/c-seq nil)
+                   (gt/g "?==wwcur,W0[
+Tgwwsq_p,wnxt,
+.]_"))
+                 skip-e
+                 (funcall peer-off (u/vu "q"))
+                 (stmts-dma-wait-spin (u/vp "fp") (if is-up (u/vp "nxt") (u/vp "cur")))))))
       (cg/make-cabikernel name ps nil nil nil body)))
 
   ;; Kernels 2 & 4: alien_dma_signal_up (is-dn=nil) and alien_dma_signal_dn (is-dn=t).
   (def- mk-dma-signal ((is-dn bool)) -> any
     (let* ((name (if is-dn "alien_dma_signal_dn" "alien_dma_signal_up"))
-           (ps (list (cg/cparam-ptr "ctl") (cg/cparam-ptr "seq")
-                     (cg/cparam-scalar "slot" 'u32) (cg/cparam-scalar "rank" 'u32)))
-           (sq-idx (if is-dn (u/au (u/vu "slot") (u/lu 4)) (u/vu "slot")))
-           (f-off (cg/c-binop 'u64 'shl (u/u64u (u/au (cg/c-binop 'u32 'shl (u/vu "slot") (u/lu 3)) (u/vu "rank"))) (u/lu 6)))
-           (f-ptr (if is-dn (u/ap (u/vp "ctl") (u/ap f-off (u/lp 2048))) (u/ap (u/vp "ctl") f-off)))
+           (ps (gt/g "[kctl,kseq,jslot,ujrank,u]"))
+           (sq-idx (if is-dn (gt/g "+u+uslot,U4") (u/vu "slot")))
+           (f-off (gt/g "+wLCwu+u++uLuslot,U3urank,U6"))
+           (f-ptr (if is-dn (gt/g1 "Pwctl,P%aW2048" f-off) (gt/g1 "Pwctl,%a" f-off)))
            (body
-             (list
-               (cg/c-if (cg/c-cmp 'ne 'u32 (cg/c-ld 'u32 'global-acquire-gpu (u/ap (u/vp "seq") (u/lp 328))) (u/lu 0))
-                 (list (cg/c-return)) nil)
-               (cg/c-let "sv" 'u64 (cg/c-ld 'u64 'global (u/ap (u/vp "seq") (cg/c-binop 'u64 'shl (u/u64u sq-idx) (u/lu 3)))))
-               (cg/c-st 'global-release-sys 'u64 f-ptr (u/vp "sv")))))
+             (gt/g2 "[
+?=#uDu$DPwseq,W328U0[
+.]_
+Lsv,wDwgPwseq,+wLCwu%aU3
+T$jw%bwsv,]" sq-idx f-ptr)))
       (cg/make-cabikernel name ps nil nil nil body)))
 
   ;; Unrolled rank-ordered accumulation ladder for ranks k..7 in alien_dma_red_*.
@@ -105,297 +92,285 @@
       (let* ((pk (u/vp (cat "p" (str k))))
              (load-ss
                (if is-bf16
-                 (cons (cg/c-ldv 'global 'u32 4 '("w4" "w5" "w6" "w7") (u/ap pk (u/vp "bo")))
-                       (u/stmts-bf16-unpack8 4 "b" 0))
-                 (list (cg/c-ldv 'global 'f32 4 '("b0" "b1" "b2" "b3") (u/ap pk (u/vp "bo"))))))
+                 (gt/g3 "[
+Vgu4%aP%bwbo,*c]" '("w4" "w5" "w6" "w7") pk (u/stmts-bf16-unpack8 4 "b" 0))
+                 (gt/g2 "[
+Vgf4%aP%bwbo,]" '("b0" "b1" "b2" "b3") pk)))
              (step (append load-ss (u/stmts-max-or-add (u/vb "is_max") 0 (if is-bf16 8 4))))
              (rest (stmts-dma-red-ranks is-bf16 (fx+ k 1))))
-        (list (cg/c-if (cg/c-cmp 'gt 'u32 (u/vu "world") (u/lu k)) (append step rest) nil)))))
+        (gt/g3 "[
+?=}uuworld,U%a[*b*c]_]" k step rest))))
 
   ;; Kernels 5 & 6: alien_dma_red_bf16_v8 (is-bf16=t) and alien_dma_red_f32_v4 (is-bf16=nil).
   (def- mk-dma-red ((is-bf16 bool)) -> any
     (let* ((name (if is-bf16 "alien_dma_red_bf16_v8" "alien_dma_red_f32_v4"))
            (nparam (if is-bf16 "nv8" "nv4"))
-           (ps (list (cg/cparam-raw "p0" 'u64) (cg/cparam-raw "p1" 'u64) (cg/cparam-raw "p2" 'u64) (cg/cparam-raw "p3" 'u64)
-                     (cg/cparam-raw "p4" 'u64) (cg/cparam-raw "p5" 'u64) (cg/cparam-raw "p6" 'u64) (cg/cparam-raw "p7" 'u64)
-                     (cg/cparam-ptr "dst") (cg/cparam-scalar nparam 'u64)
-                     (cg/cparam-scalar "world" 'u32) (cg/cparam-scalar "op" 'u32)
-                     (cg/cparam-scalar "scale" 'f32)
-                     (cg/cparam-ptr "ctl") (cg/cparam-ptr "seq")
-                     (cg/cparam-scalar "slot" 'u32) (cg/cparam-scalar "rank" 'u32)))
+           (ps (gt/g1 "[~Bp0,w~Bp1,w~Bp2,w~Bp3,w~Bp4,w~Bp5,w~Bp6,w~Bp7,wkdst,j%awjworld,ujop,ujscale,fkctl,kseq,jslot,ujrank,u]"
+                 nparam))
            (decls (if is-bf16
-                    (append (u/decl-v4 "w" 'u32 (u/lu 0))
-                            (list (cg/c-let "w4" 'u32 (u/lu 0)) (cg/c-let "w5" 'u32 (u/lu 0))
-                                  (cg/c-let "w6" 'u32 (u/lu 0)) (cg/c-let "w7" 'u32 (u/lu 0)))
-                            (u/decl-f8 "a") (u/decl-f8 "b"))
-                    (append (u/decl-v4 "a" 'f32 (u/lf 0.0)) (u/decl-v4 "b" 'f32 (u/lf 0.0)))))
+                    (gt/g2 "[
+Lw0,uU0
+Lw1,uU0
+Lw2,uU0
+Lw3,uU0
+Lw4,uU0
+Lw5,uU0
+Lw6,uU0
+Lw7,uU0*a*b]" (u/decl-f8 "a") (u/decl-f8 "b"))
+                    (gt/g "[
+La0,fF$0,
+La1,fF$0,
+La2,fF$0,
+La3,fF$0,
+Lb0,fF$0,
+Lb1,fF$0,
+Lb2,fF$0,
+Lb3,fF$0,]")))
            (ld0 (if is-bf16
-                  (cons (cg/c-ldv 'global 'u32 4 '("w0" "w1" "w2" "w3") (u/ap (u/vp "p0") (u/vp "bo")))
-                        (u/stmts-bf16-unpack8 0 "a" 0))
-                  (list (cg/c-ldv 'global 'f32 4 '("a0" "a1" "a2" "a3") (u/ap (u/vp "p0") (u/vp "bo"))))))
+                  (gt/g2 "[
+Vgu4%aPwp0,wbo,*b]" '("w0" "w1" "w2" "w3") (u/stmts-bf16-unpack8 0 "a" 0))
+                  (gt/g1 "[
+Vgf4%aPwp0,wbo,]" '("a0" "a1" "a2" "a3"))))
            (st0 (if is-bf16
-                  (append (u/stmts-pack-bf16x8)
-                          (list (cg/c-stv 'global 'u32 4 (u/ap (u/vp "dst") (u/vp "bo"))
-                                          (list (u/vu "w0") (u/vu "w1") (u/vu "w2") (u/vu "w3")))))
-                  (list (cg/c-stv 'global 'f32 4 (u/ap (u/vp "dst") (u/vp "bo"))
-                                  (list (u/vf "a0") (u/vf "a1") (u/vf "a2") (u/vf "a3"))))))
+                  (gt/g1 "[*a
+Zgu4Pwdst,wbo,[uw0,uw1,uw2,uw3,]]" (u/stmts-pack-bf16x8))
+                  (gt/g "[
+Zgf4Pwdst,wbo,[fa0,fa1,fa2,fa3,]]")))
            (body
-             (append
+             (gt/gn "[
+Ltid,uxt
+Lcta,uxx
+?=#wwseq,W0[
+?=#uDu$DPwseq,W328U0[
+.]_
+?+b&==u+uoutid,ucta,U0=#wwctl,W0[
+Lsv,wDwgPwseq,+wLCwu+u+uslot,U4U3
+Lfp,wPwctl,P+wLCwu+u++uLuslot,U3urank,U6W2048
+T$jwwfp,wsv,]_]_
+Lis_max,b==uuop,U2
+Lis_avg,b==uuop,U1
+Lgid,wCwuAuucta,xWutid,
+Lstep,wCwu+u.xVxW*a
+?==uuworld,U2[
+@vi,wwgid,w%bwstep,[
+Lbo,w+wLwvi,U4*c*d*e*f]][
+@vi,wwgid,w%bwstep,[
+Lbo,w+wLwvi,U4*g*h*e*f]]]"
                (list
-                 (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
-                 (cg/c-let "cta" 'u32 (cg/c-coord 'bid-x))
-                 (cg/c-if (cg/c-cmp 'ne 'u64 (u/vp "seq") (u/lp 0))
-                   (list
-                     (cg/c-if (cg/c-cmp 'ne 'u32 (cg/c-ld 'u32 'global-acquire-gpu (u/ap (u/vp "seq") (u/lp 328))) (u/lu 0))
-                       (list (cg/c-return)) nil)
-                     (cg/c-if (cg/c-binop 'bool 'bit-and
-                                (cg/c-cmp 'eq 'u32 (cg/c-binop 'u32 'bit-or (u/vu "tid") (u/vu "cta")) (u/lu 0))
-                                (cg/c-cmp 'ne 'u64 (u/vp "ctl") (u/lp 0)))
-                       (list
-                         (cg/c-let "sv" 'u64
-                           (cg/c-ld 'u64 'global (u/ap (u/vp "seq") (cg/c-binop 'u64 'shl (u/u64u (u/au (u/vu "slot") (u/lu 4))) (u/lu 3)))))
-                         (cg/c-let "fp" 'u64
-                           (u/ap (u/vp "ctl")
-                                 (u/ap (cg/c-binop 'u64 'shl (u/u64u (u/au (cg/c-binop 'u32 'shl (u/vu "slot") (u/lu 3)) (u/vu "rank"))) (u/lu 6))
-                                       (u/lp 2048))))
-                         (cg/c-st 'global-release-sys 'u64 (u/vp "fp") (u/vp "sv")))
-                       nil))
-                   nil)
-                 (cg/c-let "is_max" 'bool (cg/c-cmp 'eq 'u32 (u/vu "op") (u/lu 2)))
-                 (cg/c-let "is_avg" 'bool (cg/c-cmp 'eq 'u32 (u/vu "op") (u/lu 1)))
-                 (cg/c-let "gid" 'u64 (u/u64u (cg/c-mad 'u32 (u/vu "cta") (cg/c-coord 'bdim-x) (u/vu "tid"))))
-                 (cg/c-let "step" 'u64 (u/u64u (cg/c-binop 'u32 'mul (cg/c-coord 'gdim-x) (cg/c-coord 'bdim-x)))))
-               decls
-               (list
-                 (cg/c-if (cg/c-cmp 'eq 'u32 (u/vu "world") (u/lu 2))
-                   (list
-                     (cg/c-for "vi" 'u64 (u/vp "gid") (u/vp nparam) (u/vp "step")
-                       (append
-                         (list (cg/c-let "bo" 'u64 (cg/c-binop 'u64 'shl (u/vp "vi") (u/lu 4))))
-                         (if is-bf16
-                           (append
-                             (list
-                               (cg/c-ldv 'global 'u32 4 '("w0" "w1" "w2" "w3") (u/ap (u/vp "p0") (u/vp "bo")))
-                               (cg/c-ldv 'global 'u32 4 '("w4" "w5" "w6" "w7") (u/ap (u/vp "p1") (u/vp "bo"))))
-                             (u/stmts-bf16-unpack8 0 "a" 0)
-                             (u/stmts-bf16-unpack8 4 "b" 0))
-                           (list
-                             (cg/c-ldv 'global 'f32 4 '("a0" "a1" "a2" "a3") (u/ap (u/vp "p0") (u/vp "bo")))
-                             (cg/c-ldv 'global 'f32 4 '("b0" "b1" "b2" "b3") (u/ap (u/vp "p1") (u/vp "bo")))))
-                         (u/stmts-max-or-add (u/vb "is_max") 0 (if is-bf16 8 4))
-                         (u/stmts-scale-lanes (u/vb "is_avg") (u/vf "scale") 0 (if is-bf16 8 4))
-                         st0)))
-                   (list
-                     (cg/c-for "vi" 'u64 (u/vp "gid") (u/vp nparam) (u/vp "step")
-                       (append
-                         (list (cg/c-let "bo" 'u64 (cg/c-binop 'u64 'shl (u/vp "vi") (u/lu 4))))
-                         ld0
-                         (stmts-dma-red-ranks is-bf16 1)
-                         (u/stmts-scale-lanes (u/vb "is_avg") (u/vf "scale") 0 (if is-bf16 8 4))
-                         st0))))))))
+                 decls
+                 nparam
+                 (if is-bf16
+                   (gt/g4 "[
+Vgu4%aPwp0,wbo,
+Vgu4%bPwp1,wbo,*c*d]"
+                     '("w0" "w1" "w2" "w3")
+                     '("w4" "w5" "w6" "w7")
+                     (u/stmts-bf16-unpack8 0 "a" 0)
+                     (u/stmts-bf16-unpack8 4 "b" 0))
+                   (gt/g2 "[
+Vgf4%aPwp0,wbo,
+Vgf4%bPwp1,wbo,]" '("a0" "a1" "a2" "a3") '("b0" "b1" "b2" "b3")))
+                 (u/stmts-max-or-add (u/vb "is_max") 0 (if is-bf16 8 4))
+                 (u/stmts-scale-lanes (u/vb "is_avg") (u/vf "scale") 0 (if is-bf16 8 4))
+                 st0
+                 ld0
+                 (stmts-dma-red-ranks is-bf16 1)))))
       (cg/make-cabikernel name ps nil nil nil body)))
 
   ;; Kernel 7: alien_dma_zc_ag_v4 (single-launch zero-copy Direct-SHM AllGather).
   (def- mk-zc-ag () -> any
-    (let* ((ps (list (cg/cparam-ptr "in") (cg/cparam-ptr "out") (cg/cparam-ptr "ctl")
-                     (cg/cparam-ptr "zbase") (cg/cparam-ptr "seq")
-                     (cg/cparam-scalar "sh_b" 'u64) (cg/cparam-scalar "nv" 'u64)
-                     (cg/cparam-scalar "rank" 'u32) (cg/cparam-scalar "world" 'u32)
-                     (cg/cparam-scalar "tmo" 'u64)))
+    (let* ((ps (gt/g "[kin,kout,kctl,kzbase,kseq,jsh_b,wjnv,wjrank,ujworld,ujtmo,w]"))
            (body
-             (append
+             (gt/gn "[
+Ltid,uxt
+Lcta,uxx
+Lg,wPDwgwseq,W1
+Lslot,w+w&wg,W1
+Lw0,uU0
+Lw1,uU0
+Lw2,uU0
+Lw3,uU0
+Lw4,uU0
+Lw5,uU0
+Lw6,uU0
+Lw7,uU0*a*b
+Lmy_sl,w%c*d
+B0*e
+Lloc_dst,wPwout,+w.Cwuurank,wsh_b,
+?=#wwloc_dst,win,%f_
+@st_i,uU1uworld,U1[
+Lpeer0,u+u+urank,ust_i,
+Lpeer,uXu=]uupeer0,uworld,+u-upeer0,uworld,upeer0,
+Lp_sl,w%g
+Lp_dst,wPwout,+w.Cwuupeer,wsh_b,*h]*i]"
                (list
-                 (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
-                 (cg/c-let "cta" 'u32 (cg/c-coord 'bid-x))
-                 (cg/c-let "g" 'u64 (u/ap (cg/c-ld 'u64 'global (u/vp "seq")) (u/lp 1)))
-                 (cg/c-let "slot" 'u64 (cg/c-binop 'u64 'bit-and (u/vp "g") (u/lp 1))))
-               (u/decl-v4 "w" 'u32 (u/lu 0))
-               (list (cg/c-let "w4" 'u32 (u/lu 0)) (cg/c-let "w5" 'u32 (u/lu 0))
-                     (cg/c-let "w6" 'u32 (u/lu 0)) (cg/c-let "w7" 'u32 (u/lu 0)))
-               (u/stmts-zc-cta-range (u/vp "nv"))
-               (u/stmts-zc-p0-wait)
-               (list (cg/c-let "my_sl" 'u64 (u/zc-slot-addr (u/vu "rank"))))
-               (u/stmts-zc-v4-copy (u/vp "in") (u/vp "my_sl"))
-               (list (cg/c-sync 0))
-               (u/stmts-zc-p2-cta)
-               (list
-                 (cg/c-let "loc_dst" 'u64 (u/ap (u/vp "out") (u/mp (u/u64u (u/vu "rank")) (u/vp "sh_b"))))
-                 (cg/c-if (cg/c-cmp 'ne 'u64 (u/vp "loc_dst") (u/vp "in"))
-                   (u/stmts-zc-v4-copy (u/vp "in") (u/vp "loc_dst")) nil)
-                 (cg/c-for "st_i" 'u32 (u/lu 1) (u/vu "world") (u/lu 1)
-                   (append
-                     (list
-                       (cg/c-let "peer0" 'u32 (u/au (u/vu "rank") (u/vu "st_i")))
-                       (cg/c-let "peer" 'u32
-                         (cg/c-select 'u32 (cg/c-cmp 'ge 'u32 (u/vu "peer0") (u/vu "world"))
-                           (u/su (u/vu "peer0") (u/vu "world")) (u/vu "peer0")))
-                       (cg/c-let "p_sl" 'u64 (u/zc-slot-addr (u/vu "peer")))
-                       (cg/c-let "p_dst" 'u64 (u/ap (u/vp "out") (u/mp (u/u64u (u/vu "peer")) (u/vp "sh_b")))))
-                     (u/stmts-zc-v4-copy (u/vp "p_sl") (u/vp "p_dst")))))
-               (u/stmts-zc-last-cta-done))))
-      (cg/make-cabikernel "alien_dma_zc_ag_v4" ps nil nil (list (cg/csmem-static "s_abort" 4 4)) body)))
+                 (u/stmts-zc-cta-range (u/vp "nv"))
+                 (u/stmts-zc-p0-wait)
+                 (u/zc-slot-addr (u/vu "rank"))
+                 (u/stmts-zc-v4-copy (u/vp "in") (u/vp "my_sl"))
+                 (u/stmts-zc-p2-cta)
+                 (u/stmts-zc-v4-copy (u/vp "in") (u/vp "loc_dst"))
+                 (u/zc-slot-addr (u/vu "peer"))
+                 (u/stmts-zc-v4-copy (u/vp "p_sl") (u/vp "p_dst"))
+                 (u/stmts-zc-last-cta-done)))))
+      (gt/g2 "Nalien_dma_zc_ag_v4,%a__[Ys_abort,4,4]%b" ps body)))
 
   ;; Kernels 8 & 9: alien_dma_zc_red_bf16_v8 (is-bf16=t) and alien_dma_zc_red_f32_v4 (is-bf16=nil).
   (def- mk-zc-red ((is-bf16 bool)) -> any
     (let* ((name (if is-bf16 "alien_dma_zc_red_bf16_v8" "alien_dma_zc_red_f32_v4"))
-           (ps (list (cg/cparam-ptr "in") (cg/cparam-ptr "out") (cg/cparam-ptr "ctl")
-                     (cg/cparam-ptr "zbase") (cg/cparam-ptr "seq")
-                     (cg/cparam-scalar "sh_b" 'u64) (cg/cparam-scalar "nv" 'u64)
-                     (cg/cparam-scalar "rank" 'u32) (cg/cparam-scalar "world" 'u32)
-                     (cg/cparam-scalar "op" 'u32) (cg/cparam-scalar "scale" 'f32)
-                     (cg/cparam-scalar "is_rs" 'u32) (cg/cparam-scalar "tmo" 'u64)))
+           (ps (gt/g "[kin,kout,kctl,kzbase,kseq,jsh_b,wjnv,wjrank,ujworld,ujop,ujscale,fjis_rs,ujtmo,w]"))
            (decls (if is-bf16
-                    (append (u/decl-v4 "w" 'u32 (u/lu 0))
-                            (list (cg/c-let "w4" 'u32 (u/lu 0)) (cg/c-let "w5" 'u32 (u/lu 0))
-                                  (cg/c-let "w6" 'u32 (u/lu 0)) (cg/c-let "w7" 'u32 (u/lu 0)))
-                            (u/decl-f8 "a") (u/decl-f8 "b"))
-                    (append (u/decl-v4 "w" 'u32 (u/lu 0))
-                            (list (cg/c-let "w4" 'u32 (u/lu 0)) (cg/c-let "w5" 'u32 (u/lu 0))
-                                  (cg/c-let "w6" 'u32 (u/lu 0)) (cg/c-let "w7" 'u32 (u/lu 0)))
-                            (u/decl-v4 "a" 'f32 (u/lf 0.0)) (u/decl-v4 "b" 'f32 (u/lf 0.0)))))
+                    (gt/g2 "[
+Lw0,uU0
+Lw1,uU0
+Lw2,uU0
+Lw3,uU0
+Lw4,uU0
+Lw5,uU0
+Lw6,uU0
+Lw7,uU0*a*b]" (u/decl-f8 "a") (u/decl-f8 "b"))
+                    (gt/g "[
+Lw0,uU0
+Lw1,uU0
+Lw2,uU0
+Lw3,uU0
+Lw4,uU0
+Lw5,uU0
+Lw6,uU0
+Lw7,uU0
+La0,fF$0,
+La1,fF$0,
+La2,fF$0,
+La3,fF$0,
+Lb0,fF$0,
+Lb1,fF$0,
+Lb2,fF$0,
+Lb3,fF$0,]")))
            (q-ld-acc
-             (append
+             (gt/g3 "[*a
+?==uurq,U0%b%c]"
                (if is-bf16
-                 (cons (cg/c-ldv 'global 'u32 4 '("w4" "w5" "w6" "w7") (u/vp "qp")) (u/stmts-bf16-unpack8 4 "b" 0))
-                 (list (cg/c-ldv 'global 'f32 4 '("b0" "b1" "b2" "b3") (u/vp "qp"))))
-               (list
-                 (cg/c-if (cg/c-cmp 'eq 'u32 (u/vu "rq") (u/lu 0))
-                   (if is-bf16
-                     (list (cg/c-set "a0" 'f32 (u/vf "b0")) (cg/c-set "a1" 'f32 (u/vf "b1"))
-                           (cg/c-set "a2" 'f32 (u/vf "b2")) (cg/c-set "a3" 'f32 (u/vf "b3"))
-                           (cg/c-set "a4" 'f32 (u/vf "b4")) (cg/c-set "a5" 'f32 (u/vf "b5"))
-                           (cg/c-set "a6" 'f32 (u/vf "b6")) (cg/c-set "a7" 'f32 (u/vf "b7")))
-                     (list (cg/c-set "a0" 'f32 (u/vf "b0")) (cg/c-set "a1" 'f32 (u/vf "b1"))
-                           (cg/c-set "a2" 'f32 (u/vf "b2")) (cg/c-set "a3" 'f32 (u/vf "b3"))))
-                   (u/stmts-max-or-add (u/vb "is_max") 0 (if is-bf16 8 4))))))
+                 (gt/g2 "[
+Vgu4%awqp,*b]" '("w4" "w5" "w6" "w7") (u/stmts-bf16-unpack8 4 "b" 0))
+                 (gt/g1 "[
+Vgf4%awqp,]" '("b0" "b1" "b2" "b3")))
+               (if is-bf16
+                 (gt/g "[
+Sa0,ffb0,
+Sa1,ffb1,
+Sa2,ffb2,
+Sa3,ffb3,
+Sa4,ffb4,
+Sa5,ffb5,
+Sa6,ffb6,
+Sa7,ffb7,]")
+                 (gt/g "[
+Sa0,ffb0,
+Sa1,ffb1,
+Sa2,ffb2,
+Sa3,ffb3,]"))
+               (u/stmts-max-or-add (u/vb "is_max") 0 (if is-bf16 8 4))))
            (st-out
              (if is-bf16
-               (append (u/stmts-pack-bf16x8)
-                       (list (cg/c-stv 'global 'u32 4 (u/ap (u/vp "out") (u/vp "bo"))
-                                       (list (u/vu "w0") (u/vu "w1") (u/vu "w2") (u/vu "w3")))))
-               (list (cg/c-stv 'global 'f32 4 (u/ap (u/vp "out") (u/vp "bo"))
-                               (list (u/vf "a0") (u/vf "a1") (u/vf "a2") (u/vf "a3"))))))
+               (gt/g1 "[*a
+Zgu4Pwout,wbo,[uw0,uw1,uw2,uw3,]]" (u/stmts-pack-bf16x8))
+               (gt/g "[
+Zgf4Pwout,wbo,[fa0,fa1,fa2,fa3,]]")))
            (body
-             (append
+             (gt/gn "[
+Ltid,uxt
+Lcta,uxx
+Lg,wPDwgwseq,W1
+Lslot,w+w&wg,W1*a*b*c
+Lmy_sl,w%d
+?==uuis_rs,U0%e[
+@st_i,uU1uworld,U1[
+Lp0,u+u+urank,ust_i,
+Lpeer,uXu=]uup0,uworld,+u-up0,uworld,up0,
+Ldidx,uXu=}uupeer,urank,+u-upeer,U1upeer,
+Lrs_src,wPwin,+w.Cwuupeer,wsh_b,
+Lrs_dst,wPwmy_sl,+w.Cwuudidx,wsh_b,*f]]
+B0*g
+Lis_max,b==uuop,U2
+Lis_avg,b==uuop,U1
+Lrs_p,b=#uuis_rs,U0
+Lloc_in,wPwin,Xwbrs_p,+w.Cwuurank,wsh_b,W0
+?==uuworld,U2[
+Lpeer_w2,u+u^urank,U1
+Lpeer_sl,w%h
+Lis_r0,b==uurank,U0
+Lr0_p,wXwbis_r0,wloc_in,wpeer_sl,
+Lr1_p,wXwbis_r0,wpeer_sl,wloc_in,
+@vi,wPwv_st,Cwuutid,wv_en,W256[
+Lbo,w+wLwvi,U4*i*j*k*l]][
+@vi,wPwv_st,Cwuutid,wv_en,W256[
+Lbo,w+wLwvi,U4
+@rq,uU0uworld,U1[
+Lqp,wW0
+?==uurq,urank,[
+Sqp,wPwloc_in,wbo,][
+Lqsl,w%m
+Lr_off,wXwbrs_p,+w.CwuXu=}uurank,urq,+u-urank,U1urank,wsh_b,W0
+Sqp,wPPwqsl,wr_off,wbo,]*n]*k*l]]*o]"
                (list
-                 (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
-                 (cg/c-let "cta" 'u32 (cg/c-coord 'bid-x))
-                 (cg/c-let "g" 'u64 (u/ap (cg/c-ld 'u64 'global (u/vp "seq")) (u/lp 1)))
-                 (cg/c-let "slot" 'u64 (cg/c-binop 'u64 'bit-and (u/vp "g") (u/lp 1))))
-               decls
-               (u/stmts-zc-cta-range (u/vp "nv"))
-               (u/stmts-zc-p0-wait)
-               (list
-                 (cg/c-let "my_sl" 'u64 (u/zc-slot-addr (u/vu "rank")))
-                 (cg/c-if (cg/c-cmp 'eq 'u32 (u/vu "is_rs") (u/lu 0))
-                   (u/stmts-zc-v4-copy (u/vp "in") (u/vp "my_sl"))
-                   (list
-                     (cg/c-for "st_i" 'u32 (u/lu 1) (u/vu "world") (u/lu 1)
-                       (append
-                         (list
-                           (cg/c-let "p0" 'u32 (u/au (u/vu "rank") (u/vu "st_i")))
-                           (cg/c-let "peer" 'u32
-                             (cg/c-select 'u32 (cg/c-cmp 'ge 'u32 (u/vu "p0") (u/vu "world"))
-                               (u/su (u/vu "p0") (u/vu "world")) (u/vu "p0")))
-                           (cg/c-let "didx" 'u32
-                             (cg/c-select 'u32 (cg/c-cmp 'gt 'u32 (u/vu "peer") (u/vu "rank"))
-                               (u/su (u/vu "peer") (u/lu 1)) (u/vu "peer")))
-                           (cg/c-let "rs_src" 'u64 (u/ap (u/vp "in") (u/mp (u/u64u (u/vu "peer")) (u/vp "sh_b"))))
-                           (cg/c-let "rs_dst" 'u64 (u/ap (u/vp "my_sl") (u/mp (u/u64u (u/vu "didx")) (u/vp "sh_b")))))
-                         (u/stmts-zc-v4-copy (u/vp "rs_src") (u/vp "rs_dst"))))))
-                 (cg/c-sync 0))
-               (u/stmts-zc-p2-cta)
-               (list
-                 (cg/c-let "is_max" 'bool (cg/c-cmp 'eq 'u32 (u/vu "op") (u/lu 2)))
-                 (cg/c-let "is_avg" 'bool (cg/c-cmp 'eq 'u32 (u/vu "op") (u/lu 1)))
-                 (cg/c-let "rs_p" 'bool (cg/c-cmp 'ne 'u32 (u/vu "is_rs") (u/lu 0)))
-                 (cg/c-let "loc_in" 'u64
-                   (u/ap (u/vp "in") (cg/c-select 'u64 (u/vb "rs_p") (u/mp (u/u64u (u/vu "rank")) (u/vp "sh_b")) (u/lp 0))))
-                 (cg/c-if (cg/c-cmp 'eq 'u32 (u/vu "world") (u/lu 2))
-                   (list
-                     (cg/c-let "peer_w2" 'u32 (cg/c-binop 'u32 'bit-xor (u/vu "rank") (u/lu 1)))
-                     (cg/c-let "peer_sl" 'u64 (u/zc-slot-addr (u/vu "peer_w2")))
-                     (cg/c-let "is_r0" 'bool (cg/c-cmp 'eq 'u32 (u/vu "rank") (u/lu 0)))
-                     (cg/c-let "r0_p" 'u64 (cg/c-select 'u64 (u/vb "is_r0") (u/vp "loc_in") (u/vp "peer_sl")))
-                     (cg/c-let "r1_p" 'u64 (cg/c-select 'u64 (u/vb "is_r0") (u/vp "peer_sl") (u/vp "loc_in")))
-                     (cg/c-for "vi" 'u64 (u/ap (u/vp "v_st") (u/u64u (u/vu "tid"))) (u/vp "v_en") (u/lp 256)
-                       (append
-                         (list (cg/c-let "bo" 'u64 (cg/c-binop 'u64 'shl (u/vp "vi") (u/lu 4))))
-                         (if is-bf16
-                           (append
-                             (list
-                               (cg/c-ldv 'global 'u32 4 '("w0" "w1" "w2" "w3") (u/ap (u/vp "r0_p") (u/vp "bo")))
-                               (cg/c-ldv 'global 'u32 4 '("w4" "w5" "w6" "w7") (u/ap (u/vp "r1_p") (u/vp "bo"))))
-                             (u/stmts-bf16-unpack8 0 "a" 0)
-                             (u/stmts-bf16-unpack8 4 "b" 0))
-                           (list
-                             (cg/c-ldv 'global 'f32 4 '("a0" "a1" "a2" "a3") (u/ap (u/vp "r0_p") (u/vp "bo")))
-                             (cg/c-ldv 'global 'f32 4 '("b0" "b1" "b2" "b3") (u/ap (u/vp "r1_p") (u/vp "bo")))))
-                         (u/stmts-max-or-add (u/vb "is_max") 0 (if is-bf16 8 4))
-                         (u/stmts-scale-lanes (u/vb "is_avg") (u/vf "scale") 0 (if is-bf16 8 4))
-                         st-out)))
-                   (list
-                     (cg/c-for "vi" 'u64 (u/ap (u/vp "v_st") (u/u64u (u/vu "tid"))) (u/vp "v_en") (u/lp 256)
-                       (append
-                         (list
-                           (cg/c-let "bo" 'u64 (cg/c-binop 'u64 'shl (u/vp "vi") (u/lu 4)))
-                           (cg/c-for "rq" 'u32 (u/lu 0) (u/vu "world") (u/lu 1)
-                             (append
-                               (list
-                                 (cg/c-let "qp" 'u64 (u/lp 0))
-                                 (cg/c-if (cg/c-cmp 'eq 'u32 (u/vu "rq") (u/vu "rank"))
-                                   (list (cg/c-set "qp" 'u64 (u/ap (u/vp "loc_in") (u/vp "bo"))))
-                                   (list
-                                     (cg/c-let "qsl" 'u64 (u/zc-slot-addr (u/vu "rq")))
-                                     (cg/c-let "r_off" 'u64
-                                       (cg/c-select 'u64 (u/vb "rs_p")
-                                         (u/mp (u/u64u (cg/c-select 'u32 (cg/c-cmp 'gt 'u32 (u/vu "rank") (u/vu "rq"))
-                                                         (u/su (u/vu "rank") (u/lu 1)) (u/vu "rank")))
-                                               (u/vp "sh_b"))
-                                         (u/lp 0)))
-                                     (cg/c-set "qp" 'u64 (u/ap (u/ap (u/vp "qsl") (u/vp "r_off")) (u/vp "bo"))))))
-                               q-ld-acc)))
-                         (u/stmts-scale-lanes (u/vb "is_avg") (u/vf "scale") 0 (if is-bf16 8 4))
-                         st-out)))))
-               (u/stmts-zc-last-cta-done))))
-      (cg/make-cabikernel name ps nil nil (list (cg/csmem-static "s_abort" 4 4)) body)))
+                 decls
+                 (u/stmts-zc-cta-range (u/vp "nv"))
+                 (u/stmts-zc-p0-wait)
+                 (u/zc-slot-addr (u/vu "rank"))
+                 (u/stmts-zc-v4-copy (u/vp "in") (u/vp "my_sl"))
+                 (u/stmts-zc-v4-copy (u/vp "rs_src") (u/vp "rs_dst"))
+                 (u/stmts-zc-p2-cta)
+                 (u/zc-slot-addr (u/vu "peer_w2"))
+                 (if is-bf16
+                   (gt/g4 "[
+Vgu4%aPwr0_p,wbo,
+Vgu4%bPwr1_p,wbo,*c*d]"
+                     '("w0" "w1" "w2" "w3")
+                     '("w4" "w5" "w6" "w7")
+                     (u/stmts-bf16-unpack8 0 "a" 0)
+                     (u/stmts-bf16-unpack8 4 "b" 0))
+                   (gt/g2 "[
+Vgf4%aPwr0_p,wbo,
+Vgf4%bPwr1_p,wbo,]" '("a0" "a1" "a2" "a3") '("b0" "b1" "b2" "b3")))
+                 (u/stmts-max-or-add (u/vb "is_max") 0 (if is-bf16 8 4))
+                 (u/stmts-scale-lanes (u/vb "is_avg") (u/vf "scale") 0 (if is-bf16 8 4))
+                 st-out
+                 (u/zc-slot-addr (u/vu "rq"))
+                 q-ld-acc
+                 (u/stmts-zc-last-cta-done)))))
+      (gt/g3 "N%a%b__[Ys_abort,4,4]%c" name ps body)))
 
   ;; Kernel 10: alien_dma_copy_v4 (abort-checked 16-byte vectorized copy).
   (def- mk-dma-copy () -> any
-    (let* ((ps (list (cg/cparam-ptr "src") (cg/cparam-ptr "dst")
-                     (cg/cparam-scalar "nv" 'u64) (cg/cparam-ptr "seq")))
-           (body
-             (append
-               (list
-                 (cg/c-if (cg/c-cmp 'ne 'u32 (cg/c-ld 'u32 'global-acquire-gpu (u/ap (u/vp "seq") (u/lp 328))) (u/lu 0))
-                   (list (cg/c-return)) nil)
-                 (cg/c-let "gid" 'u64 (u/u64u (cg/c-mad 'u32 (cg/c-coord 'bid-x) (cg/c-coord 'bdim-x) (cg/c-coord 'tid-x))))
-                 (cg/c-let "step" 'u64 (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'gdim-x) (cg/c-coord 'bdim-x))))
-               (u/decl-v4 "w" 'u32 (u/lu 0))
-               (list
-                 (cg/c-let "w4" 'u32 (u/lu 0)) (cg/c-let "w5" 'u32 (u/lu 0))
-                 (cg/c-let "w6" 'u32 (u/lu 0)) (cg/c-let "w7" 'u32 (u/lu 0))
-                 (cg/c-let "step2" 'u64 (cg/c-binop 'u64 'shl (u/vp "step") (u/lu 1)))
-                 (cg/c-let "vi" 'u64 (u/vp "gid"))
-                 (cg/c-while (cg/c-cmp 'lt 'u64 (u/ap (u/vp "vi") (u/vp "step")) (u/vp "nv"))
-                   (list
-                     (cg/c-let "bo0" 'u64 (cg/c-binop 'u64 'shl (u/vp "vi") (u/lu 4)))
-                     (cg/c-let "bo1" 'u64 (cg/c-binop 'u64 'shl (u/ap (u/vp "vi") (u/vp "step")) (u/lu 4)))
-                     (cg/c-ldv 'global 'u32 4 '("w0" "w1" "w2" "w3") (u/ap (u/vp "src") (u/vp "bo0")))
-                     (cg/c-ldv 'global 'u32 4 '("w4" "w5" "w6" "w7") (u/ap (u/vp "src") (u/vp "bo1")))
-                     (cg/c-stv 'global 'u32 4 (u/ap (u/vp "dst") (u/vp "bo0"))
-                               (list (u/vu "w0") (u/vu "w1") (u/vu "w2") (u/vu "w3")))
-                     (cg/c-stv 'global 'u32 4 (u/ap (u/vp "dst") (u/vp "bo1"))
-                               (list (u/vu "w4") (u/vu "w5") (u/vu "w6") (u/vu "w7")))
-                     (cg/c-set "vi" 'u64 (u/ap (u/vp "vi") (u/vp "step2")))))
-                 (cg/c-if (cg/c-cmp 'lt 'u64 (u/vp "vi") (u/vp "nv"))
-                   (list
-                     (cg/c-let "bo" 'u64 (cg/c-binop 'u64 'shl (u/vp "vi") (u/lu 4)))
-                     (cg/c-ldv 'global 'u32 4 '("w0" "w1" "w2" "w3") (u/ap (u/vp "src") (u/vp "bo")))
-                     (cg/c-stv 'global 'u32 4 (u/ap (u/vp "dst") (u/vp "bo"))
-                               (list (u/vu "w0") (u/vu "w1") (u/vu "w2") (u/vu "w3"))))
-                   nil)))))
-      (cg/make-cabikernel "alien_dma_copy_v4" ps nil nil nil body)))
+    (let* ((body
+             (gt/g2 "[
+?=#uDu$DPwseq,W328U0[
+.]_
+Lgid,wCwuAuxxxWxt
+Lstep,wmwuxVxW
+Lw0,uU0
+Lw1,uU0
+Lw2,uU0
+Lw3,uU0
+Lw4,uU0
+Lw5,uU0
+Lw6,uU0
+Lw7,uU0
+Lstep2,w+wLwstep,U1
+Lvi,wwgid,
+&={wPwvi,wstep,wnv,[
+Lbo0,w+wLwvi,U4
+Lbo1,w+wLPwvi,wstep,U4
+Vgu4%aPwsrc,wbo0,
+Vgu4%bPwsrc,wbo1,
+Zgu4Pwdst,wbo0,[uw0,uw1,uw2,uw3,]
+Zgu4Pwdst,wbo1,[uw4,uw5,uw6,uw7,]
+Svi,wPwvi,wstep2,]
+?={wwvi,wnv,[
+Lbo,w+wLwvi,U4
+Vgu4%aPwsrc,wbo,
+Zgu4Pwdst,wbo,[uw0,uw1,uw2,uw3,]]_]" '("w0" "w1" "w2" "w3") '("w4" "w5" "w6" "w7"))))
+      (gt/g1 "Nalien_dma_copy_v4,[ksrc,kdst,jnv,wkseq,]___%a" body)))
 
   ;; Emits and verifies the complete PTX 7.0 sm_80 module for RT_DMA_CAP_PTX (12 SHM-DMA & ZC kernels).
   (def emit-dist-shm-dma-ptx () -> str

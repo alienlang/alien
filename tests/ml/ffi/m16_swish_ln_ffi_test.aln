@@ -262,6 +262,7 @@
          (drv (sh/path-join tmp "probe_sw_fp8_gen.aln"))
          (_c1 (write-file (sh/path-join tmp "emit_swish_ln_util.aln") (read-file "ext/ml/kernels/emit_serve_mods/emit_swish_ln_util.aln")))
          (_c2 (write-file (sh/path-join tmp "emit_ptx_common.aln") (read-file "ext/ml/kernels/emit_ptx_common.aln")))
+         (_c3 (write-file (sh/path-join tmp "emit_gir_table.aln") (read-file "ext/ml/kernels/emit_gir_table.aln")))
          (_wd (write-file drv (probe-sw-fp8-gen-src)))
          (pr (sh/exec-cmd (list alien-bin "-O1" "--lib-dir" "lib" "--file" drv "--run" "main") ""))
          (_ok (check! (cat "production emit_swish_ln_util probe_sw_fp8 compile: " (at pr 2)) (fx= (at pr 0) 0)))

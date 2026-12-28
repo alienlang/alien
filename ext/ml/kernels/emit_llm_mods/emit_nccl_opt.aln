@@ -6,60 +6,48 @@
 
 (module emit_nccl_opt
   (import ptx_emit_cabi :as cg)
+  (import emit_gir_table :as gt)
   (import emit_ptx_common :as pc)
   (export nccl-opt-kernels emit-nccl-opt-ptx-result emit-nccl-opt-ptx emit-nccl-opt-ptx-header)
 
   ;; Builds the alien_multi_copy kernel reading 32-byte descriptors {dst, src, nbytes, zero_tail} per ctaid.y.
   (def- k-alien-multi-copy () -> cg/CabiKernel
-    (cg/make-cabikernel "alien_multi_copy"
-      (list (cg/cparam-ptr "desc"))
-      nil nil nil
-      (list
-        (cg/c-let "dptr" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "desc") (cg/c-idx-u64 (cg/c-coord 'bid-y) 32)))
-        (cg/c-let "dst" 'u64 (cg/c-lit 'u64 0))
-        (cg/c-let "src" 'u64 (cg/c-lit 'u64 0))
-        (cg/c-let "nbytes" 'u64 (cg/c-lit 'u64 0))
-        (cg/c-let "ztail" 'u64 (cg/c-lit 'u64 0))
-        (cg/c-ldv 'global-nc 'u64 2 (list "dst" "src") (cg/c-var 'u64 "dptr"))
-        (cg/c-ldv 'global-nc 'u64 2 (list "nbytes" "ztail") (cg/c-ptr-add (cg/c-var 'u64 "dptr") (cg/c-lit 'u64 16)))
-        (cg/c-let "ntid" 'u32 (cg/c-coord 'bdim-x))
-        (cg/c-let "gid" 'u64
-          (cg/c-binop 'u64 'add (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'bid-x) (cg/c-var 'u32 "ntid"))
-                                (cg/c-cast 'u64 'u32 (cg/c-coord 'tid-x))))
-        (cg/c-let "stride" 'u64 (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'gdim-x) (cg/c-var 'u32 "ntid")))
-        (cg/c-let "al" 'u64 (cg/c-binop 'u64 'bit-or (cg/c-var 'u64 "dst") (cg/c-var 'u64 "src")))
-        (cg/c-let "tstart" 'u64 (cg/c-lit 'u64 0))
-        (cg/c-if (cg/c-cmp 'eq 'u64 (cg/c-binop 'u64 'bit-and (cg/c-var 'u64 "al") (cg/c-lit 'u64 15)) (cg/c-lit 'u64 0))
-          (list
-            (cg/c-let "nvec" 'u64 (cg/c-binop 'u64 'shr (cg/c-var 'u64 "nbytes") (cg/c-lit 'u32 4)))
-            (cg/c-let "v0" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "v1" 'u32 (cg/c-lit 'u32 0))
-            (cg/c-let "v2" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "v3" 'u32 (cg/c-lit 'u32 0))
-            (cg/c-for "i" 'u64 (cg/c-var 'u64 "gid") (cg/c-var 'u64 "nvec") (cg/c-var 'u64 "stride")
-              (list
-                (cg/c-let "off" 'u64 (cg/c-binop 'u64 'shl (cg/c-var 'u64 "i") (cg/c-lit 'u32 4)))
-                (cg/c-ldv 'global-nc 'u32 4 (list "v0" "v1" "v2" "v3") (cg/c-ptr-add (cg/c-var 'u64 "src") (cg/c-var 'u64 "off")))
-                (cg/c-stv 'global 'u32 4 (cg/c-ptr-add (cg/c-var 'u64 "dst") (cg/c-var 'u64 "off"))
-                          (list (cg/c-var 'u32 "v0") (cg/c-var 'u32 "v1") (cg/c-var 'u32 "v2") (cg/c-var 'u32 "v3")))))
-            (cg/c-set "tstart" 'u64 (cg/c-binop 'u64 'shl (cg/c-var 'u64 "nvec") (cg/c-lit 'u32 4))))
-          (list
-            (cg/c-if (cg/c-cmp 'eq 'u64 (cg/c-binop 'u64 'bit-and (cg/c-var 'u64 "al") (cg/c-lit 'u64 3)) (cg/c-lit 'u64 0))
-              (list
-                (cg/c-let "nw" 'u64 (cg/c-binop 'u64 'shr (cg/c-var 'u64 "nbytes") (cg/c-lit 'u32 2)))
-                (cg/c-for "i" 'u64 (cg/c-var 'u64 "gid") (cg/c-var 'u64 "nw") (cg/c-var 'u64 "stride")
-                  (list
-                    (cg/c-let "off" 'u64 (cg/c-binop 'u64 'shl (cg/c-var 'u64 "i") (cg/c-lit 'u32 2)))
-                    (cg/c-let "w" 'u32 (cg/c-ld 'u32 'global-nc (cg/c-ptr-add (cg/c-var 'u64 "src") (cg/c-var 'u64 "off"))))
-                    (cg/c-st 'global 'u32 (cg/c-ptr-add (cg/c-var 'u64 "dst") (cg/c-var 'u64 "off")) (cg/c-var 'u32 "w"))))
-                (cg/c-set "tstart" 'u64 (cg/c-binop 'u64 'shl (cg/c-var 'u64 "nw") (cg/c-lit 'u32 2))))
-              nil)))
-        (cg/c-let "tot" 'u64 (cg/c-binop 'u64 'add (cg/c-var 'u64 "nbytes") (cg/c-var 'u64 "ztail")))
-        (cg/c-let "bv" 'u8 (cg/c-lit 'u8 0))
-        (cg/c-for "i" 'u64 (cg/c-binop 'u64 'add (cg/c-var 'u64 "tstart") (cg/c-var 'u64 "gid"))
-                  (cg/c-var 'u64 "tot") (cg/c-var 'u64 "stride")
-          (list
-            (cg/c-pred-ld (cg/c-cmp 'lt 'u64 (cg/c-var 'u64 "i") (cg/c-var 'u64 "nbytes"))
-                          "bv" 'global-nc 'u8 (cg/c-ptr-add (cg/c-var 'u64 "src") (cg/c-var 'u64 "i")) (cg/c-lit 'u8 0))
-            (cg/c-st 'global 'u8 (cg/c-ptr-add (cg/c-var 'u64 "dst") (cg/c-var 'u64 "i")) (cg/c-var 'u8 "bv")))))))
+    (gt/g "Nalien_multi_copy,[kdesc,]___[
+Ldptr,wPwdesc,pxY32
+Ldst,wW0
+Lsrc,wW0
+Lnbytes,wW0
+Lztail,wW0
+VGw2['dst,'src,]wdptr,
+VGw2['nbytes,'ztail,]Pwdptr,W16
+Lntid,uxW
+Lgid,w+w+mwuxxuntid,Cwuxt
+Lstride,wmwuxVuntid,
+Lal,w+wowdst,wsrc,
+Ltstart,wW0
+?==w+w&wal,W15W0[
+Lnvec,w+wRwnbytes,U4
+Lv0,uU0
+Lv1,uU0
+Lv2,uU0
+Lv3,uU0
+@i,wwgid,wnvec,wstride,[
+Loff,w+wLwi,U4
+VGu4['v0,'v1,'v2,'v3,]Pwsrc,woff,
+Zgu4Pwdst,woff,[uv0,uv1,uv2,uv3,]]
+Ststart,w+wLwnvec,U4][
+?==w+w&wal,W3W0[
+Lnw,w+wRwnbytes,U2
+@i,wwgid,wnw,wstride,[
+Loff,w+wLwi,U2
+Lw,uDuGPwsrc,woff,
+TguPwdst,woff,uw,]
+Ststart,w+wLwnw,U2]_]
+Ltot,w+w+wnbytes,wztail,
+Lbv,yKy0
+@i,w+w+wtstart,wgid,wtot,wstride,[
+d={wwi,wnbytes,'bv,GyPwsrc,wi,Ky0
+TgyPwdst,wi,vybv,]]"))
 
   ;; Returns the ordered list of all 1 NCCL-opt CabiKernel definitions.
   (def nccl-opt-kernels () -> (list any)

@@ -6,495 +6,350 @@
 
 (module emit_recsys_v2
   (import ptx_emit_cabi :as cg)
+  (import emit_gir_table :as gt)
   (import emit_ptx_common :as c)
   (import emit_recsys_v2_tbe :as t)
   (export emit-recsys-v2-ptx emit-recsys-v2-ptx-header)
 
   ;; Computes canonical upper-triangular pair index for (a, b) with F features and D offset.
   (def- tri-pair-idx-stmts ((a-e any) (b-e any)) -> (list any)
-    (list
-      (cg/c-let "lo" 's32 (cg/c-binop 's32 'min a-e b-e))
-      (cg/c-let "hi" 's32 (cg/c-binop 's32 'max a-e b-e))
-      (cg/c-let "tri" 's32 (cg/c-binop 's32 'shr
-                                       (cg/c-binop 's32 'mul (t/s32-v "lo") (cg/c-binop 's32 'add (t/s32-v "lo") (t/s32-l 1)))
-                                       (t/u32-l 1)))
-      (cg/c-let "pidx" 's32
-                (cg/c-binop 's32 'add
-                            (cg/c-binop 's32 'add
-                                        (cg/c-binop 's32 'sub (cg/c-binop 's32 'mul (t/s32-v "lo") (t/s32-v "F")) (t/s32-v "tri"))
-                                        (cg/c-binop 's32 'sub (cg/c-binop 's32 'sub (t/s32-v "hi") (t/s32-v "lo")) (t/s32-l 1)))
-                            (t/s32-v "D")))))
+    (gt/g2 "[
+Llo,s+sm%a%b
+Lhi,s+sM%a%b
+Ltri,s+sR+s.vslo,+s+vslo,Ks1U1
+Lpidx,s+s++s++s-+s.vslo,vsF,vstri,+s-+s-vshi,vslo,Ks1vsD,]" a-e b-e))
 
   ;; Builds pair-index load + unsigned MED-2 bounds check (u32(pi) < u32(F) && u32(pj) < u32(F)) for DLRM interact fwd.
   (def- interact-pair-check ((dot-body (list any))) -> (list any)
-    (list
-      (cg/c-let "poff" 'u64 (t/u64-shl (t/s32-to-u64 (cg/c-binop 's32 'sub (t/s32-v "idx") (t/s32-v "D"))) 2))
-      (cg/c-let "pi" 's32 (cg/c-ld 's32 'global (t/u64-add (t/u64-v "pair_i") (t/u64-v "poff"))))
-      (cg/c-let "pj" 's32 (cg/c-ld 's32 'global (t/u64-add (t/u64-v "pair_j") (t/u64-v "poff"))))
-      (cg/c-set "acc" 'f32 (t/f32-b 0))
-      (cg/c-if (cg/c-binop 'bool 'bit-and
-                           (cg/c-cmp 'lt 'u32 (cg/c-bitcast 'u32 's32 (t/s32-v "pi")) (cg/c-bitcast 'u32 's32 (t/s32-v "F")))
-                           (cg/c-cmp 'lt 'u32 (cg/c-bitcast 'u32 's32 (t/s32-v "pj")) (cg/c-bitcast 'u32 's32 (t/s32-v "F"))))
-        (append
-          (list
-            (cg/c-set "pi" 's32 (cg/c-binop 's32 'mul (t/s32-v "pi") (t/s32-v "D")))
-            (cg/c-set "pj" 's32 (cg/c-binop 's32 'mul (t/s32-v "pj") (t/s32-v "D"))))
-          dot-body)
-        nil)))
+    (gt/g1 "[
+Lpoff,w+wLCws+s-vsidx,vsD,U2
+Lpi,sDsg+w+wpair_i,wpoff,
+Lpj,sDsg+w+wpair_j,wpoff,
+Sacc,fcfuU0
+?+b&={ucusvspi,cusvsF,={ucusvspj,cusvsF,[
+Spi,s+s.vspi,vsD,
+Spj,s+s.vspj,vsD,*a]_]" dot-body))
 
   ;; Builds shared-memory fast path body for alien_v2_dlrm_interact_fwd_bf16.
   (def- dlrm-interact-fwd-smem-path () -> (list any)
-    (list
-      (cg/c-let "sf" 'u32 (cg/c-smem-base "s_f"))
-      (cg/c-let "idx" 's32 (t/s32-coord 'tid-x))
-      (cg/c-while (cg/c-cmp 'lt 's32 (t/s32-v "idx") (t/s32-v "FD"))
-        (list
-          (cg/c-let "iu" 'u64 (t/s32-to-u64 (t/s32-v "idx")))
-          (cg/c-let "fv" 'f32 (t/ld-half-f32 (t/u64-add (t/u64-v "all_f") (t/u64-shl (t/u64-add (t/u64-v "in_b") (t/u64-v "iu")) 1)) nil))
-          (cg/c-st 'shared 'f32 (cg/c-binop 'u32 'add (t/u32-v "sf") (cg/c-binop 'u32 'shl (cg/c-bitcast 'u32 's32 (t/s32-v "idx")) (t/u32-l 2))) (t/f32-v "fv"))
-          (cg/c-set "idx" 's32 (cg/c-binop 's32 'add (t/s32-v "idx") (t/s32-v "ntid")))))
-      (cg/c-sync 0)
-      (cg/c-set "idx" 's32 (t/s32-coord 'tid-x))
-      (cg/c-while (cg/c-cmp 'lt 's32 (t/s32-v "idx") (t/s32-v "oc"))
-        (list
-          (cg/c-if (cg/c-cmp 'lt 's32 (t/s32-v "idx") (t/s32-v "D"))
-            (list
-              (cg/c-set "acc" 'f32 (cg/c-ld 'f32 'shared
-                                            (cg/c-binop 'u32 'add (t/u32-v "sf")
-                                                        (cg/c-binop 'u32 'shl (cg/c-bitcast 'u32 's32 (t/s32-v "idx")) (t/u32-l 2))))))
-            (interact-pair-check
-              (list
-                (cg/c-let "ai" 'u32 (cg/c-binop 'u32 'add (t/u32-v "sf") (cg/c-binop 'u32 'shl (cg/c-bitcast 'u32 's32 (t/s32-v "pi")) (t/u32-l 2))))
-                (cg/c-let "aj" 'u32 (cg/c-binop 'u32 'add (t/u32-v "sf") (cg/c-binop 'u32 'shl (cg/c-bitcast 'u32 's32 (t/s32-v "pj")) (t/u32-l 2))))
-                (cg/c-let "k" 's32 (t/s32-l 0))
-                (cg/c-if (cg/c-cmp 'eq 's32 (cg/c-binop 's32 'bit-and (t/s32-v "D") (t/s32-l 3)) (t/s32-l 0))
-                  (list
-                    (cg/c-while (cg/c-cmp 'lt 's32 (t/s32-v "k") (t/s32-v "D"))
-                      (list
-                        (cg/c-ldv 'shared 'f32 4 '("a0" "a1" "a2" "a3") (t/u32-v "ai"))
-                        (cg/c-ldv 'shared 'f32 4 '("b0" "b1" "b2" "b3") (t/u32-v "aj"))
-                        (cg/c-set "acc" 'f32 (cg/c-fma 'f32 (t/f32-v "a0") (t/f32-v "b0") (t/f32-v "acc")))
-                        (cg/c-set "acc" 'f32 (cg/c-fma 'f32 (t/f32-v "a1") (t/f32-v "b1") (t/f32-v "acc")))
-                        (cg/c-set "acc" 'f32 (cg/c-fma 'f32 (t/f32-v "a2") (t/f32-v "b2") (t/f32-v "acc")))
-                        (cg/c-set "acc" 'f32 (cg/c-fma 'f32 (t/f32-v "a3") (t/f32-v "b3") (t/f32-v "acc")))
-                        (cg/c-set "ai" 'u32 (cg/c-binop 'u32 'add (t/u32-v "ai") (t/u32-l 16)))
-                        (cg/c-set "aj" 'u32 (cg/c-binop 'u32 'add (t/u32-v "aj") (t/u32-l 16)))
-                        (cg/c-set "k" 's32 (cg/c-binop 's32 'add (t/s32-v "k") (t/s32-l 4))))))
-                  (list
-                    (cg/c-while (cg/c-cmp 'lt 's32 (t/s32-v "k") (t/s32-v "D"))
-                      (list
-                        (cg/c-set "acc" 'f32 (cg/c-fma 'f32 (cg/c-ld 'f32 'shared (t/u32-v "ai"))
-                                                       (cg/c-ld 'f32 'shared (t/u32-v "aj")) (t/f32-v "acc")))
-                        (cg/c-set "ai" 'u32 (cg/c-binop 'u32 'add (t/u32-v "ai") (t/u32-l 4)))
-                        (cg/c-set "aj" 'u32 (cg/c-binop 'u32 'add (t/u32-v "aj") (t/u32-l 4)))
-                        (cg/c-set "k" 's32 (cg/c-binop 's32 'add (t/s32-v "k") (t/s32-l 1))))))))))
-          (cg/c-st 'global 'u16
-                   (t/u64-add (t/u64-v "out") (t/u64-shl (t/u64-add (t/u64-v "out_b") (t/s32-to-u64 (t/s32-v "idx"))) 1))
-                   (t/f32-to-half (t/f32-v "acc") nil))
-          (cg/c-set "idx" 's32 (cg/c-binop 's32 'add (t/s32-v "idx") (t/s32-v "ntid")))))))
+    (gt/g2 "[
+Lsf,uzs_f,
+Lidx,scsuxt
+&={svsidx,vsFD,[
+Liu,wCwsvsidx,
+Lfv,f%a
+T@f+u+usf,+uLcusvsidx,U2ffv,
+Sidx,s+s+vsidx,vsntid,]
+B0
+Sidx,scsuxt
+&={svsidx,vsoc,[
+?={svsidx,vsD,[
+Sacc,fDf@+u+usf,+uLcusvsidx,U2]%b
+Tgh+w+wout,+wL+w+wout_b,Cwsvsidx,U1Efacc,
+Sidx,s+s+vsidx,vsntid,]]"
+      (t/ld-half-f32 (gt/g "+w+wall_f,+wL+w+win_b,wiu,U1") nil)
+      (interact-pair-check
+        (gt/g2 "[
+Lai,u+u+usf,+uLcusvspi,U2
+Laj,u+u+usf,+uLcusvspj,U2
+Lk,sKs0
+?==s+s&vsD,Ks3Ks0[
+&={svsk,vsD,[
+V@f4%auai,
+V@f4%buaj,
+Sacc,faffa0,fb0,facc,
+Sacc,faffa1,fb1,facc,
+Sacc,faffa2,fb2,facc,
+Sacc,faffa3,fb3,facc,
+Sai,u+u+uai,U16
+Saj,u+u+uaj,U16
+Sk,s+s+vsk,Ks4]][
+&={svsk,vsD,[
+Sacc,fafDf@uai,Df@uaj,facc,
+Sai,u+u+uai,U4
+Saj,u+u+uaj,U4
+Sk,s+s+vsk,Ks1]]]" '("a0" "a1" "a2" "a3") '("b0" "b1" "b2" "b3")))))
 
   ;; Builds fused DLRM dot-interaction forward BF16 CabiKernel (smem fast path + global fallback).
   (def- mk-dlrm-interact-fwd-bf16 () -> cg/CabiKernel
-    (let ((z0 (t/f32-b 0)))
-      (cg/make-cabikernel "alien_v2_dlrm_interact_fwd_bf16"
-        (list (cg/cparam-ptr "all_f") (cg/cparam-ptr "pair_i") (cg/cparam-ptr "pair_j") (cg/cparam-ptr "out")
-              (cg/cparam-scalar "B" 's32) (cg/cparam-scalar "F" 's32)
-              (cg/cparam-scalar "D" 's32) (cg/cparam-scalar "P" 's32))
-        nil nil (list (cg/csmem-static "s_f" 16 16384))
-        (list
-          (cg/c-let "b" 's32 (t/s32-coord 'bid-x))
-          (cg/c-if (cg/c-cmp 'ge 's32 (t/s32-v "b") (t/s32-v "B")) (list (cg/c-return)) nil)
-          (cg/c-let "FD" 's32 (cg/c-binop 's32 'mul (t/s32-v "F") (t/s32-v "D")))
-          (cg/c-let "oc" 's32 (cg/c-binop 's32 'add (t/s32-v "D") (t/s32-v "P")))
-          (cg/c-let "in_b" 'u64 (cg/c-binop 'u64 'mul (t/s32-to-u64 (t/s32-v "b")) (t/s32-to-u64 (t/s32-v "FD"))))
-          (cg/c-let "out_b" 'u64 (cg/c-binop 'u64 'mul (t/s32-to-u64 (t/s32-v "b")) (t/s32-to-u64 (t/s32-v "oc"))))
-          (cg/c-let "ntid" 's32 (t/s32-coord 'bdim-x))
-          (cg/c-let "acc" 'f32 z0)
-          (cg/c-let "a0" 'f32 z0) (cg/c-let "a1" 'f32 z0) (cg/c-let "a2" 'f32 z0) (cg/c-let "a3" 'f32 z0)
-          (cg/c-let "b0" 'f32 z0) (cg/c-let "b1" 'f32 z0) (cg/c-let "b2" 'f32 z0) (cg/c-let "b3" 'f32 z0)
-          (cg/c-if (cg/c-cmp 'le 's32 (t/s32-v "FD") (t/s32-l 4096))
-            (dlrm-interact-fwd-smem-path)
-            (list
-              (cg/c-let "idx" 's32 (t/s32-coord 'tid-x))
-              (cg/c-while (cg/c-cmp 'lt 's32 (t/s32-v "idx") (t/s32-v "oc"))
-                (list
-                  (cg/c-let "iu" 'u64 (t/s32-to-u64 (t/s32-v "idx")))
-                  (cg/c-let "op" 'u64 (t/u64-add (t/u64-v "out") (t/u64-shl (t/u64-add (t/u64-v "out_b") (t/u64-v "iu")) 1)))
-                  (cg/c-if (cg/c-cmp 'lt 's32 (t/s32-v "idx") (t/s32-v "D"))
-                    (list
-                      (cg/c-st 'global 'u16 (t/u64-v "op")
-                               (cg/c-ld 'u16 'global (t/u64-add (t/u64-v "all_f") (t/u64-shl (t/u64-add (t/u64-v "in_b") (t/u64-v "iu")) 1)))))
-                    (append
-                      (interact-pair-check
-                        (list
-                          (cg/c-let "gi" 'u64 (t/u64-add (t/u64-v "all_f") (t/u64-shl (t/u64-add (t/u64-v "in_b") (t/s32-to-u64 (t/s32-v "pi"))) 1)))
-                          (cg/c-let "gj" 'u64 (t/u64-add (t/u64-v "all_f") (t/u64-shl (t/u64-add (t/u64-v "in_b") (t/s32-to-u64 (t/s32-v "pj"))) 1)))
-                          (cg/c-let "k" 's32 (t/s32-l 0))
-                          (cg/c-while (cg/c-cmp 'lt 's32 (t/s32-v "k") (t/s32-v "D"))
-                            (list
-                              (cg/c-set "acc" 'f32 (cg/c-fma 'f32 (t/ld-half-f32 (t/u64-v "gi") nil)
-                                                             (t/ld-half-f32 (t/u64-v "gj") nil) (t/f32-v "acc")))
-                              (cg/c-set "gi" 'u64 (t/u64-add (t/u64-v "gi") (t/u64-l 2)))
-                              (cg/c-set "gj" 'u64 (t/u64-add (t/u64-v "gj") (t/u64-l 2)))
-                              (cg/c-set "k" 's32 (cg/c-binop 's32 'add (t/s32-v "k") (t/s32-l 1)))))))
-                      (list (cg/c-st 'global 'u16 (t/u64-v "op") (t/f32-to-half (t/f32-v "acc") nil)))))
-                  (cg/c-set "idx" 's32 (cg/c-binop 's32 'add (t/s32-v "idx") (t/s32-v "ntid")))))))))))
+    (gt/g2 "Nalien_v2_dlrm_interact_fwd_bf16,[kall_f,kpair_i,kpair_j,kout,jB,sjF,sjD,sjP,s]__[Ys_f,16,16384][
+Lb,scsuxx
+?=]svsb,vsB,[
+.]_
+LFD,s+s.vsF,vsD,
+Loc,s+s+vsD,vsP,
+Lin_b,w+w.Cwsvsb,CwsvsFD,
+Lout_b,w+w.Cwsvsb,Cwsvsoc,
+Lntid,scsuxW
+Lacc,fcfuU0
+La0,fcfuU0
+La1,fcfuU0
+La2,fcfuU0
+La3,fcfuU0
+Lb0,fcfuU0
+Lb1,fcfuU0
+Lb2,fcfuU0
+Lb3,fcfuU0
+?=[svsFD,Ks4096%a[
+Lidx,scsuxt
+&={svsidx,vsoc,[
+Liu,wCwsvsidx,
+Lop,w+w+wout,+wL+w+wout_b,wiu,U1
+?={svsidx,vsD,[
+Tghwop,Dhg+w+wall_f,+wL+w+win_b,wiu,U1][*b
+Tghwop,Efacc,]
+Sidx,s+s+vsidx,vsntid,]]]"
+      (dlrm-interact-fwd-smem-path)
+      (interact-pair-check
+        (gt/g "[
+Lgi,w+w+wall_f,+wL+w+win_b,Cwsvspi,U1
+Lgj,w+w+wall_f,+wL+w+win_b,Cwsvspj,U1
+Lk,sKs0
+&={svsk,vsD,[
+Sacc,fafeDhgwgi,eDhgwgj,facc,
+Sgi,w+w+wgi,W2
+Sgj,w+w+wgj,W2
+Sk,s+s+vsk,Ks1]]"))))
 
   ;; Builds shared-memory fused DLRM dot-interaction backward BF16 CabiKernel.
   (def- mk-dlrm-interact-bwd-smem () -> cg/CabiKernel
-    (cg/make-cabikernel "alien_v2_dlrm_interact_bwd_bf16_smem"
-      (list (cg/cparam-ptr "all_f") (cg/cparam-ptr "dout") (cg/cparam-ptr "d_all_f")
-            (cg/cparam-scalar "B" 's32) (cg/cparam-scalar "F" 's32)
-            (cg/cparam-scalar "D" 's32) (cg/cparam-scalar "P" 's32))
-      nil nil (list (cg/csmem-static "s_f" 16 16384) (cg/csmem-static "s_do" 16 4096))
-      (list
-        (cg/c-let "b" 's32 (t/s32-coord 'bid-x))
-        (cg/c-if (cg/c-cmp 'ge 's32 (t/s32-v "b") (t/s32-v "B")) (list (cg/c-return)) nil)
-        (cg/c-let "FD" 's32 (cg/c-binop 's32 'mul (t/s32-v "F") (t/s32-v "D")))
-        (cg/c-let "oc" 's32 (cg/c-binop 's32 'add (t/s32-v "D") (t/s32-v "P")))
-        (cg/c-let "in_b" 'u64 (cg/c-binop 'u64 'mul (t/s32-to-u64 (t/s32-v "b")) (t/s32-to-u64 (t/s32-v "FD"))))
-        (cg/c-let "out_b" 'u64 (cg/c-binop 'u64 'mul (t/s32-to-u64 (t/s32-v "b")) (t/s32-to-u64 (t/s32-v "oc"))))
-        (cg/c-let "tid" 's32 (t/s32-coord 'tid-x))
-        (cg/c-let "ntid" 's32 (t/s32-coord 'bdim-x))
-        (cg/c-let "sf" 'u32 (cg/c-smem-base "s_f"))
-        (cg/c-let "sdo" 'u32 (cg/c-smem-base "s_do"))
-        (cg/c-let "idx" 's32 (t/s32-v "tid"))
-        (cg/c-while (cg/c-cmp 'lt 's32 (t/s32-v "idx") (t/s32-v "FD"))
-          (list
-            (cg/c-let "fv" 'f32 (t/ld-half-f32 (t/u64-add (t/u64-v "all_f") (t/u64-shl (t/u64-add (t/u64-v "in_b") (t/s32-to-u64 (t/s32-v "idx"))) 1)) nil))
-            (cg/c-st 'shared 'f32 (cg/c-binop 'u32 'add (t/u32-v "sf") (cg/c-binop 'u32 'shl (cg/c-bitcast 'u32 's32 (t/s32-v "idx")) (t/u32-l 2))) (t/f32-v "fv"))
-            (cg/c-set "idx" 's32 (cg/c-binop 's32 'add (t/s32-v "idx") (t/s32-v "ntid")))))
-        (cg/c-set "idx" 's32 (t/s32-v "tid"))
-        (cg/c-while (cg/c-cmp 'lt 's32 (t/s32-v "idx") (t/s32-v "oc"))
-          (list
-            (cg/c-let "fv" 'f32 (t/ld-half-f32 (t/u64-add (t/u64-v "dout") (t/u64-shl (t/u64-add (t/u64-v "out_b") (t/s32-to-u64 (t/s32-v "idx"))) 1)) nil))
-            (cg/c-st 'shared 'f32 (cg/c-binop 'u32 'add (t/u32-v "sdo") (cg/c-binop 'u32 'shl (cg/c-bitcast 'u32 's32 (t/s32-v "idx")) (t/u32-l 2))) (t/f32-v "fv"))
-            (cg/c-set "idx" 's32 (cg/c-binop 's32 'add (t/s32-v "idx") (t/s32-v "ntid")))))
-        (cg/c-sync 0)
-        (cg/c-set "idx" 's32 (t/s32-v "tid"))
-        (cg/c-while (cg/c-cmp 'lt 's32 (t/s32-v "idx") (t/s32-v "FD"))
-          (list
-            (cg/c-let "fi" 's32 (cg/c-binop 's32 'div (t/s32-v "idx") (t/s32-v "D")))
-            (cg/c-let "d" 's32 (cg/c-binop 's32 'rem (t/s32-v "idx") (t/s32-v "D")))
-            (cg/c-let "acc" 'f32 (t/f32-b 0))
-            (cg/c-pred-ld (cg/c-cmp 'eq 's32 (t/s32-v "fi") (t/s32-l 0)) "acc" 'shared 'f32
-                          (cg/c-binop 'u32 'add (t/u32-v "sdo") (cg/c-binop 'u32 'shl (cg/c-bitcast 'u32 's32 (t/s32-v "d")) (t/u32-l 2)))
-                          (t/f32-b 0))
-            (cg/c-let "k" 's32 (t/s32-l 0))
-            (cg/c-while (cg/c-cmp 'lt 's32 (t/s32-v "k") (t/s32-v "F"))
-              (list
-                (cg/c-if (cg/c-cmp 'ne 's32 (t/s32-v "k") (t/s32-v "fi"))
-                  (append
-                    (tri-pair-idx-stmts (t/s32-v "fi") (t/s32-v "k"))
-                    (list
-                      (cg/c-let "g1" 'f32 (cg/c-ld 'f32 'shared
-                                                   (cg/c-binop 'u32 'add (t/u32-v "sdo")
-                                                               (cg/c-binop 'u32 'shl (cg/c-bitcast 'u32 's32 (t/s32-v "pidx")) (t/u32-l 2)))))
-                      (cg/c-let "f2" 'f32 (cg/c-ld 'f32 'shared
-                                                   (cg/c-binop 'u32 'add (t/u32-v "sf")
-                                                               (cg/c-binop 'u32 'shl
-                                                                           (cg/c-bitcast 'u32 's32 (cg/c-mad 's32 (t/s32-v "k") (t/s32-v "D") (t/s32-v "d")))
-                                                                           (t/u32-l 2)))))
-                      (cg/c-set "acc" 'f32 (cg/c-fma 'f32 (t/f32-v "g1") (t/f32-v "f2") (t/f32-v "acc")))))
-                  nil)
-                (cg/c-set "k" 's32 (cg/c-binop 's32 'add (t/s32-v "k") (t/s32-l 1)))))
-            (cg/c-st 'global 'u16
-                     (t/u64-add (t/u64-v "d_all_f") (t/u64-shl (t/u64-add (t/u64-v "in_b") (t/s32-to-u64 (t/s32-v "idx"))) 1))
-                     (t/f32-to-half (t/f32-v "acc") nil))
-            (cg/c-set "idx" 's32 (cg/c-binop 's32 'add (t/s32-v "idx") (t/s32-v "ntid"))))))))
+    (gt/g3 "Nalien_v2_dlrm_interact_bwd_bf16_smem,[kall_f,kdout,kd_all_f,jB,sjF,sjD,sjP,s]__[Ys_f,16,16384Ys_do,16,4096][
+Lb,scsuxx
+?=]svsb,vsB,[
+.]_
+LFD,s+s.vsF,vsD,
+Loc,s+s+vsD,vsP,
+Lin_b,w+w.Cwsvsb,CwsvsFD,
+Lout_b,w+w.Cwsvsb,Cwsvsoc,
+Ltid,scsuxt
+Lntid,scsuxW
+Lsf,uzs_f,
+Lsdo,uzs_do,
+Lidx,svstid,
+&={svsidx,vsFD,[
+Lfv,f%a
+T@f+u+usf,+uLcusvsidx,U2ffv,
+Sidx,s+s+vsidx,vsntid,]
+Sidx,svstid,
+&={svsidx,vsoc,[
+Lfv,f%b
+T@f+u+usdo,+uLcusvsidx,U2ffv,
+Sidx,s+s+vsidx,vsntid,]
+B0
+Sidx,svstid,
+&={svsidx,vsFD,[
+Lfi,s+s/vsidx,vsD,
+Ld,s+srvsidx,vsD,
+Lacc,fcfuU0
+d==svsfi,Ks0'acc,@f+u+usdo,+uLcusvsd,U2cfuU0
+Lk,sKs0
+&={svsk,vsF,[
+?=#svsk,vsfi,[*c
+Lg1,fDf@+u+usdo,+uLcusvspidx,U2
+Lf2,fDf@+u+usf,+uLcusAsvsk,vsD,vsd,U2
+Sacc,faffg1,ff2,facc,]_
+Sk,s+s+vsk,Ks1]
+Tgh+w+wd_all_f,+wL+w+win_b,Cwsvsidx,U1Efacc,
+Sidx,s+s+vsidx,vsntid,]]"
+      (t/ld-half-f32 (gt/g "+w+wall_f,+wL+w+win_b,Cwsvsidx,U1") nil)
+      (t/ld-half-f32 (gt/g "+w+wdout,+wL+w+wout_b,Cwsvsidx,U1") nil)
+      (tri-pair-idx-stmts (t/s32-v "fi") (t/s32-v "k"))))
 
   ;; Builds global fallback DLRM dot-interaction backward BF16 CabiKernel.
   (def- mk-dlrm-interact-bwd-global () -> cg/CabiKernel
-    (cg/make-cabikernel "alien_v2_dlrm_interact_bwd_bf16"
-      (list (cg/cparam-ptr "all_f") (cg/cparam-ptr "dout") (cg/cparam-ptr "d_all_f")
-            (cg/cparam-scalar "B" 's32) (cg/cparam-scalar "F" 's32)
-            (cg/cparam-scalar "D" 's32) (cg/cparam-scalar "P" 's32))
-      nil nil nil
-      (list
-        (cg/c-let "b" 's32 (t/s32-coord 'bid-x))
-        (cg/c-let "fi" 's32 (t/s32-coord 'bid-y))
-        (cg/c-let "d" 's32 (t/s32-coord 'tid-x))
-        (cg/c-if (cg/c-binop 'bool 'bit-or
-                             (cg/c-binop 'bool 'bit-or (cg/c-cmp 'ge 's32 (t/s32-v "b") (t/s32-v "B"))
-                                         (cg/c-cmp 'ge 's32 (t/s32-v "fi") (t/s32-v "F")))
-                             (cg/c-cmp 'ge 's32 (t/s32-v "d") (t/s32-v "D")))
-          (list (cg/c-return)) nil)
-        (cg/c-let "out_b" 'u64 (cg/c-binop 'u64 'mul (t/s32-to-u64 (t/s32-v "b"))
-                                           (t/s32-to-u64 (cg/c-binop 's32 'add (t/s32-v "D") (t/s32-v "P")))))
-        (cg/c-let "in_b" 'u64 (cg/c-binop 'u64 'mul (t/s32-to-u64 (t/s32-v "b"))
-                                          (t/s32-to-u64 (cg/c-binop 's32 'mul (t/s32-v "F") (t/s32-v "D")))))
-        (cg/c-let "acc" 'f32 (t/f32-b 0))
-        (cg/c-if (cg/c-cmp 'eq 's32 (t/s32-v "fi") (t/s32-l 0))
-          (list (cg/c-set "acc" 'f32 (t/ld-half-f32 (t/u64-add (t/u64-v "dout") (t/u64-shl (t/u64-add (t/u64-v "out_b") (t/s32-to-u64 (t/s32-v "d"))) 1)) nil)))
-          nil)
-        (cg/c-let "k" 's32 (t/s32-l 0))
-        (cg/c-while (cg/c-cmp 'lt 's32 (t/s32-v "k") (t/s32-v "F"))
-          (list
-            (cg/c-if (cg/c-cmp 'ne 's32 (t/s32-v "k") (t/s32-v "fi"))
-              (append
-                (tri-pair-idx-stmts (t/s32-v "fi") (t/s32-v "k"))
-                (list
-                  (cg/c-let "g1" 'f32 (t/ld-half-f32 (t/u64-add (t/u64-v "dout") (t/u64-shl (t/u64-add (t/u64-v "out_b") (t/s32-to-u64 (t/s32-v "pidx"))) 1)) nil))
-                  (cg/c-let "f2" 'f32 (t/ld-half-f32 (t/u64-add (t/u64-v "all_f")
-                                                                (t/u64-shl (t/u64-add (t/u64-v "in_b")
-                                                                                      (t/s32-to-u64 (cg/c-mad 's32 (t/s32-v "k") (t/s32-v "D") (t/s32-v "d")))) 1)) nil))
-                  (cg/c-set "acc" 'f32 (cg/c-fma 'f32 (t/f32-v "g1") (t/f32-v "f2") (t/f32-v "acc")))))
-              nil)
-            (cg/c-set "k" 's32 (cg/c-binop 's32 'add (t/s32-v "k") (t/s32-l 1)))))
-        (cg/c-st 'global 'u16
-                 (t/u64-add (t/u64-v "d_all_f")
-                            (t/u64-shl (t/u64-add (t/u64-v "in_b")
-                                                  (t/s32-to-u64 (cg/c-mad 's32 (t/s32-v "fi") (t/s32-v "D") (t/s32-v "d")))) 1))
-                 (t/f32-to-half (t/f32-v "acc") nil)))))
+    (gt/g4 "Nalien_v2_dlrm_interact_bwd_bf16,[kall_f,kdout,kd_all_f,jB,sjF,sjD,sjP,s]___[
+Lb,scsuxx
+Lfi,scsuxY
+Ld,scsuxt
+?+bo+bo=]svsb,vsB,=]svsfi,vsF,=]svsd,vsD,[
+.]_
+Lout_b,w+w.Cwsvsb,Cws+s+vsD,vsP,
+Lin_b,w+w.Cwsvsb,Cws+s.vsF,vsD,
+Lacc,fcfuU0
+?==svsfi,Ks0[
+Sacc,f%a]_
+Lk,sKs0
+&={svsk,vsF,[
+?=#svsk,vsfi,[*b
+Lg1,f%c
+Lf2,f%d
+Sacc,faffg1,ff2,facc,]_
+Sk,s+s+vsk,Ks1]
+Tgh+w+wd_all_f,+wL+w+win_b,CwsAsvsfi,vsD,vsd,U1Efacc,]"
+      (t/ld-half-f32 (gt/g "+w+wdout,+wL+w+wout_b,Cwsvsd,U1") nil)
+      (tri-pair-idx-stmts (t/s32-v "fi") (t/s32-v "k"))
+      (t/ld-half-f32 (gt/g "+w+wdout,+wL+w+wout_b,Cwsvspidx,U1") nil)
+      (t/ld-half-f32 (gt/g "+w+wall_f,+wL+w+win_b,CwsAsvsk,vsD,vsd,U1") nil)))
 
   ;; Builds fused MLP bias+ReLU forward and ReLU-bwd+dbias reduction BF16 CabiKernels.
   (def- mk-bias-relu-fwd-bf16 () -> cg/CabiKernel
-    (cg/make-cabikernel "alien_v2_bias_relu_fwd_bf16"
-      (list (cg/cparam-ptr "x") (cg/cparam-ptr "bias") (cg/cparam-ptr "out")
-            (cg/cparam-scalar "B" 's32) (cg/cparam-scalar "C" 's32)
-            (cg/cparam-scalar "do_relu" 's32) (cg/cparam-scalar "bias_f32" 's32))
-      nil nil nil
-      (list
-        (cg/c-let "idx" 's32 (cg/c-mad 's32 (t/s32-coord 'bid-x) (t/s32-coord 'bdim-x) (t/s32-coord 'tid-x)))
-        (cg/c-if (cg/c-cmp 'ge 's32 (t/s32-v "idx") (cg/c-binop 's32 'mul (t/s32-v "B") (t/s32-v "C"))) (list (cg/c-return)) nil)
-        (cg/c-let "col" 'u64 (t/s32-to-u64 (cg/c-binop 's32 'rem (t/s32-v "idx") (t/s32-v "C"))))
-        (cg/c-let "boff" 'u64 (t/u64-shl (t/s32-to-u64 (t/s32-v "idx")) 1))
-        (cg/c-let "xv" 'f32 (t/ld-half-f32 (t/u64-add (t/u64-v "x") (t/u64-v "boff")) nil))
-        (cg/c-let "bv" 'f32 (t/f32-b 0))
-        (cg/c-if (cg/c-cmp 'ne 's32 (t/s32-v "bias_f32") (t/s32-l 0))
-          (list (cg/c-set "bv" 'f32 (cg/c-ld 'f32 'global (t/u64-add (t/u64-v "bias") (t/u64-shl (t/u64-v "col") 2)))))
-          (list (cg/c-set "bv" 'f32 (t/ld-half-f32 (t/u64-add (t/u64-v "bias") (t/u64-shl (t/u64-v "col") 1)) nil))))
-        (cg/c-set "xv" 'f32 (cg/c-binop 'f32 'add (t/f32-v "xv") (t/f32-v "bv")))
-        (cg/c-if (cg/c-cmp 'ne 's32 (t/s32-v "do_relu") (t/s32-l 0))
-          (list (cg/c-set "xv" 'f32 (cg/c-binop 'f32 'max (t/f32-v "xv") (t/f32-b 0)))) nil)
-        (cg/c-st 'global 'u16 (t/u64-add (t/u64-v "out") (t/u64-v "boff")) (t/f32-to-half (t/f32-v "xv") nil)))))
+    (gt/g1 "Nalien_v2_bias_relu_fwd_bf16,[kx,kbias,kout,jB,sjC,sjdo_relu,sjbias_f32,s]___[
+Lidx,sAscsuxxcsuxWcsuxt
+?=]svsidx,+s.vsB,vsC,[
+.]_
+Lcol,wCws+srvsidx,vsC,
+Lboff,w+wLCwsvsidx,U1
+Lxv,feDhg+w+wx,wboff,
+Lbv,fcfuU0
+?=#svsbias_f32,Ks0[
+Sbv,fDfg+w+wbias,+wLwcol,U2][
+Sbv,f%a]
+Sxv,f+f+fxv,fbv,
+?=#svsdo_relu,Ks0[
+Sxv,f+fMfxv,cfuU0]_
+Tgh+w+wout,wboff,Efxv,]" (t/ld-half-f32 (gt/g "+w+wbias,+wLwcol,U1") nil)))
 
   (def- mk-relu-bias-bwd-bf16 () -> cg/CabiKernel
-    (cg/make-cabikernel "alien_v2_relu_bias_bwd_bf16"
-      (list (cg/cparam-ptr "y") (cg/cparam-ptr "dy") (cg/cparam-ptr "dx") (cg/cparam-ptr "dbias")
-            (cg/cparam-scalar "B" 's32) (cg/cparam-scalar "C" 's32)
-            (cg/cparam-scalar "do_relu" 's32) (cg/cparam-scalar "dbias_f32" 's32))
-      nil nil (list (cg/csmem-static "s_sum" 4 512))
-      (list
-        (cg/c-let "col" 's32 (t/s32-coord 'bid-x))
-        (cg/c-let "tid" 's32 (t/s32-coord 'tid-x))
-        (cg/c-if (cg/c-cmp 'ge 's32 (t/s32-v "col") (t/s32-v "C")) (list (cg/c-return)) nil)
-        (cg/c-let "acc" 'f32 (t/f32-b 0))
-        (cg/c-let "b" 's32 (t/s32-v "tid"))
-        (cg/c-while (cg/c-cmp 'lt 's32 (t/s32-v "b") (t/s32-v "B"))
-          (list
-            (cg/c-let "boff" 'u64 (t/u64-shl (t/s32-to-u64 (cg/c-mad 's32 (t/s32-v "b") (t/s32-v "C") (t/s32-v "col"))) 1))
-            (cg/c-let "g" 'f32 (t/ld-half-f32 (t/u64-add (t/u64-v "dy") (t/u64-v "boff")) nil))
-            (cg/c-if (cg/c-cmp 'ne 's32 (t/s32-v "do_relu") (t/s32-l 0))
-              (list
-                (cg/c-let "yv" 'f32 (t/ld-half-f32 (t/u64-add (t/u64-v "y") (t/u64-v "boff")) nil))
-                (cg/c-set "g" 'f32 (cg/c-select 'f32 (cg/c-cmp 'gt 'f32 (t/f32-v "yv") (t/f32-b 0)) (t/f32-v "g") (t/f32-b 0))))
-              nil)
-            (cg/c-st 'global 'u16 (t/u64-add (t/u64-v "dx") (t/u64-v "boff")) (t/f32-to-half (t/f32-v "g") nil))
-            (cg/c-set "acc" 'f32 (cg/c-binop 'f32 'add (t/f32-v "acc") (t/f32-v "g")))
-            (cg/c-set "b" 's32 (cg/c-binop 's32 'add (t/s32-v "b") (t/s32-l 128)))))
-        (cg/c-let "ssum" 'u32 (cg/c-smem-base "s_sum"))
-        (cg/c-let "sp" 'u32 (cg/c-binop 'u32 'add (t/u32-v "ssum") (cg/c-binop 'u32 'shl (cg/c-bitcast 'u32 's32 (t/s32-v "tid")) (t/u32-l 2))))
-        (cg/c-st 'shared 'f32 (t/u32-v "sp") (t/f32-v "acc"))
-        (cg/c-sync 0)
-        (cg/c-let "strd" 's32 (t/s32-l 64))
-        (cg/c-while (cg/c-cmp 'gt 's32 (t/s32-v "strd") (t/s32-l 0))
-          (list
-            (cg/c-if (cg/c-cmp 'lt 's32 (t/s32-v "tid") (t/s32-v "strd"))
-              (list
-                (cg/c-let "op" 'u32 (cg/c-binop 'u32 'add (t/u32-v "ssum")
-                                                (cg/c-binop 'u32 'shl (cg/c-bitcast 'u32 's32 (cg/c-binop 's32 'add (t/s32-v "tid") (t/s32-v "strd"))) (t/u32-l 2))))
-                (cg/c-st 'shared 'f32 (t/u32-v "sp") (cg/c-binop 'f32 'add (cg/c-ld 'f32 'shared (t/u32-v "sp")) (cg/c-ld 'f32 'shared (t/u32-v "op")))))
-              nil)
-            (cg/c-sync 0)
-            (cg/c-set "strd" 's32 (cg/c-binop 's32 'shr (t/s32-v "strd") (t/u32-l 1)))))
-        (cg/c-if (cg/c-cmp 'eq 's32 (t/s32-v "tid") (t/s32-l 0))
-          (list
-            (cg/c-let "tot" 'f32 (cg/c-ld 'f32 'shared (t/u32-v "ssum")))
-            (cg/c-let "cu" 'u64 (t/s32-to-u64 (t/s32-v "col")))
-            (cg/c-if (cg/c-cmp 'ne 's32 (t/s32-v "dbias_f32") (t/s32-l 0))
-              (list (cg/c-st 'global 'f32 (t/u64-add (t/u64-v "dbias") (t/u64-shl (t/u64-v "cu") 2)) (t/f32-v "tot")))
-              (list (cg/c-st 'global 'u16 (t/u64-add (t/u64-v "dbias") (t/u64-shl (t/u64-v "cu") 1)) (t/f32-to-half (t/f32-v "tot") nil)))))
-          nil))))
+    (gt/g "Nalien_v2_relu_bias_bwd_bf16,[ky,kdy,kdx,kdbias,jB,sjC,sjdo_relu,sjdbias_f32,s]__[Ys_sum,4,512][
+Lcol,scsuxx
+Ltid,scsuxt
+?=]svscol,vsC,[
+.]_
+Lacc,fcfuU0
+Lb,svstid,
+&={svsb,vsB,[
+Lboff,w+wLCwsAsvsb,vsC,vscol,U1
+Lg,feDhg+w+wdy,wboff,
+?=#svsdo_relu,Ks0[
+Lyv,feDhg+w+wy,wboff,
+Sg,fXf=}ffyv,cfuU0fg,cfuU0]_
+Tgh+w+wdx,wboff,Efg,
+Sacc,f+f+facc,fg,
+Sb,s+s+vsb,Ks128]
+Lssum,uzs_sum,
+Lsp,u+u+ussum,+uLcusvstid,U2
+T@fusp,facc,
+B0
+Lstrd,sKs64
+&=}svsstrd,Ks0[
+?={svstid,vsstrd,[
+Lop,u+u+ussum,+uLcus+s+vstid,vsstrd,U2
+T@fusp,+f+Df@usp,Df@uop,]_
+B0
+Sstrd,s+sRvsstrd,U1]
+?==svstid,Ks0[
+Ltot,fDf@ussum,
+Lcu,wCwsvscol,
+?=#svsdbias_f32,Ks0[
+Tgf+w+wdbias,+wLwcu,U2ftot,][
+Tgh+w+wdbias,+wLwcu,U1Eftot,]]_]"))
 
   ;; Builds fused weighted BCEWithLogits fwd+bwd BF16 CabiKernel.
   (def- mk-bce-logits-bf16 () -> cg/CabiKernel
-    (cg/make-cabikernel "alien_v2_bce_logits_fwd_bwd_bf16"
-      (list (cg/cparam-ptr "logits") (cg/cparam-ptr "labels")
-            (cg/cparam-ptr "dlogits") (cg/cparam-ptr "loss_out")
-            (cg/cparam-scalar "B" 's32) (cg/cparam-scalar "pos_weight" 'f32))
-      nil nil nil
-      (list
-        (cg/c-let "i" 's32 (cg/c-mad 's32 (t/s32-coord 'bid-x) (t/s32-coord 'bdim-x) (t/s32-coord 'tid-x)))
-        (cg/c-if (cg/c-cmp 'ge 's32 (t/s32-v "i") (t/s32-v "B")) (list (cg/c-return)) nil)
-        (cg/c-let "iu" 'u64 (t/s32-to-u64 (t/s32-v "i")))
-        (cg/c-let "off2" 'u64 (t/u64-shl (t/u64-v "iu") 1))
-        (cg/c-let "x" 'f32 (t/ld-half-f32 (t/u64-add (t/u64-v "logits") (t/u64-v "off2")) nil))
-        (cg/c-let "y" 'f32 (cg/c-ld 'f32 'global (t/u64-add (t/u64-v "labels") (t/u64-shl (t/u64-v "iu") 2))))
-        (cg/c-let "w" 'f32 (cg/c-select 'f32 (cg/c-cmp 'gt 'f32 (t/f32-v "y") (t/f32-l 0.5)) (t/f32-v "pos_weight") (t/f32-b 1065353216)))
-        (cg/c-let "bf" 'f32 (cg/c-cast 'f32 's32 (t/s32-v "B")))
-        (cg/c-let "sig" 'f32 (cg/c-math 'rcp-rn
-                                        (cg/c-binop 'f32 'add
-                                                    (cg/c-math 'ex2-approx (cg/c-binop 'f32 'mul (cg/c-unop 'f32 'neg (t/f32-v "x")) (t/f32-b 1069066811)))
-                                                    (t/f32-b 1065353216))))
-        (cg/c-let "dx" 'f32 (cg/c-binop 'f32 'div (cg/c-binop 'f32 'mul (cg/c-binop 'f32 'sub (t/f32-v "sig") (t/f32-v "y")) (t/f32-v "w")) (t/f32-v "bf")))
-        (cg/c-st 'global 'u16 (t/u64-add (t/u64-v "dlogits") (t/u64-v "off2")) (t/f32-to-half (t/f32-v "dx") nil))
-        (cg/c-let "sp" 'f32 (cg/c-binop 'f32 'mul
-                                        (cg/c-math 'lg2-approx
-                                                   (cg/c-binop 'f32 'add
-                                                               (cg/c-math 'ex2-approx
-                                                                          (cg/c-binop 'f32 'mul (cg/c-unop 'f32 'neg (cg/c-unop 'f32 'abs (t/f32-v "x")))
-                                                                                      (t/f32-b 1069066811)))
-                                                               (t/f32-b 1065353216)))
-                                        (t/f32-b 1060205080)))
-        (cg/c-let "loss" 'f32 (cg/c-binop 'f32 'div
-                                          (cg/c-binop 'f32 'mul
-                                                      (cg/c-binop 'f32 'add
-                                                                  (cg/c-fma 'f32 (cg/c-unop 'f32 'neg (t/f32-v "x")) (t/f32-v "y")
-                                                                            (cg/c-binop 'f32 'max (t/f32-v "x") (t/f32-b 0)))
-                                                                  (t/f32-v "sp"))
-                                                      (t/f32-v "w"))
-                                          (t/f32-v "bf")))
-        (cg/c-atom "" 'global 'add 'f32 (t/u64-v "loss_out") (t/f32-v "loss")))))
+    (gt/g "Nalien_v2_bce_logits_fwd_bwd_bf16,[klogits,klabels,kdlogits,kloss_out,jB,sjpos_weight,f]___[
+Li,sAscsuxxcsuxWcsuxt
+?=]svsi,vsB,[
+.]_
+Liu,wCwsvsi,
+Loff2,w+wLwiu,U1
+Lx,feDhg+w+wlogits,woff2,
+Ly,fDfg+w+wlabels,+wLwiu,U2
+Lw,fXf=}ffy,F$0.5,fpos_weight,cfuU1065353216
+Lbf,fCfsvsB,
+Lsig,fM1+f+MQ+f.!fnfx,cfuU1069066811cfuU1065353216
+Ldx,f+f/+f.+f-fsig,fy,fw,fbf,
+Tgh+w+wdlogits,woff2,Efdx,
+Lsp,f+f.M$h+f+MQ+f.!fn!fafx,cfuU1069066811cfuU1065353216cfuU1060205080
+Lloss,f+f/+f.+f+af!fnfx,fy,+fMfx,cfuU0fsp,fw,fbf,
+~b',g+fwloss_out,floss,]"))
 
   ;; Builds mixed-precision Adam/AdamW BF16 CabiKernel with 64-bit mul.wide grid-stride indexing.
   (def- mk-adam-step-bf16 () -> cg/CabiKernel
-    (cg/make-cabikernel "alien_v2_adam_step_bf16"
-      (list (cg/cparam-ptr "param_f32") (cg/cparam-ptr "param_bf16") (cg/cparam-ptr "grad_bf16")
-            (cg/cparam-ptr "m") (cg/cparam-ptr "v") (cg/cparam-ptr "step_buf")
-            (cg/cparam-scalar "n" 'u64) (cg/cparam-scalar "lr" 'f32)
-            (cg/cparam-scalar "beta1" 'f32) (cg/cparam-scalar "beta2" 'f32)
-            (cg/cparam-scalar "eps" 'f32) (cg/cparam-scalar "wd" 'f32)
-            (cg/cparam-scalar "coupled" 's32) (cg/cparam-scalar "grad_f32" 's32))
-      nil nil nil
-      (list
-        (cg/c-let "bx" 'u32 (cg/c-coord 'bid-x))
-        (cg/c-let "bd" 'u32 (cg/c-coord 'bdim-x))
-        (cg/c-let "gx" 'u32 (cg/c-coord 'gdim-x))
-        (cg/c-let "idx" 'u64 (t/u64-add (cg/c-mul-wide 'u64 'u32 (t/u32-v "bx") (t/u32-v "bd"))
-                                        (cg/c-cast 'u64 'u32 (cg/c-coord 'tid-x))))
-        (cg/c-let "stride" 'u64 (cg/c-mul-wide 'u64 'u32 (t/u32-v "gx") (t/u32-v "bd")))
-        (cg/c-if (cg/c-cmp 'ge 'u64 (t/u64-v "idx") (t/u64-v "n")) (list (cg/c-return)) nil)
-        (cg/c-let "bc1" 'f32 (cg/c-ld 'f32 'global (t/u64-v "step_buf")))
-        (cg/c-let "bc2" 'f32 (cg/c-ld 'f32 'global (t/u64-add (t/u64-v "step_buf") (t/u64-l 4))))
-        (cg/c-let "g" 'f32 (t/f32-b 0))
-        (cg/c-while (cg/c-cmp 'lt 'u64 (t/u64-v "idx") (t/u64-v "n"))
-          (list
-            (cg/c-let "o4" 'u64 (t/u64-shl (t/u64-v "idx") 2))
-            (cg/c-let "o2" 'u64 (t/u64-shl (t/u64-v "idx") 1))
-            (cg/c-let "pp" 'u64 (t/u64-add (t/u64-v "param_f32") (t/u64-v "o4")))
-            (cg/c-let "p" 'f32 (cg/c-ld 'f32 'global (t/u64-v "pp")))
-            (cg/c-if (cg/c-cmp 'ne 's32 (t/s32-v "grad_f32") (t/s32-l 0))
-              (list (cg/c-set "g" 'f32 (cg/c-ld 'f32 'global (t/u64-add (t/u64-v "grad_bf16") (t/u64-v "o4")))))
-              (list (cg/c-set "g" 'f32 (t/ld-half-f32 (t/u64-add (t/u64-v "grad_bf16") (t/u64-v "o2")) nil))))
-            (cg/c-let "mp" 'u64 (t/u64-add (t/u64-v "m") (t/u64-v "o4")))
-            (cg/c-let "vp" 'u64 (t/u64-add (t/u64-v "v") (t/u64-v "o4")))
-            (cg/c-let "mv" 'f32 (cg/c-ld 'f32 'global (t/u64-v "mp")))
-            (cg/c-let "vv" 'f32 (cg/c-ld 'f32 'global (t/u64-v "vp")))
-            (cg/c-if (cg/c-cmp 'ne 's32 (t/s32-v "coupled") (t/s32-l 0))
-              (list (cg/c-set "g" 'f32 (cg/c-fma 'f32 (t/f32-v "wd") (t/f32-v "p") (t/f32-v "g"))))
-              (list (cg/c-set "p" 'f32 (cg/c-fma 'f32 (cg/c-unop 'f32 'neg (cg/c-binop 'f32 'mul (t/f32-v "lr") (t/f32-v "wd"))) (t/f32-v "p") (t/f32-v "p")))))
-            (cg/c-set "mv" 'f32 (cg/c-fma 'f32 (cg/c-binop 'f32 'sub (t/f32-b 1065353216) (t/f32-v "beta1")) (t/f32-v "g")
-                                          (cg/c-binop 'f32 'mul (t/f32-v "beta1") (t/f32-v "mv"))))
-            (cg/c-set "vv" 'f32 (cg/c-fma 'f32 (cg/c-binop 'f32 'sub (t/f32-b 1065353216) (t/f32-v "beta2"))
-                                          (cg/c-binop 'f32 'mul (t/f32-v "g") (t/f32-v "g"))
-                                          (cg/c-binop 'f32 'mul (t/f32-v "beta2") (t/f32-v "vv"))))
-            (cg/c-st 'global 'f32 (t/u64-v "mp") (t/f32-v "mv"))
-            (cg/c-st 'global 'f32 (t/u64-v "vp") (t/f32-v "vv"))
-            (cg/c-let "mh" 'f32 (cg/c-binop 'f32 'div (t/f32-v "mv") (t/f32-v "bc1")))
-            (cg/c-let "vh" 'f32 (cg/c-binop 'f32 'add (cg/c-math 'sqrt-rn (cg/c-binop 'f32 'div (t/f32-v "vv") (t/f32-v "bc2"))) (t/f32-v "eps")))
-            (cg/c-set "p" 'f32 (cg/c-fma 'f32 (t/f32-v "lr") (cg/c-unop 'f32 'neg (cg/c-binop 'f32 'div (t/f32-v "mh") (t/f32-v "vh"))) (t/f32-v "p")))
-            (cg/c-st 'global 'f32 (t/u64-v "pp") (t/f32-v "p"))
-            (cg/c-st 'global 'u16 (t/u64-add (t/u64-v "param_bf16") (t/u64-v "o2")) (t/f32-to-half (t/f32-v "p") nil))
-            (cg/c-set "idx" 'u64 (t/u64-add (t/u64-v "idx") (t/u64-v "stride"))))))))
+    (gt/g "Nalien_v2_adam_step_bf16,[kparam_f32,kparam_bf16,kgrad_bf16,km,kv,kstep_buf,jn,wjlr,fjbeta1,fjbeta2,fjeps,fjwd,fjcoupled,sjgrad_f32,s]___[
+Lbx,uxx
+Lbd,uxW
+Lgx,uxV
+Lidx,w+w+mwuubx,ubd,Cwuxt
+Lstride,wmwuugx,ubd,
+?=]wwidx,wn,[
+.]_
+Lbc1,fDfgwstep_buf,
+Lbc2,fDfg+w+wstep_buf,W4
+Lg,fcfuU0
+&={wwidx,wn,[
+Lo4,w+wLwidx,U2
+Lo2,w+wLwidx,U1
+Lpp,w+w+wparam_f32,wo4,
+Lp,fDfgwpp,
+?=#svsgrad_f32,Ks0[
+Sg,fDfg+w+wgrad_bf16,wo4,][
+Sg,feDhg+w+wgrad_bf16,wo2,]
+Lmp,w+w+wm,wo4,
+Lvp,w+w+wv,wo4,
+Lmv,fDfgwmp,
+Lvv,fDfgwvp,
+?=#svscoupled,Ks0[
+Sg,faffwd,fp,fg,][
+Sp,faf!fn+f.flr,fwd,fp,fp,]
+Smv,faf+f-cfuU1065353216fbeta1,fg,+f.fbeta1,fmv,
+Svv,faf+f-cfuU1065353216fbeta2,+f.fg,fg,+f.fbeta2,fvv,
+Tgfwmp,fmv,
+Tgfwvp,fvv,
+Lmh,f+f/fmv,fbc1,
+Lvh,f+f+Mq+f/fvv,fbc2,feps,
+Sp,fafflr,!fn+f/fmh,fvh,fp,
+Tgfwpp,fp,
+Tgh+w+wparam_bf16,wo2,Efp,
+Sidx,w+w+widx,wstride,]]"))
 
   ;; Builds 2D -> 3D (to-3d = t) or 3D -> 2D (to-3d = nil) BF16 slice copy CabiKernel.
   (def- mk-copy-2d-3d-bf16 ((to-3d bool)) -> cg/CabiKernel
-    (cg/make-cabikernel (cat "alien_v2_copy_" (if to-3d "2d_to_3d" "3d_to_2d") "_bf16")
-      (list (cg/cparam-ptr "src") (cg/cparam-ptr "dst")
-            (cg/cparam-scalar "B" 's32) (cg/cparam-scalar "F" 's32)
-            (cg/cparam-scalar "D" 's32) (cg/cparam-scalar "fidx" 's32))
-      nil nil nil
-      (list
-        (cg/c-let "idx" 's32 (cg/c-mad 's32 (t/s32-coord 'bid-x) (t/s32-coord 'bdim-x) (t/s32-coord 'tid-x)))
-        (cg/c-if (cg/c-cmp 'ge 's32 (t/s32-v "idx") (cg/c-binop 's32 'mul (t/s32-v "B") (t/s32-v "D"))) (list (cg/c-return)) nil)
-        (cg/c-let "b" 's32 (cg/c-binop 's32 'div (t/s32-v "idx") (t/s32-v "D")))
-        (cg/c-let "d" 's32 (cg/c-binop 's32 'rem (t/s32-v "idx") (t/s32-v "D")))
-        (cg/c-let "i3" 's32 (cg/c-mad 's32 (cg/c-mad 's32 (t/s32-v "b") (t/s32-v "F") (t/s32-v "fidx")) (t/s32-v "D") (t/s32-v "d")))
-        (cg/c-let "o2" 'u64 (t/u64-shl (t/s32-to-u64 (t/s32-v "idx")) 1))
-        (cg/c-let "o3" 'u64 (t/u64-shl (t/s32-to-u64 (t/s32-v "i3")) 1))
-        (if to-3d
-          (cg/c-st 'global 'u16 (t/u64-add (t/u64-v "dst") (t/u64-v "o3"))
-                   (cg/c-ld 'u16 'global (t/u64-add (t/u64-v "src") (t/u64-v "o2"))))
-          (cg/c-st 'global 'u16 (t/u64-add (t/u64-v "dst") (t/u64-v "o2"))
-                   (cg/c-ld 'u16 'global (t/u64-add (t/u64-v "src") (t/u64-v "o3"))))))))
+    (gt/g2 "N%a[ksrc,kdst,jB,sjF,sjD,sjfidx,s]___[
+Lidx,sAscsuxxcsuxWcsuxt
+?=]svsidx,+s.vsB,vsD,[
+.]_
+Lb,s+s/vsidx,vsD,
+Ld,s+srvsidx,vsD,
+Li3,sAsAsvsb,vsF,vsfidx,vsD,vsd,
+Lo2,w+wLCwsvsidx,U1
+Lo3,w+wLCwsvsi3,U1%b]"
+      (cat "alien_v2_copy_" (if to-3d "2d_to_3d" "3d_to_2d") "_bf16")
+      (if to-3d
+        (gt/g "Tgh+w+wdst,wo3,Dhg+w+wsrc,wo2,")
+        (gt/g "Tgh+w+wdst,wo2,Dhg+w+wsrc,wo3,"))))
 
   ;; Builds 2D column-slice, scaled 2D column-slice, and sharded-unpack BF16 CabiKernels.
   (def- mk-copy-2d-slice-bf16 () -> cg/CabiKernel
-    (cg/make-cabikernel "alien_v2_copy_2d_slice_bf16"
-      (list (cg/cparam-ptr "src") (cg/cparam-ptr "dst")
-            (cg/cparam-scalar "B" 's32) (cg/cparam-scalar "ss" 's32) (cg/cparam-scalar "so" 's32)
-            (cg/cparam-scalar "ds" 's32) (cg/cparam-scalar "do" 's32) (cg/cparam-scalar "w" 's32))
-      nil nil nil
-      (list
-        (cg/c-let "idx" 's32 (cg/c-mad 's32 (t/s32-coord 'bid-x) (t/s32-coord 'bdim-x) (t/s32-coord 'tid-x)))
-        (cg/c-if (cg/c-cmp 'ge 's32 (t/s32-v "idx") (cg/c-binop 's32 'mul (t/s32-v "B") (t/s32-v "w"))) (list (cg/c-return)) nil)
-        (cg/c-let "b" 's32 (cg/c-binop 's32 'div (t/s32-v "idx") (t/s32-v "w")))
-        (cg/c-let "c" 's32 (cg/c-binop 's32 'rem (t/s32-v "idx") (t/s32-v "w")))
-        (cg/c-let "si" 's32 (cg/c-binop 's32 'add (cg/c-mad 's32 (t/s32-v "b") (t/s32-v "ss") (t/s32-v "so")) (t/s32-v "c")))
-        (cg/c-let "di" 's32 (cg/c-binop 's32 'add (cg/c-mad 's32 (t/s32-v "b") (t/s32-v "ds") (t/s32-v "do")) (t/s32-v "c")))
-        (cg/c-st 'global 'u16 (t/u64-add (t/u64-v "dst") (t/u64-shl (t/s32-to-u64 (t/s32-v "di")) 1))
-                 (cg/c-ld 'u16 'global (t/u64-add (t/u64-v "src") (t/u64-shl (t/s32-to-u64 (t/s32-v "si")) 1)))))))
+    (gt/g "Nalien_v2_copy_2d_slice_bf16,[ksrc,kdst,jB,sjss,sjso,sjds,sjdo,sjw,s]___[
+Lidx,sAscsuxxcsuxWcsuxt
+?=]svsidx,+s.vsB,vsw,[
+.]_
+Lb,s+s/vsidx,vsw,
+Lc,s+srvsidx,vsw,
+Lsi,s+s+Asvsb,vsss,vsso,vsc,
+Ldi,s+s+Asvsb,vsds,vsdo,vsc,
+Tgh+w+wdst,+wLCwsvsdi,U1Dhg+w+wsrc,+wLCwsvssi,U1]"))
 
   (def- mk-copy-2d-slice-scaled-bf16 () -> cg/CabiKernel
-    (cg/make-cabikernel "alien_v2_copy_2d_slice_scaled_bf16"
-      (list (cg/cparam-ptr "src") (cg/cparam-ptr "dst") (cg/cparam-scalar "B" 's32)
-            (cg/cparam-scalar "ss" 'u64) (cg/cparam-scalar "so" 'u64)
-            (cg/cparam-scalar "ds" 'u64) (cg/cparam-scalar "do" 'u64)
-            (cg/cparam-scalar "w" 's32) (cg/cparam-scalar "scale" 'f32))
-      nil nil nil
-      (list
-        (cg/c-let "b" 's32 (t/s32-coord 'bid-y))
-        (cg/c-let "c" 's32 (cg/c-mad 's32 (t/s32-coord 'bid-x) (t/s32-coord 'bdim-x) (t/s32-coord 'tid-x)))
-        (cg/c-if (cg/c-binop 'bool 'bit-or (cg/c-cmp 'ge 's32 (t/s32-v "b") (t/s32-v "B"))
-                             (cg/c-cmp 'ge 's32 (t/s32-v "c") (t/s32-v "w")))
-          (list (cg/c-return)) nil)
-        (cg/c-let "bu" 'u64 (t/s32-to-u64 (t/s32-v "b")))
-        (cg/c-let "cu" 'u64 (t/s32-to-u64 (t/s32-v "c")))
-        (cg/c-let "hv" 'u16 (cg/c-ld 'u16 'global
-                                     (t/u64-add (t/u64-v "src")
-                                                (t/u64-shl (t/u64-add (cg/c-mad 'u64 (t/u64-v "bu") (t/u64-v "ss") (t/u64-v "so"))
-                                                                      (t/u64-v "cu")) 1))))
-        (cg/c-let "dp" 'u64 (t/u64-add (t/u64-v "dst")
-                                       (t/u64-shl (t/u64-add (cg/c-mad 'u64 (t/u64-v "bu") (t/u64-v "ds") (t/u64-v "do"))
-                                                             (t/u64-v "cu")) 1)))
-        (cg/c-if (cg/c-cmp 'eq 'f32 (t/f32-v "scale") (t/f32-b 1065353216))
-          (list (cg/c-st 'global 'u16 (t/u64-v "dp") (cg/c-var 'u16 "hv")))
-          (list (cg/c-st 'global 'u16 (t/u64-v "dp")
-                         (t/f32-to-half (cg/c-binop 'f32 'mul (cg/c-bf16-to-f32 (cg/c-var 'u16 "hv")) (t/f32-v "scale")) nil)))))))
+    (gt/g1 "Nalien_v2_copy_2d_slice_scaled_bf16,[ksrc,kdst,jB,sjss,wjso,wjds,wjdo,wjw,sjscale,f]___[
+Lb,scsuxY
+Lc,sAscsuxxcsuxWcsuxt
+?+bo=]svsb,vsB,=]svsc,vsw,[
+.]_
+Lbu,wCwsvsb,
+Lcu,wCwsvsc,
+Lhv,hDhg+w+wsrc,+wL+w+Awwbu,wss,wso,wcu,U1
+Ldp,w+w+wdst,+wL+w+Awwbu,wds,wdo,wcu,U1
+?==ffscale,cfuU1065353216[
+Tghwdp,vhhv,][
+Tghwdp,%a]]" (t/f32-to-half (gt/g "+f.evhhv,fscale,") nil)))
 
   (def- mk-unpack-sharded-bf16 () -> cg/CabiKernel
-    (cg/make-cabikernel "alien_v2_unpack_sharded_bf16"
-      (list (cg/cparam-ptr "gathered") (cg/cparam-ptr "all_f")
-            (cg/cparam-scalar "W" 's32) (cg/cparam-scalar "B" 's32) (cg/cparam-scalar "Tloc" 's32)
-            (cg/cparam-scalar "D" 's32) (cg/cparam-scalar "Ftot" 's32) (cg/cparam-scalar "foff" 's32))
-      nil nil nil
-      (list
-        (cg/c-let "idx" 's32 (cg/c-mad 's32 (t/s32-coord 'bid-x) (t/s32-coord 'bdim-x) (t/s32-coord 'tid-x)))
-        (cg/c-let "tot" 's32 (cg/c-binop 's32 'mul
-                                         (cg/c-binop 's32 'mul (cg/c-binop 's32 'mul (t/s32-v "W") (t/s32-v "B")) (t/s32-v "Tloc"))
-                                         (t/s32-v "D")))
-        (cg/c-if (cg/c-cmp 'ge 's32 (t/s32-v "idx") (t/s32-v "tot")) (list (cg/c-return)) nil)
-        (cg/c-let "hv" 'u16 (cg/c-ld 'u16 'global (t/u64-add (t/u64-v "gathered") (t/u64-shl (t/s32-to-u64 (t/s32-v "idx")) 1))))
-        (cg/c-let "d" 's32 (cg/c-binop 's32 'rem (t/s32-v "idx") (t/s32-v "D")))
-        (cg/c-let "q0" 's32 (cg/c-binop 's32 'div (t/s32-v "idx") (t/s32-v "D")))
-        (cg/c-let "tl" 's32 (cg/c-binop 's32 'rem (t/s32-v "q0") (t/s32-v "Tloc")))
-        (cg/c-let "q1" 's32 (cg/c-binop 's32 'div (t/s32-v "q0") (t/s32-v "Tloc")))
-        (cg/c-let "b" 's32 (cg/c-binop 's32 'rem (t/s32-v "q1") (t/s32-v "B")))
-        (cg/c-let "r" 's32 (cg/c-binop 's32 'div (t/s32-v "q1") (t/s32-v "B")))
-        (cg/c-let "f" 's32 (cg/c-binop 's32 'add (cg/c-mad 's32 (t/s32-v "r") (t/s32-v "Tloc") (t/s32-v "tl")) (t/s32-v "foff")))
-        (cg/c-let "di" 's32 (cg/c-mad 's32 (cg/c-mad 's32 (t/s32-v "b") (t/s32-v "Ftot") (t/s32-v "f")) (t/s32-v "D") (t/s32-v "d")))
-        (cg/c-st 'global 'u16 (t/u64-add (t/u64-v "all_f") (t/u64-shl (t/s32-to-u64 (t/s32-v "di")) 1)) (cg/c-var 'u16 "hv")))))
+    (gt/g "Nalien_v2_unpack_sharded_bf16,[kgathered,kall_f,jW,sjB,sjTloc,sjD,sjFtot,sjfoff,s]___[
+Lidx,sAscsuxxcsuxWcsuxt
+Ltot,s+s.+s.+s.vsW,vsB,vsTloc,vsD,
+?=]svsidx,vstot,[
+.]_
+Lhv,hDhg+w+wgathered,+wLCwsvsidx,U1
+Ld,s+srvsidx,vsD,
+Lq0,s+s/vsidx,vsD,
+Ltl,s+srvsq0,vsTloc,
+Lq1,s+s/vsq0,vsTloc,
+Lb,s+srvsq1,vsB,
+Lr,s+s/vsq1,vsB,
+Lf,s+s+Asvsr,vsTloc,vstl,vsfoff,
+Ldi,sAsAsvsb,vsFtot,vsf,vsD,vsd,
+Tgh+w+wall_f,+wLCwsvsdi,U1vhhv,]"))
 
   ;; Emits and verifies the complete RT_CUDA_RECSYS_V2_PTX module (26 mixed-precision RecSys v2 kernels).
   (def emit-recsys-v2-ptx () -> str

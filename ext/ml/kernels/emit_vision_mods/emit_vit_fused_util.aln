@@ -5,6 +5,7 @@
 
 (module emit_vit_fused_util
   (import ptx_emit_cabi :as cg)
+  (import emit_gir_table :as gt)
   (export u32-lit u64-lit i32-lit i64-lit f32-lit
           v-u32 v-u64 v-i32 v-i64 v-f32 v-u16 v-bool
           u32-add u32-sub u32-mul u32-div u32-rem u32-and u32-or u32-xor u32-shl u32-shr
@@ -110,7 +111,7 @@
   ;; Reinterprets u32 to i32.
   (def u32-to-i32 ((a any)) -> any (cg/c-cast 'i32 'u32 a))
   ;; Zero-extends i32 (treated as non-negative) to u64 via u32.
-  (def i32-to-u64 ((a any)) -> any (cg/c-cast 'u64 'u32 (cg/c-cast 'u32 'i32 a)))
+  (def i32-to-u64 ((a any)) -> any (gt/g1 "CwuCui%a" a))
   ;; Sign-extends i32 to i64.
   (def i32-to-i64 ((a any)) -> any (cg/c-cast 'i64 'i32 a))
   ;; Reinterprets i64 to u64.
@@ -119,163 +120,197 @@
   ;; Computes global byte address base + idx-u64 * elem-bytes.
   (def ptr-off ((base any) (idx-u64 any) (elem-bytes i64)) -> any
     (cond
-      ((fx= elem-bytes 2) (u64-add base (u64-shl idx-u64 (u32-lit 1))))
-      ((fx= elem-bytes 4) (u64-add base (u64-shl idx-u64 (u32-lit 2))))
-      (t (u64-add base (u64-mul idx-u64 (u64-lit elem-bytes))))))
+      ((fx= elem-bytes 2) (gt/g2 "+w+%a+wL%bU1" base idx-u64))
+      ((fx= elem-bytes 4) (gt/g2 "+w+%a+wL%bU2" base idx-u64))
+      (t (gt/g3 "+w+%a+w.%bW%c" base idx-u64 elem-bytes))))
 
   ;; Emits IEEE -Inf f32 literal (0xFF800000).
-  (def neg-inf-f32 () -> any (cg/c-bitcast 'f32 'u32 (u32-lit 4286578688)))
+  (def neg-inf-f32 () -> any (gt/g "cfuU4286578688"))
 
   ;; Rounds f32 to bf16 and widens back to f32.
-  (def vt-rbf ((x any)) -> any (cg/c-bf16-to-f32 (cg/c-f32-to-bf16 x)))
+  (def vt-rbf ((x any)) -> any (gt/g1 "eE%a" x))
 
   ;; Emits fast FTZ ex2.approx.ftz.f32.
   (def vt-ex2-ftz ((x any)) -> any (cg/c-math 'ex2-ftz x))
 
   ;; Emits full-mask butterfly shuffle xor on f32.
   (def vt-shfl-xor ((v any) (off i64)) -> any
-    (cg/c-shfl 'f32 'bfly v (u32-lit off) (u32-lit 31) (u32-lit 4294967295)))
+    (gt/g2 "qfF%aU%bU31U4294967295" v off))
 
   ;; Emits 32-lane warp sum into f32 variable vname.
   (def vt-warp-sum ((vname str)) -> (list any)
     (let ((v (v-f32 vname)))
-      (list
-        (cg/c-set vname 'f32 (f32-add v (vt-shfl-xor v 16)))
-        (cg/c-set vname 'f32 (f32-add v (vt-shfl-xor v 8)))
-        (cg/c-set vname 'f32 (f32-add v (vt-shfl-xor v 4)))
-        (cg/c-set vname 'f32 (f32-add v (vt-shfl-xor v 2)))
-        (cg/c-set vname 'f32 (f32-add v (vt-shfl-xor v 1))))))
+      (gt/g2 "[
+S%af+f+%bqfF%bU16U31U4294967295
+S%af+f+%bqfF%bU8U31U4294967295
+S%af+f+%bqfF%bU4U31U4294967295
+S%af+f+%bqfF%bU2U31U4294967295
+S%af+f+%bqfF%bU1U31U4294967295]" vname v)))
 
   ;; Emits butterfly NaN-propagating max over offsets start-off, ..., 1 into f32 variable vname.
   (def vt-subwarp-max-nan ((vname str) (off i64)) -> (list any)
     (if (fx<= off 0)
       nil
-      (cons (cg/c-set vname 'f32 (f32-max-nan (v-f32 vname) (vt-shfl-xor (v-f32 vname) off)))
-            (vt-subwarp-max-nan vname (fxshr off 1)))))
+      (gt/g3 "[
+S%af+fXf%aqfFf%aU%bU31U4294967295*c]" vname off (vt-subwarp-max-nan vname (fxshr off 1)))))
 
   ;; Emits butterfly sum over offsets start-off, ..., 1 into f32 variable vname.
   (def vt-subwarp-sum ((vname str) (off i64)) -> (list any)
     (if (fx<= off 0)
       nil
-      (cons (cg/c-set vname 'f32 (f32-add (v-f32 vname) (vt-shfl-xor (v-f32 vname) off)))
-            (vt-subwarp-sum vname (fxshr off 1)))))
+      (gt/g3 "[
+S%af+f+f%aqfFf%aU%bU31U4294967295*c]" vname off (vt-subwarp-sum vname (fxshr off 1)))))
 
   ;; Loads 8 contiguous elements (bf16 if bf16-p else f32) from global addr-e into ra-name[base..base+7].
   ;; Uses existing u32 scratch variables q0..q3 when bf16-p is true.
   (def vt-load8 ((bf16-p bool) (addr-e any) (ra-name str) (base i64)
                  (q0 str) (q1 str) (q2 str) (q3 str)) -> (list any)
     (if bf16-p
-      (list
-        (cg/c-ldv 'global 'u32 4 (list q0 q1 q2 q3) addr-e)
-        (cg/c-ra-set ra-name 'f32 base (cg/c-bf16x2-lo-f32 (v-u32 q0)))
-        (cg/c-ra-set ra-name 'f32 (fx+ base 1) (cg/c-bf16x2-hi-f32 (v-u32 q0)))
-        (cg/c-ra-set ra-name 'f32 (fx+ base 2) (cg/c-bf16x2-lo-f32 (v-u32 q1)))
-        (cg/c-ra-set ra-name 'f32 (fx+ base 3) (cg/c-bf16x2-hi-f32 (v-u32 q1)))
-        (cg/c-ra-set ra-name 'f32 (fx+ base 4) (cg/c-bf16x2-lo-f32 (v-u32 q2)))
-        (cg/c-ra-set ra-name 'f32 (fx+ base 5) (cg/c-bf16x2-hi-f32 (v-u32 q2)))
-        (cg/c-ra-set ra-name 'f32 (fx+ base 6) (cg/c-bf16x2-lo-f32 (v-u32 q3)))
-        (cg/c-ra-set ra-name 'f32 (fx+ base 7) (cg/c-bf16x2-hi-f32 (v-u32 q3))))
-      (list
-        (cg/c-let "__l8a" 'u64 addr-e)
-        (cg/c-ldv 'global 'f32 4
-                  (list (cg/c-ra-slot ra-name base) (cg/c-ra-slot ra-name (fx+ base 1))
-                        (cg/c-ra-slot ra-name (fx+ base 2)) (cg/c-ra-slot ra-name (fx+ base 3)))
-                  (v-u64 "__l8a"))
-        (cg/c-ldv 'global 'f32 4
-                  (list (cg/c-ra-slot ra-name (fx+ base 4)) (cg/c-ra-slot ra-name (fx+ base 5))
-                        (cg/c-ra-slot ra-name (fx+ base 6)) (cg/c-ra-slot ra-name (fx+ base 7)))
-                  (u64-add (v-u64 "__l8a") (u64-lit 16))))))
+      (gt/gn "[
+Vgu4[%a%b%c%d]%e
+r%ff%gnu%a
+r%ff%hou%a
+r%ff%inu%b
+r%ff%jou%b
+r%ff%knu%c
+r%ff%lou%c
+r%ff%mnu%d
+r%ff%nou%d]"
+        (list
+          q0
+          q1
+          q2
+          q3
+          addr-e
+          ra-name
+          base
+          (fx+ base 1)
+          (fx+ base 2)
+          (fx+ base 3)
+          (fx+ base 4)
+          (fx+ base 5)
+          (fx+ base 6)
+          (fx+ base 7)))
+      (gt/gn "[
+L__l8a,w%a
+Vgf4[s%b%cs%b%ds%b%es%b%f]w__l8a,
+Vgf4[s%b%gs%b%hs%b%is%b%j]+w+w__l8a,W16]"
+        (list
+          addr-e
+          ra-name
+          base
+          (fx+ base 1)
+          (fx+ base 2)
+          (fx+ base 3)
+          (fx+ base 4)
+          (fx+ base 5)
+          (fx+ base 6)
+          (fx+ base 7)))))
 
   ;; Stores 8 contiguous elements from ra-name[base..base+7] to space ('global or 'shared) at addr-e.
   (def vt-store8 ((space sym) (bf16-p bool) (addr-e any) (ra-name str) (base i64)
                   (q0 str) (q1 str) (q2 str) (q3 str)) -> (list any)
     (if bf16-p
-      (list
-        (cg/c-set q0 'u32 (cg/c-pack-bf16x2 (cg/c-ra-get 'f32 ra-name base) (cg/c-ra-get 'f32 ra-name (fx+ base 1))))
-        (cg/c-set q1 'u32 (cg/c-pack-bf16x2 (cg/c-ra-get 'f32 ra-name (fx+ base 2)) (cg/c-ra-get 'f32 ra-name (fx+ base 3))))
-        (cg/c-set q2 'u32 (cg/c-pack-bf16x2 (cg/c-ra-get 'f32 ra-name (fx+ base 4)) (cg/c-ra-get 'f32 ra-name (fx+ base 5))))
-        (cg/c-set q3 'u32 (cg/c-pack-bf16x2 (cg/c-ra-get 'f32 ra-name (fx+ base 6)) (cg/c-ra-get 'f32 ra-name (fx+ base 7))))
-        (cg/c-stv space 'u32 4 addr-e (list (v-u32 q0) (v-u32 q1) (v-u32 q2) (v-u32 q3))))
+      (gt/gn "[
+S%auHgf%b%cgf%b%d
+S%euHgf%b%fgf%b%g
+S%huHgf%b%igf%b%j
+S%kuHgf%b%lgf%b%m
+Z%nu4%o[u%au%eu%hu%k]]"
+        (list
+          q0
+          ra-name
+          base
+          (fx+ base 1)
+          q1
+          (fx+ base 2)
+          (fx+ base 3)
+          q2
+          (fx+ base 4)
+          (fx+ base 5)
+          q3
+          (fx+ base 6)
+          (fx+ base 7)
+          space
+          addr-e))
       (let ((aty (if (eq space 'shared) 'u32 'u64))
             (lit16 (if (eq space 'shared) (u32-lit 16) (u64-lit 16))))
-        (list
-          (cg/c-let "__s8a" aty addr-e)
-          (cg/c-stv space 'f32 4 (cg/c-var aty "__s8a")
-                    (list (cg/c-ra-get 'f32 ra-name base) (cg/c-ra-get 'f32 ra-name (fx+ base 1))
-                          (cg/c-ra-get 'f32 ra-name (fx+ base 2)) (cg/c-ra-get 'f32 ra-name (fx+ base 3))))
-          (cg/c-stv space 'f32 4 (cg/c-binop aty 'add (cg/c-var aty "__s8a") lit16)
-                    (list (cg/c-ra-get 'f32 ra-name (fx+ base 4)) (cg/c-ra-get 'f32 ra-name (fx+ base 5))
-                          (cg/c-ra-get 'f32 ra-name (fx+ base 6)) (cg/c-ra-get 'f32 ra-name (fx+ base 7))))))))
+        (gt/gn "[
+L__s8a,%a%b
+Z%cf4v%a__s8a,[gf%d%egf%d%fgf%d%ggf%d%h]
+Z%cf4+%a+v%a__s8a,%i[gf%d%jgf%d%kgf%d%lgf%d%m]]"
+          (list
+            aty
+            addr-e
+            space
+            ra-name
+            base
+            (fx+ base 1)
+            (fx+ base 2)
+            (fx+ base 3)
+            lit16
+            (fx+ base 4)
+            (fx+ base 5)
+            (fx+ base 6)
+            (fx+ base 7))))))
 
   ;; Emits ViT [64][64] bf16 swizzled byte offset: row*128 + ((((col>>3) ^ (row&7)) << 4) | ((col&7) << 1)).
   (def vt-swz ((row-e any) (col-e any)) -> any
-    (u32-add (u32-shl row-e (u32-lit 7))
-             (u32-or (u32-shl (u32-xor (u32-shr col-e (u32-lit 3)) (u32-and row-e (u32-lit 7))) (u32-lit 4))
-                     (u32-shl (u32-and col-e (u32-lit 7)) (u32-lit 1)))))
+    (gt/g2 "+u++uL%aU7+uo+uL+u^+uR%bU3+u&%aU7U4+uL+u&%bU7U1" row-e col-e))
 
   ;; Stages 64x64 bf16 from packed rows (stride row-stride u16s) at base-e starting at row0-e into swizzled tile-e.
   (def vt-stage-tile ((tile-e any) (base-e any) (row0-e any) (row-stride i64)) -> (list any)
-    (append
-      (list
-        (cg/c-let "__st_t" 'u32 tile-e)
-        (cg/c-let "__st_b" 'u64 base-e)
-        (cg/c-let "__st_r0" 'u32 row0-e))
+    (gt/g4 "[
+L__st_t,u%a
+L__st_b,w%b
+L__st_r0,u%c*d]"
+      tile-e
+      base-e
+      row0-e
       (unroll-range 0 4
         (lambda (i)
-          (list
-            (cg/c-let "__st_p" 'u32 (u32-add (v-u32 "tid") (u32-lit (fx* 128 i))))
-            (cg/c-let "__st_r" 'u32 (u32-shr (v-u32 "__st_p") (u32-lit 3)))
-            (cg/c-let "__st_c" 'u32 (u32-shl (u32-and (v-u32 "__st_p") (u32-lit 7)) (u32-lit 3)))
-            (cg/c-let "__st_tok" 'u32 (u32-add (v-u32 "__st_r0") (v-u32 "__st_r")))
-            (cg/c-let "__st_ok" 'bool (cg/c-cmp 'lt 'u32 (v-u32 "__st_tok") (u32-lit 197)))
-            (cg/c-let "__st_roff" 'u64
-                      (cg/c-select 'u64 (v-bool "__st_ok")
-                                   (cg/c-mul-wide 'u64 'u32 (v-u32 "__st_tok") (u32-lit row-stride))
-                                   (u64-lit 0)))
-            (cg/c-let "__st_src" 'u64
-                      (ptr-off (v-u64 "__st_b") (u64-add (v-u64 "__st_roff") (u32-to-u64 (v-u32 "__st_c"))) 2))
-            (cg/c-cp-async 'cg 16
-                           (u32-add (v-u32 "__st_t") (vt-swz (v-u32 "__st_r") (v-u32 "__st_c")))
-                           (v-u64 "__st_src")
-                           (cg/c-select 'u32 (v-bool "__st_ok") (u32-lit 16) (u32-lit 0))))))))
+          (gt/g4 "[
+L__st_p,u+u+utid,U%a
+L__st_r,u+uRu__st_p,U3
+L__st_c,u+uL+u&u__st_p,U7U3
+L__st_tok,u+u+u__st_r0,u__st_r,
+L__st_ok,b={uu__st_tok,U197
+L__st_roff,wXwb__st_ok,mwuu__st_tok,U%bW0
+L__st_src,w%c
+~jc16+u+u__st_t,%dw__st_src,Xub__st_ok,U16U0]"
+            (fx* 128 i)
+            row-stride
+            (ptr-off (v-u64 "__st_b") (gt/g "+w+w__st_roff,Cwuu__st_c,") 2)
+            (vt-swz (v-u32 "__st_r") (v-u32 "__st_c")))))))
 
   ;; Computes gelu_tanh_f32(x-e) with IEEE tanhf and |x| > 10 saturation into dst-var.
   (def vt-gelu-tanh-stmts ((dst-var str) (x-e any)) -> (list any)
-    (list
-      (cg/c-let "__gx" 'f32 x-e)
-      (cg/c-if (cg/c-cmp 'gt 'f32 (cg/c-unop 'f32 'abs (v-f32 "__gx")) (f32-lit 10.0))
-        (list (cg/c-set dst-var 'f32 (cg/c-select 'f32 (cg/c-cmp 'gt 'f32 (v-f32 "__gx") (f32-lit 0.0))
-                                                  (v-f32 "__gx") (f32-lit 0.0))))
-        (list
-          (cg/c-let "__gt" 'f32 (f32-lit 0.0))
-          (cg/c-tanhf-ieee "__gt"
-                           (f32-mul (f32-lit 0.7978845608028654)
-                                    (f32-fma (f32-mul (f32-mul (f32-lit 0.044715) (v-f32 "__gx")) (v-f32 "__gx"))
-                                             (v-f32 "__gx") (v-f32 "__gx"))))
-          (cg/c-set dst-var 'f32 (f32-mul (f32-mul (f32-lit 0.5) (v-f32 "__gx"))
-                                          (f32-add (f32-lit 1.0) (v-f32 "__gt"))))))))
+    (gt/g3 "[
+L__gx,f%a
+?=}f!faf__gx,F$10,[
+S%bfXf=}ff__gx,F$0,f__gx,F$0,][
+L__gt,fF$0,%c
+S%bf+f.+f.F$0.5,f__gx,+f+F$1,f__gt,]]"
+      x-e
+      dst-var
+      (cg/c-tanhf-ieee "__gt"
+                       (gt/g "+f.F$0.7978845608028654,af+f.+f.F$0.044715,f__gx,f__gx,f__gx,f__gx,"))))
 
   ;; Computes dgelu_tanh_f32(x-e) with IEEE tanhf and |x| > 10 saturation into dst-var.
   (def vt-dgelu-tanh-stmts ((dst-var str) (x-e any)) -> (list any)
-    (list
-      (cg/c-let "__dx" 'f32 x-e)
-      (cg/c-if (cg/c-cmp 'gt 'f32 (cg/c-unop 'f32 'abs (v-f32 "__dx")) (f32-lit 10.0))
-        (list (cg/c-set dst-var 'f32 (cg/c-select 'f32 (cg/c-cmp 'gt 'f32 (v-f32 "__dx") (f32-lit 0.0))
-                                                  (f32-lit 1.0) (f32-lit 0.0))))
-        (list
-          (cg/c-let "__dx2" 'f32 (f32-mul (v-f32 "__dx") (v-f32 "__dx")))
-          (cg/c-let "__dt" 'f32 (f32-lit 0.0))
-          (cg/c-tanhf-ieee "__dt"
-                           (f32-mul (f32-lit 0.7978845608028654)
-                                    (f32-fma (f32-mul (f32-lit 0.044715) (v-f32 "__dx2"))
-                                             (v-f32 "__dx") (v-f32 "__dx"))))
-          (cg/c-let "__sech2" 'f32 (f32-fma (cg/c-unop 'f32 'neg (v-f32 "__dt")) (v-f32 "__dt") (f32-lit 1.0)))
-          (cg/c-let "__ddt" 'f32 (f32-mul (f32-lit 0.7978845608028654)
-                                          (f32-fma (f32-lit 0.134145) (v-f32 "__dx2") (f32-lit 1.0))))
-          (cg/c-set dst-var 'f32
-                    (f32-mul (f32-lit 0.5)
-                             (f32-add (f32-add (f32-lit 1.0) (v-f32 "__dt"))
-                                      (f32-mul (f32-mul (v-f32 "__dx") (v-f32 "__sech2")) (v-f32 "__ddt")))))))))
+    (gt/g3 "[
+L__dx,f%a
+?=}f!faf__dx,F$10,[
+S%bfXf=}ff__dx,F$0,F$1,F$0,][
+L__dx2,f+f.f__dx,f__dx,
+L__dt,fF$0,%c
+L__sech2,faf!fnf__dt,f__dt,F$1,
+L__ddt,f+f.F$0.7978845608028654,afF$0.134145,f__dx2,F$1,
+S%bf+f.F$0.5,+f++f+F$1,f__dt,+f.+f.f__dx,f__sech2,f__ddt,]]"
+      x-e
+      dst-var
+      (cg/c-tanhf-ieee "__dt"
+                       (gt/g "+f.F$0.7978845608028654,af+f.F$0.044715,f__dx2,f__dx,f__dx,"))))
 
   ;; Flattens a list of statement lists.
   (def flat-stmts ((xss (list any))) -> (list any)

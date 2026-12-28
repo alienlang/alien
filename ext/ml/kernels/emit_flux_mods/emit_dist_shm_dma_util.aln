@@ -5,6 +5,7 @@
 
 (module emit_dist_shm_dma_util
   (import ptx_emit_cabi :as cg)
+  (import emit_gir_table :as gt)
   (export vu vp vf vb lu lp lf au su ap sp mp dp af mf u64u
           decl-v4 decl-f8 stmts-bf16-unpack8 stmts-pack-bf16x8
           stmts-max-or-add stmts-add8 stmts-scale-lanes
@@ -32,15 +33,32 @@
 
   ;; Declares 4 scalar variables pfx0..pfx3 of type ty.
   (def decl-v4 ((pfx str) (ty sym) (init-e any)) -> (list any)
-    (list (cg/c-let (cat pfx "0") ty init-e) (cg/c-let (cat pfx "1") ty init-e)
-          (cg/c-let (cat pfx "2") ty init-e) (cg/c-let (cat pfx "3") ty init-e)))
+    (gt/gn "[
+L%a%b%c
+L%d%b%c
+L%e%b%c
+L%f%b%c]" (list (cat pfx "0") ty init-e (cat pfx "1") (cat pfx "2") (cat pfx "3"))))
 
   ;; Declares 8 f32 variables pfx0..pfx7 initialized to 0.0.
   (def decl-f8 ((pfx str)) -> (list any)
-    (list (cg/c-let (cat pfx "0") 'f32 (lf 0.0)) (cg/c-let (cat pfx "1") 'f32 (lf 0.0))
-          (cg/c-let (cat pfx "2") 'f32 (lf 0.0)) (cg/c-let (cat pfx "3") 'f32 (lf 0.0))
-          (cg/c-let (cat pfx "4") 'f32 (lf 0.0)) (cg/c-let (cat pfx "5") 'f32 (lf 0.0))
-          (cg/c-let (cat pfx "6") 'f32 (lf 0.0)) (cg/c-let (cat pfx "7") 'f32 (lf 0.0))))
+    (gt/gn "[
+L%afF$0,
+L%bfF$0,
+L%cfF$0,
+L%dfF$0,
+L%efF$0,
+L%ffF$0,
+L%gfF$0,
+L%hfF$0,]"
+      (list
+        (cat pfx "0")
+        (cat pfx "1")
+        (cat pfx "2")
+        (cat pfx "3")
+        (cat pfx "4")
+        (cat pfx "5")
+        (cat pfx "6")
+        (cat pfx "7"))))
 
   ;; Unpacks 4 packed bf16x2 u32 vars w<w0>..w<w0+3> into 8 f32 vars <dst>0..7.
   (def stmts-bf16-unpack8 ((w0 i64) (dst str) (k i64)) -> (list any)
@@ -49,469 +67,391 @@
       (let ((wk (vu (cat "w" (str (fx+ w0 k)))))
             (d0 (cat dst (str (fx* k 2))))
             (d1 (cat dst (str (fx+ (fx* k 2) 1)))))
-        (cons (cg/c-set d0 'f32 (cg/c-bf16x2-lo-f32 wk))
-              (cons (cg/c-set d1 'f32 (cg/c-bf16x2-hi-f32 wk))
-                    (stmts-bf16-unpack8 w0 dst (fx+ k 1)))))))
+        (gt/g4 "[
+S%afn%b
+S%cfo%b*d]" d0 wk d1 (stmts-bf16-unpack8 w0 dst (fx+ k 1))))))
 
   ;; Packs 8 f32 vars a0..a7 into 4 bf16x2 u32 vars w0..w3.
   (def stmts-pack-bf16x8 () -> (list any)
-    (list (cg/c-set "w0" 'u32 (cg/c-pack-bf16x2 (vf "a0") (vf "a1")))
-          (cg/c-set "w1" 'u32 (cg/c-pack-bf16x2 (vf "a2") (vf "a3")))
-          (cg/c-set "w2" 'u32 (cg/c-pack-bf16x2 (vf "a4") (vf "a5")))
-          (cg/c-set "w3" 'u32 (cg/c-pack-bf16x2 (vf "a6") (vf "a7")))))
+    (gt/g "[
+Sw0,uHfa0,fa1,
+Sw1,uHfa2,fa3,
+Sw2,uHfa4,fa5,
+Sw3,uHfa6,fa7,]"))
 
   ;; Accumulates b0..b(n-1) into a0..a(n-1) via max if max-p-e else add.
   (def stmts-max-or-add ((max-p-e any) (i i64) (n i64)) -> (list any)
     (if (fx>= i n)
       nil
       (let ((ak (cat "a" (str i))) (bk (cat "b" (str i))))
-        (cons (cg/c-set ak 'f32
-                (cg/c-select 'f32 max-p-e
-                  (cg/c-binop 'f32 'max (vf ak) (vf bk))
-                  (af (vf ak) (vf bk))))
-              (stmts-max-or-add max-p-e (fx+ i 1) n)))))
+        (gt/g4 "[
+S%afXf%b+fMf%af%c+f+f%af%c*d]" ak max-p-e bk (stmts-max-or-add max-p-e (fx+ i 1) n)))))
 
   ;; Adds b0..b7 into a0..a7.
   (def stmts-add8 ((i i64)) -> (list any)
     (if (fx>= i 8)
       nil
       (let ((ak (cat "a" (str i))) (bk (cat "b" (str i))))
-        (cons (cg/c-set ak 'f32 (af (vf ak) (vf bk))) (stmts-add8 (fx+ i 1))))))
+        (gt/g3 "[
+S%af+f+f%af%b*c]" ak bk (stmts-add8 (fx+ i 1))))))
 
   ;; Scales a0..a(n-1) by sc-e when avg-p-e holds.
   (def stmts-scale-lanes ((avg-p-e any) (sc-e any) (i i64) (n i64)) -> (list any)
     (if (fx>= i n)
       nil
       (let ((ak (cat "a" (str i))))
-        (cons (cg/c-set ak 'f32 (cg/c-select 'f32 avg-p-e (mf (vf ak) sc-e) (vf ak)))
-              (stmts-scale-lanes avg-p-e sc-e (fx+ i 1) n)))))
+        (gt/g4 "[
+S%afXf%b+f.f%a%cf%a*d]" ak avg-p-e sc-e (stmts-scale-lanes avg-p-e sc-e (fx+ i 1) n)))))
 
   ;; Computes zero-copy slot address zbase + (((u64(rk) << 1) + slot) << 20).
   (def zc-slot-addr ((rk-u32-e any)) -> any
-    (ap (vp "zbase")
-        (cg/c-binop 'u64 'shl (ap (cg/c-binop 'u64 'shl (u64u rk-u32-e) (lu 1)) (vp "slot")) (lu 20))))
+    (gt/g1 "Pwzbase,+wLP+wLCwu%aU1wslot,U20" rk-u32-e))
 
   ;; Fast spin on flag-ptr-e until >= need-e, throttling PCIe hab_p + globaltimer checks to every 256 polls
   ;; and delaying nanosleep.u32 64 backoff until 64 polls have elapsed.
   ;; Release-stores FAULT=1 to hab_p (overriding host STOP=2), sets sp_ab = t, dev_abort (seq+264) = 1, and s_abort = 1 on abort/timeout.
   (def stmts-zc-spin-peer ((flag-ptr-e any) (need-e any)) -> (list any)
-    (list
-      (cg/c-let "sp_go" 'bool (cg/c-lit 'bool t))
-      (cg/c-let "sp_cnt" 'u32 (lu 0))
-      (cg/c-while (vb "sp_go")
-        (list
-          (cg/c-let "fv" 'u64 (cg/c-ld 'u64 'global-acquire-sys flag-ptr-e))
-          (cg/c-if (cg/c-cmp 'ge 'u64 (vp "fv") need-e)
-            (list (cg/c-set "sp_go" 'bool (cg/c-lit 'bool nil)))
-            (list
-              (cg/c-set "sp_cnt" 'u32 (au (vu "sp_cnt") (lu 1)))
-              (cg/c-if (cg/c-cmp 'eq 'u32 (cg/c-binop 'u32 'bit-and (vu "sp_cnt") (lu 255)) (lu 0))
-                (list
-                  (cg/c-let "hab" 'u32 (cg/c-ld 'u32 'global-acquire-sys (vp "hab_p")))
-                  (cg/c-if (cg/c-cmp 'ne 'u32 (vu "hab") (lu 0))
-                    (list
-                      (cg/c-st 'global-release-sys 'u32 (vp "hab_p") (lu 1))
-                      (cg/c-st 'global-release-gpu 'u32 (ap (vp "seq") (lp 264)) (lu 1))
-                      (cg/c-st 'shared 'u32 (vu "sab_p") (lu 1))
-                      (cg/c-set "sp_ab" 'bool (cg/c-lit 'bool t))
-                      (cg/c-set "sp_go" 'bool (cg/c-lit 'bool nil)))
-                    (list
-                      (cg/c-if (cg/c-binop 'bool 'bit-and
-                                 (cg/c-cmp 'ne 'u64 (vp "tmo") (lp 0))
-                                 (cg/c-cmp 'ge 'u64 (sp (cg/c-globaltimer) (vp "sp_t0")) (vp "tmo")))
-                        (list
-                          (cg/c-st 'global-release-sys 'u32 (vp "hab_p") (lu 1))
-                          (cg/c-st 'global-release-gpu 'u32 (ap (vp "seq") (lp 264)) (lu 1))
-                          (cg/c-st 'shared 'u32 (vu "sab_p") (lu 1))
-                          (cg/c-set "sp_ab" 'bool (cg/c-lit 'bool t))
-                          (cg/c-set "sp_go" 'bool (cg/c-lit 'bool nil)))
-                        nil))))
-                nil)
-              (cg/c-if (cg/c-binop 'bool 'bit-and (vb "sp_go") (cg/c-cmp 'ge 'u32 (vu "sp_cnt") (lu 64)))
-                (list (cg/c-nanosleep (lu 64)))
-                nil)))))))
+    (gt/g3 "[
+Lsp_go,bKb^
+Lsp_cnt,uU0
+&bsp_go,[
+Lfv,wDw$w%a
+?=]wwfv,%b[
+Ssp_go,bKb_][
+Ssp_cnt,u+u+usp_cnt,U1
+?==u+u&usp_cnt,U255U0[
+Lhab,uDu$wwhab_p,
+?=#uuhab,U0[
+T$juwhab_p,U1
+T$CuPwseq,W264U1
+T@uusab_p,U1
+Ssp_ab,bKb^
+Ssp_go,bKb_][
+?+b&=#wwtmo,W0=]w+w-~Swsp_t0,wtmo,[
+T$juwhab_p,U1
+T$CuPwseq,W264U1
+T@uusab_p,U1
+Ssp_ab,bKb^
+Ssp_go,bKb_]_]]_
+?+b&bsp_go,=]uusp_cnt,U64[%c]_]]]" flag-ptr-e need-e (cg/c-nanosleep (lu 64))))
 
   ;; ZC Phase 0: thread-0 GPU-local dev_abort check + wait for zc_rank_dn[q] >= g - 2.
   (def stmts-zc-p0-wait () -> (list any)
-    (list
-      (cg/c-let "sab_p" 'u32 (cg/c-smem-base "s_abort"))
-      (cg/c-if (cg/c-cmp 'eq 'u32 (vu "tid") (lu 0))
-        (list
-          (cg/c-st 'shared 'u32 (vu "sab_p") (lu 0))
-          (cg/c-let "dab" 'u32 (cg/c-ld 'u32 'global-acquire-gpu (ap (vp "seq") (lp 264))))
-          (cg/c-if (cg/c-cmp 'ne 'u32 (vu "dab") (lu 0))
-            (list
-              (cg/c-st 'global-release-gpu 'u32 (ap (vp "seq") (lp 264)) (lu 1))
-              (cg/c-st 'shared 'u32 (vu "sab_p") (lu 1)))
-            (list
-              (cg/c-if (cg/c-cmp 'gt 'u64 (vp "g") (lp 2))
-                (list
-                  (cg/c-let "need0" 'u64 (sp (vp "g") (lp 2)))
-                  (cg/c-let "sp_t0" 'u64 (cg/c-globaltimer))
-                  (cg/c-let "hab_p" 'u64 (ap (vp "ctl") (lp 4096)))
-                  (cg/c-let "sp_ab" 'bool (cg/c-lit 'bool nil))
-                  (cg/c-let "q0" 'u32 (lu 0))
-                  (cg/c-while (cg/c-binop 'bool 'bit-and
-                                (cg/c-unop 'bool 'not (vb "sp_ab"))
-                                (cg/c-cmp 'lt 'u32 (vu "q0") (vu "world")))
-                    (list
-                      (cg/c-if (cg/c-cmp 'ne 'u32 (vu "q0") (vu "rank"))
-                        (cons
-                          (cg/c-let "fp0" 'u64 (ap (vp "ctl") (ap (cg/c-binop 'u64 'shl (u64u (vu "q0")) (lu 6)) (lp 20544))))
-                          (stmts-zc-spin-peer (vp "fp0") (vp "need0")))
-                        nil)
-                      (cg/c-set "q0" 'u32 (au (vu "q0") (lu 1))))))
-                nil))))
-        nil)
-      (cg/c-sync 0)
-      (cg/c-if (cg/c-cmp 'ne 'u32 (cg/c-ld 'u32 'shared (vu "sab_p")) (lu 0))
-        (list (cg/c-return)) nil)))
+    (gt/g1 "[
+Lsab_p,uzs_abort,
+?==uutid,U0[
+T@uusab_p,U0
+Ldab,uDu$DPwseq,W264
+?=#uudab,U0[
+T$CuPwseq,W264U1
+T@uusab_p,U1][
+?=}wwg,W2[
+Lneed0,w+w-wg,W2
+Lsp_t0,w~S
+Lhab_p,wPwctl,W4096
+Lsp_ab,bKb_
+Lq0,uU0
+&+b&!b!bsp_ab,={uuq0,uworld,[
+?=#uuq0,urank,[
+Lfp0,wPwctl,P+wLCwuuq0,U6W20544*a]_
+Sq0,u+u+uq0,U1]]_]]_
+B0
+?=#uDu@usab_p,U0[
+.]_]" (stmts-zc-spin-peer (vp "fp0") (vp "need0"))))
 
   ;; ZC Phase 2 per-CTA arrive + peer spin-wait for zc_ag / zc_red kernels.
   (def stmts-zc-p2-cta () -> (list any)
-    (list
-      (cg/c-if (cg/c-cmp 'eq 'u32 (vu "tid") (lu 0))
-        (list
-          (cg/c-let "c8" 'u32 (cg/c-binop 'u32 'shl (vu "cta") (lu 3)))
-          (cg/c-let "my_ap" 'u64
-            (ap (vp "ctl") (ap (cg/c-binop 'u64 'shl (u64u (au (vu "c8") (vu "rank"))) (lu 6)) (lp 4160))))
-          (cg/c-st 'global-release-sys 'u64 (vp "my_ap") (vp "g"))
-          (cg/c-let "sp_t0" 'u64 (cg/c-globaltimer))
-          (cg/c-let "hab_p" 'u64 (ap (vp "ctl") (lp 4096)))
-          (cg/c-let "sp_ab" 'bool (cg/c-lit 'bool nil))
-          (cg/c-let "q2" 'u32 (lu 0))
-          (cg/c-while (cg/c-binop 'bool 'bit-and
-                        (cg/c-unop 'bool 'not (vb "sp_ab"))
-                        (cg/c-cmp 'lt 'u32 (vu "q2") (vu "world")))
-            (list
-              (cg/c-if (cg/c-cmp 'ne 'u32 (vu "q2") (vu "rank"))
-                (cons
-                  (cg/c-let "fp2" 'u64
-                    (ap (vp "ctl") (ap (cg/c-binop 'u64 'shl (u64u (au (vu "c8") (vu "q2"))) (lu 6)) (lp 4160))))
-                  (stmts-zc-spin-peer (vp "fp2") (vp "g")))
-                nil)
-              (cg/c-set "q2" 'u32 (au (vu "q2") (lu 1))))))
-        nil)
-      (cg/c-sync 0)
-      (cg/c-if (cg/c-cmp 'ne 'u32 (cg/c-ld 'u32 'shared (vu "sab_p")) (lu 0))
-        (list (cg/c-return)) nil)))
+    (gt/g1 "[
+?==uutid,U0[
+Lc8,u+uLucta,U3
+Lmy_ap,wPwctl,P+wLCwu+u+uc8,urank,U6W4160
+T$jwwmy_ap,wg,
+Lsp_t0,w~S
+Lhab_p,wPwctl,W4096
+Lsp_ab,bKb_
+Lq2,uU0
+&+b&!b!bsp_ab,={uuq2,uworld,[
+?=#uuq2,urank,[
+Lfp2,wPwctl,P+wLCwu+u+uc8,uq2,U6W4160*a]_
+Sq2,u+u+uq2,U1]]_
+B0
+?=#uDu@usab_p,U0[
+.]_]" (stmts-zc-spin-peer (vp "fp2") (vp "g"))))
 
   ;; ZC last-CTA completion epilogue advancing zc_seq and publishing zc_rank_dn[rank].
   (def stmts-zc-last-cta-done () -> (list any)
-    (list
-      (cg/c-sync 0)
-      (cg/c-if (cg/c-cmp 'eq 'u32 (vu "tid") (lu 0))
-        (list
-          (cg/c-let "cnt_p" 'u64 (ap (ap (vp "seq") (lp 256)) (cg/c-binop 'u64 'shl (vp "slot") (lu 2))))
-          (cg/c-let "old_c" 'u32 (lu 0))
-          (cg/c-atom "old_c" 'acq-rel-gpu-global 'add 'u32 (vp "cnt_p") (lu 1))
-          (cg/c-if (cg/c-cmp 'eq 'u32 (vu "old_c") (su (cg/c-coord 'gdim-x) (lu 1)))
-            (list
-              (cg/c-st 'global 'u32 (vp "cnt_p") (lu 0))
-              (cg/c-st 'global 'u64 (vp "seq") (vp "g"))
-              (cg/c-let "dn_p" 'u64 (ap (vp "ctl") (ap (cg/c-binop 'u64 'shl (u64u (vu "rank")) (lu 6)) (lp 20544))))
-              (cg/c-st 'global-release-sys 'u64 (vp "dn_p") (vp "g")))
-            nil))
-        nil)))
+    (gt/g "[
+B0
+?==uutid,U0[
+Lcnt_p,wPPwseq,W256+wLwslot,U2
+Lold_c,uU0
+~b'old_c,$9+uwcnt_p,U1
+?==uuold_c,+u-xVU1[
+Tguwcnt_p,U0
+Tgwwseq,wg,
+Ldn_p,wPwctl,P+wLCwuurank,U6W20544
+T$jwwdn_p,wg,]_]_]"))
 
   ;; Computes CTA vector slice range [v_st, v_en) = bid*nv/nctas .. (bid+1)*nv/nctas.
   (def stmts-zc-cta-range ((nv-e any)) -> (list any)
-    (list
-      (cg/c-let "ncta_u" 'u32 (cg/c-coord 'gdim-x))
-      (cg/c-let "ncta64" 'u64 (u64u (vu "ncta_u")))
-      (cg/c-let "cta64" 'u64 (u64u (vu "cta")))
-      (cg/c-let "v_st" 'u64 (dp (mp (vp "cta64") nv-e) (vp "ncta64")))
-      (cg/c-let "v_en" 'u64 (dp (mp (ap (vp "cta64") (lp 1)) nv-e) (vp "ncta64")))))
+    (gt/g1 "[
+Lncta_u,uxV
+Lncta64,wCwuuncta_u,
+Lcta64,wCwuucta,
+Lv_st,w+w/+w.wcta64,%awncta64,
+Lv_en,w+w/+w.Pwcta64,W1%awncta64,]" nv-e))
 
   ;; 2x-unrolled strided 16-byte vector copy loop over [v_st, v_en) from src-e to dst-e using w0..w7.
   (def stmts-zc-v4-copy ((src-e any) (dst-e any)) -> (list any)
-    (list
-      (cg/c-let "ci" 'u64 (ap (vp "v_st") (u64u (vu "tid"))))
-      (cg/c-while (cg/c-cmp 'lt 'u64 (ap (vp "ci") (lp 256)) (vp "v_en"))
-        (list
-          (cg/c-let "bo0" 'u64 (cg/c-binop 'u64 'shl (vp "ci") (lu 4)))
-          (cg/c-let "bo1" 'u64 (cg/c-binop 'u64 'shl (ap (vp "ci") (lp 256)) (lu 4)))
-          (cg/c-ldv 'global 'u32 4 '("w0" "w1" "w2" "w3") (ap src-e (vp "bo0")))
-          (cg/c-ldv 'global 'u32 4 '("w4" "w5" "w6" "w7") (ap src-e (vp "bo1")))
-          (cg/c-stv 'global 'u32 4 (ap dst-e (vp "bo0")) (list (vu "w0") (vu "w1") (vu "w2") (vu "w3")))
-          (cg/c-stv 'global 'u32 4 (ap dst-e (vp "bo1")) (list (vu "w4") (vu "w5") (vu "w6") (vu "w7")))
-          (cg/c-set "ci" 'u64 (ap (vp "ci") (lp 512)))))
-      (cg/c-if (cg/c-cmp 'lt 'u64 (vp "ci") (vp "v_en"))
-        (list
-          (cg/c-let "bo" 'u64 (cg/c-binop 'u64 'shl (vp "ci") (lu 4)))
-          (cg/c-ldv 'global 'u32 4 '("w0" "w1" "w2" "w3") (ap src-e (vp "bo")))
-          (cg/c-stv 'global 'u32 4 (ap dst-e (vp "bo")) (list (vu "w0") (vu "w1") (vu "w2") (vu "w3"))))
-        nil)))
+    (gt/g4 "[
+Lci,wPwv_st,Cwuutid,
+&={wPwci,W256wv_en,[
+Lbo0,w+wLwci,U4
+Lbo1,w+wLPwci,W256U4
+Vgu4%aP%bwbo0,
+Vgu4%cP%bwbo1,
+Zgu4P%dwbo0,[uw0,uw1,uw2,uw3,]
+Zgu4P%dwbo1,[uw4,uw5,uw6,uw7,]
+Sci,wPwci,W512]
+?={wwci,wv_en,[
+Lbo,w+wLwci,U4
+Vgu4%aP%bwbo,
+Zgu4P%dwbo,[uw0,uw1,uw2,uw3,]]_]" '("w0" "w1" "w2" "w3") src-e '("w4" "w5" "w6" "w7") dst-e))
 
   ;; BF16-rounded rank 0..W-1 sum + optional residual add into a0..a7 at byte offset bo-e.
   (def- stmts-rn-q-reduce ((bo-e any)) -> (list any)
-    (append
+    (gt/gn "[
+?bis_w2,[
+Vgu4%aPwr0_p,%b
+Vgu4%cPwr1_p,%b*d*e*f][
+@rq,uU0uworld,U1[
+Lqp,wPXw==uurq,urank,win,%g%b
+Vgu4%cwqp,*e
+?==uurq,U0[
+Sa0,ffb0,
+Sa1,ffb1,
+Sa2,ffb2,
+Sa3,ffb3,
+Sa4,ffb4,
+Sa5,ffb5,
+Sa6,ffb6,
+Sa7,ffb7,]%f]]*h*d
+?bhas_res,[
+Vgu4%cPwres,%b*e*f]_]"
       (list
-        (cg/c-if (vb "is_w2")
-          (append
-            (list
-              (cg/c-ldv 'global 'u32 4 '("w0" "w1" "w2" "w3") (ap (vp "r0_p") bo-e))
-              (cg/c-ldv 'global 'u32 4 '("w4" "w5" "w6" "w7") (ap (vp "r1_p") bo-e)))
-            (stmts-bf16-unpack8 0 "a" 0)
-            (stmts-bf16-unpack8 4 "b" 0)
-            (stmts-add8 0))
-          (list
-            (cg/c-for "rq" 'u32 (lu 0) (vu "world") (lu 1)
-              (append
-                (list
-                  (cg/c-let "qp" 'u64
-                    (ap (cg/c-select 'u64 (cg/c-cmp 'eq 'u32 (vu "rq") (vu "rank")) (vp "in") (zc-slot-addr (vu "rq")))
-                        bo-e))
-                  (cg/c-ldv 'global 'u32 4 '("w4" "w5" "w6" "w7") (vp "qp")))
-                (stmts-bf16-unpack8 4 "b" 0)
-                (list
-                  (cg/c-if (cg/c-cmp 'eq 'u32 (vu "rq") (lu 0))
-                    (list (cg/c-set "a0" 'f32 (vf "b0")) (cg/c-set "a1" 'f32 (vf "b1"))
-                          (cg/c-set "a2" 'f32 (vf "b2")) (cg/c-set "a3" 'f32 (vf "b3"))
-                          (cg/c-set "a4" 'f32 (vf "b4")) (cg/c-set "a5" 'f32 (vf "b5"))
-                          (cg/c-set "a6" 'f32 (vf "b6")) (cg/c-set "a7" 'f32 (vf "b7")))
-                    (stmts-add8 0))))))))
-      (stmts-pack-bf16x8)
-      (stmts-bf16-unpack8 0 "a" 0)
-      (list
-        (cg/c-if (vb "has_res")
-          (append
-            (list (cg/c-ldv 'global 'u32 4 '("w4" "w5" "w6" "w7") (ap (vp "res") bo-e)))
-            (stmts-bf16-unpack8 4 "b" 0)
-            (stmts-add8 0))
-          nil))))
+        '("w0" "w1" "w2" "w3")
+        bo-e
+        '("w4" "w5" "w6" "w7")
+        (stmts-bf16-unpack8 0 "a" 0)
+        (stmts-bf16-unpack8 4 "b" 0)
+        (stmts-add8 0)
+        (zc-slot-addr (vu "rq"))
+        (stmts-pack-bf16x8))))
 
   ;; 8-lane sum-of-squares FMA accumulation into ss.
   (def- stmts-ss-fma8 ((k i64)) -> (list any)
     (if (fx>= k 8)
       nil
       (let ((ak (vf (cat "a" (str k)))))
-        (cons (cg/c-set "ss" 'f32 (cg/c-fma 'f32 ak ak (vf "ss"))) (stmts-ss-fma8 (fx+ k 1))))))
+        (gt/g2 "[
+Sss,faf%a%afss,*b]" ak (stmts-ss-fma8 (fx+ k 1))))))
 
   ;; 256-thread warp-butterfly RMS reduction (ss -> inv_rms in inv).
   (def- stmts-warp-rms-red ((cols-e any)) -> (list any)
-    (list
-      (cg/c-warp-sum-f32 "ss")
-      (cg/c-let "lane" 'u32 (cg/c-binop 'u32 'bit-and (vu "tid") (lu 31)))
-      (cg/c-let "wid" 'u32 (cg/c-binop 'u32 'shr (vu "tid") (lu 5)))
-      (cg/c-let "sw_p" 'u32 (cg/c-smem-base "s_warp"))
-      (cg/c-if (cg/c-cmp 'eq 'u32 (vu "lane") (lu 0))
-        (list (cg/c-st 'shared 'f32 (au (vu "sw_p") (cg/c-binop 'u32 'shl (vu "wid") (lu 2))) (vf "ss")))
-        nil)
-      (cg/c-sync 0)
-      (cg/c-let "si_p" 'u32 (cg/c-smem-base "s_inv"))
-      (cg/c-if (cg/c-cmp 'eq 'u32 (vu "tid") (lu 0))
-        (list
-          (cg/c-let "s_tot" 'f32 (cg/c-ld 'f32 'shared (vu "sw_p")))
-          (cg/c-set "s_tot" 'f32 (af (vf "s_tot") (cg/c-ld 'f32 'shared (au (vu "sw_p") (lu 4)))))
-          (cg/c-set "s_tot" 'f32 (af (vf "s_tot") (cg/c-ld 'f32 'shared (au (vu "sw_p") (lu 8)))))
-          (cg/c-set "s_tot" 'f32 (af (vf "s_tot") (cg/c-ld 'f32 'shared (au (vu "sw_p") (lu 12)))))
-          (cg/c-set "s_tot" 'f32 (af (vf "s_tot") (cg/c-ld 'f32 'shared (au (vu "sw_p") (lu 16)))))
-          (cg/c-set "s_tot" 'f32 (af (vf "s_tot") (cg/c-ld 'f32 'shared (au (vu "sw_p") (lu 20)))))
-          (cg/c-set "s_tot" 'f32 (af (vf "s_tot") (cg/c-ld 'f32 'shared (au (vu "sw_p") (lu 24)))))
-          (cg/c-set "s_tot" 'f32 (af (vf "s_tot") (cg/c-ld 'f32 'shared (au (vu "sw_p") (lu 28)))))
-          (cg/c-let "ms" 'f32 (af (cg/c-binop 'f32 'div (vf "s_tot") (cg/c-cast 'f32 'u64 cols-e)) (vf "eps")))
-          (cg/c-st 'shared 'f32 (vu "si_p") (cg/c-math 'rcp-rn (cg/c-math 'sqrt-rn (vf "ms")))))
-        nil)
-      (cg/c-sync 0)
-      (cg/c-let "inv" 'f32 (cg/c-ld 'f32 'shared (vu "si_p")))))
+    (gt/g1 "[
+Gss,
+Llane,u+u&utid,U31
+Lwid,u+uRutid,U5
+Lsw_p,uzs_warp,
+?==uulane,U0[
+T@f+u+usw_p,+uLuwid,U2fss,]_
+B0
+Lsi_p,uzs_inv,
+?==uutid,U0[
+Ls_tot,fDf@usw_p,
+Ss_tot,f+f+fs_tot,Df@+u+usw_p,U4
+Ss_tot,f+f+fs_tot,Df@+u+usw_p,U8
+Ss_tot,f+f+fs_tot,Df@+u+usw_p,U12
+Ss_tot,f+f+fs_tot,Df@+u+usw_p,U16
+Ss_tot,f+f+fs_tot,Df@+u+usw_p,U20
+Ss_tot,f+f+fs_tot,Df@+u+usw_p,U24
+Ss_tot,f+f+fs_tot,Df@+u+usw_p,U28
+Lms,f+f++f/fs_tot,Cfw%afeps,
+T@fusi_p,M1Mqfms,]_
+B0
+Linv,fDf@usi_p,]" cols-e))
 
   ;; 8-lane RMSNorm scale-by-inv-and-weight + BF16x8 pack into w0..w3.
   (def- stmts-rms-norm-pack8 ((k i64)) -> (list any)
     (if (fx>= k 8)
       (stmts-pack-bf16x8)
       (let ((ak (cat "a" (str k))) (bk (cat "b" (str k))))
-        (cons (cg/c-set ak 'f32 (mf (mf (vf ak) (vf "inv")) (vf bk)))
-              (stmts-rms-norm-pack8 (fx+ k 1))))))
+        (gt/g3 "[
+S%af+f.+f.f%afinv,f%b*c]" ak bk (stmts-rms-norm-pack8 (fx+ k 1))))))
 
   ;; Kernel 11: alien_dma_zc_ar_rmsnorm_bf16 (fused ZC AllReduce + Residual + RMSNorm).
   (def mk-zc-ar-rmsnorm () -> any
-    (let* ((ps (list (cg/cparam-ptr "in") (cg/cparam-ptr "res") (cg/cparam-ptr "w") (cg/cparam-ptr "out")
-                     (cg/cparam-ptr "ctl") (cg/cparam-ptr "zbase") (cg/cparam-ptr "seq")
-                     (cg/cparam-scalar "rows" 'u64) (cg/cparam-scalar "cols" 'u64)
-                     (cg/cparam-scalar "rank" 'u32) (cg/cparam-scalar "world" 'u32)
-                     (cg/cparam-scalar "eps" 'f32) (cg/cparam-scalar "tmo" 'u64)))
-           (sm (list (cg/csmem-static "s_abort" 4 4) (cg/csmem-static "s_warp" 4 32)
-                     (cg/csmem-static "s_inv" 4 4) (cg/csmem-static "s_row" 16 32768)))
+    (let* ((ps (gt/g "[kin,kres,kw,kout,kctl,kzbase,kseq,jrows,wjcols,wjrank,ujworld,ujeps,fjtmo,w]"))
+           (sm (gt/g "[Ys_abort,4,4Ys_warp,4,32Ys_inv,4,4Ys_row,16,32768]"))
            (p2-rank-arrive
-             (list
-               (cg/c-sync 0)
-               (cg/c-if (cg/c-cmp 'eq 'u32 (vu "tid") (lu 0))
-                 (list
-                   (cg/c-let "ar_cp" 'u64 (ap (vp "seq") (lp 272)))
-                   (cg/c-let "old_a" 'u32 (lu 0))
-                   (cg/c-atom "old_a" 'acq-rel-gpu 'add 'u32 (vp "ar_cp") (lu 1))
-                   (cg/c-if (cg/c-cmp 'eq 'u32 (vu "old_a") (su (vu "ncta_u") (lu 1)))
-                     (list
-                       (cg/c-st 'global 'u32 (vp "ar_cp") (lu 0))
-                       (cg/c-let "my_ap" 'u64 (ap (vp "ctl") (ap (cg/c-binop 'u64 'shl (u64u (vu "rank")) (lu 6)) (lp 4160))))
-                       (cg/c-st 'global-release-sys 'u64 (vp "my_ap") (vp "g")))
-                     nil)
-                   (cg/c-let "sp_t0" 'u64 (cg/c-globaltimer))
-                   (cg/c-let "hab_p" 'u64 (ap (vp "ctl") (lp 4096)))
-                   (cg/c-let "sp_ab" 'bool (cg/c-lit 'bool nil))
-                   (cg/c-let "q2" 'u32 (lu 0))
-                   (cg/c-while (cg/c-binop 'bool 'bit-and
-                                 (cg/c-unop 'bool 'not (vb "sp_ab"))
-                                 (cg/c-cmp 'lt 'u32 (vu "q2") (vu "world")))
-                     (append
-                       (list (cg/c-let "fp2" 'u64 (ap (vp "ctl") (ap (cg/c-binop 'u64 'shl (u64u (vu "q2")) (lu 6)) (lp 4160)))))
-                       (stmts-zc-spin-peer (vp "fp2") (vp "g"))
-                       (list (cg/c-set "q2" 'u32 (au (vu "q2") (lu 1)))))))
-                 nil)
-               (cg/c-sync 0)
-               (cg/c-if (cg/c-cmp 'ne 'u32 (cg/c-ld 'u32 'shared (vu "sab_p")) (lu 0))
-                 (list (cg/c-return)) nil)))
+             (gt/g1 "[
+B0
+?==uutid,U0[
+Lar_cp,wPwseq,W272
+Lold_a,uU0
+~b'old_a,$0+uwar_cp,U1
+?==uuold_a,+u-uncta_u,U1[
+Tguwar_cp,U0
+Lmy_ap,wPwctl,P+wLCwuurank,U6W4160
+T$jwwmy_ap,wg,]_
+Lsp_t0,w~S
+Lhab_p,wPwctl,W4096
+Lsp_ab,bKb_
+Lq2,uU0
+&+b&!b!bsp_ab,={uuq2,uworld,[
+Lfp2,wPwctl,P+wLCwuuq2,U6W4160*a
+Sq2,u+u+uq2,U1]]_
+B0
+?=#uDu@usab_p,U0[
+.]_]" (stmts-zc-spin-peer (vp "fp2") (vp "g"))))
            (row-loop
-             (cg/c-for "r_i" 'u64 (vp "cta64") (vp "rows") (vp "ncta64")
-               (append
-                 (list
-                   (cg/c-let "row_bo" 'u64 (mp (vp "r_i") (vp "row_b")))
-                   (cg/c-let "ss" 'f32 (lf 0.0))
-                   (cg/c-for "vi" 'u64 (u64u (vu "tid")) (vp "nv_row") (lp 256)
-                     (append
-                       (list (cg/c-let "rbo" 'u64 (ap (cg/c-binop 'u64 'shl (vp "vi") (lu 4)) (vp "row_bo"))))
-                       (stmts-rn-q-reduce (vp "rbo"))
-                       (stmts-ss-fma8 0)
-                       (list
-                         (cg/c-if (vb "cache_sm")
-                           (list
-                             (cg/c-let "sr_p" 'u32 (au (vu "srow_b") (cg/c-binop 'u32 'shl (cg/c-cast 'u32 'u64 (vp "vi")) (lu 5))))
-                             (cg/c-stv 'shared 'f32 4 (vu "sr_p") (list (vf "a0") (vf "a1") (vf "a2") (vf "a3")))
-                             (cg/c-stv 'shared 'f32 4 (au (vu "sr_p") (lu 16)) (list (vf "a4") (vf "a5") (vf "a6") (vf "a7"))))
-                           nil)))))
+             (gt/gn "@r_i,wwcta64,wrows,wncta64,[
+Lrow_bo,w+w.wr_i,wrow_b,
+Lss,fF$0,
+@vi,wCwuutid,wnv_row,W256[
+Lrbo,wP+wLwvi,U4wrow_bo,*a*b
+?bcache_sm,[
+Lsr_p,u+u+usrow_b,+uLCuwwvi,U5
+Z@f4usr_p,[fa0,fa1,fa2,fa3,]
+Z@f4+u+usr_p,U16[fa4,fa5,fa6,fa7,]]_]*c
+@vi2,wCwuutid,wnv_row,W256[
+Lcbo,w+wLwvi2,U4
+Lrbo2,wPwcbo,wrow_bo,
+?bcache_sm,[
+Lsr_p2,u+u+usrow_b,+uLCuwwvi2,U5
+V@f4%dusr_p2,
+V@f4%e+u+usr_p2,U16]%f
+VGu4%gPww,wcbo,*h*i
+Zgu4Pwout,wrbo2,[uw0,uw1,uw2,uw3,]]
+B0]"
+               (list
+                 (stmts-rn-q-reduce (vp "rbo"))
+                 (stmts-ss-fma8 0)
                  (stmts-warp-rms-red (vp "cols"))
-                 (list
-                   (cg/c-for "vi2" 'u64 (u64u (vu "tid")) (vp "nv_row") (lp 256)
-                     (append
-                       (list
-                         (cg/c-let "cbo" 'u64 (cg/c-binop 'u64 'shl (vp "vi2") (lu 4)))
-                         (cg/c-let "rbo2" 'u64 (ap (vp "cbo") (vp "row_bo")))
-                         (cg/c-if (vb "cache_sm")
-                           (list
-                             (cg/c-let "sr_p2" 'u32 (au (vu "srow_b") (cg/c-binop 'u32 'shl (cg/c-cast 'u32 'u64 (vp "vi2")) (lu 5))))
-                             (cg/c-ldv 'shared 'f32 4 '("a0" "a1" "a2" "a3") (vu "sr_p2"))
-                             (cg/c-ldv 'shared 'f32 4 '("a4" "a5" "a6" "a7") (au (vu "sr_p2") (lu 16))))
-                           (stmts-rn-q-reduce (vp "rbo2")))
-                         (cg/c-ldv 'global-nc 'u32 4 '("w4" "w5" "w6" "w7") (ap (vp "w") (vp "cbo"))))
-                       (stmts-bf16-unpack8 4 "b" 0)
-                       (stmts-rms-norm-pack8 0)
-                       (list (cg/c-stv 'global 'u32 4 (ap (vp "out") (vp "rbo2"))
-                                       (list (vu "w0") (vu "w1") (vu "w2") (vu "w3"))))))
-                   (cg/c-sync 0)))))
+                 '("a0" "a1" "a2" "a3")
+                 '("a4" "a5" "a6" "a7")
+                 (stmts-rn-q-reduce (vp "rbo2"))
+                 '("w4" "w5" "w6" "w7")
+                 (stmts-bf16-unpack8 4 "b" 0)
+                 (stmts-rms-norm-pack8 0))))
            (body
-             (append
+             (gt/gn "[
+Ltid,uxt
+Lcta,uxx
+Lg,wPDwgwseq,W1
+Lslot,w+w&wg,W1
+Lw0,uU0
+Lw1,uU0
+Lw2,uU0
+Lw3,uU0
+Lw4,uU0
+Lw5,uU0
+Lw6,uU0
+Lw7,uU0*a*b*c
+Lmy_sl,w%d
+Lnv_row,w+wRwcols,U3
+Lrow_b,w+wLwcols,U1*e*f*g
+Lhas_res,b=#wwres,W0
+Lcache_sm,b=[wwcols,W8192
+Lis_w2,b==uuworld,U2
+Lpeer_sl,w%h
+Lis_r0,b==uurank,U0
+Lr0_p,wXwbis_r0,win,wpeer_sl,
+Lr1_p,wXwbis_r0,wpeer_sl,win,
+Lsrow_b,uzs_row,%i*j]"
                (list
-                 (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
-                 (cg/c-let "cta" 'u32 (cg/c-coord 'bid-x))
-                 (cg/c-let "g" 'u64 (ap (cg/c-ld 'u64 'global (vp "seq")) (lp 1)))
-                 (cg/c-let "slot" 'u64 (cg/c-binop 'u64 'bit-and (vp "g") (lp 1))))
-               (decl-v4 "w" 'u32 (lu 0))
-               (list (cg/c-let "w4" 'u32 (lu 0)) (cg/c-let "w5" 'u32 (lu 0))
-                     (cg/c-let "w6" 'u32 (lu 0)) (cg/c-let "w7" 'u32 (lu 0)))
-               (decl-f8 "a") (decl-f8 "b")
-               (stmts-zc-p0-wait)
-               (list
-                 (cg/c-let "my_sl" 'u64 (zc-slot-addr (vu "rank")))
-                 (cg/c-let "nv_row" 'u64 (cg/c-binop 'u64 'shr (vp "cols") (lu 3)))
-                 (cg/c-let "row_b" 'u64 (cg/c-binop 'u64 'shl (vp "cols") (lu 1))))
-               (stmts-zc-cta-range (mp (vp "rows") (vp "nv_row")))
-               (stmts-zc-v4-copy (vp "in") (vp "my_sl"))
-               p2-rank-arrive
-               (list
-                 (cg/c-let "has_res" 'bool (cg/c-cmp 'ne 'u64 (vp "res") (lp 0)))
-                 (cg/c-let "cache_sm" 'bool (cg/c-cmp 'le 'u64 (vp "cols") (lp 8192)))
-                 (cg/c-let "is_w2" 'bool (cg/c-cmp 'eq 'u32 (vu "world") (lu 2)))
-                 (cg/c-let "peer_sl" 'u64 (zc-slot-addr (cg/c-binop 'u32 'bit-xor (vu "rank") (lu 1))))
-                 (cg/c-let "is_r0" 'bool (cg/c-cmp 'eq 'u32 (vu "rank") (lu 0)))
-                 (cg/c-let "r0_p" 'u64 (cg/c-select 'u64 (vb "is_r0") (vp "in") (vp "peer_sl")))
-                 (cg/c-let "r1_p" 'u64 (cg/c-select 'u64 (vb "is_r0") (vp "peer_sl") (vp "in")))
-                 (cg/c-let "srow_b" 'u32 (cg/c-smem-base "s_row"))
-                 row-loop)
-               (stmts-zc-last-cta-done))))
+                 (decl-f8 "a")
+                 (decl-f8 "b")
+                 (stmts-zc-p0-wait)
+                 (zc-slot-addr (vu "rank"))
+                 (stmts-zc-cta-range (gt/g "+w.wrows,wnv_row,"))
+                 (stmts-zc-v4-copy (vp "in") (vp "my_sl"))
+                 p2-rank-arrive
+                 (zc-slot-addr (gt/g "+u^urank,U1"))
+                 row-loop
+                 (stmts-zc-last-cta-done)))))
       (cg/make-cabikernel "alien_dma_zc_ar_rmsnorm_bf16" ps nil nil sm body)))
 
   ;; Kernel 12: alien_dma_rmsnorm_bf16 (standalone single-GPU BF16 optional-Residual + RMSNorm fallback).
   (def mk-rmsnorm-fb () -> any
-    (let* ((ps (list (cg/cparam-ptr "in") (cg/cparam-ptr "res") (cg/cparam-ptr "w") (cg/cparam-ptr "out")
-                     (cg/cparam-scalar "rows" 'u64) (cg/cparam-scalar "cols" 'u64)
-                     (cg/cparam-scalar "eps" 'f32)
-                     (cg/cparam-ptr "abort") (cg/cparam-scalar "abort_exp" 'u32)))
-           (sm (list (cg/csmem-static "s_warp" 4 32) (cg/csmem-static "s_inv" 4 4)
-                     (cg/csmem-static "s_fb_ab" 4 4) (cg/csmem-static "s_row" 16 32768)))
+    (let* ((ps (gt/g "[kin,kres,kw,kout,jrows,wjcols,wjeps,fkabort,jabort_exp,u]"))
+           (sm (gt/g "[Ys_warp,4,32Ys_inv,4,4Ys_fb_ab,4,4Ys_row,16,32768]"))
            (load-in-res
              (lambda ((rbo-e any)) -> (list any)
-               (append
-                 (list (cg/c-ldv 'global 'u32 4 '("w0" "w1" "w2" "w3") (ap (vp "in") rbo-e)))
-                 (stmts-bf16-unpack8 0 "a" 0)
+               (gt/gn "[
+Vgu4%aPwin,%b*c
+?bhas_res,[
+Vgu4%dPwres,%b*e*f]_]"
                  (list
-                   (cg/c-if (vb "has_res")
-                     (append
-                       (list (cg/c-ldv 'global 'u32 4 '("w4" "w5" "w6" "w7") (ap (vp "res") rbo-e)))
-                       (stmts-bf16-unpack8 4 "b" 0)
-                       (stmts-add8 0))
-                     nil)))))
+                   '("w0" "w1" "w2" "w3")
+                   rbo-e
+                   (stmts-bf16-unpack8 0 "a" 0)
+                   '("w4" "w5" "w6" "w7")
+                   (stmts-bf16-unpack8 4 "b" 0)
+                   (stmts-add8 0)))))
            (body
-             (append
+             (gt/gn "[
+Ltid,uxt
+?=#wwabort,W0[
+Lsfb_p,uzs_fb_ab,
+?==uutid,U0[
+Labv,uDu$wwabort,
+T@uusfb_p,Xu=#uuabv,uabort_exp,U1U0]_
+B0
+?=#uDu@usfb_p,U0[
+.]_]_
+Lnv_row,w+wRwcols,U3
+Lrow_b,w+wLwcols,U1
+Lhas_res,b=#wwres,W0
+Lcache_sm,b=[wwcols,W8192
+Lsrow_b,uzs_row,
+Lw0,uU0
+Lw1,uU0
+Lw2,uU0
+Lw3,uU0
+Lw4,uU0
+Lw5,uU0
+Lw6,uU0
+Lw7,uU0*a*b
+@r_i,wCwuxxwrows,CwuxV[
+Lrow_bo,w+w.wr_i,wrow_b,
+Lss,fF$0,
+@vi,wCwuutid,wnv_row,W256[
+Lrbo,wP+wLwvi,U4wrow_bo,*c*d
+?bcache_sm,[
+Lsr_p,u+u+usrow_b,+uLCuwwvi,U5
+Z@f4usr_p,[fa0,fa1,fa2,fa3,]
+Z@f4+u+usr_p,U16[fa4,fa5,fa6,fa7,]]_]*e
+@vi2,wCwuutid,wnv_row,W256[
+Lcbo,w+wLwvi2,U4
+Lrbo2,wPwcbo,wrow_bo,
+?bcache_sm,[
+Lsr_p2,u+u+usrow_b,+uLCuwwvi2,U5
+V@f4%fusr_p2,
+V@f4%g+u+usr_p2,U16]%h
+VGu4%iPww,wcbo,*j*k
+Zgu4Pwout,wrbo2,[uw0,uw1,uw2,uw3,]]
+B0]]"
                (list
-                 (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
-                 (cg/c-if (cg/c-cmp 'ne 'u64 (vp "abort") (lp 0))
-                   (list
-                     (cg/c-let "sfb_p" 'u32 (cg/c-smem-base "s_fb_ab"))
-                     (cg/c-if (cg/c-cmp 'eq 'u32 (vu "tid") (lu 0))
-                       (list
-                         (cg/c-let "abv" 'u32 (cg/c-ld 'u32 'global-acquire-sys (vp "abort")))
-                         (cg/c-st 'shared 'u32 (vu "sfb_p")
-                           (cg/c-select 'u32 (cg/c-cmp 'ne 'u32 (vu "abv") (vu "abort_exp")) (lu 1) (lu 0))))
-                       nil)
-                     (cg/c-sync 0)
-                     (cg/c-if (cg/c-cmp 'ne 'u32 (cg/c-ld 'u32 'shared (vu "sfb_p")) (lu 0))
-                       (list (cg/c-return)) nil))
-                   nil)
-                 (cg/c-let "nv_row" 'u64 (cg/c-binop 'u64 'shr (vp "cols") (lu 3)))
-                 (cg/c-let "row_b" 'u64 (cg/c-binop 'u64 'shl (vp "cols") (lu 1)))
-                 (cg/c-let "has_res" 'bool (cg/c-cmp 'ne 'u64 (vp "res") (lp 0)))
-                 (cg/c-let "cache_sm" 'bool (cg/c-cmp 'le 'u64 (vp "cols") (lp 8192)))
-                 (cg/c-let "srow_b" 'u32 (cg/c-smem-base "s_row")))
-               (decl-v4 "w" 'u32 (lu 0))
-               (list (cg/c-let "w4" 'u32 (lu 0)) (cg/c-let "w5" 'u32 (lu 0))
-                     (cg/c-let "w6" 'u32 (lu 0)) (cg/c-let "w7" 'u32 (lu 0)))
-               (decl-f8 "a") (decl-f8 "b")
-               (list
-                 (cg/c-for "r_i" 'u64 (u64u (cg/c-coord 'bid-x)) (vp "rows") (u64u (cg/c-coord 'gdim-x))
-                   (append
-                     (list
-                       (cg/c-let "row_bo" 'u64 (mp (vp "r_i") (vp "row_b")))
-                       (cg/c-let "ss" 'f32 (lf 0.0))
-                       (cg/c-for "vi" 'u64 (u64u (vu "tid")) (vp "nv_row") (lp 256)
-                         (append
-                           (list (cg/c-let "rbo" 'u64 (ap (cg/c-binop 'u64 'shl (vp "vi") (lu 4)) (vp "row_bo"))))
-                           (funcall load-in-res (vp "rbo"))
-                           (stmts-ss-fma8 0)
-                           (list
-                             (cg/c-if (vb "cache_sm")
-                               (list
-                                 (cg/c-let "sr_p" 'u32 (au (vu "srow_b") (cg/c-binop 'u32 'shl (cg/c-cast 'u32 'u64 (vp "vi")) (lu 5))))
-                                 (cg/c-stv 'shared 'f32 4 (vu "sr_p") (list (vf "a0") (vf "a1") (vf "a2") (vf "a3")))
-                                 (cg/c-stv 'shared 'f32 4 (au (vu "sr_p") (lu 16)) (list (vf "a4") (vf "a5") (vf "a6") (vf "a7"))))
-                               nil)))))
-                     (stmts-warp-rms-red (vp "cols"))
-                     (list
-                       (cg/c-for "vi2" 'u64 (u64u (vu "tid")) (vp "nv_row") (lp 256)
-                         (append
-                           (list
-                             (cg/c-let "cbo" 'u64 (cg/c-binop 'u64 'shl (vp "vi2") (lu 4)))
-                             (cg/c-let "rbo2" 'u64 (ap (vp "cbo") (vp "row_bo")))
-                             (cg/c-if (vb "cache_sm")
-                               (list
-                                 (cg/c-let "sr_p2" 'u32 (au (vu "srow_b") (cg/c-binop 'u32 'shl (cg/c-cast 'u32 'u64 (vp "vi2")) (lu 5))))
-                                 (cg/c-ldv 'shared 'f32 4 '("a0" "a1" "a2" "a3") (vu "sr_p2"))
-                                 (cg/c-ldv 'shared 'f32 4 '("a4" "a5" "a6" "a7") (au (vu "sr_p2") (lu 16))))
-                               (funcall load-in-res (vp "rbo2")))
-                             (cg/c-ldv 'global-nc 'u32 4 '("w4" "w5" "w6" "w7") (ap (vp "w") (vp "cbo"))))
-                           (stmts-bf16-unpack8 4 "b" 0)
-                           (stmts-rms-norm-pack8 0)
-                           (list (cg/c-stv 'global 'u32 4 (ap (vp "out") (vp "rbo2"))
-                                           (list (vu "w0") (vu "w1") (vu "w2") (vu "w3"))))))
-                       (cg/c-sync 0))))))))
+                 (decl-f8 "a")
+                 (decl-f8 "b")
+                 (funcall load-in-res (vp "rbo"))
+                 (stmts-ss-fma8 0)
+                 (stmts-warp-rms-red (vp "cols"))
+                 '("a0" "a1" "a2" "a3")
+                 '("a4" "a5" "a6" "a7")
+                 (funcall load-in-res (vp "rbo2"))
+                 '("w4" "w5" "w6" "w7")
+                 (stmts-bf16-unpack8 4 "b" 0)
+                 (stmts-rms-norm-pack8 0)))))
       (cg/make-cabikernel "alien_dma_rmsnorm_bf16" ps nil nil sm body))))

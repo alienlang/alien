@@ -6,6 +6,7 @@
 
 (module emit_ann_util
   (import ptx_emit_cabi :as cg)
+  (import emit_gir_table :as gt)
   (export u32-lit i32-lit u64-lit f32-lit
           v-u32 v-i32 v-u64 v-f32 v-u16 v-bool
           u32-add u32-sub u32-mul u32-div u32-rem u32-and u32-or u32-xor u32-shl u32-shr
@@ -103,7 +104,7 @@
   ;; Emits f32 fused multiply-add (a * b + c).
   (def f32-fma ((a any) (b any) (c any)) -> any (cg/c-fma 'f32 a b c))
   ;; Emits ordered f32 max matching CUDA (a >= b) ? a : b.
-  (def f32-max ((a any) (b any)) -> any (cg/c-select 'f32 (cg/c-cmp 'ge 'f32 a b) a b))
+  (def f32-max ((a any) (b any)) -> any (gt/g2 "Xf=]f%a%b%a%b" a b))
   ;; Emits f32 absolute value.
   (def f32-abs ((a any)) -> any (cg/c-unop 'f32 'abs a))
 
@@ -124,21 +125,21 @@
   (def ptr-off ((base any) (idx-u64 any) (elem-bytes i64)) -> any
     (cond
       ((fx= elem-bytes 1) (u64-add base idx-u64))
-      ((fx= elem-bytes 2) (u64-add base (u64-shl idx-u64 (u32-lit 1))))
-      ((fx= elem-bytes 4) (u64-add base (u64-shl idx-u64 (u32-lit 2))))
-      ((fx= elem-bytes 8) (u64-add base (u64-shl idx-u64 (u32-lit 3))))
-      ((fx= elem-bytes 16) (u64-add base (u64-shl idx-u64 (u32-lit 4))))
-      (t (u64-add base (u64-mul idx-u64 (u64-lit elem-bytes))))))
+      ((fx= elem-bytes 2) (gt/g2 "+w+%a+wL%bU1" base idx-u64))
+      ((fx= elem-bytes 4) (gt/g2 "+w+%a+wL%bU2" base idx-u64))
+      ((fx= elem-bytes 8) (gt/g2 "+w+%a+wL%bU3" base idx-u64))
+      ((fx= elem-bytes 16) (gt/g2 "+w+%a+wL%bU4" base idx-u64))
+      (t (gt/g3 "+w+%a+w.%bW%c" base idx-u64 elem-bytes))))
 
   ;; Computes shared-memory byte address base + idx * elem-bytes.
   (def smem-off ((base any) (idx-u32 any) (elem-bytes i64)) -> any
     (cond
       ((fx= elem-bytes 1) (u32-add base idx-u32))
-      ((fx= elem-bytes 2) (u32-add base (u32-shl idx-u32 (u32-lit 1))))
-      ((fx= elem-bytes 4) (u32-add base (u32-shl idx-u32 (u32-lit 2))))
-      ((fx= elem-bytes 8) (u32-add base (u32-shl idx-u32 (u32-lit 3))))
-      ((fx= elem-bytes 16) (u32-add base (u32-shl idx-u32 (u32-lit 4))))
-      (t (u32-add base (u32-mul idx-u32 (u32-lit elem-bytes))))))
+      ((fx= elem-bytes 2) (gt/g2 "+u+%a+uL%bU1" base idx-u32))
+      ((fx= elem-bytes 4) (gt/g2 "+u+%a+uL%bU2" base idx-u32))
+      ((fx= elem-bytes 8) (gt/g2 "+u+%a+uL%bU3" base idx-u32))
+      ((fx= elem-bytes 16) (gt/g2 "+u+%a+uL%bU4" base idx-u32))
+      (t (gt/g3 "+u+%a+u.%bU%c" base idx-u32 elem-bytes))))
 
   ;; Flattens a list of statement lists into one flat list.
   (def- flat-go ((xss (list any)) (acc (list any))) -> (list any)
@@ -164,27 +165,23 @@
 
   ;; Returns f32 -infinity (0xff800000).
   (def neg-inf-f32 () -> any
-    (cg/c-bitcast 'f32 'u32 (u32-lit 4286578688)))
+    (gt/g "cfuU4286578688"))
 
   ;; Sanitizes NaN scores to -inf while preserving all finite and infinite values.
   (def ann-sanitize-score ((v any)) -> any
-    (cg/c-select 'f32 (cg/c-cmp 'eq 'f32 v v) v (neg-inf-f32)))
+    (gt/g1 "Xf==f%a%a%acfuU4286578688" v))
 
   ;; Returns true iff (va, ia) ranks strictly ahead of (vb, ib): va > vb or (va == vb and ia < ib).
   (def ann-better-expr ((va any) (ia any) (vb any) (ib any)) -> any
-    (cg/c-binop 'bool 'bit-or
-                (cg/c-cmp 'gt 'f32 va vb)
-                (cg/c-binop 'bool 'bit-and
-                            (cg/c-cmp 'eq 'f32 va vb)
-                            (cg/c-cmp 'lt 'i32 ia ib))))
+    (gt/g4 "+bo=}f%a%b+b&==f%a%b={i%c%d" va vb ia ib))
 
   ;; Computes fast base-e exp via ex2.approx.f32(x * log2(e)).
   (def ann-expf ((x any)) -> any
-    (cg/c-math 'ex2-approx (f32-mul x (f32-lit 1.4426950408889634))))
+    (gt/g1 "MQ+f.%aF$1.4426950408889634," x))
 
   ;; Computes fast natural log via lg2.approx.f32(x) * ln(2).
   (def ann-logf ((x any)) -> any
-    (f32-mul (cg/c-math 'lg2-approx x) (f32-lit 0.6931471805599453)))
+    (gt/g1 "+f.M$h%aF$0.6931471805599453," x))
 
   ;; Computes approximate reciprocal square root rsqrt.approx.f32(x).
   (def ann-rsqrt ((x any)) -> any (cg/c-math 'rsqrt-approx x))
@@ -200,81 +197,93 @@
 
   ;; Emits warp butterfly shuffle on f32 value with XOR mask.
   (def shfl-bfly-f32 ((val any) (mask i64)) -> any
-    (cg/c-shfl 'f32 'bfly val (u32-lit mask) (u32-lit 31) (u32-lit 4294967295)))
+    (gt/g2 "qfF%aU%bU31U4294967295" val mask))
 
   ;; Emits warp up-shuffle on u32 value with delta offset (clamp 0).
   (def shfl-up-u32 ((val any) (delta any)) -> any
-    (cg/c-shfl 'u32 'up val delta (u32-lit 0) (u32-lit 4294967295)))
+    (gt/g2 "quA%a%bU0U4294967295" val delta))
 
   ;; Emits 5-step warp butterfly sum into f32 variable vname.
   (def ann-warp-sum-stmts ((vname str)) -> (list any)
     (let ((v (v-f32 vname)))
-      (list
-        (cg/c-set vname 'f32 (f32-add v (shfl-bfly-f32 v 16)))
-        (cg/c-set vname 'f32 (f32-add v (shfl-bfly-f32 v 8)))
-        (cg/c-set vname 'f32 (f32-add v (shfl-bfly-f32 v 4)))
-        (cg/c-set vname 'f32 (f32-add v (shfl-bfly-f32 v 2)))
-        (cg/c-set vname 'f32 (f32-add v (shfl-bfly-f32 v 1))))))
+      (gt/g2 "[
+S%af+f+%bqfF%bU16U31U4294967295
+S%af+f+%bqfF%bU8U31U4294967295
+S%af+f+%bqfF%bU4U31U4294967295
+S%af+f+%bqfF%bU2U31U4294967295
+S%af+f+%bqfF%bU1U31U4294967295]" vname v)))
 
   ;; Emits 5-step warp butterfly ordered max into f32 variable vname.
   (def ann-warp-max-stmts ((vname str)) -> (list any)
     (let ((v (v-f32 vname)))
-      (list
-        (cg/c-set vname 'f32 (f32-max v (shfl-bfly-f32 v 16)))
-        (cg/c-set vname 'f32 (f32-max v (shfl-bfly-f32 v 8)))
-        (cg/c-set vname 'f32 (f32-max v (shfl-bfly-f32 v 4)))
-        (cg/c-set vname 'f32 (f32-max v (shfl-bfly-f32 v 2)))
-        (cg/c-set vname 'f32 (f32-max v (shfl-bfly-f32 v 1))))))
+      (gt/gn "[
+S%af%b
+S%af%c
+S%af%d
+S%af%e
+S%af%f]"
+        (list
+          vname
+          (f32-max v (gt/g1 "qfF%aU16U31U4294967295" v))
+          (f32-max v (gt/g1 "qfF%aU8U31U4294967295" v))
+          (f32-max v (gt/g1 "qfF%aU4U31U4294967295" v))
+          (f32-max v (gt/g1 "qfF%aU2U31U4294967295" v))
+          (f32-max v (gt/g1 "qfF%aU1U31U4294967295" v))))))
 
   ;; Reduces f32 var vname across 256 threads via 8-float smem sw-name into f32 var tot-name.
   (def ann-cta-sum-256-stmts ((vname str) (sw-name str) (tid-e any) (tot-name str)) -> (list any)
     (let ((sw (cg/c-smem-base sw-name)))
       (flat-stmts
-        (list
-          (ann-warp-sum-stmts vname)
+        (gt/gn "[%a[
+?==u+u&%bU31U0[
+T@f+u+%c+uL+uR%bU5U2f%d]_
+B0
+L%efF$0,
+?={u%bU8[
+S%efDf@+u+%c+uL%bU2]_]%f]"
           (list
-            (cg/c-if (cg/c-cmp 'eq 'u32 (u32-and tid-e (u32-lit 31)) (u32-lit 0))
-              (list (cg/c-st 'shared 'f32 (smem-off sw (u32-shr tid-e (u32-lit 5)) 4) (v-f32 vname)))
-              nil)
-            (cg/c-sync 0)
-            (cg/c-let tot-name 'f32 (f32-lit 0.0))
-            (cg/c-if (cg/c-cmp 'lt 'u32 tid-e (u32-lit 8))
-              (list (cg/c-set tot-name 'f32 (cg/c-ld 'f32 'shared (smem-off sw tid-e 4))))
-              nil))
-          (ann-warp-sum-stmts tot-name)))))
+            (ann-warp-sum-stmts vname)
+            tid-e
+            sw
+            vname
+            tot-name
+            (ann-warp-sum-stmts tot-name))))))
 
   ;; Reduces f32 var vname across 256 threads via 8-float smem sw-name into max var tot-name.
   (def ann-cta-max-256-stmts ((vname str) (sw-name str) (tid-e any) (tot-name str)) -> (list any)
     (let ((sw (cg/c-smem-base sw-name)))
       (flat-stmts
-        (list
-          (ann-warp-max-stmts vname)
+        (gt/gn "[%a[
+?==u+u&%bU31U0[
+T@f+u+%c+uL+uR%bU5U2f%d]_
+B0
+L%efF$0,
+?={u%bU8[
+S%efDf@+u+%c+uL%bU2]_]%f]"
           (list
-            (cg/c-if (cg/c-cmp 'eq 'u32 (u32-and tid-e (u32-lit 31)) (u32-lit 0))
-              (list (cg/c-st 'shared 'f32 (smem-off sw (u32-shr tid-e (u32-lit 5)) 4) (v-f32 vname)))
-              nil)
-            (cg/c-sync 0)
-            (cg/c-let tot-name 'f32 (f32-lit 0.0))
-            (cg/c-if (cg/c-cmp 'lt 'u32 tid-e (u32-lit 8))
-              (list (cg/c-set tot-name 'f32 (cg/c-ld 'f32 'shared (smem-off sw tid-e 4))))
-              nil))
-          (ann-warp-max-stmts tot-name)))))
+            (ann-warp-max-stmts vname)
+            tid-e
+            sw
+            vname
+            tot-name
+            (ann-warp-max-stmts tot-name))))))
 
   ;; Clamps f32 x to [-127, 127], rounds to nearest even integer via IEEE magic add, and masks low 8 bits.
   (def- quant-one-i8-byte ((x any)) -> any
-    (let* ((fin (cg/c-select 'f32 (cg/c-cmp 'eq 'f32 x x) x (f32-lit 0.0)))
-           (c1 (cg/c-select 'f32 (cg/c-cmp 'lt 'f32 fin (f32-lit -127.0)) (f32-lit -127.0) fin))
-           (c2 (cg/c-select 'f32 (cg/c-cmp 'gt 'f32 c1 (f32-lit 127.0)) (f32-lit 127.0) c1))
-           (rn (i32-sub (cg/c-bitcast 'i32 'f32 (f32-add c2 (f32-lit 12582912.0))) (i32-lit 1262485504))))
-      (u32-and (i32-to-u32 rn) (u32-lit 255))))
+    (let* ((fin (gt/g1 "Xf==f%a%a%aF$0," x))
+           (c1 (gt/g1 "Xf={f%aF$-127,F$-127,%a" fin))
+           (c2 (gt/g1 "Xf=}f%aF$127,F$127,%a" c1))
+           (rn (gt/g1 "+i-cif+f+%aF$12582912,I1262485504" c2)))
+      (gt/g1 "+u&Cui%aU255" rn)))
 
   ;; Packs four scaled f32 values (a,b,c,d)*inv as signed int8 bytes into u32 variable dst-var.
   (def ann-pack-i8x4-stmts ((a any) (b any) (c any) (d any) (inv any) (dst-var str)) -> (list any)
     (let* ((b0 (quant-one-i8-byte (f32-mul a inv)))
-           (b1 (u32-shl (quant-one-i8-byte (f32-mul b inv)) (u32-lit 8)))
-           (b2 (u32-shl (quant-one-i8-byte (f32-mul c inv)) (u32-lit 16)))
-           (b3 (u32-shl (quant-one-i8-byte (f32-mul d inv)) (u32-lit 24))))
-      (list (cg/c-set dst-var 'u32 (u32-or (u32-or b0 b1) (u32-or b2 b3))))))
+           (b1 (gt/g1 "+uL%aU8" (quant-one-i8-byte (f32-mul b inv))))
+           (b2 (gt/g1 "+uL%aU16" (quant-one-i8-byte (f32-mul c inv))))
+           (b3 (gt/g1 "+uL%aU24" (quant-one-i8-byte (f32-mul d inv)))))
+      (gt/gn "[
+S%au+uo+uo%b%c+uo%d%e]" (list dst-var b0 b1 b2 b3))))
 
   ;; Emits one compare-exchange body for descending bitonic sort at shared bases sv-b and si-b.
   (def- bitonic-step-stmts ((sv-b any) (si-b any) (tid any) (kv any) (jv any) (pfx str)) -> (list any)
@@ -283,24 +292,22 @@
            (ii-n (cat pfx "_ii")) (ij-n (cat pfx "_ij"))
            (iv (v-u32 i-n)) (ixjv (v-u32 ixj-n))
            (vi (v-f32 vi-n)) (vj (v-f32 vj-n)) (ii (v-i32 ii-n)) (ij (v-i32 ij-n))
-           (desc (cg/c-cmp 'eq 'u32 (u32-and iv kv) (u32-lit 0)))
-           (ib (ann-better-expr vi ii vj ij))
-           (swap (cg/c-select 'bool desc (cg/c-unop 'bool 'not ib) ib)))
-      (list
-        (cg/c-let off-n 'u32 (u32-and tid (u32-sub jv (u32-lit 1))))
-        (cg/c-let i-n 'u32 (u32-add (u32-shl (u32-sub tid (v-u32 off-n)) (u32-lit 1)) (v-u32 off-n)))
-        (cg/c-let ixj-n 'u32 (u32-add iv jv))
-        (cg/c-let vi-n 'f32 (cg/c-ld 'f32 'shared (smem-off sv-b iv 4)))
-        (cg/c-let vj-n 'f32 (cg/c-ld 'f32 'shared (smem-off sv-b ixjv 4)))
-        (cg/c-let ii-n 'i32 (cg/c-ld 'i32 'shared (smem-off si-b iv 4)))
-        (cg/c-let ij-n 'i32 (cg/c-ld 'i32 'shared (smem-off si-b ixjv 4)))
-        (cg/c-if swap
-          (list
-            (cg/c-st 'shared 'f32 (smem-off sv-b iv 4) vj)
-            (cg/c-st 'shared 'i32 (smem-off si-b iv 4) ij)
-            (cg/c-st 'shared 'f32 (smem-off sv-b ixjv 4) vi)
-            (cg/c-st 'shared 'i32 (smem-off si-b ixjv 4) ii))
-          nil))))
+           (desc (gt/g2 "==u+u&%a%bU0" iv kv))
+           (ib (gt/g4 "+bo=}f%a%b+b&==f%a%b={i%c%d" vi vj ii ij))
+           (swap (gt/g2 "Xb%a!b!%b%b" desc ib)))
+      (gt/gn "[
+L%au+u&%b+u-%cU1
+L%du+u++uL+u-%bu%aU1u%a
+L%eu+u+%f%c
+L%gfDf@+u+%h+uL%fU2
+L%ifDf@+u+%h+uL%jU2
+L%kiDi@+u+%l+uL%fU2
+L%miDi@+u+%l+uL%jU2
+?%n[
+T@f+u+%h+uL%fU2%o
+T@i+u+%l+uL%fU2%p
+T@f+u+%h+uL%jU2%q
+T@i+u+%l+uL%jU2%r]_]" (list off-n tid jv i-n ixj-n iv vi-n sv-b vj-n ixjv ii-n si-b ij-n swap vj ij vi ii))))
 
   ;; Emits parallel descending bitonic sort of n-elems (256 or 512) using 256 threads.
   (def ann-bitonic-sort-stmts ((sv-b any) (si-b any) (tid any) (n-elems i64) (pfx str)) -> (list any)
@@ -308,40 +315,44 @@
            (kv (v-u32 kn)) (jv (v-u32 jn))
            (inner (bitonic-step-stmts sv-b si-b tid kv jv pfx))
            (guarded (if (fx= n-elems 256)
-                      (list (cg/c-if (cg/c-cmp 'lt 'u32 tid (u32-lit 128)) inner nil))
+                      (gt/g2 "[
+?={u%aU128%b_]" tid inner)
                       inner)))
-      (list
-        (cg/c-let kn 'u32 (u32-lit 2))
-        (cg/c-while (cg/c-cmp 'le 'u32 kv (u32-lit n-elems))
-          (list
-            (cg/c-let jn 'u32 (u32-shr kv (u32-lit 1)))
-            (cg/c-while (cg/c-cmp 'gt 'u32 jv (u32-lit 0))
-              (flat-stmts
-                (list
-                  guarded
-                  (list
-                    (cg/c-sync 0)
-                    (cg/c-set jn 'u32 (u32-shr jv (u32-lit 1)))))))
-            (cg/c-set kn 'u32 (u32-shl kv (u32-lit 1))))))))
+      (gt/gn "[
+L%auU2
+&=[u%bU%c[
+L%du+uR%bU1
+&=}u%eU0%f
+S%au+uL%bU1]]"
+        (list
+          kn
+          kv
+          n-elems
+          jn
+          jv
+          (flat-stmts
+            (gt/g3 "[%a[
+B0
+S%bu+uR%cU1]]" guarded jn jv))))))
 
   ;; Emits one Philox-4x32 round updating state variables x0..x3 and round keys rk0..rk1.
   (def- philox-round ((pfx str)) -> (list any)
     (let* ((x0 (cat pfx "_x0")) (x1 (cat pfx "_x1")) (x2 (cat pfx "_x2")) (x3 (cat pfx "_x3"))
            (k0 (cat pfx "_k0")) (k1 (cat pfx "_k1")) (p0 (cat pfx "_p0")) (p1 (cat pfx "_p1"))
            (hi0 (cat pfx "_h0")) (lo0 (cat pfx "_l0")) (hi1 (cat pfx "_h1")) (lo1 (cat pfx "_l1")))
-      (list
-        (cg/c-set p0 'u64 (cg/c-mul-wide 'u64 'u32 (u32-lit 3528531795) (v-u32 x0)))
-        (cg/c-set p1 'u64 (cg/c-mul-wide 'u64 'u32 (u32-lit 3449720151) (v-u32 x2)))
-        (cg/c-set hi0 'u32 (u64-to-u32 (u64-shr (v-u64 p0) (u32-lit 32))))
-        (cg/c-set lo0 'u32 (u64-to-u32 (v-u64 p0)))
-        (cg/c-set hi1 'u32 (u64-to-u32 (u64-shr (v-u64 p1) (u32-lit 32))))
-        (cg/c-set lo1 'u32 (u64-to-u32 (v-u64 p1)))
-        (cg/c-set x0 'u32 (u32-xor (u32-xor (v-u32 hi1) (v-u32 x1)) (v-u32 k0)))
-        (cg/c-set x1 'u32 (v-u32 lo1))
-        (cg/c-set x2 'u32 (u32-xor (u32-xor (v-u32 hi0) (v-u32 x3)) (v-u32 k1)))
-        (cg/c-set x3 'u32 (v-u32 lo0))
-        (cg/c-set k0 'u32 (u32-add (v-u32 k0) (u32-lit 2654435769)))
-        (cg/c-set k1 'u32 (u32-add (v-u32 k1) (u32-lit 3144134277))))))
+      (gt/gn "[
+S%awmwuU3528531795u%b
+S%cwmwuU3449720151u%d
+S%euCuw+wRw%aU32
+S%fuCuww%a
+S%guCuw+wRw%cU32
+S%huCuww%c
+S%bu+u^+u^u%gu%iu%j
+S%iuu%h
+S%du+u^+u^u%eu%ku%l
+S%kuu%f
+S%ju+u+u%jU2654435769
+S%lu+u+u%lU3144134277]" (list p0 x0 p1 x2 hi0 lo0 hi1 lo1 x1 k0 x3 k1))))
 
   ;; Emits Philox-4x32-10 PRNG writing outputs x0, x1 into existing u32 vars o0-var, o1-var.
   (def ann-philox4x32-stmts ((c0 any) (c1 any) (k0-e any) (k1-e any) (o0-var str) (o1-var str) (pfx str)) -> (list any)
@@ -349,13 +360,40 @@
           (k0 (cat pfx "_k0")) (k1 (cat pfx "_k1")) (p0 (cat pfx "_p0")) (p1 (cat pfx "_p1"))
           (hi0 (cat pfx "_h0")) (lo0 (cat pfx "_l0")) (hi1 (cat pfx "_h1")) (lo1 (cat pfx "_l1"))
           (rvar (cat pfx "_r")))
-      (list
-        (cg/c-let x0 'u32 c0) (cg/c-let x1 'u32 c1)
-        (cg/c-let x2 'u32 (u32-lit 0)) (cg/c-let x3 'u32 (u32-lit 0))
-        (cg/c-let k0 'u32 k0-e) (cg/c-let k1 'u32 k1-e)
-        (cg/c-let p0 'u64 (u64-lit 0)) (cg/c-let p1 'u64 (u64-lit 0))
-        (cg/c-let hi0 'u32 (u32-lit 0)) (cg/c-let lo0 'u32 (u32-lit 0))
-        (cg/c-let hi1 'u32 (u32-lit 0)) (cg/c-let lo1 'u32 (u32-lit 0))
-        (cg/c-for rvar 'u32 (u32-lit 0) (u32-lit 10) (u32-lit 1) (philox-round pfx))
-        (cg/c-set o0-var 'u32 (v-u32 x0))
-        (cg/c-set o1-var 'u32 (v-u32 x1))))))
+      (gt/gn "[
+L%au%b
+L%cu%d
+L%euU0
+L%fuU0
+L%gu%h
+L%iu%j
+L%kwW0
+L%lwW0
+L%muU0
+L%nuU0
+L%ouU0
+L%puU0
+@%quU0U10U1%r
+S%suu%a
+S%tuu%c]"
+        (list
+          x0
+          c0
+          x1
+          c1
+          x2
+          x3
+          k0
+          k0-e
+          k1
+          k1-e
+          p0
+          p1
+          hi0
+          lo0
+          hi1
+          lo1
+          rvar
+          (philox-round pfx)
+          o0-var
+          o1-var)))))

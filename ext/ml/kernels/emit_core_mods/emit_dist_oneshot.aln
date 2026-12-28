@@ -6,150 +6,111 @@
 
 (module emit_dist_oneshot
   (import ptx_emit_cabi :as cg)
+  (import emit_gir_table :as gt)
   (import emit_ptx_common :as c)
   (export emit-dist-oneshot-ptx emit-dist-oneshot-ptx-header)
-
-  ;; Shorthand u32 literal.
-  (def- u32l ((n i64)) -> any (cg/c-lit 'u32 n))
   ;; Shorthand u64 literal.
   (def- u64l ((n i64)) -> any (cg/c-lit 'u64 n))
-  ;; Shorthand u32 variable reference.
-  (def- u32v ((nm str)) -> any (cg/c-var 'u32 nm))
   ;; Shorthand u64 variable reference.
   (def- u64v ((nm str)) -> any (cg/c-var 'u64 nm))
-  ;; Shorthand bool variable reference.
-  (def- pv ((nm str)) -> any (cg/c-var 'bool nm))
-  ;; Returns 4 reg-array slots for array nm starting at base index.
-  (def- ra4-slots ((nm str) (base i64)) -> (list any)
-    (list (cg/c-ra-slot nm base) (cg/c-ra-slot nm (fx+ base 1))
-          (cg/c-ra-slot nm (fx+ base 2)) (cg/c-ra-slot nm (fx+ base 3))))
-  ;; Returns 4 reg-array read expressions of type ty starting at base index.
-  (def- ra4-gets ((ty sym) (nm str) (base i64)) -> (list any)
-    (list (cg/c-ra-get ty nm base) (cg/c-ra-get ty nm (fx+ base 1))
-          (cg/c-ra-get ty nm (fx+ base 2)) (cg/c-ra-get ty nm (fx+ base 3))))
 
   ;; Builds bounded multimem flag spin-wait writing status code (0=ok, 1=host-abort, 2=timeout, 3=poison) into err-var.
   (def- stmts-mm-spin ((uc-f any) (need any) (hctl any) (ctl any) (tmo any) (err-var str)) -> (list any)
-    (list
-      (cg/c-set err-var 'u32 (u32l 0))
-      (cg/c-let "sp_done" 'u32 (u32l 0))
-      (cg/c-let "sp_cnt" 'u32 (u32l 0))
-      (cg/c-let "sp_t0" 'u64 (cg/c-globaltimer))
-      (cg/c-while (cg/c-cmp 'eq 'u32 (u32v "sp_done") (u32l 0))
-        (list
-          (cg/c-let "sp_cur" 'u64 (cg/c-ld 'u64 'global-acquire-sys uc-f))
-          (cg/c-if (cg/c-cmp 'ge 'u64 (u64v "sp_cur") need)
-            (list (cg/c-set "sp_done" 'u32 (u32l 1)))
-            (list
-              (cg/c-set "sp_cnt" 'u32 (cg/c-binop 'u32 'add (u32v "sp_cnt") (u32l 1)))
-              (cg/c-if (cg/c-cmp 'eq 'u32 (cg/c-binop 'u32 'bit-and (u32v "sp_cnt") (u32l 255)) (u32l 0))
-                (list
-                  (cg/c-if (cg/c-cmp 'ne 'u32 (cg/c-ld 'u32 'global-relaxed-sys hctl) (u32l 0))
-                    (list (cg/c-set err-var 'u32 (u32l 1))
-                          (cg/c-set "sp_done" 'u32 (u32l 1)))
-                    (list
-                      (cg/c-if (cg/c-cmp 'ne 'u32 (cg/c-ld 'u32 'global-relaxed-gpu (cg/c-ptr-add ctl (u64l 12))) (u32l 0))
-                        (list (cg/c-set err-var 'u32 (u32l 3))
-                              (cg/c-set "sp_done" 'u32 (u32l 1)))
-                        (list
-                          (cg/c-let "sp_el" 'u64 (cg/c-binop 'u64 'sub (cg/c-globaltimer) (u64v "sp_t0")))
-                          (cg/c-if (cg/c-cmp 'gt 'u64 (u64v "sp_el") tmo)
-                            (list (cg/c-set err-var 'u32 (u32l 2))
-                                  (cg/c-set "sp_done" 'u32 (u32l 1)))
-                            nil))))))
-                nil)))))))
+    (gt/gn "[
+S%auU0
+Lsp_done,uU0
+Lsp_cnt,uU0
+Lsp_t0,w~S
+&==uusp_done,U0[
+Lsp_cur,wDw$w%b
+?=]wwsp_cur,%c[
+Ssp_done,uU1][
+Ssp_cnt,u+u+usp_cnt,U1
+?==u+u&usp_cnt,U255U0[
+?=#uDu$e%dU0[
+S%auU1
+Ssp_done,uU1][
+?=#uDu$fP%eW12U0[
+S%auU3
+Ssp_done,uU1][
+Lsp_el,w+w-~Swsp_t0,
+?=}wwsp_el,%f[
+S%auU2
+Ssp_done,uU1]_]]]_]]]" (list err-var uc-f need hctl ctl tmo)))
 
   ;; Builds the alien_mm_barrier CabiKernel (single-thread NVSwitch-5 multicast barrier).
   (def- mk-mm-barrier () -> any
-    (let* ((params (list (cg/cparam-ptr "uc") (cg/cparam-ptr "mc")
-                         (cg/cparam-ptr "ctl") (cg/cparam-ptr "hctl")
-                         (cg/cparam-scalar "foff" 'u64) (cg/cparam-scalar "tmo" 'u64)
-                         (cg/cparam-scalar "W" 'u32)))
+    (let* ((params (gt/g "[kuc,kmc,kctl,khctl,jfoff,wjtmo,wjW,u]"))
            (ctl (u64v "ctl"))
            (hctl (u64v "hctl"))
            (body
-             (append
-               (list
-                 (cg/c-if (cg/c-cmp 'ne 'u32 (cg/c-coord 'tid-x) (u32l 0)) (list (cg/c-return)) nil)
-                 (cg/c-let "h_ab" 'u32 (cg/c-ld 'u32 'global-relaxed-sys hctl))
-                 (cg/c-let "c_ab" 'u32 (cg/c-ld 'u32 'global-relaxed-gpu (cg/c-ptr-add ctl (u64l 12))))
-                 (cg/c-let "ep" 'u64 (cg/c-ld 'u64 'global-relaxed-gpu ctl))
-                 (cg/c-if (cg/c-cmp 'ne 'u32 (u32v "c_ab") (u32l 0)) (list (cg/c-return)) nil)
-                 (cg/c-if (cg/c-cmp 'ne 'u32 (u32v "h_ab") (u32l 0))
-                   (list (cg/c-st 'global-relaxed-sys 'u32 (cg/c-ptr-add hctl (u64l 4)) (u32l 1))
-                         (cg/c-st 'global-relaxed-gpu 'u32 (cg/c-ptr-add ctl (u64l 12)) (u32l 1))
-                         (cg/c-return))
-                   nil)
-                 (cg/c-st 'global-relaxed-sys 'u64 (cg/c-ptr-add hctl (u64l 64)) (u64v "ep"))
-                 (cg/c-let "off" 'u64
-                   (cg/c-binop 'u64 'add (u64v "foff")
-                               (cg/c-binop 'u64 'shl (cg/c-binop 'u64 'bit-and (u64v "ep") (u64l 1)) (u32l 9))))
-                 (cg/c-let "uc_f" 'u64 (cg/c-ptr-add (u64v "uc") (u64v "off")))
-                 (cg/c-let "mc_f" 'u64 (cg/c-ptr-add (u64v "mc") (u64v "off")))
-                 (cg/c-let "need" 'u64 (cg/c-cast 'u64 'u32 (u32v "W")))
-                 (cg/c-multimem-red 'release-sys 'add 'u64 (u64v "mc_f") (u64l 1))
-                 (cg/c-let "b_err" 'u32 (u32l 0)))
-               (stmts-mm-spin (u64v "uc_f") (u64v "need") hctl ctl (u64v "tmo") "b_err")
-               (list
-                 (cg/c-if (cg/c-cmp 'ne 'u32 (u32v "b_err") (u32l 0))
-                   (list
-                     (cg/c-if (cg/c-cmp 'ne 'u32 (u32v "b_err") (u32l 3))
-                       (list (cg/c-st 'global-relaxed-sys 'u32 (cg/c-ptr-add hctl (u64l 4)) (u32v "b_err")))
-                       nil)
-                     (cg/c-st 'global-relaxed-gpu 'u32 (cg/c-ptr-add ctl (u64l 12)) (u32l 1)))
-                   (list
-                     (cg/c-st 'global-relaxed-sys 'u64 (u64v "uc_f") (u64l 0))
-                     (cg/c-st 'global-relaxed-gpu 'u64 ctl (cg/c-binop 'u64 'add (u64v "ep") (u64l 1)))
-                     (cg/c-st 'global-relaxed-sys 'u64 (cg/c-ptr-add hctl (u64l 72)) (u64v "ep"))))))))
+             (gt/g2 "[
+?=#uxtU0[
+.]_
+Lh_ab,uDu$ewhctl,
+Lc_ab,uDu$fPwctl,W12
+Lep,wDw$fwctl,
+?=#uuc_ab,U0[
+.]_
+?=#uuh_ab,U0[
+T$euPwhctl,W4U1
+T$fuPwctl,W12U1
+.]_
+T$ewPwhctl,W64wep,
+Loff,w+w+wfoff,+wL+w&wep,W1U9
+Luc_f,wPwuc,woff,
+Lmc_f,wPwmc,woff,
+Lneed,wCwuuW,%a
+Lb_err,uU0*b
+?=#uub_err,U0[
+?=#uub_err,U3[
+T$euPwhctl,W4ub_err,]_
+T$fuPwctl,W12U1][
+T$ewwuc_f,W0
+T$fwwctl,+w+wep,W1
+T$ewPwhctl,W72wep,]]"
+               (cg/c-multimem-red 'release-sys 'add 'u64 (u64v "mc_f") (u64l 1))
+               (stmts-mm-spin (u64v "uc_f") (u64v "need") hctl ctl (u64v "tmo") "b_err"))))
       (cg/make-cabikernel "alien_mm_barrier" params '(32 1 1) nil nil body)))
 
   ;; Builds the 16B-vectorized + tail publish copy from p_in into unicast staging slot uc_buf.
   (def- stmts-ar-publish ((is-bf16 bool)) -> (list any)
     (let ((tail-ss
             (if is-bf16
-              (list
-                (cg/c-let "ntail" 'u32
-                  (cg/c-binop 'u32 'shr (cg/c-binop 'u32 'add (cg/c-binop 'u32 'sub (u32v "n32") (u32v "ve")) (u32l 1))
-                              (u32l 1)))
-                (cg/c-if (cg/c-cmp 'lt 'u32 (u32v "tid") (u32v "ntail"))
-                  (list
-                    (cg/c-let "ti" 'u32 (cg/c-binop 'u32 'add (u32v "ve") (cg/c-binop 'u32 'shl (u32v "tid") (u32l 1))))
-                    (cg/c-let "bo" 'u64 (cg/c-idx-u64 (u32v "ti") 2))
-                    (cg/c-let "sa" 'u64 (cg/c-ptr-add (u64v "in") (u64v "bo")))
-                    (cg/c-let "da" 'u64 (cg/c-ptr-add (u64v "uc_b") (u64v "bo")))
-                    (cg/c-let "tw" 'u32 (u32l 0))
-                    (cg/c-if (cg/c-cmp 'lt 'u32 (cg/c-binop 'u32 'add (u32v "ti") (u32l 1)) (u32v "n32"))
-                      (list (cg/c-set "tw" 'u32 (cg/c-ld 'u32 'global (u64v "sa"))))
-                      (list (cg/c-set "tw" 'u32 (cg/c-cast 'u32 'u16 (cg/c-ld 'u16 'global (u64v "sa"))))))
-                    (cg/c-st 'global 'u32 (u64v "da") (u32v "tw")))
-                  nil))
-              (list
-                (cg/c-let "ti" 'u32 (cg/c-binop 'u32 'add (u32v "ve") (u32v "tid")))
-                (cg/c-if (cg/c-cmp 'lt 'u32 (u32v "ti") (u32v "n32"))
-                  (list
-                    (cg/c-let "bo" 'u64 (cg/c-idx-u64 (u32v "ti") 4))
-                    (cg/c-st 'global 'u32 (cg/c-ptr-add (u64v "uc_b") (u64v "bo"))
-                             (cg/c-ld 'u32 'global (cg/c-ptr-add (u64v "in") (u64v "bo")))))
-                  nil)))))
-      (list
-        (cg/c-set "vi" 'u32 (cg/c-binop 'u32 'add (u32v "c_lo") (u32v "tid")))
-        (cg/c-while (cg/c-cmp 'lt 'u32 (cg/c-binop 'u32 'add (u32v "vi") (u32v "ntid")) (u32v "c_hi"))
-          (list
-            (cg/c-let "vi2" 'u32 (cg/c-binop 'u32 'add (u32v "vi") (u32v "ntid")))
-            (cg/c-let "o0" 'u64 (cg/c-idx-u64 (u32v "vi") 16))
-            (cg/c-let "o1" 'u64 (cg/c-idx-u64 (u32v "vi2") 16))
-            (cg/c-ldv 'global 'u32 4 (ra4-slots "v" 0) (cg/c-ptr-add (u64v "in") (u64v "o0")))
-            (cg/c-ldv 'global 'u32 4 (ra4-slots "v" 4) (cg/c-ptr-add (u64v "in") (u64v "o1")))
-            (cg/c-stv 'global 'u32 4 (cg/c-ptr-add (u64v "uc_b") (u64v "o0")) (ra4-gets 'u32 "v" 0))
-            (cg/c-stv 'global 'u32 4 (cg/c-ptr-add (u64v "uc_b") (u64v "o1")) (ra4-gets 'u32 "v" 4))
-            (cg/c-set "vi" 'u32 (cg/c-binop 'u32 'add (u32v "vi") (u32v "st2")))))
-        (cg/c-while (cg/c-cmp 'lt 'u32 (u32v "vi") (u32v "c_hi"))
-          (list
-            (cg/c-let "o0" 'u64 (cg/c-idx-u64 (u32v "vi") 16))
-            (cg/c-ldv 'global 'u32 4 (ra4-slots "v" 0) (cg/c-ptr-add (u64v "in") (u64v "o0")))
-            (cg/c-stv 'global 'u32 4 (cg/c-ptr-add (u64v "uc_b") (u64v "o0")) (ra4-gets 'u32 "v" 0))
-            (cg/c-set "vi" 'u32 (cg/c-binop 'u32 'add (u32v "vi") (u32v "ntid")))))
-        (cg/c-if (pv "is_last") tail-ss nil))))
+              (gt/g "[
+Lntail,u+uR+u++u-un32,uve,U1U1
+?={uutid,untail,[
+Lti,u+u+uve,+uLutid,U1
+Lbo,wputi,2
+Lsa,wPwin,wbo,
+Lda,wPwuc_b,wbo,
+Ltw,uU0
+?={u+u+uti,U1un32,[
+Stw,uDugwsa,][
+Stw,uCuhDhgwsa,]
+Tguwda,utw,]_]")
+              (gt/g "[
+Lti,u+u+uve,utid,
+?={uuti,un32,[
+Lbo,wputi,4
+TguPwuc_b,wbo,DugPwin,wbo,]_]"))))
+      (gt/g1 "[
+Svi,u+u+uc_lo,utid,
+&={u+u+uvi,untid,uc_hi,[
+Lvi2,u+u+uvi,untid,
+Lo0,wpuvi,16
+Lo1,wpuvi2,16
+Vgu4[sv,0sv,1sv,2sv,3]Pwin,wo0,
+Vgu4[sv,4sv,5sv,6sv,7]Pwin,wo1,
+Zgu4Pwuc_b,wo0,[guv,0guv,1guv,2guv,3]
+Zgu4Pwuc_b,wo1,[guv,4guv,5guv,6guv,7]
+Svi,u+u+uvi,ust2,]
+&={uuvi,uc_hi,[
+Lo0,wpuvi,16
+Vgu4[sv,0sv,1sv,2sv,3]Pwin,wo0,
+Zgu4Pwuc_b,wo0,[guv,0guv,1guv,2guv,3]
+Svi,u+u+uvi,untid,]
+?bis_last,%a_]" tail-ss)))
 
   ;; Builds one 2x-unrolled + 1x + tail multimem.ld_reduce pass (op in 'add-acc-f32 / 'max / 'add).
   (def- stmts-ar-reduce-pass ((is-bf16 bool) (mm-op sym)) -> (list any)
@@ -158,193 +119,153 @@
            (mm-ty (if is-bf16 'bf16x2 'f32))
            (tail-ss
              (if is-bf16
-               (list
-                 (cg/c-let "ntail" 'u32
-                   (cg/c-binop 'u32 'shr (cg/c-binop 'u32 'add (cg/c-binop 'u32 'sub (u32v "n32") (u32v "ve")) (u32l 1))
-                               (u32l 1)))
-                 (cg/c-if (cg/c-cmp 'lt 'u32 (u32v "tid") (u32v "ntail"))
-                   (list
-                     (cg/c-let "ti" 'u32 (cg/c-binop 'u32 'add (u32v "ve") (cg/c-binop 'u32 'shl (u32v "tid") (u32l 1))))
-                     (cg/c-let "bo" 'u64 (cg/c-idx-u64 (u32v "ti") 2))
-                     (cg/c-let "sa" 'u64 (cg/c-ptr-add (u64v "mc_b") (u64v "bo")))
-                     (cg/c-let "da" 'u64 (cg/c-ptr-add (u64v "out") (u64v "bo")))
-                     (cg/c-multimem-ld-reduce 'relaxed-sys mm-op 'bf16x2 (list (cg/c-ra-slot "v" 0)) (u64v "sa"))
-                     (cg/c-if (cg/c-cmp 'lt 'u32 (cg/c-binop 'u32 'add (u32v "ti") (u32l 1)) (u32v "n32"))
-                       (list (cg/c-st 'global 'u32 (u64v "da") (cg/c-ra-get 'u32 "v" 0)))
-                       (list (cg/c-st 'global 'u16 (u64v "da") (cg/c-cast 'u16 'u32 (cg/c-ra-get 'u32 "v" 0))))))
-                   nil))
-               (list
-                 (cg/c-let "ti" 'u32 (cg/c-binop 'u32 'add (u32v "ve") (u32v "tid")))
-                 (cg/c-if (cg/c-cmp 'lt 'u32 (u32v "ti") (u32v "n32"))
-                   (list
-                     (cg/c-let "bo" 'u64 (cg/c-idx-u64 (u32v "ti") 4))
-                     (cg/c-multimem-ld-reduce 'relaxed-sys 'add 'f32 (list (cg/c-ra-slot "f" 0))
-                                              (cg/c-ptr-add (u64v "mc_b") (u64v "bo")))
-                     (cg/c-st 'global 'f32 (cg/c-ptr-add (u64v "out") (u64v "bo")) (cg/c-ra-get 'f32 "f" 0)))
-                   nil)))))
-      (list
-        (cg/c-set "vi" 'u32 (cg/c-binop 'u32 'add (u32v "c_lo") (u32v "tid")))
-        (cg/c-while (cg/c-cmp 'lt 'u32 (cg/c-binop 'u32 'add (u32v "vi") (u32v "ntid")) (u32v "c_hi"))
-          (list
-            (cg/c-let "vi2" 'u32 (cg/c-binop 'u32 'add (u32v "vi") (u32v "ntid")))
-            (cg/c-let "o0" 'u64 (cg/c-idx-u64 (u32v "vi") 16))
-            (cg/c-let "o1" 'u64 (cg/c-idx-u64 (u32v "vi2") 16))
-            (cg/c-multimem-ld-reduce 'relaxed-sys mm-op mm-ty (ra4-slots arr 0) (cg/c-ptr-add (u64v "mc_b") (u64v "o0")))
-            (cg/c-multimem-ld-reduce 'relaxed-sys mm-op mm-ty (ra4-slots arr 4) (cg/c-ptr-add (u64v "mc_b") (u64v "o1")))
-            (cg/c-stv 'global st-ty 4 (cg/c-ptr-add (u64v "out") (u64v "o0")) (ra4-gets st-ty arr 0))
-            (cg/c-stv 'global st-ty 4 (cg/c-ptr-add (u64v "out") (u64v "o1")) (ra4-gets st-ty arr 4))
-            (cg/c-set "vi" 'u32 (cg/c-binop 'u32 'add (u32v "vi") (u32v "st2")))))
-        (cg/c-while (cg/c-cmp 'lt 'u32 (u32v "vi") (u32v "c_hi"))
-          (list
-            (cg/c-let "o0" 'u64 (cg/c-idx-u64 (u32v "vi") 16))
-            (cg/c-multimem-ld-reduce 'relaxed-sys mm-op mm-ty (ra4-slots arr 0) (cg/c-ptr-add (u64v "mc_b") (u64v "o0")))
-            (cg/c-stv 'global st-ty 4 (cg/c-ptr-add (u64v "out") (u64v "o0")) (ra4-gets st-ty arr 0))
-            (cg/c-set "vi" 'u32 (cg/c-binop 'u32 'add (u32v "vi") (u32v "ntid")))))
-        (cg/c-if (pv "is_last") tail-ss nil))))
+               (gt/g1 "[
+Lntail,u+uR+u++u-un32,uve,U1U1
+?={uutid,untail,[
+Lti,u+u+uve,+uLutid,U1
+Lbo,wputi,2
+Lsa,wPwmc_b,wbo,
+Lda,wPwout,wbo,%a
+?={u+u+uti,U1un32,[
+Tguwda,guv,0][
+Tghwda,Chuguv,0]]_]"
+                 (cg/c-multimem-ld-reduce 'relaxed-sys mm-op 'bf16x2 (list (cg/c-ra-slot "v" 0)) (u64v "sa")))
+               (gt/g1 "[
+Lti,u+u+uve,utid,
+?={uuti,un32,[
+Lbo,wputi,4%a
+TgfPwout,wbo,gff,0]_]"
+                 (cg/c-multimem-ld-reduce 'relaxed-sys 'add 'f32 (list (cg/c-ra-slot "f" 0))
+                                          (gt/g "Pwmc_b,wbo,"))))))
+      (gt/gn "[
+Svi,u+u+uc_lo,utid,
+&={u+u+uvi,untid,uc_hi,[
+Lvi2,u+u+uvi,untid,
+Lo0,wpuvi,16
+Lo1,wpuvi2,16%a%b
+Zg%c4Pwout,wo0,[g%c%d0g%c%d1g%c%d2g%c%d3]
+Zg%c4Pwout,wo1,[g%c%d4g%c%d5g%c%d6g%c%d7]
+Svi,u+u+uvi,ust2,]
+&={uuvi,uc_hi,[
+Lo0,wpuvi,16%a
+Zg%c4Pwout,wo0,[g%c%d0g%c%d1g%c%d2g%c%d3]
+Svi,u+u+uvi,untid,]
+?bis_last,%e_]"
+        (list
+          (cg/c-multimem-ld-reduce 'relaxed-sys mm-op mm-ty (gt/g1 "[s%a0s%a1s%a2s%a3]" arr) (gt/g "Pwmc_b,wo0,"))
+          (cg/c-multimem-ld-reduce 'relaxed-sys mm-op mm-ty (gt/g1 "[s%a4s%a5s%a6s%a7]" arr) (gt/g "Pwmc_b,wo1,"))
+          st-ty
+          arr
+          tail-ss))))
 
   ;; Builds range-partitioning setup statements for non-empty multimem AllReduce.
   (def- stmts-ar-range ((is-bf16 bool)) -> (list any)
     (let ((sh (if is-bf16 3 2)))
-      (list
-        (cg/c-set "n32" 'u32 (cg/c-cast 'u32 'u64 (u64v "n")))
-        (cg/c-let "nv" 'u32 (cg/c-binop 'u32 'shr (u32v "n32") (u32l sh)))
-        (cg/c-set "ve" 'u32 (cg/c-binop 'u32 'shl (u32v "nv") (u32l sh)))
-        (cg/c-set "c_lo" 'u32 (u32l 0))
-        (cg/c-set "c_hi" 'u32 (u32v "nv"))
-        (cg/c-set "is_last" 'bool (cg/c-cmp 'eq 'u32 (u32v "cid") (u32l 0)))
-        (cg/c-if (cg/c-unop 'bool 'not (pv "one_cta"))
-          (list
-            (cg/c-let "chk" 'u32
-              (cg/c-binop 'u32 'div
-                          (cg/c-binop 'u32 'sub (cg/c-binop 'u32 'add (u32v "nv") (u32v "ncta")) (u32l 1))
-                          (u32v "ncta")))
-            (cg/c-set "c_lo" 'u32 (cg/c-binop 'u32 'mul (u32v "chk") (u32v "cid")))
-            (cg/c-set "c_hi" 'u32 (cg/c-binop 'u32 'min (cg/c-binop 'u32 'add (u32v "c_lo") (u32v "chk")) (u32v "nv")))
-            (cg/c-set "is_last" 'bool
-              (cg/c-cmp 'eq 'u32 (u32v "cid") (cg/c-binop 'u32 'sub (u32v "ncta") (u32l 1)))))
-          nil))))
+      (gt/g1 "[
+Sn32,uCuwwn,
+Lnv,u+uRun32,U%a
+Sve,u+uLunv,U%a
+Sc_lo,uU0
+Sc_hi,uunv,
+Sis_last,b==uucid,U0
+?!b!bone_cta,[
+Lchk,u+u/+u-+u+unv,uncta,U1uncta,
+Sc_lo,u+u.uchk,ucid,
+Sc_hi,u+um+u+uc_lo,uchk,unv,
+Sis_last,b==uucid,+u-uncta,U1]_]" sh)))
 
   ;; Builds the multimem barrier + abort check + reduction + epoch-advance statements.
   (def- stmts-ar-sync-and-reduce ((is-bf16 bool)) -> (list any)
     (let ((ctl (u64v "ctl"))
           (hctl (u64v "hctl"))
           (red-ss (if is-bf16
-                    (list (cg/c-if (cg/c-cmp 'eq 'u32 (u32v "op") (u32l 2))
-                            (stmts-ar-reduce-pass t 'max)
-                            (stmts-ar-reduce-pass t 'add-acc-f32)))
+                    (gt/g2 "[
+?==uuop,U2%a%b]" (stmts-ar-reduce-pass t 'max) (stmts-ar-reduce-pass t 'add-acc-f32))
                     (stmts-ar-reduce-pass nil 'add))))
-      (list
-        (cg/c-sync 0)
-        (cg/c-if (pv "tid0")
-          (list
-            (cg/c-if (cg/c-cmp 'ne 'u32 (u32v "c_ab") (u32l 0))
-              (list (cg/c-st 'shared 'u32 (u32v "sbad") (u32l 3)))
-              (list
-                (cg/c-if (cg/c-cmp 'ne 'u32 (u32v "h_ab") (u32l 0))
-                  (list (cg/c-st 'shared 'u32 (u32v "sbad") (u32l 1)))
-                  (append
-                    (list (cg/c-multimem-red 'release-sys 'add 'u64 (u64v "mc_f") (u64l 1))
-                          (cg/c-let "w_err" 'u32 (u32l 0)))
-                    (stmts-mm-spin (u64v "uc_f") (u64v "need") hctl ctl (u64v "tmo") "w_err")
-                    (list (cg/c-if (cg/c-cmp 'ne 'u32 (u32v "w_err") (u32l 0))
-                            (list (cg/c-st 'shared 'u32 (u32v "sbad") (u32v "w_err")))
-                            nil)))))))
-          nil)
-        (cg/c-sync 0)
-        (cg/c-let "bad" 'u32 (cg/c-ld 'u32 'shared (u32v "sbad")))
-        (cg/c-if (cg/c-cmp 'ne 'u32 (u32v "bad") (u32l 0))
-          (list
-            (cg/c-if (pv "tid0")
-              (list
-                (cg/c-if (cg/c-cmp 'ne 'u32 (u32v "bad") (u32l 3))
-                  (list (cg/c-st 'global-relaxed-sys 'u32 (cg/c-ptr-add hctl (u64l 4)) (u32v "bad")))
-                  nil)
-                (cg/c-st 'global-relaxed-gpu 'u32 (cg/c-ptr-add ctl (u64l 12)) (u32l 1)))
-              nil)
-            (cg/c-return))
-          nil)
-        (cg/c-if (pv "tid0") (list (cg/c-st 'global-relaxed-sys 'u64 (u64v "uc_f") (u64l 0))) nil)
-        (cg/c-if (cg/c-cmp 'ne 'u64 (u64v "n") (u64l 0))
-          (append red-ss (list (cg/c-sync 0)))
-          nil)
-        (cg/c-if (pv "tid0")
-          (list
-            (cg/c-let "do_adv" 'bool (pv "one_cta"))
-            (cg/c-if (cg/c-unop 'bool 'not (pv "one_cta"))
-              (list
-                (cg/c-let "old_d" 'u32 (u32l 0))
-                (cg/c-atom "old_d" 'relaxed-gpu-global 'add 'u32 (cg/c-ptr-add ctl (u64l 8)) (u32l 1))
-                (cg/c-if (cg/c-cmp 'eq 'u32 (cg/c-binop 'u32 'add (u32v "old_d") (u32l 1)) (u32v "ncta"))
-                  (list (cg/c-st 'global-relaxed-gpu 'u32 (cg/c-ptr-add ctl (u64l 8)) (u32l 0))
-                        (cg/c-set "do_adv" 'bool (cg/c-lit 'bool t)))
-                  nil))
-              nil)
-            (cg/c-if (pv "do_adv")
-              (list (cg/c-st 'global-relaxed-gpu 'u64 ctl (cg/c-binop 'u64 'add (u64v "ep") (u64l 1)))
-                    (cg/c-st 'global-relaxed-sys 'u64 (cg/c-ptr-add hctl (u64l 72)) (u64v "ep")))
-              nil))
-          nil))))
+      (gt/g3 "[
+B0
+?btid0,[
+?=#uuc_ab,U0[
+T@uusbad,U3][
+?=#uuh_ab,U0[
+T@uusbad,U1][%a
+Lw_err,uU0*b
+?=#uuw_err,U0[
+T@uusbad,uw_err,]_]]]_
+B0
+Lbad,uDu@usbad,
+?=#uubad,U0[
+?btid0,[
+?=#uubad,U3[
+T$euPwhctl,W4ubad,]_
+T$fuPwctl,W12U1]_
+.]_
+?btid0,[
+T$ewwuc_f,W0]_
+?=#wwn,W0[*c
+B0]_
+?btid0,[
+Ldo_adv,bbone_cta,
+?!b!bone_cta,[
+Lold_d,uU0
+~b'old_d,$s+uPwctl,W8U1
+?==u+u+uold_d,U1uncta,[
+T$fuPwctl,W8U0
+Sdo_adv,bKb^]_]_
+?bdo_adv,[
+T$fwwctl,+w+wep,W1
+T$ewPwhctl,W72wep,]_]_]"
+        (cg/c-multimem-red 'release-sys 'add 'u64 (u64v "mc_f") (u64l 1))
+        (stmts-mm-spin (u64v "uc_f") (u64v "need") hctl ctl (u64v "tmo") "w_err")
+        red-ss)))
 
   ;; Builds one NVSwitch-5 multimem AllReduce CabiKernel (alien_mm_bf16 or alien_mm_f32).
   (def- mk-mm-ar ((is-bf16 bool)) -> any
     (let* ((name (if is-bf16 "alien_mm_bf16" "alien_mm_f32"))
-           (params (list (cg/cparam-ptr "in") (cg/cparam-ptr "out")
-                         (cg/cparam-ptr "uc") (cg/cparam-ptr "mc")
-                         (cg/cparam-ptr "ctl") (cg/cparam-ptr "hctl")
-                         (cg/cparam-scalar "n" 'u64) (cg/cparam-scalar "slot" 'u64)
-                         (cg/cparam-scalar "foff" 'u64) (cg/cparam-scalar "tmo" 'u64)
-                         (cg/cparam-scalar "W" 'u32) (cg/cparam-scalar "op" 'u32)))
-           (ctl (u64v "ctl"))
-           (hctl (u64v "hctl"))
+           (params (gt/g "[kin,kout,kuc,kmc,kctl,khctl,jn,wjslot,wjfoff,wjtmo,wjW,ujop,u]"))
            (ra-decl (if is-bf16
                       (list (cg/c-reg-array "v" 'b32 8))
-                      (list (cg/c-reg-array "v" 'b32 8) (cg/c-reg-array "f" 'f32 8))))
+                      (gt/g "[
+Rv,B8
+Rf,f8]")))
            (setup
-             (list
-               (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
-               (cg/c-let "cid" 'u32 (cg/c-coord 'bid-x))
-               (cg/c-let "ncta" 'u32 (cg/c-coord 'gdim-x))
-               (cg/c-let "ntid" 'u32 (cg/c-coord 'bdim-x))
-               (cg/c-let "st2" 'u32 (cg/c-binop 'u32 'shl (u32v "ntid") (u32l 1)))
-               (cg/c-let "sbad" 'u32 (cg/c-smem-base "s_bad"))
-               (cg/c-let "one_cta" 'bool (cg/c-cmp 'eq 'u32 (u32v "ncta") (u32l 1)))
-               (cg/c-let "tid0" 'bool (cg/c-cmp 'eq 'u32 (u32v "tid") (u32l 0)))
-               (cg/c-let "tc_or" 'u32 (cg/c-binop 'u32 'bit-or (u32v "tid") (u32v "cid")))
-               (cg/c-let "h_ab" 'u32 (u32l 0))
-               (cg/c-if (cg/c-cmp 'eq 'u32 (u32v "tc_or") (u32l 0))
-                 (list (cg/c-set "h_ab" 'u32 (cg/c-ld 'u32 'global-relaxed-sys hctl)))
-                 nil)
-               (cg/c-let "ep" 'u64 (cg/c-ld 'u64 'global-relaxed-gpu ctl))
-               (cg/c-let "c_ab" 'u32 (u32l 0))
-               (cg/c-if (pv "tid0")
-                 (list (cg/c-set "c_ab" 'u32 (cg/c-ld 'u32 'global-relaxed-gpu (cg/c-ptr-add ctl (u64l 12))))
-                       (cg/c-st 'shared 'u32 (u32v "sbad") (u32l 0)))
-                 nil)
-               (cg/c-if (cg/c-cmp 'eq 'u32 (cg/c-binop 'u32 'bit-or (u32v "tc_or") (u32v "c_ab")) (u32l 0))
-                 (list (cg/c-st 'global-relaxed-sys 'u64 (cg/c-ptr-add hctl (u64l 64)) (u64v "ep")))
-                 nil)
-               (cg/c-let "sb" 'u64 (cg/c-binop 'u64 'bit-and (u64v "ep") (u64l 1)))
-               (cg/c-let "s_off" 'u64 (cg/c-binop 'u64 'mul (u64v "sb") (u64v "slot")))
-               (cg/c-let "f_off" 'u64
-                 (cg/c-binop 'u64 'add (u64v "foff")
-                             (cg/c-binop 'u64 'add (cg/c-binop 'u64 'shl (u64v "sb") (u32l 9))
-                                         (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'u32 (u32v "cid")) (u32l 3)))))
-               (cg/c-let "uc_f" 'u64 (cg/c-ptr-add (u64v "uc") (u64v "f_off")))
-               (cg/c-let "mc_f" 'u64 (cg/c-ptr-add (u64v "mc") (u64v "f_off")))
-               (cg/c-let "uc_b" 'u64 (cg/c-ptr-add (u64v "uc") (u64v "s_off")))
-               (cg/c-let "mc_b" 'u64 (cg/c-ptr-add (u64v "mc") (u64v "s_off")))
-               (cg/c-let "need" 'u64 (cg/c-cast 'u64 'u32 (u32v "W")))
-               (cg/c-let "n32" 'u32 (u32l 0))
-               (cg/c-let "ve" 'u32 (u32l 0))
-               (cg/c-let "c_lo" 'u32 (u32l 0))
-               (cg/c-let "c_hi" 'u32 (u32l 0))
-               (cg/c-let "vi" 'u32 (u32l 0))
-               (cg/c-let "is_last" 'bool (cg/c-lit 'bool nil))
-               (cg/c-if (cg/c-cmp 'ne 'u64 (u64v "n") (u64l 0))
-                 (append (stmts-ar-range is-bf16) (stmts-ar-publish is-bf16))
-                 nil)))
+             (gt/g2 "[
+Ltid,uxt
+Lcid,uxx
+Lncta,uxV
+Lntid,uxW
+Lst2,u+uLuntid,U1
+Lsbad,uzs_bad,
+Lone_cta,b==uuncta,U1
+Ltid0,b==uutid,U0
+Ltc_or,u+uoutid,ucid,
+Lh_ab,uU0
+?==uutc_or,U0[
+Sh_ab,uDu$ewhctl,]_
+Lep,wDw$fwctl,
+Lc_ab,uU0
+?btid0,[
+Sc_ab,uDu$fPwctl,W12
+T@uusbad,U0]_
+?==u+uoutc_or,uc_ab,U0[
+T$ewPwhctl,W64wep,]_
+Lsb,w+w&wep,W1
+Ls_off,w+w.wsb,wslot,
+Lf_off,w+w+wfoff,+w++wLwsb,U9+wLCwuucid,U3
+Luc_f,wPwuc,wf_off,
+Lmc_f,wPwmc,wf_off,
+Luc_b,wPwuc,ws_off,
+Lmc_b,wPwmc,ws_off,
+Lneed,wCwuuW,
+Ln32,uU0
+Lve,uU0
+Lc_lo,uU0
+Lc_hi,uU0
+Lvi,uU0
+Lis_last,bKb_
+?=#wwn,W0[*a*b]_]" (stmts-ar-range is-bf16) (stmts-ar-publish is-bf16)))
            (body (append ra-decl setup (stmts-ar-sync-and-reduce is-bf16))))
-      (cg/make-cabikernel name params '(1024 1 1) nil (list (cg/csmem-static "s_bad" 4 4)) body)))
+      (gt/g4 "N%a%b%c_[Ys_bad,4,4]%d" name params '(1024 1 1) body)))
 
   ;; Emits the complete PTX 8.5 NVSwitch-5 multimem AllReduce module.
   (def emit-dist-oneshot-ptx () -> str

@@ -5,6 +5,7 @@
 
 (module emit_hstu_prefix_util
   (import ptx_emit_cabi :as cg)
+  (import emit_gir_table :as gt)
   (export v-u32 v-i32 v-u64 v-i64 v-f32 v-bool v-u16
           u32-lit i32-lit u64-lit f32-lit f32-ninf
           u32-add u32-sub u32-mul u32-div u32-and u32-or u32-xor u32-shl u32-shr
@@ -27,7 +28,7 @@
   (def i32-lit ((v i64)) -> any (cg/c-lit 'i32 v))
   (def u64-lit ((v i64)) -> any (cg/c-lit 'u64 v))
   (def f32-lit ((v f64)) -> any (cg/c-lit 'f32 v))
-  (def f32-ninf () -> any (cg/c-bitcast 'f32 'u32 (u32-lit 4286578688)))
+  (def f32-ninf () -> any (gt/g "cfuU4286578688"))
 
   ;; Unsigned 32-bit arithmetic and bit ops.
   (def u32-add ((a any) (b any)) -> any (cg/c-binop 'u32 'add a b))
@@ -52,7 +53,7 @@
   (def u64-shl ((a any) (b any)) -> any (cg/c-binop 'u64 'shl a b))
   (def u32->u64 ((a any)) -> any (cg/c-cast 'u64 'u32 a))
   (def i32->u32 ((a any)) -> any (cg/c-cast 'u32 'i32 a))
-  (def i32->u64 ((a any)) -> any (u32->u64 (i32->u32 a)))
+  (def i32->u64 ((a any)) -> any (gt/g1 "CwuCui%a" a))
 
   ;; Floating-point arithmetic.
   (def f32-add ((a any) (b any)) -> any (cg/c-binop 'f32 'add a b))
@@ -64,21 +65,21 @@
   (def ptr-off ((base any) (idx-u64 any) (elem-bytes i64)) -> any
     (cond
       ((fx= elem-bytes 1) (cg/c-ptr-add base idx-u64))
-      ((fx= elem-bytes 2) (cg/c-ptr-add base (u64-shl idx-u64 (u32-lit 1))))
-      ((fx= elem-bytes 4) (cg/c-ptr-add base (u64-shl idx-u64 (u32-lit 2))))
-      ((fx= elem-bytes 8) (cg/c-ptr-add base (u64-shl idx-u64 (u32-lit 3))))
-      ((fx= elem-bytes 16) (cg/c-ptr-add base (u64-shl idx-u64 (u32-lit 4))))
-      (t (cg/c-ptr-add base (u64-mul idx-u64 (u64-lit elem-bytes))))))
+      ((fx= elem-bytes 2) (gt/g2 "P%a+wL%bU1" base idx-u64))
+      ((fx= elem-bytes 4) (gt/g2 "P%a+wL%bU2" base idx-u64))
+      ((fx= elem-bytes 8) (gt/g2 "P%a+wL%bU3" base idx-u64))
+      ((fx= elem-bytes 16) (gt/g2 "P%a+wL%bU4" base idx-u64))
+      (t (gt/g3 "P%a+w.%bW%c" base idx-u64 elem-bytes))))
 
   ;; Computes shared-space u32 byte offset base + elem-idx * elem-bytes.
   (def smem-off ((base any) (idx-u32 any) (elem-bytes i64)) -> any
     (cond
       ((fx= elem-bytes 1) (u32-add base idx-u32))
-      ((fx= elem-bytes 2) (u32-add base (u32-shl idx-u32 (u32-lit 1))))
-      ((fx= elem-bytes 4) (u32-add base (u32-shl idx-u32 (u32-lit 2))))
-      ((fx= elem-bytes 8) (u32-add base (u32-shl idx-u32 (u32-lit 3))))
-      ((fx= elem-bytes 16) (u32-add base (u32-shl idx-u32 (u32-lit 4))))
-      (t (u32-add base (u32-mul idx-u32 (u32-lit elem-bytes))))))
+      ((fx= elem-bytes 2) (gt/g2 "+u+%a+uL%bU1" base idx-u32))
+      ((fx= elem-bytes 4) (gt/g2 "+u+%a+uL%bU2" base idx-u32))
+      ((fx= elem-bytes 8) (gt/g2 "+u+%a+uL%bU3" base idx-u32))
+      ((fx= elem-bytes 16) (gt/g2 "+u+%a+uL%bU4" base idx-u32))
+      (t (gt/g3 "+u+%a+u.%bU%c" base idx-u32 elem-bytes))))
 
   ;; Unrolls f(i) for i = lo .. hi - 1 into a statement list.
   (def unroll-stmts ((lo i64) (hi i64) (f any)) -> (list any)
@@ -86,69 +87,55 @@
 
   ;; Butterfly warp sum reduction on f32 var.
   (def hp-warp-sum ((var str)) -> any
-    (cg/c-seq
-      (list
-        (cg/c-set var 'f32 (f32-add (v-f32 var) (cg/c-shfl 'f32 'bfly (v-f32 var) (u32-lit 16) (u32-lit 31) (u32-lit 4294967295))))
-        (cg/c-set var 'f32 (f32-add (v-f32 var) (cg/c-shfl 'f32 'bfly (v-f32 var) (u32-lit 8) (u32-lit 31) (u32-lit 4294967295))))
-        (cg/c-set var 'f32 (f32-add (v-f32 var) (cg/c-shfl 'f32 'bfly (v-f32 var) (u32-lit 4) (u32-lit 31) (u32-lit 4294967295))))
-        (cg/c-set var 'f32 (f32-add (v-f32 var) (cg/c-shfl 'f32 'bfly (v-f32 var) (u32-lit 2) (u32-lit 31) (u32-lit 4294967295))))
-        (cg/c-set var 'f32 (f32-add (v-f32 var) (cg/c-shfl 'f32 'bfly (v-f32 var) (u32-lit 1) (u32-lit 31) (u32-lit 4294967295)))))))
+    (gt/g1 "Q[
+S%af+f+f%aqfFf%aU16U31U4294967295
+S%af+f+f%aqfFf%aU8U31U4294967295
+S%af+f+f%aqfFf%aU4U31U4294967295
+S%af+f+f%aqfFf%aU2U31U4294967295
+S%af+f+f%aqfFf%aU1U31U4294967295]" var))
 
   ;; Computes 1/sqrt(x) with one Newton-Raphson refinement step into dst-var.
   (def hp-rsqrt-into ((dst-var str) (x-e any)) -> any
-    (cg/c-seq
-      (list
-        (cg/c-let "__rx" 'f32 x-e)
-        (cg/c-let "__rr" 'f32 (cg/c-math 'rsqrt-approx (v-f32 "__rx")))
-        (cg/c-set dst-var 'f32
-                  (f32-mul (v-f32 "__rr")
-                           (f32-sub (f32-lit 1.5)
-                                    (f32-mul (f32-mul (f32-mul (f32-lit 0.5) (v-f32 "__rx")) (v-f32 "__rr"))
-                                             (v-f32 "__rr"))))))))
+    (gt/g2 "Q[
+L__rx,f%a
+L__rr,fM$cf__rx,
+S%bf+f.f__rr,+f-F$1.5,+f.+f.+f.F$0.5,f__rx,f__rr,f__rr,]" x-e dst-var))
 
   ;; Clamped exact SiLU(x): x < -80 -> 0, x > 80 -> x, else x / (1 + ex2_ftz(-x * log2(e))).
   (def hp-silu ((x-e any)) -> any
-    (let* ((e (cg/c-math 'ex2-ftz (f32-mul (cg/c-unop 'f32 'neg x-e) (f32-lit 1.4426950408889634))))
-           (mid (f32-div x-e (f32-add (f32-lit 1.0) e))))
-      (cg/c-select 'f32 (cg/c-cmp 'lt 'f32 x-e (f32-lit -80.0)) (f32-lit 0.0)
-                   (cg/c-select 'f32 (cg/c-cmp 'gt 'f32 x-e (f32-lit 80.0)) x-e mid))))
+    (let* ((e (gt/g1 "ME+f.!fn%aF$1.4426950408889634," x-e))
+           (mid (gt/g2 "+f/%a+f+F$1,%b" x-e e)))
+      (gt/g2 "Xf={f%aF$-80,F$0,Xf=}f%aF$80,%a%b" x-e mid)))
 
   ;; Clamped fast SiLU(x): x < -80 -> 0, x > 80 -> x, else x * rcp_ftz(1 + ex2_ftz(-x * log2(e))).
   (def hp-silu-fast ((x-e any)) -> any
-    (let* ((e (cg/c-math 'ex2-ftz (f32-mul (cg/c-unop 'f32 'neg x-e) (f32-lit 1.4426950408889634))))
-           (mid (f32-mul x-e (cg/c-math 'rcp-ftz (f32-add (f32-lit 1.0) e)))))
-      (cg/c-select 'f32 (cg/c-cmp 'lt 'f32 x-e (f32-lit -80.0)) (f32-lit 0.0)
-                   (cg/c-select 'f32 (cg/c-cmp 'gt 'f32 x-e (f32-lit 80.0)) x-e mid))))
+    (let* ((e (gt/g1 "ME+f.!fn%aF$1.4426950408889634," x-e))
+           (mid (gt/g2 "+f.%aM2+f+F$1,%b" x-e e)))
+      (gt/g2 "Xf={f%aF$-80,F$0,Xf=}f%aF$80,%a%b" x-e mid)))
 
   ;; Computes logarithmic time-gap bucket min(32 - clz(dt), T_buckets - 1) for dt > 0, else 0.
   (def hp-time-bucket ((dt-i32 any) (tb-u32 any)) -> any
-    (let* ((ok (cg/c-binop 'bool 'bit-and
-                           (cg/c-cmp 'gt 'i32 dt-i32 (i32-lit 0))
-                           (cg/c-cmp 'gt 'u32 tb-u32 (u32-lit 1))))
-           (b (u32-sub (u32-lit 32) (cg/c-clz (i32->u32 dt-i32))))
-           (cl (cg/c-select 'u32 (cg/c-cmp 'lt 'u32 b tb-u32) b (u32-sub tb-u32 (u32-lit 1)))))
-      (cg/c-select 'u32 ok cl (u32-lit 0))))
+    (let* ((ok (gt/g2 "+b&=}i%aI0=}u%bU1" dt-i32 tb-u32))
+           (b (gt/g1 "+u-U32~ECui%a" dt-i32))
+           (cl (gt/g2 "Xu={u%a%b%a+u-%bU1" b tb-u32)))
+      (gt/g2 "Xu%a%bU0" ok cl)))
 
   ;; Loads element at idx-u64 from global ptr as f32 (converting bf16 when is-bf16 is true).
   (def hp-ld-elem ((is-bf16 bool) (ptr-e any) (idx-u64 any)) -> any
     (if is-bf16
-      (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (ptr-off ptr-e idx-u64 2)))
-      (cg/c-ld 'f32 'global (ptr-off ptr-e idx-u64 4))))
+      (gt/g2 "eDhgP%a+wL%bU1" ptr-e idx-u64)
+      (gt/g2 "DfgP%a+wL%bU2" ptr-e idx-u64)))
 
   ;; Stores f32 val-e at idx-u64 of global ptr (converting to bf16 when is-bf16 is true).
   (def hp-st-elem ((is-bf16 bool) (ptr-e any) (idx-u64 any) (val-e any)) -> any
     (if is-bf16
-      (cg/c-st 'global 'u16 (ptr-off ptr-e idx-u64 2) (cg/c-f32-to-bf16 val-e))
-      (cg/c-st 'global 'f32 (ptr-off ptr-e idx-u64 4) val-e)))
+      (gt/g3 "TghP%a+wL%bU1E%c" ptr-e idx-u64 val-e)
+      (gt/g3 "TgfP%a+wL%bU2%c" ptr-e idx-u64 val-e)))
 
   ;; Maps NaN to -inf while leaving all non-NaN f32 values unchanged.
   (def hp-sanitize ((v-e any)) -> any
-    (cg/c-select 'f32 (cg/c-cmp 'eq 'f32 v-e v-e) v-e (f32-ninf)))
+    (gt/g1 "Xf==f%a%a%acfuU4286578688" v-e))
 
   ;; Returns true iff (va, ia) strictly beats (vb, ib) under higher-score, smaller-id tie-break.
   (def hp-better ((va any) (ia any) (vb any) (ib any)) -> any
-    (cg/c-binop 'bool 'bit-or
-                (cg/c-cmp 'gt 'f32 va vb)
-                (cg/c-binop 'bool 'bit-and
-                            (cg/c-cmp 'eq 'f32 va vb)
-                            (cg/c-cmp 'lt 'i32 ia ib)))))
+    (gt/g4 "+bo=}f%a%b+b&==f%a%b={i%c%d" va vb ia ib)))
