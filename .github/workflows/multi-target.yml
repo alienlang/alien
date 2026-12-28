@@ -2911,6 +2911,18 @@ jobs:
           run_ratchet() {
             local base="$1"
             echo "[ratchet] comparing $base .. $head"
+            if origin_is_promisor; then
+              local pf_dir=""
+              pf_dir=$(mktemp -d)
+              trap 'rm -rf -- "${pf_dir:-}"' EXIT
+              git diff --raw --no-renames --no-abbrev "$base" "$head" > "$pf_dir/raw"
+              awk '$1 != ":040000" && $1 != ":160000" && length($3) == 40 && $3 !~ /[^0-9a-f]/ && $3 != "0000000000000000000000000000000000000000" { print $3 }
+                   $2 != "040000" && $2 != "160000" && length($4) == 40 && $4 !~ /[^0-9a-f]/ && $4 != "0000000000000000000000000000000000000000" { print $4 }' "$pf_dir/raw" \
+                | sort -u > "$pf_dir/want"
+              fetch_missing_blobs "$pf_dir" "base/head"
+              rm -rf -- "$pf_dir"
+              trap - EXIT
+            fi
             if git cat-file -e "$base:bench/verify/rv_proof_value.aln"; then
               local trusted
               trusted=$(mktemp -d)
@@ -2958,6 +2970,58 @@ jobs:
               *) echo "[FAIL] git grep failed with exit $rc while inspecting $rev" >&2; exit 1 ;;
             esac
           }
+          origin_is_promisor() {
+            local rc=0 val=""
+            val=$(git config --bool --get remote.origin.promisor) || rc=$?
+            case "$rc" in
+              0) [ "$val" = "true" ] ;;
+              1) return 1 ;;
+              *) echo "[FAIL] git config failed with exit $rc reading remote.origin.promisor" >&2; exit 1 ;;
+            esac
+          }
+          verify_blob_batch_check() {
+            local want_file="$1" got_file="$2" label="$3"
+            awk -v label="$label" '
+              NR == FNR { want[NR] = $0; nw = NR; next }
+              {
+                ng = FNR
+                if (ng > nw) {
+                  printf "[FAIL] %s: batch-check returned more lines than requested (%d > %d)\n", label, ng, nw > "/dev/stderr"
+                  bad = 1
+                  exit 1
+                }
+                if ($0 != (want[ng] " blob") && $0 != (want[ng] " missing")) {
+                  printf "[FAIL] %s: invalid batch-check line %d (want %s): %s\n", label, ng, want[ng], $0 > "/dev/stderr"
+                  bad = 1
+                  exit 1
+                }
+              }
+              END {
+                if (bad) exit 1
+                if (ng + 0 != nw + 0) {
+                  printf "[FAIL] %s: batch-check returned %d lines for %d inputs\n", label, ng + 0, nw + 0 > "/dev/stderr"
+                  exit 1
+                }
+              }
+            ' "$want_file" "$got_file"
+          }
+          fetch_missing_blobs() {
+            local pf_dir="$1" label="$2" missing="" still_missing=""
+            [ -s "$pf_dir/want" ] || return 0
+            GIT_NO_LAZY_FETCH=1 git cat-file --batch-check='%(objectname) %(objecttype)' < "$pf_dir/want" > "$pf_dir/check"
+            verify_blob_batch_check "$pf_dir/want" "$pf_dir/check" "$label"
+            missing=$(awk '$2 != "blob" { print $1 }' "$pf_dir/check")
+            if [ -n "$missing" ]; then
+              printf '%s\n' "$missing" | xargs -r -n 500 git fetch --no-tags --no-write-fetch-head origin
+              GIT_NO_LAZY_FETCH=1 git cat-file --batch-check='%(objectname) %(objecttype)' < "$pf_dir/want" > "$pf_dir/check"
+              verify_blob_batch_check "$pf_dir/want" "$pf_dir/check" "$label"
+              still_missing=$(awk '$2 != "blob" { print $1 }' "$pf_dir/check")
+              if [ -n "$still_missing" ]; then
+                echo "[FAIL] missing ${label} blobs after prefetch" >&2
+                exit 1
+              fi
+            fi
+          }
 
           if [ "$EVENT_NAME" = "pull_request" ]; then
             test -n "$PR_BASE"
@@ -2968,7 +3032,21 @@ jobs:
           else
             is_shallow=$(git rev-parse --is-shallow-repository)
             if [ "$is_shallow" = "true" ]; then
-              git fetch --no-tags --unshallow origin "$GITHUB_SHA"
+              git fetch --no-tags --filter=blob:none --unshallow origin "$GITHUB_SHA"
+            fi
+            if origin_is_promisor; then
+              mt_dir=$(mktemp -d)
+              trap 'rm -rf -- "${mt_dir:-}"' EXIT
+              git log --full-history -m --root --no-renames --raw --no-abbrev --format='' "$head" -- .github/workflows/multi-target.yml > "$mt_dir/log"
+              awk '$2 != "040000" && $2 != "160000" && length($4) == 40 && $4 !~ /[^0-9a-f]/ && $4 != "0000000000000000000000000000000000000000" { print $4 }' "$mt_dir/log" \
+                | sort -u > "$mt_dir/want"
+              if [ ! -s "$mt_dir/want" ]; then
+                echo "[FAIL] no .github/workflows/multi-target.yml blobs found in history of $head" >&2
+                exit 1
+              fi
+              fetch_missing_blobs "$mt_dir" ".github/workflows/multi-target.yml"
+              rm -rf -- "$mt_dir"
+              trap - EXIT
             fi
 
             stable=no
