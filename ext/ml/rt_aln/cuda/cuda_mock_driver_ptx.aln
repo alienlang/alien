@@ -1,0 +1,368 @@
+;;; PTX launch metadata, module/function handles and the batch-copy test kernel.
+(module cuda_mock_driver_ptx
+  (import cuda_mock_driver_state :as st)
+  (import cuda_mock_driver_work :as w)
+  (export module-op optin-smem)
+
+  ;; Whole-token clauses avoid treating labels, comments or quoted diagnostics as declarations.
+  (struct Layout (max any) (required any) (static int) (params any))
+
+  ;; Opt-in shared-memory limits used by the mock device families.
+  (def optin-smem ((s st/MockState)) -> int
+    (let ((major (st/option s "cc-major" 8)))
+      (if (>= major 9) 232448 166912)))
+
+  ;; PTX identifiers can contain percent, dollar, underscore and embedded periods.
+  (def- token-byte? ((b i64)) -> bool
+    (or (and (>= b 48) (<= b 57)) (and (>= b 65) (<= b 90)) (and (>= b 97) (<= b 122))
+        (= b 95) (= b 36) (= b 37) (= b 46)))
+
+  ;; Consume one word or directive, leaving the separator for the lexer.
+  (def- word-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (< i n) (token-byte? (byte s i))) (word-end s (fx+ i 1) n) i))
+
+  ;; Advance across a line comment.
+  (def- line-end ((s str) (i i64) (n i64)) -> i64
+    (if (or (>= i n) (= (byte s i) 10) (= (byte s i) 13)) i (line-end s (fx+ i 1) n)))
+
+  ;; Advance just past a block comment; -1 signals an unterminated token.
+  (def- comment-end ((s str) (i i64) (n i64)) -> i64
+    (cond ((>= (fx+ i 1) n) -1)
+          ((and (= (byte s i) 42) (= (byte s (fx+ i 1)) 47)) (fx+ i 2))
+          (t (comment-end s (fx+ i 1) n))))
+
+  ;; Skip escaped quotes as data, not directives.
+  (def- quote-end ((s str) (i i64) (n i64)) -> i64
+    (cond ((>= i n) -1) ((= (byte s i) 34) (fx+ i 1))
+          ((= (byte s i) 92) (quote-end s (fx+ i 2) n))
+          (t (quote-end s (fx+ i 1) n))))
+
+  ;; The scanner returns a token list or the first lexical error.
+  (def- tokenize ((s str) (i i64) (n i64) (rev (list str))) -> any
+    (if (>= i n) (reverse rev)
+      (let* ((b (byte s i)) (j (fx+ i 1)) (next (if (< j n) (byte s j) 0)))
+        (cond ((or (= b 32) (and (>= b 9) (<= b 13))) (tokenize s j n rev))
+              ((and (= b 47) (= next 47)) (tokenize s (line-end s (fx+ j 1) n) n rev))
+              ((and (= b 47) (= next 42))
+               (let ((k (comment-end s (fx+ j 1) n)))
+                 (if (< k 0) "unterminated PTX comment" (tokenize s k n rev))))
+              ((= b 34)
+               (let ((k (quote-end s j n)))
+                 (if (< k 0) "unterminated PTX quote" (tokenize s k n rev))))
+              ((token-byte? b)
+               (let ((k (word-end s j n))) (tokenize s k n (cons (sub s i k) rev))))
+              (t (tokenize s j n (cons (sub s i j) rev)))))))
+
+  ;; One hexadecimal digit value, or -1 for a non-hex byte.
+  (def- hex-digit ((b i64)) -> int
+    (cond ((and (>= b 48) (<= b 57)) (- b 48))
+          ((and (>= b 97) (<= b 102)) (+ 10 (- b 97)))
+          ((and (>= b 65) (<= b 70)) (+ 10 (- b 65)))
+          (t -1)))
+
+  ;; Parse a 0x-prefixed hexadecimal integer with exact arithmetic.
+  (def- hex-decimal ((s str) (i i64) (n int)) -> int
+    (if (= i (len s)) (if (= i 2) -1 n)
+      (let ((d (hex-digit (byte s i))))
+        (if (= d -1) -1 (hex-decimal s (fx+ i 1) (+ (* n 16) d))))))
+
+  ;; Parse unsigned decimal or 0x hexadecimal metadata without an intermediate fixnum.
+  (def- decimal ((s any) (i i64) (n int)) -> int
+    (cond ((not (stringp s)) -1)
+          ((= i (len s)) (if (= i 0) -1 n))
+          ((and (= i 0) (> (len s) 2) (= (byte s 0) 48) (or (= (byte s 1) 120) (= (byte s 1) 88)))
+           (hex-decimal s 2 0))
+          (t (let ((b (byte s i))) (if (and (>= b 48) (<= b 57)) (decimal s (fx+ i 1) (+ (* n 10) (- b 48))) -1)))))
+
+  ;; Parse up to three axes, filling omitted PTX dimension suffixes with 1.
+  (def- axes ((ts (list str)) (rev (list int))) -> any
+    (let* ((d (decimal (car ts) 0 0)) (ds (cons d rev)) (rest (cdr ts)))
+      (cond ((or (<= d 0) (not (st/u32? d))) "bad PTX thread dimension")
+            ((equal (car rest) ",")
+             (if (= (len ds) 3) "too many PTX thread dimensions" (axes (cdr rest) ds)))
+            (t (let ((xs (reverse ds)))
+                 (cons (vec (car xs) (if (cdr xs) (cadr xs) 1) (if (cddr xs) (car (cddr xs)) 1)) rest))))))
+
+  ;; Shared scalar element sizes in bytes, or 0 for tokens other than a type.
+  (def- scalar-width ((tok str)) -> int
+    (cond ((or (equal tok ".b8") (equal tok ".u8") (equal tok ".s8")) 1)
+          ((or (equal tok ".b16") (equal tok ".u16") (equal tok ".s16") (equal tok ".f16") (equal tok ".bf16")) 2)
+          ((or (equal tok ".b32") (equal tok ".u32") (equal tok ".s32") (equal tok ".f32") (equal tok ".f16x2")) 4)
+          ((or (equal tok ".b64") (equal tok ".u64") (equal tok ".s64") (equal tok ".f64")) 8)
+          ((equal tok ".b128") 16)
+          (t 0)))
+
+  ;; Align the start of the next object; do not pad the final object's footprint.
+  (def- padded ((n int) (align int)) -> int (* align (/ (+ n (- align 1)) align)))
+
+  ;; Consume a name before parsing its extents, also after each comma.
+  (def- shared-name ((ts (list str)) (w int) (acc int) (align int) (external bool)) -> any
+    (let ((name (car ts)))
+      (if (and (stringp name) (token-byte? (byte name 0)) (not (= (byte name 0) 46)))
+        (extent (cdr ts) w w acc align external) "bad PTX shared name")))
+
+  ;; Multiply array extents and align each following comma-separated declarator.
+  (def- extent ((ts (list str)) (w int) (n int) (acc int) (align int) (external bool)) -> any
+    (cond ((null ts) "unterminated shared declaration")
+          ((equal (car ts) ";") (cons (+ acc n) (cdr ts)))
+          ((equal (car ts) "[")
+           (let* ((r (cdr ts)) (unsized (equal (car r) "]")) (d (decimal (car r) 0 0)))
+             (cond ((and unsized external) (extent (cdr r) w 0 acc align external))
+                   ((and (> d 0) (equal (cadr r) "]")) (extent (cddr r) w (* n d) acc align external))
+                   (t "bad PTX shared array extent"))))
+          ((equal (car ts) ",") (shared-name (cdr ts) w (padded (+ acc n) align) align external))
+          (t "bad PTX shared declaration")))
+
+  ;; Parse one declaration and account for its explicit or natural alignment.
+  (def- shared ((ts (list str)) (total int) (align int) (lanes int) (external bool)) -> any
+    (cond ((null ts) "incomplete PTX shared declaration")
+          ((equal (car ts) ".align")
+           (let ((n (decimal (cadr ts) 0 0)))
+             (if (or (<= n 0) (> n 256) (not (= (u64-and n (- n 1)) 0))) "bad PTX shared alignment"
+               (shared (cddr ts) total n lanes external))))
+          ((equal (car ts) ".v2") (shared (cdr ts) total align 2 external))
+          ((equal (car ts) ".v4") (shared (cdr ts) total align 4 external))
+          (t (let* ((w (* lanes (scalar-width (car ts)))) (a (if (= align 0) w align))
+                    (n (if (> w 0) (shared-name (cdr ts) w (padded total a) a external) "unsupported PTX shared type")))
+               (cond ((stringp n) n)
+                     (external (cons total (cdr n)))
+                     (t n))))))
+
+  ;; Scan the body through nested scopes; static shared declarations accumulate in bytes.
+  (def- body ((ts (list str)) (depth int) (total int) (external bool)) -> any
+    (cond ((null ts) "unterminated PTX kernel body")
+          ((equal (car ts) "{") (body (cdr ts) (+ depth 1) total nil))
+          ((equal (car ts) "}") (if (= depth 1) (cons total (cdr ts)) (body (cdr ts) (- depth 1) total nil)))
+          ((equal (car ts) ".shared")
+           (let ((r (shared (cdr ts) total 0 1 external)))
+             (if (stringp r) r (body (cdr r) depth (car r) nil))))
+          (t (body (cdr ts) depth total (equal (car ts) ".extern")))))
+
+  ;; True for floating point parameter spellings.
+  (def- float-param? ((tok str)) -> bool
+    (or (equal tok ".f16") (equal tok ".bf16") (equal tok ".f32") (equal tok ".f64")))
+
+  ;; PTX alignments are positive powers of two.
+  (def- valid-align? ((n int)) -> bool
+    (and (> n 0) (<= n 256) (= (u64-and n (- n 1)) 0)))
+
+  ;; Descriptor is #(element-width spelling element-count-or-nil pointee-alignment explicit-pointer).
+  (def- param-name ((ts (list str)) (type str) (align int) (ptr bool)) -> any
+    (let* ((name (car ts)) (array (equal (cadr ts) "["))
+           (n (if array (decimal (car (cddr ts)) 0 0) 0)))
+      (cond ((or (not (stringp name)) (not (token-byte? (byte name 0))) (= (byte name 0) 46)) "bad PTX parameter name")
+            ((and array (or ptr (<= n 0) (not (equal (cadr (cddr ts)) "]")))) "bad PTX parameter extent")
+            (t (cons (vec (scalar-width type) type (if array n nil) align ptr)
+                     (if array (cddr (cddr ts)) (cdr ts)))))))
+
+  ;; Pointer alignment belongs to the pointee, not to the 64-bit ABI slot holding its address.
+  (def- pointee ((ts (list str)) (type str)) -> any
+    (cond ((or (equal (car ts) ".global") (equal (car ts) ".const")
+               (equal (car ts) ".local") (equal (car ts) ".shared")) (pointee (cdr ts) type))
+          ((equal (car ts) ".align")
+           (let ((n (decimal (cadr ts) 0 0)))
+             (if (valid-align? n) (param-name (cddr ts) type n t) "bad PTX pointee alignment")))
+          (t (param-name ts type 4 t))))
+
+  ;; Storage alignment before the type does not change the size of an inline array.
+  (def- param-descriptor ((ts (list str))) -> any
+    (let* ((aligned (equal (car ts) ".align")) (r (if aligned (cddr ts) ts)) (type (car r)))
+      (cond ((and aligned (not (valid-align? (decimal (cadr ts) 0 0)))) "bad PTX parameter alignment")
+            ((or (not (stringp type)) (= (scalar-width type) 0)) "unsupported PTX parameter type")
+            ((equal (cadr r) ".ptr")
+             (if (equal type ".u64") (pointee (cddr r) type) "bad PTX pointer parameter type"))
+            (t (param-name (cdr r) type 1 nil)))))
+
+  ;; Only a kernel's header has launch bounds and parameters.
+  (def- header ((ts (list str)) (layout Layout)) -> any
+    (cond ((or (null ts) (equal (car ts) (cat "." "entry"))) "missing PTX kernel body")
+          ((equal (car ts) "{")
+           (let ((r (body (cdr ts) 1 0 nil)))
+             (if (stringp r) r (cons (layout-with-static layout (car r)) (cdr r)))))
+          ((or (equal (car ts) ".maxntid") (equal (car ts) ".reqntid"))
+           (let* ((max (equal (car ts) ".maxntid")) (r (axes (cdr ts) nil)))
+             (cond ((stringp r) r)
+                   ((if max (layout-max layout) (layout-required layout)) "duplicate PTX launch bound")
+                   (t (header (cdr r) (if max (layout-with-max layout (car r)) (layout-with-required layout (car r))))))))
+          ((equal (car ts) ".param")
+           (let ((r (param-descriptor (cdr ts))))
+             (if (stringp r) r
+               (header (cdr r) (layout-with-params layout (cons (car r) (layout-params layout)))))))
+          (t (header (cdr ts) layout))))
+
+  ;; Build an immutable per-module symbol table. Module-scope shared storage applies to each entry.
+  (def- entries ((ts (list str)) (m map) (global int) (external bool)) -> any
+    (cond ((null ts) (cons m global))
+          ((equal (car ts) (cat "." "entry"))
+           (let ((name (cadr ts)))
+             (if (or (not (stringp name)) (not (token-byte? (byte name 0))) (= (byte name 0) 46) (has m name))
+               "invalid or duplicate PTX kernel name"
+               (let ((r (header (cddr ts) (make-layout nil nil 0 nil))))
+                 (if (stringp r) r (entries (cdr r) (put m name (car r)) global nil))))))
+          ((equal (car ts) ".shared")
+           (let ((r (shared (cdr ts) global 0 1 external)))
+             (if (stringp r) r (entries (cdr r) m (car r) nil))))
+          (t (entries (cdr ts) m global (equal (car ts) ".extern")))))
+
+  ;; Module loading may allocate; the native mock applies the relaxed interaction exception.
+  ;; Wrong-thread (908) is an EndCapture restriction, not a module-loading restriction.
+  (def- load-image ((s st/MockState) (ctx int) (thread int) (image any)) -> st/MockReply
+    (cond ((or (not (stringp image)) (= (len image) 0)) (st/fail s 218 "invalid PTX image"))
+          (t (or (w/capture-gate s ctx thread 0 'unsafe "module load forbidden during capture")
+                 (let* ((ts (tokenize image 0 (len image) nil)) (r (if (stringp ts) ts (entries ts (make-map) 0 nil))))
+                   (if (stringp r) (st/fail s 218 r) (st/make-object s 'module ctx (vec (car r) (cdr r) (make-map)))))))))
+
+  ;; Resolve a function by exact module symbol; subsequent lookup returns the same live handle.
+  (def- get-function ((s st/MockState) (ctx int) (id any) (name any)) -> st/MockReply
+    (let* ((m (st/object-data s id 'module ctx)) (layout (if (and m (stringp name)) (get (at m 0) name) nil)))
+      (cond ((not m) (st/fail s 1 "zero, dead or foreign module handle"))
+            ((not layout) (st/fail s 500 "PTX kernel symbol not found"))
+            (t (let ((cached (get (at m 2) name)))
+                 (if cached (st/ok s cached)
+                   (let* ((static (st/option s "static-smem" (+ (at m 1) (layout-static layout))))
+                          (r (st/make-object s 'function ctx (vec id name layout static (st/imax 0 (- 49152 static)) 49152)))
+                          (f (st/mockreply-value r)))
+                     (if (= (st/mockreply-code r) 0)
+                       (st/ok (st/update-object (st/mockreply-state r) id (put m 2 (put (at m 2) name f))) f) r))))))))
+
+  ;; Retire every opened kernel handle from the unloaded module.
+  (def- retire-functions ((s st/MockState) (m map) (ks (list any))) -> st/MockState
+    (if (null ks) s (retire-functions (st/retire-object s (get m (car ks))) m (cdr ks))))
+
+  ;; In-flight work on any owning stream is sufficient to block unload (even unrelated work).
+  (def- unload ((s st/MockState) (ctx int) (thread int) (id any)) -> st/MockReply
+    (let ((m (st/object-data s id 'module ctx)))
+      (if (not m) (st/fail s 1 "zero, dead or foreign module handle")
+        (or (w/capture-gate s ctx thread 0 'unload "module unload forbidden during capture")
+            (cond ((st/busy? s ctx) (st/fail s 1 "module unload before all owning stream work is synchronized"))
+                  ((> (st/map-number (st/mockstate-pins s) (- 0 id)) 0) (st/fail s 1 "module is pinned by a graph"))
+                  (t (st/ok (retire-functions (st/retire-object s id) (at m 2) (map-keys (at m 2))) nil)))))))
+
+  ;; Dimension vectors have exactly three positive in-range axes.
+  (def- dimensions? ((ds any) (x int) (y int) (z int)) -> bool
+    (and (vecp ds) (= (len ds) 3) (st/u32? (at ds 0)) (st/u32? (at ds 1)) (st/u32? (at ds 2))
+         (> (at ds 0) 0) (> (at ds 1) 0) (> (at ds 2) 0)
+         (<= (at ds 0) x) (<= (at ds 1) y) (<= (at ds 2) z)))
+
+  ;; A launch must satisfy both the device's block-thread limit and the PTX axis limits.
+  (def- threads ((ds (vec any))) -> int (* (at ds 0) (at ds 1) (at ds 2)))
+
+  ;; Exact unsigned limit for a width-byte kernel scalar.
+  (def- width-limit ((w int)) -> int (if (= w 0) 1 (* 256 (width-limit (- w 1)))))
+
+  ;; Validate scalar kind and signed/unsigned range independently of the partition's address width.
+  (def- scalar-error ((s st/MockState) (a any) (type str) (w int)) -> str
+    (cond ((float-param? type) (if (f64p a) "" "kernel argument type mismatch"))
+          ((not (integerp a)) "kernel argument type mismatch")
+          ((st/allocation-address? s a) "kernel device address requires a live pointer descriptor")
+          (t (let* ((signed (= (byte type 1) 115)) (hi (if signed (/ (width-limit w) 2) (width-limit w))))
+               (if (and (>= a (if signed (- 0 hi) 0)) (< a hi)) "" "kernel scalar argument out of range")))))
+
+  ;; Inline arrays accept an exact wire byte string or the exact number of typed elements.
+  (def- array-elements? ((s st/MockState) (a (vec any)) (type str) (w int) (i i64)) -> bool
+    (or (= i (len a))
+        (and (equal "" (scalar-error s (at a i) type w)) (array-elements? s a type w (fx+ i 1)))))
+
+  ;; A normalized pointer carries a range and optional read/write classification.
+  (def- pointer-arg ((s st/MockState) (ctx int) (a (vec any)) (desc (vec any)) (uses any)) -> any
+    (cond ((or (at desc 2) (not (or (equal (at desc 1) ".u64") (equal (at desc 1) ".b64"))))
+           "kernel pointer parameter type mismatch")
+          ((not (or (= (len a) 3) (= (len a) 4))) "kernel pointer argument requires address and byte size")
+          (t (let* ((addr (at a 1)) (bytes (at a 2)) (mode (if (= (len a) 4) (at a 3) 'read-write))
+                    (why (st/range-error s ctx addr bytes 'device)))
+               (cond ((not (and (st/natural? bytes) (> bytes 0) (< bytes (st/u64-end)))) "invalid kernel pointer size")
+                     ((not (equal why "")) why)
+                     ((not (= (mod addr (at desc 3)) 0)) "misaligned kernel pointer argument")
+                     ((not (or (eq mode 'read) (eq mode 'write) (eq mode 'read-write))) "invalid kernel pointer access mode")
+                     (t (cons (w/refs-for s (list addr) (car uses)) (cons (w/access addr bytes (not (eq mode 'read))) (cdr uses)))))))))
+
+  ;; Keep lifetime pins and access windows together while walking the ABI arguments.
+  (def- check-arg ((s st/MockState) (ctx int) (a any) (desc (vec any)) (uses any)) -> any
+    (let ((w (at desc 0)) (type (at desc 1)) (count (at desc 2)))
+      (cond ((and (vecp a) (> (len a) 0) (eq (at a 0) 'ptr)) (pointer-arg s ctx a desc uses))
+            ((at desc 4) "kernel pointer parameter requires a pointer descriptor")
+            (count
+             (if (or (and (stringp a) (= (len a) (* w count)))
+                     (and (vecp a) (= (len a) count) (array-elements? s a type w 0))) uses
+               "kernel parameter array size or element type mismatch"))
+            (t (let ((why (scalar-error s a type w))) (if (equal why "") uses why))))))
+
+  ;; Validate every argument with its descriptor before admitting the launch.
+  (def- arg-uses ((s st/MockState) (ctx int) (args (vec any)) (ds (list any)) (i i64) (uses any)) -> any
+    (if (null ds) uses
+      (let ((r (check-arg s ctx (at args i) (car ds) uses)))
+        (if (stringp r) r (arg-uses s ctx args (cdr ds) (fx+ i 1) r)))))
+
+  ;; The batch-copy fixture expands each normalized row into an exact read and write window.
+  (def- batch-uses ((s st/MockState) (ctx int) (rows (vec any)) (i i64) (uses any)) -> any
+    (if (= i (len rows)) uses
+      (let ((row (at rows i)))
+        (if (not (and (vecp row) (= (len row) 3))) "invalid batch-copy descriptor"
+          (let* ((dst (at row 0)) (src (at row 1)) (n (at row 2))
+                 (r (w/async-node s ctx dst src n 'device 'device)))
+            (if (stringp r) r
+              (batch-uses s ctx rows (fx+ i 1) (cons (w/refs-for s (list dst src) (car uses))
+                                                (cons (w/access dst n t) (cons (w/access src n nil) (cdr uses)))))))))))
+
+  ;; A normalized batch argument is a list of records instead of raw descriptor bytes.
+  (def- launch-batch ((s st/MockState) (ctx int) (name str) (a (vec any)) (ds (list any)) (pins (list int))) -> st/MockReply
+    (let* ((stream (at a 4)) (args (at a 5)) (table (car ds))
+           (rows (if (= (len args) 2) (at args 0) nil)) (n (if rows (at args 1) nil))
+           (abi (and (vecp rows) (equal n (len rows)) (equal (at table 1) ".b8") (equal (at table 2) 24)))
+           (rest (if abi (arg-uses s ctx args (cdr ds) 1 (cons pins nil)) "invalid batch-copy table"))
+           (uses (if (stringp rest) rest (batch-uses s ctx rows 0 rest))))
+      (cond ((stringp uses) (st/fail s 1 uses))
+            ((and (not (w/capturing? s stream)) (st/option s "batch-copy-fault" nil))
+             (let ((r (w/submit s ctx stream (w/make-node 'kernel name a 0 pins nil))))
+               (if (not (= (st/mockreply-code r) 0)) r
+                 (let ((ns (st/mockreply-state r)))
+                   (st/ok (st/mockstate-with-settings ns (put (st/mockstate-settings ns) "batch-copy-fault-pending" t)) nil)))))
+            (t (w/submit s ctx stream (w/ranged-node 'batch-copy rows nil 0 (car uses) (cdr uses)))))))
+
+  ;; Unannotated kernel pointers conservatively represent read/write ranges for opaque work.
+  (def- launch-work ((s st/MockState) (ctx int) (f (vec any)) (a (vec any)) (descs (list any))) -> st/MockReply
+    (let* ((stream (at a 4)) (args (at a 5)) (name (at f 1)) (pins (list (- 0 (at f 0)))))
+      (if (and (equal name "alien_plan_batch_copy") (st/option s "batch-copy" nil))
+        (launch-batch s ctx name a descs pins)
+        (let ((uses (arg-uses s ctx args descs 0 (cons pins nil))))
+          (if (stringp uses) (st/fail s 1 uses)
+            (w/submit s ctx stream (w/ranged-node 'kernel name a 0 (car uses) (cdr uses))))))))
+
+  ;; Launch metadata checks precede enqueuing: dimensions, static+dynamic shared memory, params.
+  (def- launch ((s st/MockState) (ctx int) (f (vec any)) (a (vec any))) -> st/MockReply
+    (let* ((layout (at f 2)) (grid (at a 1)) (block (at a 2)) (smem (at a 3)) (args (at a 5))
+           (max (layout-max layout)) (required (layout-required layout)))
+      (cond ((not (w/live-stream s ctx (at a 4))) (st/fail s 1 "zero, dead or foreign launch stream"))
+            ((not (dimensions? grid 2147483647 65535 65535)) (st/fail s 1 "invalid grid dimensions"))
+            ((or (not (dimensions? block 1024 1024 64)) (> (threads block) 1024)) (st/fail s 1 "invalid block dimensions"))
+            ((and max (or (> (at block 0) (at max 0)) (> (at block 1) (at max 1)) (> (at block 2) (at max 2)))) (st/fail s 1 "block exceeds PTX maxntid"))
+            ((and required (not (equal required block))) (st/fail s 1 "block does not match PTX reqntid"))
+            ((or (not (st/u32? smem)) (> smem (at f 4))
+                 (> (+ smem (at f 3)) (at f 5)))
+             (st/fail s 1 "static plus dynamic shared memory exceeds the launch limit"))
+            ((or (not (vecp args)) (not (= (len args) (len (layout-params layout)))) (> (len args) 32))
+             (st/fail s 1 "wrong PTX kernel parameter count (max 32)"))
+            (t (launch-work s ctx f a (reverse (layout-params layout)))))))
+
+  ;; Attribute 1 is static shared bytes; 8 is dynamic opt-in; 9 accepts carveout preference.
+  (def- function-op ((s st/MockState) (ctx int) (op str) (a (vec any))) -> st/MockReply
+    (let* ((id (at a 0)) (f (st/object-data s id 'function ctx)) (attr (at a 1)))
+      (cond ((not f) (st/fail s 1 "zero, dead or foreign function handle"))
+            ((equal op "cuLaunchKernel") (launch s ctx f a))
+            ((equal op "cuFuncGetAttribute")
+             (cond ((equal attr 1) (st/ok s (at f 3))) ((equal attr 8) (st/ok s (at f 4)))
+                   (t (st/fail s 801 "unsupported function attribute"))))
+            (t (let ((v (at a 2)))
+                 (cond ((not (st/u32? v)) (st/fail s 1 "invalid function attribute value"))
+                       ((equal attr 8)
+                        (if (> (+ v (at f 3)) (optin-smem s)) (st/fail s 1 "opt-in shared memory plus static exceeds device limit")
+                          (st/ok (st/update-object s id (put (put f 4 v) 5 (optin-smem s))) nil)))
+                       ((equal attr 9) (if (<= v 100) (st/ok s nil) (st/fail s 1 "invalid shared-memory carveout")))
+                       (t (st/fail s 801 "unsupported function attribute"))))))))
+
+  ;; Route normalized module/function operations after dispatch validates arity.
+  (def module-op ((s st/MockState) (ctx int) (thread int) (op str) (a (vec any))) -> st/MockReply
+    (cond ((equal op "cuModuleLoadDataEx") (load-image s ctx thread (at a 0)))
+          ((equal op "cuModuleGetFunction") (get-function s ctx (at a 0) (at a 1)))
+          ((equal op "cuModuleUnload") (unload s ctx thread (at a 0)))
+          (t (function-op s ctx op a)))))

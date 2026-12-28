@@ -1,0 +1,55 @@
+;;; Ordered capture policy. Asterisks match any value; the first applicable row wins.
+(module cuda_mock_driver_capture
+  (export rules decision)
+
+  ;; name, call class, effective mode, thread, context, stream, event/state, status, invalidate?
+  ;; A relaxed caller overrides only potentially unsafe calls, not structural restrictions.
+  (def rules () -> (list any)
+    '((duplicate-begin begin * * same origin * 401 nil)
+      (duplicate-member begin * * same member * 401 nil)
+      (end-missing end * * * unrelated * 401 nil)
+      (end-from-member end * * same member * 903 nil)
+      (end-global-thread end global other same origin * 908 nil)
+      (end-local-thread end local other same origin * 908 nil)
+      (end-invalid end * * same origin invalid 901 nil)
+      (end-unjoined end * * same origin unjoined 904 nil)
+      (legacy-status status * * same legacy-blocked * 906 nil)
+      (legacy-blocked legacy * * same legacy-blocked * 906 t)
+      (ctx-sync ctx-sync * * same * * 900 t)
+      (origin-sync inspect * * same origin * 900 t)
+      (member-sync inspect * * same member * 900 t)
+      (origin-dtoh dtoh * * same origin * 900 t)
+      (member-dtoh dtoh * * same member * 900 t)
+      (origin-launch graph-launch * * same origin * 900 t)
+      (member-launch graph-launch * * same member * 900 t)
+      (captured-query event-read * * * * active-event 907 t)
+      (sealed-query event-read * * * * sealed-event 907 nil)
+      (same-capture-record event-record * * same participating active-event 0 nil)
+      (foreign-record event-record * * * * active-event 907 t)
+      (replay-record event-record * * * * replay-event 907 t)
+      (external-wait event-wait * * same participating external 905 t)
+      (legacy-fork event-wait * * same legacy active-event 907 t)
+      (sealed-external-wait event-wait * * same participating sealed-event 905 t)
+      (sealed-wait event-wait * * * * sealed-event 907 nil)
+      (foreign-fork event-wait * * other * active-event 905 nil)
+      (merge capture-merge * * * * * 902 t)
+      (invalid-node record * * same participating invalid 901 nil)
+      (fault-node record * * same participating node-fault 900 t)
+      (unsafe-global unsafe global * * * * 900 t)
+      (unsafe-local unsafe local same * * * 900 t)
+      (unload-global unload global * same * * 900 t)
+      (unload-local unload local same same * * 900 t)
+      (allow * * * * * * 0 nil)))
+
+  ;; Match an individual axis with no dependence on handle identity or runtime state.
+  (def- matches? ((rule any) (x sym)) -> bool (or (eq rule '*) (eq rule x)))
+
+  ;; Return the policy row itself so tests can verify coverage and independent expectations.
+  (def decision ((rows (list any)) (call sym) (mode sym) (thread sym) (ctx sym) (stream sym) (detail sym)) -> any
+    (let ((r (car rows)))
+      (if (and (matches? (nth 1 r) call) (matches? (nth 2 r) mode)
+               (matches? (nth 3 r) thread) (matches? (nth 4 r) ctx)
+               (or (matches? (nth 5 r) stream)
+                   (and (eq (nth 5 r) 'participating) (or (eq stream 'origin) (eq stream 'member))))
+               (matches? (nth 6 r) detail)) r
+        (decision (cdr rows) call mode thread ctx stream detail)))))
