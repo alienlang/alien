@@ -15,6 +15,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import macros :as m)
 (import crypto :as crypto)
 (import result :as res)
 (import db.types :as dbt)
@@ -30,42 +31,55 @@
 (import db_mobile.recover :as rc)
 
 ;; ---------------------------------------------------------------------------
-;; Single-pass provenance, prefix SHA-256, and strict Lean `def` parsers
+;; Small shared combinators
 ;; ---------------------------------------------------------------------------
 
-;; Find the index of the next `\n` byte at or after `pos` in `raw`, or `n` if none.
-(def- next-nl ((raw str) (pos i64) (n i64)) -> i64
-  (cond
-    ((fx>= pos n) n)
-    ((fx= (byte raw pos) 10) pos)
-    (t (next-nl raw (fx+ pos 1) n))))
+;; Return true iff `p` holds for every element of `xs`.
+(def- (every-p a) ((p (fn (a) bool)) (xs (list a))) -> bool
+  (or (null xs) (and (funcall p (car xs)) (every-p p (cdr xs)))))
 
-;; Single-pass O(N) line scanner counting top-30 pinned-model tags and total `-- @alien-proof:` tags.
-(def- scan-provenance-loop ((raw str) (pos i64) (n i64) (line-idx i64)
-                            (pin-top i64) (any-tag i64)) -> (vec i64)
-  (if (fx>= pos n)
-    (vec pin-top any-tag)
-    (let* ((nl (next-nl raw pos n))
-           (end (if (and (fx> nl pos) (fx= (byte raw (fx- nl 1)) 13)) (fx- nl 1) nl))
-           (trimmed (s/trim (sub raw pos end)))
-           (is-any (s/starts-with trimmed "-- @alien-proof:"))
-           (is-pin (and (fx< line-idx 30) (equal trimmed "-- @alien-proof: pinned-model"))))
-      (scan-provenance-loop raw (fx+ nl 1) n (fx+ line-idx 1)
-                            (if is-pin (fx+ pin-top 1) pin-top)
-                            (if is-any (fx+ any-tag 1) any-tag)))))
+;; Return true iff `r` is Ok and `p` holds for its payload.
+(def- (ok-and-p a e) ((r (res/Result a e)) (p (fn (a) bool))) -> bool
+  (match r ((res/Ok v) (funcall p v)) (_ nil)))
 
-;; Verify exact single `-- @alien-proof: pinned-model` header in lines 1..30 and zero duplicates file-wide.
-(def- check-provenance-header ((raw str)) -> (res/Result bool str)
-  (let* ((st (scan-provenance-loop raw 0 (len raw) 0 0 0))
-         (pin-top (at st 0))
-         (any-tag (at st 1)))
+;; Return true iff `r` is `(Ok t)`.
+(def- (holds-p e) ((r (res/Result bool e))) -> bool (match r ((res/Ok b) b) (_ nil)))
+
+;; Return true iff `r` is an error whose text names `want`.
+(def- (err-has-p a) ((r (res/Result a str)) (want str)) -> bool
+  (match r ((res/Err e) (s/contains e want)) (_ nil)))
+
+;; Turn a check into a Result that carries `msg` when it fails.
+(def- need ((ok bool) (msg str)) -> (res/Result bool str) (if ok (res/Ok t) (res/Err msg)))
+
+;; Print a failure and return its exit status.
+(def- fail ((msg str)) -> i64 !io (progn (print-err (cat "[FAIL] " msg)) 1))
+
+;; Assert condition `ok`, adding 1 failure and printing diagnostic on mismatch.
+(def- assert-vec ((label str) (ok bool)) -> i64 !io
+  (if ok 0 (fail (cat "differential vector failed: " label))))
+
+;; Add up failure counts.
+(def- total ((ns (list i64)) (acc i64)) -> i64
+  (if (null ns) acc (total (cdr ns) (fx+ acc (car ns)))))
+
+;; ---------------------------------------------------------------------------
+;; Provenance, model prefix, and strict Lean `def` parsers
+;; ---------------------------------------------------------------------------
+
+;; Verify exact single `-- @alien-proof: pinned-model` header in lines 1..30 (line index `i` onwards) and zero duplicates.
+(def- check-provenance ((lines (list str)) (i i64) (pin-top i64) (any-tag i64)) -> (res/Result bool str)
+  (if (null lines)
     (cond
       ((fx= pin-top 0)
        (res/Err "DbMobileProofs.lean missing '-- @alien-proof: pinned-model' header in first 30 lines"))
       ((not (fx= any-tag 1))
-       (res/Err (cat "DbMobileProofs.lean has duplicate or conflicting '-- @alien-proof:' header (found "
-                     (str any-tag) ")")))
-      (t (res/Ok t)))))
+       (res/Err (cat "DbMobileProofs.lean has duplicate or conflicting '-- @alien-proof:' header (found " (str any-tag) ")")))
+      (t (res/Ok t)))
+    (let ((ln (s/trim (car lines))))
+      (check-provenance (cdr lines) (fx+ i 1)
+        (if (and (fx< i 30) (equal ln "-- @alien-proof: pinned-model")) (fx+ pin-top 1) pin-top)
+        (if (s/starts-with ln "-- @alien-proof:") (fx+ any-tag 1) any-tag)))))
 
 ;; Extract the normalized model prefix of DbMobileProofs.lean strictly before `-- Axiom audits`.
 (def- model-prefix ((raw str)) -> (res/Result str str)
@@ -75,12 +89,6 @@
     (if (fx< pos 0)
       (res/Err "DbMobileProofs.lean missing '-- Axiom audits' section marker")
       (res/Ok (sub norm 0 pos)))))
-
-;; Compute canonical SHA-256 hex digest of the normalized model prefix of DbMobileProofs.lean.
-(def- model-prefix-sha256 ((raw str)) -> (res/Result str str)
-  (match (model-prefix raw)
-    ((res/Err e) (res/Err e))
-    ((res/Ok pfx) (res/Ok (crypto/sha256-hex pfx)))))
 
 ;; Return true iff byte `b` is a Lean identifier character `[0-9A-Za-z_']`.
 (def- lean-ident-char-p ((b i64)) -> bool
@@ -150,31 +158,17 @@
   (let (((sb !strbuf) (strbuf-new (len line))))
     (strip-lean-comments-loop line 0 (len line) depth in-str sb)))
 
-;; Return true iff `line` starts with space or tab indentation.
-(def- line-indented-p ((line str)) -> bool
-  (and (fx> (len line) 0) (or (fx= (byte line 0) 32) (fx= (byte line 0) 9))))
+;; Return true iff `s0` starts with one of `prefixes`.
+(def- any-prefix-p ((s0 str) (prefixes (list str))) -> bool
+  (and (pairp prefixes) (or (s/starts-with s0 (car prefixes)) (any-prefix-p s0 (cdr prefixes)))))
 
 ;; Return true iff non-empty comment-stripped line starts at column 0 with a top-level Lean command keyword.
 (def- lean-toplevel-cmd-p ((raw-clean str) (clean str)) -> bool
-  (and (not (line-indented-p raw-clean))
-       (or (s/starts-with clean "def ")
-           (s/starts-with clean "private ")
-           (s/starts-with clean "theorem ")
-           (s/starts-with clean "lemma ")
-           (s/starts-with clean "structure ")
-           (s/starts-with clean "inductive ")
-           (s/starts-with clean "abbrev ")
-           (s/starts-with clean "instance ")
-           (s/starts-with clean "namespace ")
-           (equal clean "end")
-           (s/starts-with clean "end ")
-           (s/starts-with clean "section ")
-           (s/starts-with clean "attribute ")
-           (s/starts-with clean "open ")
-           (s/starts-with clean "set_option ")
-           (s/starts-with clean "variable ")
-           (s/starts-with clean "#")
-           (s/starts-with clean "import "))))
+  (and (not (any-prefix-p raw-clean (list " " "\t")))
+       (or (equal clean "end")
+           (any-prefix-p clean
+             (list "def " "private " "theorem " "lemma " "structure " "inductive " "abbrev " "instance " "namespace " "end "
+                   "section " "attribute " "open " "set_option " "variable " "#" "import ")))))
 
 ;; Parse a non-negative ASCII decimal string into a fixnum (<= 2^60 - 1), returning -1 if invalid or overflowing.
 (def- parse-uint-dec-loop ((s0 str) (i i64) (n i64) (acc i64)) -> i64
@@ -207,74 +201,51 @@
     ((res/Err _) nil)
     ((res/Ok st) (parse-lean-nat-def-clean (s/trim (car st))))))
 
-;; Scan SHA-pinned `pfx` skipping nested `/- ... -/`, `--`, and `"..."` literals, rejecting raw strings, duplicates, unclosed delimiters, and continuations.
-(def- collect-lean-nat-defs-loop ((pfx str) (pos i64) (n i64) (depth i64) (in-str bool)
-                                  (await-cmd bool) (acc (map str i64))) -> (res/Result (map str i64) str)
-  (if (fx>= pos n)
+;; Fold `step` over the code lines of SHA-pinned Lean text, giving it each line stripped of comments and string bodies, with
+;; and without its indentation. Lines without code are skipped; raw strings and unclosed delimiters are errors.
+(def- (fold-code-lines a) ((lines (list str)) (depth i64) (in-str bool) (step (fn (a str str) (res/Result a str))) (acc a))
+    -> (res/Result a str)
+  (cond
+    ((pairp lines)
+     (m/let-result ((st (strip-lean-line-comments (car lines) depth in-str))
+                    (acc1 (let ((clean (s/trim (car st)))) (if (equal clean "") (res/Ok acc) (funcall step acc (car st) clean)))))
+       (fold-code-lines (cdr lines) (car (cdr st)) (cdr (cdr st)) step acc1)))
+    ((not (fx= depth 0)) (res/Err "DbMobileProofs.lean has unclosed '/-' block comment"))
+    (in-str (res/Err "DbMobileProofs.lean has unclosed string literal"))
+    (t (res/Ok acc))))
+
+;; Add one code line to `(previous-line-was-a-Nat-def . defs)`, rejecting duplicates and continuations of a Nat def.
+(def- nat-def-step ((acc (pair bool (map str i64))) (raw-clean str) (clean str)) -> (res/Result (pair bool (map str i64)) str)
+  (let ((parsed (parse-lean-nat-def-clean clean)) (defs (cdr acc)))
     (cond
-      ((not (fx= depth 0)) (res/Err "DbMobileProofs.lean has unclosed '/-' block comment"))
-      (in-str (res/Err "DbMobileProofs.lean has unclosed string literal"))
-      (t (res/Ok acc)))
-    (let* ((nl (next-nl pfx pos n))
-           (end (if (and (fx> nl pos) (fx= (byte pfx (fx- nl 1)) 13)) (fx- nl 1) nl))
-           (line (sub pfx pos end)))
-      (match (strip-lean-line-comments line depth in-str)
-        ((res/Err e) (res/Err e))
-        ((res/Ok st)
-         (let* ((raw-clean (car st))
-                (clean (s/trim raw-clean))
-                (next-depth (car (cdr st)))
-                (next-in-str (cdr (cdr st))))
-           (cond
-             ((fx= (len clean) 0)
-              (collect-lean-nat-defs-loop pfx (fx+ nl 1) n next-depth next-in-str await-cmd acc))
-             ((and await-cmd (not (lean-toplevel-cmd-p raw-clean clean)))
-              (res/Err (cat "DbMobileProofs.lean unexpected continuation after top-level Nat def: " clean)))
-             (t
-              (let ((parsed (parse-lean-nat-def-clean clean)))
-                (if (null parsed)
-                  (collect-lean-nat-defs-loop pfx (fx+ nl 1) n next-depth next-in-str nil acc)
-                  (let ((nm (car parsed)))
-                    (if (has acc nm)
-                      (res/Err (cat "DbMobileProofs.lean duplicate top-level 'def " nm "'"))
-                      (collect-lean-nat-defs-loop pfx (fx+ nl 1) n next-depth next-in-str t
-                                                  (put acc nm (cdr parsed)))))))))))))))
+      ((and (car acc) (not (lean-toplevel-cmd-p raw-clean clean)))
+       (res/Err (cat "DbMobileProofs.lean unexpected continuation after top-level Nat def: " clean)))
+      ((null parsed) (res/Ok (cons nil defs)))
+      ((has defs (car parsed)) (res/Err (cat "DbMobileProofs.lean duplicate top-level 'def " (car parsed) "'")))
+      (t (res/Ok (cons t (put defs (car parsed) (cdr parsed))))))))
+
+;; Collect every top-level `def NAME : Nat := VAL` of SHA-pinned `pfx`.
+(def- collect-lean-nat-defs ((pfx str)) -> (res/Result (map str i64) str)
+  (m/let-result ((acc (fold-code-lines (s/split-lines pfx) 0 nil nat-def-step (cons nil (map)))))
+    (res/Ok (cdr acc))))
+
+;; Exact two-line `ReconPass.bounded` declaration that the model must contain once.
+(def- recon-hdr () -> str "def ReconPass.bounded (p : ReconPass) : Prop :=")
+(def- recon-body () -> str
+  "p.frontier.length ≤ 4096 ∧ p.pendingKeys.length ≤ 1024 ∧ ∀ e ∈ p.frontier, e.pref.depth ≤ 16")
+
+;; Advance the `ReconPass.bounded` scan: 0 before its header, 1 before its body, 2 right after its body, 3 past it.
+(def- recon-step ((phase i64) (raw-clean str) (clean str)) -> (res/Result i64 str)
+  (let ((hdr (equal clean (recon-hdr))) (bad (res/Err "ReconPass.bounded")))
+    (cond
+      ((fx= phase 0) (res/Ok (if hdr 1 0)))
+      ((fx= phase 1) (if (equal clean (recon-body)) (res/Ok 2) bad))
+      ((or hdr (and (fx= phase 2) (not (lean-toplevel-cmd-p raw-clean clean)))) bad)
+      (t (res/Ok 3)))))
 
 ;; Verify complete non-comment/non-string `ReconPass.bounded` declaration inside SHA-pinned `pfx` with zero continuation or duplicate.
-(def- check-recon-bound-loop ((pfx str) (pos i64) (n i64) (depth i64) (in-str bool) (phase i64)) -> bool
-  (if (fx>= pos n)
-    (and (fx= depth 0) (not in-str) (or (fx= phase 2) (fx= phase 3)))
-    (let* ((nl (next-nl pfx pos n))
-           (end (if (and (fx> nl pos) (fx= (byte pfx (fx- nl 1)) 13)) (fx- nl 1) nl))
-           (line (sub pfx pos end)))
-      (match (strip-lean-line-comments line depth in-str)
-        ((res/Err _) nil)
-        ((res/Ok st)
-         (let* ((raw-clean (car st))
-                (clean (s/trim raw-clean))
-                (next-depth (car (cdr st)))
-                (next-in-str (cdr (cdr st)))
-                (hdr "def ReconPass.bounded (p : ReconPass) : Prop :=")
-                (body "p.frontier.length ≤ 4096 ∧ p.pendingKeys.length ≤ 1024 ∧ ∀ e ∈ p.frontier, e.pref.depth ≤ 16"))
-           (cond
-             ((fx= (len clean) 0)
-              (check-recon-bound-loop pfx (fx+ nl 1) n next-depth next-in-str phase))
-             ((fx= phase 0)
-              (if (equal clean hdr)
-                (check-recon-bound-loop pfx (fx+ nl 1) n next-depth next-in-str 1)
-                (check-recon-bound-loop pfx (fx+ nl 1) n next-depth next-in-str 0)))
-             ((fx= phase 1)
-              (if (equal clean body)
-                (check-recon-bound-loop pfx (fx+ nl 1) n next-depth next-in-str 2)
-                nil))
-             ((fx= phase 2)
-              (if (and (lean-toplevel-cmd-p raw-clean clean) (not (equal clean hdr)))
-                (check-recon-bound-loop pfx (fx+ nl 1) n next-depth next-in-str 3)
-                nil))
-             (t
-              (if (equal clean hdr)
-                nil
-                (check-recon-bound-loop pfx (fx+ nl 1) n next-depth next-in-str 3))))))))))
+(def- recon-bound-p ((pfx str)) -> bool
+  (ok-and-p (fold-code-lines (s/split-lines pfx) 0 nil recon-step 0) (lambda ((phase i64)) -> bool (fx>= phase 2))))
 
 ;; ---------------------------------------------------------------------------
 ;; Strict `.pins` S-expression schema validator (proper lists, exact keys, zero duplicates)
@@ -287,19 +258,15 @@
     ((pairp xs) (proper-list-len (cdr xs) (fx+ acc 1)))
     (t -1)))
 
-;; Return true iff `s0` is strictly 64 lowercase hexadecimal ASCII characters `[0-9a-f]`.
-(def- lower-hex-64-loop ((s0 str) (i i64)) -> bool
-  (cond
-    ((fx>= i 64) t)
-    (t
-     (let ((b (byte s0 i)))
-       (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102)))
-         (lower-hex-64-loop s0 (fx+ i 1))
-         nil)))))
+;; Return true iff bytes `i..` of `s0` are all lowercase hexadecimal digits `[0-9a-f]`.
+(def- lower-hex-p ((s0 str) (i i64)) -> bool
+  (or (fx>= i (len s0))
+      (let ((b (byte s0 i)))
+        (and (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102))) (lower-hex-p s0 (fx+ i 1))))))
 
-;; Return true iff `s0` is a valid lowercase 64-hex SHA-256 string.
-(def- lower-hex-64-p ((s0 str)) -> bool
-  (and (fx= (len s0) 64) (lower-hex-64-loop s0 0)))
+;; Return true iff `h` has exact milliseconds `ms` and counter `ctr`.
+(def- hlc-is-p ((h rg/Hlc) (ms i64) (ctr i64)) -> bool
+  (and (fx= (rg/hlc-ms h) ms) (fx= (rg/hlc-counter h) ctr)))
 
 ;; Probe HLC max counter live via `rg/hlc-pack` and `rg/hlc-succ` boundary (never hardcoded).
 (def- probe-hlc-max-counter-step ((lo i64) (hi i64)) -> i64
@@ -315,57 +282,83 @@
   (let ((cmax (probe-hlc-max-counter-step 0 131072)))
     (if (and (res/ok-p (rg/hlc-pack (rg/make-hlc 0 cmax)))
              (res/err-p (rg/hlc-pack (rg/make-hlc 0 (fx+ cmax 1))))
-             (match (rg/hlc-succ (rg/make-hlc 0 cmax))
-               ((res/Ok s) (and (fx= (rg/hlc-ms s) 1) (fx= (rg/hlc-counter s) 0)))
-               (_ nil)))
+             (ok-and-p (rg/hlc-succ (rg/make-hlc 0 cmax)) (lambda ((h rg/Hlc)) -> bool (hlc-is-p h 1 0))))
       cmax
       -1)))
 
-;; Build the exact map of all 24 live runtime constants queried directly from `lib/db_mobile/*.aln`.
-(def- build-live-constants-map () -> (map str i64)
-  (let* ((m (map))
-         (m (put m "hlc-ceiling-ms" (rg/HLC-CEILING-MS)))
-         (m (put m "hlc-max-counter" (live-hlc-max-counter)))
-         (m (put m "hlc-default-max-skew-ms" (rg/HLC-DEFAULT-MAX-SKEW-MS)))
-         (m (put m "fpt-leaf-max" (ft/FPT-LEAF-MAX)))
-         (m (put m "fpt-merge-max" (ft/FPT-MERGE-MAX)))
-         (m (put m "fpt-max-depth" (ft/FPT-MAX-DEPTH)))
-         (m (put m "sync-max-fp-keys" (sy/SYNC-MAX-FP-KEYS)))
-         (m (put m "sync-max-slice-keys" (sy/SYNC-MAX-SLICE-KEYS)))
-         (m (put m "sync-max-tables" (sy/SYNC-MAX-TABLES)))
-         (m (put m "sync-max-msg-rows" (sy/SYNC-MAX-MSG-ROWS)))
-         (m (put m "sync-max-row-bytes" (sy/SYNC-MAX-ROW-BYTES)))
-         (m (put m "adml-header-bytes" (lg/ADML-HEADER-BYTES)))
-         (m (put m "adml-frame-overhead" (lg/ADML-FRAME-OVERHEAD)))
-         (m (put m "adml-max-frame-bytes" (lg/ADML-MAX-FRAME-BYTES)))
-         (m (put m "adml-max-log-bytes" (lg/ADML-MAX-LOG-BYTES)))
-         (m (put m "admp-min-bytes" (pr/ADMP-MIN-BYTES)))
-         (m (put m "admq-max-bytes" (pr/ADMQ-MAX-BYTES)))
-         (m (put m "admr-max-bytes" (pr/ADMR-MAX-BYTES)))
-         (m (put m "admp-max-list-items" (pr/ADMP-MAX-LIST-ITEMS)))
-         (m (put m "admp-wasm-total-cap" (pr/ADMP-WASM-TOTAL-CAP)))
-         (m (put m "admit-max-op-logs" (ad/ADMIT-MAX-OP-LOGS)))
-         (m (put m "admit-max-total-logs" (ad/ADMIT-MAX-TOTAL-LOGS)))
-         (m (put m "admit-max-segs" (ad/ADMIT-MAX-SEGS)))
-         (m (put m "admit-manifest-slot-bytes" (ad/ADMIT-MANIFEST-SLOT-BYTES))))
-    m))
+;; All 24 live runtime constants queried directly from `lib/db_mobile/*.aln`.
+(def- live-constants () -> (list (pair str i64))
+  (list
+    (cons "hlc-ceiling-ms" (rg/HLC-CEILING-MS))
+    (cons "hlc-max-counter" (live-hlc-max-counter))
+    (cons "hlc-default-max-skew-ms" (rg/HLC-DEFAULT-MAX-SKEW-MS))
+    (cons "fpt-leaf-max" (ft/FPT-LEAF-MAX))
+    (cons "fpt-merge-max" (ft/FPT-MERGE-MAX))
+    (cons "fpt-max-depth" (ft/FPT-MAX-DEPTH))
+    (cons "sync-max-fp-keys" (sy/SYNC-MAX-FP-KEYS))
+    (cons "sync-max-slice-keys" (sy/SYNC-MAX-SLICE-KEYS))
+    (cons "sync-max-tables" (sy/SYNC-MAX-TABLES))
+    (cons "sync-max-msg-rows" (sy/SYNC-MAX-MSG-ROWS))
+    (cons "sync-max-row-bytes" (sy/SYNC-MAX-ROW-BYTES))
+    (cons "adml-header-bytes" (lg/ADML-HEADER-BYTES))
+    (cons "adml-frame-overhead" (lg/ADML-FRAME-OVERHEAD))
+    (cons "adml-max-frame-bytes" (lg/ADML-MAX-FRAME-BYTES))
+    (cons "adml-max-log-bytes" (lg/ADML-MAX-LOG-BYTES))
+    (cons "admp-min-bytes" (pr/ADMP-MIN-BYTES))
+    (cons "admq-max-bytes" (pr/ADMQ-MAX-BYTES))
+    (cons "admr-max-bytes" (pr/ADMR-MAX-BYTES))
+    (cons "admp-max-list-items" (pr/ADMP-MAX-LIST-ITEMS))
+    (cons "admp-wasm-total-cap" (pr/ADMP-WASM-TOTAL-CAP))
+    (cons "admit-max-op-logs" (ad/ADMIT-MAX-OP-LOGS))
+    (cons "admit-max-total-logs" (ad/ADMIT-MAX-TOTAL-LOGS))
+    (cons "admit-max-segs" (ad/ADMIT-MAX-SEGS))
+    (cons "admit-manifest-slot-bytes" (ad/ADMIT-MANIFEST-SLOT-BYTES))))
 
-;; Return the exact list of 13 required Lean `def NAME : Nat := VAL` model constant names.
-(def- required-model-const-names () -> (list str)
-  (list "HLC_CEILING_MS" "HLC_MAX_COUNTER" "ADML_HEADER_BYTES" "ADML_FRAME_HDR_BYTES"
-        "ADML_FRAME_TRL_BYTES" "ADMN_SLOT_BYTES" "ADMN_MAX_SEGS" "ADMN_MAX_LOGS"
-        "OP_MAX_LISTED_LOGS" "ADMN_MAX_LISTED_LOGS" "ADMQ_MIN_BYTES"
-        "ADMQ_MAX_LIST_ITEMS" "ADMC_MAX_ITEMS"))
+;; Index `(name . value)` rows by name.
+(def- index-constants ((rows (list (pair str i64))) (acc (map str i64))) -> (map str i64)
+  (if (null rows) acc (index-constants (cdr rows) (put acc (car (car rows)) (cdr (car rows))))))
+
+;; Each shared boundary: the live constant, then the Lean model constants whose sum it must equal. Together the rows name
+;; all 13 required Lean `def NAME : Nat := VAL` model constants.
+(def- parity-rows () -> (list (list str))
+  (list
+    (list "hlc-ceiling-ms" "HLC_CEILING_MS")
+    (list "hlc-max-counter" "HLC_MAX_COUNTER")
+    (list "adml-header-bytes" "ADML_HEADER_BYTES")
+    (list "adml-frame-overhead" "ADML_FRAME_HDR_BYTES" "ADML_FRAME_TRL_BYTES")
+    (list "admit-manifest-slot-bytes" "ADMN_SLOT_BYTES")
+    (list "admit-max-segs" "ADMN_MAX_SEGS")
+    (list "admit-max-total-logs" "ADMN_MAX_LOGS")
+    (list "admit-max-op-logs" "OP_MAX_LISTED_LOGS")
+    (list "admit-max-total-logs" "ADMN_MAX_LISTED_LOGS")
+    (list "admp-min-bytes" "ADMQ_MIN_BYTES")
+    (list "admp-max-list-items" "ADMQ_MAX_LIST_ITEMS")
+    (list "sync-max-fp-keys" "ADMC_MAX_ITEMS")))
+
+;; Model constant names of the parity rows, in order.
+(def- model-const-names ((rows (list (list str))) (acc (list str))) -> (list str)
+  (if (null rows) (reverse acc) (model-const-names (cdr rows) (append (reverse (cdr (car rows))) acc))))
 
 ;; Build expected map of the 13 Lean model constants from `lean-defs`, failing closed if any is absent.
-(def- build-expected-model-map ((names (list str)) (lean-defs (map str i64))
-                                (acc (map str i64))) -> (res/Result (map str i64) str)
-  (if (null names)
-    (res/Ok acc)
-    (let ((nm (car names)))
-      (if (not (has lean-defs nm))
-        (res/Err (cat "DbMobileProofs.lean missing top-level 'def " nm " : Nat := ...'"))
-        (build-expected-model-map (cdr names) lean-defs (put acc nm (get lean-defs nm)))))))
+(def- build-expected-model-map ((names (list str)) (lean-defs (map str i64)) (acc (map str i64))) -> (res/Result (map str i64) str)
+  (cond
+    ((null names) (res/Ok acc))
+    ((not (has lean-defs (car names)))
+     (res/Err (cat "DbMobileProofs.lean missing top-level 'def " (car names) " : Nat := ...'")))
+    (t (build-expected-model-map (cdr names) lean-defs (put acc (car names) (get lean-defs (car names)))))))
+
+;; Sum of the named constants.
+(def- sum-constants ((names (list str)) (consts (map str i64)) (acc i64)) -> i64
+  (if (null names) acc (sum-constants (cdr names) consts (fx+ acc (get consts (car names))))))
+
+;; Verify Lean model constants match live runtime constants across every shared boundary.
+(def- check-model-live-parity ((rows (list (list str))) (live (map str i64)) (mdl (map str i64))) -> (res/Result bool str)
+  (if (null rows)
+    (res/Ok t)
+    (let ((live-nm (car (car rows))) (names (cdr (car rows))))
+      (if (fx= (sum-constants names mdl 0) (get live live-nm))
+        (check-model-live-parity (cdr rows) live mdl)
+        (res/Err (cat "model/live mismatch: " (string-join names " + ") " vs " live-nm))))))
 
 ;; Convert ASCII lowercase letters in `s0` to uppercase (for matching Lean uppercase `def` names).
 (def- ascii-upcase-loop ((s0 str) (i i64) (n i64) (sb !strbuf)) -> str
@@ -406,62 +399,35 @@
                             ", expected=" (str (get expected nm)))))
              (t (check-const-map-entries section (cdr entries) expected (put seen nm t) upcase-key)))))))))
 
-;; Verify Lean model constants match live runtime constants across every shared boundary.
-(def- check-model-live-parity ((live (map str i64)) (mdl (map str i64))) -> (res/Result bool str)
-  (cond
-    ((not (fx= (get mdl "HLC_CEILING_MS") (get live "hlc-ceiling-ms")))
-     (res/Err "model/live mismatch: HLC_CEILING_MS vs hlc-ceiling-ms"))
-    ((not (fx= (get mdl "HLC_MAX_COUNTER") (get live "hlc-max-counter")))
-     (res/Err "model/live mismatch: HLC_MAX_COUNTER vs hlc-max-counter"))
-    ((not (fx= (get mdl "ADML_HEADER_BYTES") (get live "adml-header-bytes")))
-     (res/Err "model/live mismatch: ADML_HEADER_BYTES vs adml-header-bytes"))
-    ((not (fx= (fx+ (get mdl "ADML_FRAME_HDR_BYTES") (get mdl "ADML_FRAME_TRL_BYTES"))
-               (get live "adml-frame-overhead")))
-     (res/Err "model/live mismatch: ADML_FRAME_HDR_BYTES + ADML_FRAME_TRL_BYTES vs adml-frame-overhead"))
-    ((not (fx= (get mdl "ADMN_SLOT_BYTES") (get live "admit-manifest-slot-bytes")))
-     (res/Err "model/live mismatch: ADMN_SLOT_BYTES vs admit-manifest-slot-bytes"))
-    ((not (fx= (get mdl "ADMN_MAX_SEGS") (get live "admit-max-segs")))
-     (res/Err "model/live mismatch: ADMN_MAX_SEGS vs admit-max-segs"))
-    ((not (fx= (get mdl "ADMN_MAX_LOGS") (get live "admit-max-total-logs")))
-     (res/Err "model/live mismatch: ADMN_MAX_LOGS vs admit-max-total-logs"))
-    ((not (fx= (get mdl "OP_MAX_LISTED_LOGS") (get live "admit-max-op-logs")))
-     (res/Err "model/live mismatch: OP_MAX_LISTED_LOGS vs admit-max-op-logs"))
-    ((not (fx= (get mdl "ADMN_MAX_LISTED_LOGS") (get live "admit-max-total-logs")))
-     (res/Err "model/live mismatch: ADMN_MAX_LISTED_LOGS vs admit-max-total-logs"))
-    ((not (fx= (get mdl "ADMQ_MIN_BYTES") (get live "admp-min-bytes")))
-     (res/Err "model/live mismatch: ADMQ_MIN_BYTES vs admp-min-bytes"))
-    ((not (fx= (get mdl "ADMQ_MAX_LIST_ITEMS") (get live "admp-max-list-items")))
-     (res/Err "model/live mismatch: ADMQ_MAX_LIST_ITEMS vs admp-max-list-items"))
-    ((not (fx= (get mdl "ADMC_MAX_ITEMS") (get live "sync-max-fp-keys")))
-     (res/Err "model/live mismatch: ADMC_MAX_ITEMS vs sync-max-fp-keys"))
-    (t (res/Ok t))))
-
 ;; Parse and index the exact 4 top-level fields of `(db-mobile-pin ...)`, rejecting duplicates/unknowns/dotted tails.
 (def- parse-pin-fields-loop ((fields any) (acc (map str any))) -> (res/Result (map str any) str)
   (cond
     ((null fields)
-     (if (and (fx= (len acc) 4) (has acc "lean-version") (has acc "prefix-sha256")
-              (has acc "constants") (has acc "model-constants"))
+     (if (fx= (len acc) 4)
        (res/Ok acc)
        (res/Err "DbMobileProofs.pins must define exact 4 fields: lean-version, prefix-sha256, constants, model-constants")))
-    ((not (pairp fields))
-     (res/Err "DbMobileProofs.pins has dotted tail in top-level form"))
+    ((not (pairp fields)) (res/Err "DbMobileProofs.pins has dotted tail in top-level form"))
+    ((or (fx< (proper-list-len (car fields) 0) 2) (not (symbolp (car (car fields)))))
+     (res/Err "DbMobileProofs.pins contains malformed or dotted field"))
     (t
-     (let ((f (car fields)))
-       (if (or (fx< (proper-list-len f 0) 2) (not (symbolp (car f))))
-         (res/Err "DbMobileProofs.pins contains malformed or dotted field")
-         (let ((k (str (car f))))
-           (cond
-             ((not (or (equal k "lean-version") (equal k "prefix-sha256")
-                       (equal k "constants") (equal k "model-constants")))
-              (res/Err (cat "DbMobileProofs.pins unknown field '" k "'")))
-             ((has acc k)
-              (res/Err (cat "DbMobileProofs.pins duplicate field '" k "'")))
-             ((or (equal k "lean-version") (equal k "prefix-sha256"))
-              (if (and (fx= (proper-list-len f 0) 2) (stringp (car (cdr f))))
-                (parse-pin-fields-loop (cdr fields) (put acc k (car (cdr f))))
-                (res/Err (cat "DbMobileProofs.pins field '" k "' must be '(key \"str\")'"))))
-             (t (parse-pin-fields-loop (cdr fields) (put acc k (cdr f)))))))))))
+     (let* ((f (car fields)) (k (str (car f))) (text-p (pairp (member k (list "lean-version" "prefix-sha256")))))
+       (cond
+         ((not (or text-p (member k (list "constants" "model-constants"))))
+          (res/Err (cat "DbMobileProofs.pins unknown field '" k "'")))
+         ((has acc k) (res/Err (cat "DbMobileProofs.pins duplicate field '" k "'")))
+         ((and text-p (not (and (fx= (proper-list-len f 0) 2) (stringp (car (cdr f))))))
+          (res/Err (cat "DbMobileProofs.pins field '" k "' must be '(key \"str\")'")))
+         (t (parse-pin-fields-loop (cdr fields) (put acc k (if text-p (car (cdr f)) (cdr f))))))))))
+
+;; Parse the single `(db-mobile-pin ...)` form of the pins file into its 4 fields.
+(def- parse-pins ((pins-raw str)) -> (res/Result (map str any) str)
+  (let* ((parsed (try-parse-lisp pins-raw)) (ok (eq (at parsed 0) 'ok)) (forms (at parsed 1)))
+    (cond
+      ((not ok) (res/Err (cat "failed to parse DbMobileProofs.pins: " forms)))
+      ((not (and (fx= (proper-list-len forms 0) 1) (fx>= (proper-list-len (car forms) 0) 2)
+                 (symbolp (car (car forms))) (equal (str (car (car forms))) "db-mobile-pin")))
+       (res/Err "DbMobileProofs.pins must contain a single proper '(db-mobile-pin ...)' form"))
+      (t (parse-pin-fields-loop (cdr (car forms)) (map))))))
 
 ;; Return true iff `vout` from `lean --version` matches pinned version `lver` with exact `Lean (version X,` anchor.
 (def- lean-version-matches-p ((vout str) (lver str)) -> bool
@@ -524,15 +490,14 @@
 ;; Verify all pinned `model-constants` and `ReconPass.bounded` directly in the Lean 4 kernel via `_root_.Eq.refl _` + sentinel.
 (def- verify-lean-kernel-rfl ((lean-bin str) (pfx str) (model-entries any)) -> (res/Result bool str) (!io !fs !fs-ro !exec !try)
   (let* (((sb !strbuf) (strbuf-new 1024))
-         (const-lines (build-kernel-rfl-lines model-entries sb))
          (want-out "'_PinKernelCheck.pin_rfl_sentinel' does not depend on any axioms")
-         (tail (cat "\nend DbMobileProofs\nnamespace _PinKernelCheck\n"
-                    const-lines
-                    "example : _root_.Eq (@_root_.DbMobileProofs.ReconPass.bounded) (fun p : _root_.DbMobileProofs.ReconPass => p.frontier.length ≤ 4096 ∧ p.pendingKeys.length ≤ 1024 ∧ ∀ e ∈ p.frontier, e.pref.depth ≤ 16) := _root_.Eq.refl _\n"
-                    "theorem pin_rfl_sentinel : _root_.True := _root_.True.intro\n"
-                    "end _PinKernelCheck\n"
-                    "#print axioms _PinKernelCheck.pin_rfl_sentinel\n"))
-         (src (cat pfx tail)))
+         (src (cat pfx "\nend DbMobileProofs\nnamespace _PinKernelCheck\n"
+                   (build-kernel-rfl-lines model-entries sb)
+                   "example : _root_.Eq (@_root_.DbMobileProofs.ReconPass.bounded) (fun p : _root_.DbMobileProofs.ReconPass => "
+                   (recon-body) ") := _root_.Eq.refl _\n"
+                   "theorem pin_rfl_sentinel : _root_.True := _root_.True.intro\n"
+                   "end _PinKernelCheck\n"
+                   "#print axioms _PinKernelCheck.pin_rfl_sentinel\n")))
     (sh/with-temp-dir "alien-verify-dbm-rfl"
       (lambda ((tmp str))
         (let* ((p (cat tmp "/DbMobilePinKernelCheck.lean"))
@@ -543,152 +508,96 @@
             ((not (fx= (at r 0) 0))
              (res/Err (cat "Lean 4 kernel rfl check failed: " (s/trim (cat (at r 1) " " (at r 2))))))
             ((not (equal out want-out))
-             (res/Err (cat "Lean 4 kernel rfl check failed: sentinel output mismatch (expected '"
-                           want-out "', got '" out "')")))
+             (res/Err (cat "Lean 4 kernel rfl check failed: sentinel output mismatch (expected '" want-out "', got '" out "')")))
             (t (res/Ok t))))))))
 
 ;; Verify `DbMobileProofs.lean` provenance header, prefix SHA-256, Lean version/kernel `rfl` pin, and all live/model constants.
 (def- verify-pins-and-header ((lean-raw str) (pins-raw str) (check-lean-ver bool) (lean-opt (? str)))
     -> (res/Result (pair i64 i64) str) (!io !fs !fs-ro !exec !try)
-  (match (check-provenance-header lean-raw)
-    ((res/Err e) (res/Err e))
-    ((res/Ok _)
-     (let ((pr-p (try-parse-lisp pins-raw)))
-       (if (not (eq (at pr-p 0) 'ok))
-         (res/Err (cat "failed to parse DbMobileProofs.pins: " (at pr-p 1)))
-         (let ((forms (at pr-p 1)))
-           (if (not (and (fx= (proper-list-len forms 0) 1) (fx>= (proper-list-len (car forms) 0) 2)
-                         (symbolp (car (car forms))) (equal (str (car (car forms))) "db-mobile-pin")))
-             (res/Err "DbMobileProofs.pins must contain a single proper '(db-mobile-pin ...)' form")
-             (match (parse-pin-fields-loop (cdr (car forms)) (map))
-               ((res/Err e) (res/Err e))
-               ((res/Ok fmap)
-                (let ((lver (get fmap "lean-version"))
-                      (psha (get fmap "prefix-sha256")))
-                  (cond
-                    ((fx= (len lver) 0) (res/Err "DbMobileProofs.pins empty lean-version"))
-                    ((not (lower-hex-64-p psha))
-                     (res/Err "DbMobileProofs.pins prefix-sha256 must be lowercase 64-hex"))
-                    (t
-                     (match (model-prefix lean-raw)
-                       ((res/Err e) (res/Err e))
-                       ((res/Ok pfx)
-                        (let ((got-sha (crypto/sha256-hex pfx)))
-                          (cond
-                            ((not (equal got-sha psha))
-                             (res/Err (cat "DbMobileProofs.pins prefix-sha256 mismatch: expected " psha ", got " got-sha)))
-                            ((not (check-recon-bound-loop pfx 0 (len pfx) 0 nil 0))
-                             (res/Err "DbMobileProofs.lean missing exact ReconPass.bounded (4096 / 1024)"))
-                            (t
-                             (match (verify-lean-version-pin check-lean-ver lean-opt lver)
-                               ((res/Err e) (res/Err e))
-                               ((res/Ok verified-lean)
-                                (match (collect-lean-nat-defs-loop pfx 0 (len pfx) 0 nil nil (map))
-                                  ((res/Err e) (res/Err e))
-                                  ((res/Ok lean-defs)
-                                   (let ((live-m (build-live-constants-map)))
-                                     (match (build-expected-model-map (required-model-const-names) lean-defs (map))
-                                       ((res/Err e) (res/Err e))
-                                       ((res/Ok mdl-m)
-                                        (match (check-model-live-parity live-m mdl-m)
-                                          ((res/Err e) (res/Err e))
-                                          ((res/Ok _)
-                                           (match (check-const-map-entries "constants" (get fmap "constants") live-m (map) nil)
-                                             ((res/Err e) (res/Err e))
-                                             ((res/Ok nlive)
-                                              (match (check-const-map-entries "model-constants"
-                                                       (get fmap "model-constants") mdl-m (map) t)
-                                                ((res/Err e) (res/Err e))
-                                                ((res/Ok nmdl)
-                                                 (if (null verified-lean)
-                                                   (res/Ok (cons nlive nmdl))
-                                                   (match (audit-lean-raw-snapshot lean-raw)
-                                                     ((res/Err e) (res/Err e))
-                                                     ((res/Ok _)
-                                                      (match (verify-lean-kernel-rfl verified-lean pfx
-                                                               (get fmap "model-constants"))
-                                                        ((res/Err e) (res/Err e))
-                                                        ((res/Ok _) (res/Ok (cons nlive nmdl)))))))))))))))))))))))))))))))))))))
+  (m/let-result
+      ((_hdr (check-provenance (s/split-lines lean-raw) 0 0 0))
+       (pins (parse-pins pins-raw))
+       (lver (res/Ok (get pins "lean-version")))
+       (want-sha (res/Ok (get pins "prefix-sha256")))
+       (_ver (need (fx> (len lver) 0) "DbMobileProofs.pins empty lean-version"))
+       (_hex (need (and (fx= (len want-sha) 64) (lower-hex-p want-sha 0)) "DbMobileProofs.pins prefix-sha256 must be lowercase 64-hex"))
+       (pfx (model-prefix lean-raw))
+       (got-sha (res/Ok (crypto/sha256-hex pfx)))
+       (_sha (need (equal got-sha want-sha)
+                   (cat "DbMobileProofs.pins prefix-sha256 mismatch: expected " want-sha ", got " got-sha)))
+       (_rec (need (recon-bound-p pfx) "DbMobileProofs.lean missing exact ReconPass.bounded (4096 / 1024)"))
+       (lean (verify-lean-version-pin check-lean-ver lean-opt lver))
+       (lean-defs (collect-lean-nat-defs pfx))
+       (live (res/Ok (index-constants (live-constants) (map))))
+       (mdl (build-expected-model-map (model-const-names (parity-rows) nil) lean-defs (map)))
+       (_par (check-model-live-parity (parity-rows) live mdl))
+       (nlive (check-const-map-entries "constants" (get pins "constants") live (map) nil))
+       (nmdl (check-const-map-entries "model-constants" (get pins "model-constants") mdl (map) t))
+       (_aud (if (null lean) (res/Ok t) (audit-lean-raw-snapshot lean-raw)))
+       (_rfl (if (null lean) (res/Ok t) (verify-lean-kernel-rfl lean pfx (get pins "model-constants")))))
+    (res/Ok (cons nlive nmdl))))
 
 ;; ---------------------------------------------------------------------------
 ;; Live Differential Vectors: P1-P6 against `lib/db_mobile/*.aln`
 ;; ---------------------------------------------------------------------------
 
-;; Assert condition `ok`, adding 1 failure and printing diagnostic on mismatch.
-(def- assert-vec ((label str) (ok bool)) -> i64 !io
-  (if ok 0 (progn (print-err (cat "[FAIL] differential vector failed: " label)) 1)))
+;; Return true iff `r` is the clock `(ms, ctr)`.
+(def- clock-p ((r (res/Result rg/Hlc rg/RegErr)) (ms i64) (ctr i64)) -> bool
+  (ok-and-p r (lambda ((h rg/Hlc)) -> bool (hlc-is-p h ms ctr))))
+
+;; Return true iff `h` packs into a u60 that unpacks to an equal clock.
+(def- hlc-roundtrip-p ((h rg/Hlc)) -> bool
+  (ok-and-p (rg/hlc-pack h)
+    (lambda ((pk i64)) -> bool
+      (and (fx<= pk (sc/DBM-U60-MAX))
+           (ok-and-p (rg/hlc-unpack pk) (lambda ((u rg/Hlc)) -> bool (fx= (rg/hlc-cmp u h) 0)))))))
 
 ;; Verify HLC pack/unpack roundtrip, ceiling rejection, succ, local-event, receive, and write-version (P4).
 (def- run-hlc-vectors () -> i64 !io
   (let* ((c (rg/HLC-CEILING-MS))
          (cmax-ctr (live-hlc-max-counter))
          (cmax (rg/make-hlc (fx- c 1) cmax-ctr))
-         (h0 (rg/hlc-zero))
          (h1 (rg/make-hlc 1000 cmax-ctr))
          (h2 (rg/make-hlc 1000 42))
-         (f0 (assert-vec "P4 hlc-pack/unpack (0,0)"
-               (match (rg/hlc-pack h0)
-                 ((res/Ok pk) (match (rg/hlc-unpack pk) ((res/Ok u) (fx= (rg/hlc-cmp u h0) 0)) (_ nil)))
+         (q (rg/make-hlc 500000000 7))
+         (keeps-h2 (lambda ((rr rg/HlcReceiveResult)) -> bool (fx= (rg/hlc-cmp (rg/hlcreceiveresult-clock rr) h2) 0))))
+    (total
+      (list
+        (assert-vec "P4 hlc-pack/unpack (0,0)" (hlc-roundtrip-p (rg/hlc-zero)))
+        (assert-vec "P4 hlc-pack/unpack (C-1,MAX_CTR)" (hlc-roundtrip-p cmax))
+        (assert-vec "P4 hlc-pack rejects ceiling and counter overflow"
+          (and (res/err-p (rg/hlc-pack (rg/make-hlc c 0)))
+               (res/err-p (rg/hlc-pack (rg/make-hlc 0 (fx+ cmax-ctr 1))))
+               (res/err-p (rg/hlc-pack (rg/make-hlc -1 0)))
+               (res/err-p (rg/hlc-unpack (fxshl c 16)))))
+        (assert-vec "P4 hlc-succ wraps MAX_CTR -> (ms+1,0) and exhausts at ceiling"
+          (and (ok-and-p (rg/hlc-succ h1)
+                 (lambda ((h rg/Hlc)) -> bool (and (hlc-is-p h 1001 0) (fx> (rg/hlc-cmp h h1) 0))))
+               (match (rg/hlc-succ cmax)
+                 ((res/Err e) (fx= (rg/reg-err-code e) 3))
                  (_ nil))))
-         (f1 (assert-vec "P4 hlc-pack/unpack (C-1,MAX_CTR)"
-               (match (rg/hlc-pack cmax)
-                 ((res/Ok pk)
-                  (and (fx<= pk (sc/DBM-U60-MAX))
-                       (match (rg/hlc-unpack pk) ((res/Ok u) (fx= (rg/hlc-cmp u cmax) 0)) (_ nil))))
-                 (_ nil))))
-         (f2 (assert-vec "P4 hlc-pack rejects ceiling and counter overflow"
-               (and (res/err-p (rg/hlc-pack (rg/make-hlc c 0)))
-                    (res/err-p (rg/hlc-pack (rg/make-hlc 0 (fx+ cmax-ctr 1))))
-                    (res/err-p (rg/hlc-pack (rg/make-hlc -1 0)))
-                    (res/err-p (rg/hlc-unpack (fxshl c 16))))))
-         (f3 (assert-vec "P4 hlc-succ wraps MAX_CTR -> (ms+1,0) and exhausts at ceiling"
-               (and (match (rg/hlc-succ h1)
-                      ((res/Ok s) (and (fx= (rg/hlc-ms s) 1001) (fx= (rg/hlc-counter s) 0) (fx> (rg/hlc-cmp s h1) 0)))
-                      (_ nil))
-                    (match (rg/hlc-succ cmax)
-                      ((res/Err e) (fx= (rg/reg-err-code e) 3))
-                      (_ nil)))))
-         (f4 (assert-vec "P4 hlc-local-event monotone across pt < ms, pt > ms, ceiling"
-               (and (match (rg/hlc-local-event h2 500)
-                      ((res/Ok e) (and (fx= (rg/hlc-ms e) 1000) (fx= (rg/hlc-counter e) 43)))
-                      (_ nil))
-                    (match (rg/hlc-local-event h2 2000)
-                      ((res/Ok e) (and (fx= (rg/hlc-ms e) 2000) (fx= (rg/hlc-counter e) 0)))
-                      (_ nil))
-                    (res/err-p (rg/hlc-local-event h2 c)))))
-         (f5 (assert-vec "P4 hlc-receive dominates local/remote, quarantines far-future, clamps ceiling"
-               (and (match (rg/hlc-receive h2 (rg/make-hlc 1000 100) 900 86400000)
-                      ((res/Ok rr)
-                       (let ((out (rg/hlcreceiveresult-clock rr)))
-                         (and (not (rg/hlcreceiveresult-quarantined rr))
-                              (not (rg/hlcreceiveresult-ceiling-clamped rr))
-                              (fx= (rg/hlc-ms out) 1000) (fx= (rg/hlc-counter out) 101))))
-                      (_ nil))
-                    (match (rg/hlc-receive h2 (rg/make-hlc 200000000 0) 1000 86400000)
-                      ((res/Ok rr)
-                       (and (rg/hlcreceiveresult-quarantined rr)
-                            (fx= (rg/hlc-cmp (rg/hlcreceiveresult-clock rr) h2) 0)))
-                      (_ nil))
-                    (match (rg/hlc-receive h2 cmax (fx- c 1) 86400000)
-                      ((res/Ok rr)
-                       (and (rg/hlcreceiveresult-ceiling-clamped rr)
-                            (fx= (rg/hlc-cmp (rg/hlcreceiveresult-clock rr) h2) 0)))
-                      (_ nil))
-                    (res/err-p (rg/hlc-receive h2 (rg/make-hlc c 0) 1000 86400000)))))
-         (f6 (assert-vec "P4 hlc-write-version dominates quarantined stamp without moving clock"
-               (let ((q (rg/make-hlc 500000000 7)))
-                 (match (rg/hlc-write-version h2 1000 q t 9)
-                   ((res/Ok wv)
-                    (let* ((lc (rg/writeverresult-local-clock wv))
-                           (ver (rg/writeverresult-version wv)))
-                      (match (rg/hlc-unpack (rg/regver-hlc ver))
-                        ((res/Ok wh)
-                         (and (fx= (rg/hlc-ms lc) 1000) (fx= (rg/hlc-counter lc) 43)
-                              (fx> (rg/hlc-cmp wh q) 0) (fx> (rg/hlc-cmp wh lc) 0)
-                              (fx= (rg/regver-replica ver) 9)))
-                        (_ nil))))
-                   (_ nil))))))
-    (fx+ (fx+ f0 f1) (fx+ (fx+ f2 f3) (fx+ f4 (fx+ f5 f6))))))
+        (assert-vec "P4 hlc-local-event monotone across pt < ms, pt > ms, ceiling"
+          (and (clock-p (rg/hlc-local-event h2 500) 1000 43)
+               (clock-p (rg/hlc-local-event h2 2000) 2000 0)
+               (res/err-p (rg/hlc-local-event h2 c))))
+        (assert-vec "P4 hlc-receive dominates local/remote, quarantines far-future, clamps ceiling"
+          (and (ok-and-p (rg/hlc-receive h2 (rg/make-hlc 1000 100) 900 86400000)
+                 (lambda ((rr rg/HlcReceiveResult)) -> bool
+                   (and (not (rg/hlcreceiveresult-quarantined rr))
+                        (not (rg/hlcreceiveresult-ceiling-clamped rr))
+                        (hlc-is-p (rg/hlcreceiveresult-clock rr) 1000 101))))
+               (ok-and-p (rg/hlc-receive h2 (rg/make-hlc 200000000 0) 1000 86400000)
+                 (lambda ((rr rg/HlcReceiveResult)) -> bool (and (rg/hlcreceiveresult-quarantined rr) (funcall keeps-h2 rr))))
+               (ok-and-p (rg/hlc-receive h2 cmax (fx- c 1) 86400000)
+                 (lambda ((rr rg/HlcReceiveResult)) -> bool (and (rg/hlcreceiveresult-ceiling-clamped rr) (funcall keeps-h2 rr))))
+               (res/err-p (rg/hlc-receive h2 (rg/make-hlc c 0) 1000 86400000))))
+        (assert-vec "P4 hlc-write-version dominates quarantined stamp without moving clock"
+          (holds-p
+            (m/let-result ((wv (rg/hlc-write-version h2 1000 q t 9))
+                           (wh (rg/hlc-unpack (rg/regver-hlc (rg/writeverresult-version wv)))))
+              (let ((lc (rg/writeverresult-local-clock wv)))
+                (res/Ok (and (hlc-is-p lc 1000 43) (fx> (rg/hlc-cmp wh q) 0) (fx> (rg/hlc-cmp wh lc) 0)
+                             (fx= (rg/regver-replica (rg/writeverresult-version wv)) 9)))))))) 0)))
 
 ;; Exact structural equality on LiveReg.
 (def- livereg-eq ((a rg/LiveReg) (b rg/LiveReg)) -> bool
@@ -705,50 +614,31 @@
 (def- live-dominates-p ((joined rg/LiveReg) (prev rg/LiveReg)) -> bool
   (livereg-eq (rg/live-reg-join prev joined) joined))
 
-;; Exhaustively verify associativity of `live-reg-join` over `cs` for fixed `(a, b)`.
-(def- check-livereg-triples ((a rg/LiveReg) (b rg/LiveReg) (cs (list rg/LiveReg))) -> bool
-  (if (null cs)
-    t
-    (let* ((c (car cs))
-           (lhs (rg/live-reg-join (rg/live-reg-join a b) c))
-           (rhs (rg/live-reg-join a (rg/live-reg-join b c))))
-      (and (livereg-eq lhs rhs) (check-livereg-triples a b (cdr cs))))))
-
-;; Inner loop over `bs` checking commutativity and associativity against `a` and all `all`.
-(def- check-livereg-pairs ((a rg/LiveReg) (bs (list rg/LiveReg)) (all (list rg/LiveReg))) -> bool
-  (if (null bs)
-    t
-    (let ((b (car bs)))
-      (and (livereg-eq (rg/live-reg-join a b) (rg/live-reg-join b a))
-           (check-livereg-triples a b all)
-           (check-livereg-pairs a (cdr bs) all)))))
-
-;; Outer loop checking idempotence, bottom identity, commutativity, and associativity across all elements.
-(def- check-livereg-all ((xs (list rg/LiveReg)) (all (list rg/LiveReg))) -> bool
-  (if (null xs)
-    t
-    (let ((a (car xs)) (bot (rg/livereg-bottom)))
+;; Exhaustively verify idempotence, bottom identity, commutativity, and associativity of `live-reg-join` over `xs`.
+(def- livereg-semilattice-p ((xs (list rg/LiveReg))) -> bool
+  (every-p
+    (lambda ((a rg/LiveReg)) -> bool
       (and (livereg-eq (rg/live-reg-join a a) a)
-           (livereg-eq (rg/live-reg-join a bot) a)
-           (livereg-eq (rg/live-reg-join bot a) a)
-           (check-livereg-pairs a all all)
-           (check-livereg-all (cdr xs) all)))))
+           (livereg-eq (rg/live-reg-join a (rg/livereg-bottom)) a)
+           (livereg-eq (rg/live-reg-join (rg/livereg-bottom) a) a)
+           (every-p
+             (lambda ((b rg/LiveReg)) -> bool
+               (and (livereg-eq (rg/live-reg-join a b) (rg/live-reg-join b a))
+                    (every-p
+                      (lambda ((c rg/LiveReg)) -> bool
+                        (livereg-eq (rg/live-reg-join (rg/live-reg-join a b) c) (rg/live-reg-join a (rg/live-reg-join b c))))
+                      xs)))
+             xs)))
+    xs))
 
-;; Verify `unmix-pk (mix-pk pk) == pk` and valid child digits at levels 0..15 for every pk in `pks`.
-(def- check-mix-pks ((pks (list i64))) -> bool
-  (if (null pks)
-    t
-    (let* ((pk (car pks))
-           (mk (rg/mix-pk pk))
-           (d0 (rg/mixedkey-digit mk 0))
-           (d7 (rg/mixedkey-digit mk 7))
-           (d14 (rg/mixedkey-digit mk 14))
-           (d15 (rg/mixedkey-digit mk 15)))
-      (and (fx= (rg/unmix-pk mk) pk)
-           (fx>= d0 0) (fx<= d0 15) (fx>= d7 0) (fx<= d7 15)
-           (fx>= d14 0) (fx<= d14 15) (fx>= d15 0) (fx<= d15 1)
-           (fx= (rg/mixedkey-digit mk -1) -1) (fx= (rg/mixedkey-digit mk 16) -1)
-           (check-mix-pks (cdr pks))))))
+;; Verify `unmix-pk (mix-pk pk) == pk` and valid child digits at levels 0, 7, 14, 15 and out-of-range levels.
+(def- mix-pk-ok-p ((pk i64)) -> bool
+  (let* ((mk (rg/mix-pk pk))
+         (digit-p (lambda ((lvl i64) (hi i64)) -> bool
+                    (and (fx>= (rg/mixedkey-digit mk lvl) 0) (fx<= (rg/mixedkey-digit mk lvl) hi)))))
+    (and (fx= (rg/unmix-pk mk) pk)
+         (funcall digit-p 0 15) (funcall digit-p 7 15) (funcall digit-p 14 15) (funcall digit-p 15 1)
+         (fx= (rg/mixedkey-digit mk -1) -1) (fx= (rg/mixedkey-digit mk 16) -1))))
 
 ;; Verify LWW LiveReg/CellReg/CellRow/RowGranRow semilattice, tombstone dominance, digest XOR, and mix-pk (P1/P2).
 (def- run-lww-vectors () -> i64 !io
@@ -756,69 +646,57 @@
          (v1 (rg/make-regver 100 1))
          (v2 (rg/make-regver 100 2))
          (v3 (rg/make-regver 200 1))
+         (la (rg/make-livereg v2 (rg/LiveAlive)))
+         (ld (rg/make-livereg v2 (rg/LiveDeleted)))
          (lrs (list (rg/make-livereg v0 (rg/LiveAlive))
                     (rg/make-livereg v1 (rg/LiveAlive))
                     (rg/make-livereg v1 (rg/LiveDeleted))
-                    (rg/make-livereg v2 (rg/LiveAlive))
-                    (rg/make-livereg v2 (rg/LiveDeleted))
+                    la ld
                     (rg/make-livereg v3 (rg/LiveAlive))))
-         (f0 (assert-vec "P1 live-reg-join semilattice over 216 triples"
-               (check-livereg-all lrs lrs)))
-         (f1 (assert-vec "P1 live-reg-join delete dominance on equal version"
-               (let ((la (rg/make-livereg v2 (rg/LiveAlive)))
-                     (ld (rg/make-livereg v2 (rg/LiveDeleted))))
-                 (and (livereg-eq (rg/live-reg-join la ld) ld)
-                      (livereg-eq (rg/live-reg-join ld la) ld)))))
          (c-val (rg/make-cellreg v2 (rg/CellValVal (dbt/DbText "alpha"))))
          (c-val2 (rg/make-cellreg v2 (rg/CellValVal (dbt/DbText "beta"))))
          (c-er (rg/make-cellreg v2 (rg/CellValErased)))
          (c-nz (rg/make-cellreg v2 (rg/CellValVal (dbt/DbReal -0.0))))
          (c-pz (rg/make-cellreg v2 (rg/CellValVal (dbt/DbReal 0.0))))
-         (f2 (assert-vec "P1 cell-reg-join erased dominance, tie-break & -0.0 canonicalization"
-               (and (equal (rg/cell-reg-join c-val c-er) c-er)
-                    (equal (rg/cell-reg-join c-er c-val) c-er)
-                    (equal (rg/cell-reg-join c-val c-val2) (rg/cell-reg-join c-val2 c-val))
-                    (equal (rg/cell-reg-join (rg/cell-reg-join c-val c-val2) c-er)
-                           (rg/cell-reg-join c-val (rg/cell-reg-join c-val2 c-er)))
-                    (equal (rg/cell-reg-join c-nz c-pz) (rg/cell-reg-join c-pz c-nz)))))
          (cr1 (rg/make-cellrow 7 (rg/make-livereg v1 (rg/LiveAlive)) (put (map) 2 c-val)))
          (cr2 (rg/make-cellrow 7 (rg/make-livereg v1 (rg/LiveDeleted)) (put (map) 2 c-val2)))
-         (cr12 (rg/cell-row-join cr1 cr2))
-         (cr21 (rg/cell-row-join cr2 cr1))
-         (f3 (assert-vec "P1/P2 cell-row-join commutative + identical 120-bit row digest"
-               (rg/digest-eq (rg/cell-row-digest 1 cr12) (rg/cell-row-digest 1 cr21))))
          (rr1 (rg/make-rowgranrow 9 v2 (rg/RowRegAlive (vec (dbt/DbInt 10) (dbt/DbNull)))))
          (rr2 (rg/make-rowgranrow 9 v2 (rg/RowRegDeleted)))
          (rr12 (rg/row-gran-join rr1 rr2))
-         (rr21 (rg/row-gran-join rr2 rr1))
-         (f4 (assert-vec "P1/P2 row-gran-join delete dominance + identical 120-bit digest"
-               (and (rg/digest-eq (rg/row-gran-digest 2 rr12) (rg/row-gran-digest 2 rr21))
-                    (match (rg/rowgranrow-val rr12) ((rg/RowRegDeleted) t) (_ nil)))))
          (d1 (rg/cell-row-digest 1 cr1))
          (d2 (rg/cell-row-digest 1 cr2))
-         (d3 (rg/row-gran-digest 2 rr1))
-         (f5 (assert-vec "P2 digest-xor Abelian group"
-               (and (rg/digest-eq (rg/digest-xor d1 d2) (rg/digest-xor d2 d1))
-                    (rg/digest-eq (rg/digest-xor (rg/digest-xor d1 d2) d3)
-                                  (rg/digest-xor d1 (rg/digest-xor d2 d3)))
-                    (rg/digest-eq (rg/digest-xor d1 d1) (rg/rowdigest-zero))
-                    (rg/digest-eq (rg/digest-xor d1 (rg/rowdigest-zero)) d1))))
-         (f6 (assert-vec "P2 mix-pk / unmix-pk bijection & digit bounds"
-               (check-mix-pks (list 0 1 -1 42 -42 1000000 (sc/DBM-I61-MIN) (sc/DBM-U60-MAX))))))
-    (fx+ (fx+ f0 f1) (fx+ (fx+ f2 f3) (fx+ f4 (fx+ f5 f6))))))
+         (d3 (rg/row-gran-digest 2 rr1)))
+    (total
+      (list
+        (assert-vec "P1 live-reg-join semilattice over 216 triples" (livereg-semilattice-p lrs))
+        (assert-vec "P1 live-reg-join delete dominance on equal version"
+          (and (livereg-eq (rg/live-reg-join la ld) ld) (livereg-eq (rg/live-reg-join ld la) ld)))
+        (assert-vec "P1 cell-reg-join erased dominance, tie-break & -0.0 canonicalization"
+          (and (equal (rg/cell-reg-join c-val c-er) c-er)
+               (equal (rg/cell-reg-join c-er c-val) c-er)
+               (equal (rg/cell-reg-join c-val c-val2) (rg/cell-reg-join c-val2 c-val))
+               (equal (rg/cell-reg-join (rg/cell-reg-join c-val c-val2) c-er)
+                      (rg/cell-reg-join c-val (rg/cell-reg-join c-val2 c-er)))
+               (equal (rg/cell-reg-join c-nz c-pz) (rg/cell-reg-join c-pz c-nz))))
+        (assert-vec "P1/P2 cell-row-join commutative + identical 120-bit row digest"
+          (rg/digest-eq (rg/cell-row-digest 1 (rg/cell-row-join cr1 cr2)) (rg/cell-row-digest 1 (rg/cell-row-join cr2 cr1))))
+        (assert-vec "P1/P2 row-gran-join delete dominance + identical 120-bit digest"
+          (and (rg/digest-eq (rg/row-gran-digest 2 rr12) (rg/row-gran-digest 2 (rg/row-gran-join rr2 rr1)))
+               (match (rg/rowgranrow-val rr12) ((rg/RowRegDeleted) t) (_ nil))))
+        (assert-vec "P2 digest-xor Abelian group"
+          (and (rg/digest-eq (rg/digest-xor d1 d2) (rg/digest-xor d2 d1))
+               (rg/digest-eq (rg/digest-xor (rg/digest-xor d1 d2) d3) (rg/digest-xor d1 (rg/digest-xor d2 d3)))
+               (rg/digest-eq (rg/digest-xor d1 d1) (rg/rowdigest-zero))
+               (rg/digest-eq (rg/digest-xor d1 (rg/rowdigest-zero)) d1)))
+        (assert-vec "P2 mix-pk / unmix-pk bijection & digit bounds"
+          (every-p mix-pk-ok-p (list 0 1 -1 42 -42 1000000 (sc/DBM-I61-MIN) (sc/DBM-U60-MAX))))) 0)))
 
-;; Return true iff `merged-cols` dominates every cell column present in `other-cols` under `cell-reg-join`.
-(def- cellrow-cols-dominate-loop ((ks (list i64)) (merged-cols (map i64 rg/CellReg))
-                                  (other-cols (map i64 rg/CellReg))) -> bool
-  (if (null ks)
-    t
-    (let* ((cid (car ks))
-           (oc (get other-cols cid)))
-      (if (and (has merged-cols cid)
-               (let ((mc (get merged-cols cid)))
-                 (equal (rg/cell-reg-join oc mc) mc)))
-        (cellrow-cols-dominate-loop (cdr ks) merged-cols other-cols)
-        nil))))
+;; Return true iff `merged` dominates every cell column present in `other` under `cell-reg-join`.
+(def- cols-dominate-p ((merged (map i64 rg/CellReg)) (other (map i64 rg/CellReg))) -> bool
+  (every-p
+    (lambda ((cid i64)) -> bool
+      (and (has merged cid) (equal (rg/cell-reg-join (get other cid) (get merged cid)) (get merged cid))))
+    (map-keys other)))
 
 ;; Apply CellRow sync items one-by-one, asserting per-merge liveness & cell-column monotonicity and validity (P2).
 (def- verify-stepwise-cellrow-merge ((tbl val/MobileTable) (items (list rg/CellRow))
@@ -829,49 +707,29 @@
            (pk (rg/cellrow-pk inc))
            (prev (if (has state pk) (get state pk) (rg/cell-row-empty pk)))
            (merged (rg/cell-row-join prev inc))
-           (p-lv (rg/cellrow-live prev))
-           (i-lv (rg/cellrow-live inc))
            (m-lv (rg/cellrow-live merged))
-           (p-cols (rg/cellrow-cols prev))
-           (i-cols (rg/cellrow-cols inc))
            (m-cols (rg/cellrow-cols merged)))
-      (cond
-        ((not (res/ok-p (rg/cell-row-validate tbl inc)))
-         (res/Err "P2 incoming CellRow failed validation"))
-        ((not (res/ok-p (rg/cell-row-validate tbl merged)))
-         (res/Err "P2 merged CellRow violated row validity"))
-        ((not (and (regver-valid-p (rg/livereg-ver m-lv))
-                   (live-dominates-p m-lv p-lv) (live-dominates-p m-lv i-lv)))
-         (res/Err "P2 stepwise CellRow merge violated LiveReg monotonicity"))
-        ((not (and (cellrow-cols-dominate-loop (map-keys p-cols) m-cols p-cols)
-                   (cellrow-cols-dominate-loop (map-keys i-cols) m-cols i-cols)))
-         (res/Err "P2 stepwise CellRow merge violated cell-column monotonicity"))
-        (t (verify-stepwise-cellrow-merge tbl (cdr items) (put state pk merged)))))))
+      (m/let-result
+          ((_i (need (res/ok-p (rg/cell-row-validate tbl inc)) "P2 incoming CellRow failed validation"))
+           (_m (need (res/ok-p (rg/cell-row-validate tbl merged)) "P2 merged CellRow violated row validity"))
+           (_l (need (and (regver-valid-p (rg/livereg-ver m-lv)) (live-dominates-p m-lv (rg/cellrow-live prev))
+                          (live-dominates-p m-lv (rg/cellrow-live inc)))
+                     "P2 stepwise CellRow merge violated LiveReg monotonicity"))
+           (_c (need (and (cols-dominate-p m-cols (rg/cellrow-cols prev)) (cols-dominate-p m-cols (rg/cellrow-cols inc)))
+                     "P2 stepwise CellRow merge violated cell-column monotonicity")))
+        (verify-stepwise-cellrow-merge tbl (cdr items) (put state pk merged))))))
 
-;; Compare two `(map i64 rg/CellRow)` replica maps for exact per-key 120-bit row digest equality.
-(def- cellrow-maps-eq-loop ((ks (list i64)) (a (map i64 rg/CellRow)) (b (map i64 rg/CellRow))) -> bool
-  (cond
-    ((null ks) t)
-    (t
-     (let ((k (car ks)))
-       (if (and (has b k) (rg/digest-eq (rg/cell-row-digest 1 (get a k)) (rg/cell-row-digest 1 (get b k))))
-         (cellrow-maps-eq-loop (cdr ks) a b)
-         nil)))))
-
-;; Insert `i..n-1` synthetic rows into `tree` and accumulate their expected XOR digest.
-(def- fpt-fill-loop ((tree ft/FpTree) (i i64) (n i64) (xor-acc rg/RowDigest)) -> (values ft/FpTree rg/RowDigest)
+;; Put (or, with `del`, delete) synthetic rows `i..n-1` in `tree` and XOR their digests into `acc`.
+(def- fpt-edit-loop ((del bool) (tree ft/FpTree) (i i64) (n i64) (acc rg/RowDigest)) -> (values ft/FpTree rg/RowDigest)
   (if (fx>= i n)
-    (values tree xor-acc)
-    (let* ((d (rg/make-rowdigest (fx+ (fx* i 2654435761) 17) (fx+ (fx* i 40503) 99)))
-           (t1 (ft/fpt-put tree i d)))
-      (fpt-fill-loop t1 (fx+ i 1) n (rg/digest-xor xor-acc d)))))
-
-;; Delete `i..n-1` from `tree` and XOR out their digests from `xor-acc`.
-(def- fpt-del-loop ((tree ft/FpTree) (i i64) (n i64) (xor-acc rg/RowDigest)) -> (values ft/FpTree rg/RowDigest)
-  (if (fx>= i n)
-    (values tree xor-acc)
+    (values tree acc)
     (let ((d (rg/make-rowdigest (fx+ (fx* i 2654435761) 17) (fx+ (fx* i 40503) 99))))
-      (fpt-del-loop (ft/fpt-delete tree i) (fx+ i 1) n (rg/digest-xor xor-acc d)))))
+      (fpt-edit-loop del (if del (ft/fpt-delete tree i) (ft/fpt-put tree i d)) (fx+ i 1) n (rg/digest-xor acc d)))))
+
+;; Return true iff `tree` satisfies its invariants and its root summarizes exactly `n` rows with XOR digest `xor`.
+(def- fpt-is-p ((tree ft/FpTree) (n i64) (xor rg/RowDigest)) -> bool
+  (let ((root (ft/fpt-root-summary tree)))
+    (and (ft/fpt-check-invariants tree) (fx= (ft/fpsummary-count root) n) (rg/digest-eq (ft/fpsummary-xor root) xor))))
 
 ;; Build a 2-column SyncCell test table (`id` PK + `name` nullable str<=32).
 (def- mk-diff-cell-tbl () -> val/MobileTable
@@ -901,18 +759,13 @@
               (drive-sync-loop next-step resp1 (fx+ pt 2) (fx- steps-left 1))))))
        (_ (values nil resp resp))))))
 
-;; Return true iff `read-res` is `(res/Ok row)` with full 2-col `DbRow` having exact `(id, name)` values.
-(def- replica-row-text-eq ((read-res (res/Result (? dbt/DbRow) sy/SyncErr)) (want-pk i64) (want-name str)) -> bool
-  (match read-res
-    ((res/Ok mr)
-     (if (null mr)
-       nil
-       (let ((vals (dbt/dbrow-vals mr)))
-         (and (fx= (dbt/dbrow-pk mr) want-pk)
-              (fx= (len vals) 2)
-              (equal (at vals 0) (dbt/DbInt want-pk))
-              (equal (at vals 1) (dbt/DbText want-name))))))
-    (_ nil)))
+;; Return true iff `rep` reads row `pk` of table 1 as a full 2-col `DbRow` having exact `(id, name)` values.
+(def- replica-row-text-p ((rep sy/SyncReplica) (pk i64) (name str)) -> bool
+  (ok-and-p (sy/sync-replica-read-row rep 1 pk)
+    (lambda ((row (? dbt/DbRow))) -> bool
+      (and (not (null row))
+           (fx= (dbt/dbrow-pk row) pk)
+           (equal (dbt/dbrow-vals row) (vec (dbt/DbInt pk) (dbt/DbText name)))))))
 
 ;; Return true iff `rep` reads `(res/Ok nil)` for `(tid, pk)` AND stores a concrete `LiveDeleted` tombstone register.
 (def- replica-row-tombstone-p ((rep sy/SyncReplica) (tid i64) (pk i64)) -> bool
@@ -929,119 +782,78 @@
                  ((rg/LiveDeleted) t)
                  (_ nil))))))))
 
+;; Return true iff `rep` holds the converged rows: `from-a`, the later `b-v2` write, and the tombstone of row 3.
+(def- converged-p ((rep sy/SyncReplica)) -> bool
+  (and (replica-row-text-p rep 1 "from-a") (replica-row-text-p rep 2 "b-v2") (replica-row-tombstone-p rep 1 3)))
+
 ;; Perform conflicting local upserts/deletes on `ra1`/`rb1`, reconcile, and verify exact converged summary & rows.
-(def- run-two-replica-writes ((ra1 sy/SyncReplica) (rb1 sy/SyncReplica)) -> bool
-  (let ((r1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText "from-a"))))
-        (r2a (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbText "a-v1"))))
-        (r2b (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbText "b-v2"))))
-        (r3 (dbt/make-dbrow 3 (vec (dbt/DbInt 3) (dbt/DbText "from-b")))))
-    (match (sy/sync-local-upsert-cell ra1 1 r1 1000)
-      ((res/Err _) nil)
-      ((res/Ok ra2)
-       (match (sy/sync-local-upsert-cell ra2 1 r2a 1010)
-         ((res/Err _) nil)
-         ((res/Ok ra3)
-          (match (sy/sync-local-upsert-cell rb1 1 r2b 1020)
-            ((res/Err _) nil)
-            ((res/Ok rb2)
-             (match (sy/sync-local-upsert-cell rb2 1 r3 1030)
-               ((res/Err _) nil)
-               ((res/Ok rb3)
-                (match (sy/sync-local-delete-cell rb3 1 3 1040)
-                  ((res/Err _) nil)
-                  ((res/Ok rb4)
-                   (match (sy/sync-pass-start ra3 "peer-b" 1 64)
-                     ((res/Err _) nil)
-                     ((res/Ok st0)
-                      (bind ((ok bool) (ra-end sy/SyncReplica) (rb-end sy/SyncReplica))
-                        (drive-sync-loop st0 rb4 1100 32)
-                        (and ok
-                             (match (sy/sync-replica-root-summary ra-end 1)
-                               ((res/Ok sa)
-                                (match (sy/sync-replica-root-summary rb-end 1)
-                                  ((res/Ok sb)
-                                   (and (ft/fpsummary-eq sa sb) (fx= (ft/fpsummary-count sa) 3)
-                                        (replica-row-text-eq (sy/sync-replica-read-row ra-end 1 1) 1 "from-a")
-                                        (replica-row-text-eq (sy/sync-replica-read-row rb-end 1 1) 1 "from-a")
-                                        (replica-row-text-eq (sy/sync-replica-read-row ra-end 1 2) 2 "b-v2")
-                                        (replica-row-text-eq (sy/sync-replica-read-row rb-end 1 2) 2 "b-v2")
-                                        (replica-row-tombstone-p ra-end 1 3)
-                                        (replica-row-tombstone-p rb-end 1 3)))
-                                  (_ nil)))
-                               (_ nil))))))))))))))))))
+(def- run-two-replica-writes ((ra1 sy/SyncReplica) (rb1 sy/SyncReplica)) -> (res/Result bool sy/SyncErr)
+  (let ((row (lambda ((pk i64) (name str)) -> dbt/DbRow (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbText name))))))
+    (m/let-result ((ra2 (sy/sync-local-upsert-cell ra1 1 (funcall row 1 "from-a") 1000))
+                   (ra3 (sy/sync-local-upsert-cell ra2 1 (funcall row 2 "a-v1") 1010))
+                   (rb2 (sy/sync-local-upsert-cell rb1 1 (funcall row 2 "b-v2") 1020))
+                   (rb3 (sy/sync-local-upsert-cell rb2 1 (funcall row 3 "from-b") 1030))
+                   (rb4 (sy/sync-local-delete-cell rb3 1 3 1040))
+                   (st0 (sy/sync-pass-start ra3 "peer-b" 1 64)))
+      (bind ((ok bool) (ra-end sy/SyncReplica) (rb-end sy/SyncReplica)) (drive-sync-loop st0 rb4 1100 32)
+        (m/let-result ((sa (sy/sync-replica-root-summary ra-end 1))
+                       (sb (sy/sync-replica-root-summary rb-end 1)))
+          (res/Ok (and ok (ft/fpsummary-eq sa sb) (fx= (ft/fpsummary-count sa) 3) (converged-p ra-end) (converged-p rb-end))))))))
 
 ;; Run a real 2-replica sync reconciliation with disjoint inserts, conflicting updates, and a delete.
 (def- run-two-replica-sync-vec () -> bool
+  (let ((tbls (list (mk-diff-cell-tbl))))
+    (holds-p
+      (m/let-result ((ra0 (sy/sync-replica-new 1 tbls nil nil 86400000))
+                     (rb0 (sy/sync-replica-new 2 tbls nil nil 86400000))
+                     (ra0b (sy/sync-create-group ra0 77))
+                     (ra1 (sy/sync-confirm-group ra0b))
+                     (rb0b (sy/sync-join-group rb0 77))
+                     (rb1 (sy/sync-confirm-group rb0b)))
+        (run-two-replica-writes ra1 rb1)))))
+
+;; Live CellRow `pk` whose liveness and text column both carry version `ver`.
+(def- text-row ((pk i64) (ver rg/RegVer) (txt str)) -> rg/CellRow
+  (rg/make-cellrow pk (rg/make-livereg ver (rg/LiveAlive)) (put (map) 2 (rg/make-cellreg ver (rg/CellValVal (dbt/DbText txt))))))
+
+;; Verify that merging `a-rows` and `b-rows` in either order is monotone, valid, and converges to 4 equal row digests (P2).
+(def- stepwise-merge-converges ((a-rows (list rg/CellRow)) (b-rows (list rg/CellRow))) -> (res/Result bool str)
   (let ((tbl (mk-diff-cell-tbl)))
-    (match (sy/sync-replica-new 1 (list tbl) nil nil 86400000)
-      ((res/Err _) nil)
-      ((res/Ok ra0)
-       (match (sy/sync-replica-new 2 (list tbl) nil nil 86400000)
-         ((res/Err _) nil)
-         ((res/Ok rb0)
-          (match (sy/sync-create-group ra0 77)
-            ((res/Err _) nil)
-            ((res/Ok ra0b)
-             (match (sy/sync-confirm-group ra0b)
-               ((res/Err _) nil)
-               ((res/Ok ra1)
-                (match (sy/sync-join-group rb0 77)
-                  ((res/Err _) nil)
-                  ((res/Ok rb0b)
-                   (match (sy/sync-confirm-group rb0b)
-                     ((res/Err _) nil)
-                     ((res/Ok rb1)
-                      (run-two-replica-writes ra1 rb1)))))))))))))))
+    (m/let-result ((sa0 (verify-stepwise-cellrow-merge tbl a-rows (map)))
+                   (sab (verify-stepwise-cellrow-merge tbl b-rows sa0))
+                   (sb0 (verify-stepwise-cellrow-merge tbl b-rows (map)))
+                   (sba (verify-stepwise-cellrow-merge tbl a-rows sb0)))
+      (res/Ok
+        (and (fx= (len sab) 4) (fx= (len sba) 4)
+             (every-p
+               (lambda ((k i64)) -> bool
+                 (and (has sab k) (has sba k)
+                      (rg/digest-eq (rg/cell-row-digest 1 (get sab k)) (rg/cell-row-digest 1 (get sba k)))))
+               (list 1 2 3 4)))))))
 
 ;; Verify stepwise P2 merge monotonicity/validity, FpTree split/merge invariants, and 2-replica convergence (P2, P3).
 (def- run-sync-vectors () -> i64 !io
-  (let* ((tbl (mk-diff-cell-tbl))
-         (v1 (rg/make-regver (fxshl 100 16) 1))
-         (v2 (rg/make-regver (fxshl 200 16) 2))
-         (v3 (rg/make-regver (fxshl 200 16) 3))
-         (a-rows (list (rg/make-cellrow 1 (rg/make-livereg v1 (rg/LiveAlive))
-                         (put (map) 2 (rg/make-cellreg v1 (rg/CellValVal (dbt/DbText "a1")))))
-                       (rg/make-cellrow 2 (rg/make-livereg v2 (rg/LiveAlive))
-                         (put (map) 2 (rg/make-cellreg v2 (rg/CellValVal (dbt/DbText "a2")))))
-                       (rg/make-cellrow 3 (rg/make-livereg v1 (rg/LiveAlive))
-                         (put (map) 2 (rg/make-cellreg v1 (rg/CellValVal (dbt/DbText "a3")))))))
-         (b-rows (list (rg/make-cellrow 1 (rg/make-livereg v1 (rg/LiveDeleted)) (map))
-                       (rg/make-cellrow 2 (rg/make-livereg v3 (rg/LiveAlive))
-                         (put (map) 2 (rg/make-cellreg v3 (rg/CellValVal (dbt/DbText "b2")))))
-                       (rg/make-cellrow 4 (rg/make-livereg v2 (rg/LiveAlive))
-                         (put (map) 2 (rg/make-cellreg v2 (rg/CellValVal (dbt/DbText "b4")))))))
-         (f-p2 (assert-vec "P2 stepwise CellRow merge monotonicity, schema validity & order-invariant convergence"
-                 (match (verify-stepwise-cellrow-merge tbl a-rows (map))
-                   ((res/Err _) nil)
-                   ((res/Ok sa0)
-                    (match (verify-stepwise-cellrow-merge tbl b-rows sa0)
-                      ((res/Err _) nil)
-                      ((res/Ok sab)
-                       (match (verify-stepwise-cellrow-merge tbl b-rows (map))
-                         ((res/Err _) nil)
-                         ((res/Ok sb0)
-                          (match (verify-stepwise-cellrow-merge tbl a-rows sb0)
-                            ((res/Err _) nil)
-                            ((res/Ok sba)
-                             (and (fx= (len sab) 4) (fx= (len sba) 4)
-                                  (cellrow-maps-eq-loop (list 1 2 3 4) sab sba)))))))))))))
-    (bind ((t80 ft/FpTree) (x80 rg/RowDigest)) (fpt-fill-loop (ft/fpt-empty) 1 81 (rg/rowdigest-zero))
-      (bind ((t20 ft/FpTree) (x20 rg/RowDigest)) (fpt-del-loop t80 21 81 x80)
-        (let* ((s80 (ft/fpt-root-summary t80))
-               (s20 (ft/fpt-root-summary t20))
-               (f0 (assert-vec "P3 fpt-put 80 rows splits > 64 & preserves exact XOR + invariants"
-                     (and (ft/fpt-check-invariants t80) (fx= (ft/fpsummary-count s80) 80)
-                          (rg/digest-eq (ft/fpsummary-xor s80) x80))))
-               (f1 (assert-vec "P3 fpt-delete down to 20 rows merges <= 32 & preserves exact XOR + invariants"
-                     (and (ft/fpt-check-invariants t20) (fx= (ft/fpsummary-count s20) 20)
-                          (rg/digest-eq (ft/fpsummary-xor s20) x20))))
-               (f2 (assert-vec "P3 prefix-child-count matches 16 / 2 / 0 across depth 0 / 15 / 16"
-                     (and (fx= (ft/prefix-child-count (ft/prefix-root)) 16)
-                          (fx= (ft/prefix-child-count (ft/make-prefix 15 (rg/make-mixedkey 0 0))) 2)
-                          (fx= (ft/prefix-child-count (ft/make-prefix 16 (rg/make-mixedkey 0 0))) 0))))
-               (f3 (assert-vec "P3 2-replica SyncPass converges to identical 120-bit summary & row reads"
-                     (run-two-replica-sync-vec))))
-          (fx+ f-p2 (fx+ (fx+ f0 f1) (fx+ f2 f3))))))))
+  (let ((v1 (rg/make-regver (fxshl 100 16) 1))
+        (v2 (rg/make-regver (fxshl 200 16) 2))
+        (v3 (rg/make-regver (fxshl 200 16) 3))
+        (children (lambda ((depth i64)) -> i64 (ft/prefix-child-count (ft/make-prefix depth (rg/make-mixedkey 0 0))))))
+    (bind ((t80 ft/FpTree) (x80 rg/RowDigest)) (fpt-edit-loop nil (ft/fpt-empty) 1 81 (rg/rowdigest-zero))
+      (bind ((t20 ft/FpTree) (x20 rg/RowDigest)) (fpt-edit-loop t t80 21 81 x80)
+        (total
+          (list
+            (assert-vec "P2 stepwise CellRow merge monotonicity, schema validity & order-invariant convergence"
+              (holds-p
+                (stepwise-merge-converges
+                  (list (text-row 1 v1 "a1") (text-row 2 v2 "a2") (text-row 3 v1 "a3"))
+                  (list (rg/make-cellrow 1 (rg/make-livereg v1 (rg/LiveDeleted)) (map))
+                        (text-row 2 v3 "b2") (text-row 4 v2 "b4")))))
+            (assert-vec "P3 fpt-put 80 rows splits > 64 & preserves exact XOR + invariants" (fpt-is-p t80 80 x80))
+            (assert-vec "P3 fpt-delete down to 20 rows merges <= 32 & preserves exact XOR + invariants" (fpt-is-p t20 20 x20))
+            (assert-vec "P3 prefix-child-count matches 16 / 2 / 0 across depth 0 / 15 / 16"
+              (and (fx= (ft/prefix-child-count (ft/prefix-root)) 16)
+                   (fx= (funcall children 15) 2) (fx= (funcall children 16) 0)))
+            (assert-vec "P3 2-replica SyncPass converges to identical 120-bit summary & row reads"
+              (run-two-replica-sync-vec))) 0)))))
 
 ;; Rotate a StorageLedger `rem` times, returning the resulting ledger or error.
 (def- rotate-n-times ((sl ad/StorageLedger) (rem i64)) -> (res/Result ad/StorageLedger ad/AdmitErr)
@@ -1064,122 +876,99 @@
     (sg/make-manifest gen (sg/DUR-MODE-FULL) (sg/DUR-CLASS-POWER) 16777216 fp sver 0 0 1
                       nil (list seg0) (list log0))))
 
+;; Return true iff `sl` has exact in-flight and partially written checkpoint bytes.
+(def- ckpt-bytes-p ((sl ad/StorageLedger) (in-flight i64) (partial i64)) -> bool
+  (and (fx= (ad/storageledger-ckpt-in-flight sl) in-flight) (fx= (ad/storageledger-ckpt-written-partial sl) partial)))
+
 ;; Verify P6 StorageLedger admission -> stage -> append -> live admit-start-ckpt -> dispatch/step/complete transitions.
-(def- check-storage-ledger-lifecycle () -> bool
+(def- check-storage-ledger-lifecycle () -> (res/Result bool ad/AdmitErr)
   (let ((sl0 (ad/storage-ledger-empty 4096)))
-    (and (res/err-p (ad/admit-frame-storage sl0 100 1024 4096))
-         (res/ok-p (ad/admit-frame-storage sl0 1048576 1024 8192))
-         (match (ad/ledger-stage-frame sl0 1024 8192)
-           ((res/Err _) nil)
-           ((res/Ok sl1)
-            (and (fx= (ad/storageledger-staged-unappended sl1) 1024)
-                 (match (ad/ledger-frame-appended sl1 1024)
-                   ((res/Err _) nil)
-                   ((res/Ok sl2)
-                    (and (fx= (ad/storageledger-staged-unappended sl2) 0)
-                         (match (ad/admit-start-ckpt sl2 1048576 8192 2)
-                           ((res/Err _) nil)
-                           ((res/Ok sl3)
-                            (and (ad/storageledger-ckpt-active sl3)
-                                 (fx= (ad/storageledger-ckpt-in-flight sl3) 0)
-                                 (fx= (ad/storageledger-ckpt-written-partial sl3) 0)
-                                 (fx= (ad/storageledger-max-recoverable-ckpt sl3) 8192)
-                                 (res/err-p (ad/ledger-complete-ckpt sl3 1 2 0 0 0))
-                                 (match (ad/ledger-dispatch-ckpt-step sl3 8192)
-                                   ((res/Err _) nil)
-                                   ((res/Ok sl4)
-                                    (and (fx= (ad/storageledger-ckpt-in-flight sl4) 8192)
-                                         (fx= (ad/storageledger-ckpt-written-partial sl4) 0)
-                                         (res/err-p (ad/ledger-complete-ckpt sl4 1 2 0 0 0))
-                                         (match (ad/ledger-ckpt-step-done sl4 8192)
-                                           ((res/Err _) nil)
-                                           ((res/Ok sl5)
-                                            (and (fx= (ad/storageledger-ckpt-in-flight sl5) 0)
-                                                 (fx= (ad/storageledger-ckpt-written-partial sl5) 8192)
-                                                 (match (ad/ledger-complete-ckpt sl5 1 2 1024 0 0)
-                                                   ((res/Ok sl6)
-                                                    (and (not (ad/storageledger-ckpt-active sl6))
-                                                         (fx= (ad/storageledger-ckpt-in-flight sl6) 0)
-                                                         (fx= (ad/storageledger-ckpt-written-partial sl6) 0)
-                                                         (fx= (ad/storageledger-known-obsolete-bytes sl6) 1024)))
-                                                   (_ nil))))))))))))))))))))
+    (m/let-result ((sl1 (ad/ledger-stage-frame sl0 1024 8192))
+                   (sl2 (ad/ledger-frame-appended sl1 1024))
+                   (sl3 (ad/admit-start-ckpt sl2 1048576 8192 2))
+                   (sl4 (ad/ledger-dispatch-ckpt-step sl3 8192))
+                   (sl5 (ad/ledger-ckpt-step-done sl4 8192))
+                   (sl6 (ad/ledger-complete-ckpt sl5 1 2 1024 0 0)))
+      (res/Ok
+        (and (res/err-p (ad/admit-frame-storage sl0 100 1024 4096))
+             (res/ok-p (ad/admit-frame-storage sl0 1048576 1024 8192))
+             (fx= (ad/storageledger-staged-unappended sl1) 1024)
+             (fx= (ad/storageledger-staged-unappended sl2) 0)
+             (ad/storageledger-ckpt-active sl3)
+             (ckpt-bytes-p sl3 0 0)
+             (fx= (ad/storageledger-max-recoverable-ckpt sl3) 8192)
+             (res/err-p (ad/ledger-complete-ckpt sl3 1 2 0 0 0))
+             (ckpt-bytes-p sl4 8192 0)
+             (res/err-p (ad/ledger-complete-ckpt sl4 1 2 0 0 0))
+             (ckpt-bytes-p sl5 0 8192)
+             (not (ad/storageledger-ckpt-active sl6))
+             (ckpt-bytes-p sl6 0 0)
+             (fx= (ad/storageledger-known-obsolete-bytes sl6) 1024))))))
+
+;; Return true iff recovery from the two slots picks slot `slot` at generation `gen`.
+(def- picks-slot-p ((s0 str) (s1 str) (slot i64) (gen i64)) -> bool
+  (ok-and-p (rc/open-select s0 s1)
+    (lambda ((pk sg/SlotPick)) -> bool
+      (and (fx= (sg/slotpick-slot pk) slot) (fx= (sg/manifest-generation (sg/slotpick-manifest pk)) gen)))))
 
 ;; Verify P6 two-slot ADMN manifest encode/decode, generation select, torn-slot fallback & conflict.
-(def- check-admn-two-slot-recovery () -> bool
-  (match (sg/admn-encode (mk-test-manifest 1 1))
-    ((res/Err _) nil)
-    ((res/Ok s0)
-     (match (sg/admn-encode (mk-test-manifest 2 1))
-       ((res/Err _) nil)
-       ((res/Ok s1)
-        (match (sg/admn-encode (mk-test-manifest 1 2))
-          ((res/Err _) nil)
-          ((res/Ok s0-alt)
-           (let ((torn0 (flip-byte-at s0 12))
-                 (torn1 (flip-byte-at s1 12)))
-             (and (fx= (len s0) (sg/ADMN-SLOT-BYTES))
-                  (fx= (len s1) (sg/ADMN-SLOT-BYTES))
-                  (res/ok-p (sg/admn-decode s0))
-                  (match (rc/open-select s0 s1)
-                    ((res/Ok pk) (and (fx= (sg/slotpick-slot pk) 1)
-                                      (fx= (sg/manifest-generation (sg/slotpick-manifest pk)) 2)))
-                    (_ nil))
-                  (match (rc/open-select s0 torn1)
-                    ((res/Ok pk) (and (fx= (sg/slotpick-slot pk) 0)
-                                      (fx= (sg/manifest-generation (sg/slotpick-manifest pk)) 1)))
-                    (_ nil))
-                  (match (rc/open-select torn0 s1)
-                    ((res/Ok pk) (and (fx= (sg/slotpick-slot pk) 1)
-                                      (fx= (sg/manifest-generation (sg/slotpick-manifest pk)) 2)))
-                    (_ nil))
-                  (res/err-p (sg/admn-select s0 s0-alt))
-                  (res/err-p (rc/open-select torn0 torn1)))))))))))
+(def- check-admn-two-slot-recovery () -> (res/Result bool sg/SegErr)
+  (m/let-result ((s0 (sg/admn-encode (mk-test-manifest 1 1)))
+                 (s1 (sg/admn-encode (mk-test-manifest 2 1)))
+                 (s0-alt (sg/admn-encode (mk-test-manifest 1 2))))
+    (let ((torn0 (flip-byte-at s0 12)) (torn1 (flip-byte-at s1 12)))
+      (res/Ok
+        (and (fx= (len s0) (sg/ADMN-SLOT-BYTES))
+             (fx= (len s1) (sg/ADMN-SLOT-BYTES))
+             (res/ok-p (sg/admn-decode s0))
+             (picks-slot-p s0 s1 1 2)
+             (picks-slot-p s0 torn1 0 1)
+             (picks-slot-p torn0 s1 1 2)
+             (res/err-p (sg/admn-select s0 s0-alt))
+             (res/err-p (rc/open-select torn0 torn1)))))))
+
+;; Verify P5 ADML header+frame roundtrip and rejection of a tampered frame.
+(def- check-adml-wire ((salt str)) -> (res/Result bool str)
+  (m/let-result ((hdr (lg/adml-header-encode 1 salt 10))
+                 (fr (lg/adml-frame-encode salt (lg/ADML-OP-WRITE) 10 "payload-ok")))
+    (let ((raw (cat hdr fr)) (tampered (cat hdr (sub fr 0 20) "X" (sub fr 21 (len fr)))))
+      (res/Ok
+        (and (res/ok-p (lg/adml-header-decode raw))
+             (match (lg/adml-next raw (lg/ADML-HEADER-BYTES) salt 10)
+               ((lg/NextFrame f) (equal (lg/adml-frame-payload raw f) "payload-ok"))
+               (_ nil))
+             (match (lg/adml-next tampered (lg/ADML-HEADER-BYTES) salt 10)
+               ((lg/NextInvalid _) t)
+               (_ nil)))))))
 
 ;; Verify P5 ADML/ADMP wire safety and P6 storage-ledger, 12-log rotation cap, checkpoint admission, and ADMN recovery.
 (def- run-codec-admit-vectors () -> i64 !io
-  (let* ((salt "12345678")
-         (f0 (assert-vec "P5 ADML header+frame encode/decode roundtrip & CRC tamper fail-closed"
-               (match (lg/adml-header-encode 1 salt 10)
-                 ((res/Ok hdr)
-                  (match (lg/adml-frame-encode salt (lg/ADML-OP-WRITE) 10 "payload-ok")
-                    ((res/Ok fr)
-                     (let* ((raw (cat hdr fr))
-                            (tampered (cat hdr (sub fr 0 20) "X" (sub fr 21 (len fr)))))
-                       (and (res/ok-p (lg/adml-header-decode raw))
-                            (match (lg/adml-next raw (lg/ADML-HEADER-BYTES) salt 10)
-                              ((lg/NextFrame f) (equal (lg/adml-frame-payload raw f) "payload-ok"))
-                              (_ nil))
-                            (match (lg/adml-next tampered (lg/ADML-HEADER-BYTES) salt 10)
-                              ((lg/NextInvalid _) t)
-                              (_ nil)))))
-                    (_ nil)))
-                 (_ nil))))
-         (cap (pr/ADMP-WASM-TOTAL-CAP))
-         (f1 (assert-vec "P5/P6 admq-wasm-budget 12 MiB cap & admit-table-rows 2^31-1 cap"
-               (and (fx= (pr/admq-wasm-budget -1 1000) 0)
-                    (fx= (pr/admq-wasm-budget 1000 -1) 0)
-                    (fx= (pr/admq-wasm-budget cap 1000) 0)
-                    (fx= (pr/admq-wasm-budget (fx+ cap 1) 1000) 0)
-                    (fx= (pr/admq-wasm-budget 1000000 5000000) 5000000)
-                    (fx= (fx+ 10000000 (pr/admq-wasm-budget 10000000 9000000)) cap)
-                    (match (ad/admit-table-rows 100 50) ((res/Ok n) (fx= n 150)) (_ nil))
-                    (res/err-p (ad/admit-table-rows 2147483647 1))
-                    (res/err-p (ad/admit-table-rows -1 1)))))
-         (sl0 (ad/storage-ledger-empty 4096))
-         (f2 (assert-vec "P6 12-log operational rotation cap enforced strictly below 16-log manifest cap"
-               (match (rotate-n-times sl0 11)
-                 ((res/Err _) nil)
-                 ((res/Ok sl12)
-                  (and (fx= (ad/storageledger-listed-logs sl12) (ad/ADMIT-MAX-OP-LOGS))
-                       (fx< (ad/ADMIT-MAX-OP-LOGS) (ad/ADMIT-MAX-TOTAL-LOGS))
-                       (match (ad/ledger-rotate sl12 36 4096)
-                         ((res/Err e) (match e ((ad/AdmitMaintenanceRequired) t) (_ nil)))
-                         (_ nil)))))))
-         (f3 (assert-vec "P6 StorageLedger frame admission -> stage -> append -> ckpt start/step/complete"
-               (check-storage-ledger-lifecycle)))
-         (f4 (assert-vec "P6 two-slot ADMN manifest encode/decode, generation select, torn-slot fallback & conflict"
-               (check-admn-two-slot-recovery))))
-    (fx+ (fx+ f0 f1) (fx+ f2 (fx+ f3 f4)))))
+  (let ((cap (pr/ADMP-WASM-TOTAL-CAP)))
+    (total
+      (list
+        (assert-vec "P5 ADML header+frame encode/decode roundtrip & CRC tamper fail-closed" (holds-p (check-adml-wire "12345678")))
+        (assert-vec "P5/P6 admq-wasm-budget 12 MiB cap & admit-table-rows 2^31-1 cap"
+          (and (fx= (pr/admq-wasm-budget -1 1000) 0)
+               (fx= (pr/admq-wasm-budget 1000 -1) 0)
+               (fx= (pr/admq-wasm-budget cap 1000) 0)
+               (fx= (pr/admq-wasm-budget (fx+ cap 1) 1000) 0)
+               (fx= (pr/admq-wasm-budget 1000000 5000000) 5000000)
+               (fx= (fx+ 10000000 (pr/admq-wasm-budget 10000000 9000000)) cap)
+               (ok-and-p (ad/admit-table-rows 100 50) (lambda ((n i64)) -> bool (fx= n 150)))
+               (res/err-p (ad/admit-table-rows 2147483647 1))
+               (res/err-p (ad/admit-table-rows -1 1))))
+        (assert-vec "P6 12-log operational rotation cap enforced strictly below 16-log manifest cap"
+          (ok-and-p (rotate-n-times (ad/storage-ledger-empty 4096) 11)
+            (lambda ((sl12 ad/StorageLedger)) -> bool
+              (and (fx= (ad/storageledger-listed-logs sl12) (ad/ADMIT-MAX-OP-LOGS))
+                   (fx< (ad/ADMIT-MAX-OP-LOGS) (ad/ADMIT-MAX-TOTAL-LOGS))
+                   (match (ad/ledger-rotate sl12 36 4096)
+                     ((res/Err e) (match e ((ad/AdmitMaintenanceRequired) t) (_ nil)))
+                     (_ nil))))))
+        (assert-vec "P6 StorageLedger frame admission -> stage -> append -> ckpt start/step/complete"
+          (holds-p (check-storage-ledger-lifecycle)))
+        (assert-vec "P6 two-slot ADMN manifest encode/decode, generation select, torn-slot fallback & conflict"
+          (holds-p (check-admn-two-slot-recovery)))) 0)))
 
 ;; ---------------------------------------------------------------------------
 ;; Hardened `--self-test` covering schema, provenance, SHA, constants & version controls
@@ -1190,191 +979,135 @@
   (let ((i (s/index-of src old)))
     (if (fx< i 0) "" (cat (sub src 0 i) rep (sub src (fx+ i (len old)) (len src))))))
 
-;; Assert `mut` actually mutated `orig` and that `verify-pins-and-header` rejects it with `want-diag`.
-(def- expect-pin-reject ((label str) (orig str) (mut str) (lean-s str) (pins-s str)
-                         (want-diag str)) -> i64 (!io !fs !fs-ro !exec !try)
-  (if (or (equal mut "") (equal mut orig))
-    (progn (print-err (cat "[FAIL] self-test setup: unmutated fixture for " label)) 1)
-    (match (verify-pins-and-header lean-s pins-s nil nil)
-      ((res/Ok _) (progn (print-err (cat "[FAIL] self-test accepted invalid fixture: " label)) 1))
-      ((res/Err e)
-       (if (s/contains e want-diag)
-         0
-         (progn (print-err (cat "[FAIL] self-test '" label "' lacked '" want-diag "', got: " e)) 1))))))
+;; Count the `(label old new diagnostic)` edits of `orig` that `verify` does not reject with that diagnostic. An empty `old`
+;; appends `new`; an edit that changes nothing fails too.
+(def- unrejected ((orig str) (rows (list (list str))) (verify (fn (str) (res/Result (pair i64 i64) str) (!io !fs !fs-ro !exec !try)))
+                  (fails i64)) -> i64 (!io !fs !fs-ro !exec !try)
+  (if (null rows)
+    fails
+    (let* ((row (car rows)) (label (nth 0 row)) (old (nth 1 row)) (new (nth 2 row)) (want (nth 3 row))
+           (mut (if (equal old "") (cat orig new) (replace-once orig old new))))
+      (unrejected orig (cdr rows) verify
+        (fx+ fails
+          (if (or (equal mut "") (equal mut orig))
+            (fail (cat "self-test setup: unmutated fixture for " label))
+            (match (funcall verify mut)
+              ((res/Ok _) (fail (cat "self-test accepted invalid fixture: " label)))
+              ((res/Err e)
+               (if (s/contains e want) 0 (fail (cat "self-test '" label "' lacked '" want "', got: " e)))))))))))
+
+;; Return true iff `txt` is a real fixture that parses with Nat def `nm` equal to `want` (absent when nil).
+(def- parses-def-p ((txt str) (nm str) (want (? i64))) -> bool
+  (and (not (equal txt ""))
+       (ok-and-p (collect-lean-nat-defs txt) (lambda ((defs (map str i64))) -> bool (equal (get-or defs nm nil) want)))))
+
+;; Return true iff `txt` is a real fixture without an exact `ReconPass.bounded` declaration.
+(def- recon-rejected-p ((txt str)) -> bool (and (not (equal txt "")) (not (recon-bound-p txt))))
 
 ;; Verify block-comment/string skipping, duplicate def rejection, and all 4 multi-line continuation attacks.
 (def- check-lean-parser-controls ((lean-raw str)) -> i64 !io
-  (let* ((pfx (match (model-prefix lean-raw) ((res/Ok p) p) (_ "")))
-         (m-blk (cat pfx "\n/-\ndef ADMC_MAX_ITEMS : Nat := 4095\n-/\n"))
-         (m-nest (cat pfx "\n/- outer /- nested -/\ndef ADMC_MAX_ITEMS : Nat := 4095\n-/\n"))
-         (m-dup (cat pfx "\ndef ADMC_MAX_ITEMS : Nat := 4095\n"))
-         (m-after-blk (cat pfx "\n/- c -/ def ADMC_MAX_ITEMS : Nat := 4095\n"))
-         (m-com-real (replace-once pfx "def ADMC_MAX_ITEMS : Nat := 4096" "/-\ndef ADMC_MAX_ITEMS : Nat := 4096\n-/"))
-         (m-str-decoy (replace-once pfx "def ADMQ_MAX_LIST_ITEMS : Nat := 65536"
-                                    "def ADMQ_MAX_LIST_ITEMS : Nat := 65536 + 1\ndef decoyStr : String := \"\ndef ADMQ_MAX_LIST_ITEMS : Nat := 65536\n\""))
-         (m-str-unclosed (cat pfx "\ndef brokenStr : String := \"unclosed\n"))
-         (m-raw-decoy (replace-once pfx "def ADMQ_MAX_LIST_ITEMS : Nat := 65536"
-                                    "def ADMQ_MAX_LIST_ITEMS : Nat := 65536 + 1\ndef decoyStr : String := r#\"x\"\ndef ADMQ_MAX_LIST_ITEMS : Nat := 65536\ntheorem rawT : True := trivial -- \"#"))
-         (m-raw-plain (cat pfx "\ndef decoyRaw0 : String := r\"abc\"\n"))
-         (m-def-ind (replace-once pfx "def OP_MAX_LISTED_LOGS : Nat := 12"
-                                  "def OP_MAX_LISTED_LOGS : Nat := 12\n  + 1"))
-         (m-def-col0 (replace-once pfx "def ADMQ_MAX_LIST_ITEMS : Nat := 65536"
-                                   "def ADMQ_MAX_LIST_ITEMS : Nat := 65536\n- 1"))
-         (m-recon-ind (replace-once pfx
-                        "p.frontier.length ≤ 4096 ∧ p.pendingKeys.length ≤ 1024 ∧ ∀ e ∈ p.frontier, e.pref.depth ≤ 16"
-                        "p.frontier.length ≤ 4096 ∧ p.pendingKeys.length ≤ 1024 ∧ ∀ e ∈ p.frontier, e.pref.depth ≤ 16\n\n  ∨ True"))
-         (m-recon-col0 (replace-once pfx
-                         "p.frontier.length ≤ 4096 ∧ p.pendingKeys.length ≤ 1024 ∧ ∀ e ∈ p.frontier, e.pref.depth ≤ 16"
-                         "p.frontier.length ≤ 4096 ∧ p.pendingKeys.length ≤ 1024 ∧ ∀ e ∈ p.frontier, e.pref.depth ≤ 16\n∨ True"))
-         (f-blk (assert-vec "block-comment & nested block-comment decoys cannot overwrite ADMC_MAX_ITEMS"
-                  (and (match (collect-lean-nat-defs-loop m-blk 0 (len m-blk) 0 nil nil (map))
-                         ((res/Ok dm) (fx= (get dm "ADMC_MAX_ITEMS") 4096))
-                         (_ nil))
-                       (match (collect-lean-nat-defs-loop m-nest 0 (len m-nest) 0 nil nil (map))
-                         ((res/Ok dm) (fx= (get dm "ADMC_MAX_ITEMS") 4096))
-                         (_ nil))
-                       (match (collect-lean-nat-defs-loop m-com-real 0 (len m-com-real) 0 nil nil (map))
-                         ((res/Ok dm) (not (has dm "ADMC_MAX_ITEMS")))
-                         (_ nil)))))
-         (f-str (assert-vec "multiline string decoy cannot supply ADMQ_MAX_LIST_ITEMS & unclosed string fails closed"
-                  (and (not (equal m-str-decoy ""))
-                       (match (collect-lean-nat-defs-loop m-str-decoy 0 (len m-str-decoy) 0 nil nil (map))
-                         ((res/Ok dm) (not (has dm "ADMQ_MAX_LIST_ITEMS")))
-                         (_ nil))
-                       (match (collect-lean-nat-defs-loop m-str-unclosed 0 (len m-str-unclosed) 0 nil nil (map))
-                         ((res/Err e) (s/contains e "unclosed string literal"))
-                         (_ nil)))))
-         (f-raw (assert-vec "Lean 4 raw string openers (r#\"...\"# and r\"...\") fail closed"
-                  (and (not (equal m-raw-decoy ""))
-                       (match (collect-lean-nat-defs-loop m-raw-decoy 0 (len m-raw-decoy) 0 nil nil (map))
-                         ((res/Err e) (s/contains e "unsupported Lean raw string literal"))
-                         (_ nil))
-                       (not (check-recon-bound-loop m-raw-decoy 0 (len m-raw-decoy) 0 nil 0))
-                       (match (collect-lean-nat-defs-loop m-raw-plain 0 (len m-raw-plain) 0 nil nil (map))
-                         ((res/Err e) (s/contains e "unsupported Lean raw string literal"))
-                         (_ nil)))))
-         (f-dup (assert-vec "duplicate top-level Lean def ADMC_MAX_ITEMS (including after -/) is rejected"
-                  (and (match (collect-lean-nat-defs-loop m-dup 0 (len m-dup) 0 nil nil (map))
-                         ((res/Err e) (s/contains e "duplicate top-level 'def ADMC_MAX_ITEMS'"))
-                         (_ nil))
-                       (match (collect-lean-nat-defs-loop m-after-blk 0 (len m-after-blk) 0 nil nil (map))
-                         ((res/Err e) (s/contains e "duplicate top-level 'def ADMC_MAX_ITEMS'"))
-                         (_ nil)))))
-         (f-def-cont (assert-vec "Nat def rejects indented (+ 1) and col-0 (- 1) continuations"
-                       (and (not (equal m-def-ind ""))
-                            (not (equal m-def-col0 ""))
-                            (match (collect-lean-nat-defs-loop m-def-ind 0 (len m-def-ind) 0 nil nil (map))
-                              ((res/Err e) (s/contains e "unexpected continuation"))
-                              (_ nil))
-                            (match (collect-lean-nat-defs-loop m-def-col0 0 (len m-def-col0) 0 nil nil (map))
-                              ((res/Err e) (s/contains e "unexpected continuation"))
-                              (_ nil)))))
-         (f-rec (assert-vec "ReconPass.bounded rejects blank+indented & col-0 continuations + overflow digit 6"
-                  (and (not (equal m-recon-ind ""))
-                       (not (equal m-recon-col0 ""))
-                       (not (check-recon-bound-loop m-recon-ind 0 (len m-recon-ind) 0 nil 0))
-                       (not (check-recon-bound-loop m-recon-col0 0 (len m-recon-col0) 0 nil 0))
-                       (fx= (parse-uint-dec-loop "1152921504606846975" 0 19 0) 1152921504606846975)
-                       (fx= (parse-uint-dec-loop "1152921504606846976" 0 19 0) -1)))))
-    (fx+ (fx+ f-blk (fx+ f-str f-raw)) (fx+ f-dup (fx+ f-def-cont f-rec)))))
-
-;; Extract the pinned `lean-version` string from `pins-raw`, returning `""` on malformed input.
-(def- extract-pinned-lean-version ((pins-raw str)) -> str
-  (let ((pr-p (try-parse-lisp pins-raw)))
-    (if (not (eq (at pr-p 0) 'ok))
-      ""
-      (let ((forms (at pr-p 1)))
-        (if (or (null forms) (not (pairp (car forms))))
-          ""
-          (match (parse-pin-fields-loop (cdr (car forms)) (map))
-            ((res/Ok fmap) (get fmap "lean-version"))
-            (_ "")))))))
+  (let* ((pfx (res/result-unwrap-or (model-prefix lean-raw) ""))
+         (items "def ADMC_MAX_ITEMS : Nat := 4096") (decoy "def ADMC_MAX_ITEMS : Nat := 4095\n")
+         (lists "def ADMQ_MAX_LIST_ITEMS : Nat := 65536") (logs "def OP_MAX_LISTED_LOGS : Nat := 12")
+         (edit (lambda ((old str) (new str)) -> str (replace-once pfx old new)))
+         (err-p (lambda ((txt str) (want str)) -> bool (err-has-p (collect-lean-nat-defs txt) want)))
+         (raw-err "unsupported Lean raw string literal")
+         (m-raw (funcall edit lists (cat lists " + 1\ndef decoyStr : String := r#\"x\"\n" lists "\ntheorem rawT : True := trivial -- \"#"))))
+    (total
+      (list
+        (assert-vec "block-comment & nested block-comment decoys cannot overwrite ADMC_MAX_ITEMS"
+          (and (parses-def-p (cat pfx "\n/-\n" decoy "-/\n") "ADMC_MAX_ITEMS" 4096)
+               (parses-def-p (cat pfx "\n/- outer /- nested -/\n" decoy "-/\n") "ADMC_MAX_ITEMS" 4096)
+               (parses-def-p (funcall edit items (cat "/-\n" items "\n-/")) "ADMC_MAX_ITEMS" nil)))
+        (assert-vec "multiline string decoy cannot supply ADMQ_MAX_LIST_ITEMS & unclosed string fails closed"
+          (and (parses-def-p (funcall edit lists (cat lists " + 1\ndef decoyStr : String := \"\n" lists "\n\"")) "ADMQ_MAX_LIST_ITEMS" nil)
+               (funcall err-p (cat pfx "\ndef brokenStr : String := \"unclosed\n") "unclosed string literal")))
+        (assert-vec "Lean 4 raw string openers (r#\"...\"# and r\"...\") fail closed"
+          (and (funcall err-p m-raw raw-err) (recon-rejected-p m-raw)
+               (funcall err-p (cat pfx "\ndef decoyRaw0 : String := r\"abc\"\n") raw-err)))
+        (assert-vec "duplicate top-level Lean def ADMC_MAX_ITEMS (including after -/) is rejected"
+          (and (funcall err-p (cat pfx "\n" decoy) "duplicate top-level 'def ADMC_MAX_ITEMS'")
+               (funcall err-p (cat pfx "\n/- c -/ " decoy) "duplicate top-level 'def ADMC_MAX_ITEMS'")))
+        (assert-vec "Nat def rejects indented (+ 1) and col-0 (- 1) continuations"
+          (and (funcall err-p (funcall edit logs (cat logs "\n  + 1")) "unexpected continuation")
+               (funcall err-p (funcall edit lists (cat lists "\n- 1")) "unexpected continuation")))
+        (assert-vec "ReconPass.bounded rejects blank+indented & col-0 continuations + overflow digit 6"
+          (and (recon-rejected-p (funcall edit (recon-body) (cat (recon-body) "\n\n  ∨ True")))
+               (recon-rejected-p (funcall edit (recon-body) (cat (recon-body) "\n∨ True")))
+               (fx= (parse-uint-dec-loop "1152921504606846975" 0 19 0) 1152921504606846975)
+               (fx= (parse-uint-dec-loop "1152921504606846976" 0 19 0) -1)))) 0)))
 
 ;; Verify Lean 4 kernel `_root_.Eq.refl _` + sentinel rejects namespace decoys, weakened `ReconPass.bounded`, and `#exit`.
 (def- check-lean-kernel-rfl-controls ((pins-raw str) (lean-opt (? str))) -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((lver (extract-pinned-lean-version pins-raw)))
-    (if (fx= (len lver) 0)
-      (progn (print-err "[FAIL] self-test: failed to parse lean-version from DbMobileProofs.pins") 1)
-      (let ((lean-bin (resolve-pinned-lean lean-opt lver)))
-        (if (null lean-bin)
-          (progn
-            (print "[SKIP] db-mobile vectors self-test Lean kernel rfl decoy check: lean not found")
-            0)
-          (let* ((hdr "namespace DbMobileProofs\nstructure Pref where\n  depth : Nat\nstructure Ent where\n  pref : Pref\nstructure ReconPass where\n  frontier : List Ent\n  pendingKeys : List Nat\n")
-                 (good-rec "def ReconPass.bounded (p : ReconPass) : Prop :=\n  p.frontier.length ≤ 4096 ∧ p.pendingKeys.length ≤ 1024 ∧ ∀ e ∈ p.frontier, e.pref.depth ≤ 16\n")
-                 (bad-rec "def ReconPass.bounded (p : ReconPass) : Prop :=\n  (p.frontier.length ≤ 4096 ∧ p.pendingKeys.length ≤ 1024 ∧ ∀ e ∈ p.frontier, e.pref.depth ≤ 16) ∨ True\n")
-                 (entries (list (list 'admq_max_list_items 65536)))
-                 (m-ok (cat hdr good-rec "def ADMQ_MAX_LIST_ITEMS : Nat := 65536\n"))
-                 (m-ns-decoy (cat hdr good-rec
-                                  "def ADMQ_MAX_LIST_ITEMS : Nat := 65537\nnamespace Decoy\ndef ADMQ_MAX_LIST_ITEMS : Nat := 65536\nend Decoy\n"))
-                 (m-weak-rec (cat hdr bad-rec "def ADMQ_MAX_LIST_ITEMS : Nat := 65536\n"))
-                 (m-early-exit (cat m-ns-decoy "set_option warningAsError false\n#exit\n")))
-            (assert-vec "Lean 4 kernel _root_.Eq.refl + sentinel accepts exact model and rejects namespace decoy, weakened ReconPass.bounded, & #exit"
-              (and (res/ok-p (verify-lean-kernel-rfl lean-bin m-ok entries))
-                   (match (verify-lean-kernel-rfl lean-bin m-ns-decoy entries)
-                     ((res/Err e) (s/contains e "Lean 4 kernel rfl check failed"))
-                     (_ nil))
-                   (match (verify-lean-kernel-rfl lean-bin m-weak-rec entries)
-                     ((res/Err e) (s/contains e "Lean 4 kernel rfl check failed"))
-                     (_ nil))
-                   (match (verify-lean-kernel-rfl lean-bin m-early-exit entries)
-                     ((res/Err e) (s/contains e "sentinel output mismatch"))
-                     (_ nil))))))))))
+  (let* ((lver (match (parse-pins pins-raw) ((res/Ok pins) (get pins "lean-version")) (_ "")))
+         (lean-bin (if (equal lver "") nil (resolve-pinned-lean lean-opt lver))))
+    (cond
+      ((equal lver "") (fail "self-test: failed to parse lean-version from DbMobileProofs.pins"))
+      ((null lean-bin)
+       (progn (print "[SKIP] db-mobile vectors self-test Lean kernel rfl decoy check: lean not found") 0))
+      (t
+       (let* ((hdr "namespace DbMobileProofs\nstructure Pref where\n  depth : Nat\nstructure Ent where\n  pref : Pref\nstructure ReconPass where\n  frontier : List Ent\n  pendingKeys : List Nat\n")
+              (good-rec (cat hdr (recon-hdr) "\n  " (recon-body) "\n"))
+              (bad-rec (cat hdr (recon-hdr) "\n  (" (recon-body) ") ∨ True\n"))
+              (entries (list (list 'admq_max_list_items 65536)))
+              (def-ok "def ADMQ_MAX_LIST_ITEMS : Nat := 65536\n")
+              (m-ns-decoy (cat good-rec "def ADMQ_MAX_LIST_ITEMS : Nat := 65537\nnamespace Decoy\n" def-ok "end Decoy\n"))
+              (failed "Lean 4 kernel rfl check failed"))
+         (assert-vec "Lean 4 kernel _root_.Eq.refl + sentinel accepts exact model and rejects namespace decoy, weakened ReconPass.bounded, & #exit"
+           (and (res/ok-p (verify-lean-kernel-rfl lean-bin (cat good-rec def-ok) entries))
+                (err-has-p (verify-lean-kernel-rfl lean-bin m-ns-decoy entries) failed)
+                (err-has-p (verify-lean-kernel-rfl lean-bin (cat bad-rec def-ok) entries) failed)
+                (err-has-p (verify-lean-kernel-rfl lean-bin (cat m-ns-decoy "set_option warningAsError false\n#exit\n") entries)
+                           "sentinel output mismatch"))))))))
+
+;; Edits of DbMobileProofs.lean that the pin check must reject, each with its diagnostic.
+(def- lean-controls () -> (list (list str))
+  (list
+    (list "mutated provenance header" "-- @alien-proof: pinned-model\n" "-- @alien-proof: extracted\n" "pinned-model")
+    (list "duplicate provenance header" "" "\n-- @alien-proof: design-spec\n" "duplicate")
+    (list "missing Axiom audits marker" "\n-- Axiom audits" "\n-- Removed audits" "Axiom audits")
+    (list "mutated Lean model prefix" "def HLC_CEILING_MS : Nat := 17523466567680" "def HLC_CEILING_MS : Nat := 17523466567681"
+          "prefix-sha256 mismatch")))
+
+;; Edits of DbMobileProofs.pins that the pin check must reject, each with its diagnostic.
+(def- pins-controls () -> (list (list str))
+  (let ((ver "(lean-version \"4.36.0\")") (ctr "(hlc-max-counter 65535)"))
+    (list
+      (list "mismatched prefix-sha256" "(prefix-sha256 \"" "(prefix-sha256 \"0000" "lowercase 64-hex")
+      (list "dotted tail in pins" ver "(lean-version \"4.36.0\" . junk)" "malformed or dotted")
+      (list "duplicate top-level field" ver (cat ver "\n  " ver) "duplicate field")
+      (list "unknown top-level field" ver (cat ver "\n  (extra-field \"bad\")") "unknown field")
+      (list "duplicate constant entry" ctr "(hlc-ceiling-ms 17523466567680)" "duplicate constant")
+      (list "BigInt constant value" ctr "(hlc-max-counter 999999999999999999999999999999)" "malformed entry")
+      (list "drifted live constant" "(admit-max-op-logs 12)" "(admit-max-op-logs 13)" "drift for 'admit-max-op-logs'")
+      (list "drifted model constant" "(OP_MAX_LISTED_LOGS 12)" "(OP_MAX_LISTED_LOGS 13)" "drift for 'OP_MAX_LISTED_LOGS'")
+      (list "64-hex mismatched prefix-sha256" "c883a044" "00000000" "prefix-sha256 mismatch"))))
 
 ;; Run positive pin check + 20 negative schema/provenance/comment/string/raw-string/continuation/drift controls + kernel rfl decoy check.
 (def- run-self-test ((lean-raw str) (pins-raw str) (lean-opt (? str))) -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((f-pos (match (verify-pins-and-header lean-raw pins-raw nil nil)
-                  ((res/Ok _) 0)
-                  ((res/Err e) (progn (print-err (cat "[FAIL] self-test positive pin check failed: " e)) 1))))
-         (m-hdr (replace-once lean-raw "-- @alien-proof: pinned-model\n" "-- @alien-proof: extracted\n"))
-         (m-dup-hdr (cat lean-raw "\n-- @alien-proof: design-spec\n"))
-         (m-no-ax (replace-once lean-raw "\n-- Axiom audits" "\n-- Removed audits"))
-         (m-pfx (replace-once lean-raw "def HLC_CEILING_MS : Nat := 17523466567680"
-                              "def HLC_CEILING_MS : Nat := 17523466567681"))
-         (m-sha (replace-once pins-raw "(prefix-sha256 \"" "(prefix-sha256 \"0000"))
-         (m-sha64 (replace-once pins-raw "c883a044" "00000000"))
-         (m-dot (replace-once pins-raw "(lean-version \"4.36.0\")" "(lean-version \"4.36.0\" . junk)"))
-         (m-dup-fld (replace-once pins-raw "(lean-version \"4.36.0\")"
-                                  "(lean-version \"4.36.0\")\n  (lean-version \"4.36.0\")"))
-         (m-unk-fld (replace-once pins-raw "(lean-version \"4.36.0\")"
-                                  "(lean-version \"4.36.0\")\n  (extra-field \"bad\")"))
-         (m-dup-cst (replace-once pins-raw "(hlc-max-counter 65535)" "(hlc-ceiling-ms 17523466567680)"))
-         (m-big (replace-once pins-raw "(hlc-max-counter 65535)"
-                              "(hlc-max-counter 999999999999999999999999999999)"))
-         (m-drift (replace-once pins-raw "(admit-max-op-logs 12)" "(admit-max-op-logs 13)"))
-         (m-mdrift (replace-once pins-raw "(OP_MAX_LISTED_LOGS 12)" "(OP_MAX_LISTED_LOGS 13)"))
-         (f1 (expect-pin-reject "mutated provenance header" lean-raw m-hdr m-hdr pins-raw "pinned-model"))
-         (f2 (expect-pin-reject "duplicate provenance header" lean-raw m-dup-hdr m-dup-hdr pins-raw "duplicate"))
-         (f3 (expect-pin-reject "missing Axiom audits marker" lean-raw m-no-ax m-no-ax pins-raw "Axiom audits"))
-         (f4 (expect-pin-reject "mutated Lean model prefix" lean-raw m-pfx m-pfx pins-raw "prefix-sha256 mismatch"))
-         (f5 (expect-pin-reject "mismatched prefix-sha256" pins-raw m-sha lean-raw m-sha "lowercase 64-hex"))
-         (f6 (expect-pin-reject "dotted tail in pins" pins-raw m-dot lean-raw m-dot "malformed or dotted"))
-         (f7 (expect-pin-reject "duplicate top-level field" pins-raw m-dup-fld lean-raw m-dup-fld "duplicate field"))
-         (f8 (expect-pin-reject "unknown top-level field" pins-raw m-unk-fld lean-raw m-unk-fld "unknown field"))
-         (f9 (expect-pin-reject "duplicate constant entry" pins-raw m-dup-cst lean-raw m-dup-cst "duplicate constant"))
-         (f10 (expect-pin-reject "BigInt constant value" pins-raw m-big lean-raw m-big "malformed entry"))
-         (f11 (expect-pin-reject "drifted live constant" pins-raw m-drift lean-raw m-drift "drift for 'admit-max-op-logs'"))
-         (f12 (expect-pin-reject "drifted model constant" pins-raw m-mdrift lean-raw m-mdrift "drift for 'OP_MAX_LISTED_LOGS'"))
-         (f13 (assert-vec "strict Lean version anchor & live verify-lean-version-pin reject rc/mismatch & comment decoy"
-                (and (lean-version-matches-p "Lean (version 4.36.0, x86_64-unknown-linux-gnu)" "4.36.0")
-                     (not (lean-version-matches-p "Lean (version 4.36.0-rc1, x86_64-unknown-linux-gnu)" "4.36.0"))
-                     (not (lean-version-matches-p "Lean (version 4.36.01, x86_64-unknown-linux-gnu)" "4.36.0"))
-                     (not (lean-version-matches-p "Lean (version 4.37.1, x86_64-unknown-linux-gnu)" "4.36.0"))
-                     (res/err-p (verify-lean-version-pin t "/bin/true" "4.36.0"))
-                     (null (parse-lean-nat-def-line "-- def OP_MAX_LISTED_LOGS : Nat := 12")))))
-         (f14 (expect-pin-reject "64-hex mismatched prefix-sha256" pins-raw m-sha64 lean-raw m-sha64 "prefix-sha256 mismatch"))
-         (f-parse (check-lean-parser-controls lean-raw))
-         (f-krfl (check-lean-kernel-rfl-controls pins-raw lean-opt))
-         (fails (fx+ f-pos
-                     (fx+ (fx+ f-parse f-krfl)
-                          (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4))
-                               (fx+ (fx+ (fx+ f5 f6) (fx+ f7 f8))
-                                    (fx+ (fx+ f9 f10) (fx+ (fx+ f11 f12) (fx+ f13 f14)))))))))
+  (let* ((version-p (lambda ((ver str)) -> bool
+                      (lean-version-matches-p (cat "Lean (version " ver ", x86_64-unknown-linux-gnu)") "4.36.0")))
+         (fails
+           (total
+             (list
+               (match (verify-pins-and-header lean-raw pins-raw nil nil)
+                 ((res/Ok _) 0)
+                 ((res/Err e) (fail (cat "self-test positive pin check failed: " e))))
+               (unrejected lean-raw (lean-controls) (lambda ((mut str)) (verify-pins-and-header mut pins-raw nil nil)) 0)
+               (unrejected pins-raw (pins-controls) (lambda ((mut str)) (verify-pins-and-header lean-raw mut nil nil)) 0)
+               (assert-vec "strict Lean version anchor & live verify-lean-version-pin reject rc/mismatch & comment decoy"
+                 (and (funcall version-p "4.36.0")
+                      (not (funcall version-p "4.36.0-rc1"))
+                      (not (funcall version-p "4.36.01"))
+                      (not (funcall version-p "4.37.1"))
+                      (res/err-p (verify-lean-version-pin t "/bin/true" "4.36.0"))
+                      (null (parse-lean-nat-def-line "-- def OP_MAX_LISTED_LOGS : Nat := 12"))))
+               (check-lean-parser-controls lean-raw)
+               (check-lean-kernel-rfl-controls pins-raw lean-opt)) 0)))
     (if (fx= fails 0)
-      (progn
-        (print "[PASS] db-mobile vectors self-test: positive pin check + all 20 schema/provenance/comment/string/raw-string/continuation/drift controls + kernel rfl check verified")
-        0)
-      fails)))
+      (print "[PASS] db-mobile vectors self-test: positive pin check + all 20 schema/provenance/comment/string/raw-string/continuation/drift controls + kernel rfl check verified")
+      nil)
+    fails))
 
 ;; ---------------------------------------------------------------------------
 ;; CLI argument parsing & entrypoint
@@ -1384,14 +1117,10 @@
 (def- parse-cli-args ((args (list str)) (mode str) (lean-opt (? str))) -> (pair str (? str))
   (cond
     ((null args) (cons (if (equal mode "") "check" mode) lean-opt))
-    ((or (equal (car args) "--check") (equal (car args) "--print-sha") (equal (car args) "--self-test"))
-     (if (equal mode "")
-       (parse-cli-args (cdr args) (sub (car args) 2 (len (car args))) lean-opt)
-       (cons "err" nil)))
-    ((equal (car args) "--lean")
-     (if (or (not (null lean-opt)) (null (cdr args)) (fx= (len (car (cdr args))) 0))
-       (cons "err" nil)
-       (parse-cli-args (cdr (cdr args)) mode (car (cdr args)))))
+    ((and (equal mode "") (member (car args) (list "--check" "--print-sha" "--self-test")))
+     (parse-cli-args (cdr args) (sub (car args) 2 (len (car args))) lean-opt))
+    ((and (equal (car args) "--lean") (null lean-opt) (pairp (cdr args)) (fx> (len (car (cdr args))) 0))
+     (parse-cli-args (cdr (cdr args)) mode (car (cdr args))))
     (t (cons "err" nil))))
 
 ;; Validate explicit `--lean PATH` (must be absolute and pass `sh/safe-exe-p`).
@@ -1401,6 +1130,18 @@
     ((not (s/starts-with lean-opt "/")) (cat "ERROR: --lean needs an absolute path, got '" lean-opt "'"))
     ((not (sh/safe-exe-p lean-opt)) (cat "ERROR: --lean '" lean-opt "' failed sh/safe-exe-p"))
     (t nil)))
+
+;; Run `--check`: pins, header and Lean constants first, then the P1-P6 live vectors.
+(def- run-check ((lean-raw str) (pins-raw str) (lean-opt (? str))) -> i64 (!io !fs !fs-ro !exec !try)
+  (match (verify-pins-and-header lean-raw pins-raw t lean-opt)
+    ((res/Err e) (fail (cat "db-mobile pin verification: " e)))
+    ((res/Ok counts)
+     (if (fx= (total (list (run-hlc-vectors) (run-lww-vectors) (run-sync-vectors) (run-codec-admit-vectors)) 0) 0)
+       (progn
+         (print (cat "[PASS] db-mobile pins & differential vectors: prefix SHA-256 + " (str (car counts)) " live + "
+                     (str (cdr counts)) " Lean model constants + P1-P6 live vectors verified"))
+         0)
+       1))))
 
 ;; Main CLI entry point (`--check`, `--print-sha`, or `--self-test`, with optional `--lean PATH`).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
@@ -1413,33 +1154,12 @@
     (cond
       ((equal mode "err")
        (progn (print-err "usage: check-db-mobile-vectors.aln [--check | --print-sha | --self-test] [--lean PATH]") 2))
-      ((not (null lean-err))
-       (progn (print-err lean-err) 2))
-      ((not (sh/file-p lean-path))
-       (progn (print-err (cat "[FAIL] missing " lean-path)) 1))
+      ((not (null lean-err)) (progn (print-err lean-err) 2))
+      ((not (sh/file-p lean-path)) (fail (cat "missing " lean-path)))
       ((equal mode "print-sha")
-       (match (model-prefix-sha256 (read-file lean-path))
-         ((res/Ok sha) (progn (print sha) 0))
-         ((res/Err e) (progn (print-err (cat "[FAIL] " e)) 1))))
-      ((not (sh/file-p pins-path))
-       (progn (print-err (cat "[FAIL] missing " pins-path)) 1))
-      ((equal mode "self-test")
-       (run-self-test (read-file lean-path) (read-file pins-path) lean-opt))
-      (t
-       (let ((lean-raw (read-file lean-path))
-             (pins-raw (read-file pins-path)))
-         (match (verify-pins-and-header lean-raw pins-raw t lean-opt)
-           ((res/Err e) (progn (print-err (cat "[FAIL] db-mobile pin verification: " e)) 1))
-           ((res/Ok counts)
-            (let* ((f1 (run-hlc-vectors))
-                   (f2 (run-lww-vectors))
-                   (f3 (run-sync-vectors))
-                   (f4 (run-codec-admit-vectors))
-                   (fails (fx+ (fx+ f1 f2) (fx+ f3 f4))))
-              (if (fx= fails 0)
-                (progn
-                  (print (cat "[PASS] db-mobile pins & differential vectors: prefix SHA-256 + "
-                              (str (car counts)) " live + " (str (cdr counts))
-                              " Lean model constants + P1-P6 live vectors verified"))
-                  0)
-                1)))))))))
+       (match (model-prefix (read-file lean-path))
+         ((res/Ok pfx) (progn (print (crypto/sha256-hex pfx)) 0))
+         ((res/Err e) (fail e))))
+      ((not (sh/file-p pins-path)) (fail (cat "missing " pins-path)))
+      ((equal mode "self-test") (run-self-test (read-file lean-path) (read-file pins-path) lean-opt))
+      (t (run-check (read-file lean-path) (read-file pins-path) lean-opt)))))
