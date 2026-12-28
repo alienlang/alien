@@ -1,0 +1,672 @@
+;;; Native parity of the freestanding PPO, KL k3 and group normalization leaves.
+;;; Discovered by tests/ml/run_ml_tests.aln rt_aln. The optional source override
+;;; lets this same suite check planted faults without editing the worktree.
+
+(import ml.cabi_harness :as ch)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
+(extern-c c-sysconf "sysconf" ((name i32)) -> i64)
+(extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((addr c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (over i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c c-exp "exp" ((x f64)) -> f64)
+(extern-c c-expm1 "expm1" ((x f64)) -> f64)
+(extern-c c-log1p "log1p" ((x f64)) -> f64)
+(extern-c c-clear-fp "feclearexcept" ((flags i32)) -> i32)
+(extern-c c-test-fp "fetestexcept" ((flags i32)) -> i32)
+(extern-c c-enable-fp "feenableexcept" ((flags i32)) -> i32)
+(extern-c c-disable-fp "fedisableexcept" ((flags i32)) -> i32)
+
+;; Loaded C-ABI entry points and the cached dispatch flag.
+(struct Api (lib i64) (wide bool) (ppo i64) (kl i64) (norm i64) (overlap i64))
+
+;; All p pointers exist even when their logical extent is zero.
+(struct Buffers (a i64) (b i64) (w i64) (d i64) (g i64) (m i64))
+
+;; Fail the subprocess, not merely a printed parity marker.
+(def- must! ((ok bool) (why str)) -> i64
+  (if ok 0 (error (cat "simd_v512_rl: " why))))
+
+;; Run a build step and retain the diagnostic on failure.
+(def- step! ((argv (list str))) -> i64 !exec
+  (let ((r (sh/exec-timeout 60 nil argv "")))
+    (must! (fx= (at r 0) 0) (cat (car argv) ": " (at r 1) (at r 2)))))
+
+;; Resolve a C-ABI symbol and reject missing entry points.
+(def- sym! ((lib i64) (name str)) -> i64 !ffi
+  (let ((p (c-dlsym lib name)))
+    (must! (not (= p 0)) (cat "missing symbol " name))
+    p))
+
+;; Each loaded file has its own CPU probe cache. Probe it before switching arms.
+(def- open-api ((so str)) -> Api !ffi
+  (let ((h (c-dlopen so 2)))
+    (must! (not (= h 0)) (cat "dlopen failed: " so))
+    (let ((active (call-c-fn (c-fn () -> i64) (sym! h "v512_rl_active"))))
+      (must! (or (= active 0) (= active 1)) "bad dispatch flag")
+      (make-api h (= active 1) (sym! h "v512_ppo_clip_loss_grad_f32") (sym! h "v512_kl_k3_penalty_f32")
+                (sym! h "v512_group_adv_norm_f32") (sym! h "v512_rl_check_overlap")))))
+
+;; Probe independently of the kernel under test, including OS vector state.
+(def- host-wide? ((cc (list str)) (alien str) (dir str)) -> bool (!exec !fs !ffi)
+  (let ((src (cat dir "/probe.als")) (obj (cat dir "/probe.o")) (so (cat dir "/probe.so")))
+    (write-file src ";; Independent dispatch probe.\n(def probe_avx512 () -> i64 (return (if (cpu-has-avx512) 1 0)))\n")
+    (step! (list alien "--file" src "--target" "x86-64-linux" "--allow-fp-simd" "--out-obj" obj))
+    (step! (append cc (list "-shared" "-nostdlib" "-Wl,-z,defs" "-o" so obj)))
+    (let ((old (sh/getenv "ALIEN_NO_AVX512")))
+      (must! (= (c-unsetenv "ALIEN_NO_AVX512") 0) "probe unsetenv failed")
+      (let ((h (c-dlopen so 2)))
+        (must! (not (= h 0)) "probe dlopen failed")
+        (let ((active (call-c-fn (c-fn () -> i64) (sym! h "probe_avx512"))))
+          (restore-env! old)
+          (must! (= (c-dlclose h) 0) "probe dlclose failed")
+          (= active 1))))))
+
+;; PPO with explicit extent for every operand, in elements except the mask.
+(def- ppo! ((api Api) (n i64) (d int) (dn i64) (g int) (gn i64) (a int) (an i64) (b int) (bn i64)
+            (w int) (wn i64) (m int) (mn i64) (eps f64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 c-ptr i64 c-ptr i64 c-ptr i64 c-ptr i64 c-ptr i64 c-ptr i64 f32) -> i64)
+             (api-ppo api) n d dn g gn a an b bn w wn m mn eps))
+
+;; KL with explicit operand extents.
+(def- kl! ((api Api) (n i64) (d int) (dn i64) (g int) (gn i64) (a int) (an i64) (b int) (bn i64) (beta f64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 c-ptr i64 c-ptr i64 c-ptr i64 c-ptr i64 f32) -> i64) (api-kl api) n d dn g gn a an b bn beta))
+
+;; Group norm with explicit dimensions and operand extents.
+(def- norm! ((api Api) (groups i64) (width i64) (d int) (dn i64) (a int) (an i64) (eps f64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 c-ptr i64 c-ptr i64 f32) -> i64) (api-norm api) groups width d dn a an eps))
+
+;; Read/write f32 without imposing vector alignment on the address.
+(def- f32@ ((p i64) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* i 4)))
+
+;; Fill one f32 fixture element.
+(def- f32! ((p i64) (i i64) (v f64)) -> i64 !ffi (progn (ffi-write-f32 p (fx* i 4) v) 0))
+
+;; Round the scalar FFI arguments the same way as the input data.
+(def- as-f32 ((v f64)) -> f64 (f32-bits->f64 (f64->f32-bits v)))
+
+;; Absolute magnitude for finite oracle data.
+(def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Minimum for finite oracle data.
+(def- minf ((a f64) (b f64)) -> f64 (if (f64< a b) a b))
+
+;; Maximum for finite oracle magnitudes.
+(def- maxf ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+
+;; Fail closed on NaN even if both values are NaN. NaN fixtures are separate.
+(def- worst-gap ((worst f64) (got f64) (want f64)) -> f64
+  (cond ((not (and (f64= worst worst) (f64= got got) (f64= want want))) (f64/ 1.0 0.0))
+        ((f64= got want) worst)
+        ((or (f64> (absf got) 3.4028234663852886e38) (f64> (absf want) 3.4028234663852886e38)) (f64/ 1.0 0.0))
+        (t (maxf worst (f64/ (absf (f64- got want)) (maxf 1.0 (absf want)))))))
+
+;; Apply the finite oracle tolerance and print its maximum at the end of each arm.
+(def- finite! ((label str) (e f64)) -> i64
+  (must! (f64< e 1.0e-5) (cat label " worst gap " (str e))))
+
+;; Exact-size allocation for Valgrind, with one live byte even at n=0.
+(def- alloc! ((bytes i64)) -> i64 !ffi
+  (let ((p (c-malloc (if (fx> bytes 0) bytes 1))))
+    (must! (not (= p 0)) "malloc failed")
+    p))
+
+;; End a live range immediately before a no-access page. Linux/x86-64 uses
+;; sysconf ID 30 for _SC_PAGESIZE and mmap flags MAP_PRIVATE|MAP_ANONYMOUS.
+(def- alloc-guard! ((bytes i64) (page i64)) -> i64 !ffi
+  (must! (and (fx> bytes 0) (fx<= bytes page)) "guarded length")
+  (let* ((p (c-mmap 0 (fx* 2 page) 3 34 -1 0)) (next (fx+ p page)))
+    (must! (not (= p -1)) "mmap failed")
+    (must! (= (c-mprotect next page 0) 0) "mprotect failed")
+    (fx- next bytes)))
+
+;; Release the original malloc/mmap owner, never just the payload address.
+(def- release! ((p i64) (bytes i64) (page i64)) -> i64 !ffi
+  (if (= page 0) (progn (c-free p) 0)
+    (must! (= (c-munmap (fx- (fx+ p bytes) page) (fx* 2 page)) 0) "munmap failed")))
+
+;; Select guarded memory or a normal exact-size allocation.
+(def- alloc-mode! ((bytes i64) (page i64)) -> i64 !ffi
+  (if (= page 0) (alloc! bytes) (alloc-guard! bytes page)))
+
+;; Allocate independent input and output ranges in either allocation mode.
+(def- buffers ((n i64) (page i64)) -> Buffers !ffi
+  (let ((n4 (fx* n 4)))
+    (make-buffers (alloc-mode! n4 page) (alloc-mode! n4 page) (alloc-mode! n4 page)
+                  (alloc-mode! n4 page) (alloc-mode! n4 page) (alloc-mode! n page))))
+
+;; Release every allocation associated with one fixture.
+(def- free-buffers! ((v Buffers) (n i64) (page i64)) -> i64 !ffi
+  (let ((n4 (fx* n 4)))
+    (release! (buffers-a v) n4 page) (release! (buffers-b v) n4 page) (release! (buffers-w v) n4 page)
+    (release! (buffers-d v) n4 page) (release! (buffers-g v) n4 page) (release! (buffers-m v) n page)))
+
+;; Mixed deltas and advantage signs, including equality at eps=0. Mask bytes
+;; alternate between zero, one and 255; some blocks are entirely masked.
+(def- fill-tokens! ((v Buffers) (i i64) (n i64)) -> i64 !ffi
+  (if (fx= i n) 0
+    (let* ((a (f64/ (f64 (fx- (fxmod (fx* i 127) 227) 113)) 47.0))
+           (b (if (fx= (fxmod i 11) 0) a (f64/ (f64 (fx- (fxmod (fx* i 91) 229) 114)) 53.0)))
+           (w (f64/ (f64 (fx- (fxmod (fx* i 11) 23) 11)) 5.0))
+           (m (cond ((or (and (fx< 15 i) (fx< i 32)) (fx= (fxmod i 5) 1)) 0)
+                    (t (at #(1 128 255 127) (fxmod i 4))))))
+      (f32! (buffers-a v) i a) (f32! (buffers-b v) i b) (f32! (buffers-w v) i w)
+      (ffi-write-u8 (buffers-m v) i m)
+      (fill-tokens! v (fx+ i 1) n))))
+
+;; Independent f64 oracle evaluates both surrogate products, and resolves
+;; equality of the ratios in favor of the unclipped derivative.
+(def- ppo-gap ((v Buffers) (i i64) (n i64) (masked bool) (eps f64) (e f64)) -> f64 !ffi
+  (if (fx= i n) e
+    (let* ((on (or (not masked) (not (= (ffi-read-u8 (buffers-m v) i) 0))))
+           (w (f32@ (buffers-w v) i)) (x (f64- (f32@ (buffers-a v) i) (f32@ (buffers-b v) i)))
+           (r (c-exp x)) (u (f64* r w))
+           (c (f64* (minf (f64+ 1.0 eps) (maxf (f64- 1.0 eps) r)) w))
+           (loss (if on (f64- 0.0 (minf u c)) 0.0))
+           (grad (if (and on (not (f64> u c))) (f64- 0.0 u) 0.0))
+           (g (worst-gap (worst-gap e (f32@ (buffers-d v) i) loss) (f32@ (buffers-g v) i) grad)))
+      (if (not on)
+        (must! (and (= (ffi-read-u32 (buffers-d v) (fx* i 4)) 0) (= (ffi-read-u32 (buffers-g v) (fx* i 4)) 0))
+               "masked token must write +0 to both outputs") 0)
+      (ppo-gap v (fx+ i 1) n masked eps g))))
+
+;; libm expm1, not the leaf's range reduction, is the KL/gradient oracle.
+(def- kl-gap ((v Buffers) (i i64) (n i64) (beta f64) (e f64)) -> f64 !ffi
+  (if (fx= i n) e
+    (let* ((x (f64- (f32@ (buffers-b v) i) (f32@ (buffers-a v) i))) (r1 (c-expm1 x)))
+      (kl-gap v (fx+ i 1) n beta
+        (worst-gap (worst-gap e (f32@ (buffers-d v) i) (f64- r1 x)) (f32@ (buffers-g v) i) (f64* (f64- 0.0 beta) r1))))))
+
+;; Dispatch the paired-output kernels over one fixture with exact extents.
+(def- ppo-v! ((api Api) (v Buffers) (n i64) (m i64) (mn i64) (eps f64)) -> i64 !ffi
+  (progn
+    (sentinels! v (if (fx< n 0) 0 n))
+    (ppo! api n (buffers-d v) n (buffers-g v) n (buffers-a v) n (buffers-b v) n (buffers-w v) n m mn eps)))
+
+;; Dispatch KL with the full logp and reference spans.
+(def- kl-v! ((api Api) (v Buffers) (n i64) (beta f64)) -> i64 !ffi
+  (progn
+    (sentinels! v (if (fx< n 0) 0 n))
+    (kl! api n (buffers-d v) n (buffers-g v) n (buffers-a v) n (buffers-b v) n beta)))
+
+;; Distinct NaN payloads make every unwritten output lane fail the oracle.
+(def- sentinel-lanes! ((v Buffers) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (bits! (buffers-d v) i 2143289345) (bits! (buffers-g v) i 2143289346)
+           (sentinel-lanes! v (fx+ i 1) n))))
+
+;; Poison both outputs before each call, including every row and tail lane.
+(def- sentinels! ((v Buffers) (n i64)) -> i64 !ffi
+  (sentinel-lanes! v 0 n))
+
+;; Normalize only after poisoning the full output extent.
+(def- norm-v! ((api Api) (v Buffers) (groups i64) (width i64) (eps f64)) -> i64 !ffi
+  (let ((n (fx* groups width)))
+    (sentinels! v n)
+    (norm! api groups width (buffers-d v) n (buffers-a v) n eps)))
+
+;; Check one extent, either malloc-sized or ending on guard pages.
+(def- tokens-case! ((api Api) (n i64) (page i64)) -> f64 !ffi
+  (let* ((v (buffers n page)) (m (buffers-m v)) (clip (as-f32 0.2)) (beta (as-f32 0.37)))
+    (fill-tokens! v 0 n)
+    (must! (= (ppo-v! api v n m n clip) 0) "masked PPO rejected")
+    (let ((e (ppo-gap v 0 n t clip 0.0)))
+      (must! (= (ppo-v! api v n 0 0 0.0) 0) "eps=0 PPO rejected")
+      (let ((e (ppo-gap v 0 n nil 0.0 e)))
+        (must! (= (ppo-v! api v n 0 0 1.75) 0) "eps>1 PPO rejected")
+        (let ((e (ppo-gap v 0 n nil 1.75 e)))
+          (must! (= (kl-v! api v n beta) 0) "KL rejected")
+          (let ((e (kl-gap v 0 n beta e)))
+            (free-buffers! v n page)
+            e))))))
+
+;; Sum shifted values or squared centered values in f64 for the group oracle.
+(def- norm-sum ((x i64) (i i64) (end i64) (center f64) (square bool) (acc f64)) -> f64 !ffi
+  (if (fx= i end) acc
+    (let ((z (f64- (f32@ x i) center)))
+      (norm-sum x (fx+ i 1) end center square (f64+ acc (if square (f64* z z) z))))))
+
+;; Compare group outputs against the independent f64 mean and population variance.
+(def- norm-lanes ((d i64) (x i64) (i i64) (end i64) (mean f64) (den f64) (e f64)) -> f64 !ffi
+  (if (fx= i end) e
+    (norm-lanes d x (fx+ i 1) end mean den
+      (worst-gap e (f32@ d i) (f64/ (f64- (f32@ x i) mean) den)))))
+
+;; Separate each row's moments so accidental cross-group reads/writes fail.
+(def- norm-gap ((v Buffers) (i i64) (n i64) (width i64) (eps f64) (e f64)) -> f64 !ffi
+  (if (fx= i n) e
+    (let* ((x (buffers-a v)) (end (fx+ i width)) (origin (f32@ x i)) (k (f64 width))
+           (mu (f64+ origin (f64/ (norm-sum x i end origin nil 0.0) k)))
+           (den (f64+ (f64sqrt (f64/ (norm-sum x i end mu t 0.0) k)) eps)))
+      (norm-gap v end n width eps (norm-lanes (buffers-d v) x i end mu den e)))))
+
+;; Different row origins, constant groups, f32-scale and subnormal values.
+(def- norm-fill! ((p i64) (i i64) (n i64) (w i64)) -> i64 !ffi
+  (if (= i n) 0
+    (let* ((row (fxmod (fx/ i w) 5)) (j (f64 (fx- (fxmod (fx* i 31) 67) 33)))
+           (v (cond ((= row 0) (f64+ 1.0e8 (f64* 8.0 j))) ((= row 1) -1.0e10) ((= row 2) (f64* j 8.0e36))
+                    ((= row 3) (f64* j 1.0e-42)) (t j))))
+      (f32! p i v)
+      (norm-fill! p (fx+ i 1) n w))))
+
+;; Compare five adjacent groups, including a tiny positive epsilon for subnormals.
+(def- norm-case! ((api Api) (width i64) (page i64)) -> f64 !ffi
+  (let* ((n (fx* width 5)) (v (buffers n page)) (e (as-f32 1.0e-43)))
+    (norm-fill! (buffers-a v) 0 n width)
+    (must! (= (norm-v! api v 5 width e) 0) "group norm rejected")
+    (let ((gap (norm-gap v 0 n width e 0.0)))
+      (must! (= (norm-v! api v 5 width 1.125) 0) "group norm with nontrivial eps rejected")
+      (let ((gap (norm-gap v 0 n width 1.125 gap)))
+        (free-buffers! v n page)
+        gap))))
+
+;; Runs all dimensions with malloc, then 1/15/16/17 with guard pages.
+(def- accuracy! ((api Api) (dims (list i64)) (page i64) (e f64)) -> f64 !ffi
+  (if (null dims) e
+    (let* ((n (car dims)) (te (tokens-case! api n page)) (ne (norm-case! api n page)))
+      (finite! (cat "PPO/KL n=" (str n)) te)
+      (finite! (cat "group width=" (str n)) ne)
+      (accuracy! api (cdr dims) page (maxf e (maxf te ne))))))
+
+;; Sweep the exponential range, alternating input pairs and advantage signs.
+(def- sweep-fill! ((v Buffers) (i i64) (n i64)) -> i64 !ffi
+  (if (= i n) 0
+    (progn
+      (f32! (buffers-a v) i (if (= i 0) -88.42 (f64- (f64/ (f64 (fx* i 160)) (f64 (fx- n 1))) 80.0)))
+      (f32! (buffers-b v) i (if (fx= (fxand i 2) 0) 0.0 0.4375))
+      (f32! (buffers-w v) i (if (fx= (fxand i 1) 0) 1.0 -1.0))
+      (sweep-fill! v (fx+ i 1) n))))
+
+;; Probe both sides of each clipping threshold, where f32 exp rounding alone
+;; cannot select the derivative. Also test +/-tiny and equality at eps=0.
+(def- clip-fill! ((v Buffers) (i i64) (eps f64)) -> i64 !ffi
+  (if (= i 17) 0
+    (let* ((sign (if (fx= (fxand i 1) 0) 1.0 -1.0))
+           (gap (at #(-1.0e-8 0.0 1.0e-8 2.0e-8 -1.0e-6 1.0e-6) (fxmod (fx/ i 2) 6))))
+      (f32! (buffers-a v) i (f64+ (c-log1p (f64* sign eps)) gap))
+      (f32! (buffers-b v) i 0.0)
+      (f32! (buffers-w v) i sign)
+      (clip-fill! v (fx+ i 1) eps))))
+
+;; Keep every lane about 1e-6 from its border so no closer lane can hide
+;; an undersized whole-vector retry margin. Nonunit weights expose rounding.
+(def- clip-gap-fill! ((v Buffers) (i i64) (eps f64)) -> i64 !ffi
+  (if (= i 17) 0
+    (let ((sign (if (= (fxand i 1) 0) 1.0 -1.0)))
+      (f32! (buffers-a v) i (f64+ (c-log1p (f64* sign eps)) (if (= (fxand i 2) 0) -1.0e-6 1.0e-6)))
+      (f32! (buffers-b v) i 0.0)
+      (f32! (buffers-w v) i (f64* sign (f64+ 1.0 (f64/ (f64 i) 10.0))))
+      (clip-gap-fill! v (fx+ i 1) eps))))
+
+;; The near-border fallback preserves the rounded f64 surrogate, not just
+;; a loose relative tolerance. The 1e-6 gaps lie outside a 1e-7 retry margin.
+(def- clip-exact! ((v Buffers) (i i64)) -> i64 !ffi
+  (if (= i 17) 0
+    (let* ((eps (as-f32 0.2)) (w (f32@ (buffers-w v) i))
+           (r (c-exp (f32@ (buffers-a v) i))) (u (f64* r w))
+           (c (f64* (minf (f64+ 1.0 eps) (maxf (f64- 1.0 eps) r)) w)))
+      (must! (f64= (f32@ (buffers-d v) i) (as-f32 (f64- 0.0 (minf u c)))) "clip-border exact loss")
+      (must! (f64= (f32@ (buffers-g v) i) (as-f32 (if (f64> u c) 0.0 (f64- 0.0 u)))) "clip-border exact gradient")
+      (clip-exact! v (fx+ i 1)))))
+
+;; Exercise the range reduction and clip boundaries on both dispatch arms.
+(def- range! ((api Api)) -> f64 !ffi
+  (let* ((n 2049) (v (buffers n 0)) (clip (as-f32 0.2)) (beta (as-f32 0.37)))
+    (sweep-fill! v 0 n)
+    (must! (= (ppo-v! api v n 0 0 clip) 0) "wide-range PPO rejected")
+    (let ((e (ppo-gap v 0 n nil clip 0.0)))
+      (must! (= (kl-v! api v n beta) 0) "wide-range KL rejected")
+      (let ((e (kl-gap v 0 n beta e)))
+        (clip-fill! v 0 clip)
+        (must! (= (ppo-v! api v 17 0 0 clip) 0) "near-clip PPO rejected")
+        (clip-exact! v 0)
+        (clip-gap-fill! v 0 clip)
+        (must! (= (ppo-v! api v 17 0 0 clip) 0) "clip-gap PPO rejected")
+        (clip-exact! v 0)
+        (let ((e (ppo-gap v 0 17 nil clip e)))
+          (clip-fill! v 0 0.0)
+          (must! (= (ppo-v! api v 17 0 0 0.0) 0) "zero-clip PPO rejected")
+          (let ((e (ppo-gap v 0 17 nil 0.0 e)))
+            (free-buffers! v n 0)
+            e))))))
+
+;; Write crafted special values without raising FP flags on the test side.
+(def- bits! ((p i64) (i i64) (bits i64)) -> i64 !ffi
+  (let ((off (fx* i 4)))
+    (ffi-write-u16 p off (fxand bits 65535))
+    (ffi-write-u16 p (fx+ off 2) (fxshr bits 16))
+    0))
+
+;; The inactive lanes include sNaN, FLT_MAX and opposite-sign infinities.
+;; Clear flags before each call and test x86 FE_INVALID|FE_DIVBYZERO|FE_OVERFLOW.
+(def- fp-flags! ((api Api) (page i64)) -> i64 !ffi
+  (let* ((v (buffers 17 page)) (a (buffers-a v)) (b (buffers-b v)) (w (buffers-w v)) (d (buffers-d v)) (m (buffers-m v)))
+    (fill-tokens! v 0 17)
+    (bits! a 3 2139095041) (bits! b 3 2139095041) (bits! w 3 2139095041)
+    (bits! a 8 2139095039) (bits! b 8 4286578687) (bits! w 8 2139095039)
+    (bits! a 16 2139095040) (bits! b 16 2139095040)
+    (ffi-write-u8 m 3 0) (ffi-write-u8 m 8 0) (ffi-write-u8 m 16 0)
+    (must! (= (c-clear-fp 61) 0) "feclearexcept failed")
+    (let* ((rc (ppo-v! api v 17 m 17 3.4028234663852886e38)) (flags (c-test-fp 13)))
+      (must! (and (= rc 0) (= flags 0)) (cat "PPO masked/tail FP flags " (str flags))))
+    (fill-tokens! v 0 17)
+    (must! (= (c-clear-fp 61) 0) "feclearexcept failed")
+    (let* ((rc (kl-v! api v 17 0.0)) (flags (c-test-fp 13)))
+      (must! (and (= rc 0) (= flags 0)) (cat "KL tail FP flags " (str flags))))
+    (norm-fill! a 0 17 17)
+    (must! (= (c-clear-fp 61) 0) "feclearexcept failed")
+    (let* ((rc (norm-v! api v 1 17 1.0e-43)) (flags (c-test-fp 13)))
+      (must! (and (= rc 0) (= flags 0)) (cat "norm tail FP flags " (str flags))))
+    (free-buffers! v 17 page)))
+
+;; Huge finite operands must reach f64 without speculative overflow, even
+;; with traps enabled. Test both advantage values and zero-beta KL.
+(def- huge-finite! ((api Api)) -> i64 !ffi
+  (let* ((v (buffers 16 0)) (a (buffers-a v)) (b (buffers-b v)) (w (buffers-w v))
+         (d (buffers-d v)) (g (buffers-g v)))
+    (fill-tokens! v 0 16)
+    (f32! a 0 3.0e38) (f32! b 0 -3.0e38) (f32! w 0 1.0)
+    (must! (= (c-clear-fp 61) 0) "clear huge PPO flags")
+    (must! (= (ppo-v! api v 16 0 0 0.25) 0) "huge PPO rejected")
+    (must! (= (c-test-fp 13) 0) "huge PPO FE_OVERFLOW")
+    (must! (and (f64= (f32@ d 0) -1.25) (f64= (f32@ g 0) 0.0)) "huge PPO values")
+    (f32! w 0 0.0)
+    (must! (= (c-clear-fp 61) 0) "clear huge zero-weight flags")
+    (must! (= (ppo-v! api v 16 0 0 0.25) 0) "huge zero-weight PPO rejected")
+    (must! (= (c-test-fp 13) 0) "huge zero-weight PPO FE_OVERFLOW")
+    (must! (and (f64= (f32@ d 0) 0.0) (f64= (f32@ g 0) 0.0)) "huge zero-weight PPO values")
+    (f32! a 0 -2.0e38) (f32! b 0 2.0e38)
+    (must! (= (c-clear-fp 61) 0) "clear huge KL flags")
+    (must! (= (kl-v! api v 16 0.0) 0) "huge KL rejected")
+    (must! (= (c-test-fp 13) 0) "huge KL FE_OVERFLOW")
+    (must! (and (= (ffi-read-u32 d 0) 2139095040) (f64= (f32@ g 0) 0.0)) "huge KL values")
+    (let ((old (c-enable-fp 13)))
+      (must! (fx>= old 0) "enable FP traps")
+      (f32! a 0 3.0e38) (f32! b 0 -3.0e38) (f32! w 0 1.0)
+      (must! (= (ppo-v! api v 16 0 0 0.25) 0) "trapped huge PPO")
+      (f32! w 0 0.0)
+      (must! (= (ppo-v! api v 16 0 0 0.25) 0) "trapped zero-weight PPO")
+      (f32! a 0 -2.0e38) (f32! b 0 2.0e38)
+      (must! (= (kl-v! api v 16 0.0) 0) "trapped huge KL")
+      (must! (= (c-test-fp 13) 0) "trapped huge FP flags")
+      (c-disable-fp 13) (c-enable-fp old))
+    (free-buffers! v 16 0)))
+
+;; Expected NaN classifications are tested separately from the finite oracle.
+(def- nan? ((x f64)) -> bool (not (f64= x x)))
+
+;; Nonfinite inputs, tiny k3 values, and a finite scaled gradient when exp(x)
+;; itself would overflow f32. A poisoned reward row must not affect its neighbor.
+(def- special! ((api Api)) -> i64 !ffi
+  (let* ((v (buffers 17 0)) (a (buffers-a v)) (b (buffers-b v)) (w (buffers-w v)) (d (buffers-d v)) (g (buffers-g v))
+         (inf (f64/ 1.0 0.0)) (nan (f64/ 0.0 0.0)))
+    (fill-tokens! v 0 17)
+    (f32! a 0 0.0) (f32! b 0 1.0e-8) (f32! a 16 0.0) (f32! b 16 -1.0e-8)
+    (must! (= (kl-v! api v 17 0.5) 0) "tiny KL rejected")
+    (must! (and (f64< (absf (f64- (f64/ (f32@ d 0) 5.0e-17) 1.0)) 1.0e-5)
+                (f64< (absf (f64- (f64/ (f32@ d 16) 5.0e-17) 1.0)) 1.0e-5)) "k3 cancellation at zero")
+    (f32! a 0 nan) (f32! b 0 0.0) (f32! w 0 1.0)
+    (f32! a 1 inf) (f32! b 1 0.0) (f32! w 1 2.0)
+    (f32! a 2 0.0) (f32! b 2 inf) (f32! w 2 -2.0)
+    (f32! a 3 inf) (f32! b 3 inf) (f32! w 3 2.0)
+    (f32! a 4 0.0) (f32! b 4 100.0) (f32! w 4 -1.0e-30)
+    (f32! a 5 1.0) (f32! b 5 0.0) (f32! w 5 inf)
+    (f32! a 6 0.0) (f32! b 6 0.0) (f32! w 6 nan)
+    (f32! a 7 inf) (f32! b 7 0.0) (f32! w 7 0.0)
+    (must! (= (ppo-v! api v 17 0 0 0.25) 0) "nonfinite PPO rejected")
+    (must! (and (nan? (f32@ d 0)) (nan? (f32@ g 0)) (f64= (f32@ d 1) -2.5) (f64= (f32@ g 1) 0.0)
+                (f64= (f32@ d 2) 1.5) (f64= (f32@ g 2) 0.0) (nan? (f32@ d 3))
+                (f64= (f32@ d 5) (f64- 0.0 inf)) (f64= (f32@ g 5) 0.0) (nan? (f32@ d 6))
+                (f64= (f32@ d 7) 0.0) (f64= (f32@ g 7) 0.0)) "PPO nonfinite classification")
+    (must! (= (kl-v! api v 17 1.0e-30) 0) "nonfinite KL rejected")
+    (must! (and (nan? (f32@ d 0)) (nan? (f32@ g 0)) (f64= (f32@ d 1) inf) (f64> (f32@ g 1) 0.0)
+                (f64= (f32@ d 2) inf) (f64= (f32@ g 2) (f64- 0.0 inf)) (nan? (f32@ d 3))
+                (f64= (f32@ d 4) inf)) "KL nonfinite classification")
+    (finite! "KL widened gradient" (worst-gap 0.0 (f32@ g 4) (f64* (as-f32 -1.0e-30) (c-expm1 100.0))))
+    (must! (= (kl-v! api v 17 0.0) 0) "zero beta rejected")
+    (must! (and (f64= (f32@ g 2) 0.0) (f64= (f32@ g 0) 0.0)) "zero beta must suppress nonfinite gradient")
+    (f32! a 0 1.0) (f32! a 1 inf) (f32! a 2 4.0) (f32! a 3 6.0)
+    (must! (= (norm-v! api v 2 2 1.0) 0) "nonfinite group rejected")
+    (must! (and (nan? (f32@ d 0)) (nan? (f32@ d 1)) (f64= (f32@ d 2) -0.5) (f64= (f32@ d 3) 0.5))
+           "nonfinite group leaked into neighbor")
+    (free-buffers! v 17 0)))
+
+;; Strict relative checks expose rounded subtraction before exp, not the exp oracle.
+(def- relative! ((got f64) (want f64) (label str)) -> i64
+  (must! (and (f64= got got) (f64< (absf (f64- (f64/ got want) 1.0)) 1.0e-6)) label))
+
+;; Near-equal stored f32 operands subtract exactly (Sterbenz's lemma). Test that
+;; case, plus a real subtraction-rounding loss that the exponential magnifies.
+(def- precision! ((api Api)) -> i64 !ffi
+  (let* ((v (buffers 17 0)) (a (buffers-a v)) (b (buffers-b v)) (w (buffers-w v)) (d (buffers-d v)))
+    (fill-tokens! v 0 17)
+    (f32! a 0 -1000000.0) (f32! b 0 -999999.9)
+    (f32! a 16 -0.0000037) (f32! b 16 80.0)
+    (let* ((x (f64- (f32@ b 16) (f32@ a 16))) (rounded (as-f32 x)) (want (as-f32 (f64- (c-expm1 x) x))))
+      (must! (f64> (absf (f64- (f64/ (c-exp rounded) (c-exp x)) 1.0)) 3.0e-6) "fixture must expose f32 subtraction loss")
+      (must! (= (kl-v! api v 17 0.5) 0) "precision KL rejected")
+      (relative! (f32@ d 16) want "KL must subtract widened operands")
+      (relative! (f32@ d 0) (as-f32 (f64- (c-expm1 (f64- (f32@ b 0) (f32@ a 0)))
+                                                (f64- (f32@ b 0) (f32@ a 0)))) "large near-equal KL"))
+    (f32! a 16 -80.0) (f32! b 16 0.0000037) (f32! w 16 1.0e38)
+    (must! (= (ppo-v! api v 17 0 0 0.2) 0) "precision PPO rejected")
+    (relative! (f32@ d 16) (as-f32 (f64* (f64- 0.0 (f32@ w 16))
+      (c-exp (f64- (f32@ a 16) (f32@ b 16))))) "PPO must subtract widened operands")
+    (free-buffers! v 17 0)))
+
+;; Keep speculative squaring finite before retry, and distinguish finite extreme
+;; log-ratios with infinite advantages from true infinite log-ratios.
+(def- extreme-guards! ((api Api)) -> i64 !ffi
+  (let* ((v (buffers 17 0)) (a (buffers-a v)) (b (buffers-b v)) (w (buffers-w v))
+         (d (buffers-d v)) (g (buffers-g v)) (inf (f64/ 1.0 0.0)))
+    (fill-tokens! v 0 17)
+    (f32! a 0 -1000.0) (f32! b 0 0.0) (f32! w 0 inf)
+    (f32! a 16 (f64- 0.0 inf)) (f32! b 16 0.0) (f32! w 16 inf)
+    (must! (= (ppo-v! api v 17 0 0 0.2) 0) "extreme infinite weight PPO rejected")
+    (must! (and (f64= (f32@ d 0) (f64- 0.0 inf)) (f64= (f32@ g 0) (f64- 0.0 inf))
+                (nan? (f32@ d 16)) (nan? (f32@ g 16))) "finite x<-700 inf-w guard")
+    (norm-fill! a 0 17 17)
+    (f32! a 0 3.4028234663852886e38) (f32! a 1 -3.4028234663852886e38)
+    (sentinels! v 17)
+    (must! (= (c-clear-fp 61) 0) "clear clamp flags")
+    (let* ((rc (norm! api 1 17 d 17 a 17 1.0)) (flags (c-test-fp 13)))
+      (must! (and (= rc 0) (= flags 0)) "1e17 clamp must prevent speculative overflow"))
+    (finite! "extreme clamp fallback" (norm-gap v 0 17 17 1.0 0.0))
+    (free-buffers! v 17 0)))
+
+;; Call the unsigned range validator without interpreting high-bit addresses as signed.
+(def- ranges ((api Api) (a int) (an int) (b int) (bn int)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 u64 u64 u64) -> i64) (api-overlap api) (u64 a) (u64 an) (u64 b) (u64 bn)))
+
+;; Check unsigned overlap, high-bit lengths, adjacency, empty and wrapped ranges.
+(def- overlap! ((api Api)) -> i64 !ffi
+  (must! (and (fx= (ranges api 4 8 12 3) 0) (fx= (ranges api 4 9 12 3) 1) (fx= (ranges api 12 3 4 9) 1)
+              (fx= (ranges api 4 0 4 8) 0) (fx= (ranges api 4 8 4 0) 0)
+              (fx= (ranges api 0 9223372036854775809 9223372036854775808 1) 1)
+              (fx= (ranges api 9223372036854775808 4 1 8) 0)
+              (fx= (ranges api 18446744073709551615 1 18446744073709551614 2) 1)
+              (fx= (ranges api 18446744073709551615 2 0 1) -1)
+              (fx= (ranges api 0 1 18446744073709551615 2) -1)) "unsigned byte overlap")
+  (must! (= (ranges api 18446744073709551615 1 4 0) 0) "valid forward empty range")
+  (must! (= (ranges api 18446744073709551615 2 4 0) -1) "wrap before forward empty shortcut")
+  (must! (= (ranges api 4 0 18446744073709551615 1) 0) "valid reverse empty range")
+  (must! (= (ranges api 4 0 18446744073709551615 2) -1) "wrap before reverse empty shortcut"))
+
+;; Invoke a fixture argument vector without hiding any extent or pointer.
+(def- invoke! (api kind xs) !ffi
+  (cond ((equal kind "PPO")
+         (ppo! api (at xs 0) (at xs 1) (at xs 2) (at xs 3) (at xs 4) (at xs 5) (at xs 6)
+                   (at xs 7) (at xs 8) (at xs 9) (at xs 10) (at xs 11) (at xs 12) (at xs 13)))
+        ((equal kind "KL")
+         (kl! api (at xs 0) (at xs 1) (at xs 2) (at xs 3) (at xs 4) (at xs 5) (at xs 6) (at xs 7) (at xs 8) (at xs 9)))
+        (t (norm! api (at xs 0) (at xs 1) (at xs 2) (at xs 3) (at xs 4) (at xs 5) (at xs 6)))))
+
+;; A uniform nonzero byte pattern poisons even moved or unaligned outputs.
+(def- arena-fill! ((p i64) (i i64)) -> i64 !ffi
+  (if (= i 4096) 0 (progn (ffi-write-u8 p i 85) (arena-fill! p (fx+ i 1)))))
+
+;; Every byte, not just the first output lane, must survive a rejection.
+(def- arena-intact? ((p i64) (i i64)) -> bool !ffi
+  (or (= i 4096) (and (= (ffi-read-u8 p i) 85) (arena-intact? p (fx+ i 1)))))
+
+;; Prove the unchanged, non-overlapping base passes before spoiling one field.
+(def- reject-one! (api kind base p index value label) !ffi
+  (arena-fill! p 0)
+  (must! (= (invoke! api kind base) 0) (cat kind " valid base: " label))
+  (arena-fill! p 0)
+  (must! (= (invoke! api kind (put base index value)) -1) (cat kind " must reject: " label))
+  (must! (arena-intact? p 0) (cat kind " rejection wrote: " label)))
+
+;; Run explicit single-field faults from otherwise valid spans.
+(def- reject-table! (api kind base p rows) !ffi
+  (if (null rows) 0
+    (let ((r (car rows)))
+      (reject-one! api kind base p (at r 0) (at r 1) (at r 2))
+      (reject-table! api kind base p (cdr rows)))))
+
+;; Six elements span two norm rows, catching checks that consider only one row.
+(def- boundary-pairs! (api kind base p pairs) !ffi
+  (if (null pairs) 0
+    (let* ((pair (car pairs)) (a (at pair 0)) (b (at pair 1))
+           (asize (at pair 2)) (bsize (at pair 3)) (ap (at base a)) (bp (at base b)))
+      (reject-one! api kind base p b (fx+ ap (fx- asize (if (= bsize 6) 1 4))) "forward last-element overlap")
+      (reject-one! api kind base p a (fx+ bp (fx- bsize (if (= bsize 6) 1 4))) "reverse last-element overlap")
+      (reject-one! api kind base p b ap "identical buffers")
+      (arena-fill! p 0)
+      (must! (= (invoke! api kind (put base b (fx+ ap asize))) 0) (cat kind " forward adjacency"))
+      (arena-fill! p 0)
+      (must! (= (invoke! api kind (put base a (fx+ bp bsize))) 0) (cat kind " reverse adjacency"))
+      (boundary-pairs! api kind base p (cdr pairs)))))
+
+;; Null, short, negative, wrapping and empty required-pointer classes.
+(def- operand-faults! (api kind base p operands) !ffi
+  (if (null operands) 0
+    (let* ((r (car operands)) (pi (at r 0)) (li (at r 1)))
+      (reject-one! api kind base p pi 0 "null pointer")
+      (reject-one! api kind base p li 5 "short span")
+      (reject-one! api kind base p li -1 "negative span")
+      (reject-one! api kind base p pi 18446744073709551614 "wrapped pointer")
+      (let ((empty (put base 0 0)))
+        (reject-one! api kind empty p pi 0 "empty null pointer")
+        (reject-one! api kind empty p li -1 "empty negative span"))
+      (operand-faults! api kind base p (cdr operands)))))
+
+;; Spoil dimensions with full otherwise-valid extents and disjoint pointers.
+(def- args! ((api Api)) -> i64 !ffi
+  (let* ((p (alloc! 4096)) (d (fx+ p 256)) (g (fx+ p 768)) (a (fx+ p 1280)) (b (fx+ p 1792))
+         (w (fx+ p 2304)) (m (fx+ p 2816)) (nan (f64/ 0.0 0.0)) (inf (f64/ 1.0 0.0))
+         (too 1073741825) (cap 1073741824)
+         (ppo (vec 6 d 6 g 6 a 6 b 6 w 6 m 6 0.2))
+         (kl (vec 6 d 6 g 6 a 6 b 6 0.3)) (norm (vec 2 3 d 6 a 6 1.0)))
+    (operand-faults! api "PPO" ppo p (list #(1 2) #(3 4) #(5 6) #(7 8) #(9 10)))
+    (operand-faults! api "KL" kl p (list #(1 2) #(3 4) #(5 6) #(7 8)))
+    (operand-faults! api "norm" norm p (list #(2 3) #(4 5)))
+    (reject-table! api "PPO" ppo p (list (vec 0 -1 "negative n") (vec 0 too "n limit")
+      #(12 5 "short mask") #(12 -1 "negative mask") #(11 18446744073709551614 "wrapped mask")
+      #(13 -0.1 "negative epsilon") (vec 13 nan "NaN epsilon") (vec 13 inf "infinite epsilon")))
+    (reject-table! api "KL" kl p (list (vec 0 -1 "negative n") (vec 0 too "n limit")
+      #(9 -0.25 "negative beta") (vec 9 nan "NaN beta") (vec 9 inf "infinite beta")))
+    (reject-table! api "norm" norm p (list (vec 0 too "groups limit") (vec 1 too "width limit")
+      #(0 -1 "negative groups") #(1 -1 "negative width") #(6 0.0 "zero epsilon") #(6 -1.0 "negative epsilon")
+      (vec 6 nan "NaN epsilon") (vec 6 inf "infinite epsilon")))
+    ;; Synthetic disjoint spans isolate limits from short-span and alias checks.
+    (reject-one! api "PPO" (vec 0 68719476736 too 137438953472 too 206158430208 too
+      274877906944 too 343597383680 too 412316860416 too 0.2) p 0 too "isolated token limit")
+    (reject-one! api "KL" (vec 0 68719476736 too 137438953472 too 206158430208 too
+      274877906944 too 0.3) p 0 too "isolated token limit")
+    ;; 25 * 42949673 = 2^30 + 1, the smallest product over the limit.
+    (reject-one! api "norm" (vec 0 42949673 68719476736 2147483647 137438953472 2147483647 1.0) p 0 25 "product limit")
+    (reject-one! api "norm" (vec 0 0 d 0 a 0 1.0) p 1 too "empty width limit")
+    (reject-one! api "norm" (vec 0 0 d 0 a 0 1.0) p 0 too "empty groups limit")
+    (reject-one! api "PPO" (put (put (put ppo 0 0) 11 0) 12 0) p 12 6 "NULL mask with nonzero length")
+    (reject-one! api "PPO" (put ppo 0 0) p 12 -1 "empty negative mask")
+    (reject-table! api "PPO" (put ppo 0 0) p
+      (list #(13 -0.1 "empty negative epsilon") (vec 13 nan "empty NaN epsilon") (vec 13 inf "empty infinite epsilon")))
+    (reject-table! api "KL" (put kl 0 0) p
+      (list #(9 -0.25 "empty negative beta") (vec 9 nan "empty NaN beta") (vec 9 inf "empty infinite beta")))
+    (reject-table! api "norm" (vec 0 0 d 0 a 0 1.0) p
+      (list #(6 0.0 "empty zero epsilon") #(6 -1.0 "empty negative epsilon")
+            (vec 6 nan "empty NaN epsilon") (vec 6 inf "empty infinite epsilon")
+            #(0 -1 "empty negative groups") #(1 -1 "empty negative width")))
+    (boundary-pairs! api "PPO" ppo p (list #(1 3 24 24) #(1 5 24 24) #(1 7 24 24) #(1 9 24 24)
+                                         #(1 11 24 6) #(3 5 24 24) #(3 7 24 24) #(3 9 24 24) #(3 11 24 6)))
+    (boundary-pairs! api "KL" kl p (list #(1 3 24 24) #(1 5 24 24) #(1 7 24 24) #(3 5 24 24) #(3 7 24 24)))
+    (boundary-pairs! api "norm" norm p (list #(2 4 24 24)))
+    (arena-fill! p 0)
+    (must! (and (= (invoke! api "PPO" (put ppo 0 0)) 0) (= (invoke! api "KL" (put kl 0 0)) 0)
+                (= (norm! api 0 cap d 0 a 0 1.0) 0) (= (norm! api cap 0 d 0 a 0 1.0) 0)
+                (arena-intact? p 0)) "empty call wrote outputs")
+    (c-free p)
+    0))
+
+;; Run every gate on one compiled, cached-dispatch arm.
+(def- check-arm! ((api Api) (label str) (page i64)) -> i64 (!io !ffi)
+  (must! (and (f64> (worst-gap 0.0 (f64/ 0.0 0.0) 1.0) 1.0)
+              (f64> (worst-gap 0.0 1.0 (f64/ 0.0 0.0)) 1.0)) "worst-gap accepted NaN")
+  (overlap! api)
+  (args! api)
+  (let* ((e (accuracy! api (list 1 15 16 17) page 0.0))
+         (e (accuracy! api (list 0 1 15 16 17 64 1025) 0 e))
+         (e (maxf e (range! api))))
+    (finite! "wide-range accuracy" e)
+    (fp-flags! api page)
+    (huge-finite! api)
+    (special! api)
+    (precision! api)
+    (extreme-guards! api)
+    (print (cat "[PASS] " label ": worst gap " (str e) "; accuracy, edge, mask, NaN/Inf, guard pages, fenv, overlap"))
+    0))
+
+;; Fetch the original environment value once, preserving empty versus unset.
+(def- restore-env! ((old (? str))) -> i64 !ffi
+  (must! (= (if (null old) (c-unsetenv "ALIEN_NO_AVX512") (c-setenv "ALIEN_NO_AVX512" old 1)) 0) "restore env failed"))
+
+;; Load both dispatch modes before running tests. Restore even if dlopen fails.
+(def- check-mode! ((cc (list str)) (alien str) (src str) (dir str) (opt str) (page i64) (hw bool)) -> i64
+  (!io !exec !ffi !try)
+  (let* ((o (cat dir "/rl" opt ".o")) (a (cat dir "/wide" opt ".so")) (b (cat dir "/fallback" opt ".so"))
+         (old (sh/getenv "ALIEN_NO_AVX512")))
+    (step! (list alien "--file" src "--target" "x86-64-linux" opt "--allow-fp-simd" "--verify-ir" "--out-obj" o))
+    (step! (append cc (list "-shared" "-nostdlib" "-Wl,-z,defs" "-o" a o)))
+    (step! (append cc (list "-shared" "-nostdlib" "-Wl,-z,defs" "-o" b o)))
+    (let ((arms (xa-try
+                  (lambda ()
+                    (must! (= (c-unsetenv "ALIEN_NO_AVX512") 0) "unsetenv failed")
+                    (let ((wide (open-api a)))
+                      (must! (= (c-setenv "ALIEN_NO_AVX512" "1" 1) 0) "setenv failed")
+                      (cons wide (open-api b)))))))
+      (restore-env! old)
+      (must! (equal old (sh/getenv "ALIEN_NO_AVX512")) "environment value changed")
+      (must! (eq (at arms 0) 'ok) (cat "load dispatched APIs: " (str (at arms 1))))
+      (let* ((pair (at arms 1)) (wide (car pair)) (fallback (cdr pair)))
+        (must! (and (eq (api-wide wide) hw) (not (api-wide fallback))) "wrong dispatched arm")
+        (if hw (check-arm! wide (cat opt " AVX-512") page)
+          (print (cat "[SKIP] " opt " AVX-512: feature unavailable to this process")))
+        (check-arm! fallback (cat opt " ALIEN_NO_AVX512=1") page)
+        (must! (and (= (c-dlclose (api-lib wide)) 0) (= (c-dlclose (api-lib fallback)) 0)) "dlclose failed")))))
+
+;; Select the host tools before any build or native call.
+(def main () -> i64 (!io !fs !exec !ffi !try)
+  (let ((cc (ch/cc-command)) (alien (sh/getenv-or "ALIEN" "build/alien"))
+        (src (sh/getenv-or "ALIEN_V512_RL_SRC" "ext/ml/rt_aln/cpu/simd/simd_v512_rl.als")))
+    (cond
+      ((not (s/starts-with (ch/host-target) "x86-64-linux")) (print "[SKIP] simd_v512_rl: requires x86-64 Linux") 0)
+      ((null cc) (print "[SKIP] simd_v512_rl: C linker not found") 0)
+      ((not (sh/exec-p alien)) (print "[SKIP] simd_v512_rl: Alien compiler not found") 0)
+      (t
+       (sh/with-temp-dir "simd-v512-rl"
+         (lambda ((dir str)) -> i64
+           (let ((page (c-sysconf 30)) (hw (host-wide? cc alien dir)))
+             (must! (fx> page 0) "sysconf(_SC_PAGESIZE) failed")
+             (check-mode! cc alien src dir "-O1" page hw)
+             (check-mode! cc alien src dir "-O2" page hw)
+             (print "[PASS] simd_v512_rl")
+             0)))))))
