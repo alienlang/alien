@@ -181,11 +181,46 @@
       (:app "edge_migrate_seed" "EdgeMigSeed" (edge-migrate-src) mount-only))
     (let* ((v1-amst (extract-turn0-amst (cat work-dir "/edge_migrate_v1/c11.atob")))
            (v2-amst (extract-turn0-amst (cat work-dir "/edge_migrate_seed/c11.atob")))
-           (mig-script (atsc-script (list (atsc-step (std-mount-amev) nil) (step-tap 1 1 1 1 2)
-                                          (atsc-migrate v2-amst nil) (atsc-migrate v1-amst nil)
-                                          (atsc-migrate "CORRUPT_AMST_BYTES" nil)))))
+           ;; Every tap opens a timer, so the ids in the trace pin the counter a
+           ;; migration must carry across, just as am_reload.c carries it. The
+           ;; timer open at each migration answers late afterwards: in a normal
+           ;; turn under its old epoch and under the new one, and once in
+           ;; quarantine, where the engine refuses it outright. A corrupt
+           ;; snapshot then rolls back without closing the timer that is open.
+           ;; Turns: mount, tap 1, same-schema migrate, late 1 twice, tap 2,
+           ;; answer 2, tap 3, cross-schema migrate, tap 4, late 3, quarantine
+           ;; 3, corrupt migrate, answer 4, tap 5.
+           (mig-script (atsc-script
+                         (list (atsc-step (std-mount-amev) nil) (step-tap 1 1 1 1 2)
+                               (atsc-migrate v2-amst nil)
+                               (step-one 2 1 (amev-rec 8 0 0 3 0 1 0 1 0 0 ""))
+                               (step-one 2 2 (amev-rec 8 0 0 4 0 1 0 2 0 0 ""))
+                               (step-tap 2 3 1 1 5)
+                               (step-one 2 4 (amev-rec 8 0 0 6 0 2 0 2 0 0 ""))
+                               (step-tap 2 5 1 1 7)
+                               (atsc-migrate v1-amst nil)
+                               (step-tap 3 1 1 1 9)
+                               (step-one 3 2 (amev-rec 8 0 0 10 0 3 0 2 0 0 ""))
+                               (atsc-step (amev-packet 2 999 999 (list (amev-rec 8 0 0 11 0 3 0 3 0 0 ""))) nil)
+                               (atsc-migrate "CORRUPT_AMST_BYTES" nil)
+                               (step-one 3 3 (amev-rec 8 0 0 13 0 4 0 3 0 0 ""))
+                               (step-tap 3 4 1 1 14)))))
       (run-parity-cases! ctx
         (:app "edge_migrate" "EdgeMigrate" (edge-migrate-src) mig-script)
+        (:effects "edge_migrate"
+          (1 1 "edge_migrate first timer")
+          (3 0 "edge_migrate late answer under its old epoch")
+          (4 0 "edge_migrate late answer under the new epoch")
+          (5 2 "edge_migrate ids run on past a same-schema migration")
+          (7 3 "edge_migrate timer left open at the cross-schema migration")
+          (9 4 "edge_migrate ids run on past a cross-schema migration")
+          (10 0 "edge_migrate late answer after the cross-schema migration")
+          (14 5 "edge_migrate corrupt snapshot kept the counter"))
+        (:status "edge_migrate"
+          (2 0 "edge_migrate same-schema migration")
+          (8 0 "edge_migrate cross-schema migration")
+          (11 -1 "edge_migrate quarantined late answer is refused")
+          (13 0 "edge_migrate open timer still answers after a corrupt snapshot"))
         (:app "edge_rm_scroll_seed" "EdgeRmSeed" (edge-reset-mig-scroll-src) mount-only))
       (let* ((rm-amst (extract-turn0-amst (cat work-dir "/edge_rm_scroll_seed/c11.atob")))
              (rm-script (atsc-script (list (atsc-step (std-mount-amev) nil)
@@ -239,6 +274,7 @@
       (check-kt-noop-holder-lifecycle work-dir kotlinc java-bin)
       (check-kt-full-holder-lifecycle work-dir kotlinc java-bin)
       (check-sw-profile0-vp-dedup work-dir swiftc)
+      (check-migration-effect-ids work-dir swiftc kotlinc java-bin)
         0))
     0))
 

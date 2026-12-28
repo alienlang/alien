@@ -827,7 +827,7 @@
         val wb = WireBuilder(true, 1L, gatherOldLists(), emptyMap(), emptyMap(), emptyMap(), vp, profile, cb.entryRenderRow != null) { lid, ri ->
           renderWireRow(ctx, stagedState, lid, ri)\n        }\n        val newWire = wb.reconcile(vt, wireTree)
         committedState = stagedState; committedViewTree = vt; wireTree = newWire\n        committedViewEpoch = nextViewEpoch; nextViewEpoch += 1L
-        committedCodeEpoch += 1L; committedFrameSeq = 1L; hasTree = true; hasMismatch = false\n        pendingAsync.clear(); nextEffectId = 1L
+        committedCodeEpoch += 1L; committedFrameSeq = 1L; hasTree = true; hasMismatch = false\n        pendingAsync.clear() // effect ids run on: State may name an earlier effect
         TurnOutput(AmStatus.OK, committedViewEpoch, committedCodeEpoch, encodeCommittedAmst(), emptyList(), newWire, sampleRequestedRows(sampleReqs, committedState))
       } catch (t: AlienTrap) { failOutput(t.code, sampleReqs) }\n    }\n
     public fun invalidTurn(): TurnOutput = runner.runSync { failOutput(AmStatus.ERR_INVALID, emptyList()) }\n
