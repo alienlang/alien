@@ -1,0 +1,759 @@
+;;; CPU sampling verbs, with caller-owned host tensor handles. Success is (ok . 0).
+;;; B and V specify the logical row-major extent; flat or excess-capacity slots are OK.
+;;;
+;;; SAMPLE_GREEDY logits out B V                       (SAMPLE_ARGMAX is an alias)
+;;; SAMPLE_TEMPERATURE logits out B V T                (out=0 or logits for in-place)
+;;; SAMPLE_REP_PENALTY logits history B V H repetition presence frequency
+;;; SAMPLE_TOPK_TOPP logits out step B V k p T seed advance [min_p=P] [logprobs=out] [probs ids]
+;;; SAMPLE_GRAMMAR_MASK logits mask B V bitmask|allowed
+;;; SAMPLE_BEAM_STEP logits scores lengths tokens parents next_scores next_lengths B V width alpha
+;;;
+;;; Argmax, repetition penalty and top-k/top-p use f32 or BF16 logits and i32,
+;;; u32 or i64 token IDs. Beam parent IDs are i32 or i64. Log probabilities/scores are f32 or f64.
+;;; Greedy gives the first NaN priority. Stochastic draws ignore NaN and -Inf, and
+;;; share mass among +Inf ties. k <= 0 or k >= V disables top-k; p >= 1 disables
+;;; nucleus, but draws still use descending score order. min_p is in [0, 1], default 0.
+;;; A finite f32 T is greedy if nonpositive or if log2(e)/T is not below FLT_MAX.
+;;; Greedy uses no probability outputs or step change. Otherwise take one Philox draw
+;;; per row and increment the shared i64/u64 step once modulo 2^64 on success if
+;;; advance is nonzero. Optional ranked
+;;; outputs contain the kept support in descending order, zero/-1 padded, with k
+;;; columns (1 <= k <= 128) or the first 128 columns for top-p-only sampling.
+;;; Grammar masks use LSB-first u32 words of width ceil(V/32), or i32/i64 ID lists
+;;; padded with -1. Masks can be per-row [B, width] or shared [width].
+;;; Beam scores are cumulative log probabilities; outputs carry raw scores and updated
+;;; lengths, ordered by score / new_length^alpha (ties by parent, then token ID).
+
+(module cpu.sampling
+  (import cpu.rt_iface :as rt)
+  (import ml.bin_codec :as bc)
+  (import ml.math_pure :as math)
+  (import ml.philox :as philox)
+  (import macros :as m)
+  (export register-sampling-verbs!)
+
+  ;; Report a bad scalar or incompatible set of arguments through the wire contract.
+  (def- invalid ((msg str)) -> (pair sym any)
+    (rt/err-val "ERR_INVALID_ARG" msg))
+
+  ;; Distinguish a tensor extent error from an invalid value.
+  (def- shape-error ((msg str)) -> (pair sym any)
+    (rt/err-val "ERR_SHAPE" msg))
+
+  ;; Exact IEEE negative infinity is the masked-logit and inactive-beam sentinel.
+  (def- neg-inf () -> f64 (bits->f64 18442240474082181120))
+
+  ;; Exact IEEE positive infinity marks logits taking all softmax mass.
+  (def- pos-inf () -> f64 (bits->f64 9218868437227405312))
+
+  ;; Reject NaNs and infinities in scalar options, without rejecting subnormals.
+  (def- finite? ((x f64)) -> bool
+    (and (f64> x (neg-inf)) (f64< x (pos-inf))))
+
+  ;; Scan unsigned decimal digits without accepting trailing junk or whitespace.
+  (def- digit-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+      (digit-end s (fx+ i 1) n) i))
+
+  ;; Skip an optional ASCII sign at the beginning of a decimal field.
+  (def- skip-sign ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (or (fx= (byte s i) 43) (fx= (byte s i) 45))) (fx+ i 1) i))
+
+  ;; Check a whole signed decimal token before using Alien's f64 conversion.
+  (def- decimal? ((s str)) -> bool
+    (let* ((n (len s)) (start (skip-sign s 0 n)) (whole (digit-end s start n))
+           (dot (and (fx< whole n) (fx= (byte s whole) 46)))
+           (frac (if dot (fx+ whole 1) whole)) (end (digit-end s frac n)))
+      (and (or (fx> whole start) (fx> end frac))
+           (or (fx= end n)
+               (and (or (fx= (byte s end) 69) (fx= (byte s end) 101))
+                    (let ((e (skip-sign s (fx+ end 1) n)))
+                      (and (fx< e n) (fx= (digit-end s e n) n))))))))
+
+  ;; Require the whole decimal token and reject overflow except for positive top_p.
+  (def- number-token ((s str) (name str) (allow-pos-inf bool)) -> (pair sym any)
+    (if (decimal? s)
+      (let ((x (f64 s)))
+        (if (or (finite? x) (and allow-pos-inf (f64= x (pos-inf))))
+          (rt/ok-val x) (invalid (cat name " must be finite"))))
+      (invalid (cat "invalid decimal for " name))))
+
+  ;; Read a positional finite scalar with the adapter's missing-argument error.
+  (def- number-arg ((args (list str)) (i i64) (name str)) -> (pair sym any)
+    (m/let-ok ((s (rt/arg-str args i name))) (number-token s name nil)))
+
+  ;; Positive infinity disables nucleus filtering, whether spelled out or from overflow.
+  (def- top-p-arg ((args (list str))) -> (pair sym any)
+    (m/let-ok ((s (rt/arg-str args 6 "top_p")))
+      (let ((word (string-downcase s)))
+        (if (or (equal word "inf") (equal word "+inf") (equal word "infinity") (equal word "+infinity"))
+          (rt/ok-val (pos-inf))
+          (number-token s "top_p" t)))))
+
+  ;; Match the legacy signed C int range before treating nonzero as true.
+  (def- advance-arg ((args (list str))) -> (pair sym any)
+    (m/let-ok ((n (rt/arg-i64 args 9 "advance")))
+      (if (or (fx< n -2147483648) (fx> n 2147483647)) (invalid "advance must fit i32")
+        (rt/ok-val (not (fx= n 0))))))
+
+  ;; Narrow a previously bounded integer (u32 lane, checked ID or checked length).
+  (def- as-fixnum ((word int)) -> i64
+    (requires (fixnump word))
+    (if (fixnump word) word 0))
+
+  ;; Consume a full unsigned seed (or signed negative seed) without fixnum overflow.
+  (def- seed-digits ((s str) (i i64) (n i64) (z int) (neg bool)) -> (pair sym any)
+    (if (fx= i n)
+      (if (and neg (u64> z 9223372036854775808)) (invalid "seed outside i64 range")
+        (let ((bits (if neg (u64- 0 z) z)))
+          (rt/ok-val (philox/rng-key (as-fixnum (u64-and bits 4294967295)) (as-fixnum (u64-shr bits 32))))))
+      (let ((d (fx- (byte s i) 48)))
+        (if (or (fx< d 0) (fx> d 9) (u64> z 1844674407370955161)
+                (and (u64= z 1844674407370955161) (fx> d 5)))
+          (invalid "invalid 64-bit seed")
+          (seed-digits s (fx+ i 1) n (u64+ (u64* z 10) d) neg)))))
+
+  ;; Accept the legacy signed/unsigned seed spellings.
+  (def- seed-arg ((args (list str))) -> (pair sym any)
+    (m/let-ok ((s (rt/arg-str args 8 "seed")))
+      (let* ((n (len s)) (start (skip-sign s 0 n)))
+        (if (fx= start n) (invalid "missing seed digits")
+          (seed-digits s start n 0 (fx= (byte s 0) 45))))))
+
+  ;; Check logical matrix dimensions once, before multiplying offsets in any kernel.
+  (def- matrix-size ((b i64) (v i64)) -> (pair sym any)
+    (let ((n (rt/shape-numel (list b v))))
+      (if (or (fx<= b 0) (fx<= v 0) (fx> v 2147483648) (fx<= n 0))
+        (shape-error "expected positive B, V and a representable vocabulary extent")
+        (rt/ok-val n))))
+
+  ;; Check host residency, dtype and capacity before exposing a slot to a kernel.
+  (def- host-slot ((slot rt/TensorSlot) (dt i64) (alt i64) (need i64) (name str)) -> (pair sym any)
+    (let ((actual (rt/tensorslot-dtype slot)))
+      (cond
+        ((or (rt/tensorslot-is-cuda slot) (and (= (rt/tensorslot-host-ptr slot) 0) (fx> (rt/tensorslot-nbytes slot) 0)))
+         (invalid (cat name " must be a host tensor")))
+        ((not (or (fx= actual dt) (fx= actual alt)))
+         (rt/err-val "ERR_DTYPE" (cat "unexpected dtype for " name)))
+        ((or (fx< need 0) (fx< (rt/tensorslot-numel slot) need))
+         (shape-error (cat "insufficient capacity for " name)))
+        (t (rt/ok-val slot)))))
+
+  ;; Combine handle lookup and host-slot validation for required wire arguments.
+  (def- tensor-arg ((st rt/RtState) (args (list str)) (i i64) (name str) (dt i64) (alt i64) (n i64)) -> (pair sym any) !ffi
+    (m/let-ok ((slot (rt/arg-tensor st args i name))) (host-slot slot dt alt n name)))
+
+  ;; Accept unsigned 32-bit token buffers as well as signed 32- and 64-bit buffers.
+  (def- token-arg ((st rt/RtState) (args (list str)) (i i64) (name str) (n i64)) -> (pair sym any) !ffi
+    (m/let-ok ((slot (rt/arg-tensor st args i name)))
+      (let ((dt (rt/tensorslot-dtype slot)))
+        (host-slot slot (if (fx= dt (rt/DT-U32)) (rt/DT-U32) (rt/DT-I32)) (rt/DT-I64) n name))))
+
+  ;; Compare unsigned start distances, so constructing an end address cannot wrap.
+  (def- overlaps? ((a rt/TensorSlot) (b rt/TensorSlot)) -> bool
+    (let ((ap (rt/tensorslot-host-ptr a)) (bp (rt/tensorslot-host-ptr b))
+          (an (rt/tensorslot-nbytes a)) (bn (rt/tensorslot-nbytes b)))
+      (and (fx> an 0) (fx> bn 0)
+           (if (u64< ap bp) (u64< (u64- bp ap) an) (u64< (u64- ap bp) bn)))))
+
+  ;; Compare one slot against the remaining operands of a bounded-size call.
+  (def- overlaps-any? ((slot rt/TensorSlot) (others (list rt/TensorSlot))) -> bool
+    (and others (or (overlaps? slot (car others)) (overlaps-any? slot (cdr others)))))
+
+  ;; Sampling and beam selection require disjoint buffers, including borrowed windows.
+  (def- distinct? ((slots (list rt/TensorSlot))) -> bool
+    (or (null slots) (and (not (overlaps-any? (car slots) (cdr slots))) (distinct? (cdr slots)))))
+
+  ;; Write a token ID or length to a checked integer output slot.
+  (def- store-id! ((slot rt/TensorSlot) (i i64) (value i64)) -> i64 !ffi
+    (let ((ptr (rt/tensorslot-host-ptr slot)) (dt (rt/tensorslot-dtype slot)))
+      ;; All valid IDs fit i32; -1 padding is stored as UINT32_MAX for u32.
+      (if (or (fx= dt (rt/DT-I32)) (fx= dt (rt/DT-U32)))
+        (ffi-write-i32 ptr (fx* i 4) value)
+        (ffi-write-i64 ptr (fx* i 8) value))
+      0))
+
+  ;; Read wide integers without narrowing until token or length bounds have been checked.
+  (def- load-id ((ptr i64) (dt i64) (i i64)) -> int !ffi
+    (cond
+      ((fx= dt (rt/DT-I32)) (ffi-read-i32 ptr (fx* i 4)))
+      ((fx= dt (rt/DT-U32)) (ffi-read-u32 ptr (fx* i 4)))
+      (t (ffi-read-i64 ptr (fx* i 8)))))
+
+  ;; Widen a checked f32/BF16 logit for comparisons and arithmetic.
+  (def- load-logit ((x rt/TensorSlot) (i i64)) -> f64 !ffi
+    (let ((p (rt/tensorslot-host-ptr x)))
+      (if (fx= (rt/tensorslot-dtype x) (rt/DT-BF16))
+        (bc/bits-to-bf16 (ffi-read-u16 p (fx* i 2)))
+        (ffi-read-f32 p (fx* i 4)))))
+
+  ;; Round a changed logit back into the original storage format.
+  (def- store-logit! ((x rt/TensorSlot) (i i64) (v f64)) -> i64 !ffi
+    (let ((p (rt/tensorslot-host-ptr x)))
+      (if (fx= (rt/tensorslot-dtype x) (rt/DT-BF16))
+        (ffi-write-u16 p (fx* i 2) (bc/bf16-to-bits v))
+        (ffi-write-f32 p (fx* i 4) v))
+      0))
+
+  ;; Read a beam score from a checked f32/f64 slot.
+  (def- load-score ((slot rt/TensorSlot) (i i64)) -> f64 !ffi
+    (let ((ptr (rt/tensorslot-host-ptr slot)))
+      (if (fx= (rt/tensorslot-dtype slot) (rt/DT-F32))
+        (ffi-read-f32 ptr (fx* i 4)) (ffi-read-f64 ptr (fx* i 8)))))
+
+  ;; Round only at the output tensor boundary.
+  (def- store-score! ((slot rt/TensorSlot) (i i64) (value f64)) -> i64 !ffi
+    (let ((ptr (rt/tensorslot-host-ptr slot)))
+      (if (fx= (rt/tensorslot-dtype slot) (rt/DT-F32))
+        (ffi-write-f32 ptr (fx* i 4) value) (ffi-write-f64 ptr (fx* i 8) value))
+      0))
+
+  ;; Match wire argmax: the first NaN outranks every number, and ties keep the first ID.
+  (def- argmax-row ((x rt/TensorSlot) (base i64) (v i64) (i i64) (best i64) (score f64)) -> i64 !ffi
+    (if (or (fx= i v) (not (f64= score score))) best
+      (let ((y (load-logit x (fx+ base i))))
+        (if (or (not (f64= y y)) (f64> y score))
+          (argmax-row x base v (fx+ i 1) i y)
+          (argmax-row x base v (fx+ i 1) best score)))))
+
+  ;; Greedy decoding is also the low-temperature sampling fallback.
+  (def- greedy-rows! ((x rt/TensorSlot) (out rt/TensorSlot) (b i64) (v i64) (row i64)) -> i64 !ffi
+    (if (fx= row b) 0
+      (let ((base (fx* row v)))
+        (store-id! out row (argmax-row x base v 1 0 (load-logit x base)))
+        (greedy-rows! x out b v (fx+ row 1)))))
+
+  ;; Dispatch the standalone greedy verb into a caller-supplied token buffer.
+  (def- greedy ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 4)) (invalid "SAMPLE_GREEDY expects logits out B V")
+      (m/let-ok ((b (rt/arg-i64 args 2 "B")) (v (rt/arg-i64 args 3 "V")) (n (matrix-size b v))
+                 (x (tensor-arg st args 0 "logits" (rt/DT-F32) (rt/DT-BF16) n))
+                 (out (token-arg st args 1 "out" b)))
+        (if (overlaps? x out) (invalid "sampling inputs and outputs must not alias")
+          (rt/ok-val (greedy-rows! x out b v 0))))))
+
+  ;; Divide rather than multiplying by a reciprocal, so 0/subnormal stays zero.
+  (def- scale! ((src i64) (dst i64) (i i64) (n i64) (temp f64)) -> i64 !ffi
+    (if (fx= i n) 0
+      (let ((o (fx* i 4)))
+        (ffi-write-f32 dst o (f64/ (ffi-read-f32 src o) temp))
+        (scale! src dst (fx+ i 1) n temp))))
+
+  ;; Resolve 0 to the input and otherwise check the output capacity and dtype.
+  (def- scale-output ((st rt/RtState) (args (list str)) (x rt/TensorSlot) (n i64)) -> (pair sym any) !ffi
+    (m/let-ok ((h (rt/arg-i64 args 1 "out")))
+      (if (fx= h 0) (rt/ok-val x) (tensor-arg st args 1 "out" (rt/DT-F32) -1 n))))
+
+  ;; Temperature processing permits exact in-place updates, but only for finite T > 0.
+  (def- temperature ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 5)) (invalid "SAMPLE_TEMPERATURE expects logits out B V T")
+      (m/let-ok ((b (rt/arg-i64 args 2 "B")) (v (rt/arg-i64 args 3 "V")) (n (matrix-size b v))
+                 (temp (number-arg args 4 "temperature"))
+                 (x (tensor-arg st args 0 "logits" (rt/DT-F32) -1 n))
+                 (out (scale-output st args x n)))
+        (let ((xp (rt/tensorslot-host-ptr x)) (op (rt/tensorslot-host-ptr out)))
+          (cond
+            ((not (f64> temp 0.0)) (invalid "temperature must be positive"))
+            ((and (not (= xp op)) (overlaps? x out)) (invalid "temperature buffers partially overlap"))
+            (t (rt/ok-val (scale! xp op 0 n temp))))))))
+
+  ;; Ignore legacy padding and out-of-range history IDs, including wide i64 values.
+  (def- token-in-range? ((id int) (v i64)) -> bool (and (>= id 0) (< id v)))
+
+  ;; Count one row's history in reusable, initially zero scratch.
+  (def- count-history! ((counts i64) (hist i64) (dt i64) (i i64) (end i64) (v i64)) -> i64 !ffi
+    (if (fx= i end) 0
+      (let ((id (load-id hist dt i)))
+        (if (token-in-range? id v)
+          (let ((o (fx* (as-fixnum id) 8))) (ffi-write-i64 counts o (fx+ (ffi-read-i64-fx counts o) 1))) 0)
+        (count-history! counts hist dt (fx+ i 1) end v))))
+
+  ;; Reset touched counts as we apply them, so duplicates never reapply a penalty.
+  (def- apply-history! ((counts i64) (hist i64) (dt i64) (i i64) (end i64) (v i64)
+                        (x rt/TensorSlot) (base i64) (rep f64) (pres f64) (freq f64)) -> i64 !ffi
+    (if (fx= i end) 0
+      (let ((id (load-id hist dt i)))
+        (if (token-in-range? id v)
+          (let* ((token (as-fixnum id)) (o (fx* token 8)) (n (ffi-read-i64-fx counts o)))
+            (if (fx= n 0) 0
+              (let* ((j (fx+ base token)) (s (load-logit x j)))
+                (ffi-write-i64 counts o 0)
+                (if (finite? s)
+                  (let ((scaled (if (f64< s 0.0) (f64* s rep) (f64/ s rep))))
+                    (store-logit! x j (f64- scaled (f64+ pres (f64* freq (f64 n)))))) 0)))) 0)
+        (apply-history! counts hist dt (fx+ i 1) end v x base rep pres freq))))
+
+  ;; Process each history independently in O(V + B*H) time and O(V) scratch.
+  (def- penalize-rows! ((counts i64) (x rt/TensorSlot) (hist i64) (dt i64) (b i64) (v i64) (h i64)
+                        (row i64) (rep f64) (pres f64) (freq f64)) -> i64 !ffi
+    (if (fx= row b) 0
+      (let* ((i (fx* row h)) (end (fx+ i h)))
+        (count-history! counts hist dt i end v)
+        (apply-history! counts hist dt i end v x (fx* row v) rep pres freq)
+        (penalize-rows! counts x hist dt b v h (fx+ row 1) rep pres freq))))
+
+  ;; Apply sign-dependent repetition, then presence and frequency, to seen tokens only.
+  (def- repetition ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 8)) (invalid "SAMPLE_REP_PENALTY expects logits history B V H repetition presence frequency")
+      (m/let-ok ((b (rt/arg-i64 args 2 "B")) (v (rt/arg-i64 args 3 "V")) (n (matrix-size b v))
+                 (h (rt/arg-u64 args 4 "H")) (rep (number-arg args 5 "repetition"))
+                 (pres (number-arg args 6 "presence")) (freq (number-arg args 7 "frequency"))
+                 (x (tensor-arg st args 0 "logits" (rt/DT-F32) (rt/DT-BF16) n))
+                 (hist (token-arg st args 1 "history" (rt/shape-numel (list b h)))))
+        (cond
+          ((not (f64> rep 0.0)) (invalid "repetition penalty must be positive"))
+          ((and (fx> h 0) (overlaps? x hist)) (invalid "logits must not overlap history"))
+          ((or (fx= h 0) (and (f64= rep 1.0) (f64= pres 0.0) (f64= freq 0.0))) (rt/ok-val 0))
+          (t (m/let-ok ((counts (rt/rt-host-ws! st (fx* v 8))))
+               (rt/rt-memset counts 0 (fx* v 8))
+               (rt/ok-val (penalize-rows! counts x (rt/tensorslot-host-ptr hist)
+                                          (rt/tensorslot-dtype hist) b v h 0 rep pres freq))))))))
+
+  ;; Read the tie-breaking ID in a 24-byte candidate entry.
+  (def- entry-id ((ws i64) (i i64)) -> i64 !ffi (ffi-read-i64-fx ws (fx* i 24)))
+
+  ;; Read the ordering key, which can differ from the cumulative beam score.
+  (def- entry-key ((ws i64) (i i64)) -> f64 !ffi (ffi-read-f64 ws (fx+ (fx* i 24) 8)))
+
+  ;; Read the cached sampling mass or raw beam score attached to this entry.
+  (def- entry-value ((ws i64) (i i64)) -> f64 !ffi (ffi-read-f64 ws (fx+ (fx* i 24) 16)))
+
+  ;; Store a candidate without allocating per vocabulary item.
+  (def- set-entry! ((ws i64) (i i64) (id i64) (key f64) (value f64)) -> i64 !ffi
+    (let ((off (fx* i 24)))
+      (ffi-write-i64 ws off id)
+      (ffi-write-f64 ws (fx+ off 8) key)
+      (ffi-write-f64 ws (fx+ off 16) value)
+      0))
+
+  ;; Larger scores win; smaller IDs break exact score ties.
+  (def- worse? ((id i64) (key f64) (other i64) (other-key f64)) -> bool
+    (or (f64< key other-key) (and (f64= key other-key) (fx> id other))))
+
+  ;; Compare two heap entries using the same total order as the cutoff.
+  (def- worse-at? ((ws i64) (a i64) (b i64)) -> bool !ffi
+    (worse? (entry-id ws a) (entry-key ws a) (entry-id ws b) (entry-key ws b)))
+
+  ;; Swap complete entries so raw scores and sampling masses stay attached to IDs.
+  (def- swap! ((ws i64) (a i64) (b i64)) -> i64 !ffi
+    (let ((id (entry-id ws a)) (key (entry-key ws a)) (value (entry-value ws a)))
+      (set-entry! ws a (entry-id ws b) (entry-key ws b) (entry-value ws b))
+      (set-entry! ws b id key value)))
+
+  ;; Restore the worst-first heap after appending a candidate.
+  (def- sift-up! ((ws i64) (i i64)) -> i64 !ffi
+    (if (fx= i 0) 0
+      (let ((parent (fxshr (fx- i 1) 1)))
+        (if (worse-at? ws i parent)
+          (progn (swap! ws i parent) (sift-up! ws parent)) 0))))
+
+  ;; Restore the worst-first heap after replacing its root or an internal entry.
+  (def- sift-down! ((ws i64) (n i64) (i i64)) -> i64 !ffi
+    (let ((left (fx+ (fx* i 2) 1)))
+      (if (fx>= left n) 0
+        (let* ((right (fx+ left 1))
+               (child (if (and (fx< right n) (worse-at? ws right left)) right left)))
+          (if (worse-at? ws child i)
+            (progn (swap! ws child i) (sift-down! ws n child)) 0)))))
+
+  ;; Keep only the best cap candidates in O(log cap) per replacement.
+  (def- offer! ((ws i64) (n i64) (cap i64) (id i64) (key f64) (value f64)) -> i64 !ffi
+    (cond
+      ((fx< n cap) (set-entry! ws n id key value) (sift-up! ws n) (fx+ n 1))
+      ((worse? (entry-id ws 0) (entry-key ws 0) id key)
+       (set-entry! ws 0 id key value) (sift-down! ws n 0) n)
+      (t n)))
+
+  ;; Heapify a contiguous untruncated row in linear time, only when ranking is needed.
+  (def- heapify! ((ws i64) (n i64) (i i64)) -> i64 !ffi
+    (if (fx< i 0) 0 (progn (sift-down! ws n i) (heapify! ws n (fx- i 1)))))
+
+  ;; Move worst entries to the end; final ranks are best-first and deterministic.
+  (def- rank! ((ws i64) (n i64)) -> i64 !ffi
+    (if (fx<= n 1) 0
+      (let ((end (fx- n 1))) (swap! ws 0 end) (sift-down! ws end 0) (rank! ws end))))
+
+  ;; Stop at the first live logit; only empty or heavily masked rows need a full scan.
+  (def- live-row? ((x rt/TensorSlot) (i i64) (end i64)) -> bool !ffi
+    (cond
+      ((fx= i end) nil)
+      ((f64> (load-logit x i) (neg-inf)) t)
+      (t (live-row? x (fx+ i 1) end))))
+
+  ;; Validate the entire batch before modifying any sampling output or the step.
+  (def- sample-rows-valid? ((x rt/TensorSlot) (b i64) (v i64) (row i64)) -> bool !ffi
+    (if (fx= row b) t
+      (let ((base (fx* row v)))
+        (if (live-row? x base (fx+ base v)) (sample-rows-valid? x b v (fx+ row 1)) nil))))
+
+  ;; A row with +Inf logits is uniform on those logits, not exp(Inf - Inf).
+  (def- shifted-logit ((s f64) (mx f64) (temp f64)) -> f64
+    (cond
+      ((f64= s mx) 0.0)
+      ((f64= mx (pos-inf)) (neg-inf))
+      (t (f64/ (f64- s mx) temp))))
+
+  ;; Take the top-k by unscaled score to preserve ties even at extreme temperatures.
+  (def- collect! ((ws i64) (x rt/TensorSlot) (base i64) (v i64) (cap i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx= i v) n
+      (let* ((s (load-logit x (fx+ base i)))
+             (next (cond
+                     ((not (f64> s (neg-inf))) n)
+                     ((fx= cap v) (set-entry! ws n i s 0.0) (fx+ n 1))
+                     (t (offer! ws n cap i s 0.0)))))
+        (collect! ws x base v cap (fx+ i 1) next))))
+
+  ;; Cache shifted exponentials once for nucleus selection and the draw.
+  (def- masses! ((ws i64) (n i64) (i i64) (mx f64) (temp f64) (sum f64)) -> f64 !ffi
+    (if (fx= i n) sum
+      (let ((w (math/exp (shifted-logit (entry-key ws i) mx temp))))
+        (ffi-write-f64 ws (fx+ (fx* i 24) 16) w)
+        (masses! ws n (fx+ i 1) mx temp (f64+ sum w)))))
+
+  ;; The nucleus contains the crossing token, including exact CDF threshold ties.
+  (def- nucleus ((ws i64) (n i64) (i i64) (sum f64) (target f64)) -> i64 !ffi
+    (if (or (fx= i n) (and (fx> i 0) (not (f64< sum target)))) i
+      (nucleus ws n (fx+ i 1) (f64+ sum (entry-value ws i)) target)))
+
+  ;; Apply min-p after nucleus, relative to the peak weight (which is exactly one).
+  (def- trim-masses! ((ws i64) (end i64) (i i64) (min-p f64) (sum f64)) -> f64 !ffi
+    (if (fx= i end) sum
+      (let ((w (entry-value ws i)))
+        (if (f64< w min-p)
+          (progn (ffi-write-f64 ws (fx+ (fx* i 24) 16) 0.0) (trim-masses! ws end (fx+ i 1) min-p sum))
+          (trim-masses! ws end (fx+ i 1) min-p (f64+ sum w))))))
+
+  ;; Use a half-open CDF interval, with a last-positive fallback for rounding.
+  (def- draw ((ws i64) (end i64) (i i64) (sum f64) (target f64) (last i64)) -> i64 !ffi
+    (if (fx= i end) last
+      (let* ((w (entry-value ws i)) (next (f64+ sum w)))
+        (if (f64> w 0.0)
+          (if (f64< target next) i (draw ws end (fx+ i 1) next target i))
+          (draw ws end (fx+ i 1) next target last)))))
+
+  ;; Each (seed, step, row) has its own Philox counter; take 53 uniform bits.
+  (def- uniform ((key (pair i64 i64)) (step int) (row i64)) -> f64
+    (let ((words (philox/philox-4x32-10 (list (as-fixnum (u64-and step 4294967295)) (as-fixnum (u64-shr step 32))
+                                             (fxand row 4294967295) (fxshr row 32)) key)))
+      (f64* (f64 (fx+ (fxshl (fxshr (car words) 6) 27) (fxshr (car (cdr words)) 5))) 1.1102230246251565e-16)))
+
+  ;; Both optional output forms are resolved before touching any caller buffer.
+  (struct SampleOutputs (logs any) (probs any) (ids any) (width i64))
+
+  ;; Write the best-first support prefix and legacy zero/-1 padding.
+  (def- write-ranks! ((ws i64) (end i64) (z f64) (outs SampleOutputs) (row i64) (i i64)) -> i64 !ffi
+    (let ((width (sampleoutputs-width outs)))
+      (if (fx= i width) 0
+        (let* ((w (if (fx< i end) (entry-value ws i) 0.0)) (o (fx+ (fx* row width) i)))
+          (store-id! (sampleoutputs-ids outs) o (if (f64> w 0.0) (entry-id ws i) -1))
+          (store-score! (sampleoutputs-probs outs) o (f64/ w z))
+          (write-ranks! ws end z outs row (fx+ i 1))))))
+
+  ;; Sampling policy is shared by all rows; scratch remains bounded by one row.
+  (struct SamplePolicy (cap i64) (p f64) (temp f64) (min-p f64) (seed (pair i64 i64)))
+
+  ;; Collect is heap-ordered for capped top-k and unsorted for an untruncated row.
+  (def- rank-sample! ((ws i64) (cap i64) (v i64) (n i64)) -> i64 !ffi
+    (if (fx= cap v) (heapify! ws n (fx- (fxshr n 1) 1)) 0)
+    (rank! ws n))
+
+  ;; Run one valid row: top-k, nucleus, min-p, then a renormalized multinomial draw.
+  (def- sample-row! ((ws i64) (x rt/TensorSlot) (out rt/TensorSlot) (v i64) (row i64)
+                     (pol SamplePolicy) (outs SampleOutputs) (step int)) -> i64 !ffi
+    (let* ((base (fx* row v)) (cap (samplepolicy-cap pol)) (p (samplepolicy-p pol))
+           (nucleus? (f64< p 1.0)) (n (collect! ws x base v cap 0 0))
+           (min-p (samplepolicy-min-p pol)))
+      ;; The Philox draw follows score order even when there is no nucleus cutoff.
+      (rank-sample! ws cap v n)
+      (let* ((mx (entry-key ws 0))
+             (sum (masses! ws n 0 mx (samplepolicy-temp pol) 0.0))
+             (end (if nucleus? (nucleus ws n 0 0.0 (f64* p sum)) n))
+             (z (if (and (fx= end n) (f64= min-p 0.0)) sum (trim-masses! ws end 0 min-p 0.0)))
+             (chosen (draw ws end 0 0.0 (f64* z (uniform (samplepolicy-seed pol) step row)) 0))
+             (logs (sampleoutputs-logs outs)))
+        (store-id! out row (entry-id ws chosen))
+        (if logs (store-score! logs row (f64- (math/log (entry-value ws chosen)) (math/log z))) 0)
+        (write-ranks! ws end z outs row 0))))
+
+  ;; Sample independent rows using the same immutable decode step.
+  (def- sample-rows! ((ws i64) (x rt/TensorSlot) (out rt/TensorSlot) (b i64) (v i64) (row i64)
+                      (pol SamplePolicy) (outs SampleOutputs) (step int)) -> i64 !ffi
+    (if (fx= row b) 0
+      (progn (sample-row! ws x out v row pol outs step)
+             (sample-rows! ws x out b v (fx+ row 1) pol outs step))))
+
+  ;; Skip required fields already parsed by index to get the option tail.
+  (def- skip-args ((xs (list str)) (n i64)) -> (list str)
+    (if (fx= n 0) xs (skip-args (cdr xs) (fx- n 1))))
+
+  ;; Parse the optional min_p field ahead of the optional output fields.
+  (def- min-option ((xs (list str))) -> (pair sym any)
+    (if (and (not (null xs)) (string-eq-at (car xs) 0 "min_p="))
+      (let ((s (car xs)))
+        (m/let-ok ((p (number-token (sub s 6 (len s)) "min_p" nil))) (rt/ok-val (cons p (cdr xs)))))
+      (rt/ok-val (cons 0.0 xs))))
+
+  ;; Parse the optional sampled-logprob output, disjoint from the legacy probability/ID pair.
+  (def- logs-option ((st rt/RtState) (xs (list str)) (b i64)) -> (pair sym any) !ffi
+    (if (and (not (null xs)) (string-eq-at (car xs) 0 "logprobs="))
+      (let ((s (car xs)))
+        (m/let-ok ((logs (tensor-arg st (list (sub s 9 (len s))) 0 "logprobs" (rt/DT-F32) (rt/DT-F64) b)))
+          (rt/ok-val (cons logs (cdr xs)))))
+      (rt/ok-val (cons nil xs))))
+
+  ;; Legacy ranked outputs use k columns, or 128 in top-p-only mode.
+  (def- ranked-outputs ((st rt/RtState) (tail (list str)) (logs any) (b i64) (k i64) (p f64)) -> (pair sym any) !ffi
+    (cond
+      ((null tail) (rt/ok-val (make-sampleoutputs logs nil nil 0)))
+      ((not (fx= (length tail) 2)) (invalid "expected optional probs and ids together"))
+      ((or (fx> k 128) (and (fx<= k 0) (not (f64< p 1.0))))
+       (invalid "ranked outputs require 1 <= top_k <= 128 or top-p-only sampling"))
+      (t (let* ((w (if (fx> k 0) k 128)) (n (rt/shape-numel (list b w))))
+           (m/let-ok ((probs (tensor-arg st tail 0 "probs" (rt/DT-F32) -1 n))
+                      (ids (token-arg st tail 1 "ids" n)))
+             (rt/ok-val (make-sampleoutputs logs probs ids w)))))))
+
+  ;; Check writable slots are distinct before sampling or advancing the counter.
+  (def- sample-distinct? ((x rt/TensorSlot) (out rt/TensorSlot) (step rt/TensorSlot) (outs SampleOutputs)) -> bool
+    (let* ((logs (sampleoutputs-logs outs)) (probs (sampleoutputs-probs outs))
+           (base (list x out step)) (slots (if probs (cons probs (cons (sampleoutputs-ids outs) base)) base)))
+      (distinct? (if logs (cons logs slots) slots))))
+
+  ;; A stochastic step is consumed once for the whole batch, after all rows succeed.
+  (def- sample-run! ((st rt/RtState) (x rt/TensorSlot) (out rt/TensorSlot) (step rt/TensorSlot)
+                      (b i64) (v i64) (adv bool) (pol SamplePolicy) (outs SampleOutputs)) -> (pair sym any) !ffi
+    (let ((counter (rt/tensorslot-host-ptr step)))
+      (cond
+        ((not (sample-distinct? x out step outs)) (invalid "sampling inputs and outputs must not alias"))
+        ((not (sample-rows-valid? x b v 0)) (invalid "sampling row has no usable logits"))
+        (t (m/let-ok ((ws (rt/rt-host-ws! st (fx* (samplepolicy-cap pol) 24))))
+             (let ((s (ffi-read-u64 counter 0)))
+               (sample-rows! ws x out b v 0 pol outs s)
+               (if adv (ffi-write-u64 counter 0 (u64+ s 1)) 0)
+               (rt/ok-val 0)))))))
+
+  ;; Match the C runtime: compare the reciprocal in f64 after rounding T to f32.
+  (def- greedy-temperature? ((temp f64)) -> bool
+    (or (not (f64> temp 0.0)) (not (f64< (f64/ 1.4426950408889634 temp) 3.4028234663852886e38))))
+
+  ;; A greedy fallback consumes no RNG step and has no ranked probability outputs.
+  (def- topk-greedy! ((x rt/TensorSlot) (out rt/TensorSlot) (b i64) (v i64) (outs SampleOutputs)) -> (pair sym any) !ffi
+    (cond
+      ((or (sampleoutputs-probs outs) (sampleoutputs-logs outs))
+       (invalid "probability outputs require a non-greedy temperature"))
+      ((overlaps? x out) (invalid "sampling inputs and outputs must not alias"))
+      (t (rt/ok-val (greedy-rows! x out b v 0)))))
+
+  ;; Parse legacy top-k/top-p plus the CPU-only min-p and sampled-logprob options.
+  (def- topk-topp ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((b (rt/arg-i64 args 3 "B")) (v (rt/arg-i64 args 4 "V")) (n (matrix-size b v))
+               (k (rt/arg-i64 args 5 "top_k")) (p (top-p-arg args))
+               (temp (number-arg args 7 "temperature")) (seed (seed-arg args))
+               (adv (advance-arg args))
+               (minopt (min-option (skip-args args 10))) (logopt (logs-option st (cdr minopt) b))
+               (outs (ranked-outputs st (cdr logopt) (car logopt) b k p))
+               (x (tensor-arg st args 0 "logits" (rt/DT-F32) (rt/DT-BF16) n))
+               (out (token-arg st args 1 "out" b)))
+      (let ((min-p (car minopt)) (t32 (f32-bits->f64 (f64->f32-bits temp))))
+        (cond
+          ((not (f64> p 0.0)) (invalid "top_p must be positive"))
+          ((or (f64< min-p 0.0) (f64> min-p 1.0)) (invalid "min_p must be in [0, 1]"))
+          ((not (finite? t32)) (invalid "temperature must be finite in f32"))
+          ((greedy-temperature? t32) (topk-greedy! x out b v outs))
+          (t (m/let-ok ((step (tensor-arg st args 2 "step" (rt/DT-I64) (rt/DT-U64) 1)))
+               (let ((cap (if (or (fx<= k 0) (fx>= k v)) v k)))
+                 (sample-run! st x out step b v adv (make-samplepolicy cap p t32 min-p seed) outs))))))))
+
+  ;; For each grammar layout, return width and whether all rows share the same mask.
+  (def- mask-layout ((slot rt/TensorSlot) (b i64)) -> (pair sym any)
+    (let* ((dims (rt/tensorslot-shape slot)) (rank (length dims)))
+      (cond
+        ((fx= rank 1) (rt/ok-val (cons (car dims) t)))
+        ((and (fx= rank 2) (fx= (car dims) b)) (rt/ok-val (cons (car (cdr dims)) nil)))
+        (t (shape-error "expected grammar mask [width] or [B, width]")))))
+
+  ;; Test one LSB-first token bit. Callers never read padding past V.
+  (def- allowed-bit? ((ptr i64) (base i64) (token i64)) -> bool !ffi
+    (let ((w (ffi-read-u32 ptr (fx* (fx+ base (fxshr token 5)) 4))))
+      (not (fx= (fxand w (fxshl 1 (fxand token 31))) 0))))
+
+  ;; Ignore high padding bits in the last mask word, including for all-masked checks.
+  (def- any-bit? ((ptr i64) (base i64) (i i64) (v i64)) -> bool !ffi
+    (and (fx< i v)
+         (let* ((left (fx- v i)) (mask (if (fx>= left 32) 4294967295 (fx- (fxshl 1 left) 1))))
+           (or (not (fx= (fxand (ffi-read-u32 ptr (fx* base 4)) mask) 0))
+               (any-bit? ptr (fx+ base 1) (fx+ i 32) v)))))
+
+  ;; Validate all IDs in a list row and require at least one unpadded entry.
+  (def- list-valid? ((ptr i64) (dt i64) (i i64) (end i64) (v i64) (seen bool)) -> bool !ffi
+    (if (fx= i end) seen
+      (let ((id (load-id ptr dt i)))
+        (cond
+          ((= id -1) (list-valid? ptr dt (fx+ i 1) end v seen))
+          ((token-in-range? id v) (list-valid? ptr dt (fx+ i 1) end v t))
+          (t nil)))))
+
+  ;; Validate every independent mask before modifying any logits in the batch.
+  (def- masks-valid? ((ptr i64) (dt i64) (row i64) (rows i64) (w i64) (v i64) (bits bool)) -> bool !ffi
+    (or (fx= row rows)
+        (let ((base (fx* row w)))
+          (and (if bits (any-bit? ptr base 0 v) (list-valid? ptr dt base (fx+ base w) v nil))
+               (masks-valid? ptr dt (fx+ row 1) rows w v bits)))))
+
+  ;; Convert a validated allow-list to the same packed bit layout as a direct mask.
+  (def- pack-list! ((ws i64) (ptr i64) (dt i64) (i i64) (end i64)) -> i64 !ffi
+    (if (fx= i end) 0
+      (let ((id (load-id ptr dt i)))
+        (if (= id -1) 0
+          (let* ((token (as-fixnum id)) (o (fx* (fxshr token 5) 4)))
+            (ffi-write-i32 ws o (fxor (ffi-read-u32 ws o) (fxshl 1 (fxand token 31))))))
+        (pack-list! ws ptr dt (fx+ i 1) end))))
+
+  ;; Allowed logits are never read or written, preserving all f32 bit patterns.
+  (def- mask-row! ((x i64) (base i64) (mask i64) (m-base i64) (i i64) (v i64)) -> i64 !ffi
+    (if (fx= i v) 0
+      (progn
+        (if (allowed-bit? mask m-base i) 0 (ffi-write-i32 x (fx* (fx+ base i) 4) 4286578688))
+        (mask-row! x base mask m-base (fx+ i 1) v))))
+
+  ;; For allow-lists, repack once per mask row, not once per token lookup.
+  (def- mask-rows! ((x i64) (mask i64) (ws i64) (dt i64) (row i64) (b i64) (v i64)
+                    (w i64) (words i64) (shared bool) (bits bool)) -> i64 !ffi
+    (if (fx= row b) 0
+      (let ((base (if shared 0 (fx* row w))))
+        (if bits (mask-row! x (fx* row v) mask base 0 v)
+          (progn
+            (if (or (not shared) (fx= row 0))
+              (progn (rt/rt-memset ws 0 (fx* words 4)) (pack-list! ws mask dt base (fx+ base w))) 0)
+            (mask-row! x (fx* row v) ws 0 0 v)))
+        (mask-rows! x mask ws dt (fx+ row 1) b v w words shared bits))))
+
+  ;; Apply a checked bitmask or allowed-token list, rejecting empty support atomically.
+  (def- grammar-mask ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 5)) (invalid "SAMPLE_GRAMMAR_MASK expects logits mask B V bitmask|allowed")
+      (m/let-ok ((b (rt/arg-i64 args 2 "B")) (v (rt/arg-i64 args 3 "V")) (n (matrix-size b v))
+                 (mode (rt/arg-str args 4 "mask mode"))
+                 (x (tensor-arg st args 0 "logits" (rt/DT-F32) -1 n))
+                 (mask (rt/arg-tensor st args 1 "mask")) (layout (mask-layout mask b)))
+        (let* ((bits (equal mode "bitmask")) (w (car layout)) (shared (cdr layout))
+               (rows (if shared 1 b)) (words (fxshr (fx+ v 31) 5))
+               (dt (rt/tensorslot-dtype mask)) (ptr (rt/tensorslot-host-ptr mask)))
+          (cond
+            ((not (or bits (equal mode "allowed"))) (invalid "unknown grammar mask mode"))
+            ((and bits (not (fx= w words))) (shape-error "bitmask width must be ceil(V/32)"))
+            (t (m/let-ok ((_slot (host-slot mask (if bits (rt/DT-U32) (rt/DT-I32)) (if bits -1 (rt/DT-I64))
+                                              (rt/shape-numel (list rows w)) "mask")))
+                 (cond
+                   ((overlaps? x mask) (invalid "logits must not overlap the grammar mask"))
+                   ((not (masks-valid? ptr dt 0 rows w v bits))
+                    (invalid "grammar mask has an all-masked row or invalid token ID"))
+                   (t (m/let-ok ((ws (if bits (rt/ok-val 0) (rt/rt-host-ws! st (fx* words 4)))))
+                        (rt/ok-val (mask-rows! (rt/tensorslot-host-ptr x) ptr ws dt 0 b v w words shared bits))))))))))))
+
+  ;; Read a parent length without truncating a large invalid i64 into the valid range.
+  (def- beam-length ((lengths rt/TensorSlot) (i i64)) -> int !ffi
+    (load-id (rt/tensorslot-host-ptr lengths) (rt/tensorslot-dtype lengths) i))
+
+  ;; Stable normalization for beam expansions, skipping masked and NaN logits.
+  (def- row-mass ((x i64) (i i64) (end i64) (mx f64) (sum f64)) -> f64 !ffi
+    (if (fx= i end) sum
+      (let ((s (ffi-read-f32 x (fx* i 4))))
+        (row-mass x (fx+ i 1) end mx
+                  (if (f64> s (neg-inf)) (f64+ sum (math/exp (shifted-logit s mx 1.0))) sum)))))
+
+  ;; Rank negative scores in log space to avoid underflow from large length penalties.
+  ;; Scale both terms by alpha when alpha > 1, to avoid overflow for extreme alpha.
+  (def- beam-key ((score f64) (loglen f64) (alpha f64)) -> f64
+    (cond
+      ((f64= alpha 0.0) score)
+      ((f64= score 0.0) (pos-inf))
+      (t (let ((logscore (math/log (f64- 0.0 score))))
+           (if (f64> alpha 1.0) (f64- loglen (f64/ logscore alpha))
+             (f64- (f64* alpha loglen) logscore))))))
+
+  ;; Stream expansions to the bounded heap; a flattened row/ID gives the tie order.
+  (def- beam-expand! ((ws i64) (x i64) (i i64) (end i64) (n i64) (cap i64) (parent f64)
+                      (mx f64) (logz f64) (loglen f64) (alpha f64)) -> i64 !ffi
+    (if (fx= i end) n
+      (let* ((s (ffi-read-f32 x (fx* i 4)))
+             (next (if (and (f64> s (neg-inf)) (or (not (f64= mx (pos-inf))) (f64= s mx)))
+                     (let ((raw (f64+ parent (f64- (shifted-logit s mx 1.0) logz))))
+                       (offer! ws n cap i (beam-key raw loglen alpha) raw)) n)))
+        (beam-expand! ws x (fx+ i 1) end next cap parent mx logz loglen alpha))))
+
+  ;; Beam logits remain f32. Ignore NaN and -Inf when finding the live row peak.
+  (def- beam-row-max ((x i64) (i i64) (end i64) (best f64)) -> f64 !ffi
+    (if (fx= i end) best
+      (let ((score (ffi-read-f32 x (fx* i 4))))
+        (beam-row-max x (fx+ i 1) end (if (f64> score best) score best)))))
+
+  ;; Masked rows and inactive parents yield no expansions, not NaN scores.
+  (def- beam-collect! ((ws i64) (x i64) (scores rt/TensorSlot) (lengths rt/TensorSlot) (b i64) (v i64)
+                       (row i64) (n i64) (cap i64) (alpha f64)) -> i64 !ffi
+    (if (fx= row b) n
+      (let* ((s (load-score scores row)) (len0 (beam-length lengths row)))
+        (if (or (not (or (f64< s 0.0) (f64= s 0.0))) (< len0 0) (>= len0 1152921504606846975)) -1
+          (let* ((base (fx* row v)) (end (fx+ base v))
+                 (mx (if (f64= s (neg-inf)) (neg-inf) (beam-row-max x base end (neg-inf))))
+                 (next (if (f64= mx (neg-inf)) n
+                         (let ((logz (math/log (row-mass x base end mx 0.0)))
+                               (loglen (if (f64= alpha 0.0) 0.0 (math/log (f64 (fx+ (as-fixnum len0) 1))))))
+                           (beam-expand! ws x base end n cap s mx logz loglen alpha)))))
+            (beam-collect! ws x scores lengths b v (fx+ row 1) next cap alpha))))))
+
+  ;; Failure to fit an i32 next length must not leave partially updated outputs.
+  (def- selected-lengths-fit? ((ws i64) (lengths rt/TensorSlot) (v i64) (i i64) (n i64)) -> bool !ffi
+    (or (fx= i n)
+        (and (< (beam-length lengths (fx/ (entry-id ws i) v)) 2147483647)
+             (selected-lengths-fit? ws lengths v (fx+ i 1) n))))
+
+  ;; Carry unnormalized cumulative scores forward so the next step does not penalize twice.
+  (def- beam-write! ((ws i64) (lengths rt/TensorSlot) (tokens rt/TensorSlot) (parents rt/TensorSlot)
+                     (scores rt/TensorSlot) (next-lengths rt/TensorSlot) (v i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx= i n) 0
+      (let* ((id (entry-id ws i)) (parent (fx/ id v)))
+        (store-id! tokens i (fxmod id v))
+        (store-id! parents i parent)
+        (store-score! scores i (entry-value ws i))
+        (store-id! next-lengths i (fx+ (as-fixnum (beam-length lengths parent)) 1))
+        (beam-write! ws lengths tokens parents scores next-lengths v (fx+ i 1) n))))
+
+  ;; Run one global beam group across B parent rows and return width ranked expansions.
+  (def- beam-step ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 11))
+      (invalid "SAMPLE_BEAM_STEP expects logits scores lengths tokens parents next_scores next_lengths B V width alpha")
+      (m/let-ok ((b (rt/arg-i64 args 7 "B")) (v (rt/arg-i64 args 8 "V")) (n (matrix-size b v))
+                 (width (rt/arg-u64 args 9 "width")) (alpha (number-arg args 10 "length penalty"))
+                 (x (tensor-arg st args 0 "logits" (rt/DT-F32) -1 n))
+                 (scores (tensor-arg st args 1 "scores" (rt/DT-F32) (rt/DT-F64) b))
+                 (lengths (tensor-arg st args 2 "lengths" (rt/DT-I32) (rt/DT-I64) b))
+                 (tokens (tensor-arg st args 3 "tokens" (rt/DT-I32) (rt/DT-I64) width))
+                 (parents (tensor-arg st args 4 "parents" (rt/DT-I32) (rt/DT-I64) width))
+                 (next-scores (tensor-arg st args 5 "next_scores" (rt/DT-F32) (rt/DT-F64) width))
+                 (next-lengths (tensor-arg st args 6 "next_lengths" (rt/DT-I32) (rt/DT-I64) width)))
+        (cond
+          ((or (fx= width 0) (fx> width n) (fx> width 48038396025285290) (f64< alpha 0.0))
+           (invalid "invalid beam width or length penalty"))
+          ((and (fx> b 2147483648) (fx= (rt/tensorslot-dtype parents) (rt/DT-I32)))
+           (shape-error "parent indices exceed i32 range"))
+          ((not (distinct? (list x scores lengths tokens parents next-scores next-lengths)))
+           (invalid "beam inputs and outputs must not alias"))
+          (t (m/let-ok ((ws (rt/rt-host-ws! st (fx* width 24))))
+               (let ((kept (beam-collect! ws (rt/tensorslot-host-ptr x) scores lengths b v 0 0 width alpha)))
+                 (cond
+                   ((fx< kept 0) (invalid "invalid beam score or length"))
+                   ((fx< kept width) (invalid "not enough live beam expansions"))
+                   ((and (fx= (rt/tensorslot-dtype next-lengths) (rt/DT-I32))
+                         (not (selected-lengths-fit? ws lengths v 0 kept))) (invalid "next beam length exceeds i32 range"))
+                   (t (rank! ws kept)
+                      (rt/ok-val (beam-write! ws lengths tokens parents next-scores next-lengths v 0 kept)))))))))))
+
+  ;; Install exact verb names on the immutable registry; callers keep the returned registry.
+  (def register-sampling-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
+    (let* ((r1 (rt/verb-register! reg "SAMPLE_GREEDY" greedy))
+           (r2 (rt/verb-register! r1 "SAMPLE_ARGMAX" greedy))
+           (r3 (rt/verb-register! r2 "SAMPLE_TEMPERATURE" temperature))
+           (r4 (rt/verb-register! r3 "SAMPLE_REP_PENALTY" repetition))
+           (r5 (rt/verb-register! r4 "SAMPLE_TOPK_TOPP" topk-topp))
+           (r6 (rt/verb-register! r5 "SAMPLE_GRAMMAR_MASK" grammar-mask)))
+      (rt/verb-register! r6 "SAMPLE_BEAM_STEP" beam-step))))

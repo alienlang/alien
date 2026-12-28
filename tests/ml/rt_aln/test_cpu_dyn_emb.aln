@@ -1,0 +1,467 @@
+;;; Native integration tests for the CPU dynamic embedding verbs and tensor ABI.
+(import cpu.rt_iface :as rt)
+(import cpu.dyn_emb :as de)
+(import ml.dyn_emb :as ref)
+
+;; Fail the executable immediately, including the failing fixture and observed value.
+(def- same ((label str) (got any) (want any)) -> bool
+  (if (equal got want) t (error (cat label ": got " (str got) ", want " (str want)))))
+
+;; Extract a successful result without treating a returned error as tensor data.
+(def- must ((r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat (rt/rterr-code (cdr r)) ": " (rt/rterr-msg (cdr r))))))
+
+;; Assert the error tag and code before reading an optional exact message.
+(def- rejects ((st rt/RtState) (verb str) (args (list str)) (code str) (msg str)) -> bool !ffi
+  (let ((r (de/dispatch-dyn-emb st verb args)))
+    (same verb (car r) 'err)
+    (same verb (rt/rterr-code (cdr r)) code)
+    (if (equal msg "") t (same verb (rt/rterr-msg (cdr r)) msg))))
+
+;; Stringify handle and numeric tokens just as a runtime client does.
+(def- tokens ((args (list any)) (out (list str))) -> (list str)
+  (if (null args) (reverse out) (tokens (cdr args) (cons (str (car args)) out))))
+
+;; Dispatch a wire request and require a successful result.
+(def- request ((st rt/RtState) (verb str) (args (list any))) -> any !ffi
+  (must (de/dispatch-dyn-emb st verb (tokens args (list)))))
+
+;; Write signed i32 or full-range signed i64 inputs without narrowing to fixnums.
+(def- fill-ints ((p i64) (i i64) (xs (list int)) (wide bool)) -> i64 !ffi
+  (if (null xs) 0
+    (progn
+      (if wide (ffi-write-i64 p (fxshl i 3) (car xs)) (ffi-write-i32 p (fxshl i 2) (car xs)))
+      (fill-ints p (fx+ i 1) (cdr xs) wide))))
+
+;; Build a live input tensor and return its opaque runtime handle.
+(def- ints ((st rt/RtState) (xs (list int)) (wide bool)) -> i64 !ffi
+  (let ((slot (must (rt/rt-tensor-alloc! st (if wide (rt/DT-I64) (rt/DT-I32)) (list (length xs)) nil))))
+    (fill-ints (rt/tensorslot-host-ptr slot) 0 xs wide)
+    (rt/tensorslot-handle slot)))
+
+;; Fill a tensor with numeric f32 lanes or exact BF16 words.
+(def- fill-floats ((p i64) (i i64) (xs (list any)) (bf bool)) -> i64 !ffi
+  (if (null xs) 0
+    (progn
+      (if bf (ffi-write-u16 p (fxshl i 1) (car xs)) (ffi-write-f32 p (fxshl i 2) (car xs)))
+      (fill-floats p (fx+ i 1) (cdr xs) bf))))
+
+;; Build f32 input or a raw BF16 snapshot fixture.
+(def- floats ((st rt/RtState) (xs (list any)) (bf bool)) -> i64 !ffi
+  (let ((slot (must (rt/rt-tensor-alloc! st (if bf (rt/DT-BF16) (rt/DT-F32)) (list (length xs)) nil))))
+    (fill-floats (rt/tensorslot-host-ptr slot) 0 xs bf)
+    (rt/tensorslot-handle slot)))
+
+;; Read back lanes in index order; use signed reads for the full i64 key domain.
+(def- contents ((slot rt/TensorSlot) (i i64) (out (list any))) -> (list any) !ffi
+  (if (fx>= i (rt/tensorslot-numel slot))
+    (reverse out)
+    (let ((p (rt/tensorslot-host-ptr slot)) (dt (rt/tensorslot-dtype slot)))
+      (contents slot (fx+ i 1)
+                (cons (cond ((fx= dt (rt/DT-I64)) (ffi-read-i64 p (fxshl i 3)))
+                            ((fx= dt (rt/DT-BF16)) (ffi-read-u16 p (fxshl i 1)))
+                            (t (ffi-read-f32 p (fxshl i 2)))) out)))))
+
+;; Extract tensor values using the tested result handle, never the input pointer.
+(def- read-tensor ((st rt/RtState) (h i64)) -> (list any) !ffi
+  (contents (must (rt/rt-tensor-get st h)) 0 (list)))
+
+;; Build an embedding table with zero initialization for predictable fixtures.
+(def- table ((st rt/RtState) (cap i64) (dim i64) (pol str)) -> i64 !ffi
+  (request st "DYN_EMB_CREATE" (list cap dim "f32" pol 0 7)))
+
+;; Pool CSR bags and verify the exact output shape separately from flattened lanes.
+(def- pooled ((st rt/RtState) (args (list any)) (shape (list i64))) -> (list any) !ffi
+  (let* ((h (request st "DYN_EMB_LOOKUP" args)) (slot (must (rt/rt-tensor-get st h)))
+         (vals (contents slot 0 (list))))
+    (same "pool dtype" (rt/tensorslot-dtype slot) (rt/DT-F32))
+    (same "pool shape" (rt/tensorslot-shape slot) shape)
+    (must (rt/rt-tensor-free! st h))
+    vals))
+
+;; Inspect a snapshot's live dense slots and release both outputs.
+(def- snapshot ((st rt/RtState) (h i64)) -> (pair (list any) (list any)) !ffi
+  (let* ((p (request st "DYN_EMB_EXPORT" (list h)))
+         (ks (read-tensor st (car p))) (ws (read-tensor st (cdr p))))
+    (must (rt/rt-tensor-free! st (car p)))
+    (must (rt/rt-tensor-free! st (cdr p)))
+    (cons ks ws)))
+
+;; Cover import, overwrite, partial CSR, empty bags, misses and sample weights.
+(def- case-pool ((st rt/RtState)) -> bool !ffi
+  (let* ((h (table st 8 2 "lru"))
+         (keys (ints st (list -7 4 -7) t)) (vals (floats st (list 1.0 2.0 3.0 4.0 5.0 6.0) nil))
+         (ids (ints st (list 999 -7 4 123 4 999) nil)) (offs (ints st (list 1 4 4 5) t))
+         (one (ints st (list 0) nil)) (sw (floats st (list 0.0 2.0 -1.0 300.0 0.5 0.0) nil)))
+    (same "fresh stats" (request st "DYN_EMB_STATS" (list h)) "size=0 cap=8 hits=0 misses=0 inserts=0 evictions=0")
+    (same "fresh snapshot" (snapshot st h) (cons (list) (list)))
+    (same "duplicate insert count" (request st "DYN_EMB_INSERT" (list h keys vals)) 3)
+    (same "last duplicate wins" (snapshot st h) (cons (list -7 4) (list 5.0 6.0 3.0 4.0)))
+    (same "CSR sum" (pooled st (list h ids offs 0 0) (list 3 2)) (list 8.0 10.0 0.0 0.0 3.0 4.0))
+    (same "CSR mean" (pooled st (list h ids offs 1 0) (list 3 2))
+          (list 2.6666667461395264 3.3333334922790527 0.0 0.0 3.0 4.0))
+    (same "weighted sum" (pooled st (list h ids offs 0 0 sw) (list 3 2)) (list 7.0 8.0 0.0 0.0 1.5 2.0))
+    (same "weighted mean" (pooled st (list h ids offs 1 0 sw) (list 3 2))
+          (list 2.3333334922790527 2.6666667461395264 0.0 0.0 1.5 2.0))
+    (same "zero bags" (pooled st (list h ids one 1 1) (list 0 2)) (list))
+    (same "pool stats" (request st "DYN_EMB_STATS" (list h)) "size=2 cap=8 hits=12 misses=4 inserts=2 evictions=0")
+    (same "destroy" (request st "DYN_EMB_DESTROY" (list h)) 0)
+    (rejects st "DYN_EMB_STATS" (list (str h)) "ERR_STALE_HANDLE" "stale DYN_EMB handle")))
+
+;; Generate many keys sharing home bucket 7 at the starting capacity.
+;; These fixed fixtures force wraparound and multiple rehashes, without calling production probing.
+(def- collision-keys () -> (list int)
+  (list 14 15 30 31 46 47 61 62 77 78 93 94 109 110 124 125 140 141 156 157
+        -9223372036854775808 9223372036854775807 0 -1))
+
+;; Generate exact fixture lanes from upload order, independently of hashing/eviction.
+(def- ramp ((i i64) (out (list any))) -> (list any)
+  (if (fx< i 0) out (ramp (fx- i 1) (cons (f64 (fx+ i 1)) out))))
+
+;; Rehash both indexes independently, exercise exact i64 keys, and round-trip snapshots.
+(def- case-grow ((st rt/RtState)) -> bool !ffi
+  (let* ((keys (collision-keys)) (vals (ramp (fx- (length keys) 1) (list)))
+         (kh (ints st keys t)) (wh (floats st vals nil)) (off (ints st (list 0 (length keys)) nil))
+         (h (table st 40 1 "lru")) (copy (table st 40 1 "lfu")))
+    (same "growing insert" (request st "DYN_EMB_IMPORT" (list h kh wh)) (length keys))
+    (same "dense slots after rehash" (snapshot st h) (cons keys vals))
+    (same "resolve all rehashed keys" (pooled st (list h kh off 0 0) (list 1 1)) (list 300.0))
+    (let ((p (request st "DYN_EMB_EXPORT" (list h))))
+      (same "round-trip import" (request st "DYN_EMB_IMPORT" (list copy (car p) (cdr p))) (length keys))
+      (must (rt/rt-tensor-free! st (car p)))
+      (must (rt/rt-tensor-free! st (cdr p)))
+      (same "round-trip order and data" (snapshot st copy) (snapshot st h)))
+    (same "evict oldest three" (request st "DYN_EMB_EVICT" (list h 3)) 3)
+    (same "backshift plus dense compaction" (pooled st (list h kh off 0 0) (list 1 1)) (list 294.0))
+    (same "refill cleared slots" (request st "DYN_EMB_IMPORT" (list h kh wh)) (length keys))
+    (same "resolve restored entries" (pooled st (list h kh off 0 0) (list 1 1)) (list 300.0))
+    (same "evict beyond size" (request st "DYN_EMB_EVICT" (list h "18446744073709551615")) 24)
+    (same "nothing left to evict" (request st "DYN_EMB_EVICT" (list h 2)) 0)
+    (same "empty after eviction" (snapshot st h) (cons (list) (list)))
+    (request st "DYN_EMB_DESTROY" (list h))
+    (same "legacy free alias" (request st "DYN_EMB_FREE" (list copy)) 0)))
+
+;; Differentiate LRU from LFU, including ties and explicit vs automatic eviction.
+(def- eviction-policy ((st rt/RtState) (pol str) (first-victim i64) (survivor i64)) -> bool !ffi
+  (let* ((h (table st 2 1 pol)) (kh (ints st (list 1 2) nil)) (w (floats st (list 10.0 20.0) nil))
+         (ones (ints st (list 1 1 1 2) t)) (touch (ints st (list 0 4) nil))
+         (new (ints st (list 3) nil)) (off (ints st (list 0 1) nil)))
+    (request st "DYN_EMB_INSERT" (list h kh w))
+    (same "priority touches" (pooled st (list h ones touch 0 0) (list 1 1)) (list 50.0))
+    (same "new lookup row" (pooled st (list h new off 0 1) (list 1 1)) (list 0.0))
+    (same "automatic victim" (member first-victim (car (snapshot st h))) nil)
+    (same "policy keeps survivor" (not (null (member survivor (car (snapshot st h))))) t)
+    (same "automatic eviction stats" (request st "DYN_EMB_STATS" (list h)) "size=2 cap=2 hits=4 misses=1 inserts=3 evictions=1")
+    (same "explicit victim count" (request st "DYN_EMB_EVICT" (list h 1)) 1)
+    (same "explicit survivor" (car (snapshot st h)) (list (if (equal pol "lfu") survivor 3)))
+    (same "free policy table" (request st "DYN_EMB_DESTROY" (list h)) 0)))
+
+;; Round each arithmetic operation in the second-step scalar oracle.
+(def- f32 ((v f64)) -> f64 (f32-bits->f64 (f64->f32-bits v)))
+
+;; The second Adagrad step starts with the first step's squared gradient already stored.
+(def- after-second ((w f64) (g f64)) -> f64
+  (let* ((den (f32 (f64+ (f32 (f64sqrt (f64* 2.0 (f64* g g)))) 1.0)))
+         (step (f32 (f64/ 0.5 den))))
+    (f32 (f64- w (f32 (f64* g step))))))
+
+;; Duplicate IDs across bags contribute to one optimizer step; misses stay absent.
+(def- case-adagrad ((st rt/RtState)) -> bool !ffi
+  (let* ((h (table st 5 2 "lru")) (kh (ints st (list -1 2) nil)) (wh (floats st (list 4.0 8.0 16.0 32.0) nil))
+         (ids (ints st (list -1 -1 2 99 -1) t)) (offs (ints st (list 0 3 5) nil))
+         (g (floats st (list 3.0 3.0 2.0 2.0 99.0) nil)) (args (list h g ids offs "0x3fe0000000000000" "1" "0" 1)))
+    (request st "DYN_EMB_INSERT" (list h kh wh))
+    (same "unique active rows" (request st "DYN_EMB_UPDATE_ADAGRAD" args) 2)
+    (same "exact first step" (cdr (snapshot st h)) (list 3.625 7.625 15.75 31.75))
+    (same "legacy update idempotent spelling" (request st "DYN_EMB_BWD_ADAGRAD" args) 2)
+    (same "accumulator persists" (cdr (snapshot st h))
+          (list (after-second 3.625 3.0) (after-second 7.625 3.0) (after-second 15.75 1.0) (after-second 31.75 1.0)))
+    (same "backward doesn't touch lookup telemetry" (request st "DYN_EMB_STATS" (list h))
+          "size=2 cap=5 hits=0 misses=0 inserts=2 evictions=0")
+    (request st "DYN_EMB_IMPORT" (list h kh wh))
+    (request st "DYN_EMB_UPDATE_ADAGRAD" args)
+    (same "overwrite resets accumulator" (cdr (snapshot st h)) (list 3.625 7.625 15.75 31.75))
+    (let ((miss (ints st (list 77 78 79 80 81) nil)))
+      (same "no active rows" (request st "DYN_EMB_UPDATE_ADAGRAD" (list h g miss offs 1 1 0 0)) 0))
+    (same "destroy optimized table" (request st "DYN_EMB_DESTROY" (list h)) 0)))
+
+;; Exercise BF16 storage, weight decay and raw snapshot preservation including NaN bits.
+(def- case-bf16 ((st rt/RtState)) -> bool !ffi
+  (let* ((h (request st "DYN_EMB_CREATE" (list 4 1 "bf16" "lru" 0 "18446744073709551615")))
+         (keys (ints st (list 1 2 3) t)) (w (floats st (list 16384 32768 65473) t))
+         (one (ints st (list 0 1) nil)) (ids (ints st (list 1) nil)) (g (floats st (list 0.0) nil)))
+    (request st "DYN_EMB_IMPORT" (list h keys w))
+    (same "raw BF16 snapshot" (snapshot st h) (cons (list 1 2 3) (list 16384 32768 65473)))
+    (same "BF16 lookup" (pooled st (list h ids one 0 0) (list 1 1)) (list 2.0))
+    (same "coupled decay step" (request st "DYN_EMB_UPDATE_ADAGRAD" (list h g ids one 1 1 1 0)) 1)
+    (same "BF16 decay rounding and untouched bits" (cdr (snapshot st h)) (list 16299 32768 65473))
+    (same "destroy BF16" (request st "DYN_EMB_DESTROY" (list h)) 0)))
+
+;; Check seeded insertion against the independent public Philox row oracle.
+(def- case-seeded ((st rt/RtState)) -> bool !ffi
+  (let* ((h (request st "DYN_EMB_CREATE" (list 1 5 "f32" "lru" "0x3fe0000000000000" 7)))
+         (ids (ints st (list -13 42 -13) t)) (offs (ints st (list 0 1 2 3) nil))
+         (cfg (ref/dyn-emb-config 1 5 'f32 'lru 0.5 7))
+         (a (ref/dyn-emb-init-row cfg -13)) (b (ref/dyn-emb-init-row cfg 42))
+         (aw (list (at a 0) (at a 1) (at a 2) (at a 3) (at a 4)))
+         (bw (list (at b 0) (at b 1) (at b 2) (at b 3) (at b 4))))
+    (same "consume before eviction and reproduce seed" (pooled st (list h ids offs 0 1) (list 3 5)) (append aw bw aw))
+    (same "seeded churn stats" (request st "DYN_EMB_STATS" (list h)) "size=1 cap=1 hits=0 misses=3 inserts=3 evictions=2")
+    (same "destroy seeded" (request st "DYN_EMB_DESTROY" (list h)) 0)))
+
+;; Exercise arity and numeric parsing before handle and shape validation.
+(def- case-parse ((st rt/RtState)) -> bool !ffi
+  (rejects st "OTHER" (list) "ERR_UNKNOWN_VERB" "OTHER")
+  (rejects st "DYN_EMB_CREATE" (list) "ERR_PARSE" "")
+  (rejects st "DYN_EMB_CREATE" (list "1" "2" "unknown" "lru" "0" "7") "ERR_PARSE" "bad DYN_EMB_CREATE args")
+  (rejects st "DYN_EMB_CREATE" (list "1" "2" "f32" "lru" "1out" "7") "ERR_PARSE" "")
+  (rejects st "DYN_EMB_CREATE" (list "1" "2" "f32" "lru" "0xGG" "7") "ERR_PARSE" "")
+  (rejects st "DYN_EMB_CREATE" (list "1" "2" "f32" "lru" "0" "18446744073709551616") "ERR_PARSE" "")
+  (rejects st "DYN_EMB_CREATE" (list "1" "2" "f32" "fifo" "0" "7") "ERR_INVALID_ARG" "")
+  (rejects st "DYN_EMB_CREATE" (list "-1" "2" "f32" "lru" "0" "7") "ERR_INVALID_ARG" "")
+  (rejects st "DYN_EMB_CREATE" (list "1" "65537" "f32" "lru" "0" "7") "ERR_INVALID_ARG" "")
+  (rejects st "DYN_EMB_CREATE" (list "1" "2" "f64" "lru" "0" "7") "ERR_INVALID_ARG" "")
+  (rejects st "DYN_EMB_CREATE" (list "1" "2" "f32" "lru" "nan" "7") "ERR_INVALID_ARG" "")
+  (rejects st "DYN_EMB_CREATE" (list "536870912" "65536" "f32" "lru" "0" "7") "ERR_RANGE" "")
+  (rejects st "DYN_EMB_LOOKUP" (list "0" "0" "0" "2" "0") "ERR_PARSE" "bad DYN_EMB_LOOKUP args")
+  (rejects st "DYN_EMB_LOOKUP" (list "0") "ERR_PARSE" "")
+  (rejects st "DYN_EMB_UPDATE_ADAGRAD" (list "0" "0" "0" "0" "0" "eps" "0" "0") "ERR_PARSE" "")
+  (rejects st "DYN_EMB_UPDATE_ADAGRAD" (list) "ERR_PARSE" "")
+  (rejects st "DYN_EMB_INSERT" (list "0" "x" "0") "ERR_PARSE" "")
+  (rejects st "DYN_EMB_IMPORT" (list "0") "ERR_PARSE" "")
+  (rejects st "DYN_EMB_EXPORT" (list "0" "1") "ERR_PARSE" "")
+  (rejects st "DYN_EMB_DESTROY" (list "-1") "ERR_PARSE" "")
+  (rejects st "DYN_EMB_STATS" (list "18446744073709551616") "ERR_PARSE" "")
+  (rejects st "DYN_EMB_STATS" (list "18446744073709551615") "ERR_STALE_HANDLE" "")
+  (rejects st "DYN_EMB_EVICT" (list "0" "-1") "ERR_PARSE" ""))
+
+;; Check stale tensor handles, dtype/shape failures and validation before mutation.
+(def- case-validation ((st rt/RtState)) -> bool !ffi
+  (let* ((h (str (table st 4 2 "lru"))) (ids (str (ints st (list 1 2) t))) (offs (str (ints st (list 0 2) nil)))
+         (zero (str (ints st (list) t))) (neg (str (ints st (list -1) nil)))
+         (big (str (ints st (list 0 9223372036854775807) t)))
+         (rev (str (ints st (list 0 2 1) nil))) (fst (str (ints st (list 3) t)))
+         (f (str (floats st (list 1.0) nil))) (bf (str (floats st (list 16256 16256) t))))
+    (rejects st "DYN_EMB_LOOKUP" (list h "0" offs "0" "1") "ERR_STALE_HANDLE" "stale DYN_EMB ids/offsets handle")
+    (rejects st "DYN_EMB_LOOKUP" (list h f offs "0" "1") "ERR_INVALID_ARG" "DYN_EMB ids/offsets must be i64 or i32")
+    (rejects st "DYN_EMB_LOOKUP" (list h ids zero "0" "1") "ERR_RANGE" "DYN_EMB offsets must have at least 1 element")
+    (rejects st "DYN_EMB_LOOKUP" (list h ids neg "0" "1") "ERR_RANGE" "DYN_EMB offsets[0] out of range")
+    (rejects st "DYN_EMB_LOOKUP" (list h ids fst "0" "1") "ERR_RANGE" "DYN_EMB offsets[0] out of range")
+    (rejects st "DYN_EMB_LOOKUP" (list h ids big "0" "1") "ERR_RANGE" "DYN_EMB offsets non-monotonic or out of range")
+    (rejects st "DYN_EMB_LOOKUP" (list h ids rev "0" "1") "ERR_RANGE" "DYN_EMB offsets non-monotonic or out of range")
+    (rejects st "DYN_EMB_LOOKUP" (list h ids offs "0" "1" "0") "ERR_STALE_HANDLE" "")
+    (rejects st "DYN_EMB_LOOKUP" (list h ids offs "0" "1" bf) "ERR_INVALID_ARG" "")
+    (rejects st "DYN_EMB_LOOKUP" (list h ids offs "0" "1" f) "ERR_RANGE" "")
+    (rejects st "DYN_EMB_INSERT" (list h "0" f) "ERR_STALE_HANDLE" "")
+    (rejects st "DYN_EMB_IMPORT" (list h ids bf) "ERR_INVALID_ARG" "")
+    (rejects st "DYN_EMB_IMPORT" (list h ids f) "ERR_RANGE" "")
+    (rejects st "DYN_EMB_UPDATE_ADAGRAD" (list h "0" "0" offs "-1" "1" "0" "0") "ERR_STALE_HANDLE" "stale DYN_EMB dout handle")
+    (rejects st "DYN_EMB_UPDATE_ADAGRAD" (list h bf "0" offs "0" "1" "0" "0") "ERR_INVALID_ARG" "invalid DYN_EMB_BWD_ADAGRAD args")
+    (rejects st "DYN_EMB_UPDATE_ADAGRAD" (list h f ids offs "0" "0" "0" "0") "ERR_INVALID_ARG" "invalid DYN_EMB_BWD_ADAGRAD args")
+    (rejects st "DYN_EMB_UPDATE_ADAGRAD" (list h f "0" offs "0" "1e-300" "0" "0") "ERR_INVALID_ARG" "invalid narrowed DYN_EMB_BWD_ADAGRAD args")
+    (rejects st "DYN_EMB_UPDATE_ADAGRAD" (list h f "0" offs "1e40" "1" "0" "0") "ERR_INVALID_ARG" "invalid narrowed DYN_EMB_BWD_ADAGRAD args")
+    (rejects st "DYN_EMB_UPDATE_ADAGRAD" (list h f "0" offs "0" "1" "0" "0") "ERR_STALE_HANDLE" "")
+    (rejects st "DYN_EMB_UPDATE_ADAGRAD" (list h f ids offs "0" "1" "0" "0") "ERR_RANGE" "DYN_EMB_BWD_ADAGRAD dout size mismatch")
+    (let ((other (rt/rt-state-new 1)))
+      (rejects other "DYN_EMB_STATS" (list h) "ERR_STALE_HANDLE" "")
+      (rejects other "DYN_EMB_DESTROY" (list h) "ERR_STALE_HANDLE" "")
+      (rt/rt-state-destroy! other))
+    (same "validation does not mutate stats" (request st "DYN_EMB_STATS" (list h)) "size=0 cap=4 hits=0 misses=0 inserts=0 evictions=0")
+    (request st "DYN_EMB_DESTROY" (list h))
+    (let ((new (table st 4 2 "lru")))
+      (rejects st "DYN_EMB_DESTROY" (list h) "ERR_STALE_HANDLE" "")
+      (same "reused handle slot has new generation" (equal h (str new)) nil)
+      (same "destroy new table" (request st "DYN_EMB_DESTROY" (list new)) 0))))
+
+;; Fill tensor capacity to one free slot to test snapshot allocation rollback.
+(def- fill-slots ((st rt/RtState) (left i64) (last i64)) -> i64 !ffi
+  (if (fx<= left 0) last
+    (let ((slot (must (rt/rt-tensor-alloc! st (rt/DT-I64) (list 0) nil))))
+      (fill-slots st (fx- left 1) (rt/tensorslot-handle slot)))))
+
+;; A failed export frees the first output and a failed lookup cannot populate the table. The table holds one free slot
+;; and a high-water mark (header word +104) at its 1,048,576-slot limit, so the second allocation always fails.
+(def- case-oom ((st rt/RtState)) -> bool !ffi
+  (let* ((h (table st 1 1 "lru")) (ids (ints st (list 17) nil)) (offs (ints st (list 0 1) t))
+         (last (fill-slots st 1 0)) (raw (rt/rtstate-raw st)))
+    (must (rt/rt-tensor-free! st (fill-slots st 1 0)))
+    (let ((used (ffi-read-i64-fx raw 104)))
+      (ffi-write-i64 raw 104 1048576)
+      (rejects st "DYN_EMB_EXPORT" (list (str h)) "ERR_OOM" "tensor table full")
+      (let ((end (fill-slots st 1 0)))
+        (rejects st "DYN_EMB_LOOKUP" (list (str h) (str ids) (str offs) "0" "1") "ERR_OOM" "tensor table full")
+        (same "failed lookup does not mutate" (request st "DYN_EMB_STATS" (list h)) "size=0 cap=1 hits=0 misses=0 inserts=0 evictions=0")
+        (must (rt/rt-tensor-free! st last))
+        (must (rt/rt-tensor-free! st end))
+        (same "allocation succeeds after two slots return" (snapshot st h) (cons (list) (list))))
+      (ffi-write-i64 raw 104 used))
+    (same "destroy after allocation errors" (request st "DYN_EMB_DESTROY" (list h)) 0)))
+
+;; True when bytes i..511 of the header still hold the fill pattern.
+(def- untouched? ((raw int) (i i64)) -> bool !ffi
+  (or (fx>= i 512) (and (fx= (ffi-read-u8 raw i) 90) (untouched? raw (fx+ i 1)))))
+
+;; Table state lives outside the header region that IO modules own (bytes 192..511), so neither can clobber the other.
+(def- case-io-region ((st rt/RtState)) -> bool !ffi
+  (let ((raw (rt/rtstate-raw st)))
+    (rt/rt-memset (ffi-ptr-add raw 192) 90 320)
+    (let ((h (table st 1 1 "lru")))
+      (same "live table survives IO state" (snapshot st h) (cons (list) (list)))
+      (same "teardown beside IO state" (de/teardown-dyn-emb! st) 0)
+      (same "IO region is untouched" (untouched? raw 192) t)
+      (rt/rt-memset (ffi-ptr-add raw 192) 0 320)
+      t)))
+
+;; Create the given number of tiny tables without allocating tensor slots.
+(def- fill-tables ((st rt/RtState) (n i64) (out (list i64))) -> (list i64) !ffi
+  (if (fx= n 0) out (fill-tables st (fx- n 1) (cons (table st 1 1 "lru") out))))
+
+;; Each session can hold 63 tables, independently of the native FFI root count.
+(def- case-session-limit ((st rt/RtState) (reg rt/VerbRegistry)) -> bool (!ffi !dyn)
+  (let* ((hs (fill-tables st 63 (list))) (other (rt/rt-state-new 1)) (other-hs (fill-tables other 63 (list)))
+         (create (list "1" "1" "f32" "lru" "0" "7")))
+    (rejects st "DYN_EMB_CREATE" create "ERR_OOM" "dynamic embedding table limit reached")
+    (rejects other "DYN_EMB_CREATE" create "ERR_OOM" "dynamic embedding table limit reached")
+    (rejects other "DYN_EMB_STATS" (list (str (car hs))) "ERR_STALE_HANDLE" "stale DYN_EMB handle")
+    (request st "DYN_EMB_DESTROY" (list (car hs)))
+    (let ((h (must (rt/verb-dispatch reg st "DYN_EMB_CREATE" create))))
+      (same "replacement has a fresh handle" (= h (car hs)) nil)
+      (same "another live table survives allocation failure" (snapshot st (cadr hs)) (cons (list) (list)))
+      (same "registry teardown" (must (rt/verb-dispatch reg st "DYN_EMB_TEARDOWN_ALL" nil)) 0)
+      (rejects st "DYN_EMB_STATS" (list (str h)) "ERR_STALE_HANDLE" "stale DYN_EMB handle")
+      (rejects st "DYN_EMB_STATS" (list (str (cadr hs))) "ERR_STALE_HANDLE" "stale DYN_EMB handle")
+      (same "other session survives teardown" (snapshot other (car other-hs)) (cons (list) (list)))
+      (same "idempotent teardown" (must (rt/verb-dispatch reg st "DYN_EMB_TEARDOWN_ALL" nil)) 0)
+      (let ((fresh (table st 1 1 "lru")))
+        (same "teardown restores create capacity without reusing handles" (or (= fresh h) (member fresh hs)) nil)))
+    (de/teardown-dyn-emb! other)
+    (rt/rt-state-destroy! other)
+    t))
+
+;; Verify the poison error wins over handler argument validation for every registered name.
+(def- rejects-poisoned-verbs ((st rt/RtState) (verbs (list str))) -> bool !ffi
+  (if (null verbs) t
+    (let ((verb (car verbs)))
+      (if (equal verb "DYN_EMB_TEARDOWN_ALL") t
+        (rejects st verb nil "ERR_SESSION_POISONED" (cat "session poisoned: " verb)))
+      (rejects-poisoned-verbs st (cdr verbs)))))
+
+;; Direct dispatch must not allocate a root or publish table changes once poisoned.
+(def- case-poisoned ((st rt/RtState) (reg rt/VerbRegistry)) -> bool (!ffi !dyn)
+  (let* ((empty (rt/rt-state-new 1)) (create (list "1" "1" "f32" "lru" "0" "7"))
+         (h (table st 1 1 "lru")) (key (ints st (list 7) t))
+         (before (floats st (list 2.0) nil)) (after (floats st (list 9.0) nil)))
+    (request st "DYN_EMB_IMPORT" (list h key before))
+    (rt/rt-set-poisoned! empty)
+    (rejects empty "DYN_EMB_CREATE" create "ERR_SESSION_POISONED" "session poisoned: DYN_EMB_CREATE")
+    (same "poisoned create leaves the root empty" (rt/rt-dyn-emb-root-get empty) 0)
+    (rt/rt-state-destroy! empty)
+    (let* ((root (rt/rt-dyn-emb-root-get st)) (original (ffi-handle-get root)))
+      (rt/rt-set-poisoned! st)
+      (rejects st "DYN_EMB_IMPORT" (tokens (list h key after) nil) "ERR_SESSION_POISONED" "session poisoned: DYN_EMB_IMPORT")
+      (rejects-poisoned-verbs st (rt/verb-names reg))
+      (rejects st "OTHER" nil "ERR_SESSION_POISONED" "session poisoned: OTHER")
+      (same "poison leaves the root token in place" (rt/rt-dyn-emb-root-get st) root)
+      ;; Updates publish a new immutable SessionTables value; the original must still be pinned.
+      (same "poison prevents publishing an update" (eq (ffi-handle-get root) original) t)
+      (same "teardown remains available while poisoned" (request st "DYN_EMB_TEARDOWN_ALL" nil) 0)
+      (same "teardown clears the session root" (rt/rt-dyn-emb-root-get st) 0)
+      (same "teardown releases the old FFI token" (ffi-handle-get root) nil)
+      (same "teardown remains idempotent while poisoned" (request st "DYN_EMB_TEARDOWN_ALL" nil) 0))))
+
+;; Count available thread-local FFI handles by borrowing all of them, then returning them.
+(def- free-handle-count () -> i64 !ffi
+  (let ((h (ffi-handle-new 1)))
+    (if (fx= h 0) 0
+      (let ((remaining (free-handle-count)))
+        (ffi-handle-free h)
+        (fx+ remaining 1)))))
+
+;; Leave populated rows and their input tensors live for rt-state-destroy! alone.
+(def- churn-sessions ((left i64)) -> bool !ffi
+  (if (fx= left 0) t
+    (let* ((st (rt/rt-state-new 1)) (h (table st 4 2 "lru"))
+           (keys (ints st (list left -1) t)) (weights (floats st (list 1.0 2.0 3.0 4.0) nil)))
+      (same "churn inserts two rows" (request st "DYN_EMB_INSERT" (list h keys weights)) 2)
+      (let ((root (rt/rt-dyn-emb-root-get st)))
+        (same "churn root is live before automatic teardown" (ffi-handle-valid-p root) 1)
+        (rt/rt-state-destroy! st)
+        (same "automatic teardown releases the root" (ffi-handle-valid-p root) 0))
+      (churn-sessions (fx- left 1)))))
+
+;; Verify that no root or temporary handle consumes capacity across 200 sessions.
+(def- case-session-churn () -> bool !ffi
+  (let ((before (free-handle-count)))
+    (same "FFI handle capacity is nonzero" (fx> before 0) t)
+    (churn-sessions 200)
+    (same "200 automatic teardowns leak no FFI handles" (free-handle-count) before)))
+
+;; Wrappers of one raw state must share the same root, tables, and later writes.
+(def- case-session-wrappers ((st rt/RtState)) -> bool !ffi
+  (let* ((a (table st 2 1 "lru")) (keys (ints st (list 7) t))
+         (w1 (floats st (list 1.25) nil)) (w2 (floats st (list -2.5) nil))
+         (root (rt/rt-dyn-emb-root-get st))
+         (other (rt/make-rtstate (rt/rtstate-raw st))))
+    (same "first wrapper inserts its row" (request st "DYN_EMB_INSERT" (list a keys w1)) 1)
+    (let ((b (table other 5 1 "lfu")))
+      (same "second wrapper reuses the original byte-184 root" (rt/rt-dyn-emb-root-get other) root)
+      (same "second wrapper inserts its row" (request other "DYN_EMB_INSERT" (list b keys w2)) 1)
+      (same "first table via first wrapper" (snapshot st a) (cons (list 7) (list 1.25)))
+      (same "first table via second wrapper" (snapshot other a) (cons (list 7) (list 1.25)))
+      (same "second table via first wrapper" (snapshot st b) (cons (list 7) (list -2.5)))
+      (same "second table via second wrapper" (snapshot other b) (cons (list 7) (list -2.5)))
+      (same "second wrapper can update the first table" (request other "DYN_EMB_INSERT" (list a keys w2)) 1)
+      (same "first wrapper sees update" (snapshot st a) (cons (list 7) (list -2.5))))))
+
+;; Flip only the frozen adapter's documented backend flag; no CUDA tensor is allocated.
+(def- case-cuda ((st rt/RtState)) -> bool !ffi
+  (let* ((h (str (table st 1 1 "lru"))) (raw (rt/rtstate-raw st)))
+    (ffi-write-i64 raw 32 1)
+    (rejects st "DYN_EMB_CREATE" (list "1" "1" "f32" "lru" "0" "7") "ERR_INVALID_ARG" "DYN_EMB_CREATE not supported on CUDA backend")
+    (rejects st "DYN_EMB_EXPORT" (list h) "ERR_INVALID_ARG" "invalid DYN_EMB_EXPORT args")
+    (ffi-write-i64 raw 32 0)
+    (same "destroy after backend guard" (request st "DYN_EMB_DESTROY" (list h)) 0)))
+
+;; Build a constant oracle row for a shape spanning full reductions and a tail.
+(def- repeat-lane ((n i64) (v f64) (out (list any))) -> (list any)
+  (if (fx= n 0) out (repeat-lane (fx- n 1) v (cons v out))))
+
+;; Two full 16-lane reduction blocks and a tail must combine before the step.
+(def- case-wide ((st rt/RtState)) -> bool !ffi
+  (let* ((dim 33) (h (table st 1 dim "lfu")) (ids (ints st (list 0) t)) (offs (ints st (list 0 1) nil))
+         (w (floats st (repeat-lane dim 2.0 (list)) nil)) (g (floats st (repeat-lane dim 3.0 (list)) nil)))
+    (request st "DYN_EMB_INSERT" (list h ids w))
+    (same "wide row update count" (request st "DYN_EMB_UPDATE_ADAGRAD" (list h g ids offs 0.5 1 0 0)) 1)
+    (same "wide row update" (cdr (snapshot st h)) (repeat-lane dim 1.625 (list)))
+    (same "destroy wide table" (request st "DYN_EMB_DESTROY" (list h)) 0)))
+
+;; Run a fixture with independent slots, handles, and ownership.
+(defmacro with-state (fixture &rest args)
+  `(let ((st# (rt/rt-state-new 1)))
+     (,fixture st# ,@args)
+     (de/teardown-dyn-emb! st#)
+     (rt/rt-state-destroy! st#)))
+
+;; Entrypoint used by the native linked CPU runtime test command.
+(def main () -> i64 (!ffi !dyn !io)
+  (with-state case-pool)
+  (with-state case-grow)
+  (with-state eviction-policy "lru" 1 2)
+  (with-state eviction-policy "lfu" 2 1)
+  (with-state case-adagrad)
+  (with-state case-bf16)
+  (with-state case-seeded)
+  (with-state case-parse)
+  (with-state case-validation)
+  (with-state case-oom)
+  (with-state case-io-region)
+  (let ((reg (de/register-dyn-emb-verbs! (rt/verb-registry-new))))
+    (same "registered dynamic embedding verbs and aliases" (length (rt/verb-names reg)) 12)
+    (with-state case-session-limit reg)
+    (with-state case-poisoned reg))
+  (case-session-churn)
+  (with-state case-cuda)
+  (with-state case-wide)
+  (with-state case-session-wrappers)
+  (print "PASS cpu.dyn_emb: 16 fixtures; 200 automatic session teardowns, 0 leaked FFI handles")
+  0)

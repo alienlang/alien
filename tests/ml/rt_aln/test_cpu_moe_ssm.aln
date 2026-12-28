@@ -1,0 +1,506 @@
+;;; Standalone native regression suite for the CPU MoE, SSM, and paged KV verbs.
+;;; Link with --lib-dir lib --lib-dir ext/ml/rt_aln --link-lib dl --link-lib pthread --link-lib m.
+(import cpu.rt_iface :as rt)
+(import cpu.moe_ssm :as ops)
+(import ml.bin_codec :as bc)
+(import ml.math_pure :as math)
+
+;; Fail the executable with the identity of the violated invariant.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "CPU MoE/SSM: " label))))
+
+;; Stop on failed setup or unexpected structured dispatch error.
+(def- must ((r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r)
+    (error (cat (rt/rterr-code (cdr r)) ": " (rt/rterr-msg (cdr r))))))
+
+;; Convert handles and integer dimensions to wire tokens.
+(def- tokens ((xs (list i64))) -> (list str)
+  (if (null xs) nil (cons (str (car xs)) (tokens (cdr xs)))))
+
+;; Dispatch through the public registry rather than using implementation internals.
+(def- call! ((reg rt/VerbRegistry) (st rt/RtState) (verb str) (xs (list i64))) -> any (!ffi !dyn)
+  (must (rt/verb-dispatch reg st verb (tokens xs))))
+
+;; Verify both the error code and a specific diagnostic fragment.
+(def- rejects ((r (pair sym any)) (code str) (msg str)) -> bool
+  (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) code)
+       (fx>= (string-find (rt/rterr-msg (cdr r)) msg 0) 0)))
+
+;; Resolve a live handle for test fixture reads/writes.
+(def- slot ((st rt/RtState) (h i64)) -> rt/TensorSlot !ffi
+  (must (rt/rt-tensor-get st h)))
+
+;; Allocate a zero-initialized test tensor.
+(def- alloc ((st rt/RtState) (dt i64) (sh (list i64))) -> i64 !ffi
+  (rt/tensorslot-handle (must (rt/rt-tensor-alloc! st dt sh nil))))
+
+;; Fill contiguous floating values in the tensor's storage dtype.
+(def- fill-f! ((p i64) (dt i64) (i i64) (xs (list f64))) -> i64 !ffi
+  (if (null xs) 0
+    (progn
+      (cond
+        ((fx= dt (rt/DT-BF16)) (ffi-write-u16 p (fx* i 2) (bc/bf16-to-bits (car xs))))
+        ((fx= dt (rt/DT-F32)) (ffi-write-f32 p (fx* i 4) (car xs)))
+        (t (ffi-write-f64 p (fx* i 8) (car xs))))
+      (fill-f! p dt (fx+ i 1) (cdr xs)))))
+
+;; Fill a fixture with an explicit integer sequence.
+(def- fill-i! ((p i64) (i i64) (xs (list i64))) -> i64 !ffi
+  (if (null xs) 0
+    (progn (ffi-write-i32 p (fx* i 4) (car xs)) (fill-i! p (fx+ i 1) (cdr xs)))))
+
+;; Write floating fixtures and guard their extent.
+(def- write-f! ((st rt/RtState) (h i64) (data (list f64))) -> i64 !ffi
+  (let ((s (slot st h)))
+    (check "float fixture length" (fx= (length data) (rt/tensorslot-numel s)))
+    (fill-f! (rt/tensorslot-host-ptr s) (rt/tensorslot-dtype s) 0 data)))
+
+;; Write integer fixtures and guard their extent.
+(def- write-i! ((st rt/RtState) (h i64) (data (list i64))) -> i64 !ffi
+  (let ((s (slot st h)))
+    (check "index fixture length" (fx= (length data) (rt/tensorslot-numel s)))
+    (fill-i! (rt/tensorslot-host-ptr s) 0 data)))
+
+;; Allocate and upload a floating fixture.
+(def- ft ((st rt/RtState) (dt i64) (sh (list i64)) (data (list f64))) -> i64 !ffi
+  (let ((h (alloc st dt sh))) (write-f! st h data) h))
+
+;; Allocate and upload an i32 fixture.
+(def- it ((st rt/RtState) (sh (list i64)) (data (list i64))) -> i64 !ffi
+  (let ((h (alloc st (rt/DT-I32) sh))) (write-i! st h data) h))
+
+;; Read the stored float; test oracles never read implementation scratch.
+(def- at-f ((s rt/TensorSlot) (i i64)) -> f64 !ffi
+  (let ((p (rt/tensorslot-host-ptr s)) (dt (rt/tensorslot-dtype s)))
+    (cond
+      ((fx= dt (rt/DT-BF16)) (bc/bits-to-bf16 (ffi-read-u16 p (fx* i 2))))
+      ((fx= dt (rt/DT-F32)) (ffi-read-f32 p (fx* i 4)))
+      (t (ffi-read-f64 p (fx* i 8))))))
+
+;; Compare against the destination rounding, with exact checks when tolerance is zero.
+(def- close? ((got f64) (want f64) (eps f64)) -> bool
+  (or (f64= got want) (and (f64< (f64- got want) eps) (f64< (f64- want got) eps))))
+
+;; Narrow an expected floating result to f32 only at its storage boundary.
+(def- stored ((dt i64) (v f64)) -> f64
+  (if (fx= dt (rt/DT-F32)) (f32-bits->f64 (f64->f32-bits v)) v))
+
+;; Allow a small margin for f32 input/state rounding and f64 transcendental evaluation.
+(def- tolerance ((dt i64)) -> f64 (if (fx= dt (rt/DT-F32)) 0.000002 0.000000000001))
+
+;; Check every floating element with its index in failure output.
+(def- check-f-loop ((s rt/TensorSlot) (i i64) (xs (list f64)) (eps f64) (name str)) -> bool !ffi
+  (if (null xs) t
+    (let ((got (at-f s i)) (want (stored (rt/tensorslot-dtype s) (car xs))))
+      (check (cat name " element " (str i) ": got " (str got) ", want " (str want)) (close? got want eps))
+      (check-f-loop s (fx+ i 1) (cdr xs) eps name))))
+
+;; Check float output shape and all data.
+(def- check-f ((st rt/RtState) (h i64) (sh (list i64)) (xs (list f64)) (eps f64) (name str)) -> bool !ffi
+  (let ((s (slot st h)))
+    (check (cat name " shape/length") (and (equal sh (rt/tensorslot-shape s)) (fx= (length xs) (rt/tensorslot-numel s))))
+    (check-f-loop s 0 xs eps name)))
+
+;; Require exact stable expert IDs, counts, offsets and permutations.
+(def- check-i-loop ((p i64) (i i64) (xs (list i64)) (name str)) -> bool !ffi
+  (if (null xs) t
+    (progn
+      (check (cat name " index " (str i)) (fx= (ffi-read-i32 p (fx* i 4)) (car xs)))
+      (check-i-loop p (fx+ i 1) (cdr xs) name))))
+
+;; Check i32 metadata and contents without coercing dtype.
+(def- check-i ((st rt/RtState) (h i64) (sh (list i64)) (xs (list i64)) (name str)) -> bool !ffi
+  (let ((s (slot st h)))
+    (check (cat name " dtype/shape") (and (equal sh (rt/tensorslot-shape s)) (fx= (rt/tensorslot-dtype s) (rt/DT-I32))
+                                          (fx= (length xs) (rt/tensorslot-numel s))))
+    (check-i-loop (rt/tensorslot-host-ptr s) 0 xs name)))
+
+;; Decode ordered result handles from the public gate payload.
+(def- gate! ((reg rt/VerbRegistry) (st rt/RtState) (x i64) (k i64) (mode str) (renorm str)) -> (list i64) (!ffi !dyn)
+  (let ((hs (must (rt/verb-dispatch reg st "MOE_TOPK_GATE" (list (str x) (str k) mode renorm)))))
+    (check "gate returned seven handles" (fx= (length hs) 7))
+    hs))
+
+;; Switch-style loss for the fixture route fractions [1/2, 1/4, 1/4].
+(def- aux-fixture ((p00 f64) (p10 f64) (p01 f64) (p11 f64) (p02 f64) (p12 f64)) -> f64
+  (f64* 3.0 (f64+ (f64* 0.25 (f64+ p00 p10)) (f64* 0.125 (f64+ (f64+ p01 p11) (f64+ p02 p12))))))
+
+;; Exercise both gate modes and both renorm settings, with independent closed-form scores.
+(def- test-gate ((reg rt/VerbRegistry) (st rt/RtState) (dt i64)) -> (list i64) (!ffi !dyn)
+  (let* ((log2 0.6931471805599453) (x (ft st dt (list 2 3) (list 0.0 0.0 -0.6931471805599453 0.0 -0.6931471805599453 log2)))
+         (sm (gate! reg st x 2 "softmax" "0")) (smr (gate! reg st x 2 "softmax" "1"))
+         (sg (gate! reg st x 2 "sigmoid" "0")) (sgr (gate! reg st x 2 "sigmoid" "1"))
+         (eps (tolerance dt)) (third (f64/ 1.0 3.0)) (two-thirds (f64/ 2.0 3.0))
+         (seventh (f64/ 1.0 7.0)) (two-sevenths (f64/ 2.0 7.0)) (four-sevenths (f64/ 4.0 7.0)))
+    (check-i st (nth 0 sm) (list 2 2) (list 0 1 2 0) "top-k order and tie")
+    (check-i st (nth 0 sg) (list 2 2) (list 0 1 2 0) "sigmoid order and tie")
+    (check-i st (nth 3 sm) (list 3) (list 2 1 1) "histogram")
+    (check-i st (nth 4 sm) (list 4) (list 0 2 3 4) "offsets")
+    (check-i st (nth 5 sm) (list 2 2) (list 0 2 3 1) "stable mapping")
+    (check-f st (nth 1 sm) (list 2 2) (list 0.4 0.4 four-sevenths two-sevenths) eps "softmax top-k")
+    (check-f st (nth 1 smr) (list 2 2) (list 0.5 0.5 two-thirds third) eps "softmax renorm")
+    (check-f st (nth 2 sm) (list 2 3) (list 0.4 0.4 0.2 two-sevenths seventh four-sevenths) eps "softmax scores")
+    (check-f st (nth 1 sg) (list 2 2) (list 0.5 0.5 two-thirds 0.5) eps "sigmoid top-k")
+    (check-f st (nth 1 sgr) (list 2 2) (list 0.5 0.5 (f64/ 4.0 7.0) (f64/ 3.0 7.0)) eps "sigmoid renorm")
+    (check-f st (nth 2 sg) (list 2 3) (list 0.5 0.5 third 0.5 third two-thirds) eps "sigmoid scores")
+    (check-f st (nth 6 sm) (list 1) (list (aux-fixture 0.4 two-sevenths 0.4 seventh 0.2 four-sevenths)) eps "softmax aux")
+    (check-f st (nth 6 sg) (list 1) (list (aux-fixture 0.5 0.5 0.5 third third two-thirds)) eps "sigmoid aux")
+    (check "renorm does not change auxiliary loss"
+           (and (f64= (at-f (slot st (nth 6 sm)) 0) (at-f (slot st (nth 6 smr)) 0))
+                (f64= (at-f (slot st (nth 6 sg)) 0) (at-f (slot st (nth 6 sgr)) 0))))
+    smr))
+
+;; Cover empty batches, sigmoid underflow, and stable ranking through saturation.
+(def- test-gate-edges ((reg rt/VerbRegistry) (st rt/RtState)) -> bool (!ffi !dyn)
+  (let* ((dt (rt/DT-F64)) (empty (alloc st dt (list 0 3))) (r (gate! reg st empty 2 "softmax" "1"))
+         (x (ft st dt (list 2 2) (list -1001.0 -1000.0 750.0 800.0))) (extreme (gate! reg st x 2 "sigmoid" "1")))
+    (check-i st (nth 0 r) (list 0 2) nil "empty routes")
+    (check-i st (nth 4 r) (list 4) (list 0 0 0 0) "empty offsets")
+    (check-f st (nth 6 r) (list 1) (list 0.0) 0.0 "empty aux")
+    (check-i st (nth 0 extreme) (list 2 2) (list 1 0 1 0) "rank logits despite score underflow/saturation")
+    (check-f st (nth 1 extreme) (list 2 2) (list 0.7310585786300049 0.2689414213699951 0.5 0.5) 0.000000000001 "stable sigmoid renorm")))
+
+;; A billion experts and zero routes must not allocate or populate any workspace.
+(def- test-gate-wide-empty ((reg rt/VerbRegistry) (st rt/RtState)) -> bool (!ffi !dyn)
+  (let* ((x (alloc st (rt/DT-F32) (list 0 1000000000))) (raw (rt/rtstate-raw st))
+         (cap (ffi-read-i64-fx raw 56)) (rs (gate! reg st x 1 "softmax" "0"))
+         (offsets (slot st (nth 4 rs))))
+    (check "wide empty route ids" (fx= (rt/tensorslot-numel (slot st (car rs))) 0))
+    (check-f st (nth 2 rs) (list 0 1000000000) nil 0.0 "wide empty scores")
+    (check "empty expert offsets retain their shape and are zero"
+           (and (equal (rt/tensorslot-shape offsets) (list 1000000001))
+                (fx= (ffi-read-i32 (rt/tensorslot-host-ptr offsets) 4000000000) 0)))
+    (check "wide empty gate does not allocate scratch" (fx= (ffi-read-i64-fx raw 56) cap))))
+
+;; A dense two-channel dot, deliberately independent of the grouped kernel.
+(def- dot2 ((a f64) (b f64) (x f64) (y f64)) -> f64 (f64+ (f64* a x) (f64* b y)))
+
+;; Dense two-hidden-unit SwiGLU for one token/expert, with no sorted routing layout.
+(def- dense-expert ((x f64) (y f64) (gu rt/TensorSlot) (down rt/TensorSlot) (e i64) (channel i64)) -> f64 !ffi
+  (let* ((p (fx* e 8)) (d (fx+ (fx* e 4) (fx* channel 2)))
+         (g0 (dot2 x y (at-f gu p) (at-f gu (fx+ p 1))))
+         (g1 (dot2 x y (at-f gu (fx+ p 2)) (at-f gu (fx+ p 3))))
+         (u0 (dot2 x y (at-f gu (fx+ p 4)) (at-f gu (fx+ p 5))))
+         (u1 (dot2 x y (at-f gu (fx+ p 6)) (at-f gu (fx+ p 7))))
+         (s0 (f64/ g0 (f64+ 1.0 (math/exp (f64- 0.0 g0)))))
+         (s1 (f64/ g1 (f64+ 1.0 (math/exp (f64- 0.0 g1))))))
+    (dot2 (f64* s0 u0) (f64* s1 u1) (at-f down d) (at-f down (fx+ d 1)))))
+
+;; Compute a dense reference result directly in token order.
+(def- dense-mix ((x f64) (y f64) (gu rt/TensorSlot) (down rt/TensorSlot) (e0 i64) (e1 i64)
+                 (w0 f64) (w1 f64) (j i64)) -> f64 !ffi
+  (dot2 w0 w1 (dense-expert x y gu down e0 j) (dense-expert x y gu down e1 j)))
+
+;; Validate the full expert execution independently of scatter/combine checks.
+(def- test-experts ((reg rt/VerbRegistry) (st rt/RtState) (dt i64) (hs (list i64))) -> bool (!ffi !dyn)
+  (let* ((eps (tolerance dt)) (x (ft st dt (list 2 2) (list 1.0 2.0 -1.0 0.5)))
+         (gu (ft st dt (list 3 4 2) (list 1.0 0.0 0.0 -1.0 2.0 0.5 -1.0 2.0
+                                           -2.0 1.0 0.5 0.25 1.0 1.0 3.0 -1.0
+                                           0.25 2.0 1.0 1.0 1.5 -1.0 2.0 3.0)))
+         (dn (ft st dt (list 3 2 2) (list 2.0 -1.0 0.5 3.0 1.0 0.25 -2.0 2.0 0.25 4.0 1.0 -2.0)))
+         (w (nth 1 hs)) (m (nth 5 hs)) (off (nth 4 hs))
+         (sorted (call! reg st "MOE_SCATTER_TOKENS" (list x m)))
+         (combined (call! reg st "MOE_COMBINE_EXPERTS" (list sorted m w)))
+         (out (call! reg st "MOE_SWIGLU_EXPERTS" (list sorted off gu dn m w)))
+         (g (slot st gu)) (d (slot st dn)) (p2 (at-f (slot st w) 2)) (p3 (at-f (slot st w) 3)))
+    (check-f st sorted (list 4 2) (list 1.0 2.0 -1.0 0.5 1.0 2.0 -1.0 0.5) 0.0 "expert-grouped token scatter")
+    (check-f st combined (list 2 2) (list 1.0 2.0 -1.0 0.5) eps "scatter/combine round trip")
+    (check-f st out (list 2 2) (list (dense-mix 1.0 2.0 g d 0 1 0.5 0.5 0) (dense-mix 1.0 2.0 g d 0 1 0.5 0.5 1)
+                                     (dense-mix -1.0 0.5 g d 2 0 p2 p3 0) (dense-mix -1.0 0.5 g d 2 0 p2 p3 1)) eps "dense expert oracle")
+    (let ((dup (it st (list 2 2) (list 0 0 1 2))) (bad (it st (list 4) (list 0 2 1 4))))
+      (check "scatter rejects duplicate destinations"
+             (rejects (rt/verb-dispatch reg st "MOE_SCATTER_TOKENS" (tokens (list x dup))) "ERR_INVALID_ARG" "permutation"))
+      (check "SwiGLU rejects nonmonotone offsets"
+             (rejects (rt/verb-dispatch reg st "MOE_SWIGLU_EXPERTS" (tokens (list sorted bad gu dn m w))) "ERR_INVALID_ARG" "offsets")))))
+
+;; Close the recurrence analytically for three update steps with constant decay c.
+(def- unroll ((step i64) (z f64) (u f64) (v f64) (w f64) (c f64)) -> f64
+  (cond ((fx= step 1) (f64+ (f64* c z) u))
+        ((fx= step 2) (f64+ (f64+ (f64* (f64* c c) z) (f64* c u)) v))
+        (t (f64+ (f64+ (f64* (f64* (f64* c c) c) z) (f64* (f64* c c) u)) (f64+ (f64* c v) w)))))
+
+;; Reference state for one [B,H,P,N] cell without carrying a mutable state between steps.
+(def- mamba-ref ((step i64) (i i64)) -> f64
+  (let* ((lane (fx/ i 2))
+         (from-second (fx>= lane 4))
+         (state-axis (fxmod i 2))
+         (h (fxmod (fx/ lane 2) 2))
+         (dt (if (fx= h 0) 0.5 1.0))
+         (decay (math/exp (f64* dt (if (fx= h 0) -1.0 -2.0))))
+         (bv
+           (cond
+             (from-second (if (fx= state-axis 0) 0.5 -1.0))
+             ((fx= state-axis 0) 1.0)
+             (t 2.0)))
+         (x (f64 (fx- lane 3)))
+         (mul (f64* dt bv)))
+    (unroll step (f64* 0.125 (f64 i)) (f64* mul x) (f64* mul (f64+ x 1.0)) (f64* mul (f64- x 1.0)) decay)))
+
+;; Enumerate every state cell in storage order.
+(def- mamba-expected-state ((step i64) (i i64)) -> (list f64)
+  (if (fx= i 16) nil (cons (mamba-ref step i) (mamba-expected-state step (fx+ i 1)))))
+
+;; Independent C-state projection and D skip for each lane.
+(def- mamba-expected-y ((step i64) (i i64)) -> (list f64)
+  (if (fx= i 8) nil
+    (let* ((s (fx* i 2)) (a (if (fx< i 4) 2.0 -1.0)) (b (if (fx< i 4) -1.0 0.5))
+           (skip (if (fx< (fxmod i 4) 2) 0.25 -0.5))
+           (x (f64 (fx+ (fx- i 3) (if (fx= step 1) 0 (if (fx= step 2) 1 -1)))))
+           (y (f64+ (dot2 a b (mamba-ref step s) (mamba-ref step (fx+ s 1))) (f64* skip x))))
+      (cons y (mamba-expected-y step (fx+ i 1))))))
+
+;; Generate the changing input for a given timestep.
+(def- sequence ((i i64) (n i64) (scale f64) (bias f64)) -> (list f64)
+  (if (fx= i n) nil (cons (f64+ (f64* scale (f64 i)) bias) (sequence (fx+ i 1) n scale bias))))
+
+;; Run all Mamba2 steps through dispatch, checking both the state and readout each time.
+(def- mamba-steps ((reg rt/VerbRegistry) (st rt/RtState) (dt i64) (args (list i64)) (step i64)) -> bool (!ffi !dyn)
+  (if (fx= step 4)
+    t
+    (progn
+      (write-f! st
+        (car args)
+        (sequence 0
+          8
+          1.0
+          (cond
+            ((fx= step 1) -3.0)
+            ((fx= step 2) -2.0)
+            (t -4.0))))
+      (let ((y (call! reg st "SSM_MAMBA2_STEP" args)) (eps (tolerance dt)))
+        (check-f st y (list 2 2 2) (mamba-expected-y step 0) eps "Mamba2 unrolled y")
+        (check-f st (nth 6 args) (list 2 2 2 2) (mamba-expected-state step 0) eps "Mamba2 unrolled state")
+        (mamba-steps reg st dt args (fx+ step 1))))))
+
+;; Two batches, shared B/C per head group, two per-head lanes, and nonzero initial state.
+(def- test-mamba ((reg rt/VerbRegistry) (st rt/RtState) (dt i64)) -> bool (!ffi !dyn)
+  (let ((x (alloc st dt (list 2 2 2))) (delta (ft st dt (list 2 2) (list 0.5 1.0 0.5 1.0)))
+        (a (ft st dt (list 2) (list -1.0 -2.0))) (d (ft st dt (list 2) (list 0.25 -0.5)))
+        (b (ft st dt (list 2 1 2) (list 1.0 2.0 0.5 -1.0))) (c (ft st dt (list 2 1 2) (list 2.0 -1.0 -1.0 0.5)))
+        (state (ft st dt (list 2 2 2 2) (sequence 0 16 0.125 0.0))))
+    (mamba-steps reg st dt (list x delta a b c d state) 1)))
+
+;; Two groups per batch distinguish head grouping from unconditional B/C sharing.
+(def- test-mamba-groups ((reg rt/VerbRegistry) (st rt/RtState) (dt i64)) -> bool (!ffi !dyn)
+  (let* ((sh (list 2 4 1)) (x (ft st dt sh (sequence 0 8 0.0 1.0)))
+         (delta (ft st dt (list 2 4) (sequence 0 8 0.0 1.0))) (a (alloc st dt (list 4)))
+         (b (ft st dt (list 2 2 1) (list 2.0 -3.0 4.0 5.0)))
+         (c (ft st dt (list 2 2 1) (list -1.0 2.0 3.0 0.5))) (d (alloc st dt (list 4)))
+         (s (alloc st dt (list 2 4 1 1))) (y (call! reg st "SSM_MAMBA2_STEP" (list x delta a b c d s))))
+    (check-f st y sh (list -2.0 -2.0 -6.0 -6.0 12.0 12.0 2.5 2.5) 0.0 "Mamba2 B/C head groups")))
+
+;; Store orthogonal keys, retrieve an earlier value, then update using a mixed key and nonunit alpha/beta.
+(def- test-delta ((reg rt/VerbRegistry) (st rt/RtState) (dt i64)) -> bool (!ffi !dyn)
+  (let* ((q (ft st dt (list 1 1 2) (list 1.0 0.0))) (k (ft st dt (list 1 1 2) (list 1.0 0.0)))
+         (v (ft st dt (list 1 1 3) (list 2.0 4.0 -2.0))) (a (ft st dt (list 1 1) (list 1.0)))
+         (b (ft st dt (list 1 1) (list 1.0))) (s (alloc st dt (list 1 1 2 3))) (args (list q k v a b s)))
+    (check-f st (call! reg st "SSM_DELTANET_STEP" args) (list 1 1 3) (list 2.0 4.0 -2.0) 0.0 "DeltaNet first write")
+    (write-f! st k (list 0.0 1.0))
+    (write-f! st v (list 6.0 -2.0 8.0))
+    (check-f st (call! reg st "SSM_DELTANET_STEP" args) (list 1 1 3) (list 2.0 4.0 -2.0) 0.0 "DeltaNet prior-key retrieval")
+    (write-f! st k (list 1.0 1.0))
+    (write-f! st v (list 10.0 6.0 2.0))
+    (write-f! st a (list 0.5))
+    (write-f! st b (list 0.5))
+    ;; GPU recurrence: decayed prediction = [4, 1, 3], residual = [3, 2.5, -0.5].
+    (check-f st (call! reg st "SSM_DELTANET_STEP" args) (list 1 1 3) (list 4.0 4.5 -1.5) 0.0 "DeltaNet decayed-state residual")
+    (check-f st s (list 1 1 2 3) (list 4.0 4.5 -1.5 6.0 1.5 3.5) 0.0 "DeltaNet updated state")
+    (write-f! st q (list 0.0 1.0))
+    (write-f! st a (list 1.0))
+    (write-f! st b (list 0.0))
+    (check-f st (call! reg st "SSM_DELTANET_STEP" args) (list 1 1 3) (list 6.0 1.5 3.5) 0.0 "DeltaNet second-key retrieval")))
+
+;; Read a fixture in logical [batch, position, kv head, channel] order.
+(def- kv-fixture ((value bool) (b i64) (pos i64) (hk i64) (j i64)) -> f64
+  (let ((i (fx+ (fx* b 12) (fx+ (fx* pos 4) (fx+ (fx* hk 2) j)))))
+    (if value (f64* 0.5 (f64 (fx- (fxmod (fx* i 5) 17) 7)))
+      (f64* 0.25 (f64 (fx- (fxmod (fx* i 3) 11) 5))))))
+
+;; Convert that contiguous fixture to a new-token batch for one position.
+(def- new-kv ((value bool) (pos i64) (i i64)) -> (list f64)
+  (if (fx= i 12) nil
+    (cons (kv-fixture value (fx/ i 4) pos (fxmod (fx/ i 2) 2) (fxmod i 2)) (new-kv value pos (fx+ i 1)))))
+
+;; The expected physical layout is independently enumerated, including untouched holes.
+(def- expected-pool ((value bool) (i i64)) -> (list f64)
+  (if (fx= i 32) nil
+    (let* ((block (fx/ i 8)) (hk (fxmod (fx/ i 4) 2)) (off (fxmod (fx/ i 2) 2)) (d (fxmod i 2))
+           (v (cond ((fx= block 0) (kv-fixture value 1 off hk d))
+                    ((fx= block 3) (kv-fixture value 0 off hk d))
+                    ((and (fx= block 1) (fx= off 0)) (kv-fixture value 0 2 hk d))
+                    (t 0.0))))
+      (cons v (expected-pool value (fx+ i 1))))))
+
+;; Independent contiguous QK reduction over the small D=2 fixture.
+(def- dense-scores ((b i64) (hk i64) (q0 f64) (q1 f64) (pos i64) (n i64)) -> (list f64)
+  (if (fx= pos n) nil
+    (cons (f64* 0.5 (dot2 q0 q1 (kv-fixture nil b pos hk 0) (kv-fixture nil b pos hk 1)))
+          (dense-scores b hk q0 q1 (fx+ pos 1) n))))
+
+;; Locate the maximum in a nonempty contiguous score list.
+(def- peak ((xs (list f64)) (m f64)) -> f64
+  (if (null xs) m (peak (cdr xs) (if (f64> (car xs) m) (car xs) m))))
+
+;; Contiguous SDPA oracle, using logical fixture positions, not pages or append buffers.
+(def- dense-attn ((sc (list f64)) (mx f64) (b i64) (hk i64) (j i64) (pos i64) (num f64) (den f64)) -> f64
+  (if (null sc) (f64/ num den)
+    (let ((p (math/exp (f64- (car sc) mx))))
+      (dense-attn (cdr sc) mx b hk j (fx+ pos 1) (f64+ num (f64* p (kv-fixture t b pos hk j))) (f64+ den p)))))
+
+;; Enumerate the exact GQA result over three different context lengths.
+(def- expected-attn ((q rt/TensorSlot) (i i64)) -> (list f64) !ffi
+  (if (fx= i 24)
+    nil
+    (let* ((b (fx/ i 8))
+           (hk (fxmod (fx/ i 4) 2))
+           (j (fxmod i 2))
+           (row (fx- i j))
+           (n
+             (cond
+               ((fx= b 0) 3)
+               ((fx= b 1) 2)
+               (t 0)))
+           (sc (dense-scores b hk (at-f q row) (at-f q (fx+ row 1)) 0 n))
+           (r (if (null sc) 0.0 (dense-attn sc (peak (cdr sc) (car sc)) b hk j 0 0.0 0.0))))
+      (cons r (expected-attn q (fx+ i 1))))))
+
+;; Use reversed physical page order, partial pages, GQA, padding and variable lengths.
+(def- test-paged ((reg rt/VerbRegistry) (st rt/RtState) (dt i64)) -> bool (!ffi !dyn)
+  (let* ((cache-sh (list 4 2 2 2)) (q-sh (list 3 4 2))
+         (kc (alloc st dt cache-sh)) (vc (alloc st dt cache-sh))
+         (bt (it st (list 3 2) (list 3 1 0 -1 -1 -1))) (pos (it st (list 3) (list 0 0 -1)))
+         (k (ft st dt (list 3 2 2) (new-kv nil 0 0))) (v (ft st dt (list 3 2 2) (new-kv t 0 0)))
+         (lens (it st (list 3) (list 3 2 0))) (q (ft st dt q-sh (sequence 0 24 0.125 -1.0)))
+         (out (ft st dt q-sh (sequence 0 24 0.0 7.0))) (args (tokens (list out q kc vc bt lens 3 4 2 2 2 2)))
+         (decode (append args (list "5e-1"))) (ap (list k v kc vc bt pos)))
+    (check "first paged append" (fx= (call! reg st "PAGED_KV_APPEND" ap) 0))
+    (write-i! st pos (list 1 1 -1))
+    (write-f! st k (new-kv nil 1 0))
+    (write-f! st v (new-kv t 1 0))
+    (call! reg st "PAGED_KV_APPEND" ap)
+    (write-i! st pos (list 2 -1 -1))
+    (write-f! st k (new-kv nil 2 0))
+    (write-f! st v (new-kv t 2 0))
+    (call! reg st "PAGED_KV_APPEND" ap)
+    (check-f st kc cache-sh (expected-pool nil 0) 0.0 "physical keys")
+    (check-f st vc cache-sh (expected-pool t 0) 0.0 "physical values")
+    (must (rt/verb-dispatch reg st "PAGED_ATTN_DECODE" decode))
+    (check-f st out q-sh (expected-attn (slot st q) 0) 0.0 "contiguous SDPA exact parity")
+    (let ((with-part (append decode (list "1"))))
+      (must (rt/verb-dispatch reg st "PAGED_ATTN_DECODE" with-part))
+      (check-f st out q-sh (expected-attn (slot st q) 0) 0.0 "partition option is semantically neutral"))
+    (write-i! st pos (list 0 2 -1))
+    (check "invalid late append cannot write earlier rows"
+           (rejects (rt/verb-dispatch reg st "PAGED_KV_APPEND" (tokens ap)) "ERR_INVALID_ARG" "physical block"))
+    (check-f st kc cache-sh (expected-pool nil 0) 0.0 "invalid append leaves keys unchanged")
+    (check-f st vc cache-sh (expected-pool t 0) 0.0 "invalid append leaves values unchanged")
+    (write-f! st out (sequence 0 24 0.0 7.0))
+    (write-i! st lens (list 3 2 1))
+    (check "invalid live page rejected"
+           (rejects (rt/verb-dispatch reg st "PAGED_ATTN_DECODE" decode) "ERR_INVALID_ARG" "physical block"))
+    (check-f st out q-sh (sequence 0 24 0.0 7.0) 0.0 "invalid decode leaves output unchanged")
+    (check "malformed scale rejected"
+           (rejects (rt/verb-dispatch reg st "PAGED_ATTN_DECODE" (append args (list "0.5oops"))) "ERR_INVALID_ARG" "scale"))
+    (check "aliased output rejected"
+           (rejects (rt/verb-dispatch reg st "PAGED_ATTN_DECODE" (cons (str q) (cdr decode))) "ERR_INVALID_ARG" "aliases"))))
+
+;; MQA broadcasts a single value head across both query heads when there is one key.
+(def- test-mqa ((reg rt/VerbRegistry) (st rt/RtState) (dt i64)) -> bool (!ffi !dyn)
+  (let ((kc (ft st dt (list 1 1 1 2) (list 0.5 -2.0))) (vc (ft st dt (list 1 1 1 2) (list -3.0 4.0)))
+        (bt (it st (list 1 1) (list 0))) (lens (it st (list 1) (list 1)))
+        (q (ft st dt (list 1 2 2) (list 1.0 2.0 -3.0 4.0))) (out (alloc st dt (list 1 2 2))))
+    (must (rt/verb-dispatch reg st "PAGED_ATTN_DECODE" (append (tokens (list out q kc vc bt lens 1 2 1 2 1 1)) (list "1"))))
+    (check-f st out (list 1 2 2) (list -3.0 4.0 -3.0 4.0) 0.0 "MQA broadcast")))
+
+;; Softmax over scores [0,1] yields nontrivial values that must round back to BF16.
+(def- test-paged-bf16 ((reg rt/VerbRegistry) (st rt/RtState)) -> bool (!ffi !dyn)
+  (let* ((dt (rt/DT-BF16)) (sh (list 1 1 2)) (out (alloc st dt sh))
+         (q (ft st dt sh (list 1.0 0.0)))
+         (kc (ft st dt (list 1 1 2 2) (list 0.0 0.0 1.0 0.0)))
+         (vc (ft st dt (list 1 1 2 2) (list 0.0 2.0 4.0 8.0)))
+         (bt (it st (list 1 1) (list 0))) (lens (it st (list 1) (list 2)))
+         (pos (it st (list 1) (list 1))) (k (ft st dt sh (list 3.0 -1.0))) (v (ft st dt sh (list 8.0 16.0))))
+    (check "BF16 paged decode success" (fx= 0 (call! reg st "PAGED_ATTN_DECODE" (list out q kc vc bt lens 1 1 1 2 2 1 1))))
+    (check "BF16 output dtype" (fx= dt (rt/tensorslot-dtype (slot st out))))
+    (check-f st out sh (list 2.921875 6.375) 0.0 "BF16 rounded attention")
+    (check "BF16 append success" (fx= 0 (call! reg st "PAGED_KV_APPEND" (list k v kc vc bt pos))))
+    (check-f st kc (list 1 1 2 2) (list 0.0 0.0 3.0 -1.0) 0.0 "BF16 key cache")
+    (check-f st vc (list 1 1 2 2) (list 0.0 2.0 8.0 16.0) 0.0 "BF16 value cache")))
+
+;; Decode must reject output starting inside its query, before modifying either lane.
+(def- test-paged-overlap ((reg rt/VerbRegistry) (st rt/RtState)) -> bool (!ffi !dyn)
+  (let* ((dt (rt/DT-F32)) (sh (list 1 1 2)) (pool (ft st dt (list 3) (list 1.0 2.0 3.0)))
+         (p (rt/tensorslot-host-ptr (slot st pool))) (cache (list 1 1 1 2))
+         (q (must (rt/rt-tensor-alloc-borrowed! st dt sh p)))
+         (out (must (rt/rt-tensor-alloc-borrowed! st dt sh (fx+ p 4))))
+         (kc (alloc st dt cache)) (vc (ft st dt cache (list 4.0 5.0)))
+         (bt (it st (list 1 1) (list 0))) (lens (it st (list 1) (list 1)))
+         (args (tokens (list (rt/tensorslot-handle out) (rt/tensorslot-handle q) kc vc bt lens 1 1 1 2 1 1 1))))
+    (check "borrowed decode output overlaps query"
+           (rejects (rt/verb-dispatch reg st "PAGED_ATTN_DECODE" args) "ERR_INVALID_ARG" "aliases"))
+    (check-f st pool (list 3) (list 1.0 2.0 3.0) 0.0 "decode overlap does not write")))
+
+;; One invocation per shared error category and one per invalid recurrence shape.
+(def- test-errors ((reg rt/VerbRegistry) (st rt/RtState)) -> bool (!ffi !dyn)
+  (let* ((i (it st (list 1 1) (list 0))) (x (ft st (rt/DT-F64) (list 1 1) (list 0.0)))
+         (nan (ft st (rt/DT-F64) (list 1 1) (list (bits->f64 9221120237041090560))))
+         (xs (str x)) (is (str i)))
+    (check "arity" (rejects (rt/verb-dispatch reg st "MOE_TOPK_GATE" (list xs)) "ERR_INVALID_ARG" "expects"))
+    (check "bad handle" (rejects (rt/verb-dispatch reg st "MOE_TOPK_GATE" (list "999999" "1" "softmax" "0")) "ERR_NOT_FOUND" "handle"))
+    (check "bad dtype" (rejects (rt/verb-dispatch reg st "MOE_TOPK_GATE" (list is "1" "softmax" "0")) "ERR_DTYPE" "f32"))
+    (check "bad k" (rejects (rt/verb-dispatch reg st "MOE_TOPK_GATE" (list xs "2" "softmax" "0")) "ERR_SHAPE" "top-k"))
+    (check "bad mode" (rejects (rt/verb-dispatch reg st "MOE_TOPK_GATE" (list xs "1" "other" "0")) "ERR_INVALID_ARG" "gate"))
+    (check "nonfinite gate" (rejects (rt/verb-dispatch reg st "MOE_TOPK_GATE" (list (str nan) "1" "softmax" "0")) "ERR_INVALID_ARG" "finite"))
+    (check "Mamba state shape" (rejects (rt/verb-dispatch reg st "SSM_MAMBA2_STEP" (list xs xs xs xs xs xs xs)) "ERR_SHAPE" "Mamba2"))
+    (check "Delta state shape" (rejects (rt/verb-dispatch reg st "SSM_DELTANET_STEP" (list xs xs xs xs xs xs)) "ERR_SHAPE" "DeltaNet"))
+    (check "registration is exact" (rejects (rt/verb-dispatch reg st "MOE_TOPK_GATE_EXTRA" nil) "ERR_UNKNOWN_VERB" "MOE_TOPK_GATE_EXTRA"))))
+
+;; Each storage path exercises every registered verb.
+(def- run-dtype ((reg rt/VerbRegistry) (st rt/RtState) (dt i64)) -> bool (!ffi !dyn)
+  (let ((hs (test-gate reg st dt)))
+    (test-experts reg st dt hs)
+    (test-mamba reg st dt)
+    (test-mamba-groups reg st dt)
+    (test-delta reg st dt)
+    (test-paged reg st dt)
+    (test-mqa reg st dt)))
+
+;; Fill the live table, returning the newest two handles once allocation fails.
+(def- fill-table! ((st rt/RtState) (prev i64) (last i64)) -> (list i64) !ffi
+  (let ((r (rt/rt-tensor-alloc! st (rt/DT-F32) (list 0) nil)))
+    (if (eq (car r) 'ok) (fill-table! st last (rt/tensorslot-handle (cdr r)))
+      (progn
+        (check "filled tensor table" (rejects r "ERR_OOM" "table full"))
+        (list prev last)))))
+
+;; Force a gate allocation failure after two outputs and verify both slots were released.
+(def- test-gate-rollback ((reg rt/VerbRegistry)) -> bool (!ffi !dyn)
+  (let* ((st (rt/rt-state-new 1)) (x (ft st (rt/DT-F32) (list 1 2) (list 1.0 0.0)))
+         (last-two (fill-table! st 0 0)))
+    (must (rt/rt-tensor-free! st (car last-two)))
+    (must (rt/rt-tensor-free! st (cadr last-two)))
+    (check "gate returns structured allocation failure"
+           (rejects (rt/verb-dispatch reg st "MOE_TOPK_GATE" (list (str x) "1" "softmax" "0")) "ERR_OOM" "table full"))
+    (alloc st (rt/DT-F32) (list 0))
+    (alloc st (rt/DT-F32) (list 0))
+    (rt/rt-state-destroy! st)
+    t))
+
+;; Run the native suite; any failed assertion aborts with a nonzero exit status.
+(def main () -> i64 (!ffi !dyn !io)
+  (let ((st (rt/rt-state-new 1)) (reg (ops/register-moe-ssm-verbs! (rt/verb-registry-new))))
+    (check "eight verbs registered" (fx= (length (rt/verb-names reg)) 8))
+    (run-dtype reg st (rt/DT-F32))
+    (print "f32: MoE, Mamba2, DeltaNet, paged GQA/MQA passed")
+    (run-dtype reg st (rt/DT-F64))
+    (print "f64: MoE, Mamba2, DeltaNet, paged GQA/MQA passed")
+    (test-gate-edges reg st)
+    (test-gate-wide-empty reg st)
+    (test-paged-bf16 reg st)
+    (test-paged-overlap reg st)
+    (test-errors reg st)
+    (rt/rt-state-destroy! st)
+    (test-gate-rollback reg)
+    (print "CPU MoE/SSM: all tests passed")
+    0))

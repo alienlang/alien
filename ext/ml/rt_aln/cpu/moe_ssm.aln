@@ -1,0 +1,847 @@
+;;; CPU reference verbs over dense row-major host tensors. Floating operands in each
+;;; call share f32 or f64 storage (paged decode also supports BF16).
+;;; Products and reductions use f64, with one cast
+;;; per stored result. Index tensors use i32. Allocating verbs return owned handles
+;;; (one i64 or a list of i64); in-place cache writes return 0.
+
+(module cpu.moe_ssm
+  (import cpu.rt_iface :as rt)
+  (import ml.bin_codec :as bc)
+  (import ml.math_pure :as math)
+  (export register-moe-ssm-verbs!)
+
+  ;; Short-circuit the frozen (ok . value) / (err . RtErr) ABI without translating errors.
+  (defmacro with-ok (bindings &rest body)
+    (let ((expand (lambda (self bs)
+                    (if (null bs)
+                      `(progn ,@body)
+                      (let ((b (car bs)))
+                        `(let ((r# ,(cadr b)))
+                           (if (eq (car r#) 'err) r#
+                             (let ((,(car b) (cdr r#))) ,(self self (cdr bs))))))))))
+      (expand expand bindings)))
+
+  ;; Keep native pointers out of numeric kernels unless the slot is CPU-backed.
+  (def- host-arg ((st rt/RtState) (args (list str)) (i i64) (name str)) -> (pair sym any) !ffi
+    (with-ok ((s (rt/arg-tensor st args i name)))
+      (if (or (rt/tensorslot-is-cuda s) (fx= (rt/tensorslot-host-ptr s) 0))
+        (rt/err-val "ERR_UNSUPPORTED" (cat name " must be a host tensor"))
+        (rt/ok-val s))))
+
+  ;; Read only after shape, dtype and indexing have been checked at the verb boundary.
+  (def- load-f ((p i64) (width i64) (i i64)) -> f64 !ffi
+    (cond
+      ((fx= width 2) (bc/bits-to-bf16 (ffi-read-u16 p (fx* i 2))))
+      ((fx= width 4) (ffi-read-f32 p (fx* i 4)))
+      (t (ffi-read-f64 p (fx* i 8)))))
+
+  ;; Round to the destination storage dtype.
+  (def- store-f! ((p i64) (width i64) (i i64) (v f64)) -> i64 !ffi
+    (cond
+      ((fx= width 2) (ffi-write-u16 p (fx* i 2) (bc/bf16-to-bits v)))
+      ((fx= width 4) (ffi-write-f32 p (fx* i 4) v))
+      (t (ffi-write-f64 p (fx* i 8) v)))
+    0)
+
+  ;; Index data and byte offsets use distinct widths.
+  (def- load-index ((p i64) (i i64)) -> i64 !ffi
+    (ffi-read-i32 p (fx* i 4)))
+
+  ;; Offsets and routes are checked to fit i32 before this store.
+  (def- store-index! ((p i64) (i i64) (v i64)) -> i64 !ffi
+    (ffi-write-i32 p (fx* i 4) v)
+    0)
+
+  ;; Use the already validated tensor shapes for stride computations.
+  (def- dim ((s rt/TensorSlot) (i i64)) -> i64 (nth i (rt/tensorslot-shape s)))
+
+  ;; A rank check must precede positional dimension reads.
+  (def- rank? ((s rt/TensorSlot) (n i64)) -> bool (fx= (length (rt/tensorslot-shape s)) n))
+
+  ;; Compare full shapes, not just element counts.
+  (def- shape? ((s rt/TensorSlot) (sh (list i64))) -> bool (equal (rt/tensorslot-shape s) sh))
+
+  ;; Match all peer storage types; only paged KV paths admit BF16.
+  (def- matching-dtypes? ((dt i64) (slots (list rt/TensorSlot))) -> bool
+    (or (null slots)
+        (and (fx= (rt/tensorslot-dtype (car slots)) dt) (matching-dtypes? dt (cdr slots)))))
+
+  ;; Non-cache floating kernels accept only f32 and f64.
+  (def- floats? ((dt i64) (slots (list rt/TensorSlot))) -> bool
+    (and (or (fx= dt (rt/DT-F32)) (fx= dt (rt/DT-F64))) (matching-dtypes? dt slots)))
+
+  ;; Append and decode use one width across each paged KV operation.
+  (def- cache-floats? ((dt i64) (slots (list rt/TensorSlot))) -> bool
+    (if (fx= dt (rt/DT-BF16)) (matching-dtypes? dt slots) (floats? dt slots)))
+
+  ;; Compare unsigned start distances to avoid a wrapping end address.
+  (def- overlaps? ((a rt/TensorSlot) (b rt/TensorSlot)) -> bool
+    (let ((ap (rt/tensorslot-host-ptr a)) (bp (rt/tensorslot-host-ptr b))
+          (an (rt/tensorslot-nbytes a)) (bn (rt/tensorslot-nbytes b)))
+      (and (fx> an 0) (fx> bn 0)
+           (if (u64< ap bp) (u64< (u64- bp ap) an) (u64< (u64- ap bp) bn)))))
+
+  ;; Reject output/input overlap before any in-place write.
+  (def- aliases? ((s rt/TensorSlot) (others (list rt/TensorSlot))) -> bool
+    (and (not (null others)) (or (overlaps? s (car others)) (aliases? s (cdr others)))))
+
+  ;; Test the IEEE exponent without trapping or rounding NaNs.
+  (def- finite? ((x f64)) -> bool
+    (u64< (u64-and (f64->bits x) 9223372036854775807) 9218868437227405312))
+
+  ;; Check byte extent before allocating scratch outside the tensor table.
+  (def- workspace ((st rt/RtState) (n i64) (stride i64)) -> (pair sym any) !ffi
+    (if (fx> n (fx/ 1152921504606846975 stride))
+      (rt/err-val "ERR_SHAPE" "workspace size overflow")
+      (rt/rt-host-ws! st (fx* n stride))))
+
+  ;; Dispose of the prefix of a multi-output allocation on failure.
+  (def- free-slots! ((st rt/RtState) (slots (list rt/TensorSlot))) -> i64 !ffi
+    (if (null slots) 0
+      (progn
+        (rt/rt-tensor-free! st (rt/tensorslot-handle (car slots)))
+        (free-slots! st (cdr slots)))))
+
+  ;; Allocate ordered outputs or leave no live handles behind.
+  (def- allocate-slots! ((st rt/RtState) (specs (list (pair i64 (list i64))))
+                         (rev (list rt/TensorSlot))) -> (pair sym any) !ffi
+    (if (null specs) (rt/ok-val (reverse rev))
+      (let* ((sp (car specs)) (r (rt/rt-tensor-alloc! st (car sp) (cdr sp) nil)))
+        (if (eq (car r) 'err)
+          (progn (free-slots! st rev) r)
+          (allocate-slots! st (cdr specs) (cons (cdr r) rev))))))
+
+  ;; Publish only the handles; the caller owns their lifetime.
+  (def- handles ((slots (list rt/TensorSlot))) -> (list i64)
+    (if (null slots) nil (cons (rt/tensorslot-handle (car slots)) (handles (cdr slots)))))
+
+  ;; Accumulate a strided dot product in increasing index order.
+  (def- dot-loop ((x i64) (y i64) (w i64) (i i64) (j i64) (sy i64) (n i64) (sum f64)) -> f64 !ffi
+    (if (fx= n 0) sum
+      (dot-loop x y w (fx+ i 1) (fx+ j sy) sy (fx- n 1)
+                (f64+ sum (f64* (load-f x w i) (load-f y w j))))))
+
+  ;; Start each ordered reduction at zero.
+  (def- dot ((x i64) (y i64) (w i64) (xi i64) (yi i64) (sy i64) (n i64)) -> f64 !ffi
+    (dot-loop x y w xi yi sy n 0.0))
+
+  ;; Reject nonfinite logits before the heap comparator sees them.
+  (def- finite-logits? ((p i64) (w i64) (i i64) (n i64)) -> bool !ffi
+    (or (fx= i n) (and (finite? (load-f p w i)) (finite-logits? p w (fx+ i 1) n))))
+
+  ;; Score transforms are monotone; compare logits to break exact ties by smallest ID.
+  (def- better? ((p i64) (w i64) (row i64) (a i64) (b i64)) -> bool !ffi
+    (let ((x (load-f p w (fx+ row a))) (y (load-f p w (fx+ row b))))
+      (or (f64> x y) (and (f64= x y) (fx< a b)))))
+
+  ;; Restore a max-heap below root after moving one expert into the hole.
+  (def- sift! ((heap i64) (p i64) (w i64) (row i64) (root i64) (n i64) (id i64)) -> i64 !ffi
+    (let ((left (fx+ (fx* root 2) 1)))
+      (if (fx>= left n) (store-index! heap root id)
+        (let* ((right (fx+ left 1))
+               (child (if (and (fx< right n) (better? p w row (load-index heap right) (load-index heap left))) right left))
+               (best (load-index heap child)))
+          (if (not (better? p w row best id)) (store-index! heap root id)
+            (progn (store-index! heap root best) (sift! heap p w row child n id)))))))
+
+  ;; Build a heap bottom-up in linear time.
+  (def- heapify! ((heap i64) (p i64) (w i64) (base i64) (n i64) (i i64)) -> i64 !ffi
+    (if (fx< i 0) 0
+      (progn
+        (sift! heap p w base i n (load-index heap i))
+        (heapify! heap p w base n (fx- i 1)))))
+
+  ;; Seed the heap with expert IDs in input order.
+  (def- seed-heap! ((heap i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx= i n) 0
+      (progn (store-index! heap i i) (seed-heap! heap (fx+ i 1) n))))
+
+  ;; Extract and count the best remaining route, then restore the heap.
+  (def- pop-routes! ((heap i64) (p i64) (w i64) (base i64) (n i64) (ids i64)
+                     (r i64) (end i64) (counts i64)) -> i64 !ffi
+    (if (fx= r end) 0
+      (let ((id (load-index heap 0)) (last (fx- n 1)))
+        (store-index! ids r id)
+        (store-index! counts id (fx+ (load-index counts id) 1))
+        (if (and (fx> last 0) (fx< (fx+ r 1) end)) (sift! heap p w base 0 last (load-index heap last)) 0)
+        (pop-routes! heap p w base last ids (fx+ r 1) end counts))))
+
+  ;; Rank in O(E + K log E), without fully sorting nonselected experts.
+  (def- select-row! ((heap i64) (p i64) (w i64) (base i64) (e i64) (k i64)
+                    (ids i64) (start i64) (counts i64)) -> i64 !ffi
+    (seed-heap! heap 0 e)
+    (heapify! heap p w base e (fx- (fx/ e 2) 1))
+    (pop-routes! heap p w base e ids start (fx+ start k) counts))
+
+  ;; Full router scores use stable softmax or independent sigmoid probabilities.
+  (def- router-score ((x f64) (max-logit f64) (sigmoid bool)) -> f64
+    (if sigmoid (math/sigmoid x) (math/exp (f64- x max-logit))))
+
+  ;; Scale selected sigmoid scores relative to the maximum for all-negative rows.
+  ;; The common factor cancels on normalization, even if all raw sigmoids underflow.
+  (def- selected-score ((x f64) (max-logit f64) (sigmoid bool)) -> f64
+    (if (and sigmoid (f64< max-logit 0.0))
+      (f64/ (math/exp (f64- x max-logit)) (f64+ 1.0 (math/exp x)))
+      (router-score x max-logit sigmoid)))
+
+  ;; Save transformed logits and accumulate the softmax denominator.
+  (def- score-row! ((p i64) (w i64) (base i64) (e i64) (mx f64) (sigmoid bool)
+                    (scores i64) (i i64) (sum f64)) -> f64 !ffi
+    (if (fx= i e) sum
+      (let ((v (router-score (load-f p w (fx+ base i)) mx sigmoid)))
+        (ffi-write-f64 scores (fx* i 8) v)
+        (score-row! p w base e mx sigmoid scores (fx+ i 1) (f64+ sum v)))))
+
+  ;; Fill one probability row, retaining unrounded score sums for the auxiliary loss.
+  (def- write-probs! ((probs i64) (total i64) (scores i64) (w i64) (base i64)
+                      (i i64) (e i64) (den f64)) -> i64 !ffi
+    (if (fx= i e) 0
+      (let* ((off (fx* i 8)) (v (f64/ (ffi-read-f64 scores off) den)))
+        (store-f! probs w (fx+ base i) v)
+        (ffi-write-f64 total off (f64+ (ffi-read-f64 total off) v))
+        (write-probs! probs total scores w base (fx+ i 1) e den))))
+
+  ;; Sum selected scores before the optional normalization pass.
+  (def- sum-selected! ((p i64) (w i64) (base i64) (r i64) (end i64) (mx f64) (sigmoid bool)
+                       (ids i64) (scratch i64) (sum f64)) -> f64 !ffi
+    (if (fx= r end) sum
+      (let ((v (selected-score (load-f p w (fx+ base (load-index ids r))) mx sigmoid)))
+        (ffi-write-f64 scratch (fx* r 8) v)
+        (sum-selected! p w base (fx+ r 1) end mx sigmoid ids scratch (f64+ sum v)))))
+
+  ;; Preserve selected rank order whether scores index by expert or by rank.
+  (def- write-weights! ((weights i64) (scores i64) (ids i64) (w i64) (start i64) (i i64) (k i64)
+                       (renorm bool) (den f64)) -> i64 !ffi
+    (if (fx= i k) 0
+      (let* ((r (fx+ start i)) (j (if renorm i (load-index ids r))))
+        (store-f! weights w r (f64/ (ffi-read-f64 scores (fx* j 8)) den))
+        (write-weights! weights scores ids w start (fx+ i 1) k renorm den))))
+
+  ;; Share immutable gate metadata across token rows.
+  (struct GateRows (logits i64) (width i64) (experts i64) (topk i64) (sigmoid bool) (renorm bool)
+                   (heap i64) (scores i64) (selected i64) (total i64) (ids i64) (weights i64) (probs i64) (counts i64))
+
+  ;; Run the selection and probability passes on one row, reusing scratch.
+  (def- gate-rows! ((g GateRows) (i i64) (n i64)) -> i64 !ffi
+    (if (fx= i n) 0
+      (let* ((e (gaterows-experts g)) (k (gaterows-topk g)) (base (fx* i e)) (start (fx* i k))
+             (p (gaterows-logits g)) (w (gaterows-width g)) (ids (gaterows-ids g)) (weights (gaterows-weights g))
+             (scores (gaterows-scores g)) (selected (gaterows-selected g)) (sigmoid (gaterows-sigmoid g)))
+        (select-row! (gaterows-heap g) p w base e k ids start (gaterows-counts g))
+        (let* ((mx (load-f p w (fx+ base (load-index ids start))))
+               (sum (score-row! p w base e mx sigmoid scores 0 0.0)) (den (if sigmoid 1.0 sum)))
+          (write-probs! (gaterows-probs g) (gaterows-total g) scores w base 0 e den)
+          (if (gaterows-renorm g)
+            (let ((s (sum-selected! p w base 0 k mx sigmoid (fx+ ids (fx* start 4)) selected 0.0)))
+              (write-weights! weights selected ids w start 0 k t s))
+            (write-weights! weights scores ids w start 0 k nil den)))
+        (gate-rows! g (fx+ i 1) n))))
+
+  ;; Compute the expert prefix offsets and E * sum(mean score * route fraction).
+  (def- gate-summary! ((counts i64) (offsets i64) (total i64) (cursor i64) (n i64) (e i64) (k i64)
+                       (i i64) (start i64) (loss f64)) -> f64 !ffi
+    (store-index! offsets i start)
+    (if (fx= i e) (f64* (f64 e) loss)
+      (let ((c (load-index counts i)))
+        (store-index! cursor i start)
+        (gate-summary! counts offsets total cursor n e k (fx+ i 1) (fx+ start c)
+                       (if (fx= n 0) loss
+                         (f64+ loss (f64* (f64/ (f64 c) (f64 (fx* n k)))
+                                         (f64/ (ffi-read-f64 total (fx* i 8)) (f64 n)))))))))
+
+  ;; Route slots are stable within an expert: visit token then rank order.
+  (def- gate-mapping! ((ids i64) (cursor i64) (mapping i64) (i i64) (routes i64)) -> i64 !ffi
+    (if (fx= i routes) 0
+      (let* ((id (load-index ids i)) (dst (load-index cursor id)))
+        (store-index! mapping i dst)
+        (store-index! cursor id (fx+ dst 1))
+        (gate-mapping! ids cursor mapping (fx+ i 1) routes))))
+
+  ;; Shape the seven results identically for empty and nonempty routes.
+  (def- gate-slots! ((st rt/RtState) (dt i64) (n i64) (e i64) (k i64)) -> (pair sym any) !ffi
+    (let ((ix (rt/DT-I32)))
+      (allocate-slots! st (list (cons ix (list n k)) (cons dt (list n k))
+                               (cons dt (list n e)) (cons ix (list e))
+                               (cons ix (list (fx+ e 1))) (cons ix (list n k))
+                               (cons (rt/DT-F64) (list 1))) nil)))
+
+  ;; Reuse one expert heap and score row across all tokens.
+  (def- run-gate! ((logits rt/TensorSlot) (k i64) (sigmoid bool) (renorm bool) (ws i64)
+                  (slots (list rt/TensorSlot))) -> (pair sym any) !ffi
+    (let* ((n (dim logits 0)) (e (dim logits 1)) (p (rt/tensorslot-host-ptr logits))
+           (w (rt/dtype-size (rt/tensorslot-dtype logits))) (total ws) (scores (fx+ ws (fx* e 8)))
+           (selected (fx+ scores (fx* e 8))) (heap (fx+ selected (fx* k 8)))
+           (ids (rt/tensorslot-host-ptr (nth 0 slots))) (weights (rt/tensorslot-host-ptr (nth 1 slots)))
+           (probs (rt/tensorslot-host-ptr (nth 2 slots))) (counts (rt/tensorslot-host-ptr (nth 3 slots)))
+           (offsets (rt/tensorslot-host-ptr (nth 4 slots))) (mapping (rt/tensorslot-host-ptr (nth 5 slots)))
+           (aux (rt/tensorslot-host-ptr (nth 6 slots))))
+      (rt/rt-memset total 0 (fx* e 8))
+      (gate-rows! (make-gaterows p w e k sigmoid renorm heap scores selected total ids weights probs counts) 0 n)
+      (ffi-write-f64 aux 0 (gate-summary! counts offsets total heap n e k 0 0 0.0))
+      (gate-mapping! ids heap mapping 0 (fx* n k))
+      (rt/ok-val (handles slots))))
+
+  ;; MOE_TOPK_GATE logits[T,E] K softmax|sigmoid 0|1 (renorm).
+  ;; Returns ids[T,K], weights[T,K], scores[T,E], counts[E], offsets[E+1], mapping[T,K], aux f64[1].
+  (def handle-gate ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 4))
+      (rt/err-val "ERR_INVALID_ARG" "MOE_TOPK_GATE expects logits K softmax|sigmoid renorm")
+      (with-ok ((x (host-arg st args 0 "logits")) (k (rt/arg-i64 args 1 "K"))
+                (mode (rt/arg-str args 2 "gate")) (renorm (rt/arg-i64 args 3 "renorm")))
+        (let ((dt (rt/tensorslot-dtype x)))
+          (cond
+            ((not (floats? dt nil)) (rt/err-val "ERR_DTYPE" "logits must be f32 or f64"))
+            ((not (rank? x 2)) (rt/err-val "ERR_SHAPE" "logits must have shape [T,E]"))
+            ((not (and (or (equal mode "softmax") (equal mode "sigmoid")) (or (fx= renorm 0) (fx= renorm 1))))
+             (rt/err-val "ERR_INVALID_ARG" "invalid gate or renorm flag"))
+            (t
+             (let* ((n (dim x 0)) (e (dim x 1)) (routes (rt/shape-numel (list n k))))
+               (cond
+                 ((or (fx<= k 0) (fx> k e) (fx>= e 2147483647) (fx< routes 0) (fx> routes 2147483647))
+                  (rt/err-val "ERR_SHAPE" "invalid top-k or too many experts/routes for i32"))
+                 ;; Tensor allocation supplies zero counts, offsets, and aux. No scratch or per-expert pass.
+                 ((fx= n 0) (with-ok ((slots (gate-slots! st dt n e k))) (rt/ok-val (handles slots))))
+                 ((not (finite-logits? (rt/tensorslot-host-ptr x) (rt/dtype-size dt) 0 (rt/tensorslot-numel x)))
+                  (rt/err-val "ERR_INVALID_ARG" "logits must be finite"))
+                 (t
+                  (with-ok ((ws (workspace st (fx+ (fx* e 20) (fx* k 8)) 1))
+                            (slots (gate-slots! st dt n e k)))
+                    (run-gate! x k (equal mode "sigmoid") (fx= renorm 1) ws slots)))))))))))
+
+  ;; Reject out-of-range or repeated destinations before placing any rows.
+  (def- check-mapping! ((mp i64) (count i64) (seen i64) (i i64)) -> bool !ffi
+    (or (fx= i count)
+        (let ((row (load-index mp i)))
+          (and (fx>= row 0) (fx< row count) (fx= (ffi-read-u8 seen row) 0)
+               (progn (ffi-write-u8 seen row 1) (check-mapping! mp count seen (fx+ i 1)))))))
+
+  ;; A byte of scratch per possible destination detects duplicates in linear time.
+  (def- valid-mapping? ((mp i64) (count i64) (seen i64)) -> bool !ffi
+    (rt/rt-memset seen 0 count)
+    (check-mapping! mp count seen 0))
+
+  ;; Fetch one contiguous copy of each source token per selected route.
+  (def- scatter-rows! ((x i64) (mapping i64) (dst i64) (k i64) (i i64) (routes i64) (row-bytes i64)) -> i64 !ffi
+    (if (fx= i routes) 0
+      (progn
+        (rt/rt-memcpy (fx+ dst (fx* (load-index mapping i) row-bytes))
+                      (fx+ x (fx* (fx/ i k) row-bytes)) row-bytes)
+        (scatter-rows! x mapping dst k (fx+ i 1) routes row-bytes))))
+
+  ;; MOE_SCATTER_TOKENS x[T,D] mapping[T,K] -> expert-grouped [T*K,D].
+  (def handle-scatter ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 2)) (rt/err-val "ERR_INVALID_ARG" "MOE_SCATTER_TOKENS expects x mapping")
+      (with-ok ((x (host-arg st args 0 "x")) (mapping (host-arg st args 1 "mapping")))
+        (let ((dt (rt/tensorslot-dtype x)) (mp (rt/tensorslot-host-ptr mapping))
+              (routes (rt/tensorslot-numel mapping)))
+          (cond
+            ((not (and (floats? dt nil) (fx= (rt/tensorslot-dtype mapping) (rt/DT-I32))))
+             (rt/err-val "ERR_DTYPE" "scatter requires a float input and i32 mapping"))
+            ((not (and (rank? x 2) (rank? mapping 2) (fx= (dim x 0) (dim mapping 0))
+                       (fx> (dim x 1) 0) (fx> (dim mapping 1) 0) (fx<= routes 2147483647)))
+             (rt/err-val "ERR_SHAPE" "expected x[T,D] and mapping[T,K]"))
+            (t
+             (with-ok ((seen (workspace st routes 1)))
+               (if (not (valid-mapping? mp routes seen)) (rt/err-val "ERR_INVALID_ARG" "mapping is not a permutation")
+                 (with-ok ((out (rt/rt-tensor-alloc! st dt (list routes (dim x 1)) nil)))
+                   (scatter-rows! (rt/tensorslot-host-ptr x) mp (rt/tensorslot-host-ptr out)
+                                  (dim mapping 1) 0 routes (fx* (rt/dtype-size dt) (dim x 1)))
+                   (rt/ok-val (rt/tensorslot-handle out)))))))))))
+
+  ;; Reduce one output channel over selected routes in rank order.
+  (def- combine-cell ((x i64) (xw i64) (mp i64) (wp i64) (ow i64) (d i64) (j i64)
+                      (r i64) (end i64) (sum f64)) -> f64 !ffi
+    (if (fx= r end) sum
+      (let ((v (load-f x xw (fx+ (fx* (load-index mp r) d) j))))
+        (combine-cell x xw mp wp ow d j (fx+ r 1) end (f64+ sum (f64* v (load-f wp ow r)))))))
+
+  ;; Gather one cell at a time with one rounding per output.
+  (def- combine-rows! ((x i64) (xw i64) (mapping i64) (weights i64) (out i64) (ow i64)
+                       (i i64) (end i64) (k i64) (d i64)) -> i64 !ffi
+    (if (fx= i end) 0
+      (let ((begin (fx* (fx/ i d) k)))
+        (store-f! out ow i (combine-cell x xw mapping weights ow d (fxmod i d) begin (fx+ begin k) 0.0))
+        (combine-rows! x xw mapping weights out ow (fx+ i 1) end k d))))
+
+  ;; Both combine paths require one sorted row per route and weights in token order.
+  (def- combine-shapes? ((x rt/TensorSlot) (mapping rt/TensorSlot) (weights rt/TensorSlot)) -> bool
+    (and (rank? x 2) (rank? mapping 2) (shape? weights (rt/tensorslot-shape mapping))
+         (fx= (dim x 0) (rt/tensorslot-numel mapping)) (fx<= (dim x 0) 2147483647)
+         (fx> (dim x 1) 0) (fx> (dim mapping 1) 0)))
+
+  ;; MOE_COMBINE_EXPERTS sorted[T*K,D] mapping[T,K] weights[T,K] -> [T,D].
+  (def handle-combine ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 3)) (rt/err-val "ERR_INVALID_ARG" "MOE_COMBINE_EXPERTS expects sorted mapping weights")
+      (with-ok ((x (host-arg st args 0 "sorted")) (mapping (host-arg st args 1 "mapping"))
+                (weights (host-arg st args 2 "weights")))
+        (let* ((dt (rt/tensorslot-dtype x)) (w (rt/dtype-size dt))
+               (mp (rt/tensorslot-host-ptr mapping)) (routes (rt/tensorslot-numel mapping)))
+          (cond
+            ((not (and (floats? dt (list weights)) (fx= (rt/tensorslot-dtype mapping) (rt/DT-I32))))
+             (rt/err-val "ERR_DTYPE" "combine requires matching floats and i32 mapping"))
+            ((not (combine-shapes? x mapping weights)) (rt/err-val "ERR_SHAPE" "invalid MoE combine shapes"))
+            (t
+             (with-ok ((seen (workspace st routes 1)))
+               (if (not (valid-mapping? mp routes seen)) (rt/err-val "ERR_INVALID_ARG" "mapping is not a permutation")
+                 (with-ok ((out (rt/rt-tensor-alloc! st dt (list (dim mapping 0) (dim x 1)) nil)))
+                   (combine-rows! (rt/tensorslot-host-ptr x) w mp (rt/tensorslot-host-ptr weights)
+                                  (rt/tensorslot-host-ptr out) w 0 (rt/tensorslot-numel out) (dim mapping 1) (dim x 1))
+                   (rt/ok-val (rt/tensorslot-handle out)))))))))))
+
+  ;; All expert row intervals must be monotone, bounded and cover the full input.
+  (def- valid-offsets? ((p i64) (e i64) (rows i64) (i i64) (last i64)) -> bool !ffi
+    (if (fx> i e) (fx= last rows)
+      (let ((v (load-index p i)))
+        (and (fx>= v last) (fx<= v rows) (valid-offsets? p e rows (fx+ i 1) v)))))
+
+  ;; Project f64 activations through one row of storage-typed down weights.
+  (def- down-dot ((act i64) (down i64) (w i64) (base i64) (i i64) (f i64) (sum f64)) -> f64 !ffi
+    (if (fx= i f) sum
+      (down-dot act down w base (fx+ i 1) f
+                (f64+ sum (f64* (ffi-read-f64 act (fx* i 8)) (load-f down w (fx+ base i)))))))
+
+  ;; Gate and up projections share the input row and write one activation buffer.
+  (def- activate! ((x i64) (gu i64) (act i64) (w i64) (x0 i64) (g0 i64) (d i64) (f i64) (j i64)) -> i64 !ffi
+    (if (fx= j f) 0
+      (let* ((gidx (fx+ g0 (fx* j d))) (g (dot x gu w x0 gidx 1 d))
+             (u (dot x gu w x0 (fx+ gidx (fx* f d)) 1 d)))
+        (ffi-write-f64 act (fx* j 8) (f64* (math/silu g) u))
+        (activate! x gu act w x0 g0 d f (fx+ j 1)))))
+
+  ;; Run the down projection once per output channel.
+  (def- project! ((act i64) (down i64) (pred i64) (w i64) (row i64) (d0 i64) (d i64) (f i64) (j i64)) -> i64 !ffi
+    (if (fx= j d) 0
+      (progn
+        (ffi-write-f64 pred (fx* (fx+ row j) 8) (down-dot act down w (fx+ d0 (fx* j f)) 0 f 0.0))
+        (project! act down pred w row d0 d f (fx+ j 1)))))
+
+  ;; Run one expert on its contiguous interval, reusing activations per row.
+  (def- expert-batch! ((x i64) (gu i64) (down i64) (pred i64) (act i64) (w i64)
+                       (row i64) (end i64) (d i64) (f i64) (g0 i64) (d0 i64)) -> i64 !ffi
+    (if (fx= row end) 0
+      (let ((x0 (fx* row d)))
+        (activate! x gu act w x0 g0 d f 0)
+        (project! act down pred w x0 d0 d f 0)
+        (expert-batch! x gu down pred act w (fx+ row 1) end d f g0 d0))))
+
+  ;; Visit expert batches in stable expert order; empty intervals cost no projections.
+  (def- experts! ((x i64) (offsets i64) (gu i64) (down i64) (pred i64) (act i64) (w i64)
+                  (e i64) (experts i64) (d i64) (f i64)) -> i64 !ffi
+    (if (fx= e experts) 0
+      (let ((d0 (fx* e (fx* d f))) (next (fx+ e 1)))
+        (expert-batch! x gu down pred act w (load-index offsets e) (load-index offsets next) d f (fx* 2 d0) d0)
+        (experts! x offsets gu down pred act w next experts d f))))
+
+  ;; Validate the grouped layout including the packed [gate; up] axis.
+  (def- expert-shapes? ((x rt/TensorSlot) (offsets rt/TensorSlot) (gu rt/TensorSlot)
+                         (down rt/TensorSlot)) -> bool
+    (and (rank? gu 3) (rank? down 3)
+         (let ((e (dim gu 0)) (f (dim down 2)) (d (dim x 1)))
+           (and (fx> e 0) (fx< e 2147483647) (fx> f 0) (fx<= f 576460752303423487)
+                (shape? offsets (list (fx+ e 1))) (shape? gu (list e (fx* 2 f) d))
+                (shape? down (list e d f))))))
+
+  ;; Validate schedule, run grouped SwiGLU, then gather in the original token order.
+  (def- run-swiglu! ((st rt/RtState) (x rt/TensorSlot) (offsets rt/TensorSlot) (gu rt/TensorSlot)
+                      (down rt/TensorSlot) (mapping rt/TensorSlot) (weights rt/TensorSlot)) -> (pair sym any) !ffi
+    (let* ((dt (rt/tensorslot-dtype x)) (w (rt/dtype-size dt)) (rows (dim x 0)) (d (dim x 1))
+           (mp (rt/tensorslot-host-ptr mapping)) (op (rt/tensorslot-host-ptr offsets))
+           (cells (rt/tensorslot-numel x)) (f (dim down 2)))
+      (cond
+        ((not (and (fx= (load-index op 0) 0) (valid-offsets? op (dim gu 0) rows 1 0)))
+         (rt/err-val "ERR_INVALID_ARG" "invalid expert offsets"))
+        ((fx> f (fx- 144115188075855871 cells)) (rt/err-val "ERR_SHAPE" "expert workspace overflow"))
+        (t
+         (with-ok ((ws (workspace st (fx+ cells f) 8)))
+           (if (not (valid-mapping? mp rows ws)) (rt/err-val "ERR_INVALID_ARG" "mapping is not a permutation")
+             (with-ok ((out (rt/rt-tensor-alloc! st dt (list (dim mapping 0) d) nil)))
+               (experts! (rt/tensorslot-host-ptr x) op (rt/tensorslot-host-ptr gu) (rt/tensorslot-host-ptr down)
+                         ws (fx+ ws (fx* cells 8)) w 0 (dim gu 0) d f)
+               (combine-rows! ws 8 mp (rt/tensorslot-host-ptr weights) (rt/tensorslot-host-ptr out) w
+                              0 (rt/tensorslot-numel out) (dim mapping 1) d)
+               (rt/ok-val (rt/tensorslot-handle out)))))))))
+
+  ;; MOE_SWIGLU_EXPERTS sorted[T*K,D] offsets[E+1] gate_up[E,2F,D] down[E,D,F] mapping[T,K] weights[T,K].
+  ;; Returns one combined [T,D] tensor.
+  (def handle-swiglu ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 6))
+      (rt/err-val "ERR_INVALID_ARG" "MOE_SWIGLU_EXPERTS expects sorted offsets gate_up down mapping weights")
+      (with-ok ((x (host-arg st args 0 "sorted")) (offsets (host-arg st args 1 "offsets"))
+                (gu (host-arg st args 2 "gate_up")) (down (host-arg st args 3 "down"))
+                (mapping (host-arg st args 4 "mapping")) (weights (host-arg st args 5 "weights")))
+        (cond
+          ((not (and (floats? (rt/tensorslot-dtype x) (list gu down weights))
+                     (fx= (rt/tensorslot-dtype offsets) (rt/DT-I32)) (fx= (rt/tensorslot-dtype mapping) (rt/DT-I32))))
+           (rt/err-val "ERR_DTYPE" "SwiGLU requires matching floats and i32 offsets/mapping"))
+          ((not (and (combine-shapes? x mapping weights) (expert-shapes? x offsets gu down)))
+           (rt/err-val "ERR_SHAPE" "invalid grouped SwiGLU shapes"))
+          (t (run-swiglu! st x offsets gu down mapping weights))))))
+
+  ;; One Mamba2 lane evolves its N state cells before the C projection reads them.
+  (def- mamba-lane! ((s i64) (bp i64) (cp i64) (w i64) (i i64) (bc i64) (n i64)
+                      (decay f64) (input f64) (sum f64)) -> f64 !ffi
+    (if (fx= n 0) sum
+      (let ((next (f64+ (f64* decay (load-f s w i)) (f64* input (load-f bp w bc)))))
+        (store-f! s w i next)
+        (mamba-lane! s bp cp w (fx+ i 1) (fx+ bc 1) (fx- n 1) decay input
+                     (f64+ sum (f64* (load-f cp w bc) (load-f s w i)))))))
+
+  ;; Share raw buffers and strides across Mamba2 heads.
+  (struct MambaRows (x i64) (dt i64) (a i64) (b i64) (c i64) (d i64) (s i64) (y i64)
+                    (w i64) (heads i64) (lanes i64) (group-size i64) (n i64))
+
+  ;; Each lane takes the same head decay but owns its state vector.
+  (def- mamba-head! ((m MambaRows) (i i64) (end i64) (bc0 i64) (decay f64) (delta f64) (skip f64)) -> i64 !ffi
+    (if (fx= i end) 0
+      (let* ((w (mambarows-w m)) (n (mambarows-n m)) (v (load-f (mambarows-x m) w i))
+             (y (mamba-lane! (mambarows-s m) (mambarows-b m) (mambarows-c m) w
+                             (fx* i n) bc0 n decay (f64* delta v) 0.0)))
+        (store-f! (mambarows-y m) w i (f64+ y (f64* skip v)))
+        (mamba-head! m (fx+ i 1) end bc0 decay delta skip))))
+
+  ;; A and D are per-head; adjacent head groups share token-dependent B and C.
+  (def- mamba-rows! ((m MambaRows) (bh i64) (end i64)) -> i64 !ffi
+    (if (fx= bh end) 0
+      (let* ((w (mambarows-w m)) (h (fxmod bh (mambarows-heads m))) (p (mambarows-lanes m))
+             (delta (load-f (mambarows-dt m) w bh)) (decay (math/exp (f64* delta (load-f (mambarows-a m) w h))))
+             (skip (load-f (mambarows-d m) w h)) (bc0 (fx* (fx/ bh (mambarows-group-size m)) (mambarows-n m)))
+             (i (fx* bh p)))
+        (mamba-head! m i (fx+ i p) bc0 decay delta skip)
+        (mamba-rows! m (fx+ bh 1) end))))
+
+  ;; Bind validated tensor storage once outside the recurrence.
+  (def- run-mamba! ((x rt/TensorSlot) (dt rt/TensorSlot) (a rt/TensorSlot) (b rt/TensorSlot)
+                     (c rt/TensorSlot) (d rt/TensorSlot) (state rt/TensorSlot) (out rt/TensorSlot)) -> i64 !ffi
+    (mamba-rows! (make-mambarows (rt/tensorslot-host-ptr x) (rt/tensorslot-host-ptr dt) (rt/tensorslot-host-ptr a)
+                                 (rt/tensorslot-host-ptr b) (rt/tensorslot-host-ptr c) (rt/tensorslot-host-ptr d)
+                                 (rt/tensorslot-host-ptr state) (rt/tensorslot-host-ptr out)
+                                 (rt/dtype-size (rt/tensorslot-dtype x)) (dim x 1) (dim x 2) (fx/ (dim x 1) (dim b 1)) (dim b 2))
+                 0 (rt/tensorslot-numel dt))
+    (rt/tensorslot-handle out))
+
+  ;; Match the Mamba2 SSD grouped tensor layout without GPU tile restrictions.
+  (def- mamba-shapes? ((x rt/TensorSlot) (dt rt/TensorSlot) (a rt/TensorSlot) (b rt/TensorSlot)
+                       (c rt/TensorSlot) (d rt/TensorSlot) (state rt/TensorSlot)) -> bool
+    (and (rank? x 3) (rank? b 3)
+         (let ((batch (dim x 0)) (h (dim x 1)) (p (dim x 2)) (g (dim b 1)) (n (dim b 2)))
+           (and (fx> h 0) (fx> p 0) (fx> g 0) (fx> n 0) (fx= (fxmod h g) 0)
+                (shape? dt (list batch h)) (shape? a (list h)) (shape? d (list h))
+                (shape? b (list batch g n)) (shape? c (list batch g n))
+                (shape? state (list batch h p n))))))
+
+  ;; SSM_MAMBA2_STEP x[B,H,P] dt[B,H] A[H] B[B,G,N] C[B,G,N] D[H] state[B,H,P,N].
+  ;; dt and A are already transformed. Updates state in place and returns y[B,H,P].
+  (def handle-mamba ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 7)) (rt/err-val "ERR_INVALID_ARG" "SSM_MAMBA2_STEP expects x dt A B C D state")
+      (with-ok ((x (host-arg st args 0 "x")) (dt (host-arg st args 1 "dt")) (a (host-arg st args 2 "A"))
+                (b (host-arg st args 3 "B")) (c (host-arg st args 4 "C")) (d (host-arg st args 5 "D"))
+                (state (host-arg st args 6 "state")))
+        (let ((dtype (rt/tensorslot-dtype x)) (inputs (list x dt a b c d)))
+          (cond
+            ((not (floats? dtype (cons state inputs))) (rt/err-val "ERR_DTYPE" "Mamba2 tensors must share f32 or f64"))
+            ((not (mamba-shapes? x dt a b c d state)) (rt/err-val "ERR_SHAPE" "invalid Mamba2 step shapes"))
+            ((aliases? state inputs) (rt/err-val "ERR_INVALID_ARG" "Mamba2 state aliases an input"))
+            (t (with-ok ((out (rt/rt-tensor-alloc! st dtype (rt/tensorslot-shape x) nil)))
+                 (rt/ok-val (run-mamba! x dt a b c d state out)))))))))
+
+  ;; Update then project one column, using its already computed residual.
+  (def- delta-update! ((s i64) (q i64) (k i64) (w i64) (i i64) (idx i64) (nk i64) (nv i64)
+                        (alpha f64) (residual f64) (sum f64)) -> f64 !ffi
+    (if (fx= nk 0) sum
+      (let ((next (f64+ (f64* alpha (load-f s w idx)) (f64* (load-f k w i) residual))))
+        (store-f! s w idx next)
+        (delta-update! s q k w (fx+ i 1) (fx+ idx nv) (fx- nk 1) nv alpha residual
+                       (f64+ sum (f64* (load-f q w i) (load-f s w idx)))))))
+
+  ;; Predict from the decayed state, in the same order as the GPU recurrence.
+  (def- delta-pred ((s i64) (k i64) (w i64) (i i64) (idx i64) (nk i64) (nv i64)
+                    (alpha f64) (sum f64)) -> f64 !ffi
+    (if (fx= nk 0) sum
+      (let ((decayed (f64* (load-f s w idx) alpha)))
+        (delta-pred s k w (fx+ i 1) (fx+ idx nv) (fx- nk 1) nv alpha
+                    (f64+ sum (f64* decayed (load-f k w i)))))))
+
+  ;; Finish predicting before updating any lane of the column in place.
+  (def- delta-column! ((s i64) (q i64) (k i64) (w i64) (base i64) (col i64) (nk i64) (nv i64)
+                        (alpha f64) (beta f64) (v f64)) -> f64 !ffi
+    (let ((pred (delta-pred s k w base col nk nv alpha 0.0)))
+      (delta-update! s q k w base col nk nv alpha (f64* beta (f64- v pred)) 0.0)))
+
+  ;; Share raw buffers and strides across independent DeltaNet heads.
+  (struct DeltaRows (q i64) (k i64) (v i64) (a i64) (b i64) (s i64) (out i64) (w i64) (nk i64) (nv i64))
+
+  ;; State columns do not interact; project each as soon as it is updated.
+  (def- delta-head! ((d DeltaRows) (base i64) (i i64) (col i64) (end i64) (alpha f64) (beta f64)) -> i64 !ffi
+    (if (fx= i end) 0
+      (let* ((w (deltarows-w d))
+             (y (delta-column! (deltarows-s d) (deltarows-q d) (deltarows-k d) w base col
+                               (deltarows-nk d) (deltarows-nv d) alpha beta (load-f (deltarows-v d) w i))))
+        (store-f! (deltarows-out d) w i y)
+        (delta-head! d base (fx+ i 1) (fx+ col 1) end alpha beta))))
+
+  ;; Each batch/head owns an independent K by V state matrix.
+  (def- delta-rows! ((d DeltaRows) (bh i64) (end i64)) -> i64 !ffi
+    (if (fx= bh end) 0
+      (let* ((nk (deltarows-nk d)) (nv (deltarows-nv d)) (w (deltarows-w d)) (v0 (fx* bh nv))
+             (base (fx* bh nk)) (alpha (load-f (deltarows-a d) w bh)) (beta (load-f (deltarows-b d) w bh)))
+        (delta-head! d base v0 (fx* base nv) (fx+ v0 nv) alpha beta)
+        (delta-rows! d (fx+ bh 1) end))))
+
+  ;; Bind validated tensor storage before processing each head.
+  (def- run-delta! ((q rt/TensorSlot) (k rt/TensorSlot) (v rt/TensorSlot) (a rt/TensorSlot)
+                     (b rt/TensorSlot) (state rt/TensorSlot) (out rt/TensorSlot)) -> i64 !ffi
+    (delta-rows! (make-deltarows (rt/tensorslot-host-ptr q) (rt/tensorslot-host-ptr k) (rt/tensorslot-host-ptr v)
+                                 (rt/tensorslot-host-ptr a) (rt/tensorslot-host-ptr b) (rt/tensorslot-host-ptr state)
+                                 (rt/tensorslot-host-ptr out) (rt/dtype-size (rt/tensorslot-dtype q)) (dim k 2) (dim v 2))
+                 0 (rt/tensorslot-numel a))
+    (rt/tensorslot-handle out))
+
+  ;; Check shape agreement before computing state strides.
+  (def- delta-shapes? ((q rt/TensorSlot) (k rt/TensorSlot) (v rt/TensorSlot) (a rt/TensorSlot)
+                       (b rt/TensorSlot) (state rt/TensorSlot)) -> bool
+    (and (rank? q 3) (rank? v 3)
+         (let ((batch (dim q 0)) (h (dim q 1)) (nk (dim q 2)) (nv (dim v 2)))
+           (and (fx> h 0) (fx> nk 0) (fx> nv 0) (shape? k (rt/tensorslot-shape q))
+                (shape? v (list batch h nv)) (shape? a (list batch h)) (shape? b (list batch h))
+                (shape? state (list batch h nk nv))))))
+
+  ;; SSM_DELTANET_STEP q[B,H,K] k[B,H,K] v[B,H,V] alpha[B,H] beta[B,H] state[B,H,K,V].
+  ;; Alpha and beta are already transformed. Updates state in place and returns out[B,H,V].
+  (def handle-delta ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 6)) (rt/err-val "ERR_INVALID_ARG" "SSM_DELTANET_STEP expects q k v alpha beta state")
+      (with-ok ((q (host-arg st args 0 "q")) (k (host-arg st args 1 "k")) (v (host-arg st args 2 "v"))
+                (a (host-arg st args 3 "alpha")) (b (host-arg st args 4 "beta"))
+                (state (host-arg st args 5 "state")))
+        (let ((dtype (rt/tensorslot-dtype q)) (inputs (list q k v a b)))
+          (cond
+            ((not (floats? dtype (cons state inputs))) (rt/err-val "ERR_DTYPE" "DeltaNet tensors must share f32 or f64"))
+            ((not (delta-shapes? q k v a b state)) (rt/err-val "ERR_SHAPE" "invalid DeltaNet step shapes"))
+            ((aliases? state inputs) (rt/err-val "ERR_INVALID_ARG" "DeltaNet state aliases an input"))
+            (t (with-ok ((out (rt/rt-tensor-alloc! st dtype (rt/tensorslot-shape v) nil)))
+                 (rt/ok-val (run-delta! q k v a b state out)))))))))
+
+  ;; Enforce the common [physical block, KV head, token in block, channel] layout.
+  (def- cache-shapes? ((kc rt/TensorSlot) (vc rt/TensorSlot) (bt rt/TensorSlot) (meta rt/TensorSlot) (batch i64)) -> bool
+    (and (rank? kc 4) (shape? vc (rt/tensorslot-shape kc))
+         (fx> (dim kc 0) 0) (fx> (dim kc 1) 0) (fx> (dim kc 2) 0) (fx> (dim kc 3) 0)
+         (rank? bt 2) (fx= (dim bt 0) batch) (fx> (dim bt 1) 0) (shape? meta (list batch))))
+
+  ;; Convert logical page index to a physical page after checking table width.
+  (def- page ((bt i64) (max-blocks i64) (batch i64) (logical i64)) -> i64 !ffi
+    (load-index bt (fx+ (fx* batch max-blocks) logical)))
+
+  ;; Validate all append rows before modifying either physical pool; -1 is padding.
+  (def- valid-append? ((bt i64) (pos i64) (batch i64) (mb i64) (bs i64) (blocks i64) (i i64)) -> bool !ffi
+    (or (fx= i batch)
+        (let ((p (load-index pos i)))
+          (and (or (fx= p -1)
+                   (and (fx>= p 0) (fx< (fx/ p bs) mb)
+                        (let ((b (page bt mb i (fx/ p bs)))) (and (fx>= b 0) (fx< b blocks)))))
+               (valid-append? bt pos batch mb bs blocks (fx+ i 1))))))
+
+  ;; Address one token row within the head-major physical pool.
+  (def- cache-row ((block i64) (head i64) (offset i64) (heads i64) (bs i64) (d i64)) -> i64
+    (requires (and (>= block 0) (>= head 0) (< head heads) (>= offset 0) (< offset bs) (> d 0)
+                   (<= (* (* (* (+ block 1) heads) bs) d) 1152921504606846975)))
+    (ensures (and (>= result 0) (< result (* (* (* (+ block 1) heads) bs) d))))
+    (fx* (fx+ (fx* (fx+ (fx* block heads) head) bs) offset) d))
+
+  ;; Copy the position's contiguous channel row separately for each KV head.
+  (def- append-heads! ((kp i64) (vp i64) (kcp i64) (vcp i64) (src i64) (dst i64)
+                       (h i64) (heads i64) (bs i64) (bytes i64)) -> i64 !ffi
+    (if (fx= h heads) 0
+      (progn
+        (rt/rt-memcpy (fx+ kcp dst) (fx+ kp src) bytes)
+        (rt/rt-memcpy (fx+ vcp dst) (fx+ vp src) bytes)
+        (append-heads! kp vp kcp vcp (fx+ src bytes) (fx+ dst (fx* bs bytes)) (fx+ h 1) heads bs bytes))))
+
+  ;; Scatter in batch order if two writes share a slot.
+  (def- append-rows! ((kp i64) (vp i64) (kcp i64) (vcp i64) (table i64) (pos i64)
+                      (b i64) (end i64) (mb i64) (heads i64) (bs i64) (bytes i64)) -> i64 !ffi
+    (if (fx= b end) 0
+      (let ((p (load-index pos b)))
+        (if (fx< p 0) 0
+          (let ((block (page table mb b (fx/ p bs))) (offset (fxmod p bs)))
+            (append-heads! kp vp kcp vcp (fx* (fx* b heads) bytes) (cache-row block 0 offset heads bs bytes)
+                           0 heads bs bytes)))
+        (append-rows! kp vp kcp vcp table pos (fx+ b 1) end mb heads bs bytes))))
+
+  ;; PAGED_KV_APPEND k[B,Hkv,D] v[B,Hkv,D] k_cache v_cache block_tables[B,M] positions[B].
+  ;; Positions are zero-based logical cache slots; -1 skips a batch row. Does not advance lengths.
+  (def handle-append ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 6))
+      (rt/err-val "ERR_INVALID_ARG" "PAGED_KV_APPEND expects k v k_cache v_cache block_tables positions")
+      (with-ok ((k (host-arg st args 0 "k")) (v (host-arg st args 1 "v"))
+                (kc (host-arg st args 2 "k_cache")) (vc (host-arg st args 3 "v_cache"))
+                (bt (host-arg st args 4 "block_tables")) (pos (host-arg st args 5 "positions")))
+        (let ((inputs (list k v bt pos)))
+          (cond
+            ((not (and (cache-floats? (rt/tensorslot-dtype k) (list v kc vc))
+                       (fx= (rt/tensorslot-dtype bt) (rt/DT-I32)) (fx= (rt/tensorslot-dtype pos) (rt/DT-I32))))
+             (rt/err-val "ERR_DTYPE" "append requires matching floats and i32 table/positions"))
+            ((not (and (rank? k 3) (shape? v (rt/tensorslot-shape k)) (cache-shapes? kc vc bt pos (dim k 0))
+                       (fx= (dim k 1) (dim kc 1)) (fx= (dim k 2) (dim kc 3))))
+             (rt/err-val "ERR_SHAPE" "invalid paged cache append shapes"))
+            ((or (aliases? kc (cons vc inputs)) (aliases? vc inputs))
+             (rt/err-val "ERR_INVALID_ARG" "cache output aliases another tensor"))
+            ((not (valid-append? (rt/tensorslot-host-ptr bt) (rt/tensorslot-host-ptr pos) (dim k 0)
+                                 (dim bt 1) (dim kc 2) (dim kc 0) 0))
+             (rt/err-val "ERR_INVALID_ARG" "append position or physical block out of range"))
+            (t (rt/ok-val (append-rows! (rt/tensorslot-host-ptr k) (rt/tensorslot-host-ptr v)
+                                        (rt/tensorslot-host-ptr kc) (rt/tensorslot-host-ptr vc)
+                                        (rt/tensorslot-host-ptr bt) (rt/tensorslot-host-ptr pos)
+                                        0 (dim k 0) (dim bt 1) (dim kc 1) (dim kc 2)
+                                        (fx* (dim kc 3) (rt/dtype-size (rt/tensorslot-dtype kc)))))))))))
+
+  ;; Unused table entries need not name allocated pages.
+  (def- valid-prefix? ((table i64) (blocks i64) (i i64) (used i64)) -> bool !ffi
+    (or (fx= i used)
+        (let ((id (load-index table i)))
+          (and (fx>= id 0) (fx< id blocks) (valid-prefix? table blocks (fx+ i 1) used)))))
+
+  ;; Return the longest context for sizing one shared score row, or -1 on error.
+  (def- validate-contexts ((bt i64) (lens i64) (batch i64) (mb i64) (bs i64) (blocks i64)
+                           (b i64) (max-len i64)) -> i64 !ffi
+    (if (fx= b batch) max-len
+      (let* ((n (load-index lens b)) (used (if (fx<= n 0) 0 (fx+ (fx/ (fx- n 1) bs) 1))))
+        (if (or (fx< n 0) (fx> used mb) (not (valid-prefix? (fx+ bt (fx* (fx* b mb) 4)) blocks 0 used))) -1
+          (validate-contexts bt lens batch mb bs blocks (fx+ b 1) (if (fx> n max-len) n max-len))))))
+
+  ;; Store the scores in logical token order and return the maximum for stable softmax.
+  (def- attention-scores! ((scratch i64) (qp i64) (kp i64) (w i64) (row i64) (table-row i64)
+                            (kh i64) (heads i64) (bs i64) (d i64) (n i64) (scale f64) (i i64) (mx f64)) -> f64 !ffi
+    (if (fx= i n) mx
+      (let* ((block (load-index table-row (fx/ i bs))) (ki (cache-row block kh (fxmod i bs) heads bs d))
+             (score (f64* scale (dot qp kp w row ki 1 d))))
+        (ffi-write-f64 scratch (fx* i 8) score)
+        (attention-scores! scratch qp kp w row table-row kh heads bs d n scale (fx+ i 1)
+                           (if (or (fx= i 0) (f64> score mx)) score mx)))))
+
+  ;; Update the numerator row once for each logical position.
+  (def- weighted-value! ((acc i64) (vp i64) (w i64) (vi i64) (d i64) (j i64) (prob f64)) -> i64 !ffi
+    (if (fx= j d) 0
+      (let ((off (fx* j 8)))
+        (ffi-write-f64 acc off (f64+ (ffi-read-f64 acc off) (f64* prob (load-f vp w (fx+ vi j)))))
+        (weighted-value! acc vp w vi d (fx+ j 1) prob))))
+
+  ;; Accumulate weighted values and a denominator in logical position order.
+  (def- attention-sum! ((scratch i64) (acc i64) (vp i64) (w i64) (table-row i64)
+                         (kh i64) (heads i64) (bs i64) (d i64) (n i64) (mx f64) (i i64) (den f64)) -> f64 !ffi
+    (if (fx= i n) den
+      (let* ((block (load-index table-row (fx/ i bs))) (vi (cache-row block kh (fxmod i bs) heads bs d))
+             (prob (math/exp (f64- (ffi-read-f64 scratch (fx* i 8)) mx))))
+        (weighted-value! acc vp w vi d 0 prob)
+        (attention-sum! scratch acc vp w table-row kh heads bs d n mx (fx+ i 1) (f64+ den prob)))))
+
+  ;; Normalize a D-wide numerator row only after all context positions are reduced.
+  (def- write-attention! ((acc i64) (out i64) (w i64) (row i64) (j i64) (d i64) (den f64)) -> i64 !ffi
+    (if (fx= j d) 0
+      (progn
+        (store-f! out w (fx+ row j) (f64/ (ffi-read-f64 acc (fx* j 8)) den))
+        (write-attention! acc out w row (fx+ j 1) d den))))
+
+  ;; Carry validated physical pool layout across all query heads.
+  (struct DecodeRows (out i64) (q i64) (k i64) (v i64) (w i64) (hq i64) (hk i64) (bs i64) (d i64)
+                     (ws i64) (acc i64) (scale f64))
+
+  ;; Query heads in each contiguous GQA group share a KV head (including MQA).
+  (def- decode-heads! ((c DecodeRows) (table i64) (n i64) (b i64) (h i64)) -> i64 !ffi
+    (if (fx= h (decoderows-hq c)) 0
+      (let* ((d (decoderows-d c)) (w (decoderows-w c)) (hq (decoderows-hq c)) (hk (decoderows-hk c))
+             (row (fx* (fx+ (fx* b hq) h) d)) (out (decoderows-out c)) (bs (decoderows-bs c))
+             (kh (fx/ h (fx/ hq hk))) (ws (decoderows-ws c)) (acc (decoderows-acc c)))
+        (if (fx= n 0) (rt/rt-memset (fx+ out (fx* row w)) 0 (fx* d w))
+          (let ((mx (attention-scores! ws (decoderows-q c) (decoderows-k c) w row table kh hk bs d n (decoderows-scale c) 0 0.0)))
+            (rt/rt-memset acc 0 (fx* d 8))
+            (write-attention! acc out w row 0 d (attention-sum! ws acc (decoderows-v c) w table kh hk bs d n mx 0 0.0))))
+        (decode-heads! c table n b (fx+ h 1)))))
+
+  ;; Use one score/accumulator workspace for the whole decode call.
+  (def- decode-batches! ((c DecodeRows) (bt i64) (lens i64) (mb i64) (b i64) (end i64)) -> i64 !ffi
+    (if (fx= b end) 0
+      (progn
+        (decode-heads! c (fx+ bt (fx* (fx* b mb) 4)) (load-index lens b) b 0)
+        (decode-batches! c bt lens mb (fx+ b 1) end))))
+
+  ;; Bind tensor storage to the CPU decode shape and workspace.
+  (def- run-decode! ((out rt/TensorSlot) (q rt/TensorSlot) (kc rt/TensorSlot) (vc rt/TensorSlot)
+                      (bt rt/TensorSlot) (lens rt/TensorSlot) (scale f64) (ws i64) (max-len i64)) -> i64 !ffi
+    (decode-batches! (make-decoderows (rt/tensorslot-host-ptr out) (rt/tensorslot-host-ptr q)
+                                      (rt/tensorslot-host-ptr kc) (rt/tensorslot-host-ptr vc)
+                                      (rt/dtype-size (rt/tensorslot-dtype q)) (dim q 1) (dim kc 1) (dim kc 2)
+                                      (dim kc 3) ws (fx+ ws (fx* max-len 8)) scale)
+                    (rt/tensorslot-host-ptr bt) (rt/tensorslot-host-ptr lens) (dim bt 1) 0 (dim q 0)))
+
+  ;; Locate the end of a decimal digit run for strict wire-scale validation.
+  (def- digits-end ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+      (digits-end s (fx+ i 1)) i))
+
+  ;; Skip one optional sign, but never index past the token.
+  (def- after-sign ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (or (fx= (byte s i) 43) (fx= (byte s i) 45))) (fx+ i 1) i))
+
+  ;; Validate a full decimal token before calling the frozen facade's permissive parser.
+  (def- decimal? ((s str)) -> bool
+    (let* ((n (len s)) (start (after-sign s 0)) (whole (digits-end s start))
+           (frac (if (and (fx< whole n) (fx= (byte s whole) 46)) (fx+ whole 1) whole))
+           (end (digits-end s frac)))
+      (and (or (fx> whole start) (fx> end frac))
+           (or (fx= end n)
+               (and (or (fx= (byte s end) 69) (fx= (byte s end) 101))
+                    (let ((exp (after-sign s (fx+ end 1))))
+                      (and (fx< exp n) (fx= (digits-end s exp) n))))))))
+
+  ;; Parse a finite attention scale without accepting trailing junk.
+  (def- scale-arg ((args (list str)) (i i64)) -> (pair sym any) !ffi
+    (with-ok ((txt (rt/arg-str args i "scale")))
+      (if (not (decimal? txt)) (rt/err-val "ERR_INVALID_ARG" "invalid attention scale")
+        (with-ok ((v (rt/arg-f64 args i "scale")))
+          (if (finite? v) (rt/ok-val v) (rt/err-val "ERR_INVALID_ARG" "attention scale must be finite"))))))
+
+  ;; The wire dimensions are redundant for CPU tensors; require agreement with metadata.
+  (def- decode-dims ((args (list str)) (q rt/TensorSlot) (kc rt/TensorSlot) (bt rt/TensorSlot)) -> (pair sym any)
+    (with-ok ((b (rt/arg-i64 args 6 "B")) (hq (rt/arg-i64 args 7 "H_q")) (hk (rt/arg-i64 args 8 "H_kv"))
+              (d (rt/arg-i64 args 9 "D")) (bs (rt/arg-i64 args 10 "block_size")) (mb (rt/arg-i64 args 11 "max_blocks"))
+              (part (if (fx= (length args) 14) (rt/arg-u64 args 13 "part_blocks") (rt/ok-val 0))))
+      (if (and (shape? q (list b hq d)) (fx= hk (dim kc 1)) (fx= bs (dim kc 2)) (fx= mb (dim bt 1)))
+        (rt/ok-val part) (rt/err-val "ERR_SHAPE" "decode dimensions disagree with tensor metadata"))))
+
+  ;; Validate page ranges for every sequence before touching the caller's output.
+  (def- checked-decode! ((st rt/RtState) (args (list str)) (out rt/TensorSlot) (q rt/TensorSlot)
+                          (kc rt/TensorSlot) (vc rt/TensorSlot) (bt rt/TensorSlot) (lens rt/TensorSlot)) -> (pair sym any) !ffi
+    (with-ok ((_part (decode-dims args q kc bt)) (scale (scale-arg args 12)))
+      (let ((max-len (validate-contexts (rt/tensorslot-host-ptr bt) (rt/tensorslot-host-ptr lens)
+                                        (dim q 0) (dim bt 1) (dim kc 2) (dim kc 0) 0 0)))
+        (if (fx< max-len 0) (rt/err-val "ERR_INVALID_ARG" "invalid context length or physical block")
+          (with-ok ((ws (workspace st (fx+ max-len (dim q 2)) 8)))
+            (rt/ok-val (run-decode! out q kc vc bt lens scale ws max-len)))))))
+
+  ;; PAGED_ATTN_DECODE out q k_cache v_cache block_tables context_lens B Hq Hkv D block_size max_blocks scale [part_blocks].
+  ;; Matches the CUDA argument order. CPU ignores partitioning and writes zeros for empty contexts.
+  (def handle-decode ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (or (fx= (length args) 13) (fx= (length args) 14)))
+      (rt/err-val "ERR_INVALID_ARG" "PAGED_ATTN_DECODE expects six handles, six dimensions, scale and optional part_blocks")
+      (with-ok ((out (host-arg st args 0 "out")) (q (host-arg st args 1 "q"))
+                (kc (host-arg st args 2 "k_cache")) (vc (host-arg st args 3 "v_cache"))
+                (bt (host-arg st args 4 "block_tables")) (lens (host-arg st args 5 "context_lens")))
+        (cond
+          ((not (and (cache-floats? (rt/tensorslot-dtype q) (list out kc vc))
+                     (fx= (rt/tensorslot-dtype bt) (rt/DT-I32)) (fx= (rt/tensorslot-dtype lens) (rt/DT-I32))))
+           (rt/err-val "ERR_DTYPE" "decode requires matching f32/f64/BF16 and i32 table/lengths"))
+          ((not (and (rank? q 3) (shape? out (rt/tensorslot-shape q)) (cache-shapes? kc vc bt lens (dim q 0))
+                     (fx= (dim q 2) (dim kc 3)) (fx> (dim q 1) 0) (fx= (fxmod (dim q 1) (dim kc 1)) 0)))
+           (rt/err-val "ERR_SHAPE" "invalid paged decode or GQA shapes"))
+          ((aliases? out (list q kc vc bt lens)) (rt/err-val "ERR_INVALID_ARG" "decode output aliases an input"))
+          (t (checked-decode! st args out q kc vc bt lens))))))
+
+  ;; Register exact spellings; storing effectful handlers requires dynamic capability.
+  (def register-moe-ssm-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
+    (let* ((r1 (rt/verb-register! reg "MOE_TOPK_GATE" handle-gate))
+           (r2 (rt/verb-register! r1 "MOE_SCATTER_TOKENS" handle-scatter))
+           (r3 (rt/verb-register! r2 "MOE_COMBINE_EXPERTS" handle-combine))
+           (r4 (rt/verb-register! r3 "MOE_SWIGLU_EXPERTS" handle-swiglu))
+           (r5 (rt/verb-register! r4 "SSM_MAMBA2_STEP" handle-mamba))
+           (r6 (rt/verb-register! r5 "SSM_DELTANET_STEP" handle-delta))
+           (r7 (rt/verb-register! r6 "PAGED_KV_APPEND" handle-append)))
+      (rt/verb-register! r7 "PAGED_ATTN_DECODE" handle-decode))))

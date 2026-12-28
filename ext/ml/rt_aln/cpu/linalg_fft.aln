@@ -1,0 +1,1171 @@
+;;; CPU linear algebra and spectral verbs over f32 and f64 host tensors. Handles are decimal strings, matrices
+;;; are row-major, and flags are 0 or 1. Bracketed arguments are optional and show their default. A verb with
+;;; one result returns its handle; the others return a list of handles in the order shown.
+;;;
+;;; Matrices sit in the last two dimensions and any leading dimensions are a batch:
+;;;   LINALG_CHOLESKY a [upper=0]                                   L with L L^T = a, or U with U^T U = a
+;;;   LINALG_TRIANGULAR_SOLVE a b [upper=0] [trans=0] [unit=0]      x with op(a) x = b
+;;;   LINALG_LU_SOLVE a b                                           x with a x = b
+;;;   LINALG_INV a
+;;;   LINALG_QR a                                                   q [m, k], r [k, n] with k = min(m, n)
+;;;   LINALG_EIGH a                                                 ascending w [n], eigenvector columns q [n, n]
+;;;   LINALG_SVD a                                                  u [m, k], descending s [k], v^T [k, n]
+;;;   LINALG_DET a | LINALG_TRACE a                                 one value per matrix
+;;; A right-hand side b is [.., n, k], or [.., n] for a single vector per matrix.
+;;;
+;;; Transforms run along the last axis, and complex data is a pair of tensors (re, im). Inverses divide by n:
+;;;   FFT_1D re [im] | IFFT_1D re [im]                              re, im [.., n]
+;;;   RFFT_1D x                                                     re, im [.., n / 2 + 1]
+;;;   IRFFT_1D re im [n=2 * (bins - 1)]                             x [.., n]
+;;;   STFT_1D x n-fft hop [window=hann|hamming|rect] [center=1]     re, im [.., frames, n-fft / 2 + 1]
+;;; STFT windows are periodic, and center reflects n-fft / 2 samples at both ends so frame i is centered at
+;;; sample i * hop. The frames-by-bins layout is the one CPU_ISTFT_F64 reads.
+;;;
+;;; Everything is computed in f64 and rounded once on output. A pivot within the rounding error of the sum that
+;;; produced it counts as zero, so LU reports ERR_SINGULAR and Cholesky ERR_NOT_SPD without penalizing a matrix
+;;; that is merely badly scaled. This is not a condition estimate: when the leading block is itself nearly
+;;; singular, its larger errors can hide an exact rank deficiency. LU equilibrates rows and columns by powers
+;;; of two. Solve and inverse return ERR_NONFINITE if an intermediate or output is not finite. Determinants
+;;; outside the output range round to signed infinity or signed zero.
+
+(module cpu.linalg_fft
+  (import cpu.rt_iface :as rt)
+  (import macros :as m)
+  (import ml.math_pure :as mp)
+  (export register-linalg-fft-verbs!)
+
+  ;; ---- Results and scratch memory ----
+
+  ;; A contract result, ('ok . value) or ('err . RtErr).
+  (type Res (pair sym any))
+
+  ;; True for a failed contract result.
+  (def- err? ((r Res)) -> bool (eq (car r) 'err))
+
+  ;; The result of a kernel that only writes memory.
+  (def- done () -> Res (rt/ok-val 0))
+
+  ;; Calls f on lo..hi-1 for its effects.
+  (def- each ((i i64) (hi i64) (f (fn (i64) any !ffi))) -> i64 !ffi
+    (if (fx>= i hi) 0 (progn (f i) (each (fx+ i 1) hi f))))
+
+  ;; Calls f on lo..hi-1 and stops at the first failure.
+  (def- each-ok ((i i64) (hi i64) (f (fn (i64) Res !ffi))) -> Res !ffi
+    (if (fx>= i hi)
+      (done)
+      (let ((r (f i))) (if (err? r) r (each-ok (fx+ i 1) hi f)))))
+
+  ;; Frees every tensor in a list, for a verb that fails after allocating its outputs.
+  (def- free-all! ((st rt/RtState) (slots (list rt/TensorSlot))) -> i64 !ffi
+    (if (null slots)
+      0
+      (progn (rt/rt-tensor-free! st (rt/tensorslot-handle (car slots))) (free-all! st (cdr slots)))))
+
+  ;; Allocates one tensor per shape, or none at all.
+  (def- alloc-all! ((st rt/RtState) (dt i64) (shapes (list (list i64))) (acc (list rt/TensorSlot))) -> Res !ffi
+    (if (null shapes)
+      (rt/ok-val (reverse acc))
+      (let ((r (rt/rt-tensor-alloc! st dt (car shapes) nil)))
+        (if (err? r)
+          (progn (free-all! st acc) r)
+          (alloc-all! st dt (cdr shapes) (cons (cdr r) acc))))))
+
+  ;; Host addresses of the given tensors.
+  (def- host-ptrs ((slots (list rt/TensorSlot))) -> (list i64)
+    (if (null slots) (list) (cons (rt/tensorslot-host-ptr (car slots)) (host-ptrs (cdr slots)))))
+
+  ;; Handles of the given tensors.
+  (def- handles ((slots (list rt/TensorSlot))) -> (list i64)
+    (if (null slots) (list) (cons (rt/tensorslot-handle (car slots)) (handles (cdr slots)))))
+
+  ;; Allocates the outputs and a scratch buffer of f64 words, runs f on their addresses, and always releases the
+  ;; scratch. An empty batch (items = 0) skips f, so its unused matrix dimensions never size a buffer.
+  (def- compute! ((st rt/RtState) (dt i64) (shapes (list (list i64))) (items i64) (words i64)
+                  (f (fn ((list i64) i64) Res !ffi))) -> Res !ffi
+    (m/let-ok ((outs (alloc-all! st dt shapes (list))))
+      (let* ((ws (rt/rt-host-alloc! st (if (fx= items 0) 0 (fx* words 8))))
+             (r (if (or (err? ws) (fx= items 0)) ws (f (host-ptrs outs) (cdr ws)))))
+        (if (err? ws) ws (rt/rt-host-free! st (cdr ws)))
+        (cond
+          ((err? r) (free-all! st outs) r)
+          ((null (cdr outs)) (rt/ok-val (rt/tensorslot-handle (car outs))))
+          (t (rt/ok-val (handles outs)))))))
+
+  ;; ---- f64 scratch vectors, addressed by byte pointers ----
+
+  ;; Address of element i.
+  (defmacro at+ (p i) `(fx+ ,p (fx* ,i 8)))
+
+  ;; Element i.
+  (def- f@ ((p i64) (i i64)) -> f64 !ffi (ffi-read-f64 p (fx* i 8)))
+
+  ;; Stores element i.
+  (def- f! ((p i64) (i i64) (v f64)) -> i64 !ffi (progn (ffi-write-f64 p (fx* i 8) v) 0))
+
+  ;; Double precision machine epsilon, 2^-52.
+  (def- eps () -> f64 2.220446049250313e-16)
+
+  ;; Relative size, per term of the sum behind it, below which a pivot is indistinguishable from zero.
+  (def- pivot-tol () -> f64 (f64* 8.0 (eps)))
+
+  ;; Magnitude.
+  (def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Dot product of two contiguous vectors.
+  (def- dot ((a i64) (b i64) (n i64)) -> f64 !ffi (ffi-f64-dot-ptr a b n))
+
+  ;; Sum of |a[i] b[i]|, the scale of the rounding error in a dot product.
+  (def- abs-dot ((a i64) (b i64) (i i64) (n i64) (acc f64)) -> f64 !ffi
+    (if (fx>= i n) acc (abs-dot a b (fx+ i 1) n (f64+ acc (fabs (f64* (f@ a i) (f@ b i)))))))
+
+  ;; y += a x.
+  (def- axpy! ((y i64) (a f64) (x i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (progn (f! y i (f64-fma a (f@ x i) (f@ y i))) (axpy! y a x (fx+ i 1) n))))
+
+  ;; x *= a, over n elements a fixed number of elements apart.
+  (def- scale! ((x i64) (step i64) (a f64) (n i64)) -> i64 !ffi
+    (if (fx<= n 0) 0 (progn (f! x 0 (f64* a (f@ x 0))) (scale! (at+ x step) step a (fx- n 1)))))
+
+  ;; Exchanges two contiguous vectors.
+  (def- swap! ((a i64) (b i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (let ((x (f@ a i)))
+        (f! a i (f@ b i))
+        (f! b i x)
+        (swap! a b (fx+ i 1) n))))
+
+  ;; Applies the plane rotation (p, q) <- (c p - s q, s p + c q) to n elements step apart.
+  (def- rotate! ((p i64) (q i64) (step i64) (c f64) (s f64) (n i64)) -> i64 !ffi
+    (if (fx<= n 0)
+      0
+      (let ((x (f@ p 0)) (y (f@ q 0)))
+        (f! p 0 (f64- (f64* c x) (f64* s y)))
+        (f! q 0 (f64+ (f64* s x) (f64* c y)))
+        (rotate! (at+ p step) (at+ q step) step c s (fx- n 1)))))
+
+  ;; True for finite values, including signed zeros and subnormals.
+  (def- finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+  ;; Largest magnitude, or infinity as soon as a NaN or infinity appears.
+  (def- amax ((x i64) (i i64) (n i64) (acc f64)) -> f64 !ffi
+    (if (fx>= i n)
+      acc
+      (let ((v (fabs (f@ x i))))
+        (cond
+          ((not (finite? v)) (f64/ 1.0 0.0))
+          ((f64> v acc) (amax x (fx+ i 1) n v))
+          (t (amax x (fx+ i 1) n acc))))))
+
+  ;; Biased binary64 exponent.
+  (def- exponent ((x f64)) -> i64
+    (let ((e (u64-and (u64-shr (f64->bits x) 52) 2047))) (if (fixnump e) e 0)))
+
+  ;; Exact 2^k, with k clamped to the normal range.
+  (def- pow2 ((k i64)) -> f64
+    (bits->f64 (u64-shl (fx+ 1023 (cond ((fx< k -1022) -1022) ((fx> k 1023) 1023) (t k))) 52)))
+
+  ;; A power of two that brings a finite magnitude near 1, so squaring it can neither overflow nor vanish. Both
+  ;; the factor and its reciprocal are exact.
+  (def- unit-scale ((x f64)) -> f64
+    (if (f64= x 0.0) 1.0 (pow2 (fx- 1023 (exponent x)))))
+
+  ;; ---- Tensor arguments ----
+
+  ;; A batch of row-major matrices in a host tensor.
+  (struct Mat (dt i64) (ptr i64) (batch (list i64)) (items i64) (m i64) (n i64))
+
+  ;; Dimensions stay below this so every offset and dot product length is safe.
+  (def- max-dim () -> i64 268435456)
+
+  ;; Smaller of two dimensions.
+  (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Rejects a wrong argument count, quoting the verb's usage.
+  (def- arity ((args (list str)) (lo i64) (hi i64) (usage str)) -> Res
+    (let ((n (length args)))
+      (if (or (fx< n lo) (fx> n hi)) (rt/err-val "ERR_INVALID_ARG" (cat "expected " usage)) (done))))
+
+  ;; An f32 or f64 host tensor.
+  (def- float-arg ((st rt/RtState) (args (list str)) (i i64) (name str)) -> Res !ffi
+    (m/let-ok ((x (rt/arg-tensor st args i name)))
+      (cond
+        ((or (rt/rt-is-cuda st) (rt/tensorslot-is-cuda x))
+         (rt/err-val "ERR_NO_CUDA" (cat name " must be a host tensor")))
+        ((not (or (fx= (rt/tensorslot-dtype x) (rt/DT-F32)) (fx= (rt/tensorslot-dtype x) (rt/DT-F64))))
+         (rt/err-val "ERR_DTYPE" (cat name " must be f32 or f64")))
+        (t (rt/ok-val x)))))
+
+  ;; An optional 0 or 1.
+  (def- flag-arg ((args (list str)) (i i64) (name str) (default bool)) -> Res
+    (if (fx<= (length args) i)
+      (rt/ok-val default)
+      (m/let-ok ((v (rt/arg-str args i name)))
+        (cond
+          ((equal v "0") (rt/ok-val nil))
+          ((equal v "1") (rt/ok-val t))
+          (t (rt/err-val "ERR_INVALID_ARG" (cat name " must be 0 or 1")))))))
+
+  ;; First k elements.
+  (def- take ((xs (list i64)) (k i64)) -> (list i64)
+    (if (or (fx<= k 0) (null xs)) (list) (cons (car xs) (take (cdr xs) (fx- k 1)))))
+
+  ;; Shape without its last k dimensions.
+  (def- leading ((shape (list i64)) (k i64)) -> (list i64) (take shape (fx- (length shape) k)))
+
+  ;; Dimensions that a kernel can index.
+  (def- dim-ok? ((n i64)) -> bool (and (fx> n 0) (fx<= n (max-dim))))
+
+  ;; Views a tensor as matrices, or as single columns when column? is set.
+  (def- as-mat ((x rt/TensorSlot) (column? bool) (name str)) -> Res
+    (let* ((shape (rt/tensorslot-shape x)) (rank (length shape)) (tail (if column? 1 2)))
+      (if (fx< rank tail)
+        (rt/err-val "ERR_SHAPE" (cat name " has too few dimensions"))
+        (let ((batch (leading shape tail)) (m (nth (fx- rank tail) shape)) (n (if column? 1 (nth (fx- rank 1) shape))))
+          (rt/ok-val (make-mat (rt/tensorslot-dtype x) (rt/tensorslot-host-ptr x) batch (rt/shape-numel batch) m n))))))
+
+  ;; A batch of nonempty matrices.
+  (def- mat-arg ((st rt/RtState) (args (list str)) (i i64) (name str)) -> Res !ffi
+    (m/let-ok ((x (float-arg st args i name)) (a (as-mat x nil name)))
+      (if (and (dim-ok? (mat-m a)) (dim-ok? (mat-n a)))
+        (rt/ok-val a)
+        (rt/err-val "ERR_SHAPE" (cat name " has an empty or oversized matrix dimension")))))
+
+  ;; A batch of nonempty square matrices.
+  (def- square-arg ((st rt/RtState) (args (list str)) (i i64) (name str)) -> Res !ffi
+    (m/let-ok ((a (mat-arg st args i name)))
+      (if (fx= (mat-m a) (mat-n a)) (rt/ok-val a) (rt/err-val "ERR_SHAPE" (cat name " must be square")))))
+
+  ;; The right-hand sides matching the square matrices a: same dtype, batch and row count.
+  (def- rhs-arg ((st rt/RtState) (args (list str)) (a Mat)) -> Res !ffi
+    (m/let-ok ((x (float-arg st args 1 "b"))
+               (b (as-mat x (fx= (length (rt/tensorslot-shape x)) (fx+ (length (mat-batch a)) 1)) "b")))
+      (cond
+        ((not (fx= (mat-dt a) (mat-dt b))) (rt/err-val "ERR_DTYPE" "a and b must have the same dtype"))
+        ((not (and (equal (mat-batch a) (mat-batch b)) (fx= (mat-n a) (mat-m b)) (fx<= (mat-n b) (max-dim))))
+         (rt/err-val "ERR_SHAPE" "b does not match the batch or row count of a"))
+        (t (rt/ok-val (cons b (rt/tensorslot-shape x)))))))
+
+  ;; Shape of one result matrix per batch entry.
+  (def- with-batch ((a Mat) (dims (list i64))) -> (list i64) (append (mat-batch a) dims))
+
+  ;; Address of element i of a tensor buffer.
+  (def- elt ((dt i64) (p i64) (i i64)) -> i64 (fx+ p (fx* i (rt/dtype-size dt))))
+
+  ;; Address of matrix b of a batch.
+  (def- mat-at ((a Mat) (b i64)) -> i64 (elt (mat-dt a) (mat-ptr a) (fx* b (fx* (mat-m a) (mat-n a)))))
+
+  ;; Copies n tensor elements sstep apart into f64 elements, multiplying by k.
+  (def- load! ((dst i64) (dt i64) (src i64) (sstep i64) (n i64) (k f64)) -> i64 !ffi
+    (let ((step (fx* sstep (rt/dtype-size dt))))
+      (if (fx= dt (rt/DT-F32)) (load-f32! dst src step n k) (load-f64! dst src step n k))))
+
+  ;; load! from f32, with the source step in bytes.
+  (def- load-f32! ((dst i64) (src i64) (step i64) (n i64) (k f64)) -> i64 !ffi
+    (if (fx<= n 0)
+      0
+      (progn (ffi-write-f64 dst 0 (f64* k (ffi-read-f32 src 0))) (load-f32! (fx+ dst 8) (fx+ src step) step (fx- n 1) k))))
+
+  ;; load! from f64, with the source step in bytes.
+  (def- load-f64! ((dst i64) (src i64) (step i64) (n i64) (k f64)) -> i64 !ffi
+    (if (fx<= n 0)
+      0
+      (progn (ffi-write-f64 dst 0 (f64* k (ffi-read-f64 src 0))) (load-f64! (fx+ dst 8) (fx+ src step) step (fx- n 1) k))))
+
+  ;; Copies n f64 elements into tensor elements dstep apart, multiplying by k and rounding once.
+  (def- store! ((dt i64) (dst i64) (dstep i64) (src i64) (n i64) (k f64)) -> i64 !ffi
+    (let ((step (fx* dstep (rt/dtype-size dt))))
+      (if (fx= dt (rt/DT-F32)) (store-f32! dst step src n k) (store-f64! dst step src n k))))
+
+  ;; store! to f32, with the destination step in bytes.
+  (def- store-f32! ((dst i64) (step i64) (src i64) (n i64) (k f64)) -> i64 !ffi
+    (if (fx<= n 0)
+      0
+      (progn (ffi-write-f32 dst 0 (f64* k (ffi-read-f64 src 0))) (store-f32! (fx+ dst step) step (fx+ src 8) (fx- n 1) k))))
+
+  ;; store! to f64, with the destination step in bytes.
+  (def- store-f64! ((dst i64) (step i64) (src i64) (n i64) (k f64)) -> i64 !ffi
+    (if (fx<= n 0)
+      0
+      (progn (ffi-write-f64 dst 0 (f64* k (ffi-read-f64 src 0))) (store-f64! (fx+ dst step) step (fx+ src 8) (fx- n 1) k))))
+
+  ;; Loads an m by n matrix, or its transpose, as contiguous scratch rows.
+  (def- load-mat! ((dst i64) (dt i64) (src i64) (m i64) (n i64) (trans bool)) -> i64 !ffi
+    (if trans
+      (each 0 n (lambda (j) (load! (at+ dst (fx* j m)) dt (elt dt src j) n m 1.0)))
+      (load! dst dt src 1 (fx* m n) 1.0)))
+
+  ;; Stores an m by n matrix from scratch rows that hold it, or its transpose.
+  (def- store-mat! ((dt i64) (dst i64) (m i64) (n i64) (src i64) (trans bool) (k f64)) -> i64 !ffi
+    (if trans
+      (each 0 n (lambda (j) (store! dt (elt dt dst j) n (at+ src (fx* j m)) m k)))
+      (store! dt dst 1 src (fx* m n) k)))
+
+  ;; Loads a finite m by n matrix (or its transpose) and returns its largest magnitude.
+  (def- load-finite! ((dst i64) (a Mat) (b i64) (trans bool)) -> Res !ffi
+    (let ((m (mat-m a)) (n (mat-n a)))
+      (load-mat! dst (mat-dt a) (mat-at a b) m n trans)
+      (let ((big (amax dst 0 (fx* m n) 0.0)))
+        (if (f64< big (f64/ 1.0 0.0)) (rt/ok-val big) (rt/err-val "ERR_INVALID_ARG" "matrix has a NaN or infinite entry")))))
+
+  ;; ---- Triangular systems, Cholesky and LU ----
+
+  ;; Solves t x = x in place for a triangular t stored by rows. The other triangle is never read.
+  (def- tri-solve! ((t i64) (n i64) (x i64) (lower bool) (unit bool)) -> i64 !ffi
+    (each 0 n
+      (lambda (step)
+        (let* ((i (if lower step (fx- (fx- n 1) step)))
+               (row (at+ t (fx* i n)))
+               (sum (if lower
+                      (dot row x i)
+                      (dot (at+ row (fx+ i 1)) (at+ x (fx+ i 1)) step)))
+               (v (f64- (f@ x i) sum)))
+          (f! x i (if unit v (f64/ v (f@ row i))))))))
+
+  ;; True when a square matrix equals its transpose within tol.
+  (def- symmetric? ((a i64) (n i64) (i i64) (j i64) (tol f64)) -> bool !ffi
+    (cond
+      ((fx>= i n) t)
+      ((fx>= j i) (symmetric? a n (fx+ i 1) 0 tol))
+      ((f64> (fabs (f64- (f@ a (fx+ (fx* i n) j)) (f@ a (fx+ (fx* j n) i)))) tol) nil)
+      (t (symmetric? a n i (fx+ j 1) tol))))
+
+  ;; Loads a finite symmetric matrix and returns its largest magnitude. The tolerance allows for the rounding in
+  ;; a matrix that was itself computed in the tensor's precision.
+  (def- load-symmetric! ((dst i64) (a Mat) (b i64)) -> Res !ffi
+    (m/let-ok ((big (load-finite! dst a b nil)))
+      (if (symmetric? dst (mat-n a) 0 0 (f64* big (if (fx= (mat-dt a) (rt/DT-F32)) 1e-5 1e-10)))
+        (rt/ok-val big)
+        (rt/err-val "ERR_INVALID_ARG" "matrix is not symmetric"))))
+
+  ;; Overwrites a symmetric matrix by rows with its Cholesky factor L, reading only the lower triangle and
+  ;; clearing the upper one. Returns nil unless every pivot is clearly positive.
+  (def- cholesky! ((a i64) (n i64) (i i64)) -> bool !ffi
+    (if (fx>= i n)
+      t
+      (let ((row (at+ a (fx* i n))))
+        (each 0 i
+          (lambda (j)
+            (let ((other (at+ a (fx* j n))))
+              (f! row j (f64/ (f64- (f@ row j) (dot row other j)) (f@ other j))))))
+        (let* ((diag (f@ row i)) (pivot (f64- diag (dot row row i))))
+          (if (not (f64> pivot (f64* (fabs diag) (f64* (pivot-tol) (f64 i)))))
+            nil
+            (progn
+              (f! row i (f64sqrt pivot))
+              (each (fx+ i 1) n (lambda (j) (f! row j 0.0)))
+              (cholesky! a n (fx+ i 1))))))))
+
+  ;; Row at or below i with the largest magnitude in column j, preferring the first.
+  (def- pivot-row ((a i64) (n i64) (j i64) (i i64) (best i64) (big f64)) -> i64 !ffi
+    (if (fx>= i n)
+      best
+      (let ((v (fabs (f@ a (fx+ (fx* i n) j)))))
+        (if (f64> v big) (pivot-row a n j (fx+ i 1) i v) (pivot-row a n j (fx+ i 1) best big)))))
+
+  ;; Updates one LU column in dot-product order, rejecting non-finite values before pivot selection.
+  (def- lu-column! ((a i64) (uj i64) (n i64) (j i64) (i i64)) -> bool !ffi
+    (if (fx= i n)
+      t
+      (let* ((r (at+ a (fx* i n))) (v (f64- (f@ r j) (dot r uj (imin i j)))))
+        (and (finite? v)
+             (progn
+               (if (fx< i j) (f! uj i v) (f! r j v))
+               (lu-column! a uj n j (fx+ i 1)))))))
+
+  ;; Left-looking LU with partial pivoting. Scratch u keeps U by columns for contiguous dot products.
+  ;; On success a holds unit L and U by rows and perm[i] is the original row of row i. Returns the
+  ;; permutation sign, 0 if a pivot is zero to working precision, or an error on arithmetic overflow.
+  (def- lu! ((a i64) (u i64) (perm i64) (n i64) (tol f64) (j i64) (sign f64)) -> Res !ffi
+    (if (fx>= j n)
+      (progn
+        (each 0 n (lambda (i) (each i n (lambda (k) (f! a (fx+ (fx* i n) k) (f@ u (fx+ (fx* k n) i)))))))
+        (rt/ok-val sign))
+      (let ((uj (at+ u (fx* j n))) (row (at+ a (fx* j n))))
+        (if (not (lu-column! a uj n j 0))
+          (rt/err-val "ERR_NONFINITE" "LU factorization overflowed")
+          (let ((p (pivot-row a n j j j -1.0)))
+            (if (fx= p j) 0 (progn (swap! row (at+ a (fx* p n)) 0 n) (swap! (at+ perm j) (at+ perm p) 0 1)))
+            (let* ((d (f@ row j)) (bound (if (f64= tol 0.0) 0.0 (abs-dot row uj 0 j 0.0))))
+              (cond
+                ((not (finite? bound)) (rt/err-val "ERR_NONFINITE" "LU pivot bound overflowed"))
+                ((not (f64> (fabs d) (f64* (f64* tol (f64 j)) bound))) (rt/ok-val 0.0))
+                (t
+                 (f! uj j d)
+                 ;; The largest pivot makes every multiplier at most 1 in magnitude.
+                 (each (fx+ j 1) n (lambda (i) (let ((r (at+ a (fx* i n)))) (f! r j (f64/ (f@ r j) d)))))
+                 (lu! a u perm n tol (fx+ j 1) (if (fx= p j) sign (f64- 0.0 sign)))))))))))
+
+  ;; Factors the matrix in ws after initializing the row permutation.
+  (def- factor-lu! ((ws i64) (n i64) (tol f64)) -> Res !ffi
+    (let* ((nn (fx* n n)) (perm (at+ ws (fx* 2 nn))))
+      (each 0 n (lambda (i) (f! perm i (f64 i))))
+      (lu! ws (at+ ws nn) perm n tol 0 1.0)))
+
+  ;; floor(log2(abs(x))) for a finite nonzero x, including subnormals.
+  (def- ilogb ((x f64)) -> i64
+    (let ((e (exponent x)))
+      (if (fx= e 0) (fx- (exponent (f64* x (pow2 54))) 1077) (fx- e 1023))))
+
+  ;; Scales a finite x by 2^k without materializing an out-of-range factor.
+  ;; A downshift uses -969 so all 53 bits survive until the last multiply unless the final result rounds to zero.
+  (def- ldexp ((x f64) (k i64)) -> f64
+    (cond
+      ((or (fx= k 0) (f64= x 0.0)) x)
+      ((fx> k 2097) (f64* x (f64/ 1.0 0.0)))
+      ((fx< k -2098) (f64* x 0.0))
+      ((fx> k 1023) (ldexp (f64* x (pow2 1023)) (fx- k 1023)))
+      ((fx< k -1022) (ldexp (f64* x (pow2 -969)) (fx+ k 969)))
+      (t (f64* x (pow2 k)))))
+
+  ;; Reads a signed exponent from an aligned scratch word.
+  (def- exp@ ((p i64) (i i64)) -> i64 !ffi (ffi-read-i64-fx p (fx* i 8)))
+
+  ;; Computes the row exponents in original row order and rejects non-finite input.
+  (def- row-exponents! ((a i64) (er i64) (n i64)) -> Res !ffi
+    (each-ok 0 n
+      (lambda (i)
+        (let ((s (amax (at+ a (fx* i n)) 0 n 0.0)))
+          (if (not (finite? s))
+            (rt/err-val "ERR_INVALID_ARG" "matrix has a NaN or infinite entry")
+            (progn (ffi-write-i64 er (fx* i 8) (if (f64= s 0.0) 0 (ilogb s))) (done)))))))
+
+  ;; Computes column maxima in exponent space after conceptual row scaling. In particular, a column
+  ;; more than 1074 exponents below its rows' maxima is not lost before its own scale is known.
+  (def- col-exponents! ((a i64) (er i64) (ec i64) (n i64)) -> i64 !ffi
+    (each 0 n (lambda (j) (ffi-write-i64 ec (fx* j 8) -4096)))
+    (each 0 n
+      (lambda (i)
+        (let ((row (at+ a (fx* i n))) (r (exp@ er i)))
+          (each 0 n
+            (lambda (j)
+              (let ((v (f@ row j)))
+                (if (f64= v 0.0) 0
+                  (let ((e (fx- (ilogb v) r)))
+                    (if (fx> e (exp@ ec j)) (ffi-write-i64 ec (fx* j 8) e) 0)))))))))
+    (each 0 n (lambda (j) (if (fx= (exp@ ec j) -4096) (ffi-write-i64 ec (fx* j 8) 0) 0))))
+
+  ;; Applies both shifts together, once per entry, then factors the equilibrated matrix.
+  (def- load-lu! ((ws i64) (a Mat) (b i64) (er i64) (ec i64) (tol f64)) -> Res !ffi
+    (let ((n (mat-n a)))
+      (load-mat! ws (mat-dt a) (mat-at a b) n n nil)
+      (m/let-ok ((_rows (row-exponents! ws er n)))
+        (col-exponents! ws er ec n)
+        (each 0 n
+          (lambda (i)
+            (let ((row (at+ ws (fx* i n))) (r (exp@ er i)))
+              (each 0 n (lambda (j) (f! row j (ldexp (f@ row j) (fx- 0 (fx+ r (exp@ ec j))))))))))
+        (factor-lu! ws n tol))))
+
+  ;; Chooses one shift per RHS column using exponents of the row-scaled values. Normally the largest
+  ;; becomes unit-sized. For very wide columns give up headroom rather than flush small lanes to zero.
+  (def- rhs-shift ((x i64) (er i64) (n i64) (i i64) (lo i64) (hi i64)) -> Res !ffi
+    (if (fx= i n)
+      (rt/ok-val (cond ((fx= hi -4096) 0)
+                       ((fx> (fx- hi lo) 2045) (fx- hi 1023))
+                       (t (imin hi (fx+ lo 1022)))))
+      (let ((v (f@ x i)))
+        (cond
+          ((not (finite? v)) (rt/err-val "ERR_NONFINITE" "scaled LU right-hand side is non-finite"))
+          ((f64= v 0.0) (rhs-shift x er n (fx+ i 1) lo hi))
+          (t (let ((e (fx- (ilogb v) (exp@ er i))))
+               (rhs-shift x er n (fx+ i 1) (imin lo e) (if (fx> e hi) e hi))))))))
+
+  ;; Checks each substitution pass before the next one can consume a non-finite lane.
+  (def- solve-lu-column! ((a i64) (n i64) (x i64)) -> Res !ffi
+    (cond
+      ((not (finite? (amax x 0 n 0.0))) (rt/err-val "ERR_NONFINITE" "scaled LU right-hand side is non-finite"))
+      ((not (progn (tri-solve! a n x t t) (finite? (amax x 0 n 0.0))))
+       (rt/err-val "ERR_NONFINITE" "LU forward substitution overflowed"))
+      ((not (progn (tri-solve! a n x nil nil) (finite? (amax x 0 n 0.0))))
+       (rt/err-val "ERR_NONFINITE" "LU back substitution overflowed"))
+      (t (done))))
+
+  ;; Restores the RHS and column exponents, rejecting any result that overflows its output dtype.
+  (def- store-lu-column! ((dt i64) (dst i64) (step i64) (x i64) (ec i64) (n i64) (eb i64)) -> Res !ffi
+    (if (fx= n 0)
+      (done)
+      (let ((v (ldexp (f@ x 0) (fx- eb (exp@ ec 0)))))
+        (if (not (finite? (if (fx= dt (rt/DT-F32)) (f32-bits->f64 (f64->f32-bits v)) v)))
+          (rt/err-val "ERR_NONFINITE" "LU result is not finite in the output dtype")
+          (progn
+            (if (fx= dt (rt/DT-F32)) (ffi-write-f32 dst 0 v) (ffi-write-f64 dst 0 v))
+            (store-lu-column! dt (elt dt dst step) step (at+ x 1) (at+ ec 1) (fx- n 1) eb))))))
+
+  ;; Factors diag(2^-er) A diag(2^-ec) and solves its permuted RHS columns. For INV, the unit RHS
+  ;; already corresponds to eb = -er[c], so the solve never forms the reciprocal of a subnormal row scale.
+  (def- lu-solve-all! ((st rt/RtState) (a Mat) (shape (list i64)) (cols i64) (inverse? bool)
+                       (fill (fn (i64 i64 i64) any !ffi))) -> Res !ffi
+    (let* ((n (mat-n a)) (nn (fx* n n)) (dt (mat-dt a)))
+      (compute! st dt (list shape) (mat-items a) (fx+ (fx* 2 nn) (fx* 5 n))
+        (lambda (outs ws)
+          (let* ((perm (at+ ws (fx* 2 nn))) (er (at+ perm n)) (ec (at+ er n)) (x (at+ ec n)) (rhs (at+ x n)))
+            (each-ok 0 (mat-items a)
+              (lambda (b)
+                (m/let-ok ((sign (load-lu! ws a b er ec (pivot-tol))))
+                  (if (f64= sign 0.0)
+                    (rt/err-val "ERR_SINGULAR" "matrix is singular to working precision")
+                    (each-ok 0 cols
+                      (lambda (c)
+                        (fill b c rhs)
+                        (m/let-ok ((eb (if inverse? (rt/ok-val (fx- 0 (exp@ er c))) (rhs-shift rhs er n 0 4096 -4096))))
+                          (each 0 n
+                            (lambda (i)
+                              (let* ((r (f64->int (f@ perm i))) (v (f@ rhs r)))
+                                (f! x i (if inverse? v (ldexp v (fx- 0 (fx+ (exp@ er r) eb))))))))
+                          (m/let-ok ((_solved (solve-lu-column! ws n x)))
+                            (store-lu-column! dt (elt dt (car outs) (fx+ (fx* b (fx* n cols)) c)) cols x ec n eb))))))))))))))
+
+  ;; Handler for LINALG_CHOLESKY.
+  (def- h-cholesky ((st rt/RtState) (args (list str))) -> Res !ffi
+    (m/let-ok ((_n (arity args 1 2 "a [upper]"))
+               (a (square-arg st args 0 "a"))
+               (upper (flag-arg args 1 "upper" nil)))
+      (let* ((n (mat-n a)) (nn (fx* n n)) (dt (mat-dt a)))
+        (compute! st dt (list (with-batch a (list n n))) (mat-items a) nn
+          (lambda (outs ws)
+            (each-ok 0 (mat-items a)
+              (lambda (b)
+                (m/let-ok ((_big (load-symmetric! ws a b)))
+                  (if (cholesky! ws n 0)
+                    (progn (store-mat! dt (elt dt (car outs) (fx* b nn)) n n ws upper 1.0) (done))
+                    (rt/err-val "ERR_NOT_SPD" "matrix is not positive definite"))))))))))
+
+  ;; Clears the triangle a solve ignores, and the diagonal when it is implicitly 1.
+  (def- mask-triangle! ((a i64) (n i64) (lower bool) (unit bool)) -> i64 !ffi
+    (each 0 n
+      (lambda (i)
+        (each (if lower (fx+ i 1) 0) (if lower n i) (lambda (j) (f! a (fx+ (fx* i n) j) 0.0)))
+        (if unit (f! a (fx+ (fx* i n) i) 1.0) 0))))
+
+  ;; True when some diagonal entry is zero.
+  (def- zero-diagonal? ((a i64) (n i64) (i i64)) -> bool !ffi
+    (cond
+      ((fx>= i n) nil)
+      ((f64= (f@ a (fx+ (fx* i n) i)) 0.0) t)
+      (t (zero-diagonal? a n (fx+ i 1)))))
+
+  ;; Handler for LINALG_TRIANGULAR_SOLVE. Loading the transpose turns op(a) into a plain triangle.
+  (def- h-triangular-solve ((st rt/RtState) (args (list str))) -> Res !ffi
+    (m/let-ok ((_n (arity args 2 5 "a b [upper] [trans] [unit]"))
+               (a (square-arg st args 0 "a"))
+               (rhs (rhs-arg st args a))
+               (upper (flag-arg args 2 "upper" nil))
+               (trans (flag-arg args 3 "trans" nil))
+               (unit (flag-arg args 4 "unit" nil)))
+      (let* ((n (mat-n a)) (nn (fx* n n)) (dt (mat-dt a)) (bm (car rhs)) (k (mat-n bm)) (lower (if upper trans (not trans))))
+        (compute! st dt (list (cdr rhs)) (mat-items a) (fx+ nn n)
+          (lambda (outs ws)
+            (each-ok 0 (mat-items a)
+              (lambda (b)
+                (let ((x (at+ ws nn)))
+                  (load-mat! ws dt (mat-at a b) n n trans)
+                  (mask-triangle! ws n lower unit)
+                  (cond
+                    ((not (f64< (amax ws 0 nn 0.0) (f64/ 1.0 0.0)))
+                     (rt/err-val "ERR_INVALID_ARG" "matrix has a NaN or infinite entry"))
+                    ((zero-diagonal? ws n 0) (rt/err-val "ERR_SINGULAR" "triangular matrix has a zero on its diagonal"))
+                    (t
+                     (each 0 k
+                       (lambda (c)
+                         (load! x dt (elt dt (mat-at bm b) c) k n 1.0)
+                         (tri-solve! ws n x lower unit)
+                         (store! dt (elt dt (car outs) (fx+ (fx* b (fx* n k)) c)) k x n 1.0)))
+                     (done)))))))))))
+
+  ;; Handler for LINALG_LU_SOLVE.
+  (def- h-lu-solve ((st rt/RtState) (args (list str))) -> Res !ffi
+    (m/let-ok ((_n (arity args 2 2 "a b"))
+               (a (square-arg st args 0 "a"))
+               (rhs (rhs-arg st args a)))
+      (let* ((bm (car rhs)) (dt (mat-dt a)) (k (mat-n bm)))
+        (lu-solve-all! st a (cdr rhs) k nil (lambda (b c x) (load! x dt (elt dt (mat-at bm b) c) k (mat-n a) 1.0))))))
+
+  ;; Handler for LINALG_INV, which solves against the identity.
+  (def- h-inv ((st rt/RtState) (args (list str))) -> Res !ffi
+    (m/let-ok ((_n (arity args 1 1 "a"))
+               (a (square-arg st args 0 "a")))
+      (let ((n (mat-n a)))
+        (lu-solve-all! st a (with-batch a (list n n)) n t
+          (lambda (_b c x) (each 0 n (lambda (i) (f! x i (if (fx= i c) 1.0 0.0)))))))))
+
+  ;; Total power of two removed from the input by equilibration.
+  (def- det-exponent ((er i64) (ec i64) (n i64) (i i64) (e i64)) -> i64 !ffi
+    (if (fx= i n) e (det-exponent er ec n (fx+ i 1) (fx+ e (fx+ (exp@ er i) (exp@ ec i))))))
+
+  ;; Multiplies acc * 2^e by the diagonal of a, keeping the mantissa near 1 until the final scaling.
+  (def- diagonal-product ((a i64) (n i64) (i i64) (acc f64) (e i64)) -> f64 !ffi
+    (if (fx>= i n)
+      (ldexp acc e)
+      (let* ((d (f@ a (fx+ (fx* i n) i))) (ed (ilogb d))
+             (v (f64* acc (ldexp d (fx- 0 ed)))) (ev (ilogb v)))
+        (diagonal-product a n (fx+ i 1) (ldexp v (fx- 0 ev)) (fx+ e (fx+ ed ev))))))
+
+  ;; Handler for LINALG_DET. Tests for exact zero pivots, then rounds the scaled product to the output type.
+  (def- h-det ((st rt/RtState) (args (list str))) -> Res !ffi
+    (m/let-ok ((_n (arity args 1 1 "a"))
+               (a (square-arg st args 0 "a")))
+      (let* ((n (mat-n a)) (dt (mat-dt a)) (lu-words (fx* 2 (fx* n n))))
+        (compute! st dt (list (mat-batch a)) (mat-items a) (fx+ lu-words (fx* 3 n))
+          (lambda (outs ws)
+            (let* ((er (at+ ws (fx+ lu-words n))) (ec (at+ er n)))
+              (each-ok 0 (mat-items a)
+                (lambda (b)
+                  (m/let-ok ((sign (load-lu! ws a b er ec 0.0)))
+                    (f! ws 0 (if (f64= sign 0.0) 0.0 (diagonal-product ws n 0 sign (det-exponent er ec n 0 0))))
+                    (store! dt (elt dt (car outs) b) 1 ws 1 1.0)
+                    (done))))))))))
+
+  ;; Sum of n contiguous elements.
+  (def- sum ((x i64) (i i64) (n i64) (acc f64)) -> f64 !ffi
+    (if (fx>= i n) acc (sum x (fx+ i 1) n (f64+ acc (f@ x i)))))
+
+  ;; Handler for LINALG_TRACE, which also accepts rectangular matrices and propagates NaN and infinity.
+  (def- h-trace ((st rt/RtState) (args (list str))) -> Res !ffi
+    (m/let-ok ((_n (arity args 1 1 "a"))
+               (a (mat-arg st args 0 "a")))
+      (let* ((n (mat-n a)) (k (imin (mat-m a) n)) (dt (mat-dt a)))
+        (compute! st dt (list (mat-batch a)) (mat-items a) k
+          (lambda (outs ws)
+            (each 0 (mat-items a)
+              (lambda (b)
+                (load! ws dt (mat-at a b) (fx+ n 1) k 1.0)
+                (f! ws 0 (sum ws 0 k 0.0))
+                (store! dt (elt dt (car outs) b) 1 ws 1 1.0)))
+            (done))))))
+
+  ;; ---- Householder QR ----
+
+  ;; Turns the vector x into a Householder vector v with v[0] = 1, where (I - tau v v^T) x = beta e0. Returns
+  ;; beta and tau; tau is 0 when x is already a multiple of e0.
+  (def- householder! ((x i64) (n i64)) -> (values f64 f64) !ffi
+    (let* ((alpha (f@ x 0)) (rest (dot (at+ x 1) (at+ x 1) (fx- n 1))))
+      (f! x 0 1.0)
+      (if (f64= rest 0.0)
+        (values alpha 0.0)
+        (let* ((norm (f64sqrt (f64+ (f64* alpha alpha) rest)))
+               (beta (if (f64< alpha 0.0) norm (f64- 0.0 norm))))
+          (scale! (at+ x 1) 1 (f64/ 1.0 (f64- alpha beta)) (fx- n 1))
+          (values beta (f64/ (f64- beta alpha) beta))))))
+
+  ;; Applies I - tau v v^T to x.
+  (def- reflect! ((x i64) (v i64) (tau f64) (n i64)) -> i64 !ffi
+    (axpy! x (f64- 0.0 (f64* tau (dot v x n))) v 0 n))
+
+  ;; Factors an m by n matrix whose columns are the contiguous rows of a. Afterwards q holds the first k columns
+  ;; of Q as rows, and r the columns of R as rows of length k. taus is scratch of length k.
+  (def- qr! ((a i64) (q i64) (r i64) (taus i64) (m i64) (n i64) (k i64)) -> i64 !ffi
+    (each 0 k
+      (lambda (j)
+        (let ((v (at+ a (fx+ (fx* j m) j))) (len (fx- m j)))
+          (each 0 j (lambda (i) (f! r (fx+ (fx* j k) i) (f@ a (fx+ (fx* j m) i)))))
+          (bind (beta tau) (householder! v len)
+            (f! r (fx+ (fx* j k) j) beta)
+            (f! taus j tau)
+            (each (fx+ j 1) n (lambda (c) (reflect! (at+ a (fx+ (fx* c m) j)) v tau len)))))))
+    (each k n (lambda (c) (each 0 k (lambda (i) (f! r (fx+ (fx* c k) i) (f@ a (fx+ (fx* c m) i)))))))
+    (each 0 k (lambda (c) (f! q (fx+ (fx* c m) c) 1.0)))
+    (each 0 k
+      (lambda (step)
+        (let* ((j (fx- (fx- k 1) step)) (v (at+ a (fx+ (fx* j m) j))) (tau (f@ taus j)))
+          (each j k (lambda (c) (reflect! (at+ q (fx+ (fx* c m) j)) v tau (fx- m j))))))))
+
+  ;; Handler for LINALG_QR. The signs of R's diagonal follow LAPACK.
+  (def- h-qr ((st rt/RtState) (args (list str))) -> Res !ffi
+    (m/let-ok ((_n (arity args 1 1 "a"))
+               (a (mat-arg st args 0 "a")))
+      (let* ((m (mat-m a)) (n (mat-n a)) (k (imin m n)) (dt (mat-dt a)) (words (fx+ (fx* m (fx+ n k)) (fx* k (fx+ n 1)))))
+        (compute! st dt (list (with-batch a (list m k)) (with-batch a (list k n))) (mat-items a) words
+          (lambda (outs ws)
+            (let* ((q (at+ ws (fx* m n))) (r (at+ q (fx* m k))) (taus (at+ r (fx* k n))))
+              (each-ok 0 (mat-items a)
+                (lambda (b)
+                  (m/let-ok ((big (load-finite! ws a b t)))
+                    (let ((unit (unit-scale big)))
+                      (clear! q (fx+ (fx* m k) (fx* k n)))
+                      (scale! ws 1 unit (fx* m n))
+                      (qr! ws q r taus m n k)
+                      (store-mat! dt (elt dt (car outs) (fx* b (fx* m k))) m k q t 1.0)
+                      (store-mat! dt (elt dt (cadr outs) (fx* b (fx* k n))) k n r t (f64/ 1.0 unit))
+                      (done)))))))))))
+
+  ;; Clears n scratch elements.
+  (def- clear! ((p i64) (n i64)) -> i64 !ffi (rt/rt-memset p 0 (fx* n 8)))
+
+  ;; ---- Jacobi eigenvalues and singular values ----
+
+  ;; The rotation (c, s, t = s / c) that diagonalizes the symmetric matrix [[app, apq], [apq, aqq]] through its
+  ;; smaller angle, for use with rotate!.
+  (def- jacobi-angle ((app f64) (apq f64) (aqq f64)) -> (values f64 f64 f64)
+    (let* ((theta (f64/ (f64- aqq app) (f64* 2.0 apq)))
+           (mag (f64/ 1.0 (f64+ (fabs theta) (f64sqrt (f64+ 1.0 (f64* theta theta))))))
+           (tan (if (f64< theta 0.0) (f64- 0.0 mag) mag))
+           (c (f64/ 1.0 (f64sqrt (f64+ 1.0 (f64* tan tan))))))
+      (values c (f64* tan c) tan)))
+
+  ;; One cyclic sweep over all pairs p < q. The callback returns true when it had to rotate.
+  (def- sweep! ((n i64) (p i64) (q i64) (rotated bool) (f (fn (i64 i64) bool !ffi))) -> bool !ffi
+    (cond
+      ((fx>= p (fx- n 1)) rotated)
+      ((fx>= q n) (sweep! n (fx+ p 1) (fx+ p 2) rotated f))
+      (t (let ((r (f p q))) (sweep! n p (fx+ q 1) (or r rotated) f)))))
+
+  ;; Sweeps until nothing rotates. Convergence is quadratic, so the limit is a safeguard, not a tuning knob.
+  (def- jacobi! ((n i64) (left i64) (f (fn (i64 i64) bool !ffi))) -> Res !ffi
+    (cond
+      ((fx= left 0) (rt/err-val "ERR_NO_CONVERGENCE" "Jacobi iteration did not converge"))
+      ((sweep! n 0 1 nil f) (jacobi! n (fx- left 1) f))
+      (t (done))))
+
+  ;; Index in i..n-1 of the smallest value of sign * x[i].
+  (def- argmin ((x i64) (sign f64) (i i64) (n i64) (best i64)) -> i64 !ffi
+    (cond
+      ((fx>= i n) best)
+      ((f64< (f64* sign (f@ x i)) (f64* sign (f@ x best))) (argmin x sign (fx+ i 1) n i))
+      (t (argmin x sign (fx+ i 1) n best))))
+
+  ;; Sorts n values ascending by sign * value and calls (swap i j) for each exchange, so that vectors follow.
+  (def- sort-with! ((x i64) (sign f64) (n i64) (swap (fn (i64 i64) any !ffi))) -> i64 !ffi
+    (each 0 n
+      (lambda (i)
+        (let ((j (argmin x sign (fx+ i 1) n i)))
+          (if (fx= i j) 0 (progn (swap! (at+ x i) (at+ x j) 0 1) (swap i j) 0))))))
+
+  ;; Writes the n by n identity.
+  (def- identity! ((a i64) (n i64)) -> i64 !ffi
+    (progn (clear! a (fx* n n)) (each 0 n (lambda (i) (f! a (fx+ (fx* i n) i) 1.0)))))
+
+  ;; Diagonalizes the symmetric matrix s in place and accumulates its eigenvectors as the rows of v.
+  (def- eigh! ((s i64) (v i64) (n i64)) -> Res !ffi
+    (let* ((nn (fx* n n)) (tol (f64/ (f64* (eps) (f64sqrt (abs-dot s s 0 nn 0.0))) (f64 n))))
+      (identity! v n)
+      (jacobi! n 64
+        (lambda (p q)
+          (let* ((sp (at+ s (fx* p n))) (sq (at+ s (fx* q n))) (apq (f@ sp q)))
+            (if (not (f64> (fabs apq) tol))
+              nil
+              (let ((app (f@ sp p)) (aqq (f@ sq q)))
+                (bind (c sn tan) (jacobi-angle app apq aqq)
+                  (rotate! sp sq 1 c sn n)
+                  (rotate! (at+ s p) (at+ s q) n c sn n)
+                  (f! sp p (f64- app (f64* tan apq)))
+                  (f! sq q (f64+ aqq (f64* tan apq)))
+                  (f! sp q 0.0)
+                  (f! sq p 0.0)
+                  (rotate! (at+ v (fx* p n)) (at+ v (fx* q n)) 1 c sn n)
+                  t))))))))
+
+  ;; Replaces a nearly symmetric matrix by k times its symmetric part.
+  (def- symmetrize! ((a i64) (n i64) (k f64)) -> i64 !ffi
+    (each 0 n
+      (lambda (i)
+        (each 0 (fx+ i 1)
+          (lambda (j)
+            (let* ((lo (fx+ (fx* i n) j)) (hi (fx+ (fx* j n) i)) (v (f64+ (f64* 0.5 (f64* k (f@ a lo))) (f64* 0.5 (f64* k (f@ a hi))))))
+              (f! a lo v)
+              (f! a hi v)))))))
+
+  ;; Handler for LINALG_EIGH.
+  (def- h-eigh ((st rt/RtState) (args (list str))) -> Res !ffi
+    (m/let-ok ((_n (arity args 1 1 "a"))
+               (a (square-arg st args 0 "a")))
+      (let* ((n (mat-n a)) (nn (fx* n n)) (dt (mat-dt a)))
+        (compute! st dt (list (with-batch a (list n)) (with-batch a (list n n))) (mat-items a) (fx+ (fx* 2 nn) n)
+          (lambda (outs ws)
+            (let* ((v (at+ ws nn)) (w (at+ v nn)))
+              (each-ok 0 (mat-items a)
+                (lambda (b)
+                  (m/let-ok ((big (load-symmetric! ws a b)))
+                    (let ((unit (unit-scale big)))
+                      (symmetrize! ws n unit)
+                      (m/let-ok ((_ok (eigh! ws v n)))
+                        (each 0 n (lambda (i) (f! w i (f@ ws (fx+ (fx* i n) i)))))
+                        (sort-with! w 1.0 n (lambda (i j) (swap! (at+ v (fx* i n)) (at+ v (fx* j n)) 0 n)))
+                        (store! dt (elt dt (car outs) (fx* b n)) 1 w n (f64/ 1.0 unit))
+                        (store-mat! dt (elt dt (cadr outs) (fx* b nn)) n n v t 1.0)
+                        (done))))))))))))
+
+  ;; One-sided Jacobi: rotates the k rows of w (length m) until they are mutually orthogonal, applying the same
+  ;; rotations to the rows of g. Rows lost in the rounding error of the whole matrix are left alone.
+  (def- orthogonalize! ((w i64) (g i64) (k i64) (m i64)) -> Res !ffi
+    (let* ((tol (f64* (eps) (f64sqrt (f64 m)))) (floor (f64* (f64* (eps) (eps)) (abs-dot w w 0 (fx* k m) 0.0))))
+      (identity! g k)
+      (jacobi! k 64
+        (lambda (p q)
+          (let* ((wp (at+ w (fx* p m))) (wq (at+ w (fx* q m))) (app (dot wp wp m)) (aqq (dot wq wq m)) (apq (dot wp wq m)))
+            (if (or (f64< app floor) (f64< aqq floor) (not (f64> (fabs apq) (f64* tol (f64* (f64sqrt app) (f64sqrt aqq))))))
+              nil
+              (bind (c s tan) (jacobi-angle app apq aqq)
+                (rotate! wp wq 1 c s m)
+                (rotate! (at+ g (fx* p k)) (at+ g (fx* q k)) 1 c s k)
+                t)))))))
+
+  ;; Sum of squares of column c over the first i rows of u.
+  (def- column-weight ((u i64) (m i64) (c i64) (i i64) (acc f64)) -> f64 !ffi
+    (if (fx= i 0)
+      acc
+      (let ((x (f@ u (fx+ (fx* (fx- i 1) m) c)))) (column-weight u m c (fx- i 1) (f64+ acc (f64* x x))))))
+
+  ;; Column least covered by the first i rows of u.
+  (def- freest-column ((u i64) (m i64) (i i64) (c i64) (best i64) (low f64)) -> i64 !ffi
+    (if (fx>= c m)
+      best
+      (let ((x (column-weight u m c i 0.0)))
+        (if (f64< x low) (freest-column u m i (fx+ c 1) c x) (freest-column u m i (fx+ c 1) best low)))))
+
+  ;; Removes from x its components along the first i rows of u.
+  (def- project-out! ((x i64) (u i64) (m i64) (i i64)) -> i64 !ffi
+    (each 0 i (lambda (j) (let ((r (at+ u (fx* j m)))) (axpy! x (f64- 0.0 (dot r x m)) r 0 m)))))
+
+  ;; Overwrites row i of u with a unit vector orthogonal to the rows before it. The start vector keeps at least
+  ;; a 1 / sqrt(m) fraction of its length, and a second projection removes the rounding error of the first.
+  (def- complete-row! ((u i64) (m i64) (i i64)) -> i64 !ffi
+    (let ((x (at+ u (fx* i m))) (c (freest-column u m i 0 0 2.0)))
+      (clear! x m)
+      (f! x c 1.0)
+      (project-out! x u m i)
+      (project-out! x u m i)
+      (scale! x 1 (f64/ 1.0 (f64sqrt (dot x x m))) m)))
+
+  ;; Takes orthogonal rows w to descending lengths s and unit rows w, with g following. A zero or negligible row
+  ;; carries no direction, so it gets one that keeps the rows orthonormal.
+  (def- normalize-rows! ((w i64) (g i64) (s i64) (k i64) (m i64)) -> i64 !ffi
+    (progn
+      (each 0 k (lambda (i) (let ((x (at+ w (fx* i m)))) (f! s i (f64sqrt (dot x x m))))))
+      (sort-with! s -1.0 k
+        (lambda (i j)
+          (swap! (at+ w (fx* i m)) (at+ w (fx* j m)) 0 m)
+          (swap! (at+ g (fx* i k)) (at+ g (fx* j k)) 0 k)))
+      (let ((negligible (f64* (f@ s 0) (f64* (eps) (f64 m)))))
+        (each 0 k
+          (lambda (i)
+            (if (f64> (f@ s i) negligible)
+              (scale! (at+ w (fx* i m)) 1 (f64/ 1.0 (f@ s i)) m)
+              (complete-row! w m i)))))))
+
+  ;; Handler for LINALG_SVD. The shorter side is orthogonalized: w holds the longer singular vectors as rows
+  ;; and g the shorter ones, so a wide matrix simply swaps their roles.
+  (def- h-svd ((st rt/RtState) (args (list str))) -> Res !ffi
+    (m/let-ok ((_n (arity args 1 1 "a"))
+               (a (mat-arg st args 0 "a")))
+      (let* ((m (mat-m a)) (n (mat-n a)) (tall (fx>= m n)) (k (imin m n)) (long (if tall m n)) (dt (mat-dt a)) (mn (fx* m n)))
+        (compute! st dt (list (with-batch a (list m k)) (with-batch a (list k)) (with-batch a (list k n)))
+                  (mat-items a) (fx+ mn (fx* k (fx+ k 1)))
+          (lambda (outs ws)
+            (let* ((g (at+ ws mn)) (s (at+ g (fx* k k))))
+              (each-ok 0 (mat-items a)
+                (lambda (b)
+                  (m/let-ok ((big (load-finite! ws a b tall)))
+                    (let ((unit (unit-scale big)))
+                      (scale! ws 1 unit mn)
+                      (m/let-ok ((_ok (orthogonalize! ws g k long)))
+                        (normalize-rows! ws g s k long)
+                        (store-mat! dt (elt dt (nth 0 outs) (fx* b (fx* m k))) m k (if tall ws g) t 1.0)
+                        (store! dt (elt dt (nth 1 outs) (fx* b k)) 1 s k (f64/ 1.0 unit))
+                        (store-mat! dt (elt dt (nth 2 outs) (fx* b (fx* k n))) k n (if tall g ws) nil 1.0)
+                        (done))))))))))))
+
+  ;; ---- Discrete Fourier transforms ----
+
+  ;; A transform of n points. A power of two needs only the root table; any other n becomes a circular
+  ;; convolution of m points, the next power of two that holds 2n - 1 (Bluestein).
+  ;;   roots: cos and sin of 2 pi j / m, interleaved, for j < m / 2
+  ;;   chirp: cos and sin of pi j^2 / n, interleaved, for j < n
+  ;;   fr, fi: transform of the wrapped chirp, already divided by m
+  ;;   xr, xi: work buffers of m points
+  (struct Plan (n i64) (m i64) (roots i64) (chirp i64) (fr i64) (fi i64) (xr i64) (xi i64))
+
+  ;; Smallest power of two that is at least n, starting from p.
+  (def- next-pow2 ((n i64) (p i64)) -> i64 (if (fx>= p n) p (next-pow2 n (fx* p 2))))
+
+  ;; Number of points in the power-of-two transform behind an n-point one.
+  (def- conv-size ((n i64)) -> i64
+    (if (fx= (fxand n (fx- n 1)) 0) n (next-pow2 (fx- (fx* 2 n) 1) 1)))
+
+  ;; Scratch words a plan for n points occupies.
+  (def- plan-words ((n i64)) -> i64
+    (let ((m (conv-size n))) (if (fx= m n) n (fx+ (fx* 5 m) (fx* 2 n)))))
+
+  ;; Writes cos and sin of 2 pi k / n for 0 <= k < n. The quadrant and octant are reduced in exact integers, so
+  ;; the library only sees angles up to pi / 4 and symmetric roots agree bit for bit.
+  (def- root! ((p i64) (k i64) (n i64)) -> i64 !ffi
+    (let* ((quad (fx/ (fx* 4 k) n))
+           (r (fx- (fx* 4 k) (fx* quad n)))
+           (flip (fx> (fx* 2 r) n))
+           (x (f64/ (f64* 1.5707963267948966 (f64 (if flip (fx- n r) r))) (f64 n)))
+           (c0 (mp/cos x))
+           (s0 (mp/sin x))
+           (c (if flip s0 c0))
+           (s (if flip c0 s0)))
+      (f! p 0 (cond ((fx= quad 0) c) ((fx= quad 1) (f64- 0.0 s)) ((fx= quad 2) (f64- 0.0 c)) (t s)))
+      (f! p 1 (cond ((fx= quad 0) s) ((fx= quad 1) c) ((fx= quad 2) (f64- 0.0 s)) (t (f64- 0.0 c))))
+      0))
+
+  ;; Successor of j when counting with the bits of the index reversed; bit is the highest index bit.
+  (def- reversed-next ((j i64) (bit i64)) -> i64
+    (if (fx= (fxand j bit) 0) (fx+ j bit) (reversed-next (fx- j bit) (fxshr bit 1))))
+
+  ;; Moves every element to its bit-reversed index.
+  (def- bit-reverse! ((re i64) (im i64) (n i64) (i i64) (j i64)) -> i64 !ffi
+    (if (fx>= i (fx- n 1))
+      0
+      (progn
+        (if (fx< i j) (progn (swap! (at+ re i) (at+ re j) 0 1) (swap! (at+ im i) (at+ im j) 0 1)) 0)
+        (bit-reverse! re im n (fx+ i 1) (reversed-next j (fxshr n 1))))))
+
+  ;; Radix-2 butterflies between points j and j + half of one block; step selects every root this pass needs.
+  (def- butterflies! ((re i64) (im i64) (half i64) (roots i64) (step i64) (j i64)) -> i64 !ffi
+    (if (fx>= j half)
+      0
+      (let* ((k (fx+ j half))
+             (w (fx* 2 (fx* j step)))
+             (c (f@ roots w))
+             (s (f@ roots (fx+ w 1)))
+             (br (f@ re k))
+             (bi (f@ im k))
+             (xr (f64+ (f64* br c) (f64* bi s)))
+             (xi (f64- (f64* bi c) (f64* br s)))
+             (ar (f@ re j))
+             (ai (f@ im j)))
+        (f! re j (f64+ ar xr))
+        (f! im j (f64+ ai xi))
+        (f! re k (f64- ar xr))
+        (f! im k (f64- ai xi))
+        (butterflies! re im half roots step (fx+ j 1)))))
+
+  ;; Merges blocks of half points into blocks of 2 half points, from block offset at onwards, up to all n.
+  (def- merge-passes! ((re i64) (im i64) (n i64) (roots i64) (half i64) (at i64)) -> i64 !ffi
+    (cond
+      ((fx>= half n) 0)
+      ((fx>= at n) (merge-passes! re im n roots (fx* 2 half) 0))
+      (t
+       (butterflies! (at+ re at) (at+ im at) half roots (fx/ n (fx* 2 half)) 0)
+       (merge-passes! re im n roots half (fx+ at (fx* 2 half))))))
+
+  ;; In-place forward Cooley-Tukey transform of n = 2^p points.
+  (def- fft-pow2! ((re i64) (im i64) (n i64) (roots i64)) -> i64 !ffi
+    (progn (bit-reverse! re im n 0 0) (merge-passes! re im n roots 1 0)))
+
+  ;; (xr + i xi) *= k (cr + i sign ci), with the factor's parts step elements apart.
+  (def- cmul! ((xr i64) (xi i64) (cr i64) (ci i64) (step i64) (sign f64) (k f64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (let ((a (f@ xr i)) (b (f@ xi i)) (c (f64* k (f@ cr (fx* i step)))) (d (f64* (f64* k sign) (f@ ci (fx* i step)))))
+        (f! xr i (f64- (f64* a c) (f64* b d)))
+        (f! xi i (f64+ (f64* a d) (f64* b c)))
+        (cmul! xr xi cr ci step sign k (fx+ i 1) n))))
+
+  ;; Builds the plan for n points in plan-words of zeroed scratch.
+  (def- plan! ((ws i64) (n i64)) -> Plan !ffi
+    (let* ((m (conv-size n)) (chirp (at+ ws m)) (fr (at+ chirp (fx* 2 n))) (fi (at+ fr m)) (k (f64/ 1.0 (f64 m))))
+      (each 0 (fx/ m 2) (lambda (j) (root! (at+ ws (fx* 2 j)) j m)))
+      (if (fx= m n)
+        (make-plan n m ws 0 0 0 0 0)
+        (progn
+          (each 0 n
+            (lambda (j)
+              (let ((p (at+ chirp (fx* 2 j))))
+                (root! p (fxmod (fx* j j) (fx* 2 n)) (fx* 2 n))
+                (each 0 2
+                  (lambda (side)
+                    (let ((at (if (or (fx= side 0) (fx= j 0)) j (fx- m j))))
+                      (f! fr at (f64* k (f@ p 0)))
+                      (f! fi at (f64* k (f@ p 1)))))))))
+          (fft-pow2! fr fi m ws)
+          (make-plan n m ws chirp fr fi (at+ fi m) (at+ fi (fx* 2 m)))))))
+
+  ;; In-place forward transform. Exchanging re and im on the way in and out gives the unscaled inverse.
+  (def- dft! ((p Plan) (re i64) (im i64)) -> i64 !ffi
+    (let ((n (plan-n p)) (m (plan-m p)) (roots (plan-roots p)))
+      (if (fx= m n)
+        (fft-pow2! re im n roots)
+        (let ((xr (plan-xr p)) (xi (plan-xi p)) (cr (plan-chirp p)) (ci (at+ (plan-chirp p) 1)) (tail (fx* (fx- m n) 8)))
+          (cmul! re im cr ci 2 -1.0 1.0 0 n)
+          (rt/rt-memcpy xr re (fx* n 8))
+          (rt/rt-memcpy xi im (fx* n 8))
+          (rt/rt-memset (at+ xr n) 0 tail)
+          (rt/rt-memset (at+ xi n) 0 tail)
+          (fft-pow2! xr xi m roots)
+          (cmul! xr xi (plan-fr p) (plan-fi p) 1 1.0 1.0 0 m)
+          (fft-pow2! xi xr m roots)
+          (rt/rt-memcpy re xr (fx* n 8))
+          (rt/rt-memcpy im xi (fx* n 8))
+          (cmul! re im cr ci 2 -1.0 1.0 0 n)))))
+
+  ;; ---- Spectral verbs ----
+
+  ;; Signals along the last axis: rows of n samples.
+  (struct Signal (dt i64) (ptr i64) (batch (list i64)) (rows i64) (n i64))
+
+  ;; A real signal argument with a nonempty last axis.
+  (def- signal-arg ((st rt/RtState) (args (list str)) (i i64) (name str)) -> Res !ffi
+    (m/let-ok ((x (float-arg st args i name)) (v (as-mat x t name)))
+      (if (dim-ok? (mat-m v))
+        (rt/ok-val (make-signal (mat-dt v) (mat-ptr v) (mat-batch v) (mat-items v) (mat-m v)))
+        (rt/err-val "ERR_SHAPE" (cat name " has an empty or oversized last axis")))))
+
+  ;; The imaginary part of re: same dtype and shape, or no pointer at all when it is omitted.
+  (def- imag-arg ((st rt/RtState) (args (list str)) (re Signal)) -> Res !ffi
+    (if (fx< (length args) 2)
+      (rt/ok-val 0)
+      (m/let-ok ((im (signal-arg st args 1 "im")))
+        (cond
+          ((not (fx= (signal-dt re) (signal-dt im))) (rt/err-val "ERR_DTYPE" "re and im must have the same dtype"))
+          ((not (and (equal (signal-batch re) (signal-batch im)) (fx= (signal-n re) (signal-n im))))
+           (rt/err-val "ERR_SHAPE" "re and im must have the same shape"))
+          (t (rt/ok-val (signal-ptr im)))))))
+
+  ;; Runs one n-point transform per row. (fill row re im) prepares zeroed-or-stale buffers and (keep row re im)
+  ;; stores the result; the inverse is scaled by 1 / n.
+  (def- transform-rows! ((ws i64) (n i64) (rows i64) (inverse bool)
+                         (fill (fn (i64 i64 i64) any !ffi)) (keep (fn (i64 i64 i64) any !ffi))) -> Res !ffi
+    (let* ((re (at+ ws (plan-words n))) (im (at+ re n)) (plan (plan! ws n)) (k (f64/ 1.0 (f64 n))))
+      (each 0 rows
+        (lambda (row)
+          (fill row re im)
+          (if inverse (progn (dft! plan im re) (scale! re 1 k (fx* 2 n))) (dft! plan re im))
+          (keep row re im)))
+      (done)))
+
+  ;; Scratch words transform-rows! needs.
+  (def- transform-words ((n i64)) -> i64 (fx+ (plan-words n) (fx* 2 n)))
+
+  ;; Shared handler of the complex transforms.
+  (def- complex-transform ((st rt/RtState) (args (list str)) (inverse bool)) -> Res !ffi
+    (m/let-ok ((_n (arity args 1 2 "re [im]"))
+               (x (signal-arg st args 0 "re"))
+               (im-ptr (imag-arg st args x)))
+      (let* ((n (signal-n x)) (dt (signal-dt x)) (shape (append (signal-batch x) (list n))))
+        (compute! st dt (list shape shape) (signal-rows x) (transform-words n)
+          (lambda (outs ws)
+            (transform-rows! ws n (signal-rows x) inverse
+              (lambda (row re im)
+                (load! re dt (elt dt (signal-ptr x) (fx* row n)) 1 n 1.0)
+                (if (fx= im-ptr 0) (clear! im n) (load! im dt (elt dt im-ptr (fx* row n)) 1 n 1.0)))
+              (lambda (row re im)
+                (store! dt (elt dt (car outs) (fx* row n)) 1 re n 1.0)
+                (store! dt (elt dt (cadr outs) (fx* row n)) 1 im n 1.0))))))))
+
+  ;; Handler for FFT_1D.
+  (def- h-fft ((st rt/RtState) (args (list str))) -> Res !ffi (complex-transform st args nil))
+
+  ;; Handler for IFFT_1D.
+  (def- h-ifft ((st rt/RtState) (args (list str))) -> Res !ffi (complex-transform st args t))
+
+  ;; Forward transforms of rows real vectors of n points, keeping the n / 2 + 1 nonredundant bins of each.
+  (def- real-transform! ((st rt/RtState) (dt i64) (n i64) (rows i64) (shape (list i64)) (extra i64)
+                         (fill (fn (i64 i64 i64) any !ffi))) -> Res !ffi
+    (let ((bins (fx+ (fx/ n 2) 1)) (words (transform-words n)))
+      (compute! st dt (list shape shape) rows (fx+ words extra)
+        (lambda (outs ws)
+          (transform-rows! ws n rows nil
+            (lambda (row re im)
+              (fill row re (at+ ws words))
+              (clear! im n))
+            (lambda (row re im)
+              (store! dt (elt dt (car outs) (fx* row bins)) 1 re bins 1.0)
+              (store! dt (elt dt (cadr outs) (fx* row bins)) 1 im bins 1.0)))))))
+
+  ;; Handler for RFFT_1D.
+  (def- h-rfft ((st rt/RtState) (args (list str))) -> Res !ffi
+    (m/let-ok ((_n (arity args 1 1 "x"))
+               (x (signal-arg st args 0 "x")))
+      (let ((n (signal-n x)) (dt (signal-dt x)))
+        (real-transform! st dt n (signal-rows x) (append (signal-batch x) (list (fx+ (fx/ n 2) 1))) 0
+          (lambda (row re _extra) (load! re dt (elt dt (signal-ptr x) (fx* row n)) 1 n 1.0))))))
+
+  ;; Fills bins..n-1 with the conjugates of the bins they mirror, and drops the imaginary parts a real signal
+  ;; cannot have (bin 0, and the middle bin of an even n).
+  (def- mirror! ((re i64) (im i64) (n i64) (bins i64)) -> i64 !ffi
+    (progn
+      (f! im 0 0.0)
+      (if (fx= (fx* 2 (fx- bins 1)) n) (f! im (fx- bins 1) 0.0) 0)
+      (each bins n
+        (lambda (i)
+          (f! re i (f@ re (fx- n i)))
+          (f! im i (f64- 0.0 (f@ im (fx- n i))))))))
+
+  ;; Handler for IRFFT_1D. An odd length must be given, because its bin count also fits an even one.
+  (def- h-irfft ((st rt/RtState) (args (list str))) -> Res !ffi
+    (m/let-ok ((_n (arity args 2 3 "re im [n]"))
+               (x (signal-arg st args 0 "re"))
+               (im-ptr (imag-arg st args x))
+               (n (if (fx= (length args) 3) (rt/arg-i64 args 2 "n") (rt/ok-val (fx* 2 (fx- (signal-n x) 1))))))
+      (let ((bins (signal-n x)) (dt (signal-dt x)))
+        (if (not (and (dim-ok? n) (fx= (fx+ (fx/ n 2) 1) bins)))
+          (rt/err-val "ERR_SHAPE" "n must be positive with n / 2 + 1 bins")
+          (compute! st dt (list (append (signal-batch x) (list n))) (signal-rows x) (transform-words n)
+            (lambda (outs ws)
+              (transform-rows! ws n (signal-rows x) t
+                (lambda (row re im)
+                  (load! re dt (elt dt (signal-ptr x) (fx* row bins)) 1 bins 1.0)
+                  (load! im dt (elt dt im-ptr (fx* row bins)) 1 bins 1.0)
+                  (mirror! re im n bins))
+                (lambda (row re _im) (store! dt (elt dt (car outs) (fx* row n)) 1 re n 1.0)))))))))
+
+  ;; Constant term a of a periodic window a - (1 - a) cos(2 pi i / n), or an error for an unknown name.
+  (def- window-arg ((args (list str))) -> Res
+    (let ((name (if (fx> (length args) 3) (nth 3 args) "hann")))
+      (cond
+        ((equal name "hann") (rt/ok-val 0.5))
+        ((equal name "hamming") (rt/ok-val 0.54))
+        ((or (equal name "rect") (equal name "rectangular")) (rt/ok-val 1.0))
+        (t (rt/err-val "ERR_INVALID_ARG" "window must be hann, hamming or rect")))))
+
+  ;; Writes an n-point window. A single point is 1 whatever its shape.
+  (def- window! ((w i64) (n i64) (a f64)) -> i64 !ffi
+    (each 0 n
+      (lambda (i)
+        (root! (at+ w n) i n)
+        (f! w i (if (fx= n 1) 1.0 (f64- a (f64* (f64- 1.0 a) (f@ w n))))))))
+
+  ;; Index into n samples of position i, reflected about the first or last sample.
+  (def- reflect-index ((i i64) (n i64)) -> i64
+    (cond
+      ((fx< i 0) (fx- 0 i))
+      ((fx>= i n) (fx- (fx* 2 (fx- n 1)) i))
+      (t i)))
+
+  ;; Handler for STFT_1D. The window sits in extra scratch and is built with the first frame.
+  (def- h-stft ((st rt/RtState) (args (list str))) -> Res !ffi
+    (m/let-ok ((_n (arity args 3 5 "x n-fft hop [window] [center]"))
+               (x (signal-arg st args 0 "x"))
+               (n (rt/arg-i64 args 1 "n-fft"))
+               (hop (rt/arg-i64 args 2 "hop"))
+               (a (window-arg args))
+               (center (flag-arg args 4 "center" t)))
+      (let* ((len (signal-n x)) (dt (signal-dt x)) (half (if (dim-ok? n) (fx/ n 2) 0)) (pad (if center half 0)) (span (fx+ len (fx* 2 pad))))
+        (cond
+          ((not (and (dim-ok? n) (fx> hop 0))) (rt/err-val "ERR_INVALID_ARG" "n-fft and hop must be positive"))
+          ((or (fx< span n) (fx>= pad len)) (rt/err-val "ERR_SHAPE" "signal is too short for n-fft"))
+          (t
+           (let ((frames (fx+ (fx/ (fx- span n) hop) 1)))
+             (real-transform! st dt n (fx* (signal-rows x) frames)
+               (append (signal-batch x) (list frames (fx+ half 1))) (fx+ n 2)
+               (lambda (row re w)
+                 (let ((src (elt dt (signal-ptr x) (fx* (fx/ row frames) len)))
+                       (start (fx- (fx* (fxmod row frames) hop) pad)))
+                   (if (fx= row 0) (window! w n a) 0)
+                   (each 0 n (lambda (i) (load! (at+ re i) dt (elt dt src (reflect-index (fx+ start i) len)) 1 1 (f@ w i)))))))))))))
+
+  ;; ---- Registration ----
+
+  ;; Adds the nine linear algebra and five spectral verbs, leaving other entries alone.
+  (def register-linalg-fft-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
+    (m/-> reg
+      (rt/verb-register! "LINALG_CHOLESKY" h-cholesky)
+      (rt/verb-register! "LINALG_TRIANGULAR_SOLVE" h-triangular-solve)
+      (rt/verb-register! "LINALG_LU_SOLVE" h-lu-solve)
+      (rt/verb-register! "LINALG_INV" h-inv)
+      (rt/verb-register! "LINALG_QR" h-qr)
+      (rt/verb-register! "LINALG_EIGH" h-eigh)
+      (rt/verb-register! "LINALG_SVD" h-svd)
+      (rt/verb-register! "LINALG_DET" h-det)
+      (rt/verb-register! "LINALG_TRACE" h-trace)
+      (rt/verb-register! "FFT_1D" h-fft)
+      (rt/verb-register! "IFFT_1D" h-ifft)
+      (rt/verb-register! "RFFT_1D" h-rfft)
+      (rt/verb-register! "IRFFT_1D" h-irfft)
+      (rt/verb-register! "STFT_1D" h-stft))))

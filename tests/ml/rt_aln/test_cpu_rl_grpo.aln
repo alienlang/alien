@@ -1,0 +1,268 @@
+;;; Compile as a standalone linked test with the CPU runtime library on --lib-dir.
+(import cpu.rt_iface :as rt)
+(import cpu.rl_grpo :as rl)
+
+;; Fail the executable on the first bad assertion, not just in the log.
+(def- check ((ok bool) (label str)) -> bool
+  (if ok t (error (cat "CPU RL: " label))))
+
+;; Keep the structured runtime error in failed success assertions.
+(def- unwrap ((r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat (rt/rterr-code (cdr r)) ": " (rt/rterr-msg (cdr r))))))
+
+;; Allocate storage through the same facade used by dispatch.
+(def- slot ((st rt/RtState) (dt i64) (n i64)) -> rt/TensorSlot !ffi
+  (unwrap (rt/rt-tensor-alloc! st dt (list n) nil)))
+
+;; Turn a tensor's registered handle into a wire token.
+(def- handle ((s rt/TensorSlot)) -> str
+  (str (rt/tensorslot-handle s)))
+
+;; Store a test fixture value and return it rounded to the slot's dtype.
+(def- write! ((s rt/TensorSlot) (i i64) (x f64)) -> f64 !ffi
+  (let ((p (rt/tensorslot-host-ptr s)))
+    (if (fx= (rt/tensorslot-dtype s) (rt/DT-F32))
+      (let ((o (fx* i 4))) (ffi-write-f32 p o x) (ffi-read-f32 p o))
+      (progn (ffi-write-f64 p (fx* i 8) x) x))))
+
+;; Load the actual output without any reference operator code.
+(def- read-at ((s rt/TensorSlot) (i i64)) -> f64 !ffi
+  (let ((p (rt/tensorslot-host-ptr s)))
+    (if (fx= (rt/tensorslot-dtype s) (rt/DT-F32)) (ffi-read-f32 p (fx* i 4)) (ffi-read-f64 p (fx* i 8)))))
+
+;; Copy a float fixture into an already allocated slot.
+(def- fill! ((s rt/TensorSlot) (i i64) (xs (list f64))) -> rt/TensorSlot !ffi
+  (if (null xs) s
+    (progn (write! s i (car xs)) (fill! s (fx+ i 1) (cdr xs)))))
+
+;; Allocate and initialize a float fixture in its requested storage precision.
+(def- floats ((st rt/RtState) (dt i64) (xs (list f64))) -> rt/TensorSlot !ffi
+  (fill! (slot st dt (length xs)) 0 xs))
+
+;; Write an indicator fixture with no conversion through float storage.
+(def- fill-flags! ((p i64) (i i64) (rem (list i64))) -> i64 !ffi
+  (if (null rem) 0
+    (progn (ffi-write-u8 p i (car rem)) (fill-flags! p (fx+ i 1) (cdr rem)))))
+
+;; Use exact indicator bytes, including values other than one.
+(def- flags ((st rt/RtState) (dt i64) (xs (list i64))) -> rt/TensorSlot !ffi
+  (let ((s (slot st dt (length xs))))
+    (fill-flags! (rt/tensorslot-host-ptr s) 0 xs)
+    s))
+
+;; Send a verb through the real v1 registry and check its success payload.
+(def- invoke ((st rt/RtState) (reg rt/VerbRegistry) (verb str) (args (list str))) -> bool (!ffi !dyn)
+  (check (equal (unwrap (rt/verb-dispatch reg st verb args)) 0) verb))
+
+;; Assert a structured runtime error with a nonempty diagnostic.
+(def- check-err ((st rt/RtState) (reg rt/VerbRegistry) (verb str) (args (list str)) (code str)) -> bool (!ffi !dyn)
+  (let ((r (rt/verb-dispatch reg st verb args)))
+    (check (eq (car r) 'err) (cat verb " should reject " (str args)))
+    (check (and (equal (rt/rterr-code (cdr r)) code) (fx> (len (rt/rterr-msg (cdr r))) 0))
+      (cat verb " expected " code ", got " (rt/rterr-code (cdr r))))))
+
+;; Check an output with both index and values in a failure diagnostic.
+(def- close ((got f64) (want f64) (tol f64) (label str) (i i64)) -> bool
+  (let ((d (f64- got want)))
+    (check (and (f64= d d) (not (or (f64> d tol) (f64< d (f64- 0.0 tol)))))
+      (cat label "[" (str i) "] expected " (str want) ", got " (str got)))))
+
+;; Compare a contiguous oracle vector and let NaN fail the test.
+(def- expect ((s rt/TensorSlot) (i i64) (want (list f64)) (tol f64) (label str)) -> bool !ffi
+  (if (null want) t
+    (progn (close (read-at s i) (car want) tol label i)
+           (expect s (fx+ i 1) (cdr want) tol label))))
+
+;; Check terminal resets inside both rows and zero bootstrap at each row boundary.
+(def- test-gae ((st rt/RtState) (reg rt/VerbRegistry) (dt i64)) -> bool (!ffi !dyn)
+  (let* ((r (floats st dt '(1.0 2.0 3.0 4.0 0.5 1.0 1.5 2.0)))
+         (v (floats st dt '(0.5 1.0 4.0 2.0 0.25 0.5 1.0 0.5)))
+         (d (flags st (rt/DT-BOOL) '(0 1 0 0 0 0 1 0)))
+         (a (slot st dt 8)) (ret (slot st dt 8))
+         (args (list (handle r) (handle v) (handle d) (handle a) (handle ret) "2" "4" ".5" "5e-1")))
+    (invoke st reg "RL_GAE" args)
+    (expect a 0 '(1.25 1.0 0.5 2.0 0.78125 1.125 0.5 1.5) 0.0 "GAE advantages")
+    (expect ret 0 '(1.75 2.0 4.5 4.0 1.03125 1.625 1.5 2.0) 0.0 "GAE returns")
+    (write! v 2 (f64/ 0.0 0.0))
+    (invoke st reg "RL_GAE" args)
+    (expect a 0 '(1.25 1.0) 0.0 "GAE reset ignores next NaN")))
+
+;; Verify mean and population deviation directly from a normalized three-sample group.
+(def- moments ((out rt/TensorSlot) (i i64) (tol f64)) -> bool !ffi
+  (let* ((a (read-at out i)) (b (read-at out (fx+ i 1))) (c (read-at out (fx+ i 2)))
+         (mean (f64/ (f64+ (f64+ a b) c) 3.0))
+         (m2 (f64/ (f64+ (f64+ (f64* a a) (f64* b b)) (f64* c c)) 3.0)))
+    (close mean 0.0 tol "GRPO mean" i)
+    (close m2 1.0 tol "GRPO second moment" i)))
+
+;; Compare hand-derived GRPO values, epsilon placement, constant rows and extreme magnitudes.
+(def- test-grpo ((st rt/RtState) (reg rt/VerbRegistry) (dt i64) (tol f64)) -> bool (!ffi !dyn)
+  (let* ((r (floats st dt '(1.0 2.0 3.0 0.1 0.1 0.1 5.0 5.0 11.0)))
+         (out (slot st dt 10)) (dst (cat (handle out) "+1"))
+         (big (if (fx= dt (rt/DT-F32)) 3.2e38 1.7e308))
+         (tiny (if (fx= dt (rt/DT-F32)) 1.0e-38 1.0e-310)))
+    (write! out 0 42.0)
+    (invoke st reg "RL_GRPO_ADV" (list (handle r) dst "3" "3" "0"))
+    (expect out 0 '(42.0 -1.224744871391589 0.0 1.224744871391589 0.0 0.0 0.0 -0.7071067811865475 -0.7071067811865475 1.414213562373095) tol "GRPO values")
+    (moments out 1 tol)
+    (moments out 7 tol)
+    (invoke st reg "RL_GRPO_ADV" (list (handle r) dst "1" "3" "+.5"))
+    (let ((s (f64/ 1.0 (f64+ (f64sqrt (f64/ 2.0 3.0)) 0.5))))
+      (expect out 1 (list (f64- 0.0 s) 0.0 s) tol "GRPO std + eps"))
+    (fill! r 0 (list big (f64- 0.0 big) tiny (f64- 0.0 tiny)))
+    (invoke st reg "RL_GRPO_ADV" (list (handle r) dst "2" "2" "0"))
+    (expect out 1 '(1.0 -1.0 1.0 -1.0) tol "GRPO extreme scales")))
+
+;; NaNs also fail the nonnegativity property.
+(def- check-nonnegative ((out rt/TensorSlot) (i i64) (n i64)) -> bool !ffi
+  (if (fx= i n) t
+    (let ((v (read-at out i)))
+      (check (or (f64> v 0.0) (f64= v 0.0)) "k3 must be nonnegative")
+      (check-nonnegative out (fx+ i 1) n))))
+
+;; Check all three KL modes, including the small positive k3 tail on both sides of zero.
+(def- test-kl ((st rt/RtState) (reg rt/VerbRegistry) (dt i64) (tol f64)) -> bool (!ffi !dyn)
+  (let* ((pi (slot st dt 7)) (ref (floats st dt '(0.0 0.125 -0.25 1.0e-8 -1.0e-8 2.0 -100.0)))
+         (out (slot st dt 7)) (args (list (handle pi) (handle ref) (handle out) "7")))
+    (invoke st reg "RL_KL_PENALTY" (append args '("k1")))
+    (expect out 0 '(0.0 -0.125 0.25 -1.0e-8 1.0e-8 -2.0 100.0) tol "KL k1")
+    (invoke st reg "RL_KL_PENALTY" (append args '("k2")))
+    (expect out 0 '(0.0 0.0078125 0.03125 5.0e-17 5.0e-17 2.0 5000.0) tol "KL k2")
+    (invoke st reg "RL_KL_PENALTY" (append args '("k3")))
+    (expect out 0 '(0.0 0.008148453066826322 0.02880078307140488 5.0e-17 5.0e-17 4.38905609893065 99.0) tol "KL k3")
+    (invoke st reg "RL_KL_PENALTY" args)
+    (check-nonnegative out 0 7)
+    (close (f64* (read-at out 3) 1.0e16) 0.5000000016666667 tol "KL positive tail" 3)
+    (close (f64* (read-at out 4) 1.0e16) 0.4999999983333333 tol "KL negative tail" 4)
+    (invoke st reg "RL_KL_PENALTY" (list (handle ref) (handle ref) (handle out) "7"))
+    (expect out 0 '(0.0 0.0 0.0 0.0 0.0 0.0 0.0) 0.0 "KL identical inputs")))
+
+;; Differentiate the dispatched forward verb using the actual stored perturbations.
+(def- finite-diff ((st rt/RtState) (reg rt/VerbRegistry) (verb str) (args (list str))
+                   (x rt/TensorSlot) (out rt/TensorSlot) (grad rt/TensorSlot)
+                   (i i64) (n i64) (step f64) (tol f64)) -> bool (!ffi !dyn)
+  (if (fx= i n) t
+    (let* ((x0 (read-at x i))
+           ;; A larger step keeps f32 differences visible in the linear DPO tail.
+           (h (if (f64> (read-at out i) 100.0) (f64* 16.0 step) step))
+           (xp (write! x i (f64+ x0 h))))
+      (invoke st reg verb args)
+      (let* ((yp (read-at out i)) (xm (write! x i (f64- x0 h))))
+        (invoke st reg verb args)
+        (let ((ym (read-at out i)))
+          (write! x i x0)
+          (close (f64/ (f64- yp ym) (f64- xp xm)) (read-at grad i) tol (cat verb " central diff") i)
+          (finite-diff st reg verb args x out grad (fx+ i 1) n step tol))))))
+
+;; Cover each sign of A inside, on the clipped side and on the opposite side of the clip range.
+(def- test-ppo ((st rt/RtState) (reg rt/VerbRegistry) (dt i64) (tol f64) (step f64) (fd-tol f64)) -> bool (!ffi !dyn)
+  (let* ((pi (floats st dt '(0.09531017980432493 -0.1053605156578263 0.4054651081081644 -0.6931471805599453
+                            0.4054651081081644 -0.6931471805599453 0.1 0.0 1000.0 -1000.0)))
+         (old (slot st dt 10)) (a (floats st dt '(2.0 -2.0 2.0 -2.0 -2.0 2.0 9.0 0.0 1.0 -1.0)))
+         (mask (flags st (rt/DT-U8) '(1 7 1 1 1 1 0 1 1 1)))
+         (out (slot st dt 10)) (grad (slot st dt 10))
+         (inputs (list (handle pi) (handle old) (handle a) (handle mask)))
+         (fwd (append inputs (list (handle out) "10" "0.2")))
+         (bwd (append inputs (list (handle grad) "10" "0.2"))))
+    (invoke st reg "RL_PPO_LOSS_FWD" fwd)
+    (expect out 0 '(-2.2 1.8 -2.4 1.6 3.0 -1.0 0.0 0.0 -1.2 0.8) tol "PPO losses")
+    (invoke st reg "RL_PPO_LOSS_BWD" bwd)
+    (expect grad 0 '(-2.2 1.8 0.0 0.0 3.0 -1.0 0.0 0.0 0.0 0.0) tol "PPO gradients")
+    (finite-diff st reg "RL_PPO_LOSS_FWD" fwd pi out grad 0 10 step fd-tol)
+    (write! pi 6 (f64/ 0.0 0.0))
+    (invoke st reg "RL_PPO_LOSS_FWD" fwd)
+    (invoke st reg "RL_PPO_LOSS_BWD" bwd)
+    (expect out 6 '(0.0) 0.0 "PPO masked NaN loss")
+    (expect grad 6 '(0.0) 0.0 "PPO masked NaN gradient")
+    (write! pi 0 0.0)
+    (invoke st reg "RL_PPO_LOSS_BWD" (list (handle pi) (handle old) (handle a) "0" (handle grad) "1" "0"))
+    (expect grad 0 '(-2.0) 0.0 "PPO absent mask and exact clip tie")))
+
+;; Compare DPO against fixed softplus and sigmoid references, then perturb both policy tensors.
+(def- test-dpo ((st rt/RtState) (reg rt/VerbRegistry) (dt i64) (tol f64) (step f64) (fd-tol f64)) -> bool (!ffi !dyn)
+  (let* ((pw (floats st dt '(-10.0 -6.0 -2.0 -2006.0 -6.0 -6.0 -86.0)))
+         (rw (floats st dt '(-5.0 -5.0 -5.0 -5.0 -5.0 -5.0 -5.0)))
+         (pl (floats st dt '(-4.0 -4.0 -4.0 -4.0 -2004.0 -84.0 -4.0)))
+         (rl (floats st dt '(-3.0 -3.0 -3.0 -3.0 -3.0 -3.0 -3.0)))
+         (out (slot st dt 7)) (gw (slot st dt 7)) (gl (slot st dt 7))
+         (input (list (handle pw) (handle rw) (handle pl) (handle rl)))
+         (fwd (append input (list (handle out) "7" "0.5"))))
+    (invoke st reg "RL_DPO_LOSS_FWD" fwd)
+    (expect out 0 '(2.1269280110429727 0.6931471805599453 0.1269280110429725 1000.0 0.0 4.248354255291589e-18 40.0) tol "DPO loss")
+    (invoke st reg "RL_DPO_LOSS_BWD" (append input (list (handle gw) (handle gl) "7" "0.5")))
+    (expect gw 0 '(-0.44039853898894116 -0.25 -0.05960146101105877 -0.5 0.0 -2.1241771276457944e-18 -0.5) tol "DPO chosen gradient")
+    (expect gl 0 '(0.44039853898894116 0.25 0.05960146101105877 0.5 0.0 2.1241771276457944e-18 0.5) tol "DPO rejected gradient")
+    (close (f64* (read-at out 5) 1.0e18) 4.248354255291589 tol "DPO loss tail" 5)
+    (close (f64* (read-at gw 5) 1.0e18) -2.1241771276457944 tol "DPO gradient tail" 5)
+    (finite-diff st reg "RL_DPO_LOSS_FWD" fwd pw out gw 0 7 step fd-tol)
+    (finite-diff st reg "RL_DPO_LOSS_FWD" fwd pl out gl 0 7 step fd-tol)
+    (invoke st reg "RL_DPO_LOSS_FWD" (append input (list (handle out) "1" "0")))
+    (invoke st reg "RL_DPO_LOSS_BWD" (append input (list (handle gw) (handle gl) "1" "0")))
+    (expect out 0 '(0.6931471805599453) tol "DPO zero beta loss")
+    (expect gw 0 '(0.0) 0.0 "DPO zero beta chosen gradient")
+    (expect gl 0 '(0.0) 0.0 "DPO zero beta rejected gradient")))
+
+;; Finite results should survive overflow/underflow of intermediate f64 ratios and margins.
+(def- test-f64-range ((st rt/RtState) (reg rt/VerbRegistry)) -> bool (!ffi !dyn)
+  (let* ((dt (rt/DT-F64)) (out (slot st dt 2)) (old (slot st dt 2))
+         (pi (floats st dt '(1000.0 -1000.0))) (a (floats st dt '(-1.0e-300 1.0e300)))
+         (ho (handle out)) (hz (handle old)) (tol-range 1.0e-12))
+    (invoke st reg "RL_PPO_LOSS_FWD" (list (handle pi) hz (handle a) "0" ho "2" "0.2"))
+    (close (f64* (read-at out 0) 1.0e-134) 1.970071114017047 tol-range "PPO overflow recovery" 0)
+    (close (f64* (read-at out 1) 1.0e135) -5.075958897549457 tol-range "PPO underflow recovery" 1)
+    (let* ((a (floats st dt '(-1.5e308 0.0))) (b (floats st dt '(0.0 -1.5e308)))
+           (ha (handle a)) (hb (handle b)))
+      (invoke st reg "RL_DPO_LOSS_FWD" (list ha hb hb ha ho "2" "1e-308"))
+      (expect out 0 '(3.048587351573742 0.04858735157374206) 2.0e-14 "DPO scaled margin"))
+    (write! pi 0 (f64/ -1.0 0.0))
+    (write! pi 1 (f64/ 1.0 0.0))
+    (invoke st reg "RL_KL_PENALTY" (list (handle pi) hz ho "2"))
+    (check (and (f64= (read-at out 0) (f64/ 1.0 0.0)) (f64= (read-at out 1) (f64/ 1.0 0.0))) "KL infinite log-ratios")))
+
+;; Exercise structured validation and make sure late errors leave both outputs unchanged.
+(def- test-errors ((st rt/RtState) (reg rt/VerbRegistry)) -> bool (!ffi !dyn)
+  (let* ((x (floats st (rt/DT-F64) '(1.0 2.0 3.0 4.0))) (y (slot st (rt/DT-F64) 4))
+         (z (floats st (rt/DT-F64) '(43.0 44.0 45.0 46.0))) (bad (slot st (rt/DT-F32) 4))
+         (dead (slot st (rt/DT-F64) 1)) (hx (handle x)) (hy (handle y)) (hz (handle z)))
+    (unwrap (rt/rt-tensor-free! st (rt/tensorslot-handle dead)))
+    (check-err st reg "RL_UNKNOWN" '() "ERR_UNKNOWN_VERB")
+    (check-err st reg "RL_GAE" '() "ERR_PARSE")
+    (check-err st reg "RL_GAE" (list hx hy hy hz (handle bad) "1" "4" "1" "1") "ERR_DTYPE")
+    (check-err st reg "RL_GRPO_ADV" (list hx hz "0" "4" "0") "ERR_SHAPE")
+    (check-err st reg "RL_GRPO_ADV" (list hx hz "2x" "2" "0") "ERR_PARSE")
+    (check-err st reg "RL_GRPO_ADV" (list hx hz "1152921504606846975" "4" "0") "ERR_SHAPE")
+    (check-err st reg "RL_GRPO_ADV" (list hx hz "1" "4" "0.1tail") "ERR_PARSE")
+    (check-err st reg "RL_GRPO_ADV" (list hx hz "1" "4" "1e999") "ERR_INVALID_ARG")
+    (check-err st reg "RL_KL_PENALTY" (list (handle dead) hy hz "1") "ERR_STALE_HANDLE")
+    (check-err st reg "RL_KL_PENALTY" (list (cat hx "+-1") hy hz "1") "ERR_PARSE")
+    (check-err st reg "RL_KL_PENALTY" (list (cat hx "+4") hy hz "1") "ERR_SHAPE")
+    (check-err st reg "RL_KL_PENALTY" (list hx hy hz "1" "k4") "ERR_PARSE")
+    (check-err st reg "RL_PPO_LOSS_FWD" (list hx hy hy "0" hz "4" "1.1") "ERR_INVALID_ARG")
+    (check-err st reg "RL_PPO_LOSS_BWD" (list hx hy hy "0" (cat hx "+1") "2" "0.2") "ERR_INVALID_ARG")
+    (check-err st reg "RL_DPO_LOSS_FWD" (list hx hy hx hy hz "4" "-0.5") "ERR_INVALID_ARG")
+    (check-err st reg "RL_DPO_LOSS_BWD" (list hx hy hx hy hz (cat hz "+1") "2" "0.5") "ERR_INVALID_ARG")
+    (expect z 0 '(43.0 44.0 45.0 46.0) 0.0 "validation precedes writes")
+    (invoke st reg "RL_DPO_LOSS_BWD" (list hx hy hx hy hz (cat hz "+2") "2" "0.5"))
+    (expect z 0 '(-0.25 -0.25 0.25 0.25) 0.0 "disjoint output windows in one slot")))
+
+;; Run all numerical and gradient checks once at each storage precision.
+(def- test-dtype ((st rt/RtState) (reg rt/VerbRegistry) (dt i64)) -> bool (!ffi !dyn)
+  (let* ((single (fx= dt (rt/DT-F32))) (tol (if single 8.0e-7 2.0e-14))
+         (step (if single 0.01 0.00001)) (fd-tol (if single 2.0e-4 1.0e-8)))
+    (test-gae st reg dt)
+    (test-grpo st reg dt tol)
+    (test-kl st reg dt tol)
+    (test-ppo st reg dt tol step fd-tol)
+    (test-dpo st reg dt tol step fd-tol)))
+
+;; Own test state for the whole standalone suite and print a single success marker.
+(def main () -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1)) (reg (rl/register-rl-grpo-verbs! (rt/verb-registry-new))))
+    (check (fx= (length (rt/verb-names reg)) 7) "registered verb count")
+    (test-dtype st reg (rt/DT-F32))
+    (test-dtype st reg (rt/DT-F64))
+    (test-f64-range st reg)
+    (test-errors st reg)
+    (rt/rt-state-destroy! st)
+    (print "[PASS] CPU RL: 7 verbs, f32/f64 reference cases, central gradients, and structured errors")
+    0))

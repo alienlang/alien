@@ -1,0 +1,449 @@
+;;; CPU PEFT verbs over dense row-major host tensors. Arguments are handles except
+;;; for alpha and the literal "weight". Writes target caller-owned slots; success
+;;; is (ok . 0). Floating tensors in a verb must share f32 or f64 storage. All
+;;; arithmetic uses f64 accumulators and rounds only on a final tensor store.
+;;;
+;;; LORA_FWD       x a b y alpha [base | weight w]
+;;; LORA_BWD       x a b dy dx da db alpha [w]
+;;; LORA_MERGE     w a b alpha [snapshot]
+;;; LORA_UNMERGE   w a b alpha [snapshot]
+;;; LORA_MULTI_FWD x a-bank b-bank ids y alpha [base | weight w]
+;;; DORA_FWD       x w a b magnitude y alpha
+;;;
+;;; X[T,K], A[R,K], B[O,R], W[O,K], Y[T,O]; gradients match their primals.
+;;; The scale is alpha/R. The optional base is a precomputed Y (0 means none,
+;;; and it may be exactly Y), or "weight w" computes X W^T. Backward includes dY W
+;;; in dX only when w is given (nonzero). Other write/read aliases are forbidden.
+;;; The bank stores A[N,R,K] and B[N,O,R]. An i32/i64 ID per token selects a bank
+;;; entry; out-of-range IDs use only the base, as in grouped LoRA projection.
+;;; Without a snapshot, merge/unmerge add/subtract the same delta subject to
+;;; floating-point rounding. For a bit-exact round trip, pass the same snapshot
+;;; to both calls. Merge saves W's original bytes, and unmerge restores them.
+;;; Keep the snapshot distinct and unmodified until unmerge.
+;;; DoRA normalizes each output row of W + scale B A over the K input features
+;;; (L2 norm), then applies that row's finite, signed magnitude[O]. A zero row accepts only
+;;; zero magnitude. T may be zero; K, O, R, and N must be positive.
+
+(module cpu.lora
+  (import cpu.rt_iface :as rt)
+  (import macros :as m)
+  (export register-lora-verbs!)
+
+  ;; Distinguish malformed arguments from tensor layout or dtype errors.
+  (def- invalid ((msg str)) -> (pair sym any) (rt/err-val "ERR_INVALID_ARG" msg))
+
+  ;; Reject nonfinite scalar input and undefined DoRA directions.
+  (def- finite? ((v f64)) -> bool
+    (f64= (f64- v v) 0.0))
+
+  ;; Scan decimal digits without letting a permissive conversion accept a prefix.
+  (def- digit-end ((s str) (i i64) (n i64)) -> i64
+    (requires (and (fx>= i 0) (fx<= i n) (fx<= n (len s))))
+    (ensures (and (fx>= result i) (fx<= result n)))
+    (decreases (fx- n i))
+    (if (and (fx< i n) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+      (digit-end s (fx+ i 1) n) i))
+
+  ;; Skip an optional leading or exponent sign.
+  (def- skip-sign ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (or (fx= (byte s i) 43) (fx= (byte s i) 45))) (fx+ i 1) i))
+
+  ;; Accept complete signed decimals, optionally with a signed decimal exponent.
+  (def- decimal? ((s str)) -> bool
+    (let* ((n (len s)) (start (skip-sign s 0 n)) (whole (digit-end s start n))
+           (frac (if (and (fx< whole n) (fx= (byte s whole) 46)) (fx+ whole 1) whole))
+           (end (digit-end s frac n)))
+      (and (or (fx> whole start) (fx> end frac))
+           (or (fx= end n)
+               (and (or (fx= (byte s end) 69) (fx= (byte s end) 101))
+                    (let ((e (skip-sign s (fx+ end 1) n)))
+                      (and (fx< e n) (fx= (digit-end s e n) n))))))))
+
+  ;; Require a finite full token before deriving the rank-scaled multiplier.
+  (def- alpha-arg ((args (list str)) (i i64)) -> (pair sym any)
+    (m/let-ok ((s (rt/arg-str args i "alpha")))
+      (if (decimal? s)
+        (let ((v (f64 s)))
+          (if (finite? v) (rt/ok-val v) (invalid "alpha must be finite")))
+        (invalid "invalid decimal for alpha"))))
+
+  ;; Look up a host tensor without exposing device handles to native loads.
+  (def- host-slot ((s rt/TensorSlot)) -> (pair sym any)
+    (if (or (rt/tensorslot-is-cuda s) (fx= (rt/tensorslot-host-ptr s) 0))
+      (rt/err-val "ERR_UNSUPPORTED" "LoRA requires host tensors") (rt/ok-val s)))
+
+  ;; Preserve frozen handle and missing-argument errors.
+  (def- host-arg ((st rt/RtState) (args (list str)) (i i64) (name str)) -> (pair sym any) !ffi
+    (m/let-ok ((s (rt/arg-tensor st args i name))) (host-slot s)))
+
+  ;; An omitted or zero optional handle denotes absence.
+  (def- optional-host ((st rt/RtState) (args (list str)) (i i64) (name str)) -> (pair sym any) !ffi
+    (if (fx>= i (length args)) (rt/ok-val nil)
+      (m/let-ok ((h (rt/arg-u64 args i name)))
+        (if (fx= h 0) (rt/ok-val nil)
+          (m/let-ok ((s (rt/rt-tensor-get st h))) (host-slot s))))))
+
+  ;; Access shape dimensions only after rank has been checked.
+  (def- dim ((s rt/TensorSlot) (i i64)) -> i64 (nth i (rt/tensorslot-shape s)))
+
+  ;; Require the logical shape even when a different shape has the same element count.
+  (def- rank? ((s rt/TensorSlot) (n i64)) -> bool (fx= (length (rt/tensorslot-shape s)) n))
+
+  ;; Validate every operand's logical shape and dtype before writing any output.
+  (def- check-layouts ((dt i64) (specs (list (pair any (list i64))))) -> (pair sym any)
+    (cond
+      ((not (or (fx= dt (rt/DT-F32)) (fx= dt (rt/DT-F64))))
+       (rt/err-val "ERR_DTYPE" "LoRA requires f32 or f64 tensors"))
+      ((null specs) (rt/ok-val 0))
+      (t (let* ((spec (car specs)) (s (car spec)))
+           (cond
+             ((null s) (check-layouts dt (cdr specs)))
+             ((not (fx= dt (rt/tensorslot-dtype s))) (rt/err-val "ERR_DTYPE" "LoRA floating dtypes must match"))
+             ((not (equal (rt/tensorslot-shape s) (cdr spec))) (rt/err-val "ERR_SHAPE" "LoRA tensor shape mismatch"))
+             (t (check-layouts dt (cdr specs))))))))
+
+  ;; Return zero for absent optional tensors, never for a validated host slot.
+  (def- ptr ((s (? rt/TensorSlot))) -> i64 (if (null s) 0 (rt/tensorslot-host-ptr s)))
+
+  ;; Compare unsigned distances, not end addresses, so addition cannot wrap.
+  (def- overlaps? ((a rt/TensorSlot) (b (? rt/TensorSlot))) -> bool
+    (and b (fx> (rt/tensorslot-nbytes a) 0) (fx> (rt/tensorslot-nbytes b) 0)
+         (let ((ap (ptr a)) (bp (ptr b)))
+           (if (u64< ap bp) (u64< (u64- bp ap) (rt/tensorslot-nbytes a))
+             (u64< (u64- ap bp) (rt/tensorslot-nbytes b))))))
+
+  ;; Only explicitly allowed role aliases may overlap a write.
+  (def- aliases? ((s rt/TensorSlot) (others (list (? rt/TensorSlot)))) -> bool
+    (and (not (null others))
+         (or (overlaps? s (car others)) (aliases? s (cdr others)))))
+
+  ;; Scratch is f64 even for f32 tensors; validate its byte extent independently.
+  (def- workspace ((st rt/RtState) (shape (list i64))) -> (pair sym any) !ffi
+    (let ((n (rt/shape-numel shape)))
+      (if (or (fx< n 0) (fx> n 144115188075855871))
+        (rt/err-val "ERR_SHAPE" "LoRA workspace size overflow")
+        (rt/rt-host-ws! st (fx* n 8)))))
+
+  ;; Load one lane from a validated contiguous host allocation.
+  (def- load-f ((p i64) (w i64) (i i64)) -> f64 !ffi
+    (if (fx= w 4) (ffi-read-f32 p (fx* i 4)) (ffi-read-f64 p (fx* i 8))))
+
+  ;; Round once to the destination's storage format.
+  (def- store-f! ((p i64) (w i64) (i i64) (v f64)) -> i64 !ffi
+    (if (fx= w 4) (ffi-write-f32 p (fx* i 4) v) (ffi-write-f64 p (fx* i 8) v))
+    0)
+
+  ;; Ordered strided dot; each operand can be a user tensor or f64 scratch.
+  (def- dot-loop ((x i64) (wx i64) (i i64) (sx i64) (y i64) (wy i64) (j i64) (sy i64)
+                  (n i64) (sum f64)) -> f64 !ffi
+    (if (fx= n 0) sum
+      (dot-loop x wx (fx+ i sx) sx y wy (fx+ j sy) sy (fx- n 1)
+                (f64+ sum (f64* (load-f x wx i) (load-f y wy j))))))
+
+  ;; Compute one inner product without changing the order of reduction.
+  (def- dot ((x i64) (wx i64) (i i64) (sx i64) (y i64) (wy i64) (j i64) (sy i64) (n i64)) -> f64 !ffi
+    (dot-loop x wx i sx y wy j sy n 0.0))
+
+  ;; Null routes mean the sole adapter. Wide signed IDs are checked before narrowing.
+  (def- route ((ids i64) (dt i64) (row i64) (n i64)) -> i64 !ffi
+    (if (fx= ids 0) 0
+      (let ((id (if (fx= dt (rt/DT-I32)) (ffi-read-i32 ids (fx* row 4)) (ffi-read-i64 ids (fx* row 8)))))
+        (if (and (>= id 0) (< id n)) id -1))))
+
+  ;; Produce H = X A^T for one row, visiting only the selected adapter.
+  (def- shrink! ((x i64) (a i64) (h i64) (width i64) (xi i64) (ai i64) (k i64) (r i64) (j i64)) -> i64 !ffi
+    (if (fx= j r) 0
+      (progn
+        (store-f! h 8 j (dot x width xi 1 a width (fx+ ai (fx* j k)) 1 k))
+        (shrink! x a h width xi ai k r (fx+ j 1)))))
+
+  ;; Add the base projection once. A missing adapter does not read H or B.
+  (def- expand! ((x i64) (b i64) (h i64) (base i64) (w i64) (y i64) (width i64)
+                  (xi i64) (bi i64) (yi i64) (k i64) (r i64) (o i64) (j i64) (s f64)) -> i64 !ffi
+    (if (fx= j o) 0
+      (let* ((ij (fx+ yi j))
+             (initial (cond ((not (fx= base 0)) (load-f base width ij))
+                            ((not (fx= w 0)) (dot x width xi 1 w width (fx* j k) 1 k))
+                            (t 0.0)))
+             (v (if (f64= s 0.0) initial
+                    (f64+ initial (f64* s (dot h 8 0 1 b width (fx+ bi (fx* j r)) 1 r))))))
+        (store-f! y width ij v)
+        (expand! x b h base w y width xi bi yi k r o (fx+ j 1) s))))
+
+  ;; Reuse one R-lane scratch row, independent of token or adapter count.
+  (def- forward! ((x i64) (a i64) (b i64) (ids i64) (idt i64) (y i64) (base i64) (w i64) (h i64)
+                   (width i64) (nt i64) (k i64) (r i64) (o i64) (n i64) (i i64) (s f64)) -> i64 !ffi
+    (if (fx= i nt) 0
+      (let* ((id (route ids idt i n)) (active (and (fx>= id 0) (not (f64= s 0.0))))
+             (xi (fx* i k)) (yi (fx* i o)))
+        (cond
+          (active
+           (shrink! x a h width xi (fx* id (fx* r k)) k r 0)
+           (expand! x b h base w y width xi (fx* id (fx* o r)) yi k r o 0 s))
+          ((fx= base 0) (expand! x b h base w y width xi 0 yi k r o 0 0.0))
+          ((not (fx= base y))
+           (let ((off (fx* yi width)))
+             (rt/rt-memcpy (fx+ y off) (fx+ base off) (fx* o width)))))
+        (forward! x a b ids idt y base w h width nt k r o n (fx+ i 1) s))))
+
+  ;; Run single and banked LoRA through the same low-rank projection.
+  (def- forward-slots ((st rt/RtState) (x rt/TensorSlot) (a rt/TensorSlot) (b rt/TensorSlot)
+                       (ids (? rt/TensorSlot)) (y rt/TensorSlot) (base (? rt/TensorSlot))
+                       (w (? rt/TensorSlot)) (alpha f64)) -> (pair sym any) !ffi
+    (let ((arank (if (null ids) 2 3)))
+      (if (not (and (rank? x 2) (rank? a arank) (rank? b arank)))
+        (rt/err-val "ERR_SHAPE" "LoRA expects matrices or rank-three adapter banks")
+        (let* ((nt (dim x 0)) (k (dim x 1)) (n (if (null ids) 1 (dim a 0)))
+               (r (dim a (fx- arank 2))) (o (dim b (fx- arank 2)))
+               (dt (rt/tensorslot-dtype x)) (idt (if (null ids) -1 (rt/tensorslot-dtype ids)))
+               (ys (list nt o)))
+          (cond
+            ((or (fx<= k 0) (fx<= r 0) (fx<= o 0) (fx<= n 0))
+             (rt/err-val "ERR_SHAPE" "LoRA K, R, O and adapter count must be positive"))
+            ((and (not (null ids)) (not (equal (rt/tensorslot-shape ids) (list nt))))
+             (rt/err-val "ERR_SHAPE" "LoRA needs one adapter ID per token"))
+            ((and (not (null ids)) (not (or (fx= idt (rt/DT-I32)) (fx= idt (rt/DT-I64)))))
+             (rt/err-val "ERR_DTYPE" "LoRA adapter IDs must be i32 or i64"))
+            ((or (aliases? y (list x a b ids w)) (and (not (= (ptr y) (ptr base))) (overlaps? y base)))
+             (invalid "LoRA output can alias only an identical base output window"))
+            (t (m/let-ok
+                 ((_ (check-layouts dt (list (cons a (if (null ids) (list r k) (list n r k)))
+                                             (cons b (if (null ids) (list o r) (list n o r)))
+                                             (cons y ys) (cons base ys) (cons w (list o k))))))
+                 (let ((s (f64/ alpha (f64 r))))
+                   (if (fx= nt 0) (rt/ok-val 0)
+                     (m/let-ok ((h (if (f64= s 0.0) (rt/ok-val 0) (workspace st (list r)))))
+                       (rt/ok-val (forward! (ptr x) (ptr a) (ptr b) (ptr ids) idt (ptr y) (ptr base) (ptr w)
+                                            h (rt/dtype-size dt) nt k r o n 0 s))))))))))))
+
+  ;; The shared parser accepts either one base output or the explicit weight mode.
+  (def- forward-args ((st rt/RtState) (args (list str)) (multi bool)) -> (pair sym any) !ffi
+    (let ((n (length args)) (required (if multi 6 5)))
+      (if (or (fx< n required) (fx> n (fx+ required 2)))
+        (invalid "wrong LoRA forward argument count")
+        (m/let-ok ((x (host-arg st args 0 "x")) (a (host-arg st args 1 "a")) (b (host-arg st args 2 "b"))
+                   (ids (if multi (host-arg st args 3 "ids") (rt/ok-val nil)))
+                   (y (host-arg st args (fx- required 2) "y")) (alpha (alpha-arg args (fx- required 1))))
+          (if (fx= n (fx+ required 2))
+            (if (equal (nth required args) "weight")
+              (m/let-ok ((w (host-arg st args (fx+ required 1) "w")))
+                (forward-slots st x a b ids y nil w alpha))
+              (invalid "LoRA forward expected weight followed by a handle"))
+            (m/let-ok ((base (optional-host st args required "base")))
+              (forward-slots st x a b ids y base nil alpha)))))))
+
+  ;; Frozen single-adapter entry.
+  (def- lora-fwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (forward-args st args nil))
+
+  ;; Frozen token-routed entry.
+  (def- lora-multi-fwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (forward-args st args t))
+
+  ;; Matrix width and strides describe both ordinary and transposed input views.
+  (struct View (p i64) (width i64) (row i64) (col i64))
+
+  ;; Fill one product row, skipping all reads when scale is zero.
+  (def- product-row! ((a View) (b View) (c View) (i i64) (j i64) (n i64) (k i64) (s f64)) -> i64 !ffi
+    (if (fx= j n) 0
+      (let ((v (if (f64= s 0.0) 0.0
+                   (f64* s (dot (view-p a) (view-width a) (fx* i (view-row a)) (view-col a)
+                                (view-p b) (view-width b) (fx* j (view-col b)) (view-row b) k)))))
+        (store-f! (view-p c) (view-width c) (fx+ (fx* i (view-row c)) j) v)
+        (product-row! a b c i (fx+ j 1) n k s))))
+
+  ;; Compute a scaled product into a contiguous destination.
+  (def- product! ((a View) (b View) (c View) (i i64) (nt i64) (n i64) (k i64) (s f64)) -> i64 !ffi
+    (if (fx= i nt) 0
+      (progn (product-row! a b c i 0 n k s) (product! a b c (fx+ i 1) nt n k s))))
+
+  ;; Add frozen base and adapter input gradients before rounding dX.
+  (def- dx-row! ((dy i64) (w i64) (g i64) (a i64) (dx i64) (width i64)
+                 (i i64) (j i64) (k i64) (o i64) (r i64) (s f64)) -> i64 !ffi
+    (if (fx= j k) 0
+      (let ((base (if (fx= w 0) 0.0 (dot dy width (fx* i o) 1 w width j k o)))
+            (delta (if (f64= s 0.0) 0.0 (f64* s (dot g 8 (fx* i r) 1 a width j k r)))))
+        (store-f! dx width (fx+ (fx* i k) j) (f64+ base delta))
+        (dx-row! dy w g a dx width i (fx+ j 1) k o r s))))
+
+  ;; Avoid materializing a T-by-K base-gradient intermediate.
+  (def- dx! ((dy i64) (w i64) (g i64) (a i64) (dx i64) (width i64)
+             (i i64) (nt i64) (k i64) (o i64) (r i64) (s f64)) -> i64 !ffi
+    (if (fx= i nt) 0
+      (progn (dx-row! dy w g a dx width i 0 k o r s) (dx! dy w g a dx width (fx+ i 1) nt k o r s))))
+
+  ;; Factor the backward pass through H = X A^T and G = dY B, each computed once.
+  (def- backward! ((st rt/RtState) (x i64) (a i64) (b i64) (dy i64) (w i64) (dx i64) (da i64) (db i64)
+                    (width i64) (nt i64) (k i64) (o i64) (r i64) (s f64)) -> (pair sym any) !ffi
+    (let ((active (not (f64= s 0.0))))
+      (m/let-ok ((h (if (and active (fx> nt 0)) (workspace st (list nt r 2)) (rt/ok-val 0))))
+        (let* ((g (if (fx= h 0) 0 (fx+ h (fx* (fx* nt r) 8))))
+               (xv (make-view x width k 1)) (dy-t (make-view dy width 1 o)) (hv (make-view h 8 r 1)))
+          (if (fx= h 0) 0
+            (progn
+              (product! xv (make-view a width 1 k) hv 0 nt r k 1.0)
+              (product! (make-view dy width o 1) (make-view b width r 1) (make-view g 8 r 1) 0 nt r o 1.0)))
+          (dx! dy w g a dx width 0 nt k o r s)
+          (product! (make-view g 8 1 r) xv (make-view da width k 1) 0 r k nt s)
+          (product! dy-t hv (make-view db width r 1) 0 o r nt s)
+          (rt/ok-val 0)))))
+
+  ;; Validate both input/output and output/output aliasing before the backward pass.
+  (def- backward-slots ((st rt/RtState) (x rt/TensorSlot) (a rt/TensorSlot) (b rt/TensorSlot)
+                        (dy rt/TensorSlot) (dx rt/TensorSlot) (da rt/TensorSlot) (db rt/TensorSlot)
+                        (w (? rt/TensorSlot)) (alpha f64)) -> (pair sym any) !ffi
+    (if (not (and (rank? x 2) (rank? a 2) (rank? b 2)))
+      (rt/err-val "ERR_SHAPE" "LoRA backward expects matrices")
+      (let* ((nt (dim x 0)) (k (dim x 1)) (r (dim a 0)) (o (dim b 0))
+             (dt (rt/tensorslot-dtype x)) (inputs (list x a b dy w)))
+        (cond
+          ((or (fx<= k 0) (fx<= r 0) (fx<= o 0)) (rt/err-val "ERR_SHAPE" "LoRA K, R and O must be positive"))
+          ((or (aliases? dx (cons da (cons db inputs))) (aliases? da (cons db inputs)) (aliases? db inputs))
+           (invalid "LoRA gradient outputs must be distinct from other operands"))
+          (t (let ((as (list r k)) (bs (list o r)))
+               (m/let-ok ((_ (check-layouts dt (list (cons a as) (cons b bs) (cons dy (list nt o))
+                                                      (cons dx (list nt k)) (cons da as) (cons db bs)
+                                                      (cons w (list o k))))))
+                 (backward! st (ptr x) (ptr a) (ptr b) (ptr dy) (ptr w) (ptr dx) (ptr da) (ptr db)
+                            (rt/dtype-size dt) nt k o r (f64/ alpha (f64 r))))))))))
+
+  ;; The base weight is frozen: it contributes to dX but has no dW output.
+  (def- lora-bwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((n (length args)))
+      (if (or (fx< n 8) (fx> n 9)) (invalid "wrong LORA_BWD argument count")
+        (m/let-ok ((x (host-arg st args 0 "x")) (a (host-arg st args 1 "a")) (b (host-arg st args 2 "b"))
+                   (dy (host-arg st args 3 "dy")) (dx (host-arg st args 4 "dx"))
+                   (da (host-arg st args 5 "da")) (db (host-arg st args 6 "db"))
+                   (alpha (alpha-arg args 7)) (w (optional-host st args 8 "w")))
+          (backward-slots st x a b dy dx da db w alpha)))))
+
+  ;; Compute one low-rank weight update without materializing B A separately.
+  (def- adapted ((w i64) (a i64) (b i64) (width i64) (i i64) (j i64) (k i64) (r i64) (s f64)) -> f64 !ffi
+    (let ((v (load-f w width (fx+ (fx* i k) j))))
+      (if (f64= s 0.0) v (f64+ v (f64* s (dot b width (fx* i r) 1 a width j k r))))))
+
+  ;; Update one weight row without a division per lane.
+  (def- update-row! ((w i64) (a i64) (b i64) (width i64) (k i64) (r i64) (i i64) (j i64) (s f64)) -> i64 !ffi
+    (if (fx= j k) 0
+      (progn
+        (store-f! w width (fx+ (fx* i k) j) (adapted w a b width i j k r s))
+        (update-row! w a b width k r i (fx+ j 1) s))))
+
+  ;; Apply the signed delta in place only after the entire call is validated.
+  (def- update! ((w i64) (a i64) (b i64) (width i64) (k i64) (r i64) (i i64) (o i64) (s f64)) -> i64 !ffi
+    (if (or (fx= i o) (f64= s 0.0)) 0
+      (progn
+        (update-row! w a b width k r i 0 s)
+        (update! w a b width k r (fx+ i 1) o s))))
+
+  ;; Check the common weight/adapter layout used by merge, unmerge and DoRA.
+  (def- weight-layout ((w rt/TensorSlot) (a rt/TensorSlot) (b rt/TensorSlot)) -> (pair sym any)
+    (if (not (and (rank? w 2) (rank? a 2))) (rt/err-val "ERR_SHAPE" "LoRA weights must be matrices")
+      (let ((k (dim w 1)) (o (dim w 0)) (r (dim a 0)))
+        (if (or (fx<= k 0) (fx<= o 0) (fx<= r 0)) (rt/err-val "ERR_SHAPE" "LoRA K, R and O must be positive")
+          (check-layouts (rt/tensorslot-dtype w) (list (cons a (list r k)) (cons b (list o r))))))))
+
+  ;; Snapshot mode restores lost floating-point bits without hidden runtime state.
+  (def- merge-args ((st rt/RtState) (args (list str)) (undo bool)) -> (pair sym any) !ffi
+    (let ((n (length args)))
+      (if (or (fx< n 4) (fx> n 5)) (invalid "wrong LoRA merge argument count")
+        (m/let-ok ((w (host-arg st args 0 "w")) (a (host-arg st args 1 "a")) (b (host-arg st args 2 "b"))
+                   (alpha (alpha-arg args 3)) (saved (optional-host st args 4 "snapshot"))
+                   (_ (weight-layout w a b)))
+          (let ((dt (rt/tensorslot-dtype w)))
+            (cond
+              ((or (aliases? w (list a b saved)) (and (not (null saved)) (aliases? saved (list a b))))
+               (invalid "LoRA merge weights and snapshot cannot alias other operands"))
+              (t (m/let-ok ((_ (check-layouts dt (list (cons saved (rt/tensorslot-shape w))))))
+                   (if (and undo (not (null saved)))
+                     (rt/ok-val (rt/rt-memcpy (ptr w) (ptr saved) (rt/tensorslot-nbytes w)))
+                     (let* ((s (f64/ alpha (f64 (dim a 0)))) (scale (if undo (f64- 0.0 s) s)))
+                       (if (null saved) 0 (rt/rt-memcpy (ptr saved) (ptr w) (rt/tensorslot-nbytes w)))
+                       (rt/ok-val (update! (ptr w) (ptr a) (ptr b) (rt/dtype-size dt) (dim w 1) (dim a 0)
+                                           0 (dim w 0) scale))))))))))))
+
+  ;; Frozen in-place merge entry.
+  (def- lora-merge ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (merge-args st args nil))
+
+  ;; Frozen in-place unmerge entry.
+  (def- lora-unmerge ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (merge-args st args t))
+
+  ;; Stage one effective output row and find its max magnitude before squaring.
+  (def- stage-row! ((w i64) (a i64) (b i64) (p i64) (width i64) (i i64) (k i64)
+                     (r i64) (j i64) (s f64) (peak f64)) -> f64 !ffi
+    (if (fx= j k) peak
+      (let ((v (adapted w a b width i j k r s)))
+        (if (not (finite? v)) -1.0
+          (let ((mag (if (f64< v 0.0) (f64- 0.0 v) v)))
+            (store-f! p 8 (fx+ (fx* i k) j) v)
+            (stage-row! w a b p width i k r (fx+ j 1) s (if (f64> mag peak) mag peak)))))))
+
+  ;; Sum normalized squares so intermediate squaring cannot overflow or underflow the norm.
+  (def- row-squares ((p i64) (i i64) (end i64) (peak f64) (sum f64)) -> f64 !ffi
+    (if (fx= i end) sum
+      (let ((v (f64/ (load-f p 8 i) peak)))
+        (row-squares p (fx+ i 1) end peak (f64+ sum (f64* v v))))))
+
+  ;; Multiply before dividing a tiny direction when its final magnitude can recover it.
+  (def- scale-direction ((v f64) (peak f64) (norm f64) (mag f64)) -> f64
+    (requires (and (f64> peak 0.0) (not (f64< norm 1.0)) (not (f64= mag 0.0))))
+    (let ((unit (f64/ v peak)))
+      (if (and (or (f64> mag 1.0) (f64< mag -1.0)) (f64< unit 2.2250738585072014e-308) (f64> unit -2.2250738585072014e-308))
+        (let ((gain (f64/ mag peak)))
+          (f64/ (if (finite? gain) (f64* v gain) (f64/ (f64* v mag) peak)) norm))
+        (f64* unit (f64/ mag norm)))))
+
+  ;; Normalize in stages so neither the entire norm nor its reciprocal must fit in f64.
+  (def- normalize! ((p i64) (i i64) (end i64) (peak f64) (norm f64) (mag f64)) -> i64 !ffi
+    (if (fx= i end) 0
+      (let ((v (if (f64= mag 0.0) 0.0 (scale-direction (load-f p 8 i) peak norm mag))))
+        (store-f! p 8 i v)
+        (normalize! p (fx+ i 1) end peak norm mag))))
+
+  ;; Normalize entirely in scratch; a bad row cannot partially modify Y.
+  (def- dora-rows! ((w i64) (a i64) (b i64) (mags i64) (p i64) (width i64) (k i64)
+                     (r i64) (o i64) (i i64) (s f64)) -> (pair sym any) !ffi
+    (if (fx= i o) (rt/ok-val 0)
+      (let ((mag (load-f mags width i)) (peak (stage-row! w a b p width i k r 0 s 0.0)))
+        (cond
+          ((not (finite? mag)) (invalid "DoRA magnitude must be finite"))
+          ((f64< peak 0.0) (invalid "DoRA effective weight must be finite"))
+          ((and (f64= peak 0.0) (not (f64= mag 0.0))) (invalid "DoRA zero row has nonzero magnitude"))
+          (t (let* ((base (fx* i k)) (end (fx+ base k))
+                    (norm (if (f64= mag 0.0) 1.0 (f64sqrt (row-squares p base end peak 0.0)))))
+               (normalize! p base end peak norm mag)
+               (dora-rows! w a b mags p width k r o (fx+ i 1) s)))))))
+
+  ;; DoRA multiplies X by the transpose of the normalized effective weights.
+  (def- dora-slots ((st rt/RtState) (x rt/TensorSlot) (w rt/TensorSlot) (a rt/TensorSlot)
+                    (b rt/TensorSlot) (mags rt/TensorSlot) (y rt/TensorSlot) (alpha f64)) -> (pair sym any) !ffi
+    (m/let-ok ((_ (weight-layout w a b)))
+      (cond
+        ((not (rank? x 2)) (rt/err-val "ERR_SHAPE" "DoRA x must be a matrix"))
+        ((aliases? y (list x w a b mags)) (invalid "DoRA output must be distinct from inputs"))
+        (t (let* ((o (dim w 0)) (k (dim w 1)) (r (dim a 0)) (nt (dim x 0))
+                  (dt (rt/tensorslot-dtype w)) (width (rt/dtype-size dt)))
+             (m/let-ok ((_ (check-layouts dt (list (cons x (list nt k)) (cons y (list nt o)) (cons mags (list o)))))
+                        (p (workspace st (list o k)))
+                        (_ (dora-rows! (ptr w) (ptr a) (ptr b) (ptr mags) p width k r o 0 (f64/ alpha (f64 r)))))
+               (rt/ok-val (product! (make-view (ptr x) width k 1) (make-view p 8 1 k)
+                                    (make-view (ptr y) width o 1) 0 nt o k 1.0))))))))
+
+  ;; Frozen row-normalized forward entry.
+  (def- dora-fwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 7)) (invalid "wrong DORA_FWD argument count")
+      (m/let-ok ((x (host-arg st args 0 "x")) (w (host-arg st args 1 "w")) (a (host-arg st args 2 "a"))
+                 (b (host-arg st args 3 "b")) (mags (host-arg st args 4 "magnitude"))
+                 (y (host-arg st args 5 "y")) (alpha (alpha-arg args 6)))
+        (dora-slots st x w a b mags y alpha))))
+
+  ;; Install the six CPU PEFT verbs without changing the frozen registry ABI.
+  (def register-lora-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
+    (let* ((reg (rt/verb-register! reg "LORA_FWD" lora-fwd))
+           (reg (rt/verb-register! reg "LORA_BWD" lora-bwd))
+           (reg (rt/verb-register! reg "LORA_MERGE" lora-merge))
+           (reg (rt/verb-register! reg "LORA_UNMERGE" lora-unmerge))
+           (reg (rt/verb-register! reg "LORA_MULTI_FWD" lora-multi-fwd)))
+      (rt/verb-register! reg "DORA_FWD" dora-fwd))))

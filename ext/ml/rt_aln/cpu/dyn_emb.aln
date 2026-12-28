@@ -1,0 +1,790 @@
+;;; Dynamic CPU embeddings. Storage and numeric kernels are Alien; only runtime handles
+;;; and tensor transfers use !ffi. Each table belongs to the RtState that created it.
+;;; The runtime owns the session's table root and releases it on state destruction.
+(module cpu.dyn_emb
+  (import cpu.rt_iface :as rt)
+  (import common_util :as cu)
+  (import ml.bin_codec :as bc)
+  (import ml.num :as num)
+  (import ml.philox :as ph)
+  (import swiss_map :as swiss)
+  (export dispatch-dyn-emb register-dyn-emb-verbs! teardown-dyn-emb!)
+
+  ;; Keep the BF16 option and exact seed bits of the legacy create protocol.
+  (struct Config (limit i64) (dim i64) (dtype i64) (width i64) (lfu bool) (scale f64) (seed (pair i64 i64)))
+
+  ;; A key is two unsigned words: no signed i64 key is reserved as a sentinel.
+  ;; Weights are packed bytes so snapshots preserve even NaN payloads and signed zeros.
+  (struct Row (key (pair i64 i64)) (weights u8-vec) (acc f64) (tick i64) (freq i64) (pos i64))
+
+  ;; Buckets map to dense row slots. The indexed heap stores those same slots, with
+  ;; reverse positions in the rows. Only the first size entries in rows/heap are live.
+  (struct Table (owner rt/RtState) (cfg Config) (buckets (pvec i64)) (rows (pvec (? Row)))
+    (heap (pvec i64)) (size i64) (clock i64) (hits i64) (misses i64) (inserts i64) (evictions i64))
+
+  ;; One root per raw session, independent of the wrapper used by any caller.
+  (struct SessionTables (raw int) (live (map i64 Table)))
+
+  ;; A validated CSR view needs no per-index shape checks during the kernels.
+  (struct Bags (ids rt/TensorSlot) (offsets rt/TensorSlot) (count i64))
+
+  ;; Validate doubles before and after narrowing to the exact f32 update parameters.
+  (struct Hyper (lr f64) (eps f64) (wd f64))
+
+  ;; Map live row slots to their compact scratch indices, in first-seen order.
+  (struct Active (indices (map i64 i64)) (slots (list i64)) (count i64))
+
+  ;; Build empty buckets without reserving the configured maximum up front.
+  (def- empty-buckets ((n i64) (out (pvec i64))) -> (pvec i64)
+    (requires (>= n 0))
+    (decreases n)
+    (if (fx= n 0) out (empty-buckets (fx- n 1) (pvec-push out -1))))
+
+  ;; The dense prefix never has holes, and every bucket/heap entry names this prefix.
+  (def- row-at ((tab Table) (slot i64)) -> Row
+    (let ((r (pvec-ref (table-rows tab) slot)))
+      (if r r (error "DYN_EMB row index invariant"))))
+
+  ;; Both key words participate in the home bucket selection.
+  (def- key-home ((key (pair i64 i64)) (mask i64)) -> i64
+    (fxand (swiss/swiss-hash (fxxor (car key) (swiss/swiss-hash (cdr key)))) mask))
+
+  ;; Probe a power-of-two table until the key or a never-occupied bucket is found.
+  (def- probe ((tab Table) (buckets (pvec i64)) (key (pair i64 i64)) (mask i64) (i i64)) -> i64
+    (let ((slot (pvec-ref buckets i)))
+      (if (or (fx< slot 0) (equal (row-key (row-at tab slot)) key))
+        i
+        (probe tab buckets key mask (fxand (fx+ i 1) mask)))))
+
+  ;; Locate the matching or vacant bucket; the load bound leaves an empty one.
+  (def- bucket-for ((tab Table) (buckets (pvec i64)) (key (pair i64 i64))) -> i64
+    (let ((mask (fx- (pvec-len buckets) 1)))
+      (probe tab buckets key mask (key-home key mask))))
+
+  ;; Resolve an embedding key to its dense row slot, or -1 on a miss.
+  (def- find-row ((tab Table) (key (pair i64 i64))) -> i64
+    (let ((buckets (table-buckets tab)))
+      (pvec-ref buckets (bucket-for tab buckets key))))
+
+  ;; Reinsert dense slots in the new bucket vector; rows and priorities do not move.
+  (def- rehash ((tab Table) (out (pvec i64)) (i i64)) -> (pvec i64)
+    (if (fx>= i (table-size tab))
+      out
+      (let ((j (bucket-for tab out (row-key (row-at tab i)))))
+        (rehash tab (pvec-set out j i) (fx+ i 1)))))
+
+  ;; Backshift an entry only if its circular probe interval crosses the hole.
+  ;; No tombstones accumulate when the table stays full under traffic.
+  (def- backshift ((tab Table) (buckets (pvec i64)) (mask i64) (hole i64) (i i64)) -> (pvec i64)
+    (let ((slot (pvec-ref buckets i)))
+      (if (fx< slot 0)
+        (pvec-set buckets hole -1)
+        (let* ((home (key-home (row-key (row-at tab slot)) mask))
+               (next (fxand (fx+ i 1) mask)))
+          (if (fx< (fxand (fx- hole home) mask) (fxand (fx- i home) mask))
+            (backshift tab (pvec-set buckets hole slot) mask i next)
+            (backshift tab buckets mask hole next))))))
+
+  ;; Remove a bucket while preserving all other probe chains, including wraparound.
+  (def- erase-key ((tab Table) (key (pair i64 i64))) -> (pvec i64)
+    (let* ((buckets (table-buckets tab)) (mask (fx- (pvec-len buckets) 1))
+           (hole (bucket-for tab buckets key)))
+      (backshift tab buckets mask hole (fxand (fx+ hole 1) mask))))
+
+  ;; Only a new live slot extends the vectors; previously evicted tail slots are reused.
+  (def- store-row ((tab Table) (slot i64) (r Row)) -> Table
+    (let ((rows (table-rows tab)))
+      (table-with-rows tab (if (fx= slot (pvec-len rows)) (pvec-push rows r) (pvec-set rows slot r)))))
+
+  ;; Priority compares recency for LRU, and frequency then recency for LFU.
+  (def- before? ((tab Table) (a i64) (b i64)) -> bool
+    (let* ((ra (row-at tab a)) (rb (row-at tab b)) (fa (row-freq ra)) (fb (row-freq rb)))
+      (if (and (config-lfu (table-cfg tab)) (not (fx= fa fb)))
+        (fx< fa fb)
+        (fx< (row-tick ra) (row-tick rb)))))
+
+  ;; Link one heap position to a row and keep the reverse pointer in sync.
+  (def- heap-store ((tab Table) (pos i64) (slot i64)) -> Table
+    (let ((heap (table-heap tab)))
+      (store-row (table-with-heap tab (if (fx= pos (pvec-len heap)) (pvec-push heap slot) (pvec-set heap pos slot)))
+                 slot (row-with-pos (row-at tab slot) pos))))
+
+  ;; A new leaf can only violate its parent edge; move parents down into the hole.
+  (def- heap-up ((tab Table) (pos i64) (slot i64)) -> Table
+    (if (fx= pos 0)
+      (heap-store tab 0 slot)
+      (let* ((parent (fxshr (fx- pos 1) 1)) (p (pvec-ref (table-heap tab) parent)))
+        (if (before? tab slot p)
+          (heap-up (heap-store tab pos p) parent slot)
+          (heap-store tab pos slot)))))
+
+  ;; A touch raises priority; a replacement root also only needs a downward repair.
+  (def- heap-down ((tab Table) (pos i64) (slot i64)) -> Table
+    (let* ((left (fx+ (fxshl pos 1) 1)) (right (fx+ left 1)) (heap (table-heap tab)))
+      (if (fx>= left (table-size tab))
+        (heap-store tab pos slot)
+        (let* ((l (pvec-ref heap left))
+               (take-right (and (fx< right (table-size tab)) (before? tab (pvec-ref heap right) l)))
+               (child (if take-right right left)) (best (pvec-ref heap child)))
+          (if (before? tab best slot)
+            (heap-down (heap-store tab pos best) child slot)
+            (heap-store tab pos slot))))))
+
+  ;; A hit changes eviction priority. Import/insert touches do not count as hits.
+  (def- touch ((tab Table) (slot i64)) -> Table
+    (let* ((r (row-at tab slot)) (tick (fx+ (table-clock tab) 1))
+           (r1 (row-with-tick (row-with-freq r (fx+ (row-freq r) 1)) tick)))
+      (heap-down (store-row (table-with-clock tab tick) slot r1) (row-pos r) slot)))
+
+  ;; Insert a row at the end or replace the root victim in its existing dense slot.
+  (def- add-row ((tab Table) (key (pair i64 i64)) (w u8-vec)) -> (pair Table i64)
+    (let* ((n (table-size tab)) (full (fx= n (config-limit (table-cfg tab))))
+           (slot (if full (pvec-ref (table-heap tab) 0) n))
+           (old (table-buckets tab)) (cap (pvec-len old))
+           (buckets (cond (full (erase-key tab (row-key (row-at tab slot))))
+                          ((fx>= (fx* n 2) cap) (rehash tab (empty-buckets (fx* cap 2) (pvec-empty)) 0))
+                          (t old)))
+           (at (bucket-for tab buckets key)) (tick (fx+ (table-clock tab) 1))
+           (fresh (make-row key w 0.0 tick 1 (if full 0 n)))
+           (next (store-row (table-with-buckets (table-with-clock tab tick) (pvec-set buckets at slot)) slot fresh))
+           (counted (table-with-inserts next (fx+ (table-inserts tab) 1))))
+      (cons (if full
+              (heap-down (table-with-evictions counted (fx+ (table-evictions tab) 1)) 0 slot)
+              (heap-up (table-with-size counted (fx+ n 1)) n slot))
+            slot)))
+
+  ;; Remove the heap root, then move the last dense row into the vacated row slot.
+  ;; Retarget that row in both indexes before clearing the dead tail reference.
+  (def- evict-one ((tab Table)) -> Table
+    (let* ((heap (table-heap tab)) (victim (pvec-ref heap 0)) (last (fx- (table-size tab) 1))
+           (cut (table-with-size (table-with-buckets tab (erase-key tab (row-key (row-at tab victim)))) last))
+           (fixed (if (fx= last 0) cut (heap-down cut 0 (pvec-ref heap last))))
+           (moved (if (fx= victim last)
+                    fixed
+                    (let* ((r (row-at fixed last)) (buckets (table-buckets fixed))
+                           (at (bucket-for fixed buckets (row-key r))))
+                      (store-row (table-with-heap
+                                    (table-with-buckets fixed (pvec-set buckets at victim))
+                                    (pvec-set (table-heap fixed) (row-pos r) victim))
+                                 victim r)))))
+      (table-with-rows (table-with-evictions moved (fx+ (table-evictions tab) 1))
+                       (pvec-set (table-rows moved) last nil))))
+
+  ;; Explicit eviction shares the automatic victim policy and stops at an empty table.
+  (def- evict-n ((tab Table) (n i64)) -> Table
+    (requires (>= n 0))
+    (decreases n)
+    (if (or (fx= n 0) (fx= (table-size tab) 0)) tab (evict-n (evict-one tab) (fx- n 1))))
+
+  ;; Narrow storage is decoded one lane at a time by the numeric kernels.
+  (def- lane ((w u8-vec) (width i64) (i i64)) -> f64
+    (if (fx= width 4)
+      (f32-bits->f64 (u8-vec-u32-at w (fxshl i 2)))
+      (bc/bits-to-bf16 (u8-vec-u16-at w (fxshl i 1)))))
+
+  ;; Pack a computed lane once at the storage boundary.
+  (def- pack-lane ((w !u8-vec) (width i64) (i i64) (x f64)) -> !u8-vec
+    (if (fx= width 4)
+      (u8-vec-set-u32 w (fxshl i 2) (f64->f32-bits x))
+      (u8-vec-set-u16 w (fxshl i 1) (bc/bf16-to-bits x))))
+
+  ;; Fill up to four lanes from one Philox block, including a partial final block.
+  (def- pack-random ((w !u8-vec) (cfg Config) (col i64) (words (list i64))) -> !u8-vec
+    (if (or (null words) (fx>= col (config-dim cfg)))
+      w
+      (let* ((u (ph/u32-to-uniform-f32 (car words)))
+             (x (num/f32-round (f64- (f64* 2.0 u) 1.0))))
+        (pack-random (pack-lane w (config-width cfg) col (f64* x (config-scale cfg)))
+                     cfg (fx+ col 1) (cdr words)))))
+
+  ;; Counter coordinates are block index, full key, and the embedding domain tag.
+  (def- init-blocks ((w !u8-vec) (cfg Config) (key (pair i64 i64)) (col i64)) -> !u8-vec
+    (if (fx>= col (config-dim cfg))
+      w
+      (let ((words (ph/philox-4x32-10 (list (fxshr col 2) (car key) (cdr key) 1146703429) (config-seed cfg))))
+        (init-blocks (pack-random w cfg col words) cfg key (fx+ col 4)))))
+
+  ;; Zero scale is common for training and needs no random words.
+  (def- init-weights ((cfg Config) (key (pair i64 i64))) -> u8-vec
+    (let (((w !u8-vec) (u8-vec-make (fx* (config-dim cfg) (config-width cfg)) 0)))
+      (if (f64= (config-scale cfg) 0.0) w (init-blocks w cfg key 0))))
+
+  ;; Lookup counts missing occurrences even when auto-insert is disabled.
+  (def- lookup-row ((tab Table) (key (pair i64 i64)) (insert bool)) -> (pair Table i64)
+    (let ((slot (find-row tab key)))
+      (if (fx>= slot 0)
+        (cons (touch (table-with-hits tab (fx+ (table-hits tab) 1)) slot) slot)
+        (let ((next (table-with-misses tab (fx+ (table-misses tab) 1))))
+          (if insert (add-row next key (init-weights (table-cfg tab) key)) (cons next -1))))))
+
+  ;; Explicit weights always restart the row-wise optimizer state.
+  (def- set-weights ((tab Table) (key (pair i64 i64)) (w u8-vec)) -> Table
+    (let ((slot (find-row tab key)))
+      (if (fx< slot 0)
+        (car (add-row tab key w))
+        (let* ((next (touch tab slot)) (r (row-at next slot)))
+          (store-row next slot (row-with-acc (row-with-weights r w) 0.0))))))
+
+  ;; Read full signed i64 key bits, or the sign-extension of a signed i32 key.
+  (def- key-at ((slot rt/TensorSlot) (i i64)) -> (pair i64 i64) !ffi
+    (let ((p (rt/tensorslot-host-ptr slot)))
+      (if (fx= (rt/tensorslot-dtype slot) (rt/DT-I64))
+        (let ((off (fxshl i 3)))
+          (cons (ffi-read-u32 p off) (ffi-read-u32 p (fx+ off 4))))
+        (let ((x (ffi-read-i32 p (fxshl i 2))))
+          (cons (fxand x 4294967295) (if (fx< x 0) 4294967295 0))))))
+
+  ;; Negative or out-of-fixnum i64 offsets cannot name an index in the adapter.
+  (def- offset-at ((slot rt/TensorSlot) (i i64)) -> i64 !ffi
+    (let ((p (rt/tensorslot-host-ptr slot)))
+      (if (fx= (rt/tensorslot-dtype slot) (rt/DT-I64))
+        (let* ((off (fxshl i 3)) (hi (ffi-read-u32 p (fx+ off 4))))
+          (if (fx> hi 268435455) -1 (fx+ (fxshl hi 32) (ffi-read-u32 p off))))
+        (ffi-read-i32 p (fxshl i 2)))))
+
+  ;; A monotone sequence with the given first boundary can use a slice of the ids.
+  (def- offsets-valid? ((slot rt/TensorSlot) (n i64) (i i64) (prev i64) (limit i64)) -> bool !ffi
+    (if (fx>= i n)
+      t
+      (let ((x (offset-at slot i)))
+        (and (>= x prev) (<= x limit) (offsets-valid? slot n (fx+ i 1) x limit)))))
+
+  ;; Check live CPU tensor dtype before interpreting bytes as signed indices.
+  (def- index-tensor? ((slot rt/TensorSlot)) -> bool
+    (and (not (rt/tensorslot-is-cuda slot))
+         (or (fx= (rt/tensorslot-dtype slot) (rt/DT-I64)) (fx= (rt/tensorslot-dtype slot) (rt/DT-I32)))))
+
+  ;; Validate every bag before output allocation or any changes to table state.
+  (def- validate-bags ((ids rt/TensorSlot) (offs rt/TensorSlot)) -> (pair sym any) !ffi
+    (let ((n (rt/tensorslot-numel offs)) (limit (rt/tensorslot-numel ids)))
+      (cond
+        ((or (rt/tensorslot-is-cuda ids) (rt/tensorslot-is-cuda offs))
+         (rt/err-val "ERR_INVALID_ARG" "DYN_EMB requires CPU tensors"))
+        ((not (and (index-tensor? ids) (index-tensor? offs)))
+         (rt/err-val "ERR_INVALID_ARG" "DYN_EMB ids/offsets must be i64 or i32"))
+        ((fx< n 1) (rt/err-val "ERR_RANGE" "DYN_EMB offsets must have at least 1 element"))
+        (t (let ((first (offset-at offs 0)))
+             (cond
+               ((or (< first 0) (> first limit)) (rt/err-val "ERR_RANGE" "DYN_EMB offsets[0] out of range"))
+               ((not (offsets-valid? offs n 1 first limit))
+                (rt/err-val "ERR_RANGE" "DYN_EMB offsets non-monotonic or out of range"))
+               (t (rt/ok-val (make-bags ids offs (fx- n 1))))))))))
+
+  ;; Accumulate each term in f32 order. Optional weights scale individual samples.
+  (def- pool-row! ((dst i64) (w u8-vec) (width i64) (i i64) (dim i64) (weighted bool) (scale f64)) -> i64 !ffi
+    (if (fx>= i dim)
+      0
+      (let* ((off (fxshl i 2)) (x (lane w width i))
+             (term (if weighted (num/f32-round (f64* x scale)) x)))
+        (ffi-write-f32 dst off (f64+ (ffi-read-f32 dst off) term))
+        (pool-row! dst w width (fx+ i 1) dim weighted scale))))
+
+  ;; Mean divides by the number of input ids, including misses, just as for unweighted bags.
+  (def- scale-pool! ((dst i64) (i i64) (dim i64) (scale f64)) -> i64 !ffi
+    (if (fx>= i dim)
+      0
+      (let ((off (fxshl i 2)))
+        (ffi-write-f32 dst off (f64* (ffi-read-f32 dst off) scale))
+        (scale-pool! dst (fx+ i 1) dim scale))))
+
+  ;; Consume each row before resolving the next ID, which may evict it.
+  (def- pool-ids! ((tab Table) (ids rt/TensorSlot) (i i64) (end i64) (dst i64) (wp i64) (insert bool)) -> Table !ffi
+    (if (fx>= i end)
+      tab
+      (let* ((r (lookup-row tab (key-at ids i) insert)) (next (car r)) (slot (cdr r)) (cfg (table-cfg tab)))
+        (if (fx< slot 0)
+          0
+          (pool-row! dst (row-weights (row-at next slot)) (config-width cfg) 0 (config-dim cfg)
+                     (fx> wp 0) (if (fx> wp 0) (ffi-read-f32 wp (fxshl i 2)) 1.0)))
+        (pool-ids! next ids (fx+ i 1) end dst wp insert))))
+
+  ;; Write one fresh f32 output row per validated CSR bag, including empty bags.
+  (def- pool-bags! ((tab Table) (bags Bags) (b i64) (dst i64) (wp i64) (mean bool) (insert bool)) -> Table !ffi
+    (if (fx>= b (bags-count bags))
+      tab
+      (let* ((dim (config-dim (table-cfg tab))) (offs (bags-offsets bags))
+             (lo (offset-at offs b)) (hi (offset-at offs (fx+ b 1)))
+             (next (pool-ids! tab (bags-ids bags) lo hi dst wp insert)))
+        (if (and mean (fx> (fx- hi lo) 1))
+          (scale-pool! dst 0 dim (num/f32-round (f64/ 1.0 (f64 (fx- hi lo)))))
+          0)
+        (pool-bags! next bags (fx+ b 1) (fx+ dst (fxshl dim 2)) wp mean insert))))
+
+  ;; Index each present key once. Missing keys neither create nor touch rows.
+  (def- active-ids ((tab Table) (ids rt/TensorSlot) (i i64) (hi i64) (out Active)) -> Active !ffi
+    (if (fx>= i hi)
+      out
+      (let* ((slot (find-row tab (key-at ids i))) (all (active-indices out)) (n (active-count out))
+             (next (if (or (fx< slot 0) (has all slot)) out
+                     (make-active (put all slot n) (cons slot (active-slots out)) (fx+ n 1)))))
+        (active-ids tab ids (fx+ i 1) hi next))))
+
+  ;; Validated CSR bags cover one contiguous range, even if its start is nonzero.
+  (def- collect-active ((tab Table) (bags Bags)) -> Active !ffi
+    (let ((offs (bags-offsets bags)))
+      (active-ids tab (bags-ids bags) (offset-at offs 0) (offset-at offs (bags-count bags))
+                  (make-active (map) (list) 0))))
+
+  ;; Add one scaled dout row to zero-initialized f32 scratch.
+  (def- add-grad! ((dst i64) (src i64) (scale f64) (dim i64) (i i64)) -> i64 !ffi
+    (if (fx>= i dim)
+      0
+      (let* ((off (fxshl i 2)) (term (num/f32-round (f64* (ffi-read-f32 src off) scale))))
+        (ffi-write-f32 dst off (f64+ (ffi-read-f32 dst off) term))
+        (add-grad! dst src scale dim (fx+ i 1)))))
+
+  ;; Accumulate repeated IDs in forward occurrence order into their compact scratch row.
+  (def- accum-ids! ((tab Table) (indices (map i64 i64)) (ids rt/TensorSlot) (i i64) (hi i64)
+                    (grad i64) (src i64) (dim i64) (scale f64)) -> i64 !ffi
+    (if (fx>= i hi)
+      0
+      (let ((slot (map-get-or indices (find-row tab (key-at ids i)) -1)))
+        (if (fx< slot 0) 0 (add-grad! (fx+ grad (fxshl (fx* slot dim) 2)) src scale dim 0))
+        (accum-ids! tab indices ids (fx+ i 1) hi grad src dim scale))))
+
+  ;; The gathering pass needs only one f32 row per active key, not one record per occurrence.
+  (def- accum-bags! ((tab Table) (indices (map i64 i64)) (bags Bags) (b i64) (src i64) (grad i64)
+                     (dim i64) (mean bool)) -> i64 !ffi
+    (if (fx>= b (bags-count bags))
+      0
+      (let* ((offs (bags-offsets bags)) (lo (offset-at offs b)) (hi (offset-at offs (fx+ b 1)))
+             (scale (if (and mean (fx> hi lo)) (num/f32-round (f64/ 1.0 (f64 (fx- hi lo)))) 1.0)))
+        (accum-ids! tab indices (bags-ids bags) lo hi grad src dim scale)
+        (accum-bags! tab indices bags (fx+ b 1) (fx+ src (fxshl dim 2)) grad dim mean))))
+
+  ;; Bring one f32 gradient row into the pure optimizer kernel.
+  (def- load-grad ((g !f32-vec) (p i64) (dim i64) (i i64)) -> !f32-vec !ffi
+    (if (fx>= i dim) g (load-grad (put g i (ffi-read-f32 p (fxshl i 2))) p dim (fx+ i 1))))
+
+  ;; Coupled weight decay is applied after gradient accumulation, once per active row.
+  (def- eff-grad ((g f32-vec) (w u8-vec) (width i64) (wd f64) (i i64)) -> f64
+    (let ((x (at g i)))
+      (if (f64= wd 0.0) x (num/f32-round (f64+ x (num/f32-round (f64* wd (lane w width i))))))))
+
+  ;; Sum a stride of squared gradients with one f32 multiplication and addition per lane.
+  (def- square-stride ((g f32-vec) (w u8-vec) (width i64) (wd f64) (i i64) (end i64) (step i64) (sum f64)) -> f64
+    (if (fx>= i end)
+      sum
+      (let ((x (eff-grad g w width wd i)))
+        (square-stride g w width wd (fx+ i step) end step (num/f32-round (f64+ sum (num/f32-round (f64* x x))))))))
+
+  ;; Match the legacy reduction: 16 independent lanes for full blocks, then a scalar tail.
+  (def- square-lanes ((g f32-vec) (w u8-vec) (width i64) (wd f64) (i i64) (end i64) (sum f64)) -> f64
+    (if (fx= i 16)
+      sum
+      (square-lanes g w width wd (fx+ i 1) end
+                    (num/f32-round (f64+ sum (square-stride g w width wd i end 16 0.0))))))
+
+  ;; Tiny nonzero gradients can have a zero square; they must still update the weights.
+  (def- any-grad? ((g f32-vec) (i i64) (dim i64)) -> bool
+    (and (fx< i dim) (or (not (f64= (at g i) 0.0)) (any-grad? g (fx+ i 1) dim))))
+
+  ;; Update one row from its accumulated gradient and the already rounded step.
+  (def- update-lanes ((dst !u8-vec) (g f32-vec) (w u8-vec) (width i64) (h Hyper)
+                      (denom f64) (step f64) (fallback bool) (i i64) (dim i64)) -> !u8-vec
+    (if (fx>= i dim)
+      dst
+      (let* ((x (eff-grad g w width (hyper-wd h) i))
+             (delta (if fallback (f64* (hyper-lr h) (num/f32-round (f64/ x denom))) (f64* x step)))
+             (y (f64- (lane w width i) (num/f32-round delta))))
+        (update-lanes (pack-lane dst width i y) g w width h denom step fallback (fx+ i 1) dim))))
+
+  ;; One row-wise Adagrad step, keeping one f32 accumulator per row.
+  (def- adagrad ((r Row) (g f32-vec) (cfg Config) (h Hyper)) -> Row
+    (let* ((dim (config-dim cfg)) (width (config-width cfg)) (w (row-weights r)) (wd (hyper-wd h))
+           (body (fxand dim -16))
+           (sum (square-stride g w width wd body dim 1 (if (fx= body 0) 0.0 (square-lanes g w width wd 0 body 0.0)))))
+      (if (and (f64= sum 0.0) (f64= wd 0.0) (not (any-grad? g 0 dim)))
+        r
+        (let* ((inv (num/f32-round (f64/ 1.0 (f64 dim))))
+               (acc (if (f64= sum 0.0) (row-acc r)
+                      (num/f32-round (f64+ (row-acc r) (num/f32-round (f64* sum inv))))))
+               (denom (num/f32-round (f64+ (num/f32-round (f64sqrt acc)) (hyper-eps h))))
+               (step (num/f32-round (f64/ (hyper-lr h) denom)))
+               (fallback (or (not (num/f64-finite-p step)) (and (f64= step 0.0) (not (f64= (hyper-lr h) 0.0)))))
+               (dst (update-lanes (u8-vec-make (u8-vec-len w) 0) g w width h denom step fallback 0 dim)))
+          (row-with-weights (row-with-acc r acc) dst)))))
+
+  ;; Convert a snapshot tensor row to an owned byte vector (not a view of the tensor).
+  (def- import-rows ((tab Table) (keys rt/TensorSlot) (wp i64) (row-bytes i64) (i i64) (n i64)) -> Table !ffi
+    (if (fx>= i n)
+      tab
+      (let ((w (ffi-read-bytes-into! (u8-vec-make row-bytes 0) (fx+ wp (fx* i row-bytes)) row-bytes)))
+        (import-rows (set-weights tab (key-at keys i) w) keys wp row-bytes (fx+ i 1) n))))
+
+  ;; Write packed rows in dense slot order and keep all 64 bits of every key.
+  (def- export-rows! ((tab Table) (kp i64) (wp i64) (i i64) (row-bytes i64)) -> i64 !ffi
+    (if (fx>= i (table-size tab))
+      0
+      (let* ((r (row-at tab i)) (key (row-key r)) (off (fxshl i 3)))
+        (ffi-write-i32 kp off (num/u32-to-i32 (car key)))
+        (ffi-write-i32 kp (fx+ off 4) (num/u32-to-i32 (cdr key)))
+        (ffi-write-bytes (fx+ wp (fx* i row-bytes)) row-bytes (row-weights r))
+        (export-rows! tab kp wp (fx+ i 1) row-bytes))))
+
+  ;; Protocol-only scalar helpers: decimal u64 seeds and 0x-prefixed IEEE f64 words.
+  (def- digit ((c i64)) -> i64
+    (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+          ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+          ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+          (t -1)))
+
+  ;; Accumulate in separate words, rejecting overflow before losing the high carry.
+  (def- parse-words ((s str) (i i64) (base i64) (lo i64) (hi i64)) -> (? (pair i64 i64))
+    (if (fx>= i (len s))
+      (cons lo hi)
+      (let* ((d (digit (byte s i))) (x (fx+ (fx* lo base) d)) (y (fx+ (fx* hi base) (fxshr x 32))))
+        (if (or (fx< d 0) (fx>= d base) (fx> y 4294967295))
+          nil
+          (parse-words s (fx+ i 1) base (fxand x 4294967295) y)))))
+
+  ;; A valid signed wire integer may exceed fixnum range but is then outside
+  ;; every allowed shape. Keep malformed encodings distinct from shape errors.
+  (def- shape-int ((s str)) -> (? i64)
+    (let* ((n (len s)) (neg (and (fx> n 0) (fx= (byte s 0) 45)))
+           (start (if neg 1 0)) (bits (if (fx> n start) (parse-words s start 10 0 0) nil)))
+      (if (not bits) nil
+        (let ((hi (cdr bits)) (lo (car bits)))
+          (cond
+            ((or (fx> hi 2147483648) (and (fx= hi 2147483648) (or (not neg) (fx> lo 0)))) nil)
+            ((fx> hi 268435455) (if neg -1152921504606846976 1152921504606846975))
+            (t (let ((v (fx+ (fxshl hi 32) lo))) (if neg (fx- 0 v) v))))))))
+
+  ;; Accept the legacy exact float wire format as well as strict decimal tokens.
+  (def- scalar ((s str)) -> (? f64)
+    (cond
+      ((and (fx> (len s) 2) (equal (sub s 0 2) "0x"))
+       (let ((bits (parse-words s 2 16 0 0))) (if bits (bc/bits-to-f64 bits) nil)))
+      ((cu/valid-f64-str-p s 0 (len s) nil nil nil nil t) (f64 s))
+      ((or (equal s "nan") (equal s "inf") (equal s "-inf")) (f64 s))
+      (t nil)))
+
+  ;; Narrowing must not turn a finite optimizer parameter into infinity or eps into zero.
+  (def- nonnegative-f32? ((x f64)) -> bool
+    (and (num/f64-finite-p x) (not (f64< x 0.0)) (num/f64-finite-p (num/f32-round x))))
+
+  ;; Separate dynamic handles from the tensor handle namespace in the adapter.
+  (def- handle-base () -> i64 576460752303423488)
+
+  ;; Trust only a typed root in the raw session's owned slot, not wrapper identity.
+  (def- live-tables ((st rt/RtState) (root i64)) -> (map i64 Table) !ffi
+    (let ((s (if (fx= root 0) nil (ffi-handle-get root))))
+      (if (and (sessiontables-p s) (= (rt/rtstate-raw st) (sessiontables-raw s))) (sessiontables-live s) (map))))
+
+  ;; A stale or foreign table handle is never looked up outside the caller's map.
+  (def- get-table ((st rt/RtState) (h i64)) -> (pair sym any) !ffi
+    (let ((tab (map-get-or (live-tables st (rt/rt-dyn-emb-root-get st)) h nil)))
+      (if tab (rt/ok-val tab) (rt/err-val "ERR_STALE_HANDLE" "stale DYN_EMB handle"))))
+
+  ;; Publish a successful table update after all validation and output allocation.
+  (def- commit-table! ((h i64) (tab Table) (payload any)) -> (pair sym any) !ffi
+    (let* ((st (table-owner tab)) (root (rt/rt-dyn-emb-root-get st)) (live (live-tables st root)))
+      (if (and (map-has live h) (fx= (ffi-handle-set root (make-sessiontables (rt/rtstate-raw st) (map-put live h tab))) 1))
+        (rt/ok-val payload)
+        (rt/err-val "ERR_STALE_HANDLE" "stale DYN_EMB handle"))))
+
+  ;; Reserve a unique generation, then recycle its temporary root immediately.
+  ;; This preserves handle identity across deletes, reinstalls and different sessions.
+  (def- publish-table! ((st rt/RtState) (tab Table) (root i64) (live (map i64 Table))) -> (pair sym any) !ffi
+    (let ((token (ffi-handle-new nil)))
+      (if (fx= token 0)
+        (rt/err-val "ERR_OOM" "dynamic embedding root unavailable")
+        (let* ((h (fx+ (handle-base) token))
+               (s (make-sessiontables (rt/rtstate-raw st) (map-put live h tab))))
+          (ffi-handle-free token)
+          (cond
+            ((fx= root 0)
+             (let ((next (ffi-handle-new s)))
+               (if (fx= next 0) (rt/err-val "ERR_OOM" "dynamic embedding root unavailable")
+                 (progn (rt/rt-dyn-emb-root-set! st next) (rt/ok-val h)))))
+            ((fx= (ffi-handle-set root s) 1) (rt/ok-val h))
+            (t (rt/err-val "ERR_STALE_HANDLE" "stale DYN_EMB session root")))))))
+
+  ;; Typed result helpers preserve the frozen (ok . value)/(err . RtErr) ABI.
+  (def- ok? ((r (pair sym any))) -> bool (eq (car r) 'ok))
+
+  ;; Wire u64 tokens can exceed a fixnum. Such handles are stale, and such counts
+  ;; exceed every possible live size. Saturate only after checking all wire bits.
+  (def- parsed-u64 ((args (list str)) (i i64)) -> (pair sym any)
+    (let* ((s (nth i args)) (v (if (fx= (len s) 0) nil (parse-words s 0 10 0 0))))
+      (if v
+        (rt/ok-val (if (fx> (cdr v) 268435455) 1152921504606846975 (fx+ (car v) (fxshl (cdr v) 32))))
+        (rt/err-val "ERR_PARSE" "expected unsigned 64-bit integer"))))
+
+  ;; Resolve live tensor slots through the adapter, mapping lookup failure at the call site.
+  (def- tensor ((st rt/RtState) (arg (pair sym any))) -> (pair sym any) !ffi
+    (rt/rt-tensor-get st (cdr arg)))
+
+  ;; The mature hash table must still have an empty bucket at half load.
+  (def- bucket-limit ((cap i64) (need i64)) -> i64
+    (if (fx>= cap need) cap (bucket-limit (fx* cap 2) need)))
+
+  ;; Legacy configuration bounds limit the logical table size, including metadata.
+  (def- create-table ((st rt/RtState) (limit i64) (dim i64) (dt i64) (lfu bool) (scale f64)
+                      (seed (pair i64 i64))) -> (pair sym any) !ffi
+    (cond
+      ((rt/rt-is-cuda st) (rt/err-val "ERR_INVALID_ARG" "DYN_EMB_CREATE not supported on CUDA backend"))
+      ((or (fx<= limit 0) (fx> limit 536870912) (fx<= dim 0) (fx> dim 65536)
+           (not (or (fx= dt (rt/DT-F32)) (fx= dt (rt/DT-BF16))))
+           (not (nonnegative-f32? scale)) (f64> scale 3.4028234663852886e38))
+       (rt/err-val "ERR_INVALID_ARG" "invalid DYN_EMB_CREATE args"))
+      (t (let* ((width (rt/dtype-size dt))
+                (rows-bytes (fx* limit (fx+ 36 (fx* dim width))))
+                (hash-bytes (fx* 12 (bucket-limit 8 (fx* 2 limit))))
+                (root (rt/rt-dyn-emb-root-get st)) (live (live-tables st root)))
+           (cond
+             ((fx> (fx+ rows-bytes hash-bytes) 68719476736)
+              (rt/err-val "ERR_RANGE" "DYN_EMB_CREATE total table + metadata bytes exceed RT_MAX_SLOT_BYTES"))
+             ((fx>= (map-len live) 63) (rt/err-val "ERR_OOM" "dynamic embedding table limit reached"))
+             (t (let* ((cfg (make-config limit dim dt width lfu (num/f32-round scale) seed))
+                       (tab (make-table st cfg (empty-buckets 8 (pvec-empty)) (pvec-empty) (pvec-empty) 0 0 0 0 0 0)))
+                  (publish-table! st tab root live))))))))
+
+  ;; CREATE <max_rows> <dim> <dtype> <lru|lfu> <init_scale> <seed>.
+  (def- h-create ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 6))
+      (rt/err-val "ERR_PARSE" "DYN_EMB_CREATE expects 6 args: <max_rows> <dim> <dtype> <evict_policy> <init_scale> <seed>")
+      (let* ((limit (shape-int (nth 0 args))) (dim (shape-int (nth 1 args)))
+             (dt (rt/arg-dtype args 2 "dtype")) (policy (nth 3 args)) (scale (scalar (nth 4 args)))
+             (seed-s (nth 5 args)) (seed (if (fx= (len seed-s) 0) nil (parse-words seed-s 0 10 0 0))))
+        (cond
+          ((not (and limit dim (ok? dt) scale seed)) (rt/err-val "ERR_PARSE" "bad DYN_EMB_CREATE args"))
+          ((not (or (equal policy "lru") (equal policy "lfu")))
+           (rt/err-val "ERR_INVALID_ARG" "DYN_EMB_CREATE evict_policy must be lru or lfu"))
+          (t (create-table st limit dim (cdr dt) (equal policy "lfu") scale seed))))))
+
+  ;; Mode and insert flags are numeric legacy wire bits.
+  (def- bit-arg ((args (list str)) (i i64)) -> (pair sym any)
+    (let ((v (parsed-u64 args i)))
+      (if (and (ok? v) (fx<= (cdr v) 1)) v (rt/err-val "ERR_PARSE" "expected 0 or 1"))))
+
+  ;; A weighted lookup aligns the optional f32 tensor with all IDs, not the CSR slice.
+  (def- perform-lookup ((st rt/RtState) (h i64) (tab Table) (bags Bags) (mode i64) (insert bool)
+                        (weights (? rt/TensorSlot))) -> (pair sym any) !ffi
+    (let* ((dim (config-dim (table-cfg tab))) (n (bags-count bags))
+           (wp (if weights (rt/tensorslot-host-ptr weights) 0)))
+      (cond
+        ((and weights (or (rt/tensorslot-is-cuda weights) (not (fx= (rt/tensorslot-dtype weights) (rt/DT-F32)))))
+         (rt/err-val "ERR_INVALID_ARG" "DYN_EMB_LOOKUP requires CPU f32 sample weights"))
+        ((and weights (not (fx= (rt/tensorslot-numel weights) (rt/tensorslot-numel (bags-ids bags)))))
+         (rt/err-val "ERR_RANGE" "DYN_EMB_LOOKUP sample weights size mismatch"))
+        ((fx> n (fx/ 17179869184 dim)) (rt/err-val "ERR_RANGE" "DYN_EMB_LOOKUP output overflow"))
+        (t (let ((out (rt/rt-tensor-alloc! st (rt/DT-F32) (list n dim) nil)))
+             (if (not (ok? out))
+               out
+               (let* ((slot (cdr out)) (out-h (rt/tensorslot-handle slot))
+                      (next (pool-bags! tab bags 0 (rt/tensorslot-host-ptr slot) wp (fx= mode 1) insert))
+                      (reply (commit-table! h next out-h)))
+                 (if (ok? reply) reply (progn (rt/rt-tensor-free! st out-h) reply)))))))))
+
+  ;; LOOKUP <h> <ids_h> <offsets_h> <mode> <insert_missing> [sample_weights_h].
+  (def- h-lookup ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((n (length args)))
+      (if (or (fx< n 5) (fx> n 6))
+        (rt/err-val "ERR_PARSE" "DYN_EMB_LOOKUP expects 5 args plus optional sample weights handle")
+        (let* ((h (parsed-u64 args 0)) (ih (parsed-u64 args 1)) (oh (parsed-u64 args 2))
+               (mode (bit-arg args 3)) (insert (bit-arg args 4)) (wh (if (fx= n 6) (parsed-u64 args 5) (rt/ok-val 0))))
+          (if (not (and (ok? h) (ok? ih) (ok? oh) (ok? mode) (ok? insert) (ok? wh)))
+            (rt/err-val "ERR_PARSE" "bad DYN_EMB_LOOKUP args")
+            (let ((tab (get-table st (cdr h))))
+              (if (not (ok? tab))
+                tab
+                (let* ((ids (tensor st ih)) (offs (tensor st oh)) (w (if (fx= n 6) (tensor st wh) (rt/ok-val nil))))
+                  (cond
+                    ((not (and (ok? ids) (ok? offs))) (rt/err-val "ERR_STALE_HANDLE" "stale DYN_EMB ids/offsets handle"))
+                    ((not (ok? w)) (rt/err-val "ERR_STALE_HANDLE" "stale DYN_EMB_LOOKUP sample weights handle"))
+                    (t (let ((bags (validate-bags (cdr ids) (cdr offs))))
+                         (if (ok? bags)
+                           (perform-lookup st (cdr h) (cdr tab) (cdr bags) (cdr mode) (fx= (cdr insert) 1) (cdr w))
+                           bags))))))))))))
+
+  ;; Update just the active rows. Each row has exactly one accumulated gradient.
+  (def- update-active ((tab Table) (slots (list i64)) (i i64) (grad i64) (hp Hyper)) -> Table !ffi
+    (if (null slots)
+      tab
+      (let* ((slot (car slots)) (cfg (table-cfg tab)) (dim (config-dim cfg))
+             (g (load-grad (f32-vec-make dim 0.0) (fx+ grad (fxshl (fx* i dim) 2)) dim 0))
+             (next (store-row tab slot (adagrad (row-at tab slot) g cfg hp))))
+        (update-active next (cdr slots) (fx- i 1) grad hp))))
+
+  ;; Use two passes to bound gradient scratch by active rows rather than ID occurrences.
+  (def- perform-update ((h i64) (tab Table) (dout rt/TensorSlot) (bags Bags) (hp Hyper) (mean bool)) -> (pair sym any) !ffi
+    (let ((dim (config-dim (table-cfg tab))) (n (bags-count bags)))
+      (if (fx> n (fx/ (rt/tensorslot-numel dout) dim))
+        (rt/err-val "ERR_RANGE" "DYN_EMB_BWD_ADAGRAD dout size mismatch")
+        (let* ((active (collect-active tab bags)) (count (active-count active)))
+          (cond
+            ((fx= count 0) (rt/ok-val 0))
+            ((fx> (fx* count dim) 17179869184) (rt/err-val "ERR_OOM" "DYN_EMB_BWD_ADAGRAD active scratch overflow"))
+            (t (let* ((st (table-owner tab)) (mem (rt/rt-host-alloc! st (fxshl (fx* count dim) 2))))
+                 (if (not (ok? mem))
+                   (rt/err-val "ERR_OOM" "DYN_EMB_BWD_ADAGRAD scratch OOM")
+                   (let ((grad (cdr mem)))
+                     (accum-bags! tab (active-indices active) bags 0 (rt/tensorslot-host-ptr dout) grad dim mean)
+                     (let ((next (update-active tab (active-slots active) (fx- count 1) grad hp)))
+                       (rt/rt-host-free! st grad)
+                       (commit-table! h next count)))))))))))
+
+  ;; Validate source dtype and widened/narrowed hyperparameters before CSR offsets.
+  (def- validate-update ((st rt/RtState) (h i64) (tab Table) (dh (pair sym any)) (ih (pair sym any))
+                         (oh (pair sym any)) (hp Hyper) (mean bool)) -> (pair sym any) !ffi
+    (let ((dr (tensor st dh)))
+      (if (not (ok? dr))
+        (rt/err-val "ERR_STALE_HANDLE" "stale DYN_EMB dout handle")
+        (let* ((dout (cdr dr)) (lr (hyper-lr hp)) (eps (hyper-eps hp)) (wd (hyper-wd hp)))
+          (cond
+            ((or (rt/tensorslot-is-cuda dout) (not (fx= (rt/tensorslot-dtype dout) (rt/DT-F32)))
+                 (not (and (num/f64-finite-p lr) (num/f64-finite-p eps) (num/f64-finite-p wd)))
+                 (f64< lr 0.0) (not (f64> eps 0.0)) (f64< wd 0.0))
+             (rt/err-val "ERR_INVALID_ARG" "invalid DYN_EMB_BWD_ADAGRAD args"))
+            ((or (not (and (nonnegative-f32? lr) (nonnegative-f32? eps) (nonnegative-f32? wd)))
+                 (f64= (num/f32-round eps) 0.0))
+             (rt/err-val "ERR_INVALID_ARG" "invalid narrowed DYN_EMB_BWD_ADAGRAD args"))
+            (t (let ((ids (tensor st ih)) (offs (tensor st oh)))
+                 (if (not (and (ok? ids) (ok? offs)))
+                   (rt/err-val "ERR_STALE_HANDLE" "stale DYN_EMB ids/offsets handle")
+                   (let ((bags (validate-bags (cdr ids) (cdr offs))))
+                     (if (ok? bags)
+                       (perform-update h tab dout (cdr bags)
+                                       (make-hyper (num/f32-round lr) (num/f32-round eps) (num/f32-round wd)) mean)
+                       bags))))))))))
+
+  ;; Parse the legacy sparse update arguments; UPDATE_ADAGRAD is the new spelling.
+  (def- h-update ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 8))
+      (rt/err-val "ERR_PARSE" "DYN_EMB_BWD_ADAGRAD expects 8 args: <h> <dout_h> <ids_h> <offsets_h> <lr> <eps> <wd> <mode>")
+      (let* ((h (parsed-u64 args 0)) (dh (parsed-u64 args 1)) (ih (parsed-u64 args 2)) (oh (parsed-u64 args 3))
+             (lr (scalar (nth 4 args))) (eps (scalar (nth 5 args))) (wd (scalar (nth 6 args))) (mode (bit-arg args 7)))
+        (if (not (and (ok? h) (ok? dh) (ok? ih) (ok? oh) lr eps wd (ok? mode)))
+          (rt/err-val "ERR_PARSE" "bad DYN_EMB_BWD_ADAGRAD args")
+          (let ((tab (get-table st (cdr h))))
+            (if (ok? tab) (validate-update st (cdr h) (cdr tab) dh ih oh (make-hyper lr eps wd) (fx= (cdr mode) 1)) tab))))))
+
+  ;; Copy complete input rows before publishing. Duplicates are last-write-wins.
+  (def- perform-import ((h i64) (tab Table) (kr (pair sym any)) (wr (pair sym any))) -> (pair sym any) !ffi
+    (if (not (and (ok? kr) (ok? wr)))
+      (rt/err-val "ERR_STALE_HANDLE" "stale DYN_EMB_IMPORT keys/weights handle")
+      (let* ((keys (cdr kr)) (weights (cdr wr)) (cfg (table-cfg tab)) (dim (config-dim cfg))
+             (n (rt/tensorslot-numel keys)))
+        (cond
+          ((or (not (index-tensor? keys)) (rt/tensorslot-is-cuda weights)
+               (not (fx= (rt/tensorslot-dtype weights) (config-dtype cfg))))
+           (rt/err-val "ERR_INVALID_ARG" "DYN_EMB_IMPORT requires CPU i64/i32 keys and matching-dtype weights"))
+          ((fx> n (fx/ (rt/tensorslot-numel weights) dim)) (rt/err-val "ERR_RANGE" "DYN_EMB_IMPORT weights too small"))
+          (t (commit-table! h (import-rows tab keys (rt/tensorslot-host-ptr weights) (fx* dim (config-width cfg)) 0 n) n))))))
+
+  ;; INSERT/IMPORT <h> <keys_h> <weights_h>. Import merges into the destination.
+  (def- h-import ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((usage "DYN_EMB_IMPORT expects 3 args: <h> <keys_h> <weights_h>"))
+      (if (not (fx= (length args) 3))
+        (rt/err-val "ERR_PARSE" usage)
+        (let ((h (parsed-u64 args 0)) (kh (parsed-u64 args 1)) (wh (parsed-u64 args 2)))
+          (if (not (and (ok? h) (ok? kh) (ok? wh)))
+            (rt/err-val "ERR_PARSE" usage)
+            (let ((tab (get-table st (cdr h))))
+              (if (ok? tab) (perform-import (cdr h) (cdr tab) (tensor st kh) (tensor st wh)) tab)))))))
+
+  ;; Allocate both snapshot outputs or release the first one if the second fails.
+  (def- perform-export ((st rt/RtState) (tab Table)) -> (pair sym any) !ffi
+    (let* ((n (table-size tab)) (cfg (table-cfg tab)) (dim (config-dim cfg))
+           (keys (rt/rt-tensor-alloc! st (rt/DT-I64) (list n) nil)))
+      (if (not (ok? keys))
+        keys
+        (let* ((ks (cdr keys)) (kh (rt/tensorslot-handle ks))
+               (weights (rt/rt-tensor-alloc! st (config-dtype cfg) (list n dim) nil)))
+          (if (not (ok? weights))
+            (progn (rt/rt-tensor-free! st kh) weights)
+            (let ((ws (cdr weights)))
+              (export-rows! tab (rt/tensorslot-host-ptr ks) (rt/tensorslot-host-ptr ws) 0 (fx* dim (config-width cfg)))
+              (rt/ok-val (cons kh (rt/tensorslot-handle ws)))))))))
+
+  ;; Require exactly one table handle for the simple control verbs.
+  (def- one-handle ((args (list str)) (msg str)) -> (pair sym any)
+    (if (fx= (length args) 1)
+      (let ((h (parsed-u64 args 0))) (if (ok? h) h (rt/err-val "ERR_PARSE" msg)))
+      (rt/err-val "ERR_PARSE" msg)))
+
+  ;; EXPORT <h> returns a pair of keys and weights handles (optimizer state is not exported).
+  (def- h-export ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((h (one-handle args "DYN_EMB_EXPORT expects 1 handle")))
+      (if (not (ok? h)) h
+        (let ((tab (get-table st (cdr h))))
+          (cond
+            ((not (ok? tab)) tab)
+            ((rt/rt-is-cuda st) (rt/err-val "ERR_INVALID_ARG" "invalid DYN_EMB_EXPORT args"))
+            (t (perform-export st (cdr tab))))))))
+
+  ;; STATS <h> preserves the legacy space-delimited key=value payload.
+  (def- h-stats ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((h (one-handle args "DYN_EMB_STATS expects 1 handle")))
+      (if (not (ok? h)) h
+        (let ((r (get-table st (cdr h))))
+          (if (not (ok? r)) r
+            (let ((tab (cdr r)))
+              (rt/ok-val (cat "size=" (str (table-size tab)) " cap=" (str (config-limit (table-cfg tab)))
+                              " hits=" (str (table-hits tab)) " misses=" (str (table-misses tab))
+                              " inserts=" (str (table-inserts tab)) " evictions=" (str (table-evictions tab))))))))))
+
+  ;; EVICT <h> <count> returns the number actually removed.
+  (def- h-evict ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((usage "DYN_EMB_EVICT expects 2 args: <h> <count>"))
+      (if (not (fx= (length args) 2))
+        (rt/err-val "ERR_PARSE" usage)
+        (let ((h (parsed-u64 args 0)) (n (parsed-u64 args 1)))
+          (if (not (and (ok? h) (ok? n)))
+            (rt/err-val "ERR_PARSE" usage)
+            (let ((r (get-table st (cdr h))))
+              (if (not (ok? r)) r
+                (let* ((tab (cdr r)) (next (evict-n tab (cdr n))))
+                  (commit-table! (cdr h) next (fx- (table-size tab) (table-size next)))))))))))
+
+  ;; Release every table without destroying the rest of the session.
+  (def teardown-dyn-emb! ((st rt/RtState)) -> i64 !ffi
+    (rt/rt-dyn-emb-root-set! st 0))
+
+  ;; DESTROY/FREE <h> releases managed rows and invalidates the generation.
+  (def- h-destroy ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let* ((h (one-handle args "DYN_EMB_FREE expects 1 handle"))
+           (root (rt/rt-dyn-emb-root-get st)) (live (live-tables st root)))
+      (cond
+        ((not (ok? h)) h)
+        ((not (map-has live (cdr h))) (rt/err-val "ERR_STALE_HANDLE" "stale DYN_EMB handle"))
+        ((fx= (map-len live) 1) (rt/ok-val (teardown-dyn-emb! st)))
+        ((fx= (ffi-handle-set root (make-sessiontables (rt/rtstate-raw st) (map-del live (cdr h)))) 1) (rt/ok-val 0))
+        (t (rt/err-val "ERR_STALE_HANDLE" "stale DYN_EMB session root")))))
+
+  ;; TEARDOWN_ALL releases every table for this session and is idempotent.
+  (def- h-teardown ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (null args) (rt/ok-val (teardown-dyn-emb! st))
+      (rt/err-val "ERR_PARSE" "DYN_EMB_TEARDOWN_ALL expects no args")))
+
+  ;; Direct typed dispatch enforces the poison gate but still allows local teardown.
+  (def dispatch-dyn-emb ((st rt/RtState) (verb str) (args (list str))) -> (pair sym any) !ffi
+    (cond
+      ((and (rt/rt-poisoned? st) (not (equal verb "DYN_EMB_TEARDOWN_ALL")))
+       (rt/err-val "ERR_SESSION_POISONED" (cat "session poisoned: " verb)))
+      ((equal verb "DYN_EMB_CREATE") (h-create st args))
+      ((or (equal verb "DYN_EMB_DESTROY") (equal verb "DYN_EMB_FREE")) (h-destroy st args))
+      ((equal verb "DYN_EMB_LOOKUP") (h-lookup st args))
+      ((or (equal verb "DYN_EMB_INSERT") (equal verb "DYN_EMB_IMPORT")) (h-import st args))
+      ((or (equal verb "DYN_EMB_UPDATE_ADAGRAD") (equal verb "DYN_EMB_BWD_ADAGRAD")) (h-update st args))
+      ((equal verb "DYN_EMB_EVICT") (h-evict st args))
+      ((equal verb "DYN_EMB_STATS") (h-stats st args))
+      ((equal verb "DYN_EMB_EXPORT") (h-export st args))
+      ((equal verb "DYN_EMB_TEARDOWN_ALL") (h-teardown st args))
+      (t (rt/err-val "ERR_UNKNOWN_VERB" verb))))
+
+  ;; Install exact names, including compatibility aliases and session teardown.
+  (def register-dyn-emb-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
+    (let* ((reg (rt/verb-register! reg "DYN_EMB_CREATE" h-create))
+           (reg (rt/verb-register! reg "DYN_EMB_DESTROY" h-destroy))
+           (reg (rt/verb-register! reg "DYN_EMB_FREE" h-destroy))
+           (reg (rt/verb-register! reg "DYN_EMB_LOOKUP" h-lookup))
+           (reg (rt/verb-register! reg "DYN_EMB_INSERT" h-import))
+           (reg (rt/verb-register! reg "DYN_EMB_IMPORT" h-import))
+           (reg (rt/verb-register! reg "DYN_EMB_UPDATE_ADAGRAD" h-update))
+           (reg (rt/verb-register! reg "DYN_EMB_BWD_ADAGRAD" h-update))
+           (reg (rt/verb-register! reg "DYN_EMB_EVICT" h-evict))
+           (reg (rt/verb-register! reg "DYN_EMB_STATS" h-stats))
+           (reg (rt/verb-register! reg "DYN_EMB_EXPORT" h-export)))
+      (rt/verb-register! reg "DYN_EMB_TEARDOWN_ALL" h-teardown))))
