@@ -1,0 +1,79 @@
+;;; Lossless text form and known-answer checks for win64_graph_algo_parity_test.aln.
+;;; This helper exports no print-only line, on purpose. A case can reach the transcript only through
+;;; `check`, which compares it with an answer known independently, or through `holds`, which judges a
+;;; stated property and prints the witness it judged. Agreeing with the other target is not enough.
+
+(module algo_show
+  (export must show check holds finish each keep)
+  (import result :as res)
+  (import str :as s)
+
+  ;; Value of a call that must succeed, naming its error when it does not.
+  (def (must a e) ((r (res/Result a e))) -> a
+    (match r ((res/Ok v) v) ((res/Err e) (error (cat "unexpected error: " (show e))))))
+
+  ;; Append bytes i to n, escaping every byte that is not plain printable ASCII as a backslash and two hex digits.
+  (def- put-bytes! ((b !strbuf) (x str) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) b
+      (let ((c (byte x i)))
+        (put-bytes! (strbuf-push-str! b (if (and (fx>= c 32) (fx< c 127) (not (fx= c 92))) (bytes-byte c) (cat "\\" (s/bytes-to-hex (bytes-byte c))))) x (fx+ i 1) n))))
+
+  ;; Append every element of an indexable value between delimiters.
+  (def- put-items! ((b !strbuf) (x any) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) b (put-items! (put! (strbuf-push-str! b (if (fx= i 0) "" " ")) (at x i)) x (fx+ i 1) n)))
+
+  ;; Append list elements and an improper tail.
+  (def- put-list! ((b !strbuf) (x any) (first bool)) -> !strbuf
+    (cond
+      ((null x) (strbuf-push-str! b ")"))
+      ((pairp x) (put-list! (put! (strbuf-push-str! b (if first "" " ")) (car x)) (cdr x) nil))
+      (t (strbuf-push-str! (put! (strbuf-push-str! b " . ") x) ")"))))
+
+  ;; Append map entries in canonical key order, so hash order cannot move between targets.
+  (def- put-keys! ((b !strbuf) (m any) (ks any)) -> !strbuf
+    (if (null ks) (strbuf-push-str! b "}")
+      (put-keys! (strbuf-push-str! (put! (strbuf-push-str! (put! b (car ks)) "=") (get m (car ks))) ";") m (cdr ks))))
+
+  ;; Append x, naming Ok and Err so a failure stays readable in a byte diff.
+  (def- put! ((b !strbuf) (x any)) -> !strbuf
+    (match x
+      ((res/Ok v) (put! (strbuf-push-str! b "Ok ") v))
+      ((res/Err e) (put! (strbuf-push-str! b "Err ") e))
+      (_ (put-plain! b x))))
+
+  ;; Append a plain value. A float carries its IEEE bits and a string its byte length and every byte,
+  ;; so neither a sign of zero nor a lost byte can hide behind a digest.
+  (def- put-plain! ((b !strbuf) (x any)) -> !strbuf
+    (cond
+      ((null x) (strbuf-push-str! b "nil"))
+      ((stringp x) (put-bytes! (strbuf-push-str! (strbuf-push-str! b (str (len x))) ":") x 0 (len x)))
+      ((f64p x) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! b (str x)) "/") (str (f64->bits x))))
+      ((pairp x) (put-list! (strbuf-push-str! b "(") x t))
+      ((or (vecp x) (pvecp x) (i64-vecp x) (i32-vecp x) (f64-vecp x) (u8-vecp x))
+       (strbuf-push-str! (put-items! (strbuf-push-str! b "#(") x 0 (len x)) ")"))
+      ((mapp x) (put-keys! (strbuf-push-str! b "{") x (map-keys x)))
+      (t (strbuf-push-str! b (str x)))))
+
+  ;; One ASCII line for any value, without losing a byte.
+  (def show ((x any)) -> str (strbuf-to-str (put! (strbuf-new 256) x)))
+
+  ;; Record a case whose answer is known independently, and stop the program when it is wrong.
+  ;; The comparison goes through the text form, because `equal` can't see the sign of a zero.
+  (def check ((name str) (got any) (want any)) -> str
+    (if (equal (show got) (show want)) (cat name " = " (show got) "\n")
+      (error (cat "wrong " name ": " (show got) ", expected " (show want)))))
+
+  ;; Record a property that must hold of a witness, printing the whole witness for the byte comparison.
+  (def holds ((name str) (ok-p bool) (x any)) -> str
+    (if ok-p (cat name " = " (show x) "\n") (error (cat "wrong " name ": " (show x)))))
+
+  ;; f applied to every element, in order.
+  (def (each a b) ((f (fn (a) b)) (xs (list a))) -> (list b)
+    (if (null xs) nil (cons (funcall f (car xs)) (each f (cdr xs)))))
+
+  ;; The elements that satisfy a predicate, in order.
+  (def (keep a) ((f (fn (a) bool)) (xs (list a))) -> (list a)
+    (cond ((null xs) nil) ((funcall f (car xs)) (cons (car xs) (keep f (cdr xs)))) (t (keep f (cdr xs)))))
+
+  ;; Print the cases and a last line that shows that nothing is missing.
+  (def finish ((cases str)) -> i64 (!io !exec) (progn (write-stdout cases) (write-stdout "complete\n") 0)))

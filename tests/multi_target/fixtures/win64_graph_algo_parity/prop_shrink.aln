@@ -1,0 +1,399 @@
+;;; Deterministic generation and shrinking for win64_graph_algo_parity_test.aln.
+;;; SplitMix64 gets reference words worked out from the published algorithm, which is what stops two
+;;; targets from agreeing on a wrong stream. Shrink trees get their exact candidates, and the failing
+;;; properties below were chosen because their minimal counterexamples, attempts and paths can all be
+;;; worked out by hand before the library ever runs.
+
+(import algo_show :as w)
+(import devtools.prop :as p)
+
+;; Successive output words of a seed.
+(def- words ((r p/PropRng) (n i64)) -> (list str)
+  (if (fx<= n 0) nil (cons (p/rng-u64-hex r) (words (p/rng-next r) (fx- n 1)))))
+
+;; Bounded draws from one seed at several bounds.
+(def- draws ((seed i64)) -> any
+  (let ((r (p/rng-from-seed seed)))
+    (list (p/rng-below r 2) (p/rng-below r 3) (p/rng-below r 10) (p/rng-below r 1000)
+          (p/rng-below r 1152921504606846975) (p/rng-range r -5 5) (p/rng-bits60 r))))
+
+;; D1. Reference SplitMix64 words for four seeds, the state step, child streams and bounded draws.
+;; Seed zero begins e220a8397b1dcdaf in the published algorithm, and the rest follow it exactly.
+(def- d1 () -> str
+  (cat (w/check "D1 splitmix words"
+         (list (words (p/rng-from-seed 0) 6) (words (p/rng-from-seed 42) 6)
+               (words (p/rng-from-seed -1) 6) (words (p/rng-from-seed 123456789) 6))
+         (list (list "e220a8397b1dcdaf" "6e789e6aa1b965f4" "06c45d188009454f" "f88bb8a8724c81ec" "1b39896a51a8749b" "53cb9f0c747ea2ea")
+               (list "bdd732262feb6e95" "28efe333b266f103" "47526757130f9f52" "581ce1ff0e4ae394" "09bc585a244823f2" "de4431fa3c80db06")
+               (list "e4d971771b652c20" "e99ff867dbf682c9" "382ff84cb27281e9" "6d1db36ccba982d2" "b4a0472e578069ae" "d31dadbda438bb33")
+               (list "223c74d93deb7679" "7a91dd183971ee2e" "310e0831409afde5" "851e061616a5bee5" "1a1d587cd12d2d6b" "b34f7324f11d12de")))
+       (w/check "D1 bounded draws"
+         (list (draws 0) (draws 42) (draws 7) (draws -3)
+               (p/rng-below (p/rng-from-seed 0) 1) (p/rng-below (p/rng-from-seed 0) 0)
+               (p/rng-range (p/rng-from-seed 0) 5 5) (p/rng-range (p/rng-from-seed 0) 5 4)
+               (p/rng-unit-f64 (p/rng-from-seed 0))
+               (let ((r (p/rng-next (p/rng-from-seed 0)))) (list (p/proprng-hi r) (p/proprng-lo r))))
+         (list (list 0 1 0 970 1018388026041162970 1 1018388026041162970)
+               (list 1 2 3 713 854966095797204713 -2 854966095797204713)
+               (list 1 2 5 405 449443100055773405 5 449443100055773405)
+               (list 1 0 5 845 1114060695195490845 -5 1114060695195490845)
+               0 0 5 5 0.8833108082136426 (list 2654435769 2135587861)))))
+
+;; Values of a tree's children.
+(def- (kids a) ((tr (p/Rose a))) -> (list a)
+  (w/each (lambda ((c (p/Rose a))) -> a (p/rose-val c)) (p/rose-children tr)))
+
+;; True when shrink candidates rise toward x, begin at zero and end one step short of it.
+(def- closing ((xs (list i64)) (x i64)) -> bool
+  (and (fx= (car xs) 0) (fx= (nth (fx- (len xs) 1) xs) (fx- x 1)) (rising xs)))
+
+;; True when a list rises strictly.
+(def- rising ((xs (list i64))) -> bool
+  (or (null xs) (null (cdr xs)) (and (fx< (car xs) (car (cdr xs))) (rising (cdr xs)))))
+
+;; D2. Exact shrink candidates for integers, floats, lists and lazy streams. List candidates remove
+;; the whole list, then aligned pairs, then single elements, and leaves contribute nothing more.
+(def- d2 () -> str
+  (cat (w/check "D2 shrink candidates"
+         (list (p/shrink-towards 100 0) (p/shrink-towards -100 0) (p/shrink-towards 7 10)
+               (p/shrink-towards 0 0) (p/shrink-towards 1 0) (p/shrink-towards -1 0)
+               (kids (p/rose-int 25 0)) (p/rose-follow (p/rose-int 100 0) (list 1 1 1 2))
+               (p/rose-follow (p/rose-int 100 0) (list 99)) (p/rose-follow (p/rose-int 100 0) (list -1)) (p/rose-follow (p/rose-int 100 0) nil)
+               (kids (p/rose-list (list (p/rose-int 70 0) (p/rose-int 65 0)))))
+         (list (list 0 50 75 88 94 97 99) (list 0 -50 -75 -88 -94 -97 -99) (list 10 8) nil
+               (list 0) (list 0) (list 0 13 19 22 24) (list 10) nil nil (list 100)
+               (list nil (list 65) (list 70) (list 0 65) (list 35 65) (list 53 65) (list 62 65) (list 66 65) (list 68 65) (list 69 65)
+                     (list 70 0) (list 70 33) (list 70 49) (list 70 57) (list 70 61) (list 70 63) (list 70 64))))
+       (w/holds "D2 fixnum ceiling shrink"
+         (closing (p/shrink-towards 1152921504606846975 0) 1152921504606846975)
+         (p/shrink-towards 1152921504606846975 0))
+       (w/check "D2 float and list shrinks"
+         (list (p/shrink-f64 1.5454) (p/shrink-f64 -2.5) (p/shrink-f64 0.0)
+               (p/shrink-f64 (f64/ 1.0 0.0)) (p/shrink-f64 (f64/ -1.0 0.0)) (p/shrink-f64 (f64/ 0.0 0.0))
+               (kids (p/rose-list (list (p/rose-leaf 1) (p/rose-leaf 2) (p/rose-leaf 3) (p/rose-leaf 4))))
+               (p/lseq-to-list (p/lseq-append (p/lseq-map (lambda ((x i64)) -> i64 (fx* x x))
+                                                          (p/lseq-filter (lambda ((x i64)) -> bool (fx= (fxmod x 2) 0))
+                                                                         (p/lseq-from-list (list 1 2 3 4 5 6))))
+                                              (lambda () (p/lseq-from-list (list 99)))))
+               (p/utf8-encode 65) (p/utf8-encode 233) (p/utf8-encode 8364) (p/utf8-encode 128512)
+               (p/utf8-encode 55296) (p/utf8-encode -1) (p/utf8-encode 1114112)
+               (w/each p/utf8-valid-p
+                       (list "plain" (bytes-byte 255) (cat (bytes-byte 192) (bytes-byte 128))
+                             (cat (bytes-byte 237) (bytes-byte 160) (bytes-byte 128))
+                             (cat (bytes-byte 244) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128))
+                             (bytes-byte 195) (cat (bytes-byte 195) "a") (bytes-byte 128))))
+         (list (list 0.0 1.0 1.5 1.54 1.545 0.7727) (list 0.0 -2.0) nil
+               (list 0.0 1.7976931348623157e+308) (list 0.0 -1.7976931348623157e+308) (list 0.0)
+               (list nil (list 3 4) (list 1 2) (list 2 3 4) (list 1 3 4) (list 1 2 4) (list 1 2 3))
+               (list 4 16 36 99) "A" (cat (bytes-byte 195) (bytes-byte 169)) (cat (bytes-byte 226) (bytes-byte 130) (bytes-byte 172)) (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128)) (cat (bytes-byte 239) (bytes-byte 191) (bytes-byte 189))
+               (cat (bytes-byte 239) (bytes-byte 191) (bytes-byte 189))
+               (cat (bytes-byte 239) (bytes-byte 191) (bytes-byte 189))
+               (list t nil nil nil nil nil nil nil)))))
+
+;; A generator that always offers the same shrinkable hundred, whatever the trial draws.
+(def- hundred () -> (p/Gen i64) (lambda ((_r p/PropRng) (_size i64)) (p/rose-int 100 0)))
+
+;; Five leaves that can only shrink by losing elements.
+(def- five () -> (p/Gen (list i64))
+  (lambda ((_r p/PropRng) (_size i64))
+    (p/rose-list (list (p/rose-leaf 1) (p/rose-leaf 2) (p/rose-leaf 3) (p/rose-leaf 4) (p/rose-leaf 5)))))
+
+;; Two shrinkable ints whose list can only shrink element-wise to (50 50) once removals pass.
+(def- pair () -> (p/Gen (list i64))
+  (lambda ((_r p/PropRng) (_size i64))
+    (p/rose-list (list (p/rose-int 70 0) (p/rose-int 65 0)))))
+
+;; A generator whose value depends on both the trial state and its size, so a replay can't
+;; hardcode either. Trials 0 to 2 stay below 250 and trial 3 always crosses it.
+(def- seeded () -> (p/Gen i64)
+  (lambda ((r p/PropRng) (size i64)) (p/rose-int (fx+ (fx* size 100) (p/rng-below r 17)) 0)))
+
+;; A whole report, so no count or path can hide.
+(def- report ((r p/PropReport)) -> any
+  (list (p/propreport-name r) (p/propreport-status r) (p/propreport-seed r) (p/propreport-trials r)
+        (p/propreport-passed r) (p/propreport-discarded r) (p/propreport-trial r) (p/propreport-size r)
+        (p/propreport-shrink-steps r) (p/propreport-shrink-attempts r) (p/propreport-shrink-exhausted r)
+        (p/propreport-shrink-path r) (p/propreport-original r) (p/propreport-minimal r) (p/propreport-error r)))
+
+;; D3. Passing, failing, discarding and exhausted runs. A hundred that must stay below ten shrinks
+;; through fifty, twenty-five and thirteen to ten, in thirteen attempts along the path 1, 1, 1, 2.
+(def- d3 () -> str
+  (let* ((fail (p/prop-check (p/prop-for-all "below-ten" (hundred) (lambda ((x i64)) -> bool (fx< x 10))) (p/prop-config 42 100)))
+         (short (p/prop-check (p/prop-for-all "short" (five) (lambda ((xs (list i64))) -> bool (fx< (len xs) 3))) (p/prop-config 9 20)))
+         (pass (p/prop-check (p/prop-for-all "bounded" (p/gen-i64-range -50 50)
+                                             (lambda ((x i64)) -> bool (and (fx>= x -50) (fx<= x 50)))) (p/prop-config 7 60)))
+         (gave (p/prop-check (p/prop-for-all-verdict "never" (p/gen-i64) (lambda ((_x i64)) -> p/Verdict (p/Discard)))
+                             (p/propconfig-with-max-discards (p/prop-config 3 10) 7)))
+         (spent (p/prop-check (p/prop-for-all "below-ten" (hundred) (lambda ((x i64)) -> bool (fx< x 10)))
+                              (p/propconfig-with-shrink-budget (p/prop-config 42 100) 1)))
+         (later (p/prop-check (p/prop-for-all "later" (seeded) (lambda ((x i64)) -> bool (fx< x 250)))
+                              (p/propconfig-with-max-size (p/prop-config 42 20) 10)))
+         (never-filter (p/prop-check (p/prop-for-all "impossible"
+                                       (p/gen-filter (lambda ((x i64)) -> bool (fx> x 1000)) (p/gen-i64-range 0 10))
+                                       (lambda ((_x i64)) -> bool t))
+                                     (p/propconfig-with-max-discards (p/prop-config 3 10) 5)))
+         (boxed (p/prop-check (p/prop-for-all "pair" (pair)
+                               (lambda ((xs (list i64))) -> bool
+                                 (or (not (fx= (len xs) 2)) (or (fx< (car xs) 50) (fx< (car (cdr xs)) 50)))))
+                            (p/prop-config 42 20))))
+    (cat (w/check "D3 reports" (list (report fail) (report short) (report pass) (report gave) (report spent) (report later) (report never-filter) (report boxed))
+           (list (list "below-ten" 'fail 42 100 0 0 0 0 4 13 nil (list 1 1 1 2) "100" "10" "property returned nil")
+                 (list "short" 'fail 9 20 0 0 0 0 1 6 nil (list 1) "(1 2 3 4 5)" "(3 4 5)" "property returned nil")
+                 (list "bounded" 'pass 7 60 60 0 -1 -1 0 0 nil nil "" "" "")
+                 (list "never" 'gave-up 3 10 0 7 -1 -1 0 0 nil nil "" "" "")
+                 (list "below-ten" 'fail 42 100 0 0 0 0 0 1 t nil "100" "100" "property returned nil")
+                 (list "later" 'fail 42 20 3 0 3 3 3 23 nil (list 3 4 5) "314" "250" "property returned nil")
+                 (list "impossible" 'gave-up 3 10 0 5 -1 -1 0 0 nil nil "" "" "")
+                 (list "pair" 'fail 42 20 0 0 0 0 4 55 nil (list 5 7 12 12) "(70 65)" "(50 50)" "property returned nil")))
+         (w/check "D3 replay and counts"
+           (list (p/prop-replay (hundred) fail) (p/prop-replay (seeded) later) (p/prop-replay (hundred) pass)
+                 (p/prop-replay (pair) boxed)
+                 (p/prop-suite-counts (list fail pass gave short)) (p/prop-report-ok-p pass)
+                 (p/prop-suite-ok-p (list pass)) (p/prop-suite-ok-p (list pass fail))
+                 (w/each (lambda ((i i64)) -> i64 (p/prop-trial-size (p/propconfig-with-max-size (p/prop-config 1 10) 4) i))
+                         (list 0 1 4 5 9 10))
+                 (p/prop-status-name 'gave-up))
+           (list (list 10) (list 250) nil (list (list 50 50)) (vec 1 2 1) t t nil (list 0 1 4 0 4 0) "gave-up")))))
+
+;; True when every integer lies in a range.
+(def- all-in ((xs (list i64)) (lo i64) (hi i64)) -> bool
+  (or (null xs) (and (fx>= (car xs) lo) (fx<= (car xs) hi) (all-in (cdr xs) lo hi))))
+
+;; True when every list has a length in a range and elements in another.
+(def- lists-ok ((xss (list (list i64)))) -> bool
+  (or (null xss) (and (fx>= (len (car xss)) 3) (fx<= (len (car xss)) 8)
+                      (all-in (car xss) -9 9) (lists-ok (cdr xss)))))
+
+;; True when every value is one of the choices and the forbidden one never appears.
+(def- choices-ok ((xs (list i64))) -> bool
+  (or (null xs) (and (not (null (member (car xs) (list 10 20 30)))) (choices-ok (cdr xs)))))
+
+;; True when every byte of every string comes from an alphabet.
+(def- bytes-ok ((xs (list str)) (alphabet str)) -> bool
+  (or (null xs) (and (string-ok (car xs) alphabet 0) (bytes-ok (cdr xs) alphabet))))
+
+;; One string against an alphabet.
+(def- string-ok ((s str) (alphabet str) (i i64)) -> bool
+  (or (fx>= i (len s)) (and (fx>= (string-find alphabet (sub s i (fx+ i 1)) 0) 0)
+                            (string-ok s alphabet (fx+ i 1)))))
+
+;; True when bytes i to i + n - 1 are continuation bytes.
+(def- continuations ((s str) (i i64) (n i64)) -> bool
+  (cond ((fx<= n 0) t)
+        ((fx>= i (len s)) nil)
+        (t (and (fx>= (byte s i) 128) (fx< (byte s i) 192) (continuations s (fx+ i 1) (fx- n 1))))))
+
+;; Valid UTF-8 from byte i, judged from the encoding table itself, overlong forms and surrogates included.
+(def- utf8-string-ok ((s str) (i i64)) -> bool
+  (if (fx>= i (len s)) t
+    (let* ((b (byte s i)) (c (if (fx< (fx+ i 1) (len s)) (byte s (fx+ i 1)) 0))
+           (n (cond ((fx< b 128) 1) ((and (fx>= b 194) (fx< b 224)) 2)
+                    ((and (fx= b 224) (fx>= c 160)) 3) ((and (fx> b 224) (fx< b 237)) 3)
+                    ((and (fx= b 237) (fx< c 160)) 3) ((and (fx> b 237) (fx< b 240)) 3)
+                    ((and (fx= b 240) (fx>= c 144)) 4) ((and (fx> b 240) (fx< b 244)) 4)
+                    ((and (fx= b 244) (fx< c 144)) 4) (t 0))))
+      (and (fx> n 0) (continuations s (fx+ i 1) (fx- n 1)) (utf8-string-ok s (fx+ i n))))))
+
+;; True when every string is valid UTF-8.
+(def- utf8-ok ((xs (list str))) -> bool
+  (or (null xs) (and (utf8-string-ok (car xs) 0) (utf8-ok (cdr xs)))))
+
+;; True when every integer is even.
+(def- evens-ok ((xs (list i64))) -> bool (or (null xs) (and (fx= (fxmod (car xs) 2) 0) (evens-ok (cdr xs)))))
+
+;; True when every list has exactly five elements.
+(def- fixed-ok ((xss (list (list bool)))) -> bool (or (null xss) (and (fx= (len (car xss)) 5) (fixed-ok (cdr xss)))))
+
+;; How many times x appears.
+(def- (count-of a) ((x a) (xs (list a))) -> i64
+  (if (null xs) 0 (fx+ (if (equal x (car xs)) 1 0) (count-of x (cdr xs)))))
+
+;; How many booleans are true, which also says how many aren't.
+(def- trues ((xs (list bool))) -> i64 (if (null xs) 0 (fx+ (if (car xs) 1 0) (trues (cdr xs)))))
+
+;; How many distinct values appear.
+(def- (distinct a) ((xs (list a)) (seen (list a))) -> i64
+  (cond ((null xs) (len seen))
+        ((member (car xs) seen) (distinct (cdr xs) seen))
+        (t (distinct (cdr xs) (cons (car xs) seen)))))
+
+;; Every element of every list.
+(def- (flat a) ((xss (list (list a)))) -> (list a)
+  (if (null xss) nil (append (car xss) (flat (cdr xss)))))
+
+;; Lengths of lists or strings, through a caller that knows which.
+(def- list-lengths ((xss (list (list i64)))) -> (list i64) (w/each (lambda ((xs (list i64))) -> i64 (len xs)) xss))
+(def- text-lengths ((xs (list str))) -> (list i64) (w/each (lambda ((x str)) -> i64 (len x)) xs))
+
+;; UTF-8 sequence widths in a valid string, from its lead bytes alone.
+(def- widths-of ((s str) (i i64)) -> (list i64)
+  (if (fx>= i (len s)) nil
+    (let* ((b (byte s i))
+           (n (cond ((fx< b 128) 1) ((fx< b 224) 2) ((fx< b 240) 3) (t 4))))
+      (cons n (widths-of s (fx+ i n))))))
+
+;; Every UTF-8 sequence width in some strings.
+(def- widths ((xs (list str))) -> (list i64)
+  (if (null xs) nil (append (widths-of (car xs) 0) (widths (cdr xs)))))
+
+;; A raised generator error as text, or a note that it was accepted.
+(def- raised ((f (fn () any))) -> any !try
+  (let ((r (xa-try f))) (if (eq (at r 0) 'ok) "accepted" (at r 1))))
+
+;; D4. Generator contracts over many samples. Exact counts come first, because every predicate
+;; below is true of no samples at all, and diversity comes with them, because a constant
+;; generator satisfies a range just as easily. Samples go into the transcript whole too.
+(def- d4 () -> str !try
+  (let* ((lists (p/gen-sample (p/gen-list-range (p/gen-i64-range 9 -9) 8 3) 42 60))
+         (plain (p/gen-sample (p/gen-resize 12 (p/gen-list (p/gen-i64-range 0 20))) 23 40))
+         (chosen (p/gen-sample (p/gen-elements (list 10 20 30)) 5 80))
+         (weighted (p/gen-sample (p/gen-frequency (list (cons 0 (p/gen-const 99)) (cons 3 (p/gen-const 10))
+                                                        (cons 1 (p/gen-const 20)))) 5 80))
+         (evens (p/gen-sample (p/gen-filter (lambda ((x i64)) -> bool (fx= (fxmod x 2) 0)) (p/gen-i64-range -100 100)) 11 60))
+         (words (p/gen-sample (p/gen-resize 12 (p/gen-str-from "abc-")) 13 40))
+         (text (p/gen-sample (p/gen-resize 16 (p/gen-utf8-str)) 17 30))
+         (fixed (p/gen-sample (p/gen-list-n (p/gen-bool) 5) 19 20))
+         (bools (flat fixed)) (ws (widths text)))
+    (cat (w/holds "D4 generator contracts"
+           (and (equal (list (len lists) (len plain) (len chosen) (len weighted) (len evens)
+                             (len words) (len text) (len fixed))
+                       (list 60 40 80 80 60 40 30 20))
+                (lists-ok lists) (fx>= (distinct (list-lengths lists) nil) 5)
+                (fx>= (distinct lists nil) 50) (fx>= (distinct (flat lists) nil) 15)
+                (fx>= (distinct (list-lengths plain) nil) 6) (fx>= (distinct plain nil) 30)
+                (fx>= (len (w/keep (lambda ((xs (list i64))) -> bool (fx> (len xs) 0)) plain)) 30)
+                (choices-ok chosen) (fx>= (count-of 10 chosen) 10) (fx>= (count-of 20 chosen) 10)
+                (fx>= (count-of 30 chosen) 10)
+                (choices-ok weighted) (null (member 30 weighted)) (null (member 99 weighted))
+                (fx>= (count-of 10 weighted) 15) (fx>= (count-of 20 weighted) 15)
+                (all-in evens -100 100) (evens-ok evens) (fx>= (distinct evens nil) 30)
+                (bytes-ok words "abc-")
+                (fx>= (len (w/keep (lambda ((x str)) -> bool (fx> (len x) 0)) words)) 30)
+                (fx>= (distinct (text-lengths words) nil) 6) (fx>= (distinct words nil) 30)
+                (fx>= (string-find (bytes-concat words) "a" 0) 0)
+                (fx>= (string-find (bytes-concat words) "b" 0) 0)
+                (fx>= (string-find (bytes-concat words) "c" 0) 0)
+                (fx>= (string-find (bytes-concat words) "-" 0) 0)
+                (utf8-ok text)
+                (fx>= (len (w/keep (lambda ((x str)) -> bool (fx> (len x) 0)) text)) 25)
+                (fx>= (distinct text nil) 25)
+                (fx>= (count-of 1 ws) 10) (fx>= (count-of 2 ws) 5) (fx>= (count-of 3 ws) 5)
+                (fx>= (count-of 4 ws) 3)
+                (fixed-ok fixed) (fx>= (trues bools) 25) (fx>= (fx- (len bools) (trues bools)) 25)
+                (fx>= (distinct fixed nil) 15))
+           (list lists plain chosen weighted evens words text fixed))
+         (w/check "D4 generator refusals"
+           (list (raised (lambda () (p/gen-frequency nil)))
+                 (raised (lambda () (p/gen-frequency (list (cons 0 (p/gen-const 1)) (cons -3 (p/gen-const 2))))))
+                 (raised (lambda () (p/gen-frequency (list (cons 1152921504606846975 (p/gen-const 1))
+                                                           (cons 1 (p/gen-const 2))))))
+                 (raised (lambda () (p/gen-elements nil)))
+                 (raised (lambda () (p/gen-one-of nil)))
+                 (p/gen-sample (p/gen-str-from "") 1 3)
+                 (p/gen-sample (p/gen-const 7) 1 0)
+                 (p/gen-sample (p/gen-const 7) 1 -2))
+           (list "devtools.prop/gen-frequency: needs a positive total weight"
+                 "devtools.prop/gen-frequency: needs a positive total weight"
+                 "devtools.prop/gen-frequency: the positive weights must sum to less than 2^60"
+                 "devtools.prop/gen-frequency: needs a positive total weight"
+                 "devtools.prop/gen-frequency: needs a positive total weight"
+                 (list "" "" "") nil nil)))))
+
+;; True when x is a finite double.
+(def- finite-f64 ((x f64)) -> bool
+  (and (f64= x x) (f64< x (f64/ 1.0 0.0)) (f64< (f64/ -1.0 0.0) x)))
+
+;; True when every double is finite.
+(def- doubles-ok ((xs (list f64))) -> bool
+  (or (null xs) (and (finite-f64 (car xs)) (doubles-ok (cdr xs)))))
+
+;; True when byte i to the end of s are all below 128.
+(def- ascii-tail-ok ((s str) (i i64)) -> bool
+  (or (fx>= i (len s)) (and (fx< (byte s i) 128) (ascii-tail-ok s (fx+ i 1)))))
+
+;; True when every string is ASCII.
+(def- ascii-ok ((xs (list str))) -> bool
+  (or (null xs) (and (ascii-tail-ok (car xs) 0) (ascii-ok (cdr xs)))))
+
+;; True when positions i to the end of a vector lie in 0..10.
+(def- vec-tail-ok ((v (vec i64)) (i i64)) -> bool
+  (or (fx>= i (len v)) (and (fx>= (vec-ref v i) 0) (fx<= (vec-ref v i) 10) (vec-tail-ok v (fx+ i 1)))))
+
+;; True when every vector element lies in 0..10.
+(def- vecs-ok ((xs (list (vec i64)))) -> bool
+  (or (null xs) (and (vec-tail-ok (car xs) 0) (vecs-ok (cdr xs)))))
+
+;; True when every pair is in 0..5 by a boolean.
+(def- pairs-ok ((xs (list (pair i64 bool)))) -> bool
+  (or (null xs) (and (fx>= (car (car xs)) 0) (fx<= (car (car xs)) 5)
+                     (or (eq (cdr (car xs)) t) (null (cdr (car xs)))) (pairs-ok (cdr xs)))))
+
+;; True when s reads back as exactly one form.
+(def- sexp-complete ((s str)) -> bool
+  (let ((r (try-parse-lisp s)))
+    (and (vecp r) (fx= (vec-len r) 2) (eq (vec-ref r 0) 'ok) (fx= (len (vec-ref r 1)) 1))))
+
+;; True when every string is one complete S-expression.
+(def- sexps-ok ((xs (list str))) -> bool
+  (or (null xs) (and (sexp-complete (car xs)) (sexps-ok (cdr xs)))))
+
+;; True when every key of one map lies in 0..20 with its value in 0..10.
+(def- map-ok ((m (map i64 i64)) (ks (list i64))) -> bool
+  (or (null ks) (and (fx>= (car ks) 0) (fx<= (car ks) 20)
+                     (fx>= (get m (car ks)) 0) (fx<= (get m (car ks)) 10) (map-ok m (cdr ks)))))
+
+;; True when every map sample obeys its key and value ranges.
+(def- maps-ok ((xs (list (map i64 i64)))) -> bool
+  (or (null xs) (and (map-ok (car xs) (map-keys (car xs))) (maps-ok (cdr xs)))))
+
+;; Total entries across map samples.
+(def- map-total ((xs (list (map i64 i64))) (acc i64)) -> i64
+  (if (null xs) acc (map-total (cdr xs) (fx+ acc (map-len (car xs))))))
+
+;; Every key of every map sample, in order.
+(def- map-all-keys ((xs (list (map i64 i64)))) -> (list i64)
+  (if (null xs) nil (append (map-keys (car xs)) (map-all-keys (cdr xs)))))
+
+;; D5. Remaining generators and small helpers: doubles, ASCII, bytes, vectors, maps, pairs,
+;; S-expressions, sanitizing, verdicts and report text. Each asserts a known answer or contract.
+(def- d5 () -> str !try
+  (let* ((doubles (p/gen-sample (p/gen-f64 nil) 31 40))
+         (ascii (p/gen-sample (p/gen-ascii-str) 37 40))
+         (raw (p/gen-sample (p/gen-bytes) 41 30))
+         (vecs (p/gen-sample (p/gen-vec (p/gen-i64-range 0 10)) 43 30))
+         (maps (p/gen-sample (p/gen-map (p/gen-i64-range 0 20) (p/gen-i64-range 0 10)) 59 30))
+         (pairs (p/gen-sample (p/gen-pair (p/gen-i64-range 0 5) (p/gen-bool)) 47 40))
+         (sexps (p/gen-sample (p/gen-sexp) 53 20))
+         (san (p/utf8-sanitize (cat "a" (bytes-byte 255) "b" (bytes-byte 31)) t))
+         (san2 (p/utf8-sanitize "plain" nil)))
+    (cat (w/check "D5 small helpers"
+           (list (p/rose-val (p/rose-map (lambda ((x i64)) -> i64 (fx* x 2)) (p/rose-int 21 0)))
+                 (kids (p/rose-map (lambda ((x i64)) -> i64 (fx* x 2)) (p/rose-int 21 0)))
+                 (p/prop-status-name 'pass) (p/prop-status-name 'fail)
+                 (p/verdict-all (list (p/Pass) (p/Pass)))
+                 (p/verdict-all (list (p/Pass) (p/Fail "x") (p/Discard)))
+                 (p/verdict-equal "eq" 5 5)
+                 (p/verdict-equal "eq" 5 6)
+                 (p/prop-show-text "abcdefgh" 3)
+                 (p/prop-show-text "ab" 10)
+                 (p/prop-show-text "abc" -1)
+                 (p/prop-count-text 1)
+                 (p/prop-count-text 3)
+                 (p/lseq-to-list (p/lseq-filter (lambda ((x i64)) -> bool (fx= (fxmod x 2) 0)) (p/lseq-from-list (list 1 2 3 4))))
+                 san san2)
+           (list 42 (list 0 22 32 38 40) "pass" "fail" (p/Pass) (p/Fail "x") (p/Pass) (p/Fail "eq: expected 5, got 6") "abc... (8 bytes)" "ab" "... (3 bytes)" "1 property" "3 properties" (list 2 4) "a\\xffb\\x1f" "plain"))
+         (w/holds "D5 generator contracts"
+           (and (fx= (len doubles) 40) (fx= (len ascii) 40) (fx= (len raw) 30) (fx= (len vecs) 30) (fx= (len maps) 30) (fx= (len pairs) 40) (fx= (len sexps) 20)
+                (fx>= (distinct doubles nil) 25) (fx>= (distinct ascii nil) 25) (fx>= (distinct raw nil) 15) (fx>= (distinct vecs nil) 15) (fx>= (distinct pairs nil) 10) (fx>= (distinct sexps nil) 10)
+                (doubles-ok doubles) (ascii-ok ascii) (vecs-ok vecs) (maps-ok maps) (pairs-ok pairs) (sexps-ok sexps)
+                (fx>= (len (w/keep (lambda ((x str)) -> bool (fx> (len x) 0)) ascii)) 30)
+                (fx>= (len (w/keep (lambda ((x str)) -> bool (fx> (len x) 0)) raw)) 10)
+                (fx>= (len (w/keep (lambda ((v (vec i64))) -> bool (fx> (len v) 0)) vecs)) 10)
+                (fx>= (map-total maps 0) 10) (fx>= (distinct (map-all-keys maps) nil) 10)
+                (fx>= (len (w/keep (lambda ((x str)) -> bool (fx> (len x) 0)) sexps)) 15)
+                (fx= (len san) 10) (fx= (len san2) 5))
+           (list doubles ascii raw vecs maps pairs sexps san san2)))))
+
+
+;; Print every checked case.
+(def xa-cli-main () -> i64 (!io !exec !try) (w/finish (cat (d1) (d2) (d3) (d4) (d5))))

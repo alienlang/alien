@@ -1,0 +1,731 @@
+;;; Fingerprint tree and tile cache for win64_graph_algo_parity_test.aln.
+;;; Both structures keep clever indexes that a plain scan doesn't need, so plain scans are exactly what
+;;; judges them here. Prefix arithmetic is recomputed from one 61-bit integer, every tree summary comes
+;;; from scanning the entry map, and the cache runs beside a model that evicts by searching all entries.
+;;; Damaged shards must be named and skipped, never quietly loaded.
+
+(import algo_show :as w)
+(import db_mobile.registers :as rg)
+(import db_mobile.sync_tree :as ft)
+(import result :as res)
+(import touch_kit.tile_cache :as tc)
+
+;; Two to the n, as an exact integer.
+(def- pow2 ((n i64)) -> int (if (fx<= n 0) 1 (* 2 (pow2 (fx- n 1)))))
+
+;; A mixed key as one 61-bit integer.
+(def- mk-int ((mk rg/MixedKey)) -> int (+ (* (rg/mixedkey-hi31 mk) 1073741824) (rg/mixedkey-lo30 mk)))
+
+;; Bits a prefix of this depth keeps: four a level, then the last single bit.
+(def- kept ((d i64)) -> i64 (if (fx= d 16) 61 (fx* 4 d)))
+
+;; x with everything below a prefix of depth d zeroed, by division rather than by halves and shifts.
+(def- mask-int ((x int) (d i64)) -> int
+  (let ((unit (pow2 (fx- 61 (kept d))))) (* (/ x unit) unit)))
+
+;; A prefix as its depth and integer key, or the error code that refused it.
+(def- pref ((r (res/Result ft/Prefix ft/FptErr))) -> any
+  (match r ((res/Ok p) (list (ft/prefix-depth p) (mk-int (ft/prefix-key p))))
+           ((res/Err e) (list (ft/fpt-err-code e) (ft/fpt-err-msg e)))))
+
+;; Depths from i to 16.
+(def- depths ((i i64)) -> (list i64) (if (fx> i 16) nil (cons i (depths (fx+ i 1)))))
+
+;; Canonical form of one key at every depth, from the library.
+(def- canonical ((mk rg/MixedKey)) -> (list any)
+  (w/each (lambda ((d i64)) -> any (pref (ft/prefix-canonicalize d mk))) (depths 0)))
+
+;; The same forms from the integer oracle.
+(def- oracle-canonical ((mk rg/MixedKey)) -> (list any)
+  (w/each (lambda ((d i64)) -> any (list d (mask-int (mk-int mk) d))) (depths 0)))
+
+;; Child digit of a canonical prefix, from the library.
+(def- child ((mk rg/MixedKey) (d i64) (digit i64)) -> any
+  (pref (match (ft/prefix-canonicalize d mk) ((res/Ok p) (ft/prefix-child p digit)) ((res/Err e) (res/Err e)))))
+
+;; B1. Prefix masking at all seventeen depths, including the straddle between the halves and the final
+;; bit, children at the awkward depths, membership on both sides of a boundary, and its refusal cases.
+(def- b1 () -> str
+  (let* ((a (rg/make-mixedkey 2147483647 1073741823)) (b (rg/make-mixedkey 123456789 987654321))
+         (c (rg/make-mixedkey 1073741824 1)) (p (w/must (ft/prefix-canonicalize 8 b))))
+    (cat (w/check "B1 canonical prefixes" (list (canonical a) (canonical b) (canonical c))
+           (list (oracle-canonical a) (oracle-canonical b) (oracle-canonical c)))
+         (w/check "B1 children and membership"
+           (list (w/each (lambda ((d i64)) -> i64 (ft/prefix-child-count (ft/make-prefix d (rg/make-mixedkey 0 0)))) (depths 0))
+                 (child b 0 15) (child b 7 9) (child b 8 15) (child b 14 3) (child b 15 1) (child b 15 0)
+                 (ft/prefix-contains-p p b)
+                 (ft/prefix-contains-p p (rg/make-mixedkey 123456789 536870912))
+                 (ft/prefix-contains-p p (rg/make-mixedkey 123456789 536870911))
+                 (ft/prefix-valid-p p) (ft/prefix-valid-p (ft/make-prefix 8 b)))
+           (list (list 16 16 16 16 16 16 16 16 16 16 16 16 16 16 16 2 0)
+                 (list 1 (* 15 (pow2 57))) (list 8 (+ (mask-int (mk-int b) 7) (* 9 (pow2 29))))
+                 (list 9 (+ (mask-int (mk-int b) 8) (* 15 (pow2 25))))
+                 (list 15 (+ (mask-int (mk-int b) 14) (* 3 (pow2 1))))
+                 (list 16 (+ (mask-int (mk-int b) 15) 1)) (list 16 (mask-int (mk-int b) 15))
+                 t t nil t nil))
+         (w/check "B1 mixed keys"
+           (list (w/each (lambda ((pk i64)) -> int (mk-int (rg/mix-pk pk)))
+                         (list 0 1 -1 -4000 3400 1152921504606846975 -1152921504606846976))
+                 (w/each (lambda ((pk i64)) -> i64 (rg/unmix-pk (rg/mix-pk pk)))
+                         (list 0 1 -1 -4000 3400 1152921504606846975 -1152921504606846976)))
+           (list (list 1425089351738318446 751941945528002519 880753657475375505 2188910638424085926
+                       120173083802550424 1761507314950751011 0)
+                 (list 0 1 -1 -4000 3400 1152921504606846975 -1152921504606846976)))
+         (w/check "B1 prefix refusals"
+           (list (pref (ft/prefix-canonicalize -1 b)) (pref (ft/prefix-canonicalize 17 b))
+                 (pref (ft/prefix-canonicalize 2 (rg/make-mixedkey 2147483648 0)))
+                 (pref (ft/prefix-canonicalize 2 (rg/make-mixedkey 0 1073741824)))
+                 (pref (ft/prefix-canonicalize 2 (rg/make-mixedkey -1 0)))
+                 (pref (ft/prefix-canonicalize 2 (rg/make-mixedkey 0 -1)))
+                 (child b 16 0) (child b 15 2) (child b 0 16) (child b 0 -1)
+                 (pref (ft/prefix-child (ft/make-prefix 8 b) 0))
+                 (ft/prefix-valid-p (ft/make-prefix -1 (rg/make-mixedkey 0 0)))
+                 (ft/prefix-valid-p (ft/make-prefix 17 (rg/make-mixedkey 0 0))))
+           (let ((e (list 1 "admfpt: invalid fingerprint tree prefix")))
+             (list e e e e e e e e e e e nil nil))))))
+
+;; Digest of a key in one generation. Replacements change both halves, so a stale XOR can't hide.
+(def- dig ((pk i64) (gen i64)) -> rg/RowDigest
+  (rg/make-rowdigest (fx+ 1099511627776 (fx* (fx+ pk 5000) (fx+ gen 31)))
+                     (fx+ 2199023255552 (fx* (fx+ pk 9000) (fx+ gen 97)))))
+
+;; Entries as the oracle keeps them: primary key to digest.
+(type Model (map i64 rg/RowDigest))
+
+;; Insert keys pk, pk + step, ... while i remains, into the tree and the model together.
+(def- insert ((tr ft/FpTree) (m Model) (pk i64) (step i64) (i i64) (gen i64)) -> (pair ft/FpTree Model)
+  (if (fx<= i 0) (cons tr m)
+    (insert (ft/fpt-put tr pk (dig pk gen)) (put m pk (dig pk gen)) (fx+ pk step) step (fx- i 1) gen)))
+
+;; Delete the same shape of key run from both.
+(def- erase ((tr ft/FpTree) (m Model) (pk i64) (step i64) (i i64)) -> (pair ft/FpTree Model)
+  (if (fx<= i 0) (cons tr m) (erase (ft/fpt-delete tr pk) (del m pk) (fx+ pk step) step (fx- i 1))))
+
+;; The tree B2 and B3 start from: 300 keys either side of zero, forty of them then replaced.
+(def- base () -> (pair ft/FpTree Model)
+  (let ((a (insert (ft/fpt-empty) (map) -4000 37 300 1))) (insert (car a) (cdr a) -4000 259 40 2)))
+
+;; Clustered key i: mixed key (5 i), as a primary key. Seventy of them share the high half, so their
+;; tree is 1 inner with 3 leaves; a second half (1073741824 0) forces a new root with delta 2.
+(def- cluster-pk ((i i64)) -> i64 (rg/unmix-pk (rg/make-mixedkey 5 i)))
+(def- cluster-insert ((tr ft/FpTree) (m Model) (i i64)) -> (pair ft/FpTree Model)
+  (if (fx>= i 70) (cons tr m)
+    (let ((pk (cluster-pk i)))
+      (cluster-insert (ft/fpt-put tr pk (dig pk 1)) (put m pk (dig pk 1)) (fx+ i 1)))))
+(def- cluster-base () -> (pair ft/FpTree Model) (cluster-insert (ft/fpt-empty) (map) 0))
+(def- far-pk () -> i64 (rg/unmix-pk (rg/make-mixedkey 1073741824 0)))
+
+;; Clustered key i in the later half (6 i): a second compressed subtree after (5 i).
+(def- cluster2-pk ((i i64)) -> i64 (rg/unmix-pk (rg/make-mixedkey 6 i)))
+(def- cluster2-insert ((tr ft/FpTree) (m Model) (i i64)) -> (pair ft/FpTree Model)
+  (if (fx>= i 70) (cons tr m)
+    (let ((pk (cluster2-pk i)))
+      (cluster2-insert (ft/fpt-put tr pk (dig pk 1)) (put m pk (dig pk 1)) (fx+ i 1)))))
+
+;; A summary as count and the two XOR halves, or its error code.
+(def- summ ((r (res/Result ft/FpSummary ft/FptErr))) -> any
+  (match r ((res/Ok s) (list (ft/fpsummary-count s) (rg/rowdigest-hi60 (ft/fpsummary-xor s))
+                             (rg/rowdigest-lo60 (ft/fpsummary-xor s))))
+           ((res/Err e) (ft/fpt-err-code e))))
+
+;; One summary value in the same form.
+(def- summ-of ((c i64) (x rg/RowDigest)) -> any (list c (rg/rowdigest-hi60 x) (rg/rowdigest-lo60 x)))
+
+;; True when a key's mixed form lies in a prefix, judged on the whole integer.
+(def- in-pref ((p ft/Prefix) (pk i64)) -> bool
+  (= (mask-int (mk-int (rg/mix-pk pk)) (ft/prefix-depth p)) (mk-int (ft/prefix-key p))))
+
+;; Count and XOR over the model keys in a prefix, by scanning every key. The fixture XORs both
+;; halves itself, because asking the library for its own fingerprint would hide a lost half.
+(def- oracle-summ ((m Model) (ks (list i64)) (p ft/Prefix) (c i64) (hi i64) (lo i64)) -> any
+  (cond ((null ks) (list c hi lo))
+        ((in-pref p (car ks))
+         (let ((d (get m (car ks))))
+           (oracle-summ m (cdr ks) p (fx+ c 1) (fxxor hi (rg/rowdigest-hi60 d)) (fxxor lo (rg/rowdigest-lo60 d)))))
+        (t (oracle-summ m (cdr ks) p c hi lo))))
+
+;; The prefix of key pk at depth d.
+(def- pref-of ((pk i64) (d i64)) -> ft/Prefix (w/must (ft/prefix-canonicalize d (rg/mix-pk pk))))
+
+;; Root children, then the path of one key down to its own leaf and the path of another.
+(def- queries () -> (list ft/Prefix)
+  (append (w/each (lambda ((i i64)) -> ft/Prefix (w/must (ft/prefix-child (ft/prefix-root) i)))
+                  (list 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15))
+          (w/each (lambda ((d i64)) -> ft/Prefix (pref-of -4000 d)) (depths 0))
+          (w/each (lambda ((d i64)) -> ft/Prefix (pref-of 3400 d)) (list 1 2 3 8 15 16))))
+
+;; Summaries of the direct children of a prefix, or the error code.
+(def- children ((tr ft/FpTree) (p ft/Prefix)) -> any
+  (match (ft/fpt-children tr p)
+    ((res/Ok xs) (w/each (lambda ((s ft/FpSummary)) -> any (summ-of (ft/fpsummary-count s) (ft/fpsummary-xor s))) xs))
+    ((res/Err e) (ft/fpt-err-code e))))
+
+;; Oracle child summaries, each by its own full scan.
+(def- oracle-children ((m Model) (p ft/Prefix) (i i64)) -> (list any)
+  (if (fx>= i (ft/prefix-child-count p)) nil
+    (cons (oracle-summ m (map-keys m) (w/must (ft/prefix-child p i)) 0 0 0)
+          (oracle-children m p (fx+ i 1)))))
+
+;; B2. Every queried summary against a full scan, after enough inserts to split leaves many times
+;; and enough replacements to punish a delta computed from the new digest alone.
+(def- b2 () -> str
+  (let* ((a (base)) (tr (car a)) (m (cdr a)) (qs (queries)))
+    (cat (w/check "B2 prefix summaries"
+           (cons (summ-of (ft/fpsummary-count (ft/fpt-root-summary tr)) (ft/fpsummary-xor (ft/fpt-root-summary tr)))
+                 (w/each (lambda ((p ft/Prefix)) -> any (summ (ft/fpt-prefix-summary tr p))) qs))
+           (cons (oracle-summ m (map-keys m) (ft/prefix-root) 0 0 0)
+                 (w/each (lambda ((p ft/Prefix)) -> any (oracle-summ m (map-keys m) p 0 0 0)) qs)))
+         (w/check "B2 children and invariants"
+           (list (children tr (ft/prefix-root)) (children tr (pref-of -4000 15))
+                 (children tr (pref-of -4000 16)) (ft/fpt-check-invariants tr)
+                 (summ (ft/fpt-prefix-summary tr (ft/make-prefix 8 (rg/mix-pk -4000)))))
+           (list (oracle-children m (ft/prefix-root) 0) (oracle-children m (pref-of -4000 15) 0) 1 t 1))
+         (w/check "B2 hand-worked digest XOR"
+           (let ((x (rg/digest-xor (rg/make-rowdigest 123456789012345 98765432109876)
+                                   (rg/make-rowdigest 111111111111111 222222222222222))))
+             (list (rg/rowdigest-hi60 x) (rg/rowdigest-lo60 x)))
+           (list 23392879324862 162520402942138)))))
+
+;; Insert one key into a list ordered by mixed key.
+(def- insert-sorted ((pk i64) (ks (list i64))) -> (list i64)
+  (cond ((null ks) (list pk))
+        ((< (mk-int (rg/mix-pk pk)) (mk-int (rg/mix-pk (car ks)))) (cons pk ks))
+        (t (cons (car ks) (insert-sorted pk (cdr ks))))))
+
+;; Model keys in mixed-key order, by insertion sort.
+(def- sorted-keys ((ks (list i64)) (acc (list i64))) -> (list i64)
+  (if (null ks) acc (sorted-keys (cdr ks) (insert-sorted (car ks) acc))))
+
+;; Entries as key and digest halves.
+(def- entries ((xs (list ft/LeafEntry))) -> (list any)
+  (w/each (lambda ((e ft/LeafEntry)) -> any
+            (list (ft/leafentry-pk e) (rg/rowdigest-hi60 (ft/leafentry-digest e)) (rg/rowdigest-lo60 (ft/leafentry-digest e)))) xs))
+
+;; Oracle entries for keys, in the order given.
+(def- oracle-entries ((m Model) (ks (list i64))) -> (list any)
+  (w/each (lambda ((pk i64)) -> any (list pk (rg/rowdigest-hi60 (get m pk)) (rg/rowdigest-lo60 (get m pk)))) ks))
+
+;; The first n elements.
+(def- take-n ((xs (list i64)) (n i64)) -> (list i64)
+  (if (or (null xs) (fx<= n 0)) nil (cons (car xs) (take-n (cdr xs) (fx- n 1)))))
+
+;; A range query, or its error code.
+(def- range ((r (res/Result (list ft/LeafEntry) ft/FptErr))) -> any
+  (match r ((res/Ok xs) (entries xs)) ((res/Err e) (ft/fpt-err-code e))))
+
+;; A keys query as its overflow flag and entries, or its error code.
+(def- keys-of ((r (res/Result (pair bool (list ft/LeafEntry)) ft/FptErr))) -> any
+  (match r ((res/Ok x) (list (car x) (entries (cdr x)))) ((res/Err e) (ft/fpt-err-code e))))
+
+;; Node counts at the split and merge edges: 64 entries, the 65th, deletion back to 33, then 32.
+(def- threshold-counts () -> (list i64)
+  (let* ((full (insert (ft/fpt-empty) (map) -4000 37 64 1))
+         (split (insert (car full) (cdr full) (fx+ -4000 (fx* 37 64)) 37 1 1))
+         (above (erase (car split) (cdr split) -4000 37 32))
+         (merged (erase (car above) (cdr above) (fx+ -4000 (fx* 37 32)) 37 1)))
+    (list (ft/FPT-LEAF-MAX) (ft/FPT-MERGE-MAX) (ft/FPT-MAX-DEPTH)
+          (ft/fptree-node-count (car full)) (ft/fptree-node-count (car split))
+          (ft/fptree-node-count (car above)) (ft/fptree-node-count (car merged)))))
+
+;; B3. Deletions through the splitting and merging thresholds, range and key queries on the
+;; multi-level tree before any deletion can collapse it, and the same queries on a merged leaf.
+(def- b3 () -> str
+  (let* ((a (base))
+         (half (erase (car a) (cdr a) -4000 74 150))
+         (absent (ft/fpt-delete (car half) 999999))
+         (small (erase absent (cdr half) -3963 74 120))
+         (gone (erase (car small) (cdr small) -4000 37 300))
+         (m (cdr small)) (ks (sorted-keys (map-keys m) nil)) (cursor (rg/mix-pk (nth 9 ks)))
+         (after (w/keep (lambda ((pk i64)) -> bool (> (mk-int (rg/mix-pk pk)) (mk-int cursor))) ks))
+         (p (pref-of (car ks) 2))
+         (in-p (w/keep (lambda ((pk i64)) -> bool (in-pref p pk)) ks))
+         (ma (cdr a)) (ksa (sorted-keys (map-keys ma) nil)) (deep (rg/mix-pk (nth 100 ksa)))
+         (after-a (w/keep (lambda ((pk i64)) -> bool (> (mk-int (rg/mix-pk pk)) (mk-int deep))) ksa))
+         (pa (pref-of (nth 150 ksa) 1))
+         (in-pa (w/keep (lambda ((pk i64)) -> bool (in-pref pa pk)) ksa))
+         (pa-cursor (rg/mix-pk (nth 3 in-pa)))
+         (in-pa-after (w/keep (lambda ((pk i64)) -> bool (> (mk-int (rg/mix-pk pk)) (mk-int pa-cursor))) in-pa))
+         (bad (ft/make-prefix 8 (rg/mix-pk -4000))))
+    (cat (w/check "B3 deletion stages"
+           (list (summ (ft/fpt-prefix-summary absent (ft/prefix-root)))
+                 (ft/fpt-check-invariants absent) (ft/fptree-node-count (car gone))
+                 (summ (ft/fpt-prefix-summary (car gone) (ft/prefix-root))) (ft/fpt-check-invariants (car gone))
+                 (keys-of (ft/fpt-keys (car a) (ft/prefix-root))))
+           (list (oracle-summ (cdr half) (map-keys (cdr half)) (ft/prefix-root) 0 0 0) t 0 (list 0 0 0) t (list t nil)))
+         (w/holds "B3 split and merge thresholds"
+           (let ((n (threshold-counts)))
+             (and (equal (take-n n 3) (list 64 32 16)) (fx= (nth 3 n) 1) (fx> (nth 4 n) 1)
+                  (fx> (nth 5 n) 1) (fx= (nth 6 n) 1)))
+           (threshold-counts))
+         (w/holds "B3 query tree is multi-level" (fx> (ft/fptree-node-count (car a)) 10) (ft/fptree-node-count (car a)))
+         (w/check "B3 inner-node range and key queries"
+           (list (range (ft/fpt-range-after (car a) (ft/prefix-root) t deep 80))
+                 (range (ft/fpt-range-after (car a) (ft/prefix-root) nil (rg/make-mixedkey 0 0) 90))
+                 (range (ft/fpt-range-after (car a) pa nil (rg/make-mixedkey 0 0) 64))
+                 (range (ft/fpt-range-after (car a) pa t pa-cursor 64))
+                 (keys-of (ft/fpt-keys (car a) pa))
+                 (keys-of (ft/fpt-keys (car a) bad)) (children (car a) bad)
+                 (range (ft/fpt-range-after (car a) bad nil (rg/make-mixedkey 0 0) 4)))
+           (list (oracle-entries ma (take-n after-a 80))
+                 (oracle-entries ma (take-n ksa 90)) (oracle-entries ma in-pa)
+                 (oracle-entries ma in-pa-after) (list nil (oracle-entries ma in-pa)) 1 1 1))
+         (w/check "B3 merged tree and cursors"
+           (list (ft/fpt-check-invariants (car small)) (keys-of (ft/fpt-keys (car small) (ft/prefix-root)))
+                 (range (ft/fpt-range-after (car small) (ft/prefix-root) t cursor 7))
+                 (range (ft/fpt-range-after (car small) (ft/prefix-root) t cursor 1000))
+                 (range (ft/fpt-range-after (car small) p nil (rg/make-mixedkey 0 0) 64))
+                 (range (ft/fpt-range-after (car small) (ft/prefix-root) nil (rg/make-mixedkey 0 0) 0))
+                 (range (ft/fpt-range-after (car small) (ft/prefix-root) nil (rg/make-mixedkey 0 0) -3))
+                 (range (ft/fpt-range-after (car small) (ft/prefix-root) t (rg/make-mixedkey 2147483648 0) 4))
+                 (range (ft/fpt-range-after (car small) (ft/prefix-root) t (rg/make-mixedkey 0 -1) 4)))
+           (list t (list nil (oracle-entries m ks)) (oracle-entries m (take-n after 7))
+                 (oracle-entries m after) (oracle-entries m in-p) 2 2 2 2)))))
+
+;; One cache entry in the model: bytes, time last used, pins.
+(struct Ent (bytes i64) (used i64) (pins i64))
+
+;; The cache model, with no index at all.
+(type Cache (map i64 Ent))
+
+;; Bytes of the entries with pins, or without them.
+(def- cache-sum ((m Cache) (ks (list i64)) (pinned bool) (acc i64)) -> i64
+  (if (null ks) acc
+    (let ((e (get m (car ks))))
+      (cache-sum m (cdr ks) pinned (if (equal pinned (fx> (ent-pins e) 0)) (fx+ acc (ent-bytes e)) acc)))))
+
+;; The unpinned key used longest ago, the smaller key first on a tie, or -1.
+(def- oldest-key ((m Cache) (ks (list i64)) (best i64) (best-used i64)) -> i64
+  (if (null ks) best
+    (let* ((k (car ks)) (e (get m k))
+           (better (and (fx= (ent-pins e) 0)
+                        (or (fx< best 0) (fx< (ent-used e) best-used)
+                            (and (fx= (ent-used e) best-used) (fx< k best))))))
+      (oldest-key m (cdr ks) (if better k best) (if better (ent-used e) best-used)))))
+
+;; Evict by repeated full scans until loose bytes reach the goal.
+(def- shrink ((m Cache) (goal i64) (acc (list i64))) -> (pair Cache (list i64))
+  (if (fx<= (cache-sum m (map-keys m) nil 0) goal) (cons m (reverse acc))
+    (let ((k (oldest-key m (map-keys m) -1 0)))
+      (if (fx< k 0) (cons m (reverse acc)) (shrink (del m k) goal (cons k acc))))))
+
+;; Over the cap, a tenth of it is left free.
+(def- fit-model ((m Cache) (cap i64)) -> (pair Cache (list i64))
+  (if (fx<= (cache-sum m (map-keys m) nil 0) cap) (cons m nil) (shrink m (fx- cap (fx/ cap 10)) nil)))
+
+;; The model's put, including the oversized tile that must not flush its neighbours.
+(def- put-model ((m Cache) (k i64) (bytes i64) (now i64)) -> (pair Cache (list i64))
+  (let* ((old (map-get m k)) (pins (if (null old) 0 (ent-pins old))))
+    (if (and (fx= pins 0) (fx> bytes 1000)) (cons (del m k) (list k))
+      (fit-model (put m k (make-ent bytes now pins)) 1000))))
+
+;; The model's unpin.
+(def- unpin-model ((m Cache) (k i64)) -> (pair Cache (list i64))
+  (let ((old (map-get m k)))
+    (cond ((or (null old) (fx= (ent-pins old) 0)) (cons m nil))
+          ((and (fx= (ent-pins old) 1) (fx> (ent-bytes old) 1000)) (cons (del m k) (list k)))
+          (t (fit-model (put m k (make-ent (ent-bytes old) (ent-used old) (fx- (ent-pins old) 1))) 1000)))))
+
+;; Operations that landed on a live tile, counted from the model before each step. Minimums over
+;; these counts are what keeps the trace from drifting back into operations that all miss.
+(struct Landed (hits i64) (stale i64) (drops i64) (pins i64) (repins i64) (replaces i64)
+                (unpins i64) (big-replaces i64) (big-unpins i64))
+
+;; Both caches, every eviction list so far, and the landed-operation counts.
+(struct Trace (c tc/TileCache) (m Cache) (gone (list (list i64))) (want (list (list i64))) (n Landed))
+
+;; The live key for step i. Its slot walks eight keys at a rate that shares nothing with the
+;; operation cycle, so a tile is usually still there when a hit, pin or drop names it.
+(def- live-key ((i i64)) -> i64
+  (let ((slot (fxmod (fx/ (fx+ (fx* i 53) 23) 7) 8))) (fx+ (fx* slot 1000003) (fxmod slot 3))))
+
+;; Count one step against the entry the model held before it.
+(def- count-step ((n Landed) (op i64) (old (? Ent)) (now i64)) -> Landed
+  (if (null old) n
+    (make-landed
+      (fx+ (landed-hits n) (if (and (fx>= op 5) (fx< op 7) (fx> now (ent-used old))) 1 0))
+      (fx+ (landed-stale n) (if (and (fx>= op 5) (fx< op 7) (fx<= now (ent-used old))) 1 0))
+      (fx+ (landed-drops n) (if (fx= op 9) 1 0))
+      (fx+ (landed-pins n) (if (fx= op 7) 1 0))
+      (fx+ (landed-repins n) (if (and (fx= op 7) (fx> (ent-pins old) 0)) 1 0))
+      (fx+ (landed-replaces n) (if (fx< op 4) 1 0))
+      (fx+ (landed-unpins n) (if (and (fx= op 8) (fx> (ent-pins old) 0)) 1 0))
+      (fx+ (landed-big-replaces n) (if (fx= op 4) 1 0))
+      (fx+ (landed-big-unpins n)
+           (if (and (fx= op 8) (fx= (ent-pins old) 1) (fx> (ent-bytes old) 1000)) 1 0)))))
+
+;; Landed counts as a list, for the minimum check.
+(def- landed-list ((n Landed)) -> (list i64)
+  (list (landed-hits n) (landed-stale n) (landed-drops n) (landed-pins n) (landed-repins n)
+        (landed-replaces n) (landed-unpins n) (landed-big-replaces n) (landed-big-unpins n)))
+
+;; One operation of the generated trace. Times repeat for three operations at a time, so ties
+;; and stale hit times are both common.
+(def- trace-step ((st Trace) (i i64)) -> Trace
+  (let* ((op (fxmod (fx* i 13) 10)) (k (live-key i))
+         (now (fx/ i 3)) (bytes (fx+ 50 (fxmod (fx* i 91) 300))) (m (trace-m st)) (old (map-get m k))
+         (n (count-step (trace-n st) op old now)))
+    (cond ((fx< op 5)
+           (bind ((c tc/TileCache) (gone (list i64))) (tc/cache-put (trace-c st) k (if (fx= op 4) 1500 bytes) now)
+             (let ((r (put-model m k (if (fx= op 4) 1500 bytes) now)))
+               (make-trace c (car r) (cons gone (trace-gone st)) (cons (cdr r) (trace-want st)) n))))
+          ((fx< op 7)
+           (make-trace (tc/cache-hit (trace-c st) k now)
+                       (if (or (null old) (fx<= now (ent-used old))) m (put m k (make-ent (ent-bytes old) now (ent-pins old))))
+                       (trace-gone st) (trace-want st) n))
+          ((fx= op 7)
+           (make-trace (tc/cache-pin (trace-c st) k 700 now)
+                       (put m k (if (null old) (make-ent 700 now 1) (make-ent (ent-bytes old) (ent-used old) (fx+ (ent-pins old) 1))))
+                       (trace-gone st) (trace-want st) n))
+          ((fx= op 8)
+           (bind ((c tc/TileCache) (gone (list i64))) (tc/cache-unpin (trace-c st) k)
+             (let ((r (unpin-model m k)))
+               (make-trace c (car r) (cons gone (trace-gone st)) (cons (cdr r) (trace-want st)) n))))
+          (t (make-trace (tc/cache-drop (trace-c st) k) (del m k) (trace-gone st) (trace-want st) n)))))
+
+;; A fresh trace.
+(def- trace-new () -> Trace (make-trace (tc/cache-new 1000) (map) nil nil (make-landed 0 0 0 0 0 0 0 0 0)))
+
+;; The whole live trace.
+(def- run-trace ((st Trace) (i i64)) -> Trace (if (fx>= i 360) st (run-trace (trace-step st i) (fx+ i 1))))
+
+;; A finished live trace.
+(def- traced () -> Trace (run-trace (trace-new) 0))
+
+;; One wide put, with an occasional pin. The live trace has too few keys to judge the eviction
+;; trie or shard spread on its own, so this run keeps that pressure without hiding a landed hit.
+(def- wide-step ((st Trace) (i i64)) -> Trace
+  (let* ((k (fx+ (fx* i 1000003) (fxmod i 3))) (now (fx/ i 3)) (bytes (fx+ 50 (fxmod (fx* i 91) 300))))
+    (bind ((c tc/TileCache) (gone (list i64))) (tc/cache-put (trace-c st) k bytes now)
+      (let* ((r (put-model (trace-m st) k bytes now)) (m (car r)) (old (map-get m k))
+             (pin (and (fx= (fxmod i 17) 0) (not (null old)))))
+        (make-trace (if pin (tc/cache-pin c k bytes now) c)
+                    (if pin (put m k (make-ent (ent-bytes old) (ent-used old) 1)) m)
+                    (cons gone (trace-gone st)) (cons (cdr r) (trace-want st)) (trace-n st))))))
+
+;; The wide run.
+(def- run-wide ((st Trace) (i i64)) -> Trace (if (fx>= i 180) st (run-wide (wide-step st i) (fx+ i 1))))
+
+;; A finished wide run.
+(def- wide () -> Trace (run-wide (trace-new) 0))
+
+;; The eight live keys and the wide keys, each once.
+(def- live-keys ((slot i64)) -> (list i64)
+  (if (fx>= slot 8) nil (cons (fx+ (fx* slot 1000003) (fxmod slot 3)) (live-keys (fx+ slot 1)))))
+(def- wide-keys ((i i64)) -> (list i64)
+  (if (fx>= i 180) nil (cons (fx+ (fx* i 1000003) (fxmod i 3)) (wide-keys (fx+ i 1)))))
+
+;; What a cache holds, judged key by key over the keys given.
+(def- held-in ((c tc/TileCache) (ks (list i64))) -> any
+  (list (tc/cache-bytes c) (tc/cache-pinned-bytes c) (tc/cache-count c)
+        (w/keep (lambda ((k i64)) -> bool (tc/cache-has? c k)) ks)))
+
+;; What the model holds, in the same form and key order.
+(def- held-model-in ((m Cache) (ks (list i64))) -> any
+  (list (cache-sum m (map-keys m) nil 0) (cache-sum m (map-keys m) t 0) (map-len m)
+        (w/keep (lambda ((k i64)) -> bool (map-has m k)) ks)))
+
+;; State over a few named keys, for the hand-worked cases.
+(def- state ((c tc/TileCache) (ks (list i64))) -> any (held-in c ks))
+
+;; Put a tile and keep only the cache.
+(def- put-c ((c tc/TileCache) (k i64) (bytes i64) (now i64)) -> tc/TileCache
+  (bind ((c1 tc/TileCache) (_gone (list i64))) (tc/cache-put c k bytes now) c1))
+
+;; Hand-worked cache semantics that a generated trace could meet without noticing: a hit that
+;; protects its tile, a stale hit that does not, ties, pins through replacement, and the
+;; oversized replacement and unpin that reject only their own tile.
+(def- cache-cases () -> any
+  (let* ((hit (put-c (put-c (tc/cache-new 1000) 1 400 0) 2 400 1))
+         (stale (put-c (put-c (tc/cache-new 1000) 2 400 3) 1 400 5))
+         (tied (put-c (put-c (tc/cache-new 1000) 9 400 0) 3 400 0))
+         (pinned (tc/cache-pin (tc/cache-pin (put-c (tc/cache-new 1000) 1 100 0) 1 700 1) 1 700 1))
+         (replaced (put-c pinned 1 200 2))
+         (big (put-c (put-c (tc/cache-new 1000) 1 100 0) 2 100 1)))
+    (list (bind ((c tc/TileCache) (gone (list i64))) (tc/cache-put (tc/cache-hit hit 1 10) 3 400 11)
+            (list gone (state c (list 1 2 3))))
+          (bind ((c tc/TileCache) (gone (list i64))) (tc/cache-put (tc/cache-hit stale 1 2) 3 400 7)
+            (list gone (state c (list 1 2 3))))
+          (bind ((c tc/TileCache) (gone (list i64))) (tc/cache-put tied 5 400 0)
+            (list gone (state c (list 3 5 9))))
+          (state pinned (list 1)) (state replaced (list 1))
+          (bind ((c tc/TileCache) (gone (list i64))) (tc/cache-unpin replaced 1)
+            (list gone (state c (list 1))
+                  (bind ((c1 tc/TileCache) (gone1 (list i64))) (tc/cache-unpin (put-c c 1 1500 3) 1)
+                    (list gone1 (state c1 (list 1))))))
+          (bind ((c tc/TileCache) (gone (list i64))) (tc/cache-put big 1 1500 2)
+            (list gone (state c (list 1 2))))
+          (state (tc/cache-drop big 2) (list 1 2)) (state (tc/cache-drop big 99) (list 1 2))
+          (bind ((c tc/TileCache) (gone (list i64))) (tc/cache-put (tc/cache-hit hit 1 72057594037927936) 3 400 2)
+            (list gone (state c (list 1 2 3)))))))
+
+;; One out-of-range field per case, plus an invalid replacement that leaves its tile alone.
+(def- cache-refusals () -> any
+  (let ((empty (tc/cache-new 100)) (one (put-c (tc/cache-new 100) 1 10 1)))
+    (w/each (lambda ((x (list i64))) -> any
+              (bind ((c tc/TileCache) (gone (list i64)))
+                (tc/cache-put (if (fx= (nth 3 x) 1) one empty) (car x) (nth 1 x) (nth 2 x))
+                (list gone (state c (list 1 2)))))
+            (list (list -1 1 0 0) (list 72057594037927936 1 0 0) (list 1 -1 0 0)
+                  (list 2 4294967296 0 0) (list 1 1 -1 0) (list 2 1 72057594037927936 0)
+                  (list 1 -1 2 1)))))
+
+;; A tile too large for the on-disk size field, offered to a pinned tile. An unpinned one would
+;; be refused as oversized anyway, so only this shape judges the size rule itself.
+(def- huge-bytes () -> any
+  (bind ((c tc/TileCache) (gone (list i64)))
+    (tc/cache-put (tc/cache-pin (put-c (tc/cache-new 1000) 1 10 0) 1 10 0) 1 4294967296 1)
+    (list gone (state c (list 1)))))
+
+;; B4. Live and wide traces against the scanning model, with landed-operation minimums and the
+;; hand-worked cases. Every eviction list is compared, not only the state at the end.
+(def- b4 () -> str
+  (let ((st (traced)) (wd (wide)))
+    (cat (w/check "B4 evictions" (list (reverse (trace-gone st)) (reverse (trace-gone wd)))
+           (list (reverse (trace-want st)) (reverse (trace-want wd))))
+         (w/holds "B4 operations landed"
+           (let ((n (landed-list (trace-n st))))
+             (and (fx>= (nth 0 n) 20) (fx>= (nth 1 n) 10) (fx>= (nth 2 n) 20) (fx>= (nth 3 n) 15)
+                  (fx>= (nth 4 n) 8) (fx>= (nth 5 n) 60) (fx>= (nth 6 n) 20) (fx>= (nth 7 n) 25)
+                  (fx>= (nth 8 n) 5)))
+           (landed-list (trace-n st)))
+         (w/check "B4 cache state and limits"
+           (list (held-in (trace-c st) (live-keys 0)) (held-in (trace-c wd) (wide-keys 0)) (tc/CACHE-SHARDS)
+                 (bind ((c tc/TileCache) (gone (list i64))) (tc/cache-put (tc/cache-new -5) 1 1 0)
+                   (list gone (tc/cache-count c)))
+                 (bind ((c tc/TileCache) (gone (list i64)))
+                   (tc/cache-put (tc/cache-new 100) 72057594037927935 100 72057594037927935)
+                   (list gone (state c (list 72057594037927935))))
+                 (cache-cases) (cache-refusals) (huge-bytes)
+                 (state (tc/cache-pin (tc/cache-new 100) -1 10 0) (list -1))
+                 (bind ((c tc/TileCache) (gone (list i64))) (tc/cache-unpin (tc/cache-new 100) 7)
+                   (list gone (state c (list 7)))))
+           (list (held-model-in (trace-m st) (live-keys 0)) (held-model-in (trace-m wd) (wide-keys 0)) 64
+                 (list (list 1) 0) (list nil (list 100 0 1 (list 72057594037927935)))
+                 (list (list (list 2) (list 800 0 2 (list 1 3))) (list (list 2) (list 800 0 2 (list 1 3)))
+                       (list (list 3) (list 800 0 2 (list 5 9))) (list 0 100 1 (list 1))
+                       (list 0 200 1 (list 1))
+                       (list nil (list 0 200 1 (list 1)) (list (list 1) (list 0 0 0 nil)))
+                       (list (list 1) (list 100 0 1 (list 2))) (list 100 0 1 (list 1))
+                       (list 200 0 2 (list 1 2)) (list (list 1) (list 800 0 2 (list 2 3))))
+                 (list (list (list -1) (list 0 0 0 nil)) (list (list 72057594037927936) (list 0 0 0 nil))
+                       (list (list 1) (list 0 0 0 nil)) (list (list 2) (list 0 0 0 nil))
+                       (list (list 1) (list 0 0 0 nil)) (list (list 2) (list 0 0 0 nil))
+                       (list nil (list 10 0 1 (list 1)))) (list nil (list 0 10 1 (list 1)))
+                 (list 0 0 0 nil) (list nil (list 0 0 0 nil)))))))
+
+;; True when a shard is framed as its format promises: signature, its own number, a record count
+;; that accounts for every byte, and the CRC its trailer carries.
+(def- framed ((x (pair i64 str))) -> bool
+  (let* ((s (cdr x)) (n (len s)))
+    (and (fx>= n 13) (string-eq-at s 0 "TKC1") (fx= (byte s 4) (car x))
+         (fx= n (fx+ 13 (fx* (bytes-u32-at s 5) 20)))
+         (fx= (bytes-u32-at s (fx- n 4)) (bytes-crc32c s 0 (fx- n 4))))))
+
+;; Keys written in a shard's records.
+(def- shard-keys ((s str) (i i64)) -> (list i64)
+  (if (fx>= (fx+ 9 (fx* i 20)) (fx- (len s) 4)) nil
+    (cons (bytes-u56-at s (fx+ 9 (fx* i 20))) (shard-keys s (fx+ i 1)))))
+
+;; The model without some keys.
+(def- without ((m Cache) (ks (list i64))) -> Cache
+  (if (null ks) m (without (del m (car ks)) (cdr ks))))
+
+;; One byte of a shard changed at the end, where its CRC lives.
+(def- flipped ((s str)) -> str
+  (cat (sub s 0 (fx- (len s) 1)) (bytes-byte (fxxor (byte s (fx- (len s) 1)) 1))))
+
+;; True when every shard is framed correctly.
+(def- all-framed ((xs (list (pair i64 str)))) -> bool
+  (or (null xs) (and (framed (car xs)) (all-framed (cdr xs)))))
+
+;; The shard for one tile, and then the empty replacement after the tile goes away.
+(def- empty-shards () -> (list (list (pair i64 str)))
+  (bind ((c tc/TileCache) (_gone (list i64))) (tc/cache-put (tc/cache-new 100) 42 10 1)
+    (bind ((c1 tc/TileCache) (one (list (pair i64 str)))) (tc/cache-dirty c)
+      (bind ((_c2 tc/TileCache) (two (list (pair i64 str)))) (tc/cache-dirty (tc/cache-drop c1 42))
+        (list one two)))))
+
+;; One 20-byte record, framed exactly as the format says.
+(def- record ((k i64) (bytes i64) (used i64) (pins i64)) -> str
+  (let* (((a !strbuf) (strbuf-push-u32! (strbuf-push-u56! (strbuf-new 20) k) bytes))
+         ((b !strbuf) (strbuf-push-u16! (strbuf-push-u56! a used) pins)))
+    (strbuf-to-str b)))
+
+;; A shard with the signature, number byte, count and records given, and always a valid CRC.
+;; Callers break one rule in those arguments, so the trailer never hides it.
+(def- make-shard ((sig str) (num i64) (count i64) (records str)) -> str
+  (let* (((a !strbuf) (strbuf-push-str! (strbuf-new 64) sig))
+         ((b !strbuf) (strbuf-push-u32! (strbuf-push-byte! a num) count))
+         (body (cat (strbuf-to-str b) records))
+         ((tail !strbuf) (strbuf-push-u32! (strbuf-new 4) (bytes-crc32c body 0 (len body)))))
+    (cat body (strbuf-to-str tail))))
+
+;; Load shards alone under a roomy cap, as evictions, rejected numbers and state over small keys.
+(def- load-only ((xs (list (pair i64 str)))) -> any
+  (bind ((c tc/TileCache) (gone (list i64)) (bad (list i64))) (tc/cache-load 100000 xs)
+    (list gone bad (state c (list 0 1 2)))))
+
+;; Shard cases, each breaking one covered rule with valid framing elsewhere. Small keys belong to the
+;; shard of the same number, which is what makes key 1 in shard 0 the wrong-shard case.
+(def- shard-cases () -> (list any)
+  (let ((empty (make-shard "TKC1" 0 0 "")) (one (make-shard "TKC1" 0 1 (record 0 10 1 0))))
+    (w/each load-only
+            (list (list (cons 0 empty)) (list (cons 0 one))
+                  (list (cons 64 (make-shard "TKC1" 64 0 "")))
+                  (list (cons -1 (make-shard "TKC1" 255 0 "")))
+                  (list (cons 0 (make-shard "TKC2" 0 0 "")))
+                  (list (cons 0 (make-shard "TKC1" 1 0 "")))
+                  (list (cons 0 (make-shard "TKC1" 0 1 "")))
+                  (list (cons 0 (make-shard "TKC1" 0 0 (record 0 10 1 0))))
+                  (list (cons 0 (flipped empty)))
+                  (list (cons 0 "TKC1"))
+                  (list (cons 0 (make-shard "TKC1" 0 1 (record 1 10 1 0))))
+                  (list (cons 0 (make-shard "TKC1" 0 2 (cat (record 0 10 1 0) (record 0 12 2 0)))))
+                  (list (cons 0 one) (cons 0 empty))
+                  (list (cons 0 empty) (cons 0 one))
+                  (list (cons 0 (make-shard "TKC1" 0 2 (cat (record 0 10 1 0) (record 1 10 1 0)))))))))
+
+;; Unpin a key n times.
+(def- unpin-n ((c tc/TileCache) (k i64) (n i64)) -> tc/TileCache
+  (if (fx<= n 0) c
+    (bind ((c1 tc/TileCache) (_gone (list i64))) (tc/cache-unpin c k) (unpin-n c1 k (fx- n 1)))))
+
+;; A loaded tile at the on-disk pin limit, pinned once more, then unpinned exactly to zero.
+(def- pin-limit () -> any
+  (bind ((c tc/TileCache) (_gone (list i64)) (_bad (list i64)))
+    (tc/cache-load 1000 (list (cons 0 (make-shard "TKC1" 0 1 (record 0 10 1 65535)))))
+    (bind ((c1 tc/TileCache) (_gone1 (list i64)) (_bad1 (list i64)))
+      (tc/cache-load 1000 (list (cons 0 (make-shard "TKC1" 0 1 (record 0 10 1 65534)))))
+      (list (state (unpin-n (tc/cache-pin c 0 10 2) 0 65535) (list 0))
+            (state (unpin-n (tc/cache-pin c1 0 10 2) 0 65535) (list 0))
+            (bind ((_c2 tc/TileCache) (shards (list (pair i64 str)))) (tc/cache-dirty (tc/cache-pin c1 0 10 2))
+              (shard-records-all (cdr (car shards))))))))
+
+;; Records of one shard string, each as (key bytes used pins).
+(def- shard-records ((s str) (i i64)) -> (list any)
+  (if (fx>= (fx+ 9 (fx* i 20)) (fx- (len s) 4)) nil
+    (cons (list (bytes-u56-at s (fx+ 9 (fx* i 20)))
+                (bytes-u32-at s (fx+ 16 (fx* i 20)))
+                (bytes-u56-at s (fx+ 20 (fx* i 20)))
+                (bytes-u16-at s (fx+ 27 (fx* i 20))))
+          (shard-records s (fx+ i 1)))))
+(def- shard-records-all ((s str)) -> (list any) (shard-records s 0))
+(def- shards-records ((xs (list (pair i64 str)))) -> (list any)
+  (if (null xs) nil (append (shard-records-all (cdr (car xs))) (shards-records (cdr xs)))))
+(def- insert-record ((r (list any)) (ys (list any))) -> (list any)
+  (cond ((null ys) (list r))
+        ((< (car (car ys)) (car r)) (cons (car ys) (insert-record r (cdr ys))))
+        (t (cons r ys))))
+(def- sorted-records ((xs (list any)) (acc (list any))) -> (list any)
+  (if (null xs) acc (sorted-records (cdr xs) (insert-record (car xs) acc))))
+
+;; B5. Shard framing from the wide run, clean and smaller-cap reloads, a damaged CRC and a
+;; repeat among good shards, and then each covered decode rule on its own with a valid CRC.
+(def- b5 () -> str
+  (let* ((st (wide)))
+    (bind ((_clean tc/TileCache) (shards (list (pair i64 str)))) (tc/cache-dirty (trace-c st))
+      (let* ((first (car shards)) (last (nth (fx- (len shards) 1) shards))
+             (broken (append (list (cons (car first) (flipped (cdr first)))) (cdr shards) (list last)))
+             (small (fit-model (trace-m st) 400)) (ks (wide-keys 0)))
+        (cat (w/holds "B5 shard framing"
+               (and (fx>= (len shards) 20) (all-framed shards))
+               shards)
+             (w/check "B5 reloads"
+               (list (bind ((c tc/TileCache) (gone (list i64)) (bad (list i64))) (tc/cache-load 1000 shards)
+                       (list gone bad (held-in c ks)))
+                     (bind ((c tc/TileCache) (gone (list i64)) (bad (list i64))) (tc/cache-load 400 shards)
+                       (list gone bad (held-in c ks)))
+                     (bind ((c tc/TileCache) (gone (list i64)) (bad (list i64))) (tc/cache-load 100000 broken)
+                       (list gone bad (held-in c ks))))
+               (list (list nil nil (held-model-in (trace-m st) ks))
+                     (list (cdr small) nil (held-model-in (car small) ks))
+                     (list nil (list (car first) (car last))
+                           (held-model-in (without (trace-m st) (shard-keys (cdr first) 0)) ks))))
+             (w/check "B5 single-rule shards and pin limit" (list (shard-cases) (pin-limit))
+               (let ((bad0 (list nil (list 0) (list 0 0 0 nil))))
+                 (list (list (list nil nil (list 0 0 0 nil)) (list nil nil (list 10 0 1 (list 0)))
+                             (list nil (list 64) (list 0 0 0 nil)) (list nil (list -1) (list 0 0 0 nil))
+                             bad0 bad0 bad0 bad0 bad0 bad0 bad0 bad0
+                             (list nil (list 0) (list 10 0 1 (list 0)))
+                             (list nil (list 0) (list 0 0 0 nil)) bad0)
+                       (list (list 10 0 1 (list 0)) (list 10 0 1 (list 0)) (list (list 0 10 1 65535))))))
+             (w/holds "B5 empty shard"
+               (let* ((xs (empty-shards)) (one (car xs)) (two (car (cdr xs))))
+                 (and (fx= (len one) 1) (fx= (len two) 1) (fx= (car (car one)) (car (car two)))
+                      (fx= (len (cdr (car one))) 33) (fx= (len (cdr (car two))) 13)
+                      (framed (car one)) (framed (car two))))
+               (empty-shards)))))))
+
+;; B6. Path compression: 70 keys clustered under hi31=5, then one distant half, then its deletion.
+;; Node counts 4, 6, 4 pin the inner splits and the delta-2 root; summaries pin every digest.
+;; Two clusters (5 i) then (6 i) add a page that leaves one compressed subtree for the next.
+(def- b6 () -> str
+  (let* ((a (cluster-base)) (tr0 (car a)) (m0 (cdr a))
+         (far (far-pk))
+         (tr1 (ft/fpt-put tr0 far (dig far 1))) (m1 (put m0 far (dig far 1)))
+         (tr2 (ft/fpt-delete tr1 far)) (m2 (del m1 far))
+         (both (cluster2-insert tr0 m0 0)) (trC (car both)) (mC (cdr both))
+         (ksC (sorted-keys (map-keys mC) nil)) (cursorC (rg/mix-pk (cluster-pk 65)))
+         (afterC (w/keep (lambda ((pk i64)) -> bool (> (mk-int (rg/mix-pk pk)) (mk-int cursorC))) ksC)))
+    (cat (w/check "B6 path compression counts"
+           (list (ft/fptree-node-count tr0) (ft/fptree-node-count tr1) (ft/fptree-node-count tr2))
+           (list 4 6 4))
+         (w/check "B6 summaries and invariants"
+           (list (summ (ft/fpt-prefix-summary tr0 (ft/prefix-root)))
+                 (summ (ft/fpt-prefix-summary tr1 (ft/prefix-root)))
+                 (summ (ft/fpt-prefix-summary tr2 (ft/prefix-root)))
+                 (summ (ft/fpt-prefix-summary tr0 (pref-of (cluster-pk 35) 2)))
+                 (summ (ft/fpt-prefix-summary tr1 (pref-of far 1)))
+                 (ft/fpt-check-invariants tr0) (ft/fpt-check-invariants tr1) (ft/fpt-check-invariants tr2))
+           (list (oracle-summ m0 (map-keys m0) (ft/prefix-root) 0 0 0)
+                 (oracle-summ m1 (map-keys m1) (ft/prefix-root) 0 0 0)
+                 (oracle-summ m2 (map-keys m2) (ft/prefix-root) 0 0 0)
+                 (oracle-summ m0 (map-keys m0) (pref-of (cluster-pk 35) 2) 0 0 0)
+                 (oracle-summ m1 (map-keys m1) (pref-of far 1) 0 0 0)
+                 t t t))
+         (w/check "B6 paging across compressed subtrees"
+           (list (range (ft/fpt-range-after trC (ft/prefix-root) t cursorC 10)) (ft/fpt-check-invariants trC))
+           (list (oracle-entries mC (take-n afterC 10)) t)))))
+
+;; High keys and times helpers: a zoom-bit key above 2^32 with times either side of 2^32.
+(def- high-c3 () -> tc/TileCache
+  (put-c (put-c (put-c (tc/cache-new 300) 4294967306 100 4294967295) 1 100 4294967296) 2 100 4294967297))
+(def- high-gone () -> (list i64)
+  (bind ((c tc/TileCache) (g (list i64))) (tc/cache-put (high-c3) 3 100 4294967298) g))
+(def- high-state () -> any
+  (bind ((c tc/TileCache) (g (list i64))) (tc/cache-put (high-c3) 3 100 4294967298) (state c (list 1 2 3 4294967306))))
+(def- high-recs () -> (list any)
+  (bind ((_c tc/TileCache) (shards (list (pair i64 str)))) (tc/cache-dirty (high-c3)) (sorted-records (shards-records shards) nil)))
+
+;; B7. Saved cache state: keys fall as time rises, one tile pinned twice, every saved field against
+;; the model, then eviction and unpin after reload. B7 also pins the dirty shard list by number.
+(def- b7 () -> str
+  (let* ((c0 (put-c (put-c (put-c (put-c (put-c (tc/cache-new 1000) 10 200 0) 9 200 1)
+                                  8 200 2) 7 200 3) 6 200 4))
+         (c1 (put-c (tc/cache-pin (tc/cache-pin c0 7 200 6) 7 200 6) 5 200 5)))
+    (bind ((_c tc/TileCache) (shards (list (pair i64 str)))) (tc/cache-dirty c1)
+      (let* ((recs (sorted-records (shards-records shards) nil))
+             (want-recs (list (list 5 200 5 0) (list 6 200 4 0) (list 7 200 3 2)
+                              (list 8 200 2 0) (list 9 200 1 0) (list 10 200 0 0))))
+        (cat (w/check "B7 saved fields"
+               recs want-recs)
+             (w/check "B7 dirty shards by number"
+               (w/each (lambda ((x (pair i64 str))) -> i64 (car x)) shards)
+               (list 10 9 8 7 6 5))
+             (w/check "B7 reload eviction and unpin"
+               (bind ((c2 tc/TileCache) (_gone0 (list i64)) (bad (list i64))) (tc/cache-load 1000 shards)
+                 (bind ((c3 tc/TileCache) (gone1 (list i64))) (tc/cache-put c2 11 200 6)
+                   (bind ((c4 tc/TileCache) (gone2 (list i64))) (tc/cache-unpin c3 7)
+                     (bind ((c5 tc/TileCache) (gone3 (list i64))) (tc/cache-unpin c4 7)
+                       (list bad gone1 (state c3 (list 10 11)) gone2 (state c4 (list 7))
+                             gone3 (state c5 (list 7 9 11)))))))
+               (list nil (list 10 9) (list 800 200 5 (list 11)) nil (list 800 200 5 (list 7))
+                     nil (list 1000 0 5 (list 7 11))))
+             (w/check "B7 high keys and times"
+               (list (high-gone) (high-state) (high-recs))
+               (list (list 4294967306 1) (list 200 0 2 (list 2 3))
+                     (list (list 1 100 4294967296 0) (list 2 100 4294967297 0) (list 4294967306 100 4294967295 0)))))))))
+
+
+;; Print every checked case.
+(def xa-cli-main () -> i64 (!io !exec) (w/finish (cat (b1) (b2) (b3) (b4) (b5) (b6) (b7))))

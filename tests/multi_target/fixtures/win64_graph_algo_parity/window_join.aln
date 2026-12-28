@@ -1,0 +1,430 @@
+;;; Window functions, semi-join filters and join planning for win64_graph_algo_parity_test.aln.
+;;; The oracle sorts rows by insertion and answers every window straight from its definition, one
+;;; partition at a time, while the library uses counting scatter, radix argsort and Van Herk blocks.
+;;; Values are small integers, so both summation orders are exact and a difference means a real bug.
+;;; Planner cardinalities are dyadic for the same reason, down to the Bloom threshold itself.
+
+(import algo_show :as w)
+(import dw.exec_window :as ew)
+(import dw.schema :as s)
+(import result :as res)
+
+;; A data set: partition keys, order keys and values, all in original row order.
+(struct Rows (pk (list i64)) (ord (list i64)) (vals (list f64)) (desc bool))
+
+;; Generated rows from i, with keys from the three rules given.
+(def- rows ((n i64) (i i64) (spread i64)) -> Rows
+  (if (fx>= i n) (make-rows nil nil nil nil)
+    (let ((r (rows n (fx+ i 1) spread)))
+      (make-rows (cons (fx- (fx* (fxmod (fx+ (fx* i 37) 3) 7) spread) (fx* 3 spread)) (rows-pk r))
+                 (cons (fx- (fxmod (fx+ (fx* i 53) 7) 11) 5) (rows-ord r))
+                 (cons (f64 (fx- (fxmod (fx+ (fx* i 91) 5) 41) 20)) (rows-vals r)) nil))))
+
+;; Dense keys take the counting path, keys spread over hundreds of millions take the radix path.
+(def- dense () -> Rows (rows 180 0 1))
+(def- sparse () -> Rows (let ((d (rows 140 0 100000000))) (make-rows (rows-pk d) (rows-ord d) (rows-vals d) t)))
+
+;; Partition ids 0 and 2^32 share their low 32 bits, so a low-half-only compare puts them in one partition.
+(def- wide () -> Rows (make-rows (list 4294967296 0 4294967296 0) (list 0 9 1 8) (list 10.0 20.0 30.0 40.0) nil))
+
+;; True when row a sorts no later than row b: partition up, order as asked, original row on a tie.
+(def- no-later ((d Rows) (a i64) (b i64)) -> bool
+  (let ((pa (nth a (rows-pk d))) (pb (nth b (rows-pk d))) (oa (nth a (rows-ord d))) (ob (nth b (rows-ord d))))
+    (cond ((not (fx= pa pb)) (fx< pa pb))
+          ((not (fx= oa ob)) (if (rows-desc d) (fx> oa ob) (fx< oa ob)))
+          (t (fx<= a b)))))
+
+;; Insert one row into a sorted list.
+(def- insert-row ((d Rows) (a i64) (xs (list i64))) -> (list i64)
+  (cond ((null xs) (list a))
+        ((no-later d a (car xs)) (cons a xs))
+        (t (cons (car xs) (insert-row d a (cdr xs))))))
+
+;; Rows i sorted, by insertion.
+(def- sorted ((d Rows) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i (len (rows-pk d))) acc (sorted d (fx+ i 1) (insert-row d i acc))))
+
+;; Split a sorted permutation into partitions of equal key.
+(def- slices ((d Rows) (perm (list i64)) (cur (list i64))) -> (list (list i64))
+  (cond ((null perm) (if (null cur) nil (list (reverse cur))))
+        ((or (null cur) (fx= (nth (car perm) (rows-pk d)) (nth (car cur) (rows-pk d))))
+         (slices d (cdr perm) (cons (car perm) cur)))
+        (t (cons (reverse cur) (slices d perm nil)))))
+
+;; Partition starts, with the end included.
+(def- starts ((xs (list (list i64))) (at i64)) -> (list i64)
+  (if (null xs) (list at) (cons at (starts (cdr xs) (fx+ at (len (car xs)))))))
+
+;; A layout as starts, permutation and partition count, or its error.
+(def- layout ((d Rows)) -> any
+  (match (ew/dw-win-partition-order (i64-vec-from-list (rows-pk d)) (i64-vec-from-list (rows-ord d)) (rows-desc d))
+    ((res/Ok l) (list (ew/dwwinlayout-starts l) (ew/dwwinlayout-perm l) (ew/dwwinlayout-n-parts l)))
+    ((res/Err e) (err e))))
+
+;; The oracle layout in the same form.
+(def- oracle-layout ((d Rows)) -> any
+  (let* ((p (sorted d 0 nil)) (xs (slices d p nil)))
+    (list (i64-vec-from-list (starts xs 0)) (i64-vec-from-list p) (len xs))))
+
+;; An error as text. Only invalid arguments are expected here, so anything else stays visible.
+(def- err ((e s/DwErr)) -> str
+  (match e ((s/DwErrInvalidArg m) m) (_ "another error")))
+
+;; The library layout itself, for the window calls.
+(def- lay ((d Rows)) -> ew/DwWinLayout
+  (w/must (ew/dw-win-partition-order (i64-vec-from-list (rows-pk d)) (i64-vec-from-list (rows-ord d)) (rows-desc d))))
+
+;; C1. Both layout paths, a descending order with ties, and the empty, single and all-equal edges.
+(def- c1 () -> str
+  (let ((sets (list (dense) (sparse) (wide) (let ((d (rows 90 0 1))) (make-rows (rows-pk d) (rows-ord d) (rows-vals d) t)) (make-rows nil nil nil nil)
+                    (make-rows (list 5) (list -2) (list 1.0) nil)
+                    (make-rows (list 5 5 5 5) (list 2 2 2 2) (list 1.0 2.0 3.0 4.0) t)
+                    (make-rows (list 262143 0 262143 0) (list 1 2 0 3) (list 1.0 2.0 3.0 4.0) nil)
+                    (make-rows (list 262144 0 262144 0) (list 1 2 0 3) (list 1.0 2.0 3.0 4.0) nil))))
+    (cat (w/check "C1 layouts" (w/each layout sets) (w/each oracle-layout sets))
+         (w/check "C1 layout refusal"
+           (match (ew/dw-win-partition-order (i64-vec-from-list (list 1 2)) (i64-vec-from-list (list 1)) nil)
+             ((res/Ok _) "accepted") ((res/Err e) (err e)))
+           "window partition and order vectors have different lengths"))))
+
+;; Values of a window keyed by row, built one partition at a time.
+(def- by-row-i64 ((xs (list (list i64))) (f (fn ((list i64) i64) i64)) (acc (map i64 i64))) -> (map i64 i64)
+  (if (null xs) acc (by-row-i64 (cdr xs) f (slice-i64 (car xs) 0 f acc))))
+
+;; One partition of an integer window.
+(def- slice-i64 ((xs (list i64)) (i i64) (f (fn ((list i64) i64) i64)) (acc (map i64 i64))) -> (map i64 i64)
+  (if (fx>= i (len xs)) acc (slice-i64 xs (fx+ i 1) f (put acc (nth i xs) (funcall f xs i)))))
+
+;; The same for floats.
+(def- by-row-f64 ((xs (list (list i64))) (f (fn ((list i64) i64) f64)) (acc (map i64 f64))) -> (map i64 f64)
+  (if (null xs) acc (by-row-f64 (cdr xs) f (slice-f64 (car xs) 0 f acc))))
+
+;; One partition of a float window.
+(def- slice-f64 ((xs (list i64)) (i i64) (f (fn ((list i64) i64) f64)) (acc (map i64 f64))) -> (map i64 f64)
+  (if (fx>= i (len xs)) acc (slice-f64 xs (fx+ i 1) f (put acc (nth i xs) (funcall f xs i)))))
+
+;; Row ids from i to n - 1.
+(def- ids ((i i64) (n i64)) -> (list i64) (if (fx>= i n) nil (cons i (ids (fx+ i 1) n))))
+
+;; An oracle integer window in original row order.
+(def- oracle-i64 ((d Rows) (f (fn ((list i64) i64) i64))) -> i64-vec
+  (let ((m (by-row-i64 (slices d (sorted d 0 nil) nil) f (map))))
+    (i64-vec-from-list (w/each (lambda ((i i64)) -> i64 (get m i)) (ids 0 (len (rows-pk d)))))))
+
+;; An oracle float window in original row order.
+(def- oracle-f64 ((d Rows) (f (fn ((list i64) i64) f64))) -> f64-vec
+  (let ((m (by-row-f64 (slices d (sorted d 0 nil) nil) f (map))))
+    (f64-vec-from-list (w/each (lambda ((i i64)) -> f64 (get m i)) (ids 0 (len (rows-pk d)))))))
+
+;; Order keys of a partition's first i rows.
+(def- ords-before ((d Rows) (xs (list i64)) (i i64)) -> (list i64)
+  (if (fx<= i 0) nil (cons (nth (car xs) (rows-ord d)) (ords-before d (cdr xs) (fx- i 1)))))
+
+;; How many distinct values a list has.
+(def- distinct ((xs (list i64)) (seen (list i64))) -> i64
+  (cond ((null xs) (len seen))
+        ((member (car xs) seen) (distinct (cdr xs) seen))
+        (t (distinct (cdr xs) (cons (car xs) seen)))))
+
+;; Rank from its definition: one, plus the rows before the first tie.
+(def- rank-of ((d Rows) (xs (list i64)) (i i64)) -> i64
+  (fx+ 1 (len (w/keep (lambda ((o i64)) -> bool (not (fx= o (nth (nth i xs) (rows-ord d))))) (ords-before d xs i)))))
+
+;; Dense rank: one, plus the distinct order keys before this row that aren't its own.
+(def- dense-of ((d Rows) (xs (list i64)) (i i64)) -> i64
+  (fx+ 1 (distinct (w/keep (lambda ((o i64)) -> bool (not (fx= o (nth (nth i xs) (rows-ord d))))) (ords-before d xs i)) nil)))
+
+;; A result vector, or its error.
+(def- result-i64 ((r (res/Result i64-vec s/DwErr))) -> any
+  (match r ((res/Ok v) v) ((res/Err e) (err e))))
+(def- result-f64 ((r (res/Result f64-vec s/DwErr))) -> any
+  (match r ((res/Ok v) v) ((res/Err e) (err e))))
+
+;; All three rankings of one data set, from the library.
+(def- ranks ((d Rows)) -> any
+  (let ((l (lay d)) (o (i64-vec-from-list (rows-ord d))))
+    (list (ew/dw-win-row-number l) (result-i64 (ew/dw-win-rank l o)) (result-i64 (ew/dw-win-dense-rank l o)))))
+
+;; The same from the definitions.
+(def- oracle-ranks ((d Rows)) -> any
+  (list (oracle-i64 d (lambda ((_xs (list i64)) (i i64)) -> i64 (fx+ i 1)))
+        (oracle-i64 d (lambda ((xs (list i64)) (i i64)) -> i64 (rank-of d xs i)))
+        (oracle-i64 d (lambda ((xs (list i64)) (i i64)) -> i64 (dense-of d xs i)))))
+
+;; C2. Row number, rank and dense rank where ties are everywhere, plus the length refusals.
+(def- c2 () -> str
+  (let ((l (lay (dense))))
+    (cat (w/check "C2 rankings" (list (ranks (dense)) (ranks (sparse)) (ranks (wide)))
+           (list (oracle-ranks (dense)) (oracle-ranks (sparse)) (oracle-ranks (wide))))
+         (w/check "C2 rank refusals"
+           (list (result-i64 (ew/dw-win-rank l (i64-vec-make 3 0)))
+                 (result-i64 (ew/dw-win-dense-rank l (i64-vec-make 3 0))))
+           (list "dw-win-rank: order vector length mismatch"
+                 "dw-win-dense-rank: order vector length mismatch")))))
+
+;; Sum of values for partition rows a to b - 1, added directly with no subtraction.
+(def- sum-rows ((d Rows) (xs (list i64)) (a i64) (b i64) (acc f64)) -> f64
+  (if (fx>= a b) acc (sum-rows d xs (fx+ a 1) b (f64+ acc (nth (nth a xs) (rows-vals d))))))
+
+;; Moving average from its definition.
+(def- avg-of ((d Rows) (k i64) (xs (list i64)) (i i64)) -> f64
+  (let ((a (if (fx> i k) (fx- i k) 0)))
+    (f64/ (sum-rows d xs a (fx+ i 1) 0.0) (f64 (fx+ (fx- i a) 1)))))
+
+;; Lag or lead from its definition, with the default outside the partition.
+(def- shift-of ((d Rows) (back bool) (off i64) (defv f64) (xs (list i64)) (i i64)) -> f64
+  (let ((j (if back (fx- i off) (fx+ i off))))
+    (if (and (fx>= j 0) (fx< j (len xs))) (nth (nth j xs) (rows-vals d)) defv)))
+
+;; Every float window of one data set. The wide averages cross into the Van Herk path.
+(def- windows ((d Rows)) -> any
+  (let ((l (lay d)) (v (f64-vec-from-list (rows-vals d))))
+    (list (result-f64 (ew/dw-win-running-sum-f64 l v))
+          (result-f64 (ew/dw-win-moving-avg-f64 l v 0)) (result-f64 (ew/dw-win-moving-avg-f64 l v 3))
+          (result-f64 (ew/dw-win-moving-avg-f64 l v 20)) (result-f64 (ew/dw-win-moving-avg-f64 l v 500))
+          (result-f64 (ew/dw-win-lag-f64 l v 2 -99.0)) (result-f64 (ew/dw-win-lead-f64 l v 2 99.0))
+          (result-f64 (ew/dw-win-lag-f64 l v 0 -99.0)) (result-f64 (ew/dw-win-lead-f64 l v 9999 7.0)))))
+
+;; The same windows from their definitions.
+(def- oracle-windows ((d Rows)) -> any
+  (list (oracle-f64 d (lambda ((xs (list i64)) (i i64)) -> f64 (sum-rows d xs 0 (fx+ i 1) 0.0)))
+        (oracle-f64 d (lambda ((xs (list i64)) (i i64)) -> f64 (avg-of d 0 xs i)))
+        (oracle-f64 d (lambda ((xs (list i64)) (i i64)) -> f64 (avg-of d 3 xs i)))
+        (oracle-f64 d (lambda ((xs (list i64)) (i i64)) -> f64 (avg-of d 20 xs i)))
+        (oracle-f64 d (lambda ((xs (list i64)) (i i64)) -> f64 (avg-of d 500 xs i)))
+        (oracle-f64 d (lambda ((xs (list i64)) (i i64)) -> f64 (shift-of d t 2 -99.0 xs i)))
+        (oracle-f64 d (lambda ((xs (list i64)) (i i64)) -> f64 (shift-of d nil 2 99.0 xs i)))
+        (oracle-f64 d (lambda ((xs (list i64)) (i i64)) -> f64 (shift-of d t 0 -99.0 xs i)))
+        (oracle-f64 d (lambda ((xs (list i64)) (i i64)) -> f64 (shift-of d nil 9999 7.0 xs i)))))
+
+;; One long partition whose rows arrive out of order, or a straight one for the infinity.
+(def- long-rows ((n i64) (i i64) (hot bool)) -> Rows
+  (if (fx>= i n) (make-rows nil nil nil nil)
+    (let ((r (long-rows n (fx+ i 1) hot)))
+      (make-rows (cons 0 (rows-pk r))
+                 (cons (if hot i (fxmod (fx* i 37) n)) (rows-ord r))
+                 (cons (if (and hot (fx= i 0)) (f64/ 1.0 0.0)
+                         (f64 (fx- (fxmod (fx+ (fx* i 91) 5) 41) 20))) (rows-vals r)) nil))))
+
+;; C3. Running sums, direct and Van Herk averages, lags and leads, and the refusals. The
+;; 50-row partition at k = 20 reaches the second block end with a preceding suffix in play,
+;; which shorter partitions never do, and the infinity leaves a 30-row Van Herk window.
+(def- c3 () -> str
+  (let* ((d (dense)) (l (lay d)) (v (f64-vec-from-list (rows-vals d))) (long (long-rows 50 0 nil))
+         (hot (long-rows 30 0 t)))
+    (cat (w/check "C3 float windows" (list (windows d) (windows (sparse)) (windows long) (windows (wide)))
+           (list (oracle-windows d) (oracle-windows (sparse)) (oracle-windows long) (oracle-windows (wide))))
+         (w/check "C3 infinity and refusals"
+           (list (result-f64 (ew/dw-win-moving-avg-f64 (lay hot) (f64-vec-from-list (rows-vals hot)) 17))
+                 (result-f64 (ew/dw-win-moving-avg-f64 (lay hot) (f64-vec-from-list (rows-vals hot)) 1))
+                 (result-f64 (ew/dw-win-moving-avg-f64 l v -1))
+                 (result-f64 (ew/dw-win-moving-avg-f64 l (f64-vec-make 2 0.0) 3))
+                 (result-f64 (ew/dw-win-running-sum-f64 l (f64-vec-make 2 0.0)))
+                 (result-f64 (ew/dw-win-lag-f64 l v -1 0.0)) (result-f64 (ew/dw-win-lead-f64 l v -1 0.0))
+                 (result-f64 (ew/dw-win-lag-f64 l (f64-vec-make 2 0.0) 1 0.0))
+                 (result-f64 (ew/dw-win-lead-f64 l (f64-vec-make 2 0.0) 1 0.0)))
+           (list (oracle-f64 hot (lambda ((xs (list i64)) (i i64)) -> f64 (avg-of hot 17 xs i)))
+                 (oracle-f64 hot (lambda ((xs (list i64)) (i i64)) -> f64 (avg-of hot 1 xs i)))
+                 "dw-win-moving-avg-f64: k-preceding must be >= 0"
+                 "dw-win-moving-avg-f64: value vector length mismatch"
+                 "dw-win-running-sum-f64: value vector length mismatch"
+                 "dw-win-lag-f64: offset must be >= 0" "dw-win-lead-f64: offset must be >= 0"
+                 "dw-win-lag-f64: length mismatch" "dw-win-lead-f64: length mismatch")))))
+
+;; Keys from one rule, with repeats and both signs.
+(def- keys ((n i64) (i i64) (step i64) (modulus i64) (shift i64)) -> (list i64)
+  (if (fx>= i n) nil (cons (fx- (fxmod (fx* i step) modulus) shift) (keys n (fx+ i 1) step modulus shift))))
+
+;; A bitset and its selection, or its error.
+(def- bitset ((build (list i64)) (probe (list i64)) (cap i64)) -> any
+  (match (ew/dw-bitset-build-i64 (i64-vec-from-list build) cap)
+    ((res/Ok f) (list (ew/dwbitsetfilter-base f) (ew/dwbitsetfilter-span f) (ew/dwbitsetfilter-bits f)
+                      (ew/dw-bitset-filter-sel-i64 f (i64-vec-from-list probe))))
+    ((res/Err e) (err e))))
+
+;; The smallest and largest of some keys.
+(def- extreme ((xs (list i64)) (best i64) (low bool)) -> i64
+  (cond ((null xs) best)
+        ((if low (fx< (car xs) best) (fx> (car xs) best)) (extreme (cdr xs) (car xs) low))
+        (t (extreme (cdr xs) best low))))
+
+;; Presence bytes from base to the end of the span.
+(def- bits-of ((build (list i64)) (base i64) (i i64) (span i64)) -> (list i64)
+  (if (fx>= i span) nil
+    (cons (if (member (fx+ base i) build) 1 0) (bits-of build base (fx+ i 1) span))))
+
+;; Positions of probe keys that were built, by membership alone.
+(def- selected ((build (list i64)) (probe (list i64)) (i i64)) -> (list i64)
+  (cond ((null probe) nil)
+        ((member (car probe) build) (cons i (selected build (cdr probe) (fx+ i 1))))
+        (t (selected build (cdr probe) (fx+ i 1)))))
+
+;; The oracle bitset.
+(def- oracle-bitset ((build (list i64)) (probe (list i64))) -> any
+  (let* ((base (extreme build (car build) t)) (span (fx+ (fx- (extreme build (car build) nil) base) 1)))
+    (list base span (u8-vec-from-list (bits-of build base 0 span))
+          (i32-vec-from-list (selected build probe 0)))))
+
+;; C4. The exact bitset, byte for byte, at its span boundary and past it.
+(def- c4 () -> str
+  (let ((build (keys 160 0 37 211 100)) (probe (keys 200 0 53 223 110)))
+    (w/check "C4 bitset semi-join"
+      (list (bitset build probe 1024) (bitset (list 0 10) (list -1 0 5 10 11) 11)
+            (bitset nil probe 16) (bitset (list 0 10) probe 10) (bitset build probe 0)
+            (bitset build probe 4194305) (bitset (list 1152921504606846976) probe 16)
+            (bitset (list -1152921504606846976) (list -1 0 5 10 11) 16)
+            (bitset (list 1152921504606846975) (list -1 0 5 10 11) 16)
+            (bitset (list 0 1152921504606846976) (list -1 0 5 10 11) 16))
+      (list (oracle-bitset build probe) (oracle-bitset (list 0 10) (list -1 0 5 10 11))
+            (list 0 0 (u8-vec-from-list nil) (i32-vec-from-list nil))
+            "dw-bitset-build-i64: key span exceeds max-span"
+            "dw-bitset-build-i64: max-span must be in 1..4194304"
+            "dw-bitset-build-i64: max-span must be in 1..4194304"
+            "dw-bitset-build-i64: key outside 61-bit fixnum domain"
+            (list -1152921504606846976 1 (u8-vec-from-list (list 1)) (i32-vec-from-list nil))
+            (list 1152921504606846975 1 (u8-vec-from-list (list 1)) (i32-vec-from-list nil))
+            "dw-bitset-build-i64: key outside 61-bit fixnum domain"))))
+
+;; True when positions rise strictly and stay in range.
+(def- rising ((xs (list i64)) (prev i64) (n i64)) -> bool
+  (or (null xs) (and (fx> (car xs) prev) (fx< (car xs) n) (rising (cdr xs) (car xs) n))))
+
+;; True when every wanted position survived.
+(def- all-in ((want (list i64)) (got (list i64))) -> bool
+  (or (null want) (and (not (null (member (car want) got))) (all-in (cdr want) got))))
+
+;; A Bloom selection as a list.
+(def- bloom-sel ((build (list i64)) (probe (list i64))) -> any
+  (match (ew/dw-bloom-build-i64 (i64-vec-from-list build) 0.01 7)
+    ((res/Err e) (err e))
+    ((res/Ok f) (match (ew/dw-bloom-filter-sel-i64 f (i64-vec-from-list probe))
+                  ((res/Ok v) (list f v)) ((res/Err e) (err e))))))
+
+;; Positions in a selection vector.
+(def- sel-list ((v i32-vec) (i i64)) -> (list i64)
+  (if (fx>= i (i32-vec-len v)) nil (cons (i32-vec-ref v i) (sel-list v (fx+ i 1)))))
+
+;; A Bloom state with the header fields and length given. The valid one has tag 4344909, one
+;; word, one probe, a zero seed and six lanes, and each case below changes one of those.
+(def- bloom-state ((tag i64) (words i64) (probes i64) (s0 i64) (s1 i64) (n i64) (word i64)) -> i64-vec
+  (let* (((a !i64-vec) (i64-vec-set (i64-vec-make n 0) 0 tag))
+         ((b !i64-vec) (i64-vec-set a 1 words)) ((c !i64-vec) (i64-vec-set b 2 probes))
+         ((d !i64-vec) (i64-vec-set c 3 s0)) ((e !i64-vec) (i64-vec-set d 4 s1)))
+    (if (fx> n 5) (i64-vec-set e 5 word) e)))
+
+;; Probe one key against a state, or name its error.
+(def- bloom-probe ((bf i64-vec)) -> any
+  (match (ew/dw-bloom-filter-sel-i64 bf (i64-vec-from-list (list 1)))
+    ((res/Ok v) v) ((res/Err e) (err e))))
+
+;; C5. A Bloom filter may keep a stranger, but it must never lose a member. The whole filter and
+;; selection still go into the transcript, so the hash itself has to agree across targets.
+(def- bloom-header ((f i64-vec)) -> (list i64)
+  (list (i64-vec-ref f 0) (i64-vec-ref f 1) (i64-vec-ref f 2) (i64-vec-ref f 3) (i64-vec-ref f 4)))
+(def- c5 () -> str
+  (let* ((build (keys 300 0 104729 1000003 500000)) (probe (append build (keys 200 0 99991 1000003 500000)))
+         (got (bloom-sel build probe)) (sel (sel-list (car (cdr got)) 0)))
+    (cat (w/check "C5 bloom header"
+           (bloom-header (car got))
+           (list 4344909 90 7 7 0))
+         (w/holds "C5 bloom keeps every member"
+           (and (all-in (ids 0 300) sel) (rising sel -1 500) (fx= (len sel) 302)) got)
+         (w/check "C5 bloom refusals"
+           (list (w/each bloom-probe
+                         (list (bloom-state 4344909 1 1 0 0 6 0)
+                               (bloom-state 4344910 1 1 0 0 6 0)
+                               (bloom-state 4344909 0 1 0 0 5 0)
+                               (bloom-state 4344909 524289 1 0 0 524294 0)
+                               (bloom-state 4344909 1 0 0 0 6 0)
+                               (bloom-state 4344909 1 33 0 0 6 0)
+                               (bloom-state 4344909 1 1 4294967296 0 6 0)
+                               (bloom-state 4344909 1 1 0 4294967296 6 0)
+                               (bloom-state 4344909 1 1 0 0 7 0)
+                               (bloom-state 4344909 1 1 0 0 5 0)
+                               (bloom-state 4344909 1 1 0 0 6 4294967296)
+                               (bloom-state 4344909 1 1 0 0 6 -1)))
+                 (match (ew/dw-bloom-filter-sel-i64 (i64-vec-make 0 0) (i64-vec-make 0 0))
+                   ((res/Ok v) v) ((res/Err e) (err e)))
+                 (w/each (lambda ((fp f64)) -> any
+                           (match (ew/dw-bloom-build-i64 (i64-vec-from-list (list 1)) fp 7)
+                             ((res/Ok _) "accepted") ((res/Err e) (err e))))
+                         (list 0.0 1.0 (f64/ 0.0 0.0) 1e-300)))
+           (let ((bad "bloom: invalid state"))
+             (list (list (i32-vec-from-list nil) bad bad bad bad bad bad bad bad bad
+                         "bloom: invalid word" "bloom: invalid word")
+                   (i32-vec-from-list nil)
+                   (list "bloom: invalid capacity, rate or seed" "bloom: invalid capacity, rate or seed"
+                         "bloom: invalid capacity, rate or seed" "bloom: more than 32 probes required")))))))
+
+;; One planner run as its steps, or its error.
+(def- plan ((rels (list ew/DwCboRel)) (edges (list ew/DwCboEdge))) -> any
+  (match (ew/dw-cbo-plan-joins (s/dw-pvec-from-list rels) (s/dw-pvec-from-list edges))
+    ((res/Err e) (err e))
+    ((res/Ok steps) (w/each (lambda ((i i64)) -> any
+                              (let ((x (pvec-ref steps i)))
+                                (list (ew/dwcbostep-build-id x) (ew/dwcbostep-probe-id x)
+                                      (ew/dwcbostep-est-rows x) (ew/dwcbostep-push-bloom x))))
+                            (ids 0 (pvec-len steps))))))
+
+;; Relation and edge shorthands for the hand-worked plans.
+(def- rel ((id i64) (n i64) (sel f64)) -> ew/DwCboRel (ew/make-dwcborel id (cat "r" (str id)) n sel))
+(def- edge ((a i64) (b i64) (fo f64)) -> ew/DwCboEdge (ew/make-dwcboedge a b fo))
+
+;; C6. Greedy plans worked by hand: a chain landing exactly on the Bloom threshold, a star, a
+;; triangle and a cycle where both edges into a candidate multiply, then the refusals.
+(def- c6 () -> str
+  (cat (w/check "C6 join plans"
+         (list (plan (list (rel 0 1024 0.25) (rel 1 4096 0.5) (rel 2 16384 0.5))
+                     (list (edge 0 1 0.00390625) (edge 1 2 0.0009765625)))
+               (plan (list (rel 0 1048576 1.0) (rel 1 100 1.0) (rel 2 200 1.0) (rel 3 300 1.0))
+                     (list (edge 0 1 0.0009765625) (edge 0 2 0.0009765625) (edge 0 3 0.0009765625)))
+               (plan (list (rel 0 1024 1.0) (rel 1 2048 1.0) (rel 2 8192 1.0))
+                     (list (edge 0 1 0.015625) (edge 1 2 0.015625) (edge 0 2 0.0009765625)))
+               (plan (list (rel 5 128 1.0) (rel 2 1024 0.0078125) (rel 9 64 1.0) (rel 4 512 0.5))
+                     (list (edge 5 2 0.125) (edge 2 9 0.25) (edge 9 4 0.0625) (edge 5 4 0.5)))
+               (plan (list (rel 0 10 1.0) (rel 1 10 1.0)) (list (edge 0 1 2.0)))
+               (plan (list (rel 0 0 1.0) (rel 1 128 1.0)) (list (edge 0 1 0.0078125)))
+               (plan (list (rel 7 10 1.0)) nil) (plan nil nil)
+               (plan (list (rel 0 1000 1.0) (rel 1 10 1.0) (rel 2 20 1.0))
+                     (list (edge 0 1 0.5) (edge 1 2 0.5))))
+         (list (list (list 0 1 2048.0 t) (list 1 2 16384.0 nil))
+               (list (list 1 0 102400.0 t) (list 2 0 20000.0 t) (list 3 0 5859.375 t))
+               (list (list 0 2 8192.0 t) (list 1 0 4096.0 nil))
+               (list (list 2 5 128.0 t) (list 9 2 2048.0 nil) (list 4 9 16384.0 t))
+               (list (list 0 1 200.0 nil)) (list (list 0 1 1.0 t)) nil nil
+               (list (list 1 2 100.0 nil) (list 1 0 50000.0 t))))
+       (w/check "C6 planner refusals"
+         (list (plan (list (rel 0 10 1.0) (rel 1 10 1.0) (rel 2 10 1.0)) (list (edge 0 1 0.5)))
+               (plan (list (rel 0 10 1.0) (rel 0 20 1.0)) nil)
+               (plan (list (rel 0 10 0.0)) nil) (plan (list (rel 0 10 1.5)) nil)
+               (plan (list (rel -1 10 1.0)) nil)
+               (plan (list (rel 0 10 1.0)) (list (edge 0 9 0.5)))
+               (plan (list (rel 0 10 1.0) (rel 1 10 1.0)) (list (edge 0 0 0.5)))
+               (plan (list (rel 0 10 1.0) (rel 1 10 1.0)) (list (edge 0 1 0.0)))
+               (plan (list (rel 0 -10 1.0)) nil)
+               (plan (list (rel 0 10 (f64/ 0.0 0.0))) nil)
+               (plan (list (rel 0 10 (f64/ 1.0 0.0))) nil)
+               (plan (list (rel 0 10 1.0) (rel 1 10 1.0)) (list (edge 9 1 0.5)))
+               (plan (list (rel 0 10 1.0) (rel 1 10 1.0)) (list (edge 0 1 (f64/ 0.0 0.0))))
+               (plan (list (rel 0 10 1.0) (rel 1 10 1.0)) (list (edge 0 1 (f64/ 1.0 0.0))))
+               (plan (list (rel 0 10 1.0) (rel 1 10 1.0)) (list (edge 0 1 -0.5)))
+               (plan (list (rel 0 1000000000000 1.0) (rel 1 1000000000000 1.0)) (list (edge 0 1 1e295))))
+         (list "dw-cbo-plan-joins: disconnected join graph or unknown relation ID"
+               "dw-cbo-plan-joins: invalid or duplicate relation metadata"
+               "dw-cbo-plan-joins: invalid or duplicate relation metadata"
+               "dw-cbo-plan-joins: invalid or duplicate relation metadata"
+               "dw-cbo-plan-joins: invalid or duplicate relation metadata"
+               "dw-cbo-plan-joins: invalid join edge metadata or unknown relation ID"
+               "dw-cbo-plan-joins: invalid join edge metadata or unknown relation ID"
+               "dw-cbo-plan-joins: invalid join edge metadata or unknown relation ID"
+               "dw-cbo-plan-joins: invalid or duplicate relation metadata"
+               "dw-cbo-plan-joins: invalid or duplicate relation metadata"
+               "dw-cbo-plan-joins: invalid or duplicate relation metadata"
+               "dw-cbo-plan-joins: invalid join edge metadata or unknown relation ID"
+               "dw-cbo-plan-joins: invalid join edge metadata or unknown relation ID"
+               "dw-cbo-plan-joins: invalid join edge metadata or unknown relation ID"
+               "dw-cbo-plan-joins: invalid join edge metadata or unknown relation ID"
+               "dw-cbo-plan-joins: estimated join cardinality overflow"))))
+
+;; Print every checked case.
+(def xa-cli-main () -> i64 (!io !exec) (w/finish (cat (c1) (c2) (c3) (c4) (c5) (c6))))
