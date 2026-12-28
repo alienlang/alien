@@ -1162,6 +1162,114 @@
     (same "swish mean" (code-of (x/swish-ln-bwd-dwdb-plan nil nil t w 64 512 8 0)) "ERR_INVALID_ARG")
     (same "swish alignment" (code-of (x/swish-ln-fwd-plan g9 nil nil (cons 4097 (cdr f)) 64 512 0.00001 0.0 2)) "ERR_INVALID_ARG")))
 
+;; Fast TBE width gate and wide threshold parity with the fast reference
+;; leaves: d in [4,256] and d % 4 == 0, plus d % 8 == 0 for half tables,
+;; and wide means d > 128.
+(def- test-tbe-fast-parity () -> bool
+  (let* ((pick (lambda (dt d) -> any (nth 0 (cdr (x/tbe-fwd-plan dt 100 3 d 50 1 nil)))))
+         (kern (lambda (dt d) -> any (nth 1 (cdr (x/tbe-fwd-plan dt 100 3 d 50 1 nil)))))
+         (grid (lambda (dt d) -> any (nth 2 (cdr (x/tbe-fwd-plan dt 100 3 d 50 1 nil)))))
+         (strict (lambda (dt d) -> any (code-of (x/tbe-fwd-plan dt 100 3 d 50 2 nil))))
+         (layout (lambda (d) -> any (code-of (x/tbe-bwd-layout 10000 5000 d))))
+         (upd (lambda (dt d) -> any (nth 6 (x/tbe-bwd-schedule dt d nil nil))))
+         (grid64 (lambda (dt d) -> any (nth 2 (cdr (x/tbe-fwd-plan dt 64 1 d 50 1 nil)))))
+         (gridN (lambda (dt b n d) -> any (nth 2 (cdr (x/tbe-fwd-plan dt b n d 50 1 nil)))))
+         (pickN (lambda (dt b n d) -> any (nth 0 (cdr (x/tbe-fwd-plan dt b n d 50 1 nil)))))
+         (pickM (lambda (dt d m) -> any (nth 0 (cdr (x/tbe-fwd-plan dt 100 3 d 50 m nil)))))
+         (lay (lambda (nnz rows d) -> any (x/tbe-bwd-layout nnz rows d)))
+         (lmsg (lambda (nnz rows d) -> any (let ((r (lay nnz rows d))) (if (c/rt-err-p r) (c/rterr-msg (cdr r)) "ok"))))
+         (lcode (lambda (nnz rows d) -> any (code-of (lay nnz rows d)))))
+    (same "tbe width gate f32"
+          (list (pick 0 0) (pick 0 1) (pick 0 2) (pick 0 3) (pick 0 4) (pick 0 31) (pick 0 32) (pick 0 33)
+                (pick 0 64) (pick 0 124) (pick 0 128) (pick 0 132) (pick 0 256) (pick 0 260) (pick 0 512) (pick 0 1024))
+          (list 0 0 0 0 1 0 1 0 1 1 1 1 1 0 0 0))
+    (same "tbe width gate half"
+          (list (pick 8 4) (pick 8 32) (pick 8 64) (pick 8 124) (pick 8 128) (pick 8 132) (pick 7 32) (pick 7 124))
+          (list 0 1 1 0 1 0 1 0))
+    (same "tbe strict falls back"
+          (list (strict 0 2) (strict 0 33) (strict 0 512) (strict 0 4) (strict 8 4))
+          (list "ok" "ok" "ok" "ok" "ok"))
+    (same "tbe strict pick"
+          (list (pickM 0 2 2) (pickM 0 33 2) (pickM 0 512 2) (pickM 0 19 2) (pickM 0 4 2))
+          (list 0 0 0 0 1))
+    (same "tbe fwd narrow vs wide"
+          (list (kern 0 32) (kern 0 64) (kern 0 124) (kern 0 128) (kern 0 132) (kern 0 256))
+          (list "alien_tbe_fwd_v4" "alien_tbe_fwd_v4" "alien_tbe_fwd_v4" "alien_tbe_fwd_v4"
+                "alien_tbe_fwd_v8" "alien_tbe_fwd_v8"))
+    (same "tbe bwd narrow vs wide"
+          (list (upd 0 32) (upd 0 64) (upd 0 128) (upd 0 132) (upd 0 256))
+          (list "alien_tbe_bwd_update_v4" "alien_tbe_bwd_update_v4" "alien_tbe_bwd_update_v4"
+                "alien_tbe_bwd_update_v8" "alien_tbe_bwd_update_v8"))
+    (same "tbe bwd half wide"
+          (list (upd 8 128) (upd 8 132) (upd 7 128) (upd 7 256))
+          (list "alien_tbe_bwd_update_v4_bf16" "alien_tbe_bwd_update_v8_bf16"
+                "alien_tbe_bwd_update_v4_f16" "alien_tbe_bwd_update_v8_f16"))
+    (same "tbe layout gate"
+          (list (layout 0) (layout 1) (layout 2) (layout 3) (layout 4) (layout 31) (layout 32) (layout 33)
+                (layout 64) (layout 124) (layout 128) (layout 132) (layout 256) (layout 260) (layout 512) (layout 1024))
+          (list "ERR_SHAPE" "ERR_SHAPE" "ERR_SHAPE" "ERR_SHAPE" "ok" "ERR_SHAPE" "ok" "ERR_SHAPE"
+                "ok" "ok" "ok" "ok" "ok" "ERR_SHAPE" "ERR_SHAPE" "ERR_SHAPE"))
+    (same "tbe fault injection"
+          (list (nth 0 (cdr (x/tbe-fwd-plan 0 100 3 64 50 1 t)))
+                (nth 0 (cdr (x/tbe-fwd-plan 9 100 3 64 50 1 nil)))
+                (nth 0 (cdr (x/tbe-fwd-plan 0 0 3 64 50 1 nil)))
+                (nth 0 (cdr (x/tbe-fwd-plan 0 100 0 64 50 1 nil)))
+                (nth 0 (cdr (x/tbe-fwd-plan 0 100 3 64 -1 1 nil)))
+                (nth 0 (cdr (x/tbe-fwd-plan 0 100 3 64 50 0 nil))))
+          (list 0 0 0 0 0 0))
+    (same "tbe exact grid f32"
+          (list (grid64 0 4) (grid64 0 8) (grid64 0 16) (grid64 0 32) (grid64 0 64) (grid64 0 128) (grid64 0 256))
+          (list 1 1 1 2 4 8 8))
+    (same "tbe exact grid half"
+          (list (grid64 8 8) (grid64 8 16) (grid64 8 32) (grid64 8 64) (grid64 8 128) (grid64 8 256) (grid64 7 32) (grid64 7 64))
+          (list 1 1 1 2 4 8 1 2))
+    (same "tbe grid tb300"
+          (list (grid 0 4) (grid 0 8) (grid 0 16) (grid 0 32) (grid 0 64) (grid 0 128) (grid 0 256))
+          (list 2 3 5 10 19 38 38))
+    (same "tbe grid half tb300"
+          (list (grid 8 32) (grid 8 64) (grid 8 128) (grid 8 256))
+          (list 5 10 19 38))
+    (same "tbe grid i32 max"
+          (list (pickN 0 2147483647 8 128) (gridN 0 2147483647 8 128))
+          (list 1 2147483647))
+    (same "tbe grid i32 over"
+          (list (pickN 0 17179869177 1 128) (pickN 0 2147483648 8 128))
+          (list 0 0))
+    (same "tbe grid overflow"
+          (list (pickN 0 4611686018427387904 2 128) (pickN 0 9223372036854775807 2 128) (pickN 0 4294967297 4294967296 128))
+          (list 0 0 0))
+    (same "tbe mode eligible"
+          (list (pickM 0 64 0) (pickM 0 64 1) (pickM 0 64 2))
+          (list 0 1 1))
+    (same "tbe mode ineligible"
+          (list (pickM 0 2 0) (pickM 0 2 1) (pickM 0 2 2) (pickM 0 19 0) (pickM 0 19 1) (pickM 0 19 2)
+                (pickM 0 33 0) (pickM 0 33 1) (pickM 0 33 2) (pickM 0 512 0) (pickM 0 512 1) (pickM 0 512 2))
+          (list 0 0 0 0 0 0 0 0 0 0 0 0))
+    (same "tbe mode grid"
+          (list (nth 2 (cdr (x/tbe-fwd-plan 0 64 1 64 50 1 nil))) (nth 2 (cdr (x/tbe-fwd-plan 0 64 1 64 50 2 nil))))
+          (list 4 4))
+    (same "tbe rows limits"
+          (list (lcode 10000 2147483646 32) (lcode 10000 2147483647 32) (lcode 10000 0 32) (lcode 10000 1 32))
+          (list "ok" "ERR_SHAPE" "ERR_SHAPE" "ok"))
+    (same "tbe nnz limits"
+          (list (lmsg 2147475454 5000 32) (lmsg 2147475455 5000 32) (lcode 0 5000 32) (lcode -1 5000 32))
+          (list "ok" "TBE backward needs width in [4,256] multiple of 4 and rows and nnz in range" "ok" "ERR_SHAPE"))
+    (same "tbe nnz zero offsets"
+          (cdr (lay 0 5000 32))
+          (list 0 256 512 768 1024 1280 2304 2560 2816 1))
+    (same "tbe width msg"
+          (list (lmsg 10000 5000 33) (lmsg 10000 5000 512))
+          (list "TBE backward needs width in [4,256] multiple of 4 and rows and nnz in range" "TBE backward needs width in [4,256] multiple of 4 and rows and nnz in range"))
+    (same "tbe exact offsets"
+          (cdr (lay 10000 5000 32))
+          (list 0 40192 80384 160512 240640 320768 325888 326656 326912 5))
+    (same "tbe offsets nnz 4096"
+          (cdr (lay 4096 5000 32))
+          (list 0 16384 32768 65536 98304 131072 133120 133632 133888 2))
+    (same "tbe offsets nnz 4224"
+          (cdr (lay 4224 5000 32))
+          (list 0 16896 33792 67584 101376 135168 138240 138752 139008 3))))
+
 ;; An HSTU request over 2 batches of 512 tokens in all, with 4 heads of d values, 16 positions and bias kind bm.
 (def- hstu-req ((bwd bool) (dt i64) (d int) (bm i64)) -> x/HstuReq (x/make-hstureq bwd dt 2 512 4 d 16 bm 4 nil t nil (list 4096 8192 12288 16384)))
 
@@ -1535,7 +1643,7 @@
     (test-mig-receive) (test-dyn) (test-dyn-floats) (test-dyn-bounds)
     (test-overflow) (test-poison) (test-boundary) (check-args (arg-cases)) (check-texts (step-cases))
     (all-verbs-written (x/cuda-recsys-ext-verb-names) (append (arg-cases) (step-cases))) (test-wide) (test-registry)
-    (test-blocks sigs) (test-colred sigs) (test-fast sigs) (test-hstu sigs) (test-operands) (test-fp8-desc) (test-activations) (test-ffi sigs)
+    (test-blocks sigs) (test-colred sigs) (test-fast sigs) (test-tbe-fast-parity) (test-hstu sigs) (test-operands) (test-fp8-desc) (test-activations) (test-ffi sigs)
     (print (cat "PASS cuda_recsys_ext_test: " (str (length (x/cuda-recsys-ext-verb-names))) " verbs, " (str (length cases)) " launch cases, "
                 (str (len seen)) " of " (str n) " PTX entries, "
                 (str (limited sigs (map-keys seen))) " of them with a block limit, " (str refused-n) " refusals of a wrong size, "

@@ -287,48 +287,72 @@
                            (list (if odd-bytes "zero-out" "alien_hstu_ff_prep") (nm "fwd")))
                          scratch)))))))))
 
+  ;; Log of lanes per bag: smallest lg in [0,5] with (1 << lg) >= d / 4.
+  ;; Matches rcf-tbe-lg in the fast TBE reference leaves.
+  (def- tbe-lg ((d int)) -> i64
+    (let ((nvec (/ d 4)))
+      (cond ((<= nvec 1) 0) ((<= nvec 2) 1) ((<= nvec 4) 2)
+            ((<= nvec 8) 3) ((<= nvec 16) 4) (t 5))))
+
   ;; Plans warp-per-bag TBE forward as (pick fn grid-x). Half tables use
   ;; their own vectorized kernels; f32 picks v8 once a row is wide enough to
-  ;; fill it, and v4 below that.
+  ;; fill it, and v4 below that. Width gate matches rcf_tbe_shape_ok: d in
+  ;; [4,256] and d % 4 == 0, plus d % 8 == 0 for half tables. Wide means
+  ;; d > 128. Mode matches rt_tbe_fast_select: mode 0 always keeps scalar,
+  ;; modes 1 and 2 use fast when eligible and fall back ineligible shapes
+  ;; to scalar; strict ERR_CUDA only applies when eligible kernels are
+  ;; unavailable, which this planner does not model.
   (def tbe-fwd-plan ((dtype i64) (b int) (n-tables int) (d int) (nnz int)
                      (mode i64) (mock bool)) -> (pair sym any)
-    (let ((eligible (and (not mock) (> b 0) (> n-tables 0) (> d 0)
-                         (<= (* b n-tables) (* 8 (c/i32-max)))
-                         (<= d 1024) (>= nnz 0)
-                         (or (fx= dtype 0) (fx= dtype 7) (fx= dtype 8)))))
+    (let* ((half (or (fx= dtype 7) (fx= dtype 8)))
+           (tb (if (and (> b 0) (> n-tables 0) (<= b (/ (c/i64-max) n-tables))) (* b n-tables) 0))
+           (lg (tbe-lg (if half (/ d 2) d)))
+           (divisor (fxshl 1 (- 8 lg)))
+           (ngx (if (> tb 0) (+ (/ (- tb 1) divisor) 1) 0))
+           (eligible (and (not mock) (> b 0) (> n-tables 0) (> tb 0)
+                          (c/in-range d 4 256) (= (mod d 4) 0)
+                          (or (not half) (= (mod d 8) 0))
+                          (>= nnz 0)
+                          (or (fx= dtype 0) (fx= dtype 7) (fx= dtype 8))
+                          (c/in-range ngx 1 (c/i32-max)))))
       (cond
         ((fx= mode 0) (c/rt-ok (list 0 "" 0)))
-        ((not eligible)
-         (if (fx= mode 2)
-           (c/rt-err "ERR_CUDA" "strict TBE mode: fast kernels unavailable")
-           (c/rt-ok (list 0 "" 0))))
+        ((not eligible) (c/rt-ok (list 0 "" 0)))
         (t (c/rt-ok (list 1
                         (cond ((fx= dtype 8) "alien_tbe_fwd_bf16")
                               ((fx= dtype 7) "alien_tbe_fwd_f16")
-                              ((>= d 32) "alien_tbe_fwd_v8")
+                              ((> d 128) "alien_tbe_fwd_v8")
                               (t "alien_tbe_fwd_v4"))
-                        (c/ceil-div (* b n-tables) 8)))))))
+                        ngx))))))
 
   ;; Lays out the radix-sort scratch for deterministic TBE backward. Every
   ;; region starts 256-byte aligned, gradients are never materialized, and
   ;; the returned list ends with the total byte count the caller allocates.
+  ;; Shape gate matches rcf_tbe_shape_ok and rcf_as_tbe_bwd_plan: d in
+  ;; [4,256] and d % 4 == 0, 0 <= nnz < 2147475455, 1 <= rows < 2147483647.
+  ;; Keys take 4 bytes per position and values 8 bytes per position,
+  ;; tiles hold 2048 positions each, the long-run list grows as
+  ;; ((n / 128) + 1) * 8 bytes and the tail is 256 bytes, matching
+  ;; rcf_as_tbe_bwd_plan exactly with n = nnz or 1 when empty.
   (def tbe-bwd-layout ((nnz int) (rows int) (d int)) -> (pair sym any)
-    (if (not (and (>= nnz 0) (> rows 0) (> d 0)))
-      (c/rt-err "ERR_SHAPE" "TBE backward needs positive rows and dimension")
-      (let* ((keys (* nnz 8))
-             (vals (* nnz 4))
-             (tiles (if (= nnz 0) 1 (c/ceil-div nnz 1024)))
+    (if (not (and (c/in-range nnz 0 2147475454) (c/in-range rows 1 2147483646)
+                  (c/in-range d 4 256) (= (mod d 4) 0)))
+      (c/rt-err "ERR_SHAPE" "TBE backward needs width in [4,256] multiple of 4 and rows and nnz in range")
+      (let* ((n (if (> nnz 0) nnz 1))
+             (keys (* n 4))
+             (vals (* n 8))
+             (tiles (/ (+ n 2047) 2048))
              (o1 (align256 keys))
              (o2 (align256 (+ o1 keys)))
              (o3 (align256 (+ o2 vals)))
              (o4 (align256 (+ o3 vals)))
              (o5 (align256 (+ o4 vals)))
              (o6 (align256 (+ o5 (* tiles 1024))))
-             (o7 (align256 (+ o6 16))))
-        (if (> o7 68719476736)
-          (c/rt-err "ERR_SHAPE" "TBE backward scratch overflow")
-          ;; key-a key-b val-a val-b heads hist long count total tiles
-          (c/rt-ok (list 0 o1 o2 o3 o4 o5 o6 o7 (+ o7 16) tiles))))))
+             (o7 (align256 (+ o6 (* (+ (/ n 128) 1) 8)))))
+        ;; No extra scratch cap: every in-range nnz is accepted, matching
+        ;; rcf_as_tbe_bwd_plan. key-a key-b val-a val-b heads hist long count
+        ;; total tiles.
+        (c/rt-ok (list 0 o1 o2 o3 o4 o5 o6 o7 (+ o7 256) tiles)))))
 
   ;; Rounds an offset up to a 256-byte boundary for scratch layouts.
   (def- align256 ((x int)) -> int (* (c/ceil-div x 256) 256))
@@ -336,10 +360,11 @@
   ;; The ordered backward launch chain. Position owners live in key-b until
   ;; the first scatter, runs of at least 128 sorted positions go to the
   ;; long-run kernel, and stochastic rounding only exists for half tables.
+  ;; Wide means d > 128, matching the forward planner.
   (def tbe-bwd-schedule ((dtype i64) (d int) (sr bool) (empty bool)) -> (list str)
     (if empty
       nil
-      (let* ((wide (if (>= d 32) "v8" "v4"))
+      (let* ((wide (if (> d 128) "v8" "v4"))
              (dt (cond ((fx= dtype 8) "_bf16") ((fx= dtype 7) "_f16") (t "")))
              (sfx (if (and sr (fx> (len dt) 0)) "_sr" "")))
         (list "alien_tbe_bwd_owner" "alien_tbe_bwd_keys" "alien_tbe_rs_hist"

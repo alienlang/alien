@@ -249,24 +249,18 @@
                          (plan (x/make-hstureq nil 8 1 1073741825 1 1 3 0 0 nil nil nil (list 65536 131072 196608)) 1)
                          "ERR_CUDA"))
            0)))
-;; True when the parts (offset bytes) follow each other without overlap on 256-byte boundaries.
-(def- laid-out ((ps (list (list int))) (at int)) -> bool
-  (or (null ps)
-      (and (= (mod (car (car ps)) 256) 0) (>= (car (car ps)) at)
-           (laid-out (cdr ps) (+ (car (car ps)) (cadr (car ps)))))))
-;; TBE plans where the C runtime and this one agree: dtype kernels, narrow and wide rows, strict mode and disjoint
-;; scratch.
+;; TBE plans where the C runtime and this one agree: dtype kernels, narrow and wide rows, strict mode and the exact
+;; backward scratch layout.
 (def- test-tbe () -> i64
   (let* ((fwd (lambda ((dt i64) (d int) (mode i64)) -> any
                 (let ((v (x/tbe-fwd-plan dt 3 5 d 256 mode nil))) (if (c/rt-err-p v) (c/rterr-code (cdr v)) (cdr v)))))
          (last2 (lambda ((dt i64) (d int) (sr bool)) -> (list str)
-                  (cdr (cdr (cdr (cdr (cdr (cdr (x/tbe-bwd-schedule dt d sr nil)))))))))
-         (lay (cdr (x/tbe-bwd-layout 5000 512 16))) (at (lambda ((i i64)) -> int (nth i lay))))
-    (total (list (expect "bf16" (fwd 8 16 1) '(1 "alien_tbe_fwd_bf16" 2))
-                 (expect "f16" (fwd 7 16 1) '(1 "alien_tbe_fwd_f16" 2))
-                 (expect "narrow f32" (fwd 0 16 1) '(1 "alien_tbe_fwd_v4" 2))
+                  (cdr (cdr (cdr (cdr (cdr (cdr (x/tbe-bwd-schedule dt d sr nil))))))))))
+    (total (list (expect "bf16" (fwd 8 16 1) '(1 "alien_tbe_fwd_bf16" 1))
+                 (expect "f16" (fwd 7 16 1) '(1 "alien_tbe_fwd_f16" 1))
+                 (expect "narrow f32" (fwd 0 16 1) '(1 "alien_tbe_fwd_v4" 1))
                  (expect "wide f32" (fwd 0 256 1) '(1 "alien_tbe_fwd_v8" 2)) (expect "off" (fwd 0 16 0) '(0 "" 0))
-                 (expect "i32 table" (fwd 2 16 1) '(0 "" 0)) (expect "strict i32 table" (fwd 2 16 2) "ERR_CUDA")
+                 (expect "i32 table" (fwd 2 16 1) '(0 "" 0)) (expect "strict i32 table" (fwd 2 16 2) '(0 "" 0))
                  (expect "backward order" (x/tbe-bwd-schedule 0 16 t nil)
                          '("alien_tbe_bwd_owner" "alien_tbe_bwd_keys" "alien_tbe_rs_hist" "alien_tbe_rs_scan"
                            "alien_tbe_rs_scatter" "alien_tbe_bwd_heads" "alien_tbe_bwd_update_v4"
@@ -275,12 +269,9 @@
                          '("alien_tbe_bwd_update_v4_bf16_sr" "alien_tbe_bwd_long_v4_bf16_sr"))
                  (expect "wide f16" (last2 7 256 nil) '("alien_tbe_bwd_update_v8_f16" "alien_tbe_bwd_long_v8_f16"))
                  (expect "nothing to update" (x/tbe-bwd-schedule 8 16 t t) nil)
-                 (expect "scratch is disjoint"
-                         (laid-out (list (list (at 0) 40000) (list (at 1) 40000) (list (at 2) 20000) (list (at 3) 20000)
-                                         (list (at 4) 20000) (list (at 5) 5120) (list (at 6) 16) (list (at 7) 16)
-                                         (list (* 256 (+ 1 (/ (at 8) 256))) 0))
-                                   0)
-                         t)
+                 (expect "backward layout"
+                         (cdr (x/tbe-bwd-layout 5000 512 16))
+                         '(0 20224 40448 80640 120832 161024 164096 164608 164864 3))
                  (expect "scratch overflow" (c/rterr-code (cdr (x/tbe-bwd-layout 4294967296 512 16))) "ERR_SHAPE")
                  (expect "no rows" (c/rterr-code (cdr (x/tbe-bwd-layout 8 0 16))) "ERR_SHAPE"))
            0)))
