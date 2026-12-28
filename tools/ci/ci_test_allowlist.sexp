@@ -27,6 +27,7 @@
     ;; Exact strict subsets / developer aliases of targets directly invoked in .github/workflows/multi-target.yml
     (target "test-browser-macos" subset-covered-by:test-browser "Suite of the V18 Mac benchmark runner, run by gate 23 of make test-browser in CI")
     (target "test-lib-fast" subset-covered-by:test-lib "Fast -O2/GC64K subset of full sharded make test-lib invoked in CI")
+    (target "test-media" subset-covered-by:test-lib "Default fast tier partitioned exactly by the media_suites_a, media_wasm_a, media_suites_b, media_wasm_b and media_sdk sections of sharded make test-lib, each under ALIEN_STRICT_CI=1, which requires both pinned wasm runtimes; run_pkg_test.aln fails every dispatch if that mapping drops a part, and MEDIA_TIER=full stays a local target")
     (target "test-mvc-fast" subset-covered-by:test-mvc "Fast -O2 subset of full make test-mvc invoked in CI")
     (target "test-ml-w6" subset-covered-by:test-ml-cpu "Vision benchmark CLI suite run as a prerequisite of make test-ml-cpu in CI")
     (target "test-touch-kit" subset-covered-by:test-touch "Directly invoked as a sub-step of make test-touch in CI")))

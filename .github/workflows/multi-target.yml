@@ -32,10 +32,11 @@
 #                             Valgrind budgets (`--allow-unbudgeted`) + dual-target `@opt-hot` `--fail-on-opt-fallback` gate.
 #   linux-domain-suites       downloads `linux-x64-build`: 22 parallel CPU domain shards covering `test-dw`,
 #                             `test-db`, `test-db-mobile`, `test-web`, `test-mvc`, `test-surface`, `test-browser`,
-#                             `test-game`, `test-media`, `test-audio-rt`, `test-touch`, 5-way sharded `test-ml-cpu`, `test-ml-mobile`,
+#                             `test-game`, `test-audio-rt`, `test-touch`, 5-way sharded `test-ml-cpu`, `test-ml-mobile`,
 #                             `test-ml-*`, `test-moe`, `test-otel*`, `test-pgo`, `test-sanitizers`, `test-tv*` (with
 #                             pinned Lean 4.36.0), `test-multicore`, `test-alienfs*`, `test-os-*`, `test-quick`, and
-#                             6-way sharded `test-lib` (enforced fail-closed by `tools/ci/check_ci_coverage.aln`).
+#                             6-way sharded `test-lib`, whose five `media_*` sections partition `test-media`
+#                             (enforced fail-closed by `tools/ci/check_ci_coverage.aln`).
 #                             Shards are packed by measured duration. Fixed places: `test-db` on 1 (sql.js step),
 #                             `test-touch*` on 7 (JDK 21 check), `test-tv` on 12 (Lean), git-history checks on 13.
 #                             Suites that run extra Lean checks when `lean` is on PATH must stay off shard 12.
@@ -1077,9 +1078,6 @@ jobs:
               echo "::endgroup::"
               ;;
             6)
-              echo "::group::make test-media"
-              if ! make test-media; then FAILED+=("test-media"); fi
-              echo "::endgroup::"
               echo "::group::make test-quick"
               if ! make test-quick QUICK_TEST_JOBS=4; then FAILED+=("test-quick"); fi
               echo "::endgroup::"
@@ -1135,7 +1133,7 @@ jobs:
               ;;
             11)
               echo "::group::make test-lib (shard 4/6)"
-              if ! make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=0 PKG_TEST_ARGS="--shard 4 6"; then FAILED+=("test-lib-4"); fi
+              if ! ALIEN_STRICT_CI=1 make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=0 PKG_TEST_ARGS="--shard 4 6 --exclude audio_rt"; then FAILED+=("test-lib-4"); fi
               echo "::endgroup::"
               ;;
             12)
@@ -1200,27 +1198,27 @@ jobs:
               ;;
             15)
               echo "::group::make test-lib (shard 0/6)"
-              if ! make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=1 PKG_TEST_ARGS="--shard 0 6"; then FAILED+=("test-lib-0"); fi
+              if ! ALIEN_STRICT_CI=1 make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=1 PKG_TEST_ARGS="--shard 0 6 --exclude audio_rt"; then FAILED+=("test-lib-0"); fi
               echo "::endgroup::"
               ;;
             16)
               echo "::group::make test-lib (shard 1/6)"
-              if ! make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=0 PKG_TEST_ARGS="--shard 1 6"; then FAILED+=("test-lib-1"); fi
+              if ! ALIEN_STRICT_CI=1 make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=0 PKG_TEST_ARGS="--shard 1 6 --exclude audio_rt"; then FAILED+=("test-lib-1"); fi
               echo "::endgroup::"
               ;;
             17)
               echo "::group::make test-lib (shard 2/6)"
-              if ! make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=0 PKG_TEST_ARGS="--shard 2 6"; then FAILED+=("test-lib-2"); fi
+              if ! ALIEN_STRICT_CI=1 make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=0 PKG_TEST_ARGS="--shard 2 6 --exclude audio_rt"; then FAILED+=("test-lib-2"); fi
               echo "::endgroup::"
               ;;
             18)
               echo "::group::make test-lib (shard 3/6)"
-              if ! make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=0 PKG_TEST_ARGS="--shard 3 6"; then FAILED+=("test-lib-3"); fi
+              if ! ALIEN_STRICT_CI=1 make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=0 PKG_TEST_ARGS="--shard 3 6 --exclude audio_rt"; then FAILED+=("test-lib-3"); fi
               echo "::endgroup::"
               ;;
             19)
               echo "::group::make test-lib (shard 5/6)"
-              if ! make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=0 PKG_TEST_ARGS="--shard 5 6"; then FAILED+=("test-lib-5"); fi
+              if ! ALIEN_STRICT_CI=1 make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=0 PKG_TEST_ARGS="--shard 5 6 --exclude audio_rt"; then FAILED+=("test-lib-5"); fi
               echo "::endgroup::"
               ;;
             20)
