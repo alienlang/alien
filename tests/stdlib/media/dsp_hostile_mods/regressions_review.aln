@@ -1,0 +1,81 @@
+;;; tests/stdlib/media/dsp_hostile_mods/regressions_review.aln -- C1, H2-H4 and M6-M8 review regression reproducers.
+
+(module dsp_hostile_mods.regressions_review
+  (export reg-c1 reg-h2 reg-h3 reg-h4 reg-m6 reg-m7 reg-m8)
+  (import result :as res)
+  (import num.dsp :as dsp)
+  (import num.dsp_core :as dc)
+  (import num.dsp_spectral :as dsx)
+  (import dsp_hostile_mods.regressions_core :only (is-err val vv near all-near))
+
+  ;; C1: one-frame STFTs whose DCT basis n-out * n_fft/2 exceeds the vector ceiling must return Err, not raise.
+  (def reg-c1 () -> bool
+    (match (dsp/dsp-stft-power (f64-vec-make 1 1.0) 16384 16384)
+      ((res/Ok st) (and (is-err (dsx/dsp-dct2-ortho st 8193)) (is-err (dsx/dsp-mfcc-from-db st 8193))
+                        (match (dsp/dsp-stft-power (f64-vec-make 1 1.0) 1048576 1048576)
+                          ((res/Ok big) (is-err (dsx/dsp-dct2-ortho big 65)))
+                          ((res/Err _) nil))))
+      ((res/Err _) nil)))
+
+  ;; H2: short high-pitched frames (refinement span shorter than a period) keep the exact integer period.
+  (def reg-h2 () -> bool
+    (and (near (val (dsp/dsp-yin-pitch (vv (dsp/dsp-osc-sine 4000.0 48000.0 60 0.0)) 48000.0 3000.0 10000.0 0.1)) 4000.0 0.1)
+         (all-near (vv (dsp/dsp-yin-track (vv (dsp/dsp-osc-sine 500.0 8000.0 200 0.0)) 8000.0 84 42 250.0 2000.0 0.1)) 0 500.0 0.1)))
+
+  ;; H3: subnormal signals give finite RMS, dBFS and SNR (+inf for identical signals).
+  (def reg-h3 () -> bool
+    (let ((one (f64-vec-from-list (list 1.0e-315))) (two (f64-vec-from-list (list 1.0e-315 0.0))))
+      (and (f64= (val (dsp/dsp-rms one)) 1.0e-315)
+           (near (f64/ (val (dsp/dsp-rms two)) 7.0710678118654752e-316) 1.0 1.0e-7)
+           (near (val (dsp/dsp-rms-dbfs two)) -6303.010299956639 1.0e-6)
+           (f64= (val (dsp/dsp-snr-db two two)) (dc/dsp-inf)))))
+
+  ;; H4: a 1e200 tone measures 4000 LU above the unit tone (a -60 dB one 60 LU below; a 1e-200 one is gated out
+  ;; as silence by the -70 LUFS absolute gate), THD is the same at 1e200, 1 and 1e-200, and power spectrograms that
+  ;; overflow f64 return Err instead of Ok frames with Inf.
+  (def reg-h4 () -> bool
+    (let* ((s1 (vv (dsp/dsp-osc-sine 997.0 48000.0 48000 0.0)))
+           (s2 (f64-vec-axpy 0.1 (vv (dsp/dsp-osc-sine 2000.0 48000.0 4096 0.0)) (vv (dsp/dsp-osc-sine 1000.0 48000.0 4096 0.0))))
+           (base (val (dsp/dsp-thd s2 48000.0 1000.0 5))))
+      (and (near (val (dsp/dsp-lufs (f64-vec-scale s1 1.0e200) 48000.0)) (f64+ (val (dsp/dsp-lufs s1 48000.0)) 4000.0) 1.0e-6)
+           (near (val (dsp/dsp-lufs (f64-vec-scale s1 1.0e-3) 48000.0)) (f64- (val (dsp/dsp-lufs s1 48000.0)) 60.0) 1.0e-6)
+           (f64= (val (dsp/dsp-lufs (f64-vec-scale s1 1.0e-200) 48000.0)) (f64- 0.0 (dc/dsp-inf)))
+           (near base 0.1 1.0e-3)
+           (near (val (dsp/dsp-thd (f64-vec-scale s2 1.0e200) 48000.0 1000.0 5)) base 1.0e-9)
+           (near (val (dsp/dsp-thd (f64-vec-scale s2 1.0e-200) 48000.0 1000.0 5)) base 1.0e-9)
+           (is-err (dsp/dsp-stft-power (f64-vec-make 64 1.0e200) 32 16))
+           (is-err (dsp/dsp-mel-spectrogram (f64-vec-make 1000 1.0e200) 48000.0 256 128 40 0.0 24000.0 nil))
+           (is-err (dsp/dsp-mel-spectrogram-par (f64-vec-make 1000 1.0e200) 48000.0 256 128 40 0.0 24000.0 nil 4)))))
+
+  ;; M6: window kind and Kaiser beta are validated before the one-tap shortcut.
+  (def reg-m6 () -> bool
+    (and (is-err (dsp/dsp-window 'bogus 1 (f64 "nan"))) (is-err (dsp/dsp-window 'kaiser 1 (f64 "nan")))
+         (is-err (dsp/dsp-firwin 1 (list 1000.0) 48000.0 'bogus (f64 "nan") t))
+         (not (is-err (dsp/dsp-window 'hann 1 0.0)))))
+
+  ;; M7: Butterworth designs whose poles round onto the unit circle return Err; ordinary designs stay Ok and stable.
+  (def reg-m7 () -> bool
+    (and (is-err (dsp/dsp-butter-sos 2 1.0e-6 48000.0 'lowpass)) (is-err (dsp/dsp-butter-sos 2 23999.999999 48000.0 'lowpass))
+         (match (dsp/dsp-butter-sos 8 1000.0 48000.0 'lowpass) ((res/Ok so) (dsp/dsp-sos-stable-p so)) ((res/Err _) nil))))
+
+  ;; M8: YIN pitch/track scale-invariance at 1e200 and 1e-200, biquad unit-circle stability guard, and RMS compressor 1e160 scaling.
+  (def reg-m8 () -> bool
+    (let* ((s0 (vv (dsp/dsp-osc-sine 440.0 48000.0 4096 0.0)))
+           (p0 (val (dsp/dsp-yin-pitch s0 48000.0 60.0 2000.0 0.1)))
+           (p-big (val (dsp/dsp-yin-pitch (f64-vec-scale s0 1.0e200) 48000.0 60.0 2000.0 0.1)))
+           (p-tiny (val (dsp/dsp-yin-pitch (f64-vec-scale s0 1.0e-200) 48000.0 60.0 2000.0 0.1)))
+           (t-big (vv (dsp/dsp-yin-track (f64-vec-scale s0 1.0e200) 48000.0 2048 1024 60.0 2000.0 0.1)))
+           (c-rms (dsp/dsp-compress (f64-vec-make 64 1.0e160) 48000.0 -18.0 4.0 6.0 5.0 80.0 0.0 'rms)))
+      (and (near p0 440.0 0.5)
+           (f64= p-big p0)
+           (f64= p-tiny p0)
+           (near (f64-vec-ref t-big 0) 440.0 1.0)
+           (is-err (dsp/dsp-biquad-coeffs 'lowpass 48000.0 1.0e-300 0.7071 0.0))
+           (is-err (dsp/dsp-biquad-coeffs 'highpass 48000.0 23999.999999999996 0.7071 0.0))
+           (is-err (dsp/dsp-biquad-coeffs 'lowshelf 48000.0 1.0e-12 1.0e6 -200.0))
+           (match (dsp/dsp-biquad-coeffs 'lowpass 48000.0 1000.0 0.7071 0.0)
+             ((res/Ok c) (match (dsp/dsp-sos-new c) ((res/Ok so) (dsp/dsp-sos-stable-p so)) ((res/Err _) nil)))
+             ((res/Err _) nil))
+           (match c-rms
+             ((res/Ok y) (and (dc/dsp-all-finite-p y) (f64> (f64-vec-ref y 0) 0.0)))
+             ((res/Err _) nil))))))

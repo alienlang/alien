@@ -1,268 +1,27 @@
 ;;; JPEG encoder options, negatives, chunked parity, DQT and DHT tables and exhaustive YCbCr checks.
 
 (module jpeg_enc.cases_wire_mods.api_and_tables
-  (import result :as res)
-  (import image :as img)
-  (import jpeg_enc_geom :as eg)
-  (import jpeg_fdct :as fdct)
-  (import jpeg_enc :as je)
-  (import jpeg_enc.common :as h)
+  (import jpeg_enc.cases_wire_mods.api_tables_opts :as opts)
+  (import jpeg_enc.cases_wire_mods.api_tables_chunked :as chunk)
+  (import jpeg_enc.cases_wire_mods.api_tables_dqt :as dqt)
+  (import jpeg_enc.cases_wire_mods.api_tables_ycc :as ycc)
   (export test-opts-api test-12-negatives test-chunked-parity test-dqt-and-dht-negatives test-strip-ycc-parity test-exhaustive-ycc)
 
-  ;; Test 1: Strict-typed JpegEncOpts API and all 12 negative rejection cells
-  ;; ---------------------------------------------------------------------------
-
   ;; Verifies JpegEncOpts constructor, predicate, accessors, and updaters under --strict-types.
-  (def test-opts-api () -> i64
-    (let* ((d (je/jpeg-enc-default-opts))
-           (c (je/jpeg-enc-opts 82 'y444 nil 12 2097152))
-           (u (je/jpegencopts-with-max-output-bytes
-                (je/jpegencopts-with-restart-interval
-                  (je/jpegencopts-with-optimize-huffman
-                    (je/jpegencopts-with-subsampling
-                      (je/jpegencopts-with-quality d 82)
-                      'y444)
-                    nil)
-                  12)
-                2097152)))
-      (h/chk (je/jpegencopts-p d) "default opts pred")
-      (h/chk (fx= (je/jpegencopts-quality d) 75) "default quality")
-      (h/chk (eq (je/jpegencopts-subsampling d) 'auto) "default subsampling")
-      (h/chk (je/jpegencopts-optimize-huffman d) "default opt")
-      (h/chk (fx= (je/jpegencopts-restart-interval d) 0) "default dri")
-      (h/chk (fx= (je/jpegencopts-max-output-bytes d) 67108864) "default max-out")
-      (h/chk (fx= (je/jpegencopts-quality c) (je/jpegencopts-quality u)) "updater quality")
-      (h/chk (eq (je/jpegencopts-subsampling c) (je/jpegencopts-subsampling u)) "updater sub")
-      (h/chk (eq (je/jpegencopts-optimize-huffman c) (je/jpegencopts-optimize-huffman u)) "updater opt")
-      (h/chk (fx= (je/jpegencopts-restart-interval c) (je/jpegencopts-restart-interval u)) "updater dri")
-      (h/chk (fx= (je/jpegencopts-max-output-bytes c) (je/jpegencopts-max-output-bytes u)) "updater max-out")
-      0))
+  (def test-opts-api () -> i64 (opts/test-opts-api))
 
   ;; Verifies all 12 required negative rejection cells and exact diagnostic strings.
-  (def test-12-negatives () -> i64
-    (let* ((rgb (h/make-rand-img 16 16 3 101))
-           (gray (h/make-rand-img 16 16 1 102))
-           (rgba (match (img/image-make-cs 8 8 4 8 'rgba (u8-vec-make 256 128))
-                   ((res/Ok x) x) ((res/Err e) (error e))))
-           (cmyk (match (img/image-make-cs 8 8 4 8 'cmyk (u8-vec-make 256 128))
-                   ((res/Ok x) x) ((res/Err e) (error e))))
-           (rgb16 (match (img/image-make-cs 8 8 3 16 'rgb (u8-vec-make 384 0))
-                    ((res/Ok x) x) ((res/Err e) (error e))))
-           (hi64 (h/make-rand-img 64 64 3 20261210))
-           (d (je/jpeg-enc-default-opts)))
-      (h/chk-err (je/jpeg-encode rgb 0) "jpeg: quality out of range (1..100)" "neg1 q=0")
-      (h/chk-err (je/jpeg-encode rgb 101) "jpeg: quality out of range (1..100)" "neg2 q=101")
-      (h/chk-err (je/jpeg-encode rgba 75) "jpeg: alpha channel unsupported in JPEG; convert to RGB8 first" "neg3 rgba")
-      (h/chk-err (je/jpeg-encode cmyk 75) "jpeg: unsupported colorspace or channel count" "neg4 cmyk")
-      (h/chk-err (je/jpeg-encode rgb16 75) "jpeg: only 8-bit samples supported" "neg5 16bit")
-      (h/chk-err (je/jpeg-encode-opts gray (je/jpegencopts-with-subsampling d 'y420))
-               "jpeg: subsampling incompatible with image channels" "neg6 gray+y420")
-      (h/chk-err (je/jpeg-encode-opts rgb (je/jpegencopts-with-subsampling d 'gray))
-               "jpeg: subsampling incompatible with image channels" "neg7 rgb+gray")
-      (h/chk-err (je/jpeg-encode-opts rgb (je/jpegencopts-with-subsampling d 'y411))
-               "jpeg: unknown subsampling mode" "neg8 y411")
-      (h/chk-err (je/jpeg-encode-opts rgb (je/jpegencopts-with-restart-interval d -1))
-               "jpeg: restart interval out of range (0..65535)" "neg9 dri=-1")
-      (h/chk-err (je/jpeg-encode-opts rgb (je/jpegencopts-with-restart-interval d 65536))
-               "jpeg: restart interval out of range (0..65535)" "neg10 dri=65536")
-      (h/chk-err (je/jpeg-encode-opts rgb (je/jpegencopts-with-max-output-bytes d 512))
-               "jpeg: max-output-bytes out of range (1024..67108864)" "neg11 cap=512")
-      (h/chk-err (je/jpeg-encode-opts hi64 (je/jpegencopts-with-max-output-bytes (je/jpegencopts-with-quality d 95) 1024))
-               "jpeg: encoded output exceeds max-output-bytes" "neg12 cap-exceeded")
-      0))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Test 2: Chunked vs flat mid-MCU parity (chunk-rows = 5 on 32x24 'y420)
-  ;; ---------------------------------------------------------------------------
-
-  ;; Slices flat u8-vec into row-aligned chunks of crows rows each.
-  (def- slice-chunks-loop ((src u8-vec) (row-b i64) (y i64) (h i64) (crows i64) (acc (list u8-vec))) -> (vec u8-vec)
-    (if (fx>= y h)
-      (apply vec (reverse acc))
-      (let* ((nr (if (fx< (fx- h y) crows) (fx- h y) crows))
-             (nb (fx* nr row-b))
-             (ch (u8-vec-copy (u8-vec-make nb 0) 0 src (fx* y row-b) nb)))
-        (slice-chunks-loop src row-b (fx+ y nr) h crows (cons ch acc)))))
+  (def test-12-negatives () -> i64 (opts/test-12-negatives))
 
   ;; Verifies chunked (chunk-rows=5) vs flat 32x24 'y420 bit-exact output equality in both Huffman modes.
-  (def test-chunked-parity () -> i64
-    (let* ((flat (h/make-rand-img 32 24 3 9991))
-           (chunks (slice-chunks-loop (img/image-bytes flat) (fx* 32 3) 0 24 5 nil))
-           (chunked (match (img/image-make-chunked 32 24 3 8 'rgb chunks 5)
-                      ((res/Ok im) im) ((res/Err e) (error e))))
-           (o-fast (je/jpeg-enc-opts 75 'y420 nil 0 65536))
-           (o-opt (je/jpeg-enc-opts 75 'y420 t 0 65536))
-           (f1 (match (je/jpeg-encode-opts flat o-fast) ((res/Ok s) s) ((res/Err e) (error e))))
-           (c1 (match (je/jpeg-encode-opts chunked o-fast) ((res/Ok s) s) ((res/Err e) (error e))))
-           (f2 (match (je/jpeg-encode-opts flat o-opt) ((res/Ok s) s) ((res/Err e) (error e))))
-           (c2 (match (je/jpeg-encode-opts chunked o-opt) ((res/Ok s) s) ((res/Err e) (error e)))))
-      (h/chk (img/image-chunked-p chunked) "chunked image predicate")
-      (h/chk (equal f1 c1) "chunked vs flat bit-exact fast")
-      (h/chk (equal f2 c2) "chunked vs flat bit-exact opt")
-      0))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Test 3: Figure A.6 64-entry zigzag check, qscale, and DHT negative tests
-  ;; ---------------------------------------------------------------------------
-
-  ;; Builds a 64-entry vector #(1 2 ... 64) for verifying exact Figure A.6 permutation.
-  (def- iota64-vec ((i i64) (acc (list i64))) -> (vec i64)
-    (if (fx>= i 64) (apply vec (reverse acc)) (iota64-vec (fx+ i 1) (cons (fx+ i 1) acc))))
-
-  ;; Independent literal 64-entry ITU-T T.81 Figure A.6 zigzag natural-index + 1 fixture (does NOT call fdct/zz-to-nat-vec).
-  (def- fig-a6-plus1 () -> (vec i64)
-    #(1 2 9 17 10 3 4 11
-      18 25 33 26 19 12 5 6
-      13 20 27 34 41 49 42 35
-      28 21 14 7 8 15 22 29
-      36 43 50 57 58 51 44 37
-      30 23 16 24 31 38 45 52
-      59 60 53 46 39 32 40 47
-      54 61 62 55 48 56 63 64))
-
-  ;; Independent literal 64-entry ITU-T T.81 Annex K.1 luminance Q50 DQT bytes in Figure A.6 zigzag order.
-  (def- annex-k1-luma-q50-zz () -> (vec i64)
-    #(16 11 12 14 12 10 16 14
-      13 14 18 17 16 19 24 40
-      26 24 22 22 24 49 35 37
-      29 40 58 51 61 60 57 51
-      56 55 64 72 92 78 64 68
-      87 69 55 56 80 109 81 87
-      95 98 103 104 103 62 77 113
-      121 112 100 120 92 101 103 99))
-
-  ;; Checks every entry k=0..63 of built DQT matches the independent literal Figure A.6 fixture.
-  (def- chk-fig-a6 ((dqt i64-vec) (want (vec i64)) (k i64)) -> i64
-    (if (fx>= k 64)
-      0
-      (progn
-        (h/chk (fx= (i64-vec-ref dqt k) (vec-ref want k)) (cat "fig A.6 mismatch at k=" (str k)))
-        (chk-fig-a6 dqt want (fx+ k 1)))))
-
-  ;; Finds first DQT (FF DB) marker with table id tq in JPEG bytes s, returning offset of its 64 quant bytes or -1.
-  (def- find-dqt-payload ((s str) (p i64) (n i64) (tq i64)) -> i64
-    (if (fx>= (fx+ p 4) n)
-      -1
-      (let ((mk (byte s (fx+ p 1)))
-            (seg-len (fxor (fxshl (byte s (fx+ p 2)) 8) (byte s (fx+ p 3)))))
-        (cond
-          ((fx= mk 218) -1)
-          ((and (fx= mk 219) (fx>= seg-len 67) (fx= (byte s (fx+ p 4)) tq)) (fx+ p 5))
-          (t (find-dqt-payload s (fx+ p (fx+ 2 seg-len)) n tq))))))
-
-  ;; Verifies the 64 wire bytes at s[off..off+64) match literal vector want.
-  (def- chk-wire-bytes64 ((s str) (off i64) (want (vec i64)) (k i64)) -> i64
-    (if (fx>= k 64)
-      0
-      (progn
-        (h/chk (fx= (byte s (fx+ off k)) (vec-ref want k)) (cat "wire DQT mismatch at k=" (str k)))
-        (chk-wire-bytes64 s off want (fx+ k 1)))))
-
-  ;; Checks jpeg-enc-qscale bounds [1..255] across all base in 1..255 and q in 1..100.
-  (def- chk-qscale-grid ((b i64) (q i64)) -> i64
-    (cond
-      ((fx> b 255) 0)
-      ((fx> q 100) (chk-qscale-grid (fx+ b 1) 1))
-      (t (let ((v (eg/jpeg-enc-qscale b q)))
-           (h/chk (and (fx>= v 1) (fx<= v 255)) "qscale range")
-           (if (fx= q 50) (h/chk (fx= v b) "qscale q=50 identity") 0)
-           (if (fx= q 100) (h/chk (fx= v 1) "qscale q=100 -> 1") 0)
-           (chk-qscale-grid b (fx+ q 1))))))
-
-  ;; Builds an i64-vec from a boxed integer vector.
-  (def- v->i64 ((src (vec i64)) (dst !i64-vec) (i i64) (n i64)) -> i64-vec
-    (if (fx>= i n) dst (v->i64 src (i64-vec-set dst i (vec-ref src i)) (fx+ i 1) n)))
-
-  ;; True iff a HuffTbl Result is Err.
-  (def- is-huff-err ((r (res/Result je/HuffTbl str))) -> bool
-    (match r ((res/Err _) t) ((res/Ok _) nil)))
+  (def test-chunked-parity () -> i64 (chunk/test-chunked-parity))
 
   ;; Verifies Figure A.6 zigzag (independent literal + live emitted Q50 DQT wire bytes), qscale grid, and DHT negatives.
-  (def test-dqt-and-dht-negatives () -> i64
-    (let* ((base (iota64-vec 0 nil))
-           (dqt (je/jpeg-enc-build-dqt base 50))
-           (q50-jpg (match (je/jpeg-encode-opts (h/make-grad-img 16 16 3) (je/jpeg-enc-opts 50 'y420 nil 0 65536))
-                      ((res/Ok s) s) ((res/Err e) (error e))))
-           (dqt-off (find-dqt-payload q50-jpg 2 (len q50-jpg) 0))
-           (b-ok (v->i64 #(0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) (i64-vec-make 17 0) 0 17))
-           (b-2 (v->i64 #(0 0 2 0 0 0 0 0 0 0 0 0 0 0 0 0 0) (i64-vec-make 17 0) 0 17))
-           (b-full (v->i64 #(0 2 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) (i64-vec-make 17 0) 0 17)))
-      (chk-fig-a6 dqt (fig-a6-plus1) 0)
-      (h/chk (fx> dqt-off 0) "Q50 DQT tq=0 marker present")
-      (chk-wire-bytes64 q50-jpg dqt-off (annex-k1-luma-q50-zz) 0)
-      (chk-qscale-grid 1 1)
-      ;; P14 Kraft postcondition negatives
-      (h/chk (not (eg/jpeg-enc-huff-kraft-ok 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)) "kraft sum=0")
-      (h/chk (not (eg/jpeg-enc-huff-kraft-ok 2 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)) "kraft == 65536")
-      (h/chk (not (eg/jpeg-enc-huff-kraft-ok 0 0 0 0 0 0 0 0 256 0 0 0 0 0 0 0)) "kraft b9=256")
-      (h/chk (eg/jpeg-enc-huff-kraft-ok 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) "kraft single symbol")
-      ;; DHT validator negatives: illegal AC symbols 0x10 and 0x0B, illegal DC 12, duplicate, length mismatch, full Kraft
-      (h/chk (is-huff-err (je/jpeg-enc-validate-dht b-ok (v->i64 #(16) (i64-vec-make 1 0) 0 1) t)) "illegal AC 0x10")
-      (h/chk (is-huff-err (je/jpeg-enc-validate-dht b-ok (v->i64 #(11) (i64-vec-make 1 0) 0 1) t)) "illegal AC 0x0B")
-      (h/chk (is-huff-err (je/jpeg-enc-validate-dht b-ok (v->i64 #(12) (i64-vec-make 1 0) 0 1) nil)) "illegal DC 12")
-      (h/chk (is-huff-err (je/jpeg-enc-validate-dht b-2 (v->i64 #(1 1) (i64-vec-make 2 0) 0 2) t)) "dup AC sym")
-      (h/chk (is-huff-err (je/jpeg-enc-validate-dht b-2 (v->i64 #(0) (i64-vec-make 1 0) 0 1) t)) "mismatched huffval len")
-      (h/chk (is-huff-err (je/jpeg-enc-validate-dht b-full (v->i64 #(0 1) (i64-vec-make 2 0) 0 2) nil)) "full kraft all-1s")
-      (h/chk (and (fx= (i64-vec-len (je/jpeg-enc-build-dqt (vec) 75)) 64)
-                (fx= (i64-vec-ref (je/jpeg-enc-build-dqt (vec) 75) 0) 1)) "short base dqt fails closed")
-      0))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Test 4: Exhaustive 256^3 rgb_ycc_convert bounds check
-  ;; ---------------------------------------------------------------------------
-
-  ;; Checks all 256 B values for fixed (r, g) lie strictly in [0, 255].
-  (def- chk-ycc-b ((r i64) (g i64) (b i64)) -> i64
-    (if (fx>= b 256)
-      0
-      (let ((y (fdct/rgb-to-y r g b))
-            (cb (fdct/rgb-to-cb r g b))
-            (cr (fdct/rgb-to-cr r g b)))
-        (if (and (fx>= y 0) (fx<= y 255) (fx>= cb 0) (fx<= cb 255) (fx>= cr 0) (fx<= cr 255))
-          (chk-ycc-b r g (fx+ b 1))
-          (error (cat "ycc out of range at " (str r) "," (str g) "," (str b)))))))
-
-  ;; Exhaustively verifies all 16,777,216 (R, G, B) triples for exact [0..255] bounds and corner values.
-  (def- chk-ycc-rg ((r i64) (g i64)) -> i64
-    (cond
-      ((fx>= r 256) 0)
-      ((fx>= g 256) (chk-ycc-rg (fx+ r 1) 0))
-      (t (progn (chk-ycc-b r g 0) (chk-ycc-rg r (fx+ g 1))))))
-
-  ;; Copies a boxed integer vector of bytes into a u8-vec.
-  (def- v->u8 ((src (vec i64)) (v !u8-vec) (i i64) (n i64)) -> u8-vec
-    (if (fx>= i n) v (v->u8 src (u8-vec-set v i (vec-ref src i)) (fx+ i 1) n)))
-
-  ;; Checks strip YCbCr output at x=0..15 against scalar rgb_ycc_convert with edge clamping at x >= 10.
-  (def- chk-strip-ycc-loop ((src u8-vec) (out u8-vec) (x i64)) -> i64
-    (if (fx>= x 16)
-      0
-      (let* ((sx (if (fx< x 10) x 9))
-             (r (u8-vec-ref src (fx* sx 3)))
-             (g (u8-vec-ref src (fx+ (fx* sx 3) 1)))
-             (b (u8-vec-ref src (fx+ (fx* sx 3) 2))))
-        (h/chk (fx= (u8-vec-ref out x) (fdct/rgb-to-y r g b)) (cat "strip Y mismatch x=" (str x)))
-        (h/chk (fx= (u8-vec-ref out (fx+ 16 x)) (fdct/rgb-to-cb r g b)) (cat "strip Cb mismatch x=" (str x)))
-        (h/chk (fx= (u8-vec-ref out (fx+ 32 x)) (fdct/rgb-to-cr r g b)) (cat "strip Cr mismatch x=" (str x)))
-        (chk-strip-ycc-loop src out (fx+ x 1)))))
+  (def test-dqt-and-dht-negatives () -> i64 (dqt/test-dqt-and-dht-negatives))
 
   ;; Verifies production fdct/rgb-row-to-ycc! strip kernel against scalar rgb_ycc_convert across 10 boundary RGB triples
   ;; plus edge replication out to pad-w=16.
-  (def test-strip-ycc-parity () -> i64
-    (let* ((triples #(0 0 0  255 0 0  0 255 0  0 0 255  255 255 0
-                      0 255 255  255 0 255  255 255 255  128 128 128  220 20 180))
-           (src (v->u8 triples (u8-vec-make 30 0) 0 30))
-           (out (fdct/rgb-row-to-ycc! src 0 10 16 (u8-vec-make 48 0) 0 16 32)))
-      (chk-strip-ycc-loop src out 0)))
+  (def test-strip-ycc-parity () -> i64 (ycc/test-strip-ycc-parity))
 
   ;; Runs the exhaustive 256^3 rgb_ycc_convert test, corner value checks, and production strip YCbCr parity.
-  (def test-exhaustive-ycc () -> i64
-    (h/chk (and (fx= (fdct/rgb-to-y 0 0 0) 0) (fx= (fdct/rgb-to-cb 0 0 0) 128) (fx= (fdct/rgb-to-cr 0 0 0) 128)) "ycc black")
-    (h/chk (and (fx= (fdct/rgb-to-y 255 255 255) 255) (fx= (fdct/rgb-to-cb 255 255 255) 128)
-              (fx= (fdct/rgb-to-cr 255 255 255) 128)) "ycc white")
-    (h/chk (fx= (fdct/rgb-to-cb 0 0 255) 255) "ycc pure blue Cb=255")
-    (h/chk (fx= (fdct/rgb-to-cr 255 0 0) 255) "ycc pure red Cr=255")
-    (h/chk (fx= (fdct/rgb-to-cb 255 255 0) 0) "ycc yellow Cb=0")
-    (h/chk (fx= (fdct/rgb-to-cr 0 255 255) 0) "ycc cyan Cr=0")
-    (test-strip-ycc-parity)
-    (chk-ycc-rg 0 0)))
+  (def test-exhaustive-ycc () -> i64 (ycc/test-exhaustive-ycc)))

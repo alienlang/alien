@@ -1,0 +1,101 @@
+;;; tests/game/e2e_mods/e2e_web_reg_titan.aln -- R6 deadline clock, Titan pointer and SW cache regressions.
+
+(module e2e_mods.e2e_web_reg_titan
+  (export run-r2-web-regressions)
+  (import game_bridge :as b)
+  (import sjson :as j)
+  (import sh :as sh)
+  (import str :as s)
+  (import e2e_mods.e2e_support :only (chk))
+  (import e2e_mods.e2e_web_reg_core :only (run-r2-web-core-and-rollback))
+  (import e2e_mods.e2e_web_reg_no_core :only (no-core-steps))
+
+  ;; Verify the webCore deadline survives a backward Date.now() jump and cancels a never-settling body read.
+  (def- run-r6-deadline-clock-and-cancel ((node-bin str)) -> bool (!io !exec)
+    (let* ((js (cat "import assert from 'node:assert/strict';\n"
+                    "import { readFileSync } from 'node:fs';\n"
+                    "import { loadWebCoreWith } from './ext/game/web/game_share.mjs';\n"
+                    "const wcBytes = readFileSync('build/games/alien_games_web_core.wasm');\n"
+                    "const realNow = Date.now; let instCalled = false, cancels = 0, reads = 0, releases = 0;\n"
+                    "// (a) Wall clock jumps back 1 h during a synchronous compile: monotonic deadline must still expire.\n"
+                    "const wcJump = await loadWebCoreWith({\n"
+                    "  allowNodeFs: false, timeoutMs: 10,\n"
+                    "  fetchFn: async () => ({ ok: true, headers: { get: () => String(wcBytes.byteLength) }, arrayBuffer: async () => wcBytes.buffer.slice(wcBytes.byteOffset, wcBytes.byteOffset + wcBytes.byteLength) }),\n"
+                    "  compileFn: async (b) => { const m = new WebAssembly.Module(b); const t0 = performance.now(); while (performance.now() - t0 < 25) {} const back = realNow() - 3600000; Date.now = () => back; return m; },\n"
+                    "  instantiateFn: async (m, i) => { instCalled = true; return WebAssembly.instantiate(m, i); },\n"
+                    "});\n"
+                    "Date.now = realNow;\n"
+                    "assert.equal(wcJump, null); assert.equal(instCalled, false, 'backward Date.now() jump must never reach instantiate');\n"
+                    "// (b) read() never settles: the deadline timer itself must cancel the active reader.\n"
+                    "const t1 = performance.now();\n"
+                    "const wcHang = await loadWebCoreWith({\n"
+                    "  allowNodeFs: false, timeoutMs: 15,\n"
+                    "  fetchFn: async () => ({ ok: true, headers: { get: () => null }, body: { getReader: () => ({ read: () => { reads++; return new Promise(() => {}); }, cancel: () => { cancels++; return Promise.resolve(); }, releaseLock() { releases++; } }) } }),\n"
+                    "});\n"
+                    "assert.equal(wcHang, null); assert.equal(reads, 1); assert.equal(cancels, 1, 'deadline must cancel the never-settling reader');\n"
+                    "assert.ok(releases >= 1, 'deadline must release reader lock even when read() never settles');\n"
+                    "assert.ok(performance.now() - t1 < 1000, 'hung read must not delay the deadline');\n"
+                    "// (c) Real Node Response whose cancel() never settles must still release body.locked immediately on oversize.\n"
+                    "let stuckCancels = 0;\n"
+                    "const stuckBody = new ReadableStream({ pull(c) { c.enqueue(new Uint8Array(262145)); }, cancel() { stuckCancels++; return new Promise(() => {}); } }, { highWaterMark: 0 });\n"
+                    "const stuckResp = new Response(stuckBody);\n"
+                    "const t2 = performance.now();\n"
+                    "const wcStuck = await loadWebCoreWith({ allowNodeFs: false, timeoutMs: 5000, fetchFn: async () => stuckResp });\n"
+                    "assert.equal(wcStuck, null); assert.equal(stuckCancels, 1); assert.equal(stuckBody.locked, false, 'body lock must release even when cancel() never settles');\n"
+                    "assert.ok(performance.now() - t2 < 1000, 'oversize cancel must return immediately before deadline');\n"
+                    "console.log('OK_R6_DEADLINE');\n"))
+           (r (sh/exec-cmd (list node-bin "--input-type=module" "-e" js) "")))
+      (chk (and (fx= (at r 0) 0) (s/contains (at r 1) "OK_R6_DEADLINE"))
+           (cat "R6 webCore monotonic deadline / reader cancel regression failed: " (at r 2)))
+      t))
+
+  ;; Run Titan Defense HTML pointer handler, SW v10 atomic/scoped cache, and no-Wasm fail-closed checks.
+  (def run-r2-web-regressions ((node-bin str)) -> bool (!io !exec)
+    (run-r2-web-core-and-rollback node-bin)
+    (run-r6-deadline-clock-and-cancel node-bin)
+    (let* ((js1 (cat "import assert from 'node:assert/strict';\n"
+                     "import { readFileSync } from 'node:fs';\n"
+                     "import vm from 'node:vm';\n"
+                     "import { AlienGameHost } from './ext/game/web/alien_game_host.mjs';\n"
+                     "import { AlienAudioRtEngine } from './ext/game/web/game_audio.mjs';\n"
+                     "const tdHtml = readFileSync('build/games-site/titan_defense/index.html', 'utf8');\n"
+                     "const tdScript = tdHtml.match(/<script type=\"module\">([\\s\\S]*?)<\\/script>/)[1].replace(/^\\s*import\\b.*$/gm, '');\n"
+                     "const tdWasm = readFileSync('build/games/titan_defense.wasm');\n"
+                     "const tdEls = new Map(), tdWinEv = new Map(); let tdRaf = null;\n"
+                     "const mkTdEl = () => { const ev = new Map(); return { hidden: true, value: '', textContent: '', dataset: {}, getBoundingClientRect: () => ({ left: 0, top: 0, width: 360, height: 640 }), getContext: () => ({ clearRect(){}, save(){}, restore(){}, scale(){}, beginPath(){}, moveTo(){}, lineTo(){}, closePath(){}, fill(){}, stroke(){}, rect(){}, arc(){}, fillRect(){}, fillText(){}, strokeRect(){}, createLinearGradient: () => ({ addColorStop(){} }) }), addEventListener: (k, f) => ev.set(k, f), querySelectorAll: () => [], _ev: ev }; };\n"
+                     "const tdCanvas = mkTdEl(); tdEls.set('gameCanvas', tdCanvas);\n"
+                     "let tdHostRef = null;\n"
+                     "class TrackHost extends AlienGameHost { constructor(o) { super({ ...o, canvas: null }); tdHostRef = this; } render() {} }\n"
+                     "class FakeStore { async init() {} }\n"
+                     "vm.runInNewContext(tdScript, { AlienGameHost: TrackHost, AlienAudioRtEngine, AlienGameStore: FakeStore, encodeAgmpShareUrl: () => '', decodeAgmpFromLocation: () => null, document: { getElementById: (id) => (tdEls.has(id) ? tdEls.get(id) : (tdEls.set(id, mkTdEl()), tdEls.get(id))), activeElement: null }, window: { location: { href: 'https://t.test/titan_defense/', search: '' }, addEventListener: (k, f) => tdWinEv.set(k, f) }, fetch: async () => ({ ok: true, arrayBuffer: async () => tdWasm.buffer.slice(tdWasm.byteOffset, tdWasm.byteOffset + tdWasm.byteLength) }), performance: { now: () => 1000 }, requestAnimationFrame: (fn) => { tdRaf = fn; }, setTimeout, clearTimeout, Uint8Array, URL, URLSearchParams, navigator: {} });\n"
+                     "for (let i = 0; i < 40 && !tdRaf; i++) await new Promise((r) => setTimeout(r, 5));\n"
+                     "assert.ok(tdHostRef && tdRaf);\n"
+                     "const tdRes0 = tdHostRef.readTelemetry()[4], tdTur0 = tdHostRef.readTelemetry()[7];\n"
+                     "tdCanvas._ev.get('pointerdown')({ clientX: 144, clientY: 258 });\n"
+                     "await tdRaf(1017);\n"
+                     "assert.equal(tdRes0, 60); assert.equal(tdHostRef.readTelemetry()[4], 35);\n"
+                     "assert.equal(tdHostRef.readTelemetry()[7], tdTur0 + 1);\n"
+                     "const swCode = readFileSync('build/games-site/sw.js', 'utf8');\n"
+                     "const evs = {}, deleted = [], written = [], scope = 'https://example.test/games/';\n"
+                     "const fakeSelf = { location: { origin: 'https://example.test' }, registration: { scope }, skipWaiting: async () => {}, clients: { claim: async () => {} }, addEventListener: (k, f) => { evs[k] = f; } };\n"
+                     "const fakeCaches = {\n"
+                     "  open: async () => ({ addAll: async (urls) => { if (urls.some((u) => u.url.includes('web_core'))) throw new Error('404'); written.push(...urls); }, add: async (u) => { written.push(u); } }),\n"
+                     "  keys: async () => ['alien-games-pwa-v9', 'alien-games-pwa-v9::' + scope, 'alien-games-pwa-v10::' + scope, 'alien-games-pwa-v9::https://example.test/other/', 'alien-games-pwa-v10::https://example.test/other/::' + scope, 'other-app-cache'],\n"
+                     "  delete: async (k) => { deleted.push(k); return true; }\n"
+                     "};\n"
+                     "const reqs = []; class FakeReq { constructor(url, o) { this.url = url; reqs.push(o?.cache); } }\n"
+                     "new Function('self', 'caches', 'Request', swCode)(fakeSelf, fakeCaches, FakeReq);\n"
+                     "let pInst; evs.install({ waitUntil: (p) => { pInst = p; } });\n"
+                     "await assert.rejects(pInst, /404/); assert.equal(written.length, 0);\n"
+                     "let pAct; evs.activate({ waitUntil: (p) => { pAct = p; } }); await pAct;\n"
+                     "assert.deepEqual(deleted, ['alien-games-pwa-v9', 'alien-games-pwa-v9::' + scope]);\n"
+                     "assert.ok(reqs.length > 30 && reqs.every((c) => c === 'reload'), 'precache must bypass the HTTP cache');\n"
+                     "console.log('OK_R2_TITAN_SW');\n"))
+           (r1 (sh/exec-cmd (list node-bin "--input-type=module" "-e" js1) ""))
+           (_ (chk (and (fx= (at r1 0) 0) (s/contains (at r1 1) "OK_R2_TITAN_SW"))
+                   (cat "R2 titan/sw regression failed: " (at r1 2))))
+           (r2 (j/jget-str (b/run-steps node-bin (no-core-steps) "games-no-core") "open" "missing"))
+           (_ (chk (equal r2 "[]") (cat "R2 no-wasm fail-closed regression failed: " r2))))
+      (print "[PASS] r2-web-regressions: webCore deadline/Content-Length + no-Wasm fail-closed + u32/10k/fail-restore rollback + radix + Titan turret + SW v10")
+      t))
+)

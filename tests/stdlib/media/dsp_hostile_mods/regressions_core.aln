@@ -1,0 +1,26 @@
+;;; tests/stdlib/media/dsp_hostile_mods/regressions_core.aln -- Shared numeric helpers for DSP regression checks.
+
+(module dsp_hostile_mods.regressions_core
+  (export is-err val vv near all-near)
+  (import result :as res)
+  (import num.dsp_core :as dc)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Review regressions (each check failed on 12a8298bb and passes after its fix)
+  ;; ---------------------------------------------------------------------------
+
+  ;; t iff x is Err.
+  (def (is-err a) ((x (res/Result a str))) -> bool (match x ((res/Ok _) nil) ((res/Err _) t)))
+
+  ;; The Ok scalar, or NaN for Err.
+  (def val ((x (res/Result f64 str))) -> f64 (match x ((res/Ok v) v) ((res/Err _) (f64 "nan"))))
+
+  ;; The Ok vector, or empty for Err.
+  (def vv ((x (res/Result f64-vec str))) -> f64-vec (match x ((res/Ok v) v) ((res/Err _) (f64-vec-make 0 0.0))))
+
+  ;; t iff |a - b| <= tol (nil for NaN).
+  (def near ((a f64) (b f64) (tol f64)) -> bool (not (f64> (dc/dsp-fabs (f64- a b)) tol)))
+
+  ;; t iff every lane of v is within tol of want (and v is non-empty).
+  (def all-near ((v f64-vec) (i i64) (want f64) (tol f64)) -> bool
+    (cond ((fx= (f64-vec-len v) 0) nil) ((fx>= i (f64-vec-len v)) t) ((near (f64-vec-ref v i) want tol) (all-near v (fx+ i 1) want tol)) (t nil))))

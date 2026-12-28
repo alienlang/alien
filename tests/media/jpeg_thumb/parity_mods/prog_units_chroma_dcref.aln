@@ -1,0 +1,123 @@
+;;; tests/media/jpeg_thumb/parity_mods/prog_units_chroma_dcref.aln -- Chroma AC and multi-pass DC-refinement checks.
+
+(module jpeg_thumb.parity_mods.prog_units_chroma_dcref
+  (export build-prog-chroma-ac-420 test-m1c-prog-420-chroma-ac dcref-common-hdr build-prog-dcref-gray test-m1c-prog-dcref-and-skip)
+  (import image :as img)
+  (import jpeg_color :as jcol)
+  (import jpeg_thumb :as jth)
+  (import jpeg_thumb.jpeg_seg_helpers :only (unwrap-ok check-err check-work-err bytes-of rep-str jpg-dqt16 jpg-dht jpg-dht-1 jpg-sof jpg-sos jpg-dri))
+  (import jpeg_thumb.fixtures :only (check-all! run-cases! jpg-stream))
+  (import jpeg_thumb.parity_mods.scaled_and_lenient :only (check-direct-dc8-parity))
+
+  ;; Checks adversarial progressive DC-refinement/skip rejections across (dri sos ent tail msg) rows.
+  (defmacro check-dcref-errs! (lim &rest rows)
+    (let* ((ls `lim#)
+           (go (lambda (self xs)
+                 (if (null xs) nil
+                   (let ((r (car xs)))
+                     (cons `(check-err
+                              (jth/jpeg-decode-scaled
+                                (build-prog-dcref-gray ,(car r) ,(cadr r) ,(at r 2) ,(at r 3)) 8 ,ls)
+                              ,(at r 4))
+                           (self self (cdr xs))))))))
+      `(let ((,ls ,lim)) ,@(go go rows))))
+
+  ;; Builds a 16x16 progressive 4:2:0 JPEG with DC=0, nonzero Y AC, and toggleable strong Cb/Cr k=1..2 AC.
+  (def build-prog-chroma-ac-420 ((with-chroma-ac? bool)) -> str
+    ;; DC table 0: '0' -> cat 0. AC table 0: '0' -> EOB (0x00), '10' -> r=0,sz=4 (0x04).
+    ;; Y AC: 4 blocks of (10 1111 0) = 28 bits + 4 pad 1s -> 0xBD 0x7A 0xF5 0xEF.
+    ;; Cb AC: 10 1111 (+15 at k=1) 10 0000 (-15 at k=2) 0 (EOB) 111 -> 0xBE 0x07.
+    ;; Cr AC: 10 0000 (-15 at k=1) 10 1111 (+15 at k=2) 0 (EOB) 111 -> 0x82 0xF7.
+    (jpg-stream
+      (jpg-dqt16) (jpg-dht-1 0) (jpg-dht 16 '(1 1) '(0 4))
+      (jpg-sof 194 16 16 '(3 1 34 0 2 17 0 3 17 0))
+      (jpg-sos '(3 1 0 2 0 3 0 0 0 0)) (bytes-of '(0))
+      (jpg-sos '(1 1 0 1 63 0)) (bytes-of '(189 122 245 239))
+      (jpg-sos '(1 2 0 1 63 0)) (if with-chroma-ac? (bytes-of '(190 7)) (bytes-of '(127)))
+      (jpg-sos '(1 3 0 1 63 0)) (if with-chroma-ac? (bytes-of '(130 247)) (bytes-of '(127)))))
+
+  ;; Proves nonzero Cb/Cr AC coefficients survive 4:2:0 scale-1/8 decode (2x2 chroma IDCT vs 1x1 Y IDCT).
+  (def test-m1c-prog-420-chroma-ac () -> i64 (!io)
+    (let* ((lim (img/image-default-limits))
+           (j-no (build-prog-chroma-ac-420 nil)) (j-ac (build-prog-chroma-ac-420 t))
+           (im-no (unwrap-ok (jth/jpeg-decode-scaled j-no 8 lim) "420 no-chroma-ac s8"))
+           (im-ac (unwrap-ok (jth/jpeg-decode-scaled j-ac 8 lim) "420 with-chroma-ac s8"))
+           (p00-r (img/image-byte-at im-ac 0)) (p00-b (img/image-byte-at im-ac 2))
+           (p10-r (img/image-byte-at im-ac 3)) (p10-b (img/image-byte-at im-ac 5))
+           (p01-r (img/image-byte-at im-ac 6)) (p01-b (img/image-byte-at im-ac 8)))
+      (check-all!
+        ((and (fx= (img/image-width im-no) 2) (fx= (img/image-height im-no) 2)
+              (fx= (img/image-byte-at im-no 0) 128) (fx= (img/image-byte-at im-no 2) 128)
+              (fx= (img/image-byte-at im-no 9) 128)) "420 zero chroma AC is flat 128")
+        ((and (not (fx= p00-b p10-b)) (not (fx= p00-b p01-b))
+              (not (fx= p00-r p10-r)) (not (fx= p00-r p01-r)))
+         "420 scale-8 preserves both horizontal and vertical chroma AC"))
+      (if (jcol/prog-idct-r5-hw-ok?) (check-direct-dc8-parity j-ac "420 chroma-ac s8") 0))
+    0)
+
+  ;; Shared DQT + DC/AC DHT tables for synthetic progressive DC-refinement + stuffed-AC tests.
+  ;; DC table 0: '0'->0, '10'->cat2, '110'->cat3. AC table 0: '0'->EOB(0x00), '10'->0x03(r0,s3), '110'->0x08(r0,s8).
+  (def dcref-common-hdr () -> str
+    (cat (jpg-dqt16) (jpg-dht 0 '(1 1 1) '(0 2 3)) (jpg-dht 16 '(1 1 1) '(0 3 8))))
+
+  ;; Builds a 16x16 progressive grayscale JPEG with 3-pass DC refinement (0->2, 2->1, 1->0) and stuffed/filled AC scan.
+  ;; Expected 2x2 scale-8 pixels are exactly [158, 130, 148, 128] for both dri=0 and dri=1.
+  (def build-prog-dcref-gray ((dri i64) (ac-sos str) (ac-ent str) (tail str)) -> str
+    (let* ((dri-seg (if (fx> dri 0) (jpg-dri dri) ""))
+           (ent-dc0 (bytes-of (if (fx> dri 0) '(191 255 208 127 255 209 175 255 210 127) '(184 169))))
+           (ent-dc1 (bytes-of (if (fx> dri 0) '(255 0 255 208 127 255 209 255 0 255 210 127) '(175))))
+           (ent-dc2 (bytes-of (if (fx> dri 0) '(255 0 255 208 255 0 255 209 127 255 210 127) '(207)))))
+      (cat (bytes-of '(255 216)) (dcref-common-hdr) dri-seg (jpg-sof 194 16 16 '(1 1 17 0))
+           (jpg-sos '(1 1 0 0 0 2)) ent-dc0 ac-sos ac-ent
+           (jpg-sos '(1 1 0 0 0 33)) ent-dc1 (jpg-sos '(1 1 0 0 0 16)) ent-dc2 tail)))
+
+  ;; Builds a 16x16 progressive 4:4:4 JPEG with 2-pass DC refinement (0->1, 1->0) and stuffed AC scans (dri=0 or 1).
+  (def- build-prog-dcref-444 ((dri i64)) -> str
+    (let* ((dri-seg (if (fx> dri 0) (jpg-dri dri) ""))
+           ;; MCU0: Y=+3(1011), Cb=-2(1001), Cr=+2(1010); MCU1..3: 0,0,0 -> identical DCs for dri=0 & dri=1 when MCU1 diffs reset
+           (ent-dc0 (bytes-of (if (fx> dri 0) '(185 175 255 208 31 255 209 31 255 210 31) '(185 168 169 3))))
+           (ent-yac (bytes-of (if (fx> dri 0) '(190 255 0 127 255 208 127 255 255 209 127 255 210 127) '(190 255 0 15 255 255))))
+           (ent-dc1 (bytes-of (if (fx> dri 0) '(191 255 208 95 255 209 223 255 210 63) '(171 31)))))
+      (jpg-stream (dcref-common-hdr) dri-seg (jpg-sof 194 16 16 '(3 1 17 0 2 17 0 3 17 0))
+                  (jpg-sos '(3 1 0 2 0 3 0 0 0 1)) ent-dc0 (jpg-sos '(1 1 0 1 63 0)) ent-yac
+                  (jpg-sos '(3 1 0 2 0 3 0 0 0 16)) ent-dc1)))
+
+  ;; Tests exact multi-pass DC refinement, stuffed 0xFF 0x00 + fill 0xFF in AC scans, and malformed SOS/RST/marker checks.
+  (def test-m1c-prog-dcref-and-skip () -> i64 (!io)
+    (let* ((lim (img/image-default-limits))
+           (eoi (bytes-of '(255 217)))
+           (ac-sos (jpg-sos '(1 1 0 1 63 0)))
+           ;; Valid stuffed 0xFF 0x00 + repeated 0xFF fill prefix before next SOS
+           (ac-good0 (bytes-of '(190 255 0 15 255 255)))
+           (ac-good1 (bytes-of '(190 255 0 127 255 208 127 255 255 209 127 255 210 127)))
+           (jg0 (build-prog-dcref-gray 0 ac-sos ac-good0 eoi))
+           (jg1 (build-prog-dcref-gray 1 ac-sos ac-good1 eoi))
+           (im0 (unwrap-ok (jth/jpeg-decode-scaled jg0 8 lim) "dcref gray dri=0"))
+           (im1 (unwrap-ok (jth/jpeg-decode-scaled jg1 8 lim) "dcref gray dri=1"))
+           (j40 (build-prog-dcref-444 0)) (j41 (build-prog-dcref-444 1))
+           (m40 (unwrap-ok (jth/jpeg-decode-scaled j40 8 lim) "dcref 444 dri=0"))
+           (m41 (unwrap-ok (jth/jpeg-decode-scaled j41 8 lim) "dcref 444 dri=1"))
+           ;; Work-budget exhaustion inside large stuffed AC scan
+           (j-big (build-prog-dcref-gray 0 ac-sos (cat (rep-str (bytes-of '(255 0)) 600 (strbuf-new 1200)) (bytes-of '(15))) eoi)))
+      ;; Exact 3-pass DC refinement pixels [158, 130, 148, 128] and DRI=0 == DRI=1 parity
+      (check-all!
+        ((and (fx= (img/image-byte-at im0 0) 158) (fx= (img/image-byte-at im0 1) 130)
+              (fx= (img/image-byte-at im0 2) 148) (fx= (img/image-byte-at im0 3) 128))
+         "dcref gray dri=0 exact [158,130,148,128]")
+        ((img/image-equal? im0 im1) "dcref gray dri=0 == dri=1")
+        ((img/image-equal? m40 m41) "dcref 444 dri=0 == dri=1"))
+      (run-cases! check-direct-dc8-parity
+        (jg0 "dcref gray dri=0") (jg1 "dcref gray dri=1") (j40 "dcref 444 dri=0") (j41 "dcref 444 dri=1"))
+      ;; Adversarial skip/marker/SOS/restart rejections at scale 8
+      (check-dcref-errs! lim
+        (1 ac-sos (bytes-of '(127 255 213 127 255 209 127 255 210 127)) eoi "mismatched RST5 in skipped AC scan rejected")
+        (0 ac-sos (bytes-of '(127 255 208 127)) eoi "stray RST0 with dri=0 in skipped AC scan rejected")
+        (0 ac-sos ac-good0 (cat (bytes-of '(255 216)) eoi) "dup SOI after skipped AC scan rejected")
+        (0 ac-sos ac-good0 (cat (jpg-sof 194 16 16 '(1 1 17 0)) eoi) "unexpected SOF2 after skipped AC scan rejected")
+        (0 ac-sos ac-good0 "" "missing EOI rejected")
+        (0 (jpg-sos '(1 1 0 0 5 0)) ac-good0 eoi "malformed SOS Ss=0 Se=5 rejected")
+        (0 (jpg-sos '(1 1 0 10 5 0)) ac-good0 eoi "malformed SOS Ss>Se rejected")
+        (0 (jpg-sos '(1 99 0 1 63 0)) ac-good0 eoi "malformed SOS unknown comp 99 rejected")
+        (0 (jpg-sos '(1 1 0 1 63 32)) ac-good0 eoi "malformed SOS Ah=2 Al=0 rejected"))
+      (check-work-err (jth/jpeg-decode-scaled-work j-big 8 lim 900) "large skipped AC scan"))
+    0))

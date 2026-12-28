@@ -1,0 +1,70 @@
+;;; tests/media/jpeg_enc/cases_wire_mods/api_tables_opts.aln -- JpegEncOpts API and 12 negative rejection checks.
+
+(module jpeg_enc.cases_wire_mods.api_tables_opts
+  (export test-opts-api test-12-negatives)
+  (import result :as res)
+  (import image :as img)
+  (import jpeg_enc :as je)
+  (import jpeg_enc.common :as h)
+
+  ;; Test 1: Strict-typed JpegEncOpts API and all 12 negative rejection cells
+  ;; ---------------------------------------------------------------------------
+
+  ;; Verifies JpegEncOpts constructor, predicate, accessors, and updaters under --strict-types.
+  (def test-opts-api () -> i64
+    (let* ((d (je/jpeg-enc-default-opts))
+           (c (je/jpeg-enc-opts 82 'y444 nil 12 2097152))
+           (u (je/jpegencopts-with-max-output-bytes
+                (je/jpegencopts-with-restart-interval
+                  (je/jpegencopts-with-optimize-huffman
+                    (je/jpegencopts-with-subsampling
+                      (je/jpegencopts-with-quality d 82)
+                      'y444)
+                    nil)
+                  12)
+                2097152)))
+      (h/chk (je/jpegencopts-p d) "default opts pred")
+      (h/chk (fx= (je/jpegencopts-quality d) 75) "default quality")
+      (h/chk (eq (je/jpegencopts-subsampling d) 'auto) "default subsampling")
+      (h/chk (je/jpegencopts-optimize-huffman d) "default opt")
+      (h/chk (fx= (je/jpegencopts-restart-interval d) 0) "default dri")
+      (h/chk (fx= (je/jpegencopts-max-output-bytes d) 67108864) "default max-out")
+      (h/chk (fx= (je/jpegencopts-quality c) (je/jpegencopts-quality u)) "updater quality")
+      (h/chk (eq (je/jpegencopts-subsampling c) (je/jpegencopts-subsampling u)) "updater sub")
+      (h/chk (eq (je/jpegencopts-optimize-huffman c) (je/jpegencopts-optimize-huffman u)) "updater opt")
+      (h/chk (fx= (je/jpegencopts-restart-interval c) (je/jpegencopts-restart-interval u)) "updater dri")
+      (h/chk (fx= (je/jpegencopts-max-output-bytes c) (je/jpegencopts-max-output-bytes u)) "updater max-out")
+      0))
+
+  ;; Verifies all 12 required negative rejection cells and exact diagnostic strings.
+  (def test-12-negatives () -> i64
+    (let* ((rgb (h/make-rand-img 16 16 3 101))
+           (gray (h/make-rand-img 16 16 1 102))
+           (rgba (match (img/image-make-cs 8 8 4 8 'rgba (u8-vec-make 256 128))
+                   ((res/Ok x) x) ((res/Err e) (error e))))
+           (cmyk (match (img/image-make-cs 8 8 4 8 'cmyk (u8-vec-make 256 128))
+                   ((res/Ok x) x) ((res/Err e) (error e))))
+           (rgb16 (match (img/image-make-cs 8 8 3 16 'rgb (u8-vec-make 384 0))
+                    ((res/Ok x) x) ((res/Err e) (error e))))
+           (hi64 (h/make-rand-img 64 64 3 20261210))
+           (d (je/jpeg-enc-default-opts)))
+      (h/chk-err (je/jpeg-encode rgb 0) "jpeg: quality out of range (1..100)" "neg1 q=0")
+      (h/chk-err (je/jpeg-encode rgb 101) "jpeg: quality out of range (1..100)" "neg2 q=101")
+      (h/chk-err (je/jpeg-encode rgba 75) "jpeg: alpha channel unsupported in JPEG; convert to RGB8 first" "neg3 rgba")
+      (h/chk-err (je/jpeg-encode cmyk 75) "jpeg: unsupported colorspace or channel count" "neg4 cmyk")
+      (h/chk-err (je/jpeg-encode rgb16 75) "jpeg: only 8-bit samples supported" "neg5 16bit")
+      (h/chk-err (je/jpeg-encode-opts gray (je/jpegencopts-with-subsampling d 'y420))
+               "jpeg: subsampling incompatible with image channels" "neg6 gray+y420")
+      (h/chk-err (je/jpeg-encode-opts rgb (je/jpegencopts-with-subsampling d 'gray))
+               "jpeg: subsampling incompatible with image channels" "neg7 rgb+gray")
+      (h/chk-err (je/jpeg-encode-opts rgb (je/jpegencopts-with-subsampling d 'y411))
+               "jpeg: unknown subsampling mode" "neg8 y411")
+      (h/chk-err (je/jpeg-encode-opts rgb (je/jpegencopts-with-restart-interval d -1))
+               "jpeg: restart interval out of range (0..65535)" "neg9 dri=-1")
+      (h/chk-err (je/jpeg-encode-opts rgb (je/jpegencopts-with-restart-interval d 65536))
+               "jpeg: restart interval out of range (0..65535)" "neg10 dri=65536")
+      (h/chk-err (je/jpeg-encode-opts rgb (je/jpegencopts-with-max-output-bytes d 512))
+               "jpeg: max-output-bytes out of range (1024..67108864)" "neg11 cap=512")
+      (h/chk-err (je/jpeg-encode-opts hi64 (je/jpegencopts-with-max-output-bytes (je/jpegencopts-with-quality d 95) 1024))
+               "jpeg: encoded output exceeds max-output-bytes" "neg12 cap-exceeded")
+      0)))

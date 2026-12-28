@@ -1,0 +1,72 @@
+;;; tests/media/jpeg_thumb/parity_mods/prog_units_dc_kernels.aln -- DC scatter, copy, render and memory checks.
+
+(module jpeg_thumb.parity_mods.prog_units_dc_kernels
+  (export test-m1c-dc-helpers-unit)
+  (import jpeg_color :as jcol)
+  (import jpeg_thumb.fixtures :only (check-all! i64v3 i32v4 rd-s16-le))
+
+  ;; Scatters 4 DC values into a fresh 8-byte compact stride-2 u8-vec.
+  (def- dc2-vec ((a i64) (b i64) (c i64) (d i64)) -> u8-vec
+    (jcol/prog-scatter-dc! (i32v4 a b c d) (u8-vec-make 8 0) 0 4 nil 2))
+
+  ;; Direct unit tests for prog-scatter-dc!, prog-copy-dc!, prog-render-dc8, prog-dc8-memory-ok?, and compact 4:2:0 scale-8.
+  (def test-m1c-dc-helpers-unit () -> i64 (!io)
+    ;; prog-scatter-dc! compact stride=2 first pass + 2 refinement passes + full stride=128
+    (let* ((dc0 (i32v4 12 -12 8 0)) (dc1 (i32v4 2 2 0 1)) (dc2 (i32v4 1 0 1 0))
+           ((c2 !u8-vec) (jcol/prog-scatter-dc! dc0 (u8-vec-make 8 0) 0 4 nil 2))
+           ((c2a !u8-vec) (jcol/prog-scatter-dc! dc1 c2 0 4 t 2))
+           (c2f (jcol/prog-scatter-dc! dc2 c2a 0 4 t 2))
+           ((c128 !u8-vec) (jcol/prog-scatter-dc! dc0 (u8-vec-make 512 0) 0 4 nil 128))
+           (c128f (jcol/prog-scatter-dc! dc1 c128 0 4 t 128))
+           ;; prog-copy-dc! from non-zero src offset with first + refine
+           ((dst1 !u8-vec) (jcol/prog-copy-dc! (u8-vec-make 4 0) (dc2-vec 0 0 12 -8) 4 0 2 nil))
+           (dst2 (jcol/prog-copy-dc! dst1 (dc2-vec 0 0 1 2) 4 0 2 t))
+           ;; prog-render-dc8 gray + clamping + 4:4:4 + unsigned 16-bit DQT q0=32768 + guard checks
+           (qt (i64-vec-make 64 16)) (bw (i64v3 2 2 2)) (z8 (u8-vec-make 8 0))
+           (gpx (jcol/prog-render-dc8 16 16 1 1024 c2f z8 z8 qt qt qt bw bw))
+           (clpx (jcol/prog-render-dc8 16 16 1 1024 (dc2-vec 200 -200 0 0) z8 z8 qt qt qt bw bw))
+           (rgb (jcol/prog-render-dc8 16 16 3 1024 z8 z8 (dc2-vec 20 0 0 0) qt qt qt bw bw))
+           (qt32k (i64-vec-set (i64-vec-make 64 16) 0 32768))
+           (qt0 (i64-vec-set (i64-vec-make 64 16) 0 0))
+           (dc1v (dc2-vec 1 -1 0 0))
+           (r32k (jcol/prog-render-dc8 16 16 1 1024 dc1v z8 z8 qt32k qt32k qt32k bw bw))
+           ;; Admission reserves portable AC scratch on every target; 12MP 4:2:0 fits 20 MiB, gray fits 2 MiB.
+           (bw420 (i64v3 500 250 250)) (bh420 (i64v3 375 188 188)) (hs420 (i64v3 2 1 1))
+           (bwg (i64-vec-make 1 500)) (bhg (i64-vec-make 1 375)) (hsg (i64-vec-make 1 1))
+           (bw1 (i64-vec-make 1 1))
+           ;; Compact 2B/block Y + full 128B/block chroma in prog-render-420-scaled-r5 at eff-s=8
+           (c-zero (u8-vec-make 128 0)) (c-ac (u8-vec-set (u8-vec-make 128 0) 2 20))
+           (r0 (jcol/prog-render-420-scaled-r5 16 16 8 1048576 z8 c-zero c-zero qt qt qt 2 2 1 1))
+           (r1 (jcol/prog-render-420-scaled-r5 16 16 8 1048576 z8 c-ac c-zero qt qt qt 2 2 1 1)))
+      (check-all!
+        ((and (fx= (rd-s16-le c2f 0) 15) (fx= (rd-s16-le c2f 2) -10)
+              (fx= (rd-s16-le c2f 4) 9) (fx= (rd-s16-le c2f 6) 1)) "prog-scatter-dc! stride=2 multi-refine exact")
+        ((and (fx= (rd-s16-le c128f 0) 14) (fx= (rd-s16-le c128f 128) -10) (fx= (u8-vec-ref c128f 2) 0))
+         "prog-scatter-dc! stride=128 preserves AC slots")
+        ((and (fx= (rd-s16-le dst2 0) 13) (fx= (rd-s16-le dst2 2) -6)) "prog-copy-dc! src+refine exact")
+        ((and (fx= (u8-vec-len gpx) 4) (fx= (u8-vec-ref gpx 0) 158) (fx= (u8-vec-ref gpx 1) 108)
+              (fx= (u8-vec-ref gpx 2) 146) (fx= (u8-vec-ref gpx 3) 130)) "prog-render-dc8 gray exact")
+        ((and (fx= (u8-vec-ref clpx 0) 255) (fx= (u8-vec-ref clpx 1) 0)) "prog-render-dc8 clamp [0,255]")
+        ((and (fx= (u8-vec-len rgb) 12) (fx> (u8-vec-ref rgb 0) 160) (fx< (u8-vec-ref rgb 1) 120)
+              (fx= (u8-vec-ref rgb 3) 128) (fx= (u8-vec-ref rgb 4) 128)) "prog-render-dc8 4:4:4 YCbCr->RGB exact")
+        ((fx= (u8-vec-len (jcol/prog-render-dc8 0 16 1 1024 c2f z8 z8 qt qt qt bw bw)) 0) "dc8 w=0 empty")
+        ((fx= (u8-vec-len (jcol/prog-render-dc8 16 16 2 1024 c2f z8 z8 qt qt qt bw bw)) 0) "dc8 nf=2 empty")
+        ((fx= (u8-vec-len (jcol/prog-render-dc8 16 16 1 1024 (u8-vec-make 7 0) z8 z8 qt qt qt bw bw)) 0) "dc8 short c0")
+        ((fx= (u8-vec-len (jcol/prog-render-dc8 16 16 3 1024 z8 (u8-vec-make 7 0) z8 qt qt qt bw bw)) 0) "dc8 short c1")
+        ((fx= (u8-vec-len (jcol/prog-render-dc8 16 16 1 2 c2f z8 z8 qt qt qt bw bw)) 0) "dc8 max-bytes cap")
+        ;; Unsigned 16-bit DQT q0=32768 with DC=+1 must clamp to 255 (never wrap negative to 0); q0=0/65536 rejected
+        ((and (fx= (u8-vec-len r32k) 4) (fx= (u8-vec-ref r32k 0) 255) (fx= (u8-vec-ref r32k 1) 0))
+         "prog-render-dc8 unsigned DQT 32768 DC+1=>255 DC-1=>0")
+        ((fx= (u8-vec-len (jcol/prog-render-dc8 16 16 1 1024 dc1v z8 z8 qt0 qt qt bw bw)) 0) "dc8 q0=0 empty")
+        ((not (jcol/prog-dc8-memory-ok? 4000 3000 3 bw420 bh420 hs420 2 16777216)) "dc8-mem 12MP 420 reserves portable AC scratch")
+        ((jcol/prog-dc8-memory-ok? 4000 3000 3 bw420 bh420 hs420 2 20971520) "dc8-mem 12MP 420 fits 20MiB")
+        ((not (jcol/prog-dc8-memory-ok? 4000 3000 3 bw420 bh420 hs420 2 1048576)) "dc8-mem 12MP 420 rejects 1MiB")
+        ((jcol/prog-dc8-memory-ok? 4000 3000 1 bwg bhg hsg 1 2097152) "dc8-mem 12MP gray fits 2MiB")
+        ((not (jcol/prog-dc8-memory-ok? 8 8 1 bw1 bw1 hsg 1 66000)) "dc8-mem 8-table reserve rejects 66000B")
+        ((not (jcol/prog-dc8-memory-ok? 0 16 1 bwg bhg hsg 1 1048576)) "dc8-mem w=0 rejected")
+        ((not (jcol/prog-dc8-memory-ok? 16 16 2 bw420 bh420 hs420 1 1048576)) "dc8-mem nf=2 rejected")
+        ((and (fx= (u8-vec-len r0) 12) (fx= (u8-vec-ref r0 2) 128)) "compact 420 s8 neutral")
+        ((and (fx= (u8-vec-len r1) 12) (not (fx= (u8-vec-ref r1 2) (u8-vec-ref r1 5)))) "compact 420 s8 preserves chroma AC")
+        ((fx= (u8-vec-len (jcol/prog-render-420-scaled-r5 16 16 8 1048576 (u8-vec-make 7 0) c-zero c-zero qt qt qt 2 2 1 1)) 0)
+         "compact 420 s8 short c0 empty")))
+    0))
