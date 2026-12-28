@@ -1,0 +1,2147 @@
+;;; Keep GPU emitter coverage from the mixed plan, VLM, MoE and Vulkan tests without building a host launcher.
+;;; The production GIR emitters run here; no C compiler, runtime daemon or GPU takes part. What each entry gets:
+;;; - Executed on the Pure-Alien PTX interpreter against independent references, after the PTX verifier: 16 of the 137
+;;;   PTX entries. They are the nine base plan kernels, alien_plan_batch_copy, the strict and atomic batched EmbeddingBag
+;;;   backward kernels and the four Muon kernels.
+;;; - Never executed, static checks only: the other 121 PTX entries. All are pinned by name and, except k_vlm_sample_step,
+;;;   pass the PTX verifier. alien_plan_emb_bag_multi_f32, alien_plan_rwad_multi_f32 and the 15 recsys core kernels get
+;;;   nothing more. alien_topk_f32_radix also has its parameter table and shared blocks pinned. The 41 VLM and 62 MoE
+;;;   entries also get module-wide instruction contracts. k_vlm_sample_step uses carry chains outside the verifier's
+;;;   dialect, so its own check is the exact list of its 128-bit carry pairs.
+;;; - Executed on the SPIR-V interpreter below, after the SPIR-V verifier: all 15 Vulkan kernels and the 4 fault probes.
+
+(import str :as s)
+(import sh :as sh)
+(import ptx_emit_cabi :as cg)
+(import ml.bin_codec :as bc)
+(import ml.math_pure :as mp)
+(import ml.num :as num)
+(import ml.ptx_interp :as pi)
+(import ml.simt_sim :as sim)
+(import emit_plan_ops :as pops)
+(import emit_plan_ops_multi :as multi)
+(import vlm_ptx_all :as vlm)
+(import emit_vulkan_spirv :as vk)
+
+;;; Shared assertions. Every group returns the number of checks it ran, so the pass line reports real work.
+
+;; Fail the suite at the first broken contract; a passing check counts as 1.
+(def- check! ((label str) (ok bool)) -> i64
+  (if ok 1 (error (cat "emitter coverage batch 3: " label))))
+
+;; Count non-overlapping occurrences of needle in text from pos.
+(def- count-occ ((text str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find text needle pos)))
+    (if (fx< i 0) acc (count-occ text needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+;; Index a module in one scan from the entry marker at i: entry name to entry text, with the module header under "".
+(def- index-from ((ptx str) (i i64) (acc any)) -> any
+  (if (fx< i 0) acc
+    (let* ((from (fx+ i 16)) (name (sub ptx from (string-find ptx "(" from))) (next (string-find ptx ".visible .entry " from)))
+      (if (has acc name) (error (cat "duplicate PTX entry: " name))
+        (index-from ptx next (put acc name (sub ptx i (if (fx< next 0) (len ptx) next))))))))
+(def- entry-index ((ptx str)) -> any
+  (let ((i (string-find ptx ".visible .entry " 0))) (index-from ptx i (put (map) "" (sub ptx 0 (if (fx< i 0) (len ptx) i))))))
+
+;; Text of exactly one indexed entry.
+(def- kernel-body ((ix any) (name str)) -> str
+  (if (has ix name) (get ix name) (error (cat "missing PTX entry: " name))))
+
+;; Demand the intended module target and the exact verified entry count.
+(def- check-module! ((label str) (ptx str) (target str) (entries i64) (verify (fn (str) (pair sym any)))) -> i64
+  (let ((r (funcall verify ptx)))
+    (fx+ (check! (cat label ": target " target) (s/contains ptx (cat "\n.target " target "\n")))
+         (check! (cat label ": expected " (str entries) " verified entries, got " (str r))
+                 (and (eq (car r) 'ok) (equal (cdr r) entries)
+                      (fx= (count-occ ptx ".visible .entry " 0 0) entries))))))
+
+;; Assert needle occurs exactly n times in text.
+(def- count-is! ((label str) (text str) (needle str) (n i64)) -> i64
+  (let ((got (count-occ text needle 0 0)))
+    (check! (cat label ": expected " (str n) " '" needle "', got " (str got)) (fx= got n))))
+
+;; Assert every needle occurs in text.
+(def- has-all! ((label str) (text str) (needles (list str))) -> i64
+  (if (null needles) 0
+    (fx+ (check! (cat label ": missing '" (car needles) "'") (s/contains text (car needles)))
+         (has-all! label text (cdr needles)))))
+
+;; Assert no needle occurs in text.
+(def- lacks-all! ((label str) (text str) (needles (list str))) -> i64
+  (if (null needles) 0
+    (fx+ (check! (cat label ": still has '" (car needles) "'") (not (s/contains text (car needles))))
+         (lacks-all! label text (cdr needles)))))
+
+;; Assert the indexed module holds exactly one entry per name, each with a body that returns.
+(def- entries-are! ((ix any) (names (list str))) -> i64
+  (if (null names) 0
+    (fx+ (check! (cat (car names) ": entry has a body and returns")
+                 (let ((b (kernel-body ix (car names)))) (and (s/contains b "{\n") (s/contains b "ret;"))))
+         (entries-are! ix (cdr names)))))
+
+;; Absolute value of an f64.
+(def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; IEEE a <= b (false when either is NaN).
+(def- fle ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+
+;; True for a NaN.
+(def- nan? ((x f64)) -> bool (not (f64= x x)))
+
+;; True for +-infinity.
+(def- inf? ((x f64)) -> bool (and (f64= x x) (not (f64= (f64- x x) 0.0))))
+
+;; Round to binary32.
+(def- fr ((x f64)) -> f64 (num/f32-round x))
+
+;; List of f(i) for i in lo .. hi-1.
+(def- tabulate ((lo i64) (hi i64) (f (fn (i64) any))) -> (list any)
+  (if (fx>= lo hi) nil (let ((x (funcall f lo))) (cons x (tabulate (fx+ lo 1) hi f)))))
+
+;; Append n copies of w to xs in front.
+(def- repeat-onto ((n i64) (w any) (xs (list any))) -> (list any)
+  (if (fx<= n 0) xs (repeat-onto (fx- n 1) w (cons w xs))))
+
+;;; Plan ops: run the nine base kernels through their unmodified CUDA ABI against Pure-Alien references.
+
+;; Standalone module for one entry, keeping the header the emitter wrote. The base plan kernels leave the thread count
+;; to the driver, so the simulator gets the device limit of 1024 as an explicit bound.
+(def- entry-module ((ix any) (name str)) -> str
+  (let* ((body (kernel-body ix name)) (open (string-find body "\n{\n" 0)))
+    (cat (get ix "") (sub body 0 open)
+         (if (s/contains body "ntid ") "" "\n.maxntid 1024, 1, 1") (sub body open (len body)))))
+
+;; Binary32 bit patterns of xs.
+(def- f32s ((xs (list f64))) -> (list i64)
+  (if (null xs) nil (cons (bc/f32-to-bits (car xs)) (f32s (cdr xs)))))
+
+;; Little-endian u32 words of signed 64-bit integers.
+(def- i64s ((xs (list i64))) -> (list i64)
+  (if (null xs) nil
+    (let ((p (num/u64-from-fixnum (car xs)))) (cons (num/u64-lo p) (cons (num/u64-hi p) (i64s (cdr xs)))))))
+
+;; Pack words into a persistent vector.
+(def- words->pvec ((xs (list i64)) (pv any)) -> any
+  (if (null xs) pv (words->pvec (cdr xs) (pvec-push pv (car xs)))))
+
+;; Pointer argument over a u32-word buffer with its own simulator id.
+(def- ptr ((id i64) (words (list i64))) -> any
+  (pi/ptx-arg-ptr (sim/make-simbuf id 'u32 (words->pvec words (pvec-empty)))))
+
+;; Scalar argument.
+(def- sc ((ty sym) (v any)) -> any (sim/sim-arg-scalar ty v))
+
+;; Launch one entry and return its output words.
+(def- run-entry ((ix any) (name str) (grid (list i64)) (block i64) (args (list any)) (out str)) -> (list i64)
+  (run-module (entry-module ix name) name grid block args out))
+
+;; Launch a one-entry module and return its output words; a trap or an exceeded step budget fails.
+(def- run-module ((ptx str) (name str) (grid (list i64)) (block i64) (args (list any)) (out str)) -> (list i64)
+  (let ((r (pi/ptx-launch ptx grid (list block 1 1) args 50000000)))
+    (if (and (eq (car r) 'ok) (fx= (nth 0 (cdr r)) 0))
+      (sim/buf-i32-to-list (get (nth 1 (cdr r)) out))
+      (error (cat name ": launch failed: " (str r))))))
+
+;; Word equality; with f32-p any two NaNs match, since GPUs canonicalize payloads.
+(def- words-equal? ((a (list i64)) (b (list i64)) (f32-p bool)) -> bool
+  (cond
+    ((or (null a) (null b)) (and (null a) (null b)))
+    ((or (fx= (car a) (car b))
+         (and f32-p (fx> (fxand (car a) 2147483647) 2139095040) (fx> (fxand (car b) 2147483647) 2139095040)))
+     (words-equal? (cdr a) (cdr b) f32-p))
+    (t nil)))
+
+;; Compare a kernel's f32 or i64 output words with the reference words.
+(def- same-words! ((label str) (got (list i64)) (want (list i64)) (f32-p bool)) -> i64
+  (check! (cat label ": got=" (str got) " want=" (str want)) (words-equal? got want f32-p)))
+
+;; Poisoned output buffer of n words, so a skipped store cannot pass.
+(def- poison ((n i64)) -> (list i64) (repeat-onto n 1178658816 nil))
+
+;; Deterministic f32 values in (-scale, scale), or (0, scale) when pos.
+(def- lcg-f32s ((x i64) (n i64) (scale f64) (pos bool)) -> (list f64)
+  (if (fx<= n 0) nil
+    (let* ((y (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+           (u (f64/ (f64 (fx+ y 1)) 2147483649.0)))
+      (cons (fr (f64* scale (if pos u (f64- (f64* 2.0 u) 1.0)))) (lcg-f32s y (fx- n 1) scale pos)))))
+
+;; Grid blocks of 256 threads that cover n elements.
+(def- blocks256 ((n i64)) -> i64 (fx/ (fx+ n 255) 256))
+
+;; One BUCKETIZE launch against golden indices.
+(def- bucketize! ((ix any) (label str) (x (list f64)) (bnd (list f64)) (right i64) (want (list i64))) -> i64
+  (let ((n (length x)))
+    (same-words! (cat "bucketize " label)
+      (run-entry ix "alien_plan_bucketize_f32_i64" (list (blocks256 n) 1 1) 256
+        (list (ptr 1 (f32s x)) (ptr 2 (f32s bnd)) (ptr 3 (poison (fx* 2 n)))
+              (sc 's64 n) (sc 's64 (length bnd)) (sc 's32 right)) "out")
+      (i64s want) nil)))
+
+;; NaN inputs land in bucket M, NaN boundaries push the search right, and +-Inf / +-0 compare as IEEE values.
+(def- check-bucketize! ((ix any)) -> i64
+  (let* ((nan (f64/ 0.0 0.0)) (inf (f64/ 1.0 0.0)) (ninf (f64- 0.0 inf))
+         (xs (list 5.0 1.0 nan -0.0 2.0 inf ninf 1.5)))
+    (fx+ (fx+ (bucketize! ix "left" (list 0.5 -1.0 2.5 4.1 nan 3.0) '(1.0 2.0 3.0 4.0) 0 '(0 0 2 4 4 2))
+              (bucketize! ix "aliased values" '(1.0 2.0 3.0 4.0) '(1.0 2.0 3.0 4.0) 0 '(0 1 2 3)))
+         (fx+ (fx+ (bucketize! ix "NaN boundary, left" xs (list 1.0 2.0 nan) 0 '(3 0 3 0 1 3 0 1))
+                   (bucketize! ix "NaN boundary, right" xs (list 1.0 2.0 nan) 1 '(3 1 3 0 3 3 0 1)))
+              (fx+ (bucketize! ix "lone NaN boundary" (list 1.0 -5.0 inf) (list nan) 0 '(1 1 1))
+                   (bucketize! ix "+-Inf and signed zero" (list -0.0 0.0 inf ninf 3.0) (list ninf -0.0 inf) 1
+                               '(2 2 3 1 2)))))))
+
+;; One ARGSORT launch against golden stable ranks.
+(def- argsort! ((ix any) (label str) (x (list i64)) (outer i64) (n i64) (desc i64) (want (list i64))) -> i64
+  (let ((total (fx* outer n)))
+    (same-words! (cat "argsort " label)
+      (run-entry ix "alien_plan_argsort_i64_rank" (list (blocks256 total) 1 1) 256
+        (list (ptr 1 (i64s x)) (ptr 2 (poison (fx* 2 total))) (sc 's64 n) (sc 's32 desc) (sc 's64 outer)) "out")
+      (i64s want) nil)))
+
+;; Ascending and descending ranks are stable across ties, rows and negative keys.
+(def- check-argsort! ((ix any)) -> i64
+  (let ((x '(3 1 3 -2 1 3 0 5 5 5 -1 2 2 9 0 0 0 0 0 0 0)))
+    (fx+ (fx+ (argsort! ix "1x4" '(30 10 20 40) 1 4 0 '(1 2 0 3))
+              (argsort! ix "2x1" '(4 -4) 2 1 0 '(0 0)))
+         (fx+ (argsort! ix "3x7 ascending" x 3 7 0 '(3 6 1 4 0 2 5 3 4 5 0 1 2 6 0 1 2 3 4 5 6))
+              (argsort! ix "3x7 descending" x 3 7 1 '(0 2 5 1 4 6 3 6 0 1 2 4 5 3 0 1 2 3 4 5 6))))))
+
+;; First n elements of xs.
+(def- take ((n i64) (xs (list any))) -> (list any)
+  (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (take (fx- n 1) (cdr xs)))))
+
+;; xs without its first n elements.
+(def- drop ((n i64) (xs (list any))) -> (list any)
+  (if (or (fx<= n 0) (null xs)) xs (drop (fx- n 1) (cdr xs))))
+
+;; Element-wise binary32 sum of the shorter length.
+(def- add-lanes ((a (list f64)) (b (list f64))) -> (list f64)
+  (if (or (null a) (null b)) nil (cons (fr (f64+ (car a) (car b))) (add-lanes (cdr a) (cdr b)))))
+
+;; Element-wise binary32 squares.
+(def- squares ((xs (list f64))) -> (list f64)
+  (if (null xs) nil (cons (fr (f64* (car xs) (car xs))) (squares (cdr xs)))))
+
+;; Fold lanes in halves until one is left.
+(def- fold-lanes ((xs (list f64)) (n i64)) -> f64
+  (if (fx= n 1) (car xs) (fold-lanes (add-lanes (take (fx/ n 2) xs) (drop (fx/ n 2) xs)) (fx/ n 2))))
+
+;; Canonical sum of squares: 16 lanes over whole groups, a pairwise fold, then the tail in order.
+(def- lane-sum ((g (list f64)) (n i64) (lanes (list f64))) -> f64
+  (if (fx>= n 16)
+    (lane-sum (drop 16 g) (fx- n 16) (add-lanes lanes (squares (take 16 g))))
+    (seq-sum (squares g) (fold-lanes lanes 16))))
+
+;; Sequential binary32 sum.
+(def- seq-sum ((xs (list f64)) (acc f64)) -> f64
+  (if (null xs) acc (seq-sum (cdr xs) (fr (f64+ acc (car xs))))))
+
+;; Element-wise g + wd * w in binary32.
+(def- decayed ((g (list f64)) (w (list f64)) (wd f64)) -> (list f64)
+  (if (null g) nil (cons (fr (f64+ (car g) (fr (f64* wd (car w))))) (decayed (cdr g) (cdr w) wd))))
+
+;; Reference RowWiseAdagrad state: acc + mean((g + wd w)^2); a zero sum keeps acc bit for bit.
+(def- ref-state ((w (list f64)) (g (list f64)) (acc (list f64)) (d i64) (wd f64)) -> (list f64)
+  (if (null acc) nil
+    (let ((ss (if (f64= wd 0.0) (lane-sum (take d g) d (repeat-onto 16 0.0 nil))
+                (seq-sum (squares (decayed (take d g) w wd)) 0.0))))
+      (cons (if (f64= ss 0.0) (car acc) (fr (f64+ (car acc) (fr (f64/ ss (f64 d))))))
+            (ref-state (drop d w) (drop d g) (cdr acc) d wd)))))
+
+;; One RowWiseAdagrad state launch against the reference bits.
+(def- rwad-state! ((ix any) (label str) (w (list f64)) (g (list f64)) (acc (list f64)) (d i64) (wd f64)) -> i64
+  (let ((v (length acc)))
+    (same-words! (cat "rowwise adagrad state " label)
+      (run-entry ix "alien_plan_rowwise_adagrad_state_f32" (list (blocks256 v) 1 1) 256
+        (list (ptr 1 (f32s acc)) (ptr 2 (f32s g)) (ptr 3 (poison v)) (sc 's64 v) (sc 's64 d) (ptr 4 (f32s w))
+              (sc 'f32 (fr wd))) "new_acc")
+      (f32s (ref-state w g acc d (fr wd))) t)))
+
+;; Short, 17-wide and 33-wide rows, weight decay, signed-zero state and the hand-computed 2x2 step.
+(def- check-rwad-state! ((ix any)) -> i64
+  (let ((g3 (append (lcg-f32s 2 3 1.0 nil) (append '(0.0 -0.0 0.0) (lcg-f32s 3 24 0.5 nil)))))
+    (fx+ (fx+ (rwad-state! ix "2x2" '(1.0 2.0 3.0 4.0) (list (fr 0.1) (fr 0.2) (fr 0.3) (fr 0.4)) '(0.5 1.0) 2 0.0)
+              (rwad-state! ix "D=3 with a zero row" (lcg-f32s 1 30 1.0 nil) g3
+                           (append '(0.5 -0.0) (lcg-f32s 20 8 1.0 t)) 3 0.0))
+         (fx+ (fx+ (rwad-state! ix "D=17" (lcg-f32s 4 136 1.0 nil) (lcg-f32s 5 136 1.0 nil) (lcg-f32s 6 8 1.0 t) 17 0.0)
+                   (rwad-state! ix "D=33" (lcg-f32s 7 264 1.0 nil) (lcg-f32s 8 264 3.0 nil) (lcg-f32s 9 8 1.0 t) 33 0.0))
+              (rwad-state! ix "D=5 wd=0.25" (lcg-f32s 10 40 2.0 nil) (lcg-f32s 11 40 1.0 nil) (lcg-f32s 12 8 1.0 t)
+                           5 0.25)))))
+
+;; True when every element is +-0.
+(def- all-zero? ((xs (list f64))) -> bool (or (null xs) (and (f64= (car xs) 0.0) (all-zero? (cdr xs)))))
+
+;; Reference row update w - g (lr / (sqrt(acc) + eps)), dividing last when the step overflows or underflows.
+(def- ref-param-row ((w (list f64)) (g (list f64)) (den f64) (lr f64) (wd f64) (keep bool)) -> (list f64)
+  (if (null w) nil
+    (let* ((step (fr (f64/ lr den)))
+           (eg (if (f64= wd 0.0) (car g) (fr (f64+ (car g) (fr (f64* wd (car w)))))))
+           (fast (and (not (nan? step)) (not (inf? step)) (or (f64= lr 0.0) (not (f64= step 0.0)))))
+           (upd (if fast (fr (f64* eg step)) (fr (f64* lr (fr (f64/ eg den)))))))
+      (cons (if keep (car w) (fr (f64- (car w) upd))) (ref-param-row (cdr w) (cdr g) den lr wd keep)))))
+
+;; Reference RowWiseAdagrad parameters; an undecayed all-zero row keeps its weights bit for bit.
+(def- ref-param ((w (list f64)) (g (list f64)) (acc (list f64)) (d i64) (lr f64) (wd f64) (eps f64)) -> (list f64)
+  (if (null acc) nil
+    (let ((keep (and (f64= wd 0.0) (f64> eps 0.0) (all-zero? (take d g)))))
+      (append (ref-param-row (take d w) (take d g) (fr (f64+ (fr (f64sqrt (car acc))) eps)) lr wd keep)
+              (ref-param (drop d w) (drop d g) (cdr acc) d lr wd eps)))))
+
+;; One RowWiseAdagrad parameter launch against the reference bits.
+(def- rwad-param! ((ix any) (label str) (w (list f64)) (g (list f64)) (acc (list f64)) (d i64) (h (list f64))) -> i64
+  (let ((n (length w)) (lr (fr (nth 0 h))) (wd (fr (nth 1 h))) (eps (fr (nth 2 h))))
+    (same-words! (cat "rowwise adagrad param " label)
+      (run-entry ix "alien_plan_rowwise_adagrad_param_f32" (list (blocks256 n) 1 1) 256
+        (list (ptr 1 (f32s w)) (ptr 2 (f32s g)) (ptr 3 (f32s acc)) (ptr 4 (poison n)) (sc 's64 (length acc)) (sc 's64 d)
+              (sc 'f32 lr) (sc 'f32 eps) (sc 'f32 wd)) "out")
+      (f32s (ref-param w g acc d lr wd eps)) t)))
+
+;; Infinite weights, an all-zero row where -0.0 - -0.0 would flip a sign, decay, a zero learning rate, a zero denominator and random rounding.
+(def- check-rwad-param! ((ix any)) -> i64
+  (let* ((inf (f64/ 1.0 0.0)) (nan (f64/ 0.0 0.0))
+         (w (append (list inf (f64- 0.0 inf) -0.0 1.5 -0.0 nan 2.0 -0.0) (lcg-f32s 13 4 1.0 nil)))
+         (g (append '(0.25 -0.5 -0.0 0.0 -0.0 -0.0 0.0 0.0) (lcg-f32s 14 4 1.0 nil)))
+         (acc (list 4.0 1.0 (fr 0.36))))
+    (fx+ (fx+ (rwad-param! ix "zero row, Inf and -0.0" w g acc 4 '(0.1 0.0 0.000001))
+              (rwad-param! ix "wd=0.01" w g acc 4 '(0.1 0.01 0.000001)))
+         (fx+ (fx+ (rwad-param! ix "lr=0" w g acc 4 '(0.0 0.0 0.000001))
+                   (rwad-param! ix "zero denominator" w g '(0.0 1.0 0.0) 4 '(0.5 0.0 0.0)))
+              (rwad-param! ix "random" (lcg-f32s 15 20 1.0 nil) (lcg-f32s 16 20 1.0 nil) (lcg-f32s 17 4 2.0 t) 5
+                           '(0.05 0.0 0.00000001))))))
+
+;; EmbeddingBag case: V, B, D, mode, wide indices, source rows, indices, offsets and optional weights.
+(struct Bag (v i64) (b i64) (d i64) (mode i64) (wide bool) (src (list f64)) (ids (list i64)) (offs (list i64)) (wts (list f64)))
+
+;; Reciprocal bag length in mean mode, else 1.
+(def- bag-scale ((c Bag) (n i64)) -> f64
+  (if (and (fx= (bag-mode c) 1) (fx> n 1)) (fr (f64/ 1.0 (f64 n))) 1.0))
+
+;; Reference forward cell: sum table[ids[k], di] over the bag, scaled at the end.
+(def- ref-bag-cell ((c Bag) (src any) (di i64) (k i64) (end i64) (acc f64)) -> f64
+  (if (fx>= k end) acc
+    (let* ((x (at src (fx+ (fx* (nth k (bag-ids c)) (bag-d c)) di)))
+           (y (if (null (bag-wts c)) x (fr (f64* x (nth k (bag-wts c)))))))
+      (ref-bag-cell c src di (fx+ k 1) end (fr (f64+ acc y))))))
+
+;; Reference forward output from cell i.
+(def- ref-bag-fwd ((c Bag) (src any) (i i64)) -> (list f64)
+  (if (fx>= i (fx* (bag-b c) (bag-d c))) nil
+    (let* ((b (fx/ i (bag-d c))) (s0 (nth b (bag-offs c))) (s1 (nth (fx+ b 1) (bag-offs c)))
+           (sum (ref-bag-cell c src (fxmod i (bag-d c)) s0 s1 0.0)) (sc1 (bag-scale c (fx- s1 s0))))
+      (cons (if (f64= sc1 1.0) sum (fr (f64* sum sc1))) (ref-bag-fwd c src (fx+ i 1))))))
+
+;; Reference backward cell: scatter-add of the scaled and per-index weighted bag gradients that name row r.
+(def- ref-bag-grad ((c Bag) (src any) (r i64) (di i64) (b i64) (k i64) (acc f64)) -> f64
+  (cond
+    ((fx>= b (bag-b c)) acc)
+    ((fx>= k (nth (fx+ b 1) (bag-offs c))) (ref-bag-grad c src r di (fx+ b 1) k acc))
+    (t
+     (let* ((n (fx- (nth (fx+ b 1) (bag-offs c)) (nth b (bag-offs c))))
+            (g0 (fr (f64* (at src (fx+ (fx* b (bag-d c)) di)) (bag-scale c n))))
+            (g (if (null (bag-wts c)) g0 (fr (f64* g0 (nth k (bag-wts c)))))))
+       (ref-bag-grad c src r di b (fx+ k 1) (if (fx= (nth k (bag-ids c)) r) (fr (f64+ acc g)) acc))))))
+
+;; Reference backward output from cell i.
+(def- ref-bag-bwd ((c Bag) (src any) (i i64)) -> (list f64)
+  (if (fx>= i (fx* (bag-v c) (bag-d c))) nil
+    (cons (ref-bag-grad c src (fx/ i (bag-d c)) (fxmod i (bag-d c)) 0 0 0.0) (ref-bag-bwd c src (fx+ i 1)))))
+
+;; One EmbeddingBag launch, forward or backward, tiled over grid.y when D exceeds 1024.
+(def- bag! ((ix any) (label str) (c Bag) (bwd bool)) -> i64
+  (let* ((d (bag-d c)) (bx (if (fx<= d 1024) d 256)) (src (apply vec (bag-src c)))
+         (ints (lambda ((xs (list i64))) -> (list i64) (if (bag-wide c) (i64s xs) (mask32s xs))))
+         (want (if bwd (ref-bag-bwd c src 0) (ref-bag-fwd c src 0)))
+         (got (run-entry ix (if bwd "alien_plan_embedding_bag_bwd_f32" "alien_plan_embedding_bag_f32")
+                (list (bag-b c) (fx/ (fx+ d (fx- bx 1)) bx) 1) bx
+                (list (ptr 1 (f32s (bag-src c))) (ptr 2 (funcall ints (bag-ids c))) (ptr 3 (funcall ints (bag-offs c)))
+                      (if (null (bag-wts c)) (sc 'u64 0) (ptr 4 (f32s (bag-wts c))))
+                      (ptr 5 (if bwd (repeat-onto (length want) 0 nil) (poison (length want))))
+                      (sc 's64 (bag-v c)) (sc 's64 d) (sc 's64 (length (bag-ids c))) (sc 's32 (bag-b c))
+                      (sc 's32 (bag-mode c)) (sc 's32 (if (null (bag-wts c)) 0 1)) (sc 's32 (if (bag-wide c) 1 0))
+                      (sc 's32 (if (bag-wide c) 1 0)))
+                (if bwd "dtable" "out"))))
+    (check! (cat "embedding bag " label) (words-equal? got (f32s want) t))))
+
+;; Two's complement u32 patterns of i32 values.
+(def- mask32s ((xs (list i64))) -> (list i64)
+  (if (null xs) nil (cons (fxand (car xs) 4294967295) (mask32s (cdr xs)))))
+
+;; Sum, mean and weighted bags in both directions, both integer widths, an empty bag, duplicate ids and D > 1024 tiles.
+(def- check-bags! ((ix any)) -> i64
+  (let ((tbl (lcg-f32s 18 15 4.0 nil)))
+    (fx+ (fx+ (fx+ (bag! ix "sum 4x2" (make-bag 4 2 2 0 t '(1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0) '(0 2 1 3) '(0 2 4) nil) nil)
+                   (bag! ix "mean i32 with an empty bag" (make-bag 5 3 3 1 nil tbl '(0 4 2 2 1 3) '(0 3 3 6) nil) nil))
+              (fx+ (bag! ix "weighted i64" (make-bag 5 2 3 0 t tbl '(4 0 1 1 2) '(0 2 5) (lcg-f32s 19 5 2.0 nil)) nil)
+                   (bag! ix "mean D=1030" (make-bag 3 2 1030 1 t (lcg-f32s 22 3090 1.0 nil) '(0 2 1) '(0 2 3) nil) nil)))
+         (fx+ (fx+ (bag! ix "backward mean" (make-bag 4 2 3 1 t (lcg-f32s 21 6 1.0 nil) '(3 0 1 2) '(0 3 4) nil) t)
+                   (bag! ix "backward duplicate ids"
+                         (make-bag 3 2 2 0 t (list (fr 0.1) (fr 0.2) (fr 0.3) (fr 0.4)) '(0 0 1) '(0 2 3) nil) t))
+              (fx+ (bag! ix "backward weighted mean i32"
+                         (make-bag 4 3 3 1 nil (lcg-f32s 24 9 1.0 nil) '(3 0 3 1 0) '(0 3 3 5) (lcg-f32s 25 5 2.0 nil)) t)
+                   (bag! ix "backward sum D=1030" (make-bag 3 2 1030 0 t (lcg-f32s 23 2060 1.0 nil) '(0 2 1) '(0 2 3) nil) t))))))
+
+;; Jagged/padded round trips (pad fill, length clamp and unowned rows) and run-length unique with its side outputs.
+(def- check-jagged! ((ix any)) -> i64
+  (let* ((uq (lambda ((out str)) -> (list i64)
+               (run-entry ix "alien_plan_unique_consecutive_i64" '(1 1 1) 1
+                 (list (ptr 1 (i64s '(10 20 20 30))) (ptr 2 (i64s '(-7 -7 -7 -7))) (ptr 3 (i64s '(-7 -7 -7 -7)))
+                       (ptr 4 (i64s '(-7 -7 -7 -7))) (ptr 5 (i64s '(-7))) (sc 's64 4)) out)))
+         (j2p (run-entry ix "alien_plan_jagged_to_padded_f32" '(1 1 1) 256
+                (list (ptr 1 (f32s '(1.0 2.0 3.0 4.0 5.0 6.0))) (ptr 2 (i64s '(0 2 3))) (ptr 3 (poison 12)) (sc 's64 2)
+                      (sc 's64 3) (sc 's32 2) (sc 's32 3) (sc 's32 1) (sc 'f32 -9.0)) "out"))
+         (p2j (run-entry ix "alien_plan_padded_to_jagged_f32" '(1 1 1) 256
+                (list (ptr 1 (f32s '(10.0 11.0 20.0 21.0 30.0 31.0 40.0 41.0))) (ptr 2 (i64s '(0 2 5)))
+                      (ptr 3 (mask32s '(0 0 1 1 1 -1))) (ptr 4 (poison 12)) (sc 's64 2) (sc 's64 6) (sc 's32 2) (sc 's32 2)
+                      (sc 's32 1)) "out")))
+    (fx+ (fx+ (same-words! "jagged to padded" j2p (f32s '(1.0 2.0 3.0 4.0 -9.0 -9.0 5.0 6.0 -9.0 -9.0 -9.0 -9.0)) t)
+              (same-words! "padded to jagged" p2j (f32s '(10.0 11.0 20.0 21.0 30.0 31.0 40.0 41.0 0.0 0.0 0.0 0.0)) t))
+         (fx+ (fx+ (same-words! "unique values" (funcall uq "out") (i64s '(10 20 30 -7)) nil)
+                   (same-words! "unique inverse" (funcall uq "inv") (i64s '(0 1 1 2)) nil))
+              (fx+ (same-words! "unique counts" (funcall uq "cnt") (i64s '(1 2 1 -7)) nil)
+                   (same-words! "unique total" (funcall uq "n_unique") (i64s '(3)) nil))))))
+
+;; Pin the exact parameter table and launch line of one entry, which the host packs by offset.
+(def- signature! ((ix any) (name str) (want str)) -> i64
+  (let* ((body (kernel-body ix name)) (got (sub body (fx+ 16 (len name)) (string-find body "\n{\n" 0))))
+    (check! (cat name ": signature " got) (equal got want))))
+
+;; The interpreter has no indexable .param space, so read batch copy's by-value table through a global pointer instead.
+(def- table-line ((line str)) -> str
+  (cond ((equal line ".param .align 8 .b8 p_tab[3072],") ".param .u64 p_tab,")
+        ((s/ends-with line ", p_tab;") (cat "ld.param.u64 " (sub line 8 (fx- (len line) 6)) "[p_tab];"))
+        ((s/starts-with line "ld.param.u64 ") (cat "ld.global.u64 " (sub line 13 (len line))))
+        (t line)))
+(def- table-lines ((lines (list str))) -> (list str)
+  (if (null lines) nil (cons (table-line (car lines)) (table-lines (cdr lines)))))
+
+;; Copy lengths 0 .. 111; most, including that of the last table row, are not multiples of 16.
+(def- copy-bytes ((i i64)) -> i64 (fxmod (fx+ (fx* i 37) 13) 112))
+
+;; Word j of the 32-word destination slot i after n rows ran: copied bytes, then the poison that must survive.
+(def- copied-word ((i i64) (j i64) (n i64)) -> i64
+  (let* ((left (fx- (if (fx< i n) (copy-bytes i) 0) (fx* 4 j))) (nb (cond ((fx< left 0) 0) ((fx> left 4) 4) (t left)))
+         (mask (fx- (fxshl 1 (fx* 8 nb)) 1)))
+    (fxor (fxand (copy-word (fx+ (fx* 32 i) j)) mask) (fxand 1178658816 (fx- 4294967295 mask)))))
+
+;; Source word k. Every byte is 0x80 .. 0xBF, so none is zero or equal to a poison byte.
+(def- copy-word ((k i64)) -> i64 (fxor 2155905152 (fxand (fx* k 2654435) 1061109567)))
+
+;; Run batch copy over a full 128-row table with n rows live and more blocks than rows; one buffer holds table, source and
+;; poisoned destination, and all of it is compared.
+(def- batch-copy! ((ix any) (n i64) (blocks i64)) -> i64
+  (let* ((base (sim-base)) (name "alien_plan_batch_copy")
+         (tab (i64s (flatten (tabulate 0 128 (lambda ((i i64)) -> any
+                (list (fx+ base (fx+ 19456 (fx* 128 i))) (fx+ base (fx+ 3072 (fx* 128 i))) (copy-bytes i)))))))
+         (head (append tab (tabulate 0 4096 (lambda ((k i64)) -> any (copy-word k)))))
+         (mod (string-join (table-lines (s/split-str (entry-module ix name) "\n")) "\n")))
+    (check! (cat "batch copy of " (str n) " rows")
+      (equal (run-module mod name (list blocks 2 1) 2 (list (ptr 1 (append head (poison 4096))) (sc 'u32 n)) "tab")
+             (append head (tabulate 0 4096 (lambda ((k i64)) -> any (copied-word (fx/ k 32) (fxmod k 32) n))))))))
+
+;; Batch copy and top-k: exact host-packed parameter tables, top-k's shared blocks and executed copies.
+(def- check-copy-topk! ((topk any) (bcopy any)) -> i64
+  (fx+ (fx+ (fx+ (entries-are! topk '("alien_topk_f32_radix")) (entries-are! bcopy '("alien_plan_batch_copy")))
+            (fx+ (signature! bcopy "alien_plan_batch_copy" "(\n.param .align 8 .b8 p_tab[3072],\n.param .u32 p_n\n)")
+                 (signature! topk "alien_topk_f32_radix"
+                   (cat "(\n.param .u64 p_x,\n.param .u64 p_vals,\n.param .u64 p_idx,\n.param .u32 p_N,\n.param .u32 p_K,\n"
+                        ".param .u32 p_S\n)\n.reqntid 1024, 1, 1"))))
+       (fx+ (has-all! "top-k shared blocks" (kernel-body topk "alien_topk_f32_radix")
+              '(".shared .align 16 .b8 tk_cand[32768];" ".shared .align 16 .b8 tk_hist[1024];"
+                ".shared .align 16 .b8 tk_wsum[256];" ".shared .align 16 .b8 tk_state[16];"))
+            (fx+ (fx+ (count-is! "batch copy raw PTX" (kernel-body bcopy "alien_plan_batch_copy") "ld.param.u64 " 3)
+                      (count-is! "batch copy raw PTX" (kernel-body bcopy "alien_plan_batch_copy") "ld.global.u64" 0))
+                 (fx+ (batch-copy! bcopy 128 128) (batch-copy! bcopy 3 5))))))
+
+;; Entry names of the recsys core module.
+(def- recsys-names () -> (list str)
+  '("alien_pr_tbe_fwd" "alien_pr_tbe_insert" "alien_pr_tbe_assign" "alien_pr_tbe_accum" "alien_pr_tbe_adagrad"
+    "alien_pr_tbe_quant_fwd" "alien_pr_interact_fwd" "alien_pr_interact_bwd" "alien_pr_gemm_epi" "alien_pr_p2j_bsearch"
+    "alien_pr_hstu_fwd" "alien_pr_hstu_dq" "alien_pr_hstu_dkv" "alien_pr_interact_fwd_smem" "alien_pr_interact_bwd_smem"))
+
+;; Verify the 17-entry plan module and the three modules that ship in the same overlay, then run the base kernels.
+(def- check-plan-ops! ((ptx str)) -> i64
+  (let ((rec (pops/emit-plan-recsys-ptx)) (topk (pops/emit-topk-f32-ptx)) (bcopy (pops/emit-batch-copy-ptx)) (ix (entry-index ptx)))
+    (fx+ (fx+ (fx+ (check-module! "plan ops" ptx "sm_80" 17 cg/verify-cabi-ptx)
+                   (fx+ (check-module! "plan recsys core" rec "sm_80" 15 cg/verify-cabi-ptx)
+                        (entries-are! (entry-index rec) (recsys-names))))
+              (fx+ (fx+ (check-module! "top-k radix" topk "sm_80" 1 cg/verify-cabi-ptx)
+                        (check-module! "batch copy" bcopy "sm_80" 1 cg/verify-cabi-ptx))
+                   (check-copy-topk! (entry-index topk) (entry-index bcopy))))
+         (fx+ (entries-are! ix
+                '("alien_plan_embedding_bag_f32" "alien_plan_embedding_bag_bwd_f32" "alien_plan_rowwise_adagrad_state_f32"
+                  "alien_plan_rowwise_adagrad_param_f32" "alien_plan_jagged_to_padded_f32" "alien_plan_padded_to_jagged_f32"
+                  "alien_plan_bucketize_f32_i64" "alien_plan_argsort_i64_rank" "alien_plan_unique_consecutive_i64"))
+              (fx+ (fx+ (fx+ (check-bucketize! ix) (check-argsort! ix)) (fx+ (check-rwad-state! ix) (check-rwad-param! ix)))
+                   (fx+ (check-bags! ix) (check-jagged! ix)))))))
+
+;;; Batched EmbeddingBag backward: strict and atomic kernels over packed multi-table descriptors.
+
+;; Fixture tables have disjoint scratch regions inside the simulator's first buffer. Dtype codes: 0 f32, 1 f16, 2 bf16.
+(struct Fixture
+  (id i64) (d i64) (grad-code i64) (weight-code i64) (idx64 bool) (off64 bool) (mean bool)
+  (indices (list i64)) (offsets (list i64)))
+
+;; Byte offset of a table-local location, beyond up to 8 packed descriptors (1024 B).
+(def- addr ((f Fixture) (off i64)) -> i64 (fx+ 1024 (fx+ (fx* (fixture-id f) 8192) off)))
+
+;; Set an aligned little-endian word in the simulator backing allocation.
+(def- put32 ((mem any) (addr i64) (val i64)) -> any
+  (pvec-set mem (fxshr addr 2) (fxand val 4294967295)))
+
+;; Set both limbs of a 64-bit field, preserving negative and high-word index fixtures.
+(def- put64 ((mem any) (addr i64) (val i64)) -> any
+  (let ((p (num/u64-from-fixnum val)))
+    (put32 (put32 mem addr (num/u64-lo p)) (fx+ addr 4) (num/u64-hi p))))
+
+;; Set a 16-bit half without touching its neighbor in the same word.
+(def- put16 ((mem any) (addr i64) (val i64)) -> any
+  (let ((old (pvec-ref mem (fxshr addr 2))))
+    (put32 mem addr (if (fx= (fxand addr 2) 0) (fxor (fxand old 4294901760) val) (fxor (fxand old 65535) (fxshl val 16))))))
+
+;; Zeroed word buffer of n words.
+(def- zero-words ((n i64)) -> any (words->pvec (repeat-onto n 0 nil) (pvec-empty)))
+
+;; Fill n consecutive u32 words starting at byte offset p with raw bit pattern w.
+(def- fill32 ((mem any) (p i64) (n i64) (w i64)) -> any
+  (if (fx<= n 0) mem (fill32 (put32 mem p w) (fx+ p 4) (fx- n 1) w)))
+
+;; Exact bits of x in the fixture dtype.
+(def- fp-bits ((x f64) (code i64)) -> i64
+  (cond ((fx= code 1) (bc/f16-to-bits x)) ((fx= code 2) (bc/bf16-to-bits x)) (t (bc/f32-to-bits x))))
+
+;; Varying signed non-integer fixture value i, quantized to the dtype the GPU loads.
+(def- qdatum ((i i64) (salt i64) (code i64)) -> f64
+  (let* ((x (f64/ (f64 (fx- (fxmod (fx+ (fx* i 13) salt) 29) 14)) 7.0)) (bits (fp-bits x code)))
+    (cond ((fx= code 1) (bc/bits-to-f16 bits)) ((fx= code 2) (bc/bits-to-bf16 bits)) (t (bc/bits-to-f32 bits)))))
+
+;; Store gradients or weights i .. n-1 of one dtype.
+(def- put-fps ((mem any) (p i64) (i i64) (n i64) (salt i64) (code i64)) -> any
+  (if (fx>= i n) mem
+    (let ((bits (fp-bits (qdatum i salt code) code)))
+      (put-fps (if (fx= code 0) (put32 mem (fx+ p (fx* i 4)) bits) (put16 mem (fx+ p (fx* i 2)) bits))
+               p (fx+ i 1) n salt code))))
+
+;; Pack one integer list in the chosen index or offset width.
+(def- put-ints ((mem any) (p i64) (xs (list i64)) (wide bool)) -> any
+  (cond ((null xs) mem)
+        (wide (put-ints (put64 mem p (car xs)) (fx+ p 8) (cdr xs) wide))
+        (t (put-ints (put32 mem p (car xs)) (fx+ p 4) (cdr xs) wide))))
+
+;; Pack the descriptor, inputs, guard words and an optional dirty output prefill of one table.
+(def- fixture-mem ((mem any) (f Fixture) (dirty-bits i64)) -> any
+  (let* ((d (fixture-d f)) (b (fx- (len (fixture-offsets f)) 1)) (l (len (fixture-indices f)))
+         (dy (addr f 0)) (vi (addr f 3072)) (of (addr f 3328)) (w (addr f 3584)) (out (addr f 4096))
+         (wc (fixture-weight-code f))
+         (shape-flags (fx+ (if (fixture-idx64 f) 4 0) (if (fixture-off64 f) 8 0)))
+         (dtype-flags (fx+ (if (fx>= wc 0) (fx+ 2 (fxshl wc 8)) 0) (fxshl (fixture-grad-code f) 4)))
+         (flags (fx+ (if (fixture-mean f) 1 0) (fx+ shape-flags dtype-flags)))
+         ;; ptx_interp assigns the first buffer synthetic id 0x100000 in the pointer's high word.
+         (base (sim-base))
+         (m0 (put-ints mem (fx* 128 (fixture-id f))
+               (list (fx+ base dy) (fx+ base vi) (fx+ base of) (fx+ base w) (fx+ base out) 5 d l b flags) t))
+         (m1 (put-ints (put-ints m0 vi (fixture-indices f) (fixture-idx64 f)) of (fixture-offsets f) (fixture-off64 f)))
+         (m2 (put-fps m1 dy 0 (fx* b d) (fx+ 5 (fixture-id f)) (fixture-grad-code f)))
+         (m3 (if (fx>= wc 0) (put-fps m2 w 0 l 17 wc) m2)))
+    (put32 (put32 (fill32 m3 out (fx* 5 d) dirty-bits) (fx- out 4) 305419896) (fx+ out (fx* 20 d)) 2596069104)))
+
+;; Synthetic address of byte 0 of the simulator's first buffer (id 2^20 in the high word).
+(def- sim-base () -> i64 4503599627370496)
+
+;; Accumulate one exact left-to-right f32 cell for a valid bag range.
+(def- ref-entries ((f Fixture) (row i64) (p i64) (end i64) (g f64) (acc f64)) -> f64
+  (if (fx>= p end) acc
+    (let* ((w (fixture-weight-code f)) (x (if (fx< w 0) g (fr (f64* g (qdatum p 17 w))))))
+      (ref-entries f row (fx+ p 1) end g (if (fx= row (at (fixture-indices f) p)) (fr (f64+ acc x)) acc)))))
+
+;; Visit the bags in order; invalid offset pairs never contribute.
+(def- ref-bags ((f Fixture) (row i64) (col i64) (b i64) (offs (list i64)) (acc f64)) -> f64
+  (if (null (cdr offs)) acc
+    (let* ((start (car offs)) (end (cadr offs))
+           (ok (and (fx>= start 0) (fx< start end) (fx<= end (len (fixture-indices f)))))
+           (g (qdatum (fx+ (fx* b (fixture-d f)) col) (fx+ 5 (fixture-id f)) (fixture-grad-code f)))
+           (scale (if (and (fixture-mean f) (fx> (fx- end start) 1)) (fr (f64/ 1.0 (f64 (fx- end start)))) 1.0)))
+      (ref-bags f row col (fx+ b 1) (cdr offs) (if ok (ref-entries f row start end (fr (f64* g scale)) acc) acc)))))
+
+;; Compare output cells from i on: exact bits for strict execution, a rounding bound for scatter.
+(def- check-cells! ((mem any) (f Fixture) (strict bool) (i i64)) -> i64
+  (let ((d (fixture-d f)))
+    (if (fx>= i (fx* 5 d)) 0
+      (let* ((bits (pvec-ref mem (fxshr (fx+ (addr f 4096) (fx* i 4)) 2)))
+             (got (bc/bits-to-f32 bits)) (want (ref-bags f (fx/ i d) (fxmod i d) 0 (fixture-offsets f) 0.0)))
+        (fx+ (check! (cat "embedding scatter table=" (str (fixture-id f)) " D=" (str d) " cell=" (str i)
+                          " got=" (str got) " want=" (str want))
+                     (if strict (fx= bits (bc/f32-to-bits want))
+                       (fle (fabs (f64- got want)) (f64* 0.000002 (f64+ 1.0 (fabs want))))))
+             (check-cells! mem f strict (fx+ i 1)))))))
+
+;; Check the two output guard words and every gradient cell of each table.
+(def- check-fixtures! ((mem any) (fs (list Fixture)) (strict bool)) -> i64
+  (if (null fs) 0
+    (let* ((f (car fs)) (out (fxshr (addr f 4096) 2)))
+      (fx+ (check! "embedding scatter output guards"
+             (and (fx= (pvec-ref mem (fx- out 1)) 305419896)
+                  (fx= (pvec-ref mem (fx+ out (fx* 5 (fixture-d f)))) 2596069104)))
+           (fx+ (check-cells! mem f strict 0) (check-fixtures! mem (cdr fs) strict))))))
+
+;; Launch one emitted entry over table memory m and block words (strict) or prefix sums (atomic); return the memory.
+(def- run-scatter ((ptx str) (m any) (words (list i64)) (grid i64) (p2 i64)) -> any
+  (let* ((blk (put-ints (zero-words (fx* 2 (len words))) 0 words t))
+         (r (pi/ptx-launch ptx (list grid 1 1) '(64 1 1)
+              (list (pi/ptx-arg-ptr (sim/make-simbuf 0 'u32 m)) (pi/ptx-arg-ptr (sim/make-simbuf 1 'u32 blk)) (sc 'u32 p2))
+              800000)))
+    (if (and (eq (car r) 'ok) (fx= (cadr r) 0))
+      (sim/simbuf-data (get (nth 2 r) "desc"))
+      (error (cat "embedding scatter launch failed: " (str r))))))
+
+;; Pack all tables, each output prefilled with dirty-bits.
+(def- pack-fixtures ((mem any) (fs (list Fixture)) (dirty-bits i64)) -> any
+  (if (null fs) mem (pack-fixtures (fixture-mem mem (car fs) dirty-bits) (cdr fs) dirty-bits)))
+
+;; One weighted sum table, one empty middle table and one unweighted mean table through both kernels. Offset 2^32 + 1 has
+;; low 32 bits below L = 20, so a 32-bit truncation reads a valid bag. The strict kernel zeroes dirty 7.0 outputs itself;
+;; the atomic kernel gets zeroed outputs, O(K) prefix sums and one block too many.
+(def- scatter-case! ((strict str) (atom str) (d i64) (grad i64) (weight i64) (idx64 bool) (mean-grad i64)) -> i64
+  (let* ((idx '(1 1 -1 1 3 1 5 1 2 2 1 1 1 1 1 1 1 -2147483648 1 3)) (wide (cons 4294967297 (cdr idx)))
+         (fs (list (make-fixture 0 d grad weight idx64 (not idx64) nil (if idx64 wide idx)
+                                 (if idx64 '(0 4 4 10 14 20 21 -1 20 20) '(0 4294967297 4 4 10 14 20 21 -1 20)))
+                   (make-fixture 1 7 0 -1 nil nil nil nil '(0 0 0))
+                   (make-fixture 2 7 mean-grad -1 t nil t wide '(0 1 3 7 10 20))))
+         (blocks (if (fx> d 64) '(0 1 4294967296 8589934592) '(0 4294967296 8589934592)))
+         (n (len blocks)))
+    (fx+ (check-fixtures! (run-scatter strict (pack-fixtures (zero-words 6400) fs 1088421888) blocks n n) fs t)
+         (check-fixtures! (run-scatter atom (pack-fixtures (zero-words 6400) fs 0) '(0 5 5 8) 9 3) fs nil))))
+
+;; Leading, consecutive middle and trailing empty tables: prefix sums '(0 0 3 3 3 7 7) put every boundary block 0..7,
+;; including the over-launched one, through the O(log K) search.
+(def- scatter-search! ((atom str)) -> i64
+  (let ((fs (list (make-fixture 0 3 0 -1 nil nil nil nil '(0 0 0))
+                  (make-fixture 1 5 0 -1 nil nil nil '(0 2 1 4 2 3 0 1) '(0 2 3 5 6 8))
+                  (make-fixture 2 4 0 -1 nil nil nil nil '(0 0))
+                  (make-fixture 3 4 0 -1 nil nil nil '(0 1) '(0))
+                  (make-fixture 4 3 1 2 t nil nil '(4 0 1 2 3 4 1 0 2 3) '(0 1 2 3 4 6 7 9 10))
+                  (make-fixture 5 3 0 -1 nil nil nil nil '(0 0 0)))))
+    (check-fixtures! (run-scatter atom (pack-fixtures (zero-words 12800) fs 0) '(0 0 3 3 3 7 7) 8 6) fs nil)))
+
+;; Subnormals survive the strict sum but flush to zero in red.global.add.f32. Table 0 adds +-2^-127 twice to row 0 and
+;; (1.0, 2^-149) once to row 1; table 1 adds 1.5*2^-126 and -2^-126, whose sum is subnormal.
+(def- scatter-subnormal! ((strict str) (atom str)) -> i64
+  (let* ((f0 (make-fixture 0 2 0 -1 nil nil nil '(0 0 1) '(0 2 3))) (f1 (make-fixture 1 1 0 -1 nil nil nil '(0 0) '(0 1 2)))
+         (m (put-ints (put-ints (pack-fixtures (zero-words 4224) (list f0 f1) 0)
+                                (addr f0 0) '(4194304 2151677952 1065353216 1) nil)
+                      (addr f1 0) '(12582912 2155872256) nil))
+         (cells (lambda ((mem any)) -> (list i64)
+                  (let ((o (fxshr (addr f0 4096) 2)))
+                    (list (pvec-ref mem o) (pvec-ref mem (fx+ o 1)) (pvec-ref mem (fx+ o 2)) (pvec-ref mem (fx+ o 3))
+                          (pvec-ref mem (fxshr (addr f1 4096) 2)))))))
+    (fx+ (same-words! "strict scatter keeps subnormals" (funcall cells (run-scatter strict m '(0 4294967296) 2 2))
+                      '(8388608 2155872256 1065353216 1 4194304) nil)
+         (same-words! "atomic scatter flushes subnormals" (funcall cells (run-scatter atom m '(0 1 2) 2 2))
+                      '(0 0 1065353216 0 0) nil))))
+
+;; Emit single kernel i of ks as its own module, unmodified.
+(def- emit-one ((ks (list any)) (i i64)) -> str
+  (let ((r (cg/emit-cabi-module 'sm_80 (list (nth i ks)))))
+    (if (eq (car r) 'ok) (cdr r) (error (cat "emit kernel " (str i) ": " (str (cdr r)))))))
+
+;; Position of a precedes the first position of b, and both occur.
+(def- precedes? ((text str) (a str) (b str)) -> bool
+  (let ((i (string-find text a 0))) (and (fx>= i 0) (fx> (string-find text b 0) i))))
+
+;; Odd widths, duplicate rows, empty tables and bags, malformed high-word offsets and mixed dtypes.
+(def- check-scatter! ((ptx str)) -> i64
+  (let* ((ks (multi/plan-ops-multi-kernels)) (strict (emit-one ks 1)) (atom (emit-one ks 2)))
+    (fx+ (fx+ (fx+ (entries-are! (entry-index ptx) '("alien_plan_emb_bag_multi_f32" "alien_plan_emb_bag_bwd_multi_f32"
+                                                       "alien_plan_emb_bag_bwd_atom_f32" "alien_plan_rwad_multi_f32"))
+                   (fx+ (check-module! "strict embedding scatter" strict "sm_80" 1 cg/verify-cabi-ptx)
+                        (check-module! "atomic embedding scatter" atom "sm_80" 1 cg/verify-cabi-ptx)))
+              (fx+ (fx+ (has-all! "atomic embedding scatter" atom
+                          '("red.global.add.f32" ".param .u64 p_pfx" ".param .u32 p_ntab"))
+                        (lacks-all! "atomic embedding scatter" atom '(".local")))
+                   (fx+ (check! "atomic scatter takes the reciprocal before the reduction"
+                                (precedes? atom "rcp.rn.f32" "red.global.add.f32"))
+                        (lacks-all! "strict embedding scatter" strict '("atom." "red.")))))
+         (fx+ (fx+ (fx+ (scatter-case! strict atom 1 0 0 nil 1) (scatter-case! strict atom 7 1 2 t 2))
+                   (fx+ (scatter-case! strict atom 33 2 1 nil 0) (scatter-case! strict atom 65 2 0 t 1)))
+              (fx+ (scatter-search! atom) (scatter-subnormal! strict atom))))))
+
+;;; Multi-tensor Muon: the full launch list over a packed blob, against an f32/bf16-emulating Newton-Schulz model.
+
+;; Hyperparameters (lr goes into the blob header) and one tensor of the step: r x c, bf16 gradient and model or f32, master,
+;; gradient, momentum buffer.
+(struct MuHyp (lr f64) (mom f64) (ns i64) (eps f64) (wd f64) (flags i64) (clip f64))
+(struct MuTen (r i64) (c i64) (bf bool) (w f64-vec) (g f64-vec) (b f64-vec))
+;; Model outputs: updated master, momentum buffer, first iterate X0 and final iterate X.
+(struct MuOut (w f64-vec) (b f64-vec) (x0 f64-vec) (x f64-vec))
+;; Packed blob: words, descriptors, tensor slot offsets, launch list, state offset and total bytes.
+(struct MuBlob (words (list i64)) (descs (list any)) (slots (list any)) (launch (list any)) (st i64) (bytes i64))
+
+;; Round through bf16.
+(def- bf ((x f64)) -> f64 (bc/bits-to-bf16 (bc/bf16-to-bits x)))
+
+;; Round to f32 when emu, else keep the exact f64 value.
+(def- rf ((emu bool) (x f64)) -> f64 (if emu (fr x) x))
+
+;; Deterministic f32 or bf16 values in [-amp, amp).
+(def- prand ((i i64) (seed i64) (amp f64) (half bool) (v !f64-vec)) -> f64-vec
+  (if (fx>= i (f64-vec-len v)) v
+    (let* ((h (fxand (fx+ (fx* (fx+ seed (fx* i 7919)) 1103515245) 12345) 2147483647))
+           (x (fr (f64* (f64- (f64* (f64/ (f64 (fxand h 1048575)) 1048576.0) 2.0) 1.0) amp))))
+      (prand (fx+ i 1) seed amp half (f64-vec-set v i (if half (bf x) x))))))
+
+;; Tensor with seeded master, gradient and momentum values.
+(def- mu-ten ((r i64) (c i64) (half bool) (seed i64) (g-amp f64) (b-amp f64)) -> MuTen
+  (let ((n (fx* r c)))
+    (make-muten r c half (prand 0 seed 1.0 nil (f64-vec-make n 0.0)) (prand 0 (fx+ seed 1) g-amp half (f64-vec-make n 0.0))
+                (prand 0 (fx+ seed 2) b-amp nil (f64-vec-make n 0.0)))))
+
+;; Momentum pass: b = mom b + clip g and u = g + mom b with Nesterov, else b. Returns (b u . sum of u^2 in f64).
+(def- mu-mom ((emu bool) (h MuHyp) (tn MuTen) (i i64) (b !f64-vec) (u !f64-vec) (ss f64)) -> any
+  (if (fx>= i (fx* (muten-r tn) (muten-c tn)))
+    (list b u ss)
+    (let* ((mom (rf emu (muhyp-mom h))) (g (rf emu (f64* (f64-vec-ref (muten-g tn) i) (rf emu (muhyp-clip h)))))
+           (bv (rf emu (f64+ (rf emu (f64* mom (f64-vec-ref (muten-b tn) i))) g)))
+           (uv (if (fx= (fxand (muhyp-flags h) 4) 0) bv (rf emu (f64+ g (rf emu (f64* mom bv)))))))
+      (mu-mom emu h tn (fx+ i 1) (f64-vec-set b i bv) (f64-vec-set u i uv) (f64+ ss (f64* uv uv))))))
+
+;; Index in X of flat [R, C] index i; X is [min, max], transposed when R > C.
+(def- mu-xi ((r i64) (c i64) (i i64)) -> i64 (if (fx> r c) (fx+ (fx* (fxmod i c) r) (fx/ i c)) i))
+
+;; First iterate X0[xi(i)] = bf16(f32(u[i] inv)).
+(def- mu-x0 ((emu bool) (r i64) (c i64) (u f64-vec) (inv f64) (i i64) (x !f64-vec)) -> f64-vec
+  (if (fx>= i (fx* r c)) x
+    (let ((v (rf emu (f64* (f64-vec-ref u i) inv))))
+      (mu-x0 emu r c u inv (fx+ i 1) (f64-vec-set x (mu-xi r c i) (if emu (bf v) v))))))
+
+;; Sequential dot product of p[po ..] and q[qo + k qs].
+(def- mu-dot ((emu bool) (p f64-vec) (po i64) (q f64-vec) (qo i64) (qs i64) (k i64) (acc f64)) -> f64
+  (if (fx<= k 0) acc
+    (mu-dot emu p (fx+ po 1) q (fx+ qo qs) qs (fx- k 1)
+            (rf emu (f64+ acc (rf emu (f64* (f64-vec-ref p po) (f64-vec-ref q qo))))))))
+
+;; out[i, j] = bf16(alpha sum_k P[i, k] Q[k, j] + beta R[i, j]) with P rows of kd and Q[k, j] = q[k qks + j qcs].
+(def- mu-mm ((emu bool) (p f64-vec) (kd i64) (q f64-vec) (qks i64) (qcs i64) (cols i64) (alpha f64) (beta f64) (rr f64-vec)
+             (e i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= e (f64-vec-len out)) out
+    (let* ((v0 (rf emu (f64* alpha (mu-dot emu p (fx* (fx/ e cols) kd) q (fx* (fxmod e cols) qcs) qks kd 0.0))))
+           (v (if (f64= beta 0.0) v0 (rf emu (f64+ v0 (rf emu (f64* beta (f64-vec-ref rr e))))))))
+      (mu-mm emu p kd q qks qcs cols alpha beta rr (fx+ e 1) (f64-vec-set out e (if emu (bf v) v))))))
+
+;; Quintic Newton-Schulz iterations A = X X^T, B = -4.7750 A + 2.0315 A A, X = 3.4445 X + B X on X [m, n].
+(def- mu-ns ((emu bool) (x f64-vec) (m i64) (n i64) (it i64)) -> f64-vec
+  (if (fx<= it 0) x
+    (let* ((a (mu-mm emu x n x 1 n m 1.0 0.0 x 0 (f64-vec-make (fx* m m) 0.0)))
+           (b (mu-mm emu a m a m 1 m (fr 2.0315) (fr -4.7750) a 0 (f64-vec-make (fx* m m) 0.0))))
+      (mu-ns emu (mu-mm emu b m x n 1 n 1.0 (fr 3.4445) x 0 (f64-vec-make (fx* m n) 0.0)) m n (fx- it 1)))))
+
+;; Aspect scale sqrt(max(1, R / C)).
+(def- mu-scale ((emu bool) (tn MuTen)) -> f64
+  (let ((q (rf emu (f64/ (f64 (muten-r tn)) (f64 (muten-c tn)))))) (rf emu (f64sqrt (if (f64> q 1.0) q 1.0)))))
+
+;; Master update W (1 - lr wd) - lr scale X[xi(i)].
+(def- mu-upd ((emu bool) (tn MuTen) (x f64-vec) (stp f64) (wdf f64) (i i64) (w !f64-vec)) -> f64-vec
+  (if (fx>= i (f64-vec-len w)) w
+    (let ((xv (f64-vec-ref x (mu-xi (muten-r tn) (muten-c tn) i))))
+      (mu-upd emu tn x stp wdf (fx+ i 1)
+              (f64-vec-set w i (rf emu (f64- (rf emu (f64* (f64-vec-ref (muten-w tn) i) wdf)) (rf emu (f64* stp xv)))))))))
+
+;; Learning rate of the step: 0.25 from the optimizer state when LR_FROM_STATE is set, else the header's.
+(def- mu-lr ((h MuHyp)) -> f64 (if (fx= (fxand (muhyp-flags h) 32) 0) (muhyp-lr h) 0.25))
+
+;; Master update of tn from iterate x under h.
+(def- mu-master ((emu bool) (h MuHyp) (tn MuTen) (x f64-vec)) -> f64-vec
+  (let ((lr (rf emu (mu-lr h))))
+    (mu-upd emu tn x (rf emu (f64* lr (mu-scale emu tn))) (rf emu (f64- 1.0 (rf emu (f64* lr (rf emu (muhyp-wd h))))))
+            0 (f64-vec-make (fx* (muten-r tn) (muten-c tn)) 0.0))))
+
+;; One full Muon step for a tensor.
+(def- mu-step ((emu bool) (h MuHyp) (tn MuTen)) -> MuOut
+  (let* ((r (muten-r tn)) (c (muten-c tn)) (n (fx* r c))
+         (mm (mu-mom emu h tn 0 (f64-vec-make n 0.0) (f64-vec-make n 0.0) 0.0))
+         (inv (f64/ 1.0 (f64+ (f64sqrt (nth 2 mm)) (rf emu (muhyp-eps h)))))
+         (x0 (mu-x0 emu r c (nth 1 mm) inv 0 (f64-vec-make n 0.0)))
+         (x (mu-ns emu x0 (if (fx< r c) r c) (if (fx< r c) c r) (muhyp-ns h))))
+    (make-muout (mu-master emu h tn x) (nth 0 mm) x0 x)))
+
+;; Round up to a multiple of 256.
+(def- al256 ((v i64)) -> i64 (fx* (fx/ (fx+ v 255) 256) 256))
+
+;; Chunks, m x m tiles and m x n tiles of one tensor.
+(def- mu-counts ((tn MuTen)) -> (list i64)
+  (let* ((r (muten-r tn)) (c (muten-c tn)) (n (fx* r c)) (tr (fx/ (fx+ r 63) 64)) (tc (fx/ (fx+ c 63) 64))
+         (tm (if (fx< tr tc) tr tc)))
+    (list (if (fx> n 65536) 256 (fx/ (fx+ n 255) 256)) (fx* tm tm) (fx* tr tc))))
+
+;; Sum of count j over the tensors.
+(def- mu-total ((ts (list MuTen)) (j i64)) -> i64
+  (if (null ts) 0 (fx+ (nth j (mu-counts (car ts))) (mu-total (cdr ts) j))))
+
+;; Work-table entries of every tensor from index ti: chunks when j is 0, else m x m (1) or m x n (2) tiles.
+(def- mu-table ((ts (list MuTen)) (j i64) (ti i64)) -> (list i64)
+  (if (null ts)
+    nil
+    (let* ((tn (car ts))
+           (r (muten-r tn))
+           (c (muten-c tn))
+           (n (nth j (mu-counts tn)))
+           (cols
+             (fx/
+               (fx+
+                 (cond
+                   ((fx= j 1) (if (fx< r c) r c))
+                   ((fx< r c) c)
+                   (t r))
+                 63)
+               64)))
+      (append
+        (tabulate 0 n (lambda ((e i64)) -> any
+          (if (fx= j 0) (fxor (fxshl ti 32) e) (fxor (fxshl ti 48) (fxor (fxshl (fx/ e cols) 26) (fxmod e cols))))))
+        (mu-table (cdr ts) j (fx+ ti 1))))))
+
+;; Master, gradient, momentum and model offsets of each tensor from p, then the first free offset.
+(def- mu-slots ((ts (list MuTen)) (p i64)) -> (list any)
+  (if (null ts) (list p)
+    (let* ((n (fx* (muten-r (car ts)) (muten-c (car ts)))) (ge (fx* n (if (muten-bf (car ts)) 2 4)))
+           (g (fx+ p (al256 (fx* 4 n)))) (b (fx+ g (al256 ge))) (md (fx+ b (al256 (fx* 4 n)))))
+      (cons (list p g b md) (mu-slots (cdr ts) (fx+ md (al256 ge)))))))
+
+;; Bytes of X and of the m x m scratch of one tensor.
+(def- mu-xbytes ((tn MuTen)) -> i64 (al256 (fx* 2 (fx* (muten-r tn) (muten-c tn)))))
+(def- mu-abytes ((tn MuTen)) -> i64
+  (let ((m (if (fx< (muten-r tn) (muten-c tn)) (muten-r tn) (muten-c tn)))) (al256 (fx* 2 (fx* m m)))))
+
+;; Workspace bytes of all tensors.
+(def- mu-work ((ts (list MuTen))) -> i64
+  (if (null ts) 0 (fx+ (fx* 2 (fx+ (mu-xbytes (car ts)) (mu-abytes (car ts)))) (mu-work (cdr ts)))))
+
+;; Sixteen-word descriptors: slot addresses, shape, X / X' / A / B workspace offsets, first chunk, chunks, flags, scale.
+(def- mu-descs ((ts (list MuTen)) (slots (list any)) (cur i64) (cb i64)) -> (list any)
+  (if (null ts) nil
+    (let* ((tn (car ts)) (sl (car slots)) (xs (mu-xbytes tn)) (as (mu-abytes tn)) (nch (car (mu-counts tn)))
+           (x2 (fx+ cur (fx* 2 xs))))
+      (cons (list (fx+ (sim-base) (nth 0 sl)) (fx+ (sim-base) (nth 1 sl)) (fx+ (sim-base) (nth 2 sl)) (fx+ (sim-base) (nth 3 sl))
+                  (muten-r tn) (muten-c tn) cur (fx+ cur xs) x2 (fx+ x2 as) cb nch (if (muten-bf tn) 0 1)
+                  (bc/f32-to-bits (mu-scale t tn)) 0 0)
+            (mu-descs (cdr ts) (cdr slots) (fx+ x2 (fx* 2 as)) (fx+ cb nch))))))
+
+;; Three GEMM launches per iteration from it on, then the final update: (kernel grid block argument).
+(def- mu-gemms ((nch i64) (nmm i64) (nmn i64) (it i64) (ns i64)) -> (list any)
+  (if (fx>= it ns) (list (list 3 nch 256 0))
+    (let ((par (fxshl (fxand it 1) 2)))
+      (cons (list 2 nmm 128 par)
+            (cons (list 2 nmm 128 (fx+ par 1)) (cons (list 2 nmn 128 (fx+ par 2)) (mu-gemms nch nmm nmn (fx+ it 1) ns)))))))
+
+;; Lay out the header, descriptors, work tables, workspace, tensors and optimizer state of one step. The 256-byte gap
+;; after the workspace absorbs the two-byte shift of mu-unaligned!.
+(def- mu-blob ((ts (list MuTen)) (h MuHyp)) -> MuBlob
+  (let* ((k (length ts)) (nch (mu-total ts 0)) (nmm (mu-total ts 1)) (nmn (mu-total ts 2))
+         (off-ch (fx+ 128 (fx* 128 k))) (off-mm (fx+ off-ch (fx* 8 nch))) (off-mn (fx+ off-mm (fx* 8 nmm)))
+         (off-key (fx+ off-mn (fx* 8 nmn))) (db (al256 (fx+ off-key (fx* 8 (fx+ 11 (fx* 18 k))))))
+         (ws (al256 (fx+ db (fx* 8 nch)))) (total (fx+ ws (mu-work ts)))
+         (slots (mu-slots ts (al256 (fx+ total 256)))) (st (nth k slots)) (descs (mu-descs ts slots ws 0))
+         (hdr (list k nch off-ch nmm off-mm nmn off-mn db (bc/f32-to-bits (muhyp-lr h)) (bc/f32-to-bits (muhyp-mom h))
+                    (bc/f32-to-bits (muhyp-wd h)) (bc/f32-to-bits (muhyp-eps h)) (muhyp-flags h) (muhyp-ns h) total off-key)))
+    (make-mublob (append hdr (append (flatten descs) (append (mu-table ts 0 0) (append (mu-table ts 1 0) (mu-table ts 2 0)))))
+                 descs slots
+                 (cons (list 0 nch 256 0) (cons (list 1 nch 256 0) (mu-gemms nch nmm nmn 0 (muhyp-ns h))))
+                 st (fx+ st 256))))
+
+;; Concatenate a list of lists.
+(def- flatten ((xs (list any))) -> (list i64)
+  (if (null xs) nil (append (car xs) (flatten (cdr xs)))))
+
+;; Store v from element i as f32 or bf16.
+(def- put-vec ((mem any) (off i64) (v f64-vec) (half bool) (i i64)) -> any
+  (if (fx>= i (f64-vec-len v)) mem
+    (let ((x (f64-vec-ref v i)))
+      (put-vec (if half (put16 mem (fx+ off (fx* i 2)) (bc/bf16-to-bits x)) (put32 mem (fx+ off (fx* i 4)) (bc/f32-to-bits x)))
+               off v half (fx+ i 1)))))
+
+;; Load into v from element i as f32 or bf16.
+(def- get-vec ((mem any) (off i64) (half bool) (i i64) (v !f64-vec)) -> f64-vec
+  (if (fx>= i (f64-vec-len v)) v
+    (let* ((a (fx+ off (fx* i (if half 2 4)))) (w (pvec-ref mem (fxshr a 2))))
+      (get-vec mem off half (fx+ i 1)
+               (f64-vec-set v i (if half (bc/bits-to-bf16 (fxand (fxshr w (fx* 8 (fxand a 2))) 65535)) (bc/bits-to-f32 w)))))))
+
+;; bf16-rounded copy of v from element i.
+(def- bf-vec ((v f64-vec) (i i64) (o !f64-vec)) -> f64-vec
+  (if (fx>= i (f64-vec-len v)) o (bf-vec v (fx+ i 1) (f64-vec-set o i (bf (f64-vec-ref v i))))))
+
+;; Model-dtype view of a master vector.
+(def- as-model ((tn MuTen) (v f64-vec)) -> f64-vec
+  (if (muten-bf tn) (bf-vec v 0 (f64-vec-make (f64-vec-len v) 0.0)) v))
+
+;; Store every tensor at its slots; with grads-only, store zeroed gradients instead.
+(def- put-tensors ((mem any) (ts (list MuTen)) (slots (list any)) (grads-only bool)) -> any
+  (if (null ts) mem
+    (let* ((tn (car ts)) (sl (car slots)) (half (muten-bf tn)))
+      (put-tensors
+        (if grads-only
+          (put-vec mem (nth 1 sl) (f64-vec-make (f64-vec-len (muten-g tn)) 0.0) half 0)
+          (put-vec (put-vec (put-vec (put-vec mem (nth 0 sl) (muten-w tn) nil 0) (nth 1 sl) (muten-g tn) half 0)
+                            (nth 2 sl) (muten-b tn) nil 0)
+                   (nth 3 sl) (as-model tn (muten-w tn)) half 0))
+        (cdr ts) (cdr slots) grads-only))))
+
+;; Blob memory with the state's learning rate 0.25 (f64), clip and found_inf fields set.
+(def- mu-memory ((bl MuBlob) (ts (list MuTen)) (clip f64) (found f64)) -> any
+  (let ((st (mublob-st bl)))
+    (put32 (put32 (put32 (put-tensors (put-ints (zero-words (fxshr (mublob-bytes bl) 2)) 0 (mublob-words bl) t)
+                                      ts (mublob-slots bl) nil)
+                         (fx+ st 20) (bc/f32-to-bits found))
+                  (fx+ st 24) (bc/f32-to-bits clip))
+           (fx+ st 92) 1070596096)))
+
+;; Run launches in order over blob memory.
+(def- mu-run ((mods (list str)) (ls (list any)) (mem any) (st i64)) -> any
+  (if (null ls) mem
+    (let* ((l (car ls))
+           (r (pi/ptx-launch (nth (nth 0 l) mods) (list (nth 1 l) 1 1) (list (nth 2 l) 1 1)
+                (list (sim/sim-arg-slice 'u32 (sim/make-simbuf 0 'u32 mem)) (sc 'u64 (fx+ (sim-base) st)) (sc 'u32 (nth 3 l)))
+                1000000000)))
+      (if (and (eq (car r) 'ok) (fx= (cadr r) 0))
+        (mu-run mods (cdr ls) (sim/simbuf-data (get (nth 2 r) "base")) st)
+        (error (cat "Muon launch " (str l) " failed: " (str r)))))))
+
+;; Largest |a - b|, infinite when any element is not finite.
+(def- max-diff ((a f64-vec) (b f64-vec) (i i64) (m f64)) -> f64
+  (if (fx>= i (f64-vec-len a)) m
+    (let ((d (fabs (f64- (f64-vec-ref a i) (f64-vec-ref b i)))))
+      (max-diff a b (fx+ i 1) (cond ((or (nan? d) (inf? d)) (f64/ 1.0 0.0)) ((f64> d m) d) (t m))))))
+
+;; True when a and b hold the same f32 bits.
+(def- same-vec? ((a f64-vec) (b f64-vec) (i i64)) -> bool
+  (or (fx>= i (f64-vec-len a))
+      (and (fx= (bc/f32-to-bits (f64-vec-ref a i)) (bc/f32-to-bits (f64-vec-ref b i))) (same-vec? a b (fx+ i 1)))))
+
+;; Largest bf16 ulp distance; +0 and -0 are 0 apart.
+(def- max-ulp ((a f64-vec) (b f64-vec) (i i64) (m i64)) -> i64
+  (if (fx>= i (f64-vec-len a)) m
+    (let* ((ord (lambda ((x f64)) -> i64 (let ((h (bc/bf16-to-bits x))) (if (fx< h 32768) h (fx- 32768 h)))))
+           (d (fx- (funcall ord (f64-vec-ref a i)) (funcall ord (f64-vec-ref b i)))) (e (if (fx< d 0) (fx- 0 d) d)))
+      (max-ulp a b (fx+ i 1) (if (fx> e m) e m)))))
+
+;; Check tensor i after a full step: pre is memory after the norm pass (X0 intact), post after the last launch. Momentum,
+;; the master (recomputed from the kernel's own X) and the model store are bit exact; X0 is within one bf16 ulp and X
+;; within the emulation and exact-f64 tolerances. zeroed says whether ZERO_GRAD ran.
+(def- check-step! ((pre any) (post any) (bl MuBlob) (ts (list MuTen)) (h MuHyp) (i i64) (zeroed bool)) -> i64
+  (if (fx>= i (length ts)) 0
+    (let* ((tn (nth i ts)) (sl (nth i (mublob-slots bl))) (desc (nth i (mublob-descs bl))) (n (fx* (muten-r tn) (muten-c tn)))
+           (vec-at (lambda ((mem any) (off i64) (half bool)) -> f64-vec (get-vec mem off half 0 (f64-vec-make n 0.0))))
+           (emu (mu-step t h tn)) (x0 (funcall vec-at pre (nth 6 desc) t))
+           (x (funcall vec-at post (nth (if (fx= (fxand (muhyp-ns h) 1) 1) 7 6) desc) t))
+           (w (funcall vec-at post (nth 0 sl) nil)) (tag (cat "Muon step tensor " (str i)))
+           (want-g (if zeroed (f64-vec-make n 0.0) (muten-g tn))))
+      (fx+ (fx+ (fx+ (check! (cat tag ": momentum is bit exact") (same-vec? (funcall vec-at post (nth 2 sl) nil) (muout-b emu) 0))
+                     (check! (cat tag ": X0 within 1 bf16 ulp") (fx<= (max-ulp x0 (muout-x0 emu) 0 0) 1)))
+                (fx+ (check! (cat tag ": X matches the emulated iteration") (fle (max-diff x (muout-x emu) 0 0.0) 0.03))
+                     (check! (cat tag ": X matches the exact f64 iteration")
+                             (fle (max-diff x (muout-x (mu-step nil h tn)) 0 0.0) 0.06))))
+           (fx+ (fx+ (check! (cat tag ": master is bit exact given X") (same-vec? w (mu-master t h tn x) 0))
+                     (check! (cat tag ": model store is bit exact")
+                             (same-vec? (funcall vec-at post (nth 3 sl) (muten-bf tn)) (as-model tn w) 0)))
+                (fx+ (check! (cat tag ": gradient store") (same-vec? (funcall vec-at post (nth 1 sl) (muten-bf tn)) want-g 0))
+                     (check-step! pre post bl ts h (fx+ i 1) zeroed)))))))
+
+;; Run one step, pausing after the norm pass, and check every tensor.
+(def- mu-case! ((mods (list str)) (ts (list MuTen)) (h MuHyp)) -> i64
+  (let* ((bl (mu-blob ts h)) (ls (mublob-launch bl)) (st (mublob-st bl))
+         (pre (mu-run mods (take 2 ls) (mu-memory bl ts (muhyp-clip h) 0.0) st)))
+    (check-step! pre (mu-run mods (drop 2 ls) pre st) bl ts h 0 (not (fx= (fxand (muhyp-flags h) 8) 0)))))
+
+;; An overflowed step (found_inf) zeroes the gradients and leaves every other byte alone across all launches.
+(def- mu-skip! ((mods (list str)) (ts (list MuTen)) (h MuHyp)) -> i64
+  (let* ((bl (mu-blob ts h)) (m (mu-memory bl ts 1.0 1.0)))
+    (check! "Muon found_inf step zeroes gradients and touches nothing else"
+      (equal (mu-run mods (mublob-launch bl) m (mublob-st bl)) (put-tensors m ts (mublob-slots bl) t)))))
+
+;; Check an aligned step, then shift the X, X', A and B workspaces by two bytes: that forces the scalar staging path, whose
+;; results must match the aligned u64 path bit for bit.
+(def- mu-unaligned! ((mods (list str)) (tn MuTen) (h MuHyp)) -> i64
+  (let* ((ts (list tn)) (bl (mu-blob ts h)) (m (mu-memory bl ts (muhyp-clip h) 0.0)) (st (mublob-st bl)) (ls (mublob-launch bl))
+         (d (nth 0 (mublob-descs bl))) (n (fx* (muten-r tn) (muten-c tn)))
+         (shifted (put-ints m 176 (list (fx+ (nth 6 d) 2) (fx+ (nth 7 d) 2) (fx+ (nth 8 d) 2) (fx+ (nth 9 d) 2)) t))
+         (pre (mu-run mods (take 2 ls) m st)) (a (mu-run mods (drop 2 ls) pre st)) (b (mu-run mods ls shifted st))
+         (x-off (nth (if (fx= (fxand (muhyp-ns h) 1) 1) 7 6) d)) (w-off (nth 0 (nth 0 (mublob-slots bl))))
+         (vec-at (lambda ((mem any) (off i64) (half bool)) -> f64-vec (get-vec mem off half 0 (f64-vec-make n 0.0)))))
+    (fx+ (check-step! pre a bl ts h 0 nil)
+         (fx+ (check! "Muon unaligned workspace: X is bit exact"
+                      (same-vec? (funcall vec-at a x-off t) (funcall vec-at b (fx+ x-off 2) t) 0))
+              (check! "Muon unaligned workspace: master is bit exact"
+                      (same-vec? (funcall vec-at a w-off nil) (funcall vec-at b w-off nil) 0))))))
+
+;; Verify the four Muon entries and pin their launch dims, tensor-core staging, f64 norm and state-driven learning rate.
+(def- check-muon-structure! ((ptx str)) -> i64
+  (let* ((r (multi/emit-plan-muon-ptx-result)) (ix (entry-index ptx)) (k-sum (kernel-body ix "alien_plan_muon_pre_sum_bf16"))
+         (k-norm (kernel-body ix "alien_plan_muon_pre_norm_bf16")) (k-mm (kernel-body ix "alien_plan_muon_gns_gemm_bf16"))
+         (k-post (kernel-body ix "alien_plan_muon_post_bf16")))
+    (fx+ (fx+ (check-module! "Muon" (cdr r) "sm_80" 4 cg/verify-cabi-ptx)
+              (lacks-all! "Muon" (cdr r) '(".local" "atom." "red.global" "\nred.")))
+         (fx+ (fx+ (fx+ (has-all! "Muon pre_sum" k-sum '(".reqntid 256, 1, 1" "st.global.f64" "mul.rn.f64"))
+                        (count-is! "Muon pre_sum" k-sum "shfl.sync.down.b32" 10))
+                   (fx+ (has-all! "Muon pre_norm" k-norm '(".reqntid 256, 1, 1" "ld.global.f64" "sqrt.rn.f64" "div.rn.f64"
+                                                           "cvt.rn.f32.f64" "cvt.rn.bf16.f32"))
+                        (lacks-all! "Muon pre_norm" k-norm '("sqrt.rn.f32"))))
+              (fx+ (fx+ (has-all! "Muon GEMM" k-mm '(".reqntid 128, 1, 1"))
+                        (fx+ (count-is! "Muon GEMM" k-mm "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32" 16)
+                             (count-is! "Muon GEMM" k-mm "bar.sync 0;" 1)))
+                   (fx+ (has-all! "Muon post" k-post '(".reqntid 256, 1, 1" "ld.global.f64" "setp.ge.f64" "setp.le.f64"
+                                                       "cvt.rn.bf16.f32"))
+                        (count-is! "Muon post" k-post "setp.lt.f32" 2)))))))
+
+;; Clip 0.25 and eps 0.25 both move X0 far enough that ignoring either one fails the one-ulp check.
+(def- mu-sensitive! ((tn MuTen) (h MuHyp)) -> i64
+  (let* ((x0 (muout-x0 (mu-step t h tn)))
+         (far (lambda ((eps f64) (clip f64)) -> bool
+                (f64> (max-diff x0 (muout-x0 (mu-step t (make-muhyp (muhyp-lr h) (muhyp-mom h) (muhyp-ns h) eps (muhyp-wd h)
+                                                                    (muhyp-flags h) clip) tn)) 0 0.0) 0.02))))
+    (fx+ (check! "Muon X0 depends on eps" (funcall far 1e-7 (muhyp-clip h)))
+         (check! "Muon X0 depends on clip" (funcall far (muhyp-eps h) 1.0)))))
+
+;; Flags: 1 USE_NORM, 4 NESTEROV, 8 ZERO_GRAD, 32 LR_FROM_STATE. Wide, bf16 tall, zero-gradient and multi-tile tensors
+;; run together. Three iterations are odd and still visit both X pages; the normed step runs the production five. 64 x 68
+;; adds the ping-pong staging pages, the k = 64 tail and the mixed tile edge. The header's 0.5 and the state's 0.25 learning
+;; rates differ, and one case clears LR_FROM_STATE, so using the wrong source breaks the bit-exact master check.
+(def- check-muon! ((ptx str)) -> i64
+  (let* ((ks (multi/plan-muon-kernels)) (mods (tabulate 0 4 (lambda ((i i64)) -> any (emit-one ks i))))
+         (small (list (mu-ten 3 5 nil 11 2.0 0.25) (mu-ten 7 2 t 21 2.0 0.25) (mu-ten 2 3 nil 31 0.0 0.0)))
+         (ts (append small (list (mu-ten 66 65 nil 41 1.5 0.1)))) (normed (make-muhyp 0.5 0.9 5 0.25 0.1 45 0.25)))
+    (fx+ (fx+ (check-muon-structure! ptx) (mu-sensitive! (car ts) normed))
+         (fx+ (fx+ (mu-case! mods ts (make-muhyp 0.5 0.9 3 1e-7 0.1 36 1.0))
+                   (fx+ (mu-case! mods small normed) (mu-case! mods small (make-muhyp 0.5 0.9 3 1e-7 0.1 4 1.0))))
+              (fx+ (mu-skip! mods ts normed)
+                   (mu-unaligned! mods (mu-ten 64 68 nil 51 1.5 0.1) (make-muhyp 0.5 0.9 2 1e-7 0.1 36 1.0)))))))
+
+;;; AlienVLM and AlienMoE bundles: verified modules, entry lists and the instruction contracts of each architecture.
+
+;; Trim every string.
+(def- trim-all ((xs (list str))) -> (list str)
+  (if (null xs) nil (cons (s/trim (car xs)) (trim-all (cdr xs)))))
+
+;; Put a VLM entry in the verifier's one-item-per-line dialect: only the signature layout changes, plus the spelling of a
+;; scalar shared cell and of an all-zero vector store. The verifier then reads every instruction as emitted.
+(def- verifier-form ((entry str)) -> str
+  (let* ((lp (string-find entry "(" 0)) (rp (string-find entry ")" lp)) (open (string-find entry "{" rp)))
+    (s/replace-all
+      (s/replace-all
+        (cat (sub entry 0 lp) "(\n" (string-join (trim-all (s/split-str (sub entry (fx+ lp 1) rp) ",")) ",\n") "\n)\n"
+             (s/replace-all (s/trim (sub entry (fx+ rp 1) open)) " ." "\n.") "\n{" (sub entry (fx+ open 1) (len entry)))
+        ".u32 sV_nan;" ".u32 sV_nan[1];")
+      "st.shared.v4.b32 [%u_sa], {0, 0, 0, 0};"
+      "st.shared.b32 [%u_sa], 0; st.shared.b32 [%u_sa+4], 0; st.shared.b32 [%u_sa+8], 0; st.shared.b32 [%u_sa+12], 0;")))
+
+;; Append the verifier forms of the named entries to one buffer.
+(def- push-forms ((ix any) (names (list str)) (sb !strbuf)) -> !strbuf
+  (if (null names) sb (push-forms ix (cdr names) (strbuf-push-str! sb (verifier-form (kernel-body ix (car names)))))))
+
+;; Operands of every add.cc.u64 from position i on, joined with those of the addc.u64 that must come next.
+(def- carry-pairs ((text str) (i i64)) -> (list str)
+  (let ((a (string-find text "add.cc.u64 " i)))
+    (if (fx< a 0) nil
+      (let* ((e (string-find text "; " a)) (e2 (string-find text ";" (fx+ e 1))) (hi (sub text (fx+ e 2) e2)))
+        (cons (cat (sub text (fx+ a 11) e) " | " (if (s/starts-with hi "addc.u64 ") (sub hi 9 (len hi)) (cat "no carry-in: " hi)))
+              (carry-pairs text e2))))))
+
+;; The sampler's 128-bit additions in program order, low limbs then high limbs: Z sum and reduction, threshold product and
+;; its ceiling, K* bins, tie mass, tie bucket and i*, target product, K_sel bins, tie mass, tie bucket and final pick.
+(def- sampler-carries () -> (list str)
+  (let ((aq "%rd_al, %rd_al, %rd_ql | %rd_ah, %rd_ah, %rd_qh") (nb "%rd_nl, %rd_al, %rd_bl | %rd_nh, %rd_ah, %rd_bh")
+        (product "%rd_t1, %rd_t1, %rd_t0 | %rd_t2, %rd_t2, 0"))
+    (list aq "%rd_al, %rd_al, %rd_bl | %rd_ah, %rd_ah, %rd_bh" product "%rd_tl, %rd_tl, 1 | %rd_th, %rd_th, 0" nb aq nb aq
+          product nb aq nb "%rd_nl, %rd_al, %rd_ql | %rd_nh, %rd_ah, %rd_qh")))
+
+;; Ampere VLM entries inside the verifier's dialect; k_vlm_sample_step adds 128-bit carry chains, which are outside it.
+(def- vlm-names () -> (list str)
+  '("k_vlm_bicubic_horiz_u8" "k_vlm_bicubic_vert_u8" "k_vlm_qwen_patchify_frame" "k_vlm_siglip_patchify_img"
+    "k_vlm_siglip_add_bias_pos" "k_vlm_rmsnorm" "k_vlm_layernorm" "k_vlm_add_bias_res" "k_vlm_add_bias_inplace"
+    "k_vlm_swiglu" "k_vlm_gelu_inplace" "k_vlm_check_finite_bf16" "k_vlm_native_gemm_bf16" "k_vlm_zero_tail_rows"
+    "k_vlm_vit_qkv_rope2d" "k_vlm_unpermute_to_persist" "k_vlm_validate_token_ids" "k_vlm_embed_gather" "k_vlm_vis_scatter"
+    "k_vlm_prefill_rope3d_kv" "k_vlm_flash_varlen_bf16_d80" "k_vlm_flash_varlen_bf16_d128" "k_vlm_flash_siglip_direct_bf16"
+    "k_vlm_siglip_map_attn" "k_vlm_siglip_map_proj_q" "k_vlm_decode_embed" "k_vlm_decode_rope3d_kv" "k_vlm_paged_gqa_split"
+    "k_vlm_paged_gqa_merge" "k_vlm_decode_gemv_bf16" "k_vlm_decode_gemv_res_bf16" "k_vlm_decode_gu_swiglu_bf16"
+    "k_vlm_check_logits_finite_fp32" "k_vlm_commit_row_verdict" "k_vlm_compact_out_tokens" "k_vlm_greedy_stage1"
+    "k_vlm_greedy_stage2"))
+
+;; Pin the 38 Ampere and 3 Hopper VLM entries, tensor-core GEMMs, async copies, TMA loads and register rebalancing.
+(def- check-vlm! () -> i64
+  (let* ((sm80 (vlm/vlm-sm80-ptx-str)) (sm90 (vlm/vlm-sm90-ptx-str)) (banned '(".local" "bra.uni" "%pm0" "%pm1"))
+         (ix (entry-index sm80)) (sampler (kernel-body ix "k_vlm_sample_step")) (pairs (carry-pairs sampler 0))
+         ((sb !strbuf) (push-forms ix (vlm-names) (strbuf-push-str! (strbuf-new (len sm80)) (get ix "")))))
+    (fx+ (fx+ (fx+ (check-module! "VLM Ampere" (strbuf-to-str sb) "sm_80" 37 cg/verify-cabi-ptx-isa)
+                   (check-module! "VLM Hopper" sm90 "sm_90a" 3 cg/verify-cabi-ptx-isa))
+              (fx+ (fx+ (count-is! "VLM Ampere" sm80 ".visible .entry " 38) (entries-are! ix (cons "k_vlm_sample_step" (vlm-names))))
+                   (fx+ (check! (cat "VLM sampler: 128-bit carry pairs " (str pairs)) (equal pairs (sampler-carries)))
+                        (count-is! "VLM sampler" sampler "addc.u64 " (length (sampler-carries))))))
+         (fx+ (fx+ (fx+ (lacks-all! "VLM Ampere" sm80 banned) (lacks-all! "VLM Hopper" sm90 banned))
+                   (entries-are! (entry-index sm90) '("k_vlm_sm90_fa3_varlen_bf16_d128" "k_vlm_bf16_to_fp8_rowwise" "k_vlm_decode_gemv_fp8")))
+              (fx+ (has-all! "VLM Ampere" sm80
+                     '(".version 7.0" "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32" "cp.async.cg.shared.global"
+                       "ldmatrix.sync.aligned.m8n8.x4.shared.b16" "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16"))
+                   (has-all! "VLM Hopper" sm90
+                     '(".version 8.5" "wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16" "mbarrier.init.shared::cta.b64"
+                       "cp.async.bulk.tensor.2d.shared::cluster.global" "setmaxnreg.inc.sync.aligned.u32"
+                       "cvt.rn.satfinite.e4m3x2.f32")))))))
+
+;; Run a repository tool from the checkout root.
+(def- run-tool ((args (list str))) -> any (!io !exec) (sh/exec-timeout 120 nil args ""))
+
+;; Every emitter closure compiles with no capabilities, so emission cannot read files, spawn tools or keep state.
+(def- pure-emitters! ((files (list str))) -> i64 (!io !exec)
+  (if (null files) 0
+    (let ((r (run-tool (list "build/alien" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "--caps" "none" "--check-only"
+                             "--file" (car files)))))
+      (fx+ (check! (cat (car files) " is pure: " (at r 1) (at r 2)) (fx= (at r 0) 0)) (pure-emitters! (cdr files))))))
+
+;; Emit one MoE module with its production CLI, which verifies before writing. The MoE modules live outside the module
+;; roots of this suite, so they cannot be imported here.
+(def- emit-moe ((dir str) (mode str)) -> str (!io !fs-ro !exec)
+  (let* ((out (sh/path-join dir (cat mode ".ptx")))
+         (r (run-tool (list "build/alien-run" "--lib-dir" "lib" "ext/ml/moe/emit_moe_ptx.aln" mode out))))
+    (if (and (fx= (at r 0) 0) (s/contains (at r 1) (cat "VERIFIED " mode " ")))
+      (read-file out)
+      (error (cat "emit_moe_ptx " mode ": " (at r 1) (at r 2))))))
+
+;; Names pre + x + post for each x, in front of rest.
+(def- names-of ((pre str) (xs (list str)) (post str) (rest (list str))) -> (list str)
+  (if (null xs) rest (cons (cat pre (car xs) post) (names-of pre (cdr xs) post rest))))
+
+;; Entry names of the core, BF16, quantized and Hopper MoE modules, without the amoe_ prefix and _kernel suffix.
+(def- moe-core-names () -> (list str)
+  '("quant_dense_bf16_to_fp8" "quant_fp8_per_token" "router_topk" "aux_loss_part" "aux_loss_finalize" "dispatch_c1"
+    "dispatch_s1_hist" "dispatch_s2a_scan" "dispatch_s2b_merge" "dispatch_s2c_offsets" "dispatch_s2d_tilemap"
+    "dispatch_s3_rank" "permute_prefill" "permute_m40" "combine_bf16" "splitk_reduce_swiglu" "splitk_reduce_down" "pack_w4"))
+(def- moe-bf16-names () -> (list str)
+  '("shared_bf16_gu" "shared_bf16_dn" "sm80_bf16_gate_up_tm16_g0" "sm80_bf16_gate_up_tm16_g1" "sm80_bf16_down_tm16_p0"
+    "sm80_bf16_down_tm16_p1" "sm80_bf16_gate_up_prefill64" "sm80_bf16_down_prefill64" "sm80_gemv_b1_gate_up"
+    "sm80_gemv_b1_down" "shared_gate_up_tc_bm16" "shared_gate_up_tc_bm64" "shared_down_tc_bm16" "shared_down_tc_bm64"))
+(def- moe-quant-names () -> (list str)
+  (let ((gu '("tm16_g1" "tm16_g0" "tm64_g0")) (dn '("tm16_p1" "tm16_p0" "tm64_p0")) (u "sm80_quant_gate_up_") (d "sm80_quant_down_"))
+    (names-of u gu "_dt3_b0" (names-of u gu "_dt2_b0" (names-of u gu "_dt1_b0" (names-of u gu "_dt1_b1"
+      (names-of d dn "_dt3" (names-of d dn "_dt2" (names-of d dn "_dt1" nil)))))))))
+(def- moe-hopper-names () -> (list str)
+  '("sm90_bf16_gate_up_prefill64" "sm90_bf16_down_prefill64_1wg" "sm90_bf16_down_prefill64_2wg"
+    "sm90_fp8_gate_up_prefill64_pc" "sm90_fp8_gate_up_prefill64_b128" "sm90_fp8_down_prefill64_1wg_pc"
+    "sm90_fp8_down_prefill64_1wg_b128" "sm90_fp8_down_prefill64_2wg_pc" "sm90_fp8_down_prefill64_2wg_b128"))
+
+;; Verify one MoE module again in process and pin its exact entry list and forbidden forms.
+(def- moe-module! ((label str) (ptx str) (target str) (names (list str)) (verify (fn (str) (pair sym any)))) -> i64
+  (fx+ (check-module! label ptx target (length names) verify)
+       (fx+ (entries-are! (entry-index ptx) (names-of "amoe_" names "_kernel" nil)) (lacks-all! label ptx '(".local" "bra.uni")))))
+
+;; The CLI refuses to write through a symlink and leaves its target alone.
+(def- moe-symlink! ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((target (sh/path-join dir "target.ptx")) (link (sh/path-join dir "link.ptx")) (_w (write-file target "KEEP"))
+         (made (run-tool (list "ln" "-s" target link)))
+         (r (run-tool (list "build/alien-run" "--lib-dir" "lib" "ext/ml/moe/emit_moe_ptx.aln" "core" link))))
+    (check! "emit_moe_ptx refuses a symlinked output"
+      (and (fx= (at made 0) 0) (not (fx= (at r 0) 0)) (equal (read-file target) "KEEP")))))
+
+;; Pin all 62 MoE entries, compensated exp, async copies, the four-stage Hopper pipeline and 64-bit global addressing.
+(def- check-moe! ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((core (emit-moe dir "core")) (bf16 (emit-moe dir "sm80_bf16")) (quant (emit-moe dir "sm80_quant"))
+        (hopper (emit-moe dir "sm90_hopper")))
+    (fx+ (fx+ (fx+ (moe-module! "MoE core" core "sm_80" (moe-core-names) cg/verify-cabi-ptx)
+                   (moe-module! "MoE BF16" bf16 "sm_80" (moe-bf16-names) cg/verify-cabi-ptx))
+              (fx+ (moe-module! "MoE quantized" quant "sm_80" (moe-quant-names) cg/verify-cabi-ptx)
+                   (moe-module! "MoE Hopper" hopper "sm_90a" (moe-hopper-names) cg/verify-cabi-ptx-isa)))
+         (fx+ (fx+ (fx+ (has-all! "MoE core" core '("fma.rn.f32")) (has-all! "MoE BF16" bf16 '("mma.sync.aligned.m16n8k16")))
+                   (fx+ (has-all! "MoE quantized" quant '("cp.async.cg"))
+                        (lacks-all! "MoE Hopper" hopper '("ex2.approx" "p_max_tasks"))))
+              (fx+ (fx+ (has-all! "MoE Hopper" hopper
+                          '("cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier"
+                            "cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier" "setmaxnreg.dec.sync.aligned.u32 40;"
+                            "setmaxnreg.inc.sync.aligned.u32 232;" "wgmma.wait_group.sync.aligned 1;"
+                            "wgmma.mma_async.sync.aligned.m64n64k16" "wgmma.mma_async.sync.aligned.m64n128k32" "fma.rn.f32"
+                            "mul.lo.u64"))
+                        (check! "MoE Hopper: s32 products only index the tile grid"
+                                (fx<= (count-occ hopper "mul.lo.s32" 0 0) 63)))
+                   (moe-symlink! dir))))))
+
+;;; SPIR-V: a verifier written from the SPIR-V 1.0 operand grammar, independent of the emitter's own opcode tables.
+
+;; Section (specification 2.4 order) and operand shape of each supported opcode. Shape letters: T result type, R result id,
+;; i id, l literal, s string; a trailing * repeats the letter before it zero or more times.
+(def- op-shape ((op i64)) -> (? (pair i64 str))
+  (case op
+    (17 '(0 . "l")) (10 '(1 . "s")) (11 '(2 . "Rs")) (14 '(3 . "ll")) (15 '(4 . "lisi*")) (16 '(5 . "ill*"))
+    ((71) '(7 . "ill*")) (72 '(7 . "illl*"))
+    ((19 20) '(8 . "R")) (21 '(8 . "Rll")) (22 '(8 . "Rl")) (23 '(8 . "Ril")) (28 '(8 . "Rii")) (29 '(8 . "Ri"))
+    ((30) '(8 . "Ri*")) (32 '(8 . "Rli")) (33 '(8 . "Rii*")) (43 '(8 . "TRll*")) (59 '(8 . "TRl"))
+    (54 '(9 . "TRli")) (56 '(9 . "")) (248 '(10 . "R")) (61 '(10 . "TRi")) (62 '(10 . "ii")) (65 '(10 . "TRii*"))
+    (80 '(10 . "TRii*")) (81 '(10 . "TRill*")) (12 '(10 . "TRilii*"))
+    ((111 112 127 156 157 168) '(10 . "TRi")) (169 '(10 . "TRiii"))
+    ((128 129 130 131 132 133 134 136 137 166 167 170 171 174 176 180 184 186 194 195 196 197 199) '(10 . "TRii"))
+    (224 '(10 . "iii")) (246 '(10 . "iil")) (247 '(10 . "il")) (249 '(10 . "i")) (250 '(10 . "iii"))
+    ((253 255) '(10 . "")) (else nil)))
+
+;; Verifier memory holds one 8-slot record per id: 0 defining opcode, 1 storage class, 2 pointee or type, 3 decoration
+;; bits (1 Block, 2 DescriptorSet, 4 Binding, 8 BuiltIn, 16 ArrayStride), 4 members, 5 member offset mask, 6 pending
+;; forward uses (1 any id, 2 label), 7 defined inside a function. Id 0 is invalid, so record 0 keeps the running state:
+;; 0 error code, 1 section, 2 in function, 3 in block, 4 in entry block, 5 merge awaits its branch, 6 seen-once bits,
+;; 7 current label. Slot 1 of a label is set once its block declares a loop merge.
+(def- vr ((m &i64-vec) (id i64) (f i64)) -> i64 (i64-vec-ref m (fx+ (fx* id 8) f)))
+(def- vw ((m !i64-vec) (id i64) (f i64) (v i64)) -> !i64-vec (i64-vec-set m (fx+ (fx* id 8) f) v))
+
+;; Record the first error; later ones keep it.
+(def- bad ((m !i64-vec) (code i64)) -> !i64-vec (if (fx= (vr m 0 0) 0) (vw m 0 0 code) m))
+
+;; Fail with code unless ok.
+(def- need ((m !i64-vec) (ok bool) (code i64)) -> !i64-vec (if ok m (bad m code)))
+
+;; Error names by code.
+(def- spv-error ((code i64)) -> str
+  (at (vec "" "bad header" "word count overruns the module" "unsupported opcode" "section out of order"
+           "wrong operand count" "id out of bound" "id defined twice" "use before definition" "label misuse"
+           "type operand is not a type" "function nesting" "block structure" "merge without a branch"
+           "function variable placement" "forward reference never defined" "resource interface" "missing module declaration"
+           "loop header without a merge")
+      code))
+
+;; Words taken by the nul-terminated string at a.
+(def- str-words ((w i64-vec) (a i64) (end i64)) -> i64
+  (cond ((fx>= a end) 0) ((fx= (fxshr (i64-vec-ref w a) 24) 0) 1) (t (fx+ 1 (str-words w (fx+ a 1) end)))))
+
+;; Check one id operand: bound, definition order (or a recorded forward use) and labels only where labels belong.
+(def- use-id ((m !i64-vec) (op i64) (id i64) (n i64) (bound i64)) -> !i64-vec
+  (if (or (fx< id 1) (fx>= id bound)) (bad m 6)
+    (let* ((label (or (fx= op 249) (fx= op 246) (and (fx= op 247) (fx= n 0)) (and (fx= op 250) (fx> n 0))))
+           (fwd (or label (fx= op 15) (fx= op 16) (fx= op 71) (fx= op 72))) (d (vr m id 0)))
+      (cond
+        ((and (fx= d 0) fwd) (let ((old (vr m id 6))) (vw m id 6 (fx+ (fx+ (fxand old 1) (if (fx= (fxand old 1) 0) 1 0))
+                                                                     (if (or label (fx>= old 2)) 2 0)))))
+        ((fx= d 0) (bad m 8))
+        ((not (fx= (if label 248 0) (if (fx= d 248) 248 0))) (bad m 9))
+        ;; A branch to a label already seen is a back edge, so that block must have declared its merge.
+        (t (let ((ok (or (not label) (fx= op 246) (fx= op 247) (fx= (vr m id 1) 1)))) (need m ok 18)))))))
+
+;; Define result id under op, resolving earlier forward uses.
+(def- def-id ((m !i64-vec) (op i64) (id i64) (bound i64)) -> !i64-vec
+  (cond ((or (fx< id 1) (fx>= id bound)) (bad m 6))
+        ((not (fx= (vr m id 0) 0)) (bad m 7))
+        ((and (fx>= (vr m id 6) 2) (not (fx= op 248))) (bad m 9))
+        (t (let ((in-fn (vr m 0 2))) (vw (vw m id 0 op) id 7 in-fn)))))
+
+;; Match operand words a .. end-1 against shape letters from p; n counts the operands seen after the result.
+(def- match-shape ((m !i64-vec) (w i64-vec) (op i64) (shape str) (p i64) (a i64) (end i64) (n i64) (bound i64)) -> !i64-vec
+  (let* ((done (fx>= p (len shape))) (star (and (fx< (fx+ p 1) (len shape)) (fx= (byte shape (fx+ p 1)) 42)))
+         (c (if done 0 (byte shape p))) (next (cond (star p) (t (fx+ p 1)))))
+    (cond
+      ((not (fx= (vr m 0 0) 0)) m)
+      (done (need m (fx= a end) 5))
+      ((fx>= a end) (if star (match-shape m w op shape (fx+ p 2) a end n bound) (bad m 5)))
+      ((fx= c 115) (match-shape m w op shape next (fx+ a (str-words w a end)) end (fx+ n 1) bound))
+      (t
+       (let* ((x (i64-vec-ref w a))
+              ((m1 !i64-vec)
+               (case c
+                 (105 (use-id m op x n bound))
+                 (82 (def-id m op x bound))
+                 (84 (let ((ok (and (fx> x 0) (fx< x bound) (fx>= (vr m x 0) 19) (fx<= (vr m x 0) 33)))) (need m ok 10)))
+                 (else m))))
+         (match-shape m1 w op shape next (fx+ a 1) end (if (or (fx= c 84) (fx= c 82)) n (fx+ n 1)) bound))))))
+
+;; Record decorations, pointer facts, struct sizes and the declarations every module needs exactly once.
+(def- note-facts ((m !i64-vec) (w i64-vec) (op i64) (a i64) (wc i64)) -> !i64-vec
+  (let ((x (i64-vec-ref w (fx+ a 1))) (y (if (fx> wc 2) (i64-vec-ref w (fx+ a 2)) 0)) (z (if (fx> wc 3) (i64-vec-ref w (fx+ a 3)) 0)))
+    (case op
+      (71 (let ((bit (case y (2 1) (34 2) (33 4) (11 8) (6 16) (else 0))) (old (vr m x 3)))
+            (if (fx= (fxand old bit) 0) (vw m x 3 (fx+ old bit)) m)))
+      (72 (let ((old (vr m x 5)) (bit (if (fx< y 32) (fxshl 1 y) 0)))
+            (if (and (fx= z 35) (fx= (fxand old bit) 0)) (vw m x 5 (fx+ old bit)) m)))
+      (30 (vw m x 4 (fx- wc 2)))
+      (32 (vw (vw m x 1 y) x 2 z))
+      (59 (vw (vw m y 1 z) y 2 x))
+      ((14 15 17) (let ((bit (case op (14 1) (15 2) (else 4))) (old (vr m 0 6)))
+                    (cond ((fx= (fxand old bit) 0) (vw m 0 6 (fx+ old bit))) ((fx= op 17) m) (t (bad m 17)))))
+      (else m))))
+
+;; Track function, block and merge structure around one instruction with first operand x and storage class sc.
+(def- note-flow ((m !i64-vec) (op i64) (x i64) (sc i64)) -> !i64-vec
+  (let ((fn (vr m 0 2)) (blk (vr m 0 3)) (entry (vr m 0 4)) (merge (vr m 0 5)))
+    (case op
+      (54 (vw (vw (need m (fx= fn 0) 11) 0 2 1) 0 4 1))
+      (56 (vw (need (need m (fx= fn 1) 11) (fx= blk 0) 12) 0 2 0))
+      (248 (vw (vw (need m (and (fx= fn 1) (fx= blk 0)) 12) 0 3 1) 0 7 x))
+      (59 (if (fx= fn 0) (need m (not (fx= sc 7)) 14) (need m (and (fx= blk 1) (fx= entry 1) (fx= sc 7)) 14)))
+      (else
+        (if (fx= fn 0) m
+          (let* ((label (vr m 0 7)) ((m0 !i64-vec) (if (fx= op 246) (vw m label 1 1) m))
+                 ((m1 !i64-vec) (need (need m0 (fx= blk 1) 12) (or (fx= merge 0) (fx= op 249) (fx= op 250)) 13))
+                 ((m2 !i64-vec) (vw (vw m1 0 4 0) 0 5 (if (or (fx= op 246) (fx= op 247)) 1 0))))
+            (if (or (fx= op 249) (fx= op 250) (fx= op 253) (fx= op 255)) (vw m2 0 3 0) m2)))))))
+
+;; Verify instructions from word a on.
+(def- verify-ins ((m !i64-vec) (w i64-vec) (a i64) (bound i64)) -> !i64-vec
+  (let ((n (i64-vec-len w)))
+    (cond
+      ((not (fx= (vr m 0 0) 0)) m)
+      ((fx>= a n) (let ((closed (fx= (vr m 0 2) 0))) (need m closed 11)))
+      (t
+       (let* ((h (i64-vec-ref w a)) (wc (fxshr h 16)) (op (fxand h 65535)) (sh (op-shape op)))
+         (cond
+           ((or (fx= wc 0) (fx> (fx+ a wc) n)) (bad m 2))
+           ((null sh) (bad m 3))
+           (t
+            (let* ((fn (vr m 0 2)) (last (vr m 0 1)) (sec (if (fx= fn 1) (if (fx= op 59) 10 (car sh)) (car sh)))
+                   ((m1 !i64-vec) (need m (if (fx= fn 1) (fx>= sec 9) (and (fx>= sec last) (fx< sec 10))) 4))
+                   ((m2 !i64-vec) (match-shape m1 w op (cdr sh) 0 (fx+ a 1) (fx+ a wc) 0 bound)))
+              (if (not (fx= (vr m2 0 0) 0)) m2
+                (let* (((m3 !i64-vec) (if (fx> wc 1) (note-facts m2 w op a wc) m2))
+                       ((m4 !i64-vec) (note-flow m3 op (if (fx> wc 1) (i64-vec-ref w (fx+ a 1)) 0) (if (fx= op 59) (i64-vec-ref w (fx+ a 3)) 0))))
+                  (verify-ins (vw m4 0 1 (if (fx= fn 1) 9 sec)) w (fx+ a wc) bound)))))))))))
+
+;; Interface rules of one global variable: storage buffers and push constants are decorated blocks, inputs are builtins.
+(def- var-ok? ((m &i64-vec) (id i64)) -> bool
+  (let* ((pt (vr m id 2)) (st (vr m pt 2)) (block (and (fx= (vr m st 0) 30) (fx= (fxand (vr m st 3) 1) 1)))
+         (offsets (fx= (vr m st 5) (fx- (fxshl 1 (vr m st 4)) 1))))
+    (and (fx= (vr m pt 0) 32) (fx= (vr m pt 1) (vr m id 1))
+         (case (vr m id 1)
+           (12 (and block offsets (fx= (fxand (vr m id 3) 6) 6)))
+           (9 (and block offsets))
+           (1 (fx= (fxand (vr m id 3) 8) 8))
+           (4 t) (else nil)))))
+
+;; Final per-id rules: forward uses resolved, interface decorations present, runtime arrays strided, one push block.
+(def- verify-ids ((m !i64-vec) (id i64) (bound i64) (pushes i64)) -> !i64-vec
+  (if (or (fx>= id bound) (not (fx= (vr m 0 0) 0)))
+    (let ((all (fx= (vr m 0 6) 7))) (need (need m (fx<= pushes 1) 16) all 17))
+    (let* ((op (vr m id 0)) (global (and (fx= op 59) (fx= (vr m id 7) 0))) (sc1 (vr m id 1))
+           (linked (or (not (fx= op 0)) (fx= (vr m id 6) 0))) (var (or (not global) (var-ok? m id)))
+           (strided (or (not (fx= op 29)) (fx= (fxand (vr m id 3) 16) 16))))
+      (verify-ids (need (need (need m linked 15) var 16) strided 16) (fx+ id 1) bound
+                  (if (and global (fx= sc1 9)) (fx+ pushes 1) pushes)))))
+
+;; Verify a whole module; the result is "" or the name of the first violated rule.
+(def- spv-verify ((w i64-vec)) -> str
+  (let ((bound (if (fx> (i64-vec-len w) 5) (i64-vec-ref w 3) 0)))
+    (if (not (and (fx> bound 1) (fx< bound 65536) (fx= (i64-vec-ref w 0) 119734787) (fx= (i64-vec-ref w 1) 65536)
+                  (fx= (i64-vec-ref w 4) 0)))
+      (spv-error 1)
+      (let* (((m0 !i64-vec) (i64-vec-make (fx* 8 bound) 0)) ((m1 !i64-vec) (verify-ins m0 w 5 bound))
+             ((m2 !i64-vec) (verify-ids m1 1 bound 0)))
+        (spv-error (vr m2 0 0))))))
+
+;; Word vector of a list.
+(def- wvec-fill ((xs (list i64)) (i i64) (v !i64-vec)) -> i64-vec
+  (if (null xs) v (wvec-fill (cdr xs) (fx+ i 1) (i64-vec-set v i (car xs)))))
+(def- wvec ((xs (list i64))) -> i64-vec (wvec-fill xs 0 (i64-vec-make (length xs) 0)))
+
+;; Word offset of the n-th instruction with opcode op from a, or 0.
+(def- find-op ((w i64-vec) (op i64) (n i64) (a i64)) -> i64
+  (cond ((fx>= a (i64-vec-len w)) 0)
+        ((fx= (fxand (i64-vec-ref w a) 65535) op) (if (fx= n 0) a (find-op w op (fx- n 1) (fx+ a (fxshr (i64-vec-ref w a) 16)))))
+        (t (find-op w op n (fx+ a (fxshr (i64-vec-ref w a) 16))))))
+
+;; Word offset of the instruction after the one at a.
+(def- after ((w i64-vec) (a i64)) -> i64 (fx+ a (fxshr (i64-vec-ref w a) 16)))
+
+;; Function id of the GLCompute entry point named exactly "main" from word a on, or 0.
+(def- main-entry ((w i64-vec) (a i64)) -> i64
+  (let ((b (find-op w 15 0 a)))
+    (cond ((fx= b 0) 0)
+          ((and (fx= (i64-vec-ref w (fx+ b 1)) 5) (fx= (i64-vec-ref w (fx+ b 3)) 1852399981) (fx= (i64-vec-ref w (fx+ b 4)) 0))
+           (i64-vec-ref w (fx+ b 2)))
+          (t (main-entry w (after w b))))))
+
+;; Word offset of the six-word LocalSize execution mode of function fn from word a on, or 0.
+(def- local-size ((w i64-vec) (fn i64) (a i64)) -> i64
+  (let ((b (find-op w 16 0 a)))
+    (cond ((fx= b 0) 0)
+          ((and (fx= (fxshr (i64-vec-ref w b) 16) 6) (fx= (i64-vec-ref w (fx+ b 1)) fn) (fx= (i64-vec-ref w (fx+ b 2)) 17)) b)
+          (t (local-size w fn (after w b))))))
+
+;; Words lo .. hi-1 of w in front of rest.
+(def- words-of ((w i64-vec) (lo i64) (hi i64) (rest (list i64))) -> (list i64)
+  (if (fx>= lo hi) rest (words-of w lo (fx- hi 1) (cons (i64-vec-ref w (fx- hi 1)) rest))))
+
+;; w with word i replaced.
+(def- patched ((w i64-vec) (i i64) (v i64)) -> i64-vec
+  (wvec (words-of w 0 i (cons v (words-of w (fx+ i 1) (i64-vec-len w) nil)))))
+
+;; w with the first instructions of opcodes op1 and op2 swapped; op1 comes first.
+(def- swapped ((w i64-vec) (op1 i64) (op2 i64)) -> i64-vec
+  (let* ((a (find-op w op1 0 5)) (b (find-op w op2 0 5)) (a1 (fx+ a (fxshr (i64-vec-ref w a) 16)))
+         (b1 (fx+ b (fxshr (i64-vec-ref w b) 16))))
+    (check! "swap fixture order" (and (fx> a 0) (fx> b a)))
+    (wvec (words-of w 0 a (words-of w b b1 (words-of w a1 b (words-of w a a1 (words-of w b1 (i64-vec-len w) nil))))))))
+
+;; The verifier must name rule want for a corrupted module.
+(def- rejects! ((label str) (w i64-vec) (want i64)) -> i64
+  (let ((got (spv-verify w)))
+    (check! (cat "SPIR-V verifier on " label ": got '" got "', want '" (spv-error want) "'") (equal got (spv-error want)))))
+
+;; Offset of the first Binding decoration from word a on.
+(def- find-binding ((w i64-vec) (a i64)) -> i64
+  (let ((b (find-op w 71 0 a))) (if (fx= (i64-vec-ref w (fx+ b 2)) 33) b (find-binding w (after w b)))))
+
+;; Eighteen structural and semantic corruptions of the add kernel and of hand-written modules are all named correctly.
+(def- check-spv-rejects! ((w i64-vec)) -> i64
+  (let* ((n (i64-vec-len w)) (head '(0 131089 1 196622 0 1 262159 5 4 109)) (c0 (find-op w 43 0 5)) (c1 (find-op w 43 1 5))
+         (mul (find-op w 132 0 5)) (loop (find-op w 246 0 5))
+         (tiny (lambda ((bound i64) (rest (list i64))) -> i64-vec
+                 (wvec (append (list 119734787 65536 0 bound) (append head rest))))))
+    (fx+ (fx+ (fx+ (fx+ (rejects! "a bad magic" (patched w 0 119734786) 1) (rejects! "version 1.3" (patched w 1 66304) 1))
+                   (fx+ (rejects! "a nonzero schema" (patched w 4 1) 1) (rejects! "a small id bound" (patched w 3 6) 6)))
+              (fx+ (fx+ (rejects! "a truncated module" (wvec (words-of w 0 (fx- n 1) nil)) 11)
+                        (rejects! "a word count overrun" (patched w (find-op w 56 0 5) 589880) 2))
+                   (fx+ (rejects! "a missing Binding" (patched w (fx+ (find-binding w 5) 2) 34) 16)
+                        (rejects! "a missing ArrayStride" (patched w (fx+ (find-op w 71 0 5) 2) 2) 16))))
+         (fx+ (fx+ (fx+ (fx+ (rejects! "a loop without its merge" (wvec (words-of w 0 loop (words-of w (fx+ loop 4) n nil))) 18)
+                             (rejects! "a missing Offset" (patched w (fx+ (find-op w 72 1 5) 3) 0) 16))
+                        (rejects! "a duplicate id" (patched w (fx+ c1 2) (i64-vec-ref w (fx+ c0 2))) 7))
+                   (fx+ (rejects! "an operand out of bound" (patched w (fx+ mul 3) (fx+ (i64-vec-ref w 3) 5)) 6)
+                        (rejects! "an unterminated block" (patched w (find-op w 253 0 5) 65592) 12)))
+              (fx+ (fx+ (rejects! "a decoration after types" (swapped w 71 19) 4)
+                        (rejects! "a load before its pointer" (swapped w 65 61) 8))
+                   (fx+ (rejects! "a 3-word OpVariable"
+                          (funcall tiny 8 '(131091 1 196641 2 1 262176 3 7 1 327734 1 4 0 2 131320 5 196667 3 6 65789 65592)) 5)
+                        (fx+ (rejects! "a 3-word OpTypePointer"
+                               (funcall tiny 7 '(131091 1 196641 2 1 196640 3 7 327734 1 4 0 2 131320 5 65789 65592)) 5)
+                             (rejects! "a 3-word OpMemberDecorate"
+                               (funcall tiny 7 '(196680 1 0 131091 1 196641 2 1 327734 1 4 0 2 131320 5 65789 65592)) 5))))))))
+
+;; Kernel contracts the Vulkan host binds against: bindings, push-constant words and workgroup size, in kernel order.
+(def- vk-contracts () -> (list any)
+  '(("add_f32" 3 1 64 1) ("swiglu_f32" 3 1 64 1) ("rmsnorm_f32" 3 4 64 1) ("softmax_f32" 2 2 64 1) ("rope_f32" 4 4 64 1)
+    ("gemm_f32" 3 5 16 16) ("gemv_f32" 3 3 64 1) ("q8_0_gemv" 4 2 64 1) ("embed_f32" 3 4 64 1) ("q4_g32_gemv" 4 3 64 1)
+    ("sdpa_f32" 4 10 64 1) ("cast_f32_to_f16" 2 1 64 1) ("cast_f16_to_f32" 2 1 64 1) ("copy_strided_f32" 2 9 64 1)
+    ("q4_g32_gemm" 4 4 64 1)))
+
+;; Number of Binding decorations from word a on, which must count up from seen; -1 when one is out of sequence.
+(def- count-bindings ((w i64-vec) (a i64) (seen i64)) -> i64
+  (let ((b (find-op w 71 0 a)))
+    (cond ((fx= b 0) seen)
+          ((not (fx= (i64-vec-ref w (fx+ b 2)) 33)) (count-bindings w (after w b) seen))
+          ((fx= (i64-vec-ref w (fx+ b 3)) seen) (count-bindings w (after w b) (fx+ seen 1)))
+          (t -1))))
+
+;; Largest member count of any struct from word a on, which is the push block except in one-word blocks.
+(def- push-words ((w i64-vec) (a i64) (best i64)) -> i64
+  (let ((b (find-op w 30 0 a)))
+    (if (fx= b 0) best
+      (let ((k (fx- (fxshr (i64-vec-ref w b) 16) 2))) (push-words w (after w b) (if (fx> k best) k best))))))
+
+;; Verify every emitted kernel and pin its host contract.
+(def- check-spv-kernels! ((mods (list i64-vec)) (specs (list any))) -> i64
+  (if (null specs) 0
+    (let* ((w (car mods)) (c (car specs)) (name (nth 0 c)) (fn (main-entry w 5)) (mode (local-size w fn 5)) (err (spv-verify w)))
+      (fx+ (fx+ (check! (cat "SPIR-V " name ": " err) (equal err ""))
+                (check! (cat "SPIR-V " name " bindings") (fx= (count-bindings w 5 0) (nth 1 c))))
+           (fx+ (fx+ (check! (cat "SPIR-V " name " push constants") (fx= (push-words w 5 0) (nth 2 c)))
+                     (check! (cat "SPIR-V " name " entry point main and its workgroup size")
+                             (and (fx> fn 0) (fx> mode 0) (equal (words-of w (fx+ mode 2) (fx+ mode 6) nil) (list 17 (nth 3 c) (nth 4 c) 1)))))
+                (check-spv-kernels! (cdr mods) (cdr specs)))))))
+
+;;; SPIR-V execution: a cooperative workgroup interpreter that also reports races, bad barriers and bad accesses.
+
+;; Parsed module facts hold 36 slots per id: 0 type opcode, 1 element or pointee, 2 count, 3 stride, 4 result type, 5 label
+;; offset or first word of a function body, 6 binding, 7 builtin, 8..10 constant or variable value, 11 has that value,
+;; 12..23 member types, 24..35 offsets.
+;; Pointer values are (region index offset); regions are 1 storage, 2 push constant, 3 workgroup, 4 function, 5 input.
+(def- tf ((tb &i64-vec) (id i64) (f i64)) -> i64 (i64-vec-ref tb (fx+ (fx* id 36) f)))
+(def- tw ((tb !i64-vec) (id i64) (f i64) (v i64)) -> !i64-vec (i64-vec-set tb (fx+ (fx* id 36) f) v))
+
+;; Set the fixed value of id.
+(def- tw3 ((tb !i64-vec) (id i64) (a i64) (b i64) (c i64)) -> !i64-vec
+  (tw (tw (tw (tw tb id 8 a) id 9 b) id 10 c) id 11 1))
+
+;; Copy struct member types from word a.
+(def- set-members ((tb !i64-vec) (w i64-vec) (id i64) (a i64) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n) tb (set-members (tw tb id (fx+ 12 i) (i64-vec-ref w (fx+ a i))) w id a (fx+ i 1) n)))
+
+;; Collect facts from word a on. Record 0 counts function variables (slot 0) and workgroup words (1).
+;; Every module here has passed spv-verify, so ids and operand counts are in range.
+(def- spv-facts ((tb !i64-vec) (w i64-vec) (a i64)) -> !i64-vec
+  (if (fx>= a (i64-vec-len w)) tb
+    (let* ((h (i64-vec-ref w a)) (wc (fxshr h 16)) (op (fxand h 65535))
+           (x (if (fx> wc 1) (i64-vec-ref w (fx+ a 1)) 0)) (y (if (fx> wc 2) (i64-vec-ref w (fx+ a 2)) 0))
+           (z (if (fx> wc 3) (i64-vec-ref w (fx+ a 3)) 0)) (shape (op-shape op))
+           ((t1 !i64-vec) (if (and (pairp shape) (s/starts-with (cdr shape) "TR")) (tw tb y 4 x) tb))
+           ((t2 !i64-vec)
+            (case op
+              ((19 20 21 22 33) (tw t1 x 0 op))
+              ((23 29) (tw (tw (tw t1 x 0 op) x 1 y) x 2 z))
+              (28 (let ((n (tf t1 z 8))) (tw (tw (tw t1 x 0 op) x 1 y) x 2 n)))
+              (30 (set-members (tw (tw t1 x 0 op) x 2 (fx- wc 2)) w x (fx+ a 2) 0 (fx- wc 2)))
+              (32 (tw (tw t1 x 0 op) x 1 z))
+              (43 (tw3 t1 y z 0 0))
+              (71 (tw t1 x (case y (6 3) (33 6) (11 7) (else 35)) (if (or (fx= y 6) (fx= y 33) (fx= y 11)) z 0)))
+              (72 (if (fx= z 35) (let ((off (i64-vec-ref w (fx+ a 4)))) (tw t1 x (fx+ 24 y) off)) t1))
+              (54 (tw t1 y 5 (fx+ a wc)))
+              (59 (fact-var t1 x y z))
+              (248 (tw t1 x 5 a))
+              (else t1))))
+      (spv-facts t2 w (fx+ a wc)))))
+
+;; Seed the pointer value of variable id with pointer type pt and storage class cls.
+(def- fact-var ((tb !i64-vec) (pt i64) (id i64) (cls i64)) -> !i64-vec
+  (let ((nf (tf tb 0 0)) (wg (tf tb 0 1)) (words (tf tb (tf tb pt 1) 2)) (binding (tf tb id 6)) (builtin (tf tb id 7)))
+    (case cls
+      (7 (tw (tw3 tb id 4 nf 0) 0 0 (fx+ nf 1)))
+      (12 (tw3 tb id 1 binding 0))
+      (9 (tw3 tb id 2 0 0))
+      (4 (tw (tw3 tb id 3 0 (fx* 4 wg)) 0 1 (fx+ wg words)))
+      (else (tw3 tb id 5 builtin 0)))))
+
+;; One dispatch: module, facts, per-binding buffer offset and words, push constants, invocation count, words per
+;; invocation, function variables, workgroup words, bases of the workgroup, invocation and buffer areas, buffer words,
+;; group counts, flush-to-zero mode and the first word of the entry point.
+(struct Env (w i64-vec) (tb i64-vec) (soff i64-vec) (slen i64-vec) (pc i64-vec) (lx i64) (ninv i64) (vs i64) (nf i64)
+  (wg i64) (wbase i64) (ibase i64) (sbase i64) (nsb i64) (gx i64) (gy i64) (ftz bool) (start i64))
+
+;; Machine memory: 0 fault code, 1 fault word, 2 steps, 3 barrier epoch, 4 first epoch of the group, 5 and 6 group x and y.
+;; Workgroup words follow with writer epoch, writer, reader epoch and reader shadows; then 8 + 3 bound + 2 nf words per
+;; invocation (pc, state, local x, local y, global x, global y, serial); then buffers with writer and reader shadows.
+(def- fault ((m !i64-vec) (code i64) (a i64)) -> !i64-vec
+  (if (fx= (i64-vec-ref m 0) 0) (i64-vec-set (i64-vec-set m 0 code) 1 a) m))
+
+;; Fault names by code.
+(def- fault-name ((code i64)) -> str
+  (at (vec "" "storage buffer out of bounds" "storage buffer race" "workgroup memory out of bounds" "workgroup memory race"
+           "uninitialised workgroup read" "push constant out of range" "uninitialised function variable"
+           "store to a read-only region" "bad builtin or pointer region" "bad access chain" "unsupported instruction"
+           "division by zero or oversized shift" "step limit exceeded" "barrier not reached by the whole workgroup"
+           "invocations wait at different barriers"
+           "barrier without Workgroup scopes and AcquireRelease | WorkgroupMemory semantics")
+      code))
+
+;; Read component c of the value of id for the invocation at base io.
+(def- vget ((e Env) (m &i64-vec) (io i64) (id i64) (c i64)) -> i64
+  (let ((t0 (fx+ (fx* id 36) 8)))
+    (if (fx= (i64-vec-ref (env-tb e) (fx+ t0 3)) 1) (i64-vec-ref (env-tb e) (fx+ t0 c))
+      (i64-vec-ref m (fx+ (fx+ io 8) (fx+ (fx* id 3) c))))))
+
+;; Write component c of the value of id.
+(def- vput ((m !i64-vec) (io i64) (id i64) (c i64) (v i64)) -> !i64-vec
+  (i64-vec-set m (fx+ (fx+ io 8) (fx+ (fx* id 3) c)) v))
+
+;; Flush subnormal binary32 bits to signed zero in flush-to-zero mode.
+(def- flush ((e Env) (b i64)) -> i64 (if (and (env-ftz e) (fx= (fxand b 2139095040) 0)) (fxand b 2147483648) b))
+
+;; Float operand and float result.
+(def- fget ((e Env) (m &i64-vec) (io i64) (id i64)) -> f64 (bc/bits-to-f32 (flush e (vget e m io id 0))))
+(def- fput ((e Env) (m !i64-vec) (io i64) (id i64) (x f64)) -> !i64-vec (vput m io id 0 (flush e (bc/f32-to-bits x))))
+
+;; Load or store one storage word. A word written by one invocation may not be touched by another in the same dispatch.
+(def- storage-op ((e Env) (m !i64-vec) (io i64) (p1 i64) (p2 i64) (write bool) (id i64) (a i64)) -> !i64-vec
+  (let ((i (fxshr p2 2)) (me (i64-vec-ref m (fx+ io 6))) (nsb (env-nsb e)))
+    (if (or (fx>= p1 (i64-vec-len (env-slen e))) (not (fx= (fxand p2 3) 0)) (fx>= i (i64-vec-ref (env-slen e) p1)))
+      (fault m 1 a)
+      (let* ((k (fx+ (env-sbase e) (fx+ (i64-vec-ref (env-soff e) p1) i))) (kw (fx+ k nsb)) (kr (fx+ kw nsb))
+             (wr (i64-vec-ref m kw)) (rd (i64-vec-ref m kr)))
+        (cond
+          ((not (or (fx= wr 0) (fx= wr me))) (fault m 2 a))
+          ((and write (not (or (fx= rd 0) (fx= rd me)))) (fault m 2 a))
+          (write (let ((v (vget e m io id 0))) (i64-vec-set (i64-vec-set m kw me) k v)))
+          (t (let ((v (i64-vec-ref m k))) (vput (i64-vec-set m kr (if (or (fx= rd 0) (fx= rd me)) me -1)) io id 0 v))))))))
+
+;; Load or store one workgroup word; between two barriers a written word belongs to its writer.
+(def- shared-op ((e Env) (m !i64-vec) (io i64) (p2 i64) (write bool) (id i64) (a i64)) -> !i64-vec
+  (let ((i (fxshr p2 2)) (me (i64-vec-ref m (fx+ io 6))) (ep (i64-vec-ref m 3)) (n (env-wg e)))
+    (if (or (not (fx= (fxand p2 3) 0)) (fx>= i n))
+      (fault m 3 a)
+      (let* ((k (fx+ (env-wbase e) i)) (kwe (fx+ k n)) (kw (fx+ kwe n)) (kre (fx+ kw n)) (kr (fx+ kre n))
+             (we (i64-vec-ref m kwe)) (re (i64-vec-ref m kre)) (rd (i64-vec-ref m kr)))
+        (cond
+          ((and (fx= we ep) (not (fx= (i64-vec-ref m kw) me))) (fault m 4 a))
+          (write
+           (if (and (fx= re ep) (not (fx= rd me))) (fault m 4 a)
+             (let ((v (vget e m io id 0))) (i64-vec-set (i64-vec-set (i64-vec-set m kwe ep) kw me) k v))))
+          ((fx< we (i64-vec-ref m 4)) (fault m 5 a))
+          (t (let ((v (i64-vec-ref m k)))
+               (vput (i64-vec-set (i64-vec-set m kre ep) kr (if (and (fx= re ep) (not (fx= rd me))) -1 me)) io id 0 v))))))))
+
+;; Read an input builtin vector: 24 group count, 26 group id, 27 local id, 28 global id.
+(def- load-builtin ((e Env) (m !i64-vec) (io i64) (bi i64) (id i64) (a i64)) -> !i64-vec
+  (let ((lx (i64-vec-ref m (fx+ io 2))) (ly (i64-vec-ref m (fx+ io 3))) (gx (i64-vec-ref m (fx+ io 4))) (gy (i64-vec-ref m (fx+ io 5)))
+        (wx (i64-vec-ref m 5)) (wy (i64-vec-ref m 6)))
+    (case bi
+      (27 (vput (vput (vput m io id 0 lx) io id 1 ly) io id 2 0))
+      (28 (vput (vput (vput m io id 0 gx) io id 1 gy) io id 2 0))
+      (26 (vput (vput (vput m io id 0 wx) io id 1 wy) io id 2 0))
+      (24 (vput (vput (vput m io id 0 (env-gx e)) io id 1 (env-gy e)) io id 2 1))
+      (else (fault m 9 a)))))
+
+;; Load into id or store from id through pointer pid.
+(def- mem-op ((e Env) (m !i64-vec) (io i64) (pid i64) (write bool) (id i64) (a i64)) -> !i64-vec
+  (let ((p1 (vget e m io pid 1)) (p2 (vget e m io pid 2)))
+    (case (vget e m io pid 0)
+      (1 (storage-op e m io p1 p2 write id a))
+      (3 (shared-op e m io p2 write id a))
+      (4 (let* ((k (fx+ io (fx+ (fx- (env-vs e) (fx* 2 (env-nf e))) p1))) (kd (fx+ k (env-nf e))))
+           (cond (write (let ((v (vget e m io id 0))) (i64-vec-set (i64-vec-set m k v) kd 1)))
+                 ((fx= (i64-vec-ref m kd) 0) (fault m 7 a))
+                 (t (let ((v (i64-vec-ref m k))) (vput m io id 0 v))))))
+      (2 (cond (write (fault m 8 a))
+               ((fx>= (fxshr p2 2) (i64-vec-len (env-pc e))) (fault m 6 a))
+               (t (vput m io id 0 (i64-vec-ref (env-pc e) (fxshr p2 2))))))
+      (5 (if write (fault m 8 a) (load-builtin e m io p1 id a)))
+      (else (fault m 9 a)))))
+
+;; Walk access-chain indices from word i; the result is (type . byte offset), or nil for an index out of range.
+(def- chain-walk ((e Env) (m &i64-vec) (io i64) (i i64) (end i64) (ty i64) (off i64)) -> (? (pair i64 i64))
+  (if (fx>= i end) (cons ty off)
+    (let* ((tb (env-tb e)) (idx (vget e m io (i64-vec-ref (env-w e) i) 0)) (k (tf tb ty 0)) (st (tf tb ty 3)))
+      (cond
+        ((fx= k 30) (if (fx< idx (tf tb ty 2))
+                      (chain-walk e m io (fx+ i 1) end (tf tb ty (fx+ 12 idx)) (fx+ off (tf tb ty (fx+ 24 idx)))) nil))
+        ((or (fx= k 29) (and (fx= k 28) (fx< idx (tf tb ty 2))))
+         (chain-walk e m io (fx+ i 1) end (tf tb ty 1) (fx+ off (fx* idx (if (fx= st 0) 4 st)))))
+        (t nil)))))
+
+;; OpAccessChain: the walked type must match the result pointee and the offset must fit 32 bits.
+(def- access-chain ((e Env) (m !i64-vec) (io i64) (a i64) (end i64)) -> !i64-vec
+  (let* ((w (env-w e)) (tb (env-tb e)) (id (i64-vec-ref w (fx+ a 2))) (base (i64-vec-ref w (fx+ a 3)))
+         (r0 (vget e m io base 0)) (r1 (vget e m io base 1))
+         (r (chain-walk e m io (fx+ a 4) end (tf tb (tf tb base 4) 1) (vget e m io base 2))))
+    (if (or (null r) (not (fx= (car r) (tf tb (i64-vec-ref w (fx+ a 1)) 1))) (fx> (cdr r) 4294967295))
+      (fault m 10 a)
+      (vput (vput (vput m io id 0 r0) io id 1 r1) io id 2 (cdr r)))))
+
+;; GLSL.std.450 instructions the kernels use: FAbs, Exp, Sqrt, InverseSqrt, FMax, Fma, PackHalf2x16, UnpackHalf2x16.
+(def- ext-op ((e Env) (m !i64-vec) (io i64) (a i64) (id i64)) -> !i64-vec
+  (let* ((w (env-w e)) (ix (i64-vec-ref w (fx+ a 5))) (op (i64-vec-ref w (fx+ a 4))) (x (if (fx= op 62) 0.0 (fget e m io ix))))
+    (case op
+      (4 (let ((b (flush e (vget e m io ix 0)))) (vput m io id 0 (fxand b 2147483647))))
+      (27 (fput e m io id (mp/exp x)))
+      (31 (fput e m io id (f64sqrt x)))
+      (32 (fput e m io id (f64/ 1.0 (fr (f64sqrt x)))))
+      (40 (let ((y (fget e m io (i64-vec-ref w (fx+ a 6))))) (fput e m io id (cond ((nan? x) y) ((f64< x y) y) (t x)))))
+      (50 (let ((y (fget e m io (i64-vec-ref w (fx+ a 6)))) (z (fget e m io (i64-vec-ref w (fx+ a 7))))) (fput e m io id (bc/f32-fma x y z))))
+      (58 (let ((lo (bc/f16-to-bits x)) (hi (bc/f16-to-bits (bc/bits-to-f32 (flush e (vget e m io ix 1))))))
+            (vput m io id 0 (fxor lo (fxshl hi 16)))))
+      (62 (let* ((u (vget e m io ix 0)) (lo (flush e (bc/f32-to-bits (bc/bits-to-f16 (fxand u 65535)))))
+                 (hi (flush e (bc/f32-to-bits (bc/bits-to-f16 (fxshr u 16))))))
+            (vput (vput m io id 0 lo) io id 1 hi)))
+      (else (fault m 11 a)))))
+
+;; Truth value as a word.
+(def- b01 ((x bool)) -> i64 (if x 1 0))
+
+;; Sign-extend a u32 word.
+(def- s32 ((x i64)) -> i64 (if (fx>= x 2147483648) (fx- x 4294967296) x))
+
+;; Integer and logic results on u32 words; -1 marks a division by zero or an oversized shift, -2 an unknown opcode.
+(def- int-result ((op i64) (x i64) (y i64)) -> i64
+  (case op
+    (128 (fxand (fx+ x y) 4294967295)) (130 (fxand (fx- x y) 4294967295)) (132 (fxand (fx* x y) 4294967295))
+    (134 (if (fx= y 0) -1 (fx/ x y))) (137 (if (fx= y 0) -1 (fxmod x y)))
+    (194 (if (fx>= y 32) -1 (fxshr x y))) (195 (if (fx>= y 32) -1 (fxand (fxshr (s32 x) y) 4294967295)))
+    (196 (if (fx>= y 32) -1 (fxand (fxshl x y) 4294967295))) (197 (fxor x y)) (199 (fxand x y))
+    (166 (b01 (not (fx= (fx+ x y) 0)))) (167 (b01 (fx= (fx+ x y) 2))) (168 (b01 (fx= x 0)))
+    (170 (b01 (fx= x y))) (171 (b01 (not (fx= x y)))) (174 (b01 (fx>= x y))) (176 (b01 (fx< x y))) (else -2)))
+
+;; Two-operand arithmetic, comparison and conversion on ids ix and iy.
+(def- alu ((e Env) (m !i64-vec) (io i64) (op i64) (id i64) (ix i64) (iy i64) (a i64)) -> !i64-vec
+  (case op
+    (129 (let ((r (f64+ (fget e m io ix) (fget e m io iy)))) (fput e m io id r)))
+    (131 (let ((r (f64- (fget e m io ix) (fget e m io iy)))) (fput e m io id r)))
+    (133 (let ((r (f64* (fget e m io ix) (fget e m io iy)))) (fput e m io id r)))
+    (136 (let ((r (f64/ (fget e m io ix) (fget e m io iy)))) (fput e m io id r)))
+    (127 (let ((b (fxor (flush e (vget e m io ix 0)) 2147483648))) (vput m io id 0 b)))
+    (156 (let ((r (b01 (nan? (fget e m io ix))))) (vput m io id 0 r)))
+    (157 (let ((r (b01 (inf? (fget e m io ix))))) (vput m io id 0 r)))
+    (180 (let ((r (b01 (f64= (fget e m io ix) (fget e m io iy))))) (vput m io id 0 r)))
+    (184 (let ((r (b01 (f64< (fget e m io ix) (fget e m io iy))))) (vput m io id 0 r)))
+    (186 (let ((r (b01 (f64> (fget e m io ix) (fget e m io iy))))) (vput m io id 0 r)))
+    (111 (let ((x (vget e m io ix 0))) (fput e m io id (f64 (s32 x)))))
+    (112 (let ((x (vget e m io ix 0))) (fput e m io id (f64 x))))
+    (else (let ((r (int-result op (vget e m io ix 0) (if (fx= iy 0) 0 (vget e m io iy 0)))))
+            (cond ((fx= r -1) (fault m 12 a)) ((fx= r -2) (fault m 11 a)) (t (vput m io id 0 r)))))))
+
+;; Copy composite constituents from word i.
+(def- construct ((e Env) (m !i64-vec) (io i64) (id i64) (i i64) (end i64) (c i64)) -> !i64-vec
+  (if (fx>= i end) m
+    (let ((v (vget e m io (i64-vec-ref (env-w e) i) 0))) (construct e (vput m io id c v) io id (fx+ i 1) end (fx+ c 1)))))
+
+;; Execute the instruction at the invocation's program counter; states are 0 running, 1 at a barrier, 2 returned.
+(def- step ((e Env) (m !i64-vec) (io i64)) -> !i64-vec
+  (let* ((w (env-w e)) (tb (env-tb e)) (a (i64-vec-ref m io)) (h (i64-vec-ref w a)) (wc (fxshr h 16)) (op (fxand h 65535))
+         (o1 (if (fx> wc 1) (i64-vec-ref w (fx+ a 1)) 0)) (o2 (if (fx> wc 2) (i64-vec-ref w (fx+ a 2)) 0))
+         (o3 (if (fx> wc 3) (i64-vec-ref w (fx+ a 3)) 0)) (o4 (if (fx> wc 4) (i64-vec-ref w (fx+ a 4)) 0))
+         (n (fx+ (i64-vec-ref m 2) 1)) ((m1 !i64-vec) (i64-vec-set (i64-vec-set m io (fx+ a wc)) 2 n)))
+    (case op
+      ((248 246 247 59) m1)
+      (249 (i64-vec-set m1 io (tf tb o1 5)))
+      (250 (let ((c (vget e m1 io o1 0))) (i64-vec-set m1 io (tf tb (if (fx= c 0) o3 o2) 5))))
+      (253 (i64-vec-set m1 (fx+ io 1) 2))
+      ;; Execution and memory scope Workgroup (2); semantics AcquireRelease (8) and WorkgroupMemory (256).
+      (224 (let ((ok (and (fx= (vget e m1 io o1 0) 2) (fx= (vget e m1 io o2 0) 2) (fx= (vget e m1 io o3 0) 264))))
+             (if ok (i64-vec-set m1 (fx+ io 1) 1) (fault m1 16 a))))
+      (61 (mem-op e m1 io o3 nil o2 a))
+      (62 (mem-op e m1 io o1 t o2 a))
+      (65 (access-chain e m1 io a (fx+ a wc)))
+      (80 (construct e m1 io o2 (fx+ a 3) (fx+ a wc) 0))
+      (81 (let ((v (vget e m1 io o3 o4))) (vput m1 io o2 0 v)))
+      (169 (let* ((c (vget e m1 io o3 0)) (v (vget e m1 io (if (fx= c 0) (i64-vec-ref w (fx+ a 5)) o4) 0))) (vput m1 io o2 0 v)))
+      (12 (ext-op e m1 io a o2))
+      (else (alu e m1 io op o2 o3 o4 a)))))
+
+;; Run one invocation to its next barrier, return or fault.
+(def- run-inv ((e Env) (m !i64-vec) (io i64)) -> !i64-vec
+  (cond ((or (not (fx= (i64-vec-ref m 0) 0)) (not (fx= (i64-vec-ref m (fx+ io 1)) 0))) m)
+        ((fx> (i64-vec-ref m 2) 60000000) (fault m 13 0))
+        (t (run-inv e (step e m io) io))))
+
+;; Seed invocation i of the current group.
+(def- seed-inv ((e Env) (m !i64-vec) (i i64)) -> !i64-vec
+  (let* ((io (fx+ (env-ibase e) (fx* i (env-vs e)))) (x (i64-vec-ref m 5)) (y (i64-vec-ref m 6)) (lx (env-lx e))
+         (l0 (fxmod i lx)) (l1 (fx/ i lx)) (ly (fx/ (env-ninv e) lx))
+         ((m1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set m io (env-start e)) (fx+ io 1) 0) (fx+ io 2) l0))
+         ((m2 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set m1 (fx+ io 3) l1) (fx+ io 4) (fx+ (fx* x lx) l0))
+                                     (fx+ io 5) (fx+ (fx* y ly) l1))))
+    (clear (i64-vec-set m2 (fx+ io 6) (fx+ 1 (fx+ i (fx* (env-ninv e) (fx+ x (fx* y (env-gx e)))))))
+           (fx- (fx+ io (env-vs e)) (env-nf e)) (env-nf e))))
+
+;; Zero n slots from k.
+(def- clear ((m !i64-vec) (k i64) (n i64)) -> !i64-vec
+  (if (fx<= n 0) m (clear (i64-vec-set m k 0) (fx+ k 1) (fx- n 1))))
+
+;; Apply phase p to invocations i on: 0 seed, 1 run, 2 release from the barrier.
+(def- each-inv ((e Env) (m !i64-vec) (p i64) (i i64)) -> !i64-vec
+  (if (fx>= i (env-ninv e)) m
+    (let ((io (fx+ (env-ibase e) (fx* i (env-vs e)))))
+      (each-inv e (cond ((fx= p 0) (seed-inv e m i)) ((fx= p 1) (run-inv e m io)) (t (i64-vec-set m (fx+ io 1) 0))) p (fx+ i 1)))))
+
+;; Outcome of a round: 0 every invocation returned, 1 all wait at one barrier, else a fault code.
+(def- round-state ((e Env) (m &i64-vec) (i i64) (returned i64) (bar i64)) -> i64
+  (if (fx>= i (env-ninv e))
+    (cond ((fx= returned i) 0) ((fx= returned 0) 1) (t 14))
+    (let* ((io (fx+ (env-ibase e) (fx* i (env-vs e)))) (pc (i64-vec-ref m io)))
+      (cond ((fx= (i64-vec-ref m (fx+ io 1)) 2) (round-state e m (fx+ i 1) (fx+ returned 1) bar))
+            ((and (fx> bar 0) (not (fx= bar pc))) 15)
+            (t (round-state e m (fx+ i 1) returned pc))))))
+
+;; Barrier rounds of one group; each round starts a new epoch.
+(def- run-rounds ((e Env) (m !i64-vec)) -> !i64-vec
+  (let* (((m1 !i64-vec) (each-inv e m 1 0)) (r (if (fx= (i64-vec-ref m1 0) 0) (round-state e m1 0 0 0) 0)) (ep (fx+ (i64-vec-ref m1 3) 1)))
+    (cond ((fx= r 0) m1)
+          ((fx= r 1) (run-rounds e (each-inv e (i64-vec-set m1 3 ep) 2 0)))
+          (t (fault m1 r 0)))))
+
+;; Run groups row by row from (x, y).
+(def- run-groups ((e Env) (m !i64-vec) (x i64) (y i64)) -> !i64-vec
+  (cond ((or (fx>= y (env-gy e)) (not (fx= (i64-vec-ref m 0) 0))) m)
+        ((fx>= x (env-gx e)) (run-groups e m 0 (fx+ y 1)))
+        (t (let* ((ep (fx+ (i64-vec-ref m 3) 1))
+                  ((m1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set m 3 ep) 4 ep) 5 x) 6 y)))
+             (run-groups e (run-rounds e (each-inv e m1 0 0)) (fx+ x 1) y)))))
+
+;; Copy the words of every buffer into machine memory from k.
+(def- load-bufs ((m !i64-vec) (k i64) (bufs (list any))) -> !i64-vec
+  (cond ((null bufs) m) (t (load-bufs (load-buf m k (car bufs)) (fx+ k (length (car bufs))) (cdr bufs)))))
+(def- load-buf ((m !i64-vec) (k i64) (ws (list i64))) -> !i64-vec
+  (if (null ws) m (load-buf (i64-vec-set m k (car ws)) (fx+ k 1) (cdr ws))))
+
+;; Offset of buffer i within the buffer area.
+(def- buf-offset ((bufs (list any)) (i i64)) -> i64
+  (if (fx= i 0) 0 (fx+ (length (car bufs)) (buf-offset (cdr bufs) (fx- i 1)))))
+
+;; Dispatch module w over gx x gy groups. bufs are word lists, binds names the buffer behind each binding (repeats alias
+;; one buffer) and out the buffer to return. Like the host, it starts the entry point named "main" with that function's
+;; LocalSize. The result is (ok . words) or (err . fault name).
+(def- spv-run ((w i64-vec) (bufs (list any)) (binds (list i64)) (pc (list i64)) (gx i64) (gy i64) (ftz bool) (out i64)) -> (pair sym any)
+  (let* ((fn (main-entry w 5)) (mode (local-size w fn 5)))
+    (cond ((fx= fn 0) (cons 'err "no entry point named main"))
+          ((fx= mode 0) (cons 'err "main has no LocalSize"))
+          (t (spv-dispatch w fn mode bufs binds pc gx gy ftz out)))))
+
+;; Dispatch function fn with the LocalSize at word mode.
+(def- spv-dispatch ((w i64-vec) (fn i64) (mode i64) (bufs (list any)) (binds (list i64)) (pc (list i64)) (gx i64) (gy i64) (ftz bool) (out i64)) -> (pair sym any)
+  (let* ((bound (i64-vec-ref w 3)) (lx (i64-vec-ref w (fx+ mode 3)))
+         (ninv (fx* lx (i64-vec-ref w (fx+ mode 4)))) ((tb0 !i64-vec) (i64-vec-make (fx* 36 bound) 0))
+         ;; Decorations precede types and variables, so one pass sees strides, bindings and builtins before their uses.
+         (tb (spv-facts tb0 w 5)) (nf (tf tb 0 0)) (wg (tf tb 0 1)) (vs (fx+ 8 (fx+ (fx* 3 bound) (fx* 2 nf))))
+         (ibase (fx+ 8 (fx* 5 wg))) (sbase (fx+ ibase (fx* ninv vs))) (nsb (buf-offset bufs (length bufs)))
+         (offs (tabulate 0 (length binds) (lambda ((i i64)) -> any (buf-offset bufs (nth i binds)))))
+         (lens (tabulate 0 (length binds) (lambda ((i i64)) -> any (length (nth (nth i binds) bufs)))))
+         (e (make-env w tb (wvec offs) (wvec lens) (wvec pc) lx ninv vs nf wg 8 ibase sbase nsb gx gy ftz (tf tb fn 5)))
+         ((m0 !i64-vec) (load-bufs (i64-vec-make (fx+ sbase (fx* 3 nsb)) 0) sbase bufs))
+         (m (run-groups e m0 0 0)) (k (fx+ sbase (buf-offset bufs out))))
+    (if (fx= (i64-vec-ref m 0) 0)
+      (cons 'ok (words-of m k (fx+ k (length (nth out bufs))) nil))
+      (cons 'err (cat (fault-name (i64-vec-ref m 0)) " at word " (str (i64-vec-ref m 1)))))))
+
+;;; SPIR-V kernels: run every case at the full group count and squeezed into two groups, against FP64 references.
+
+;; Expected value and absolute tolerance of one output element.
+(struct Want (x f64) (tol f64))
+
+;; True when each f32 word is within tolerance of its reference; NaN and infinities must match exactly.
+(def- close? ((got (list i64)) (want (list Want))) -> bool
+  (if (or (null got) (null want)) (and (null got) (null want))
+    (let ((g (bc/bits-to-f32 (car got))) (r (want-x (car want))))
+      (and (cond ((nan? r) (nan? g)) ((inf? r) (f64= g r)) (t (fle (fabs (f64- g r)) (want-tol (car want)))))
+           (close? (cdr got) (cdr want))))))
+
+;; Run one case with every needed group and again with at most two per axis, checking both outputs with ok.
+(def- vk-case! ((label str) (w i64-vec) (bufs (list any)) (binds (list i64)) (pc (list i64)) (gx i64) (gy i64) (ftz bool) (out i64)
+                (ok (fn ((list i64)) bool))) -> i64
+  (let ((once (lambda ((x i64) (y i64)) -> i64
+                (let ((r (spv-run w bufs binds pc x y ftz out)))
+                  (check! (cat "SPIR-V " label " groups=" (str x) "x" (str y) ": " (str r))
+                          (and (eq (car r) 'ok) (funcall ok (cdr r))))))))
+    (if (and (fx<= gx 2) (fx<= gy 2)) (funcall once gx gy)
+      (fx+ (funcall once gx gy) (funcall once (if (fx> gx 2) 2 gx) (if (fx> gy 2) 2 gy))))))
+
+;; Groups of n invocations that cover count items, at least one.
+(def- groups ((count i64) (n i64)) -> i64 (if (fx= count 0) 1 (fx/ (fx+ count (fx- n 1)) n)))
+
+;; Values with NaN, infinities, signed zeros, exponent edges and near-overflow magnitudes first.
+(def- special-f32s ((seed i64) (n i64) (scale f64)) -> (list f64)
+  (let* ((inf (f64/ 1.0 0.0)))
+    (append (take n (list (f64/ 0.0 0.0) inf (f64- 0.0 inf) 0.0 -0.0 (fr 88.7) (fr -88.7) 100.0 -100.0 (fr 1e-30) (fr 3.0e38) (fr -3.0e38)))
+            (lcg-f32s seed (fx- n 12) scale nil))))
+
+;; Pair the elements of two lists through f.
+(def- zip-with ((f (fn (f64 f64) any)) (xs (list f64)) (ys (list f64))) -> (list any)
+  (if (null xs) nil (cons (funcall f (car xs) (car ys)) (zip-with f (cdr xs) (cdr ys)))))
+
+;; Expected value with relative tolerance rel and absolute floor.
+(def- want-rel ((x f64) (rel f64) (floor f64)) -> Want (make-want x (f64+ floor (f64* rel (fabs x)))))
+
+;; Element-wise add is the exact binary32 sum, also in place.
+(def- vk-add! ((w i64-vec) (n i64) (alias bool)) -> i64
+  (let* ((a (special-f32s 3 n 1000.0)) (b (lcg-f32s 4 n 1000.0 nil))
+         (want (f32s (zip-with (lambda ((x f64) (y f64)) -> any (fr (f64+ x y))) a b))))
+    (vk-case! (cat "add n=" (str n)) w (list (f32s a) (f32s b) (poison n)) (if alias '(0 1 0) '(0 1 2)) (list n) (groups n 64) 1 nil
+              (if alias 0 2) (lambda ((got (list i64))) -> bool (words-equal? got want t)))))
+
+;; silu(gate) * up, saturating to infinity at the binary32 range.
+(def- vk-swiglu! ((w i64-vec) (n i64)) -> i64
+  (let* ((g (special-f32s 5 n 20.0)) (u (lcg-f32s 6 n 3.0 nil))
+         (silu (lambda ((x f64)) -> f64 (cond ((nan? x) x) ((inf? x) (if (f64< x 0.0) 0.0 x)) (t (f64/ x (f64+ 1.0 (mp/exp (f64- 0.0 x))))))))
+         (want (zip-with (lambda ((x f64) (y f64)) -> any
+                           (let ((r (f64* (funcall silu x) y))) (want-rel (if (f64> (fabs r) 3.4028234663852886e38) (fr r) r) 5e-5 1e-30)))
+                         g u)))
+    (vk-case! (cat "swiglu n=" (str n)) w (list (f32s g) (f32s u) (poison n)) '(0 1 2) (list n) (groups n 64) 1 nil 2
+              (lambda ((got (list i64))) -> bool (close? got want)))))
+
+;; FP64 sum of squares.
+(def- sum-sq ((xs (list f64)) (acc f64)) -> f64 (if (null xs) acc (sum-sq (cdr xs) (f64+ acc (f64* (car xs) (car xs))))))
+
+;; Reference x / sqrt(mean(x^2) + eps) [* weight], row by row.
+(def- ref-rms ((xs (list f64)) (wt (list f64)) (d i64)) -> (list Want)
+  (if (null xs) nil
+    (let* ((row (take d xs)) (inv (f64/ 1.0 (f64sqrt (f64+ (f64/ (sum-sq row 0.0) (f64 d)) (fr 1e-6))))))
+      (append (zip-with (lambda ((x f64) (y f64)) -> any (want-rel (f64* (f64* x inv) y) 3e-5 1e-6)) row wt)
+              (ref-rms (drop d xs) wt d)))))
+
+;; Scale values in binary32.
+(def- scaled ((xs (list f64)) (k f64)) -> (list f64) (if (null xs) nil (cons (fr (f64* (car xs) k)) (scaled (cdr xs) k))))
+
+;; RMSNorm over rows of width d scaled to peak, optionally weighted, in place or with subnormals flushed.
+(def- vk-rms! ((w i64-vec) (rows i64) (d i64) (weighted bool) (peak f64) (alias bool) (ftz bool)) -> i64
+  (let* ((n (fx* rows d)) (x (cons (fr peak) (scaled (lcg-f32s 7 (fx- n 1) 1.0 nil) (fr peak))))
+         (wt (if weighted (scaled (lcg-f32s 8 d 1.0 t) 1.5) (repeat-onto d 1.0 nil))) (want (ref-rms x wt d)))
+    (vk-case! (cat "rmsnorm " (str rows) "x" (str d) " peak=" (str peak)) w (list (f32s x) (f32s wt) (poison n))
+              (if alias '(0 1 0) '(0 1 2)) (list rows d (bc/f32-to-bits (fr 1e-6)) (if weighted 1 0)) rows 1 ftz (if alias 0 2)
+              (lambda ((got (list i64))) -> bool (close? got want)))))
+
+;; Row maximum, or NaN when any element is NaN.
+(def- row-max ((xs (list f64)) (m f64)) -> f64
+  (cond ((null xs) m) ((nan? (car xs)) (car xs)) (t (row-max (cdr xs) (if (f64> (car xs) m) (car xs) m)))))
+
+;; Sum of exp(x - m).
+(def- exp-sum ((xs (list f64)) (m f64) (acc f64)) -> f64
+  (if (null xs) acc (exp-sum (cdr xs) m (f64+ acc (mp/exp (f64- (car xs) m))))))
+
+;; Reference softmax; a row with NaN, +Inf or only -Inf is NaN throughout.
+(def- ref-softmax ((xs (list f64)) (d i64)) -> (list Want)
+  (if (null xs) nil
+    (let* ((row (take d xs)) (m (row-max row (f64- 0.0 (f64/ 1.0 0.0)))) (odd (or (nan? m) (inf? m)))
+           (sum (if odd 1.0 (exp-sum row m 0.0))))
+      (append (zip-with (lambda ((x f64) (y f64)) -> any
+                          (if odd (make-want (f64/ 0.0 0.0) 0.0) (want-rel (f64/ (mp/exp (f64- x m)) sum) 5e-5 1e-12))) row row)
+              (ref-softmax (drop d xs) d)))))
+
+;; Softmax over random rows, or after five special rows: NaN, +Inf, all -Inf, a +1000 shift and uniform 3e38.
+(def- vk-softmax! ((w i64-vec) (rows i64) (d i64) (special bool) (alias bool)) -> i64
+  (let* ((n (fx* rows d)) (inf (f64/ 1.0 0.0)) (rnd (lcg-f32s 9 n 10.0 nil))
+         (x (if special
+              (take n (append (cons (f64/ 0.0 0.0) (take (fx- d 1) rnd))
+                        (append (cons inf (take (fx- d 1) rnd))
+                          (append (repeat-onto d (f64- 0.0 inf) nil)
+                            (append (zip-with (lambda ((a f64) (b f64)) -> any (fr (f64+ a 1000.0))) (take d rnd) (take d rnd))
+                              (append (repeat-onto d (fr 3.0e38) nil) (cons (f64- 0.0 inf) rnd)))))))
+              rnd))
+         (want (ref-softmax x d)))
+    (vk-case! (cat "softmax " (str rows) "x" (str d)) w (list (f32s x) (poison n)) (if alias '(0 0) '(0 1)) (list rows d) rows 1 nil
+              (if alias 0 1) (lambda ((got (list i64))) -> bool (close? got want)))))
+
+;; NeoX half-split rotary embedding, forward or inverse, over sl positions.
+(def- vk-rope! ((w i64-vec) (rows i64) (sl i64) (d i64) (inverse bool) (alias bool)) -> i64
+  (let* ((n (fx* rows d)) (h (fx/ d 2)) (x (lcg-f32s 10 n 3.0 nil)) (xv (apply vec x))
+         (trig (lambda ((f (fn (f64) f64))) -> (list f64)
+                 (tabulate 0 (fx* sl h) (lambda ((i i64)) -> any
+                   (fr (funcall f (f64* (f64 (fx/ i h)) (mp/pow 10000.0 (f64/ (f64* -2.0 (f64 (fxmod i h))) (f64 d))))))))))
+         (cs (funcall trig (lambda ((a f64)) -> f64 (mp/cos a)))) (sn (funcall trig (lambda ((a f64)) -> f64 (mp/sin a))))
+         (cv (apply vec cs)) (sv (apply vec sn))
+         (want (tabulate 0 n (lambda ((i i64)) -> any
+                 (let* ((r (fx/ i d)) (j (fxmod i d)) (k (fxmod j h)) (p (fx+ (fx* (fxmod r sl) h) k)) (c (at cv p))
+                        (s1 (if inverse (f64- 0.0 (at sv p)) (at sv p))) (x1 (at xv (fx+ (fx* r d) k))) (x2 (at xv (fx+ (fx* r d) (fx+ h k)))))
+                   (want-rel (if (fx< j h) (f64- (f64* x1 c) (f64* x2 s1)) (f64+ (f64* x1 s1) (f64* x2 c))) 1e-5 1e-6))))))
+    (vk-case! (cat "rope " (str rows) "x" (str d)) w (list (f32s x) (f32s cs) (f32s sn) (poison n)) (if alias '(0 1 2 0) '(0 1 2 3))
+              (list rows sl d (if inverse 1 0)) (groups (fx* rows h) 64) 1 nil (if alias 0 3)
+              (lambda ((got (list i64))) -> bool (close? got want)))))
+
+;; FP64 dot product of f(k) pairs with a bound scaled by the magnitude sum.
+(def- dot-want ((k i64) (n i64) (f (fn (i64) f64)) (sum f64) (mag f64) (scale f64)) -> Want
+  (if (fx>= k n) (make-want (f64* sum scale) (f64+ (f64* (f64* 2e-6 (f64 (fx+ n 4))) (f64* mag (fabs scale))) 1e-30))
+    (let ((p (funcall f k))) (dot-want (fx+ k 1) n f (f64+ sum p) (f64+ mag (fabs p)) scale))))
+
+;; C = op(A) op(B) for one shape and transpose pair.
+(def- vk-gemm! ((w i64-vec) (m i64) (n i64) (k i64) (ta bool) (tb bool)) -> i64
+  (let* ((a (lcg-f32s 11 (fx* m k) 1.0 nil)) (b (lcg-f32s 12 (fx* k n) 1.0 nil)) (av (apply vec a)) (bv (apply vec b))
+         (want (tabulate 0 (fx* m n) (lambda ((e i64)) -> any
+                 (let ((i (fx/ e n)) (j (fxmod e n)))
+                   (dot-want 0 k (lambda ((q i64)) -> f64 (f64* (at av (if ta (fx+ (fx* q m) i) (fx+ (fx* i k) q)))
+                                                                (at bv (if tb (fx+ (fx* j k) q) (fx+ (fx* q n) j))))) 0.0 0.0 1.0))))))
+    (vk-case! (cat "gemm " (str m) "x" (str n) "x" (str k)) w (list (f32s a) (f32s b) (poison (fx* m n))) '(0 1 2)
+              (list m n k (if ta 1 0) (if tb 1 0)) (groups n 16) (groups m 16) nil 2
+              (lambda ((got (list i64))) -> bool (close? got want)))))
+
+;; y = a B with B [K, N] or transposed.
+(def- vk-gemv! ((w i64-vec) (n i64) (k i64) (tb bool)) -> i64
+  (let* ((a (lcg-f32s 13 k 1.0 nil)) (b (lcg-f32s 14 (fx* n k) 1.0 nil)) (av (apply vec a)) (bv (apply vec b))
+         (want (tabulate 0 n (lambda ((j i64)) -> any
+                 (dot-want 0 k (lambda ((q i64)) -> f64 (f64* (at av q) (at bv (if tb (fx+ (fx* j k) q) (fx+ (fx* q n) j))))) 0.0 0.0 1.0)))))
+    (vk-case! (cat "gemv N=" (str n) " K=" (str k)) w (list (f32s a) (f32s b) (poison n)) '(0 1 2) (list n k (if tb 1 0)) n 1 nil 2
+              (lambda ((got (list i64))) -> bool (close? got want)))))
+
+;; Pack 8-bit values into little-endian words; sh is the bit position of the next byte in w.
+(def- pack-bytes ((bs (list i64)) (w i64) (sh i64)) -> (list i64)
+  (cond ((null bs) (if (fx= sh 0) nil (list w)))
+        ((fx= sh 24) (cons (fxor w (fxshl (fxand (car bs) 255) 24)) (pack-bytes (cdr bs) 0 0)))
+        (t (pack-bytes (cdr bs) (fxor w (fxshl (fxand (car bs) 255) sh)) (fx+ sh 8)))))
+
+;; Signed 8-bit weights with per-row scales; bytes include -128 and 127.
+(def- vk-q8! ((w i64-vec) (n i64) (k i64)) -> i64
+  (let* ((a (lcg-f32s 15 k 1.0 nil)) (av (apply vec a)) (sc1 (lcg-f32s 16 n 0.1 t)) (sv (apply vec sc1))
+         (q (tabulate 0 (fx* n k) (lambda ((i i64)) -> any (fx- (fxmod (fx+ (fx* i 91) 255) 256) 128)))) (qv (apply vec q))
+         (want (tabulate 0 n (lambda ((j i64)) -> any
+                 (dot-want 0 k (lambda ((p i64)) -> f64 (f64* (at av p) (f64 (at qv (fx+ (fx* j k) p))))) 0.0 0.0 (at sv j))))))
+    (vk-case! (cat "q8_0 gemv N=" (str n) " K=" (str k)) w (list (f32s a) (pack-bytes q 0 0) (f32s sc1) (poison n)) '(0 1 2 3)
+              (list n k) n 1 nil 3 (lambda ((got (list i64))) -> bool (close? got want)))))
+
+;; Four-bit GEMM with one scale per 32 weights; a single row must match the GEMV kernel bit for bit.
+(def- vk-q4! ((w i64-vec) (gemv i64-vec) (m i64) (n i64) (k i64)) -> i64
+  (let* ((a (lcg-f32s 17 (fx* m k) 0.35 nil)) (av (apply vec a)) (g 32) (ng (fx/ k g)) (sc1 (lcg-f32s 18 (fx* n ng) 0.13 nil))
+         (sv (apply vec sc1)) (q (tabulate 0 (fx* n (fx/ k 2)) (lambda ((i i64)) -> any (fxand (fx+ (fx* i 53) 19) 255)))) (qv (apply vec q))
+         (nib (lambda ((j i64) (p i64)) -> i64
+                (let ((b (at qv (fx+ (fx* j (fx/ k 2)) (fx/ p 2))))) (fx- (if (fx= (fxand p 1) 0) (fxand b 15) (fxshr b 4)) 8))))
+         (want (tabulate 0 (fx* m n) (lambda ((e i64)) -> any
+                 (let ((i (fx/ e n)) (j (fxmod e n)))
+                   (dot-want 0 k (lambda ((p i64)) -> f64 (f64* (f64* (at av (fx+ (fx* i k) p)) (f64 (funcall nib j p)))
+                                                                (at sv (fx+ (fx* j ng) (fx/ p g))))) 0.0 0.0 1.0)))))
+         (bufs (list (f32s a) (pack-bytes q 0 0) (f32s sc1) (poison (fx* m n))))
+         (row (if (fx= m 1) (spv-run gemv bufs '(0 1 2 3) (list n k g) n 1 nil 3) nil)))
+    (vk-case! (cat "q4 gemm " (str m) "x" (str n) "x" (str k)) w bufs '(0 1 2 3) (list m n k g) (fx* m n) 1 nil 3
+              (lambda ((got (list i64))) -> bool (and (close? got want) (or (null row) (equal row (cons 'ok got))))))))
+
+;; Pack binary16 patterns two per word; an odd tail keeps the sentinel 0xBEEF in its upper half.
+(def- halves->words ((hs (list i64))) -> (list i64)
+  (if (null hs) nil
+    (cons (fxor (car hs) (fxshl (if (null (cdr hs)) 48879 (cadr hs)) 16)) (halves->words (drop 2 hs)))))
+
+;; f32 to f16 rounds to nearest even and leaves the odd upper half alone; f16 to f32 widens exactly.
+(def- vk-cast! ((down i64-vec) (up i64-vec) (n i64)) -> i64
+  (let* ((inf (f64/ 1.0 0.0))
+         (edges (list 0.0 -0.0 1.0 65504.0 65520.0 (fr -1e20) inf (f64- 0.0 inf) (fr 6.103515625e-5) (fr 5.9604644775e-8)
+                      (fr 1.1920928955e-7) (fr 3.0517578125e-5) (fr 1.00048828125) (fr 1.00146484375) -3.5 (fr 0.33333334)))
+         (x (append (take n edges) (lcg-f32s 19 (fx- n 16) 100.0 nil))) (xv (apply vec x))
+         (hs (tabulate 0 n (lambda ((i i64)) -> any (bc/f16-to-bits (at xv i))))) (hv (apply vec hs)) (packed (halves->words hs)) (words (length packed))
+         (wide (f32s (tabulate 0 n (lambda ((i i64)) -> any (bc/bits-to-f16 (at hv i)))))) (gx (groups words 64)))
+    (fx+ (vk-case! (cat "f32 to f16 n=" (str n)) down (list (f32s x) (repeat-onto words 3203383023 nil)) '(0 1) (list n) gx 1 nil 1
+                   (lambda ((got (list i64))) -> bool (equal got packed)))
+         (vk-case! (cat "f16 to f32 n=" (str n)) up (list packed (poison n)) '(0 1) (list n) gx 1 nil 1
+                   (lambda ((got (list i64))) -> bool (equal got wide))))))
+
+;; A 2x3x8 strided copy moves exactly the addressed words; a NaN survives the binary16 round trip.
+(def- vk-copy! ((copy i64-vec) (down i64-vec) (up i64-vec)) -> i64
+  (let* ((src (f32s (tabulate 0 48 (lambda ((i i64)) -> any (f64* (f64 (fx+ i 1)) 0.25))))) (sv (apply vec src)) (keep (bc/f32-to-bits -7.0))
+         (want (tabulate 0 192 (lambda ((i i64)) -> any
+                 (let* ((o (fx- i 10)) (i0 (if (fx< o 0) 9 (fx/ o 96))) (r (if (fx< o 0) 0 (fxmod o 96))) (i1 (fx/ r 32)) (i2 (fxmod r 32)))
+                   (if (and (fx< i0 2) (fx< i1 3) (fx< i2 8)) (at sv (fx+ (fx* i0 24) (fx+ (fx* i1 8) i2))) keep)))))
+         (half (spv-run down (list '(2143289344) '(0)) '(0 1) '(1) 1 1 nil 1)) (back (spv-run up (list (cdr half) '(0)) '(0 1) '(1) 1 1 nil 1)))
+    (fx+ (vk-case! "strided copy" copy (list src (repeat-onto 192 keep nil)) '(0 1) '(2 3 8 0 24 8 10 96 32) 1 1 nil 1
+                   (lambda ((got (list i64))) -> bool (equal got want)))
+         (check! "SPIR-V casts keep NaN" (nan? (bc/bits-to-f32 (car (cdr back))))))))
+
+;; Each fault probe must stop with its own diagnosis: storage race, partial barrier, workgroup race and short buffer.
+(def- check-probes! ((kind i64) (names (list str))) -> i64
+  (if (null names) 0
+    (let* ((w (wvec (vk/emit-spv-probe kind))) (n (if (fx= kind 3) 60 64))
+           (r (spv-run w (list (f32s (lcg-f32s 20 n 1.0 nil)) (poison 64)) '(0 1) '(64) 1 1 nil 1)))
+      (fx+ (fx+ (check! (cat "SPIR-V probe " (str kind) " verifies") (equal (spv-verify w) ""))
+                (check! (cat "SPIR-V probe " (str kind) " must report " (car names) ", got " (str (car r)))
+                        (and (eq (car r) 'err) (s/contains (cdr r) (car names)))))
+           (check-probes! (fx+ kind 1) (cdr names))))))
+
+;; Word offset of the u32 constant with value v from word a on; fails when there is none.
+(def- find-const ((w i64-vec) (v i64) (a i64)) -> i64
+  (let ((b (find-op w 43 0 a)))
+    (cond ((fx= b 0) (error (cat "no SPIR-V constant " (str v)))) ((fx= (i64-vec-ref w (fx+ b 3)) v) b) (t (find-const w v (after w b))))))
+
+;; One RMSNorm group over a changed module must succeed with the unchanged module's words, or stop with fault want.
+(def- rms-variant! ((label str) (rms i64-vec) (w i64-vec) (want str)) -> i64
+  (let* ((run (lambda ((m i64-vec)) -> any
+                (spv-run m (list (f32s '(1.0 -2.0 3.0 -4.0)) (poison 4) (poison 4)) '(0 1 2) (list 1 4 (bc/f32-to-bits (fr 1e-6)) 0) 1 1 nil 2)))
+         (r (funcall run w)))
+    (check! (cat "SPIR-V " label ": want '" want "', got " (str r))
+      (if (equal want "") (and (eq (car r) 'ok) (equal r (funcall run rms))) (and (eq (car r) 'err) (s/contains (cdr r) want))))))
+
+;; Barriers without exact semantics fault, a renamed entry point or a foreign or 7-word LocalSize stops the dispatch, and a
+;; decoy entry point with its own LocalSize in front of main's changes nothing.
+(def- check-barriers-entry! ((rms i64-vec)) -> i64
+  (let* ((sem (find-const rms 264 5)) (id264 (i64-vec-ref rms (fx+ sem 2))) (bar (find-op rms 224 0 5)) (entry (find-op rms 15 0 5))
+         (mode (find-op rms 16 0 5)) (n (i64-vec-len rms)) (why "barrier without Workgroup scopes")
+         (wide (wvec (words-of rms 0 mode
+                 (cons 458768 (words-of rms (fx+ mode 1) (fx+ mode 6) (cons 1 (words-of rms (fx+ mode 6) n nil)))))))
+         (decoy (wvec (words-of rms 0 entry
+                  (append '(327695 5 1 7894369 0) (words-of rms entry mode (append '(393232 1 17 3 1 1) (words-of rms mode n nil))))))))
+    (fx+ (fx+ (fx+ (rms-variant! "barrier semantics 256" rms (patched rms (fx+ sem 3) 256) why)
+                   (rms-variant! "barrier semantics 8" rms (patched rms (fx+ sem 3) 8) why))
+              (fx+ (fx+ (rms-variant! "barrier semantics 0" rms (patched rms (fx+ sem 3) 0) why)
+                        (rms-variant! "barrier semantics 266" rms (patched rms (fx+ sem 3) 266) why))
+                   (fx+ (rms-variant! "barrier execution scope" rms (patched rms (fx+ bar 1) id264) why)
+                        (rms-variant! "barrier memory scope" rms (patched rms (fx+ bar 2) id264) why))))
+         (fx+ (fx+ (rms-variant! "entry point mian" rms (patched rms (fx+ entry 3) 1851877741) "no entry point named main")
+                   (fx+ (rms-variant! "LocalSize of another id" rms (patched rms (fx+ mode 1) 1) "main has no LocalSize")
+                        (rms-variant! "7-word LocalSize" rms wide "main has no LocalSize")))
+              (rms-variant! "decoy entry point" rms decoy "")))))
+
+;; Embedding lookup is an exact copy; ids outside 0 .. v-1 give zero rows. Kind 0 is u32, 1 i32 and 2 i64, whose bad id
+;; 2^32 + 1 has a valid low word.
+(def- vk-embed! ((w i64-vec) (n i64) (d i64) (v i64) (kind i64) (bad bool)) -> i64
+  (let* ((tbl (special-f32s 26 (fx* v d) 4.0)) (tv (apply vec tbl))
+         (ids (tabulate 0 n (lambda ((i i64)) -> any
+                (cond ((and bad (fx= i 1)) -1) ((and bad (fx= i 2)) v) ((and bad (fx= i 3)) (if (fx= kind 2) 4294967297 -2147483648))
+                      ((fx= i (fx- n 1)) (fx- v 1)) (t (fxmod (fx* i 7) v))))))
+         (iv (apply vec ids))
+         (want (f32s (tabulate 0 (fx* n d) (lambda ((e i64)) -> any
+                 (let ((id (at iv (fx/ e d)))) (if (and (fx>= id 0) (fx< id v)) (at tv (fx+ (fx* id d) (fxmod e d))) 0.0)))))))
+    (vk-case! (cat "embed " (str n) "x" (str d) " kind=" (str kind)) w
+              (list (f32s tbl) (if (fx= kind 2) (i64s ids) (mask32s ids)) (poison (fx* n d))) '(0 1 2) (list n d v kind)
+              (groups (fx* n d) 64) 1 nil 2 (lambda ((got (list i64))) -> bool (equal got want)))))
+
+;; SDPA case: batch, query and key heads, query and key lengths, key capacity, width, score scale and causal mask.
+(struct Att (b i64) (h i64) (hkv i64) (sq i64) (sk i64) (cap i64) (d i64) (scale f64) (causal bool))
+
+;; Keys query row r may see. The causal mask is aligned to the bottom right: the last query sees every key.
+(def- att-visible ((c Att) (r i64)) -> i64
+  (let ((n (fx- (fx+ (fx+ (fxmod r (att-sq c)) (att-sk c)) 1) (att-sq c))))
+    (cond ((not (att-causal c)) (att-sk c)) ((fx< n 0) 0) (t n))))
+
+;; FP64 dot product of n elements of p from i and q from j.
+(def- dot64 ((p any) (i i64) (q any) (j i64) (n i64) (acc f64)) -> f64
+  (if (fx<= n 0) acc (dot64 p (fx+ i 1) q (fx+ j 1) (fx- n 1) (f64+ acc (f64* (at p i) (at q j))))))
+
+;; Softmax-weighted sum of column j of the value rows from offset o.
+(def- att-mix ((ss (list f64)) (m f64) (v any) (o i64) (d i64) (acc f64)) -> f64
+  (if (null ss) acc
+    (att-mix (cdr ss) m v (fx+ o d) d (if (inf? (car ss)) acc (f64+ acc (f64* (mp/exp (f64- (car ss) m)) (at v o)))))))
+
+;; FP64 reference from query row r on: no visible key gives zeros; a NaN or +Inf score, or only -Inf ones, gives NaN.
+(def- ref-att ((c Att) (q any) (k any) (v any) (r i64)) -> (list Want)
+  (let* ((h (att-h c)) (d (att-d c)) (bh (fx/ r (att-sq c))))
+    (if (fx>= bh (fx* (att-b c) h)) nil
+      (let* ((kv (fx+ (fx* (fx/ bh h) (att-hkv c)) (fx/ (fxmod bh h) (fx/ h (att-hkv c))))) (o (fx* (fx* kv (att-cap c)) d))
+             (n (att-visible c r))
+             (ss (tabulate 0 n (lambda ((j i64)) -> any (fr (f64* (dot64 q (fx* r d) k (fx+ o (fx* j d)) d 0.0) (att-scale c))))))
+             (m (row-max ss (f64- 0.0 (f64/ 1.0 0.0)))) (odd (or (nan? m) (inf? m))) (tot (if odd 1.0 (exp-sum ss m 0.0))))
+        (append (tabulate 0 d (lambda ((j i64)) -> any
+                  (cond ((fx= n 0) (make-want 0.0 0.0)) (odd (make-want (f64/ 0.0 0.0) 0.0))
+                        (t (want-rel (f64/ (att-mix ss m v (fx+ o j) d 0.0) tot) 1e-5 1e-5)))))
+                (ref-att c q k v (fx+ r 1)))))))
+
+;; Grouped-query attention against the reference, with NaN keys and values past the key length and key word bad set to x.
+;; With mask-matters, the output under the opposite mask flag must miss the reference.
+(def- vk-sdpa! ((w i64-vec) (c Att) (bad i64) (x f64) (mask-matters bool)) -> i64
+  (let* ((d (att-d c)) (cap (att-cap c)) (rows (fx* (fx* (att-b c) (att-h c)) (att-sq c))) (n (fx* (fx* (fx* (att-b c) (att-hkv c)) cap) d))
+         (live (lambda ((xs (list f64)) (at-bad i64)) -> (list f64)
+                 (let ((xv (apply vec xs)))
+                   (tabulate 0 n (lambda ((i i64)) -> any
+                     (cond ((fx>= (fxmod (fx/ i d) cap) (att-sk c)) (f64/ 0.0 0.0)) ((fx= i at-bad) x) (t (at xv i))))))))
+         (q (lcg-f32s 27 (fx* rows d) 1.0 nil)) (k (funcall live (lcg-f32s 28 n 1.0 nil) bad)) (v (funcall live (lcg-f32s 29 n 2.0 nil) -1))
+         (want (ref-att c (apply vec q) (apply vec k) (apply vec v) 0)) (bufs (list (f32s q) (f32s k) (f32s v) (poison (fx* rows d))))
+         (pc (lambda ((causal bool)) -> (list i64)
+               (list rows (att-h c) (att-hkv c) (fx/ (att-h c) (att-hkv c)) (att-sq c) (att-sk c) cap d (bc/f32-to-bits (att-scale c)) (if causal 1 0))))
+         (label (cat "sdpa rows=" (str rows) " sk=" (str (att-sk c)) " D=" (str d))))
+    (fx+ (vk-case! label w bufs '(0 1 2 3) (funcall pc (att-causal c)) rows 1 nil 3 (lambda ((got (list i64))) -> bool (close? got want)))
+         (if (not mask-matters) 0
+           (let ((r (spv-run w bufs '(0 1 2 3) (funcall pc (not (att-causal c))) rows 1 nil 3)))
+             (check! (cat "SPIR-V " label ": the causal mask changes the output") (and (eq (car r) 'ok) (not (close? (cdr r) want)))))))))
+
+;; Lookup and attention kernels: all id kinds with bad ids; grouped heads, unequal lengths, rows that see no key, more than 64
+;; keys and columns, and NaN, +Inf and all -Inf scores.
+(def- check-vk-attention! ((embed i64-vec) (sdpa i64-vec)) -> i64
+  (let ((inf (f64/ 1.0 0.0)))
+    (fx+ (fx+ (fx+ (vk-embed! embed 37 67 50 1 nil) (vk-embed! embed 9 33 17 0 t)) (fx+ (vk-embed! embed 9 33 17 1 t) (vk-embed! embed 9 33 17 2 t)))
+         (fx+ (fx+ (fx+ (vk-sdpa! sdpa (make-att 1 4 2 3 7 9 5 (fr 0.4472136) t) -1 0.0 t)
+                        (vk-sdpa! sdpa (make-att 2 2 2 2 7 7 6 0.5 nil) -1 0.0 t))
+                   (fx+ (vk-sdpa! sdpa (make-att 1 1 1 5 3 4 3 1.0 t) -1 0.0 t)
+                        (vk-sdpa! sdpa (make-att 1 2 1 1 70 72 66 0.125 t) -1 0.0 nil)))
+              (fx+ (vk-sdpa! sdpa (make-att 1 1 1 4 5 5 4 0.5 t) 8 (f64/ 0.0 0.0) t)
+                   (fx+ (vk-sdpa! sdpa (make-att 1 1 1 4 5 5 4 0.5 t) 8 inf t)
+                        (vk-sdpa! sdpa (make-att 1 1 1 1 1 1 1 (f64- 0.0 inf) nil) -1 0.0 nil)))))))
+
+;; Element-wise, normalisation and rotary kernels. The 1e38 and 3e38 peaks also run with subnormals flushed, where the
+;; 2^-64 prescale must keep the reciprocal norm normal.
+(def- check-vk-rows! ((k (fn (i64) i64-vec))) -> i64
+  (let ((add (funcall k 0)) (glu (funcall k 1)) (rms (funcall k 2)) (sm (funcall k 3)) (rope (funcall k 4)))
+    (fx+ (fx+ (fx+ (fx+ (vk-add! add 1 nil) (vk-add! add 65 nil)) (fx+ (vk-add! add 4099 nil) (vk-add! add 257 t)))
+              (fx+ (vk-swiglu! glu 1) (fx+ (vk-swiglu! glu 63) (vk-swiglu! glu 1000))))
+         (fx+ (fx+ (fx+ (fx+ (vk-rms! rms 3 1 t 2.0 nil nil) (vk-rms! rms 5 63 t 2.0 nil nil))
+                        (fx+ (vk-rms! rms 4 1000 t 2.0 t nil) (vk-rms! rms 3 130 nil 1e30 nil nil)))
+                   (fx+ (fx+ (vk-rms! rms 3 63 t 3.0e38 nil nil) (vk-rms! rms 3 63 t 1.0e38 nil t))
+                        (fx+ (vk-rms! rms 4 130 nil 3.0e38 nil t) (vk-rms! rms 2 1 t 3.0e38 nil t))))
+              (fx+ (fx+ (fx+ (vk-softmax! sm 1 1 nil nil) (vk-softmax! sm 7 65 t nil))
+                        (fx+ (vk-softmax! sm 6 300 t t) (vk-softmax! sm 2 1031 nil nil)))
+                   (fx+ (fx+ (vk-rope! rope 6 4 2 nil nil) (vk-rope! rope 7 3 18 nil nil))
+                        (fx+ (vk-rope! rope 5 5 64 t nil) (vk-rope! rope 9 4 130 nil t))))))))
+
+;; One GEMM shape under all four transpose pairs.
+(def- vk-gemm4! ((w i64-vec) (m i64) (n i64) (k i64)) -> i64
+  (fx+ (fx+ (vk-gemm! w m n k nil nil) (vk-gemm! w m n k t nil)) (fx+ (vk-gemm! w m n k nil t) (vk-gemm! w m n k t t))))
+
+;; Matrix, quantized, cast and copy kernels, including empty inner dimensions.
+(def- check-vk-matrix! ((k (fn (i64) i64-vec))) -> i64
+  (let ((mm (funcall k 5)) (mv (funcall k 6)) (q8 (funcall k 7)) (q4 (funcall k 14)) (down (funcall k 11)) (up (funcall k 12)))
+    (fx+ (fx+ (fx+ (vk-gemm4! mm 1 1 1) (vk-gemm4! mm 17 33 9))
+              (fx+ (fx+ (vk-gemm4! mm 31 15 47) (vk-gemm4! mm 16 16 16)) (fx+ (vk-gemm4! mm 5 7 0) (vk-gemm4! mm 40 3 70))))
+         (fx+ (fx+ (fx+ (fx+ (vk-gemv! mv 1 1 nil) (vk-gemv! mv 13 67 nil)) (fx+ (vk-gemv! mv 70 129 t) (vk-gemv! mv 4 0 t)))
+                   (fx+ (vk-q8! q8 5 37) (fx+ (vk-q8! q8 66 131) (vk-q8! q8 3 0))))
+              (fx+ (fx+ (vk-q4! q4 (funcall k 9) 1 17 64) (vk-q4! q4 (funcall k 9) 7 13 64))
+                   (fx+ (fx+ (vk-cast! down up 1) (vk-cast! down up 19)) (fx+ (vk-cast! down up 137) (vk-copy! (funcall k 13) down up))))))))
+
+;; Verify, corrupt, probe and execute the Vulkan bundle.
+(def- check-vulkan! () -> i64
+  (let* ((mods (tabulate 0 15 (lambda ((k i64)) -> any (wvec (vk/emit-spv-kernel k))))) (table (apply vec mods))
+         (k (lambda ((i i64)) -> i64-vec (at table i))))
+    (fx+ (fx+ (check-spv-kernels! mods (vk-contracts)) (check-spv-rejects! (car mods)))
+         (fx+ (check-probes! 0 '("storage buffer race" "barrier" "workgroup memory race" "out of bounds"))
+              (fx+ (fx+ (check-barriers-entry! (funcall k 2)) (check-vk-attention! (funcall k 8) (funcall k 10)))
+                   (fx+ (check-vk-rows! k) (check-vk-matrix! k)))))))
+
+;; Print one group's check count and pass it on.
+(def- group! ((name str) (n i64)) -> i64 !io
+  (print (cat "[PASS] " name ": " (str n) " checks"))
+  n)
+
+;; Run every group; the first broken contract raises, so reaching the last line means all of them held.
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((plan (pops/emit-plan-ops-ptx))
+         (a (group! "plan ops: PTX against reference models" (check-plan-ops! plan)))
+         (b (group! "batched embedding scatter: strict and atomic PTX" (check-scatter! plan)))
+         (c (group! "multi-tensor Muon: full launch list" (check-muon! plan)))
+         (d (group! "VLM bundle: Ampere and Hopper contracts" (check-vlm!)))
+         (e (group! "MoE bundle: Ampere and Hopper contracts"
+                    (sh/with-temp-dir "p1-emit-b3-" (lambda ((dir str)) -> i64 (check-moe! dir)))))
+         (f (group! "Vulkan SPIR-V: verifier, probes and executed kernels" (check-vulkan!)))
+         (g (group! "emitter purity"
+                    (pure-emitters! '("ext/ml/kernels/emit_llm_mods/emit_plan_ops.aln" "lib/ptx_models_mods/vlm_ptx_all.aln"
+                                      "ext/ml/moe/moe_ptx_all.aln" "ext/ml/kernels/emit_vision_mods/emit_vulkan_spirv.aln")))))
+    (print (cat "[PASS] emitter coverage batch 3: 6 sources, 10 PTX modules (137 entries: 16 executed, 121 static), "
+                "19 executed SPIR-V modules, "
+                (str (fx+ (fx+ (fx+ a b) (fx+ c d)) (fx+ e (fx+ f g)))) " checks"))
+    0))
