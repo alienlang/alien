@@ -1,0 +1,14 @@
+;;; tests/game/test_aether_drift_3d_mods/snapshots.aln -- Patched snapshot bodies for test_aether_drift_3d.aln.
+
+(module test_aether_drift_3d_mods.snapshots
+  (export mk-patched-agst)
+  (import game.core :as gcore)
+  (import aether_drift_3d :as ad)
+
+  ;; Re-encodes a snapshot with a patched 348-byte body and valid CRC32 to test hostile body rejection.
+  (def mk-patched-agst ((snap str) (body-off i64) (patch-bytes str)) -> str
+    (let* ((body (gcore/ag-agst-body snap))
+           (nb (cat (sub body 0 body-off) patch-bytes (sub body (fx+ body-off (len patch-bytes)) (len body))))
+           (agov (gcore/ag-agst-extract-params-agov snap)))
+      (gcore/ag-encode-agst (ad/ad-schema-hash) 120 100 0 0 0 0 (ad/ad-fixed-dt-us) 0 agov nb)))
+)

@@ -1,0 +1,9 @@
+;;; tests/game/test_native_host_mods/packets.aln -- AGIN packet builder for test_native_host.aln.
+
+(module test_native_host_mods.packets
+  (export make-agin)
+  (import game_test_helpers :only (agin))
+
+  ;; AGIN v1 packet with keys and the pointer parked at (180, 560).
+  (def make-agin ((kdown i64) (kpress i64)) -> str (agin kdown kpress 180.0 560.0 0))
+)

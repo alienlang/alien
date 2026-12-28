@@ -1,40 +1,11 @@
 ;;; tests/game/test_void_sentinel_3d.aln -- Pure deterministic unit tests for Game #9 Void Sentinel 3D.
+;;; Packets, stepping and snapshot patches live by topic under tests/game/test_void_sentinel_3d_mods/.
 
 (import result :as r)
 (import game.core :as gcore)
 (import void_sentinel_3d :as vs)
-(import game_test_helpers :only (agin))
-
-(def- step-n ((st vs/VoidSentinelState) (k i64)) -> vs/VoidSentinelState
-  (if (fx<= k 0) st (step-n (vs/vs-step st "" "" 16667) (fx- k 1))))
-
-;; AGIN v1 packet with keys down, pointer (px, py) and pointer flags pf.
-(def- mk-agin ((kd i64) (px f64) (py f64) (pf i64)) -> str (agin kd 0 px py pf))
-
-;; Steps Void Sentinel `k` times with a fixed AGIN v1 buffer.
-(def- step-n-in ((st vs/VoidSentinelState) (in-b str) (k i64)) -> vs/VoidSentinelState
-  (if (fx<= k 0) st (step-n-in (vs/vs-step st in-b "" 16667) in-b (fx- k 1))))
-
-;; Builds a 528-byte AGOV v1 frame with custom magic and slot 0 value.
-(def- mk-agov ((magic i64) (gen i64) (p0 f64)) -> str
-  (let* (((sb !strbuf) (strbuf-new 528))
-         ((sb !strbuf) (strbuf-push-u32! sb magic))
-         ((sb !strbuf) (strbuf-push-u16! (strbuf-push-u16! sb 1) 1))
-         ((sb !strbuf) (strbuf-push-u32! sb gen))
-         ((sb !strbuf) (strbuf-push-u16! (strbuf-push-u16! sb 0) 0))
-         ((sb !strbuf) (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! sb p0) 1.0) 1.0) 1.0) 1.0))
-         (pad (strbuf-to-str (strbuf-new 472))))
-    (cat (strbuf-to-str sb) (sub (cat (vs/vs-telemetry (vs/vs-init 1 360 640)) pad) 0 472))))
-
-;; Replaces a 4-byte u32 at offset `off` inside a snapshot string for adversarial restore tests.
-(def- patch-u32 ((buf str) (off i64) (val i64)) -> str
-  (let* (((sb !strbuf) (strbuf-push-u32! (strbuf-new 4) val)))
-    (cat (sub buf 0 off) (cat (strbuf-to-str sb) (sub buf (fx+ off 4) (len buf))))))
-
-;; Replaces an 8-byte f64 at offset `off` inside a snapshot string for adversarial restore tests.
-(def- patch-f64 ((buf str) (off i64) (val f64)) -> str
-  (let* (((sb !strbuf) (strbuf-push-f64! (strbuf-new 8) val)))
-    (cat (sub buf 0 off) (cat (strbuf-to-str sb) (sub buf (fx+ off 8) (len buf))))))
+(import test_void_sentinel_3d_mods.packets :only (step-n mk-agin step-n-in))
+(import test_void_sentinel_3d_mods.snapshots :only (mk-agov patch-u32 patch-f64))
 
 ;; Runs Void Sentinel 3D determinism, AGIN steering, AGOV validation, and adversarial snapshot/restore checks.
 (def main () -> i64

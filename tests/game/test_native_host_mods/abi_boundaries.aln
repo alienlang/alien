@@ -1,0 +1,36 @@
+;;; tests/game/test_native_host_mods/abi_boundaries.aln -- ABI boundary sizes for test_native_host.aln.
+
+(module test_native_host_mods.abi_boundaries
+  (export fill-bytes nbytes check-abi-boundaries)
+  (import result :as r)
+  (import game.ffi_native :as gnat)
+
+  ;; Exactly `n` filler bytes.
+  (def fill-bytes ((sb !strbuf) (n i64)) -> !strbuf
+    (if (fx<= n 0) sb (fill-bytes (strbuf-push-byte! sb 65) (fx- n 1))))
+
+  (def nbytes ((n i64)) -> str
+    (let (((sb !strbuf) (strbuf-new n)))
+      (strbuf-to-str (fill-bytes sb n))))
+
+  ;; Boundary sizes: 128 B AGIN, 2320 B AGOV and 262144 B AGST are accepted; one byte more is rejected.
+  (def check-abi-boundaries () -> i64
+    (let* ((empty-fn (lambda ((s i64)) -> str ""))
+           (dummy-init (lambda ((a i64) (b i64) (c i64)) -> i64 1))
+           (dummy-step (lambda ((s i64) (a str) (b str) (dt i64)) -> (pair i64 i64) (cons 1 s)))
+           (dummy-rest (lambda ((b str)) -> (r/Result i64 i64) (r/Ok 1)))
+           (st-in (gnat/native-ag-dispatch-one (r/Some 1) (gnat/make-agnativecmd (gnat/AG_CMD_STEP) 16667 0 0 (nbytes 128) "")
+                    dummy-init dummy-step empty-fn empty-fn dummy-rest empty-fn))
+           (st-ov (gnat/native-ag-dispatch-one (r/Some 1) (gnat/make-agnativecmd (gnat/AG_CMD_STEP) 16667 0 0 "" (nbytes 2320))
+                    dummy-init dummy-step empty-fn empty-fn dummy-rest empty-fn))
+           (st-ov1 (gnat/native-ag-dispatch-one (r/Some 1) (gnat/make-agnativecmd (gnat/AG_CMD_STEP) 16667 0 0 "" (nbytes 2321))
+                     dummy-init dummy-step empty-fn empty-fn dummy-rest empty-fn))
+           (rs-max (gnat/native-ag-dispatch-one (r/Some 1) (gnat/make-agnativecmd (gnat/AG_CMD_RESTORE) 0 0 0 (nbytes 262144) "")
+                     dummy-init dummy-step empty-fn empty-fn dummy-rest empty-fn)))
+      (cond
+        ((not (fx= (gnat/agnativereply-rc (cdr st-in)) 1)) 20)
+        ((not (fx= (gnat/agnativereply-rc (cdr st-ov)) 1)) 21)
+        ((not (fx= (gnat/agnativereply-rc (cdr st-ov1)) -2)) 22)
+        ((not (fx= (gnat/agnativereply-rc (cdr rs-max)) 0)) 23)
+        (t 0))))
+)

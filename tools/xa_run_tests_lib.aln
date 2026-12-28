@@ -1205,6 +1205,16 @@
       "tests/stdlib/media/png/parallel_mods/images.aln"
       "tests/stdlib/media/png/parallel_mods/parity.aln"
       "tests/stdlib/media/png/parallel_mods/suite.aln"
+      "tests/game/test_aether_drift_3d_mods/packets.aln"
+      "tests/game/test_aether_drift_3d_mods/snapshots.aln"
+      "tests/game/test_aether_drift_3d_mods/stepping.aln"
+      "tests/game/test_native_host_mods/abi_boundaries.aln"
+      "tests/game/test_native_host_mods/abi_limits.aln"
+      "tests/game/test_native_host_mods/packets.aln"
+      "tests/game/test_nebula_drop_mods/packets.aln"
+      "tests/game/test_nebula_drop_mods/saves.aln"
+      "tests/game/test_void_sentinel_3d_mods/packets.aln"
+      "tests/game/test_void_sentinel_3d_mods/snapshots.aln"
     ))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).
