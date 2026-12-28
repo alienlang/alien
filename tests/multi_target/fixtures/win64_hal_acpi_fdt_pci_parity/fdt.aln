@@ -1,0 +1,62 @@
+;;; Observe a parsed device tree and property cells without a device or firmware.
+(import os.hal_fdt :as fdt)
+(import result :as res)
+(import str :as s)
+(import vectors :as v)
+(import w :as w)
+
+;; Include every observed header field and both 64-bit reservation ranges.
+(def- header ((h fdt/FdtHeader)) -> str
+  (w/fields (list (fdt/fdtheader-totalsize h) (fdt/fdtheader-off-dt-struct h)
+    (fdt/fdtheader-off-dt-strings h) (fdt/fdtheader-off-mem-rsvmap h) (fdt/fdtheader-version h)
+    (fdt/fdtheader-last-comp-version h) (fdt/fdtheader-boot-cpuid-phys h) (fdt/fdtheader-size-dt-strings h)
+    (fdt/fdtheader-size-dt-struct h))))
+
+;; Marshal all (base,size) rows, retaining order and count.
+(def- reservations ((xs (vec fdt/FdtRange)) (i i64)) -> str
+  (if (fx= i (len xs)) ""
+    (let ((r (at xs i)))
+      (cat ";" (w/fields (list (fdt/fdtrange-base r) (fdt/fdtrange-size r))) (reservations xs (fx+ i 1))))))
+
+;; Preserve each property name, value, and order, including embedded NULs as hex.
+(def- properties ((xs (vec fdt/FdtProp)) (i i64)) -> str
+  (if (fx= i (len xs)) ""
+    (let ((p (at xs i)))
+      (cat "/" (fdt/fdtprop-name p) "=" (s/bytes-to-hex (fdt/fdtprop-val p)) (properties xs (fx+ i 1))))))
+
+;; Serialize the child's IDs so extra, lost, or reordered children cannot hide.
+(def- child-ids ((ids (vec i64)) (i i64)) -> str
+  (if (fx= i (len ids)) "" (cat "," (str (at ids i)) (child-ids ids (fx+ i 1)))))
+
+;; Preserve every node's name, topology, selected metadata and property payloads.
+(def- nodes ((xs (vec fdt/FdtNode)) (i i64)) -> str
+  (if (fx= i (len xs)) ""
+    (let ((n (at xs i)))
+      (cat ";" (fdt/fdtnode-name n) ":"
+        (w/fields (list (fdt/fdtnode-id n) (fdt/fdtnode-parent n) (fdt/fdtnode-addr-cells n)
+          (fdt/fdtnode-size-cells n) (fdt/fdtnode-phandle n)))
+        (child-ids (fdt/fdtnode-children n) 0) (properties (fdt/fdtnode-props n) 0)
+        (nodes xs (fx+ i 1))))))
+
+;; Observe the complete tree projection or exact refusal on a well-formed DTB.
+(def- tree ((hex str)) -> str
+  (match (fdt/fdt-parse (w/raw hex))
+    ((res/Err e) (cat "err:" e))
+    ((res/Ok x)
+     (let ((xs (fdt/fdttree-nodes x)))
+       (cat (header (fdt/fdttree-header x)) (reservations (fdt/fdttree-rsvmap x) 0) "|"
+         (str (fdt/fdttree-prop-count x)) ":" (fdt/fdtnode-path (at xs (fx- (len xs) 1))) (nodes xs 0))))))
+
+;; Read every cell as unsigned big-endian, not just the first.
+(def- cells ((hex str)) -> str
+  (match (fdt/fdt-prop-u32-vec (w/raw hex))
+    ((res/Err e) (cat "err:" e))
+    ((res/Ok xs) (cat (str (len xs)) (child-ids xs 0)))))
+
+;; The tall tree adds one otherwise valid child; the unaligned property adds one byte.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat
+    (w/check "fdt-depth-32" (tree (v/fdt-depth32)) (v/fdt-tree-want))
+    (w/check "fdt-depth-33" (tree (v/fdt-depth33)) "err:ERR_CORRUPT: fdt: nesting depth exceeds 32")
+    (w/check "fdt-u32-vector-12" (cells (v/fdt-cells)) (v/fdt-cells-want))
+    (w/check "fdt-u32-vector-13" (cells (cat (v/fdt-cells) "b7")) "err:ERR_CORRUPT: fdt: cell property length not multiple of 4"))))

@@ -1,0 +1,33 @@
+;;; Exercise ACPI decoding on byte strings only; no firmware access.
+(import os.hal_acpi :as acpi)
+(import result :as res)
+(import vectors :as v)
+(import w :as w)
+
+;; Observe every decoded RSDP field or the precise parser refusal.
+(def- rsdp ((hex str)) -> str
+  (match (acpi/acpi-parse-rsdp (w/raw hex))
+    ((res/Err e) (cat "err:" e))
+    ((res/Ok x)
+     (cat (acpi/acpirsdp-oem-id x) "/"
+       (w/fields (list (acpi/acpirsdp-revision x) (acpi/acpirsdp-rsdt-addr x)
+         (acpi/acpirsdp-length x) (acpi/acpirsdp-xsdt-addr x)))))))
+
+;; Read GAS at a nonzero offset and observe all five wire fields.
+(def- gas ((hex str)) -> str
+  (match (acpi/acpi-parse-gas (w/raw hex) 3)
+    ((res/Err e) (cat "err:" e))
+    ((res/Ok x)
+     (w/fields (list (acpi/acpigas-space-id x) (acpi/acpigas-bit-width x) (acpi/acpigas-bit-offset x)
+       (acpi/acpigas-access-size x) (acpi/acpigas-address x))))))
+
+;; Known answers cover adjacent bounds and otherwise well-formed, isolated refusals.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat
+    (w/check "rsdp-v1-fields" (rsdp (v/rsdp-v1)) (v/rsdp-v1-want))
+    (w/check "rsdp-bad-legacy-checksum" (rsdp (v/rsdp-v1-bad)) "err:ERR_CORRUPT: acpi: bad RSDP v1 checksum")
+    (w/check "rsdp-max-physical" (rsdp (v/rsdp-v2)) (v/rsdp-v2-want))
+    (w/check "rsdp-over-max-physical" (rsdp (v/rsdp-v2-over)) "err:ERR_CORRUPT: acpi: invalid XsdtAddress")
+    (w/check "rsdp-bad-extended-checksum" (rsdp (v/rsdp-v2-bad)) "err:ERR_CORRUPT: acpi: bad RSDP v2 extended checksum")
+    (w/check "gas-at-buffer-end" (gas (v/gas-full)) (v/gas-want))
+    (w/check "gas-past-buffer-end" (gas (v/gas-short)) "err:ERR_CORRUPT: acpi: truncated GAS structure"))))

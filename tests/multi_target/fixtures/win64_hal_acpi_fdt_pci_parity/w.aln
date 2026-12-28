@@ -1,0 +1,26 @@
+;;; Named known-answer checks with stable output for the four-way comparison.
+(module w
+  (import str :as s)
+  (export check raw fields finish)
+
+  ;; Compare and print the actual values, including the full error text on refusal.
+  (def check ((name str) (got str) (want str)) -> str
+    (if (equal got want) (cat name " = " got "\n")
+      (error (cat "wrong " name ": got " got ", expected " want))))
+
+  ;; Decode an independently packed input frame.
+  (def raw ((hex str)) -> str
+    (or (s/hex-to-bytes hex) (error "invalid fixture hex")))
+
+  ;; Serialize a fixed-order sequence of decimal fields without locale dependence.
+  (def fields ((xs (list i64))) -> str
+    (cond
+      ((null xs) "")
+      ((null (cdr xs)) (str (car xs)))
+      (t (cat (str (car xs)) "," (fields (cdr xs))))))
+
+  ;; Only a fixture that passed every assertion can emit the completion marker.
+  (def finish ((text str)) -> i64 (!io !exec)
+    (write-stdout text)
+    (write-stdout "complete\n")
+    0))
