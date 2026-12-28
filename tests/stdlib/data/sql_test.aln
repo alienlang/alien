@@ -569,6 +569,7 @@
     (ck "keyword-like column names" "1, 2" (q "CREATE TABLE k (key INTEGER, value INTEGER); INSERT INTO k VALUES (1, 2); SELECT key, value FROM k"))
     (ck "mixed-case identifiers" "5" (q "CREATE TABLE MiXed (ColA INTEGER); INSERT INTO mixed VALUES (5); SELECT cola FROM MIXED"))
     (ck "number forms" "0.5, 5.0, 100.0, 0.025, 12" (q "SELECT .5, 5., 1E2, 2.5e-2, 012"))
+    (ck "wide integer before an adjacent operator" "123456789012345678" (q "SELECT 123456789012345678+0"))
     (ck "statement separators" "2" (q ";; SELECT 1;; SELECT 2;"))
     (ck "UTF-8 text" (cat "'" (th/hex-bytes "e697a5e69cac") "', 2") (q (cat "SELECT '" (th/hex-bytes "e697a5e69cac") "', length('" (th/hex-bytes "e697a5e69cac") "')")))
     (ck "operators without spaces" "1, 1, 0, 1" (q "SELECT 1<2, 2>=2, 1!=1, 3<>4"))

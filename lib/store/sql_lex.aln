@@ -88,10 +88,9 @@
     (let ((j (string-find s "*/" i)))
       (if (fx< j 0) n (fx+ j 2))))
 
-  ;; Scans a numeric literal: digits, optional fraction, optional exponent; returns (values end is-real).
-  (def- lex-number ((s str) (i i64) (n i64)) -> (values i64 bool)
-    (let* ((i1 (skip-digits s i n))
-           (dot (and (fx< i1 n) (fx= (byte s i1) 46)))
+  ;; Scans the optional fraction and exponent after the leading digits, returning (values end is-real).
+  (def- lex-number-tail ((s str) (i1 i64) (n i64)) -> (values i64 bool)
+    (let* ((dot (and (fx< i1 n) (fx= (byte s i1) 46)))
            (i2 (if dot (skip-digits s (fx+ i1 1) n) i1))
            (e (and (fx< i2 n) (or (fx= (byte s i2) 101) (fx= (byte s i2) 69))))
            (j (if (and e (fx< (fx+ i2 1) n) (or (fx= (byte s (fx+ i2 1)) 43) (fx= (byte s (fx+ i2 1)) 45)))
@@ -234,11 +233,11 @@
                  (if (fx>= iv 0)
                    (lex-loop s j0 n (cons (make-tok 3 "" i j0 iv) acc) has-p stop-semi)
                    (lex-loop s j0 n (cons (make-tok 3 (sub s i j0) i j0 -1) acc) has-p stop-semi))
-                 (bind (j is-real) (lex-number s i n)
+                 (bind (j is-real) (lex-number-tail s j0 n)
                    (cond
                      ((or (fx< j 0) (and (fx< j n) (ident-char-p (byte s j))))
                       (values (lex-fail s i (if (fx< j 0) (skip-ident s i n) (skip-ident s j n))) has-p n))
-                     ((and (not is-real) (fx>= iv 0) (fx= j j0))
+                     ((and (not is-real) (fx>= iv 0))
                       (lex-loop s j n (cons (make-tok 3 "" i j iv) acc) has-p stop-semi))
                      (t
                       (lex-loop s j n (cons (make-tok (if is-real 4 3) (sub s i j) i j -1) acc) has-p stop-semi)))))))
@@ -260,7 +259,7 @@
                       (w (if up (string-downcase raw) raw)))
                  (lex-loop s j n (cons (make-tok 1 w i j (kw-code w)) acc) has-p stop-semi))))
             ((and (fx= c 46) (digit-p c2))
-             (bind (j is-real) (lex-number s i n)
+             (bind (j is-real) (lex-number-tail s i n)
                (if (or (fx< j 0) (and (fx< j n) (ident-char-p (byte s j))))
                  (values (lex-fail s i (if (fx< j 0) (skip-ident s i n) (skip-ident s j n))) has-p n)
                  (lex-loop s j n (cons (make-tok (if is-real 4 3) (sub s i j) i j -1) acc) has-p stop-semi))))
