@@ -1168,6 +1168,7 @@
     "tests/stdlib/media/svg_parse_w8q_mods/serialize.aln"
     "tests/stdlib/media/svg_parse_w8q_mods/swar_sweeps.aln"
     "tests/stdlib/media/svg_parse_w8q_mods/value_sweeps.aln"
+    "tests/media/r5_m1i_jdec_test.aln"
 ))
 
   ;; Native auxiliary staged core modules and tests for formatter check.

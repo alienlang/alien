@@ -1,0 +1,69 @@
+;;; tests/stdlib/media/audio_hostile_mods/fixtures.aln -- Byte, bit and FLAC frame builders, including
+;;; allocation-bomb frame runs, for the hostile audio suite.
+
+(module audio_hostile_mods.fixtures
+  (import flac_crc :as fc)
+  (import flac_meta :as fm)
+  (import media_stdlib_helpers :only (bits bytes-of))
+  (export set-byte hdr frame stream mono-frame mono-stream fixed0 raw-vals bomb-frames-8ch bomb-frames)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Byte and bit builders
+  ;; ---------------------------------------------------------------------------
+
+  ;; s with byte i replaced by b.
+  (def set-byte ((s str) (i i64) (b i64)) -> str
+    (if (or (fx< i 0) (fx>= i (len s))) s (cat (sub s 0 i) (bytes-byte (fxand b 255)) (sub s (fx+ i 1) (len s)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; FLAC frame builders
+  ;; ---------------------------------------------------------------------------
+
+  ;; Header bytes (sync, codes, frame number 0..127, extra uncommon fields) with their CRC-8.
+  (def hdr ((var bool) (bsc i64) (rc i64) (assign i64) (bpc i64) (num i64) (extra str)) -> str
+    (let ((h (cat (bytes-of (list 255 (if var 249 248) (fxor (fxshl bsc 4) rc) (fxor (fxshl assign 4) (fxshl bpc 1)) num)) extra)))
+      (cat h (bytes-byte (fc/crc8 h 0 (len h))))))
+
+  ;; A frame: header, subframe body, CRC-16.
+  (def frame ((h str) (body str)) -> str
+    (let* ((s (cat h body)) (c (fc/crc16 (fc/crc16-table) s 0 (len s))))
+      (cat s (bytes-of (list (fxshr c 8) c)))))
+
+  ;; A stream with a STREAMINFO (block sizes min..max, rate, channels, bits, total) and frames.
+  (def stream ((minb i64) (maxb i64) (rate i64) (ch i64) (bps i64) (total i64) (frames (list str))) -> str
+    (cat "fLaC" (fm/streaminfo-block (fm/make-streaminfo minb maxb 0 0 rate ch bps total "") t) (string-join frames "")))
+
+  ;; A mono 16-bit 44.1 kHz frame of 4096 samples (code 12) with the given subframe bits.
+  (def mono-frame ((num i64) (sub (list (pair i64 i64)))) -> str
+    (frame (hdr nil 12 9 0 4 num "") (bits sub)))
+
+  ;; A mono 16-bit stream of frames totalling total samples.
+  (def mono-stream ((total i64) (frames (list str))) -> str
+    (stream 16 4096 44100 1 16 total frames))
+
+  ;; Subframe bits: FIXED order 0, Rice method m, partition order po, then the given partition fields.
+  (def fixed0 ((m i64) (po i64) (parts (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (append (list (cons 16 8) (cons m 2) (cons po 4)) parts))
+
+  ;; n raw w-bit values v.
+  (def raw-vals ((n i64) (v i64) (w i64)) -> (list (pair i64 i64))
+    (if (fx<= n 0) nil (cons (cons v w) (raw-vals (fx- n 1) v w))))
+
+  ;; n 8-channel frames of 65535 samples (16-bit size, 48 kHz) with raw subframe bytes sub.
+  (def bomb-frames-8ch ((i i64) (n i64) (sub str) (acc (list str))) -> (list str)
+    (if (fx>= i n) (reverse acc)
+      (let ((num (if (fx< i 128) (bytes-of (list i)) (bytes-of (list (fxor 192 (fxshr i 6)) (fxor 128 (fxand i 63)))))))
+        (bomb-frames-8ch (fx+ i 1) n sub (cons (frame (let ((h (cat (bytes-of (list 255 248 122 120)) num (bytes-of (list 255 254)))))
+                                                        (cat h (bytes-byte (fc/crc8 h 0 (len h)))))
+                                                      sub)
+                                               acc)))))
+
+  ;; n stereo frames of 65535 samples (code 7, 16-bit size) with subframe bytes sub, frame numbers 0.. (2-byte coded
+  ;; numbers past 127).
+  (def bomb-frames ((i i64) (n i64) (sub str) (acc (list str))) -> (list str)
+    (if (fx>= i n) (reverse acc)
+      (let ((num (if (fx< i 128) (bytes-of (list i)) (bytes-of (list (fxor 192 (fxshr i 6)) (fxor 128 (fxand i 63)))))))
+        (bomb-frames (fx+ i 1) n sub (cons (frame (let ((h (cat (bytes-of (list 255 248 121 24)) num (bytes-of (list 255 254)))))
+                                                    (cat h (bytes-byte (fc/crc8 h 0 (len h)))))
+                                                  sub)
+                                           acc))))))

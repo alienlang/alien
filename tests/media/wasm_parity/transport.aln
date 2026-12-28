@@ -1,11 +1,13 @@
 ;;; Native, WASI and web probe builds, transcript transport and engine validation.
+;;; Engine version helpers and the routing policy self-tests live under transport_mods/; this file keeps
+;;; every public definition and the original export list, in the original order.
 
 (module wasm_parity.transport
-  (import devtools.semver :as sv)
-  (import result :as res)
   (import sh :as sh)
   (import str :as s)
   (import wasm_parity.probes :only (probe-hex-prelude))
+  (import wasm_parity.transport_mods.engines :only (engine-version-problem runtime-file? run-on-engine))
+  (import wasm_parity.transport_mods.policy_selftests :only (engine-versions-selftest engine-routing-selftest))
   (export step! clear-step! wasi-probe-src web-probe-src js-harness-src check-engine engine-failures
           engine-policy-selftest run-native-probe build-wasm build-wasm-strict any-engine-ok? run-on-engines
           finish-check find-hex64 run-all-probes run-neg-selftest)
@@ -24,25 +26,6 @@
   (def clear-step! () -> i64 (!fs !fs-ro !exec)
     (let ((d (sh/getenv "ALIEN_PKG_STEP_DIR")))
       (if (and (stringp d) (fx> (len d) 0)) (progn (sh/rm-rf (sh/path-join d "main.step")) 0) 0)))
-
-  ;; Pinned Node version (Addendum Section 7).
-  (def- pinned-node-ver () -> str "v24.19.0")
-
-  ;; Pinned Bun version (Addendum Section 7).
-  (def- pinned-bun-ver () -> str "1.3.11")
-
-  ;; Portable runs also accept canonical Node 22 releases, not prereleases, build suffixes or partial versions.
-  (def- node22-release? ((ver str)) -> bool
-    (and (s/starts-with ver "v22.")
-         (match (sv/semver-parse (sub ver 1 (len ver)))
-           ((res/Ok v) (and (null (sv/semver-pre v)) (null (sv/semver-build v))))
-           ((res/Err _) nil))))
-
-  ;; Strict runs require both pins, and portable runs relax only the Node version.
-  (def- engine-version-ok? ((name str) (ver str) (pinned bool)) -> bool
-    (if (equal name "node")
-      (or (equal ver (pinned-node-ver)) (and (not pinned) (node22-release? ver)))
-      (equal ver (pinned-bun-ver))))
 
   ;; Writes native / wasm32-wasi probe source that prints canonical MEDIA_WASM_PARITY <tag> <64-hex>\n.
   (def wasi-probe-src ((tag str) (imps str) (expr str)) -> str
@@ -129,26 +112,6 @@
          "}\n"
          "console.log(got.trimEnd());\n"))
 
-  ;; Returns a failure reason for an installed engine, or "" when its version is accepted.
-  (def- engine-version-problem ((bin str) (name str) (pinned bool)) -> str !exec
-    (let* ((r (sh/exec-cmd (list bin "--version") ""))
-           (ver (s/trim (at r 1))))
-      (cond
-        ((not (= (at r 0) 0)) (cat "--version exited " (str (at r 0))))
-        ((engine-version-ok? name ver pinned) "")
-        (t (let ((want (if (equal name "bun") (pinned-bun-ver)
-                         (cat (pinned-node-ver) (if pinned "" " or a Node 22 release")))))
-             (cat "version mismatch, want " want ", got " ver))))))
-
-  ;; Rejects unusable runtime files without letting stat errors (such as ELOOP or EACCES) escape.
-  (def- runtime-file? ((bin str)) -> bool (!fs-ro !try)
-    (let ((r (xa-try (lambda () -> bool
-               (let* ((st (sys-stat bin)) (mode (if (null st) 0 (nth 2 st))))
-                 (and (fx= (fxand mode 61440) 32768)
-                      (not (fx= (fxand mode 292) 0))
-                      (not (fx= (fxand mode 73) 0))))))))
-      (and (eq (at r 0) 'ok) (at r 1))))
-
   ;; Checks one engine and returns (status . bin-path), with status "ok", "skip", or "fail".
   ;; Only a missing auto-discovered engine can be skipped; a bad NODE_BIN never falls back to discovery.
   (def check-engine ((name str) (pinned bool) (preflight-dir (? str))) -> (pair str str) (!io !fs-ro !exec !try)
@@ -208,16 +171,6 @@
   ;; Returns true iff at least one of the Node or Bun engine checks succeeded.
   (def any-engine-ok? ((node-st (pair str str)) (bun-st (pair str str))) -> bool
     (or (equal (car node-st) "ok") (equal (car bun-st) "ok")))
-
-  ;; Runs one JS command on a single verified engine; prints diagnostic and returns 1 on failure, else 0.
-  (def- run-on-engine ((eng (pair str str)) (args (list str)) (fail-label str) (both-out bool)) -> i64 (!io !exec)
-    (if (not (equal (car eng) "ok"))
-      0
-      (let ((r (sh/exec-cmd (cons (cdr eng) args) "")))
-        (if (= (at r 0) 0)
-          0
-          (let ((msg (if both-out (s/trim (cat (at r 2) (at r 1))) (s/trim (at r 2)))))
-            (progn (print (cat "[FAIL] " fail-label ": " msg)) 1))))))
 
   ;; Runs the same JS command args on both Node and Bun (when ok), returning total failure count.
   (def run-on-engines ((node-st (pair str str)) (bun-st (pair str str)) (args (list str))
@@ -296,120 +249,6 @@
                    (print (cat "[PASS] " want (if (equal (car bun-st) "ok") "" " (Node only)"))))
                   (t (print (cat "[PASS] " want " (Bun only)"))))))
         (+ (+ f-nat f-cells) (run-all-probes alien tmp js node-st bun-st (cdr ps))))))
-
-  ;; Checks the live version probe and the boundaries of the portable Node release exception.
-  (def- engine-versions-selftest ((tmp str)) -> bool (!fs !exec)
-    (let ((stub (sh/path-join tmp "fake_node_badver.sh")))
-      (and (write-file stub "#!/bin/sh\necho v24.19.1\n")
-           (= (at (sh/exec-cmd (list "chmod" "+x" stub) "") 0) 0)
-           (equal (engine-version-problem stub "node" t)
-                  (cat "version mismatch, want " (pinned-node-ver) ", got v24.19.1"))
-           (engine-version-ok? "node" (pinned-node-ver) t)
-           (engine-version-ok? "node" "v22.23.4" nil)
-           (not (engine-version-ok? "node" "v22.23.4" t))
-           (not (engine-version-ok? "node" "v22.23" nil))
-           (not (engine-version-ok? "node" "v22.023.4" nil))
-           (not (engine-version-ok? "node" "v22.23.4-rc.1" nil))
-           (not (engine-version-ok? "node" "v22.23.4+extra" nil))
-           (not (engine-version-ok? "node" "v22.23.4\nextra" nil))
-           (not (engine-version-ok? "node" "v24.19.1" nil))
-           (not (engine-version-ok? "bun" "1.3.12" nil)))))
-
-  ;; Writes an executable shell script at path.
-  (def- write-exec-script ((path str) (body str)) -> bool (!fs !exec)
-    (and (write-file path body) (= (at (sh/exec-cmd (list "chmod" "+x" path) "") 0) 0)))
-
-  ;; Resolves alien-run next to the passed alien binary, falling back to build/alien-run.
-  (def- resolve-alien-run ((alien str)) -> str (!fs-ro)
-    (let* ((cand (cat alien "-run"))
-           (pick (if (and (sh/file-p cand) (sh/exec-p cand)) cand "build/alien-run"))
-           (ap (sh/abs-path pick)))
-      (if (null ap) pick ap)))
-
-  ;; Keeps expected child diagnostics quiet and prints captured output only on a regression.
-  (def- expect-policy-result ((label str) (r (tuple i64 str str)) (rc i64) (diag str)) -> bool !io
-    (if (and (= (at r 0) rc) (equal (at r 2) "") (s/contains (at r 1) diag))
-      t
-      (progn (print (cat "[FAIL] wasm32 engine policy: " label ": expected exit " (str rc)
-                         ", got " (str (at r 0)) "\n" (at r 1) (at r 2))) nil)))
-
-  ;; Runs the same compiled entry point with fixture-only discovery. The wasm-a selector also
-  ;; prevents recursion into the self-test if preflight dispatch is broken.
-  (def- preflight-child ((tmp str) (dir str) (node (? str)) (strict (? str)) (opt (? str)) (flags (list str))) -> (tuple i64 str str) (!io !fs-ro !exec)
-    (sh/exec-timeout 15
-      (list (cons "MEDIA_WASM_PREFLIGHT_DIR" dir) (cons "NODE_BIN" node)
-            (cons "ALIEN_STRICT_CI" strict) (cons "MEDIA_WASM_OPT" opt) (cons "ALIEN_PKG_STEP_DIR" nil))
-      (append (list (car (sys-argv)) "--preflight-only" "--part" "wasm-a")
-              (append flags (list (sh/path-join tmp "unused-scratch") (sh/path-join tmp "unused-compiler")))) ""))
-
-  ;; Exercises the entry point against empty discovery, a Node 22 stub, and invalid explicit overrides.
-  (def- preflight-routing-selftest ((rt str)) -> bool (!io !fs !fs-ro !exec)
-    (let* ((empty (sh/path-join rt "empty"))
-           (engines (sh/path-join rt "engines"))
-           (node (sh/path-join engines "node"))
-           (loop (sh/path-join rt "loop"))
-           (noexec (sh/path-join rt "noexec"))
-           (noread (sh/path-join rt "noread"))
-           (req (list "--require-one-wasm-rt"))
-           (pin-diag (cat "wasm32 engine node: version mismatch, want " (pinned-node-ver) ", got v22.23.4"))
-           (bad-diag "wasm32 engine node: not a readable executable file: NODE_BIN=")
-           (bad (lambda ((bin str)) -> bool
-                  (expect-policy-result (cat "invalid NODE_BIN: " bin)
-                    (preflight-child rt engines bin nil nil req) 1 (cat bad-diag bin)))))
-      (if (not (and (sh/mkdir-p empty) (sh/mkdir-p engines)
-                    (write-exec-script node "#!/bin/sh\necho v22.23.4\n")
-                    (write-exec-script (sh/path-join engines "bun") (cat "#!/bin/sh\necho " (pinned-bun-ver) "\n"))
-                    (write-file noexec "#!/bin/sh\necho v22.23.4\n") (sh/chmod "600" noexec)
-                    (write-file noread "#!/bin/sh\necho v22.23.4\n") (sh/chmod "100" noread)
-                    (= (at (sh/exec-cmd (list "ln" "-s" "loop" loop) "") 0) 0)))
-        (progn (print "[FAIL] wasm32 engine policy: could not create preflight fixtures") nil)
-        (and (expect-policy-result "no engine, required" (preflight-child rt empty nil nil nil req) 1
-               "[FAIL] wasm32 parity: at least one JS runtime is required")
-             (expect-policy-result "no engine, optional" (preflight-child rt empty nil nil "1" nil) 0 "")
-             (expect-policy-result "Node 22, portable" (preflight-child rt empty node nil nil req) 0 "")
-             (expect-policy-result "Node 22, explicit pins"
-               (preflight-child rt engines node nil nil (list "--require-wasm-rt")) 1 pin-diag)
-             (expect-policy-result "Node 22, strict CI with required flag"
-               (preflight-child rt engines node "1" nil req) 1 pin-diag)
-             (expect-policy-result "Node 22, strict CI with MEDIA_WASM_OPT=1"
-               (preflight-child rt engines node "1" "1" nil) 1 pin-diag)
-             (bad (sh/path-join empty "missing-node")) (bad "") (bad loop) (bad noexec) (bad noread)))))
-
-  ;; Checks the real package runner's default and MEDIA_WASM_OPT=1 argument forwarding.
-  (def- package-routing-selftest ((alien str) (rt str) (timeout str)) -> bool (!io !fs !fs-ro !exec)
-    (let* ((frepo (sh/path-join rt "fakerepo"))
-           (fcap (sh/path-join frepo "pkg_args.txt"))
-           (argv (list timeout "-k" "2" "--" "15" (resolve-alien-run alien)
-                       "--lib-dir" (sh/abs-path "lib") "--lib-dir" (sh/abs-path "tools/scripts")
-                       (sh/abs-path "tests/run_pkg_test.aln") "media_wasm_a"))
-           (check (lambda ((opt (? str)) (required bool)) -> bool
-                    (let* ((r (sh/exec-in-dir frepo
-                                (list (cons "MEDIA_WASM_OPT" opt) (cons "ALIEN_STRICT_CI" nil) (cons "ALIEN_PKG_STEP_DIR" nil))
-                                argv ""))
-                           (args (if (sh/file-p fcap) (s/split-lines (read-file fcap)) nil)))
-                      (and (expect-policy-result "run_pkg_test" r 0 "[PASS] media part wasm-a")
-                           (if (and (not (null args)) (not (member "--require-wasm-rt" args))
-                                    (equal required (if (member "--require-one-wasm-rt" args) t nil)))
-                             t
-                             (progn (print (cat "[FAIL] wasm32 engine policy: wrong package flags, MEDIA_WASM_OPT="
-                                                (or opt "<unset>") ": " (str args))) nil)))))))
-      (if (not (and (sh/mkdir-p (sh/path-join frepo "tests/tooling"))
-                    (sh/mkdir-p (sh/path-join frepo "build"))
-                    (write-file (sh/path-join frepo "tests/tooling/pkg_test.aln") "")
-                    (write-exec-script (sh/path-join frepo "build/alien") "#!/bin/sh\nexit 0\n")
-                    (write-exec-script (sh/path-join frepo "build/alien-run")
-                      "#!/bin/sh\nprintf '%s\\n' \"$@\" > pkg_args.txt\nprintf 'MEDIA_PART_OK wasm-a\\n'\n")))
-        (progn (print "[FAIL] wasm32 engine policy: could not create package runner fixtures") nil)
-        (and (check nil t) (sh/rm-rf fcap) (check "1" nil)))))
-
-  ;; Checks engine routing before the full suite so a regression cannot trigger any Wasm builds.
-  (def- engine-routing-selftest ((alien str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
-    (let ((timeout (sh/find-timeout)))
-      (if (null timeout)
-        (progn (print "[FAIL] wasm32 engine routing self-test: timeout not found") nil)
-        (sh/with-temp-dir-in (sh/abs-path tmp) "rt-policy"
-          (lambda ((rt str)) -> bool
-            (and (preflight-routing-selftest rt) (package-routing-selftest alien rt timeout)))))))
 
   ;; Runs routing first so policy failures stop before any media probe is compiled.
   (def engine-policy-selftest ((alien str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
