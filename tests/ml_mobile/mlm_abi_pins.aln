@@ -43,7 +43,9 @@
           "AMPK_P_PROGRAMS 0 AMPK_P_OPS 4 AMPK_P_VIEWS 8 AMPK_B_OFFSET 8 AMPK_B_SIZE 16 AMPK_V_TARGET 0 AMPK_V_MODE 4"
           "AMPK_V_OFFSET 8 AMPK_V_STRIDE 16 AMPK_V_ROW_BYTES 20 AMPK_V_ROWS 24 AMPK_O_OPCODE 0 AMPK_O_FLAGS 2"
           "AMPK_O_OPERANDS 4 AMPK_O_VIEWS 8 AMPK_O_INTS 32 AMPK_O_F32 56 AMPK_VIEW_TENSOR 2147483648 AMPK_ROWS_CONST 0"
-          "AMPK_ROWS_ONE 2"))
+          "AMPK_ROWS_ONE 2 AMPK_PG_KIND 0 AMPK_PG_FIRST 4 AMPK_PG_COUNT 8 AMPK_PROG_STEP 1"
+          "AMPK_PROG_AUDIO_ENCODE 2 AMPK_PROG_VAD_STEP 3 AMPK_PROG_IMAGE_ENCODE 4 AMPK_MP_BUFFERS 8 AMPK_MP_ROLES 10"
+          "AMPK_R_ROLE 0 AMPK_R_BUFFER 4"))
 
   ;; Compare the surviving C wire constants to the values used by Alien.
   (def- wire-rows () -> (list Row)
@@ -62,7 +64,12 @@
 
   ;; META offsets, model kinds, roles, opcodes and limits of the runtime.
   (def- runtime-consts () -> (list str)
-    (list "AMPK_M_MODEL_KIND 0 AMPK_M_ARCH 4 AMPK_M_BUFFER_COUNT 16 AMPK_M_VIEW_COUNT 32"
+    (list "AMPK_M_STATIC_REGION 8 AMPK_M_LAYERS 36 AMPK_M_T_MAX 68 AMPK_M_P 72 AMPK_M_MAX_THREADS 172"
+          "AMPK_BOUNCE_BYTES 65536 AMPK_WEIGHTS_MAP 1 AMPK_STATE_EMPTY 0 AMPK_STATE_READY 1 AMPK_STATE_NO_LOGITS 2"
+          "AMPK_STATE_POISONED 3 AMPK_ENC_VALID 1 AMPK_WPG_AFTER_EOT 6 AMPK_MTL_PROF_NONE 0 AMPK_MTL_PROF_FTZ_V1 2"
+          "AMPK_ROLE_TOKENS_IN 1 AMPK_ROLE_PCM_IN 2 AMPK_ROLE_VAD_PROB_OUT 6 AMPK_ROLE_VAD_STAGE 10"
+          "AMPK_ROLE_SAMPLER_SCRATCH 11"
+          "AMPK_M_MODEL_KIND 0 AMPK_M_ARCH 4 AMPK_M_BUFFER_COUNT 16 AMPK_M_VIEW_COUNT 32"
           "AMPK_M_EMBED 44 AMPK_M_HEADS 52 AMPK_M_KV_HEADS 56 AMPK_M_HEAD_DIM 60 AMPK_M_VOCAB 64 AMPK_M_KV_FORMAT 76"
           "AMPK_M_T_SRC 88 AMPK_M_AUDIO_WINDOW 92 AMPK_M_IMAGE_SIZE 96 AMPK_M_EMBEDDING_OUT 100 AMPK_M_MEL_BINS 148"
           "AMPK_M_FFT_BINS 152 AMPK_M_PATCH_SIZE 156 AMPK_M_MERGES 164 AMPK_M_SPECIAL_BYTES 168 AMPK_KIND_TEXT 1"
@@ -86,6 +93,21 @@
           (cons "ampk_trie_node" "16 first_child 0 4 child_count 4 4 token_id 8 4 edge_byte 12 1 tok_flags 13 1")
           (cons "ampk_sampling"
                 "48 temperature 0 8 top_k 8 4 top_p 16 8 min_p 24 8 repetition_penalty 32 8 seed 40 8")
+          (cons "ampk_xxh64_state" "80 v 0 32 total 32 8 memsize 40 4 mem 44 32")
+          (cons "ampk_wpg_cache" "24 len 0 4 st 4 4 hdr_len 8 4 last_ts 12 4 has_nots 16 4 valid 20 4")
+          (cons "ampk_budget_info"
+                (cat "88 total_bytes 0 8 owned_bytes 8 8 measured_bytes 16 8 cgroup_bytes 24 8 margin_bytes 32 8 "
+                     "slab_bytes 40 8 worker_stack_bytes 48 8 mapped_weights_bytes 56 8 eff_ctx 64 4 eff_threads 68 4 "
+                     "wasm_initial_extent 72 8 wasm_retained_bytes 80 8"))
+          (cons "ampk_layout"
+                (cat "296 r0_off 0 8 r0_size 8 8 r0_gpu_off 16 8 r1_off 24 8 r1_size 32 8 r2_off 40 8 r2_size 48 8 "
+                     "r3_off 56 8 r3_size 64 8 r4_off 72 8 r4_size 80 8 r5_off 88 8 r5_size 96 8 slab_size 104 8 "
+                     "per_thread_scratch 112 8 kv_row_bytes 120 8 kv_head_stride 128 8 kv_side_stride 136 8 "
+                     "kv_layer_stride 144 8 plan_work_off 152 8 plan_work_size 160 8 rank_bmp_off 168 8 "
+                     "rank_bmp_size 176 8 trie_off 184 8 trie_size 192 8 vocab_idx_off 200 8 vocab_idx_size 208 8 "
+                     "meta_off 216 8 tensors_off 224 8 plan_off 232 8 memplan_off 240 8 tok_off 248 8 "
+                     "wasm_ingress_off 256 8 wasm_ingress_size 264 8 vis_ws_off 272 8 vis_ws_size 280 8 eff_ctx 288 4 "
+                     "eff_threads 292 4"))
           (cons "ampk_whisper_meta"
                 (cat "1096 valid 0 4 vocab 4 4 multilingual 8 4 eot 12 4 sot 16 4 prev 20 4 nots 24 4 blank 28 4 "
                      "first_ts 32 4 transcribe 36 4 translate 40 4 suppress_blank 52 4 suppress_nst 56 4 "
@@ -102,28 +124,21 @@
           (cons "ampk_err" "16 code 0 4 message 8 8")
           (cons "ampk_reader" "32 read_at 0 8 read_seq 8 8 size 16 8 ctx 24 8")
           (cons "ampk_open_opts"
-                (cat "64 weights 0 4 threads 8 4 backend 12 4 memory_ceiling 16 8 disable_avail_check 32 4 "
-                     "metal_profile_policy 56 4"))
-          (cons "ampk_budget_info"
-                (cat "88 total_bytes 0 8 owned_bytes 8 8 measured_bytes 16 8 cgroup_bytes 24 8 margin_bytes 32 8 "
-                     "mapped_weights_bytes 56 8"))
+                (cat "64 weights 0 4 max_ctx 4 4 threads 8 4 backend 12 4 memory_ceiling 16 8 margin_bytes 24 8 "
+                     "disable_avail_check 32 4 max_input 40 4 metal_profile_policy 56 4"))
           (cons "ampk_prefix_info" "576 sec 16 512 idx 528 28 idx[0] 528 4")
-          (cons "ampk_layout"
-                (cat "296 r1_off 24 8 r2_off 40 8 r3_off 56 8 r3_size 64 8 r4_off 72 8 r5_off 88 8 slab_size 104 8 "
-                     "per_thread_scratch 112 8 meta_off 216 8 tensors_off 224 8 plan_off 232 8 memplan_off 240 8 "
-                     "tok_off 248 8 eff_ctx 288 4"))
           (cons "ampk_model"
                 (cat "3792 state 0 4 committed_pos 4 4 eff_ctx 8 4 eff_threads 12 4 has_tok 24 4 slab_base 32 8 "
                      "slab_size 40 8 weights_base 48 8 weights_size 56 8 pi 104 576 pi.sec 120 512 "
                      "pi.sec[0].offset 128 8 pi.sec[0].size 136 8 pi.idx[2] 640 4 "
-                     "pi.idx[4] 648 4 pi.meta 672 8 lay 680 296 lay.r5_off 768 8 "
+                     "pi.idx[4] 648 4 pi.meta 672 8 lay 680 296 lay.r3_size 744 8 lay.r5_off 768 8 "
                      "lay.per_thread_scratch 792 8 tok 976 1136 tok.family 992 4 tok.trie 1056 8 tok.trie_nodes 1064 4 "
                      "tok.has_user_defined 1068 4 tok.vocab_idx 1072 8 tok.byte_tok 1084 1024 meta_sec 2112 8 "
                      "tensors_sec 2120 8 plan_sec 2128 8 memplan_sec 2136 8 r2_static 2144 8 r3_kv 2152 8 "
                      "r4_scratch 2160 8 role_ptr 2176 112 role_ptr[0] 2176 8 role_ptr[12] 2272 8 role_size 2288 112 "
                      "role_size[0] 2288 8 role_size[12] 2384 8 tier 2400 8 audio_first_op 2448 4 "
                      "audio_op_count 2452 4 vad_first_op 2456 4 vad_op_count 2460 4 image_first_op 2464 4 "
-                     "image_op_count 2468 4 enc_state 2472 4 wm 2476 1096 metal_stats.fallback_reason 3680 4"))))
+                     "image_op_count 2468 4 enc_state 2472 4 wm 2476 1096 wpg.valid 3592 4 step_first_op 2440 4 step_op_count 2444 4 metal_stats.fallback_reason 3680 4"))))
 
   ;; Metal qualification, plan-demand and test-override layouts of the 64-bit hosts.
   (def- metal-structs () -> (list (pair str str))
@@ -148,11 +163,14 @@
   ;; The runtime layouts that differ on Wasm32.
   (def- ilp32-structs () -> (list (pair str str))
     (list (cons "void *" "4") (cons "size_t" "4") (cons "ampk_err" "8 code 0 4 message 4 4")
-          (cons "ampk_prefix_info" "576")
+          (cons "ampk_prefix_info" "576 meta 568 4")
+          (cons "ampk_open_opts" "56 weights 0 4 max_ctx 4 4 threads 8 4 margin_bytes 24 8 max_input 40 4")
           (cons "ampk_model"
                 (cat "3656 has_tok 24 4 pi 104 576 pi.meta 672 4 tok 976 1128 tok.family 992 4 tok.trie 1056 4 "
                      "tok.trie_nodes 1060 4 tok.has_user_defined 1064 4 tok.vocab_idx 1068 4 tok.byte_tok 1076 1024 "
-                     "role_ptr[12] 2184 4 role_size[12] 2288 8"))))
+                     "r2_static 2120 4 r3_kv 2124 4 role_ptr[0] 2136 4 role_ptr[12] 2184 4 role_size[0] 2192 8 "
+                     "role_size[12] 2288 8 step_op_count 2328 4 vad_op_count 2344 4 enc_state 2356 4 wm 2360 1096 "
+                     "wpg 3456 24 wpg_tent 3480 24"))))
 
   ;; The slots of the ampk_tier table in order; each is one pointer.
   (def- tier-slots () -> str

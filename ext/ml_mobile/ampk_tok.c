@@ -171,13 +171,18 @@ static int tokenize_pass(const ampk_tok_info *tok, ampk_tok_e9_desc *d, uint8_t 
 
 int ampk_tokenize(ampk_model *m, const uint8_t *text, size_t len, uint32_t flags, int32_t *out, int32_t cap,
                   int32_t *out_n, ampk_err *e) {
-    static const char *const errors[] = {NULL, "unknown tokenize flags", "null text", "invalid output buffer",
-        "model lacks an encoding tokenizer", "tokenize input exceeds 65536 bytes",
-        "tokenize output capacity overflow", "tokenize text and out buffers overlap"};
+    static const char errors[] =
+        "unknown tokenize flags\0" "null text\0" "invalid output buffer\0"
+        "model lacks an encoding tokenizer\0" "tokenize input exceeds 65536 bytes\0"
+        "tokenize output capacity overflow\0" "tokenize text and out buffers overlap";
     if (!m || !out_n) return tok_arg(e, "null model or out_n");
     int64_t rc = ampk_view_tokenize_args((uintptr_t)text, len, flags, (uintptr_t)out, cap,
                                        m->has_tok ? m->tok.family : 0u, m->tok.ranges, UINTPTR_MAX);
-    if (rc) return tok_err(e, rc == 4 ? AMPK_ERR_UNSUPPORTED : AMPK_ERR_ARG, errors[rc]);
+    if (rc) {
+        const char *message = errors;
+        for (int64_t i = 1; i < rc; ++i) while (*message++) {}
+        return tok_err(e, rc == 4 ? AMPK_ERR_UNSUPPORTED : AMPK_ERR_ARG, message);
+    }
     uint8_t *scratch = m->role_ptr[AMPK_ROLE_TOKENIZER_SCRATCH];
     if (!scratch || m->role_size[AMPK_ROLE_TOKENIZER_SCRATCH] < AMPK_TOKENIZER_SCRATCH_BYTES)
         return tok_err(e, AMPK_ERR_BACKEND, "tokenizer scratch unavailable");

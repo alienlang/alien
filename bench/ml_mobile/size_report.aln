@@ -174,20 +174,22 @@
   (let ((l (sh/exec-cmd (cons lld (append (list "-shared" "--strip-all" "--hash-style=gnu" "-o" out) objs)) "")))
     (if (and (fx= (at l 0) 0) (sh/file-p out)) (len (read-file out)) -1)))
 
-;; Compile the three integer leaves once per platform. Only speech and full profiles link Whisper.
+;; Compile the four integer leaves once per platform. Only speech and full profiles link Whisper.
 (def- build-wt ((dir str) (tag str) (target str) (minos str)) -> (list str) (!exec !fs-ro)
   (list (build-wt-one dir tag target minos "tok") (build-wt-one dir tag target minos "xxh64")
-        (build-wt-one dir tag target minos "whisper")))
+        (build-wt-one dir tag target minos "run") (build-wt-one dir tag target minos "whisper")))
 
-;; Every runtime profile verifies package hashes. Only speech adds Whisper.
-(def- runtime-int ((wt (list str))) -> (list str) (list (car wt) (cadr wt)))
+;; Every runtime profile verifies package hashes and runs the model state machines. Only speech adds Whisper.
+(def- runtime-int ((wt (list str))) -> (list str) (list (car wt) (cadr wt) (nth 2 wt)))
 
 ;; Use the shipping size mode and require successful IR verification before any measurement.
 (def- build-wt-one ((dir str) (tag str) (target str) (minos str) (name str)) -> str (!exec !fs-ro)
   (let* ((out (cat dir "/" name "_" tag ".o"))
-         (args (list "build/alien" "--alien-s" "--target" target "--hidden" "-Os" "--verify-ir"
-                     "--file" (mp/locate "." (cat "lib/ml_mobile_" name "_native.aln"))
-                     "--quoted-def" (cat "xa-mlm-" name (if (equal name "xxh64") "-e11-src" "-e9-src")) "--out-obj" out))
+         (src (if (equal name "run") (list "ext/ml_mobile/ampk_run_s.als")
+                (list (mp/locate "." (cat "lib/ml_mobile_" name "_native.aln")) "--quoted-def"
+                      (cat "xa-mlm-" name (if (equal name "xxh64") "-e11-src" "-e9-src")))))
+         (args (append (list "build/alien" "--alien-s" "--target" target "--hidden" "-Os" "--verify-ir" "--out-obj" out
+                             "--file") src))
          (r (sh/exec-cmd (if (equal minos "") args (append args (list "--minos" minos))) "")))
     (if (fx= (at r 0) 0) out (error (cat name " " target ": " (at r 1) (at r 2))))))
 
@@ -200,9 +202,9 @@
 
 ;; Attribute each object to its owning component in isolation, not just the final image.
 (def- component-leaves ((name str) (core (list str)) (piece str) (wt (list str))) -> (list str)
-  (cond ((equal name "core-validators-state") (cons (cadr wt) core))
+  (cond ((equal name "core-validators-state") (cons (cadr wt) (cons (nth 2 wt) core)))
         ((equal name "sampler-tok-decode") (list piece (car wt)))
-        ((equal name "speech-ops-whisper") (cddr wt))
+        ((equal name "speech-ops-whisper") (cdr (cddr wt)))
         (t nil)))
 
 ;; Link the same leaves as the corresponding shipping components (core + piece + WT + E10).
@@ -621,7 +623,7 @@
               (op-so-sz (if op-ok (link-a64-so lld sp-objs (cat dir "/a64_fs_native.so")) -1))
               (_ (if (fx> op-so-sz 0)
                    (print (cat "[INFO] component linux-aarch64 fs-native "
-                               "(open+metal+host+validators+tok+xxh64+whisper): "
+                               "(open+metal+host+validators+tok+xxh64+run+whisper): "
                                (cat (str op-so-sz) " bytes (stripped .so)")))
                    (print-err (cat "[FAIL] size_report a64 fs-native build: " (at (car e10b) 2)))))
               (f-op (if (fx> op-so-sz 0) 0 1))

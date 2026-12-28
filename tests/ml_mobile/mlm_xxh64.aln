@@ -60,7 +60,7 @@
                (gc (if (s/contains tgt "apple") "-Wl,-dead_strip" "-Wl,--gc-sections"))
                (cmd (append (list cc "-std=c11" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-O2" "-ffunction-sections" "-fdata-sections" gc)
                             flags (list src "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_validate.c"
-                                        (tc/view-obj tgt dir) (tc/wt-obj "xxh64" tgt dir) "-o" bin)))
+                                        (tc/view-obj tgt dir) (tc/wt-obj "xxh64" tgt dir) (tc/wt-obj "run" tgt dir) "-o" bin)))
                (c (sh/exec-cmd cmd ""))
                (r (if (fx= 0 (at c 0)) (sh/exec-cmd (append runner (list bin)) "") c)))
           (if (fx= 0 (at r 0))

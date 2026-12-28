@@ -97,10 +97,10 @@
       ((or (equal tgt "wasm32") (equal tgt "wasm32-none")) "wasm32-none")
       (t "")))
 
-  ;; Return all fifteen freestanding Alien-S archive member names in build/ml_mobile/libampk.a.
+  ;; Return all sixteen freestanding Alien-S archive member names in build/ml_mobile/libampk.a.
   (def fs-member-names () -> (list str)
     (append (list "open_native_fits.o" "open_native_proc.o" "metal_meta_native.o"
-                  "metal_e3_native.o" "host_e3_native.o" "ampk_view_s.o" "ampk_plan_s.o"
+                  "metal_e3_native.o" "host_e3_native.o" "ampk_view_s.o" "ampk_plan_s.o" "ampk_run_s.o"
                   "tok_native.o" "whisper_native.o" "xxh64_native.o")
             (e10-member-names)))
 
@@ -184,14 +184,16 @@
 
   ;; Match the archive flags, including the ELF wrapper for Intel macOS.
   (def- build-wt ((name str) (tgt str) (obj str)) -> (vec any) (!io !fs-ro !exec)
-    (let* ((src (mp/locate "." (cat "lib/ml_mobile_" name "_native.aln"))) (q (cat "xa-mlm-" name (if (equal name "xxh64") "-e11-src" "-e9-src")))
+    (let* ((run (equal name "run"))
+           (src (if run "ext/ml_mobile/ampk_run_s.als" (mp/locate "." (cat "lib/ml_mobile_" name "_native.aln"))))
+           (q (cat "xa-mlm-" name (if (equal name "xxh64") "-e11-src" "-e9-src")))
            (spec (open-leaf-spec tgt))
            (target (cond ((null spec) tgt) ((equal (cadr spec) "elf64") (car spec)) (t tgt)))
            (flags (if (and (pairp spec) (equal (cadr spec) "macho64")) (list "--minos" (nth 3 spec)) nil)))
       (if (equal tgt "x86-64-apple-darwin")
         (build-open-leaf-one src q tgt obj)
         (sh/exec-cmd (append (list "build/alien" "--alien-s" "--hidden" "-Os" "--verify-ir" "--target" target
-                                   "--file" src "--quoted-def" q "--out-obj" obj) flags) ""))))
+                                   "--file" src "--out-obj" obj) (if run nil (list "--quoted-def" q)) flags) ""))))
 
   ;; Standalone links must not silently fall back to an earlier object's bytes on compiler failure.
   (def wt-obj ((name str) (tgt str) (dir str)) -> str (!io !fs-ro !exec)
@@ -201,10 +203,10 @@
   ;; Keep the speech-only leaf out of standalone text and vision profiles.
   (def runtime-leaves ((src str) (tgt str) (dir str) (speech bool)) -> (list str) (!io !fs-ro !exec)
     (let ((base (list (view-obj tgt dir) (plan-obj tgt dir) (layout-obj src tgt dir)
-                      (wt-obj "tok" tgt dir) (wt-obj "xxh64" tgt dir))))
+                      (wt-obj "tok" tgt dir) (wt-obj "xxh64" tgt dir) (wt-obj "run" tgt dir))))
       (if speech (cons (wt-obj "whisper" tgt dir) base) base)))
 
-  ;; Return the ten core portable integer freestanding native object paths in dir (with Whisper last).
+  ;; Return the eleven core portable integer freestanding native object paths in dir (with Whisper last).
   (def fs-core-objs ((dir str)) -> (list str)
     (append (text-native-objs dir) (list (cat dir "/whisper_native.o"))))
 
@@ -212,7 +214,8 @@
   (def text-native-objs ((dir str)) -> (list str)
     (list (cat dir "/open_native_fits.o") (cat dir "/open_native_proc.o") (cat dir "/metal_meta_native.o")
           (cat dir "/metal_e3_native.o") (cat dir "/host_e3_native.o") (cat dir "/ampk_view_s.o")
-          (cat dir "/ampk_plan_s.o") (cat dir "/tok_native.o") (cat dir "/xxh64_native.o")))
+          (cat dir "/ampk_plan_s.o") (cat dir "/tok_native.o") (cat dir "/xxh64_native.o")
+          (cat dir "/ampk_run_s.o")))
 
   ;; Hosted integration tests link all the same native objects as the archive.
   (def open-native-objs ((dir str)) -> (list str)
@@ -230,7 +233,7 @@
   (def build-metal-apple-e3-obj ((tgt str) (out str)) -> (vec any) (!io !fs-ro !exec)
     (build-open-leaf-one "lib/ml_mobile_mods/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-apple-src" tgt out))
 
-  ;; Compile only the ten core portable freestanding Typed Alien-S native objects into dir for target tgt.
+  ;; Compile only the eleven core portable freestanding Typed Alien-S native objects into dir for target tgt.
   (def build-fs-core-pair ((src str) (msrc str) (tgt str) (dir str)) -> (vec any) (!io !fs-ro !exec)
     (let* ((r1 (build-open-leaf-one src "xa-mlm-open-fits-src" tgt (cat dir "/open_native_fits.o")))
            (r2 (if (fx= (at r1 0) 0)
@@ -247,10 +250,11 @@
                   (build-open-leaf-one "ext/ml_mobile/ampk_plan_s.aln" "xa-mlm-ops-src" tgt (cat dir "/ampk_plan_s.o"))
                   r6))
            (r7 (if (fx= (at ops 0) 0) (build-wt "tok" tgt (cat dir "/tok_native.o")) ops))
-           (r8 (if (fx= (at r7 0) 0) (build-wt "xxh64" tgt (cat dir "/xxh64_native.o")) r7)))
-      (if (fx= (at r8 0) 0) (build-wt "whisper" tgt (cat dir "/whisper_native.o")) r8)))
+           (r8 (if (fx= (at r7 0) 0) (build-wt "xxh64" tgt (cat dir "/xxh64_native.o")) r7))
+           (r9 (if (fx= (at r8 0) 0) (build-wt "run" tgt (cat dir "/ampk_run_s.o")) r8)))
+      (if (fx= (at r9 0) 0) (build-wt "whisper" tgt (cat dir "/whisper_native.o")) r9)))
 
-  ;; Compile fifteen freestanding objects (10 core + 5 FP/SIMD) into dir for target tgt.
+  ;; Compile sixteen freestanding objects (11 core + 5 FP/SIMD) into dir for target tgt.
   (def build-open-native-pair ((src str) (msrc str) (tgt str) (dir str)) -> (vec any) (!io !fs-ro !exec)
     (let ((r (build-fs-core-pair src msrc tgt dir)))
       (if (fx= (at r 0) 0) (car (build-e10-leaves tgt "all" dir)) r))))
