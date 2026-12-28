@@ -771,8 +771,13 @@
            (res/Ok out)
            (replay-apws-loop s next epoch target allow-torn (replayout-snap out) (replayout-max-ts out) win))))))
 
-  ;; Bytes of APWR records after which replay applies a run (64 KiB). A run copies its frames, so a larger one
-  ;; needs a larger heap.
+  ;; Apply a run after 64 KiB of APWR records; each run copies its frames.
+  ;; replay-heap-600 (600 commits x 4,000 B): million instructions for 64 KiB -> 16 KiB runs, in -O1/-O2/-Os order.
+  ;; 64 KiB nursery, 5 MiB cap: 24.2M -> 20.2M (-17%), 23.3M -> 18.9M (-19%), 24.8M -> 20.9M (-16%).
+  ;; 16 KiB runs used 16-19% fewer instructions and fit under a 5,000 KiB heap cap where 64 KiB runs did not.
+  ;; 64 KiB nursery, no cap: 29.7M -> 31.0M, 28.8M -> 29.6M, 30.3M -> 31.7M (3-5% more).
+  ;; Default nursery, no cap: 7.74M -> 9.46M (+22%), 6.90M -> 8.13M (+18%), 8.36M -> 10.16M (+22%).
+  ;; Keep 64 KiB runs for faster throughput under the default nursery without a tight cap (16 KiB used 18-22% more).
   (def- REPLAY-RUN-BYTES () -> i64 65536)
 
   ;; Replay an unsealed/in-progress APWS WAL tail onto snap, stopping cleanly at any torn EOF tail or target.

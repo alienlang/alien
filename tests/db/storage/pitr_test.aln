@@ -5,6 +5,7 @@
 ;;; and unified tombstone vacuum across HnswIndex, FtsIndex, and DiskDb WAL epochs.
 
 (import result :as res)
+(import str :as s)
 (import testkit :as tk)
 (import db.types :as dbt)
 (import db.store :as st)
@@ -1043,22 +1044,32 @@
 ;; Child entry point like replay-heap-600, for a segment of four 4 MB rows.
 (def replay-heap-4 ((s str)) -> str !try (replay-capped s 4))
 
-;; Write a segment of n rows of row-len bytes to path, then replay it by calling fn-name in a fresh process of this
-;; binary with a 64 KiB nursery and a hard heap cap.
-(def- replay-fits ((path str) (fn-name str) (cap i64) (row-len i64) (n i64)) -> bool (!io !fs !exec)
+;; Resolve the running emulator from a host child: QEMU substitutes the guest executable for /proc/self/exe.
+;; Passing QEMU explicitly avoids relying on the host's binfmt registration to launch the capped guest.
+(def- replay-launcher () -> (list str) (!io !exec)
+  (let* ((r (sys-exec (list "/bin/sh" "-c" "readlink \"/proc/$PPID/exe\"") ""))
+         (exe (trim-nl (at r 1)))
+         (self (car (sys-argv))))
+    (if (and (fx= (at r 0) 0) (or (s/ends-with exe "/qemu-aarch64") (s/ends-with exe "/qemu-aarch64-static")))
+      (list exe self)
+      (list self))))
+
+;; Write n rows of row-len bytes and replay them in a fresh process with a 64 KiB nursery and a hard heap cap.
+(def- replay-fits ((launcher (list str)) (path str) (fn-name str) (cap i64) (row-len i64) (n i64))
+    -> bool (!io !fs !exec)
   (let* ((uuid "8899aabbccddeeff") (pad (bytes-from-tvec (u8-vec-make row-len 97) 0 row-len))
          (_w (bytes-write-file (cdr (seg-of uuid (big-txns (accounts-snap uuid) pad 1 n nil))) path 420))
-         (r (sys-exec (list "/usr/bin/env" (cat "ALIEN_MAX_HEAP=" (str cap)) (car (sys-argv)) "--gc-size" "65536"
-                            "--call" fn-name "--file-arg" path) ""))
-         (ok (and (fx= (at r 0) 0) (fx>= (string-find (at r 1) "HEAP_OK" 0) 0))))
+         (args (append launcher (list "--gc-size" "65536" "--call" fn-name "--file-arg" path)))
+         (r (sys-exec (cons "/usr/bin/env" (cons (cat "ALIEN_MAX_HEAP=" (str cap)) args)) ""))
+         (ok (and (fx= (at r 0) 0) (equal (trim-nl (at r 1)) "\"HEAP_OK\""))))
     (if ok nil (print r))
     ok))
 
-;; Batched replay must fit in the heap that replay of one record at a time needs. The four 4 MB rows may not share a run.
+;; A small run keeps 600 commits within 5 MiB; the 44 MiB cap catches batching two 4 MB rows together.
 (def- test-pitr-replay-heap ((work str)) -> bool (!io !fs !exec)
-  (let* ((path (cat work "/heap.apws"))
-         (ok-many (chk "replay-600-commits-in-5-mib-heap" (replay-fits path "replay-heap-600" 5242880 4000 600)))
-         (ok-big (chk "replay-4-mb-rows-in-48-mib-heap" (replay-fits path "replay-heap-4" 50331648 4194000 4))))
+  (let* ((path (cat work "/heap.apws")) (launcher (replay-launcher))
+         (ok-many (chk "replay-600-commits-in-5-mib-heap" (replay-fits launcher path "replay-heap-600" 5242880 4000 600)))
+         (ok-big (chk "replay-4-mb-rows-in-44-mib-heap" (replay-fits launcher path "replay-heap-4" 46137344 4194000 4))))
     (and ok-many ok-big)))
 
 ;; Encoded manifest s with byte pos set to b and both CRCs recomputed.
