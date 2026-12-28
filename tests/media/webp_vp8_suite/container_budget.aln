@@ -1,0 +1,198 @@
+;;; VP8X, ALPH, animation, and Huffman table work and memory budgets for the WebP VP8 suite.
+
+(module webp_vp8_suite.container_budget
+  (export test-vp8x-alph-anim test-huff-mixed-secondary test-budget-rejections)
+  (import result :as res)
+  (import image :as img)
+  (import image_codec :as c)
+  (import media_decode :as md)
+  (import webp :as webp)
+  (import webp_huffman :as wh)
+  (import webp_bits_helpers :as bw)
+  (import webp_vp8.build)
+
+  ;; Group 4: VP8X, ALPH (raw, preproc=1, preproc=2/3 reject, comp=2/3 reject, VP8L), key-frame bypass,
+  ;; copy-on-yield snapshot, single-frame animated decode, and H1 media_decode integration.
+  (def test-vp8x-alph-anim () -> i64 (!io)
+    (let* ((vp8-4x4 (mk-vp8-sk4))
+           ;; 4a. ALPH preprocessing 2 and 3 MUST be rejected before allocation
+           (w-pre2 (riff-webp (cat (mk-vp8x 16 4 4) (cat (riff-chunk "ALPH" (cat (bytes-u8 32) (bytes-u8 255))) (riff-chunk "VP8 " vp8-4x4)))))
+           (w-pre3 (riff-webp (cat (mk-vp8x 16 4 4) (cat (riff-chunk "ALPH" (cat (bytes-u8 48) (bytes-u8 255))) (riff-chunk "VP8 " vp8-4x4)))))
+           (w-comp2 (riff-webp (cat (mk-vp8x 16 4 4) (cat (riff-chunk "ALPH" (cat (bytes-u8 2) (bytes-u8 255))) (riff-chunk "VP8 " vp8-4x4)))))
+           (raw-a16 (cat (bytes-u64 1157442765409226768) (bytes-u64 1157442765409226768)))
+           (w-pre1 (riff-webp (cat (mk-vp8x 16 4 4) (cat (riff-chunk "ALPH" (cat (bytes-u8 16) raw-a16)) (riff-chunk "VP8 " vp8-4x4)))))
+           (f-alph (sum-fails
+                     (list
+                       (chk-err (webp/webp-decode w-pre2) "webp: invalid ALPH preprocessing" "ALPH preproc=2")
+                       (chk-err (webp/webp-decode w-pre3) "webp: invalid ALPH preprocessing" "ALPH preproc=3")
+                       (chk-err (webp/webp-decode w-comp2) "webp: invalid ALPH compression" "ALPH comp=2")
+                       (check (match (webp/webp-decode w-pre1)
+                                ((res/Ok im) (fx= (u8-vec-ref (img/image-bytes im) 3) 16))
+                                ((res/Err _) nil)) "ALPH preproc=1 accept"))
+                     0))
+           ;; 4b. Key-frame blend-bypass: (255, 0, 0, 3) with blend=0 MUST preserve R=255 (not 254!)
+           (vp8l-2x2 (solid-vp8l-payload 2 2 255 0 0 3))
+           (anim-kf (mk-anim-webp 18 4 4 0
+                      (cat (mk-anmf 0 0 2 2 10 0 1 (riff-chunk "VP8L" vp8l-2x2))
+                           (cat (mk-anmf 2 2 2 2 20 0 1 (riff-chunk "VP8L" vp8l-2x2))
+                                (mk-anmf 0 2 2 2 30 0 1 (riff-chunk "VP8L" vp8l-2x2))))))
+           ;; Case 4: full-canvas VP8L with header alpha_is_used bit cleared (bit 28 = 0) but decoded alpha=3, blend=0
+           (hd-no-a (fxand (c/u32le vp8l-2x2 1) (fxxor 4294967295 268435456)))
+           (vp8l-no-a (cat (sub vp8l-2x2 0 1) (cat (bytes-u32 hd-no-a) (sub vp8l-2x2 5 (len vp8l-2x2)))))
+           (anim-kf4 (mk-anim-webp 18 2 2 0
+                       (cat (mk-anmf 0 0 2 2 10 1 0 (riff-chunk "VP8L" (solid-vp8l-payload 2 2 10 20 30 255)))
+                            (mk-anmf 0 0 2 2 20 0 0 (riff-chunk "VP8L" vp8l-no-a)))))
+           (f-kf (fx+ (match (webp/webp-decode-anim anim-kf (webp/webp-anim-default-limits))
+                        ((res/Err e) (progn (print (cat "FAIL kf-chain: " e)) 1))
+                        ((res/Ok an)
+                         (let* ((frs (webp/webpanimation-frames an))
+                                (b0 (img/image-bytes (webp/webpframe-image (nth 0 frs))))
+                                (b1 (img/image-bytes (webp/webpframe-image (nth 1 frs))))
+                                (b2 (img/image-bytes (webp/webpframe-image (nth 2 frs)))))
+                           ;; Verify key-frame bypass R=255 on all 3 frames AND copy-on-yield snapshot isolation (b0[0] still 255!)
+                           (check (and (fx= (u8-vec-ref b0 0) 255) (fx= (u8-vec-ref b0 3) 3)
+                                       (fx= (u8-vec-ref b1 0) 0) (fx= (u8-vec-ref b1 40) 255) (fx= (u8-vec-ref b1 43) 3)
+                                       (fx= (u8-vec-ref b2 40) 0) (fx= (u8-vec-ref b2 32) 255) (fx= (u8-vec-ref b2 35) 3))
+                                  "key-frame 3-chain bypass + copy-on-yield snapshot"))))
+                      (match (webp/webp-decode-anim anim-kf4 (webp/webp-anim-default-limits))
+                        ((res/Err e) (progn (print (cat "FAIL kf4: " e)) 1))
+                        ((res/Ok an)
+                         (let ((b1 (img/image-bytes (webp/webpframe-image (nth 1 (webp/webpanimation-frames an))))))
+                           (check (and (fx= (u8-vec-ref b1 0) 255) (fx= (u8-vec-ref b1 3) 3))
+                                  "key-frame case 4 full-canvas VP8L alpha_is_used=0 bypass"))))))
+           ;; 4c. Single-frame webp-decode on animated WebP + H1 media_decode integration
+           (simple-vp8 (riff-webp (riff-chunk "VP8 " vp8-4x4)))
+           (mlim (md/media-default-limits))
+           (f-h1 (sum-fails
+                   (list
+                     (check (match (webp/webp-decode anim-kf)
+                              ((res/Ok im) (and (fx= (img/image-width im) 4) (fx= (u8-vec-ref (img/image-bytes im) 0) 255)))
+                              ((res/Err _) nil)) "single-frame webp-decode on anim")
+                     (check (match (md/decode-image-raster-limits-only simple-vp8 mlim) ((res/Ok _) t) ((res/Err _) nil)) "H1 raster-only decodes VP8")
+                     (check (match (md/decode-image-raster-limits-only anim-kf mlim) ((res/Ok _) t) ((res/Err _) nil)) "H1 raster-only decodes ANIM")
+                     (chk-err (md/decode-image simple-vp8 mlim) "media: unsupported-budget" "H1 decode-image fail-closed on webp")
+                     (chk-err (md/thumbnail simple-vp8 2 2 mlim) "media: unsupported-budget" "H1 thumbnail fail-closed on webp"))
+                   0)))
+      (fx+ f-alph (fx+ f-kf f-h1))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Group 5: Stage-1 build-work, Stage-2 LUT-work, and LUT-memory-cap rejections
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits 1,023 length-10 codes followed by lengths 11, 12, 13 and 13.
+  (def- bw-mixed-secondary ((w bw/BitWr) (rem i64)) -> bw/BitWr
+    (if (fx= rem 0)
+      (bw/put (bw/put (bw/put (bw/put w 2 2) 1 2) 3 2) 3 2)
+      (bw-mixed-secondary (bw/put w 0 2) (fx- rem 1))))
+
+  ;; Checks that a secondary prefix shared by three lengths reserves room for its longest codes.
+  (def test-huff-mixed-secondary () -> i64 !io
+    (let* ((header (bw/put (bw/put (bw/make-bitwr nil 0 0) 0 1) 13 4))
+           ;; 17 code-length entries, with the last four (symbols 10..13) at length 2.
+           (cl (bw/put (bw/put header 0 39) 1170 12))
+           (tree (bw-mixed-secondary (bw/put cl 0 1) 1023))
+           (p (fx+ 57 (fx* 1027 2)))
+           (w (bw/put (bw/put (bw/put (bw/put tree 1023 11) 2047 12) 4095 13) 8191 13))
+           (raw (bw/finish w))
+           (in (wh/make-bitinput raw (fx+ p 49))))
+      (check
+        (and (match (wh/read-tree-budget in 0 1027 1031)
+               ((res/Err e) (equal e "webp: Huffman tables exceed memory limit"))
+               ((res/Ok _) nil))
+             (match (wh/read-tree-budget in 0 1027 1032)
+               ((res/Err _) nil)
+               ((res/Ok r)
+                (let ((h (wh/treebudgetres-huff r)))
+                  (and (fx= (wh/treebudgetres-next r) p) (fx= (wh/treebudgetres-rem r) 0)
+                       (fx= (wh/read-symbol in p h) (fxor (fxshl (fx+ p 11) 12) 1023))
+                       (fx= (wh/read-symbol in (fx+ p 11) h) (fxor (fxshl (fx+ p 23) 12) 1024))
+                       (fx= (wh/read-symbol in (fx+ p 23) h) (fxor (fxshl (fx+ p 36) 12) 1025))
+                       (fx= (wh/read-symbol in (fx+ p 36) h) (fxor (fxshl (fx+ p 49) 12) 1026)))))))
+        "mixed secondary Huffman prefix decodes exactly at its LUT budget")))
+
+  ;; Writes a normal Huffman tree with n-syms symbols all of length len-v (using small cap = n-tokens).
+  (def- bw-uniform-tree ((w bw/BitWr) (n-syms i64) (len-v i64)) -> bw/BitWr
+    ;; Code length alphabet order: 17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+    ;; Put cl[len-v]=1 and cl[16]=1 (2-symbol CL tree: sym len-v -> bit 0, sym 16 -> bit 1 when len-v < 16).
+    ;; Total tokens = 1 (initial len-v) + floor((n-syms - 1)/6) + (1 if rem>=3 else rem).
+    (let* ((rem0 (fx- n-syms 1))
+           (q6 (fx/ rem0 6))
+           (r6 (fxmod rem0 6))
+           (ntoks (fx+ 1 (fx+ q6 (if (fx>= r6 3) 1 r6))))
+           (w0 (bw/put w 0 1))
+           (w1 (bw/put w0 15 4))
+           (order (list 17 18 0 1 2 3 4 5 16 6 7 8 9 10 11 12 13 14 15))
+           (w2 (bw-cl-lens w1 order len-v))
+           ;; small = 1, selector = 4 (bits = 2 + 2*4 = 10, cap = ntoks - 2)
+           (w3 (bw/put (bw/put (bw/put w2 1 1) 4 3) (fx- ntoks 2) 10))
+           (w4 (bw/put w3 0 1)))
+      (bw-rep16 w4 rem0)))
+
+  ;; Writes 19 3-bit code-length-code lengths setting len-v and 16 to length 1, others 0.
+  (def- bw-cl-lens ((w bw/BitWr) (ord (list i64)) (len-v i64)) -> bw/BitWr
+    (if (null ord)
+      w
+      (let ((c (car ord)))
+        (bw-cl-lens (bw/put w (if (or (fx= c len-v) (fx= c 16)) 1 0) 3) (cdr ord) len-v))))
+
+  ;; Emits repeat-16 tokens (code 1 + 2-bit extra for 3..6 copies) plus singles (code 0) for rem symbols.
+  (def- bw-rep16 ((w bw/BitWr) (rem i64)) -> bw/BitWr
+    (cond
+      ((fx<= rem 0) w)
+      ((fx>= rem 6) (bw-rep16 (bw/put (bw/put w 1 1) 3 2) (fx- rem 6)))
+      ((fx>= rem 3) (bw-rep16 (bw/put (bw/put w 1 1) (fx- rem 3) 2) 0))
+      (t (bw-rep16 (bw/put w 0 1) (fx- rem 1)))))
+
+  ;; Writes n identical groups where green has 2048 len-11 symbols, R/B/A have 256 len-8, dist has 1-sym simple.
+  (def- bw-groups-c11 ((w bw/BitWr) (n i64)) -> bw/BitWr
+    (if (fx<= n 0)
+      w
+      (let* ((w1 (bw-uniform-tree w 2048 11))
+             (w2 (bw-uniform-tree w1 256 8))
+             (w3 (bw-uniform-tree w2 256 8))
+             (w4 (bw-uniform-tree w3 256 8))
+             (w5 (bw-simple1 w4 0)))
+        (bw-groups-c11 w5 (fx- n 1)))))
+
+  ;; Builds a 1x1 animated WebP whose VP8L frame declares n-groups (using an entropy sub-image with max-id = n-groups - 1)
+  ;; and cache_bits = 11, with real 3,904-entry groups for Stage-1 and Stage-2 budget testing.
+  (def- mk-multigroup-anim ((n-groups i64) (n-emit-groups i64)) -> str
+    ;; 1x1 VP8L header (w=1, h=1, alpha=0, ver=0)
+    (let* ((w0 (bw/make-bitwr nil 0 0))
+           (w1 (bw/put w0 0 1))
+           ;; color cache: flag=1, cache_bits=11
+           (w2 (bw/put (bw/put w1 1 1) 11 4))
+           ;; use_meta = 1, huffman_bits = 0 (shift=2 -> 1x1 entropy image)
+           (w3 (bw/put (bw/put w2 1 1) 0 3))
+           ;; entropy sub-image (1x1): no color cache, 1 group with singletons encoding ARGB with G=(n-groups-1)&255, R=(n-groups-1)>>8
+           (gid (fx- n-groups 1))
+           (w4 (bw/put w3 0 1))
+           (w5 (bw-simple1 w4 (fxand gid 255)))
+           (w6 (bw-simple1 w5 (fxand (fxshr gid 8) 255)))
+           (w7 (bw-simple1 w6 0))
+           (w8 (bw-simple1 w7 255))
+           (w9 (bw-simple1 w8 0))
+           ;; Now emit n-emit-groups actual groups + padding so span_bits >= count * 20
+           (w10 (bw-groups-c11 w9 n-emit-groups))
+           (body0 (bw/finish w10))
+           (need (fx+ (fx* n-groups 4) 64))
+           (pad (if (fx< (len body0) need) (bytes-from-tvec (u8-vec-make (fx- need (len body0)) 0) 0 (fx- need (len body0))) ""))
+           (vp8l (cat (bytes-u8 47) (cat (bytes-u32 0) (cat body0 pad)))))
+      (mk-anim-webp 2 1 1 0 (mk-anmf 0 0 1 1 10 1 0 (riff-chunk "VP8L" vp8l)))))
+
+  ;; Tests Stage-1 build-work rejection, Stage-2 LUT-work rejection, and LUT-memory-cap rejection.
+  (def test-budget-rejections () -> i64 (!io)
+    (let* ((lim (c/codec-default-limits))
+           ;; Stage-1: 1,024 groups, cache_bits=11 (Stage-1 = 1,024 * 129,536 = 132,644,864 > 10,000,000)
+           (a1 (webp/webp-anim-limits lim 16 1024 1024 65536 10000000))
+           ;; Stage-2: 64 groups with 3,840 LUT entries/group; Stage-1 = 64 * 129,536 = 8,290,304;
+           ;; max-work = 8,600,000 leaves ~244K work (< 3 * 64 * 3,840 = 737,280), while total LUT 245,760 < 8,388,608!
+           (a2 (webp/webp-anim-limits lim 16 1024 1024 65536 8600000))
+           ;; LUT-memory-cap: max-work = 1 << 36, 2,500 groups x 3,840 entries/group = 9,600,000 > rem_lut (8,388,608)!
+           (a3 (webp/webp-anim-limits lim 16 1024 1024 65536 68719476736)))
+      (sum-fails
+        (list
+          (chk-err (webp/webp-decode-anim (mk-multigroup-anim 1024 0) a1) "webp: animation work limit exceeded" "Stage-1 build-work rejection")
+          (chk-err (webp/webp-decode-anim (mk-multigroup-anim 64 64) a2) "webp: animation work limit exceeded" "Stage-2 LUT-work rejection")
+          (chk-err (webp/webp-decode-anim (mk-multigroup-anim 2500 2500) a3) "webp: Huffman tables exceed memory limit" "LUT-memory-cap rejection"))
+        0))))
