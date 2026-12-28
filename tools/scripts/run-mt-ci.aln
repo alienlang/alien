@@ -177,7 +177,8 @@
     "win64_pdf_afm_flac_lut_vp8_parity_test.aln"
     "win64_boot_blob_ple_hybrid_ffi_slot_parity_test.aln"
     "win64_bipc_ocp_mxfp_shard_plan_parity_test.aln"
-    "win64_aot_wasm32_enc_crdt_wire_db_dense_render_math_parity_test.aln"))
+    "win64_aot_wasm32_enc_crdt_wire_db_dense_render_math_parity_test.aln"
+    "win64_game_engine_parity_test.aln"))
 
 ;; Partition discovered paths into `(cons heavy-paths rest-paths)` in O(N) using `hmap`. When folders share a
 ;; long-pole basename, the first path is heavy and the others stay in the rest list, so each path is kept exactly once.

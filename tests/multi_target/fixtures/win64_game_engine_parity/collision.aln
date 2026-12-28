@@ -1,0 +1,210 @@
+;;; Two-dimensional collision and three-dimensional scalar math for win64_game_engine_parity_test.aln:
+;;; game.collide predicates and reflection plus game.math3d scalar transforms, clamps, packs, shading,
+;;; fog, projection and depth. Math3d draw-list emitters are not here (win64_geom_color_viz_parity covers
+;;; whole binary draw lists), and this file answers every case from closed form so a fault on both targets
+;;; cannot print the same wrong bytes twice.
+
+(import game.collide :as col)
+(import game.math3d :as m3)
+(import g_show :as w)
+
+;; A hit as a plain vector for equality checks.
+(def- hit ((h col/CircleAabbHit)) -> any
+  (vec (col/circleaabbhit-hit h) (col/circleaabbhit-nx h) (col/circleaabbhit-ny h) (col/circleaabbhit-pen h)))
+
+;; Scalar clamps, interpolation, packs and shading against hand-computed bytes.
+(def- m3-scalars () -> str
+  (cat (w/check "m3 clamp and lerp"
+         (list (m3/m3-clamp 0.5 1.0 2.0) (m3/m3-clamp 1.5 1.0 2.0) (m3/m3-clamp 2.5 1.0 2.0)
+               (m3/m3-clamp 1.0 1.0 2.0) (m3/m3-clamp 2.0 1.0 2.0) (m3/m3-clamp (w/nan) 1.0 2.0)
+               (m3/m3-clamp01 -0.5) (m3/m3-clamp01 0.25) (m3/m3-clamp01 1.5) (m3/m3-clamp01 (w/nan))
+               (m3/m3-lerp 10.0 20.0 0.0) (m3/m3-lerp 10.0 20.0 0.3) (m3/m3-lerp 10.0 20.0 1.0))
+         (list 1.0 1.5 2.0 1.0 2.0 1.0 0.0 0.25 1.0 0.0 10.0 13.0 20.0))
+       (w/check "m3 pack channels mask to bytes"
+         (list (m3/m3-pack-rgba 255 0 0 255) (m3/m3-pack-rgba 300 -1 128 999)
+               (m3/m3-pack-rgba 0 0 0 0) (m3/m3-pack-rgba 171 86 0 175))
+         (list 4278190335 754942183 0 2874540207))
+       (w/check "m3 shade scales rgb and keeps alpha"
+         (list (m3/m3-shade-rgba 2874540207 0.0) (m3/m3-shade-rgba 2874540207 0.37)
+               (m3/m3-shade-rgba 2874540207 1.0) (m3/m3-shade-rgba 2874540207 2.0)
+               (m3/m3-shade-rgba 2874540207 (w/nan)) (m3/m3-shade-rgba 4278190335 0.5))
+         (list 175 1058996399 2874540207 4289462447 175 2130706687))
+       (w/check "m3 fog blends rgb and keeps alpha"
+         (list (m3/m3-fog-rgba 2874540207 303440639 0.0) (m3/m3-fog-rgba 2874540207 303440639 0.42)
+               (m3/m3-fog-rgba 2874540207 303440639 1.0) (m3/m3-fog-rgba 2874540207 303440639 (w/nan)))
+         (list 2874540207 1782255279 303440559 2874540207))
+       (w/check "m3 depth quantizes the near and far ends"
+         (list (m3/m3-depth-u16 0.5) (m3/m3-depth-u16 1.0) (m3/m3-depth-u16 20.0)
+               (m3/m3-depth-u16 64.0) (m3/m3-depth-u16 0.0) (m3/m3-depth-u16 (w/nan)))
+         (list 1 517 20125 65535 1 1))))
+
+;; Rotation, projection and pitch against closed form with a fixed cos and sin pair.
+(def- m3-xform () -> str
+  (cat (w/holds "m3 rotation at identity and quarter turn"
+         (and (w/close1? (m3/m3-rot-x 12.5 -7.25 1.0 0.0) 12.5 1.0e-12)
+              (w/close1? (m3/m3-rot-y 12.5 -7.25 1.0 0.0) -7.25 1.0e-12)
+              (w/close1? (m3/m3-rot-x 12.5 -7.25 0.0 1.0) 7.25 1.0e-12)
+              (w/close1? (m3/m3-rot-y 12.5 -7.25 0.0 1.0) 12.5 1.0e-12)
+              (w/close1? (m3/m3-rot-x 12.5 -7.25 0.6 0.8) 13.3 1.0e-12)
+              (w/close1? (m3/m3-rot-y 12.5 -7.25 0.6 0.8) 5.65 1.0e-12))
+         (m3/m3-rot-x 12.5 -7.25 0.6 0.8))
+       (w/holds "m3 projection scale clamps the near plane"
+         (and (w/close1? (m3/m3-proj-s 0.0 300.0) 750.0 1.0e-12)
+              (w/close1? (m3/m3-proj-s 0.4 300.0) 750.0 1.0e-12)
+              (w/close1? (m3/m3-proj-s 0.41 300.0) 731.7073170731708 1.0e-9)
+              (w/close1? (m3/m3-proj-s 20.0 300.0) 15.0 1.0e-12))
+         (m3/m3-proj-s 20.0 300.0))
+       (w/holds "m3 projection of the center lands on the center"
+         (and (w/close1? (m3/m3-proj-x 0.0 0.0 20.0 180.0 300.0 1.0 0.0) 180.0 1.0e-12)
+              (w/close1? (m3/m3-proj-y 0.0 0.0 20.0 320.0 300.0 1.0 0.0) 320.0 1.0e-12)
+              (w/close1? (m3/m3-proj-x 10.0 0.0 20.0 180.0 300.0 1.0 0.0) 330.0 1.0e-12)
+              (w/close1? (m3/m3-proj-y 0.0 10.0 20.0 320.0 300.0 1.0 0.0) 170.0 1.0e-12))
+         (m3/m3-proj-x 0.0 0.0 20.0 180.0 300.0 1.0 0.0))
+       (w/holds "m3 projection of an off-axis point with roll"
+         (and (w/close1? (m3/m3-proj-x 3.0 4.0 20.0 180.0 300.0 0.6 0.8) 159.0 1.0e-9)
+              (w/close1? (m3/m3-proj-y 3.0 4.0 20.0 320.0 300.0 0.6 0.8) 248.0 1.0e-9)
+              (w/close1? (m3/m3-proj-x 10.0 -6.0 20.0 180.0 300.0 0.6 0.8) 342.0 1.0e-9)
+              (w/close1? (m3/m3-proj-y 10.0 -6.0 20.0 320.0 300.0 0.6 0.8) 254.0 1.0e-9))
+         (list (m3/m3-proj-x 3.0 4.0 20.0 180.0 300.0 0.6 0.8) (m3/m3-proj-y 3.0 4.0 20.0 320.0 300.0 0.6 0.8)
+               (m3/m3-proj-x 10.0 -6.0 20.0 180.0 300.0 0.6 0.8) (m3/m3-proj-y 10.0 -6.0 20.0 320.0 300.0 0.6 0.8)))
+       (w/holds "m3 pitch at zero keeps the height"
+         (w/close1? (m3/m3-quat-pitch-y 24.0 0.0) 24.0 1.0e-6) (m3/m3-quat-pitch-y 24.0 0.0))
+       (w/holds "m3 pitch shrinks the height with roll"
+         (and (w/close1? (m3/m3-quat-pitch-y 24.0 0.7) 22.419739471621384 1.0e-6)
+              (w/close1? (m3/m3-quat-pitch-y 24.0 1.2) 19.715044108878498 1.0e-6))
+         (list (m3/m3-quat-pitch-y 24.0 0.7) (m3/m3-quat-pitch-y 24.0 1.2)))
+       (w/check "m3 specular adds rim on a black base and at full light"
+         (list (m3/m3-shade-specular 2874540207 0.0 0.65 1090519167)
+               (m3/m3-shade-specular 2874540207 1.5 1.0 4278190335))
+         (list 1092955055 4292503215))))
+
+;; Circle, box and reflection predicates on hand-picked geometry.
+(def- clash () -> str
+  (cat (w/check "circle-circle touching and resting apart"
+         (list (col/circle-circle-hit? 0.0 0.0 10.0 20.0 0.0 10.0)
+               (col/circle-circle-hit? 0.0 0.0 10.0 20.5 0.0 10.0)
+               (col/circle-circle-hit? 0.0 0.0 10.0 14.0 0.0 10.0)
+               (col/circle-circle-hit? 0.0 0.0 5.0 1.0 0.0 1.0))
+         (list t nil t t))
+       (w/check "circle-circle refuses bad radii and special values"
+         (list (col/circle-circle-hit? 0.0 0.0 -1.0 0.0 0.0 1.0)
+               (col/circle-circle-hit? 0.0 0.0 1.0 0.0 0.0 -1.0)
+               (col/circle-circle-hit? (w/nan) 0.0 1.0 0.0 0.0 1.0)
+               (col/circle-circle-hit? 0.0 0.0 1.0 (w/inf) 0.0 1.0)
+               (col/circle-circle-hit? 0.0 0.0 0.0 0.0 0.0 0.0))
+         (list nil nil nil nil t))
+       (w/check "circle-circle misses on y alone"
+         (list (col/circle-circle-hit? 0.0 0.0 10.0 0.0 20.0 10.0)
+               (col/circle-circle-hit? 0.0 0.0 10.0 0.0 20.5 10.0)
+               (col/circle-circle-hit? 0.0 0.0 10.0 0.0 -20.0 10.0)
+               (col/circle-circle-hit? 0.0 0.0 10.0 0.0 -20.5 10.0)
+               (col/circle-circle-hit? 0.0 0.0 10.0 20.0 0.0 10.0)
+               (col/circle-circle-hit? 0.0 0.0 10.0 20.5 0.0 10.0))
+         (list t nil t nil t nil))
+       (w/check "box-box touching, resting apart and nested"
+         (list (col/aabb-aabb-hit? 0.0 0.0 10.0 10.0 10.0 0.0 10.0 10.0)
+               (col/aabb-aabb-hit? 0.0 0.0 10.0 10.0 10.5 0.0 10.0 10.0)
+               (col/aabb-aabb-hit? 0.0 0.0 100.0 100.0 10.0 10.0 5.0 5.0)
+               (col/aabb-aabb-hit? 10.0 10.0 0.0 0.0 10.0 10.0 5.0 5.0))
+         (list t nil t t))
+       (w/check "box-box with non-square extents"
+         (list (col/aabb-aabb-hit? 0.0 0.0 30.0 20.0 30.0 0.0 30.0 20.0)
+               (col/aabb-aabb-hit? 0.0 0.0 30.0 20.0 30.5 0.0 30.0 20.0)
+               (col/aabb-aabb-hit? 0.0 0.0 30.0 20.0 0.0 20.0 30.0 20.0)
+               (col/aabb-aabb-hit? 0.0 0.0 30.0 20.0 0.0 20.5 30.0 20.0)
+               (col/aabb-aabb-hit? 0.0 0.0 30.0 20.0 25.0 0.0 10.0 10.0)
+               (col/aabb-aabb-hit? 20.5 0.0 10.0 10.0 0.0 0.0 20.0 10.0)
+               (col/aabb-aabb-hit? 0.0 10.5 10.0 10.0 0.0 0.0 20.0 10.0)
+               (col/aabb-aabb-hit? 25.0 0.0 10.0 10.0 0.0 0.0 30.0 20.0))
+         (list t nil t nil t nil nil t))
+       (w/check "box-box refuses negative extents and special values"
+         (list (col/aabb-aabb-hit? 0.0 0.0 -10.0 10.0 5.0 5.0 10.0 10.0)
+               (col/aabb-aabb-hit? 0.0 0.0 10.0 -10.0 5.0 5.0 10.0 10.0)
+               (col/aabb-aabb-hit? 100.0 5.0 -1.0e-20 10.0 90.0 5.0 20.0 10.0)
+               (col/aabb-aabb-hit? 5.0 100.0 10.0 -1.0e-20 5.0 90.0 10.0 20.0)
+               (col/aabb-aabb-hit? 90.0 5.0 20.0 10.0 100.0 5.0 -1.0e-20 10.0)
+               (col/aabb-aabb-hit? 5.0 90.0 10.0 20.0 5.0 100.0 10.0 -1.0e-20)
+               (col/aabb-aabb-hit? 0.0 1.0e308 -10.0 10.0 -20.0 1.0e308 30.0 10.0)
+               (col/aabb-aabb-hit? 1.0e308 0.0 10.0 -10.0 1.0e308 -20.0 10.0 30.0)
+               (col/aabb-aabb-hit? (w/nan) 0.0 10.0 10.0 5.0 5.0 10.0 10.0)
+               (col/aabb-aabb-hit? 0.0 0.0 10.0 10.0 (w/inf) 0.0 10.0 10.0))
+         (list nil nil nil nil nil nil nil nil nil nil))
+       (w/check "reflection off a flat and a diagonal wall"
+         (list (vec (col/reflect-axis-vx 30.0 12.0 -1.0 0.0) (col/reflect-axis-vy 30.0 12.0 -1.0 0.0))
+               (vec (col/reflect-axis-vx -30.0 12.0 -1.0 0.0) (col/reflect-axis-vy -30.0 12.0 -1.0 0.0))
+               (vec (col/reflect-axis-vx -3.0 -4.0 0.6 0.8) (col/reflect-axis-vy -3.0 -4.0 0.6 0.8))
+               (vec (col/reflect-axis-vx 3.0 4.0 0.6 0.8) (col/reflect-axis-vy 3.0 4.0 0.6 0.8)))
+         (list (vec -30.0 12.0) (vec -30.0 12.0) (vec 3.0 4.0) (vec 3.0 4.0)))))
+
+;; Circle against box with the normal from the closest point, and the center inside.
+(def- clash-box () -> str
+  (cat (w/check "circle a flat miss gives no hit and no normal"
+         (hit (col/circle-aabb-test 0.0 0.0 2.0 10.0 10.0 30.0 20.0)) (vec nil 0.0 0.0 0.0))
+       (w/check "circle edge touch reads the flat normal"
+         (hit (col/circle-aabb-test 5.0 0.0 5.0 10.0 -10.0 10.0 20.0)) (vec t -1.0 0.0 0.0))
+       (w/holds "circle diagonal normal has unit length and positive depth"
+         (let ((h (col/circle-aabb-test 0.0 0.0 6.0 3.0 4.0 10.0 10.0)))
+           (and (col/circleaabbhit-hit h) (w/close1? (f64+ (f64* (col/circleaabbhit-nx h) (col/circleaabbhit-nx h)) (f64* (col/circleaabbhit-ny h) (col/circleaabbhit-ny h))) 1.0 1.0e-12)
+                (w/close1? (col/circleaabbhit-pen h) 1.0 1.0e-12)
+                (w/close1? (col/circleaabbhit-nx h) -0.6 1.0e-12) (w/close1? (col/circleaabbhit-ny h) -0.8 1.0e-12)))
+         (hit (col/circle-aabb-test 0.0 0.0 6.0 3.0 4.0 10.0 10.0)))
+       (w/check "circle center inside pops from the nearest face"
+         (hit (col/circle-aabb-test 12.0 10.0 5.0 10.0 10.0 30.0 20.0)) (vec t 0.0 -1.0 5.0))
+       (w/check "circle-box hits on all four sides of a non-square box"
+         (list (hit (col/circle-aabb-test -2.0 10.0 5.0 0.0 0.0 30.0 20.0))
+               (hit (col/circle-aabb-test 32.0 10.0 5.0 0.0 0.0 30.0 20.0))
+               (hit (col/circle-aabb-test 15.0 -2.0 5.0 0.0 0.0 30.0 20.0))
+               (hit (col/circle-aabb-test 15.0 22.0 5.0 0.0 0.0 30.0 20.0))
+               (hit (col/circle-aabb-test 15.0 -5.5 5.0 0.0 0.0 30.0 20.0))
+               (hit (col/circle-aabb-test -6.0 10.0 5.0 0.0 0.0 30.0 20.0))
+               (hit (col/circle-aabb-test 36.0 10.0 5.0 0.0 0.0 30.0 20.0))
+               (hit (col/circle-aabb-test 15.0 26.0 5.0 0.0 0.0 30.0 20.0)))
+         (list (vec t -1.0 0.0 3.0) (vec t 1.0 0.0 3.0) (vec t 0.0 -1.0 3.0)
+               (vec t 0.0 1.0 3.0) (vec nil 0.0 0.0 0.0) (vec nil 0.0 0.0 0.0)
+               (vec nil 0.0 0.0 0.0) (vec nil 0.0 0.0 0.0)))
+       (w/check "circle center inside near each face of a non-square box"
+         (list (hit (col/circle-aabb-test 2.0 10.0 5.0 0.0 0.0 30.0 20.0))
+               (hit (col/circle-aabb-test 28.0 10.0 5.0 0.0 0.0 30.0 20.0))
+               (hit (col/circle-aabb-test 15.0 2.0 5.0 0.0 0.0 30.0 20.0))
+               (hit (col/circle-aabb-test 15.0 18.0 5.0 0.0 0.0 30.0 20.0)))
+         (list (vec t -1.0 0.0 7.0) (vec t 1.0 0.0 7.0) (vec t 0.0 -1.0 7.0)
+               (vec t 0.0 1.0 7.0)))
+       (w/check "circle box refuses bad extents and special values"
+         (list (hit (col/circle-aabb-test 0.0 0.0 1.0 0.0 0.0 -10.0 10.0))
+               (hit (col/circle-aabb-test 0.0 0.0 1.0 0.0 0.0 10.0 -10.0))
+               (hit (col/circle-aabb-test 0.0 0.0 -1.0 0.0 0.0 10.0 10.0))
+               (hit (col/circle-aabb-test (w/nan) 0.0 1.0 0.0 0.0 10.0 10.0)))
+         (list (vec nil 0.0 0.0 0.0) (vec nil 0.0 0.0 0.0) (vec nil 0.0 0.0 0.0) (vec nil 0.0 0.0 0.0)))))
+
+;; Exact boundary values against the clamps inside the library, one step each side of each limit.
+(def- limits () -> str
+  (cat (w/holds "projection near plane read at and past the floor"
+         (and (w/close1? (m3/m3-proj-s -1.0 300.0) 750.0 1.0e-9)
+              (w/close1? (m3/m3-proj-s 0.39999999999999997 300.0) 750.0 1.0e-9)
+              (w/close1? (m3/m3-proj-s 0.4 300.0) 750.0 1.0e-9)
+              (w/close1? (m3/m3-proj-s 0.4000000000000001 300.0) 750.0 1.0e-9))
+         (m3/m3-proj-s 0.4 300.0))
+       (w/holds "depth stays at one before the near plane and at max past the far plane"
+         (and (fx= (m3/m3-depth-u16 0.49999999999) 1) (fx= (m3/m3-depth-u16 64.000001) 65535))
+         (list (m3/m3-depth-u16 0.49999999999) (m3/m3-depth-u16 64.000001)))
+       (w/check "circle circles just touch with an exact sum of radii"
+         (list (col/circle-circle-hit? 0.0 0.0 7.0 12.0 0.0 5.0)
+               (col/circle-circle-hit? 0.0 0.0 7.0 12.000000000001 0.0 5.0)
+               (col/circle-circle-hit? 0.0 0.0 7.0 11.999999999999 0.0 5.0))
+         (list t nil t))
+       (w/check "box boxes just share an edge and rest apart by one ulp"
+         (list (col/aabb-aabb-hit? 0.0 0.0 10.0 10.0 10.0 0.0 10.0 10.0)
+               (col/aabb-aabb-hit? 0.0 0.0 10.0 10.0 10.000000000000002 0.0 10.0 10.0))
+         (list t nil))
+       (w/holds "reflection clamps a huge bounce to the million cap"
+         (w/close1? (col/reflect-axis-vx 2000000.0 0.0 -1.0 0.0) -1000000.0 1.0e-12) (col/reflect-axis-vx 2000000.0 0.0 -1.0 0.0))
+       (w/holds "depth past the far plane cannot exceed the buffer max"
+         (fx= (m3/m3-depth-u16 1000000.0) 65535) (m3/m3-depth-u16 1000000.0))
+       (w/holds "extreme circles still meet when scaled"
+         (col/circle-circle-hit? 0.0 0.0 1.0e200 1.0e200 0.0 1.0e200) 1.0e200)
+       (w/holds "extreme boxes still meet when scaled"
+         (col/aabb-aabb-hit? 0.0 0.0 1.0e200 1.0e200 5.0e199 0.0 1.0e200 1.0e200) 1.0e200)))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (m3-scalars) (m3-xform) (clash) (clash-box) (limits))))

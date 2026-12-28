@@ -1,0 +1,313 @@
+;;; Rollback netcode, replay codec and schema hash for win64_game_engine_parity_test.aln: the ring
+;;; window of game.rollback, the recorder, codec, hash and ghost cursor of game.replay and the schema
+;;; digest of game.schema_hash, each answered from integer arithmetic and byte layouts worked out
+;;; apart from the library.
+
+(import result :as res)
+(import game.rollback :as rb)
+(import game.replay :as rp)
+(import game.schema_hash :as sh)
+(import g_show :as w)
+
+;; Error text of a replay call, naming a wrong success so a fault cannot slip through.
+(def- err-text ((r (res/Result rp/ReplayRecorder rp/ReplayErr))) -> str
+  (match r ((res/Err e) (rp/replay-err-msg e)) ((res/Ok _) "wrongly ok")))
+
+;; Push n copies of one frame, for the repeat limit edges.
+(def- push-n ((rec rp/ReplayRecorder) (f rp/InputFrame) (n i64)) -> rp/ReplayRecorder
+  (if (fx<= n 0) rec (push-n (w/must (rp/recorder-push rec f)) f (fx- n 1))))
+
+;; Window and slot arithmetic with the wrap edges.
+(def- window () -> str
+  (cat (w/check "rollback window and slot"
+         (list (rb/rb-window) (rb/rb-slot -5) (rb/rb-slot 0) (rb/rb-slot 15)
+               (rb/rb-slot 16) (rb/rb-slot 17) (rb/rb-slot 100))
+         (list 16 0 0 15 0 1 4))
+       (w/check "rollback target never passes confirmed or the window"
+         (list (rb/rb-clamp-rollback-target 30 10 25) (rb/rb-clamp-rollback-target 30 10 5)
+               (rb/rb-clamp-rollback-target 30 10 40) (rb/rb-clamp-rollback-target 10 5 8)
+               (rb/rb-clamp-rollback-target 10 12 8) (rb/rb-clamp-rollback-target 5 0 0)
+               (rb/rb-clamp-rollback-target 30 25 20) (rb/rb-clamp-rollback-target 20 18 15))
+         (list 25 14 30 8 10 0 25 18))
+       (w/check "confirmed ticks only move forward"
+         (list (rb/rb-next-confirmed 20 10 15) (rb/rb-next-confirmed 20 10 5)
+               (rb/rb-next-confirmed 20 10 99) (rb/rb-next-confirmed 0 0 0))
+         (list 15 10 20 0))
+       (w/check "resimulation counts the ticks behind the correction"
+         (list (rb/rb-resim-steps 30 10 25 1) (rb/rb-resim-steps 30 10 25 0)
+               (rb/rb-resim-steps 30 10 5 1) (rb/rb-resim-steps 10 10 10 1))
+         (list 5 0 16 0))
+       (w/check "misprediction compares both parked words"
+         (list (rb/rb-mispredict? 1 1 2 2) (rb/rb-mispredict? 1 2 2 2)
+               (rb/rb-mispredict? 1 1 2 3) (rb/rb-mispredict? 0 0 0 0))
+         (list nil t t nil))
+       (w/check "ghost cursor stops at the end of the log"
+         (list (rb/rb-ghost-next-idx 0 10) (rb/rb-ghost-next-idx 9 10)
+               (rb/rb-ghost-next-idx 10 10) (rb/rb-ghost-next-idx -1 10)
+               (rb/rb-ghost-next-idx 5 0) (rb/rb-ghost-next-idx 5 -3))
+         (list 1 10 10 0 0 0))
+       (w/check "window validity needs a sane horizon"
+         (list (rb/rb-valid-window? 30 14) (rb/rb-valid-window? 30 13)
+               (rb/rb-valid-window? 30 31) (rb/rb-valid-window? -1 0)
+               (rb/rb-valid-window? 10 10))
+         (list t nil nil nil t))))
+
+;; Recorder budgets, coalescing and validation with whole error text.
+(def- recorder () -> str
+  (cat (w/check "record constants"
+         (list (rp/REPLAY-RECORD-BYTES) (rp/REPLAY-MAX-REPEAT)
+               (rp/REPLAY-MAX-SPANS-DEFAULT) (rp/REPLAY-MAX-TICKS))
+         (list 6 255 16384 4177920))
+       (w/check "frame and span fields stay in range"
+         (list (rp/input-frame-valid? (rp/make-inputframe 255 65535 65535))
+               (rp/input-frame-valid? (rp/make-inputframe 256 0 0))
+               (rp/input-frame-valid? (rp/make-inputframe 0 65536 0))
+               (rp/input-frame-valid? (rp/make-inputframe 0 0 65536))
+               (rp/input-frame-valid? (rp/make-inputframe -1 0 0))
+               (rp/rle-span-valid? (rp/make-rlespan 255 255 65535 65535))
+               (rp/rle-span-valid? (rp/make-rlespan 0 1 1 1))
+               (rp/rle-span-valid? (rp/make-rlespan 256 0 0 0))
+               (rp/rle-span-valid? (rp/make-rlespan 1 256 0 0)))
+         (list t nil nil nil nil t nil nil nil))
+       (w/check "identical frames coalesce into one span"
+         (let* ((r0 (rp/recorder-new))
+               (r1 (w/must (rp/recorder-push r0 (rp/make-inputframe 1 1800 3200))))
+               (r2 (w/must (rp/recorder-push r1 (rp/make-inputframe 1 1800 3200))))
+               (r3 (w/must (rp/recorder-push r2 (rp/make-inputframe 1 1800 3200)))))
+           (list (rp/recorder-span-count r3) (rp/replayrecorder-total-ticks r3)
+                 (rp/recorder-finish r3)))
+         (list 1 3 (vec (rp/make-rlespan 3 1 1800 3200))))
+       (w/check "a different frame opens a second span"
+         (let* ((r0 (rp/recorder-new))
+               (r1 (w/must (rp/recorder-push r0 (rp/make-inputframe 1 0 0))))
+               (r2 (w/must (rp/recorder-push r1 (rp/make-inputframe 2 0 0)))))
+           (list (rp/recorder-span-count r2) (rp/replayrecorder-total-ticks r2)
+                 (rp/recorder-finish r2)))
+         (list 2 2 (vec (rp/make-rlespan 1 1 0 0) (rp/make-rlespan 1 2 0 0))))
+       (w/check "pointer x alone opens a second span"
+         (let* ((r0 (rp/recorder-new))
+               (r1 (w/must (rp/recorder-push r0 (rp/make-inputframe 1 10 20))))
+               (r2 (w/must (rp/recorder-push r1 (rp/make-inputframe 1 11 20)))))
+           (list (rp/recorder-span-count r2) (rp/replayrecorder-total-ticks r2)
+                 (rp/recorder-finish r2)))
+         (list 2 2 (vec (rp/make-rlespan 1 1 10 20) (rp/make-rlespan 1 1 11 20))))
+       (w/check "pointer y alone opens a second span"
+         (let* ((r0 (rp/recorder-new))
+               (r1 (w/must (rp/recorder-push r0 (rp/make-inputframe 1 10 20))))
+               (r2 (w/must (rp/recorder-push r1 (rp/make-inputframe 1 10 21)))))
+           (list (rp/recorder-span-count r2) (rp/replayrecorder-total-ticks r2)
+                 (rp/recorder-finish r2)))
+         (list 2 2 (vec (rp/make-rlespan 1 1 10 20) (rp/make-rlespan 1 1 10 21))))
+       (w/check "255 equal frames coalesce to one span"
+         (let ((r (push-n (rp/recorder-new) (rp/make-inputframe 1 10 20) 255)))
+           (list (rp/recorder-span-count r) (rp/replayrecorder-total-ticks r)
+                 (rp/recorder-finish r)))
+         (list 1 255 (vec (rp/make-rlespan 255 1 10 20))))
+       (w/check "256 equal frames open a second span at the repeat limit"
+         (let ((r (push-n (rp/recorder-new) (rp/make-inputframe 1 10 20) 256)))
+           (list (rp/recorder-span-count r) (rp/replayrecorder-total-ticks r)
+                 (rp/recorder-finish r)))
+         (list 2 256 (vec (rp/make-rlespan 255 1 10 20) (rp/make-rlespan 1 1 10 20))))
+       (w/check "three spans keep their order"
+         (let* ((r0 (rp/recorder-new))
+               (r1 (w/must (rp/recorder-push r0 (rp/make-inputframe 1 10 20))))
+               (r2 (w/must (rp/recorder-push r1 (rp/make-inputframe 2 30 40))))
+               (r3 (w/must (rp/recorder-push r2 (rp/make-inputframe 3 50 60)))))
+           (list (rp/recorder-span-count r3) (rp/replayrecorder-total-ticks r3)
+                 (rp/recorder-finish r3)))
+         (list 3 3 (vec (rp/make-rlespan 1 1 10 20) (rp/make-rlespan 1 2 30 40)
+                        (rp/make-rlespan 1 3 50 60))))
+       (w/check "five spans keep their order"
+         (let* ((r0 (rp/recorder-new))
+               (r1 (w/must (rp/recorder-push r0 (rp/make-inputframe 1 10 20))))
+               (r2 (w/must (rp/recorder-push r1 (rp/make-inputframe 2 30 40))))
+               (r3 (w/must (rp/recorder-push r2 (rp/make-inputframe 3 50 60))))
+               (r4 (w/must (rp/recorder-push r3 (rp/make-inputframe 4 70 80))))
+               (r5 (w/must (rp/recorder-push r4 (rp/make-inputframe 5 90 100)))))
+           (list (rp/recorder-span-count r5) (rp/replayrecorder-total-ticks r5)
+                 (rp/recorder-finish r5)))
+         (list 5 5 (vec (rp/make-rlespan 1 1 10 20) (rp/make-rlespan 1 2 30 40)
+                        (rp/make-rlespan 1 3 50 60) (rp/make-rlespan 1 4 70 80)
+                        (rp/make-rlespan 1 5 90 100))))
+       (w/check "a capped recorder refuses its second span whole"
+         (err-text (rp/recorder-push (w/must (rp/recorder-push (rp/recorder-new-capped 1) (rp/make-inputframe 1 0 0)))
+                                   (rp/make-inputframe 2 0 0)))
+         "replay-budget-exceeded: span count exceeds recorder max-spans")
+       (w/check "a bad frame is refused whole"
+         (err-text (rp/recorder-push (rp/recorder-new) (rp/make-inputframe 256 0 0)))
+         "replay-bad-input: input frame fields out of u8/u16 range")
+       (w/check "an empty recorder finishes empty"
+         (rp/recorder-finish (rp/recorder-new)) (vec))))
+
+;; Byte and hex codecs against the six byte layout spelled whole.
+(def- codec () -> str
+  (cat (w/check "six byte records spell the fields"
+         (w/must (rp/replay-encode-bytes (vec (rp/make-rlespan 3 5 4660 43981))))
+         (w/unhex "03053412cdab"))
+       (w/check "hex records carry twelve digits per span"
+         (w/must (rp/replay-encode-hex (vec (rp/make-rlespan 3 5 4660 43981))))
+         "03053412cdab")
+       (w/check "two spans round trip through bytes"
+         (w/must (rp/replay-decode-bytes (w/unhex "0c01d2042e16ff0780160028")))
+         (vec (rp/make-rlespan 12 1 1234 5678) (rp/make-rlespan 255 7 5760 10240)))
+       (w/check "two spans round trip through hex"
+         (w/must (rp/replay-decode-hex "0c01d2042e16ff0780160028"))
+         (vec (rp/make-rlespan 12 1 1234 5678) (rp/make-rlespan 255 7 5760 10240)))
+       (w/check "total ticks sum repeats and refuse bad logs"
+         (list (rp/replay-total-ticks (vec (rp/make-rlespan 12 1 0 0) (rp/make-rlespan 255 7 0 0)))
+               (rp/replay-total-ticks (vec (rp/make-rlespan 0 1 1 1)))
+               (rp/replay-total-ticks (vec)))
+         (list 267 -1 0))
+       (w/check "short bytes name their cause"
+         (let ((r (rp/replay-decode-bytes "12345")))
+           (match r ((res/Err e) (rp/replay-err-msg e)) ((res/Ok _) "wrongly ok")))
+         "replay-corrupt: binary replay length is not a multiple of 6")
+       (w/check "zero repeats name their cause"
+         (let ((r (rp/replay-decode-bytes (w/unhex "000100000000"))))
+           (match r ((res/Err e) (rp/replay-err-msg e)) ((res/Ok _) "wrongly ok")))
+         "replay-corrupt: zero repeat count in RLE record")
+       (w/check "short hex names its cause"
+         (let ((r (rp/replay-decode-hex "010203")))
+           (match r ((res/Err e) (rp/replay-err-msg e)) ((res/Ok _) "wrongly ok")))
+         "replay-corrupt: hex replay length is not a multiple of 12")
+       (w/check "bad hex names its cause"
+         (let ((r (rp/replay-decode-hex "zzzzzzzzzzzz")))
+           (match r ((res/Err e) (rp/replay-err-msg e)) ((res/Ok _) "wrongly ok")))
+         "replay-corrupt: invalid hexadecimal character in replay payload")
+       (w/check "uppercase hex decodes the same way"
+         (rp/replay-decode-hex "0C01D2042E16")
+         (res/Ok (vec (rp/make-rlespan 12 1 1234 5678))))))
+
+;; Hash, checksum and verification against the 60 bit mixer computed apart.
+(def- hash () -> str
+  (cat (w/check "mixer folds one word"
+         (list (rp/replay-mix-u60 0 1) (rp/replay-mix-u60 1 2) (rp/replay-mix-u60 0 0))
+         (list 16777619 50332857 0))
+       (w/check "tick steps fold four words"
+         (rp/replay-state-hash-step 0 0 (rp/make-inputframe 3 100 200) 7)
+         56912720485953849)
+       (w/check "checksums are sixteen lowercase hex digits"
+         (list (rp/replay-checksum-hex 1 2 10 100 12345)
+               (rp/replay-checksum-hex 0 0 0 0 0)
+               (rp/replay-checksum-hex 42 7 60 500 999)
+               (rp/replay-checksum-hex -1 2 10 100 12345))
+         (list "0d0d9fabeb2ca140" "0d3400cea5c2fa55" "00db06cc3f150f04" "0ecacb1f7615345a"))
+       (w/check "a matching header verifies"
+         (rp/replay-verify-checksum (rp/make-replayheader 1 2 10 100 12345 "0d0d9fabeb2ca140"))
+         (res/Ok t))
+       (w/check "a wrong checksum names both sides"
+         (let ((r (rp/replay-verify-checksum (rp/make-replayheader 1 2 10 100 12345 "0d0d9fabeb2ca141"))))
+           (match r ((res/Err e) (rp/replay-err-msg e)) ((res/Ok _) "wrongly ok")))
+         "replay-hash-mismatch: expected=0d0d9fabeb2ca141 actual=0d0d9fabeb2ca140")
+       (w/check "bad ticks and short checksums are corrupt"
+         (list (let ((r (rp/replay-verify-checksum (rp/make-replayheader 1 2 4177921 100 12345 "0d0d9fabeb2ca140"))))
+                 (match r ((res/Err e) (if (fx> (rp/replayheader-ticks (rp/make-replayheader 1 2 4177921 100 12345 "0d0d9fabeb2ca140")) 0) (rp/replay-err-msg e) "wrongly ok")) ((res/Ok _) "wrongly ok")))
+               (let ((r (rp/replay-verify-checksum (rp/make-replayheader 1 2 10 100 12345 "short"))))
+                 (match r ((res/Err e) (rp/replay-err-msg e)) ((res/Ok _) "wrongly ok"))))
+         (list "replay-corrupt: invalid tick count, state hash or checksum length"
+               "replay-corrupt: invalid tick count, state hash or checksum length"))))
+
+;; Sample one span with three ticks, the next with two.
+(def- spans () -> (vec rp/RleSpan)
+  (vec (rp/make-rlespan 3 1 10 20) (rp/make-rlespan 2 2 30 40)))
+
+;; Ghost playback samples, steps and seeks across the span boundary.
+(def- ghost () -> str
+  (cat (w/check "cursor samples the first frame"
+         (rp/ghost-cursor-sample (rp/ghost-cursor-new (spans)))
+         (res/Some (rp/make-inputframe 1 10 20)))
+       (w/check "cursor steps once inside the first span"
+         (rp/ghost-cursor-sample (rp/ghost-cursor-step (rp/ghost-cursor-new (spans))))
+         (res/Some (rp/make-inputframe 1 10 20)))
+       (w/check "cursor crosses into the next span after three steps"
+         (rp/ghost-cursor-sample (rp/ghost-cursor-step (rp/ghost-cursor-step (rp/ghost-cursor-step (rp/ghost-cursor-new (spans))))))
+         (res/Some (rp/make-inputframe 2 30 40)))
+       (w/check "seek lands mid span and past the end"
+         (list (rp/ghost-cursor-sample (rp/ghost-cursor-seek (spans) 4))
+               (rp/ghostcursor-done (rp/ghost-cursor-seek (spans) 99))
+               (rp/ghostcursor-done (rp/ghost-cursor-seek (spans) 0))
+               (rp/ghostcursor-done (rp/ghost-cursor-new (vec))))
+         (list (res/Some (rp/make-inputframe 2 30 40)) t nil t))
+       (w/check "seek inside a span then step stays in span order"
+         (list (rp/ghostcursor-tick (rp/ghost-cursor-seek (spans) 1))
+               (rp/ghost-cursor-sample (rp/ghost-cursor-seek (spans) 1))
+               (rp/ghostcursor-tick (rp/ghost-cursor-step (rp/ghost-cursor-seek (spans) 1)))
+               (rp/ghost-cursor-sample (rp/ghost-cursor-step (rp/ghost-cursor-seek (spans) 1)))
+               (rp/ghostcursor-tick (rp/ghost-cursor-seek (spans) 4))
+               (rp/ghostcursor-done (rp/ghost-cursor-step (rp/ghost-cursor-seek (spans) 4)))
+               (rp/ghostcursor-tick (rp/ghost-cursor-step (rp/ghost-cursor-seek (spans) 4))))
+         (list 1 (res/Some (rp/make-inputframe 1 10 20)) 2
+               (res/Some (rp/make-inputframe 1 10 20)) 4 t 5))
+       (w/check "seek to the last tick of a span then step reads the next span"
+         (list (rp/ghostcursor-tick (rp/ghost-cursor-step (rp/ghost-cursor-seek (spans) 2)))
+               (rp/ghost-cursor-sample (rp/ghost-cursor-step (rp/ghost-cursor-seek (spans) 2))))
+         (list 3 (res/Some (rp/make-inputframe 2 30 40))))
+       (w/check "empty logs finish at once"
+         (rp/ghost-cursor-sample (rp/ghost-cursor-new (vec)))
+         (res/None))))
+
+;; Deterministic runs need a hash that the header can name.
+(def- step-fn ((s i64) (f rp/InputFrame) (tick i64)) -> i64
+  (fx+ s (fx+ tick (fx+ (rp/inputframe-buttons f) (fx+ (rp/inputframe-tx f) (rp/inputframe-ty f))))))
+
+;; Digest is the small state, so the run hash is reproducible.
+(def- digest-fn ((s i64)) -> i64 s)
+
+;; Score is the final state.
+(def- score-fn ((s i64)) -> i64 s)
+
+;; A run whose header names the right hash replays exactly.
+(def- run () -> str
+  (let* ((sp (spans)))
+    (cat (w/check "a run hashes every tick independently"
+           (rp/replay-state-hash-step 0 2 (rp/make-inputframe 2 30 40) 74)
+           803570302643108036)
+         (w/check "a run with the named hash replays to the named state"
+           (rp/replay-run-deterministic 0 step-fn digest-fn score-fn sp
+             (rp/make-replayheader 1 2 5 247 1057327477242187069 "01b17ec2f9ef1c53"))
+           (res/Ok 247))
+         (w/check "a run with a wrong final hash names both hashes"
+           (let ((r (rp/replay-run-deterministic 0 step-fn digest-fn score-fn sp
+                       (rp/make-replayheader 1 2 5 247 1057327477242187070 "01b17ec2f8ef1a2e"))))
+             (match r ((res/Err e) (rp/replay-err-msg e)) ((res/Ok _) "wrongly ok")))
+           "replay-hash-mismatch: expected=1057327477242187070 actual=1057327477242187069")
+         (w/check "a run with a wrong final score names both scores"
+           (let ((r (rp/replay-run-deterministic 0 step-fn digest-fn score-fn sp
+                       (rp/make-replayheader 1 2 5 248 1057327477242187069 "02227f6179edcefc"))))
+             (match r ((res/Err e) (rp/replay-err-msg e)) ((res/Ok _) "wrongly ok")))
+           "replay-hash-mismatch: expected=248 actual=247")
+         (w/holds "mismatched tick counts are corrupt"
+           (match (rp/replay-run-deterministic 0 step-fn digest-fn score-fn sp
+                     (rp/make-replayheader 1 2 6 0 0 (rp/replay-checksum-hex 1 2 6 0 0)))
+             ((res/Err e) (equal (rp/replay-err-msg e) "replay-corrupt: invalid spans or mismatched tick count"))
+             ((res/Ok _) nil))
+           "mismatched tick counts are corrupt")
+         (w/holds "empty logs replay to the start state"
+           (match (rp/replay-run-deterministic 7 step-fn digest-fn score-fn (vec)
+                     (rp/make-replayheader 1 2 0 7 0 (rp/replay-checksum-hex 1 2 0 7 0)))
+             ((res/Ok v) (fx= v 7))
+             ((res/Err _) nil))
+           7))))
+
+;; Schema digest and hex rendering computed with a real hash function.
+(def- schema () -> str
+  (cat (w/check "hex renders every byte lowercase"
+         (sh/bytes->hex-lower (w/unhex "00ffab10")) "00ffab10")
+       (w/check "empty bytes render empty"
+         (sh/bytes->hex-lower "") "")
+       (w/check "schema digest matches the hashlib layout"
+         (sh/bytes->hex-lower (sh/ag-compute-schema-hash "kepler" 2 "contract" "body"))
+         "570f567fc5df68472337620cf0ff270d680386599be2df9c34ec79567e05c9e8")
+       (w/holds "schema hashes differ for different games"
+         (not (equal (sh/ag-compute-schema-hash "game-a" 1 "c" "b") (sh/ag-compute-schema-hash "game-b" 1 "c" "b")))
+         (sh/ag-compute-schema-hash "game-a" 1 "c" "b"))
+       (w/holds "schema hashes are 32 bytes"
+         (fx= (len (sh/ag-compute-schema-hash "kepler" 2 "contract" "body")) 32)
+         (sh/ag-compute-schema-hash "kepler" 2 "contract" "body"))
+       (w/holds "schema hashes are hex renderable"
+         (fx= (len (sh/bytes->hex-lower (sh/ag-compute-schema-hash "kepler" 2 "contract" "body"))) 64)
+         (sh/bytes->hex-lower (sh/ag-compute-schema-hash "kepler" 2 "contract" "body")))))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (window) (recorder) (codec) (hash) (ghost) (run) (schema))))

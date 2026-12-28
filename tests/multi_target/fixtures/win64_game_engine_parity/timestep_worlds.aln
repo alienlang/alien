@@ -1,0 +1,295 @@
+;;; Fixed timestep, world themes, cue catalog and entity arrays for win64_game_engine_parity_test.aln:
+;;; the verified integer laws of game.core_step, the six visual themes of game.worlds, the cue table
+;;; of game.sfx and the SoA integrators of game.soa, each answered from the specification numbers so
+;;; the same wrong table on both targets cannot pass.
+
+(import game.core_step :as st)
+(import game.worlds :as wd)
+(import game.sfx :as sx)
+(import game.soa :as soa)
+(import g_show :as w)
+
+;; Fill an affine coordinate vector from a literal list.
+(def- mv-loop ((v !f64-vec) (xs (list f64)) (i i64)) -> !f64-vec
+  (if (null xs) v (mv-loop (f64-vec-set v i (car xs)) (cdr xs) (fx+ i 1))))
+
+;; Mutable coordinate vector from a literal list for the SoA kernels.
+(def- mv ((xs (list f64))) -> !f64-vec (mv-loop (f64-vec-make (len xs) 0.0) xs 0))
+
+;; Fixed timestep constants and validity windows with one step each side of each bound.
+(def- steps () -> str
+  (cat (w/check "step constants"
+         (list (st/ag-fixed-dt-default) (st/ag-max-dt-us) (st/ag-max-substeps)
+               (st/ag-checkpoint-period) (st/ag-probation-ticks))
+         (list 16667 100000 4 60 120))
+       (w/check "fixed and frame widths stay inside their windows"
+         (list (st/ag-valid-fixed-dt? 4166) (st/ag-valid-fixed-dt? 4167)
+               (st/ag-valid-fixed-dt? 33333) (st/ag-valid-fixed-dt? 33334)
+               (st/ag-valid-dt? -1) (st/ag-valid-dt? 0)
+               (st/ag-valid-dt? 100000) (st/ag-valid-dt? 100001))
+         (list nil t t nil nil t t nil))
+       (w/check "frame widths clamp to the window"
+         (list (st/ag-clamp-dt -5) (st/ag-clamp-dt 0) (st/ag-clamp-dt 50000)
+               (st/ag-clamp-dt 100000) (st/ag-clamp-dt 100001))
+         (list 0 0 50000 100000 100000))
+       (w/check "substep counts divide and cap"
+         (list (st/ag-step-count 0 16667 16667 4) (st/ag-step-count 0 100000 16667 4)
+               (st/ag-step-count 10000 6667 16667 4) (st/ag-step-count 0 0 16667 4)
+               (st/ag-step-count -1 16667 16667 4) (st/ag-step-count 0 -1 16667 4)
+               (st/ag-step-count 0 16667 0 4) (st/ag-step-count 0 16667 16667 0))
+         (list 1 4 1 0 0 0 0 0))
+       (w/check "substep counts floor near a multiple"
+         (list (st/ag-step-count 10000 10000 16667 4) (st/ag-step-count 0 16666 16667 4)
+               (st/ag-step-count 0 16668 16667 4) (st/ag-step-count 0 33333 16667 4)
+               (st/ag-step-count 0 33335 16667 4))
+         (list 1 0 1 1 2))
+       (w/check "accumulators keep the remainder and cap past the budget"
+         (list (st/ag-next-accum 0 16667 16667 4) (st/ag-next-accum 10000 6667 16667 4)
+               (st/ag-next-accum 0 100000 16667 4) (st/ag-next-accum 0 0 16667 4)
+               (st/ag-next-accum -1 16667 16667 4))
+         (list 0 0 16666 0 0))
+       (w/check "accumulators keep floor remainders near a multiple"
+         (list (st/ag-next-accum 10000 10000 16667 4) (st/ag-next-accum 0 16666 16667 4)
+               (st/ag-next-accum 0 16668 16667 4) (st/ag-next-accum 0 33333 16667 4)
+               (st/ag-next-accum 0 33335 16667 4))
+         (list 3333 16666 1 16666 1))
+       (w/check "render alpha grows to the top of its range"
+         (list (st/ag-alpha-q16 0 16667) (st/ag-alpha-q16 8333 16667)
+               (st/ag-alpha-q16 16667 16667) (st/ag-alpha-q16 20000 16667)
+               (st/ag-alpha-q16 -1 16667) (st/ag-alpha-q16 100 0))
+         (list 0 32766 65535 65535 0 0))
+       (w/check "edge latch keeps sixteen bits of or"
+         (list (st/ag-latch-edges 1 2) (st/ag-latch-edges 65535 0) (st/ag-latch-edges 0 0)
+               (st/ag-latch-edges 65536 0) (st/ag-latch-edges 5 5) (st/ag-latch-edges 3 5)
+               (st/ag-latch-edges 255 15) (st/ag-latch-edges 65535 65535))
+         (list 3 65535 0 0 5 7 255 65535))
+       (w/check "tick deltas wrap as unsigned words"
+         (list (st/ag-u32-delta 10 7) (st/ag-u32-delta 0 4294967295) (st/ag-u32-delta 5 10)
+               (st/ag-u32-delta 0 0))
+         (list 3 1 4294967291 0))
+       (w/check "checkpoints arrive at the period and not before"
+         (list (st/ag-checkpoint-due? 59 0 60) (st/ag-checkpoint-due? 60 0 60)
+               (st/ag-checkpoint-due? 119 60 60) (st/ag-checkpoint-due? 10 0 0)
+               (st/ag-checkpoint-due? 0 4294967295 1))
+         (list nil t nil nil t))))
+
+;; Every branch of the canonical return status, with one case per rule.
+(def- codes () -> str
+  (cat (w/check "catchup and mode combine into one status"
+         (list (st/ag-step-return-code -1 0 100 0) (st/ag-step-return-code 1 0 100 0)
+               (st/ag-step-return-code 3 1 0 1) (st/ag-step-return-code 1 1 0 1)
+               (st/ag-step-return-code 0 0 100001 0) (st/ag-step-return-code 0 0 100 2)
+               (st/ag-step-return-code 0 0 100 -1) (st/ag-step-return-code 0 1 100 0)
+               (st/ag-step-return-code 0 1 100 2) (st/ag-step-return-code 0 1 100 1)
+               (st/ag-step-return-code 2 1 0 1) (st/ag-step-return-code 0 0 100 0))
+         (list -2 -2 2 1 -2 2 -2 0 2 1 2 0))))
+
+;; Six themes, each row spelled whole with its wrap-around ids.
+(def- worlds () -> str
+  (cat (w/check "world count and id wrap"
+         (list (wd/world-count) (wd/world-clamp-id 0) (wd/world-clamp-id 5)
+               (wd/world-clamp-id 6) (wd/world-clamp-id -1) (wd/world-clamp-id 99)
+               (wd/world-clamp-id -6))
+         (list 6 0 5 0 5 3 0))
+       (w/check "world names pilots and taglines"
+         (list (wd/world-name 0) (wd/world-name 1) (wd/world-name 2)
+               (wd/world-name 3) (wd/world-name 4) (wd/world-name 5)
+               (wd/world-pilot 0) (wd/world-pilot 1) (wd/world-pilot 2)
+               (wd/world-pilot 3) (wd/world-pilot 4) (wd/world-pilot 5)
+               (wd/world-tagline 0) (wd/world-tagline 1) (wd/world-tagline 2)
+               (wd/world-tagline 3) (wd/world-tagline 4) (wd/world-tagline 5))
+         (list "EUROPA" "MARS" "KEPLER" "PANDORA" "TITAN" "GLIESE"
+               "@zorp" "@nova" "@xen" "@lux" "@zorp" "@xen"
+               "Ice Vault Orbit" "Crimson Canyons" "Crystal Lattice"
+               "Biolume Canopy" "Methane Rings" "Obsidian Swarm"))
+       (w/check "world palette rows whole"
+         (list (wd/world-bg-top 0) (wd/world-bg-top 1) (wd/world-bg-top 2)
+               (wd/world-bg-top 3) (wd/world-bg-top 4) (wd/world-bg-top 5)
+               (wd/world-bg-bot 0) (wd/world-bg-bot 1) (wd/world-bg-bot 2)
+               (wd/world-bg-bot 3) (wd/world-bg-bot 4) (wd/world-bg-bot 5))
+         (list 168762879 436932863 235482879 102046463 370089471 151654399
+               253176575 705763071 403978239 153821695 639116543 286400767))
+       (w/check "world accent and glow rows whole"
+         (list (wd/world-accent 0) (wd/world-accent 1) (wd/world-accent 2)
+               (wd/world-accent 3) (wd/world-accent 4) (wd/world-accent 5)
+               (wd/world-glow 0) (wd/world-glow 1) (wd/world-glow 2)
+               (wd/world-glow 3) (wd/world-glow 4) (wd/world-glow 5))
+         (list 347645695 4201909247 2167144447 769049599 4121044479 1592448255
+               2583094527 4256202751 3233677311 1744028671 4275807487 3846012927))
+       (w/holds "brick rows match their world and wrap with the id"
+         (fx= (wd/world-brick-color 0 0) 1592448255) (wd/world-brick-color 0 0))
+       (w/check "brick color table whole for every world and row"
+         (list (wd/world-brick-color 0 0) (wd/world-brick-color 0 1) (wd/world-brick-color 0 2)
+               (wd/world-brick-color 0 3) (wd/world-brick-color 0 4) (wd/world-brick-color 0 5)
+               (wd/world-brick-color 1 0) (wd/world-brick-color 1 1) (wd/world-brick-color 1 2)
+               (wd/world-brick-color 1 3) (wd/world-brick-color 1 4) (wd/world-brick-color 1 5)
+               (wd/world-brick-color 2 0) (wd/world-brick-color 2 1) (wd/world-brick-color 2 2)
+               (wd/world-brick-color 2 3) (wd/world-brick-color 2 4) (wd/world-brick-color 2 5)
+               (wd/world-brick-color 3 0) (wd/world-brick-color 3 1) (wd/world-brick-color 3 2)
+               (wd/world-brick-color 3 3) (wd/world-brick-color 3 4) (wd/world-brick-color 3 5)
+               (wd/world-brick-color 4 0) (wd/world-brick-color 4 1) (wd/world-brick-color 4 2)
+               (wd/world-brick-color 4 3) (wd/world-brick-color 4 4) (wd/world-brick-color 4 5)
+               (wd/world-brick-color 5 0) (wd/world-brick-color 5 1) (wd/world-brick-color 5 2)
+               (wd/world-brick-color 5 3) (wd/world-brick-color 5 4) (wd/world-brick-color 5 5)
+               (wd/world-brick-color 6 0) (wd/world-brick-color -1 0))
+         (list 1592448255 769049599 347645695 227842303 949473279 2583094527
+               4256202751 4201909247 3930315263 4121044479 347645695 1592448255
+               3233677311 2167144447 1666775295 769049599 1592448255 3846012927
+               1744028671 769049599 347645695 1004261631 2734522367 2583094527
+               4275807487 4121044479 3783553535 769049599 2167144447 1592448255
+               3846012927 1592448255 347645695 2167144447 4121044479 2583094527
+               1592448255 3846012927))
+       (w/check "gravity and star seeds follow the theme"
+         (list (wd/world-gravity-scale 0) (wd/world-gravity-scale 1) (wd/world-gravity-scale 2)
+               (wd/world-gravity-scale 3) (wd/world-gravity-scale 4) (wd/world-gravity-scale 5)
+               (wd/world-star-seed 0) (wd/world-star-seed 1) (wd/world-star-seed 5))
+         (list 0.85 1.0 1.12 0.92 0.78 1.25 1337001 1344920 1376596))))
+
+;; Cue ids and their pentatonic frequencies with the default for unknown ids.
+(def- sfx () -> str
+  (cat (w/check "cue ids"
+         (list (sx/SFX_PADDLE_BOUNCE) (sx/SFX_BRICK_BREAK) (sx/SFX_POWERUP) (sx/SFX_ORB_DROP)
+               (sx/SFX_MERGE_BASE) (sx/SFX_WORLD_CLEAR) (sx/SFX_SAUCER_ZAP) (sx/SFX_GAME_OVER))
+         (list 1 2 3 4 10 20 21 22))
+       (w/check "merge cues clamp their tier"
+         (list (sx/sfx-merge-cue -5) (sx/sfx-merge-cue 0) (sx/sfx-merge-cue 9) (sx/sfx-merge-cue 15))
+         (list 10 10 19 19))
+       (w/check "cue frequencies whole with the fallback"
+         (list (sx/sfx-cue-freq-hz 1) (sx/sfx-cue-freq-hz 2) (sx/sfx-cue-freq-hz 3)
+               (sx/sfx-cue-freq-hz 4) (sx/sfx-cue-freq-hz 10) (sx/sfx-cue-freq-hz 11)
+               (sx/sfx-cue-freq-hz 12) (sx/sfx-cue-freq-hz 13) (sx/sfx-cue-freq-hz 14)
+               (sx/sfx-cue-freq-hz 15) (sx/sfx-cue-freq-hz 16) (sx/sfx-cue-freq-hz 17)
+               (sx/sfx-cue-freq-hz 18) (sx/sfx-cue-freq-hz 19) (sx/sfx-cue-freq-hz 20) (sx/sfx-cue-freq-hz 21)
+               (sx/sfx-cue-freq-hz 22) (sx/sfx-cue-freq-hz 5) (sx/sfx-cue-freq-hz 0))
+         (list 293.66 440.0 659.25 220.0 261.63 293.66 329.63 392.0 440.0
+               523.25 587.33 659.25 783.99 1046.5 880.0 554.37 146.83 330.0 330.0))))
+
+;; Structure-of-arrays seeding, Euler steps, chasing and settling with named lane values.
+(def- soa-checks () -> str
+  (let* ((p (soa/soa-seed-pair 4 42 800.0 600.0))
+         (xs (at p 0)) (ys (at p 1)))
+    (cat (w/holds "seeded lanes follow the xorshift stream"
+           (and (w/close1? (f64-vec-ref xs 0) 541.4691925048828 1.0e-12)
+                (w/close1? (f64-vec-ref xs 1) 324.01137351989746 1.0e-12)
+                (w/close1? (f64-vec-ref ys 0) 23.91972541809082 1.0e-12)
+                (w/close1? (f64-vec-ref ys 3) 562.3780488967896 1.0e-12))
+           (list (f64-vec-ref xs 0) (f64-vec-ref ys 3)))
+         (w/holds "seeded sums follow the stream"
+           (w/close1? (soa/soa-checksum-pair xs ys) 2627.800130844116 1.0e-9)
+           (soa/soa-checksum-pair xs ys))
+         (w/check "seeding clamps its count"
+           (let ((q (soa/soa-seed-pair -5 1 100.0 100.0)))
+             (list (len (at q 0)) (len (at q 1))))
+           (list 0 0))
+         (w/check "integration moves each lane by dt times velocity"
+           (let ((out (soa/soa-integrate-axis! 0.5 (mv (list 1.0 2.0)) (mv (list 10.0 20.0)))))
+             (list (f64-vec-ref out 0) (f64-vec-ref out 1)))
+           (list 10.5 21.0))
+         (w/check "integration is a no-op on bad widths"
+           (let ((out (soa/soa-integrate-axis! (w/nan) (mv (list 1.0)) (mv (list 10.0)))))
+             (f64-vec-ref out 0))
+           10.0)
+         (let ((r (soa/soa-chase-move! (mv (list 0.0 10.0)) (mv (list 0.0 0.0)) 10.0 0.0 0.5 2.0 2)))
+           (w/holds "chasing moves each entity toward the target"
+             (and (w/close1? (f64-vec-ref (at r 0) 0) 0.9999999949999999 1.0e-9)
+                  (w/close1? (f64-vec-ref (at r 0) 1) 10.0 1.0e-12))
+             (list (f64-vec-ref (at r 0) 0) (f64-vec-ref (at r 0) 1))))
+         (let ((r (soa/soa-chase-move! (mv (list 10.0)) (mv (list 0.0)) 10.0 10.0 0.5 2.0 1)))
+           (w/holds "chasing moves the other lane on the y axis"
+             (and (w/close1? (f64-vec-ref (at r 0) 0) 10.0 1.0e-12)
+                  (w/close1? (f64-vec-ref (at r 1) 0) 0.9999999949999999 1.0e-9))
+             (list (f64-vec-ref (at r 0) 0) (f64-vec-ref (at r 1) 0))))
+         (let ((r (soa/soa-chase-move! (mv (list 0.0)) (mv (list 10.0)) 10.0 10.0 0.5 2.0 1)))
+           (w/holds "chasing moves the other lane on the x axis"
+             (and (w/close1? (f64-vec-ref (at r 0) 0) 0.9999999949999999 1.0e-9)
+                  (w/close1? (f64-vec-ref (at r 1) 0) 10.0 1.0e-12))
+             (list (f64-vec-ref (at r 0) 0) (f64-vec-ref (at r 1) 0))))
+         (w/check "hits respawn inside the radius only"
+           (at (soa/soa-chase-hits! (mv (list 0.0 5.0)) (mv (list 0.0 0.0)) 0.0 0.0 2.0 2) 2)
+           1)
+         (w/check "respawned lanes leave the radius on each side"
+           (list (at (soa/soa-chase-hits! (mv (list 0.0)) (mv (list 0.0)) 0.0 0.0 2.0 1) 2)
+                 (f64-vec-ref (at (soa/soa-chase-hits! (mv (list 0.0)) (mv (list 0.0)) 0.0 0.0 2.0 1) 0) 0)
+                 (at (soa/soa-chase-hits! (mv (list 9.0)) (mv (list 0.0)) 10.0 0.0 2.0 1) 2)
+                 (f64-vec-ref (at (soa/soa-chase-hits! (mv (list 9.0)) (mv (list 0.0)) 10.0 0.0 2.0 1) 0) 0)
+                 (at (soa/soa-chase-hits! (mv (list 11.0)) (mv (list 0.0)) 10.0 0.0 2.0 1) 2)
+                 (f64-vec-ref (at (soa/soa-chase-hits! (mv (list 11.0)) (mv (list 0.0)) 10.0 0.0 2.0 1) 0) 0))
+           (list 1 1260.0 1 20.0 1 1260.0))
+         (w/check "y-only chase hit respawns and y-only miss stays"
+           (list (at (soa/soa-chase-hits! (mv (list 100.0)) (mv (list 100.0)) 100.0 100.0 2.0 1) 2)
+                 (f64-vec-ref (at (soa/soa-chase-hits! (mv (list 100.0)) (mv (list 100.0)) 100.0 100.0 2.0 1) 0) 0)
+                 (at (soa/soa-chase-hits! (mv (list 100.0)) (mv (list 110.0)) 100.0 100.0 2.0 1) 2)
+                 (f64-vec-ref (at (soa/soa-chase-hits! (mv (list 100.0)) (mv (list 110.0)) 100.0 100.0 2.0 1) 0) 0))
+           (list 1 1260.0 0 100.0))
+         (w/check "offset chase hit respawns with dy nonzero"
+           (list (at (soa/soa-chase-hits! (mv (list 100.0)) (mv (list 101.0)) 100.0 100.0 2.0 1) 2)
+                 (f64-vec-ref (at (soa/soa-chase-hits! (mv (list 100.0)) (mv (list 101.0)) 100.0 100.0 2.0 1) 0) 0))
+           (list 1 1260.0))
+         (w/check "settling counts no pairs when apart"
+           (list (at (soa/soa-collide-step! (mv (list 100.0 200.0)) (mv (list 100.0 100.0))
+                          (mv (list 1.0 0.0)) (mv (list 0.0 0.0)) 0.5 0.0 5.0 2) 4)
+                 (at (soa/soa-collide-step! (mv (list 100.0 100.0)) (mv (list 100.0 200.0))
+                          (mv (list 0.0 0.0)) (mv (list 0.0 0.0)) 0.5 0.0 5.0 2) 4))
+           (list 0 0))
+         (let ((r (soa/soa-collide-step! (mv (list 100.0 200.0)) (mv (list 100.0 100.0))
+                      (mv (list 1.0 0.0)) (mv (list 0.0 0.0)) 0.5 0.0 5.0 2)))
+           (w/holds "settling integrates apart bodies"
+             (w/close1? (f64-vec-ref (at r 0) 0) 100.497 1.0e-9)
+             (list (at r 4) (f64-vec-ref (at r 0) 0) (f64-vec-ref (at r 0) 1))))
+         (let ((r (soa/soa-collide-step! (mv (list 100.0 102.0)) (mv (list 100.0 100.0))
+                      (mv (list 0.0 0.0)) (mv (list 0.0 0.0)) 0.5 0.0 5.0 2)))
+           (w/holds "pair separation separates overlapping bodies"
+             (and (fx= (at r 4) 1) (w/close1? (f64-vec-ref (at r 0) 0) 96.4 1.0e-9)
+                  (w/close1? (f64-vec-ref (at r 0) 1) 105.6 1.0e-9)
+                  (w/close1? (f64-vec-ref (at r 1) 0) 100.0 1.0e-12)
+                  (w/close1? (f64-vec-ref (at r 1) 1) 100.0 1.0e-12))
+             (list (at r 4) (f64-vec-ref (at r 0) 0) (f64-vec-ref (at r 0) 1)
+                   (f64-vec-ref (at r 1) 0) (f64-vec-ref (at r 1) 1))))
+         (let ((r (soa/soa-collide-step! (mv (list 100.0 100.0)) (mv (list 100.0 102.0))
+                      (mv (list 0.0 0.0)) (mv (list 0.0 0.0)) 0.5 0.0 5.0 2)))
+           (w/holds "pair separation separates on y alone"
+             (and (fx= (at r 4) 1) (w/close1? (f64-vec-ref (at r 1) 0) 96.4 1.0e-9)
+                  (w/close1? (f64-vec-ref (at r 1) 1) 105.6 1.0e-9)
+                  (w/close1? (f64-vec-ref (at r 0) 0) 100.0 1.0e-12)
+                  (w/close1? (f64-vec-ref (at r 0) 1) 100.0 1.0e-12))
+             (list (at r 4) (f64-vec-ref (at r 0) 0) (f64-vec-ref (at r 0) 1)
+                   (f64-vec-ref (at r 1) 0) (f64-vec-ref (at r 1) 1))))
+         (let ((r (soa/soa-collide-step! (mv (list 5.5)) (mv (list 100.0))
+                      (mv (list -10.0)) (mv (list 0.0)) 0.5 0.0 5.0 1)))
+           (w/holds "settling bounces off the left wall"
+             (and (f64= (f64-vec-ref (at r 0) 0) 5.0)
+                  (w/close1? (f64-vec-ref (at r 2) 0) 4.473 1.0e-9))
+             (list (f64-vec-ref (at r 0) 0) (f64-vec-ref (at r 2) 0) (at r 4))))
+         (let ((r (soa/soa-collide-step! (mv (list 634.5)) (mv (list 100.0))
+                      (mv (list 10.0)) (mv (list 0.0)) 0.5 0.0 5.0 1)))
+           (w/holds "settling bounces off the right wall"
+             (and (f64= (f64-vec-ref (at r 0) 0) 635.0)
+                  (w/close1? (f64-vec-ref (at r 2) 0) -4.473 1.0e-9))
+             (list (f64-vec-ref (at r 0) 0) (f64-vec-ref (at r 2) 0) (at r 4))))
+         (let ((r (soa/soa-collide-step! (mv (list 100.0)) (mv (list 634.5))
+                      (mv (list 0.0)) (mv (list 10.0)) 0.5 0.0 5.0 1)))
+           (w/holds "settling bounces off the bottom wall"
+             (and (f64= (f64-vec-ref (at r 1) 0) 635.0)
+                  (w/close1? (f64-vec-ref (at r 3) 0) -4.473 1.0e-9))
+             (list (f64-vec-ref (at r 1) 0) (f64-vec-ref (at r 3) 0) (at r 4))))
+         (let ((r (soa/soa-collide-step! (mv (list 100.0)) (mv (list 100.0))
+                      (mv (list 0.0)) (mv (list 0.0)) 0.5 200.0 5.0 1)))
+           (w/holds "settling applies gravity to the y lane"
+             (and (w/close1? (f64-vec-ref (at r 1) 0) 149.7 1.0e-9)
+                  (w/close1? (f64-vec-ref (at r 3) 0) 99.4 1.0e-9)
+                  (f64= (f64-vec-ref (at r 0) 0) 100.0))
+             (list (f64-vec-ref (at r 0) 0) (f64-vec-ref (at r 1) 0) (f64-vec-ref (at r 3) 0) (at r 4))))
+         (w/check "settling is a no-op on bad widths"
+           (let ((r (soa/soa-collide-step! (mv (list 100.0)) (mv (list 100.0))
+                          (mv (list 1.0)) (mv (list 0.0)) (w/nan) 0.0 5.0 1)))
+             (list (f64-vec-ref (at r 0) 0) (f64-vec-ref (at r 1) 0)
+                   (f64-vec-ref (at r 2) 0) (f64-vec-ref (at r 3) 0) (at r 4)))
+           (list 100.0 100.0 1.0 0.0 0))
+         (w/check "chasing is a no-op on bad targets"
+           (let ((r (soa/soa-chase-move! (mv (list 0.0)) (mv (list 0.0)) (w/nan) 0.0 0.5 2.0 1)))
+             (f64-vec-ref (at r 0) 0))
+           0.0))))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (steps) (codes) (worlds) (sfx) (soa-checks))))

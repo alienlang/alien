@@ -1,0 +1,331 @@
+;;; Navigation, generation and core contracts for win64_game_engine_parity_test.aln: the shortest path of game.grid_path, the sector generator of game.procgen and the numeric, random and binary contracts of game.core, each answered from exhaustion of small cases, closed form and byte layouts worked out apart from the library.
+
+(import result :as res)
+(import game.grid_path :as gp)
+(import game.procgen :as pg)
+(import game.core :as core)
+(import g_show :as w)
+
+;; A span of wire bytes with one byte changed, to keep each refusal single rule.
+(def- with-byte ((s str) (i i64) (v i64)) -> str
+  (cat (sub s 0 i) (bytes-byte v) (sub s (fx+ i 1) (len s))))
+
+;; Maze bytes from text with dots open and hashes walled.
+(def- maze-bytes ((s str) (i i64) (b !u8-vec)) -> u8-vec
+  (if (fx>= i (len s)) b (maze-bytes s (fx+ i 1) (u8-vec-set b i (if (fx= (byte s i) 35) 1 0)))))
+
+;; Maze vector from its rows spelled with dots and hashes.
+(def- maze-vec ((s str)) -> u8-vec (maze-bytes s 0 (u8-vec-make (len s) 0)))
+
+;; Error codes and tiny helpers with their whole tables.
+(def- scalars () -> str
+  (cat (w/check "error codes"
+         (list (core/ag-err-internal) (core/ag-err-bad-input) (core/ag-err-uninit)
+               (core/ag-err-limit) (core/ag-err-schema) (core/ag-err-buf-too-small)
+               (core/ag-err-corrupt) (core/ag-err-fuel) (core/ag-err-depth)
+               (core/ag-param-count) (core/ag-param-contract-bytes))
+         (list -1 -2 -3 -4 -5 -6 -7 -10 -11 64 1544))
+       (w/check "fixnum conversion and byte equality"
+         (list (core/ag-i64->f64 0) (core/ag-i64->f64 1) (core/ag-i64->f64 -1)
+               (core/ag-bytes-eq? "abc" "abc") (core/ag-bytes-eq? "abc" "abd")
+               (core/ag-bytes-eq? "abc" "ab"))
+         (list 0.0 1.0 -1.0 t nil nil))
+       (w/check "float shape helpers on finite values"
+         (list (core/ag-f64-finite? 1.5) (core/ag-f64-finite? (w/nan))
+               (core/ag-f64-abs -2.5) (core/ag-norm0 -0.0) (core/ag-f64-min 1.0 2.0)
+               (core/ag-f64-max 1.0 2.0) (core/ag-f64-clamp 5.0 1.0 3.0)
+               (core/ag-safe-div 7.0 2.0) (core/ag-safe-div 7.0 0.0)
+               (core/ag-safe-sqrt 9.0) (core/ag-safe-sqrt -1.0)
+               (core/ag-tiny-floor 1.0e-31) (core/ag-clamp-domain 1.0e300)
+               (core/ag-clamp-domain -0.0))
+         (list t nil 2.5 0.0 1.0 2.0 3.0 3.5 0.0 3.0 0.0 0.0 1000000.0 0.0))
+       (w/check "float shape helpers on special values"
+         (list (core/ag-f64-min (w/nan) 3.0) (core/ag-f64-max 3.0 (w/nan))
+               (core/ag-f64-clamp (w/nan) 1.0 2.0) (core/ag-clean-f64 (w/nan))
+               (core/ag-clean-f64 (w/inf)) (core/ag-clean-f64 -0.0)
+               (core/ag-f32-finite-clean 1.0e300) (core/ag-f64-canonical? -0.0)
+               (core/ag-f64-canonical? 0.0) (core/ag-f64-canonical? (w/nan)))
+         (list 0.0 0.0 0.0 0.0 0.0 0.0 1000000.0 nil t nil))
+       (w/check "float bit words"
+         (list (core/ag-f64-hi32 1.5) (core/ag-f64-lo32 1.5)
+               (core/ag-f64-hi32 0.0) (core/ag-f64-lo32 0.0))
+         (list 1073217536 0 0 0))
+       (w/holds "sine and cosine follow the library sine on small angles"
+         (and (w/close1? (core/ag-sin 0.0) 0.0 1.0e-12)
+              (w/close1? (core/ag-cos 0.0) 1.0 1.0e-6)
+              (w/close1? (core/ag-sin 1.5707963267948966) 1.0 1.0e-6)
+              (f64= (core/ag-sin (w/nan)) 0.0))
+         (list (core/ag-sin 0.0) (core/ag-cos 0.0) (core/ag-sin 1.5707963267948966)))
+       (w/holds "sine follows past a quarter turn in both signs"
+         (and (w/close1? (core/ag-sin 2.4) 0.6754631805478644 1.0e-6)
+              (w/close1? (core/ag-cos 2.4) -0.7373937155272208 1.0e-6)
+              (w/close1? (core/ag-sin -2.4) -0.6754631805478644 1.0e-6)
+              (w/close1? (core/ag-cos -2.4) -0.7373937155272208 1.0e-6)
+              (w/close1? (core/ag-sin 4.0) -0.756802495285939 1.0e-6)
+              (w/close1? (core/ag-cos 4.0) -0.653643620861662 1.0e-6)
+              (w/close1? (core/ag-sin -4.0) 0.756802495285939 1.0e-6)
+              (w/close1? (core/ag-cos -4.0) -0.653643620861662 1.0e-6)
+              (w/close1? (core/ag-sin 7.0) 0.6569865987166761 1.0e-6)
+              (w/close1? (core/ag-cos 7.0) 0.7539022543227435 1.0e-6)
+              (w/close1? (core/ag-sin -7.0) -0.6569865987166761 1.0e-6)
+              (w/close1? (core/ag-cos -7.0) 0.7539022543227435 1.0e-6))
+         (list (core/ag-sin 2.4) (core/ag-cos 2.4) (core/ag-sin -2.4) (core/ag-cos -2.4) (core/ag-sin 4.0) (core/ag-cos 4.0) (core/ag-sin -4.0) (core/ag-cos -4.0) (core/ag-sin 7.0)
+               (core/ag-cos 7.0) (core/ag-sin -7.0) (core/ag-cos -7.0)))
+       (w/holds "sine refuses angles past its domain"
+         (f64= (core/ag-sin 1000003.0) 0.0) (core/ag-sin 1000003.0))
+       (w/check "random streams follow xorshift"
+         (list (core/ag-rng-next 0) (core/ag-rng-next 1) (core/ag-rng-next 42))
+         (list 723471715 270369 11355432))
+       (w/check "random spans the unit interval and its range"
+         (list (core/ag-rng-f64 0) (core/ag-rng-f64 1) (core/ag-rng-f64 42)
+               (core/ag-rng-range 0 -10.0 25.0) (core/ag-rng-range 42 -10.0 25.0))
+         (list 0.0 5.9604644775390625e-8 2.5033950805664062e-6 -10.0 -9.99991238117218))))
+
+;; Contracts encode, validate and restore their defaults.
+(def- contracts () -> str
+  (let* ((mins (w/fv (list 0.0 0.0 0.0)))
+         (maxs (w/fv (list 10.0 10.0 10.0)))
+         (defs (w/fv (list 5.0 5.0 5.0)))
+         (ct (core/ag-param-contract-encode mins maxs defs))
+         (bad (core/ag-param-contract-encode (w/fv (list 10.0)) (w/fv (list 0.0)) (w/fv (list 5.0)))))
+    (cat (w/check "contracts are 1544 bytes with their magic"
+           (list (len ct) (core/ag-param-contract-valid? ct)) (list 1544 t))
+         (w/check "contracts restore their defaults whole"
+           (let ((out (core/ag-param-contract-defaults ct)))
+             (list (f64-vec-ref out 0) (f64-vec-ref out 1) (f64-vec-ref out 62) (f64-vec-ref out 63)))
+           (list 5.0 5.0 0.0 0.0))
+         (w/check "reversed bounds are invalid and default to zeros"
+           (list (core/ag-param-contract-valid? bad)
+                 (f64-vec-ref (core/ag-param-contract-defaults bad) 0))
+           (list nil 0.0))
+         (w/check "short contracts are invalid"
+           (core/ag-param-contract-valid? "AGPC") nil))))
+
+;; Input frames parse whole and project on continuation.
+(def- agin () -> str
+  (cat (w/check "a short frame without touches parses whole"
+         (match (core/ag-parse-agin (w/unhex "4147494e0100010005000000030000000000c03f000020c001000000200300005802000000000200000000000000000000000000000000000000000000000000"))
+           ((res/Some inp) (list (core/aginput-flags inp) (core/aginput-single-tick inp)
+                                 (core/aginput-keep-sfx inp) (core/aginput-keys-down inp)
+                                 (core/aginput-keys-pressed inp) (core/aginput-ptr-x inp)
+                                 (core/aginput-ptr-y inp) (core/aginput-ptr-flags inp)
+                                 (core/aginput-vw inp) (core/aginput-vh inp)
+                                 (core/aginput-dpr-q16 inp) (len (core/aginput-touches inp))))
+           ((res/None) (list 0 nil nil 0 0 0.0 0.0 0 0 0 0 0)))
+         (list 1 t nil 5 3 1.5 -2.5 1 800 600 131072 0))
+       (w/check "a frame with one touch keeps its fields"
+         (match (core/ag-parse-agin (w/unhex "4147494e0100010005000000030000000000c03f000020c001000000200300005802000000000200010000000000000000000000000000000000000000000000070000000500000000002841000050c0"))
+           ((res/Some inp) (let ((t0 (car (core/aginput-touches inp))))
+                              (list (core/aginput-flags inp) (core/aginput-single-tick inp)
+                                    (core/aginput-keep-sfx inp) (core/aginput-keys-down inp)
+                                    (core/aginput-keys-pressed inp) (core/aginput-ptr-x inp)
+                                    (core/aginput-ptr-y inp) (core/aginput-ptr-flags inp)
+                                    (core/aginput-vw inp) (core/aginput-vh inp)
+                                    (core/aginput-dpr-q16 inp) (len (core/aginput-touches inp))
+                                    (core/agtouch-id t0) (core/agtouch-phase t0)
+                                    (core/agtouch-coalesced t0) (core/agtouch-x t0) (core/agtouch-y t0))))
+           ((res/None) (list 0 nil nil 0 0 0.0 0.0 0 0 0 0 0 0 0 nil 0.0 0.0)))
+         (list 1 t nil 5 3 1.5 -2.5 1 800 600 131072 1 7 1 t 10.5 -3.25))
+       (w/check "bad magic and short frames are missing"
+         (list (core/ag-parse-agin "short")
+               (core/ag-parse-agin (with-byte (w/unhex "4147494e0100010005000000030000000000c03f000020c001000000200300005802000000000200000000000000000000000000000000000000000000000000") 0 0)))
+         (list (res/None) (res/None)))
+       (w/check "a viewport past its bound is missing"
+         (core/ag-parse-agin (with-byte (w/unhex "4147494e0100010005000000030000000000c03f000020c001000000200300005802000000000200000000000000000000000000000000000000000000000000") 29 32))
+         (res/None))
+       (w/check "touch count at its bound parses whole"
+         (match (core/ag-parse-agin (cat (with-byte (w/unhex "4147494e0100010005000000030000000000c03f000020c001000000200300005802000000000200000000000000000000000000000000000000000000000000") 40 4) (w/unhex "070000000500000000002841000050c0") (w/unhex "070000000500000000002841000050c0") (w/unhex "070000000500000000002841000050c0") (w/unhex "070000000500000000002841000050c0")))
+           ((res/Some inp) (len (core/aginput-touches inp))) ((res/None) 0))
+         4)
+       (w/check "touch count past its bound is missing at the right length"
+         (core/ag-parse-agin (cat (with-byte (w/unhex "4147494e0100010005000000030000000000c03f000020c001000000200300005802000000000200000000000000000000000000000000000000000000000000") 40 5) (w/unhex "070000000500000000002841000050c0") (w/unhex "070000000500000000002841000050c0") (w/unhex "070000000500000000002841000050c0") (w/unhex "070000000500000000002841000050c0") (w/unhex "070000000500000000002841000050c0")))
+         (res/None))
+       (w/check "a valid frame with one extra byte is missing"
+         (core/ag-parse-agin (cat (w/unhex "4147494e0100010005000000030000000000c03f000020c001000000200300005802000000000200000000000000000000000000000000000000000000000000") (bytes-byte 0)))
+         (res/None))
+       (w/check "a valid frame with one byte missing is missing"
+         (core/ag-parse-agin (sub (w/unhex "4147494e0100010005000000030000000000c03f000020c001000000200300005802000000000200010000000000000000000000000000000000000000000000070000000500000000002841000050c0") 0 79))
+         (res/None))
+       (w/check "continuation clears pressed keys and coalesced bits"
+         (match (core/ag-parse-agin (w/unhex "4147494e0100010005000000030000000000c03f000020c001000000200300005802000000000200010000000000000000000000000000000000000000000000070000000500000000002841000050c0"))
+           ((res/Some inp) (let ((nxt (core/ag-agin-continuation inp)) (t0 (car (core/aginput-touches (core/ag-agin-continuation inp)))))
+                              (list (core/aginput-flags nxt) (core/aginput-keys-down nxt)
+                                    (core/aginput-keys-pressed nxt) (core/aginput-ptr-x nxt)
+                                    (core/aginput-ptr-y nxt) (core/aginput-ptr-flags nxt)
+                                    (core/aginput-vw nxt) (core/aginput-vh nxt)
+                                    (core/aginput-dpr-q16 nxt) (len (core/aginput-touches nxt))
+                                    (core/agtouch-id t0) (core/agtouch-phase t0)
+                                    (core/agtouch-coalesced t0) (core/agtouch-x t0) (core/agtouch-y t0))))
+           ((res/None) (list 0 0 0 0.0 0.0 0 0 0 0 0 0 0 nil 0.0 0.0)))
+         (list 1 5 0 1.5 -2.5 1 800 600 131072 1 7 1 nil 10.5 -3.25))
+       (w/check "continuation keeps only the pointer down bit"
+         (list (match (core/ag-parse-agin (with-byte (w/unhex "4147494e0100010005000000030000000000c03f000020c001000000200300005802000000000200000000000000000000000000000000000000000000000000") 24 0)) ((res/Some inp) (core/aginput-ptr-flags (core/ag-agin-continuation inp))) ((res/None) -1))
+               (match (core/ag-parse-agin (with-byte (w/unhex "4147494e0100010005000000030000000000c03f000020c001000000200300005802000000000200000000000000000000000000000000000000000000000000") 24 1)) ((res/Some inp) (core/aginput-ptr-flags (core/ag-agin-continuation inp))) ((res/None) -1))
+               (match (core/ag-parse-agin (with-byte (w/unhex "4147494e0100010005000000030000000000c03f000020c001000000200300005802000000000200000000000000000000000000000000000000000000000000") 24 2)) ((res/Some inp) (core/aginput-ptr-flags (core/ag-agin-continuation inp))) ((res/None) -1))
+               (match (core/ag-parse-agin (with-byte (w/unhex "4147494e0100010005000000030000000000c03f000020c001000000200300005802000000000200000000000000000000000000000000000000000000000000") 24 3)) ((res/Some inp) (core/aginput-ptr-flags (core/ag-agin-continuation inp))) ((res/None) -1))
+               (match (core/ag-parse-agin (with-byte (w/unhex "4147494e0100010005000000030000000000c03f000020c001000000200300005802000000000200000000000000000000000000000000000000000000000000") 24 4)) ((res/Some inp) (core/aginput-ptr-flags (core/ag-agin-continuation inp))) ((res/None) -1))
+               (match (core/ag-parse-agin (with-byte (w/unhex "4147494e0100010005000000030000000000c03f000020c001000000200300005802000000000200000000000000000000000000000000000000000000000000") 24 5)) ((res/Some inp) (core/aginput-ptr-flags (core/ag-agin-continuation inp))) ((res/None) -1))
+               (match (core/ag-parse-agin (with-byte (w/unhex "4147494e0100010005000000030000000000c03f000020c001000000200300005802000000000200000000000000000000000000000000000000000000000000") 24 6)) ((res/Some inp) (core/aginput-ptr-flags (core/ag-agin-continuation inp))) ((res/None) -1))
+               (match (core/ag-parse-agin (with-byte (w/unhex "4147494e0100010005000000030000000000c03f000020c001000000200300005802000000000200000000000000000000000000000000000000000000000000") 24 7)) ((res/Some inp) (core/aginput-ptr-flags (core/ag-agin-continuation inp))) ((res/None) -1)))
+         (list 0 1 0 1 0 1 0 1))))
+
+;; Parameter overrides encode and parse against the contract.
+(def- agov () -> str
+  (let* ((ct (core/ag-param-contract-encode (f64-vec-make 64 0.0) (f64-vec-make 64 10.0) (f64-vec-make 64 5.0)))
+         (params (f64-vec-make 64 5.0)))
+    (cat (w/check "parameter frames are 528 bytes"
+           (len (core/ag-encode-agov-params-only 123 params)) 528)
+         (w/check "parameter frames parse and validate"
+           (core/ag-validate-params-against-contract params ct) t)
+         (w/check "parameter frames parse back with their generation"
+           (match (core/ag-parse-agov (core/ag-encode-agov-params-only 123 params) ct nil)
+             ((res/Some ov) (list (core/agoverride-gen ov) (core/agoverride-has-params ov) (f64-vec-len (core/agoverride-params ov))))
+             ((res/None) (list 0 nil 0)))
+           (list 123 t 64))
+         (w/check "parameters past the contract are refused"
+           (core/ag-validate-params-against-contract (f64-vec-make 64 99.0) ct) nil)
+         (w/check "out of range overrides clamp to the contract in place"
+           (let* ((p0 (f64-vec-set (f64-vec-make 64 5.0) 0 -5.0))
+                  (p1 (f64-vec-set p0 1 99.0))
+                  (buf (core/ag-encode-agov-params-only 999 p1)))
+             (match (core/ag-parse-agov buf ct nil)
+               ((res/Some ov) (list (core/agoverride-gen ov)
+                                    (f64-vec-ref (core/agoverride-params ov) 0)
+                                    (f64-vec-ref (core/agoverride-params ov) 1)
+                                    (f64-vec-ref (core/agoverride-params ov) 2)
+                                    (core/agoverride-has-params ov)))
+               ((res/None) (list 0 0.0 0.0 0.0 nil))))
+           (list 999 0.0 10.0 5.0 t))
+         (w/check "short parameter vectors are refused"
+           (core/ag-validate-params-against-contract (f64-vec-make 2 5.0) ct) nil))))
+
+;; Snapshots encode, decode and verify with their error codes.
+(def- agst () -> str
+  (let* ((hex "41475354010000004141414141414141414141414141414141414141414141414141414141414141640000003200000002000300e803000001001b41080000002a0000003132333435363738c4cf7194")
+         (buf (w/unhex hex))
+         (ct (core/ag-param-contract-encode (w/fv (list 0.0)) (w/fv (list 10.0)) (w/fv (list 5.0)))))
+    (cat (w/check "snapshots verify with their schema"
+           (core/ag-verify-agst-envelope buf (w/unhex "4141414141414141414141414141414141414141414141414141414141414141") 16667 ct)
+           0)
+         (w/check "a wrong schema is a schema error"
+           (core/ag-verify-agst-envelope buf (w/unhex (w/rep "42" 32)) 16667 ct) -5)
+         (w/check "a wrong fixed width is a schema error"
+           (core/ag-verify-agst-envelope buf (w/unhex "4141414141414141414141414141414141414141414141414141414141414141") 8333 ct) -5)
+         (w/check "a damaged tail is corrupt"
+           (core/ag-verify-agst-envelope (with-byte buf 79 0) (w/unhex "4141414141414141414141414141414141414141414141414141414141414141") 16667 ct) -7)
+         (w/check "short snapshots are bad input"
+           (core/ag-verify-agst-envelope "short" (w/unhex "4141414141414141414141414141414141414141414141414141414141414141") 16667 ct) -2)
+         (w/check "snapshot bodies slice whole"
+           (list (core/ag-agst-body buf)
+                 (core/ag-agst-extract-params-agov buf)
+                 (core/ag-encode-agst (w/unhex "4141414141414141414141414141414141414141414141414141414141414141") 100 50 2 3 1000 1 16667 42 "" "12345678"))
+           (list "12345678" "" buf))
+         (w/check "snapshot headers decode whole"
+           (match (core/ag-decode-agst-header buf)
+             ((res/Some hdr) (list (core/agsnapshotheader-flags hdr) (core/agsnapshotheader-schema-hash hdr)
+                                    (core/agsnapshotheader-tick hdr) (core/agsnapshotheader-score hdr)
+                                    (core/agsnapshotheader-world-id hdr) (core/agsnapshotheader-pending-edges hdr)
+                                    (core/agsnapshotheader-accum-us hdr) (core/agsnapshotheader-catchup-rem hdr)
+                                    (core/agsnapshotheader-fixed-dt hdr) (core/agsnapshotheader-body-len hdr)
+                                    (core/agsnapshotheader-commit-seq hdr)))
+             ((res/None) (list 0 "" 0 0 0 0 0 0 0 0 0)))
+           (list 0 (w/unhex "4141414141414141414141414141414141414141414141414141414141414141") 100 50 2 3 1000 1 16667 8 42))
+         (w/check "byte vectors pack and read whole"
+           (let ((v (core/ag-read-u8-vec-chk "abc" 0 3 255)))
+             (list (u8-vec-ref v 0) (u8-vec-ref v 1) (u8-vec-ref v 2)
+                   (core/ag-read-u8-vec-chk "ab" 0 5 255)))
+           (list 97 98 99 (u8-vec-make 0 0)))
+         (w/check "float vectors pack and read whole"
+           (let ((packed (strbuf-to-str (core/ag-pack-f64-vec (strbuf-new 16) (w/fv (list 1.5 -2.5)) 0 2))))
+             (let ((back (core/ag-read-f64-vec-chk packed 0 2 2 -10.0 10.0)))
+               (list (f64-vec-ref back 0) (f64-vec-ref back 1))))
+           (list 1.5 -2.5)))))
+
+;; Breadth search over a maze with spelled layouts.
+(def- grid () -> str
+  (let ((g (maze-vec "......###......")))
+    (cat (w/check "mazes step toward the target"
+           (list (bind ((ok bool) (nx i64) (ny i64)) (gp/grid-bfs-next-step 5 3 g 0 0 4 2) (vec ok nx ny))
+                 (bind ((ok bool) (nx i64) (ny i64)) (gp/grid-bfs-next-step 5 3 g 4 2 0 0) (vec ok nx ny))
+                 (gp/grid-bfs-reachable? 5 3 g 0 0 4 2))
+           (list (vec t 1 0) (vec t 3 2) t))
+         (w/check "open grids step one cardinal cell"
+           (list (bind ((ok bool) (nx i64) (ny i64)) (gp/grid-bfs-next-step 3 3 (u8-vec-make 9 0) 0 0 2 2) (vec ok nx ny))
+                 (bind ((ok bool) (nx i64) (ny i64)) (gp/grid-bfs-next-step 3 3 (u8-vec-make 9 0) 2 2 0 0) (vec ok nx ny)))
+           (list (vec t 1 0) (vec t 1 2)))
+         (w/check "a non-symmetric maze detours around its wall in both directions"
+           (let ((d (maze-vec "......##.......")))
+             (list (bind ((ok bool) (nx i64) (ny i64)) (gp/grid-bfs-next-step 5 3 d 2 0 2 2) (vec ok nx ny))
+                   (bind ((ok bool) (nx i64) (ny i64)) (gp/grid-bfs-next-step 5 3 d 2 2 2 0) (vec ok nx ny))
+                   (gp/grid-bfs-reachable? 5 3 d 2 0 2 2)))
+           (list (vec t 3 0) (vec t 3 2) t))
+         (w/check "open grids break ties toward the x axis in both directions"
+           (list (bind ((ok bool) (nx i64) (ny i64)) (gp/grid-bfs-next-step 3 3 (u8-vec-make 9 0) 0 2 2 0) (vec ok nx ny))
+                 (bind ((ok bool) (nx i64) (ny i64)) (gp/grid-bfs-next-step 3 3 (u8-vec-make 9 0) 2 0 0 2) (vec ok nx ny)))
+           (list (vec t 1 2) (vec t 1 0)))
+         (w/check "enclosed targets are unreachable"
+           (let ((e (maze-vec ".......#...#.#...#.......")))
+             (list (bind ((ok bool) (nx i64) (ny i64)) (gp/grid-bfs-next-step 5 5 e 0 0 2 2) (vec ok nx ny))
+                   (gp/grid-bfs-reachable? 5 5 e 0 0 2 2)
+                   (gp/grid-bfs-reachable? 5 5 e 0 0 4 4)))
+           (list (vec nil 0 0) nil t))
+         (w/check "blocked and started targets are missing"
+           (list (bind ((ok bool) (nx i64) (ny i64)) (gp/grid-bfs-next-step 3 3 (u8-vec-make 9 1) 0 0 2 2) (vec ok nx ny))
+                 (bind ((ok bool) (nx i64) (ny i64)) (gp/grid-bfs-next-step 5 3 g 0 0 0 0) (vec ok nx ny))
+                 (gp/grid-bfs-reachable? 3 3 (u8-vec-make 9 1) 0 0 2 2))
+           (list (vec nil 0 0) (vec t 0 0) nil))
+         (w/check "bad sizes and out of bounds grids are missing"
+           (list (bind ((ok bool) (nx i64) (ny i64)) (gp/grid-bfs-next-step 0 9 g 0 0 1 1) (vec ok nx ny))
+                 (bind ((ok bool) (nx i64) (ny i64)) (gp/grid-bfs-next-step 65 65 g 0 0 1 1) (vec ok nx ny))
+                 (bind ((ok bool) (nx i64) (ny i64)) (gp/grid-bfs-next-step 5 3 g -1 0 4 2) (vec ok nx ny))
+                 (bind ((ok bool) (nx i64) (ny i64)) (gp/grid-bfs-next-step 5 3 g 0 0 5 2) (vec ok nx ny))
+                 (gp/grid-bfs-reachable? 64 64 (u8-vec-make 4096 0) 0 0 63 63)
+                 (gp/grid-bfs-reachable? 64 65 (u8-vec-make 4160 0) 0 0 63 64))
+           (list (vec nil 0 0) (vec nil 0 0) (vec nil -1 0) (vec nil 0 0) t nil)))))
+
+;; Sectors keep their spine and spell whole for one seed.
+(def- procgen () -> str
+  (cat (w/check "sector size"
+         (list (pg/SECTOR_W) (pg/SECTOR_H)) (list 11 17))
+       (bind ((cells u8-vec) (rng i64)) (pg/procgen-sector 42 0)
+         (cat (w/check "sector bytes spell whole for seed 42"
+                (w/u8-hex cells)
+                "01010101010101010101010100000000000000000001010001000000000001000101000000000000000000010100010101000100000001010000000000000000000101000000000000000100010100000100000000010001010000000000000000000101000000000000000000010100010001000100010001010000000100000000000101000100010000000100010100000100000000000001010001010000010000000101000000000000000000010101010101010101010101")
+              (w/check "sector end state follows the draws"
+                rng 264242782)
+              (w/check "spine columns and borders hold"
+                (list (pg/procgen-tile-open? cells 1 15) (pg/procgen-tile-open? cells 5 8)
+                      (pg/procgen-tile-open? cells 9 1) (pg/procgen-tile-open? cells 0 8)
+                      (pg/procgen-tile-open? cells 10 8) (pg/procgen-tile-open? cells 1 1))
+                (list t t t nil nil t))
+              (w/holds "spawn reaches the portal on the spine"
+                (gp/grid-bfs-reachable? 11 17 cells 1 15 9 1) t)
+              (w/check "real search finds an open cell away from spawn"
+                (bind ((fx0 i64) (fy0 i64) (fr0 i64)) (pg/procgen-find-open cells rng 1 15)
+                  (list fx0 fy0 fr0))
+                (list 2 11 3135177175))
+              (w/holds "short sectors find the center"
+                (bind ((fx0 i64) (fy0 i64) (fr0 i64)) (pg/procgen-find-open (w/u8s "abc") 42 5 8)
+                  (and (fx= fx0 5) (fx= fy0 8) (fx= fr0 42))) 5)))
+       (bind ((cells u8-vec) (rng i64)) (pg/procgen-sector 42 1)
+         (cat (w/check "sector bytes spell whole for sector one"
+                (w/u8-hex cells)
+                "01010101010101010101010100000000000000000001010000000100010001000101000000000000000100010100010001000000010001010000000000000000000101000100010001000100010100000000000000010001010000000000000000000101000000000000000000010100010001000100010001010000000000000000000101000000010001000000010100000000000000000001010001010000000000000101000000000000000000010101010101010101010101")
+              (w/check "sector one end state follows the draws"
+                rng 709622596)))
+       (bind ((cells u8-vec) (rng i64)) (pg/procgen-sector 42 0)
+         (bind ((dx i64) (dy i64)) (pg/procgen-next-step cells 5 15 5 1)
+           (w/check "sector step from (5,15) to (5,1) is north"
+             (list dx dy) (list 0 -1))))
+       (bind ((c1 u8-vec) (r1 i64)) (pg/procgen-sector 42 0)
+         (bind ((c2 u8-vec) (r2 i64)) (pg/procgen-sector 42 0)
+           (cat (w/check "identical seeds give identical sectors"
+                 (list (w/u8-hex c1) r1) (list (w/u8-hex c2) r2))
+                (w/check "identical seeds start as distinct sectors"
+                 (let ((c1b (u8-vec-set c1 0 99)))
+                   (list (u8-vec-ref c1b 0) (u8-vec-ref c2 0)))
+                 (list 99 1)))))))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (scalars) (contracts) (agin) (agov) (agst) (grid) (procgen))))
