@@ -5081,29 +5081,37 @@ verify-os-ui: build/alien-compiler build/alien build/alien-lean build/alien-run
 	build/alien-run --lib-dir lib examples/alien_os/desktop/desktop_audio_dsp.aln --out-dir "$$TD"; \
 	build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file "$$TD/alien_audio_dsp.cert.lean"
 
-# Run the AlienOS desktop suite (runtime checks; Lean and KVM gates run when lean / /dev/kvm are available).
+# Run the AlienOS desktop suite (runtime checks; Lean and KVM gates run when lean / /dev/kvm are available). The AlienFS
+# sync test keeps a line of its own, because the AlienFS modularity audit pins that line. It runs only if the rest passed.
 test-os-desktop: build/alien-compiler build/alien build/alien-lean build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
-	build/alien-run --lib-dir lib tests/run_os_ui_access_test.aln; \
-	build/alien-run --lib-dir lib --lib-dir tests/os tests/os/desktop/run_os_ui_hw_sm_test.aln; \
-	build/alien-run --lib-dir lib --lib-dir tests/os tests/os/desktop/run_os_ui_proto_sm_test.aln; \
-	build/alien-run --lib-dir lib --lib-dir tests/os tests/os/desktop/run_os_ui_media_comp_sm_test.aln; \
-	build/alien-run --lib-dir lib --lib-dir tests/os tests/os/desktop/run_os_ui_v2_sm_test.aln; \
-	build/alien-run --lib-dir lib tests/os/desktop/run_os_desktop_test.aln; \
-	build/alien-run --lib-dir lib tests/os/desktop/run_os_desktop_svc_test.aln; \
-	build/alien-run --lib-dir lib tests/os/desktop/run_os_desktop_hw_test.aln; \
-	build/alien-run --lib-dir lib --lib-dir tests/os tests/os/desktop/run_os_desktop_hw_kvm_test.aln; \
-	build/alien-run --lib-dir lib --lib-dir tests/os tests/os/desktop/run_os_desktop_hw_a64_test.aln; \
-	build/alien-run --lib-dir lib tests/os/run_os_desktop_dsp_bench_test.aln; \
-	build/alien-run --lib-dir lib examples/alien_os/desktop/apps/test_desktop_apps.aln; \
-	build/alien-run --lib-dir lib examples/alien_os/desktop/render_showcase_gif.aln --check; \
 	d=$$(mktemp -d); trap 'rm -rf "$$d"' EXIT; \
-	ALIEN_DESKTOP_DIST="$$d" build/alien-run --lib-dir lib examples/alien_os/desktop/build_desktop.aln; \
-	NODE_BIN=$$(command -v node 2>/dev/null || true); if [ -n "$$NODE_BIN" ]; then NODE_BIN="$$NODE_BIN" ALIEN_DESKTOP_DIST="$$d" build/alien-run --lib-dir lib tests/web/desktop_e2e_test.aln && NODE_BIN="$$NODE_BIN" ALIEN_DESKTOP_DIST="$$d" build/alien-run --lib-dir lib tests/web/desktop_vault_e2e_test.aln && NODE_BIN="$$NODE_BIN" build/alien-run --lib-dir lib tests/web/desktop_media_v2_e2e.aln; else echo "[SKIP] tests/web/desktop_e2e_test.aln: node not found"; echo "[SKIP] tests/web/desktop_vault_e2e_test.aln: node not found"; echo "[SKIP] tests/web/desktop_media_v2_e2e.aln: node not found"; fi
-	build/alien-run --lib-dir lib --lib-dir examples/alien_os/desktop tests/os/desktop/run_os_desktop_ui_model_test.aln
-	build/alien-run --lib-dir lib tests/os/desktop/run_os_pkg_verify_wasm_test.aln
-	build/alien-run --lib-dir lib tests/os/svc/run_os_svc_wasm_test.aln
-	build/alien-run --lib-dir lib tests/os/ui/run_os_ui_wasm_test.aln
+	NODE_BIN=$$(command -v node 2>/dev/null || true); \
+	if [ -n "$$NODE_BIN" ]; then set -- \
+	--job env NODE_BIN="$$NODE_BIN" build/alien-run --lib-dir lib tests/web/desktop_media_v2_e2e.aln \
+	--serial env NODE_BIN="$$NODE_BIN" ALIEN_DESKTOP_DIST="$$d" build/alien-run --lib-dir lib tests/web/desktop_e2e_test.aln \
+	--serial env NODE_BIN="$$NODE_BIN" ALIEN_DESKTOP_DIST="$$d" build/alien-run --lib-dir lib tests/web/desktop_vault_e2e_test.aln; \
+	else set --; for f in desktop_e2e_test desktop_vault_e2e_test desktop_media_v2_e2e; do echo "[SKIP] tests/web/$$f.aln: node not found"; done; fi; \
+	build/alien-run --lib-dir lib --lib-dir tests/acr tests/os/run_os_jobs.aln --self-test; \
+	build/alien-run --lib-dir lib --lib-dir tests/acr tests/os/run_os_jobs.aln --jobs "$(OS_TEST_JOBS)" \
+	--job env ALIEN_DESKTOP_DIST="$$d" build/alien-run --lib-dir lib examples/alien_os/desktop/build_desktop.aln "$$@" \
+	--job build/alien-run --lib-dir lib tests/os/svc/run_os_svc_wasm_test.aln \
+	--job build/alien-run --lib-dir lib --lib-dir tests/os tests/os/desktop/run_os_desktop_hw_a64_test.aln \
+	--job build/alien-run --lib-dir lib tests/os/desktop/run_os_desktop_svc_test.aln \
+	--job build/alien-run --lib-dir lib tests/run_os_ui_access_test.aln \
+	--job build/alien-run --lib-dir lib --lib-dir tests/os tests/os/desktop/run_os_ui_hw_sm_test.aln \
+	--job build/alien-run --lib-dir lib --lib-dir tests/os tests/os/desktop/run_os_ui_proto_sm_test.aln \
+	--job build/alien-run --lib-dir lib --lib-dir tests/os tests/os/desktop/run_os_ui_media_comp_sm_test.aln \
+	--job build/alien-run --lib-dir lib --lib-dir tests/os tests/os/desktop/run_os_ui_v2_sm_test.aln \
+	--job build/alien-run --lib-dir lib tests/os/desktop/run_os_desktop_hw_test.aln \
+	--job build/alien-run --lib-dir lib examples/alien_os/desktop/apps/test_desktop_apps.aln \
+	--job build/alien-run --lib-dir lib examples/alien_os/desktop/render_showcase_gif.aln --check \
+	--job build/alien-run --lib-dir lib --lib-dir examples/alien_os/desktop tests/os/desktop/run_os_desktop_ui_model_test.aln \
+	--job build/alien-run --lib-dir lib tests/os/desktop/run_os_pkg_verify_wasm_test.aln \
+	--job build/alien-run --lib-dir lib tests/os/ui/run_os_ui_wasm_test.aln \
+	--serial build/alien-run --lib-dir lib tests/os/run_os_desktop_dsp_bench_test.aln \
+	--serial build/alien-run --lib-dir lib tests/os/desktop/run_os_desktop_test.aln \
+	--serial build/alien-run --lib-dir lib --lib-dir tests/os tests/os/desktop/run_os_desktop_hw_kvm_test.aln
 	build/alien-run --lib-dir lib tests/os/fs/run_alienfs_desktop_sync_test.aln
 
 # Run the AlienOS /os/ Wasm32 interactive demo suite (pure properties, compiled wasm32-web E2E, Capstone V2/V2.1
@@ -5170,55 +5178,61 @@ verify-aliennet: build/alien-compiler build/alien build/alien-lean build/alien-r
 	build/alien-run --lib-dir lib tests/os/net/run_os_net_fuzz_security_test.aln; \
 	build/alien-run --lib-dir lib tests/os/net/run_os_net_freestanding_test.aln --require-lean
 
+# Commands that the OS suites below run side by side (tests/os/run_os_jobs.aln). A --serial command runs alone, after
+# the others. The header of that file says which suites need it: load must not be able to break a --job suite.
+OS_TEST_JOBS ?= 4
+
 # Run the AlienNet runtime checks only (no Lean): kernel roots, URL grammar, AOSN1, ABI, L2/L3/UDP, DNS, NetBroker core, pipeline, FLOW, HTTP/1.1, host TLS/TCP, T2 host-loop, modularity, native integration, hosted FLOW execution, deterministic mutation fuzzing, native TCP, HW-HAL link/Roughtime, native TLS 1.3 / T1-TLS, and freestanding leaves.
 test-aliennet: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
-	build/alien-run --lib-dir lib tests/run_os_net_access_test.aln; \
-	build/alien-run --lib-dir lib tests/run_crypto_wl_test.aln; \
-	build/alien-run --lib-dir lib tests/os/net/run_os_net_wl_access_test.aln; \
-	build/alien-run --lib-dir lib tests/os/net/run_os_net_wl_v4_access_test.aln; \
-	build/alien-run --lib-dir lib tests/os/net/run_os_net_wpa3_test.aln; \
-	build/alien-run --lib-dir lib tests/os/net/run_os_net_wpa3_v4_test.aln; \
-	build/alien-run --lib-dir lib tests/os/net/run_os_net_ble_test.aln; \
-	build/alien-run --lib-dir lib tests/os/net/run_os_net_ble_v4_test.aln; \
-	build/alien-run --lib-dir lib tests/os/net/run_os_net_wpan_test.aln; \
-	build/alien-run --lib-dir lib tests/os/net/run_os_net_wwan_test.aln; \
-	build/alien-run --lib-dir lib tests/os/net/run_os_net_wl_failover_test.aln; \
-	build/alien-run --lib-dir lib tests/os/net/run_os_net_wl_e2e_test.aln; \
-	build/alien-run --lib-dir lib tests/os/net/run_os_net_wl_v4_composition_test.aln; \
-	build/alien-run --lib-dir lib tests/os/net/run_os_net_wl_parity_test.aln; \
-	build/alien-run --lib-dir lib tests/os/net/run_os_net_wl_fuzz_test.aln; \
-	build/alien-run --lib-dir lib tests/os/net/run_os_net_wl_lab_test.aln; \
-	build/alien-run --lib-dir lib tests/os/net/run_aliennet_l2l3_test.aln; \
-	build/alien-run --lib-dir lib tests/os/net/run_aliennet_dns_test.aln; \
-	build/alien-run --lib-dir lib tests/os/net/run_aliennet_test.aln; \
-	build/alien-run --lib-dir lib tests/os/net/run_aliennet_pipe_test.aln; \
-	build/alien-run --lib-dir lib tests/os/net/run_aliennet_flow_test.aln; \
-	build/alien-run --lib-dir lib tests/os/net/run_os_net_proto_test.aln; \
-	build/alien-run --lib-dir lib tests/os/net/run_os_net_v3_policy_test.aln; \
-	build/alien-run --lib-dir lib tests/os/net/run_os_net_tcp_srv_test.aln; \
-	build/alien-run --lib-dir lib tests/os/net/run_os_net_dualstack_test.aln; \
-	build/alien-run --lib-dir lib tests/os/net/run_os_net_modularity_test.aln; \
-	build/alien-run --lib-dir lib tests/os/net/run_aliennet_integration_test.aln; \
-	build/alien-run --lib-dir lib tests/os/net/run_aliennet_mock_test.aln; \
-	build/alien-run --lib-dir lib tests/os/net/run_aliennet_flow_exec_test.aln; \
-	build/alien-run --lib-dir lib tests/os/net/run_aliennet_fuzz_test.aln; \
-	build/alien-run --lib-dir lib tests/os/net/run_os_net_tcp_test.aln; \
-	build/alien-run --lib-dir lib tests/os/net/run_os_net_hal_link_test.aln; \
-	build/alien-run --lib-dir lib tests/os/net/run_os_net_browser_tab_test.aln; \
 	tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
-	build/alien --acr --lib-dir lib --file tests/os/net/run_os_net_v2_transports_test.aln --bin "$$tmp/os_net_v2_transports_test"; \
-	"$$tmp/os_net_v2_transports_test"; \
-	build/alien-run --lib-dir lib tests/run_os_net_tls_native_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_net_tls_live_test.aln; \
-	build/alien-run --lib-dir lib tests/os/net/run_os_net_quic_v1_test.aln; \
-	build/alien-run --lib-dir lib tests/os/net/run_os_net_h2_doh_test.aln; \
-	build/alien-run --lib-dir lib tests/os/net/run_os_net_wasm_tab_v2_test.aln; \
-	build/alien-run --lib-dir lib tests/os/net/run_os_net_e2e_interop_test.aln; \
-	build/alien-run --lib-dir lib tests/os/net/run_os_net_fuzz_security_test.aln; \
-	build/alien-run --lib-dir lib tests/os/net/run_os_net_freestanding_test.aln; \
-	build/alien-run --lib-dir lib bench/alien_os/aliennet_bench.aln --check; \
-	build/alien-run --lib-dir lib bench/os_net/run_bench.aln --check
+	build/alien-run --lib-dir lib --lib-dir tests/acr tests/os/run_os_jobs.aln --self-test; \
+	build/alien-run --lib-dir lib --lib-dir tests/acr tests/os/run_os_jobs.aln --jobs "$(OS_TEST_JOBS)" \
+	--job build/alien-run --lib-dir lib tests/os/net/run_os_net_modularity_test.aln \
+	--job build/alien-run --lib-dir lib tests/os/net/run_os_net_wl_parity_test.aln \
+	--job build/alien-run --lib-dir lib tests/os/net/run_os_net_freestanding_test.aln \
+	--job build/alien-run --lib-dir lib tests/os/net/run_os_net_proto_test.aln \
+	--job build/alien-run --lib-dir lib tests/os/net/run_aliennet_flow_exec_test.aln \
+	--job build/alien-run --lib-dir lib tests/os/net/run_aliennet_mock_test.aln \
+	--job build/alien-run --lib-dir lib tests/os/net/run_os_net_e2e_interop_test.aln \
+	--job build/alien-run --lib-dir lib tests/run_os_net_access_test.aln \
+	--job build/alien-run --lib-dir lib tests/run_crypto_wl_test.aln \
+	--job build/alien-run --lib-dir lib tests/os/net/run_os_net_wl_access_test.aln \
+	--job build/alien-run --lib-dir lib tests/os/net/run_os_net_wl_v4_access_test.aln \
+	--job build/alien-run --lib-dir lib tests/os/net/run_os_net_wpa3_test.aln \
+	--job build/alien-run --lib-dir lib tests/os/net/run_os_net_wpa3_v4_test.aln \
+	--job build/alien-run --lib-dir lib tests/os/net/run_os_net_ble_test.aln \
+	--job build/alien-run --lib-dir lib tests/os/net/run_os_net_ble_v4_test.aln \
+	--job build/alien-run --lib-dir lib tests/os/net/run_os_net_wpan_test.aln \
+	--job build/alien-run --lib-dir lib tests/os/net/run_os_net_wwan_test.aln \
+	--job build/alien-run --lib-dir lib tests/os/net/run_os_net_wl_failover_test.aln \
+	--job build/alien-run --lib-dir lib tests/os/net/run_os_net_wl_e2e_test.aln \
+	--job build/alien-run --lib-dir lib tests/os/net/run_os_net_wl_v4_composition_test.aln \
+	--job build/alien-run --lib-dir lib tests/os/net/run_os_net_wl_fuzz_test.aln \
+	--job build/alien-run --lib-dir lib tests/os/net/run_os_net_wl_lab_test.aln \
+	--job build/alien-run --lib-dir lib tests/os/net/run_aliennet_l2l3_test.aln \
+	--job build/alien-run --lib-dir lib tests/os/net/run_aliennet_dns_test.aln \
+	--job build/alien-run --lib-dir lib tests/os/net/run_aliennet_test.aln \
+	--job build/alien-run --lib-dir lib tests/os/net/run_aliennet_pipe_test.aln \
+	--job build/alien-run --lib-dir lib tests/os/net/run_aliennet_flow_test.aln \
+	--job build/alien-run --lib-dir lib tests/os/net/run_os_net_v3_policy_test.aln \
+	--job build/alien-run --lib-dir lib tests/os/net/run_os_net_tcp_srv_test.aln \
+	--job build/alien-run --lib-dir lib tests/os/net/run_os_net_dualstack_test.aln \
+	--job build/alien-run --lib-dir lib tests/os/net/run_aliennet_integration_test.aln \
+	--job build/alien-run --lib-dir lib tests/os/net/run_aliennet_fuzz_test.aln \
+	--job build/alien-run --lib-dir lib tests/os/net/run_os_net_tcp_test.aln \
+	--job build/alien-run --lib-dir lib tests/os/net/run_os_net_hal_link_test.aln \
+	--job build/alien-run --lib-dir lib tests/os/net/run_os_net_browser_tab_test.aln \
+	--job build/alien --acr --lib-dir lib --file tests/os/net/run_os_net_v2_transports_test.aln --bin "$$tmp/os_net_v2_transports_test" \
+		--then "$$tmp/os_net_v2_transports_test" \
+	--job build/alien-run --lib-dir lib tests/run_os_net_tls_live_test.aln \
+	--job build/alien-run --lib-dir lib tests/os/net/run_os_net_quic_v1_test.aln \
+	--job build/alien-run --lib-dir lib tests/os/net/run_os_net_h2_doh_test.aln \
+	--job build/alien-run --lib-dir lib tests/os/net/run_os_net_wasm_tab_v2_test.aln \
+	--job build/alien-run --lib-dir lib tests/os/net/run_os_net_fuzz_security_test.aln \
+	--job build/alien-run --lib-dir lib bench/alien_os/aliennet_bench.aln --check \
+	--job build/alien-run --lib-dir lib bench/os_net/run_bench.aln --check \
+	--serial build/alien-run --lib-dir lib tests/run_os_net_tls_native_test.aln
 
 # Run the AlienOS Networking v3 apples-to-apples comparative benchmark suite (Suites 1..4, results.json & 4 SVGs).
 bench-aliennet: build/alien-compiler build/alien build/alien-run

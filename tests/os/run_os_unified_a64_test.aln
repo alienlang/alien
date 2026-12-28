@@ -720,27 +720,16 @@
                               (str (len xf-insts)) " vp=" (str (len vp-insts))
                               " fr=" (str (len fr-insts)))) 1)))))
 
-;; Emits real HW-HAL leaves (a64_hal_leaves.S + x64_hal_leaves.S) into work/hal using a64_hal_emitter.aln.
+;; Emits real HW-HAL leaves (a64_hal_leaves.S + x64_hal_leaves.S) into work/hal using a64_hal_emitter.aln, which
+;; build_a64_leaves.aln compiled into work/emitter.
 (def- emit-real-hal-leaves ((work str)) -> i64 (!fs-ro !fs !io !exec)
-  (let* ((hal-dir (cat work "/hal"))
-         (emit-src (cat hal-dir "/hal_emitter.aln"))
-         (exe (cat hal-dir "/hal_emitter")))
+  (let ((hal-dir (cat work "/hal")))
     (sh/mkdir-p hal-dir)
-    (write-file emit-src
-      (bytes-concat (list (read-file "build/xa_compiler_all.aln") "\n"
-                          (read-file "tests/alien_s_os_selftest.aln") "\n"
-                          (read-file "examples/alien_os/unified_a64/a64_hal_leaves.aln") "\n"
-                          (read-file "examples/alien_os/unified_a64/a64_hal_emitter.aln") "\n")))
-    (let ((rc (sh/exec-timeout 600 nil
-                (list "build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
-                      "--aln-file-arg" emit-src "--out-elf" exe) "")))
-      (if (not (fx= (at rc 0) 0))
-        (progn (print-err (cat "FAIL emit-real-hal-leaves compiler:\n" (at rc 2))) 1)
-        (let ((re (sh/exec-timeout 300 nil
-                    (list exe "--call" "xa-a64-hal-emit-all" "--args" (str (list hal-dir))) "")))
-          (if (not (fx= (at re 0) 0))
-            (progn (print-err (cat "FAIL emit-real-hal-leaves run:\n" (at re 2))) 1)
-            (check-media-mir-acq-barrier hal-dir)))))))
+    (let ((re (sh/exec-timeout 300 nil
+                (list (cat work "/emitter") "--call" "xa-a64-hal-emit-all" "--args" (str (list hal-dir))) "")))
+      (if (not (fx= (at re 0) 0))
+        (progn (print-err (cat "FAIL emit-real-hal-leaves run:\n" (at re 2))) 1)
+        (check-media-mir-acq-barrier hal-dir)))))
 
 ;; Verifies every symbol in syms is defined (GLOBAL, FUNC, non-zero shndx) in esym.
 (def- verify-defined-syms ((syms (list str)) (esym (map str (list i64))) (label str)) -> i64 !io
@@ -1874,10 +1863,11 @@
   (if (null ms) acc
     (sh-quote-markers (cdr ms) (cat acc " '" (car ms) "'"))))
 
-;; Builds a fake-QEMU script that writes all markers in `ms` except `drop` to the -serial file, then sleeps.
+;; Builds a fake-QEMU script that writes all markers in `ms` except `drop` to the -serial file, then sleeps. `exec` makes
+;; the sleep the process the runner kills; as a child it would survive the kill and hold the output pipe for 10 s.
 (def- build-neg-drop-marker-sh ((ms (list str)) (drop str)) -> str
   (cat "#!/bin/sh\nwhile [ \"$1\" != -serial ]; do shift; done\nslog=${2#file:}\n"
-       "printf '%s\\r\\n'" (sh-quote-markers (filter-out-sym ms drop nil) "") " > \"$slog\"\nsleep 10\n"))
+       "printf '%s\\r\\n'" (sh-quote-markers (filter-out-sym ms drop nil) "") " > \"$slog\"\nexec sleep 10\n"))
 
 ;; Runs negative controls against the shared parameterized runner (prefix/CR/unterminated, exit 42,
 ;; spontaneous exit 0, missing K0 SCAN ok=0, missing ONLY K1 SND ok=1, and missing ONLY K1 SCAN ok=4).
