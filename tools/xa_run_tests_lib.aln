@@ -2407,6 +2407,22 @@
       "tests/media/wasm_web_sdk_mods/reach_lists.aln"
       "tests/media/wasm_web_sdk_mods/reach_run.aln"))
 
+  (def- xrt-fmt-check-test-files-22 () -> (list str)
+    (list
+      "tests/media/jni/attach_mods/jni.aln"
+      "tests/media/jni/attach_mods/layout.aln"
+      "tests/media/jni/attach_mods/load.aln"
+      "tests/media/sdk_lifecycle_mods/engine.aln"
+      "tests/media/sdk_lifecycle_mods/search.aln"
+      "tests/media/sdk_lifecycle_mods/state.aln"
+      "tests/stdlib/media/svg_parse_w8q_mods/serialize_core.aln"
+      "tests/stdlib/media/svg_parse_w8q_mods/serialize_paths.aln"
+      "tests/stdlib/media/svg_parse_w8q_mods/serialize_push.aln"
+      "tests/stdlib/media/vision_regress/parallel_mods/naive_oracles_box.aln"
+      "tests/stdlib/media/vision_regress/parallel_mods/naive_oracles_entry.aln"
+      "tests/stdlib/media/vision_regress/parallel_mods/naive_oracles_morph.aln"
+      "tests/stdlib/media/vision_regress/parallel_mods/naive_oracles_nearest.aln"))
+
   (def- xrt-fmt-check-test-files-native-aux () -> (list str)
     (list
       "ext/db_mobile/core/native_aux/aux_bridge.aln"
@@ -2450,7 +2466,8 @@
     (append (xrt-fmt-check-test-files-20)
     (append (xrt-fmt-check-test-files-12b)
     (append (xrt-fmt-check-test-files-21)
-    (xrt-fmt-check-test-files-native-aux))))))))))))))))))))))))
+    (append (xrt-fmt-check-test-files-22)
+    (xrt-fmt-check-test-files-native-aux)))))))))))))))))))))))))
 
   ;; Use the shared library package dispatcher for selector-based jobs.
   (def- pkg-job ((label str) (selectors (list str))) -> XrtLibJobSpec

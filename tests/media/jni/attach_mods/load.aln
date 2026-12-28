@@ -1,0 +1,68 @@
+;;; tests/media/jni/attach_mods/load.aln -- Library loading, export calls, and capped-memory runs for the attach driver.
+
+(module attach_mods.load
+  (export load call call-all exif-error start call-capped show)
+  (import attach_mods.layout :only (o-calls o-thread o-result o-old o-cap o-data o-ints o-fns o-got o-said names must))
+
+  (extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+  (extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+  (extern-c c-thread "pthread_create" ((th c-ptr) (attr c-ptr) (f c-ptr) (arg c-ptr)) -> i32)
+  (extern-c c-join "pthread_join" ((th u64) (ret c-ptr)) -> i32)
+  (extern-c c-getrlimit "getrlimit" ((what i32) (lim c-ptr)) -> i32)
+  (extern-c c-setrlimit "setrlimit" ((what i32) (lim c-ptr)) -> i32)
+
+  ;; Loads the library and looks up its exports i..9. Returns the library.
+  (def- look-up ((b int) (lib int) (i i64)) -> int !ffi
+    (if (fx>= i 10) lib
+      (let ((f (c-dlsym lib (cat "Java_dev_alien_media_AlienMedia_native" (at (names) i)))))
+        (must (not (ffi-ptr-null? f)) (cat "no export " (at (names) i)))
+        (ffi-write-ptr b (fx+ (o-fns) (fx* 8 i)) f)
+        (look-up b lib (fx+ i 1)))))
+  (def load ((b int) (so str)) -> int !ffi
+    (let ((lib (c-dlopen so 2))) (must (not (ffi-ptr-null? lib)) (cat "cannot load " so)) (look-up b lib 0)))
+
+  ;; Calls export i with valid arguments and returns its result, or 0 for the void nativeProbe.
+  (def call ((b int) (i i64)) -> int !ffi
+    (let ((f (ffi-read-ptr b (fx+ (o-fns) (fx* 8 i)))) (d (ffi-ptr-add b (o-data))) (m (ffi-ptr-add b (o-ints))))
+      (cond
+        ((fx< i 2) (call-c-fn (c-fn (c-ptr c-ptr) -> i32) f b b))
+        ((fx= i 2) (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> i32) f b b d))
+        ((fx= i 3) (call-c-fn (c-fn (c-ptr c-ptr c-ptr i32 c-ptr) -> c-ptr) f b b d 1 m))
+        ((fx= i 4) (call-c-fn (c-fn (c-ptr c-ptr c-ptr i32 i32 i32 i32 c-ptr) -> c-ptr) f b b d 0 0 1 1 m))
+        ((fx= i 5) (call-c-fn (c-fn (c-ptr c-ptr c-ptr i32 i32 i32 c-ptr) -> c-ptr) f b b d 8 8 1 m))
+        ((fx= i 6) (call-c-fn (c-fn (c-ptr c-ptr c-ptr i32 i32 i32 i32 c-ptr) -> c-ptr) f b b d 8 8 1 1 m))
+        ((fx= i 7) (call-c-fn (c-fn (c-ptr c-ptr c-ptr i32 i32 i32 i32 i32) -> c-ptr) f b b d 2 2 2 1 75))
+        ((fx= i 8) (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr) -> void) f b b d m) 0)
+        (t (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> c-ptr) f b b d)))))
+
+  ;; Calls exports i..9 and stores their results.
+  (def call-all ((b int) (i i64)) -> i64 !ffi
+    (if (fx>= i 10) 0 (progn (ffi-write-ptr b (fx+ (o-got) (fx* 8 i)) (call b i)) (call-all b (fx+ i 1)))))
+
+  ;; Text of the exception that nativeExifOrientation raises for data that is no image.
+  (def exif-error ((b int)) -> str !ffi
+    (progn (ffi-write-u8 b (o-said) 0) (call b 2) (or (ffi-read-cstr (ffi-ptr-add b (o-said)) 700) "")))
+
+  ;; Runs nativeAbiVersion as the body of a new thread, which starts the library's runtime, and returns its result.
+  (def start ((b int)) -> i64 !ffi
+    (progn
+      (must (fx= (c-thread (ffi-ptr-add b (o-thread)) 0 (ffi-read-ptr b (o-fns)) b) 0) "pthread_create")
+      (must (fx= (c-join (ffi-read-u64 b (o-thread)) (ffi-ptr-add b (o-result))) 0) "pthread_join")
+      (ffi-read-i32 b (o-result))))
+
+  ;; Calls every export while no memory can be mapped (RLIMIT_AS is 9 on Linux). Returns the number of JNI calls they made.
+  (def call-capped ((b int)) -> i64 !ffi
+    (let ((old (ffi-ptr-add b (o-old))) (cap (ffi-ptr-add b (o-cap))))
+      (must (fx= (c-getrlimit 9 old) 0) "getrlimit")
+      (ffi-memcpy cap old 16)
+      (ffi-write-i64 cap 0 1048576)
+      (ffi-write-i64 b (o-calls) 0)
+      (must (fx= (c-setrlimit 9 cap) 0) "setrlimit")
+      (call-all b 0)
+      (must (fx= (c-setrlimit 9 old) 0) "setrlimit back")
+      (ffi-read-i64-fx b (o-calls))))
+
+  ;; Prints the stored results i..9.
+  (def show ((b int) (i i64)) -> i64 (!ffi !io)
+    (if (fx>= i 10) 0
+      (progn (print (cat "no memory: " (at (names) i) "=" (str (ffi-read-ptr b (fx+ (o-got) (fx* 8 i)))))) (show b (fx+ i 1))))))

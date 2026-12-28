@@ -1,0 +1,60 @@
+;;; tests/media/sdk_lifecycle_mods/engine.aln -- Step engine, event completion, and parked checks for the SDK lifecycle driver.
+
+(module sdk_lifecycle_mods.engine
+  (export drive check-end check-parked)
+  (import sdk_lifecycle_mods.state :only (Plan plan-n plan-spawn-ok plan-init-ok plan-teardown-fails ix must wake event-of-role-p end-submit end-shutdown run-command))
+
+  (extern-c step "amm_s_step" ((state i64) (event i64)) -> i64)
+
+  ;; An event of thread i finished with a result code.
+  (def- finish ((p Plan) (w (vec i64)) (i i64) (ev i64) (code i64)) -> (vec i64) !ffi
+    (cond
+      ((or (fx= ev 1) (fx= ev 11))
+       (if (fx= code 0) (progn (must (fx= (at w 1) -1) "two owners of the slot" w)
+                               (must (fx= (fxand (at w 0) 8) 0) "a trapped runtime took another command" w)
+                               (drive p (vec-set w 1 i) i 2))
+          (end-submit p w i ev code)))
+      ((fx= ev 2) (progn (must (fx= (at w 1) i) "the slot changed owner" w) (end-submit p (vec-set w 1 -1) i ev code)))
+      ((or (fx= ev 10) (fx= ev 14)) (end-submit p w i ev code))
+      ((or (fx= ev 3) (fx= ev 12) (fx= ev 13)) (end-shutdown p w i code))
+      ((fx= ev 4) (must (fx<= code 1) "unknown take result" w)
+       (cond ((fx= code 0) (run-command p w)) ((plan-teardown-fails p) (vec-set w (ix 0 1) 9)) (t (vec-set w (ix 0 0) 6))))
+      ((or (fx= ev 5) (fx= ev 6) (fx= ev 8)) (drive p w 0 4))
+      (t (vec-set w (ix 0 0) 6))))
+
+  ;; Plays amm_step of amm_core.c for thread i until it blocks, releases the mutex or finishes.
+  (def drive ((p Plan) (w (vec i64)) (i i64) (ev i64)) -> (vec i64) !ffi
+    (let* ((fx (step (at w 0) ev)) (op (fxand (fxshr fx 20) 15)) (next (fxand (fxshr fx 24) 15))
+           (v (wake (vec-set w 0 (fxand fx 511)) (fxand (fxshr fx 16) 15) 0 (plan-n p)))
+           (parked (vec-set (vec-set v (ix i 0) (if (fx= op 6) 5 op)) (ix i 1) next)))
+      (must (event-of-role-p (at w (ix i 2)) ev) (cat "thread " (str i) " got foreign event " (str ev)) w)
+      (must (or (fx= (fxand (at w 0) 16) 0) (not (or (fx= ev 7) (fx= ev 8)))) "startup finished twice" w)
+      (must (and (fx>= fx 0) (fx<= op 6) (fx= (fxand (fxshr fx 9) 127) 0) (fx= (fxshr (fxand fx 4294967295) 28) 0)) "malformed effect word" w)
+      (cond
+        ((fx= op 0) (must (fx= next 0) "a finished event names another" w) (finish p v i ev (fxshr fx 32)))
+        ((fx= op 5)
+         (progn
+           (must (fx= (at v 3) 0) "second worker" v)
+           (if (plan-spawn-ok p)
+             (drive p (vec-set (vec-set (vec-set v 3 1) (ix 0 0) 0) (ix 0 1) (if (plan-init-ok p) 8 7)) i next)
+             (drive p v i 10))))
+        (t parked))))
+
+  ;; Fails unless a world where nothing can run on its own is a legitimate end: every caller is back, and the worker is gone
+  ;; or idle in a running lifecycle.
+  (def check-end ((p Plan) (w (vec i64)) (i i64)) -> i64
+    (if (fx>= i (plan-n p))
+      (must (or (fx>= (at w (ix 0 0)) 6) (and (fx= (at w (ix 0 0)) 3) (fx= (fxand (at w 0) 7) 2))) "the worker is stuck" w)
+      (progn (must (fx= (at w (ix i 0)) 6) "a caller sleeps forever" w) (check-end p w (fx+ i 1)))))
+
+  ;; Fails when thread i or a later one sleeps although its event would now do anything but sleep again, so a lost wakeup
+  ;; counts even if a later one would end the sleep. A finished command is the exception: its owner still has to free the
+  ;; slot and wake the idle waiters.
+  (def check-parked ((p Plan) (w (vec i64)) (i i64)) -> i64 !ffi
+    (if (fx>= i (plan-n p)) 0
+      (let* ((st (at w (ix i 0))) (ev (at w (ix i 1))) (asleep (fx+ (at w 0) (fx+ (fxshl st 20) (fxshl ev 24)))))
+        (if (and (fx>= st 1) (fx<= st 4))
+          (must (or (fx= (step (at w 0) ev) asleep) (and (fx= st 1) (fx> (fxand (at w 0) 256) 0)))
+                "a wakeup was lost" w)
+          0)
+        (check-parked p w (fx+ i 1))))))

@@ -1,0 +1,44 @@
+;;; tests/stdlib/media/svg_parse_w8q_mods/serialize_push.aln -- Scalar push writers for digest serialization.
+
+(module svg_parse_w8q_mods.serialize_push
+  (export push-int push-lstr push-f64 push-paint push-mat)
+  (import svg_parse :as sp)
+  (import raster_math :as rm)
+  (import raster_scan :as sc)
+
+  ;; Appends an integer followed by ';' to out.
+  (def push-int ((out !strbuf) (v i64)) -> !strbuf
+    (strbuf-push-byte! (strbuf-push-str! out (str v)) 59))
+
+  ;; Appends a length-prefixed string "<len>:<bytes>;" to out for unambiguous serialization.
+  (def push-lstr ((out !strbuf) (s str)) -> !strbuf
+    (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! out (str (len s))) 58) s) 59))
+
+  ;; Appends exact IEEE-754 binary64 bit pattern as two 32-bit unsigned halves.
+  (def push-f64 ((out !strbuf) (x f64)) -> !strbuf
+    (let* ((u (f64->bits x))
+           ((o1 !strbuf) (strbuf-push-byte! (strbuf-push-str! out (str (u64->i64 (u64-shr u 32)))) 58)))
+      (strbuf-push-byte! (strbuf-push-str! o1 (str (u64->i64 (u64-and u 4294967295)))) 59)))
+
+  ;; Appends a tagged SvgPaint result unambiguously to out.
+  (def push-paint ((out !strbuf) (p (? sp/SvgPaint))) -> !strbuf
+    (if (null p)
+      (strbuf-push-str! out "N;")
+      (match p
+        ((sp/SvgPaintNone) (strbuf-push-str! out "Z;"))
+        ((sp/SvgPaintCurrent) (strbuf-push-str! out "U;"))
+        ((sp/SvgPaintUrl id) (push-lstr (strbuf-push-byte! out 76) id))
+        ((sp/SvgPaintColor c)
+         (push-int (push-int (push-int (push-int (strbuf-push-byte! out 67) (sc/color-r c)) (sc/color-g c))
+                             (sc/color-b c))
+                   (sc/color-a c))))))
+
+  ;; Appends a Matrix (6 exact IEEE-754 f64 bit patterns) to out.
+  (def push-mat ((out !strbuf) (m rm/Matrix)) -> !strbuf
+    (push-f64 (push-f64 (push-f64 (push-f64 (push-f64 (push-f64 (strbuf-push-byte! out 77)
+                                                                (rm/matrix-a m))
+                                                      (rm/matrix-b m))
+                                            (rm/matrix-c m))
+                                  (rm/matrix-d m))
+                        (rm/matrix-e m))
+              (rm/matrix-f m))))

@@ -1,0 +1,50 @@
+;;; Naive-reference runner pinning resize, morphology and box-blur rounding for vision_regress.parallel.
+
+(module vision_regress.parallel_mods.naive_oracles_entry
+  (export test-independent-oracles)
+  (import vision.vision :as vis)
+  (import vision_regress.common :only (assert! ok-g fill-lcg ok-rg))
+  (import vision_regress.parallel_mods.naive_oracles_nearest :only (check-naive-nearest-rgba))
+  (import vision_regress.parallel_mods.naive_oracles_morph :only (check-naive-morph1))
+  (import vision_regress.parallel_mods.naive_oracles_box :only (build-naive-hsums check-naive-box-clamp fill-alt-01))
+
+  ;; Independent naive-reference tests pinning RGBA nearest resize, r=1 dilate/erode, and r=129 box-blur rounding.
+  (def test-independent-oracles () -> bool
+    (let* (;; 1. RGBA nearest resize: non-square small (29x23 -> 41x37) and parallel (257x193 -> 229x163) so xlut != ylut!
+           (rg-s (vis/make-rgbaimg 29 23 (fill-lcg (u8-vec-make (fxshl (fx* 29 23) 2) 0) 0 (fxshl (fx* 29 23) 2) 31337)))
+           (nn-s (ok-rg (vis/vision-resize-rgba rg-s 41 37 'nearest) "ora-nn-s"))
+           (nn-sp (ok-rg (vis/vision-resize-rgba-par rg-s 41 37 'nearest) "ora-nn-sp"))
+           (rg-p (vis/make-rgbaimg 257 193 (fill-lcg (u8-vec-make (fxshl (fx* 257 193) 2) 0) 0 (fxshl (fx* 257 193) 2) 41411)))
+           (nn-p (ok-rg (vis/vision-resize-rgba-par rg-p 229 163 'nearest) "ora-nn-p"))
+           ;; 2. Dilate & erode r=1: small (23x19) and parallel (200x180, px=36000 >= 32768 -> morph-hv1-strip).
+           (gm-s (vis/make-grayimg 23 19 (fill-lcg (u8-vec-make (fx* 23 19) 0) 0 (fx* 23 19) 51515)))
+           (dm-s (ok-g (vis/vision-dilate gm-s 1) "ora-d1-s"))
+           (em-s (ok-g (vis/vision-erode gm-s 1) "ora-e1-s"))
+           (gm-p (vis/make-grayimg 200 180 (fill-lcg (u8-vec-make 36000 0) 0 36000 61616)))
+           (dm-p (ok-g (vis/vision-dilate-par gm-p 1) "ora-d1-p"))
+           (em-p (ok-g (vis/vision-erode-par gm-p 1) "ora-e1-p"))
+           ;; 3. Box blur r=129 (area=67081 > 66049 -> division fallback): analytical [0, 1] boundary + LCG + parallel!
+           (g2x1 (vis/make-grayimg 2 1 (u8-vec-set (u8-vec-make 2 0) 1 1)))
+           (b2x1 (ok-g (vis/vision-box-blur g2x1 129 'clamp) "ora-b129-2x1"))
+           (gb-s (vis/make-grayimg 19 17 (fill-lcg (u8-vec-make (fx* 19 17) 0) 0 (fx* 19 17) 71717)))
+           (bb-s (ok-g (vis/vision-box-blur gb-s 129 'clamp) "ora-b129-s"))
+           (hs-s (build-naive-hsums (vis/grayimg-data gb-s) 19 17 129 0 0 (i64-vec-make (fx* 19 17) 0)))
+           ;; Parallel r=129 box blur on 200x180 alternating 0/1 columns (px=36000, triggers box-vrow-emit-div in pmap-vec).
+           (gb-p (vis/make-grayimg 200 180 (fill-alt-01 (u8-vec-make 36000 0) 0 36000)))
+           (bb-p (ok-g (vis/vision-box-blur-par gb-p 129 'clamp) "ora-b129-p")))
+      (check-naive-nearest-rgba (vis/rgbaimg-data rg-s) 29 23 (vis/rgbaimg-data nn-s) 41 37 0 0 "nn-seq")
+      (assert! (vis/vision-rgba-equal? nn-s nn-sp) "ora-nn-s seq == par")
+      (check-naive-nearest-rgba (vis/rgbaimg-data rg-p) 257 193 (vis/rgbaimg-data nn-p) 229 163 0 0 "nn-par")
+      (check-naive-morph1 (vis/grayimg-data gm-s) (vis/grayimg-data dm-s) 23 19 t 0 0 "dil1-seq")
+      (check-naive-morph1 (vis/grayimg-data gm-s) (vis/grayimg-data em-s) 23 19 nil 0 0 "ero1-seq")
+      (check-naive-morph1 (vis/grayimg-data gm-p) (vis/grayimg-data dm-p) 200 180 t 0 0 "dil1-par")
+      (check-naive-morph1 (vis/grayimg-data gm-p) (vis/grayimg-data em-p) 200 180 nil 0 0 "ero1-par")
+      ;; Exact rounding check: for [0, 1] at r=129, sum(0)=33411 < half(33540) -> 0; sum(1)=33670 >= half(33540) -> 1.
+      (assert! (and (fx= (vis/vision-gray-at b2x1 0 0) 0) (fx= (vis/vision-gray-at b2x1 1 0) 1))
+               "box r=129 exact half-rounding on [0, 1]")
+      (check-naive-box-clamp hs-s (vis/grayimg-data bb-s) 19 17 129 0 0 "box129-seq")
+      ;; On 200x180 alternating 0/1 columns (even=0, odd=1): at x=0 sum=(130*0+129*1)*259=33411->0, at x=199 sum=(130*1+129*0)*259=33670->1.
+      (assert! (and (fx= (vis/vision-gray-at bb-p 0 0) 0) (fx= (vis/vision-gray-at bb-p 199 90) 1)
+                    (fx= (vis/vision-gray-at bb-p 199 179) 1) (fx= (vis/vision-gray-at bb-p 0 179) 0))
+               "box r=129 par exact half-rounding on 200x180")
+      t)))

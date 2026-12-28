@@ -1,0 +1,23 @@
+;;; Independent naive RGBA nearest-neighbor oracle for vision_regress.parallel.
+
+(module vision_regress.parallel_mods.naive_oracles_nearest
+  (export check-naive-nearest-rgba)
+  (import vision.vision_core :as vc0)
+  (import vision_regress.common :only (assert!))
+
+  ;; Independent naive RGBA nearest-neighbor oracle checking all 4 channels at every output (x, y).
+  (def check-naive-nearest-rgba ((src u8-vec) (sw i64) (sh i64) (out u8-vec) (dw i64) (dh i64)
+                                  (y i64) (x i64) (tag str)) -> bool
+    (cond
+      ((fx>= y dh) t)
+      ((fx>= x dw) (check-naive-nearest-rgba src sw sh out dw dh (fx+ y 1) 0 tag))
+      (t (let* ((sy (vc0/safe-floor-i64 (f64/ (f64* (f64+ (f64 y) 0.5) (f64 sh)) (f64 dh)) 0 (fx- sh 1)))
+                (sx (vc0/safe-floor-i64 (f64/ (f64* (f64+ (f64 x) 0.5) (f64 sw)) (f64 dw)) 0 (fx- sw 1)))
+                (so (fxshl (fx+ (fx* sy sw) sx) 2))
+                (do (fxshl (fx+ (fx* y dw) x) 2)))
+           (assert! (and (fx= (u8-vec-ref out do) (u8-vec-ref src so))
+                         (fx= (u8-vec-ref out (fx+ do 1)) (u8-vec-ref src (fx+ so 1)))
+                         (fx= (u8-vec-ref out (fx+ do 2)) (u8-vec-ref src (fx+ so 2)))
+                         (fx= (u8-vec-ref out (fx+ do 3)) (u8-vec-ref src (fx+ so 3))))
+                    (cat tag " naive RGBA nearest exact"))
+           (check-naive-nearest-rgba src sw sh out dw dh y (fx+ x 1) tag))))))

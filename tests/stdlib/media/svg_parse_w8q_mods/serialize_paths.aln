@@ -1,0 +1,53 @@
+;;; tests/stdlib/media/svg_parse_w8q_mods/serialize_paths.aln -- Collection and path push writers for digest serialization.
+
+(module svg_parse_w8q_mods.serialize_paths
+  (export push-f64-list push-pts push-path-res push-style-probes)
+  (import raster_path :as rp)
+  (import result :as res)
+  (import svg_parse_w8q_mods.serialize_push :only (push-int push-lstr push-f64))
+
+  ;; Appends a list of f64 values unambiguously to out.
+  (def push-f64-list ((out !strbuf) (xs (list f64))) -> !strbuf
+    (if (null xs) (strbuf-push-byte! out 93) (push-f64-list (push-f64 out (car xs)) (cdr xs))))
+
+  ;; Appends a list of (f64 . f64) point pairs unambiguously to out.
+  (def push-pts ((out !strbuf) (xs (list (pair f64 f64)))) -> !strbuf
+    (if (null xs)
+      (strbuf-push-byte! out 93)
+      (let ((pt (car xs))) (push-pts (push-f64 (push-f64 out (car pt)) (cdr pt)) (cdr xs)))))
+
+  ;; Appends a list of PathCmd items unambiguously to out.
+  (def- push-path-cmds ((out !strbuf) (xs (list rp/PathCmd))) -> !strbuf
+    (if (null xs)
+      (strbuf-push-byte! out 93)
+      (let (((o1 !strbuf)
+             (match (car xs)
+               ((rp/PMove x y) (push-f64 (push-f64 (strbuf-push-byte! out 77) x) y))
+               ((rp/PLine x y) (push-f64 (push-f64 (strbuf-push-byte! out 76) x) y))
+               ((rp/PQuad x1 y1 x y) (push-f64 (push-f64 (push-f64 (push-f64 (strbuf-push-byte! out 81) x1) y1) x) y))
+               ((rp/PCubic x1 y1 x2 y2 x y)
+                (push-f64 (push-f64 (push-f64 (push-f64 (push-f64 (push-f64 (strbuf-push-byte! out 67) x1) y1) x2) y2) x) y))
+               ((rp/PArc rx ry rot la sw x y)
+                (push-f64 (push-f64 (push-int (push-int (push-f64 (push-f64 (push-f64 (strbuf-push-byte! out 65) rx) ry) rot)
+                                                        (if la 1 0))
+                                              (if sw 1 0))
+                                    x)
+                          y))
+               ((rp/PClose) (strbuf-push-byte! out 90)))))
+        (push-path-cmds o1 (cdr xs)))))
+
+  ;; Appends a path parse Result unambiguously to out.
+  (def push-path-res ((out !strbuf) (r (res/Result rp/Path str))) -> !strbuf
+    (match r
+      ((res/Ok p) (push-path-cmds (push-int (strbuf-push-str! out "OK:") (rp/path-count p)) (rp/path-cmds p)))
+      ((res/Err e) (push-lstr (strbuf-push-str! out "ER:") e))))
+
+  ;; Appends a style map for a fixed sorted key probe list unambiguously to out.
+  (def push-style-probes ((out !strbuf) (m (map str str)) (ks (list str))) -> !strbuf
+    (if (null ks)
+      (strbuf-push-byte! out 125)
+      (let* ((k (car ks))
+             (v (get m k))
+             ((o1 !strbuf) (if (null v) (push-lstr (strbuf-push-byte! out 45) k)
+                             (push-lstr (push-lstr (strbuf-push-byte! out 43) k) v))))
+        (push-style-probes o1 m (cdr ks))))))
