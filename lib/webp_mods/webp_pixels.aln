@@ -1247,7 +1247,7 @@
            ((u3 !u8-vec) (if (fx> mlen 0) (copy-meta-gids! meta 0 mlen moff u2) u2)))
       (fill-all-vtabs! gs 0 cnt voff soff 0 u3)))
 
-  ;; @opt-hot Scalar fallback for overlapping or color-cached match copies in u8-vec buf[i..end).
+  ;; @opt-hot Copies cached matches in scan order so collisions retain the last pixel.
   (def- copy-match-u8-loop! ((buf !u8-vec) (i i64) (end i64) (dist i64) (n i64) (cb i64)) -> !u8-vec
     (if (fx>= i end)
       buf
@@ -1256,7 +1256,7 @@
              ((b2 !u8-vec) (if (fx> cb 0) (u8-vec-set-u32 b1 (fxshl (fx+ n (wlg/vp8l-color-cache-hash v cb)) 2) v) b1)))
         (copy-match-u8-loop! b2 (fx+ i 1) end dist n cb))))
 
-  ;; Copies mlen pixels in u8-vec buf from (i - dist)*4 to i*4 (fast RLE fill for dist==1 and AVX2/NEON copy when cb==0).
+  ;; Copies mlen pixels in u8-vec buf from (i - dist)*4 to i*4 (bulk rep-bytes! for uncached matches, scan-order loop when color-cached).
   (def- copy-match-u8! ((buf !u8-vec) (i i64) (end i64) (dist i64) (n i64) (cb i64)) -> !u8-vec
     (cond
       ((fx>= i end) buf)
@@ -1266,8 +1266,9 @@
               (nb (fxshl (fx- end i) 2))
               ((b1 !u8-vec) (if (fx> cb 0) (u8-vec-set-u32 buf (fxshl (fx+ n (wlg/vp8l-color-cache-hash v cb)) 2) v) buf)))
          (rep-bytes! (u8-vec-set-u32 b1 boff v) boff 4 nb)))
-      ((and (fx= cb 0) (fx>= dist (fx- end i)))
-       (u8-vec-copy buf (fxshl i 2) buf (fxshl (fx- i dist) 2) (fxshl (fx- end i) 2)))
+      ((fx= cb 0)
+       (let ((start (fx- i dist)))
+         (rep-bytes! buf (fxshl start 2) (fxshl dist 2) (fxshl (fx- end start) 2))))
       (t (copy-match-u8-loop! buf i end dist n cb))))
 
   ;; Decodes one secondary-miss pixel or match at (p, i) directly into !u8-vec buf; stores (next_p, next_i, st) at st_off.
