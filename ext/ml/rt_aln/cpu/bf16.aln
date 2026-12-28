@@ -12,7 +12,7 @@
   (import f32_math :as math)
   (import macros :as m)
   (export register-bf16-verbs! f32-bits-to-bf16 bf16-to-f32-bits verb-tag tag-name dispatch-tag
-          wpack-bf16 gemm-packed-bf16)
+          wpack-bf16 gemm-packed-bf16 attention-bf16)
 
   ;; Narrow binary32, preserving sign and surviving NaN payload bits while quieting NaNs.
   (def f32-bits-to-bf16 ((bits i64)) -> i64
@@ -388,7 +388,7 @@
              (rt/ok-val (rt/tensorslot-handle out))))))))
 
   ;; Default to non-causal attention; causal self-attention includes the diagonal.
-  (def- attention-bf16 ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+  (def attention-bf16 ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
     (cpu-call st (or (fx= (length args) 3) (fx= (length args) 4))
       (m/let-ok ((q (tensor-arg st args 0 "q" (rt/DT-BF16)))
                  (k (tensor-arg st args 1 "k" (rt/DT-BF16)))

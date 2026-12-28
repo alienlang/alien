@@ -103,14 +103,15 @@
             (list "2^60 dimension even with a zero" (cat "{" (member "x" "U8" "[0,1152921504606846976]" "[0,0]") "}") 0 "integer overflow")
             (list "offset wider than u64" (cat "{" (member "x" "U8" "[0]" "[0,18446744073709551616]") "}") 0 "integer overflow")
             (list "element product" (cat "{" (member "x" "U8" "[4294967296,4294967296]" "[0,0]") "}") 0 "shape product overflows")
+            (list "element product before trailing zero" (cat "{" (member "x" "F32" "[4294967296,4294967296,0]" "[0,0]") "}") 0 "shape product overflows")
             (list "dtype multiplication" (cat "{" (member "x" "F64" "[144115188075855872]" "[0,0]") "}") 0 "byte size overflows")))
     (let* ((header (cat "{" (member "later" "BF16" "[2]" "[4,8]") "," a ","
-                        (member "z" "F32" "[4294967296,4294967296,0]" "[8,8]") "}   "))
+                        (member "z" "F32" "[4,8,0]" "[8,8]") "}   "))
            (ts (h/ok "out-of-order extents" (st/parse-st-header header 8)))
            (z (nth 2 ts)))
       (h/same "header order is preserved" "later" (st/sttensor-name (car ts)))
       (h/same "late zero makes a valid empty tensor" 0 (st/sttensor-nbytes z))
-      (h/same "empty shape is preserved" '(4294967296 4294967296 0) (st/sttensor-shape z)))))
+      (h/same "empty shape is preserved" '(4 8 0) (st/sttensor-shape z)))))
 
 ;; The file is genuinely long enough for its declared header, without allocating a 64 MiB string.
 (def- framing! ((ctx int) (state rt/RtState) (path str)) -> bool (!ffi !fs)

@@ -6,6 +6,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- CPU Safetensors requires every shape prefix to fit in an unsigned 64-bit integer, even when a later zero
+  makes the tensor empty, and returns a normal error when a save header exceeds 64 MiB. New CPU tests cover
+  Safetensors refusals and thread isolation, BF16 pack lifetime across frees and forks, and exact HSTU results
+  and gradients for nonzero inputs.
 - Added a seeded structure-aware fuzz suite for the pure ML runtime's Safetensors, wire, reply, number and PTX cache
   parsers and all 30 Metal and Vulkan helper exports. It checks 4,458 cases with exact refusals at `-O2`, `-O1` and with
   a 64 KiB GC nursery, without a C compiler.
