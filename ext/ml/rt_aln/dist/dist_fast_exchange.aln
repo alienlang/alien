@@ -1,0 +1,584 @@
+;; One-op verified exchange, inline kernels and deferred async audit.
+;; Drivers are effect-polymorphic values passed directly, never stored closures.
+;; Each group uses one compute stream and a designated async lane.
+;; Opt-in trusted execution shares C's bounded-timeout risk on divergent calls;
+;; use force-verified for reject-together RPCs and leave trust at zero by default.
+(module dist_fast_exchange
+  (import dist_fast_audit :as a)
+  (import emit_dist_fast :as emit)
+  (import str :as text)
+  (export DistFastDriver fx-driver-call Reply make-Reply reply-rc reply-value reply-cookie
+    Step make-Step step-state step-rc step-value Request make-Request request-op request-seq request-n
+    request-dt request-arg request-src request-dst request-hin request-hout
+    Pending pending-pending pending-pg pending-request pending-header pending-inline
+    open-session open-group put-group group config fx-call! prepare! submit! complete! run!
+    async! lane-sync! teardown! dispatch! drain! fatal? handle? span? trusted-submit! verified-submit! failure-action)
+
+  ;; The adapter implements static tags for CUDA memory, streams, events, kernels,
+  ;; NCCL byte allgather and typed collectives, host readback, environment and clock.
+  ;; All submissions are bounded. stream-sync takes a positive timeout in ms.
+  ;; host-zero clears idle mapped host memory. The host-only comm-abort consumes the handle even on error.
+  ;; CUDA statuses are raw; NCCL-only errors MUST use a disjoint negative namespace.
+  ;; cookie is adapter data only. No driver, function or FFI closure belongs in it.
+  (struct Reply (rc int) (value any) (cookie map))
+  ;; A single static-dispatch effect-polymorphic boundary keeps emitters pure.
+  (trait (DistFastDriver d !e)
+    (fx-driver-call ((driver d) (cookie map) (op sym) (args vec)) -> Reply !e))
+  ;; State is returned even on failure; the first poison cause stays in its ledger.
+  (struct Step (state map) (rc int) (value any))
+  ;; Caller-owned device tensors; all handles, addresses and sizes are exact int.
+  ;; Reduce-scatter n is the full input count, as in C preflight; the driver gets n/world.
+  (struct Request (op int) (seq int) (n int) (dt int) (arg int)
+    (src int) (dst int) (hin int) (hout int))
+  ;; A submitted output is private until complete! verifies all compact records.
+  (struct Pending (pending bool) (pg int) (request Request) (header str) (inline bool) (serial int))
+
+  ;; Exact extrema for launch geometry, not fixnum-only operations.
+  (def- min ((x int) (y int)) -> int (if (< x y) x y))
+  ;; Exact maximum leaves high-width sizes intact.
+  (def- max ((x int) (y int)) -> int (if (> x y) x y))
+  ;; Exported full-width safety predicates.
+  (def fatal? ((rc int)) -> bool (a/fatal? rc))
+  ;; Handle zero is not a default-stream or null-buffer alias.
+  (def handle? ((h any)) -> bool (a/handle? h))
+  ;; The upper endpoint may equal 2^64, but the base may not.
+  (def span? ((p any) (n any)) -> bool (a/span? p n))
+  ;; Session flags are authoritative even when a live capture query would fail.
+  (def open-session ((streams list) (cookie map)) -> map
+    (map 'streams streams 'cookie cookie 'cause 0 'capturing nil 'capture-stuck nil
+      'groups (map) 'resources nil 'module 0 'functions (vec) 'cfg nil 'closed nil 'close-verdict nil))
+  ;; Start with capacity zero, exactly as a newly initialized C group.
+  (def open-group ((comm int) (rank int) (w int) (stream int) (lane int)) -> map
+    (map 'comm comm 'rank rank 'world w 'stream stream 'lane lane 'dead nil 'pending nil
+      'stream-work nil 'lane-work nil 'cap 0 'inline 0 'trust 0 'trust-n 0 'trust-hash 0 'audit-n 0 'audit-hash 0
+      'serial 0 'negotiated nil 'active-trust 0 'lane-every 16 'lane-period 16 'lane-reset nil
+      'lane-cnt 0 'lane-k 0 'lane-gen 1 'verdict-through 0
+      'dbuf 0 'dbytes 0 'hbuf 0 'hdev 0 'adbuf 0 'vdhost 0 'vddev 0))
+  ;; Groups have disjoint state, resources and async history.
+  (def group ((st map) (pg int)) -> any (get (get st 'groups) pg))
+  ;; Replace one group without modifying another session's metadata.
+  (def put-group ((st map) (pg int) (g map)) -> map (put st 'groups (put (get st 'groups) pg g)))
+  ;; Read-once local requests are negotiated through records, not used as global caps.
+  (def config ((st map)) -> any (get st 'cfg))
+  ;; Pure status construction performs no adapter call.
+  (def- result ((st map) (rc int) (v any)) -> Step (make-Step st rc v))
+  ;; Preserve the first fatal cause and retain every possibly live resource.
+  (def- poison ((st map) (rc int)) -> map (if (= (get st 'cause) 0) (put st 'cause rc) st))
+  ;; Session and group poison take priority over parsing and driver calls.
+  (def- gate ((st map) (pg int) (closing bool)) -> int
+    (cond ((not (= (get st 'cause) 0)) -105)
+      ((get st 'closed) -106)
+      ((or (not (a/u32? pg)) (null (group st pg))) -100)
+      ((and (not closing) (get (group st pg) 'dead)) -104)
+      ((or (get st 'capturing) (get st 'capture-stuck)) -107)
+      (t 0)))
+  ;; No adapter call is legal after poison, including env, clock and cleanup.
+  (def- (raw! d !e :where (DistFastDriver d !e)) ((driver d) (st map) (op sym) (args vec)) -> Step !e
+    (cond
+      ((not (= (get st 'cause) 0)) (result st -105 nil))
+      ((get st 'closed) (result st -106 nil))
+      (t
+       (let* ((r (fx-driver-call driver (get st 'cookie) op args))
+              (next (put st 'cookie (reply-cookie r))) (rc (reply-rc r)))
+         (result (if (fatal? rc) (poison next rc) next) rc (reply-value r))))))
+  ;; Query every live/owning stream, including idle compute streams.
+  (def- (capture! d !e :where (DistFastDriver d !e)) ((driver d) (st map) (ss list)) -> Step !e
+    (cond ((not (= (get st 'cause) 0)) (result st -105 nil))
+      ((get st 'closed) (result st -106 nil))
+      ((or (get st 'capturing) (get st 'capture-stuck)) (result st -107 nil))
+      ((null ss) (result st 0 nil))
+      ((not (handle? (car ss))) (result st -100 nil))
+      (t (let* ((r (raw! driver st 'capture-state (vec (car ss)))) (s (step-state r)))
+        (cond ((= (step-rc r) -107) r)
+          ((not (= (step-rc r) 0)) (result (poison s (step-rc r)) (step-rc r) nil))
+          ((not (= (step-value r) 0)) (result s -107 nil))
+          (t (capture! driver s (cdr ss))))))))
+  ;; Validate all pointer/handle operands before touching even a query driver.
+  (def- args-ok? ((op sym) (v vec)) -> bool
+    (case op
+      ((env clock) t)
+      ((mem-alloc host-alloc) (and (>= (len v) 1) (> (at v 0) 0) (< (at v 0) (a/end64))))
+      ((mem-free host-free host-device module-unload comm-abort comm-destroy event-destroy)
+        (and (>= (len v) 1) (handle? (at v 0))))
+      (module-load (and (>= (len v) 1) (stringp (at v 0)) (> (len (at v 0)) 0)))
+      (module-function (and (>= (len v) 2) (handle? (at v 0)) (stringp (at v 1))))
+      (stream-sync (and (>= (len v) 2) (handle? (at v 0)) (> (at v 1) 0)))
+      (event-record (and (>= (len v) 2) (handle? (at v 0)) (handle? (at v 1))))
+      ((host-read host-zero) (and (>= (len v) 2) (span? (at v 0) (at v 1))))
+      (launch (and (>= (len v) 6) (handle? (at v 0)) (handle? (at v 4))
+        (> (at v 1) 0) (> (at v 2) 0) (> (at v 3) 0)))
+      (allgather-bytes (and (>= (len v) 7) (span? (at v 0) (at v 2)) (span? (at v 1) (* (at v 2) (at v 5)))
+        (handle? (at v 3)) (handle? (at v 4)) (> (at v 2) 0)
+        (> (at v 5) 0) (<= (at v 5) 256) (>= (at v 6) 0) (< (at v 6) (at v 5))))
+      ((nccl-allreduce nccl-alltoall nccl-allgather nccl-broadcast nccl-reducescatter)
+        (and (>= (len v) 9) (> (a/width (at v 3)) 0) (>= (at v 2) 0) (> (at v 7) 0) (<= (at v 7) 256)
+          (>= (at v 8) 0) (< (at v 8) (at v 7))
+          (span? (at v 0) (* (at v 2) (a/width (at v 3))))
+          (or (not (member op '(nccl-reducescatter nccl-alltoall))) (= (mod (at v 2) (at v 7)) 0))
+          (span? (at v 1) (* (a/width (at v 3))
+            (case op (nccl-reducescatter (/ (at v 2) (at v 7))) (nccl-allgather (* (at v 2) (at v 7))) (else (at v 2)))))
+          (handle? (at v 5)) (handle? (at v 6))
+          (or (not (or (eq op 'nccl-allreduce) (eq op 'nccl-reducescatter)))
+            (and (>= (at v 4) 0) (<= (at v 4) 2)))
+          (or (not (eq op 'nccl-broadcast)) (and (>= (at v 4) 0) (< (at v 4) (at v 7))))))
+      (else nil)))
+  ;; Every mutating primitive rechecks live capture state; cached capture flags skip queries.
+  (def (fx-call! d !e :where (DistFastDriver d !e)) ((driver d) (st map) (op sym) (args vec)) -> Step !e
+    (cond ((not (= (get st 'cause) 0)) (result st -105 nil))
+      ((get st 'closed) (result st -106 nil))
+      ((or (get st 'capturing) (get st 'capture-stuck)) (result st -107 nil))
+      ((not (args-ok? op args)) (result st -100 nil))
+      (t (let ((r (capture! driver st (get st 'streams))))
+        (if (not (= (step-rc r) 0)) r
+          (let ((joined (if (member op '(mem-free host-free module-unload comm-destroy host-read))
+                          (drain-streams! driver (step-state r) (get st 'streams)) r)))
+            (if (= (step-rc joined) 0)
+              (raw! driver (step-state joined) op
+                (if (eq op 'nccl-reducescatter) (vec-set args 2 (/ (at args 2) (at args 7))) args))
+              joined)))))))
+  ;; ALL live streams must be drained before freeing, unloading or host readback.
+  (def- (drain-streams! d !e :where (DistFastDriver d !e)) ((driver d) (st map) (ss list)) -> Step !e
+    (if (null ss) (result st 0 nil)
+      (let* ((r (fx-call! driver st 'stream-sync (vec (car ss) 5000))) (rc (step-rc r)))
+        (if (= rc 0) (drain-streams! driver (step-state r) (cdr ss))
+          (result (if (member rc '(-107 -600)) (step-state r) (poison (step-state r) rc)) rc nil)))))
+  ;; The caller has already fenced the streams that own these resources; still check live capture.
+  (def- (fenced-call! d !e :where (DistFastDriver d !e))
+    ((driver d) (st map) (op sym) (args vec)) -> Step !e
+    (if (not (args-ok? op args)) (result st -100 nil)
+      (let ((r (capture! driver st (get st 'streams))))
+        (if (= (step-rc r) 0) (raw! driver (step-state r) op args) r))))
+  ;; Group waits report nonfatal errors to their owner instead of poisoning the session first.
+  (def- (wait! d !e :where (DistFastDriver d !e)) ((driver d) (st map) (h int)) -> Step !e
+    (fx-call! driver st 'stream-sync (vec h 5000)))
+  ;; Exposed drain also applies the no-capture and sticky-poison rules.
+  (def (drain! d !e :where (DistFastDriver d !e)) ((driver d) (st map)) -> Step !e
+    (if (get st 'closed) (result st -106 nil)
+      (drain-streams! driver st (get st 'streams))))
+  ;; Remember destructors as static tag/data pairs, never functions.
+  (def- own ((st map) (tag sym) (h int)) -> map (put st 'resources (cons (vec tag h) (get st 'resources))))
+  ;; Allocators returning handle zero are failed acquisitions, never published resources.
+  (def- (acquire! d !e :where (DistFastDriver d !e)) ((driver d) (st map) (op sym) (n int)) -> Step !e
+    (let ((r (fx-call! driver st op (vec n))))
+      (cond ((not (= (step-rc r) 0)) r)
+        ((not (span? (step-value r) n)) (result (step-state r) -108 nil))
+        (t (result (own (step-state r) (if (eq op 'mem-alloc) 'mem-free 'host-free) (step-value r)) 0 (step-value r))))))
+  ;; Step chaining uses lexical values and keeps the first failing result.
+  (defmacro chain (binding &rest body)
+    `(let ((r# ,(cadr binding)))
+      (if (not (= (step-rc r#) 0)) r#
+        (let ((st (step-state r#)) (,(car binding) (step-value r#))) ,@body))))
+  ;; Resolve the emitter's exact entry order, refusing function handle zero.
+  (def- (functions! d !e :where (DistFastDriver d !e)) ((driver d) (st map) (m int) (names list) (fs vec)) -> Step !e
+    (if (null names) (result (put st 'functions fs) 0 nil)
+      (chain (f (fx-call! driver st 'module-function (vec m (car names))))
+        (if (not (handle? f)) (result st -108 nil)
+          (functions! driver st m (cdr names) (vec-push fs f))))))
+  ;; Read configuration once, then generate PTX through the existing Pure-Alien emitter.
+  (def- (initialize! d !e :where (DistFastDriver d !e)) ((driver d) (st map)) -> Step !e
+    (if (and (not (null (config st))) (handle? (get st 'module)) (= (len (get st 'functions)) 8)) (result st 0 nil)
+      (chain (inl (fx-call! driver st 'env (vec "ALIEN_ML_DIST_INLINE_BYTES")))
+        (chain (trust (fx-call! driver st 'env (vec "ALIEN_ML_DIST_TRUSTED_BYTES")))
+          (chain (audit (fx-call! driver st 'env (vec "ALIEN_ML_DIST_ASYNC_AUDIT")))
+            (let ((st (put st 'cfg (map 'inline (* 256 (/ (a/env-u32 inl 32768 1048576) 256))
+                  'trust (a/env-u32 trust 0 1073741824) 'audit (a/env-u32 audit 16 1048576)
+                  'graph 0 'os-bytes 0 'os-mask 0 'host 0 'two 0))))
+              (chain (m (fx-call! driver st 'module-load (vec (emit/emit-dist-fast-ptx))))
+                (if (not (handle? m)) (result st -108 nil)
+                  (functions! driver (own (put st 'module m) 'module-unload m) m
+                    '("alien_fx_reduce_f32" "alien_fx_reduce_f64" "alien_fx_reduce_half"
+                      "alien_fx_reduce_i32" "alien_fx_reduce_i64" "alien_fx_stage" "alien_fx_pick" "alien_fx_audit") (vec))))))))))
+  ;; Allocate persistent per-group blocks, mapped compact headers and lane verdict.
+  (def- (buffers! d !e :where (DistFastDriver d !e)) ((driver d) (st map) (pg int)) -> Step !e
+    (let* ((g (group st pg))
+           (w (get g 'world))
+           (need (* (if (> w 8) (+ w 1) 9) (+ 128 (get (config st) 'inline)))))
+      (cond
+        ((or (<= w 0) (> w 256)) (result st -100 nil))
+        ((handle? (get g 'dbuf)) (result st 0 nil))
+        (t
+         (chain (db (acquire! driver st 'mem-alloc need))
+           (chain (hb (acquire! driver st 'host-alloc (* (+ w 1) 128)))
+             (chain (hd (fx-call! driver st 'host-device (vec hb)))
+               (if (not (span? hd (* (+ w 1) 128))) (result st -108 nil)
+                 (chain (ab (acquire! driver st 'mem-alloc (* (+ w 1) 128)))
+                   (chain (vh (acquire! driver st 'host-alloc 64))
+                     (chain (vd (fx-call! driver st 'host-device (vec vh)))
+                       (if (not (span? vd 64)) (result st -108 nil)
+                         (chain (zero (fx-call! driver st 'host-zero (vec vh 64)))
+                           (result (put-group st pg (map-merge g (map 'dbuf db 'dbytes need 'hbuf hb 'hdev hd
+                             'adbuf ab 'vdhost vh 'vddev vd))) 0 nil))))))))))))))
+  ;; Local participation prerequisites are independent of the request and checked before any driver call.
+  (def- group-ready? ((st map) (g map)) -> bool
+    (and (handle? (get g 'comm)) (handle? (get g 'stream)) (handle? (get g 'lane))
+      (>= (get g 'rank) 0) (< (get g 'rank) (get g 'world)) (>= (get g 'world) 1) (<= (get g 'world) 256)
+      (not (null (member (get g 'stream) (get st 'streams))))
+      (not (null (member (get g 'lane) (get st 'streams))))))
+  ;; Preload before async work or capture begins. Resources remain in the cleanup ledger on failure.
+  (def (prepare! d !e :where (DistFastDriver d !e)) ((driver d) (st map) (pg int)) -> Step !e
+    (let* ((rc (gate st pg nil)) (g (group st pg)))
+      (cond ((not (= rc 0)) (result st rc nil))
+        ((not (group-ready? st g)) (result st -100 nil))
+        (t (chain (ready (initialize! driver st)) (buffers! driver st pg))))))
+  ;; rt_dist_fast.h: exchange failures abort after participation; async preparation can refuse
+  ;; without enqueueing. Lane sync and teardown refuse capture instead of starting cleanup.
+  (def failure-action ((call sym) (rc int) (outstanding bool)) -> sym
+    (cond ((= rc 0) 'keep)
+      ((and (= rc -107) (or (not outstanding) (member call '(lane-sync teardown)))) 'refuse-only)
+      ((or outstanding (member call '(async trusted-submit))) 'abort-this-group)
+      (t 'keep)))
+  ;; A host-only abort consumes the handle even on error. Fatal CUDA status bars all driver calls.
+  (def- (abort-group! d !e :where (DistFastDriver d !e)) ((driver d) (st map) (pg int)) -> map !e
+    (let* ((g (put (group st pg) 'dead t)) (st (put-group st pg g)) (comm (get g 'comm)))
+      (if (or (not (= (get st 'cause) 0)) (not (handle? comm))) st
+        (let* ((r (raw! driver st 'comm-abort (vec comm))) (next (put-group (step-state r) pg (put g 'comm 0))))
+          (if (= (step-rc r) 0) next (poison next (step-rc r)))))))
+  ;; Fence at most this group's two streams; a shared lane/compute handle needs one wait.
+  (def- (group-wait! d !e :where (DistFastDriver d !e)) ((driver d) (st map) (pg int) (lane bool)) -> Step !e
+    (let* ((g (group st pg)) (r (wait! driver st (get g 'stream))))
+      (if (not (= (step-rc r) 0)) r
+        (let* ((both (or lane (= (get g 'stream) (get g 'lane))))
+               (g (put g 'stream-work nil)) (st (put-group (step-state r) pg g)))
+          (chain (done (if (and lane (not (= (get g 'stream) (get g 'lane)))) (wait! driver st (get g 'lane)) (result st 0 nil)))
+            (result (if both (put-group st pg (put g 'lane-work nil)) st) 0 nil))))))
+  ;; Cleanup never replaces the first error or waits on unrelated groups.
+  (def- (fail-group! d !e :where (DistFastDriver d !e)) ((driver d) (st map) (pg int) (first int)) -> Step !e
+    (let ((next (abort-group! driver st pg)))
+      (if (or (= first -107) (not (= (get next 'cause) 0))) (result next first nil)
+        (result (step-state (group-wait! driver next pg t)) first nil))))
+  ;; Local resource failure before exchange must abort peers rather than leave a collective unmatched.
+  (def- (prepare-exchange! d !e :where (DistFastDriver d !e)) ((driver d) (st map) (pg int)) -> Step !e
+    (let ((r (prepare! driver st pg)))
+      (if (= (step-rc r) 0) r (fail-group! driver (step-state r) pg (step-rc r)))))
+  ;; Local malformed tensors are encoded as a negative schedule op and still join the fixed count.
+  (def- valid-request? ((q Request) (g map)) -> bool
+    (let* ((op (request-op q)) (n (request-n q)) (dt (request-dt q)) (arg (request-arg q))
+           (w (get g 'world)) (es (a/width dt)) (nb (* n es))
+           (out (case op (2 (* nb w)) (3 (* (/ n w) es)) (else nb))))
+      (and (not (null (member op '(1 2 3 4 7)))) (>= n 0) (<= n 9223372036854775807)
+        (> (a/width dt) 0) (handle? (request-hin q)) (handle? (request-hout q))
+        (span? (request-dst q) out)
+        (or (and (= op 4) (not (= (get g 'rank) arg))) (span? (request-src q) nb))
+        (or (not (= op 1)) (and (>= arg 0) (<= arg 2)))
+        (or (not (= op 3)) (and (>= arg 0) (<= arg 2)))
+        (or (not (= op 4)) (and (>= arg 0) (< arg (get g 'world))))
+        (or (not (member op '(3 7))) (= (mod n w) 0))
+        (seq-ok? (request-seq q)))))
+  ;; Rejected requests still carry a representable sequence for peer diagnostics.
+  (def- seq-ok? ((seq int)) -> bool
+    (and (>= seq -9223372036854775808) (<= seq 9223372036854775807)))
+  ;; CUDA stage kernel receives sixteen header words by value; off-root broadcast carries no source.
+  (def- (stage! d !e :where (DistFastDriver d !e)) ((driver d) (st map) (g map) (h str) (q Request) (inl bool)) -> Step !e
+    (let* ((nb (if (and inl (or (not (= (request-op q) 4)) (= (get g 'rank) (request-arg q))))
+                (* (request-n q) (a/width (request-dt q))) 0))
+           (src (if (= nb 0) 0 (request-src q)))
+           (args (append (list (get g 'dbuf) src nb) (a/words h 120 nil))))
+      (if (or (not (span? (get g 'dbuf) (+ 128 nb))) (and (> nb 0) (not (span? src nb))))
+        (result st -100 nil)
+        (fx-call! driver st 'launch (vec (at (get st 'functions) 5) (max 1 (min 64 (/ (+ (/ nb 4) 255) 256)))
+          1 256 (get g 'stream) (apply vec args))))))
+  ;; The reduce/pick kernels gate stores on the schedule and both history hashes.
+  (def- (post! d !e :where (DistFastDriver d !e)) ((driver d) (st map) (g map) (q Request) (inl bool)) -> Step !e
+    (let* ((stride (+ 128 (get g 'cap))) (recv (+ (get g 'dbuf) stride))
+           (op (if inl (request-op q) 0)) (nb (if inl (* (request-n q) (a/width (request-dt q))) 0))
+           (pl (a/post-plan op (request-dt q) (if inl (request-n q) 0) nb (get g 'world) (get g 'rank)
+                 (request-arg q) stride)) (f (at pl 0)) (hd (+ (get g 'hdev) 128))
+           (out (if inl (request-dst q) 0))
+           (ps (if (= op 1)
+                 (vec out (+ recv 128) stride (get g 'world) (request-n q) (request-arg q)
+                   (if (= (request-dt q) 8) 1 0) (f64->bits (/ 1.0 (f64 (get g 'world)))) recv hd (get g 'rank))
+                 (vec out (+ recv (at pl 3)) stride (get g 'world) (at pl 4) recv hd (get g 'rank)))))
+      (if (or (< f 0) (not (span? recv (* stride (get g 'world)))) (not (span? hd (* 128 (get g 'world)))))
+        (result st -100 nil)
+        (fx-call! driver st 'launch (vec (at (get st 'functions) f) (at pl 1) (at pl 2) 256 (get g 'stream) ps)))))
+  ;; Never clear a sticky lane failure before checking the audits that can write it.
+  (def- (clear-verdict! d !e :where (DistFastDriver d !e)) ((driver d) (st map) (pg int)) -> Step !e
+    (let* ((g (group st pg)) (k (get g 'lane-k))
+           (r (if (> k (get g 'verdict-through)) (lane-sync! driver st pg) (result st 0 nil))))
+      (if (not (= (step-rc r) 0)) r
+        (fx-call! driver (step-state r) 'host-zero (vec (get g 'vdhost) 64)))))
+  ;; The ticket owns the submitted histories. New enqueues start the next batch immediately.
+  ;; Activate admission and cadence at the next submit boundary, never at a rank-local complete time.
+  (def- start-batch ((g map) (p Pending)) -> map
+    (map-merge g (map 'pending t 'stream-work t 'receipt nil 'ticket p 'serial (pending-serial p)
+      'trust-n 0 'trust-hash 0 'audit-n 0 'audit-hash 0 'active-trust (get g 'trust)
+      'lane-period (get g 'lane-every) 'lane-reset nil
+      'lane-cnt (if (get g 'lane-reset) 0 (get g 'lane-cnt)) 'verdict-through (get g 'lane-k))))
+  ;; Stage one fixed-count exchange even when this rank rejected its arguments.
+  (def- (submit-header! d !e :where (DistFastDriver d !e))
+    ((driver d) (st map) (pg int) (q Request) (h str) (inl bool)) -> Step !e
+    (let* ((g (group st pg)) (stride (+ 128 (get g 'cap)))
+           (r (clear-verdict! driver st pg))
+           (r (if (= (step-rc r) 0) (stage! driver (step-state r) g h q inl) r))
+           (r (if (= (step-rc r) 0)
+                (fx-call! driver (step-state r) 'allgather-bytes
+                  (vec (get g 'dbuf) (+ (get g 'dbuf) stride) stride (get g 'comm)
+                    (get g 'stream) (get g 'world) (get g 'rank))) r))
+           (r (if (= (step-rc r) 0) (post! driver (step-state r) g q inl) r)))
+      (if (not (= (step-rc r) 0)) (fail-group! driver (step-state r) pg (step-rc r))
+        (let ((p (make-Pending t pg q h inl (+ (get g 'serial) 1))))
+          (result (put-group (step-state r) pg (start-batch (group (step-state r) pg) p)) 0 p)))))
+  ;; Bad requests put a rejection record on the wire; only nonparticipating states refuse locally.
+  (def (submit! d !e :where (DistFastDriver d !e)) ((driver d) (st map) (pg int) (q Request)) -> Step !e
+    (let ((rc (gate st pg nil)))
+      (cond ((not (= rc 0)) (result st rc nil))
+        ((get (group st pg) 'pending) (result st -109 nil))
+        ((not (group-ready? st (group st pg))) (result st -100 nil))
+        (t (chain (ready (prepare-exchange! driver st pg))
+          (let* ((g (group st pg)) (ok (valid-request? q g)) (seq (request-seq q))
+                 (pf (if ok (request-record pg q) (a/record pg -1 (if (seq-ok? seq) seq 0) 0 0 0)))
+                 (inl (and ok (a/eligible? pf (get g 'world) (get g 'inline)) (<= (a/payload pf) (get g 'cap)))))
+            (match (a/header pf (get g 'rank) (get g 'cap) (if inl 1 0) g (config st))
+              ((: h str) (submit-header! driver st pg q h inl))
+              (_ (fail-group! driver st pg -100)))))))))
+  ;; Negotiation never mutates the histories enqueued since submit or their active cadence.
+  (def- adopt ((g map) (lim map)) -> map
+    (let* ((every (get lim 'audit)) (reset (or (not (get g 'negotiated)) (not (= every (get g 'lane-period))))))
+      (map-merge g (map 'cap (get lim 'cap) 'inline (get lim 'inline) 'trust (get lim 'trust)
+        'graph (get lim 'graph) 'negotiated t 'lane-every every 'lane-reset reset 'pending nil))))
+  ;; Serialize only after full request validation.
+  (def- request-record ((pg int) (q Request)) -> str
+    (a/record pg (request-op q) (request-seq q) (request-n q) (request-dt q) (request-arg q)))
+  ;; A ticket authorizes the exact caller buffers and handles, not just the wire schedule.
+  (def- request-buffers ((q Request)) -> vec
+    (vec (request-src q) (request-dst q) (request-hin q) (request-hout q)))
+  ;; Compare both the schedule and caller-local fields of the issued request.
+  (def- ticket-matches? ((g map) (p Pending)) -> bool
+    (match (get g 'ticket)
+      ((: issued Pending)
+        (and (pending-pending p) (= (pending-serial issued) (pending-serial p))
+          (equal (pending-header issued) (pending-header p))
+          (equal (pending-inline issued) (pending-inline p))
+          (let ((q (pending-request p)) (orig (pending-request issued)))
+            (and (equal (request-buffers q) (request-buffers orig))
+              (= (request-op q) (request-op orig)) (= (request-seq q) (request-seq orig))
+              (= (request-n q) (request-n orig)) (= (request-dt q) (request-dt orig)) (= (request-arg q) (request-arg orig))))))
+      (_ nil)))
+  ;; Only this group's exchange stream owns the compact header writeback.
+  (def (complete! d !e :where (DistFastDriver d !e)) ((driver d) (st map) (p Pending)) -> Step !e
+    (let* ((pg (pending-pg p)) (rc (gate st pg nil)) (g (group st pg)))
+      (cond ((not (= rc 0)) (result st rc nil))
+        ((or (not (get g 'pending)) (not (ticket-matches? g p))) (result st -109 nil))
+        (t (let* ((r (group-wait! driver st pg nil))
+                 (r (if (= (step-rc r) 0) (fenced-call! driver (step-state r) 'host-read
+                      (vec (+ (get g 'hbuf) 128) (* (get g 'world) 128))) r)))
+          (if (not (= (step-rc r) 0)) (fail-group! driver (step-state r) pg (step-rc r))
+            (let* ((all (step-value r)) (q (pending-request p))
+                   (v (a/verify all (pending-header p) (get g 'world) (get g 'cap) (not (= (request-op q) 2))))
+                   (status (at v 0)) (s (step-state r))
+                   (s (if (null (at v 2)) s (put-group s pg (adopt (group s pg) (at v 2))))))
+              (cond ((= status 4) (result s -101 (at v 1)))
+                ((not (= status 0)) (fail-group! driver s pg -102))
+                (t (result (put-group s pg (map-merge (group s pg)
+                    (map 'receipt t
+                      'rode (and (pending-inline p) (at v 4)) 'counts (at v 3))))
+                    0 (vec (and (pending-inline p) (at v 4)) (at v 3))))))))))))
+  ;; Typed NCCL static tags implement the real large/header-only and trusted paths.
+  (def- (enqueue! d !e :where (DistFastDriver d !e)) ((driver d) (st map) (pg int) (q Request) (lane bool)) -> Step !e
+    (let* ((g (group st pg)) (op (request-op q))
+           (tag (case op (1 'nccl-allreduce) (2 'nccl-allgather) (3 'nccl-reducescatter)
+                        (4 'nccl-broadcast) (7 'nccl-alltoall) (else 'invalid)))
+           (src (if (and (= op 4) (not (= (get g 'rank) (request-arg q)))) (request-dst q) (request-src q)))
+           (r (fx-call! driver st tag (vec src (request-dst q) (request-n q) (request-dt q)
+                (request-arg q) (get g 'comm) (get g (if lane 'lane 'stream)) (get g 'world) (get g 'rank)))))
+      (if (not (= (step-rc r) 0)) r
+        (result (put-group (step-state r) pg (put g (if lane 'lane-work 'stream-work) t)) 0 (step-value r)))))
+  ;; A verified exchange already admitted peers to the payload collective.
+  (def- (collective! d !e :where (DistFastDriver d !e)) ((driver d) (st map) (pg int) (q Request)) -> Step !e
+    (let ((r (enqueue! driver st pg q nil)))
+      (if (= (step-rc r) 0) r (fail-group! driver (step-state r) pg (step-rc r)))))
+  ;; Fold skipped schedules in their program order, with the exact 32-byte C record.
+  (def- trust-note ((g map) (pf str)) -> map
+    (map-merge g (map 'trust-n (+ (get g 'trust-n) 1)
+      'trust-hash (a/fnv pf 0 32 (if (= (get g 'trust-n) 0) 1469598103934665603 (get g 'trust-hash))))))
+  ;; Refused trusted calls must neither abort peers nor advance the skipped schedule.
+  (def- (trusted-launch! d !e :where (DistFastDriver d !e)) ((driver d) (st map) (pg int) (q Request) (pf str)) -> Step !e
+    (let* ((r (enqueue! driver st pg q nil)) (next (step-state r)) (rc (step-rc r)))
+      (cond ((= rc 0) (result (put-group next pg (trust-note (group next pg) pf)) 0 (step-value r)))
+        ((eq (failure-action 'trusted-submit rc nil) 'refuse-only) r)
+        (t (fail-group! driver next pg rc)))))
+  ;; Trusted enqueue is split from the host join, allowing every rank to enter NCCL first.
+  (def (trusted-submit! d !e :where (DistFastDriver d !e)) ((driver d) (st map) (pg int) (q Request) (forced bool)) -> Step !e
+    (let* ((rc (gate st pg nil))
+           (g (group st pg)))
+      (cond
+        ((not (= rc 0)) (result st rc nil))
+        ((not (and (group-ready? st g) (valid-request? q g))) (result st -100 nil))
+        (t
+         (let ((pf (request-record pg q)))
+           (if (a/trusted? pf (get g 'world) (get g 'active-trust) (get g 'trust-n) forced)
+             (trusted-launch! driver st pg q pf)
+             (result st -110 nil)))))))
+  ;; This module's allgather entry is equal-count; uneven counts remain a verified, untouched result.
+  (def- equal-counts? ((cs vec) (n int) (i i64)) -> bool
+    (or (= i (len cs)) (and (= (at cs i) n) (equal-counts? cs n (+ i 1)))))
+  ;; Only the exact verified request may launch a large-path collective; rejection grants no receipt.
+  (def (verified-submit! d !e :where (DistFastDriver d !e)) ((driver d) (st map) (p Pending)) -> Step !e
+    (let* ((pg (pending-pg p)) (rc (gate st pg nil)) (g (group st pg)))
+      (cond ((not (= rc 0)) (result st rc nil))
+        ((or (not (get g 'receipt)) (not (ticket-matches? g p))) (result st -109 nil))
+        ((get g 'rode) (result (put-group st pg (put g 'receipt nil)) 0 nil))
+        ((and (= (request-op (pending-request p)) 2)
+              (not (equal-counts? (get g 'counts) (request-n (pending-request p)) 0))) (result st -100 nil))
+        (t (collective! driver (put-group st pg (put g 'receipt nil)) pg (pending-request p))))))
+  ;; Blocking waits after payload enqueue abort on failure just like the checked exchange.
+  (def- (join-result! d !e :where (DistFastDriver d !e)) ((driver d) (st map) (pg int) (q Request)) -> Step !e
+    (let ((r (group-wait! driver st pg nil)))
+      (if (= (step-rc r) 0) (result (step-state r) 0 (request-hout q))
+        (fail-group! driver (step-state r) pg (step-rc r)))))
+  ;; An invalid local request cannot use trust, but must still join the checked exchange.
+  (def (run! d !e :where (DistFastDriver d !e)) ((driver d) (st map) (pg int) (q Request) (forced bool)) -> Step !e
+    (let* ((rc (gate st pg nil)) (g (group st pg)))
+      (cond
+        ((not (= rc 0)) (result st rc nil))
+        ((not (group-ready? st g)) (result st -100 nil))
+        (t (let ((pf (if (valid-request? q g) (request-record pg q) nil)))
+          (if (and pf (a/trusted? pf (get g 'world) (get g 'active-trust) (get g 'trust-n) forced))
+            (chain (launched (trusted-launch! driver st pg q pf))
+              (join-result! driver st pg q))
+            (chain (p (submit! driver st pg q))
+              (chain (v (complete! driver st p))
+                (chain (launched (verified-submit! driver st p))
+                  (if (at v 0) (result st 0 (request-hout q)) (join-result! driver st pg q)))))))))))
+  ;; Async records retain their totals across lane audits until a verified exchange covers them.
+  (def- audit-note ((g map) (r str)) -> map
+    (map-merge g (map 'audit-n (+ (get g 'audit-n) 1)
+      'audit-hash (a/fnv r 0 32 (if (= (get g 'audit-n) 0) 1469598103934665603 (get g 'audit-hash)))
+      'lane-cnt (+ (get g 'lane-cnt) 1))))
+  ;; Stage, 128-byte allgather, sticky device verdict: no host sync at enqueue time.
+  (def- (lane-submit! d !e :where (DistFastDriver d !e)) ((driver d) (st map) (pg int) (h str)) -> Step !e
+    (let* ((g (group st pg)) (s (get g 'lane)) (db (get g 'adbuf))
+           (stage (fx-call! driver st 'launch (vec (at (get st 'functions) 5) 1 1 32 s
+                (apply vec (append (list db 0 0) (a/words h 120 nil))))))
+           (r (if (= (step-rc stage) 0) (fx-call! driver (step-state stage) 'allgather-bytes
+                (vec db (+ db 128) 128 (get g 'comm) s (get g 'world) (get g 'rank))) stage))
+           (r (if (= (step-rc r) 0) (fx-call! driver (step-state r) 'launch
+                (vec (at (get st 'functions) 7) 1 1 256 s
+                  (vec (+ db 128) (get g 'world) (get g 'rank) (get g 'vddev) (get g 'lane-gen) (get g 'lane-k)))) r)))
+      (cond ((= (step-rc r) 0)
+             (result (put-group (step-state r) pg (map-merge g (map 'lane-k (+ (get g 'lane-k) 1) 'lane-cnt 0 'lane-work t))) 0 nil))
+        ((eq (failure-action 'async (step-rc r) (= (step-rc stage) 0)) 'refuse-only) r)
+        (t (fail-group! driver (step-state r) pg (step-rc r))))))
+  ;; A nonrepresentable lane header must abort before passing any words to the driver.
+  (def- (lane-audit! d !e :where (DistFastDriver d !e)) ((driver d) (st map) (pg int)) -> Step !e
+    (match (a/lane-header pg (group st pg))
+      ((: h str) (lane-submit! driver st pg h))
+      (_ (fail-group! driver st pg -100))))
+  ;; Fold only locally accepted async requests, then audit ahead of the interval-th collective.
+  (def (async! d !e :where (DistFastDriver d !e)) ((driver d) (st map) (pg int) (q Request) (layout int)) -> Step !e
+    (let* ((rc (gate st pg nil)) (g (group st pg)))
+      (cond ((not (= rc 0)) (result st rc nil))
+        ((not (and (group-ready? st g) (valid-request? q g))) (result st -100 nil))
+        (t (chain (ready (prepare! driver st pg))
+          (let* ((orig (group st pg)) (rec (a/audit-record pg (+ 256 (request-op q)) (request-n q)
+                    (request-dt q) (request-arg q) layout)) (g (audit-note orig rec))
+                 (every (get g 'lane-period)) (audit (and (> every 0) (>= (get g 'lane-cnt) every)))
+                 (st (put-group st pg g))
+                 (a (if audit (lane-audit! driver st pg) (result st 0 nil)))
+                 (r (if (= (step-rc a) 0) (enqueue! driver (step-state a) pg q t) a))
+                 (next (step-state r)) (rc (step-rc r)))
+            (cond ((= rc 0) r)
+              ((get (group next pg) 'dead) r)
+              ((eq (failure-action 'async rc (and audit (= (step-rc a) 0))) 'refuse-only)
+               (result (put-group next pg orig) rc nil))
+              (t (fail-group! driver next pg rc)))))))))
+  ;; Sticky lane verdict applies only to the owning generation and a nonzero mismatch rank.
+  (def- bad-verdict? ((v str) (g map)) -> bool
+    (let ((tag (bytes-u64-at v 0)))
+      (and (= (/ tag 4294967296) (get g 'lane-gen)) (> (mod tag 4294967296) 0))))
+  ;; Inspect this group's sticky lane verdict after joining its lane and compute stream.
+  (def (lane-sync! d !e :where (DistFastDriver d !e)) ((driver d) (st map) (pg int)) -> Step !e
+    (let* ((rc (gate st pg nil)) (g (group st pg)))
+      (if (not (= rc 0)) (result st rc nil)
+        (let* ((r (group-wait! driver st pg t))
+               (r (if (and (= (step-rc r) 0) (> (get g 'lane-k) 0))
+                    (fenced-call! driver (step-state r) 'host-read (vec (get g 'vdhost) 64)) r)))
+          (cond ((eq (failure-action 'lane-sync (step-rc r) t) 'refuse-only)
+                 (result (put-group (step-state r) pg g) (step-rc r) nil))
+            ((not (= (step-rc r) 0)) (fail-group! driver (step-state r) pg (step-rc r)))
+            ((and (> (get g 'lane-k) 0) (bad-verdict? (step-value r) g)) (fail-group! driver (step-state r) pg -102))
+            (t (result (step-state r) 0 nil)))))))
+  ;; A stream fence is enough to clear its submission watermark even on a close retry.
+  (def- clear-work ((st map) (ids list) (h int)) -> map
+    (if (null ids) st
+      (let* ((pg (car ids)) (g (group st pg))
+             (g (if (= h (get g 'stream)) (put g 'stream-work nil) g))
+             (g (if (= h (get g 'lane)) (put g 'lane-work nil) g)))
+        (clear-work (put-group st pg g) (cdr ids) h))))
+  ;; A failed fence can be waiting on another stream; collect every unfinished communicator.
+  (def- work-owners ((st map) (ids list)) -> list
+    (if (null ids) nil
+      (let* ((pg (car ids)) (g (group st pg)) (rest (work-owners st (cdr ids))))
+        (if (and (handle? (get g 'comm)) (or (get g 'stream-work) (get g 'lane-work) (get g 'pending)))
+          (cons pg rest) rest))))
+  ;; Abort before retrying the failing fence; never attempt to destroy a consumed handle.
+  (def- (abort-owners! d !e :where (DistFastDriver d !e)) ((driver d) (st map) (ids list)) -> map !e
+    (if (or (null ids) (not (= (get st 'cause) 0))) st
+      (abort-owners! driver (abort-group! driver st (car ids)) (cdr ids))))
+  ;; At most two bounded waits per stream. If recovery cannot fence DMA, retain the ledger.
+  (def- (teardown-drain! d !e :where (DistFastDriver d !e)) ((driver d) (st map) (ss list) (ids list)) -> Step !e
+    (if (null ss) (result st 0 nil)
+      (let* ((h (car ss)) (r (wait! driver st h)) (s (step-state r)) (rc (step-rc r)))
+        (cond ((= rc 0) (teardown-drain! driver (clear-work s ids h) (cdr ss) ids))
+          ((not (= (get s 'cause) 0)) r)
+          (t (let* ((owners (work-owners s ids)) (action (failure-action 'teardown rc (not (null owners)))))
+            (cond ((eq action 'refuse-only) r)
+              ((eq action 'abort-this-group)
+               (let* ((s (put s 'close-verdict (or (get s 'close-verdict) rc)))
+                      (s (abort-owners! driver s owners)))
+                 (if (not (= (get s 'cause) 0)) (result s rc nil)
+                   (let ((retry (wait! driver s h)))
+                     (if (= (step-rc retry) 0)
+                       (teardown-drain! driver (clear-work (step-state retry) ids h) (cdr ss) ids)
+                       (result (step-state retry) rc nil))))))
+              (t (result (if (= rc -600) s (poison s rc)) rc nil)))))))))
+  ;; Destructors stop on the first error; a fatal error skips every later driver call.
+  (def- (release! d !e :where (DistFastDriver d !e)) ((driver d) (st map) (rs list)) -> Step !e
+    (if (null rs) (result (put st 'resources nil) 0 nil)
+      (let* ((r (fenced-call! driver st (at (car rs) 0) (vec (at (car rs) 1)))) (next (step-state r)))
+        (if (= (step-rc r) 0) (release! driver (put next 'resources (cdr rs)) (cdr rs)) r))))
+  ;; Session teardown closes every owned communicator before unloading the shared kernel module.
+  (def- (close-groups! d !e :where (DistFastDriver d !e)) ((driver d) (st map) (ids list)) -> Step !e
+    (if (null ids) (result st 0 nil)
+      (let* ((id (car ids)) (g (group st id)) (comm (get g 'comm)))
+        (if (= comm 0) (close-groups! driver st (cdr ids))
+          (chain (closed (fenced-call! driver st 'comm-destroy (vec comm)))
+            (close-groups! driver (put-group st id (map-merge g (map 'comm 0 'dead t))) (cdr ids)))))))
+  ;; Surface a pending mismatch, but skip groups whose communicator has already been released.
+  (def- (teardown-check! d !e :where (DistFastDriver d !e)) ((driver d) (st map) (ids list)) -> Step !e
+    (if (null ids) (result st 0 nil)
+      (let ((g (group st (car ids))))
+        (cond
+          ((= (get g 'comm) 0) (teardown-check! driver st (cdr ids)))
+          ((get g 'pending) (result st 0 -102))
+          ((= (get g 'lane-k) 0) (teardown-check! driver st (cdr ids)))
+          (t (chain (v (fenced-call! driver st 'host-read (vec (get g 'vdhost) 64)))
+            (if (bad-verdict? v g) (result st 0 -102) (teardown-check! driver st (cdr ids)))))))))
+  ;; A refusal leaves the session retryable; no resource is freed before all communicators close.
+  (def (teardown! d !e :where (DistFastDriver d !e)) ((driver d) (st map) (pg int)) -> Step !e
+    (let ((rc (gate st pg t)) (ids (map-keys (get st 'groups))))
+      (if (not (= rc 0)) (result st rc nil)
+        (chain (joined (teardown-drain! driver st (get st 'streams) ids))
+          (chain (verdict (if (get st 'close-verdict) (result st 0 (get st 'close-verdict)) (teardown-check! driver st ids)))
+            (chain (destroyed (close-groups! driver (put st 'close-verdict verdict) ids))
+              (chain (released (release! driver st (get st 'resources)))
+                (result (map-merge st (map 'closed t 'module 0 'functions (vec))) (or verdict 0) nil))))))))
+  ;; Parse only after the session/group gate. Invalid tokens still cause a checked rejection.
+  ;; Tokens are seq n dtype arg src dst input-handle output-handle, all exact decimals.
+  (def (dispatch! d !e :where (DistFastDriver d !e)) ((driver d) (st map) (pg int) (verb str) (tokens list)) -> Step !e
+    (let ((rc (gate st pg nil)))
+      (if (not (= rc 0)) (result st rc nil)
+        (let ((op (case verb ("ALLREDUCE" 1) ("ALLGATHER" 2) ("REDUCESCATTER" 3) ("BROADCAST" 4) ("ALLTOALL" 7) (else -1))))
+          (if (not (= (length tokens) 8))
+            (run! driver st pg (make-Request -1 0 0 0 0 0 0 0 0) t)
+            (let* ((vs (parse-tokens tokens nil)) (bad (member nil vs))
+                   (q (if bad (make-Request -1 0 0 0 0 0 0 0 0)
+                        (make-Request op (nth 0 vs) (nth 1 vs) (nth 2 vs) (nth 3 vs)
+                          (nth 4 vs) (nth 5 vs) (nth 6 vs) (nth 7 vs)))))
+              (run! driver st pg q t)))))))
+  ;; Parse each field without storing a parser callback.
+  (def- parse-tokens ((xs list) (acc list)) -> list
+    (if (null xs) (reverse acc) (parse-tokens (cdr xs) (cons (parse-decimal (car xs)) acc))))
+  ;; Bounded decimal conversion rejects malformed or oversized tokens without narrowing handles.
+  (def- parse-decimal ((s str)) -> any
+    (if (or (= (len s) 0) (> (len s) 21)) nil (text/parse-int-strict s))))
