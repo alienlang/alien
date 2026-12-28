@@ -1,0 +1,28 @@
+;;; tests/media/webp_vp8_enc/roundtrip_mods/formats_and_drift_chunked.aln -- Flat and chunked parity.
+
+(module webp_vp8_enc.roundtrip_mods.formats_and_drift_chunked
+  (export test-chunked-parity)
+  (import result :as res)
+  (import image :as img)
+  (import webp_vp8_enc :as enc)
+  (import webp_vp8_enc.images :only (chk make-synth-rgb))
+
+  ;; Verifies chunked vs flat Image produces bit-for-bit identical VP8 WebP bytes across mid-MCU chunk splits.
+  (def test-chunked-parity () -> i64
+    (let* ((flat (make-synth-rgb 31 25))
+           (fb (img/image-bytes flat))
+           (rb (fx* 31 3))
+           (c0 (u8-vec-copy (u8-vec-make (fx* 7 rb) 0) 0 fb 0 (fx* 7 rb)))
+           (c1 (u8-vec-copy (u8-vec-make (fx* 7 rb) 0) 0 fb (fx* 7 rb) (fx* 7 rb)))
+           (c2 (u8-vec-copy (u8-vec-make (fx* 7 rb) 0) 0 fb (fx* 14 rb) (fx* 7 rb)))
+           (c3 (u8-vec-copy (u8-vec-make (fx* 4 rb) 0) 0 fb (fx* 21 rb) (fx* 4 rb))))
+      (match (img/image-make-chunked 31 25 3 8 'rgb (vec c0 c1 c2 c3) 7)
+        ((res/Err _) 1)
+        ((res/Ok chunked)
+         (match (enc/webp-encode-vp8 flat 75)
+           ((res/Err _) 1)
+           ((res/Ok bs1)
+            (match (enc/webp-encode-vp8 chunked 75)
+              ((res/Err _) 1)
+              ((res/Ok bs2) (chk (equal bs1 bs2))))))))))
+)

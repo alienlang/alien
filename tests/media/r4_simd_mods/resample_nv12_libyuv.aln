@@ -1,0 +1,65 @@
+;;; tests/media/r4_simd_mods/resample_nv12_libyuv.aln -- NV12 and NV21 rows against scalar BT.601.
+
+(module r4_simd_mods.resample_nv12_libyuv
+  (import media_simd_helpers :as simd)
+  (import r4_simd_mods.support :only (chk chk-err))
+  (import r4_simd_mods.resample_nv12_rgba32 :only (chk-rgba32-widths))
+  (export test-m4a-rgba32-nv12)
+
+  ;; Verify one NV12/NV21 libyuv BT.601 multi-row result against exact scalar formula.
+  (def- chk-nv12-libyuv-px ((dst u8-vec) (doff i64) (ybuf u8-vec) (yoff i64) (uvbuf u8-vec) (uvoff i64)
+                            (w i64) (nr i64) (swap bool) (r i64) (x i64)) -> i64
+    (cond
+      ((fx>= r nr) 0)
+      ((fx>= x w) (chk-nv12-libyuv-px dst doff ybuf yoff uvbuf uvoff w nr swap (fx+ r 1) 0))
+      (t
+       (let* ((cw2 (fxand (fx+ w 1) -2))
+              (yv (u8-vec-ref ybuf (fx+ yoff (fx+ (fx* r w) x))))
+              (co (fx+ uvoff (fx+ (fx* (fxshr r 1) cw2) (fxand x -2))))
+              (b0 (u8-vec-ref uvbuf co))
+              (b1 (u8-vec-ref uvbuf (fx+ co 1)))
+              (u (if swap b1 b0))
+              (vv (if swap b0 b1))
+              (y1 (fx- (fxshr (fx* (fx* yv 257) 18997) 16) 1160))
+              (ui (fx- u 128))
+              (vi (fx- vv 128))
+              (r0 (fxshr (fx+ y1 (fx* vi 102)) 6))
+              (g0 (fxshr (fx- y1 (fx+ (fx* ui 25) (fx* vi 52))) 6))
+              (b0c (fxshr (fx+ y1 (fxshl ui 7)) 6))
+              (rc (cond ((fx< r0 0) 0) ((fx> r0 255) 255) (t r0)))
+              (gc (cond ((fx< g0 0) 0) ((fx> g0 255) 255) (t g0)))
+              (bc (cond ((fx< b0c 0) 0) ((fx> b0c 255) 255) (t b0c)))
+              (exp (fxor rc (fxor (fxshl gc 8) (fxor (fxshl bc 16) 4278190080))))
+              (got (u8-vec-u32-at dst (fx+ doff (fxshl (fx+ (fx* r w) x) 2)))))
+         (chk (fx= got exp) (cat "nv12 libyuv r=" (str r) " x=" (str x)))
+         (chk-nv12-libyuv-px dst doff ybuf yoff uvbuf uvoff w nr swap r (fx+ x 1))))))
+
+  ;; Test 9: Wave M4A 32 px/iter RGBA-gray AVX2 fast path + flt=10 bpp=13 NV12/NV21 YuvLibyuvBt601 single/multi-row + traps.
+  (def test-m4a-rgba32-nv12 () -> str (!try)
+    (let* ((gdig (chk-rgba32-widths (list 1 15 16 17 31 32 33 47 48 49 64 65 97) ""))
+           (y64 (simd/make-rand-u8 256 2201))
+           (uv64 (simd/make-rand-u8 128 2202))
+           (o-nv12-1 (u8-vec-png-unfilter-row 10 13 (u8-vec-make 264 0) 4 y64 3 uv64 2 (fxor 64 (fxshl 4 16))))
+           (o-nv21-4 (u8-vec-png-unfilter-row 10 13 (u8-vec-make 1024 0) 0 y64 0 uv64 0
+                                              (fxor 64 (fxor (fxshl 6 16) (fxshl 4 19)))))
+           (o-nv12-3 (u8-vec-png-unfilter-row 10 13 (u8-vec-make 400 0) 4 y64 1 uv64 1
+                                              (fxor 32 (fxor (fxshl 4 16) (fxshl 3 19)))))
+           (o-nv21-odd (u8-vec-png-unfilter-row 10 13 (u8-vec-make 400 0) 0 y64 0 uv64 0
+                                                (fxor 33 (fxor (fxshl 6 16) (fxshl 3 19)))))
+           ;; Shared/aliasing immutability: dst == raw must clone and leave original untouched.
+           (sh-buf (simd/make-rand-u8 256 2203))
+           (sh-orig (simd/u8->str sh-buf))
+           (sh-out (u8-vec-png-unfilter-row 10 13 sh-buf 0 sh-buf 0 uv64 0 (fxor 32 (fxshl 4 16)))))
+      (chk-nv12-libyuv-px o-nv12-1 4 y64 3 uv64 2 64 1 nil 0 0)
+      (chk-nv12-libyuv-px o-nv21-4 0 y64 0 uv64 0 64 4 t 0 0)
+      (chk-nv12-libyuv-px o-nv12-3 4 y64 1 uv64 1 32 3 nil 0 0)
+      (chk-nv12-libyuv-px o-nv21-odd 0 y64 0 uv64 0 33 3 t 0 0)
+      (chk-nv12-libyuv-px sh-out 0 sh-buf 0 uv64 0 32 1 nil 0 0)
+      (chk (equal (simd/u8->str sh-buf) sh-orig) "nv12 alias immutability")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 10 13 (u8-vec-make 128 0) 0 y64 0 uv64 0 (fxor 32 (fxshl 5 16)))) "nv12 subm=5")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 10 13 (u8-vec-make 128 0) 0 y64 0 uv64 0 (fxor 32 (fxshl 7 16)))) "nv12 subm=7")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 10 13 (u8-vec-make 128 0) 0 y64 0 uv64 0 (fxor 32 (fxshl 0 16)))) "nv12 subm=0")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 10 13 (u8-vec-make 127 0) 0 y64 0 uv64 0 (fxor 32 (fxshl 4 16)))) "nv12 short dst")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 10 13 (u8-vec-make 128 0) 0 y64 0 (u8-vec-make 31 0) 0 (fxor 32 (fxshl 4 16)))) "nv12 short uv")
+      (sha256 (cat gdig (simd/u8->str o-nv12-1) (simd/u8->str o-nv21-4) (simd/u8->str o-nv12-3) (simd/u8->str o-nv21-odd) (simd/u8->str sh-out)))))
+)

@@ -1494,7 +1494,19 @@
       "tests/stdlib/media/gif_webp/vp8l_fast_mods/partials_anim.aln"
       "tests/stdlib/media/gif_webp/vp8l_fast_mods/partials_copy_tile.aln"
       "tests/stdlib/media/gif_webp/vp8l_fast_mods/preset0_fixtures.aln"
-      "tests/stdlib/media/gif_webp/vp8l_fast_mods/preset0_guards.aln"))
+      "tests/stdlib/media/gif_webp/vp8l_fast_mods/preset0_guards.aln"
+      "tests/game/bench_runner/bridge_mods/javascript.aln"
+      "tests/game/bench_runner/bridge_mods/numbers.aln"
+      "tests/media/r4_simd_mods/resample_nv12_libyuv.aln"
+      "tests/media/r4_simd_mods/resample_nv12_passes.aln"
+      "tests/media/r4_simd_mods/resample_nv12_rgba32.aln"
+      "tests/media/tile_suite/fixtures_mods/bytes.aln"
+      "tests/media/tile_suite/fixtures_mods/jpeg_builder.aln"
+      "tests/media/tile_suite/fixtures_mods/jpeg_entropy.aln"
+      "tests/media/tile_suite/fixtures_mods/roi_oracle.aln"
+      "tests/media/webp_vp8_enc/roundtrip_mods/formats_and_drift_chunked.aln"
+      "tests/media/webp_vp8_enc/roundtrip_mods/formats_and_drift_formats.aln"
+      "tests/media/webp_vp8_enc/roundtrip_mods/formats_and_drift_prefilter.aln"))
 
 
   ;; Native auxiliary staged core modules and tests for formatter check.

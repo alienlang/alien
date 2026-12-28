@@ -1,0 +1,55 @@
+;;; tests/media/tile_suite/fixtures_mods/jpeg_builder.aln -- Synthetic JPEG files with custom headers.
+
+(module tile_suite.fixtures_mods.jpeg_builder
+  (export tiny-dht-payload flat-dqt build-custom-jpeg)
+  (import tile.helpers :only (repeat-byte))
+  (import tile_suite.fixtures_mods.bytes :only (u16be jpg-seg))
+
+  ;; Synthetic JPEG fixtures
+
+  ;; Minimal 1-bit Huffman table: code 0 (len 1) -> sym 0, code 10 (len 2) -> sym 1, code 110 (len 3) -> sym 2.
+  (def tiny-dht-payload ((tc i64) (th i64)) -> str
+    (cat (bytes-byte (fxor (fxshl tc 4) th))
+         (bytes-byte 1) (bytes-byte 1) (bytes-byte 1) (repeat-byte 0 13)
+         (bytes-byte 0) (bytes-byte 1) (bytes-byte 2)))
+
+  ;; Builds a 64-entry all-16 DQT payload for table id tq.
+  (def flat-dqt ((tq i64) (qval i64)) -> str
+    (cat (bytes-byte tq) (repeat-byte qval 64)))
+
+  ;; Serializes SOF component descriptors into a flat string.
+  (def- enc-sof-comps ((cs (list (vec i64))) (acc (list str))) -> str
+    (if (null cs)
+      (bytes-concat (reverse acc))
+      (let ((c (car cs)))
+        (enc-sof-comps (cdr cs)
+                       (cons (cat (bytes-byte (vec-ref c 0))
+                                  (bytes-byte (fxor (fxshl (vec-ref c 1) 4) (vec-ref c 2)))
+                                  (bytes-byte (vec-ref c 3)))
+                             acc)))))
+
+  ;; Serializes SOS component selectors (table 0/0) into a flat string.
+  (def- enc-sos-comps ((cs (list (vec i64))) (acc (list str))) -> str
+    (if (null cs)
+      (bytes-concat (reverse acc))
+      (enc-sos-comps (cdr cs) (cons (cat (bytes-byte (vec-ref (car cs) 0)) (bytes-byte 0)) acc))))
+
+  ;; Builds a complete minimal JPEG with custom SOF marker, comps ((id h v qt)...), DRI, Adobe APP14, and entropy bytes.
+  (def build-custom-jpeg ((sof-mk i64) (w i64) (h i64) (comps (list (vec i64)))
+                           (dri i64) (dht-before-sof bool) (adobe-tf i64) (entropy str)
+                           (trailing str)) -> str
+    (let* ((dqt (jpg-seg 219 (flat-dqt 0 8)))
+           (dht (jpg-seg 196 (cat (tiny-dht-payload 0 0) (tiny-dht-payload 1 0))))
+           (nf (length comps))
+           (sof-comps (enc-sof-comps comps nil))
+           (sof (jpg-seg sof-mk (cat (bytes-byte 8) (u16be h) (u16be w) (bytes-byte nf) sof-comps)))
+           (dri-seg (if (fx> dri 0) (jpg-seg 221 (u16be dri)) ""))
+           (app14 (if (fx>= adobe-tf 0)
+                    (jpg-seg 238 (cat "Adobe" (u16be 100) (u16be 0) (u16be 0) (bytes-byte adobe-tf)))
+                    ""))
+           (sos-comps (enc-sos-comps comps nil))
+           (sos (jpg-seg 218 (cat (bytes-byte nf) sos-comps (bytes-byte 0) (bytes-byte 63) (bytes-byte 0)))))
+      (cat (bytes-byte 255) (bytes-byte 216)
+           app14 dqt
+           (if dht-before-sof (cat dht sof) (cat sof dht))
+           dri-seg sos entropy trailing))))

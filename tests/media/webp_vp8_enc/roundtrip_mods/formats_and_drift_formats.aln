@@ -1,0 +1,96 @@
+;;; tests/media/webp_vp8_enc/roundtrip_mods/formats_and_drift_formats.aln -- Format and CAT checks.
+
+(module webp_vp8_enc.roundtrip_mods.formats_and_drift_formats
+  (export test-formats-and-cat)
+  (import result :as res)
+  (import image :as img)
+  (import webp :as webp)
+  (import webp_vp8_decode :as vd)
+  (import webp_vp8_enc :as enc)
+  (import webp_vp8_enc.images :only (chk make-synth-rgb make-gray-ramp make-cat-stress-loop! make-solid-rgb u8-vec-eq
+          read-u32le))
+  (import webp_vp8_enc.roundtrip_mods.formats_and_drift_chunked :only (test-chunked-parity))
+
+  ;; Encodes im at quality q, decodes via webp/webp-decode, and verifies exact dimensions.
+  (def- roundtrip-dims ((w i64) (h i64) (q i64)) -> i64
+    (let ((im (make-synth-rgb w h)))
+      (match (enc/webp-encode-vp8 im q)
+        ((res/Err _) 1)
+        ((res/Ok bs)
+         (match (webp/webp-decode bs)
+           ((res/Err _) 1)
+           ((res/Ok dec)
+            (chk (and (fx= (img/image-width dec) w) (fx= (img/image-height dec) h)))))))))
+
+  ;; Checks one solid RGB8 primary round-trips with dominant channel >= 200 and non-dominant <= 40.
+  (def- check-rgb-primary ((r i64) (g i64) (b i64)) -> i64
+    (match (enc/webp-encode-vp8 (make-solid-rgb 16 16 r g b) 75)
+      ((res/Err _) 1)
+      ((res/Ok bs)
+       (match (webp/webp-decode bs)
+         ((res/Err _) 1)
+         ((res/Ok dec)
+          (let ((dr (img/image-sample-at dec 8 8 0))
+                (dg (img/image-sample-at dec 8 8 1))
+                (db (img/image-sample-at dec 8 8 2)))
+            (chk (and (if (fx> r 0) (fx>= dr 200) (fx<= dr 40))
+                      (if (fx> g 0) (fx>= dg 200) (fx<= dg 40))
+                      (if (fx> b 0) (fx>= db 200) (fx<= db 40))))))))))
+
+  ;; Verifies Gray8 ramp, RGB8 primaries, Q=100/50/0 size ordering, interior zeros, and CAT1..CAT6 drift=0.
+  (def test-formats-and-cat () -> i64
+    (let* ((f-dims (fx+ (fx+ (roundtrip-dims 1 1 75) (roundtrip-dims 7 5 75))
+                        (fx+ (fx+ (roundtrip-dims 15 17 75) (roundtrip-dims 16 16 75))
+                             (fx+ (fx+ (roundtrip-dims 31 19 75) (roundtrip-dims 64 48 75))
+                                  (fx+ (roundtrip-dims 128 96 75) (roundtrip-dims 256 192 75))))))
+           ;; Explicit RGB8 primaries (255,0,0), (0,255,0), (0,0,255).
+           (f-rgb (fx+ (check-rgb-primary 255 0 0)
+                       (fx+ (check-rgb-primary 0 255 0) (check-rgb-primary 0 0 255))))
+           ;; Gray8 neutral ramp 0..255 at Q=100.
+           (gim (make-gray-ramp 64 32))
+           (f-gray (match (enc/webp-encode-vp8 gim 100)
+                     ((res/Err _) 1)
+                     ((res/Ok gbs)
+                      (match (webp/webp-decode gbs)
+                        ((res/Err _) 1)
+                        ((res/Ok gdec)
+                         (let ((r (img/image-sample-at gdec 32 16 0))
+                               (g (img/image-sample-at gdec 32 16 1))
+                               (b (img/image-sample-at gdec 32 16 2)))
+                           (chk (and (fx= (img/image-width gdec) 64)
+                                     (fx<= (let ((d (fx- r g))) (if (fx< d 0) (fx- 0 d) d)) 2)
+                                     (fx<= (let ((d (fx- g b))) (if (fx< d 0) (fx- 0 d) d)) 2)))))))))
+           ;; Q=100 >= Q=50 >= Q=0 byte sizes on 64x48 texture.
+           (tim (make-synth-rgb 64 48))
+           (f-qord (match (enc/webp-encode-vp8 tim 100)
+                     ((res/Err _) 1)
+                     ((res/Ok b100)
+                      (match (enc/webp-encode-vp8 tim 50)
+                        ((res/Err _) 1)
+                        ((res/Ok b50)
+                         (match (enc/webp-encode-vp8 tim 0)
+                           ((res/Err _) 1)
+                           ((res/Ok b0)
+                            (fx+ (chk (fx>= (len b100) (len b50)))
+                                 (chk (fx>= (len b50) (len b0)))))))))))
+           ;; Stepped-amplitude interior-zero & CAT1..CAT6 stress at Q=100, filter_strength=0 -> 0-diff pre-filter YUV.
+           (cbuf (make-cat-stress-loop! 32 32 0 0 (u8-vec-make (fx* (fx* 32 32) 3) 0)))
+           (f-cat (match (img/image-make 32 32 3 8 cbuf)
+                    ((res/Err _) 1)
+                    ((res/Ok cim)
+                     (let ((opts (enc/vp8encopts-with-filter-strength
+                                   (enc/vp8encopts-with-quality (enc/vp8-enc-default-opts) 100) 0)))
+                       (match (enc/webp-encode-vp8-with-prefilter-yuv cim opts)
+                         ((res/Err _) 1)
+                         ((res/Ok tup)
+                          (let* ((bs (vec-ref tup 0))
+                                 (ey (vec-ref tup 1)) (eu (vec-ref tup 2)) (ev (vec-ref tup 3))
+                                 (vsz (read-u32le bs 16)))
+                            (match (vd/vp8-decode-yuv-limits bs 20 (fx+ 20 vsz) 32 32 65536 4194304)
+                              ((res/Err _) 1)
+                              ((res/Ok dy)
+                               (fx+ (chk (u8-vec-eq ey (vd/vp8yuv-y dy) 0 (u8-vec-len ey)))
+                                    (fx+ (chk (u8-vec-eq eu (vd/vp8yuv-u dy) 0 (u8-vec-len eu)))
+                                         (chk (u8-vec-eq ev (vd/vp8yuv-v dy) 0 (u8-vec-len ev)))))))))))))))
+      (fx+ (fx+ f-dims f-rgb) (fx+ f-gray (fx+ f-qord (fx+ f-cat (test-chunked-parity)))))))
+)
