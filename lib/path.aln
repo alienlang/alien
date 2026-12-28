@@ -40,14 +40,14 @@
   (def has-nul-p ((s str)) -> bool
     (has-nul-loop s 0 (len s)))
 
-  ;; Compares s[i..i+rem) against prefix[i..i+rem) 8 bytes per step without allocating.
+  ;; Compares s and prefix over [i, i+rem) 8 bytes per step; past byte 8, a short tail rereads matched bytes as one word.
   (def- prefix-eq ((s str) (i i64) (prefix str) (rem i64)) -> bool
     (cond
       ((fx>= rem 8)
        (if (u64= (bytes-u64-at s i) (bytes-u64-at prefix i))
-         (prefix-eq s (fx+ i 8) prefix (fx- rem 8))
-         nil))
+         (prefix-eq s (fx+ i 8) prefix (fx- rem 8)) nil))
       ((fx<= rem 0) t)
+      ((fx>= (fx+ i rem) 8) (prefix-eq s (fx- (fx+ i rem) 8) prefix 8))
       ((fx= (char-code-at s i) (char-code-at prefix i))
        (prefix-eq s (fx+ i 1) prefix (fx- rem 1)))
       (t nil)))
@@ -194,11 +194,11 @@
     (let ((n (len p)))
       (if (fx= n 0)
         "."
-        (let ((is-abs (fx= (char-code-at p 0) 47)))
+        (let* ((c (char-code-at p 0)) (is-abs (fx= c 47)))
           (if (cond
+                ((and (fx>= n 9) (not (fx= c 46))) (clean-long-p p n))
                 (is-abs (or (fx= n 1) (clean-segs-p p 1 n nil)))
-                ((and (fx= n 1) (fx= (char-code-at p 0) 46)) t)
-                (t (clean-segs-p p 0 n t)))
+                (t (or (fx= n 1) (clean-segs-p p 0 n t))))
             p
             (render-spans p is-abs (norm-spans p (if is-abs 1 0) n is-abs nil)))))))
 
@@ -266,14 +266,16 @@
          (cons nil "path contains NUL byte"))
         (t
          (let* ((ws (normalize-lexical ws-stripped))
-                (is-abs (fx= (char-code-at raw-path 0) 47)))
+                (c (char-code-at raw-path 0))
+                (is-abs (fx= c 47)))
            (cond
-             ((and (not is-abs) (clean-segs-p raw-path 0 n nil))
+             ((and (not is-abs)
+                   (if (and (fx>= n 9) (not (fx= c 46))) (clean-long-p raw-path n) (clean-segs-p raw-path 0 n nil)))
               (cons t (cond
                         ((equal ws "/") (cat "/" raw-path))
                         ((equal ws ".") raw-path)
                         (t (cat ws "/" raw-path)))))
-             ((and (not is-abs) (fx= n 1) (fx= (char-code-at raw-path 0) 46))
+             ((and (fx= n 1) (fx= c 46))
               (cons t ws))
              (t
               (let ((norm (if is-abs
@@ -287,4 +289,28 @@
                   ((and is-abs (not (equal raw-path ws)) (not (starts-with-dir-p raw-path ws)))
                    (cons nil (cat "path outside workspace: " raw-path)))
                   (t
-                   (cons nil (cat "path escapes workspace: " raw-path)))))))))))))
+                   (cons nil (cat "path escapes workspace: " raw-path))))))))))))
+
+  ;; Start of the first segment in p[i+1..n), n >= 9, that is empty or begins with '.', or -1. Words without '/' cost
+  ;; one load. '.' and '/' differ only in bit 0, so one more load finds a '/' followed by either. The tail rereads 9 bytes.
+  (def- suspect-seg ((p str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx< (fx+ i 8) n)
+       (let ((x (u64-xor (bytes-u64-at p i) 3399988123389603631)))
+         (if (u64= (u64-and (u64-and (u64- x 72340172838076673) (u64-not x)) 9259542123273814144) 0)
+           (suspect-seg p (fx+ i 8) n)
+           (let* ((z (u64-or x (u64-xor (u64-or (bytes-u64-at p (fx+ i 1)) 72340172838076673) 3399988123389603631)))
+                  (m (u64-and (u64-and (u64- z 72340172838076673) (u64-not z)) 9259542123273814144)))
+             (if (u64= m 0)
+               (suspect-seg p (fx+ i 8) n)
+               (fx+ i (fx+ 1 (fxshr (i64-ctz m) 3))))))))
+      ((fx>= (fx+ i 1) n) -1)
+      (t (suspect-seg p (fx- n 9) n))))
+
+  ;; True when p (n >= 9 bytes, not starting with '.') is already canonical after one optional leading '/'.
+  ;; Segment checks start at the first suspect segment, so ordinary paths need no segment walk.
+  (def- clean-long-p ((p str) (n i64)) -> bool
+    (let ((k (suspect-seg p 0 n)))
+      (if (fx< k 0)
+        (not (fx= (char-code-at p (fx- n 1)) 47))
+        (clean-segs-p p k n nil)))))
