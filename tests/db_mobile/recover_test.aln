@@ -105,6 +105,16 @@
          ((sb !strbuf) (strbuf-push-u32! (strbuf-push-str! (strbuf-new n) (sub b 0 (fx- n 4))) crc)))
     (strbuf-to-str sb)))
 
+;; Replace the opcode byte on a valid frame and reseal both salted CRCs, bypassing encoder opcode validation.
+(def- with-frame-opcode ((frame str) (salt str) (op i64)) -> str
+  (let* ((head (set-b (sub frame 0 16) 4 op))
+         (payload (sub frame 20 (fx- (len frame) 4)))
+         (hcrc (crc32c-str (crc32c-str 0 salt 0 (len salt)) head 0 (len head)))
+         (fcrc (crc32c-str hcrc payload 0 (len payload)))
+         ((sb !strbuf) (strbuf-push-str! (strbuf-new (len frame)) head))
+         ((msg !strbuf) (strbuf-push-str! (strbuf-push-u32! sb hcrc) payload)))
+    (strbuf-to-str (strbuf-push-u32! msg fcrc))))
+
 ;; Group 1: all 12 RecErr codes/messages, u60-to-dec, parse-log-seq, parse-seg-ckpt-id, ADMG v1 genesis payload.
 (def- g-basics () -> bool
   (let* ((gp (rc/make-genesisparams 2 2 4194304 987654321 "ADSC-V1-SCHEMA"))
@@ -208,6 +218,12 @@
          (let ((f (ok-lg (lg/adml-frame-encode "SALT0007" 5 21 ""))))
            (and (err= (rc/check-higher-unlisted-log (cat h-hdr "XYZ" f) 7) 6)
                 (err= (rc/check-higher-unlisted-log (cat h-hdr "\x00\x00\x00\x00" f) 7) 6)))
+         ;; A complete frame with either out-of-range opcode must not count as a valid higher-log frame.
+         (let ((frame (sub h-valid (lg/ADML-HEADER-BYTES) (len h-valid))))
+           (and (equal (with-frame-opcode frame "SALT0007" (lg/ADML-OP-WRITE)) frame)
+                (all-of (list 0 6)
+                  (lambda (op)
+                    (err= (rc/check-higher-unlisted-log (cat h-hdr (with-frame-opcode frame "SALT0007" op)) 7) 0)))))
          (all-of (list (cons h-empty (cons 0 1)) (cons h-empty (cons 7 0)) (cons h-hdr (cons 7 0))
                        (cons h-torn (cons 7 0)) (cons h-valid (cons 7 6)) (cons h-zero-eof (cons 7 6))
                        (cons h-hidden (cons 7 6)) (cons h-bad-magic (cons 7 6)) (cons h-bad-hcrc (cons 7 6))
@@ -421,5 +437,33 @@
                 (err= (rc/build-open-end-manifest 0 m-gmax rep-lo 1 2 "NEWSALT2") 11)
                 (err= (rc/build-open-end-manifest 0 m-fr20 rep-lo 1 2 "NEWSALT2") 11))))))
 
+;; Group 5: non-ROWS ADMS v1 recovery must check each CRC independently and enforce the declared payload length.
+(def- g-non-rows-v1-integrity () -> bool
+  (let* ((gb (mk-genesis-seg 2 2 1048576 1)) (name "genesis.adms") (kind (sg/SEG-KIND-GENESIS))
+         (gs (seg-entry kind name gb 0 0 0)) (trailer (fx- (len gb) (sg/ADMS-TRAILER-BYTES)))
+         (bad-trailer (set-b gb trailer (fxor (char-code-at gb trailer) 1)))
+         (bad-entry (sg/make-segentry kind name (len gb) (fxor (sg/segentry-crc32c gs) 1) 0 0 0))
+         ;; Append a byte outside the declared payload without changing the valid inner genesis data.
+         (bad-length (reseal (cat (sub gb 0 trailer) "x" (sub gb trailer (len gb)))))
+         (verify (lambda ((bytes str) (entry sg/SegEntry))
+                   (rc/verify-segments (manifest 1 (fp32 42) 1 0 0 1 nil (list entry) (list (log-at 1 1 0)))
+                     (put (map) name bytes)))))
+    (and (err= (verify gb gs) 0)
+         (err= (verify bad-trailer gs) 7)
+         (err= (verify gb bad-entry) 7)
+         (err= (verify bad-length (seg-entry kind name bad-length 0 0 0)) 7))))
+
+;; Group 6: rotation obsoletes all old names, but a log with no size contributes zero bytes.
+(def- g-log-sizes () -> bool
+  (let ((logs (list (log-at 1 1 5) (log-at 2 6 10) (log-at 3 11 0)))
+        (sizes (put (put (map) 1 100) 3 300)))
+    (bind (new-logs obs obs-b ret-b new-sizes name header) (rc/split-logs-for-ckpt logs 15 sizes 4 "SALT0004")
+      (and (equal obs (list "log-1.adml" "log-2.adml" "log-3.adml"))
+           (fx= obs-b 400) (fx= ret-b 0)
+           (equal new-logs (list (log-at 4 16 0)))
+           (equal new-sizes (put (map) 4 (lg/ADML-HEADER-BYTES)))
+           (equal name "log-4.adml") (equal header (mk-log 4 "SALT0004" 16 15))))))
+
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
-(def main () -> i64 (run-groups (list g-basics g-select-inspect g-verify-segs g-replay-open-end) 1))
+(def main () -> i64
+  (run-groups (list g-basics g-select-inspect g-verify-segs g-replay-open-end g-non-rows-v1-integrity g-log-sizes) 1))
