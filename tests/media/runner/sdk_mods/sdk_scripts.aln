@@ -3,23 +3,13 @@
 (module runner.sdk_mods.sdk_scripts
   (import sh :as sh)
   (import runner.support :only (timeout-path alien-run terminal-record show count-skips))
-  (export sdk-scripts-check)
+  (export sdk-script-check)
 
   ;; Runs one native SDK script and requires its exact final record. Returns (failures skips).
-  (def- sdk-script-check ((script str) (secs str) (record str)) -> (list i64) (!io !fs-ro !exec)
+  (def sdk-script-check ((script str) (secs str) (record str)) -> (list i64) (!io !fs-ro !exec)
     (let* ((r (sh/exec-cmd (list (timeout-path) secs (alien-run) "--lib-dir" "lib" "--lib-dir" "tests/tooling" script) ""))
            (rec (terminal-record (at r 1))))
       (show (at r 1) (at r 2))
       (if (and (= (at r 0) 0) (equal rec record))
         (list 0 (+ (count-skips (at r 1) 0 0) (count-skips (at r 2) 0 0)))
-        (progn (print (cat "[FAIL] " script)) (list 1 0)))))
-
-  ;; Verifies the core leaves (7 targets, visibility, reserved registers, sanitizers), the documented and packaged SDK
-  ;; builds, and every failure path of the Android bridge.
-  (def sdk-scripts-check () -> (list i64) (!io !fs-ro !exec)
-    (let ((leaf (sdk-script-check "tests/media/core_leaf_s_test.aln" "180" "MEDIA_CORE_LEAF_S_OK"))
-          (boundary (sdk-script-check "tests/media/core_boundary/core_boundary_test.aln" "300" "CORE_BOUNDARY_TEST_OK"))
-          (build (sdk-script-check "tests/media/sdk_build_test.aln" "600" "SDK_BUILD_TEST_OK"))
-          (jni (sdk-script-check "tests/media/jni_fault_test.aln" "300" "JNI_FAULT_TEST_OK")))
-      (list (+ (nth 0 leaf) (+ (nth 0 boundary) (+ (nth 0 build) (nth 0 jni))))
-            (+ (nth 1 leaf) (+ (nth 1 boundary) (+ (nth 1 build) (nth 1 jni))))))))
+        (progn (print (cat "[FAIL] " script)) (list 1 0))))))

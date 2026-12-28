@@ -3,7 +3,13 @@
 
 (module runner.sdk
   (import runner.sdk_mods.sdk_run :as run)
-  (export run-sdk-phase)
+  (export sdk-units sdk-unit-order run-sdk-unit)
 
-  ;; Runs every media SDK check in its usual order and returns (failures skips).
-  (def run-sdk-phase ((alien str) (tmp str) (full bool)) -> (list i64) (!io !fs !fs-ro !exec) (run/run-sdk-phase alien tmp full)))
+  ;; SDK unit names in canonical output order.
+  (def sdk-units () -> (list str) (run/sdk-units))
+
+  ;; The same SDK units longest-first.
+  (def sdk-unit-order () -> (list str) (run/sdk-unit-order))
+
+  ;; Runs one SDK unit in this process.
+  (def run-sdk-unit ((name str) (alien str) (tmp str) (full bool)) -> (list i64) (!io !fs !fs-ro !exec) (run/run-sdk-unit name alien tmp full)))

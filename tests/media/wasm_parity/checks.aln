@@ -1,44 +1,33 @@
 ;;; Focused Wasm parity checks for memory, JPEG, camera, FFI and SIMD.
 
 (module wasm_parity.checks
-  (import wasm_parity.probes :only (gate-sum))
   (import wasm_parity.transport :only (step!))
   (import wasm_parity.memory :only (run-deferred-512-check run-w4-mem-checks))
   (import wasm_parity.host :only (run-h4-demo-check run-ffi-cstr-oob-check run-pal8-notail-check))
   (import wasm_parity.jpeg :only (run-jpeg-w10-512-checks run-jpeg-w10-soak20 run-jpeg-dec-isolation-check))
   (import wasm_parity.simd :only (r4-simd-probe-src r5-simd-probe-src run-simd-parity-check))
-  (export run-extras-a run-extras-b)
+  (export run-extra)
 
-  ;; Checks that follow the probes in wasm-a (and in the whole suite, in this order): decode-only isolation
-  ;; over the probe artifacts just built, and the deferred-alloc and W4 memory checks. wasm-a also carries
-  ;; three more probes than wasm-b, so the later checks belong to wasm-b.
-  (def run-extras-a ((alien str) (tmp str) (js str) (node-st (pair str str)) (bun-st (pair str str))) -> i64 (!io !fs !fs-ro !exec)
-    (gate-sum 0
-      (stage (step! "media wasm32 decode-only isolation"))
-      (stage (run-jpeg-dec-isolation-check tmp))
-      (stage (step! "media wasm32 deferred-alloc check"))
-      (stage (run-deferred-512-check alien tmp js node-st bun-st))
-      (stage (step! "media wasm32 W4 memory checks"))
-      (stage (run-w4-mem-checks alien tmp js node-st bun-st))))
-
-  ;; Checks that follow the probes in wasm-b (and in the whole suite after the wasm-a checks, in this order):
-  ;; the JPEG 512-page cases and 20-call soak, the H4 camera demo, FFI cstr and pal8 checks, and the R4/R5
-  ;; SIMD128 parity probes. The web SDK and the negative transport self-tests also belong to wasm-b, and the
-  ;; entry point runs them next.
-  (def run-extras-b ((alien str) (tmp str) (js str) (node-st (pair str str)) (bun-st (pair str str))) -> i64 (!io !fs !fs-ro !exec)
-    (gate-sum 0
-      (stage (step! "media wasm32 JPEG 512-page checks"))
-      (stage (run-jpeg-w10-512-checks alien tmp js node-st bun-st))
-      (stage (step! "media wasm32 JPEG soak"))
-      (stage (run-jpeg-w10-soak20 alien tmp node-st bun-st))
-      (stage (step! "media wasm32 H4 camera demo"))
-      (stage (run-h4-demo-check alien tmp node-st bun-st))
-      (stage (step! "media wasm32 FFI cstr check"))
-      (stage (run-ffi-cstr-oob-check alien tmp node-st bun-st))
-      (stage (step! "media wasm32 pal8 check"))
-      (stage (run-pal8-notail-check alien tmp node-st bun-st))
-      (stage (step! "media wasm32 SIMD128 parity"))
-      (stage (run-simd-parity-check alien tmp node-st bun-st "r4" (r4-simd-probe-src) nil
-               "[PASS] wasm32 R4 SIMD128 (7 builtins) vs --wasm-no-simd vs native parity + 0xFD check"))
-      (stage (run-simd-parity-check alien tmp node-st bun-st "r5" (r5-simd-probe-src) t
-               "[PASS] wasm32 R5 SIMD128 (5 builtins, per-leaf 0xFD + trap dispatch) vs --wasm-no-simd (web+wasi) vs native")))))
+  ;; Runs one focused check by its unit name. The decode-only isolation check reads the probe artifacts,
+  ;; so the entry point starts this pool only after the probe pool has finished; every other check writes
+  ;; only files that carry its own stem. An unknown name fails closed.
+  (def run-extra ((name str) (alien str) (tmp str) (js str) (node-st (pair str str)) (bun-st (pair str str)))
+      -> i64 (!io !fs !fs-ro !exec)
+    (progn
+      (step! (cat "media " name))
+      (cond
+        ((equal name "wasm-isolation") (run-jpeg-dec-isolation-check tmp))
+        ((equal name "wasm-deferred-512") (run-deferred-512-check alien tmp js node-st bun-st))
+        ((equal name "wasm-w4-mem") (run-w4-mem-checks alien tmp js node-st bun-st))
+        ((equal name "wasm-jpeg-512") (run-jpeg-w10-512-checks alien tmp js node-st bun-st))
+        ((equal name "wasm-jpeg-soak") (run-jpeg-w10-soak20 alien tmp node-st bun-st))
+        ((equal name "wasm-h4-demo") (run-h4-demo-check alien tmp node-st bun-st))
+        ((equal name "wasm-ffi-cstr") (run-ffi-cstr-oob-check alien tmp node-st bun-st))
+        ((equal name "wasm-pal8") (run-pal8-notail-check alien tmp node-st bun-st))
+        ((equal name "wasm-r4-simd")
+         (run-simd-parity-check alien tmp node-st bun-st "r4" (r4-simd-probe-src) nil
+           "[PASS] wasm32 R4 SIMD128 (7 builtins) vs --wasm-no-simd vs native parity + 0xFD check"))
+        ((equal name "wasm-r5-simd")
+         (run-simd-parity-check alien tmp node-st bun-st "r5" (r5-simd-probe-src) t
+           "[PASS] wasm32 R5 SIMD128 (5 builtins, per-leaf 0xFD + trap dispatch) vs --wasm-no-simd (web+wasi) vs native"))
+        (t (progn (print (cat "[FAIL] unknown media wasm32 unit " name)) 1))))))

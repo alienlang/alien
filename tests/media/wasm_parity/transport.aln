@@ -5,7 +5,7 @@
 (module wasm_parity.transport
   (export step! clear-step! wasi-probe-src web-probe-src js-harness-src check-engine engine-failures
           engine-policy-selftest run-native-probe build-wasm build-wasm-strict any-engine-ok? run-on-engines
-          finish-check find-hex64 run-all-probes run-neg-selftest)
+          finish-check find-hex64 run-one-probe run-neg-selftest)
   (import wasm_parity.transport_mods.progress :as progress)
   (import wasm_parity.transport_mods.probe_sources :as probe_sources)
   (import wasm_parity.transport_mods.engine_checks :as engine_checks)
@@ -13,13 +13,11 @@
   (import wasm_parity.transport_mods.probe_matrix :as probe_matrix)
   (import wasm_parity.transport_mods.negative_checks :as negative_checks)
 
-  ;; Records step in the serial chain's own file under the private step directory a parallel parent
-  ;; assigned this section, when it assigned one, so the parent can say which probe was running after its
-  ;; 1,500 s kill. Wasm parity runs one probe at a time, so it shares the runner's "main" worker; parallel
-  ;; suite children own separate files. The entry point removes the file when the suite ends. Returns 0.
+  ;; Records step in this worker's own file under the private step directory, when a parallel parent
+  ;; assigned one. A pool unit names itself through ALIEN_MEDIA_WORKER. Returns 0.
   (def step! ((step str)) -> i64 (!fs !exec) (progress/step! step))
 
-  ;; Removes the serial chain's step file because this suite ended. Returns 0.
+  ;; Removes this worker's step file because its work ended. Returns 0.
   (def clear-step! () -> i64 (!fs !fs-ro !exec) (progress/clear-step!))
 
   ;; Writes native / wasm32-wasi probe source that prints canonical MEDIA_WASM_PARITY <tag> <64-hex>\n.
@@ -61,8 +59,8 @@
   ;; Returns the first trimmed 64-character hex digest line in xs, or "" if none is found.
   (def find-hex64 ((xs (list str))) -> str (probe_builds/find-hex64 xs))
 
-  ;; Runs all 39 promoted probes; returns total failure count.
-  (def run-all-probes ((alien str) (tmp str) (js str) (node-st (pair str str)) (bun-st (pair str str)) (ps (list (list str)))) -> i64 (!io !fs !fs-ro !exec) (probe_matrix/run-all-probes alien tmp js node-st bun-st ps))
+  ;; Runs one promoted probe in its own files; returns its failure count.
+  (def run-one-probe ((alien str) (tmp str) (js str) (node-st (pair str str)) (bun-st (pair str str)) (p (list str))) -> i64 (!io !fs !fs-ro !exec) (probe_matrix/run-one-probe alien tmp js node-st bun-st p))
 
   ;; Runs routing first so policy failures stop before any media probe is compiled.
   (def engine-policy-selftest ((alien str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try) (engine_checks/engine-policy-selftest alien tmp))

@@ -1,6 +1,6 @@
 ;;; tests/media/wasm_parity/transport_mods/probe_matrix.aln -- Pinned transcript checks across the WASI and web SIMD matrices.
 (module wasm_parity.transport_mods.probe_matrix
-  (export run-all-probes)
+  (export run-one-probe)
   (import sh :as sh)
   (import str :as s)
   (import wasm_parity.transport_mods.probe_builds :only (build-wasm-strict run-native-probe))
@@ -34,13 +34,11 @@
                    (progn (print (cat "[FAIL] wasm32 build " tag " " target " " (nth 1 cell) ": " (s/trim (cat (at b 2) (at b 1))))) 1))))
         (+ f0 (run-probe-cells alien tmp js node-st bun-st tag wasi-src web-src want (cdr cells))))))
 
-  ;; Runs all 39 promoted probes; returns total failure count.
-  (def run-all-probes ((alien str) (tmp str) (js str) (node-st (pair str str)) (bun-st (pair str str))
-                        (ps (list (list str)))) -> i64 (!io !fs !fs-ro !exec)
-    (if (null ps)
-      0
-      (let* ((p (car ps))
-             (tag (nth 0 p))
+  ;; Runs one promoted probe in its own files under tmp (every path carries the tag, so pool units cannot
+  ;; collide); returns its failure count. Engine policy stays exactly as the entry point validated it.
+  (def run-one-probe ((alien str) (tmp str) (js str) (node-st (pair str str)) (bun-st (pair str str))
+                        (p (list str))) -> i64 (!io !fs !fs-ro !exec)
+    (let* (             (tag (nth 0 p))
              (_ (step! (cat "media wasm32 probe " tag)))
              (imps (nth 1 p))
              (expr (nth 2 p))
@@ -67,6 +65,6 @@
                   ((equal (car node-st) "ok")
                    (print (cat "[PASS] " want (if (equal (car bun-st) "ok") "" " (Node only)"))))
                   (t (print (cat "[PASS] " want " (Bun only)"))))))
-        (+ (+ f-nat f-cells) (run-all-probes alien tmp js node-st bun-st (cdr ps))))))
+      (+ f-nat f-cells)))
 
 )

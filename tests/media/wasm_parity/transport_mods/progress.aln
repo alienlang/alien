@@ -3,20 +3,29 @@
   (export step! clear-step! finish-check)
   (import sh :as sh)
 
-  ;; Records step in the serial chain's own file under the private step directory a parallel parent
-  ;; assigned this section, when it assigned one, so the parent can say which probe was running after its
-  ;; 1,500 s kill. Wasm parity runs one probe at a time, so it shares the runner's "main" worker; parallel
-  ;; suite children own separate files. The entry point removes the file when the suite ends. Returns 0.
+  ;; Records step in this worker's own file under the private step directory a parallel parent assigned
+  ;; this section, when it assigned one, so the parent can say which probe was running after its 1,500 s
+  ;; kill. A pool unit names itself through ALIEN_MEDIA_WORKER and the serial entry point keeps "main", so
+  ;; parallel probes never overwrite one another. Returns 0.
   (def step! ((step str)) -> i64 (!fs !exec)
     (let ((d (sh/getenv "ALIEN_PKG_STEP_DIR")))
       (if (and (stringp d) (fx> (len d) 0))
-        (progn (write-file (sh/path-join d "main.step") (cat step "\n")) 0)
+        (progn (write-file (sh/path-join d (cat (step-worker) ".step")) (cat step "\n")) 0)
         0)))
 
-  ;; Removes the serial chain's step file because this suite ended. Returns 0.
+  ;; Removes this worker's step file because its work ended. Returns 0.
   (def clear-step! () -> i64 (!fs !fs-ro !exec)
     (let ((d (sh/getenv "ALIEN_PKG_STEP_DIR")))
-      (if (and (stringp d) (fx> (len d) 0)) (progn (sh/rm-rf (sh/path-join d "main.step")) 0) 0)))
+      (if (and (stringp d) (fx> (len d) 0)) (progn (sh/rm-rf (sh/path-join d (cat (step-worker) ".step"))) 0) 0)))
+
+  ;; This process's step-file worker: its pool unit name when that name is a short plain file name, else
+  ;; the serial chain's "main".
+  (def- step-worker () -> str !exec
+    (let ((w (sh/getenv "ALIEN_MEDIA_WORKER")))
+      (if (and (stringp w) (fx> (len w) 0) (fx<= (len w) 80)
+               (fx< (string-find w "/" 0) 0) (fx< (string-find w "." 0) 0))
+        w
+        "main")))
 
   ;; Prints pass-msg and returns 0 when tot is 0, otherwise returns tot unchanged.
   (def finish-check ((tot i64) (pass-msg str)) -> i64 !io

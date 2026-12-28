@@ -1631,6 +1631,7 @@
       "tests/media/runner/support_mods/environment.aln"
       "tests/media/runner/support_mods/inventory.aln"
       "tests/media/runner/support_mods/records.aln"
+      "tests/media/runner/support_mods/pools.aln"
       "tests/stdlib/media/audio_regress/bounds_mods/pcm_and_wave_flac_limits.aln"
       "tests/stdlib/media/audio_regress/bounds_mods/pcm_and_wave_pcm.aln"
       "tests/stdlib/media/audio_regress/bounds_mods/pcm_and_wave_roundtrip.aln"
