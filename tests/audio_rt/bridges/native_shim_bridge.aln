@@ -11,8 +11,9 @@
 
 (memory-api c-calloc c-free)
 (pthread-api c-create c-join)
-(extern-c c-yield "sched_yield" () -> i32)
 (extern-c c-nanosleep "nanosleep" ((q c-ptr) (r c-ptr)) -> i32)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-strcmp "strcmp" ((a c-ptr) (b c-str)) -> i32)
 (atomic-context-api)
 (extern-c ab-xadd32 "ab_xadd32_rlx" ((p c-ptr) (d i64)) -> i64)
 (extern-c ab-ld64-acq "ab_ld64_acq" ((p c-ptr)) -> i64)
@@ -63,13 +64,13 @@
 (def- w-aa-wait ((u int) (s int) (c i64) (n int) (t int)) -> i64 !ffi (s-aa-wait u s c n t))
 
 ;; Context block: control and spy words at 0 (`c[6]` then `spy[512]` floats at 24),
-;; then 19 kernel vtables at 2080. Declared here because the wrappers below read it;
-;; build-ctx fills a fresh block.
+;; then 19 kernel vtables at 2080 and a read-only one-millisecond timespec at 4816.
+;; build-ctx fills a fresh block before publishing it.
 (def- ctx () -> int !ffi
   (let ((c (ab-ctx-get)))
     (if (not (= c 0))
       c
-      (let ((n (c-calloc 1 4816)))
+      (let ((n (c-calloc 1 4832)))
         (if (not (= n 0)) (build-ctx n))
         n))))
 
@@ -188,8 +189,28 @@
   (build-base (+ c 2080))
   (copy-base-slots (+ c 2080) 1)
   (build-spy c) (build-variants c)
+  (ffi-write-i64 c 4824 1000000)
   (ab-ctx-set c)
   0)
+
+;; Block instead of yielding the CPU and immediately reacquiring Valgrind's scheduler lock.
+(def- fixture-pause () -> i64 !ffi
+  (let ((c (ctx)))
+    (if (not (= c 0)) (c-nanosleep (+ c 4816) 0) 0)))
+
+;; native_shim_test.aln sets ADSP_SHIM_UNTIMED=1 for Memcheck and clears it
+;; with env -u for the native, RT interposer, and sanitizer legs.
+(def- memcheck-run? () -> bool !ffi
+  (let ((v (c-getenv "ADSP_SHIM_UNTIMED")))
+    (and (not (= v 0)) (fx= (c-strcmp v "1") 0))))
+
+;; Between batches of 32 operations in Memcheck only, block outside the callback
+;; and producer gate so a hot worker cannot starve the other workers or controller.
+(def- fixture-next ((memcheck bool) (i i64)) -> i64 !ffi
+  (cond
+    ((not memcheck) 0)
+    ((fx= i 31) (fixture-pause) 0)
+    (t (fx+ i 1))))
 
 ;; The control and spy block the driver reads directly.
 (def-c-fixture ns-ctrl-ptr "ns_ctrl_ptr" () c-ptr !ffi (ctx))
@@ -208,18 +229,20 @@
   (ca-buffer-list! (+ b 40) (+ b 8) 2)
   (+ b 40))
 
-;; Spin until the release word at offset 4 is set. This parks an admitted RT
-;; callback, so it must not yield or sleep.
-(def- wait-rel ((h int)) -> i64 !ffi
-  (if (fx= (ab-ld32-acq (+ h 4)) 0) (wait-rel h) 0))
+;; Keep the gate held until the controller releases it. Only Memcheck's synthetic
+;; hook can block; the native hook must stay syscall-free inside the RT scope.
+(def- wait-rel ((h int) (memcheck bool)) -> i64 !ffi
+  (if (fx= (ab-ld32-acq (+ h 4)) 0)
+    (progn (if memcheck (fixture-pause) 0) (wait-rel h memcheck))
+    0))
 
 ;; Pause hook for either platform: publish the admit, then park.
 (def- pause-hook ((c int) (h int) (stage i64)) -> i64 !ffi
-  (if (fx= stage 1) (progn (ab-st32-rel h 1) (wait-rel h)) 0))
+  (if (fx= stage 1) (progn (ab-st32-rel h 1) (wait-rel h (fx= (ffi-read-i32 h 112) 1))) 0))
 
 ;; Pause worker: one AAudio data callback or one CoreAudio render, then publish
 ;; the exit. Handle layout: entered 0, release 4, exited 8, is-aa 12, frames 16,
-;; result 20, ctx 24, buffers 32 and 40, thread 48, CoreAudio scratch 56.
+;; result 20, ctx 24, buffers 32 and 40, thread 48, CoreAudio scratch 56, Memcheck flag 112.
 (def- pause-worker ((h int)) -> int !ffi
   (let ((f (ffi-read-i32 h 16)))
     (ffi-write-i32 h 20
@@ -234,7 +257,7 @@
 ;; Wait for the pause worker to enter the hook or finish without it.
 (def- wait-entered ((h int)) -> i64 !ffi
   (if (and (fx= (ab-ld32-acq h) 0) (fx= (ab-ld32-acq (+ h 8)) 0))
-    (progn (c-yield) (wait-entered h))
+    (progn (fixture-pause) (wait-entered h))
     0))
 
 ;; Test-hook offset for the platform, pinned by the header probe.
@@ -246,11 +269,12 @@
 (def-c-fixture ns-pause-start "ns_pause_start" ((is-aa i32) (c c-ptr) (b0 c-ptr) (b1 c-ptr) (f i32)) c-ptr !ffi
   (if (= c 0)
     0
-    (let ((h (c-calloc 1 112)))
+    (let ((h (c-calloc 1 116)))
       (if (= h 0)
         0
         (progn
           (ffi-write-i32 h 12 is-aa) (ffi-write-i32 h 16 f) (ffi-write-i32 h 20 -99)
+          (ffi-write-i32 h 112 (if (memcheck-run?) 1 0))
           (ffi-write-ptr h 24 c) (ffi-write-ptr h 32 b0) (ffi-write-ptr h 40 b1)
           (ffi-write-ptr c (hook-off is-aa) (ffi-callback pause-hook ((x c-ptr) (u c-ptr) (s u32)) -> void))
           (ffi-write-ptr c (fx+ (hook-off is-aa) 8) h)
@@ -265,9 +289,9 @@
 (def-c-fixture ns-pause-release "ns_pause_release" ((h c-ptr)) void !ffi
   (stop-owned-thread c-join c-free ab-st32-rel h 4 48))
 
-;; Yield until the stale worker gets its go word.
+;; Wait for dispose to signal the stale worker.
 (def- wait-go ((e int)) -> i64 !ffi
-  (if (fx= (ab-ld32-acq (+ e 268)) 0) (progn (c-yield) (wait-go e)) 0))
+  (if (fx= (ab-ld32-acq (+ e 268)) 0) (progn (fixture-pause) (wait-go e)) 0))
 
 ;; Stale callback: arm, wait for dispose, then render into a retired context and
 ;; record whether it came back as silence. Separate heap buffers keep ASan and
@@ -293,7 +317,7 @@
 
 ;; Race audio loop: render the published context until stop. Each channel gets
 ;; its own heap allocation so sanitizers preserve redzones between them.
-(def- race-loop ((e int)) -> int !ffi
+(def- race-loop ((e int) (memcheck bool) (i i64)) -> int !ffi
   (if (not (fx= (ab-ld32-acq (+ e 296)) 0))
     0
     (let ((c (ab-ld64-acq (ffi-read-ptr e 288))))
@@ -301,13 +325,13 @@
         (progn (ffi-write-i32 e 864 0)
                (c-ca-render c (+ e 864) 0 64 0 (+ e 904))
                (ab-xadd64 (+ e 304) 1)))
-      (race-loop e))))
+      (race-loop e memcheck (fixture-next memcheck i)))))
 (def- race-fn ((e int)) -> int !ffi
   (let ((z0 (c-calloc 64 4)) (z1 (c-calloc 64 4)))
     (if (and (not (= z0 0)) (not (= z1 0)))
       (progn
         (ca-outs (+ e 864) z0 z1 256)
-        (race-loop e)))
+        (race-loop e (memcheck-run?) 0)))
     (if (not (= z0 0)) (c-free z0))
     (if (not (= z1 0)) (c-free z1))
     0))
@@ -384,9 +408,9 @@
       (c-free e)
       0)))
 
-;; Yield until the stale thread arms itself.
+;; Wait until the stale thread arms itself.
 (def- wait-armed ((e int)) -> i64 !ffi
-  (if (fx= (ab-ld32-acq (+ e 264)) 0) (progn (c-yield) (wait-armed e)) 0))
+  (if (fx= (ab-ld32-acq (+ e 264)) 0) (progn (fixture-pause) (wait-armed e)) 0))
 
 ;; Arm a stale callback on the active context.
 (def-c-fixture ns-ca-mgr-spawn-stale "ns_ca_mgr_spawn_stale" ((e c-ptr)) i32 !ffi
@@ -514,14 +538,14 @@
     (t (ffi-callback w-dmi-xrun ((u c-ptr) (s c-ptr)) -> i32))))
 
 ;; Swap-rack RT loop: render 32 frames and flag any error or non-finite sample.
-(def- ss-rt-loop ((h int)) -> int !ffi
+(def- ss-rt-loop ((h int) (memcheck bool) (i i64)) -> int !ffi
   (if (not (fx= (ab-ld32-acq (+ h 8)) 0))
     0
     (progn
       (if (or (not (fx= (c-sr-proc (ffi-read-ptr h 0) (+ h 1056) (+ h 1088) 32) 0))
               (not (finite-f32-bits? (ffi-read-u32 h 544))) (not (finite-f32-bits? (ffi-read-u32 h 924))))
         (ab-st32-rel (+ h 12) 1))
-      (ss-rt-loop h))))
+      (ss-rt-loop h memcheck (fixture-next memcheck i)))))
 
 ;; Fill the stress inputs and channel arrays, then render until stop.
 (def- ss-fill ((h int) (i i64)) -> i64 !ffi
@@ -534,16 +558,18 @@
   (ss-fill h 0)
   (write-fields! ffi-write-ptr h (1056 (+ h 32)) (1064 (+ h 288)) (1072 (+ h 32)) (1080 (+ h 288))
     (1088 (+ h 544)) (1096 (+ h 800)))
-  (ss-rt-loop h))
+  (ss-rt-loop h (memcheck-run?) 0))
 
 ;; Swap-rack producer loop: push one parameter event at a time until stop.
-(def- ss-pr-loop ((h int)) -> int !ffi
+(def- ss-pr-loop ((h int) (memcheck bool) (i i64)) -> int !ffi
   (if (not (fx= (ab-ld32-acq (+ h 8)) 0))
     0
-    (progn (c-sr-push (ffi-read-ptr h 0) (+ h 1104) 1) (ss-pr-loop h))))
+    (progn
+      (c-sr-push (ffi-read-ptr h 0) (+ h 1104) 1)
+      (ss-pr-loop h memcheck (fixture-next memcheck i)))))
 (def- ss-pr ((h int)) -> int !ffi
   (ffi-write-u16 h 1104 1) (ffi-write-f64 h 1120 0.5)
-  (ss-pr-loop h))
+  (ss-pr-loop h (memcheck-run?) 0))
 
 ;; Start the RT and producer stress threads over rack r.
 (def-c-fixture ns-swap-stress-start "ns_swap_stress_start" ((r c-ptr)) c-ptr !ffi
