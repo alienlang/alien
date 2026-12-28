@@ -85,7 +85,8 @@
               (and (st/enc-name-valid-p "app_+db_1-2") (st/enc-name-valid-p ok120)
                    (not (st/enc-name-valid-p "")) (not (st/enc-name-valid-p "App"))
                    (not (st/enc-name-valid-p "a+")) (not (st/enc-name-valid-p "+1"))
-                   (not (st/enc-name-valid-p "+A")) (not (st/enc-name-valid-p bad121))))
+                   (not (st/enc-name-valid-p "+A")) (not (st/enc-name-valid-p bad121))
+                   (not (st/enc-name-valid-p (rep-b 97 121 (strbuf-new 121))))))
          (chk "boot-id-valid-p and engine-file-name-p"
               (and (st/boot-id-valid-p "boot-1.2_3:A") (st/boot-id-valid-p ok128)
                    (not (st/boot-id-valid-p "")) (not (st/boot-id-valid-p bad129))
@@ -175,6 +176,11 @@
                    (fx= (err-code (st/admd-decode (reseal (set-b b-md 8 0)) ed nm)) 2)
                    (fx= (err-code (st/admd-decode (reseal (set-b b-md 9 9)) ed nm)) 2)
                    (fx= (err-code (st/admd-encode (st/make-destroyrec 0 (sg/DUR-CLASS-TERM) ed nm))) 1)))
+         (chk "nonzero padding is rejected even with a repaired CRC"
+              (and (fx= (err-code (st/admk-decode (reseal (set-b b-mk 11 1)) ed nm)) 2)
+                   (fx= (err-code (st/admt-decode (reseal (set-b b-mt 11 1)) ed nm)) 2)
+                   (fx= (err-code (st/admd-decode (reseal (set-b b-md 11 1)) ed nm)) 2)
+                   (fx= (err-code (st/admf-decode (reseal (set-b b-mf-k 10 1)) ed nm)) 2)))
          (chk "intent-failed-filename and intent-failed-active-p (incl. bare .intent-failed- fail-closed)"
               (and (equal (ok-str (st/intent-failed-filename t "boot-1")) ".intent-failed-boot-1")
                    (equal (ok-str (st/intent-failed-filename nil "")) ".intent-failed-unknown")
@@ -193,6 +199,42 @@
                    (st/write-failed-quarantined-p (st/ReadOk b-mf-k) ed nm t "boot-1")
                    (st/write-failed-quarantined-p (st/ReadOk b-mf-k) ed nm nil "")
                    (not (st/write-failed-quarantined-p (st/ReadOk b-mf-k) ed nm t "boot-2")))))))
+
+;; Pin the wire bytes at the largest legal owner/boot/heap values and check that matching prefixes are not owners.
+(def- g-record-boundaries () -> bool
+  (let* ((ed "0123456789abcdef") (nm (rep-s "+a" 120 (strbuf-new 240)))
+         (bid (rep-s "B:._-0123456789A" 8 (strbuf-new 128))) (hb 1152921504606846975)
+         (cre (st/make-creationrec 2 1 hb ed nm))
+         (mk (ok-str (st/admk-encode cre))) (mt (ok-str (st/admt-encode cre)))
+         (md (ok-str (st/admd-encode (st/make-destroyrec 2 1 ed nm))))
+         (mf (ok-str (st/admf-encode (st/make-writefailedrec t bid ed nm))))
+         (mu (ok-str (st/admf-encode (st/make-writefailedrec nil "" ed nm))))
+         (ver-mode (bytes-u64 1108101562369))
+         (nl (cat (bytes-byte 240) (bytes-byte 0)))
+         (cre-body (cat ver-mode (bytes-u64 hb) nl ed nm))
+         (bad-ed (cat "G" (sub ed 1 16))) (bad-nm (cat (sub nm 0 239) "+")))
+    (and (equal mk (cat "ADMK" cre-body (bytes-u32 3682307548)))
+         (equal mt (cat "ADMT" cre-body (bytes-u32 3898550435)))
+         (equal md (cat "ADMD" ver-mode nl ed nm (bytes-u32 3877651941)))
+         (equal mf (cat "ADMF" (bytes-u64 4294967297) nl (bytes-byte 128) (bytes-byte 0) ed nm bid
+                        (bytes-u32 695686210)))
+         (equal mu (cat "ADMF" (bytes-u64 1) nl (bytes-byte 0) (bytes-byte 0) ed nm (bytes-u32 3964796888)))
+         (match (st/admt-decode mt ed nm)
+           ((res/Ok r)
+            (and (fx= (st/creationrec-heap-budget r) hb) (fx= (st/creationrec-mode r) 2)
+                 (fx= (st/creationrec-cls r) 1) (equal (st/creationrec-ed-id r) ed) (equal (st/creationrec-enc-name r) nm)))
+           (_ nil))
+         (match (st/admf-decode mf ed nm)
+           ((res/Ok r)
+            (and (st/writefailedrec-boot-known r) (equal (st/writefailedrec-boot-id r) bid)
+                 (equal (st/writefailedrec-ed-id r) ed) (equal (st/writefailedrec-enc-name r) nm)))
+           (_ nil))
+         (fx= (err-code (st/admk-decode mk (sub ed 0 15) nm)) 2)
+         (fx= (err-code (st/admd-decode md ed (sub nm 0 238))) 2)
+         (fx= (err-code (st/admf-decode mf ed (cat nm "B"))) 2)
+         (fx= (err-code (st/admk-decode (reseal (set-b mk 22 71)) bad-ed nm)) 2)
+         (fx= (err-code (st/admf-decode (reseal (set-b mf 271 43)) ed bad-nm)) 2)
+         (fx= (err-code (st/admf-decode (reseal (set-b mf 11 1)) ed nm)) 2))))
 
 ;; Group 3: edition classifier priority order (all 6 states + evidence of use) and destruction gate resolution.
 (def- g-classify-gate () -> bool
@@ -238,9 +280,27 @@
                                                                st99 fl0)) 5)
                    (fx= (st/ed-state-code (st/classify-edition ed nm a (st/ReadOk b-mk) a (st/ReadOk s0-g1) a
                                                                st36 fl-ex)) 5)))
+         (chk "a valid row segment alone is evidence of use (EdCorrupt = 5)"
+              (fx= (st/ed-state-code (st/classify-edition ed nm a a a a a (st/StatAbsent)
+                                                          (st/ListOk (list "seg-1-0.adms")))) 5))
+         (chk "a valid .stable alone is corrupt (5), not garbage"
+              (fx= (st/ed-state-code (st/classify-edition ed nm a a (st/ReadOk b-mt) a a (st/StatAbsent)
+                                                          (st/ListOk nil))) 5))
          (chk "garbage (6) without valid records/evidence vs corrupt (5) with slot0 gen 2"
               (and (fx= (st/ed-state-code (st/classify-edition ed nm a a a (st/ReadOk s0-g1) a st36 fl0)) 6)
                    (fx= (st/ed-state-code (st/classify-edition ed nm a a a (st/ReadOk s0-g2) a st36 fl0)) 5)))
+         (chk "matching records beat evidence of use, but unreadable metadata beats matching records"
+              (and (fx= (st/ed-state-code (st/classify-edition ed nm a (st/ReadOk b-mk) (st/ReadOk b-mt)
+                                                               (st/ReadOk s0-g2) (st/ReadOk s1-g1) st99 fl-ex)) 3)
+                   (fx= (st/ed-state-code (st/classify-edition ed nm a (st/ReadOk b-mk) (st/ReadOk b-mt)
+                                                               a u st99 fl-ex)) 2)))
+         (chk "invalid slot CRC and noncanonical or out-of-range log names are not evidence"
+              (let ((bad-slot (st/ReadOk (set-b s0-g2 100 1)))
+                    (bad-files (st/ListOk (list "log-01.adml" "log-1:2.adml" "log-1152921504606846976.adml"
+                                                "seg-1-00.adms")))
+                    (edge-file (st/ListOk (list "log-1152921504606846975.adml"))))
+                (and (fx= (st/ed-state-code (st/classify-edition ed nm a (st/ReadOk b-mk) a bad-slot a st36 bad-files)) 4)
+                     (fx= (st/ed-state-code (st/classify-edition ed nm a a a a a st36 edge-file)) 5))))
          (chk "destroy-gate-class: valid/unreadable .destroying, S9 fallback, strengthening, unreadable slot"
               (let ((g-dest (st/destroy-gate-class ed nm 1 2 (st/ReadOk b-md) u u u u))
                     (g-unr (st/destroy-gate-class ed nm 2 2 u a a a a))
@@ -774,4 +834,5 @@
     ((not (g-sim-core)) 5)
     ((not (g-sim-quar-dest)) 6)
     ((not (g-crash-matrix)) 7)
+    ((not (g-record-boundaries)) 8)
     (t 0)))
