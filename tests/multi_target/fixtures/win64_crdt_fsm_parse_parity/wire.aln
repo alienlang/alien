@@ -1,0 +1,130 @@
+;;; CRC-framed CRDT operations and state: independent byte vectors and isolated refusals.
+(import result :as r)
+(import store.crdt_wire :as cw)
+(import store.crdt_rga :as g)
+(import str :as s)
+(import vectors :as v)
+(import w :as w)
+
+;; Causal operations are authored independently of encoding and decoding.
+(def- ops () -> (list g/RgaOp)
+  (list (g/RgaIns 1 1 1 0 "abc") (g/RgaDel 1 4 4 68719476738)))
+
+;; Enough element and pending capacity: only the named wire limits change.
+(def- limits ((count i64) (text i64) (frame i64)) -> g/CrdtLimits
+  (g/make-crdtlimits 100 100 count text frame))
+
+;; Full Results expose accepted values or the exact refusal, never just a pass witness.
+(def- bad ((name str) (frame str) (lim g/CrdtLimits) (msg str)) -> str
+  (w/check name (cw/crdt-decode-ops frame lim) (r/Err msg)))
+
+;; CRC-correct negative frames isolate magic, version, kind, varint, tag or body consumption.
+(def- negatives ((xs (list any)) (lim g/CrdtLimits)) -> str
+  (if (null xs) ""
+    (let ((x (car xs)))
+      (cat (bad (nth 0 x) (w/bytes (nth 1 x)) lim (nth 2 x)) (negatives (cdr xs) lim)))))
+
+;; Wide ULEB fields span each relevant byte-width without overflowing their valid domains.
+(def- wide-ops () -> (list g/RgaOp)
+  (list (g/RgaIns 16777215 68719476733 68719476733 0 "xy")
+    (g/RgaDel 127 128 16384 1152921504606846975)))
+
+;; Four distinct fields detect any ordering swap in either codec direction.
+(def- distinct ((lim g/CrdtLimits)) -> str
+  (let* ((op (list (g/RgaIns 5 300 70000 206158430217 "pq")))
+         (hex "414352440101010105ac02f0a204898080808006027071cbae946d")
+         (encoded (w/must (cw/crdt-encode-ops op))))
+    (cat (w/check "wire.distinct.encode" (s/bytes-to-hex encoded) hex)
+      (w/check "wire.distinct.decode" (cw/crdt-decode-ops (w/bytes hex) lim) (r/Ok op))
+      (w/check "wire.distinct.round-trip" (cw/crdt-decode-ops encoded lim) (r/Ok op)))))
+
+;; Encoding and decoding both test the exact count/frame/text N and N+1 edges.
+(def- edges ((frame str)) -> str
+  (let* ((n (v/ops-size)) (cap (limits 2 3 n))
+         (three (append (ops) (list (g/RgaDel 2 1 1 68719476737))))
+         (four (list (g/RgaIns 1 1 1 0 "abcd")))
+         (large (w/must (cw/crdt-encode-ops four))))
+    (cat
+      (w/check "wire.frame-N.size" (len frame) n)
+      (w/check "wire.frame-N.encode" (s/bytes-to-hex (w/must (cw/crdt-encode-ops-with cap (ops)))) (v/ops-hex))
+      (w/check "wire.frame-N.decode" (cw/crdt-decode-ops frame cap) (r/Ok (ops)))
+      ;; The same valid frame is exactly cap+1, with count and text bounds still ample.
+      (bad "wire.frame-N+1.decode" frame (limits 10 10 (fx- n 1)) "crdt: frame exceeds max-frame-bytes")
+      (w/check "wire.frame-N+1.encode" (cw/crdt-encode-ops-with (limits 10 10 (fx- n 1)) (ops))
+        (r/Err "crdt: frame exceeds max-frame-bytes"))
+      (w/check "wire.count-N.encode" (s/bytes-to-hex (w/must (cw/crdt-encode-ops-with (limits 2 10 1000) (ops)))) (v/ops-hex))
+      (w/check "wire.count-N.decode" (cw/crdt-decode-ops frame (limits 2 10 1000)) (r/Ok (ops)))
+      (w/check "wire.count-N+1.encode" (cw/crdt-encode-ops-with (limits 2 10 1000) three)
+        (r/Err "crdt: op count exceeds max-ops"))
+      (bad "wire.count-N+1.decode" (w/must (cw/crdt-encode-ops three)) (limits 2 10 1000) "crdt: op count exceeds max-ops")
+      (w/check "wire.text-N.decode" (cw/crdt-decode-ops frame (limits 10 3 1000)) (r/Ok (ops)))
+      (bad "wire.text-N+1.decode" large (limits 10 3 1000) "crdt: insert op text exceeds max-op-bytes")
+      (w/check "wire.negative.encode" (cw/crdt-encode-ops (list (g/RgaDel -1 1 1 68719476737)))
+        (r/Err "crdt: op field is negative")))))
+
+;; State vectors contain deletion history, not just the current visible text.
+(def- state ((lim g/CrdtLimits)) -> str
+  (let* ((doc (w/must (g/rga-apply-ops (w/must (g/rga-new 1)) (ops))))
+         (encoded (w/must (cw/crdt-encode-rga doc)))
+         (restored (w/must (cw/crdt-decode-rga (w/bytes (v/state-hex)) lim))))
+    (cat (w/check "wire.state.encode" (s/bytes-to-hex encoded) (v/state-hex))
+      (w/check "wire.state.encode-with" (s/bytes-to-hex (w/must (cw/crdt-encode-rga-with lim doc))) (v/state-hex))
+      (w/check "wire.state.text" (g/rga-text restored) "ac")
+      (w/check "wire.state.elements" (g/rga-element-count restored) 3)
+      (w/check "wire.state.clock" (g/rga-clock restored) 4)
+      (w/check "wire.state.replica" (g/rga-replica restored) 1)
+      (w/check "wire.state.pending" (g/rga-pending-count restored) 0)
+      (w/check "wire.state.ops" (g/rga-ops restored) (ops))
+      (w/check "wire.state.kind" (cw/crdt-frame-kind encoded lim) (r/Ok 2))
+      (bad "wire.state-as-ops" encoded lim "crdt: not an ops frame")
+      (w/check "wire.ops-as-state" (cw/crdt-decode-rga (w/bytes (v/ops-hex)) lim) (r/Err "crdt: not an RGA state frame")))))
+
+;; A non-local replica survives state encoding while history remains unchanged.
+(def- state-replica ((lim g/CrdtLimits)) -> str
+  (let* ((doc (w/must (g/rga-apply-ops (w/must (g/rga-new 7)) (ops))))
+         (encoded (w/must (cw/crdt-encode-rga doc)))
+         (restored (w/must (cw/crdt-decode-rga encoded lim))))
+    (cat (w/check "wire.state-seven.replica" (g/rga-replica restored) 7)
+      (w/check "wire.state-seven.ops" (g/rga-ops restored) (ops))
+      (w/check "wire.state-seven.text" (g/rga-text restored) "ac"))))
+
+;; State encoding must actually cut abc at the requested byte limit, with exact count/byte boundaries.
+(def- state-limits () -> str
+  (let* ((one (list (g/RgaIns 1 1 1 0 "abc")))
+         (two (list (g/RgaIns 1 1 1 0 "ab") (g/RgaIns 1 3 3 68719476738 "c")))
+         (doc (w/must (g/rga-apply-ops (w/must (g/rga-new 7)) one)))
+         (a (w/must (cw/crdt-encode-rga-with (limits 10 3 1000) doc)))
+         (b (w/must (cw/crdt-encode-rga-with (limits 10 2 1000) doc)))
+         (n (len b)) (lim (limits 2 2 n)))
+    (cat
+      (w/check "wire.state.text-N.encode" (s/bytes-to-hex a) (v/state-one-hex))
+      (w/check "wire.state.text-N.ops" (g/rga-ops (w/must (cw/crdt-decode-rga a (limits 10 3 1000)))) one)
+      (w/check "wire.state.text-N+1.split" (s/bytes-to-hex b) (v/state-two-hex))
+      (w/check "wire.state.text-N+1.ops" (g/rga-ops (w/must (cw/crdt-decode-rga b lim))) two)
+      (w/check "wire.state.frame-N.size" n (v/state-two-size))
+      (w/check "wire.state.frame-N.encode" (cw/crdt-encode-rga-with lim doc) (r/Ok b))
+      (w/check "wire.state.frame-N.decode" (g/rga-text (w/must (cw/crdt-decode-rga b lim))) "abc")
+      (w/check "wire.state.frame-N+1.encode" (cw/crdt-encode-rga-with (limits 10 2 (fx- n 1)) doc)
+        (r/Err "crdt: frame exceeds max-frame-bytes"))
+      (w/check "wire.state.frame-N+1.decode" (cw/crdt-decode-rga b (limits 10 2 (fx- n 1)))
+        (r/Err "crdt: frame exceeds max-frame-bytes"))
+      (w/check "wire.state.count-N.encode" (cw/crdt-encode-rga-with (limits 2 2 1000) doc) (r/Ok b))
+      (w/check "wire.state.count-N.decode" (g/rga-ops (w/must (cw/crdt-decode-rga b (limits 2 2 1000)))) two)
+      (w/check "wire.state.count-N+1.encode" (cw/crdt-encode-rga-with (limits 1 2 1000) doc)
+        (r/Err "crdt: op count exceeds max-ops"))
+      (w/check "wire.state.count-N+1.decode" (cw/crdt-decode-rga b (limits 1 2 1000))
+        (r/Err "crdt: op count exceeds max-ops")))))
+
+;; The fixture prints every computed byte/value and fails before the completion marker on any mismatch.
+(def xa-cli-main () -> i64 (!io !exec)
+  (let* ((lim (limits 10 10 1000)) (frame (w/must (cw/crdt-encode-ops (ops)))))
+    (w/finish
+      (cat (distinct lim) (w/check "wire.ops.encode" (s/bytes-to-hex frame) (v/ops-hex))
+        (w/check "wire.ops.decode" (cw/crdt-decode-ops (w/bytes (v/ops-hex)) lim) (r/Ok (ops)))
+        (w/check "wire.ops.kind" (cw/crdt-frame-kind (w/bytes (v/ops-hex)) lim) (r/Ok 1))
+        (w/check "wire.empty.encode" (s/bytes-to-hex (w/must (cw/crdt-encode-ops nil))) (v/empty-hex))
+        (w/check "wire.empty.decode" (cw/crdt-decode-ops (w/bytes (v/empty-hex)) lim) (r/Ok nil))
+        (w/check "wire.wide.encode" (s/bytes-to-hex (w/must (cw/crdt-encode-ops (wide-ops)))) (v/wide-hex))
+        (w/check "wire.wide.decode" (cw/crdt-decode-ops (w/bytes (v/wide-hex)) lim) (r/Ok (wide-ops)))
+        (edges frame) (negatives (v/wire-bad) lim) (state lim)
+        (state-replica lim) (state-limits)))))

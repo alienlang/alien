@@ -1,0 +1,67 @@
+;;; Finite protocol graphs: full topology values, all seven roles and isolated invalid descriptors.
+(import acr_session :as s)
+(import web.proto :as p)
+(import vectors :as v)
+(import w :as w)
+
+;; Print a stable representation of every actual graph node, including branch edge order.
+(def- node ((step s/ProtocolStep)) -> (list any)
+  (match step
+    ((s/ProtocolEnd) (list "end"))
+    ((s/ProtocolSend label next) (list "send" (str label) next))
+    ((s/ProtocolRecv label next) (list "recv" (str label) next))
+    ((s/ProtocolOffer left right) (list "offer" left right))
+    ((s/ProtocolSelect left right) (list "select" left right))))
+
+;; Traverse every node, not only the initial path, without platform-dependent graph printing.
+(def- nodes ((graph s/Protocol) (i i64)) -> (list (list any))
+  (if (fx>= i (len graph)) nil (cons (node (at graph i)) (nodes graph (fx+ i 1)))))
+
+;; Independently generated Python descriptor vectors are indexed by this authored role order.
+(def- clients () -> (list s/Protocol)
+  (list (p/proto-rpc-unary-client) (p/proto-rpc-sstr-client) (p/proto-rpc-cstr-client)
+    (p/proto-rpc-bidi-client) (p/proto-live-transport) (p/proto-data-txn-client) (p/proto-data-stream-client)))
+
+;; Exercise each server entry point separately rather than replacing it with a test-side dual.
+(def- servers () -> (list s/Protocol)
+  (list (p/proto-rpc-unary-server) (p/proto-rpc-sstr-server) (p/proto-rpc-cstr-server)
+    (p/proto-rpc-bidi-server) (p/proto-live-actor) (p/proto-data-txn-server) (p/proto-data-stream-server)))
+
+;; Exact graph values and computed compatibility bits for every role pair.
+(def- pairs ((cs (list s/Protocol)) (ss (list s/Protocol)) (refs (list any))) -> str
+  (if (null cs) ""
+    (let* ((c (car cs)) (server (car ss)) (ref (car refs)) (tag (cat "fsm." (nth 0 ref))))
+      (cat (w/check (cat tag ".client") (nodes c 0) (nth 1 ref))
+        (w/check (cat tag ".server") (nodes server 0) (nth 2 ref))
+        (w/check (cat tag ".safe") (p/web-protocol-safe-p c server 1) t)
+        (w/check (cat tag ".cap-zero") (p/web-protocol-safe-p c server 0) nil)
+        (w/check (cat tag ".double-dual") (nodes (s/protocol-dual (s/protocol-dual c)) 0) (nth 1 ref))
+        (pairs (cdr cs) (cdr ss) (cdr refs))))))
+
+;; One change per invalid graph: label, direction, edge index, or ordered branch label.
+(def- refusals () -> str
+  (let* ((c (p/proto-rpc-unary-client)) (server (p/proto-rpc-unary-server))
+         (label (put server 0 (s/ProtocolRecv 'OtherReq 1)))
+         (direction (put server 0 (s/ProtocolSend 'RpcReq 1)))
+         (edge (put server 0 (s/ProtocolRecv 'RpcReq 3)))
+         (unreachable (vec (s/ProtocolEnd) (s/ProtocolSend 'Unused 2)))
+         (branch (p/proto-rpc-sstr-server))
+         (wrong-branch (put branch 2 (s/ProtocolSend 'OtherItem 1)))
+         (wrong-right (put branch 3 (s/ProtocolSend 'OtherEnd 4))))
+    (cat
+      (w/check "fsm.edge-N" (nth 2 (node (at server 1))) 2)
+      (w/check "fsm.edge-N+1" (p/web-protocol-safe-p c edge 1) nil)
+      (w/check "fsm.label-refusal" (p/web-protocol-safe-p c label 1) nil)
+      (w/check "fsm.direction-refusal" (p/web-protocol-safe-p c direction 1) nil)
+      (w/check "fsm.unreachable-edge-refusal" (p/web-protocol-safe-p unreachable (s/protocol-dual unreachable) 1) nil)
+      (w/check "fsm.branch-label-refusal" (p/web-protocol-safe-p (p/proto-rpc-sstr-client) wrong-branch 1) nil)
+      (w/check "fsm.right-branch-label-refusal" (p/web-protocol-safe-p (p/proto-rpc-sstr-client) wrong-right 1) nil)
+      (w/check "fsm.empty-refusal" (p/web-protocol-safe-p (vec) (vec) 1) nil))))
+
+;; No actors run: all calls use only the pure descriptor API.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish
+    (cat (pairs (clients) (servers) (v/protocol-refs))
+      (w/check "fsm.self-N" (p/web-protocols-self-check 1) t)
+      (w/check "fsm.self-zero" (p/web-protocols-self-check 0) nil)
+      (refusals))))

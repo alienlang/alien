@@ -1,0 +1,98 @@
+;;; Pure bounded form/query/JSON parsing: real decoded values and one-rule refusals.
+(import result :as r)
+(import mvc.params :as p)
+(import mvc.core :as c)
+(import vectors :as v)
+(import str :as s)
+(import w :as w)
+
+;; Keep complete machine code, field and message in every parser refusal assertion.
+(def- err ((code sym) (field str) (msg str)) -> c/ParamErr (c/make-paramerr code field msg))
+
+;; Required successful input cannot silently become an empty multimap.
+(def- raw ((value (r/Result c/RawParams c/ParamErr))) -> c/RawParams
+  (match value ((r/Ok x) x) ((r/Err e) (error (cat "setup params: " (c/param-err-msg e))))))
+
+;; Independently decoded values retain duplicate arrival order and prefix normalization.
+(def- param-values ((tag str) (params c/RawParams) (refs (list any))) -> str
+  (if (null refs) ""
+    (let* ((ref (car refs)) (key (nth 0 ref)))
+      (cat (w/check (cat "params." tag ".value." key) (p/params-get-multi params key) (nth 1 ref))
+        (param-values tag params (cdr refs))))))
+
+;; Generate exactly n short, distinct fields with no escaping or control-key ambiguity.
+(def- fields ((i i64) (n i64)) -> str
+  (if (fx>= i n) "" (cat (if (fx= i 0) "" "&") "k" (str i) "=v" (fields (fx+ i 1) n))))
+
+;; Known query, field-count, key-byte and JSON container-depth N/N+1 pairs.
+(def- edges () -> str
+  (let* ((q (cat "a=" (s/repeat "x" 8190)))
+         (q1 (cat q "x")) (f (fields 0 256)) (f1 (fields 0 257))
+         (key (s/repeat "k" 128)) (key1 (cat key "k"))
+         (j (cat (s/repeat "[" 32) "0" (s/repeat "]" 32)))
+         (j1 (cat "[" j "]")))
+    (cat
+      (w/check "params.query-N.bytes" (len q) 8192)
+      (w/check "params.query-N.value" (p/params-get-multi (raw (p/params-parse-query q)) "a") (list (s/repeat "x" 8190)))
+      (w/check "params.query-N+1.bytes" (len q1) 8193)
+      (w/check "params.query-N+1" (p/params-parse-query q1) (r/Err (err 'too-large "" "query too large")))
+      (w/check "params.fields-N" (c/rawparams-raw-count (raw (p/params-parse-form f))) 256)
+      (w/check "params.fields-N.last" (p/params-get-multi (raw (p/params-parse-form f)) "k255") (list "v"))
+      (w/check "params.fields-N+1" (p/params-parse-form f1) (r/Err (err 'param-limit "" "too many fields or key too long")))
+      (w/check "params.key-N" (p/params-get-multi (raw (p/params-parse-query (cat key "=v"))) key) (list "v"))
+      (w/check "params.key-N+1" (p/params-parse-query (cat key1 "=v")) (r/Err (err 'param-limit "" "too many fields or key too long")))
+      ;; The accepted value is the actual nested array, not a truthy Result.
+      (w/check "params.json-depth-N" (p/params-parse-json j) (r/Ok (nested 32)))
+      (w/check "params.json-depth-N+1" (p/params-parse-json j1)
+        (r/Err (err 'bad-json "" "invalid JSON structure or depth exceeds 32"))))))
+
+;; Independent expected value for 32 nested arrays around integer zero.
+(def- nested ((n i64)) -> any (if (fx<= n 0) 0 (vec (nested (fx- n 1)))))
+
+;; Each input violates only one rule: escaping, UTF-8, key, spelling or control duplication.
+(def- negatives () -> str
+  (cat
+    (w/check "params.escape-short" (p/params-parse-query "a=%") (r/Err (err 'bad-escape "" "invalid percent escape")))
+    (w/check "params.escape-digit" (p/params-parse-query "a=%GG") (r/Err (err 'bad-escape "" "invalid percent escape")))
+    (w/check "params.escape-high-digit" (p/params-parse-query "a=%G4") (r/Err (err 'bad-escape "" "invalid percent escape")))
+    (w/check "params.escape-low-digit" (p/params-parse-query "a=%4G") (r/Err (err 'bad-escape "" "invalid percent escape")))
+    (w/check "params.escape-one-digit" (p/params-parse-query "a=%4") (r/Err (err 'bad-escape "" "invalid percent escape")))
+    (w/check "params.spelling-reverse" (p/params-parse-query "a=x&u-a=y") (r/Err (err 'spelling-conflict "a" "ParamSpellingConflict")))
+    (w/check "params.method-duplicate" (p/params-parse-form "_method=PUT&_method=DELETE")
+      (r/Err (err 'ambiguous-key "_method" "duplicate control parameter")))
+    (w/check "params.utf8" (p/params-parse-query "a=%FF") (r/Err (err 'bad-utf8 "" "invalid parameter UTF-8")))
+    (w/check "params.empty-key" (p/params-parse-query "=x") (r/Err (err 'bad-key "" "empty key or NUL in key")))
+    (w/check "params.nul-key" (p/params-parse-query "%00=x") (r/Err (err 'bad-key "" "empty key or NUL in key")))
+    (w/check "params.prefix-key" (p/params-parse-query "u-=x") (r/Err (err 'bad-key "" "empty key or NUL in key")))
+    (w/check "params.spelling" (p/params-parse-query "u-a=x&a=y") (r/Err (err 'spelling-conflict "a" "ParamSpellingConflict")))
+    (w/check "params.control" (p/params-parse-form "_csrf=x&_csrf=y") (r/Err (err 'ambiguous-key "_csrf" "duplicate control parameter")))
+    (w/check "params.json-duplicate" (p/params-parse-json "{\"a\":1,\"a\":2}") (r/Err (err 'bad-json "" "invalid JSON or duplicate key")))
+    (w/check "params.json-syntax" (p/params-parse-json "{\"a\":}") (r/Err (err 'bad-json "" "invalid JSON or duplicate key")))))
+
+;; Exercise parser callers as well as the low-level multimap outputs.
+(def- scalars ((params c/RawParams)) -> str
+  (let ((method (raw (p/params-parse-form "_method=PATCH"))))
+    (cat (w/check "params.scalar" (p/params-get-scalar params "name") (r/Ok "Ada Lovelace"))
+      (w/check "params.scalar-missing" (p/params-get-scalar params "absent") (r/Ok nil))
+      (w/check "params.scalar-ambiguous" (p/params-get-scalar params "tag") (r/Err (err 'ambiguous-key "tag" "ParamAmbiguousKey")))
+      (w/check "params.method" (p/params-effective-method 'session "POST" 'form method) (r/Ok "PATCH"))
+      (w/check "params.method-put" (p/params-effective-method 'session "POST" 'form (raw (p/params-parse-form "_method=PUT"))) (r/Ok "PUT"))
+      (w/check "params.method-delete" (p/params-effective-method 'session "POST" 'form (raw (p/params-parse-form "_method=DELETE"))) (r/Ok "DELETE"))
+      (w/check "params.method-get" (p/params-effective-method 'session "GET" 'form method) (r/Ok "GET"))
+      (w/check "params.method-json" (p/params-effective-method 'session "POST" 'json method) (r/Ok "POST"))
+      (w/check "params.method-outside-session" (p/params-effective-method 'none "POST" 'form method) (r/Ok "POST"))
+      (w/check "params.method-refusal" (p/params-effective-method 'session "POST" 'form (raw (p/params-parse-form "_method=TRACE")))
+        (r/Err (err 'bad-method "" "invalid method override")))
+      (w/check "params.large-status" (p/params-error-status (err 'too-large "" "query too large")) 413)
+      (w/check "params.bad-status" (p/params-error-status (err 'bad-key "" "empty key")) 400))))
+
+;; Exact values, boundary values and full refusals are printed on all four target/optimization builds.
+(def xa-cli-main () -> i64 (!io !exec)
+  (let* ((query (raw (p/params-parse-query (v/query-src))))
+         (form (raw (p/params-parse-form (v/query-src)))))
+    (w/finish
+      (cat (w/check "params.query.count" (c/rawparams-raw-count query) 7)
+        (w/check "params.form.count" (c/rawparams-raw-count form) 7)
+        (param-values "query" query (v/query-refs)) (param-values "form" form (v/query-refs))
+        (w/check "params.empty" (c/rawparams-raw-count (raw (p/params-parse-query ""))) 0)
+        (scalars query) (edges) (negatives)))))
