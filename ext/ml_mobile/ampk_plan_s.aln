@@ -1,0 +1,934 @@
+;;; AMPK PLAN operation validation, after the structural checks in ampk_view_s.aln.
+;;; ampk_validate_plan_ops passes the shared META scratch result and the exact workspace that ampk_plan_need requests.
+;;; The caller owns the workspace, and its first 392 bytes are the context that the leaves below share. No leaf here has
+;;; a buffer on the caller's stack.
+;;;
+;;; Memory safety: span_at checks every table once, with its full size, and again each record that an id from the
+;;; package selects (plan_record, plan_state, plan_tensor). An operand slot of the context keeps the addresses of the
+;;; view and buffer state that passed, so that later phases of the op don't look them up again. Only a counter below the
+;;; checked count, or an id that one of those lookups has accepted, indexes without another check. A typed pointer still
+;;; traps on null and on a negative index.
+
+;; State that every operation check reads, so that leaves take one record instead of eleven words.
+(def xa-mlm-context-src ()
+  '(
+    ;; The context cx is 49 u64 words at the start of the workspace. Words 0..7 are addresses: 0 META, 1 current op,
+    ;; 2 views, 3 TENSORS, 4 MEMPLAN buffers, 5 buffer states, 6 write log, 7 link table, whose start ends the log.
+    ;; Words 8..15 are 8 view bytes, 9 TENSORS bytes, 10 address of the ops, 11 buffer count, 12 scratch limit,
+    ;; 13 program kind, 14 its row limit and 15 the opcode. Words 16..39 are six operand slots of four words: expected
+    ;; rows, tag, view address and buffer state address. Words 40..48 restart with each program: 40..43 are the layers
+    ;; whose KV has been written, 44..47 those that attended and 48 counts the logits ops.
+
+    ;; META and the current op.
+    (def- plan_meta ((cx (ptr u64 mut))) -> (values (ptr u32) (ptr u32))
+      (return (values (ptr-load-u64 cx 0) (ptr-load-u64 cx 1))))
+
+    ;; The 32-byte view record that a view id selects. Its words are target + (mode << 32), offset,
+    ;; stride + (row bytes << 32) and the row count, whose reserved high half is zero.
+    (def- plan_record ((cx (ptr u64 mut)) (id i64)) -> (values (ptr u64) i64)
+      (return (values (call-leaf span_at (ptr-load-u64 cx 2) (ptr-load-u64 cx 8) (* 32 id) 32) id)))
+
+    ;; The view of operand k, whose id plan_op has checked.
+    (def- plan_view ((cx (ptr u64 mut)) (k i64)) -> (values (ptr u64) i64)
+      (return (values (ptr-load-u64 cx (+ 18 (* 4 k))) 0)))
+
+    ;; The id of a view record.
+    (def- plan_id ((cx (ptr u64 mut)) (v (ptr u64))) -> i64
+      (return (bit-and (shr (- (ptr-addr v) (ptr-load-u64 cx 2)) 5) 65535)))
+
+    ;; ROWS_N is the only variable mode. Encode the two endpoints (min in the upper half).
+    (def- plan_rows ((v (ptr u64)) (p i64)) -> i64
+      (let ((mode i64 (shr (ptr-load-u64 v 0) 32)))
+        (return (if (= mode 0) (* 0x100000001 (ptr-load-u64 v 3)) (+ 0x100000000 (if (= mode 1) p 1))))))
+
+    ;; The 64-byte tensor record that a view names, or null for a buffer view.
+    (def- plan_tensor ((cx (ptr u64 mut)) (v (ptr u64))) -> (values (ptr u32) i64)
+      (let ((id i64 (- (bit-and (ptr-load-u64 v 0) 0xffffffff) 0x80000000)))
+        (if (< id 0) (return (values 0 0)))
+        (return (values (call-leaf span_at (ptr-load-u64 cx 3) (ptr-load-u64 cx 9) (+ 16 (* 64 id)) 64) 0))))
+
+    ;; F32 vector/matrix shapes are exact except positional tables and STFT, which may have extra rows.
+    ;; A negative height specifies the minimum. All tensors here must be full views.
+    (def- plan_f32 ((cx (ptr u64 mut)) (k i64) (w i64) (h i64)) -> i64
+      (let-mv ((v (ptr u64)) (id i64)) (call-leaf plan_view cx k)
+        (let-mv ((e (ptr u32)) (z i64)) (call-leaf plan_tensor cx v)
+          (let ((n i64 (ptr-load-u64 v 3)))
+            (if (or (ptr-null? e) (if (< h 0) (< n (- 0 h)) (!= n h)) (!= (bit-and (ptr-load-u32 e 1) 65535) 0)
+                    (!= (ptr-load-u32 e 4) w)
+                    (!= n (* (ptr-load-u32 e 5) (* (ptr-load-u32 e 6) (ptr-load-u32 e 7))))) (return 0))
+            (return 1)))))))
+
+;; Code and arity rules. Bit i of an opcode mask selects Appendix A.9 operation i.
+(def xa-mlm-signature-src ()
+  '(
+    ;; Check the program and model first, even if the signature is malformed.
+    (def- plan_header ((a (ptr u32)) (o (ptr u32)) (prog i64)) -> i64
+      (let* ((f1 i64 (ptr-load-u32 o 15)) (op i64 (bit-and (ptr-load-u32 o 0) 65535))
+             (fl i64 (shr (ptr-load-u32 o 0) 16))
+             (n i64 (ptr-load-u32 o 1))
+             (kind i64 (ptr-load-u32 a 0))
+             (mask i64 (shl 1 op)) (x i64 (ptr-load-u32 o 8)) (y i64 (ptr-load-u32 o 9))
+             (allowed i64 (cond ((= prog 1) 0x107e0ffe) ((= prog 2) 0xb9308e8)
+                                ((= prog 3) 0x2601f000) (t 0x7c01208e8))))
+        (if (or (= (bit-and allowed mask) 0) (and (!= kind 2) (!= (bit-and mask 0x18400000) 0))
+                (and (!= kind 1) (or (= op 18) (and (= op 19) (!= (bit-and fl 8) 0))))
+                (and (= op 20) (= y (if (= prog 1) 1 0)))) (return 120))
+        ;; Eight little-endian bytes per immediate: arity[2:0], integer count[5:3], f0 mode[7:6]
+        ;; (zero, norm epsilon or positive finite). Bias, fused RoPE, STFT, attention and pool extend arity.
+        (let* ((rules i64 (cond ((< op 8) 0x0b030a4a4b4b0300) ((< op 16) 0x130a0a0a120a0a0b)
+                                ((< op 24) 0x0b0002920a13031a) ((< op 32) 0x0b02158a0a0a330b) (t 0x0a0a0b)))
+               (rule i64 (bit-and (shr rules (* 8 (bit-and op 7))) 255)) (want i64 (bit-and rule 7))
+               (k i64 (bit-and (shr rule 3) 7)) (mode i64 (shr rule 6)) (f i64 (ptr-load-u32 o 14))
+               (flags i64 (+ (* 3 (bit-and (shr 0x42c op) 1))
+                             (+ (* 4 (bit-and (shr 0xa2000048 op) 1)) (* 16 (bit-and (shr 0x2010000 op) 1))))))
+          (if (= op 19) (set! flags 8))
+          (if (or (!= (bit-and fl (bit-not flags)) 0) (!= f1 0)) (return 121))
+          (cond
+            ((!= (bit-and fl 4) 0) (set! want (+ want 1)))
+            ((!= (bit-and fl 8) 0) (set! want 4))
+            ((and (= op 23) (= n 4)) (set! want 4))
+            ((= op 20) (if (> y 1) (return 121)) (set! want (+ 2 (* 2 y))))
+            ((= op 33) (if (> x 2) (return 121)) (if (= x 2) (progn (set! want 4) (set! mode 2)))))
+          (if (or (!= n want) (cond ((= mode 0) (!= f 0)) ((= mode 1) (!= f (ptr-load-u32 a 44)))
+                                    (t (u>= (- f 1) 0x7f7fffff)))) (return 121))
+          (while (< k 6)
+            (if (!= (ptr-load-u32 o (+ 8 k)) 0) (return 121))
+            (set! k (+ k 1)))
+          (return 0))))
+
+    ;; META limits the projection widths even for layout-zero slices.
+    (def- plan_width ((a (ptr u32)) (out i64)) -> i64
+      (let ((heads i64 (* (ptr-load-u32 a 13) (ptr-load-u32 a 15))) (ffn i64 (ptr-load-u32 a 12))
+            (extra i64 (ptr-load-u32 a (if (= out 0) 37 25))) (w i64 (ptr-load-u32 a 11)))
+        (if (!= out 0) (progn (set! heads (* 3 heads)) (set! ffn (* 2 ffn))))
+        (if (> heads w) (set! w heads))
+        (if (> ffn w) (set! w ffn))
+        (return (if (> extra w) extra w))))
+
+    ;; F32 or a complete number of A8 blocks, never a rounded-up partial block.
+    (def- plan_bytes ((k i64) (rep i64)) -> i64
+      (return (cond ((= rep 1) (* 4 k)) ((= rep 5) (* 36 (shr k 5))) (t (* 276 (shr k 8))))))))
+
+;; Decode weights and the shared scalar, normalization and quantization signatures. Each decoder runs once per op,
+;; stores every buffer slot with plan_slot and returns the scratch demand, or -1 for OP_SIG. plan_op has cleared the
+;; tags, so a slot that no decoder stores is a tensor.
+(def xa-mlm-projection-src ()
+  '(
+    ;; Slot k takes its expected row endpoints and (byte width << 16) + tag. Low tag bits: access, rep, in-place with
+    ;; slot 0, required role. Only reads may exceed the width. The zero result is the demand of most ops.
+    (def- plan_slot ((cx (ptr u64 mut)) (k i64) (rows i64) (width i64) (tag i64)) -> i64
+      (ptr-put-u64! cx (+ 16 (* 4 k)) rows)
+      (ptr-put-u64! cx (+ 17 (* 4 k)) (+ (shl width 16) tag))
+      (return 0))
+
+    ;; EMBED, LOGITS and MATMUL accept all weight dtypes. Only a plain MATMUL may use a row slice.
+    (def- plan_weight ((cx (ptr u64 mut))) -> i64
+      (let-mv ((a (ptr u32)) (o (ptr u32))) (call-leaf plan_meta cx)
+        (let ((op i64 (bit-and (ptr-load-u32 o 0) 65535)))
+          (let-mv ((v (ptr u64)) (id i64)) (call-leaf plan_view cx (if (= op 21) 1 0))
+            (let-mv ((e (ptr u32)) (z i64)) (call-leaf plan_tensor cx v)
+              (if (ptr-null? e) (return -1))
+              (let* ((nr i64 (ptr-load-u64 v 3)) (dt i64 (bit-and (ptr-load-u32 e 1) 65535)) (k i64 (ptr-load-u32 e 4))
+                     (rep i64 (if (< dt 2) 1 (if (<= dt 8) 5 6)))
+                     (bytes i64 (call-leaf plan_bytes k rep)))
+                (if (and (not (and (= op 6) (<= dt 1)))
+                         (!= nr (* (ptr-load-u32 e 5) (* (ptr-load-u32 e 6) (ptr-load-u32 e 7)))))
+                    (return -1))
+                (if (= op 6)
+                  (let-mv ((in (ptr u64)) (vid i64)) (call-leaf plan_view cx 1)
+                    (let ((rows i64 (call-leaf plan_rows in (ptr-load-u64 cx 14))))
+                      (if (or (> k (call-leaf plan_width a 0)) (> nr (call-leaf plan_width a 1))
+                              (and (= (ptr-load-u32 o 1) 4) (= (call-leaf plan_f32 cx 3 nr 1) 0))
+                              (and (!= (ptr-load-u64 cx 13) 1) (!= rows 0x100000001)
+                                   (!= rows (* 0x100000001 (ptr-load-u32 a 22)))))
+                          (return -1))
+                      (call-leaf plan_slot cx 1 rows bytes (+ 1 (* 4 rep)))
+                      (return (call-leaf plan_slot cx 2 rows (* 4 nr) 6)))))
+                (if (or (!= k (ptr-load-u32 a 11)) (!= nr (ptr-load-u32 a 16))) (return -1))
+                (let ((rows i64 (+ 0x100000000 (ptr-load-u64 cx 14))))
+                  (if (= op 1)
+                    (let-mv ((in (ptr u64)) (vid i64)) (call-leaf plan_view cx 1)
+                      (if (!= (ptr-load-u64 in 1) 0) (return -1))
+                      (call-leaf plan_slot cx 1 rows 4 77)
+                      (return (call-leaf plan_slot cx 2 rows (* 4 k) 6))))
+                  (call-leaf plan_slot cx 0 rows (* 4 k) 5)
+                  (return (if (< dt 2) 0 bytes)))))))))
+
+    ;; Elementwise, normalization and quantization. ADD and MUL allow either input in place.
+    (def- plan_element ((cx (ptr u64 mut))) -> i64
+      (let-mv ((a (ptr u32)) (o (ptr u32))) (call-leaf plan_meta cx)
+        (let-mv ((in (ptr u64)) (vid i64)) (call-leaf plan_view cx 0)
+          (let* ((x i64 (ptr-load-u32 o 8)) (op i64 (bit-and (ptr-load-u32 o 0) 65535))
+                 (fl i64 (shr (ptr-load-u32 o 0) 16))
+                 (q i64 (bit-and fl 3)) (p i64 (ptr-load-u64 cx 14))
+                 (hi i64 (cond ((= op 10) (ptr-load-u32 a 12)) ((= op 14) 262144) ((or (= op 12) (= op 13)) 65536)
+                               ((= op 26) 1024) ((= op 34) (ptr-load-u32 a 25))
+                               (t (call-leaf plan_width a (if (= op 5) 0 1)))))
+                 (rows i64 (cond ((= op 10) (+ 0x100000000 p)) ((= op 34) 0x100000001)
+                                 (t (call-leaf plan_rows in p))))
+                 (rep i64 (if (= q 0) 1 (+ 4 q))) (out i64 1) (tag i64 (+ 2 (* 4 rep)))
+                 (w i64 (if (= op 14) x (* 4 x))))
+            (if (or (u>= (- x 1) hi) (= q 3) (and (= op 5) (= q 0))
+                    (and (!= q 0) (!= (bit-and x (if (= q 1) 31 255)) 0))
+                    (and (= op 11) (> (ptr-load-u32 o 9) 2)) (and (= op 14) (!= (bit-and x 3) 0))
+                    (and (= op 34) (!= x hi))) (return -1))
+            (if (and (= q 0) (!= (bit-and (shl 1 op) 0x400003b8c) 0)) (set! tag 38))
+            (cond
+              ((<= op 3)
+               (if (or (= (call-leaf plan_f32 cx 1 x 1) 0) (and (>= fl 4) (= (call-leaf plan_f32 cx 3 x 1) 0)))
+                   (return -1))
+               (set! out 2))
+              ((or (= op 7) (= op 8)) (call-leaf plan_slot cx 1 rows w 5) (set! out 2)))
+            (call-leaf plan_slot cx 0 rows (if (or (= op 10) (= op 26)) (* 2 w) w) 5)
+            (return (call-leaf plan_slot cx out rows (if (= q 0) w (call-leaf plan_bytes x rep)) tag))))))))
+
+;; Remaining signatures.
+(def xa-mlm-decode-src ()
+  '(
+    ;; Attention checks include optional cosine and sine tables and full-mode source rows.
+    (def- plan_attention ((cx (ptr u64 mut))) -> i64
+      (let-mv ((a (ptr u32)) (o (ptr u32))) (call-leaf plan_meta cx)
+        (let* ((y i64 (ptr-load-u32 o 9)) (x i64 (ptr-load-u32 o 8)) (op i64 (bit-and (ptr-load-u32 o 0) 65535))
+               (hd i64 (ptr-load-u32 a 15)) (heads i64 (ptr-load-u32 a 13))
+               (kv i64 (ptr-load-u32 a 14))
+               (w i64 (* 4 (* hd heads))) (kw i64 (* 4 (* hd kv))) (src i64 (ptr-load-u32 a 22))
+               (rows i64 (+ 0x100000000 (ptr-load-u64 cx 14))) (all i64 (* 0x100000001 src)) (scratch i64 0))
+          (if (or (= op 18) (and (= op 19) (= (ptr-load-u32 o 1) 4)))
+            (let ((k i64 (- op 17)) (h i64 (- 0 (ptr-load-u32 a 17))))
+              (if (or (= (call-leaf plan_f32 cx k (shr hd 1) h) 0) (= (call-leaf plan_f32 cx (+ k 1) (shr hd 1) h) 0))
+                  (return -1))))
+          (if (or (= op 4) (= op 18))
+            (progn
+              (if (or (and (!= x heads) (!= x kv))
+                      (if (= op 4) (= (call-leaf plan_f32 cx 1 hd 1) 0) (!= y (ptr-load-u32 a 20)))) (return -1))
+              (return (call-leaf plan_slot cx 0 rows (* 4 (* x hd)) 7))))
+          (if (or (= op 20) (= op 28)) (set! scratch (* (udiv heads kv) (+ 264 (* 4 hd)))))
+          (if (and (= op 20) (!= y 0))
+            (progn
+              (if (or (!= x 0) (= src 0)) (return -1))
+              ;; Slot 0 reads and slot 3 writes the model width. Slots 1 and 2 read the KV width.
+              (call-leaf plan_slot cx 0 all w 5)
+              (call-leaf plan_slot cx 1 all kw 5)
+              (call-leaf plan_slot cx 2 all kw 5)
+              (call-leaf plan_slot cx 3 all w 6))
+            (progn
+              (if (or (>= x (ptr-load-u32 a 9)) (and (>= op 27) (= src 0))) (return -1))
+              (if (= op 27) (set! rows all))
+              (if (= scratch 0) (set! w kw))
+              (call-leaf plan_slot cx 0 rows w 5)
+              (call-leaf plan_slot cx 1 rows w (if (= scratch 0) 5 38))))
+          (return scratch))))
+
+    ;; Tensor pipelines share a read in slot 0, an F32 weight in slot 1 and a write in slot 2.
+    (def- plan_pipe ((cx (ptr u64 mut))) -> i64
+      (let-mv ((a (ptr u32)) (o (ptr u32))) (call-leaf plan_meta cx)
+        (let* ((y i64 (ptr-load-u32 o 9)) (x i64 (ptr-load-u32 o 8)) (op i64 (bit-and (ptr-load-u32 o 0) 65535))
+               (prog i64 (ptr-load-u64 cx 13))
+               (src i64 (ptr-load-u32 a 22)) (emb i64 (ptr-load-u32 a 11)) (r i64 1) (s i64 x)
+               (w i64 emb) (h i64 emb) (in i64 emb) (out i64 emb) (scratch i64 0))
+          (cond
+            ((= op 17)
+             (set! r (if (= prog 1) 1 src)) (set! s r)
+             (set! h (- 0 (if (= prog 1) (ptr-load-u32 a 17) src))))
+            ((= op 23)
+             (if (u>= (- x 1) 4096) (return -1))
+             (set! in (+ 400 (* 160 (- x 1)))) (set! w 400) (set! h -1)
+             (set! out (ptr-load-u32 a 38)) (set! scratch 1600))
+            ((= op 24)
+             (if (u>= (- x 1) 4096) (return -1))
+             (set! r x) (set! w (ptr-load-u32 a 38)) (set! in w) (set! h (ptr-load-u32 a 37))
+             (set! out h))
+            ((= op 25)
+             (let ((k i64 (ptr-load-u32 o 10)) (stride i64 (ptr-load-u32 o 11))
+                   (pad i64 (if (>= (shr (ptr-load-u32 o 0) 16) 16) 2 0)))
+               (set! r (ptr-load-u32 o 12)) (set! s (ptr-load-u32 o 13))
+               (if (or (u>= (- x 1) 2048) (u>= (- y 1) 2048) (u>= (- k 1) 1024) (= stride 0)
+                       (u>= (- r 1) 4096) (< (+ r pad) k) (!= s (+ 1 (udiv (- (+ r pad) k) stride)))) (return -1))
+               (set! w (* k x)) (set! h y) (set! in x) (set! out y) (set! scratch (* 4 w))))
+            ((= op 31)
+             (let* ((im i64 (ptr-load-u32 a 24)) (ps i64 (ptr-load-u32 a 39)) (side i64 (udiv im ps)))
+               (if (or (u>= (- x 1) (* side side)) (u> (- src x) 1)) (return -1))
+               (set! in (* 3 (* im im))) (set! w (* 3 (* ps ps))) (set! scratch (* 4 w))))
+            (t (if (or (= x 0) (!= (+ x 1) src)) (return -1)) (set! r x) (set! s src) (set! h 1)))
+          (if (= (call-leaf plan_f32 cx 1 w h) 0) (return -1))
+          (if (= (ptr-load-u32 o 1) 4)
+            (if (= (call-leaf plan_f32 cx 3 (if (= op 23) 400 h) (if (= op 23) -2 1)) 0) (return -1)))
+          (if (= prog 1)
+            (progn (set! r (+ 0x100000000 (ptr-load-u64 cx 14))) (set! s r))
+            (progn (set! r (* 0x100000001 r)) (set! s (* 0x100000001 s))))
+          (call-leaf plan_slot cx 0 r (* 4 in) 5)
+          (call-leaf plan_slot cx 2 s (* 4 out) (if (= op 17) 38 6))
+          (return scratch))))
+
+    ;; The allowlist and arity have already been checked. The other scalar paths use fixed one-row shapes.
+    (def- plan_decode ((cx (ptr u64 mut))) -> i64
+      (let-mv ((a (ptr u32)) (o (ptr u32))) (call-leaf plan_meta cx)
+        (let* ((y i64 (ptr-load-u32 o 9)) (x i64 (ptr-load-u32 o 8)) (op i64 (bit-and (ptr-load-u32 o 0) 65535))
+               (one i64 0x100000001) (mask i64 (shl 1 op)))
+          (cond
+            ((!= (bit-and mask 0x200042) 0) (return (call-leaf plan_weight cx)))
+            ((!= (bit-and mask 0x181c0010) 0) (return (call-leaf plan_attention cx)))
+            ((!= (bit-and mask 0x404007fff) 0) (return (call-leaf plan_element cx)))
+            ((= op 22) (return 0))
+            ((<= op 16)
+             (let-mv ((v (ptr u64)) (vid i64)) (call-leaf plan_view cx 0)
+               (let ((rows i64 (call-leaf plan_rows v 1)))
+                 (if (= op 15)
+                   (progn
+                     (if (or (u> (- x 4) 262140) (u> (- y 4) 262140) (!= (bit-and (bit-or x y) 3) 0)) (return -1))
+                     (call-leaf plan_slot cx 0 rows x 5)
+                     (call-leaf plan_slot cx 1 rows y 5)
+                     (return (call-leaf plan_slot cx 2 rows (+ x y) 6))))
+                 (let ((z i64 (ptr-load-u32 o 10)))
+                   (if (or (u>= (- x 1) 480000) (>= y x) (>= z (if (= (shr (ptr-load-u32 o 0) 16) 0) x 480001)))
+                       (return -1))
+                   (call-leaf plan_slot cx 0 rows (* 4 x) 5)
+                   (return (call-leaf plan_slot cx 1 rows (* 4 (+ x (+ y z))) 6))))))
+            ((= op 29)
+             (let ((h i64 (ptr-load-u32 a 35)))
+               (if (or (u>= (- x 1) 1024) (!= y h) (= (call-leaf plan_f32 cx 2 (+ x h) (* 4 h)) 0)
+                       (and (= (ptr-load-u32 o 1) 6) (= (call-leaf plan_f32 cx 5 (* 4 h) 1) 0)))
+                 (return -1))
+               (call-leaf plan_slot cx 0 one (* 4 x) 5)
+               (call-leaf plan_slot cx 1 one (* 8 h) 581)
+               (call-leaf plan_slot cx 3 one (* 4 h) 6)
+               (return (call-leaf plan_slot cx 4 one (* 8 h) 646))))
+            ((= op 30)
+             (let* ((im i64 (ptr-load-u32 a 24)) (rgb i64 (* 3 (* im im))))
+               (call-leaf plan_slot cx 0 one rgb 209)
+               (return (call-leaf plan_slot cx 1 one (* 4 rgb) 6))))
+            ((= op 33)
+             (let* ((rows i64 (* one (ptr-load-u32 a 22))) (hd i64 (ptr-load-u32 a 15))
+                    (w i64 (if (= x 2) (* hd (ptr-load-u32 a 13)) (ptr-load-u32 a 11))))
+               (if (= x 2)
+                 (progn
+                   (if (= (call-leaf plan_f32 cx 0 w 1) 0) (return -1))
+                   (call-leaf plan_slot cx 1 rows (* 4 w) 5)
+                   (call-leaf plan_slot cx 2 rows (* 4 w) 5)
+                   (call-leaf plan_slot cx 3 one (* 4 w) 6)
+                   (return (+ 264 (* 4 hd)))))
+               (call-leaf plan_slot cx 0 rows (* 4 w) 5)
+               (return (call-leaf plan_slot cx 1 one (* 4 w) 6))))
+            (t (return (call-leaf plan_pipe cx)))))))))
+
+;; Workspace lifetime: persistent role and global end survive programs. All other fields reset per program.
+(def xa-mlm-operands-src ()
+  '(
+    ;; Checked exclusive end. The span of u32 rows fits u64 even at maximum stride; reject before adding off.
+    (def ampk_view_end ((off i64) (st i64) (w i64) (n i64)) -> i64
+      (let ((span i64 (+ (* (- n 1) st) w)))
+        (if (or (u>= off 281474976710656) (u>= span (- 281474976710656 off))) (return -1))
+        (return (+ off span))))
+
+    ;; Only the row containing d or its successor can intersect the later view's first row. Later pairs
+    ;; repeat that phase with fewer rows left. Compare unsigned even before validating the 48-bit end.
+    (def ampk_view_hit ((d i64) (st i64) (w i64) (n i64) (other i64)) -> i64
+      (if (u< d w) (return 1))
+      (if (or (<= n 1) (u>= d (+ (* (- n 1) st) w))) (return 0))
+      (let ((r i64 (urem d st)))
+        (if (< r w) (return 1))
+        (return (if (< (- st r) other) 1 0))))
+
+    ;; Six u64 words per buffer: role + (subrow << 8) + (rep << 16) + (refs << 32) + (writes << 48), global end,
+    ;; first + (last << 32) op, stride + (head << 32), row end and peak end. First and last are one-based, so zero means
+    ;; unused. The head is a one-based view ID.
+    (struct-layout State (bits u64) (global u64) (span u64) (grid u64) (row u64) (peak u64))
+
+    ;; Compute the required workspace: seven bytes of alignment headroom, the 392-byte context, the states, the
+    ;; log and the links. Reuse the 16-write rings for sweeps. One bucket contains at most 256 ops times six operands.
+    (def ampk_plan_need ((nb i64) (nv i64)) -> i64
+      (if (= nb 0) (return 8))
+      (let ((sweep i64 (+ 32 (* 24 (if (< nv 1536) nv 1536)))) (log i64 (* 64 nb)))
+        (return (+ 399 (+ (* nb (sizeof State)) (+ (if (> sweep log) sweep log) (* 4 nv)))))))
+
+    ;; The state of a buffer. Buffer ids index the state and MEMPLAN tables alike.
+    (def- plan_state ((cx (ptr u64 mut)) (id i64)) -> (values (ptr u64 mut) i64)
+      (return (values (call-leaf span_at (ptr-load-u64 cx 5) (* (sizeof State) (ptr-load-u64 cx 11))
+                                 (* (sizeof State) id) (sizeof State)) id)))
+
+    ;; The byte size of a buffer whose id plan_state has checked, or that is below the buffer count.
+    (def- plan_size ((cx (ptr u64 mut)) (id i64)) -> i64
+      (let-mv ((buf (ptr u64)) (z i64)) (call-leaf span_ro64 (+ (ptr-load-u64 cx 4) (* 32 id)))
+        (return (ptr-load-u64 buf 2))))
+
+    ;; Validate one buffer slot. Do not publish views into an output bucket for reads.
+    (def- plan_operand ((cx (ptr u64 mut)) (k i64) (want i64) (tag i64)) -> i64
+      (let-mv ((v (ptr u64)) (z i64)) (call-leaf plan_view cx k)
+      (let-mv ((s (ptr u64 mut)) (id i64)) (call-leaf plan_state cx (bit-and (ptr-load-u64 v 0) 0xffffffff))
+        (ptr-put-u64! cx (+ 19 (* 4 k)) (ptr-addr s))
+        (let* ((vid i64 (call-leaf plan_id cx v)) (off i64 (ptr-load-u64 v 1)) (sw i64 (ptr-load-u64 v 2))
+               (st i64 (bit-and sw 0xffffffff)) (rb i64 (shr sw 32)) (n i64 (bit-and want 0xffffffff))
+               (end i64 (call-leaf ampk_view_end off st rb n)) (acc i64 (bit-and tag 3)))
+          (if (and (= (ptr-load-u64 cx 13) 1) (or (!= (shr (ptr-load-u64 v 0) 32) 1) (> (+ off rb) st))) (return 131))
+          (if (or (!= (call-leaf plan_rows v (ptr-load-u64 cx 14)) want)
+                  (if (= acc 1) (< rb (shr tag 16)) (!= rb (shr tag 16))) (u> end (call-leaf plan_size cx id)))
+              (return 122))
+          (let* ((rep i64 (bit-and (shr tag 2) 7))
+                 (unit i64 (if (= rep 6) 276 (bit-and (shr 0x240104020400 (* 8 rep)) 255))))
+            (if (or (!= (urem off unit) 0) (!= (urem st unit) 0) (!= (urem rb unit) 0)) (return 123))
+            ;; Check a role's representation before its write and read permissions. Roles with no rep reject all.
+            (let* ((bits i64 (ptr-load-u64 s 0)) (role i64 (bit-and bits 255)) (req i64 (bit-and (shr tag 6) 1023))
+                   (old i64 (bit-and (shr bits 16) 255)))
+              (if (and (!= req 0) (!= req role)) (return 125))
+              (if (!= role 0)
+                (progn
+                  (if (!= rep (bit-and (shr 0x40011031114130 (* 4 role)) 15)) (return 123))
+                  (if (and (!= acc 1) (= (bit-and 0x460 (shl 1 role)) 0)) (return 125))
+                  (if (and (!= acc 2)
+                           (= (bit-and (cond ((= role 1) 2) ((= role 3) 0x40000000) ((= role 2) 0x818000)
+                                             ((= role 9) 0x20008000) (t 0)) (shl 1 (ptr-load-u64 cx 15))) 0))
+                      (return 125))))
+              (if (and (!= old 0) (!= old rep)) (return 123))
+              (let ((grid i64 (ptr-load-u64 s 3)) (rest i64 0))
+                (if (and (!= (bit-and grid 0xffffffff) 0) (!= (bit-and grid 0xffffffff) st))
+                    (return (if (= (ptr-load-u64 cx 13) 1) 131 132)))
+                (if (= (ptr-load-u64 cx 13) 1) (set! rest off)
+                  (if (> n 1) (progn (set! rest (urem off st)) (if (< rb st) (set! bits (bit-or bits 256))))))
+                (ptr-put-u64! s 0 (bit-or bits (shl rep 16)))
+                (if (> (+ rb rest) (ptr-load-u64 s 4)) (ptr-put-u64! s 4 (+ rb rest)))
+                (if (> end (ptr-load-u64 s 5)) (ptr-put-u64! s 5 end))
+                (if (> end (ptr-load-u64 s 1)) (ptr-put-u64! s 1 end))
+                (if (or (= role 0) (!= acc 1))
+                  (let-mv ((links (ptr u32 mut)) (zl i64)) (call-leaf span_p32 (ptr-load-u64 cx 7))
+                    (if (= (ptr-load-u32 links vid) 0xffffffff)
+                      (progn
+                        (ptr-put-u32! links vid (shr grid 32))
+                        (set! grid (shl (+ 1 vid) 32))))))
+                (ptr-put-u64! s 3 (bit-or grid st))
+                (return 0))))))))
+
+    ;; Equal stride, ordered by first byte. The maximal row count subsumes all shorter executions.
+    (def- plan_overlap ((i (ptr u64)) (j (ptr u64)) (p i64)) -> i64
+      (let ((delta i64 (- (ptr-load-u64 j 1) (ptr-load-u64 i 1))) (a i64 (ptr-load-u64 i 2)) (b i64 (ptr-load-u64 j 2))
+            (rows i64 0))
+        (if (< delta 0)
+          (progn (set! delta (- 0 delta)) (set! rows (call-leaf plan_rows j p))
+                 (set! b a) (set! a (ptr-load-u64 j 2)))
+          (set! rows (call-leaf plan_rows i p)))
+        (return (call-leaf ampk_view_hit delta (bit-and a 0xffffffff) (shr a 32) (bit-and rows 0xffffffff)
+                           (shr b 32)))))
+
+    ;; At most six slots. Only an exact, explicitly permitted read may alias a write. Two bits per slot of accs hold its
+    ;; access, and bit 12 + k lets slot k write in place.
+    (def- plan_alias ((cx (ptr u64 mut)) (n i64) (accs i64)) -> i64
+      (let ((a i64 0))
+        (while (< a n)
+          (if (!= (bit-and (shr accs (* 2 a)) 2) 0)
+            (let-mv ((i (ptr u64)) (vi i64)) (call-leaf plan_view cx a)
+              (let ((b i64 0))
+                (while (< b n)
+                  (let-mv ((j (ptr u64)) (vj i64)) (call-leaf plan_view cx b)
+                  (let ((same i64 0))
+                    (while (and (< same 4) (= (ptr-load-u64 i same) (ptr-load-u64 j same))) (set! same (+ same 1)))
+                    (if (and (!= a b)
+                             (= (bit-and (bit-xor (ptr-load-u64 i 0) (ptr-load-u64 j 0)) 0xffffffff) 0)
+                             (!= (call-leaf plan_overlap i j (ptr-load-u64 cx 14)) 0))
+                      (if (or (!= (bit-and (shr accs (* 2 b)) 3) 1)
+                              (not (or (and (= b 0) (!= (bit-and (shr accs (+ 12 a)) 1) 0))
+                                       (and (<= b 1) (u< (- (ptr-load-u64 cx 15) 7) 2))))
+                              (!= same 4)) (return 124)))))
+                  (set! b (+ b 1))))))
+          (set! a (+ a 1)))
+        (return 0)))
+
+    ;; The newest intersecting write must contain the read at both row endpoints, not just in byte extent.
+    (def- plan_init ((cx (ptr u64 mut)) (v (ptr u64)) (ring (ptr u32 mut)) (count i64)) -> i64
+      (let ((k i64 count) (p i64 (ptr-load-u64 cx 14)))
+        (while (and (> k 0) (< (- count k) 16))
+          (set! k (- k 1))
+          (let-mv ((j (ptr u64)) (id i64)) (call-leaf plan_record cx (ptr-load-u32 ring (bit-and k 15)))
+            (if (!= (call-leaf plan_overlap v j p) 0)
+              (let ((lo i64 (ptr-load-u64 v 1)) (start i64 (ptr-load-u64 j 1))
+                    (r i64 (call-leaf plan_rows v p)) (s i64 (call-leaf plan_rows j p)))
+                (return (if (and (<= start lo)
+                                 (<= (+ lo (shr (ptr-load-u64 v 2) 32)) (+ start (shr (ptr-load-u64 j 2) 32)))
+                                 (>= (shr s 32) (shr r 32)) (>= (bit-and s 0xffffffff) (bit-and r 0xffffffff)))
+                          0 128))))))
+        (return 128)))))
+
+;; Program-local diagnostics are packed as in the structural pass: check + 256 * where.
+(def xa-mlm-flow-src ()
+  '(
+    ;; Count one reference per distinct buffer, check every read, then publish the writes atomically per op. A location
+    ;; is relative to this op, whose index the caller adds.
+    (def- plan_refs ((cx (ptr u64 mut)) (n i64) (accs i64) (index i64)) -> i64
+      (let ((pass i64 0))
+        (while (< pass 3)
+          (let ((k i64 0))
+            (while (< k n)
+              (let ((acc i64 (bit-and (shr accs (* 2 k)) 3)))
+                (if (!= acc 0)
+                  (let-mv ((v (ptr u64)) (zv i64)) (call-leaf plan_view cx k)
+                  (let-mv ((s (ptr u64 mut)) (zs i64)) (call-leaf span_p64 (ptr-load-u64 cx (+ 19 (* 4 k))))
+                    (let ((bits i64 (ptr-load-u64 s 0)) (id i64 (bit-and (ptr-load-u64 v 0) 0xffffffff)))
+                      (if (= pass 0)
+                        (let ((span i64 (ptr-load-u64 s 2)) (time i64 (+ index 1)))
+                          (if (!= (shr span 32) time)
+                            (let ((refs i64 (bit-and (shr bits 32) 65535)))
+                              (if (>= refs 256) (return (+ 127 (* 256 (- id index)))))
+                              (ptr-put-u64! s 0 (+ bits 0x100000000))
+                              (ptr-put-u64! s 2 (bit-or (shl time 32)
+                                                        (if (= refs 0) time (bit-and span 0xffffffff)))))))
+                        (if (and (= (bit-and bits 255) 0) (!= (bit-and acc pass) 0))
+                          (let-mv ((ring (ptr u32 mut)) (z i64)) (call-leaf span_p32 (+ (ptr-load-u64 cx 6) (* 64 id)))
+                            (let ((count i64 (shr bits 48)))
+                              (if (= pass 1)
+                                (if (!= (call-leaf plan_init cx v ring count) 0) (return 128))
+                                (progn
+                                  (ptr-put-u32! ring (bit-and count 15) (call-leaf plan_id cx v))
+                                  (ptr-put-u64! s 0 (+ bits 0x1000000000000)))))))))))))
+              (set! k (+ k 1))))
+          (set! pass (+ pass 1)))
+        (return 0)))
+
+    ;; STEP orders logits then optional rules. Each layer must be written once before attention.
+    (def- plan_sequence ((cx (ptr u64 mut)) (layer i64)) -> i64
+      (let* ((op i64 (ptr-load-u64 cx 15)) (step i64 (ptr-load-u64 cx 13)) (logits i64 (ptr-load-u64 cx 48))
+             (word i64 (+ 40 (bit-and (shr layer 6) 3))) (bit i64 (shl 1 (bit-and layer 63)))
+             (kv i64 (bit-and (ptr-load-u64 cx word) bit)))
+        (if (= step 1)
+          (progn
+            (if (!= logits (if (= op 22) 1 0)) (return 131))
+            (if (or (= op 21) (= op 22)) (ptr-put-u64! cx 48 (+ logits 1)))
+            (if (= op 20)
+              (progn
+                (if (or (= kv 0) (!= (bit-and (ptr-load-u64 cx (+ word 4)) bit) 0)) (return 131))
+                (ptr-put-u64! cx (+ word 4) (bit-or (ptr-load-u64 cx (+ word 4)) bit))))))
+        (if (or (= op 19) (= op 27))
+          (progn
+            (if (!= kv 0) (return 131))
+            (ptr-put-u64! cx word (bit-or (ptr-load-u64 cx word) bit))))
+        (return 0)))
+
+    ;; Tensor-vs-buffer checks precede scratch, then all footprints precede alias and initialization checks.
+    (def- plan_op ((cx (ptr u64 mut)) (index i64)) -> i64
+      (ptr-put-u64! cx 1 (+ (ptr-load-u64 cx 10) (* 64 index)))
+      (let-mv ((a (ptr u32)) (o (ptr u32))) (call-leaf plan_meta cx)
+        (let* ((accs i64 0) (n i64 (ptr-load-u32 o 1)) (k i64 0)
+               (bad i64 (call-leaf plan_header a o (ptr-load-u64 cx 13))))
+          (if (!= bad 0) (return bad))
+          (ptr-put-u64! cx 15 (bit-and (ptr-load-u32 o 0) 65535))
+          (while (< k n)
+            (let-mv ((v (ptr u64)) (vid i64)) (call-leaf plan_record cx (ptr-load-u32 o (+ 2 k)))
+              (ptr-put-u64! cx (+ 17 (* 4 k)) 0)
+              (ptr-put-u64! cx (+ 18 (* 4 k)) (ptr-addr v)))
+            (set! k (+ k 1)))
+          (set! k 0)
+          (let ((need i64 (call-leaf plan_decode cx)))
+            (if (< need 0) (return 121))
+            (while (< k n)
+              (let ((tag i64 (ptr-load-u64 cx (+ 17 (* 4 k)))))
+                (let-mv ((v (ptr u64)) (vid i64)) (call-leaf plan_view cx k)
+                  (if (!= (bit-and (shr (ptr-load-u64 v 0) 31) 1) (if (= tag 0) 1 0)) (return 121)))
+                (set! accs (bit-or accs (bit-or (shl (bit-and tag 3) (* 2 k)) (shl (bit-and (shr tag 5) 1) (+ 12 k))))))
+              (set! k (+ k 1)))
+            (if (> need (ptr-load-u64 cx 12)) (return 126)))
+          (set! k 0)
+          (while (< k n)
+            (let ((tag i64 (ptr-load-u64 cx (+ 17 (* 4 k)))))
+              (if (!= tag 0)
+                (progn
+                  (set! bad (call-leaf plan_operand cx k (ptr-load-u64 cx (+ 16 (* 4 k))) tag))
+                  (if (!= bad 0) (return bad)))))
+            (set! k (+ k 1)))
+          (set! bad (call-leaf plan_alias cx n accs))
+          (if (!= bad 0) (return bad))
+          (set! bad (call-leaf plan_refs cx n accs index))
+          (if (!= bad 0) (return bad))
+          (return (call-leaf plan_sequence cx (ptr-load-u32 o 8))))))))
+
+;; Numeric keys keep division and view decoding out of heap comparisons in all three sweeps.
+(def xa-mlm-sort-src ()
+  '(
+    ;; Store word in elements i up to end.
+    (def- plan_fill ((q (ptr u32 mut)) (i i64) (end i64) (word i64)) -> i64
+      (while (< i end)
+        (ptr-put-u32! q i (bit-and word 0xffffffff))
+        (set! i (+ i 1)))
+      (return 0))
+
+    ;; Heap sort count unsigned 64-bit keys. Optionally compact their low halves in place afterwards. The longest list
+    ;; is the 4,096 corners of 1,024 buffers, so 16-bit index masks change nothing and cost less than range checks.
+    (def- plan_sort ((q (ptr u64 mut)) (count i64) (narrow i64)) -> i64
+      (let ((start i64 (shr count 1)) (n i64 count))
+        (while (> n 1)
+          (let ((value i64 0) (root i64 0) (child i64 1))
+            (if (> start 0)
+              (progn (set! start (- start 1)) (set! root start) (set! value (ptr-load-u64 q (bit-and start 65535))))
+              (progn (set! n (- n 1)) (set! value (ptr-load-u64 q (bit-and n 65535)))
+                     (ptr-put-u64! q (bit-and n 65535) (ptr-load-u64 q 0))))
+            (set! child (+ 1 (* 2 root)))
+            (while (< child n)
+              (let ((key i64 (ptr-load-u64 q (bit-and child 65535))))
+                (if (< (+ child 1) n)
+                  (let ((right i64 (ptr-load-u64 q (bit-and (+ child 1) 65535))))
+                    (if (u> right key) (progn (set! child (+ child 1)) (set! key right)))))
+                (if (u<= key value) (break))
+                (ptr-put-u64! q (bit-and root 65535) key)
+                (set! root child)
+                (set! child (+ 1 (* 2 root)))))
+            (ptr-put-u64! q (bit-and root 65535) value)))
+        (if (!= narrow 0)
+          (let-mv ((half (ptr u32 mut)) (z i64)) (call-leaf span_p32 (ptr-addr q))
+            (while (< n count)
+              (ptr-put-u32! half (bit-and n 65535) (ptr-load-u32 half (bit-and (* 2 n) 131071)))
+              (set! n (+ n 1)))))
+        (return 0)))
+
+    ;; First of m + 1 ascending columns that is not less than x, which the last one is.
+    (def- plan_bound ((q (ptr u32 mut)) (n i64) (x i64)) -> i64
+      (let ((lo i64 0))
+        (while (< lo n)
+          (let ((mid i64 (shr (+ lo n) 1)))
+            (if (< (ptr-load-u32 q mid) x) (set! lo (+ mid 1)) (set! n mid))))
+        (return lo)))
+
+    ;; A 2*m relative tree over compressed columns. Normalize both boundary paths so that each pair
+    ;; of siblings has minimum zero, leaving the global coverage minimum in node 1. Even with both pieces per view, node
+    ;; sums fit i16.
+    (def- plan_columns ((q (ptr u32 mut)) (tree (ptr u16 mut)) (m i64) (x i64) (y i64) (delta i64)) -> i64
+      (let* ((lo i64 (+ m (call-leaf plan_bound q m x))) (hi i64 (+ m (call-leaf plan_bound q m y)))
+             (l i64 lo) (r i64 hi) (pass i64 0))
+        (while (< l r)
+          (if (!= (bit-and l 1) 0) (ptr-put-u16! tree l (bit-and (+ (ptr-load-u16 tree l) delta) 65535)))
+          (if (!= (bit-and r 1) 0) (ptr-put-u16! tree (- r 1) (bit-and (+ (ptr-load-u16 tree (- r 1)) delta) 65535)))
+          (set! l (shr (+ l 1) 1)) (set! r (shr r 1)))
+        (while (< pass 2)
+          (let ((c i64 (if (= pass 0) lo (- hi 1))))
+            (while (> c 1)
+              (let* ((a i64 (sar (shl (ptr-load-u16 tree c) 48) 48))
+                     (b i64 (sar (shl (ptr-load-u16 tree (bit-xor c 1)) 48) 48)) (low i64 (if (< a b) a b)))
+                (ptr-put-u16! tree c (bit-and (- a low) 65535))
+                (ptr-put-u16! tree (bit-xor c 1) (bit-and (- b low) 65535))
+                (set! c (shr c 1))
+                (ptr-put-u16! tree c (bit-and (+ (ptr-load-u16 tree c) low) 65535)))))
+          (set! pass (+ pass 1)))
+        (return 0)))))
+
+;; Cover the requested prefix in O(V log V), never expanding a strided view into individual rows.
+(def xa-mlm-cover-src ()
+  '(
+    ;; Width zero sorts by opening byte, stride by closing row. A link is the view ID plus one. The caller has counted
+    ;; the list, so q holds every key.
+    (def- plan_order ((cx (ptr u64 mut)) (head i64) (addr i64) (width i64)) -> i64
+      (let-mv ((q (ptr u64 mut)) (z i64)) (call-leaf span_p64 addr)
+        (let-mv ((links (ptr u32 mut)) (zl i64)) (call-leaf span_p32 (ptr-load-u64 cx 7))
+          (let ((n i64 0))
+            (while (!= head 0)
+              (let-mv ((v (ptr u64)) (id i64)) (call-leaf plan_record cx (- head 1))
+                (let ((off i64 (ptr-load-u64 v 1))
+                      (rows i64 (bit-and (call-leaf plan_rows v (ptr-load-u64 cx 14)) 0xffffffff)))
+                  (ptr-put-u64! q n (+ (shl (+ off (* rows width)) 16) id))
+                  (set! head (ptr-load-u32 links (bit-and id 65535)))
+                  (set! n (+ n 1)))))
+            (return (call-leaf plan_sort q n 1))))))
+
+    ;; Narrowed columns (8n+12 bytes), two order vectors (4n each, rounded to 8), then the i16 tree
+    ;; (8n+8 bytes at most). The peak fits 24n+32, including temporary wide keys while sorting. A log that is too short
+    ;; for the list, which ampk_plan_need rules out, covers nothing.
+    (def- covers_buffer ((cx (ptr u64 mut)) (st i64) (head i64) (target i64)) -> i64
+      (if (= target 0) (return 1))
+      (if (= head 0) (return 0))
+      (let* ((full i64 (udiv target st)) (tail i64 (- target (* full st))) (end i64 (+ full (if (= tail 0) 0 1)))
+             (link i64 head) (n i64 0) (m i64 0) (k i64 1) (log i64 (ptr-load-u64 cx 6)))
+        (let-mv ((c8 (ptr u64 mut)) (z i64)) (call-leaf span_p64 log)
+        (let-mv ((c4 (ptr u32 mut)) (z1 i64)) (call-leaf span_p32 log)
+          (ptr-put-u64! c8 0 0) (ptr-put-u64! c8 1 st) (ptr-put-u64! c8 2 tail)
+          (while (!= link 0)
+            (let-mv ((v (ptr u64)) (id i64)) (call-leaf plan_record cx (- link 1))
+              (let* ((x i64 (urem (ptr-load-u64 v 1) st)) (y i64 (+ x (shr (ptr-load-u64 v 2) 32))))
+                (if (and (= (ptr-load-u64 v 1) 0) (= y st)
+                         (>= (bit-and (call-leaf plan_rows v (ptr-load-u64 cx 14)) 0xffffffff) end)) (return 1))
+                (set! n (+ n 1))
+                (if (> (+ (+ log 32) (* 24 n)) (ptr-load-u64 cx 7)) (return 0))
+                (let-mv ((ends (ptr u64 mut)) (z3 i64)) (call-leaf span_p64 (+ log (* 16 n)))
+                  (ptr-put-u64! ends 1 x)
+                  (ptr-put-u64! ends 2 (if (> y st) (- y st) y)))
+                (let-mv ((links (ptr u32 mut)) (z2 i64)) (call-leaf span_p32 (ptr-load-u64 cx 7))
+                  (set! link (ptr-load-u32 links (bit-and id 65535)))))))
+          (call-leaf plan_sort c8 (+ 3 (* 2 n)) 1)
+          ;; Column m is the stride, the largest one.
+          (let ((last i64 0))
+            (while (< k (+ 3 (* 2 n)))
+              (let ((x i64 (ptr-load-u32 c4 k)))
+                (if (!= x last) (progn (set! m (+ m 1)) (ptr-put-u32! c4 m x) (set! last x))))
+              (set! k (+ k 1))))
+          (let* ((open i64 (+ 4 (* 2 n))) (step i64 (bit-and (+ n 1) -2)) (top i64 (+ open (* 2 step)))
+                 (cur i64 0))
+            (call-leaf plan_order cx head (+ log (* 4 open)) 0)
+            (call-leaf plan_order cx head (+ log (* 4 (+ open step))) st)
+            (call-leaf plan_fill c4 top (+ top m) 0)
+            ;; Four monotone cursors in the free operand slots: opens, closes and the same pair shifted down one row for
+            ;; wraps.
+            (ptr-put-u64! cx 16 0) (ptr-put-u64! cx 17 0) (ptr-put-u64! cx 18 0) (ptr-put-u64! cx 19 0)
+            (let-mv ((tree (ptr u16 mut)) (z3 i64)) (call-leaf span_p16 (+ log (* 4 top)))
+              (while (< cur end)
+                (if (= cur full) (call-leaf plan_columns c4 tree m tail st 1))
+                (let ((next i64 (if (< cur full) full end)) (c i64 0))
+                  (while (< c 4)
+                    (let ((idx i64 (ptr-load-u64 cx (+ 16 c))))
+                      (while (< idx n)
+                        (let-mv ((v (ptr u64)) (id i64))
+                            (call-leaf plan_record cx
+                                       (bit-and (ptr-load-u32 c4 (+ (+ open idx) (* step (bit-and c 1)))) 65535))
+                          (let* ((off i64 (ptr-load-u64 v 1)) (row i64 (udiv off st)) (x i64 (- off (* row st)))
+                                 (y i64 (+ x (shr (ptr-load-u64 v 2) 32))))
+                            (if (>= c 2)
+                              (progn
+                                (if (<= y st) (progn (set! idx (+ idx 1)) (continue)))
+                                (set! y (- y st)) (set! x 0) (set! row (+ row 1))))
+                            (if (= (bit-and c 1) 1)
+                                (set! row (+ row (bit-and (call-leaf plan_rows v (ptr-load-u64 cx 14)) 0xffffffff))))
+                            (if (!= row cur) (progn (if (< row next) (set! next row)) (break)))
+                            (call-leaf plan_columns c4 tree m x (if (> y st) st y) (- 1 (* 2 (bit-and c 1))))))
+                        (set! idx (+ idx 1)))
+                      (ptr-put-u64! cx (+ 16 c) idx))
+                    (set! c (+ c 1)))
+                  (if (= (ptr-load-u16 tree 1) 0) (return 0))
+                  (set! cur next)))
+              (return 1)))))))))
+
+;; Static-region byte intervals are half-open; time intervals are closed.
+(def xa-mlm-live-src ()
+  '(
+    ;; Sort the used buffers by first op into the write log. A used buffer isn't empty, because every footprint and role
+    ;; size is positive. Role buffers are live throughout every program. Report the lexicographically first pair of IDs,
+    ;; not the first collision in op order.
+    ;;
+    ;; Compare each buffer only with the later ones that start before it dies. That is fast for real plans, but quadratic
+    ;; when most buffers are live together. Once more than 8,192 pairs have been compared, finish the current buffer (at
+    ;; most 9,215 pairs in all) and start again with a sweep in O(B log B).
+    ;;
+    ;; The sweep takes each buffer as a rectangle, its first and last op by its low and high address, and visits the four
+    ;; corners of all of them by address. High addresses come before equal low ones, and first ops before equal last ones,
+    ;; so addresses are half-open and times are closed. A Fenwick tree over the sorted op ends has four 16-bit lanes per
+    ;; node, one for each kind of corner. Each corner counts the opposite kind before it in both orders. Adding the counts
+    ;; of a low-first or high-last corner and subtracting the others gives the number of buffers that a buffer meets,
+    ;; itself included. The count goes above the 49 bits of the lifetime in the buffer's state.
+    ;; The first pass finds the lowest ID that meets another buffer. The second one has only that buffer in the tree,
+    ;; counts from bit 60, and finds the lowest ID after it that meets it.
+    ;;
+    ;; For nb buffers the log holds 8 * nb words: 2 * nb of keys, then of tree, 2 * nb of op ends and 4 * nb of corners.
+    (def- plan_live ((cx (ptr u64 mut))) -> i64
+      (let* ((nb i64 (ptr-load-u64 cx 11)) (log i64 (ptr-load-u64 cx 6)) (i i64 0) (n i64 0) (best i64 0xffffffff)
+             (left i64 8192) (one i64 -1) (unit i64 49) (limit i64 0x4000000000000))
+        (let-mv ((q (ptr u64 mut)) (z i64)) (call-leaf span_p64 log)
+        (let-mv ((ops (ptr u64 mut)) (z1 i64)) (call-leaf span_p64 (+ log (* 16 nb)))
+        (let-mv ((state (ptr u64 mut)) (z2 i64)) (call-leaf span_p64 (ptr-load-u64 cx 5))
+        (let-mv ((m (ptr u64)) (z3 i64)) (call-leaf span_ro64 (ptr-load-u64 cx 4))
+          (while (< i nb)
+            (let ((w i64 (* 6 (bit-and i 65535))))
+              (if (!= (bit-and (ptr-load-u64 state w) 255) 0) (ptr-put-u64! state (+ w 2) 0x1000100000001))
+              (let* ((span i64 (ptr-load-u64 state (+ w 2))) (key i64 (+ (shl span 32) i)) (k i64 (bit-and n 65535)))
+                (if (!= span 0)
+                  (progn
+                    (ptr-put-u64! q k key)
+                    (ptr-put-u64! ops (* 2 k) key)
+                    (ptr-put-u64! ops (+ 1 (* 2 k)) (+ (shl (shr span 32) 32) (+ 65536 i)))
+                    (set! n (+ n 1))))))
+            (set! i (+ i 1)))
+          (call-leaf plan_sort q n 0)
+          (set! i 0)
+          (while (and (< i n) (>= left 0))
+            (let* ((a i64 (bit-and (ptr-load-u64 q (bit-and i 65535)) 65535)) (j i64 (+ i 1))
+                   (last i64 (shr (ptr-load-u64 state (+ 2 (* 6 a))) 32)) (lo i64 (ptr-load-u64 m (+ 1 (* 4 a))))
+                   (hi i64 (+ lo (ptr-load-u64 m (+ 2 (* 4 a))))))
+              (while (< j n)
+                (let* ((next i64 (ptr-load-u64 q (bit-and j 65535))) (b i64 (bit-and next 65535)) (off i64 0))
+                  (if (> (shr next 32) last) (break))
+                  (set! left (- left 1))
+                  (set! off (ptr-load-u64 m (+ 1 (* 4 b))))
+                  (if (and (< off hi) (< lo (+ off (ptr-load-u64 m (+ 2 (* 4 b))))))
+                    (let ((pair i64 (if (< a b) (+ (shl a 16) b) (+ (shl b 16) a))))
+                      (if (< pair best) (set! best pair)))))
+                (set! j (+ j 1))))
+            (set! i (+ i 1)))
+          (if (< left 0)
+            (let-mv ((corners (ptr u64 mut)) (z4 i64)) (call-leaf span_p64 (+ log (* 32 nb)))
+              (set! n (* 2 n))
+              (call-leaf plan_sort ops n 0)
+              (set! i n)
+              (while (> i 0)
+                (set! i (- i 1))
+                (let* ((b i64 (* 4 (bit-and (ptr-load-u64 ops (bit-and i 65535)) 65535)))
+                       (low i64 (ptr-load-u64 m (+ b 1))) (k i64 (bit-and (* 2 i) 65535)))
+                  (ptr-put-u64! corners k (+ (shl low 17) (+ 65536 i)))
+                  (ptr-put-u64! corners (+ k 1) (+ (shl (+ low (ptr-load-u64 m (+ b 2))) 17) i))))
+              (call-leaf plan_sort corners (* 2 n) 0)
+              (while (< 0 1)
+                (set! i n)
+                (while (> i 0)
+                  (set! i (- i 1))
+                  (ptr-put-u64! q (bit-and i 65535) 0))
+                (while (< i (* 2 n))
+                  (let* ((corner i64 (ptr-load-u64 corners (bit-and i 65535))) (at i64 (bit-and corner 65535))
+                         (op i64 (ptr-load-u64 ops at)) (id i64 (bit-and op 65535)) (w i64 (+ 2 (* 6 id))) (sum i64 0)
+                         (j i64 at) (lane i64 (+ (shr (bit-and corner 65536) 11) (shr (bit-and op 65536) 12))))
+                    (while (>= j 0)
+                      (set! sum (+ sum (ptr-load-u64 q (bit-and j 65535))))
+                      (set! j (- (bit-and j (+ j 1)) 1)))
+                    (set! sum (shl (bit-and (shr sum (bit-xor lane 48)) 65535) unit))
+                    (ptr-put-u64! state w
+                      (+ (ptr-load-u64 state w) (if (= (bit-and (bit-xor corner op) 65536) 0) (- 0 sum) sum)))
+                    (if (or (< one 0) (= id one))
+                      (while (< at n)
+                        (ptr-put-u64! q at (+ (ptr-load-u64 q at) (shl 1 lane)))
+                        (set! at (bit-and (bit-or at (+ at 1)) 65535)))))
+                  (set! i (+ i 1)))
+                (set! best one)
+                (while (< 0 1)
+                  (set! best (+ best 1))
+                  (if (= best nb) (return 0))
+                  (if (>= (ptr-load-u64 state (+ 2 (* 6 (bit-and best 65535)))) limit) (break)))
+                (if (>= one 0) (break))
+                (set! one best) (set! unit 60) (set! limit 0x1000000000000000))))
+          (return (if (= best 0xffffffff) 0 (+ 129 (* 256 (bit-and best 65535)))))))))))))
+
+;; Per-program coverage and final canonical MEMPLAN placement.
+(def xa-mlm-canonical-src ()
+  '(
+    ;; For roles, only writes entered the linked list. For temporaries, check row ends before
+    ;; contiguous coverage, then strided coverage. Preserve this priority across buffers.
+    (def- plan_cover ((cx (ptr u64 mut)) (role i64)) -> i64
+      (let ((pass i64 -1))
+        (while (< pass 2)
+          (let ((b i64 0))
+            (while (< b (ptr-load-u64 cx 11))
+              (let-mv ((s (ptr u64 mut)) (id i64)) (call-leaf plan_state cx b)
+                (let ((bits i64 (ptr-load-u64 s 0)) (st i64 (bit-and (ptr-load-u64 s 3) 0xffffffff))
+                      (head i64 (shr (ptr-load-u64 s 3) 32)))
+                  (if (= (bit-and bits 255) role)
+                    (progn
+                      (if (!= role 0)
+                        (progn
+                          (if (!= (call-leaf covers_buffer cx st head (call-leaf plan_size cx b)) 0) (return 0))
+                          (break)))
+                      (if (!= (ptr-load-u64 s 2) 0)
+                        (if (or (and (< pass 0) (!= st (ptr-load-u64 s 4)))
+                                (and (= pass (bit-and (shr bits 8) 1))
+                                     (= (call-leaf covers_buffer cx st head
+                                                   (if (= (ptr-load-u64 cx 13) 1) st (ptr-load-u64 s 5))) 0)))
+                            (return (+ 132 (* 256 b)))))))))
+              (set! b (+ b 1))))
+          (if (!= role 0) (return (+ 125 (* 256 role))))
+          (set! pass (+ pass 1)))
+        (return 0)))
+
+    ;; Every buffer must have its smallest aligned size. Then order the nonempty ones by offset and equal offsets by
+    ;; decreasing alignment: every gap must be smaller than the next alignment.
+    (def- plan_tight ((cx (ptr u64 mut)) (region i64)) -> i64
+      (let* ((nb i64 (ptr-load-u64 cx 11)) (maxend i64 0) (reach i64 0) (b i64 0) (n i64 0)
+             (fail i64 (+ 132 (* 256 nb))))
+        (let-mv ((q (ptr u64 mut)) (z i64)) (call-leaf span_p64 (ptr-load-u64 cx 6))
+          (while (< b nb)
+            (let-mv ((buf (ptr u64)) (z1 i64)) (call-leaf span_ro64 (+ (ptr-load-u64 cx 4) (* 32 b)))
+            (let-mv ((s (ptr u64 mut)) (id i64)) (call-leaf plan_state cx b)
+              (let* ((size i64 (ptr-load-u64 buf 2)) (exp i64 (ptr-load-u64 buf 3)) (mask i64 (- (shl 1 exp) 1))
+                     (end i64 (ptr-load-u64 s 1))
+                     (hi i64 (bit-and (+ (+ (ptr-load-u64 buf 1) size) mask) (bit-not mask))))
+                (if (and (= (bit-and (ptr-load-u64 s 0) 255) 0)
+                         (or (= end 0) (!= size (bit-and (+ end mask) (bit-not mask)))))
+                  (return (+ 132 (* 256 b))))
+                (if (> hi maxend) (set! maxend hi))
+                (if (!= size 0)
+                  (progn
+                    (ptr-put-u64! q n (+ (shl (ptr-load-u64 buf 1) 24) (+ (shl (- 31 exp) 16) b)))
+                    (set! n (+ n 1)))))))
+            (set! b (+ b 1)))
+          (if (!= region maxend) (return fail))
+          (call-leaf plan_sort q n 0)
+          (set! b 0)
+          (while (< b n)
+            (let* ((key i64 (ptr-load-u64 q b)) (lo i64 (shr key 24)) (exp i64 (- 31 (bit-and (shr key 16) 255)))
+                   (hi i64 (+ lo (call-leaf plan_size cx (bit-and key 65535)))))
+              (if (>= (- lo reach) (shl 1 exp)) (return fail))
+              (if (> hi reach) (set! reach hi)))
+            (set! b (+ b 1)))
+          (return 0))))))
+
+;; Entry receives the validated PLAN, MEMPLAN, TENSORS and META spans and the shared workspace.
+(def xa-mlm-ops-entry-src ()
+  '(
+    ;; What the ops of STEP or AUDIO_ENCODE left out: a layer, the logits, or Whisper's rules.
+    (def- plan_missing ((cx (ptr u64 mut)) (a (ptr u32)) (prog i64)) -> i64
+      (let ((l i64 0) (base i64 (if (= prog 1) 44 40)) (logits i64 (ptr-load-u64 cx 48)))
+        (while (< l (ptr-load-u32 a 9))
+          (if (= (bit-and (ptr-load-u64 cx (+ base (bit-and (shr l 6) 3))) (shl 1 (bit-and l 63))) 0)
+            (return (if (= prog 1) (+ 131 (* 256 l)) (+ 125 (* 256 8)))))
+          (set! l (+ l 1)))
+        (if (= prog 1)
+          (progn
+            (if (= logits 0) (return (+ 125 (* 256 4))))
+            (if (and (= (ptr-load-u32 a 0) 2) (!= logits 2)) (return (+ 125 (* 256 13))))))
+        (return 0)))
+
+    ;; Reset the per-program workspace, check each op, then coverage and liveness.
+    (def- plan_program ((cx (ptr u64 mut)) (r (ptr u32))) -> i64
+      (let* ((prog i64 (ptr-load-u32 r 0)) (i i64 (ptr-load-u32 r 1)) (end i64 (+ i (ptr-load-u32 r 2)))
+             (b i64 (ptr-load-u64 cx 11)) (bad i64 0))
+        (let-mv ((a (ptr u32)) (none (ptr u32))) (call-leaf plan_meta cx)
+          ;; The structural pass has already reported this, but the ops are only indexed below a checked count.
+          (if (> end (ptr-load-u32 a 7)) (return 82))
+          (ptr-put-u64! cx 13 prog)
+          (ptr-put-u64! cx 14 (if (= prog 1) (ptr-load-u32 a 18) 1))
+          (let-mv ((words (ptr u32 mut)) (z i64)) (call-leaf span_p32 (ptr-addr cx))
+            (call-leaf plan_fill words 80 98 0))
+          (while (> b 0)
+            (set! b (- b 1))
+            (let-mv ((s (ptr u64 mut)) (id i64)) (call-leaf plan_state cx b)
+              (ptr-put-u64! s 0 (bit-and (ptr-load-u64 s 0) 255))
+              (ptr-put-u64! s 2 0) (ptr-put-u64! s 3 0) (ptr-put-u64! s 4 0) (ptr-put-u64! s 5 0)))
+          (let-mv ((links (ptr u32 mut)) (z i64)) (call-leaf span_p32 (ptr-load-u64 cx 7))
+            (call-leaf plan_fill links 0 (shr (ptr-load-u64 cx 8) 5) 0xffffffff))
+          (while (< i end)
+            (set! bad (call-leaf plan_op cx i))
+            (if (!= bad 0) (return (+ bad (* 256 i))))
+            (set! i (+ i 1)))
+          (if (> prog 2)
+            (progn
+              (set! bad (call-leaf plan_cover cx (if (= prog 4) 5 6)))
+              (if (and (= bad 0) (= prog 3)) (set! bad (call-leaf plan_cover cx 10))))
+            (set! bad (call-leaf plan_missing cx a prog)))
+          (if (!= bad 0) (return bad))
+          (set! bad (call-leaf plan_live cx))
+          (if (!= bad 0) (return bad))
+          (return (call-leaf plan_cover cx 0)))))
+
+    ;; Initialize role ownership once; preserve the global maximum over every program in wire order. META gives the
+    ;; counts, which ampk_validate_plan has compared with both headers. One check covers each whole section.
+    (def ampk_plan_ops ((plan i64) (plann i64) (m i64) (mn i64) (ts i64) (tsn i64) (a (ptr u32)) (w i64) (wn i64)
+                        (scratch i64)) -> i64
+      (if (< scratch 0) (return (- 130 (* 256 scratch))))
+      (let-mv ((cx (ptr u64 mut)) (z i64)) (call-leaf span_p64 (call-leaf span_at w wn 0 392))
+        (let* ((nb i64 (ptr-load-u32 a 4)) (nr i64 (ptr-load-u32 a 5)) (np i64 (ptr-load-u32 a 6))
+               (vn i64 (* 32 (ptr-load-u32 a 8))) (log i64 (+ (+ w 392) (* nb (sizeof State))))
+               (links i64 (- (+ w wn) (shr vn 3))) (i i64 0)
+               (views i64 (call-leaf span_at plan plann (+ 16 (* 16 np)) (+ vn (* 64 (ptr-load-u32 a 7)))))
+               (roles i64 (call-leaf span_at m mn (+ 16 (* 32 nb)) (* 8 nr))))
+          (ptr-put-u64! cx 0 (ptr-addr a)) (ptr-put-u64! cx 2 views) (ptr-put-u64! cx 3 ts) (ptr-put-u64! cx 4 (+ m 16))
+          (ptr-put-u64! cx 5 (+ w 392))
+          ;; The ring of every buffer must fit before the links.
+          (ptr-put-u64! cx 6 (call-leaf span_at log (- links log) 0 (* nb 64))) (ptr-put-u64! cx 7 links)
+          (ptr-put-u64! cx 8 vn) (ptr-put-u64! cx 9 tsn) (ptr-put-u64! cx 10 (+ views vn)) (ptr-put-u64! cx 11 nb)
+          (ptr-put-u64! cx 12 scratch)
+          (let-mv ((words (ptr u32 mut)) (z1 i64)) (call-leaf span_p32 w)
+            (call-leaf plan_fill words 98 (+ 98 (* 12 nb)) 0))
+          (while (< i nr)
+            (let-mv ((r (ptr u64)) (z2 i64)) (call-leaf span_ro64 (+ roles (* 8 i)))
+              (let-mv ((s (ptr u64 mut)) (id i64)) (call-leaf plan_state cx (shr (ptr-load-u64 r 0) 32))
+                (ptr-put-u64! s 0 (bit-and (ptr-load-u64 r 0) 255))))
+            (set! i (+ i 1)))
+          (set! i 0)
+          (while (< i np)
+            (let-mv ((r (ptr u32)) (z3 i64)) (call-leaf span_ro32 (+ (+ plan 16) (* 16 i)))
+              (let ((bad i64 (call-leaf plan_program cx r)))
+                (if (!= bad 0) (return bad))))
+            (set! i (+ i 1)))
+          (let-mv ((r (ptr u64)) (z4 i64)) (call-leaf span_ro64 m)
+            (return (call-leaf plan_tight cx (ptr-load-u64 r 0)))))))))
+
+;; The production leaf includes the same row geometry exercised directly by the differential oracle.
+(def xa-mlm-ops-src ()
+  (append (xa-mlm-context-src) (xa-mlm-signature-src) (xa-mlm-projection-src) (xa-mlm-decode-src) (xa-mlm-operands-src)
+          (xa-mlm-flow-src) (xa-mlm-sort-src) (xa-mlm-cover-src) (xa-mlm-live-src) (xa-mlm-canonical-src)
+          (xa-mlm-ops-entry-src)))

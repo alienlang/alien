@@ -245,22 +245,26 @@
            (progn (print (cat "[PASS] proc leaf const-bytes audit: " why)) 0)
            (progn (print-err (cat "[FAIL] proc leaf const-bytes audit: " (at r 1) (at r 2))) 1)))))))
 
-;; Plant an indexed read so the compiler retains the added .rodata section and its relocation.
+;; Plant an indexed read in the ABI group so the shipping build retains the data section.
 (def- check-view-table ((dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((scratch (cat dir "/view-audit"))
          (src (cat scratch ".als"))
          (why "build_fs_leaf_obj: non-empty data/rodata/bss section refused: .rodata")
-         (plant "(const-bytes audit_table \"shipped leaf audit\")\n(def ampk_audit_table ((i i64)) -> i64 (return (at audit_table i)))\n")
-         (_write (write-file src (cat plant (read-file "ext/ml_mobile/leaves/ampk_view_leaf_s.als"))))
-         (obj (cat scratch "/ampk_view_s.o"))
+         (abi (read-file "ext/ml_mobile/ampk_validate_plan_s.als"))
+         (group "(def xa-mlm-abi-src ()\n  '(")
+         (plant (cat group "\n    (const-bytes audit_table \"shipped leaf audit\")\n"
+                     "    (def ampk_audit_table ((i i64)) -> i64 (return (at audit_table i)))\n"))
+         (mutant (s/replace-all abi group plant))
+         (_write (if (equal abi mutant) (error "missing validator ABI group") (write-file src mutant)))
+         (obj (cat scratch "/ampk_validate_plan_s.o"))
          (r (sh/exec-cmd (list "make" "-o" "build/alien" "-o" "build/alien-run" "-o" "build/alien-ir-verify"
-                               obj (cat "MLM_BUILD=" scratch) (cat "MLM_VIEW_SRC=" src)) "")))
+                               obj (cat "MLM_BUILD=" scratch) (cat "MLM_ABI_SRC=" src)) "")))
     (if (and (fx= (at r 0) 2) (s/contains (at r 2) why)
              (not (sh/file-p obj)))
-      (progn (print (cat "[PASS] shipped const-bytes audit (ampk_view_s): " why)) 0)
-      (progn (print-err (cat "[FAIL] shipped const-bytes audit (ampk_view_s): " (at r 1) (at r 2))) 1))))
+      (progn (print (cat "[PASS] shipped const-bytes audit (ampk_validate_plan_s): " why)) 0)
+      (progn (print-err (cat "[FAIL] shipped const-bytes audit: " (at r 1) (at r 2))) 1))))
 
-;; Exercise the archive's view-object rule under the native test prerequisites.
+;; Exercise the archive's validator rule under the native test prerequisites.
 (def- check-shipping-audit ((dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((host (sh/exec-cmd (list "uname" "-s") "")))
     (cond

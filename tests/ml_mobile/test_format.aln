@@ -6,12 +6,11 @@
 ;;; refused. Fixtures carry exactly the parts the validator reads (the prefix with an explicit observed file size
 ;;; and target, and the TENSORS bytes), so every limit is reachable: targeted fixtures for every rule at its limit
 ;;; and one past it, generated META field-table cases for every kind, and deterministic random container mutants.
-;;; The native validator (ampk_validate.c and ampk_view_leaf_s.als, through rt_format_core.aln) and the Alien
+;;; The native validator (ampk_validate_plan_s.als and ampk_view_s.aln, through rt_format_core.aln) and the Alien
 ;;; checker (lib/ml_mobile/ampk_check.aln) must give the same verdict, rule and location for every fixture,
 ;;; natively at every level, under trapping UBSan and ASan+UBSan, on AArch64 under qemu and on wasm32 under node
-;;; and bun; every source mutation in the tables below, of ext/ml_mobile/ampk_validate.c,
-;;; ext/ml_mobile/include/ampk_internal.h and ext/ml_mobile/leaves/ampk_view_leaf_s.als (including the Alien-S prefix mutants),
-;;; must change some verdict; and leading/trailing guard canaries must fault.
+;;; and bun; every source mutation in the tables below, of ext/ml_mobile/ampk_validate_plan_s.als and
+;;; ext/ml_mobile/ampk_view_s.aln, must change some verdict; and leading/trailing guard canaries must fault.
 ;;; Usage: test_format.aln [--fast|--full] SCRATCH_DIR
 ;;;        test_format.aln --emit DIR   (writes DIR/format_fixtures.bin and DIR/format_expected.txt)
 
@@ -516,7 +515,7 @@
   (let ((cl (sh/sys-which "clang")) (lld (tc/find-lld)) (qemu (sh/find-qemu-aarch64)))
     (if (null cl)
       (tc/skip "format guard canaries: clang not found")
-      (let* ((bin (cat dir "/format-canary")) (c (fx/build-hosted cl (list "-O2") (fx/validator-srcs) (inputs-of "format-hosted") bin))
+      (let* ((bin (cat dir "/format-canary")) (c (fx/build-hosted cl (list "-O2") (inputs-of "format-hosted") bin))
              (a64 (cat dir "/format-a64"))
              (native (if (fx= (at c 0) 0) (+ (tc/canary-run "format" "native lead" dir (list bin "--canary" "lead"))
                                                (tc/canary-run "format" "native trail" dir (list bin "--canary" "trail"))
@@ -529,20 +528,23 @@
                     (tc/canary-run "format" "aarch64 trail" dir (list qemu "-cpu" "max" a64 "--canary" "trail"))
                     (run-unreadable "aarch64" dir (list qemu "-cpu" "max" a64)))))))))
 
-;; Source mutations of ext/ml_mobile/ampk_validate.c.
+;; Source mutations of the prefix and TENSORS entry points in ext/ml_mobile/ampk_validate_plan_s.als.
 (def- mutations () -> (list (pair str str))
-  (list (cons "ampk_view_prefix(p, AMPK_PREFIX_BYTES," "ampk_view_prefix(p, 1151,")
-        (cons "if (result >= 0) return ampk_reject(d, result & 255, result >> 8);"
-              "if (result >= 0) return ampk_reject(d, result & 255, 0);")
-        (cons "if (len != pi->sec[pi->idx[AMPK_SEC_TENSORS]].size)" "if (0)")
-        (cons "ampk_view_tensors(sec, len," "ampk_view_tensors(sec, 15,")
-        (cons "return result ? ampk_reject(d, result & 255, result >> 8)"
-              "return result ? ampk_reject(d, result & 255, 0)")))
+  (list (cons "(return (call-leaf abi_diag d r)))\n          ;; Five" "(return (call-leaf abi_diag d (bit-and r 255))))\n          ;; Five")
+        (cons "(!= (len ts) size) 60" "(< (len ts) 0) 60")
+        (cons "(ptr-put-u64! d 1 (shr r 8))" "(ptr-put-u64! d 1 0)")
+        ;; A size error must not be reported as a dimension error at the shared diagnostic boundary.
+        (cons "(ptr-put-u64! d 0 (bit-and r 255))" "(ptr-put-u64! d 0 (if (= (bit-and r 255) 64) 63 (bit-and r 255)))")
+        (cons "(if (= r 0) 0 2)))" "(if (= r 0) 2 2)))")
+        (cons "(weights i64 (call-leaf abi_size pi 3))" "(weights i64 (call-leaf abi_size pi 2))")
+        (cons "(ptr-load-u64 sec 4)" "(ptr-load-u64 sec 3)")
+        (cons "(bit-and (- (bit-and r 31) 1) 0xffffffff)" "(bit-and r 31)")
+        (cons "(bit-and wasm32 0xffffffff)" "0")))
 
 ;; Move the parent C header mutants with their checks; header priority precedes any table or META reads.
 (def- fixed-header-mutations () -> (list (pair str str))
-  (list (cons "(!= (load-u32 p 0) 0x4b504d41)" "(< count 0)")
-        (cons "(!= (load-u16 p 4) 1)" "(< count 0)") (cons "(!= (load-u32 p 8) 128)" "(< count 0)")
+  (list (cons "(!= (bit-and (ptr-load-u64 p 0) 0xffffffff) 0x4b504d41)" "(< count 0)")
+        (cons "(!= (bit-and (shr (ptr-load-u64 p 0) 32) 65535) 1)" "(< count 0)") (cons "(!= (bit-and (ptr-load-u64 p 1) 0xffffffff) 128)" "(< count 0)")
         (cons "(u> (- count 5) 11)" "(> count 16)") (cons "(u> (- count 5) 11)" "(u>= (- count 5) 11)")
         (cons "(+ 4 (* 256 12))" "(+ 4 (* 256 (if (> count 16) 0 12)))")
         (cons "(or (!= size observed) (u< size 1152))" "(u< size 1152)")
@@ -550,28 +552,29 @@
         (cons "(if (= wasm 0) 1099511627776 4294967296)" "1099511627776")
         (cons "(if (= wasm 0) 1099511627776 4294967296)" "(if (= wasm 0) -1 4294967296)")
         (cons "(u>= size (if (= wasm 0)" "(u> size (if (= wasm 0)")
-        (cons "(tok-present i64 (bit-and (shr indexes 30) 31))" "(tok-present i64 0)")))
+        (cons "(bit-and (shr indexes 30) 31)" "0")))
 
 ;; Mutate the production header, section table and placement checks, including both sides of the caps.
 (def- prefix-mutations () -> (list (pair str str))
-  (list (cons "(!= (load-u32 p 24) 0)" "(< i 0)") (cons "(u< (- (at p i) 1) 127)" "(!= (at p i) 0)")
-        (cons "(!= (call-leaf ampk_skip_zero p i 56) 56)" "(> (at p i) 127)")
-        (cons "(!= (load-u32 p 28) 0)" "(< i 0)") (cons "(!= (call-leaf ampk_skip_zero p 64 128) 128)" "(< i 0)")
+  (list (cons "(!= (bit-and (ptr-load-u64 p 3) 0xffffffff) 0)" "(< i 0)") (cons "(u< (- (ptr-load-u8 c i) 1) 127)" "(!= (ptr-load-u8 c i) 0)")
+        (cons "(!= (call-leaf ampk_skip_zero c i 56) 56)" "(> (ptr-load-u8 c i) 127)")
+        (cons "(!= (shr (ptr-load-u64 p 3) 32) 0)" "(< i 0)") (cons "(!= (call-leaf ampk_skip_zero c 64 128) 128)" "(< i 0)")
         (cons "(< unused 640)" "(< unused 0)") (cons "(!= (shr exp 32) 0)" "(< exp 0)")
         (cons "(> flags 1)" "(< flags 0)") (cons "(u< (- k 1) 5)" "(< k 0)")
         (cons "(u> (- exp 6) 10)" "(> exp 16)") (cons "(u> (- exp 6) 10)" "(< exp 6)")
         (cons "(> exp 7)" "(> exp 16)") (cons "(!= exp 16)" "(> exp 16)")
         (cons "(= k 0)" "(< k 0)") (cons "(and (> k 6) (= flags 0))" "(< k 0)")
-        (cons "(!= (load-u32 p j) k)" "(or (> k 6) (!= (load-u32 p j) k))")
-        (cons "(bit-and 62 (bit-not seen))" "0") (cons "(!= (load-u32 p 128) 1)" "(< count 0)")
-        (cons "(!= (load-u64 p 136) 640)" "(< count 0)")
-        (cons "(u> size file)" "(< b 0)") (cons "(u> off (- file size))" "(< b 0)")
+        (cons "(!= (bit-and (ptr-load-u64 p (shr j 3)) 0xffffffff) k)"
+              "(or (> k 6) (!= (bit-and (ptr-load-u64 p (shr j 3)) 0xffffffff) k))")
+        (cons "(bit-and 62 (bit-not seen))" "0") (cons "(!= (bit-and (ptr-load-u64 p 16) 0xffffffff) 1)" "(< count 0)")
+        (cons "(!= (ptr-load-u64 p 17) 640)" "(< count 0)")
+        (cons "(u> size observed)" "(< b 0)") (cons "(u> off (- observed size))" "(< b 0)")
         (cons "(and (> b 128) (!= off" "(and (< b 0) (!= off") (cons "(!= after 0)" "(< after 0)")
-        (cons "(!= prev file)" "(< count 0)") (cons "(!= over 0)" "(< count 0)")
+        (cons "(!= prev observed)" "(< count 0)") (cons "(!= over 0)" "(< count 0)")
         (cons "(+ unknown size)" "size") (cons "(u> unknown 16777216)" "(u>= unknown 16777216)")
-        (cons "(u> (- meta-size 512) (- 65536 512))" "(> meta-size 65536)")
-        (cons "(u> (- meta-size 512) (- 65536 512))" "(< meta-size 512)")
-        (cons "(u> (- meta-size 512)" "(u>= (- meta-size 512)")
+        (cons "(u> (- (ptr-load-u64 p 18) 512) (- 65536 512))" "(> (ptr-load-u64 p 18) 65536)")
+        (cons "(u> (- (ptr-load-u64 p 18) 512) (- 65536 512))" "(< (ptr-load-u64 p 18) 512)")
+        (cons "(u> (- (ptr-load-u64 p 18) 512)" "(u>= (- (ptr-load-u64 p 18) 512)")
         (cons "(u> (- ten 96) (- 1064976 96))" "(> ten 1064976)")
         (cons "(u> (- ten 96) (- 1064976 96))" "(< ten 96)") (cons "(u> (- ten 96)" "(u>= (- ten 96)")
         (cons "(u> (- tok 32) (- 50331648 32))" "(> tok 50331648)")
@@ -583,8 +586,8 @@
   (list (cons "(if (u>= (- kind 1) 4)" "(if (> kind 4)") (cons "(if (u>= (- kind 1) 4)" "(if (= kind 0)")
         (cons "(> arch 8)" "(>= arch 8)") (cons "(> arch 8)" "(< arch 0)")
         (cons "(!= (bit-and (shr 0x443211110 (* arch 4)) 15) kind)" "(< kind 0)")
-        (cons "(u> (load-u64 a 8) 4294967296)" "(< nb 0)")
-        (cons "(u> (load-u64 a 8)" "(u>= (load-u64 a 8)") (cons "(u> (load-u64 a 8)" "(> (load-u64 a 8)")
+        (cons "(u> (bit-or (ptr-load-u32 a 2) (shl (ptr-load-u32 a 3) 32)) 4294967296)" "(< nb 0)")
+        (cons "(u> (bit-or (ptr-load-u32 a 2) (shl (ptr-load-u32 a 3) 32))" "(u>= (bit-or (ptr-load-u32 a 2) (shl (ptr-load-u32 a 3) 32))") (cons "(u> (bit-or (ptr-load-u32 a 2) (shl (ptr-load-u32 a 3) 32))" "(> (bit-or (ptr-load-u32 a 2) (shl (ptr-load-u32 a 3) 32))")
         (cons "(> nb 1024) (> nr" "(< nb 0) (> nr") (cons "(> nb 1024) (> nr" "(>= nb 1024) (> nr")
         (cons "(> nr 32)" "(< nr 0)") (cons "(> nr 32)" "(>= nr 32)")
         (cons "(u>= (- np 1) 8)" "(> np 8)") (cons "(u>= (- np 1) 8)" "(= np 0)")
@@ -637,52 +640,28 @@
         (cons "(= (urem heads v) 0)" "(<= v heads)") (cons "(or (!= kind 4) (= heads v))" "(>= v 0)")
         (cons "(<= v 256)" "(>= v 0)") (cons "(= (bit-and v 31) 0)" "(>= v 0)")
         (cons "0x11e" "0x1e") (cons "0x11e" "0x13e")
-        (cons "(or (= kind 4) (!= (load-u32 a 76) 8))" "(>= v 0)")
-        (cons "(or (= kind 4) (!= (load-u32 a 76) 8))" "(!= (load-u32 a 76) 8)")
+        (cons "(or (= kind 4) (!= (ptr-load-u32 a 19) 8))" "(>= v 0)")
+        (cons "(or (= kind 4) (!= (ptr-load-u32 a 19) 8))" "(!= (ptr-load-u32 a 19) 8)")
         (cons "(or (= v 1) (= v 8))" "(>= v 0)") (cons "(= v 512)" "(<= v 512)")
         (cons "(u< (- v 1) 480000)" "(<= v 480001)") (cons "(= v 201)" "(<= v 201)") (cons "(= v 3)" "(<= v 3)")
         (cons "(and (!= tok 0) (= kind 1))" "(= kind 1)") (cons "(if (= tok 0) 0 262144)" "262144")
         (cons "(and (!= tok 0) (= kind 1))" "(!= tok 0)") (cons "1000000 0)" "1000001 0)")
         (cons "0 262144)" "0 262145)") (cons "0x2b800000" "0x2b7fffff") (cons "0x14000000" "0x14000001")
-        (cons "(!= (load-u32 a off) 0)" "(< off 0)") (cons "44 43) (* 256 off)" "44 43) off")))
+        (cons "(!= (ptr-load-u32 a (shr off 2)) 0)" "(< off 0)") (cons "44 43) (* 256 off)" "44 43) off")))
 
-;; Compile each distinct mutant, then require the hosted checker to exit 1 with a record mismatch.
-(def- leaf-loop ((cc str) (dir str) (objs (list str)) (args (list str)) (src str) (ms (list (pair str str))))
-  -> i64 (!io !fs !fs-ro !exec)
-  (if (null ms) 0
-    (let* ((old (car (car ms))) (text (tc/mutate-source src old (cdr (car ms))))
-           (bin (cat dir "/meta-mut")) (file (cat bin ".als")) (obj (cat bin ".o")))
-      (if (null text) (error (cat "format leaf mutation drift: " old)) (write-file file text))
-      (let ((c (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "-O2" "--verify-ir" "--target"
-                                  (tc/host-alien-target) "--file" file
-                                  "--out-obj" obj) "")))
-        (if (not (fx= (at c 0) 0)) (error (cat old (at c 1) (at c 2))) nil))
-      (let ((l (sh/exec-cmd (append (cons cc objs) (list obj "-o" bin "-lm") (tc/host-link-libs)) "")))
-        (if (not (fx= (at l 0) 0)) (error (cat old (at l 2))) nil))
-      (if (fx= (tc/mutant-outcome old (sh/exec-cmd (cons bin args) "")) 0)
-        (leaf-loop cc dir objs args src (cdr ms)) 1))))
-
-;; A size error must not be reported as a dimension error at the shared diagnostic boundary.
-(def- internal-mutations () -> (list (pair str str))
-  (list (cons "d->check = check;" "d->check = check == 64 ? 63 : check;")))
-
-;; Build and run every container and internal-helper mutation; returns failures.
+;; Build and run every container mutation; returns failures.
 (def- run-mutations ((fix str) (expected str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((gc (sh/sys-which "gcc")) (cc (if (null gc) (sh/sys-which "clang") gc)))
     (if (null cc)
       (tc/skip "format mutation self-check: no gcc or clang")
-      (let* ((hosted (inputs-of "format-hosted"))
-             (others (list "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"))
+      (let* ((objs (fx/companions cc (inputs-of "format-hosted") dir))
              (leaves (append (fixed-header-mutations) (prefix-mutations) (tensor-mutations)
                              (count-mutations) (meta-mutations)))
-             (failed (leaf-loop cc dir (fx/leaf-companions cc hosted dir) (list fix expected)
-                                (read-file "ext/ml_mobile/leaves/ampk_view_leaf_s.als") leaves))
-             (bad (+ failed (fx/run-c-mutations "format" cc "ext/ml_mobile/ampk_validate.c" others hosted
-                                                 (mutations) fix expected dir)
-                       (fx/run-hdr-mutations "format" cc "ext/ml_mobile/include/ampk_internal.h" "ext/ml_mobile/ampk_validate.c" others hosted (internal-mutations) fix expected dir))))
+             (bad (fx+ (fx/run-mutants "format" cc objs 0 leaves fix expected dir)
+                       (fx/run-mutants "format" cc objs 2 (mutations) fix expected dir))))
         (if (fx= bad 0)
           (print (cat "[PASS] format mutation self-check: every one of "
-                      (cat (str (+ (len (mutations)) (len (internal-mutations)) (len leaves)))
+                      (cat (str (+ (len (mutations)) (len leaves)))
                       " container validator mutations changes a verdict")))
           nil)
         bad))))

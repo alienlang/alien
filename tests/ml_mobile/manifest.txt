@@ -23,6 +23,7 @@
 # source-checks: ext/ml_mobile/ampk_sample_s.als fmt,size
 # source-checks: ext/ml_mobile/ampk_scalar_s.als fmt,size
 # source-checks: ext/ml_mobile/ampk_tier_scalar_s.als fmt,size
+# source-checks: ext/ml_mobile/ampk_validate_plan_s.als fmt,size
 # source-checks: ext/ml_mobile/ampk_whisper_s.als fmt,size
 # source-checks: ext/ml_mobile/ampk_xxh64_e11_s.als fmt,size
 # source-checks: ext/ml_mobile/metal/ampk_metal_apple_e3_s.als fmt,size

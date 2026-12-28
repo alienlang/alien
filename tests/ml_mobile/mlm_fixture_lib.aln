@@ -24,8 +24,8 @@
           fx-pkg fx-full fx-parts fx-prefix fx-self fx-plan record alien-verdict vline pc fc fcw
           xs mutate pattern golden-spec golden-tensors
           pkg-fixtures full-fixtures case-fixtures check-cases check-valid write-fixtures
-          validator-srcs build-hosted run-native run-ubsan run-asan run-aarch64 run-wasm run-archive
-          run-c-mutations run-hdr-mutations leaf-companions ops-companions)
+          build-hosted run-native run-ubsan run-asan run-aarch64 run-wasm run-archive
+          companions mutant-obj run-mutants)
 
   ;; PLAN and MEMPLAN validation rule names and ids (ext/ml_mobile/include/ampk_plan.h).
   (def plan-rule-ids () -> (list (pair str i64))
@@ -531,10 +531,6 @@
   (def- verdict-lines ((fxs (list Fixture)) (acc (list str))) -> (list str)
     (if (null fxs) (reverse acc) (verdict-lines (cdr fxs) (cons (vline (alien-verdict (car fxs))) acc))))
 
-  ;; The C validator units linked by format_harness.c.
-  (def validator-srcs () -> (list str)
-    (list "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"))
-
   ;; Partition source list into (.c files . first .aln file or "").
   (def- split-c-aln ((xs (list str)) (cs (list str)) (aln str)) -> (pair (list str) str)
     (cond
@@ -554,22 +550,18 @@
                                        "--caps" "ffi,io,fs" "--target" tgt "--file" aln "--out-obj" o) "")))
              (if (fx= (at c 0) 0) (cons o nil) (cons "" c)))))))
 
-  ;; Both validator objects are required for native, freestanding and mutation replays.
-  (def- validators ((tgt str) (dir str)) -> (list str) !exec
-    (list (tc/view-obj tgt dir) (tc/plan-obj tgt dir)))
-
-  ;; Build the hosted format harness with cc, extra flags, validator sources and hosted harness sources.
-  (def build-hosted ((cc str) (flags (list str)) (srcs (list str)) (hosted (list str)) (bin str)) -> (vec any) (!io !fs-ro !exec)
+  ;; Build the hosted format harness with cc, extra flags, the validator object and hosted harness sources.
+  (def build-hosted ((cc str) (flags (list str)) (hosted (list str)) (bin str)) -> (vec any) (!io !fs-ro !exec)
     (let* ((sp (split-c-aln hosted nil ""))
            (ao (ensure-aln-obj (cdr sp) (tc/host-alien-target) (sh/dirname bin)))
            (aerr (cdr ao)))
       (if (not (null aerr))
         aerr
         (let* ((has-aln (not (equal (car ao) "")))
-               (caller (append (validators (tc/host-alien-target) (sh/dirname bin))
-                               (if has-aln (cons (car ao) (car sp)) (car sp))))
+               (caller (cons (tc/validators-obj (tc/host-alien-target) (sh/dirname bin))
+                             (if has-aln (cons (car ao) (car sp)) (car sp))))
                (tail (if has-aln (append (tc/host-link-libs) (list "-lm" "-o" bin)) (list "-o" bin))))
-          (sh/exec-cmd (cons cc (append (tc/base-flags) (append flags (append caller (append srcs tail))))) "")))))
+          (sh/exec-cmd (cons cc (append (tc/base-flags) (append flags (append caller tail)))) "")))))
 
   ;; Native harness with one compiler at each level, compared with Alien's verdicts.
   (def run-native ((suite str) (name str) (opts (list str)) (hosted (list str)) (fix str) (want (list str)) (dir str)) -> i64 (!io !fs-ro !exec)
@@ -584,7 +576,7 @@
     (if (null opts)
       0
       (let* ((bin (cat dir (cat "/" (cat suite (cat "-" (cat name (car opts)))))))
-             (c (build-hosted cc (list (car opts)) (validator-srcs) hosted bin)))
+             (c (build-hosted cc (list (car opts)) hosted bin)))
         (fx+ (tc/compare-verdicts suite (cat name (car opts)) c (list bin fix) want)
              (native-opts suite cc name (cdr opts) hosted fix want dir)))))
 
@@ -595,7 +587,7 @@
         (tc/skip (cat suite " checkers trapping UBSan: clang not found"))
         (let ((bin (cat dir (cat "/" (cat suite "-ubsan")))))
           (tc/compare-verdicts suite "trapping UBSan"
-                               (build-hosted cl (list "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined") (validator-srcs) hosted bin)
+                               (build-hosted cl (list "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined") hosted bin)
                                (list bin fix) want)))))
 
   ;; ASan+UBSan run with the compiler san_probe proves can run them.
@@ -606,7 +598,7 @@
         (let ((bin (cat dir (cat "/" (cat suite "-asan")))))
           (tc/compare-verdicts suite "ASan+UBSan"
                                (build-hosted (cdr san) (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-omit-frame-pointer" "-fno-sanitize-recover=all")
-                                             (validator-srcs) hosted bin)
+                                             hosted bin)
                                (list bin fix) want)))))
 
   ;; Freestanding AArch64 build run under qemu-aarch64.
@@ -620,23 +612,12 @@
                   (has-aln (not (equal (car ao) "")))
                   (afl (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding"
                              "-fno-stack-protector" "-O2" "-nostdlib" "-static" (cat "--ld-path=" lld)))
-                  (tail (append (validators "aarch64-linux" dir) (if has-aln (list (car ao) "-o" bin) (list "-o" bin))))
-                  (asrcs (append (validator-srcs) (tc/nolibc-objs mem io dir) tail))
+                  (tail (cons (tc/validators-obj "aarch64-linux" dir) (if has-aln (list (car ao) "-o" bin) (list "-o" bin))))
+                  (asrcs (append (tc/nolibc-objs mem io dir) tail))
                   (c (if (null aerr)
                        (sh/exec-cmd (cons cl (append (tc/base-flags) (append afl asrcs))) "")
                        aerr)))
              (tc/compare-verdicts suite "aarch64" c (list qemu "-cpu" "max" bin fix) want))))))
-
-  ;; Compile wasm32 C objects with section GC flags for dual-module link.
-  (def- fmt-wasm-objs ((cl str) (srcs (list str)) (dir str) (pfx str) (acc (list str))) -> (pair (list str) (? (vec any))) (!io !fs-ro !exec)
-    (if (null srcs)
-      (cons (reverse acc) nil)
-      (let* ((src (car srcs))
-             (o (cat dir (cat "/" (cat pfx (cat (sh/basename src) ".o")))))
-             (c (sh/exec-cmd (cons cl (append (tc/base-flags)
-                                              (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-ffunction-sections"
-                                                    "-fdata-sections" "-O2" "-c" src "-o" o))) "")))
-        (if (fx= (at c 0) 0) (fmt-wasm-objs cl (cdr srcs) dir pfx (cons o acc)) (cons nil c)))))
 
   ;; Format indexed verdict lines ("idx verdict\n") for a replay slice's expected stdout.
   (def- format-replay-want ((ws (list str)) (idx i64) (acc (list str))) -> str
@@ -793,16 +774,12 @@
            (fx+ (tc/skip (cat suite (cat " wasm32 build: " why)))
                 (fx+ (tc/skip (cat suite (cat " checkers wasm32 under node: " why)))
                      (tc/skip (cat suite (cat " checkers wasm32 under bun: " why)))))))
-        (t (let* ((objs (fmt-wasm-objs cl (validator-srcs) dir (cat "w" suite "-")
-                                       (append (validators "wasm32-none" dir) (tc/wasm-mem-objs mem region dir))))
+        (t (let* ((objs (cons (tc/validators-obj "wasm32-none" dir) (tc/wasm-mem-objs mem region dir)))
                   (wasm (cat dir (cat "/" (cat suite ".wasm"))))
                   (aw (cat dir (cat "/rt-" (cat suite "-wasm.wasm"))))
-                  (err (cdr objs))
-                  (ca (if (null err)
-                        (sh/exec-cmd (list "build/alien" "--target" "wasm32-web" "--lib" "--wasm-import-memory" "--wasm-min-pages" "128"
+                  (ca (sh/exec-cmd (list "build/alien" "--target" "wasm32-web" "--lib" "--wasm-import-memory" "--wasm-min-pages" "128"
                                            "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir" "--caps" "ffi"
-                                           "--file" wasm-aln "--out-obj" aw) "")
-                        err))
+                                           "--file" wasm-aln "--out-obj" aw) ""))
                   (lexp
                     (s/split-ws
                       (bytes-concat
@@ -815,7 +792,7 @@
                               " --export=ampk_validate_prefix --export=ampk_validate_tensors"))))
                   (c (if (fx= (at ca 0) 0)
                        (sh/exec-cmd (cons ld (append (tc/wasm-ld-no-stack-first-flags ld) lexp
-                                                   (list "-o" wasm) (car objs))) "")
+                                                   (list "-o" wasm) objs)) "")
                        ca)))
              (if (not (fx= (at c 0) 0))
                (progn (print-err (cat "[FAIL] " (cat suite (cat " wasm32 build: " (cat (at c 1) (at c 2)))))) 1)
@@ -865,73 +842,35 @@
               (c (sh/exec-cmd (list cc "-std=c11" "-O0" "-w" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-c" (car srcs) "-o" o) "")))
          (if (fx= (at c 0) 0) (compile-companions cc (cdr srcs) dir (cons o acc)) (cons nil c))))))
 
-  ;; Mutation tests replace one validator object and keep the other production object intact.
-  (def- companions ((cc str) (hosted (list str)) (dir str) (other str)) -> (list str) (!io !fs-ro !exec)
-    (let* ((build (compile-companions cc (append (validator-srcs) hosted) dir (list other))) (err (cdr build)))
+  ;; Everything a mutant links except the validator object.
+  (def companions ((cc str) (hosted (list str)) (dir str)) -> (list str) (!io !fs-ro !exec)
+    (let* ((build (compile-companions cc hosted dir nil)) (err (cdr build)))
       (if (null err) (car build) (error (cat "validator mutation companion build: " (at err 2))))))
 
-  ;; Structural mutants retain the operation validator.
-  (def leaf-companions ((cc str) (hosted (list str)) (dir str)) -> (list str) (!io !fs-ro !exec)
-    (companions cc hosted dir (tc/plan-obj (tc/host-alien-target) dir)))
+  ;; Replace old, which must occur exactly once, by new inside the leaf named scope ("" for the whole source).
+  (def- mutate-in ((src str) (scope str) (old str) (new str)) -> (? str)
+    (let* ((i (if (equal scope "") 0 (string-find src (cat "(def " scope " ") 0)))
+           (j (if (or (equal scope "") (fx< i 0)) -1 (string-find src "\n    (def" i)))
+           (end (if (fx< j 0) (len src) j))
+           (m (if (fx< i 0) nil (tc/mutate-source (sub src i end) old new))))
+      (if (null m) nil (cat (sub src 0 i) m (sub src end (len src))))))
 
-  ;; PLAN operation mutants retain the structural validator.
-  (def ops-companions ((cc str) (hosted (list str)) (dir str)) -> (list str) (!io !fs-ro !exec)
-    (companions cc hosted dir (tc/view-obj (tc/host-alien-target) dir)))
+  ;; Compile the validators with one mutation of source part (0 structure, 1 operations, 2 C ABI) into bin.o.
+  (def mutant-obj ((bin str) (part i64) (scope str) (m (pair str str))) -> str (!fs !fs-ro !exec)
+    (let* ((parts (tc/validator-parts)) (text (mutate-in (read-file (nth part parts)) scope (car m) (cdr m)))
+           (src (cat bin ".part")))
+      (if (null text) (error (cat "validator mutation must apply exactly once: " (car m))) (write-file src text))
+      (tc/compile-validators (list (if (fx= part 0) src (nth 0 parts)) (if (fx= part 1) src (nth 1 parts))
+                                   (if (fx= part 2) src (nth 2 parts)))
+                             (tc/validator-defs) (tc/host-alien-target) (cat bin ".o") nil)))
 
-  ;; Run C-unit mutations of file (linking precompiled companion others and hosted harness sources); returns failures.
-  (def run-c-mutations ((suite str) (cc str) (file str) (others (list str)) (hosted (list str)) (ms (list (pair str str)))
-                        (fix str) (expected str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((comp (compile-companions cc (append others hosted) dir
-                                        (validators (tc/host-alien-target) dir))) (err (cdr comp)))
-      (if (not (null err))
-        (progn (print-err (cat "[FAIL] " (cat suite (cat " mutation companion build: " (at err 2))))) 1)
-        (c-mut-loop suite cc file (car comp) (read-file file) ms 0 fix expected dir 0))))
-
-  ;; Loop over C-unit mutations.
-  (def- c-mut-loop ((suite str) (cc str) (file str) (objs (list str)) (src str) (ms (list (pair str str)))
-                    (i i64) (fix str) (expected str) (dir str) (acc i64)) -> i64 (!io !fs !fs-ro !exec)
-    (if (null ms)
-      acc
-      (let* ((m (tc/mutate-source src (car (car ms)) (cdr (car ms))))
-             (what (cat suite (cat " mutation " (cat (sh/basename file) (cat " " (cat (str i) (cat " (" (cat (car (car ms)) (cat " -> " (cat (cdr (car ms)) ")"))))))))))
-             (bad (if (null m)
-                    (progn (print-err (cat "[FAIL] " (cat what " does not apply: the text must occur exactly once"))) 1)
-                    (let* ((msrc (cat dir "/mutant.c")) (bin (cat dir "/mutant")) (_ (write-file msrc m))
-                           (ltail (append objs (append (tc/host-link-libs) (list "-lm" "-o" bin))))
-                           (c (sh/exec-cmd (cons cc (append (list "-std=c11" "-O0" "-w" "-Iext/ml_mobile" "-Iext/ml_mobile/include" msrc) ltail)) "")))
-                      (if (not (fx= (at c 0) 0))
-                        (progn (print-err (cat "[FAIL] " (cat what (cat " does not build: " (at c 2))))) 1)
-                        (tc/mutant-outcome what (sh/exec-cmd (list bin fix expected) "")))))))
-        (c-mut-loop suite cc file objs src (cdr ms) (fx+ i 1) fix expected dir (fx+ acc bad)))))
-
-  ;; Run header mutations of hdr against target-c alone: companions others are compiled once from ext/ml_mobile/
-  ;; with the unmutated header, while target-c is staged alongside the mutated header in a scratch directory so
-  ;; only target-c sees the mutation.
-  (def run-hdr-mutations ((suite str) (cc str) (hdr str) (target-c str) (others (list str)) (hosted (list str))
-                          (ms (list (pair str str))) (fix str) (expected str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((mdir (cat dir "/hdr-mut")) (_ (sh/mkdir-p mdir))
-           (tcopy (cat mdir (cat "/" (sh/basename target-c))))
-           (comp (compile-companions cc (append others hosted) mdir
-                                     (validators (tc/host-alien-target) mdir))) (err (cdr comp)))
-      (if (not (null err))
-        (progn (print-err (cat "[FAIL] " (cat suite (cat " header-mutation companion build: " (at err 2))))) 1)
-        (progn
-          (write-file tcopy (read-file target-c))
-          (hdr-mut-loop suite cc hdr mdir tcopy (car comp) (read-file hdr) ms 0 fix expected 0)))))
-
-  ;; Loop over header mutations.
-  (def- hdr-mut-loop ((suite str) (cc str) (hdr str) (mdir str) (tcopy str) (objs (list str)) (src str)
-                      (ms (list (pair str str))) (i i64) (fix str) (expected str) (acc i64)) -> i64 (!io !fs !fs-ro !exec)
-    (if (null ms)
-      acc
-      (let* ((m (tc/mutate-source src (car (car ms)) (cdr (car ms))))
-             (what (cat suite (cat " mutation " (cat (sh/basename hdr) (cat " " (cat (str i) (cat " (" (cat (car (car ms)) (cat " -> " (cat (cdr (car ms)) ")"))))))))))
-             (bad (if (null m)
-                    (progn (print-err (cat "[FAIL] " (cat what " does not apply: the text must occur exactly once"))) 1)
-                    (let* ((mhdr (cat mdir (cat "/" (sh/basename hdr)))) (bin (cat mdir "/mutant")) (_ (write-file mhdr m))
-                           (ltail (append objs (append (tc/host-link-libs) (list "-lm" "-o" bin))))
-                           (c (sh/exec-cmd (cons cc (append (list "-std=c11" "-O0" "-w" (cat "-I" mdir) "-Iext/ml_mobile" "-Iext/ml_mobile/include" tcopy) ltail)) "")))
-                      (if (not (fx= (at c 0) 0))
-                        (progn (print-err (cat "[FAIL] " (cat what (cat " does not build: " (at c 2))))) 1)
-                        (tc/mutant-outcome what (sh/exec-cmd (list bin fix expected) "")))))))
-        (hdr-mut-loop suite cc hdr mdir tcopy objs src (cdr ms) (fx+ i 1) fix expected (fx+ acc bad))))))
+  ;; Build and replay every mutant of one part; returns the failures. A compiler or linker error stops the run.
+  (def run-mutants ((suite str) (cc str) (objs (list str)) (part i64) (ms (list (pair str str))) (fix str)
+                    (expected str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+    (if (null ms) 0
+      (let* ((m (car ms)) (bin (cat dir "/mutant")) (obj (mutant-obj bin part "" m))
+             (l (sh/exec-cmd (append (cons cc objs) (list obj "-o" bin "-lm") (tc/host-link-libs)) "")))
+        (if (not (fx= (at l 0) 0)) (error (cat (car m) (at l 2))) nil)
+        (fx+ (tc/mutant-outcome (cat suite " mutation (" (car m) " -> " (cdr m) ")")
+                                (sh/exec-cmd (list bin fix expected) ""))
+             (run-mutants suite cc objs part (cdr ms) fix expected dir))))))

@@ -2620,7 +2620,6 @@ check-pure-aln-gpu: build/alien-compiler build/alien build/alien-run
 # -mcpu=generic because its driver keeps the Apple CPU, with DotProd, when only -march is given (Section 7.1).
 MLM_DIR := ext/ml_mobile
 MLM_BUILD := build/ml_mobile
-MLM_VIEW_SRC := $(MLM_DIR)/leaves/ampk_view_leaf_s.als
 MLM_FS_TARGET := $(if $(filter aarch64 arm64,$(HOST_ARCH)),aarch64-none,$(if $(filter x86_64 amd64,$(HOST_ARCH)),x86-64-none,unsupported))
 # Runtime archive supports Linux (x86_64/aarch64) and Apple Silicon macOS (DARWIN_HOST=Darwin-arm64);
 # Intel macOS (Darwin-x86_64) and unknown host OS/arch are rejected fail-closed via MLM_HOST_ERR / check-ampk-host.
@@ -2653,9 +2652,12 @@ MLM_ISA_DOTPROD := -mcpu=generic -march=armv8.2-a+dotprod
 MLM_ISA_I8MM := -mcpu=generic -march=armv8.2-a+dotprod+i8mm
 endif
 MLM_CFLAGS := -std=c11 -O2 -ffp-contract=off -fno-fast-math -fno-lto -Wall -Wextra -Werror
+# One Typed Alien-S module: structural and META leaves, PLAN operation leaves, then the C ABI over both.
+MLM_ABI_SRC := $(MLM_DIR)/ampk_validate_plan_s.als
+MLM_VALIDATORS := $(MLM_DIR)/ampk_view_s.aln $(MLM_DIR)/ampk_plan_s.aln $(MLM_ABI_SRC)
 MLM_UNITS := ampk_tier_neon ampk_tier_wasm ampk_tier_wasm_relaxed ampk_ops_text ampk_ops_full_attn ampk_ops_vision
-# The cold scalar/dispatch, validation, open, pool, state, sampler and tokenizer units, built for size (Section 7.1).
-MLM_COLD_UNITS := ampk_tiers ampk_cpu ampk_validate ampk_plan ampk_plan_ops ampk_run ampk_tok ampk_pool ampk_open ampk_wasm ampk_wasi ampk_metal_meta
+# The cold scalar/dispatch, open, pool, state, sampler and tokenizer units, built for size (Section 7.1).
+MLM_COLD_UNITS := ampk_tiers ampk_cpu ampk_run ampk_tok ampk_pool ampk_open ampk_wasm ampk_wasi ampk_metal_meta
 # Match the freestanding leaves: cold C adapters return status codes and do not need asynchronous stack traces.
 MLM_COLD_FLAGS := -Oz -fno-asynchronous-unwind-tables
 MLM_TEST_JOBS ?= 4
@@ -2705,25 +2707,20 @@ check-ampk-host:
 
 ml-mobile-runtime: $(MLM_BUILD)/libampk.a
 
-# View and PLAN must pass the strict section and relocation audit before archiving.
-MLM_AUDIT_DEPS := ext/ml/kernels/build_fs_leaf_obj.aln build/alien build/alien-ir-verify build/alien-run Makefile
-define MLM_BUILD_AUDITED_LEAF
+# Audit the combined validator module before adding it to the runtime archive.
+$(MLM_BUILD)/ampk_validate_plan_s.o: $(MLM_VALIDATORS) ext/ml/kernels/build_fs_leaf_obj.aln build/alien build/alien-ir-verify build/alien-run Makefile
 	@if [ -n "$(MLM_HOST_ERR)" ]; then echo "ERROR: $(MLM_HOST_ERR)" >&2; exit 1; fi
 	mkdir -p $(@D)
-	build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --file $< \
-		--target $(MLM_FS_TARGET) --format $(MLM_FS_FORMAT) $(MLM_FS_MINOS) --visibility hidden --optimize-size --out $@
-endef
-$(MLM_BUILD)/ampk_view_s.o: $(MLM_VIEW_SRC) $(MLM_AUDIT_DEPS)
-	$(MLM_BUILD_AUDITED_LEAF)
-
-$(MLM_BUILD)/ampk_plan_s.o: $(MLM_DIR)/leaves/ampk_plan_leaf_s.als $(MLM_AUDIT_DEPS)
-	$(MLM_BUILD_AUDITED_LEAF)
+	cat $(MLM_VALIDATORS) > $(@:.o=.als)
+	build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --src $(@:.o=.als) \
+		--quoted-def xa-mlm-view-src,xa-mlm-ops-src,xa-mlm-abi-src --target $(MLM_FS_TARGET) --format $(MLM_FS_FORMAT) \
+		$(MLM_FS_MINOS) --visibility hidden --optimize-size --out $@
 
 $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(MLM_DIR)/%.c) $(MLM_COLD_UNITS:%=$(MLM_DIR)/%.c) \
 	$(MLM_DIR)/ampk_tier_dotprod.c $(MLM_DIR)/ampk_tier_i8mm.c $(MLM_DIR)/ampk_fenv.c \
 	$(wildcard $(MLM_DIR)/*.h $(MLM_DIR)/include/*.h) \
 	$(MLM_NATIVE_TYPED:%=$(MLM_DIR)/ampk_%_s.als) $(MLM_OPEN_PROC_SRC) \
-	$(MLM_BUILD)/ampk_view_s.o $(MLM_BUILD)/ampk_plan_s.o $(MLM_DIR)/ampk_run_s.als $(MLM_DIR)/ampk_scalar_s.als $(MLM_DIR)/ampk_tier_scalar_s.als \
+	$(MLM_BUILD)/ampk_validate_plan_s.o $(MLM_DIR)/ampk_run_s.als $(MLM_DIR)/ampk_scalar_s.als $(MLM_DIR)/ampk_tier_scalar_s.als \
 	$(MLM_DIR)/ampk_sample_s.als $(MLM_DIR)/build_scalar.aln $(MLM_DIR)/ampk_ops_speech_s.als \
 	$(MLM_DIR)/ampk_ffi_state_s.als $(MLM_DIR)/build_ffi_state.aln \
 	$(MLM_FP_SRCS) $(MLM_WT_SRCS) $(MLM_DIR)/ampk_whisper_s.als \
@@ -2768,8 +2765,8 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 	$(AR) rcs $@ $(MLM_UNITS:%=$(MLM_BUILD)/%.o) $(MLM_COLD_UNITS:%=$(MLM_BUILD)/%.o) \
 		$(MLM_BUILD)/ampk_tier_dotprod.o $(MLM_BUILD)/ampk_tier_i8mm.o $(MLM_BUILD)/ampk_fenv.o \
 		$(MLM_BUILD)/open_native_fits.o $(MLM_BUILD)/open_native_proc.o $(MLM_BUILD)/metal_meta_native.o \
-		$(MLM_BUILD)/metal_e3_native.o $(MLM_BUILD)/host_e3_native.o $(MLM_BUILD)/ampk_view_s.o \
-		$(MLM_BUILD)/ampk_plan_s.o $(MLM_BUILD)/ampk_run_s.o $(MLM_BUILD)/ampk_scalar_s.o $(MLM_BUILD)/sample_e10_native.o $(MLM_BUILD)/ampk_ops_speech_s.o \
+		$(MLM_BUILD)/metal_e3_native.o $(MLM_BUILD)/host_e3_native.o $(MLM_BUILD)/ampk_validate_plan_s.o \
+		$(MLM_BUILD)/ampk_run_s.o $(MLM_BUILD)/ampk_scalar_s.o $(MLM_BUILD)/sample_e10_native.o $(MLM_BUILD)/ampk_ops_speech_s.o \
 		$(MLM_BUILD)/ampk_ffi_state_s.o \
 		$(MLM_BUILD)/math_e10_native.o $(MLM_BUILD)/vision_e10_native.o \
 		$(MLM_BUILD)/tok_native.o $(MLM_BUILD)/ampk_whisper_s.o $(MLM_BUILD)/xxh64_native.o

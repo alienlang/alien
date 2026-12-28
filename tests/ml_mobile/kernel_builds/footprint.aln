@@ -41,7 +41,7 @@
 
   ;; Landed units belonging to core + sampler/tokenizer + Metal metadata (charged to core, never text kernels).
   (def- core-unit-p ((path str)) -> bool
-    (or (s/contains path "ampk_validate") (s/contains path "ampk_plan") (s/contains path "ampk_fenv")
+    (or (s/contains path "ampk_fenv")
         (s/contains path "ampk_run") (s/contains path "ampk_sample") (s/contains path "ampk_tok")
         (s/contains path "ampk_metal_meta") (hosted-unit-p path)))
 

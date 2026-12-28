@@ -13,6 +13,7 @@
 ;;;     [--format <auto|elf64|macho64>] [--visibility <default|hidden>] \
 ;;;     [--platform <macos|ios|iossim>] [--minos <major[.minor[.patch]]>] [--allow-fp-simd]
 ;;; --src is also accepted for standalone files. Legacy quoted sources use --src <file.aln> --quoted-def <def>.
+;;; With --visibility hidden, `;; @fs-public: <name...>` lines in the source keep those globals visible.
 
 (import devtools.mod_path :as mp)
 (import sh :as sh)
@@ -121,9 +122,20 @@
          (error (cat "build_fs_leaf_obj: global symbol outside .text refused: " nm)))
         (t (elf-scan-syms b sym-off sym-ent sym-cnt str-off str-lim text-idx (fx+ i 1) acc))))))
 
+;; Refuses an `@fs-public` name that no global of the object defines. syms carry a "_" prefix.
+(def- check-public-syms! ((pub (list str)) (syms (list (pair str i64)))) -> bool
+  (cond
+    ((null pub) t)
+    ((sym-defined-p (cat "_" (car pub)) syms) (check-public-syms! (cdr pub) syms))
+    (t (error (cat "build_fs_leaf_obj: @fs-public symbol is not defined: " (car pub))))))
+
+;; True when syms defines name.
+(def- sym-defined-p ((name str) (syms (list (pair str i64)))) -> bool
+  (and (pairp syms) (or (equal (car (car syms)) name) (sym-defined-p name (cdr syms)))))
+
 ;; Builds Mach-O nlist_64 table and 8-byte-aligned string table (leading NUL + NUL-terminated symbols).
-;; When hidden is true, sets N_PEXT (0x1F = N_SECT|N_EXT|N_PEXT) so symbols stay private to the linked image.
-(def- macho-build-syms ((syms (list (pair str i64))) (hidden bool) (str-acc (list str)) (str-pos i64) (nl-acc (list str))) -> (pair str str)
+;; When hidden is true, sets N_PEXT (0x1F = N_SECT|N_EXT|N_PEXT) so symbols outside pub stay private to the linked image.
+(def- macho-build-syms ((syms (list (pair str i64))) (hidden bool) (pub (list str)) (str-acc (list str)) (str-pos i64) (nl-acc (list str))) -> (pair str str)
   (if (null syms)
     (let ((pad (fx- (align-up str-pos 8) str-pos)))
       (cons (bytes-concat (reverse nl-acc))
@@ -131,10 +143,10 @@
     (let* ((sym (car syms))
            (nm (car sym))
            (val (cdr sym))
-           (ntype (if hidden 31 15))
+           (ntype (if (and hidden (not (member (sub nm 1 (len nm)) pub))) 31 15))
            ;; nlist_64: n_strx(u32), n_type(u8)=0x0F (default) or 0x1F (private external), n_sect(u8)=1, n_desc(u16)=0, n_value(u64)
            (nl (bytes-concat (list (u32-le-s str-pos) (bytes-byte ntype) (bytes-byte 1) (u16-le-s 0) (u64-le-s val)))))
-      (macho-build-syms (cdr syms) hidden
+      (macho-build-syms (cdr syms) hidden pub
                         (cons (bytes-byte 0) (cons nm str-acc))
                         (fx+ str-pos (fx+ (len nm) 1))
                         (cons nl nl-acc)))))
@@ -251,8 +263,9 @@
     (let ((offs (collect-atom-offs syms text-sz (map) nil nil)))
       (if (null offs) nil (a64-atoms-walk-p tb offs text-sz)))))
 
-;; Rewrites ELF64 symtab entries to set st_other = STV_HIDDEN (2) on global defined .text symbols.
-(def- elf-hide-symtab-loop ((b str) (sym-off i64) (sym-ent i64) (sym-cnt i64) (text-idx i64) (i i64) (acc (list str))) -> str
+;; Rewrites ELF64 symtab entries to set st_other = STV_HIDDEN (2) on global defined .text symbols outside pub.
+(def- elf-hide-symtab-loop ((b str) (sym-off i64) (sym-ent i64) (sym-cnt i64) (str-off i64) (str-lim i64)
+                            (text-idx i64) (pub (list str)) (i i64) (acc (list str))) -> str
   (if (fx>= i sym-cnt)
     (bytes-concat (reverse acc))
     (let* ((p (fx+ sym-off (fx* i sym-ent)))
@@ -260,10 +273,11 @@
            (st-shndx (u16-le b (fx+ p 6)))
            (bind (fxshr st-info 4))
            (stype (fxand st-info 15))
-           (ent (if (and (fx= bind 1) (fx= st-shndx text-idx) (or (fx= stype 2) (fx= stype 0)))
+           (ent (if (and (fx= bind 1) (fx= st-shndx text-idx) (or (fx= stype 2) (fx= stype 0))
+                         (not (member (read-cstr b (fx+ str-off (u32-le b p)) str-lim) pub)))
                   (bytes-concat (list (sub b p (fx+ p 5)) (bytes-byte 2) (sub b (fx+ p 6) (fx+ p sym-ent))))
                   (sub b p (fx+ p sym-ent)))))
-      (elf-hide-symtab-loop b sym-off sym-ent sym-cnt text-idx (fx+ i 1) (cons ent acc)))))
+      (elf-hide-symtab-loop b sym-off sym-ent sym-cnt str-off str-lim text-idx pub (fx+ i 1) (cons ent acc)))))
 
 ;; Parses a Mach-O minos version string "M", "M.m", or "M.m.p" into ((M << 16) | (m << 8) | p).
 (def- parse-minos-u32 ((v str)) -> i64
@@ -289,8 +303,9 @@
     (t (error (cat "build_fs_leaf_obj: invalid --platform: " plat)))))
 
 ;; Validates a freestanding ELF64 ET_REL leaf object (0 relocs, 0 undefs, .text only), optionally applying
-;; STV_HIDDEN (ELF64) or converting to Mach-O 64 (with N_PEXT, platform, and minos).
-(def- elf64-verify-or-emit ((elf-bytes str) (emit-macho bool) (hidden bool) (plat-id i64) (minos-u32 i64)) -> str
+;; STV_HIDDEN (ELF64) outside pub or converting to Mach-O 64 (with N_PEXT, platform, and minos).
+(def- elf64-verify-or-emit ((elf-bytes str) (emit-macho bool) (hidden bool) (pub (list str)) (plat-id i64)
+                              (minos-u32 i64)) -> str
   (let* ((n (len elf-bytes))
          (_h0 (if (or (fx< n 64)
                       (not (fx= (byte elf-bytes 0) 127))
@@ -350,15 +365,16 @@
          (nsyms (len syms))
          (_nc (if (fx<= nsyms 0)
                 (error "build_fs_leaf_obj: no global .text symbols found")
-                t)))
+                t))
+         (_np (check-public-syms! pub syms)))
     (if (not emit-macho)
       (if (not hidden)
         ""
-        (let ((new-syms (elf-hide-symtab-loop elf-bytes sym-off sym-ent sym-cnt text-idx 0 nil)))
+        (let ((new-syms (elf-hide-symtab-loop elf-bytes sym-off sym-ent sym-cnt str-off (fx+ str-off str-sz) text-idx pub 0 nil)))
           (bytes-concat (list (sub elf-bytes 0 sym-off) new-syms (sub elf-bytes (fx+ sym-off sym-sz) n)))))
       (let* ((text-bytes (sub elf-bytes text-off (fx+ text-off text-sz)))
              (subsec-ok (macho-a64-atoms-safe-p cpu-type text-bytes syms text-sz has-local-text))
-             (sym-pair (macho-build-syms syms hidden (list (bytes-byte 0)) 1 nil))
+             (sym-pair (macho-build-syms syms hidden pub (list (bytes-byte 0)) 1 nil))
              (nlists (car sym-pair))
              (strtab (cdr sym-pair))
              (strtab-sz (len strtab))
@@ -832,7 +848,7 @@
 ;; Inner compile, --strict-unpriv verify, ELF64/Mach-O audit, and atomic publish (caller cleans tmp-hdr stage).
 (def- compile-verify-publish-inner! ((eff-src str) (qdef str) (out str) (sc-path str) (in-hash str) (minos-opt str)
                                      (alien str) (comp str) (verifier str) (tgt str) (fmt str) (hidden bool)
-                                     (allow-fp-simd bool) (plat-id i64) (minos-u32 i64) (tok str) (opt str)
+                                     (pub (list str)) (allow-fp-simd bool) (plat-id i64) (minos-u32 i64) (tok str) (opt str)
                                      (hdr-out str) (tmp-hdr str))
   -> i64 (!fs !fs-ro !exec !try)
   (let* ((tmp-elf (cat out ".tmp." tok ".elf.o"))
@@ -863,7 +879,7 @@
               (progn (sys-unlink tmp-elf) (error (cat "build_fs_leaf_obj: read failed: " (str (at tr-elf 1)))))
               (let* ((elf-data (at tr-elf 1))
                      (tr-out (xa-try (lambda () -> str
-                                       (elf64-verify-or-emit elf-data (equal fmt "macho64") hidden plat-id minos-u32)))))
+                                       (elf64-verify-or-emit elf-data (equal fmt "macho64") hidden pub plat-id minos-u32)))))
                 (cond
                   ((not (eq (at tr-out 0) 'ok))
                    (progn (sys-unlink tmp-elf) (error (str (at tr-out 1)))))
@@ -883,7 +899,7 @@
 ;; Stages --emit-header in a private sibling dir under the final basename so the include guard is reproducible.
 (def- compile-verify-publish! ((eff-src str) (qdef str) (out str) (sc-path str) (in-hash str) (minos-opt str)
                                (alien str) (comp str) (verifier str) (tgt str) (fmt str) (hidden bool)
-                               (allow-fp-simd bool) (plat-id i64) (minos-u32 i64) (tok str) (opt str) (hdr-out str))
+                               (pub (list str)) (allow-fp-simd bool) (plat-id i64) (minos-u32 i64) (tok str) (opt str) (hdr-out str))
   -> i64 (!fs !fs-ro !exec !try)
   (let* ((want-hdr (fx> (len hdr-out) 0))
          (tmp-dir (if want-hdr (cat hdr-out ".tmp." tok ".d") ""))
@@ -893,7 +909,7 @@
          (tmp-hdr (if want-hdr (sh/path-join tmp-dir (sh/basename hdr-out)) ""))
          (tr (xa-try (lambda () -> i64
                        (compile-verify-publish-inner! eff-src qdef out sc-path in-hash minos-opt alien comp verifier
-                                                      tgt fmt hidden allow-fp-simd plat-id minos-u32 tok opt
+                                                      tgt fmt hidden pub allow-fp-simd plat-id minos-u32 tok opt
                                                       hdr-out tmp-hdr)))))
     (cleanup-hdr-stage! want-hdr tmp-hdr tmp-dir)
     (if (eq (at tr 0) 'ok) (at tr 1) (error (str (at tr 1))))))
@@ -963,11 +979,11 @@
   (if (null names) seen
     (add-prelude-groups (cdr names) (if (member (car names) seen) seen (cons (car names) seen)))))
 
-;; Import only requested quoted groups, in declaration order.
-(def- collect-prelude-groups ((lines (list str)) (seen (list str))) -> (list str)
+;; Names on lines that start with tag, in declaration order.
+(def- collect-tagged ((lines (list str)) (tag str) (seen (list str))) -> (list str)
   (if (null lines) seen
-    (let ((tag ";; @fs-prelude:") (ln (car lines)))
-      (collect-prelude-groups (cdr lines)
+    (let ((ln (car lines)))
+      (collect-tagged (cdr lines) tag
         (if (s/starts-with ln tag)
           (add-prelude-groups (s/split-ws (sub ln (len tag) (len ln))) seen)
           seen)))))
@@ -975,7 +991,13 @@
 ;; Avoid splitting sources without imports. Explicit --prelude files can declare their own base groups.
 (def- prelude-groups ((text str) (seen (list str))) -> (list str)
   (if (fx< (string-find text ";; @fs-prelude:" 0) 0) seen
-    (collect-prelude-groups (s/split-lines text) seen)))
+    (collect-tagged (s/split-lines text) ";; @fs-prelude:" seen)))
+
+;; C entry points that `;; @fs-public: <name...>` lines keep visible under --visibility hidden, as in a C library that
+;; hides only its internal helpers.
+(def- public-names ((text str)) -> (list str)
+  (if (fx< (string-find text ";; @fs-public:" 0) 0) nil
+    (collect-tagged (s/split-lines text) ";; @fs-public:" nil)))
 
 ;; The standalone AMPK host leaf retains the reviewed slot definition. The
 ;; hosted FFI state object now supplies that symbol.
@@ -1038,8 +1060,8 @@
                         src))
              (tr (xa-try (lambda () -> i64
                            (compile-verify-publish! eff-src eff-qdef out sc-path in-hash sc-minos
-                                                    alien comp verifier tgt fmt hidden allow-fp-simd
-                                                    plat-id minos-u32 tok opt hdr-out)))))
+                                                    alien comp verifier tgt fmt hidden (public-names src-data)
+                                                    allow-fp-simd plat-id minos-u32 tok opt hdr-out)))))
         (if need-tmp (sys-unlink tmp-src) nil)
         (if (eq (at tr 0) 'ok) (at tr 1) (error (str (at tr 1))))))))
 
