@@ -93,8 +93,7 @@ export class WorkerAdmission {
         self._reservedBytes += ex; cur += ex;
       },
       release() {
-        if (rel) return;
-        rel = true; self._usedSlots = Math.max(0, self._usedSlots - 1);
+        if (rel) return; rel = true; self._usedSlots = Math.max(0, self._usedSlots - 1);
         self._reservedBytes = Math.max(self._staticOverhead, self._reservedBytes - cur); cur = 0;
       },
     };
@@ -288,7 +287,7 @@ export class AlienDBWorkerHost {
     } catch (e) { wipe(pair?.next?.activeLogSalt); throw e; }
   }
   async _publishWritableOpen(br, ctx, openOut, sealSt, dm, dc, hb, reqWr, toRo) {
-    const [, , tgtSlot, manB, newLog, newHdr, newlyObs] = openOut.endBody;
+    const [, , tgtSlot, manB, newLog, newHdr, obs] = openOut.endBody;
     const fallback = async () => ({ fallbackRo: true, live: await toRo() });
     try { await this.adapter.runCreationBarrierAndStabilize(ctx); }
     catch (e) {
@@ -299,14 +298,15 @@ export class AlienDBWorkerHost {
     let published = false;
     try {
       // An earlier Worker may not have flushed these (Storage Design 5.2 step 7).
-      for (const [, l] of openOut.logs) if (!newlyObs.includes(l)) await sess.flushFile(l);
+      for (const [, l] of openOut.logs) if (!obs.includes(l)) await sess.flushFile(l);
       if (openOut.finalLsn <= openOut.durLsn) await sess.flushFile(`manifest.${1n - tgtSlot}`);
       await this._writeSlot(sess, doFl, sealSt, tgtSlot, manB, newLog, newHdr);
       published = true;
       execOk(br, OP.MANIFEST_PUBLISHED, [newGen]);
       await sess.pinFile('manifest.0', false); await sess.pinFile('manifest.1', false);
       await sess.setActiveLog(newLog);
-      await this._deleteObsoleteFiles(sess, newLog, newlyObs);
+      sess.more = openOut.more; sess.left = new Set();
+      execOk(br, OP.MAINTAIN, await this._reclaim(sess, newLog, obs));
       return { fallbackRo: false, session: sess, activeLogName: newLog, finalManifestGen: newGen };
     } catch (e) {
       sess.closeHandles();
@@ -380,7 +380,7 @@ export class AlienDBWorkerHost {
         const rec = {
           ...meta, incarnation: inc, durMode: dm, durClass: dc, heapBudget: hb, bridge: br, session: sess,
           reservation: rsv, activeLogName: log, nextCkptId: (out.maxCkptId ?? 0n) + 1n,
-          hasMoreObsolete: out.hasMoreObsolete, logLedger: ledger, inFlightStorageOps: new Set(),
+          logLedger: ledger, inFlightStorageOps: new Set(),
           pendingQueue: [], pendingHead: 0, pendingCancelTokens: new Map(), running: false, subscriptions: new Map(),
           trapped: false, draining: false, drainPromise: null, closing: false, closePromise: null, closed: false,
           sealed: !!sealSt, sealBridge: null, sealKr: 0n, sealLogs: [], ...sealSt,
@@ -442,19 +442,17 @@ export class AlienDBWorkerHost {
     const { sealBridge: sb, sealKr: kr } = sealState ?? {};
     execOk(br, OP.OPEN_BEGIN, [expectedSchemaVersion, requireWritable, adapterWritable,
       BigInt(adapterClass), freeBytes, gcHeadroom, incarnation, ...obTail]);
-    const engFiles = [];
-    for await (const [fn] of ctx.ed.edDir.entries()) if (C.isEngineFileName(fn)) engFiles.push(fn);
-    let [maxSeq, maxCk, , , suspects, moreObs] = execOk(br, OP.INSPECT, [engFiles, [], 64n]);
-    while (Array.isArray(suspects) && suspects.length > 0) {
-      const samps = [];
-      for (const sn of suspects) {
-        const seq = C.parseLogSeq(sn); if (seq === null) throw dbErr('database-corrupt', `suspect ${sn}`);
-        const rv = await this.adapter._readFileVal(ctx.ed.edDir, sn);
-        let raw = C.need(rv.kind === 'ok' ? rv.bytes : null, 'persist-failed', `read ${sn}`);
-        if (sb) raw = sb.checkHigherUnlistedLog(kr, seq, raw); // Every error refuses the open; a torn header is an empty log.
-        samps.push([seq, raw]);
+    const engFiles = []; for await (const [fn] of ctx.ed.edDir.entries()) if (C.isEngineFileName(fn)) engFiles.push(fn);
+    // Older leftovers, then frameless suspects. None is in both.
+    let [maxSeq, maxCk, obs, , suspects, more] = execOk(br, OP.INSPECT, [engFiles, [], 64n]);
+    while (suspects?.length) {
+      const samps = []; for (const sn of suspects) {
+        const seq = C.need(C.parseLogSeq(sn), 'database-corrupt', `suspect ${sn}`);
+        let raw = C.need((await this.adapter._readFileVal(ctx.ed.edDir, sn)).bytes, 'persist-failed', `read ${sn}`);
+        if (sb) raw = sb.checkHigherUnlistedLog(kr, seq, raw);
+        samps.push([seq, raw]); obs.push(sn);
       }
-      [maxSeq, maxCk, , , suspects, moreObs] = execOk(br, OP.INSPECT, [null, samps, 64n]);
+      [maxSeq, maxCk, , , suspects, more] = execOk(br, OP.INSPECT, [null, samps, 64n]);
     }
     if (sds.length) execOk(br, OP.OPEN_DEFS, sds);
     for (const seg of segs) await this._loadOpenSeg(br, ctx.ed.edDir, seg, sealState);
@@ -469,24 +467,26 @@ export class AlienDBWorkerHost {
       else execOk(br, OP.LOAD, [1n, ln, lb, false]);
     }
     const [finalLsn] = execOk(br, OP.LOAD, [0n, '', new Uint8Array(0), true]);
-    return {
-      selGen, activeLogSeq: actSeq, logs, durLsn: hdr[7], maxCkptId: maxCk, finalLsn, hasMoreObsolete: !!moreObs,
-      endBody: execOk(br, OP.OPEN_END, [maxSeq + 1n, this._randomBytes(8)]) };
+    const endBody = execOk(br, OP.OPEN_END, [maxSeq + 1n, this._randomBytes(8)]);
+    if (endBody[0]) obs.forEach((f) => endBody[6].push(f));
+    return { selGen, activeLogSeq: actSeq, logs, durLsn: hdr[7], maxCkptId: maxCk, finalLsn, endBody, more };
   }
   _isTrap(db, e) {
     return Boolean((e instanceof C.AlienDBError && e.details?.trapped)
       || db?.bridge?.trapped || db?.sealBridge?.trapped);
   }
-  async _deleteObsoleteFiles(sess, actLog, files) {
-    let del = 0n; if (!Array.isArray(files)) return del;
-    for (const f of files) {
-      if (C.isProtectedDbFile(f, actLog)) continue;
-      let sz = 0n;
-      try { const sv = await this.adapter._statFileVal(sess.edDir, f); if (sv.kind === 'size') sz = BigInt(sv.size); }
-      catch {}
-      try { await sess.deleteFile(f); del += sz; } catch {}
+  // s.left: undeleted files for the next checkpoint. s.more: INSPECT left some out.
+  async _deleteObsoleteFiles(s, log, fs) {
+    let del = 0n;
+    for (const f of fs) if (!C.isProtectedDbFile(f, log)) {
+      let n = 0n; const h = (s._pinned?.get(f) ?? s._cache?.get(f))?.handle; // OPFS allows one per file.
+      try { n = BigInt(h ? h.getSize() : (await this.adapter._statFileVal(s.edDir, f)).size ?? 0); } catch {}
+      try { await s.deleteFile(f); del += n; s.left?.delete(f); } catch { s.left?.add(f); }
     }
     return del;
+  }
+  async _reclaim(s, log, obs) {
+    return [5n, await this._deleteObsoleteFiles(s, log, [...s.left, ...obs]), s.more || !!s.left.size];
   }
   _emitDurLost(db, ln, fL, tL) {
     const l = db.logLedger.get(ln), ev = C.wcCtl(24, [l?.lostReportedLsn ?? 0n, fL, tL, ln]);
@@ -520,7 +520,7 @@ export class AlienDBWorkerHost {
       const it = { taskFn, resolve, reject, cancelToken, cancelled: false }; db.pendingQueue.push(it);
       if (cancelToken != null) {
         let s = db.pendingCancelTokens.get(cancelToken);
-        if (!s) { s = new Set(); db.pendingCancelTokens.set(cancelToken, s); }
+        if (!s) db.pendingCancelTokens.set(cancelToken, s = new Set());
         s.add(it);
       }
       if (!db.running) this._pumpQueue(db);
@@ -590,8 +590,7 @@ export class AlienDBWorkerHost {
       db.subscriptions.clear();
       try { this._teardownSeal(db); } catch {}
       if (closeFirst) try { db.session?.closeHandles(); } catch {}
-      const br = db.bridge;
-      db.bridge = null;
+      const br = db.bridge; db.bridge = null;
       try { br?.dispose(); } catch {}
       if (db.session) await db.session.close();
     } finally { this._openDbs.delete(db.dbId); db.reservation.release(); }
@@ -602,15 +601,14 @@ export class AlienDBWorkerHost {
     db.trapped = db.draining = true;
     while (db.pendingHead < db.pendingQueue.length) this._dequeue(db).reject(dbErr('unknown-outcome', 'trapped'));
     db.pendingCancelTokens.clear();
-    db.drainPromise = (async () => {
+    return db.drainPromise = (async () => {
       try {
         await this._drainOps(db);
         await this._flushActive(db, true);
       } finally { await this._teardownDb(db, 'trapped', true); }
     })();
-    return db.drainPromise;
   }
-  async awaitDrain(id) { const db = this._openDbs.get(id); if (db?.drainPromise) await db.drainPromise; }
+  async awaitDrain(id) { await this._openDbs.get(id)?.drainPromise; }
   getDbInternalForTest(id) { return this._openDbs.get(id) ?? null; }
   _qExec(id, op, body, map) {
     return this._enqueue(id, async (db) => { const r = this._execEngine(db, op, body); return map ? map(r, db) : r; });
@@ -710,18 +708,13 @@ export class AlienDBWorkerHost {
     return await this._qExec(id, OP.MAINTAIN, s);
   }
   async setSegFormat(id, fmt) {
-    const nf = fmt === 1 || fmt === 1n ? 1 : (fmt === 2 || fmt === 2n ? 2 : 0);
-    if (nf === 0) throw dbErr('bad-arg', 'invalid segFormat');
+    const nf = [1, 2].find((n) => fmt === n || fmt === BigInt(n));
+    if (!nf) throw dbErr('bad-arg', 'invalid segFormat');
     return await this._enqueue(id, async (db) => {
       if (db.sealed && nf === 2) throw dbErr('bad-arg', 'ADMS v2 on sealed');
       this._execEngine(db, OP.MAINTAIN, [30n, BigInt(nf), await this.adapter.sampleFreeSpace(true)]);
       return { segFormat: nf };
     });
-  }
-  async _abandonCkpt(db, seg, reg) {
-    this._tryDel(db, OP.MAINTAIN, [3n]);
-    const rec = await this._deleteObsoleteFiles(db.session, db.activeLogName, [seg, reg].filter(Boolean));
-    this._tryDel(db, OP.MAINTAIN, [4n, rec]);
   }
   async _streamChunks(db, name, maxB, onCh) {
     let off = 0, expT = -1, done = false;
@@ -736,10 +729,9 @@ export class AlienDBWorkerHost {
     }
   }
   async _writeCkptSegs(db, id, items, manB, doFl) {
-    const hook = this._ckptPostFlushHook;
     const fin = async (n, s) => {
       if (doFl) await this.trackStorageOp(id, db.session.flushFile(n));
-      if (typeof hook === 'function') await hook.call(this, db.session, n, s);
+      await this._ckptPostFlushHook?.(db.session, n, s);
     };
     if (!db.sealed) {
       for (const [n, inl, mt, k, fmt] of items) {
@@ -796,8 +788,14 @@ export class AlienDBWorkerHost {
       db.nextCkptId = ckId + 1n;
       const regOpt = typeof regN === 'string' && regN ? regN : null;
       const cp = C.wcCtl(16, [manB, segN, regOpt, db.sealed]);
+      // The engine takes back all n bytes that it charged. The flag says if a file waits.
+      const drop = async () => {
+        const s = db.session, n = BigInt(cp?.seg.length ?? 0);
+        await this._deleteObsoleteFiles(s, db.activeLogName, [segN, regOpt].filter(Boolean));
+        for (const b of [[3n], [4n, n], [5n, n, s.more || !!s.left.size]]) this._tryDel(db, OP.MAINTAIN, b);
+      };
       if (!cp || (regOpt && !cp.reg)) {
-        await this._abandonCkpt(db, segN, regOpt); throw dbErr('protocol-error', `missing ${segN}`);
+        await drop(); throw dbErr('protocol-error', `missing ${segN}`);
       }
       const items = [[segN, segB, cp.seg, 2, cp.fmt]];
       if (regOpt) items.push([regN, regB, cp.reg, 3, 1]);
@@ -806,11 +804,9 @@ export class AlienDBWorkerHost {
         manW = await this._writeCkptSegs(db, id, items, log ? null : manB, doFl); await yieldTick();
         if (db.activeCancelObserved) throw dbErr('aborted', 'cancelled before manifest');
         this._report(db, OP.WRITTEN, null);
-      } catch (e) { if (this._isTrap(db, e)) throw e; await this._abandonCkpt(db, segN, regOpt); throw e; }
+      } catch (e) { if (this._isTrap(db, e)) throw e; await drop(); throw e; }
       const obs = await this._publish(db, tgtS, manGen, log ? manB : manW, log, hdr);
-      const delB = await this._deleteObsoleteFiles(db.session, db.activeLogName, obs);
-      if (obs.length > 0 || db.hasMoreObsolete)
-        this._tryDel(db, OP.MAINTAIN, [5n, delB, db.hasMoreObsolete]);
+      this._tryDel(db, OP.MAINTAIN, await this._reclaim(db.session, db.activeLogName, obs));
       return { checkpointId: ckId, manifestGen: manGen, manifestGeneration: manGen, segmentName: segN,
         registerSegmentName: regOpt, obsoleteFiles: obs };
     }, { cancelToken });
@@ -899,7 +895,7 @@ export class AlienDBWorkerHost {
     const pending = db.drainPromise ?? db.closePromise;
     if (pending || db.closed) return pending;
     db.closing = true;
-    db.closePromise = (async () => {
+    return await (db.closePromise = (async () => {
       let durErr = null, closeErr = null, done = false;
       const fin = async (d) => {
         if (done) return; done = true; await this._drainOps(d); await this._teardownDb(d, 'closed', false);
@@ -917,8 +913,7 @@ export class AlienDBWorkerHost {
       if (db.bridge?.trapped) { await this._startTrapDrain(db); return; }
       if (!done && !db.closed) { try { await fin(db); } catch (e) { closeErr ||= e; } }
       if (durErr || closeErr) throw durErr || closeErr;
-    })();
-    return await db.closePromise;
+    })());
   }
   attachPort(port) {
     const pid = (this._nextPortId = (this._nextPortId ?? 0) + 1), scTok = (t) => (t == null ? null : `${pid}:${t}`);
@@ -948,7 +943,7 @@ export class AlienDBWorkerHost {
       }
     };
     const ev = typeof port.addEventListener === 'function';
-    if (ev) { port.addEventListener('message', onMsg); if (typeof port.start === 'function') port.start(); }
+    if (ev) { port.addEventListener('message', onMsg); port.start?.(); }
     else port.onmessage = onMsg;
     return () => { if (ev) port.removeEventListener?.('message', onMsg); else port.onmessage = null; };
   }

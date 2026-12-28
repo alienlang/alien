@@ -737,8 +737,312 @@
       "  chk(back?.length === 4 && back.every((v, i) => v === nums[i]), `${tag}: round trip (${rc}; ${back})`);\n"
       "  chk(hits === 0, `${tag}: calls (${hits})`); } }\n"))
 
+  ;; In-memory storage that records and can fail each call of an open, and `visit`, which opens a database
+  ;; through it and tells what the open returned, did and left behind.
+  (def- torn-visit-js () -> str
+    (cat
+      "const cfg = { dbId: key(1), dekAtRest: key(2) }, core = new WebAssembly.Module(coreBytes);\n"
+      "const col = (id, name, v) => ({ id, name, type: typeof v === 'bigint' ? 'i64' : 'bytes' });\n"
+      "const tables = (v) => [{ id: 1n, name: 't', version: 1n, pkColumn: 'id',\n"
+      "  columns: [col(1n, 'id', 1n), col(2n, 'v', v)] }];\n"
+      "const at = (root) => [...root.ch.values()][0].ch.get('torn').ch.values().next().value.ch;\n"
+      "// hook sees every write, flush and removal before it happens, and can make it fail.\n"
+      "const tapFile = (f, hook) => ({ ...f, async createSyncAccessHandle() {\n"
+      "  const s = await f.createSyncAccessHandle();\n"
+      "  return { ...s, write(b, o) { hook(`write ${f.name}`); return s.write(b, o); },\n"
+      "    flush() { hook(`flush ${f.name}`); s.flush(); } }; } });\n"
+      "const tap = (d, hook) => ({ ...d,\n"
+      "  getDirectoryHandle: async (n, o) => tap(await d.getDirectoryHandle(n, o), hook),\n"
+      "  getFileHandle: async (n, o) => tapFile(await d.getFileHandle(n, o), hook),\n"
+      "  async removeEntry(n, o) { hook(`remove ${n}`); return d.removeEntry(n, o); },\n"
+      "  async *entries() { for await (const [k, v] of d.entries())\n"
+      "    yield [k, v.kind === 'directory' ? tap(v, hook) : tapFile(v, hook)]; } });\n"
+      "// A new host on root. hook sees the storage calls, exec the engine calls. env.quota is the storage limit.\n"
+      "const hostOn = (root, hook, exec, env = { quota: 2 ** 26 }) => {\n"
+      "  const m = mkMem(root), h = new AlienDBWorkerHost({ locks: m.locks, enforceSyncHandleProbe: false,\n"
+      "    storage: { estimate: async () => ({ quota: env.quota, usage: 0 }),\n"
+      "      getDirectory: async () => tap(await m.storage.getDirectory(), hook) } });\n"
+      "  const make = h._createBridge.bind(h);\n"
+      "  h._createBridge = (...a) => { const br = make(...a), run = br.exec.bind(br);\n"
+      "    br.exec = (op, body, x) => exec(run, op, body, x); return br; }; return h; };\n"
+      "// Open root in a new host, read row 1 and close. calls holds what the open did to storage and when the engine\n"
+      "// took the new manifest. credits holds the deleted bytes that the open reported, and whether more files wait.\n"
+      "const visit = async (t, root, o = {}, fails = () => false) => {\n"
+      "  const calls = [], credits = []; let opening = true, rc = 'ok', ro = null, row = null, log = null;\n"
+      "  const h = hostOn(root, (c) => { if (opening) { calls.push(c); if (fails(c)) throw new Error(`injected: ${c}`); } },\n"
+      "    (run, op, body, x) => { const r = run(op, body, x);\n"
+      "      if (opening && op === C.OP.MANIFEST_PUBLISHED) calls.push('published');\n"
+      "      if (opening && op === C.OP.MAINTAIN && body[0] === 5n) credits.push(body.slice(1).join(':')); return r; });\n"
+      "  try {\n"
+      "    const db = await h.open({ ...t.opts, requireWritable: !o.openVerify, ...o }); opening = false;\n"
+      "    ro = db.readOnly; row = (await h.get(db.dbId, 1n, 1n))?.values.join();\n"
+      "    log = h.getDbInternalForTest(db.dbId).activeLogName; await h.close(db.dbId);\n"
+      "  } catch (e) { rc = e.code ?? `${e}`; }\n"
+      "  return { rc, ro, row, log, calls, credits, logs: [...at(root).keys()].filter((n) => n.startsWith('log-')) };\n"
+      "};\n"))
+
+  ;; A plain and a sealed database with one confirmed row, the same with 200 KiB of rows, logs with and without a valid frame, and the checks
+  ;; that every torn log probe shares.
+  (def- torn-fixtures-js () -> str
+    (cat
+      "// A closed database whose log-2.adml holds the confirmed rows 1 to rows, each with the value v.\n"
+      "const build = async (tag, seal, v = 42n, rows = 1n) => {\n"
+      "  const base = { kind: 'directory', name: '', ch: new Map() }, m = mkMem(base);\n"
+      "  const h = new AlienDBWorkerHost({ storage: m.storage, locks: m.locks, enforceSyncHandleProbe: false });\n"
+      "  const opts = { name: 'torn', profile: 'core', wasmBytes: core, ...seal };\n"
+      "  await h.create({ ...opts, tables: tables(v), durabilityMode: 'full' }); const fresh = structuredClone(base);\n"
+      "  const { dbId } = await h.open({ ...opts, requireWritable: true });\n"
+      "  for (let pk = 1n; pk <= rows; pk++)\n"
+      "    await h.write(dbId, [{ kind: 'insert', tableId: 1n, row: { pk, values: [pk, v] } }], { flush: true });\n"
+      "  await h.close(dbId); return { tag, opts, base, fresh, v }; };\n"
+      "const key1 = { seal: cfg, sealWasmBytes: sealB }, blob = new Uint8Array(10240).fill(7);\n"
+      "const plain = await build('plain', {}), sealed = await build('sealed', key1);\n"
+      "const big = [await build('big plain', {}, blob, 20n), await build('big sealed', key1, blob, 20n)];\n"
+      "// head(n) is a whole header for log n without a frame. whole(n) adds a valid frame.\n"
+      "const row1 = at(plain.base).get('log-2.adml'); plain.whole = () => row1.b.slice(0, row1.sz);\n"
+      "plain.head = () => plain.whole().slice(0, 36);\n"
+      "const sb = new WasmSealBridge(sealB), kr = sb.openKeyring(cfg), join = (a, b) => new Uint8Array([...a, ...b]);\n"
+      "let salts = 0; const salt = () => new Uint8Array(24).fill(++salts); // The seal rejects a repeated salt.\n"
+      "sealed.head = (n, s = salt()) => sb.sealLogHeader(kr, BigInt(n), 1n, s);\n"
+      "sealed.whole = (n) => { const s = salt();\n"
+      "  return join(sealed.head(n, s), sb.sealLogFrame(kr, BigInt(n), s, 100n, 1n, 1, new Uint8Array(48).fill(3))); };\n"
+      "const logs = (...bs) => bs.map((b, i) => [`log-${3 + i}.adml`, b]);\n"
+      "const stage = (t, fs) => { const root = structuredClone(t.base);\n"
+      "  for (const [name, b] of fs) at(root).set(name, { kind: 'file', name, b: b.slice(), sz: b.length });\n"
+      "  return root; };\n"
+      "const same = (t, what, got, want) => { for (const k in want)\n"
+      "  chk(`${got[k]}` === `${want[k]}`, `torn ${t.tag} log: ${what}: ${k} is '${got[k]}', not '${want[k]}'`); };\n"
+      "const good = { rc: 'ok', ro: false, row: '1,42' }, rescue = { openVerify: 'rescue' };\n"
+      "// A writable open shows row 1 and leaves only the log that holds it and the new one.\n"
+      "const settled = async (t, what, root, more = {}) => { const r = await visit(t, root);\n"
+      "  same(t, what, r, { ...good, logs: `log-2.adml,${r.log}`, ...more }); };\n"
+      "const removed = async (t, what, ...bs) => { const root = stage(t, logs(...bs));\n"
+      "  await settled(t, what, root, { log: `log-${3 + bs.length}.adml`,\n"
+      "    credits: `${bs.reduce((n, b) => n + b.length, 0)}:false` });\n"
+      "  await settled(t, `${what}, opened again`, root); };\n"
+      "// A refusal and a read-only open change no file.\n"
+      "const kept = async (t, what, want, o, ...bs) => { const root = stage(t, logs(...bs)), names = [...at(root).keys()];\n"
+      "  same(t, what, await visit(t, root, o), { ...want, calls: '', credits: '' });\n"
+      "  same(t, what, { files: [...at(root).keys()] }, { files: names }); };\n"
+      "const refused = (t, what, rc, ...bs) => kept(t, what, { rc }, {}, ...bs);\n"))
+
+  ;; Every open refuses an unlisted log above the listed ones that holds a valid frame, and the log stays. A writable
+  ;; open deletes one that holds none: a header cut at any byte, a whole header alone, or an authentic header
+  ;; before garbage or a damaged frame. Any other damage to a sealed header refuses the open.
+  (def- torn-content-js () -> str
+    (cat
+      "for (const t of [plain, sealed]) {\n"
+      "  const head = t.head(3), n = head.length;\n"
+      "  await refused(t, 'valid frame', 'database-corrupt', t.whole(3));\n"
+      "  await kept(t, 'valid frame, rescue', { rc: 'database-corrupt' }, rescue, t.whole(3));\n"
+      "  for (const [what, b] of [['no byte', head.slice(0, 0)], ['half a header', head.slice(0, n / 2)],\n"
+      "    ['header', head]]) {\n"
+      "    await removed(t, what, b); await kept(t, `${what}, rescue`, { ...good, ro: true }, rescue, b); }\n"
+      "  const cuts = (m, f) => Array.from({ length: m }, (_, k) => f(t.head(3 + k), k));\n"
+      "  await removed(t, 'cut at every byte', ...cuts(n, (b, k) => b.slice(0, k)));\n"
+      "  await removed(t, 'zeros from every byte', ...cuts(n + 1, (b, k) => b.fill(0, k)));\n"
+      "  const damaged = t.whole(4); damaged[damaged.length - 1] ^= 1;\n"
+      "  await removed(t, 'garbage and a damaged frame', join(head, new Uint8Array(64).fill(165)), damaged);\n"
+      "  await removed(t, 'three headers', head, t.head(4), t.head(5));\n"
+      "  for (const i of [3, 4, 5]) await refused(t, `logs 3 to 5, valid frame in ${i}`, 'database-corrupt',\n"
+      "    ...[3, 4, 5].map((k) => (k === i ? t.whole(k) : t.head(k))));\n"
+      "}\n"
+      "// A sealed header with a good checksum must also pass its other checks. One byte more is no torn header.\n"
+      "const crc = (b) => (C.writeU32LE(b, 96, C.crc32c(b, 0, 96)), b), hdr = sealed.head(3);\n"
+      "const flip = (i, size = 100) => { const b = new Uint8Array(size); b.set(hdr); b[i] ^= 1; return b; };\n"
+      "const other = new WasmSealBridge(sealB), okr = other.openKeyring({ dbId: key(8), dekAtRest: key(2) });\n"
+      "await refused(sealed, 'tampered header', 'auth-failed', crc(flip(80)));\n"
+      "for (const [what, b] of [['101 bytes with magic', flip(50, 101)], ['101 bytes without magic', flip(0, 101)],\n"
+      "  ['another database', other.sealLogHeader(okr, 3n, 1n, salt())], ['bad database id', crc(flip(8))],\n"
+      "  ['bad version', crc(flip(4))]]) await refused(sealed, what, 'database-corrupt', b);\n"
+      "other.dispose();\n"))
+
+  ;; The deletion comes after the new manifest slot is written and flushed. When a step before that fails, the log
+  ;; stays. When the deletion fails, the open still succeeds and the next writable open deletes the log.
+  (def- torn-publish-js () -> str
+    (cat
+      "for (const t of [plain, sealed]) {\n"
+      "  const torn = logs(t.head(3).slice(0, 20)), n = t.head(3).length;\n"
+      "  const steps = ['write log-4.adml', 'flush log-4.adml', 'write manifest.0', 'flush manifest.0'];\n"
+      "  const { calls } = await visit(t, stage(t, torn));\n"
+      "  same(t, 'order', { calls: calls.slice(calls.indexOf(steps[0])) },\n"
+      "    { calls: [...steps, 'published', 'remove log-3.adml'] });\n"
+      "  for (const step of steps) for (const requireWritable of [true, false]) {\n"
+      "    const what = `${step} fails, ${requireWritable ? 'writable only' : 'read-only allowed'}`, root = stage(t, torn);\n"
+      "    const r = await visit(t, root, { requireWritable }, (c) => c === step), flush = step.startsWith('flush');\n"
+      "    same(t, what, r, { ...(requireWritable ? { rc: 'persist-failed' } : { ...good, ro: true }), credits: '' });\n"
+      "    chk(r.calls.includes(step) && r.logs.includes('log-3.adml') && !r.calls.includes('published')\n"
+      "      && !r.calls.some((c) => c.startsWith('remove log-')), `torn ${t.tag} log: ${what}: ${r.calls}; ${r.logs}`);\n"
+      "    // The mark of a failed flush keeps the database read-only. A power cut can lose that mark.\n"
+      "    same(t, what, { mark: at(root).has('.write-failed') }, { mark: flush });\n"
+      "    if (flush) same(t, `${what}, marked`, await visit(t, root, { requireWritable: false }),\n"
+      "      { ...good, ro: true, credits: '', logs: r.logs });\n"
+      "    at(root).delete('.write-failed');\n"
+      "    await settled(t, `${what}, opened again`, root); await settled(t, `${what}, opened twice`, root);\n"
+      "  }\n"
+      "  // The next open finds a log that could not be deleted below its newest listed log, and tries again.\n"
+      "  const three = logs(t.head(3).slice(0, 20), t.head(4), t.head(5).slice(0, 7));\n"
+      "  for (const [stuck, first, left, next] of [['remove log-3.adml', n + 7, [3], n + 20],\n"
+      "    ['remove ', 0, [3, 4, 5], 2 * n + 27]]) {\n"
+      "    const root = stage(t, three), what = `'${stuck}' fails`, names = [2, ...left, 6].map((k) => `log-${k}.adml`);\n"
+      "    same(t, what, await visit(t, root, {}, (c) => c.startsWith(stuck)),\n"
+      "      { ...good, credits: `${first}:true`, logs: names });\n"
+      "    same(t, `${what}, rescue`, await visit(t, root, rescue), { ...good, ro: true, calls: '', logs: names });\n"
+      "    await settled(t, `${what}, opened again`, root, { credits: `${next}:false` });\n"
+      "    await settled(t, `${what}, opened twice`, root);\n"
+      "  }\n"
+      "  // An open deletes at most 64 older files and leaves the others to the next one.\n"
+      "  const old = stage(t, Array.from({ length: 70 }, (_, i) => [`seg-${i + 1}-1.adms`, new Uint8Array(10)]));\n"
+      "  for (const [credits, left] of [['640:true', 6], [`${60 + n}:false`, 0]]) {\n"
+      "    await settled(t, `old segments, ${left} left`, old, { credits });\n"
+      "    same(t, 'old segments', { left: [...at(old).keys()].filter((f) => f.startsWith('seg-')).length }, { left });\n"
+      "  }\n"
+      "}\n"))
+
+  ;; An open database whose steps can run out of storage or fail to delete a file. Each step checks what it told the
+  ;; engine about deleted files against the files that are really gone.
+  (def- torn-session-js () -> str
+    (cat
+      "// An open database. act runs one step with a storage limit and storage calls that fail, then checks the result,\n"
+      "// the files that went and the report: 5, their bytes, more and the engine's status. A dropped checkpoint gives\n"
+      "// back what the engine charged for its segment, first as settled (4) and then as deleted (5).\n"
+      "const session = async (t, root, pk = 1n) => {\n"
+      "  const env = {}, seen = [], full = 2 ** 26; let id, was, charge;\n"
+      "  const note = (names) => { was.push(...names.map((name) => [name, at(root).get(name).sz])); };\n"
+      "  const h = hostOn(root, (c) => { if (c.startsWith(env.stuck)) throw new Error(`injected: ${c}`); },\n"
+      "    (run, op, body, x) => { const r = run(op, body, x);\n"
+      "      if (op === C.OP.MAINTAIN && body[0] === 1n) charge = r.body?.[1]?.length;\n"
+      "      if (op === C.OP.MAINTAIN && body[0] === 4n) seen.push([...body, r.status].join(':'));\n"
+      "      if (op === C.OP.MAINTAIN && body[0] === 5n) seen.push([...body, r.status].join(':')); return r; }, env);\n"
+      "  const steps = { open: async () => { id = (await h.open({ ...t.opts, requireWritable: true })).dbId; },\n"
+      "    insert: () => h.write(id,\n"
+      "      [{ kind: 'insert', tableId: 1n, row: { pk: ++pk, values: [pk, t.v] } }], { flush: true }),\n"
+      "    checkpoint: () => h.maintainCheckpoint(id),\n"
+      "    // The segment is cut in half, as by a step that stopped early.\n"
+      "    drop: () => { h._ckptPostFlushHook = (_, name) => { delete h._ckptPostFlushHook; note([name]);\n"
+      "        at(root).get(name).sz >>= 1; throw { code: 'dropped' }; };\n"
+      "      return h.maintainCheckpoint(id); } };\n"
+      "  const act = async (step, { quota = full, stuck = '-', rc = 'ok', gone = '', report, least = 0 }) => {\n"
+      "    Object.assign(env, { quota, stuck }); h.adapter.invalidateSpaceSample(); seen.length = 0;\n"
+      "    const what = `${step}, quota ${quota}, '${stuck}' fails`; was = []; note([...at(root).keys()]);\n"
+      "    const got = await steps[step]().then(() => 'ok', (e) => e.code);\n"
+      "    const went = was.filter(([name]) => !at(root).has(name));\n"
+      "    const bytes = went.reduce((n, [, size]) => n + size, 0);\n"
+      "    same(t, what, { rc: got, gone: went.map(([name]) => name), seen },\n"
+      "      { rc, gone, seen: report ? report.replace('BYTES', bytes).replaceAll('CHARGE', charge) : '' });\n"
+      "    chk(bytes >= least, `torn ${t.tag} log: ${what}: ${bytes} bytes went, not ${least}`); };\n"
+      "  const end = async (logs) => { const row = `1,${t.v}`;\n"
+      "    same(t, 'report', { row: (await h.get(id, 1n, 1n))?.values }, { row }); await h.close(id);\n"
+      "    same(t, 'report, opened again', await visit(t, root), { ...good, row, logs }); };\n"
+      "  return { act, end, close: () => h.close(id) }; };\n"))
+
+  ;; An open and every checkpoint report the bytes they deleted and whether files still wait. The next checkpoint
+  ;; deletes the ones that stayed. Until then a write that runs out of space asks for maintenance.
+  (def- torn-report-js () -> str
+    (cat
+      "const stay = '5:0:true:0', some = '5:BYTES:true:0', all = '5:BYTES:false:0';\n"
+      "const dropped = (more) => `4:CHARGE:0,5:CHARGE:${more}:0`;\n"
+      "for (const t of [plain, sealed]) {\n"
+      "  const quota = 1000, rc = 'maintenance-required';\n"
+      "  // While a file waits, a write that runs out of space asks for maintenance. After that the storage is full.\n"
+      "  const a = await session(t, stage(t, logs(t.head(3), t.head(4))));\n"
+      "  await a.act('open', { stuck: 'remove ', report: stay }); await a.act('insert', { quota, rc });\n"
+      "  await a.act('checkpoint', { quota, stuck: 'remove ', report: stay }); await a.act('insert', { quota, rc });\n"
+      "  await a.act('checkpoint',\n"
+      "    { quota, stuck: 'remove log-4', gone: 'log-2.adml,log-3.adml,seg-1-0.adms', report: some });\n"
+      "  await a.act('insert', { quota, rc });\n"
+      "  await a.act('checkpoint', { quota, gone: 'log-4.adml,seg-2-0.adms', report: all });\n"
+      "  await a.act('insert', { quota, rc: 'storage-full' }); await a.act('insert', {});\n"
+      "  await a.end('log-5.adml,log-6.adml');\n"
+      "  // The first checkpoint of a new database makes no file obsolete. The second one replaces its segment.\n"
+      "  const b = await session(t, stage({ base: t.fresh }, []), 0n);\n"
+      "  await b.act('open', { gone: 'log-1.adml', report: all }); await b.act('insert', {});\n"
+      "  await b.act('checkpoint', { report: '5:0:false:0' });\n"
+      "  await b.act('checkpoint', { gone: 'seg-1-0.adms', report: all }); await b.end('log-3.adml');\n"
+      "  // A dropped checkpoint deletes only its own segment. A segment that stayed waits like any other file.\n"
+      "  const c = await session(t, stage(t, logs(t.head(3))));\n"
+      "  await c.act('open', { stuck: 'remove ', report: stay });\n"
+      "  await c.act('drop', { rc: 'dropped', gone: 'seg-1-0.adms', report: dropped(true) });\n"
+      "  await c.act('drop', { rc: 'dropped', stuck: 'remove ', report: dropped(true) });\n"
+      "  await c.act('checkpoint', { gone: 'log-2.adml,log-3.adml,seg-2-0.adms', report: all });\n"
+      "  await c.end('log-5.adml');\n"
+      "  // Files beyond the 64 that an open takes wait for the next open, whatever a checkpoint deletes.\n"
+      "  const old = Array.from({ length: 70 }, (_, i) => [`seg-${i + 1}-1.adms`, new Uint8Array(10)]);\n"
+      "  const d = await session(t, stage(t, old));\n"
+      "  await d.act('open', { gone: old.slice(0, 64).map(([name]) => name), report: some });\n"
+      "  await d.act('checkpoint', { gone: 'log-2.adml', report: some }); await d.act('insert', { quota, rc });\n"
+      "  await d.end('log-4.adml');\n"
+      "}\n"))
+
+  ;; The session still holds the handles of an old log that it flushed and of a segment that it read back. A checkpoint
+  ;; reports the size of such a file, and a database without obsolete files says that the storage is full. A dropped
+  ;; checkpoint leaves no charge behind, and tells when its segment stays.
+  (def- torn-big-js () -> str
+    (cat
+      "for (const t of big) {\n"
+      "  const quota = 100000, least = 200 * 1024, rc = 'storage-full', s = await session(t, stage(t, []), 20n);\n"
+      "  await s.act('open', { report: '5:0:false:0' });\n"
+      "  await s.act('checkpoint', { gone: 'log-2.adml', report: all, least });\n"
+      "  await s.act('checkpoint', { gone: 'seg-1-0.adms', report: all, least }); await s.act('insert', { quota, rc });\n"
+      "  await s.act('drop', { rc: 'dropped', gone: 'seg-3-0.adms', report: dropped(false), least });\n"
+      "  await s.act('insert', { quota, rc });\n"
+      "  await s.act('drop', { rc: 'dropped', stuck: 'remove ', report: dropped(true) });\n"
+      "  await s.act('insert', { quota: 1000, rc: 'maintenance-required' });\n"
+      "  await s.act('checkpoint', { gone: 'seg-2-0.adms,seg-4-0.adms', report: all, least });\n"
+      "  await s.act('insert', { quota, rc }); await s.end('log-4.adml');\n"
+      "}\n"))
+
+  ;; A checkpoint retries no deletion before its manifest is written and flushed. When that fails, the files of the
+  ;; retry set stay and the engine gets no report. The next writable open deletes them.
+  (def- torn-retry-js () -> str
+    (cat
+      "for (const t of [plain, sealed]) for (const step of ['write manifest.', 'flush manifest.']) {\n"
+      "  const root = stage(t, logs(t.head(3), t.head(4))), s = await session(t, root);\n"
+      "  await s.act('open', { stuck: 'remove ', report: stay });\n"
+      "  await s.act('checkpoint', { stuck: step, rc: 'persist-failed' }); await s.close();\n"
+      "  chk(at(root).has('log-3.adml') && at(root).has('log-4.adml'), `torn ${t.tag} log: '${step}' fails: a log went`);\n"
+      "  // A slot that is written but not flushed can still be read here, and it no longer names log 2.\n"
+      "  at(root).delete('.write-failed'); await settled(t, `'${step}' fails in a checkpoint, opened again`, root,\n"
+      "    step.startsWith('flush') ? { logs: 'log-6.adml' } : {});\n"
+      "}\n"))
+
+  ;; When the engine refuses the report of an open, after publication, that open fails with the engine's error and
+  ;; gives back its slot, memory, locks, timer and Wasm instances. The next open shows row 1.
+  (def- torn-refused-js () -> str
+    (cat
+      "for (const t of [plain, sealed]) for (const requireWritable of [true, false]) {\n"
+      "  const what = `report refused, ${requireWritable ? 'writable only' : 'read-only allowed'}`, timers = new Set();\n"
+      "  const root = stage(t, logs(t.head(3))), used = [], { setInterval, clearInterval } = globalThis;\n"
+      "  let refuse = true, started = 0;\n"
+      "  // A negative number of bytes makes the real engine refuse.\n"
+      "  const h = hostOn(root, () => {}, (run, op, body, x) =>\n"
+      "    run(op, refuse && op === C.OP.MAINTAIN && body[0] === 5n ? [5n, -1n, false] : body, x));\n"
+      "  for (const f of ['_createBridge', '_resolveSealBridge']) { const make = h[f].bind(h);\n"
+      "    h[f] = (...a) => { const v = make(...a); used.push(v); return v; }; }\n"
+      "  const held = () => [h.admission.usedSlots, h.admission.reservedBytes, h.adapter._heldLocks.size, h._openDbs.size,\n"
+      "    timers.size].join();\n"
+      "  globalThis.setInterval = () => { const id = { unref() {} }; timers.add(id); started++; return id; };\n"
+      "  globalThis.clearInterval = (id) => { timers.delete(id); };\n"
+      "  try {\n"
+      "    const idle = held(), e = await h.open({ ...t.opts, requireWritable }).then(() => ({}), (x) => x);\n"
+      "    same(t, what, { code: e.code, status: e.status, held: held(), started },\n"
+      "      { code: 'bad-argument', status: 101, held: idle, started: 1 });\n"
+      "    const took = await Promise.all(used);\n"
+      "    same(t, what, { bridges: took.map((b) => b._disposed && b._exports === null) },\n"
+      "      { bridges: t === sealed ? 'true,true' : 'true' });\n"
+      "    refuse = false; const { dbId, readOnly } = await h.open({ ...t.opts, requireWritable });\n"
+      "    same(t, `${what}, opened again`, { readOnly, row: (await h.get(dbId, 1n, 1n))?.values },\n"
+      "      { readOnly: false, row: '1,42' });\n"
+      "    await h.close(dbId); same(t, `${what}, closed`, { held: held() }, { held: idle });\n"
+      "  } finally { Object.assign(globalThis, { setInterval, clearInterval }); }\n"
+      "  await settled(t, `${what}, opened in a new host`, root);\n"
+      "}\n"
+      "sb.dispose();\n"))
+
   ;; Run the seal probes in their original order in one block, so the shared fixtures can't leak either way.
   (def probes () -> str
     (cat "{\n" (fixtures-js) (w14q-seal-probe-js) (w14q-span-probe-js) (w14q-salt-probe-js) (wal-probe-js)
          (ring-probe-js) (pollution-probe-js) (header-shape-probe-js) (select-shape-probe-js)
-         (caller-edge-probe-js) (iterator-direct-js) (iterator-replay-js) (hostile-length-probe-js) "}\n")))
+         (caller-edge-probe-js) (iterator-direct-js) (iterator-replay-js) (hostile-length-probe-js)
+         "{\n" (torn-visit-js) (torn-fixtures-js) (torn-content-js) (torn-publish-js) (torn-session-js)
+         (torn-report-js) (torn-big-js) (torn-retry-js) (torn-refused-js) "}\n" "}\n")))

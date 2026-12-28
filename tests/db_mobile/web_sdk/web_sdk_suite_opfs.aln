@@ -15,11 +15,13 @@
       "    | (e.stbInvalidPresent ? 4 : 0), e.destroyRec?.mode ?? 0, e.destroyRec?.cls ?? 0, ];\n"
       "const withSum = (e) => Object.defineProperty(e, 'sum', { get() { return edSum(this); } });\n"))
 
-  ;; JS in-memory OPFS directory tree + exclusive Web Locks shim (`mkMem()`) shared by the Node regression probes.
+  ;; JS in-memory OPFS directory tree + exclusive Web Locks shim (`mkMem()`) shared by the Node regression probes. As in
+  ;; a browser, a file with an open handle refuses a second handle and its own removal. A copy of a tree has no open file.
   (def mk-mem-js () -> str
     (cat
       "const mkMem = (root = { kind: 'directory', name: '', ch: new Map() }) => { const held = new Set();\n"
-      "  const mkF = (f) => ({ kind: 'file', name: f.name, async createSyncAccessHandle() { let open = true; return {\n"
+      "  const mkF = (f) => ({ kind: 'file', name: f.name, async createSyncAccessHandle() {\n"
+      "    if (mkMem.busy.has(f)) throw busy(f.name); mkMem.busy.add(f); let open = true; return {\n"
       "    getSize() { mkMem.onSize?.(f.name, open); return f.sz; }, read(b, o = {}) {\n"
       "      const a = o.at ?? 0, n = Math.min(b.byteLength, Math.max(0, f.sz - a));\n"
       "      new Uint8Array(b.buffer, b.byteOffset, n).set(f.b.subarray(a, a + n)); return n; }, write(b, o = {}) {\n"
@@ -27,21 +29,23 @@
       "      if (e > f.b.byteLength) { const g = new Uint8Array(Math.max(e, f.b.byteLength * 2 || 4096));\n"
       "        g.set(f.b.subarray(0, f.sz)); f.b = g; }\n"
       "      f.b.set(s, a); if (e > f.sz) f.sz = e; return s.byteLength; },\n"
-      "    truncate(n) { f.sz = n; }, flush() {}, close() { open = false; } }; } });\n"
-      "  const nf = (n) => Object.assign(new Error(n), { name: 'NotFoundError' });\n"
+      "    truncate(n) { f.sz = n; }, flush() {}, close() { if (open) mkMem.busy.delete(f); open = false; } }; } });\n"
+      "  const err = (name, n) => Object.assign(new Error(n), { name }), nf = (n) => err('NotFoundError', n);\n"
+      "  const busy = (n) => err('NoModificationAllowedError', n);\n"
       "  const mkD = (d) => ({ kind: 'directory', name: d.name, async getDirectoryHandle(n, o = {}) {\n"
       "      let c = d.ch.get(n);\n"
       "      if (!c) { if (!o.create) throw nf(n); c = { kind: 'directory', name: n, ch: new Map() }; d.ch.set(n, c); }\n"
       "      return mkD(c); }, async getFileHandle(n, o = {}) { let c = d.ch.get(n); if (!c) {\n"
       "        if (!o.create) throw nf(n);\n"
       "        c = { kind: 'file', name: n, b: new Uint8Array(0), sz: 0 }; d.ch.set(n, c); }\n"
-      "      return mkF(c); }, async removeEntry(n) { if (!d.ch.delete(n)) throw nf(n); },\n"
+      "      return mkF(c); }, async removeEntry(n) {\n"
+      "        if (mkMem.busy.has(d.ch.get(n))) throw busy(n); if (!d.ch.delete(n)) throw nf(n); },\n"
       "    async *entries() { for (const [k, v] of d.ch) yield [k, v.kind === 'directory' ? mkD(v) : mkF(v)]; } });\n"
       "  const locks = { request(n, o, cb) { const f = typeof o === 'function' ? o : cb;\n"
       "    if (held.has(n)) return Promise.resolve().then(() => f(null));\n"
       "    held.add(n); return Promise.resolve().then(() => f({ name: n })).finally(() => held.delete(n)); } };\n"
       "  return { snapshot: () => mkMem(structuredClone(root)), storage: { getDirectory: async () => mkD(root),\n"
-      "    estimate: async () => ({ quota: 67108864, usage: 0 }) }, locks }; };\n"))
+      "    estimate: async () => ({ quota: 67108864, usage: 0 }) }, locks }; }; mkMem.busy = new WeakSet();\n"))
 
   ;; Module copies with an optional one-site source mutation, plus the fixtures for the keepalive probe.
   (def- keepalive-setup-js () -> str

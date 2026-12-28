@@ -144,6 +144,16 @@
               (object ("edDir" (object)) ("deleteFile" (async-callback () ()))) "log-2.adml" (array "log-1.adml"))))
         (send "chk" (and (and (same (ref "delB") (big 1234)) (same (ref "statCalled") 1)) (same (ref "readCalled") 0))
           "M7: obsolete delete read file")
+        ;; An open handle gives the size, as OPFS refuses a second one. A failed deletion needs no retry set.
+        (bind "held" (new "Map" (array (array "log-1.adml" (object ("handle" (object ("getSize" (callback () ((return 55)))))))))))
+        (each "s" (array (object ("_pinned" (ref "held")) ("deleteFile" (async-callback () ())))
+                         (object ("_cache" (ref "held")) ("deleteFile" (async-callback () ()))))
+          ((bind "delH" (await (send "m7Host._deleteObsoleteFiles" (ref "s") "log-2.adml" (array "log-1.adml"))))
+            (send "chk" (and (same (ref "delH") (big 55)) (same (ref "statCalled") 1)) "M7: open file sized by a second handle")))
+        (bind "delF" (await (send "m7Host._deleteObsoleteFiles"
+              (object ("edDir" (object)) ("deleteFile" (async-callback () ((throw (new "Error" "stuck")))))) "log-2.adml"
+              (array "log-1.adml"))))
+        (send "chk" (same (ref "delF") (big 0)) "M7: failed delete counted")
         (bind "sb" (new "WasmSealBridge" (new "WebAssembly.Module" (ref "sealBytes")))) (send "sb.dispose")
         (bind "ab" (new "ArrayBuffer" 8)) (bind "u8" (new "Uint8Array" (ref "ab")))
         (send "structuredClone" (ref "ab") (object ("transfer" (array (ref "ab"))))) (bind "l1Code" "")
