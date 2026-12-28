@@ -13,7 +13,13 @@
           BcPools bcpools-const-count bcpools-str-count bc-empty-pools bc-pool-checkpoint
           BcPoolBytes bcpoolbytes-consts bcpoolbytes-str-offs bcpoolbytes-str-raw bc-empty-pool-bytes bc-pack-pools
           CompiledFn compiledfn-arity compiledfn-locals compiledfn-code compiledfn-words
-          bc-compile-one-fn-fast bc-compile-functions bc-assemble bc-assemble-inc bc-sha256 bc-emit bc-compile-src)
+          AMBC-CONST-BYTES bc-compile-one-fn-fast bc-compile-functions bc-assemble bc-assemble-inc bc-sha256 bc-emit bc-compile-src)
+  ;; Maximum constants in one AMBC module.
+  (def- AMBC-MAX-CONSTS () -> i64 65536)
+  ;; Maximum strings in one AMBC module.
+  (def- AMBC-MAX-STRS () -> i64 65536)
+  ;; Bytes of one constant in an AMBC pool or AMDP patch: kind u32, payload i64.
+  (def AMBC-CONST-BYTES () -> i64 12)
   ;; Public result ADT and pure SHA-256 helper
   ;; Bytecode emission outcome carrying either AMBC v1 bytes or error code and message.
   (data BcResult (BcOk (bytes str)) (BcErr (code i64) (msg str)))
@@ -100,7 +106,7 @@
       ((not (p/am-i-mob-in-range v)) (EmErr (p/AM-ERR-VERIFY) (cat "integer literal out of I_MOB range: " (str v))))
       ((and (fx>= v -32768) (fx<= v 32767)) (EmOk (push-word-reg st dst (enc-ad-s16 (p/AM-OP-LOAD-IMM) dst v))))
       (t (bind ((p1 BcPools) (cidx i64)) (intern-const (fnemit-pools st) (p/AM-CONST-I59) v)
-           (if (fx>= cidx 65536) (EmErr (p/AM-ERR-VERIFY) "constant pool exceeds 65536 entries")
+           (if (fx>= cidx (AMBC-MAX-CONSTS)) (EmErr (p/AM-ERR-VERIFY) "constant pool exceeds 65536 entries")
              (EmOk (push-word-pool st p1 dst (enc-ad-u16 (p/AM-OP-LOAD-CONST) dst cidx))))))))
   ;; Patch a list of deferred branch placeholders to target-pc.
   (def- patch-all-jmps ((st FnEmit) (jpcs (list i64)) (op i64) (reg i64) (target-pc i64)) -> EmitRes (if (null jpcs) (EmOk st)
@@ -211,9 +217,9 @@
   (def- step-expr ((e fe/MirExpr) (st FnEmit) (env (list VarSlot)) (dst i64) (top i64) (in-tail bool) (rest (list BcTask))) -> BcStep
     (let ((s0 (try-leaf e st env dst))) (if (not (null s0)) (BsNext s0 rest) (match e ((fe/MEInt v) (em-step (emit-int st dst v) rest))
       ((fe/MEStr s) (bind ((p1 BcPools) (sidx i64)) (intern-str (fnemit-pools st) s)
-         (if (fx>= sidx 65536) (BsErr (p/AM-ERR-VERIFY) "string table exceeds 65536 entries")
+         (if (fx>= sidx (AMBC-MAX-STRS)) (BsErr (p/AM-ERR-VERIFY) "string table exceeds 65536 entries")
            (bind ((p2 BcPools) (cidx i64)) (intern-const p1 (p/AM-CONST-STR) sidx)
-             (if (fx>= cidx 65536) (BsErr (p/AM-ERR-VERIFY) "constant pool exceeds 65536 entries")
+             (if (fx>= cidx (AMBC-MAX-CONSTS)) (BsErr (p/AM-ERR-VERIFY) "constant pool exceeds 65536 entries")
                (BsNext (push-word-pool st p2 dst (enc-ad-u16 (p/AM-OP-LOAD-CONST) dst cidx)) rest)))))) ((fe/MEVar nm) (BsErr (p/AM-ERR-VERIFY) (cat "unbound register var: " nm)))
       ((fe/MELet bs body) (step-let bs body st env dst top in-tail rest)) ((fe/MEIf ce te ee)
        (BsNext st (cons (BtExpr ce env top (fx+ top 1) nil) (cons (BtIfElse te ee env dst top in-tail) rest)))) ((fe/MEBinOp op lhs rhs)
@@ -363,7 +369,7 @@
                 (match (car r1) ((fe/MEInt v2) (if (and (fx>= v2 -32768) (fx<= v2 32767)) (intern-list (cdr r1) pools d) (intern-list r1 pools d)))
                   (_ (intern-list r1 pools d))) pools))) ((not (p/am-i-mob-in-range v)) nil)
            ((not (null (get (bcpools-const-map pools) (fx+ (fxshl v 2) (p/AM-CONST-I59))))) (intern-list (cdr xs) pools d))
-           (t (bind ((p1 BcPools) (ci i64)) (intern-const pools (p/AM-CONST-I59) v) (if (fx>= ci 65536) nil (intern-list (cdr xs) p1 d))))))
+           (t (bind ((p1 BcPools) (ci i64)) (intern-const pools (p/AM-CONST-I59) v) (if (fx>= ci (AMBC-MAX-CONSTS)) nil (intern-list (cdr xs) p1 d))))))
         ((fe/MEVar _) (intern-list (cdr xs) pools d)) ((fe/MENil) (intern-list (cdr xs) pools d)) ((fe/MEBool _) (intern-list (cdr xs) pools d))
         ((fe/MEStr s) (if (fx<= d 0) nil (let ((p1 (intern-str-only pools s))) (if (null p1) nil (intern-list (cdr xs) p1 d)))))
         ((fe/MEStructGet obj _ _)
@@ -385,9 +391,9 @@
   (def- intern-str-only ((pools BcPools) (s str)) -> (? BcPools) (let* ((sm (bcpools-str-map pools)) (cm (bcpools-const-map pools)) (hit (get sm s)))
       (if (not (null hit)) (let ((key (fx+ (fxshl hit 2) (p/AM-CONST-STR))))
           (if (not (null (get cm key))) pools (let ((cc (bcpools-const-count pools)))
-              (if (fx>= cc 65536) nil (make-bcpools (put cm key cc) sm (fx+ cc 1) (bcpools-str-count pools)
+              (if (fx>= cc (AMBC-MAX-CONSTS)) nil (make-bcpools (put cm key cc) sm (fx+ cc 1) (bcpools-str-count pools)
                   (cons (make-bcconst (p/AM-CONST-STR) hit) (bcpools-new-consts pools)) (bcpools-new-strs pools) (bcpools-new-raw-len pools))))))
-        (let ((sc (bcpools-str-count pools)) (cc (bcpools-const-count pools))) (if (or (fx>= sc 65536) (fx>= cc 65536)) nil
+        (let ((sc (bcpools-str-count pools)) (cc (bcpools-const-count pools))) (if (or (fx>= sc (AMBC-MAX-STRS)) (fx>= cc (AMBC-MAX-CONSTS))) nil
             (make-bcpools (put cm (fx+ (fxshl sc 2) (p/AM-CONST-STR)) cc) (put sm s sc) (fx+ cc 1) (fx+ sc 1)
               (cons (make-bcconst (p/AM-CONST-STR) sc) (bcpools-new-consts pools))
               (cons s (bcpools-new-strs pools)) (fx+ (bcpools-new-raw-len pools) (len s))))))))
@@ -396,7 +402,7 @@
           ((fe/MEVar _) pools) ((fe/MENil) pools) ((fe/MEBool _) pools) ((fe/MEInt v)
            (cond ((and (fx>= v -32768) (fx<= v 32767)) pools) ((not (p/am-i-mob-in-range v)) nil)
                  ((not (null (get (bcpools-const-map pools) (fx+ (fxshl v 2) (p/AM-CONST-I59))))) pools)
-                 (t (bind ((p1 BcPools) (ci i64)) (intern-const pools (p/AM-CONST-I59) v) (if (fx>= ci 65536) nil p1)))))
+                 (t (bind ((p1 BcPools) (ci i64)) (intern-const pools (p/AM-CONST-I59) v) (if (fx>= ci (AMBC-MAX-CONSTS)) nil p1)))))
           ((fe/MEStr s) (intern-str-only pools s))
           ((fe/MELet bs body) (let ((p1 (intern-binds bs pools d1))) (if (null p1) nil (intern-only-pools body p1 d1)))) ((fe/MEIf ce te ee)
            (let ((p1 (intern-only-pools ce pools d1)))
@@ -676,9 +682,9 @@
   (def bc-pack-pools ((prefix BcPoolBytes) (pools BcPools)) -> BcPoolBytes (let* ((cs (bcpools-new-consts pools)) (ss (bcpools-new-strs pools))
            (old-cs (bcpoolbytes-consts prefix)) (old-tbl (bcpoolbytes-str-offs prefix)) (old-raw (bcpoolbytes-str-raw prefix)) (consts (cond
                      ((null cs) old-cs) ((null (cdr cs))
-                      (let* ((c (car cs)) ((sb !strbuf) (strbuf-push-str! (strbuf-new (fx* 12 (bcpools-const-count pools))) old-cs)))
+                      (let* ((c (car cs)) ((sb !strbuf) (strbuf-push-str! (strbuf-new (fx* (AMBC-CONST-BYTES) (bcpools-const-count pools))) old-cs)))
                         (strbuf-to-str (strbuf-push-u64! (strbuf-push-u32! sb (bcconst-kind c)) (bcconst-payload c)))))
-                     (t (enc-consts (strbuf-push-str! (strbuf-new (fx* 12 (bcpools-const-count pools))) old-cs) (reverse cs)))))) (cond
+                     (t (enc-consts (strbuf-push-str! (strbuf-new (fx* (AMBC-CONST-BYTES) (bcpools-const-count pools))) old-cs) (reverse cs)))))) (cond
         ((null ss) (make-bcpoolbytes consts old-tbl old-raw)) ((null (cdr ss)) (let* ((s (car ss)) (orl (len old-raw)) (sl (len s))
                 ((t1 !strbuf) (strbuf-push-str! (strbuf-new (fx* 8 (bcpools-str-count pools))) old-tbl)))
            (make-bcpoolbytes consts (strbuf-to-str (push-2w! t1 orl sl)) (cat old-raw s))))
@@ -697,7 +703,7 @@
   ;; Write the shared 48-byte AMBC header using zero-boxing fixnum paired u64 / u32 writes (sb FIRST -> PWF!).
   (def- enc-header! ((sb !strbuf) (m fe/MirMod) (bs BcPoolBytes) (nf i64) (nw i64) (total i64)) -> !strbuf
     (let* ((w0 (fxor (p/AM-MAGIC-AMBC) (fxshl (p/AM-PROTO-VERSION) 32)))
-           (w3 (fxor (fx/ (len (bcpoolbytes-consts bs)) 12) (fxshl (fxshr (len (bcpoolbytes-str-offs bs)) 3) 32)))
+           (w3 (fxor (fx/ (len (bcpoolbytes-consts bs)) (AMBC-CONST-BYTES)) (fxshl (fxshr (len (bcpoolbytes-str-offs bs)) 3) 32)))
            (w4lo (fxor nf (fxshl (fe/mirmod-entry-init m) 16))) (w4hi (fxor (fe/mirmod-entry-update m) (fxshl (fe/mirmod-entry-view m) 16)))
            (w5lo (fxor (fe/mirmod-entry-migrate m) (fxshl (fe/mirmod-entry-render-row m) 16)))
            ((s0 !strbuf) (push-2w! (strbuf-push-u64! sb w0) (fxand total 4294967295) (fxand (fe/mirmod-cap-mask m) 4294967295)))

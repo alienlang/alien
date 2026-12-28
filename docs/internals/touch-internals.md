@@ -24,9 +24,11 @@ Modern React Native (Fabric) solves edit-loop speed with Fast Refresh and moves 
    - **Dev Hot-Reload Bytecode VM (`bc_emit.aln` -> `ext/touch/core/am_vm.c`)**: Compiles `MIR-Mob` to verified **AMBC v1** fixed-frame register bytecode (zero W^X JIT) and hot-swaps code into a live host without rebuilding the host shell.
      - App logic runs in `am_vm.c`, calling the shared native C11 kernels (`am_layout.c`, `am_reconcile.c`, `am_codec.c`).
      - The loader checks section bounds, the digest, schema, and UTF-8. The hidden Typed Alien-S
-       [`am_vm_leaf_s.aln`](../../ext/touch/core/am_vm_leaf_s.aln) checks constants, entry arities, frames,
-       and instruction operands on the same byte views and evaluates the 13 pure i59 arithmetic, shift,
-       bitwise, and ordered-comparison VM opcodes. AOT-only builds omit the leaf.
+       [`am_vm_leaf_s.als`](../../ext/touch/core/am_vm_leaf_s.als) checks constants, entry arities, frames,
+       and instruction operands on the same byte views, then runs the verified code: moves, constants, i59
+       arithmetic, comparisons of integers and immediates, branches, calls and the integer and type-test
+       primitives. It returns to `am_vm.c` for the opcodes that allocate or follow a pointer. AOT-only builds
+       omit the leaf.
    - **Release Native AOT (`aot_c11.aln` -> freestanding C11)**: Lowers `MIR-Mob` to freestanding C11 (including only `am_aot_rt.h`, zero libc stdio/malloc inside frame loops, with mandatory function-entry + loop-backedge fuel/depth metering).
      - Uses the identical `AmVal` runtime and shared C11 layout/reconcile/codec kernels, compilable to `arm64-apple-ios17.0` Mach-O `.o` and `aarch64-linux-android29` PIC `.o`.
    - **Two Explicit Differential Checks**:
@@ -122,7 +124,7 @@ One shared front end (`lib/touch/fe.aln`) parses source via Alien's builtin `par
 
 All six wire and ABI specifications plus positive and negative golden byte vectors are frozen in:
 1. `ext/touch/core/am_protocol.h` (`AMBP`, `AMEV`, `AMEF`, `AMMQ`/`AMMR`, `AMST`, prop registry with per-kind defaults/ranges, LE byte helpers, UTF-8 validator, `OP_SCROLL_TO target_y_q4 >= 0` rule)
-2. `ext/touch/core/am_bc_spec.h` (`AMBC v1` 48-byte header, tagged 12-byte constant pool, length-delimited `(offset, byte_len)` string table, 36-opcode fixed-frame register ISA with per-opcode register/window operand masks, `AmstVal` runtime ADT tag layout, verifier spec)
+2. `ext/touch/core/am_vm_leaf_s.als` (36-opcode fixed-frame register ISA with per-opcode register/window operands, verifier and interpreter) and `ext/touch/core/am_runtime.h` (`AMBC v1` 48-byte header, tagged 12-byte constant pool, length-delimited `(offset, byte_len)` string table, `AmstVal` runtime ADT tag layout)
 3. `ext/touch/core/am_aot_rt.h` (`AmVal`, `AmArena`, `AmAotVTable`, unified C ABI, `AmstVal` struct/tag layout)
 4. `lib/touch/proto_ids.aln` (1-to-1 mirror of every enum ID, verified by automated schema-parity test)
 
@@ -257,9 +259,9 @@ Cross-role identity reuse (swapping a main root with a presentation root, or pro
   - Hard encode/decode caps: `depth <= 64`, `expanded_nodes <= 100000`, `bytes <= 4 MiB`.
     - `AMST` serialization runs a **bounded traversal** that stops immediately on the first exceeded cap and returns `AM_ERR_STATE_TOO_LARGE` transactionally (leaving committed code and state untouched).
     - Hot-reload state preservation applies strictly to states within this expanded-tree envelope, so heavily shared DAGs fail closed cleanly rather than hanging or corrupting state, and the dev client may explicitly request a fresh-state reload.
-  - Migration signature: `(def migrate ((old-state AmstVal) (old-schema-hex str)) -> State ...)` receives a lossless 16-char lowercase ASCII hex schema identifier and typed `AmstVal` ADT (runtime tag layout defined in `am_bc_spec.h` / `am_aot_rt.h`).
+  - Migration signature: `(def migrate ((old-state AmstVal) (old-schema-hex str)) -> State ...)` receives a lossless 16-char lowercase ASCII hex schema identifier and typed `AmstVal` ADT (runtime tag layout defined in `am_runtime.h` / `am_aot_rt.h`).
 
-### 3.3 `AMBC v1`: Exact 48-Byte Naturally Aligned Header & Verified Register VM (`am_bc_spec.h`)
+### 3.3 `AMBC v1`: Exact 48-Byte Naturally Aligned Header & Verified Register VM (`am_vm_leaf_s.als`)
 
 **Exact 48-Byte Header (Every Field Naturally Aligned)**:
 - `0..3`: `magic` = `"AMBC"` (`0x43424D41`)
@@ -919,11 +921,11 @@ Report each stage separately (emit, compile, link, load, first applied patch) on
 AlienTouch is organized into four contract-first layers verified end-to-end by `tests/touch/run_touch_tests.aln`:
 
 - **Frozen Wire Contracts & Golden Vectors**:
-  - Headers and ID mirror: `ext/touch/core/{am_protocol.h,am_bc_spec.h,am_aot_rt.h,am_mem.h}` and `lib/touch/proto_ids.aln`, backed by valid/invalid golden vectors for `AMBP`, `AMEV`, `AMEF`, `AMMQ`/`AMMR`, `AMST`, and `AMBC`.
+  - Headers and ID mirror: `ext/touch/core/{am_protocol.h,am_runtime.h,am_aot_rt.h,am_mem.h}` and `lib/touch/proto_ids.aln`, backed by valid/invalid golden vectors for `AMBP`, `AMEV`, `AMEF`, `AMMQ`/`AMMR`, `AMST`, and `AMBC`.
   - Tree & LIS coverage: root replacement, dismiss-sheet + destroy-root, main/presentation swap, and exhaustive LIS permutations `0..5` (including `[A,B,C]->[C,B,A]`, `[C,D,A,B]->[A,B,D,C]`, and `[A,B]->[N0,B,N1,A]`).
   - Wire, limit & verifier coverage: two-record `AMEV` with nonzero `arg4`, embedded-NUL UTF-8, `u32 > INT32_MAX`, numeric shift/mul boundaries, high-offset and over-cap `LazyList` frames, oversized-incremental-to-`FULL_RESET` promotion at 65,537 ops, always-resettable boundaries, and AMBC verifier rejection cases.
 - **Reference Engines & Formal Proofs**:
-  - Pure Alien reference engine (`lib/touch/runtime_mods/{ui,layout,codec,app}.aln`, `lib/touch/reconcile_mods/reconcile.aln`), freestanding C11 core (`ext/touch/core/{am_arena.h,am_val.h,am_layout.c,am_reconcile.c,am_codec.c,am_vm.c,am_reload.c,am_runtime.h,am_runtime.c}`), and formal proofs (`lib/touch/runtime_mods/verify_touch.aln`, `lib/touch/verify_touch_theorems.lean`).
+  - Pure Alien reference engine (`lib/touch/runtime_mods/{ui,layout,codec,app}.aln`, `lib/touch/reconcile_mods/reconcile.aln`), freestanding C11 core (`ext/touch/core/{am_arena.h,am_layout.c,am_reconcile.c,am_codec.c,am_vm.c,am_reload.c,am_runtime.h,am_runtime.c}`), and formal proofs (`lib/touch/runtime_mods/verify_touch.aln`, `lib/touch/verify_touch_theorems.lean`).
   - Verified by kernel differential fuzzing (`layout.aln == am_layout.c`, `reconcile.aln == am_reconcile.c`), nested-reference old-gen compaction + abort/OOM-mid-compaction tests, direct snapshot recovery, ASan/UBSan, `--verify-native`, and Lean 4 machine-checked proofs with negative mutation tests.
 - **Shared Frontend, Dual Compilers & Platform Hosts**:
   - Checked frontend, dual compilers, and dev server (`lib/touch/{fe,fe_emit,bc_emit,aot_c11}.aln`, `lib/touch/host_mods/dev_server.aln`).

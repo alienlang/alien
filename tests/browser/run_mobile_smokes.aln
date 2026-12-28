@@ -45,7 +45,7 @@
                     ((equal name "am_native_service") "ext/touch/core/")
                     (t "lib/touch/"))))
     (run (list "./build/alien" "--alien-s" "--hidden" "--target" target opt "--verify-ir"
-               "--file" (cat root name (if (member name '("am_native_service" "am_reload_leaf_s" "am_codec_leaf_s")) ".als" ".aln")) "--out-obj" obj))
+               "--file" (cat root name (if (member name '("am_native_service" "am_reload_leaf_s" "am_vm_leaf_s" "am_codec_leaf_s")) ".als" ".aln")) "--out-obj" obj))
     obj))
 
 ;; Bind the existing single-app accessor to the browser vtable, not the counter fixture.

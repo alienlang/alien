@@ -211,7 +211,7 @@
       ("AM_MAGIC_AMST" phase0 1414745409) ("AM_MAGIC_AMBC" phase0 1128418625) ("AM_AMBP_HDR_SIZE" phase0 20)
       ("AM_AMEV_REC_HDR_SIZE" phase0 44) ("AM_AMMQ_HDR_SIZE" phase0 24) ("AM_AMBC_HDR_SIZE" phase0 48)
       ("AM_BP_SCROLL_RESTORE" phase0 15) ("AM_PROP_SCROLL_CONTENT_H" phase0 17) ("AM_PROP_TEST_ID" phase0 105)
-      ("AM_OP_COUNT" phase0 36) ("AM_MAX_PRESENT_DEPTH" phase0 8) ("AM_PROP_SCALE_Q8" phase0 23)
+      ("AM_MAX_PRESENT_DEPTH" phase0 8) ("AM_PROP_SCALE_Q8" phase0 23)
       ("AM_PROP_INPUT_TYPE" phase0 30) ("AM_PROP_RETURN_KEY" phase0 31)))
 
   ;; Rows (function condition ret arg ...).
@@ -315,11 +315,6 @@
       ("am_rd_u32" phase0 u32 (*c u8))
       ("am_wr_i64" phase0 void (* u8) i64)
       ("am_rd_i64" phase0 i64 (*c u8))
-      ("am_bc_enc_call" phase0 u32 u8 u8 u8 u16)
-      ("am_bc_op" phase0 u8 u32)
-      ("am_bc_call_dst" phase0 u8 u32)
-      ("am_bc_call_base" phase0 u8 u32)
-      ("am_bc_call_fn" phase0 u16 u32)
       ("am_arena_alloc_raw" phase0 (* void) (* "AmArena") size)
       ("am_arena_alloc_obj" phase0 (* "AmObjHdr") (* "AmArena") u8 u32)
       ("am_arena_alloc_obj_uninit" phase0 (* "AmObjHdr") (* "AmArena") u8 u32)

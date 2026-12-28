@@ -591,7 +591,7 @@
   (def- lower-ui-box ((hd str) (kind i64) (args (list MirExpr)) (n i64)) -> ExprRes (if (fx= n 3)
       (let* ((a0 (car args)) (r1 (cdr args)) (a1 (car r1)) (a2 (car (cdr r1)))) (ExOk (MEMkVNode kind a0 (MENil) (MENil) a2 a1 (MENil))))
       (ex-arity hd "3")))
-  ;; Lower UI VNode constructor call into MEMkVNode matching am_val.h convention (reuses caller-known arg count n).
+  ;; Lower UI VNode constructor call into MEMkVNode matching am_runtime.h convention (reuses caller-known arg count n).
   (def- lower-ui-ctor ((hd str) (args (list MirExpr)) (n i64) (locals (list str))) -> ExprRes (cond ((equal hd "v-text") (if (fx= n 3)
          (let* ((a0 (car args)) (r1 (cdr args)))
            (ExOk (MEMkVNode (p/AM-VIEW-TEXT) a0 (mk-kv-vec1 (p/AM-PROP-TEXT) (car (cdr r1))) (MENil) (MENil) (car r1) (MENil)))) (ex-arity hd "3")))

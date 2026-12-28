@@ -1047,7 +1047,7 @@
                    "/* Auto-generated freestanding ISO C11 AOT module (touch aot_c11.aln). */"
                    "/* Do not edit: regenerate from source .aln via aot-emit-c11. */"
                    "#include \"am_aot_rt.h\""
-                   "#include \"am_val.h\""
+                   "#include \"am_arena.h\""
                    "#include \"am_mem.h\""
                    "")
                  (append

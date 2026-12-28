@@ -54,7 +54,7 @@
 ;; Typed Alien-S leaves of the core: (name source tier).
 (def- leaves () -> (list (vec str))
   (list (vec "core" "lib/touch/am_core_leaf_s.aln" "-O2") (vec "aot" "lib/touch/am_core_aot_leaf_s.aln" "-O2")
-        (vec "vm" "ext/touch/core/am_vm_leaf_s.aln" "-O2") (vec "codec" "ext/touch/core/am_codec_leaf_s.als" "-Os")
+        (vec "vm" "ext/touch/core/am_vm_leaf_s.als" "-O2") (vec "codec" "ext/touch/core/am_codec_leaf_s.als" "-Os")
         (vec "layout" "ext/touch/core/am_layout_leaf_s.aln" "-O2") (vec "reconcile" "ext/touch/core/am_reconcile_leaf_s.aln" "-O2")
         (vec "reload" "lib/touch/am_core_reload_leaf_s.aln" "-O2") (vec "delta" "ext/touch/core/am_reload_leaf_s.als" "-Os")))
 (def- leaf-cmd ((tgt str) (tier str) (src str) (obj str)) -> (list str)
@@ -108,12 +108,11 @@
         (vec "a longer prefix pays for its length" "fits ? pn / 16U : 0U" "pn / 16U")
         (vec "last byte skipped" "am_memcmp(t, p, pn) == 0" "am_memcmp(t, p, pn == 0U ? 0U : pn - 1U) == 0")
         (vec "one byte too many" "am_memcmp(t, p, pn) == 0" "am_memcmp(t, p, pn + 1U) == 0")
-        (vec "exchanged arguments" "case AM_STR_STARTS_WITH: return am_rt_str_starts_with(ctx, w[0], w[1], err);"
-             "case AM_STR_STARTS_WITH: return am_rt_str_starts_with(ctx, w[1], w[0], err);")
+        (vec "exchanged arguments" "am_rt_str_starts_with(ctx, x[0], x[1], &err)" "am_rt_str_starts_with(ctx, x[1], x[0], &err)")
         (vec "end not moved" "    while (down && !utf8_boundary(p, l, b)) --b;\n" "")
         (vec "start moved up" "    while (down && !utf8_boundary(p, l, a)) --a;\n" "    while (down && !utf8_boundary(p, l, a)) ++a;\n")
         (vec "one byte back only" "    while (down && !utf8_boundary(p, l, b)) --b;\n" "    if (down && !utf8_boundary(p, l, b)) --b;\n")
-        (vec "strict in the interpreter" "x, y, sub == AM_STR_SLICE_FLOOR, err)" "x, y, false, err)")
+        (vec "strict in the interpreter" "i, j, c == 7U, &err)" "i, j, false, &err)")
         (vec "wrong type accepted" "        return rt_err(ctx, err, AM_ERR_INVALID);\n    bool fits" "        return AM_FALSE;\n    bool fits")))
 
 ;; Build and run each fault against the hosted driver.
@@ -142,8 +141,8 @@
 ;; The verifier as it was before both operators: six string operations and their arities.
 (def- old-verifier ((text str)) -> str !try (swap (swap text "(if (= op 27) 8 17)" "(if (= op 27) 6 17)") "0xe7a5" "0x7a5"))
 (def- check-old-vm ((clang str) (dir str) (htgt str) (objs (list str))) -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((src (cat dir "/old_vm_leaf.aln")) (obj (cat dir "/old_vm_leaf.o")) (bin (cat dir "/old_vm")))
-    (write-file src (old-verifier (read-file "ext/touch/core/am_vm_leaf_s.aln")))
+  (let* ((src (cat dir "/old_vm_leaf.als")) (obj (cat dir "/old_vm_leaf.o")) (bin (cat dir "/old_vm")))
+    (write-file src (old-verifier (read-file "ext/touch/core/am_vm_leaf_s.als")))
     (if (all-ok "older verifier"
           (list (leaf-cmd htgt "-O2" src obj)
                 (link-host clang (list "-O2") dir (cat dir "/app.c") (cat dir "/am_vm.o") (paths (cat dir "/") (core-names) ".o")

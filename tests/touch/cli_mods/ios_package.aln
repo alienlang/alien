@@ -52,7 +52,7 @@
                                (vec "ext/touch/core/am_anim_abi.als" "anim")
                                (vec "ext/touch/core/am_layout_leaf_s.aln" "layout")
                                (vec "ext/touch/core/am_reconcile_leaf_s.aln" "rec")
-                               (vec "ext/touch/core/am_vm_leaf_s.aln" "vm")
+                               (vec "ext/touch/core/am_vm_leaf_s.als" "vm")
                                (vec "ext/touch/core/am_codec_leaf_s.als" "codec")
                                (vec "lib/touch/am_ios_leaf_s.aln" "ios")) nil))
                (bin (cat dir "/ambc"))

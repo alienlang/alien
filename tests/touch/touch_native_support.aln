@@ -193,14 +193,14 @@
                   "--file" "ext/touch/core/am_anim_abi.als" "--out-obj" o))
           o))))
 
-  ;; Compile ext/touch/core/am_vm_leaf_s.aln (am_vm.c AMBC verifier leaves) once per scratch dir for the host.
+  ;; Compile ext/touch/core/am_vm_leaf_s.als (am_vm.c AMBC verifier leaves) once per scratch dir for the host.
   (def- vm-leaf-obj ((dir str)) -> str (!io !exec !fs-ro)
     (let ((o (cat dir "/am_vm_leaf_s.o")))
       (if (sh/file-p o) o
         (progn
           (run "Compile VM verifier Typed Alien-S leaf"
             (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target) "-O2" "--verify-ir"
-                  "--file" "ext/touch/core/am_vm_leaf_s.aln" "--out-obj" o))
+                  "--file" "ext/touch/core/am_vm_leaf_s.als" "--out-obj" o))
           o))))
 
   ;; Core C11 sources plus all dev host Typed Alien-S core and VM leaf objects (includes reload leaf).

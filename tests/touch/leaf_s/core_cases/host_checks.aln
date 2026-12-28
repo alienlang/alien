@@ -70,7 +70,7 @@
                  (vm (obj "am_vm_leaf_s")) (delta (obj "am_reload_leaf_s")) (codec (obj "am_codec_leaf_s"))
                  (leaves (list (obj "am_core_leaf_s") (obj "am_core_aot_leaf_s") (layout-obj wd) (rec-obj wd) codec)))
             (c99-headers cc (list hdr aot-hdr rl-hdr))
-            (need-run (host-leaf-cmd root "am_vm_leaf_s.aln" vm))
+            (need-run (host-leaf-cmd root "am_vm_leaf_s.als" vm))
             (need-run (append (host-leaf-cmd root "am_codec_leaf_s.als" codec) (list "--emit-header" (cat codec ".h"))))
             (need-run (host-leaf-cmd root "am_reload_leaf_s.als" delta))
             (if (not (and (oa/outputs-written (list vm codec (cat codec ".h") delta)) (= (build-layout-leaf root wd htgt) 0)

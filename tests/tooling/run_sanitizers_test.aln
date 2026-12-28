@@ -550,7 +550,7 @@
           (touch-kernel-job wd t0 "am_reconcile_leaf_s")
           (alien-s-leaf-job (cat (tier-name t0) " touch am_reload_leaf_s.o") "ext/touch/core/am_reload_leaf_s.als"
                             (art wd t0 "am_reload_leaf_s.o"))
-          (alien-s-leaf-job (cat (tier-name t0) " touch am_vm_leaf_s.o") "ext/touch/core/am_vm_leaf_s.aln"
+          (alien-s-leaf-job (cat (tier-name t0) " touch am_vm_leaf_s.o") "ext/touch/core/am_vm_leaf_s.als"
                             (art wd t0 "am_vm_leaf_s.o"))
           (vec (cat (tier-name t0) " ml_mobile ampk_tier_i8mm.o")
                (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "i8mm") (list "-c"

@@ -1,0 +1,175 @@
+;;; Freestanding VM cases (helpers/vm_run_cases.als) on x86-64, AArch64 and Wasm32, and the one-site source
+;;; mutants of the register VM, for test_vm_leaf_s.
+
+(module vm_cases.run_cases
+  (import sh :as sh)
+  (import str :as s)
+  (import leaf_obj_audit :as oa)
+  (import vm_cases.support :only (ok skip fail first-failing))
+  (export check-vm)
+  ;; Mutants of the VM's integer arithmetic: (label exit-id old new).
+  (def- arith-mutants () -> (list (vec str))
+    (list
+      (vec "arith x tag" "1" "(!= (shl a 3) x) " "")
+      (vec "arith y tag" "2" "(!= (shl b 3) y))" ")")
+      (vec "arith x sign bits" "3" "(let ((a i64 (sar (shl x 2) 5))" "(let ((a i64 (sar (shl x 1) 4))")
+      (vec "arith y sign bits" "4" "(b i64 (sar (shl y 2) 5))" "(b i64 (sar (shl y 1) 4))")
+      (vec "arith ADD op" "10" "(set! r (+ a b))" "(set! r (- a b))")
+      (vec "arith SUB op" "11" "(set! r (- a b))" "(set! r (+ a b))")
+      (vec "arith MUL zero a" "12" "(and (!= a 0) (!= q b))" "(!= q b)")
+      (vec "arith MUL overflow" "12" "(and (!= a 0) (!= q b))" "(and (!= a 0) (= a 0))")
+      (vec "arith DIV zero" "13" "(if (= b 0) (return -3))" "(if (= b 0) (return -2))")
+      (vec "arith DIV vs MOD" "13" "(if (= op 9) q (- a (* q b)))" "(if (= op 10) q (- a (* q b)))")
+      (vec "arith shift sign" "15" "(if (u> b 58) (return -4))" "(if (> b 58) (return -4))")
+      (vec "arith shift upper" "15" "(if (u> b 58) (return -4))" "(if (u> b 59) (return -4))")
+      (vec "arith SHL overflow" "15" "(!= (sar (shl a k) k) a)" "(!= (sar (shl a 5) 5) a)")
+      (vec "arith SHR_A vs SHR_L" "16" "((= op 12) (sar a b))" "((= op 12) (shr a b))")
+      (vec "arith SHR_L zero" "17" "((= b 0) a)" "((= b 99) a)")
+      (vec "arith BIT_AND" "18" "(set! r (bit-and a b))" "(set! r (bit-or a b))")
+      (vec "arith BIT_OR" "19" "(set! r (bit-or a b))" "(set! r (bit-xor a b))")
+      (vec "arith BIT_XOR" "20" "(set! r (bit-xor a b))" "(set! r (bit-and a b))")
+      (vec "arith result range" "10" "(= (sar (shl r 5) 5) r)" "(= (sar (shl r 4) 4) r)")
+      (vec "arith CMP_LT op" "22" "(if (< a b) 17 9)" "(if (<= a b) 17 9)")
+      (vec "arith CMP_LE op" "23" "(if (<= a b) 17 9)" "(if (< a b) 17 9)")
+      (vec "arith bool encode" "22" "(if (< a b) 17 9)" "(if (< a b) 9 17)")))
+
+  ;; Mutants of the VM's primitives and value instructions: (label exit-id old new).
+  (def- value-mutants () -> (list (vec str))
+    (list
+      (vec "IS_NIL" "33" "(if (= x 1) 17 9)" "(if (= x 9) 17 9)")
+      (vec "IS_PAIR to IS_STRUCT tags" "42" "0x40236" "0x40263")
+      (vec "allocating primitives" "34" "0x877" "0x867")
+      (vec "FREEZE" "41" "0x877" "0x77")
+      (vec "MOB x range" "37" "(if (!= (shl (sar (shl x 2) 5) 3) x) (return -1))" "(if (!= (bit-and x 7) 0) (return -1))")
+      (vec "MOB_ABS sign" "40" "(>= x 0)" "(<= x 0)")
+      (vec "MOB_ABS overflow" "40" "(= x -0x2000000000000000)" "(= x 1)")
+      (vec "MOB_CLAMP z" "37" "(if (= id 7) (set! hi" "(if (= id 0) (set! hi")
+      (vec "MOB_MIN reads no third register" "trap" "(if (= id 7) (set! hi (load-u64 regs (+ rest 8))))"
+           "(let ((z i64 (load-u64 regs (+ rest 8)))) (if (= id 7) (set! hi z)))")
+      (vec "one-register primitives read no second" "trap" "(cond\n    ((= id 3) (return (if (= x 1) 17 9)))"
+           "(cond\n    ((= (load-u64 regs rest) 5) (return -1))\n    ((= id 3) (return (if (= x 1) 17 9)))")
+      (vec "MOB y check" "37" "(!= (shl (sar (shl y 2) 5) 3) y) " "")
+      (vec "MOB_CLAMP z check" "37" "(!= (shl (sar (shl hi 2) 5) 3) hi) " "")
+      (vec "MOB_CLAMP order" "37" "(> y hi)" "(> y y)")
+      (vec "MOB_MIN" "38" "(and (!= id 8) (< x y))" "(< x y)")
+      (vec "MOB_MAX" "39" "(and (!= id 9) (> x hi))" "(> x hi)")
+      (vec "CMP_EQ result" "47" "(if (= v y) 17 9)" "(if (= v y) 9 17)")
+      (vec "CMP_EQ is not only identity of integers" "47" "(bit-and (bit-or v y) 6)" "(bit-and (bit-or v y) 7)")
+      (vec "CMP_EQ left pointer" "47" "(bit-and (bit-or v y) 6)" "(bit-and y 6)")
+      (vec "CMP_EQ right pointer" "47" "(bit-and (bit-or v y) 6)" "(bit-and v 6)")
+      (vec "CMP_EQ pointer tags 2 and 3" "48" "(bit-and (bit-or v y) 6)" "(bit-and (bit-or v y) 4)")
+      (vec "CMP_EQ work" "47" "(put-u64! work 0 (- units 1))" "(put-u64! work 0 units)")
+      (vec "CMP_EQ last unit of work" "49" "(if (< units 1)" "(if (< units 2)")
+      (vec "CMP_EQ without work" "49" "(if (< units 1)" "(if (< units 0)")
+      (vec "CMP_EQ work clamp" "49" "(progn (put-u64! work 0 0) (break))" "(progn (break))")
+      (vec "LOAD_IMM sign" "52" "(shl (sar (shl w 32) 48) 3)" "(shl (shr (shl w 32) 48) 3)")
+      (vec "LOAD_CONST index" "58" "(* (shr w 16) 8)" "(* (bit-and (shr w 16) 1) 8)")
+      (vec "LOAD_NIL" "53" "(v i64 1)" "(v i64 9)")
+      (vec "LOAD_BOOL" "54" "(if (= (bit-and w 0xff0000) 0) 9 17)" "(if (= (bit-and w 0xff0000) 0) 17 9)")
+      (vec "MOV" "51" "((= op 1) " "((= op 36) ")
+      (vec "NOT nil" "55" "(set! v (if (= (bit-or v 8) 9) 17 9))" "(set! v (if (= v 9) 17 9))")
+      (vec "stop word" "30" "(progn (set! rc w) (break)))\n                (set! v" "(progn (set! rc op) (break)))\n                (set! v")
+      (vec "27..34 stop" "56" "((>= op 27) (set! rc w)" "((>= op 27) (set! rc op)")
+      (vec "TRAP status" "57" "(if (= op 26) (sar (shl w 32) 48) w)" "w")
+      (vec "NOP" "58" "((!= op 0) (set! rc" "((!= op 99) (set! rc")))
+
+  ;; Mutants of the VM's control flow, frames and limits: (label exit-id old new).
+  (def- flow-mutants () -> (list (vec str))
+    (list
+      (vec "jump offset" "60" "(set! pc (+ pc (sar (shl w 32) 48)))" "(set! pc (+ (+ pc 1) (sar (shl w 32) 48)))")
+      (vec "JMP_IF_FALSE test" "61" "(= (bit-or (load-u64 regs dst) 8) 9)" "(= (load-u64 regs dst) 9)")
+      (vec "fuel test" "62" "(while (> fuel 0)" "(while (>= fuel 0)")
+      (vec "saved pc" "1" "(put-u64! st 8 (bit-or pc (shl base 32)))" "(put-u64! st 8 (shl base 32))")
+      (vec "saved base" "76" "(put-u64! st 8 (bit-or pc (shl base 32)))" "(put-u64! st 8 pc)")
+      (vec "saved locals" "76" "(put-u64! st 24 (bit-or locals (shl top 32)))" "(put-u64! st 24 (shl top 32))")
+      (vec "saved depth" "71" "(put-u64! st 24 (bit-or locals (shl top 32)))" "(put-u64! st 24 (bit-or locals (shl 32 32)))")
+      (vec "argument window" "71" "(bit-and (shr w 11) 504)" "(bit-and (shr w 11) 496)")
+      (vec "wide window" "80" "(bit-and (shr w 11) 504)" "(bit-and (shr w 11) 56)")
+      (vec "wide result register" "80" "(bit-and (shr w 5) 504)" "(bit-and (shr w 5) 248)")
+      (vec "other locals are nil" "71" "(put-u64! regs (+ base i) 1)" "(put-u64! regs (+ base i) 9)")
+      (vec "no locals past the frame" "73" "(while (< i locals)" "(while (<= i locals)")
+      (vec "call fuel" "72" "(if (= op 23)\n               (progn\n                 (set! fuel (- fuel 1))"
+           "(if (= op 23)\n               (progn")
+      (vec "call fuel clamp" "74" "(progn (set! fuel 0) (break))" "(progn (break))")
+      (vec "depth limit" "75" "(>= top (load-u64 st 16))" "(> top (load-u64 st 16))")
+      (vec "tail call frame" "78" "(if (= op 23)\n               (progn" "(if (>= op 23)\n               (progn")
+      (vec "result register" "71" "(put-u64! regs (shr hi 32) v)" "(put-u64! regs 0 v)")
+      (vec "restored base" "71" "(set! base (shr lo 32))" "(set! base base)")
+      (vec "restored locals" "71" "(bit-or (bit-and hi 4294967295) (shl top 32))" "(bit-or 24 (shl top 32))")
+      (vec "bottom frame" "71" "(< top 32)" "(< top 48)")
+      (vec "size guard status" "83" "(< (len work) 8)) (return -1))" "(< (len work) 8)) (return -5))")))
+
+  ;; Source of the VM cases as a freestanding `arch` program: the leaf, its cases and an entry that exits with the result.
+  (def- run-text ((root str) (leaf str) (arch str)) -> str !fs-ro
+    (cat leaf "\n" (read-file (sh/path-join root "tests/touch/leaf_s/helpers/vm_run_cases.als"))
+         "\n(def vm_run_entry () -> i64 (return "
+         (if (equal arch "aarch64-none") "(a64-svc0 93 (call-leaf vm_run_cases 200000) 0 0 0)"
+           "(x64-syscall0 60 (call-leaf vm_run_cases 200000))") "))\n"))
+
+  ;; Build the VM cases for `arch` at tier `o` and run them behind `pre`: (exit-status log).
+  (def- run-vm-elf ((root str) (wd str) (leaf str) (arch str) (o str) (pre (list str))) -> (tuple i64 str) (!fs !fs-ro !exec)
+    (let* ((src (sh/path-join wd "vm_run.als")) (exe (sh/path-join wd "vm_run.elf"))
+           (_ (write-file src (run-text root leaf arch)))
+           (b (sh/exec-cmd (list (sh/path-join root "build/alien") "--target" arch "--allow-syscall" o "--file" src
+                                 "--entry" "vm_run_entry" "--out-elf" exe) "")))
+      (if (or (oa/not= (at b 0) 0) (not (sh/chmod "u+x" exe))) (vec -1 (cat (at b 1) (at b 2)))
+        (let ((r (sys-exec (append (list "timeout" "60") (append pre (list exe))) "")))
+          (vec (car r) (cat (cadr r) (nth 2 r)))))))
+
+  ;; The VM cases on this host, then on AArch64 under qemu when the host is not AArch64; returns the skip count or -1.
+  (def- vm-elf-parity ((root str) (wd str) (htgt str) (leaf str) (o str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((arch (if (equal htgt "aarch64-linux") "aarch64-none" "x86-64-none"))
+           (r (run-vm-elf root wd leaf arch o nil)) (qemu (sh/find-qemu-aarch64)))
+      (cond
+        ((oa/not= (at r 0) 0) (fail (cat "VM cases " arch " " o " exit " (str (at r 0)) ": " (at r 1))))
+        ((equal arch "aarch64-none") (ok (cat "VM cases " arch " " o)))
+        ((null qemu) (progn (ok (cat "VM cases " arch " " o)) (skip "VM cases aarch64-none: qemu-aarch64 not found")))
+        (t (let ((q (run-vm-elf root wd leaf "aarch64-none" o (list qemu))))
+             (if (= (at q 0) 0) (ok (cat "VM cases " arch " and aarch64-none (qemu) " o))
+               (fail (cat "VM cases aarch64-none " o " exit " (str (at q 0)) ": " (at q 1)))))))))
+
+  ;; The VM cases in Node Wasm32 at tier `o`, linked without a C driver; returns the skip count or -1.
+  (def- vm-wasm-parity ((root str) (wd str) (leaf str) (o str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((wld (oa/find-tool "wasm-ld")) (node (oa/find-tool "node")))
+      (if (or (null wld) (null node)) (skip "VM cases Wasm32: wasm-ld/node not found")
+        (let* ((src (sh/path-join wd "vm_run_w.als")) (obj (sh/path-join wd (cat "vm_run" o ".o")))
+               (wasm (sh/path-join wd (cat "vm_run" o ".wasm")))
+               (_ (write-file src (cat leaf "\n" (read-file (sh/path-join root "tests/touch/leaf_s/helpers/vm_run_cases.als")))))
+               (bad (first-failing
+                      (list (list (sh/path-join root "build/alien") "--alien-s" "--target" "wasm32-none" o "--verify-ir"
+                                  "--file" src "--out-obj" obj)
+                            (list wld "--no-entry" "--export=vm_run_cases" "-z" "stack-size=262144" "-o" wasm obj)
+                            (list node "-e" (cat "const m = new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));"
+                                                 "process.exitCode = Number(new WebAssembly.Instance(m).exports.vm_run_cases(100000n));")
+                                  wasm)))))
+          (if (null bad) (ok (cat "VM cases Node Wasm32 " o))
+            (fail (cat "VM cases Node Wasm32 " o ": " (s/join-nonempty (at bad 0) " ") "\n" (at bad 1))))))))
+
+  ;; Run each VM mutant natively; it must match one source site and exit with exactly the ID of its own case, or stop on
+  ;; SIGILL (-4) or SIGTRAP (-5) for "trap", a read past the registers.
+  (def- vm-mutant-loop ((root str) (wd str) (arch str) (src str) (ms (list (vec str))) (bad i64)) -> i64
+    (!io !fs !fs-ro !exec)
+    (if (null ms) bad
+      (let* ((m (car ms)) (old (at m 2)) (i (string-find src old 0))
+             (once (and (>= i 0) (< (string-find src old (+ i 1)) 0)))
+             (r (if once
+                  (run-vm-elf root wd (cat (sub src 0 i) (at m 3) (sub src (+ i (len old)) (len src))) arch "-O2" nil)
+                  (vec -1 (cat "needle must match exactly one source site: " old))))
+             (hit (if (equal (at m 1) "trap") (or (= (at r 0) -4) (= (at r 0) -5)) (equal (str (at r 0)) (at m 1)))))
+        (if (not hit) (fail (cat "VM mutant '" (at m 0) "' wants exit " (at m 1) ", got " (str (at r 0)) ": " (at r 1))) 0)
+        (vm-mutant-loop root wd arch src (cdr ms) (if hit bad (+ bad 1))))))
+
+  ;; VM parity at both tiers on every architecture, then the VM mutants; returns the skip count or -1.
+  (def check-vm ((root str) (wd str) (htgt str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((leaf (read-file (sh/path-join root "ext/touch/core/am_vm_leaf_s.als")))
+           (ms (append (arith-mutants) (append (value-mutants) (flow-mutants))))
+           (r1 (vm-elf-parity root wd htgt leaf "-O2"))
+           (r2 (if (< r1 0) -1 (vm-elf-parity root wd htgt leaf "-Os")))
+           (r3 (if (< r2 0) -1 (vm-wasm-parity root wd leaf "-O1")))
+           (r4 (if (< r3 0) -1 (vm-wasm-parity root wd leaf "-O2"))))
+      (cond
+        ((< r4 0) -1)
+        ((> (vm-mutant-loop root wd (if (equal htgt "aarch64-linux") "aarch64-none" "x86-64-none") leaf ms 0) 0) -1)
+        (t (progn (ok (cat (str (len ms)) " VM source mutants, each killed at its own case"))
+                  (+ r1 (+ r2 (+ r3 r4))))))))
+)

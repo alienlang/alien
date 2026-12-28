@@ -50,29 +50,29 @@
   (def AM-AMST-MAX-BYTES () -> i64 4194304)
   ;; Maximum live pending async effects (am_runtime.h:61).
   (def AM-PENDING-ASYNC-MAX () -> i64 256)
-  ;; Reserved runtime struct type ID for Event (am_val.h:25).
+  ;; Reserved runtime struct type ID for Event (am_runtime.h).
   (def AM-EVENT-TYPE-ID () -> i64 32000)
-  ;; Fixed field count for Event structs (am_val.h:26).
+  ;; Fixed field count for Event structs (am_runtime.h).
   (def AM-EVENT-FIELD-COUNT () -> i64 8)
-  ;; Reserved runtime struct type ID for Effect (am_val.h:28).
+  ;; Reserved runtime struct type ID for Effect (am_runtime.h).
   (def AM-EFFECT-TYPE-ID () -> i64 32256)
-  ;; Maximum user schema type ID count (am_val.h:30).
+  ;; Maximum user schema type ID count (am_runtime.h).
   (def AM-USER-TYPE-ID-MAX () -> i64 28672)
-  ;; Reserved runtime struct type ID for AmstVal (am_bc_spec.h:246).
+  ;; Reserved runtime struct type ID for AmstVal (am_runtime.h).
   (def AM-AMST-TYPE-ID () -> i64 32512)
-  ;; Maximum AMBC constant table entries (am_bc_spec.h:19).
+  ;; Maximum AMBC constant table entries (am_runtime.h).
   (def AM-BC-MAX-CONSTS () -> i64 65536)
-  ;; Maximum AMBC string table entries (am_bc_spec.h:20).
+  ;; Maximum AMBC string table entries (am_runtime.h).
   (def AM-BC-MAX-STRS () -> i64 65536)
-  ;; Maximum AMBC string pool bytes (am_bc_spec.h:21).
+  ;; Maximum AMBC string pool bytes (am_runtime.h).
   (def AM-BC-MAX-STR-POOL () -> i64 2097152)
-  ;; Maximum AMBC function count (am_bc_spec.h:22).
+  ;; Maximum AMBC function count (am_runtime.h).
   (def AM-BC-MAX-FNS () -> i64 4096)
-  ;; Maximum AMBC code words (am_bc_spec.h:23).
+  ;; Maximum AMBC code words (am_runtime.h).
   (def AM-BC-MAX-CODE-WORDS () -> i64 524288)
-  ;; Maximum AMBC register slots per function (am_bc_spec.h:24).
+  ;; Maximum AMBC register slots per function (am_runtime.h).
   (def AM-BC-MAX-LOCALS () -> i64 64)
-  ;; Maximum function parameter arity (am_bc_spec.h:25).
+  ;; Maximum function parameter arity (am_runtime.h).
   (def AM-BC-MAX-ARITY () -> i64 16)
   ;; Epoch/revision rollover guard limit 0xFFFFFF00 (am_protocol.h).
   (def AM-ROLLOVER-LIMIT () -> i64 4294967040)

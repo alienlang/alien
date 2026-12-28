@@ -117,7 +117,11 @@
       (vec "arity cap" "27" "(> arity 16)" "(> arity 17)")
       (vec "arity in locals" "29" "(> arity limit)" "(> arity (+ limit 1))")
       (vec "locals cap" "28" "(> limit 64)" "(> limit 65)")
-      (vec "unowned code" "25" "(if (= pc words) 0 -22)" "0")))
+      (vec "unowned code" "25" "(if (= pc words) 0 -22)" "0")
+      (vec "VM null body" "140" "(or (slice-null? body) (slice-null? consts)" "(or (slice-null? consts)")
+      (vec "VM null constants" "141" "(slice-null? consts) (slice-null? regs)" "(slice-null? regs)")
+      (vec "VM null registers" "142" "(slice-null? regs) (slice-null? st)" "(slice-null? st)")
+      (vec "VM null work" "145" " (slice-null? work))" ")")))
 
   ;; Mutants of the instruction checks: (label exit-id old new).
   (def- code-mutants () -> (list (vec str))
@@ -130,7 +134,7 @@
       (vec "call window" "68" "(> (+ base (load-u16 body (+ (* fn 12) 8))) limit)" "(> base limit)")
       (vec "dst bound" "44" "(and (!= op 21) (>= a limit))" "(and (!= op 21) (> a limit))")
       (vec "JMP ignores a" "32" "(and (!= op 21) (>= a limit))" "(>= a limit)")
-      (vec "jump sign" "32" "(sar (shl w 32) 48)" "(shr (shl w 32) 48)")
+      (vec "jump sign" "32" "(let ((target i64 (+ pc (sar (shl w 32) 48))))" "(let ((target i64 (+ pc (shr (shl w 32) 48))))")
       (vec "jump start" "63" "(< target start)" "(< target (- start 1))")
       (vec "jump end" "64" "(>= target end)" "(> target end)")
       (vec "LOAD_BOOL operands" "52" "(<= op 5)" "(<= op 4)")
@@ -156,44 +160,6 @@
       (vec "TRAP terminator" "34" "(!= op 25) (!= op 26))" "(!= op 25))")
       (vec "TAIL_CALL terminator" "35" "(!= op 24) (!= op 25)" "(!= op 25)")
       (vec "JMP_IF_FALSE terminator" "37" "(!= op 25) (!= op 26))" "(!= op 25) (!= op 26) (!= op 22))")))
-
-  ;; Mutants of am_vm_s_arith: (label exit-id old new).
-  (def- arith-mutants () -> (list (vec str))
-    (list
-      (vec "arith null out" "140" "(or (ptr-null? out) " "(or ")
-      (vec "arith op unknown" "141" "(t (return -1)))" "(t (set! r 0)))")
-      (vec "arith op CMP_EQ" "142" "((= op 18) " "((u<= (- op 17) 1) ")
-      (vec "arith op upper" "143" "((= op 19) " "((>= op 19) ")
-      (vec "arith x tag/i59" "145" "(!= (shl a 3) x) " "")
-      (vec "arith y tag/i59" "146" "(!= (shl b 3) y))" ")")
-      (vec "arith x sign bits" "147" "(sar (shl x 2) 5)" "(sar (shl x 1) 4)")
-      (vec "arith y sign bits" "149" "(sar (shl y 2) 5)" "(sar (shl y 1) 4)")
-      (vec "arith ADD op" "151" "(set! r (+ a b))" "(set! r (- a b))")
-      (vec "arith SUB op" "154" "(set! r (- a b))" "(set! r (+ a b))")
-      (vec "arith MUL zero a" "156"
-           "(if (and (!= a 0) (!= q b)) (return -2))"
-           "(if (!= q b) (return -2))")
-      (vec "arith MUL overflow" "159"
-           "(if (and (!= a 0) (!= q b)) (return -2))"
-           "(if (and (!= a 0) (= a 0)) (return -2))")
-      (vec "arith DIV zero" "163" "(if (= b 0) (return -3))" "(if (= b 0) (return -2))")
-      (vec "arith DIV vs MOD" "164" "(if (= op 9) q (- a (* q b)))" "(if (= op 10) q (- a (* q b)))")
-      (vec "arith shift sign" "169" "(if (u> b 58) (return -4))" "(if (> b 58) (return -4))")
-      (vec "arith shift upper" "170" "(if (u> b 58) (return -4))" "(if (u> b 59) (return -4))")
-      (vec "arith SHL overflow" "173"
-           "(if (!= (sar (shl a k) k) a) (return -2))"
-           "(if (!= (sar (shl a 5) 5) a) (return -2))")
-      (vec "arith SHR_A vs SHR_L" "176" "((= op 12) (sar a b))" "((= op 12) (shr a b))")
-      (vec "arith SHR_L zero" "178" "((= b 0) a)" "((= b 99) a)")
-      (vec "arith BIT_AND" "181" "(set! r (bit-and a b))" "(set! r (bit-or a b))")
-      (vec "arith BIT_OR" "182" "(set! r (bit-or a b))" "(set! r (bit-xor a b))")
-      (vec "arith BIT_XOR" "183" "(set! r (bit-xor a b))" "(set! r (bit-and a b))")
-      (vec "arith result range" "151"
-           "(if (!= (sar (shl r 5) 5) r) (return -2))"
-           "(if (!= (sar (shl r 4) 4) r) (return -2))")
-      (vec "arith CMP_LT op" "184" "(if (< a b) 17 9)" "(if (<= a b) 17 9)")
-      (vec "arith CMP_LE op" "185" "(if (<= a b) 17 9)" "(if (< a b) 17 9)")
-      (vec "arith bool encode" "184" "(if (< a b) 17 9)" "(if (< a b) 9 17)")))
 
   ;; Compile leaf source `src`, link it with the driver object and run the fixtures: (raw-status stdout log).
   (def- run-leaf-src ((root str) (wd str) (cc str) (htgt str) (src str)) -> (tuple i64 str str) (!fs !exec)
@@ -224,8 +190,8 @@
 
   ;; Mutation gate: the unmutated source must pass through the same build path before any mutant runs.
   (def check-mutants ((root str) (wd str) (cc str) (htgt str)) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((src (read-file (sh/path-join root "ext/touch/core/am_vm_leaf_s.aln")))
-           (ms (append (table-mutants) (append (code-mutants) (arith-mutants))))
+    (let* ((src (read-file (sh/path-join root "ext/touch/core/am_vm_leaf_s.als")))
+           (ms (append (table-mutants) (code-mutants)))
            (cr (sh/exec-cmd (list cc "-std=c11" "-O2" "-c" (sh/path-join wd "drv_host.c") "-o"
                                   (sh/path-join wd "drv_mut.o")) ""))
            (r (if (= (at cr 0) 0) (run-leaf-src root wd cc htgt src) (vec -1 "" (at cr 2)))))

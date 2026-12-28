@@ -78,7 +78,7 @@
            (vm-o (sh/path-join wd (cat "am_vm_leaf_s_so_" label ".o")))
            (with-vm (not (equal label "aot")))
            (ar (sh/exec-cmd (host-leaf-cmd root "am_anim_abi.als" anim-o) ""))
-           (vr (if (and with-vm (fx= (at ar 0) 0)) (sh/exec-cmd (host-leaf-cmd root "am_vm_leaf_s.aln" vm-o) "") ar))
+           (vr (if (and with-vm (fx= (at ar 0) 0)) (sh/exec-cmd (host-leaf-cmd root "am_vm_leaf_s.als" vm-o) "") ar))
            (ext-os (if with-vm (list anim-o vm-o) (list anim-o)))
            (core (append (list "ext/touch/core/am_ambp_stream.c"
                                "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"

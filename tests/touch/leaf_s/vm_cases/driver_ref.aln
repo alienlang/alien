@@ -1,8 +1,8 @@
-;;; C11 verification and arithmetic oracles, the module image and the boundary fixtures of the VM leaf
+;;; C11 verification oracle, the module image and the boundary fixtures of the VM leaf
 ;;; parity driver for test_vm_leaf_s.
 
 (module vm_cases.driver_ref
-  (export drv-ref drv-ref-arith drv-image drv-fixtures)
+  (export drv-ref drv-image drv-fixtures)
   ;; C11 oracle: the bc_verify_tables / bc_verify_code checks that the leaves replaced, with its own decoders.
   (def drv-ref () -> str
     (cat
@@ -102,68 +102,6 @@
       "  }\n"
       "  return 0;\n"
       "}\n"))
-
-  ;; Independent C11 oracle of the replaced vm_arith + am_mob_* checked 59-bit integer arithmetic.
-  (def drv-ref-arith () -> str
-    (cat
-      "#define REF_MIN (-((int64_t)1 << 58))\n"
-      "#define REF_MAX (((int64_t)1 << 58) - 1)\n"
-      "static int ref_i59_ok(int64_t x) { return x >= REF_MIN && x <= REF_MAX; }\n"
-      "static uint64_t ref_abs_u64(int64_t x) { return x >= 0 ? (uint64_t)x : ((uint64_t)(-(x + 1)) + 1ULL); }\n"
-      "static int64_t ref_u64_i64(uint64_t u) { return u <= (uint64_t)INT64_MAX ? (int64_t)u : -(int64_t)(~u) - 1; }\n"
-      "static uint64_t ref_from_i59(int64_t x) {\n"
-      "  uint64_t u = x >= 0 ? (uint64_t)x : ((UINT64_C(1) << 61) - (uint64_t)(-(x + 1)) - 1ULL);\n"
-      "  return u << 3;\n}\n"
-      "static int ref_get_i59(uint64_t v, int64_t *out) {\n"
-      "  if ((v & 7ULL) != 0ULL) return 0;\n"
-      "  uint64_t u = (v >> 3) & ((UINT64_C(1) << 61) - 1ULL);\n"
-      "  int64_t x = u < (UINT64_C(1) << 60) ? (int64_t)u : -(int64_t)(((UINT64_C(1) << 61) - u) - 1ULL) - 1;\n"
-      "  if (!ref_i59_ok(x)) return 0;\n"
-      "  *out = x; return 1;\n}\n"
-      "static int64_t ref_arith(int64_t op, uint64_t x, uint64_t y, uint64_t *out) {\n"
-      "  int64_t a, b, r = 0;\n"
-      "  if (out == NULL || !ref_get_i59(x, &a) || !ref_get_i59(y, &b)) return -1;\n"
-      "  switch (op) {\n"
-      "    case 6: r = a + b; break;\n"
-      "    case 7: r = a - b; break;\n"
-      "    case 8: {\n"
-      "      if (a == 0 || b == 0) { r = 0; break; }\n"
-      "      int same = (a > 0) == (b > 0); uint64_t ua = ref_abs_u64(a), ub = ref_abs_u64(b);\n"
-      "      uint64_t lim = same ? ((1ULL << 58) - 1ULL) : (1ULL << 58);\n"
-      "      if (ub > lim / ua) return -2;\n"
-      "      uint64_t p = ua * ub; r = same ? (int64_t)p : -(int64_t)(p - 1ULL) - 1; break;\n"
-      "    }\n"
-      "    case 9: if (b == 0) return -3; if (a == REF_MIN && b == -1) return -2; r = a / b; break;\n"
-      "    case 10: if (b == 0) return -3; r = (a == REF_MIN && b == -1) ? 0 : (a % b); break;\n"
-      "    case 11: {\n"
-      "      if (b < 0 || b > 58) return -4;\n"
-      "      if (b == 0) { r = a; break; }\n"
-      "      int64_t lo = -((int64_t)1 << (58 - b)), hi = ((int64_t)1 << (58 - b)) - 1;\n"
-      "      if (a < lo || a > hi) return -2; r = a * ((int64_t)1 << b); break;\n"
-      "    }\n"
-      "    case 12: {\n"
-      "      if (b < 0 || b > 58) return -4;\n"
-      "      if (b == 0) { r = a; break; }\n"
-      "      if (a >= 0) r = (int64_t)((uint64_t)a >> (unsigned)b);\n"
-      "      else { uint64_t q = ((uint64_t)(-(a + 1)) >> (unsigned)b) + 1ULL; r = -(int64_t)(q - 1ULL) - 1; }\n"
-      "      break;\n"
-      "    }\n"
-      "    case 13: {\n"
-      "      if (b < 0 || b > 58) return -4;\n"
-      "      if (b == 0) { r = a; break; }\n"
-      "      uint64_t m59 = (1ULL << 59) - 1ULL;\n"
-      "      uint64_t u59 = a >= 0 ? (uint64_t)a : (((1ULL << 59) - (uint64_t)(-(a + 1)) - 1ULL) & m59);\n"
-      "      r = (int64_t)(u59 >> (unsigned)b); break;\n"
-      "    }\n"
-      "    case 14: r = ref_u64_i64((uint64_t)a & (uint64_t)b); break;\n"
-      "    case 15: r = ref_u64_i64((uint64_t)a | (uint64_t)b); break;\n"
-      "    case 16: r = ref_u64_i64((uint64_t)a ^ (uint64_t)b); break;\n"
-      "    case 18: *out = a < b ? 17ULL : 9ULL; return 0;\n"
-      "    case 19: *out = a <= b ? 17ULL : 9ULL; return 0;\n"
-      "    default: return -1;\n"
-      "  }\n"
-      "  if (!ref_i59_ok(r)) return -2;\n"
-      "  *out = ref_from_i59(r); return 0;\n}\n"))
 
   ;; Module image, leaf call wrappers, instruction encoders and the valid base module that every fixture edits.
   (def drv-image () -> str
@@ -280,6 +218,14 @@
       "  CHK(am_vm_s_consts(NULL, 0, 0) == -22, 120); CHK(leaf_consts(23, 0) == -22, 121);\n"
       "  CHK(leaf_consts(0, 0) == 0, 122);\n"
       "  CHK(am_vm_s_consts(img, lo, 0) == -22 && am_vm_s_consts(img, -12, 0) == -22, 123);\n"
+      "  /* The VM refuses a NULL span. Without fuel it would otherwise stop with -5 before it reads one. */\n"
+      "  memset(img, 0, 256); uint8_t *st = img + 64, *wk = img + 128;\n"
+      "  CHK(am_vm_s_run(img, 16, 1, img, 0, b, 8, st, 48, wk, 8) == -5, 144);\n"
+      "  CHK(am_vm_s_run(NULL, 16, 1, img, 0, b, 8, st, 48, wk, 8) == -1, 140);\n"
+      "  CHK(am_vm_s_run(img, 16, 1, NULL, 8, b, 8, st, 48, wk, 8) == -1, 141);\n"
+      "  CHK(am_vm_s_run(img, 16, 1, img, 0, NULL, 8, st, 48, wk, 8) == -1, 142);\n"
+      "  CHK(am_vm_s_run(img, 16, 1, img, 0, b, 8, NULL, 48, wk, 8) == -1, 143);\n"
+      "  CHK(am_vm_s_run(img, 16, 1, img, 0, b, 8, st, 48, NULL, 8) == -1, 145);\n"
       "  return 0;\n"
       "}\n"))
 )

@@ -10,7 +10,7 @@ and Milestone 3 Android Wave 3 host/reconciler (`43c8273a7`).
 
 ### A.1 Compatibility and registry
 
-Authority: [`proto_ids.aln`](../../../lib/touch/proto_ids.aln), [`am_protocol.h`](../../../ext/touch/core/am_protocol.h), [`am_bc_spec.h`](../../../ext/touch/core/am_bc_spec.h), [`codec.aln`](../../../lib/touch/runtime_mods/codec.aln), [`am_codec.c`](../../../ext/touch/core/am_codec.c), [`AmProtocol.java`](../../../ext/touch/android/src/main/java/com/alien/touch/AmProtocol.java).
+Authority: [`proto_ids.aln`](../../../lib/touch/proto_ids.aln), [`am_protocol.h`](../../../ext/touch/core/am_protocol.h), [`am_vm_leaf_s.als`](../../../ext/touch/core/am_vm_leaf_s.als), [`codec.aln`](../../../lib/touch/runtime_mods/codec.aln), [`am_codec.c`](../../../ext/touch/core/am_codec.c), [`AmProtocol.java`](../../../ext/touch/android/src/main/java/com/alien/touch/AmProtocol.java).
 
 - **Frozen framing (unchanged):** `AMBP` (`0x50424D41` v1, 20 B hdr, opcodes `0x01..0x0F`, 4 MiB / 65,536 ops, `FULL_RESET`); `AMEV` (`0x56454D41` v1, 20 B hdr, 44 B prefix, 1 MiB / 1,024 recs, `REQUEST_RESET`/`QUARANTINE_ASYNC`); `AMBC` (`0x43424D41` v1, 48 B hdr, 36 opcodes `0..35`, 4 MiB + SHA-256).
 
@@ -63,7 +63,7 @@ Compiles checked `MirMod` directly to AAPCS64 machine code and relocatable `.o` 
 ### B.1 Public ABI (unchanged)
 
 - `AmAotVTable` (`72 B`, align `8`, [`am_aot_rt.h`](../../../ext/touch/core/am_aot_rt.h)): `abi_version=1 @0`, `cap_mask @4`, `schema_hash @8`, `schema_desc @16`, `schema_desc_len @24`, `fn_{init,update,view,render_row,migrate}`.
-- `AmExecCtx` (`112 B`, align `8`, [`am_val.h`](../../../ext/touch/core/am_val.h)): `app @0`, `arena @8`, `spaces[8] @16`, `nspaces @80`, `depth @84`, `fuel @88`, `work @96`, `cap_mask @104`, `trap @108`.
+- `AmExecCtx` (`112 B`, align `8`, [`am_arena.h`](../../../ext/touch/core/am_arena.h)): `app @0`, `arena @8`, `spaces[8] @16`, `nspaces @80`, `depth @84`, `fuel @88`, `work @96`, `cap_mask @104`, `trap @108`.
 - All entries take `x0 = ctx`, return `int` in `w0`, and never write `*out` on error.
 
 ### B.2 Native object symbol scope

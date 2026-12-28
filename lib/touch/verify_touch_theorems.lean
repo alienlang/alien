@@ -1329,7 +1329,7 @@ structure AmdpFnPatch where
   slot : AmbcFnSlot
   deriving DecidableEq, Repr
 
-/-- AMDP v1 wire header matching the 84-byte little-endian format in ext/touch/core/am_bc_spec.h. -/
+/-- AMDP v1 wire header matching the 84-byte little-endian format in ext/touch/core/am_reload_leaf_s.als. -/
 structure AmdpHeader where
   magic : Nat
   version : Nat
