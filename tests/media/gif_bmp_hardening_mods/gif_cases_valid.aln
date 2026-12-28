@@ -1,0 +1,66 @@
+;;; tests/media/gif_bmp_hardening_mods/gif_cases_valid.aln -- Valid GIF interlacing, out-of-palette transparency, and 12-bit LZW checks.
+
+(module gif_bmp_hardening_mods.gif_cases_valid
+  (import result :as res)
+  (import image :as img)
+  (import image_codec :as ic)
+  (import gif_geom :as gg)
+  (import gif_lzw :as lzw)
+  (import gif_decode :as gif)
+  (import gif_bmp_hardening_mods.helpers :only (chk u8 u16le gif-subblocks mk-gif-one fill-pattern))
+  (export test-valid-gif)
+
+  ;; Reorders a row-major fh x fw pixel index table into GIF89a four-pass interlaced row order.
+  (def- interlace-order-loop ((src u8-vec) (fw i64) (fh i64) (pass i64) (y i64) (dst !u8-vec) (di i64)) -> u8-vec
+    (cond
+      ((fx>= pass 4) dst)
+      ((fx>= y fh)
+       (let ((np (fx+ pass 1)))
+         (interlace-order-loop src fw fh np (if (fx< np 4) (gg/gif-interlace-start np) 0) dst di)))
+      (t (interlace-order-loop src fw fh pass (fx+ y (gg/gif-interlace-step pass))
+                               (u8-vec-copy dst di src (fx* y fw) fw) (fx+ di fw)))))
+
+  ;; Verifies interlaced GIF decoding matches non-interlaced decoding byte-for-byte across heights 1..17.
+  (def- check-interlace-decode ((fh i64) (max-fh i64) (errs (list str))) -> (list str)
+    (if (fx> fh max-fh)
+      errs
+      (let* ((fw 5)
+             (n (fx* fw fh))
+             (plain (fill-pattern (u8-vec-make n 0) 0 n))
+             (il (interlace-order-loop plain fw fh 0 0 (u8-vec-make n 0) 0))
+             (ep (lzw/lzw-encode plain 2))
+             (ei (lzw/lzw-encode il 2))
+             (gp (mk-gif-one 7 (fx+ fh 2) 1 1 fw fh 0 2 (gif-subblocks ep 0 (len ep) (strbuf-new 64)) ""))
+             (gi (mk-gif-one 7 (fx+ fh 2) 1 1 fw fh 64 2 (gif-subblocks ei 0 (len ei) (strbuf-new 64)) ""))
+             (ok (match (gif/gif-decode gp)
+                   ((res/Err _) nil)
+                   ((res/Ok im1)
+                    (match (gif/gif-decode gi)
+                      ((res/Err _) nil)
+                      ((res/Ok im2) (img/image-equal? im1 im2)))))))
+        (check-interlace-decode (fx+ fh 1) max-fh (chk ok (cat "gif-interlace-dec-" (str fh)) errs)))))
+
+  ;; Tests valid GIF features: interlacing heights 1..17, out-of-palette transparent index, and 12-bit full LZW dictionary.
+  (def test-valid-gif ((errs (list str))) -> (list str)
+    (let* ((e0 (check-interlace-decode 1 17 errs))
+           ;; Out-of-palette transparent index (pn=4, trans=200, min-bits=8)
+           (px4 (u8-vec-set (u8-vec-set (u8-vec-make 4 0) 1 200) 2 1))
+           (enc-t (lzw/lzw-encode px4 8))
+           (gce-t (cat (u8 33) (u8 249) (u8 4) (u8 1) (u16le 10) (u8 200) (u8 0)))
+           (g-trans (mk-gif-one 2 2 0 0 2 2 0 8 (gif-subblocks enc-t 0 (len enc-t) (strbuf-new 64)) gce-t))
+           (ok-t (match (gif/gif-decode g-trans)
+                   ((res/Err _) nil)
+                   ((res/Ok im)
+                    (let ((bs (img/image-bytes im)))
+                      (and (fx= (u8-vec-ref bs 0) 255) (fx= (u8-vec-ref bs 3) 255)
+                           (fx= (u8-vec-ref bs 4) 255) (fx= (u8-vec-ref bs 7) 255)
+                           (fx= (u8-vec-ref bs 8) 0) (fx= (u8-vec-ref bs 9) 255))))))
+           ;; 12-bit full-dictionary LZW stress (128x64 = 8192 pixels -> exceeds 4096 dict entries and triggers clear/reset)
+           (big-px (fill-pattern (u8-vec-make 8192 0) 0 8192))
+           (big-enc (lzw/lzw-encode big-px 2))
+           (g-big (mk-gif-one 128 64 0 0 128 64 0 2 (gif-subblocks big-enc 0 (len big-enc) (strbuf-new 4096)) ""))
+           (ok-big (match (gif/gif-decode-opts-checked g-big (ic/codec-default-limits) 1)
+                     ((res/Err _) nil)
+                     ((res/Ok im) (and (fx= (img/image-width im) 128) (fx= (img/image-height im) 64))))))
+      (chk (and ok-t ok-big) "gif-valid-trans-and-lzw12" e0)))
+)

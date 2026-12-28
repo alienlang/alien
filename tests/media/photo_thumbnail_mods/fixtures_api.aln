@@ -1,0 +1,50 @@
+;;; tests/media/photo_thumbnail_mods/fixtures_api.aln -- Recipe dispatcher and full-picture reference decoders for photo thumbnail tests.
+
+(module photo_thumbnail_mods.fixtures_api
+  (import image :as img)
+  (import jpeg :as jpg)
+  (import png :as png)
+  (import webp_vp8_enc :as ve)
+  (import webp_vp8_decode :as vd)
+  (import photo_thumbnail_mods.support :only (need))
+  (import photo_thumbnail_mods.fixtures_jpeg
+    :only (photo-pixels! jpeg-scene! baseline with-exif-thumbnail scan-jpeg))
+  (import photo_thumbnail_mods.fixtures_png_webp :only (make-png vp8l-two-bands vp8l-source!))
+  (export fixture full-picture)
+
+  ;; Produces the complete compressed fixture from its recipe.
+  (def fixture ((kind sym) (w i64) (h i64)) -> str
+    (cond
+      ((or (eq kind 'jpeg420) (eq kind 'jpeg444))
+       (let* ((p (jpeg-scene! w h 0 0 (u8-vec-make (fx* (fx* w h) 3) 0)))
+              (encoded (baseline p w h (if (eq kind 'jpeg420) 'y420 'y444))))
+         (if (eq kind 'jpeg420) (with-exif-thumbnail encoded) encoded)))
+      ((eq kind 'jpeg444-grouped) (scan-jpeg w h 1 2 nil))
+      ((eq kind 'jpeg422-grouped) (scan-jpeg w h 2 2 nil))
+      ((eq kind 'progressive) (scan-jpeg w h 2 1 t))
+      ((eq kind 'png-rgb-ui) (make-png w h 3 t))
+      ((eq kind 'png-rgba-ui) (make-png w h 4 t))
+      ((eq kind 'png-rgb-photo) (make-png w h 3 nil))
+      ((eq kind 'png-rgba-photo) (make-png w h 4 nil))
+      ((eq kind 'vp8l) (vp8l-two-bands w h))
+      ((eq kind 'vp8)
+       (need (ve/webp-encode-vp8-u8 (photo-pixels! w h 0 0 (u8-vec-make (fx* (fx* w h) 3) 0)) w h 3 80)
+             "VP8 fixture encode"))
+      (t (error "unknown photo recipe"))))
+
+  ;; Fully decodes the stored image with explicit reference limits. VP8L uses
+  ;; the original raster since the full-picture decoder caps below 48 MP.
+  (def full-picture ((kind sym) (data str) (w i64) (h i64) (name str)) -> img/Image
+    (cond
+      ((or (eq kind 'jpeg420) (eq kind 'jpeg444) (eq kind 'jpeg444-grouped)
+           (eq kind 'jpeg422-grouped) (eq kind 'progressive))
+       (need (jpg/jpeg-decode-image-opts data (jpg/jpeg-opts (img/image-default-limits) nil)) name))
+      ((eq kind 'vp8)
+       (let ((p (need (vd/vp8-decode-rgba-stream data 20 (fx+ 20 (bytes-u32-at data 16))
+                                                w h (fx* w h) 268435456) name)))
+         (need (img/image-make (car (cdr p)) (cdr (cdr p)) 4 8 (car p)) name)))
+      ((eq kind 'vp8l)
+       (let ((n (fx* (fx* w h) 4)) (split (fx* (fx* w (fx/ (fx* h 3) 8)) 4)))
+         (need (img/image-make w h 4 8 (vp8l-source! 0 split n (u8-vec-make n 255))) name)))
+      (t (need (png/png-decode-image-opts data (img/image-default-limits)) name))))
+)

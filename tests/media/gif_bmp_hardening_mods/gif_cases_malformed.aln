@@ -1,0 +1,60 @@
+;;; tests/media/gif_bmp_hardening_mods/gif_cases_malformed.aln -- Adversarial malformed GIF header, rect, LZW, and extension checks.
+
+(module gif_bmp_hardening_mods.gif_cases_malformed
+  (import image_codec :as ic)
+  (import gif_lzw :as lzw)
+  (import gif_decode :as gif)
+  (import gif_bmp_hardening_mods.helpers :only (chk is-err? u8 u16le gif-subblocks mk-gif-one))
+  (export test-malformed-gif)
+
+  ;; Tests adversarial malformed GIF headers, out-of-bounds rects, bad LZW parameters/codes, and corrupt extensions.
+  (def test-malformed-gif ((errs (list str))) -> (list str)
+    (let* ((lim (ic/codec-default-limits))
+           (ok-lzw (gif-subblocks (lzw/lzw-encode (u8-vec-make 4 0) 2) 0 (len (lzw/lzw-encode (u8-vec-make 4 0) 2)) (strbuf-new 32)))
+           (g-bad-magic "GIF88a\x01\x00\x01\x00\x00\x00\x00;")
+           (g-zero-w (mk-gif-one 0 2 0 0 1 1 0 2 ok-lzw ""))
+           (g-zero-h (mk-gif-one 2 0 0 0 1 1 0 2 ok-lzw ""))
+           (g-rect-x (mk-gif-one 4 4 3 0 2 2 0 2 ok-lzw ""))
+           (g-rect-y (mk-gif-one 4 4 0 3 2 2 0 2 ok-lzw ""))
+           (g-rect-0 (mk-gif-one 4 4 0 0 0 2 0 2 ok-lzw ""))
+           (g-mb-0 (mk-gif-one 2 2 0 0 2 2 0 0 ok-lzw ""))
+           (g-mb-1 (mk-gif-one 2 2 0 0 2 2 0 1 ok-lzw ""))
+           (g-mb-9 (mk-gif-one 2 2 0 0 2 2 0 9 ok-lzw ""))
+           (g-mb-255 (mk-gif-one 2 2 0 0 2 2 0 255 ok-lzw ""))
+           ;; Corrupt LZW: min-bits=2 (clear=4, eoi=5, next=6). First code=6 (KwKwK with prev=-1): bits 110_100 = 0x34?
+           ;; Low-bit-first: code0=4 (clear, 3 bits: 100), code1=6 (next, 3 bits: 110), code2=5 (eoi, 3 bits: 101) -> 0b101_110_100 -> 0xB4, 0x01
+           (g-lzw-kwkwk (mk-gif-one 2 2 0 0 2 2 0 2 (cat (u8 2) (u8 180) (u8 1) (u8 0)) ""))
+           ;; Corrupt LZW: code0=7 (> next=6) -> 0b101_111_100 -> 0xBC, 0x01
+           (g-lzw-oob (mk-gif-one 2 2 0 0 2 2 0 2 (cat (u8 2) (u8 188) (u8 1) (u8 0)) ""))
+           ;; Truncated sub-block: claims 10 bytes but only 2 remain
+           (g-sub-trunc (mk-gif-one 2 2 0 0 2 2 0 2 (cat (u8 10) (u8 0) (u8 0)) ""))
+           ;; Invalid GCE: block size 5 instead of 4
+           (g-bad-gce (mk-gif-one 2 2 0 0 2 2 0 2 ok-lzw (cat (u8 33) (u8 249) (u8 5) (u8 0) (u8 0) (u8 0) (u8 0) (u8 0))))
+           ;; Missing both GCT and LCT
+           (g-nopal (cat "GIF89a" (u16le 2) (u16le 2) (u8 0) (u8 0) (u8 0)
+                         (u8 44) (u16le 0) (u16le 0) (u16le 2) (u16le 2) (u8 0) (u8 2) ok-lzw (u8 59)))
+           ;; Out-of-range palette index: 4-color palette, min-bits=3 (clear=8), emits literal index 5
+           (raw-oob (lzw/lzw-encode (u8-vec-make 4 5) 3))
+           (g-pal-oob (mk-gif-one 2 2 0 0 2 2 0 3 (gif-subblocks raw-oob 0 (len raw-oob) (strbuf-new 32)) ""))
+           (e1 (chk (and (is-err? (gif/gif-decode g-bad-magic))
+                         (is-err? (gif/gif-decode g-zero-w))
+                         (is-err? (gif/gif-decode g-zero-h))
+                         (is-err? (gif/gif-decode g-rect-x))
+                         (is-err? (gif/gif-decode g-rect-y))
+                         (is-err? (gif/gif-decode g-rect-0))
+                         (is-err? (gif/gif-decode g-nopal)))
+                    "gif-malformed-geom" errs))
+           (e2 (chk (and (is-err? (gif/gif-decode g-mb-0))
+                         (is-err? (gif/gif-decode g-mb-1))
+                         (is-err? (gif/gif-decode g-mb-9))
+                         (is-err? (gif/gif-decode g-mb-255))
+                         (is-err? (gif/gif-decode-frames g-mb-9))
+                         (is-err? (gif/gif-decode g-lzw-kwkwk))
+                         (is-err? (gif/gif-decode g-lzw-oob))
+                         (is-err? (gif/gif-decode g-sub-trunc))
+                         (is-err? (gif/gif-decode g-bad-gce))
+                         (is-err? (gif/gif-decode g-pal-oob))
+                         (is-err? (gif/gif-decode-opts-checked (mk-gif-one 2 2 0 0 2 2 0 2 ok-lzw "") lim 0)))
+                    "gif-malformed-lzw-ext" e1)))
+      e2))
+)

@@ -1,0 +1,74 @@
+;;; tests/media/photo_thumbnail_mods/fixtures_png_webp.aln -- Banded streaming PNG and two-band lossless VP8L synthetic fixture generators.
+
+(module photo_thumbnail_mods.fixtures_png_webp
+  (import deflate :as df)
+  (import webp_encode_p0 :as wl)
+  (import webp_encode_huff :as wh)
+  (import photo_thumbnail_mods.support :only (fill-bytes bytes-of repeat-row! be32))
+  (export make-png vp8l-two-bands vp8l-source!)
+
+  ;; PNG chunk wrapper with the CRC covering type and data.
+  (def- png-chunk ((kind str) (data str)) -> str
+    (let ((body (cat kind data))) (cat (be32 (len data)) body (be32 (crc32-ieee-str 0 body 0 (len body))))))
+
+  ;; Emits a PNG scanline with either flat UI panels or textured color gradients.
+  (def- png-row! ((w i64) (ch i64) (band i64) (ui bool) (x i64) (out !strbuf)) -> str
+    (if (fx= x w) (strbuf-to-str out)
+      (let* ((level (if ui (fx* 48 (fx/ (fx* x 5) w)) (fx/ (fx* x 192) w)))
+             (noise (if ui 0 (fxand (fxor (fx* x 17) (fx* band 11)) 31)))
+             (r (fx+ level noise))
+             (g (fx+ (fx* 8 band) (fxshr level 2)))
+             (b (fx+ 20 (fx/ (fx* level band) 28)))
+             ((rgb !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! out r) g) b)))
+        (png-row! w ch band ui (fx+ x 1)
+                  (if (fx= ch 4) (strbuf-push-byte! rgb (if (fx< x (fx/ w 4)) 176 255)) rgb)))))
+
+  ;; Compresses 24 bands into one zlib stream, carrying bits and Adler-32
+  ;; between blocks so even a 192 MB raster needs only one band of source bytes.
+  (def- png-bands! ((w i64) (h i64) (ch i64) (ui bool) (band i64)
+                    (pending i64) (bits i64) (adler i64) (out !strbuf)) -> str
+    (if (fx= band 24)
+      (cat (strbuf-to-str out) (be32 adler))
+      (let* ((rows (fx- (fx/ (fx* (fx+ band 1) h) 24) (fx/ (fx* band h) 24)))
+             (row (png-row! w ch band ui 0 (strbuf-push-byte! (strbuf-new (fx+ (fx* w ch) 1)) 0)))
+             (raw (repeat-row! row rows (strbuf-new (fx* rows (len row)))))
+             (blk (df/deflate-compress-chunk raw 1 (fx= band 23) pending bits)))
+        (png-bands! w h ch ui (fx+ band 1) (df/deflatechunk-pending-bits blk) (df/deflatechunk-pending-cnt blk)
+                    (adler32-combine adler (adler32-update 1 raw 0 (len raw)) (len raw)) (strbuf-push-str! out (df/deflatechunk-bytes blk))))))
+
+  ;; Generates the same PNG stream shape at both fixture scales.
+  (def make-png ((w i64) (h i64) (ch i64) (ui bool)) -> str
+    (cat (bytes-of '(137 80 78 71 13 10 26 10))
+         (png-chunk "IHDR" (cat (be32 w) (be32 h) (bytes-of '(8)) (bytes-byte (if (fx= ch 3) 2 6)) (bytes-of '(0 0 0))))
+         (png-chunk "IDAT" (png-bands! w h ch ui 0 0 0 1 (strbuf-push-str! (strbuf-new 4096) (bytes-of '(120 1)))))
+         (png-chunk "IEND" "")))
+
+  ;; Emits a simple VP8L tree with one literal at this symbol.
+  (def- vp8l-single ((bw wh/BitW) (symbol i64) (size i64)) -> wh/BitW
+    (wh/write-huff-tree bw (u8-vec-set (u8-vec-make size 0) symbol 1) size))
+
+  ;; Generates a valid two-color VP8L with a one-bit green literal per pixel.
+  ;; Direct emission covers 48 MP, above the common VP8L encoder's pixel cap.
+  (def vp8l-two-bands ((w i64) (h i64)) -> str
+    (let* ((header (wh/bitw-put (wl/vp8l-hdr-bw 256 w h 0) 0 3))
+           (green (u8-vec-set (u8-vec-set (u8-vec-make 280 0) 64 1) 192 1))
+           (g (wh/write-huff-tree header green 280))
+           (bw (vp8l-single (vp8l-single (vp8l-single (vp8l-single g 48 256) 96 256) 255 256) 0 40))
+           (prefix (wh/bitw-finish bw))
+           (first (fx/ (fx* w (fx/ (fx* h 3) 8)) 8))
+           (second (fx- (fx/ (fx* w h) 8) first))
+           (bits (fxand (wh/bitw-nb bw) 7))
+           (payload (if (fx= bits 0)
+                      (cat prefix (fill-bytes first 0) (fill-bytes second 255))
+                      (cat prefix (fill-bytes (fx- first 1) 0) (bytes-byte (fxand (fxshl 255 bits) 255))
+                           (fill-bytes (fx- second 1) 255) (bytes-byte (fx- (fxshl 1 bits) 1))))))
+      (wl/riff payload (len payload) (fxand (len payload) 1))))
+
+  ;; The full-color VP8L source is also the exact reference for this lossless stream.
+  (def vp8l-source! ((i i64) (split i64) (n i64) (out !u8-vec)) -> u8-vec
+    (if (fx= i n) out
+      (let* (((a !u8-vec) (u8-vec-set out i 48))
+             ((b !u8-vec) (u8-vec-set a (fx+ i 1) (if (fx< i split) 64 192)))
+             ((c !u8-vec) (u8-vec-set b (fx+ i 2) 96)))
+        (vp8l-source! (fx+ i 4) split n c))))
+)
