@@ -471,6 +471,413 @@
            nil))
         (t nil)))))
 
+;; Returns the end index of the register, label or capture-name word at i. Only a leading "%" belongs to the word.
+(def- pt-word-end ((s str) (i i64)) -> i64
+  (if (and (fx< i (len s)) (fx= (byte s i) 37))
+    (pt-name-end s (fx+ i 1))
+    (pt-name-end s i)))
+
+;; Skips letters, digits and underscores from i.
+(def- pt-name-end ((s str) (i i64)) -> i64
+  (if (fx>= i (len s))
+    i
+    (let ((b (byte s i)))
+      (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (fx= b 95))
+        (pt-name-end s (fx+ i 1))
+        i))))
+
+;; Looks up a capture name (by-reg nil) or an already captured register (by-reg t) in env.
+(def- pt-lookup ((env (list any)) (k str) (by-reg bool)) -> any
+  (cond ((null env) nil)
+        ((equal (if by-reg (cdr (car env)) (car (car env))) k) (car env))
+        (t (pt-lookup (cdr env) k by-reg))))
+
+;; Decides whether capture k may hold word v: ?L names take labels, all others take registers except "%t" temporaries.
+(def- pt-word-ok? ((k str) (v str)) -> bool
+  (if (s/starts-with k "L")
+    (s/starts-with v "L_")
+    (and (fx> (len v) 1) (s/starts-with v "%") (not (s/starts-with v "%t")))))
+
+;; Binds capture k to word v, or returns nil. Two captures never share a word, so aliased roles fail.
+(def- pt-bind ((env (list any)) (k str) (v str)) -> (list any)
+  (let ((hit (pt-lookup env k nil)))
+    (cond ((not (pt-word-ok? k v)) nil)
+          ((not (null hit)) (if (equal (cdr hit) v) env nil))
+          ((null (pt-lookup env v t)) (cons (cons k v) env))
+          (t nil))))
+
+;; Matches one whole PTX line against pattern p, where ?name captures a word. Returns the extended env or nil.
+(def- pt-line ((p str) (i i64) (ln str) (j i64) (env (list any))) -> (list any)
+  (cond
+    ((null env) nil)
+    ((fx>= i (len p)) (if (fx= j (len ln)) env nil))
+    ((fx>= j (len ln)) nil)
+    ((fx= (byte p i) 63)
+     (let ((pe (pt-word-end p (fx+ i 1))) (le (pt-word-end ln j)))
+       (pt-line p pe ln le (pt-bind env (sub p (fx+ i 1) pe) (sub ln j le)))))
+    ((fx= (byte p i) (byte ln j)) (pt-line p (fx+ i 1) ln (fx+ j 1) env))
+    (t nil)))
+
+;; Matches consecutive patterns against consecutive lines. Returns (env . remaining lines) or nil.
+(def- pt-seq ((ps (list str)) (ls (list str)) (env (list any))) -> any
+  (cond ((null env) nil)
+        ((null ps) (cons env ls))
+        ((null ls) nil)
+        (t (pt-seq (cdr ps) (cdr ls) (pt-line (car ps) 0 (car ls) 0 env)))))
+
+;; Finds the first place where every pattern matches without a gap.
+(def- pt-find ((ps (list str)) (ls (list str)) (env (list any))) -> any
+  (if (null ls)
+    nil
+    (let ((r (pt-seq ps ls env)))
+      (if (null r) (pt-find ps (cdr ls) env) r))))
+
+;; Finds the pattern blocks in order. Other code may stand between two blocks, but not inside one.
+(def- pt-blocks ((bs (list str)) (ls (list str)) (env (list any))) -> (list any)
+  (if (null bs)
+    env
+    (let ((r (pt-find (s/split-lines (car bs)) ls env)))
+      (if (null r) nil (pt-blocks (cdr bs) (cdr r) (car r))))))
+
+;; Replaces each ?name in pattern text p with its captured register or label.
+(def- pt-subst ((env (list any)) (p str) (i i64) (sb !strbuf)) -> str
+  (let ((q (string-find p "?" i)))
+    (if (fx< q 0)
+      (strbuf-to-str (strbuf-push-str! sb (sub p i (len p))))
+      (let ((e (pt-word-end p (fx+ q 1))))
+        (pt-subst env p e
+          (strbuf-push-str! (strbuf-push-str! sb (sub p i q))
+                            (cdr (pt-lookup env (sub p (fx+ q 1) e) nil))))))))
+
+;; Adds destination operands to acc. "_" discards the result, and anything but a plain register becomes "?".
+(def- pt-dest-toks ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs)
+    acc
+    (let ((x (s/trim (car xs))))
+      (pt-dest-toks (cdr xs)
+        (cond ((equal x "_") acc)
+              ((and (fx> (len x) 1) (s/starts-with x "%") (fx= (pt-word-end x 0) (len x))) (cons x acc))
+              (t (cons "?" acc)))))))
+
+;; Returns the end index of the opcode (as in max.NaN.f32) that starts at i.
+(def- pt-op-end ((s str) (i i64)) -> i64
+  (if (fx>= i (len s))
+    i
+    (let ((b (byte s i)))
+      (if (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 46) (fx<= b 58) (not (fx= b 47)))
+              (fx= b 95))
+        (pt-op-end s (fx+ i 1))
+        i))))
+
+;; Adds the registers that operands rest of opcode op write: "a", "a|b" or "{a, b}". Unknown forms add "?".
+(def- pt-operand-dests ((op str) (rest str) (acc (list str))) -> (list str)
+  (let* ((b (byte rest 0))
+         (c (string-find rest "," 0))
+         (k (string-find rest "}" 0)))
+    (cond
+      ((or (fx= b 91) (and (fx>= b 48) (fx<= b 57))) acc)
+      ((and (equal op "bra") (s/starts-with rest "L_") (fx= (pt-word-end rest 0) (len rest))) acc)
+      ((and (or (fx= b 37) (fx= b 95)) (fx> c 0)) (pt-dest-toks (s/split-str (sub rest 0 c) "|") acc))
+      ((and (fx= b 123) (fx> k 0) (s/starts-with (s/trim (sub rest (fx+ k 1) (len rest))) ","))
+       (pt-dest-toks (s/split-str (sub rest 1 k) ",") acc))
+      (t (cons "?" acc)))))
+
+;; Adds the registers that one statement (without its ";") writes. A statement that it cannot read adds "?".
+(def- pt-stmt-dests ((st0 str) (acc (list str))) -> (list str)
+  (let* ((st (s/trim st0))
+         (n (len st))
+         (g (cond ((s/starts-with st "@!%") (pt-word-end st 2)) ((s/starts-with st "@%") (pt-word-end st 1)) (t 0)))
+         (e (pt-op-end st 0)))
+    (cond
+      ((or (fx= n 0) (s/starts-with st ".")) acc)
+      ((and (fx> g 0) (fx< g n) (fx<= (byte st g) 32)) (pt-stmt-dests (sub st g n) acc))
+      ((fx= e 0) (cons "?" acc))
+      ((fx= e n) acc)
+      ((fx> (byte st e) 32) (cons "?" acc))
+      (t (pt-operand-dests (sub st 0 e) (s/trim (sub st e n)) acc)))))
+
+;; Adds the registers that one line's ";"-separated pieces write. The text after the last ";" must be blank, a label,
+;; a brace or part of the entry header.
+(def- pt-pieces-dests ((ps (list str)) (acc (list str))) -> (list str)
+  (if (null (cdr ps))
+    (let* ((x (s/trim (car ps))) (e (pt-word-end x 0)))
+      (if (or (equal x "") (equal x "{") (equal x "}") (equal x ")") (s/starts-with x ".")
+              (and (s/starts-with x "L_") (equal (sub x e (len x)) ":")))
+        acc
+        (cons "?" acc)))
+    (pt-pieces-dests (cdr ps) (pt-stmt-dests (car ps) acc))))
+
+;; Lists every register that PTX lines ls write, once per write.
+(def- pt-dests ((ls (list str)) (acc (list str))) -> (list str)
+  (if (null ls) acc (pt-dests (cdr ls) (pt-pieces-dests (s/split-str (car ls) ";") acc))))
+
+;; Counts the writes of register reg in destination list ds. A statement form that it cannot parse ("?") counts for every
+;; register. An unknown opcode in a known form does not.
+(def- pt-writes ((ds (list str)) (reg str) (acc i64)) -> i64
+  (if (null ds)
+    acc
+    (pt-writes (cdr ds) reg (if (or (equal (car ds) reg) (equal (car ds) "?")) (fx+ acc 1) acc))))
+
+;; Verifies that each captured register is written as often as (name count) in multi says, or once if not listed.
+(def- pt-writes-ok? ((env (list any)) (ds (list str)) (multi (list any))) -> bool
+  (if (null env)
+    t
+    (let* ((k (car (car env)))
+           (m (assoc k multi))
+           (want (if (null m) 1 (nth 1 m))))
+      (if (or (equal k "") (s/starts-with k "L") (fx= (pt-writes ds (cdr (car env)) 0) want))
+        (pt-writes-ok? (cdr env) ds multi)
+        nil))))
+
+;; Counts the whole-word occurrences of label w in PTX text s from i.
+(def- pt-uses ((s str) (w str) (i i64) (acc i64)) -> i64
+  (let ((j (string-find s w i)))
+    (if (fx< j 0)
+      acc
+      (let ((e (pt-word-end s j)))
+        (pt-uses s w e (if (fx= e (fx+ j (len w))) (fx+ acc 1) acc))))))
+
+;; Verifies that each captured label occurs twice in the whole kernel: its definition and the one matched branch.
+(def- pt-labels-ok? ((env (list any)) (body str)) -> bool
+  (cond ((null env) t)
+        ((and (s/starts-with (car (car env)) "L") (not (fx= (pt-uses body (cdr (car env)) 0 0) 2))) nil)
+        (t (pt-labels-ok? (cdr env) body))))
+
+;; Verifies that no extra branch or return leaves or restarts the tile loop. Over the whole kernel there are 5 returns
+;; (4 argument checks and the end), no exit, and one branch per label. Counts opcodes without ";" to include suffixes.
+(def- pt-flow-ok? ((env (list any)) (body str)) -> bool
+  (and (fx= (count-occ body "ret" 0 0) 5)
+       (fx= (count-occ body "exit" 0 0) 0)
+       (fx= (count-occ body "bra" 0 0) (count-occ body ":\n" 0 0))
+       (pt-labels-ok? env body)))
+
+;; Verifies the write counter on each destination form, and the words that captures refuse.
+(def- check-pt-helpers! () -> bool
+  (let ((w (lambda ((ln str)) (pt-writes (pt-dests (list ln) nil) "%v1" 0))) (e0 '(("" . ""))))
+    (checks!
+      ("PTX write counter sees guarded, indented, second-statement, pair and list destinations"
+       (and (fx= (w "mov.u32 %v1, %t0;") 1) (fx= (w "@!%p0 mov.u32 %v1, 0;") 1) (fx= (w " \tmov.u32\t%v1, 0;") 1)
+            (fx= (w "mov.u32 %t0, 0; mov.u32 %v1, 0;") 1) (fx= (w "setp.eq.u32 %v1|%p1, %t0, 0;") 1)
+            (fx= (w "setp.eq.u32 _|%v1, %t0, 0;") 1) (fx= (w "mov.b64 {%t0, %v1}, %q0;") 1)))
+      ("PTX write counter ignores reads, addresses, labels and declarations"
+       (and (fx= (w "mov.u32 %t0, %v1;") 0) (fx= (w "mov.u32 %v11, 0;") 0) (fx= (w "st.shared.u32 [%v1], %t0;") 0)
+            (fx= (w "@%v1 bra L_1;") 0) (fx= (w "L_1:") 0) (fx= (w ".reg .u32 %v1;") 0) (fx= (w "ret;") 0)))
+      ("PTX write counter fails closed on statements that it cannot read"
+       (and (fx= (w "call (%v1), f;") 1) (fx= (w "L_1: mov.u32 %v1, 0;") 1) (fx= (w "mov.u32 %v1") 1)
+            (fx= (w "mov.u32 %v1.x, 0;") 1) (fx= (w "{ mov.u32 %v1, 0; }") 1) (fx= (w "mov.u32 %t0, 0; // x") 1)))
+      ("PTX captures refuse literals, temporaries, wrong kinds and aliases"
+       (and (null (pt-bind e0 "t0" "0")) (null (pt-bind e0 "t0" "%")) (null (pt-bind e0 "t0" "%tp0"))
+            (null (pt-bind e0 "sm" "%tru0")) (null (pt-bind e0 "tile" "%trdu0")) (null (pt-bind e0 "t0" "L_1"))
+            (null (pt-bind e0 "La" "%v1")) (null (pt-bind '(("a" . "%v1")) "b" "%v1"))
+            (not (null (pt-bind e0 "t0" "%v1"))) (not (null (pt-bind e0 "La" "L_1"))))))))
+
+;; Builds the patterns for each 64-column slab of one load, from column col on.
+(def- pt-tma-slabs ((sl i64) (n i64) (off i64) (slab i64) (col i64) (mb str) (src str) (acc str)) -> str
+  (if (fx>= sl n)
+    acc
+    (pt-tma-slabs (fx+ sl 1) n off slab col mb src
+      (cat acc "add.u32 %tru0, ?sm, " (str (fx+ off (fx* sl slab))) ";\nmov.u32 %tru1, " (str (fx+ col (fx* sl 64)))
+           ";\ncp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%tru0], [" src "}], [" mb "];\n"))))
+
+;; Builds the patterns for one thread-0 load: arm the barrier for every byte, then load every slab. src is
+;; "map, {%tru1, head, row".
+(def- pt-tma ((skip str) (tot i64) (off i64) (slab i64) (col i64) (mb str) (src str)) -> str
+  (cat "@!?t0 bra " skip ";\nmov.u32 %tru0, " (str tot) ";\nmbarrier.arrive.expect_tx.shared::cta.b64 _, [" mb
+       "], %tru0;\n" (pt-tma-slabs 0 (fx/ tot slab) off slab col mb src "") skip ":\n"))
+
+;; Builds the patterns for one barrier wait: spin on the barrier, then flip its phase.
+(def- pt-wait ((lbl str) (mb str) (ph str)) -> str
+  (cat lbl ":\nmbarrier.try_wait.parity.shared::cta.b64 %tp0, [" mb "], " ph ", 10000000;\n@!%tp0 bra " lbl
+       ";\nxor.b32 %tru0, " ph ", 1;\nmov.u32 " ph ", %tru0;\n"))
+
+;; Builds the text "%ra_s_0,...,%ra_s_31" of the QK score registers.
+(def- pt-score-regs ((i i64) (acc str)) -> str
+  (if (fx>= i 32) acc (pt-score-regs (fx+ i 1) (cat acc (if (fx= i 0) "%ra_s_" ",%ra_s_") (str i)))))
+
+;; Builds the patterns for the QK WGMMAs: per MMAs in each of n slabs, each on the next Q and K columns.
+(def- pt-qk ((i i64) (n i64) (per i64) (regs str) (acc str)) -> str
+  (if (fx>= i (fx* n per))
+    acc
+    (let ((off (str (fx+ (fx* (fx/ i per) (fx* per 128)) (fx* 2 (fxmod i per))))))
+      (pt-qk (fx+ i 1) n per regs
+        (cat acc "add.u64 %trdu0, ?dq, " off ";\nadd.u64 %trdu1, ?dk, " off ";\nwgmma.mma_async.sync.aligned.m64n64k"
+             (if (fx= per 4) "16.f32.bf16.bf16 {" "32.f32.e4m3.e4m3 {") regs "}, %trdu0, %trdu1, " (if (fx= i 0) "0" "1")
+             (if (fx= per 4) ", 1, 1, 0, 0;\n" ", 1, 1;\n"))))))
+
+;; Builds the pattern blocks that define the tensor maps, thread-0 guard, shared base, descriptors, barriers, load
+;; coordinates and tile count.
+(def- pt-setup-blocks ((k0-off i64) (fp8 bool)) -> (list str)
+  (let ((tmap (lambda ((p str) (r str)) (cat "mov.u64 %trdu0, " p ";\ncvta.param.u64 %trdu1, %trdu0;\nmov.u64 " r ", %trdu1;\n")))
+        (mbar (lambda ((off str) (r str)) (cat "add.u32 %tru0, ?mbq, " off ";\nmov.u32 " r ", %tru0;\n")))
+        (init (lambda ((r str)) (cat "mov.u32 %tru0, 1;\nmbarrier.init.shared::cta.b64 [" r "], %tru0;\n")))
+        (kd (fx/ k0-off 16)))
+    (list
+      (cat (tmap "p_tmap_q" "?tmq") (tmap "p_tmap_k" "?tmk") (tmap "p_tmap_v" "?tmv"))
+      "mov.u32 %tru0, %tid.x;\nmov.u32 ?tid, %tru0;"
+      (cat "setp.eq.u32 %tp0, ?tid, 0;\nor.pred ?t0, %tp0, %tp0;\nmov.u64 %trdu0, dyn_smem;\ncvt.u32.u64 %tru0, %trdu0;\n"
+           "add.u32 %tru1, %tru0, 1023;\nand.b32 %tru2, %tru1, 4294966272;\nmov.u32 ?sm, %tru2;")
+      (cat "shr.b32 %tru0, ?sm, 4;\ncvt.u64.u32 %trdu0, %tru0;\nshl.b64 %trdu1, " (if fp8 "2147483680" "1073741888")
+           ", 32;\nor.b64 %trdu2, %trdu1, 65536;\nor.b64 %trdu3, %trdu0, %trdu2;\nmov.u64 ?dq, %trdu3;\n"
+           "add.u64 %trdu0, ?dq, " (str kd) ";\nmov.u64 ?dk0, %trdu0;\nadd.u64 %trdu0, ?dq, " (str (fx* 2 kd))
+           ";\nmov.u64 ?dk1, %trdu0;\nmov.u64 ?dk, ?dk0;\nmov.u64 %trdu0, mbar;\ncvt.u32.u64 %tru0, %trdu0;\n"
+           "mov.u32 ?mbq, %tru0;\n" (mbar "8" "?mbk0") (mbar "16" "?mbk1") (mbar "24" "?mbv")
+           "@!?t0 bra ?Linit;\n" (init "?mbq") (init "?mbk0") (init "?mbk1") (init "?mbv")
+           "?Linit:\nfence.mbarrier_init.release.cluster;\nbar.sync 0;\ncvt.u32.u64 %tru0, ?hq64;\nmov.u32 ?hq, %tru0;\n"
+           "cvt.u32.u64 %tru0, ?hkv64;\nmov.u32 ?hkv, %tru0;\nadd.u64 %trdu0, ?qs, ?qy;\ncvt.u32.u64 %tru0, %trdu0;\n"
+           "mov.u32 ?qrow, %tru0;\nmov.u64 ?kn, ?nk;\n@!?causal bra ?Ln;\nadd.u64 %trdu0, ?qy, 64;\n"
+           "add.u64 %trdu1, %trdu0, ?nk;\nmov.u64 ?kend, %trdu1;\nsetp.le.u64 %tp0, ?kend, ?nq;\n"
+           "sub.u64 %trdu0, ?kend, ?nq;\nmin.u64 %trdu1, ?nk, %trdu0;\nselp.u64 %trdu2, 0, %trdu1, %tp0;\n"
+           "mov.u64 ?kn, %trdu2;\n?Ln:\nadd.u64 %trdu0, ?kn, 63;\nshr.b64 %trdu1, %trdu0, 6;\nmov.u64 ?ntiles, %trdu1;"))))
+
+;; Builds one gap-free pattern block from the Q and tile 0 K loads through the stage select, the BF16 V load and the
+;; QK wait to the end of the next tile's prefetch.
+(def- pt-loop-block ((k0-off i64) (slab i64) (fp8 bool)) -> str
+  (let ((k-src "?tmk, {%tru1, ?hkv, "))
+    (cat "setp.ne.u64 %tp0, ?ntiles, 0;\n@!%tp0 bra ?Lnone;\n" (pt-tma "?Lq" k0-off 0 slab 0 "?mbq" "?tmq, {%tru1, ?hq, ?qrow")
+         "cvt.u32.u64 %tru0, ?ks;\nmov.u32 ?row0, %tru0;\n" (pt-tma "?La" k0-off k0-off slab 0 "?mbk0" (cat k-src "?row0"))
+         "mov.u32 %tru0, 0;\n?Lb:\nmbarrier.try_wait.parity.shared::cta.b64 %tp0, [?mbq], %tru0, 10000000;\n"
+         "@!%tp0 bra ?Lb;\nmov.u32 ?phk0, 0;\nmov.u32 ?phk1, 0;\nmov.u32 ?phv, 0;\nmov.u64 ?tile, 0;\n?Lhead:\n"
+         "setp.lt.u64 %tp0, ?tile, ?ntiles;\n@!%tp0 bra ?Lexit;\nshl.b64 %trdu0, ?tile, 6;\nmov.u64 ?k0, %trdu0;\n"
+         "add.u64 %trdu0, ?ks, ?k0;\ncvt.u32.u64 %tru0, %trdu0;\nmov.u32 ?row, %tru0;\n"
+         "and.b64 %trdu0, ?tile, 1;\nsetp.ne.u64 %tp0, %trdu0, 0;\nor.pred ?stg, %tp0, %tp0;\n@!?stg bra ?Lc;\n"
+         (pt-wait "?Ld" "?mbk1" "?phk1") "mov.u64 ?dk, ?dk1;\nbra ?Le;\n?Lc:\n"
+         (pt-wait "?Lf" "?mbk0" "?phk0") "mov.u64 ?dk, ?dk0;\n?Le:\n"
+         (if fp8 "" (pt-tma "?Lv" k0-off (fx* 3 k0-off) slab 0 "?mbv" "?tmv, {%tru1, ?hkv, ?row"))
+         "wgmma.fence.sync.aligned;\n" (pt-qk 0 (fx/ k0-off slab) (if fp8 2 4) (pt-score-regs 0 "") "")
+         "wgmma.commit_group.sync.aligned;\nwgmma.wait_group.sync.aligned 0;\nadd.u64 %trdu0, ?tile, 1;\n"
+         "mov.u64 ?k1, %trdu0;\nsetp.lt.u64 %tp0, ?k1, ?ntiles;\n@!%tp0 bra ?Lg;\nshl.b64 %trdu0, ?k1, 6;\n"
+         "add.u64 %trdu1, ?ks, %trdu0;\ncvt.u32.u64 %tru0, %trdu1;\nmov.u32 ?row1, %tru0;\n@!?stg bra ?Lh;\n"
+         (pt-tma "?Li" k0-off k0-off slab 0 "?mbk0" (cat k-src "?row1")) "bra ?Lj;\n?Lh:\n"
+         (pt-tma "?Lk" k0-off (fx* 2 k0-off) slab 0 "?mbk1" (cat k-src "?row1")) "?Lj:\n?Lg:")))
+
+;; Builds the patterns for the base addresses of one FP8 V transpose: from the staging buffer into slab sl of V.
+(def- pt-transpose ((sl i64) (k0-off i64)) -> str
+  (cat "add.u32 %tru0, ?sm, " (str (fx+ (fx* 3 k0-off) (fx* sl 4096)))
+       ";\nshl.b32 %tru1, ?col, 6;\nadd.u32 %tru2, %tru0, %tru1;\nmov.u32 ?vdst, %tru2;\nadd.u32 %tru0, ?sm, "
+       (str (fx* 4 k0-off)) ";\nadd.u32 %tru1, %tru0, ?col;\nmov.u32 ?vsrc, %tru1;"))
+
+;; Builds the V wait of a BF16 tile, or the load, wait and transpose bases of each FP8 V slab, then the tile end.
+(def- pt-tail-blocks ((sl i64) (n i64) (k0-off i64) (fp8 bool)) -> (list str)
+  (cond
+    ((fx>= sl n)
+     (list (cat "wgmma.commit_group.sync.aligned;\nwgmma.wait_group.sync.aligned 0;\nbar.sync 0;\n"
+                (if fp8 "fence.proxy.async.shared::cta;\nbar.sync 0;\n" "")
+                "add.u64 %trdu0, ?tile, 1;\nmov.u64 ?tile, %trdu0;\nbra ?Lhead;\n?Lexit:\n?Lnone:")))
+    (fp8
+     (cons (cat (if (fx= sl 0) "" "wgmma.wait_group.sync.aligned 0;\nbar.sync 0;\nfence.proxy.async.shared::cta;\n")
+                (pt-tma (cat "?Lv" (str sl)) 4096 (fx* 4 k0-off) 4096 (fx* 64 sl) "?mbv" "?tmv, {%tru1, ?hkv, ?row")
+                (pt-wait (cat "?Lw" (str sl)) "?mbv" "?phv"))
+           (cons (pt-transpose sl k0-off) (pt-tail-blocks (fx+ sl 1) n k0-off fp8))))
+    (t (cons (pt-wait "?Lw" "?mbv" "?phv") (pt-tail-blocks n n k0-off fp8)))))
+
+;; Matches every pattern block of one decoded entry and its number of loads, barrier arms and waits. Returns the
+;; register env or nil. Does not see extra register writes, branches or returns between the blocks.
+(def- match-attn-k-blocks ((body str) (k0-off i64) (slab i64)) -> (list any)
+  (let* ((fp8 (fx= slab 4096))
+         (n (fx/ k0-off slab))
+         (nv (if fp8 n 1)))
+    (if (and (fx= (count-occ body "cp.async." 0 0) (fx* 5 n))
+             (fx= (count-occ body "mbarrier.arrive." 0 0) (fx+ 4 nv))
+             (fx= (count-occ body "mbarrier.try_wait." 0 0) (fx+ 3 nv)))
+      (pt-blocks (append (pt-setup-blocks k0-off fp8) (cons (pt-loop-block k0-off slab fp8) (pt-tail-blocks 0 n k0-off fp8)))
+                 (s/split-lines body) '(("" . "")))
+      nil)))
+
+;; Matches the K double-buffer protocol of one decoded entry and returns its register env, or nil. Tile n waits on
+;; stage n&1 and prefetches row n+1 into the other one. Every captured register has its expected number of writes, and
+;; the kernel has no extra branch, return or exit.
+;; Captured registers may be renumbered, but "%t" temporaries, "%ra_s_" scores and instruction order are literal text.
+;; Row bases, row counts, heads and the causal flag have only their writes counted. The PV WGMMAs are not matched.
+(def- match-attn-k-stages ((body str) (k0-off i64) (slab i64)) -> (list any)
+  (let ((env (match-attn-k-blocks body k0-off slab))
+        (nv (if (fx= slab 4096) (fx/ k0-off slab) 1)))
+    (if (and (not (null env))
+             (pt-flow-ok? env body)
+             (pt-writes-ok? env (pt-dests (s/split-lines body) nil)
+               (list '("dk" 3) '("kn" 2) '("phk0" 2) '("phk1" 2) (list "phv" (fx+ 1 nv)) '("tile" 2)
+                     (list "col" nv) (list "vdst" nv) (list "vsrc" nv) '("ks" 3) '("nk" 3) '("qs" 3) '("nq" 3))))
+      env
+      nil)))
+
+;; Breaks a real emitted kernel one (label old new) rule at a time. Each rule must change the PTX and be rejected.
+;; With writes-only, the blocks must still match, so that only the write, branch and return counts can reject it.
+(def- check-k-stage-mutants! ((nm str) (body str) (k0-off i64) (slab i64) (env (list any)) (writes-only bool) (rules (list any))) -> bool
+  (if (null rules)
+    t
+    (let* ((r (car rules))
+           (bad (s/replace-all body (pt-subst env (nth 1 r) 0 (strbuf-new 128)) (pt-subst env (nth 2 r) 0 (strbuf-new 128)))))
+      (check! (cat nm ": K stage mutant not applied: " (nth 0 r)) (not (equal bad body)))
+      (check! (cat nm ": K stage mutant accepted: " (nth 0 r)) (null (match-attn-k-stages bad k0-off slab)))
+      (check! (cat nm ": K stage mutant does not isolate the counts: " (nth 0 r))
+              (or (not writes-only) (not (null (match-attn-k-blocks bad k0-off slab)))))
+      (check-k-stage-mutants! nm body k0-off slab env writes-only (cdr rules)))))
+
+;; Lists the (label old new) faults that the pattern blocks reject.
+(def- k-stage-block-faults ((k0-off i64) (fp8 bool)) -> (list any)
+  (let ((v-dst (lambda ((off i64)) (cat "add.u32 %tru0, ?sm, " (str off) ";\nmov.u32 %tru1, 0;\ncp.async."))))
+    (append
+      (cons (list "V load lands on K stage 0" (v-dst (fx* (if fp8 4 3) k0-off)) (v-dst k0-off))
+            (if fp8
+              (list (list "first V transpose lands on K stage 0" (cat "add.u32 %tru0, ?sm, " (str (fx* 3 k0-off)) ";")
+                          (cat "add.u32 %tru0, ?sm, " (str k0-off) ";")))
+              nil))
+      '(("prefetch overwrites the active stage" "@!?stg bra ?Lh;" "@?stg bra ?Lh;")
+        ("inverted stage select" "setp.ne.u64 %tp0, %trdu0, 0;\nor.pred ?stg," "setp.eq.u64 %tp0, %trdu0, 0;\nor.pred ?stg,")
+        ("stage from the wrong tile bit" "and.b64 %trdu0, ?tile, 1;" "and.b64 %trdu0, ?tile, 2;")
+        ("stage changed before prefetch" "add.u64 %trdu0, ?tile, 1;\nmov.u64 ?k1," "not.pred ?stg, ?stg;\nadd.u64 %trdu0, ?tile, 1;\nmov.u64 ?k1,")
+        ("stage changed after its select" "@!?stg bra ?Lc;" "@!?stg bra ?Lc;\n@%tp0 not.pred ?stg, ?stg;")
+        ("stage 0 phase never flips" "xor.b32 %tru0, ?phk0, 1;" "xor.b32 %tru0, ?phk0, 0;")
+        ("stage 1 phase never flips" "xor.b32 %tru0, ?phk1, 1;" "xor.b32 %tru0, ?phk1, 0;")
+        ("stages share a phase" "?phk1" "?phk0")
+        ("prefetch repeats the current row" "shl.b64 %trdu0, ?k1, 6;" "shl.b64 %trdu0, ?tile, 6;")
+        ("prefetch past the last tile" "setp.lt.u64 %tp0, ?k1, ?ntiles;" "setp.le.u64 %tp0, ?k1, ?ntiles;")
+        ("first load arms the wrong stage" "?row0}], [?mbk0];" "?row0}], [?mbk1];")
+        ("no QK wait" "wgmma.wait_group.sync.aligned 0;\nadd.u64 %trdu0, ?tile, 1;\nmov.u64 ?k1," "add.u64 %trdu0, ?tile, 1;\nmov.u64 ?k1,")
+        ("no bar.sync between tiles" "bar.sync 0;\nadd.u64 %trdu0, ?tile, 1;" "add.u64 %trdu0, ?tile, 1;")
+        ("tile step keeps one stage" "add.u64 %trdu0, ?tile, 1;\nmov.u64 ?tile," "add.u64 %trdu0, ?tile, 2;\nmov.u64 ?tile,")
+        ("every tile reads K stage 0" "?Le:\n" "?Le:\nmov.u64 ?dk, ?dk0;\n")
+        ("32 threads issue each load" "setp.eq.u32 %tp0, ?tid, 0;" "setp.lt.u32 %tp0, ?tid, 32;")
+        ("partial last tile dropped" "add.u64 %trdu0, ?kn, 63;" "add.u64 %trdu0, ?kn, 0;")
+        ("K loads use the V map" "mov.u64 %trdu0, p_tmap_k;" "mov.u64 %trdu0, p_tmap_v;")
+        ("K stage descriptors are equal" "mov.u64 ?dk1, %trdu0;" "mov.u64 ?dk1, ?dk0;")
+        ("K stages share a barrier" "add.u32 %tru0, ?mbq, 16;" "add.u32 %tru0, ?mbq, 8;")
+        ("guard is a temporary" "?t0" "%tp4")
+        ("extra load after the prefetch" "?Lg:\n"
+         "?Lg:\ncp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes [?sm], [?tmk, {%tru1, ?hkv, ?row1}], [?mbk0];\n")))))
+
+;; Lists the (label old new) faults in the unmatched code between the prefetch and the V wait, one per destination form,
+;; and the branches and returns that leave the tile loop there. Only the counts reject them.
+(def- k-stage-write-faults () -> (list any)
+  '(("stage 0 phase flips twice" "?Lg:\n" "?Lg:\nxor.b32 ?phk0, ?phk0, 1;\n")
+    ("indented second statement resets a phase" "?Lg:\n" "?Lg:\n \tmov.u32 %tru0, 0; mov.u32 ?phk1, 0;\n")
+    ("guarded write moves the K base row" "?Lg:\n" "?Lg:\n@!?stg add.u64 ?ks, ?ks, 64;\n")
+    ("second predicate replaces the thread-0 guard" "?Lg:\n" "?Lg:\nsetp.eq.u32 %tp0|?t0, ?tid, 1;\n")
+    ("register pair replaces a barrier" "?Lg:\n" "?Lg:\nmov.b64 {%tru0, ?mbk1}, ?dk0;\n")
+    ("unreadable statement" "?Lg:\n" "?Lg:\ncall (?phk0), next_phase;\n")
+    ("branch out of the tile loop" "?Lg:\n" "?Lg:\nbra ?Lexit;\n")
+    ("branch to an unmatched label" "?Lg:\n" "?Lg:\nbra L_0;\n")
+    ("return from the tile loop" "?Lg:\n" "?Lg:\nret;\n")
+    ("exit from the tile loop" "?Lg:\n" "?Lg:\nexit;\n")))
+
+;; Verifies K stage alternation on each (name k0-off) one-warpgroup kernel, and the PTX mutants on one single-slab
+;; BF16 kernel and one three-slab FP8 kernel.
+(def- check-attn-k-stages! ((ents (list any)) (specs (list any))) -> bool
+  (if (null specs)
+    t
+    (let* ((nm (nth 0 (car specs)))
+           (k0-off (nth 1 (car specs)))
+           (slab (if (s/contains nm "_fwd_bf16_") 8192 4096))
+           (hit (pt-lookup ents nm nil))
+           (body (if (null hit) "" (cdr hit)))
+           (env (match-attn-k-stages body k0-off slab)))
+      (check! (cat nm ": K stages alternate, and prefetch targets the inactive stage's next row") (not (null env)))
+      (if (or (s/ends-with nm "_bf16_bf16_d64") (s/ends-with nm "_e4m3_e4m3_d192"))
+        (progn
+          (check-k-stage-mutants! nm body k0-off slab env nil (k-stage-block-faults k0-off (fx= slab 4096)))
+          (check-k-stage-mutants! nm body k0-off slab env t (k-stage-write-faults)))
+        t)
+      (check-attn-k-stages! ents (cdr specs)))))
+
 ;; Verifies GQA-8 TC decode reduce LSE lg2 is guarded on f_gl >u 0.0 (matches ns==1 sentinel).
 (def- check-gqa8-lse-pin! ((fah str)) -> bool
   (let* ((k0 (string-find fah ".visible .entry flash_decode_tc_gqa8_reduce_d128_bf16" 0))
@@ -517,6 +924,18 @@
                  (s/contains mul-ln (cat ", " add-dst ", 0f3F317218;"))
                  (s/contains selp-ln (cat ", " mul-dst ", 0fFF800000, " gtu-pred ";"))))))
 
+;; Names and stage-0 K offsets (one K stage in bytes) of the one-warpgroup sm_90a attention kernels.
+(def- sm90a-1wg-attns () -> (list any)
+  '(("alien_sm90a_jag_attn_fwd_bf16_bf16_d64"  8192)
+    ("alien_sm90a_jag_attn_fwd_bf16_bf16_d192" 24576)
+    ("alien_sm90a_jag_attn_fwd_bf16_bf16_d256" 32768)
+    ("alien_sm90a_jag_attn_fwd_e4m3_bf16_d64"  4096)
+    ("alien_sm90a_jag_attn_fwd_e4m3_bf16_d192" 12288)
+    ("alien_sm90a_jag_attn_fwd_e4m3_bf16_d256" 16384)
+    ("alien_sm90a_jag_attn_fwd_e4m3_e4m3_d64"  4096)
+    ("alien_sm90a_jag_attn_fwd_e4m3_e4m3_d192" 12288)
+    ("alien_sm90a_jag_attn_fwd_e4m3_e4m3_d256" 16384)))
+
 ;; Pins NaN propagation in every attention kernel's online softmax, ReLU NaN propagation & GELU large-negative
 ;; zero clamp in Grouped GEMM epilogues, persistent FA3 32-bit work-count overflow guards, and GQA-8 reduce LSE guard.
 (def- ptx-nan-pin! ((ptx-dir str)) -> bool (!io !fs-ro)
@@ -541,16 +960,9 @@
             (not (s/contains hdr "@%p0 max.f32 ")))))
     (check-gir-pin-mutants!)
     (check-k2-prefetch-mutants!)
-    (check-sm90a-gir-attns! hdr
-      '(("alien_sm90a_jag_attn_fwd_bf16_bf16_d64"  8192)
-        ("alien_sm90a_jag_attn_fwd_bf16_bf16_d192" 24576)
-        ("alien_sm90a_jag_attn_fwd_bf16_bf16_d256" 32768)
-        ("alien_sm90a_jag_attn_fwd_e4m3_bf16_d64"  4096)
-        ("alien_sm90a_jag_attn_fwd_e4m3_bf16_d192" 12288)
-        ("alien_sm90a_jag_attn_fwd_e4m3_bf16_d256" 16384)
-        ("alien_sm90a_jag_attn_fwd_e4m3_e4m3_d64"  4096)
-        ("alien_sm90a_jag_attn_fwd_e4m3_e4m3_d192" 12288)
-        ("alien_sm90a_jag_attn_fwd_e4m3_e4m3_d256" 16384)))
+    (check-sm90a-gir-attns! hdr (sm90a-1wg-attns))
+    (check-pt-helpers!)
+    (check-attn-k-stages! (split-ptx-entries (extract-c-ptx-arr hdr "RT_CUDA_SM90A_WGMMA_PTX[]") 0 nil) (sm90a-1wg-attns))
     (check-sm90a-gir-gemms! hdr
       '("alien_sm90a_grouped_gemm_bf16_bf16" "alien_sm90a_grouped_gemm_bf16_f32"
         "alien_sm90a_grouped_gemm_e4m3_bf16" "alien_sm90a_grouped_gemm_e4m3_f32"
