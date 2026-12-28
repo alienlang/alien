@@ -1,0 +1,181 @@
+;;; Binaural DSP: exact tap and L1 limits, pad/truncate, and partitioned spectra of sparse impulses.
+(import audio_rt.hrtf_synth :as hs)
+(import result :as r)
+(import media_show :as w)
+(import media_vectors :as ref)
+
+;; Supply sparse test taps in otherwise silent channels.
+(def- put-taps ((v !f64-vec) (points (list (pair i64 f64)))) -> !f64-vec
+  (if (null points)
+    v
+    (let ((p (car points))) (put-taps (f64-vec-set v (car p) (cdr p)) (cdr points)))))
+
+;; Construct an immutable sparse stereo input channel.
+(def- taps ((n i64) (points (list (pair i64 f64)))) -> f64-vec
+  (put-taps (f64-vec-make n 0.0) points))
+
+;; Keep the kernel at 48 kHz with one 128-tap partition to isolate input length and amplitude rules.
+(def- prepare ((left f64-vec) (right f64-vec) (rate i64)) -> (r/Result hs/PreparedHrir str)
+  (hs/validate-prepare-hrir left right rate 48000 1))
+
+;; Print both fitted lengths and the library's actual truncation flag.
+(def- shape ((h hs/PreparedHrir)) -> (list i64)
+  (list (f64-vec-len (hs/preparedhrir-left h)) (f64-vec-len (hs/preparedhrir-right h))
+    (if (hs/preparedhrir-truncated-p h) 1 0)))
+
+;; Check all 128 taps of the padded positive case exactly, including zero bits.
+(def- padded ((name str) (v f64-vec) (first f64) (i i64)) -> str
+  (if (fx= i (f64-vec-len v))
+    ""
+    (cat (w/check (cat name "[" (str i) "]") (f64->bits (f64-vec-ref v i))
+           (f64->bits (if (fx= i 0) first 0.0)))
+         (padded name v first (fx+ i 1)))))
+
+;; Check padding and the high tap-count and source-rate boundaries using zero input for the latter.
+(def- length-and-rate () -> str
+  (let* ((h (w/require-ok "hrtf.padded-shape" (prepare (taps 1 (list (cons 0 0.875))) (taps 1 (list (cons 0 -0.125))) 48000)))
+         (max-taps (taps 4096 nil)) (over-taps (taps 4097 nil)) (one (taps 1 nil)))
+    (cat (w/check "hrtf.padded-shape" (shape h) (list 128 128 0))
+         (padded "hrtf.padded-left" (hs/preparedhrir-left h) 0.875 0)
+         (padded "hrtf.padded-right" (hs/preparedhrir-right h) -0.125 0)
+         (w/check "hrtf.no-truncation-at-128"
+           (shape (w/require-ok "hrtf.no-truncation-at-128" (prepare (taps 128 nil) (taps 128 nil) 48000))) (list 128 128 0))
+         (w/check "hrtf.tap-count-exact"
+           (shape (w/require-ok "hrtf.tap-count-exact" (prepare max-taps max-taps 48000))) (list 128 128 1))
+         (w/refused "hrtf.tap-count-plus-one" (prepare over-taps over-taps 48000)
+           "audio_rt.hrtf_synth: HRIR tap count must match and lie in 1..4096")
+         (w/check "hrtf.source-rate-exact"
+           (shape (w/require-ok "hrtf.source-rate-exact" (prepare one one 192000))) (list 128 128 0))
+         (w/refused "hrtf.source-rate-plus-one" (prepare one one 192001)
+           "audio_rt.hrtf_synth: src-sr must lie in 8000..192000 Hz"))))
+
+;; Print all actual taps; independent references may omit the exact zero-padding tail.
+(def- check-taps ((name str) (v f64-vec) (expected (list f64)) (tol f64) (i i64)) -> str
+  (if (fx= i (f64-vec-len v))
+    ""
+    (let ((actual (f64-vec-ref v i)) (label (cat name "[" (str i) "]")))
+      (if (null expected)
+        (cat (w/check label (f64->bits actual) (f64->bits 0.0)) (check-taps name v nil tol (fx+ i 1)))
+        (cat (w/near label actual (car expected) tol) (check-taps name v (cdr expected) tol (fx+ i 1)))))))
+
+;; Exact caps on both ears, and one violated rule on just one ear at a time.
+(def- amplitude () -> str
+  (let* ((l (list 16.0 -16.0 16.0 -16.0 0.0)) (r (list -16.0 16.0 -16.0 16.0 0.0))
+         (left (taps 5 (list (cons 0 16.0) (cons 1 -16.0) (cons 2 16.0) (cons 3 -16.0))))
+         (right (taps 5 (list (cons 0 -16.0) (cons 1 16.0) (cons 2 -16.0) (cons 3 16.0))))
+         (h (w/require-ok "hrtf.caps-exact" (prepare left right 48000)))
+         (over-tap (taps 5 (list (cons 1 -17.0))))
+         (over-l1 (taps 5 (list (cons 0 16.0) (cons 1 -16.0) (cons 2 16.0) (cons 3 -16.0) (cons 4 1.0))))
+         (tap-msg "audio_rt.hrtf_synth: kernel-rate HRIR exceeds max |h[m]| <= 16.0")
+         (l1-msg "audio_rt.hrtf_synth: kernel-rate HRIR exceeds L1(h) <= 64.0"))
+    (cat (check-taps "hrtf.caps-exact-left" (hs/preparedhrir-left h) l 0.0 0)
+         (check-taps "hrtf.caps-exact-right" (hs/preparedhrir-right h) r 0.0 0)
+         (w/refused "hrtf.tap-cap-left" (prepare over-tap right 48000) tap-msg)
+         (w/refused "hrtf.tap-cap-right" (prepare left over-tap 48000) tap-msg)
+         (w/refused "hrtf.l1-cap-left" (prepare over-l1 right 48000) l1-msg)
+         (w/refused "hrtf.l1-cap-right" (prepare left over-l1 48000) l1-msg))))
+
+;; At the lower rate bound padding still succeeds; each invalid parameter is isolated.
+(def- admission () -> str
+  (let ((eight (taps 8 nil)) (nine (taps 9 nil)))
+    (cat (w/check "hrtf.source-8000" (shape (w/require-ok "hrtf.source-8000" (prepare eight eight 8000))) (list 128 128 0))
+         (w/refused "hrtf.source-7999" (prepare eight eight 7999)
+           "audio_rt.hrtf_synth: src-sr must lie in 8000..192000 Hz")
+         (w/refused "hrtf.target-40000" (hs/validate-prepare-hrir eight eight 48000 40000 1)
+           "audio_rt.hrtf_synth: dst-sr must be 44100 or 48000 Hz")
+         (w/refused "hrtf.eight-vs-nine" (prepare eight nine 48000)
+           "audio_rt.hrtf_synth: HRIR tap count must match and lie in 1..4096"))))
+
+;; Place each non-finite tap in the discarded tail, so only the pre-fit scan can reject it.
+(def- nonfinite () -> str
+  (let* ((finite (taps 129 (list (cons 0 0.5))))
+         (nan (taps 129 (list (cons 128 (f64/ 0.0 0.0)))))
+         (inf (taps 129 (list (cons 128 (f64/ 1.0 0.0)))))
+         (msg "audio_rt.hrtf_synth: non-finite HRIR tap"))
+    (cat (w/refused "hrtf.nan-left" (prepare nan finite 48000) msg)
+         (w/refused "hrtf.inf-left" (prepare inf finite 48000) msg)
+         (w/refused "hrtf.nan-right" (prepare finite nan 48000) msg)
+         (w/refused "hrtf.inf-right" (prepare finite inf 48000) msg))))
+
+;; Both ears distinguish keeping the prefix from keeping the tail of the 129-tap source.
+(def- truncation () -> str
+  (let* ((left (taps 129 (list (cons 0 0.5) (cons 127 -0.25) (cons 128 2.0))))
+         (right (taps 129 (list (cons 0 -0.75) (cons 127 0.125) (cons 128 -3.0))))
+         (h (w/require-ok "hrtf.truncation-at-129" (prepare left right 48000)))
+         (l (hs/preparedhrir-left h)) (r (hs/preparedhrir-right h)))
+    (cat (w/check "hrtf.truncation-at-129" (shape h) (list 128 128 1))
+         (w/check "hrtf.truncation-left-prefix" (list (f64->bits (f64-vec-ref l 0)) (f64->bits (f64-vec-ref l 127)))
+           (list (f64->bits 0.5) (f64->bits -0.25)))
+         (w/check "hrtf.truncation-right-prefix" (list (f64->bits (f64-vec-ref r 0)) (f64->bits (f64-vec-ref r 127)))
+           (list (f64->bits -0.75) (f64->bits 0.125))))))
+
+;; Compare two non-zero, non-proportional ears with the Python sinc model at each rate.
+(def- resampling ((name str) (src i64) (dst i64)) -> str
+  (let* ((left (taps 8 (list (cons 0 1.0) (cons 3 -0.25) (cons 7 0.125))))
+         (right (taps 8 (list (cons 1 -0.75) (cons 4 0.5) (cons 6 0.375))))
+         (prefix (cat "hrtf.resample-" name))
+         (h (w/require-ok prefix (hs/validate-prepare-hrir left right src dst 1))))
+    (cat (w/check (cat prefix "-shape") (shape h) (list 128 128 0))
+         (check-taps (cat prefix "-left") (hs/preparedhrir-left h) (ref/resample-reference name nil) 0.000000000001 0)
+         (check-taps (cat prefix "-right") (hs/preparedhrir-right h) (ref/resample-reference name t) 0.000000000001 0))))
+
+;; Test all four non-axis atan2 quadrants against Python libm.
+(def- quadrants () -> str
+  (let ((expected (ref/quadrant-reference)))
+    (cat (w/near "hrtf.atan2-q1" (hs/atan2-f64 3.0 2.0) (nth 0 expected) 0.00000002)
+         (w/near "hrtf.atan2-q2" (hs/atan2-f64 3.0 -2.0) (nth 1 expected) 0.00000002)
+         (w/near "hrtf.atan2-q3" (hs/atan2-f64 -3.0 -2.0) (nth 2 expected) 0.00000002)
+         (w/near "hrtf.atan2-q4" (hs/atan2-f64 -3.0 2.0) (nth 3 expected) 0.00000002))))
+
+;; Check the complete responses for a lateral and a raised, off-axis and distant source.
+(def- synthesis ((name str) (az f64) (el f64) (distance f64) (oblique bool)) -> str
+  (let ((pair (w/require-ok name (hs/synth-hrir az el distance 48000 128))))
+    (cat (w/check (cat name "-shape") (list (f64-vec-len (car pair)) (f64-vec-len (cdr pair))) (list 128 128))
+         (check-taps (cat name "-left") (car pair) (ref/synth-reference oblique nil) 0.00000025 0)
+         (check-taps (cat name "-right") (cdr pair) (ref/synth-reference oblique t) 0.00000025 0))))
+
+;; Each plane is 132 floats; sample its bin five and advance to the next plane or direction.
+(def- directional-bins ((bins (list f64)) (want (list f64)) (plane i64)) -> str
+  (if (null want)
+    ""
+    (cat (w/near (cat "hrtf.directional-atlas-plane[" (str plane) "]")
+           (nth (fx+ 5 (fx* plane 132)) bins) (car want) 0.0000004)
+         (directional-bins bins (cdr want) (fx+ plane 1)))))
+
+;; Compare distinct ordered directions with the independent DFT of their reference responses.
+(def- directional-atlas () -> str
+  (let* ((dirs (list (hs/make-hrirdir 90.0 0.0 0.5) (hs/make-hrirdir -50.0 67.0 1.75)))
+         (bins (w/require-ok "hrtf.directional-atlas-size" (hs/pack-hrtf-atlas-dirs dirs 48000 1))))
+    (cat (w/check "hrtf.directional-atlas-size" (length bins) 1056)
+         (directional-bins bins (ref/synth-atlas-reference) 0))))
+
+;; Decode the documented atlas axes (band, group of four bins, partition, lane).
+;; Bins beyond Nyquist are zero lanes. All other expected bins repeat every eight.
+(def- expected-bin ((periods (vec (vec f64))) (i i64)) -> f64
+  (let* ((band (fx/ i 264)) (offset (fxmod i 264)) (group (fx/ offset 8))
+         (part (fxmod (fx/ offset 4) 2)) (bin (fx+ (fx* group 4) (fxmod offset 4))))
+    (if (fx> bin 128) 0.0 (at (at periods (fx+ (fx* band 2) part)) (fxmod bin 8)))))
+
+;; Check each rounded bin against the analytic DFT, emitting every actual bit pattern.
+(def- spectrum ((bins (list f64)) (periods (vec (vec f64))) (i i64)) -> str
+  (if (null bins)
+    ""
+    (cat (w/near (cat "hrtf.atlas-bin[" (str i) "]") (car bins) (expected-bin periods i) 0.0000001)
+         (spectrum (cdr bins) periods (fx+ i 1)))))
+
+;; Stereo delays and gains distinguish channels, partitions, real/imaginary planes and padding.
+(def- atlas () -> str
+  (let* ((left (taps 256 (list (cons 0 1.0) (cons 160 -0.5))))
+         (right (taps 256 (list (cons 64 0.25) (cons 128 0.75))))
+         (packed (w/require-ok "hrtf.atlas-size" (hs/pack-hrtf-atlas-pairs (list (cons left right)) 48000 48000 2))))
+    (cat (w/check "hrtf.atlas-size" (length packed) 1056)
+         (spectrum packed (ref/hrtf-periods) 0)
+         (w/refused "hrtf.empty-atlas" (hs/pack-hrtf-atlas-pairs nil 48000 48000 2)
+           "audio_rt.hrtf_synth: atlas requires >= 1 direction"))))
+
+;; Finish only after the preparation and spectral oracles both agree.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (length-and-rate) (amplitude) (admission) (nonfinite) (truncation)
+              (resampling "up" 24000 48000) (resampling "down" 96000 48000) (resampling "44k1" 48000 44100)
+              (quadrants) (synthesis "hrtf.synth-90" 90.0 0.0 0.5 nil)
+              (synthesis "hrtf.synth-oblique" -50.0 67.0 1.75 t) (directional-atlas) (atlas))))
