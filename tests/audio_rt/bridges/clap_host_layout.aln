@@ -1,0 +1,317 @@
+;;; Check the ABI used by the recording host against DWARF from the adapter object it links.
+(module bridges.clap_host_layout
+  (export check-clap-layout)
+  (import audio_rt_host_helpers :only (find-tool))
+  (import sh :as sh)
+  (import str :as s)
+
+  (type field (tuple str i64 str))
+  (type layout (tuple str i64 (list field)))
+
+  ;; A member name, its byte offset, and its C type.
+  (def- fld ((name str) (off i64) (type str)) -> field (vec name off type))
+
+  ;; A C struct tag, its byte size, and the members used by the host.
+  (def- layout ((name str) (size i64) (fields (list field))) -> layout (vec name size fields))
+
+  ;; Consecutive fields of one type, `step` bytes apart.
+  (def- run-of ((names (list str)) (off i64) (step i64) (type str)) -> (list field)
+    (if (null names) nil (cons (fld (car names) off type) (run-of (cdr names) (fx+ off step) step type))))
+
+  ;; The kernel vtable the host fills with callbacks, and the event it receives.
+  (def- kernel-layouts () -> (list layout)
+    (list
+      (layout "adsp_kernel_vtable" 144
+        (append
+          (list (fld "abi_version" 0 "uint32_t (*)(void)") (fld "layout_hash" 8 "uint64_t (*)(void)"))
+          (append
+            (run-of (list "slab_bytes" "slab_align" "max_frames" "channels_in" "channels_out" "latency_frames" "ring_capacity")
+                    16 8 "uint32_t (*)(void)")
+            (list (fld "init" 72 "int32_t (*)(void *, uint32_t)")
+                  (fld "param_set" 80 "int32_t (*)(void *, uint32_t, double)")
+                  (fld "table_set" 88 "int32_t (*)(void *, uint32_t, const float *, uint32_t)")
+                  (fld "bank_set" 96 "int32_t (*)(void *, uint32_t, const double *, uint32_t)")
+                  (fld "prefault" 104 "int32_t (*)(const void *)")
+                  (fld "position" 112 "int32_t (*)(const void *, uint32_t *)")
+                  (fld "ring_push_n" 120 "int32_t (*)(void *, const struct adsp_event *, uint32_t)")
+                  (fld "process" 128 "int32_t (*)(void *, const float *const *, float *const *, uint32_t)")
+                  (fld "process_interleaved" 136 "int32_t (*)(void *, const float *, float *, uint32_t)")))))
+      (layout "adsp_event" 24 (append (run-of (list "target" "when") 4 4 "uint32_t") (list (fld "value" 16 "double"))))))
+
+  ;; What the plugin describes: parameters, note map, and both descriptors.
+  (def- description-layouts () -> (list layout)
+    (list
+      (layout "adsp_param_desc" 40
+        (cons (fld "id" 0 "uint32_t")
+              (cons (fld "name" 8 "const char *") (run-of (list "min_val" "max_val" "default_val") 16 8 "double"))))
+      (layout "adsp_note_map" 28
+        (run-of (list "voice_count" "base_param_id" "param_stride" "gate_off" "freq_off" "vel_off" "pitch_unit") 0 4 "uint32_t"))
+      (layout "adsp_plugin_desc" 56
+        (list (fld "abi_version" 0 "uint32_t") (fld "id" 8 "const char *") (fld "name" 16 "const char *")
+              (fld "param_count" 24 "uint32_t") (fld "params" 32 "const struct adsp_param_desc *")
+              (fld "note_map" 40 "const struct adsp_note_map *") (fld "state_version" 48 "uint32_t")))
+      (layout "clap_version" 12 (run-of (list "major" "minor" "revision") 0 4 "uint32_t"))
+      (layout "clap_plugin_descriptor" 88
+        (cons (fld "clap_version" 0 "clap_version_t")
+              (run-of (list "id" "name" "vendor" "url" "manual_url" "support_url" "version" "description")
+                      16 8 "const char *")))))
+
+  ;; Event headers, the events themselves, and the list and stream callbacks.
+  (def- event-layouts () -> (list layout)
+    (list
+      (layout "clap_event_header" 16
+        (list (fld "size" 0 "uint32_t") (fld "time" 4 "uint32_t") (fld "space_id" 8 "uint16_t") (fld "type" 10 "uint16_t")))
+      (layout "clap_event_note" 40
+        (append (list (fld "header" 0 "clap_event_header_t") (fld "note_id" 16 "int32_t"))
+                (append (run-of (list "port_index" "channel" "key") 20 2 "int16_t") (list (fld "velocity" 32 "double")))))
+      (layout "clap_event_param_value" 56
+        (append (list (fld "header" 0 "clap_event_header_t") (fld "param_id" 16 "clap_id") (fld "note_id" 32 "int32_t"))
+                (append (run-of (list "port_index" "channel" "key") 36 2 "int16_t") (list (fld "value" 48 "double")))))
+      (layout "clap_input_events" 24
+        (list (fld "ctx" 0 "void *") (fld "size" 8 "uint32_t (*)(const struct clap_input_events *)")
+              (fld "get" 16 "const clap_event_header_t * (*)(const struct clap_input_events *, uint32_t)")))
+      (layout "clap_istream" 16
+        (list (fld "ctx" 0 "void *") (fld "read" 8 "int64_t (*)(const struct clap_istream *, void *, uint64_t)")))
+      (layout "clap_ostream" 16
+        (list (fld "ctx" 0 "void *") (fld "write" 8 "int64_t (*)(const struct clap_ostream *, const void *, uint64_t)")))))
+
+  ;; The plugin vtable and the process block.
+  (def- plugin-layouts () -> (list layout)
+    (list
+      (layout "clap_audio_buffer" 32
+        (list (fld "data32" 0 "float **") (fld "channel_count" 16 "uint32_t") (fld "constant_mask" 24 "uint64_t")))
+      (layout "clap_process" 64
+        (list (fld "frames_count" 8 "uint32_t") (fld "audio_inputs" 24 "const clap_audio_buffer_t *")
+              (fld "audio_outputs" 32 "clap_audio_buffer_t *") (fld "audio_inputs_count" 40 "uint32_t")
+              (fld "audio_outputs_count" 44 "uint32_t") (fld "in_events" 48 "const clap_input_events_t *")))
+      (layout "clap_plugin" 96
+        (list (fld "destroy" 24 "void (*)(const struct clap_plugin *)")
+              (fld "activate" 32 "bool (*)(const struct clap_plugin *, double, uint32_t, uint32_t)")
+              (fld "reset" 64 "void (*)(const struct clap_plugin *)")
+              (fld "process" 72 "clap_process_status (*)(const struct clap_plugin *, const clap_process_t *)")
+              (fld "get_extension" 80 "const void * (*)(const struct clap_plugin *, const char *)")))))
+
+  ;; The four extensions and the records their getters fill.
+  (def- extension-layouts () -> (list layout)
+    (list
+      (layout "clap_plugin_audio_ports" 16
+        (list (fld "count" 0 "uint32_t (*)(const clap_plugin_t *, bool)")
+              (fld "get" 8 "bool (*)(const clap_plugin_t *, uint32_t, bool, clap_audio_port_info_t *)")))
+      (layout "clap_plugin_note_ports" 16
+        (list (fld "count" 0 "uint32_t (*)(const clap_plugin_t *, bool)")
+              (fld "get" 8 "bool (*)(const clap_plugin_t *, uint32_t, bool, clap_note_port_info_t *)")))
+      (layout "clap_plugin_params" 48
+        (list (fld "count" 0 "uint32_t (*)(const clap_plugin_t *)")
+              (fld "get_info" 8 "bool (*)(const clap_plugin_t *, uint32_t, clap_param_info_t *)")
+              (fld "get_value" 16 "bool (*)(const clap_plugin_t *, clap_id, double *)")
+              (fld "flush" 40 "void (*)(const clap_plugin_t *, const clap_input_events_t *, const clap_output_events_t *)")))
+      (layout "clap_plugin_state" 16
+        (list (fld "save" 0 "bool (*)(const clap_plugin_t *, const clap_ostream_t *)")
+              (fld "load" 8 "bool (*)(const clap_plugin_t *, const clap_istream_t *)")))
+      (layout "clap_audio_port_info" 288
+        (list (fld "name" 4 "char[256]") (fld "channel_count" 264 "uint32_t") (fld "port_type" 272 "const char *")))
+      (layout "clap_note_port_info" 268 nil)
+      (layout "clap_param_info" 1320
+        (list (fld "id" 0 "clap_id") (fld "name" 16 "char[256]") (fld "default_value" 1312 "double")))))
+
+  ;; One DWARF entry in readelf's output: depth, reference text such as "<0x2a", tag, and attribute texts.
+  (type die (tuple i64 str str (list (pair str str))))
+
+  ;; Drop the form that readelf prints before a value, such as "(strp) (offset: 0x2f): " or "(data1) ".
+  (def- attr-text ((line str)) -> str
+    (let* ((value (string-join (cdr (s/split-str line ": ")) ": ")) (named (s/split-str value "): ")))
+      (s/trim (cond ((not (null (cdr named))) (string-join (cdr named) "): "))
+                    ((s/starts-with value "(") (string-join (cdr (s/split-str value ") ")) ") "))
+                    (t value)))))
+
+  ;; Parse a header row such as " <1><2a>: Abbrev Number: 3 (DW_TAG_member)". The entry that ends a list has tag "0".
+  (def- die-head ((words (list str))) -> die
+    (let ((ids (s/split-str (car words) "><")))
+      (vec (or (s/parse-uint (sub (car ids) 1 (len (car ids)))) (error (cat "bad DWARF entry " (car words))))
+           (cat "<0x" (car (s/split-char (nth 1 ids) ">"))) (nth (fx- (len words) 1) words) nil)))
+
+  ;; Parse readelf's .debug_info rows into entries in file order, so children follow their parent.
+  (def- parse-dies ((lines (list str)) (acc (list die))) -> (list die)
+    (if (null lines) (reverse acc)
+      (let ((words (s/split-ws (car lines))))
+        (parse-dies (cdr lines)
+          (cond ((s/contains (car lines) "Abbrev Number: ") (cons (die-head words) acc))
+                ((or (null acc) (not (s/contains (car lines) " DW_AT_"))) acc)
+                (t (let ((d (car acc)))
+                     (cons (vec (at d 0) (at d 1) (at d 2)
+                                (cons (cons (car (s/split-char (nth 1 words) ":")) (attr-text (car lines))) (at d 3)))
+                           (cdr acc)))))))))
+
+  ;; Read one attribute's text, or "" when the entry doesn't have it.
+  (def- attr ((rows (list (pair str str))) (name str)) -> str
+    (cond ((null rows) "") ((equal (car (car rows)) name) (cdr (car rows))) (t (attr (cdr rows) name))))
+
+  ;; Take the direct children of the entry at `depth` that precedes `dies`.
+  (def- children ((dies (list die)) (depth i64)) -> (list die)
+    (cond ((or (null dies) (fx<= (at (car dies) 0) depth)) nil)
+          ((and (fx= (at (car dies) 0) (fx+ depth 1)) (not (equal (at (car dies) 2) "0")))
+           (cons (car dies) (children (cdr dies) depth)))
+          (t (children (cdr dies) depth))))
+
+  ;; Index every DIE reference, and named file-scope entries by tag and name.
+  (def- index-dies ((dies (list die)) (index (map str (list die)))) -> (map str (list die))
+    (if (null dies) index
+      (let* ((d (car dies)) (name (attr (at d 3) "DW_AT_name"))
+             (next (map-put index (at d 1) dies)))
+        (index-dies (cdr dies)
+          (if (and (fx= (at d 0) 1) (not (equal name ""))
+                   (or (not (equal (at d 2) "(DW_TAG_structure_type)"))
+                       (not (equal (attr (at d 3) "DW_AT_byte_size") ""))))
+            (map-put next (cat (at d 2) name) dies)
+            next)))))
+
+  ;; The member of a struct or enumeration with the given tag and name.
+  (def- named-child ((rows (list die)) (tag str) (name str)) -> (list (pair str str))
+    (cond ((null rows) nil)
+          ((and (equal (at (car rows) 2) tag) (equal (attr (at (car rows) 3) "DW_AT_name") name)) (at (car rows) 3))
+          (t (named-child (cdr rows) tag name))))
+
+  ;; Render a DWARF function's parameter types in their declared order.
+  (def- param-types ((index (map str (list die))) (args (list die))) -> (list str)
+    (if (null args) nil
+      (let* ((arg (car args)) (rest (param-types index (cdr args))) (tag (at arg 2)))
+        (cond ((equal tag "(DW_TAG_formal_parameter)") (cons (type-text index (attr (at arg 3) "DW_AT_type")) rest))
+              ((equal tag "(DW_TAG_unspecified_parameters)") (cons "..." rest))
+              (t rest)))))
+
+  ;; Render an array dimension directly from its DWARF subrange.
+  (def- dimension ((d die)) -> str
+    (let* ((rows (at d 3)) (count (s/parse-uint (attr rows "DW_AT_count")))
+           (upper (s/parse-uint (attr rows "DW_AT_upper_bound"))))
+      (cat "[" (cond (count (str count)) (upper (str (fx+ upper 1))) (t "?")) "]")))
+
+  ;; Concatenate each dimension of an array type.
+  (def- dimensions ((rows (list die))) -> str
+    (if (null rows) "" (cat (dimension (car rows)) (dimensions (cdr rows)))))
+
+  ;; Render the ABI types used by the pins, retaining pointer qualifiers and complete prototypes.
+  (def- type-text ((index (map str (list die))) (ref str)) -> str
+    (if (equal ref "") "void"
+      (let ((found (map-get-or index (car (s/split-char ref ">")) nil)))
+        (if (null found) "unresolved DWARF type"
+          (let* ((d (car found)) (tag (at d 2)) (rows (at d 3))
+                 (name (attr rows "DW_AT_name")) (target (attr rows "DW_AT_type")))
+            (cond ((or (equal tag "(DW_TAG_base_type)") (equal tag "(DW_TAG_typedef)"))
+                   (if (equal name "_Bool") "bool" name))
+                  ((equal tag "(DW_TAG_structure_type)") (cat "struct " name))
+                  ((equal tag "(DW_TAG_const_type)")
+                   (let ((type (type-text index target)))
+                     (if (s/ends-with type "*") (cat type "const") (cat "const " type))))
+                  ((equal tag "(DW_TAG_array_type)")
+                   (cat (type-text index target)
+                        (dimensions (children (cdr found) (at d 0)))))
+                  ((equal tag "(DW_TAG_pointer_type)")
+                   (let* ((type (type-text index target)) (parts (s/split-str type " ()(")))
+                     (cond ((not (null (cdr parts))) (string-join parts " (*)("))
+                           ((s/ends-with type "*") (cat type "*"))
+                           (t (cat type " *")))))
+                  ((or (equal tag "(DW_TAG_subroutine_type)") (equal tag "(DW_TAG_subprogram)"))
+                   (let ((params (param-types index (children (cdr found) (at d 0)))))
+                     (cat (type-text index target) " ()(" (if (null params) "void" (string-join params ", ")) ")")))
+                  (t (cat "unsupported DWARF type " tag))))))))
+
+  ;; One differing observation, including missing attributes.
+  (def- drift ((name str) (want str) (got str)) -> (list str)
+    (if (equal want got) nil (list (cat name " expected " want ", got " got))))
+
+  ;; Check the byte location and ABI type for each member the host accesses.
+  (def- field-drift ((index (map str (list die))) (name str) (members (list die)) (fields (list field))) -> (list str)
+    (if (null fields) nil
+      (let* ((f (car fields)) (label (cat name "." (at f 0)))
+             (rows (named-child members "(DW_TAG_member)" (at f 0))))
+        (append (drift label (str (at f 1)) (attr rows "DW_AT_data_member_location"))
+          (append (drift label (at f 2) (type-text index (attr rows "DW_AT_type")))
+            (append (drift label "" (attr rows "DW_AT_bit_size"))
+                    (field-drift index name members (cdr fields))))))))
+
+  ;; Compare sizes and used fields, and fail closed when a record is absent.
+  (def- layout-drift ((index (map str (list die))) (layouts (list layout))) -> (list str)
+    (if (null layouts) nil
+      (let* ((record (car layouts)) (name (at record 0))
+             (found (map-get-or index (cat "(DW_TAG_structure_type)" name) nil))
+             (rest (layout-drift index (cdr layouts))))
+        (if (null found) (cons (cat "missing complete struct " name) rest)
+          (append (drift (cat "sizeof " name) (str (at record 1)) (attr (at (car found) 3) "DW_AT_byte_size"))
+                  (append (field-drift index name (children (cdr found) (at (car found) 0)) (at record 2)) rest))))))
+
+  ;; The enum values the driver sends or compares, including the process return width.
+  (def- enum-drift ((index (map str (list die))) (name str) (values (list (pair str str))) (size str)) -> (list str)
+    (let ((found (map-get-or index (cat "(DW_TAG_enumeration_type)" name) nil)))
+      (if (null found) (list (cat "missing enum " name))
+        (let ((kids (children (cdr found) (at (car found) 0))))
+          (append (if (equal size "") nil (drift name size (attr (at (car found) 3) "DW_AT_byte_size")))
+                  (value-drift kids values))))))
+
+  ;; Compare every named enumerator against its pinned value.
+  (def- value-drift ((kids (list die)) (values (list (pair str str)))) -> (list str)
+    (if (null values) nil
+      (let* ((v (car values)) (rows (named-child kids "(DW_TAG_enumerator)" (car v))))
+        (append (drift (car v) (cdr v) (attr rows "DW_AT_const_value")) (value-drift kids (cdr values))))))
+
+  ;; Check the exported functions the driver calls directly.
+  (def- function-drift ((index (map str (list die))) (functions (list (pair str str)))) -> (list str)
+    (if (null functions) nil
+      (let* ((f (car functions)) (key (cat "(DW_TAG_subprogram)" (car f)))
+             (found (map-get-or index key nil)))
+        (append (drift (car f) (cdr f) (if (null found) "" (type-text index (at (car found) 1))))
+                (function-drift index (cdr functions))))))
+
+  ;; Read the value of an object-like macro from the preprocessor.
+  (def- macro-text ((lines (list str)) (prefix str)) -> str
+    (cond ((null lines) "")
+          ((s/starts-with (car lines) prefix) (s/trim (sub (car lines) (len prefix) (len (car lines)))))
+          (t (macro-text (cdr lines) prefix))))
+
+  ;; Numeric macros are not available in ordinary debug info.
+  (def- macro-drift ((lines (list str)) (macros (list (pair str str)))) -> (list str)
+    (if (null macros) nil
+      (let* ((m (car macros)) (name (car m)) (value (macro-text lines (cat "#define " name " ")))
+             (number (if (or (s/ends-with value "u") (s/ends-with value "U"))
+                       (sub value 0 (fx- (len value) 1))
+                       value)))
+        (append (drift name (cdr m) number) (macro-drift lines (cdr macros))))))
+
+  ;; Check the constants and function prototypes used by the recording host.
+  (def- abi-drift ((index (map str (list die))) (macros (list str))) -> (list str)
+    (append
+      (enum-drift index "clap_process_status" (list (cons "CLAP_PROCESS_ERROR" "0") (cons "CLAP_PROCESS_CONTINUE" "1")) "4")
+      (append
+        (enum-drift index "clap_event_type" (list (cons "CLAP_EVENT_NOTE_ON" "0") (cons "CLAP_EVENT_NOTE_OFF" "1")
+            (cons "CLAP_EVENT_NOTE_CHOKE" "2") (cons "CLAP_EVENT_NOTE_EXPRESSION" "4") (cons "CLAP_EVENT_PARAM_VALUE" "5")) "")
+        (append
+          (function-drift index
+            (list (cons "adsp_clap_plugin_create" (cat "const clap_plugin_t * ()(const struct adsp_kernel_vtable *, const struct adsp_plugin_desc *, "
+                                                     "const clap_plugin_descriptor_t *, const clap_host_t *, uint64_t)"))
+                  (cons "adsp_clap_set_param_offthread" "int ()(const clap_plugin_t *, uint32_t, double)")
+                  (cons "adsp_clap_get_active_voice_mask" "uint64_t ()(const clap_plugin_t *)")
+                  (cons "adsp_clap_get_pending_note_off_mask" "uint64_t ()(const clap_plugin_t *)")))
+          (macro-drift macros (list (cons "CLAP_CORE_EVENT_SPACE_ID" "0") (cons "ADSP_OK" "0")
+             (cons "ADSP_ERR_ARG" "-2") (cons "ADSP_ERR_FULL" "-3") (cons "ADSP_ABI_VERSION_V1" "1")
+             (cons "ADSP_PITCH_DT_NORM" "1")))))))
+
+  ;; Inspect the linked object in a fixed locale. The moved pin proves offset drift is rejected.
+  (def check-clap-layout ((cc str) (root str) (target str) (obj str)) -> bool (!io !exec)
+    (let ((readelf (find-tool "readelf")))
+      (cond
+        ((not (s/ends-with target "-linux")) (progn (print "[SKIP] CLAP DWARF layout: requires an ELF host") t))
+        ((null readelf) (progn (print "[SKIP] CLAP DWARF layout: readelf not found") t))
+        (t
+         (let* ((dump (sh/exec-cmd (list "/usr/bin/env" "LC_ALL=C" "LANGUAGE=C" readelf "-W" "--debug-dump=info" obj) ""))
+                (macros (sh/exec-cmd (list cc "-std=c11" "-E" "-dM" "-include"
+                                           (sh/path-join root "ext/audio_rt/clap/adsp_clap_adapter.h") "-x" "c" "/dev/null") "")))
+           (if (not (and (fx= (at dump 0) 0) (fx= (at macros 0) 0)))
+             (progn (print-err (cat "[FAIL] CLAP header inspection\n" (at dump 2) (at macros 2))) nil)
+             (let* ((index (index-dies (parse-dies (s/split-lines (at dump 1)) nil) (map)))
+                    (layouts (append (kernel-layouts) (append (description-layouts)
+                               (append (event-layouts) (append (plugin-layouts) (extension-layouts))))))
+                    (errors (append (layout-drift index layouts) (abi-drift index (s/split-lines (at macros 1)))))
+                    (moved (layout-drift index (list (layout "clap_process" 64 (list (fld "in_events" 56 "const clap_input_events_t *")))))))
+               (cond ((not (null errors)) (progn (print-err (cat "[FAIL] CLAP layout drift\n" (string-join errors "\n"))) nil))
+                     ((not (equal moved (list "clap_process.in_events expected 56, got 48")))
+                      (progn (print-err "[FAIL] CLAP layout accepted a moved process event offset") nil))
+                     (t (progn (print "[OK] CLAP adapter DWARF layout and header constants, moved offset rejected") t)))))))))))

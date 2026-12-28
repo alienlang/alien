@@ -1,463 +1,700 @@
-;;; tests/audio_rt/bridges/clap_adapter_host_driver.aln -- the recording CLAP host and kernel that
-;;; `tests/audio_rt/clap/clap_adapter_host_test.aln` links against the real adapter.
-;;; The driver is C because it is a C-ABI caller: it hands the adapter host vtables, event lists and
-;;; streams through the public header, and it records every callback the kernel receives. Nothing in
-;;; it decides anything the adapter should decide, so a wrong port name, a dropped shadow replay or
+;;; tests/audio_rt/bridges/clap_adapter_host_driver.aln -- the recording CLAP host and kernel, in Pure Alien.
+;;; `clap_adapter_host_test.aln` links this program with the real `adsp_clap_adapter.c`, live or with a planted
+;;; fault. The host hands the adapter vtables, event lists and streams in CLAP v1.2 layout, and records every
+;;; callback the kernel receives. `clap_host_layout.aln` checks the offsets used here against the public header.
+;;; Nothing here decides anything the adapter should decide, so a wrong port name, a dropped shadow replay or
 ;;; a batch retry that resends the first entry shows up as a trace the test didn't expect.
-(module bridges.clap_adapter_host_driver
-  (export clap-host-source)
+;;; Prints one line and returns 0, or prints `MISMATCH <check>` and exits 1.
 
-  ;; The host program. It prints one line on success and names the failed check otherwise.
-  (def clap-host-source () -> str
-    "#include <stdint.h>
-#include <stdio.h>
-#include <string.h>
-#include <math.h>
-#include \"clap/adsp_clap_adapter.h\"
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-exit "exit" ((rc i32)) -> void)
+(extern-c c-puts "puts" ((text c-str)) -> i32)
+(extern-c host-get "ab_ctx_get" () -> i64)
+(extern-c host-set "ab_ctx_set" ((p i64)) -> i64)
+(extern-c plugin-create "adsp_clap_plugin_create"
+  ((vt c-ptr) (desc c-ptr) (clap-desc c-ptr) (host c-ptr) (quiesce-ns u64)) -> c-ptr)
+(extern-c set-param "adsp_clap_set_param_offthread" ((p c-ptr) (id u32) (v f64)) -> i32)
+(extern-c active "adsp_clap_get_active_voice_mask" ((p c-ptr)) -> u64)
+(extern-c pending "adsp_clap_get_pending_note_off_mask" ((p c-ptr)) -> u64)
 
-/* A recording kernel. Its shape comes from globals, so one vtable can present a mono input,
-   a stereo output, 32 outputs, or a shape activation must refuse. */
-static uint32_t g_in = 1, g_out = 2, g_max = 64, g_ring = 256, g_pos = 0;
-static int g_fail_multi = 0, g_push_rc = 0, g_init_rc = 0;
-static uint32_t g_refuse_target = UINT32_MAX;
-static struct { uint32_t id; double v; } g_sets[512];
-static int g_nsets = 0;
-static struct { uint32_t target, when, n; double v; } g_push[1024];
-static int g_npush = 0, g_push_calls = 0, g_init = 0;
-static uint32_t g_chunks[128];
-static int g_nchunks = 0;
+;; ---- Recorded state ----
+;; One block holds the kernel's shape and counters as 32-bit words, then the audio buffers' address at 96,
+;; chunk sizes at 128, the kernel vtable at 640, the plugin description at 800, parameter sets at 1024
+;; (id, value: 16 bytes each) and pushed events at 9216 (target, when, group size, value: 24 bytes each).
+(def- k-in () -> i64 0)
+(def- k-out () -> i64 1)
+(def- k-max () -> i64 2)
+(def- k-ring () -> i64 3)
+(def- k-pos () -> i64 4)
+(def- k-no-groups () -> i64 5)
+(def- k-error () -> i64 6)
+(def- k-refuse () -> i64 7)
+(def- k-sets () -> i64 8)
+(def- k-pushes () -> i64 9)
+(def- k-calls () -> i64 10)
+(def- k-inits () -> i64 11)
+(def- k-chunks () -> i64 12)
+(def- k-init-error () -> i64 13)
+(def- k-slabs () -> i64 14)
+(def- k-overlaps () -> i64 15)
 
-static uint32_t k_abi(void) { return 1; }
-static uint64_t k_hash(void) { return 7; }
-static uint32_t k_bytes(void) { return 4096; }
-static uint32_t k_align(void) { return 128; }
-static uint32_t k_max(void) { return g_max; }
-static uint32_t k_in(void) { return g_in; }
-static uint32_t k_out(void) { return g_out; }
-static uint32_t k_zero(void) { return 0; }
-static uint32_t k_ring(void) { return g_ring; }
-static int32_t k_init(void *s, uint32_t sr) { (void)s; (void)sr; g_init++; return g_init_rc; }
-static int32_t k_set(void *s, uint32_t id, double v) {
-  (void)s; if (g_nsets < 512) { g_sets[g_nsets].id = id; g_sets[g_nsets].v = v; g_nsets++; } return 0;
-}
-static int32_t k_table(void *s, uint32_t id, const float *d, uint32_t n) { (void)s;(void)id;(void)d;(void)n; return 0; }
-static int32_t k_bank(void *s, uint32_t id, const double *d, uint32_t n) { (void)s;(void)id;(void)d;(void)n; return 0; }
-static int32_t k_prefault(const void *s) { (void)s; return 0; }
-static int32_t k_position(const void *s, uint32_t *p) { (void)s; *p = g_pos; return 0; }
-static int32_t k_push(void *s, const struct adsp_event *e, uint32_t n) {
-  (void)s; g_push_calls++;
-  if (g_push_rc) return g_push_rc;
-  if (g_fail_multi && n > 1) return ADSP_ERR_ARG;
-  if (n == 1 && e[0].target == g_refuse_target) return ADSP_ERR_FULL;
-  for (uint32_t i = 0; i < n && g_npush < 1024; i++) {
-    g_push[g_npush].target = e[i].target; g_push[g_npush].when = e[i].when;
-    g_push[g_npush].n = n; g_push[g_npush].v = e[i].value; g_npush++;
-  }
-  return 0;
-}
-static int32_t k_process(void *s, const float *const *in, float *const *out, uint32_t frames) {
-  (void)s;
-  if (g_nchunks < 128) g_chunks[g_nchunks++] = frames;
-  for (uint32_t c = 0; c < g_out; c++)
-    for (uint32_t i = 0; i < frames; i++)
-      out[c][i] = (in && g_in) ? in[c < g_in ? c : 0][i] + (float)c : (float)(c * 1000 + g_pos + i);
-  g_pos += frames;
-  return 0;
-}
-static int32_t k_inter(void *s, const float *in, float *out, uint32_t f) { (void)s;(void)in;(void)out;(void)f; return 0; }
-static struct adsp_kernel_vtable g_vt = { k_abi, k_hash, k_bytes, k_align, k_max, k_in, k_out, k_zero, k_ring,
-                                           k_init, k_set, k_table, k_bank, k_prefault, k_position, k_push,
-                                           k_process, k_inter };
+;; Aligned 32-bit words by index. Stores take the full unsigned range.
+(def- put32 ((p int) (i i64) (v i64)) -> i64 !ffi (progn (ffi-atomic-store-rel-u32! p (fx* i 4) v) 0))
+(def- get32 ((p int) (i i64)) -> i64 !ffi (ffi-read-u32 p (fx* i 4)))
 
-static const struct adsp_param_desc g_params[3] = {
-  {100u, \"gain\", 0.0, 1.0, 0.25}, {200u, \"pan\", -2.0, 2.0, -0.5}, {300u, \"tone\", 0.0, 10.0, 3.0} };
-static const struct adsp_note_map g_notes = { 8u, 1000u, 10u, 2u, 0u, 1u, ADSP_PITCH_DT_NORM };
-static const struct adsp_plugin_desc g_desc = { ADSP_ABI_VERSION_V1, \"org.example.host\", \"Host\", 3u, g_params, &g_notes, 5u };
-static const clap_plugin_descriptor_t g_cdesc = { {1u,2u,0u}, \"org.example.host\", \"Host\", \"E\", \"\", \"\", \"\", \"1\", \"t\", NULL };
+;; Stop the whole run at the first check that fails, and name it.
+(def- chk ((ok bool) (what str)) -> i64 !ffi
+  (if ok 0 (progn (c-puts (cat "MISMATCH " what)) (c-exit 1) 1)))
 
-#define CHK(c) do { if (!(c)) { printf(\"MISMATCH line %d: %s\\n\", __LINE__, #c); return 1; } } while (0)
-static int close_d(double a, double b) { return fabs(a - b) < 1e-12; }
-static void clear_trace(void) { g_nsets = g_npush = g_push_calls = g_nchunks = 0; }
-static const clap_plugin_t *make(void) {
-  g_in = 1; g_out = 2; g_max = 64; g_ring = 256; g_pos = 0; g_fail_multi = 0; g_push_rc = 0;
-  g_refuse_target = UINT32_MAX; clear_trace();
-  return adsp_clap_plugin_create(&g_vt, &g_desc, &g_cdesc, NULL, 0);
-}
+;; Equality for parameter values that went through a clamp or a division.
+(def- close? ((a f64) (b f64)) -> bool
+  (let ((d (f64- a b))) (and (f64< d 1e-12) (f64< -1e-12 d))))
 
-/* Record the order and kernel position of every host get. */
-struct evs {
-  const clap_event_header_t *items[320]; uint32_t n; int gets[320];
-  uint32_t order[640], positions[640], ngets;
-};
-static uint32_t ev_size(const clap_input_events_t *l) { return ((struct evs *)l->ctx)->n; }
-static const clap_event_header_t *ev_get(const clap_input_events_t *l, uint32_t i) {
-  struct evs *e = (struct evs *)l->ctx;
-  if (i >= e->n || i >= 320) return NULL; /* A longer list ends in missing events. */
-  e->gets[i]++;
-  if (e->ngets < 640) {
-    e->order[e->ngets] = i;
-    e->positions[e->ngets++] = g_pos;
-  }
-  return e->items[i];
-}
-static void ev_init(struct evs *e, clap_input_events_t *in) {
-  memset(e, 0, sizeof(*e)); in->ctx = e; in->size = ev_size; in->get = ev_get;
-}
-static clap_event_param_value_t mk_param(uint32_t time, uint32_t id, double v) {
-  clap_event_param_value_t e; memset(&e, 0, sizeof(e));
-  e.header.size = sizeof(e); e.header.time = time; e.header.type = CLAP_EVENT_PARAM_VALUE;
-  e.param_id = id; e.note_id = -1; e.port_index = -1; e.channel = -1; e.key = -1; e.value = v; return e;
-}
-static clap_event_note_t mk_note(uint16_t type, uint32_t time, int32_t nid, int16_t key, double vel) {
-  clap_event_note_t e; memset(&e, 0, sizeof(e));
-  e.header.size = sizeof(e); e.header.time = time; e.header.type = type;
-  e.note_id = nid; e.port_index = 0; e.channel = 0; e.key = key; e.velocity = vel; return e;
-}
-struct expr { clap_event_header_t header; uint32_t expression_id; int32_t note_id;
-              int16_t port_index, channel, key; double value; };
-static struct expr mk_expr(uint32_t time, int32_t nid, double v) {
-  struct expr e; memset(&e, 0, sizeof(e));
-  e.header.size = sizeof(e); e.header.time = time; e.header.type = CLAP_EVENT_NOTE_EXPRESSION;
-  e.note_id = nid; e.channel = 0; e.key = 60; e.value = v; return e;
-}
+;; ---- The kernel the adapter drives ----
+(def- k-abi () -> i64 1)
+(def- k-hash () -> int 7)
+(def- k-slab () -> i64 4096)
+(def- k-latency () -> i64 0)
+(def- k-max-frames () -> i64 !ffi (get32 (host-get) (k-max)))
+(def- k-channels-in () -> i64 !ffi (get32 (host-get) (k-in)))
+(def- k-channels-out () -> i64 !ffi (get32 (host-get) (k-out)))
+(def- k-capacity () -> i64 !ffi (get32 (host-get) (k-ring)))
+(def- k-prefault ((s int)) -> i64 0)
+(def- k-position ((s int) (out int)) -> i64 !ffi (put32 out 0 (get32 (host-get) (k-pos))))
+(def- k-bulk ((s int) (id i64) (data int) (n i64)) -> i64 0)
+(def- k-interleaved ((s int) (in int) (out int) (frames i64)) -> i64 0)
 
-/* One process call over caller storage sized for the widest case here. */
-static float g_inbuf[32][4096], g_outbuf[32][4096];
-static float *g_inp[32], *g_outp[32];
-static clap_process_status run_io(const clap_plugin_t *p, uint32_t frames, clap_input_events_t *in, uint32_t input_channels) {
-  for (int c = 0; c < 32; c++) { g_inp[c] = g_inbuf[c]; g_outp[c] = g_outbuf[c]; }
-  clap_audio_buffer_t ab_in = { g_inp, NULL, input_channels, 0, ~0ull };
-  clap_audio_buffer_t ab_out = { g_outp, NULL, g_out, 0, ~0ull };
-  clap_process_t pr; memset(&pr, 0, sizeof(pr));
-  pr.frames_count = frames;
-  pr.audio_inputs = &ab_in; pr.audio_outputs = &ab_out;
-  pr.audio_inputs_count = g_in ? 1 : 0; pr.audio_outputs_count = g_out ? 1 : 0;
-  pr.in_events = in;
-  clap_process_status st = p->process(p, &pr);
-  if (st == CLAP_PROCESS_CONTINUE && frames && g_out && ab_out.constant_mask != 0) return CLAP_PROCESS_ERROR;
-  return st;
-}
-static clap_process_status run(const clap_plugin_t *p, uint32_t frames, clap_input_events_t *in) {
-  return run_io(p, frames, in, g_in);
-}
+;; Add one to a counter and return its old value.
+(def- bump! ((h int) (k i64)) -> i64 !ffi (let ((n (get32 h k))) (put32 h k (fx+ n 1)) n))
 
-static int ports_and_activation(void) {
-  const clap_plugin_t *p = make(); CHK(p != NULL);
-  const clap_plugin_audio_ports_t *ap = (const clap_plugin_audio_ports_t *)p->get_extension(p, CLAP_EXT_AUDIO_PORTS);
-  const clap_plugin_note_ports_t *np = (const clap_plugin_note_ports_t *)p->get_extension(p, CLAP_EXT_NOTE_PORTS);
-  const clap_plugin_params_t *pm = (const clap_plugin_params_t *)p->get_extension(p, CLAP_EXT_PARAMS);
-  CHK(ap && np && pm && p->get_extension(p, CLAP_EXT_STATE));
-  CHK(p->get_extension(p, \"clap.unknown\") == NULL && p->get_extension(p, NULL) == NULL);
-  clap_audio_port_info_t info;
-  /* Mono in, stereo out: swapping the two names in the adapter must not pass. */
-  CHK(ap->count(p, true) == 1 && ap->count(p, false) == 1);
-  CHK(ap->get(p, 0, true, &info) && info.channel_count == 1 && info.port_type &&
-      strcmp(info.port_type, CLAP_PORT_MONO) == 0 && strcmp(info.name, \"Main Input\") == 0);
-  CHK(ap->get(p, 0, false, &info) && info.channel_count == 2 && info.port_type &&
-      strcmp(info.port_type, CLAP_PORT_STEREO) == 0 && strcmp(info.name, \"Main Output\") == 0);
-  g_in = 2; g_out = 1;
-  CHK(ap->get(p, 0, true, &info) && strcmp(info.port_type, CLAP_PORT_STEREO) == 0);
-  CHK(ap->get(p, 0, false, &info) && strcmp(info.port_type, CLAP_PORT_MONO) == 0);
-  g_in = 0; g_out = 32;
-  CHK(ap->count(p, true) == 0 && ap->get(p, 0, false, &info) && info.channel_count == 32 && info.port_type == NULL);
-  clap_note_port_info_t ni;
-  CHK(np->count(p, true) == 1 && np->count(p, false) == 0 && np->get(p, 0, true, &ni));
-  CHK(pm->count(p) == 3);
-  clap_param_info_t pi;
-  CHK(pm->get_info(p, 1, &pi) && pi.id == 200 && strcmp(pi.name, \"pan\") == 0 && close_d(pi.default_value, -0.5));
-  double v = 0;
-  CHK(pm->get_value(p, 300, &v) && close_d(v, 3.0) && !pm->get_value(p, 999, &v));
+;; Count slab starts, so a reset that skips the kernel shows, and fail them when a case asks for it.
+(def- k-init ((s int) (rate i64)) -> i64 !ffi
+  (let ((h (host-get))) (bump! h (k-inits)) (fx- 0 (get32 h (k-init-error)))))
 
-  /* Shapes activation refuses. No channels and no frames matters most, because nothing
-     downstream of the guard would have failed on its own. */
-  g_in = 0; g_out = 0; g_max = 0;
-  CHK(!p->activate(p, 48000.0, 1, 64));
-  g_max = 64; g_out = 33;
-  CHK(!p->activate(p, 48000.0, 1, 64));
-  g_out = 2; g_in = 33;
-  CHK(!p->activate(p, 48000.0, 1, 64));
-  g_in = 1;
-  CHK(!p->activate(p, 0.0, 1, 64));
-  /* A kernel that fails to start leaves the plugin inactive and ready to try again. */
-  g_init_rc = ADSP_ERR_ARG;
-  CHK(!p->activate(p, 48000.0, 1, 64) && run(p, 64, NULL) == CLAP_PROCESS_ERROR);
-  g_init_rc = 0;
+;; Count slab sizings, so an activation refused too late shows.
+(def- k-align () -> i64 !ffi (progn (bump! (host-get) (k-slabs)) 128))
 
-  /* Activation replays every shadow parameter, then zeroes the voice gates. One value moves
-     off its default first, so a dropped or partial replay shows up in the trace. */
-  CHK(adsp_clap_set_param_offthread(p, 200, 1.5) == 1);
-  CHK(adsp_clap_set_param_offthread(p, 999, 1.5) == 0);
-  clear_trace();
-  CHK(p->activate(p, 48000.0, 1, 64));
-  CHK(g_nsets == 3 + 8);
-  CHK(g_sets[0].id == 100 && close_d(g_sets[0].v, 0.25));
-  CHK(g_sets[1].id == 200 && close_d(g_sets[1].v, 1.5));
-  CHK(g_sets[2].id == 300 && close_d(g_sets[2].v, 3.0));
-  for (int i = 0; i < 8; i++) CHK(g_sets[3 + i].id == 1002u + (uint32_t)i * 10u && g_sets[3 + i].v == 0.0);
-  p->destroy(p);
+;; Record a direct parameter write.
+(def- k-param-set ((s int) (id i64) (v f64)) -> i64 !ffi
+  (let ((h (host-get)))
+    (if (fx< (get32 h (k-sets)) 512)
+      (let ((p (+ h (fx+ 1024 (fx* 16 (bump! h (k-sets)))))))
+        (put32 p 0 id) (ffi-write-f64 p 8 v)))
+    0))
 
-  /* All 32 outputs, rendered over two chunks. */
-  p = make(); CHK(p);
-  g_in = 0; g_out = 32; g_max = 64;
-  CHK(p->activate(p, 48000.0, 1, 64));
-  clear_trace(); g_pos = 0;
-  CHK(run(p, 100, NULL) == CLAP_PROCESS_CONTINUE);
-  CHK(g_nchunks == 2 && g_chunks[0] == 64 && g_chunks[1] == 36);
-  for (uint32_t c = 0; c < 32; c++)
-    CHK(g_outbuf[c][0] == (float)(c * 1000) && g_outbuf[c][99] == (float)(c * 1000 + 99));
-  p->destroy(p);
-  return 0;
-}
+;; Copy pushed events into the trace with the size of the group they came in.
+(def- record-push ((h int) (evs int) (i i64) (n i64)) -> i64 !ffi
+  (if (or (fx= i n) (fx>= (get32 h (k-pushes)) 1024))
+    0
+    (let ((p (+ h (fx+ 9216 (fx* 24 (bump! h (k-pushes)))))) (e (+ evs (fx* 24 i))))
+      (put32 p 0 (get32 e 1)) (put32 p 1 (get32 e 2)) (put32 p 2 n) (ffi-write-f64 p 16 (ffi-read-f64 e 16))
+      (record-push h evs (fx+ i 1) n))))
 
-static int chunked_events(void) {
-  const clap_plugin_t *p = make(); CHK(p);
-  g_max = 64;
-  CHK(p->activate(p, 48000.0, 1, 64));
-  struct evs e; clap_input_events_t in; ev_init(&e, &in);
-  /* Index 0 is missing, 1 runs in the third chunk, 2 in the first, 3 clamps to the last
-     frame, and 4 sits exactly on a chunk end so it belongs to the next chunk. */
-  static clap_event_param_value_t ev[4];
-  ev[0] = mk_param(130, 100, 0.5);
-  ev[1] = mk_param(10, 200, 9.0);
-  ev[2] = mk_param(100000, 300, 7.0);
-  ev[3] = mk_param(64, 100, 0.75);
-  e.items[0] = NULL; e.items[1] = &ev[0].header; e.items[2] = &ev[1].header;
-  e.items[3] = &ev[2].header; e.items[4] = &ev[3].header; e.n = 5;
-  for (int i = 0; i < 192; i++) g_inbuf[0][i] = (float)i;
-  clear_trace(); g_pos = 1000;
-  CHK(run(p, 192, &in) == CLAP_PROCESS_CONTINUE);
-  CHK(e.ngets == 8);
-  for (uint32_t i = 0; i < 5; ++i) CHK(e.order[i] == i && e.positions[i] == 1000);
-  CHK(e.order[5] == 4 && e.positions[5] == 1064);
-  CHK(e.order[6] == 1 && e.order[7] == 3 && e.positions[6] == 1128 && e.positions[7] == 1128);
-  CHK(e.gets[0] == 1 && e.gets[2] == 1 && e.gets[1] == 2 && e.gets[3] == 2 && e.gets[4] == 2);
-  CHK(g_npush == 4);
-  CHK(g_push[0].target == 200 && g_push[0].when == 1010 && close_d(g_push[0].v, 2.0));
-  CHK(g_push[1].target == 100 && g_push[1].when == 1064 && close_d(g_push[1].v, 0.75));
-  CHK(g_push[2].target == 100 && g_push[2].when == 1130 && close_d(g_push[2].v, 0.5));
-  CHK(g_push[3].target == 300 && g_push[3].when == 1191 && close_d(g_push[3].v, 7.0));
-  CHK(g_nchunks == 3 && g_outbuf[0][191] == 191.0f && g_outbuf[1][191] == 192.0f);
+;; Accept a push, or refuse it the way the current case asks: always, for groups, or for one target alone.
+(def- k-push ((s int) (evs int) (n i64)) -> i64 !ffi
+  (let ((h (host-get)))
+    (bump! h (k-calls))
+    (cond ((not (fx= (get32 h (k-error)) 0)) (fx- 0 (get32 h (k-error))))
+          ((and (fx= (get32 h (k-no-groups)) 1) (fx> n 1)) -2)
+          ((and (fx= n 1) (fx= (get32 evs 1) (get32 h (k-refuse)))) -3)
+          (t (record-push h evs 0 n)))))
 
-  /* An undersized input advertises zero channels even though the backing pointers are valid. */
-  clear_trace();
-  CHK(run_io(p, 64, NULL, 0) == CLAP_PROCESS_ERROR && g_nchunks == 0);
+;; Channel c repeats its input (or the first one) plus c, or counts frames from 1000 * c without inputs.
+(def- fill-channel ((src int) (dst int) (c i64) (base i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx= i n)
+    0
+    (progn (ffi-write-f32 dst (fx* i 4) (if (= src 0) (f64 (fx+ base i)) (f64+ (ffi-read-f32 src (fx* i 4)) (f64 c))))
+           (fill-channel src dst c base (fx+ i 1) n))))
 
-  /* A refused push restores both the slot attempted and the untouched dirty slot. */
-  CHK(adsp_clap_set_param_offthread(p, 100, 0.125) == 1);
-  CHK(adsp_clap_set_param_offthread(p, 300, 6.5) == 1);
-  clear_trace(); g_push_rc = ADSP_ERR_FULL;
-  CHK(run(p, 64, NULL) == CLAP_PROCESS_CONTINUE && g_push_calls == 1);
-  g_push_rc = 0; clear_trace();
-  uint32_t next_pos = g_pos;
-  CHK(run(p, 64, NULL) == CLAP_PROCESS_CONTINUE);
-  CHK(g_npush == 2 && g_push[0].target == 100 && close_d(g_push[0].v, 0.125));
-  CHK(g_push[1].target == 300 && close_d(g_push[1].v, 6.5));
-  CHK(g_push[0].when == next_pos && g_push[1].when == next_pos);
-  p->destroy(p);
-  return 0;
-}
+;; Fill every output channel of one chunk.
+(def- fill-channels ((h int) (ins int) (outs int) (c i64) (n i64)) -> i64 !ffi
+  (if (fx= c (get32 h (k-out)))
+    0
+    (let* ((ci (get32 h (k-in)))
+           (src (if (or (= ins 0) (fx= ci 0)) 0 (ffi-read-ptr ins (fx* 8 (if (fx< c ci) c 0))))))
+      (fill-channel src (ffi-read-ptr outs (fx* 8 c)) c (fx+ (fx* c 1000) (get32 h (k-pos))) 0 n)
+      (fill-channels h ins outs (fx+ c 1) n))))
 
-static int notes(void) {
-  const clap_plugin_t *p = make(); CHK(p);
-  CHK(p->activate(p, 48000.0, 1, 64));
-  struct evs e; clap_input_events_t in; ev_init(&e, &in);
-  static clap_event_note_t on[4];
-  for (int i = 0; i < 4; i++) { on[i] = mk_note(CLAP_EVENT_NOTE_ON, 0, 10 + i, (int16_t)(69 + i), 0.5); e.items[i] = &on[i].header; }
-  e.n = 4;
-  clear_trace(); g_pos = 0;
-  CHK(run(p, 64, &in) == CLAP_PROCESS_CONTINUE);
-  /* Freq, velocity and gate travel as one batch per note, with pitch normalized by the rate. */
-  CHK(g_npush == 12 && g_push_calls == 4 && g_push[0].n == 3);
-  CHK(g_push[0].target == 1000 && close_d(g_push[0].v, 440.0 / 48000.0));
-  CHK(g_push[1].target == 1001 && close_d(g_push[1].v, 0.5));
-  CHK(g_push[2].target == 1002 && close_d(g_push[2].v, 1.0));
-  CHK(adsp_clap_get_active_voice_mask(p) == 0xFull);
+;; Count the channels in a list that share memory with the one at `x`, each `bytes` long.
+(def- count-overlaps ((h int) (x int) (spans (list int)) (bytes i64)) -> i64 !ffi
+  (if (null spans)
+    0
+    (let ((d (- x (car spans))))
+      (if (and (< d bytes) (< (- 0 bytes) d)) (bump! h (k-overlaps)))
+      (count-overlaps h x (cdr spans) bytes))))
 
-  /* Expression volume reaches the kernel with its own value, not zero. */
-  static struct expr ex;
-  ex = mk_expr(0, 11, 0.25);
-  ev_init(&e, &in); e.items[0] = &ex.header; e.n = 1;
-  clear_trace();
-  CHK(run(p, 64, &in) == CLAP_PROCESS_CONTINUE);
-  CHK(g_npush == 1 && g_push[0].target == 1011 && close_d(g_push[0].v, 0.25));
-  CHK(adsp_clap_get_active_voice_mask(p) == 0xFull);
+;; Every channel the adapter hands over is its own block of frames, inputs and outputs alike.
+(def- check-spans ((h int) (spans (list int)) (bytes i64)) -> i64 !ffi
+  (if (null spans) 0 (progn (count-overlaps h (car spans) (cdr spans) bytes) (check-spans h (cdr spans) bytes))))
 
-  /* The kernel refuses groups, so a four-voice note-off retries as singles. Each retry must
-     carry its own batch entry, in order. */
-  static clap_event_note_t off;
-  off = mk_note(CLAP_EVENT_NOTE_OFF, 0, -1, -1, 0.0); off.channel = -1;
-  ev_init(&e, &in); e.items[0] = &off.header; e.n = 1;
-  clear_trace(); g_fail_multi = 1; g_refuse_target = 1012;
-  CHK(run(p, 64, &in) == CLAP_PROCESS_CONTINUE);
-  g_fail_multi = 0;
-  CHK(g_push_calls == 5 && g_npush == 3);
-  CHK(g_push[0].target == 1002 && g_push[1].target == 1022 && g_push[2].target == 1032);
-  for (int i = 0; i < 3; i++) CHK(g_push[i].v == 0.0 && g_push[i].n == 1);
-  CHK(adsp_clap_get_active_voice_mask(p) == 2 && adsp_clap_get_pending_note_off_mask(p) == 2);
-  clear_trace();
-  CHK(run(p, 64, NULL) == CLAP_PROCESS_CONTINUE && g_push_calls == 1 && g_npush == 0);
-  CHK(adsp_clap_get_active_voice_mask(p) == 2 && adsp_clap_get_pending_note_off_mask(p) == 2);
-  clear_trace(); g_refuse_target = UINT32_MAX;
-  CHK(run(p, 64, NULL) == CLAP_PROCESS_CONTINUE && g_npush == 1 && g_push[0].target == 1012);
-  CHK(adsp_clap_get_active_voice_mask(p) == 0 && adsp_clap_get_pending_note_off_mask(p) == 0);
+;; The first `n` channel pointers of an array, in front of `rest`.
+(def- spans-of ((ps int) (n i64) (rest (list int))) -> (list int) !ffi
+  (if (fx= n 0) rest (spans-of ps (fx- n 1) (cons (ffi-read-ptr ps (fx* 8 (fx- n 1))) rest))))
 
-  /* The last prefix parameter runs, and a choke in the suffix arms the pending mask. */
-  ev_init(&e, &in); e.items[0] = &on[0].header; e.n = 1;
-  CHK(run(p, 64, &in) == CLAP_PROCESS_CONTINUE);
-  CHK(adsp_clap_get_active_voice_mask(p) == 1);
-  static clap_event_param_value_t filler[256];
-  ev_init(&e, &in);
-  for (int i = 0; i < 256; i++) { filler[i] = mk_param(0, 999, 0.0); e.items[i] = &filler[i].header; }
-  filler[255] = mk_param(0, 100, 0.75);
-  static clap_event_note_t soff;
-  soff = mk_note(CLAP_EVENT_NOTE_CHOKE, 0, 10, 69, 0.0);
-  e.items[256] = &soff.header; e.n = 257;
-  clear_trace();
-  CHK(run(p, 64, &in) == CLAP_PROCESS_CONTINUE);
-  CHK(e.gets[255] == 1 && g_npush == 1 && g_push[0].target == 100);
-  CHK(adsp_clap_get_pending_note_off_mask(p) == 1);
-  clear_trace();
-  CHK(run(p, 64, NULL) == CLAP_PROCESS_CONTINUE);
-  CHK(g_npush == 1 && g_push[0].target == 1002 && g_push[0].v == 0.0);
-  CHK(adsp_clap_get_pending_note_off_mask(p) == 0 && adsp_clap_get_active_voice_mask(p) == 0);
+;; Record the chunk, render it and advance the kernel's position.
+(def- k-process ((s int) (ins int) (outs int) (n i64)) -> i64 !ffi
+  (let ((h (host-get)))
+    (if (fx< (get32 h (k-chunks)) 128) (put32 (+ h 128) (bump! h (k-chunks)) n))
+    (check-spans h (spans-of ins (get32 h (k-in)) (spans-of outs (get32 h (k-out)) nil)) (fx* 4 (get32 h (k-max))))
+    (fill-channels h ins outs 0 n)
+    (put32 h (k-pos) (fx+ (get32 h (k-pos)) n))))
 
-  /* 2048 events fit the scan. One more could be a note-off nobody reads, so every voice is armed. */
-  ev_init(&e, &in); e.n = 4;
-  for (int i = 0; i < 4; i++) e.items[i] = &on[i].header;
-  CHK(run(p, 64, &in) == CLAP_PROCESS_CONTINUE && adsp_clap_get_active_voice_mask(p) == 0xFull);
-  ev_init(&e, &in); e.n = 2048;
-  CHK(run(p, 64, &in) == CLAP_PROCESS_CONTINUE && adsp_clap_get_pending_note_off_mask(p) == 0);
-  e.n = 2049;
-  CHK(run(p, 64, &in) == CLAP_PROCESS_CONTINUE && adsp_clap_get_pending_note_off_mask(p) == 0xFull);
-  p->destroy(p);
-  return 0;
-}
+;; The kernel vtable, in header order.
+(def- write-vtable ((vt int)) -> i64 !ffi
+  (ffi-write-ptr vt 0 (ffi-callback k-abi () -> u32))
+  (ffi-write-ptr vt 8 (ffi-callback k-hash () -> u64))
+  (ffi-write-ptr vt 16 (ffi-callback k-slab () -> u32))
+  (ffi-write-ptr vt 24 (ffi-callback k-align () -> u32))
+  (ffi-write-ptr vt 32 (ffi-callback k-max-frames () -> u32))
+  (ffi-write-ptr vt 40 (ffi-callback k-channels-in () -> u32))
+  (ffi-write-ptr vt 48 (ffi-callback k-channels-out () -> u32))
+  (ffi-write-ptr vt 56 (ffi-callback k-latency () -> u32))
+  (ffi-write-ptr vt 64 (ffi-callback k-capacity () -> u32))
+  (ffi-write-ptr vt 72 (ffi-callback k-init ((s c-ptr) (rate u32)) -> i32))
+  (ffi-write-ptr vt 80 (ffi-callback k-param-set ((s c-ptr) (id u32) (v f64)) -> i32))
+  (ffi-write-ptr vt 88 (ffi-callback k-bulk ((s c-ptr) (id u32) (data c-ptr) (n u32)) -> i32))
+  (ffi-write-ptr vt 96 (ffi-callback k-bulk ((s c-ptr) (id u32) (data c-ptr) (n u32)) -> i32))
+  (ffi-write-ptr vt 104 (ffi-callback k-prefault ((s c-ptr)) -> i32))
+  (ffi-write-ptr vt 112 (ffi-callback k-position ((s c-ptr) (out c-ptr)) -> i32))
+  (ffi-write-ptr vt 120 (ffi-callback k-push ((s c-ptr) (evs c-ptr) (n u32)) -> i32))
+  (ffi-write-ptr vt 128 (ffi-callback k-process ((s c-ptr) (ins c-ptr) (outs c-ptr) (n u32)) -> i32))
+  (ffi-write-ptr vt 136 (ffi-callback k-interleaved ((s c-ptr) (in c-ptr) (out c-ptr) (n u32)) -> i32))
+  0)
 
-/* Drain with a ring smaller than the number of pending voices, then reset active state. */
-static int drain_and_reset(void) {
-  const clap_plugin_t *p = make(); CHK(p);
-  g_ring = 1; CHK(p->activate(p, 48000.0, 1, 64));
-  struct evs e; clap_input_events_t in; ev_init(&e, &in);
-  clap_event_note_t on[3];
-  for (int i = 0; i < 3; ++i) {
-    on[i] = mk_note(CLAP_EVENT_NOTE_ON, 0, 10 + i, (int16_t)(69 + i), 0.5);
-    e.items[i] = &on[i].header;
-  }
-  e.n = 3;
-  CHK(run(p, 64, &in) == CLAP_PROCESS_CONTINUE && adsp_clap_get_active_voice_mask(p) == 7);
-  clap_event_note_t off = mk_note(CLAP_EVENT_NOTE_OFF, 0, -1, -1, 0.0); off.channel = -1;
-  ev_init(&e, &in); e.items[0] = &off.header; e.n = 1;
-  g_push_rc = ADSP_ERR_FULL;
-  CHK(run(p, 64, &in) == CLAP_PROCESS_CONTINUE && adsp_clap_get_pending_note_off_mask(p) == 7);
-  clear_trace(); g_push_rc = 0;
-  CHK(run(p, 64, NULL) == CLAP_PROCESS_CONTINUE);
-  CHK(g_push_calls == 1 && g_npush == 1 && g_push[0].target == 1002);
-  CHK(adsp_clap_get_active_voice_mask(p) == 6 && adsp_clap_get_pending_note_off_mask(p) == 6);
-  int before_reset = g_init; p->reset(p);
-  CHK(g_init == before_reset + 1);
-  CHK(adsp_clap_get_active_voice_mask(p) == 0 && adsp_clap_get_pending_note_off_mask(p) == 0);
-  clear_trace();
-  CHK(run(p, 64, NULL) == CLAP_PROCESS_CONTINUE && g_push_calls == 0);
-  p->destroy(p);
-  return 0;
-}
+;; ---- What the plugin describes ----
+;; A NUL-terminated copy of a name, kept for the life of the process.
+(def- text ((s str)) -> int !ffi
+  (let ((p (c-calloc 1 (fx+ (len s) 1)))) (if (fx> (len s) 0) (ffi-write-bytes p (len s) s)) p))
 
-/* Streams that move only a few bytes per call, or none at all. */
-struct stream { uint8_t buf[256]; uint64_t n, pos; int64_t step; int calls; };
-static int64_t st_write(const clap_ostream_t *s, const void *b, uint64_t size) {
-  struct stream *t = (struct stream *)s->ctx; t->calls++;
-  if (t->step <= 0) return t->step;
-  uint64_t n = size < (uint64_t)t->step ? size : (uint64_t)t->step;
-  memcpy(t->buf + t->pos, b, n); t->pos += n; t->n = t->pos; return (int64_t)n;
-}
-static int64_t st_read(const clap_istream_t *s, void *b, uint64_t size) {
-  struct stream *t = (struct stream *)s->ctx; t->calls++;
-  if (t->step <= 0) return t->step;
-  uint64_t left = t->n - t->pos, n = size < (uint64_t)t->step ? size : (uint64_t)t->step;
-  if (n > left) n = left;
-  memcpy(b, t->buf + t->pos, n); t->pos += n; return (int64_t)n;
-}
+;; One 40-byte parameter description.
+(def- param-desc ((p int) (id i64) (name str) (lo f64) (hi f64) (dflt f64)) -> i64 !ffi
+  (put32 p 0 id) (ffi-write-ptr p 8 (text name))
+  (ffi-write-f64 p 16 lo) (ffi-write-f64 p 24 hi) (ffi-write-f64 p 32 dflt)
+  0)
 
-static int flush_and_state(void) {
-  const clap_plugin_t *p = make(); CHK(p);
-  CHK(p->activate(p, 48000.0, 1, 64));
-  const clap_plugin_params_t *pm = (const clap_plugin_params_t *)p->get_extension(p, CLAP_EXT_PARAMS);
-  const clap_plugin_state_t *stt = (const clap_plugin_state_t *)p->get_extension(p, CLAP_EXT_STATE);
+;; Store consecutive 32-bit words.
+(def- words ((p int) (i i64) (vs (list i64))) -> i64 !ffi
+  (if (null vs) 0 (progn (put32 p i (car vs)) (words p (fx+ i 1) (cdr vs)))))
 
-  /* Flush marks what it stored dirty, then applies exactly those parameters to the slab. */
-  struct evs e; clap_input_events_t in; ev_init(&e, &in);
-  static clap_event_param_value_t fe[2];
-  fe[0] = mk_param(0, 300, 8.0); fe[1] = mk_param(0, 999, 1.0);
-  e.items[0] = &fe[0].header; e.items[1] = &fe[1].header; e.n = 2;
-  clear_trace();
-  pm->flush(p, &in, NULL);
-  CHK(g_nsets == 1 && g_sets[0].id == 300 && close_d(g_sets[0].v, 8.0));
+;; Three parameters, eight voices from id 1000 in steps of 10 with normalized pitch, and state version 5.
+;; The adapter's description is at 952 and the CLAP one at 33792.
+(def- describe ((h int)) -> i64 !ffi
+  (let ((ps (+ h 800)) (nm (+ h 920)) (d (+ h 952)) (cd (+ h 33792)) (id (text "org.example.host")) (name (text "Host")))
+    (param-desc ps 100 "gain" 0.0 1.0 0.25)
+    (param-desc (+ ps 40) 200 "pan" -2.0 2.0 -0.5)
+    (param-desc (+ ps 80) 300 "tone" 0.0 10.0 3.0)
+    (words nm 0 (list 8 1000 10 2 0 1 1))
+    (put32 d 0 1) (ffi-write-ptr d 8 id) (ffi-write-ptr d 16 name) (put32 d 6 3)
+    (ffi-write-ptr d 32 ps) (ffi-write-ptr d 40 nm) (put32 d 12 5)
+    (words cd 0 (list 1 2 0))
+    (ffi-write-ptr cd 16 id) (ffi-write-ptr cd 24 name) (ffi-write-ptr cd 32 (text "E"))
+    (ffi-write-ptr cd 40 (text "")) (ffi-write-ptr cd 48 (text "")) (ffi-write-ptr cd 56 (text ""))
+    (ffi-write-ptr cd 64 (text "1")) (ffi-write-ptr cd 72 (text "t"))
+    0))
 
-  /* Save through a stream that takes five bytes at a time, then check every byte landed
-     where it belongs. A wrong offset step skips or repeats payload instead. */
-  CHK(adsp_clap_set_param_offthread(p, 100, 0.625) == 1);
-  struct stream out; memset(&out, 0, sizeof(out)); out.step = 5;
-  clap_ostream_t os = { &out, st_write };
-  CHK(stt->save(p, &os));
-  CHK(out.n == 12 + 3 * 12 && out.calls > 8);
-  uint32_t hdr[3]; memcpy(hdr, out.buf, 12);
-  CHK(hdr[1] == 5 && hdr[2] == 3);
-  const uint32_t ids[3] = {100, 200, 300};
-  const double vals[3] = {0.625, -0.5, 8.0};
-  for (int i = 0; i < 3; i++) {
-    uint32_t id; double v;
-    memcpy(&id, out.buf + 12 + i * 12, 4); memcpy(&v, out.buf + 16 + i * 12, 8);
-    CHK(id == ids[i] && close_d(v, vals[i]));
-  }
-  /* A host that reports no progress, or an error, ends the call instead of spinning. */
-  struct stream stuck; memset(&stuck, 0, sizeof(stuck)); stuck.step = 0;
-  clap_ostream_t os0 = { &stuck, st_write };
-  CHK(!stt->save(p, &os0) && stuck.calls == 1);
-  stuck.step = -1; stuck.calls = 0;
-  CHK(!stt->save(p, &os0) && stuck.calls == 1);
-  p->destroy(p);
+;; Forget what the kernel recorded, but not its shape.
+(def- clear! ((h int)) -> i64 !ffi
+  (progn (put32 h (k-sets) 0) (put32 h (k-pushes) 0) (put32 h (k-calls) 0) (put32 h (k-chunks) 0)
+         (put32 h (k-overlaps) 0)))
 
-  /* Load the same bytes a few at a time into a fresh instance. The values arrive, and the
-     dirty bits they carry make a bare flush apply them to the active slab. */
-  p = make(); CHK(p);
-  CHK(p->activate(p, 48000.0, 1, 64));
-  pm = (const clap_plugin_params_t *)p->get_extension(p, CLAP_EXT_PARAMS);
-  stt = (const clap_plugin_state_t *)p->get_extension(p, CLAP_EXT_STATE);
-  struct stream inc; memset(&inc, 0, sizeof(inc));
-  memcpy(inc.buf, out.buf, out.n); inc.n = out.n; inc.step = 7;
-  clap_istream_t is = { &inc, st_read };
-  CHK(stt->load(p, &is));
-  CHK(inc.pos == inc.n && inc.calls > 6);
-  double v = 0;
-  CHK(pm->get_value(p, 100, &v) && close_d(v, 0.625));
-  CHK(pm->get_value(p, 300, &v) && close_d(v, 8.0));
-  clear_trace();
-  pm->flush(p, NULL, NULL);
-  CHK(g_nsets == 3);
-  CHK(g_sets[0].id == 100 && close_d(g_sets[0].v, 0.625));
-  CHK(g_sets[1].id == 200 && close_d(g_sets[1].v, -0.5));
-  CHK(g_sets[2].id == 300 && close_d(g_sets[2].v, 8.0));
-  /* Truncated, stuck and wrong-version streams are refused. */
-  struct stream bad; memset(&bad, 0, sizeof(bad));
-  memcpy(bad.buf, out.buf, out.n); bad.n = 20; bad.step = 7;
-  clap_istream_t ib = { &bad, st_read };
-  CHK(!stt->load(p, &ib));
-  memset(&bad, 0, sizeof(bad)); memcpy(bad.buf, out.buf, out.n); bad.n = out.n; bad.step = 0;
-  CHK(!stt->load(p, &ib) && bad.calls == 1);
-  memset(&bad, 0, sizeof(bad)); memcpy(bad.buf, out.buf, out.n); bad.n = out.n; bad.step = 64;
-  uint32_t ver = 6; memcpy(bad.buf + 4, &ver, 4);
-  CHK(!stt->load(p, &ib));
-  /* Reset replays the shadow and zeroes the gates. */
-  clear_trace();
-  p->reset(p);
-  CHK(g_nsets == 8 + 3 && g_sets[8].id == 100 && close_d(g_sets[8].v, 0.625));
-  p->destroy(p);
-  return 0;
-}
+;; The kernel's channels and block size.
+(def- shape! ((h int) (ins i64) (outs i64) (frames i64)) -> i64 !ffi
+  (progn (put32 h (k-in) ins) (put32 h (k-out) outs) (put32 h (k-max) frames)))
 
-int main(void) {
-  if (ports_and_activation() || chunked_events() || notes() || drain_and_reset() || flush_and_state()) return 1;
-  printf(\"clap adapter host cases passed\\n\");
-  return 0;
-}
-"))
+;; Create a plugin from one description, or 0 when the adapter refuses it.
+(def- create ((h int) (desc int)) -> int !ffi (plugin-create (+ h 640) desc (+ h 33792) 0 0))
+
+;; A fresh plugin over a kernel that is mono in, stereo out and accepts everything.
+(def- make ((h int)) -> int !ffi
+  (shape! h 1 2 64)
+  (put32 h (k-ring) 256) (put32 h (k-pos) 0) (put32 h (k-no-groups) 0) (put32 h (k-error) 0) (put32 h (k-init-error) 0)
+  (put32 h (k-refuse) 4294967295) (clear! h)
+  (let ((p (create h (+ h 952))))
+    (chk (not (= p 0)) "plugin create")
+    p))
+
+;; ---- Calls into the adapter ----
+(def- destroy ((p int)) -> i64 !ffi (progn (call-c-fn (c-fn (c-ptr) -> void) (ffi-read-ptr p 24) p) 0))
+(def- activate ((p int) (rate f64)) -> bool !ffi
+  (call-c-fn (c-fn (c-ptr f64 u32 u32) -> bool) (ffi-read-ptr p 32) p rate 1 64))
+(def- reset ((p int)) -> i64 !ffi (progn (call-c-fn (c-fn (c-ptr) -> void) (ffi-read-ptr p 64) p) 0))
+(def- extension ((p int) (id str)) -> int !ffi (call-c-fn (c-fn (c-ptr c-str) -> c-ptr) (ffi-read-ptr p 80) p id))
+
+;; Extension calls by vtable offset: a count for one direction, an info record, a value, flush, and state.
+(def- count ((ext int) (p int) (input bool)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr bool) -> u32) (ffi-read-ptr ext 0) p input))
+(def- port-info ((ext int) (p int) (input bool) (info int)) -> bool !ffi
+  (call-c-fn (c-fn (c-ptr u32 bool c-ptr) -> bool) (ffi-read-ptr ext 8) p 0 input info))
+(def- param-count ((ext int) (p int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr) -> u32) (ffi-read-ptr ext 0) p))
+(def- param-info ((ext int) (p int) (i i64) (info int)) -> bool !ffi
+  (call-c-fn (c-fn (c-ptr u32 c-ptr) -> bool) (ffi-read-ptr ext 8) p i info))
+(def- param-value ((ext int) (p int) (id i64) (out int)) -> bool !ffi
+  (call-c-fn (c-fn (c-ptr u32 c-ptr) -> bool) (ffi-read-ptr ext 16) p id out))
+(def- flush ((ext int) (p int) (in int)) -> i64 !ffi
+  (progn (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> void) (ffi-read-ptr ext 40) p in 0) 0))
+(def- save ((ext int) (p int) (stream int)) -> bool !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr) -> bool) (ffi-read-ptr ext 0) p stream))
+(def- load ((ext int) (p int) (stream int)) -> bool !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr) -> bool) (ffi-read-ptr ext 8) p stream))
+
+;; True when parameter id reads back as v.
+(def- value? ((ext int) (p int) (id i64) (v f64)) -> bool !ffi
+  (let ((out (c-calloc 1 8))) (and (param-value ext p id out) (close? (ffi-read-f64 out 0) v))))
+
+;; ---- Trace checks ----
+(def- set? ((h int) (i i64) (id i64) (v f64)) -> bool !ffi
+  (let ((p (+ h (fx+ 1024 (fx* 16 i))))) (and (fx= (get32 p 0) id) (close? (ffi-read-f64 p 8) v))))
+(def- push-p ((h int) (i i64)) -> int (+ h (fx+ 9216 (fx* 24 i))))
+(def- push? ((h int) (i i64) (id i64) (v f64)) -> bool !ffi
+  (let ((p (push-p h i))) (and (fx= (get32 p 0) id) (close? (ffi-read-f64 p 16) v))))
+(def- push-at? ((h int) (i i64) (id i64) (when i64) (v f64)) -> bool !ffi
+  (and (push? h i id v) (fx= (get32 (push-p h i) 1) when)))
+
+;; ---- Host events ----
+;; An event list keeps its count at 0, the number of gets at 4, gets per index at 8, then for each get its
+;; index at 1288 and the kernel position at 3848, and item pointers at 6408. The CLAP list struct sits at 8968.
+;; A count past 320 claims events that turn out to be missing.
+(def- ev-size ((l int)) -> i64 !ffi (get32 (ffi-read-ptr l 0) 0))
+(def- ev-get ((l int) (i i64)) -> int !ffi
+  (let ((e (ffi-read-ptr l 0)))
+    (if (or (fx>= i (get32 e 0)) (fx>= i 320))
+      0
+      (let ((n (get32 e 1)))
+        (put32 (+ e 8) i (fx+ (get32 (+ e 8) i) 1))
+        (if (fx< n 640)
+          (progn (put32 (+ e 1288) n i) (put32 (+ e 3848) n (get32 (host-get) (k-pos))) (put32 e 1 (fx+ n 1))))
+        (ffi-read-ptr (+ e 6408) (fx* 8 i))))))
+
+;; Build a list over up to 320 headers.
+(def- events ((items (list int))) -> int !ffi
+  (let ((e (c-calloc 1 9000)))
+    (put32 e 0 (len items))
+    (put-items (+ e 6408) items)
+    (ffi-write-ptr e 8968 e)
+    (ffi-write-ptr e 8976 (ffi-callback ev-size ((l c-ptr)) -> u32))
+    (ffi-write-ptr e 8984 (ffi-callback ev-get ((l c-ptr) (i u32)) -> c-ptr))
+    e))
+(def- put-items ((p int) (items (list int))) -> i64 !ffi
+  (if (null items) 0 (progn (ffi-write-ptr p 0 (car items)) (put-items (+ p 8) (cdr items)))))
+(def- list-of ((e int)) -> int (+ e 8968))
+(def- gets ((e int) (i i64)) -> i64 !ffi (get32 (+ e 8) i))
+
+;; True when get number i asked for event `index` while the kernel stood at `pos`.
+(def- got? ((e int) (i i64) (index i64) (pos i64)) -> bool !ffi
+  (and (fx= (get32 (+ e 1288) i) index) (fx= (get32 (+ e 3848) i) pos)))
+
+;; A 16-byte event header in the core space.
+(def- header ((size i64) (time i64) (type i64)) -> int !ffi
+  (let ((e (c-calloc 1 size))) (put32 e 0 size) (put32 e 1 time) (ffi-write-u16 e 10 type) e))
+
+;; A parameter event aimed at no particular note.
+(def- param-ev ((time i64) (id i64) (v f64)) -> int !ffi
+  (let ((e (header 56 time 5)))
+    (put32 e 4 id) (ffi-write-i32 e 32 -1)
+    (ffi-write-u16 e 36 65535) (ffi-write-u16 e 38 65535) (ffi-write-u16 e 40 65535) (ffi-write-f64 e 48 v)
+    e))
+
+;; A note event of any type on port 0, where -1 matches every note, channel or key.
+(def- note-ev ((type i64) (id i64) (channel i64) (key i64) (vel f64)) -> int !ffi
+  (let ((e (header 40 0 type)))
+    (ffi-write-i32 e 16 id)
+    (ffi-write-u16 e 22 (fxand channel 65535)) (ffi-write-u16 e 24 (fxand key 65535)) (ffi-write-f64 e 32 vel)
+    e))
+(def- note-on ((i i64)) -> int !ffi (note-ev 0 (fx+ 10 i) 0 (fx+ 69 i) 0.5))
+(def- all-off () -> int !ffi (note-ev 1 -1 -1 -1 0.0))
+
+;; Volume expression for one note.
+(def- volume-ev ((id i64) (v f64)) -> int !ffi
+  (let ((e (header 40 0 4))) (ffi-write-i32 e 20 id) (ffi-write-u16 e 28 60) (ffi-write-f64 e 32 v) e))
+
+;; A list of n events that all turn out to be missing.
+(def- missing ((n i64)) -> int !ffi (let ((e (events nil))) (put32 e 0 n) (list-of e)))
+
+;; ---- Process blocks ----
+;; Channel c's 4096 samples, inputs first, in one block the host keeps at offset 96.
+(def- in-buf ((h int) (c i64)) -> int !ffi (+ (ffi-read-ptr h 96) (fx* c 16384)))
+(def- out-at ((h int) (c i64) (i i64)) -> f64 !ffi (ffi-read-f32 (+ (ffi-read-ptr h 96) (fx+ 524288 (fx* c 16384))) (fx* i 4)))
+
+;; An audio buffer struct over 32 channel pointers, claiming `channels` of them and a constant mask of ones.
+(def- audio ((h int) (first i64) (channels i64)) -> int !ffi
+  (let ((b (c-calloc 1 288)))
+    (channel-ptrs (+ b 32) (+ (ffi-read-ptr h 96) first) 0)
+    (ffi-write-ptr b 0 (+ b 32)) (put32 b 4 channels) (ffi-write-u64 b 24 18446744073709551615)
+    b))
+(def- channel-ptrs ((p int) (base int) (c i64)) -> i64 !ffi
+  (if (fx= c 32) 0 (progn (ffi-write-ptr p (fx* 8 c) (+ base (fx* c 16384))) (channel-ptrs p base (fx+ c 1)))))
+
+;; Call the plugin's process entry.
+(def- process ((p int) (pr int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (ffi-read-ptr p 72) p pr))
+
+;; One process call. Returns its status, or an error when a rendered block still claims constant output.
+(def- run-io ((h int) (p int) (frames i64) (in int) (channels i64)) -> i64 !ffi
+  (let ((pr (c-calloc 1 64)) (ab-in (audio h 0 channels)) (ab-out (audio h 524288 (get32 h (k-out)))))
+    (put32 pr 2 frames)
+    (ffi-write-ptr pr 24 ab-in) (ffi-write-ptr pr 32 ab-out)
+    (put32 pr 10 (if (fx> (get32 h (k-in)) 0) 1 0)) (put32 pr 11 (if (fx> (get32 h (k-out)) 0) 1 0))
+    (ffi-write-ptr pr 48 in)
+    (let ((st (process p pr)))
+      (if (and (fx= st 1) (fx> frames 0) (fx> (get32 h (k-out)) 0) (not (= (ffi-read-u64 ab-out 24) 0))) 0 st))))
+
+;; Process with the kernel's own channel count. True when the adapter asks to continue.
+(def- run? ((h int) (p int) (frames i64) (in int)) -> bool !ffi (fx= (run-io h p frames in (get32 h (k-in))) 1))
+
+;; ---- Cases ----
+;; True when port info names this port, channel count and type. An empty type means a null pointer.
+(def- port? ((ext int) (p int) (input bool) (channels i64) (type str) (name str)) -> bool !ffi
+  (let ((info (c-calloc 1 288)))
+    (and (port-info ext p input info)
+         (fx= (get32 info 66) channels)
+         (equal (ffi-read-cstr (+ info 4) 256) name)
+         (if (equal type "") (= (ffi-read-ptr info 272) 0) (equal (ffi-read-cstr (ffi-read-ptr info 272) 16) type)))))
+
+;; Port names, note ports, parameters and extension lookup. Mono in and stereo out differ, so swapping the
+;; two names in the adapter can't pass.
+(def- ports ((h int)) -> int !ffi
+  (let* ((p (make h)) (ap (extension p "clap.audio-ports")) (np (extension p "clap.note-ports"))
+         (pm (extension p "clap.params")) (info (c-calloc 1 1320)))
+    (chk (not (or (= ap 0) (= np 0) (= pm 0) (= (extension p "clap.state") 0))) "extensions")
+    (chk (= (extension p "clap.unknown") 0) "unknown extension")
+    (chk (= (call-c-fn (c-fn (c-ptr c-ptr) -> c-ptr) (ffi-read-ptr p 80) p 0) 0) "null extension")
+    (chk (and (fx= (count ap p t) 1) (fx= (count ap p nil) 1)) "audio port counts")
+    (chk (port? ap p t 1 "mono" "Main Input") "mono input")
+    (chk (port? ap p nil 2 "stereo" "Main Output") "stereo output")
+    (shape! h 2 1 64)
+    (chk (port? ap p t 2 "stereo" "Main Input") "stereo input")
+    (chk (port? ap p nil 1 "mono" "Main Output") "mono output")
+    (shape! h 0 32 64)
+    (chk (and (fx= (count ap p t) 0) (port? ap p nil 32 "" "Main Output")) "unnamed layout")
+    (chk (and (fx= (count np p t) 1) (fx= (count np p nil) 0) (port-info np p t info)) "note ports")
+    (chk (fx= (param-count pm p) 3) "parameter count")
+    (chk (and (param-info pm p 1 info) (fx= (get32 info 0) 200) (equal (ffi-read-cstr (+ info 16) 256) "pan")
+              (close? (ffi-read-f64 info 1312) -0.5)) "parameter info")
+    (chk (and (value? pm p 300 3.0) (not (param-value pm p 999 info))) "parameter value")
+    p))
+
+;; Shapes activation refuses. No channels and no frames matters most, because nothing downstream of the guard
+;; would have failed on its own.
+(def- refused-shapes ((h int) (p int)) -> i64 !ffi
+  (shape! h 0 0 0) (put32 h (k-slabs) 0)
+  (chk (not (activate p 48000.0)) "activate without channels or frames")
+  (shape! h 0 33 64)
+  (chk (not (activate p 48000.0)) "activate 33 outputs")
+  (shape! h 33 2 64)
+  (chk (not (activate p 48000.0)) "activate 33 inputs")
+  (chk (fx= (get32 h (k-slabs)) 0) "shape refused before a slab is sized")
+  (shape! h 1 2 64)
+  (chk (not (activate p 0.0)) "activate without a rate")
+  ;; A kernel that fails to start leaves the plugin inactive and ready to try again.
+  (put32 h (k-init-error) 2)
+  (chk (and (not (activate p 48000.0)) (fx= (run-io h p 64 0 1) 0)) "activate a kernel that fails to start")
+  (put32 h (k-init-error) 0))
+
+;; Voice gates i.. were each set to zero, starting at trace entry `from`.
+(def- gates-zeroed ((h int) (from i64) (i i64)) -> i64 !ffi
+  (if (fx= i 8)
+    0
+    (let ((s (+ h (fx+ 1024 (fx* 16 (fx+ from i))))))
+      (chk (and (fx= (get32 s 0) (fx+ 1002 (fx* i 10))) (f64= (ffi-read-f64 s 8) 0.0)) "gates zeroed")
+      (gates-zeroed h from (fx+ i 1)))))
+
+;; Activation replays every shadow parameter, then zeroes the voice gates. One value moves off its default
+;; first, so a dropped or partial replay shows up in the trace.
+(def- replay ((h int) (p int)) -> i64 !ffi
+  (chk (fx= (set-param p 200 1.5) 1) "set a parameter")
+  (chk (fx= (set-param p 999 1.5) 0) "set an unknown parameter")
+  (clear! h)
+  (chk (activate p 48000.0) "activate")
+  (chk (fx= (get32 h (k-sets)) 11) "replay count")
+  (chk (and (set? h 0 100 0.25) (set? h 1 200 1.5) (set? h 2 300 3.0)) "replay values")
+  (gates-zeroed h 3 0)
+  (destroy p))
+
+;; All 32 outputs, rendered over two chunks.
+(def- wide-output ((h int)) -> i64 !ffi
+  (let ((p (make h)))
+    (shape! h 0 32 64)
+    (chk (activate p 48000.0) "activate 32 outputs")
+    (clear! h) (put32 h (k-pos) 0)
+    (chk (run? h p 100 0) "process 32 outputs")
+    (chk (and (fx= (get32 h (k-chunks)) 2) (fx= (get32 (+ h 128) 0) 64) (fx= (get32 (+ h 128) 1) 36)) "chunk sizes")
+    (chk (fx= (get32 h (k-overlaps)) 0) "32 outputs overlap")
+    (wide-channels h 0 1000)
+    (destroy p)))
+
+;; Channel c starts at c * step and counts up.
+(def- wide-channels ((h int) (c i64) (step i64)) -> i64 !ffi
+  (if (fx= c 32)
+    0
+    (let ((base (fx* c step)))
+      (chk (and (f64= (out-at h c 0) (f64 base)) (f64= (out-at h c 99) (f64 (fx+ base 99)))) "wide output samples")
+      (wide-channels h (fx+ c 1) step))))
+
+;; The widest shape needs 32 separate scratch channels on each side.
+(def- widest-shape ((h int)) -> i64 !ffi
+  (let ((p (make h)))
+    (shape! h 32 32 64)
+    (chk (activate p 48000.0) "activate 32 inputs and outputs")
+    (ramps h 0)
+    (clear! h)
+    (chk (and (run? h p 100 0) (fx= (get32 h (k-overlaps)) 0)) "process 32 inputs and outputs")
+    (wide-channels h 0 1001)
+    (destroy p)))
+
+;; A kernel with no outputs leaves the host's output buffer alone, constant mask included.
+(def- silent-kernel ((h int)) -> i64 !ffi
+  (let ((p (make h)) (pr (c-calloc 1 64)) (ab-out (audio h 524288 1)))
+    (shape! h 1 0 64)
+    (chk (activate p 48000.0) "activate without outputs")
+    (put32 pr 2 64) (ffi-write-ptr pr 24 (audio h 0 1)) (ffi-write-ptr pr 32 ab-out) (put32 pr 10 1) (put32 pr 11 1)
+    (ffi-write-u64 ab-out 24 5)
+    (chk (fx= (process p pr) 1) "process without outputs")
+    (chk (= (ffi-read-u64 ab-out 24) 5) "unused constant mask")
+    (destroy p)))
+
+;; Descriptors the adapter refuses, one bad field at a time, then the widest one it takes. `d` and `nm` are
+;; private copies of the plugin description and its note map.
+(def- descriptors ((h int)) -> i64 !ffi
+  (let ((d (c-calloc 1 56)) (nm (c-calloc 1 28)))
+    (ffi-memcpy d (+ h 952) 56) (ffi-memcpy nm (+ h 920) 28)
+    (put32 d 0 2)
+    (chk (= (create h d) 0) "create another ABI version")
+    (put32 d 0 1) (put32 d 6 65)
+    (chk (= (create h d) 0) "create 65 parameters")
+    (put32 d 6 3) (ffi-write-ptr d 32 0)
+    (chk (= (create h d) 0) "create without the parameters")
+    (ffi-write-ptr d 32 (+ h 800)) (ffi-write-ptr d 40 nm) (put32 nm 0 65)
+    (chk (= (create h d) 0) "create 65 voices")
+    (put32 nm 0 64)
+    (let ((p (create h d))) (chk (not (= p 0)) "create 64 voices") (destroy p))))
+
+;; Load a ramp of n samples from `base` into one channel.
+(def- ramp ((p int) (base i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx= i n) 0 (progn (ffi-write-f32 p (fx* i 4) (f64 (fx+ base i))) (ramp p base (fx+ i 1) n))))
+
+;; Load every input with 100 samples from 1000 times its channel.
+(def- ramps ((h int) (c i64)) -> i64 !ffi
+  (if (fx= c 32) 0 (progn (ramp (in-buf h c) (fx* c 1000) 0 100) (ramps h (fx+ c 1)))))
+
+;; Events across three chunks. Index 0 is missing, 1 runs in the third chunk, 2 in the first, 3 clamps to the
+;; last frame, and 4 sits exactly on a chunk end so it belongs to the next chunk.
+(def- split-events ((h int) (p int)) -> i64 !ffi
+  (let ((e (events (list 0 (param-ev 130 100 0.5) (param-ev 10 200 9.0) (param-ev 100000 300 7.0) (param-ev 64 100 0.75)))))
+    (ramp (in-buf h 0) 0 0 192)
+    (clear! h) (put32 h (k-pos) 1000)
+    (chk (run? h p 192 (list-of e)) "process split events")
+    (chk (fx= (get32 e 1) 8) "event gets")
+    (chk (and (got? e 0 0 1000) (got? e 1 1 1000) (got? e 2 2 1000) (got? e 3 3 1000) (got? e 4 4 1000)) "first pass order")
+    (chk (and (got? e 5 4 1064) (got? e 6 1 1128) (got? e 7 3 1128)) "later chunk order")
+    (chk (and (fx= (gets e 0) 1) (fx= (gets e 2) 1) (fx= (gets e 1) 2) (fx= (gets e 3) 2) (fx= (gets e 4) 2)) "gets per event")
+    (chk (fx= (get32 h (k-pushes)) 4) "split push count")
+    (chk (and (push-at? h 0 200 1010 2.0) (push-at? h 1 100 1064 0.75)) "early pushes")
+    (chk (and (push-at? h 2 100 1130 0.5) (push-at? h 3 300 1191 7.0)) "late pushes")
+    (chk (and (fx= (get32 h (k-chunks)) 3) (f64= (out-at h 0 191) 191.0) (f64= (out-at h 1 191) 192.0)) "split audio")))
+
+;; An input that advertises no channels is refused even though its pointers are valid. A refused push then
+;; restores both the slot attempted and the untouched dirty slot.
+(def- chunked-events ((h int)) -> i64 !ffi
+  (let ((p (make h)))
+    (chk (activate p 48000.0) "activate for events")
+    (split-events h p)
+    (clear! h)
+    (chk (and (fx= (run-io h p 64 0 0) 0) (fx= (get32 h (k-chunks)) 0)) "undersized input")
+    (chk (and (fx= (set-param p 100 0.125) 1) (fx= (set-param p 300 6.5) 1)) "dirty two slots")
+    (clear! h) (put32 h (k-error) 3)
+    (chk (and (run? h p 64 0) (fx= (get32 h (k-calls)) 1)) "refused parameter push")
+    (put32 h (k-error) 0) (clear! h)
+    (let ((next (get32 h (k-pos))))
+      (chk (run? h p 64 0) "process restored slots")
+      (chk (and (fx= (get32 h (k-pushes)) 2) (push-at? h 0 100 next 0.125) (push-at? h 1 300 next 6.5)) "restored slots"))
+    ;; Values the setter had to clamp reach the ring clamped, and NaN becomes the default.
+    (chk (and (fx= (set-param p 100 -9.0) 1) (fx= (set-param p 200 (f64/ 0.0 0.0)) 1) (fx= (set-param p 300 99.0) 1)) "set past range")
+    (let ((pm (extension p "clap.params")))
+      (chk (and (value? pm p 100 0.0) (value? pm p 200 -0.5) (value? pm p 300 10.0)) "stored values are clamped"))
+    (clear! h)
+    (chk (and (run? h p 64 0) (fx= (get32 h (k-pushes)) 3)) "process clamped values")
+    (chk (and (push? h 0 100 0.0) (push? h 1 200 -0.5) (push? h 2 300 10.0)) "clamped values")
+    (destroy p)))
+
+;; Freq, velocity and gate travel as one batch per note, with pitch normalized by the rate. Expression volume
+;; then reaches the kernel with its own value.
+(def- note-batches ((h int) (p int)) -> i64 !ffi
+  (clear! h) (put32 h (k-pos) 0)
+  (chk (run? h p 64 (list-of (events (list (note-on 0) (note-on 1) (note-on 2) (note-on 3))))) "process note-ons")
+  (chk (and (fx= (get32 h (k-pushes)) 12) (fx= (get32 h (k-calls)) 4) (fx= (get32 (push-p h 0) 2) 3)) "note batches")
+  (chk (and (push? h 0 1000 (f64/ 440.0 48000.0)) (push? h 1 1001 0.5) (push? h 2 1002 1.0)) "note batch values")
+  (chk (= (active p) 15) "four active voices")
+  (clear! h)
+  (chk (run? h p 64 (list-of (events (list (volume-ev 11 0.25))))) "process volume")
+  (chk (and (fx= (get32 h (k-pushes)) 1) (push? h 0 1011 0.25) (= (active p) 15)) "volume value"))
+
+;; Entry i of the trace is a single gate-off for `target`.
+(def- off-alone? ((h int) (i i64) (target i64)) -> bool !ffi
+  (let ((q (push-p h i))) (and (fx= (get32 q 0) target) (fx= (get32 q 2) 1) (f64= (ffi-read-f64 q 16) 0.0))))
+
+;; The kernel refuses groups, so a four-voice note-off retries as singles, each with its own batch entry in
+;; order. The one voice still refused stays pending until a later block lands it.
+(def- refused-batch ((h int) (p int)) -> i64 !ffi
+  (clear! h) (put32 h (k-no-groups) 1) (put32 h (k-refuse) 1012)
+  (chk (run? h p 64 (list-of (events (list (all-off))))) "process note-off for every voice")
+  (put32 h (k-no-groups) 0)
+  (chk (and (fx= (get32 h (k-calls)) 5) (fx= (get32 h (k-pushes)) 3)) "batch then singles")
+  (chk (and (off-alone? h 0 1002) (off-alone? h 1 1022) (off-alone? h 2 1032)) "single entries")
+  (chk (and (= (active p) 2) (= (pending p) 2)) "refused voice pending")
+  (clear! h)
+  (chk (and (run? h p 64 0) (fx= (get32 h (k-calls)) 1) (fx= (get32 h (k-pushes)) 0)) "drain refused again")
+  (chk (and (= (active p) 2) (= (pending p) 2)) "refused voice still pending")
+  (clear! h) (put32 h (k-refuse) 4294967295)
+  (chk (and (run? h p 64 0) (fx= (get32 h (k-pushes)) 1) (push? h 0 1012 0.0)) "drain lands")
+  (chk (and (= (active p) 0) (= (pending p) 0)) "no voice left"))
+
+;; n events that set no known parameter, in front of `rest`.
+(def- fillers ((n i64) (rest (list int))) -> (list int) !ffi
+  (if (fx= n 0) rest (fillers (fx- n 1) (cons (param-ev 0 999 0.0) rest))))
+
+;; The last event of the 256-event prefix still runs, and a choke right after it arms the pending mask.
+(def- suffix-choke ((h int) (p int)) -> i64 !ffi
+  (chk (and (run? h p 64 (list-of (events (list (note-on 0))))) (= (active p) 1)) "one active voice")
+  (let ((e (events (fillers 255 (list (param-ev 0 100 0.75) (note-ev 2 10 0 69 0.0))))))
+    (clear! h)
+    (chk (run? h p 64 (list-of e)) "process 257 events")
+    (chk (and (fx= (gets e 255) 1) (fx= (get32 h (k-pushes)) 1) (push? h 0 100 0.75)) "last prefix event")
+    (chk (= (pending p) 1) "choke pending"))
+  (clear! h)
+  (chk (run? h p 64 0) "drain the choke")
+  (chk (and (fx= (get32 h (k-pushes)) 1) (off-alone? h 0 1002)) "choke gate")
+  (chk (and (= (pending p) 0) (= (active p) 0)) "choke settled"))
+
+;; 2048 events fit the scan. One more could be a note-off nobody reads, so every voice is armed.
+(def- suffix-limit ((h int) (p int)) -> i64 !ffi
+  (chk (and (run? h p 64 (list-of (events (list (note-on 0) (note-on 1) (note-on 2) (note-on 3))))) (= (active p) 15)) "four voices again")
+  (chk (and (run? h p 64 (missing 2048)) (= (pending p) 0)) "2048 events")
+  (chk (and (run? h p 64 (missing 2049)) (= (pending p) 15)) "2049 events"))
+
+;; Every note case on one plugin.
+(def- notes ((h int)) -> i64 !ffi
+  (let ((p (make h)))
+    (chk (activate p 48000.0) "activate for notes")
+    (note-batches h p)
+    (refused-batch h p)
+    (suffix-choke h p)
+    (suffix-limit h p)
+    (destroy p)))
+
+;; Drain with a ring smaller than the number of pending voices, then reset active state.
+(def- drain-and-reset ((h int)) -> i64 !ffi
+  (let ((p (make h)))
+    (put32 h (k-ring) 1)
+    (chk (activate p 48000.0) "activate with a ring of one")
+    (chk (and (run? h p 64 (list-of (events (list (note-on 0) (note-on 1) (note-on 2))))) (= (active p) 7)) "three active voices")
+    (put32 h (k-error) 3)
+    (chk (and (run? h p 64 (list-of (events (list (all-off))))) (= (pending p) 7)) "three pending voices")
+    (clear! h) (put32 h (k-error) 0)
+    (chk (run? h p 64 0) "drain one voice")
+    (chk (and (fx= (get32 h (k-calls)) 1) (fx= (get32 h (k-pushes)) 1) (push? h 0 1002 0.0)) "one gate per block")
+    (chk (and (= (active p) 6) (= (pending p) 6)) "two voices left")
+    (let ((before (get32 h (k-inits))))
+      (reset p)
+      (chk (fx= (get32 h (k-inits)) (fx+ before 1)) "reset starts the kernel"))
+    (chk (and (= (active p) 0) (= (pending p) 0)) "reset clears voices")
+    (clear! h)
+    (chk (and (run? h p 64 0) (fx= (get32 h (k-calls)) 0)) "nothing drains after reset")
+    (destroy p)))
+
+;; ---- State streams ----
+;; A stream that moves at most `step` bytes per call, or reports `step` itself when that isn't positive. The
+;; CLAP struct is at 0, then size at 16, position at 24, step at 32, calls at 40 and up to 256 bytes at 64.
+(def- transfer ((s int) (buf int) (size int) (saving bool)) -> int !ffi
+  (let ((step (ffi-read-i64 s 32)) (pos (ffi-read-i64 s 24)))
+    (put32 s 10 (fx+ (get32 s 10) 1))
+    (if (<= step 0)
+      step
+      (let* ((want (if (< size step) size step))
+             (room (- (if saving 256 (ffi-read-i64 s 16)) pos))
+             (n (if (> want room) room want)))
+        (if (> n 0) (if saving (ffi-memcpy (+ (+ s 64) pos) buf n) (ffi-memcpy buf (+ (+ s 64) pos) n)))
+        (ffi-write-i64 s 24 (+ pos n))
+        (if saving (ffi-write-i64 s 16 (+ pos n)))
+        n))))
+(def- st-write ((os int) (buf int) (size int)) -> int !ffi (transfer os buf size t))
+(def- st-read ((is int) (buf int) (size int)) -> int !ffi (transfer is buf size nil))
+
+;; An empty stream to save into, and one holding the first `size` bytes another stream saved.
+(def- sink ((step i64)) -> int !ffi
+  (let ((s (c-calloc 1 320)))
+    (ffi-write-ptr s 0 s)
+    (ffi-write-ptr s 8 (ffi-callback st-write ((os c-ptr) (buf c-ptr) (size u64)) -> i64))
+    (ffi-write-i64 s 32 step)
+    s))
+(def- source ((from int) (size i64) (step i64)) -> int !ffi
+  (let ((s (sink step)))
+    (ffi-write-ptr s 8 (ffi-callback st-read ((is c-ptr) (buf c-ptr) (size u64)) -> i64))
+    (ffi-memcpy (+ s 64) (+ from 64) 256)
+    (ffi-write-i64 s 16 size)
+    s))
+
+;; Saved record i holds this parameter.
+(def- saved? ((s int) (i i64) (id i64) (v f64)) -> bool !ffi
+  (let ((r (+ s (fx+ 76 (fx* 12 i))))) (and (fx= (get32 r 0) id) (close? (ffi-read-f64 r 4) v))))
+
+;; Flush marks what it stored dirty and applies exactly those parameters. The note-off decodes to the id of a
+;; real parameter, but it isn't a parameter event. The state then saves through a stream
+;; that takes five bytes at a time, and every byte must land where it belongs, since a wrong offset step skips
+;; or repeats payload instead. A host that reports no progress, or an error, ends the call after one try.
+(def- flush-and-save ((h int)) -> int !ffi
+  (let* ((p (make h)) (pm (extension p "clap.params")) (state (extension p "clap.state")) (out (sink 5))
+         (stuck (sink 0)) (broken (sink -1)))
+    (chk (activate p 48000.0) "activate for state")
+    (clear! h)
+    (flush pm p (list-of (events (list (param-ev 0 300 8.0) (param-ev 0 999 1.0) (note-ev 1 -1 0 100 1.0)))))
+    (chk (and (fx= (get32 h (k-sets)) 1) (set? h 0 300 8.0)) "flush applies what it stored")
+    (chk (fx= (set-param p 100 0.625) 1) "change a parameter before saving")
+    (chk (save state p out) "save")
+    (chk (and (= (ffi-read-i64 out 16) 48) (fx> (get32 out 10) 8)) "saved size in short writes")
+    (chk (and (fx= (get32 (+ out 64) 1) 5) (fx= (get32 (+ out 64) 2) 3)) "saved version and count")
+    (chk (and (saved? out 0 100 0.625) (saved? out 1 200 -0.5) (saved? out 2 300 8.0)) "saved values")
+    (chk (and (not (save state p stuck)) (fx= (get32 stuck 10) 1)) "save to a stuck stream")
+    (chk (and (not (save state p broken)) (fx= (get32 broken 10) 1)) "save to a failing stream")
+    (destroy p)
+    out))
+
+;; Load the same bytes a few at a time into a fresh instance. The values arrive, and the dirty bits they carry
+;; make a bare flush apply them to the active slab. Truncated, stuck and wrong-version streams are refused.
+(def- load-and-reset ((h int) (out int)) -> i64 !ffi
+  (let* ((p (make h)) (pm (extension p "clap.params")) (state (extension p "clap.state"))
+         (in (source out 48 7)) (stuck (source out 48 0)) (old (source out 48 64)))
+    (chk (activate p 48000.0) "activate for load")
+    (chk (load state p in) "load")
+    (chk (and (= (ffi-read-i64 in 24) 48) (fx> (get32 in 10) 6)) "loaded in short reads")
+    (chk (and (value? pm p 100 0.625) (value? pm p 300 8.0)) "loaded values")
+    (clear! h)
+    (flush pm p 0)
+    (chk (fx= (get32 h (k-sets)) 3) "loaded slots are dirty")
+    (chk (and (set? h 0 100 0.625) (set? h 1 200 -0.5) (set? h 2 300 8.0)) "loaded slots applied")
+    (chk (not (load state p (source out 20 7))) "load a truncated stream")
+    (chk (and (not (load state p stuck)) (fx= (get32 stuck 10) 1)) "load from a stuck stream")
+    (put32 (+ old 64) 1 6)
+    (chk (not (load state p old)) "load another version")
+    ;; Reset zeroes the gates, then replays the shadow.
+    (clear! h)
+    (reset p)
+    (chk (and (fx= (get32 h (k-sets)) 11) (set? h 8 100 0.625)) "reset replays the shadow")
+    (destroy p)))
+
+;; Entry point: every case, over one recording host.
+(def main () -> i64 !ffi
+  (let ((h (c-calloc 1 34000)))
+    (host-set h)
+    (ffi-write-ptr h 96 (c-calloc 2 524288))
+    (write-vtable (+ h 640))
+    (describe h)
+    (let ((p (ports h))) (refused-shapes h p) (replay h p))
+    (wide-output h)
+    (widest-shape h)
+    (silent-kernel h)
+    (descriptors h)
+    (chunked-events h)
+    (notes h)
+    (drain-and-reset h)
+    (load-and-reset h (flush-and-save h))
+    (c-puts "clap adapter host cases passed")
+    0))

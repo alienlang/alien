@@ -1,8 +1,8 @@
 ;;; tests/audio_rt/clap/clap_adapter_host_test.aln -- the CLAP adapter end to end, driven by the
-;;; recording host in `tests/audio_rt/bridges/clap_adapter_host_driver.aln`.
+;;; recording Pure Alien host in `tests/audio_rt/bridges/clap_adapter_host_driver.aln`.
 ;;; Run with: build/alien --lib-dir lib --lib-dir tests/audio_rt --file tests/audio_rt/clap/clap_adapter_host_test.aln --run main -O2
 ;;; The leaf suite proves the decisions, but it can't see the C lines that call them. This suite
-;;; links `adsp_clap_adapter.c` itself against a kernel that records its callbacks, so activation,
+;;; links `adsp_clap_adapter.c` itself to a kernel that records its callbacks, so activation,
 ;;; port names, chunked events, note batches, flush and state streams all get checked where a host
 ;;; would see them. Planted faults then break one of those C lines at a time in a private copy, and
 ;;; the host must reject every copy. Prints [SKIP] without a host C compiler. Prints 0 on pass.
@@ -10,7 +10,7 @@
 (import sh :as sh)
 (import str :as s)
 (import audio_rt_host_helpers :only (find-tool repo-root))
-(import bridges.clap_adapter_host_driver :only (clap-host-source))
+(import bridges.clap_host_layout :only (check-clap-layout))
 
 ;; Host target for the leaf objects the adapter links, or "" when this host has no such target.
 (def- target () -> str !exec
@@ -32,15 +32,30 @@
                             "--emit-header" (sh/path-join dir (cat name ".h")))))
       (cat "compile " name)))
 
-;; Link the host against one copy of the adapter, live or planted with a fault. The adapter's own
-;; directory is on the include path so a private copy still finds the real header.
-(def- build-host ((cc str) (root str) (dir str) (adapter str) (bin str)) -> bool (!io !exec)
-  (ok (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" (sh/path-join root "ext/audio_rt"))
-            (cat "-I" (sh/path-join root "ext/audio_rt/clap")) (cat "-I" dir)
-            (sh/path-join dir "host.c") adapter (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
-            (sh/path-join dir "adsp_native_leaf_s.o") (sh/path-join dir "adsp_native_core_leaf_s.o") (sh/path-join dir "adsp_plugin_leaf_s.o")
-            (sh/path-join dir "adsp_clap_leaf_s.o") "-lm" "-pthread" "-o" bin)
-      (cat "build host " bin)))
+;; Compile the recording host and the context slot its callbacks share. Every binary below links these objects.
+(def- compile-host ((root str) (dir str) (tgt str)) -> bool (!io !exec)
+  (let ((alien (sh/path-join root "build/alien")) (src (sh/path-join root "tests/audio_rt/bridges")))
+    (and (ok (list alien "--lib-dir" (sh/path-join root "lib") "-O2" "--strict-types" "--verify-ir" "--caps" "ffi" "--target" tgt
+                   "--file" (sh/path-join src "clap_adapter_host_driver.aln") "--out-obj" (sh/path-join dir "host.o"))
+             "compile host")
+         (ok (list alien "--alien-s" "--hidden" "-O2" "--allow-static-mut" "--verify-ir" "--target" tgt
+                   "--file" (sh/path-join src "audio_bridge_atomic_s.aln") "--out-obj" (sh/path-join dir "slot.o"))
+             "compile context slot"))))
+
+;; The adapter's own directory stays on the include path for the private fault copies.
+(def- compile-adapter ((cc str) (root str) (dir str) (adapter str) (obj str)) -> bool (!io !exec)
+  (ok (list cc "-std=c11" "-O2" "-g" "-fno-eliminate-unused-debug-types" "-Wall" "-Wextra" "-Werror"
+            "-I" (sh/path-join root "ext/audio_rt/clap") "-I" dir "-c" adapter "-o" obj)
+      (cat "compile adapter " adapter)))
+
+;; Link the same object whose layout was checked, or a compiled private fault copy.
+(def- link-host ((cc str) (root str) (dir str) (obj str) (bin str)) -> bool (!io !exec)
+  (ok (list cc "-I" dir obj (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
+            (sh/path-join dir "host.o") (sh/path-join dir "slot.o")
+            (sh/path-join dir "adsp_native_leaf_s.o") (sh/path-join dir "adsp_native_core_leaf_s.o")
+            (sh/path-join dir "adsp_plugin_leaf_s.o") (sh/path-join dir "adsp_clap_leaf_s.o")
+            "-lm" "-pthread" "-o" bin)
+      (cat "link host " bin)))
 
 ;; Run the host. Success needs the exact line as well as exit 0, and a fault counts only when the
 ;; host names a failed check, never when a copy crashes or won't start.
@@ -61,19 +76,28 @@
     (if (fx< i 0) acc (count-text text needle (fx+ i 1) (fx+ acc 1)))))
 
 ;; One fault per C line the host covers: the shadow replay, the port names, the activation guard, a
-;; missing event header, a batch retry, expression volume, the dirty bits of flush, load and a
-;; refused push, and the offset a short stream read or write advances by.
+;; missing event header, a batch retry, expression volume, the split of the shared scratch block, the
+;; clamp and dirty bits of a stored parameter, the descriptor guards, and the offset a short stream
+;; read or write advances by.
 (def- mutants () -> (list (list str))
   (list (list "shadow-replay" "adsp_apply_shadow(ad, ctx->slab, ~0ull); adsp_zero_voice_gates"
               "adsp_apply_shadow(ad, ctx->slab, 0ull); adsp_zero_voice_gates")
         (list "mono-stereo" "{ NULL, CLAP_PORT_MONO, CLAP_PORT_STEREO }"
               "{ NULL, CLAP_PORT_STEREO, CLAP_PORT_MONO }")
         (list "activation-guard" "!adsp_s_clap_activate_ok(ctx->channels_in, ctx->channels_out, ctx->max_frames) ||" "")
+        (list "scratch-split" "ctx->channels_out ? ctx->out_ptrs : NULL, chunk"
+              "ctx->channels_out ? (ctx->channels_in ? ctx->in_ptrs : ctx->out_ptrs) : NULL, chunk")
         (list "failed-init" "ad->vt.init(ctx->slab, sr) != ADSP_OK || " "")
         (list "missing-header" "hdr ? (int64_t)hdr->time : -1" "hdr ? (int64_t)hdr->time : 4294967295")
         (list "batch-entry" "{ group, mode == ADSP_PUSH_VOLUME" "{ st[2] | st[3], mode == ADSP_PUSH_VOLUME")
         (list "volume" "matched, f[2], when" "matched, 0, when")
+        (list "set-dirty" "adsp_dirty_or(ad, 1ull << slot);
+  return 1;" "return 1;")
         (list "flush-dirty" "if (slot >= 0) dirty_add |= 1ull << slot;" "(void)slot;")
+        (list "flush-kind" "hdr->type != CLAP_EVENT_PARAM_VALUE || adsp_decode_ev(hdr, f) != 1"
+              "adsp_decode_ev(hdr, f) < 1")
+        (list "store-raw" "*bits = adsp_s_clap_param_store_slot(ADSP_PARAMS(ad), ADSP_OBJ(ad->pt), slot, *bits);"
+              "atomic_store(&ad->pt.bits[slot], (uint64_t)*bits);")
         (list "load-dirty" "if (dirty != 0ull) adsp_dirty_or(ad, dirty);"
               "if (dirty != 0ull) adsp_dirty_or(ad, 0ull);")
         (list "refused-dirty" "adsp_dirty_or(ad, dirty_mask);" "adsp_dirty_or(ad, 0ull);")
@@ -93,6 +117,12 @@
         (list "suffix-overflow" "if ((suffix >> 32) != 0)" "if (suffix < 0)")
         (list "suffix-every-voice" "0xFFFFFFFFll, -1)" "0xFFFFFFFFll, 10)")
         (list "suffix-choke" " || hdr->type == CLAP_EVENT_NOTE_CHOKE" "")
+        (list "silent-mask" "if (ab_out) ab_out->constant_mask = 0ull;"
+              "if (proc->audio_outputs_count && proc->audio_outputs) proc->audio_outputs[0].constant_mask = 0ull;")
+        (list "create-scalars" "desc->abi_version != ADSP_ABI_VERSION_V1 || desc->param_count > ADSP_MAX_PARAMS ||
+      (desc->param_count > 0u && !desc->params) || !adsp_s_clap_validate_create(desc->abi_version, desc->param_count, desc->params ? 1 : 0,"
+              "!adsp_s_clap_validate_create(ADSP_ABI_VERSION_V1, 0, 0,")
+        (list "create-voices" "desc->note_map ? desc->note_map->voice_count : 0) ||" "0) ||")
         (list "write-offset" "os->write(os, p + off, sz - off)" "os->write(os, p, sz - off)")
         (list "read-offset" "is->read(is, p + off, sz - off)" "is->read(is, p, sz - off)")))
 
@@ -101,26 +131,29 @@
   (if (null ms)
     killed
     (let* ((m (car ms)) (name (at m 0)) (old (at m 1))
-           (path (sh/path-join dir "mutant.c")) (bin (sh/path-join dir "mutant")))
+           (path (sh/path-join dir "mutant.c")) (obj (sh/path-join dir "mutant.o")) (bin (sh/path-join dir "mutant")))
       (if (not (fx= (count-text src old 0 0) 1))
         (progn (print-err (cat "[FAIL] clap_adapter_host_test: fault " name " doesn't name one place")) -1)
         (progn (write-file path (s/replace-all src old (at m 2)))
-               (if (and (build-host cc root dir path bin) (check-run bin name))
+               (if (and (compile-adapter cc root dir path obj) (link-host cc root dir obj bin) (check-run bin name))
                  (run-mutants cc root dir src (cdr ms) (fx+ killed 1))
                  -1))))))
 
-;; Compile the four leaves, run the host on the live adapter, then the faults.
+;; Check the layouts, compile the host and the four leaves, run the live adapter, then the faults.
 (def- run-in ((root str) (dir str) (cc str) (tgt str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((adapter (sh/path-join root "ext/audio_rt/clap/adsp_clap_adapter.c")))
-    (write-file (sh/path-join dir "host.c") (clap-host-source))
-    (if (and (compile-leaf root dir tgt "lib/audio_rt/adsp_native_leaf_s.aln" "adsp_native_leaf_s" nil)
+  (let ((adapter (sh/path-join root "ext/audio_rt/clap/adsp_clap_adapter.c"))
+        (obj (sh/path-join dir "adapter.o")))
+    (if (and (compile-host root dir tgt)
+             (compile-leaf root dir tgt "lib/audio_rt/adsp_native_leaf_s.aln" "adsp_native_leaf_s" nil)
              (compile-leaf root dir tgt "ext/audio_rt/native/adsp_native_core_leaf_s.aln" "adsp_native_core_leaf_s" t)
              (compile-leaf root dir tgt "ext/audio_rt/native/adsp_plugin_leaf_s.aln" "adsp_plugin_leaf_s" t)
              (compile-leaf root dir tgt "ext/audio_rt/clap/adsp_clap_leaf_s.aln" "adsp_clap_leaf_s" nil)
-             (build-host cc root dir adapter (sh/path-join dir "host"))
+             (compile-adapter cc root dir adapter obj)
+             (check-clap-layout cc root tgt obj)
+             (link-host cc root dir obj (sh/path-join dir "host"))
              (check-run (sh/path-join dir "host") ""))
-      (let ((killed (run-mutants cc root dir (read-file adapter) (mutants) 0)))
-        (if (fx= killed (len (mutants)))
+      (let* ((ms (mutants)) (killed (run-mutants cc root dir (read-file adapter) ms 0)))
+        (if (fx= killed (len ms))
           (progn (print (cat "[PASS] clap_adapter_host_test (live adapter through a recording host, "
                              (str killed) " planted C faults killed)")) 0)
           1))
@@ -128,7 +161,7 @@
 
 ;; Entry point: 0 on pass, and the runner reads that as the suite's result.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((tgt (target)) (cc (or (find-tool "clang") (find-tool "cc"))))
+  (let ((tgt (target)) (cc (or (find-tool "cc") (find-tool "clang"))))
     (if (or (equal tgt "") (null cc))
       (progn (print "[SKIP] clap_adapter_host_test: no host C compiler or target") 0)
       (sh/with-temp-dir "adsp-clap-host" (lambda ((dir str)) -> i64 (run-in (repo-root) dir cc tgt))))))
