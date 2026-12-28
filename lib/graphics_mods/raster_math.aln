@@ -56,14 +56,9 @@
   (def f64-max ((a f64) (b f64)) -> f64
     (if (f64> a b) a b))
 
-  ;; Private raw-f64 twins of f64-finite?, f64-le, f64-ge and f64-abs for this module's hot paths (closed-world
-  ;; helpers take and return unboxed f64; the exported versions box at every cross-module call).
+  ;; Private raw-f64 twin of f64-finite? for closed-world calls.
   (def- fin? ((x f64)) -> bool
     (f64= (f64- x x) 0.0))
-
-  ;; Private twin of f64-le.
-  (def- fle ((a f64) (b f64)) -> bool
-    (or (f64< a b) (f64= a b)))
 
   ;; Private twin of f64-ge.
   (def- fge ((a f64) (b f64)) -> bool
@@ -179,71 +174,55 @@
         (f64* r2)
         (f64+ 1.0))))
 
-  ;; Argument of the quadrant split of a finite x: x itself, x reduced modulo 2*pi beyond 1e8, or 0.0 at 2^52 and
-  ;; above (whole periods only).
+  ;; Reduces finite angles above 1e8 in magnitude; at 2^52 and above returns zero.
   (def- trig-xr ((x f64)) -> f64
-    (cond
-      ((fge (fabs x) 4503599627370496.0) 0.0)
-      ((f64> (fabs x) 1.0e8)
-       (f64- x (f64* (f64-floor (f64* x 0.15915494309189535)) 6.283185307179586)))
-      (t x)))
+    (let ((ax (fabs x)))
+      (cond
+        ((not (f64> ax 1.0e8)) x)
+        ((not (f64< ax 4503599627370496.0)) 0.0)
+        (t (let* ((turns (f64* x 0.15915494309189535))
+                  (whole (f64-trunc turns))
+                  (floor (if (f64< turns whole) (f64- whole 1.0) whole)))
+             (f64- x (f64* floor 6.283185307179586)))))))
 
-  ;; Quadrant index k = round(xr * 2 / pi) of trig-xr's result, clamped like safe-round-i64 into +/-1e9.
+  ;; Rounds xr * 2 / pi away from zero at ties. Unreduced |xr| is at most 1e8;
+  ;; reduction below 2^52 leaves |xr| < 16 even with rounding, so no clamp is needed.
   (def- trig-k ((kf f64)) -> i64
-    (if (f64< kf 0.0)
-      (trig-trunc (f64- kf 0.5))
-      (trig-trunc (f64+ kf 0.5))))
-
-  ;; safe-trunc-i64 of x into [-1e9, 1e9].
-  (def- trig-trunc ((x f64)) -> i64
-    (cond
-      ((not (fin? x)) (if (f64> x 0.0) 1000000000 -1000000000))
-      ((fle x -1000000000.0) -1000000000)
-      ((fge x 1000000000.0) 1000000000)
-      (t (let ((v (f64->int (f64* x 1.0))))
-           (cond ((fx< v -1000000000) -1000000000) ((fx> v 1000000000) 1000000000) (t v))))))
+    (fx+ (f64->int (f64+ kf (if (f64< kf 0.0) -0.5 0.5))) 0))
 
   ;; Residual r = xr - k * pi/2 in [-pi/4, pi/4] (three-part Cody-Waite constant, fk = (f64 k)).
   (def- trig-r ((xr f64) (fk f64)) -> f64
     (f64- (f64- (f64- xr (f64* fk 1.5707963109016418)) (f64* fk 1.5893254712295857e-8))
           (f64* fk 6.123233932053594e-17)))
 
-  ;; Private raw sine of finite x (see f64-sin).
-  (def- fsin ((x f64)) -> f64
-    (let* ((xr (trig-xr x))
-           (k (trig-k (f64* xr 0.6366197723675814)))
-           (q (fxand k 3))
-           (r (trig-r xr (f64 k))))
-      (cond
-        ((fx= q 0) (sin-poly r))
-        ((fx= q 1) (cos-poly r))
-        ((fx= q 2) (f64- 0.0 (sin-poly r)))
-        (t (f64- 0.0 (cos-poly r))))))
+  ;; Evaluates one quadrant. Cosine uses the next quadrant with the same residual.
+  (def- trig-wave ((r f64) (k i64)) -> f64
+    (let* ((q (fxand k 3))
+           (v (if (fx= (fxand q 1) 0) (sin-poly r) (cos-poly r))))
+      (if (fx< q 2) v (f64- 0.0 v))))
 
-  ;; Private raw cosine of finite x (see f64-cos).
-  (def- fcos ((x f64)) -> f64
+  ;; Reduces a finite angle for the requested phase of the wave.
+  (def- trig-angle ((x f64) (phase i64)) -> f64
     (let* ((xr (trig-xr x))
-           (k (trig-k (f64* xr 0.6366197723675814)))
-           (q (fxand k 3))
-           (r (trig-r xr (f64 k))))
-      (cond
-        ((fx= q 0) (cos-poly r))
-        ((fx= q 1) (f64- 0.0 (sin-poly r)))
-        ((fx= q 2) (f64- 0.0 (cos-poly r)))
-        (t (sin-poly r)))))
+           (k (trig-k (f64* xr 0.6366197723675814))))
+      (trig-wave (trig-r xr (f64 k)) (fx+ k phase))))
 
   ;; Pure f64 sine; returns 0.0 on non-finite input (the exact * 1.0 lets the private chain return raw f64).
   (def f64-sin ((x f64)) -> f64
-    (if (not (fin? x)) 0.0 (f64* (fsin x) 1.0)))
+    (if (not (fin? x)) 0.0 (f64* (trig-angle x 0) 1.0)))
 
   ;; Pure f64 cosine; returns 1.0 on non-finite input.
   (def f64-cos ((x f64)) -> f64
-    (if (not (fin? x)) 1.0 (f64* (fcos x) 1.0)))
+    (if (not (fin? x)) 1.0 (f64* (trig-angle x 1) 1.0)))
 
   ;; Pure f64 tangent; returns 0.0 when cos(x) is near zero or input is non-finite.
   (def f64-tan ((x f64)) -> f64
-    (let ((c (f64-cos x)))
-      (if (f64< (f64-abs c) 1.0e-15) 0.0 (f64/ (f64-sin x) c))))
+    (if (not (fin? x)) 0.0
+      (let* ((xr (trig-xr x))
+             (k (trig-k (f64* xr 0.6366197723675814)))
+             (r (trig-r xr (f64 k)))
+             (c (trig-wave r (fx+ k 1))))
+        (if (f64< (fabs c) 1.0e-15) 0.0 (f64/ (trig-wave r k) c)))))
 
   ;; For |z| <= 0.268, the first omitted term |z|^23 / 23 is below 3.1e-15.
   ;; This leaves room for rounding within the 1e-14 absolute error bound.
@@ -350,11 +329,15 @@
   (def mat-scale ((sx f64) (sy f64)) -> Matrix
     (make-matrix sx 0.0 0.0 sy 0.0 0.0))
 
-  ;; Counterclockwise rotation matrix by rad radians.
+  ;; Counterclockwise rotation matrix; both trig terms share one range reduction.
   (def mat-rotate ((rad f64)) -> Matrix
-    (let ((co (f64-cos rad))
-          (si (f64-sin rad)))
-      (make-matrix co si (f64- 0.0 si) co 0.0 0.0)))
+    (if (not (fin? rad)) (mat-id)
+      (let* ((xr (trig-xr rad))
+             (k (trig-k (f64* xr 0.6366197723675814)))
+             (r (trig-r xr (f64 k)))
+             (co (trig-wave r (fx+ k 1)))
+             (si (trig-wave r k)))
+        (make-matrix co si (f64- 0.0 si) co 0.0 0.0))))
 
   ;; Rotation matrix by deg degrees (SVG rotate(deg) convention).
   (def mat-rotate-deg ((deg f64)) -> Matrix
@@ -446,19 +429,33 @@
       (scan-digits s (fx+ i 1) end)
       i))
 
-  ;; Accumulates a short decimal mantissa into an exact integer for the zero-alloc fast path.
-  (def- fast-dec-digits ((s str) (i i64) (end i64) (acc i64)) -> i64
-    (if (fx>= i end)
-      acc
-      (fast-dec-digits s (fx+ i 1) end (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+  ;; Scans digits and at most one point, remembering the first fractional byte.
+  ;; Masking the byte minus '0' rejects wrapped negatives; the accumulator is used only for up to 14 digits.
+  (def- scan-mantissa ((s str) (i i64) (end i64) (acc i64) (frac i64)) -> (values i64 i64 i64)
+    (if (fx< i end)
+      (let ((d (fx- (byte s i) 48)))
+        (cond
+          ((fx< (fxand d 255) 10) (scan-mantissa s (fx+ i 1) end (fx+ (fx* acc 10) d) frac))
+          ((and (fx= d -2) (fx< frac 0)) (scan-mantissa s (fx+ i 1) end acc (fx+ i 1)))
+          (t (values i acc frac))))
+      (values i acc frac)))
 
-  ;; Table of exact binary64 powers 10^k for k in 0..15 (exact division yields 0.5-ULP Clinger rounding).
+  ;; Builds 10^k exactly for 0 <= k <= 14; every intermediate fits in 53 bits.
   (def- pow10 ((k i64)) -> f64
-    (cond
-      ((fx= k 0) 1.0) ((fx= k 1) 10.0) ((fx= k 2) 100.0) ((fx= k 3) 1000.0)
-      ((fx= k 4) 10000.0) ((fx= k 5) 100000.0) ((fx= k 6) 1000000.0) ((fx= k 7) 10000000.0)
-      ((fx= k 8) 100000000.0) ((fx= k 9) 1000000000.0) ((fx= k 10) 10000000000.0) ((fx= k 11) 100000000000.0)
-      ((fx= k 12) 1000000000000.0) ((fx= k 13) 10000000000000.0) ((fx= k 14) 100000000000000.0) (t 1000000000000000.0)))
+    (let* ((lo (cond ((fx= (fxand k 3) 0) 1.0) ((fx= (fxand k 3) 1) 10.0)
+                     ((fx= (fxand k 3) 2) 100.0) (t 1000.0)))
+           (hi (cond ((fx< k 4) 1.0) ((fx< k 8) 10000.0) ((fx< k 12) 100000000.0) (t 1000000000000.0))))
+      (f64* lo hi)))
+
+  ;; Consumes an exponent only when there is at least one digit after its optional sign.
+  (def- scan-exponent ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (fx= (fxor (byte s i) 32) 101))
+      (let* ((start (fx+ i 1))
+             (digits (if (and (fx< start end) (let ((b (byte s start))) (or (fx= b 43) (fx= b 45))))
+                       (fx+ start 1) start))
+             (stop (scan-digits s digits end)))
+        (if (fx> stop digits) stop i))
+      i))
 
   ;; Scans one finite SVG/CSS decimal number at s[pos .. end) without raising.
   ;; Returns (values ok? value next-pos). Clamps end to (len s) and rejects negative pos or non-finite overflow cleanly.
@@ -469,37 +466,24 @@
         (values nil 0.0 pos)
         (let* ((b0 (byte s pos))
                (neg (fx= b0 45))
-               (p1 (if (or neg (fx= b0 43)) (fx+ pos 1) pos))
-               (i1 (scan-digits s p1 e))
-               (has-int (fx> i1 p1))
-               (has-dot (and (fx< i1 e) (fx= (byte s i1) 46)))
-               (f0 (if has-dot (fx+ i1 1) i1))
-               (f1 (if has-dot (scan-digits s f0 e) i1))
-               (has-frac (fx> f1 f0)))
-          (if (not (or has-int has-frac))
-            (values nil 0.0 pos)
-            (let* ((has-e (and (fx< f1 e) (let ((be (byte s f1))) (or (fx= be 101) (fx= be 69)))))
-                   (e0 (if has-e (fx+ f1 1) f1))
-                   (e1 (if (and has-e (fx< e0 e) (let ((bs (byte s e0))) (or (fx= bs 43) (fx= bs 45))))
-                         (fx+ e0 1) e0))
-                   (e2 (if has-e (scan-digits s e1 e) f1))
-                   (valid-e (and has-e (fx> e2 e1)))
-                   (fin (if valid-e e2 f1))
-                   (n-int (fx- i1 p1))
-                   (n-frac (fx- f1 f0)))
-              (cond
-                ((and (not valid-e) (fx<= (fx+ n-int n-frac) 14))
-                 (let* ((iv (fast-dec-digits s p1 i1 0))
-                        (fv (if has-frac (fast-dec-digits s f0 f1 iv) iv))
-                        (mag (if (fx= n-frac 0) (f64 fv) (f64/ (f64 fv) (pow10 n-frac))))
-                        (val (if neg (f64* -1.0 mag) mag)))
-                   (values t val fin)))
-                ((fx> (fx- fin pos) 320) (values nil 0.0 fin))
-                (t
-                 (let ((v (f64 (sub s pos fin))))
-                   (if (f64-finite? v)
-                     (values t v fin)
-                     (values nil 0.0 fin)))))))))))
+               (p1 (if (or neg (fx= b0 43)) (fx+ pos 1) pos)))
+          (bind (stop mantissa frac) (scan-mantissa s p1 e 0 -1)
+            (let ((n (fx- (fx- stop p1) (if (fx< frac 0) 0 1))))
+              (if (fx= n 0)
+                (values nil 0.0 pos)
+                (let ((fin (scan-exponent s stop e)))
+                  (cond
+                    ((and (fx= fin stop) (fx<= n 14))
+                     (let* ((mag (if (or (fx< frac 0) (fx= frac stop)) (f64 mantissa)
+                                   (f64/ (f64 mantissa) (pow10 (fx- stop frac)))))
+                            (val (if neg (f64* -1.0 mag) mag)))
+                       (values t val fin)))
+                    ((fx> (fx- fin pos) 320) (values nil 0.0 fin))
+                    (t
+                     (let ((v (f64 (sub s pos fin))))
+                       (if (f64-finite? v)
+                         (values t v fin)
+                         (values nil 0.0 fin)))))))))))))
 
   ;; ============================================================
   ;; Early-Exit Opacity Check & Shared Scanline Helpers
