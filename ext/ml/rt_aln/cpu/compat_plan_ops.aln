@@ -42,7 +42,8 @@
 ;;; Kernels here are private and portable, so the module needs only lib/ and cpu.rt_iface.
 
 (module cpu.compat_plan_ops
-  (export register-compat-plan-ops-verbs! compat-plan-op-call compat-plan-op-names compat-readonly-view?)
+  (export register-compat-plan-ops-verbs! compat-plan-op-call compat-plan-op-names compat-readonly-view?
+          view-entry-present? plan-ranges-separate?)
   (import cpu.rt_iface :as rt)
   (import macros :as m)
   (import ml.math_pure :as math)
@@ -55,6 +56,7 @@
   (extern-c c-strtof-l "strtof_l" ((s c-ptr) (end c-ptr) (loc c-ptr)) -> f32)
   (extern-c c-strtod-l "strtod_l" ((s c-ptr) (endptr c-ptr) (loc c-ptr)) -> f64)
   (extern-c c-errno "__errno_location" () -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
 
   ;; ---- Results, sizes and arguments ----
 
@@ -112,6 +114,9 @@
       ((> acc 1844674407370955161) -1)
       (t (u64-of s (fx+ i 1) (+ (* acc 10) (fx- (byte s i) 48))))))
 
+  ;; A half-open byte range is invalid when its exclusive endpoint wraps around the 64-bit address space.
+  (def- range-wraps? ((base int) (end int)) -> bool (u64< end base))
+
   ;; Resolves a handle token to a live host tensor. A handle may be any unsigned 64-bit integer, but no tensor has one
   ;; that doesn't fit in a fixnum. An empty tensor may have no memory at all.
   (def- slot-at ((st rt/RtState) (args (list str)) (i i64) (name str)) -> (pair sym any) !ffi
@@ -124,8 +129,10 @@
             (cond
               ((eq (car r) 'err) (rt/err-val "ERR_STALE_HANDLE" (cat "stale handle for " name)))
               ((or (rt/tensorslot-is-cuda (cdr r))
-                   (and (fx> (rt/tensorslot-numel (cdr r)) 0) (fx= (rt/tensorslot-host-ptr (cdr r)) 0)))
+                   (and (fx> (rt/tensorslot-numel (cdr r)) 0) (u64= (ptr (cdr r)) 0)))
                (rt/err-val "ERR_INVALID_ARG" (cat name " must be a host tensor")))
+              ((range-wraps? (ptr (cdr r)) (u64+ (ptr (cdr r)) (rt/tensorslot-nbytes (cdr r))))
+               (rt/err-val "ERR_INVALID_ARG" (cat name " byte range wraps around")))
               (t r)))))))
 
   ;; Resolves a handle token, or nil for "none".
@@ -141,8 +148,16 @@
   (def- done ((s rt/TensorSlot)) -> (pair sym any)
     (rt/ok-val (rt/tensorslot-handle s)))
 
-  ;; Short accessors, since almost every line below needs one.
+  ;; TensorSlot still exposes a fixnum host pointer. Full-width host-ptr storage in rt_iface and its callers
+  ;; is a separate migration; the checks here do not narrow addresses further.
   (def- ptr ((s rt/TensorSlot)) -> i64 (rt/tensorslot-host-ptr s))
+
+  ;; Kernel arguments still use fixnums. Reject an unrepresentable derived pointer instead of truncating it.
+  (def- ptr+ ((p i64) (off i64)) -> i64
+    (let ((addr (+ p off)))
+      (if (fixnump addr) addr (error "plan kernel address exceeds fixnum range"))))
+
+  ;; Short accessors for element count and dtype.
   (def- numel ((s rt/TensorSlot)) -> i64 (rt/tensorslot-numel s))
   (def- dtype ((s rt/TensorSlot)) -> i64 (rt/tensorslot-dtype s))
 
@@ -187,15 +202,15 @@
                ;; One zeroed buffer: an aligned end pointer followed by the NUL-terminated token.
                (buf (rt/rt-host-alloc! st (fx+ (len s) 9))))
       (let ((loc (c-newlocale 2 "C" 0)))            ; LC_NUMERIC_MASK
-        (if (= loc 0)
-          (progn (rt/rt-host-free! st buf) (rt/err-val "ERR_OOM" "no memory for the C locale"))
-          (let ((start (fx+ buf 8)) (errno (c-errno)))
+        (if (u64= loc 0)
+          (progn (c-free buf) (rt/err-val "ERR_OOM" "no memory for the C locale"))
+          (let ((start (u64+ buf 8)) (errno (c-errno)))
             (ffi-write-bytes start (len s) s)
             (ffi-write-i32 errno 0 0)
             (let* ((v (c-strtod-l start buf loc)) (range (fx= (ffi-read-i32 errno 0) 34)) ; ERANGE
-                   (end (ffi-read-ptr buf 0)) (consumed (and (not (= end start)) (= end (fx+ start (len s))))))
+                   (end (ffi-read-ptr buf 0)) (consumed (and (not (u64= end start)) (u64= end (u64+ start (len s))))))
               (c-freelocale loc)
-              (rt/rt-host-free! st buf)
+              (c-free buf)
               (cond
                 ((not consumed) (bad-line (cat "invalid number for " name)))
                 ((or range (not (finite? v))) (bad-line (cat name " is out of range")))
@@ -233,10 +248,10 @@
     (m/let-ok ((buf (rt/rt-host-alloc! st (fx+ (len s) 1))))
       (let ((loc (c-newlocale 2 "C" 0)))            ; LC_NUMERIC_MASK
         (ffi-write-bytes buf (len s) s)
-        (let ((v (cond ((= loc 0) 0.0) (wide (c-strtod-l buf 0 loc)) (t (c-strtof-l buf 0 loc)))))
-          (if (= loc 0) 0 (c-freelocale loc))
-          (rt/rt-host-free! st buf)
-          (if (= loc 0) (rt/err-val "ERR_OOM" "no memory for the C locale") (rt/ok-val v))))))
+        (let* ((missing (u64= loc 0)) (v (cond (missing 0.0) (wide (c-strtod-l buf 0 loc)) (t (c-strtof-l buf 0 loc)))))
+          (if missing 0 (c-freelocale loc))
+          (c-free buf)
+          (if missing (rt/err-val "ERR_OOM" "no memory for the C locale") (rt/ok-val v))))))
 
   ;; Rounds a decimal token to f32 once, in the C locale whatever the process locale is.
   (def- text->f32 ((st rt/RtState) (s str)) -> (pair sym any) !ffi
@@ -387,7 +402,7 @@
   (def- pack-columns! ((dst i64) (b i64) (k i64) (w i64) (j i64) (p i64)) -> i64 !ffi
     (cond
       ((fx>= j w) 0)
-      ((fx>= p k) (pack-columns! dst (fx+ b (fx* k 4)) k w (fx+ j 1) 0))
+      ((fx>= p k) (pack-columns! dst (ptr+ b (fx* k 4)) k w (fx+ j 1) 0))
       (t
        (ffi-write-i32 dst (fx* (fx+ (fx* p w) j) 4) (ffi-read-i32 b (fx* p 4)))
        (pack-columns! dst b k w j (fx+ p 1)))))
@@ -414,11 +429,11 @@
 
   ;; Adds rows [p, k) of b, each times its element of a. Consecutive elements are as apart in a, and rows bs in b.
   (def- add-product! ((acc i64) (a i64) (as i64) (b i64) (bs i64) (p i64) (k i64) (w i64)) -> i64 !ffi
-    (let ((row (fx+ b (fx* (fx* p bs) 4))) (step (fx* bs 4)))
+    (let ((row (ptr+ b (fx* (fx* p bs) 4))) (step (fx* bs 4)))
       (cond
         ((fx>= p k) 0)
         ((fx>= (fx- k p) 4)
-         (add-rows4! acc row (fx+ row step) (fx+ row (fx* step 2)) (fx+ row (fx* step 3))
+         (add-rows4! acc row (ptr+ row step) (ptr+ row (fx* step 2)) (ptr+ row (fx* step 3))
                      (f32@ a (fx* p as)) (f32@ a (fx* (fx+ p 1) as)) (f32@ a (fx* (fx+ p 2) as)) (f32@ a (fx* (fx+ p 3) as))
                      0 w)
          (add-product! acc a as b bs (fx+ p 4) k w))
@@ -439,8 +454,8 @@
       0
       (progn
         (rt/rt-memset acc 0 (fx* w 8))
-        (add-product! acc (fx+ a (fx* (fx* i ars) 4)) acs b bs 0 k w)
-        (store-sums! (fx+ c (fx* (fx* i n) 4)) acc alpha 0 w)
+        (add-product! acc (ptr+ a (fx* (fx* i ars) 4)) acs b bs 0 k w)
+        (store-sums! (ptr+ c (fx* (fx* i n) 4)) acc alpha 0 w)
         (gemm-rows! k alpha a ars acs b bs c n acc w (fx+ i 1) m))))
 
   ;; Fills output columns [j, n), 256 at a time so that a block of b stays in cache. ws holds one row of sums, then a
@@ -449,10 +464,10 @@
                       (j i64)) -> i64 !ffi
     (if (fx>= j n)
       0
-      (let* ((w (if (fx< (fx- n j) 256) (fx- n j) 256)) (pack (fx+ ws 2048)))
-        (if tb (pack-columns! pack (fx+ b (fx* (fx* j k) 4)) k w 0 0) 0)
-        (gemm-rows! k alpha a (if ta 1 k) (if ta m 1) (if tb pack (fx+ b (fx* j 4))) (if tb w n)
-                    (fx+ c (fx* j 4)) n ws w 0 m)
+      (let* ((w (if (fx< (fx- n j) 256) (fx- n j) 256)) (pack (ptr+ ws 2048)))
+        (if tb (pack-columns! pack (ptr+ b (fx* (fx* j k) 4)) k w 0 0) 0)
+        (gemm-rows! k alpha a (if ta 1 k) (if ta m 1) (if tb pack (ptr+ b (fx* j 4))) (if tb w n)
+                    (ptr+ c (fx* j 4)) n ws w 0 m)
         (gemm-blocks! ta tb m n k alpha a b c ws (fx+ j w)))))
 
   ;; Fills n f32 elements from an array in any small float format.
@@ -471,34 +486,49 @@
 
   ;; ---- Overlapping operands ----
 
-  ;; Borrowed tensors can start anywhere in another tensor's memory, so operands are compared as byte ranges. A call
-  ;; lists the two edges of every range [start, start + bytes) as four times the address plus a kind: 0 ends a write,
-  ;; 1 ends a read, 2 starts a read, 3 starts a write. Sorted, ends come before starts at one address, so ranges that
-  ;; only touch don't overlap. User addresses stay below 2^57, which leaves the sums in fixnum range.
+  ;; A borrowed operand can start anywhere within another. Keep its full address separate from its byte count.
+  (type ByteRanges (list (tuple int i64 bool)))
 
-  ;; Adds the range of an operand. Absent and empty operands cover no bytes.
-  (def- touch ((edges (list i64)) (s (? rt/TensorSlot)) (write bool)) -> (list i64)
-    (if (or (null s) (fx<= (rt/tensorslot-nbytes s) 0))
-      edges
-      (let* ((a (fx* (ptr s) 4)) (b (fx+ a (fx* (rt/tensorslot-nbytes s) 4))))
-        (cons (fx+ a (if write 3 2)) (cons (fx+ b (if write 0 1)) edges)))))
+  ;; At a shared address, ends (0 write, 1 read) sort before starts (2 read, 3 write). Adjacent ranges do not overlap.
+  (struct Edge (addr int) (kind i64))
+
+  ;; Unsigned ordering preserves the entire address, including bit 63.
+  (impl (s/Ord Edge)
+    (def cmp ((a Edge) (b Edge)) -> i64
+      (cond
+        ((u64< (edge-addr a) (edge-addr b)) -1)
+        ((u64< (edge-addr b) (edge-addr a)) 1)
+        (t (fx- (edge-kind a) (edge-kind b))))))
+
+  ;; Collects an operand's byte range without reading its storage.
+  (def- touch ((ranges ByteRanges) (s (? rt/TensorSlot)) (write bool)) -> ByteRanges
+    (if (null s) ranges (cons (vec (ptr s) (rt/tensorslot-nbytes s) write) ranges)))
 
   ;; Adds operands that are only read.
-  (def- touch-reads ((edges (list i64)) (xs (list (? rt/TensorSlot)))) -> (list i64)
-    (if (null xs) edges (touch-reads (touch edges (car xs) nil) (cdr xs))))
+  (def- touch-reads ((ranges ByteRanges) (xs (list (? rt/TensorSlot)))) -> ByteRanges
+    (if (null xs) ranges (touch-reads (touch ranges (car xs) nil) (cdr xs))))
 
-  ;; Walks sorted edges with the number of open reads and writes. A write must open alone, and a read beside no write.
-  (def- edges-ok? ((edges (list i64)) (reads i64) (writes i64)) -> bool
+  ;; A write must start alone, and a read must start with no open write.
+  (def- edges-ok? ((edges (list Edge)) (reads i64) (writes i64)) -> bool
     (if (null edges) t
-      (case (fxand (car edges) 3)
+      (case (edge-kind (car edges))
         (0 (edges-ok? (cdr edges) reads (fx- writes 1)))
         (1 (edges-ok? (cdr edges) (fx- reads 1) writes))
-        (2 (if (fx= writes 0) (edges-ok? (cdr edges) (fx+ reads 1) writes) nil))
-        (else (if (fx= (fx+ reads writes) 0) (edges-ok? (cdr edges) reads 1) nil)))))
+        (2 (and (fx= writes 0) (edges-ok? (cdr edges) (fx+ reads 1) writes)))
+        (else (and (fx= (fx+ reads writes) 0) (edges-ok? (cdr edges) reads 1))))))
 
-  ;; True when no written range shares a byte with another range. O(n log n) for n operands.
-  (def- separate? ((edges (list i64))) -> bool
-    (edges-ok? (s/sort-i64s edges) 0 0))
+  ;; Reject a wrapping range even when another operand is empty. Sort only nonempty ranges.
+  (def- range-sweep ((ranges ByteRanges) (edges (list Edge))) -> bool
+    (if (null ranges) (edges-ok? (s/sort-ord edges) 0 0)
+      (let* ((r (car ranges)) (base (at r 0)) (bytes (at r 1)) (write (at r 2)) (end (u64+ base bytes)))
+        (cond
+          ((or (fx< bytes 0) (range-wraps? base end)) nil)
+          ((fx= bytes 0) (range-sweep (cdr ranges) edges))
+          (t (range-sweep (cdr ranges) (cons (make-edge base (if write 3 2))
+                                            (cons (make-edge end (if write 0 1)) edges))))))))
+
+  ;; True when no range wraps and no written byte is shared. O(n log n) for n (address, byte count, write?) tuples.
+  (def plan-ranges-separate? ((ranges ByteRanges)) -> bool (range-sweep ranges nil))
 
   ;; ---- Shared memory ----
 
@@ -520,12 +550,12 @@
   (def- LEDGER-WORD () -> i64 504)
 
   ;; Reads and writes an i64 at a byte offset.
-  (def- i64@ ((p i64) (off i64)) -> i64 !ffi (ffi-read-i64-fx p off))
-  (def- i64! ((p i64) (off i64) (v i64)) -> i64 !ffi (progn (ffi-write-i64 p off v) 0))
+  (def- i64@ ((p int) (off i64)) -> i64 !ffi (ffi-read-i64-fx p off))
+  (def- i64! ((p int) (off i64) (v i64)) -> i64 !ffi (progn (ffi-write-i64 p off v) 0))
 
   ;; Address of slot idx. It changes when the tensor table grows.
-  (def- slot-addr ((st rt/RtState) (idx i64)) -> i64 !ffi
-    (fx+ (ffi-read-i64-fx (rt/rtstate-raw st) 64) (fx* idx 144)))
+  (def- slot-addr ((st rt/RtState) (idx i64)) -> int !ffi
+    (u64+ (ffi-read-ptr (rt/rtstate-raw st) 64) (fx* idx 144)))
 
   ;; Takes a slot without a handle from the free list, or returns -1 when the table is full. If the list is empty,
   ;; allocating and freeing an empty tensor puts a slot on it.
@@ -538,21 +568,21 @@
         (if (fx< idx 0) -1
           (let ((p (slot-addr st idx)))
             (ffi-write-i64 raw 96 (i64@ p 128))
-            (rt/rt-memset p 0 144)
+            (ffi-memset p 0 144)
             (i64! p 56 1)
             idx)))))
 
   ;; Frees the memory of a slot from take-slot! and puts the slot back on the free list.
   (def- give-slot! ((st rt/RtState) (idx i64)) -> i64 !ffi
     (let ((raw (rt/rtstate-raw st)) (p (slot-addr st idx)))
-      (rt/rt-host-free! st (i64@ p 8))
-      (rt/rt-memset p 0 144)
+      (c-free (ffi-read-ptr p 8))
+      (ffi-memset p 0 144)
       (i64! p 128 (ffi-read-i64-fx raw 96))
       (ffi-write-i64 raw 96 idx)
       0))
 
   ;; Address of the ledger's slot, or 0 before the first VIEW.
-  (def- ledger ((st rt/RtState)) -> i64 !ffi
+  (def- ledger ((st rt/RtState)) -> int !ffi
     (let ((n (ffi-read-i64-fx (rt/rtstate-raw st) (LEDGER-WORD)))) (if (fx= n 0) 0 (slot-addr st (fx- n 1)))))
 
   ;; First position to try for a handle. Handles count up, and the odd factor spreads them out.
@@ -560,34 +590,35 @@
     (let ((y (fx* (fxand h 268435455) 2654435761))) (fxand (fxxor y (fxshr y 16)) mask)))
 
   ;; Address of the entry for h, or of the free entry where it belongs. The table is never more than half full.
-  (def- probe ((tab i64) (mask i64) (h i64) (i i64)) -> i64 !ffi
-    (let* ((e (fx+ tab (fx* i 24))) (k (i64@ e 0)))
+  (def- probe ((tab int) (mask i64) (h i64) (i i64)) -> int !ffi
+    (let* ((e (u64+ tab (fx* i 24))) (k (i64@ e 0)))
       (if (or (fx= k h) (fx= k 0)) e (probe tab mask h (fxand (fx+ i 1) mask)))))
 
   ;; Entry of a live handle, or 0 if it neither is nor has a view.
-  (def- entry-of ((st rt/RtState) (h i64)) -> i64 !ffi
+  (def- entry-of ((st rt/RtState) (h i64)) -> int !ffi
     (let ((l (ledger st)))
-      (if (fx= l 0) 0
-        (let* ((mask (fx- (i64@ l 24) 1)) (e (probe (i64@ l 8) mask h (home h mask)))) (if (fx= (i64@ e 0) 0) 0 e)))))
+      (if (u64= l 0) 0
+        (let* ((mask (fx- (i64@ l 24) 1)) (e (probe (ffi-read-ptr l 8) mask h (home h mask))))
+          (if (fx= (i64@ e 0) 0) 0 e)))))
 
   ;; Adds a handle that has no entry yet, and counts it on its pin.
   (def- put-entry! ((st rt/RtState) (h i64) (pin i64) (view i64)) -> i64 !ffi
-    (let* ((l (ledger st)) (mask (fx- (i64@ l 24) 1)) (e (probe (i64@ l 8) mask h (home h mask))))
+    (let* ((l (ledger st)) (mask (fx- (i64@ l 24) 1)) (e (probe (ffi-read-ptr l 8) mask h (home h mask))))
       (i64! e 0 h) (i64! e 8 pin) (i64! e 16 view)
       (i64! l 32 (fx+ (i64@ l 32) 1))
       (if (fx< pin 0) 0 (let ((p (slot-addr st pin))) (i64! p 16 (fx+ (i64@ p 16) 1))))))
 
   ;; Empties entry gap. Entries after it move back over the hole as long as that keeps them reachable from home.
-  (def- close-gap! ((tab i64) (mask i64) (gap i64) (i i64)) -> i64 !ffi
-    (let* ((e (fx+ tab (fx* i 24))) (hole (fx+ tab (fx* gap 24))) (h (i64@ e 0)) (next (fxand (fx+ i 1) mask)))
+  (def- close-gap! ((tab int) (mask i64) (gap i64) (i i64)) -> i64 !ffi
+    (let* ((e (u64+ tab (fx* i 24))) (hole (u64+ tab (fx* gap 24))) (h (i64@ e 0)) (next (fxand (fx+ i 1) mask)))
       (cond
-        ((fx= h 0) (rt/rt-memset hole 0 24))
+        ((fx= h 0) (progn (ffi-memset hole 0 24) 0))
         ((fx< (fxand (fx- i (home h mask)) mask) (fxand (fx- i gap) mask)) (close-gap! tab mask gap next))
-        (t (rt/rt-memcpy hole e 24) (close-gap! tab mask i next)))))
+        (t (ffi-memcpy hole e 24) (close-gap! tab mask i next)))))
 
   ;; Removes entry i, and its pin when this was the last handle on it.
-  (def- drop-entry! ((st rt/RtState) (l i64) (i i64)) -> i64 !ffi
-    (let* ((tab (i64@ l 8)) (mask (fx- (i64@ l 24) 1)) (pin (i64@ tab (fx+ (fx* i 24) 8))))
+  (def- drop-entry! ((st rt/RtState) (l int) (i i64)) -> i64 !ffi
+    (let* ((tab (ffi-read-ptr l 8)) (mask (fx- (i64@ l 24) 1)) (pin (i64@ tab (fx+ (fx* i 24) 8))))
       (i64! l 32 (fx- (i64@ l 32) 1))
       (close-gap! tab mask i (fxand (fx+ i 1) mask))
       (if (fx< pin 0) 0
@@ -595,9 +626,9 @@
           (if (fx= users 0) (give-slot! st pin) (i64! p 16 users))))))
 
   ;; Checks the next n entries for dead handles, from where the last sweep stopped.
-  (def- sweep! ((st rt/RtState) (l i64) (n i64)) -> i64 !ffi
+  (def- sweep! ((st rt/RtState) (l int) (n i64)) -> i64 !ffi
     (if (fx<= n 0) 0
-      (let* ((i (i64@ l 40)) (h (i64@ (i64@ l 8) (fx* i 24))))
+      (let* ((i (i64@ l 40)) (h (i64@ (ffi-read-ptr l 8) (fx* i 24))))
         (if (or (fx= h 0) (eq (car (rt/rt-tensor-get st h)) 'ok))
           (progn (i64! l 40 (fxand (fx+ i 1) (fx- (i64@ l 24) 1))) (sweep! st l (fx- n 1)))
           (progn (drop-entry! st l i) (sweep! st l n))))))
@@ -605,21 +636,21 @@
   ;; The sweep before each verb. 64 entries are the whole ledger while it has at most 32 handles, and a constant cost
   ;; beyond that.
   (def- release-dead! ((st rt/RtState)) -> i64 !ffi
-    (let ((l (ledger st))) (if (fx= l 0) 0 (sweep! st l 64))))
+    (let ((l (ledger st))) (if (u64= l 0) 0 (sweep! st l 64))))
 
   ;; Copies entries [i, n) of a table into an empty one.
-  (def- copy-entries! ((dst i64) (mask i64) (src i64) (i i64) (n i64)) -> i64 !ffi
+  (def- copy-entries! ((dst int) (mask i64) (src int) (i i64) (n i64)) -> i64 !ffi
     (if (fx>= i n) 0
-      (let* ((e (fx+ src (fx* i 24))) (h (i64@ e 0)))
-        (if (fx= h 0) 0 (rt/rt-memcpy (probe dst mask h (home h mask)) e 24))
+      (let* ((e (u64+ src (fx* i 24))) (h (i64@ e 0)))
+        (if (fx= h 0) 0 (ffi-memcpy (probe dst mask h (home h mask)) e 24))
         (copy-entries! dst mask src (fx+ i 1) n))))
 
   ;; Doubles the ledger's table.
-  (def- grow-ledger! ((st rt/RtState) (l i64) (cap i64)) -> (pair sym any) !ffi
+  (def- grow-ledger! ((st rt/RtState) (l int) (cap i64)) -> (pair sym any) !ffi
     (m/let-ok ((tab (rt/rt-host-alloc! st (fx* cap 48))))
-      (copy-entries! tab (fx- (fx* cap 2) 1) (i64@ l 8) 0 cap)
-      (rt/rt-host-free! st (i64@ l 8))
-      (i64! l 8 tab) (i64! l 24 (fx* cap 2)) (i64! l 40 0)
+      (copy-entries! tab (fx- (fx* cap 2) 1) (ffi-read-ptr l 8) 0 cap)
+      (c-free (ffi-read-ptr l 8))
+      (ffi-write-ptr l 8 tab) (i64! l 24 (fx* cap 2)) (i64! l 40 0)
       (rt/ok-val 0)))
 
   ;; Creates the ledger with room for 64 entries.
@@ -627,24 +658,27 @@
     (m/let-ok ((tab (rt/rt-host-alloc! st 1536)))
       (let ((idx (take-slot! st)))
         (if (fx< idx 0)
-          (progn (rt/rt-host-free! st tab) (rt/err-val "ERR_OOM" "tensor table full"))
+          (progn (c-free tab) (rt/err-val "ERR_OOM" "tensor table full"))
           (let ((l (slot-addr st idx)))
-            (i64! l 8 tab) (i64! l 24 64)
+            (ffi-write-ptr l 8 tab) (i64! l 24 64)
             (ffi-write-i64 (rt/rtstate-raw st) (LEDGER-WORD) (fx+ idx 1))
             (rt/ok-val 0))))))
 
   ;; Makes room for two more entries. The table grows only if it stays more than a quarter full without its dead
   ;; handles, so full sweeps and copies cost O(1) per entry added.
   (def- reserve-entries! ((st rt/RtState)) -> (pair sym any) !ffi
-    (let* ((l (ledger st)) (cap (if (fx= l 0) 0 (i64@ l 24))))
+    (let* ((l (ledger st)) (cap (if (u64= l 0) 0 (i64@ l 24))))
       (cond
-        ((fx= l 0) (new-ledger! st))
+        ((u64= l 0) (new-ledger! st))
         ((fx<= (fx* (fx+ (i64@ l 32) 2) 2) cap) (rt/ok-val 0))
         (t (sweep! st l cap) (if (fx<= (fx* (i64@ l 32) 4) cap) (rt/ok-val 0) (grow-ledger! st l cap))))))
 
+  ;; Only a null ledger entry is absent. ARM64 TBI addresses may have bit 63 set.
+  (def view-entry-present? ((e int)) -> bool (not (u64= e 0)))
+
   ;; Checks the shared view ledger so sibling verbs can reject writes without rejecting writable borrowed sources.
   (def compat-readonly-view? ((st rt/RtState) (h i64)) -> bool !ffi
-    (let ((e (entry-of st h))) (and (fx> e 0) (fx= (i64@ e 16) 1))))
+    (let ((e (entry-of st h))) (and (view-entry-present? e) (fx= (i64@ e 16) 1))))
 
   ;; Resolves a tensor that the verb writes. Views are read-only.
   (def- target-at ((st rt/RtState) (args (list str)) (i i64) (name str)) -> (pair sym any) !ffi
@@ -787,7 +821,7 @@
     (if (fx>= i n) 0 (progn (f32! dst i (f64@ r i)) (lanes-store dst r (fx+ i 1) n))))
 
   ;; Address of a register.
-  (def- reg-at ((ws i64) (i i64)) -> i64 (fx+ ws (fx* i (fx* (LANES) 8))))
+  (def- reg-at ((ws i64) (i i64)) -> i64 (ptr+ ws (fx* i (fx* (LANES) 8))))
 
   ;; Byte stride of an operand: row values repeat across columns.
   (def- lane-stride ((x Insn)) -> i64 (fx* (fxand (insn-lay x) 1) 8))
@@ -797,7 +831,7 @@
     (let* ((x (map-get prog i)) (code (insn-code x)) (lay (insn-lay x)) (o (reg-at ws i)) (w (insn-wide x)))
       (cond
         ((fx= code 0)
-         (lanes-load o (fx+ (insn-src x) (fx* (case lay (3 (fx+ (fx* row cols) col)) (2 row) (1 col) (else 0)) 4)) 0 n))
+         (lanes-load o (ptr+ (insn-src x) (fx* (case lay (3 (fx+ (fx* row cols) col)) (2 row) (1 col) (else 0)) 4)) 0 n))
         ((or (fx= code 1) (fx= code 17)) (f64! o 0 (insn-lit x)))
         (t
          (let ((a (reg-at ws (insn-a x))) (sa (lane-stride (map-get prog (insn-a x))))
@@ -829,7 +863,7 @@
     (if (fx>= i full)
       0
       (progn
-        (add-chunk-16! acc (fx+ r (fx* i 8)) 0)
+        (add-chunk-16! acc (ptr+ r (fx* i 8)) 0)
         (add-lanes-16! acc r (fx+ i 16) full))))
 
   ;; Adds one 16-element f32 chunk lane-wise into acc[0..15].
@@ -880,7 +914,7 @@
       (let ((x (map-get prog i)))
         (cond
           ((fx= (insn-code x) 2)
-           (let ((acc (fx+ ws (fx* count (fx* (LANES) 8)))))
+           (let ((acc (ptr+ ws (fx* count (fx* (LANES) 8)))))
              (f64! (reg-at ws i) 0 (row-sum prog ws (insn-a x) acc row cols 0 0.0))))
           ((fx= (fxand (insn-lay x) 1) 0) (run-insn prog ws i row cols 0 1))
           (t 0))
@@ -891,7 +925,7 @@
     (if (fx>= col cols) 0
       (let ((n (fxmin2 (LANES) (fx- cols col))))
         (run-deps prog ws (insn-deps (map-get prog last)) 0 row cols col n)
-        (lanes-store (fx+ out (fx* (fx+ (fx* row cols) col) 4)) (reg-at ws last) 0 n)
+        (lanes-store (ptr+ out (fx* (fx+ (fx* row cols) col) 4)) (reg-at ws last) 0 n)
         (run-row prog ws out last row cols (fx+ col n)))))
 
   ;; Runs the program row by row.
@@ -954,15 +988,15 @@
   (def- append-token! ((c Decode) (k i64) (v i64) (head i64)) -> i64 !ffi
     (if (fx>= head (decode-nk c)) 0
       (let* ((bytes (fx* (decode-hd c) 4)) (dst (fx* (kv-row c head (fx- (decode-n c) 1)) 4)) (src (fx* head bytes)))
-        (rt/rt-memcpy (fx+ (decode-k c) dst) (fx+ k src) bytes)
-        (rt/rt-memcpy (fx+ (decode-v c) dst) (fx+ v src) bytes)
+        (rt/rt-memcpy (ptr+ (decode-k c) dst) (ptr+ k src) bytes)
+        (rt/rt-memcpy (ptr+ (decode-v c) dst) (ptr+ v src) bytes)
         (append-token! c k v (fx+ head 1)))))
 
   ;; Writes the scores of one query row and returns their maximum. A score of -inf masks its key; any other
   ;; non-finite score makes the maximum NaN.
   (def- decode-scores! ((c Decode) (q i64) (head i64) (ws i64) (i i64) (top f64)) -> f64 !ffi
     (if (fx>= i (decode-n c)) top
-      (let* ((hd (decode-hd c)) (k (fx+ (decode-k c) (fx* (kv-row c head i) 4)))
+      (let* ((hd (decode-hd c)) (k (ptr+ (decode-k c) (fx* (kv-row c head i) 4)))
              (s (f64* (dot-f32 q k hd) (decode-scale c))))
         (f64! ws i s)
         (decode-scores! c q head ws (fx+ i 1)
@@ -979,7 +1013,7 @@
         (if (not (finite? s))
           (decode-values! c head ws acc top (fx+ i 1) total)
           (let ((p (math/exp (f64- s top))))
-            (add-scaled-row! acc (fx+ (decode-v c) (fx* (kv-row c head i) 4)) p 0 (decode-hd c))
+            (add-scaled-row! acc (ptr+ (decode-v c) (fx* (kv-row c head i) 4)) p 0 (decode-hd c))
             (decode-values! c head ws acc top (fx+ i 1) (f64+ total p)))))))
 
   ;; Writes acc / total, or one value everywhere when there is nothing to average.
@@ -993,10 +1027,10 @@
   (def- decode-heads! ((c Decode) (q i64) (out i64) (ws i64) (nh i64) (h i64)) -> i64 !ffi
     (if (fx>= h nh) 0
       (let* ((hd (decode-hd c)) (row (fx* (fx* h hd) 4)) (head (fx/ h (fx/ nh (decode-nk c))))
-             (acc (fx+ ws (fx* (decode-n c) 8)))
-             (top (decode-scores! c (fx+ q row) head ws 0 (f64- 0.0 (inf)))))
+             (acc (ptr+ ws (fx* (decode-n c) 8)))
+             (top (decode-scores! c (ptr+ q row) head ws 0 (f64- 0.0 (inf)))))
         (rt/rt-memset acc 0 (fx* hd 8))
-        (decode-store! (fx+ out row) acc (if (finite? top) (decode-values! c head ws acc top 0 0.0) 0.0)
+        (decode-store! (ptr+ out row) acc (if (finite? top) (decode-values! c head ws acc top 0 0.0) 0.0)
                        (if (nan? top) (qnan) 0.0) 0 hd)
         (decode-heads! c q out ws nh (fx+ h 1)))))
 
@@ -1031,7 +1065,7 @@
                                  (is? k f32 kv) (is? v f32 kv) (is? tb i32 width) (is? ln i32 1) (is? sl i32 2))
                             "BAD_SHAPE" "invalid paged decode geometry"))
                    ;; The page table is read again after the append, so an append must not be able to change it.
-                   (_ (need (separate? (touch-reads (touch (touch nil kp t) vp t) (list q k v tb ln sl)))
+                   (_ (need (plan-ranges-separate? (touch-reads (touch (touch nil kp t) vp t) (list q k v tb ln sl)))
                             "ALIAS_ERR" "a KV pool aliases another operand")))
           (append-and-attend st q k v
                              (make-decode (ptr kp) (ptr vp) (ptr tb) nk bs hd (ffi-read-i32 (ptr ln) 0) scale)
@@ -1142,7 +1176,7 @@
            (sums (fx+ 2048 (if tb (fx* (fx* k (fxmin2 n 256)) 4) 0))))
       (m/let-ok ((ws (rt/rt-host-ws! st (fx+ sums (fx* (fx+ mn (if half (fx+ mk kn) 0)) 4))))
                  (out (rt/rt-tensor-alloc! st (gemm-odt x) (list m n) nil)))
-        (let* ((g (fx+ ws sums)) (ap (if half (fx+ g (fx* mn 4)) (ptr a))) (bp (if half (fx+ g (fx* (fx+ mn mk) 4)) (ptr b))))
+        (let* ((g (ptr+ ws sums)) (ap (if half (ptr+ g (fx* mn 4)) (ptr a))) (bp (if half (ptr+ g (fx* (fx+ mn mk) 4)) (ptr b))))
           (if half (progn (widen! ap (ptr a) dt mk) (widen! bp (ptr b) dt kn)) 0)
           (gemm-blocks! ta tb m n k 1.0 ap bp g ws 0)
           (quantize! g dt 0 mn)
@@ -1170,7 +1204,7 @@
                                (or (not writes) (fx= bdt (dtype a)) (fx= bn width))
                                (or (not acc) (fx>= xn mn)))
                           "SHAPE_MISMATCH" "LT_GEMM bias / shape mismatch"))
-                 (_ (need (or (not writes) (separate? (touch-reads (touch nil bias t) (list a b extra))))
+                 (_ (need (or (not writes) (plan-ranges-separate? (touch-reads (touch nil bias t) (list a b extra))))
                           "SHAPE_MISMATCH" "LT_GEMM bias gradient aliases an operand"))
                  (_ (need (or (not masked) (and (fx= xdt (rt/DT-U8)) (fx>= mask-bytes 0) (fx>= xn mask-bytes)))
                           "SHAPE_MISMATCH" "LT_GEMM drelu_bgrad aux mismatch")))
@@ -1219,16 +1253,15 @@
   (def- state-ok? ((s rt/TensorSlot)) -> bool
     (and (fx= (dtype s) (rt/DT-F32)) (fx>= (numel s) 64)))
 
-  ;; Collects the gradients, which share one of f32 and bf16 and must not overlap the state. edges starts with the
-  ;; state's range.
-  (def- grad-slots ((st rt/RtState) (toks (list str)) (edges (list i64)) (acc (list rt/TensorSlot))) -> (pair sym any) !ffi
+  ;; Collects gradients of one dtype (f32 or bf16) that must not overlap the state. The state's range is already listed.
+  (def- grad-slots ((st rt/RtState) (toks (list str)) (ranges ByteRanges) (acc (list rt/TensorSlot))) -> (pair sym any) !ffi
     (if (null toks)
-      (m/let-ok ((_ (need (separate? edges) "ERR_INVALID_ARG" "invalid/mixed/aliased grad"))) (rt/ok-val (reverse acc)))
+      (m/let-ok ((_ (need (plan-ranges-separate? ranges) "ERR_INVALID_ARG" "invalid/mixed/aliased grad"))) (rt/ok-val (reverse acc)))
       (m/let-ok ((g (slot-at st toks 0 "grad"))
                  (_ (need (and (or (fx= (dtype g) (rt/DT-F32)) (fx= (dtype g) (rt/DT-BF16)))
                                (or (null acc) (fx= (dtype g) (dtype (car acc)))))
                           "ERR_INVALID_ARG" "invalid/mixed/aliased grad")))
-        (grad-slots st (cdr toks) (touch edges g nil) (cons g acc)))))
+        (grad-slots st (cdr toks) (touch ranges g nil) (cons g acc)))))
 
   ;; Adds the squares of the scaled gradient in f64, and sets bad to 1 on any non-finite value.
   (def- norm-loop ((p i64) (dt i64) (inv f64) (i i64) (n i64) (sum f64) (bad i64)) -> (values f64 i64) !ffi
@@ -1320,12 +1353,12 @@
     (if (or (fx<= n 0) (null xs)) (reverse acc) (take (cdr xs) (fx- n 1) (cons (car xs) acc))))
 
   ;; Parses every table and checks that no written buffer overlaps another operand of the call.
-  (def- parse-all-bags ((st rt/RtState) (toks (list str)) (bwd bool) (edges (list i64)) (acc (list Bags))) -> (pair sym any) !ffi
+  (def- parse-all-bags ((st rt/RtState) (toks (list str)) (bwd bool) (ranges ByteRanges) (acc (list Bags))) -> (pair sym any) !ffi
     (if (null toks)
-      (if (separate? edges) (rt/ok-val (reverse acc)) (rt/err-val "ERR_INVALID_ARG" "overlapping EMB_BAG_MULTI buffers"))
+      (if (plan-ranges-separate? ranges) (rt/ok-val (reverse acc)) (rt/err-val "ERR_INVALID_ARG" "overlapping EMB_BAG_MULTI buffers"))
       (m/let-ok ((t0 (parse-bags st toks bwd)))
         (parse-all-bags st (skip toks 10) bwd
-                        (touch-reads (touch edges (bags-out t0) t) (list (bags-src t0) (bags-ix t0) (bags-offs t0) (bags-psw t0)))
+                        (touch-reads (touch ranges (bags-out t0) t) (list (bags-src t0) (bags-ix t0) (bags-offs t0) (bags-psw t0)))
                         (cons t0 acc)))))
 
   ;; Defines dst[c] += src[c] * a * b over f32 dst, rounding to f32 at every step. load decodes the source format.
@@ -1342,7 +1375,7 @@
 
   ;; Adds row r of a table in any small float format.
   (def- add-row! ((dst i64) (src rt/TensorSlot) (r i64) (a f64) (b f64) (d i64)) -> i64 !ffi
-    (let* ((dt (dtype src)) (p (fx+ (ptr src) (fx* (fx* r d) (rt/dtype-size dt)))))
+    (let* ((dt (dtype src)) (p (ptr+ (ptr src) (fx* (fx* r d) (rt/dtype-size dt)))))
       (cond
         ((fx= dt (rt/DT-F32)) (add-row-f32 dst p a b 0 d))
         ((fx= dt (rt/DT-BF16)) (add-row-bf16 dst p a b 0 d))
@@ -1356,7 +1389,7 @@
              (w (if (null psw) 1.0 (load-el (ptr psw) (dtype psw) p))))
         (cond
           ((or (fx< r 0) (fx>= r (bags-v t0))) 0)
-          (bwd (add-row! (fx+ dst (fx* (fx* r d) 4)) (bags-src t0) b scale w d))
+          (bwd (add-row! (ptr+ dst (fx* (fx* r d) 4)) (bags-src t0) b scale w d))
           (t (add-row! dst (bags-src t0) r w 1.0 d)))
         (bag-rows! t0 bwd dst b scale (fx+ p 1) e))))
 
@@ -1375,7 +1408,7 @@
             (rt/rt-memset row 0 (fx* d 4))
             (if live (bag-rows! t0 nil row b 1.0 s e) 0)
             (if (f64= scale 1.0) 0 (scale! row scale 0 d))
-            (narrow! (fx+ (ptr out) (fx* (fx* b d) (rt/dtype-size (dtype out)))) (dtype out) row d)))
+            (narrow! (ptr+ (ptr out) (fx* (fx* b d) (rt/dtype-size (dtype out)))) (dtype out) row d)))
         (run-bags! t0 bwd row (fx+ b 1)))))
 
   ;; Runs every table. A table gradient starts from zero even when no bag reaches it.
@@ -1418,9 +1451,9 @@
   (struct RowStep (lr f64) (eps f64) (wd f64) (f16 bool) (tick i64) (key (pair i64 i64)))
 
   ;; Parses the tables. Weights are f16 with flag 2 and f32 without; gradients and accumulators are f32.
-  (def- parse-row-tables ((st rt/RtState) (toks (list str)) (f16 bool) (edges (list i64)) (acc (list RowTable))) -> (pair sym any) !ffi
+  (def- parse-row-tables ((st rt/RtState) (toks (list str)) (f16 bool) (ranges ByteRanges) (acc (list RowTable))) -> (pair sym any) !ffi
     (cond
-      ((and (null toks) (separate? edges)) (rt/ok-val (reverse acc)))
+      ((and (null toks) (plan-ranges-separate? ranges)) (rt/ok-val (reverse acc)))
       ((null toks) (rt/err-val "ERR_INVALID_ARG" "overlapping ROWWISE_ADAGRAD_MULTI buffers"))
       (t
        (m/let-ok ((v (int-at toks 3 "V")) (d (int-at toks 4 "D"))
@@ -1429,7 +1462,7 @@
                   (_ (need (and (is? w (if f16 (rt/DT-F16) (rt/DT-F32)) (size* v d)) (is? g (rt/DT-F32) (size* v d))
                                 (is? a (rt/DT-F32) v))
                            "ERR_INVALID_ARG" "invalid ROWWISE_ADAGRAD_MULTI table")))
-         (parse-row-tables st (skip toks 5) f16 (touch (touch (touch edges w t) a t) g nil)
+         (parse-row-tables st (skip toks 5) f16 (touch (touch (touch ranges w t) a t) g nil)
                            (cons (make-rowtable w g a v d) acc))))))
 
   ;; SplitMix64 finalizer step: multiply after folding the high bits down.
@@ -1498,8 +1531,8 @@
   ;; Updates rows [r, V). Without weight decay a row whose gradient is all zero is left alone.
   (def- update-rows! ((s RowStep) (x RowTable) (ls i64) (r i64)) -> i64 !ffi
     (if (fx>= r (rowtable-v x)) 0
-      (let* ((d (rowtable-d x)) (w (fx+ (ptr (rowtable-w x)) (fx* (fx* r d) (if (rowstep-f16 s) 2 4))))
-             (g (fx+ (ptr (rowtable-g x)) (fx* (fx* r d) 4))) (ap (ptr (rowtable-acc x))))
+      (let* ((d (rowtable-d x)) (w (ptr+ (ptr (rowtable-w x)) (fx* (fx* r d) (if (rowstep-f16 s) 2 4))))
+             (g (ptr+ (ptr (rowtable-g x)) (fx* (fx* r d) 4))) (ap (ptr (rowtable-acc x))))
         (rt/rt-memset ls 0 128)
         (if (or (square-lanes! s w g ls 0 d nil) (not (f64= (rowstep-wd s) 0.0)))
           (let* ((sq (fold-lanes ls 16 0)) (old (f32@ ap r))
@@ -1579,23 +1612,23 @@
   ;; Accumulates one product row in order of k.
   (def- gemm-row! ((o i64) (p i64) (q i64) (k i64) (kd i64) (n i64)) -> i64 !ffi
     (if (fx>= k kd) 0
-      (progn (axpy-r! o (fx+ q (fx* (fx* k n) 4)) (f32@ p k) 0 n) (gemm-row! o p q (fx+ k 1) kd n))))
+      (progn (axpy-r! o (ptr+ q (fx* (fx* k n) 4)) (f32@ p k) 0 n) (gemm-row! o p q (fx+ k 1) kd n))))
 
   ;; o[j] = bf16(alpha * o[j] + beta * r[j]); r = 0 drops the second term.
   (def- blend-row! ((o i64) (r i64) (alpha f64) (beta f64) (j i64) (n i64)) -> i64 !ffi
     (if (fx>= j n) 0
       (let* ((v (f32-round (f64* alpha (f32@ o j)))))
-        (f32! o j (bf16r (if (fx= r 0) v (f32-round (f64+ v (f32-round (f64* beta (f32@ r j))))))))
+        (f32! o j (bf16r (if (u64= r 0) v (f32-round (f64+ v (f32-round (f64* beta (f32@ r j))))))))
         (blend-row! o r alpha beta (fx+ j 1) n))))
 
   ;; O = bf16(alpha * P Q + beta * R) over row-major f32 storage, P [rows, kd] and Q [kd, n]. Sums run over k in
   ;; order with f32 rounding, so results are independent of the host.
   (def- gemm-r! ((o i64) (p i64) (q i64) (r i64) (alpha f64) (beta f64) (i i64) (rows i64) (kd i64) (n i64)) -> i64 !ffi
     (if (fx>= i rows) 0
-      (let* ((row (fx* (fx* i n) 4)) (op (fx+ o row)))
+      (let* ((row (fx* (fx* i n) 4)) (op (ptr+ o row)))
         (rt/rt-memset op 0 (fx* n 4))
-        (gemm-row! op (fx+ p (fx* (fx* i kd) 4)) q 0 kd n)
-        (blend-row! op (if (fx= r 0) 0 (fx+ r row)) alpha beta 0 n)
+        (gemm-row! op (ptr+ p (fx* (fx* i kd) 4)) q 0 kd n)
+        (blend-row! op (if (u64= r 0) 0 (ptr+ r row)) alpha beta 0 n)
         (gemm-r! o p q r alpha beta (fx+ i 1) rows kd n))))
 
   ;; Newton-Schulz iterations X <- 3.4445 X - 4.775 A X + 2.0315 A^2 X with A = X X^T, which drive the singular
@@ -1663,10 +1696,10 @@
   (def- muon-tensor! ((s MuonStep) (x MuonTensor) (ws i64)) -> i64 !ffi
     (let* ((r (muontensor-r x)) (c (muontensor-c x)) (mn (fx* r c)) (m (fxmin2 r c)) (n (fxmax2 r c))
            (g (ptr (muontensor-g x))) (dt (dtype (muontensor-g x))) (buf (ptr (muontensor-buf x)))
-           (bytes (fx* mn 4)) (a (fx+ ws (fx* bytes 3)))
+           (bytes (fx* mn 4)) (a (ptr+ ws (fx* bytes 3)))
            (norm (f64sqrt (momentum! s g dt buf 0 mn 0.0))))
       (normalize! s g dt buf ws r c (f64/ 1.0 (f64+ norm (muonstep-eps s))) 0 mn)
-      (let ((q (newton-schulz! ws (fx+ ws bytes) (fx+ ws (fx* bytes 2)) a (fx+ a (fx* (fx* m m) 4)) m n (muonstep-iters s)))
+      (let ((q (newton-schulz! ws (ptr+ ws bytes) (ptr+ ws (fx* bytes 2)) a (ptr+ a (fx* (fx* m m) 4)) m n (muonstep-iters s)))
             (keep (f32-round (f64- 1.0 (cap-f32 (f32-round (f64* (muonstep-lr s) (muonstep-wd s)))))))
             (step (cap-f32 (f32-round (f64* (muonstep-lr s) (muon-scale r c (muonstep-flags s)))))))
         (apply-update! (ptr (muontensor-w x)) (ptr (muontensor-model x)) dt q r c keep step 0 mn))))
@@ -1681,21 +1714,21 @@
 
   ;; Parses the tensors. The model may be the master itself when the gradient is f32. Returns the largest
   ;; workspace together with the list.
-  (def- parse-muon ((st rt/RtState) (toks (list str)) (zero bool) (edges (list i64)) (work i64) (acc (list MuonTensor))) -> (pair sym any) !ffi
+  (def- parse-muon ((st rt/RtState) (toks (list str)) (zero bool) (ranges ByteRanges) (work i64) (acc (list MuonTensor))) -> (pair sym any) !ffi
     (cond
-      ((and (null toks) (separate? edges)) (rt/ok-val (cons work (reverse acc))))
+      ((and (null toks) (plan-ranges-separate? ranges)) (rt/ok-val (cons work (reverse acc))))
       ((null toks) (rt/err-val "ERR_INVALID_ARG" "overlapping MUON_GNS_MULTI_STEP buffers"))
       (t
        (m/let-ok ((r (int-in toks 4 "rows" 1 1073741824)) (c (int-in toks 5 "cols" 1 1073741824))
                   (w (target-at st toks 0 "master")) (g (if zero (target-at st toks 1 "grad") (slot-at st toks 1 "grad")))
                   (b (target-at st toks 2 "momentum")) (md (target-at st toks 3 "model")))
          (let* ((mn (size* r c)) (f32 (rt/DT-F32)) (gd (dtype g)) (need-work (muon-work r c))
-                (same (and (fx= gd f32) (fx= (ptr md) (ptr w)))))
+                (same (and (fx= gd f32) (u64= (ptr md) (ptr w)))))
            (m/let-ok ((_ (need (and (fx<= mn 2147483647) (fx>= need-work 0) (is? w f32 mn) (is? b f32 mn)
                                     (or (fx= gd f32) (fx= gd (rt/DT-BF16))) (is? g gd mn) (is? md gd mn))
                                "ERR_INVALID_ARG" "invalid MUON_GNS_MULTI_STEP tensors")))
              (parse-muon st (skip toks 6) zero
-                         (touch (touch (touch (touch edges w t) g zero) b t) (if same nil md) t)
+                         (touch (touch (touch (touch ranges w t) g zero) b t) (if same nil md) t)
                          (fxmax2 work need-work) (cons (make-muontensor w g b md r c) acc))))))))
 
   ;; Step settings after reading the state: flag 1 takes the clip factor and the skip flag from the last norm
@@ -1739,11 +1772,10 @@
   ;; Makes the tensor for elements [off, off + n) of src. If src owns its memory, a new pin takes that over. If src is a
   ;; view or has one, the pin exists. Memory that the runtime only borrows stays its owner's concern, and an empty view
   ;; needs none. Everything that can fail comes before the first change.
-  (def- open-view ((st rt/RtState) (src rt/TensorSlot) (off i64) (n i64)) -> (pair sym any) !ffi
+  (def- open-view ((st rt/RtState) (src rt/TensorSlot) (at i64) (n i64)) -> (pair sym any) !ffi
     (m/let-ok ((_ (reserve-entries! st)))
       (let* ((h (rt/tensorslot-handle src)) (e (entry-of st h)) (new (and (fx> n 0) (not (rt/tensorslot-borrowed src))))
-             (pin (cond ((fx= n 0) -1) (new (take-slot! st)) ((fx= e 0) -1) (t (i64@ e 8))))
-             (at (if (fx= n 0) 0 (fx+ (ptr src) (fx* off (rt/dtype-size (dtype src))))))
+             (pin (cond ((fx= n 0) -1) (new (take-slot! st)) ((not (view-entry-present? e)) -1) (t (i64@ e 8))))
              (r (if (and new (fx< pin 0)) (rt/err-val "ERR_OOM" "tensor table full")
                   (rt/rt-tensor-alloc-borrowed! st (dtype src) (list n) at))))
         (cond
@@ -1751,7 +1783,7 @@
            (if (not new) 0
              (progn
                (rt/rt-tensor-mark-borrowed! st h)
-               (i64! (slot-addr st pin) 8 (ptr src))
+               (ffi-write-ptr (slot-addr st pin) 8 (ptr src))
                (put-entry! st h pin 0)))
            (put-entry! st (rt/tensorslot-handle (cdr r)) pin 1)
            (done (cdr r)))
@@ -1767,7 +1799,10 @@
                (src (slot-at st args 0 "source"))
                (_ (need (and (fx= dt (dtype src)) (fx<= off (numel src)) (fx<= n (fx- (numel src) off)))
                         "ERR_INVALID_ARG" "bad VIEW dtype or bounds")))
-      (open-view st src off n)))
+      (let ((at (if (fx= n 0) 0 (u64->i64 (u64+ (ptr src) (fx* off (rt/dtype-size dt)))))))
+        (if (fixnump at)
+          (open-view st src at n)
+          (rt/err-val "ERR_INVALID_ARG" "VIEW address exceeds host-ptr fixnum range")))))
 
   ;; ---- Dispatch ----
 

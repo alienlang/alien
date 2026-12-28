@@ -667,10 +667,45 @@
 (def- keep ((st rt/RtState) (xs (list (pair str rt/TensorSlot))) (name str) (line str)) -> (list (pair str rt/TensorSlot)) !ffi
   (cons (cons name (run-ok st xs line)) xs))
 
+;; Exercise the ledger's null guard without dereferencing a synthetic ARM64 tagged address.
+(def- test-view-entry-address ((n i64)) -> i64 !ffi
+  (check n (not (compat/view-entry-present? 0)) "null ledger entry is absent")
+  (check n (compat/view-entry-present? 4096) "positive ledger entry address is present")
+  ;; 0xb400000000001000, in unsigned and signed word form.
+  (check n (compat/view-entry-present? 12970366926827032576) "unsigned high-bit ledger entry address is present")
+  (check n (compat/view-entry-present? -5476377146882519040) "signed high-bit ledger entry address is present"))
+
+;; Classify real ledger entries for borrowed test tensors without ever reading their synthetic data pointers.
+(def- test-view-addresses ((n i64)) -> i64 !ffi
+  (let* ((st (rt/rt-state-new 1))
+         ;; Sign-extended fixnums can represent these two addresses near the unsigned limit.
+         (high (must "high source" (rt/rt-tensor-alloc-borrowed! st (rt/DT-U8) (list 16) -32)))
+         (wrap (must "wrapping source" (rt/rt-tensor-alloc-borrowed! st (rt/DT-U8) (list 16) -16)))
+         ;; This borrowed address (2^60 - 6) fits in host-ptr, but not every offset from it does.
+         (limit (must "fixnum-limit source" (rt/rt-tensor-alloc-borrowed! st (rt/DT-U8) (list 16) 1152921504606846970)))
+         (xs (list (cons "high" high) (cons "wrap" wrap) (cons "limit" limit)))
+         (v (run-ok st xs "VIEW %high u8 4 8")) (empty (run-ok st xs "VIEW %high u8 16 0"))
+         (within (run-ok st xs "VIEW %limit u8 2 1")))
+    (check n (u64= (rt/tensorslot-host-ptr v) -28) "VIEW preserves a high-bit address plus its byte offset")
+    (check n (compat/compat-readonly-view? st (rt/tensorslot-handle v)) "a high-bit data view is read-only")
+    (check n (compat/compat-readonly-view? st (rt/tensorslot-handle empty)) "an empty high-bit data view is read-only")
+    (check n (not (compat/compat-readonly-view? st (rt/tensorslot-handle high))) "its borrowed source is not read-only")
+    (check n (equal (code-of (run st xs "VIEW %wrap u8 0 1")) "ERR_INVALID_ARG") "VIEW rejects a wrapping source")
+    (check n (equal (code-of (run st xs "VIEW %wrap u8 16 0")) "ERR_INVALID_ARG") "empty VIEW does not hide source wrap")
+    (check n (fx= (rt/tensorslot-host-ptr within) 1152921504606846972) "VIEW preserves an address just below 2^60")
+    (let ((r (run st xs "VIEW %limit u8 8 1")))
+      (check n (equal (code-of r) "ERR_INVALID_ARG")
+             (cat "VIEW address above the fixnum limit: expected ERR_INVALID_ARG, got " (if (eq (car r) 'ok) "ok" (code-of r)))))
+    (rt/rt-state-destroy! st)
+    0))
+
 ;; Bit patterns survive, the bounds are inclusive of an empty tail, and a view outlives its source.
 (def- test-view ((n i64)) -> i64 !ffi
   (let* ((st (rt/rt-state-new 1)) (xs (build st (list (vals "x" 2 (list 2 3) (list 1 -2 2143289345 -4194303 5 6))) nil))
          (x (slot xs "x")) (v (run-ok st xs "VIEW h:%x i32 2 3")))
+    (check n (compat/compat-readonly-view? st (rt/tensorslot-handle v)) "registered view is read-only")
+    (check n (not (compat/compat-readonly-view? st (rt/tensorslot-handle x))) "registered source is not read-only")
+    (check n (not (compat/compat-readonly-view? st 0)) "missing ledger entry is not read-only")
     (check n (equal (rt/tensorslot-shape v) (list 3)) "view shape")
     (check n (fx= (rt/tensorslot-host-ptr v) (fx+ (rt/tensorslot-host-ptr x) 8)) "a view is not a copy")
     (check n (fx= (ffi-read-i32 (rt/tensorslot-host-ptr v) 0) 2143289345) "view keeps bits")
@@ -834,6 +869,74 @@
     0))
 
 ;; ---- Overlapping operands ----
+
+;; Synthetic (address, byte count, write?) triples passed to the production sweep.
+(type RangeSet (list (tuple int i64 bool)))
+
+;; Lift a signed word to its unsigned value for exact arithmetic, without word operations.
+(def- exact-address ((addr int)) -> int
+  (if (< addr 0) (+ addr 18446744073709551616) addr))
+
+;; Compare one nonempty interval with each remaining interval; no sort or sweep.
+(def- range-clear? ((base int) (end int) (write bool) (rest RangeSet)) -> bool
+  (or (null rest)
+      (let* ((r (car rest)) (other (exact-address (at r 0))) (bytes (at r 1)))
+        (and (not (and (fx> bytes 0) (or write (at r 2)) (< other end) (< base (+ other bytes))))
+             (range-clear? base end write (cdr rest))))))
+
+;; Check bounds with unbounded integers, then compare all pairs (at most eight ranges).
+(def- pairwise-separate? ((ranges RangeSet)) -> bool
+  (or (null ranges)
+      (let* ((r (car ranges)) (bytes (at r 1)) (base (exact-address (at r 0))) (end (+ base bytes)) (rest (cdr ranges)))
+        (and (fx>= bytes 0) (< end 18446744073709551616)
+             (or (fx= bytes 0) (range-clear? base end (at r 2) rest))
+             (pairwise-separate? rest)))))
+
+;; Draw ranges from a fixed 32-bit LCG. Nearby starts allow overlap; bit 63 and the last page allow crossings.
+(def- draw-ranges ((seed i64) (left i64) (ranges RangeSet)) -> (pair i64 RangeSet)
+  (if (fx= left 0) (cons seed ranges)
+    (let* ((seed (fxand (fx+ (fx* seed 1664525) 1013904223) 4294967295))
+           (base (case (fxand (fxshr seed 22) 3)
+                   (0 4096)
+                   ;; The same 0xb4 tag in unsigned and signed word form.
+                   (1 12970366926827032576)
+                   (2 -5476377146882519040)
+                   (else (if (fx= (fxand (fxshr seed 24) 1) 0) 9223372036854775776 -64))))
+           (start (+ base (fxand (fxshr seed 16) 63)))
+           (bytes (fxand (fxshr seed 25) 15)) (write (fx= (fxshr seed 31) 1)))
+      (draw-ranges seed (fx- left 1) (cons (vec start bytes write) ranges)))))
+
+;; Compare the real sweep against the exact oracle on 1,000 reproducible sets of four to eight ranges.
+(def- test-range-sets ((n i64) (sample i64) (seed i64)) -> i64 !ffi
+  (if (fx= sample 1000) 0
+    (let* ((drawn (draw-ranges seed (fx+ 4 (fxmod (fxshr seed 16) 5)) nil))
+           (ranges (cdr drawn)) (want (pairwise-separate? ranges)) (got (compat/plan-ranges-separate? ranges)))
+      (check n (eq got want) (cat "unsigned range set " (str sample) ": expected " (if want "separate" "rejected")
+                                  ", got " (if got "separate" "rejected")))
+      (test-range-sets n (fx+ sample 1) (car drawn)))))
+
+;; Exercise the actual range sweep with synthetic addresses the current TensorSlot cannot hold. No dereferences.
+(def- test-unsigned-ranges ((n i64)) -> i64 !ffi
+  (let* ((tag 12970366926827032576) ; 0xb400000000001000
+         (below 9223372036854775792) (above 9223372036854775808) ; 2^63 - 16 and 2^63
+         (near-end 18446744073709551600) ; 0xfffffffffffffff0
+         (low (vec 4096 16 t)) (high (vec tag 16 t)) (cross (vec below 32 t))
+         (empty (vec tag 0 t)) (wrap (vec near-end 17 nil)))
+    (check n (compat/plan-ranges-separate? (list low (vec 4112 16 nil))) "adjacent low ranges are separate")
+    (check n (not (compat/plan-ranges-separate? (list low (vec 4111 16 nil)))) "overlapping low ranges collide")
+    (check n (compat/plan-ranges-separate? (list low high)) "a tag is not discarded from the address")
+    (check n (compat/plan-ranges-separate? (list high (vec 12970366926827032592 16 nil))) "adjacent high-bit ranges are separate")
+    (check n (not (compat/plan-ranges-separate? (list high (vec 12970366926827032591 16 nil)))) "overlapping high-bit ranges collide")
+    (check n (compat/plan-ranges-separate? (list cross (vec 9223372036854775824 16 nil))) "crossing bit 63 is not wraparound")
+    (check n (not (compat/plan-ranges-separate? (list cross (vec above 1 nil)))) "ranges overlap across bit 63")
+    (check n (compat/plan-ranges-separate? (list high empty (vec 18446744073709551615 0 nil))) "empty ranges touch no bytes")
+    (check n (compat/plan-ranges-separate? (list (vec near-end 15 t) empty)) "a last-page range with a valid end passes")
+    (check n (not (compat/plan-ranges-separate? (list empty wrap))) "empty first range cannot hide wraparound")
+    (check n (not (compat/plan-ranges-separate? (list wrap empty))) "empty last range cannot hide wraparound")
+    (check n (not (compat/plan-ranges-separate? (list (vec near-end 16 t)))) "exclusive end at 2^64 wraps to zero")
+    (let ((negative (list low high (vec above -1 nil))))
+      (check n (and (not (pairwise-separate? negative)) (not (compat/plan-ranges-separate? negative)))
+             "negative byte count is invalid even in a disjoint range"))))
 
 ;; Lines whose written operand shares part of its bytes with another one. mem is one block that all operands come from,
 ;; so no two of them start at the same address unless the line says so.
@@ -1125,8 +1228,10 @@
          (f (progn (test-bags n) (section n e "EMB_BAG_MULTI and EMB_BAG_BWD_MULTI")))
          (g (progn (test-adagrad n) (section n f "ROWWISE_ADAGRAD_MULTI")))
          (h (progn (test-muon n) (section n g "MUON_GNS_MULTI_STEP")))
-         (i (progn (test-view n) (test-view-sharing n) (test-view-lifetime n) (test-view-full n 0) (test-view-read-only n) (section n h "VIEW")))
-         (k (progn (test-overlap n) (test-empty n) (section n i "overlapping and empty operands")))
+         (i (progn (test-view-entry-address n) (test-view-addresses n) (test-view n) (test-view-sharing n)
+                   (test-view-lifetime n) (test-view-full n 0) (test-view-read-only n) (section n h "VIEW")))
+         (k (progn (test-range-sets n 0 1) (test-unsigned-ranges n) (test-overlap n) (test-empty n)
+                   (section n i "overlapping and empty operands")))
          (l (progn (test-locale n (list "en_DK.UTF-8" "en_DK.utf8" "de_DE.UTF-8" "de_DE.utf8" "fr_FR.UTF-8" "fr_FR.utf8")) (section n k "decimal comma")))
          (j (progn (test-rejected n) (section n l "rejected lines"))))
     (test-registry n)
