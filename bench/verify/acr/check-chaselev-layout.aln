@@ -3,7 +3,7 @@
 ;;; with the live ACR runtime source. Pins every Lean offset, capacity/mask, region end and magazine count against
 ;;; src/acr, matches every Chase-Lev/inbox/nursery/repoll/Win64 access site by exact role without displacement-range
 ;;; pre-filtering (O(N) parse-context string-aware paren table rejecting scalar, compound, and reader-prefixed displacements),
-;;; and verifies 39 planted faults (mutated before normalization, with explicit site-diagnostic assertions).
+;;; and verifies 43 planted faults (mutated before normalization, with explicit site-diagnostic assertions).
 ;;; Usage: build/alien-run --lib-dir lib bench/verify/acr/check-chaselev-layout.aln (from the repository root)
 
 (import str :as s)
@@ -230,7 +230,8 @@
       (ends-after-num pre "(<= (load-acq i64 (i64->ptr (+ stc " ")) 0) (load-acq i64 (i64->ptr (+ stc " rm plo)
       (ends-after-num pre "(<= (load-acq i64 (i64->ptr (+ stc_io " ")) 0) (load-acq i64 (i64->ptr (+ stc_io " rm plo)
       (ends-after-num pre "(> (load i64 (i64->ptr (+ tc " ")) 0) (load-acq i64 (i64->ptr (+ tc " rm plo)
-      (ends-after-num pre "(> (@l (+ tc " ") 0) (@la (+ tc " rm plo)))
+      (ends-after-num pre "(> (@l (+ tc " ") 0) (@la (+ tc " rm plo)
+      (and (s/ends-with pre "(>= (@la tc ") (s/starts-with suf ") (@l tc "))))
 
 ;; True when site context (pre, suf) is an exact CL_SPLIT access (independent of displacement value).
 (def- site-cl-split-p ((pre str) (suf str) (rm i64-vec) (plo i64)) -> bool
@@ -249,7 +250,8 @@
       (and (s/ends-with pre "(- (load-acq i64 (i64->ptr (+ cl_ls ")
            (s/starts-with suf ")) 0) (load-acq i64 (i64->ptr (+ cl_ls "))
       (and (s/ends-with pre "(- (load-acq i64 (i64->ptr (+ v_stc ")
-           (s/starts-with suf ")) 0) (load-acq i64 (i64->ptr (+ v_stc "))))
+           (s/starts-with suf ")) 0) (load-acq i64 (i64->ptr (+ v_stc "))
+      (ends-after-num pre "(>= (@la tc " ") (@l tc " rm plo)))
 
 ;; True when site context (pre, suf) is an exact CL_BOT access (independent of displacement value).
 (def- site-cl-bot-p ((pre str) (suf str) (rm i64-vec) (plo i64)) -> bool
@@ -331,9 +333,12 @@
          (and (equal file "xa_acr_compile.aln")
               (s/ends-with pre "(while (< b 4) ($x8 (mslot (+ tc (+ ")
               (s/starts-with suf " (shl b 4)))"))) "offNurMag")
-    ((and (equal file "xa_acr_runtime_core.aln")
-          (or (ends-any pre (list "(own i64 (+ tc " "(own i64 (+ (tc-load base) " "(own i64 (+ dst " "(@l (+ dst "))
-              (and (s/ends-with pre "(if (== (@l (+ tc ") (s/starts-with suf ") 0) tc) (call-void \"rt_acr_win_gc_run\")"))))
+    ((or (and (equal file "xa_acr_runtime_core.aln")
+              (or (ends-any pre (list "(own i64 (+ tc " "(own i64 (+ (tc-load base) " "(own i64 (+ dst " "(@l (+ dst "))
+                  (and (s/ends-with pre "(if (== (@l (+ tc ") (s/starts-with suf ") 0) tc) (call-void \"rt_acr_win_gc_run\")"))))
+         (and (equal file "xa_acr_driver.aln")
+              (s/ends-with pre "(if (== (load i64 (i64->ptr tc) ")
+              (s/starts-with suf ") tc) (ret))")))
      "offWinLedger")
     ((ends-any pre (list "(xadd i64 (i64->ptr (+ $s " "(xadd i64 (i64->ptr (+ v_stc " "(xadd i64 (i64->ptr (+ w_stc "
                          "(xchg i64 (i64->ptr (+ $t " "(cl_so i64 (if (!= (load-acq i64 (i64->ptr (+ $t "))
@@ -351,7 +356,10 @@
                                   "(== (load-acq i64 (i64->ptr (+ stc_io " "(!= (load-acq i64 (i64->ptr (+ tc "
                                   "(!= (load-acq i64 (i64->ptr (+ stc_q " "(!= (load-acq i64 (i64->ptr (+ stc "
                                   "(!= (load-acq i64 (i64->ptr (+ v_stc " "(== (@la (+ tc " "(!= (@la (+ tc "))
-              (starts-any suf (list ")) 0) 0)" ") 0) 0)")))) "offInboxHead")
+              (starts-any suf (list ")) 0) 0)" ") 0) 0)")))
+         (and (equal file "xa_acr_runtime_sched.aln")
+              (s/ends-with pre "(== (@la tc ")
+              (s/starts-with suf ") 0)) 0 1))))"))) "offInboxHead")
     ((or (and (s/ends-with pre "(store i64 (i64->ptr (+ stc ") (s/starts-with suf ")) 0 1)"))
          (s/ends-with pre "(skip_ep i64 (@l (+ tc ")
          (and (s/ends-with pre "(if (!= skip_ep 0) (@s (+ tc ") (s/starts-with suf ") 0 0)"))) "offClSkipEp")
@@ -689,7 +697,7 @@
     (let ((it (car ps)))
       (count-missed-site (cdr ps) (fx+ n (site-fault-missed (car (car it)) (cdr (car it)) (cdr it)))))))
 
-;; Non-anchor site-diagnostic regressions asserting exact role mismatch diagnostics (3 faults).
+;; Non-anchor site-diagnostic regressions asserting exact role mismatch diagnostics (7 faults).
 (def- site-diag-faults ((lean str) (src (map str str))) -> (list (pair (pair str (map str str)) str))
   (list
     ;; GPT R7 M1 regression (non-anchor): ordinary Alien string containing both ')' and '\"' inside spliced expr.
@@ -707,13 +715,30 @@
                        "xa_acr_reactor_uring.aln"
                        "bud ($x6 (+ stc 130456) 0)"
                        "bud ($x6 (+ stc (+ 32 32)) 0)"))
-          "site offset mismatch for offPollBud")))
+          "site offset mismatch for offPollBud")
+    ;; Win64 park-push direct-displacement CL_TOP / CL_SPLIT / INBOX_HEAD & driver ledger regressions (4 faults).
+    (cons (cons lean (norm-mut src "xa_acr_runtime_sched.aln"
+                       "(>= (@la tc 127936) (@l tc 128000))"
+                       "(>= (@la tc 64) (@l tc 128000))"))
+          "site offset mismatch for offClTop")
+    (cons (cons lean (norm-mut src "xa_acr_runtime_sched.aln"
+                       "(>= (@la tc 127936) (@l tc 128000))"
+                       "(>= (@la tc 127936) (@l tc 64))"))
+          "site offset mismatch for offClSplit")
+    (cons (cons lean (norm-mut src "xa_acr_runtime_sched.aln"
+                       "(== (@la tc 130304) 0)) 0 1))))"
+                       "(== (@la tc 64) 0)) 0 1))))"))
+          "site offset mismatch for offInboxHead")
+    (cons (cons lean (norm-mut src "xa_acr_driver.aln"
+                       "(if (== (load i64 (i64->ptr tc) 130816) tc) (ret))"
+                       "(if (== (load i64 (i64->ptr tc) 130824) tc) (ret))"))
+          "site offset mismatch for offWinLedger")))
 
 ;; Print errors, one per line.
 (def- print-errors ((errs (list str))) -> i64 !io
   (if (null errs) 1 (progn (print-err (cat "[FAIL] chaselev-layout: " (car errs))) (print-errors (cdr errs)))))
 
-;; Compare the layouts, verify every access site without range pre-filtering, and check all 39 planted faults.
+;; Compare the layouts, verify every access site without range pre-filtering, and check all 43 planted faults.
 (def xa-cli-main () -> i64 (!io !fs-ro)
   (let* ((lean (read-file "bench/verify/acr/ChaseLevDequeSafety.lean"))
          (src (read-sources (sys-readdir "src/acr") (map)))
