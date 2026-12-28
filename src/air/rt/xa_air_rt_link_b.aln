@@ -802,7 +802,7 @@
     (t (xa-air-rt-refs-use-acr-p (cdr refs)))))
 
 ;; True when a runtime symbol can encode wire messages (setting `msg+16` bit 60, the sole guard for `rt_w2p_msg_free_sbins`)
-;; or monitor an actor (the sole source of the 64-byte blocks `rt_w2p_msg_free` passes to `rt_w2p_mon_free`).
+;; or monitor an actor (the sole source of the tag-64 blocks `rt_w2p_msg_free` passes to `rt_w2p_mon_free`).
 (def- xa-air-rt-ref-uses-wire-p (nm)
   (and (stringp nm)
        (or (string-eq-at nm 0 "rt_b_spawn") (string-eq-at nm 0 "rt_b_send") (string-eq-at nm 0 "rt_b_recv")

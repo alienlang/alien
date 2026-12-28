@@ -721,14 +721,14 @@
 ;; Compact Wave 2 actor runtime routines (part 1).
 (def- xa-air-rt-w2p-actor-g-1 ()
   '(
-    ;; Pop or allocate an sz-byte monitor node {watcher id, next}. One free list serves the
-    ;; process, so a build uses one size: 64 in the stock runtime, whose nodes double as the DOWN
-    ;; message (24-byte header + 33 payload bytes, block size 64), and 16 under ACR.
+    ;; Pop or allocate an sz-byte block, 0 when memory is exhausted. One free list serves the process, so a build uses
+    ;; one size. Stock blocks are 120 bytes: actor records, and monitor nodes {watcher id, next} that double as the DOWN
+    ;; message (24-byte header + 33 payload bytes, block tag 64). ACR blocks are 16-byte monitor nodes.
     (parse-s "rt_w2p_mon_alloc" ((sz i64)) (i64) (attrs noguard)
       "(routine\"rt_w2p_mon_alloc\"((sz i64))->(i64)(attrs noguard)(let((lk i64(sym-addr
   \"rt_mon_fl_lock\"))(fl ptr(i64->ptr(sym-addr\"rt_mon_freelist\"))))(call-void
   \"rt_spin_lock\"lk)($x9(n(load i64 fl 0))($x12 n(progn(store i64 fl 0($x6 n 8))(call-void
-  \"rt_spin_unlock\"lk)(ret n))))(call-void\"rt_spin_unlock\"lk)(ret(call\"rt_perm_alloc\"sz)
+  \"rt_spin_unlock\"lk)(ret n))))(call-void\"rt_spin_unlock\"lk)(ret(call\"rt_perm_alloc_try\"sz)
   )))")
     (parse-s "rt_w2p_mon_free" ((n i64)) nil (attrs noguard no-tc)
       "(routine\"rt_w2p_mon_free\"((n i64))-> nil(attrs noguard no-tc)(if(== n 0)(ret))(let(
@@ -741,21 +741,46 @@
   set! lid(and tk 4294967295))($x11(== lid 0)(set! lid(if(!=(tc-load non-main)0)(call
   \"rt_w2p_alloc_local_id\")1))(tc-store thread-kind(or(shl nid 32)lid)))($x9(act(call\"rt_perm_alloc\"120))
   (if(== act 0)(progn(call-void\"rt_gc_oom\")(ret 0)))(memset(i64->ptr act)(trunc i8 0)120)($x45 act 0 lid)(
-  $x48 act 40 1)(let*(($x2 alk(sym-addr\"rt_actor_lock\")bkt(and lid 1023))(slot ptr(i64->ptr(+(sym-addr
-  \"rt_actor_buckets\")(shl bkt 3)))))(call-void\"rt_spin_lock\"alk)($x45 act 8(load i64 slot 0))(store-rel
-  i64 slot 0 act)(call-void\"rt_spin_unlock\"alk))($x45(+ tc 264)0 act)(ret act)))))")
-    (parse-s "rt_w2p_actor_lookup" ((local_id i64)) (i64) (attrs noguard no-tc)
-      "(routine\"rt_w2p_actor_lookup\"((local_id i64))->(i64)(attrs noguard no-tc)($x9(lid(and
-  local_id 4294967295)cur 0)(impl(x86-64(set! cur(loadx i64(i64->ptr
-  (sym-addr\"rt_actor_buckets\"))(and lid 1023)8 0)))(portable(set! cur(load-acq
-  i64(i64->ptr(+(sym-addr\"rt_actor_buckets\")(shl(and lid 1023)3)))0))))(while(!= cur 0)($x14(==($x6 cur 0)
-  lid)cur)(set! cur(load-acq i64(i64->ptr cur)8)))(ret 0)))")
+  $x48 act 40 1)(call-void\"rt_w2p_actor_link\"act)($x45(+ tc 264)0 act)(ret act)))))")
+    ;; Bucket word of local id lid: the list head in bits 0..47 and the number of readers inside the bucket (pins) in
+    ;; bits 48..63. Only a rt_actor_lock holder changes the head, by adding the pointer difference, so pins survive. The
+    ;; reaper reuses an unlinked record only after it reads zero pins, so no reader ever sees a reused record.
+    ;; This routine publishes act in the bucket of its local id.
+    (routine "rt_w2p_actor_link" ((act i64)) -> nil (attrs noguard)
+      (let* ((alk i64 (sym-addr "rt_actor_lock"))
+             (slot ptr (i64->ptr (+ (sym-addr "rt_actor_buckets") (shl (and ($x6 act 0) 1023) 3)))))
+        (call-void "rt_spin_lock" alk)
+        ($x9 (hd (and (load-acq i64 slot 0) 281474976710655))
+          ($x45 act 8 hd)
+          (xadd i64 slot 0 (- act hd)))
+        (call-void "rt_spin_unlock" alk)))
+    ;; Pin the bucket of local_id and return its live record or 0. Every call pairs with one rt_w2p_actor_unpin.
+    (routine "rt_w2p_actor_lookup" ((local_id i64)) -> (i64) (attrs noguard no-tc)
+      ($x8 (lid (and local_id 4294967295)
+            cur (and (xadd i64 (i64->ptr (+ (sym-addr "rt_actor_buckets") (shl (and lid 1023) 3))) 0 281474976710656)
+                     281474976710655))
+        (while (!= cur 0)
+          ($x14 (== ($x6 cur 0) lid) cur)
+          (set! cur (load-acq i64 (i64->ptr cur) 8)))
+        (ret 0)))
+    ;; Leave the bucket pinned by rt_w2p_actor_lookup.
+    (routine "rt_w2p_actor_unpin" ((local_id i64)) -> nil (attrs noguard no-tc)
+      (xadd i64 (i64->ptr (+ (sym-addr "rt_actor_buckets") (shl (and local_id 1023) 3))) 0 -281474976710656))
+    ;; Nonzero while a reader may hold unlinked act. The read is an atomic add, so a later pin also sees the unlink.
+    (routine "rt_w2p_actor_pinned_p" ((act i64)) -> (i64) (attrs noguard)
+      (ret (shr (xadd i64 (i64->ptr (+ (sym-addr "rt_actor_buckets") (shl (and ($x6 act 0) 1023) 3))) 0 0) 48)))
+    ;; Queue msg on live local actor lid. Returns 0 when there is none, leaving msg with the caller.
+    (routine "rt_w2p_actor_post" ((lid i64) (msg i64)) -> (i64) (attrs noguard no-tc)
+      ($x8 (act (call "rt_w2p_actor_lookup" lid) sent 0)
+        ($x12 act (set! sent (call "rt_w2p_actor_send_if_alive" act msg)))
+        (xadd i64 (i64->ptr (+ (sym-addr "rt_actor_buckets") (shl (and lid 1023) 3))) 0 -281474976710656)
+        (ret sent)))
     (parse-s "rt_w2p_actor_unlink" ((act i64)) nil (attrs noguard)
-      "(routine\"rt_w2p_actor_unlink\"((act i64))-> nil(attrs noguard)(let*(($x2 lid(and($x6 act 0)
-  4294967295)alk(sym-addr\"rt_actor_lock\")bkt(and lid 1023))(slot ptr(i64->ptr(+(sym-addr
-  \"rt_actor_buckets\")(shl bkt 3)))))(call-void\"rt_spin_lock\"alk)(let((cur i64(load i64 slot 0))(prev i64
-  0))(while(!= cur 0)(let((nxt i64($x6 cur 8)))(if(== cur act)(progn(if(== prev 0)(store-rel i64 slot 0 nxt)
-  ($x48 prev 8 nxt))(break)))(set! prev cur)(set! cur nxt))))(call-void\"rt_spin_unlock\"alk)))")
+      "(routine\"rt_w2p_actor_unlink\"((act i64))-> nil(attrs noguard)(let*((alk i64(sym-addr\"rt_actor_lock\"))
+  (slot ptr(i64->ptr(+(sym-addr\"rt_actor_buckets\")(shl(and($x6 act 0)1023)3)))))(call-void\"rt_spin_lock\"alk)(let((cur
+  i64(and(load-acq i64 slot 0)281474976710655))(prev i64 0))(while(!= cur 0)(let((nxt i64($x6 cur 8)))(if(== cur act)(progn(if(== prev 0)(
+  xadd i64 slot 0(- nxt act))($x48 prev 8 nxt))(break)))(set! prev cur)(set! cur nxt))))(call-void
+  \"rt_spin_unlock\"alk)))")
     (parse-s "rt_w2p_actor_push_msg" (($x7 act msg)) nil (attrs noguard)
       "(routine\"rt_w2p_actor_push_msg\"(($x7 act msg))-> nil(attrs noguard)(let((ap ptr(i64->ptr act))(mp
   ptr(i64->ptr msg)))(while(== 1 1)($x9(hd(load-acq i64 ap 16))($x11(== hd 1)(call-void\"rt_w2p_msg_free\"
@@ -834,15 +859,14 @@
     (parse-s "rt_w2p_actor_notify_mons" (($x7 act mons err_flag)) nil (attrs noguard no-tc)
       "(routine\"rt_w2p_actor_notify_mons\"(($x7 act mons err_flag))-> nil(attrs noguard
   no-tc)($x12 mons($x8(nid(load-acq i64(i64->ptr(sym-addr\"rt_node_id\"))0)lid(and($x6 act 0)
-  4294967295)raw_pid(or(shl nid 32)lid)mc mons)(while(!= mc 0)($x8(wid($x6 mc 0)nxt($x6 mc 8)
-  wact(call\"rt_w2p_actor_lookup\"wid)sent 0)(if(and(!= wact 0)(!=(load-acq i64(i64->ptr wact)
-  40)0))(let((p ptr(i64->ptr(+ mc 24)))(plen i64 33))($x4 p 0 5)($x4 p 1 4)(store i32 p 2
+  4294967295)raw_pid(or(shl nid 32)lid)mc mons)(while(!= mc 0)($x8(wid($x6 mc 0)nxt($x6 mc 8))(let((p
+  ptr(i64->ptr(+ mc 24)))(plen i64 33))($x4 p 0 5)($x4 p 1 4)(store i32 p 2
   (trunc i32 4))($x4 p 6 100)($x4 p 7 111)($x4 p 8 119)($x4 p 9 110)($x4 p 10 5)($x4 p 11 8)
   (store i64 p 12 raw_pid)($x4 p 20 5)($x4 p 21 4)($x13 err_flag(progn(store i32 p 22(trunc
   i32 6))($x4 p 26 110)($x4 p 27 111)($x4 p 28 114)($x4 p 29 109)($x4 p 30 97)($x4 p 31 108)
   ($x4 p 32 0)(set! plen 33))(progn(store i32 p 22(trunc i32 5))($x4 p 26 101)($x4 p 27 114)
   ($x4 p 28 114)($x4 p 29 111)($x4 p 30 114)($x4 p 31 0)(set! plen 32)))($x3(i64->ptr mc)8 64
-  16 plen)(set! sent(call\"rt_w2p_actor_send_if_alive\"wact mc))))($x13 sent(call-void
+  16 plen))($x13(call\"rt_w2p_actor_post\"wid mc)(call-void
   \"rt_w2p_mon_free\"mc))(set! mc nxt))))))")))
 
 ;; Compact Wave 2 actor runtime routines (part 3).
@@ -885,12 +909,12 @@
   \"rt_w2p_actor_exit_cleanup\"act is_err))))(impl(static(progn))(linux(call-void\"rt_ffi_cleanup_unwind\"0)
   (call-void\"rt_lib_thr_key_clear\"(tc-load base)))(apple(call-void\"rt_ffi_cleanup_unwind\"0))(android(
   call-void\"rt_ffi_cleanup_unwind\"0))(windows(call-void\"rt_ffi_cleanup_unwind\"0)))($x9(sb($x6 act 64)ssz($x6 act 72)tc(tc-load base)tid(call
-  \"rt_pal_thread_handle\"))(call-void\"rt_w2p_dead_push\"sb ssz tc tid)))")))
+  \"rt_pal_thread_handle\"))($x45(+ tc 77800)0 act)(call-void\"rt_w2p_dead_push\"sb ssz tc tid)))")))
 
 ;; Compact Wave 2 actor runtime routines (sub-part 5.1).
 (def- xa-air-rt-w2p-actor-g-5-s1 ()
   '($x9 (amsg (call "rt_wire_encode" args 256))
-    ($x9 (lid (call "rt_w2p_alloc_local_id") act (call "rt_perm_alloc_try" 120))
+    ($x9 (lid (call "rt_w2p_alloc_local_id") act (call "rt_w2p_mon_alloc" 120))
       ($x11 (== act 0) (call-void "rt_w2p_msg_free" amsg) (call-void "rt_gc_oom") (ret (nil)))
       (impl
         (apple
@@ -898,7 +922,7 @@
             (semi (call "rt_w2p_semi_sz") nsz (if (u> semi 2097152) 2097152 semi) tc (call "rt_w2p_alloc_thread_tc" lid 1 nsz 0 0 0 0))
             ($x11 (== tc 0) (call-void "rt_w2p_msg_free" amsg) (call-void "rt_fatal_str" (data "rt_d_w2p_msg_clone_err")) (ret (nil)))
             (let-mv ((c_fn val) (cap_b i64) (cap_bump i64) (cap_e i64)) (call "rt_w2p_copy_capture" fn tc)
-              ($x11 (< cap_b 0) (call-void "rt_w2p_sbin_release_all_tc" tc 1)
+              ($x11 (< cap_b 0) (call-void "rt_w2p_mon_free" act) (call-void "rt_w2p_sbin_release_all_tc" tc 1)
                 (call-void "rt_w1s_fut_weak_release_all" tc 0) (call-void "rt_w2p_fut_drain_dead" tc)
                 (call-void "rt_w1s_fut_weak_unmap_tab" tc)
                 ($x9
@@ -912,10 +936,7 @@
               (let ((ap ptr (i64->ptr act))) (memset ap (trunc i8 0) 120) (store i64 ap 0 lid)
                 (store-rel i64 ap 40 1) ($x3 ap 64 0 72 0) (store val ap 80 c_fn)
                 ($x3 ap 88 amsg 96 cap_b 104 cap_bump 112 cap_e))
-              (let*
-                (($x2 alk (sym-addr "rt_actor_lock") bkt (and lid 1023)) (slot ptr (i64->ptr (+ (sym-addr "rt_actor_buckets") (shl bkt 3)))))
-                (call-void "rt_spin_lock" alk) (store i64 (i64->ptr act) 8 (load i64 slot 0))
-                (store-rel i64 slot 0 act) (call-void "rt_spin_unlock" alk))
+              (call-void "rt_w2p_actor_link" act)
               ($x9
                 (tid (call "rt_pal_thread_spawn_tc_lib" (sym-addr "rt_w2p_actor_child_entry") act tc (ptr->i64 (alloca 8)) 1))
                 ($x11 (< tid 0) (call-void "rt_w2p_actor_unlink" act)
@@ -946,7 +967,7 @@
               (semi (call "rt_w2p_semi_sz") nsz (if (u> semi 2097152) 2097152 semi) tc (call "rt_w2p_alloc_thread_tc" lid 1 nsz (+ stk 131072) 0 0 0))
               ($x11 (== tc 0) (impl (windows (progn)) (portable (sys-void munmap stk 2097152))) (call-void "rt_w2p_msg_free" amsg) (call-void "rt_fatal_str" (data "rt_d_w2p_msg_clone_err")) (ret (nil)))
               (let-mv ((c_fn val) (cap_b i64) (cap_bump i64) (cap_e i64)) (call "rt_w2p_copy_capture" fn tc)
-                ($x11 (< cap_b 0) (call-void "rt_w2p_sbin_release_all_tc" tc 1)
+                ($x11 (< cap_b 0) (call-void "rt_w2p_mon_free" act) (call-void "rt_w2p_sbin_release_all_tc" tc 1)
                   (call-void "rt_w1s_fut_weak_release_all" tc 0) (call-void "rt_w2p_fut_drain_dead" tc)
                   (call-void "rt_w1s_fut_weak_unmap_tab" tc)
                   ($x9
@@ -961,10 +982,7 @@
                 (let ((ap ptr (i64->ptr act))) (memset ap (trunc i8 0) 120) (store i64 ap 0 lid)
                   (store-rel i64 ap 40 1) ($x3 ap 64 stk 72 2097152) (store val ap 80 c_fn)
                   ($x3 ap 88 amsg 96 cap_b 104 cap_bump 112 cap_e))
-                (let*
-                  (($x2 alk (sym-addr "rt_actor_lock") bkt (and lid 1023)) (slot ptr (i64->ptr (+ (sym-addr "rt_actor_buckets") (shl bkt 3)))))
-                  (call-void "rt_spin_lock" alk) (store i64 (i64->ptr act) 8 (load i64 slot 0))
-                  (store-rel i64 slot 0 act) (call-void "rt_spin_unlock" alk))
+                (call-void "rt_w2p_actor_link" act)
                 ($x9
                   (tid (call "rt_pal_spawn_thread" (sym-addr "rt_w2p_actor_child_entry") act stk 2097152 tc 1))
                   ($x11 (u> tid -4096)
@@ -1044,8 +1062,8 @@
   msg)(let*((mw i64(val->i64 msg))(is_fx b1(==(and mw 7)0))(is_nil b1(== mw 7))(is_t b1(== mw(val->i64(true)
   )))(enc i64 0))(if(or is_fx is_nil is_t)(progn(set! enc(call\"rt_w2p_msg_alloc\"0))(if(== enc 0)(progn(
   call-void\"rt_gc_oom\")(ret(nil))))($x3(i64->ptr enc)16(if is_t(or(shl 1 59)1)(shl 1 59))24(if is_t 0 mw))
-  )(set! enc(call\"rt_wire_encode\"msg 256)))(let((act i64(call\"rt_w2p_actor_lookup\"dst_local)))(if(or(==
-  act 0)(==(call\"rt_w2p_actor_send_if_alive\"act enc)0))(call-void\"rt_w2p_msg_free\"enc)))(ret msg))))))")))
+  )(set! enc(call\"rt_wire_encode\"msg 256)))(if(==(call\"rt_w2p_actor_post\"dst_local enc)0)(call-void
+  \"rt_w2p_msg_free\"enc))(ret msg))))))")))
 
 ;; Compact Wave 2 actor runtime routines (part 7).
 (def- xa-air-rt-w2p-actor-g-7 ()
@@ -1120,11 +1138,11 @@
   \"rt_d_w2p_msg_not_pid\"))(ret(nil)))(call-void\"rt_w2p_enter_multicore\")($x8(self_act(call
   \"rt_w2p_actor_ensure_self\")raw_pid($x6(-(val->i64 pid)5)8)dst_node(shr raw_pid 32)dst_local(and raw_pid
   4294967295)my_node(load-acq i64(i64->ptr(sym-addr\"rt_node_id\"))0))(if(or(== dst_node my_node)(==
-  dst_node 0))($x9(target(call\"rt_w2p_actor_lookup\"dst_local))($x12 target($x9(mn(call
-  \"rt_w2p_mon_alloc\"64)mlk(+ target 48))(if(== mn 0)(progn(call-void\"rt_gc_oom\")(ret(nil))))(call-void\"rt_spin_lock\"mlk)(
-  $x12(load-acq i64(i64->ptr target)40)(progn($x3(i64->ptr mn)0($x6 self_act 0)8($x6 target 56))($x45 target
-  56 mn)(call-void\"rt_spin_unlock\"mlk)(ret(true))))(call-void\"rt_spin_unlock\"mlk)(call-void
-  \"rt_w2p_mon_free\"mn)))))(let*((np val(call\"rt_b_string_to_symbol\"(data\"rt_d_w2p_sym_noproc\")))(dn
+  dst_node 0))($x9(mn(call\"rt_w2p_mon_alloc\"120)linked 0)(if(== mn 0)(progn(call-void\"rt_gc_oom\")(ret(nil))))(let((
+  target i64(call\"rt_w2p_actor_lookup\"dst_local)))($x12 target($x9(mlk(+ target 48))(call-void\"rt_spin_lock\"mlk)($x12
+  (load-acq i64(i64->ptr target)40)(progn($x3(i64->ptr mn)0($x6 self_act 0)8($x6 target 56))($x45 target 56 mn)(set! linked
+  1)))(call-void\"rt_spin_unlock\"mlk))))(call-void\"rt_w2p_actor_unpin\"dst_local)($x12 linked(ret(true)))(call-void
+  \"rt_w2p_mon_free\"mn)))(let*((np val(call\"rt_b_string_to_symbol\"(data\"rt_d_w2p_sym_noproc\")))(dn
   val(call\"rt_b_string_to_symbol\"(data\"rt_d_w2p_sym_down\")))(msg_val val(call\"rt_b_cons\"dn(call
   \"rt_b_cons\"pid(call\"rt_b_cons\"np(nil)))))(enc i64(call\"rt_wire_encode\"msg_val 0)))(call-void
   \"rt_w2p_actor_push_msg\"self_act enc)(ret(true))))))")))
