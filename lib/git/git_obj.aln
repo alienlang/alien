@@ -35,7 +35,7 @@
           tree-mode-format tree-entry-type
           parse-object-raw parse-loose-object-with parse-loose-object
           parse-ident parse-commit parse-commit-meta
-          parse-tree-with parse-tree parse-tag)
+          parse-tree-with parse-tree check-tree-with tree-mode-at tree-name-end parse-tag)
 
   ;; ---------------------------------------------------------------------------
   ;; Core Types and Resource Limits
@@ -868,6 +868,45 @@
   ;; Parse a raw Git tree payload using default-limits (fast-path: 262144 is pre-clamped, zero GitLimits alloc!).
   (def parse-tree ((data str)) -> (res/Result (list GitTreeEntry) str)
     (tree-loop data 0 (len data) 262144 nil))
+
+  ;; Decode the mode of a tree entry known to be complete at pos, returning it with the start of the entry name.
+  (def tree-mode-at ((data str) (pos i64)) -> (values i64 i64)
+    (let ((w7 (bytes-u56-at data pos)))
+      (cond
+        ((fx= w7 9064598106812465) (values 33188 (fx+ pos 7)))
+        ((fx= (fxand w7 281474976710655) 35391338983476) (values 16384 (fx+ pos 6)))
+        ;; "1d0000 " for any octal digit d, such as symlinks (120000) and submodules (160000).
+        ((fx= (fxand w7 72057594037926143) 9060182779768881)
+         (values (canon-tree-mode (fx+ 32768 (fxshl (fxand (fxshr w7 8) 7) 12))) (fx+ pos 7)))
+        (t (mv-let (m sp) (parse-octal-mode-v data pos (string-length data) 0 0) (values (canon-tree-mode m) (fx+ sp 1)))))))
+
+  ;; Index of the NUL that ends the entry name of a complete tree entry, given a position within that name.
+  (def tree-name-end ((data str) (pos i64)) -> i64
+    (let* ((w (bytes-u64-at data pos))
+           (z (u64-and (u64-and (u64- w 72340172838076673) (u64-not w)) 9259542123273814144)))
+      (if (u64= z 0)
+        (tree-name-end data (fx+ pos 8))
+        (let ((z7 (u64-shr z 7))) (fx+ pos (fxshr (i64-ctz (if (fixnump z7) z7 0)) 3))))))
+
+  ;; True iff tree-loop accepts data[pos..n) with rem entries left. The shortest entry has 24 bytes.
+  (def- tree-ok? ((data str) (pos i64) (n i64) (rem i64)) -> bool
+    (cond
+      ((fx>= pos n) t)
+      ((or (fx<= rem 0) (fx> pos (fx- n 24))) nil)
+      (t
+       (mv-let (_m ns) (tree-mode-at data pos)
+         (let* ((nul (if (fx> ns pos) (tree-find-nul-no-slash data ns n) -1))
+                (nlen (fx- nul ns)))
+           (if (or (fx<= nlen 0) (fx> nul (fx- n 21))
+                   (and (fx<= nlen 2) (fx= (byte data ns) 46) (or (fx= nlen 1) (fx= (byte data (fx+ ns 1)) 46))))
+             nil
+             (tree-ok? data (fx+ nul 21) n (fx- rem 1))))))))
+
+  ;; Validate a raw Git tree payload like parse-tree-with, but return the payload itself so walkers can read it in place.
+  (def check-tree-with ((data str) (lim GitLimits)) -> (res/Result str str)
+    (if (tree-ok? data 0 (string-length data) (_cu/clamp-cap (gitlimits-max-tree-entries lim) 10000000))
+      (res/Ok data)
+      (match (parse-tree-with data lim) ((res/Err m) (res/Err m)) ((res/Ok _) (res/Ok data)))))
 
   ;; Finalize a parsed annotated tag object once headers complete.
   (def- finish-tag ((oid str) (target str) (ttype (? GitObjType)) (tname str) (has-name bool)

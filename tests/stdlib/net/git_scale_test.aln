@@ -1,5 +1,5 @@
 ;;; tests/stdlib/net/git_scale_test.aln -- Hostile bomb/cycle/deep-chain, history-walk and scale timing gates for git.*
-;;; Run: build/alien -O2 --strict-types --caps io --lib-dir lib --file tests/stdlib/net/git_scale_test.aln --run main
+;;; Run: build/alien -O2 --strict-types --caps io,try --lib-dir lib --file tests/stdlib/net/git_scale_test.aln --run main
 
 (import result :as res)
 (import deflate :as zlib)
@@ -926,8 +926,26 @@
       (check (fx< mb-ms 2000) "walk 30k merge-base < 2000ms"))
     (cat "walk_topo30k_ms=" (str topo-ms) " walk_mb30k_ms=" (str mb-ms))))
 
+;; Compare two distinct subtree OIDs whose identical file entry would exceed the path ceiling by one byte.
+(def- test-unchanged-path-limit () -> bool !try
+  (let* ((a "aaaaaaaaaaaaaaaaaaaa") (b "bbbbbbbbbbbbbbbbbbbb")
+         (x "xxxxxxxxxxxxxxxxxxxx") (y "yyyyyyyyyyyyyyyyyyyy")
+         (name (double-str "n" 25))
+         (leaf (cat "100644 " name (bytes-byte 0) a))
+         (before (cat "40000 " name (bytes-byte 0) x))
+         (after (cat "40000 " name (bytes-byte 0) y))
+         (m (put (put (put (put (map) x (obj/make-gitobject (obj/GitTree) x (len leaf) leaf))
+                           y (obj/make-gitobject (obj/GitTree) y (len leaf) leaf))
+                      a (obj/make-gitobject (obj/GitTree) a (len before) before))
+                 b (obj/make-gitobject (obj/GitTree) b (len after) after)))
+         (st (make-walkst m nil))
+         (caught (xa-try (lambda () -> bool (res/ok-p (rev/diff-trees-with st a b (g/default-limits) wk-load))))))
+    (check (and (eq (at caught 0) 'err)
+                (equal (at caught 1) "String length limit exceeded (limit 67108864 bytes)\n"))
+           "unchanged path exceeds the 64 MiB string ceiling")))
+
 ;; Entry point verifying hostile bomb rejections and native scale budgets.
-(def main () -> str !io
+(def main () -> str (!io !try)
   (let* ((bomb-msg (run-bombs))
          (hm-msg (run-h1-m1-bombs))
          (r61-msg (run-r61-scale-gates))
@@ -957,6 +975,7 @@
          (dirc-ms (fx/ (fx- t3 t2) 1000000))
          (delta-ms (fx/ (fx- t5 t4) 1000000)))
     (and
+      (test-unchanged-path-limit)
       (check (fx> lk-sum 0) "100k idx lookups ok")
       (check (match dirc-res ((res/Ok ix0) (fx= (ix/gitindex-entry-count ix0) 10000)) ((res/Err _) nil))
              "10k dirc parse ok")

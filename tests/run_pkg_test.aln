@@ -5212,7 +5212,7 @@
         (alien "--caps" "fs-ro,try" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/git/git_fs.aln" "--bin" (tmp "git_fs")) nil nil)
       (ra run-modes "git --strict-types --caps none" "tests/stdlib/net/git_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "git" "tests/stdlib/net/git_test.aln")
-      (ra run-modes "git_scale bombs/cycles/deep-chains and scale gates" "tests/stdlib/net/git_scale_test.aln" ("--strict-types" "--caps" "io")
+      (ra run-modes "git_scale bombs/cycles/deep-chains and scale gates" "tests/stdlib/net/git_scale_test.aln" ("--strict-types" "--caps" "io,try")
         "GIT_SCALE_OK" (o1 o2))
       (ra run-git-oracle-modes all)))
     ;; Section flatbuffers: zero-caps compile check of flatbuffers, then its suite and Wave-8A regression suite in every mode, AArch64, and Wasm32 compact/no-tail-call.
