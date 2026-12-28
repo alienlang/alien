@@ -3,7 +3,7 @@
 (module adsp_fetch
   (import sh :as sh)
   (import str :as s)
-  (export arg-value symlink-p has-symlinks-p owner-safe-dir-p archive-digest verified-tree-p fetch-tree)
+  (export arg-value symlink-p has-symlinks-p owner-safe-dir-p archive-digest stage-source)
 
   ;; Return the first flag's value, or fallback when no complete flag/value pair exists.
   (def arg-value ((args (list str)) (flag str) (fallback str)) -> str
@@ -113,4 +113,20 @@
                (rc (if (equal got sha) (publish-tree tgz stage src-name final-dir sha entries label closure-error chmod-src check-dest)
                      (progn (print-err (cat "[FAIL] SHA-256 mismatch: got '" got "' want '" sha "'")) 1))))
           (sh/exec-cmd (list "rm" "-rf" stage) "")
-          rc)))))
+          rc))))
+
+  ;; Verify an explicit checkout or stage the comparator at its canonical destination.
+  (def stage-source ((dest str) (verify-only str) (src str) (stage str) (archive str) (url str)
+                     (sha str) (entries (list (pair str str))) (label str) (verify-error str)
+                     (closure-error str) (chmod-src bool) (check-dest bool)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((final-dir (sh/path-join dest src)))
+      (cond
+        ((not (equal verify-only ""))
+         (if (verified-tree-p verify-only sha entries check-dest)
+           (progn (print (cat "[OK] " label " " (str (len entries)) "-file closure verified at " verify-only)) 0)
+           (progn (print-err (cat verify-error verify-only)) 1)))
+        ((or (symlink-p dest) (symlink-p final-dir))
+         (progn (print-err (cat "[FAIL] refusing symlink destination: " dest)) 1))
+        ((verified-tree-p final-dir sha entries check-dest)
+         (progn (print (cat "[OK] " label " verified at " final-dir)) 0))
+        (t (fetch-tree dest final-dir src stage archive url sha entries label closure-error chmod-src check-dest))))))

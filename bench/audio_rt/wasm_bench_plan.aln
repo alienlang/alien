@@ -7,6 +7,8 @@
   (export Kernel kernel-arm Work work-title work-boundary work-unshared work-kernels works
           Load load-calls load-warmup load-per-round load-for time-limit
           module-files parity-job timing-job parity-size arm-size timing-size size-error check-parity)
+  (import audio_bench_data :as data)
+  (import binfmt_wire :as bin)
   (import macros)
   (import result)
   (import browser.js_builtins :as js)
@@ -69,20 +71,23 @@
       (list (make-compare "u" 0 2) (make-compare "s" 1 2))
       (list (make-compare "scalar" 0 2) (make-compare "simd" 0 3) (make-compare "shared" 1 3))))
 
-  ;; Module files of a job. Module 0 is the C++ one.
-  (def module-files () -> (list str)
-    (list "cpp.wasm" "w1_u.wasm" "w1_s.wasm" "w2_u.wasm" "w2_s.wasm" "w3_u.wasm" "w3_s.wasm" "w6_u.wasm" "w6_s.wasm"))
+  ;; Add the Wasm extension to the module keys in job order.
+  (def- wasm-names ((keys (list str))) -> (list str)
+    (if (null keys) nil (cons (cat (car keys) ".wasm") (wasm-names (cdr keys)))))
+
+  ;; Module 0 is the C++ comparator bundle.
+  (def module-files () -> (list str) (cons "cpp.wasm" (wasm-names (in/module-keys))))
 
   ;; Counts for a kernel. W3 is about ten times slower than the others and gets a quarter of the calls.
   (def load-for ((w Work) (run in/Run)) -> Load
     (let* ((iters (in/run-iters run))
-           (calls (if (fx< iters 1000) 10 64))
-           (wanted (fx/ iters calls))
-           (batches (if (fx< wanted 10) 10 wanted))
-           (quarter (fxshr calls 2)))
+           (calls (data/batch-calls iters))
+           (batches (data/round-batches iters calls))
+           (warmup (in/run-warmup run))
+           (rounds (in/run-rounds run)))
       (if (equal (work-id w) "W3")
-        (make-load batches (if (fx< quarter 2) 2 quarter) (fx/ (in/run-warmup run) 4) (in/run-rounds run))
-        (make-load batches calls (in/run-warmup run) (in/run-rounds run)))))
+        (make-load batches (data/synth-batch calls) (fx/ warmup 4) rounds)
+        (make-load batches calls warmup rounds))))
 
   ;; Timed calls per round.
   (def load-per-round ((l Load)) -> i64 (fx* (load-batches l) (load-calls l)))
@@ -103,61 +108,14 @@
 
   ;; ---- Input data ----
 
+  ;; Append packed f32 words in memory order before hex encoding the buffer.
+  (def- f32-bytes ((xs (list f64)) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb)
+      (f32-bytes (cdr xs) (strbuf-push-u32! sb (f64->f32-bits (car xs))))))
+
   ;; Little-endian f32 words of xs as hexadecimal text.
-  (def- f32-hex ((xs (list f64))) -> str (f32-digits xs (strbuf-new (fx* 8 (len xs)))))
-
-  ;; Append each f32 to sb.
-  (def- f32-digits ((xs (list f64)) (sb !strbuf)) -> str
-    (if (null xs) (strbuf-to-str sb) (f32-digits (cdr xs) (push-word sb (f64->f32-bits (car xs)) 0))))
-
-  ;; Append the four bytes of word from byte i, two digits each.
-  (def- push-word ((sb !strbuf) (word i64) (i i64)) -> !strbuf
-    (if (fx= i 4)
-      sb
-      (let ((b (fxand (fxshr word (fx* 8 i)) 255)))
-        (push-word (strbuf-push-byte! (strbuf-push-byte! sb (hex-byte (fxshr b 4))) (hex-byte (fxand b 15)))
-                   word (fx+ i 1)))))
-
-  ;; Hexadecimal digit of n.
-  (def- hex-byte ((n i64)) -> i64 (if (fx< n 10) (fx+ n 48) (fx+ n 87)))
-
-  ;; Input channel (((i * mul + add) mod 16) - 7.5) * 0.1 of 128 frames, built from frame i down. It needs no libm,
-  ;; so bench_native.aln and run_bench.aln compute the same samples.
-  (def- signal ((mul i64) (add i64) (i i64) (acc (list f64))) -> (list f64)
-    (if (fx< i 0)
-      acc
-      (signal mul add (fx- i 1)
-              (cons (f64* (f64- (f64 (mod (fx+ (fx* i mul) add) 16)) 7.5) 0.1) acc))))
-
-  ;; Eight copies of the low-pass biquad coefficients.
-  (def- biquads ((k i64) (acc (list f64))) -> (list f64)
-    (if (fx= k 0)
-      acc
-      (biquads (fx- k 1) (append (list 0.015505288 0.031010576 0.015505288 -1.6299355 0.69195665) acc))))
-
-  ;; Cutoff scale of each of the 16 filters.
-  (def- svf-scales () -> (list f64)
-    (list 0.25 0.3125 0.375 0.4375 0.5 0.5625 0.625 0.6875 0.75 0.875 1.0 1.125 1.25 1.5 1.75 2.0))
-
-  ;; Start phase of voices i down to 0.
-  (def- phases ((i i64) (acc (list f64))) -> (list f64)
-    (if (fx< i 0) acc (phases (fx- i 1) (cons (f64/ (f64 i) 64.0) acc))))
-
-  ;; Phase increment of voices i down to 0: four octaves of 16 steps, slightly detuned.
-  (def- increments ((i i64) (acc (list f64))) -> (list f64)
-    (if (fx< i 0)
-      acc
-      (let* ((octave (nth (fx/ i 16) (list 0.5 1.0 2.0 4.0)))
-             (step (f64+ 1.0 (f64* (f64 (mod i 16)) 0.0615)))
-             (detune (f64+ 1.0 (f64* (f64 i) 0.00037))))
-        (increments (fx- i 1) (cons (f64* (f64* (f64* 0.00229167 octave) step) detune) acc)))))
-
-  ;; n ones before tail.
-  (def- ones ((n i64) (tail (list f64))) -> (list f64) (if (fx= n 0) tail (ones (fx- n 1) (cons 1.0 tail))))
-
-  ;; Synth parameters: increments, gates, then the envelope and filter settings.
-  (def- synth-values () -> (list f64)
-    (append (increments 63 nil) (ones 64 (list 0.25 0.8 0.01 0.002 0.7 0.005))))
+  (def- f32-hex ((xs (list f64))) -> str
+    (let* ((n (fx* 4 (len xs))) (raw (f32-bytes xs (strbuf-new n)))) (bin/bytes-to-hex raw 0 n)))
 
   ;; ---- Job text ----
 
@@ -170,9 +128,13 @@
   (def- channel-at ((m i64) (pointer str) (i i64)) -> str
     (cat "\"module\":" (str m) ",\"pointer\":\"" pointer "\",\"index\":" (str i) ",\"length\":512"))
 
+  ;; The common fields of a call or timed arm target one export with fixed arguments.
+  (def- target ((m i64) (name str) (values str)) -> str
+    (cat "\"module\":" (str m) ",\"name\":\"" name "\",\"args\":" values))
+
   ;; Call an export and keep its result.
   (def- call ((m i64) (name str) (values str)) -> str
-    (cat "{\"kind\":\"call\",\"module\":" (str m) ",\"name\":\"" name "\",\"args\":" values "}"))
+    (cat "{\"kind\":\"call\"," (target m name values) "}"))
 
   ;; Calls of a pointer export for channels i down to 0.
   (def- pointer-calls ((m i64) (pointer str) (i i64) (acc (list str))) -> (list str)
@@ -189,7 +151,7 @@
   (def- setup-module ((w Work) (m i64)) -> (list str)
     (append (cons (call m "init" "[48000]") (pointer-calls m "io_in_offset" (fx- (work-inputs w) 1) nil))
             (append (pointer-calls m "io_out_offset" (fx- (len (work-channels w)) 1) nil)
-                    (input-writes m (work-inputs w) 0 (list (signal 5 1 127 nil) (signal 7 3 127 nil))))))
+                    (input-writes m (work-inputs w) 0 (list (data/signal-left) (data/signal-right))))))
 
   ;; Setup operations of every Alien module.
   (def- setup-modules ((ws (list Work))) -> (list str)
@@ -200,12 +162,12 @@
 
   ;; State and parameters of the C++ kernels, equal to what the Alien modules start with.
   (def- setup-cpp () -> (list str)
-    (list (write-cpp 64 (signal 5 1 127 nil)) (write-cpp 1024 (signal 7 3 127 nil))
-          (write-cpp 6400 (biquads 8 nil))
-          (write-cpp 7680 (svf-scales))
-          (write-cpp 8192 (phases 63 nil)) (write-cpp 10240 (phases 63 nil))
-          (write-cpp 12288 (synth-values))
-          (write-cpp 15296 (list 0.25 4.0 0.9 0.995 1.5 0.95 0.995))))
+    (list (write-cpp 64 (data/signal-left)) (write-cpp 1024 (data/signal-right))
+          (write-cpp 6400 (data/biquads))
+          (write-cpp 7680 (data/svf-scales))
+          (write-cpp 8192 (data/synth-phases)) (write-cpp 10240 (data/synth-phases))
+          (write-cpp 12288 (data/synth-params))
+          (write-cpp 15296 (data/comp-params))))
 
   ;; Reads of output channels i on of an Alien module.
   (def- alien-reads ((m i64) (n i64) (i i64)) -> (list str)
@@ -242,8 +204,7 @@
 
   ;; Arm of a timing operation. Only the Alien kernels return a status.
   (def- arm ((m i64) (name str) (values str) (status bool)) -> str
-    (cat "{\"module\":" (str m) ",\"name\":\"" name "\",\"args\":" values ",\"hasStatus\":"
-         (if status "true" "false") "}"))
+    (cat "{" (target m name values) ",\"hasStatus\":" (if status "true" "false") "}"))
 
   ;; Arms of the comparators.
   (def- cpp-arms ((ks (list Kernel))) -> (list str)
@@ -284,11 +245,12 @@
 
   ;; ---- Result layout ----
 
-  ;; Result bytes of the setup of ws: a status and one number per channel offset, for two modules each.
+  ;; The status and channel offsets returned by setup of one module.
+  (def- setup-width ((w Work)) -> i64 (fx* 8 (fx+ 1 (fx+ (work-inputs w) (len (work-channels w))))))
+
+  ;; Two modules are initialized per workload.
   (def- setup-size ((ws (list Work)) (acc i64)) -> i64
-    (if (null ws)
-      acc
-      (setup-size (cdr ws) (fx+ acc (fx* 16 (fx+ 1 (fx+ (work-inputs (car ws)) (len (work-channels (car ws))))))))))
+    (if (null ws) acc (setup-size (cdr ws) (fx+ acc (fx* 2 (setup-width (car ws)))))))
 
   ;; Arms of a kernel.
   (def- arm-count ((w Work)) -> i64 (fx+ 2 (len (work-kernels w))))
@@ -322,11 +284,6 @@
 
   ;; ---- Parity check ----
 
-  ;; Hexadecimal digits of a 32-bit word, without leading zeros.
-  (def- hex-text ((n i64)) -> str
-    (let ((digit (sub "0123456789abcdef" (fxand n 15) (fx+ (fxand n 15) 1))))
-      (if (fx< n 16) digit (cat (hex-text (fxshr n 4)) digit))))
-
   ;; First of the 128 words from i at which two channels differ, or 128.
   (def- first-difference ((out str) (a i64) (b i64) (i i64)) -> i64
     (if (and (fx< i 128) (fx= (bytes-u32-at out (fx+ a (fx* 4 i))) (bytes-u32-at out (fx+ b (fx* 4 i)))))
@@ -335,7 +292,7 @@
 
   ;; Word i of a channel as bits and value.
   (def- word-text ((out str) (at i64)) -> str
-    (cat "0x" (hex-text (bytes-u32-at out at)) " (" (js/js-num-to-str (bytes-f32-at out at)) ")"))
+    (cat "0x" (bin/int-to-hex (bytes-u32-at out at) 1) " (" (js/js-num-to-str (bytes-f32-at out at)) ")"))
 
   ;; Error for two channels that must hold the same bits, or nil.
   (def- channel-error ((out str) (tag str) (a i64) (b i64)) -> (? str)
@@ -352,7 +309,7 @@
       (let ((got (bytes-u32-at out (fx+ a (fx* 4 i)))))
         (if (fx= got (car words))
           (golden-error out tag a (fx+ i 1) (cdr words))
-          (cat "ref_parity " tag "[" (str i) "]: got=0x" (hex-text got) " want_sched=0x" (hex-text (car words)))))))
+          (cat "ref_parity " tag "[" (str i) "]: got=0x" (bin/int-to-hex got 1) " want_sched=0x" (bin/int-to-hex (car words) 1))))))
 
   ;; Position of channel c of an arm's output in the block of w that starts at pos.
   (def- output-at ((w Work) (pos i64) (slot i64) (c i64)) -> i64
@@ -423,7 +380,7 @@
         (cond
           ((not (zero-at out pos)) (cat "init failed for " (car paths)))
           ((not (aligned-p out (fx+ pos 8) n)) (cat "misaligned channel offset in " (car paths)))
-          (t (setup-error out (if second (cdr ws) ws) (cdr paths) (fx+ pos (fx* 8 (fx+ n 1))) (not second)))))))
+          (t (setup-error out (if second (cdr ws) ws) (cdr paths) (fx+ pos (setup-width w)) (not second)))))))
 
   ;; First error of the results of a parity job, or of that part of a timing job, or nil. out must have the exact size,
   ;; statuses must be zero, all arms of a kernel must agree bit for bit in four blocks, and the Alien output must equal

@@ -160,21 +160,7 @@
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
   (let* ((args (cdr (sys-argv)))
          (vo (fetch/arg-value args "--verify-only" ""))
-         (dest (fetch/arg-value args "--dest" "/tmp/adsp_webrtc"))
-         (src (cat "webrtc-audio-processing-" (WEBRTC-VER)))
-         (label (cat "webrtc-audio-processing " (WEBRTC-VER)))
-         (sha (WEBRTC-SHA256))
-         (entries (CLOSURE-SHA256))
-         (final-dir (sh/path-join dest src)))
-    (cond
-      ((not (equal vo ""))
-       (if (fetch/verified-tree-p vo sha entries nil)
-         (progn (print (cat "[OK] " label " 124-file closure verified at " vo)) 0)
-         (progn (print-err (cat "[FAIL] unverified or tampered WebRTC tree at " vo)) 1)))
-      ((or (fetch/symlink-p dest) (fetch/symlink-p final-dir))
-       (progn (print-err (cat "[FAIL] refusing symlink destination: " dest)) 1))
-      (t
-       (if (fetch/verified-tree-p final-dir sha entries nil)
-         (progn (print (cat "[OK] " label " verified at " final-dir)) 0)
-         (fetch/fetch-tree dest final-dir src ".webrtc_stage.XXXXXX" "archive.tar.gz" (WEBRTC-URL) sha entries label
-                           "[FAIL] source closure SHA-256 mismatch" nil nil))))))
+         (dest (fetch/arg-value args "--dest" "/tmp/adsp_webrtc")))
+    (fetch/stage-source dest vo (cat "webrtc-audio-processing-" (WEBRTC-VER)) ".webrtc_stage.XXXXXX" "archive.tar.gz"
+      (WEBRTC-URL) (WEBRTC-SHA256) (CLOSURE-SHA256) (cat "webrtc-audio-processing " (WEBRTC-VER))
+      "[FAIL] unverified or tampered WebRTC tree at " "[FAIL] source closure SHA-256 mismatch" nil nil)))
