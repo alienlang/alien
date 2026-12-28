@@ -1020,14 +1020,22 @@
                    (xa-air-mk-term (xa-air-term-op tm) (car r) (xa-air-term-src tm) (xa-air-term-attrs tm)) (xa-air-blk-attrs k))))
         (xa-air-list-to-vec (append (xa-be-x64-vec-to-list (put bs p k1)) (list (xa-y-edge-blk nm cs (cdr r)))))))))
 
+;; True when some block of `ls` calls a leaf or clears the upper halves: no 256-bit value may stay in a register across it.
+(def- xa-y-clobber-p (bs ls i)
+  (if (null ls) nil
+    (let ((is (xa-air-blk-insts (vec-ref bs (car ls)))))
+      (cond ((fx>= i (xa-air-v-ninsts is)) (xa-y-clobber-p bs (cdr ls) 0))
+            ((let ((x (xa-air-v-inst-at is i))) (or (xa-y-callee x) (equal (str (xa-air-inst-op x)) "v.zeroupper"))) t)
+            (t (xa-y-clobber-p bs ls (fx+ i 1)))))))
+
 ;; Blocks after moving the constant splats of one loop to its entry edge, or nil when no loop with a single entry has any.
-;; `un` = the unproven block set: a header in it holds no 256-bit code.
+;; `un` = the unproven block set: a header in it holds no 256-bit code. A loop that clobbers upper halves keeps its splats.
 (def- xa-y-hoist-blks (bs h pm un)
   (if (fx>= h (vec-len bs)) nil
     (let* ((ps (get pm h)) (ls (xa-y-latches ps h nil))
            (lp (if (or (null ls) (fx= h 0) (xa-sb-get-val h un)) nil (xa-y-loop-set ls pm (put (map) h t))))
            (outs (if (null lp) nil (xa-y-part ps lp nil nil)))
-           (r (if (and (pairp outs) (null (cdr outs))) (xa-y-strip bs (map-keys lp) (map) (map)) nil)))
+           (r (if (and (pairp outs) (null (cdr outs)) (not (xa-y-clobber-p bs (map-keys lp) 0))) (xa-y-strip bs (map-keys lp) (map) (map)) nil)))
       (if (or (null r) (fx= (map-len (nth 1 r)) 0)) (xa-y-hoist-blks bs (fx+ h 1) pm un)
         (let ((b1 (if (fx= (map-len (nth 2 r)) 0) (nth 0 r) (xa-y-ren-blks (nth 0 r) 0 (nth 2 r)))))
           (xa-y-place b1 (car outs) h (map-fold (lambda (acc _k v) (cons v acc)) nil (nth 1 r))))))))

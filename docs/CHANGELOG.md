@@ -22,6 +22,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
     `--expand-macros`, `--verify-native` and `--pgo-emit-marks` take the flag too.
 - The Wasm32 leaf size test also finds `wasm-ld` in Homebrew's `llvm`, `lld` and `llvm@18` directories on macOS.
 - Register `fd-fchmod`, `proc-spawn-pgrp`, and `proc-kill-pgrp` in the AIR verifier's builtin closure table (restoring Phase 0 parity after `1ac5b8c205`; the `sys` template pin already matches on `main` and passed Z3 checks against live code generation).
+- **Fixed wrong Typed Alien-S AVX2 results at `-Os`.** When `-Os` inlined a private `(attrs avx2-fma)` leaf, the leaf's
+  `vzeroupper` came along, and a constant or another 256-bit value kept live across it lost its upper half. In a loop, every
+  iteration after the first could store wrong lanes. `--verify-ir` refused such code, but a plain build did not. The compiler now
+  inlines first and places `vzeroupper` afterwards, and a loop that makes calls keeps its constants inside. This also fixes
+  `-Os` builds that stopped with `post-inline AIR verify failed`. Calls to `(attrs avx2-fma)` and `(attrs avx512)` leaves are
+  checked for a CPU guard before inlining. New tests compare every lane at `-O1`, `-O2` and `-Os`, and check that an unguarded
+  call is refused at each level even when the leaf uses only 128-bit operations.
 - The Touch clean AOT benchmark uses a shared Pure Alien UIKit entry point for both iOS backends and adds a host-only
   Linux C11 link and first-frame parity self-check. The Swift and Kotlin compiler comparators remain unchanged.
 - **Per-wave checked macro image reuse:** Macro sandbox batches now reuse one checked image per expansion wave instead
