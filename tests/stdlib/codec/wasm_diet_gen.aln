@@ -1,0 +1,352 @@
+;;; tests/stdlib/codec/wasm_diet_gen.aln -- Random valid Wasm modules for the `wasm_diet` tests
+;;;
+;;; A module exports functions f0.. with random signatures, its memory "m" and the globals "fuel", "g" and "sp". Bodies
+;;; hold loops, branches out of nested and valued blocks, br_table, block types with operands and several results, calls,
+;;; loads, stores and bulk copies that sometimes trap, memory growth, operands kept on the stack across statements, stores in reverse order, and
+;;; dead code. Every loop spends fuel (2000 at first), so each call ends. The same seed always gives the same bytes.
+
+(module wasm_diet_gen
+  (export gen-module fn-type type-params type-count)
+
+  ;; Function types of every module; they also serve as block types. Values are Wasm type bytes.
+  (def- types () -> (vec (pair (list i64) (list i64)))
+    (vec (cons nil nil) (cons '(127) '(127)) (cons '(127 126) '(126)) (cons nil '(127 126)) (cons '(127) nil)
+         (cons '(126 126 127) '(127)) (cons '(124 127) '(124)) (cons '(127 127 127 127) '(126)) (cons '(125) '(127))
+         (cons '(126) '(126 127)) (cons '(127 127) '(127 127)) (cons '(126 127 126) '(126))))
+  ;; Number of types.
+  (def type-count () -> i64 12)
+  ;; Parameter types of type t.
+  (def type-params ((t i64)) -> (list i64) (car (vec-ref (types) t)))
+  ;; Type of function i in the module with this seed.
+  (def fn-type ((seed i64) (i i64)) -> i64 (mod (/ (step (step (fx+ (fx+ seed 7) (fx* i 7919)))) 8) (type-count)))
+
+  ;; Next state of the generator (Lehmer, never 0).
+  (def- step ((s i64)) -> i64 (let ((x (mod (* (fx+ 1 (mod s 2147483646)) 48271) 2147483647))) (if (fx= x 0) 1 x)))
+  ;; A number below n from state s.
+  (def- pick ((s i64) (n i64)) -> i64 (mod (/ s 16) n))
+
+  ;; What surrounds the code being generated. locals: types of all locals. free: how many of them statements may assign
+  ;; (the rest count loops or hold the frame). labels: result types a branch to each label carries, innermost first.
+  ;; calls: how many functions may be called. loops: enclosing loops. res: results of the function.
+  (struct Gx (seed i64) (locals (vec i64)) (free i64) (labels (list (list i64))) (calls i64) (loops i64) (res (list i64)))
+
+  ;; Unsigned LEB128 of v on the reversed bytes a.
+  (def- u ((v i64) (a (list i64))) -> (list i64) (if (fx< v 128) (cons v a) (u (fxshr v 7) (cons (fxor 128 (fxand v 127)) a))))
+  ;; Signed LEB128 of v.
+  (def- sl ((v i64) (a (list i64))) -> (list i64)
+    (if (and (fx>= v -64) (fx< v 64)) (cons (fxand v 127) a) (sl (fxshr v 7) (cons (fxor 128 (fxand v 127)) a))))
+  ;; Bytes xs, in order, on a.
+  (def- bs ((xs (list i64)) (a (list i64))) -> (list i64) (if (null xs) a (bs (cdr xs) (cons (car xs) a))))
+
+  ;; A local of type ty below n, searching from i for at most n steps; -1 when there is none.
+  (def- find-local ((gx Gx) (n i64) (ty i64) (i i64) (left i64)) -> i64
+    (cond ((or (fx= left 0) (fx= n 0)) -1)
+          ((fx= (vec-ref (gx-locals gx) (mod i n)) ty) (mod i n))
+          (t (find-local gx n ty (fx+ i 1) (fx- left 1)))))
+
+  ;; A constant of type ty. Small numbers and edges are common.
+  (def- const ((ty i64) (s i64) (a (list i64))) -> (values (list i64) i64)
+    (let* ((s1 (step s)) (s2 (step s1)) (k (pick s1 8))
+           (v (cond ((fx< k 4) (fx- (pick s2 12) 3)) ((fx= k 4) (fx- (pick s2 100000) 50000)) ((fx= k 5) 2147483647) ((fx= k 6) -2147483648) (t (pick s2 65536)))))
+      (values
+        (cond ((fx= ty 127) (sl v (cons 65 a)))
+              ((fx= ty 126) (sl (if (fx= k 7) (fx* v 4294967297) v) (cons 66 a)))
+              ;; Floats start as converted integers, so that no NaN payload depends on the engine.
+              ((fx= ty 125) (cons 178 (sl v (cons 65 a))))
+              (t (cons 183 (sl v (cons 65 a)))))
+        s2)))
+
+  ;; An expression of type ty.
+  (def- expr ((gx Gx) (ty i64) (d i64) (s0 i64) (a (list i64))) -> (values (list i64) i64)
+    (let* ((s (step s0)) (k (pick s 20)) (s1 (step s)) (x (find-local gx (len (gx-locals gx)) ty (pick s1 64) (len (gx-locals gx)))))
+      (cond
+        ((or (fx<= d 0) (fx< k 5)) (if (or (fx< x 0) (fx= k 0)) (const ty s1 a) (values (u x (cons 32 a)) s1)))
+        ((fx< k 7)
+         (let ((y (find-local gx (gx-free gx) ty (pick s1 64) (gx-free gx))))
+           (bind ((a1 (list i64)) (s2 i64)) (expr gx ty (fx- d 1) s1 a)
+             (values (if (fx< y 0) a1 (u y (cons 34 a1))) s2))))
+        ((fx= k 7)
+         (bind ((a1 (list i64)) (s2 i64)) (expr gx ty (fx- d 1) s1 a)
+           (bind ((a2 (list i64)) (s3 i64)) (expr gx ty (fx- d 1) s2 a1)
+             (bind ((a3 (list i64)) (s4 i64)) (expr gx 127 (fx- d 1) s3 a2) (values (cons 27 a3) s4)))))
+        ((fx= k 8) (block-expr gx ty d s1 a))
+        ((fx= k 9) (call-expr gx ty d s1 a))
+        ;; An operand waits on the stack while a statement runs.
+        ((and (fx= k 10) (fx>= ty 126))
+         (bind ((a1 (list i64)) (s2 i64)) (expr gx ty (fx- d 1) s1 a)
+           (bind ((a2 (list i64)) (s3 i64)) (stmt gx (fx- d 1) s2 a1)
+             (bind ((a3 (list i64)) (s4 i64)) (expr gx ty (fx- d 1) s3 a2) (values (cons (if (fx= ty 127) 106 124) a3) s4)))))
+        (t (operator gx ty d s1 a)))))
+
+  ;; A load, unary or binary operator with result ty.
+  (def- operator ((gx Gx) (ty i64) (d i64) (s i64) (a (list i64))) -> (values (list i64) i64)
+    (let* ((k (pick s 16))
+           (s1 (step s))
+           (r (pick s1 1000)))
+      (cond
+        ((fx= ty 127)
+         (cond ((fx< k 3) (load gx (at-list '(40 44 45 46 47) (mod r 5)) d s1 a))
+               ((fx= k 3) (un gx 126 (if (fx= 0 (mod r 3)) 80 167) d s1 a))
+               ((fx= k 4) (if (fx= 0 (mod r 9)) (pages r s1 a) (un gx 127 (at-list '(69 103 104 105 192 193) (mod r 6)) d s1 a)))
+               ((fx= k 5) (bin gx 126 (fx+ 81 (mod r 10)) d s1 a))
+               ((fx= k 6) (if (fx= 0 (mod r 2)) (bin gx 124 (fx+ 97 (mod r 6)) d s1 a) (bin gx 125 (fx+ 91 (mod r 6)) d s1 a)))
+               ((fx= k 7) (divide gx 127 (fx+ 109 (mod r 4)) d s1 a))
+               ((fx= k 8) (bind ((a1 (list i64)) (s2 i64)) (expr gx (if (fx= 0 (mod r 2)) 124 125) (fx- d 1) s1 a) (values (cons (if (fx= 0 (mod r 2)) 2 0) (cons 252 a1)) s2)))
+               ((fx< k 12) (bin gx 127 (fx+ 70 (mod r 10)) d s1 a))
+               (t (bin gx 127 (at-list '(106 107 108 113 114 115 116 117 118 119 120) (mod r 11)) d s1 a))))
+        ((fx= ty 126)
+         (cond ((fx< k 3) (load gx (at-list '(41 48 49 50 51 52 53) (mod r 7)) d s1 a))
+               ((fx< k 6) (un gx 127 (fx+ 172 (mod r 2)) d s1 a))
+               ((fx= k 6) (un gx 126 (at-list '(121 122 123 194 195 196) (mod r 6)) d s1 a))
+               ((fx= k 7) (divide gx 126 (fx+ 127 (mod r 4)) d s1 a))
+               (t (bin gx 126 (at-list '(124 125 126 131 132 133 134 135 136 137 138) (mod r 11)) d s1 a))))
+        ((fx= ty 125)
+         (cond
+           ((fx< k 4) (un gx 124 182 d s1 a))
+           ((fx< k 8) (un gx 127 178 d s1 a))
+           (t (bin gx 125 (at-list '(146 147 150 151) (mod r 4)) d s1 a))))
+        (t (cond ((fx< k 4) (un gx 125 187 d s1 a)) ((fx< k 8) (un gx 126 185 d s1 a)) (t (bin gx 124 (at-list '(160 161 162 164 165) (mod r 5)) d s1 a)))))))
+  ;; The size of memory, or its growth by at most one page.
+  (def- pages ((r i64) (s i64) (a (list i64))) -> (values (list i64) i64)
+    (values (if (fx< (mod r 4) 2) (cons 0 (cons 63 a)) (cons 0 (cons 64 (cons (mod r 2) (cons 65 a))))) s))
+  ;; Element i of xs.
+  (def- at-list ((xs (list i64)) (i i64)) -> i64 (if (fx= i 0) (car xs) (at-list (cdr xs) (fx- i 1))))
+  (def- un ((gx Gx) (ty i64) (op i64) (d i64) (s i64) (a (list i64))) -> (values (list i64) i64)
+    (bind ((a1 (list i64)) (s1 i64)) (expr gx ty (fx- d 1) s a) (values (cons op a1) s1)))
+  (def- bin ((gx Gx) (ty i64) (op i64) (d i64) (s i64) (a (list i64))) -> (values (list i64) i64)
+    (bind ((a1 (list i64)) (s1 i64)) (expr gx ty (fx- d 1) s a)
+      (bind ((a2 (list i64)) (s2 i64)) (expr gx ty (fx- d 1) s1 a1) (values (cons op a2) s2))))
+
+  ;; A division or remainder, mostly by an odd number so that few of them trap.
+  (def- divide ((gx Gx) (ty i64) (op i64) (d i64) (s i64) (a (list i64))) -> (values (list i64) i64)
+    (bind ((a1 (list i64)) (s1 i64)) (expr gx ty (fx- d 1) s a)
+      (bind ((a2 (list i64)) (s2 i64)) (expr gx ty (fx- d 1) s1 a1)
+        (values (cons op (if (fx= 0 (pick s2 8)) a2 (cons (if (fx= ty 127) 114 132) (cons 1 (cons (if (fx= ty 127) 65 66) a2))))) (step s2)))))
+
+  ;; An address: usually inside the one page of memory, sometimes anywhere.
+  (def- address ((gx Gx) (d i64) (s i64) (a (list i64))) -> (values (list i64) i64)
+    (bind ((a1 (list i64)) (s1 i64)) (expr gx 127 (fx- d 1) s a)
+      (values (if (fx= 0 (pick s1 25)) a1 (cons 113 (sl 1023 (cons 65 a1)))) (step s1))))
+  ;; Alignment hint and offset of an access; the hint must not exceed the natural one, so it is 0 or that of op.
+  (def- memarg ((op i64) (s i64) (a (list i64))) -> (list i64)
+    (let ((al (cond ((includes-op op '(41 55)) 3) ((includes-op op '(40 52 53 54 62)) 2) ((includes-op op '(46 47 50 51 59 61)) 1) (t 0))))
+      (u (pick (step s) 200) (cons (if (fx= 0 (pick s 2)) al 0) a))))
+  (def- includes-op ((x i64) (xs (list i64))) -> bool (cond ((null xs) nil) ((fx= x (car xs)) t) (t (includes-op x (cdr xs)))))
+  (def- load ((gx Gx) (op i64) (d i64) (s i64) (a (list i64))) -> (values (list i64) i64)
+    (bind ((a1 (list i64)) (s1 i64)) (address gx d s a) (values (memarg op s1 (cons op a1)) (step s1))))
+
+  ;; A valued block, or an if with else, whose label can carry the value.
+  (def- block-expr ((gx Gx) (ty i64) (d i64) (s i64) (a (list i64))) -> (values (list i64) i64)
+    (let ((in (gx-with-labels gx (cons (list ty) (gx-labels gx)))) (s1 (step s)))
+      (if (fx< (pick s 2) 1)
+        (bind ((a1 (list i64)) (s2 i64)) (stmts in 2 (fx- d 1) s1 (cons ty (cons 2 a)))
+          (bind ((a2 (list i64)) (s3 i64)) (expr in ty (fx- d 1) s2 a1) (values (cons 11 a2) s3)))
+        (bind ((a1 (list i64)) (s2 i64)) (expr gx 127 (fx- d 1) s1 a)
+          (bind ((a2 (list i64)) (s3 i64)) (stmts in 1 (fx- d 1) s2 (cons ty (cons 4 a1)))
+            (bind ((a3 (list i64)) (s4 i64)) (expr in ty (fx- d 1) s3 a2)
+              (bind ((a4 (list i64)) (s5 i64)) (stmts in 1 (fx- d 1) s4 (cons 5 a3))
+                (bind ((a5 (list i64)) (s6 i64)) (expr in ty (fx- d 1) s5 a4) (values (cons 11 a5) s6)))))))))
+
+  ;; Arguments of the listed types.
+  (def- args ((gx Gx) (tys (list i64)) (d i64) (s i64) (a (list i64))) -> (values (list i64) i64)
+    (if (null tys) (values a s)
+      (bind ((a1 (list i64)) (s1 i64)) (expr gx (car tys) (fx- d 1) s a) (args gx (cdr tys) d s1 a1))))
+  ;; Drops n operands.
+  (def- drops ((n i64) (a (list i64))) -> (list i64) (if (fx<= n 0) a (drops (fx- n 1) (cons 26 a))))
+
+  ;; A call whose first result has type ty (further results are dropped), direct or through the table; else an operator.
+  (def- call-expr ((gx Gx) (ty i64) (d i64) (s i64) (a (list i64))) -> (values (list i64) i64)
+    (let* ((n (gx-calls gx)) (s1 (step s)) (j (if (fx= n 0) 0 (pick s n))) (ft (fn-type (gx-seed gx) j)) (ty2 (vec-ref (types) ft)))
+      (if (or (fx= n 0) (null (cdr ty2)) (not (fx= (car (cdr ty2)) ty)))
+        (operator gx ty d s1 a)
+        (bind ((a1 (list i64)) (s2 i64)) (args gx (car ty2) d s1 a)
+          (values (drops (fx- (len (cdr ty2)) 1)
+                    (if (fx= 0 (pick s1 3)) (cons 0 (u ft (cons 17 (sl (mod j 8) (cons 65 a1))))) (u j (cons 16 a1))))
+                  s2)))))
+
+  ;; n statements.
+  (def- stmts ((gx Gx) (n i64) (d i64) (s i64) (a (list i64))) -> (values (list i64) i64)
+    (if (fx<= n 0) (values a s) (bind ((a1 (list i64)) (s1 i64)) (stmt gx d s a) (stmts gx (fx- n 1) d s1 a1))))
+
+  ;; One statement. It leaves the operand stack as it found it.
+  (def- stmt ((gx Gx) (d i64) (s0 i64) (a (list i64))) -> (values (list i64) i64)
+    (let* ((s (step s0)) (k (pick s 32)) (s1 (step s)) (x (pick s1 1000)) (f (gx-free gx)))
+      (cond
+        ((or (fx< k 9) (fx<= d 0))
+         (if (fx= f 0) (values a s1)
+           (let ((y (mod x f))) (bind ((a1 (list i64)) (s2 i64)) (expr gx (vec-ref (gx-locals gx) y) d (step s1) a) (values (u y (cons 33 a1)) s2)))))
+        ((fx< k 12) (parallel gx d s1 a))
+        ((fx< k 15) (if (fx= 0 (mod x 8)) (bulk gx d s1 a) (store gx d s1 a)))
+        ((fx< k 18) (if-stmt gx d s1 a))
+        ((fx< k 20) (block-stmt gx d s1 a))
+        ((fx< k 23) (if (fx>= (gx-loops gx) 3) (store gx d s1 a) (loop-stmt gx d s1 a)))
+        ((fx< k 27) (branch-if gx d s1 a))
+        ((fx= k 27) (table gx d s1 a))
+        ((fx= k 28) (bind ((a1 (list i64)) (s2 i64)) (expr gx (at-list '(127 126 125 124) (mod x 4)) d s1 a) (values (cons 26 a1) s2)))
+        ((fx= k 29) (bind ((a1 (list i64)) (s2 i64)) (expr gx 126 d s1 a) (values (cons 2 (cons 36 a1)) s2)))
+        ((fx= k 30) (typed-block gx d s1 a))
+        (t (jump gx d s1 a)))))
+
+  ;; Several values first, then the stores in reverse order.
+  (def- parallel ((gx Gx) (d i64) (s i64) (a (list i64))) -> (values (list i64) i64)
+    (let ((f (gx-free gx)))
+      (if (fx= f 0) (values a s)
+        (let* ((x (mod (pick s 1000) f)) (s1 (step s)) (y (mod (pick s1 1000) f)))
+          (bind ((a1 (list i64)) (s2 i64)) (expr gx (vec-ref (gx-locals gx) x) (if (fx= 0 (pick s1 3)) (fx- d 1) 0) (step s1) a)
+            (bind ((a2 (list i64)) (s3 i64)) (expr gx (vec-ref (gx-locals gx) y) 0 s2 a1)
+              (values (u x (cons 33 (u y (cons 33 a2)))) s3)))))))
+
+  ;; memory.copy or memory.fill of up to 31 bytes.
+  (def- bulk ((gx Gx) (d i64) (s i64) (a (list i64))) -> (values (list i64) i64)
+    (bind ((a1 (list i64)) (s1 i64)) (address gx d (step s) a)
+      (bind ((a2 (list i64)) (s2 i64)) (address gx d s1 a1)
+        (values (bs (if (fx= 0 (pick s 2)) '(252 10 0 0) '(252 11 0)) (cons (pick s2 32) (cons 65 a2))) (step s2)))))
+
+  (def- store ((gx Gx) (d i64) (s i64) (a (list i64))) -> (values (list i64) i64)
+    (let* ((op (at-list '(54 58 59 55 60 61 62) (pick s 7))) (ty (if (or (fx= op 54) (fx= op 58) (fx= op 59)) 127 126)))
+      (bind ((a1 (list i64)) (s1 i64)) (address gx d (step s) a)
+        (bind ((a2 (list i64)) (s2 i64)) (expr gx ty (fx- d 1) s1 a1) (values (memarg op s2 (cons op a2)) (step s2))))))
+
+  (def- if-stmt ((gx Gx) (d i64) (s i64) (a (list i64))) -> (values (list i64) i64)
+    (let ((in (gx-with-labels gx (cons nil (gx-labels gx)))) (k (pick s 3)))
+      (bind ((a1 (list i64)) (s1 i64)) (expr gx 127 (fx- d 1) (step s) a)
+        (bind ((a2 (list i64)) (s2 i64)) (stmts in (fx+ 1 k) (fx- d 1) s1 (cons 64 (cons 4 a1)))
+          (if (fx= k 0) (values (cons 11 a2) s2)
+            (bind ((a3 (list i64)) (s3 i64)) (stmts in (fx- 3 k) (fx- d 1) s2 (cons 5 a2)) (values (cons 11 a3) s3)))))))
+
+  (def- block-stmt ((gx Gx) (d i64) (s i64) (a (list i64))) -> (values (list i64) i64)
+    (bind ((a1 (list i64)) (s1 i64)) (stmts (gx-with-labels gx (cons nil (gx-labels gx))) (fx+ 2 (pick s 3)) (fx- d 1) (step s) (cons 64 (cons 2 a)))
+      (values (cons 11 a1) s1)))
+
+  ;; Spends one unit of the fuel global, and traps without fuel.
+  (def- burn ((a (list i64))) -> (list i64) (bs '(35 1 69 4 64 0 11 35 1 65 1 107 36 1) a))
+  ;; A loop in one of three forms: counted at the end, an exit test in front of the body, or repeated by its body only.
+  (def- loop-stmt ((gx Gx) (d i64) (s i64) (a (list i64))) -> (values (list i64) i64)
+    (let* ((k (pick s 3)) (c (fx+ (gx-free gx) (gx-loops gx))) (n (fx+ 1 (pick (step s) 5))) (gl (gx-with-loops gx (fx+ 1 (gx-loops gx)))) (s1 (step (step s))))
+      (cond
+        ((fx= k 0)
+         (bind ((a1 (list i64)) (s2 i64)) (stmts (gx-with-labels gl (cons nil (gx-labels gx))) 3 (fx- d 1) s1 (burn (cons 64 (cons 3 (u c (cons 33 (sl n (cons 65 a))))))))
+           (values (cons 11 (cons 0 (cons 13 (u c (cons 34 (cons 107 (sl 1 (cons 65 (u c (cons 32 a1)))))))))) s2)))
+        ((fx= k 1)
+         (bind ((a1 (list i64)) (s2 i64)) (stmts (gx-with-labels gl (cons nil (cons nil (gx-labels gx)))) 3 (fx- d 1) s1
+                                                 (bs (list 13 1) (cons 78 (sl n (cons 65 (u c (cons 32 (burn (bs (list 2 64 3 64) (u c (cons 33 (bs '(65 0) a))))))))))))
+           (values (bs '(12 0 11 11) (u c (cons 33 (cons 106 (sl 1 (cons 65 (u c (cons 32 a1)))))))) s2)))
+        (t
+         (bind ((a1 (list i64)) (s2 i64)) (stmts (gx-with-labels gl (cons nil (gx-labels gx))) 3 (fx- d 1) s1 (burn (cons 64 (cons 3 a))))
+           (values (cons 11 a1) s2))))))
+
+  ;; Expressions of the listed types (the operands of a branch).
+  (def- branch-if ((gx Gx) (d i64) (s i64) (a (list i64))) -> (values (list i64) i64)
+    (let* ((n (len (gx-labels gx))) (k (pick s n)) (tys (nth-label (gx-labels gx) k)))
+      (bind ((a1 (list i64)) (s1 i64)) (args gx tys d (step s) a)
+        (bind ((a2 (list i64)) (s2 i64)) (expr gx 127 (fx- d 1) s1 a1)
+          (values (drops (len tys) (u k (cons 13 a2))) s2)))))
+  (def- nth-label ((ls (list (list i64))) (k i64)) -> (list i64) (if (fx= k 0) (car ls) (nth-label (cdr ls) (fx- k 1))))
+
+  ;; Unconditional branch, return or trap under a condition, with garbage below its operands and dead code behind it.
+  (def- jump ((gx Gx) (d i64) (s i64) (a (list i64))) -> (values (list i64) i64)
+    (let* ((gi (gx-with-labels gx (cons nil (gx-labels gx)))) (n (len (gx-labels gi))) (k (fx+ 1 (pick s (fx- n 1)))) (s1 (step s)) (m (pick s1 6)))
+      (bind ((a1 (list i64)) (s2 i64)) (expr gx 127 (fx- d 1) (step s1) a)
+        (bind ((a2 (list i64)) (s3 i64)) (stmts gi (pick s1 2) (fx- d 1) s2 (cons 64 (cons 4 a1)))
+          (bind ((a3 (list i64)) (s4 i64)) (if (fx= m 0) (expr gi 126 1 s3 a2) (values a2 s3))
+            (cond
+              ((fx= m 5) (values (cons 11 (cons 0 a3)) s4))
+              ((fx= m 4) (bind ((a4 (list i64)) (s5 i64)) (args gi (gx-res gx) d s4 a3) (values (cons 11 (cons 15 a4)) s5)))
+              (t (bind ((a4 (list i64)) (s5 i64)) (args gi (nth-label (gx-labels gi) k) d s4 a3)
+                   (bind ((a5 (list i64)) (s6 i64)) (stmts gi (if (fx= m 1) 2 0) 1 s5 (u k (cons 12 a4))) (values (cons 11 a5) s6))))))))))
+
+  ;; br_table over labels that all carry nothing, in a block of its own.
+  (def- table ((gx Gx) (d i64) (s i64) (a (list i64))) -> (values (list i64) i64)
+    (let ((gi (gx-with-labels gx (cons nil (cons nil (gx-labels gx))))) (n (fx+ 1 (pick s 4))))
+      (bind ((a1 (list i64)) (s1 i64)) (stmts gi 1 (fx- d 1) (step s) (bs '(2 64 2 64) a))
+        (bind ((a2 (list i64)) (s2 i64)) (expr gi 127 (fx- d 1) s1 a1)
+          (bind ((a3 (list i64)) (s3 i64)) (labels (gx-labels gi) (fx+ n 1) s2 (u n (cons 14 (if (fx= 0 (pick s2 2)) a2 (cons 113 (sl 3 (cons 65 a2)))))))
+            (bind ((a4 (list i64)) (s4 i64)) (stmts gi (pick s3 2) 1 (step s3) a3)
+              (bind ((a5 (list i64)) (s5 i64)) (stmts (gx-with-labels gi (cdr (gx-labels gi))) 2 (fx- d 1) s4 (cons 11 a4))
+                (values (cons 11 a5) s5))))))))
+  ;; n label depths that carry nothing. Depth 0 always qualifies.
+  (def- labels ((ls (list (list i64))) (n i64) (s i64) (a (list i64))) -> (values (list i64) i64)
+    (if (fx= n 0) (values a s)
+      (let* ((s1 (step s)) (k (pick s1 (len ls)))) (labels ls (fx- n 1) s1 (u (if (null (nth-label ls k)) k 0) a)))))
+
+  ;; A block or loop with a type index: operands go in, one or two results come out and are stored or dropped.
+  (def- typed-block ((gx Gx) (d i64) (s i64) (a (list i64))) -> (values (list i64) i64)
+    (let* ((t1 (at-list '(1 3 9 10 2 4) (pick s 6))) (ty (vec-ref (types) t1)) (lp (and (fx= 0 (pick (step s) 4)) (fx< (gx-loops gx) 3)))
+           (gi (gx-with-labels (if lp (gx-with-loops gx 3) gx) (cons (if lp (car ty) (cdr ty)) (gx-labels gx)))))
+      (bind ((a1 (list i64)) (s1 i64)) (args gx (car ty) d (step (step s)) a)
+        (let* ((a2 (sl t1 (cons (if lp 3 2) a1))) (a3 (if lp (burn a2) a2)) (n (len (gx-labels gx))) (k (pick (step (step s1)) (fx* 3 n))))
+          ;; One in three leaves with its operands still on the stack, by a br to an outer label, and has nothing after it.
+          (if (fx< k n)
+            (bind ((a4 (list i64)) (s2 i64)) (stmts gi (mod k 2) (fx- d 1) s1 a3)
+              (bind ((a5 (list i64)) (s3 i64)) (args gi (nth-label (gx-labels gx) k) d s2 a4)
+                (values (drops (len (cdr ty)) (cons 11 (u (fx+ k 1) (cons 12 a5)))) s3)))
+          (bind ((a4 (list i64)) (s2 i64)) (stmts gi 2 (fx- d 1) s1 (drops (len (car ty)) a3))
+            (bind ((a5 (list i64)) (s3 i64)) (args gi (cdr ty) d s2 a4)
+              (values (drops (len (cdr ty)) (cons 11 a5)) s3))))))))
+
+  ;; n random local types.
+  (def- local-types ((n i64) (s i64) (acc (list i64))) -> (values (list i64) i64)
+    (if (fx= n 0) (values acc s)
+      (let ((s1 (step s))) (local-types (fx- n 1) s1 (cons (at-list '(127 127 127 126 126 126 126 124 125 127) (pick s1 10)) acc)))))
+  ;; One declaration per local, so that the declarations are not compact either.
+  (def- declare ((tys (list i64)) (a (list i64))) -> (list i64) (if (null tys) a (declare (cdr tys) (cons (car tys) (cons 1 a)))))
+
+  ;; Body of function i, reversed. Every third one sets up and restores a stack frame like linked C code does.
+  (def- body ((seed i64) (i i64)) -> (list i64)
+    (let* ((ty (vec-ref (types) (fn-type seed i)))
+           (s (step (fx+ (fx* seed 31) (fx* i 104729))))
+           (s1 (step s)))
+      (bind ((lts (list i64)) (s2 i64)) (local-types (pick s 9) s1 nil)
+        (let* ((free (fx+ (len (car ty)) (len lts)))
+               (more '(127 127 127 127))
+               (all (append (car ty) lts more))
+               (gx
+                 (make-gx seed
+                   (apply vec all)
+                   free
+                   (list (cdr ty))
+                   (cond
+                     ((fx< i 8) 0)
+                     ((fx< i 24) i)
+                     (t 24))
+                   0
+                   (cdr ty)))
+               (frame (fx= 0 (mod i 3)))
+               (sp (fx+ free 3))
+               (d0 (declare (append lts more) (u (fx+ (len lts) 4) nil)))
+               (d1 (if frame (bs '(36 0) (u sp (cons 34 (bs '(35 0 65 16 107) d0)))) d0)))
+          ;; A frame must be restored on every way out, so such a body may only leave at its end.
+          (bind ((a1 (list i64)) (s3 i64)) (stmts (if frame (gx-with-labels gx (list nil)) gx) (fx+ 2 (pick s1 5)) 4 s2 (if frame (bs '(2 64) d1) d1))
+            (bind ((a2 (list i64)) (_s i64)) (args gx (cdr ty) 3 s3 (if frame (cons 11 a1) a1))
+              (cons 11 (if frame (bs '(36 0) (cons 106 (bs '(65 16) (u sp (cons 32 a2))))) a2))))))))
+
+  ;; Byte string of a reversed list.
+  (def- to-str ((a (list i64))) -> str (fill-str (reverse a) (strbuf-new 256)))
+  (def- fill-str ((xs (list i64)) (sb !strbuf)) -> str (if (null xs) (strbuf-to-str sb) (fill-str (cdr xs) (strbuf-push-byte! sb (car xs)))))
+  ;; x with its length in front.
+  (def- sized ((x str)) -> str (cat (to-str (u (len x) nil)) x))
+  (def- section ((id i64) (x str)) -> str (cat (to-str (list id)) (sized x)))
+
+  ;; Vector of f(0) .. f(n-1).
+  (def- each ((n i64) (i i64) (f (fn (i64) str)) (acc (list str))) -> str
+    (if (fx>= i n) (bytes-concat (cons (to-str (u n nil)) (reverse acc))) (each n (fx+ i 1) f (cons (funcall f i) acc))))
+  (def- type-bytes ((i i64)) -> str
+    (let ((ty (vec-ref (types) i))) (to-str (bs (cdr ty) (u (len (cdr ty)) (bs (car ty) (u (len (car ty)) (list 96))))))))
+  (def- export-bytes ((n i64) (i i64)) -> str
+    (cond ((fx< i n) (cat (sized (cat "f" (str i))) (to-str (u i (list 0)))))
+          ((fx= i n) (cat (sized "m") (to-str (list 0 2))))
+          (t (cat (sized (at-str '("sp" "fuel" "g") (fx- (fx- i n) 1))) (to-str (list (fx- (fx- i n) 1) 3))))))
+  (def- at-str ((xs (list str)) (i i64)) -> str (if (fx= i 0) (car xs) (at-str (cdr xs) (fx- i 1))))
+
+  ;; Module with n >= 8 functions for this seed (below 2^31).
+  (def gen-module ((seed i64) (n i64)) -> str
+    (bytes-concat
+      (list (to-str (list 0 0 0 1 109 115 97 0))
+            (section 1 (each (type-count) 0 type-bytes nil))
+            (section 3 (each n 0 (lambda ((i i64)) (to-str (u (fn-type seed i) nil))) nil))
+            (section 4 (to-str (reverse (list 1 112 0 8))))
+            (section 5 (to-str (reverse (list 1 1 1 4))))
+            (section 6 (cat (to-str (list 3)) (to-str (cons 11 (sl 65536 (list 65 1 127)))) (to-str (cons 11 (sl 2000 (list 65 1 127)))) (to-str (list 11 0 66 1 126))))
+            (section 7 (each (fx+ n 4) 0 (lambda ((i i64)) (export-bytes n i)) nil))
+            (section 9 (to-str (bs '(1 0 65 0 11 8 0 1 2 3 4 5 6 7) nil)))
+            (section 10 (each n 0 (lambda ((i i64)) (sized (to-str (body seed i)))) nil))))))

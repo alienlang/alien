@@ -1,0 +1,320 @@
+;;; lib/binary_mods/wasm_diet.aln -- Makes a linked Wasm module smaller without changing what it does
+;;;
+;;; 100% pure (`--caps none --strict-types`). `wasm-diet` rewrites the function bodies of a module (Wasm 1.0 plus sign
+;;; extension, saturating truncation, bulk memory and multi-value). Types, imports, exports, tables and data keep their
+;;; bytes, and function indexes do not change.
+;;;
+;;; Custom sections: data about the old instructions would be wrong afterwards. So if any body changes, the names of locals
+;;; and labels go from the `name` section (all of it, if the size of a subsection is wrong; names inside are not checked),
+;;; and whole sections go that hold or point to code offsets: DWARF (.debug_*), sourceMappingURL, external_debug_info and
+;;; metadata.code.* (branch hints). All others keep their bytes, also those that this module does not know: remove an own
+;;; section with code offsets first. A relocatable object is an error.
+;;;
+;;; First, each function goes through passes that remove stores, copies, slots, labels and branches. Then a search renames
+;;; locals and exchanges operands wherever the compressed module gets smaller. The caller says how size is measured.
+;;; The search stops after a fixed amount of work (see search-work) and keeps what it has found.
+;;; Input and output must pass the validator in `wasm`. A function with an instruction that `wasm_code` does not know keeps
+;;; its bytes, and a module that `wasm` rejects is an error.
+
+(module wasm_diet
+  (export wasm-diet wasm-diet-structure)
+  (import result :as r)
+  (import wasm :as w)
+  (import wasm_bin :as b)
+  (import wasm_code :as c)
+  (import wasm_diet_ctl :as ctl)
+  (import wasm_diet_local :as loc)
+
+  ;; A module being rewritten: its bytes before and after the code section, the type tables, the function bodies as bytes
+  ;; and in decoded form (nil when they must stay as they are), and the source that decoded constants point into.
+  (struct Mod (src str) (pre str) (post str) (sigs c/Sigs) (bodies (vec str)) (funs (vec (? c/Fun))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Module form
+  ;; ---------------------------------------------------------------------------
+
+  ;; Start of the section with id want from offset p, or -1. The module is validated, so every size fits.
+  (def- find-section ((s str) (p i64) (want i64)) -> i64
+    (if (fx>= p (len s))
+      -1
+      (bind ((n i64) (q i64)) (b/rd-u32 s (fx+ p 1) (len s))
+        (cond ((fx= (byte s p) want) p) ((fx< q 0) -1) (t (find-section s (fx+ q n) want))))))
+
+  ;; Parameter and result counts of the types.
+  (def- type-counts ((ts (vec w/FType)) (i i64) (ps (list i64)) (rs (list i64)) (ft i64-vec)) -> c/Sigs
+    (if (fx>= i (len ts))
+      (c/make-sigs (i64-vec-from-list (reverse ps)) (i64-vec-from-list (reverse rs)) ft)
+      (type-counts ts (fx+ i 1) (cons (len (w/ftype-params (vec-ref ts i))) ps) (cons (len (w/ftype-results (vec-ref ts i))) rs) ft)))
+
+  ;; Bodies and decoded forms of the functions from i on.
+  (def- load-funs ((m w/WasmModule) (s str) (i i64) (bs (list str)) (fs (list (? c/Fun)))) -> (values (vec str) (vec (? c/Fun)))
+    (let ((codes (w/wasmmodule-codes m)))
+      (if (fx>= (fx* 2 i) (len codes))
+        (values (apply vec (reverse bs)) (apply vec (reverse fs)))
+        (let* ((p (i64-vec-ref codes (fx* 2 i))) (e (i64-vec-ref codes (fx+ (fx* 2 i) 1)))
+               (ty (vec-ref (w/wasmmodule-types m) (i64-vec-ref (w/wasmmodule-ftypes m) (fx+ i (w/wasmmodule-nfimp m))))))
+          (load-funs m s (fx+ i 1) (cons (sub s p e) bs)
+                     (cons (c/code-decode s p e (w/ftype-params ty) (len (w/ftype-results ty))) fs))))))
+
+  ;; Subsections of a name section s[p, end) other than locals (2) and labels (3), reversed; nil if a size is wrong. What is inside is not checked.
+  (def- keep-names ((s str) (p i64) (end i64) (acc (list str))) -> (? (list str))
+    (cond ((fx>= p end) (cons "" acc))
+          (t (bind ((n i64) (q i64)) (b/rd-u32 s (fx+ p 1) end)
+               (cond ((or (fx< q 0) (fx> n (fx- end q))) nil)
+                     ((or (fx= (byte s p) 2) (fx= (byte s p) 3)) (keep-names s (fx+ q n) end acc))
+                     (t (keep-names s (fx+ q n) end (cons (sub s p (fx+ q n)) acc))))))))
+  (def- starts? ((s str) (p str)) -> bool (and (fx>= (len s) (len p)) (equal (sub s 0 (len p)) p)))
+  ;; Custom section s[p, e) with contents from q on, without what only fits the old bodies. A name section with a wrong
+  ;; size goes too: a tolerant reader could still find old names of locals in it.
+  (def- fresh-custom ((s str) (p i64) (q i64) (e i64)) -> str
+    (bind ((name str) (q1 i64)) (b/rd-name s q e)
+      (cond
+        ((or (starts? name ".debug_") (starts? name "metadata.code.") (equal name "sourceMappingURL") (equal name "external_debug_info")) "")
+        ((not (equal name "name")) (sub s p e))
+        (t
+         (let ((subs (keep-names s q1 e nil)))
+           (if (null subs) ""
+             (let ((body (bytes-concat (cons (sub s q q1) (reverse subs))))) (bytes-concat (list (sub s p (fx+ p 1)) (c/uleb-str (len body)) body)))))))))
+  ;; Sections s from offset p on without stale data.
+  (def- fresh ((s str) (p i64)) -> str (bytes-concat (reverse (fresh-sections s p (list (sub s 0 p))))))
+  (def- fresh-sections ((s str) (p i64) (acc (list str))) -> (list str)
+    (if (fx>= p (len s)) acc
+      (bind ((n i64) (q i64)) (b/rd-u32 s (fx+ p 1) (len s))
+        (fresh-sections s (fx+ q n) (if (fx= (byte s p) 0) (let ((x (fresh-custom s p q (fx+ q n)))) (if (equal x "") acc (cons x acc))) (cons (sub s p (fx+ q n)) acc))))))
+
+  ;; Takes a validated module with a code section apart.
+  (def- load-mod ((s str) (m w/WasmModule) (at-code i64)) -> Mod
+    (bind ((n i64) (q i64)) (b/rd-u32 s (fx+ at-code 1) (len s))
+      (bind ((bs (vec str)) (fs (vec (? c/Fun)))) (load-funs m s 0 nil nil)
+        (make-mod s (fresh (sub s 0 at-code) 8) (fresh (sub s (fx+ q n) (len s)) 0) (type-counts (w/wasmmodule-types m) 0 nil nil (w/wasmmodule-ftypes m)) bs fs))))
+
+  ;; Size-prefixed bodies i..j-1, onto the reversed list acc.
+  (def- framed ((bodies (vec str)) (i i64) (j i64) (acc (list str))) -> (list str)
+    (if (fx>= i j) acc
+      (let ((x (vec-ref bodies i))) (framed bodies (fx+ i 1) j (cons x (cons (c/uleb-str (len x)) acc))))))
+  ;; Section id 10 (code) as a byte string.
+  (def- code-id () -> str "\n")
+  ;; The module with these bodies.
+  (def- assemble ((m Mod) (bodies (vec str))) -> str
+    (let ((code (bytes-concat (cons (c/uleb-str (len bodies)) (reverse (framed bodies 0 (len bodies) nil))))))
+      (bytes-concat (list (mod-pre m) (cat (code-id) (c/uleb-str (len code))) code (mod-post m)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Passes
+  ;; ---------------------------------------------------------------------------
+
+  ;; Same instructions and declarations.
+  (def- same-fun? ((a c/Fun) (b c/Fun)) -> bool (and (equal (c/fun-w a) (c/fun-w b)) (equal (c/fun-tabs a) (c/fun-tabs b))))
+
+  ;; One round of the passes that remove instructions.
+  (def- shrink-once ((sg c/Sigs) (f c/Fun)) -> c/Fun
+    (let ((f2 (loc/sink-values sg (loc/drop-dead sg (loc/spread-copies sg (loc/strip-dead f))))))
+      (loc/strip-dead (ctl/shrink-control sg f2))))
+  ;; Rounds until nothing changes. Every pass removes instructions or keeps their number, and left bounds the rest.
+  (def- shrink-fix ((sg c/Sigs) (f c/Fun) (left i64)) -> c/Fun
+    (let ((g (shrink-once sg f))) (if (or (fx= left 0) (same-fun? f g)) g (shrink-fix sg g (fx- left 1)))))
+
+  ;; All passes over one function. Slots are shared once the values that need none are gone, which exposes more copies.
+  (def- shrink-fun ((sg c/Sigs) (f c/Fun)) -> c/Fun
+    (let* ((f1 (shrink-fix sg f 8)) (f2 (shrink-fix sg (loc/share-slots sg f1) 8)))
+      (loc/plain-align (loc/order-locals f2))))
+
+  ;; Runs the passes over every function; a function that does not get smaller in raw bytes stays as it was.
+  (def- shrink-funs ((m Mod) (i i64) (bodies (vec str)) (funs (vec (? c/Fun)))) -> Mod
+    (if (fx>= i (len bodies))
+      (mod-with-funs (mod-with-bodies m bodies) funs)
+      (let ((f (vec-ref funs i)))
+        (if (null f)
+          (shrink-funs m (fx+ i 1) bodies funs)
+          (let* ((g (shrink-fun (mod-sigs m) f)) (body (c/code-encode (mod-src m) g)))
+            (if (fx< (len body) (len (vec-ref bodies i)))
+              (shrink-funs m (fx+ i 1) (vec-set bodies i body) (vec-set funs i g))
+              (shrink-funs m (fx+ i 1) bodies funs)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Search
+  ;; ---------------------------------------------------------------------------
+
+  ;; The best form of one function so far: its code, its bytes, and the size of the module with it.
+  (struct Best (f c/Fun) (body str) (size i64))
+  ;; Everything a try needs besides the function: the module around it and the measure.
+  (struct Site (src str) (pre str) (post str) (cost (fn (str) i64)))
+
+  ;; Keeps candidate g when the module gets smaller with it.
+  (def- try-fun ((st Site) (best Best) (g c/Fun)) -> Best
+    (let ((body (c/code-encode (site-src st) g)))
+      (if (equal body (best-body best))
+        best
+        (let ((size (funcall (site-cost st) (bytes-concat (list (site-pre st) (c/uleb-str (len body)) body (site-post st))))))
+          (if (fx< size (best-size best)) (make-best g body size) best)))))
+
+  ;; Tries to exchange the numbers of declared locals a and a + e of one type, for every a and then for every e up to d.
+  ;; left is how many tries remain.
+  (def- try-names ((st Site) (best Best) (a i64) (e i64) (d i64) (left i64)) -> Best
+    (let* ((f (best-f best)) (ty (c/fun-types f)))
+      (cond ((or (fx> e d) (fx<= left 0)) best)
+            ((fx>= (fx+ a e) (len ty)) (try-names st best (c/fun-np f) (fx+ e 1) d left))
+            ((fx= (i64-vec-ref ty a) (i64-vec-ref ty (fx+ a e))) (try-names st (try-fun st best (loc/rename-pair f a (fx+ a e))) (fx+ a 1) e d (fx- left 1)))
+            (t (try-names st best (fx+ a 1) e d left)))))
+
+  ;; Tries to exchange the operands of every instruction from k on. left is how many tries remain; a try that succeeds
+  ;; costs again more, because the data flow is computed anew.
+  (def- try-operands ((sg c/Sigs) (st Site) (best Best) (fl c/Flow) (none i64-vec) (k i64) (left i64) (again i64)) -> Best
+    (cond
+      ((or (fx<= left 0) (fx>= (fx+ k 1) (len (c/fun-w (best-f best))))) best)
+      ((not (loc/commutes? (i64-vec-ref (c/fun-w (best-f best)) k))) (try-operands sg st best fl none (fx+ k 1) left again))
+      (t
+       (let* ((g (loc/commute-at (best-f best) fl none k)) (b2 (if (null g) best (try-fun st best g))))
+         (if (fx= (best-size b2) (best-size best))
+           (try-operands sg st best fl none (fx+ k 1) (fx- left 1) again)
+           (try-operands sg st b2 (flow-of sg (best-f b2)) none (fx+ k 1) (fx- (fx- left 1) again) again))))))
+  (def- flow-of ((sg c/Sigs) (f c/Fun)) -> c/Flow (c/make-flow-of sg f (c/make-cfg-of f)))
+
+  ;; The search is bounded by work, not by time, so that its result does not depend on the machine. The unit is one byte
+  ;; that is measured, or something that takes about as long. A whole run may do search-work, and one round over one
+  ;; function round-work, so that a single huge function leaves something for the others. The Touch engines need less than
+  ;; a third of the first and never reach the second.
+  (def- search-work () -> i64 2000000000)
+  (def- round-work () -> i64 62500000)
+
+  ;; Work of one try on function f with this body: body and windows are measured once.
+  (def- try-work ((f c/Fun) (body str) (win i64)) -> i64 (fx+ (fx+ (fx* 2 win) (len body)) (fx* 8 (len (c/fun-w f)))))
+  ;; Instructions from k on whose operands can be exchanged.
+  (def- count-commutes ((w i64-vec) (k i64) (n i64)) -> i64
+    (if (fx>= k (len w)) n (count-commutes w (fx+ k 1) (if (loc/commutes? (i64-vec-ref w k)) (fx+ n 1) n))))
+  ;; Most tries that a round of this kind can make on f.
+  (def- most-tries ((f c/Fun) (kind i64)) -> i64
+    (if (fx< kind 0) (count-commutes (c/fun-w f) 0 0) (fx* kind (fx- (len (c/fun-types f)) (c/fun-np f)))))
+  ;; Tries for each of the functions ids from k on, in order, while work remains; and the work that is left. Every function
+  ;; also costs twice the module, which is copied around it and measured as a whole when a try succeeds.
+  (def- share-work ((m Mod) (win i64) (kind i64) (size i64) (ids (vec i64)) (k i64) (work i64) (acc (list i64))) -> (values (vec i64) i64)
+    (if (fx>= k (len ids))
+      (values (apply vec (reverse acc)) work)
+      (let ((f (vec-ref (mod-funs m) (vec-ref ids k))) (rest (fx- work (fx* 2 size))))
+        (if (null f)
+          (share-work m win kind size ids (fx+ k 1) work (cons 0 acc))
+          (let* ((unit (try-work f (vec-ref (mod-bodies m) (vec-ref ids k)) win)) (cap (/ (if (fx< rest (round-work)) rest (round-work)) unit))
+                 (most (most-tries f kind)) (n (if (fx< most cap) most cap)))
+            (if (fx<= n 0)
+              (share-work m win kind size ids (fx+ k 1) work (cons 0 acc))
+              (share-work m win kind size ids (fx+ k 1) (fx- rest (fx* n unit)) (cons n acc))))))))
+
+  ;; One round of at most tries tries over one function: kind -1 exchanges operands, d > 0 exchanges the names of locals up
+  ;; to d apart.
+  (def- search-fun ((m Mod) (cost (fn (str) i64)) (win i64) (kind i64) (tries i64) (i i64)) -> (? Best)
+    (let ((f (vec-ref (mod-funs m) i)))
+      (if (or (null f) (fx<= tries 0))
+        nil
+        (let* ((bodies (mod-bodies m)) (n (len bodies)) (body (vec-ref bodies i))
+               (pre (bytes-concat (cons (mod-pre m) (cons (cat (code-id) (c/uleb-str (code-len bodies)) (c/uleb-str n)) (reverse (framed bodies 0 i nil))))))
+               (post (bytes-concat (reverse (cons (mod-post m) (framed bodies (fx+ i 1) n nil)))))
+               (pre1 (if (fx> (len pre) win) (sub pre (fx- (len pre) win) (len pre)) pre))
+               (post1 (if (fx> (len post) win) (sub post 0 win) post))
+               (st (make-site (mod-src m) pre1 post1 cost))
+               (b0 (make-best f body (funcall cost (bytes-concat (list pre1 (c/uleb-str (len body)) body post1))))))
+          (if (fx< kind 0)
+            (try-operands (mod-sigs m) st b0 (flow-of (mod-sigs m) f) (i64-vec-make (len (c/fun-w f)) 0) 1 tries
+                          (/ (fx* (len (c/fun-w f)) (len (c/fun-types f))) (fx* 16 (try-work f body win))))
+            (try-names st b0 (c/fun-np f) 1 kind tries))))))
+  ;; Bytes of the code section contents.
+  (def- code-len ((bodies (vec str))) -> i64 (len (bytes-concat (cons (c/uleb-str (len bodies)) (framed bodies 0 (len bodies) nil)))))
+
+  ;; Takes over the results of one round for functions ids. Each was found against the module before the round and with a
+  ;; window, so each is measured again with the whole module.
+  (def- merge-round ((m Mod) (cost (fn (str) i64)) (size i64) (found (vec (? Best))) (ids (vec i64)) (k i64)) -> (values Mod i64)
+    (if (fx>= k (len found))
+      (values m size)
+      (let ((x (vec-ref found k)) (i (vec-ref ids k)))
+        (if (or (null x) (equal (best-body x) (vec-ref (mod-bodies m) i)))
+          (merge-round m cost size found ids (fx+ k 1))
+          (let* ((bodies (vec-set (mod-bodies m) i (best-body x))) (s (funcall cost (assemble m bodies))))
+            (if (fx< s size)
+              (merge-round (mod-with-funs (mod-with-bodies m bodies) (vec-set (mod-funs m) i (best-f x))) cost s found ids (fx+ k 1))
+              (merge-round m cost size found ids (fx+ k 1))))))))
+
+  ;; Length of the module as it is now. The source would not do: a second run has another one.
+  (def- mod-len ((m Mod)) -> i64 (fx+ (fx+ (len (mod-pre m)) (len (mod-post m))) (code-len (mod-bodies m))))
+  ;; One round over the functions ids; also returns the work that is left. All functions start from the same module and get
+  ;; their share of the work beforehand, so the result does not depend on how many threads there are.
+  (def- search-round ((m Mod) (cost (fn (str) i64)) (size i64) (win i64) (kind i64) (ids (vec i64)) (work i64)) -> (values Mod i64 i64)
+    (bind ((tries (vec i64)) (rest i64)) (share-work m win kind (mod-len m) ids 0 work nil)
+      (bind ((m2 Mod) (s2 i64))
+          (merge-round m cost size (pmap-vec (lambda ((k i64)) (search-fun m cost win kind (vec-ref tries k) (vec-ref ids k))) (iota (len ids) nil)) ids 0)
+        (values m2 s2 rest))))
+  ;; Vector 0 .. n-1.
+  (def- iota ((n i64) (acc (list i64))) -> (vec i64) (if (fx= n 0) (apply vec acc) (iota (fx- n 1) (cons (fx- n 1) acc))))
+  ;; Rounds given by a list: kind, window, kind, window and so on. A window is how many bytes on each side of a function
+  ;; a try is measured with; larger ones find a little more and take longer.
+  (def- search-all ((m Mod) (cost (fn (str) i64)) (size i64) (rounds (list i64)) (ids (vec i64)) (work i64)) -> (values Mod i64 i64)
+    (if (null rounds)
+      (values m size work)
+      (bind ((m2 Mod) (s2 i64) (rest i64)) (search-round m cost size (car (cdr rounds)) (car rounds) ids work)
+        (search-all m2 cost s2 (cdr (cdr rounds)) ids rest))))
+  ;; Every function with a decoded body, below n.
+  (def- editable ((m Mod) (n i64) (acc (list i64))) -> (list i64)
+    (cond ((fx= n 0) acc) ((null (vec-ref (mod-funs m) (fx- n 1))) (editable m (fx- n 1) acc)) (t (editable m (fx- n 1) (cons (fx- n 1) acc)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Driver
+  ;; ---------------------------------------------------------------------------
+
+  ;; m with the functions in keep (module indexes, imports included) locked.
+  (def- lock ((m Mod) (keep (list i64)) (nimp i64)) -> Mod
+    (if (null keep) m
+      (let ((i (fx- (car keep) nimp)))
+        (lock (if (and (fx>= i 0) (fx< i (len (mod-funs m)))) (mod-with-funs m (vec-set (mod-funs m) i nil)) m) (cdr keep) nimp))))
+
+  ;; Passes over all functions until they find nothing more.
+  (def- shrink-all ((m Mod)) -> Mod
+    (let ((m1 (shrink-funs m 0 (mod-bodies m) (mod-funs m)))) (if (equal (mod-bodies m1) (mod-bodies m)) m (shrink-all m1))))
+
+  ;; Search turns on m, on which the passes find nothing, while each saves enough: anything if the turn was cheap, else one
+  ;; part in 500 of size, because the last few bytes of a large module take many turns. A turn that saves less is not used.
+  ;; A turn depends only on the module and the work that is left, so a second run repeats the unused turn and changes nothing.
+  (def- search-turns ((m Mod) (cost (fn (str) i64)) (size i64) (ids (vec i64)) (work i64)) -> (values Mod i64)
+    (bind ((m1 Mod) (_s i64) (rest i64)) (search-all m cost size (list 3 16000 -1 6000) ids work)
+      (let* ((m2 (shrink-all m1)) (size2 (funcall cost (assemble m2 (mod-bodies m2)))))
+        (if (or (fx>= size2 size) (and (fx> (fx- work rest) 20000000) (fx< (fx- size size2) (/ size 500))))
+          (values m size)
+          (search-turns m2 cost size2 ids rest)))))
+
+  ;; m as a module, or s itself when no body differs from m0. The validator must accept what was rewritten.
+  (def- finish ((s str) (m0 Mod) (m Mod)) -> (r/Result str str)
+    (if (equal (mod-bodies m) (mod-bodies m0))
+      (r/Ok s)
+      (let ((out (assemble m (mod-bodies m))))
+        (match (w/wasm-compile out) ((r/Err e) (r/Err (cat "wasm_diet: internal error: invalid output: " e))) ((r/Ok _m) (r/Ok out))))))
+
+  ;; Relocations and symbol tables in s from section p on: such an object goes to a linker, which would patch the wrong bytes.
+  (def- linkable? ((s str) (p i64)) -> bool
+    (if (fx>= p (len s)) nil
+      (bind ((n i64) (q i64)) (b/rd-u32 s (fx+ p 1) (len s))
+        (bind ((name str) (_q i64)) (if (fx= (byte s p) 0) (b/rd-name s q (fx+ q n)) (values "" q))
+          (or (equal name "linking") (starts? name "reloc.") (linkable? s (fx+ q n)))))))
+
+  ;; Checks s and runs the passes, and with a measure the search.
+  (def- diet ((s str) (keep (list i64)) (cost (? (fn (str) i64)))) -> (r/Result str str)
+    (match (w/wasm-compile s)
+      ((r/Err e) (r/Err (cat "wasm_diet: " e)))
+      ((r/Ok wm)
+       (let ((p (find-section s 8 10)))
+         (cond
+           ((linkable? s 8) (r/Err "wasm_diet: relocatable object, link it first"))
+           ((fx< p 0) (r/Ok s))
+           (t
+            (let* ((m0 (lock (load-mod s wm p) keep (w/wasmmodule-nfimp wm))) (m1 (shrink-all m0)))
+              (if (null cost)
+                (finish s m0 m1)
+                (bind ((m2 Mod) (size i64))
+                    (search-turns m1 cost (funcall cost (assemble m1 (mod-bodies m1))) (apply vec (editable m1 (len (mod-funs m1)) nil)) (search-work))
+                  (if (fx>= size (funcall cost s)) (r/Ok s) (finish s m0 m2)))))))))))
+
+  ;; Smaller module with the same behavior, or an error for a module that is malformed, invalid, relocatable or uses what
+  ;; `wasm` does not support. cost measures module bytes, or a piece of them (for example the deflate length), and must be
+  ;; pure; lower is better. The search always runs; it ends when a turn over all functions saves too little (see
+  ;; search-turns). The functions in keep (module indexes) keep their bytes. The same input and measure always give the
+  ;; same bytes, and a second run changes nothing, unless the search stopped at search-work: then it can go on.
+  (def wasm-diet ((s str) (keep (list i64)) (cost (fn (str) i64))) -> (r/Result str str) (diet s keep cost))
+
+  ;; Only the passes, without the search: enough where raw size counts, and much faster.
+  (def wasm-diet-structure ((s str) (keep (list i64))) -> (r/Result str str) (diet s keep nil)))

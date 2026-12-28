@@ -1,0 +1,602 @@
+;;; tests/stdlib/codec/wasm_diet_test.aln -- Pure suite for lib/binary_mods/wasm_diet.aln (--strict-types --caps none)
+;;;
+;;; Three parts. Written cases show, rule by rule, a function before and after the passes, and what a rule must leave
+;;; alone. Random modules from wasm_diet_gen.aln run in the `wasm` interpreter before and after, and results, traps, memory
+;;; and globals must agree. The rest covers refusals, untouched sections, locked functions, repeat runs and the search.
+;;; `main` prints "ALL_TESTS_PASSED <n> checks" or "FAIL: <labels>".
+
+(import wasm :as w)
+(import wasm_code :as c)
+(import wasm_diet :as wd)
+(import wasm_diet_gen :as gen)
+(import deflate :as deflate)
+(import result :as r)
+
+;; ---------------------------------------------------------------------------
+;; Tally
+;; ---------------------------------------------------------------------------
+
+;; Checks run so far and the failure messages (newest first).
+(struct Tally (n i64) (fails (list str)))
+;; Tally after one check: failure message msg is recorded unless ok holds.
+(def- record ((ok bool) (msg str) (tl Tally)) -> Tally
+  (make-tally (+ (tally-n tl) 1) (if ok (tally-fails tl) (cons msg (tally-fails tl)))))
+;; Checks that got equals want.
+(def- ck ((label str) (want str) (got str) (tl Tally)) -> Tally
+  (record (equal want got) (cat label "\n  want " want "\n  got  " got) tl))
+
+;; ---------------------------------------------------------------------------
+;; Function text
+;; ---------------------------------------------------------------------------
+;; One token per instruction: gN sN tN are local.get, set and tee; cN and kN are i32 and i64 constants; GN and SN are
+;; global.get and set; block, loop and if take ":i", ":l" or a type index; brN and biN are br and br_if; "bt:0:1" is a
+;; br_table with its default last; "m40:2:8" is opcode 40 with alignment 2 and offset 8; oN is plain opcode N.
+
+;; Opcodes with a name.
+(def- names () -> (list (pair str i64))
+  (list (cons "unreachable" 0) (cons "nop" 1) (cons "else" 5) (cons "end" 11) (cons "return" 15) (cons "drop" 26) (cons "select" 27)
+        (cons "memory.size" 63) (cons "memory.grow" 64) (cons "eqz" 69) (cons "eq" 70) (cons "ne" 71) (cons "lt_s" 72) (cons "lt_u" 73) (cons "gt_s" 74) (cons "add" 106)
+        (cons "sub" 107) (cons "mul" 108) (cons "div_s" 109) (cons "div_u" 110) (cons "and" 113) (cons "or" 114) (cons "xor" 115)
+        (cons "shl" 116) (cons "add64" 124) (cons "wrap" 167) (cons "extend_u" 173)))
+(def- opcode-of ((s str) (ns (list (pair str i64)))) -> i64
+  (cond ((null ns) (error (cat "unknown token " s))) ((equal s (car (car ns))) (cdr (car ns))) (t (opcode-of s (cdr ns)))))
+(def- name-of ((op i64) (ns (list (pair str i64)))) -> str
+  (cond ((null ns) (cat "o" (str op))) ((= op (cdr (car ns))) (car (car ns))) (t (name-of op (cdr ns)))))
+
+;; Parts of s between occurrences of byte ch.
+(def- split ((s str) (ch i64) (i i64) (from i64) (acc (list str))) -> (list str)
+  (cond ((>= i (len s)) (reverse (if (> i from) (cons (sub s from i) acc) acc)))
+        ((= (byte s i) ch) (split s ch (+ i 1) (+ i 1) (if (> i from) (cons (sub s from i) acc) acc)))
+        (t (split s ch (+ i 1) from acc))))
+(def- bstr ((xs (list i64))) -> str (if (null xs) "" (cat (bytes-byte (car xs)) (bstr (cdr xs)))))
+;; Signed LEB128.
+(def- sleb ((v i64)) -> str
+  (if (and (>= v -64) (< v 64)) (bytes-byte (fxand v 127)) (cat (bytes-byte (fxor 128 (fxand v 127))) (sleb (fxshr v 7)))))
+(def- ulebs ((xs (list str))) -> str (if (null xs) "" (cat (c/uleb-str (int (car xs))) (ulebs (cdr xs)))))
+;; Value type byte of a letter, and back.
+(def- type-byte ((ch i64)) -> i64 (cond ((= ch 105) 127) ((= ch 108) 126) ((= ch 102) 125) (t 124)))
+(def- letter ((ty i64)) -> str (cond ((= ty 127) "i") ((= ty 126) "l") ((= ty 125) "f") (t "d")))
+;; Block type of the part after the colon.
+(def- block-type ((ps (list str))) -> str
+  (cond ((null ps) "@") ((and (>= (byte (car ps) 0) 48) (<= (byte (car ps) 0) 57)) (sleb (int (car ps)))) (t (bytes-byte (type-byte (byte (car ps) 0))))))
+
+;; Bytes of one token.
+(def- asm-token ((s str)) -> str
+  (let* ((ps (split s 58 0 0 nil)) (h (car ps)) (a (byte h 0)) (rest (sub h 1 (len h)))
+         (num (and (> (len h) 1) (or (= (byte h 1) 45) (and (>= (byte h 1) 48) (<= (byte h 1) 57))))))
+    (cond
+      ((equal h "block") (cat (bstr '(2)) (block-type (cdr ps))))
+      ((equal h "loop") (cat (bstr '(3)) (block-type (cdr ps))))
+      ((equal h "if") (cat (bstr '(4)) (block-type (cdr ps))))
+      ((equal h "bt") (cat (bstr '(14)) (c/uleb-str (- (len (cdr ps)) 1)) (ulebs (cdr ps))))
+      ((and (> (len h) 2) (equal (sub h 0 2) "br")) (cat (bstr '(12)) (c/uleb-str (int (sub h 2 (len h))))))
+      ((and (> (len h) 2) (equal (sub h 0 2) "bi")) (cat (bstr '(13)) (c/uleb-str (int (sub h 2 (len h))))))
+      ((and (> (len h) 4) (equal (sub h 0 4) "call")) (cat (bstr '(16)) (c/uleb-str (int (sub h 4 (len h))))))
+      ((equal h "copy") (bstr '(252 10 0 0)))
+      ((equal h "fill") (bstr '(252 11 0)))
+      ((prefix? "memory." h) (bstr (list (opcode-of h (names)) 0)))
+      ((not num) (bstr (list (opcode-of h (names)))))
+      ((= a 103) (cat (bstr '(32)) (c/uleb-str (int rest))))
+      ((= a 115) (cat (bstr '(33)) (c/uleb-str (int rest))))
+      ((= a 116) (cat (bstr '(34)) (c/uleb-str (int rest))))
+      ((= a 71) (cat (bstr '(35)) (c/uleb-str (int rest))))
+      ((= a 83) (cat (bstr '(36)) (c/uleb-str (int rest))))
+      ((= a 99) (cat (bstr '(65)) (sleb (int rest))))
+      ((= a 107) (cat (bstr '(66)) (sleb (int rest))))
+      ((= a 109) (cat (bstr (list (int rest))) (ulebs (cdr ps))))
+      (t (bstr (list (int rest)))))))
+(def- asm-all ((ts (list str))) -> str (if (null ts) "" (cat (asm-token (car ts)) (asm-all (cdr ts)))))
+;; One declaration per local.
+(def- declare ((tys str) (i i64)) -> str (if (>= i (len tys)) "" (cat (bstr (list 1 (type-byte (byte tys i)))) (declare tys (+ i 1)))))
+;; Body bytes of a function with declared locals tys and code text s.
+(def- asm-body ((tys str) (s str)) -> str (cat (c/uleb-str (len tys)) (declare tys 0) (asm-all (split s 32 0 0 nil)) (bstr '(11))))
+
+;; Signed value of the constant immediate s[p, e).
+(def- unsleb ((s str) (p i64) (e i64)) -> i64
+  (let ((x (byte s p))) (if (= (+ p 1) e) (if (>= x 64) (- x 128) x) (+ (fxand x 127) (* 128 (unsleb s (+ p 1) e))))))
+(def- join-labels ((ls (list i64))) -> str (if (null ls) "" (cat ":" (str (car ls)) (join-labels (cdr ls)))))
+;; Text of instruction word x.
+(def- dis-word ((s str) (f c/Fun) (x i64)) -> str
+  (let ((op (c/w-op x)) (a (c/w-a x)) (n (lambda ((p str)) -> str (cat p (str (c/w-a x))))))
+    (cond
+      ((c/op-open? op) (cat (cond ((= op 2) "block") ((= op 3) "loop") (t "if")) (cond ((= a 0) "") ((< a 64) (cat ":" (letter (+ a 64)))) (t (cat ":" (str (- a 64)))))))
+      ((= op 12) (n "br")) ((= op 13) (n "bi")) ((= op 14) (cat "bt" (join-labels (vec-ref (c/fun-tabs f) a)))) ((= op 16) (n "call"))
+      ((= op 32) (n "g")) ((= op 33) (n "s")) ((= op 34) (n "t")) ((= op 35) (n "G")) ((= op 36) (n "S"))
+      ((and (>= op 40) (<= op 62)) (cat "m" (str op) ":" (str (c/w-b x)) ":" (str a)))
+      ((= op 252) (if (= a 10) "copy" "fill"))
+
+      ((= op 65) (cat "c" (str (unsleb s a (+ a (c/w-b x)))))) ((= op 66) (cat "k" (str (unsleb s a (+ a (c/w-b x))))))
+      (t (name-of op (names))))))
+;; Text of f from instruction k on, without the last end.
+(def- dis-from ((s str) (f c/Fun) (k i64)) -> str
+  (if (>= (+ k 1) (len (c/fun-w f))) "" (cat (if (= k 0) "" " ") (dis-word s f (i64-vec-ref (c/fun-w f) k)) (dis-from s f (+ k 1)))))
+(def- local-letters ((f c/Fun) (i i64)) -> str (if (>= i (len (c/fun-types f))) "" (cat (letter (i64-vec-ref (c/fun-types f) i)) (local-letters f (+ i 1)))))
+
+;; ---------------------------------------------------------------------------
+;; Modules
+;; ---------------------------------------------------------------------------
+
+(def- sized ((s str)) -> str (cat (c/uleb-str (len s)) s))
+(def- section ((id i64) (s str)) -> str (cat (bytes-byte id) (sized s)))
+;; Function types 0..6 of test modules: ()->(), (i)->(i), (i i)->(i), (i l)->(l), ()->(i l), (i)->(), ()->(i i).
+(def- type-section () -> str
+  (section 1 (bstr '(7 96 0 0 96 1 127 1 127 96 2 127 127 1 127 96 2 127 126 1 126 96 0 2 127 126 96 1 127 0 96 0 2 127 127))))
+;; A module whose function 0 has type ty and this body. Functions 1 and 2, ()->() and (i)->(i), touch memory. Global 0 is
+;; an i32. extra goes at the end.
+(def- module-of ((ty i64) (body str) (extra str)) -> str (module-with ty body (asm-body "" "c0 c1 m54:0:4") extra))
+;; The same with another body for function 1.
+(def- module-with ((ty i64) (body str) (body1 str) (extra str)) -> str
+  (cat (bstr '(0 97 115 109 1 0 0 0)) (type-section) (section 3 (bstr (list 3 ty 0 1))) (section 5 (bstr '(1 0 1)))
+       (section 6 (bstr '(1 127 1 65 0 11))) (section 7 (cat (bstr '(1)) (sized "f") (bstr '(0 0))))
+       (section 10 (cat (bstr '(3)) (sized body) (sized body1) (sized (asm-body "" "g0 m40:0:4")))) extra))
+
+;; Function 0 of module s as "locals | code", or the reason why there is none.
+(def- show-fun ((s str)) -> str
+  (match (w/wasm-compile s)
+    ((r/Err e) e)
+    ((r/Ok m)
+     (let* ((cd (w/wasmmodule-codes m)) (ty (vec-ref (w/wasmmodule-types m) (i64-vec-ref (w/wasmmodule-ftypes m) 0)))
+            (f (c/code-decode s (i64-vec-ref cd 0) (i64-vec-ref cd 1) (w/ftype-params ty) (len (w/ftype-results ty)))))
+       (if (null f) "not decoded" (cat (local-letters f (c/fun-np f)) " | " (dis-from s f 0)))))))
+(def- or-err ((x (r/Result str str))) -> str (match x ((r/Ok s) s) ((r/Err e) e)))
+
+;; The passes turn function `before` of type ty with locals tys into `after` ("locals | code").
+(def- case-of ((label str) (ty i64) (tys str) (before str) (after str) (tl Tally)) -> Tally
+  (let ((s (module-of ty (asm-body tys before) "")))
+    (match (w/wasm-compile s)
+      ((r/Err e) (record nil (cat label ": bad input: " e) tl))
+      ((r/Ok _m) (ck label after (match (wd/wasm-diet-structure s nil) ((r/Ok x) (show-fun x)) ((r/Err e) e)) tl)))))
+;; The passes leave the function as it is.
+(def- same ((label str) (ty i64) (tys str) (code str) (tl Tally)) -> Tally (case-of label ty tys code (cat tys " | " code) tl))
+
+;; Rules for values, copies and moves.
+(def- value-cases ((tl0 Tally)) -> Tally
+  (->> tl0
+    (case-of "dead store" 1 "i" "g0 c1 add s1 g0" " | g0")
+    (case-of "dead tee" 1 "i" "g0 t1 g0 add" " | g0 g0 add")
+    (case-of "store dead on one path" 1 "i" "c5 s1 g0 if g1 call2 drop else c6 s1 end g0" "i | c5 s1 g0 if g1 call2 drop end g0")
+    (case-of "unused load may trap" 1 "i" "g0 m40:2:0 s1 g0" " | g0 m40:0:0 drop g0")
+    (case-of "unused division may trap" 1 "i" "g0 g0 div_s s1 g0" " | g0 g0 div_s drop g0")
+    (case-of "unused growth of memory stays" 1 "i" "c0 memory.grow s1 g0" " | c0 memory.grow drop g0")
+    (case-of "unused sum of a load" 1 "" "g0 g0 m40:0:0 add drop g0" " | g0 m40:0:0 drop g0")
+    (case-of "unused select of loads" 1 "" "g0 m40:0:0 g0 m40:0:4 c1 select drop g0" " | g0 m40:0:0 g0 m40:0:4 drop drop g0")
+    (case-of "chain of dead stores" 1 "iii" "g0 c1 add s1 g1 c2 add s2 g2 c3 mul s3 g0" " | g0")
+    (case-of "chain of dead stores in a loop" 1 "iii" "loop g3 c1 add s1 g1 c2 add s2 g2 s3 g0 call2 t0 bi0 end g0" " | loop g0 call2 t0 bi0 end g0")
+    (case-of "chain that ends in a load" 1 "ii" "g0 m40:0:0 s1 g1 c2 add s2 g0" " | g0 m40:0:0 drop g0")
+    (case-of "chain that a loop reads again" 1 "ii" "loop g2 call2 drop g0 c1 add s1 g1 c2 add s2 g0 call2 t0 bi0 end g0 g0 drop" "i | loop g1 call2 drop g0 c1 add c2 add s1 g0 call2 t0 bi0 end g0")
+    (case-of "long unused sum of a load" 1 "" "g0 m40:0:0 c1 add g0 mul c2 add eqz drop g0" " | g0 m40:0:0 drop g0")
+    (case-of "unused conversion" 1 "" "g0 call2 extend_u drop g0" " | g0 call2 drop g0")
+    (case-of "copy of a parameter" 1 "i" "g0 s1 g1 g1 mul g0 add" " | g0 g0 mul g0 add")
+    (case-of "same constant again" 1 "i" "c7 s1 g1 call2 drop c7 s1 g1 g0 add g1 mul" "i | c7 t1 call2 drop g1 g0 add g1 mul")
+    (case-of "same value only before the loop" 1 "i" "g0 s1 loop g1 c1 add s1 g0 g1 mul bi0 end g0 g1 add" "i | g0 s1 loop g0 g1 c1 add t1 mul bi0 end g0 g1 add")
+    (case-of "same value only on one path" 1 "i" "g0 s1 g0 if c5 s1 end g0 g1 add" "i | g0 s1 g0 if c5 s1 end g0 g1 add")
+    (case-of "same value only in a branch" 1 "i" "c5 s1 block g0 bi0 g0 s1 end g0 g1 mul g0 add" "i | c5 s1 g0 eqz if g0 s1 end g0 g1 mul g0 add")
+    (case-of "tee" 1 "i" "g0 call2 s1 g1 g1 mul" " | g0 call2 t0 g0 mul")
+    (case-of "single use" 1 "i" "g0 call2 s1 g1" " | g0 call2")
+    (case-of "past other values" 1 "ii" "g0 c3 mul s1 g0 c9 add s2 g1 g2 sub" " | g0 c3 mul g0 c9 add sub")
+    (case-of "load not past a store" 1 "i" "g0 m40:0:0 s1 g0 c5 m54:0:0 g1" "i | g0 m40:0:0 s1 g0 c5 m54:0:0 g1")
+    (case-of "load not past a call" 1 "i" "g0 m40:0:0 s1 call1 g1" " | g0 m40:0:0 s0 call1 g0")
+    (case-of "division not past a store" 1 "i" "g0 g0 div_u s1 g0 c5 m54:0:0 g1" "i | g0 g0 div_u s1 g0 c5 m54:0:0 g1")
+    (case-of "global not past a call" 1 "i" "G0 s1 call1 g1 g0 mul g0 drop" "i | G0 s1 call1 g1 g0 mul")
+    (case-of "call not past a read of a global" 1 "i" "g0 call2 s1 G0 g1 sub g0 drop" " | g0 call2 s0 G0 g0 sub")
+    (case-of "size of memory not past a call" 1 "i" "memory.size s1 call1 g1 g0 mul g0 drop" "i | memory.size s1 call1 g1 g0 mul")
+    (case-of "frame set up where it was" 1 "i" "G0 c16 sub s1 g0 c3 mul g1 add g0 drop" "i | G0 c16 sub s1 g0 c3 mul g1 add")
+    (case-of "size of memory not past its growth" 1 "i" "memory.size s1 c1 memory.grow g1 sub g0 drop" " | memory.size s0 c1 memory.grow g0 sub")
+    (case-of "growth of memory not past its size" 1 "i" "c1 memory.grow s1 memory.size g1 sub g0 drop" " | c1 memory.grow s0 memory.size g0 sub")
+    (case-of "load not past a fill" 1 "i" "g0 m40:0:0 s1 g0 c1 c4 fill g1" "i | g0 m40:0:0 s1 g0 c1 c4 fill g1")
+    (case-of "load not past a copy" 1 "i" "g0 m40:0:0 s1 g0 c8 c4 copy g1" "i | g0 m40:0:0 s1 g0 c8 c4 copy g1")
+    (case-of "traps keep their order" 1 "ii" "g0 m40:0:0 s1 g0 g0 div_u s2 g2 g1 sub" "i | g0 m40:0:0 s1 g0 g0 div_u g1 sub")
+    (case-of "call not past a global" 1 "i" "g0 call2 s1 c5 S0 g1" " | g0 call2 s0 c5 S0 g0")
+    (case-of "sum not past a global.set" 1 "i" "g0 c3 mul s1 c5 S0 g1" " | g0 c3 mul s0 c5 S0 g0")
+    (case-of "not past a store to its operand" 1 "i" "g0 c3 mul s1 g0 call2 s0 g0 call2 g1 sub g0 sub" "i | g0 c3 mul s1 g0 call2 t0 call2 g1 sub g0 sub")
+    (case-of "not past a read of its tee" 1 "ii" "g0 c3 mul t2 c9 add s1 g2 call2 g1 sub g2 sub" "i | g0 c3 mul t0 c9 add s1 g0 call2 g1 sub g0 sub")
+    (case-of "not past an exit that needs its tee" 1 "ii" "block g0 c3 mul t2 c9 add s1 g0 bi0 g1 call2 drop end g2" "ii | g0 c3 mul t1 c9 add s2 g0 eqz if g2 call2 drop end g1")
+    (case-of "past an exit that does not need it" 1 "i" "block g0 c3 mul s1 g0 bi0 g1 call2 drop end g0" " | g0 eqz if g0 c3 mul call2 drop end g0")
+    (case-of "not past an exit that needs it" 1 "i" "block g0 c3 mul s1 g0 bi0 g1 call2 s1 end g1" "i | g0 c3 mul s1 g0 eqz if g1 call2 s1 end g1")
+    (case-of "load not past an exit" 1 "i" "block g0 m40:0:0 s1 g0 bi0 g1 call2 drop end g0" "i | g0 m40:0:0 s1 g0 eqz if g1 call2 drop end g0")
+    (case-of "not past a loop exit that needs it" 1 "i" "loop g0 c3 mul s1 g1 bi0 g1 g0 sub s0 end g0 g1 sub" "i | loop g0 c3 mul t1 bi0 g1 g0 sub s0 end g0 g1 sub")
+    (case-of "not past a repeat that needs it" 1 "i" "loop g1 call2 drop g0 c3 mul s1 g0 bi0 g1 call2 s0 end g0 g0 drop" "i | loop g1 call2 drop g0 c3 mul s1 g0 bi0 g1 call2 s0 end g0")
+    (case-of "not into a loop" 1 "i" "g0 c3 mul s1 loop g1 call2 bi0 end g0" "i | g0 c3 mul s1 loop g1 call2 bi0 end g0")
+    (case-of "not into an if" 1 "i" "g0 c3 mul s1 g0 if g1 call2 drop end g1" "i | g0 c3 mul s1 g0 if g1 call2 drop end g1")
+    (case-of "two results are two values" 1 "ii" "block:6 g0 call2 g0 end s1 s2 g1 g2 sub g0 drop" "i | block:6 g0 call2 g0 end s0 s1 g0 g1 sub")
+    (case-of "operands of a branch stay" 1 "" "block:i g0 g0 bi0 drop c5 end" " | block:i g0 g0 bi0 drop c5 end")
+    (case-of "alignment" 1 "i" "g0 c8 add s1 g1 m40:2:0 g1 m47:1:4 add g1 m42:2:0 o168 add g0 add" "i | g0 c8 add t1 m40:0:0 g1 m47:0:4 add g1 m42:2:0 o168 add g0 add")))
+
+;; Rules for slots and numbers of locals.
+(def- slot-cases ((tl0 Tally)) -> Tally
+  (->> tl0
+    (case-of "one slot for two" 1 "ii" "g0 call2 t1 g1 m54:0:0 g0 call2 t2 g2 m54:0:4 g0" "i | g0 call2 t1 g1 m54:0:0 g0 call2 t1 g1 m54:0:4 g0")
+    (case-of "overlapping values" 1 "ii" "g0 call2 s1 g0 c1 add call2 s2 g1 g2 m54:0:0 g2 g1 m54:0:0 g0" "ii | g0 call2 t1 g0 c1 add call2 t2 m54:0:0 g2 g1 m54:0:0 g0")
+    (case-of "slot of a parameter" 1 "i" "g0 call2 t1 g1 mul" " | g0 call2 t0 g0 mul")
+    (case-of "parameter still needed" 1 "i" "g0 call2 t1 g1 mul g0 add" "i | g0 call2 t1 g1 mul g0 add")
+    (case-of "a zero needs its own slot" 1 "iii" "c1 s3 g0 call2 if g1 c1 add s1 end g1 g1 mul" "i | g0 call2 if g1 c1 add s1 end g1 g1 mul")
+    (case-of "types keep apart" 1 "il" "g0 call2 t1 g1 m54:0:0 g0 extend_u t2 g2 add64 wrap" "il | g0 call2 t1 g1 m54:0:0 g0 extend_u t2 g2 add64 wrap")
+    (case-of "copies in a loop" 1 "iii" "g0 s1 loop g1 s2 g2 call2 s3 g3 s1 g1 bi0 end g1" " | loop g0 call2 t0 bi0 end g0")
+    (case-of "swap needs both" 1 "iii" "g0 call2 s1 loop g1 s3 g0 s1 g3 s0 g0 g1 sub call2 bi0 end g0" "ii | g0 call2 s1 loop g1 s2 g0 s1 g2 t0 g1 sub call2 bi0 end g0")
+    (case-of "stack frame keeps its slot" 1 "iii" "c1 s3 G0 c16 sub t1 S0 g1 g0 m54:0:0 g0 call2 t2 g2 m54:0:0 g1 c16 add S0 g0" "ii | G0 c16 sub t1 S0 g1 g0 m54:0:0 g0 call2 t2 g2 m54:0:0 g1 c16 add S0 g0")
+    (case-of "stack frame shares with nobody" 1 "iii" "c1 s3 G0 c16 sub t1 S0 g1 g0 m54:0:0 g1 g1 m54:0:4 g1 c16 add S0 c3 call2 t2 g2 mul" "i | G0 c16 sub t1 S0 g1 g0 m54:0:0 g1 g1 m54:0:4 g1 c16 add S0 c3 call2 t0 g0 mul")
+    (case-of "types form one group each" 1 "ili" "g0 call2 s1 g0 extend_u s2 g0 c1 add call2 s3 loop g1 g1 mul g1 mul g3 mul g2 g2 add64 g2 add64 wrap mul call2 bi0 end g1 g0 mul" "iil | g0 call2 s1 g0 extend_u s3 g0 c1 add call2 s2 loop g1 g1 mul g1 mul g2 mul g3 g3 add64 g3 add64 wrap mul call2 bi0 end g1 g0 mul")
+    (case-of "most used first" 1 "iii" "g0 call2 s1 g0 call2 s2 g1 g2 sub g2 mul g2 mul g2 mul g1 mul g0 mul" "ii | g0 call2 t2 g0 call2 t1 sub g1 mul g1 mul g1 mul g2 mul g0 mul")
+    (case-of "types in blocks" 1 "liliii" "g0 extend_u s1 g0 call2 s2 g1 g1 add64 g1 add64 wrap g2 g2 mul mul g0 mul" "li | g0 extend_u t1 g1 add64 g1 add64 wrap g0 call2 t2 g2 mul mul g0 mul")))
+
+;; Rules for control flow.
+(def- control-cases ((tl0 Tally)) -> Tally
+  (->> tl0
+    (case-of "code after br" 1 "" "block br0 g0 drop end g0" " | g0")
+    (case-of "code after return" 1 "" "g0 return g0 drop c1" " | g0")
+    (case-of "code after unreachable" 1 "" "g0 if unreachable g0 drop end g0" " | g0 if unreachable end g0")
+    (case-of "blocks in dead code" 1 "" "block br0 block g0 if br1 else br2 end end end g0" " | g0")
+    (case-of "br_table in dead code" 1 "" "block br0 block g0 bt:0:1 end end block block g0 bt:0:1 end call1 end g0" " | block block g0 bt:0:1 end call1 end g0")
+    (case-of "br_table keeps its operand" 1 "" "block:i c5 g0 bt:0 drop c6 end" " | block:i c5 g0 bt:0 end")
+    (case-of "br to the next instruction" 1 "" "block g0 if call1 br1 else call1 call1 br0 end end g0" " | g0 if call1 else call1 call1 end g0")
+    (case-of "br over an operand" 1 "" "block call1 g0 br0 end g0" " | block call1 g0 br0 end g0")
+    (case-of "br out of nested blocks" 1 "" "block block g0 bi0 call1 br1 end call1 call1 end g0" " | g0 eqz if call1 else call1 call1 end g0")
+    (case-of "if br" 1 "" "block loop g0 if br2 end call1 g0 call2 s0 br0 end end g0" " | block loop g0 bi1 call1 g0 call2 s0 br0 end end g0")
+    (case-of "if br to its own end" 1 "" "g0 if br0 end g0" " | g0")
+    (case-of "empty if" 1 "" "g0 call2 if end g0" " | g0 call2 drop g0")
+    (case-of "empty then" 1 "" "g0 c5 lt_s if else call1 end g0" " | g0 c5 o78 if call1 end g0")
+    (case-of "empty else" 1 "" "g0 call2 if call1 else end g0" " | g0 call2 if call1 end g0")
+    (case-of "double negation" 1 "" "g0 eqz eqz if call1 end g0" " | g0 if call1 end g0")
+    (case-of "block that is an if" 1 "" "block g0 c5 lt_u bi0 call1 call1 end g0" " | g0 c5 o79 if call1 call1 end g0")
+    (case-of "block with a second exit" 1 "" "block g0 bi0 call1 g0 call2 bi0 call1 end g0" " | g0 eqz if call1 g0 call2 bi0 call1 end g0")
+    (case-of "operand left in the first arm" 1 "" "block g0 if g0 call2 br1 end call1 call1 end g0 g0 drop" " | block g0 if g0 call2 br1 end call1 call1 end g0")
+    (case-of "operand left in front of the condition" 1 "" "block g0 call2 g0 bi0 drop call1 end g0 g0 drop" " | block g0 call2 g0 bi0 drop call1 end g0")
+    (case-of "block that is an if with else" 1 "" "block g0 if call1 br1 end call1 call1 end g0" " | g0 if call1 else call1 call1 end g0")
+    (case-of "exit from the first arm to the rest" 1 "" "block g0 if g0 call2 bi0 call1 br1 end call1 call1 end g0 g0 drop" " | block g0 if g0 call2 bi0 call1 br1 end call1 call1 end g0")
+    (case-of "exit from the first arm to further out" 1 "" "block block g0 if g0 call2 bi2 call1 br1 end call1 end call1 end g0" " | block g0 if g0 call2 bi1 call1 else call1 end call1 end g0")
+    (case-of "both arms and a rest" 1 "" "block g0 if call1 br1 else call1 call1 end call1 end g0 g0 drop" " | block g0 if call1 br1 else call1 call1 end call1 end g0")
+    (case-of "exit and an else with a branch" 1 "" "block g0 if br1 else g0 call2 bi0 call1 end call1 end g0" " | block g0 if br1 else g0 call2 bi0 call1 end call1 end g0")
+    (case-of "br_table and code behind it" 1 "i" "block block g0 bt:0:1 g0 s1 end call1 end g0" " | block block g0 bt:0:1 end call1 end g0")
+    (case-of "br at the end of a loop" 1 "" "block call1 g0 bi0 loop g0 call2 t0 bi0 br1 end end g0" " | call1 g0 eqz if loop g0 call2 t0 bi0 end end g0")
+    (case-of "br over the operand of a block" 1 "" "block c1 block:5 br1 end end g0 g0 drop" " | block c1 block:5 br1 end end g0")
+    (case-of "br over the operand of a loop" 1 "" "block c1 loop:5 br1 end end g0 g0 drop" " | block c1 loop:5 br1 end end g0")
+    (case-of "br over the operand of an if" 1 "" "block c1 g0 if:5 br1 else br1 end end g0 g0 drop" " | block c1 g0 if:5 br1 else br1 end end g0")
+    (case-of "exit from inside the first arm" 1 "" "block g0 if g0 call2 bi1 call1 br1 end call1 call1 end g0" " | block g0 if g0 call2 bi1 call1 br1 end call1 call1 end g0")
+    (case-of "br_if that skips a br" 1 "" "loop block g0 c5 eq bi0 br1 end end g0" " | loop g0 c5 ne bi0 end g0")
+    (case-of "unused labels" 1 "" "block block block g0 bi1 call1 end call1 end end loop call1 end g0" " | g0 eqz if call1 call1 end call1 g0")
+    (case-of "unused label below br_table" 1 "" "block block block g0 bt:0:2:0 end call1 end end g0" " | block block g0 bt:0:1:0 end call1 end g0")
+    (case-of "br out of the function" 1 "" "block g0 if c5 br2 end end g0" " | g0 if c5 return end g0")
+    (case-of "return at the end" 1 "" "call1 g0 return" " | call1 g0")
+    (case-of "return over an operand" 1 "" "g0 g0 call2 return" " | g0 g0 call2 return")
+    (case-of "stores on two ways out" 1 "i" "block block g0 bi0 c5 s1 br1 end g0 call2 s1 end g1 g1 mul" " | g0 eqz if c5 s0 else g0 call2 s0 end g0 g0 mul")
+    (case-of "loop with exit test" 1 "" "block loop g0 eqz bi1 g0 call2 s0 br0 end end g0" " | block loop g0 eqz bi1 g0 call2 s0 br0 end end g0")
+    (case-of "typed block" 1 "" "g0 block:1 c1 add end block:4 c1 k5 end drop add" " | g0 block:1 c1 add end block:4 c1 k5 end drop add")
+    (case-of "br_table to a typed label" 1 "" "block:i block:i g0 g0 bt:0:1 end call2 end" " | block:i block:i g0 g0 bt:0:1 end call2 end")))
+
+;; Every comparison decides the same way after an if took over its condition: only integer comparisons and equality of
+;; floats have an inverse, because of NaN (99 stands for it here). The function
+;; is a block that a br_if leaves when a comparison of its arguments holds.
+(def- compare-at ((op i64) (a i64) (b i64)) -> str
+  (let* ((kind (cond ((< op 80) "i") ((< op 91) "l") ((< op 97) "f") (t "d")))
+         (conv (cond ((equal kind "i") "") ((equal kind "l") " o172") ((equal kind "f") " o178") (t " o183")))
+         (value (lambda ((x i64)) -> str (if (and (= x 99) (> op 90)) (cat " c0" conv " c0" conv (if (equal kind "f") " o149" " o163")) (cat " c" (str x) conv))))
+         (code (cat "c7 s1 block" (funcall value a) (funcall value b) " o" (str op) " bi0 g0 call2 drop c9 s1 end g1"))
+         (s (module-of 1 (asm-body "i" code) "")) (x (or-err (wd/wasm-diet-structure s nil))))
+    (cat (invoke s 5) (if (equal (invoke s 5) (invoke x 5)) " same" (cat " differs " (invoke x 5)))
+         (if (< (len x) (len s)) "" " and not smaller"))))
+;; Result of f(v) as text.
+(def- invoke ((s str) (v i64)) -> str
+  (match (w/wasm-compile s)
+    ((r/Err e) e)
+    ((r/Ok m) (match (w/wasm-instantiate m (map))
+                ((r/Err e) e)
+                ((r/Ok inst) (match (w/wasm-invoke inst "f" (list (w/wasm-i32 v))) ((r/Err e) e) ((r/Ok o) (w/wasm-vals-str (w/wasmoutcome-vals o)))))))))
+(def- compare-cases ((op i64) (tl Tally)) -> Tally
+  (cond ((> op 102) tl)
+        ((= op 80) (compare-cases (+ op 1) tl))
+        (t (compare-cases (+ op 1)
+             (->> tl (compare-pair op 1 2) (compare-pair op 2 1) (compare-pair op 2 2) (compare-pair op -1 1) (compare-pair op 1 -1) (compare-pair op 99 1) (compare-pair op 1 99) (compare-pair op 99 99))))))
+;; An unused truncation of a float to an integer stays, because it can trap (168..171 to i32, 174..177 to i64).
+(def- truncation-cases ((op i64) (tl Tally)) -> Tally
+  (cond ((> op 177) tl)
+        ((= op 172) (truncation-cases 174 tl))
+        (t (let ((code (cat "g0 o" (if (or (< op 170) (= op 174) (= op 175)) "178" "183") " o" (str op))))
+             (truncation-cases (+ op 1) (case-of (cat "unused truncation " (str op)) 1 (if (< op 172) "i" "l") (cat code " s1 g0") (cat " | " code " drop g0") tl))))))
+;; Alignment hints of integer loads and stores become 0, and those of float accesses stay.
+(def- access-cases ((op i64) (tl Tally)) -> Tally
+  (if (> op 62) tl
+    (let* ((float (or (= op 42) (= op 43) (= op 56) (= op 57))) (big (or (= op 41) (= op 55) (> op 59)))
+           (value (cond ((< op 54) "") ((= op 56) " g0 o178") ((= op 57) " g0 o183") (big " k5") (t " c5")))
+           (text (lambda ((al i64)) -> str (cat "g0" value " m" (str op) ":" (str al) ":4" (if (< op 54) " drop" "") " g0"))))
+      (access-cases (+ op 1) (->> tl
+        (case-of (cat "alignment of " (str op)) 1 "" (cat "g0 drop " (funcall text (natural op))) (cat " | " (funcall text (if float (natural op) 0))))
+        (case-of (cat "alignment 0 of " (str op)) 1 "" (cat "g0 drop " (funcall text 0)) (cat " | " (funcall text 0))))))))
+;; Natural alignment of an access.
+(def- natural ((op i64)) -> i64
+  (cond ((or (= op 41) (= op 43) (= op 55) (= op 57)) 3)
+        ((or (= op 40) (= op 42) (= op 52) (= op 53) (= op 54) (= op 56) (= op 62)) 2)
+        ((or (= op 44) (= op 45) (= op 48) (= op 49) (= op 58) (= op 60)) 0)
+        (t 1)))
+(def- compare-pair ((op i64) (a i64) (b i64) (tl Tally)) -> Tally
+  (let ((got (compare-at op a b)))
+    (record (or (equal got "i32:7 same") (equal got "i32:9 same")) (cat "comparison " (str op) " of " (str a) " and " (str b) ": " got) tl)))
+
+;; ---------------------------------------------------------------------------
+;; Random modules
+;; ---------------------------------------------------------------------------
+
+;; Compressed size, the usual measure.
+(def- deflated ((x str)) -> i64 (len (deflate/deflate-compress-level x 6)))
+;; Next state of a small generator.
+(def- step ((s i64)) -> i64 (+ 1 (mod (* s 48271) 2147483646)))
+;; Arguments for parameter types tys.
+(def- arguments ((tys (list i64)) (s i64)) -> (list w/WasmVal)
+  (if (null tys) nil
+    (let* ((s1 (step s)) (k (mod (/ s1 64) 6)) (v (cond ((< k 3) (- (mod (/ s1 1024) 12) 3)) ((= k 3) 2147483647) ((= k 4) -2147483648) (t (mod (/ s1 1024) 65536)))))
+      (cons (cond ((= (car tys) 127) (w/wasm-i32 v)) ((= (car tys) 126) (w/wasm-i64 (* v 4097))) ((= (car tys) 125) (w/wasm-f32 (f64 v))) (t (w/wasm-f64 (f64 v))))
+            (arguments (cdr tys) s1)))))
+
+;; What a caller can see of an instance: all of its memory and the exported globals.
+(def- state-of ((x w/WasmInstance)) -> str
+  (cat (or-err (w/wasm-memory-read x 0 (w/wasm-memory-size x))) (show-global x "fuel") (show-global x "g") (show-global x "sp")))
+(def- show-global ((x w/WasmInstance) (n str)) -> str (match (w/wasm-global-get x n) ((r/Ok v) (w/wasm-val-str v)) ((r/Err e) e)))
+(def- trap? ((x str)) -> bool (prefix? "wasm: " x))
+
+;; Calls functions k .. 3n-1 (modulo n) of both instances and compares results or traps, and the state after every call.
+;; After a trap both start again from their first state. Returns "" or what differs.
+(def- run-both ((seed i64) (n i64) (k i64) (a0 w/WasmInstance) (b0 w/WasmInstance) (a w/WasmInstance) (b w/WasmInstance)) -> str
+  (if (>= k (* 3 n))
+    ""
+    (let* ((i (mod k n)) (name (cat "f" (str i))) (args (arguments (gen/type-params (gen/fn-type seed i)) (+ seed (* 977 k)))) (where (cat "seed " (str seed) " " name " " (w/wasm-vals-str args) ": ")))
+      (bind ((x str) (a1 w/WasmInstance)) (w/wasm-invoke-state a name args)
+        (bind ((y str) (b1 w/WasmInstance)) (w/wasm-invoke-state b name args)
+          (cond ((not (equal x y)) (cat where x " / " y))
+                ((not (equal (state-of a1) (state-of b1))) (cat where "memory or globals differ after " x))
+                ((trap? x) (run-both seed n (+ k 1) a0 b0 a0 b0))
+                (t (run-both seed n (+ k 1) a0 b0 a1 b1))))))))
+
+;; wasm-invoke-state shows what a call did before its trap: here a store and a new page.
+(def- trap-case ((tl Tally)) -> Tally
+  (match (start (module-of 1 (asm-body "" "c8 g0 m54:0:0 c1 memory.grow drop unreachable") ""))
+    ((r/Err e) (record nil (cat "trap state: " e) tl))
+    ((r/Ok x)
+     (bind ((what str) (y w/WasmInstance)) (w/wasm-invoke-state x "f" (list (w/wasm-i32 77)))
+       (record (and (equal what "wasm: trap: unreachable") (= (w/wasm-memory-size y) 131072) (= (w/wasm-memory-size x) 65536)
+                    (equal (or-err (w/wasm-memory-read y 8 4)) (bstr '(77 0 0 0))) (equal (or-err (w/wasm-memory-read x 8 4)) (bstr '(0 0 0 0))))
+               (cat "trap state after " what) tl)))))
+
+;; wasm-invoke-state answers like wasm-invoke, whoever answers the call: here the exported import env.h, which triples an
+;; i32 and refuses 13, or the frame limit.
+(def- state-cases ((tl0 Tally)) -> Tally
+  (let* ((host (map "env.h" (lambda ((xs (list w/WasmVal))) -> (r/Result (list w/WasmVal) str)
+                              (let ((x (or (w/wasm-val-i64 (car xs)) 0))) (if (= x 13) (r/Err "no thirteen") (r/Ok (list (w/wasm-i32 (* 3 x)))))))))
+         ;; f is the import; g calls it after a store; big stores too and has 100 locals.
+         (s (cat (bstr '(0 97 115 109 1 0 0 0)) (type-section) (section 2 (cat (bstr '(1)) (sized "env") (sized "h") (bstr '(0 1)))) (section 3 (bstr '(2 1 1))) (section 5 (bstr '(1 0 1)))
+                 (section 7 (cat (bstr '(3)) (sized "f") (bstr '(0 0)) (sized "g") (bstr '(0 1)) (sized "big") (bstr '(0 2))))
+                 (section 10 (cat (bstr '(2)) (sized (asm-body "" "c8 g0 m54:0:0 g0 call0")) (sized (cat (bstr '(1 100 127)) (asm-all '("c8" "g0" "m54:0:0" "g0" "end"))))))))
+         (small (w/wasmconfig-with-max-slots (w/wasm-default-config) 32)))
+    (->> tl0
+      (state-case s (w/wasm-default-config) host "f" 14 "i32:42" 0)
+      (state-case s (w/wasm-default-config) host "f" 13 "wasm: host: no thirteen" 0)
+      (state-case s (w/wasm-default-config) host "g" 13 "wasm: host: no thirteen" 13)
+      (state-case s (w/wasm-default-config) host "g" 5 "i32:15" 5)
+      (state-case s (w/wasm-default-config) host "big" 5 "i32:5" 5)
+      (state-case s small host "big" 5 "wasm: call stack exhausted" 0)
+      (state-case s (w/wasm-default-config) host "none" 5 "wasm: unknown export \"none\"" 0))))
+;; Calling name with v gives want from wasm-invoke and from wasm-invoke-state, which leaves the byte mem at address 8.
+(def- state-case ((s str) (cfg w/WasmConfig) (host (map str w/HostFn)) (name str) (v i64) (want str) (mem i64) (tl Tally)) -> Tally
+  (match (w/wasm-compile-with cfg s)
+    ((r/Err e) (record nil (cat "state of " name ": " e) tl))
+    ((r/Ok m)
+     (match (w/wasm-instantiate m host)
+       ((r/Err e) (record nil (cat "state of " name ": " e) tl))
+       ((r/Ok x)
+        (bind ((got str) (y w/WasmInstance)) (w/wasm-invoke-state x name (list (w/wasm-i32 v)))
+          (->> tl
+            (ck (cat "state of " name) want got)
+            (ck (cat "wasm-invoke of " name) want (match (w/wasm-invoke x name (list (w/wasm-i32 v))) ((r/Ok o) (w/wasm-vals-str (w/wasmoutcome-vals o))) ((r/Err e) e)))
+            (record (equal (or-err (w/wasm-memory-read y 8 1)) (bstr (list mem))) (cat "memory after " name)))))))))
+
+;; A call that hits a limit below its first function leaves the state of that moment. All functions are (i)->(i), and global
+;; 0 is exported as "g". call and tail put v into the global and into address 8 and go on in big, whose 10 locals need more
+;; slots; big makes both 42, adds a page and traps. deep counts its calls in the global, then at address 8, and calls itself.
+(def- limit-module () -> str
+  (let ((enter "g0 S0 c8 g0 m54:0:0 g0 "))
+    (cat (bstr '(0 97 115 109 1 0 0 0)) (type-section) (section 3 (bstr '(4 1 1 1 1))) (section 5 (bstr '(1 0 1))) (section 6 (bstr '(1 127 1 65 0 11)))
+         (section 7 (cat (bstr '(4)) (sized "g") (bstr '(3 0)) (sized "call") (bstr '(0 0)) (sized "tail") (bstr '(0 1)) (sized "deep") (bstr '(0 3))))
+         (section 10 (cat (bstr '(4)) (sized (asm-body "" (cat enter "call2"))) (sized (asm-body "" (cat enter "o18 o2")))
+                          (sized (asm-body "iiiiiiiiii" "c42 S0 c8 c42 m54:0:0 c1 memory.grow drop unreachable"))
+                          (sized (asm-body "" "G0 c1 add S0 c8 G0 m54:0:0 g0 call3")))))))
+;; Limits for value slots, call depth and fuel.
+(def- limits ((slots i64) (depth i64) (fuel i64)) -> w/WasmConfig
+  (w/wasmconfig-with-fuel (w/wasmconfig-with-max-depth (w/wasmconfig-with-max-slots (w/wasm-default-config) slots) depth) fuel))
+;; Text, global, bytes at address 8 and pages after calling name with 7, once from wasm-invoke-state and before that the
+;; text of wasm-invoke if it is another one.
+(def- limit-run ((s str) (cfg w/WasmConfig) (name str)) -> str
+  (match (w/wasm-compile-with cfg s)
+    ((r/Err e) e)
+    ((r/Ok m)
+     (match (w/wasm-instantiate m (map))
+       ((r/Err e) e)
+       ((r/Ok x)
+        (let ((plain (match (w/wasm-invoke x name (list (w/wasm-i32 7))) ((r/Ok o) (w/wasm-vals-str (w/wasmoutcome-vals o))) ((r/Err e) e))))
+          (bind ((got str) (y w/WasmInstance)) (w/wasm-invoke-state x name (list (w/wasm-i32 7)))
+            (cat (if (equal got plain) "" (cat plain " / ")) got " " (show-global y "g") " " (str (byte (or-err (w/wasm-memory-read y 8 1)) 0)) " " (str (/ (w/wasm-memory-size y) 65536))))))))))
+(def- limit-case ((name str) (slots i64) (depth i64) (fuel i64) (want str) (tl Tally)) -> Tally
+  (ck (cat name " with " (str slots) " slots, depth " (str depth) " and fuel " (str fuel)) want (limit-run (limit-module) (limits slots depth fuel) name) tl))
+;; What deep leaves. Its frame has 5 slots, 3 of them below the next one, after the slot of the global; a call takes 9
+;; units of fuel, the global is written with the 4th and memory with the 7th.
+(def- deep-want ((slots i64) (depth i64) (fuel i64)) -> str
+  (let* ((fit (/ (- slots 3) 3)) (calls (if (< fit depth) fit depth)))
+    (cond ((< slots 6) "wasm: call stack exhausted i32:0 0 1")
+          ((< fuel (* 9 calls)) (cat "wasm: out of fuel i32:" (str (/ (+ fuel 5) 9)) " " (str (/ (+ fuel 2) 9)) " 1"))
+          (t (cat "wasm: call stack exhausted i32:" (str calls) " " (str calls) " 1")))))
+;; deep with 1 to 34 slots, depth 1, 3 or 20 and fuel 0 to 65: every limit is the first one somewhere.
+(def- deep-sweep ((slots i64) (depth i64) (fuel i64) (tl Tally)) -> Tally
+  (cond ((> slots 34) tl)
+        ((> fuel 65) (if (= depth 20) (deep-sweep (+ slots 1) 1 0 tl) (deep-sweep slots (if (= depth 1) 3 20) 0 tl)))
+        (t (deep-sweep slots depth (+ fuel 1) (limit-case "deep" slots depth fuel (deep-want slots depth fuel) tl)))))
+(def- limit-cases ((tl0 Tally)) -> Tally
+  (->> tl0
+    (limit-case "call" 8 99 999 "wasm: call stack exhausted i32:7 7 1")
+    (limit-case "call" 18 99 999 "wasm: call stack exhausted i32:7 7 1")
+    (limit-case "call" 19 99 999 "wasm: trap: unreachable i32:42 42 2")
+    (limit-case "tail" 8 99 999 "wasm: call stack exhausted i32:7 7 1")
+    (limit-case "tail" 15 99 999 "wasm: call stack exhausted i32:7 7 1")
+    (limit-case "tail" 16 99 999 "wasm: trap: unreachable i32:42 42 2")
+    ;; The slots end first, but with more of them the depth or the fuel would.
+    (limit-case "deep" 12 5 999 "wasm: call stack exhausted i32:3 3 1")
+    (limit-case "deep" 12 99 40 "wasm: call stack exhausted i32:3 3 1")
+    (limit-case "call" 99 1 999 "wasm: call stack exhausted i32:7 7 1")
+    (limit-case "call" 99 99 9 "wasm: out of fuel i32:42 7 1")
+    (deep-sweep 1 1 0)))
+
+;; Instance of s; an error is a failed check elsewhere.
+(def- start ((s str)) -> (r/Result w/WasmInstance str)
+  (match (w/wasm-compile s) ((r/Err e) (r/Err e)) ((r/Ok m) (w/wasm-instantiate m (map)))))
+;; The module of this seed behaves the same after the passes, and with search also after the search.
+(def- check-seed ((seed i64) (n i64) (search bool) (tl Tally)) -> Tally
+  (let* ((s (gen/gen-module seed n)) (x (or-err (if search (wd/wasm-diet s nil deflated) (wd/wasm-diet-structure s nil)))))
+    (match (start s)
+      ((r/Err e) (record nil (cat "seed " (str seed) " is invalid: " e) tl))
+      ((r/Ok a)
+       (match (start x)
+         ((r/Err e) (record nil (cat "seed " (str seed) ": " e " " (sub x 0 (if (< (len x) 200) (len x) 0))) tl))
+         ((r/Ok b)
+          (let ((why (run-both seed n 0 a b a b)))
+            (record (and (equal why "") (< (len x) (len s))) (if (equal why "") (cat "seed " (str seed) " is not smaller") why) tl))))))))
+(def- check-seeds ((i i64) (e i64) (n i64) (search bool) (tl Tally)) -> Tally
+  (if (>= i e) tl (check-seeds (+ i 1) e n search (check-seed i n search tl))))
+
+;; ---------------------------------------------------------------------------
+;; Modules
+;; ---------------------------------------------------------------------------
+
+;; Error text of x, or "accepted".
+(def- refusal ((x (r/Result str str))) -> str (match x ((r/Err e) e) ((r/Ok _s) "accepted")))
+(def- prefix? ((p str) (s str)) -> bool (and (<= (len p) (len s)) (equal p (sub s 0 (len p)))))
+;; Body that the passes shorten.
+(def- long-body () -> str (asm-body "i" "g0 c1 add s1 g0"))
+
+;; Bad input is an error, unknown code stays, and nothing but function bodies changes.
+(def- module-cases ((tl0 Tally)) -> Tally
+  (let* ((s (module-of 1 (long-body) "")) (x (or-err (wd/wasm-diet-structure s nil)))
+         ;; A name section (function 0 is "f"), then another custom section.
+         (extra (cat (section 0 (cat (sized "name") (bstr '(1 4 1 0 1 102)))) (section 0 (cat (sized "other") "data"))))
+         ;; Names of the module, function 0, its locals and labels, and global 0; and a name section that breaks off (it goes).
+         (named (cat (section 0 (cat (sized "name") (bstr '(0 2 1 109 1 4 1 0 1 102 2 6 1 0 1 1 1 120 3 6 1 0 1 0 1 108 7 4 1 0 1 103))))
+                     (section 0 (cat (sized "name") (bstr '(2 6 1 0 1))))))
+         (unnamed (cat (section 0 (cat (sized "name") (bstr '(0 2 1 109 1 4 1 0 1 102 7 4 1 0 1 103))))))
+         (sn (module-of 1 (long-body) named))
+         ;; Sections about code offsets, around one that this module does not know.
+         (offsets (lambda ((x str)) -> str (section 0 (cat (sized x) "data"))))
+         (stale (cat (funcall offsets ".debug_line") (funcall offsets "metadata.code.branch_hint") (funcall offsets "mine") (funcall offsets "sourceMappingURL") (funcall offsets "external_debug_info")))
+         (sd (module-of 1 (long-body) stale))
+         (sx (module-of 1 (long-body) extra)) (xx (or-err (wd/wasm-diet-structure sx nil)))
+         ;; v128.const 0; drop is valid but not known here.
+         (simd (module-of 1 (cat (bstr '(1 1 127 32 0 65 1 106 33 1 253 12 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 26 32 0 11))) ""))
+         ;; A body whose locals could be numbered better, which saves nothing.
+         (tidy (asm-body "il" "loop c0 g1 m55:0:0 g0 g1 m55:0:8 c1 call2 k7 s1 s0 c1 call2 bi0 end"))
+         ;; atomic.fence is something that wasm.aln does not support.
+         (fence (module-of 1 (bstr '(0 254 3 0 32 0 11)) "")))
+    (->> tl0
+      (record (prefix? "wasm_diet: wasm: " (refusal (wd/wasm-diet-structure "" nil))) "empty input")
+      (record (prefix? "wasm_diet: wasm: " (refusal (wd/wasm-diet-structure (sub s 0 (- (len s) 1)) nil))) "truncated input")
+      (record (prefix? "wasm_diet: wasm: malformed" (refusal (wd/wasm-diet-structure (cat s (bstr '(13))) nil))) "bad section")
+      (record (prefix? "wasm_diet: wasm: invalid" (refusal (wd/wasm-diet-structure (module-of 1 (asm-body "" "k1") "") nil))) "invalid body")
+      (record (prefix? "wasm_diet: wasm: invalid" (refusal (wd/wasm-diet (module-of 1 (asm-body "" "k1") "") nil deflated))) "invalid body, with search")
+      (record (prefix? "wasm_diet: wasm: " (refusal (wd/wasm-diet-structure fence nil))) "atomic instruction")
+      (ck "no code section" (sub s 0 8) (or-err (wd/wasm-diet-structure (sub s 0 8) nil)))
+      (record (equal (module-with 1 (asm-body "" "g0") tidy "") (or-err (wd/wasm-diet-structure (module-with 1 (long-body) tidy "") nil))) "no change without a gain")
+      (record (equal simd (or-err (wd/wasm-diet-structure simd nil))) "unknown instruction leaves the function alone")
+      (record (equal s (or-err (wd/wasm-diet-structure s (list 0)))) "locked function")
+      (record (equal x (or-err (wd/wasm-diet-structure s (list 1 2 9)))) "other functions locked")
+      (record (equal (module-of 1 (asm-body "" "g0") "") x) "only the body changes")
+      (record (equal (module-of 1 (asm-body "" "g0") extra) xx) "custom sections stay")
+      (record (equal (module-of 1 (asm-body "" "g0") unnamed) (or-err (wd/wasm-diet-structure sn nil))) "names of locals and labels go")
+      (record (equal (cat (sub s 0 8) unnamed (sub x 8 (len x))) (or-err (wd/wasm-diet-structure (cat (sub s 0 8) named (sub s 8 (len s))) nil))) "names in front of the code")
+      (record (equal (module-of 1 (asm-body "" "g0") (funcall offsets "mine")) (or-err (wd/wasm-diet-structure sd nil))) "sections with code offsets go")
+      (record (equal sd (or-err (wd/wasm-diet-structure sd (list 0)))) "sections with code offsets stay when no body changes")
+      (ck "relocatable object" "wasm_diet: relocatable object, link it first" (refusal (wd/wasm-diet-structure (module-of 1 (long-body) (funcall offsets "linking")) nil)))
+      (ck "relocations" "wasm_diet: relocatable object, link it first" (refusal (wd/wasm-diet (module-of 1 (long-body) (funcall offsets "reloc.CODE")) nil deflated)))
+      (record (equal sn (or-err (wd/wasm-diet-structure sn (list 0)))) "names stay when no body changes"))))
+
+;; Counts how often byte pairs a, b follow each other from i on.
+(def- pairs ((s str) (a i64) (b i64) (i i64) (n i64)) -> i64
+  (if (>= (+ i 1) (len s)) n (pairs s a b (+ i 1) (if (and (= (byte s i) a) (= (byte s (+ i 1)) b)) (+ n 1) n))))
+;; The search with a measure that wants the bytes a, b next to each other must find `want`, and nothing else moves.
+(def- search-case ((label str) (tys str) (code str) (a i64) (b i64) (want str) (tl Tally)) -> Tally
+  (let* ((m (lambda ((x str)) -> i64 (- (* 100 (len x)) (pairs x a b 0 0)))) (s (module-of 1 (asm-body tys code) "")) (y (or-err (wd/wasm-diet-structure s nil)))
+         (x (or-err (wd/wasm-diet s nil m))))
+    (->> tl
+      (ck label want (show-fun x))
+      ;; The search also runs when the passes find nothing, here on their own result, and a second run changes nothing.
+      (ck (cat label ", after the passes") want (show-fun (or-err (wd/wasm-diet y nil m))))
+      (record (equal x (or-err (wd/wasm-diet x nil m))) (cat label ", second run")))))
+;; Float operators keep their operands: with two NaNs the result can be either one, and their payloads can differ. The
+;; measure of each case wants the exchange (a conversion right in front of local.get).
+(def- float-cases ((ops (list i64)) (tl Tally)) -> Tally
+  (if (null ops) tl
+    (let* ((f32 (< (car ops) 153)) (conv (if f32 "o178" "o183")) (code (cat "g0 call2 " conv " c5 " conv " o" (str (car ops)) (if f32 " o168" " o170"))))
+      (float-cases (cdr ops) (search-case (cat "float operator " (str (car ops)) " keeps its order") "" code (if f32 178 183) 32 (cat " | " code) tl)))))
+(def- search-cases ((tl0 Tally)) -> Tally
+  (->> tl0
+    (search-case "operands exchanged" "" "g0 call2 g0 c5 mul add" 108 32 " | g0 c5 mul g0 call2 add")
+    (search-case "comparison turned around" "" "g0 call2 c5 lt_s" 2 74 " | c5 g0 call2 gt_s")
+    (search-case "comparison left alone" "" "g0 call2 c5 lt_s" 5 72 " | g0 call2 c5 lt_s")
+    (search-case "subtraction keeps its order" "" "g0 call2 c5 sub" 2 107 " | g0 call2 c5 sub")
+    (search-case "shift keeps its order" "" "g0 call2 c5 shl" 2 116 " | g0 call2 c5 shl")
+    (search-case "two calls keep their order" "" "g0 call2 g0 c5 add call2 add" 5 106 " | g0 call2 g0 c5 add call2 add")
+    (search-case "call and load keep their order" "" "g0 call2 g0 m40:0:0 add" 2 106 " | g0 call2 g0 m40:0:0 add")
+    (search-case "two loads keep their order" "" "g0 m40:0:4 g0 m40:0:0 add" 4 106 " | g0 m40:0:4 g0 m40:0:0 add")
+    (search-case "tee and its reader keep their order" "i" "g0 call2 t1 g0 mul g1 add g1 mul" 108 106 "i | g0 call2 t1 g0 mul g1 add g1 mul")
+    (search-case "stack restore keeps its form" "i" "G0 c16 sub t1 S0 g1 g0 m54:0:0 g1 c16 add S0 g0" 1 106
+                 "i | G0 c16 sub t1 S0 g1 g0 m54:0:0 g1 c16 add S0 g0")
+    (search-case "names exchanged" "ii" "g0 call2 s1 g0 c1 add call2 s2 g1 g2 m54:0:0 g2 g1 m54:0:0 g1 g0 mul" 32 2
+                 "ii | g0 call2 t2 g0 c1 add call2 t1 m54:0:0 g1 g2 m54:0:0 g2 g0 mul")
+    (search-case "names keep their types" "il" "g0 call2 s1 g0 extend_u s2 g1 g2 m62:0:0 g1 g2 m62:0:4 g1 g0 mul" 32 2
+                 "il | g0 call2 t1 g0 extend_u t2 m62:0:0 g1 g2 m62:0:4 g1 g0 mul")))
+
+;; A second run changes nothing, and two runs agree.
+(def- check-repeat ((i i64) (e i64) (tl Tally)) -> Tally
+  (if (>= i e) tl
+    (let* ((s (gen/gen-module i 24)) (x (or-err (wd/wasm-diet s nil deflated))) (y (or-err (wd/wasm-diet-structure s nil))) (z (or-err (wd/wasm-diet s nil deflated))))
+      (check-repeat (+ i 1) e
+        (->> tl
+          (record (equal x (or-err (wd/wasm-diet x nil deflated))) (cat "seed " (str i) ": second run differs"))
+          (record (equal y (or-err (wd/wasm-diet-structure y nil))) (cat "seed " (str i) ": second run of the passes differs"))
+          (record (equal x z) (cat "seed " (str i) ": two runs differ"))
+          (record (< (deflated x) (deflated y)) (cat "seed " (str i) ": the search finds nothing")))))))
+
+;; A value moves at most 500 instructions, so that a long function takes linear time.
+(def- far-case ((tl Tally)) -> Tally
+  (let ((code (lambda ((n i64)) -> str (cat "g0 c3 mul s1" (bytes-concat (repeated " g0 call2 drop" n nil))))))
+    (->> tl
+      (case-of "a value moves over 480 instructions" 1 "i" (cat (funcall code 160) " g1 g0 drop") (cat " |" (bytes-concat (repeated " g0 call2 drop" 160 nil)) " g0 c3 mul"))
+      (case-of "a value stays 510 instructions away" 1 "i" (cat (funcall code 170) " g1 g0 mul g0 drop") (cat "i | " (funcall code 170) " g1 g0 mul")))))
+
+;; n groups that compute with their own operands and store the result.
+(def- groups ((n i64) (acc (list str))) -> str
+  (if (= n 0) (bytes-concat acc) (groups (- n 1) (cons (asm-all (list (cat "c" (str (* 8 (mod n 100)))) "c4" "g0" "m40:0:0" "mul" "m54:0:0")) acc))))
+;; In every group one exchange makes the module smaller by this measure, but each try measures the whole body. The search
+;; must stop long before the last group and keep the exchanges it made so far.
+(def- work-case ((tl Tally)) -> Tally
+  (let* ((n 6000) (s (module-of 5 (cat (bstr '(1 1 127)) (asm-all (list "g0" "drop")) (groups n nil) (bstr '(11))) ""))
+         (x (wd/wasm-diet s nil (lambda ((x str)) (- (len x) (* 8 (pairs x 4 108 0 0)))))))
+    (match x
+      ((r/Err e) (record nil (cat "work limit: " e) tl))
+      ((r/Ok y) (record (and (< (len y) (len s)) (> (pairs y 4 108 0 0) 5) (< (pairs y 4 108 0 0) 2000)) "work limit" tl)))))
+
+;; A br_table with 65,000 labels, two unused labels below the used one. Neither the passes nor the search may need
+;; a stack that grows with it: both run in a future here, whose stack is small.
+(def- table-module ((blocks str) (label i64) (ends str)) -> str
+  (module-of 1 (cat (bstr '(0)) (asm-all (split blocks 32 0 0 nil)) (asm-all '("g0")) (bstr '(14)) (c/uleb-str 64999)
+                    (bytes-concat (repeated (bytes-byte label) 65000 nil)) (asm-all (split ends 32 0 0 nil)) (bstr '(11))) ""))
+(def- repeated ((x str) (n i64) (acc (list str))) -> (list str) (if (= n 0) acc (repeated x (- n 1) (cons x acc))))
+(def- table-case ((tl Tally)) -> Tally
+  (let ((s (table-module "block block block" 2 "end end end g0")) (want (table-module "block" 0 "end g0")))
+    (->> tl
+      (record (equal want (or-err (force (future (wd/wasm-diet-structure s nil))))) "br_table with 65,000 labels")
+      (record (equal want (or-err (force (future (wd/wasm-diet s nil deflated))))) "br_table with 65,000 labels, with search"))))
+
+;; Runs everything.
+(def main () -> str
+  (let ((tl (->> (make-tally 0 nil) (value-cases) (slot-cases) (control-cases) (compare-cases 70) (module-cases) (trap-case) (state-cases) (limit-cases) (search-cases) (float-cases '(146 147 148 149 150 151 152 160 161 162 163 164 165 166))
+              (check-seeds 1 121 24 nil) (check-seeds 500 512 24 t) (check-repeat 1 4) (check-repeat 5 7) (check-large 100) (check-large 38) (table-case) (far-case) (access-cases 40) (truncation-cases 168) (work-case))))
+    (if (null (tally-fails tl)) (cat "ALL_TESTS_PASSED " (str (tally-n tl)) " checks") (cat "FAIL:\n" (join-lines (reverse (tally-fails tl)))))))
+;; Modules in which a search turn that saves almost nothing is not used: a second run must not use it either. With 38
+;; functions a turn costs just about what makes the difference, so its cost may not depend on the original input.
+(def- check-large ((n i64) (tl Tally)) -> Tally
+  (let ((x (or-err (wd/wasm-diet (gen/gen-module 1 n) nil deflated))))
+    (record (equal x (or-err (wd/wasm-diet x nil deflated))) (cat "second run with " (str n) " functions") tl)))
+(def- join-lines ((xs (list str))) -> str (if (null xs) "" (cat (car xs) "\n" (join-lines (cdr xs)))))

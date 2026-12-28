@@ -1,0 +1,457 @@
+;;; lib/binary_mods/wasm_diet_local.aln -- Passes over the locals of one function for `wasm_diet`
+;;;
+;;; Each pass takes a decoded function and returns an equivalent one: dead stores and values, copies, moving a value
+;;; to its first use, sharing of slots, and the numbering of locals.
+
+(module wasm_diet_local
+  (export strip-dead drop-dead spread-copies sink-values share-slots order-locals plain-align
+          commutes? commute-at rename-pair)
+  (import wasm_code :as c)
+  (import radix_sort :as rs)
+
+  ;; f with the reversed words ws.
+  (def- with-rev ((f c/Fun) (ws (list i64))) -> c/Fun (c/fun-with-w f (i64-vec-from-list (reverse ws))))
+  ;; Word k of w.
+  (def- wd ((w i64-vec) (k i64)) -> i64 (i64-vec-ref w k))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Dead code, dead stores and unused values
+  ;; ---------------------------------------------------------------------------
+
+  ;; Copies words, skipping from an unconditional branch to the else or end of its block. skip is the depth of skipped
+  ;; blocks, or -1 in live code. used and tabs drop the label lists of skipped br_table instructions.
+  (def- strip-loop ((f c/Fun) (k i64) (skip i64) (ws (list i64)) (tabs (list (list i64))) (nt i64)) -> c/Fun
+    (let ((w (c/fun-w f)))
+      (if (fx>= k (len w))
+        (c/fun-with-tabs (with-rev f ws) (apply vec (reverse tabs)))
+        (let* ((x (wd w k)) (op (c/w-op x)))
+          (cond
+            ((fx>= skip 0)
+             (cond ((c/op-open? op) (strip-loop f (fx+ k 1) (fx+ skip 1) ws tabs nt))
+                   ((and (fx= skip 0) (or (fx= op 5) (fx= op 11))) (strip-loop f (fx+ k 1) -1 (cons x ws) tabs nt))
+                   (t (strip-loop f (fx+ k 1) (if (fx= op 11) (fx- skip 1) skip) ws tabs nt))))
+            ((fx= op 14) (strip-loop f (fx+ k 1) 0 (cons (c/mk-w 14 nt 0) ws) (cons (vec-ref (c/fun-tabs f) (c/w-a x)) tabs) (fx+ nt 1)))
+            (t (strip-loop f (fx+ k 1) (if (c/op-term? op) 0 -1) (cons x ws) tabs nt)))))))
+  ;; f without code that no branch can reach. Every analysis needs this first.
+  (def strip-dead ((f c/Fun)) -> c/Fun (strip-loop f 0 -1 nil nil 0))
+
+  ;; Stores to locals that are not read again become drops, and such tees disappear.
+  (def- dead-stores ((f c/Fun) (lv i64-vec) (nw i64) (k i64) (ws (list i64))) -> c/Fun
+    (let ((w (c/fun-w f)))
+      (if (fx>= k (len w))
+        (with-rev f ws)
+        (let* ((x (wd w k)) (op (c/w-op x)))
+          (dead-stores f lv nw (fx+ k 1)
+            (cond ((and (fx= op 33) (not (c/live? lv nw (fx+ k 1) (c/w-a x)))) (cons 26 ws))
+                  ((and (fx= op 34) (not (c/live? lv nw (fx+ k 1) (c/w-a x)))) ws)
+                  (t (cons x ws))))))))
+
+  ;; Marks instructions i..e as deleted.
+  (def- cut ((act !i64-vec) (i i64) (e i64)) -> !i64-vec (if (fx> i e) act (cut (i64-vec-set act i -1) (fx+ i 1) e)))
+
+  ;; Removes what the drop at k drops, starting with its producer p and going on to the operands while they are only there
+  ;; for it. act k is -1 to delete, -2 - n to become n drops, 0 to keep, 1 for tee to set.
+  (def- plan-drop ((sg c/Sigs) (w i64-vec) (fl c/Flow) (k i64) (p i64) (act !i64-vec)) -> !i64-vec
+    (if (or (fx< p 0) (not (fx= (i64-vec-ref act p) 0)))
+      act
+      (let* ((x (wd w p)) (op (c/w-op x)))
+        (cond
+          ((or (c/op-open? op) (fx= op 5) (fx= op 11)) act)
+          ((fx= op 34) (i64-vec-set (i64-vec-set act p 1) k -1))
+          ((not (fx= (c/op-flags x) 0)) act)
+          (t
+           (bind ((np i64) (nr i64)) (c/arity sg x)
+             (let* ((q (i64-vec-ref (c/flow-prod fl) p)) (s (if (fx< q 0) -1 (i64-vec-ref (c/flow-start fl) q))))
+               (cond ((not (fx= nr 1)) act)
+                     ((fx= np 0) (i64-vec-set (i64-vec-set act p -1) k -1))
+                     ((fx= np 1) (plan-drop sg w fl k q (i64-vec-set act p -1)))
+                     ;; The second operand of a contiguous expression goes at once, then the first one is dropped.
+                     ((and (fx= np 2) (fx>= (i64-vec-ref (c/flow-start fl) p) 0) (fx>= s 0) (c/pure-span? w s (fx+ q 1)))
+                      (plan-drop sg w fl k (fx- s 1) (cut act s p)))
+                     (t (i64-vec-set act p (fx- -1 np)))))))))))
+  ;; Plans the removal for every drop.
+  (def- plan-drops ((sg c/Sigs) (w i64-vec) (fl c/Flow) (k i64) (act !i64-vec)) -> i64-vec
+    (cond ((fx>= k (len w)) act)
+          ((fx= (wd w k) 26) (plan-drops sg w fl (fx+ k 1) (plan-drop sg w fl k (i64-vec-ref (c/flow-prod fl) k) act)))
+          (t (plan-drops sg w fl (fx+ k 1) act))))
+  ;; Prepends n drops.
+  (def- push-drops ((n i64) (ws (list i64))) -> (list i64) (if (fx<= n 0) ws (push-drops (fx- n 1) (cons 26 ws))))
+  ;; Applies a plan of plan-drops.
+  (def- apply-drops ((f c/Fun) (act i64-vec) (k i64) (ws (list i64))) -> c/Fun
+    (if (fx>= k (len act))
+      (with-rev f ws)
+      (let ((a (i64-vec-ref act k)) (x (wd (c/fun-w f) k)))
+        (apply-drops f act (fx+ k 1)
+          (cond ((fx= a 0) (cons x ws)) ((fx= a 1) (cons (c/mk-w 33 (c/w-a x) 0) ws)) (t (push-drops (fx- -2 a) ws)))))))
+  ;; Removes values that are only dropped. A few rounds are enough for almost all code; left bounds the time for the rest.
+  (def- unused-values ((sg c/Sigs) (f c/Fun) (left i64)) -> c/Fun
+    (let* ((n (len (c/fun-w f))) (act (plan-drops sg (c/fun-w f) (c/make-flow-of sg f (c/make-cfg-of f)) 0 (i64-vec-make n 0))))
+      (if (or (fx= left 0) (all-zero? act 0)) f (unused-values sg (apply-drops f act 0 nil) (fx- left 1)))))
+  (def- all-zero? ((v i64-vec) (k i64)) -> bool (cond ((fx>= k (len v)) t) ((fx= (i64-vec-ref v k) 0) (all-zero? v (fx+ k 1))) (t nil)))
+
+  ;; For every local.set the start of its operand, if that can go together with the store; else -1.
+  (def- operand-starts ((w i64-vec) (fl c/Flow) (k i64) (out !i64-vec)) -> i64-vec
+    (if (fx>= k (len w)) out
+      (let ((s (i64-vec-ref (c/flow-start fl) k)))
+        (operand-starts w fl (fx+ k 1)
+          (if (and (fx= (c/w-op (wd w k)) 33) (fx>= s 0) (fx< s k) (c/pure-span? w s k)) (i64-vec-set out k s) out)))))
+  ;; Plain liveness for c/live-rows.
+  (def- no-skip () -> i64-vec (i64-vec-make 0 0))
+
+  ;; f without stores that nothing reads and without pure values that nothing uses. left bounds the rounds.
+  (def- drop-rounds ((sg c/Sigs) (f c/Fun) (left i64)) -> c/Fun
+    (let* ((w (c/fun-w f)) (cfg (c/make-cfg-of f)) (skip (operand-starts w (c/make-flow-of sg f cfg) 0 (i64-vec-make (len w) -1)))
+           (h (unused-values sg (dead-stores f (c/live-rows f cfg skip) (c/live-words f) 0 nil) 16)))
+      (if (or (fx= left 0) (fx= (len (c/fun-w h)) (len w))) h (drop-rounds sg h (fx- left 1)))))
+  (def drop-dead ((sg c/Sigs) (f c/Fun)) -> c/Fun (drop-rounds sg f 16))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Copies
+  ;; ---------------------------------------------------------------------------
+
+  ;; Lowest local that holds the same value as x before instruction k (so it has the same type) and is live after it; else x.
+  (def- other-holder ((f c/Fun) (vals i64-vec) (lv i64-vec) (nw i64) (k i64) (x i64) (y i64)) -> i64
+    (let ((nl (len (c/fun-types f))))
+      (cond
+        ((fx>= y nl) x)
+        ((and (not (fx= x y)) (fx= (i64-vec-ref vals (fx+ (fx* k nl) y)) (i64-vec-ref vals (fx+ (fx* k nl) x))) (c/live? lv nw (fx+ k 1) y)) y)
+        (t (other-holder f vals lv nw k x (fx+ y 1))))))
+
+  ;; Rewrites stores of a value the local already holds, and reads that can use another local.
+  (def- copies-loop ((f c/Fun) (fl c/Flow) (lv i64-vec) (nw i64) (pins i64-vec) (k i64) (ws (list i64))) -> c/Fun
+    (let ((w (c/fun-w f)) (nl (len (c/fun-types f))))
+      (if (fx>= k (len w))
+        (with-rev f ws)
+        (let* ((x (wd w k)) (op (c/w-op x)) (a (c/w-a x)))
+          (copies-loop f fl lv nw pins (fx+ k 1)
+            (cond
+              ((and (fx= op 32) (not (c/live? lv nw (fx+ k 1) a)) (fx= 0 (i64-vec-ref pins a)))
+               (cons (c/mk-w 32 (other-holder f (c/flow-vals fl) lv nw k a 0) 0) ws))
+              ((and (or (fx= op 33) (fx= op 34)) (fx= (i64-vec-ref (c/flow-vals fl) (fx+ (fx* k nl) a)) (i64-vec-ref (c/flow-sval fl) k)))
+               (if (fx= op 33) (cons 26 ws) ws))
+              (t (cons x ws))))))))
+  ;; A local that dies while another one holds the same value is read from that one, and a store that changes nothing goes.
+  (def spread-copies ((sg c/Sigs) (f c/Fun)) -> c/Fun
+    (let ((cfg (c/make-cfg-of f)))
+      (copies-loop f (c/make-flow-of sg f cfg) (c/live-rows f cfg (no-skip)) (c/live-words f) (c/pinned-locals f) 0 nil)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Moving expressions
+  ;; ---------------------------------------------------------------------------
+
+  ;; Effects of an expression: flags of c/op-flags, locals it reads and locals it writes.
+  (struct Eff (flags i64) (reads (list i64)) (writes (list i64)))
+
+  ;; x is in xs.
+  (def- in? ((x i64) (xs (list i64))) -> bool (cond ((null xs) nil) ((fx= x (car xs)) t) (t (in? x (cdr xs)))))
+  ;; xs and ys share an element.
+  (def- meet? ((xs (list i64)) (ys (list i64))) -> bool (cond ((null xs) nil) ((in? (car xs) ys) t) (t (meet? (cdr xs) ys))))
+  ;; Effects of instructions i..e-1; nil when one of them is control flow or belongs to an earlier move (taken).
+  (def- span-eff ((w i64-vec) (taken &i64-vec) (i i64) (e i64) (fl i64) (rd (list i64)) (wr (list i64))) -> (? Eff)
+    (if (fx>= i e)
+      (make-eff fl rd wr)
+      (let* ((x (wd w i)) (op (c/w-op x)))
+        (cond
+          ((or (not (fx= (i64-vec-ref taken i) 0)) (c/op-open? op) (c/op-term? op) (fx= op 5) (fx= op 11) (fx= op 13)) nil)
+          ((fx= op 32) (span-eff w taken (fx+ i 1) e fl (cons (c/w-a x) rd) wr))
+          ((or (fx= op 33) (fx= op 34)) (span-eff w taken (fx+ i 1) e fl rd (cons (c/w-a x) wr)))
+          (t (span-eff w taken (fx+ i 1) e (fxor fl (c/op-flags x)) rd wr))))))
+
+  ;; True when effects a and b may not change places. Traps keep their order among themselves and with writes; reads of
+  ;; memory and globals keep their order with writes. A global.set (16) stays where it is.
+  (def- flags-clash? ((a i64) (b i64)) -> bool
+    (or (and (not (fx= 0 (fxand a 2))) (not (fx= 0 (fxand b 15)))) (and (not (fx= 0 (fxand b 2))) (not (fx= 0 (fxand a 15))))
+        (not (fx= 0 (fxand (fxand a b) 4))) (not (fx= 0 (fxand (fxor a b) 16)))))
+  (def- eff-clash? ((a Eff) (b Eff)) -> bool
+    (or (flags-clash? (eff-flags a) (eff-flags b)) (meet? (eff-writes a) (eff-reads b)) (meet? (eff-writes b) (eff-reads a))
+        (meet? (eff-writes a) (eff-writes b))))
+  ;; e may not move across the single non-control instruction x.
+  (def- ins-clash? ((e Eff) (x i64)) -> bool
+    (let ((op (c/w-op x)) (a (c/w-a x)))
+      (cond ((fx= op 32) (in? a (eff-writes e)))
+            ((or (fx= op 33) (fx= op 34)) (or (in? a (eff-writes e)) (in? a (eff-reads e))))
+            (t (flags-clash? (eff-flags e) (c/op-flags x))))))
+
+  ;; Some local of xs is live in row r.
+  (def- any-live? ((xs (list i64)) (lv i64-vec) (nw i64) (r i64)) -> bool
+    (cond ((null xs) nil) ((c/live? lv nw r (car xs)) t) (t (any-live? (cdr xs) lv nw r))))
+  ;; Row of the matrix that is live where the br_if at k goes.
+  (def- target-row ((w i64-vec) (cfg c/Cfg) (k i64)) -> i64
+    (let ((b (i64-vec-ref (c/cfg-tgt cfg) k)))
+      (cond ((fx< b 0) (len w)) ((fx= (c/w-op (wd w b)) 3) (fx+ b 1)) (t (i64-vec-ref (c/cfg-mate cfg) b)))))
+
+  ;; First read of local x from instruction g on that an expression with effects e can move to, or -1. The way there may
+  ;; enter blocks and pass a br_if whose target needs neither x nor anything e writes, if e cannot trap or write. It ends at instruction last.
+  (def- find-use ((w i64-vec) (cfg c/Cfg) (lv i64-vec) (nw i64) (taken &i64-vec) (e Eff) (x i64) (g i64) (last i64)) -> i64
+    (let* ((y (wd w g)) (op (c/w-op y)))
+      (cond
+        ((or (fx> g last) (not (fx= (i64-vec-ref taken g) 0))) -1)
+        ((fx= y (c/mk-w 32 x 0)) g)
+        ((or (c/op-term? op) (and (fx>= op 3) (fx<= op 5)) (fx= op 11)) -1)
+        ((fx= op 2) (find-use w cfg lv nw taken e x (fx+ g 1) last))
+        ((fx= op 13)
+         (if (or (not (fx= 0 (fxand (eff-flags e) 6))) (any-live? (cons x (eff-writes e)) lv nw (target-row w cfg g)))
+           -1
+           (find-use w cfg lv nw taken e x (fx+ g 1) last)))
+        ((or (ins-clash? e y) (and (or (fx= op 33) (fx= op 34)) (fx= (c/w-a y) x))) -1)
+        (t (find-use w cfg lv nw taken e x (fx+ g 1) last)))))
+
+  ;; How far a value can move, in instructions. It keeps the time linear; real code hardly ever needs more.
+  (def- reach () -> i64 500)
+
+  ;; Marks instructions i..e as moved.
+  (def- take-span ((taken !i64-vec) (i i64) (e i64)) -> !i64-vec (if (fx> i e) taken (take-span (i64-vec-set taken i 1) (fx+ i 1) e)))
+
+  ;; Chooses moves front to back. A value read from a global goes no further than the next instruction: it can be the frame
+  ;; that a linked function sets up. taken: 0 stays, 1 moves away, k + 2 for a read replaced by the value stored at k.
+  (def- plan-sinks ((w i64-vec) (cfg c/Cfg) (fl c/Flow) (lv i64-vec) (nw i64) (k i64) (taken !i64-vec)) -> i64-vec
+    (if (fx>= k (len w))
+      taken
+      (let* ((x (wd w k)) (s (i64-vec-ref (c/flow-start fl) k)))
+        (if (or (not (fx= (c/w-op x) 33)) (fx< s 0) (fx>= s k) (not (fx= (i64-vec-ref taken k) 0)))
+          (plan-sinks w cfg fl lv nw (fx+ k 1) taken)
+          (let ((e (span-eff w taken s k 0 nil nil)))
+            (if (null e)
+              (plan-sinks w cfg fl lv nw (fx+ k 1) taken)
+              (let ((g (find-use w cfg lv nw taken e (c/w-a x) (fx+ k 1) (fx+ k (reach)))))
+                (plan-sinks w cfg fl lv nw (fx+ k 1)
+                  (if (or (fx< g 0) (and (fx> g (fx+ k 1)) (not (fx= 0 (fxand (eff-flags e) 8))))) taken (i64-vec-set (take-span taken s k) g (fx+ k 2)))))))))))
+
+  ;; Prepends words i..e-1 of w.
+  (def- push-span ((w i64-vec) (i i64) (e i64) (ws (list i64))) -> (list i64) (if (fx>= i e) ws (push-span w (fx+ i 1) e (cons (wd w i) ws))))
+  ;; Applies a plan of plan-sinks. A local read again after the first read is stored there with a tee.
+  (def- apply-sinks ((f c/Fun) (start i64-vec) (lv i64-vec) (nw i64) (taken i64-vec) (k i64) (ws (list i64))) -> c/Fun
+    (let ((w (c/fun-w f)))
+      (if (fx>= k (len w))
+        (with-rev f ws)
+        (let ((m (i64-vec-ref taken k)))
+          (apply-sinks f start lv nw taken (fx+ k 1)
+            (cond ((fx= m 0) (cons (wd w k) ws))
+                  ((fx= m 1) ws)
+                  (t (let ((ws1 (push-span w (i64-vec-ref start (fx- m 2)) (fx- m 2) ws)) (x (c/w-a (wd w k))))
+                       (if (c/live? lv nw (fx+ k 1) x) (cons (c/mk-w 34 x 0) ws1) ws1)))))))))
+
+  ;; Moves the expression of a local.set to the first read of that local where nothing in between can tell the difference.
+  ;; A read right behind the store is the simplest case: the pair becomes a local.tee, or nothing if the local dies there.
+  (def sink-values ((sg c/Sigs) (f c/Fun)) -> c/Fun (sink-rounds sg f 16))
+  ;; left bounds the rounds; the caller comes back while something changes.
+  (def- sink-rounds ((sg c/Sigs) (f c/Fun) (left i64)) -> c/Fun
+    (let* ((cfg (c/make-cfg-of f)) (fl (c/make-flow-of sg f cfg)) (lv (c/live-rows f cfg (no-skip))) (nw (c/live-words f)) (w (c/fun-w f))
+           (taken (plan-sinks w cfg fl lv nw 0 (i64-vec-make (len w) 0))))
+      (if (or (fx= left 0) (all-zero? taken 0)) f (sink-rounds sg (apply-sinks f (c/flow-start fl) lv nw taken 0 nil) (fx- left 1)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Sharing slots
+  ;; ---------------------------------------------------------------------------
+
+  ;; Adds bit y to row x and bit x to row y.
+  (def- link ((m !i64-vec) (nw i64) (x i64) (y i64)) -> !i64-vec
+    (set-bit (set-bit m nw x y) nw y x))
+  (def- set-bit ((m !i64-vec) (nw i64) (r i64) (x i64)) -> !i64-vec
+    (let ((j (fx+ (fx* r nw) (/ x 60)))) (i64-vec-set m j (fxor (i64-vec-ref m j) (fxshl 1 (mod x 60))))))
+
+  ;; Local x is stored at k: it conflicts with every other local y.. that is live afterwards with another value.
+  (def- link-store ((m !i64-vec) (nw i64) (nl i64) (fl c/Flow) (lv i64-vec) (k i64) (x i64) (y i64)) -> !i64-vec
+    (cond
+      ((fx>= y nl) m)
+      ((and (not (fx= x y)) (c/live? lv nw (fx+ k 1) y) (not (fx= (i64-vec-ref (c/flow-vals fl) (fx+ (fx* k nl) y)) (i64-vec-ref (c/flow-sval fl) k))))
+       (link-store (link m nw x y) nw nl fl lv k x (fx+ y 1)))
+      (t (link-store m nw nl fl lv k x (fx+ y 1)))))
+  (def- link-stores ((f c/Fun) (nw i64) (fl c/Flow) (lv i64-vec) (k i64) (m !i64-vec)) -> !i64-vec
+    (let ((w (c/fun-w f)))
+      (if (fx>= k (len w)) m
+        (let* ((x (wd w k)) (op (c/w-op x)))
+          (link-stores f nw fl lv (fx+ k 1) (if (or (fx= op 33) (fx= op 34)) (link-store m nw (len (c/fun-types f)) fl lv k (c/w-a x) 0) m))))))
+  ;; Parameter p conflicts with the other parameters and with every local that is read before it is stored.
+  (def- link-param ((f c/Fun) (nw i64) (lv i64-vec) (p i64) (y i64) (m !i64-vec)) -> !i64-vec
+    (cond ((fx>= y (len (c/fun-types f))) m)
+          ((and (not (fx= p y)) (or (fx< y (c/fun-np f)) (c/live? lv nw 0 y))) (link-param f nw lv p (fx+ y 1) (link m nw p y)))
+          (t (link-param f nw lv p (fx+ y 1) m))))
+  (def- link-params ((f c/Fun) (nw i64) (lv i64-vec) (p i64) (m !i64-vec)) -> !i64-vec
+    (if (fx>= p (c/fun-np f)) m (link-params f nw lv (fx+ p 1) (link-param f nw lv p 0 m))))
+
+  ;; Accesses of every local.
+  (def- count-uses ((w i64-vec) (k i64) (n !i64-vec)) -> !i64-vec
+    (if (fx>= k (len w)) n
+      (let* ((x (wd w k)) (a (c/w-a x)))
+        (count-uses w (fx+ k 1) (if (c/op-local? (c/w-op x)) (i64-vec-set n a (fx+ 1 (i64-vec-ref n a))) n)))))
+
+  ;; Pairs of locals that hold the same value when one is stored, with how often: sharing a slot saves that store.
+  (def- copy-pairs ((f c/Fun) (fl c/Flow) (uses &i64-vec) (k i64) (m (map i64 i64))) -> (map i64 i64)
+    (let ((w (c/fun-w f)))
+      (if (fx>= k (len w)) m
+        (let* ((x (wd w k)) (op (c/w-op x)))
+          (copy-pairs f fl uses (fx+ k 1) (if (or (fx= op 33) (fx= op 34)) (copy-pair f fl uses k (c/w-a x) 0 m) m))))))
+  (def- copy-pair ((f c/Fun) (fl c/Flow) (uses &i64-vec) (k i64) (x i64) (y i64) (m (map i64 i64))) -> (map i64 i64)
+    (let ((nl (len (c/fun-types f))))
+      (cond
+        ((fx>= y nl) m)
+        ((and (not (fx= x y)) (fx= (i64-vec-ref (c/flow-vals fl) (fx+ (fx* k nl) y)) (i64-vec-ref (c/flow-sval fl) k))
+              (fx> (i64-vec-ref uses y) 0))
+         (let ((key (if (fx< x y) (fx+ (fx* x nl) y) (fx+ (fx* y nl) x))))
+           (copy-pair f fl uses k x (fx+ y 1) (put m key (fx+ 1 (get-or m key 0))))))
+        (t (copy-pair f fl uses k x (fx+ y 1) m)))))
+
+  ;; Classes of locals that share a slot. rep: the class of a local (a parameter when it has one). mem and con: per
+  ;; class, a bit row of its members and one of the locals they conflict with. uses: accesses per class.
+  (struct Cls (rep i64-vec) (mem i64-vec) (con i64-vec) (uses i64-vec))
+
+  (def- rows-meet? ((a i64-vec) (b i64-vec) (nw i64) (x i64) (y i64) (i i64)) -> bool
+    (cond ((fx>= i nw) nil)
+          ((not (fx= 0 (fxand (i64-vec-ref a (fx+ (fx* x nw) i)) (i64-vec-ref b (fx+ (fx* y nw) i))))) t)
+          (t (rows-meet? a b nw x y (fx+ i 1)))))
+  (def- rows-join ((a i64-vec) (nw i64) (x i64) (y i64) (i i64)) -> i64-vec
+    (if (fx>= i nw) a
+      (rows-join (i64-vec-set a (fx+ (fx* x nw) i) (fxor (i64-vec-ref a (fx+ (fx* x nw) i)) (i64-vec-ref a (fx+ (fx* y nw) i)))) nw x y (fx+ i 1))))
+  ;; Every member of class b now belongs to a.
+  (def- relabel ((rep i64-vec) (a i64) (b i64) (i i64)) -> i64-vec
+    (cond ((fx>= i (len rep)) rep) ((fx= (i64-vec-ref rep i) b) (relabel (i64-vec-set rep i a) a b (fx+ i 1))) (t (relabel rep a b (fx+ i 1)))))
+
+  ;; Classes x and y may share a slot: one type, no conflict (parameters conflict with each other), and neither pinned.
+  (def- can-join? ((f c/Fun) (pins i64-vec) (nw i64) (cl Cls) (x i64) (y i64)) -> bool
+    (and (not (fx= x y)) (fx= (i64-vec-ref (c/fun-types f) x) (i64-vec-ref (c/fun-types f) y))
+         (fx= 0 (i64-vec-ref pins x)) (fx= 0 (i64-vec-ref pins y))
+         (not (rows-meet? (cls-con cl) (cls-mem cl) nw x y 0))))
+  ;; Joins class y into class x (x is the parameter if there is one).
+  (def- join ((nw i64) (cl Cls) (x i64) (y i64)) -> Cls
+    (make-cls (relabel (cls-rep cl) x y 0) (rows-join (cls-mem cl) nw x y 0) (rows-join (cls-con cl) nw x y 0)
+              (i64-vec-set (cls-uses cl) x (fx+ (i64-vec-ref (cls-uses cl) x) (i64-vec-ref (cls-uses cl) y)))))
+
+  ;; Joins copy pairs, most frequent first (keys are sorted: count descending, then pair).
+  (def- join-copies ((f c/Fun) (pins i64-vec) (nw i64) (keys i64-vec) (i i64) (cl Cls)) -> Cls
+    (if (fx>= i (len keys)) cl
+      (let* ((nl (len (c/fun-types f))) (key (fxand (i64-vec-ref keys i) 4294967295))
+             (p (i64-vec-ref (cls-rep cl) (/ key nl))) (q (i64-vec-ref (cls-rep cl) (mod key nl)))
+             (x (if (fx< q (c/fun-np f)) q p)) (y (if (fx< q (c/fun-np f)) p q)))
+        (join-copies f pins nw keys (fx+ i 1) (if (can-join? f pins nw cl x y) (join nw cl x y) cl)))))
+  (def- pair-keys ((ks (list i64)) (m (map i64 i64)) (acc (list i64))) -> i64-vec
+    (if (null ks) (rs/radix-sort-i64 (i64-vec-from-list acc))
+      (pair-keys (cdr ks) m (cons (fxor (fxshl (fx- 1000000 (get-or m (car ks) 0)) 32) (car ks)) acc))))
+
+  ;; Class of open (in order) with the most accesses that x can join, or -1.
+  (def- best-class ((f c/Fun) (pins i64-vec) (nw i64) (cl Cls) (x i64) (open (list i64)) (best i64)) -> i64
+    (cond ((null open) best)
+          ((and (or (fx< best 0) (fx> (i64-vec-ref (cls-uses cl) (car open)) (i64-vec-ref (cls-uses cl) best))) (can-join? f pins nw cl (car open) x))
+           (best-class f pins nw cl x (cdr open) (car open)))
+          (t (best-class f pins nw cl x (cdr open) best))))
+  ;; Gives each remaining class (most used first) the slot of an earlier one when possible. open lists slots in use, newest last.
+  (def- colour ((f c/Fun) (pins i64-vec) (nw i64) (order i64-vec) (i i64) (open (list i64)) (cl Cls)) -> Cls
+    (if (fx>= i (len order)) cl
+      (let* ((x (fxand (i64-vec-ref order i) 1048575)) (b (best-class f pins nw cl x open -1)))
+        (if (fx< b 0)
+          (colour f pins nw order (fx+ i 1) (append open (list x)) cl)
+          (colour f pins nw order (fx+ i 1) open (join nw cl b x))))))
+  ;; Sort keys of the used classes that are not parameters.
+  (def- class-order ((f c/Fun) (cl Cls) (x i64) (acc (list i64))) -> i64-vec
+    (cond ((fx>= x (len (c/fun-types f))) (rs/radix-sort-i64 (i64-vec-from-list acc)))
+          ((and (fx= x (i64-vec-ref (cls-rep cl) x)) (fx> (i64-vec-ref (cls-uses cl) x) 0))
+           (class-order f cl (fx+ x 1) (cons (fxor (fxshl (fx- 16777216 (i64-vec-ref (cls-uses cl) x)) 20) x) acc)))
+          (t (class-order f cl (fx+ x 1) acc))))
+  ;; a, a + 1 .. b - 1.
+  (def- range ((a i64) (b i64)) -> (list i64) (if (fx>= a b) nil (cons a (range (fx+ a 1) b))))
+
+  ;; Renames every local by m.
+  (def- rename ((f c/Fun) (m i64-vec) (k i64) (ws (list i64))) -> c/Fun
+    (let ((w (c/fun-w f)))
+      (if (fx>= k (len w)) (with-rev f ws)
+        (let ((x (wd w k)))
+          (rename f m (fx+ k 1) (cons (if (c/op-local? (c/w-op x)) (c/mk-w (c/w-op x) (i64-vec-ref m (c/w-a x)) 0) x) ws))))))
+  ;; Vector 0 .. n-1, and a bit matrix with bit x in row x.
+  (def- iota ((v !i64-vec) (i i64)) -> !i64-vec (if (fx>= i (len v)) v (iota (i64-vec-set v i i) (fx+ i 1))))
+  (def- diagonal ((m !i64-vec) (nw i64) (n i64) (i i64)) -> !i64-vec (if (fx>= i n) m (diagonal (set-bit m nw i i) nw n (fx+ i 1))))
+
+  ;; Lets locals of one type share a slot when no store to one can disturb a different value in another. Locals that are
+  ;; copies of each other come first, because their copies then disappear.
+  (def share-slots ((sg c/Sigs) (f c/Fun)) -> c/Fun
+    (let* ((cfg (c/make-cfg-of f)) (fl (c/make-flow-of sg f cfg)) (lv (c/live-rows f cfg (no-skip))) (nw (c/live-words f)) (nl (len (c/fun-types f)))
+           (pins (c/pinned-locals f)) (uses (count-uses (c/fun-w f) 0 (i64-vec-make (fx+ nl 1) 0)))
+           (con (link-params f nw lv 0 (link-stores f nw fl lv 0 (i64-vec-make (fx+ 1 (fx* nl nw)) 0))))
+           (pairs (copy-pairs f fl uses 0 (map)))
+           (cl0 (make-cls (iota (i64-vec-make nl 0) 0) (diagonal (i64-vec-make (fx+ 1 (fx* nl nw)) 0) nw nl 0) con uses))
+           (cl1 (join-copies f pins nw (pair-keys (map-keys pairs) pairs nil) 0 cl0))
+           (cl2 (colour f pins nw (class-order f cl1 (c/fun-np f) nil) 0 (range 0 (c/fun-np f)) cl1)))
+      (rename f (cls-rep cl2) 0 nil)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Numbering
+  ;; ---------------------------------------------------------------------------
+
+  ;; First access of every local (instruction index), or a large number.
+  (def- first-uses ((w i64-vec) (k i64) (v !i64-vec)) -> !i64-vec
+    (if (fx< k 0) v (first-uses w (fx- k 1) (if (c/op-local? (c/w-op (wd w k))) (i64-vec-set v (c/w-a (wd w k)) k) v))))
+  ;; Accesses of declared locals of each type, indexed by 127 - type.
+  (def- type-uses ((f c/Fun) (uses &i64-vec) (x i64) (tot !i64-vec)) -> !i64-vec
+    (if (fx>= x (len (c/fun-types f))) tot
+      (let ((j (fx- 127 (i64-vec-ref (c/fun-types f) x)))) (type-uses f uses (fx+ x 1) (i64-vec-set tot j (fx+ (i64-vec-ref tot j) (i64-vec-ref uses x)))))))
+  ;; Rank of type slot j: the types with more accesses come first.
+  (def- type-rank ((tot &i64-vec) (j i64) (i i64) (r i64)) -> i64
+    (cond ((fx>= i (len tot)) r)
+          ((or (fx> (i64-vec-ref tot i) (i64-vec-ref tot j)) (and (fx= (i64-vec-ref tot i) (i64-vec-ref tot j)) (fx< i j))) (type-rank tot j (fx+ i 1) (fx+ r 1)))
+          (t (type-rank tot j (fx+ i 1) r))))
+  ;; Keys that sort used declared locals by type rank, accesses (descending) and first access. All three are unique in the end.
+  (def- number-keys ((f c/Fun) (uses &i64-vec) (firsts &i64-vec) (tot &i64-vec) (x i64) (acc (list i64))) -> (list i64)
+    (cond ((fx>= x (len (c/fun-types f))) acc)
+          ((fx= 0 (i64-vec-ref uses x)) (number-keys f uses firsts tot (fx+ x 1) acc))
+          (t (number-keys f uses firsts tot (fx+ x 1)
+               (cons (fxor (fxshl (type-rank tot (fx- 127 (i64-vec-ref (c/fun-types f) x)) 0 0) 48)
+                           (fxor (fxshl (fx- 16777215 (i64-vec-ref uses x)) 24) (i64-vec-ref firsts x))) acc)))))
+  ;; Reads the sorted keys back: the local first accessed at the key's instruction gets the next number and declaration.
+  (def- number-loop ((f c/Fun) (keys i64-vec) (i i64) (m !i64-vec) (tys (list i64))) -> c/Fun
+    (if (fx>= i (len keys))
+      (c/fun-with-types (rename f m 0 nil) (i64-vec-from-list (reverse tys)))
+      (let ((x (c/w-a (wd (c/fun-w f) (fxand (i64-vec-ref keys i) 16777215)))))
+        (number-loop f keys (fx+ i 1) (i64-vec-set m x (fx+ (c/fun-np f) i)) (cons (i64-vec-ref (c/fun-types f) x) tys)))))
+  ;; Parameter types, reversed.
+  (def- param-types ((f c/Fun) (i i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i (c/fun-np f)) acc (param-types f (fx+ i 1) (cons (i64-vec-ref (c/fun-types f) i) acc))))
+
+  ;; Numbers the declared locals by type, then by accesses, and drops the unused ones. The result does not depend on the
+  ;; numbers they had.
+  (def order-locals ((f c/Fun)) -> c/Fun
+    (let* ((n (len (c/fun-types f))) (w (c/fun-w f)) (uses (count-uses w 0 (i64-vec-make (fx+ n 1) 0))) (firsts (first-uses w (fx- (len w) 1) (i64-vec-make (fx+ n 1) 0)))
+           (tot (type-uses f uses (c/fun-np f) (i64-vec-make 128 0))))
+      (number-loop f (rs/radix-sort-i64 (i64-vec-from-list (number-keys f uses firsts tot (c/fun-np f) nil))) 0 (iota (i64-vec-make (fx+ n 1) 0) 0) (param-types f 0 nil))))
+
+  (def- align-loop ((f c/Fun) (k i64) (ws (list i64))) -> c/Fun
+    (let ((w (c/fun-w f)))
+      (if (fx>= k (len w)) (with-rev f ws)
+        (let* ((x (wd w k)) (op (c/w-op x)))
+          (align-loop f (fx+ k 1)
+            (cons (if (and (fx>= op 40) (fx<= op 62) (not (or (fx= op 42) (fx= op 43) (fx= op 56) (fx= op 57)))) (c/mk-w op (c/w-a x) 0) x) ws))))))
+  ;; Gives every integer load and store alignment hint 0. The hint has no meaning for the result, and one spelling
+  ;; compresses better than the mix that several compilers leave. Hints of float accesses stay, because some 32-bit
+  ;; engines choose slower code for unaligned floats.
+  (def plain-align ((f c/Fun)) -> c/Fun (align-loop f 0 nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Moves for the size search
+  ;; ---------------------------------------------------------------------------
+
+  ;; Exchanges the numbers of locals a and b, which have one type.
+  (def rename-pair ((f c/Fun) (a i64) (b i64)) -> c/Fun
+    (rename f (i64-vec-set (i64-vec-set (iota (i64-vec-make (len (c/fun-types f)) 0) 0) a b) b a) 0 nil))
+
+  ;; Opcode of integer operator op with its operands exchanged, or -1.
+  (def- swapped-op ((op i64)) -> i64
+    (case op
+      ((70 71 81 82 106 108 113 114 115 124 126 131 132 133) op)
+      (72 74) (74 72) (73 75) (75 73) (76 78) (78 76) (77 79) (79 77)
+      (83 85) (85 83) (84 86) (86 84) (87 89) (89 87) (88 90) (90 88) (else -1)))
+
+  ;; The operands of instruction word x can change places if their expressions allow it.
+  (def commutes? ((x i64)) -> bool (fx>= (swapped-op (c/w-op x)) 0))
+
+  ;; f with the two operand expressions of the instruction at k exchanged, or nil when that instruction has no such
+  ;; form or the expressions could notice each other. The value of a global.set keeps its form: it restores a stack frame.
+  ;; Expressions of more than 1000 instructions stay, which bounds the time of one try.
+  (def commute-at ((f c/Fun) (fl c/Flow) (none i64-vec) (k i64)) -> (? c/Fun)
+    (let* ((w (c/fun-w f)) (op (swapped-op (c/w-op (wd w k)))) (s (i64-vec-ref (c/flow-start fl) k)))
+      (if (or (fx< op 0) (fx< s 0) (fx> (fx- k s) 1000) (fx= (c/w-op (wd w (fx+ k 1))) 36))
+        nil
+        (let ((m (i64-vec-ref (c/flow-start fl) (fx- k 1))))
+          (if (fx<= m s)
+            nil
+            (let ((a (span-eff w none s m 0 nil nil)) (b (span-eff w none m k 0 nil nil)))
+              (if (or (null a) (null b) (eff-clash? a b))
+                nil
+                (with-rev f (push-span w (fx+ k 1) (len w) (cons op (push-span w s m (push-span w m k (push-span w 0 s nil))))))))))))))
