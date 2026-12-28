@@ -1,0 +1,35 @@
+;;; tests/ml/ffi/cuda_leaves/gpu_launch_trace/driver.aln -- Host program of m18_gpu_launch_trace_fs_test.aln, which builds it
+;;; against the runtime:
+;;;
+;;;   SEED CASES [TRACE_PATH]   random requests against the fake driver; prints the digest of the trace, and writes its text
+;;;   race WALKS                the stream-order model
+;;;   noleaf                    a build without the sampling leaves
+;;;   return CASE               one DLPack plan that cannot return to its stream
+
+(import gpu_launch_trace.runtime :as t)
+(import gpu_launch_trace.fake_driver :as fake)
+(import gpu_launch_trace.trace :as trace)
+(import gpu_launch_trace.race :as race)
+(import gpu_launch_trace.noleaf :as noleaf)
+(import gpu_launch_trace.return :as return)
+(import str :as s)
+
+(extern-c c-fopen "fopen" ((path c-str) (mode c-str)) -> c-ptr)
+(extern-c c-fclose "fclose" ((file c-ptr)) -> i32)
+
+;; Runs the random trace, with its text to the third argument if there is one.
+(def- trace! ((args (list str))) -> i64 (!io !ffi)
+  (fake/open-session! (s/parse-uint (nth 0 args)))
+  (if (fx= (length args) 3) (t/w! out (c-fopen (nth 2 args) "w")))
+  (let ((rc (trace/run-trace! (s/parse-uint (nth 1 args)))))
+    (if (or (= (t/w out) 0) (= (c-fclose (t/w out)) 0)) rc 1)))
+
+;; Program entry.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let* ((args (cdr (sys-argv))) (mode (if args (car args) ""))
+         (rc (cond ((equal mode "race") (fake/open-session! 0) (race/run-race! (s/parse-uint (nth 1 args))))
+                   ((equal mode "noleaf") (noleaf/run-noleaf!))
+                   ((equal mode "return") (return/run-return! (nth 1 args)))
+                   (t (trace! args)))))
+    (t/check-handlers!)
+    rc))

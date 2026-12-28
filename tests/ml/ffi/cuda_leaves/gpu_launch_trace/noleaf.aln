@@ -1,0 +1,58 @@
+;;; tests/ml/ffi/cuda_leaves/gpu_launch_trace/noleaf.aln -- Malformed and well-formed sampling requests to a runtime built without
+;;; the sampling leaves and PTX. Unknown verbs must stay unhandled, and a malformed known verb must fail to parse before the
+;;; missing leaves are reported.
+
+(module gpu_launch_trace.noleaf
+  (import gpu_launch_trace.runtime :as t)
+  (import str :as s)
+  (export run-noleaf!)
+
+  ;; Verbs with the token count of a well-formed request, if the runtime knows it.
+  (def- verbs () -> list
+    '(("SAMPLE_ARGMAX" 4) ("SAMPLE_TOPK_TOPP" 10) ("SAMPLE_REP_PENALTY" 8) ("SWIGLU_SPLIT_FWD" 5) ("SWIGLU_SPLIT_BWD" 6)
+      ("SAMPLE_UNKNOWN") ("SWIGLU_SPLIT_UNKNOWN") ("SAMPLE_") ("SAMPLE_ARGMAXX") ("SAMPLE_ARGMA") ("SWIGLU_SPLIT_") ("SWIGLU_FWD")
+      ("SAMPLES") ("SADD") ("SWAP") ("SAMPLER") ("SAM") ("SWI") ("SWIGLU_SPLIT") ("S") ("")))
+  ;; What replaces an operand.
+  (def- bad-tokens () -> (list str) '("x" "" "1.5" "0" "nan" "99999999999" "-1"))
+
+  ;; Sends one request with n operands and folds its reply into the digest; prints it when asked.
+  (def- ask! ((verb str) (n i64) (show bool)) -> bool (!io !ffi)
+    (t/g! nt (fx+ n 3))
+    (let* ((r (t/with-reply 64 "unset" (lambda ((p int) (c int) (e int)) -> i64
+                                         (t/dispatch "rt_cuda_sampling_try_dispatch" p 64 c e 256))))
+           (line (cat verb "/" (str n) " = " (str (t/reply-rc r)) " " (t/reply-ec r) "|" (t/reply-eb r) "|" (t/reply-pay r))))
+      (t/bump! ok)
+      (if show (print line))
+      (t/say line "\n")))
+
+  ;; Requests of n operands: all of them live handles, then with one operand replaced by each bad token.
+  (def- ask-shape! ((verb str) (n i64) (live str) (show bool)) -> bool (!io !ffi)
+    (ask! verb n show)
+    (t/each (i 3 (fx+ n 3))
+      (t/each-of! (bad-tokens) (lambda ((bad str)) -> bool (t/text! (t/w tk i) 64 bad) (ask! verb n nil)))
+      (t/text! (t/w tk i) 64 live)))
+
+  ;; All shapes of one verb.
+  (def- ask-verb! ((row list) (live str) (cuda bool)) -> bool (!io !ffi)
+    (let ((verb (nth 0 row)) (good (if (cdr row) (nth 1 row) nil)))
+      (t/text! (t/at-cell verb) 64 verb)
+      (t/each (n 0 14)
+        (ask-shape! verb n live
+                    (and (not cuda)
+                         (or (and good (or (fx= n good) (and (equal verb "SAMPLE_TOPK_TOPP") (fx= n 12))))
+                             (and (fx= n 0) (or good (s/ends-with verb "_UNKNOWN")))))))))
+
+  ;; Asks for everything without and with a CUDA session.
+  (def run-noleaf! () -> i64 (!io !ffi)
+    (let ((st (t/new-block (t/const RtState.size))))
+      (t/w! st st digest (t/fnv-start))
+      (let ((live (str (t/slot! 1 (t/dt-f32) 64))))
+        (t/f! (t/slot 1) RtSlot.dev_ptr 4096)
+        (t/g! nt 0)
+        (t/each (i 0 24) (t/args! live))
+        (t/each (cuda 0 2)
+          (t/f! st RtState.is_cuda cuda RtState.cu.loaded cuda)
+          (t/each-of! (verbs) (lambda ((row list)) -> bool (ask-verb! row live (fx= cuda 1))))))
+      (t/release st)
+      (print (cat "NOLEAF requests=" (str (t/g ok)) " digest=" (s/pad-left (t/hex (t/w digest)) 16 "0")))
+      0)))

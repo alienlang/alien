@@ -1,0 +1,705 @@
+;;; tests/ml/ffi/cuda_leaves/gpu_launch_trace/race.aln -- A driver model that orders streams by events and host syncs, and
+;;; the scenarios and random walks that must keep sampling scratch apart.
+;;;
+;;; A launch may use a scratch block only if every earlier use on another stream is ordered before it by an event wait or a
+;;; host sync, and a block may be freed only once the host has joined its users. Each queue has a vector clock: see(q, r) is
+;;; the last work of queue r that is ordered before the next work of queue q.
+
+(module gpu_launch_trace.race
+  (import gpu_launch_trace.runtime :as t)
+  (import str :as s)
+  (export run-race!)
+
+  (extern-c c-setenv "setenv" ((name c-str) (value c-str) (replace i32)) -> i32)
+  (extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+
+  ;; Capacity of the model: queues, blocks and nodes, and events.
+  (def- max-queues () -> i64 128)
+  (def- max-blocks () -> i64 512)
+  (def- max-events () -> i64 2048)
+
+  ;; CU_STREAM_PER_THREAD is another queue in each host thread.
+  (def- per-thread () -> int 2)
+
+  ;; CUDA_ERROR_NOT_READY, and CUDA_ERROR_INVALID_HANDLE for a misused handle.
+  (def- not-ready () -> i64 600)
+  (def- invalid () -> i64 400)
+
+  ;;; Queues and clocks.
+
+  ;; Index of stream s, added if it is new.
+  (def- queue-of ((s int)) -> i64 (!io !ffi) (queue-from (if (= s (per-thread)) (+ 512 (t/g thread)) s) 0))
+  ;; Index of s among queues i and up.
+  (def- queue-from ((s int) (i i64)) -> i64 (!io !ffi)
+    (cond ((fx= i (max-queues)) (t/die! "too many queues") 0)
+          ((fx= i (t/g nq)) (t/w! (q i) s) (t/g! nq (fx+ i 1)) i)
+          ((= (t/w q i) s) i)
+          (t (queue-from s (fx+ i 1)))))
+
+  ;; Clock of queue q, of event i and of the host, by address, and the merge of clock from into clock to.
+  (def- clock ((q i64)) -> int !ffi (t/elem (t/at-cell see) 1024 q))
+  (def- event-clock ((i i64)) -> int !ffi (t/elem (t/at-cell evt) 1024 i))
+  (def- merge! ((to int) (from int) (i i64) (n i64)) -> bool !ffi
+    (if (fx= i n)
+      t
+      (let ((v (ffi-read-i64 from (fx* 8 i))))
+        (if (> v (ffi-read-i64 to (fx* 8 i))) (ffi-write-i64 to (fx* 8 i) v))
+        (merge! to from (fx+ i 1) n))))
+  (def- merge-clock! ((to int) (from int)) -> bool !ffi (merge! to from 0 (t/g nq)))
+
+  ;; Starts the next work of queue q, after all that the host has joined.
+  (def- advance! ((q i64)) -> bool !ffi
+    (merge-clock! (clock q) (t/at-cell host))
+    (t/g! (tick q) (fx+ (t/g tick q) 1) (see (fx+ (fx* q (max-queues)) q)) (t/g tick q)))
+
+  ;;; Driver model.
+
+  ;; True 1 in n times during a sampling request, if n is not 0.
+  (def- one-in? ((n i64)) -> bool !ffi (and (fx= (t/g smp) 1) (not (fx= n 0)) (= (u64-rem (t/rn) n) 0)))
+
+  ;; An allocation or launch, or an event call, of a sampling request that must fail.
+  (def- device-fault? () -> bool !ffi (and (one-in? (t/g nodev)) (t/g! hit 1)))
+  (def- event-fault? () -> bool !ffi (one-in? (t/g nofail)))
+
+  ;; True while the session captures a graph.
+  (def- capturing? () -> bool !ffi (not (= (t/f (t/w st) RtState.cu.is_capturing) 0)))
+
+  ;; Counts a breach of the driver's rules: a captured stream cannot be joined, a captured event cannot be queried or
+  ;; joined, and a destroyed stream cannot be used. Sampling makes no event or join call while a graph is captured.
+  (def- misuse? () -> bool !ffi (and (capturing?) (t/bump! early)))
+  (def- stream-misuse? ((s int)) -> bool !ffi
+    (and (or (capturing?) (t/any-i? 0 (t/g ngone) (lambda ((i i64)) -> bool (= (t/w gone i) s)))) (t/bump! early)))
+
+  ;; Adds a block that no queue has used.
+  (t/handler m-alloc ((out int) (n int))
+    (ffi-write-u64 out 0 0)
+    (if (device-fault?)
+      2
+      (let ((i (t/g nblk)) (p (t/w next-mem)))
+        (if (fx= i (max-blocks)) (t/die! "too many blocks"))
+        (t/w! next-mem (+ p (* 1048576 (/ (+ n 1048575) 1048576))) (blk-p i) p (blk-n i) n)
+        (ffi-memset (last-uses i) 0 1024)
+        (t/g! nblk (fx+ i 1))
+        (ffi-write-u64 out 0 p)
+        0)))
+
+  ;; Block at address p, or -1, and the number of queues whose last use of block b is not ordered before clock seen; skip is
+  ;; the queue that asks. If the last use of a queue is ordered, so are its earlier ones.
+  (def- block-of ((starts int) (p int) (i i64)) -> i64 !ffi
+    (cond ((fx< i 0) -1) ((= (ffi-read-u64 starts (fx* 8 i)) p) i) (t (block-of starts p (fx- i 1)))))
+  ;; Last use of block b by each queue.
+  (def- last-uses ((b i64)) -> int !ffi (t/elem (t/at-cell last) 1024 b))
+  (def- unordered ((uses int) (seen int) (skip i64) (i i64) (count i64)) -> i64 !ffi
+    (if (fx< i 0)
+      count
+      (unordered uses seen skip (fx- i 1)
+                 (fx+ count (if (and (> (ffi-read-i64 uses (fx* 8 i)) (ffi-read-i64 seen (fx* 8 i))) (not (fx= i skip))) 1 0)))))
+
+  ;; Ends the block at p, and counts every queue whose use of it the host has not joined.
+  (def- free-block! ((p int)) -> i64 !ffi
+    (let ((b (block-of (t/at-cell blk-p) p (fx- (t/g nblk) 1))))
+      (if (fx>= b 0)
+        (progn
+          (t/g! early (fx+ (t/g early) (unordered (last-uses b) (t/at-cell host) -1 (fx- (t/g nq) 1) 0)))
+          (t/w! (blk-n b) 0)))
+      0))
+  ;; Frees a block without waiting for its users.
+  (t/handler m-free ((p int)) (free-block! p))
+
+  ;; Records that the current work of queue q uses block b, and counts a race with unordered work of another queue.
+  (def- touch! ((q i64) (b i64)) -> bool !ffi
+    (if (fx> (unordered (last-uses b) (clock q) q (fx- (t/g nq) 1) 0) 0) (t/bump! race))
+    (t/g! (last (fx+ (fx* b (max-queues)) q)) (t/g tick q)))
+
+  ;; Touches the block that holds address v, if any. A graph node uses it when the graph runs, not when it is captured.
+  (def- touch-address! ((q i64) (v int)) -> bool !ffi
+    (let ((b (holder (t/at-cell blk-p) (t/at-cell blk-n) v (fx- (t/g nblk) 1))))
+      (cond ((fx< b 0) t)
+            ((not (capturing?)) (touch! q b))
+            ((fx< (t/g nnode) (max-blocks)) (t/g! (node (t/g nnode)) b) (t/bump! nnode))
+            (t t))))
+  ;; Block among 0 to i that holds address v, or -1.
+  (def- holder ((starts int) (sizes int) (v int) (i i64)) -> i64 !ffi
+    (cond ((fx< i 0) -1)
+          ((let ((d (- v (ffi-read-u64 starts (fx* 8 i))))) (and (>= d 0) (< d (ffi-read-u64 sizes (fx* 8 i))))) i)
+          (t (holder starts sizes v (fx- i 1)))))
+
+  ;; Every 8-byte parameter may be a device address. Kernels come from the fake driver, with their widths from byte 8 on.
+  (t/handler m-launch ((k int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (shared i64) (stream int) (params int)
+                 (extra int))
+    (let ((q (queue-of stream)))
+      (if (and (not (capturing?)) (device-fault?))
+        7
+        (progn
+          (advance! q)
+          (t/each (i 0 (t/small (ffi-read-i64 k 0)))
+            (if (= (ffi-read-u8 k (fx+ 8 i)) 8) (touch-address! q (ffi-read-u64 (ffi-read-ptr params (fx* 8 i)) 0))))
+          0))))
+
+  ;; The host joins all work of stream s.
+  (def- join-stream! ((s int)) -> i64 (!io !ffi)
+    (if (stream-misuse? s) (invalid) (progn (merge-clock! (t/at-cell host) (clock (queue-of s))) (t/bump! joins) 0)))
+  ;; A sync always joins its stream; a query joins it unless nothing may complete.
+  (t/handler m-sync ((s int)) (join-stream! s))
+  (t/handler m-stream-query ((s int)) (if (fx= (t/g nowait) 1) (not-ready) (join-stream! s)))
+
+  ;; Destroyed streams keep their queue but lose their handle, which the driver may hand out again.
+  (def- new-stream! () -> int (!io !ffi)
+    (t/bump! nstream)
+    (let ((s (if (and (fx> (t/g ngone) 0) (not (= (u64-rem (t/rn) 3) 0)))
+               (let* ((k (t/small (u64-rem (t/rn) (t/g ngone)))) (old (t/w gone k)) (last (fx- (t/g ngone) 1)))
+                 (t/w! (gone k) (t/w gone last))
+                 (t/g! ngone last)
+                 old)
+               (fx+ 1048576 (fx* 16 (t/g nstream))))))
+      (queue-of s)
+      s))
+  ;; Creates a stream, maybe with the handle of a destroyed one.
+  (t/handler m-stream-new ((out int) (flags i64)) (ffi-write-ptr out 0 (new-stream!)) 0)
+  ;; Renames the queue of stream s, so that its handle can return as another stream.
+  (t/handler m-stream-delete ((s int))
+    (t/each (i 0 (t/g nq))
+      (if (= (t/w q i) s)
+        (progn
+          (t/w! (q i) (fx+ 983040 (fx* 16 i)))
+          (if (fx< (t/g ngone) (max-queues)) (progn (t/w! (gone (t/g ngone)) s) (t/bump! ngone))))))
+    0)
+
+  ;; Index of an event that exists. A new event is behind no work.
+  (def- event ((e int)) -> i64 (!io !ffi) (t/event-index e (t/g nevt)))
+  ;; Adds an event, unless this call must fail.
+  (t/handler m-event-new ((out int) (flags i64))
+    (ffi-write-ptr out 0 0)
+    (if (or (misuse?) (event-fault?))
+      2
+      (let ((i (t/g nevt)))
+        (if (fx= i (max-events)) (t/die! "too many events"))
+        (t/g! nevt (fx+ i 1))
+        (ffi-memset (event-clock i) 0 1024)
+        (ffi-write-ptr out 0 (t/event-handle i))
+        0)))
+  ;; A destroyed event keeps its clock, because work that waits for it stays ordered.
+  (t/handler m-event-delete ((e int)) 0)
+  ;; The event takes the clock of its stream.
+  (t/handler m-event-record ((e int) (s int))
+    (cond ((stream-misuse? s) (invalid))
+          ((event-fault?) 3)
+          (t (ffi-memcpy (event-clock (event e)) (clock (queue-of s)) 1024) (t/g! (evt-q (event e)) (queue-of s)) 0)))
+  ;; The stream takes over the clock of the event; waits counts those on another stream.
+  (t/handler m-event-wait ((s int) (e int) (flags i64))
+    (cond ((stream-misuse? s) (invalid))
+          ((event-fault?) 3)
+          (t (t/bump! queued)
+             (merge-clock! (clock (queue-of s)) (event-clock (event e)))
+             (if (not (fx= (t/g evt-q (event e)) (queue-of s))) (t/bump! waits))
+             0)))
+  ;; A query that succeeds joins the work behind the event; a slow one is not ready.
+  (t/handler m-event-query ((e int))
+    (cond ((misuse?) (invalid))
+          ((or (fx= (t/g nowait) 1) (and (fx> (t/g slow) 0) (t/pc (t/g slow)))) (not-ready))
+          (t (merge-clock! (t/at-cell host) (event-clock (event e))) 0)))
+
+  ;; cuEventSynchronize blocks without a limit, so nothing may call it. The capture calls are present only so that graph
+  ;; replay counts as supported.
+  (t/handler m-event-sync ((e int)) (t/bump! early) (invalid))
+  (t/handler m-capture ((s int) (mode i64)) (t/bump! early) 1)
+  (t/handler m-capture-end ((s int) (out int)) (t/bump! early) 1)
+  (t/handler m-instantiate ((out int) (graph int) (flags int)) (t/bump! early) 1)
+  ;; Destroying a graph has no effect on the order.
+  (t/handler m-ignore ((h int)) 0)
+
+  ;; Faults for the teardown limits: a query that fails, and calls that fail once.
+  (t/handler m-query-error ((e int)) 999)
+  ;; True while injected failures remain, and uses one up.
+  (def- once? () -> bool !ffi (and (fx> (t/g once) 0) (t/g! once (fx- (t/g once) 1))))
+  ;; A free and an event destroy that fail as long as once? holds.
+  (t/handler m-free-once ((p int)) (if (once?) 5 (free-block! p)))
+  (t/handler m-delete-once ((e int)) (if (once?) 5 0))
+
+  ;; Runs graph g: its nodes use the scratch that they captured.
+  (t/handler m-run ((g int) (s int))
+    (if (stream-misuse? s)
+      (invalid)
+      (let ((q (queue-of s)) (g (t/small g)))
+        (advance! q)
+        (t/each (i 0 (t/g graph-n g)) (touch! q (t/g graph-b (fx+ (fx* g (max-blocks)) i))))
+        0)))
+
+  ;; Points the session at the model, and the event and stream queries, which the runtime keeps outside it.
+  (def- attach-model! () -> bool !ffi
+    (t/hook! (t/w st) (RtState.cu.cuLaunchKernel m-launch) (RtState.cu.cuMemAlloc_v2 m-alloc)
+             (RtState.cu.cuMemFree_v2 m-free) (RtState.cu.cuEventSynchronize m-event-sync)
+             (RtState.cu.cuStreamSynchronize m-sync) (RtState.cu.cuStreamCreate m-stream-new)
+             (RtState.cu.cuStreamDestroy_v2 m-stream-delete) (RtState.cu.cuEventCreate m-event-new)
+             (RtState.cu.cuEventDestroy_v2 m-event-delete) (RtState.cu.cuEventRecord m-event-record)
+             (RtState.cu.cuStreamWaitEvent m-event-wait))
+    (t/hook! (t/fn-ref "&g_nccl_p2p") (RtNcclP2pApi.cuEventQuery m-event-query)
+             (RtNcclP2pApi.cuStreamQuery m-stream-query)))
+
+  ;;; Session steps.
+
+  ;; Prints one check, and counts it when it fails.
+  (def- expect! ((what str) (ok bool)) -> bool (!io !ffi) (print (cat what (if ok "" " WRONG"))) (or ok (t/bump! failed)))
+
+  ;; Counts a wrong reply as a breach, with its text.
+  (def- breach! ((what str) (text str)) -> bool (!io !ffi) (print (cat what ": " text)) (t/bump! early))
+
+  ;; Current stream of the session, and a direct store that is not a stream switch.
+  (def- stream () -> int !ffi (t/f (t/w st) RtState.cu.stream))
+  (def- stream! ((s int)) -> bool !ffi (t/f! (t/w st) RtState.cu.stream s))
+
+  ;; Queues a top-p sample of n rows on the session stream. Only an injected fault may stop it; the per-thread handle is
+  ;; refused without any driver call.
+  (def- sample! ((what str) (n i64)) -> bool (!io !ffi)
+    (t/top-p! n 1)
+    (if (= (stream) (per-thread))
+      (let ((r (t/sampling!)))
+        (or (and (fx= (t/reply-rc r) -1) (s/contains (t/reply-eb r) "CU_STREAM_PER_THREAD"))
+            (breach! what (cat "handle 2 gave " (str (t/reply-rc r)) " " (t/reply-eb r)))))
+      (progn
+        (t/g! smp 1 hit 0 hcalls 0 hfail (if (and (not (fx= (t/g nodev) 0)) (= (u64-rem (t/rn) 8) 0)) 1 0))
+        (let ((r (t/sampling!)))
+          (or (fx= (t/reply-rc r) 1) (fx= (t/g hit) 1) (breach! what (cat (t/reply-ec r) " " (t/reply-eb r)))))
+        (t/g! smp 0 hfail 0))))
+
+  ;; The stream switch of alien_ml_dlpack_set_stream, and the way back.
+  (def- switch! ((s int)) -> int !ffi
+    (let ((old (stream)))
+      (t/select-stream! s)
+      (t/call "rt_track_detach" (t/w st) old)
+      old))
+  (def- adopt! ((s int)) -> bool !ffi
+    (let ((st (t/w st)) (old (switch! s)))
+      (if (= (t/f st RtState.dlpack_stream_active) 0) (t/f! st RtState.dlpack_saved_stream old))
+      (t/f! st RtState.dlpack_stream_active 1)))
+  (def- restore! () -> bool !ffi
+    (let ((st (t/w st)))
+      (or (= (t/f st RtState.dlpack_stream_active) 0)
+          (progn (switch! (t/f st RtState.dlpack_saved_stream)) (t/f! st RtState.dlpack_stream_active 0)))))
+
+  ;; Auxiliary stream: fork, use of the auxiliary (1) or main (0) leg, and join. nil on success, else the error.
+  (def- fork! () -> (? str) !ffi (t/try-call "rt_cu_aux_fork"))
+  (def- join! () -> (? str) !ffi (t/try-call "rt_cu_aux_join"))
+  (def- use! ((leg i64)) -> (? str) !ffi (t/try-call "rt_cu_aux_use" leg))
+
+  ;; Sends a stream verb. The model checks what it does, not its reply.
+  (def- stream-verb! ((verb str) &rest args) -> bool !ffi
+    (apply t/req! verb args)
+    (t/send! "rt_cuda_streams_try_dispatch")
+    t)
+
+  ;;; Fixed scenarios.
+
+  ;; Steps: s and g sample 4 and 64 rows (g grows the workspace), adopt and restore switch to a caller stream and back, fork,
+  ;; aux, main and join drive the auxiliary stream. A scenario with null starts on the NULL default stream.
+  (def- scenarios () -> list
+    '(("forked auxiliary stream" own (s fork s aux s main s aux s join s))
+      ("DLPack caller stream" own (s adopt s s restore s))
+      ("forked NULL stream" null (s fork s aux s main s aux s join s))
+      ("grown on auxiliary stream" own (s fork aux s g main s join))
+      ("grown before DLPack switch" own (s g adopt s g s restore))
+      ("grown on forked caller stream" own (adopt s fork s g aux s main join restore))))
+
+  ;; Runs one step of a scenario, and ends the program if an auxiliary stream call fails.
+  (def- step! ((what str) (op sym)) -> bool (!io !ffi)
+    (let ((err (case op
+                 (s (sample! what 4) nil)
+                 (g (sample! what 64) nil)
+                 (adopt (adopt! (t/w streams 4)) nil)
+                 (restore (restore!) nil)
+                 (fork (fork!))
+                 (aux (use! 1))
+                 (main (use! 0))
+                 (join (join!)))))
+      (or (null err) (t/die! (cat what ": " err)))))
+  ;; Runs steps in order.
+  (def- steps! ((what str) (ops (list sym))) -> bool (!io !ffi) (t/each-of! ops (lambda ((op sym)) -> bool (step! what op))))
+
+  ;; Reports the breaches of a scenario, then drains every queue and tears sampling down for the next one.
+  (def- report! ((what str)) -> bool (!io !ffi)
+    (expect! (cat "RACE " (s/pad-right what 36 " ") " unordered=" (str (t/g race)) " early_free=" (str (t/g early)))
+             (and (fx= (t/g race) 0) (fx= (t/g early) 0)))
+    (t/each (i 0 (t/g nq)) (m-sync (t/w q i)))
+    (t/teardown-sampling!)
+    (t/g! race 0 early 0 nblk 0))
+
+  ;; Runs a scenario without and with the stream pool.
+  (def- scenario! ((row list) (pool int) (own int) (pooled bool)) -> bool (!io !ffi)
+    (let ((home (if (eq (nth 1 row) 'null) 0 own)) (what (cat (nth 0 row) (if pooled ", pool" ""))))
+      (t/f! (t/w st) RtState.streams_state (if pooled pool 0))
+      (stream! home)
+      (t/f! pool RtCudaStreamsState.default_stream home)
+      (steps! what (nth 2 row))
+      (report! what)
+      (or pooled (scenario! row pool own t))))
+
+  ;; Every live stream samples at once: the pool's user streams, default and comm, a caller stream, and a fork from an earlier
+  ;; caller stream. The table must hold them all without taking a busy slot.
+  (def- user-stream ((i i64)) -> int (fx+ 28672 (fx* 16 i)))
+  (def- every-stream! ((pool int) (own int)) -> bool (!io !ffi)
+    (let ((what "every live stream") (users (t/const RtCudaStreamsState.streams.len)) (comm (user-stream 128)))
+      (t/f! (t/w st) RtState.streams_state pool)
+      (t/f! pool RtCudaStreamsState.default_stream own)
+      (stream! own)
+      (sample! what 4)
+      (t/each (i 1 users)
+        (ffi-write-ptr (t/at-field pool RtCudaStreamsState.streams) (fx* 8 i) (user-stream i))
+        (ffi-write-u8 (t/at-field pool RtCudaStreamsState.stream_used) i 1)
+        (stream! (user-stream i))
+        (sample! what 4))
+      (t/f! pool RtCudaStreamsState.comm_stream comm RtCudaStreamsState.has_comm_stream 1)
+      (stream! comm)
+      (sample! what 4)
+      (stream! own)
+      (adopt! (user-stream 144))
+      (steps! what '(s fork aux s))
+      (adopt! (user-stream 160))
+      (sample! what 4)
+      (t/each (i 1 users) (stream! (user-stream i)) (sample! what 4))
+      (report! what)))
+
+  ;;; Captured graphs.
+
+  ;; Samples on the current leg of a capture, or on the current and other legs, starting with a random one.
+  (def- sample-legs! ((cur int) (other int) (legs i64) (first i64) (k i64)) -> bool !ffi
+    (or (fx= k legs)
+        (progn
+          (stream! (if (and (fx= legs 2) (fx= k first)) other cur))
+          (and (fx= (t/reply-rc (t/sampling!)) 1) (sample-legs! cur other legs first (fx+ k 1))))))
+
+  ;; Captures a sample as graph g, with both on both legs of an open fork. False if it fails, or on the NULL stream, for which
+  ;; the runtime has no graph calls although a fork can lead to it.
+  (def- capture! ((g i64) (both bool)) -> bool !ffi
+    (let ((st (t/w st)) (cg (t/graph g)) (cur (stream)))
+      (if (= cur 0)
+        nil
+        (progn
+          (ffi-memset cg 0 (t/const RtCudaGraph.size))
+          (t/bump! seq)
+          (t/f! cg RtCudaGraph.in_use 1 RtCudaGraph.id g RtCudaGraph.exec g RtCudaGraph.cap_seq (fx+ 1000 (t/g seq)))
+          (t/g! nnode 0)
+          (t/f! st RtState.cu.is_capturing 1 RtState.cu.capturing_gid g)
+          (t/top-p! 4 1)
+          (let* ((aux (t/f st RtState.cu.aux_stream)) (other (if (= cur aux) (t/f st RtState.cu.aux_saved_stream) aux))
+                 (legs (if (and both (= (t/f st RtState.cu.aux_forked) 1)) 2 1))
+                 (ok (sample-legs! cur other legs (t/rr 0 1) 0)))
+            (stream! cur)
+            (t/f! st RtState.cu.is_capturing 0 RtState.cu.capturing_gid 0)
+            (t/g! (graph-n g) (t/g nnode))
+            (t/each (i 0 (t/g nnode)) (t/g! (graph-b (fx+ (fx* g (max-blocks)) i)) (t/g node i)))
+            (t/f! cg RtCudaGraph.in_use (if ok 1 0))
+            ok)))))
+
+  ;; Replays graph g once: nil on success, else the error.
+  (def- replay ((g i64)) -> (? str) !ffi (t/try-call "rt_cgraph_run" g nil 1 nil))
+
+  ;; True when graph g exists and the current stream could run it.
+  (def- live-graph? ((g i64)) -> bool !ffi (and (= (t/f (t/graph g) RtCudaGraph.in_use) 1) (not (= (stream) 0))))
+
+  ;; A replay with a full embedding history is refused, and that before it queues any wait.
+  (def- full-history! ((g i64)) -> bool (!io !ffi)
+    (if (live-graph? g)
+      (let ((cg (t/graph g)) (before (t/g queued)))
+        (t/f! cg RtCudaGraph.emb_hist_handle 77 RtCudaGraph.emb_hist_pushes 1 RtCudaGraph.emb_hist_cap 0)
+        (let ((err (or (replay g) "accepted")))
+          (or (and (s/contains err "history full") (fx= (t/g queued) before))
+              (breach! "full history" (cat err " waits=" (str (fx- (t/g queued) before))))))
+        (t/f! cg RtCudaGraph.emb_hist_handle 0 RtCudaGraph.emb_hist_pushes 0))
+      t))
+
+  ;; Replays graph g if it may run on the current stream: the daemon needs its last capture stream, the FFI (any) does not.
+  (def- run-graph! ((g i64) (any bool)) -> bool (!io !ffi)
+    (let ((home (t/f (t/graph g) RtCudaGraph.sampling_stream)))
+      (if (and (live-graph? g) (or any (= home 0) (= home (stream))))
+        (progn
+          (t/g! smp 1)
+          (let ((err (replay g))) (or (null err) (breach! "run" err)))
+          (t/g! smp 0))
+        t)))
+
+  ;; Drops graphs 1 to n - 1.
+  (def- drop-graphs! ((n i64)) -> bool !ffi (t/each (g 1 n) (t/f! (t/graph g) RtCudaGraph.in_use 0)))
+
+  ;;; Random walks.
+
+  ;; Whether the walk may not free pool stream id: the daemon refuses one that a graph sampled on, and the walk spares the
+  ;; origin of an open fork, because the join would go back to it.
+  (def- free-refused? ((id i64)) -> bool !ffi
+    (let* ((st (t/w st)) (pool (t/f st RtState.streams_state))
+           (s (if (= pool 0) 0 (ffi-read-ptr (t/at-field pool RtCudaStreamsState.streams) (fx* 8 id)))))
+      (or (and (not (= s 0)) (= s (t/f st RtState.cu.aux_saved_stream)))
+          (progn
+            (t/req! "STREAM_FREE" id)
+            (t/call "rt_smp_stream_has_graph" st (t/at-cell verb) (t/at-cell tk) (t/g nt))))))
+
+  ;; Adopts the per-thread handle, the NULL stream, or caller stream 1 or 2, which is created when it does not exist.
+  (def- walk-adopt! () -> bool (!io !ffi)
+    (let ((c (t/rr 0 2)))
+      (if (and (fx> c 0) (= (t/w theirs c) 0) (fx< (t/g nq) (fx- (max-queues) 8))) (t/w! (theirs c) (new-stream!)))
+      (cond ((t/pc 15) (adopt! (per-thread)))
+            ((or (fx= c 0) (not (= (t/w theirs c) 0))) (adopt! (t/w theirs c)))
+            (t t))))
+
+  ;; One random step.
+  (def- walk-op! ((op i64)) -> any (!io !ffi)
+    (case op
+      (0 (sample! "walk" 64))
+      ((1 2 3 4) (sample! "walk" 4))
+      ((5 6) (walk-adopt!))
+      (7 (restore!))
+      (8 (fork!))
+      ((9 10) (use! (fx- op 9)))
+      (11 (join!))
+      (12 (stream-verb! "STREAM_CREATE" 0))
+      (13 (stream-verb! "STREAM_SET" (t/rr -1 3)))
+      (14 (let ((id (t/rr 1 3))) (or (free-refused? id) (stream-verb! "STREAM_FREE" id))))
+      (15 (stream-verb! (if (t/pc 50) "STREAM_GET" "STREAM_SYNC")))
+      ((16 17) (capture! (t/rr 1 2) (fx= op 17)))
+      (18 (t/f! (t/graph (t/rr 1 2)) RtCudaGraph.in_use 0))
+      (t (let ((g (t/rr 1 2)))
+           (if (t/pc 20) (full-history! g))
+           (run-graph! g (t/pc 50))))))
+
+  ;; The caller destroys stream c at some point after the session has left it, busy or not. A pool opened after a restore inside
+  ;; a fork can keep a caller stream as its default; that one stays.
+  (def- maybe-destroy! ((c i64)) -> bool (!io !ffi)
+    (let* ((s (t/w theirs c)) (st (t/w st)) (pool (t/f st RtState.streams_state)))
+      (if (and (not (= s 0)) (not (= s (stream))) (not (= s (t/f st RtState.cu.aux_saved_stream)))
+               (not (= s (t/f st RtState.dlpack_saved_stream)))
+               (not (and (not (= pool 0)) (= s (t/f pool RtCudaStreamsState.default_stream)))) (t/pc 60))
+        (progn (m-stream-delete s) (t/w! (theirs c) 0))
+        t)))
+
+  ;; Whether the session is poisoned, and whether nothing has broken so far.
+  (def- poisoned? () -> bool !ffi (= (t/f (t/w st) RtState.poisoned) 1))
+  (def- sound? () -> bool !ffi (and (fx= (t/g race) 0) (fx= (t/g early) 0) (not (poisoned?))))
+
+  ;; Takes steps i to n. Returns nil, or the steps taken, as letters, up to the first that broke the order.
+  (def- walk-steps! ((i i64) (n i64) (log str)) -> (? str) (!io !ffi)
+    (if (fx> i n)
+      nil
+      (progn
+        (if (t/pc 20) (t/g! thread (fx- 1 (t/g thread))))
+        (let* ((op (t/rr 0 19)) (log (cat log (sub "abcdefghijklmnopqrst" op (fx+ op 1)))))
+          (walk-op! op)
+          (maybe-destroy! 1)
+          (maybe-destroy! 2)
+          (if (sound?) (walk-steps! (fx+ i 1) n log) log)))))
+
+  ;; Empties the model and the session for the walk of this seed.
+  (def- start-walk! ((seed i64)) -> bool !ffi
+    (let ((st (t/w st)))
+      (t/w! (theirs 1) 0 (theirs 2) 0)
+      (t/w! rng (u64+ (u64* seed 11400714819323198485) 1))
+      (t/f! st RtState.streams_state 0 RtState.has_user_streams 0 RtState.cu.aux_stream 0 RtState.cu.aux_ev_fork 0
+               RtState.cu.aux_ev_join 0)
+      (ffi-memset (t/at-cell tick) 0 1024)
+      (ffi-memset (t/at-cell host) 0 1024)
+      (ffi-memset (t/at-cell see) 0 (fx* 1024 (t/g nq)))
+      (t/g! nq 0 nevt 0 ngone 0)
+      (t/g! race 0 early 0 nblk 0)
+      (drop-graphs! (t/const RtState.cgraphs.len))))
+
+  ;; Gives every pool stream, and then a comm stream, a sample.
+  (def- fill-pool! () -> bool (!io !ffi)
+    (sample! "walk" 4)
+    (t/each (k 1 (t/const RtCudaStreamsState.streams.len))
+      (stream-verb! "STREAM_CREATE" 0)
+      (stream-verb! "STREAM_SET" k)
+      (sample! "walk" 4))
+    (let ((pool (t/f (t/w st) RtState.streams_state)))
+      (t/f! pool RtCudaStreamsState.comm_stream (new-stream!) RtCudaStreamsState.has_comm_stream 1))
+    (stream-verb! "STREAM_SET" -1)
+    (sample! "walk" 4)
+    (stream-verb! "STREAM_SET" 0))
+
+  ;; The shutdown of a session: the real drain, then the teardown. Only that may free the scratch.
+  (def- shutdown-breaks? () -> bool !ffi
+    (t/g! slow 0 nodev 0)
+    (drop-graphs! 3)
+    (t/call "rt_cgraph_shutdown_all_prepare" (t/w st))
+    (t/teardown-sampling!)
+    (or (fx> (t/g early) 0) (poisoned?)))
+
+  ;; One walk; nil, or what broke. 1 in 4 starts with a full pool, 1 in 5 on the NULL stream, 1 in 6 has a driver whose events
+  ;; fail or are missing, and 1 in 7 one that fails allocations and launches.
+  (def- walk! ((seed i64)) -> (? str) (!io !ffi)
+    (let ((st (t/w st)) (own (stream)))
+      (start-walk! seed)
+      (if (fx= (fxmod seed 5) 0) (stream! 0))
+      (t/g! slow 50 nofail (if (fx= (fxmod seed 6) 1) 3 0) nodev 0)
+      (attach-model!)
+      (if (fx= (fxmod seed 12) 7) (t/f! (t/fn-ref "&g_nccl_p2p") RtNcclP2pApi.cuEventQuery 0))
+      (if (fx= (fxmod seed 4) 0) (fill-pool!))
+      (t/g! nodev (if (fx= (fxmod seed 7) 3) 6 0))
+      (let ((bad (or (walk-steps! 1 60 "") (if (shutdown-breaks?) "shutdown" nil))))
+        (t/g! ngone 0 nodev 0)
+        (t/teardown-sampling!)
+        (t/release (t/f st RtState.streams_state))
+        (t/f! st RtState.streams_state 0)
+        (t/g! race 0 early 0 nblk 0)
+        (stream! own)
+        (t/f! st RtState.cu.aux_saved_stream 0 RtState.dlpack_saved_stream 0 RtState.cu.aux_forked 0
+                 RtState.dlpack_stream_active 0 RtState.poisoned 0)
+        bad)))
+
+  ;; Walks seeds i to n; prints the first five that break, and returns their number.
+  (def- walks! ((i i64) (n i64) (bad i64)) -> i64 (!io !ffi)
+    (if (fx> i n)
+      bad
+      (let ((why (walk! i)))
+        (if (and (not (null why)) (fx< bad 5)) (print (cat "WALK " (str i) " " why)))
+        (walks! (fx+ i 1) n (if (null why) bad (fx+ bad 1))))))
+
+  ;;; Replays and teardown limits.
+
+  ;; Captures on stream s, or on both legs, and raises if that fails.
+  (def- must-capture! ((s int) (g i64) (both bool)) -> bool (!io !ffi)
+    (stream! s)
+    (or (capture! g both) (t/die! "capture failed")))
+  ;; Replays graph g on stream s.
+  (def- run-on! ((s int) (g i64)) -> bool (!io !ffi) (stream! s) (run-graph! g nil))
+
+  ;; Two replays wait for each other only if they share scratch. Returns the auxiliary stream.
+  (def- replays! ((a int)) -> int (!io !ffi)
+    (t/g! slow 100)
+    (attach-model!)
+    (steps! "warm" '(s fork aux s))
+    (let ((b (stream)))
+      (t/g! waits 0)
+      (must-capture! a 1 nil)
+      (must-capture! b 2 nil)
+      (must-capture! a 3 nil)
+      (run-on! a 1)
+      (run-on! b 2)
+      (run-on! a 3)
+      ;; Graph 1 is now another one, and the scratch of stream a must not remember it.
+      (must-capture! b 1 nil)
+      (must-capture! a 3 nil)
+      (run-on! a 3)
+      (run-on! b 1)
+      (expect! (cat "REPLAY independent waits=" (str (t/g waits))) (fx= (t/g waits) 0))
+      (must-capture! b 4 t)
+      (let* ((home (t/f (t/graph 4) RtCudaGraph.sampling_stream)) (on-b (= home b)))
+        (run-on! (if on-b b a) 4)
+        (expect! (cat "REPLAY shared waits=" (str (t/g waits))) (fx= (t/g waits) 1))
+        (stream! (if on-b a b))
+        (sample! "other leg" 4)
+        (expect! (cat "REPLAY other leg waits=" (str (t/g waits)) " unordered=" (str (t/g race)))
+                 (and (fx= (t/g waits) 2) (fx= (t/g race) 0) (fx= (t/g early) 0))))
+      (stream! a)
+      (drop-graphs! 5)
+      (t/g! slow 0)
+      (t/teardown-sampling!)
+      (t/f! (t/w st) RtState.cu.aux_forked 0 RtState.cu.aux_saved_stream 0)
+      b))
+
+  ;; Two workspaces hold 4 blocks, 2 events and the module. A teardown frees what it can and counts exactly the rest: each row
+  ;; is a fault, the handles kept and the blocks freed.
+  (def- teardown-limits () -> list
+    '(("clean" 0 4) ("timeout" 7 0) ("poisoned before" 7 0) ("capture stuck" 7 0) ("query error" 7 0) ("one free fails" 1 3)
+      ("one event destroy fails" 1 4)))
+
+  ;; Injects the fault of a row, and undoes all of them.
+  (def- break! ((what str)) -> bool !ffi
+    (let ((st (t/w st)))
+      (cond ((equal what "timeout") (t/g! nowait 1))
+            ((equal what "poisoned before") (t/f! st RtState.poisoned 1))
+            ((equal what "capture stuck") (t/f! st RtState.cu.capture_stuck 1))
+            ((equal what "query error") (t/hook! (t/fn-ref "&g_nccl_p2p") (RtNcclP2pApi.cuEventQuery m-query-error)))
+            ((equal what "one free fails") (t/g! once 1) (t/hook! st (RtState.cu.cuMemFree_v2 m-free-once)))
+            ((equal what "one event destroy fails") (t/g! once 1) (t/hook! st (RtState.cu.cuEventDestroy_v2 m-delete-once)))
+            (t t))))
+  (def- repair! () -> bool !ffi
+    (t/g! nowait 0 once 0 early 0)
+    (t/f! (t/w st) RtState.poisoned 0 RtState.cu.capture_stuck 0)
+    (attach-model!))
+
+  ;; Number of blocks from i on that are not freed.
+  (def- live-blocks ((i i64)) -> i64 !ffi (if (fx= i (t/g nblk)) 0 (fx+ (if (= (t/w blk-n i) 0) 0 1) (live-blocks (fx+ i 1)))))
+  ;; Driver handles that the runtime could not free so far.
+  (def- stuck-handles () -> i64 !ffi (t/small (t/call "rt_cublas_stuck_handle_count")))
+
+  ;; Tears down two busy workspaces under the fault of a row, and checks what is kept and freed.
+  (def- teardown-limit! ((row list) (a int) (b int)) -> bool (!io !ffi)
+    (t/g! slow 100 ngone 0)
+    (t/select-stream! a)
+    (sample! "limits" 4)
+    (t/select-stream! b)
+    (sample! "limits" 4)
+    (t/select-stream! a)
+    (t/g! slow 0)
+    (break! (nth 0 row))
+    (let* ((stuck (stuck-handles)) (live (live-blocks 0)) (_ (t/teardown-sampling!)) (kept (fx- (stuck-handles) stuck))
+           (freed (fx- live (live-blocks 0))))
+      (expect! (cat "TEARDOWN " (nth 0 row) " kept=" (str kept) " freed=" (str freed))
+               (and (fx= kept (nth 1 row)) (fx= freed (nth 2 row)) (fx= (t/g early) 0))))
+    (repair!)
+    (t/each (i 0 (t/g nblk)) (t/w! (blk-n i) 0)))
+
+  ;; Whether the current request poisons the session.
+  (def- poisons? ((r t/Reply)) -> bool !ffi
+    (and (fx= (t/reply-rc r) -1) (equal (t/reply-ec r) "ERR_SESSION_POISONED") (poisoned?)))
+
+  ;; The clock of the runtime in milliseconds.
+  (def- now-ms () -> i64 !ffi (t/small (t/call "dist_now_ms")))
+
+  ;; Without events, a request that replaces both of its blocks joins its stream once. Without a stream query either, no wait
+  ;; can be bounded, so the session is poisoned.
+  (def- missing-queries! () -> bool (!io !ffi)
+    (t/f! (t/fn-ref "&g_nccl_p2p") RtNcclP2pApi.cuEventQuery 0)
+    (sample! "join" 4)
+    (t/g! joins 0)
+    (sample! "join" 64)
+    (expect! (cat "NO_EVENTS joins=" (str (t/g joins))) (fx= (t/g joins) 1))
+    (t/teardown-sampling!)
+    (t/f! (t/fn-ref "&g_nccl_p2p") RtNcclP2pApi.cuStreamQuery 0)
+    (t/g! joins 0)
+    (t/req! "SAMPLE_ARGMAX" (t/slot! 1 (t/dt-f32) 32000) (t/slot! 2 (t/dt-i32) 1) 1 32000)
+    (let ((r (t/sampling!)))
+      (expect! (cat "NO_QUERY rc=" (str (t/reply-rc r)) " " (t/reply-ec r) " joins=" (str (t/g joins)))
+               (and (poisons? r) (fx= (t/g joins) 0))))
+    (attach-model!)
+    (t/teardown-sampling!)
+    (repair!))
+
+  ;; If the GPU cannot wait for an event that never comes, the host gives up in time.
+  (def- bounded-wait! ((a int) (b int)) -> bool (!io !ffi)
+    (sample! "bound" 4)
+    (t/g! nowait 1)
+    (t/f! (t/w st) RtState.cu.cuStreamWaitEvent 0)
+    (t/select-stream! b)
+    (t/select-stream! a)
+    (let ((start (now-ms)))
+      (t/top-p! 4 1)
+      (let* ((r (t/sampling!)) (ms (fx- (now-ms) start)))
+        (expect! (cat "BOUNDED rc=" (str (t/reply-rc r)) " " (t/reply-ec r) " in_time=" (if (fx<= ms 2000) "1" "0"))
+                 (and (poisons? r) (fx<= ms 2000) (fx= (t/g early) 0)))))
+    (t/g! nowait 0)
+    (t/teardown-sampling!)
+    (repair!))
+
+  ;; Adds graph replay, which only the walks and the replays use.
+  (def- attach-graphs! () -> bool !ffi
+    (t/hook! (t/w st) (RtState.cu.cuGraphLaunch m-run) (RtState.cu.cuStreamBeginCapture_v2 m-capture)
+             (RtState.cu.cuStreamEndCapture m-capture-end) (RtState.cu.cuGraphInstantiateWithFlags m-instantiate)
+             (RtState.cu.cuGraphExecDestroy m-ignore) (RtState.cu.cuGraphDestroy m-ignore))
+    (t/f! (t/w st) RtState.cu.aux_saved_stream 0 RtState.cu.aux_forked 0 RtState.dlpack_stream_active 0))
+
+  ;; Runs every scenario, n walks, the replays and the teardown limits. Returns 0 if nothing broke the order.
+  (def run-race! ((n i64)) -> i64 (!io !ffi)
+    (attach-model!)
+    (let ((pool (t/f (t/w st) RtState.streams_state)) (own (stream)))
+      (t/each-of! (scenarios) (lambda ((row list)) -> bool (scenario! row pool own nil)))
+      (every-stream! pool own)
+      (attach-graphs!)
+      (let ((home (stream)) (bad (walks! 1 n 0)))
+        (expect! (cat "WALKS " (str n) " bad=" (str bad)) (fx= bad 0))
+        (let ((b (replays! home)))
+          (c-setenv "ALIEN_ML_NCCL_TIMEOUT_MS" "20" 1)
+          (t/each-of! (teardown-limits) (lambda ((row list)) -> bool (teardown-limit! row home b)))
+          (missing-queries!)
+          (bounded-wait! home b)
+          (c-unsetenv "ALIEN_ML_NCCL_TIMEOUT_MS")))
+      (print (if (fx= (t/g failed) 0) "RACE_NONE" "RACE_FOUND"))
+      (if (fx= (t/g failed) 0) 0 1))))

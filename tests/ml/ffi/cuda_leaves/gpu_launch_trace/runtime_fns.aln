@@ -1,0 +1,178 @@
+;;; tests/ml/ffi/cuda_leaves/gpu_launch_trace/runtime_fns.aln -- What the launch trace drivers need to know of the C runtime: the
+;;; static functions that they call, by position in the C table that the runner generates, the signature of every function that
+;;; they call or replace, and the structs whose layout they read.
+;;;
+;;; The macros call and hook! take the types of every call and callback from the signatures here, and the runner turns the same
+;;; rows into C11 static assertions against the runtime. A row that no longer matches its header therefore fails to compile.
+
+(module gpu_launch_trace.runtime_fns
+  (import str :as s)
+  (export runtime-fns library-fns structs library-structs table-src signature-groups signature-of abi-type signature-src)
+
+  ;; Objects of the generated unit and of the runtime. trace_cells is the zeroed memory for the state of the drivers, and must
+  ;; come first. trace_fe holds every exception flag, then every one except inexact.
+  (def- objects () -> (list str) '("trace_cells" "trace_fe" "trace_compiler" "&g_nccl_p2p"))
+
+  ;; Signature rows are (name result parameter ...) in C spelling. Handles and enumerations have their underlying type, so that
+  ;; a changed typedef does not match either. These are functions of ext/ml/alien_ml_rt.c that serve requests.
+  (def- request-rows () -> (list (list str))
+    '(("rt_make_handle" "uint64_t" "int" "uint64_t")
+      ("rt_dtype_size" "size_t" "unsigned int")
+      ("dist_now_ms" "int64_t")
+      ("rt_cublas_stuck_handle_count" "size_t")
+      ("rt_cuda_sampling_try_dispatch" "int" "RtState *" "const char *" "char **" "int" "char *" "size_t" "char *"
+                                       "char *" "size_t")
+      ("rt_cuda_kv_quant_try_dispatch" "int" "RtState *" "const char *" "char **" "int" "char *" "size_t" "char *"
+                                       "char *" "size_t")
+      ("rt_cuda_streams_try_dispatch" "int" "RtState *" "const char *" "char **" "int" "char *" "size_t" "char *"
+                                      "char *" "size_t")
+      ("rt_fp4_lt_try_dispatch" "int" "RtState *" "const char *" "char **" "int" "char *" "char *" "size_t")
+      ("rt_smp_replay_wrong_stream" "bool" "RtState *" "const char *" "char **" "int")
+      ("rt_smp_stream_has_graph" "bool" "RtState *" "const char *" "char **" "int")))
+
+  ;; Its functions for streams, graphs and teardown.
+  (def- stream-rows () -> (list (list str))
+    '(("rt_cuda_sampling_teardown" "void" "void *")
+      ("rt_cuda_kv_quant_teardown" "void" "RtState *")
+      ("rt_fp4_lt_shutdown" "void" "void *")
+      ("rt_cuda_kv_quant_on_stream_free" "int" "RtState *" "struct CUstream_st *")
+      ("rt_select_stream" "void" "RtState *" "struct CUstream_st *")
+      ("rt_track_detach" "void" "RtState *" "struct CUstream_st *")
+      ("rt_cu_aux_fork" "bool" "RtState *" "char *" "char *" "size_t")
+      ("rt_cu_aux_use" "bool" "RtState *" "int" "char *" "char *" "size_t")
+      ("rt_cu_aux_join" "bool" "RtState *" "char *" "char *" "size_t")
+      ("rt_cgraph_run" "bool" "RtState *" "int" "bool" "int" "bool" "char *" "char *" "size_t")
+      ("rt_cgraph_shutdown_all_prepare" "void" "RtState *")))
+
+  ;; Functions that only ext/ml/alien_ml_rt_lib.c has.
+  (def- library-rows () -> (list (list str))
+    '(("ffi_enter" "int32_t" "RtFfiState *" "bool" "RtState **")
+      ("ffi_leave" "int32_t" "int32_t")
+      ("dlp_exec_eager" "int32_t" "RtState *" "RtCompiledPlan *" "struct CUstream_st *" "int32_t" "RtSlot *const *" "int32_t"
+                        "const RtDlPtrArg *" "const size_t *" "bool")
+      ("alien_ml_ffi_create" "RtFfiState *" "const char *" "int32_t")
+      ("alien_ml_ffi_exec_cmd" "int64_t" "RtFfiState *" "const char *" "uint64_t" "char *" "uint64_t")
+      ("alien_ml_ffi_last_error" "const char *")
+      ("alien_ml_dlpack_set_stream" "int32_t" "RtFfiState *" "uint64_t")
+      ("alien_ml_dlpack_plan_run_ptrs" "int32_t" "RtFfiState *" "int64_t" "uint64_t" "int32_t" "const RtDlPtrArg *" "int32_t"
+                                       "const RtDlPtrArg *" "uint32_t")))
+
+  ;; Driver entry points as Struct.field: modules, launches, memory, streams and events.
+  (def- driver-rows () -> (list (list str))
+    '(("RtState.cu.cuModuleLoadDataEx" "int" "struct CUmod_st **" "const void *" "unsigned int" "int *" "void **")
+      ("RtState.cu.cuModuleUnload" "int" "struct CUmod_st *")
+      ("RtState.cu.cuModuleGetFunction" "int" "struct CUfunc_st **" "struct CUmod_st *" "const char *")
+      ("RtState.cu.cuLaunchKernel" "int" "struct CUfunc_st *" "unsigned int" "unsigned int" "unsigned int" "unsigned int"
+                                   "unsigned int" "unsigned int" "unsigned int" "struct CUstream_st *" "void **" "void **")
+      ("RtState.cu.cuMemAlloc_v2" "int" "unsigned long long *" "size_t")
+      ("RtState.cu.cuMemFree_v2" "int" "unsigned long long")
+      ("RtState.cu.cuMemcpyDtoDAsync_v2" "int" "unsigned long long" "unsigned long long" "size_t" "struct CUstream_st *")
+      ("RtState.cu.cuDeviceGetAttribute" "int" "int *" "int" "int")
+      ("RtState.cu.cuStreamCreate" "int" "struct CUstream_st **" "unsigned int")
+      ("RtState.cu.cuStreamSynchronize" "int" "struct CUstream_st *")
+      ("RtState.cu.cuStreamDestroy_v2" "int" "struct CUstream_st *")
+      ("RtState.cu.cuStreamWaitEvent" "int" "struct CUstream_st *" "struct CUevent_st *" "unsigned int")
+      ("RtState.cu.cuEventCreate" "int" "struct CUevent_st **" "unsigned int")
+      ("RtState.cu.cuEventRecord" "int" "struct CUevent_st *" "struct CUstream_st *")
+      ("RtState.cu.cuEventSynchronize" "int" "struct CUevent_st *")
+      ("RtState.cu.cuEventDestroy_v2" "int" "struct CUevent_st *")
+      ("RtNcclP2pApi.cuEventQuery" "int" "struct CUevent_st *")
+      ("RtNcclP2pApi.cuStreamQuery" "int" "struct CUstream_st *")))
+
+  ;; Graph capture and replay.
+  (def- graph-rows () -> (list (list str))
+    '(("RtState.cu.cuStreamBeginCapture_v2" "int" "struct CUstream_st *" "int")
+      ("RtState.cu.cuStreamEndCapture" "int" "struct CUstream_st *" "struct CUgraph_st **")
+      ("RtState.cu.cuStreamGetCaptureInfo_v2" "int" "struct CUstream_st *" "int *" "uint64_t *" "void **" "void *const **"
+                                              "size_t *")
+      ("RtState.cu.cuGraphInstantiateWithFlags" "int" "struct CUgraphExec_st **" "struct CUgraph_st *" "unsigned long long")
+      ("RtState.cu.cuGraphLaunch" "int" "struct CUgraphExec_st *" "struct CUstream_st *")
+      ("RtState.cu.cuGraphExecDestroy" "int" "struct CUgraphExec_st *")
+      ("RtState.cu.cuGraphDestroy" "int" "struct CUgraph_st *")))
+
+  ;; cuBLAS and cuBLASLt.
+  (def- blas-rows () -> (list (list str))
+    '(("RtState.cublas.cublasSetStream_v2" "int" "struct cublasContext *" "struct CUstream_st *")
+      ("RtState.cublas.cublasSgemm_v2" "int" "struct cublasContext *" "unsigned int" "unsigned int" "int" "int" "int"
+                                       "const float *" "const float *" "int" "const float *" "int" "const float *" "float *" "int")
+      ("RtCublasLt.op_create" "int" "struct RtLtOpOpaque **" "unsigned int" "unsigned int")
+      ("RtCublasLt.op_destroy" "int" "struct RtLtOpOpaque *")
+      ("RtCublasLt.op_set" "int" "struct RtLtOpOpaque *" "unsigned int" "const void *" "size_t")
+      ("RtCublasLt.layout_create" "int" "struct RtLtLayoutOpaque **" "unsigned int" "uint64_t" "uint64_t" "int64_t")
+      ("RtCublasLt.layout_destroy" "int" "struct RtLtLayoutOpaque *")
+      ("RtCublasLt.pref_create" "int" "struct RtLtPreferenceOpaque **")
+      ("RtCublasLt.pref_destroy" "int" "struct RtLtPreferenceOpaque *")
+      ("RtCublasLt.pref_set" "int" "struct RtLtPreferenceOpaque *" "unsigned int" "const void *" "size_t")
+      ("RtCublasLt.heuristic" "int" "struct cublasLtContext *" "struct RtLtOpOpaque *" "struct RtLtLayoutOpaque *"
+                              "struct RtLtLayoutOpaque *" "struct RtLtLayoutOpaque *" "struct RtLtLayoutOpaque *"
+                              "struct RtLtPreferenceOpaque *" "int" "RtLtHeuristic *" "int *")
+      ("RtCublasLt.matmul" "int" "struct cublasLtContext *" "struct RtLtOpOpaque *" "const void *" "const void *"
+                           "struct RtLtLayoutOpaque *" "const void *" "struct RtLtLayoutOpaque *" "const void *" "const void *"
+                           "struct RtLtLayoutOpaque *" "void *" "struct RtLtLayoutOpaque *" "const RtLtAlgo *" "void *" "size_t"
+                           "struct CUstream_st *")))
+
+  ;; Every row, in groups that each make one small C unit.
+  (def signature-groups () -> (list (list (list str)))
+    (list (request-rows) (stream-rows) (library-rows) (driver-rows) (graph-rows) (blas-rows)))
+
+  ;; Names of rows, before those in acc.
+  (def- names-of ((rows (list (list str))) (acc (list str))) -> (list str)
+    (if (null rows) acc (cons (car (car rows)) (names-of (cdr rows) acc))))
+
+  ;; What the drivers reach by position: in any build of the runtime, and in the library build after that.
+  (def runtime-fns () -> (list str) (append (objects) (names-of (request-rows) (names-of (stream-rows) nil))))
+  (def library-fns () -> (list str) (names-of (library-rows) nil))
+
+  ;; (result parameter ...) of the function or field called name, a string or a symbol.
+  (def signature-of (name) (find-row (if (stringp name) (string-to-symbol name) name) (signature-groups)))
+  (def- find-row (name groups)
+    (cond ((null groups) (error (cat "no C signature for " (str name))))
+          ((null (car groups)) (find-row name (cdr groups)))
+          ((eq (string-to-symbol (car (car (car groups)))) name) (cdr (car (car groups))))
+          (t (find-row name (cons (cdr (car groups)) (cdr groups))))))
+
+  ;; FFI type of a C type.
+  (def abi-type ((ty str)) -> sym
+    (let ((row (assoc ty '(("void" . void) ("bool" . bool) ("int" . i32) ("int32_t" . i32) ("unsigned int" . u32) ("uint32_t" . u32)
+                           ("int64_t" . int) ("uint64_t" . u64) ("size_t" . u64) ("unsigned long long" . u64)))))
+      (cond ((s/ends-with ty "*") 'c-ptr) (row (cdr row)) (t (error (cat "no FFI type for " ty))))))
+
+  ;; Structs whose fields the drivers name.
+  (def structs () -> (list str)
+    '("RtState" "RtSlot" "RtCudaGraph" "RtCudaStreamsState" "RtCudaSamplingCtx" "RtSmpWorkspace" "RtKvQuantState"
+      "RtKvqStreamWs" "RtCublasLt" "RtLtHeuristic" "RtNcclP2pApi" "RtCompiledPlan"))
+  (def library-structs () -> (list str) '("RtDlPtrArg"))
+
+  ;; C unit that includes the runtime source and hands out fns by position. The functions are static, so only code in the
+  ;; same unit can name them. A position outside the table ends the process.
+  (def table-src ((source str) (fns (list str))) -> str
+    (cat "#include \"" source "\"\n#include <fenv.h>\n\n"
+         "static uint64_t trace_cells[1 << 19];\n"
+         "static int trace_fe[] = {FE_ALL_EXCEPT, FE_ALL_EXCEPT & ~FE_INEXACT};\n"
+         "#ifdef __clang__\nstatic char trace_compiler[] = \"clang\";\n#else\nstatic char trace_compiler[] = \"gcc\";\n#endif\n"
+         "void *trace_fn(int64_t i);\n\nvoid *trace_fn(int64_t i) {\n"
+         "    static void *const fns[] = {" (wrap fns 31 "        " "") "\n    };\n"
+         "    if (i < 0 || i >= (int64_t)(sizeof fns / sizeof fns[0]))\n        abort();\n    return fns[i];\n}\n"))
+
+  ;; C unit that fails to compile, naming the row, unless every function and field of rows has exactly the type of its row.
+  (def signature-src ((source str) (rows (list (list str)))) -> str
+    (cat "#include \"" source "\"\n\ntypedef struct RtCublasLt RtCublasLt;\n"
+         "#define ROW(e, t) _Static_assert(_Generic(e, t: 1, default: 0), #e \" has another type\")\n\n"
+         (rows-src rows)))
+  (def- rows-src ((rows (list (list str)))) -> str
+    (if (null rows)
+      ""
+      (let* ((row (car rows)) (name (car row)) (dot (string-find name "." 0)) (ps (or (cddr row) '("void")))
+             (expr (if (fx< dot 0) name (cat "((" (sub name 0 dot) " *)0)->" (sub name (fx+ dot 1) (len name)))))
+             (types (cons (cat (cadr row) " (*)(" (car ps)) (cdr ps))))
+        (cat "ROW(" expr "," (wrap types (fx+ (len expr) 5) "    " "") "));\n" (rows-src (cdr rows))))))
+
+  ;; Items separated by commas, each after a space, or on a new line behind indent where column 100 would be passed; col is the
+  ;; end of the last line. The last item leaves room for three more characters.
+  (def- wrap ((items (list str)) (col i64) (indent str) (acc str)) -> str
+    (if (null items)
+      acc
+      (let* ((item (cat (car items) (if (cdr items) "," ""))) (end (fx+ (fx+ col 1) (len item))))
+        (if (fx> end (if (cdr items) 100 97))
+          (wrap (cdr items) (fx+ (len indent) (len item)) indent (cat acc "\n" indent item))
+          (wrap (cdr items) end indent (cat acc " " item)))))))
