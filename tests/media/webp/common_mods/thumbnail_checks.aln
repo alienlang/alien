@@ -1,0 +1,31 @@
+;;; Assertions and public thumbnail limit checks for the WebP row suite.
+
+(module common_mods.thumbnail_checks
+  (export check unwrap err-of limits thumb refused all-px?)
+  (import result :as res)
+  (import media_tile :as mt)
+
+  ;; Fails the test with msg unless ok.
+  (def check ((ok bool) (msg str)) -> i64 (!io) (if ok 0 (progn (print (cat "FAIL: " msg)) (error msg))))
+
+  ;; Unwraps Ok or fails with msg.
+  (def (unwrap a) ((r (res/Result a str)) (msg str)) -> a (!io)
+    (match r ((res/Ok v) v) ((res/Err e) (progn (check nil (cat msg ": " e)) (error e)))))
+
+  ;; The error text, or "ok".
+  (def (err-of a) ((r (res/Result a str))) -> str (match r ((res/Err e) e) ((res/Ok _) "ok")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; The public call: limits, budgets, container rules
+  ;; ---------------------------------------------------------------------------
+  ;; Default limits with other working-memory and work limits.
+  (def limits ((mem i64) (work i64)) -> mt/TileLimits (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 mem work nil))
+
+  ;; Decode a square WebP thumbnail with metadata.
+  (def thumb ((s str) (n i64) (lim mt/TileLimits)) -> (res/Result mt/ThumbResult str) (mt/media-decode-thumbnail-meta s n n t lim))
+
+  ;; Fails unless the thumbnail call gives error e.
+  (def refused ((s str) (lim mt/TileLimits) (e str) (msg str)) -> i64 (!io) (check (equal (err-of (thumb s 256 lim)) e) (cat msg ": " (err-of (thumb s 256 lim)))))
+
+  ;; True when every pixel of the output is px.
+  (def all-px? ((v u8-vec) (i i64) (px i64)) -> bool (or (fx>= i (u8-vec-len v)) (and (fx= (u8-vec-u32-at v i) px) (all-px? v (fx+ i 4) px)))))

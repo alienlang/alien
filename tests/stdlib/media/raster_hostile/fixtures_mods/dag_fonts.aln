@@ -1,0 +1,62 @@
+;;; Compound-glyph fan-out fixtures and horizontal metrics.
+
+(module raster_hostile.fixtures_mods.dag_fonts
+  (export dag-hmtx-loop build-dag-ttf)
+  (import media_stdlib_helpers :only (pad4 push-be16 push-be32))
+  (import raster_hostile.fixtures_mods.sfnt_tables :only (build-sfnt valid-head valid-hhea valid-cmap))
+
+  ;; Builds one compound glyph with k component references to target glyph ID.
+  (def- dag-comp-loop ((i i64) (k i64) (target i64) (sb !strbuf)) -> str
+    (if (fx>= i k)
+      (pad4 (strbuf-to-str sb))
+      (let* ((fl (if (fx< (fx+ i 1) k) 34 2))
+             ((sb !strbuf) (push-be16 sb fl))
+             ((sb !strbuf) (push-be16 sb target))
+             ((sb !strbuf) (strbuf-push-byte! sb 0))
+             ((sb !strbuf) (strbuf-push-byte! sb 0)))
+        (dag-comp-loop (fx+ i 1) k target sb))))
+
+  ;; Builds compound glyph record with k references to target.
+  (def- make-dag-comp ((k i64) (target i64)) -> str
+    (let* (((sb !strbuf) (strbuf-new (fx+ 16 (fx* k 6))))
+           ((sb !strbuf) (push-be16 sb 65535))
+           ((sb !strbuf) (push-be16 sb 0)) ((sb !strbuf) (push-be16 sb 0))
+           ((sb !strbuf) (push-be16 sb 100)) ((sb !strbuf) (push-be16 sb 100)))
+      (dag-comp-loop 0 k target sb)))
+
+  ;; Packs glyphs 0..ng-1 (glyphs 1..d compound with k refs to i+1, glyph d+1 simple triangle) into (glyf . loca).
+  (def- dag-glyf-loop ((i i64) (ng i64) (k i64) (d i64) (tri str) (gsb !strbuf) (lsb !strbuf)) -> (pair str str)
+    (if (fx>= i ng)
+      (let (((lsb !strbuf) (push-be32 lsb (strbuf-len gsb))))
+        (cons (strbuf-to-str gsb) (strbuf-to-str lsb)))
+      (let* (((lsb !strbuf) (push-be32 lsb (strbuf-len gsb)))
+             (chunk (cond ((fx= i 0) "") ((fx<= i d) (make-dag-comp k (fx+ i 1))) (t tri)))
+             ((gsb !strbuf) (strbuf-push-str! gsb chunk)))
+        (dag-glyf-loop (fx+ i 1) ng k d tri gsb lsb))))
+
+  ;; Builds an hmtx table of ng glyphs with advance 600.
+  (def dag-hmtx-loop ((i i64) (ng i64) (sb !strbuf)) -> str
+    (if (fx>= i ng)
+      (strbuf-to-str sb)
+      (dag-hmtx-loop (fx+ i 1) ng (push-be16 (push-be16 sb 600) 0))))
+
+  ;; Builds a hostile compound-glyph DAG TTF (k fan-out, depth d) that expands to k^d triangles without a total budget.
+  (def build-dag-ttf ((k i64) (d i64)) -> str
+    (let* ((ng (fx+ d 2))
+           (tri (let* (((sb !strbuf) (strbuf-new 32))
+                       ((sb !strbuf) (push-be16 sb 1))
+                       ((sb !strbuf) (push-be16 sb 0)) ((sb !strbuf) (push-be16 sb 0))
+                       ((sb !strbuf) (push-be16 sb 100)) ((sb !strbuf) (push-be16 sb 100))
+                       ((sb !strbuf) (push-be16 sb 2)) ((sb !strbuf) (push-be16 sb 0))
+                       ((sb !strbuf) (strbuf-push-byte! sb 55)) ((sb !strbuf) (strbuf-push-byte! sb 55))
+                       ((sb !strbuf) (strbuf-push-byte! sb 55)) ((sb !strbuf) (strbuf-push-byte! sb 0))
+                       ((sb !strbuf) (strbuf-push-byte! sb 100)) ((sb !strbuf) (strbuf-push-byte! sb 0))
+                       ((sb !strbuf) (strbuf-push-byte! sb 0)) ((sb !strbuf) (strbuf-push-byte! sb 0))
+                       ((sb !strbuf) (strbuf-push-byte! sb 100)))
+                  (pad4 (strbuf-to-str sb))))
+           (gl (dag-glyf-loop 0 ng k d tri (strbuf-new 4096) (strbuf-new 128)))
+           (maxp (strbuf-to-str (push-be16 (push-be32 (strbuf-new 8) 65536) ng))))
+      (build-sfnt (list (cons "cmap" (valid-cmap)) (cons "glyf" (car gl))
+                        (cons "head" (valid-head 1)) (cons "hhea" (valid-hhea ng))
+                        (cons "hmtx" (dag-hmtx-loop 0 ng (strbuf-new (fx* ng 4))))
+                        (cons "loca" (cdr gl)) (cons "maxp" maxp))))))

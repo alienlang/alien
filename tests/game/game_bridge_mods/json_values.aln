@@ -1,0 +1,53 @@
+;;; JSON literal values, reference normalization and collection builders.
+
+(module game_bridge_mods.json_values
+  (export jt jf jn jmap jvec jlist slist-vec ref-v j1 map-ops-to-vecs seq-blocks-to-vec)
+  (import sjson :as j)
+
+  ;; JSON literal helpers.
+  (def jt () -> any (j/json-true))
+
+  ;; Return the JSON false literal.
+  (def jf () -> any (j/json-false))
+
+  ;; Return the JSON null literal.
+  (def jn () -> any (j/json-null))
+
+  ;; Build an object from key-value pairs.
+  (def jmap ((ps (list any))) -> (map str any) (jmap-loop ps (map)))
+
+  ;; Create an empty JSON array.
+  (def jvec () -> (vec any) (vec))
+
+  ;; Make a JSON array from the given elements.
+  (def jlist ((xs (list any))) -> (vec any) (jlist-loop xs (vec)))
+
+  ;; Make a JSON array of strings.
+  (def slist-vec ((xs (list str))) -> (vec any) (slist-vec-loop xs (vec)))
+
+  ;; Convert string list to JSON vector.
+  (def- slist-vec-loop ((xs (list str)) (acc (vec any))) -> (vec any)
+    (if (null xs) acc (slist-vec-loop (cdr xs) (vec-push acc (car xs)))))
+
+  ;; Build a JSON object map from a flat list of (key . val) pairs.
+  (def- jmap-loop ((ps (list any)) (acc (map str any))) -> (map str any)
+    (if (null ps) acc (jmap-loop (cdr ps) (put acc (str (car (car ps))) (cdr (car ps))))))
+
+  ;; Build a JSON array vector from a list of elements.
+  (def- jlist-loop ((xs (list any)) (acc (vec any))) -> (vec any)
+    (if (null xs) acc (jlist-loop (cdr xs) (vec-push acc (car xs)))))
+
+  ;; Convert a path list or scalar ref to a JSON-encodable value.
+  (def ref-v ((x any)) -> any (if (pairp x) (jlist x) x))
+
+  ;; Single-key JSON tag helper.
+  (def j1 ((k str) (v any)) -> (map str any) (put (map) k v))
+
+  ;; Convert (name . steps-list) pairs to (name . steps-vec) pairs.
+  (def map-ops-to-vecs ((ps (list any)) (acc (list any))) -> (list any)
+    (if (null ps) (reverse acc)
+      (map-ops-to-vecs (cdr ps) (cons (cons (str (car (car ps))) (jlist (cdr (car ps)))) acc))))
+
+  ;; Convert list of step-lists to JSON vector of step-vectors.
+  (def seq-blocks-to-vec ((xs (list any)) (acc (vec any))) -> (vec any)
+    (if (null xs) acc (seq-blocks-to-vec (cdr xs) (vec-push acc (jlist (car xs)))))))

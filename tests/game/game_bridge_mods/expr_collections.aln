@@ -1,0 +1,52 @@
+;;; Collection, buffer and function expressions for the game bridge.
+
+(module game_bridge_mods.expr_collections
+  (export jtohex jbufeq jspread jslice jinc jsw jmap-arr jfilter jfind jsome jobj jbind jfn jafn jraw)
+  (import game_bridge_mods.json_values :only (j1 jlist ref-v slist-vec))
+
+  ;; Format a value in hexadecimal.
+  (def jtohex ((a any)) -> (map str any) (j1 "$toHex" a))
+
+  ;; Compare two byte buffers for equality.
+  (def jbufeq ((a any) (b any)) -> (map str any) (j1 "$bufEq" (vec a b)))
+
+  ;; Merge enumerable entries from the given values into one object.
+  (def jspread ((xs (list any))) -> (map str any) (j1 "$spread" (jlist xs)))
+
+  ;; Slice a value between the given indexes.
+  (def jslice ((a any) (s-idx any) (e-idx any)) -> (map str any) (j1 "$slice" (vec a s-idx e-idx)))
+
+  ;; Test whether a value includes an element.
+  (def jinc ((a any) (b any)) -> (map str any) (j1 "$includes" (vec a b)))
+
+  ;; Test whether text starts with a prefix.
+  (def jsw ((a any) (b any)) -> (map str any) (j1 "$startsWith" (vec a b)))
+
+  ;; Evaluate an expression for each array element.
+  (def jmap-arr ((arr any) (vn str) (body any)) -> (map str any) (j1 "$map" (vec arr vn body)))
+
+  ;; Keep array elements that meet a predicate.
+  (def jfilter ((arr any) (vn str) (pred any)) -> (map str any) (j1 "$filter" (vec arr vn pred)))
+
+  ;; Find the first array element that meets a predicate.
+  (def jfind ((arr any) (vn str) (pred any)) -> (map str any) (j1 "$find" (vec arr vn pred)))
+
+  ;; Test whether any array element meets a predicate.
+  (def jsome ((arr any) (vn str) (pred any)) -> (map str any) (j1 "$some" (vec arr vn pred)))
+
+  ;; Build an object expression from key-value pairs.
+  (def jobj ((kvs (list any))) -> (map str any) (j1 "$obj" (jlist kvs)))
+
+  ;; Bind a method reference to its receiver.
+  (def jbind ((ref any)) -> (map str any) (j1 "$bind" (ref-v ref)))
+
+  ;; Build a synchronous function with steps and a return expression.
+  (def jfn ((args (list str)) (body (list any)) (ret any)) -> (map str any)
+    (j1 "$fn" (vec (slist-vec args) (jlist body) ret)))
+
+  ;; Build an async function with steps and a return expression.
+  (def jafn ((args (list str)) (body (list any)) (ret any)) -> (map str any)
+    (j1 "$afn" (vec (slist-vec args) (jlist body) ret)))
+
+  ;; Pass a literal value without expression evaluation.
+  (def jraw ((v any)) -> (map str any) (j1 "$raw" v)))

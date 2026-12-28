@@ -1,0 +1,73 @@
+;;; SFNT packing and minimal head, hhea and cmap fixture tables.
+
+(module raster_hostile.fixtures_mods.sfnt_tables
+  (export build-sfnt valid-head valid-head-upem valid-hhea valid-cmap)
+  (import media_stdlib_helpers :only (pad4 push-be16 push-be16s push-be32))
+
+  ;; Packs SFNT table records.
+  (def- pack-recs ((tabs (list (pair str str))) (off i64) (sb !strbuf)) -> !strbuf
+    (if (null tabs) sb
+      (let* ((tlen (len (cdr (car tabs))))
+             (plen (len (pad4 (cdr (car tabs)))))
+             ((sb !strbuf) (strbuf-push-str! sb (car (car tabs))))
+             ((sb !strbuf) (push-be32 sb 0))
+             ((sb !strbuf) (push-be32 sb off))
+             ((sb !strbuf) (push-be32 sb tlen)))
+        (pack-recs (cdr tabs) (fx+ off plen) sb))))
+
+  ;; Packs SFNT table payloads.
+  (def- pack-bodies ((tabs (list (pair str str))) (sb !strbuf)) -> str
+    (if (null tabs) (strbuf-to-str sb) (pack-bodies (cdr tabs) (strbuf-push-str! sb (pad4 (cdr (car tabs)))))))
+
+  ;; Assembles an SFNT font binary from named table payloads.
+  (def build-sfnt ((tabs (list (pair str str)))) -> str
+    (let* ((nt (length tabs))
+           (off (fx+ 12 (fxshl nt 4)))
+           ((sb !strbuf) (strbuf-new 512))
+           ((sb !strbuf) (push-be32 sb 65536))
+           ((sb !strbuf) (push-be16 sb nt))
+           ((sb !strbuf) (push-be16 sb 128)) ((sb !strbuf) (push-be16 sb 3)) ((sb !strbuf) (push-be16 sb 0))
+           ((sb !strbuf) (pack-recs tabs off sb)))
+      (pack-bodies tabs sb)))
+
+  ;; Minimal valid head table (loca-fmt 0 or 1, unitsPerEm 1000).
+  (def valid-head ((lfmt i64)) -> str (valid-head-upem lfmt 1000))
+
+  ;; Minimal valid head table with loca-fmt lfmt and unitsPerEm upem.
+  (def valid-head-upem ((lfmt i64) (upem i64)) -> str
+    (let* (((sb !strbuf) (strbuf-new 56))
+           ((sb !strbuf) (push-be32 sb 65536)) ((sb !strbuf) (push-be32 sb 65536))
+           ((sb !strbuf) (push-be32 sb 0)) ((sb !strbuf) (push-be32 sb 1594834165))
+           ((sb !strbuf) (push-be16 sb 0)) ((sb !strbuf) (push-be16 sb upem))
+           ((sb !strbuf) (push-be32 sb 0)) ((sb !strbuf) (push-be32 sb 0))
+           ((sb !strbuf) (push-be32 sb 0)) ((sb !strbuf) (push-be32 sb 0))
+           ((sb !strbuf) (push-be16 sb 0)) ((sb !strbuf) (push-be16 sb 65336))
+           ((sb !strbuf) (push-be16 sb 800)) ((sb !strbuf) (push-be16 sb 800))
+           ((sb !strbuf) (push-be16 sb 0)) ((sb !strbuf) (push-be16 sb 8))
+           ((sb !strbuf) (push-be16 sb 2)) ((sb !strbuf) (push-be16 sb lfmt)) ((sb !strbuf) (push-be16 sb 0)))
+      (pad4 (strbuf-to-str sb))))
+
+  ;; Minimal valid hhea table for nhm metrics.
+  (def valid-hhea ((nhm i64)) -> str
+    (let* (((sb !strbuf) (strbuf-new 36))
+           ((sb !strbuf) (push-be32 sb 65536))
+           ((sb !strbuf) (push-be16 sb 800)) ((sb !strbuf) (push-be16 sb 65336))
+           ((sb !strbuf) (push-be16 sb 100)) ((sb !strbuf) (push-be16 sb 700))
+           ((sb !strbuf) (push-be32 sb 0)) ((sb !strbuf) (push-be32 sb 0))
+           ((sb !strbuf) (push-be32 sb 0)) ((sb !strbuf) (push-be32 sb 0))
+           ((sb !strbuf) (push-be32 sb 0)) ((sb !strbuf) (push-be16 sb 0)) ((sb !strbuf) (push-be16 sb nhm)))
+      (strbuf-to-str sb)))
+
+  ;; Minimal valid cmap Format 4 mapping 'A'->1, 'B'->2.
+  (def valid-cmap () -> str
+    (let* (((sb !strbuf) (strbuf-new 64))
+           ((sb !strbuf) (push-be16 sb 0)) ((sb !strbuf) (push-be16 sb 1))
+           ((sb !strbuf) (push-be16 sb 3)) ((sb !strbuf) (push-be16 sb 1)) ((sb !strbuf) (push-be32 sb 12))
+           ((sb !strbuf) (push-be16 sb 4)) ((sb !strbuf) (push-be16 sb 40)) ((sb !strbuf) (push-be16 sb 0))
+           ((sb !strbuf) (push-be16 sb 6)) ((sb !strbuf) (push-be16 sb 4)) ((sb !strbuf) (push-be16 sb 1))
+           ((sb !strbuf) (push-be16 sb 2))
+           ((sb !strbuf) (push-be16s sb (list 65 66 65535))) ((sb !strbuf) (push-be16 sb 0))
+           ((sb !strbuf) (push-be16s sb (list 65 66 65535)))
+           ((sb !strbuf) (push-be16s sb (list -64 -64 1)))
+           ((sb !strbuf) (push-be16s sb (list 0 0 0))))
+      (pad4 (strbuf-to-str sb)))))

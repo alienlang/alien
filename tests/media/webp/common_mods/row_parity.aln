@@ -1,0 +1,74 @@
+;;; Compare streamed WebP thumbnail rows with whole-picture decoding.
+
+(module common_mods.row_parity
+  (export by-rows wide-lim wide-plim bytes-of whole same-size same)
+  (import result :as res)
+  (import image :as img)
+  (import image_codec :as c)
+  (import media_frame :as mf)
+  (import media_image :as mi)
+  (import media_resize :as mr)
+  (import row_sample :as rs)
+  (import webp :as webp)
+  (import webp_huffman :as wh)
+  (import webp_rows :as wr)
+  (import webp_vp8_decode :as vd)
+  (import common_mods.thumbnail_checks :only (check unwrap))
+
+  ;; Return the larger of two fixture dimensions.
+  (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Rows against the whole picture
+  ;; ---------------------------------------------------------------------------
+  ;; Offset of the first chunk tag from p on, or 0.
+  (def- find-chunk ((s str) (tag str) (p i64)) -> i64
+    (cond ((fx> (fx+ p 8) (len s)) 0) ((string-eq-at s p tag) p)
+          (t (let ((n (bytes-u32-at s (fx+ p 4)))) (find-chunk s tag (fx+ (fx+ p 8) (fx+ n (fxand n 1))))))))
+
+  ;; Decodes s by rows into a tw x th thumbnail turned by ori.
+  (def by-rows ((s str) (w i64) (h i64) (tw i64) (th i64) (ori i64)) -> (res/Result u8-vec str)
+    (let* ((v (find-chunk s "VP8 " 12)) (l (find-chunk s "VP8L" 12)) (a (find-chunk s "ALPH" 12)) (none (u8-vec-make 0 0)) (big 1000000000000)
+           (e (fx+ (fx+ v 8) (bytes-u32-at s (fx+ v 4)))))
+      (cond
+        ((fx> l 0) (wr/vp8l-rows-thumb (wh/make-bitinput s (fxshl (fx+ (fx+ l 8) (bytes-u32-at s (fx+ l 4))) 3)) (fxshl (fx+ l 13) 3) w h -1
+                                        (rs/row-sample-plan w h tw th ori 0 4 4) 8388608 big))
+        ((fx= a 0) (vd/vp8-rows-thumb s (fx+ v 8) e (rs/row-sample-plan w h tw th ori 0 3 4) none))
+        (t (match (wr/alph-rows-thumb s (fx+ a 8) (fx+ (fx+ a 8) (bytes-u32-at s (fx+ a 4))) w h (rs/row-sample-plan w h tw th ori 3 4 1) 8388608 big)
+             ((res/Err x) (res/Err x))
+             ((res/Ok al) (vd/vp8-rows-thumb s (fx+ v 8) e (rs/row-sample-plan w h tw th ori 0 3 4) al)))))))
+
+  ;; Allow fixture frames up to 32768 per dimension.
+  (def wide-lim () -> mf/FrameLimits (mf/frame-limits 32768 32768 67108864 268435456))
+
+  ;; Set generous pipeline limits for the reference resize.
+  (def wide-plim () -> mf/PipelineLimits (mf/pipeline-limits 1073741824 100000000000))
+
+  ;; Return the first plane of a decoded frame.
+  (def bytes-of ((f mf/Frame)) -> u8-vec (mf/frame-buffer f 0))
+
+  ;; Decodes the whole picture.
+  (def whole ((s str)) -> (res/Result img/Image str)
+    (webp/webp-decode-opts s (c/codec-limits-webp 16384 16384 33554432 268435456 268435456 4096 524288)))
+
+  ;; Compares one size.
+  (def same-size ((msg str) (s str) (im img/Image) (f mf/Frame) (ori i64) (tw i64) (th i64)) -> i64 (!io)
+    (let ((want (if (and (fx= (mf/frame-width f) tw) (fx= (mf/frame-height f) th)) f
+                  (unwrap (mr/resize-frame f tw th (mr/ResizeBilinear) (wide-lim) (wide-plim)) "resize"))))
+      (check (equal (unwrap (by-rows s (img/image-width im) (img/image-height im) tw th ori) msg) (bytes-of want))
+             (cat msg " orientation " (str ori) " to " (str tw) "x" (str th)))))
+
+  ;; Compares orientations ori..8 at the full size, a third, 7/9 by 1/5, 2/3 and one pixel.
+  (def- same-all ((msg str) (s str) (im img/Image) (ori i64)) -> i64 (!io)
+    (if (fx> ori 8) 0
+      (let* ((f (unwrap (mf/frame-orient (unwrap (mi/image-to-frame im (wide-lim)) "frame") ori (wide-lim) (wide-plim)) "orient"))
+             (w (mf/frame-width f)) (h (mf/frame-height f)))
+        (same-size msg s im f ori w h)
+        (same-size msg s im f ori (imax 1 (fx/ w 3)) (imax 1 (fx/ h 3)))
+        (same-size msg s im f ori (imax 1 (fx/ (fx* w 7) 9)) (imax 1 (fx/ h 5)))
+        (same-size msg s im f ori (imax 1 (fx/ (fx* w 2) 3)) (imax 1 (fx/ (fx* h 2) 3)))
+        (same-size msg s im f ori 1 1)
+        (same-all msg s im (fx+ ori 1)))))
+
+  ;; Compare row and full decodes at all fixture orientations and sizes.
+  (def same ((msg str) (s str)) -> i64 (!io) (same-all msg s (unwrap (whole s) msg) 1)))

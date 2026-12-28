@@ -1,0 +1,98 @@
+;;; Arithmetic, comparison, logic and introspection expressions for the game bridge.
+
+(module game_bridge_mods.expr_ops
+  (export jcat jadd jsub jmul jdiv jeq jne jlt jle jgt jge jand jor jnot jcond jtypeof jin jinstof jisnull jlen jkeys jentries jmod jbitor jbitand jbitxor jshl jshr jushr jfloor jisfin)
+  (import game_bridge_mods.json_values :only (j1 jlist))
+
+  ;; Concatenate a list of values as text.
+  (def jcat ((xs (list any))) -> (map str any) (j1 "$cat" (jlist xs)))
+
+  ;; Add two values.
+  (def jadd ((a any) (b any)) -> (map str any) (j1 "$add" (vec a b)))
+
+  ;; Subtract the second value from the first.
+  (def jsub ((a any) (b any)) -> (map str any) (j1 "$sub" (vec a b)))
+
+  ;; Multiply two values.
+  (def jmul ((a any) (b any)) -> (map str any) (j1 "$mul" (vec a b)))
+
+  ;; Divide the first value by the second.
+  (def jdiv ((a any) (b any)) -> (map str any) (j1 "$div" (vec a b)))
+
+  ;; Test strict equality.
+  (def jeq ((a any) (b any)) -> (map str any) (j1 "$eq" (vec a b)))
+
+  ;; Test strict inequality.
+  (def jne ((a any) (b any)) -> (map str any) (j1 "$ne" (vec a b)))
+
+  ;; Test whether the first value is less than the second.
+  (def jlt ((a any) (b any)) -> (map str any) (j1 "$lt" (vec a b)))
+
+  ;; Test less than or equal.
+  (def jle ((a any) (b any)) -> (map str any) (j1 "$le" (vec a b)))
+
+  ;; Test greater than.
+  (def jgt ((a any) (b any)) -> (map str any) (j1 "$gt" (vec a b)))
+
+  ;; Test greater than or equal.
+  (def jge ((a any) (b any)) -> (map str any) (j1 "$ge" (vec a b)))
+
+  ;; Build a short-circuit conjunction.
+  (def jand ((xs (list any))) -> (map str any) (j1 "$and" (jlist xs)))
+
+  ;; Build a short-circuit disjunction.
+  (def jor ((xs (list any))) -> (map str any) (j1 "$or" (jlist xs)))
+
+  ;; Negate a condition.
+  (def jnot ((a any)) -> (map str any) (j1 "$not" a))
+
+  ;; Choose between two expressions using a condition.
+  (def jcond ((c any) (a any) (b any)) -> (map str any) (j1 "$cond" (vec c a b)))
+
+  ;; Get the JavaScript type of a value.
+  (def jtypeof ((a any)) -> (map str any) (j1 "$typeof" a))
+
+  ;; Test for a property in an object.
+  (def jin ((k any) (o any)) -> (map str any) (j1 "$in" (vec k o)))
+
+  ;; Test whether a value is an instance of a class.
+  (def jinstof ((a any) (cls any)) -> (map str any) (j1 "$instof" (vec a cls)))
+
+  ;; Test for the JavaScript null value.
+  (def jisnull ((a any)) -> (map str any) (j1 "$isNull" a))
+
+  ;; Get the length of a value.
+  (def jlen ((a any)) -> (map str any) (j1 "$len" a))
+
+  ;; Get the own enumerable keys of an object.
+  (def jkeys ((a any)) -> (map str any) (j1 "$keys" a))
+
+  ;; Get the own enumerable key-value pairs of an object.
+  (def jentries ((a any)) -> (map str any) (j1 "$entries" a))
+
+  ;; Get the remainder after division.
+  (def jmod ((a any) (b any)) -> (map str any) (j1 "$mod" (vec a b)))
+
+  ;; Compute bitwise OR.
+  (def jbitor ((a any) (b any)) -> (map str any) (j1 "$bitor" (vec a b)))
+
+  ;; Compute bitwise AND.
+  (def jbitand ((a any) (b any)) -> (map str any) (j1 "$bitand" (vec a b)))
+
+  ;; Compute bitwise XOR.
+  (def jbitxor ((a any) (b any)) -> (map str any) (j1 "$bitxor" (vec a b)))
+
+  ;; Shift left.
+  (def jshl ((a any) (b any)) -> (map str any) (j1 "$shl" (vec a b)))
+
+  ;; Shift right with sign extension.
+  (def jshr ((a any) (b any)) -> (map str any) (j1 "$shr" (vec a b)))
+
+  ;; Shift right with zero fill.
+  (def jushr ((a any) (b any)) -> (map str any) (j1 "$ushr" (vec a b)))
+
+  ;; Round down to an integer.
+  (def jfloor ((a any)) -> (map str any) (j1 "$floor" a))
+
+  ;; Test whether a number is finite.
+  (def jisfin ((a any)) -> (map str any) (j1 "$isFin" a)))

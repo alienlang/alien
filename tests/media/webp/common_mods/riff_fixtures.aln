@@ -1,0 +1,23 @@
+;;; RIFF container chunks and constant-colour WebP fixtures.
+
+(module common_mods.riff_fixtures
+  (export chunk riff vp8x exif plain)
+  (import common_mods.vp8l_stream :only (bits bits-str one-colour))
+
+  ;; One RIFF chunk with its padding, and a WebP file of chunks.
+  (def chunk ((tag str) (p str)) -> str (cat tag (bytes-u32 (len p)) p (if (fx= (fxand (len p) 1) 1) (bytes-byte 0) "")))
+
+  ;; Wrap serialized chunks in a WebP RIFF container.
+  (def riff ((p str)) -> str (cat "RIFF" (bytes-u32 (fx+ 4 (len p))) "WEBP" p))
+
+  ;; A VP8X chunk with flags fl for a w x h canvas.
+  (def vp8x ((fl i64) (w i64) (h i64)) -> str
+    (chunk "VP8X" (cat (bytes-u32 fl) (sub (bytes-u32 (fx- w 1)) 0 3) (sub (bytes-u32 (fx- h 1)) 0 3))))
+
+  ;; An EXIF chunk with orientation ori.
+  (def exif ((ori i64)) -> str
+    (chunk "EXIF" (cat "II" (sub (bytes-u32 42) 0 2) (bytes-u32 8) (sub (bytes-u32 1) 0 2) (sub (bytes-u32 274) 0 2) (sub (bytes-u32 3) 0 2)
+                       (bytes-u32 1) (bytes-u32 ori) (bytes-u32 0))))
+
+  ;; Build a constant-colour VP8L fixture with the supplied fields.
+  (def plain ((w i64) (h i64) (trs (list i64))) -> str (riff (chunk "VP8L" (bits-str (one-colour 77 3 200 (bits 0 3 trs)))))))

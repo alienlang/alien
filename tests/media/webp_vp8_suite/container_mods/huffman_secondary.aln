@@ -1,0 +1,42 @@
+;;; Huffman secondary prefix sizing at its exact LUT budget.
+
+(module webp_vp8_suite.container_mods.huffman_secondary
+  (export test-huff-mixed-secondary)
+  (import result :as res)
+  (import webp_huffman :as wh)
+  (import webp_bits_helpers :as bw)
+  (import webp_vp8.build :only (check))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Group 5: Stage-1 build-work, Stage-2 LUT-work, and LUT-memory-cap rejections
+  ;; ---------------------------------------------------------------------------
+  ;; Emits 1,023 length-10 codes followed by lengths 11, 12, 13 and 13.
+  (def- bw-mixed-secondary ((w bw/BitWr) (rem i64)) -> bw/BitWr
+    (if (fx= rem 0)
+      (bw/put (bw/put (bw/put (bw/put w 2 2) 1 2) 3 2) 3 2)
+      (bw-mixed-secondary (bw/put w 0 2) (fx- rem 1))))
+
+  ;; Checks that a secondary prefix shared by three lengths reserves room for its longest codes.
+  (def test-huff-mixed-secondary () -> i64 !io
+    (let* ((header (bw/put (bw/put (bw/make-bitwr nil 0 0) 0 1) 13 4))
+           ;; 17 code-length entries, with the last four (symbols 10..13) at length 2.
+           (cl (bw/put (bw/put header 0 39) 1170 12))
+           (tree (bw-mixed-secondary (bw/put cl 0 1) 1023))
+           (p (fx+ 57 (fx* 1027 2)))
+           (w (bw/put (bw/put (bw/put (bw/put tree 1023 11) 2047 12) 4095 13) 8191 13))
+           (raw (bw/finish w))
+           (in (wh/make-bitinput raw (fx+ p 49))))
+      (check
+        (and (match (wh/read-tree-budget in 0 1027 1031)
+               ((res/Err e) (equal e "webp: Huffman tables exceed memory limit"))
+               ((res/Ok _) nil))
+             (match (wh/read-tree-budget in 0 1027 1032)
+               ((res/Err _) nil)
+               ((res/Ok r)
+                (let ((h (wh/treebudgetres-huff r)))
+                  (and (fx= (wh/treebudgetres-next r) p) (fx= (wh/treebudgetres-rem r) 0)
+                       (fx= (wh/read-symbol in p h) (fxor (fxshl (fx+ p 11) 12) 1023))
+                       (fx= (wh/read-symbol in (fx+ p 11) h) (fxor (fxshl (fx+ p 23) 12) 1024))
+                       (fx= (wh/read-symbol in (fx+ p 23) h) (fxor (fxshl (fx+ p 36) 12) 1025))
+                       (fx= (wh/read-symbol in (fx+ p 36) h) (fxor (fxshl (fx+ p 49) 12) 1026)))))))
+        "mixed secondary Huffman prefix decodes exactly at its LUT budget"))))

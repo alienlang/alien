@@ -1,0 +1,53 @@
+;;; Synchronous calls, asynchronous calls and promise steps for the game bridge.
+
+(module game_bridge_mods.steps_calls
+  (export s-new s-try-new s-call s-call0 s-apply s-start s-try s-try-apply s-await s-try-await s-all s-defer s-resolve s-reject s-sleep s-flush)
+  (import game_bridge_mods.json_values :only (ref-v jlist))
+
+  ;; Invoke a constructor and bind its result.
+  (def s-new ((as str) (ctor any) (args (list any))) -> (vec any) (vec "new" as (ref-v ctor) (jlist args)))
+
+  ;; Capture the result or error of a constructor call.
+  (def s-try-new ((as str) (ctor any) (args (list any))) -> (vec any) (vec "try_new" as (ref-v ctor) (jlist args)))
+
+  ;; Invoke a function and bind its result.
+  (def s-call ((as str) (fn-ref any) (args (list any))) -> (vec any) (vec "call" as (ref-v fn-ref) (jlist args)))
+
+  ;; Invoke a function without binding its result.
+  (def s-call0 ((fn-ref any) (args (list any))) -> (vec any) (vec "call" "" (ref-v fn-ref) (jlist args)))
+
+  ;; Invoke a function with an evaluated argument list.
+  (def s-apply ((as str) (fn-ref any) (args-expr any)) -> (vec any) (vec "call" as (ref-v fn-ref) args-expr))
+
+  ;; Start a call without awaiting it.
+  (def s-start ((as str) (fn-ref any) (args (list any))) -> (vec any) (vec "start" as (ref-v fn-ref) (jlist args)))
+
+  ;; Capture the result or error of a function call.
+  (def s-try ((as str) (fn-ref any) (args (list any))) -> (vec any) (vec "try" as (ref-v fn-ref) (jlist args)))
+
+  ;; Capture a call result or error with evaluated arguments.
+  (def s-try-apply ((as str) (fn-ref any) (args-expr any)) -> (vec any) (vec "try" as (ref-v fn-ref) args-expr))
+
+  ;; Await an expression and bind the resolved value.
+  (def s-await ((as str) (expr any)) -> (vec any) (vec "await" as expr))
+
+  ;; Capture the resolved value or rejection.
+  (def s-try-await ((as str) (expr any)) -> (vec any) (vec "try_await" as expr))
+
+  ;; Await all the given expressions.
+  (def s-all ((as str) (exprs (list any))) -> (vec any) (vec "all" as (jlist exprs)))
+
+  ;; Create a deferred promise.
+  (def s-defer ((as str)) -> (vec any) (vec "defer" as))
+
+  ;; Resolve a deferred promise.
+  (def s-resolve ((ref any) (val-expr any)) -> (vec any) (vec "resolve" (ref-v ref) val-expr))
+
+  ;; Reject a deferred promise.
+  (def s-reject ((ref any) (val-expr any)) -> (vec any) (vec "reject" (ref-v ref) val-expr))
+
+  ;; Wait for the requested milliseconds.
+  (def s-sleep ((ms any)) -> (vec any) (vec "sleep" ms))
+
+  ;; Yield for the requested number of microtask turns.
+  (def s-flush ((n i64)) -> (vec any) (vec "flush" n)))

@@ -1,0 +1,53 @@
+;;; Import, file, binding, mutation and Wasm setup steps for the game bridge.
+
+(module game_bridge_mods.steps_state
+  (export s-imp s-impq s-read s-write s-let s-mut s-set s-def-prop s-del s-push s-inc s-xor s-wasm-mod s-wasm-inst s-wasm-mem s-mk)
+  (import game_bridge_mods.json_values :only (ref-v))
+
+  ;; Step constructors.
+  (def s-imp ((as str) (path-expr any)) -> (vec any) (vec "imp" as path-expr))
+
+  ;; Import a module with an extra query value.
+  (def s-impq ((as str) (path-expr any) (q any)) -> (vec any) (vec "imp" as path-expr q))
+
+  ;; Read a file in the given mode and bind the result.
+  (def s-read ((as str) (path-expr any) (mode str)) -> (vec any) (vec "read" as path-expr mode))
+
+  ;; Write evaluated data to a file.
+  (def s-write ((path-expr any) (data-expr any)) -> (vec any) (vec "write" path-expr data-expr))
+
+  ;; Bind an evaluated value.
+  (def s-let ((as str) (expr any)) -> (vec any) (vec "let" as expr))
+
+  ;; Create a mutable binding.
+  (def s-mut ((as str) (expr any)) -> (vec any) (vec "mut" as expr))
+
+  ;; Assign a property on a referenced object.
+  (def s-set ((target any) (prop any) (val-expr any)) -> (vec any) (vec "set" (ref-v target) prop val-expr))
+
+  ;; Define a property on a referenced object.
+  (def s-def-prop ((target any) (prop any) (val-expr any)) -> (vec any) (vec "def_prop" (ref-v target) prop val-expr))
+
+  ;; Delete a property on a referenced object.
+  (def s-del ((target any) (prop any)) -> (vec any) (vec "del" (ref-v target) prop))
+
+  ;; Append a value to a referenced array.
+  (def s-push ((arr-ref any) (val-expr any)) -> (vec any) (vec "push" (ref-v arr-ref) val-expr))
+
+  ;; Increment a binding by delta.
+  (def s-inc ((var-name str) (delta i64)) -> (vec any) (vec "inc" var-name delta))
+
+  ;; XOR a byte at an index and bind the resulting buffer.
+  (def s-xor ((as str) (buf-expr any) (idx i64) (mask i64)) -> (vec any) (vec "xor" as buf-expr idx mask))
+
+  ;; Compile a Wasm buffer into a module.
+  (def s-wasm-mod ((as str) (buf-expr any)) -> (vec any) (vec "wasm_mod" as buf-expr))
+
+  ;; Instantiate a Wasm module with imports.
+  (def s-wasm-inst ((as str) (buf-expr any) (imps any)) -> (vec any) (vec "wasm_inst" as buf-expr imps))
+
+  ;; Create Wasm memory with the given options.
+  (def s-wasm-mem ((as str) (opts any)) -> (vec any) (vec "wasm_mem" as opts))
+
+  ;; Build a named shim helper with the given options.
+  (def s-mk ((as str) (helper str) (opts any)) -> (vec any) (vec "mk" as helper opts)))

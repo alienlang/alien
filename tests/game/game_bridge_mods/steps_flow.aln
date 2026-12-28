@@ -1,0 +1,40 @@
+;;; Error, control flow and output steps for the game bridge.
+
+(module game_bridge_mods.steps_flow
+  (export s-throw s-throw-val s-if s-if2 s-each s-for s-while s-try-blk s-out s-out-merge s-outs)
+  (import game_bridge_mods.json_values :only (jlist jmap))
+
+  ;; Throw an error with the given message and name.
+  (def s-throw ((msg any) (ename str)) -> (vec any) (vec "throw" msg ename))
+
+  ;; Throw an evaluated value.
+  (def s-throw-val ((err-expr any)) -> (vec any) (vec "throw_val" err-expr))
+
+  ;; Run steps only when the condition is true.
+  (def s-if ((cond-expr any) (then-steps (list any))) -> (vec any) (vec "if" cond-expr (jlist then-steps)))
+
+  ;; Select one of two step lists using a condition.
+  (def s-if2 ((cond-expr any) (then-steps (list any)) (else-steps (list any))) -> (vec any)
+    (vec "if" cond-expr (jlist then-steps) (jlist else-steps)))
+
+  ;; Run steps for each list element.
+  (def s-each ((vn str) (list-expr any) (body (list any))) -> (vec any) (vec "each" vn list-expr (jlist body)))
+
+  ;; Run steps over an index range.
+  (def s-for ((vn str) (a any) (b any) (body (list any))) -> (vec any) (vec "for" vn a b (jlist body)))
+
+  ;; Repeat steps while the condition holds.
+  (def s-while ((cond-expr any) (body (list any))) -> (vec any) (vec "while" cond-expr (jlist body)))
+
+  ;; Run try, catch and finally steps.
+  (def s-try-blk ((body (list any)) (cvar str) (catch-s (list any)) (fin-s (list any))) -> (vec any)
+    (vec "try_block" (jlist body) cvar (jlist catch-s) (jlist fin-s)))
+
+  ;; Set a key in the bridge output.
+  (def s-out ((key any) (val-expr any)) -> (vec any) (vec "out" key val-expr))
+
+  ;; Merge an object expression into the bridge output.
+  (def s-out-merge ((obj-expr any)) -> (vec any) (vec "out_merge" obj-expr))
+
+  ;; Merge key-value pairs into the bridge output.
+  (def s-outs ((ps (list any))) -> (vec any) (vec "out_merge" (jmap ps))))
