@@ -124,7 +124,48 @@
     (umbi-check (and (eq (at a 0) 'err) (= (len a) 5) (eq (at b 0) 'err) (= (len b) 5)
                      (= (at (at bundle 2) 5) 0)) "capability denial was cached or bypassed")))
 
-;; Exercise two and three batches, exact bytes, hygiene, warm fuel/OOM enforcement and descriptor authentication.
+;; Expand `forms` the way the in-process compiler does.
+(def- umbi-wave (forms) (!jit !try)
+  (xa-umac-run-pass-try-mpm forms 1 0 nil (xa-umac-total-fuel) nil nil nil))
+
+;; The in-process compiler guards host-side steps with `xa-try` but must seal and run a sandbox wave outside it. A
+;; caller's own `xa-try` around the whole expansion is still refused, and the refusal must not poison the next wave.
+(def- umbi-in-process () (!jit !try)
+  (let* ((forms (umbi-forms 2))
+         (a (umbi-wave forms))
+         (_a (umbi-check (car a) (cat "in-process sandbox wave failed: " (str (cdr a)))))
+         (want (xa-umac-run-pass-core forms 1 0 nil nil (xa-umac-total-fuel) nil nil nil))
+         (_eq (umbi-check (equal (car (cdr a)) (car (cdr want))) "in-process expansion differs from the plain compiler"))
+         (nested (xa-try (lambda () (umbi-wave forms))))
+         (_n (umbi-check (equal nested #(err "xa-jit-sandbox cannot be nested inside a sandbox or xa-try"))
+               (cat "nested sandbox was not refused: " (format-sexp nested))))
+         (again (umbi-wave forms))
+         (bad (umbi-wave '((defmacro m (__xam_x) __xam_x) (def f () (m 1))))))
+    (umbi-check (equal a again) "refused nested wave changed the next expansion")
+    (umbi-check (and (null (car bad)) (stringp (cdr bad))) "host-side planning error escaped its guard")))
+
+;; Expand one wave with the direct host walker only: the expansion map, or nil when it needs the sandbox.
+(def- umbi-host (forms) (!jit !try)
+  (let* ((pi (cdr (xa-umac-plan-pass-lazy forms nil nil)))
+         (fast (xa-umac-fast-exec-wave (nth 0 pi) (nth 1 pi) (nth 3 pi) (nth 12 pi) 1 (nth 5 pi) (nth 9 pi) (nth 10 pi)
+                 (nth 4 pi) (nth 13 pi) (nth 11 pi) nil (xa-umac-total-fuel))))
+    (if (null fast) nil (nth 0 fast))))
+
+;; `nth` past the end of a list is nil in the runtime, so the host walker must expand such macros without the sandbox.
+(def- umbi-nth-end () (!jit !try)
+  (let* ((forms '((defmacro lbl (b) (let ((l (nth 2 b)) (far (nth 9 b))) `(list ,(car b) ,(if l `(cat ,l "!") far))))
+                  (def f () (lbl (1 2)))
+                  (def g () (lbl (1 2 "x")))
+                  (def h () (lbl (1)))))
+         (plan (cdr (xa-umac-plan-pass forms)))
+         (sb (xa-umac-exec-batches (nth 0 plan) (nth 2 plan) 1 0 nil t 512 (xa-umac-total-fuel) (nth 3 plan) nil))
+         (host (umbi-host forms)))
+    (umbi-check (car sb) "nth past the end failed in the sandbox")
+    (umbi-check (not (null host)) "nth past the end left the host walker")
+    (umbi-check (equal host (nth 0 (cdr sb))) "nth past the end differs between the host walker and the sandbox")))
+
+;; Exercise two and three batches, exact bytes, hygiene, warm fuel/OOM enforcement, descriptor authentication,
+;; in-process waves and host `nth` parity.
 (def umac-batch-image-selftest () (!jit !io !fs !try)
-  (let ((_a (umbi-case 520)) (_b (umbi-case 1100)) (_c (umbi-limits)) (_d (umbi-isolation)))
-    (print "[PASS] macro image reuse: 520/1100 defs, exact ELFs, hygiene, fuel, memory and isolation") 0))
+  (let ((_a (umbi-case 520)) (_b (umbi-case 1100)) (_c (umbi-limits)) (_d (umbi-isolation)) (_e (umbi-in-process)) (_f (umbi-nth-end)))
+    (print "[PASS] macro image reuse: 520/1100 defs, exact ELFs, hygiene, fuel, memory, isolation, in-process waves and host nth") 0))

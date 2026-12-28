@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k
+;; The vector literal in `vinc` sends its wave to the macro sandbox. The in-process compiler guards the host-side steps
+;; of that wave with xa-try, so it must probe and enter the sandbox outside the guard. A program that nests
+;; xa-jit-sandbox inside xa-try itself is still refused.
+(defmacro vinc (x) (let ((v #(1))) `(let ((tmp# ,x)) (+ tmp# ,(at v 0)))))
+;; Two-element binding with an absent third element: nth past the end of a list is nil.
+(defmacro lbl (b) (let ((l (nth 2 b))) `(cat ,(car b) ,(if l l "-"))))
+;; Both macros expand in one unit.
+(def f (x) (cat (str (vinc (vinc x))) (cat (lbl ("a" 1)) (lbl ("b" 2 "c")))))
+(def main () (!jit !try)
+  (let ((r (xa-try (lambda () (xa-jit-sandbox '((def g () 1)) "g" nil "none" 65536 10000)))))
+    (list (f 40) (at r 0) (at r 1))))

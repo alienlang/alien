@@ -55,6 +55,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   (falling back to normalized IR on near/far layout changes) with zero extra scans on non-cached JIT links. Sandbox
   mappings, heap, initialization, isolation and fuel limits remain fresh. Wired 520/1100-definition and user-hook
   immutability regressions cover exact expansion, hygiene, fuel, ELF bytes, relocation and denial.
+  - In-process builds (JIT, daemon, module cache) again expand macros that need the sandbox. Sealing the image probed the
+    sandbox inside the compiler's own `xa-try`, so these builds failed with `xa-jit-sandbox cannot be nested inside a
+    sandbox or xa-try`. Real nesting is still refused.
+  - A macro that reads past the end of a list with `nth` gets `nil` in the direct host walker too, as at run time, and no
+    longer needs a sandbox image. The audio kernel example and two audio tests go from 2 images to 0 with the same bytes.
 - **Open-FD permissions (`fd-fchmod`) and opt-in process-group subprocess lifecycle (`proc-spawn-pgrp`, `proc-kill-pgrp`):**
   Added `(fd-fchmod fd mode) -> i64 !fs` for TOCTOU-free permission updates on already-open descriptors (`-EBADF`/`-EINVAL`
   range validation, `EINTR` retry, `-ENOSYS` on Win64, compile-time rejection on Wasm), plus POSIX opt-in process-group spawning `(proc-spawn-pgrp argv)`

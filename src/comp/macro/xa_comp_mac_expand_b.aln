@@ -1611,10 +1611,12 @@
               nil
               (xa-fev-eval (nth 3 mspec) (cons (if use-m (map-len menv) ninit) menv) fn-map (fx- fuel ninit) (fx- mem mb) 0 nil))))))))
 
-;; Safe `nth` charging fuel per step; returns `(list t val rem-fuel rem-mem)` or `nil`.
+;; Safe `nth` charging fuel per step (`nil` past the end of a list, as in `rt_b_nth`); returns
+;; `(list t val rem-fuel rem-mem)` or `nil`.
 (def- xa-fev-safe-nth (i xs fuel mem)
   (cond
-    ((or (fx<= fuel 0) (fx< i 0) (not (pairp xs))) nil)
+    ((or (fx<= fuel 0) (fx< i 0) (not (or (null xs) (pairp xs)))) nil)
+    ((null xs) (list t nil (fx- fuel 1) mem))
     ((fx= i 0) (list t (car xs) (fx- fuel 1) mem))
     (t (xa-fev-safe-nth (fx- i 1) (cdr xs) (fx- fuel 1) mem))))
 
