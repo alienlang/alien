@@ -1,0 +1,73 @@
+#!/usr/bin/env alien-run
+;;; CLI regression for the emitter-only size gate, without a GPU or a legacy build.
+;;; Run from the repo root: build/alien-run --lib-dir lib tests/tools/check_ml_rt_size_test.aln
+(import sh :as sh)
+(import str :as s)
+
+;; Creates an exact-length sparse fixture without allocating its contents.
+(def- sized-file ((path str) (size i64)) -> bool !fs
+  (let ((fd (fd-open path 6 384)))
+    (if (fx< fd 0)
+      (error (cat "cannot create fixture: " path))
+      (let* ((sized (fd-ftruncate fd size)) (closed (fd-close fd)))
+        (if (and (fx= sized 0) (fx= closed 0)) t
+          (error (cat "cannot size fixture: " path)))))))
+
+;; Checks the actual exit code and diagnostics without allowing a skip or a legacy source scan.
+(def- expect ((cmd (list str)) (dir str) (label str) (args (list str)) (rc i64) (needle str)) -> i64 (!io !exec)
+  (let* ((r (sh/exec-in-dir dir nil (append cmd args) ""))
+         (out (cat (at r 1) (at r 2)))
+         (passed (s/contains out "[PASS] check-ml-rt-size:")))
+    (if (and (fx= (at r 0) rc) (s/contains out needle) (equal passed (fx= rc 0))
+             (not (s/contains out "[SKIP]")) (not (s/contains out "alien-ml-rt footprint:")))
+      (progn (print (cat "[PASS] " label)) 0)
+      (progn (print-err (cat "[FAIL] " label ": rc=" (str (at r 0)) "\n" out)) 1))))
+
+;; Both modes reject path overrides before touching any artifacts or source root.
+(def- expect-duplicates ((cmd (list str)) (dir str) (mode str)) -> i64 (!io !exec)
+  (+ (expect cmd dir (cat mode ": repeated --bin") (list "--bin" "large" "--bin" "small") 1 "repeated flag --bin")
+     (expect cmd dir (cat mode ": repeated --lib") (list "--lib" "large" "--lib" "small") 1 "repeated flag --lib")
+     (expect cmd dir (cat mode ": repeated --root") (list "--root" dir "--root" "missing") 1 "repeated flag --root")))
+
+;; Runs from a temporary directory with no ext/ml and passes artifact paths relative to it.
+(def- exercise ((cmd (list str)) (dir str)) -> i64 (!io !fs !exec)
+  (let ((legacy (append cmd (list "--check")))
+        (emitter (append cmd (list "--emitter-only"))))
+    (sized-file (sh/path-join dir "small") 1)
+    (sized-file (sh/path-join dir "exact.o") 12582912)
+    (sized-file (sh/path-join dir "large") 12582913)
+    (sized-file (sh/path-join dir "empty") 0)
+    (+ (expect emitter dir "small binary passes" (list "--check" "--bin" "small") 0 "1 B / budget 12,582,912 B")
+       (expect emitter dir "missing binary fails closed" (list "--check" "--bin" "missing") 1 "[FAIL] required emitter artifact missing")
+       (expect emitter dir "binary one byte over budget fails" (list "--check" "--bin" "large") 1 "12,582,913 B / budget 12,582,912 B")
+       (expect emitter dir "library one byte over budget fails" (list "--check" "--lib" "large") 1
+               "[FAIL] emitter library/object large: 12,582,913 B / budget 12,582,912 B")
+       (expect emitter dir "oversized library fails even with a valid binary" (list "--check" "--bin" "small" "--lib" "large") 1
+               "[FAIL] emitter library/object large: 12,582,913 B / budget 12,582,912 B")
+       (expect emitter dir "exact object budget passes" (list "--check" "--lib" "exact.o") 0 "12,582,912 B / budget 12,582,912 B")
+       (expect emitter dir "pair uses independent budgets" (list "--check" "--bin" "small" "--lib" "exact.o") 0
+               "emitter pair: 12,582,913 B / budget 25,165,824 B")
+       (expect emitter dir "missing library fails even with a valid binary" (list "--check" "--bin" "small" "--lib" "missing") 1
+               "[FAIL] required emitter artifact missing")
+       (expect emitter dir "directory is not an artifact" (list "--check" "--lib" ".") 1 "not a regular file")
+       (expect emitter dir "empty binary fails" (list "--check" "--bin" "empty") 1 "[FAIL] emitter artifact is empty at empty")
+       (expect emitter dir "empty library fails even with a valid binary" (list "--bin" "small" "--lib" "empty") 1
+               "[FAIL] emitter artifact is empty at empty")
+       (expect emitter dir "no paths fails closed" (list "--check") 1 "requires --bin PATH or --lib PATH")
+       (expect emitter dir "emitter mode enforces the budget without --check" (list "--bin" "large") 1
+               "12,582,913 B / budget 12,582,912 B")
+       (expect emitter dir "legacy packed requirement conflicts with emitter mode" (list "--check" "--bin" "small" "--require-packed") 1
+               "--emitter-only cannot be combined with --require-packed")
+       (expect emitter dir "legacy root conflicts with emitter mode" (list "--bin" "small" "--root" dir) 1
+               "--emitter-only cannot be combined with --root")
+       (expect-duplicates emitter dir "emitter mode")
+       (expect-duplicates legacy dir "legacy mode"))))
+
+;; Runs the cases in an isolated directory and returns a failing process status on any mismatch.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((root (sh/cwd))
+         (cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                    (sh/path-join root "tools/scripts/check-ml-rt-size.aln"))))
+    (if (fx= (sh/with-temp-dir "alien-ml-size-test" (lambda ((dir str)) (exercise cmd dir))) 0)
+      (progn (print "CHECK_ML_RT_SIZE_OK") 0)
+      1)))

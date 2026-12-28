@@ -199,7 +199,7 @@
       "tests/multi_target/leaf_cabi/p5_a64_leaf_export_test.aln"
       "tests/multi_target/wasm32/p6_wasm_exact_liveness_size_test.aln"
       "tests/tooling/tooling_harness_check.aln" "tests/tooling/t2_cli_flags.aln" "tests/act2_oom_check.aln"
-      "tests/tools/rattle_bench_test.aln" "tests/tools/rebench_wip_test.aln"
+      "tests/tools/rattle_bench_test.aln" "tests/tools/rebench_wip_test.aln" "tests/tools/check_ml_rt_size_test.aln"
       "tests/tooling/lib_dir_search_test.aln" "tests/tooling/topic_folders_test.aln" "tests/tooling/test_tree_test.aln"
       "tests/rt3_tls_check.aln" "tests/tooling/dwarf_debuginfo_test.aln"
       "tests/compiler/debug_info/p3_dwarf_a64_macho_test.aln"
