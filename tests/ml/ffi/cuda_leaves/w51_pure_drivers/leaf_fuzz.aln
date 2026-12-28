@@ -1,0 +1,112 @@
+;;; Calls all 63 leaves 512 times with random words, random lengths up to 511 and, now and then, null blocks and negative
+;;; lengths. No leaf may trap or write outside the 512 bytes of its output.
+
+(module w51_pure_drivers.leaf_fuzz
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w51_pure_drivers.leaf_calls)
+  (export fuzz-leaves)
+
+  (leaves "w10_wg_"
+    (init-gate i i i i b) (kernel-sym i i i i i b) (pack-tma-qkv3d i i i i i i b) (pack-tma-ggemm i i i i i i b)
+    (prep-dispatch i i i i b) (sid-partition b i i i) (attn-cpu-plan i i i i i i i i b) (attn-seq-prep b b i i i i i b)
+    (attn-seq-cpu b b b b b b b b) (grouped-gemm-cpu b i b b b b b b) (ffi-capture-action i i i i) (ffi-err-class i i)
+    (ffi-sub-ptr i i i) (ffi-op-spec i b b b))
+  (leaves "w10_fl_"
+    (fa4-prepare-plan b i i i i b) (fa4-pack-launch-req b b) (fa4-tmap-batch b i i b) (fa4-cg2-pack-cfg b i i b b)
+    (fa4-prepare-gate i b) (fa4-kernel-name i b) (fa4-finalize-prepare i i i) (fa4-precheck b i) (fa4-pack-state-bits i b b b)
+    (fa4-pack-exec b b b) (fa-classify-verb b i b) (fa-parse-shape b i b) (fa-validate-graph-slots b b b)
+    (fa-plan-train-fwd b i i b) (fa-fwd-force-flags b b) (fa-train-bwd-gate b i i i i i) (fa-prepare-gate i i i i i)
+    (fa-pack-delta b i i i i i i i i) (fa-capture-should-compact i i i i) (fb128-classify-verb b i)
+    (fb128-has-live-cgraphs i b i i i) (fb128-ensure-gate i i i i i) (fb128-bf16-prep i b i b) (fb128-fp8-parse-args b i i i i b)
+    (fb128-fp8-route i i i i i b))
+  (leaves "w10_pm_"
+    (pa-variant-idx i i i) (pa-kernel-name i i i b) (pa-ws-find b i i i i) (pa-classify-verb b) (pa-make-plan i i i i i i i i b)
+    (pa-write-plan b i i i i b) (pa-decode-plan b b b) (pa-rope-plan b b b) (pa-ptx-slice b i) (pa-decode-var-idx i i i i)
+    (pa-ensure-gate i i i) (pa-ws-action b i i i i i i i b) (pa-bind-decode b i i) (pa-dispatch-spec i i b) (pa-fmt-plan b b)
+    (ds-mul3 i i i b) (ds-fits i i i i i) (ds-parse-i32-range b i i b) (ds-load-window-plan b b) (ds-fmt-ct-name b i b)
+    (ds-ct-validate b) (ds-fmt-expert-base i i i b) (ds-moe-slice-plan b b) (ds-classify-verb b i))
+
+  ;; Bits s to s + n - 1 of v.
+  (def- bits ((v int) (s i64) (n i64)) -> i64 (fxand (k/low32 (u64-shr v s)) (fx- (fxshl 1 n) 1)))
+  ;; The low n bits of v.
+  (def- low ((v int) (n i64)) -> i64 (bits v 0 n))
+  ;; The remainder of v by 3, with the sign of v as in C, minus 1.
+  (def- sign-of ((v int)) -> int (- (if (< v 0) (- 0 (mod (- 0 v) 3)) (mod v 3)) 1))
+  ;; All results of one round, mixed into one word.
+  (def- mixed ((xs (list int)) (acc int)) -> int (if (null xs) acc (mixed (cdr xs) (u64-xor acc (car xs)))))
+
+  ;; One call of each w10_wg leaf. a, b and o are spans, and v0 to v3 random words.
+  (def- fuzz-wgmma ((v0 int) (v1 int) (v2 int) (v3 int) (a any) (b any) (o any)) -> int !ffi
+    (mixed (list (init-gate v0 v1 v2 v3 a) (kernel-sym (low v0 2) (low v1 1) (low v2 1) (low v3 3) (bits v0 4 3) o)
+                 (pack-tma-qkv3d (low v0 1) (fx* 32 (low v1 3)) (low v2 6) (low v3 6) v0 v1 o)
+                 (pack-tma-ggemm (low v0 2) (if (fx= (low v1 1) 1) 64 128) (low v2 6) (low v3 8) (low v0 8) (low v1 8) o)
+                 (prep-dispatch (low v0 3) v1 v2 v3 a) (sid-partition o (fx- (low v0 4) 2) (fx+ (low v1 5) 4) v2)
+                 (attn-cpu-plan (low v0 3) (low v1 6) (low v2 6) (low v3 4) (bits v0 4 4) (fx* 32 (low v1 3)) (low v2 3) v3 o)
+                 (attn-seq-prep a b (low v0 3) (low v1 3) (low v2 3) (low v3 3) (low v0 9) o) (attn-seq-cpu a b a b o o o o)
+                 (grouped-gemm-cpu a (low v0 16) a b a b a o) (ffi-capture-action (low v0 1) (sign-of v1) (low v2 1) (low v3 1))
+                 (ffi-err-class (fx- (low v0 3) 1) (low v1 5)) (ffi-sub-ptr (low v0 1) v1 v2)
+                 (ffi-op-spec (fx- (low v0 2) 1) a o o))
+           0))
+
+  ;; One call of each w10_fl leaf. c holds 512 more random bytes, and round is the number of the round.
+  (def- fuzz-flash ((round i64) (v0 int) (v1 int) (v2 int) (v3 int) (a any) (b any) (o any) (c int)) -> int !ffi
+    (mixed (list (fa4-prepare-plan a (low v0 4) (k/signed32 v1) v2 (low v3 1) o) (fa4-pack-launch-req a o)
+                 (fa4-tmap-batch a (low v0 3) (low v1 2) o) (fa4-cg2-pack-cfg a v0 v1 b o) (fa4-prepare-gate v0 a)
+                 (fa4-kernel-name (fx- (low v0 4) 2) o) (fa4-finalize-prepare v0 v1 v2) (fa4-precheck a (low v0 1))
+                 (fa4-pack-state-bits v0 a b (cons c (fx- (low v1 3) 1))) (fa4-pack-exec a b o) (fa-classify-verb a (low v0 5) b)
+                 (fa-parse-shape a (k/low32 v0) o) (fa-validate-graph-slots a o (cons c (if (fx= (fxand round 7) 4) 16 64)))
+                 (fa-plan-train-fwd a (low v0 1) (low v1 1) o) (fa-fwd-force-flags a b)
+                 (fa-train-bwd-gate a v0 v1 (low v2 1) (low v3 1) (fx* 64 (low v0 2)))
+                 (fa-prepare-gate (low v0 1) (low v1 1) (low v2 1) (low v3 7) (low v0 1))
+                 (fa-pack-delta o (low v0 1) (low v1 4) (k/low32 v2) (k/low32 v3) (k/low32 v0) v1 v2 v3)
+                 (fa-capture-should-compact v0 v1 v2 v3)
+                 (fb128-classify-verb a (low v0 5))
+                 (fb128-has-live-cgraphs (low v0 1) (cons (car a) (if (< (cdr a) 0) 0 (cdr a))) (low v1 4) (fx- (low v2 5) 2)
+                                         (fx- (low v3 5) 2))
+                 (fb128-ensure-gate (low v0 2) (low v1 7) v2 (low v3 4) (low v0 4)) (fb128-bf16-prep (low v0 2) a v1 o)
+                 (fb128-fp8-parse-args a (if (fx= (low v0 1) 1) 14 15) v1 v2 v3 o) (fb128-fp8-route (low v0 10) v1 v2 v3 v0 a))
+           0))
+
+  ;; One call of each w10_pm leaf.
+  (def- fuzz-paged ((v0 int) (v1 int) (v2 int) (v3 int) (a any) (b any) (o any)) -> int !ffi
+    (mixed (list (pa-variant-idx (low v0 1) (if (fx= (low v1 1) 1) 128 64) (fxshl 1 (low v2 2)))
+                 (pa-kernel-name (low v0 1) v1 v2 o)
+                 (pa-ws-find a (low v0 5) (fx- (low v1 3) 1) v2 v3) (pa-classify-verb a)
+                 (pa-make-plan (low v0 1) (low v1 4) (low v2 6) (low v3 4) (if (fx= (low v0 1) 1) 128 64) (low v1 8) (low v2 8)
+                               (low v3 5) o)
+                 (pa-write-plan a (low v0 4) (fx* 32 (low v1 3)) (low v2 5) (low v3 8) o) (pa-decode-plan a b o)
+                 (pa-rope-plan a b o)
+                 (pa-ptx-slice a (low v0 1)) (pa-decode-var-idx (low v0 1) (fx* 64 (low v1 2)) (fxshl 1 (low v2 2)) (low v3 1))
+                 (pa-ensure-gate (low v0 2) v1 (fx- (low v2 5) 4))
+                 (pa-ws-action a (low v0 5) (fx- (low v1 5) 2) (low v2 2) (fx- (low v3 3) 2) (low v0 4) v1 v2 o)
+                 (pa-bind-decode o v0 v1)
+                 (pa-dispatch-spec (fx- (low v0 3) 1) (low v1 5) a) (pa-fmt-plan a o) (ds-mul3 v0 v1 v2 o)
+                 (ds-fits (low v0 4) v1 v2 (low v3 4) (u64-xor v0 v2)) (ds-parse-i32-range a v0 v1 o) (ds-load-window-plan a o)
+                 (ds-fmt-ct-name a (fx- (low v0 3) 1) o) (ds-ct-validate a) (ds-fmt-expert-base v0 v1 (fx- (low v2 3) 1) o)
+                 (ds-moe-slice-plan a o) (ds-classify-verb a (low v0 5)))
+           0))
+
+  ;; A random length below 512, or special when the round asks for it.
+  (def- a-length ((round i64) (when i64) (special i64)) -> i64 !ffi (if (fx= (fxand round 7) when) special (k/below64 512)))
+
+  ;; One round: fresh words in all four blocks, the calls, and a look at the 16 guard bytes on each side of the output.
+  (def- fuzz-round ((round i64) (a int) (b int) (c int) (guarded int)) -> int !ffi
+    (let ((o (+ guarded 16)))
+      (k/times (i 0 64) (k/each (p (list a b c o)) (k/w! p i (k/next64))))
+      (let* ((v0 (k/next-i64)) (v1 (k/next-i64)) (v2 (k/next-i64)) (v3 (k/next-i64)) (null-in (fxand round 15))
+             (la (if (fx= (fxand round 7) 0) 0 (a-length round 1 -1))) (lb (a-length round 2 -5)) (lo (a-length round 3 0))
+             (sa (cons (if (fx= null-in 0) 0 a) la)) (sb (cons (if (fx= null-in 1) 0 b) lb))
+             (so (cons (if (fx= null-in 2) 0 o) lo))
+             (r1 (fuzz-wgmma v0 v1 v2 v3 sa sb so)) (r2 (fuzz-flash round v0 v1 v2 v3 sa sb so c))
+             (r3 (fuzz-paged v0 v1 v2 v3 sa sb so)))
+        (k/chk! "guard bytes" (and (k/filled? guarded 204 0 16) (k/filled? guarded 204 528 544)))
+        (mixed (list r1 r2 r3) 0))))
+
+  ;; Rounds i to 511 with their results mixed into acc.
+  (def- rounds ((i i64) (a int) (b int) (c int) (guarded int) (acc int)) -> int !ffi
+    (if (fx= i 512) acc (rounds (fx+ i 1) a b c guarded (u64-xor acc (fuzz-round i a b c guarded)))))
+
+  ;; All rounds from a fixed seed. Returns one word that depends on every result.
+  (def fuzz-leaves () -> int !ffi
+    (k/seed64! (hex "9e3779b97f4a7c15"))
+    (k/scope (rounds 0 (k/buf 512) (k/buf 512) (k/buf 512) (k/dirty 544 204) 0))))

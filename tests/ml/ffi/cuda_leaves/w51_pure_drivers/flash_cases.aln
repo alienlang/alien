@@ -1,0 +1,230 @@
+;;; The 25 leaves of rt_w10_flash_leaves.aln: plans, tensor maps and launch blocks of FlashAttention 4, shapes, graph
+;;; slots and gates of FlashAttention 2, and the requests of the 128-channel BF16 and FP8 paths.
+
+(module w51_pure_drivers.flash_cases
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w51_pure_drivers.leaf_calls)
+  (export check-flash flash-shape)
+
+  (leaves "w10_fl_"
+    (fa4-prepare-plan b i i i i b) (fa4-pack-launch-req b b) (fa4-tmap-batch b i i b) (fa4-cg2-pack-cfg b i i b b)
+    (fa4-prepare-gate i b) (fa4-kernel-name i b) (fa4-finalize-prepare i i i) (fa4-precheck b i) (fa4-pack-state-bits i b b b)
+    (fa4-pack-exec b b b) (fa-classify-verb b i b) (fa-parse-shape b i b) (fa-validate-graph-slots b b b)
+    (fa-plan-train-fwd b i i b) (fa-fwd-force-flags b b) (fa-train-bwd-gate b i i i i i) (fa-prepare-gate i i i i i)
+    (fa-pack-delta b i i i i i i i i) (fa-capture-should-compact i i i i) (fb128-classify-verb b i)
+    (fb128-has-live-cgraphs i b i i i) (fb128-ensure-gate i i i i i) (fb128-bf16-prep i b i b) (fb128-fp8-parse-args b i i i i b)
+    (fb128-fp8-route i i i i i b))
+
+  ;; What the runtime found out about a device.
+  (def- prepared () -> Layout (layout '((4 flags) (4 num-sms) (4 smem 11) (4 pad))))
+  ;; One FlashAttention 4 call: its device pointers p, its shape and the state bits.
+  (def- call () -> Layout
+    (layout '((8 mode) (8 p 9) (4 b) (4 hq) (4 hkv) (4 sq) (4 sk) (4 d) (4 causal) (4 bshd) (4 scale) (4 vscale) (4 state)
+              (4 sms))))
+  ;; The request that a call becomes.
+  (def- request () -> Layout
+    (layout '((8 mode) (8 b) (8 hq) (8 hkv) (8 sq) (8 sk) (8 d) (8 scale) (8 vscale) (8 causal) (8 bshd) (8 o16) (8 o4) (8 nz)
+              (8 flags) (8 sms))))
+  ;; The variant and grid of a launch.
+  (def- grid () -> Layout (layout '((4 variant) (4 gx) (4 gy) (4 bx) (4 smem) (4 l2p))))
+  ;; One of up to five tensor maps.
+  (def- tensor-map () -> Layout
+    (layout '((8 kind) (8 ptr) (8 b) (8 h) (8 seq) (8 bshd) (8 bd) (8 box) (8 swizzle) (8 l2p))))
+  ;; A launch attribute and a launch configuration of cuLaunchKernelEx.
+  (def- attribute () -> Layout (layout '((4 id) (4 pad) (4 cx) (4 cy) (4 cz) (4 pad1) (8 rest 6))))
+  ;; The configuration.
+  (def- config () -> Layout
+    (layout '((4 gx) (4 gy) (4 gz) (4 bx) (4 by) (4 bz) (4 smem) (4 pad) (8 stream) (8 attrs) (4 nattrs) (4 pad1))))
+  ;; The function and arguments of a launch.
+  (def- launch () -> Layout (layout '((4 fn) (4 clustered) (4 tag) (4 counters) (4 maps) (4 nargs) (8 args 13))))
+  ;; RtFlashShape of rt_cuda_flash_b128.h.
+  (def flash-shape () -> Layout (layout '((4 b) (4 hq) (4 hkv) (4 sq) (4 sk) (4 d) (4 causal) (4 bshd) (4 accum) (4 scale))))
+  ;; What a gradient remembers of the call that made it.
+  (def- delta () -> Layout (layout '((1 ready) (1 pad) (2 pad1) (4 dtype) (4 b) (4 hq) (4 sq) (4 pad2) (8 o) (8 dout) (8 self))))
+  ;; Where the fields of a tensor slot are.
+  (def- slot-fields () -> Layout (layout '((8 slots) (8 stride) (8 in-use) (8 gen) (8 optional) (8 cuda) (8 epoch) (8 now))))
+  ;; A tensor slot.
+  (def- slot () -> Layout (layout '((1 in-use) (1 optional) (1 cuda) (1 pad 5) (8 gen) (8 epoch))))
+  ;; The plan of a training forward pass.
+  (def- forward () -> Layout (layout '((8 flags) (8 fn) (8 groups) (8 gx) (8 gy) (8 smem))))
+  ;; A request of the 128-channel path, after up to six handles.
+  (def- b128 () -> Layout
+    (layout '((8 handle 6) (8 mode) (8 b) (8 hq) (8 hkv) (8 sq) (8 sk) (8 d) (8 causal) (8 flags) (8 major) (8 p1) (8 p2) (8 lse)
+              (8 vt))))
+
+  ;; A call with nine pointers from base on, a page and 4 GiB apart.
+  (def- a-call ((base int)) -> int !ffi
+    (let ((c (record (call) b 2 hq 16 hkv 4 sq 256 sk 256 d 128 state 31 sms 148 scale (f32-bits 0.0883883))))
+      (k/times (i 0 9) (put-field! (call) c "p" i (+ base (* i 4294971392))))
+      c))
+  ;; Pointer i of a call.
+  (def- pointer ((c int) (i i64)) -> int !ffi (field (call) c "p" i))
+
+  ;; Device pointers of the calls: one that would fit a host, and one with a tag in its top byte.
+  (def- bases () -> (list int) (list (hex "100010000") (hex "b400000000010000")))
+
+  ;; Preparation: the plan, its gate, the final state and the state bits.
+  (def- check-prepare () -> bool !ffi
+    (let ((p (k/buf 56)))
+      (gives (fa4-prepare-plan 0 10 148 232448 1 p) 1)
+      (k/chk! "prepared" (fields? (prepared) p flags 7 num-sms 148 (smem 6) 232448))
+      (gives (fa4-prepare-plan "0" 10 148 232448 1 p) 0  (fa4-prepare-plan 0 9 132 232448 1 p) 0))
+    (gives (fa4-prepare-gate 0 0) 0  (fa4-prepare-gate 1 0) 2  (fa4-prepare-gate 1 "0") 3  (fa4-prepare-gate 1 "1") 2
+           (fa4-prepare-gate 7 0) 1  (fa4-prepare-gate 3 0) 0  (fa4-prepare-gate 7 "0") 1  (fa4-prepare-gate 9 "0") 0
+           (fa4-prepare-gate 9 0) 0)
+    (gives (fa4-finalize-prepare 7 (hex "7ff") (hex "7ff")) 15  (fa4-finalize-prepare 7 (hex "3ff") (hex "3ff")) 7
+           (fa4-finalize-prepare 7 (hex "1ff") (hex "1ff")) 3  (fa4-finalize-prepare 7 (hex "7ff") (hex "77f")) 13
+           (fa4-finalize-prepare 7 (hex "7ff") (hex "7bf")) 13  (fa4-finalize-prepare 7 (hex "7ff") (hex "5ff")) 3
+           (fa4-finalize-prepare 7 (hex "7ff") (hex "6ff")) 3  (fa4-finalize-prepare 5 (hex "7ff") (hex "7ff")) 13
+           (fa4-finalize-prepare 7 (hex "7f") (hex "7ff")) 0  (fa4-finalize-prepare 7 (hex "7ff") (hex "7df")) 0)
+    (gives (fa4-pack-state-bits 31 "1" "0" "0") (hex "161f")  (fa4-pack-state-bits (hex "3ff") "2" "00" "1") (hex "201f")))
+
+  ;; Requests and tensor maps of an inference call and of a gradient.
+  (def- check-requests ((base int)) -> bool !ffi
+    (let ((c (a-call base)) (req (k/buf 128)) (maps (k/buf 400)))
+      (gives (fa4-pack-launch-req c req) 1)
+      (k/chk! "request" (fields? (request) req d 128 sms 148))
+      (gives (fa4-tmap-batch c 1 2 maps) 3)
+      (k/chk! "tensor map" (fields? (tensor-map) (+ maps 80) box 64))
+      (fill! (call) c mode 2 state 30)
+      (gives (fa4-pack-launch-req c req) 1  (fa4-tmap-batch c 4 2 maps) 5)
+      (k/chk! "tensor map of the gradient" (fields? (tensor-map) (+ maps 320) kind 2))))
+
+  ;; Clusters of two blocks need an even grid.
+  (def- check-clusters () -> bool !ffi
+    (let ((g (record (grid) variant 1 gx 8 gy 1 bx 192 smem 231424 l2p 2)) (attr (k/buf 72)) (cfg (k/buf 56)))
+      (gives (fa4-cg2-pack-cfg g 20480 24576 attr cfg) 1)
+      (k/chk! "cluster" (and (fields? (attribute) attr id 4 cx 2) (fields? (config) cfg gx 8)))
+      (gives (fa4-cg2-pack-cfg g (hex "b400000000010000") 24576 attr cfg) 1)
+      (k/chk! "tagged stream" (fields? (config) cfg stream (hex "b400000000010000") attrs 24576))
+      (fill! (grid) g gx 7)
+      (gives (fa4-cg2-pack-cfg g 20480 24576 attr cfg) 0)))
+
+  ;; Kernel names, and an empty one for an unknown kernel.
+  (def- check-names () -> bool !ffi
+    (writes (out 32)
+      (fa4-kernel-name 0 out) "fa4_fwd_bf16_bhsd_d128"
+      (fa4-kernel-name 3 out) "fa4_fwd_bf16_bshd_b256_d128"
+      (fa4-kernel-name 10 out) "fa4_fwd_cg2_fp8_bhsd_d128")
+    (let ((out (k/dirty 32 90)))
+      (gives (fa4-kernel-name 11 out) -1)
+      (k/chk! "no name" (fx= (ffi-read-u8 out 0) 0))))
+
+  ;; The shortest sequences each mode takes: 128 queries, 16 keys for FP8, and never a capturing gradient.
+  (def- check-lengths () -> bool !ffi
+    (let* ((c (fill! (call) (a-call (hex "100010000")) state 30))
+           (call-of (lambda ((mode i64) (sq i64) (sk i64)) -> int (fill! (call) c mode mode sq sq sk sk))))
+      (gives (fa4-precheck (call-of 0 127 128) 0) 0  (fa4-precheck (call-of 0 128 1) 0) 1
+             (fa4-precheck (call-of 1 1 15) 0) 0  (fa4-precheck (call-of 1 1 16) 0) 1
+             (fa4-precheck (call-of 2 256 256) 0) 1  (fa4-precheck (call-of 2 256 256) 1) 0)))
+
+  ;; Launch blocks: the arguments of a gradient, a variant it does not have, and an output that overlaps the input.
+  (def- check-launches ((base int)) -> bool !ffi
+    (let ((c (fill! (call) (a-call base) mode 2 state 30)) (g (record (grid) variant 4 gx 7 gy 1 bx 192 smem 231424 l2p 2))
+          (e (k/buf 128)))
+      (gives (fa4-pack-exec c g e) 1)
+      (k/chk! "gradient launch"
+        (fields? (launch) e fn 6 maps 5 nargs 11 (args 0) (pointer c 4) (args 1) (pointer c 5) (args 2) (pointer c 7) (args 3)
+                 (pointer c 8)))
+      (fill! (grid) g variant 1)
+      (refuses! "gradient with an inference variant" 128 0 (lambda ((out int)) -> int (fa4-pack-exec c g out)))
+      (fill! (call) c mode 0)
+      (gives (fa4-pack-exec c g c) 1)))
+
+  ;; Request names, with the argument count of each. A known FlashAttention 2 request gives its kind and flags, a
+  ;; positive number, and one with a wrong count a negative one.
+  (def- check-verbs () -> bool !ffi
+    (k/chk! "forward request" (> (fa-classify-verb "FLASH_ATTN_FWD" 18 "bshd") 0))
+    (k/chk! "training request" (> (fa-classify-verb "FLASH_ATTN_TRAIN_BWD" 22 "bshd_accum") 0))
+    (k/chk! "retired request" (< (fa-classify-verb "FLASH_ATTN_BWD" 10 0) 0))
+    (gives (fa-classify-verb "FLASH_ATTN_PREPARE" 3 0) 1  (fa-classify-verb "OTHER" 3 0) 0
+           (fb128-classify-verb "FLASH_ATTN_FP8_PREPARE" 3) 1  (fb128-classify-verb "FLASH_ATTN_FP8_FWD" 17) 2
+           (fb128-classify-verb "FLASH_ATTN_FP8_FWD" 5) -2))
+
+  ;; A shape from its tokens keeps the layout it had. A NaN scale and a bad number change nothing.
+  (def- check-shapes () -> bool !ffi
+    (let ((s (record (flash-shape) bshd 1)) (good (tokens '("2" "16" "4" "128" "128" "128" "1"))) (plan (k/buf 48)))
+      (gives (fa-parse-shape good (f32-bits 0.0883883) s) 0)
+      (k/chk! "shape" (fields? (flash-shape) s b 2 d 128 bshd 1))
+      (refuses! "NaN scale" 40 -2 (lambda ((out int)) -> int (fa-parse-shape good (hex "7fc00000") out)))
+      (refuses! "bad channel count" 40 -1
+        (lambda ((out int)) -> int (fa-parse-shape (tokens '("2" "16" "4" "128" "128" "bad" "1")) (f32-bits 0.125) out)))
+      (gives (fa-plan-train-fwd s 0 1 plan) 0)
+      (k/chk! "training plan" (fields? (forward) plan flags 3 fn 10 groups 4))
+      (gives (fa-plan-train-fwd s 1 0 plan) 0)
+      (k/chk! "deterministic training plan" (fields? (forward) plan smem 68608))))
+
+  ;; Handles of slots 1 and 2 with their generations. A slot that is optional, an overlap of the handles with the slots and
+  ;; a field offset that wraps are refused.
+  (def- check-slots () -> bool !ffi
+    (let* ((h1 229377) (hs (k/i64s (list h1 98306))) (slots (k/zbuf 96)) (one (+ slots 24)) (wrap (- (k/imax) 3))
+           (cfg (record (slot-fields) slots 4 stride 24 gen 8 optional 1 cuda 2 epoch 16 now 42)))
+      (fill! (slot) one in-use 1 cuda 1 gen 7)
+      (fill! (slot) (+ slots 48) in-use 1 optional 1 gen 3)
+      (gives (fa-validate-graph-slots (cons hs 8) slots cfg) 0)
+      (k/chk! "slot marked" (fields? (slot) one epoch 42))
+      (gives (fa-validate-graph-slots hs slots cfg) -2)
+      (fill! (slot) one epoch h1)
+      (gives (fa-validate-graph-slots (cons (+ one 16) 8) slots cfg) -999999)
+      (k/chk! "overlapping handle kept" (fields? (slot) one epoch h1))
+      (fill! (slot-fields) cfg gen wrap)
+      (gives (fa-validate-graph-slots (cons hs 8) slots cfg) -999999)
+      (fill! (slot-fields) cfg gen 8 epoch wrap)
+      (gives (fa-validate-graph-slots (cons hs 8) slots cfg) -999999)))
+
+  ;; Gates of the training path, and the record a gradient keeps.
+  (def- check-training () -> bool !ffi
+    (gives (fa-fwd-force-flags "1" "1") 7  (fa-fwd-force-flags 0 0) 1
+           (fa-train-bwd-gate "1" 4096 8192 1 0 128) 20  (fa-train-bwd-gate "0" 4096 8192 1 1 64) 1
+           (fa-train-bwd-gate "1" (hex "b400000000010000") (hex "b400000000020000") 1 0 128) 20
+           (fa-prepare-gate 1 1 0 90 0) 0  (fa-prepare-gate 0 1 0 90 0) -1  (fa-prepare-gate 1 1 0 75 0) -2
+           (fa-prepare-gate 1 1 0 90 1) -3
+           (fa-capture-should-compact 10 8 4 4) 1  (fa-capture-should-compact 10 4 4 4) 0
+           (fa-capture-should-compact 10 8 (k/imax) 4) 0)
+    (let ((d (zeros (delta))) (self (hex "b400000000010000")))
+      (gives (fa-pack-delta d 1 8 2 16 128 16 32 48) 1)
+      (k/chk! "gradient in BSHD" (fields? (delta) d ready 2 self 48))
+      (gives (fa-pack-delta d 0 8 2 16 128 16 32 48) 1)
+      (k/chk! "gradient in BHSD" (fields? (delta) d ready 1))
+      (gives (fa-pack-delta (cons d 16) 1 8 2 16 128 16 32 48) 0  (fa-pack-delta d 1 8 2 16 128 16 32 self) 1)
+      (k/chk! "gradient at a tagged address" (fields? (delta) d self self))))
+
+  ;; The tokens of an FP8 request, whose last one names the layout.
+  (def- fp8-tokens ((order str)) -> str (tokens (list "1" "2" "3" "4" "5" "2" "16" "4" "128" "128" "128" "1" order)))
+  ;; Parses them into out, with the scales 0.125 and 1.
+  (def- parse-fp8 ((text any) (out int)) -> int !ffi
+    (fb128-fp8-parse-args text 15 (f64->bits 0.125) (f64->bits 1.0) (+ (f32-bits 0.125) (* 4294967296 (f32-bits 1.0))) out))
+
+  ;; Graphs in use, gates and requests of the 128-channel path. An FP8 request may overlap its own tokens.
+  (def- check-b128 () -> bool !ffi
+    (let ((graphs (k/zbuf 64)) (r (zeros (b128))) (text (fp8-tokens "bshd")) (size (size-of (b128))))
+      (gives (fb128-has-live-cgraphs 0 graphs 4 16 4) 0)
+      (ffi-write-u8 graphs 36 1)
+      (gives (fb128-has-live-cgraphs 0 graphs 4 16 4) 1  (fb128-has-live-cgraphs 0 (cons 0 64) 4 16 4) 1
+             (fb128-ensure-gate 0 67 65536 10 0) 2  (fb128-ensure-gate 1 67 0 8 9) 2  (fb128-ensure-gate 1 67 0 8 0) -3)
+      (gives (fb128-bf16-prep 0 0 (f32-bits 0.125) (cons (+ r 48) 112)) 1
+             (fb128-bf16-prep 1 "1" (f32-bits 0.125) (cons (+ r 48) 112)) 1)
+      (k/chk! "bf16 request" (and (fields? (b128) r sq 1) (fx= (fxand (k/low8 (field (b128) r "flags" 0)) 2) 2)))
+      (gives (parse-fp8 text r) 1)
+      (k/chk! "fp8 request" (fields? (b128) r (handle 0) 1 (handle 4) 5 mode 1 d 128 lse 1))
+      (refuses! "unknown layout" size 0 (lambda ((out int)) -> int (parse-fp8 (fp8-tokens "bad") out)))
+      (let ((both (k/zbuf size)))
+        (ffi-write-bytes both size text)
+        (gives (parse-fp8 (cons both (len text)) both) 1)
+        (k/chk! "fp8 request over its tokens" (fields? (b128) both (handle 0) 1 (handle 4) 5 mode 1 d 128)))
+      (gives (fb128-fp8-route 119 128 128 0 0 "sm_90") 2  (fb128-fp8-route 0 128 128 4096 1024 0) 5
+             (fb128-fp8-route 256 128 128 4096 1024 0) -4)))
+
+  ;; Every check of this file.
+  (def check-flash () -> bool !ffi
+    (k/scope
+      (check-prepare)
+      (k/each (base (bases)) (check-requests base) (check-launches base))
+      (check-clusters)
+      (check-names)
+      (check-lengths)
+      (check-verbs)
+      (check-shapes)
+      (check-slots)
+      (check-training)
+      (check-b128))))

@@ -1,0 +1,15 @@
+;;; Runs the cases and the fuzzer of the 63 WGMMA, FlashAttention and paged attention leaves. Links their three objects.
+
+(import w51_pure_drivers.wgmma_cases :as wgmma)
+(import w51_pure_drivers.flash_cases :as flash)
+(import w51_pure_drivers.paged_cases :as paged)
+(import w51_pure_drivers.leaf_fuzz :as fuzz)
+
+;; Runs everything. The fuzzer's result word lets two builds be compared.
+(def main () -> i64 (!io !ffi)
+  (wgmma/check-wgmma)
+  (flash/check-flash)
+  (paged/check-paged)
+  (print (cat "fuzz result " (str (fuzz/fuzz-leaves))))
+  (print "Hopper leaves: all checks passed")
+  0)

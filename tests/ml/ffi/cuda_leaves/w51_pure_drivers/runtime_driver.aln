@@ -1,0 +1,182 @@
+;;; Drives the built runtime, libalien_ml_rt, on the CPU: requests of the paged attention, DeepSeek and FlashAttention
+;;; paths, and the WGMMA attention and grouped product of its C API.
+;;; Arguments: the library, and a directory for the image that tells the layout of the API's descriptors.
+
+(import sh :as sh)
+(import str :as s)
+(import bridges.c_header_layout :as abi)
+(import dwarf_reader :as d)
+(import w18_pure_drivers.driver_kit :as k)
+(import w18_pure_drivers.live_runtime :as rt)
+(import w51_pure_drivers.leaf_calls :only (hex))
+
+(extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-round "fesetround" ((mode i32)) -> i32)
+
+;; The session, the C compiler's layout of both descriptors and its macros.
+(struct Live (rt rt/Runtime) (session int) (layout d/Dwarf) (macros (map str str)))
+
+;; Entry point nm of the library.
+(def- entry ((l Live) (nm str)) -> int !ffi (c-dlsym (rt/runtime-lib (live-rt l)) nm))
+;; An integer macro of the headers.
+(def- const ((l Live) (nm str)) -> i64 (k/low32 (abi/macro-value (live-macros l) nm)))
+
+;; Sends request and checks that the reply contains want and no NUL, which would hide the rest from a C caller.
+(def- replies! ((l Live) (request str) (want str)) -> bool !ffi
+  (k/scope
+    (let* ((out (k/buf 511)) (n (k/zbuf 8))
+           (rc (call-c-fn (c-fn (c-ptr c-ptr u64 c-ptr u64 c-ptr) -> i32) (entry l "alien_ml_ffi_rpc") (live-session l)
+                          (k/bytes-of request) (len request) out 511 n)) (got (ffi-read-u64 n 0)))
+      (k/chk! "request answered" (and (fx= rc 0) (< got 512)))
+      (let ((reply (ffi-read-str out got)))
+        (k/chk! (cat request ": no NUL in the reply") (fx< (string-find reply (bytes-byte 0) 0) 0))
+        (k/chk! (cat request " -> " reply ", want " want) (fx>= (string-find reply want 0) 0))))))
+
+;; n zeros.
+(def- zeros ((n i64)) -> str (if (fx= n 0) "" (cat "0" (zeros (fx- n 1)))))
+
+;; Requests that need no device, bad ones, and ones that end where a device would be needed. A number may have any count
+;; of leading zeros. The scale 2.35865764e+38 times log2(e) overflows to infinity, and to a finite number when the rounding
+;; mode is downward or toward zero.
+(def- check-requests ((l Live)) -> bool !ffi
+  (replies! l "V1 1 PAGED_ATTN_PLAN bf16 2 16 4 128 64" "OK 1 8 1 ")
+  (replies! l "V1 2 PAGED_ATTN_PLAN bad 2 16 4 128 64" "ERR_PARSE")
+  (replies! l "V1 3 PAGED_KV_WRITE" "ERR_PARSE")
+  (replies! l "V1 4 DS_PREPARE" "ERR_UNSUPPORTED")
+  (replies! l "V1 5 DS_NO_SUCH" "ERR_PARSE")
+  (replies! l "V1 6 DS_YARN_TABLE 1 2" "ERR_PARSE")
+  (replies! l "V1 7 FLASH_ATTN_PREPARE" "ERR_NO_CUDA")
+  (replies! l "V1 8 FLASH_ATTN_FWD 1 2" "ERR_PARSE")
+  (replies! l "V1 9 FLASH_ATTN_FP8_PREPARE" "ERR_UNSUPPORTED")
+  (replies! l "V1 10 FLASH_ATTN_FP8_FWD 1 2" "ERR_PARSE")
+  (replies! l (cat "V1 11 FLASH_ATTN_FP8_FWD 1 2 3 4 0 " (zeros 350) "1 1 1 128 128 128 1.0 1.0 0 bshd") "ERR_NO_CUDA")
+  (k/each (m (list (cons "FE_TONEAREST" "ERR_INVALID_ARG") (cons "FE_DOWNWARD" "ERR_NO_CUDA")
+                   (cons "FE_TOWARDZERO" "ERR_NO_CUDA")))
+    (k/chk! "rounding mode" (fx= (c-round (const l (car m))) 0))
+    (replies! l "V1 12 FLASH_ATTN_FP8_FWD 1 2 3 4 0 1 1 1 128 128 128 2.35865764e+38 1.0 0 bshd" (cdr m)))
+  (k/chk! "rounding mode" (fx= (c-round (const l "FE_TONEAREST")) 0)))
+
+;; n times v.
+(def- repeat ((n i64) (v i64)) -> (list i64) (if (fx= n 0) nil (cons v (repeat (fx- n 1) v))))
+;; Stores the 16-bit numbers vs from element i on.
+(def- put-u16s! ((p int) (i i64) (vs (list i64))) -> int !ffi
+  (if (null vs) p (progn (ffi-write-u16 p (fx* 2 i) (car vs)) (put-u16s! p (fx+ i 1) (cdr vs)))))
+;; A block of the BF16 numbers with the bits vs.
+(def- bf16s ((vs (list i64))) -> int !ffi (put-u16s! (k/buf (fx* 2 (len vs))) 0 vs))
+
+;; Handle of n elements at p with the element type of the macro dtype.
+(def- upload! ((l Live) (dtype str) (p int) (n i64)) -> int !ffi
+  (rt/upload! (live-rt l) (live-session l) (const l dtype) p n))
+;; The value of handle h, in a new block of n bytes.
+(def- value-of ((l Live) (h int) (n i64)) -> int !ffi
+  (let ((p (k/buf n))) (rt/download! (live-rt l) (live-session l) h p n) p))
+
+;; Whether float x is within tol of want. A NaN is not.
+(def- near? ((x f64) (want f64) (tol f64)) -> bool (f64< (k/magnitude (f64- x want)) tol))
+
+;; Offset and size of the member path of both descriptors.
+(def- member-at ((l Live) (path str)) -> (pair i64 i64)
+  (or (d/field-of (live-layout l) "struct WgmmaApi" path) (error (cat "descriptor layout: no member " path))))
+;; A block of zeros for both descriptors.
+(def- descriptors ((l Live)) -> int !ffi
+  (k/zbuf (or (d/size-of (live-layout l) "struct WgmmaApi") (error "descriptor layout: no size"))))
+
+;; Stores name value pairs in the descriptor part, attn or gemm, of the block p. Floats are 32 bits wide.
+(def- describe! ((l Live) (p int) (part str) (xs (list any))) -> int !ffi
+  (if (null xs) p
+    (let* ((path (cat part "." (car xs))) (v (cadr xs)) (m (member-at l path)) (at (car m)))
+      (cond
+        ((and (fx= (cdr m) 4) (f64p v)) (ffi-write-f32 p at v))
+        ((fx= (cdr m) 4) (ffi-write-i32 p at v))
+        ((fx= (cdr m) 8) (ffi-write-u64 p at v))
+        (t (error (cat "descriptor layout: " path " has " (str (cdr m)) " bytes"))))
+      (describe! l p part (cddr xs)))))
+
+;; Runs the C API function nm on a descriptor and returns its status.
+(def- run ((l Live) (nm str) (p int) (part str)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (entry l nm) (live-session l) (+ p (car (member-at l part)))))
+
+;; Two causal queries over two keys of 64 channels, all alike: the first sees only the value 1, and the second the mean of
+;; 1 and 3. 48 channels are refused.
+(def- check-attention ((l Live)) -> bool !ffi
+  (k/scope
+    (let* ((quarters (repeat 128 (hex "3e80"))) (bf16 (lambda ((p int)) -> int (upload! l "RT_FFI_BF16" p 128)))
+           (spans (upload! l "RT_FFI_I32" (k/i32s (list 0 2)) 2)) (out (bf16 (k/zbuf 256)))
+           (p (descriptors l)))
+      (describe! l p "attn"
+        (list "q_h" (bf16 (bf16s quarters)) "k_h" (bf16 (bf16s quarters))
+              "v_h" (bf16 (bf16s (append (repeat 64 (hex "3f80")) (repeat 64 (hex "4040")))))
+              "cu_q_h" spans "cu_k_h" spans "out_h" out "B" 1 "total_q" 2 "total_k" 2 "max_q" 2 "H" 1 "H_kv" 1 "head_dim" 64
+              "mode" (const l "RT_FFI_WGMMA_ATTN_SOFTMAX_CAUSAL") "eff_scale" 0.125 "out_scale" 1.0))
+      (k/chk! "attention runs" (fx= (run l "alien_ml_ffi_wgmma_jagged_attn_fwd" p "attn") 0))
+      (let* ((o (value-of l out 256)) (at (lambda ((i i64)) -> f64 (f32-bits->f64 (fx* 65536 (ffi-read-u16 o (fx* 2 i)))))))
+        (k/chk! "attention output" (and (near? (at 0) 1.0 0.05) (near? (at 64) 2.0 0.05))))
+      (describe! l p "attn" (list "head_dim" 48))
+      (k/chk! "RT_FFI_E_INVAL for 48 channels" (fx= (run l "alien_ml_ffi_wgmma_jagged_attn_fwd" p "attn") -1)))))
+
+;; A descriptor of a grouped product with the factors x and w, given as BF16 blocks, and the output handle out.
+(def- product ((l Live) (x int) (w int) (out int) (groups i64) (inner i64) (n i64) (more (list any))) -> int !ffi
+  (let ((p (descriptors l))
+        (bf16 (lambda ((p int)) -> int (upload! l "RT_FFI_BF16" p (k/low32 (/ (k/size p) 2))))))
+    (describe! l p "gemm"
+      (list "x_h" (bf16 x) "w_h" (bf16 w) "offsets_h"
+            (upload! l "RT_FFI_I32" (k/i32s (k/listing (lambda ((i i64)) -> any i) (fx+ groups 1))) (fx+ groups 1))
+            "out_h" out "G" groups "total_M" groups "K" inner "N" n "ab_scale" 1.0 "out_inv_scale" 1.0
+            "epilogue" (const l "RT_FFI_WGMMA_EP_NONE")))
+    (describe! l p "gemm" more)))
+;; Its status.
+(def- multiply ((l Live) (p int)) -> i64 !ffi (run l "alien_ml_ffi_wgmma_grouped_gemm" p "gemm"))
+
+;; Two groups with a bias and ReLU: 2 - 1, 2 + 1, 2 + 2, and 2 - 3 cut to 0. An unknown epilogue is refused.
+(def- check-epilogue ((l Live)) -> bool !ffi
+  (k/scope
+    (let* ((out (upload! l "RT_FFI_F32" (k/zbuf 16) 4)) (bias (upload! l "RT_FFI_F32" (k/f32s (list -1.0 1.0 2.0 -3.0)) 4))
+           (p (product l (bf16s (repeat 8 (hex "3f80"))) (bf16s (repeat 16 (hex "3f00"))) out 2 4 2
+                       (list "bias_h" bias "epilogue" (const l "RT_FFI_WGMMA_EP_RELU")))))
+      (k/chk! "grouped product runs" (fx= (multiply l p) 0))
+      (let ((o (value-of l out 16)))
+        (k/times (i 0 4)
+          (k/chk! "grouped product" (near? (ffi-read-f32 o (fx* 4 i)) (nth i (list 1.0 3.0 4.0 0.0)) 0.001))))
+      (describe! l p "gemm" (list "epilogue" 99))
+      (k/chk! "RT_FFI_E_INVAL for an unknown epilogue" (fx= (multiply l p) -1)))))
+
+;; A sum over 258 terms keeps the 1 after 2^60 and -2^60 cancel. A zero sum times -1 is -0 in F32 and in BF16.
+(def- check-exact-sums ((l Live)) -> bool !ffi
+  (k/scope
+    (let* ((out (upload! l "RT_FFI_F32" (k/zbuf 4) 1)) (one (hex "3f80"))
+           (w (append (list (hex "5d80")) (append (repeat 255 0) (list (hex "dd80") one)))))
+      (k/chk! "long product runs" (fx= (multiply l (product l (bf16s (repeat 258 one)) (bf16s w) out 1 258 1 nil)) 0))
+      (k/chk! "last term kept" (fx= (k/w32 (value-of l out 4) 0) (hex "3f800000")))))
+  (k/scope
+    (let* ((f32 (upload! l "RT_FFI_F32" (k/f32s (list 1.0)) 1)) (bf16 (upload! l "RT_FFI_BF16" (k/zbuf 2) 1))
+           (p (product l (k/zbuf 8) (k/zbuf 8) f32 1 4 1 (list "ab_scale" -1.0))))
+      (k/chk! "product of zeros runs" (fx= (multiply l p) 0))
+      (k/chk! "F32 zero is negative" (fx= (k/w32 (value-of l f32 4) 0) (hex "80000000")))
+      (describe! l p "gemm" (list "out_h" bf16))
+      (k/chk! "product of zeros runs" (fx= (multiply l p) 0))
+      (k/chk! "BF16 zero is negative" (fx= (ffi-read-u16 (value-of l bf16 2) 0) (hex "8000"))))))
+
+;; What the C compiler makes of the two descriptors, from an image in dir. The declaration has no code. Only a linked ELF
+;; file has final DWARF; on Darwin the object has it.
+(def- descriptor-layout ((cc str) (dir str)) -> d/Dwarf (!fs-ro !exec)
+  (let* ((image (sh/path-join dir "wgmma_descriptors.img")) (os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+         (r (sh/exec-cmd (append (list cc "-gdwarf-4" "-include" "ext/ml/rt_ffi_api.h" "-x" "c" "-" "-o" image)
+                                 (if (equal os "Darwin") (list "-c") (list "-shared" "-nostdlib")))
+              "struct WgmmaApi { RtFfiWgmmaJaggedAttnDesc attn; RtFfiWgmmaGroupedGemmDesc gemm; } wgmma_api;\n")))
+    (if (fx= (at r 0) 0) (d/dwarf-new (d/load-image image)) (error (cat "descriptor layout: " (at r 2))))))
+
+;; Runs the requests and the C API. A layout that cannot be read is an error.
+(def main () -> i64 (!io !fs-ro !exec !ffi)
+  (let* ((cc (str (or (sh/which "cc") (sh/which "gcc") (sh/which "clang"))))
+         (run (rt/open-runtime! (rt/runtime-path))) (st (rt/session! run 2))
+         (l (make-live run st (descriptor-layout cc (nth 2 (sys-argv)))
+                       (abi/read-defines cc "/dev/null" "" (list "-include" "fenv.h" "-include" "ext/ml/rt_ffi_api.h")))))
+    (check-requests l)
+    (k/chk! "WGMMA prepared" (fx= (call-c-fn (c-fn (c-ptr) -> i32) (entry l "alien_ml_ffi_wgmma_prepare") st) 0))
+    (check-attention l)
+    (check-epilogue l)
+    (check-exact-sums l)
+    (rt/end-session! run st)
+    (rt/close-runtime! run)
+    (print "Runtime requests and WGMMA: all checks passed")
+    0))
