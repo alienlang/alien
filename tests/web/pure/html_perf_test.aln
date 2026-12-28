@@ -1257,6 +1257,72 @@
 ;; Document of prog over flat operand lists.
 (def- flat-doc ((prog str) (is (list i64)) (ds (list wh/SafeHtml))) -> wh/SafeHtml (wh/html-dx-render-flat prog nil is ds 256))
 
+;; Two-operand attributes must validate both strings even when emission is suppressed.
+(def- flat-attr-arity-p ((label str) (prog str) (ds (list wh/SafeHtml)) (want str)) -> bool
+  (and (chk (cat label "-zero") (equal (flat-run prog nil nil ds) ""))
+       (chk (cat label "-one") (equal (flat-run prog (list "key") nil ds) ""))
+       (chk (cat label "-two") (equal (flat-run prog (list "key" "v<&") nil ds) want))))
+
+;; Check both suffix opcodes when the start tag is pending, sealed by an embed, or absent.
+(def- flat-suffix-attr-p ((op str) (prefix str)) -> bool
+  (let* ((attr (cat op (pc 0) (pc 1)))
+         (p (dx-o 'p))
+         (docs (list (wh/html-render-safe (wh/h-text "k"))))
+         (after-embed (cat p "m#" attr))
+         (no-start-tag (cat "x" (il "pre") attr))
+         (args (list "key" "v<&" "tail")))
+    (and (flat-attr-arity-p (cat prefix "-pending") (cat p attr "c") nil
+           (cat "<p " prefix "-key=\"v&lt;&amp;\"></p>"))
+         (flat-attr-arity-p (cat prefix "-after-embed") (cat after-embed "c") docs "<p>k</p>")
+         (flat-attr-arity-p (cat prefix "-no-start-tag") no-start-tag nil "pre")
+         (chk (cat prefix "-after-embed-consumes-two")
+           (equal (flat-run (cat after-embed "t#c") args nil docs) "<p>ktail</p>"))
+         (chk (cat prefix "-no-start-tag-consumes-two")
+           (equal (flat-run (cat no-start-tag "t#") args nil nil) "pretail")))))
+
+;; The generic one-operand path must still accept exactly one string on a pending <meta>.
+(def- test-flat-attrs () -> bool
+  (let ((named (cat (dx-o 'meta) (dx-a 'content 0) "e")))
+    (and (flat-suffix-attr-p "d" "data")
+         (flat-suffix-attr-p "r" "aria")
+         (chk "flat-named-attr-zero" (equal (flat-run named nil nil nil) ""))
+         (chk "flat-named-attr-one" (equal (flat-run named (list "v<&") nil nil) "<meta content=\"v&lt;&amp;\">")))))
+
+;; A large, already chunked embed preserves internal order and its surrounding bytes.
+(def- test-flat-embed-order () -> bool
+  (let* ((first (dbl "a" 12)) (second (dbl "b" 12))
+         (frag (wh/html-dx-render-flat "t#t$" (list first second) nil nil 256))
+         (doc (flat-doc (cat (dx-o 'p) "x" (il "before") "m#x" (il "after") "c") nil (list frag)))
+         (want (cat "<p>before" first second "after</p>")))
+    (and (chk "flat-embed-chunk-order" (equal (wh/safehtml-bytes doc) want))
+         (chk "flat-embed-chunk-length" (fx= (wh/safehtml-byte-len doc) (len want))))))
+
+;; Refusals advance the document list, and each accepted script ID remains in the merged metadata.
+(def- test-flat-embed-refusal-and-ids () -> bool
+  (let* ((root (wh/html-render-safe (wh/h-el 'html nil nil)))
+         (text (wh/html-render-safe (wh/h-text "ok")))
+         (a (meta-doc (wh/h-json-script "aw-a" "1")))
+         (b (meta-doc (wh/h-json-script "aw-b" "2")))
+         (doc (flat-doc "m#m$m#m$" nil (list a b a b)))
+         (builder (wh/html-builder-new)))
+    (and (chk "flat-refused-embed-consumes-doc"
+           (equal (flat-run (cat (dx-o 'p) "m#m$c") nil nil (list root text)) "<p>ok</p>"))
+         (chk "flat-embed-skips-duplicate-ids"
+           (equal (wh/safehtml-bytes doc) (cat (wh/safehtml-bytes a) (wh/safehtml-bytes b))))
+         (chk "flat-embed-retains-first-id"
+           (equal (why-not (wh/html-sb-embed builder a) doc) "html-embed: script id collision"))
+         (chk "flat-embed-retains-second-id"
+           (equal (why-not (wh/html-sb-embed builder b) doc) "html-embed: script id collision")))))
+
+;; The fast builder loop falls back for child tags in RCDATA and fails closed on unknown attribute codes.
+(def- test-builder-fast-fallback () -> bool
+  (let ((b (wh/html-builder-new)))
+    (and (chk "fast-rcdata-child-dropped"
+           (equal (fold (wh/html-sb-run b (cat (dx-o 'title) (dx-o 'em) "t#ct$c") (vec "dropped" "<&")))
+             "<title>&lt;&amp;</title>"))
+         (chk "fast-unknown-attr-code"
+           (equal (fold (wh/html-sb-run b (cat (dx-o 'p) "a" (pc 90) "#ct$") (vec "v" "tail"))) "")))))
+
 ;; Metadata of planned documents: root, form and interactive elements and nesting, also of repeat bodies that ran and
 ;; of embedded documents.
 (def- test-plan-metadata () -> bool
@@ -1391,6 +1457,7 @@
            (test-builder-attrs) (test-builder-structure) (test-parts) (test-dx-adversarial) (test-swar-and-id-table)
            (test-caps) (test-r3-budget) (test-r4-budget) (test-r5-unused-inputs) (test-id-table-plan-exhaustive)
            (test-id-table-plan-r2-regress) (test-json-script-words 0) (test-tree-metadata)
+           (test-flat-attrs) (test-flat-embed-order) (test-flat-embed-refusal-and-ids) (test-builder-fast-fallback)
            (test-plan-compiler) (test-plan-metadata) (test-plan-cap) (test-plan-embed-cap) (test-embed-rules)
            (test-builder-limits) (test-builder-edges))
     42
