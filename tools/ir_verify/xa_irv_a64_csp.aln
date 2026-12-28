@@ -2730,13 +2730,14 @@
       (map) om)))
 
 ;; Record `cset rd eq/ne` tag-test boolean provenance in `om[750+rd]`/`om[700+rd]` (GPRs from `st0[12]`) and
-;; `om[900+rd]`/`om[800+rd]` (stack slot from `om[850]`).
-(def xav-a64-gc-cset-om ((st0 vec) (s1 vec) (rd i64) (cc any)) -> vec
-  (if (not (and (fx>= rd 0) (fx< rd 31) (stringp cc)))
-    s1
+;; `om[900+rd]`/`om[800+rd]` (stack slot from `om[850]`). `cset` reads NZCV without writing it, so the flag-held tag
+;; test `st0[12]`/`st0[13]` still guards a later `csel`/`bcond` unless `rd` overwrites a tested register.
+(def xav-a64-gc-cset-om ((st0 vec) (sw0 vec) (rd i64) (cc any)) -> vec
+  (if (not (and (fx>= rd 0) (fx< rd 31) (stringp cc))) sw0
     (let* ((eq-p (or (equal cc "eq") (equal cc "e")))
            (ne-p (equal cc "ne"))
            (cfxm (at st0 12)) (cinv (at st0 13))
+           (s1 (if (and (fx< cinv 0) (fx= (fxand cfxm (xav-bit rd)) 0)) (put (put sw0 12 cfxm) 13 cinv) sw0))
            (fm (if (and (fx= cinv -1) (not (fx= cfxm 0))) (fxand cfxm (fxxor (xav-bit rd) -1)) 0))
            (m0 (at s1 15))
            (m1 (cond ((fx= fm 0) m0) (eq-p (put m0 (fx+ 750 rd) fm)) (ne-p (put m0 (fx+ 700 rd) fm)) (t m0)))
