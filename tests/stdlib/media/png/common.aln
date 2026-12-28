@@ -1,110 +1,56 @@
 ;;; Shared PNG chunk builders, Result unwrappers, and palette fixtures for the PNG suite.
 
 (module png.common
-  (export png-sig mk-chunk mk-ihdr bytes-of zeros ok-dec ok-str ok-img dec-err? fill-pat freeze-u8 err-eq? ok-any?
-            mk-pal8-png-raw mk-pal-rgb)
+  (export png-sig mk-chunk mk-ihdr bytes-of zeros ok-dec ok-str ok-img dec-err? fill-pat freeze-u8
+          err-eq? ok-any? mk-pal8-png-raw mk-pal-rgb)
   (import result :as res)
-  (import deflate :as z)
   (import image :as img)
   (import png :as png)
-  (import media_stdlib_helpers :only (push-be32))
+  (import png.common_mods.fixture_bytes :as fb)
+  (import png.common_mods.decode_results :as dr)
+  (import png.common_mods.palette_fixtures :as pal)
 
-  ;; Returns the standard 8-byte PNG signature.
-  (def png-sig () -> str
-    (let* (((s0 !strbuf) (strbuf-new 8))
-           ((s1 !strbuf) (strbuf-push-byte! s0 137))
-           ((s2 !strbuf) (strbuf-push-byte! s1 80))
-           ((s3 !strbuf) (strbuf-push-byte! s2 78))
-           ((s4 !strbuf) (strbuf-push-byte! s3 71))
-           ((s5 !strbuf) (strbuf-push-byte! s4 13))
-           ((s6 !strbuf) (strbuf-push-byte! s5 10))
-           ((s7 !strbuf) (strbuf-push-byte! s6 26)))
-      (strbuf-to-str (strbuf-push-byte! s7 10))))
+  ;; Returns the PNG file signature for fixture assembly.
+  (def png-sig () -> str (fb/png-sig))
 
-  ;; Builds one PNG chunk with valid IEEE CRC-32.
-  (def mk-chunk ((ctype str) (payload str)) -> str
-    (let* ((crc (z/crc32-update (z/crc32 ctype) payload))
-           ((s0 !strbuf) (strbuf-new (fx+ 12 (len payload))))
-           ((s1 !strbuf) (push-be32 s0 (len payload)))
-           ((s2 !strbuf) (strbuf-push-str! s1 ctype))
-           ((s3 !strbuf) (strbuf-push-str! s2 payload)))
-      (strbuf-to-str (push-be32 s3 crc))))
+  ;; Wraps a payload in a chunk with its CRC.
+  (def mk-chunk ((ctype str) (payload str)) -> str (fb/mk-chunk ctype payload))
 
-  ;; Builds a 13-byte IHDR payload.
-  (def mk-ihdr ((w i64) (h i64) (bd i64) (ct i64) (interlace i64)) -> str
-    (let* (((s0 !strbuf) (strbuf-new 13))
-           ((s1 !strbuf) (push-be32 s0 w))
-           ((s2 !strbuf) (push-be32 s1 h))
-           ((s3 !strbuf) (strbuf-push-byte! s2 bd))
-           ((s4 !strbuf) (strbuf-push-byte! s3 ct))
-           ((s5 !strbuf) (strbuf-push-byte! s4 0))
-           ((s6 !strbuf) (strbuf-push-byte! s5 0)))
-      (strbuf-to-str (strbuf-push-byte! s6 interlace))))
+  ;; Builds the IHDR bytes shared by synthetic PNGs.
+  (def mk-ihdr ((w i64) (h i64) (bd i64) (ct i64) (interlace i64)) -> str (fb/mk-ihdr w h bd ct interlace))
 
-  ;; Converts a list of bytes into a str.
-  (def bytes-of ((xs (list i64)) (sb !strbuf)) -> str
-    (if (null xs) (strbuf-to-str sb) (bytes-of (cdr xs) (strbuf-push-byte! sb (car xs)))))
+  ;; Appends list elements as bytes and freezes the buffer.
+  (def bytes-of ((xs (list i64)) (sb !strbuf)) -> str (fb/bytes-of xs sb))
 
-  ;; Builds a string of k zero bytes by doubling.
-  (def zeros ((k i64)) -> str
-    (cond
-      ((fx<= k 0) "")
-      ((fx= (fxand k 1) 1) (cat (bytes-byte 0) (zeros (fx- k 1))))
-      (t (let ((h (zeros (fxshr k 1)))) (cat h h)))))
+  ;; Makes a zero-filled byte string for fixtures.
+  (def zeros ((k i64)) -> str (fb/zeros k))
 
-  ;; Unwraps Ok PngDecoded or raises.
-  (def ok-dec ((r (res/Result png/PngDecoded str)) (tag str)) -> png/PngDecoded
-    (match r ((res/Ok d) d) ((res/Err e) (error (cat tag ": " e)))))
+  ;; Unwraps a decode result, adding the caller tag on failure.
+  (def ok-dec ((r (res/Result png/PngDecoded str)) (tag str)) -> png/PngDecoded (dr/ok-dec r tag))
 
-  ;; Unwraps Ok str or raises.
-  (def ok-str ((r (res/Result str str)) (tag str)) -> str
-    (match r ((res/Ok s) s) ((res/Err e) (error (cat tag ": " e)))))
+  ;; Unwraps an encoded byte string or raises a tagged error.
+  (def ok-str ((r (res/Result str str)) (tag str)) -> str (dr/ok-str r tag))
 
-  ;; Unwraps Ok Image or raises.
-  (def ok-img ((r (res/Result img/Image str)) (tag str)) -> img/Image
-    (match r ((res/Ok im) im) ((res/Err e) (error (cat tag ": " e)))))
+  ;; Unwraps an image or raises a tagged error.
+  (def ok-img ((r (res/Result img/Image str)) (tag str)) -> img/Image (dr/ok-img r tag))
 
-  ;; True iff PNG decode returns Err.
-  (def dec-err? ((r (res/Result png/PngDecoded str))) -> bool
-    (match r ((res/Ok _) nil) ((res/Err _) t)))
+  ;; Tests whether PNG decoding returned an error.
+  (def dec-err? ((r (res/Result png/PngDecoded str))) -> bool (dr/dec-err? r))
 
-  ;; Fills a deterministic gradient pattern into an affine u8-vec.
-  (def fill-pat ((v !u8-vec) (i i64) (n i64)) -> u8-vec
-    (if (fx>= i n) v (fill-pat (u8-vec-set v i (fxand (fx+ (fx* i 37) 11) 255)) (fx+ i 1) n)))
+  ;; Fills fixture pixels with the shared deterministic pattern.
+  (def fill-pat ((v !u8-vec) (i i64) (n i64)) -> u8-vec (fb/fill-pat v i n))
 
-  ;; Freezes an affine !u8-vec into an immutable u8-vec for heterogeneous-free (vec u8-vec) literals.
-  (def freeze-u8 ((v !u8-vec)) -> u8-vec v)
+  ;; Freezes a fixture buffer for use in an immutable vector.
+  (def freeze-u8 ((v !u8-vec)) -> u8-vec (fb/freeze-u8 v))
 
-  ;; True iff Result r is Err whose message equals want.
-  (def (err-eq? a) ((r (res/Result a str)) (want str)) -> bool
-    (match r ((res/Ok _) nil) ((res/Err e) (equal e want))))
+  ;; Matches a Result error against its expected diagnostic.
+  (def (err-eq? a) ((r (res/Result a str)) (want str)) -> bool (dr/err-eq? r want))
 
-  ;; True iff Result r is any Err.
-  (def- (err-any? a) ((r (res/Result a str))) -> bool
-    (match r ((res/Ok _) nil) ((res/Err _) t)))
+  ;; Checks for a successful Result without inspecting its value.
+  (def (ok-any? a) ((r (res/Result a str))) -> bool (dr/ok-any? r))
 
-  ;; True iff Result r is Ok.
-  (def (ok-any? a) ((r (res/Result a str))) -> bool
-    (match r ((res/Ok _) t) ((res/Err _) nil)))
+  ;; Builds a pal8 fixture from caller-supplied scanlines.
+  (def mk-pal8-png-raw ((w i64) (h i64) (pn i64) (has-trns bool) (rows str)) -> str (pal/mk-pal8-png-raw w h pn has-trns rows))
 
-  ;; Encodes a raw scanline string into a valid pal8 PNG (optional tRNS of length pn) using a pn-entry palette.
-  (def mk-pal8-png-raw ((w i64) (h i64) (pn i64) (has-trns bool) (rows str)) -> str
-    (let* (((pb !strbuf) (strbuf-new (fx* pn 3)))
-           (plte (mk-pal-rgb pb 0 pn))
-           (trns (if has-trns (bytes-from-tvec (u8-vec-set (u8-vec-make pn 200) 0 0) 0 pn) ""))
-           (ihdr (mk-chunk "IHDR" (mk-ihdr w h 8 3 0)))
-           (c-plte (mk-chunk "PLTE" plte))
-           (c-trns (if has-trns (mk-chunk "tRNS" trns) ""))
-           (c-idat (mk-chunk "IDAT" (z/zlib-compress-level rows 1)))
-           (c-iend (mk-chunk "IEND" "")))
-      (cat (png-sig) (cat ihdr (cat c-plte (cat c-trns (cat c-idat c-iend)))))))
-
-  ;; Builds pn deterministic RGB triples into affine strbuf sb.
-  (def mk-pal-rgb ((sb !strbuf) (i i64) (pn i64)) -> str
-    (if (fx>= i pn)
-      (strbuf-to-str sb)
-      (mk-pal-rgb
-        (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (fxand (fx* i 7) 255))
-                                              (fxand (fx* i 13) 255))
-                           (fxand (fx* i 29) 255))
-        (fx+ i 1) pn))))
+  ;; Builds the deterministic RGB palette used by the fixtures.
+  (def mk-pal-rgb ((sb !strbuf) (i i64) (pn i64)) -> str (pal/mk-pal-rgb sb i pn)))

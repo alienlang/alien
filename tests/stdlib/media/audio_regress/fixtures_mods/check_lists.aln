@@ -1,0 +1,20 @@
+;;; tests/stdlib/media/audio_regress/fixtures_mods/check_lists.aln -- List helpers for constructing sample expectations and reporting failures.
+
+(module audio_regress.fixtures_mods.check_lists
+  (export fails i64-vec-to-list rep-int)
+
+  ;; Joins failure strings.
+  (def fails ((xs (list (pair bool str)))) -> str
+    (cond ((null xs) "") ((car (car xs)) (fails (cdr xs))) (t (let ((r (fails (cdr xs)))) (cat (cdr (car xs)) (if (equal r "") "" "; ") r)))))
+
+  ;; i64-vec lanes as a list.
+  (def i64-vec-to-list ((v i64-vec)) -> (list i64)
+    (vl-loop v (fx- (len v) 1) nil))
+
+  ;; Builds the list backwards.
+  (def- vl-loop ((v i64-vec) (i i64) (acc (list i64))) -> (list i64)
+    (if (fx< i 0) acc (vl-loop v (fx- i 1) (cons (i64-vec-ref v i) acc))))
+
+  ;; k copies of v.
+  (def rep-int ((v i64) (k i64) (acc (list i64))) -> (list i64)
+    (if (fx<= k 0) acc (rep-int v (fx- k 1) (cons v acc)))))

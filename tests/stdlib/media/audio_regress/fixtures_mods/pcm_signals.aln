@@ -1,0 +1,29 @@
+;;; tests/stdlib/media/audio_regress/fixtures_mods/pcm_signals.aln -- PCM and WAV fixtures with deterministic integer samples.
+
+(module audio_regress.fixtures_mods.pcm_signals
+  (export ipcm fpcm sig)
+  (import audio_pcm :as pcm)
+  (import media_stdlib_helpers :only (le32))
+
+  ;; A PCM WAV with the given format fields and data bytes.
+  (def- wav-raw ((tag i64) (ch i64) (rate i64) (bits i64) (data str)) -> str
+    (let* ((align (fx* ch (fxshr (fx+ bits 7) 3)))
+           (fmt (strbuf-to-str (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u16! (strbuf-push-u16! (strbuf-new 16) tag) ch) rate)
+                                                                                       (fx* rate align)) align) bits))))
+      (cat "RIFF" (le32 (fx+ 36 (len data))) "WAVE" "fmt " (le32 16) fmt "data" (le32 (len data)) data)))
+
+  ;; Integer PCM from a list (Err-free for in-range test data).
+  (def ipcm ((rate i64) (ch i64) (bits i64) (xs (list i64))) -> pcm/Pcm
+    (pcm/make-pcm rate ch bits (pcm/container-of bits) (fx/ (len xs) ch) nil (i64-vec-from-list xs) (pcm/empty-f64) 0))
+
+  ;; Float PCM from a list.
+  (def fpcm ((xs (list f64))) -> pcm/Pcm
+    (pcm/make-pcm 44100 1 64 64 (len xs) t (pcm/empty-i64) (f64-vec-from-list xs) 0))
+
+  ;; Integer test signal of n frames and ch channels at bits.
+  (def sig ((n i64) (ch i64) (bits i64)) -> (list i64)
+    (sig-loop 0 (fx* n ch) (fxshl 1 (fx- bits 3)) nil))
+
+  ;; Sawtooth-plus-hash samples, built backwards.
+  (def- sig-loop ((i i64) (n i64) (amp i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n) (reverse acc) (sig-loop (fx+ i 1) n amp (cons (fx- (fxmod (fx* i 7919) (fx* 2 amp)) amp) acc)))))

@@ -1,0 +1,38 @@
+;;; tests/stdlib/media/gif_webp/gif_reg_mods/encoder_stack.aln -- Many-frame and full-palette stack checks plus the GIF LZW pixel cap.
+
+(module gif_webp.gif_reg_mods.encoder_stack
+  (export gif-many-frames-stack-safe gif-lzw-cap-and-quant-o1-stack)
+  (import result :as res)
+  (import image :as img)
+  (import image_codec :as c)
+  (import gif :as gif)
+  (import gif_encode :as ge)
+  (import gif_webp.common :only (err-eq? hex rgb32 rgba when-ok when-oks))
+
+  ;; Builds k copies of im and 1-cs delays for multi-frame GIF encoder stack-safety testing.
+  (def- mk-gif-frames ((im img/Image) (k i64) (fs (list img/Image)) (ds (list i64))) -> (pair (list img/Image) (list i64))
+    (if (fx<= k 0) (cons fs ds) (mk-gif-frames im (fx- k 1) (cons im fs) (cons 1 ds))))
+
+  ;; Verifies multi-frame gif_encode runs in O(1) stack on Wasm32 --wasm-no-tail-call (4000 frames).
+  (def gif-many-frames-stack-safe () -> bool
+    (let* ((im (rgba 1 1 (hex "ff0000ff")))
+           (fd (mk-gif-frames im 4000 nil nil))
+           (lim (c/codec-limits 16384 16384 16777216 16777216 16777216 4096 100000)))
+      (when-ok (bs (ge/encode (car fd) (cdr fd) 0 nil lim)) (fx> (len bs) 100000))))
+
+  ;; Fills a 16x16 RGBA8 raster with 256 distinct RGB444 colors to exercise all 256 palette selections.
+  (def- fill-256-colors ((i i64) (v !u8-vec)) -> u8-vec
+    (if (fx= i 256) v
+      (let ((px (rgb32 (fxshl (fxand i 7) 5) (fxshl (fxand (fxshr i 3) 7) 5) (fxshl (fxand (fxshr i 6) 3) 6))))
+        (fill-256-colors (fx+ i 1) (u8-vec-set-u32 v (fxshl i 2) px)))))
+
+  ;; Verifies gif_encode fails closed above GIF LZW's 8,388,608-pixel ceiling under codec-limits-webp,
+  ;; and that 256-color quantization + GIF roundtrip stays O(1) stack on Wasm32 --wasm-no-tail-call.
+  (def gif-lzw-cap-and-quant-o1-stack () -> bool
+    (let* ((wlim (c/codec-limits-webp 16384 16384 16777216 67108864 67108864 2048 524288))
+           (cap-rej (when-ok (big (img/image-make 4096 2049 4 8 (u8-vec-make 33570816 255)))
+                      (err-eq? (gif/gif-encode-opts big nil wlim) "gif: dimensions or output exceed limits")))
+           (q256-ok (when-oks ((im256 (img/image-make 16 16 4 8 (fill-256-colors 0 (u8-vec-make 1024 0))))
+                               (gb (gif/gif-encode im256)) (dec (gif/gif-decode gb)))
+                      (and (fx= (img/image-width dec) 16) (fx= (img/image-height dec) 16)))))
+      (and cap-rej q256-ok))))

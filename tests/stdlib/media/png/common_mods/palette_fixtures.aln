@@ -1,0 +1,28 @@
+;;; tests/stdlib/media/png/common_mods/palette_fixtures.aln -- Deterministic RGB palettes and pal8 PNGs built from raw scanlines.
+
+(module png.common_mods.palette_fixtures
+  (export mk-pal8-png-raw mk-pal-rgb)
+  (import deflate :as z)
+  (import png.common_mods.fixture_bytes :only (mk-chunk mk-ihdr png-sig))
+
+  ;; Encodes a raw scanline string into a valid pal8 PNG (optional tRNS of length pn) using a pn-entry palette.
+  (def mk-pal8-png-raw ((w i64) (h i64) (pn i64) (has-trns bool) (rows str)) -> str
+    (let* (((pb !strbuf) (strbuf-new (fx* pn 3)))
+           (plte (mk-pal-rgb pb 0 pn))
+           (trns (if has-trns (bytes-from-tvec (u8-vec-set (u8-vec-make pn 200) 0 0) 0 pn) ""))
+           (ihdr (mk-chunk "IHDR" (mk-ihdr w h 8 3 0)))
+           (c-plte (mk-chunk "PLTE" plte))
+           (c-trns (if has-trns (mk-chunk "tRNS" trns) ""))
+           (c-idat (mk-chunk "IDAT" (z/zlib-compress-level rows 1)))
+           (c-iend (mk-chunk "IEND" "")))
+      (cat (png-sig) (cat ihdr (cat c-plte (cat c-trns (cat c-idat c-iend)))))))
+
+  ;; Builds pn deterministic RGB triples into affine strbuf sb.
+  (def mk-pal-rgb ((sb !strbuf) (i i64) (pn i64)) -> str
+    (if (fx>= i pn)
+      (strbuf-to-str sb)
+      (mk-pal-rgb
+        (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (fxand (fx* i 7) 255))
+                                              (fxand (fx* i 13) 255))
+                           (fxand (fx* i 29) 255))
+        (fx+ i 1) pn))))
