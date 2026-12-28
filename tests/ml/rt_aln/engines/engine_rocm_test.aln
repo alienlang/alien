@@ -1,0 +1,855 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/engines
+;;; tests/ml/rt_aln/engines/engine_rocm_test.aln -- ROCm session against a strict recording driver.
+;;;
+;;; The mock owns a typed native-handle inventory and records calls, with scriptable versions, architecture,
+;;; capture, local-memory use and one-shot failures. Its state and trace check that validation stays local,
+;;; capture cannot compile, teardown waits and releases each handle once, and taint ends all driver calls.
+;;;
+;;; Run from the repository root:
+;;;   build/alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/engines tests/ml/rt_aln/engines/engine_rocm_test.aln
+
+(import engine_rocm :as e)
+(import engine_rocm_abi :as a)
+
+;; Fails unless ok holds.
+(def- chk ((msg str) (ok any)) -> bool (if ok t (error (cat "engine_rocm_test FAIL: " msg))))
+;; Fails unless got equals want, showing both.
+(def- same ((msg str) (got any) (want any)) -> bool
+  (if (equal got want) t
+    (error (cat "engine_rocm_test FAIL: " msg ": got " (format-sexp got) " want " (format-sexp want)))))
+;; Number of checks in a section.
+(def- tally ((xs (list bool))) -> i64 (if (null xs) 0 (fx+ (if (car xs) 1 0) (tally (cdr xs)))))
+;; Well-separated buffer address n.
+(def- p ((n i64)) -> int (* n 16777216))
+
+;; ---- mock driver ----
+
+;; Keep tombstones across calls so even a later close cannot reuse a released handle.
+;; Owner is the device for modules, the module for functions, and the recording stream for events.
+(struct Handle (kind str) (state str) (owner int))
+;; One-shot errors may target a specific native handle, after other releases have succeeded.
+(struct Mock (calls (list e/RocmCall)) (capture i64) (hip-ver i64) (arch str) (warp i64) (count i64)
+        (current i64) (local i64) (fail-op str) (fail-rc i64) (fail-left i64) (next int)
+        (malloc-ptr int) (tamper bool) (handles (map int Handle)) (fail-handle int) (capturing int))
+;; Healthy gfx942 driver.
+(def- mock () -> Mock
+  (make-mock nil 0 70000000 "gfx942:sramecc+:xnack-" 64 2 0 0 "" 0 0 4096 0 nil (make-map) 0 0))
+;; Calls in order.
+(def- calls ((x (e/RocmSession Mock))) -> (list e/RocmCall) (reverse (mock-calls (e/rocmsession-world x))))
+;; Operation names in order.
+(def- ops-from ((xs (list e/RocmCall))) -> (list str)
+  (if (null xs) nil (cons (e/rocmcall-op (car xs)) (ops-from (cdr xs)))))
+;; Operation names a session caused.
+(def- ops ((x (e/RocmSession Mock))) -> (list str) (ops-from (calls x)))
+;; How many times an operation ran.
+(def- count-op ((xs (list str)) (op str)) -> i64
+  (if (null xs) 0 (fx+ (if (equal (car xs) op) 1 0) (count-op (cdr xs) op))))
+;; Launches in order.
+(def- launches-from ((xs (list e/RocmCall))) -> (list e/RocmCall)
+  (cond ((null xs) nil) ((equal (e/rocmcall-op (car xs)) "launch")
+                          (cons (car xs) (launches-from (cdr xs))))
+        (t (launches-from (cdr xs)))))
+;; Launches a session caused.
+(def- launches ((x (e/RocmSession Mock))) -> (list e/RocmCall) (launches-from (calls x)))
+;; Fresh session over a mock.
+(def- sess ((m Mock)) -> (e/RocmSession Mock) (e/rocm-session-new m 4242 1))
+;; Session from an answer.
+(def- sx ((r (e/RocmAns Mock))) -> (e/RocmSession Mock) (e/rocmans-session r))
+;; Arm a one-shot failure on a particular handle, or on any handle when h is zero.
+(def- fail-next ((m Mock) (op str) (h int) (rc i64)) -> Mock
+  (mock-with-fail-left (mock-with-fail-rc (mock-with-fail-op (mock-with-fail-handle m h) op) rc) 1))
+;; Fresh mock scripted to fail an operation once.
+(def- failing ((op str) (rc i64)) -> Mock (fail-next (mock) op 0 rc))
+
+;; Check kind and liveness independently of the engine's inventory and opaque capabilities.
+(def- need-handle ((m Mock) (op str) (h int) (kind str)) -> Handle
+  (let ((v (map-get (mock-handles m) h)))
+    (if (and (not (null v)) (equal (handle-kind v) kind) (not (equal (handle-state v) "freed"))) v
+      (error (cat "engine_rocm_test FAIL: mock " op " expected live " kind " handle " (str h))))))
+;; A zero stream is allowed only where the operation accepts the HIP default stream.
+(def- need-stream ((m Mock) (op str) (h int) (default-ok bool)) -> bool
+  (if (and default-ok (= h 0)) t (not (null (need-handle m op h "stream")))))
+;; Update the mock's independent native-handle inventory.
+(def- put-handle ((m Mock) (h int) (v Handle)) -> Mock
+  (mock-with-handles m (map-put (mock-handles m) h v)))
+;; Allocate a fresh identity, except for explicitly scripted bad allocator returns.
+(def- issue ((m Mock) (h int) (kind str) (owner int)) -> Mock
+  (let ((old (map-get (mock-handles m) h)))
+    (cond ((and (equal kind "alloc") (or (= h 0) (and (> (mock-malloc-ptr m) 0) (not (null old))))) m)
+          (t (chk "mock allocated an already known handle" (null old))
+             (put-handle m h (make-handle kind "live" owner))))))
+;; Device waits drain device-wide objects, not nonblocking streams or their events.
+(def- drain-device-handles ((m Mock) (xs (list int))) -> Mock
+  (if (null xs) m
+    (let* ((h (car xs)) (v (map-get (mock-handles m) h)) (kind (handle-kind v))
+           (drains (or (member kind '("alloc" "graph" "graph_exec" "hlt"))
+                       (and (equal kind "module") (= (handle-owner v) (mock-current m)))
+                       (and (equal kind "event") (= (handle-owner v) 0)))))
+      (drain-device-handles (if (and drains (equal (handle-state v) "live"))
+                              (put-handle m h (handle-with-state v "drained")) m) (cdr xs)))))
+;; A stream wait also completes events recorded on that stream.
+(def- drain-recorded ((m Mock) (s int) (xs (list int))) -> Mock
+  (if (null xs) m
+    (let* ((h (car xs)) (v (map-get (mock-handles m) h)))
+      (drain-recorded (if (and (equal (handle-kind v) "event") (= (handle-owner v) s)
+                               (equal (handle-state v) "live"))
+                        (put-handle m h (handle-with-state v "drained")) m) s (cdr xs)))))
+;; A device-wide release also requires all nonblocking streams to have completed.
+(def- live-kind ((m Mock) (xs (list int)) (kind str)) -> bool
+  (and (not (null xs))
+       (let ((v (map-get (mock-handles m) (car xs))))
+         (or (and (equal (handle-kind v) kind) (equal (handle-state v) "live"))
+             (live-kind m (cdr xs) kind)))))
+;; The driver rejects even an otherwise valid native handle if its required wait never succeeded.
+(def- release ((m Mock) (op str) (h int) (kind str)) -> Mock
+  (let ((v (need-handle m op h kind)))
+    (chk (cat "mock " op " without wait")
+         (or (equal kind "image")
+             (and (equal (handle-state v) "drained")
+                  (or (member kind '("event" "stream"))
+                      (not (live-kind m (map-keys (mock-handles m)) "stream"))))))
+    (chk "mock module unload on owning device" (or (not (equal kind "module")) (= (handle-owner v) (mock-current m))))
+    (put-handle m h (handle-with-state v "freed"))))
+;; A borrowed function stays usable only while its owning module is live.
+(def- function-module ((m Mock) (op str) (h int)) -> int
+  (let* ((mod (handle-owner (need-handle m op h "function"))) (v (need-handle m op mod "module")))
+    (chk (cat "mock " op " on wrong module device") (= (handle-owner v) (mock-current m)))
+    mod))
+;; A submitted launch or event makes a previously drained stream active again.
+(def- submit ((m Mock) (op str) (stream int)) -> Mock
+  (if (= stream 0) m
+    (put-handle m stream (handle-with-state (need-handle m op stream "stream") "live"))))
+;; Interpret native operands and state transitions. Scripted failures discard these transitions.
+(def- mock-effects ((m Mock) (op str) (c e/RocmCall) (h int)) -> Mock
+  (let ((x (e/rocmcall-x c)) (y (e/rocmcall-y c)))
+    (cond
+      ((equal op "set-device") (mock-with-current m (e/rocmcall-n c)))
+      ((equal op "compile") (issue m h "image" 0))
+      ((equal op "free-image") (release m op x "image"))
+      ((equal op "module-load") (need-handle m op x "image") (issue m h "module" (mock-current m)))
+      ((equal op "module-function") (need-handle m op x "module") (issue m h "function" x))
+      ((equal op "func-local-size") (function-module m op x) m)
+      ((equal op "module-unload") (release m op x "module"))
+      ((equal op "malloc") (issue m h "alloc" 0))
+      ((equal op "free") (release m op x "alloc"))
+      ((equal op "device-sync") (drain-device-handles m (map-keys (mock-handles m))))
+      ((equal op "stream-create") (issue m h "stream" 0))
+      ((equal op "stream-capturing") (need-stream m op x t) m)
+      ((equal op "stream-sync")
+       (need-stream m op x t)
+       (let ((s (if (= x 0) m (put-handle m x (handle-with-state (need-handle m op x "stream") "drained")))))
+         (drain-recorded s x (map-keys (mock-handles s)))))
+      ((equal op "stream-destroy") (release m op x "stream"))
+      ((equal op "event-create") (issue m h "event" 0))
+      ((equal op "event-record")
+       (need-handle m op x "event")
+       (put-handle (submit m op y) x (make-handle "event" "live" y)))
+      ((equal op "event-sync") (put-handle m x (handle-with-state (need-handle m op x "event") "drained")))
+      ((equal op "event-elapsed") (need-handle m op x "event") (need-handle m op y "event") m)
+      ((equal op "event-destroy") (release m op x "event"))
+      ((equal op "capture-begin") (need-stream m op x nil) (mock-with-capturing m x))
+      ((equal op "capture-end")
+       (need-stream m op x nil) (same "mock capture ended on owning stream" x (mock-capturing m))
+       (issue (mock-with-capturing m 0) h "graph" 0))
+      ((equal op "graph-instantiate") (need-handle m op x "graph") (issue m h "graph_exec" 0))
+      ((equal op "graph-launch")
+       (put-handle (submit m op y) x (handle-with-state (need-handle m op x "graph_exec") "live")))
+      ((equal op "graph-exec-destroy") (release m op x "graph_exec"))
+      ((equal op "graph-destroy") (release m op x "graph"))
+      ((equal op "hlt-create") (issue m h "hlt" 0))
+      ((equal op "hlt-version") (need-handle m op x "hlt") m)
+      ((equal op "hlt-destroy") (release m op x "hlt"))
+      ((equal op "launch")
+       (let ((mod (function-module m op x)))
+         (put-handle (submit m op y) mod (handle-with-state (need-handle m op mod "module") "live"))))
+      (t m))))
+;; Count all native handles of a kind still owed a release, including already drained handles.
+(def- outstanding ((m Mock) (xs (list int)) (kind str)) -> i64
+  (if (null xs) 0
+    (let ((v (map-get (mock-handles m) (car xs))))
+      (fx+ (if (and (equal (handle-kind v) kind) (not (equal (handle-state v) "freed"))) 1 0)
+           (outstanding m (cdr xs) kind)))))
+;; Snapshot the driver's ownership, not the session's possibly incorrect account of it.
+(def- owed ((x (e/RocmSession Mock)) (kind str)) -> i64
+  (let ((m (e/rocmsession-world x))) (outstanding m (map-keys (mock-handles m)) kind)))
+
+;; Pure recording driver.
+(impl (e/RocmDriver Mock)
+  ;; Validate each native call, but only commit its state transition when it succeeds.
+  (def rocm-drv-call ((world Mock) (x (e/RocmSession Mock)) (c e/RocmCall))
+      -> (pair e/RocmRet (e/RocmSession Mock))
+    (let* ((op (e/rocmcall-op c))
+           (fails (and (equal op (mock-fail-op world)) (fx> (mock-fail-left world) 0)
+                       (or (= (mock-fail-handle world) 0) (= (mock-fail-handle world) (e/rocmcall-x c)))))
+           (handle (if (and (equal op "malloc") (> (mock-malloc-ptr world) 0))
+                     (mock-malloc-ptr world) (mock-next world)))
+           (updated (mock-effects world op c handle))
+           (m1 (mock-with-next
+                 (mock-with-fail-left
+                   (mock-with-calls (if fails world updated) (cons c (mock-calls world)))
+                   (if fails (fx- (mock-fail-left world) 1) (mock-fail-left world)))
+                 (if (> (mock-next world) 18446744073692774399) 4096 (+ (mock-next world) 16777216))))
+           (y (e/rocmsession-with-world x m1))
+           (y2 (if (mock-tamper world) (e/rocm-session-new m1 0 99) y))
+           (ret (cond
+                  (fails (e/rocm-ret (mock-fail-rc world)))
+                  ((equal op "hip-version") (e/make-rocmret 0 0 (mock-hip-ver world) 0 ""))
+                  ((equal op "hiprtc-version") (e/make-rocmret 0 0 9 0 ""))
+                  ((equal op "device-count") (e/make-rocmret 0 0 (mock-count world) 0 ""))
+                  ((equal op "device-props")
+                   (e/make-rocmret 0 0 (mock-warp world) 0 (mock-arch world)))
+                  ((equal op "get-device") (e/make-rocmret 0 0 (mock-current world) 0 ""))
+                  ((equal op "stream-capturing")
+                   (e/make-rocmret 0 0 (if (and (not (= (mock-capturing world) 0))
+                                               (= (mock-capturing world) (e/rocmcall-x c))) 1
+                                        (mock-capture world)) 0 ""))
+                  ((equal op "func-local-size") (e/make-rocmret 0 0 (mock-local world) 0 ""))
+                  ((equal op "event-elapsed") (e/make-rocmret 0 0 1065353216 0 ""))
+                  ((equal op "hlt-version") (e/make-rocmret 0 0 100000 0 ""))
+                  ((member op '("compile" "module-load" "module-function" "malloc" "stream-create"
+                                "event-create" "capture-end" "graph-instantiate" "hlt-create"))
+                   (e/make-rocmret 0 handle 0 0 ""))
+                  ((member op '("hip-init" "set-device" "free-image" "module-unload" "device-sync"
+                                "free" "memcpy" "memset" "stream-destroy" "stream-sync" "event-record"
+                                "event-sync" "event-destroy" "capture-begin" "graph-launch"
+                                "graph-exec-destroy" "graph-destroy" "hlt-destroy" "launch")) (e/rocm-ret 0))
+                  (t (error (cat "engine_rocm_test FAIL: unexpected driver opcode " op))))))
+      (cons ret y2))))
+
+;; Admission, codecs, spans and the manifest.
+(def- test-abi () -> i64
+  (tally
+    (list
+      (same "backend" (a/rocm-backend-id) 2)
+      (same "device type" (a/rocm-device-type) 10)
+      (chk "hip low" (a/rocm-hip-ver-ok 70000000))
+      (chk "hip high" (a/rocm-hip-ver-ok 70099999))
+      (chk "hip 7.1 refused" (not (a/rocm-hip-ver-ok 70100000)))
+      (chk "hiprtc" (a/rocm-hiprtc-ver-ok 9 0))
+      (chk "hipblaslt bounds" (and (a/rocm-hipblaslt-ver-ok 100000) (not (a/rocm-hipblaslt-ver-ok 200000))))
+      (chk "rocblas" (and (a/rocm-rocblas-ver-ok "5.0.1") (not (a/rocm-rocblas-ver-ok "5.1.0"))))
+      (chk "rccl" (and (a/rocm-rccl-ver-ok 22600) (not (a/rocm-rccl-ver-ok 22700))))
+      (chk "gfx942 suffix" (a/rocm-arch-admitted "gfx942:sramecc+" 64))
+      (chk "gfx950" (a/rocm-arch-admitted "gfx950" 64))
+      (chk "gfx940 refused" (not (a/rocm-arch-admitted "gfx940" 64)))
+      (chk "gfx9420 refused" (not (a/rocm-arch-admitted "gfx9420" 64)))
+      (chk "wave32 refused" (not (a/rocm-arch-admitted "gfx942" 32)))
+      (chk "fnuz only gfx942" (and (a/rocm-arch-uses-fnuz "gfx942:x") (not (a/rocm-arch-uses-fnuz "gfx950"))))
+      (same "arch base" (a/rocm-arch-base "gfx942:sramecc+") "gfx942")
+      (same "flags" (a/rocm-hiprtc-flags "gfx950")
+            (list "-fno-fast-math" "-ffp-contract=off" "--offload-arch=gfx950" "-O3"))
+      (same "e4m3 zero" (a/rocm-ocp-e4m3-to-fnuz 128) 0)
+      (same "e4m3 nan" (a/rocm-ocp-e4m3-to-fnuz 255) 128)
+      (same "e4m3 finite" (a/rocm-ocp-e4m3-to-fnuz 56) 56)
+      (same "fnuz e4m3 nan" (a/rocm-fnuz-e4m3-to-ocp 128) 127)
+      (same "fnuz e4m3 saturate" (a/rocm-fnuz-e4m3-to-ocp 255) 254)
+      (same "e5m2 inf" (a/rocm-ocp-e5m2-to-fnuz 124) 128)
+      (same "fnuz e5m2 saturate" (a/rocm-fnuz-e5m2-to-ocp 127) 123)
+      (same "bf16 rne down" (a/rocm-f32-bits-to-bf16 1065353216) 16256)
+      (same "bf16 nan" (a/rocm-f32-bits-to-bf16 2143289344) 32767)
+      (same "bf16 widen" (a/rocm-bf16-to-f32-bits 16256) 1065353216)
+      (chk "fp8 gemm ok" (a/rocm-fp8-gemm-valid 28 29 0 5 1.0 nil))
+      (chk "fp8 e5m2 pair refused" (not (a/rocm-fp8-gemm-valid 29 29 0 0 1.0 nil)))
+      (chk "fp8 mixed refused" (not (a/rocm-fp8-gemm-valid 28 1000 0 0 1.0 nil)))
+      (chk "fp8 bias refused" (not (a/rocm-fp8-gemm-valid 28 28 28 0 1.0 nil)))
+      (chk "fp8 silu refused" (not (a/rocm-fp8-gemm-valid 28 28 0 6 1.0 nil)))
+      (chk "fp8 alpha" (not (a/rocm-fp8-gemm-valid 28 28 0 0 1.0e+38 t)))
+      (same "span high" (a/rocm-span-check 9223372036854775808 16 8) 0)
+      (same "span 2^62" (a/rocm-span-check 4611686018427387904 16 8) 0)
+      (same "span last representable end" (a/rocm-span-check 18446744073709551600 15 8) 0)
+      (same "span end wraps to zero" (a/rocm-span-check 18446744073709551600 16 8) -15)
+      (same "span wrap" (a/rocm-span-check 18446744073709551600 17 1) -15)
+      (same "span null" (a/rocm-span-check 0 16 8) -1)
+      (same "span align" (a/rocm-span-check 4098 16 8) -16)
+      (same "safe mul cap" (a/rocm-safe-mul 576460752303423487 2) -1)
+      (same "safe mul zero" (a/rocm-safe-mul 0 2) -1)
+      (chk "cap wide" (a/rocm-cap-ok 10 9223372036854775807))
+      (same "sticky" (a/rocm-hip-status 710) -12)
+      (same "ordinary hip" (a/rocm-hip-status 201) -2)
+      (same "verb count" (a/rocm-verb-count) 96)
+      (chk "manifest sorted" (a/rocm-manifest-sorted))
+      (same "alloc disp" (a/rocm-verb-lookup "ALLOC") 1)
+      (same "ext multi container" (a/rocm-verb-lookup "EXT_MULTI") 4)
+      (same "cgraph begin control" (a/rocm-verb-lookup "CGRAPH_BEGIN") 3)
+      (same "free eager" (a/rocm-verb-lookup "FREE") 2)
+      (same "unknown denied" (a/rocm-verb-lookup "NOPE") 0)
+      (same "empty denied" (a/rocm-verb-lookup "") 0)
+      (same "last verb" (a/rocm-verb-name-at 95) "XFORM_SWIGLU_FWD")
+      (same "verb past end" (a/rocm-verb-name-at 96) "")
+      (chk "gemm wired" (a/rocm-verb-wired "GEMM"))
+      (chk "cast deferred" (not (a/rocm-verb-wired "CAST")))
+      (chk "capture allows gemm" (a/rocm-verb-allowed-in-capture "GEMM"))
+      (chk "capture refuses free" (not (a/rocm-verb-allowed-in-capture "FREE")))
+      (chk "capture refuses unknown" (not (a/rocm-verb-allowed-in-capture "NOPE")))
+      (same "fsm kernels" (len (a/rocm-kernel-names 1)) 4)
+      (same "tier1 kernels" (len (a/rocm-kernel-names 0)) 8)
+      (same "bad module kernels" (a/rocm-kernel-names 4) nil)
+      (same "registered verbs" (e/rocm-verb-names) nil)
+      (same "registry owner" (e/rocm-registry-owner "GEMM") nil))))
+
+;; Initialization, module cache, spill and capture preparation.
+(def- test-init () -> i64
+  (let* ((r (e/rocm-init-device (sess (mock)) 1)) (x (sx r))
+         (again (e/rocm-init-device x 1))
+         (m (e/rocm-ensure-module x 1 1 0)) (mx (sx m))
+         (m2 (e/rocm-ensure-module mx 1 1 0))
+         (spill (e/rocm-ensure-module (sess (mock-with-local (mock) 16)) 0 1 0))
+         (cap (e/rocm-ensure-module (sess (mock-with-capture (mock) 1)) 0 1 0))
+         (invalid (e/rocm-ensure-module (sess (mock-with-capture (mock) 2)) 0 1 0)))
+    (tally
+      (list
+        (same "init rc" (e/rocmans-rc r) 0)
+        (same "init calls" (ops x)
+              (list "hip-version" "hiprtc-version" "hip-init" "device-count" "device-props"))
+        (same "arch cached" (e/rocm-dev-arch x 1) "gfx942")
+        (same "warp cached" (e/rocm-dev-warp x 1) 64)
+        (same "init again local" (ops (sx again)) (ops x))
+        (same "dev bound" (e/rocmans-rc (e/rocm-init-device (sess (mock)) 8)) -1)
+        (same "dev negative" (e/rocmans-rc (e/rocm-init-device (sess (mock)) -1)) -1)
+        (same "dev past count"
+              (e/rocmans-rc (e/rocm-init-device (sess (mock-with-count (mock) 1)) 1)) -1)
+        (same "bad version"
+              (e/rocmans-rc (e/rocm-init-device (sess (mock-with-hip-ver (mock) 60100000)) 0)) -6)
+        (same "bad arch"
+              (e/rocmans-rc (e/rocm-init-device (sess (mock-with-arch (mock) "gfx90a")) 0)) -6)
+        (same "bad warp"
+              (e/rocmans-rc (e/rocm-init-device (sess (mock-with-warp (mock) 32)) 0)) -6)
+        (same "init failure" (e/rocmans-rc (e/rocm-init-device (sess (failing "hip-init" 201)) 0)) -7)
+        (same "sticky init" (e/rocmans-rc (e/rocm-init-device (sess (failing "hip-init" 700)) 0)) -12)
+        (same "module rc" (e/rocmans-rc m) 0)
+        (same "module functions" (count-op (ops mx) "module-function") 4)
+        (same "module spill checks" (count-op (ops mx) "func-local-size") 4)
+        (chk "fn cached" (> (e/rocm-cached-fn mx 1 8) 0))
+        (same "fn slot bound" (e/rocm-cached-fn mx 1 20) 0)
+        (same "module cached compiles once" (count-op (ops (sx m2)) "compile") 1)
+        (same "device restored" (mock-current (e/rocmsession-world mx)) 0)
+        (same "spill rc" (e/rocmans-rc spill) -13)
+        (same "spill unloaded" (count-op (ops (sx spill)) "module-unload") 1)
+        (same "spill not cached" (e/rocm-cached-fn (sx spill) 0 8) 0)
+        (same "spill image freed" (count-op (ops (sx spill)) "free-image") 1)
+        (same "capture unprepared" (e/rocmans-rc cap) -10)
+        (same "capture didn't compile" (count-op (ops (sx cap)) "compile") 0)
+        (same "capture didn't init" (count-op (ops (sx cap)) "hip-init") 0)
+        (same "invalidated capture" (e/rocmans-rc invalid) -14)
+        (same "prepared capture ok"
+              (e/rocmans-rc (e/rocm-ensure-module
+                              (e/rocmsession-with-world mx
+                                                       (mock-with-capture (e/rocmsession-world mx) 1))
+                              1 1 0)) 0)
+        (same "compile failure"
+              (e/rocmans-rc (e/rocm-ensure-module (sess (failing "compile" -3)) 0 1 0)) -3)
+        (same "load failure"
+              (e/rocmans-rc (e/rocm-ensure-module (sess (failing "module-load" 201)) 0 1 0)) -2)
+        (same "bad module" (e/rocmans-rc (e/rocm-ensure-module (sess (mock)) 0 4 0)) -1)
+        (same "capturing query"
+              (e/rocmans-n (e/rocm-thread-is-capturing (sess (mock-with-capture (mock) 1)) 0)) 1)
+        (same "invalidated query"
+              (e/rocmans-rc (e/rocm-thread-is-capturing (sess (mock-with-capture (mock) 2)) 0)) -14)
+        (same "tamper didn't erase device"
+              (e/rocm-dev-arch (sx (e/rocm-init-device (sess (mock-with-tamper (mock) t)) 0)) 0)
+              "gfx942")))))
+
+;; A valid fp16 FSM mask.
+(def- mask16 ((x (e/RocmSession Mock))) -> (e/RocmAns Mock)
+  (e/rocm-fsm-mask-fp16 x (p 1) 131072 (p 2) 8192 2 65536 2048 0))
+
+;; Every checked kernel, plus validation order and high addresses.
+(def- test-launches () -> i64
+  (let* ((x0 (sess (mock)))
+         (r1 (mask16 x0)) (x1 (sx r1))
+         (r2 (e/rocm-fsm-argmax-fp16 x1 (p 1) 131072 (p 3) 2 2 65536 0)) (x2 (sx r2))
+         (r3 (e/rocm-embed-rmsnorm x2 (p 1) 4096 (p 2) 64 (p 3) 4096 64 64 0.000001 0)) (x3 (sx r3))
+         (r4 (e/rocm-embed-flash x3 (p 1) (p 2) (p 3) 8192 (p 4) 8192 (p 5) 3 (p 6)
+                                 2 4 32 64 32 0.125 1 0)) (x4 (sx r4))
+         (r5 (e/rocm-embed-pool x4 (p 1) 4096 (p 5) 3 (p 3) 128 64 2 64 0 1 0)) (x5 (sx r5))
+         (r6 (e/rocm-serve-embed-lookup x5 (p 1) 16 (p 2) 65536 (p 3) 1024 16 64 1024 0)) (x6 (sx r6))
+         (r7 (e/rocm-serve-rmsnorm x6 (p 1) 4096 (p 2) 64 (p 3) 4096 64 64 0.000001 0)) (x7 (sx r7))
+         (r8 (e/rocm-serve-gemv x7 (p 1) 64 (p 2) 8192 (p 3) 128 128 64 0)) (x8 (sx r8))
+         (r9 (e/rocm-serve-decode-attn x8 (p 1) 1024 (p 2) (p 3) 16384 (p 4) 1024
+                                       2 8 2 64 64 0.125 0)) (x9 (sx r9))
+         (ls (launches x9))
+         (high-stream (e/rocm-stream-create (sess (mock-with-next (mock) 18446744073709551615))))
+         (hi (e/rocm-fsm-mask-fp32 (sx high-stream) 9223372036854775808 262144 4611686018427387904
+                                   8192 1 262144 8192 (e/rocmans-handle high-stream))))
+    (fx+ (test-launch-oracle x9 ls)
+      (tally (list
+        (same "all launches ok" (list (e/rocmans-rc r1) (e/rocmans-rc r2) (e/rocmans-rc r3)
+                                      (e/rocmans-rc r4) (e/rocmans-rc r5) (e/rocmans-rc r6)
+                                      (e/rocmans-rc r7) (e/rocmans-rc r8) (e/rocmans-rc r9))
+              (list 0 0 0 0 0 0 0 0 0))
+        (same "launch count with validator" (len ls) 10)
+        (same "mask slot" (e/rocmcall-n (nth 0 ls)) 9)
+        (same "mask grid" (e/rocmcall-grid (nth 0 ls)) (list 32 2 1))
+        (same "mask args" (e/rocmcall-args (nth 0 ls)) (list (p 1) (p 2) 2 65536 2048))
+        (same "argmax grid" (e/rocmcall-grid (nth 1 ls)) (list 2 1 1))
+        (same "validator first" (e/rocmcall-n (nth 3 ls)) 15)
+        (same "validator block" (e/rocmcall-m (nth 3 ls)) 64)
+        (same "flash slot" (e/rocmcall-n (nth 4 ls)) 13)
+        (same "flash grid" (e/rocmcall-grid (nth 4 ls)) (list 2 4 2))
+        (same "pool slot" (e/rocmcall-n (nth 5 ls)) 14)
+        (same "lookup slot" (e/rocmcall-n (nth 6 ls)) 16)
+        (same "serve rmsnorm slot" (e/rocmcall-n (nth 7 ls)) 17)
+        (same "gemv grid" (e/rocmcall-grid (nth 8 ls)) (list 32 1 1))
+        (same "decode grid" (e/rocmcall-grid (nth 9 ls)) (list 16 1 1))
+        (same "modules compiled once each" (count-op (ops x9) "compile") 3)
+        (same "high addresses" (e/rocmans-rc hi) 0)
+        (same "high arg" (nth 0 (e/rocmcall-args (car (launches (sx hi))))) 9223372036854775808)
+        (same "high stream unwrapped" (e/rocmcall-y (car (launches (sx hi)))) 18446744073709551615)
+        (same "bf16 slot"
+              (e/rocmcall-n (car (launches (sx (e/rocm-fsm-mask-bf16 (sess (mock)) (p 1) 64 (p 2)
+                                                                      2 1 64 2 0))))) 10)
+        (same "batch invalid"
+              (e/rocmans-rc (e/rocm-fsm-mask-fp16 (sess (mock)) (p 1) 64 (p 2) 2 65536 64 2 0)) -1)
+        (same "words too few"
+              (e/rocmans-rc (e/rocm-fsm-mask-fp16 (sess (mock)) (p 1) 4096 (p 2) 2 1 4096 2 0)) -1)
+        (same "capacity oob"
+              (e/rocmans-rc (e/rocm-fsm-mask-fp16 (sess (mock)) (p 1) 63 (p 2) 2 1 64 2 0)) -15)
+        (same "null invalid"
+              (e/rocmans-rc (e/rocm-fsm-mask-fp16 (sess (mock)) 0 64 (p 2) 2 1 64 2 0)) -1)
+        (same "align error"
+              (e/rocmans-rc (e/rocm-fsm-mask-fp16 (sess (mock)) (+ (p 1) 1) 64 (p 2) 2 1 64 2 0)) -16)
+        (same "overlap error"
+              (e/rocmans-rc (e/rocm-fsm-mask-fp16 (sess (mock)) (p 1) 4096 (p 1) 128 1 4096 128 0)) -5)
+        (same "wrapping error"
+              (e/rocmans-rc (e/rocm-fsm-mask-fp16 (sess (mock)) 18446744073709551552 64 (p 2) 2 1 64 2 0))
+              -15)
+        (same "invalid made no calls"
+              (ops (sx (e/rocm-fsm-mask-fp16 (sess (mock)) 0 64 (p 2) 2 1 64 2 0))) nil)
+        (same "flash causal"
+              (e/rocmans-rc (e/rocm-embed-flash (sess (mock)) (p 1) (p 2) (p 3) 8192 (p 4) 8192
+                                                (p 5) 3 (p 6) 2 4 32 64 32 0.125 2 0)) -1)
+        (same "flash err overlap"
+              (e/rocmans-rc (e/rocm-embed-flash (sess (mock)) (p 1) (p 2) (p 3) 8192 (p 4) 8192
+                                                (p 5) 3 (p 4) 2 4 32 64 32 0.125 1 0)) -5)
+        (same "pool mode"
+              (e/rocmans-rc (e/rocm-embed-pool (sess (mock)) (p 1) 4096 (p 5) 3 (p 3) 128
+                                               64 2 64 3 1 0)) -1)
+        (same "decode heads"
+              (e/rocmans-rc (e/rocm-serve-decode-attn (sess (mock)) (p 1) 1024 (p 2) (p 3) 16384
+                                                      (p 4) 1024 2 7 2 64 64 0.125 0)) -1)
+        (same "decode zero kv heads"
+              (e/rocmans-rc (e/rocm-serve-decode-attn (sess (mock)) (p 1) 1024 (p 2) (p 3) 16384
+                                                      (p 4) 1024 2 8 0 64 64 0.125 0)) -1)
+        (same "gemv grid bound"
+              (e/rocmans-rc (e/rocm-serve-gemv (sess (mock)) (p 1) 64 (p 2) 8192 (p 3) 128
+                                               67108864 64 0)) -1)
+        (same "rmsnorm cols"
+              (e/rocmans-rc (e/rocm-embed-rmsnorm (sess (mock)) (p 1) 4096 (p 2) 64 (p 3) 4096
+                                                  64 16385 0.1 0)) -1)
+        (same "validator failure stops flash"
+              (count-op (ops (sx (e/rocm-embed-flash (sess (failing "launch" 201)) (p 1) (p 2) (p 3)
+                                                     8192 (p 4) 8192 (p 5) 3 (p 6) 2 4 32 64 32 0.125 1 0)))
+                        "launch") 1)
+        (same "capture launch unprepared"
+              (e/rocmans-rc (mask16 (sess (mock-with-capture (mock) 1)))) -10))))))
+
+;; Memory, resources, drain-before-free, taint, fork and close.
+(def- test-memory () -> i64
+  (let* ((a1 (e/rocm-malloc (sess (mock)) 4096)) (x1 (sx a1)) (ptr (e/rocmans-handle a1))
+         (drain-fail (e/rocm-free
+                       (e/rocmsession-with-world x1 (fail-next (e/rocmsession-world x1) "device-sync" 0 201)) ptr))
+         (freed (e/rocm-free (sx drain-fail) ptr))
+         (s1 (e/rocm-stream-create (sess (mock)))) (sx1 (sx s1)) (stream (e/rocmans-handle s1))
+         (ev (e/rocm-event-create sx1 0)) (ex (sx ev)) (event (e/rocmans-handle ev))
+         (rec (e/rocm-event-record ex event stream))
+         (stop (e/rocm-event-create ex 0))
+         (elapsed (e/rocm-event-elapsed (sx stop) event (e/rocmans-handle stop)))
+         (cap (e/rocm-capture-begin (sx rec) stream 0))
+         (cap-again (e/rocm-capture-begin (sx cap) stream 0))
+         (graph (e/rocm-capture-end (sx cap) stream))
+         (exec (e/rocm-graph-instantiate (sx graph) (e/rocmans-handle graph)))
+         (launch (e/rocm-graph-launch (sx exec) (e/rocmans-handle exec) stream))
+         (hlt (e/rocm-hlt-create (sx launch)))
+         (sticky (mask16 (sess (failing "launch" 700)))) (tx (sx sticky))
+         (ordinary (mask16 (sess (failing "launch" 201)))))
+    (tally
+      (list
+        (same "malloc rc" (e/rocmans-rc a1) 0)
+        (chk "malloc handle" (> ptr 0))
+        (same "malloc zero" (e/rocmans-rc (e/rocm-malloc (sess (mock)) 0)) -1)
+        (same "malloc null taints"
+              (e/rocmans-rc (e/rocm-malloc (sess (mock-with-next (mock) 0)) 16)) -12)
+        (same "malloc overlap taints"
+              (e/rocmans-rc (e/rocm-malloc
+                              (e/rocmsession-with-world x1
+                                                        (mock-with-malloc-ptr
+                                                          (e/rocmsession-world x1) ptr)) 16)) -12)
+        (same "high malloc"
+              (e/rocmans-handle (e/rocm-malloc
+                                  (sess (mock-with-malloc-ptr (mock) 9223372036854775808)) 4096))
+              9223372036854775808)
+        (same "failed drain" (e/rocmans-rc drain-fail) -2)
+        (same "failed drain didn't free" (count-op (ops (sx drain-fail)) "free") 0)
+        (same "retry free" (e/rocmans-rc freed) 0)
+        (same "double free" (e/rocmans-rc (e/rocm-free (sx freed) ptr)) -1)
+        (same "unknown free" (e/rocmans-rc (e/rocm-free (sess (mock)) (p 1))) -1)
+        (same "memcpy" (e/rocmans-rc (e/rocm-memcpy (sess (mock)) (p 1) (p 2) 4096 1)) 0)
+        (same "memcpy overlap"
+              (e/rocmans-rc (e/rocm-memcpy (sess (mock)) (p 1) (p 1) 4096 3)) -5)
+        (same "memcpy kind" (e/rocmans-rc (e/rocm-memcpy (sess (mock)) (p 1) (p 2) 16 5)) -1)
+        (same "memset" (e/rocmans-rc (e/rocm-memset (sess (mock)) (p 1) 255 4096)) 0)
+        (same "memset byte" (e/rocmans-rc (e/rocm-memset (sess (mock)) (p 1) 256 4096)) -1)
+        (chk "stream handle" (> stream 0))
+        (same "event record" (e/rocmans-rc rec) 0)
+        (same "unknown event" (e/rocmans-rc (e/rocm-event-sync (sess (mock)) (p 1))) -1)
+        (same "elapsed passes native start before stop and returns bits"
+              (list (e/rocmans-rc elapsed) (e/rocmans-n elapsed)
+                    (car (mock-calls (e/rocmsession-world (sx elapsed)))))
+              (list 0 1065353216 (call0 "event-elapsed" (mock-next (e/rocmsession-world sx1))
+                                       (mock-next (e/rocmsession-world ex)) 0 0 "")))
+        (same "second capture begin only queries the active stream"
+              (list (e/rocmans-rc cap) (e/rocmans-rc cap-again) (ops (sx cap-again)))
+              (list 0 -14 (append (ops (sx cap)) '("stream-capturing"))))
+        (same "graph created" (e/rocmans-rc graph) 0)
+        (same "graph exec" (e/rocmans-rc exec) 0)
+        (same "graph launch" (e/rocmans-rc launch) 0)
+        (same "hlt version" (e/rocmans-n (e/rocm-hlt-version (sx hlt) (e/rocmans-handle hlt))) 100000)
+        (same "default stream capture refused"
+              (e/rocmans-rc (e/rocm-capture-begin (sess (mock)) 0 0)) -1)
+        (same "stream destroy drains"
+              (let ((r (e/rocm-stream-destroy sx1 stream)))
+                (list (e/rocmans-rc r) (count-op (ops (sx r)) "stream-sync"))) (list 0 1))
+        (same "sticky launch" (e/rocmans-rc sticky) -12)
+        (chk "tainted" (e/rocmsession-tainted tx))
+        (same "tainted launch" (e/rocmans-rc (mask16 tx)) -12)
+        (same "tainted malloc" (e/rocmans-rc (e/rocm-malloc tx 16)) -12)
+        (same "tainted close" (e/rocmans-rc (e/rocm-close tx)) -12)
+        (same "no calls after taint" (ops (sx (e/rocm-close tx))) (ops tx))
+        (same "ordinary launch failure" (e/rocmans-rc ordinary) -2)
+        (chk "ordinary failure usable" (not (e/rocmsession-tainted (sx ordinary))))
+        (same "retry after ordinary" (e/rocmans-rc (mask16 (sx ordinary))) 0)
+        (same "fork" (e/rocmans-rc (e/rocm-enter (sess (mock)) 9999)) -11)
+        (same "forked malloc"
+              (e/rocmans-rc (e/rocm-malloc (sx (e/rocm-enter (sess (mock)) 9999)) 16)) -11)
+        (same "forked made no calls"
+              (ops (sx (e/rocm-malloc (sx (e/rocm-enter (sess (mock)) 9999)) 16))) nil)
+        (same "typed close releases every resource"
+              (let* ((c (e/rocm-close (sx hlt))) (y (sx c)) (o (ops y)))
+                (list (e/rocmans-rc c) (count-op o "device-sync")
+                      (owed y "stream") (owed y "event") (owed y "graph") (owed y "graph_exec") (owed y "hlt")))
+              '(0 1 0 0 0 0 0))
+        (same "swapped capabilities are refused without driver calls"
+              (let ((r (e/rocm-event-record ex stream event))) (list (e/rocmans-rc r) (ops (sx r))))
+              (list -1 (ops ex)))
+        (same "event destroy waits on the event"
+              (let* ((r (e/rocm-event-destroy (sx rec) event)) (y (sx r)))
+                (list (e/rocmans-rc r) (count-op (ops y) "event-sync") (owed y "event"))) '(0 1 0))
+        (same "graph executor destroy drains and releases the executor"
+              (let* ((r (e/rocm-graph-exec-destroy (sx launch) (e/rocmans-handle exec))) (y (sx r)))
+                (list (e/rocmans-rc r) (owed y "graph_exec") (owed y "graph"))) '(0 0 1))
+        (same "close failed drain"
+              (let* ((bad (e/rocmsession-with-world x1 (fail-next (e/rocmsession-world x1) "device-sync" 0 201)))
+                     (r (e/rocm-close bad)))
+                (list (e/rocmans-rc r) (count-op (ops (sx r)) "free"))) '(-2 0))
+        (same "empty close local" (ops (sx (e/rocm-close (sess (mock))))) nil)))))
+
+;; Partial close may release a prefix, then gets a one-shot error freeing the older pointer.
+(def- test-close-allocs () -> i64
+  (let* ((a (e/rocm-malloc (sess (mock)) 32)) (p1 (e/rocmans-handle a))
+         (b (e/rocm-malloc (sx a) 64)) (p2 (e/rocmans-handle b)) (x (sx b))
+         (freed (e/rocm-free x p1)) (closed (e/rocm-close (sx freed)))
+         (again (e/rocm-close (sx closed)))
+         (bad (e/rocmsession-with-world x (fail-next (e/rocmsession-world x) "free" p1 201)))
+         (partial (e/rocm-close bad)) (retry (e/rocm-close (sx partial)))
+         (twice (e/rocm-close (sx retry))))
+    (tally (list (chk "two distinct live allocations" (and (not (= p1 p2)) (fx= (owed x "alloc") 2)))
+                 (same "explicit free preserves other live allocation" (owed (sx freed) "alloc") 1)
+                 (same "close releases remaining allocation" (list (e/rocmans-rc closed) (owed (sx closed) "alloc")) '(0 0))
+                 (same "successful repeated close does not free twice" (ops (sx again)) (ops (sx closed)))
+                 (same "partial close remembers the one failed allocation"
+                       (list (e/rocmans-rc partial) (owed (sx partial) "alloc")) '(-2 1))
+                 (same "retry frees only the failed allocation"
+                       (list (e/rocmans-rc retry) (owed (sx retry) "alloc") (count-op (ops (sx retry)) "free"))
+                       '(0 0 3))
+                 (same "no driver calls after allocation close completes" (ops (sx twice)) (ops (sx retry)))))))
+
+;; A successful module unload cannot be replayed when a later unload fails during the same close.
+(def- test-close-modules () -> i64
+  (let* ((a (e/rocm-ensure-module (sess (mock)) 0 0 0))
+         (b (e/rocm-ensure-module (sx a) 0 1 0)) (x (sx b))
+         (second (nth 1 (e/rocmdev-mods (car (e/rocmsession-devices x)))))
+         (bad (e/rocmsession-with-world x (fail-next (e/rocmsession-world x) "module-unload" second 201)))
+         (partial (e/rocm-close bad)) (retry (e/rocm-close (sx partial))) (again (e/rocm-close (sx retry))))
+    (tally (list (same "two loaded modules" (owed x "module") 2)
+                 (same "partial close retains only failed module"
+                       (list (e/rocmans-rc partial) (owed (sx partial) "module")) '(-2 1))
+                 (same "unloaded module no longer has cached functions" (e/rocm-cached-fn (sx partial) 0 0) 0)
+                 (same "retry unloads only the remaining module"
+                       (list (e/rocmans-rc retry) (owed (sx retry) "module") (count-op (ops (sx retry)) "module-unload"))
+                       '(0 0 3))
+                 (same "successful repeated close does not unload twice" (ops (sx again)) (ops (sx retry)))))))
+
+;; An ordinary host-release error after verification must retain both native objects for teardown.
+(def- test-image-release () -> i64
+  (let* ((r (e/rocm-ensure-module (sess (failing "free-image" 201)) 1 1 0)) (x (sx r))
+         (a (e/rocm-malloc x 16)) (c (e/rocm-close (sx a))) (y (sx c)))
+    (tally (list (same "free-image 201 remains ordinary" (e/rocmans-rc r) -2)
+                 (same "free-image 201 does not poison session" (e/rocmsession-tainted x) nil)
+                 (same "image release failed after full verification"
+                       (list (count-op (ops x) "func-local-size") (count-op (ops x) "free-image")) '(4 1))
+                 (same "failed image release does not publish functions" (e/rocm-cached-fn x 1 8) 0)
+                 (same "caller remains bound to original device" (mock-current (e/rocmsession-world x)) 0)
+                 (same "session usable after free-image 201" (e/rocmans-rc a) 0)
+                 (same "close releases module, host image, and allocation after free-image 201"
+                       (list (e/rocmans-rc c) (owed y "module") (owed y "image") (owed y "alloc")
+                             (count-op (ops y) "module-unload") (count-op (ops y) "free-image")) '(0 0 0 0 1 2))))))
+
+;; Exercise precedence and capacity with asymmetric sizes, then check a less common sticky HIP result.
+(def- test-fault-boundaries () -> i64
+  (let* ((x (sess (mock)))
+         (null-logits (e/rocm-fsm-mask-fp16 x 0 63 (p 2) 2 1 64 2 0))
+         (null-mask (e/rocm-fsm-mask-fp16 x (p 1) 64 0 1 1 64 2 0))
+         (misaligned (e/rocm-fsm-mask-fp16 x (+ (p 1) 1) 63 (p 2) 2 1 64 2 0))
+         (short-kv (e/rocm-serve-decode-attn x (p 1) 1024 (p 2) (p 3) 16383 (p 4) 1024 2 8 2 64 64 0.125 0))
+         (exact-kv (e/rocm-serve-decode-attn x (p 1) 1024 (p 2) (p 3) 16384 (p 4) 1024 2 8 2 64 64 0.125 0))
+         (fatal (mask16 (sess (failing "launch" 719)))) (y (sx fatal)) (closed (e/rocm-close y)))
+    (tally (list (same "undersized capacity beats null logits" (list (e/rocmans-rc null-logits) (ops (sx null-logits))) '(-15 nil))
+                 (same "undersized capacity beats null mask" (list (e/rocmans-rc null-mask) (ops (sx null-mask))) '(-15 nil))
+                 (same "undersized capacity beats pointer misalignment" (list (e/rocmans-rc misaligned) (ops (sx misaligned))) '(-15 nil))
+                 (same "KV capacity must cover KV shape, not Q shape"
+                       (list (e/rocmans-rc short-kv) (ops (sx short-kv))) '(-15 nil))
+                 (same "exact KV element capacity is enough" (e/rocmans-rc exact-kv) 0)
+                 (same "HIP 719 poisons the session"
+                       (list (e/rocmans-rc fatal) (e/rocmsession-tainted y) (e/rocmans-rc closed)) '(-12 t -12))
+                 (same "HIP 719 forbids cleanup calls" (ops (sx closed)) (ops y))))))
+
+;; Each call aliases only the named spans; no driver call may follow the refusal.
+(def- test-launch-overlaps () -> i64
+  (let* ((x (sess (mock)))
+         (flash (e/rocm-embed-flash x (p 1) (p 2) (p 3) 8192 (p 4) 8192
+                                    (p 5) 3 (+ (p 5) 4) 2 4 32 64 32 0.125 1 0))
+         (lookup (e/rocm-serve-embed-lookup x (p 1) 16 (p 2) 65536 (+ (p 2) 2) 1024 16 64 1024 0))
+         (gemv (e/rocm-serve-gemv x (p 1) 64 (p 2) 8192 (+ (p 2) 2) 128 128 64 0))
+         (decode (e/rocm-serve-decode-attn x (p 1) 1024 (p 2) (p 3) 16384 (+ (p 2) 2) 1024
+                                         2 8 2 64 64 0.125 0)))
+    (tally (list (same "flash error flag overlaps cu_seqlens" (list (e/rocmans-rc flash) (ops (sx flash))) '(-5 nil))
+                 (same "lookup output overlaps its table" (list (e/rocmans-rc lookup) (ops (sx lookup))) '(-5 nil))
+                 (same "GEMV output overlaps weights" (list (e/rocmans-rc gemv) (ops (sx gemv))) '(-5 nil))
+                 (same "decode output overlaps K" (list (e/rocmans-rc decode) (ops (sx decode))) '(-5 nil))))))
+
+;; The C ABI uses eight-byte parameter offsets, with independent pointer/scalar widths listed here.
+(def- expect-launch ((x (e/RocmSession Mock)) (c e/RocmCall) (slot i64) (grid (list i64))
+                     (block i64) (args (list int)) (widths (list i64))) -> bool
+  (same (cat "exact HIP launch slot " (str slot)) c
+        (e/make-rocmcall "launch" (e/rocm-cached-fn x 0 slot) 0 0 slot block "" grid args widths)))
+
+;; Full operand, width and grid oracle for the checked launches, including asymmetric dimensions and scale.
+(def- test-launch-oracle ((x (e/RocmSession Mock)) (ls (list e/RocmCall))) -> i64
+  (tally (list
+           (expect-launch x (nth 0 ls) 9 '(32 2 1) 256 (list (p 1) (p 2) 2 65536 2048) '(8 8 4 4 4))
+           (expect-launch x (nth 1 ls) 11 '(2 1 1) 256 (list (p 1) 2 65536 (p 3)) '(8 4 4 8))
+           (expect-launch x (nth 2 ls) 12 '(64 1 1) 256 (list (p 1) (p 2) (p 3) 64 64 897988541) '(8 8 8 4 4 4))
+           (expect-launch x (nth 3 ls) 15 '(1 1 1) 64 (list (p 5) 2 64 32 (p 6)) '(8 4 4 4 8))
+           (expect-launch x (nth 4 ls) 13 '(2 4 2) 256
+                          (list (p 1) (p 2) (p 3) (p 4) (p 5) 2 4 32 64 32 1040187392 1 (p 6))
+                          '(8 8 8 8 8 4 4 4 4 4 4 4 8))
+           (expect-launch x (nth 5 ls) 14 '(2 1 1) 256 (list (p 1) (p 5) (p 3) 64 2 64 0 1) '(8 8 8 4 4 4 4 4))
+           (expect-launch x (nth 6 ls) 16 '(16 1 1) 256 (list (p 1) (p 2) (p 3) 16 64 1024) '(8 8 8 4 4 4))
+           (expect-launch x (nth 7 ls) 17 '(64 1 1) 256 (list (p 1) (p 2) (p 3) 64 64 897988541) '(8 8 8 4 4 4))
+           (expect-launch x (nth 8 ls) 18 '(32 1 1) 256 (list (p 1) (p 2) (p 3) 128 64) '(8 8 8 4 4))
+           (expect-launch x (nth 9 ls) 19 '(16 1 1) 256 (list (p 1) (p 2) (p 3) (p 4) 2 8 2 64 64 1040187392)
+                          '(8 8 8 8 4 4 4 4 4 4)))))
+
+;; A strict tape consumes exactly one expected C-boundary operation and result per call.
+(struct Tape (steps (list (pair e/RocmCall e/RocmRet))))
+
+;; No unlisted call is permitted, including a cleanup operation after a fatal result.
+(impl (e/RocmDriver Tape)
+  (def rocm-drv-call ((world Tape) (x (e/RocmSession Tape)) (got e/RocmCall))
+      -> (pair e/RocmRet (e/RocmSession Tape))
+    (let ((xs (tape-steps world)))
+      (if (null xs) (error (cat "engine_rocm_test FAIL: unexpected " (e/rocmcall-op got)))
+        (let ((step (car xs)))
+          (same "C ABI driver call" got (car step))
+          (cons (cdr step) (e/rocmsession-with-world x (make-tape (cdr xs)))))))))
+
+;; Construct independent expected scalar driver operands; unused fields must be zero.
+(def- call0 ((op str) (x int) (y int) (z int) (n i64) (text str)) -> e/RocmCall
+  (e/make-rocmcall op x y z n 0 text nil nil nil))
+
+;; Expected call returning only a status.
+(def- status-step ((op str) (x int) (n i64) (rc i64)) -> (pair e/RocmCall e/RocmRet)
+  (cons (call0 op x 0 0 n "") (e/rocm-ret rc)))
+
+;; Expected call returning small HIP fields.
+(def- small-step ((op str) (x int) (n i64) (out i64) (m i64) (text str)) -> (pair e/RocmCall e/RocmRet)
+  (cons (call0 op x 0 0 n "") (e/make-rocmret 0 0 out m text)))
+
+;; Expected call returning an exact native handle.
+(def- handle-step ((op str) (x int) (n i64) (text str) (h int)) -> (pair e/RocmCall e/RocmRet)
+  (cons (call0 op x 0 0 n text) (e/make-rocmret 0 h 0 0 "")))
+
+;; Cold module negotiation up to symbol resolution, including live capture and the active device.
+(def- compile-prefix () -> (list (pair e/RocmCall e/RocmRet))
+  (list (small-step "stream-capturing" 0 0 0 0 "") (small-step "hip-version" 0 0 70000000 0 "")
+        (small-step "hiprtc-version" 0 0 9 0 "") (status-step "hip-init" 0 0 0)
+        (small-step "device-count" 0 0 2 0 "") (small-step "device-props" 0 0 64 0 "gfx950:xnack-")
+        (handle-step "compile" 0 1 "gfx950" 9223372036854776832)))
+
+;; Load the image under device zero, accepting either a valid or null native output from the fake HIP driver.
+(def- cold-module ((h int)) -> (list (pair e/RocmCall e/RocmRet))
+  (append (compile-prefix) (list (small-step "get-device" 0 0 0 0 "")
+                                 (handle-step "module-load" 9223372036854776832 0 "" h))))
+
+;; C-oracle checks: stop inside symbol lookup and preserve spill as the first error if unload poisons HIP.
+(def- test-module-oracle () -> i64
+  (let* ((f (e/rocm-session-new (make-tape (append (cold-module 9223372036854777856)
+                                 (list (cons (call0 "module-function" 9223372036854777856 0 0 0
+                                                   "alien_fsm_apply_mask_fp32") (e/rocm-ret 700))))) 1 1))
+         (r (e/rocm-ensure-module f 0 1 0))
+         (s (e/rocm-session-new (make-tape (append (cold-module 9223372036854777856)
+                              (list (handle-step "module-function" 9223372036854777856 0
+                                                 "alien_fsm_apply_mask_fp32" 9223372036854778880)
+                                    (small-step "func-local-size" 9223372036854778880 0 1 0 "")
+                                    (small-step "stream-capturing" 0 0 0 0 "") (status-step "device-sync" 0 0 0)
+                                    (small-step "get-device" 0 0 0 0 "")
+                                    (status-step "module-unload" 9223372036854777856 0 710)))) 1 2))
+         (q (e/rocm-ensure-module s 0 1 0)) (x (e/rocmans-session q))
+         (blocked (e/rocm-malloc x 4096)))
+    (tally (list (same "sticky symbol lookup" (e/rocmans-rc r) -12)
+                 (same "symbol lookup oracle consumed" (tape-steps (e/rocmsession-world (e/rocmans-session r))) nil)
+                 (same "spill remains first after sticky unload" (e/rocmans-rc q) -13)
+                 (same "no cleanup or retry after sticky unload" (e/rocmans-rc blocked) -12)
+                 (same "cleanup oracle consumed" (tape-steps (e/rocmsession-world (e/rocmans-session blocked))) nil)))))
+
+;; Null module handles must not be dereferenced. Fatal get, bind and load errors stop at their call site.
+(def- test-load-refusals () -> i64
+  (let* ((img 9223372036854776832)
+         (nod (append (cold-module 0) (list (status-step "free-image" img 0 0))))
+         (get (append (compile-prefix) (list (status-step "get-device" 0 0 710))))
+         (get-free (append (compile-prefix) (list (status-step "get-device" 0 0 201)
+                                                 (status-step "free-image" img 0 0))))
+         (bind (append (compile-prefix) (list (small-step "get-device" 0 0 1 0 "")
+                                              (status-step "set-device" 0 0 710))))
+         (bind-free (append (compile-prefix) (list (small-step "get-device" 0 0 1 0 "")
+                                                  (status-step "set-device" 0 0 201)
+                                                  (status-step "free-image" img 0 0))))
+         (load (append (compile-prefix) (list (small-step "get-device" 0 0 1 0 "")
+                                              (status-step "set-device" 0 0 0)
+                                              (status-step "module-load" img 0 710))))
+         (restore (append (compile-prefix) (list (small-step "get-device" 0 0 1 0 "")
+                                                 (status-step "set-device" 0 0 0)
+                                                 (status-step "module-load" img 0 1)
+                                                 (status-step "set-device" 0 1 710)))))
+    (tally (list (expect-load-refusal "null module" nod -2)
+                 (expect-load-refusal "fatal current device" get -12)
+                 (expect-load-refusal "failed get-device frees the host image" get-free -2)
+                 (expect-load-refusal "fatal binding" bind -12)
+                 (expect-load-refusal "failed set-device frees the host image" bind-free -2)
+                 (expect-load-refusal "fatal load" load -12)
+                 (expect-load-refusal "earlier load error beats fatal restore" restore -2)))))
+
+;; Check result and consumption together so a muted driver call cannot pass the tape.
+(def- expect-load-refusal ((label str) (steps (list (pair e/RocmCall e/RocmRet))) (rc i64)) -> bool
+  (let ((r (e/rocm-ensure-module (e/rocm-session-new (make-tape steps) 1 3) 0 1 0)))
+    (same label (list (e/rocmans-rc r) (tape-steps (e/rocmsession-world (e/rocmans-session r)))) (list rc nil))))
+
+;; Stream ownership trace plus full-width HIP memcpy/memset operand checks.
+(def- test-resource-oracle () -> i64
+  (let* ((hi 9223372036854775808) (sz 2305843009213693953)
+         (steps (list (handle-step "stream-create" 0 1 "" hi)
+                      (handle-step "stream-create" 0 1 "" 8192) (handle-step "malloc" 32 0 "" 65536)
+                      (cons (call0 "memcpy" 4096 hi sz 4 "") (e/rocm-ret 0))
+                      (cons (call0 "memset" hi 161 sz 0 "") (e/rocm-ret 0))
+                      (small-step "stream-capturing" 8192 0 0 0 "") (status-step "stream-sync" 8192 0 0)
+                      (small-step "stream-capturing" hi 0 0 0 "") (status-step "stream-sync" hi 0 0)
+                      (small-step "stream-capturing" 0 0 0 0 "") (status-step "device-sync" 0 0 0)
+                      (status-step "free" 65536 0 0)))
+         (x (e/rocm-session-new (make-tape steps) 1 7))
+         (s1 (e/rocm-stream-create x)) (s2 (e/rocm-stream-create (e/rocmans-session s1)))
+         (a (e/rocm-malloc (e/rocmans-session s2) 32))
+         (copy (e/rocm-memcpy (e/rocmans-session a) 4096 hi sz 4))
+         (set (e/rocm-memset (e/rocmans-session copy) hi 161 sz))
+         (r (e/rocm-free (e/rocmans-session set) (e/rocmans-handle a))))
+    (tally (list (same "first opaque capability" (e/rocmans-handle s1) 7516192769)
+                 (same "second opaque capability" (e/rocmans-handle s2) 7516192770)
+                 (same "copy status" (e/rocmans-rc copy) 0) (same "set status" (e/rocmans-rc set) 0)
+                 (same "all owners drained before free" (e/rocmans-rc r) 0)
+                 (same "resource oracle consumed" (tape-steps (e/rocmsession-world (e/rocmans-session r))) nil)))))
+
+;; The driver can report success twice without creating two distinct native resources.
+(def- test-duplicate-handle () -> i64
+  (let* ((raw (handle-step "stream-create" 0 1 "" 8192))
+         (x (e/rocm-session-new (make-tape (list raw raw)) 1 7))
+         (first (e/rocm-stream-create x)) (again (e/rocm-stream-create (e/rocmans-session first)))
+         (y (e/rocmans-session again)))
+    (tally (list (same "duplicate native stream refused without issuing a capability"
+                       (list (e/rocmans-rc first) (e/rocmans-rc again) (e/rocmans-handle again)
+                             (e/rocmsession-tainted y) (len (e/rocmsession-resources y))
+                             (tape-steps (e/rocmsession-world y))) '(0 -12 0 t 1 nil))))))
+
+;; Live capture blocks an owning stream's allocation release, even without a prior engine capture call.
+(def- test-live-capture () -> i64
+  (let* ((x (e/rocm-session-new (make-tape (list (handle-step "stream-create" 0 1 "" 8192)
+                                             (handle-step "malloc" 8 0 "" 4096)
+                                             (small-step "stream-capturing" 8192 0 2 0 "")
+                                             (small-step "stream-capturing" 8192 0 1 0 "")
+                                             (status-step "stream-capturing" 8192 0 700))) 1 20))
+         (s (e/rocm-stream-create x)) (a (e/rocm-malloc (e/rocmans-session s) 8))
+         (r (e/rocm-free (e/rocmans-session a) 4096))
+         (r1 (e/rocm-free (e/rocmans-session r) 4096))
+         (r2 (e/rocm-free (e/rocmans-session r1) 4096))
+         (r3 (e/rocm-close (e/rocmans-session r2))))
+    (tally (list (same "invalidated capture blocks release" (e/rocmans-rc r) -14)
+                 (same "active capture blocks release" (e/rocmans-rc r1) -14)
+                 (same "fatal capture state query taints" (e/rocmans-rc r2) -12)
+                 (same "close stops on prior poison" (e/rocmans-rc r3) -12)
+                 (same "capture oracle consumed" (tape-steps (e/rocmsession-world (e/rocmans-session r3))) nil)))))
+
+;; Retry a failed cleanup exactly once, then rotate the closed session even if HIP reuses a handle.
+(def- test-pending-and-generation () -> i64
+  (let* ((mod 9223372036854777856) (raw 65536)
+         (qa (small-step "stream-capturing" 0 0 0 0 "")) (ds (status-step "device-sync" 0 0 0))
+         (gd (small-step "get-device" 0 0 0 0 ""))
+         (steps (append (cold-module mod)
+                  (list (handle-step "module-function" mod 0 "alien_fsm_apply_mask_fp32" 36864)
+                        (small-step "func-local-size" 36864 0 1 0 "") qa ds gd
+                        (status-step "module-unload" mod 0 1)
+                        (status-step "free-image" 9223372036854776832 0 0) (handle-step "stream-create" 0 1 "" raw)
+                        (small-step "stream-capturing" raw 0 0 0 "") (status-step "stream-sync" raw 0 0)
+                        qa ds gd (status-step "stream-destroy" raw 0 0) gd (status-step "module-unload" mod 0 0)
+                        (handle-step "stream-create" 0 1 "" raw))))
+         (x (e/rocm-session-new (make-tape steps) 1 1073741822))
+         (r (e/rocm-ensure-module x 0 1 0)) (s (e/rocm-stream-create (e/rocmans-session r)))
+         (closed (e/rocm-close (e/rocmans-session s))) (next (e/rocm-session-next (e/rocmans-session closed) 1))
+         (n (e/rocm-stream-create next)) (after (e/rocmans-session n))
+         (exhausted (e/rocm-session-next (e/rocm-session-new (make-tape nil) 1 1073741824) 1)))
+    (tally (list (same "nonfatal cleanup preserves spill" (e/rocmans-rc r) -13)
+                 (same "failed module not published" (e/rocm-cached-fn (e/rocmans-session r) 0 8) 0)
+                 (same "pending module unloaded on close" (e/rocmans-rc closed) 0)
+                 (same "generation advances under native reuse" (- (e/rocmans-handle n) (e/rocmans-handle s)) 1073741824)
+                 (same "opaque handle below 2^60" (and (> (e/rocmans-handle n) 0) (< (e/rocmans-handle n) 1152921504606846976)) t)
+                 (same "previous generation refused" (e/rocmans-rc (e/rocm-stream-sync after (e/rocmans-handle s))) -1)
+                 (same "live session cannot rotate" (e/rocmans-rc (e/rocm-stream-create (e/rocm-session-next after 1))) -1)
+                 (same "out of range generation refused" (e/rocmans-rc (e/rocm-stream-create exhausted)) -1)
+                 (same "close oracle consumed" (tape-steps (e/rocmsession-world after)) nil)))))
+
+;; Driver that performs real output.
+(struct IoMock (n i64))
+;; Effectful driver answering a healthy device probe.
+(impl (e/RocmDriver IoMock !io)
+  ;; Prints and answers by operation.
+  (def rocm-drv-call ((world IoMock) (x (e/RocmSession IoMock)) (c e/RocmCall))
+      -> (pair e/RocmRet (e/RocmSession IoMock)) !io
+    (progn
+      (print (cat "  io driver " (e/rocmcall-op c)))
+      (cons (cond ((equal (e/rocmcall-op c) "hip-version") (e/make-rocmret 0 0 70000000 0 ""))
+                  ((equal (e/rocmcall-op c) "hiprtc-version") (e/make-rocmret 0 0 9 0 ""))
+                  ((equal (e/rocmcall-op c) "device-count") (e/make-rocmret 0 0 1 0 ""))
+                  ((equal (e/rocmcall-op c) "device-props") (e/make-rocmret 0 0 64 0 "gfx950"))
+                  (t (e/rocm-ret 0)))
+            (e/rocmsession-with-world x (make-iomock (fx+ (iomock-n world) 1)))))))
+
+;; Runs every section.
+(def xa-cli-main () -> i64 !io
+  (let* ((n (fx+ (test-abi) (fx+ (test-init) (fx+ (test-launches) (test-memory)))))
+         (extra (fx+ (fx+ (test-module-oracle) (test-resource-oracle))
+                     (fx+ (test-load-refusals) (fx+ (test-live-capture) (test-pending-and-generation)))))
+         (regressions (fx+ (fx+ (test-close-allocs) (test-close-modules))
+                           (fx+ (test-image-release) (test-fault-boundaries))))
+         (guards (fx+ (test-launch-overlaps) (test-duplicate-handle)))
+         (r (e/rocm-init-device (e/rocm-session-new (make-iomock 0) 1 1) 0)))
+    (chk "io driver init" (and (fx= (e/rocmans-rc r) 0)
+                               (fx= (iomock-n (e/rocmsession-world (e/rocmans-session r))) 5)))
+    (print (cat "engine_rocm_test: PASS (" (str (fx+ (fx+ n extra) (fx+ (fx+ regressions guards) 1))) " checks)"))
+    0))

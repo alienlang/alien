@@ -1,0 +1,651 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/engines
+;;; tests/ml/rt_aln/engines/engine_fsm_test.aln -- FSM matcher and GPU dispatch against exact expectations.
+;;;
+;;; The matcher tests use grammars small enough to check by hand: a flat DFA, a nested pushdown grammar where
+;;; EOS is illegal inside a rule, a vocabulary that crosses mask word boundaries, and raw multibyte tokens.
+;;; The GPU mock records launches and every boundary call, because a return code alone can't prove that a
+;;; refused span never reached the driver or that a poisoned session stayed quiet.
+;;;
+;;; Run from the repository root:
+;;;   build/alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/engines tests/ml/rt_aln/engines/engine_fsm_test.aln
+
+(import engine_fsm :as e)
+(import str :as s)
+
+;; Fails unless ok holds.
+(def- chk ((msg str) (ok any)) -> bool (if ok t (error (cat "engine_fsm_test FAIL: " msg))))
+;; Fails unless got equals want, showing both.
+(def- same ((msg str) (got any) (want any)) -> bool
+  (if (equal got want) t
+    (error (cat "engine_fsm_test FAIL: " msg ": got " (format-sexp got) " want " (format-sexp want)))))
+;; Number of checks in a section, after forcing each one.
+(def- tally ((xs (list bool))) -> i64 (if (null xs) 0 (fx+ (if (car xs) 1 0) (tally (cdr xs)))))
+;; String holding one byte.
+(def- byte-str ((b i64)) -> str (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) b)))
+;; n copies of a value in a list.
+(def- repeat-list ((x any) (n i64)) -> (list any) (if (fx<= n 0) nil (cons x (repeat-list x (fx- n 1)))))
+
+;; Byte classes for the hand grammars: a, b, c, and everything else.
+(def- b2c-from ((i i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i 256) (reverse acc)
+    (b2c-from (fx+ i 1) (cons (cond ((fx= i 97) 0) ((fx= i 98) 1) ((fx= i 99) 2) (t 3)) acc))))
+;; The four-class table.
+(def- b2c () -> (list i64) (b2c-from 0 nil))
+;; Dead action.
+(def- d () -> i64 0)
+;; Shift to a local state.
+(def- sh ((n i64)) -> i64 (e/fsm-pack-shift n))
+
+;; Unwraps a vocabulary the test expects to be admitted.
+(def- must-v ((r (pair i64 (? e/FsmVocab)))) -> e/FsmVocab
+  (let ((v (cdr r))) (if (null v) (error "vocab refused") v)))
+;; A fixture grammar is valid; refusing it is a failed admission assertion.
+(def- must-g ((r (pair i64 (? e/FsmGrammar)))) -> e/FsmGrammar
+  (let ((v (cdr r)))
+    (if (null v) (error (cat "engine_fsm_test FAIL: valid fixture grammar refused: " (str (car r)))) v)))
+;; Unwraps a matcher.
+(def- must-m ((r (pair i64 (? e/FsmMatcher)))) -> e/FsmMatcher
+  (let ((v (cdr r))) (if (null v) (error "matcher refused") v)))
+;; Flat vocabulary: a, b, ab, c, x, EOS, a special a, and an empty token.
+(def- flat-vocab () -> e/FsmVocab
+  (must-v (e/fsm-vocab-new (list "a" "b" "ab" "c" "x" "" "a" "") (list 5)
+                        (list 0 0 0 0 0 0 1 0))))
+;; Flat grammar over v tokens: a's, then b into an accepting state that allows c.
+(def- flat-grammar ((v e/FsmVocab)) -> e/FsmGrammar
+  (must-g (e/fsm-grammar-new (b2c) (list 0) (list 0) (list 3) (list 0 0 1)
+                          (list (sh 1) (d) (d) (d) (sh 1) (sh 2) (d) (d) (d) (d) (sh 2) (d))
+                          (list 0 0 0 0) 0 v)))
+;; Flat matcher with roomy depth.
+(def- flat () -> e/FsmMatcher
+  (let ((v (flat-vocab))) (must-m (e/fsm-matcher-new v (flat-grammar v) 8))))
+
+;; Nested grammar. Rule 0 pushes rule 1 on a, rule 1 consumes a and may recurse, and b or c pops back to a
+;; non-accepting return state that only c can finish.
+(def- nested-grammar ((v e/FsmVocab)) -> e/FsmGrammar
+  (must-g (e/fsm-grammar-new
+         (b2c) (list 0 0) (list 0 3) (list 3 2) (list 0 0 1 0 1)
+         (list (e/fsm-pack-push 1 1) (d) (d) (d)
+               (d) (d) (sh 2) (d)
+               (d) (d) (d) (d)
+               (sh 1) (d) (d) (d)
+               (e/fsm-pack-push 1 1) (e/fsm-pack-pop) (e/fsm-pack-pop) (d))
+         (list 0 0 0 0 0 1 1 0) 2 v)))
+;; Nested matcher at a chosen depth.
+(def- nested ((depth i64)) -> e/FsmMatcher
+  (let ((v (must-v (e/fsm-vocab-new (list "a" "ac" "ab" "aa" "aac" "" "c" "x") (list 5)
+                                  (list 0 0 0 0 0 0 0 0)))))
+    (must-m (e/fsm-matcher-new v (nested-grammar v) depth))))
+;; Code of accepting tok.
+(def- code ((m e/FsmMatcher) (tok i64)) -> i64 (car (e/fsm-accept-token m tok)))
+;; Matcher after accepting tok.
+(def- after ((m e/FsmMatcher) (tok i64)) -> e/FsmMatcher (cdr (e/fsm-accept-token m tok)))
+
+;; Limits, arena sizes, packing, UTF-8 and admission.
+(def- test-admission () -> i64
+  (tally
+    (list
+      (same "max vocab" (e/fsm-max-vocab) 262144)
+      (same "mask words 262144" (e/fsm-mask-words-u64 262144) 4096)
+      (same "65 token word counts" (list (e/fsm-mask-words-u64 65) (e/fsm-mask-words-u32 65)) '(2 3))
+      (same "127 token word counts" (list (e/fsm-mask-words-u64 127) (e/fsm-mask-words-u32 127)) '(2 4))
+      (same "vocab size bad v" (e/fsm-vocab-size-bytes 0 0) -1)
+      (same "vocab size bad total" (e/fsm-vocab-size-bytes 8 268435456) -1)
+      ;; Exact C arena sizes from fsm_layout.aln, including trie token and tree frame storage.
+      (same "exact vocabulary arena bytes" (list (e/fsm-vocab-size-bytes 65 80) (e/fsm-vocab-size-bytes 127 127))
+            '(2880 4544))
+      (same "matcher size bad" (e/fsm-matcher-size-bytes 513) -1)
+      (same "exact matcher arena bytes" (list (e/fsm-matcher-size-bytes 1) (e/fsm-matcher-size-bytes 512))
+            '(358080 885824))
+      (same "shift pack" (e/fsm-pack-shift 2) 536870914)
+      (same "pop pack" (e/fsm-pack-pop) 2147483648)
+      (same "digit classes" (e/fsm-byte-class-bits 53) 14)
+      (same "quote classes" (e/fsm-byte-class-bits 34) 0)
+      (chk "utf8 ascii" (e/fsm-utf8-valid "plain"))
+      (chk "utf8 two byte" (e/fsm-utf8-valid (cat (byte-str 195) (byte-str 169))))
+      (chk "utf8 four byte"
+           (e/fsm-utf8-valid (cat (byte-str 240) (byte-str 159) (byte-str 152) (byte-str 128))))
+      (chk "utf8 overlong refused" (not (e/fsm-utf8-valid (cat (byte-str 192) (byte-str 175)))))
+      (chk "utf8 surrogate refused"
+           (not (e/fsm-utf8-valid (cat (byte-str 237) (byte-str 160) (byte-str 128)))))
+      (chk "utf8 truncated refused" (not (e/fsm-utf8-valid (byte-str 195))))
+      (same "empty vocab" (car (e/fsm-vocab-new nil nil nil)) -1)
+      (same "eos out of range" (car (e/fsm-vocab-new (list "a") (list 1) (list 0))) -1)
+      (same "too many eos"
+            (car (e/fsm-vocab-new (list "a") (repeat-list 0 17) (list 0))) -1)
+      (same "eos deduplicated"
+            (e/fsmvocab-eos (must-v (e/fsm-vocab-new (list "a" "b") (list 1 1 0) (list 0 0))))
+            (list 1 0))
+      (same "long token"
+            (car (e/fsm-vocab-new (list (s/repeat "a" 257)) nil (list 0))) -1)
+      (same "256 byte token ok"
+            (car (e/fsm-vocab-new (list (s/repeat "a" 256)) nil (list 0))) 0)
+      (same "special length" (car (e/fsm-vocab-new (list "a" "b") nil (list 0))) -1)
+      (same "special byte" (car (e/fsm-vocab-new (list "a") nil (list 256))) -1)
+      (same "no eos vocab ok" (car (e/fsm-vocab-new (list "a") nil (list 0))) 0)
+      (same "grammar shape"
+            (car (e/fsm-grammar-new (b2c) (list 0) (list 0) (list 1) (list 1) (list 0 0 0 0)
+                                    (list 0 0 0 0) 0 (flat-vocab))) 0)
+      (same "grammar b2c short"
+            (car (e/fsm-grammar-new (list 0) (list 0) (list 0) (list 1) (list 1) (list 0)
+                                    (list 0) 0 (flat-vocab))) -1)
+      (same "grammar class out of range"
+            (car (e/fsm-grammar-new (b2c) (list 0) (list 0) (list 1) (list 1) (list 0)
+                                    (list 0) 0 (flat-vocab))) -4)
+      (same "grammar bad shift"
+            (car (e/fsm-grammar-new (b2c) (list 0) (list 0) (list 1) (list 1)
+                                    (list (sh 1) 0 0 0) (list 0 0 0 0) 0 (flat-vocab))) -4)
+      (same "grammar push rule 0"
+            (car (e/fsm-grammar-new (b2c) (list 0) (list 0) (list 1) (list 1)
+                                    (list (e/fsm-pack-push 0 0) 0 0 0) (list 0 0 0 0) 0 (flat-vocab))) -4)
+      (same "grammar pop in rule 0"
+            (car (e/fsm-grammar-new (b2c) (list 0) (list 0) (list 1) (list 1)
+                                    (list (e/fsm-pack-pop) 0 0 0) (list 1 0 0 0) 0 (flat-vocab))) -4)
+      (same "grammar unknown opcode"
+            (car (e/fsm-grammar-new (b2c) (list 0) (list 0) (list 1) (list 1)
+                                    (list (fxshl 5 29) 0 0 0) (list 0 0 0 0) 0 (flat-vocab))) -4)
+      (same "grammar partition"
+            (car (e/fsm-grammar-new (b2c) (list 0 0) (list 0 2) (list 1 1) (list 1 0)
+                                    (list 0 0 0 0 0 0 0 0) (list 0 0 0 0 0 0 0 0) 0 (flat-vocab))) -4)
+      (same "callable accepting start"
+            (car (e/fsm-grammar-new (b2c) (list 0 0) (list 0 1) (list 1 1) (list 1 1)
+                                    (list 0 0 0 0 0 0 0 0) (list 0 0 0 0 0 0 0 0) 0 (flat-vocab))) -4)
+      (same "pmax bound"
+            (car (e/fsm-grammar-new (b2c) (list 0) (list 0) (list 1) (list 1)
+                                    (list 0 0 0 0) (list 0 0 0 0) 33 (flat-vocab))) -1)
+      (same "matcher depth" (car (e/fsm-matcher-new (flat-vocab) (flat-grammar (flat-vocab)) 0)) -1)
+      (same "matcher refuses different same-size vocab"
+            (car (e/fsm-matcher-new (flat-vocab) (e/fsmmatcher-grammar (nested 8)) 8)) -1)
+      (same "verb names" (e/fsm-verb-names) nil)
+      (same "registry owner" (e/fsm-registry-owner "GRAMMAR_PREPARE") nil))))
+
+;; Flat matcher transitions, masks, EOS, cache and rollback.
+(def- test-flat () -> i64
+  (let* ((m (flat)) (f0 (e/fsm-fill-bitmask m 1)) (m1 (e/fsmfill-matcher f0))
+         (f1 (e/fsm-fill-bitmask m1 4)) (done (after m 2)) (ended (after done 5)))
+    (tally
+      (list
+        (same "start legal" (e/fsm-legal-tokens m) (list 0 2))
+        (same "start mask rc" (e/fsmfill-rc f0) 0)
+        (same "start mask" (e/fsmfill-words f0) (list 5))
+        (same "base row is not a cache miss" (e/fsm-cache-misses m1) 0)
+        (same "base row is not a cache hit" (e/fsm-cache-hits (e/fsmfill-matcher f1)) 0)
+        (same "cached mask" (e/fsmfill-words f1) (list 5))
+        (same "small mask" (e/fsmfill-rc (e/fsm-fill-bitmask m 0)) -5)
+        (same "small u32 mask" (e/fsmfill-rc (e/fsm-fill-bitmask-u32 m 0)) -5)
+        (same "illegal b" (code m 1) -2)
+        (same "illegal eos" (code m 5) -2)
+        (same "special illegal" (code m 6) -2)
+        (same "empty illegal" (code m 7) -2)
+        (same "negative token" (code m -1) -1)
+        (same "token past vocab" (code m 8) -1)
+        (same "failure keeps state" (e/fsm-global-state (after m 1)) 0)
+        (same "failure keeps undo" (e/fsm-undo-count (after m 1)) 0)
+        (same "legal single-byte token accepted" (code m 0) 0)
+        (same "legal multi-byte token accepted" (code m 2) 0)
+        (same "after a" (e/fsm-global-state (after m 0)) 1)
+        (same "after a legal" (e/fsm-legal-tokens (after m 0)) (list 0 1 2))
+        (same "accepting state" (e/fsm-global-state done) 2)
+        (chk "can eos" (e/fsm-can-eos done))
+        (same "accepting mask" (e/fsmfill-words (e/fsm-fill-bitmask done 1)) (list 40))
+        (same "eos code" (code done 5) 0)
+        (same "terminated" (e/fsm-is-terminated ended) 1)
+        (same "terminated mask rc" (e/fsmfill-rc (e/fsm-fill-bitmask ended 1)) 1)
+        (same "terminated mask" (e/fsmfill-words (e/fsm-fill-bitmask ended 1)) (list 0))
+        (same "terminated beats bad token" (code ended 99) -3)
+        (same "rollback eos" (car (e/fsm-rollback ended 1)) 0)
+        (same "eos undone" (e/fsm-is-terminated (cdr (e/fsm-rollback ended 1))) 0)
+        (same "rollback all state" (e/fsm-global-state (cdr (e/fsm-rollback ended 2))) 0)
+        (same "rollback too far" (car (e/fsm-rollback ended 3)) -7)
+        (same "rollback negative" (car (e/fsm-rollback ended -1)) -7)
+        (same "rollback none" (car (e/fsm-rollback ended 0)) 0)
+        (same "reset undo" (e/fsm-undo-count (e/fsm-matcher-reset ended)) 0)
+        (same "reset telemetry" (e/fsm-cache-misses (e/fsm-matcher-reset m1)) 0)
+        (same "u32 mask" (e/fsmfill-words (e/fsm-fill-bitmask-u32 done 1)) (list 40))))))
+
+;; Pushdown behavior, depth, draft trees and atomic commit.
+(def- test-nested () -> i64
+  (let* ((m (nested 8)) (inside (after m 0))
+         (tree (e/fsm-verify-draft-tree (flat) (list -1 0 0 -1 3) (list 0 1 4 2 5) t 5))
+         (bad-tree (e/fsm-verify-draft-tree (flat) (list -1 0) (list 1 1) t 2)))
+    (tally
+      (list
+        (same "nested legal start" (e/fsm-legal-tokens m) (list 0 1 3 4))
+        (same "inside global" (e/fsm-global-state inside) 4)
+        (chk "eos blocked inside" (not (e/fsm-can-eos inside)))
+        (same "eos illegal inside" (code inside 5) -2)
+        (same "ac finishes" (e/fsm-global-state (after m 1)) 2)
+        (chk "ac can eos" (e/fsm-can-eos (after m 1)))
+        (same "ab dead after pop" (code m 2) -2)
+        (same "recursion depth ok" (code m 3) 0)
+        (same "recursion depth refused" (code (nested 1) 3) -2)
+        (same "depth one still works" (code (nested 1) 1) 0)
+        (same "rollback nested" (e/fsm-global-state (cdr (e/fsm-rollback inside 1))) 0)
+        (same "tree rc" (e/fsmtree-rc tree) 0)
+        (same "tree legal" (e/fsmtree-legal tree) (list 1 1 0 1 1))
+        (same "tree illegal mask" (nth 2 (e/fsmtree-masks tree)) (list 0))
+        (same "tree accepting mask" (nth 1 (e/fsmtree-masks tree)) (list 40))
+        (same "tree terminated mask" (nth 4 (e/fsmtree-masks tree)) (list 0))
+        (same "descendant of illegal" (e/fsmtree-legal bad-tree) (list 0 0))
+        (same "tree no masks"
+              (e/fsmtree-masks (e/fsm-verify-draft-tree (flat) (list -1) (list 0) nil 0)) nil)
+        (same "tree empty" (e/fsmtree-rc (e/fsm-verify-draft-tree (flat) nil nil t 0)) 0)
+        (same "tree length mismatch"
+              (e/fsmtree-rc (e/fsm-verify-draft-tree (flat) (list -1) nil nil 0)) -1)
+        (same "tree parent cycle"
+              (e/fsmtree-rc (e/fsm-verify-draft-tree (flat) (list 0) (list 0) nil 0)) -7)
+        (same "tree parent forward"
+              (e/fsmtree-rc (e/fsm-verify-draft-tree (flat) (list -1 2) (list 0 1) nil 0)) -7)
+        (same "tree mask capacity"
+              (e/fsmtree-rc (e/fsm-verify-draft-tree (flat) (list -1 0) (list 0 1) t 1)) -5)
+        (same "tree too large"
+              (e/fsmtree-rc (e/fsm-verify-draft-tree (flat) (repeat-list -1 257)
+                                                     (repeat-list 0 257) nil 0)) -7)
+        (same "tree bad token illegal"
+              (e/fsmtree-legal (e/fsm-verify-draft-tree (flat) (list -1) (list 99) nil 0)) (list 0))
+        (same "commit path" (car (e/fsm-commit-tree-path (flat) (list 0 1 5))) 0)
+        (same "commit terminated"
+              (e/fsm-is-terminated (cdr (e/fsm-commit-tree-path (flat) (list 0 1 5)))) 1)
+        (same "commit atomic code" (car (e/fsm-commit-tree-path (flat) (list 0 4))) -2)
+        (same "commit atomic state"
+              (e/fsm-global-state (cdr (e/fsm-commit-tree-path (flat) (list 0 4)))) 0)
+        (same "commit atomic undo"
+              (e/fsm-undo-count (cdr (e/fsm-commit-tree-path (flat) (list 0 4)))) 0)
+        (same "commit empty" (car (e/fsm-commit-tree-path (flat) nil)) 0)
+        (same "commit too long"
+              (car (e/fsm-commit-tree-path (flat) (repeat-list 0 257))) -7)))))
+
+;; Mask boundaries, multibyte tokens, no-legal-token and the undo ring.
+(def- many ((n i64)) -> e/FsmMatcher
+  (let ((v (must-v (e/fsm-vocab-new (append (repeat-list "a" (fx- n 1)) (list ""))
+                                   (list (fx- n 1)) (repeat-list 0 n)))))
+    (must-m (e/fsm-matcher-new v (flat-grammar v) 8))))
+;; Accepts token 0 n times.
+(def- accept-many ((m e/FsmMatcher) (n i64)) -> e/FsmMatcher
+  (if (fx<= n 0) m (accept-many (after m 0) (fx- n 1))))
+;; Boundary section.
+(def- test-boundaries () -> i64
+  (let* ((m65 (many 65)) (m64 (many 64)) (m127 (many 127))
+         (uv (must-v (e/fsm-vocab-new (list (cat (byte-str 195) (byte-str 169)) (byte-str 195) "")
+                                     (list 2) (list 0 0 1))))
+         (utf (must-m (e/fsm-matcher-new uv
+                       (must-g (e/fsm-grammar-new (b2c) (list 0) (list 0) (list 1) (list 1)
+                                                (list (sh 0) (sh 0) (sh 0) (sh 0))
+                                                (list 0 0 0 0) 0 uv)) 8)))
+         (v (flat-vocab))
+         (stuck (must-m (e/fsm-matcher-new v
+                         (must-g (e/fsm-grammar-new (b2c) (list 0) (list 0) (list 1) (list 0)
+                                                  (list 0 0 0 0) (list 0 0 0 0) 0 v)) 8))))
+    (tally
+      (list
+        (same "65 token words" (len (e/fsmfill-words (e/fsm-fill-bitmask m65 2))) 2)
+        (same "65 token low word"
+              (nth 0 (e/fsmfill-words (e/fsm-fill-bitmask m65 2))) 18446744073709551615)
+        (same "eos not legal yet" (nth 1 (e/fsmfill-words (e/fsm-fill-bitmask m65 2))) 0)
+        (same "64 token tail"
+              (nth 0 (e/fsmfill-words (e/fsm-fill-bitmask m64 1))) 9223372036854775807)
+        (same "65 token u32" (e/fsmfill-words (e/fsm-fill-bitmask-u32 m65 3))
+              (list 4294967295 4294967295 0))
+        (same "127 token u64 tail" (e/fsmfill-words (e/fsm-fill-bitmask m127 2))
+              '(18446744073709551615 4611686018427387903))
+        (same "127 token u32 tail" (e/fsmfill-words (e/fsm-fill-bitmask-u32 m127 4))
+              '(4294967295 4294967295 4294967295 1073741823))
+        (same "127 token u32 short output" (e/fsmfill-rc (e/fsm-fill-bitmask-u32 m127 3)) -5)
+        (same "multibyte legal" (e/fsm-legal-tokens utf) (list 0 1 2))
+        (same "partial utf8 token" (code utf 1) 0)
+        (same "no legal rc" (e/fsmfill-rc (e/fsm-fill-bitmask stuck 1)) 2)
+        (same "no legal mask" (e/fsmfill-words (e/fsm-fill-bitmask stuck 1)) (list 0))
+        (same "undo ring bound" (e/fsm-undo-count (accept-many (flat) 4100)) 4096)
+        (same "undo ring rollback"
+              (car (e/fsm-rollback (accept-many (flat) 4100) 4096)) 0)
+        (same "span high" (e/fsm-span-ok 9223372036854775808 16 8) t)
+        (same "aligned end cannot wrap" (e/fsm-span-ok 18446744073709551600 16 8) nil)
+        (same "span wrap" (e/fsm-span-ok 18446744073709551600 17 1) nil)
+        (same "span with representable end" (e/fsm-span-ok 18446744073709551614 1 1) t)
+        (same "end pointer cannot wrap to zero" (e/fsm-span-ok 18446744073709551615 1 1) nil)
+        (same "wide vocab count is not truncated" (e/fsm-vocab-size-bytes 2305843009213693953 0) -1)
+        (same "wide depth is not truncated" (e/fsm-matcher-size-bytes 2305843009213693953) -1)
+        (same "span null" (e/fsm-span-ok 0 16 8) nil)
+        (same "touching spans" (e/fsm-spans-overlap 4096 16 4112 16) nil)
+        (same "overlapping spans" (e/fsm-spans-overlap 4096 16 4111 16) t)))))
+
+;; Same state and top two return frames after aaab and baab. Only baab can consume c after three POPs.
+(def- return-sensitive ((v e/FsmVocab) (follow-c i64)) -> (pair i64 (? e/FsmGrammar))
+  (e/fsm-grammar-new
+    (b2c) '(0 0) '(0 2) '(2 2) '(0 0 0 1)
+    (list (e/fsm-pack-shift-push 1 0) (e/fsm-pack-shift-push 1 1) 0 0
+          0 0 (sh 1) 0 (e/fsm-pack-shift-push 1 1) (sh 1) 0 0 0 0 (e/fsm-pack-pop) 0)
+    (list 0 0 0 0 0 0 follow-c 0) 0 v))
+
+;; The cache includes failed POP dependencies and survives rollback without changing token legality.
+(def- test-delta () -> i64
+  (let* ((v (must-v (e/fsm-vocab-new '("aaab" "baab" "c" "") '(3) '(0 0 0 0))))
+         (m (must-m (e/fsm-matcher-new v (must-g (return-sensitive v 1)) 4)))
+         (left (after m 0)) (f (e/fsm-fill-bitmask left 1))
+         (repeat (e/fsm-fill-bitmask (e/fsmfill-matcher f) 1))
+         (root (cdr (e/fsm-rollback (e/fsmfill-matcher repeat) 1)))
+         (other (after root 1)) (right (e/fsm-fill-bitmask other 1)) (rx (e/fsmfill-matcher right))
+         (reset (e/fsm-matcher-reset rx)) (fresh (e/fsm-fill-bitmask (after reset 0) 1))
+         (deep (e/fsm-fill-bitmask (after (nested 1) 0) 1)))
+    (tally (list (same "POP requires its FOLLOW class" (car (return-sensitive v 0)) -4)
+                 (same "cache collision grammar position" (e/fsm-global-state left) (e/fsm-global-state other))
+                 (same "cache collision return stacks"
+                       (list (e/fsmmatcher-stack left) (e/fsmmatcher-stack other))
+                       '((65537 65537 0) (65537 65537 1)))
+                 (same "failed POP leaves a zero mask" (list (e/fsmfill-rc f) (e/fsmfill-words f)) '(2 (0)))
+                 (same "failed delta cached" (e/fsm-cache-hits (e/fsmfill-matcher repeat)) 1)
+                 (same "return frame changes mask" (e/fsmfill-words right) '(4))
+                 (same "different return frame misses" (e/fsm-cache-misses rx) 2)
+                 (same "reset keeps stats" (list (e/fsm-cache-hits reset) (e/fsm-cache-misses reset)) '(1 2))
+                 (same "reset clears delta entries" (e/fsm-cache-misses (e/fsmfill-matcher fresh)) 3)
+                 (same "depth-cap rejects recursive push but allows pop" (e/fsmfill-words deep) '(64))
+                 (same "base depth fallback bypasses delta cache"
+                       (e/fsm-cache-misses (e/fsmfill-matcher (e/fsm-fill-bitmask (nested 1) 1))) 0)
+                 (same "wide mask count is not truncated" (e/fsmfill-words (e/fsm-fill-bitmask m 9223372036854775808)) '(3))
+                 (same "wide rollback count refused" (car (e/fsm-rollback rx 18446744073709551616)) -7)))))
+
+;; A consuming push on every a. Abstract walks stop at eight pushes; live walks can go deeper.
+(def- recursive-mask ((tokens (list str)) (flags (list i64)) (depth i64)) -> e/FsmMatcher
+  (let* ((v (must-v (e/fsm-vocab-new tokens nil flags)))
+         (push (e/fsm-pack-shift-push 1 0))
+         (g (must-g (e/fsm-grammar-new (b2c) '(0 0) '(0 1) '(1 2) '(0 0 1)
+                                      (list push 0 0 0 push (sh 1) 0 0 0 0 0 0)
+                                      '(0 0 0 0 0 0 0 0) 0 v))))
+    (must-m (e/fsm-matcher-new v g depth))))
+
+;; A result cut off at depth four must not be reused at depth three with the same cache slot.
+(def- test-depth-cache () -> i64
+  (let* ((edge (e/fsm-fill-bitmask (recursive-mask '("aaaaaaaab") '(0) 12) 1))
+         (tight (recursive-mask '("aaa" "a" "aaaaaaaab" "aaaaaaaa") '(0 0 0 0) 11))
+         (fits (e/fsm-fill-bitmask (after tight 0) 1))
+         (over (e/fsm-fill-bitmask (after (e/fsmfill-matcher fits) 1) 1))
+         ;; Store nine-push delta IDs at depth 3, then revisit the same slot at depth 5.
+         (reuse (recursive-mask '("a" "aaaaaaaaab" "aaaaaaaaa") '(0 0 0) 13))
+         (prime (e/fsm-fill-bitmask (after (after (after reuse 0) 0) 0) 1))
+         (overflow (e/fsm-fill-bitmask (after (after (e/fsmfill-matcher prime) 0) 0) 1))
+         (m (recursive-mask '("aaaa" "aaa" "aaaaaaaaab") '(0 0 0) 12))
+         (deep (e/fsm-fill-bitmask (after m 0) 1))
+         (repeat (e/fsm-fill-bitmask (e/fsmfill-matcher deep) 1)) (rx (e/fsmfill-matcher repeat))
+         (root (cdr (e/fsm-rollback rx 1)))
+         (shallow (e/fsm-fill-bitmask (after root 1) 1)) (sx (e/fsmfill-matcher shallow))
+         (cached (e/fsm-fill-bitmask sx 1)))
+    (tally (list (same "eight abstract pushes fit in base row"
+                       (list (e/fsmfill-words edge) (e/fsm-cache-misses (e/fsmfill-matcher edge))) '((1) 0))
+                 (same "base row at depth limit 11 must exclude both over-depth tokens"
+                       (list (e/fsmfill-words fits) (e/fsmfill-words over)) '((15) (3)))
+                 (same "cached delta must exclude nine-push tokens at depth 5"
+                       (car (e/fsmfill-words overflow)) 1)
+                 (same "deep walk cuts off nine pushes" (e/fsmfill-words deep) '(3))
+                 (same "depth-truncated walk never hits cache"
+                       (list (e/fsmfill-words repeat) (e/fsm-cache-hits rx) (e/fsm-cache-misses rx)) '((3) 0 2))
+                 (same "shallower walk not poisoned by truncated result" (e/fsmfill-words shallow) '(7))
+                 (same "completed delta can be cached"
+                       (list (e/fsm-cache-misses sx) (e/fsm-cache-hits (e/fsmfill-matcher cached))) '(3 1))))))
+
+;; Cache a row with 512 delta IDs, but recompute one with 513 even though every token is still legal.
+(def- test-delta-count () -> i64
+  (let* ((in-limit (recursive-mask (cons "aaa" (repeat-list "aaaaaaaaab" 512)) (repeat-list 0 513) 12))
+         (over-limit (recursive-mask (cons "aaa" (repeat-list "aaaaaaaaab" 513)) (repeat-list 0 514) 12))
+         (a (e/fsm-fill-bitmask (after in-limit 0) 9)) (b (e/fsm-fill-bitmask (after over-limit 0) 9))
+         (a2 (e/fsm-fill-bitmask (e/fsmfill-matcher a) 9)) (b2 (e/fsm-fill-bitmask (e/fsmfill-matcher b) 9)))
+    (tally (list (same "512 delta IDs fit and are cached"
+                       (list (nth 8 (e/fsmfill-words a2)) (e/fsm-cache-hits (e/fsmfill-matcher a2))) '(1 1))
+                 (same "513 delta IDs exceed cache budget, not mask capacity"
+                       (list (nth 8 (e/fsmfill-words b2)) (e/fsm-cache-misses (e/fsmfill-matcher b2))) '(3 2))))))
+
+;; Admit a packed PUSH chain only when it is acyclic and the claimed non-consuming bound covers it.
+(def- grammar-push-code ((pmax i64) (self i64)) -> i64
+  (car (e/fsm-grammar-new (b2c) '(0 0) '(0 1) '(1 1) '(0 0)
+                          (list (e/fsm-pack-push 1 0) 0 0 0 self 0 0 0)
+                          '(0 0 0 0 0 0 0 0) pmax (flat-vocab))))
+
+;; Build a vocabulary beyond variadic-call limits and probe the far end of its table.
+(def- wide-vocab ((n i64) (ts (list str)) (flags (list i64))) -> e/FsmVocab
+  (if (fx= n 0) (must-v (e/fsm-vocab-new ts nil flags))
+    (wide-vocab (fx- n 1) (cons "a" ts) (cons 0 flags))))
+
+;; Distinguish dead payload bits, bad bounds, unreachable cycles and consuming recursion.
+(def- test-push-admission () -> i64
+  (tally (list (same "dead action ignores payload" (grammar-push-code 1 12345) 0)
+               (same "underclaimed push bound" (grammar-push-code 0 0) -4)
+               (same "non-consuming cycle" (grammar-push-code 32 (e/fsm-pack-push 1 0)) -4)
+               (same "consuming recursion" (grammar-push-code 1 (e/fsm-pack-shift-push 1 0)) 0)
+               (same "large vocabulary table" (e/fsm-vocab-size (wide-vocab 32768 nil nil)) 32768))))
+
+;; A token pushes 200 frames and the next pops them all without consuming the final byte until the root.
+(def- frame-heavy ((depth i64)) -> e/FsmMatcher
+  (let* ((v (must-v (e/fsm-vocab-new (list (s/repeat "a" 200) "cb") nil '(0 0))))
+         (g (must-g (e/fsm-grammar-new
+                     (b2c) '(0 0) '(0 2) '(2 2) '(0 0 0 1)
+                     (list (e/fsm-pack-shift-push 1 1) 0 0 0 0 (sh 0) 0 0
+                           (e/fsm-pack-shift-push 1 1) 0 (sh 1) 0 0 (e/fsm-pack-pop) 0 0)
+                     '(0 0 0 0 0 1 0 0) 0 v))))
+    (must-m (e/fsm-matcher-new v g depth))))
+
+;; Repeat both successful tokens to overflow only the saved-frame bound, not the entry bound.
+(def- repeat-frames ((m e/FsmMatcher) (n i64)) -> e/FsmMatcher
+  (if (fx= n 0) m (repeat-frames (after (after m 0) 1) (fx- n 1))))
+
+;; The C undo ring budgets 32,768 frames as well as 4,096 entries.
+(def- test-frame-ring () -> i64
+  (let* ((full (after (frame-heavy 200) 0)) (pop-all (e/fsm-accept-token full 1))
+         (r (repeat-frames (frame-heavy 512) 165)) (undo (e/fsm-rollback r 326)))
+    (tally (list (same "exact fuel admits 200 pops and the final shift"
+                       (list (len (e/fsmmatcher-stack full)) (car pop-all) (e/fsm-global-state (cdr pop-all)))
+                       '(200 0 0))
+                 (same "saved frame eviction" (e/fsm-undo-count r) 326)
+                 (same "saved frame rollback" (car undo) 0)
+                 (same "rollback restores root" (e/fsm-global-state (cdr undo)) 0)
+                 (same "evicted frames cannot be restored" (car (e/fsm-rollback r 327)) -7)))))
+
+;; ---- GPU mock ----
+
+;; Recording driver. Token fields script the pin answers, rc fields script failures, and tamper makes the
+;; driver try to clear poison and swap the session identity.
+(struct Mock (calls (list (pair str int))) (launches (list e/FsmLaunch)) (cached int) (loaded int)
+        (launch-rc i64) (sync-rc i64) (unpin-rc i64) (tamper bool))
+;; Driver with a cold module and no failures.
+(def- mock () -> Mock (make-mock nil nil 0 4096 0 0 0 nil))
+;; Records a call, optionally tampering with the session.
+(def- record ((x (e/FsmDevSession Mock)) (op str) (arg int)) -> (e/FsmDevSession Mock)
+  (let* ((m (e/fsmdevsession-world x))
+         (y (e/fsmdevsession-with-world x (mock-with-calls m (cons (cons op arg) (mock-calls m))))))
+    (if (mock-tamper m)
+      (e/fsmdevsession-with-closed (e/fsmdevsession-with-poisoned
+                                     (e/fsmdevsession-with-token y 999999) nil) t)
+      y)))
+;; Collect names in chronological order from the prepend-only trace.
+(def- names ((xs (list (pair str int))) (acc (list str))) -> (list str)
+  (if (null xs) acc (names (cdr xs) (cons (car (car xs)) acc))))
+;; Calls in the order they happened.
+(def- calls ((x (e/FsmDevSession Mock))) -> (list str)
+  (names (mock-calls (e/fsmdevsession-world x)) nil))
+;; Exact operation and raw operand, including the final module release.
+(def- trace ((x (e/FsmDevSession Mock))) -> (list (pair str int)) (reverse (mock-calls (e/fsmdevsession-world x))))
+;; Launches in order.
+(def- launches ((x (e/FsmDevSession Mock))) -> (list e/FsmLaunch)
+  (reverse (mock-launches (e/fsmdevsession-world x))))
+
+;; Pure mock driver.
+(impl (e/FsmDriver Mock)
+  ;; Scripted cached token.
+  (def fsm-drv-pin-cached ((world Mock) (x (e/FsmDevSession Mock)) (stream int))
+      -> (pair int (e/FsmDevSession Mock))
+    (cons (mock-cached world) (record x "pin-cached" stream)))
+  ;; Scripted loaded token.
+  (def fsm-drv-pin-load ((world Mock) (x (e/FsmDevSession Mock)) (stream int))
+      -> (pair int (e/FsmDevSession Mock))
+    (cons (mock-loaded world) (record x "pin-load" stream)))
+  ;; Records the exact launch.
+  (def fsm-drv-launch ((world Mock) (x (e/FsmDevSession Mock)) (launch e/FsmLaunch))
+      -> (pair i64 (e/FsmDevSession Mock))
+    (let ((y (record x "launch" (e/fsmlaunch-stream launch))))
+      (cons (mock-launch-rc world)
+            (e/fsmdevsession-with-world
+              y (mock-with-launches (e/fsmdevsession-world y)
+                                    (cons launch (mock-launches (e/fsmdevsession-world y))))))))
+  ;; Scripted drain.
+  (def fsm-drv-sync ((world Mock) (x (e/FsmDevSession Mock)) (stream int))
+      -> (pair i64 (e/FsmDevSession Mock))
+    (cons (mock-sync-rc world) (record x "sync" stream)))
+  ;; Scripted release.
+  (def fsm-drv-unpin ((world Mock) (x (e/FsmDevSession Mock)) (token int))
+      -> (pair i64 (e/FsmDevSession Mock))
+    (cons (mock-unpin-rc world) (record x "unpin" token))))
+
+;; Session over a tuned mock.
+(def- sess ((m Mock)) -> (e/FsmDevSession Mock) (e/fsm-gpu-session m))
+;; A valid fp16 mask launch at ordinary addresses.
+(def- mask16 ((x (e/FsmDevSession Mock))) -> (pair i64 (e/FsmDevSession Mock))
+  (e/fsm-gpu-apply-mask-fp16 x 65536 16777216 2 128256 0))
+
+;; Launch shape, caching, validation and high addresses.
+(def- test-gpu () -> i64
+  (let* ((r (mask16 (sess (mock)))) (x (cdr r)) (l (car (launches x)))
+         (r2 (e/fsm-gpu-argmax-fp16 x 65536 128256 16777216 7))
+         (hi (e/fsm-gpu-apply-mask-fp32 (sess (mock)) 9223372036854775808 4611686018427387904
+                                        65535 262144 18446744073709551615))
+         (warm (mask16 (sess (mock-with-cached (mock) 8192)))))
+    (tally
+      (list
+        (same "mask rc" (car r) 0)
+        (same "cold calls" (calls x) (list "pin-cached" "pin-load" "launch"))
+        (same "kernel" (e/fsmlaunch-kernel l) "alien_fsm_apply_mask_fp16_kernel")
+        (same "grid" (e/fsmlaunch-grid l) (list 63 2 1))
+        (same "block" (e/fsmlaunch-block l) (list 256 1 1))
+        (same "args" (e/fsmlaunch-args l) (list 65536 16777216 2 128256 2004))
+        (same "module cached" (calls (cdr r2)) (list "pin-cached" "pin-load" "launch" "launch"))
+        (same "argmax grid" (e/fsmlaunch-grid (nth 1 (launches (cdr r2)))) (list 1 1 1))
+        (same "argmax stream" (e/fsmlaunch-stream (nth 1 (launches (cdr r2)))) 7)
+        (same "warm module" (calls (cdr warm)) (list "pin-cached" "launch"))
+        (same "warm token" (e/fsmdevsession-token (cdr warm)) 8192)
+        (same "high addresses" (car hi) 0)
+        (same "high args" (nth 0 (e/fsmlaunch-args (car (launches (cdr hi)))))
+              9223372036854775808)
+        (same "high stream" (e/fsmlaunch-stream (car (launches (cdr hi))))
+              18446744073709551615)
+        (same "bf16 kernel"
+              (e/fsmlaunch-kernel
+                (car (launches (cdr (e/fsm-gpu-apply-mask-bf16 (sess (mock)) 65536 131072 1 64 0)))))
+              "alien_fsm_apply_mask_bf16_kernel")
+        (same "null logits" (car (e/fsm-gpu-apply-mask-fp16 (sess (mock)) 0 131072 1 64 0)) 1)
+        (same "null calls"
+              (calls (cdr (e/fsm-gpu-apply-mask-fp16 (sess (mock)) 0 131072 1 64 0))) nil)
+        (same "misaligned mask"
+              (car (e/fsm-gpu-apply-mask-fp16 (sess (mock)) 65536 131076 1 64 0)) 1)
+        (same "misaligned fp32"
+              (car (e/fsm-gpu-apply-mask-fp32 (sess (mock)) 65538 131072 1 64 0)) 1)
+        (same "batch bound" (car (e/fsm-gpu-apply-mask-fp16 (sess (mock)) 65536 131072 65536 64 0)) 1)
+        (same "batch zero" (car (e/fsm-gpu-apply-mask-fp16 (sess (mock)) 65536 131072 0 64 0)) 1)
+        (same "vocab bound"
+              (car (e/fsm-gpu-apply-mask-fp16 (sess (mock)) 65536 131072 1 262145 0)) 1)
+        (same "overlap" (car (e/fsm-gpu-apply-mask-fp16 (sess (mock)) 65536 65600 1 64 0)) 1)
+        (same "touching ok" (car (e/fsm-gpu-apply-mask-fp16 (sess (mock)) 65536 65664 1 64 0)) 0)
+        (same "wrapping span"
+              (car (e/fsm-gpu-apply-mask-fp16 (sess (mock)) 18446744073709551552 131072 1 64 0)) 1)
+        (same "negative stream"
+              (car (e/fsm-gpu-apply-mask-fp16 (sess (mock)) 65536 131072 1 64 -1)) 1)
+        (same "argmax overlap" (car (e/fsm-gpu-argmax-fp16 (sess (mock)) 65536 64 65536 0)) 1)
+        (same "argmax out align" (car (e/fsm-gpu-argmax-fp16 (sess (mock)) 65536 64 131074 0)) 1)
+        (same "invalid made no calls"
+              (calls (cdr (e/fsm-gpu-argmax-fp16 (sess (mock)) 65536 262145 131072 0))) nil)))))
+
+;; Poison, drain-before-free, tampering and close.
+(def- test-poison () -> i64
+  (let* ((bad (mask16 (sess (mock-with-launch-rc (mock) -700)))) (x (cdr bad))
+         (again (mask16 x)) (synced (e/fsm-gpu-sync x 0)) (closed (e/fsm-gpu-close x 0))
+         (good (cdr (mask16 (sess (mock)))))
+         (drain-fail (e/fsm-gpu-close
+                       (e/fsmdevsession-with-world good
+                                                   (mock-with-sync-rc (e/fsmdevsession-world good) -710)) 0))
+         (ok-close (e/fsm-gpu-close good 0))
+         (tampered (cdr (mask16 (sess (mock-with-tamper (mock) t))))))
+    (tally
+      (list
+        (same "launch failure mapped" (car bad) 700)
+        (chk "poisoned" (e/fsmdevsession-poisoned x))
+        (same "poisoned launch" (car again) 999)
+        (same "poisoned sync" (car synced) 999)
+        (same "poisoned close" (car closed) 999)
+        (same "no calls after poison" (calls (cdr closed)) (calls x))
+        (same "pin failure"
+              (car (mask16 (sess (mock-with-cached (mock) -201)))) 201)
+        (same "pin zero load"
+              (car (mask16 (sess (mock-with-loaded (mock) 0)))) 999)
+        (chk "pin failure poisons"
+             (e/fsmdevsession-poisoned (cdr (mask16 (sess (mock-with-loaded (mock) 0))))))
+        (same "high token"
+              (e/fsmdevsession-token
+                (cdr (mask16 (sess (mock-with-loaded (mock) 9223372036854775808)))))
+              9223372036854775808)
+        (same "failed drain rc" (car drain-fail) 710)
+        (same "failed drain kept token" (e/fsmdevsession-token (cdr drain-fail)) 4096)
+        (same "failed drain didn't unpin"
+              (calls (cdr drain-fail)) (list "pin-cached" "pin-load" "launch" "sync"))
+        (same "close rc" (car ok-close) 0)
+        (same "close drained first"
+              (calls (cdr ok-close)) (list "pin-cached" "pin-load" "launch" "sync" "unpin"))
+        (chk "closed" (e/fsmdevsession-closed (cdr ok-close)))
+        (same "closed launch" (car (mask16 (cdr ok-close))) 1)
+        (same "close again" (car (e/fsm-gpu-close (cdr ok-close) 0)) 0)
+        (same "never launched close" (calls (cdr (e/fsm-gpu-close (sess (mock)) 0))) nil)
+        (same "tamper token restored" (e/fsmdevsession-token tampered) 4096)
+        (chk "tamper didn't close" (not (e/fsmdevsession-closed tampered)))
+        (same "unpin failure"
+              (car (e/fsm-gpu-close
+                     (e/fsmdevsession-with-world good
+                                                 (mock-with-unpin-rc (e/fsmdevsession-world good) -201)) 0))
+              201)))))
+
+;; Closing a default-stream session must also drain the distinct high-address stream it launched on.
+(def- test-multi-stream () -> i64
+  (let* ((x (cdr (mask16 (sess (mock)))))
+         (y (cdr (e/fsm-gpu-argmax-fp16 x 4096 64 8192 9223372036854775808)))
+         (r (e/fsm-gpu-close y 0)) (drained (e/fsm-gpu-sync y 9223372036854775808))
+         (r2 (e/fsm-gpu-close (cdr drained) 0)))
+    (tally (list (same "full close trace" (trace (cdr r))
+                       '(("pin-cached" . 0) ("pin-load" . 0) ("launch" . 0)
+                         ("launch" . 9223372036854775808) ("sync" . 0)
+                         ("sync" . 9223372036854775808) ("unpin" . 4096)))
+                 (same "already drained stream not repeated" (calls (cdr r2))
+                       '("pin-cached" "pin-load" "launch" "launch" "sync" "sync" "unpin"))
+                 (same "argmax operand order" (e/fsmlaunch-args (nth 1 (launches y))) '(4096 64 8192))
+                 (same "argmax widths" (e/fsmlaunch-widths (nth 1 (launches y))) '(8 4 8))
+                 (same "mask widths" (e/fsmlaunch-widths (nth 0 (launches y))) '(8 8 4 4 4))
+                 (same "zero alignment refused" (e/fsm-span-ok 8 8 0) nil)))))
+
+;; Driver that performs real output, proving the trait isn't tied to pure mocks.
+(struct IoMock (n i64))
+;; Effectful driver.
+(impl (e/FsmDriver IoMock !io)
+  ;; Cached token with output.
+  (def fsm-drv-pin-cached ((world IoMock) (x (e/FsmDevSession IoMock)) (stream int))
+      -> (pair int (e/FsmDevSession IoMock)) !io
+    (progn (print "  io driver pinned") (cons 4096 x)))
+  ;; Unused load path.
+  (def fsm-drv-pin-load ((world IoMock) (x (e/FsmDevSession IoMock)) (stream int))
+      -> (pair int (e/FsmDevSession IoMock)) !io
+    (cons 4096 x))
+  ;; Counts launches.
+  (def fsm-drv-launch ((world IoMock) (x (e/FsmDevSession IoMock)) (launch e/FsmLaunch))
+      -> (pair i64 (e/FsmDevSession IoMock)) !io
+    (cons 0 (e/fsmdevsession-with-world x (make-iomock (fx+ (iomock-n world) 1)))))
+  ;; Drain.
+  (def fsm-drv-sync ((world IoMock) (x (e/FsmDevSession IoMock)) (stream int))
+      -> (pair i64 (e/FsmDevSession IoMock)) !io
+    (cons 0 x))
+  ;; Release.
+  (def fsm-drv-unpin ((world IoMock) (x (e/FsmDevSession IoMock)) (token int))
+      -> (pair i64 (e/FsmDevSession IoMock)) !io
+    (cons 0 x)))
+
+;; Runs every section.
+(def xa-cli-main () -> i64 !io
+  (let* ((n (fx+ (test-admission)
+                 (fx+ (test-flat) (fx+ (test-nested) (fx+ (test-boundaries)
+                                                          (fx+ (test-gpu) (test-poison)))))))
+         (extra (fx+ (fx+ (test-depth-cache) (test-delta-count))
+                     (fx+ (fx+ (test-push-admission) (test-delta)) (fx+ (test-frame-ring) (test-multi-stream)))))
+         (r (e/fsm-gpu-apply-mask-fp16 (e/fsm-gpu-session (make-iomock 0)) 65536 131072 1 64 0)))
+    (chk "io driver launch" (fx= (iomock-n (e/fsmdevsession-world (cdr r))) 1))
+    (print (cat "engine_fsm_test: PASS (" (str (fx+ (fx+ n extra) 1)) " checks)"))
+    0))

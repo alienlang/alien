@@ -1,0 +1,311 @@
+;;; ext/ml/rt_aln/engines/engine_rocm_abi.aln -- Pure ROCm 7.0 admission, FP8 codecs and verb manifest.
+;;;
+;;; This helper holds everything about the ROCm backend that can be decided without a device: the disjoint
+;;; status codes, version and architecture windows, the bit-exact FP8 and bf16 codecs, span arithmetic, and
+;;; the 96-verb default-deny manifest from rocm_abi.aln. The manifest classifies verbs that other modules
+;;; own. It deliberately registers none of them, because a second registration of ALLOC or GEMM would be a
+;;; collision rather than ROCm support.
+;;;
+;;; Span arithmetic uses exact integers. The old checked C ABI refused any pointer that wasn't a fixnum, so a
+;;; legitimate high device address became an out-of-bounds error, while its leaf still reasoned in unsigned
+;;; 64 bits. This engine keeps the leaf's real rule instead: a span is valid when it is non-null, positive,
+;;; aligned, and has an exclusive end representable as a uint64_t.
+
+(module engine_rocm_abi
+  (export rocm-ok rocm-err-invalid rocm-err-hip rocm-err-oom rocm-err-busy rocm-err-overlap
+          rocm-err-unsupported rocm-err-init rocm-err-dtype rocm-err-poisoned
+          rocm-err-capture-unprepared rocm-err-forked rocm-err-tainted rocm-err-spill
+          rocm-err-capturing rocm-err-oob rocm-err-align rocm-backend-id rocm-device-type
+          rocm-wave-size rocm-max-devices rocm-mod-tier1 rocm-mod-fsm rocm-mod-embed rocm-mod-serve
+          rocm-capture-none rocm-capture-active rocm-capture-invalidated rocm-disp-deny
+          rocm-disp-capture rocm-disp-eager rocm-disp-control rocm-disp-container
+          rocm-hip-ver-ok rocm-hiprtc-ver-ok rocm-hipblaslt-ver-ok rocm-rocblas-ver-ok
+          rocm-rccl-ver-ok rocm-arch-admitted rocm-arch-uses-fnuz rocm-arch-base
+          rocm-ocp-e4m3-to-fnuz rocm-fnuz-e4m3-to-ocp rocm-ocp-e5m2-to-fnuz rocm-fnuz-e5m2-to-ocp
+          rocm-f32-bits-to-bf16 rocm-bf16-to-f32-bits rocm-fp8-gemm-valid rocm-fp32-neg-inf
+          rocm-fp16-neg-inf rocm-bf16-neg-inf rocm-span-check rocm-spans-overlap rocm-safe-mul
+          rocm-cap-ok rocm-handle-ok rocm-stream-ok rocm-sticky-fatal rocm-hip-status
+          rocm-verb-count rocm-verb-name-at rocm-verb-disp-at rocm-verb-wired-at rocm-verb-index
+          rocm-verb-lookup rocm-verb-wired rocm-verb-allowed-in-capture rocm-manifest-sorted
+          rocm-kernel-names rocm-kernel-widths rocm-mod-fn-base rocm-hiprtc-flags)
+
+  ;; Success.
+  (def rocm-ok () -> i64 0)
+  ;; Invalid argument or dimension.
+  (def rocm-err-invalid () -> i64 -1)
+  ;; HIP runtime failure that isn't sticky.
+  (def rocm-err-hip () -> i64 -2)
+  ;; Allocation failed.
+  (def rocm-err-oom () -> i64 -3)
+  ;; Resource busy or event not ready.
+  (def rocm-err-busy () -> i64 -4)
+  ;; Overlapping spans or a conflicting loan.
+  (def rocm-err-overlap () -> i64 -5)
+  ;; Architecture, version, operation or epilogue unsupported.
+  (def rocm-err-unsupported () -> i64 -6)
+  ;; Runtime initialization failed.
+  (def rocm-err-init () -> i64 -7)
+  ;; Unsupported or mismatched dtype.
+  (def rocm-err-dtype () -> i64 -8)
+  ;; Session poisoned by an unrecoverable fault.
+  (def rocm-err-poisoned () -> i64 -9)
+  ;; Capture found a device or module that nobody prepared.
+  (def rocm-err-capture-unprepared () -> i64 -10)
+  ;; Process forked after HIP initialization.
+  (def rocm-err-forked () -> i64 -11)
+  ;; Driver state tainted by a sticky fatal error.
+  (def rocm-err-tainted () -> i64 -12)
+  ;; Kernel used local memory.
+  (def rocm-err-spill () -> i64 -13)
+  ;; Capture is invalidated or forbids the operation.
+  (def rocm-err-capturing () -> i64 -14)
+  ;; Capacity or address-range violation.
+  (def rocm-err-oob () -> i64 -15)
+  ;; Alignment violation.
+  (def rocm-err-align () -> i64 -16)
+  ;; Neutral backend tag for ROCm.
+  (def rocm-backend-id () -> i64 2)
+  ;; DLPack device type for ROCm.
+  (def rocm-device-type () -> i64 10)
+  ;; Wavefront width on admitted GPUs.
+  (def rocm-wave-size () -> i64 64)
+  ;; Devices one process may initialize.
+  (def rocm-max-devices () -> i64 8)
+  ;; Tier-1 kernel module.
+  (def rocm-mod-tier1 () -> i64 0)
+  ;; Constrained-decoding kernel module.
+  (def rocm-mod-fsm () -> i64 1)
+  ;; Embedding kernel module.
+  (def rocm-mod-embed () -> i64 2)
+  ;; Serving kernel module.
+  (def rocm-mod-serve () -> i64 3)
+  ;; Stream isn't capturing.
+  (def rocm-capture-none () -> i64 0)
+  ;; Stream capture is active.
+  (def rocm-capture-active () -> i64 1)
+  ;; Stream capture was invalidated.
+  (def rocm-capture-invalidated () -> i64 2)
+  ;; Manifest disposition for a verb that isn't listed.
+  (def rocm-disp-deny () -> i64 0)
+  ;; Verb may run eagerly or inside capture.
+  (def rocm-disp-capture () -> i64 1)
+  ;; Verb may run only eagerly.
+  (def rocm-disp-eager () -> i64 2)
+  ;; Capture control verb.
+  (def rocm-disp-control () -> i64 3)
+  ;; Batch, plan or extension container verb.
+  (def rocm-disp-container () -> i64 4)
+
+  ;; ---- admission ----
+
+  ;; True for the ROCm 7.0.x HIP window, which excludes 7.1.
+  (def rocm-hip-ver-ok ((v i64)) -> bool (and (fx>= v 70000000) (fx<= v 70099999)))
+  ;; True for hipRTC's 9.0 compatibility version.
+  (def rocm-hiprtc-ver-ok ((maj i64) (min i64)) -> bool (and (fx= maj 9) (fx= min 0)))
+  ;; True for hipBLASLt versions shipped with ROCm 7.0.
+  (def rocm-hipblaslt-ver-ok ((v i64)) -> bool (and (fx>= v 100000) (fx<= v 199999)))
+  ;; True when a rocBLAS version starts with 5.0.
+  (def rocm-rocblas-ver-ok ((v str)) -> bool
+    (and (fx>= (len v) 4) (equal (sub v 0 4) "5.0.")))
+  ;; True for RCCL versions shipped with ROCm 7.0.
+  (def rocm-rccl-ver-ok ((v i64)) -> bool (and (fx>= v 22600) (fx<= v 22699)))
+  ;; True when arch is prefix with an optional colon-separated feature suffix.
+  (def- arch-prefix ((arch str) (prefix str)) -> bool
+    (and (fx>= (len arch) (len prefix)) (equal (sub arch 0 (len prefix)) prefix)
+         (or (fx= (len arch) (len prefix)) (fx= (byte arch (len prefix)) 58))))
+  ;; True for gfx942 or gfx950 with a 64-wide wavefront.
+  (def rocm-arch-admitted ((arch str) (warp i64)) -> bool
+    (and (fx= warp 64) (or (arch-prefix arch "gfx942") (arch-prefix arch "gfx950"))))
+  ;; True when the architecture needs CDNA3 FNUZ FP8.
+  (def rocm-arch-uses-fnuz ((arch str)) -> bool (arch-prefix arch "gfx942"))
+  ;; Architecture without its feature suffix, which is what compiler flags and caches use.
+  (def- arch-base-from ((arch str) (i i64)) -> str
+    (cond ((fx>= i (len arch)) arch) ((fx= (byte arch i) 58) (sub arch 0 i))
+          (t (arch-base-from arch (fx+ i 1)))))
+  ;; Base architecture name.
+  (def rocm-arch-base ((arch str)) -> str (arch-base-from arch 0))
+  ;; Compiler flags the driver passes to hipRTC. Names and flags aren't kernel source, so they can live here
+  ;; while the driver keeps ownership of its emitter.
+  (def rocm-hiprtc-flags ((arch str)) -> (list str)
+    (list "-fno-fast-math" "-ffp-contract=off" (cat "--offload-arch=" arch) "-O3"))
+
+  ;; ---- codecs ----
+
+  ;; fp32 -Inf bits.
+  (def rocm-fp32-neg-inf () -> i64 4286578688)
+  ;; fp16 -Inf bits.
+  (def rocm-fp16-neg-inf () -> i64 64512)
+  ;; bf16 -Inf bits.
+  (def rocm-bf16-neg-inf () -> i64 65408)
+  ;; OCP E4M3FN to FNUZ: signed zero collapses and NaN becomes 0x80.
+  (def rocm-ocp-e4m3-to-fnuz ((b i64)) -> i64
+    (let ((u (fxand b 255)))
+      (cond ((fx= (fxand u 127) 0) 0) ((fx= (fxand u 127) 127) 128) (t u))))
+  ;; FNUZ E4M3 to OCP, saturating the largest finite value.
+  (def rocm-fnuz-e4m3-to-ocp ((b i64)) -> i64
+    (let ((u (fxand b 255)))
+      (cond ((fx= u 128) 127) ((fx= (fxand u 127) 127) (fxor (fxand u 128) 126)) (t u))))
+  ;; OCP E5M2 to FNUZ: signed zero collapses and infinities or NaNs become 0x80.
+  (def rocm-ocp-e5m2-to-fnuz ((b i64)) -> i64
+    (let ((u (fxand b 255)))
+      (cond ((fx= (fxand u 127) 0) 0) ((fx= (fxshr (fxand u 127) 2) 31) 128) (t u))))
+  ;; FNUZ E5M2 to OCP, saturating the top exponent.
+  (def rocm-fnuz-e5m2-to-ocp ((b i64)) -> i64
+    (let ((u (fxand b 255)))
+      (cond ((fx= u 128) 127) ((fx= (fxshr (fxand u 127) 2) 31) (fxor (fxand u 128) 123)) (t u))))
+  ;; fp32 bits rounded to bf16 with round-to-nearest-even and a canonical NaN.
+  (def rocm-f32-bits-to-bf16 ((bits i64)) -> i64
+    (let ((u (fxand bits 4294967295)))
+      (if (and (fx= (fxand (fxshr u 23) 255) 255) (not (fx= (fxand u 8388607) 0)))
+        32767
+        (fxand (fxshr (fx+ u (fx+ 32767 (fxand (fxshr u 16) 1))) 16) 65535))))
+  ;; bf16 widened exactly to fp32 bits.
+  (def rocm-bf16-to-f32-bits ((u i64)) -> i64 (fxshl (fxand u 65535) 16))
+  ;; True for an OCP FP8 dtype.
+  (def- ocp-dt ((d i64)) -> bool (or (fx= d 28) (fx= d 29)))
+  ;; True for a FNUZ FP8 dtype.
+  (def- fnuz-dt ((d i64)) -> bool (or (fx= d 1000) (fx= d 1001)))
+  ;; FP8 GEMM admission: one FP8 family, never E5M2 by E5M2, no FP8 bias, epilogue 0..5, and a finite alpha
+  ;; that still fits after an OCP-to-FNUZ transcode scales it.
+  (def rocm-fp8-gemm-valid ((a i64) (b i64) (bias i64) (epi i64) (alpha f64) (transcode bool)) -> bool
+    (and (or (and (ocp-dt a) (ocp-dt b)) (and (fnuz-dt a) (fnuz-dt b)))
+         (not (and (or (fx= a 29) (fx= a 1001)) (or (fx= b 29) (fx= b 1001))))
+         (not (or (ocp-dt bias) (fnuz-dt bias))) (fx>= epi 0) (fx<= epi 5)
+         (f64= alpha alpha)
+         (let ((mag (if (f64< alpha 0.0) (f64- 0.0 alpha) alpha))
+               (lim (if transcode 8.5070586659632215e+37 3.4028234663852886e+38)))
+           (or (f64< mag lim) (f64= mag lim)))))
+
+  ;; ---- spans and driver results ----
+
+  ;; Positive product capped at 2^59-1, or -1. The cap is the old checked ABI's, so a dimension set that it
+  ;; refused doesn't quietly become a launch here.
+  (def rocm-safe-mul ((a i64) (b i64)) -> i64
+    (cond ((or (fx<= a 0) (fx<= b 0)) -1) ((fx> a (fx/ 576460752303423487 b)) -1) (t (fx* a b))))
+  ;; True when an element capacity, however wide, covers need.
+  (def rocm-cap-ok ((need i64) (cap int)) -> bool (and (>= cap need) (>= cap 0) (<= cap 9223372036854775807)))
+  ;; Span status in the old order: null or empty is invalid, wrapping is out of bounds, then alignment.
+  (def rocm-span-check ((ptr int) (nbytes int) (align i64)) -> i64
+    (cond
+      ((or (= ptr 0) (<= nbytes 0) (fx<= align 0)) -1)
+      ((or (< ptr 0) (>= (+ ptr nbytes) 18446744073709551616)) -15)
+      ((not (= (mod ptr align) 0)) -16)
+      (t 0)))
+  ;; True when two byte spans share a byte. Touching spans are disjoint.
+  (def rocm-spans-overlap ((a int) (al int) (b int) (bl int)) -> bool
+    (and (> al 0) (> bl 0) (< a (+ b bl)) (< b (+ a al))))
+  ;; True for a non-zero handle that fits in 64 bits.
+  (def rocm-handle-ok ((h int)) -> bool (and (> h 0) (< h 18446744073709551616)))
+  ;; True for a stream handle. Zero names the default stream, so operations that can't use it say so.
+  (def rocm-stream-ok ((s int)) -> bool (and (>= s 0) (< s 18446744073709551616)))
+  ;; Sticky fatal HIP results, including hipErrorAssert. After one of these the context can't be trusted.
+  (def rocm-sticky-fatal ((rc i64)) -> bool
+    (or (fx= rc 700) (fx= rc 709) (fx= rc 710) (fx= rc 716) (fx= rc 717) (fx= rc 718) (fx= rc 719)))
+  ;; HIP result as a ROCm status.
+  (def rocm-hip-status ((rc i64)) -> i64
+    (cond ((fx= rc 0) 0) ((rocm-sticky-fatal rc) -12) (t -2)))
+
+  ;; ---- kernel modules ----
+
+  ;; First function slot of a module in the per-device table of twenty.
+  (def rocm-mod-fn-base ((mod-id i64)) -> i64
+    (cond ((fx= mod-id 0) 0) ((fx= mod-id 1) 8) ((fx= mod-id 2) 12) ((fx= mod-id 3) 16) (t -1)))
+  ;; Kernel symbols a module must provide, in slot order.
+  (def rocm-kernel-names ((mod-id i64)) -> (list str)
+    (cond
+      ((fx= mod-id 0)
+       (list "alien_rmsnorm_f32" "alien_softmax_f32" "alien_swiglu_f32" "alien_rope_f32"
+             "alien_cast_f32_bf16" "alien_cast_bf16_f32" "alien_fp8_ocp_e4m3_to_fnuz_u8"
+             "alien_fp8_ocp_e5m2_to_fnuz_u8"))
+      ((fx= mod-id 1)
+       (list "alien_fsm_apply_mask_fp32" "alien_fsm_apply_mask_fp16" "alien_fsm_apply_mask_bf16"
+             "alien_fsm_argmax_fp16"))
+      ((fx= mod-id 2)
+       (list "alien_embed_hip_rmsnorm_bf16" "alien_embed_hip_flash_varlen_bf16"
+             "alien_embed_hip_pool_bf16" "alien_embed_hip_validate_cu_seqlens"))
+      ((fx= mod-id 3)
+       (list "alien_serve_hip_embed_lookup" "alien_serve_hip_rmsnorm" "alien_serve_hip_gemv_bf16"
+             "alien_serve_hip_decode_attn_bf16"))
+      (t nil)))
+
+  ;; Byte widths of checked HIP launch arguments, each at an eight-byte parameter offset.
+  (def rocm-kernel-widths ((slot i64)) -> (list i64)
+    (cond ((and (fx>= slot 8) (fx<= slot 10)) (list 8 8 4 4 4))
+          ((fx= slot 11) (list 8 4 4 8))
+          ((or (fx= slot 12) (fx= slot 16) (fx= slot 17)) (list 8 8 8 4 4 4))
+          ((fx= slot 13) (list 8 8 8 8 8 4 4 4 4 4 4 4 8))
+          ((fx= slot 14) (list 8 8 8 4 4 4 4 4))
+          ((fx= slot 15) (list 8 4 4 4 8))
+          ((fx= slot 18) (list 8 8 8 4 4))
+          ((fx= slot 19) (list 8 8 8 8 4 4 4 4 4 4))
+          (t nil)))
+
+  ;; ---- 96-verb manifest ----
+
+  ;; Manifest names in strict lexicographical order.
+  (def- verb-vec () -> (vec str)
+    (vec "ALLOC" "ARANGE" "BATCH_INLINE" "BATCH_RUN" "BLOB_ACK" "BLOB_ALLOC" "BMM" "BMM_EX" "CAST"
+         "CGRAPH_BEGIN" "CGRAPH_END" "CGRAPH_FREE" "CGRAPH_RUN" "CGRAPH_RUN_MANY" "CONCAT2"
+         "COPY_STRIDED" "CUDA_BF16_GATE_UP_SWIGLU" "CUDA_BF16_GEMV" "CUDA_COPY_STRIDED_F32"
+         "CUDA_COPY_STRIDED_INTO_F32" "CUDA_REDUCE_ROW_F32" "CUDA_RMS_NORM_RESIDUAL"
+         "CUDA_SOFTMAX_ROW_F32" "CUDA_TRIL_MASK" "CUDA_VEC_BCAST" "CUDA_VEC_BIN" "CUDA_VEC_UNARY"
+         "CU_POOL_CAP" "CU_POOL_STATS" "CU_POOL_TRIM" "DIST_ALLGATHER" "DIST_ALLREDUCE" "DIST_BARRIER"
+         "DIST_BROADCAST" "DIST_DESTROY" "DIST_INIT" "DIST_REDUCESCATTER" "DOWNLOAD" "DOWNLOAD_INLINE"
+         "DOWNLOAD_MULTI" "EPOCH_KEEP" "EPOCH_POP" "EPOCH_PUSH" "EVENT_CREATE" "EVENT_ELAPSED_MS"
+         "EVENT_FREE" "EVENT_RECORD" "EVENT_SYNC" "EW_BINARY" "EW_CHAIN" "EW_TERNARY" "EW_UNARY"
+         "EXT_MULTI" "FILL" "FLASH_ATTN_FWD" "FP8_LT_GEMM" "FP8_LT_PREPARE" "FP8_QUANT_BF16"
+         "FP8_RESIDUAL_RMSNORM_BF16" "FP8_SWIGLU_BF16" "FREE" "GATHER" "GEMM" "GEMM_EPI" "GEMV_ROWS"
+         "INFO" "LAYERNORM_FWD" "PING" "PLAN_CG_PATCH" "PLAN_CREATE" "PLAN_CREATE_INLINE" "PLAN_FREE"
+         "PLAN_INFO" "PLAN_RUN" "REDUCE_AXIS" "RESET_PEAK" "SCATTER_ADD" "SET_DETERMINISTIC"
+         "SET_PLAN_CGRAPH" "SET_TF32" "SHUTDOWN" "SLOT_INFO" "STREAM_CREATE" "STREAM_FREE" "STREAM_GET"
+         "STREAM_SET" "STREAM_SYNC" "STREAM_WAIT_EVENT" "SYNC" "UPLOAD" "UPLOAD_INLINE" "UPLOAD_MULTI"
+         "UPLOAD_MULTI_INTO" "XFORM_NORM_FWD" "XFORM_ROPE_FWD" "XFORM_SWIGLU_FWD"))
+  ;; One disposition digit per manifest index.
+  (def- disp-digits () -> str
+    "114422111332221111111111111212222222222212122212111141112111211111112442241212222122212122222111")
+  ;; One wired digit per manifest index.
+  (def- wired-digits () -> str
+    "100000100111110000000000000111111111100011100000000000000000101001010000000101111100000010000000")
+  ;; Verbs in the manifest.
+  (def rocm-verb-count () -> i64 96)
+  ;; Manifest name, or empty outside it.
+  (def rocm-verb-name-at ((i i64)) -> str (if (or (fx< i 0) (fx>= i 96)) "" (at (verb-vec) i)))
+  ;; Disposition at an index, defaulting to deny outside the manifest.
+  (def rocm-verb-disp-at ((i i64)) -> i64
+    (if (or (fx< i 0) (fx>= i 96)) 0 (fx- (byte (disp-digits) i) 48)))
+  ;; Planned live status at an index.
+  (def rocm-verb-wired-at ((i i64)) -> bool
+    (and (fx>= i 0) (fx< i 96) (fx= (byte (wired-digits) i) 49)))
+  ;; Byte comparison from i: -1, 0 or 1.
+  (def- str-cmp-from ((a str) (b str) (i i64)) -> i64
+    (cond
+      ((and (fx>= i (len a)) (fx>= i (len b))) 0)
+      ((fx>= i (len a)) -1)
+      ((fx>= i (len b)) 1)
+      ((fx< (byte a i) (byte b i)) -1)
+      ((fx> (byte a i) (byte b i)) 1)
+      (t (str-cmp-from a b (fx+ i 1)))))
+  ;; Binary search over manifest indices [lo, hi).
+  (def- verb-search ((v str) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi)
+      -1
+      (let* ((mid (fx/ (fx+ lo hi) 2)) (c (str-cmp-from v (at (verb-vec) mid) 0)))
+        (cond ((fx= c 0) mid) ((fx< c 0) (verb-search v lo mid)) (t (verb-search v (fx+ mid 1) hi))))))
+  ;; Manifest index of a verb, or -1.
+  (def rocm-verb-index ((v str)) -> i64 (if (fx= (len v) 0) -1 (verb-search v 0 96)))
+  ;; Disposition of a verb, with default deny for anything unlisted.
+  (def rocm-verb-lookup ((v str)) -> i64 (rocm-verb-disp-at (rocm-verb-index v)))
+  ;; Planned live status of a verb.
+  (def rocm-verb-wired ((v str)) -> bool (rocm-verb-wired-at (rocm-verb-index v)))
+  ;; True when capture may contain the verb. Eager and unlisted verbs may not.
+  (def rocm-verb-allowed-in-capture ((v str)) -> bool
+    (let ((d (rocm-verb-lookup v))) (and (not (fx= d 0)) (not (fx= d 2)))))
+  ;; True when names from i stay strictly ordered.
+  (def- sorted-from ((i i64)) -> bool
+    (or (fx>= i 95)
+        (and (fx< (str-cmp-from (rocm-verb-name-at i) (rocm-verb-name-at (fx+ i 1)) 0) 0)
+             (sorted-from (fx+ i 1)))))
+  ;; True when the manifest is complete and strictly sorted, which binary search depends on.
+  (def rocm-manifest-sorted () -> bool
+    (and (fx= (len (disp-digits)) 96) (fx= (len (wired-digits)) 96)
+         (fx> (len (rocm-verb-name-at 95)) 0) (sorted-from 0))))
