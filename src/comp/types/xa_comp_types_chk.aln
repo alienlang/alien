@@ -1271,24 +1271,37 @@
     ((and (not (null (car xs))) (not (xa-gtyp-ea-p (car xs)))) nil)
     (t (xa-gtyp-all-any-p (cdr xs)))))
 
+;; Prepends `(fn . mask)` to `chg` for the capabilities the checked body of `fn` charged in `subst` (`xa-gtyp-note-call-eff`)
+;; that `fn` declares and its summary (` ?xf`) lacks.
+(def- xa-gtyp-collect-chg (fn subst st0 chg)
+  (let ((m (if (null subst) nil (get subst " ?effchg"))) (globs (xa-sb-get-val " ?xfglobs" st0)))
+    (if (or (null m) (null globs))
+      chg
+      (let* ((low (string-downcase fn))
+             (xd (xa-sb-get-val (cat " ?xd " low) globs))
+             (xf (xa-sb-get-val (cat " ?xf " low) globs))
+             (n (fxand (fxand m (if (null xd) 0 xd)) (fx- 2047 (if (null xf) 0 (fxand xf 2047))))))
+        (if (fx= n 0) chg (cons (cons fn n) chg))))))
+
 ;; Runs generic bidirectional typechecking across every function in the module using inferred `grtbl` return types,
-;; carrying the sandbox work clock `w` across functions when `wlim` is set; returns the final clock.
-(def- xa-gtyp-chk-defuns (names funs ft2 st0 has-gen msets grtbl wlim w)
+;; carrying the sandbox work clock `w` across functions when `wlim` is set; returns `(clock . charges)`, the charges
+;; (`xa-gtyp-collect-chg`) added to `chg`.
+(def- xa-gtyp-chk-defuns (names funs ft2 st0 has-gen msets grtbl wlim w chg)
   (xa-gtyp-chk-defuns-idx names funs ft2 st0 has-gen
     (if has-gen (xa-sb-get-val " ?gfn-index" st0) nil)
     (if has-gen (xa-sb-get-val " ?gfn-mono" st0) nil)
     (if has-gen (xa-sb-get-val " ?gfntp-index" st0) nil)
     (if has-gen (xa-sb-get-val " ?gfneff-index" st0) nil)
     (xa-sb-get-val " ?ft2-norm" st0)
-    msets grtbl wlim w))
+    msets grtbl wlim w chg))
 
 ;; Indexed worker for `xa-gtyp-chk-defuns` reusing precomputed monomorphic and normalized signature tables.
-(def- xa-gtyp-chk-defuns-idx (names funs ft2 st0 has-gen gidx midx tpidx efidx fnidx msets grtbl wlim w)
+(def- xa-gtyp-chk-defuns-idx (names funs ft2 st0 has-gen gidx midx tpidx efidx fnidx msets grtbl wlim w chg)
   (if (null names)
-    w
+    (cons w chg)
     (let* ((fn (car names)) (frec (get funs fn)) (params (nth 2 frec)) (body (nth 3 frec)))
       (if (null body)
-        (xa-gtyp-chk-defuns-idx (cdr names) funs ft2 st0 has-gen gidx midx tpidx efidx fnidx msets grtbl wlim w)
+        (xa-gtyp-chk-defuns-idx (cdr names) funs ft2 st0 has-gen gidx midx tpidx efidx fnidx msets grtbl wlim w chg)
         (let* ((mono (if (null midx) nil (get midx fn)))
                (fnent (if (and (null mono) (not (null fnidx))) (get fnidx fn) nil))
                (ghit (if (or (not (null mono)) (null gidx)) nil (get gidx fn)))
@@ -1325,7 +1338,7 @@
                        (xa-vlu-with-facts (xa-gtyp-with-fn fn (xa-gtyp-init-dyn st0 wlim w)) ptypes ret)))
                (dyn (xa-gtyp-eff-tp-drain state dyn0)))
           (xa-gtyp-chk-defuns-idx (cdr names) funs ft2 st0 has-gen gidx midx tpidx efidx fnidx msets grtbl wlim
-            (if (null wlim) w (cdr dyn))))))))
+            (if (null wlim) w (cdr dyn)) (xa-gtyp-collect-chg fn (car dyn) st0 chg)))))))
 
 ;; Single-pass `!map` index builder over `st0` keys collecting raw signatures, function type/effect params, `" ?user_std:"`,
 ;; and whether any `struct:`/`data:` entries exist.
@@ -2064,9 +2077,16 @@
          (tops (xa-cmod-xcmtops mod)))
     (if (null tops) t (xa-strict-check-body-loop tops st0 "<top-level>"))))
 
+;; Table `st0` for the generic checker: with the capability globals of `mod` and the capability summaries its uniqueness
+;; table `ut` kept (`" ?capctx"`).
+(def- xa-typ-gtyp-globs (mod ut st0)
+  (let ((cx (xa-sb-get-val " ?capctx" ut)) (s1 (xa-sb-put " ?xfglobs" (xa-cmod-xcmglobs mod) st0)))
+    (if (null cx) s1 (xa-sb-put " ?capctx" cx s1))))
+
 ;; Validation-only gradual/generic check for dropped dead functions: infers return types across `mod`'s reachable
 ;; closure (`names`), then checks only `chk-names` (`dead`), skipping unused AST annotation-strip/f64abi materialization.
-(def xa-infer-types-mod-chk-subset (mod chk-names)
+;; Returns `(t . charges)` with the charges that check settled on (`xa-gtyp-check-dead`), or nil for a type error.
+(def xa-infer-types-mod-chk-subset (mod chk-names) !try
   (let* ((_cf (xa-check-strict-notc-conflict mod))
          (strict-p (xa-cmod-strict-types-p mod))
          (tt0 (xa-cmod-typtbl mod))
@@ -2079,7 +2099,7 @@
              (null (xa-cmod-sandbox-p mod))
              (null (xa-sb-has-p " ?o2_transformed" st0pre)))))
     (if (and (null hasexp) (null untyped_ho) (null (xa-cmod-o2-p mod)) (null (xa-nte-needed-p st0pre)))
-      t
+      (cons t nil)
       (let* ((ft0 (if (null tt0) nil (car tt0)))
              (st0 (if (null tt0) nil (car (cdr tt0))))
              (names (xa-cmod-xcmfunord mod))
@@ -2111,7 +2131,7 @@
                    (if (eq fc1 ft0) fc1 (xa-typ-infer-round names funs fc1 st0 msets)))))
              (ftc (if notc ft2 (xa-xif-merge-extft ftc0 st0)))
              (stg0 (if run-gtyp
-                     (let* ((s1 (xa-sb-put " ?xfglobs" (xa-cmod-xcmglobs mod) st0))
+                     (let* ((s1 (xa-typ-gtyp-globs mod ut0 st0))
                             (s2 (if strict-p (xa-sb-put " ?strict_tc" t s1) s1)))
                        (if (and (not (null ut0)) (xa-sb-has-p " ?gtyp_no_fast" ut0))
                          (xa-sb-put " ?gtyp_no_fast" t s2)
@@ -2120,13 +2140,31 @@
         (cond
           ((and hasexp (null notc))
            (if (xa-typ-chk-defuns-par chk-names funs ftc st0 msets (xa-cmod-sandbox-p mod))
-             (if run-gtyp
-               (xa-gtyp-check-mod-lim-pair names chk-names nil nil nil funs nil ftc stg0 msets (xa-gtyp-work-lim mod))
-               t)
+             (if run-gtyp (xa-gtyp-check-dead names chk-names funs ftc stg0 msets (xa-gtyp-work-lim mod)) (cons t nil))
              nil))
-          (run-gtyp
-           (xa-gtyp-check-mod-lim-pair names chk-names nil nil nil funs nil ftc stg0 msets (xa-gtyp-work-lim mod)))
-          (t t))))))
+          (run-gtyp (xa-gtyp-check-dead names chk-names funs ftc stg0 msets (xa-gtyp-work-lim mod)))
+          (t (cons t nil)))))))
+
+;; `xa-try` answer of `xa-gtyp-check-rounds` over the functions `names`, checking only the bodies of `chk`.
+(def- xa-gtyp-try-rounds (names chk funs ft2 st0 msets wlim) !try
+  (xa-try (lambda () (xa-gtyp-check-rounds names chk nil nil nil funs nil ft2 st0 msets wlim 0))))
+
+;; Generic check of the dropped functions `dead` among the functions `names` they reach. The kept ones of `names` are
+;; checked along with them, so a dropped function sees the effects their calls charge; an error of a kept function itself
+;; is left to the check of the kept module, which reports it. Returns `(t . charges)` with every settled charge, or nil
+;; when a dropped function fails.
+(def- xa-gtyp-check-dead (names dead funs ft2 st0 msets wlim) !try
+  (let* ((kept (xa-gtyp-filter-in names (xa-air-opt-lca-to-set dead (map)) nil nil))
+         (cx0 (xa-sb-get-val " ?capctx" st0))
+         (r (xa-gtyp-try-rounds names (xa-append-fast dead kept) funs ft2 st0 msets wlim))
+         (st1 (cond
+                ((equal (at r 0) 'ok) (at r 1))
+                ((equal (at (xa-gtyp-try-rounds names kept funs ft2 st0 msets wlim) 0) 'ok) nil)
+                (t (xa-gtyp-check-rounds names dead nil nil nil funs nil ft2 st0 msets wlim 0)))))
+    (cond
+      ((null st1) nil)
+      ((null cx0) (cons t nil))
+      (t (cons t (xa-fncap-grown-charges names (at cx0 12) (at (xa-sb-get-val " ?capctx" st1) 12) nil))))))
 
 ;; Core gradual/generic type inference and checking pass with optional type-check and `$f64` ABI gates,
 ;; enforcing `--strict-types`, syncing fixparams, stripping let/bind/lambda annotations, and honoring `--no-typecheck`.
@@ -2141,7 +2179,12 @@
       (xa-infer-types-mod-opts (xa-cmod-set-utbl mod (xa-sb-put " ?gtyp_no_fast" t (xa-cmod-utbl mod)))
         do-chk do-f64abi))))
 
-;; Runs the generic checker now, or with `defer` returns it as a deferred `(gtyp names funs tops ft2 st0 msets wlim)`
+;; Module `mod` with the capability globals the generic check that answered `st` settled on; `st` is `t` when none ran.
+(def- xa-typ-install-globs (st mod)
+  (let ((g (if (eq st t) nil (xa-sb-get-val " ?xfglobs" st))))
+    (if (or (null g) (eq g (xa-cmod-xcmglobs mod))) mod (xa-cmod-with-v mod (put (cdr (cdr (cdr mod))) 2 g)))))
+
+;; Runs the generic checker now, answering `(st . nil)` with its final table (`xa-typ-install-globs`), or with `defer` returns it as a deferred `(gtyp names funs tops ft2 st0 msets wlim)`
 ;; or `(gtyp-pair names d-clos dead d-ext funs tops ft2 st0 msets wlim)` check: the checker only validates (it returns
 ;; `t` or raises), so its verdict never changes the typed module. The check keeps the pre-strip `funs`/`tops`, so
 ;; `xa-strip-let-ann-mod` never changes what it sees. A sandbox work budget (`wlim`) always checks inline.
@@ -2172,8 +2215,10 @@
          (notc (not (null (xa-nth-safe 6 (xa-cmod-cflags mod0)))))
          (dinfo (if (and has-dt do-chk (null notc)) (xa-sb-get-val " ?dead_tychk" ut0) nil))
          (ut1 (if has-dt (del ut0 " ?dead_tychk") ut0))
-         (ut2 (if has-nf (del ut1 " ?gtyp_no_fast") ut1))
-         (mod (if (or has-dt has-nf) (xa-cmod-set-utbl mod0 ut2) mod0))
+         (has-cx (and (not (null ut0)) (xa-sb-has-p " ?capctx" ut0)))
+         (ut1b (if has-cx (del ut1 " ?capctx") ut1))
+         (ut2 (if has-nf (del ut1b " ?gtyp_no_fast") ut1b))
+         (mod (if (or has-dt has-nf has-cx) (xa-cmod-set-utbl mod0 ut2) mod0))
          (strict-p (xa-cmod-strict-types-p mod))
          (tt0 (xa-cmod-typtbl mod))
          (hasexp (or strict-p (not (xa-typ-table-empty-p tt0))))
@@ -2238,7 +2283,7 @@
                          (xa-typ-copy-ft d-ext (xa-typ-infer-round d-clos cfuns fd1 st0 msets) ftc0)))))
              (ftc (if (or notc (null do-chk)) ft2 (xa-xif-merge-extft ftc1 st0)))
              (stg0 (if run-gtyp
-                     (let* ((s1 (xa-sb-put " ?xfglobs" (xa-cmod-xcmglobs mod) st0))
+                     (let* ((s1 (xa-typ-gtyp-globs mod ut0 st0))
                             (s2 (if strict-p (xa-sb-put " ?strict_tc" t s1) s1)))
                        (if has-nf (xa-sb-put " ?gtyp_no_fast" t s2) s2))
                      st0))
@@ -2262,8 +2307,9 @@
                     (xa-gtyp-work-lim mod)))
                  (t (cons t nil)))))
         (if (car okc)
-          (let* ((v (cdr (cdr (cdr mod))))
-                 (mod1 (xa-cmod-with-v mod (put v 17 (cdr synced))))
+          (let* ((mod0g (xa-typ-install-globs (car okc) mod))
+                 (v (cdr (cdr (cdr mod0g))))
+                 (mod1 (xa-cmod-with-v mod0g (put v 17 (cdr synced))))
                  (mod2 (if (and (xa-nte-needed-p st0) (null (xa-sb-has-p " ?nt_erased" st0)))
                          (xa-nte-finish (xa-nte-cmod-with mod1 ft2 st0))
                          (xa-cmod-set-typtbl mod1 (list ft2 st0))))
@@ -2300,7 +2346,7 @@
     (t (xa-gtyp-set-inter-list (cdr xs) s acc))))
 
 ;; Filters `xs` to elements present in (`keep-p` = t) or absent from (`keep-p` = nil) map `s`, preserving order.
-(def- xa-gtyp-filter-in (xs s keep-p acc)
+(def xa-gtyp-filter-in (xs s keep-p acc)
   (cond
     ((null xs) (reverse acc))
     ((if keep-p (has s (car xs)) (not (has s (car xs))))
@@ -2328,7 +2374,7 @@
              (xa-gtyp-flip-seeds ns u (cdr cs) deps pk pd (put (put acc u t) v t)))))))))
 
 ;; Computes reverse-reachability closure over `rdeps` starting from worklist `wl`.
-(def- xa-gtyp-rev-reach (wl rdeps vis)
+(def xa-gtyp-rev-reach (wl rdeps vis)
   (cond
     ((null wl) vis)
     ((has vis (car wl)) (xa-gtyp-rev-reach (cdr wl) rdeps vis))
@@ -2380,7 +2426,7 @@
       (xa-gtyp-dep-diff-seeds (cdr xs) deps-k deps-d selfs-k selfs-d (if diff (put acc u t) acc)))))
 
 ;; Runs generic inference and body checks over `names`/`chk-names` using pre-indexed `st0`, returning
-;; `#(grtbl deps selfs inames all-ord full post-r1 c2-nonempty-p c1-ok-p dment dext-ok)` for dead-closure reuse.
+;; `#(grtbl deps selfs inames all-ord full post-r1 c2-nonempty-p c1-ok-p dment dext-ok charges)` for dead-closure reuse.
 (def- xa-gtyp-check-indexed-ex (names chk-names funs tops ft2 st0 has-gen msets wlim d-ext)
   (let* ((eligible (xa-gtyp-infer-names names funs st0 has-gen nil))
          (c1 (if has-gen (xa-gtyp-flag-cands names funs st0 nil t nil) nil))
@@ -2437,23 +2483,24 @@
                    (vec (at r3 0) (at r3 1) deps selfs inames all-ord full post-r1 t dment dext-ok))))))
          (gr3 (if (null inf) (car f1) (at inf 0)))
          (w2 (if (null inf) (cdr f1) (at inf 1)))
-         (w3 (xa-gtyp-chk-defuns chk-names funs ft2 st0 has-gen msets gr3 wlim w2))
+         (cr (xa-gtyp-chk-defuns chk-names funs ft2 st0 has-gen msets gr3 wlim w2 nil))
          (_top (if (null tops)
                  t
                  (let* ((tmset (xa-typ-scan-mset-loop tops nil))
                         (tstate (xa-gtyp-make-state "<top>" funs ft2 st0 tmset gr3 nil nil wlim))
                         (tdyn (xa-gtyp-chk-loop (xa-gtyp-chk-push-seq tops (cons nil nil) nil nil) tstate
-                                (xa-gtyp-with-fn "<top>" (xa-gtyp-init-dyn st0 wlim w3))))
+                                (xa-gtyp-with-fn "<top>" (xa-gtyp-init-dyn st0 wlim (car cr)))))
                         (_dr (xa-gtyp-eff-tp-drain tstate tdyn)))
                    t))))
     (if (null inf)
-      (vec gr3 nil nil nil nil nil nil nil c1ok nil nil)
-      (vec gr3 (at inf 2) (at inf 3) (at inf 4) (at inf 5) (at inf 6) (at inf 7) (at inf 8) c1ok (at inf 9) (at inf 10)))))
+      (vec gr3 nil nil nil nil nil nil nil c1ok nil nil (cdr cr))
+      (vec gr3 (at inf 2) (at inf 3) (at inf 4) (at inf 5) (at inf 6) (at inf 7) (at inf 8) c1ok (at inf 9) (at inf 10) (cdr cr)))))
 
 ;; Indexes `st0`/`ft2` once, then checks kept `(names, chk-names)` and optional dead-fn closure `(d-clos, dead)`
 ;; reusing `res-k` outside the reverse-reachability closure of edge/self diffs, postorder flips, post-r1/widened kept
-;; nodes, and `d-ext` so dead and kept DFS postorders and widening never interact.
-(def xa-gtyp-check-mod-lim-pair (names chk-names d-clos dead d-ext funs tops ft2 st0 msets wlim)
+;; nodes, and `d-ext` so dead and kept DFS postorders and widening never interact. Returns the charges of every checked
+;; function (`xa-gtyp-collect-chg`).
+(def xa-gtyp-check-charges (names chk-names d-clos dead d-ext funs tops ft2 st0 msets wlim)
   (let* ((has-gen (xa-sb-has-p " ?has_gen" st0))
          (st1 (if (null st0) (map) st0))
          (keys (map-keys st1))
@@ -2479,17 +2526,17 @@
          (st0i (if (null evtbl) st0b (put st0b " ?effcov" evtbl)))
          (res-k (xa-gtyp-check-indexed-ex names chk-names funs tops ft2 st0i has-gen msets wlim (if (null d-clos) nil d-ext))))
     (if (null d-clos)
-      t
+      (at res-k 11)
       (let ((gr-k (at res-k 0)) (deps-k (at res-k 1)) (selfs-k (at res-k 2))
             (inames-k (at res-k 3)) (all-k (at res-k 4)) (full-k (at res-k 5))
             (post-r1-k (at res-k 6)) (c2k-p (at res-k 7)) (c1k-ok (at res-k 8))
             (dment-k (at res-k 9)) (dext-ok (at res-k 10)))
         (if (or (not (null wlim)) (null deps-k) full-k c2k-p (null c1k-ok)
                 (and has-gen (not (null (xa-gtyp-flag-cands d-ext funs st0i nil t nil)))))
-          (let ((_r (xa-gtyp-check-indexed-ex d-clos dead funs nil ft2 st0i has-gen msets wlim nil))) t)
+          (xa-append-fast (at (xa-gtyp-check-indexed-ex d-clos dead funs nil ft2 st0i has-gen msets wlim nil) 11) (at res-k 11))
           (let ((nset-d (xa-gtyp-name-set d-clos (map))))
             (if (not (fx= (map-len nset-d) (len d-clos)))
-              (let ((_r (xa-gtyp-check-indexed-ex d-clos dead funs nil ft2 st0i has-gen msets wlim nil))) t)
+              (xa-append-fast (at (xa-gtyp-check-indexed-ex d-clos dead funs nil ft2 st0i has-gen msets wlim nil) 11) (at res-k 11))
               (let* ((dset (xa-air-opt-lca-to-set d-clos (map)))
                      (elig-dext (xa-gtyp-infer-names d-ext funs st0i has-gen nil))
                      ((nsym-d !map) (xa-gtyp-name-sym-set d-clos nset-d (map)))
@@ -2514,11 +2561,11 @@
                               (map)
                               (xa-gtyp-rev-reach (xa-gtyp-filter-in d-clos seeds t nil) rdeps-d (map)))))
                 (if (fx>= (map-len dirty) (len d-clos))
-                  (let ((_r (xa-gtyp-check-indexed-ex d-clos dead funs nil ft2 st0i has-gen msets wlim nil))) t)
+                  (xa-append-fast (at (xa-gtyp-check-indexed-ex d-clos dead funs nil ft2 st0i has-gen msets wlim nil) 11) (at res-k 11))
                   (let* ((act-d (xa-gtyp-set-inter-list inames-k dset (xa-air-opt-lca-to-set elig-dext (map))))
                          (inames-di (xa-gtyp-filter-in (xa-gtyp-filter-in all-d dirty t nil) act-d t nil)))
                     (if (null inames-di)
-                      (let ((_w (xa-gtyp-chk-defuns dead funs ft2 st0i has-gen msets gr-k wlim 1))) t)
+                      (cdr (xa-gtyp-chk-defuns dead funs ft2 st0i has-gen msets gr-k wlim 1 (at res-k 11)))
                       (let* ((gr0 (xa-gtyp-del-keys inames-di gr-k))
                              (r1 (xa-gtyp-infer-round inames-di funs ft2 st0i has-gen msets selfs-d gr0 wlim 1 nil t
                                    deps-d 0 (map) (map) nil nil nil))
@@ -2529,5 +2576,65 @@
                                      (xa-gtyp-filter-in d-clos dirty t nil) deps-d ch1 nil (nth 3 r1) (nth 4 r1) (nth 5 r1) nil)))
                              (gr2 (at r2 0)))
                         (if (and has-gen gr2 (not (null (xa-gtyp-flag-cands inames-di funs st0i gr2 nil nil))))
-                          (let ((_r (xa-gtyp-check-indexed-ex d-clos dead funs nil ft2 st0i has-gen msets wlim nil))) t)
-                          (let ((_w (xa-gtyp-chk-defuns dead funs ft2 st0i has-gen msets gr2 wlim (at r2 1)))) t))))))))))))))
+                          (xa-append-fast (at (xa-gtyp-check-indexed-ex d-clos dead funs nil ft2 st0i has-gen msets wlim nil) 11) (at res-k 11))
+                          (cdr (xa-gtyp-chk-defuns dead funs ft2 st0i has-gen msets gr2 wlim (at r2 1) (at res-k 11))))))))))))))))
+
+;; Generic check of the kept `(names, chk-names)` and dead `(d-clos, dead)` functions (`xa-gtyp-check-charges`). When
+;; their calls charged a function more than its summary held, repeats the capability checks with that
+;; (`xa-fncap-recheck-charged`) and then this one, since the type of a function used as a value or called in a lambda
+;; carries its summary. Masks only grow, so it ends; a sandbox (`wlim`) allows 8 repeats. The first round (`n` = 0) adds
+;; the charges the check of the dropped functions settled on (`xa-fncap-ctx-seeds`). Returns the final `st0`.
+(def xa-gtyp-check-rounds (names chk-names d-clos dead d-ext funs tops ft2 st0 msets wlim n)
+  (let* ((cx0 (xa-sb-get-val " ?capctx" st0))
+         (chg0 (xa-gtyp-check-charges names chk-names d-clos dead d-ext funs tops ft2 st0 msets wlim))
+         (chg (if (fx= n 0) (xa-append-fast (xa-fncap-ctx-seeds cx0) chg0) chg0)))
+    (if (or (null chg) (null cx0))
+      st0
+      (let* ((cx (if (fx= n 0) (xa-fncap-ctx-keep cx0 (xa-air-opt-lca-to-set d-clos (xa-air-opt-lca-to-set names (map)))) cx0))
+             (r (xa-fncap-recheck-charged cx chg (xa-sb-get-val " ?xfglobs" st0)))
+             (st1 (xa-sb-put " ?capctx" (car r) (xa-sb-put " ?xfglobs" (cdr r) st0)))
+             (grown (xa-gtyp-grown-fns (at cx 0) (at cx 12) (at (car r) 12) (map))))
+        (cond
+          ((null (xa-gtyp-grown-typed-p grown (at cx 0) funs tops st0)) st1)
+          ((and (not (null wlim)) (fx>= n 8)) (error "Type error: type inference exceeds the sandbox work budget"))
+          (t (xa-gtyp-check-rounds names chk-names d-clos dead d-ext funs tops ft2 st1 msets wlim (fx+ n 1))))))))
+
+;; Set of the functions of `names` whose mask grew from the summaries `old` to `info`.
+(def- xa-gtyp-grown-fns (names old info m)
+  (if (null names)
+    m
+    (let ((r0 (xa-sb-get-val (car names) old)) (r1 (xa-sb-get-val (car names) info)))
+      (xa-gtyp-grown-fns (cdr names) old info (if (or (null r1) (equal (car r0) (car r1))) m (put m (car names) t))))))
+
+;; True when the generic check may read the mask of a function of `grown`: one names it as a value or calls it inside a
+;; lambda, or it is effect-polymorphic. A plain call reads only the capability summaries, which are already final.
+(def- xa-gtyp-grown-typed-p (grown names funs tops st0)
+  (or (xa-gtyp-any-poly-p (map-keys grown) st0)
+    (xa-gtyp-grown-read-p (xa-push-exprs-with nil nil tops) names funs grown)))
+
+;; True when a function of `ks` declares effect parameters.
+(def- xa-gtyp-any-poly-p (ks st0)
+  (cond ((null ks) nil) ((xa-sb-has-p (cat " ?gfneff:" (car ks)) st0) t) (t (xa-gtyp-any-poly-p (cdr ks) st0))))
+
+;; Worker of `xa-gtyp-grown-typed-p` over the bodies of `names` and the worklist `stk` of `(expr . in-lambda)`.
+(def- xa-gtyp-grown-read-p (stk names funs grown)
+  (if (null stk)
+    (if (null names)
+      nil
+      (let ((frec (xa-sb-get-val (car names) funs)))
+        (xa-gtyp-grown-read-p (if (null frec) nil (xa-push-exprs-with nil nil (nth 3 frec))) (cdr names) funs grown)))
+    (let* ((x (car (car stk))) (inl (cdr (car stk))) (rem (cdr stk)))
+      (cond
+        ((and (symbolp x) (not (null x))) (if (has grown (str x)) t (xa-gtyp-grown-read-p rem names funs grown)))
+        ((null (pairp x)) (xa-gtyp-grown-read-p rem names funs grown))
+        ((null (symbolp (car x))) (xa-gtyp-grown-read-p (cons (cons (car x) inl) (cons (cons (cdr x) inl) rem)) names funs grown))
+        ((eq (car x) 'quote) (xa-gtyp-grown-read-p rem names funs grown))
+        ((and (eq (car x) 'lambda) (pairp (cdr x)))
+         (xa-gtyp-grown-read-p (xa-push-exprs-with t rem (nth 4 (xa-parse-lambda-hdr (cdr x)))) names funs grown))
+        ((and inl (has grown (str (car x)))) t)
+        (t (xa-gtyp-grown-read-p (if (xa-asm-proper-list-p x) (xa-push-exprs-with inl rem (cdr x)) (cons (cons (cdr x) inl) rem)) names funs grown))))))
+
+;; `xa-gtyp-check-rounds` from the start: returns the final `st0`, whose `" ?xfglobs"` are the module's capability globals
+;; with every charge, or raises.
+(def xa-gtyp-check-mod-lim-pair (names chk-names d-clos dead d-ext funs tops ft2 st0 msets wlim)
+  (xa-gtyp-check-rounds names chk-names d-clos dead d-ext funs tops ft2 st0 msets wlim 0))

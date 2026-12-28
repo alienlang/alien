@@ -4828,6 +4828,26 @@ Higher-order functions do not need `!dyn` to accept effectful callbacks safely:
 ### Static & Cross-Module Enforcement
 
 - **Intra-module & cross-`.xao2` soundness**: Enforced statically within single files and across `.xao2` module boundaries via `CAP_EXPORT`, `CAP_CHECKED`, `EFF_ESCAPE`, and `PURE_IND_CALL`. For example, a pure function in module A calling an `!io` function in module B fails at link time with `Capability error ... requires !io`.
+- **Capability summaries**: Each function's summary covers the builtins and functions it calls, plus the declared effects of calls that only a type names (the `!io` of a declared-`!io` function that calls through `(Slot !io)`), so callers, escapes and worker gates see them.
+  - The generic type checker supplies the effect each call instantiates. When a summary lacked one, the capability checks run again, the type checker sees the new summary for functions used as values or called in lambdas until nothing changes, and the module's exported records are updated.
+  - This part covers the functions the type checker reads. Functions dropped beside a top-level `(export ...)` list are not among them, and `--no-typecheck` turns it off.
+  - A function declared `!dyn` may make such a call without declaring its effect. The summary then leaves that effect out, and callers need `!dyn` instead.
+  - Names, strings, quoted data and parameters that nothing calls never add an effect. Neither does reading one with an accessor or returning a parameter. A constructor, an updater or an effect-polymorphic (`!e`) helper of the same program that only stores or returns closures is different: a function that calls one directly on an effectful value still declares the effect, as for any call. The exemption is only that its own summary doesn't pass that effect on, so its callers need not declare it. A trait method is counted by what its instance does, not by what the trait declares.
+  - Building a closure whose type names an effect counts as performing it, so the function that builds it and its callers declare that effect, even when the closure is only returned or dropped. Storing an existing callback, or getting the closure from an effect-polymorphic (`!e`) helper of the same program, is exempt only as described above: the function making that direct call still declares the effect, and its callers need not. Here `consumer` never calls the closure and still declares `!io`:
+
+    ```lisp
+    (struct (Slot !e) (run (fn (i64) i64 !e)))
+    (def (fire !e) ((s (Slot !e)) (x i64)) -> i64 !e (funcall (Slot-run s) x))
+    (def builder ((s (Slot !io))) -> (fn (i64) i64 !io) !io
+      (lambda ((x i64)) -> i64 (fire s x)))
+    (def consumer ((s (Slot !io))) -> i64 !io
+      (let ((_f (builder s))) 42))
+    ```
+
+  - Across separately compiled units, every function that takes an effectful value counts at its declared `!e`, even if it only stores the value: an interface says nothing about a body. A function that calls a builder, a generated constructor or an updater defined in another unit therefore declares the effect, and so does its caller, although one program holding both units accepts a pure one. A later linker-side rule may refine this.
+  - That holds whatever the body in the other unit consists of: let-bound lambdas, `newtype`, `case`, `match`, `mv-let`, `with-arena`, trait methods, macros, imports, and builders without a result type are all charged. Apple and Windows targets of `alien-link` compile all units as one whole program, so the rules for one program apply there. Only code the compiler can walk in the same program is ever exempt, and a call it cannot resolve there, such as `funcall` of a let-bound lambda, is a dynamic call and never counts as harmless.
+  - Naming an effect-polymorphic function through `funcall` or `apply` stays an unaccounted dynamic call (`!dyn`).
+  - Merged facts keep the strongest part in any order: an untracked dynamic call is never hidden by an effect-tracked one.
 - **Pure-worker concurrency gates**: [`pmap`](api-reference.md#os-thread-actors--distributed-tcp-nodes), [`pmap-vec`](api-reference.md#zero-capability-pure-concurrency), [`pfold`](api-reference.md#zero-capability-pure-concurrency), [`par-let`](api-reference.md#zero-capability-pure-concurrency), and [`future`](api-reference.md#zero-capability-pure-concurrency) statically require pure worker functions.
 - **Module capability ceiling**: Pass `--caps none|all|<comma list>` to `alien` (valid names: `io`, `fs-ro`, `fs-rw`, `fs`, `net`, `exec`, `actors`, `jit`, `try`, `ffi`; unknown names are a compile error).
 

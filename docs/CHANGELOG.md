@@ -514,6 +514,16 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   stays parked until cancellation. The native control stream tolerates longer phases, and invalid
   Wine, linker or import library overrides fail explicitly.
 
+- **Capability summaries:** A function's summary now includes the effects of calls that only a type names, taken from
+  what each call instantiates, including a callable handed to `xa-try`. Its callers must declare them, its type as a
+  value carries them, and object files record them. Merging dynamic-call facts no longer depends on the order closures
+  appear in. Unused effect-carrying parameters, strings and quoted data add nothing, and propagation is linear in any
+  source order. A function that calls a constructor, updater or effect-polymorphic helper that only stores or returns
+  closures still declares the effect, but its callers need not. A function that builds a closure whose effect only a
+  type names counts as performing it. Unused private functions are checked against the same summaries, except under
+  `--no-typecheck` and for functions dropped beside an `(export ...)` list. Across separately compiled units, whatever
+  takes an effectful value, a builder or a constructor included, counts at its declared effect.
+
 - Compiling the AlienDB Mobile `core` profile for native targets needs about 3% less compiler allocation, which keeps its
   peak memory at about 640 MB instead of 780 MB. Large functions with integer arguments existed twice, once with checks
   and once without, although only one copy was called. Nothing changes for apps, and the x86-64 objects are slightly smaller.
