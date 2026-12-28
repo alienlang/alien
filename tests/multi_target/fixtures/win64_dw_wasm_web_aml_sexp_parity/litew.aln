@@ -1,0 +1,78 @@
+;;; Win64/Linux parity fixture for dw.embed_lite_wasm (AlienDW-Lite featherweight C-ABI engine).
+;; Covered here: alndw-lite-ping, alndw-lite-q6-rev, alndw-lite-q1-cnt, alndw-lite-star-join,
+;;; alndw-lite-topn-sum, alndw-lite-hll-distinct. Every export is covered.
+;; Limits: the named rows pin the size guards: nrows=0 breaks the lower guard, nrows=200001
+;;; breaks the upper guard, card=0 breaks the card guard, card=1000001 breaks the upper card guard.
+;;; Expected values come from an independent
+;;; Python oracle replicating the column loops op-for-op: q6 is a row-order f64 sum truncated after
+;;; scaling by 100 with no rounding, with n=11967 separating truncation (880195) from rounding
+;;; (880196); q1 is count plus truncated f64 revenue over bucket 0; star-join sums four region lanes
+;;; then truncates, with n=113 separating the (s0+s1)+(s2+s3) grouping (72427) from the swapped
+;;; (s0+s2)+(s1+s3) grouping (72428); topn-sum takes the top-5 group sums with first-wins ties;
+;;; HLL is the p=10 sketch with trailing-zero rank and LinearCounting, with 2400/1000000 (2435,
+;;; just below the raw 2560 threshold, via LinearCounting) and 2500/1000000 (2632, just above it,
+;;; via raw) probing the threshold. The -1 refusals are library-chosen codes from the source guards.
+(import dw.embed_lite_wasm :as lw)
+(import w :as w)
+
+;; Every label below in exact row order for w/finish.
+(def- labels () -> (list str)
+  (list "lw-ping 0" "lw-ping 1" "lw-ping -3" "lw-ping 7"
+        "lw-q6 0" "lw-q6 200001" "lw-q6 1" "lw-q6 1000"
+        "lw-q6 10000" "lw-q6 11967" "lw-q6 200000"
+        "lw-q1 0" "lw-q1 200001" "lw-q1 1" "lw-q1 1000"
+        "lw-q1 10000" "lw-q1 200000"
+        "lw-star 0" "lw-star 200001" "lw-star 1" "lw-star 113" "lw-star 1000"
+        "lw-star 10000" "lw-star 200000"
+        "lw-topn 0" "lw-topn 200001" "lw-topn 1" "lw-topn 1000"
+        "lw-topn 10000" "lw-topn 200000"
+        "lw-hll 0/1" "lw-hll 200001/1" "lw-hll 1/0" "lw-hll 1/1000001"
+        "lw-hll 1/1" "lw-hll 100/1" "lw-hll 200000/1" "lw-hll 1000/64"
+        "lw-hll 1/1000000" "lw-hll 100/1000000" "lw-hll 2400/1000000" "lw-hll 2500/1000000" "lw-hll 200000/1000000"))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat
+    (w/check "lw-ping 0" (lw/alndw-lite-ping 0) 904)
+    (w/check "lw-ping 1" (lw/alndw-lite-ping 1) 1904)
+    (w/check "lw-ping -3" (lw/alndw-lite-ping -3) -2096)
+    (w/check "lw-ping 7" (lw/alndw-lite-ping 7) 7904)
+    (w/check "lw-q6 0" (lw/alndw-lite-q6-rev 0) -1)
+    (w/check "lw-q6 200001" (lw/alndw-lite-q6-rev 200001) -1)
+    (w/check "lw-q6 1" (lw/alndw-lite-q6-rev 1) 0)
+    (w/check "lw-q6 1000" (lw/alndw-lite-q6-rev 1000) 65948)
+    (w/check "lw-q6 10000" (lw/alndw-lite-q6-rev 10000) 732254)
+    (w/check "lw-q6 11967" (lw/alndw-lite-q6-rev 11967) 880195)
+    (w/check "lw-q6 200000" (lw/alndw-lite-q6-rev 200000) 15128728)
+    (w/check "lw-q1 0" (lw/alndw-lite-q1-cnt 0) -1)
+    (w/check "lw-q1 200001" (lw/alndw-lite-q1-cnt 200001) -1)
+    (w/check "lw-q1 1" (lw/alndw-lite-q1-cnt 1) 11)
+    (w/check "lw-q1 1000" (lw/alndw-lite-q1-cnt 1000) 231853)
+    (w/check "lw-q1 10000" (lw/alndw-lite-q1-cnt 10000) 2280702)
+    (w/check "lw-q1 200000" (lw/alndw-lite-q1-cnt 200000) 45599477)
+    (w/check "lw-star 0" (lw/alndw-lite-star-join 0) -1)
+    (w/check "lw-star 200001" (lw/alndw-lite-star-join 200001) -1)
+    (w/check "lw-star 1" (lw/alndw-lite-star-join 1) 10)
+    (w/check "lw-star 113" (lw/alndw-lite-star-join 113) 72427)
+    (w/check "lw-star 1000" (lw/alndw-lite-star-join 1000) 726214)
+    (w/check "lw-star 10000" (lw/alndw-lite-star-join 10000) 7264796)
+    (w/check "lw-star 200000" (lw/alndw-lite-star-join 200000) 145302756)
+    (w/check "lw-topn 0" (lw/alndw-lite-topn-sum 0) -1)
+    (w/check "lw-topn 200001" (lw/alndw-lite-topn-sum 200001) -1)
+    (w/check "lw-topn 1" (lw/alndw-lite-topn-sum 1) 10)
+    (w/check "lw-topn 1000" (lw/alndw-lite-topn-sum 1000) 23980)
+    (w/check "lw-topn 10000" (lw/alndw-lite-topn-sum 10000) 239800)
+    (w/check "lw-topn 200000" (lw/alndw-lite-topn-sum 200000) 4796000)
+    (w/check "lw-hll 0/1" (lw/alndw-lite-hll-distinct 0 1) -1)
+    (w/check "lw-hll 200001/1" (lw/alndw-lite-hll-distinct 200001 1) -1)
+    (w/check "lw-hll 1/0" (lw/alndw-lite-hll-distinct 1 0) -1)
+    (w/check "lw-hll 1/1000001" (lw/alndw-lite-hll-distinct 1 1000001) -1)
+    (w/check "lw-hll 1/1" (lw/alndw-lite-hll-distinct 1 1) 1)
+    (w/check "lw-hll 100/1" (lw/alndw-lite-hll-distinct 100 1) 1)
+    (w/check "lw-hll 200000/1" (lw/alndw-lite-hll-distinct 200000 1) 1)
+    (w/check "lw-hll 1000/64" (lw/alndw-lite-hll-distinct 1000 64) 64)
+    (w/check "lw-hll 1/1000000" (lw/alndw-lite-hll-distinct 1 1000000) 1)
+    (w/check "lw-hll 100/1000000" (lw/alndw-lite-hll-distinct 100 1000000) 99)
+    (w/check "lw-hll 2400/1000000" (lw/alndw-lite-hll-distinct 2400 1000000) 2435)
+    (w/check "lw-hll 2500/1000000" (lw/alndw-lite-hll-distinct 2500 1000000) 2632)
+    (w/check "lw-hll 200000/1000000" (lw/alndw-lite-hll-distinct 200000 1000000) 198087))
+    (labels)))

@@ -1,0 +1,35 @@
+;;; Negative control for the strict row checker (w/check + w/finish).
+;; Each attempt is caught with xa-try: a wrong value, a duplicate label, a missing label,
+;;; an unknown label and a reordered manifest must all fail loudly (err), while the correct
+;;; rows and the correct manifest pass (ok). The two direct probes call w/check itself and
+;;; check its xa-try tag with raw equality plus a loud (error ...) guard, never with w/check,
+;;; so an always-true w/check fails this program with exit 1 before any w/check-asserted row
+;;; is trusted. The outer suite also pins this transcript against a hardcoded expected table,
+;;; so a consistently mutated checker cannot pass by parity alone.
+(import w :as w)
+
+(def- labels () -> (list str)
+  (list "nc-direct-bad" "nc-direct-good" "nc-wrong" "nc-dup" "nc-miss" "nc-unknown" "nc-order" "nc-good"))
+
+(def xa-cli-main () -> i64 (!io !exec !try)
+  (let* ((direct-bad (xa-try (lambda () (w/check "direct" 1 2))))
+         (direct-good (xa-try (lambda () (w/check "direct" 1 1))))
+         (bad-val (xa-try (lambda () (w/check "nc" 1 2))))
+         (bad-dup (xa-try (lambda () (w/finish "a = 1\na = 1\n" (list "a")))))
+         (bad-miss (xa-try (lambda () (w/finish "a = 1\n" (list "a" "b")))))
+         (bad-unknown (xa-try (lambda () (w/finish "a = 1\nz = 1\n" (list "a" "b")))))
+         (bad-order (xa-try (lambda () (w/finish "b = 1\na = 1\n" (list "a" "b")))))
+         (good-ok (xa-try (lambda () (w/finish "a = 1\n" (list "a"))))))
+    (progn
+      (if (not (equal (at direct-bad 0) 'err)) (error "w/check accepts wrong value") 0)
+      (if (not (equal (at direct-good 0) 'ok)) (error "w/check rejects correct value") 0)
+      (w/finish (cat
+        (cat "nc-direct-bad = " (str (at direct-bad 0)) "\n")
+        (cat "nc-direct-good = " (str (at direct-good 0)) "\n")
+        (w/check "nc-wrong" (at bad-val 0) 'err)
+        (w/check "nc-dup" (at bad-dup 0) 'err)
+        (w/check "nc-miss" (at bad-miss 0) 'err)
+        (w/check "nc-unknown" (at bad-unknown 0) 'err)
+        (w/check "nc-order" (at bad-order 0) 'err)
+        (w/check "nc-good" (at good-ok 0) 'ok))
+        (labels)))))

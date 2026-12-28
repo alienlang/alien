@@ -1,0 +1,223 @@
+;;; Win64/Linux parity fixture for web.aml (AlienWeb AML dual-serve integration).
+;; Covered here: AML-MIME-BIN, AML-MIME-SEXP, SafeAml accessors (safeaml-p/text/bin/risk-tier/sha256
+;;; via safe-aml-seal), safe-aml-seal, resp-aml-text, resp-aml-bin, accept-parse-q, web-negotiate-aml.
+;;; Not covered: the exact SafeAml bin bytes and the sha256 digest value. Replicating the .aml byte
+;;; encoder and its risk-tier coupling in Python requires reimplementing the AML compiler; the open
+;;; path is instead checked with Python-derivable values: the verbatim source text, the tiers 0 and 2
+;;; traced from the audit rules (capability-free and net :same-origin), and the sha256(bin) consistency
+;;; identity from the spec. Refusals are library-chosen tags read from the sources. Also not covered:
+;;; the exact media-type length check at lib/web/aml.aln:151 (aml+binary variant); q=0.5- at
+;;; lib/web/aml.aln:103; q=1.x at lib/web/aml.aln:113; mixed case of the exact-mime argument to accept-parse-q;
+;;; space after q=.
+;; Limits and single-rule refusals: q=0 latching breaks only the rejection rule; duplicate q
+;;; breaks only the ambiguity rule; malformed q breaks only the grammar rule; wildcards never
+;;; match (exact media type only); unterminated quoted strings fail closed. Empty q=, 4-decimal q,
+;;; and non-digit fraction are each single-rule malformed-q probes (0 vs 1000 for empty vs no-q).
+;;; Uppercase Q=, mixed-case media type in the Accept line on the quoted path, and 0.000 with a
+;;; second item are each single-rule probes. The two-item q=0 latch is probed with bin;q=0.8, bin;q=0 alongside the
+;;; already-present bin;q=0, bin;q=0.9 pair, and the params latch at :132 is isolated by the two-item
+;;; duplicate-with-zero bin;q=0.5, bin;q=0.8;q=0 (0 with the latch, 500 without it).
+;;; Coverage is the named rows below: q=0 latched across a second Accept header line is
+;;; pinned for quote-free lines and for a quote-free first line followed by a quoted second
+;;; line (ap-2hdr-carry0, ap-2hdr-carry0-q) and an escaped quote inside a quoted string
+;;; hiding a media type is pinned by ap-esc-hidden; disabling the carryover gives 900,
+;;; disabling escape handling accepts the hidden type. The Not covered / Not isolated lists
+;;; name known gaps and may be incomplete. Not covered: see above. Not isolated: the params-q-loop
+;;; seen-q==0 tail at lib/web/aml.aln:123 is unreachable while the :132 latch is present
+;;; (seen-q never becomes 0 on its own); seen-q==0 at :132 is subsumed by the qv==0 half of
+;;; the same latch; the item-level ok==nil at lib/web/aml.aln:167 is subsumed by the
+;;; header-level -2 at :183 for every DQUOTE input that reaches it; ap-pos-then-zero breaks
+;;; two rules at once (duplicate q and the q=0 latch); ap-unterm and ap-trailbs break the
+;;; quoted-string termination rule together with the header-level -2 path.
+(import result :as res)
+(import web.types :as wt)
+(import web.html :as html)
+(import web.aml :as waml)
+(import browser.sec_url :as u)
+(import browser.verify_sec :as vs)
+(import browser.sec_validate :as sv)
+(import w :as w)
+
+;; HTTPS origin on port 443 for the seal calls.
+(def- orig () -> u/Origin (u/make-origin (vs/SCHEME-HTTPS) "https" "alien.dev" 443 nil))
+
+;; Minimal GET request carrying one Accept header (or none for mkreq0).
+(def- mkreq ((acc str)) -> wt/WebReq
+  (wt/make-webreq (wt/ProtoH1) "GET" "/p" "" "alien.dev"
+    (list (cons "accept" acc)) #() (wt/ReqEmpty) "" "" 0 ""))
+(def- mkreq0 () -> wt/WebReq
+  (wt/make-webreq (wt/ProtoH1) "GET" "/p" "" "alien.dev" nil #() (wt/ReqEmpty) "" "" 0 ""))
+(def- mkreq2 ((a1 str) (a2 str)) -> wt/WebReq
+  (wt/make-webreq (wt/ProtoH1) "GET" "/p" "" "alien.dev"
+    (list (cons "accept" a1) (cons "accept" a2)) #() (wt/ReqEmpty) "" "" 0 ""))
+
+;; Parse-Err string of safe-aml-seal or "OK" when it seals.
+(def- seal-err ((src str)) -> str
+  (match (waml/safe-aml-seal src (orig) (sv/audit-default-policy))
+    ((res/Err e) e) ((res/Ok _) "OK")))
+
+;; Every label below in exact row order for w/finish.
+(def- labels () -> (list str)
+  (list "wa-mime-bin" "wa-mime-sexp"
+        "wa-seal-p" "wa-seal-text" "wa-seal-tier" "wa-seal-tier2" "wa-seal-sha-cons"
+        "wa-seal-unsafe-err" "wa-seal-parse-err"
+        "wa-resp-text-status" "wa-resp-text-headers" "wa-resp-text-body"
+        "wa-resp-text-trailers" "wa-resp-text-raw"
+        "wa-resp-bin-status" "wa-resp-bin-headers" "wa-resp-bin-body"
+        "ap-bypass" "ap-plain" "ap-zero-then-pos" "ap-pos-then-zero" "ap-q0-comma" "ap-q0-dup" "ap-max" "ap-case"
+        "ap-upperQ" "ap-quoted-mixed" "ap-star" "ap-star-app" "ap-empties" "ap-q1" "ap-q1dot" "ap-q1dot3"
+        "ap-qhalf" "ap-q05" "ap-q005" "ap-q000" "ap-emptyq" "ap-q4dec" "ap-qx" "ap-q000-second" "ap-q1001" "ap-q2" "ap-qbad"
+        "ap-noq" "ap-noparams" "ap-dup-only" "ap-dup-poison"
+        "ap-smug" "ap-semi" "ap-unterm"
+        "ap-trailbs" "ap-esc-hidden" "ap-sexpmime" "ap-sexpmismatch" "ap-nohdr" "ap-2hdr-ok"
+        "ap-2hdr" "ap-2hdr-carry0" "ap-2hdr-carry0-q"
+        "ng-bin-body" "ng-bin-headers"
+        "ng-sexp-body" "ng-sexp-headers"
+        "ng-tie-body" "ng-tie-headers"
+        "ng-html-body" "ng-html-headers"
+        "ng-star-headers" "ng-q0-headers" "ng-nohdr-headers"
+        "ng-sw-headers" "ng-sw-body"))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (let* ((src "(aml 1 (head (title \"Ok\") (caps none)) (view (page (h1 \"Safe\"))))")
+         (bad "(aml 1 (head (title \"Bad\") (caps none)) (view (page (img :src \"https://alien.dev/x.png\"))))")
+         (doc (w/must (waml/safe-aml-seal src (orig) (sv/audit-default-policy))))
+         (src2 "(aml 1 (head (title \"Ok\") (caps (net :same-origin))) (view (page (h1 \"Safe\"))))")
+         (doc2 (w/must (waml/safe-aml-seal src2 (orig) (sv/audit-default-policy))))
+         (bin-mime "application/vnd.alien.aml+bin")
+         (sexp-mime "application/vnd.alien.aml+sexp")
+         (rtext (waml/resp-aml-text 200 nil doc))
+         (rbinh (waml/resp-aml-bin 404 (list (cons "x-p" "1")) doc))
+         (html-doc (html/html-render-safe (html/h-text "hi")))
+         (neg-bin (waml/web-negotiate-aml (mkreq "application/vnd.alien.aml+bin;q=0.9") 200
+                      (list (cons "Vary" "Accept-Encoding")) doc html-doc))
+         (neg-sexp (waml/web-negotiate-aml (mkreq "application/vnd.alien.aml+sexp;q=0.4") 201
+                      (list (cons "Vary" "Accept-Encoding")) doc html-doc))
+         (neg-tie (waml/web-negotiate-aml
+                    (mkreq "application/vnd.alien.aml+bin;q=0.5, application/vnd.alien.aml+sexp;q=0.5")
+                    202 (list (cons "Vary" "Accept-Encoding")) doc html-doc))
+         (neg-html (waml/web-negotiate-aml (mkreq "text/html") 203
+                    (list (cons "Vary" "Accept-Encoding")) doc html-doc))
+         (neg-star (waml/web-negotiate-aml (mkreq "*/*") 204 nil doc html-doc))
+         (neg-q0 (waml/web-negotiate-aml (mkreq "application/vnd.alien.aml+bin;q=0") 205 nil doc html-doc))
+         (neg-nohdr (waml/web-negotiate-aml (mkreq0) 206 nil doc html-doc))
+         (neg-sw (waml/web-negotiate-aml
+                   (mkreq "application/vnd.alien.aml+bin;q=0.2, application/vnd.alien.aml+sexp;q=0.9")
+                   207 (list (cons "Vary" "Accept")) doc html-doc)))
+    (w/finish (cat
+      (w/check "wa-mime-bin" (waml/AML-MIME-BIN) "application/vnd.alien.aml+bin")
+      (w/check "wa-mime-sexp" (waml/AML-MIME-SEXP) "application/vnd.alien.aml+sexp; charset=utf-8")
+      (w/check "wa-seal-p" (waml/safeaml-p doc) t)
+      (w/check "wa-seal-text" (waml/safeaml-text doc) src)
+      (w/check "wa-seal-tier" (waml/safeaml-risk-tier doc) 0)
+      (w/check "wa-seal-tier2" (waml/safeaml-risk-tier doc2) 2)
+      (w/check "wa-seal-sha-cons" (equal (waml/safeaml-sha256 doc) (sha256 (waml/safeaml-bin doc))) t)
+      (w/check "wa-seal-unsafe-err" (seal-err bad) "ERR_SEC_AUDIT: server refuses to seal unsafe AML document")
+      (w/check "wa-seal-parse-err" (seal-err "(aml") "ERR_SYNTAX: unterminated '('")
+      (w/check "wa-resp-text-status" (wt/webresp-status rtext) 200)
+      (w/check "wa-resp-text-headers" (wt/webresp-headers rtext)
+        (list (cons "x-content-type-options" "nosniff")
+              (cons "content-type" "application/vnd.alien.aml+sexp; charset=utf-8")))
+      (w/check "wa-resp-text-body" (match (wt/webresp-body rtext) ((wt/RespBytes b) b) (_ "wrong")) src)
+      (w/check "wa-resp-text-trailers" (wt/webresp-trailers rtext) nil)
+      (w/check "wa-resp-text-raw" (wt/webresp-raw-html-unsafe rtext) nil)
+      (w/check "wa-resp-bin-status" (wt/webresp-status rbinh) 404)
+      (w/check "wa-resp-bin-headers" (wt/webresp-headers rbinh)
+        (list (cons "x-content-type-options" "nosniff")
+              (cons "content-type" "application/vnd.alien.aml+bin")
+              (cons "x-p" "1")))
+      (w/check "wa-resp-bin-body"
+        (match (wt/webresp-body rbinh)
+          ((wt/RespBytes b) (and (equal b (waml/safeaml-bin doc)) (fx> (len b) 0)))
+          (_ nil)) t)
+      (w/check "ap-bypass" (waml/accept-parse-q (mkreq "application/vnd.alien.aml+bin; q=0; ext=\"a,b\"") bin-mime) 0)
+      (w/check "ap-plain" (waml/accept-parse-q (mkreq "text/html, application/vnd.alien.aml+bin; q=0.75, */*; q=0.1") bin-mime) 750)
+      (w/check "ap-zero-then-pos" (waml/accept-parse-q (mkreq "application/vnd.alien.aml+bin; q=0, application/vnd.alien.aml+bin; q=0.9") bin-mime) 0)
+      (w/check "ap-pos-then-zero" (waml/accept-parse-q (mkreq "application/vnd.alien.aml+bin;q=0.8;q=0") bin-mime) 0)
+      (w/check "ap-q0-comma" (waml/accept-parse-q (mkreq "application/vnd.alien.aml+bin;q=0.8, application/vnd.alien.aml+bin;q=0") bin-mime) 0)
+      (w/check "ap-q0-dup" (waml/accept-parse-q (mkreq "application/vnd.alien.aml+bin;q=0.5, application/vnd.alien.aml+bin;q=0.8;q=0") bin-mime) 0)
+      (w/check "ap-max" (waml/accept-parse-q (mkreq "application/vnd.alien.aml+bin;q=0.9, text/html, application/vnd.alien.aml+bin;q=0.5") bin-mime) 900)
+      (w/check "ap-case" (waml/accept-parse-q (mkreq "text/html, Application/VND.Alien.AML+Bin ; q=0.6") bin-mime) 600)
+      (w/check "ap-upperQ" (waml/accept-parse-q (mkreq "application/vnd.alien.aml+bin; Q=0.5") bin-mime) 500)
+      (w/check "ap-quoted-mixed" (waml/accept-parse-q (mkreq "text/html; ext=\"x\", Application/VND.Alien.AML+Bin; q=0.6") bin-mime) 600)
+      (w/check "ap-star" (waml/accept-parse-q (mkreq "*/*") bin-mime) 0)
+      (w/check "ap-star-app" (waml/accept-parse-q (mkreq "application/*") bin-mime) 0)
+      (w/check "ap-empties" (waml/accept-parse-q (mkreq ", ,application/vnd.alien.aml+bin \t;q=0.25,") bin-mime) 250)
+      (w/check "ap-q1" (waml/accept-parse-q (mkreq "application/vnd.alien.aml+bin;q=1") bin-mime) 1000)
+      (w/check "ap-q1dot" (waml/accept-parse-q (mkreq "application/vnd.alien.aml+bin;q=1.0") bin-mime) 1000)
+      (w/check "ap-q1dot3" (waml/accept-parse-q (mkreq "application/vnd.alien.aml+bin;q=1.000") bin-mime) 1000)
+      (w/check "ap-qhalf" (waml/accept-parse-q (mkreq "application/vnd.alien.aml+bin;q=0.5") bin-mime) 500)
+      (w/check "ap-q05" (waml/accept-parse-q (mkreq "application/vnd.alien.aml+bin;q=0.05") bin-mime) 50)
+      (w/check "ap-q005" (waml/accept-parse-q (mkreq "application/vnd.alien.aml+bin;q=0.005") bin-mime) 5)
+      (w/check "ap-q000" (waml/accept-parse-q (mkreq "application/vnd.alien.aml+bin;q=0.000") bin-mime) 0)
+      (w/check "ap-emptyq" (waml/accept-parse-q (mkreq "application/vnd.alien.aml+bin;q=") bin-mime) 0)
+      (w/check "ap-q4dec" (waml/accept-parse-q (mkreq "application/vnd.alien.aml+bin;q=0.1234") bin-mime) 0)
+      (w/check "ap-qx" (waml/accept-parse-q (mkreq "application/vnd.alien.aml+bin;q=0.5x") bin-mime) 0)
+      (w/check "ap-q000-second" (waml/accept-parse-q (mkreq "application/vnd.alien.aml+bin;q=0.000, application/vnd.alien.aml+bin;q=0.9") bin-mime) 0)
+      (w/check "ap-q1001" (waml/accept-parse-q (mkreq "application/vnd.alien.aml+bin;q=1.001") bin-mime) 0)
+      (w/check "ap-q2" (waml/accept-parse-q (mkreq "application/vnd.alien.aml+bin;q=2") bin-mime) 0)
+      (w/check "ap-qbad" (waml/accept-parse-q (mkreq "application/vnd.alien.aml+bin;q=bad") bin-mime) 0)
+      (w/check "ap-noq" (waml/accept-parse-q (mkreq "application/vnd.alien.aml+bin") bin-mime) 1000)
+      (w/check "ap-noparams" (waml/accept-parse-q (mkreq "application/vnd.alien.aml+bin;ext=1") bin-mime) 1000)
+      (w/check "ap-dup-only" (waml/accept-parse-q (mkreq "application/vnd.alien.aml+bin;q=0.8;q=0.9") bin-mime) 0)
+      (w/check "ap-dup-poison" (waml/accept-parse-q (mkreq "application/vnd.alien.aml+bin;q=0.8;q=0.9, application/vnd.alien.aml+bin;q=0.3") bin-mime) 300)
+      (w/check "ap-smug" (waml/accept-parse-q (mkreq "text/html; ext=\"x,application/vnd.alien.aml+bin;y=1\"") bin-mime) 0)
+      (w/check "ap-semi" (waml/accept-parse-q (mkreq "application/vnd.alien.aml+bin; ext=\"a;q=0;b\"; q=0.8") bin-mime) 800)
+      (w/check "ap-unterm" (waml/accept-parse-q (mkreq "application/vnd.alien.aml+bin; ext=\"unterm, application/vnd.alien.aml+bin; q=0") bin-mime) 0)
+      (w/check "ap-trailbs" (waml/accept-parse-q (mkreq "application/vnd.alien.aml+bin; ext=\"abc\\") bin-mime) 0)
+      (w/check "ap-esc-hidden" (waml/accept-parse-q (mkreq "text/html; ext=\"a\\\", application/vnd.alien.aml+bin; q=0.9, x\\\"b\"") bin-mime) 0)
+      (w/check "ap-sexpmime" (waml/accept-parse-q (mkreq "application/vnd.alien.aml+sexp;q=0.4") sexp-mime) 400)
+      (w/check "ap-sexpmismatch" (waml/accept-parse-q (mkreq "application/vnd.alien.aml+sexp;q=0.4") bin-mime) 0)
+      (w/check "ap-nohdr" (waml/accept-parse-q (mkreq0) bin-mime) 0)
+      (w/check "ap-2hdr-ok" (waml/accept-parse-q (mkreq2 "application/vnd.alien.aml+bin;q=0.3" "application/vnd.alien.aml+bin;q=0.7") bin-mime) 700)
+      (w/check "ap-2hdr" (waml/accept-parse-q (mkreq2 "application/vnd.alien.aml+bin;q=0.5" "text/html;x=\"unterm") bin-mime) 0)
+      (w/check "ap-2hdr-carry0" (waml/accept-parse-q (mkreq2 "application/vnd.alien.aml+bin;q=0" "application/vnd.alien.aml+bin;q=0.9") bin-mime) 0)
+      (w/check "ap-2hdr-carry0-q" (waml/accept-parse-q (mkreq2 "application/vnd.alien.aml+bin;q=0" "application/vnd.alien.aml+bin;x=\"y\";q=0.9") bin-mime) 0)
+      (w/check "ng-bin-body"
+        (match (wt/webresp-body neg-bin)
+          ((wt/RespBytes b) (and (equal b (waml/safeaml-bin doc)) (fx> (len b) 0)))
+          (_ nil)) t)
+      (w/check "ng-bin-headers" (list (wt/webresp-status neg-bin) (wt/webresp-headers neg-bin))
+        (list 200
+              (list (cons "Vary" "Accept-Encoding, Accept")
+                    (cons "x-content-type-options" "nosniff")
+                    (cons "content-type" "application/vnd.alien.aml+bin"))))
+      (w/check "ng-sexp-body" (match (wt/webresp-body neg-sexp) ((wt/RespBytes b) b) (_ "wrong")) src)
+      (w/check "ng-sexp-headers" (list (wt/webresp-status neg-sexp) (wt/webresp-headers neg-sexp))
+        (list 201
+              (list (cons "Vary" "Accept-Encoding, Accept")
+                    (cons "x-content-type-options" "nosniff")
+                    (cons "content-type" "application/vnd.alien.aml+sexp; charset=utf-8"))))
+      (w/check "ng-tie-body"
+        (match (wt/webresp-body neg-tie)
+          ((wt/RespBytes b) (and (equal b (waml/safeaml-bin doc)) (fx> (len b) 0)))
+          (_ nil)) t)
+      (w/check "ng-tie-headers" (list (wt/webresp-status neg-tie) (wt/webresp-headers neg-tie))
+        (list 202
+              (list (cons "Vary" "Accept-Encoding, Accept")
+                    (cons "x-content-type-options" "nosniff")
+                    (cons "content-type" "application/vnd.alien.aml+bin"))))
+      (w/check "ng-html-body" (match (wt/webresp-body neg-html) ((wt/RespHtml d) (equal d html-doc)) (_ nil)) t)
+      (w/check "ng-html-headers" (list (wt/webresp-status neg-html) (wt/webresp-headers neg-html))
+        (list 203
+              (list (cons "Vary" "Accept-Encoding, Accept")
+                    (cons "content-type" "text/html; charset=utf-8"))))
+      (w/check "ng-star-headers" (list (wt/webresp-status neg-star) (wt/webresp-headers neg-star))
+        (list 204
+              (list (cons "Vary" "Accept")
+                    (cons "content-type" "text/html; charset=utf-8"))))
+      (w/check "ng-q0-headers" (list (wt/webresp-status neg-q0) (wt/webresp-headers neg-q0))
+        (list 205
+              (list (cons "Vary" "Accept")
+                    (cons "content-type" "text/html; charset=utf-8"))))
+      (w/check "ng-nohdr-headers" (list (wt/webresp-status neg-nohdr) (wt/webresp-headers neg-nohdr))
+        (list 206
+              (list (cons "Vary" "Accept")
+                    (cons "content-type" "text/html; charset=utf-8"))))
+      (w/check "ng-sw-headers" (list (wt/webresp-status neg-sw) (wt/webresp-headers neg-sw))
+        (list 207
+              (list (cons "Vary" "Accept")
+                    (cons "x-content-type-options" "nosniff")
+                    (cons "content-type" "application/vnd.alien.aml+sexp; charset=utf-8"))))
+      (w/check "ng-sw-body" (match (wt/webresp-body neg-sw) ((wt/RespBytes b) b) (_ "wrong")) src))
+      (labels))))
