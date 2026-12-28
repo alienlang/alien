@@ -696,10 +696,23 @@
         (if (or (bc-dead c) (not (tc-pf? tag cls (bc-ftag c) (bc-fbits c))) (not (fx= (fxand eanc anc) anc)))
           (next-list-bc (cdr cs) tag cls eanc)
           cs))))
+  ;; Returns the element rank for a lone universal filter, or 0 if the VM must evaluate the filter.
+  (def- universal-nth-rank ((m i64-vec) (e i64) (k i64) (of (list BC))) -> i64
+    (if (or (null of) (not (null (cdr of)))) 0
+      (let* ((c (car of)) (ps (bc-parts c)))
+        (if (or (bc-dead c) (not (fx= (bc-ftag c) -3)) (not (fx= (bc-fbits c) 0))
+                (not (fx= (bc-anc c) 0)) (null ps) (not (null (cdr ps))) (not (null (bp-xs (car ps)))))
+          0
+          (let ((pos (m-esib m e)))
+            (if (or (fx<= pos 0) (fx= k 0)) pos (fx+ (fx- (sib-cnt m e) pos) 1)))))))
   ;; Self-tail-recursive CSS selector matching VM over explicit MFrame stack (O(1) Wasm32 stack at any depth).
   ;; Modes: 0=run compound and combinators, 1=return parts code, 2=load list prefilters,
   ;; 3=return boolean, 4=run :has relative selectors, 5=run list with preloaded bloom words,
   ;; 6=run list starting at a branch that already passed its prefilters.
+  ;; Modes 5 and 6 carry tag, ancestor bloom and class bloom in the anchor, lead and r slots.
+  ;; A terminal compound spends one step; only a suspended branch needs a list frame.
+  ;; It skips rescanning for :has, :not and :is; mode 0 handles filtered nth.
+  ;; A batched nth charges a failed visit without counting a hit. A failed self visit skips An+B.
   (def- match-vm ((cx Ctx) (m i64-vec) (mode i64) (xs (list BS)) (rest (list BP)) (combs (list i64))
                   (cs (list BC)) (e i64) (anchor i64) (lead i64) (r i64) (steps i64) (stk (list MFrame))) -> i64
     (cond
@@ -708,15 +721,22 @@
          (cond
            ((pairp rxs)
             (let* ((x (car rxs)) (tl (cdr rxs)))
-              (bind (next inner frames)
-                (match x
-                  ((BNot sels) (values 2 sels (cons (MComp tl rest combs e anchor lead t) stk)))
-                  ((BIs sels) (values 2 sels (cons (MComp tl rest combs e anchor lead nil) stk)))
-                  ((BHas rels) (values 4 rels (cons (MComp tl rest combs e anchor lead nil) stk)))
-                  ((BNth k a b of) (values 2 of
-                                     (cons (MNth e k a b of -1 1 t) (cons (MComp tl rest combs e anchor lead nil) stk))))
-                  (_ (values 1 nil stk)))
-                (match-vm cx m next nil nil nil inner e -1 -1 (if (fx= next 1) 1 0) steps frames))))
+              (match x
+                ((BNth k a b of) (let ((rank (universal-nth-rank m e k of)))
+                                    (if (fx<= rank 0)
+                                      (match-vm cx m 2 nil nil nil of e -1 -1 0 steps
+                                        (cons (MNth e k a b of -1 1 t) (cons (MComp tl rest combs e anchor lead nil) stk)))
+                                      (let* ((avail (fx- (default-budget) steps)) (cut? (fx< avail rank))
+                                             (charged (if cut? (fx+ (if (fx> avail 0) avail 0) 1) rank))
+                                             (ok? (and (fx> avail 0) (nth? a b (if cut? avail rank)))))
+                                        (match-vm cx m (if ok? 0 1) tl rest combs nil e anchor lead 1 (fx+ steps charged) stk)))))
+                (_ (bind (next inner frames)
+                     (match x
+                       ((BNot sels) (values 2 sels (cons (MComp tl rest combs e anchor lead t) stk)))
+                       ((BIs sels) (values 2 sels (cons (MComp tl rest combs e anchor lead nil) stk)))
+                       ((BHas rels) (values 4 rels (cons (MComp tl rest combs e anchor lead nil) stk)))
+                       (_ (values 1 nil stk)))
+                     (match-vm cx m next nil nil nil inner e -1 -1 (if (fx= next 1) 1 0) steps frames))))))
            ((not (null rxs)) (match-vm cx m 1 nil nil nil nil 0 -1 -1 1 steps stk))
            ((fx> steps (default-budget)) (match-vm cx m 1 nil nil nil nil 0 -1 -1 3 steps stk))
            ((null rest)
@@ -780,8 +800,6 @@
        (if (null cs)
          (match-vm cx m 3 nil nil nil nil 0 -1 -1 0 steps stk)
          (match-vm cx m 5 nil nil nil cs e (m-tag m e) (bloom-fx m (fx+ e 6)) (bloom-fx m (fx+ e 7)) steps stk)))
-      ;; Modes 5 and 6 carry tag, ancestor bloom and class bloom in the anchor, lead and r slots.
-      ;; A terminal compound spends one step, but only a suspended branch needs a list frame.
       ((fx>= mode 5)
        (let ((live (if (fx= mode 5) (next-list-bc cs anchor r lead) cs)))
          (if (null live)
@@ -799,7 +817,6 @@
                         ((BIs sels) (values 2 sels nil))
                         (_ (values 0 nil nil)))
                       (let ((frames (cons (MList mrest e anchor r lead) stk)))
-                        ;; Skip rescanning the common nested predicates; mode 0 handles filtered nth.
                         (if (fx= next 0)
                           (match-vm cx m 0 rxs nil nil nil e -1 -1 0 st1 frames)
                           (match-vm cx m next nil nil nil inner e -1 -1 0 st1
