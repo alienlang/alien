@@ -1,0 +1,102 @@
+;;; Offsets, sizes and enumerators of the C runtime, read from what `readelf --debug-dump=info` prints for its object. A
+;;; name that the debug information lacks is an error.
+
+(module w44_pure_drivers.c_layout
+  (import sh :as sh)
+  (import str :as s)
+  (export debug-info! layout-module)
+
+  ;; Text of the debug information of an object.
+  (def debug-info! ((readelf str) (obj str)) -> str !exec
+    (let ((r (sh/exec-cmd (list readelf "--debug-dump=info" "-W" obj) "")))
+      (if (and (fx= (at r 0) 0) (s/contains (at r 1) "(DW_TAG_compile_unit)")) (at r 1)
+        (error (cat "readelf found no debug information in " obj ": " (at r 2))))))
+
+  ;; ---- Entries: the position of a line " <DEPTH><OFFSET>: Abbrev Number: N (DW_TAG_...)" ----
+
+  (def- line-start ((x str) (k i64)) -> i64 (if (or (fx= k 0) (fx= (byte x (fx- k 1)) 10)) k (line-start x (fx- k 1))))
+  (def- line-end ((x str) (k i64)) -> i64 (let ((e (string-find x "\n" k))) (if (fx< e 0) (len x) e)))
+  ;; The entry that the line at k belongs to, and the entry after e (-1 for none).
+  (def- entry-of ((x str) (k i64)) -> i64
+    (let ((b (line-start x k))) (if (equal (sub x b (fx+ b 2)) " <") b (entry-of x (fx- b 1)))))
+  (def- next-entry ((x str) (e i64)) -> i64 (let ((k (string-find x "\n <" e))) (if (fx< k 0) k (fx+ k 1))))
+  (def- hex-digits ((v str) (i i64) (acc i64)) -> i64
+    (if (fx= i (len v)) acc
+        (hex-digits v (fx+ i 1) (fx+ (fx* acc 16) (fx- (byte v i) (if (fx< (byte v i) 58) 48 87))))))
+  ;; readelf prints a constant of four or eight bytes in hexadecimal.
+  (def- number ((what str) (v str)) -> i64
+    (let ((n (if (s/starts-with v "0x") (hex-digits v 2 0) (s/parse-uint v))))
+      (if (null n) (error (cat "debug information: " what " is no number: " v)) n)))
+  (def- depth ((x str) (e i64)) -> i64 (number "depth" (sub x (fx+ e 2) (string-find x ">" e))))
+  (def- tag? ((x str) (e i64) (tag str)) -> bool (s/contains (sub x e (line-end x e)) (cat "(DW_TAG_" tag ")")))
+
+  ;; The line of attribute DW_AT_name of entry e, or "".
+  (def- attr-line ((x str) (e i64) (name str)) -> str
+    (let ((k (string-find x (cat "DW_AT_" name) e)) (end (next-entry x e)))
+      (if (or (fx< k 0) (and (fx>= end 0) (fx> k end))) "" (sub x k (line-end x k)))))
+  ;; Its last word: a name or a number.
+  (def- attr ((x str) (e i64) (name str)) -> str
+    (let ((w (reverse (s/split-ws (attr-line x e name))))) (if (null w) "" (str (car w)))))
+  ;; The entry that the type of e refers to.
+  (def- type-of ((x str) (e i64)) -> i64
+    (let* ((line (attr-line x e "type")) (a (string-find line "<0x" 0)))
+      (if (fx< a 0) (error "debug information: an entry without a type")
+        (entry-of x (string-find x (cat "><" (sub line (fx+ a 3) (string-find line ">" a)) ">: Abbrev") 0)))))
+
+  ;; Entry e, or what its names, qualifiers and array types lead to.
+  (def- resolved ((x str) (e i64)) -> i64
+    (if (or (tag? x e "typedef") (tag? x e "const_type") (tag? x e "volatile_type") (tag? x e "array_type"))
+      (resolved x (type-of x e))
+      e))
+  (def- byte-size ((x str) (e i64)) -> i64
+    (let ((r (resolved x e))) (if (tag? x r "pointer_type") 8 (number "size" (attr x r "byte_size")))))
+
+  ;; ---- Lookups ----
+
+  ;; First entry from k on that defines name under one of tags.
+  (def- definition ((x str) (name str) (tags (list str)) (k i64)) -> i64
+    (let ((hit (string-find x (cat " " name "\n") k)))
+      (if (fx< hit 0) (error (cat "debug information has no " name))
+        (let ((e (entry-of x hit)))
+          (if (and (equal (attr x e "name") name) (equal (attr-line x e "declaration") "") (any-tag? x e tags)) e
+            (definition x name tags (fx+ hit 1)))))))
+  (def- any-tag? ((x str) (e i64) (tags (list str))) -> bool
+    (and tags (or (tag? x e (car tags)) (any-tag? x e (cdr tags)))))
+
+  ;; The member name of a structure at level d, among the entries from e on.
+  (def- member-of ((x str) (d i64) (name str) (e i64)) -> i64
+    (cond
+      ((or (fx< e 0) (fx<= (depth x e) d)) (error (cat "debug information has no member " name)))
+      ((and (fx= (depth x e) (fx+ d 1)) (tag? x e "member") (equal (attr x e "name") name)) e)
+      (t (member-of x d name (next-entry x e)))))
+  ;; Offset and size of the member at path below type entry e. An array counts as its first element.
+  (def- member-row ((x str) (e i64) (path (list str)) (off i64)) -> (pair i64 i64)
+    (if (null path) (cons off (byte-size x e))
+      (let* ((r (resolved x e)) (m (member-of x (depth x r) (car path) (next-entry x r))))
+        (member-row x (type-of x m) (cdr path) (fx+ off (number (car path) (attr x m "data_member_location")))))))
+
+  ;; ---- The module bd11_layout ----
+
+  (def- clause ((key str) (a i64) (b i64)) -> str (cat "    ((equal q \"" key "\") (cons " (str a) " " (str b) "))\n"))
+  (def- member-clauses ((x str) (type str) (e i64) (members (list str))) -> str
+    (if (null members) ""
+      (let ((r (member-row x e (s/split-str (car members) ".") 0)))
+        (cat (clause (cat type "." (car members)) (car r) (cdr r)) (member-clauses x type e (cdr members))))))
+  ;; records holds a list per structure: its name, then its members.
+  (def- record-clauses ((x str) (records (list (list str)))) -> str
+    (if (null records) ""
+      (let* ((type (car (car records))) (e (definition x type (list "typedef" "structure_type") 0)))
+        (cat (clause type 0 (byte-size x e)) (member-clauses x type e (cdr (car records)))
+             (record-clauses x (cdr records))))))
+  (def- enum-clauses ((x str) (names (list str))) -> str
+    (if (null names) ""
+      (cat (clause (car names)
+                   (number (car names) (attr x (definition x (car names) (list "enumerator") 0) "const_value")) 4)
+           (enum-clauses x (cdr names)))))
+
+  ;; Source of the module bd11_layout. Its function row gives offset and size of "Type.member", 0 and the size of
+  ;; "Type", and the value of an enumerator.
+  (def layout-module ((x str) (records (list (list str))) (enums (list str))) -> str
+    (cat "(module bd11_layout\n  (export row)\n  (def row ((q str)) -> (pair i64 i64)\n    (cond\n"
+         (record-clauses x records)
+         (enum-clauses x enums) "    (t (error (cat \"no layout for \" q))))))\n")))

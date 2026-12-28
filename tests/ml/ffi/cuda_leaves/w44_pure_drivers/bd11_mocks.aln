@@ -1,0 +1,357 @@
+;;; Fake CUDA driver of the BD11 suite, and the runtime state, tensors and requests that the tests build on it. Its
+;;; device addresses, modules, streams and kernels are numbers with the tag byte 0xb4 that belong to no host block. It
+;;; records every launch with the values behind the parameter array, fails calls on request, and ends the program with
+;;; FAIL when C passes a handle that it didn't hand out.
+
+(module w44_pure_drivers.bd11_mocks
+  (import str :as s)
+  (import w44_pure_drivers.bd11_kit)
+  (export open-driver! reset-calls! arm-alloc! alloc-bytes memset-is? copy-addr attr-is? kernel launch-at launch-word
+          launched? args? at-grid?
+          launch-args one-stream? mock-state! use-dev-attr! st st! st-cell live-slots slot! slot-ptr tensor DT-F32
+          DT-I32 DT-U32 DT-I64 DT-F16 DT-BF16 DT-U8
+          clear-texts! quant! deltanet! grammar! ec eb ec=? eb=? eb-has? refused? refused=?)
+
+  (extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-ptr)) -> c-ptr)
+  (extern-c make-handle "bd11_make_handle" ((slot i32) (gen u64)) -> u64)
+  (extern-c dtype-size "bd11_dtype_size" ((dt i32)) -> u64)
+  (extern-c quant-dispatch "bd11_cuda_quant_try_dispatch"
+    ((st c-ptr) (verb c-ptr) (toks c-ptr) (n i32) (ec c-ptr) (eb c-ptr) (ebsz u64)) -> i32)
+  (extern-c deltanet-dispatch "bd11_cuda_deltanet_try_dispatch"
+    ((st c-ptr) (verb c-ptr) (toks c-ptr) (n i32) (pay c-ptr) (paysz u64) (ec c-ptr) (eb c-ptr) (ebsz u64)) -> i32)
+  (extern-c grammar-dispatch "bd11_cuda_grammar_try_dispatch"
+    ((st c-ptr) (verb c-ptr) (toks c-ptr) (n i32) (pay c-ptr) (paysz u64) (ec c-ptr) (eb c-ptr) (ebsz u64)) -> i32)
+
+  ;; Variables of the fake driver: nrec launches since reset-calls!, of which number fail-at or the kernel fail-fn
+  ;; fails, and mark of them seen by one-stream?; nmem memsets, of which number fail-mem fails; nsync synchronizations;
+  ;; nal allocations, of which number al-fail-at fails, at bump bytes above the first address; nmod-load and
+  ;; nmod-unload; ncopy synchronous copies; htod-cnt bytes written and the last word written htod-last; dtoh-val the
+  ;; word that each readback gives, which an asynchronous one stores at dtoh-dst only when the stream synchronizes;
+  ;; nattr cuFuncSetAttribute calls, of which that for kernel attr-fail fails, and which dlsym finds when attr-on is
+  ;; set. mod-load-fail, getfn-fail (2: only half-precision and SiLU kernels) and sync-fail make these calls fail.
+  ;; dev-attr selects what the device attributes are.
+
+  ;; ---- Records ----
+
+  (def- launch-fields () -> (list str) '("fn" "gx" "gy" "gz" "bx" "by" "bz" "smem" "argc" "args"))
+  (def- field-index ((name str) (xs (list str)) (i i64)) -> i64
+    (if (equal (car xs) name) i (field-index name (cdr xs) (fx+ i 1))))
+  (def launch-at ((i i64) (k i64)) -> int !ffi (word (rec-at 0 i 40) k))
+  ;; (launch-word i "gx"): that field of launch i.
+  (defmacro launch-word (i name) `(launch-at ,i ,(field-index name (launch-fields) 0)))
+  (def launch-args ((i i64)) -> int !ffi (+ (rec-at 0 i 40) 72))
+  ;; Whether launch i ran fn on the grid (gx gy gz) with bx threads and smem bytes and passed exactly args.
+  (def launched? ((i i64) (fn int) (grid (list any)) (args (list any))) -> bool !ffi
+    (and (= (launch-word i "fn") fn) (at-grid? i grid) (= (launch-word i "argc") (len args)) (args? i 0 args)))
+  (def at-grid? ((i i64) (grid (list any))) -> bool !ffi
+    (and (same-words? (rec-at 0 i 40) 1 (list (nth 0 grid) (nth 1 grid) (nth 2 grid) (nth 3 grid) 1 1 (nth 4 grid)))))
+  ;; Whether the arguments of launch i from number k on are vals.
+  (def args? ((i i64) (k i64) (vals (list any))) -> bool !ffi (same-words? (launch-args i) k vals))
+  (def- one-block? ((i i64)) -> bool !ffi
+    (or (= i (var "nrec"))
+        (and (= (launch-word i "gz") 1) (= (launch-word i "by") 1) (= (launch-word i "bz") 1) (one-block? (fx+ i 1)))))
+  ;; Whether n launches ran since the last call, all on one layer with flat blocks. Every launch checks the stream
+  ;; itself.
+  (def one-stream? ((n i64)) -> bool !ffi
+    (let ((from (fix (var "mark")))) (var! "mark" (var "nrec")) (and (= (- (var "nrec") from) n) (one-block? from))))
+
+  (def alloc-bytes ((i i64)) -> int !ffi (word (rec-at 3 i 1) 0))
+  (def copy-addr ((i i64)) -> int !ffi (word (rec-at 3 (fx+ i 64) 1) 0))
+  ;; Whether memset i stored count times v, of 1 or 4 bytes, at p.
+  (def memset-is? ((i i64) (p int) (v int) (count int) (width i64)) -> bool !ffi
+    (same-words? (rec-at 1 i 4) 0 (list p v count width)))
+  ;; Whether attribute call i set attribute a of kernel fn to v. A nil leaves fn or v open.
+  (def attr-is? ((i i64) (fn any) (a i64) (v any)) -> bool !ffi
+    (let ((r (rec-at 2 i 3))) (and (or (null fn) (= (word r 0) fn)) (= (word r 1) a) (or (null v) (= (word r 2) v)))))
+
+  ;; Forgets launches and memsets, and lets the later ones succeed.
+  (def reset-calls! () -> bool !ffi
+    (var! "nrec" 0) (var! "mark" 0) (var! "nmem" 0) (var! "fail-at" -1) (var! "fail-mem" -1) (var! "fail-fn" 0)
+    t)
+  ;; Allocation number at from now on fails, or none for -1.
+  (def arm-alloc! ((at-n int)) -> bool !ffi (var! "nal" 0) (var! "al-fail-at" at-n) t)
+
+  ;; ---- Kernels ----
+
+  ;; Low 32 bits of the FNV-1a hash of a kernel name.
+  (def- name-hash ((x str) (i i64) (h i64)) -> i64
+    (if (fx= i (len x)) h (name-hash x (fx+ i 1) (fxand (fx* (fxxor h (byte x i)) 435) 4294967295))))
+  ;; Handle of the kernel with this name.
+  (def kernel ((name str)) -> int
+    (+ (dv "10000") (fx- (fxor (fxand (name-hash name 0 1939669891) 2147483647) 65536) 65536)))
+
+  ;; Handles without the tag, from the first to the last, with the number of parameters and the set of those of 32 bits.
+  (def- arities () -> (list (list any))
+    '(("2000" "2000" 6 "0") ("2001" "2001" 9 "0") ("2002" "200f" 13 "0") ("3000" "3009" 13 "0") ("300a" "300a" 11 "0")
+      ("300b" "300b" 17 "0") ("300e" "300e" 17 "0") ("3010" "3010" 10 "0") ("3015" "3015" 6 "0") ("3018" "3018" 11 "0")
+      ("3019" "3019" 12 "0") ("301a" "301a" 5 "0") ("4000" "4001" 10 "0") ("4002" "4002" 9 "0") ("4003" "4003" 7 "0")
+      ("6000" "605f" 23 "0") ("6060" "6060" 7 "0") ("6061" "6061" 13 "0") ("6062" "6062" 8 "0") ("7000" "7000" 9 "0")
+      ("7001" "7001" 15 "0") ("7002" "7002" 5 "0") ("7003" "7003" 2 "0") ("7004" "7004" 8 "0") ("7005" "7005" 5 "0")
+      ("7010" "702f" 18 "0") ("7030" "704f" 17 "0") ("7060" "7060" 16 "f800") ("8001" "8001" 9 "f2")
+      ("8002" "8002" 5 "1c") ("10000" "7fffffff" 13 "0") ("90000000" "90000000" 16 "f800")
+      ("90000001" "90000001" 3 "4")))
+  (def- arity-of ((v int) (rows (list (list any)))) -> (list i64)
+    (cond
+      ((null rows) nil)
+      ((and (>= v (hex (nth 0 (car rows)))) (<= v (hex (nth 1 (car rows)))))
+       (list (nth 2 (car rows)) (hex (nth 3 (car rows)))))
+      (t (arity-of v (cdr rows)))))
+  ;; Parameters of kernel fn. The forward and SiLU kernels that the runtime looked up by name have parameters of 32 bits
+  ;; too.
+  (def- arity ((fn int)) -> (list i64)
+    (cond
+      ((= fn (kernel "alien_cr8_silu_ip")) (list 3 4))
+      ((member fn (list (kernel "alien_tbe_fwd_v4") (kernel "alien_tbe_fwd_v8") (kernel "alien_tbe_fwd_bf16")
+                        (kernel "alien_tbe_fwd_f16")))
+       (list 16 63488))
+      (t (arity-of (- fn (dv "0")) (arities)))))
+  ;; Copies the values behind the parameter addresses p from number k on. It doesn't look at them, as the runtime leaves
+  ;; some unset.
+  (def- copy-params! ((to int) (p int) (k i64) (n i64) (narrow i64)) -> bool !ffi
+    (if (fx>= k n) t
+      (progn (ffi-memcpy (+ to (fx* 8 k)) (ffi-read-ptr p (fx* 8 k)) (if (fx= (fxand (fxshr narrow k) 1) 1) 4 8))
+             (copy-params! to p (fx+ k 1) n narrow))))
+
+  (def- stream () -> int (dv "5701"))
+  (def- modules () -> (list int)
+    (list (dv "1") (dv "1111") (dv "2222") (dv "3333") (dv "5555") (dv "5556") (dv "5557") (dv "8888") (dv "8889")))
+  (def- check-stream! ((s int)) -> bool !ffi (hook-ck "a CUDA call on another stream" (= s (stream))))
+  ;; The top byte of p is exactly the tag. Addresses are unsigned.
+  (def- check-device! ((p int)) -> bool !ffi
+    (hook-ck "a CUDA call on an address without the device tag" (and (>= p (dv "0")) (< p (dv "100000000000000")))))
+
+  (def- m-launch ((fn int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (smem i64) (s int) (p int) (extra int))
+    -> i64 !ffi
+    (let ((i (fix (bump! "nrec"))) (a (arity fn)))
+      (check-stream! s)
+      (hook-ck "a launch of an unknown kernel or with extra options" (and (not (null a)) (= extra 0)))
+      (if (fx< i 64)
+        (let ((r (clear! (rec-at 0 i 40) 320)))
+          (put-words! r 0 (list fn gx gy gz bx by bz smem (car a)))
+          (copy-params! (+ r 72) p 0 (car a) (nth 1 a)))
+        nil)
+      (if (or (= i (var "fail-at")) (= fn (var "fail-fn"))) 1 0)))
+
+  (def- half-name? ((name str)) -> bool (or (s/contains name "f16") (s/contains name "silu")))
+  (def- m-getfn ((out int) (m int) (name int)) -> i64 !ffi
+    (hook-ck "a kernel lookup in an unknown module" (member m (modules)))
+    (let* ((x (lit name)) (mode (var "getfn-fail")) (ok (or (= mode 0) (and (= mode 2) (not (half-name? x))))))
+      (word! out 0 (if ok (kernel x) 0))
+      (if ok 0 500)))
+  (def- m-mod-load ((out int) (image int) (n i64) (options int) (values int)) -> i64 !ffi
+    (bump! "nmod-load")
+    (word! out 0 (if (= (var "mod-load-fail") 0) (dv "2222") 0))
+    (if (= (var "mod-load-fail") 0) 0 1))
+  (def- m-mod-unload ((m int)) -> i64 !ffi (hook-ck "unload of an unknown module" (member m (modules)))
+    (bump! "nmod-unload") 0)
+
+  ;; Attributes of the device: 77, but no answer for number 81; 77 for all; -5 for all; 1,000 more than its number.
+  (def- m-dev-attr ((out int) (a i64) (d i64)) -> i64 !ffi
+    (let ((mode (var "dev-attr")))
+      (ffi-write-i32 out 0 (cond ((= mode 2) -5) ((= mode 3) (fx+ 1000 a)) (t 77)))
+      (if (and (= mode 0) (fx= a 81)) 1 0)))
+  (def- m-set-attr ((fn int) (a i64) (v i64)) -> i64 !ffi
+    (let ((i (fix (bump! "nattr"))))
+      (if (fx< i 64) (put-words! (rec-at 2 i 3) 0 (list fn a v)) nil)
+      (if (= fn (var "attr-fail")) 1 0)))
+
+  ;; ---- Memory and streams ----
+
+  (def- memset! ((p int) (v i64) (n int) (s int) (width i64)) -> i64 !ffi
+    (let ((i (fix (bump! "nmem"))))
+      (check-stream! s)
+      (check-device! p)
+      (if (fx< i 64) (put-words! (rec-at 1 i 4) 0 (list p v n width)) nil)
+      (if (= i (var "fail-mem")) 1 0)))
+  (def- m-memset32 ((p int) (v i64) (n int) (s int)) -> i64 !ffi (memset! p v n s 4))
+  (def- m-memset8 ((p int) (v i64) (n int) (s int)) -> i64 !ffi (memset! p v n s 1))
+  ;; The runtime rounds the 4 bytes of an error flag up to a block of this size. flag-cell holds the address of the last
+  ;; such block that the fake driver handed out.
+  (def- FLAG-BLOCK () -> i64 256)
+  (def- flag-cell () -> int !ffi (rec-at 3 192 1))
+  (def- m-alloc ((out int) (n int)) -> i64 !ffi
+    (let ((i (fix (bump! "nal"))))
+      (if (= i (var "al-fail-at")) (progn (word! out 0 0) 2)
+        (progn
+          (if (fx< i 64) (word! (rec-at 3 i 1) 0 n) nil)
+          (word! out 0 (+ (dv "20000000") (var "bump")))
+          (if (= n (FLAG-BLOCK)) (word! (flag-cell) 0 (word out 0)) nil)
+          (var! "bump" (+ (var "bump") (+ (* 256 (/ (+ n 255) 256)) 256)))
+          0))))
+  (def- m-free ((p int)) -> i64 !ffi (check-device! p) 0)
+
+  (def- note-copy! ((p int)) -> bool !ffi
+    (check-device! p)
+    (let ((i (fix (bump! "ncopy")))) (if (fx< i 64) (word! (rec-at 3 (fx+ i 64) 1) 0 p) t)))
+  (def- m-htod ((d int) (src int) (n int)) -> i64 !ffi
+    (note-copy! d)
+    (if (>= n 4) (var! "htod-last" (ffi-read-u32 src 0)) 0)
+    (var! "htod-cnt" (+ (var "htod-cnt") n))
+    0)
+  (def- m-htod-async ((d int) (src int) (n int) (s int)) -> i64 !ffi (check-device! d) (check-stream! s) 0)
+  (def- m-dtoh ((d int) (src int) (n int)) -> i64 !ffi (note-copy! src)
+    (if (>= n 4) (ffi-write-i32 d 0 (var "dtoh-val")) nil) 0)
+  ;; Only the error flag of a layer is read this way: the 4 bytes at the start of the block that the driver handed out for
+  ;; it, which the last memset cleared and the last quantization, the launch before the last one, had as its argument 8.
+  (def- m-dtoh-async ((d int) (src int) (n int) (s int)) -> i64 !ffi
+    (check-device! src)
+    (check-stream! s)
+    (hook-ck "an asynchronous read of another address than the error flag"
+      (and (= src (word (flag-cell) 0)) (memset-is? (fx- (fix (var "nmem")) 1) src 0 1 4)
+           (args? (fx- (fix (var "nrec")) 2) 8 (list src))))
+    (hook-ck "an asynchronous read of another length than the 4 bytes of the error flag" (= n 4))
+    (var! "dtoh-dst" (if (>= n 4) d 0))
+    (var! "dtoh-pending" 1)
+    (bump! "dtoh-seen")
+    0)
+  (def- m-sync ((s int)) -> i64 !ffi
+    (check-stream! s)
+    (bump! "nsync")
+    (cond
+      ((= (var "dtoh-pending") 0) 0)
+      ((= (var "sync-fail") 1) (var! "dtoh-pending" 0) 1)
+      (t (if (= (var "dtoh-dst") 0) nil (ffi-write-i32 (var "dtoh-dst") 0 (var "dtoh-val")))
+         (bump! "dtoh-synced")
+         (var! "dtoh-pending" 0)
+         0)))
+
+  ;; dlsym as the runtime sees it. The library handle 1 is the fake driver, whose only function there is
+  ;; cuFuncSetAttribute.
+  (def- fake-dlsym ((lib int) (name int)) -> int !ffi
+    (cond
+      ((not (= lib (dv "1"))) (c-dlsym lib name))
+      ((and (= (var "attr-on") 1) (equal (lit name) "cuFuncSetAttribute")) (word (rec-at 3 128 1) 0))
+      (t 0)))
+  (export-c "bd11_dlsym" fake-dlsym ((lib c-ptr) (name c-ptr)) -> c-ptr)
+
+  ;; ---- Runtime state ----
+
+  (def- hook-names () -> (list str)
+    (list "cuLaunchKernel" "cuMemsetD32Async" "cuMemsetD8Async" "cuModuleGetFunction" "cuStreamSynchronize"
+          "cuMemcpyHtoD_v2" "cuMemcpyHtoDAsync_v2" "cuMemcpyDtoH_v2" "cuMemcpyDtoHAsync_v2" "cuMemAlloc_v2"
+          "cuMemFree_v2" "cuModuleLoadDataEx" "cuModuleUnload"))
+  ;; Function pointers: cuFuncSetAttribute, cuDeviceGetAttribute, then the hooks in the order of their names.
+  (def- hooks () -> (list int) !ffi
+    (list
+      (ffi-callback m-set-attr ((fn c-ptr) (a i32) (v i32)) -> i32)
+      (ffi-callback m-dev-attr ((out c-ptr) (a i32) (d i32)) -> i32)
+      (ffi-callback m-launch ((fn c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (smem u32) (s c-ptr)
+                              (p c-ptr) (e c-ptr)) -> i32)
+      (ffi-callback m-memset32 ((p u64) (v u32) (n u64) (s c-ptr)) -> i32)
+      (ffi-callback m-memset8 ((p u64) (v u32) (n u64) (s c-ptr)) -> i32)
+      (ffi-callback m-getfn ((out c-ptr) (m c-ptr) (name c-ptr)) -> i32) (ffi-callback m-sync ((s c-ptr)) -> i32)
+      (ffi-callback m-htod ((d u64) (src c-ptr) (n u64)) -> i32)
+      (ffi-callback m-htod-async ((d u64) (src c-ptr) (n u64) (s c-ptr)) -> i32)
+      (ffi-callback m-dtoh ((d c-ptr) (src u64) (n u64)) -> i32)
+      (ffi-callback m-dtoh-async ((d c-ptr) (src u64) (n u64) (s c-ptr)) -> i32)
+      (ffi-callback m-alloc ((out c-ptr) (n u64)) -> i32) (ffi-callback m-free ((p u64)) -> i32)
+      (ffi-callback m-mod-load ((out c-ptr) (image c-ptr) (n u32) (options c-ptr) (values c-ptr)) -> i32)
+      (ffi-callback m-mod-unload ((m c-ptr)) -> i32)))
+
+  ;; Allocates what lives as long as the driver.
+  (def open-driver! () -> bool !ffi
+    (put-words! (rec-at 3 128 1) 0 (hooks))
+    (var! "st" (zeros (size "RtState")))
+    (var! "st2" (zeros (size "RtState")))
+    (var! "ec" (zeros 64)) (var! "eb" (zeros 256)) (var! "pay" (zeros 64))
+    (arm-alloc! -1)
+    (reset-calls!))
+
+  ;; The member of the session, such as "cu.stream", and the address of element i of an array in it.
+  (def st ((q str)) -> int !ffi (get (var "st") (cat "RtState." q)))
+  (def st! ((q str) (v int)) -> bool !ffi (put! (var "st") (cat "RtState." q) v))
+  (def st-cell ((q str) (i i64)) -> int !ffi (cell (var "st") (cat "RtState." q) i))
+
+  (def- install! ((names (list str)) (i i64)) -> bool !ffi
+    (if (null names) t (progn (st! (cat "cu." (car names)) (word (rec-at 3 128 1) i))
+                         (install! (cdr names) (fx+ i 1)))))
+  ;; Lets the session ask for device attributes, which dev-attr selects.
+  (def use-dev-attr! ((mode i64)) -> bool !ffi (var! "dev-attr" mode) (install! (list "cuDeviceGetAttribute") 1))
+  (def- fill-kernels! ((q str) (from int) (n i64)) -> bool !ffi (times (i n) (word! (st-cell q i) 0 (+ from i))))
+  ;; A new session of an sm_80 device whose quantization, DeltaNet and grammar modules are loaded.
+  (def mock-state! () -> int !ffi
+    (clear! (var "st") (size "RtState"))
+    (st! "is_cuda" 1)
+    (st! "cu.loaded" 1)
+    (text! (st-cell "sm_arch" 0) "sm_80")
+    (st! "cu.ctx" (dv "c001"))
+    (st! "cu.stream" (stream))
+    (install! (hook-names) 2)
+    (st! "cu.quant_mod" (dv "1111"))
+    (fill-kernels! "cu.quant_fn" (dv "2000") 8)
+    (st! "cu.dn_mod" (dv "2222"))
+    (fill-kernels! "cu.dn_fn" (dv "3000") (enum "RT_DN_FN_COUNT"))
+    (st! "cu.grammar_mod" (dv "3333"))
+    (fill-kernels! "cu.grammar_fn" (dv "4000") (enum "RT_GR_FN_COUNT"))
+    (st! "comp_epoch" 42)
+    (var "st"))
+
+  ;; ---- Tensors ----
+
+  (def DT-F32 () -> i64 0)
+  (def DT-I32 () -> i64 2)
+  (def DT-U32 () -> i64 3)
+  (def DT-I64 () -> i64 4)
+  (def DT-F16 () -> i64 7)
+  (def DT-BF16 () -> i64 8)
+  (def DT-U8 () -> i64 9)
+
+  (def- fill-slot! ((p int) (dt i64) (n int) (dev int)) -> int !ffi (put! p "RtSlot.dtype" dt) (put! p "RtSlot.numel" n)
+    (put! p "RtSlot.dev_ptr" dev) p)
+  ;; A tensor outside the session, with only these three members set.
+  (def tensor ((dt i64) (n int) (dev int)) -> int !ffi (fill-slot! (zeros (size "RtSlot")) dt n dev))
+  (def slot-ptr ((i i64)) -> int !ffi (st-cell "slots" i))
+  ;; Puts a tensor of generation 7 into slot i and returns its handle.
+  (def slot! ((i i64) (dt i64) (n int) (dev int)) -> int !ffi
+    (let ((p (fill-slot! (clear! (slot-ptr i) (size "RtSlot")) dt n dev)))
+      (put! p "RtSlot.in_use" 1)
+      (put! p "RtSlot.is_cuda" 1)
+      (put! p "RtSlot.nbytes" (* n (dtype-size dt)))
+      (put! p "RtSlot.gen" 7)
+      (make-handle i 7)))
+  (def- live-from ((i i64) (n i64)) -> i64 !ffi
+    (if (fx= i 64) n (live-from (fx+ i 1) (fx+ n (fix (get (slot-ptr i) "RtSlot.in_use"))))))
+  ;; Slots in use among the first 64.
+  (def live-slots () -> i64 !ffi (live-from 0 0))
+
+  ;; ---- Requests ----
+
+  (def- tokens ((xs (list any))) -> (list int) !ffi (if (null xs) nil (cons (cstr (str (car xs))) (tokens (cdr xs)))))
+  ;; Fills both error texts with the letter Z, so that a message is a C string only if C stored its terminator.
+  (def clear-texts! () -> bool !ffi (ffi-memset (ec) 90 64) (ffi-memset (eb) 90 256) t)
+  (def- terminated? ((p int) (i i64) (n i64)) -> bool !ffi
+    (and (fx< i n) (or (fx= (ffi-read-u8 p i) 0) (terminated? p (fx+ i 1) n))))
+  ;; The error text in the n bytes at p. Ends the program if C left it without a terminator.
+  (def- error-text ((p int) (n i64)) -> str !ffi
+    (hook-ck "an error text without its terminator" (terminated? p 0 n))
+    (lit p))
+  (def- ec-text () -> str !ffi (error-text (ec) 64))
+  (def- eb-text () -> str !ffi (error-text (eb) 256))
+  ;; rc, the result of a request. A refusal must have stored both texts.
+  (def- answer ((rc i64)) -> i64 !ffi (if (fx= rc -1) (progn (ec-text) (eb-text)) nil) rc)
+  ;; Array of the words "1" verb "0" args..., after it filled the error texts.
+  (def- request ((verb str) (args (list any))) -> int !ffi
+    (clear-texts!)
+    (words (tokens (cons "1" (cons verb (cons "0" args))))))
+  (def- count-words ((args (list any))) -> i64 (fx+ (len args) 3))
+  ;; Runs a request through the dispatcher of its family and returns the C result.
+  (def quant! ((verb str) (args (list any))) -> i64 !ffi
+    (let ((a (request verb args)))
+      (answer (quant-dispatch (var "st") (word a 1) a (count-words args) (ec) (eb) 256))))
+  (def deltanet! ((verb str) (args (list any))) -> i64 !ffi
+    (let ((a (request verb args)))
+      (answer (deltanet-dispatch (var "st") (word a 1) a (count-words args) (var "pay") 64 (ec) (eb) 256))))
+  (def grammar! ((verb str) (args (list any))) -> i64 !ffi
+    (let ((a (request verb args)))
+      (answer (grammar-dispatch (var "st") (word a 1) a (count-words args) (var "pay") 64 (ec) (eb) 256))))
+
+  (def ec () -> int !ffi (var "ec"))
+  (def eb () -> int !ffi (var "eb"))
+  (def ec=? ((code str)) -> bool !ffi (equal (ec-text) code))
+  (def eb=? ((text str)) -> bool !ffi (equal (eb-text) text))
+  (def eb-has? ((text str)) -> bool !ffi (s/contains (eb-text) text))
+  ;; Whether rc is a refusal with this error code and a message that contains text, or is text. A code of "" is any
+  ;; code.
+  (def refused? ((rc i64) (code str) (text str)) -> bool !ffi
+    (and (fx= rc -1) (or (equal code "") (ec=? code)) (eb-has? text)))
+  (def refused=? ((rc i64) (code str) (text str)) -> bool !ffi (and (refused? rc code "") (eb=? text))))

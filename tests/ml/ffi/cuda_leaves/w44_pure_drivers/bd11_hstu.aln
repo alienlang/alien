@@ -1,0 +1,488 @@
+;;; HSTU attention part of the BD11 driver: ext/ml/rt_cuda_hstu_fast.h and its planner and launch schedule in
+;;; rt_cuda_recsys_fast_leaves.aln.
+
+(module w44_pure_drivers.bd11_hstu
+  (import w44_pure_drivers.bd11_kit)
+  (import w44_pure_drivers.bd11_mocks)
+  (export test-hstu pin-hstu pin-hstu-modes pin-hstu-kernels pin-hstu-launch)
+
+  (extern-c cache-slot "rcf_as_cache_slot"
+    ((tbl c-ptr) (n i64) (stride i64) (ents i64) (st i64) (ctx i64) (mod i64) (next i64) (op i64)) -> i64)
+  (extern-c hstu-smem "rcf_as_hstu_smem" ((kind i64) (v i64) (nbl i64)) -> i64)
+  (extern-c hstu-schedule "rcf_as_hstu_schedule"
+    ((req c-ptr) (rn i64) (pl c-ptr) (pn i64) (pk c-ptr) (kn i64) (ex c-ptr) (en i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c hstu-pick "rcf_as_hstu_pick"
+    ((req c-ptr) (rn i64) (pl c-ptr) (pn i64) (fi c-ptr) (fn i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c hstu-bind "bd11_hstu_fast_bind" ((st c-ptr) (m c-ptr) (out c-ptr)) -> bool)
+  (extern-c hstu-unbind "bd11_hstu_fast_unbind" ((st c-ptr)) -> void)
+  (extern-c hstu-lookup "bd11_hstu_fast_lookup" ((st c-ptr) (out c-ptr)) -> bool)
+  (extern-c hstu-fwd "bd11_hstu_fast_fwd" ((st c-ptr) (a c-ptr) (out u64) (ec c-ptr) (eb c-ptr) (n u64)) -> i32)
+  (extern-c hstu-bwd "bd11_hstu_fast_bwd" ((st c-ptr) (a c-ptr) (total i64) (h c-ptr) (ec c-ptr) (eb c-ptr) (n u64)) ->
+            i32)
+  (extern-c hstu-run "bd11_hstu_fast_run_sched"
+    ((st c-ptr) (a c-ptr) (req c-ptr) (pl c-ptr) (fns c-ptr) (pk c-ptr) (tc bool) (out u64) (ec c-ptr) (eb c-ptr)
+     (n u64)) -> bool)
+  (extern-c lookup-handle "bd11_lookup_handle" ((st c-ptr) (h u64)) -> c-ptr)
+
+  ;; ---- Cache of kernels ----
+
+  (def- ENTRIES () -> i64 16)
+  (def- table () -> int !ffi (symbol "bd11_g_hstu_fast"))
+  (def- next-entry () -> int !ffi (ffi-read-u32 (symbol "bd11_g_hstu_fast_next") 0))
+  (def- next-entry! ((v i64)) -> bool !ffi (ffi-write-i32 (symbol "bd11_g_hstu_fast_next") 0 v) t)
+  (def- entry ((i i64)) -> int !ffi (+ (table) (fx* i (size "RtHstuFastEnt"))))
+  ;; Fills entry i with kernels fns of session s in the current context and module.
+  (def- entry! ((i i64) (s int) (fns int)) -> bool !ffi
+    (put-words! (entry i) 0 (list s (st "cu.ctx") (st "cu.plan_recsys_mod")))
+    (ffi-memcpy (cell (entry i) "RtHstuFastEnt.fn" 0) fns (size "RtHstuFastFns"))
+    t)
+  (def- clear-table! () -> bool !ffi (clear! (table) (fx* (ENTRIES) (size "RtHstuFastEnt"))) t)
+
+  (def- fns-cell ((f int) (q str) (i i64)) -> int (cell f (cat "RtHstuFastFns." q) i))
+  (def- fns-get ((f int) (q str)) -> int !ffi (get f (cat "RtHstuFastFns." q)))
+  (def- fns-put! ((f int) (q str) (v int)) -> bool !ffi (put! f (cat "RtHstuFastFns." q) v))
+  ;; The six kernel arrays with their first handles: forward, dQ and dK/dV for each width, then the same with tensor
+  ;; cores.
+  (def- arrays () -> (list str) (list "fwd" "dq" "dkv" "tfwd" "tdq" "tdkv"))
+  (def- first-handle ((g i64)) -> int (+ (dv "6000") (* 16 g)))
+  ;; A table of kernels with every handle set, on a device of 108 compute units.
+  (def- test-fns () -> int !ffi
+    (let ((f (zeros (size "RtHstuFastFns"))))
+      (times (g 6) (times (v (if (fx< g 3) 3 2)) (word! (fns-cell f (nth g (arrays)) v) 0 (+ (first-handle g) v))))
+      (fns-put! f "dbrel" (dv "6060"))
+      (fns-put! f "dbdense" (dv "6061"))
+      (fns-put! f "prep" (dv "6062"))
+      (fns-put! f "vmask" 7)
+      (fns-put! f "tmask" 3)
+      (fns-put! f "sms" 108)
+      (fns-put! f "smem_sm" 167936)
+      f))
+
+  ;; ---- Calls with the session ----
+
+  (def- total-l () -> i64 128)
+  ;; Arguments: tensors dO, Q, K, V, offsets and bias, the geometry, then B, total L, H, D, longest sequence, scale,
+  ;; norm, causal.
+  (def- args! ((tensors (list int)) (geo int) (dims (list i64)) (scale f64) (norm i64) (causal i64)) -> int !ffi
+    (words (append tensors (cons geo (append dims (list (f64->bits scale) norm causal))))))
+  (def- geo-put! ((g int) (q str) (v int)) -> bool !ffi (put! g (cat "RtPrHstuGeo." q) v))
+  (def- new-geo ((n-qkv int)) -> int !ffi (let ((g (zeros (size "RtPrHstuGeo")))) (geo-put! g "n_qkv" n-qkv) g))
+  ;; Sets the bias mode of g with its broadcast flags for batch and head, and the bias size.
+  (def- bias! ((g int) (mode i64) (db i64) (dh i64) (numel i64)) -> bool !ffi
+    (geo-put! g "bmode" mode) (geo-put! g "dBb" db) (geo-put! g "dHb" dh) (geo-put! g "bias_numel" numel))
+  (def- fwd ((a int) (out int)) -> i64 !ffi (clear-texts!) (hstu-fwd (var "st") a out (ec) (eb) 256))
+  (def- bwd ((a int) (total int) (h int)) -> i64 !ffi (clear-texts!) (hstu-bwd (var "st") a total h (ec) (eb) 256))
+  (def- run ((a int) (req int) (pl int) (fns int) (pk int) (tc bool)) -> bool !ffi
+    (hstu-run (var "st") a req pl fns pk tc (dv "9000") (ec) (eb) 256))
+  ;; Device address of the tensor with handle h in cell p.
+  (def- dev-at ((p int)) -> int !ffi
+    (let ((s (lookup-handle (var "st") (word p 0)))) (ck "the output handle is live" (not (= s 0)))
+      (get s "RtSlot.dev_ptr")))
+  (def- modes! ((fast str) (tc str)) -> bool !ffi (setenv! "ALIEN_ML_HSTU_FAST" fast) (setenv! "ALIEN_ML_HSTU_TC" tc))
+  (def- unset-modes! () -> bool !ffi (unsetenv! "ALIEN_ML_HSTU_FAST") (unsetenv! "ALIEN_ML_HSTU_TC"))
+
+  ;; ---- Cache lookups ----
+
+  (def- find ((tbl int) (s int) (ctx int) (m int) (next i64) (op i64)) -> i64 !ffi
+    (cache-slot tbl 512 32 16 s ctx m next op))
+  ;; Operation 0 finds an entry, 1 finds or evicts one, and 2 finds the one to clear.
+  (def- check-cache () -> bool !ffi
+    (let ((tbl (zeros 512)))
+      (ck "no table" (fx= (cache-slot 0 512 32 16 1 2 3 0 0) -1))
+      (ck "a table of negative length" (fx= (cache-slot tbl -1 32 16 1 2 3 0 0) -1))
+      (ck "entries of 16 bytes" (fx= (cache-slot tbl 512 16 16 1 2 3 0 0) -1))
+      (ck "a table without entries" (fx= (cache-slot tbl 512 32 0 1 2 3 0 0) -1))
+      (times (i 16) (put-words! tbl (fx* 4 i) (list (fx+ 100 i) (fx+ 200 i) (fx+ 300 i))))
+      (ck "entry 5" (fx= (find tbl 105 205 305 0 0) 5))
+      (ck "another context" (fx= (find tbl 105 999 305 0 0) -1))
+      (ck "no module" (fx= (find tbl 105 205 0 0 0) -1))
+      (ck "an eviction takes entry 19 mod 16" (fx= (find tbl 999 0 0 19 1) 4294967299))
+      (put-words! tbl 0 (list 0 0 0))
+      (ck "entry to clear" (fx= (find tbl 105 0 0 0 2) 5))
+      (ck "nothing to clear in spite of a free entry" (fx= (find tbl 999 0 0 0 2) -1))))
+
+  ;; A bind fills the entry that is next. The handles 0xa000 to 0xa00f stand for other sessions.
+  (def- check-eviction ((fns int)) -> bool !ffi
+    (next-entry! 0)
+    (times (i (ENTRIES)) (entry! i (+ (dv "a000") i) fns))
+    (ck "a bind evicts an entry" (hstu-bind (var "st") (st "cu.plan_recsys_mod") 0))
+    (ck "and the next one is next" (= (next-entry) 1)))
+
+  ;; ---- Launches of the forward and backward passes ----
+
+  ;; The launch of the kernel that validates offsets. Its arguments are offsets, output, words to zero, total L, B,
+  ;; longest sequence, bias mode, and whether the offsets have 64 bits.
+  (def- prep? ((i i64) (args (list any))) -> bool !ffi
+    (and (= (launch-word i "fn") (dv "6062")) (= (launch-word i "argc") 8) (args? i 0 args)))
+  ;; Arguments of the launches for 2 sequences of 128 rows with 4 heads of 64.
+  (def- main-args ((out int)) -> (list int)
+    (list (dv "10000") (dv "20000") (dv "30000") (dv "50000") 0 out (dv "40000") 0 128 4 64 64 0 0 0 0 1 1 1 1 1 1
+          (f64->f32-bits 0.375)))
+  (def- main? ((i i64) (fn int) (bx i64) (args (list any))) -> bool !ffi
+    (and (= (launch-word i "fn") fn) (= (launch-word i "bx") bx) (= (launch-word i "argc") 23) (args? i 0 args)))
+
+  (def- check-forward ((a int) (q int) (k int) (v int) (o int)) -> bool !ffi
+    (reset-calls!)
+    (ck "forward pass" (fx= (fwd a (dv "70000")) 1))
+    (ck "its launches"
+      (and (= (var "nrec") 2) (prep? 0 (list (dv "50000") (dv "70000") 16384 128 2 64 0 1))
+           (main? 1 (+ (first-handle 3) 1) 128 (main-args (dv "70000")))))
+    ;; Three bf16 numbers take 6 bytes, so the output is cleared by bytes.
+    (let ((odd (args! (list 0 q k v o 0) (new-geo 3) (list 1 3 1 1 3) 0.25 0 0)))
+      (reset-calls!)
+      (ck "forward pass of 3 elements" (fx= (fwd odd (dv "78000")) 1))
+      (ck "it clears 6 bytes" (and (= (var "nmem") 1) (memset-is? 0 (dv "78000") 0 6 1)))
+      (ck "its launch"
+        (and (= (var "nrec") 1)
+             (main? 0 (first-handle 0) 256
+               (list (dv "10000") (dv "20000") (dv "30000") (dv "50000") 0 (dv "78000") 0 0 3 1 1 3 0 0 0 0 0 0 1 1 0 1
+                     (f64->f32-bits 0.25)))))))
+
+  ;; Backward passes: without a bias, and with a full bias of 2 x 4 x 64 x 64, whose gradient follows dQ, dK and dV.
+  (def- check-backward ((a int) (g int) (bias int) (n int)) -> bool !ffi
+    (let ((h (zeros 8)))
+      (reset-calls!)
+      (ck "backward pass" (and (fx= (bwd a (* n 3) h) 1) (not (= (word h 0) 0))))
+      (let ((args (main-args (dev-at h))))
+        (ck "its launches"
+          (and (= (var "nrec") 3) (= (launch-word 0 "fn") (dv "6062")) (main? 1 (+ (first-handle 4) 1) 128 args)
+               (main? 2 (+ (first-handle 5) 1) 128 args))))
+      (bias! g 2 1 1 32768)
+      (geo-put! g "biasH" 4)
+      (word! a 5 bias)
+      (reset-calls!)
+      (word! h 0 0)
+      (ck "backward pass with a full bias" (fx= (bwd a (+ (* n 3) 32768) h) 1))
+      (let ((db (+ (dev-at h) (* n 12))))
+        (ck "it clears the bias gradient" (and (= (var "nmem") 1) (memset-is? 0 db 0 32768 4)))
+        (ck "both kernels add to the bias gradient"
+          (and (= (var "nrec") 3) (= (launch-word 0 "fn") (dv "6062")) (= (launch-word 1 "fn") (+ (first-handle 1) 1))
+               (= (launch-word 2 "fn") (+ (first-handle 2) 1)) (args? 1 7 (list db)) (args? 2 7 (list db)))))))
+
+  ;; Biases that several rows share: their gradient is summed from a workspace behind the output. The last kernel does
+  ;; that.
+  (def- check-shared-bias ((a int) (g int) (n int)) -> bool !ffi
+    (let* ((h (zeros 8)) (dense (+ (* n 3) 16384)) (rel (+ (* n 3) 508)))
+      (bias! g 2 0 1 16384)
+      (reset-calls!)
+      (ck "backward pass with one bias for all sequences" (and (fx= (bwd a dense h) 1) (not (= (word h 0) 0))))
+      (let ((out (dev-at h)))
+        (ck "its last launch"
+          (and (= (var "nrec") 4) (= (launch-word 3 "fn") (dv "6061")) (= (launch-word 3 "smem") 2048)
+               (= (launch-word 3 "argc") 13)
+               (args? 3 0 (list (+ out (* 4 dense)) (+ out (* n 12)) (dv "50000") 128 2 4 64 0 1 1 1 1 16384)))))
+      (reset-calls!)
+      (var! "fail-at" 1)
+      (word! h 0 (hx "deadbeef"))
+      (ck "a failed launch clears the handle" (and (fx= (bwd a dense h) -1) (= (word h 0) 0)))
+      (bias! g 1 0 1 508)
+      (reset-calls!)
+      (ck "backward pass with a relative bias" (and (fx= (bwd a rel h) 1) (= (var "nrec") 4)))
+      (let ((out (dev-at h)))
+        (ck "its last launch"
+          (and (= (launch-word 3 "fn") (dv "6060")) (= (launch-word 3 "smem") 1024) (= (launch-word 3 "argc") 7)
+               (args? 3 0 (list (+ out (* 4 rel)) (+ out (* n 12)) 2 4 1 127 4)))))))
+
+  ;; Request, plan, choice, call and room for 5 steps of the schedule leaf, all zeros.
+  (struct Sched (req int) (plan int) (pick int) (call int) (out int))
+  (def- zero-sched () -> Sched !ffi (make-Sched (zeros 160) (zeros 104) (zeros 32) (zeros 72) (raw 1200)))
+  (def- schedule ((s Sched)) -> i64 !ffi
+    (hstu-schedule (sched-req s) 160 (sched-plan s) 104 (sched-pick s) 32 (sched-call s) 72 (sched-out s) 1200))
+
+  (def- check-hostile-schedule () -> bool !ffi
+    (let ((s (zero-sched)))
+      (ck "no request" (fx= (hstu-schedule 0 160 (sched-plan s) 104 (sched-pick s) 32 (sched-call s) 72 (sched-out s)
+                                           1200) -1))
+      (put-words! (sched-req s) 1 (list 1))
+      (put-words! (sched-req s) 8 (list 1 64 1 32 0 2048))
+      (word! (sched-plan s) 1 1)
+      (word! (sched-plan s) 10 1)
+      (word! (sched-pick s) 1 256)
+      (word! (sched-call s) 2 (hx "fffffffffffffff7"))
+      (ck "an output past the end of the address space" (and (fx= (schedule s) -1) (= (word (sched-out s) 0) 0)))))
+
+  (def test-hstu () -> bool !ffi
+    (check-cache)
+    (mock-state!)
+    (st! "cu.plan_recsys_mod" (dv "5555"))
+    (let ((fns (test-fns)))
+      (check-eviction fns)
+      (entry! 0 (var "st") fns)
+      (let* ((q (tensor (DT-BF16) 0 (dv "10000"))) (k (tensor (DT-BF16) 0 (dv "20000")))
+             (v (tensor (DT-BF16) 0 (dv "30000")))
+             (o (tensor (DT-I64) 0 (dv "50000"))) (bias (tensor (DT-F32) 0 (dv "60000"))) (n 32768) (g (new-geo n))
+             (a (args! (list (tensor (DT-BF16) 0 (dv "40000")) q k v o 0) g (list 2 (total-l) 4 64 64) 0.375 1 1)))
+        (modes! "2" "1")
+        (check-forward a q k v o)
+        (check-backward a g bias n)
+        (check-shared-bias a g n)))
+    (check-hostile-schedule)
+    (hstu-unbind (var "st"))
+    (clear-table!))
+
+  ;; ---- Pins of the schedule: every word of every step ----
+
+  (def- count-from ((v int) (n i64)) -> (list int) (if (fx= n 0) nil (cons v (count-from (+ v 1) (fx- n 1)))))
+  ;; Output address and the addresses behind it of the bias gradient and the workspace.
+  (def- BIG () -> int (dv "10000000000"))
+  (def- bias-grad () -> int (+ (BIG) 12156))
+  (def- tail () -> int (+ (BIG) 8024))
+  ;; Steps start 30 words apart. A main step of this kind has aux as its bias gradient and mode as its bias mode.
+  (def- main-step? ((s Sched) (i i64) (kind i64) (smem i64) (aux int) (mode i64)) -> bool !ffi
+    (same-words? (sched-out s) (fx* 30 i)
+      (list kind 2001 1010 1008 3001 smem 23 1016 1017 1018 4000 4001 (BIG) 1019 aux 1009 1010 1011 1012 mode 4003 1005
+            1006 4004 1007 1 4005 2004 2002 4006)))
+  (def- prep-step? ((s Sched) (mode i64)) -> bool !ffi
+    (same-words? (sched-out s) 0 (list 1 2010 1 1 256 0 8 4000 (BIG) 2009 1009 1008 1012 mode 4005)))
+
+  (def- pin-schedule () -> bool !ffi
+    (let* ((s (make-Sched (words (count-from 1000 20)) (words (count-from 2000 13)) (words (list 0 3001 3002 3003))
+                          (words (count-from 4000 9)) (raw 1200)))
+           (req (sched-req s)) (pl (sched-plan s)) (out (sched-out s)))
+      (word! req 2 8)
+      (word! pl 11 2012)
+      (word! (sched-call s) 2 (BIG))
+      (word! req 1 0)
+      (word! req 4 1)
+      (ck "forward schedule" (and (fx= (schedule s) 2) (prep-step? s 1) (main-step? s 1 3 3002 0 1)))
+      (word! (sched-pick s) 2 0)
+      (ck "forward schedule without shared memory" (and (fx= (schedule s) 2) (= (word out 35) 0)))
+      (word! (sched-pick s) 2 3002)
+      (word! req 1 1)
+      (ck "backward schedule with a relative bias"
+        (and (fx= (schedule s) 4) (prep-step? s 1) (main-step? s 1 4 3002 (tail) 1) (main-step? s 2 5 3003 (tail) 1)
+             (same-words? out 90 (list 6 2008 1 1 256 1024 7 (tail) (bias-grad) 1008 1010 2001 2003 4003))))
+      (word! req 4 2)
+      (ck "backward schedule with a dense bias"
+        (and (fx= (schedule s) 4) (main-step? s 1 4 3002 (tail) 2) (main-step? s 2 5 3003 (tail) 2)
+             (same-words? out 90 (list 7 2008 1 1 256 2048 13 (tail) (bias-grad) 4000 1009 1008 1010 1012 1005 1006 1007
+                                       4005 2002 1014))))
+      (word! pl 5 0)
+      (ck "backward schedule without a workspace"
+        (and (fx= (schedule s) 4) (same-words? out 30 (list 2 0 0 0 0 0 2 (bias-grad) 4056))
+             (main-step? s 2 4 3002 (bias-grad) 2)
+             (main-step? s 3 5 3003 (bias-grad) 2)))
+      (word! pl 6 0)
+      (word! (sched-call s) 2 (hx "ffffffffffffff9b"))
+      (ck "an output that wraps" (fx= (schedule s) -1))
+      (word! req 13 0)
+      (word! pl 6 2006)
+      (ck "an output without elements that wraps" (fx= (schedule s) -1)))
+    (ck "entries longer than the table"
+        (fx= (cache-slot (words (list 1 2 3 4)) 32 4611686018427387904 4 9 0 0 0 0) -1)))
+
+  ;; ---- Pins of the binding: names, shared memory of each kernel, and device limits ----
+
+  (def- bind! ((f int)) -> bool !ffi (hstu-bind (var "st") (dv "5555") f))
+  (def- fns? ((f int) (q str) (v int)) -> bool !ffi (= (fns-get f q) v))
+  ;; Kernel k (forward, dQ, dK/dV) of width g: three plain widths, then two with tensor cores.
+  (def- check-kernel ((f int) (g i64) (k i64)) -> bool !ffi
+    (let* ((tc (fx>= g 3)) (v (if tc (fx- g 3) g)) (call (fx+ (fx* 3 g) k))
+           (name (cat "alien_hstu_" (if tc "tc_" "ff_") (nth k (list "fwd" "dq" "dkv")) "_"
+                      (nth g (list "r2" "r4" "r8" "t2" "t4"))))
+           (fn (word (fns-cell f (nth (fx+ k (if tc 3 0)) (arrays)) v) 0)))
+      (ck "kernel of this name and its shared memory"
+        (and (= fn (kernel name)) (attr-is? call fn 8 (hstu-smem (fx+ k (if tc 3 0)) v (if (fx= k 1) 4095 0)))))))
+
+  (def- pin-bind () -> bool !ffi
+    (let ((f (raw (size "RtHstuFastFns"))))
+      (st! "cu.dl_handle" (dv "1"))
+      (var! "attr-on" 1)
+      (var! "attr-fail" 0)
+      (var! "nattr" 0)
+      (use-dev-attr! 0)
+      (ck "bind on a device that doesn't tell its shared memory"
+        (and (bind! f) (fns? f "vmask" 7) (fns? f "tmask" 3) (fns? f "sms" 0) (fns? f "smem_sm" 0)
+             (= (var "nattr") 15)))
+      (times (g 5) (times (k 3) (check-kernel f g k)))
+      (var! "attr-fail" (kernel "alien_hstu_ff_dq_r4"))
+      (ck "bind without the second width" (and (bind! f) (fns? f "vmask" 5)))
+      (var! "attr-fail" (kernel "alien_hstu_tc_dq_t4"))
+      (use-dev-attr! 1)
+      (ck "bind without the second tensor core width"
+          (and (bind! f) (fns? f "tmask" 1) (fns? f "sms" 77) (fns? f "smem_sm" 77)))
+      (use-dev-attr! 2)
+      (var! "attr-fail" 0)
+      (ck "bind on a device with negative limits" (and (bind! f) (fns? f "sms" 0) (fns? f "smem_sm" 0)))
+      (st! "cu.plan_recsys_mod" (dv "5555"))
+      (ck "the bound kernels are found" (hstu-lookup (var "st") f))
+      (hstu-unbind (var "st"))
+      (ck "but not after the session ends" (not (hstu-lookup (var "st") f)))
+      (var! "attr-on" 0)))
+
+  ;; The grid, block and shared memory of each step reach the launch.
+  (def- pin-executor () -> bool !ffi
+    (let* ((q (tensor (DT-BF16) 0 0)) (o (tensor (DT-I64) 0 0)) (f (zeros (size "RtHstuFastFns")))
+           (a (args! (list 0 q q q o 0) (new-geo 0) (list 5 6 7 8 9) 0.5 0 0)))
+      (fns-put! f "prep" (dv "6062"))
+      (word! (fns-cell f "fwd" 0) 0 (dv "6000"))
+      (reset-calls!)
+      (ck "a schedule of two steps"
+        (run a (words (list 0 0 8 0 0 0 0 0 5 6 7 8 9 10 0 0 1 2 3 0)) (words (list 0 11 1 1 1 0 0 0 0 4 12 16 -1)) f
+             (words (list 0 3001 3002 3003)) nil))
+      (ck "its launches" (and (= (var "nrec") 2) (= (launch-word 0 "gx") 12) (= (launch-word 0 "bx") 256)
+                              (at-grid? 1 (list 11 7 5 3001 3002))))))
+
+  (def pin-hstu () -> bool !ffi
+    (pin-schedule)
+    (mock-state!)
+    (pin-bind)
+    (pin-executor))
+
+  ;; ---- The environment turns the fast kernels off or demands them ----
+
+  (def pin-hstu-modes () -> bool !ffi
+    (let* ((f (zeros (size "RtHstuFastFns"))) (q (tensor (DT-BF16) 0 (dv "10000"))) (o (tensor (DT-I64) 0 (dv "50000")))
+           (a (args! (list 0 q q q o 0) (new-geo 32768) (list 2 128 4 64 64) 0.5 0 0)) (pick (raw 32)))
+      (fns-put! f "vmask" 7)
+      (fns-put! f "sms" 108)
+      (fns-put! f "smem_sm" 167936)
+      (ck "the choice of a kernel without tensor cores"
+        (fx= 1 (hstu-pick (words (list 0 0 0 0 0 0 0 0 2 128 4 64 64 0 0 0 0 0 0 0)) 160
+                          (words (list 1 1 0 0 0 0 0 0 0 0 0 0 -1)) 104
+                           (words (list 1 0 108 167936 0)) 40 pick 32)))
+      (setenv! "ALIEN_ML_HSTU_FAST" "0")
+      (ck "fast kernels turned off" (fx= (fwd a (dv "70000")) 0))
+      (entry! 0 (var "st") f)
+      (modes! "2" "2")
+      (ck "tensor cores demanded but missing" (refused? (fwd a (dv "70000")) "" "Tensor-Core HSTU kernels unavailable"))
+      (unset-modes!)
+      (hstu-unbind (var "st"))))
+
+  ;; ---- Pins of the kernel table, of failures and of the output slot ----
+
+  ;; Runs a schedule with widths v (three plain ones, then two with tensor cores), with offsets of 64 bits for odd v.
+  (def- check-width ((f int) (v i64) (back bool)) -> bool !ffi
+    (let* ((tc (fx> v 2)) (x (if tc (fx- v 3) v)) (wide (mod v 2)) (q (tensor (DT-BF16) 0 (dv "10000")))
+           (o (tensor (if (fx= wide 1) (DT-I64) (DT-I32)) 0 (dv "50000"))) (b (tensor (DT-F32) 0 (dv "60000")))
+           (g (new-geo 0)) (first (if tc 3 0))
+           (a (args! (list 0 q q q o b) g (list 5 6 7 8 9) 0.5 0 0)))
+      (geo-put! g "biasH" 1)
+      (reset-calls!)
+      (ck "a schedule for this width"
+        (run a (words (list 0 (if back 1 0) 8 0 1 0 0 0 5 6 7 8 9 10 17 47 1 2 3 0))
+             (words (list (if tc 0 v) 11 1 1 1 4 48 52 1 4 12 16 (if tc x -1))) f (words (list x 128 0 0)) tc))
+      (ck "the width of the offsets reaches the first kernel"
+          (and (= (var "nrec") (if back 4 2)) (args? 0 7 (list wide))))
+      (ck "the kernel of this width gets the bias and the width of the offsets"
+        (and (= (launch-word 1 "fn") (+ (first-handle (fx+ first (if back 1 0))) x)) (args? 1 4 (list (dv "60000")))
+             (args? 1 19 (list wide))))
+      (if back
+        (ck "so does the kernel for dK and dV"
+          (and (= (launch-word 2 "fn") (+ (first-handle (fx+ first 2)) x)) (args? 2 4 (list (dv "60000")))
+               (= (launch-word 3 "fn") (dv "6060"))))
+        t)))
+
+  ;; A bind that fails for a session without an entry leaves the entries of the others alone.
+  (def- pin-failed-bind () -> bool !ffi
+    (let ((f (raw (size "RtHstuFastFns"))))
+      (ck "names of the kernels for bias and offsets"
+        (and (hstu-bind (var "st") (st "cu.plan_recsys_mod") f) (fns? f "dbrel" (kernel "alien_hstu_ff_dbrel"))
+             (fns? f "dbdense" (kernel "alien_hstu_ff_dbdense")) (fns? f "prep" (kernel "alien_hstu_ff_prep"))))
+      (times (i (ENTRIES)) (entry! i (+ (dv "b100") i) f))
+      (next-entry! 0)
+      (var! "getfn-fail" 1)
+      (ck "a failed bind evicts nothing"
+        (and (not (hstu-bind (var "st") (st "cu.plan_recsys_mod") 0)) (= (next-entry) 0)
+             (= (word (entry 0) 0) (dv "b100"))))
+      (var! "getfn-fail" 0)
+      (clear-table!)))
+
+  ;; The second session shares context and module, and has entry 5.
+  (def- pin-lookup () -> bool !ffi
+    (let ((z (zeros (size "RtHstuFastFns"))) (found (raw (size "RtHstuFastFns"))) (s2 (var "st2")))
+      (fns-put! z "prep" (dv "90000009"))
+      (entry! 5 s2 z)
+      (put! s2 "RtState.cu.ctx" (st "cu.ctx"))
+      (put! s2 "RtState.cu.plan_recsys_mod" (st "cu.plan_recsys_mod"))
+      (ck "a lookup returns the entry of its session" (and (hstu-lookup s2 found) (fns? found "prep" (dv "90000009"))))
+      (hstu-unbind s2)
+      (ck "an ended session has no entry" (not (hstu-lookup s2 found)))))
+
+  ;; The output slot counts only what the caller asked for, not the workspace. Failures name the kernel or the
+  ;; allocation.
+  (def- pin-output ((q int) (o int) (b int)) -> bool !ffi
+    (let* ((g (new-geo 32768)) (h (zeros 8)) (rel (+ 98304 508)) (dense (+ 98304 16384))
+           (a (args! (list 0 q q q o b) g (list 2 128 4 64 64) 0.5 0 0)) (bytes (st "active_bytes")))
+      (bias! g 1 0 0 508)
+      (geo-put! g "biasH" 4)
+      (reset-calls!)
+      (ck "backward pass with a relative bias" (fx= (bwd a rel h) 1))
+      (let ((s (lookup-handle (var "st") (word h 0))))
+        (ck "size of its output"
+          (and (not (= s 0)) (= (get s "RtSlot.numel") rel) (= (get s "RtSlot.nbytes") (* 4 rel))
+               (= (- (st "active_bytes") bytes) (* 4 rel)))))
+      (pin-lookup)
+      (reset-calls!)
+      (var! "fail-at" 3)
+      (ck "a failed sum of the relative bias"
+          (refused=? (bwd a rel h) "" "HSTU_ATTN_BWD fast d_rel_bias launch failed: 1"))
+      (bias! g 2 0 1 16384)
+      (reset-calls!)
+      (var! "fail-at" 3)
+      (ck "a failed sum of the dense bias" (refused=? (bwd a dense h) "" "HSTU_ATTN_BWD fast d_bias launch failed: 1"))
+      (st! "cu_pool_len" 0)
+      (arm-alloc! 0)
+      (ck "no memory for the output" (refused? (bwd a dense h) "ALLOC_FAIL" ""))
+      (arm-alloc! -1)
+      (reset-calls!)
+      (var! "fail-mem" 0)
+      (ck "a failed clear of the output"
+        (and (fx= (fwd (args! (list 0 q q q o 0) (new-geo 3) (list 1 3 1 1 3) 0.25 0 0) (dv "78000")) -1)
+             (= (var "nrec") 0)))
+      (reset-calls!)
+      (st! "cu.is_mock" 1)
+      (ck "no fast kernels on the mock device" (and (fx= (fwd a (dv "70000")) 0) (= (var "nrec") 0)))))
+
+  (def- pin-small-schedule () -> bool !ffi
+    (let ((s (zero-sched)))
+      (word! (sched-req s) 1 1)
+      (put-words! (sched-req s) 8 (list 1 1 1 1 0 8))
+      (word! (sched-plan s) 1 1)
+      (word! (sched-plan s) 10 1)
+      (word! (sched-pick s) 1 256)
+      (ck "a schedule of three steps" (fx= (schedule s) 3))
+      (word! (sched-pick s) 1 0)
+      (ck "a block without threads" (fx= (schedule s) -1))
+      (word! (sched-pick s) 1 256)
+      (word! (sched-req s) 13 2305843009213693952)
+      (ck "2^61 elements" (and (fx= (schedule s) -1) (= (word (sched-out s) 0) 0)))))
+
+  (def pin-hstu-kernels () -> bool !ffi
+    (mock-state!)
+    (st! "cu.plan_recsys_mod" (dv "5555"))
+    (pin-failed-bind)
+    (let ((f (test-fns)))
+      (fns-put! f "tmask" 0)
+      (times (v 5) (each (back (list nil t)) (check-width f v back)))
+      (entry! 0 (var "st") f))
+    (modes! "2" "0")
+    (pin-output (tensor (DT-BF16) 0 (dv "10000")) (tensor (DT-I32) 0 (dv "50000")) (tensor (DT-F32) 0 (dv "60000")))
+    (unset-modes!)
+    (hstu-unbind (var "st"))
+    (pin-small-schedule))
+
+  ;; ---- Attribute numbers, launch blocks and slots of a failed pass ----
+
+  (def pin-hstu-launch () -> bool !ffi
+    (let ((f (raw (size "RtHstuFastFns"))))
+      (st! "cu.dl_handle" (dv "1"))
+      (var! "attr-on" 1)
+      (use-dev-attr! 3)
+      (var! "nattr" 0)
+      (ck "bind asks for compute units and their shared memory"
+        (and (hstu-bind (var "st") (st "cu.plan_recsys_mod") f) (= (var "nattr") 15) (fns? f "sms" 1016)
+             (fns? f "smem_sm" 1081)))
+      (times (i 15) (ck "each kernel sets attribute 8" (attr-is? i nil 8 nil)))
+      (var! "attr-on" 0))
+    (let* ((k (tensor (DT-BF16) 0 (dv "10000"))) (o (tensor (DT-I64) 0 (dv "50000"))) (h (zeros 8))
+           (a (args! (list k k k k o 0) (new-geo 32768) (list 1 128 4 64 64) 0.5 0 0)))
+      (modes! "2" "0")
+      (reset-calls!)
+      (ck "backward pass of one sequence" (and (fx= (bwd a 98304 h) 1) (one-stream? 3)))
+      (let ((slots (live-slots)))
+        (reset-calls!)
+        (var! "fail-at" 1)
+        (ck "a failed pass leaves no slot" (and (fx= (bwd a 98304 h) -1) (fx= (live-slots) slots))))
+      (unset-modes!)
+      (hstu-unbind (var "st")))))
