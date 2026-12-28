@@ -1412,6 +1412,7 @@
       "tests/media/jpeg_thumb/jpeg_seg_helpers_mods/byte_strings.aln"
       "tests/media/jpeg_thumb/jpeg_seg_helpers_mods/result_checks.aln"
       "tests/media/jpeg_thumb/jpeg_seg_helpers_mods/segments.aln"
+      "tests/media/runner/sdk_mods/native_reach.aln"
     ))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).

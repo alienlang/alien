@@ -1,9 +1,13 @@
-;;; Direct C ABI encode output slots and the WebP lossless early-stop check.
+;;; Direct C ABI encode output slots, the WebP lossless early-stop check and byte parity with the general lossless encoder.
 
 (module sdk_c_driver.full_profile_mods.encode
-  (export enc-slots enc-expect test-webp-lossless-early-stop)
+  (export enc-slots enc-expect test-webp-lossless-early-stop test-webp-lossless-parity)
+  (import result :as res)
+  (import image :as img)
+  (import image_codec :as ic)
+  (import webp_encode :as wenc)
   (import media_simd_helpers :as simd)
-  (import sdk_c_driver.support :only (e-ok e-limit pix-rgb fmt-ll chk zalloc free-all last-err u64@ ptr@ ptr! u64! lim-with))
+  (import sdk_c_driver.support :only (e-ok e-limit pix-rgb pix-rgba fmt-ll chk zalloc free-all last-err u64@ ptr@ ptr! u64! lim-with))
 
   (extern-c amm-buffer-free "amm_buffer_free" ((b c-ptr)) -> void)
   ;; Direct C-ABI call: quality is in 0..100, matching uint8_t on SysV x86-64 (stack slot) and AAPCS64 (w6).
@@ -25,6 +29,27 @@
       (progn (chk (and (= (at r 0) 0) (not (= (at r 1) 0)) (> (at r 2) 0) (<= (at r 2) max-len)) tag)
              (amm-buffer-free (at r 1)) 0)
       (chk (and (= (at r 0) want) (= (at r 1) 0) (= (at r 2) 0)) tag)))
+
+  ;; Fills RGBA words i..n: k = 0 gives six colors that fit a palette, k = 1 gives noise. Every fifth pixel has alpha 0 over nonzero RGB.
+  (def- parity-raster ((noise u8-vec) (k i64) (i i64) (n i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= i n) out
+      (let* ((c (if (fx= k 0) (fx* 40 (fx+ 1 (fxmod (fx/ i 7) 3))) (fxxor (u8-vec-ref noise i) 1)))
+             (px (fxor c (fxor (fxshl (fxxor c 85) 8) (fxor (fxshl (fxand (fx+ c 9) 255) 16) (if (fx= (fxmod i 5) 0) 0 4278190080))))))
+        (parity-raster noise k (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) px)))))
+
+  ;; The SDK links only the preset 0 encoder. Its bytes must equal those of the general encoder at preset 0 with a palette and exact RGB
+  ;; under alpha 0, for a raster that takes the palette branch (k = 0) and one that takes the predictor branch (k = 1).
+  (def test-webp-lossless-parity ((k i64)) -> i64 (!io !ffi)
+    (let* ((n 4096) (raw (parity-raster (simd/make-rand-u8 1024 2684) k 0 1024 (u8-vec-make n 0))) (rgba (zalloc n))
+           (want (match (img/image-make 32 32 4 8 raw)
+                   ((res/Err e) e)
+                   ((res/Ok im) (match (wenc/encode-with-opts im (wenc/webp-encode-opts 0 t t 0 0) (ic/codec-default-limits))
+                                  ((res/Err e) e) ((res/Ok s) s))))))
+      (ffi-write-bytes rgba n raw)
+      (let ((r (enc-slots rgba n 32 32 (pix-rgba) (fmt-ll) 75 0 nil)))
+        (chk (and (= (at r 0) (e-ok)) (equal (ffi-read-str (at r 1) (at r 2)) want)) (cat "webp-ll bytes match the general encoder, raster " (str k)))
+        (amm-buffer-free (at r 1))
+        (free-all (list rgba)))))
 
   ;; A noisy raster exceeds the encoder's internal floor and stops before it can report a final size.
   (def test-webp-lossless-early-stop () -> i64 (!io !ffi)
