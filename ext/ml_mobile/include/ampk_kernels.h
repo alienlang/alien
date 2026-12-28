@@ -7,7 +7,8 @@
 #include <stdint.h>
 #include "ampk_numerics.h"
 
-/* Native-width results match Alien-S usize and Wasm call_indirect signatures. */
+/* Native-width results match Alien-S usize and Wasm call_indirect signatures.
+ * For quantization entry points, input and output buffers must not overlap. */
 typedef size_t (*ampk_quant_a8_32_fn)(const float *x, size_t k, uint8_t *out);
 typedef ampk_quant_a8_32_fn ampk_quant_a8_256_fn;
 typedef float (*ampk_dot_qa8_fn)(const uint8_t *w, const uint8_t *a, size_t nb);

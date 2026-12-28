@@ -5,13 +5,13 @@
 ;;;
 ;;; KHV1 wire format:
 ;;;   Header (8 B): "KHV1" + count:u32
-;;;   Record header (8 B): tag:u8 (1..24) + aux:u8 + rsv:u16 (=0) + n:u32
+;;;   Record header (8 B): tag:u8 (1..31) + aux:u8 + rsv:u16 (=0) + n:u32
 ;;;   Payload: exact little-endian u32/f32/raw-byte fields per tag (pinned to kernels_harness.c).
 
 (module kernels_pack
   (export pack-kernel-lines pack-kernel-text self-test-kernels-pack emit-bad-khv1)
 
-  ;; KHV1 record tags (1..28), pinned in lockstep with tests/ml_mobile/harness/rt_kernels_core.aln.
+  ;; KHV1 record tags (1..31), pinned in lockstep with tests/ml_mobile/harness/rt_kernels_core.aln.
   (def- khv-tag ((kind str)) -> i64
     (cond
       ((equal kind "H2F") 1) ((equal kind "F2H") 2) ((equal kind "QA8") 3) ((equal kind "QA256") 4)
@@ -21,6 +21,7 @@
       ((equal kind "SSQD") 17) ((equal kind "ARSC") 18) ((equal kind "ROPE") 19) ((equal kind "SILU") 20)
       ((equal kind "F2H4") 21) ((equal kind "MAX") 22) ((equal kind "MIN") 23) ((equal kind "RELU") 24)
       ((equal kind "LOGF") 25) ((equal kind "LOG10") 26) ((equal kind "SQRT") 27) ((equal kind "EXPF") 28)
+      ((equal kind "QFIX") 29) ((equal kind "QFPS") 30) ((equal kind "QSUM") 31)
       (t -1)))
 
   ;; True when ASCII byte c is whitespace (space, LF, CR, or TAB).
@@ -345,7 +346,31 @@
     (let ((ws (read-u32s buf pos n (if (fx>= tag 24) 2 3) nil)))
       (if (fx< (car ws) 0) (bad-rec) (cons (car ws) (bytes-concat (list (rec-hdr tag 0 0) (cdr ws)))))))
 
-  ;; Dispatch one text record by KHV1 tag 1..28.
+  ;; Encode QFIX (29), a fixed quantization call: format, k, k input words, status, FPSR low and high word, output buffer.
+  (def- enc-qfix ((buf str) (pos i64) (n i64)) -> (pair i64 str)
+    (let* ((tq (next-tok buf pos n))
+           (tk (next-tok buf (cdr tq) n))
+           (q (if (fx>= (cdr tq) 0) (parse-dec (car tq)) -1))
+           (k (if (fx>= (cdr tk) 0) (parse-dec (car tk)) -1))
+           (blk (if (fx= q 1) 256 32)))
+      (if (or (fx< q 0) (fx> q 1) (fx<= k 0) (not (fx= (mod k blk) 0)) (fx> k 65536))
+        (bad-rec)
+        (let* ((ws (read-u32s buf (cdr tk) n (fx+ k 3) nil))
+               (out (if (fx< (car ws) 0) (bad-rec)
+                      (read-blobs buf (car ws) n 1 (fx* (fx/ k blk) (if (fx= q 1) 276 36)) nil))))
+          (if (fx< (car out) 0) (bad-rec)
+            (cons (car out) (bytes-concat (list (rec-hdr 29 q k) (cdr ws) (cdr out)))))))))
+
+  ;; Encode QFPS (30), the FPSR low byte of n quantization records, or QSUM (31), their number and two checksums.
+  (def- enc-qtab ((tag i64) (buf str) (pos i64) (n i64)) -> (pair i64 str)
+    (let* ((tc (next-tok buf pos n))
+           (cnt (if (fx>= (cdr tc) 0) (parse-dec (car tc)) -1)))
+      (if (or (fx<= cnt 0) (fx> cnt 65536))
+        (bad-rec)
+        (let ((r (if (fx= tag 30) (read-blobs buf (cdr tc) n 1 cnt nil) (read-u32s buf (cdr tc) n 2 nil))))
+          (if (fx< (car r) 0) (bad-rec) (cons (car r) (bytes-concat (list (rec-hdr tag 0 cnt) (cdr r)))))))))
+
+  ;; Dispatch one text record by KHV1 tag 1..31.
   (def- enc-one ((tag i64) (buf str) (pos i64) (n i64)) -> (pair i64 str)
     (cond
       ((or (fx= tag 1) (fx= tag 2)) (enc-h2f-f2h tag buf pos n))
@@ -367,6 +392,8 @@
       ((fx= tag 20) (enc-silu buf pos n))
       ((fx= tag 21) (enc-f2h4 buf pos n))
       ((and (fx>= tag 22) (fx<= tag 28)) (enc-cmp tag buf pos n))
+      ((fx= tag 29) (enc-qfix buf pos n))
+      ((or (fx= tag 30) (fx= tag 31)) (enc-qtab tag buf pos n))
       (t (bad-rec))))
 
   ;; Parse and encode all records from buf starting at pos; returns (cons count rev-chunks) or (cons -1 err).
@@ -417,7 +444,7 @@
   (def- rep-str ((s str) (n i64) (acc (list str))) -> str
     (if (fx<= n 0) (bytes-concat acc) (rep-str s (fx- n 1) (cons s acc))))
 
-  ;; Emit 19 single-fault malformed KHV1 binary files (every guard canary carries a complete valid
+  ;; Emit 23 single-fault malformed KHV1 binary files (every guard canary carries a complete valid
   ;; payload so removing its target guard fails cleanly rather than being masked by truncation,
   ;; including 32-bit size_t wrap payloads for Wasm32).
   ;; Returns (list (cons label (cons path exact-stderr))).
@@ -459,6 +486,14 @@
                          (cons (bytes-concat (list hdr1 (rec-hdr 1 0 0) (le32 65536) (le32 0))) e-mal1))
                    (cons "an invalid QA8 length (k=33, complete payload)"
                          (cons (bytes-concat (list hdr1 (rec-hdr 3 0 33) qa8-33-pay)) e-mal1))
+                   (cons "an invalid QFIX format (complete payload)"
+                         (cons (bytes-concat (list hdr1 (rec-hdr 29 2 32) (rep-str z1 176 nil))) e-mal1))
+                   (cons "a QFIX output one byte short"
+                         (cons (bytes-concat (list hdr1 (rec-hdr 29 0 32) (rep-str z1 175 nil))) e-mal1))
+                   (cons "a QFPS table one byte short"
+                         (cons (bytes-concat (list hdr1 (rec-hdr 30 0 3) (rep-str z1 2 nil))) e-mal1))
+                   (cons "a QSUM without its second checksum"
+                         (cons (bytes-concat (list hdr1 (rec-hdr 31 0 1) (rep-str z1 7 nil))) e-mal1))
                    (cons "an invalid DL28 m=17 (complete payload)"
                          (cons (bytes-concat (list hdr1 (rec-hdr 11 17 1) dl28-17-pay)) e-mal1))
                    (cons "an OOB DF16 width (n=34817, complete payload)"

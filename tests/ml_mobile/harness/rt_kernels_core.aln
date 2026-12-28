@@ -1,7 +1,8 @@
 ;;; tests/ml_mobile/harness/rt_kernels_core.aln -- Shared Pure-Alien KHV1 bit-exact kernel harness core
-;;; (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 10.2). Decodes and replays all 24 KHV1 binary record
+;;; (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 10.2). Decodes and replays all 31 KHV1 binary record
 ;;; tags across hosted x86-64, freestanding AArch64, and Wasm32. The header-only operations of ampk_math.h are called
-;;; directly: the "math" probe of mlm_c_probes.aln makes those static inline functions linkable.
+;;; directly: the "math" probe of mlm_c_probes.aln makes those static inline functions linkable. The
+;;; QFIX, QFPS and QSUM records hold the quantizers to the fixed results in kernels_bitexact/quant_golden.aln.
 
 (module rt_kernels_core
   (export kh-harness-run)
@@ -145,7 +146,77 @@
       (let ((g (ffi-read-u32 a (fx* i 4))) (w (ffi-read-u32 b (fx* i 4))))
         (if (fx= g w) (chk-u32-bufs a b tag idx (fx+ i 1) n nf) (report nf tag idx g w)))))
 
-  ;; Run QA8 (q256=0) or QA256 (q256=1); returns (new-pos . new-nfail), new-pos=-1 on malformed.
+  ;; Fill p[0..) with runs of words (width 4) or bytes (width 1), each a count and then a value; returns the end offset.
+  (def- fill-runs ((p int) (width i64) (runs (list i64)) (off i64)) -> i64 !ffi
+    (cond
+      ((null runs) off)
+      ((fx= (car runs) 0) (fill-runs p width (cdr (cdr runs)) off))
+      (t (let ((v (cadr runs)))
+           (if (fx= width 4) (ffi-write-i32 p off v) (ffi-write-u8 p off v))
+           (fill-runs p width (cons (fx- (car runs) 1) (cdr runs)) (fx+ off width))))))
+
+  ;; Quantization golden state, after the saved registers: records so far, two checksums, and from QFPS the offset of the
+  ;; FPSR table in the file and its length. A zero length means no QFPS came yet.
+  (def- gold ((bs KhBufs) (i i64)) -> i64 !ffi (ffi-read-u32 (KhBufs-regs bs) (fx+ (fe/bytes) (fx* i 4))))
+  (def- gold-set ((bs KhBufs) (i i64) (vs (list i64))) -> i64 !ffi
+    (if (null vs) 0
+      (progn (ffi-write-i32 (KhBufs-regs bs) (fx+ (fe/bytes) (fx* i 4)) (car vs)) (gold-set bs (fx+ i 1) (cdr vs)))))
+  (def- regs-bytes () -> i64 (fx+ (fe/bytes) 20))
+
+  ;; Add buf[i..n) to checksums a and p.
+  (def- digest-buf ((bs KhBufs) (buf int) (i i64) (n i64) (a i64) (p i64)) -> i64 !ffi
+    (if (fx>= i n) (gold-set bs 1 (list a p))
+      (let ((b (ffi-read-u8 buf i)))
+        (digest-buf bs buf (fx+ i 1) n (fxand (fx* (fxxor a b) 16777619) 4294967295)
+                    (fxmod (fx+ (fx* p 48271) (fx+ b 1)) 2147483647)))))
+
+  ;; One quantization call into a buffer prefilled with 165, against the status want-st, the nbytes at KhBufs-want and, on
+  ;; the AArch64 vector tiers, all 64 bits of the FPSR. Elsewhere want-fs stands in for the FPSR in the checksums. A
+  ;; negative want-fs is unknown.
+  (def- chk-quant ((tr int) (bs KhBufs) (q256 i64) (gx int) (k i64) (nbytes i64) (want-st i64) (want-fs i64)
+                   (tag str) (idx i64) (nf i64)) -> i64 !ffi
+    (let* ((got (KhBufs-got bs)) (obs (KhBufs-aux0 bs))
+           (_ (fill-runs got 1 (list (fx+ nbytes 64) 165) 0))
+           (_ (fe/reset))
+           (rc (x-quant tr q256 gx k got))
+           (_ (fe/observe obs 0))
+           (fs (if (and (fx= (fe/arch) 1) (>= want-fs 0) (not (= tr (x-find-tier "scalar")))) (ffi-read-u64 obs 8) want-fs))
+           (nf1 (guard-b-chk got nbytes (cat tag " wrote past output") idx 0 nf))
+           (nf2 (if (fx= rc want-st) nf1 (report nf1 (cat tag " status") idx (fxand rc 4294967295) want-st)))
+           (d (first-diff got (KhBufs-want bs) 0 nbytes))
+           (nf3 (if (fx< d nbytes)
+                  (report-byte nf2 tag idx d (ffi-read-u8 got d) (ffi-read-u8 (KhBufs-want bs) d))
+                  nf2))
+           (_ (fill-runs obs 4 (list 1 0 1 q256 1 k 1 (fxand rc 4294967295)) 0))
+           (_ (ffi-write-i64 obs 16 fs))
+           (_ (digest-buf bs obs 4 24 (gold bs 1) (gold bs 2)))
+           (_ (digest-buf bs got 0 nbytes (gold bs 1) (gold bs 2))))
+      (if (= fs want-fs) nf3 (report nf3 (cat tag " FPSR") idx (mod fs 4294967296) want-fs))))
+
+  ;; Run QFIX: k input words, the status, the FPSR and the whole output buffer.
+  (def- run-qfix ((buf int) (pos i64) (nlen i64) (tr int) (bs KhBufs) (idx i64) (k i64) (q256 i64) (nf i64)) -> (pair i64 i64) !ffi
+    (let* ((blk (if (fx= q256 1) 256 32)) (nbytes (fx* (fx/ k blk) (if (fx= q256 1) 276 36))) (e (fx+ pos (fx* k 4))))
+      (if (or (fx> q256 1) (fx= k 0) (not (fx= (fxmod k blk) 0)) (fx> k (k-max-f)) (fx< (fx- nlen e) (fx+ 12 nbytes)))
+        (cons -1 nf)
+        (let ((gx (ffi-ptr-add (KhBufs-xb bs) (fx* (fx- (k-max-f) k) 4))))
+          (x-memcpy gx (ffi-ptr-add buf pos) (fx* k 4))
+          (x-memcpy (KhBufs-want bs) (ffi-ptr-add buf (fx+ e 12)) nbytes)
+          (cons (fx+ e (fx+ 12 nbytes))
+                (chk-quant tr bs q256 gx k nbytes (ffi-read-u32 buf e)
+                           (+ (ffi-read-u32 buf (fx+ e 4)) (* 4294967296 (ffi-read-u32 buf (fx+ e 8)))) "QFIX" idx nf))))))
+
+  ;; Check QSUM: as many quantization records as the QFPS table and this record say, with these checksums.
+  (def- chk-qsum ((buf int) (pos i64) (bs KhBufs) (idx i64) (n i64) (nf i64)) -> i64 !ffi
+    (let ((a (ffi-read-u32 buf pos)) (p (ffi-read-u32 buf (fx+ pos 4))))
+      (cond
+        ((not (fx= (gold bs 0) n)) (report nf "QSUM record count" idx (gold bs 0) n))
+        ((not (fx= (gold bs 4) n)) (report nf "QSUM table length" idx (gold bs 4) n))
+        ((not (fx= (gold bs 1) a)) (report nf "QSUM checksum a" idx (gold bs 1) a))
+        ((not (fx= (gold bs 2) p)) (report nf "QSUM checksum p" idx (gold bs 2) p))
+        (t nf))))
+
+  ;; Run QA8 (q256=0) or QA256 (q256=1); returns (new-pos . new-nfail), new-pos=-1 on malformed. A refused record has no
+  ;; output bytes, so the scalar tier supplies them, and QSUM holds both tiers to the recorded ones.
   (def- run-qa ((buf int) (pos i64) (nlen i64) (tr int) (bs KhBufs) (idx i64) (k i64) (q256 i64) (nf i64)) -> (pair i64 i64) !ffi
     (let* ((blk (if (fx= q256 1) 256 32)) (bsz (if (fx= q256 1) 276 36))
            (xbytes (fx* k 4)))
@@ -160,21 +231,16 @@
                 (cons -1 nf)
                 (let* ((gx (ffi-ptr-add (KhBufs-xb bs) (fx* (fx- (k-max-f) k) 4)))
                        (_ (x-memcpy gx (ffi-ptr-add buf pos) xbytes))
-                       (p2 (if (fx= want-st 0) (progn (x-memcpy (KhBufs-want bs) (ffi-ptr-add buf p1) nbytes) (fx+ p1 nbytes)) p1))
-                       (_ (guard-b-fill (KhBufs-got bs) nbytes 0))
-                       (rc (x-quant tr q256 gx k (KhBufs-got bs)))
-                       (nf1 (guard-b-chk (KhBufs-got bs) nbytes (if (fx= q256 1) "QA256 wrote past output" "QA8 wrote past output") idx 0 nf))
-                       (nf2 (cond
-                              ((not (fx= rc want-st))
-                               (report nf1 (if (fx= q256 1) "QA256 status" "QA8 status") idx (fxand rc 4294967295) want-st))
-                              ((fx= rc 0)
-                               (let ((d (first-diff (KhBufs-got bs) (KhBufs-want bs) 0 nbytes)))
-                                 (if (fx< d nbytes)
-                                   (report-byte nf1 (if (fx= q256 1) "QA256" "QA8") idx d
-                                                (ffi-read-u8 (KhBufs-got bs) d) (ffi-read-u8 (KhBufs-want bs) d))
-                                   nf1)))
-                              (t nf1))))
-                  (cons p2 nf2)))))))))
+                       (n (gold bs 0))
+                       (want-fs (if (fx< n (gold bs 4)) (ffi-read-u8 buf (fx+ (gold bs 3) n)) -1))
+                       (_ (gold-set bs 0 (list (fx+ n 1))))
+                       (p2 (if (fx= want-st 0)
+                             (progn (x-memcpy (KhBufs-want bs) (ffi-ptr-add buf p1) nbytes) (fx+ p1 nbytes))
+                             (progn (fill-runs (KhBufs-want bs) 1 (list nbytes 165) 0)
+                                    (x-quant (x-find-tier "scalar") q256 gx k (KhBufs-want bs))
+                                    p1))))
+                  (cons p2 (chk-quant tr bs q256 gx k nbytes want-st want-fs
+                                      (if (fx= q256 1) "QA256" "QA8") idx nf))))))))))
 
   ;; Split Layout-0 K-quant superblocks into Layout-3 (wq3, wh3).
   (def- split-k-l3 ((gw int) (wq3 int) (wh3 int) (q6 bool) (s i64) (nb i64)) -> i64 !ffi
@@ -468,6 +534,12 @@
                              (t (x-math-exp a))))
                     (nm (cond ((fx= tag 25) "LOGF") ((fx= tag 26) "LOG10") ((fx= tag 27) "SQRT") (t "EXPF"))))
                (cons (fx+ p 8) (if (fx= g w) nf (report nf nm idx g w))))))
+          ((fx= tag 29) (run-qfix buf p nlen tr bs idx n aux nf))
+          ((fx= tag 30)
+           (if (or (not (fx= aux 0)) (fx= n 0) (fx< (fx- nlen p) n)) (cons -1 nf)
+             (progn (gold-set bs 0 (list 0 2166136261 1 p n)) (cons (fx+ p n) nf))))
+          ((fx= tag 31)
+           (if (or (not (fx= aux 0)) (fx< (fx- nlen p) 8)) (cons -1 nf) (cons (fx+ p 8) (chk-qsum buf p bs idx n nf))))
           (t (cons -1 nf))))))
 
   ;; Replay all KHV1 records from pos..nlen; returns #(rec-count malformed-flag nfail).
@@ -491,7 +563,7 @@
   ;; Release all 10 individually allocated C-facing scratch buffers in reverse acquisition order.
   (def- release-scratch ((free-fn (fn (int i64) i64 !ffi)) (aux0 int) (aux1 int) (out-f int) (wq3 int) (wh3 int)
                          (ws2 int) (got int) (want int) (ap int) (is32 bool) (regs int)) -> i64 !ffi
-    (if (not (= regs 0)) (funcall free-fn regs (fe/bytes)) 0)
+    (if (not (= regs 0)) (funcall free-fn regs (regs-bytes)) 0)
     (if (not (= ap 0)) (funcall free-fn ap (ap-bytes is32)) 0)
     (if (not (= want 0)) (funcall free-fn want (k-a-sz)) 0)
     (if (not (= got 0)) (funcall free-fn got (k-got-sz)) 0)
@@ -516,7 +588,7 @@
     (let* ((aux0 (funcall alloc-fn 1024)) (aux1 (funcall alloc-fn 1024)) (out-f (funcall alloc-fn 8320))
            (wq3 (funcall alloc-fn 49152)) (wh3 (funcall alloc-fn 4608)) (ws2 (funcall alloc-fn 512))
            (got (funcall alloc-fn (k-got-sz))) (want (funcall alloc-fn (k-a-sz)))
-           (ap (funcall alloc-fn (ap-bytes is32))) (regs (funcall alloc-fn (fe/bytes))))
+           (ap (funcall alloc-fn (ap-bytes is32))) (regs (funcall alloc-fn (regs-bytes))))
       (if (or (= aux0 0) (= aux1 0) (= out-f 0) (= wq3 0) (= wh3 0) (= ws2 0)
               (= got 0) (= want 0) (= ap 0) (= regs 0))
         (progn
@@ -562,7 +634,7 @@
                             (if (fx= (x-quant tr 1 (KhBufs-xb bs) 257 (KhBufs-got bs)) 1)
                               nf0
                               (report nf0 "QA256 k = 257 status" 0 0 1)))
-                          (res (records-loop buf 8 nlen tr bs 0 nf1))
+                          (res (progn (gold-set bs 0 (list 0 0 0 0 0)) (records-loop buf 8 nlen tr bs 0 nf1)))
                           (_ (fe/leave regs))
                           (c0 (ffi-read-u64 regs 0)) (s0 (ffi-read-u64 regs 8))
                           (c1 (ffi-read-u64 regs 16)) (s1 (ffi-read-u64 regs 24))
