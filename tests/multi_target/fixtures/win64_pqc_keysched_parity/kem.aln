@@ -1,0 +1,298 @@
+;;; ML-KEM polynomial and KEM leaf parity, opposite the verdict suites.
+;;; Expected scalars come from FIPS 203 formulas evaluated in Python, not from Alien output.
+;;; Covered exports: crypto_mlkem (ct-diff-mask, ct-select-bytes,
+;;;   mlkem512-keygen-seed, mlkem512-keygen-internal, mlkem512-check-ek,
+;;;   mlkem512-encaps-internal, mlkem512-decaps, mlkem512-decaps-seed,
+;;;   mlkem512-expand-ek, mlkem512-expand-dk, mlkem768-keygen-seed,
+;;;   mlkem768-expand-seed, mlkem768-check-ek, mlkem768-encaps-internal,
+;;;   mlkem768-decaps, mlkem1024-keygen-seed, mlkem1024-check-ek,
+;;;   mlkem1024-encaps-internal, mlkem1024-decaps, kemkeys-ek, kemkeys-dk,
+;;;   kemenc-ct, kemenc-ss), crypto_mlkem_ntt (mlkem-q, montgomery-reduce,
+;;;   barrett-reduce, fqmul, zeta, compress-d, decompress-d, poly-ntt,
+;;;   poly-invntt, poly-basemul, poly-freeze, poly-byte-encode,
+;;;   poly-byte-decode, poly-byte-decode-12, count-ge-q, poly-sample-cbd,
+;;;   poly-sample-ntt), crypto_sha3 (sha3-224, sha3-256, sha3-384, sha3-512,
+;;;   SHAKE128 XOF shake128, SHAKE256 XOF shake256, SHAKE256 XOF alias shake256-xof).
+;;; Omitted exports: crypto_mlkem (mlkem768-keygen-internal,
+;;;   mlkem768-decaps-seed, mlkem768-expand-ek, mlkem768-expand-dk,
+;;;   mlkem1024-keygen-internal, mlkem1024-expand-seed, mlkem1024-decaps-seed,
+;;;   mlkem1024-expand-ek, mlkem1024-expand-dk, mlkem512-expand-seed,
+;;;   mlkem-encaps-expanded, mlkem-decaps-expanded, EncapsKey/DecapsKey
+;;;   expanders as a pair, x25519-mlkem768 and ssh-mlkem768x25519 hybrids),
+;;;   crypto_mlkem_ntt (ntt-at, invntt-at, basemul-acc-at, add-at, sub-at,
+;;;   tomont-at, reduce-at, freeze-at, compress-at, decompress-at,
+;;;   byte-encode, byte-decode, byte-decode-12-checked, sample-ntt-at,
+;;;   sample-ntt-x4-at, sample-cbd-at, poly-zero, poly-add, poly-sub,
+;;;   poly-tomont, poly-reduce, poly-compress, poly-decompress),
+;;;   crypto_sha3 (shake128-absorb, shake256-absorb, xof streaming, shake-x4).
+(import crypto_mlkem :as k)
+(import crypto_mlkem_ntt :as n)
+(import crypto_sha3 :as s3)
+(import result :as r)
+(import w :as w)
+
+;; Normalize an expected runtime error to a comparable value.
+(def- attempted ((f (fn () any))) -> any !try
+  (let ((v (xa-try f))) (if (eq (at v 0) 'ok) (at v 1) (r/Err (str (at v 1))))))
+
+;; Build a 256-lane polynomial with lanes set by vals, zero elsewhere.
+(def- poly ((vals (list (pair i64 i64)))) -> !i64-vec
+  (put-poly (i64-vec-make 256 0) vals))
+
+;; Insert each (lane value) pair of vals into v; vals is lane-ordered.
+(def- put-poly ((v !i64-vec) (vals (list (pair i64 i64)))) -> !i64-vec
+  (if (null vals) v
+    (put-poly (put v (car (car vals)) (cdr (car vals))) (cdr vals))))
+
+;; Number of nonzero lanes.
+(def- nz ((v i64-vec) (i i64) (acc i64)) -> i64
+  (cond ((fx= i 256) acc)
+    ((fx= (i64-vec-ref v i) 0) (nz v (fx+ i 1) acc))
+    (t (nz v (fx+ i 1) (fx+ acc 1)))))
+
+;; True when every lane outside vals is zero and each listed lane matches.
+(def- eq-poly ((v i64-vec) (want (list (pair i64 i64)))) -> bool
+  (and (fx= (i64-vec-len v) 256) (eq-scan v want 0)))
+
+;; Scan lanes in order, matching want entries on their lanes and requiring
+;; every other lane to be zero.
+(def- eq-scan ((v i64-vec) (want (list (pair i64 i64))) (i i64)) -> bool
+  (cond ((fx= i 256) t)
+    ((and (pairp want) (fx= (car (car want)) i))
+     (and (fx= (i64-vec-ref v i) (cdr (car want)))
+          (eq-scan v (cdr want) (fx+ i 1))))
+    (t (and (fx= (i64-vec-ref v i) 0) (eq-scan v want (fx+ i 1))))))
+
+;; True when all lanes lie in [-bnd, bnd].
+(def- bounded? ((v i64-vec) (i i64) (bnd i64)) -> bool
+  (or (fx= i 256) (and (fx<= (if (fx< (i64-vec-ref v i) 0) (fx- 0 (i64-vec-ref v i)) (i64-vec-ref v i)) bnd)
+                       (bounded? v (fx+ i 1) bnd))))
+
+;; Flip the lowest bit of byte i.
+(def- flip ((s str) (i i64)) -> str (w/flip s i))
+
+;; Little-endian 16-bit encoding of every decoded lane for hashing; each lane fits in 16 bits.
+(def- dec-bytes ((v i64-vec) (i i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i (len v)) sb
+    (dec-bytes v (fx+ i 1) (strbuf-push-u16! sb (i64-vec-ref v i)))))
+
+;; Scalar reductions and twiddles against the FIPS 203 formulas.
+(def- scalars () -> str
+  (cat (w/check "mlkem q" (n/mlkem-q) 3329)
+    (w/check "montgomery zero" (n/montgomery-reduce 0) 0)
+    (w/check "montgomery one" (n/montgomery-reduce 1) 169)
+    (w/check "montgomery neg one" (n/montgomery-reduce -1) -169)
+    (w/check "montgomery q" (n/montgomery-reduce 3329) 0)
+    (w/check "montgomery 2q" (n/montgomery-reduce 6658) 0)
+    (w/check "montgomery 100000" (n/montgomery-reduce 100000) -1333)
+    (w/check "montgomery 32767" (n/montgomery-reduce 32767) 1496)
+    (w/check "barrett 1664" (n/barrett-reduce 1664) 1664)
+    (w/check "barrett 1665" (n/barrett-reduce 1665) -1664)
+    (w/check "barrett 3328" (n/barrett-reduce 3328) -1)
+    (w/check "barrett 32767" (n/barrett-reduce 32767) -523)
+    (w/check "barrett neg one" (n/barrett-reduce -1) -1)
+    (w/check "fqmul 2 3" (n/fqmul 2 3) 1014)
+    (w/check "zeta 0" (n/zeta 0) -1044)
+    (w/check "zeta 1" (n/zeta 1) -758)
+    (w/check "zeta 2" (n/zeta 2) -359)
+    (w/check "zeta 127" (n/zeta 127) 1628)
+    (w/check "zeta out of range" (n/zeta 128) 0)
+    (w/check "zeta negative" (n/zeta -1) 0)
+    (w/check "compress d1 zero" (n/compress-d 0 1) 0)
+    (w/check "compress d1 mid" (n/compress-d 1664 1) 1)
+    (w/check "compress d4 mid" (n/compress-d 1664 4) 8)
+    (w/check "compress d10 mid" (n/compress-d 1664 10) 512)
+    (w/check "compress d11 mid" (n/compress-d 1664 11) 1024)
+    (w/check "compress d10 zero" (n/compress-d 0 10) 0)
+    (w/check "compress d10 max" (n/compress-d 3328 10) 0)
+    (w/check "decompress d10 zero" (n/decompress-d 0 10) 0)
+    (w/check "decompress d10 one" (n/decompress-d 1 10) 3)
+    (w/check "decompress d10 max" (n/decompress-d 1023 10) 3326)
+    (w/check "decompress d1 one" (n/decompress-d 1 1) 1665)))
+
+;; Sparse polynomial products check the NTT against negacyclic schoolbook values.
+(def- ntt-products () -> str
+  (let* (((ha i64-vec) (n/poly-ntt (poly (list (cons 0 1)))))
+         ((hb i64-vec) (n/poly-ntt (poly (list (cons 0 1)))))
+         ((back i64-vec) (n/poly-freeze (n/poly-invntt (n/poly-basemul ha hb))))
+         ((hx i64-vec) (n/poly-ntt (poly (list (cons 1 1)))))
+         ((hx2 i64-vec) (n/poly-ntt (poly (list (cons 1 1)))))
+         ((x2 i64-vec) (n/poly-freeze (n/poly-invntt (n/poly-basemul hx hx2)))))
+    (cat (w/check "one times one nonzero" (nz back 0 0) 1)
+      (w/holds "one squared lane" (fx= (i64-vec-ref back 0) 1) (i64-vec-ref back 0))
+      (w/holds "x squared lane" (eq-poly x2 (list (cons 2 1))) t))))
+
+;; Byte coding, modulus counting and checked decode against the FIPS bit packing.
+(def- byte-coding () -> str
+  (let* ((p (poly (list (cons 0 3328) (cons 1 1) (cons 2 0) (cons 255 1665))))
+         (e12 (n/poly-byte-encode p 12))
+         (d12 (w/ints (n/poly-byte-decode e12 12)))
+         (e4 (n/poly-byte-encode (poly (list (cons 0 15) (cons 1 8))) 4))
+         (bad (w/unhex "010d00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")))
+    (cat (w/check "byte encode d12 length" (len e12) 384)
+      (w/check "byte decode d12 lane 0" (car d12) 3328)
+      (w/check "byte decode d12 lane 1" (car (cdr d12)) 1)
+      (w/check "byte decode d12 lane 2" (car (cdr (cdr d12))) 0)
+      (w/check "byte decode d12 lane 255" (i64-vec-ref (n/poly-byte-decode e12 12) 255) 1665)
+      (w/check "byte decode d12 lanes" (len d12) 256)
+      (w/check "byte encode d12 bytes" (w/hex e12)
+        (cat "001d000000000000000000000000000000000000000000000000000000000000"
+          "0000000000000000000000000000000000000000000000000000000000000000"
+          "0000000000000000000000000000000000000000000000000000000000000000"
+          "0000000000000000000000000000000000000000000000000000000000000000"
+          "0000000000000000000000000000000000000000000000000000000000000000"
+          "0000000000000000000000000000000000000000000000000000000000000000"
+          "0000000000000000000000000000000000000000000000000000000000000000"
+          "0000000000000000000000000000000000000000000000000000000000000000"
+          "0000000000000000000000000000000000000000000000000000000000000000"
+          "0000000000000000000000000000000000000000000000000000000000000000"
+          "0000000000000000000000000000000000000000000000000000000000000000"
+          "0000000000000000000000000000000000000000000000000000000000001068"))
+      (w/check "byte encode d4 length" (len e4) 128)
+      (w/check "byte encode d4 head" (w/hex (sub e4 0 4)) "8f000000")
+      (w/check "byte encode d4 tail" (w/hex (sub e4 124 128)) "00000000")
+      (w/check "count ge q zero" (n/count-ge-q (n/poly-byte-decode e12 12) 0 256) 0)
+      (w/check "count ge q one" (n/count-ge-q (n/poly-byte-decode bad 12) 0 256) 1)
+      (w/check "checked decode pass length" (len (w/must "checked pass" (n/poly-byte-decode-12 e12))) 256)
+      (w/check "checked decode lane 0" (i64-vec-ref (w/must "checked pass" (n/poly-byte-decode-12 e12)) 0) 3328)
+      (w/check "checked decode lane 1" (i64-vec-ref (w/must "checked pass" (n/poly-byte-decode-12 e12)) 1) 1)
+      (w/check "checked decode lane 2" (i64-vec-ref (w/must "checked pass" (n/poly-byte-decode-12 e12)) 2) 0)
+      (w/check "checked decode lane 255" (i64-vec-ref (w/must "checked pass" (n/poly-byte-decode-12 e12)) 255) 1665)
+      (w/check "checked decode re-encode" (w/hex (n/poly-byte-encode (w/must "checked pass" (n/poly-byte-decode-12 e12)) 12)) (w/hex e12))
+      (w/check "checked decode hash" (w/hex (s3/sha3-256 e12)) "c2bef340d91bc696f2b4d426c2067cf0250804204fb0a2da823087265aed7226")
+      (w/check "checked decode lane hash" (w/hex (s3/sha3-256 (strbuf-to-str (dec-bytes (w/must "checked pass" (n/poly-byte-decode-12 e12)) 0 (strbuf-new 512))))) "8e2d3c4b7458c50022d5e4dd76d58a82fef79db66bda4e06194ea0ad55379efd")
+      (w/check "checked decode modulus" (n/poly-byte-decode-12 bad) (r/Err "mlkem: encapsulation key coefficient >= q (modulus check failed)"))
+      (w/check "checked decode short" (n/poly-byte-decode-12 "ab") (r/Err "mlkem: ByteDecode_12 input too short")))))
+
+;; CBD sampling is bounded; the zero buffer gives the exact zero polynomial.
+(def- sampling () -> str
+  (let* (((z2 i64-vec) (n/poly-sample-cbd (w/rep 0 128) 2))
+         ((z3 i64-vec) (n/poly-sample-cbd (w/rep 0 192) 3))
+         ((p2 i64-vec) (n/poly-sample-cbd (w/pat 128 7) 2))
+         ((p3 i64-vec) (n/poly-sample-cbd (w/pat 192 8) 3))
+         (s1 (n/poly-sample-ntt (w/pat 34 3)))
+         (s2 (n/poly-sample-ntt (w/pat 34 3))))
+    (cat (w/check "cbd zero eta2" (nz z2 0 0) 0)
+      (w/check "cbd zero eta3" (nz z3 0 0) 0)
+      (w/check "cbd eta2 lane 0" (i64-vec-ref p2 0) 1)
+      (w/check "cbd eta2 lane 1" (i64-vec-ref p2 1) 0)
+      (w/check "cbd eta2 lane 2" (i64-vec-ref p2 2) -1)
+      (w/check "cbd eta2 lane 255" (i64-vec-ref p2 255) -1)
+      (w/check "cbd eta3 lane 0" (i64-vec-ref p3 0) -1)
+      (w/check "cbd eta3 lane 2" (i64-vec-ref p3 2) -1)
+      (w/check "cbd eta3 lane 255" (i64-vec-ref p3 255) -2)
+      (w/holds "cbd eta2 bounded" (bounded? p2 0 2) t)
+      (w/holds "cbd eta3 bounded" (bounded? p3 0 3) t)
+      (w/check "cbd short buffer" (nz (n/poly-sample-cbd "ab" 2) 0 0) 0)
+      (w/check "sample ntt lane 0" (i64-vec-ref s1 0) 123)
+      (w/check "sample ntt lane 1" (i64-vec-ref s1 1) 1798)
+      (w/check "sample ntt lane 2" (i64-vec-ref s1 2) 822)
+      (w/check "sample ntt lane 255" (i64-vec-ref s1 255) 999)
+      (w/holds "sample ntt deterministic" (fx= (i64-vec-ref s1 0) (i64-vec-ref s2 0)) (i64-vec-ref s1 0))
+      (w/check "sample ntt lane bound" (n/count-ge-q s1 0 256) 0))))
+
+;; ct helpers and seed validation carry exact refusal codes.
+(def- ct-helpers () -> str !try
+  (cat (w/check "diff equal" (k/ct-diff-mask "ab" "ab") 0)
+    (w/check "diff differ" (k/ct-diff-mask "ab" "ac") -1)
+    (w/check "diff length" (k/ct-diff-mask "ab" "a") -1)
+    (w/check "select zero mask" (k/ct-select-bytes 0 "ab" "cd") "cd")
+    (w/check "select all ones" (k/ct-select-bytes -1 "ab" "cd") "ab")
+    (w/check "select length mismatch" (attempted (lambda () -> any (k/ct-select-bytes 0 "ab" "a"))) (r/Err "mlkem: ct-select-bytes length mismatch"))
+    (w/check "decaps seed 63" (k/mlkem512-decaps-seed (w/rep 0 63) (w/rep 0 768)) (r/Err "mlkem: seed must be 64 bytes (d || z)"))
+    (w/check "decaps seed 65" (k/mlkem512-decaps-seed (w/rep 0 65) (w/rep 0 768)) (r/Err "mlkem: seed must be 64 bytes (d || z)"))
+    (w/check "seed 63" (k/mlkem512-keygen-seed (w/rep 0 63)) (r/Err "mlkem: seed must be 64 bytes (d || z)"))
+    (w/check "seed 65" (k/mlkem512-keygen-seed (w/rep 0 65)) (r/Err "mlkem: seed must be 64 bytes (d || z)"))
+    (w/check "d short" (k/mlkem512-keygen-internal (w/rep 0 31) (w/rep 0 32)) (r/Err "mlkem: d and z must be 32 bytes each"))
+    (w/check "z long" (k/mlkem512-keygen-internal (w/rep 0 32) (w/rep 0 33)) (r/Err "mlkem: d and z must be 32 bytes each"))))
+
+;; Full KEM round trip at ML-KEM-512, with tamper and length edges.
+(def- kem-roundtrip () -> str
+  (let* ((seed (w/pat 64 11))
+         (kp (w/must "kem keygen" (k/mlkem512-keygen-seed seed)))
+         (ek (k/kemkeys-ek kp))
+         (dk (k/kemkeys-dk kp))
+         (m (w/pat 32 5))
+         (enc (w/must "kem encaps" (k/mlkem512-encaps-internal ek m)))
+         (ct (k/kemenc-ct enc))
+         (ss (k/kemenc-ss enc))
+         (ss2 (w/must "kem decaps" (k/mlkem512-decaps dk ct)))
+         (ss3 (w/must "kem decaps seed" (k/mlkem512-decaps-seed seed ct)))
+         (ek799 (w/rep 0 799))
+         (ekbad (cat (bytes-byte 1) (bytes-byte 13) (sub ek 2 (len ek))))
+         (hbad (s3/sha3-256 ekbad))
+         (dk-s (cat (bytes-byte 1) (bytes-byte 13) (sub dk 2 (len dk))))
+         (dk-ek (cat (sub dk 0 768) ekbad hbad (sub dk 1600 1632))))
+    (cat (w/check "ek length 512" (len ek) 800)
+      (w/check "dk length 512" (len dk) 1632)
+      (w/check "ct length 512" (len ct) 768)
+      (w/check "ss length" (len ss) 32)
+      (w/check "ek hash 512" (w/hex (s3/sha3-256 ek)) "52d692fb5fb726599757e3b02c7caa2dbe70df2cd191874c0b00a4e9b472cf04")
+      (w/check "dk hash 512" (w/hex (s3/sha3-256 dk)) "1eb68f2b91490cf99acaa162bd87a62d50adbaf85a6ee1e93ea3d3188cb190f7")
+      (w/check "ct hash 512" (w/hex (s3/sha3-256 ct)) "e818d14f704c0537aa046fd5c7123f07ec9dd471969cd5385784ed0d3a59c33e")
+      (w/check "ss bytes 512" (w/hex ss) "87919bfdd64bcbd41a5d03b061aae35531b0de1d29e28417892b44f1df883dc9")
+      (w/check "ss hash 512" (w/hex (s3/sha3-256 ss)) "e03823720a6ab5498f99409f28eb40dcf0a1fb5c71cfcccd0876cc824c5ae075")
+      (w/check "roundtrip" ss2 ss)
+      (w/check "roundtrip seed" ss3 ss)
+      (w/check "tampered reject bytes" (w/hex (w/must "tamper decaps" (k/mlkem512-decaps dk (flip ct 0)))) "0d007f10b4e0c1baebe3125852865d9e43b0f3aa8b2f35086d2e63b18fd04ffe")
+      (w/check "tampered reject 100 bytes" (w/hex (w/must "tamper2" (k/mlkem512-decaps dk (flip ct 100)))) "92cf7f18d6f6d310435d7b76c525a7e09bda19077ac8507c13a9bab0ea20f6c7")
+      (w/check "check ek valid" (k/mlkem512-check-ek ek) t)
+      (w/check "check ek 799" (k/mlkem512-check-ek ek799) nil)
+      (w/check "check ek 801" (k/mlkem512-check-ek (cat ek "a")) nil)
+      (w/check "check ek modulus" (k/mlkem512-check-ek ekbad) nil)
+      (w/check "expand ek short" (k/mlkem512-expand-ek ek799) (r/Err "mlkem: encapsulation key has the wrong length"))
+      (w/check "expand ek modulus" (k/mlkem512-expand-ek ekbad) (r/Err "mlkem: encapsulation key coefficient >= q (modulus check failed)"))
+      (w/check "encaps m short" (k/mlkem512-encaps-internal ek (w/rep 0 31)) (r/Err "mlkem: message m must be 32 bytes"))
+      (w/check "encaps m long" (k/mlkem512-encaps-internal ek (w/rep 0 33)) (r/Err "mlkem: message m must be 32 bytes"))
+      (w/check "decaps ct short" (k/mlkem512-decaps dk (w/rep 0 767)) (r/Err "mlkem: ciphertext has the wrong length"))
+      (w/check "decaps ct long" (k/mlkem512-decaps dk (w/rep 0 769)) (r/Err "mlkem: ciphertext has the wrong length"))
+      (w/check "expand dk short" (k/mlkem512-expand-dk (w/rep 0 1631)) (r/Err "mlkem: decapsulation key has the wrong length"))
+      (w/check "expand dk hash" (k/mlkem512-expand-dk (flip dk 1568)) (r/Err "mlkem: decapsulation key hash check failed"))
+      (w/check "expand dk s coeff" (k/mlkem512-expand-dk dk-s) (r/Err "mlkem: decapsulation key s coefficient >= q (modulus check failed)"))
+      (w/check "expand dk ek coeff" (k/mlkem512-expand-dk dk-ek) (r/Err "mlkem: decapsulation key embedded ek coefficient >= q (modulus check failed)")))))
+
+;; Length sheets for 768 and 1024 plus one full round trip each.
+(def- kem-levels () -> str
+  (let* ((a (w/must "768 keygen" (k/mlkem768-keygen-seed (w/pat 64 13))))
+         (b (w/must "1024 keygen" (k/mlkem1024-keygen-seed (w/pat 64 17))))
+         (ea (w/must "768 encaps" (k/mlkem768-encaps-internal (k/kemkeys-ek a) (w/pat 32 3))))
+         (eb (w/must "1024 encaps" (k/mlkem1024-encaps-internal (k/kemkeys-ek b) (w/pat 32 3)))))
+    (cat (w/check "768 ek" (len (k/kemkeys-ek a)) 1184)
+      (w/check "768 dk" (len (k/kemkeys-dk a)) 2400)
+      (w/check "768 ct" (len (k/kemenc-ct ea)) 1088)
+      (w/check "768 ek hash" (w/hex (s3/sha3-256 (k/kemkeys-ek a))) "033acc30128a564ebbb8872fe206e7cbf2e343d7c2c18095ccffef3b91151c10")
+      (w/check "768 dk hash" (w/hex (s3/sha3-256 (k/kemkeys-dk a))) "be36bb530249a1efb02f4afa082a8be660b4d259536999dcdf2bab93344c90fb")
+      (w/check "768 ct hash" (w/hex (s3/sha3-256 (k/kemenc-ct ea))) "9e20fdc625ea591a8c08102857261436f5a1464796aa45c049e2accb249093f7")
+      (w/check "768 ss bytes" (w/hex (k/kemenc-ss ea)) "8b9b20903ca7c70f067bbb0c4412d41e21868d4b6fe1adf7892bba4ac456367d")
+      (w/check "768 roundtrip" (w/must "768 decaps" (k/mlkem768-decaps (k/kemkeys-dk a) (k/kemenc-ct ea))) (k/kemenc-ss ea))
+      (w/check "1024 ek" (len (k/kemkeys-ek b)) 1568)
+      (w/check "1024 dk" (len (k/kemkeys-dk b)) 3168)
+      (w/check "1024 ct" (len (k/kemenc-ct eb)) 1568)
+      (w/check "1024 ek hash" (w/hex (s3/sha3-256 (k/kemkeys-ek b))) "aa60f24234eacef879e277a209d3d610597a8d8c39ad715de1fe15eb78ccc943")
+      (w/check "1024 dk hash" (w/hex (s3/sha3-256 (k/kemkeys-dk b))) "3ea2aed170a939c677ba085869b8a85f7dcb0f05be6ec39c78d444bded3d46c0")
+      (w/check "1024 ct hash" (w/hex (s3/sha3-256 (k/kemenc-ct eb))) "7cdd04aa6c76d9ea634af9c6d9afc30aa70e4610919cac3da0ae82eb6dcf08fd")
+      (w/check "1024 ss bytes" (w/hex (k/kemenc-ss eb)) "dae46c7a8d9a3b42bca1ab2855ca1990ceb7e55170b7496a4c1a9879c7dc9980")
+      (w/check "1024 roundtrip" (w/must "1024 decaps" (k/mlkem1024-decaps (k/kemkeys-dk b) (k/kemenc-ct eb))) (k/kemenc-ss eb))
+      (w/check "768 check ek short" (k/mlkem768-check-ek (w/rep 0 1183)) nil)
+      (w/check "1024 check ek long" (k/mlkem1024-check-ek (w/rep 0 1569)) nil)
+      (w/check "expand seed len" (len (w/must "expand seed" (k/mlkem768-expand-seed (w/pat 64 13)))) 2400)
+      (w/check "expand seed dk bytes" (w/must "expand seed" (k/mlkem768-expand-seed (w/pat 64 13))) (k/kemkeys-dk a))
+      (w/check "expand seed dk hash" (w/hex (s3/sha3-256 (w/must "expand seed" (k/mlkem768-expand-seed (w/pat 64 13))))) "be36bb530249a1efb02f4afa082a8be660b4d259536999dcdf2bab93344c90fb"))))
+
+;; SHA-3 anchors used by the KEM; NIST examples with an independent hex oracle.
+(def- shake-anchors () -> str
+  (cat (w/check "sha3-256 empty" (w/hex (s3/sha3-256 "")) "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a")
+    (w/check "sha3-256 abc" (w/hex (s3/sha3-256 "abc")) "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532")
+    (w/check "sha3-224 abc" (w/hex (s3/sha3-224 "abc")) "e642824c3f8cf24ad09234ee7d3c766fc9a3a5168d0c94ad73b46fdf")
+    (w/check "sha3-384 empty" (w/hex (s3/sha3-384 "")) "0c63a75b845e4f7d01107d852e4c2485c51a50aaaa94fc61995e71bbee983a2ac3713831264adb47fb6bd1e058d5f004")
+    (w/check "sha3-384 abc" (w/hex (s3/sha3-384 "abc")) "ec01498288516fc926459f58e2c6ad8df9b473cb0fc08c2596da7cf0e49be4b298d88cea927ac7f539f1edf228376d25")
+    (w/check "sha3-512 empty" (w/hex (s3/sha3-512 "")) "a69f73cca23a9ac5c8b567dc185a756e97c982164fe25859e0d1dcc1475c80a615b2123af1f5f94c11e3e9402c3ac558f500199d95b6d3e301758586281dcd26")
+    (w/check "sha3-512 abc" (w/hex (s3/sha3-512 "abc")) "b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d2712e10e116e9192af3c91a7ec57647e3934057340b4cf408d5a56592f8274eec53f0")
+    (w/check "sha3-512 len" (len (s3/sha3-512 "abc")) 64)
+    (w/check "shake128 empty" (w/hex (s3/shake128 "" 8)) "7f9c2ba4e88f827d")
+    (w/check "shake256 abc 8" (w/hex (s3/shake256 "abc" 8)) "483366601360a877")
+    (w/check "shake256 xof alias" (w/hex (s3/shake256-xof "abc" 8)) "483366601360a877")
+    (w/check "shake zero outlen" (s3/shake256 "abc" 0) "")))
+
+(def xa-cli-main () -> i64 (!io !exec !try)
+  (w/finish (cat (scalars) (ntt-products) (byte-coding) (sampling) (ct-helpers) (kem-roundtrip) (kem-levels) (shake-anchors))))

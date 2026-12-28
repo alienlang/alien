@@ -1,0 +1,65 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Direct leaf-API parity for ML-KEM, ML-DSA, TLS 1.3 and QUIC key schedules, and ASN.1 DER.
+;;; Independent references evaluate FIPS 203/204 formulas, RFC 5869 vectors and X.690 encodings.
+;;; Existing suites run top-level suites as verdicts; these fixtures check the exact leaf values listed in each fixture header.
+;;; The landed harness enforces the exact Windows DLL allowlist, a private Wine prefix, fail-closed skips,
+;;; bounded commands and signal-safe cleanup. Linux -O1/-O2 and Win64 -O1/-O2 must print identical bytes.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_pqc_keysched_parity_test.aln [--no-skip]
+;;; Fixtures live in tests/multi_target/fixtures/win64_pqc_keysched_parity; library sources remain unchanged.
+;;; Covered suites: crypto_mlkem (keygen/encaps/decaps, expand-ek/dk, modulus checks),
+;;;   crypto_mlkem_ntt (reductions, NTT product, byte coding, CBD, SampleNTT),
+;;;   crypto_mldsa (ExpandS, SampleInBall, keygen/sign/verify, context),
+;;;   crypto_mldsa_ntt (high/low bits, decompose, norm, pack, hint),
+;;;   crypto_slhdsa (SHA2 parameter sheets), crypto_sha3 (SHA3-224/256/384/512,
+;;;   SHAKE128/SHAKE256 XOF, streaming squeeze), acr_quic (Initial secrets/keys),
+;;;   acr_quic_crypto (packet keys, ku, HP, AEAD), acr_tls_crypto (HKDF,
+;;;   label namespace, HS/app chains, Finished), asn1 (DER decode/encode,
+;;;   opts limits, INTEGER, OID, PEM) and base64.
+;;; Omitted suites (see fixture headers): KEM hybrids and expanded-key pair,
+;;;   ML-DSA expanded sign/verify, SLH-DSA signing, XOF streaming beyond two
+;;;   blocks, QUIC packet protect/unprotect and slot-key variants, TLS handshake
+;;;   codecs, ASN.1 SPKI/X.509 and primitive/constructed builders.
+
+(import mt_test_helpers :only (tally3-check))
+(import win64_parity_harness :as h)
+
+;; Four small programs keep compilation bounded even with one compiler at ALIEN_MT_JOBS=4.
+(def- programs () -> (list str) (list "mldsa" "kem" "keysched" "der"))
+
+;; The suite owns its fixture directory; library sources remain unchanged.
+(def- fixtures () -> str "tests/multi_target/fixtures/win64_pqc_keysched_parity")
+
+;; Each run has a unique output base and the harness's process-group and deadline supervision.
+(def- jobs ((env h/Env) (tools h/Tools) (bs (list h/Build))) -> (list h/Job) !exec
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec (if (h/build-win b) (h/wine-vars env tools) nil) 45 (h/file-of env b ".run")
+              (append (if (h/build-win b) (list (h/tools-runner tools)) nil) (list (h/file-of env b ".exe"))))
+        (jobs env tools (cdr bs))))))
+
+;; Refuse wrong exit codes, stderr and incomplete output; every transcript must also reject planted damage.
+;; Linux -O1 establishes the reference transcript that the other builds must match byte for byte.
+(def- outputs ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (list i64) !io
+  (if (null bs) st
+    (let* ((b (car bs)) (r (car rs)) (out (at r 1)) (name (h/label b))
+           (st1 (h/check-run st (cat name " all named checks") r))
+           (st2 (tally3-check st1 (cat name " no stderr") (equal (at r 2) "")))
+           (reference (and (not (h/build-win b)) (equal (h/build-opt b) "-O1")))
+           (want (if reference out (get-or refs (h/title b) "")))
+           (st3 (tally3-check st2 (cat name " exact complete bytes") (h/same? want out)))
+           (st4 (tally3-check st3 (cat name " rejects planted transcript damage") (h/tampering-refused? out))))
+      (outputs st4 (cdr bs) (cdr rs) (if reference (put refs (h/title b) out) refs)))))
+
+;; Compile all four target/optimization combinations and run only those supported by discovered tools.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (programs)) (l1 (h/builds names "-O1" nil)) (l2 (h/builds names "-O2" nil))
+         (w1 (h/builds names "-O1" t)) (w2 (h/builds names "-O2" t)) (wins (append w1 w2))
+         (all (append w1 w2 l1 l2))
+         (st1 (h/check-compiled (list 0 0 0) env all (h/compile-all env (fixtures) all)))
+         (linked (if (equal (h/tools-no-linker tools) "") (h/link-all st1 env wins tools) st1))
+         (runnable (append l1 l2 (if (and (equal (h/tools-no-linker tools) "") (equal (h/tools-no-runner tools) "")) wins nil))))
+    (outputs linked runnable (h/run-files env (h/compilers) (jobs env tools runnable)) (map))))
+
+;; The complete suite has a 520-second internal budget and cannot silently skip with --no-skip.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (h/suite-main "win64_pqc_keysched_parity" (cdr (sys-argv)) 520 suite))
