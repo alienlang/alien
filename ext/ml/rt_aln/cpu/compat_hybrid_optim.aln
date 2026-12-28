@@ -1,0 +1,1226 @@
+;;; Legacy CPU wire adapters. Empty replies are empty strings; single handles
+;;; and counts are integers. Multi-field replies retain their wire spelling.
+;;; Install the plan and resident f32 cache providers before this registrar.
+;;; Their verbs are called through the registry, or supplied explicitly by a
+;;; static dispatcher. Close the compatibility accumulators before destroying
+;;; the state, even if poisoned.
+
+(module cpu.compat_hybrid_optim
+  (import cpu.rt_iface :as rt)
+  (import binfmt_wire :as wire)
+  (import internal_util :as iu)
+  (import ml.math_pure :as math)
+  (import ml.num :as num)
+  (import str :as s)
+  (export register-compat-hybrid-optim-verbs! compat-ho-call compat-ho-call-with compat-ho-close-all!
+          Decode decode-bind decode-begin decode-feed!)
+
+  (type Reply (pair sym any))
+
+  (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-newlocale "newlocale" ((mask i32) (name c-str) (base c-ptr)) -> c-ptr)
+  (extern-c c-freelocale "freelocale" ((loc c-ptr)) -> void)
+  (extern-c c-strtof-l "strtof_l" ((text c-ptr) (end c-ptr) (loc c-ptr)) -> f32)
+  (extern-c c-strtod-l "strtod_l" ((text c-ptr) (end c-ptr) (loc c-ptr)) -> f64)
+  (extern-c c-errno "__errno_location" () -> c-ptr)
+
+  ;; Unwrap only successful operations, preserving their original wire errors.
+  (defmacro ho-ok (bindings &rest body)
+    (if (null bindings) `(progn ,@body)
+      (let ((b (car bindings)))
+        `(let ((ho-result# ,(cadr b)))
+           (if (eq (car ho-result#) 'ok)
+             (let ((,(car b) (cdr ho-result#))) (ho-ok ,(cdr bindings) ,@body))
+             ho-result#)))))
+
+  ;; Byte and element products are nonnegative and must fit the tagged range.
+  (def- product ((a i64) (b i64)) -> i64
+    (cond ((or (fx< a 0) (fx< b 0)) -1)
+          ((fx= a 0) 0)
+          ((fx> b (fx/ 1152921504606846975 a)) -1)
+          (t (fx* a b))))
+
+  ;; Standard wire failure helpers.
+  (def- parse-error ((why str)) -> Reply (rt/err-val "ERR_PARSE" why))
+  (def- invalid ((why str)) -> Reply (rt/err-val "ERR_INVALID_ARG" why))
+  (def- bad-arg ((why str)) -> Reply (rt/err-val "BAD_ARG" why))
+  (def- bad-dtype ((why str)) -> Reply (rt/err-val "BAD_DTYPE" why))
+  (def- bad-shape ((why str)) -> Reply (rt/err-val "SHAPE_MISMATCH" why))
+  (def- stale ((why str)) -> Reply (rt/err-val "ERR_STALE_HANDLE" why))
+  (def- empty-ok () -> Reply (rt/ok-val ""))
+
+  ;; Parse decimal unsigned values through the full legacy u64 range.
+  (def- unsigned-go ((tok str) (i i64) (base i64) (v int) (max-val int)) -> (? int)
+    (if (fx= i (len tok)) v
+      (let* ((c (byte tok i))
+             (d (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                      ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+                      ((and (fx>= c 65) (fx<= c 70)) (fx- c 55)) (t -1))))
+        (if (or (fx< d 0) (fx>= d base) (> v (/ (- max-val d) base))) nil
+          (unsigned-go tok (fx+ i 1) base (+ (* v base) d) max-val)))))
+
+  ;; Scan a nonempty unsigned decimal token; zero is not an error sentinel.
+  (def- uint ((tok str)) -> (? int)
+    (if (fx= (len tok) 0) nil (unsigned-go tok 0 10 0 18446744073709551615)))
+
+  ;; Parse a signed decimal without relying on the machine fixnum range.
+  (def- signed ((tok str)) -> (? int)
+    (if (fx= (len tok) 0) nil
+      (let* ((b (byte tok 0)) (neg (fx= b 45)) (i (if neg 1 0))
+             (v (if (fx= i (len tok)) nil (unsigned-go tok i 10 0 (if neg 9223372036854775808 9223372036854775807)))))
+        (if (or (null v) (not neg)) v (- 0 v)))))
+
+  ;; Decode a word in hex, accepting leading zeros without truncating overflow.
+  (def- hex-word ((tok str) (start i64) (wide bool)) -> (? int)
+    (if (fx>= start (len tok)) nil
+      (unsigned-go tok start 16 0 (if wide 18446744073709551615 4294967295))))
+
+  ;; Parse at the wire precision and check the entire token, including embedded NULs.
+  (def- scalar-text ((tok str) (width i64)) -> (? f64) !ffi
+    (let ((loc (c-newlocale 2 "C" 0))) ; Linux LC_NUMERIC_MASK
+      (if (= loc 0) nil
+        (let* ((n (len tok)) (box (c-calloc 1 (fx+ n 9)))
+               (out (if (= box 0) nil
+                      (let ((text (fx+ box 8)) (ep (c-errno)))
+                        (ffi-write-bytes text n tok)
+                        (ffi-write-i32 ep 0 0)
+                        (let* ((v (if (fx= width 32) (c-strtof-l text box loc) (c-strtod-l text box loc)))
+                               (status (ffi-read-i32 ep 0)))
+                          ;; Optimizer state and multi-step reject all ERANGE results.
+                          ;; The bit-word grammar instead permits nonzero subnormals.
+                          (if (and (= (ffi-read-ptr box 0) (+ text n))
+                                   (or (fx= status 0)
+                                       (and (fx= status 34) (fx> width 0) ; Linux ERANGE
+                                            (num/f64-finite-p v) (not (f64= v 0.0)))))
+                            v nil))))))
+          (if (not (= box 0)) (c-free box) 0)
+          (c-freelocale loc)
+          out))))
+
+  ;; Fixed-width 0x words take precedence over C99 hex float syntax.
+  (def- scalar ((tok str) (width i64)) -> (? f64) !ffi
+    (let* ((n (len tok)) (b (if (fx> n 0) (byte tok 0) 0)) (wide (fx= width 64)))
+      (if (or (fx= n 0) (fx= b 32) (and (fx>= b 9) (fx<= b 13))) nil
+        (let ((w (if (and (fx> width 0) (fx= n (if wide 18 10))
+                          (fx= b 48) (or (fx= (byte tok 1) 120) (fx= (byte tok 1) 88)))
+                   (hex-word tok 2 wide) nil)))
+          (cond ((null w) (scalar-text tok width))
+                (wide (bits->f64 (u64 w)))
+                (t (f32-bits->f64 w)))))))
+
+  ;; Resolve legacy handles without narrowing an oversized decimal into a live one.
+  (def- get-slot ((st rt/RtState) (tok str)) -> Reply !ffi
+    (let* ((h (uint tok)) (r (if (fixnump h) (rt/rt-tensor-get st h) nil)))
+      (if (and r (eq (car r) 'ok)) r (stale "stale tensor handle"))))
+
+  ;; Skip a prefix whose length the enclosing wire parser has checked.
+  (def- (drop-args a) ((xs (list a)) (n i64)) -> (list a)
+    (if (fx= n 0) xs (drop-args (cdr xs) (fx- n 1))))
+
+  ;; Get all operands before validation or mutation, in wire order.
+  (def- take-slots ((st rt/RtState) (xs (list str)) (n i64) (rev (list rt/TensorSlot))) -> Reply !ffi
+    (if (fx= n 0) (rt/ok-val (reverse rev))
+      (ho-ok ((slot (get-slot st (car xs)))) (take-slots st (cdr xs) (fx- n 1) (cons slot rev)))))
+
+  ;; All pointer access relies on a host slot and the allocator's checked byte size.
+  (def- host? ((x rt/TensorSlot)) -> bool
+    (and (not (rt/tensorslot-is-cuda x)) (not (= (rt/tensorslot-host-ptr x) 0))))
+
+  ;; Borrowed host storage may be read-only, even when its address is live.
+  (def- writable? ((st rt/RtState) (x rt/TensorSlot)) -> bool !ffi
+    (not (rt/rt-tensor-borrowed? st (rt/tensorslot-handle x))))
+
+  ;; Test dtype and minimum extent before accessing an auxiliary lane.
+  (def- slot-is? ((x rt/TensorSlot) (dt i64) (n i64)) -> bool
+    (and (host? x) (fx= (rt/tensorslot-dtype x) dt) (fx>= (rt/tensorslot-numel x) n)))
+
+  ;; CPU guard flags accept i32 and u32 slots with a first lane.
+  (def- flag? ((x rt/TensorSlot)) -> bool
+    (or (slot-is? x 2 1) (slot-is? x 3 1)))
+
+  ;; Optimizer gradients support f32, bf16 and IEEE f16.
+  (def- grad? ((x rt/TensorSlot)) -> bool
+    (and (host? x) (member (rt/tensorslot-dtype x) (list 0 8 7))))
+
+  ;; Use exact integer ends: a tagged addition could wrap near the address limit.
+  (def- slot-end ((x rt/TensorSlot)) -> int
+    (+ (rt/tensorslot-host-ptr x) (rt/tensorslot-nbytes x)))
+
+  ;; Guarded verbs also reject reuse of the very same slot when it is empty.
+  (def- alias? ((a rt/TensorSlot) (b (? rt/TensorSlot))) -> bool
+    (and b (or (fx= (rt/tensorslot-handle a) (rt/tensorslot-handle b))
+               (and (fx> (rt/tensorslot-nbytes a) 0) (fx> (rt/tensorslot-nbytes b) 0)
+                    (< (rt/tensorslot-host-ptr a) (slot-end b))
+                    (< (rt/tensorslot-host-ptr b) (slot-end a))))))
+
+  ;; Check only write/read and write/write pairs; read-only operands may alias.
+  (def- aliases? ((a rt/TensorSlot) (bs (list (? rt/TensorSlot)))) -> bool
+    (and (not (null bs)) (or (alias? a (car bs)) (aliases? a (cdr bs)))))
+
+  ;; Widen one gradient lane exactly, including BF16 and f16 subnormals.
+  (def- load-grad ((p i64) (off i64) (dt i64)) -> f64 !ffi
+    (case dt
+      (0 (ffi-read-f32 p off))
+      (8 (f32-bits->f64 (fxshl (ffi-read-u16 p off) 16)))
+      (else (f16-bits->f32 (ffi-read-u16 p off)))))
+
+  ;; Round every operation of the non-fused reference kernels to binary32.
+  (defmacro ho-add (a b) `(f32-round (f64+ ,a ,b)))
+  (defmacro ho-sub (a b) `(f32-round (f64- ,a ,b)))
+  (defmacro ho-mul (a b) `(f32-round (f64* ,a ,b)))
+  (defmacro ho-div (a b) `(f32-round (f64/ ,a ,b)))
+  (defmacro ho-sqrt (a) `(f32-round (f64sqrt ,a)))
+
+  ;; Reserve RtState header bytes 216..279 for counters, 288..289 for
+  ;; verdict bits, and word 368 for the hybrid accumulator root.
+  ;; None of these are tensor slot offsets.
+  (def- guard-word ((i i64)) -> i64 (fx+ 216 (fx* i 8)))
+  (def- verdict-word () -> i64 288)
+  (def- accum-word () -> i64 368)
+
+  ;; Read or advance one CPU-only guard telemetry counter.
+  (def- stat ((st rt/RtState) (i i64)) -> int !ffi
+    (ffi-read-u64 (rt/rtstate-raw st) (guard-word i)))
+
+  ;; Successful calls count even if the guard vetoes the update.
+  (def- bump! ((st rt/RtState) (i i64)) -> Reply !ffi
+    (ffi-write-u64 (rt/rtstate-raw st) (guard-word i) (u64+ (stat st i) 1))
+    (empty-ok))
+
+  ;; Test an IEEE exponent field without loading a nonfinite value into an FP register.
+  (def- nonfinite? ((p i64) (off i64) (end i64) (width i64) (mask i64)) -> bool !ffi
+    (and (fx< off end)
+         (or (fx= (fxand mask (if (fx= width 4) (ffi-read-u32 p off) (ffi-read-u16 p off))) mask)
+             (nonfinite? p (fx+ off width) end width mask))))
+
+  ;; INIT clears lane zero; CHECK only overwrites it when the gradient is nonfinite.
+  (def- finite-op ((st rt/RtState) (a (list str)) (scan bool)) -> Reply !ffi
+    (if (not (fx= (len a) (if scan 2 1))) (parse-error "optim guard wrong argument count")
+      (ho-ok ((slots (take-slots st a (len a) nil)))
+        (let ((f (if scan (cadr slots) (car slots))) (g (car slots)))
+          (cond
+            ((not (and (flag? f) (writable? st f) (or (not scan) (grad? g)))) (bad-dtype "invalid flag or gradient dtype"))
+            ((and scan (alias? f g)) (bad-arg "gradient aliases its flag"))
+            (t (if scan
+                 (let* ((dt (rt/tensorslot-dtype g)) (mask (case dt (0 2139095040) (8 32640) (else 31744))))
+                   (if (nonfinite? (rt/tensorslot-host-ptr g) 0 (rt/tensorslot-nbytes g) (rt/dtype-size dt) mask)
+                     (ffi-write-i32 (rt/tensorslot-host-ptr f) 0 1) 0))
+                 (ffi-write-i32 (rt/tensorslot-host-ptr f) 0 0))
+               (bump! st (if scan 1 0))))))))
+
+  ;; The CPU ring is immediately ready: bit k stores the verdict of ticket k mod 16.
+  (def- poll-read ((st rt/RtState) (ticket int)) -> str !ffi
+    (let ((last (stat st 6)))
+      (if (or (= ticket 0) (> ticket last) (>= (- last ticket) 16)) "expired"
+        (progn
+          (bump! st 7)
+          (if (fx= (fxand (ffi-read-u16 (rt/rtstate-raw st) (verdict-word)) (fxshl 1 (mod ticket 16))) 0) "0" "1")))))
+
+  ;; Snapshot or query the delayed verdict. A CPU WAIT never joins a GPU stream.
+  (def- poll-op ((st rt/RtState) (a (list str)) (enqueue bool)) -> Reply !ffi
+    (cond
+      ((not (fx= (len a) 1)) (parse-error "optim guard wrong argument count"))
+      ((not enqueue) (let ((id (uint (car a)))) (if (null id) (parse-error "invalid poll ticket") (rt/ok-val (poll-read st id)))))
+      (t (ho-ok ((f (get-slot st (car a))))
+           (let* ((raw (rt/rtstate-raw st)) (last (stat st 6)))
+             (cond
+               ((not (flag? f)) (bad-dtype "poll flag must be i32/u32"))
+               ((= last 18446744073709551615) (invalid "poll ticket exhausted"))
+               (t (let* ((next (+ last 1)) (mask (fxshl 1 (mod next 16)))
+                         (old (ffi-read-u16 raw (verdict-word)))
+                         (bits (if (= (ffi-read-u32 (rt/tensorslot-host-ptr f) 0) 0)
+                                 (fxand old (fxxor mask 65535)) (fxor old mask))))
+                    (ffi-write-u16 raw (verdict-word) bits)
+                    (ffi-write-u64 raw (guard-word 6) (u64 next))
+                    (rt/ok-val (cat (str next) " " (if (= last 0) "none" (poll-read st last))))))))))))
+
+  ;; Render the telemetry line; like the old daemon, INFO ignores trailing arguments.
+  (def- guard-info ((st rt/RtState)) -> Reply !ffi
+    (rt/ok-val (cat "inits=" (str (stat st 0)) " checks=" (str (stat st 1)) " adamw=" (str (stat st 2))
+                    " adagrad=" (str (stat st 3)) " advances=" (str (stat st 4)) " scale_sets=" (str (stat st 5))
+                    " dry=0 polls=" (str (stat st 6)) " poll_ready=" (str (stat st 7))
+                    " poll_pending=0 poll_waits=0 module=0 pinned=0")))
+
+  ;; Ordered predicates reject nonfinite hyperparameters and retain signed zero.
+  (def- nonneg? ((v f64)) -> bool (and (num/f64-finite-p v) (not (f64< v 0.0))))
+  (def- beta? ((v f64)) -> bool (and (nonneg? v) (f64< v 1.0)))
+  (def- pos32? ((v f64)) -> bool (and (num/f64-finite-p (f32-round v)) (f64> (f32-round v) 0.0)))
+  (def- nn32? ((v f64)) -> bool (and (nonneg? v) (num/f64-finite-p (f32-round v))))
+
+  ;; Advance the separate f64 step image only on a clean verdict.
+  (def- guard-advance ((st rt/RtState) (a (list str))) -> Reply !ffi
+    (if (not (fx= (len a) 4)) (parse-error "optim guard wrong argument count")
+      (let ((b1 (scalar (nth 2 a) 64)) (b2 (scalar (nth 3 a) 64)))
+        (if (or (null b1) (null b2)) (parse-error "invalid step betas")
+          (ho-ok ((f (get-slot st (car a))) (state (get-slot st (cadr a))))
+            (cond
+              ((not (and (flag? f) (slot-is? state 1 3) (writable? st state))) (bad-dtype "expected flag and writable f64[3] state"))
+              ((or (not (and (beta? b1) (beta? b2))) (alias? state f)) (bad-arg "invalid betas or aliasing state"))
+              (t (if (= (ffi-read-u32 (rt/tensorslot-host-ptr f) 0) 0)
+                   (let ((p (rt/tensorslot-host-ptr state)))
+                     (ffi-write-f64 p 0 (f64+ (ffi-read-f64 p 0) 1.0))
+                     (ffi-write-f64 p 8 (f64* (ffi-read-f64 p 8) b1))
+                     (ffi-write-f64 p 16 (f64* (ffi-read-f64 p 16) b2))) 0)
+                 (bump! st 4))))))))
+
+  ;; Store an inverse scale only when it remains positive and finite as f32.
+  (def- guard-scale ((st rt/RtState) (a (list str))) -> Reply !ffi
+    (if (not (fx= (len a) 2)) (parse-error "optim guard wrong argument count")
+      (let ((v (scalar (cadr a) 64)))
+        (if (null v) (parse-error "invalid inverse scale")
+          (ho-ok ((inv (get-slot st (car a))))
+            (if (and (slot-is? inv 0 1) (writable? st inv) (pos32? v))
+              (progn (ffi-write-f32 (rt/tensorslot-host-ptr inv) 0 v) (bump! st 5))
+              (bad-arg "inverse scale needs f32 storage and a positive finite value")))))))
+
+  ;; h:<id> is the only reference form in standalone guard requests.
+  (def- ref? ((tok str)) -> bool (s/starts-with tok "h:"))
+
+  ;; Resolve an optional argument reference; absence is represented by nil.
+  (def- aux-slot ((st rt/RtState) (tok str)) -> Reply !ffi
+    (if (ref? tok) (get-slot st (sub tok 2 (len tok))) (rt/ok-val nil)))
+
+  ;; Shared hyperparameter and buffer grouping for the two AdamW rounding orders.
+  (struct Adam (lr f64) (b1 f64) (b2 f64) (eps f64) (wd f64))
+  (struct AdamBuf (p rt/TensorSlot) (g rt/TensorSlot) (m rt/TensorSlot) (v rt/TensorSlot) (model (? rt/TensorSlot)))
+  (struct Bias (step-size f64) (sqrt-2 f64))
+
+  ;; Read the five AdamW controls before looking up operands.
+  (def- adam-args ((a (list str)) (width i64)) -> (? Adam) !ffi
+    (let ((lr (scalar (nth 0 a) width)) (b1 (scalar (nth 1 a) width)) (b2 (scalar (nth 2 a) width))
+          (eps (scalar (nth 3 a) width)) (wd (scalar (nth 4 a) width)))
+      (if (or (null lr) (null b1) (null b2) (null eps) (null wd)) nil (make-adam lr b1 b2 eps wd))))
+
+  ;; Prepare the bias terms in the precision and order of the CPU optimizer.
+  (def- bias ((lr f64) (b1p f64) (b2p f64)) -> Bias
+    (make-bias (f32-round (f64/ lr (f64- 1.0 b1p))) (f32-round (f64sqrt (f64- 1.0 b2p)))))
+
+  ;; The guarded literal-step path uses sequential products, not pow().
+  (def- literal-bias ((h Adam) (n i64) (p1 f64) (p2 f64)) -> Bias
+    (if (fx= n 0) (bias (adam-lr h) p1 p2)
+      (literal-bias h (fx- n 1) (f64* p1 (adam-b1 h)) (f64* p2 (adam-b2 h)))))
+
+  ;; Verify the bias terms before dispatching any guarded CPU writes.
+  (def- bias-ok? ((b Bias)) -> bool
+    (and (num/f64-finite-p (bias-step-size b)) (pos32? (bias-sqrt-2 b))))
+
+  ;; One guarded, non-fused AdamW pass. Byte cursors advance over validated slots.
+  (def- guard-adam-loop! ((p i64) (g i64) (m i64) (v i64) (n i64) (dt i64) (stride i64)
+                         (h Adam) (b Bias) (inv f64) (unscale bool) (decay f64)) -> i64 !ffi
+    (if (fx= n 0) 0
+      (let* ((grad (load-grad g 0 dt)) (x (if unscale (ho-mul grad inv) grad))
+             (prev (ffi-read-f32 p 0)) (w (if (f64= (adam-wd h) 0.0) prev (ho-mul prev decay)))
+             (m1 (ho-add (ho-mul (f32-round (adam-b1 h)) (ffi-read-f32 m 0))
+                         (ho-mul (ho-sub 1.0 (adam-b1 h)) x)))
+             (v1 (ho-add (ho-mul (f32-round (adam-b2 h)) (ffi-read-f32 v 0))
+                         (ho-mul (ho-sub 1.0 (adam-b2 h)) (ho-mul x x))))
+             (d (ho-add (ho-div (ho-sqrt v1) (bias-sqrt-2 b)) (f32-round (adam-eps h)))))
+        (ffi-write-f32 p 0 (ho-sub w (ho-mul (bias-step-size b) (ho-div m1 d))))
+        (ffi-write-f32 m 0 m1)
+        (ffi-write-f32 v 0 v1)
+        (guard-adam-loop! (fx+ p 4) (fx+ g stride) (fx+ m 4) (fx+ v 4) (fx- n 1) dt stride h b inv unscale decay))))
+
+  ;; Validate dtype, shape and overlap even when the guard will skip the step.
+  (def- guard-adam-run ((st rt/RtState) (xs (list rt/TensorSlot)) (state (? rt/TensorSlot)) (inv (? rt/TensorSlot))
+                       (h Adam) (b Bias) (iv (? f64))) -> Reply !ffi
+    (let* ((p (nth 0 xs)) (g (nth 1 xs)) (m (nth 2 xs)) (v (nth 3 xs)) (f (nth 4 xs))
+           (n (rt/tensorslot-numel p)) (dt (rt/tensorslot-dtype g))
+           (reads (list g f state inv)))
+      (cond
+        ((not (and (slot-is? p 0 0) (slot-is? m 0 0) (slot-is? v 0 0) (grad? g) (flag? f)
+                   (or (null state) (slot-is? state 1 3)) (or (null inv) (slot-is? inv 0 1))
+                   (writable? st p) (writable? st m) (writable? st v))) (bad-dtype "invalid guarded AdamW slots"))
+        ((not (and (fx= n (rt/tensorslot-numel g)) (fx= n (rt/tensorslot-numel m)) (fx= n (rt/tensorslot-numel v))))
+         (bad-shape "guarded AdamW param/grad/m/v sizes differ"))
+        ((or (aliases? p (cons m (cons v reads))) (aliases? m (cons v reads)) (aliases? v reads))
+         (bad-arg "guarded AdamW operands alias"))
+        ((not (= (ffi-read-u32 (rt/tensorslot-host-ptr f) 0) 0)) (bump! st 2))
+        (t (let* ((sp (if state (rt/tensorslot-host-ptr state) 0))
+                  (bc (if state (bias (adam-lr h) (f64* (ffi-read-f64 sp 8) (adam-b1 h))
+                                                  (f64* (ffi-read-f64 sp 16) (adam-b2 h))) b))
+                  (is (cond (inv (ffi-read-f32 (rt/tensorslot-host-ptr inv) 0)) (iv (f32-round iv)) (t 1.0))))
+             (if (not (bias-ok? bc)) (invalid "guarded AdamW scalar preparation failed")
+               (progn
+                 (guard-adam-loop! (rt/tensorslot-host-ptr p) (rt/tensorslot-host-ptr g) (rt/tensorslot-host-ptr m)
+                                   (rt/tensorslot-host-ptr v) n dt (rt/dtype-size dt) h bc is (or inv iv)
+                                   (f32-round (f64- 1.0 (f64* (adam-lr h) (adam-wd h)))))
+                 (bump! st 2))))))))
+
+  ;; Execute the literal or resident-step wire form of guarded AdamW.
+  (def- guard-adam ((st rt/RtState) (a (list str))) -> Reply !ffi
+    (let ((n (len a)))
+      (if (or (fx< n 11) (fx> n 12)) (parse-error "optim guard wrong argument count")
+        (let ((h (adam-args (drop-args a 5) 64)) (step-token (nth 10 a)) (inv-token (if (fx= n 12) (nth 11 a) "")))
+          (if (null h) (parse-error "invalid guarded AdamW hyperparameters")
+            (ho-ok ((xs (take-slots st a 5 nil)) (state (aux-slot st step-token)) (inv (aux-slot st inv-token)))
+              (let ((step (if state 1 (signed step-token)))
+                    (iv (if (or inv (fx= n 11)) nil (scalar inv-token 64))))
+                (cond
+                  ((or (null step) (and (fx= n 12) (not inv) (null iv))) (parse-error "invalid step or inverse scale"))
+                  ((not (and (nn32? (adam-lr h)) (beta? (adam-b1 h)) (beta? (adam-b2 h)) (pos32? (adam-eps h))
+                             (nn32? (adam-wd h)) (num/f64-finite-p (f32-round (f64- 1.0 (f64* (adam-lr h) (adam-wd h)))))
+                             (fixnump step) (fx<= 1 step) (fx<= step 10000000) (or (null iv) (pos32? iv)))) (bad-arg "invalid guarded AdamW controls"))
+                  (t (let ((b (if state (make-bias 0.0 1.0) (literal-bias h step 1.0 1.0))))
+                       (if (not (bias-ok? b)) (bad-arg "guarded AdamW bias correction overflows")
+                         (guard-adam-run st xs state inv h b iv))))))))))))
+
+  ;; Read, unscale and apply coupled decay with separate roundings.
+  (def- row-gradient ((w i64) (g i64) (dt i64) (iv f64) (unscale bool) (wd f64) (decay bool)) -> f64 !ffi
+    (let* ((v (load-grad g 0 dt)) (x (if unscale (ho-mul v iv) v)))
+      (if decay (ho-add x (ho-mul wd (ffi-read-f32 w 0))) x)))
+
+  ;; Adagrad preserves the 32-lane reduction order across column tails.
+  (def- row-squares! ((w i64) (g i64) (lanes i64) (i i64) (dim i64) (dt i64) (stride i64)
+                      (iv f64) (unscale bool) (wd f64) (decay bool)) -> i64 !ffi
+    (if (fx= i dim) 0
+      (let* ((j (fxshl (fxand i 31) 2)) (x (row-gradient w g dt iv unscale wd decay)))
+        (ffi-write-f32 lanes j (ho-add (ffi-read-f32 lanes j) (ho-mul x x)))
+        (row-squares! (fx+ w 4) (fx+ g stride) lanes (fx+ i 1) dim dt stride iv unscale wd decay))))
+
+  ;; Combine lane pairs in decreasing butterfly distance in place.
+  (def- reduce-row! ((p i64) (i i64) (span i64)) -> f64 !ffi
+    (cond ((fx= span 0) (ffi-read-f32 p 0))
+          ((fx= i span) (reduce-row! p 0 (fxshr span 1)))
+          (t (let ((j (fxshl i 2)) (k (fxshl (fx+ i span) 2)))
+               (ffi-write-f32 p j (ho-add (ffi-read-f32 p j) (ffi-read-f32 p k)))
+               (reduce-row! p (fx+ i 1) span)))))
+
+  ;; Apply the row update after the full mean square and new accumulator are known.
+  (def- row-update! ((w i64) (g i64) (dim i64) (dt i64) (stride i64) (iv f64) (unscale bool)
+                     (wd f64) (decay bool) (rate f64)) -> i64 !ffi
+    (if (fx= dim 0) 0
+      (progn
+        (ffi-write-f32 w 0 (ho-sub (ffi-read-f32 w 0) (ho-mul (row-gradient w g dt iv unscale wd decay) rate)))
+        (row-update! (fx+ w 4) (fx+ g stride) (fx- dim 1) dt stride iv unscale wd decay rate))))
+
+  ;; One reusable lane buffer is enough regardless of the number of rows.
+  (def- guard-row-loop! ((w i64) (g i64) (sum i64) (lanes i64) (rows i64) (dim i64) (dw i64) (dg i64)
+                        (dt i64) (stride i64) (lr f64) (wd f64) (eps f64) (iv f64) (unscale bool) (decay bool)) -> i64 !ffi
+    (if (fx= rows 0) 0
+      (progn
+        (rt/rt-memset lanes 0 128)
+        (row-squares! w g lanes 0 dim dt stride iv unscale wd decay)
+        (let* ((mean (ho-div (reduce-row! lanes 0 16) (f32-round (f64 dim))))
+               (n (ho-add (ffi-read-f32 sum 0) mean)) (rate (ho-div lr (ho-add (ho-sqrt n) eps))))
+          (row-update! w g dim dt stride iv unscale wd decay rate)
+          (ffi-write-f32 sum 0 n)
+          (guard-row-loop! (fx+ w dw) (fx+ g dg) (fx+ sum 4) lanes (fx- rows 1) dim dw dg dt stride lr wd eps iv unscale decay)))))
+
+  ;; Enforce flat extent equality before calculating either row stride.
+  (def- guard-row-run ((st rt/RtState) (xs (list rt/TensorSlot)) (rows int) (dim int) (lr f64) (wd f64) (eps f64)
+                      (inv (? rt/TensorSlot)) (iv (? f64))) -> Reply !ffi
+    (let* ((w (nth 0 xs)) (g (nth 1 xs)) (sum (nth 2 xs)) (f (nth 3 xs)) (dt (rt/tensorslot-dtype g))
+           (n (if (and (fixnump rows) (fixnump dim) (fx>= rows 0) (fx>= dim 1) (fx<= dim 2147483647)) (product rows dim) -1)))
+      (cond
+        ((not (and (slot-is? w 0 0) (slot-is? sum 0 0) (grad? g) (flag? f) (or (null inv) (slot-is? inv 0 1))
+                   (writable? st w) (writable? st sum)))
+         (bad-dtype "invalid guarded Adagrad slots"))
+        ((or (not (fixnump rows)) (not (fixnump dim)) (fx< n 0)
+             (not (and (fx= n (rt/tensorslot-numel w)) (fx= n (rt/tensorslot-numel g)) (= rows (rt/tensorslot-numel sum)))))
+         (bad-shape "guarded Adagrad needs weight/grad[V,D] and sum[V]"))
+        ((or (aliases? w (list g sum f inv)) (aliases? sum (list g f inv))) (bad-arg "guarded Adagrad operands alias"))
+        ((or (fx= rows 0) (not (= (ffi-read-u32 (rt/tensorslot-host-ptr f) 0) 0))) (bump! st 3))
+        (t (ho-ok ((lanes (rt/rt-host-alloc! st 128)))
+             (let ((stride (rt/dtype-size dt)))
+               (guard-row-loop! (rt/tensorslot-host-ptr w) (rt/tensorslot-host-ptr g) (rt/tensorslot-host-ptr sum) lanes
+                                rows dim (product dim 4) (product dim stride) dt stride (f32-round lr) (f32-round wd) (f32-round eps)
+                                (cond (inv (ffi-read-f32 (rt/tensorslot-host-ptr inv) 0)) (iv (f32-round iv)) (t 1.0))
+                                (or inv iv) (not (f64= wd 0.0)))
+               (rt/rt-host-free! st lanes)
+               (bump! st 3)))))))
+
+  ;; Decode the row geometry before resolving pointers, then validate controls.
+  (def- guard-row ((st rt/RtState) (a (list str))) -> Reply !ffi
+    (let ((n (len a)))
+      (if (or (fx< n 9) (fx> n 10)) (parse-error "optim guard wrong argument count")
+        (let ((rows (signed (nth 4 a))) (dim (signed (nth 5 a))) (lr (scalar (nth 6 a) 64))
+              (wd (scalar (nth 7 a) 64)) (eps (scalar (nth 8 a) 64)) (tok (if (fx= n 10) (nth 9 a) "")))
+          (if (or (null rows) (null dim) (null lr) (null wd) (null eps)) (parse-error "invalid guarded Adagrad arguments")
+            (ho-ok ((xs (take-slots st a 4 nil)) (inv (aux-slot st tok)))
+              (let ((iv (if inv nil (scalar tok 64))))
+                (cond
+                  ((and (fx= n 10) (not inv) (null iv)) (parse-error "invalid inverse scale"))
+                  ((not (and (nn32? lr) (nn32? wd) (pos32? eps) (or (null iv) (pos32? iv)))) (bad-arg "invalid guarded Adagrad controls"))
+                  (t (guard-row-run st xs rows dim lr wd eps inv iv))))))))))
+
+  ;; A state image occupies the first 256 bytes of a host f32 slot.
+  (def- state-slot? ((x rt/TensorSlot)) -> bool (slot-is? x 0 64))
+
+  ;; CPU state RPCs classify bad or stale state handles as invalid arguments.
+  (def- state-ptr ((st rt/RtState) (tok str) (write bool)) -> Reply !ffi
+    (let ((r (get-slot st tok)))
+      (if (and (eq (car r) 'ok) (state-slot? (cdr r)) (or (not write) (writable? st (cdr r))))
+        (rt/ok-val (rt/tensorslot-host-ptr (cdr r)))
+        (invalid "CPU optim state must be a host f32[64] slot with the requested access"))))
+
+  ;; A scale must round to a normal finite binary32 value.
+  (def- scale-ok? ((x f64)) -> bool
+    (and (u64>= (f64->bits x) 4039728865214464000) (u64< (f64->bits x) 5183643170835005440)))
+
+  ;; Check GradScaler configuration before allocating its canonical image.
+  (def- state-new ((st rt/RtState) (a (list str))) -> Reply !ffi
+    (if (not (fx= (len a) 4)) (parse-error "expected init_scale growth_factor backoff_factor growth_interval")
+      (let ((scale (scalar (nth 0 a) 0)) (growth (scalar (nth 1 a) 0)) (backoff (scalar (nth 2 a) 0)) (interval (signed (nth 3 a))))
+        (cond
+          ((or (null scale) (null growth) (null backoff) (null interval) (< interval -2147483648) (> interval 2147483647))
+           (parse-error "invalid GradScaler syntax"))
+          ((not (and (scale-ok? scale) (num/f64-finite-p growth) (f64> growth 1.0) (f64> backoff 0.0)
+                     (f64< backoff 1.0) (> interval 0))) (invalid "bad GradScaler parameters"))
+          (t (ho-ok ((slot (rt/rt-tensor-alloc! st 0 (list 64) nil)))
+               (let ((p (rt/tensorslot-host-ptr slot)))
+                 (ffi-write-f32 p 24 1.0)
+                 (ffi-write-f64 p 32 1.0)
+                 (ffi-write-f64 p 40 1.0)
+                 (ffi-write-f32 p 52 scale)
+                 (ffi-write-i32 p 60 interval)
+                 (ffi-write-f64 p 64 growth)
+                 (ffi-write-f64 p 80 backoff)
+                 (rt/ok-val (rt/tensorslot-handle slot)))))))))
+
+  ;; Scale one exact integer by a small binary exponent (the f32 exponent range).
+  (def- shl-int ((x int) (n i64)) -> int
+    (if (fx= n 0) x (shl-int (* x 2) (fx- n 1))))
+
+  ;; Keep the rational and decimal exponent together without coercing BigInts.
+  (struct Decimal (a int) (b int) (exp i64))
+
+  ;; Normalize an exact binary rational into [1,10) and return its decimal exponent.
+  (def- normalize-decimal ((a int) (b int) (e i64)) -> Decimal
+    (cond ((< a b) (normalize-decimal (* a 10) b (fx- e 1)))
+          ((>= a (* b 10)) (normalize-decimal a (* b 10) (fx+ e 1)))
+          (t (make-decimal a b e))))
+
+  ;; Round nine significant digits, with exact ties going to the even result.
+  (def- digits9 ((a int) (b int)) -> int
+    (let* ((n (* a 100000000)) (q (/ n b)) (r (* 2 (- n (* q b)))))
+      (if (or (> r b) (and (= r b) (= (mod q 2) 1))) (+ q 1) q)))
+
+  ;; Strip insignificant trailing fractional zeros before placing the point.
+  (def- trim-digits ((text str) (n i64)) -> str
+    (if (and (fx> n 1) (fx= (byte text (fx- n 1)) 48)) (trim-digits text (fx- n 1))
+      (sub text 0 n)))
+
+  ;; Format C-locale %.9g from the exact f32 bits, including the exponent sign.
+  (def- fmt-f32 ((bits i64) (abs-nan bool)) -> str
+    (let* ((sig (fxand bits 8388607)) (exp (fxand (fxshr bits 23) 255))
+           (sgn (if (fx= (fxand bits 2147483648) 0) "" "-")))
+      (cond
+        ((fx= exp 255) (if (fx= sig 0) (cat sgn "inf") (cat (if abs-nan "" sgn) "nan")))
+        ((and (fx= sig 0) (fx= exp 0)) (cat sgn "0"))
+        (t (let* ((q (if (fx= exp 0) sig (fx+ sig 8388608))) (bexp (if (fx= exp 0) -149 (fx- exp 150)))
+                  (dec (if (fx< bexp 0) (normalize-decimal q (shl-int 1 (fx- 0 bexp)) 0)
+                         (normalize-decimal (shl-int q bexp) 1 0)))
+                  (v (digits9 (decimal-a dec) (decimal-b dec))) (carry (= v 1000000000))
+                  (e (fx+ (decimal-exp dec) (if carry 1 0))) (d (str (if carry 100000000 v)))
+                  (p (trim-digits d (len d))) (n (len p)) (at0 (fx+ e 1)))
+             (cat sgn
+                  (cond
+                    ((or (fx< e -4) (fx>= e 9))
+                     (cat (sub p 0 1) (if (fx= n 1) "" (cat "." (sub p 1 n))) "e"
+                          (if (fx< e 0) "-" "+") (s/pad-left (str (if (fx< e 0) (fx- 0 e) e)) 2 "0")))
+                    ((fx<= at0 0) (cat "0." (s/repeat "0" (fx- 0 at0)) p))
+                    ((fx>= at0 n) (cat p (s/repeat "0" (fx- at0 n))))
+                    (t (cat (sub p 0 at0) "." (sub p at0 n))))))))))
+
+  ;; Render complete state telemetry or the fixed-width checkpoint image.
+  (def- state-read ((st rt/RtState) (a (list str)) (dump bool)) -> Reply !ffi
+    (if (not (fx= (len a) 1)) (parse-error "optimizer state expects one handle")
+      (ho-ok ((p (state-ptr st (car a) nil)))
+        (rt/ok-val (if dump (state-dump p)
+                     (string-join
+                       (list (fmt-f32 (ffi-read-u32 p 16) t) (fmt-f32 (ffi-read-u32 p 20) nil)
+                             (fmt-f32 (ffi-read-u32 p 24) t) (fmt-f32 (ffi-read-u32 p 48) nil)
+                             (fmt-f32 (ffi-read-u32 p 52) nil) (str (ffi-read-u32 p 56))
+                             (str (ffi-read-u32 p 76)) (fmt-f32 (ffi-read-u32 p 72) t)) " "))))))
+
+  ;; Split u64 words into two fixed-width lowercase hex chunks.
+  (def- hex64 ((p i64) (off i64)) -> str !ffi
+    (cat (iu/u32-to-hex8 (ffi-read-u32 p (fx+ off 4))) (iu/u32-to-hex8 (ffi-read-u32 p off))))
+
+  ;; The first ten checkpoint columns are common to all wire revisions.
+  (def- state-dump ((p i64)) -> str !ffi
+    (string-join
+      (list (iu/u32-to-hex8 (ffi-read-u32 p 48)) (hex64 p 32) (hex64 p 40)
+            (iu/u32-to-hex8 (ffi-read-u32 p 52)) (hex64 p 88) (str (ffi-read-u32 p 56))
+            (str (ffi-read-u32 p 60)) (hex64 p 64) (hex64 p 80) (str (ffi-read-u32 p 76))
+            (iu/u32-to-hex8 (ffi-read-u32 p 72)) (iu/u32-to-hex8 (ffi-read-u32 p 16))
+            (if (fx= (fxand (ffi-read-u32 p 20) 2147483647) 0) "0" "1") (iu/u32-to-hex8 (ffi-read-u32 p 24))
+            (hex64 p 0) (if (= (ffi-read-u32 p 8) 0) "0" "1") (str (fxand (ffi-read-u8 p 96) 3))) " "))
+
+  ;; Setting a step clears the pending norm round but keeps the visible norm telemetry.
+  (def- state-set-step ((st rt/RtState) (a (list str))) -> Reply !ffi
+    (let ((n (uint (nth 2 a))) (b1 (scalar (nth 3 a) 0)) (b2 (scalar (nth 4 a) 0)))
+      (if (not (and n (<= n 16777215) b1 b2 (beta? b1) (beta? b2))) (invalid "invalid optimizer step or betas")
+        (ho-ok ((p (state-ptr st (car a) t)))
+          (ffi-write-f32 p 48 (f64 n))
+          (ffi-write-f64 p 32 (if (= n 0) 1.0 (math/pow b1 (f64 n))))
+          (ffi-write-f64 p 40 (if (= n 0) 1.0 (math/pow b2 (f64 n))))
+          (ffi-write-u64 p 0 0)
+          (ffi-write-u64 p 8 0)
+          (ffi-write-i32 p 28 0)
+          (ffi-write-u8 p 96 0)
+          (empty-ok)))))
+
+  ;; SET permits an f64 learning rate, an f32 scale, or a reset of both bias powers.
+  (def- state-set ((st rt/RtState) (a (list str))) -> Reply !ffi
+    (cond
+      ((and (fx= (len a) 5) (equal (cadr a) "step")) (state-set-step st a))
+      ((not (fx= (len a) 3)) (parse-error "expected state lr|scale value or state step n beta1 beta2"))
+      (t (let ((v (scalar (nth 2 a) 0)) (field (cadr a)))
+           (if (or (null v) (not (num/f64-finite-p v))) (parse-error "invalid optimizer value")
+             (ho-ok ((p (state-ptr st (car a) t)))
+               (cond ((and (equal field "lr") (nonneg? v)) (ffi-write-f64 p 88 v) (empty-ok))
+                     ((and (equal field "scale") (scale-ok? v)) (ffi-write-f32 p 52 v) (empty-ok))
+                     (t (invalid "invalid optimizer state field or value")))))))))
+
+  ;; Field offset, radix selector, and inclusive upper bound in a state image.
+  (struct CkField (offset i64) (kind i64) (bound int))
+
+  ;; Parse checkpoint words into a byte-offset map without touching live state.
+  (def- checkpoint-fields ((a (list str)) (schema (list CkField)) (acc (map i64 int))) -> Reply
+    (if (null schema) (rt/ok-val acc)
+      (let* ((defn (car schema)) (kind (ckfield-kind defn)) (off (ckfield-offset defn))
+             (tok (car a)) (skip (if (or (s/starts-with tok "0x") (s/starts-with tok "0X")) 2 0))
+             (v (if (fx= kind 0) (uint tok) (hex-word tok skip (fx= kind 8)))))
+        (if (or (null v) (> v (ckfield-bound defn)) (and (fx= off 60) (= v 0))) (parse-error "invalid optimizer checkpoint field")
+          (checkpoint-fields (cdr a) (cdr schema) (map-put acc off v))))))
+
+  ;; Layout schema for the five historical checkpoint payload sizes.
+  (def- checkpoint-schema ((n i64)) -> (list CkField)
+    (let ((f 4294967295) (d 18446744073709551615))
+      (append (list (make-ckfield 48 4 f) (make-ckfield 32 8 d) (make-ckfield 40 8 d) (make-ckfield 52 4 f) (make-ckfield 88 8 d)
+                    (make-ckfield 56 0 f) (make-ckfield 60 0 f) (make-ckfield 64 8 d) (make-ckfield 80 8 d) (make-ckfield 76 0 f))
+              (cond
+                ((fx= n 10) nil)
+                ((fx= n 13) (list (make-ckfield 72 4 f) (make-ckfield 20 0 1) (make-ckfield 24 4 f)))
+                (t (append (list (make-ckfield 72 4 f) (make-ckfield 16 4 f) (make-ckfield 20 0 1) (make-ckfield 24 4 f))
+                           (if (fx>= n 16) (list (make-ckfield 0 8 d) (make-ckfield 8 0 1)) nil)
+                           (if (fx= n 17) (list (make-ckfield 96 0 2)) nil)))))))
+
+  ;; The f32 step is an exact integer and can reach 2^24 only in a restored image.
+  (def- step-ok? ((step f64) (max-step f64)) -> bool
+    (and (nonneg? step) (not (f64> step max-step)) (f64= step (f64-trunc step))))
+
+  ;; Norm accumulators can be positive infinity even without an inf flag.
+  (def- nonneg-or-inf? ((x f64)) -> bool (or (f64> x 0.0) (f64= x 0.0)))
+
+  ;; Legacy checkpoints permit nonfinite telemetry only as indicated by their flags.
+  (def- checkpoint-valid? ((m (map i64 int)) (ns f64) (tn f64) (clip f64) (ai int) (fi int)) -> bool
+    (let* ((step (f32-bits->f64 (map-get m 48))) (scale (f32-bits->f64 (map-get m 52)))
+           (bp1 (bits->f64 (u64 (map-get m 32)))) (bp2 (bits->f64 (u64 (map-get m 40))))
+           (lr (bits->f64 (u64 (map-get m 88)))) (growth (bits->f64 (u64 (map-get m 64))))
+           (backoff (bits->f64 (u64 (map-get m 80)))) (acc (bits->f64 (u64 (map-get-or m 0 0)))))
+      (and (step-ok? step 16777216.0) (nonneg? bp1) (not (f64> bp1 1.0)) (nonneg? bp2) (not (f64> bp2 1.0))
+           (scale-ok? scale) (nonneg? lr) (num/f64-finite-p growth) (f64> growth 1.0)
+           (f64> backoff 0.0) (f64< backoff 1.0) (or (= ai 1) (nonneg-or-inf? acc))
+           (or (= fi 1) (and (nonneg? clip) (nonneg-or-inf? ns) (nonneg-or-inf? tn))))))
+
+  ;; Commit a fully validated checkpoint, preserving raw NaN payloads and zero signs.
+  (def- restore-image! ((p i64) (m (map i64 int)) (n i64)) -> Reply !ffi
+    (let* ((ai (map-get-or m 8 0))
+           (fi (map-get-or m 20 0))
+           (ns (f32-bits->f64 (map-get-or m 72 0)))
+           (cb (map-get-or m 24 1065353216))
+           (clip (f32-bits->f64 cb))
+           (tb (if (fx>= n 14) (map-get m 16) (f64->f32-bits (if (= fi 1) (num/f64-inf) (ho-sqrt ns)))))
+           (tn (f32-bits->f64 tb))
+           (acc (map-get-or m 0 0))
+           (nf
+             (cond
+               ((fx= n 17) (map-get m 96))
+               ((or (= ai 1) (not (= (u64-and (u64 acc) 9223372036854775807) 0)))
+                1)
+               (t 0))))
+      (if (not (checkpoint-valid? m ns tn clip ai fi)) (invalid "OPTIM_STATE_RESTORE invalid field values")
+        (progn
+          (rt/rt-memset p 0 256)
+          (ffi-write-u64 p 0 (u64 acc)) (ffi-write-i32 p 8 ai)
+          (ffi-write-i32 p 16 tb) (ffi-write-f32 p 20 (f64 fi)) (ffi-write-i32 p 24 cb)
+          (ffi-write-u64 p 32 (u64 (map-get m 32))) (ffi-write-u64 p 40 (u64 (map-get m 40)))
+          (ffi-write-i32 p 48 (map-get m 48)) (ffi-write-i32 p 52 (map-get m 52))
+          (ffi-write-i32 p 56 (map-get m 56)) (ffi-write-i32 p 60 (map-get m 60))
+          (ffi-write-u64 p 64 (u64 (map-get m 64))) (ffi-write-i32 p 72 (map-get-or m 72 0))
+          (ffi-write-i32 p 76 (map-get m 76)) (ffi-write-u64 p 80 (u64 (map-get m 80)))
+          (ffi-write-u64 p 88 (u64 (map-get m 88))) (ffi-write-u8 p 96 nf)
+          (empty-ok)))))
+
+  ;; Historical payloads have 10, 13, 14, 16 or 17 fields following the handle.
+  (def- state-restore ((st rt/RtState) (a (list str))) -> Reply !ffi
+    (let ((n (fx- (len a) 1)))
+      (if (not (member n (list 10 13 14 16 17))) (parse-error "invalid optimizer checkpoint field count")
+        (ho-ok ((m (checkpoint-fields (cdr a) (checkpoint-schema n) (map))) (p (state-ptr st (car a) t)))
+          (restore-image! p m n)))))
+
+  ;; Multi-step includes the state and all tuples in one interval sweep.
+  (struct Span (start i64) (end int) (write bool))
+
+  ;; Empty buffers have no byte footprint, regardless of their address.
+  (def- note-buffer ((seen (list Span)) (x rt/TensorSlot) (write bool)) -> (list Span)
+    (if (fx= (rt/tensorslot-nbytes x) 0) seen
+      (cons (make-span (rt/tensorslot-host-ptr x) (slot-end x) write) seen)))
+
+  ;; Sort once in O(N log N), then check overlaps in one forward pass.
+  (def- span-before? ((a Span) (b Span)) -> bool (fx<= (span-start a) (span-start b)))
+
+  ;; A read may overlap earlier reads but not any earlier write.
+  (def- spans-disjoint? ((xs (list Span)) (end int) (write-end int)) -> bool
+    (if (null xs) t
+      (let* ((x (car xs)) (wr (span-write x)) (next (span-end x)))
+        (and (>= (span-start x) (if wr end write-end))
+             (spans-disjoint? (cdr xs) (if (> next end) next end)
+                              (if (and wr (> next write-end)) next write-end))))))
+
+  ;; Resolve dtype, flat extent and write footprint for one tuple.
+  (def- multi-group ((st rt/RtState) (xs (list rt/TensorSlot)) (amp bool) (zero bool) (seen (list Span))) -> Reply !ffi
+    (let* ((p (nth 0 xs)) (g (nth 1 xs)) (m (nth 2 xs)) (v (nth 3 xs))
+           (model (if amp (nth 4 xs) nil)) (dt (if amp 8 0)) (n (rt/tensorslot-numel p)))
+      (cond
+        ((not (and (slot-is? p 0 0) (slot-is? g dt 0) (slot-is? m 0 0) (slot-is? v 0 0)
+                   (or (not amp) (slot-is? model 8 0)))) (invalid "invalid multi-step operand dtype or backend"))
+        ((not (and (fx= n (rt/tensorslot-numel g)) (fx= n (rt/tensorslot-numel m)) (fx= n (rt/tensorslot-numel v))
+                   (or (not amp) (fx= n (rt/tensorslot-numel model))))) (bad-shape "multi-step operand sizes differ"))
+        ((not (and (writable? st p) (writable? st m) (writable? st v)
+                   (or (not zero) (writable? st g)) (or (not amp) (writable? st model))))
+         (invalid "multi-step write target is borrowed"))
+        (t (let ((spans (note-buffer (note-buffer (note-buffer (note-buffer seen p t) g zero) m t) v t)))
+             (rt/ok-val (cons (make-adambuf p g m v model) (if amp (note-buffer spans model t) spans))))))))
+
+  ;; Validate every group and all intervals before updating the first buffer.
+  (def- multi-groups ((st rt/RtState) (xs (list rt/TensorSlot)) (arity i64) (zero bool)
+                      (seen (list Span)) (rev (list AdamBuf))) -> Reply !ffi
+    (if (null xs)
+      (if (spans-disjoint? (wire/sort-list seen span-before?) 0 0) (rt/ok-val (reverse rev))
+        (invalid "multi-step buffers alias"))
+      (ho-ok ((g (multi-group st xs (fx= arity 5) zero seen)))
+        (multi-groups st (drop-args xs arity) arity zero (cdr g) (cons (car g) rev)))))
+
+  ;; Test a feature bit in the legacy multi-step mask.
+  (def- feature? ((flags i64) (bit i64)) -> bool (not (fx= (fxand flags bit) 0)))
+
+  ;; Controls shared by all tensors in a fused multi-step launch.
+  (struct Multi (inv f64) (clip f64) (omb1 f64) (b2 f64) (omb2 f64) (eps f64) (decay f64)
+                (use-decay bool) (decoupled bool) (zero bool) (bias Bias))
+
+  ;; Round binary32 to BF16 with ties to even, retaining the legacy NaN bits.
+  (def- f32->bf16-bits ((x f64)) -> i64
+    (let ((u (f64->f32-bits x)))
+      (if (fx> (fxand u 2147483647) 2139095040)
+        (fxshr u 16)
+        (fxshr (fx+ u (fx+ 32767 (fxand (fxshr u 16) 1))) 16))))
+
+  ;; Apply the f32 fused lerp, second moment, and final weight update.
+  (def- multi-update! ((p i64) (g i64) (m i64) (v i64) (model i64) (n i64) (ctl Multi)) -> i64 !ffi
+    (if (fx= n 0) 0
+      (let* ((amp (not (= model 0))) (width (if amp 2 4))
+             (w (ffi-read-f32 p 0)) (m0 (ffi-read-f32 m 0)) (v0 (ffi-read-f32 v 0))
+             (x0 (ho-mul (ho-mul (load-grad g 0 (if amp 8 0)) (multi-inv ctl)) (multi-clip ctl)))
+             (x (if (and (multi-use-decay ctl) (not (multi-decoupled ctl))) (f32-fma (multi-decay ctl) w x0) x0))
+             (p0 (if (and (multi-use-decay ctl) (multi-decoupled ctl)) (ho-mul w (multi-decay ctl)) w))
+             (diff (ho-sub x m0)) (q (multi-omb1 ctl))
+             (m1 (if (f64< q 0.5) (f32-fma q diff m0) (f32-fma diff (f64* -1.0 (ho-sub 1.0 q)) x)))
+             (v1 (f32-fma (multi-omb2 ctl) (ho-mul x x) (ho-mul v0 (multi-b2 ctl))))
+             (bias (multi-bias ctl)) (denom (ho-add (ho-div (ho-sqrt v1) (bias-sqrt-2 bias)) (multi-eps ctl)))
+             (p1 (f32-fma (bias-step-size bias) (ho-div m1 denom) p0)))
+        (ffi-write-f32 p 0 p1) (ffi-write-f32 m 0 m1) (ffi-write-f32 v 0 v1)
+        (if amp (ffi-write-u16 model 0 (f32->bf16-bits p1)) 0)
+        (if (multi-zero ctl) (if amp (ffi-write-u16 g 0 0) (ffi-write-i32 g 0 0)) 0)
+        (multi-update! (fx+ p 4) (fx+ g width) (fx+ m 4) (fx+ v 4) (if amp (fx+ model 2) 0) (fx- n 1) ctl))))
+
+  ;; Skip keeps weights, moments and model unchanged, but ZERO_GRAD still applies.
+  (def- multi-apply! ((groups (list AdamBuf)) (ctl Multi) (skip bool)) -> i64 !ffi
+    (if (null groups) 0
+      (let* ((x (car groups)) (p (adambuf-p x)) (g (adambuf-g x)) (model (adambuf-model x)))
+        (if skip
+          (if (multi-zero ctl) (rt/rt-memset (rt/tensorslot-host-ptr g) 0 (rt/tensorslot-nbytes g)) 0)
+          (multi-update! (rt/tensorslot-host-ptr p) (rt/tensorslot-host-ptr g) (rt/tensorslot-host-ptr (adambuf-m x))
+                         (rt/tensorslot-host-ptr (adambuf-v x)) (if model (rt/tensorslot-host-ptr model) 0)
+                         (rt/tensorslot-numel p) ctl))
+        (multi-apply! (cdr groups) ctl skip))))
+
+  ;; Require a fresh norm round and a valid step before writing any buffers.
+  (def- multi-run ((p i64) (groups (list AdamBuf)) (h Adam) (flags i64)) -> Reply !ffi
+    (let* ((norm (feature? flags 1)) (skip (and norm (not (f64= (ffi-read-f32 p 20) 0.0))))
+           (status (fxand (ffi-read-u8 p 96) 3)) (step (ffi-read-f32 p 48)))
+      (cond
+        ((and norm (not (fx= status 2))) (invalid "USE_NORM requires a fresh finalized GRAD_NORM_MULTI"))
+        ((not (or (step-ok? step 16777215.0) (and skip (f64= step 16777216.0)))) (invalid "multi-step counter reached 2^24 or is invalid"))
+        (t (let* ((lr (if (feature? flags 32) (ffi-read-f64 p 88) (adam-lr h)))
+                  (p1 (f64* (ffi-read-f64 p 32) (adam-b1 h))) (p2 (f64* (ffi-read-f64 p 40) (adam-b2 h)))
+                  (dc (feature? flags 4)) (wd (adam-wd h))
+                  (ctl (make-multi (if (feature? flags 2) (f32-round (f64/ 1.0 (ffi-read-f32 p 52))) 1.0)
+                                   (if norm (ffi-read-f32 p 24) 1.0) (ho-sub 1.0 (adam-b1 h)) (f32-round (adam-b2 h))
+                                   (ho-sub 1.0 (adam-b2 h)) (f32-round (adam-eps h))
+                                   (f32-round (if dc (f64- 1.0 (f64* lr wd)) wd))
+                                   (not (f64= wd 0.0)) dc (feature? flags 8) (bias (f64* -1.0 lr) p1 p2))))
+             (multi-apply! groups ctl skip)
+             (if (not (feature? flags 64))
+               (progn
+                 (if skip (ffi-write-i32 p 76 (fxand (fx+ (ffi-read-u32 p 76) 1) 4294967295))
+                   (progn (ffi-write-f64 p 32 p1) (ffi-write-f64 p 40 p2) (ffi-write-f32 p 48 (ho-add step 1.0))))
+                 (if norm (ffi-write-u8 p 96 0) 0)) 0)
+             (empty-ok))))))
+
+  ;; Validate the header before resolving the flattened operand tuples.
+  (def- multi-step ((st rt/RtState) (a (list str)) (arity i64)) -> Reply !ffi
+    (if (fx< (len a) 8) (parse-error "incomplete multi-step header")
+      (let* ((n (signed (nth 7 a))) (flags (uint (nth 6 a))) (h (adam-args (cdr a) 0))
+             (k (if (and (fixnump n) (fx<= 1 n) (fx<= n 512)) (product n arity) -1)) (tail (drop-args a 8)))
+        (if (not (and (uint (car a)) (fx>= k 0) (fx= (len tail) k) (fixnump flags) (fx<= flags 127) h
+                      (not (feature? flags 16)) (or (not (feature? flags 2)) (feature? flags 1))
+                      (nonneg? (adam-lr h)) (beta? (adam-b1 h)) (beta? (adam-b2 h)) (nonneg? (adam-eps h)) (nonneg? (adam-wd h))))
+          (parse-error "invalid multi-step arguments")
+          (ho-ok ((state (get-slot st (car a))) (slots (take-slots st tail k nil)))
+            (if (not (and (state-slot? state) (writable? st state))) (invalid "invalid multi-step optimizer state")
+              (ho-ok ((groups (multi-groups st slots arity (feature? flags 8) (note-buffer nil state t) nil)))
+                (multi-run (rt/tensorslot-host-ptr state) groups h flags))))))))
+
+  ;; No external provider is needed for the 17 standalone optimizer verbs.
+  (def- no-provider ((_st rt/RtState) (verb str) (_args (list str))) -> Reply
+    (rt/err-val "ERR_UNSUPPORTED" (cat "compatibility provider not installed: " verb)))
+
+  ;; Invoke an optimizer verb without dynamic dispatch. Use compat-ho-call-with
+  ;; to wire the five hybrid and one plan verb to their providers.
+  (def compat-ho-call ((st rt/RtState) (verb str) (args (list str))) -> Reply !ffi
+    (compat-ho-call-with st verb args no-provider))
+
+  ;; Provider contracts: PLAN_INFO/EXEC use the plan registry protocol;
+  ;; HYBRID_TBE_STATS/LOOKUP/UPDATE/DESTROY use the resident f32 cache protocol.
+  ;; LOOKUP returns a newly owned f32 slot; PLAN_EXEC owns cleanup on failure.
+  (def (compat-ho-call-with !e) ((st rt/RtState) (verb str) (args (list str))
+                                 (invoke (fn (rt/RtState str (list str)) Reply !e))) -> Reply (!ffi !e)
+    (if (rt/rt-poisoned? st) (rt/err-val "ERR_SESSION_POISONED" (cat "session poisoned: " verb))
+      (case verb
+      ("GRAD_FINITE_INIT" (finite-op st args nil))
+      ("GRAD_FINITE_CHECK" (finite-op st args t))
+      ("GRAD_FINITE_POLL_ASYNC" (poll-op st args t))
+      (("GRAD_FINITE_POLL_READ" "GRAD_FINITE_POLL_WAIT") (poll-op st args nil))
+      ("GRAD_FINITE_INFO" (guard-info st))
+      ("GRAD_GUARD_STEP_ADVANCE" (guard-advance st args))
+      ("GRAD_GUARD_SCALE_SET" (guard-scale st args))
+      ("ADAMW_STEP_GUARDED" (guard-adam st args))
+      ("ROWWISE_ADAGRAD_GUARDED" (guard-row st args))
+      ("ADAMW_MULTI_STEP" (multi-step st args 4))
+      ("ADAMW_AMP_MULTI_STEP" (multi-step st args 5))
+      ("OPTIM_STATE_NEW" (state-new st args))
+      ("OPTIM_STATE_READ" (state-read st args nil))
+      ("OPTIM_STATE_DUMP" (state-read st args t))
+      ("OPTIM_STATE_SET" (state-set st args))
+      ("OPTIM_STATE_RESTORE" (state-restore st args))
+        ("HYBRID_TBE_PREFETCH" (hybrid-call st args 0 invoke))
+        ("HYBRID_TBE_FWD" (hybrid-call st args 1 invoke))
+        ("HYBRID_TBE_BWD_ADAGRAD" (hybrid-call st args 2 invoke))
+        ("HYBRID_TBE_SYNC" (hybrid-call st args 3 invoke))
+        ("HYBRID_TBE_FREE" (hybrid-call st args 4 invoke))
+        ("PLAN_DECODE_GREEDY" (decode-loop st (decode-begin st args invoke) invoke))
+        (else (rt/err-val "ERR_UNKNOWN_VERB" verb)))))
+
+  ;; Capture only the preexisting provider registry, not the accumulating handlers.
+  (def- bind-compat ((reg rt/VerbRegistry) (base rt/VerbRegistry) (names (list str))) -> rt/VerbRegistry (!ffi !dyn)
+    (if (null names) reg
+      (let ((verb (car names)))
+        (bind-compat
+          (rt/verb-register! reg verb
+            (lambda ((st rt/RtState) (args (list str))) -> Reply
+              (compat-ho-call-with st verb args
+                (lambda ((owner rt/RtState) (name str) (tokens (list str))) -> Reply
+                  (rt/verb-dispatch base owner name tokens)))))
+          base (cdr names)))))
+
+  ;; Install all 23 names, leaving preexisting providers in place.
+  (def register-compat-hybrid-optim-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
+    (bind-compat reg reg
+      '("GRAD_FINITE_INIT" "GRAD_FINITE_CHECK" "GRAD_FINITE_POLL_ASYNC" "GRAD_FINITE_POLL_READ" "GRAD_FINITE_POLL_WAIT"
+        "GRAD_FINITE_INFO" "GRAD_GUARD_STEP_ADVANCE" "GRAD_GUARD_SCALE_SET" "ADAMW_STEP_GUARDED" "ROWWISE_ADAGRAD_GUARDED"
+        "ADAMW_MULTI_STEP" "ADAMW_AMP_MULTI_STEP" "OPTIM_STATE_NEW" "OPTIM_STATE_READ" "OPTIM_STATE_SET" "OPTIM_STATE_DUMP"
+        "OPTIM_STATE_RESTORE" "HYBRID_TBE_PREFETCH" "HYBRID_TBE_FWD" "HYBRID_TBE_BWD_ADAGRAD" "HYBRID_TBE_SYNC"
+        "HYBRID_TBE_FREE" "PLAN_DECODE_GREEDY")))
+
+  ;; Forget the hybrid accumulators on the owning thread, including after poison.
+  (def compat-ho-close-all! ((st rt/RtState)) -> i64 !ffi
+    (let* ((raw (rt/rtstate-raw st)) (h (ffi-read-i64-fx raw (accum-word))))
+      (if (and (fx> h 0) (fx= (ffi-handle-valid-p h) 1)) (ffi-handle-free h) 0)
+      (ffi-write-i64 raw (accum-word) 0)
+      0))
+
+  ;; Bound traversal before inspecting a dynamic stop list.
+  (def- signed-set ((a (list str)) (acc (map int bool))) -> Reply
+    (if (null a) (rt/ok-val acc)
+      (let ((n (signed (car a))))
+        (if (null n) (parse-error "bad PLAN_DECODE_GREEDY stop id")
+          (signed-set (cdr a) (map-put acc n t))))))
+
+  ;; A decode that waits for the outputs of its next PLAN_EXEC. The first handle that call can make is first.
+  (struct Decode (bind (list str)) (meta str) (stops (map int bool)) (steps i64) (bs i64) (count i64) (rev (list i64)) (first i64))
+
+  ;; Return (exec . Decode): the caller must run PLAN_EXEC on decode-bind and hand its result to decode-feed!.
+  (def- wait-exec ((st rt/RtState) (d Decode)) -> Reply !ffi
+    (cons 'exec (decode-with-first d (ffi-read-i64-fx (rt/rtstate-raw st) 0))))
+
+  ;; Parse the legacy count-delimited replay bindings without indexing past the list, and start decoding.
+  (def (decode-begin !e) ((st rt/RtState) (a (list str))
+                          (invoke (fn (rt/RtState str (list str)) Reply !e))) -> Reply (!ffi !e)
+    (let* ((err (parse-error "expected plan n block_size meta n_kv kv... n_stop ids...")) (n (len a)))
+      (cond
+        ((rt/rt-poisoned? st) (rt/err-val "ERR_SESSION_POISONED" "session poisoned: PLAN_DECODE_GREEDY"))
+        ((fx< n 6) err)
+        (t
+        (let ((steps (signed (nth 1 a))) (bs (signed (nth 2 a))) (meta (uint (nth 3 a))) (nk (signed (nth 4 a))))
+          (if (not (and (fixnump steps) (fx<= 1 steps) (fx<= steps 1000000) (fixnump bs) (fx<= 1 bs) (fx<= bs 2147483647) meta
+                        (fixnump nk) (fx<= 0 nk) (fx<= nk 4095) (fx>= n (fx+ nk 6)))) err
+            (let* ((i (fx+ nk 5)) (nst (signed (nth i a))))
+              (if (not (and (fixnump nst) (fx<= 0 nst) (fx<= nst 64) (fx= n (fx+ (fx+ i 1) nst)))) err
+                (decode-plan st (car a) (nth 3 a) (take-args (drop-args a 5) nk nil) (drop-args a (fx+ i 1)) steps bs invoke)))))))))
+
+  ;; Copy the length-checked KV prefix once; all runs reuse it.
+  (def- take-args ((a (list str)) (n i64) (rev (list str))) -> (list str)
+    (if (fx= n 0) (reverse rev) (take-args (cdr a) (fx- n 1) (cons (car a) rev))))
+
+  ;; PLAN_INFO validates the plan before the stop-id tokens are interpreted.
+  (def- (decode-plan !e) ((st rt/RtState) (id str) (meta str) (kv (list str)) (stop (list str)) (steps i64) (bs i64)
+                         (invoke (fn (rt/RtState str (list str)) Reply !e))) -> Reply (!ffi !e)
+    (if (rt/rt-is-cuda st) (rt/err-val "ERR_UNSUPPORTED" "PLAN_DECODE_GREEDY needs the CPU dispatcher")
+      (let* ((no-plan (invalid "PLAN_DECODE_GREEDY needs a live plan returning [probe, logits]"))
+             (plan-id (signed id))
+             (r (if (and plan-id (<= 1 plan-id) (<= plan-id 1152921504606846975))
+                  (invoke st "PLAN_INFO" (list (str plan-id))) no-plan)))
+        (cond
+          ((and (eq (car r) 'err) (member (rt/rterr-code (cdr r)) '("ERR_SESSION_POISONED" "ERR_UNSUPPORTED"))) r)
+          ((or (eq (car r) 'err) (not (mapp (cdr r))) (not (equal (map-get-or (cdr r) "state" nil) "compiled"))
+               (not (= (len (map-get-or (cdr r) "outputs" nil)) 2))) no-plan)
+          (t (ho-ok ((stops (signed-set stop (map))) (m (decode-meta-slot st meta)))
+            (if (not (valid-kv? kv)) (parse-error "bad PLAN_RUN input handle")
+              (ho-ok ((live (take-slots st kv (len kv) nil)))
+                (wait-exec st (make-decode (cons (str plan-id) (cons meta kv)) meta stops steps bs 0 nil 0))))))))))
+
+  ;; PLAN_EXEC can run effectful ops. Never retain a metadata pointer across replay.
+  (def- decode-meta-slot ((st rt/RtState) (handle str)) -> Reply !ffi
+    (let ((r (get-slot st handle)))
+      (if (and (eq (car r) 'ok) (slot-is? (cdr r) 2 5) (writable? st (cdr r))) r
+        (stale "PLAN_DECODE_GREEDY metadata must be writable i32 [>= 5]"))))
+
+  ;; Parameter tokens are decimal handles, not arbitrary PLAN_EXEC literals.
+  (def- valid-kv? ((a (list str))) -> bool
+    (or (null a) (and (not (null (uint (car a)))) (valid-kv? (cdr a)))))
+
+  ;; The first probe lane is a nonpositive token encoding. The second certifies finiteness.
+  (def- probe-token ((st rt/RtState) (handle any)) -> i64 !ffi
+    (let ((r (if (fixnump handle) (rt/rt-tensor-get st handle) nil)))
+      (if (and r (eq (car r) 'ok) (slot-is? (cdr r) 0 2) (fx= (rt/tensorslot-numel (cdr r)) 2))
+        (let* ((p (rt/tensorslot-host-ptr (cdr r))) (a (ffi-read-f32 p 0)) (b (ffi-read-f32 p 4)))
+          (if (and (num/f64-finite-p a) (num/f64-finite-p b) (not (f64> a 0.0)) (not (f64< a -16777216.0)))
+            (f64->int (f64- 0.0 a)) -1))
+        -1)))
+
+  ;; PLAN_EXEC can return borrowed handles: free only newly allocated outputs.
+  (def- free-decode-outputs ((st rt/RtState) (outputs any) (first i64)) -> i64 !ffi
+    (if (not (pairp outputs)) 0
+      (let ((h (car outputs)))
+        (if (and (fixnump h) (fx>= h first)) (rt/rt-tensor-free! st h) 0)
+        (free-decode-outputs st (cdr outputs) first))))
+
+  ;; Advance only between successful, non-stop steps; the final step leaves metadata as run.
+  (def- advance-meta! ((m rt/TensorSlot) (tok i64) (bs i64)) -> bool !ffi
+    (let* ((p (rt/tensorslot-host-ptr m)) (pos (fx+ (ffi-read-i32 p 4) 1)) (page (fx/ pos bs)))
+      (if (or (fx< pos 1) (fx> pos 2147483647) (fx>= page (fx- (rt/tensorslot-numel m) 4))) nil
+        (progn
+          (ffi-write-i32 p 0 tok) (ffi-write-i32 p 4 pos)
+          (ffi-write-i32 p 8 (ffi-read-u32 p (product (fx+ 4 page) 4)))
+          (ffi-write-i32 p 12 (fxmod pos bs))
+          t))))
+
+  ;; Buffer the decimal reply once, in the same order as the legacy loop.
+  (def- push-tokens ((sb !strbuf) (xs (list i64))) -> str
+    (if (null xs) (strbuf-to-str sb)
+      (push-tokens (strbuf-push-i64! (strbuf-push-byte! sb 32) (car xs)) (cdr xs))))
+
+  ;; Every successful reply contains status, count, and exactly count token ids.
+  (def- decode-reply ((status i64) (n i64) (rev (list i64))) -> Reply
+    (let (((sb !strbuf) (strbuf-push-i64! (strbuf-push-byte! (strbuf-push-i64! (strbuf-new 64) status) 32) n)))
+      (rt/ok-val (push-tokens sb (reverse rev)))))
+
+  ;; Take the result of one PLAN_EXEC and retire its transient outputs immediately. Returns (exec . Decode) when
+  ;; another step has to run, and the final reply otherwise.
+  (def decode-feed! ((st rt/RtState) (d Decode) (r Reply)) -> Reply !ffi
+    (ho-ok ((outputs r))
+      (let* ((pair? (and (pairp outputs) (pairp (cdr outputs)) (null (cdr (cdr outputs))))) (count (decode-count d))
+             (tok (if pair? (probe-token st (car outputs)) -1)) (next (fx+ count 1)) (xs (cons tok (decode-rev d))))
+        (free-decode-outputs st outputs (decode-first d))
+        (cond ((rt/rt-poisoned? st) (rt/err-val "ERR_SESSION_POISONED" "session poisoned: PLAN_DECODE_GREEDY"))
+              ((not pair?) (rt/err-val "ERR_INTERNAL" "PLAN_DECODE_GREEDY: plan must return [probe, logits]"))
+              ((fx< tok 0) (decode-reply 2 count (decode-rev d)))
+              ((map-has (decode-stops d) tok) (decode-reply 1 next xs))
+              ((fx= next (decode-steps d)) (decode-reply 0 next xs))
+              (t (ho-ok ((m (decode-meta-slot st (decode-meta d))))
+                   (if (advance-meta! m tok (decode-bs d))
+                     (wait-exec st (decode-with-count (decode-with-rev d xs) next))
+                     (decode-reply 3 next xs))))))))
+
+  ;; Drive a decode to its end, running each PLAN_EXEC through the provider.
+  (def- (decode-loop !e) ((st rt/RtState) (r Reply) (invoke (fn (rt/RtState str (list str)) Reply !e))) -> Reply (!ffi !e)
+    (if (eq (car r) 'exec)
+      (let (((d Decode) (cdr r)))
+        (decode-loop st (decode-feed! st d (invoke st "PLAN_EXEC" (decode-bind d))) invoke))
+      r))
+
+  ;; The existing cache API accepts resident f32 tables only. Validate the
+  ;; legacy batch before asking it to make a single cache reservation.
+  (struct Batch (dim i64) (offsets (list i64)) (rows (list i64)) (unique (list i64)))
+
+  ;; Wrong tensor handles, dtypes, and lengths share the hybrid argument error.
+  (def- index-slot ((st rt/RtState) (tok str) (lo i64) (hi i64)) -> Reply !ffi
+    (let ((r (get-slot st tok)))
+      (if (and (eq (car r) 'ok) (or (slot-is? (cdr r) 2 lo) (slot-is? (cdr r) 4 lo))
+               (fx<= (rt/tensorslot-numel (cdr r)) hi)) r
+        (invalid "hybrid ids and CSR offsets must be live i32/i64 tensors"))))
+
+  ;; A stored i64 may exceed the tagged range, so compare it without narrowing.
+  (def- index-lane ((p i64) (width i64)) -> int !ffi
+    (if (fx= width 4) (ffi-read-i32 p 0) (ffi-read-i64 p 0)))
+
+  ;; Build stable first-occurrence deduplication and an occurrence-to-row map.
+  (def- index-rows ((p i64) (w i64) (n i64) (rows i64) (cap i64) (seen (map i64 i64))
+                    (unique (list i64)) (rev (list i64)) (count i64)) -> Reply !ffi
+    (if (fx= n 0) (rt/ok-val (cons (reverse unique) (reverse rev)))
+      (let ((row (index-lane p w)))
+        (cond ((or (not (fixnump row)) (fx< row 0) (fx>= row rows)) (rt/err-val "ERR_RANGE" "hybrid row index is out of range"))
+              ((map-has seen row) (index-rows (fx+ p w) w (fx- n 1) rows cap seen unique (cons (map-get seen row) rev) count))
+              ((fx= count cap) (rt/err-val "ERR_RANGE" "hybrid batch has more distinct rows than cache slots"))
+              (t (index-rows (fx+ p w) w (fx- n 1) rows cap (map-put seen row count) (cons row unique) (cons count rev) (fx+ count 1)))))))
+
+  ;; Check monotone CSR offsets, including the initial zero and exact terminal offset.
+  (def- index-offsets ((p i64) (w i64) (n i64) (start i64) (end i64) (rev (list i64))) -> Reply !ffi
+    (if (fx= n 0)
+      (if (fx= start end) (rt/ok-val (reverse rev)) (invalid "hybrid CSR offsets must span the index buffer in order"))
+      (let ((x (index-lane p w)))
+        (if (or (not (fixnump x)) (fx< x start) (fx> x end) (and (null rev) (not (fx= x 0))))
+          (invalid "hybrid CSR offsets must span the index buffer in order")
+          (index-offsets (fx+ p w) w (fx- n 1) x end (cons x rev))))))
+
+  ;; Read offsets before IDs so a malformed CSR never changes cache state.
+  (def- read-batch-offsets ((st rt/RtState) (tok str) (n i64)) -> Reply !ffi
+    (if (equal tok "") (rt/ok-val nil)
+      (ho-ok ((off (index-slot st tok 2 1048577)))
+        (index-offsets (rt/tensorslot-host-ptr off) (rt/dtype-size (rt/tensorslot-dtype off))
+                       (rt/tensorslot-numel off) 0 n nil))))
+
+  ;; Check table geometry and materialize all batch metadata before the cache is touched.
+  (def- hybrid-batch ((st rt/RtState) (info (map str any)) (ix str) (off str)) -> Reply !ffi
+    (ho-ok ((ids (index-slot st ix 0 1048576))
+            (offsets (read-batch-offsets st off (rt/tensorslot-numel ids)))
+            (rows (index-rows (rt/tensorslot-host-ptr ids) (rt/dtype-size (rt/tensorslot-dtype ids)) (rt/tensorslot-numel ids)
+                              (map-get info "rows") (map-get info "capacity") (map) nil nil 0)))
+      (rt/ok-val (make-batch (map-get info "dim") offsets (cdr rows) (car rows)))))
+
+  ;; Write the deduplicated IDs into a temporary tensor consumed by both cache verbs.
+  (def- write-indices! ((ptr i64) (xs (list i64))) -> i64 !ffi
+    (if (null xs) 0
+      (progn (ffi-write-i64 ptr 0 (car xs)) (write-indices! (fx+ ptr 8) (cdr xs)))))
+
+  ;; Allocate the distinct-id tensor once, to avoid touching the cache per duplicate.
+  (def- unique-index ((st rt/RtState) (xs (list i64))) -> Reply !ffi
+    (ho-ok ((slot (rt/rt-tensor-alloc! st 4 (list (len xs)) nil)))
+      (write-indices! (rt/tensorslot-host-ptr slot) xs)
+      (rt/ok-val (rt/tensorslot-handle slot))))
+
+  ;; Open the accumulator root only for a nonempty backward call.
+  (def- accum-open! ((st rt/RtState)) -> Reply !ffi
+    (let* ((raw (rt/rtstate-raw st)) (old (ffi-read-i64-fx raw (accum-word))))
+      (cond
+        ((fx= old 0)
+         (let ((h (ffi-handle-new (map))))
+           (if (fx<= h 0) (rt/err-val "ERR_OOM" "no free hybrid accumulator root")
+             (progn (ffi-write-i64 raw (accum-word) h) (rt/ok-val h)))))
+        ((fx= (ffi-handle-valid-p old) 1) (rt/ok-val old))
+        (t (rt/err-val "ERR_INTERNAL" "hybrid accumulators belong to another thread")))))
+
+  ;; Release a root that has no published accumulators, including after an error.
+  (def- accum-drop-empty! ((st rt/RtState) (h i64)) -> i64 !ffi
+    (if (fx= (map-len (ffi-handle-get h)) 0) (compat-ho-close-all! st) 0))
+
+  ;; Forget one table after its provider has successfully destroyed it.
+  (def- accum-forget! ((st rt/RtState) (id int)) -> i64 !ffi
+    (let ((h (ffi-read-i64-fx (rt/rtstate-raw st) (accum-word))))
+      (if (and (fx> h 0) (fx= (ffi-handle-valid-p h) 1))
+        (progn (ffi-handle-set h (map-del (ffi-handle-get h) id)) (accum-drop-empty! st h)) 0)))
+
+  ;; Add or scale one complete row using the legacy f32 arithmetic.
+  (def- add-row! ((out i64) (src i64) (n i64) (scale f64) (scaled bool)) -> i64 !ffi
+    (if (fx= n 0) 0
+      (let ((v (ffi-read-f32 src 0)))
+        (ffi-write-f32 out 0 (ho-add (ffi-read-f32 out 0) (if scaled (ho-mul v scale) v)))
+        (add-row! (fx+ out 4) (fx+ src 4) (fx- n 1) scale scaled))))
+
+  ;; Scale a pooled mean after summing the original occurrence order.
+  (def- scale-row! ((p i64) (n i64) (scale f64)) -> i64 !ffi
+    (if (fx= n 0) 0
+      (progn (ffi-write-f32 p 0 (ho-mul (ffi-read-f32 p 0) scale)) (scale-row! (fx+ p 4) (fx- n 1) scale))))
+
+  ;; Consume one bag from the occurrence list, returning its untouched tail.
+  (def- pool-occurrences! ((out i64) (rows i64) (which (list i64)) (count i64) (dim i64) (stride i64)) -> (list i64) !ffi
+    (if (fx= count 0) which
+      (progn
+        (add-row! out (fx+ rows (product (car which) stride)) dim 1.0 nil)
+        (pool-occurrences! out rows (cdr which) (fx- count 1) dim stride))))
+
+  ;; Empty bags are already zero; singleton bags need no mean scaling.
+  (def- pool-bags! ((out i64) (rows i64) (which (list i64)) (offsets (list i64)) (dim i64) (stride i64) (mean bool)) -> i64 !ffi
+    (if (null (cdr offsets)) 0
+      (let* ((n (fx- (cadr offsets) (car offsets))) (tail (pool-occurrences! out rows which n dim stride)))
+        (if (and mean (fx> n 1)) (scale-row! out dim (ho-div 1.0 (f32-round (f64 n)))) 0)
+        (pool-bags! (fx+ out stride) rows tail (cdr offsets) dim stride mean))))
+
+  ;; Legacy forward returns a flat f32 slot, not a pair of cache statistics.
+  (def- hybrid-forward ((st rt/RtState) (batch Batch) (rows i64) (mean bool)) -> Reply !ffi
+    (let* ((off (batch-offsets batch)) (dim (batch-dim batch)) (count (product (fx- (len off) 1) dim)))
+      (if (fx< count 0) (invalid "hybrid output extent overflow")
+        (ho-ok ((weights (rt/rt-tensor-get st rows)) (out (rt/rt-tensor-alloc! st 0 (list count) nil)))
+          (pool-bags! (rt/tensorslot-host-ptr out) (rt/tensorslot-host-ptr weights) (batch-rows batch) off dim (product dim 4) mean)
+          (rt/ok-val (rt/tensorslot-handle out))))))
+
+  ;; Scatter one bag's gradient to each referenced distinct row, in CSR order.
+  (def- scatter-occurrences! ((dst i64) (g i64) (which (list i64)) (count i64) (dim i64) (stride i64)
+                              (scale f64) (scaled bool)) -> (list i64) !ffi
+    (if (fx= count 0) which
+      (progn
+        (add-row! (fx+ dst (product (car which) stride)) g dim scale scaled)
+        (scatter-occurrences! dst g (cdr which) (fx- count 1) dim stride scale scaled))))
+
+  ;; Build one accumulated f32 gradient per row, without reordering contributions.
+  (def- scatter-bags! ((dst i64) (g i64) (which (list i64)) (off (list i64)) (dim i64) (stride i64)
+                       (mean bool) (one-row bool)) -> i64 !ffi
+    (if (null (cdr off)) 0
+      (let* ((n (fx- (cadr off) (car off)))
+             (scale (if (and mean (fx> n 1)) (ho-div 1.0 (f32-round (f64 n))) 1.0))
+             (tail (scatter-occurrences! dst g which n dim stride scale (not (and one-row (fx= n 1))))))
+        (scatter-bags! dst (fx+ g stride) tail (cdr off) dim stride mean one-row))))
+
+  ;; Hybrid Adagrad accumulates squared gradients in scalar column order.
+  (def- hybrid-squares ((g i64) (n i64) (ss f64) (active bool)) -> (pair f64 bool) !ffi
+    (if (fx= n 0) (cons ss active)
+      (let ((x (ffi-read-f32 g 0)))
+        (hybrid-squares (fx+ g 4) (fx- n 1) (ho-add ss (ho-mul x x)) (or active (not (f64= x 0.0)))))))
+
+  ;; Skip zero gradients before loading the weight, preserving its original bits.
+  ;; Divide the gradient first when the combined step is zero or nonfinite.
+  (def- hybrid-row-step! ((w i64) (g i64) (n i64) (lr f64) (denom f64) (step f64) (fast bool)) -> i64 !ffi
+    (if (fx= n 0) 0
+      (let ((x (ffi-read-f32 g 0)))
+        (if (not (f64= x 0.0))
+          (ffi-write-f32 w 0 (ho-sub (ffi-read-f32 w 0) (if fast (ho-mul x step) (ho-mul lr (ho-div x denom))))) 0)
+        (hybrid-row-step! (fx+ w 4) (fx+ g 4) (fx- n 1) lr denom step fast))))
+
+  ;; Apply one update per distinct row and keep its accumulator for later calls.
+  (def- hybrid-update-rows! ((w i64) (g i64) (xs (list i64)) (dim i64) (stride i64) (lr f64) (eps f64)
+                              (inv-d f64) (acc (map i64 f64))) -> (map i64 f64) !ffi
+    (if (null xs) acc
+      (let* ((row (car xs)) (ss (hybrid-squares g dim 0.0 nil))
+             (next (ho-add (map-get-or acc row 0.0) (ho-mul (car ss) inv-d))))
+        (if (cdr ss)
+          (let* ((denom (ho-add (ho-sqrt next) eps)) (step (ho-div lr denom)))
+            (hybrid-row-step! w g dim lr denom step (and (num/f64-finite-p step) (not (f64= step 0.0))))) 0)
+        (hybrid-update-rows! (fx+ w stride) (fx+ g stride) (cdr xs) dim stride lr eps inv-d (map-put acc row next)))))
+
+  ;; Store the cache updates before publishing their matching accumulators.
+  (def- (hybrid-backward !e) ((aux i64) (st rt/RtState) (id str) (batch Batch) (indices i64) (rows i64)
+                               (grad rt/TensorSlot) (lr f64) (eps f64) (mean bool)
+                               (invoke (fn (rt/RtState str (list str)) Reply !e))) -> Reply (!ffi !e)
+    (let* ((xs (batch-unique batch)) (n (len xs)) (dim (batch-dim batch)) (stride (product dim 4)))
+      (if (fx= n 0) (rt/ok-val 0)
+        (ho-ok ((weights (rt/rt-tensor-get st rows)) (scratch (rt/rt-host-alloc! st (product n stride))))
+          (let* ((all (ffi-handle-get aux)) (table (uint id)) (acc (map-get-or all table (map)))
+                 (wp (rt/tensorslot-host-ptr weights)))
+            (scatter-bags! scratch (rt/tensorslot-host-ptr grad) (batch-rows batch) (batch-offsets batch) dim stride mean (fx= n 1))
+            (let ((next (hybrid-update-rows! wp scratch xs dim stride lr eps (ho-div 1.0 (f32-round (f64 dim))) acc)))
+              (rt/rt-host-free! st scratch)
+              (ho-ok ((updated (invoke st "HYBRID_TBE_UPDATE" (list id (str indices) (str rows) "set"))))
+                (ffi-handle-set aux (map-put all table next))
+                (rt/ok-val n))))))))
+
+  ;; Check that a gradient matches flat [bags, dim], as the legacy handler does.
+  (def- hybrid-gradient ((st rt/RtState) (tok str) (batch Batch)) -> Reply !ffi
+    (let* ((r (get-slot st tok)) (n (product (fx- (len (batch-offsets batch)) 1) (batch-dim batch))))
+      (if (and (eq (car r) 'ok) (slot-is? (cdr r) 0 0) (fx= (rt/tensorslot-numel (cdr r)) n)) r
+        (invalid "hybrid bag gradients must be a matching f32 tensor"))))
+
+  ;; Verify a provider's owned row view before passing it into raw-memory kernels.
+  (def- row-view? ((st rt/RtState) (batch Batch) (rows any) (write bool)) -> bool !ffi
+    (and (fixnump rows)
+         (let* ((r (rt/rt-tensor-get st rows)) (slot (cdr r)))
+           (and (eq (car r) 'ok) (slot-is? slot 0 0) (or (not write) (writable? st slot))
+                (fx= (rt/tensorslot-numel slot) (product (len (batch-unique batch)) (batch-dim batch)))))))
+
+  ;; Wrap training so a failed first update cannot strand an unused root.
+  (def- (hybrid-train !e) ((st rt/RtState) (id str) (batch Batch) (indices i64) (rows i64) (grad rt/TensorSlot)
+                            (lr f64) (eps f64) (mean bool) (invoke (fn (rt/RtState str (list str)) Reply !e))) -> Reply (!ffi !e)
+    (if (null (batch-unique batch)) (rt/ok-val 0)
+      (ho-ok ((aux (accum-open! st)))
+        (let ((reply (hybrid-backward aux st id batch indices rows grad lr eps mean invoke)))
+          (accum-drop-empty! st aux)
+          reply))))
+
+  ;; Warm the validated rows, then always retire the temporary IDs and row view.
+  (def- (hybrid-run !e) ((st rt/RtState) (id str) (op i64) (batch Batch) (grad any)
+                          (lr f64) (eps f64) (mean bool) (invoke (fn (rt/RtState str (list str)) Reply !e))) -> Reply (!ffi !e)
+    (ho-ok ((indices (unique-index st (batch-unique batch))))
+      (let* ((first (ffi-read-i64-fx (rt/rtstate-raw st) 0))
+             (warm (invoke st "HYBRID_TBE_LOOKUP" (list id (str indices) "-" "sum")))
+             (r (ho-ok ((rows warm))
+                  (if (or (not (fixnump rows)) (fx< rows first))
+                    (rt/err-val "ERR_INTERNAL" "cache provider did not return an owned row view")
+                    (let ((done (cond
+                                  ((not (row-view? st batch rows (fx= op 2))) (rt/err-val "ERR_INTERNAL" "invalid cache row view"))
+                                  ((fx= op 0) (empty-ok))
+                                  ((fx= op 1) (hybrid-forward st batch rows mean))
+                                  (t (hybrid-train st id batch indices rows grad lr eps mean invoke)))))
+                      (rt/rt-tensor-free! st rows)
+                      done)))))
+        (rt/rt-tensor-free! st indices)
+        r)))
+
+  ;; Validate controls in legacy order before moving any cache rows.
+  (def- (hybrid-batch-call !e) ((st rt/RtState) (info (map str any)) (a (list str)) (op i64)
+                                 (invoke (fn (rt/RtState str (list str)) Reply !e))) -> Reply (!ffi !e)
+    (let* ((n (len a)) (xs (cdr a)) (id (str (map-get info "id")))
+           (mode (if (and (fx> op 0) (fx>= n 4)) (signed (nth 3 a)) 0)))
+      (cond
+        ((or (not (fx= n (case op (0 2) (1 4) (else 7)))) (not (uint (car xs)))
+             (and (fx> op 0) (let ((h (uint (cadr xs)))) (or (null h) (= h 0))))
+             (null mode) (not (or (= mode 0) (= mode 1)))) (parse-error "invalid hybrid prefetch or CSR arguments"))
+        ((fx= op 2)
+         (let ((lr (scalar (nth 5 a) 32)) (eps (scalar (nth 6 a) 32)))
+           (if (not (and (uint (nth 4 a)) lr eps (nn32? lr) (pos32? eps)))
+             (invalid "hybrid Adagrad needs finite lr >= 0 and eps > 0")
+             (ho-ok ((b (hybrid-batch st info (car xs) (cadr xs))) (g (hybrid-gradient st (nth 4 a) b)))
+               (hybrid-run st id op b g lr eps (= mode 1) invoke)))))
+        (t (ho-ok ((b (hybrid-batch st info (car xs) (if (fx= op 0) "" (cadr xs)))))
+             (hybrid-run st id op b nil 0.0 0.0 (= mode 1) invoke))))))
+
+  ;; Validate provider geometry before using it in byte or element products.
+  (def- hybrid-geometry? ((info any) (id int)) -> bool
+    (and (mapp info)
+         (let ((rows (map-get-or info "rows" nil)) (cap (map-get-or info "capacity" nil)) (dim (map-get-or info "dim" nil)))
+           (and (equal (map-get-or info "id" nil) id)
+                (fixnump rows) (fx> rows 0) (fixnump cap) (fx> cap 0) (fx<= cap rows)
+                (fixnump dim) (fx> dim 0) (fx<= dim (fx/ 68719476736 4))))))
+
+  ;; Bridge table lifetime to the tables CREATE makes and discard accumulator state on FREE.
+  (def- (hybrid-call !e) ((st rt/RtState) (a (list str)) (op i64)
+                          (invoke (fn (rt/RtState str (list str)) Reply !e))) -> Reply (!ffi !e)
+    (let ((id (if (null a) nil (uint (car a)))))
+      (cond
+        ((null id) (parse-error "hybrid table id required"))
+        ((not (fixnump id)) (stale "stale hybrid table id"))
+        (t (let* ((key (str id)) (r (invoke st "HYBRID_TBE_STATS" (list key))) (n (len a)))
+          (cond
+            ((and (eq (car r) 'err) (member (rt/rterr-code (cdr r)) '("ERR_SESSION_POISONED" "ERR_UNSUPPORTED"))) r)
+            ((eq (car r) 'err) (stale "stale hybrid table id"))
+            ((fx= op 3) (if (fx= n 1) (empty-ok) (parse-error "hybrid verb takes one table id")))
+            ((not (fx= op 4))
+             (if (hybrid-geometry? (cdr r) id) (hybrid-batch-call st (cdr r) a op invoke)
+               (invalid "invalid hybrid table geometry")))
+            ((or (fx= n 1) (and (fx= n 2) (equal (cadr a) "discard")))
+             (ho-ok ((gone (invoke st "HYBRID_TBE_DESTROY" (cons key (cdr a)))))
+               (accum-forget! st id)
+               (empty-ok)))
+            (t (parse-error "hybrid FREE expects table [discard]")))))))))
