@@ -20,6 +20,11 @@
     (jpg-stream (jpg-seg 219 (cat (bytes-of '(16 128 0)) (rep-byte 126 1)))
                 (jpg-dht 0 '(1 1) '(0 1)) (jpg-sof 194 8 8 '(1 1 17 0)) (jpg-sos '(1 1 0 0 0 0)) (bytes-of '(191))))
 
+  ;; Builds a two-block 16x8 progressive gray DC scan with DRI=1 and n junk bytes before RST0.
+  (def- build-dc-dri-junk ((n i64)) -> str
+    (jpg-stream (dcref-common-hdr) (jpg-dri 1) (jpg-sof 194 16 8 '(1 1 17 0)) (jpg-sos '(1 1 0 0 0 0))
+                (bytes-of '(127)) (rep-byte n 85) (bytes-of '(255 208 127))))
+
   ;; Tests review-audit regressions: 8-table gray<66KB Err, 2-block DRI=1 AC missing RST0 Err, DQT=32768 DC+1=>255, DC DRI garbage DoS.
   (def test-m1c-audit-regressions () -> i64 (!io)
     (let* ((lim (img/image-default-limits))
@@ -30,8 +35,9 @@
            (sos-dc (jpg-sos '(1 1 0 0 0 0))) (sos-ac (jpg-sos '(1 1 0 1 63 0)))
            ;; Two-block gray AC scan missing required RST0 between block 0 and block 1
            (j-miss-rst (jpg-stream (dcref-common-hdr) dri1 sof2 sos-dc (bytes-of '(127 255 208 127)) sos-ac (bytes-of '(63))))
-           ;; Two-block gray DC scan with huge garbage padding before RST0 (DRI garbage DoS)
-           (j-dc-dos (jpg-stream (dcref-common-hdr) dri1 sof2 sos-dc (bytes-of '(127)) (rep-byte 4000 85) (bytes-of '(255 208 127))))
+           ;; Two-block gray DC scan without and with 4,000 garbage bytes before RST0 (DRI garbage DoS).
+           ;; Least passing budget, clean and with garbage: 8,484 and 40,484 scaled, 6,876 and 10,876 direct.
+           (j-dc-clean (build-dc-dri-junk 0)) (j-dc-dos (build-dc-dri-junk 4000)) (work-s8 9000) (work-r5 7500)
            (im32k (unwrap-ok (jth/jpeg-decode-scaled j32k 8 lim) "unsigned DQT 32768 s8"))
            (pr32k (unwrap-ok (jpg/jpeg-decode-prog-scaled-r5 j32k 8 lim 100000000) "direct unsigned DQT 32768 s8")))
       ;; (1) Eight-table gray under 66,000 B rejected (393,216 B table reserve); (2) DRI=1 AC missing RST0 rejected
@@ -44,8 +50,10 @@
       (check-all!
         ((fx= (img/image-byte-at im32k 0) 255) "DQT=32768 DC=+1 => 255")
         ((fx= (img/image-byte-at (car pr32k) 0) 255) "direct DQT=32768 DC=+1 => 255"))
-      ;; (4) Huge garbage before RST0 in DC scan must exhaust tight work budget
+      ;; (4) The clean DC scan fits each tight work budget, so only the garbage before RST0 can exhaust it
+      (unwrap-ok (jth/jpeg-decode-scaled-work j-dc-clean 8 lim work-s8) "DC DRI clean at tight budget")
+      (unwrap-ok (jpg/jpeg-decode-prog-scaled-r5 j-dc-clean 8 lim work-r5) "direct DC DRI clean at tight budget")
       (check-work-errs!
-        ((jth/jpeg-decode-scaled-work j-dc-dos 8 lim 1500) "DC DRI garbage DoS")
-        ((jpg/jpeg-decode-prog-scaled-r5 j-dc-dos 8 lim 1500) "direct DC DRI garbage DoS")))
+        ((jth/jpeg-decode-scaled-work j-dc-dos 8 lim work-s8) "DC DRI garbage DoS")
+        ((jpg/jpeg-decode-prog-scaled-r5 j-dc-dos 8 lim work-r5) "direct DC DRI garbage DoS")))
     0))
