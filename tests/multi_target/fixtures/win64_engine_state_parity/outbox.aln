@@ -1,0 +1,192 @@
+;;; Local-first registers and the idempotent FIFO over its log (offline_outbox). The interesting
+;;; answers aren't the live ones but the recovered ones, so most states here go through the log
+;;; bytes and back before anything is checked.
+
+(import result :as res)
+(import db_mobile.registers :as reg)
+(import offline_outbox :as mo)
+(import es_show :as w)
+
+;; Value of a call that must succeed, naming the outbox error when it doesn't.
+(def- (ok a) ((r (res/Result a mo/MoErr))) -> a
+  (match r ((res/Ok x) x) ((res/Err e) (error (mo/mo-err-msg e)))))
+
+;; Outcome of a call that should fail, as the whole error text.
+(def- (outcome a) ((r (res/Result a mo/MoErr))) -> any
+  (match r ((res/Ok _) 'ok) ((res/Err e) (list 'err (mo/mo-err-msg e)))))
+
+;; Fresh outbox and a restart through its log bytes.
+(def- fresh () -> mo/MobileOutbox (ok (mo/mo-init "d" 1 "ADML0001")))
+(def- restart ((st mo/MobileOutbox) (salt str)) -> mo/MobileOutbox
+  (ok (mo/mo-recover-from-wal "d" 1 salt (mo/mo-wal-bytes st))))
+
+;; Version stamp of another replica at a millisecond clock.
+(def- stamp ((ms i64)) -> reg/RegVer
+  (reg/make-regver (match (reg/hlc-pack (reg/make-hlc ms 0)) ((res/Ok x) x) ((res/Err _) (error "hlc"))) 2))
+
+;; Queue one named operation.
+(def- push ((st mo/MobileOutbox) (id str)) -> mo/MobileOutbox (car (ok (mo/mo-enqueue-op st id "k" "g" -8 "p"))))
+
+;; Acknowledge one operation at a server sequence.
+(def- ack ((st mo/MobileOutbox) (id str) (q i64)) -> mo/MobileOutbox
+  (ok (mo/mo-apply-push-ack st (list id) nil q)))
+
+;; Pending operations whole, in queue order.
+(def- ops-of ((xs (list mo/QueuedOp)) (acc (list any))) -> (list any)
+  (if (null xs) (reverse acc)
+    (let ((o (car xs)))
+      (ops-of (cdr xs) (cons (list (mo/queuedop-seq o) (mo/queuedop-op-id o) (mo/queuedop-kind o)
+                                   (mo/queuedop-target o) (mo/queuedop-value o) (mo/queuedop-payload o)) acc)))))
+
+;; State that recovery has to preserve exactly.
+(def- state-of ((st mo/MobileOutbox)) -> any
+  (list (ops-of (mo/mo-pending-ops st) nil) (mo/mo-acked-count st) (mo/mobileoutbox-server-seq st)
+        (mo/mobileoutbox-next-client-seq st) (mo/mobileoutbox-lost-bytes st) (mo/mobileoutbox-quarantined st)))
+
+;; Generated operations op0 and on, acknowledged every third one.
+(def- generate ((st mo/MobileOutbox) (i i64) (n i64)) -> mo/MobileOutbox
+  (if (fx>= i n) st
+    (let ((s1 (car (ok (mo/mo-enqueue-op st (cat "op" (str i)) "k" "g" i (cat "p" (str i)))))))
+      (generate (if (fx= (fxmod i 3) 0) (ack s1 (cat "op" (str i)) (fx+ 100 i)) s1) (fx+ i 1) n))))
+
+;; Operations the generator says stay pending. Sequence numbers start at one and follow the enqueue
+;; order, so acknowledging an operation can't renumber the ones behind it.
+(def- expect-pending ((i i64) (n i64) (acc (list any))) -> (list any)
+  (cond
+    ((fx>= i n) (reverse acc))
+    ((fx= (fxmod i 3) 0) (expect-pending (fx+ i 1) n acc))
+    (t (expect-pending (fx+ i 1) n
+         (cons (list (fx+ i 1) (cat "op" (str i)) "k" "g" i (cat "p" (str i))) acc)))))
+
+;; The FIFO: order, retry suppression, automatic ids and a generated queue through a restart.
+(def- fifo () -> str
+  (let* ((st (ack (push (push (push (fresh) "one") "two") "three") "one" 7))
+         (again (ok (mo/mo-enqueue-op st "one" "k" "g" -8 "p")))
+         (dup (ok (mo/mo-enqueue-op st "two" "k" "g" -8 "p")))
+         (auto (ok (mo/mo-enqueue-auto st "k" 9 "g" 1 "p")))
+         (big (restart (generate (fresh) 0 180) "ADML0001")))
+    (cat (w/check "outbox fifo: pending operations in order"
+           (state-of (restart st "ADML0001"))
+           (list (list (list 2 "two" "k" "g" -8 "p") (list 3 "three" "k" "g" -8 "p")) 1 7 4 0 nil))
+      (w/check "outbox fifo: acknowledged and pending ids are both suppressed"
+        (list (cdr again) (cdr dup) (mo/mo-is-acked? st "one") (mo/mo-has-pending? st "two")
+              (mo/mo-has-pending? st "one") (mo/mo-pending-count (car again)))
+        (list nil nil t t nil 2))
+      (w/check "outbox fifo: an automatic id carries device, sequence, kind and target"
+        (list (cdr auto) (state-of (restart (car auto) "ADML0001")))
+        (list "d:4:k:9"
+              (list (list (list 2 "two" "k" "g" -8 "p") (list 3 "three" "k" "g" -8 "p")
+                          (list 4 "d:4:k:9" "k" "g" 1 "p")) 1 7 5 0 nil)))
+      (w/check "outbox fifo: 180 generated operations through a restart"
+        (state-of big) (list (expect-pending 0 180 nil) 60 277 181 0 nil))
+      (w/check "outbox fifo: status as the host reads it"
+        (mo/mo-status-json (push (fresh) "one"))
+        "{\"device_id\":\"d\",\"wal_bytes\":119,\"lost_bytes\":0,\"next_lsn\":2,\"pending_ops\":1,\"acked_ops\":0,\"server_seq\":0,\"quarantined\":false,\"hlc_merges\":0}"))))
+
+;; Registers: the join doesn't depend on delivery order, a stale merge writes nothing, and a clock
+;; from far in the future is quarantined without losing the value.
+(def- registers () -> str
+  (let* ((a (mo/make-lwwentry (stamp 101) "a")) (b (mo/make-lwwentry (stamp 101) "b"))
+         (c (mo/make-lwwentry (stamp 102) "c"))
+         (st (ok (mo/mo-put-lww (fresh) "k" "a" 100)))
+         (stale (ok (mo/mo-merge-remote-lww st "k" (stamp 1) "x" 200 10)))
+         (far (car (ok (mo/mo-merge-remote-lww st "k" (stamp 9999999) "far" 101 10))))
+         (levels-large (put (put (put (put (mo/max-crdt-empty) "a" 5) "c" 7) "d" 9) "e" 1))
+         (levels-small (put (put (put (mo/max-crdt-empty) "a" 2) "b" -3) "c" 8))
+         (levels (mo/max-crdt-merge levels-large levels-small))
+         (levels-swapped (mo/max-crdt-merge levels-small levels-large))
+         (one (car (ok (mo/mo-bump-max (fresh) "k" 7))))
+         (old (ok (mo/mo-merge-remote-max one "k" 6)))
+         (new (car (ok (mo/mo-merge-remote-max one "k" 9)))))
+    (cat (w/check "outbox registers: the join is order independent"
+           (list (mo/lwwentry-val (mo/lww-entry-join a b)) (mo/lwwentry-val (mo/lww-entry-join b a))
+                 (mo/lwwentry-val (mo/lww-entry-join (mo/lww-entry-join a b) c))
+                 (mo/lwwentry-val (mo/lww-entry-join a a)))
+           (list "b" "b" "c" "a"))
+      (w/check "outbox registers: a stale merge writes no frame"
+        (list (cdr stale) (equal (mo/mo-wal-bytes st) (mo/mo-wal-bytes (car stale)))
+              (mo/lwwentry-val (get (mo/mobileoutbox-lww (car stale)) "k")))
+        (list nil t "a"))
+      (w/check "outbox registers: a far clock is quarantined, then superseded locally"
+        (let ((back (restart (ok (mo/mo-put-lww far "k" "back" 102)) "ADML0001")))
+          (list (mo/mobileoutbox-quarantined far) (mo/mobileoutbox-hlc-merges back)
+                (mo/lwwentry-val (get (mo/mobileoutbox-lww back) "k"))))
+        (list t 1 "back"))
+      ;; The shared keys disagree in both directions, since a is larger in the larger map and c is
+      ;; larger in the smaller, and only the smaller map has the negative. Larger-map-wins would keep
+      ;; 7, last-writer-wins would keep 2, and a 0 default for a missing key would lose -3.
+      (w/check "outbox registers: levels keep the larger and the negative"
+        (list (list (mo/max-crdt-get levels "a" 0) (mo/max-crdt-get levels "b" 0)
+                    (mo/max-crdt-get levels "c" 0) (mo/max-crdt-get levels "d" 0)
+                    (mo/max-crdt-get levels "e" 0))
+              (list (mo/max-crdt-get levels-swapped "a" 0) (mo/max-crdt-get levels-swapped "b" 0)
+                    (mo/max-crdt-get levels-swapped "c" 0) (mo/max-crdt-get levels-swapped "d" 0)
+                    (mo/max-crdt-get levels-swapped "e" 0))
+              (mo/max-crdt-get levels "z" 41)
+              (cdr old) (mo/mo-get-max (restart new "ADML0001") "k" 0))
+        (list (list 5 -3 8 9 1) (list 5 -3 8 9 1) 41 nil 9)))))
+
+;; Little-endian word, for the log header this program spells itself.
+(def- le ((n i64) (bytes i64) (acc str)) -> str
+  (if (fx<= bytes 0) acc (le (fxshr n 8) (fx- bytes 1) (cat acc (bytes-byte (fxand n 255))))))
+
+;; The log: its header whole, a torn optional tail, a torn committed frame, and compaction.
+(def- log-cases () -> str
+  (let* ((body (cat "ADML" (le 1 4 "") (le 1 8 "") "ADML0001" (le 1 8 "")))
+         (a (mo/mo-take-unflushed (fresh))) (st (push (car a) "one")) (b (mo/mo-take-unflushed st))
+         (raw (cat (cdr a) (cdr b))) (cut (sub raw 0 (fx- (len raw) 1)))
+         (r (ok (mo/mo-recover-from-wal-at "d" 1 "ADML0001" cut 0 9)))
+         (slim (ok (mo/mo-compact (ack (push (push (fresh) "one") "two") "one" 7) "ADML0002"))))
+    (cat (w/check "outbox log: the header is the format, checksum included"
+           (mo/mo-wal-bytes (fresh)) (cat body (le (bytes-crc32c body 0 (len body)) 4 "")))
+      (w/check "outbox log: deltas join into the whole log"
+        (list (equal raw (mo/mo-wal-bytes st)) (len raw) (mo/mo-wal-byte-len st)
+              (cdr (mo/mo-take-unflushed (car b))))
+        (list t 119 119 ""))
+      (w/check "outbox log: a torn optional tail is counted, not replayed"
+        (list (state-of r) (equal (mo/mo-wal-bytes r) (cdr a)) (cdr (mo/mo-take-unflushed r)))
+        (list (list nil 0 0 9 82 nil) t ""))
+      ;; The bad magic carries a fresh checksum, so the magic is the only thing wrong with it.
+      (w/check "outbox log: torn committed frames and wrong salts are refused"
+        (list (outcome (mo/mo-recover-from-wal-at "d" 1 "ADML0001" cut 1 2))
+              (outcome (mo/mo-recover-from-wal "d" 1 "WRONGSAL" raw))
+              (outcome (mo/mo-recover-from-wal "d" 1 "ADML0001"
+                          (cat (let ((bad (cat "XDML" (sub body 4 (len body)))))
+                                 (cat bad (le (bytes-crc32c bad 0 (len bad)) 4 "")))
+                               (sub raw 36 (len raw))))))
+        (list (list 'err "offline-outbox: wal error: log-truncated")
+              (list 'err "offline-outbox: wal error: adml: salt mismatch")
+              (list 'err "offline-outbox: wal error: adml: bad magic")))
+      (w/check "outbox log: compaction keeps the state under a fresh salt"
+        (list (state-of (restart slim "ADML0002")) (equal (cdr (mo/mo-take-unflushed slim)) (mo/mo-wal-bytes slim))
+              (outcome (mo/mo-compact slim "ADML0002")))
+        (list (list (list (list 2 "two" "k" "g" -8 "p")) 1 7 3 0 nil) t
+              (list 'err "offline-outbox: bad arg: fresh salt required"))))))
+
+;; Refusals and caps, with the queue filled exactly to its public bound first.
+(def- refusals () -> str
+  (let* ((st (fresh)) (full (fill st 0)) (bad (bytes-byte 255)))
+    (cat (w/check "outbox refusals: a full queue refuses one more"
+           (list (mo/mo-pending-count full) (outcome (mo/mo-enqueue-auto full "k" 1 "" 0 "")))
+           (list 256 (list 'err "offline-outbox: pending outbox full")))
+      (w/check "outbox refusals: names, salts and clocks"
+        (list (outcome (mo/mo-init "" 1 "ADML0001")) (outcome (mo/mo-init "a:b" 1 "ADML0001"))
+              (outcome (mo/mo-init (w/rep "d" 41) 1 "ADML0001")) (outcome (mo/mo-init "d" 0 "ADML0001"))
+              (outcome (mo/mo-init "d" 1 "short")) (outcome (mo/mo-put-lww st bad "v" 1))
+              (outcome (mo/mo-apply-push-ack st nil nil -1)))
+        (list (list 'err "offline-outbox: bad arg: device-id: 1..40 printable ASCII bytes, no ':'")
+              (list 'err "offline-outbox: bad arg: device-id: 1..40 printable ASCII bytes, no ':'")
+              (list 'err "offline-outbox: bad arg: device-id: 1..40 printable ASCII bytes, no ':'")
+              (list 'err "offline-outbox: bad arg: replica-id must be positive")
+              (list 'err "offline-outbox: bad arg: expected an 8-byte salt")
+              (list 'err "offline-outbox: bad arg: invalid LWW key or value")
+              (list 'err "offline-outbox: bad arg: negative server watermark")))
+      (w/check "outbox refusals: declared caps"
+        (list (mo/MO-MAX-PENDING) (mo/MO-MAX-DEDUP) (mo/MO-MAX-WAL-FRAMES)) (list 256 1024 65536)))))
+
+;; Fill the queue exactly to its bound.
+(def- fill ((st mo/MobileOutbox) (i i64)) -> mo/MobileOutbox
+  (if (fx>= i 256) st (fill (push st (str i)) (fx+ i 1))))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !exec) (w/finish (cat (fifo) (registers) (log-cases) (refusals))))

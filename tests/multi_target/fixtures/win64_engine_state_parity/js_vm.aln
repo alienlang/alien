@@ -1,0 +1,156 @@
+;;; The fuel-bounded JavaScript interpreter (browser.js_vm, with the builtins browser.js_compile
+;;; installs) over a fixed page. Values are the ones JavaScript defines, loops are checked against
+;;; sums this program computes itself, and the page, logs and timers come back as realm state.
+
+(import result :as res)
+(import browser.limits :as lim)
+(import browser.js_vm :as js)
+(import browser.js_compile :as jc)
+(import es_show :as w)
+
+;; Page the scripts run against: two paragraphs and a nested span.
+(def- page () -> (map str js/JsDomNode)
+  (map "__body" (js/make-jsdomnode "__body" "body" "" (map) (list "n1" "n2" "n3"))
+       "n1" (js/make-jsdomnode "n1" "p" "one" (map "class" "c1 k") nil)
+       "n2" (js/make-jsdomnode "n2" "div" "2" (map "title" "a&b") (list "n0"))
+       "n3" (js/make-jsdomnode "n3" "p" "three" (map) nil)
+       "n0" (js/make-jsdomnode "n0" "span" "z" (map "class" "c2") nil)))
+
+;; Fresh realm, so no case can leak state into the next one.
+(def- realm () -> js/JsRealm (jc/js-install-builtins (js/js-realm-new-web (page))))
+
+;; Outcome of a script as its value text or its whole error, tagged so the two can't be confused.
+(def- run ((src str)) -> any
+  (match (js/js-exec-source src (realm) (lim/browser-default-limits))
+    ((res/Ok p) (list 'ok (js/js-val-to-str (car p))))
+    ((res/Err e) (list 'err e))))
+
+;; Realm a script leaves behind, stopping the program when the script fails.
+(def- after ((src str)) -> js/JsRealm
+  (match (js/js-exec-source src (realm) (lim/browser-default-limits))
+    ((res/Ok p) (cdr p)) ((res/Err e) (error e))))
+
+;; Text and attributes of every node, in a fixed order.
+(def- dom-of ((r js/JsRealm) (ids (list str)) (acc (list any))) -> (list any)
+  (if (null ids) (reverse acc)
+    (let ((n (get (js/jsrealm-dom r) (car ids))))
+      (dom-of r (cdr ids)
+        (cons (list (car ids) (js/jsdomnode-tag n) (js/jsdomnode-text n) (js/jsdomnode-attrs n) (js/jsdomnode-children n)) acc)))))
+
+;; Sum of i*i for i below n, in Alien, as the answer to the same loop in JavaScript.
+(def- squares ((i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (squares (fx+ i 1) n (fx+ acc (fx* i i)))))
+
+;; The loop at several sizes, the largest far past the point where a 32-bit accumulator would wrap.
+(def- square-cases ((ns (list i64)) (acc str)) -> str
+  (if (null ns) acc
+    (let ((n (car ns)))
+      (square-cases (cdr ns)
+        (cat acc (w/check (cat "js values: sum of squares below " (str n))
+                   (run (cat "let s=0; for(var i=0;i<" (str n) ";i=i+1){s+=i*i;} s"))
+                   (list 'ok (str (squares 0 n 0)))))))))
+
+;; Operators, coercion and the builtins, each with the value the language defines.
+(def- value-cases () -> str
+  (cat (square-cases (list 0 1 10 257 3000) "")
+    (w/check "js values: precedence and remainder"
+      (run "2+3*4+'|'+(2+3)*4+'|'+(-7%3)+'|'+(7.5%2)+'|'+(10-4-3)") (list 'ok "14|20|-1|1.5|3"))
+    (w/check "js values: coercion keeps plus apart from the rest"
+      (run "'5'+2+'|'+('5'-2)+'|'+('5'*2)+'|'+(5==='5')+'|'+(5=='5')+'|'+(''+1)") (list 'ok "52|3|10|false|true|1"))
+    (w/check "js values: doubles carry their exact text"
+      (run "(0.1+0.2)+'|'+(1/0)+'|'+(0/0)+'|'+(-1/0)+'|'+(1e21)+'|'+(2.5e-3)")
+      (list 'ok "0.30000000000000004|Infinity|NaN|-Infinity|1e+21|0.0025"))
+    (w/check "js values: types and nullish access"
+      (run "typeof 1+' '+typeof 'a'+' '+typeof null+' '+typeof undefined+' '+typeof true+' '+(null?.b ?? 'def')")
+      (list 'ok "number string object undefined boolean def"))
+    (w/check "js values: strings"
+      (run "'Hello World'.toLowerCase()+'|'+'abc'.repeat(3)+'|'+'a,b,c'.split(',').length+'|'+'  x '.trim()+'|'+'abc'.slice(1)+'|'+'abc'.indexOf('c')")
+      (list 'ok "hello world|abcabcabc|3|x|bc|2"))
+    (w/check "js values: math and parsing"
+      (run "Math.max(1,9,3)+'|'+Math.floor(2.7)+'|'+Math.sqrt(144)+'|'+Math.pow(2,10)+'|'+Math.abs(-3)+'|'+parseInt('42x')+'|'+parseFloat('1.5')")
+      (list 'ok "9|2|12|1024|3|42|1.5"))
+    (w/check "js values: templates and JSON"
+      (run "`x${1+2}y${'a'}`+'|'+JSON.stringify({a:[1,{b:null}],c:'q'})+'|'+JSON.parse('[1,[2,3]]')[1][1]")
+      (list 'ok "x3ya|{\"a\":[1,{\"b\":null}],\"c\":\"q\"}|3"))
+    (w/check "js values: unicode escapes and length"
+      (run "'\\u0041\\n\\t'.length+'|'+'\\u0041'") (list 'ok "3|A"))))
+
+;; Control flow and functions: closures over mutable state, callbacks, exceptions and collections.
+(def- control () -> str
+  (cat (w/check "js control: continue and break"
+         (run "function f(n){let s=0; for(var i=0;i<n;i=i+1){if(i%3==0) continue; if(i>20) break; s+=i;} return s;} f(100)")
+         (list 'ok "147"))
+    (w/check "js control: a closure keeps its counter"
+      (run "let c=0; function inc(){c=c+1; return c;} inc()+'|'+inc()+'|'+inc()") (list 'ok "1|2|3"))
+    (w/check "js control: array callbacks in order"
+      (run "[1,2,3,4,5].map(x=>x*x).filter(x=>x>4).join(',')+'|'+[1,2,3].reduce((a,b)=>a+b,10)")
+      (list 'ok "9,16,25|16"))
+    (w/check "js control: mutation of arrays and objects"
+      (run "let a=[1,2]; a.push(3); let p=a.pop(); let o={x:1}; o.y=2; o.x+=10; p+'/'+a.join('-')+'/'+o.x+','+o.y+'/'+Object.keys(o).join(',')")
+      (list 'ok "3/1-2/11,2/x,y"))
+    (w/check "js control: throw, catch and finally"
+      (run "let s=''; try{throw 'e'+1;}catch(e){s=e;}finally{s+='f';} s") (list 'ok "e1f"))
+    (w/check "js control: map and set keep one entry per key"
+      (run "let m=new Map(); m.set('a',1); m.set('a',5); m.set('b',2); let s=new Set([1,2,2,3,3]); m.get('a')+'|'+m.size+'|'+s.size+'|'+s.has(3)")
+      (list 'ok "5|2|3|true"))
+    (w/check "js control: while with a compound condition"
+      (run "let i=1; let s=''; while(i<=64){s+=i+','; i=i*2;} s") (list 'ok "1,2,4,8,16,32,64,"))
+    (w/check "js control: increment forms and a ternary"
+      (run "let x=5; let a=x++; let b=++x; a+'|'+b+'|'+x+'|'+(1<2 && 3>=3 ? 'y' : 'n')") (list 'ok "5|7|7|y"))
+    (w/check "js control: nested loops"
+      (run "let s=0; for(var i=1;i<=20;i=i+1){for(var j=1;j<=i;j=j+1){s+=1;}} s") (list 'ok "210"))))
+
+;; The page a script leaves, plus its logs. The whole tree is printed, because a mutation that
+;; landed on the wrong node would keep every count right.
+(def- dom-cases () -> str
+  (let* ((r (after (cat "document.getElementById('n1').textContent='changed';"
+                     "document.getElementById('n3').setAttribute('class','x y');"
+                     "document.querySelector('.c2').textContent='span!';"
+                     "console.log('first'); console.log('second '+42);")))
+         (t (after "var t='a'; setTimeout(()=>{t+='b';},5); setTimeout(()=>{t+='c';},1);")))
+    (cat (w/check "js dom: reads answer from the fixed page"
+           (run "document.getElementById('n1').textContent+'|'+document.querySelector('.c2').textContent+'|'+document.querySelectorAll('p').length+'|'+document.getElementById('n2').getAttribute('title')")
+           (list 'ok "one|z|2|a&b"))
+      (w/check "js dom: selector lookup by the host"
+        (list (js/js-query-selector (realm) ".c1") (js/js-query-selector (realm) "#n3") (js/js-query-selector (realm) ".nope"))
+        (list "n1" "n3" ""))
+      (w/check "js dom: the tree a script leaves behind"
+        (dom-of r (list "__body" "n1" "n2" "n3" "n0") nil)
+        (list (list "__body" "body" "" (map) (list "n1" "n2" "n3"))
+              (list "n1" "p" "changed" (map "class" "c1 k") nil)
+              (list "n2" "div" "2" (map "title" "a&b") (list "n0"))
+              (list "n3" "p" "three" (map "class" "x y") nil)
+              (list "n0" "span" "span!" (map "class" "c2") nil)))
+      (w/check "js dom: logs in the order the script wrote them"
+        (js/jsrealm-logs r) (list "first" "second 42"))
+      (w/check "js dom: timers run by delay, not by registration"
+        (js/js-val-to-str (get-or (js/jsrealm-vars t) "t" (js/JUndef))) "acb")
+      (w/check "js dom: class list edits one attribute"
+        (run "let e=document.getElementById('n1'); e.classList.add('z'); e.getAttribute('class')")
+        (list 'ok "c1 k z")))))
+
+;; Refusals keep their whole text. Fuel exhaustion stays uncatchable, which is the part a page
+;; could otherwise turn into a hang that looks like an ordinary exception.
+(def- refusals () -> str
+  (cat (w/check "js refusals: eval is forbidden"
+         (run "eval('1')") (list 'err "SecurityError: forbidden JS identifier eval"))
+    (w/check "js refusals: fuel runs out"
+      (run "while(true){}") (list 'err "ERR_VM_FUEL: JS fuel exhausted (uncatchable)"))
+    (w/check "js refusals: fuel can't be caught"
+      (run "try{while(true){}}catch(e){'caught'}") (list 'err "ERR_VM_FUEL: JS fuel exhausted (uncatchable)"))
+    (w/check "js refusals: syntax"
+      (list (run "let") (run "1+") (run "const c;"))
+      (list (list 'err "SyntaxError: expected a name in variable declaration")
+            (list 'err "SyntaxError: unexpected token ")
+            (list 'err "SyntaxError: const requires an initializer")))
+    (w/check "js refusals: calling what isn't a function"
+      (run "let x=1; x()") (list 'err "Uncaught: TypeError: value is not a function"))
+    (w/check "js refusals: a missing node isn't invented"
+      (run "document.getElementById('zz').textContent")
+      (list 'err "TypeError: cannot access DOM property on nonexistent node zz"))
+    (w/check "js refusals: recursion depth"
+      (run "function f(n){return f(n+1);} f(0)")
+      (list 'err "ERR_VM_DEPTH: JS call/expression recursion depth exceeded (>128)"))))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !exec) (w/finish (cat (value-cases) (control) (dom-cases) (refusals))))

@@ -1,0 +1,69 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/win64_parity/win64_engine_state_parity_test.aln -- the interpreter, query and
+;;; client-state libraries print the same bytes on Linux and Windows x64
+;;; The programs in fixtures/win64_engine_state_parity run the fuel-bounded JavaScript interpreter
+;;; over a fixed page, AlienQL over columnar tables that include 4000 generated rows, the client
+;;; sync protocol with its wire frames and cursor, the local-first registers and FIFO over their
+;;; log, and the rendered live tree with its keyed diff. None of these five appears in an earlier
+;;; Win64 suite, even underneath one: the WebAssembly interpreter and the SQL engine sit in the
+;;; standard library suite, JSONPath, JMESPath, GraphQL, Datalog and the replicated log in the
+;;; query suite, templates, search and rate limiting in the search suite, and the checked parsers
+;;; have their own suite. This one takes what those left, which is mostly state that has to survive
+;;; a restart, a gap or a reorder.
+;;; Every program checks answers it knows before it prints anything. Loops and aggregates come from
+;;; the program's own generator, frames, markup, the log header and patch fragments are spelled
+;;; whole in the fixture, and refusals carry their whole text. The fixture helper exports no plain
+;;; printer, so a value can't reach the transcript without a check judging it first. Linux at -O1
+;;; is then compared byte for byte with Linux at -O2 and with a stock Windows program at both
+;;; levels, and a damaged copy of every real transcript has to fail the same comparison the suite
+;;; itself uses.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_engine_state_parity_test.aln [--no-skip]
+;;; win64_parity_harness.aln finds the tools, builds, links, runs and compares, stops Wine and cleans up, also after a signal. Its
+;;; header has the variables, the exit codes and when a missing tool is a skip. The Linux programs always run, and the Windows
+;;; objects are always compiled and checked.
+
+(import mt_test_helpers :only (tally3-check))
+(import sh :as sh)
+(import win64_parity_harness :as h)
+
+;; Programs of this suite, slowest compile first.
+(def- programs () -> (list str) (list "live_diff" "js_vm" "sync" "aql" "outbox"))
+
+;; Directory of the programs.
+(def- fixtures () -> str "tests/multi_target/fixtures/win64_engine_state_parity")
+
+;; Damage a transcript in the middle, where a comparison that only looked at the ends wouldn't see it.
+(def- flipped ((out str)) -> str
+  (let ((i (fx/ (len out) 2)))
+    (cat (sub out 0 i) (bytes-byte (fxxor (byte out i) 1)) (sub out (fx+ i 1) (len out)))))
+
+;; Negative control for one build. h/tampered-ok covers the ends, a lost byte and a CRLF ending,
+;; while the flipped copy also goes through h/same? itself, because that's the comparison the
+;; suite trusts for its real answers. It prints what it found, which is the point.
+(def- damage-ok ((out str)) -> bool !io
+  (and (h/tampered-ok out) (not (h/same? out (flipped out))) (not (h/same-bytes? out (cat out "x")))))
+
+;; Negative control: the comparison must refuse damaged copies of the output of each build. The
+;; live program prints a whole 512-slot render, so its transcript also has to stay large enough
+;; that the render can't quietly shrink to a summary.
+(def- check-damage ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (out (sh/read-file-or (h/file-of env b ".run.out") ""))
+           (ok (and (damage-ok out) (or (not (equal (h/build-name b) "live_diff")) (fx> (len out) 16000)))))
+      (check-damage (tally3-check st (cat (h/label b) " fails when its output is changed") ok) env (cdr bs)))))
+
+;; Compile everything, run the Linux programs, then link and run the Windows programs as far as the tools allow. When a tool is
+;; missing, the harness counts the skip.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (programs)) (l1 (h/builds names "-O1" nil)) (l2 (h/builds names "-O2" nil)) (w1 (h/builds names "-O1" t)) (w2 (h/builds names "-O2" t))
+         (wins (append w1 w2)) (all (append w2 l2 w1 l1))
+         (st1 (h/check-compiled (list 0 0 0) env all (h/compile-all env (fixtures) all)))
+         (ref (h/references st1 env l1 (map))) (st2 (check-damage (h/check-outputs (car ref) env l2 nil nil (cdr ref)) env (append l1 l2))))
+    (if (not (equal (h/tools-no-linker tools) "")) st2
+      (let ((st3 (h/link-all st2 env wins tools)))
+        (if (not (equal (h/tools-no-runner tools) "")) st3
+          (check-damage (h/check-outputs st3 env wins (h/wine-vars env tools) (list (h/tools-runner tools)) (cdr ref)) env wins))))))
+
+;; Exit code as for every suite of the harness. Its commands have 520 seconds.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (h/suite-main "win64_engine_state_parity" (cdr (sys-argv)) 520 suite))
