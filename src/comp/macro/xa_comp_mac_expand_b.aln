@@ -424,6 +424,10 @@
      (let* ((rn (xa-sb-check-decl-loop (list (cons (car args) (+ depth 1))) (+ nodes 1)))
             (pr (xa-sb-push-list-checked (cdr args) (+ depth 1) rem rn)))
        (xa-sb-ast-loop (car pr) (cdr pr) ormult)))
+    ;; Top-level import name lists are skipped cleanly: quoted entries are data, not code, so walking them
+    ;; would report an improper list where the base build accepts the form. Export keeps the main rule.
+    ((and (fx= depth 0) (equal hn "import"))
+     (xa-sb-ast-loop rem nodes ormult))
     (t
      (let ((pr (xa-sb-push-list-checked args (+ depth 1) rem nodes)))
        (xa-sb-ast-loop (car pr) (cdr pr) ormult)))))

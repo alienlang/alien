@@ -1781,17 +1781,22 @@
          (t (xa-check-internal-loop (xa-chk-push-proper-exprs args nil rem) allow-stash))))
       (101
        (cond
-         ((and istop (equal hn "export")) (xa-check-internal-loop (xa-chk-syms-or-exprs args nil rem) allow-stash))
+         ((and istop (equal hn "export"))
+          (xa-check-internal-loop (xa-chk-syms-or-exprs args nil rem) allow-stash))
          ((and istop (or (equal hn "extern-c") (equal hn "export-c")))
           (let ((_dok (xa-chk-decl-loop (xa-ffi-push-any args nil)))) (xa-check-internal-loop rem allow-stash)))
          (t (xa-check-internal-loop (xa-chk-push-proper-exprs args nil rem) allow-stash))))
       (105
-       (if (and istop (equal hn "impl"))
-         (if (pairp args)
-           (let ((_dok (xa-chk-decl-loop (list (car args)))))
-             (xa-check-internal-loop (xa-chk-push-exprs (cdr args) t rem) allow-stash))
-           (xa-check-internal-loop rem allow-stash))
-         (xa-check-internal-loop (xa-chk-push-proper-exprs args nil rem) allow-stash)))
+       (cond
+         ((and istop (equal hn "import"))
+          (let ((_ok (xa-chk-decl-loop (xa-ffi-push-any args nil))))
+            (xa-check-internal-loop rem allow-stash)))
+         ((and istop (equal hn "impl"))
+          (if (pairp args)
+            (let ((_dok (xa-chk-decl-loop (list (car args)))))
+              (xa-check-internal-loop (xa-chk-push-exprs (cdr args) t rem) allow-stash))
+            (xa-check-internal-loop rem allow-stash)))
+         (t (xa-check-internal-loop (xa-chk-push-proper-exprs args nil rem) allow-stash))))
       (108
        (cond
          ((or (equal hn "let") (equal hn "let*"))

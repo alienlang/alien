@@ -1563,6 +1563,7 @@
          (_nxam (if (xae-has-defmacro-p forms0a) (xae-mac-chk-no-xam forms0a) t))
          (hasmac (xae-has-defmacro-p forms0a))
          (_pv0 (if hasmac (xae-pvi-forms forms0a) (xae-prevalidate forms0a)))
+         (_imp (if hasmac (xae-pv-import-names forms0a) t))
          (forms (xae-t21a-desugar-forms forms0a))
          (hasm (xae-mod-has-forms-p forms))
          (mres (if hasm (xae-expand-modules-with-privs-u forms) (vec forms (map) (map) (map) (map))))
