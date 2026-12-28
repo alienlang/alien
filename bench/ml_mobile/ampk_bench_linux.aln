@@ -1,0 +1,33 @@
+;;; Shared AMPK timing primitives for Linux and Android.
+
+(module ampk_bench_linux
+  (import ampk_bench_os :as os)
+  (export snap-mem sampler-start sampler-stop mono-ns snap-paging pread-flags o-nonblock o-cloexec)
+
+
+  ;; Fill the 10-word memory snapshot at out from /proc/self/status, read into scratch.
+  (def snap-mem ((out int) (scratch int)) -> i64 !ffi
+    (if (= out 0) 0 (progn (ffi-memset out 0 80) (os/linux-snap-mem out scratch t))))
+
+  ;; Start the 10 ms anonymous-memory sampler thread, or 0 where its state couldn't be allocated.
+  (def sampler-start () -> int !ffi (os/linux-sampler-start))
+
+  ;; Stop the sampler and store its peak at out-peak; 1 where a thread really sampled.
+  (def sampler-stop ((st int) (out-peak int)) -> i64 !ffi (os/linux-sampler-stop st out-peak 0))
+
+  ;; CLOCK_MONOTONIC in nanoseconds, through the timespec at scratch.
+  (def mono-ns ((scratch int)) -> int !ffi (os/clock-mono-ns scratch))
+
+  ;; Fill a paging snapshot from getrusage. The five Apple counters stay zero here, which the driver
+  ;; reports as null rather than as a measured zero.
+  (def snap-paging ((ru4 int) (ap5 int) (scratch int)) -> i64 !ffi
+    (if (or (= ru4 0) (= ap5 0))
+      0
+      (progn (ffi-memset ap5 0 40) (os/snap-paging-ru ru4 scratch))))
+
+  ;; Open flags shared within this platform family.
+  (def o-nonblock () -> i64 2048)
+  (def o-cloexec () -> i64 (os/linux-o-cloexec))
+
+  ;; Open a model without blocking on a FIFO.
+  (def pread-flags () -> i64 (fxor (fxor (os/o-rdonly) (o-nonblock)) (o-cloexec))))

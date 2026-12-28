@@ -31,9 +31,9 @@
         (cons "jni-test" (list "tests/ml_mobile/ampk_jni_test.c"))
         (cons "rt-jni" (list "tests/ml_mobile/runtime/rt_jni_test.aln"))
         (cons "mock-jni" (list "tests/ml_mobile/mock_jni/jni.h"))
-        (cons "bench-drv" (list "bench/ml_mobile/ampk_bench_driver.c"))
         (cons "bench-ao" (list "bench/ml_mobile/ampk_adapter_only.aln"))
         (cons "bench-aln" (list "bench/ml_mobile/ampk_bench_driver.aln"))
+        (cons "bench-sampler" (list "tests/ml_mobile/bench_sampler_test.aln"))
         (cons "apple-m" (list "ext/ml_mobile/ampk_apple.m"))
         (cons "apple-gate" (list "bench/ml_mobile/apple_footprint_gate.als"))
         (cons "apple-host" (list "examples/ml_mobile/ios/ampk_timing_host.aln"))
@@ -142,14 +142,23 @@
          (pr (pio/pack-gguf-file-ex gp ap 2 1 8 2 96)))
     (if (car pr) (cons t ap) (cons nil (cdr pr)))))
 
-;; Compile the footprint entry for the two shipping Mach-O targets.
-(def- check-apple-gate-object ((dir str) (target str) (minos str)) -> bool (!io !exec)
+;; Compile the footprint entry and check that the link alias has a runtime-free target.
+(def- check-apple-gate-object ((dir str) (target str) (minos str) (nm (? str))) -> bool (!io !exec)
   (let* ((obj (sh/path-join dir (cat "footprint-entry-" target ".o")))
          (r (sh/exec-cmd (list "build/alien" "-Os" "--verify-ir" "--target" target "--minos" minos
                                "--file" (input-of "apple-gate") "--out-obj" obj) "")))
-    (if (fx= (at r 0) 0)
-      t
-      (progn (print-err (cat "[FAIL] Apple footprint entry " target ": " (at r 2))) nil))))
+    (cond
+      ((not (fx= (at r 0) 0))
+       (print-err (cat "[FAIL] Apple footprint entry " target ": " (at r 2))) nil)
+      ((null nm) t)
+      (t (let ((all (sh/exec-cmd (list nm obj) ""))
+               (und (sh/exec-cmd (list nm "-u" obj) "")))
+           (if (and (fx= (at all 0) 0) (fx= (at und 0) 0)
+                    (s/contains (at all 1) "_ampk_footprint_main")
+                    (equal (s/trim (at und 1)) ""))
+             t
+             (progn (print-err (cat "[FAIL] Apple footprint entry symbols " target ": "
+                                    (at all 1) (at und 1))) nil)))))))
 
 ;; Compile the hosted timing driver for an Apple target without an Apple SDK.
 (def- build-apple-host ((target str) (obj str)) -> (vec any) !exec
@@ -196,7 +205,11 @@
 
 ;; Check shipping metadata files + compile Ampk.java with javac if available; returns (fails . skips).
 (def- check-mobile-artifacts ((dir str)) -> (pair i64 i64) (!io !fs-ro !exec)
-  (let* ((mm (read-file (input-of "modulemap")))
+  (let* ((nm (sh/sys-which "llvm-nm"))
+         (sk-nm (if (null nm)
+                  (progn (print "[SKIP] apple footprint gate symbols: llvm-nm not found") 1)
+                  0))
+         (mm (read-file (input-of "modulemap")))
          (am (read-file (input-of "android-map")))
          (ap (read-file (input-of "apple-m")))
          (sw (read-file (input-of "swift-ex")))
@@ -212,22 +225,22 @@
                   (s/contains jv "ByteOrder.nativeOrder()")
                   (sh/file-p (input-of "apple-gate")) (sh/file-p (input-of "apple-host"))
                   (sh/file-p (input-of "mock-jni"))
-                  (check-apple-gate-object dir "aarch64-apple-darwin" "14.0")
-                  (check-apple-gate-object dir "aarch64-apple-ios" "15.0")
+                  (check-apple-gate-object dir "aarch64-apple-darwin" "14.0" nm)
+                  (check-apple-gate-object dir "aarch64-apple-ios" "15.0" nm)
                   (check-apple-host-objects dir (list "aarch64-apple-darwin" "aarch64-apple-ios" "aarch64-apple-ios-sim"))))
          (jc (sh/sys-which "javac")))
     (cond
       ((not ok)
-       (progn (print-err "[FAIL] mobile artifacts check failed") (cons 1 0)))
+       (progn (print-err "[FAIL] mobile artifacts check failed") (cons 1 sk-nm)))
       ((null jc)
        (print "[PASS] mobile artifacts: module.modulemap, ampk_android.map, ampk_apple.m, AmpkExample.swift, Ampk.java, apple_footprint_gate.als and ampk_timing_host.aln verified")
        (print "[SKIP] mobile javac check: javac not found")
-       (cons 0 1))
+       (cons 0 (fx+ 1 sk-nm)))
       (t (let ((cr (sh/exec-cmd (list jc "-d" dir (input-of "java-ex")) "")))
            (if (fx= (at cr 0) 0)
              (progn (print "[PASS] mobile artifacts: module.modulemap, ampk_android.map, ampk_apple.m, AmpkExample.swift, Ampk.java (javac verified), apple_footprint_gate.als and ampk_timing_host.aln")
-                    (cons 0 0))
-             (progn (print-err (cat "[FAIL] mobile javac Ampk.java: " (at cr 2))) (cons 1 0))))))))
+                    (cons 0 sk-nm))
+             (progn (print-err (cat "[FAIL] mobile javac Ampk.java: " (at cr 2))) (cons 1 sk-nm))))))))
 
 ;; Pack the synthetic English Whisper (audio window 1600, header [sot = 191]) and biased Silero VAD packages the
 ;; JNI speech checks drive; returns (ok . "whisper-path vad-path") or (nil . reason).
@@ -583,38 +596,142 @@
                       (and (fx= (at rmkf 0) 0) (fx= (at rf 0) 1))))))
     (cons (and ok-oob ok-vg ok-fifo) (fx+ sk-vg sk-fifo))))
 
-;; Verify the iOS library-mode C bridge compiles cleanly against Alien's --emit-header ABI and runs end-to-end.
-(def- check-timing-lib-bridge ((dir str) (cl str) (liba str) (model-path str) (plat-link (list str))) -> bool (!exec)
+;; The platform module this host's timing adapter builds against.
+(def- bench-plat-dir ((is-mac bool)) -> str
+  (if is-mac "bench/ml_mobile/plat_apple" "bench/ml_mobile/plat_linux"))
+
+;; Compile one timing adapter source against a platform module, with extra compiler options.
+(def- build-bench-obj ((src str) (caps str) (plat str) (extra (list str)) (out str)) -> (vec any) (!exec)
+  (sh/exec-cmd (append (list "build/alien" "--lib-dir" "lib" "--lib-dir" plat "-Os" "--strict-types"
+                             "--verify-ir" "--caps" caps)
+                       (append extra (list "--file" src "--out-obj" out))) ""))
+
+;; The link option that names an exported Alien entry point as this program's main. A --lib object has
+;; no main of its own, and the first export initializes the library lazily, so nothing in C has to
+;; call alien_lib_init before it.
+(def- main-link-flag ((is-mac bool) (sym str)) -> str
+  (if is-mac (cat "-Wl,-alias,_" sym ",_main") (cat "-Wl,--defsym=main=" sym)))
+
+;; Check the C declarations that the adapter's extern-c signatures depend on.
+(def- bench-signature ((name str) (signature str)) -> str
+  (cat "__builtin_types_compatible_p(__typeof__(&" name ")," signature ")"))
+
+;; ABI widths and signatures required by the timing adapter FFI.
+(def- bench-uapi-pins ((is-mac bool)) -> (list str)
+  (append
+    (list
+          "sizeof(((struct rusage*)0)->ru_maxrss)==8"
+          "sizeof(((struct rusage*)0)->ru_minflt)==8"
+          "sizeof(((struct rusage*)0)->ru_majflt)==8"
+          "sizeof(((struct rusage*)0)->ru_inblock)==8"
+          "sizeof(((struct timespec*)0)->tv_sec)==8"
+          "sizeof(((struct timespec*)0)->tv_nsec)==8"
+          "sizeof(pthread_t)==8" "sizeof(clockid_t)==4" "sizeof(int)==4"
+          "sizeof(ssize_t)==8" "sizeof(off_t)==8" "sizeof(size_t)==8"
+          (bench-signature "getrusage" "int(*)(int,struct rusage*)")
+          (bench-signature "open" "int(*)(const char*,int,...)")
+          (bench-signature "pread" "ssize_t(*)(int,void*,size_t,off_t)")
+          (bench-signature "read" "ssize_t(*)(int,void*,size_t)")
+          (bench-signature "close" "int(*)(int)")
+          (bench-signature "calloc" "void*(*)(size_t,size_t)")
+          (bench-signature "free" "void(*)(void*)")
+          (bench-signature "strlen" "size_t(*)(const char*)")
+          (bench-signature "nanosleep" "int(*)(const struct timespec*,struct timespec*)")
+          (bench-signature "pthread_create" "int(*)(pthread_t*,const pthread_attr_t*,void*(*)(void*),void*)")
+          (bench-signature "pthread_join" "int(*)(pthread_t,void**)"))
+    (if is-mac
+      (list
+            "sizeof(((mach_timebase_info_data_t*)0)->numer)==4"
+            "sizeof(((mach_timebase_info_data_t*)0)->denom)==4"
+            (bench-signature "__error" "int*(*)(void)")
+            (bench-signature "mach_absolute_time" "uint64_t(*)(void)")
+            (bench-signature "mach_timebase_info" "kern_return_t(*)(mach_timebase_info_t)"))
+      (list
+            (bench-signature "__errno_location" "int*(*)(void)")
+            (bench-signature "clock_gettime" "int(*)(clockid_t,struct timespec*)")))))
+
+;; One static assertion per pin, before acc.
+(def- bench-pin-lines ((pins (list str)) (acc (list str))) -> str
+  (if (null pins)
+    (bytes-concat (reverse acc))
+    (bench-pin-lines (cdr pins) (cons (cat "_Static_assert(" (car pins) ",\"bench pin\");\n") acc))))
+
+;; Assert the timing adapter's C literals against this host's headers, so a platform that moves a
+;; layout fails here rather than reporting a paging count read from the wrong word.
+(def- check-bench-uapi-pins ((cl str) (bin str) (is-mac bool)) -> bool (!io !exec)
+  (let* ((pins (sh/exec-cmd (list bin (if is-mac "--pins-darwin" "--pins-linux")) ""))
+         (src (cat "#define _POSIX_C_SOURCE 200809L\n#define _DARWIN_C_SOURCE 1\n#define _DEFAULT_SOURCE 1\n"
+                   "#include <errno.h>\n#include <fcntl.h>\n#include <pthread.h>\n#include <stddef.h>\n"
+                   "#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include <sys/resource.h>\n#include <sys/stat.h>\n"
+                   "#include <time.h>\n#include <unistd.h>\n"
+                   (if is-mac "#include <mach/mach_time.h>\n" "#include <sys/mman.h>\n")
+                   (at pins 1) (bench-pin-lines (bench-uapi-pins is-mac) nil)))
+         (r (if (and (fx= (at pins 0) 0) (s/contains (at pins 1) "_Static_assert("))
+              (sh/exec-cmd (list cl "-std=c11" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-x" "c" "-") src)
+              (vec 1 "" (cat "could not read production pins: " (at pins 2))))))
+    (if (fx= (at r 0) 0)
+      (progn (print "[PASS] mobile timing adapter header pins") t)
+      (progn (print-err (cat "[FAIL] mobile timing adapter header pins: " (at r 2))) nil))))
+
+;; Compile the driver for the platforms this host can't run, each against its own platform module. The
+;; Apple and Android halves would otherwise only ever be checked by a Mac or a phone, and a typo in
+;; one would sit in the tree until somebody measured on it.
+(def- check-bench-platforms ((dir str) (specs (list (list str)))) -> bool (!io !exec)
+  (if (null specs)
+    t
+    (let* ((spec (car specs))
+           (r (build-bench-obj (input-of "bench-aln") "ffi,io,fs-ro" (cat "bench/ml_mobile/" (car spec))
+                               (list "--lib" "--target" (cadr spec))
+                               (cat dir "/ampk_bench_driver_" (cadr spec) ".o"))))
+      (if (fx= (at r 0) 0)
+        (check-bench-platforms dir (cdr specs))
+        (progn (print-err (cat "[FAIL] mobile timing adapter " (cadr spec) ": " (at r 1) (at r 2))) nil)))))
+
+;; Every platform the timing adapter ships for, as (platform module, target).
+(def- bench-platform-specs () -> (list (list str))
+  (list (list "plat_linux" "aarch64-linux") (list "plat_android" "aarch64-linux-android")
+        (list "plat_android" "x86-64-linux-android") (list "plat_apple" "aarch64-apple-darwin")
+        (list "plat_apple" "aarch64-apple-ios-sim") (list "plat_ios" "aarch64-apple-ios")))
+
+;; Assert that an emitted library header declares sym with exactly the C type the link relies on.
+(def- check-bench-header ((cl str) (hdr str) (sym str) (ty str)) -> bool (!io !exec)
+  (let* ((src (cat "_Static_assert(__builtin_types_compatible_p(__typeof__(&" sym ")," ty "),\"entry point\");\n"))
+         (r (sh/exec-cmd (list cl "-std=c11" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-include" hdr "-x" "c" "-") src)))
+    (if (fx= (at r 0) 0)
+      t
+      (progn (print-err (cat "[FAIL] mobile timing adapter header " sym ": " (at r 2))) nil))))
+
+;; Verify the library-mode objects an iOS host links: Alien's emitted headers declare the entry points
+;; with the types the link relies on, and naming each entry point as main runs it end to end. Nothing
+;; calls alien_lib_init first, because the first export initializes the library itself.
+(def- check-timing-lib-bridge ((dir str) (cl str) (liba str) (model-path str) (plat-link (list str)) (is-mac bool))
+  -> bool (!io !exec)
   (let* ((ao-o (cat dir "/ao_lib.o"))
          (ao-h (cat dir "/ao_lib.h"))
          (drv-o (cat dir "/drv_lib.o"))
          (drv-h (cat dir "/drv_lib.h"))
          (ao-bin (cat dir "/ao_lib_bin"))
          (drv-bin (cat dir "/drv_lib_bin"))
-         (b1 (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-Os" "--strict-types" "--verify-ir"
-                                "--caps" "ffi,io" "--lib" "--file" (input-of "bench-ao")
-                                "--out-obj" ao-o "--emit-header" ao-h) ""))
+         (plat (bench-plat-dir is-mac))
+         (b1 (build-bench-obj (input-of "bench-ao") "ffi,io" plat (list "--lib" "--emit-header" ao-h) ao-o))
          (b2 (if (fx= (at b1 0) 0)
-               (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-Os" "--strict-types" "--verify-ir"
-                                  "--caps" "ffi,io" "--lib" "--file" (input-of "bench-aln")
-                                  "--out-obj" drv-o "--emit-header" drv-h) "")
+               (build-bench-obj (input-of "bench-aln") "ffi,io,fs-ro" plat (list "--lib" "--emit-header" drv-h) drv-o)
                b1))
-         (c1 (if (fx= (at b2 0) 0)
-               (sh/exec-cmd (cons cl (append (list "-std=c11" "-O2" "-D_POSIX_C_SOURCE=200809L" "-DAMPK_ADAPTER_ONLY"
-                                                   "-DAMPK_BENCH_LIB_MAIN" "-include" ao-h "-Wall" "-Wextra" "-Werror"
-                                                   "-Wmissing-prototypes" "-Wstrict-prototypes"
-                                                   ao-o (input-of "bench-drv") "-o" ao-bin)
+         (ok-h (and (fx= (at b2 0) 0)
+                    (check-bench-header cl ao-h "ampk_bench_adapter_only_run" "int32_t(*)(void)")
+                    (check-bench-header cl drv-h "ampk_bench_driver_run" "int32_t(*)(int32_t,void*)")))
+         (c1 (if ok-h
+               (sh/exec-cmd (cons cl (append (list "-O2" (main-link-flag is-mac "ampk_bench_adapter_only_run")
+                                                   ao-o "-o" ao-bin)
                                              plat-link)) "")
-               b2))
+               (vec 1 "" "library header check failed")))
          (c2 (if (fx= (at c1 0) 0)
-               (sh/exec-cmd (cons cl (append (list "-std=c11" "-O2" "-D_POSIX_C_SOURCE=200809L" "-DAMPK_BENCH_LIB_MAIN"
-                                                   "-include" drv-h "-Wall" "-Wextra" "-Werror"
-                                                   "-Wmissing-prototypes" "-Wstrict-prototypes" "-Iext/ml_mobile" "-Iext/ml_mobile/include"
-                                                   drv-o (input-of "bench-drv") liba "-o" drv-bin)
+               (sh/exec-cmd (cons cl (append (list "-O2" (main-link-flag is-mac "ampk_bench_driver_run")
+                                                   drv-o liba "-o" drv-bin)
                                              plat-link)) "")
                c1)))
     (if (not (fx= (at c2 0) 0))
-      nil
+      (progn (print-err (cat "[FAIL] mobile timing adapter library link: " (at c2 2))) nil)
       (let ((r1 (sh/exec-cmd (list ao-bin) ""))
             (r2 (sh/exec-cmd (list drv-bin "--model" model-path "--mode" "warm" "--prompt" "1,2,3" "--gen" "4") ""))
             (r3 (sh/exec-cmd (list drv-bin) "")))
@@ -662,19 +779,88 @@
          (s/contains (at r-cpu 1) "\"req_force_tier\":\"scalar\"")
          (or is-mac (fx= (at r-mreq 0) 1)))))
 
-;; Build and run pure-Alien bench/ml_mobile/ampk_bench_driver.aln (+ ampk_adapter_only.aln) linked with
-;; the minimal platform shim in ampk_bench_driver.c across Clang -O2, UBSan-trap, GCC -O2, and Valgrind.
+;; The monotonic clock includes time spent asleep. Touching the mapping with THP disabled
+;; incurs a minor fault per base page. VmHWM retains the peak and bounds file-backed RSS.
+(def- check-bench-live-uapi ((bin str)) -> bool (!io !exec)
+  (let* ((r (sh/exec-cmd (list bin "--uapi") ""))
+         (result (sj/decode (s/trim (at r 1))))
+         (v (cdr result)))
+    (cond
+      ((not (and (fx= (at r 0) 0) (eq (car result) 'ok) (vecp v) (fx= (len v) 7)))
+       (print-err (cat "[FAIL] mobile timing adapter live probe: " (at r 1) (at r 2))) nil)
+      ((< (at v 0) 30000000)
+       (print-err (cat "[FAIL] mobile timing adapter live clock: sleep ns=" (str (at v 0)))) nil)
+      ((or (<= (at v 2) 0) (< (at v 1) (at v 2)))
+       (print-err (cat "[FAIL] mobile timing adapter live minflt: faults=" (str (at v 1))
+                       " pages=" (str (at v 2)))) nil)
+      ((or (< (at v 3) 0) (< (at v 4) 0)
+           (< (- (at v 3) (at v 4)) 33554432)
+           (< (- (at v 5) (at v 4)) 33554432))
+       (print-err (cat "[FAIL] mobile timing adapter live VmHWM: held=" (str (at v 3))
+                       " after=" (str (at v 4)) " hwm=" (str (at v 5)))) nil)
+      ((or (<= (at v 6) 0) (> (at v 6) (at v 5)))
+       (print-err (cat "[FAIL] mobile timing adapter live RssFile: rss_file=" (str (at v 6))
+                       " hwm=" (str (at v 5)))) nil)
+      (t (print (cat "[PASS] mobile timing adapter live OS probes " (s/trim (at r 1)))) t))))
+
+;; The native fixture emits pins from the production modules. Run the header probe
+;; before any driver build, then exercise the sampler and live OS checks on Linux.
+(def- check-bench-os ((dir str) (cl str) (is-mac bool)) -> bool (!io !exec)
+  (let* ((obj (cat dir "/bench_sampler_test.o"))
+         (bin (cat dir "/bench_sampler_test"))
+         (b (build-bench-obj (input-of "bench-sampler") "ffi,io" (bench-plat-dir is-mac)
+                             (list "--lib" "--lib-dir" "bench/ml_mobile") obj))
+         (l (if (fx= (at b 0) 0)
+              (sh/exec-cmd (list cl "-O2" (main-link-flag is-mac "bench_sampler_main")
+                                 obj "-pthread" "-lm" "-o" bin) "")
+              b)))
+    (cond
+      ((not (fx= (at l 0) 0)) (print-err (cat "[FAIL] mobile timing adapter OS fixture: " (at l 2))) nil)
+      ((not (check-bench-uapi-pins cl bin is-mac)) nil)
+      (is-mac t)
+      (t (let ((r (sh/exec-cmd (list bin) "")))
+           (if (fx= (at r 0) 0)
+             (progn
+               (print (cat "[PASS] mobile timing adapter sampler " (s/trim (at r 1))))
+               (check-bench-live-uapi bin))
+             (progn (print-err (cat "[FAIL] mobile timing adapter sampler: " (at r 1) (at r 2))) nil)))))))
+
+;; A standalone driver's foreign pthread cannot attach an Alien thread context.
+(def- check-refused-sampler ((dir str) (cl str) (liba str) (model-path str)) -> bool (!io !exec)
+  (let* ((obj (cat dir "/drv_standalone.o"))
+         (bin (cat dir "/drv_standalone"))
+         (b (build-bench-obj (input-of "bench-aln") "ffi,io,fs-ro" (bench-plat-dir nil) nil obj))
+         (l (if (fx= (at b 0) 0)
+              (sh/exec-cmd (list cl obj liba "-pthread" "-lm" "-o" bin) "")
+              b))
+         (r (if (fx= (at l 0) 0)
+              (sh/exec-cmd (list bin "--model" model-path "--mode" "warm"
+                                 "--prompt" "1,2,3" "--gen" "4") "")
+              l))
+         (json (sj/decode (s/trim (at r 1))))
+         (mem (if (eq (car json) 'ok) (sj/jget-map (cdr json) "mem" nil) nil))
+         (src (sj/jget-str mem "rss_anon_swap_peak_source" "")))
+    (if (and (fx= (at r 0) 0) (equal src "point_sample_end"))
+      (progn (print "[PASS] mobile timing adapter refused callback reports point_sample_end") t)
+      (progn (print-err (cat "[FAIL] mobile timing adapter refused callback: source="
+                             src " " (at r 2))) nil))))
+
+;; Build and run pure-Alien bench/ml_mobile/ampk_bench_driver.aln (+ ampk_adapter_only.aln) against this
+;; host's platform module, linked by Clang and by GCC and run under Valgrind. Linux builds the driver
+;; --lib and names its export as main, because the sampler callback needs a thread context; macOS has
+;; no sampler and keeps the standalone main.
 (def- check-timing-adapter ((dir str) (liba str) (model-path str)) -> (pair i64 i64) (!io !fs-ro !exec)
   (let ((cl (sh/sys-which "clang")) (gc (sh/sys-which "gcc")) (is-mac (host-darwin-p)))
     (cond
       ((null cl) (print "[SKIP] mobile timing adapter: clang not found") (cons 0 1))
+      ((not (check-bench-os dir cl is-mac)) (cons 1 0))
       (t (let* ((ao-obj (cat dir "/ampk_adapter_only.o"))
                 (drv-obj (cat dir "/ampk_bench_driver.o"))
-                (c-aao (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-Os" "--strict-types" "--verify-ir"
-                                          "--caps" "ffi,io" "--file" (input-of "bench-ao") "--out-obj" ao-obj) ""))
+                (plat (bench-plat-dir is-mac))
+                (c-aao (build-bench-obj (input-of "bench-ao") "ffi,io" plat nil ao-obj))
                 (c-adrv (if (fx= (at c-aao 0) 0)
-                          (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-Os" "--strict-types" "--verify-ir"
-                                             "--caps" "ffi,io" "--file" (input-of "bench-aln") "--out-obj" drv-obj) "")
+                          (build-bench-obj (input-of "bench-aln") "ffi,io,fs-ro" plat
+                                           (if is-mac nil (list "--lib")) drv-obj)
                           c-aao))
                 (ap-o (cat dir "/drv_apple.o"))
                 (ca (cond ((not (fx= (at c-adrv 0) 0)) c-adrv)
@@ -684,25 +870,18 @@
                 (plat-link (if is-mac (list ap-o "-framework" "Foundation") (list "-pthread" "-lm")))
                 (drv-ao (cat dir "/ampk_adapter_only"))
                 (drv (cat dir "/ampk_bench_driver"))
-                (drv-ub (cat dir "/ampk_bench_driver_ub"))
                 (drv-gc (cat dir "/ampk_bench_driver_gcc"))
+                (drv-main (if is-mac nil (list (main-link-flag nil "ampk_bench_driver_run"))))
                 (c-ao (if (fx= (at ca 0) 0)
-                        (sh/exec-cmd (cons cl (append (list "-std=c11" "-O2" "-DAMPK_ADAPTER_ONLY"
-                                                            "-Wall" "-Wextra" "-Werror" ao-obj (input-of "bench-drv") "-o" drv-ao)
-                                                      plat-link)) "")
+                        (sh/exec-cmd (cons cl (append (list "-O2" ao-obj "-o" drv-ao) plat-link)) "")
                         ca))
                 (c1 (if (fx= (at c-ao 0) 0)
-                      (sh/exec-cmd (cons cl (append (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include"
-                                                          drv-obj (input-of "bench-drv") liba "-o" drv) plat-link)) "")
+                      (sh/exec-cmd (cons cl (append (cons "-O2" (append drv-main (list drv-obj liba "-o" drv)))
+                                                    plat-link)) "")
                       c-ao))
-                (c2 (if (fx= (at c1 0) 0)
-                      (sh/exec-cmd (cons cl (append (list "-std=c11" "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined"
-                                                          "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include"
-                                                          drv-obj (input-of "bench-drv") liba "-o" drv-ub) plat-link)) "")
-                      c1))
                 (c3 (if (or (null gc) is-mac) (vec 0 "" "")
-                      (sh/exec-cmd (list gc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include"
-                                         drv-obj (input-of "bench-drv") liba "-pthread" "-lm" "-o" drv-gc) "")))
+                      (sh/exec-cmd (cons gc (append (list "-O2") (append drv-main
+                                         (list drv-obj liba "-pthread" "-lm" "-o" drv-gc)))) "")))
                 (ra (if (fx= (at c-ao 0) 0) (sh/exec-cmd (list drv-ao) "") (vec 1 "" (at c-ao 2))))
                 ;; 10-token prompt (> P=8) verifies multi-chunk prefill_chunks == 2 + sampled_10ms!
                 (rw (if (fx= (at c1 0) 0)
@@ -721,10 +900,10 @@
                                          "--gen" "6" "--eos" (str g0)) "")
                       (vec 1 "" "warm fail")))
                 (fx-csv (cat (str alt0) ",5,6,7,8,9"))
-                (rf (if (and (fx= (at c2 0) 0) (fx= (at rc 0) 0))
-                      (sh/exec-cmd (list drv-ub "--model" model-path "--mode" "warm" "--prompt" "1,2,3,4,5,6,7,8,9,10"
+                (rf (if (fx= (at rc 0) 0)
+                      (sh/exec-cmd (list drv "--model" model-path "--mode" "warm" "--prompt" "1,2,3,4,5,6,7,8,9,10"
                                          "--gen" "6" "--fixed" fx-csv) "")
-                      (vec 1 "" (at c2 2))))
+                      (vec 1 "" "cold fail")))
                 (nm-bin (sh/sys-which "nm"))
                 (sk-nm (if (null nm-bin)
                          (progn (print "[SKIP] mobile timing adapter nm: nm not found") 1)
@@ -742,25 +921,29 @@
                 (ok-c (and (fx= (at rc 0) 0) (check-bench-json (at rc 1) "cold" "free" 6 0 2 t nil -1)))
                 (ok-f (and (fx= (at rf 0) 0) (check-bench-json (at rf 1) "warm" "fixed" 6 1 2 nil t alt0)))
                 (ok-bad (and (fx= (at c1 0) 0) (check-timing-cli-edges drv model-path is-mac)))
-                (ok-lib (and (fx= (at c1 0) 0) (check-timing-lib-bridge dir cl liba model-path plat-link)))
+                (ok-lib (and (fx= (at c1 0) 0) (check-timing-lib-bridge dir cl liba model-path plat-link is-mac)))
                 (err-res (if (fx= (at c1 0) 0)
                            (check-timing-err-cleanup dir drv-ao drv model-path is-mac)
                            (cons nil 0)))
                 (ok-err (car err-res))
+                (ok-plat (and (fx= (at c1 0) 0)
+                              (check-bench-platforms dir (bench-platform-specs))
+                              (or is-mac (check-refused-sampler dir cl liba model-path))))
                 (sk-gc (if (and (null gc) (not is-mac))
                          (progn (print "[SKIP] mobile timing adapter gcc: gcc not found") 1)
                          0))
                 (sk (fx+ sk-gc (fx+ sk-nm (cdr err-res)))))
-           (if (and ok-a ok-w ok-g ok-c ok-f ok-bad ok-lib ok-err)
-             (progn (print (cat "[PASS] mobile timing adapter: engine-free adapter-only, --lib header bridge, 2-chunk prefill+10ms sampler, cold (EOS="
-                                (cat (str g0) (cat " non-stop, prefill_tok_s=null), warm reset-parity, UBSan fixed (pinned "
+           (if (and ok-a ok-w ok-g ok-c ok-f ok-bad ok-lib ok-err ok-plat)
+             (progn (print (cat "[PASS] mobile timing adapter: engine-free adapter-only, --lib header bridge, every platform built, sampler peak proven, 2-chunk prefill, cold (EOS="
+                                (cat (str g0) (cat " non-stop, prefill_tok_s=null), warm reset-parity, fixed schedule (pinned "
                                      (cat (str alt0) (cat " != greedy " (cat (str g0) "), bad-arg refused")))))))
                     (cons 0 sk))
              (progn (print-err (cat "[FAIL] mobile timing adapter: a=" (cat (str ok-a)
                                     (cat " w=" (cat (str ok-w) (cat " g=" (cat (str ok-g)
                                          (cat " c=" (cat (str ok-c) (cat " f=" (cat (str ok-f)
                                               (cat " b=" (cat (str ok-bad) (cat " l=" (cat (str ok-lib)
-                                                   (cat " e=" (cat (str ok-err) (cat " err=" (at rf 2)))))))))))))))))))
+                                                   (cat " e=" (cat (str ok-err) (cat " p=" (cat (str ok-plat)
+                                                        (cat " err=" (at rf 2)))))))))))))))))))))
                     (cons 1 sk))))))))
 
 ;; Optional macOS Swift modulemap compilation & Apple host charged-bound check; [SKIP] off macOS.
@@ -807,7 +990,8 @@
              (progn (sh/rm-rf dir)
                     (print "[SKIP] mobile native builds: make not found")
                     (if (fx> (car r-art) 0) 1
-                      (progn (print "[PASS-WITH-SKIPS] mobile: 1 skipped check above is NOT verified") 0)))
+                      (progn (print (cat "[PASS-WITH-SKIPS] mobile: " (str (fx+ 1 (cdr r-art)))
+                                         " skipped check(s) above are NOT verified")) 0)))
              (let* ((arch-dir (cat dir "/archive"))
                     (mkr (sh/exec-cmd (list mk (cat "MLM_BUILD=" arch-dir) "ml-mobile-runtime") ""))
                     (liba (cat arch-dir "/libampk.a"))

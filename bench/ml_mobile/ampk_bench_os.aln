@@ -1,0 +1,233 @@
+;;; bench/ml_mobile/ampk_bench_os.aln -- Operating-system primitives that the AMPK timing adapter's
+;;; platform modules (bench/ml_mobile/plat_*/ampk_bench_plat.aln) share: the /proc/self/status reader
+;;; and 10 ms sampler thread of Linux and Android, CLOCK_MONOTONIC, and getrusage paging counters.
+;;;
+;;; The exported POSIX constants and layout offsets are asserted against the host headers by
+;;; tests/ml_mobile/test_mobile.aln before it builds a driver. Nothing here allocates Alien heap in a
+;;; timed window: the clock reads through a timespec the driver preallocated, and the sampler thread
+;;; reuses one calloc block for its state, snapshot and status text.
+
+(module ampk_bench_os
+  (import ampk_bench_errno :as errno)
+  (export scratch-bytes linux-snap-mem linux-sampler-start linux-sampler-stop clock-mono-ns
+          snap-paging-ru rusage-maxrss
+          clock-monotonic linux-o-cloexec rusage-self eintr einval madv-nohugepage o-rdonly s-ifmt s-ifreg
+          timespec-size tv-sec-offset tv-nsec-offset rusage-size
+          ru-maxrss-offset ru-minflt-offset ru-majflt-offset ru-inblock-offset)
+
+  (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-open "open" ((path c-ptr) (flags i32)) -> i32)
+  (extern-c c-read "read" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+  (extern-c c-posix-close "close" ((fd i32)) -> i32)
+  (extern-c c-clock "clock_gettime" ((clk i32) (ts c-ptr)) -> i32)
+  (extern-c c-rusage "getrusage" ((who i32) (ru c-ptr)) -> i32)
+  (extern-c c-nanosleep "nanosleep" ((req c-ptr) (rem c-ptr)) -> i32)
+  (extern-c c-create "pthread_create" ((t c-ptr) (a c-ptr) (fn (c-fn ((arg c-ptr)) -> c-ptr)) (arg c-ptr)) -> i32)
+  (extern-c c-join "pthread_join" ((t u64) (r c-ptr)) -> i32)
+
+  ;; POSIX selectors and LP64 layouts shared by the supported targets.
+  (def rusage-self () -> i64 0)
+  (def eintr () -> i64 4)
+  (def einval () -> i64 22)
+  (def o-rdonly () -> i64 0)
+  (def s-ifmt () -> i64 61440)
+  (def s-ifreg () -> i64 32768)
+  (def timespec-size () -> i64 16)
+  (def tv-sec-offset () -> i64 0)
+  (def tv-nsec-offset () -> i64 8)
+  (def rusage-size () -> i64 144)
+  (def ru-maxrss-offset () -> i64 32)
+  (def ru-minflt-offset () -> i64 64)
+  (def ru-majflt-offset () -> i64 72)
+  (def ru-inblock-offset () -> i64 88)
+
+  ;; Linux and Android use the same clock ID and close-on-exec flag.
+  (def clock-monotonic () -> i64 1)
+  (def linux-o-cloexec () -> i64 524288)
+
+  ;; Opt one Linux mapping out of transparent huge pages.
+  (def madv-nohugepage () -> i64 15)
+
+  ;; Bytes of scratch a memory snapshot needs: 8 KiB of /proc/self/status text and the path after it.
+  ;; Apple reuses the same block for its rusage, so the driver sizes one scratch for every platform.
+  (def scratch-bytes () -> i64
+    (let ((apple-bytes (fx+ 16 (rusage-size))))
+      (if (fx> apple-bytes 8224) apple-bytes 8224)))
+
+  ;; True iff buf[i..] starts with key, within the n bytes that were read.
+  (def- key-at-p ((buf int) (i i64) (n i64) (key str) (j i64)) -> bool !ffi
+    (cond
+      ((fx>= j (len key)) t)
+      ((or (fx>= (fx+ i j) n) (not (fx= (ffi-read-u8 buf (fx+ i j)) (byte key j)))) nil)
+      (t (key-at-p buf i n key (fx+ j 1)))))
+
+  ;; Offset just after key where a line of buf[0..n) starts with it, or -1. Only complete field names
+  ;; at a line start count, so RssAnon can't match inside another field's name or value.
+  (def- find-key ((buf int) (n i64) (key str) (i i64)) -> i64 !ffi
+    (cond
+      ((fx>= i n) -1)
+      ((key-at-p buf i n key 0) (fx+ i (len key)))
+      (t (find-key buf n key (next-line buf n i)))))
+
+  ;; Start of the line after the one containing i, or n where the text ends first.
+  (def- next-line ((buf int) (n i64) (i i64)) -> i64 !ffi
+    (cond
+      ((fx>= i n) n)
+      ((fx= (ffi-read-u8 buf i) 10) (fx+ i 1))
+      (t (next-line buf n (fx+ i 1)))))
+
+  ;; First offset at or after i that isn't a space or tab.
+  (def- skip-blanks ((buf int) (n i64) (i i64)) -> i64 !ffi
+    (if (and (fx< i n) (or (fx= (ffi-read-u8 buf i) 32) (fx= (ffi-read-u8 buf i) 9)))
+      (skip-blanks buf n (fx+ i 1))
+      i))
+
+  ;; Decimal digits from i on as a KiB count, or -1 where there are none or the count would overflow
+  ;; uint64 bytes. The loop stops at the first count past the limit, so a long run of digits can't
+  ;; grow an arbitrary-precision integer without bound.
+  (def- parse-kib-digits ((buf int) (n i64) (i i64) (acc int) (seen bool)) -> int !ffi
+    (let ((b (if (fx< i n) (ffi-read-u8 buf i) 0)))
+      (cond
+        ((> acc 18014398509481983) -1)
+        ((and (fx>= b 48) (fx<= b 57))
+         (parse-kib-digits buf n (fx+ i 1) (+ (* acc 10) (fx- b 48)) t))
+        (seen acc)
+        (t -1))))
+
+  ;; Bytes that the key field of buf[0..n) states in KiB, or -1 where the field is absent or malformed.
+  (def- status-bytes ((buf int) (n i64) (key str)) -> int !ffi
+    (let ((i (find-key buf n key 0)))
+      (if (fx< i 0)
+        -1
+        (let ((kb (parse-kib-digits buf n (skip-blanks buf n i) 0 nil)))
+          (if (< kb 0) -1 (* kb 1024))))))
+
+  ;; Read up to 8191 bytes, retrying interruptions and keeping data from successful reads.
+  (def- read-status ((fd i64) (buf int) (n i64)) -> i64 !ffi
+    (if (fx>= n 8191)
+      n
+      (let ((r (c-read fd (ffi-ptr-add buf n) (fx- 8191 n))))
+        (cond
+          ((fx> r 0) (read-status fd buf (fx+ n r)))
+          ((and (fx< r 0) (fx= (ffi-read-i32 (errno/errno-ptr) 0) (eintr)))
+           (read-status fd buf n))
+          (t n)))))
+
+  ;; Fill the Linux slots of the 10-word memory snapshot at out, which the caller zeroed, from
+  ;; /proc/self/status read into scratch. full also takes the kernel high-water mark and file pages,
+  ;; which the 10 ms sampler doesn't need. Anonymous pages count swap too, because a page the kernel
+  ;; swapped out is still the process's.
+  (def linux-snap-mem ((out int) (scratch int) (full bool)) -> i64 !ffi
+    (let* ((path (ffi-ptr-add scratch 8192))
+           (_p (if (fx= (ffi-read-u8 path 0) 0)
+                 (progn (ffi-write-bytes path 18 "/proc/self/status") (ffi-write-u8 path 17 0) 0)
+                 0))
+           (fd (c-open path (fxor (o-rdonly) (linux-o-cloexec)))))
+      (if (fx< fd 0)
+        0
+        (let* ((n (read-status fd scratch 0))
+               (_c (c-posix-close fd))
+               (anon (status-bytes scratch n "RssAnon:"))
+               (swp (status-bytes scratch n "VmSwap:"))
+               (hwm (if full (status-bytes scratch n "VmHWM:") -1))
+               (file (if full (status-bytes scratch n "RssFile:") -1)))
+          (if (and (>= anon 0) (>= swp 0) (<= (+ anon swp) 18446744073709551615))
+            (progn (ffi-write-u64 out 8 1) (ffi-write-u64 out 48 (+ anon swp)) 0)
+            0)
+          (if (>= hwm 0) (progn (ffi-write-u64 out 0 1) (ffi-write-u64 out 40 hwm) 0) 0)
+          (if (>= file 0) (progn (ffi-write-u64 out 16 1) (ffi-write-u64 out 56 file) 0) 0)
+          0))))
+
+  ;; Sampler state: atomic stop at 0, peak bytes at 8, pthread_t at 16, started at 24,
+  ;; timespec at 32, thread sample count after the timespec, snapshot at 64 and scratch at 144.
+  ;; Only the stop flag is concurrent. The main thread reads the count after pthread_join.
+  (def- sample-count-offset () -> i64 (fx+ 32 (timespec-size)))
+
+  ;; Fold one valid anonymous-memory sample into the peak and report whether the kernel answered.
+  (def- sample-peak ((st int)) -> bool !ffi
+    (let ((snap (ffi-ptr-add st 64)))
+      (ffi-memset snap 0 80)
+      (linux-snap-mem snap (ffi-ptr-add st 144) nil)
+      (if (= (ffi-read-u64 snap 8) 0)
+        nil
+        (let ((anon (ffi-read-u64 snap 48)))
+          (if (> anon (ffi-read-u64 st 8)) (ffi-write-u64 st 8 anon) nil)
+          t))))
+
+  ;; Count only samples taken by this thread. An interrupted sleep shortens one interval.
+  (def- sampler-loop ((st int)) -> i64 !ffi
+    (if (not (fx= (ffi-atomic-load-acq-u32 st 0) 0))
+      0
+      (progn
+        (if (sample-peak st)
+          (let ((off (sample-count-offset)))
+            (ffi-write-u64 st off (+ (ffi-read-u64 st off) 1)))
+          nil)
+        (c-nanosleep (ffi-ptr-add st 32) 0)
+        (sampler-loop st))))
+
+  ;; The sampler thread's body. It runs on a plain pthread, so the driver only builds this module
+  ;; into a --lib object, whose callbacks attach their own thread context; a standalone program's
+  ;; callback fails closed on a foreign thread and would sample nothing.
+  (def- sampler-main ((st int)) -> int !ffi (sampler-loop st) 0)
+
+  ;; Start the sampler, taking one sample first so a thread that never runs still leaves a peak, or
+  ;; 0 where its state couldn't be allocated. A refused pthread_create keeps the state, and the stop
+  ;; then reports that no sampling happened.
+  (def linux-sampler-start () -> int !ffi
+    (let ((st (c-calloc 1 (fx+ 144 (scratch-bytes)))))
+      (if (= st 0)
+        0
+        (progn
+          (ffi-write-i64 (ffi-ptr-add st 32) (tv-sec-offset) 0)
+          (ffi-write-i64 (ffi-ptr-add st 32) (tv-nsec-offset) 10000000)
+          (sample-peak st)
+          (if (fx= (c-create (ffi-ptr-add st 16) 0 (ffi-callback sampler-main ((arg c-ptr)) -> c-ptr) st) 0)
+            (ffi-write-i64 st 24 1)
+            nil)
+          st))))
+
+  ;; Stop and join the sampler, sample once more, and store its peak at out-peak. True as 1 only
+  ;; where a thread really ran and the kernel answered, so the driver can't label a point sample as
+  ;; sampled_10ms.
+  (def linux-sampler-stop ((st int) (out-peak int) (out-samples int)) -> i64 !ffi
+    (if (not (= out-samples 0)) (ffi-write-u64 out-samples 0 0) nil)
+    (if (not (= out-peak 0)) (ffi-write-u64 out-peak 0 0) nil)
+    (if (= st 0)
+      0
+      (progn
+        (ffi-atomic-store-rel-u32! st 0 1)
+        (if (= (ffi-read-i64 st 24) 1) (c-join (ffi-read-u64 st 16) 0) 0)
+        (sample-peak st)
+        (let ((samples (ffi-read-u64 st (sample-count-offset))))
+          (if (not (= out-samples 0)) (ffi-write-u64 out-samples 0 samples) nil)
+          (if (not (= out-peak 0)) (ffi-write-u64 out-peak 0 (ffi-read-u64 st 8)) nil)
+          (c-free st)
+          (if (> samples 0) 1 0)))))
+
+  ;; CLOCK_MONOTONIC in nanoseconds, through the struct timespec at scratch.
+  (def clock-mono-ns ((scratch int)) -> int !ffi
+    (c-clock (clock-monotonic) scratch)
+    (+ (* (ffi-read-i64 scratch (tv-sec-offset)) 1000000000) (ffi-read-i64 scratch (tv-nsec-offset))))
+
+  ;; Peak resident bytes as getrusage states them, or -1 where it refuses or answers a negative
+  ;; count. Only Apple reads this, where ru_maxrss is bytes rather than Linux's KiB.
+  (def rusage-maxrss ((scratch int)) -> int !ffi
+    (if (fx= (c-rusage (rusage-self) scratch) 0)
+      (let ((v (ffi-read-i64 scratch (ru-maxrss-offset)))) (if (>= v 0) v -1))
+      -1))
+
+  ;; Fill the four getrusage words of a paging snapshot: whether it answered, then minor faults,
+  ;; major faults and blocks in. The counts are the process's own, so the driver differences two
+  ;; snapshots around each timed interval.
+  (def snap-paging-ru ((ru4 int) (scratch int)) -> i64 !ffi
+    (ffi-memset ru4 0 32)
+    (if (fx= (c-rusage (rusage-self) scratch) 0)
+      (progn
+        (ffi-write-i64 ru4 0 1)
+        (ffi-write-i64 ru4 8 (ffi-read-i64 scratch (ru-minflt-offset)))
+        (ffi-write-i64 ru4 16 (ffi-read-i64 scratch (ru-majflt-offset)))
+        (ffi-write-i64 ru4 24 (ffi-read-i64 scratch (ru-inblock-offset)))
+        0)
+      0)))

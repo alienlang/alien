@@ -1,0 +1,8 @@
+;;; Thread-local errno for this platform's C library.
+
+(module ampk_bench_errno
+  (export errno-ptr)
+  (extern-c c-errno "__errno" () -> c-ptr)
+
+  ;; Read errno on the thread that made the failing call.
+  (def errno-ptr () -> int !ffi (c-errno)))

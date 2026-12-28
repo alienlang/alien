@@ -1,5 +1,6 @@
-;;; tests/ml_mobile/mlm_abi_pins.aln -- The C constants and struct layouts that the ml_mobile harnesses under
-;;; tests/ml_mobile/ spell as literals, one table for every host. Rows are data; render-row alone knows C and C++.
+;;; tests/ml_mobile/mlm_abi_pins.aln -- The C constants, struct layouts and function signatures that Alien
+;;; spells as literals, in the ml_mobile harnesses under tests/ml_mobile/ and in the timing adapter under
+;;; bench/ml_mobile/, one table for every host. Rows are data; render-row alone knows C and C++.
 ;;; mlm_abi_check.aln compiles them against the ext/ml_mobile headers. A constants row is "NAME value ..." and a struct
 ;;; row is (type . "size field offset width ...").
 
@@ -13,7 +14,7 @@
   ;; jni adds the rows that need jni.h.
   (struct Probe (target str) (lang str) (order str) (jni bool))
 
-  ;; A constant's value; a type's size; a field's offset and width; fields that share an exact C type; upper bounds on a type's size and alignment; a
+  ;; A constant's value; a type's size; a field's offset and width; fields that share an exact C type; a function's exact C type; upper bounds on a type's size and alignment; a
   ;; nonzero constant; the byte order; the width of uintptr_t; and a section's largest size, its header plus
   ;; (entry bytes . entry count term) for each table.
   (data Row
@@ -21,6 +22,7 @@
     (Size (ty str) (bytes i64))
     (Field (ty str) (path str) (off i64) (width i64))
     (FieldTypes (ty str) (fields (list str)) (field-ty str))
+    (FnType (name str) (fn-ty str))
     (MaxSize (ty str) (bytes i64))
     (MaxAlign (ty str) (bytes i64))
     (Nonzero (name str))
@@ -76,7 +78,10 @@
           "AMPK_KIND_WHISPER 2 AMPK_KIND_VAD 3 AMPK_ARCH_LLAMA 1 AMPK_ARCH_CLIP 8 AMPK_POOL_PROBE 2"
           "AMPK_ROLE_LOGITS_OUT 4 AMPK_ROLE_EMBEDDING_OUT 5 AMPK_ROLE_TOKEN_HISTORY 7 AMPK_ROLE_ENCODER_KV 8"
           "AMPK_ROLE_VAD_STATE 9 AMPK_ROLE_TOKENIZER_SCRATCH 12 AMPK_ROLE_LOGIT_MASK 13 AMPK_ROLE_MAX 13"
-          "AMPK_TOKENIZER_SCRATCH_BYTES 1572864 AMPK_MIN_WORKER_STACK 65536 AMPK_WEIGHTS_COPY 0 AMPK_ENC_NONE 0"
+          "AMPK_TOKENIZER_SCRATCH_BYTES 1572864 AMPK_MIN_WORKER_STACK 65536 AMPK_WEIGHTS_COPY 0 AMPK_WEIGHTS_MAP 1"
+          "AMPK_BACKEND_AUTO 0 AMPK_BACKEND_CPU 1 AMPK_BACKEND_METAL_PREFERRED 2 AMPK_BACKEND_METAL_REQUIRED 3"
+          "AMPK_METAL_POLICY_ANY 0 AMPK_METAL_POLICY_STRICT_ONLY 1 AMPK_MTL_PROF_NONE 0 AMPK_MTL_PROF_STRICT 1"
+          "AMPK_MTL_PROF_FTZ_V1 2 AMPK_ENC_NONE 0"
           "AMPK_WHISPER_MAX_LANGS 128 AMPK_WPG_IN_PREV 1 AMPK_WPG_HDR_DONE 4 AMPK_WPG_SAMPLED 5"
           "AMPK_VIS_MAX_EDGE 4096 AMPK_VIS_MAX_STRIDE 1048576 AMPK_OP_EMBED 1 AMPK_OP_LAYERNORM 3 AMPK_OP_GELU 11"
           "AMPK_OP_RELU 12 AMPK_OP_SIGMOID 13 AMPK_OP_COPY 14 AMPK_OP_CONCAT 15 AMPK_OP_REFLECT_PAD 16 AMPK_OP_ATTN 20"
@@ -125,7 +130,8 @@
           (cons "ampk_reader" "32 read_at 0 8 read_seq 8 8 size 16 8 ctx 24 8")
           (cons "ampk_open_opts"
                 (cat "64 weights 0 4 max_ctx 4 4 threads 8 4 backend 12 4 memory_ceiling 16 8 margin_bytes 24 8 "
-                     "disable_avail_check 32 4 max_input 40 4 metal_profile_policy 56 4"))
+                     "disable_avail_check 32 4 disable_thread_pinning 36 4 max_input 40 4 force_tier 48 8 "
+                     "metal_profile_policy 56 4"))
           (cons "ampk_prefix_info" "576 sec 16 512 idx 528 28 idx[0] 528 4")
           (cons "ampk_model"
                 (cat "3792 state 0 4 committed_pos 4 4 eff_ctx 8 4 eff_threads 12 4 has_tok 24 4 slab_base 32 8 "
@@ -206,6 +212,19 @@
                       (cat "void (*)(const uint8_t *, size_t, size_t, const uint8_t *, size_t, size_t, size_t, "
                            "const uint8_t *const *, size_t, size_t, float *)"))))
 
+  ;; Exact signatures of the public entry points the timing adapter declares as extern-c. The adapter
+  ;; passes every struct by pointer, so a changed parameter or return type would otherwise link cleanly
+  ;; and fail only where a trial happened to notice.
+  (def- fn-rows () -> (list Row)
+    (list (FnType "ampk_open_path" "int (*)(const char *, const ampk_open_opts *, ampk_model **, ampk_err *)")
+          (FnType "ampk_sample" "int (*)(ampk_model *, const ampk_sampling *, int32_t *, ampk_err *)")
+          (FnType "ampk_prefill" "int (*)(ampk_model *, const int32_t *, int32_t, ampk_err *)")
+          (FnType "ampk_append" "int (*)(ampk_model *, int32_t, ampk_err *)")
+          (FnType "ampk_reset" "int (*)(ampk_model *, int32_t, ampk_err *)")
+          (FnType "ampk_logits" "const float *(*)(const ampk_model *, int32_t *)")
+          (FnType "ampk_metal_active_profile" "uint32_t (*)(const ampk_model *)")
+          (FnType "ampk_close" "void (*)(ampk_model *)")))
+
   ;; Storage that Alien sizes by an upper bound, and the three largest sections.
   (def- bound-rows () -> (list Row)
     (list (MaxSize "ampk_xxh64_state" 80) (MaxAlign "ampk_xxh64_state" 8) (MaxAlign "ampk_fenv_saved" 8)
@@ -246,7 +265,7 @@
     (let ((wasm (equal (probe-target p) "wasm32")) (status (const-rows (s/split-ws (string-join (status-consts) " ")) nil)))
       (if (equal (probe-order p) "ampk_numerics.h") status
         (let* ((consts (const-rows (s/split-ws (string-join (append (format-consts) (runtime-consts)) " "))
-                                   (append (wire-rows) (append (type-rows) (append (bound-rows) status)))))
+                                   (append (wire-rows) (append (type-rows) (append (fn-rows) (append (bound-rows) status))))))
                (common (struct-rows (fixed-structs)
                                     (tier-rows (s/split-ws (tier-slots)) 0 (if wasm 4 8)
                                                (cons (PointerBits (if wasm 32 64)) (cons (Size "uintptr_t" (if wasm 4 8)) consts)))))
@@ -279,6 +298,10 @@
       ((Field ty path off w)
        (cat "offsetof(" ty ", " path ") == " (str off) " && sizeof(((" ty " *)0)->" path ") == " (str w)))
       ((FieldTypes ty fields field-ty) (type-terms ty fields field-ty lang))
+      ((FnType name fn-ty)
+       (if (equal lang "c++")
+         (cat "std::is_same<decltype(&" name "), " fn-ty ">::value")
+         (cat "__builtin_types_compatible_p(__typeof__(&" name "), " fn-ty ")")))
       ((MaxSize ty n) (cat "sizeof(" ty ") <= " (str n)))
       ((MaxAlign ty n) (cat (if (equal lang "c++") "alignof(" "_Alignof(") ty ") <= " (str n)))
       ((Nonzero name) (cat name " != 0"))

@@ -1,13 +1,14 @@
 ;;; bench/ml_mobile/ampk_adapter_only.aln -- Engine-free baseline entrypoint for the unified AMPK timing
-;;; adapter (compiled via `-Os`, linked only against bench/ml_mobile/ampk_bench_driver.c -DAMPK_ADAPTER_ONLY,
-;;; zero libampk.a symbols). Per docs/ALIEN-ML-MOBILE-DESIGN.md Section 11.2, this adapter-only build is
-;;; measured on every platform and its whole-process peaks are reported beside each engine's whole-process
-;;; peaks (nothing is subtracted). On Linux x86-64 (-Os), compared to the retired C baseline linked with
-;;; `-lm -pthread`, the Alien runtime adds ~8 KiB rss_anon_swap and ~72 KiB rss_file (~80 KiB vm_hwm total
-;;; resident HWM; vs the non-`-lm` retired C test build, ~16 KiB rss_anon_swap and ~392 KiB vm_hwm mainly
-;;; from `libm.so`). Stripped `-Os` sizes are ~82 KB adapter-only and ~345 KB full driver (vs ~179 KB C11),
-;;; while shipping libampk.a and ampk.wasm binary sizes remain 0 B changed.
-
+;;; adapter, compiled at -Os against the same platform module as the driver and carrying zero libampk.a
+;;; symbols. Per docs/ALIEN-ML-MOBILE-DESIGN.md Section 11.2, this adapter-only build is measured on every
+;;; platform and its whole-process peaks are reported beside each engine's whole-process peaks, with
+;;; nothing subtracted.
+;;;
+;;; Taking the snapshot in Alien rather than in C costs a little adapter, and the trial peaks include it:
+;;; on Linux x86-64 the stripped -Os baseline is 93,352 B against 76,720 B for the build that still linked
+;;; the C shim, the full driver is 347,184 B against 336,448 B, and a fixture trial's sampled
+;;; rss_anon_swap rose by about 32 KiB on a roughly 2 MiB peak, which is the sampler thread's own context.
+;;; Shipping libampk.a and ampk.wasm didn't change at all.
 (import ampk_bench_mem :as bm)
 
 ;; Shared implementation emitting adapter_only memory baseline JSON with engine_linked=false.
