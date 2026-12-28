@@ -1,0 +1,76 @@
+;;; Direct LZMA2 chunk metadata, reset protocol and dictionary-size checks, before any decoding.
+(import compress.lzma_chunks :as lz)
+(import result :as res)
+(import w :as w)
+
+;; All five public fields are observed, including absolute positions in an enclosing buffer.
+(def- fields ((bytes str) (start i64) (end i64)) -> (? (list i64))
+  (match (lz/read-chunk bytes start end)
+    ((res/Some x) (list (lz/chunk-control x) (lz/chunk-size x) (lz/chunk-payload x) (lz/chunk-end x) (lz/chunk-props x)))
+    ((res/None) nil)))
+
+;; Show exact cursor and decoded count on success, or the named refusal and no partial result.
+(def- scanned ((bytes str) (start i64) (end i64) (cap i64)) -> (list any)
+  (match (lz/scan bytes start end cap)
+    ((res/Ok p) (list 'ok (car p) (cdr p)))
+    ((res/Err why) (list 'err why))))
+
+;; Python's liblzma emits this stream for 40 repeats of six bytes. Its one compressed chunk uses properties 0x5d.
+(def- compressed () -> str (w/unhex "e000ef000d5d00309b0960f04675a149ad98000000"))
+
+;; Exercise the wire end and caller bounds independently. The 0xe0 minimum refers to compressed bytes, not output size.
+(def- read-tests () -> str
+  (let* ((frame (cat "pre" (compressed) "suffix"))
+         (literal (w/unhex "020002616263")))
+    (cat (w/check "lzma-read-compressed-fields" (fields frame 3 24) (list 224 240 9 23 93))
+         (w/check "lzma-read-stop-fields" (fields frame 23 24) (list 0 0 24 24 -1))
+         (w/check "lzma-read-raw-at-end" (fields literal 0 6) (list 2 3 3 6 -1))
+         (w/check "lzma-read-raw-past-end" (fields literal 0 5) nil)
+         (w/check "lzma-read-compressed-continuation" (fields (w/unhex "83000000040000000000") 0 10) (list 131 196609 5 10 -1))
+         (w/check "lzma-read-reserved-control" (fields (w/unhex "03000000040000000000") 0 10) nil)
+         (w/check "lzma-read-minimum-payload" (fields (w/unhex "e0000000045d0000000000") 0 11) (list 224 1 6 11 93))
+         (w/check "lzma-read-short-range-init" (fields (w/unhex "e0000000035d00000000") 0 10) nil))))
+
+;; At fixed cap 9 the two complete raw streams produce 9 and 10 bytes respectively. Leave any suffix outside the window.
+(def- scan-cap () -> str
+  (let* ((at-cap (w/unhex "0100047374617274020003666f757200"))
+         (over-cap (w/unhex "0100047374617274020004666976657300")))
+    (cat (w/check "lzma-total-at-cap" (scanned (cat "xy" at-cap "suffix") 2 18 9) (list 'ok 18 9))
+         (w/check "lzma-total-over-cap" (scanned over-cap 0 17 9) (list 'err "lzma2: output exceeds limit")))))
+
+;; Keep the compressed body unchanged. Remove only the required reset flag or the properties field, or replace the property byte.
+(def- scan-resets () -> str
+  (let* ((base (compressed)) (header-tail (sub base 1 5)) (body (sub base 6 21))
+         (without-dict (cat (bytes-byte 192) (sub base 1 21)))
+         ;; Four zeros preserve the first literal's context and the following position-state alignment.
+         (raw (w/unhex "01000300000000"))
+         (without-props (cat raw (bytes-byte 160) header-tail body))
+         (bad-props (cat (sub base 0 5) (bytes-byte 225) body)))
+    (cat (w/check "lzma-compressed-dict-reset" (scanned base 0 21 240) (list 'ok 21 240))
+         (w/check "lzma-missing-dictionary-reset" (scanned without-dict 0 21 240) (list 'err "lzma2: missing dictionary reset"))
+         (w/check "lzma-compressed-properties-reset" (scanned (cat raw without-dict) 0 28 244) (list 'ok 28 244))
+         (w/check "lzma-missing-properties-reset" (scanned without-props 0 27 244) (list 'err "lzma2: missing properties reset"))
+         (w/check "lzma-invalid-properties" (scanned bad-props 0 21 240) (list 'err "lzma2: invalid LZMA properties"))
+         (w/check "lzma-raw-dictionary-reset" (scanned (cat raw (bytes-byte 0)) 0 8 4) (list 'ok 8 4))
+         (w/check "lzma-raw-missing-dictionary-reset" (scanned (cat (bytes-byte 2) (sub raw 1 7) (bytes-byte 0)) 0 8 4)
+           (list 'err "lzma2: missing dictionary reset")))))
+
+;; Every valid dictionary code, including the top odd size and the special 4 GiB minus one code.
+(def- dict-table ((sizes (list i64)) (code i64)) -> str
+  (if (null sizes) ""
+    (cat (w/check (cat "lzma-dict-" (str code)) (lz/dictionary-size code) (car sizes))
+         (dict-table (cdr sizes) (fx+ code 1)))))
+
+;; The adjacent out-of-range codes are distinct from the special last valid code.
+(def- dictionary-tests () -> str
+  (cat (dict-table
+         '(4096 6144 8192 12288 16384 24576 32768 49152 65536 98304 131072 196608 262144 393216 524288 786432
+           1048576 1572864 2097152 3145728 4194304 6291456 8388608 12582912 16777216 25165824 33554432
+           50331648 67108864 100663296 134217728 201326592 268435456 402653184 536870912 805306368 1073741824
+           1610612736 2147483648 3221225472 4294967295) 0)
+       (w/check "lzma-dict-below-range" (lz/dictionary-size -1) -1)
+       (w/check "lzma-dict-above-range" (lz/dictionary-size 41) -1)))
+
+;; Run all metadata, refusal, and dictionary checks on each target and optimization level.
+(def xa-cli-main () -> i64 !io
+  (w/finish (cat (read-tests) (scan-cap) (scan-resets) (dictionary-tests))))

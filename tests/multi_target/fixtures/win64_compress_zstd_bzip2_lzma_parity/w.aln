@@ -1,0 +1,22 @@
+;;; Exact checks that retain actual values in the cross-target transcript.
+(module w
+  (export check hex unhex finish)
+  (import str :as s)
+
+  ;; Report the actual value even on failure, with the test name before either value.
+  (def check ((name str) (got any) (want any)) -> str
+    (let ((observed (format-sexp got)))
+      (if (equal got want) (cat name " = " observed "\n")
+        (error (cat "wrong " name ": " observed ", expected " (format-sexp want))))))
+
+  ;; Encode binary outputs without depending on terminal or target byte handling.
+  (def hex ((bits str)) -> str (s/bytes-to-hex bits))
+
+  ;; Refuse malformed literals rather than substituting empty input.
+  (def unhex ((bits str)) -> str
+    (let ((raw (s/hex-to-bytes bits)))
+      (if (stringp raw) raw (error (cat "invalid reference hex: " bits)))))
+
+  ;; The harness requires this marker and compares all the preceding bytes.
+  (def finish ((text str)) -> i64 !io
+    (progn (write-stdout text) (write-stdout "complete\n") 0)))

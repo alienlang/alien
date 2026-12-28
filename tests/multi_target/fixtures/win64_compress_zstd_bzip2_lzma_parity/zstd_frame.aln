@@ -1,0 +1,22 @@
+;;; Complete RFC 8878 wires assembled offline in Python and independently decoded by libzstd.
+(import compress.zstd_fse_frame :as z)
+(import str :as s)
+(import w :as w)
+
+;; RLE exposes the block and frame-header transitions without a huge transcript.
+(def- size-edge ((name str) (n i64) (want str)) -> str
+  (w/check (cat "zstd-" name "-" (str n)) (w/hex (z/encode-frame (s/repeat "q" n) 0 n 3)) want))
+
+;; Include raw binary slices, RLE and a compressed block with one predefined-FSE match.
+(def xa-cli-main () -> i64 !io
+  (w/finish
+    (cat (w/check "zstd-empty" (w/hex (z/encode-frame "outside" 3 3 3)) "28b52ffda40000000001000099e9d851")
+      (w/check "zstd-raw-slice" (w/hex (z/encode-frame (w/unhex "31610080ff7a32") 1 6 0))
+        "28b52ffda405000000290000610080ff7a9dadba42")
+      (w/check "zstd-rle" (w/hex (z/encode-frame (s/repeat (bytes-byte 255) 9) 0 9 3)) "28b52ffda4090000004b0000ff069e0934")
+      (w/check "zstd-fse-single-match" (w/hex (z/encode-frame (s/repeat "abcd" 8) 0 32 3))
+        "28b52ffda42000000055000020616263640100984b04d7bfacec")
+      (size-edge "block" 131072 "28b52ffda400000200030010714c87e486")
+      (size-edge "block" 131073 "28b52ffda40100020002001071090000717e039231")
+      (size-edge "window" 1048576 "28b52ffda4000010000200107102001071020010710200107102001071020010710200107103001071e862037b")
+      (size-edge "window" 1048577 "28b52ffd84500100100002001071020010710200107102001071020010710200107102001071020010710900007127effbff"))))
