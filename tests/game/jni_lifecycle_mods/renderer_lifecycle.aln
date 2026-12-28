@@ -1,0 +1,59 @@
+;;; tests/game/jni_lifecycle_mods/renderer_lifecycle.aln -- JNI renderer allocation, draw dispatch and GL initialization checks.
+
+(module jni_lifecycle_mods.renderer_lifecycle
+  (import android_mock_env :only (wd wd!))
+  (import jni_lifecycle_mods.assertions :only (chk))
+  (export verify-renderer-bounds verify-jni-draw verify-jni-init-failures)
+
+  (extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-memcpy "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+  (extern-c c-state "jni_test_state" () -> c-ptr)
+  (extern-c jni-gl-init "Java_org_alienlang_games_AlienGameBridge_nativeGlInit"
+            ((env c-ptr) (cls c-ptr)) -> c-ptr)
+  (extern-c jni-gl-draw "Java_org_alienlang_games_AlienGameBridge_nativeGlDrawAgdl"
+            ((env c-ptr) (cls c-ptr) (h c-ptr) (arr c-ptr) (vw i32) (vh i32)) -> void)
+
+  ;; Touches the last byte of the renderer and of its 3 x 49152 x 28-byte vertex buffer through
+  ;; libc memcpy. The Typed Alien-S leaf writes those vertices and this driver reads them back, so
+  ;; a plain foreign read would leave an undersized allocation invisible to AddressSanitizer.
+  (def verify-renderer-bounds ((glh int)) -> i64 (!io !ffi)
+    (let ((buf (c-calloc 1 1)) (vp (ffi-read-ptr glh 56)))
+      (if (or (= buf 0) (= vp 0))
+        (progn (c-free buf) (chk (fx= 1 0) "renderer bounds alloc"))
+        (progn
+          (c-memcpy buf (ffi-ptr-add glh 63) 1)
+          (c-memcpy buf (ffi-ptr-add vp 4128767) 1)
+          (c-free buf)
+          (chk t "renderer bounds")))))
+
+  ;; Clear the parsed vertex counts, then require nativeGlDrawAgdl to parse packet arr and issue GL calls through
+  ;; the handle. A handle that fails to convert returns to Java without an error, so only these effects show it.
+  (def verify-jni-draw ((env int) (glh int) (arr int)) -> i64 (!io !ffi)
+    (let ((rec (c-calloc 131 8)))
+      (if (= rec 0)
+        (chk nil "draw recorder allocation")
+        (progn
+          (ffi-write-ptr rec 8 (ffi-read-ptr glh 56))
+          (ffi-write-i32 glh 36 0)
+          (ffi-write-i32 glh 40 0)
+          (ffi-write-i32 glh 44 0)
+          (ffi-write-ptr (c-state) 56 rec)
+          (jni-gl-draw env (ffi-null-ptr) glh arr 360 560)
+          (ffi-write-ptr (c-state) 56 (ffi-null-ptr))
+          (let ((drawn (and (fx> (wd rec 0) 0) (fx> (ffi-read-u32 glh 36) 0)
+                            (fx> (ffi-read-u32 glh 40) 0) (fx> (ffi-read-u32 glh 44) 0))))
+            (c-free rec)
+            (chk drawn "nativeGlDrawAgdl through the handle"))))))
+
+  ;; Each failing GL setup call must make nativeGlInit return 0. The leak checks see what it did not free.
+  (def verify-jni-init-failures ((env int) (fails (list i64))) -> i64 (!io !ffi)
+    (if (null fails)
+      0
+      (let* ((_ (wd! (c-state) 72 (car fails)))
+             (glh (jni-gl-init env (ffi-null-ptr)))
+             (_ (wd! (c-state) 72 0)))
+        (fx+ (chk (= glh 0) (cat "nativeGlInit after failed GL setup call " (str (car fails))))
+             (verify-jni-init-failures env (cdr fails))))))
+
+)

@@ -1,0 +1,42 @@
+;;; tests/media/webp_meta_hardening_mods/malformed_vp8l.aln -- Invalid VP8L headers, transforms, color caches and Huffman trees.
+
+(module webp_meta_hardening_mods.malformed_vp8l
+  (import image_codec :as ic)
+  (import webp_huffman :as wh)
+  (import webp_pixels :as wp)
+  (import webp :as webp)
+  (import webp_meta_hardening_mods.support :only (chk is-err-has? u8 riff-chunk riff-webp mk-vp8l-payload))
+  (export test-malformed-vp8l)
+
+  ;; Tests adversarial VP8L bitstreams with exact expected error-substring assertions.
+  (def test-malformed-vp8l ((errs (list str))) -> (list str)
+    (let* ((lim (ic/codec-limits 256 256 16384 65536 65536 8 64))
+           (v-16k (riff-webp (riff-chunk "VP8L" (mk-vp8l-payload 16384 16384 0 0 (u8 0)))))
+           (v-ver (riff-webp (riff-chunk "VP8L" (mk-vp8l-payload 4 4 0 1 (u8 0)))))
+           (v-cc0 (riff-webp (riff-chunk "VP8L" (mk-vp8l-payload 4 4 0 0 (cat (u8 2) (u8 0))))))
+           (v-cc12 (riff-webp (riff-chunk "VP8L" (mk-vp8l-payload 4 4 0 0 (cat (u8 (fxor 2 (fxshl 12 2))) (u8 0))))))
+           (v-cc15 (riff-webp (riff-chunk "VP8L" (mk-vp8l-payload 4 4 0 0 (cat (u8 (fxor 2 (fxshl 15 2))) (u8 0))))))
+           (v-duptr (riff-webp (riff-chunk "VP8L" (mk-vp8l-payload 4 4 0 0 (cat (u8 45) (u8 0))))))
+           (v-pal-trunc (riff-webp (riff-chunk "VP8L" (mk-vp8l-payload 4 4 0 0 (u8 7)))))
+           (v-pred-trunc (riff-webp (riff-chunk "VP8L" (mk-vp8l-payload 8 8 0 0 (u8 13)))))
+           (bi-cc0 (wh/make-bitinput (cat (u8 1) (u8 0)) 16))
+           (bi-cc15 (wh/make-bitinput (cat (u8 31) (u8 0)) 16))
+           (o-cc0 (wp/decode-pixels-owned-budget bi-cc0 0 4 4 t 64 1024 8388608 1048576))
+           (o-cc15 (wp/decode-pixels-owned-budget bi-cc15 0 4 4 t 64 1024 8388608 1048576))
+           (bi-h0 (wh/make-bitinput (u8 0) 8))
+           (h-empty (wh/read-tree-budget bi-h0 0 256 1024))
+           (h-oob (wh/read-tree-budget bi-h0 0 2329 1024)))
+      (->> errs
+           (chk (is-err-has? (webp/webp-decode-opts v-16k lim) "dimensions exceed limits") "vp8l-16k")
+           (chk (is-err-has? (webp/webp-decode-opts v-ver lim) "invalid VP8L header") "vp8l-ver")
+           (chk (is-err-has? (webp/webp-decode-opts v-cc0 lim) "invalid color cache size") "vp8l-cc0")
+           (chk (is-err-has? (webp/webp-decode-opts v-cc12 lim) "invalid color cache size") "vp8l-cc12")
+           (chk (is-err-has? (webp/webp-decode-opts v-cc15 lim) "invalid color cache size") "vp8l-cc15")
+           (chk (is-err-has? (webp/webp-decode-opts v-duptr lim) "duplicate or truncated transform") "vp8l-duptr")
+           (chk (is-err-has? (webp/webp-decode-opts v-pal-trunc lim) "truncated color index table") "vp8l-pal-trunc")
+           (chk (is-err-has? (webp/webp-decode-opts v-pred-trunc lim) "truncated spatial transform") "vp8l-pred-trunc")
+           (chk (and (fx= (i32-vec-ref o-cc0 0) -2) (fx= (i32-vec-ref o-cc15 0) -2)) "vp8l-direct-cc")
+           (chk (is-err-has? h-empty "truncated Huffman") "vp8l-huff-empty")
+           (chk (is-err-has? h-oob "invalid Huffman alphabet size") "vp8l-huff-oob"))))
+
+)

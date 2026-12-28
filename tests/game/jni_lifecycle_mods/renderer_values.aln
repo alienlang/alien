@@ -1,0 +1,68 @@
+;;; tests/game/jni_lifecycle_mods/renderer_values.aln -- Exact clear and vertex color bits, depth routing and degenerate viewports.
+
+(module jni_lifecycle_mods.renderer_values
+  (import jni_lifecycle_mods.assertions :only (chk))
+  (import jni_lifecycle_mods.agdl_records :only (wr-hdr))
+  (export f32-bits-near? verify-rgba-and-viewports)
+
+  (extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-parse-agdl "ag_gles3_parse_agdl" ((ren c-ptr) (dl c-ptr) (n u32)) -> i32)
+
+  ;; True iff two IEEE-754 binary32 bit patterns are within max-ulp ULPs (same sign).
+  (def f32-bits-near? ((a i64) (b i64) (max-ulp i64)) -> bool
+    (let ((d (fx- a b)))
+      (and (fx>= d (fx- 0 max-ulp)) (fx<= d max-ulp))))
+
+  ;; Verify [C1/H1] RGBA f32 bits, depth 251 vs 252, light, and [H2] 1x1/1x100/100x1 viewports.
+  (def verify-rgba-and-viewports ((glh int)) -> i64 (!io !ffi)
+    (let* ((buf (c-calloc 256 1))
+           (vp (ffi-read-ptr glh 56))
+           (av-off (fx* 49152 28)))
+      (wr-hdr buf 4 144 360 640)
+      ;; op=1 clear #804020FF (128/255=0x3f008081, 64/255=0x3e808081, 32/255=0x3e008081)
+      (ffi-write-i32 buf 40 1) (ffi-write-i32 buf 44 -2143280897)
+      ;; op=8 light+halo at (180,320), r_out=40, #FF8040FF
+      (ffi-write-i32 buf 48 8) (ffi-write-i32 buf 52 1127481344) (ffi-write-i32 buf 56 1134559232)
+      (ffi-write-i32 buf 60 1092616192) (ffi-write-i32 buf 64 1109393408) (ffi-write-i32 buf 68 -8371969)
+      ;; op=5 tri z16=32768 alpha=251 (#FFFFFFFB -> alpha stream!)
+      (ffi-write-i32 buf 76 -2147483643)
+      (ffi-write-i32 buf 80 0) (ffi-write-i32 buf 84 0) (ffi-write-i32 buf 88 1127481344)
+      (ffi-write-i32 buf 92 0) (ffi-write-i32 buf 96 1127481344) (ffi-write-i32 buf 100 1134559232)
+      (ffi-write-i32 buf 104 -5)
+      ;; op=5 tri z16=32768 alpha=252 (#804020FC -> depth stream!)
+      (ffi-write-i32 buf 108 -2147483643)
+      (ffi-write-i32 buf 112 0) (ffi-write-i32 buf 116 0) (ffi-write-i32 buf 120 1135869952)
+      (ffi-write-i32 buf 124 0) (ffi-write-i32 buf 128 1135869952) (ffi-write-i32 buf 132 1142947840)
+      (ffi-write-i32 buf 136 -2143280900)
+      (let* ((rc1 (c-parse-agdl glh buf 144))
+             (ok1 (and (fx= rc1 48) (fx= (ffi-read-u32 glh 36) 3)
+                       (fx= (ffi-read-u32 glh 40) 3) (fx= (ffi-read-u32 glh 44) 42)
+                       ;; clear_r/g/b & light lr/lg/lb/enabled exact f32 bits (1.0f=1065353216)
+                       (f32-bits-near? (ffi-read-u32 glh 24) 1056997505 2)
+                       (f32-bits-near? (ffi-read-u32 glh 28) 1048608897 2)
+                       (f32-bits-near? (ffi-read-u32 glh 32) 1040220289 2)
+                       (fx= (ffi-read-u32 glh 8) 1065353216)
+                       (f32-bits-near? (ffi-read-u32 glh 12) 1056997505 2)
+                       (fx= (ffi-read-u32 glh 20) 1065353216)
+                       ;; depth v0: x=-1.0f(3212836864), y=+1.0f(1065353216), r=128/255; alpha v0: white 1.0f
+                       (fx= (ffi-read-u32 vp 0) 3212836864) (fx= (ffi-read-u32 vp 4) 1065353216)
+                       (f32-bits-near? (ffi-read-u32 vp 12) 1056997505 2)
+                       (fx= (ffi-read-u32 vp (fx+ av-off 12)) 1065353216)
+                       (fx= (ffi-read-u32 vp (fx+ av-off 16)) 1065353216)
+                       (fx= (ffi-read-u32 vp (fx+ av-off 20)) 1065353216)))
+             ;; [H2] 1x1, 1x100, and 100x1 viewports (no SIGILL trap, exact NDC corners)
+             (_ (wr-hdr buf 1 68 1 1))
+             (_ (ffi-write-i32 buf 40 2)) (_ (ffi-write-i32 buf 44 0)) (_ (ffi-write-i32 buf 48 0))
+             (_ (ffi-write-i32 buf 52 1065353216)) (_ (ffi-write-i32 buf 56 1065353216)) (_ (ffi-write-i32 buf 60 -1))
+             (r11 (c-parse-agdl glh buf 68))
+             (ok11 (and (fx= r11 6) (fx= (ffi-read-u32 vp av-off) 3212836864)
+                        (fx= (ffi-read-u32 vp (fx+ av-off 56)) 1065353216)))
+             (_ (wr-hdr buf 1 68 1 100)) (_ (ffi-write-i32 buf 56 1120403456))
+             (r1h (c-parse-agdl glh buf 68))
+             (_ (wr-hdr buf 1 68 100 1)) (_ (ffi-write-i32 buf 52 1120403456)) (_ (ffi-write-i32 buf 56 1065353216))
+             (rh1 (c-parse-agdl glh buf 68)))
+        (c-free buf)
+        (chk (and ok1 ok11 (fx= r1h 6) (fx= rh1 6)) "C1/H1 golden RGBA + H2 1x1/1x100/100x1 viewports"))))
+
+)

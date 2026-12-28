@@ -1,0 +1,76 @@
+;;; tests/game/jni_lifecycle_mods/pcm.aln -- JNI PCM array boundaries, peak measurement and sample-by-sample FM reference.
+
+(module jni_lifecycle_mods.pcm
+  (import android_mock_env :only (mk-mock-arr))
+  (import jni_lifecycle_mods.assertions :only (chk))
+  (export verify-pcm-bounds pcm-peak-loop verify-pcm-sr)
+
+  (extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-sin "sin" ((x f64)) -> f64)
+  (extern-c jni-sfx "Java_org_alienlang_games_AlienGameBridge_nativeSynthSfxPcm"
+            ((env c-ptr) (cls c-ptr) (id i32) (sr i32) (pcm c-ptr)) -> void)
+
+  ;; Report whether nativeSynthSfxPcm writes a Java array of n samples. A sample never reaches the marker value.
+  (def- pcm-written? ((env int) (arr int) (raw int) (n i64)) -> bool !ffi
+    (ffi-write-i32 arr 0 n)
+    (ffi-write-u16 raw 0 23130)
+    (ffi-write-u16 raw (fx* (fx- n 1) 2) 23130)
+    (jni-sfx env (ffi-null-ptr) 7 44100 arr)
+    (not (and (fx= (ffi-read-u16 raw 0) 23130) (fx= (ffi-read-u16 raw (fx* (fx- n 1) 2)) 23130))))
+
+  ;; Check that the sound buffer holds 64 to 16384 samples and that other lengths leave the Java array alone.
+  (def verify-pcm-bounds ((env int)) -> i64 (!io !ffi)
+    (let* ((raw (c-calloc 16385 2))
+           (arr (mk-mock-arr 63 raw))
+           (rc (if (or (= raw 0) (= arr 0))
+                 (chk nil "PCM bounds allocation")
+                 (chk (and (not (pcm-written? env arr raw 63)) (pcm-written? env arr raw 64)
+                           (pcm-written? env arr raw 16384) (not (pcm-written? env arr raw 16385)))
+                      "PCM length endpoints and adjacent rejections"))))
+      (c-free arr)
+      (c-free raw)
+      rc))
+
+  ;; Decode signed 16-bit PCM sample at buf[idx*2].
+  (def- rd-i16 ((buf int) (idx i64)) -> i64 !ffi
+    (let ((u (ffi-read-u16 buf (fx* idx 2))))
+      (if (fx>= u 32768) (fx- u 65536) u)))
+
+  ;; Scan n signed 16-bit PCM samples at buf and return peak absolute amplitude.
+  (def pcm-peak-loop ((buf int) (i i64) (n i64) (best i64)) -> i64 !ffi
+    (if (fx>= i n)
+      best
+      (let* ((s (rd-i16 buf i))
+             (a (if (fx< s 0) (fx- 0 s) s)))
+        (pcm-peak-loop buf (fx+ i 1) n (if (fx> a best) a best)))))
+
+  ;; Return last nonzero sample index in n-sample 16-bit PCM buffer.
+  (def- pcm-last-nz ((buf int) (i i64) (n i64) (last i64)) -> i64 !ffi
+    (if (fx>= i n) last
+      (pcm-last-nz buf (fx+ i 1) n (if (not (fx= (rd-i16 buf i) 0)) i last))))
+
+  ;; Verify [M8] EVERY sample i=0..16383 against exact IEEE-754 float reference (abs(got - ref) <= 2).
+  (def- verify-pcm-loop ((buf int) (i i64) (n i64) (fph f64) (fstep f64) (fenv f64)) -> bool !ffi
+    (if (fx>= i n)
+      t
+      (let* ((ph (f64+ fph fstep))
+             (ref-f (f64* (f64* (c-sin (f64+ ph (f64* 0.45 (c-sin (f64* ph 2.0))))) fenv) (f64* 0.28 32767.0)))
+             (ref (int ref-f))
+             (got (rd-i16 buf i))
+             (diff (fx- got ref)))
+        (if (and (fx>= diff -2) (fx<= diff 2))
+          (verify-pcm-loop buf (fx+ i 1) n ph fstep (f64* fenv 0.9992))
+          nil))))
+
+  ;; Run full 16,384-sample FM SFX parity check at a given sfx-id and sample rate.
+  (def verify-pcm-sr ((env int) (sfx-id i64) (sr i64)) -> bool !ffi
+    (let* ((raw (c-calloc 16384 2))
+           (arr (mk-mock-arr 16384 raw))
+           (_ (jni-sfx env (ffi-null-ptr) sfx-id sr arr))
+           (freq (f64+ 220.0 (f64* (f64 sfx-id) 95.0)))
+           (fstep (f64/ (f64* 6.283185307179586 freq) (f64 sr)))
+           (ok (verify-pcm-loop raw 0 16384 0.0 fstep 0.7)))
+      (c-free arr) (c-free raw) ok))
+
+)
