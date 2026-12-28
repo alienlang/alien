@@ -1,0 +1,1244 @@
+;;; ext/ml/rt_aln/cpu/gemm.aln -- CPU matrix multiplication for the Pure Alien ML runtime
+;;;
+;;; The legacy GEMM and BMM argument orders match lib/ml/runtime.aln, while the
+;;; other verbs use the small protocol below. Every verb allocates a fresh output
+;;; and returns its handle as the payload string, so inputs are never mutated and
+;;; an output can safely alias no input at all.
+;;;
+;;;   GEMM a b M N K ta tb [alpha [beta c]]
+;;;   CPU_GEMM_F32 and CPU_GEMM_F64 take the GEMM arguments and pin the dtype.
+;;;   BMM a b batch M N K ta tb [alpha [beta c]]
+;;;   BMM a b auto M N K ta tb [alpha [beta c]]      shape-driven 3D or 4D batch
+;;;   MATMUL a b [alpha [beta c]]                    shape-driven, broadcasting
+;;;   GEMV a x M N ta [alpha [beta y]]               op(a) is M by N, x has N
+;;;   CPU_GEMM_PACK b N K tb                         64-byte header, then B panels of 4 columns
+;;;   CPU_GEMM_PACKED a packed M N K ta [alpha [beta c]]
+;;;   TRANSPOSE_2D a [rows cols]                     any dtype, bit-exact copy
+;;;
+;;; Matrices are row-major. A transpose flag is exactly "0" or "1" and describes
+;;; storage: GEMM reads a as M by K (K by M when ta is 1) and b as K by N (N by K
+;;; when tb is 1), then writes M by N. Explicit-dimension verbs treat tensors as
+;;; flat buffers, as the C runtime did, and a buffer may hold trailing elements
+;;; the verb does not read. Shape-driven verbs instead require the stored shapes
+;;; to agree, and a beta input for one of those verbs must have exactly the
+;;; output shape. Handle 0 in a beta tail means "no beta input", which is only
+;;; accepted when beta itself is zero.
+;;;
+;;; Every multiplication verb accepts matching f32, f64, f16 or bf16
+;;; operands, as the legacy runtime did, and reports shape and dtype refusals
+;;; with its SHAPE_MISMATCH and BAD_DTYPE codes. A borrowed tensor with no
+;;; elements may carry the null pointer its importer gave it, since no verb
+;;; here ever reads through an empty operand.
+;;;
+;;; The arithmetic runs once, at one precision, however the loops are tiled.
+;;; Binary32 and 16-bit products go through cpu.simd_kernels, which sums each
+;;; output in increasing K order in binary64 and rounds the finished sum to
+;;; binary32 once, before the epilogue. A 16-bit matrix is widened to f32 a
+;;; single time per batch matrix first, so the inner loop never branches on a
+;;; dtype, and the result narrows back to 16 bits exactly once, at the end.
+;;; Packed and f64 calls run the same 4 by 4 binary64 panel microkernel the
+;;; SIMD module is built around, so a packed call returns the same bits as
+;;; the unpacked call that made its pack. GEMV stays on the GEMM kernel for
+;;; that same reason: the GEMV dot product interleaves eight accumulators,
+;;; which is faster for one vector but would change the last bits.
+;;; Accumulating f32 and 16-bit sums in binary64 is also deliberately more
+;;; accurate than the legacy C runtime, which kept those sums in binary32,
+;;; so last bits can differ from it on long K.
+;;;
+;;; The epilogue forms alpha * sum + beta * c in binary32 (binary64 for f64),
+;;; with alpha and beta rounded to that precision, checked finite after the
+;;; rounding, and beta * c rounded before the fused multiply-add. A zero beta
+;;; never reads c, and a zero alpha or a zero K never reads a or b, so NaNs in
+;;; operands those cases ignore cannot leak into the output. Everything a
+;;; verb does read follows IEEE-754: NaNs propagate and infinities combine as
+;;; usual, although a multiplication does not promise which NaN payload
+;;; survives. TRANSPOSE_2D, by contrast, copies raw element bytes and keeps
+;;; even NaN payloads intact.
+;;;
+;;; A pack is opaque and self-describing: its fixed header records N, K, the
+;;; dtype, tb and the panel geometry, and CPU_GEMM_PACKED checks every field
+;;; together with the exact byte length before it reads a panel. The panels
+;;; themselves hold the microkernel's own format, four columns of op(b)
+;;; interleaved along K as binary64, with 16-bit weights already widened.
+;;; Packing therefore pays the transpose and the widening once, and a repeated
+;;; CPU_GEMM_PACKED call packs only its a operand before it multiplies. The
+;;; price is size: a pack spends eight bytes on every element, padding lanes
+;;; included, whatever storage dtype it came from. The header stays the same
+;;; size when N or K is zero, and empty multiplications, packs and transposes
+;;; return as soon as their sizes validate, without entering a loop whose
+;;; other dimension might be enormous.
+;;;
+;;; These verbs are single-threaded, which is a deliberate limit rather than
+;;; an accident. cpu.mt_accel owns the parallel f32 GEMM for a caller that
+;;; holds a thread pool, while these session verbs have no pool to borrow and
+;;; starting threads inside a verb would cost more than most calls save.
+;;;
+;;; MATMUL follows the usual broadcasting rules. Batch dimensions align on the
+;;; right, a dimension of 1 stretches, and a one-dimensional operand is promoted
+;;; and then squeezed back out of the result. Two vectors therefore give a
+;;; scalar, while BMM auto covers the common 3D and 4D batched cases with
+;;; explicit matrix dimensions checked against the stored trailing shapes.
+
+(module cpu.gemm
+  (export register-gemm-verbs! packed-panel-width)
+
+  (import cpu.rt_iface :as rt)
+  (import cpu.simd_kernels :as sk)
+
+  ;; Columns in one packed panel. Four is the microkernel's own width, so a
+  ;; pack lands in the format the kernel reads without a second pass.
+  (def- panel-width () -> i64 4)
+  ;; The adapter caps element counts here, so products checked against it can
+  ;; still be scaled by an element size after a separate byte check.
+  (def- max-safe () -> i64 1152921504606846975)
+  ;; Fixed pack header, present even when the packed data is empty.
+  (def- pack-header-bytes () -> i64 64)
+  (def- pack-magic () -> i64 614891469123651)
+
+  ;; Columns in one panel of a CPU_GEMM_PACK result.
+  (def packed-panel-width () -> i64 (panel-width))
+
+  ;; A validated multiplication, minus the output the runner allocates. Batch
+  ;; strides count whole matrices, and a broadcast dimension has stride zero.
+  (struct Job
+    (dt i64)
+    (a i64)
+    (b i64)
+    (m i64)
+    (n i64)
+    (k i64)
+    (ta i64)
+    (tb i64)
+    (packed i64)
+    (alpha f64)
+    (beta f64)
+    (c-handle i64)
+    (exact-c i64)
+    (out-shape (list i64))
+    (bdims (list i64))
+    (astr (list i64))
+    (bstr (list i64)))
+
+  ;; The optional [alpha [beta c]] tail, with handle 0 meaning no beta input.
+  (struct Tail
+    (alpha f64)
+    (beta f64)
+    (c-handle i64))
+
+  ;; True when a Frozen Contract result carries an error.
+  (def- err? ((r (pair sym any))) -> bool (eq (car r) 'err))
+
+  ;; First error among independent parse results, or a harmless success.
+  (def- first-err ((rs (list (pair sym any)))) -> (pair sym any)
+    (cond
+      ((null rs) (rt/ok-val 0))
+      ((err? (car rs)) (car rs))
+      (t (first-err (cdr rs)))))
+
+  ;; Smaller of two dimensions.
+  (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Product of two dimensions, or -1 when it is negative or would overflow
+  ;; the safe element range. Callers turn -1 into SHAPE_MISMATCH.
+  (def- checked-mul ((a i64) (b i64)) -> i64
+    (cond
+      ((or (fx< a 0) (fx< b 0)) -1)
+      ((or (fx= a 0) (fx= b 0)) 0)
+      ((fx> a (fx/ (max-safe) b)) -1)
+      (t (fx* a b))))
+
+  ;; Sum of two sizes under the same rule, so a -1 propagates through a chain.
+  ;; Every size that comes from the wire goes through checked-mul or this
+  ;; function before any fx* touches it. The multiplications left in the
+  ;; kernels only build indices inside a total those checks already bounded,
+  ;; or inside a tensor the runtime allocated, so none of them can wrap the
+  ;; 61-bit fixnum range.
+  (def- checked-add ((a i64) (b i64)) -> i64
+    (if (or (fx< a 0) (fx< b 0) (fx> b (fx- (max-safe) a))) -1 (fx+ a b)))
+
+  ;; Checked product of a shape or a suffix of one. The empty product is one,
+  ;; which is what a scalar shape and an unbatched job both need.
+  (def- product ((xs (list i64))) -> i64
+    (if (null xs) 1 (checked-mul (car xs) (product (cdr xs)))))
+
+  ;; First count elements of a list, for peeling batch dims off a shape.
+  (def- take ((count i64) (xs (list i64))) -> (list i64)
+    (if (or (fx<= count 0) (null xs)) (list) (cons (car xs) (take (fx- count 1) (cdr xs)))))
+
+  ;; Shape without its trailing matrix dimensions.
+  (def- batch-dims ((shape (list i64))) -> (list i64)
+    (take (fx- (length shape) 2) shape))
+
+  ;; Left-pad batch dims with ones so two operands align on the right.
+  (def- pad-left ((xs (list i64)) (count i64)) -> (list i64)
+    (if (fx>= (length xs) count) xs (pad-left (cons 1 xs) count)))
+
+  ;; Broadcast two aligned batch shapes, or SHAPE_MISMATCH when a pair of
+  ;; dimensions is neither equal nor stretched from one.
+  (def- broadcast ((a (list i64)) (b (list i64))) -> (pair sym any)
+    (if (null a)
+      (rt/ok-val (list))
+      (let ((x (car a)) (y (car b)) (rest (broadcast (cdr a) (cdr b))))
+        (cond
+          ((err? rest) rest)
+          ((fx= x y) (rt/ok-val (cons x (cdr rest))))
+          ((fx= x 1) (rt/ok-val (cons y (cdr rest))))
+          ((fx= y 1) (rt/ok-val (cons x (cdr rest))))
+          (t (rt/err-val "SHAPE_MISMATCH" "batch dimensions do not broadcast"))))))
+
+  ;; Matrix strides for aligned batch dims. A stretched dimension gets stride
+  ;; zero, so the kernel simply rereads the one matrix that exists.
+  (def- batch-strides ((dims (list i64))) -> (list i64)
+    (if (null dims)
+      (list)
+      (cons (if (fx= (car dims) 1) 0 (product (cdr dims)))
+            (batch-strides (cdr dims)))))
+
+  ;; Dimension argument. A malformed integer stays ERR_INVALID_ARG from the
+  ;; adapter, while a well-formed negative dimension is a shape error.
+  (def- arg-dim ((args (list str)) (i i64) (name str)) -> (pair sym any)
+    (let ((r (rt/arg-i64 args i name)))
+      (if (or (err? r) (fx>= (cdr r) 0))
+        r
+        (rt/err-val "SHAPE_MISMATCH" (cat "negative dimension " name)))))
+
+  ;; Transpose flag, accepting only the 0 and 1 the wire protocol sends.
+  (def- arg-flag ((args (list str)) (i i64) (name str)) -> (pair sym any)
+    (let ((r (rt/arg-str args i name)))
+      (cond
+        ((err? r) r)
+        ((equal (cdr r) "0") (rt/ok-val 0))
+        ((equal (cdr r) "1") (rt/ok-val 1))
+        (t (rt/err-val "ERR_INVALID_ARG" (cat name " must be 0 or 1"))))))
+
+  ;; True for an ASCII digit byte.
+  (def- digit? ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
+
+  ;; Index just past the digits starting at i.
+  (def- scan-digits ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (digit? (byte s i))) (scan-digits s (fx+ i 1) n) i))
+
+  ;; Validate an optional exponent at i, given that digits mantissa digits
+  ;; already appeared. The whole string must end with the exponent.
+  (def- valid-exponent? ((s str) (i i64) (n i64) (digits i64)) -> bool
+    (cond
+      ((fx= digits 0) nil)
+      ((fx= i n) t)
+      ((or (fx= (byte s i) 101) (fx= (byte s i) 69))
+       (let* ((j (fx+ i 1))
+              (k (if (and (fx< j n) (or (fx= (byte s j) 43) (fx= (byte s j) 45))) (fx+ j 1) j))
+              (e (scan-digits s k n)))
+         (and (fx> e k) (fx= e n))))
+      (t nil)))
+
+  ;; Validate the unsigned body of a decimal literal at i: digits, an optional
+  ;; fraction, and an optional exponent. At least one mantissa digit must appear.
+  (def- valid-decimal? ((s str) (i i64) (n i64)) -> bool
+    (let ((j (scan-digits s i n)))
+      (if (and (fx< j n) (fx= (byte s j) 46))
+        (let ((e (scan-digits s (fx+ j 1) n)))
+          (valid-exponent? s e n (fx- (fx- e i) 1)))
+        (valid-exponent? s j n (fx- j i)))))
+
+  ;; Strict grammar for an alpha or beta literal: a finite decimal spelling
+  ;; only, with no hex, infinity or NaN form. The spelling gets checked here
+  ;; first, and the adapter's arg-f64 then refuses a decimal that overflows
+  ;; binary64 while still accepting underflow to a signed zero.
+  (def- valid-float? ((s str)) -> bool
+    (let* ((n (len s))
+           (i (if (and (fx> n 0) (or (fx= (byte s 0) 43) (fx= (byte s 0) 45))) 1 0)))
+      (valid-decimal? s i n)))
+
+  ;; Alpha or beta argument, rejecting anything outside the grammar above
+  ;; rather than guessing what a malformed scalar was meant to be.
+  (def- arg-scalar ((args (list str)) (i i64) (name str)) -> (pair sym any) !ffi
+    (let ((r (rt/arg-str args i name)))
+      (cond
+        ((err? r) r)
+        ((valid-float? (cdr r)) (rt/arg-f64 args i name))
+        (t (rt/err-val "ERR_INVALID_ARG" (cat "invalid scalar for " name ": " (cdr r)))))))
+
+  ;; True for the 16-bit storage formats.
+  (def- half-dt? ((dt i64)) -> bool
+    (or (fx= dt (rt/DT-F16)) (fx= dt (rt/DT-BF16))))
+
+  ;; Precision a finished sum and the epilogue use. Half formats use
+  ;; binary32, so a sum never rounds to 16 bits before the epilogue ends.
+  (def- accum-dt ((dt i64)) -> i64
+    (if (half-dt? dt) (rt/DT-F32) dt))
+
+  ;; True for every dtype the legacy multiplication verbs accept.
+  (def- float-dt? ((dt i64)) -> bool
+    (or (fx= dt (rt/DT-F32)) (fx= dt (rt/DT-F64)) (half-dt? dt)))
+
+  ;; Round a scalar to an epilogue precision. Alpha and beta for a half
+  ;; tensor therefore stay binary32; narrowing them to 16 bits first would
+  ;; lose bits the output conversion is supposed to decide about, and it
+  ;; would refuse values the binary32 epilogue handles perfectly well.
+  (def- round-dt ((dt i64) (x f64)) -> f64
+    (if (fx= dt (rt/DT-F64)) x (f32-round x)))
+
+  ;; True when a rounded scalar is finite. The grammar above already refuses
+  ;; an infinity spelling and anything past binary64, but 1e39 fits binary64
+  ;; comfortably and still rounds to a binary32 infinity, so the check that
+  ;; matters has to run on the rounded value rather than the literal.
+  (def- finite? ((x f64)) -> bool
+    (let ((bits (f64->bits x)))
+      (< (u64-and bits 9218868437227405312) 9218868437227405312)))
+
+  ;; One alpha or beta, rounded and then checked. Underflow to a signed zero
+  ;; stays legal, exactly as it does for the literal itself.
+  (def- scalar-of ((dt i64) (name str) (x f64)) -> (pair sym any)
+    (let ((v (round-dt dt x)))
+      (if (finite? v)
+        (rt/ok-val v)
+        (rt/err-val "ERR_INVALID_ARG" (cat name " overflows the epilogue precision")))))
+
+  ;; Optional [alpha [beta c]] tail starting at an argument index. Any other
+  ;; number of trailing arguments is an error, never silently ignored.
+  (def- parse-tail ((args (list str)) (start i64) (dt i64)) -> (pair sym any) !ffi
+    (let ((rem (fx- (length args) start)))
+      (cond
+        ((fx= rem 0) (rt/ok-val (make-tail 1.0 0.0 0)))
+        ((fx= rem 1)
+         (let ((a (arg-scalar args start "alpha")))
+           (if (err? a)
+             a
+             (let ((v (scalar-of dt "alpha" (cdr a))))
+               (if (err? v) v (rt/ok-val (make-tail (cdr v) 0.0 0)))))))
+        ((fx= rem 3)
+         (let* ((a (arg-scalar args start "alpha"))
+                (b (arg-scalar args (fx+ start 1) "beta"))
+                (c (rt/arg-u64 args (fx+ start 2) "c"))
+                (e (first-err (list a b c))))
+           (if (err? e)
+             e
+             (let* ((av (scalar-of dt "alpha" (cdr a)))
+                    (bv (scalar-of dt "beta" (cdr b)))
+                    (e2 (first-err (list av bv))))
+               (cond
+                 ((err? e2) e2)
+                 ((and (not (f64= (cdr bv) 0.0)) (fx= (cdr c) 0))
+                  (rt/err-val "ERR_INVALID_ARG" "nonzero beta needs a c tensor"))
+                 (t (rt/ok-val (make-tail (cdr av) (cdr bv) (cdr c)))))))))
+        (t (rt/err-val "ERR_INVALID_ARG" "expected [alpha [beta c]]")))))
+
+  ;; True when a tensor that holds elements has nowhere to hold them. An
+  ;; empty borrowed tensor may carry a null pointer, because its importer
+  ;; had no storage to lend, and it must behave exactly as an owned empty
+  ;; tensor does: every verb returns on the sizes alone before it reads.
+  (def- missing-storage? ((x rt/TensorSlot)) -> bool
+    (and (= (rt/tensorslot-host-ptr x) 0) (fx> (rt/tensorslot-numel x) 0)))
+
+  ;; Dtype shared by a pair of float operands on this CPU state, or the error
+  ;; that says why they cannot multiply. A want of -1 accepts either precision.
+  (def- pair-dt ((st rt/RtState) (a rt/TensorSlot) (b rt/TensorSlot) (want i64)) -> (pair sym any) !ffi
+    (let ((dt (rt/tensorslot-dtype a)))
+      (cond
+        ((or (rt/rt-is-cuda st) (rt/tensorslot-is-cuda a) (rt/tensorslot-is-cuda b))
+         (rt/err-val "ERR_INVALID_ARG" "CPU op not supported on CUDA backend"))
+        ((or (missing-storage? a) (missing-storage? b))
+         (rt/err-val "ERR_INVALID_ARG" "tensor has no host storage"))
+        ((not (fx= dt (rt/tensorslot-dtype b)))
+         (rt/err-val "BAD_DTYPE" "operands have different dtypes"))
+        ((not (float-dt? dt))
+         (rt/err-val "BAD_DTYPE" "matrix multiplication requires matching f32/f64/f16/bf16"))
+        ((and (fx>= want 0) (not (fx= dt want)))
+         (rt/err-val "BAD_DTYPE" (cat "verb requires " (rt/dtype-to-str want))))
+        (t (rt/ok-val dt)))))
+
+  ;; Validate a beta input and return its host pointer, with 0 for no input.
+  ;; Shape-driven verbs demand the exact output shape; flat verbs only need
+  ;; enough elements, exactly as they treat a and b.
+  (def- c-ptr ((st rt/RtState) (g Job) (out-numel i64)) -> (pair sym any) !ffi
+    (if (fx= (job-c-handle g) 0)
+      (rt/ok-val 0)
+      (let ((r (rt/rt-tensor-get st (job-c-handle g))))
+        (if (err? r)
+          r
+          (let ((c (cdr r)))
+            (cond
+              ((rt/tensorslot-is-cuda c)
+               (rt/err-val "ERR_INVALID_ARG" "CPU op not supported on CUDA backend"))
+              ((not (fx= (rt/tensorslot-dtype c) (job-dt g)))
+               (rt/err-val "BAD_DTYPE" "c has a different dtype"))
+              ((and (fx= (job-exact-c g) 1) (not (equal (rt/tensorslot-shape c) (job-out-shape g))))
+               (rt/err-val "SHAPE_MISMATCH" "c does not have the output shape"))
+              ((fx< (rt/tensorslot-numel c) out-numel)
+               (rt/err-val "SHAPE_MISMATCH" "c is smaller than the output"))
+              (t (rt/ok-val (rt/tensorslot-host-ptr c)))))))))
+
+  ;; Shift right with round-to-nearest-even, for f16 subnormals.
+  (def- rne-shr ((x i64) (n i64)) -> i64
+    (if (fx>= n 25) 0
+      (let* ((base (fxshr x n))
+             (rem (fxand x (fx- (fxshl 1 n) 1)))
+             (half (fxshl 1 (fx- n 1))))
+        (if (or (fx> rem half) (and (fx= rem half) (fx= (fxand base 1) 1)))
+          (fx+ base 1) base))))
+
+  ;; Narrow binary32 bits to f16 with one round-to-nearest-even step, as the
+  ;; legacy conversion did. NaNs keep their sign and surviving payload and
+  ;; come out quiet, while overflow becomes infinity at the usual tie.
+  (def- f32-bits-to-f16 ((bits i64)) -> i64
+    (let* ((word (fxand bits 4294967295))
+           (sign (fxshl (fxshr word 31) 15))
+           (exp (fxand (fxshr word 23) 255))
+           (frac (fxand word 8388607))
+           (e (fx- exp 112)))
+      (cond
+        ((fx= exp 255) (fx+ sign (if (fx= frac 0) 31744 (fxor 32256 (fxshr frac 13)))))
+        ((fx= exp 0) sign)
+        ((fx>= e 31) (fx+ sign 31744))
+        ((fx<= e 0) (fx+ sign (rne-shr (fx+ frac 8388608) (fx- 14 e))))
+        (t (let* ((body (fx+ (fxshl e 10) (fxshr frac 13)))
+                  (rem (fxand frac 8191)))
+             (fx+ sign (if (or (fx> rem 4096) (and (fx= rem 4096) (fx= (fxand body 1) 1)))
+                         (fx+ body 1) body)))))))
+
+  ;; Narrow binary32 bits to bf16, round-to-nearest-even, quieting NaNs
+  ;; without dropping their sign. This matches the legacy conversion.
+  (def- f32-bits-to-bf16 ((bits i64)) -> i64
+    (let ((u (fxand bits 4294967295)))
+      (if (fx> (fxand u 2147483647) 2139095040)
+        (fxor (fxshr u 16) 64)
+        (fxand (fxshr (fx+ u (fx+ 32767 (fxand (fxshr u 16) 1))) 16) 65535))))
+
+  ;; Read one stored element, widening it exactly into an f64 carrier.
+  (def- load ((dt i64) (ptr i64) (i i64)) -> f64 !ffi
+    (cond
+      ((fx= dt (rt/DT-F32)) (f32-bits->f64 (ffi-read-u32 ptr (fx* i 4))))
+      ((fx= dt (rt/DT-F16)) (f16-bits->f32 (ffi-read-u16 ptr (fx* i 2))))
+      ((fx= dt (rt/DT-BF16)) (f32-bits->f64 (fxshl (ffi-read-u16 ptr (fx* i 2)) 16)))
+      (t (bits->f64 (ffi-read-u64 ptr (fx* i 8))))))
+
+  ;; Store one element in the storage dtype. For a half output this is the
+  ;; single narrowing of the whole computation, and the value arriving here
+  ;; is already binary32, so no double rounding can creep in.
+  (def- store ((dt i64) (ptr i64) (i i64) (v f64)) -> i64 !ffi
+    (progn
+      (cond
+        ((fx= dt (rt/DT-F32)) (ffi-write-i32 ptr (fx* i 4) (f64->f32-bits v)))
+        ((fx= dt (rt/DT-F16)) (ffi-write-u16 ptr (fx* i 2) (f32-bits-to-f16 (f64->f32-bits v))))
+        ((fx= dt (rt/DT-BF16)) (ffi-write-u16 ptr (fx* i 2) (f32-bits-to-bf16 (f64->f32-bits v))))
+        (t (ffi-write-u64 ptr (fx* i 8) (f64->bits v))))
+      0))
+
+  ;; Fused multiply-add at the epilogue precision, never wider and never
+  ;; narrower. The kernels have already finished their binary64 sums by the
+  ;; time anything reaches here.
+  (def- fma ((dt i64) (a f64) (b f64) (c f64)) -> f64
+    (if (fx= dt (rt/DT-F64)) (f64-fma a b c) (f32-fma a b c)))
+
+  ;; Plain product at the accumulation precision, for the epilogue. Two
+  ;; widened binary32 values multiply exactly in binary64, so one rounding
+  ;; finishes the binary32 case.
+  (def- mul-dt ((dt i64) (a f64) (b f64)) -> f64
+    (round-dt dt (f64* a b)))
+
+  ;; True for the two shapes of call the panel microkernel below owns: a pack,
+  ;; whose b panels already sit in kernel format, and an f64 product, which
+  ;; cpu.simd_kernels does not offer. Everything else is an f32 product by the
+  ;; time it has been widened, so it goes straight into that module.
+  (def- panel-path? ((g Job)) -> bool
+    (or (fx= (job-packed g) 1) (fx= (job-dt g) (rt/DT-F64))))
+
+  ;; Bytes in whole four-lane binary64 panels, checked as a whole. Padding
+  ;; lanes are part of the price, so this can dwarf the operand when a matrix
+  ;; is one row or one column wide.
+  (def- panel-bytes ((lanes i64) (k i64)) -> i64
+    (checked-mul (checked-mul (panel-count lanes) k) (fx* (panel-width) 8)))
+
+  ;; Stored element readers, one per dtype, so a packing loop can name the
+  ;; format it reads instead of asking about it for every element.
+  (def- read-f32 ((src i64) (i i64)) -> f64 !ffi (ffi-read-f32 src (fx* i 4)))
+  (def- read-f64 ((src i64) (i i64)) -> f64 !ffi (ffi-read-f64 src (fx* i 8)))
+  (def- read-f16 ((src i64) (i i64)) -> f64 !ffi (f16-bits->f32 (ffi-read-u16 src (fx* i 2))))
+  (def- read-bf16 ((src i64) (i i64)) -> f64 !ffi
+    (f32-bits->f64 (fxshl (ffi-read-u16 src (fx* i 2)) 16)))
+
+  ;; Write one binary64 panel lane at a byte offset.
+  (def- put-f64 ((dst i64) (o i64) (v f64)) -> i64 !ffi (progn (ffi-write-f64 dst o v) 0))
+
+  ;; Fill one panel along K with a given reader. This is the one pass over a
+  ;; stored element, and no multiply-add ever sees a dtype. Padding lanes
+  ;; write a real zero rather than trusting whatever the reusable workspace
+  ;; held last time.
+  (defmacro def-pack-depth (name reader)
+    `(def- ,name ((src i64) (dst i64) (ls i64) (ss i64) (live i64) (p i64) (k i64)) -> i64 !ffi
+       (if (fx>= p k)
+         0
+         (let ((i (fx* p ss)) (o (fx* p 32)))
+           (put-f64 dst o (,reader src i))
+           (put-f64 dst (fx+ o 8) (if (fx> live 1) (,reader src (fx+ i ls)) 0.0))
+           (put-f64 dst (fx+ o 16) (if (fx> live 2) (,reader src (fx+ i (fx* ls 2))) 0.0))
+           (put-f64 dst (fx+ o 24) (if (fx> live 3) (,reader src (fx+ i (fx* ls 3))) 0.0))
+           (,name src dst ls ss live (fx+ p 1) k)))))
+
+  ;; The four panel loops. A packed call packs a on every call, so these are
+  ;; the one cost packing b cannot remove.
+  (def-pack-depth pack-depth-f32! read-f32)
+  (def-pack-depth pack-depth-f64! read-f64)
+  (def-pack-depth pack-depth-f16! read-f16)
+  (def-pack-depth pack-depth-bf16! read-bf16)
+
+  ;; Pick a panel loop once per panel, never once per element.
+  (def- pack-depth! ((dt i64) (src i64) (dst i64) (ls i64) (ss i64) (live i64) (k i64)) -> i64 !ffi
+    (cond
+      ((fx= dt (rt/DT-F32)) (pack-depth-f32! src dst ls ss live 0 k))
+      ((fx= dt (rt/DT-F16)) (pack-depth-f16! src dst ls ss live 0 k))
+      ((fx= dt (rt/DT-BF16)) (pack-depth-bf16! src dst ls ss live 0 k))
+      (t (pack-depth-f64! src dst ls ss live 0 k))))
+
+  ;; Pack lanes [lane, lanes) of an operand into consecutive panels. Lanes sit
+  ;; ls elements apart and depth steps ss elements apart, which covers rows of
+  ;; op(a) and columns of op(b) under either transpose flag with one loop.
+  (def- pack-lanes! ((dt i64) (src i64) (dst i64) (lanes i64) (k i64) (ls i64) (ss i64) (lane i64)) -> i64 !ffi
+    (if (fx>= lane lanes)
+      0
+      (progn
+        (pack-depth! dt (fx+ src (fx* (fx* lane ls) (rt/dtype-size dt)))
+                     (fx+ dst (fx* (fx* lane k) 8)) ls ss (fx- lanes lane) k)
+        (pack-lanes! dt src dst lanes k ls ss (fx+ lane (panel-width))))))
+
+  ;; Half of a 4 by 4 tile: four rows of an a panel against two columns of a b
+  ;; panel, with eight binary64 accumulators riding in tail-call arguments and
+  ;; nothing touching memory until K runs out. The addressing matches
+  ;; cpu.simd_kernels on purpose, because that shape is what the vectorizer
+  ;; widens and because both kernels then round a sum in the same place. That
+  ;; module exports whole GEMMs rather than its panels, so a pack that wants
+  ;; to skip the packing pass has to own a kernel over the same layout.
+  ;; @opt-hot
+  (def- gemm-micro-4x2 ((a i64) (b i64) (c i64) (o i64) (e i64)
+                        (c00 f64) (c01 f64) (c10 f64) (c11 f64) (c20 f64) (c21 f64) (c30 f64) (c31 f64)) -> i64 !ffi
+    (if (fx>= o e)
+      (progn
+        (ffi-write-f64 c 0 c00) (ffi-write-f64 c 8 c01) (ffi-write-f64 c 32 c10) (ffi-write-f64 c 40 c11)
+        (ffi-write-f64 c 64 c20) (ffi-write-f64 c 72 c21) (ffi-write-f64 c 96 c30) (ffi-write-f64 c 104 c31)
+        0)
+      (let* ((b0 (ffi-read-f64 b o)) (b1 (ffi-read-f64 b (fx+ o 8)))
+             (a0 (ffi-read-f64 a o)) (a1 (ffi-read-f64 a (fx+ o 8)))
+             (a2 (ffi-read-f64 a (fx+ o 16))) (a3 (ffi-read-f64 a (fx+ o 24))))
+        (gemm-micro-4x2 a b c (fx+ o 32) e
+                        (f64-fma a0 b0 c00) (f64-fma a0 b1 c01) (f64-fma a1 b0 c10) (f64-fma a1 b1 c11)
+                        (f64-fma a2 b0 c20) (f64-fma a2 b1 c21) (f64-fma a3 b0 c30) (f64-fma a3 b1 c31)))))
+
+  ;; One full tile row of binary32 sums, rounded once as it lands.
+  (def- tile-row-f32! ((out i64) (t i64) (o i64)) -> i64 !ffi
+    (ffi-write-f32 out 0 (ffi-read-f64 t o))
+    (ffi-write-f32 out 4 (ffi-read-f64 t (fx+ o 8)))
+    (ffi-write-f32 out 8 (ffi-read-f64 t (fx+ o 16)))
+    (ffi-write-f32 out 12 (ffi-read-f64 t (fx+ o 24)))
+    0)
+
+  ;; Store a full tile without a per-cell call. Almost every tile of a real
+  ;; product is full, so the guarded loop below only has to be correct.
+  (def- tile-store-full! ((dt i64) (out i64) (n i64) (i0 i64) (j0 i64) (t i64)) -> i64 !ffi
+    (if (fx= dt (rt/DT-F64))
+      (progn
+        (rt/rt-memcpy (fx+ out (fx* (fx+ (fx* i0 n) j0) 8)) t 32)
+        (rt/rt-memcpy (fx+ out (fx* (fx+ (fx* (fx+ i0 1) n) j0) 8)) (fx+ t 32) 32)
+        (rt/rt-memcpy (fx+ out (fx* (fx+ (fx* (fx+ i0 2) n) j0) 8)) (fx+ t 64) 32)
+        (rt/rt-memcpy (fx+ out (fx* (fx+ (fx* (fx+ i0 3) n) j0) 8)) (fx+ t 96) 32)
+        0)
+      (progn
+        (tile-row-f32! (fx+ out (fx* (fx+ (fx* i0 n) j0) 4)) t 0)
+        (tile-row-f32! (fx+ out (fx* (fx+ (fx* (fx+ i0 1) n) j0) 4)) t 32)
+        (tile-row-f32! (fx+ out (fx* (fx+ (fx* (fx+ i0 2) n) j0) 4)) t 64)
+        (tile-row-f32! (fx+ out (fx* (fx+ (fx* (fx+ i0 3) n) j0) 4)) t 96)
+        0)))
+
+  ;; Store the live cells of a finished tile. Padding accumulators may hold
+  ;; anything, including a NaN a padded row never actually owned; they simply
+  ;; never land anywhere, which is also what keeps a tail panel inside both
+  ;; the output and the pack.
+  (def- tile-store! ((dt i64) (out i64) (n i64) (i0 i64) (j0 i64) (mr i64) (nr i64) (t i64)
+                     (r i64) (c i64)) -> i64 !ffi
+    (cond
+      ((and (fx= r 0) (fx= mr 4) (fx= nr 4)) (tile-store-full! dt out n i0 j0 t))
+      ((fx>= r mr) 0)
+      ((fx>= c nr) (tile-store! dt out n i0 j0 mr nr t (fx+ r 1) 0))
+      (t
+       (store dt out (fx+ (fx* (fx+ i0 r) n) (fx+ j0 c)) (ffi-read-f64 t (fx* (fx+ (fx* r 4) c) 8)))
+       (tile-store! dt out n i0 j0 mr nr t r (fx+ c 1)))))
+
+  ;; Tiles across the column panels of one cache block, for one row panel.
+  ;; The a panel stays hot while the b panels stream past it, and a pack's
+  ;; panels are read exactly as CPU_GEMM_PACK wrote them, with no unpacking
+  ;; pass in between.
+  (def- panel-tiles-n ((g Job) (ap i64) (bp i64) (out i64) (t i64) (i0 i64) (j0 i64) (j1 i64)) -> i64 !ffi
+    (if (fx>= j0 j1)
+      0
+      (let* ((k (job-k g))
+             (a (fx+ ap (fx* (fx* i0 k) 8)))
+             (b (fx+ bp (fx* (fx* j0 k) 8)))
+             (e (fx* k 32)))
+        (gemm-micro-4x2 a b t 0 e 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)
+        (gemm-micro-4x2 a (fx+ b 16) (fx+ t 16) 0 e 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)
+        (tile-store! (accum-dt (job-dt g)) out (job-n g) i0 j0
+                     (imin 4 (fx- (job-m g) i0)) (imin 4 (fx- (job-n g) j0)) t 0 0)
+        (panel-tiles-n g ap bp out t i0 (fx+ j0 (panel-width)) j1))))
+
+  ;; Row panels inside one cache block.
+  (def- panel-tiles-m ((g Job) (ap i64) (bp i64) (out i64) (t i64) (i0 i64) (i1 i64)
+                       (j0 i64) (j1 i64)) -> i64 !ffi
+    (if (fx>= i0 i1)
+      0
+      (progn (panel-tiles-n g ap bp out t i0 j0 j1)
+             (panel-tiles-m g ap bp out t (fx+ i0 (panel-width)) i1 j0 j1))))
+
+  ;; Cache blocks across the columns. Without them a wide product streams
+  ;; every b panel past each row panel in turn, which throws away the whole
+  ;; advantage a pack was supposed to buy; 128 lanes a side keep both panel
+  ;; sets in L2 at the depths that matter.
+  (def- panel-blocks-n ((g Job) (ap i64) (bp i64) (out i64) (t i64) (i0 i64) (j0 i64)) -> i64 !ffi
+    (if (fx>= j0 (job-n g))
+      0
+      (progn (panel-tiles-m g ap bp out t i0 (imin (job-m g) (fx+ i0 128))
+                            j0 (imin (job-n g) (fx+ j0 128)))
+             (panel-blocks-n g ap bp out t i0 (fx+ j0 128)))))
+
+  ;; Every row block of one matrix product.
+  (def- panel-blocks-m ((g Job) (ap i64) (bp i64) (out i64) (t i64) (i0 i64)) -> i64 !ffi
+    (if (fx>= i0 (job-m g))
+      0
+      (progn (panel-blocks-n g ap bp out t i0 0)
+             (panel-blocks-m g ap bp out t (fx+ i0 128)))))
+
+  ;; Widen a 16-bit batch matrix to f32 once, through the SIMD conversions.
+  ;; Both are exact, so the product that follows sees the stored values and
+  ;; nothing else.
+  (def- widen! ((dt i64) (dst i64) (src i64) (count i64)) -> i64 !ffi
+    (if (fx= dt (rt/DT-F16))
+      (sk/simd-f16-to-f32 dst src count)
+      (sk/simd-bf16-to-f32 dst src count)))
+
+  ;; Scratch one job reuses across its batches: the binary32 sums a 16-bit
+  ;; job narrows at the end (the output itself otherwise), one buffer per
+  ;; operand that needs widening or packing, and the panel tile. A packed b
+  ;; and a plain f32 operand need no buffer at all, which is the point.
+  (struct Buffers
+    (sums i64)
+    (a i64)
+    (b i64)
+    (tile i64))
+
+  ;; One batch matrix through the panel microkernel. A pack supplies its b
+  ;; panels directly, so only a gets packed; an f64 call packs both sides.
+  (def- panel-batch! ((g Job) (bu Buffers) (aoff i64) (boff i64) (out i64)) -> i64 !ffi
+    (let* ((dt (job-dt g)) (m (job-m g)) (n (job-n g)) (k (job-k g)) (esz (rt/dtype-size dt))
+           (ta (fx= (job-ta g) 1)) (tb (fx= (job-tb g) 1)))
+      (pack-lanes! dt (fx+ (job-a g) (fx* aoff esz)) (buffers-a bu) m k
+                   (if ta 1 k) (if ta m 1) 0)
+      (panel-blocks-m g (buffers-a bu)
+                     (if (fx= (job-packed g) 1)
+                       (job-b g)
+                       (progn
+                         (pack-lanes! dt (fx+ (job-b g) (fx* boff esz)) (buffers-b bu) n k
+                                      (if tb k 1) (if tb 1 n) 0)
+                         (buffers-b bu)))
+                     out (buffers-tile bu) 0)))
+
+  ;; One batch matrix through cpu.simd_kernels, returning its status. Alpha
+  ;; and beta stay out of this call: the epilogue below owns them for every
+  ;; dtype, so a packed, unpacked, f32 or 16-bit call can't disagree about
+  ;; where a scaled sum rounds.
+  (def- simd-batch! ((g Job) (bu Buffers) (aoff i64) (boff i64) (out i64)) -> i64 !ffi
+    (let* ((dt (job-dt g)) (m (job-m g)) (n (job-n g)) (k (job-k g))
+           (half (half-dt? dt))
+           (a (if half
+                (progn (widen! dt (buffers-a bu) (fx+ (job-a g) (fx* aoff 2)) (fx* m k))
+                       (buffers-a bu))
+                (fx+ (job-a g) (fx* aoff 4))))
+           (b (if half
+                (progn (widen! dt (buffers-b bu) (fx+ (job-b g) (fx* boff 2)) (fx* k n))
+                       (buffers-b bu))
+                (fx+ (job-b g) (fx* boff 4)))))
+      (sk/simd-gemm-f32 (fx= (job-ta g) 1) (fx= (job-tb g) 1) m n k 1.0
+                        a (if (fx= (job-ta g) 1) m k)
+                        b (if (fx= (job-tb g) 1) k n)
+                        0.0 out n)))
+
+  ;; Matrix one flat batch index reads, given the output batch dims and one
+  ;; operand's broadcast strides. Dims are positive here, since a zero batch
+  ;; dimension means the batch loop never runs at all.
+  (def- matrix-index ((flat i64) (dims (list i64)) (strides (list i64))) -> i64
+    (if (null dims)
+      0
+      (let ((rest (product (cdr dims))))
+        (fx+ (fx* (fx/ flat rest) (car strides))
+             (matrix-index (fxmod flat rest) (cdr dims) (cdr strides))))))
+
+  ;; Multiply every batch element into its slice of the sums, stopping at the
+  ;; first kernel status that isn't success so the caller can free the output
+  ;; instead of handing back a half-written tensor.
+  (def- run-batches ((g Job) (bu Buffers) (bi i64) (count i64)) -> i64 !ffi
+    (if (fx>= bi count)
+      0
+      (let* ((mk (fx* (job-m g) (job-k g)))
+             (kn (fx* (job-k g) (job-n g)))
+             (mn (fx* (job-m g) (job-n g)))
+             (aoff (fx* (matrix-index bi (job-bdims g) (job-astr g)) mk))
+             (boff (fx* (matrix-index bi (job-bdims g) (job-bstr g)) kn))
+             (out (fx+ (buffers-sums bu)
+                       (fx* (fx* bi mn) (rt/dtype-size (accum-dt (job-dt g))))))
+             (status (if (panel-path? g)
+                       (panel-batch! g bu aoff boff out)
+                       (simd-batch! g bu aoff boff out))))
+        (if (fx< status 0) status (run-batches g bu (fx+ bi 1) count)))))
+
+  ;; Apply alpha and beta to the raw sums and write the storage dtype. The
+  ;; sums live in the output itself for f32 and f64, and in binary32 scratch
+  ;; for a half job, which is why the two pointers arrive separately. A
+  ;; beta-only pass (zero alpha or zero K) writes beta * c without touching
+  ;; a sum, and a zero beta never reads c.
+  (def- epilogue ((g Job) (sums i64) (out i64) (c i64) (beta-only i64) (i i64) (count i64)) -> i64 !ffi
+    (if (fx>= i count)
+      0
+      (let* ((dt (job-dt g))
+             (v (cond
+                  ((fx= beta-only 1) (mul-dt dt (job-beta g) (load dt c i)))
+                  ((and (f64= (job-alpha g) 1.0) (f64= (job-beta g) 0.0))
+                   (load (accum-dt dt) sums i))
+                  ((f64= (job-beta g) 0.0)
+                   (mul-dt dt (job-alpha g) (load (accum-dt dt) sums i)))
+                  (t (fma dt (job-alpha g) (load (accum-dt dt) sums i)
+                          (mul-dt dt (job-beta g) (load dt c i)))))))
+        (store dt out i v)
+        (epilogue g sums out c beta-only (fx+ i 1) count))))
+
+  ;; Finish a product whose sums are done. The common unscaled case needs no
+  ;; element loop of our own at all: an f32 or f64 output already holds its
+  ;; answer, and a 16-bit output narrows through the SIMD conversion, which
+  ;; rounds exactly as store does. Anything scaled goes through the epilogue.
+  (def- finish-output! ((g Job) (sums i64) (out i64) (c i64) (out-numel i64)) -> i64 !ffi
+    (cond
+      ((not (and (f64= (job-alpha g) 1.0) (f64= (job-beta g) 0.0)))
+       (epilogue g sums out c 0 0 out-numel))
+      ((fx= (job-dt g) (rt/DT-F16)) (sk/simd-f32-to-f16-rne out sums out-numel))
+      ((fx= (job-dt g) (rt/DT-BF16)) (sk/simd-f32-to-bf16-rne out sums out-numel))
+      (t 0)))
+
+  ;; Binary32 sums a 16-bit job keeps apart from its output, in bytes.
+  (def- sums-bytes ((g Job) (out-numel i64)) -> i64
+    (if (half-dt? (job-dt g)) (checked-mul out-numel 4) 0))
+
+  ;; Bytes for one operand buffer. A panel call packs its operand, a 16-bit
+  ;; SIMD call widens its batch matrix to f32, and a plain f32 operand is
+  ;; read where it already sits.
+  (def- operand-bytes ((g Job) (lanes i64) (elems i64)) -> i64
+    (cond
+      ((panel-path? g) (panel-bytes lanes (job-k g)))
+      ((half-dt? (job-dt g)) (checked-mul elems 4))
+      (t 0)))
+
+  ;; The a buffer a job needs, if it needs one at all.
+  (def- a-bytes ((g Job)) -> i64
+    (operand-bytes g (job-m g) (checked-mul (job-m g) (job-k g))))
+
+  ;; The b buffer, with a pack needing none: its panels are the buffer.
+  (def- b-bytes ((g Job)) -> i64
+    (if (fx= (job-packed g) 1)
+      0
+      (operand-bytes g (job-n g) (checked-mul (job-k g) (job-n g)))))
+
+  ;; Whole workspace a job wants, tile included, or -1 when a size
+  ;; overflows. Batch matrices reuse the operand buffers, so this depends on
+  ;; one matrix and the output, never on how many batches follow.
+  (def- scratch-bytes ((g Job) (out-numel i64)) -> i64
+    (checked-add (checked-add (sums-bytes g out-numel) (a-bytes g))
+                 (checked-add (b-bytes g) (if (panel-path? g) 128 0))))
+
+  ;; Lay the buffers out in the runtime workspace, in the order
+  ;; scratch-bytes counted them.
+  (def- buffers-of ((g Job) (out i64) (out-numel i64) (ws i64)) -> Buffers
+    (let ((a (fx+ ws (sums-bytes g out-numel))))
+      (make-buffers (if (half-dt? (job-dt g)) ws out)
+                    a
+                    (fx+ a (a-bytes g))
+                    (fx+ a (fx+ (a-bytes g) (b-bytes g))))))
+
+  ;; Multiply into a fresh output, or free it again when the workspace or a
+  ;; kernel allocation can't be had.
+  (def- multiply! ((st rt/RtState) (g Job) (slot rt/TensorSlot) (c i64)
+                   (count i64) (out-numel i64)) -> (pair sym any) !ffi
+    (let ((bytes (scratch-bytes g out-numel)))
+      (if (fx< bytes 0)
+        (progn (rt/rt-tensor-free! st (rt/tensorslot-handle slot))
+               (rt/err-val "SHAPE_MISMATCH" "matrix size overflow"))
+        (let ((r (rt/rt-host-ws! st bytes)))
+          (if (err? r)
+            (progn (rt/rt-tensor-free! st (rt/tensorslot-handle slot)) r)
+            (let* ((out (rt/tensorslot-host-ptr slot))
+                   (bu (buffers-of g out out-numel (cdr r)))
+                   (status (run-batches g bu 0 count)))
+              (if (fx< status 0)
+                (progn (rt/rt-tensor-free! st (rt/tensorslot-handle slot))
+                       (rt/err-val "ERR_OOM" "gemm kernel workspace allocation failed"))
+                (progn (finish-output! g (buffers-sums bu) out c out-numel)
+                       (rt/ok-val (str (rt/tensorslot-handle slot)))))))))))
+
+  ;; Fill a fresh output. An empty output is done the moment it exists: a
+  ;; zero M, N or batch must never start a loop over the dimensions that
+  ;; happen to be huge, and a zero K or alpha must never read an operand.
+  (def- compute-job ((st rt/RtState) (g Job) (slot rt/TensorSlot) (c i64)
+                     (count i64) (out-numel i64)) -> (pair sym any) !ffi
+    (let ((out (rt/tensorslot-host-ptr slot)))
+      (cond
+        ((fx= out-numel 0) (rt/ok-val (str (rt/tensorslot-handle slot))))
+        ((or (fx= (job-k g) 0) (f64= (job-alpha g) 0.0))
+         (if (f64= (job-beta g) 0.0)
+           (rt/rt-memset out 0 (rt/tensorslot-nbytes slot))
+           (epilogue g out out c 1 0 out-numel))
+         (rt/ok-val (str (rt/tensorslot-handle slot))))
+        (t (multiply! st g slot c count out-numel)))))
+
+  ;; Validate sizes, allocate the fresh output, multiply, and scale. Products
+  ;; get checked again here even when a handler already looked, because a
+  ;; shape-driven job can carry huge matrix dims under a zero batch dim, where
+  ;; the operand buffers themselves are empty and prove nothing.
+  (def- run-job ((st rt/RtState) (g Job)) -> (pair sym any) !ffi
+    (let* ((mk (checked-mul (job-m g) (job-k g)))
+           (kn (checked-mul (job-k g) (job-n g)))
+           (mn (checked-mul (job-m g) (job-n g)))
+           (count (product (job-bdims g)))
+           (out-numel (checked-mul count mn)))
+      (cond
+        ((or (fx< mk 0) (fx< kn 0) (fx< mn 0) (fx< count 0) (fx< out-numel 0)
+             (not (fx= (product (job-out-shape g)) out-numel))
+             (fx< (checked-mul out-numel (rt/dtype-size (job-dt g))) 0)
+             (fx< (checked-mul out-numel (rt/dtype-size (accum-dt (job-dt g)))) 0))
+         (rt/err-val "SHAPE_MISMATCH" "matrix size overflow"))
+        (t
+         (let ((cp (c-ptr st g out-numel)))
+           (if (err? cp)
+             cp
+             (let ((r (rt/rt-tensor-alloc! st (job-dt g) (job-out-shape g) nil)))
+               (if (err? r)
+                 r
+                 (compute-job st g (cdr r) (cdr cp) count out-numel)))))))))
+
+  ;; Assemble a job from validated pieces and run it. Handlers differ only in
+  ;; how they read their arguments, so they all hand off through here.
+  (def- finish ((st rt/RtState) (args (list str)) (tail-at i64) (dt i64)
+                (a i64) (b i64) (m i64) (n i64) (k i64) (ta i64) (tb i64) (packed i64)
+                (exact-c i64) (out-shape (list i64))
+                (bdims (list i64)) (astr (list i64)) (bstr (list i64))) -> (pair sym any) !ffi
+    (let ((t (parse-tail args tail-at dt)))
+      (if (err? t)
+        t
+        (let ((tail (cdr t)))
+          (run-job st (make-job dt a b m n k ta tb packed (tail-alpha tail) (tail-beta tail)
+                                (tail-c-handle tail) exact-c out-shape bdims astr bstr))))))
+
+  ;; Missing-argument error naming the shortest form a verb accepts.
+  (def- usage ((form str)) -> (pair sym any)
+    (rt/err-val "ERR_INVALID_ARG" (cat "expected " form)))
+
+  ;; GEMM and its dtype-pinned spellings over flat buffers, in the argument
+  ;; order lib/ml/runtime.aln already sends.
+  (def- gemm-verb ((st rt/RtState) (args (list str)) (want i64) (name str)) -> (pair sym any) !ffi
+    (if (fx< (length args) 7)
+      (usage (cat name " a b M N K ta tb [alpha [beta c]]"))
+      (let* ((ra (rt/arg-tensor st args 0 "a")) (rb (rt/arg-tensor st args 1 "b"))
+             (rm (arg-dim args 2 "M")) (rn (arg-dim args 3 "N")) (rk (arg-dim args 4 "K"))
+             (rta (arg-flag args 5 "ta")) (rtb (arg-flag args 6 "tb"))
+             (e (first-err (list ra rb rm rn rk rta rtb))))
+        (if (err? e)
+          e
+          (let* ((a (cdr ra)) (b (cdr rb)) (m (cdr rm)) (n (cdr rn)) (k (cdr rk))
+                 (rdt (pair-dt st a b want)) (mk (checked-mul m k)) (kn (checked-mul k n)))
+            (cond
+              ((err? rdt) rdt)
+              ((or (fx< mk 0) (fx< kn 0) (fx< (checked-mul m n) 0))
+               (rt/err-val "SHAPE_MISMATCH" "matrix size overflow"))
+              ((or (fx< (rt/tensorslot-numel a) mk) (fx< (rt/tensorslot-numel b) kn))
+               (rt/err-val "SHAPE_MISMATCH" "gemm shape mismatch"))
+              (t (finish st args 7 (cdr rdt) (rt/tensorslot-host-ptr a) (rt/tensorslot-host-ptr b)
+                         m n k (cdr rta) (cdr rtb) 0 0 (list m n) (list) (list) (list)))))))))
+
+  ;; GEMM a b M N K ta tb [alpha [beta c]].
+  (def verb-gemm ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (gemm-verb st args -1 "GEMM"))
+
+  ;; CPU_GEMM_F32 with the GEMM arguments, binary32 operands only.
+  (def verb-cpu-gemm-f32 ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (gemm-verb st args (rt/DT-F32) "CPU_GEMM_F32"))
+
+  ;; CPU_GEMM_F64 with the GEMM arguments, binary64 operands only.
+  (def verb-cpu-gemm-f64 ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (gemm-verb st args (rt/DT-F64) "CPU_GEMM_F64"))
+
+  ;; Trailing storage shape one operand must carry for its matrix dims.
+  (def- storage-is? ((shape (list i64)) (rows i64) (cols i64)) -> bool
+    (let ((r (length shape)))
+      (and (fx>= r 2) (fx= (at shape (fx- r 2)) rows) (fx= (at shape (fx- r 1)) cols))))
+
+  ;; Shape-driven 3D or 4D BMM. Explicit matrix dims still arrive on the wire,
+  ;; but the stored trailing shapes must match them and the batch dims come
+  ;; from the shapes, broadcasting included.
+  (def- bmm-auto ((st rt/RtState) (args (list str)) (a rt/TensorSlot) (b rt/TensorSlot)
+                  (m i64) (n i64) (k i64) (ta i64) (tb i64)) -> (pair sym any) !ffi
+    (let* ((sa (rt/tensorslot-shape a)) (sb (rt/tensorslot-shape b))
+           (rdt (pair-dt st a b -1)))
+      (cond
+        ((err? rdt) rdt)
+        ((or (fx< (length sa) 3) (fx> (length sa) 4) (fx< (length sb) 3) (fx> (length sb) 4))
+         (rt/err-val "SHAPE_MISMATCH" "BMM auto requires 3D or 4D operands"))
+        ((not (storage-is? sa (if (fx= ta 1) k m) (if (fx= ta 1) m k)))
+         (rt/err-val "SHAPE_MISMATCH" "a does not hold the stated matrix shape"))
+        ((not (storage-is? sb (if (fx= tb 1) n k) (if (fx= tb 1) k n)))
+         (rt/err-val "SHAPE_MISMATCH" "b does not hold the stated matrix shape"))
+        (t
+         (let* ((ba (batch-dims sa)) (bb (batch-dims sb))
+                (r (if (fx> (length ba) (length bb)) (length ba) (length bb)))
+                (pa (pad-left ba r)) (pb (pad-left bb r))
+                (bc (broadcast pa pb)))
+           (if (err? bc)
+             bc
+             (finish st args 8 (cdr rdt) (rt/tensorslot-host-ptr a) (rt/tensorslot-host-ptr b)
+                     m n k ta tb 0 1 (append (cdr bc) (list m n)) (cdr bc)
+                     (batch-strides pa) (batch-strides pb))))))))
+
+  ;; BMM a b batch M N K ta tb [alpha [beta c]], or "auto" in place of the
+  ;; batch count for the shape-driven broadcasting form.
+  (def verb-bmm ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (fx< (length args) 8)
+      (usage "BMM a b batch-or-auto M N K ta tb [alpha [beta c]]")
+      (let* ((ra (rt/arg-tensor st args 0 "a")) (rb (rt/arg-tensor st args 1 "b"))
+             (rm (arg-dim args 3 "M")) (rn (arg-dim args 4 "N")) (rk (arg-dim args 5 "K"))
+             (rta (arg-flag args 6 "ta")) (rtb (arg-flag args 7 "tb"))
+             (e (first-err (list ra rb rm rn rk rta rtb))))
+        (cond
+          ((err? e) e)
+          ((equal (at args 2) "auto")
+           (bmm-auto st args (cdr ra) (cdr rb) (cdr rm) (cdr rn) (cdr rk) (cdr rta) (cdr rtb)))
+          (t
+           (let ((rbat (arg-dim args 2 "batch")))
+             (if (err? rbat)
+               rbat
+               (let* ((a (cdr ra)) (b (cdr rb)) (bat (cdr rbat))
+                      (m (cdr rm)) (n (cdr rn)) (k (cdr rk)) (rdt (pair-dt st a b -1))
+                      (bmk (checked-mul bat (checked-mul m k)))
+                      (bkn (checked-mul bat (checked-mul k n)))
+                      (bmn (checked-mul bat (checked-mul m n))))
+                 (cond
+                   ((err? rdt) rdt)
+                   ((or (fx< bmk 0) (fx< bkn 0) (fx< bmn 0))
+                    (rt/err-val "SHAPE_MISMATCH" "matrix size overflow"))
+                   ((or (fx< (rt/tensorslot-numel a) bmk) (fx< (rt/tensorslot-numel b) bkn))
+                    (rt/err-val "SHAPE_MISMATCH" "bmm shape mismatch"))
+                   (t (finish st args 8 (cdr rdt) (rt/tensorslot-host-ptr a) (rt/tensorslot-host-ptr b)
+                              m n k (cdr rta) (cdr rtb) 0 0 (list bat m n)
+                              (list bat) (list 1) (list 1))))))))))))
+
+  ;; MATMUL a b [alpha [beta c]] from the stored shapes alone. Vectors are
+  ;; promoted to matrices for the kernel and squeezed back out of the result
+  ;; shape, which the linear layout already matches either way.
+  (def verb-matmul ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (fx< (length args) 2)
+      (usage "MATMUL a b [alpha [beta c]]")
+      (let* ((ra (rt/arg-tensor st args 0 "a")) (rb (rt/arg-tensor st args 1 "b"))
+             (e (first-err (list ra rb))))
+        (if (err? e)
+          e
+          (let* ((a (cdr ra)) (b (cdr rb)) (sa (rt/tensorslot-shape a)) (sb (rt/tensorslot-shape b))
+                 (rdt (pair-dt st a b -1)))
+            (cond
+              ((err? rdt) rdt)
+              ((or (null sa) (null sb))
+               (rt/err-val "SHAPE_MISMATCH" "matmul operands need at least one dimension"))
+              (t
+               (let* ((avec (fx= (length sa) 1)) (bvec (fx= (length sb) 1))
+                      (m (if avec 1 (at sa (fx- (length sa) 2))))
+                      (k (at sa (fx- (length sa) 1)))
+                      (k2 (if bvec (car sb) (at sb (fx- (length sb) 2))))
+                      (n (if bvec 1 (at sb (fx- (length sb) 1))))
+                      (ba (if avec (list) (batch-dims sa)))
+                      (bb (if bvec (list) (batch-dims sb)))
+                      (r (if (fx> (length ba) (length bb)) (length ba) (length bb)))
+                      (pa (pad-left ba r)) (pb (pad-left bb r))
+                      (bc (broadcast pa pb)))
+                 (cond
+                   ((not (fx= k k2)) (rt/err-val "SHAPE_MISMATCH" "matmul inner dimensions differ"))
+                   ((err? bc) bc)
+                   (t (finish st args 2 (cdr rdt) (rt/tensorslot-host-ptr a) (rt/tensorslot-host-ptr b)
+                              m n k 0 0 0 1
+                              (append (cdr bc)
+                                      (cond ((and avec bvec) (list))
+                                            (avec (list n))
+                                            (bvec (list m))
+                                            (t (list m n))))
+                              (cdr bc) (batch-strides pa) (batch-strides pb))))))))))))
+
+  ;; GEMV a x M N ta [alpha [beta y]]: op(a) is M by N and the result is the
+  ;; length-M vector, computed by the same tiled kernel at one column wide.
+  (def verb-gemv ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (fx< (length args) 5)
+      (usage "GEMV a x M N ta [alpha [beta y]]")
+      (let* ((ra (rt/arg-tensor st args 0 "a")) (rx (rt/arg-tensor st args 1 "x"))
+             (rm (arg-dim args 2 "M")) (rn (arg-dim args 3 "N")) (rta (arg-flag args 4 "ta"))
+             (e (first-err (list ra rx rm rn rta))))
+        (if (err? e)
+          e
+          (let* ((a (cdr ra)) (x (cdr rx)) (m (cdr rm)) (n (cdr rn)) (rdt (pair-dt st a x -1))
+                 (mn (checked-mul m n)))
+            (cond
+              ((err? rdt) rdt)
+              ((fx< mn 0) (rt/err-val "SHAPE_MISMATCH" "matrix size overflow"))
+              ((or (fx< (rt/tensorslot-numel a) mn) (fx< (rt/tensorslot-numel x) n))
+               (rt/err-val "SHAPE_MISMATCH" "gemv shape mismatch"))
+              (t (finish st args 5 (cdr rdt) (rt/tensorslot-host-ptr a) (rt/tensorslot-host-ptr x)
+                         m 1 n (cdr rta) 0 0 0 (list m) (list) (list) (list)))))))))
+
+  ;; Panels needed for N lanes, with no panels at all when N is zero.
+  (def- panel-count ((n i64)) -> i64
+    (fx+ (fx/ n (panel-width)) (if (fx= (fxmod n (panel-width)) 0) 0 1)))
+
+  ;; Bytes in a whole pack: the fixed header, then four-column binary64
+  ;; panels whatever the storage dtype was, or -1 when the size overflows.
+  ;; The header is why an empty pack still remembers exactly which matrix it
+  ;; came from.
+  (def- pack-nbytes ((n i64) (k i64)) -> i64
+    (checked-add (pack-header-bytes) (panel-bytes n k)))
+
+  ;; Elements in a whole pack, spelling those bytes in the storage dtype the
+  ;; pack tensor carries. The header and every panel divide by eight, so no
+  ;; dtype leaves a remainder.
+  (def- pack-elems ((dt i64) (n i64) (k i64)) -> i64
+    (let ((bytes (pack-nbytes n k)))
+      (if (fx< bytes 0) -1 (fx/ bytes (rt/dtype-size dt)))))
+
+  ;; Write the pack header: magic, version, N, K, dtype, tb, panel count and
+  ;; panel width, one i64 each.
+  (def- pack-write-header! ((ptr i64) (dt i64) (n i64) (k i64) (tb i64)) -> i64 !ffi
+    (ffi-write-i64 ptr 0 (pack-magic))
+    (ffi-write-i64 ptr 8 1)
+    (ffi-write-i64 ptr 16 n)
+    (ffi-write-i64 ptr 24 k)
+    (ffi-write-i64 ptr 32 dt)
+    (ffi-write-i64 ptr 40 tb)
+    (ffi-write-i64 ptr 48 (panel-count n))
+    (ffi-write-i64 ptr 56 (panel-width))
+    0)
+
+  ;; CPU_GEMM_PACK b N K tb. The result is a flat tensor in b's dtype, shaped
+  ;; by its element count, while the panels inside it already hold the
+  ;; microkernel's binary64 format. The header, not the shape, is the
+  ;; metadata CPU_GEMM_PACKED trusts. A zero N or K returns the header alone
+  ;; as soon as the sizes validate, however huge the other dimension is.
+  (def verb-cpu-gemm-pack ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 4))
+      (usage "CPU_GEMM_PACK b N K tb")
+      (let* ((rb (rt/arg-tensor st args 0 "b")) (rn (arg-dim args 1 "N"))
+             (rk (arg-dim args 2 "K")) (rtb (arg-flag args 3 "tb"))
+             (e (first-err (list rb rn rk rtb))))
+        (if (err? e)
+          e
+          (let* ((b (cdr rb)) (n (cdr rn)) (k (cdr rk)) (rdt (pair-dt st b b -1))
+                 (kn (checked-mul k n)))
+            (cond
+              ((err? rdt) rdt)
+              ((or (fx< kn 0) (fx< (pack-nbytes n k) 0))
+               (rt/err-val "SHAPE_MISMATCH" "matrix size overflow"))
+              ((fx< (rt/tensorslot-numel b) kn)
+               (rt/err-val "SHAPE_MISMATCH" "pack shape mismatch"))
+              (t
+               (let ((r (rt/rt-tensor-alloc! st (cdr rdt) (list (pack-elems (cdr rdt) n k)) nil)))
+                 (if (err? r)
+                   r
+                   (let ((slot (cdr r)))
+                     (rt/rt-memset (rt/tensorslot-host-ptr slot) 0 (rt/tensorslot-nbytes slot))
+                     (pack-write-header! (rt/tensorslot-host-ptr slot) (cdr rdt) n k (cdr rtb))
+                     (if (or (fx= n 0) (fx= k 0))
+                       0
+                       (pack-lanes! (cdr rdt) (rt/tensorslot-host-ptr b)
+                                    (fx+ (rt/tensorslot-host-ptr slot) (pack-header-bytes))
+                                    n k (if (fx= (cdr rtb) 1) k 1) (if (fx= (cdr rtb) 1) 1 n) 0))
+                     (rt/ok-val (str (rt/tensorslot-handle slot)))))))))))))
+
+  ;; True only for the exact pack a call describes. The byte length and flat
+  ;; shape have to match N, K and the dtype, and so does every header field,
+  ;; tb included: packing absorbed tb, so the call cannot restate it, but a
+  ;; header claiming anything except 0 or 1 is still not a pack we made. Two
+  ;; packs whose panels happen to share a shape, such as N=1 and N=2, can
+  ;; never stand in for each other here. The caller checks the length covers
+  ;; a header before this reads one.
+  (def- pack-matches? ((p rt/TensorSlot) (dt i64) (n i64) (k i64)) -> bool !ffi
+    (let ((ptr (rt/tensorslot-host-ptr p)))
+      (and (fx= (rt/tensorslot-dtype p) dt)
+           (fx= (rt/tensorslot-nbytes p) (pack-nbytes n k))
+           (equal (rt/tensorslot-shape p) (list (pack-elems dt n k)))
+           (= (ffi-read-i64 ptr 0) (pack-magic))
+           (= (ffi-read-i64 ptr 8) 1)
+           (= (ffi-read-i64 ptr 16) n)
+           (= (ffi-read-i64 ptr 24) k)
+           (= (ffi-read-i64 ptr 32) dt)
+           (or (= (ffi-read-i64 ptr 40) 0) (= (ffi-read-i64 ptr 40) 1))
+           (= (ffi-read-i64 ptr 48) (panel-count n))
+           (= (ffi-read-i64 ptr 56) (panel-width)))))
+
+  ;; CPU_GEMM_PACKED a packed M N K ta [alpha [beta c]]. The packing already
+  ;; absorbed tb, so only the a flag remains. A's dtype decides what a valid
+  ;; pack looks like, which makes a pack of another dtype a shape mismatch
+  ;; against its own header rather than a second operand to argue with.
+  (def verb-cpu-gemm-packed ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (fx< (length args) 6)
+      (usage "CPU_GEMM_PACKED a packed M N K ta [alpha [beta c]]")
+      (let* ((ra (rt/arg-tensor st args 0 "a")) (rp (rt/arg-tensor st args 1 "packed"))
+             (rm (arg-dim args 2 "M")) (rn (arg-dim args 3 "N")) (rk (arg-dim args 4 "K"))
+             (rta (arg-flag args 5 "ta"))
+             (e (first-err (list ra rp rm rn rk rta))))
+        (if (err? e)
+          e
+          (let* ((a (cdr ra)) (p (cdr rp)) (m (cdr rm)) (n (cdr rn)) (k (cdr rk))
+                 (dt (rt/tensorslot-dtype a)) (mk (checked-mul m k)))
+            (cond
+              ((or (rt/rt-is-cuda st) (rt/tensorslot-is-cuda a) (rt/tensorslot-is-cuda p))
+               (rt/err-val "ERR_INVALID_ARG" "CPU op not supported on CUDA backend"))
+              ((or (missing-storage? a) (missing-storage? p))
+               (rt/err-val "ERR_INVALID_ARG" "tensor has no host storage"))
+              ((not (float-dt? dt))
+               (rt/err-val "BAD_DTYPE" "matrix multiplication requires matching f32/f64/f16/bf16"))
+              ((or (fx< mk 0) (fx< (checked-mul k n) 0) (fx< (checked-mul m n) 0)
+                   (fx< (pack-nbytes n k) 0))
+               (rt/err-val "SHAPE_MISMATCH" "matrix size overflow"))
+              ((or (fx< (rt/tensorslot-nbytes p) (pack-header-bytes))
+                   (not (pack-matches? p dt n k)))
+               (rt/err-val "SHAPE_MISMATCH" "packed tensor does not match N, K, dtype and length"))
+              ((fx< (rt/tensorslot-numel a) mk)
+               (rt/err-val "SHAPE_MISMATCH" "packed gemm shape mismatch"))
+              (t (finish st args 6 dt (rt/tensorslot-host-ptr a)
+                         (fx+ (rt/tensorslot-host-ptr p) (pack-header-bytes))
+                         m n k (cdr rta) 0 1 0 (list m n) (list) (list) (list)))))))))
+
+  ;; Raw element accessors for the transpose copiers, addressed as element i
+  ;; plus a constant lane k, which is the form the compiler can prove once
+  ;; for a whole loop. Eight bytes move through a binary64 load and store
+  ;; with no arithmetic in between, so i64 and u64 bits, signed zeros and
+  ;; NaN payloads all arrive unchanged; a u64 read would instead box every
+  ;; element, which is what made the old f64 transpose several times slower
+  ;; than the memory it touches.
+  (def- t64@ ((p i64) (i i64) (k i64)) -> f64 !ffi (ffi-read-f64 p (fx+ (fx* i 8) (fx* k 8))))
+  (def- t64! ((p i64) (i i64) (k i64) (v f64)) -> i64 !ffi
+    (progn (ffi-write-f64 p (fx+ (fx* i 8) (fx* k 8)) v) 0))
+  (def- t16@ ((p i64) (i i64) (k i64)) -> i64 !ffi (ffi-read-u16 p (fx+ (fx* i 2) (fx* k 2))))
+  (def- t16! ((p i64) (i i64) (k i64) (v i64)) -> i64 !ffi
+    (progn (ffi-write-u16 p (fx+ (fx* i 2) (fx* k 2)) v) 0))
+  (def- t8@ ((p i64) (i i64) (k i64)) -> i64 !ffi (ffi-read-u8 p (fx+ i k)))
+  (def- t8! ((p i64) (i i64) (k i64) (v i64)) -> i64 !ffi
+    (progn (ffi-write-u8 p (fx+ i k) v) 0))
+
+  ;; Define (name dst src rows cols) as one raw transpose at a fixed element
+  ;; size, so no loop ever asks how wide an element is. The shape follows
+  ;; the cpu.simd_kernels transpose that owns the four-byte case: a tile of
+  ;; columns at a time, four source rows together so each output line takes
+  ;; four adjacent lanes before the next group reuses it, and a scalar row
+  ;; loop for the tail. Both dimensions are positive when these run, and the
+  ;; destination is fresh, so it cannot overlap the source.
+  (defmacro def-transpose-copy (name esz width reader writer)
+    (let* ((rows4 (sym (cat (str name) "-rows4")))
+           (row (sym (cat (str name) "-row")))
+           (tile (sym (cat (str name) "-tile")))
+           (tiles (sym (cat (str name) "-tiles"))))
+      `(progn
+         (def- ,rows4 ((d i64) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (rows i64) (c i64) (ce i64)) -> i64 !ffi
+           (if (fx>= c ce) 0
+             (let ((o (fx* c rows)))
+               (,writer d o 0 (,reader s0 c 0))
+               (,writer d o 1 (,reader s1 c 0))
+               (,writer d o 2 (,reader s2 c 0))
+               (,writer d o 3 (,reader s3 c 0))
+               (,rows4 d s0 s1 s2 s3 rows (fx+ c 1) ce))))
+         (def- ,row ((d i64) (s i64) (rows i64) (c i64) (ce i64)) -> i64 !ffi
+           (if (fx>= c ce) 0
+             (progn (,writer d (fx* c rows) 0 (,reader s c 0))
+                    (,row d s rows (fx+ c 1) ce))))
+         (def- ,tile ((dst i64) (src i64) (rows i64) (cols i64) (r i64) (c i64) (ce i64)) -> i64 !ffi
+           (let ((d (fx+ dst (fx* r ,esz))) (s (fx+ src (fx* (fx* r cols) ,esz))) (w (fx* cols ,esz)))
+             (cond
+               ((fx>= r rows) 0)
+               ((fx>= (fx- rows r) 4)
+                (progn (,rows4 d s (fx+ s w) (fx+ s (fx* w 2)) (fx+ s (fx* w 3)) rows c ce)
+                       (,tile dst src rows cols (fx+ r 4) c ce)))
+               (t (progn (,row d s rows c ce)
+                         (,tile dst src rows cols (fx+ r 1) c ce))))))
+         (def- ,tiles ((dst i64) (src i64) (rows i64) (cols i64) (c i64)) -> i64 !ffi
+           (if (fx>= c cols) 0
+             (progn (,tile dst src rows cols 0 c (imin cols (fx+ c ,width)))
+                    (,tiles dst src rows cols (fx+ c ,width)))))
+         (def- ,name ((dst i64) (src i64) (rows i64) (cols i64)) -> i64 !ffi
+           (,tiles dst src rows cols 0)))))
+
+  ;; Eight-byte elements take 32-column tiles and narrower ones take 64, so
+  ;; no tile spans more source bytes a row than the four-byte kernel's does.
+  (def-transpose-copy transpose-64 8 32 t64@ t64!)
+  (def-transpose-copy transpose-16 2 64 t16@ t16!)
+  (def-transpose-copy transpose-8 1 64 t8@ t8!)
+
+  ;; Transpose with dimensions in hand. Dtype never enters into it beyond the
+  ;; element size, so integers, bools, and NaN payloads all survive untouched.
+  (def- transpose ((st rt/RtState) (a rt/TensorSlot) (rows i64) (cols i64)) -> (pair sym any) !ffi
+    (let* ((esz (rt/dtype-size (rt/tensorslot-dtype a))) (elems (checked-mul rows cols)))
+      (cond
+        ((or (rt/rt-is-cuda st) (rt/tensorslot-is-cuda a))
+         (rt/err-val "ERR_INVALID_ARG" "CPU op not supported on CUDA backend"))
+        ((fx< esz 0) (rt/err-val "BAD_DTYPE" "invalid dtype"))
+        ((or (fx< elems 0) (fx< (checked-mul elems esz) 0))
+         (rt/err-val "SHAPE_MISMATCH" "matrix size overflow"))
+        ((fx< (rt/tensorslot-numel a) elems)
+         (rt/err-val "SHAPE_MISMATCH" "transpose shape mismatch"))
+        (t
+         (let ((r (rt/rt-tensor-alloc! st (rt/tensorslot-dtype a) (list cols rows) nil)))
+           (if (err? r)
+             r
+             (let ((slot (cdr r)))
+               ;; An empty side means an empty result, so the copy loops must
+               ;; not run over the other side, however huge it is.
+               (if (or (fx= rows 0) (fx= cols 0))
+                 0
+                 (let ((src (rt/tensorslot-host-ptr a)) (dst (rt/tensorslot-host-ptr slot)))
+                   ;; The element size picks a whole copier here, once. Four
+                   ;; bytes belong to cpu.simd_kernels, whose transpose moves
+                   ;; raw 32-bit words, so i32 and u32 take the f32 kernel
+                   ;; and keep every bit of a NaN payload too.
+                   (cond
+                     ((fx= esz 4) (sk/simd-transpose-2d-f32 dst src rows cols))
+                     ((fx= esz 8) (transpose-64 dst src rows cols))
+                     ((fx= esz 2) (transpose-16 dst src rows cols))
+                     (t (transpose-8 dst src rows cols)))))
+               (rt/ok-val (str (rt/tensorslot-handle slot))))))))))
+
+  ;; TRANSPOSE_2D a [rows cols]. Without dimensions the stored shape must be
+  ;; two-dimensional; with them, the tensor is a flat buffer like elsewhere.
+  (def verb-transpose-2d ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((count (length args)))
+      (cond
+        ((and (not (fx= count 1)) (not (fx= count 3))) (usage "TRANSPOSE_2D a [rows cols]"))
+        (t
+         (let ((ra (rt/arg-tensor st args 0 "a")))
+           (cond
+             ((err? ra) ra)
+             ((fx= count 3)
+              (let* ((rr (arg-dim args 1 "rows")) (rc (arg-dim args 2 "cols"))
+                     (e (first-err (list rr rc))))
+                (if (err? e) e (transpose st (cdr ra) (cdr rr) (cdr rc)))))
+             ((not (fx= (length (rt/tensorslot-shape (cdr ra))) 2))
+              (rt/err-val "SHAPE_MISMATCH" "TRANSPOSE_2D requires a 2D shape or explicit dimensions"))
+             (t (transpose st (cdr ra)
+                           (at (rt/tensorslot-shape (cdr ra)) 0)
+                           (at (rt/tensorslot-shape (cdr ra)) 1)))))))))
+
+  ;; Register every GEMM verb and return the new registry, since the Frozen
+  ;; Contract registry is functional rather than mutable. Handlers carry
+  ;; !ffi with them, which is why registration itself needs !dyn.
+  (def register-gemm-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
+    (let* ((r1 (rt/verb-register! reg "MATMUL" verb-matmul))
+           (r2 (rt/verb-register! r1 "GEMM" verb-gemm))
+           (r3 (rt/verb-register! r2 "BMM" verb-bmm))
+           (r4 (rt/verb-register! r3 "GEMV" verb-gemv))
+           (r5 (rt/verb-register! r4 "CPU_GEMM_F32" verb-cpu-gemm-f32))
+           (r6 (rt/verb-register! r5 "CPU_GEMM_F64" verb-cpu-gemm-f64))
+           (r7 (rt/verb-register! r6 "CPU_GEMM_PACK" verb-cpu-gemm-pack))
+           (r8 (rt/verb-register! r7 "CPU_GEMM_PACKED" verb-cpu-gemm-packed)))
+      (rt/verb-register! r8 "TRANSPOSE_2D" verb-transpose-2d))))

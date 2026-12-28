@@ -1,0 +1,1083 @@
+;;; tests/ml/rt_aln/cpu/test_cpu_gemm.aln -- CPU GEMM verbs against a naive reference
+;;;
+;;; The reference here multiplies one output cell at a time, in increasing K
+;;; order with a binary64 fused multiply-add per product, rounds a binary32
+;;; or 16-bit sum to binary32 once, and only then applies the epilogue,
+;;; because that is the documented contract of cpu.gemm and of the
+;;; cpu.simd_kernels GEMM behind it. Comparing bit for bit against it is
+;;; therefore a real check on the tiling rather than a tolerance opinion: a
+;;; cache block that reorders products, drops an edge, or reads a padding lane
+;;; shows up as a wrong answer, not as noise. Inputs use a deterministic
+;;; formula with awkward denominators, so binary32 rounding actually bites.
+
+(import cpu.rt_iface :as rt)
+(import cpu.gemm :as gemm)
+
+;; One runtime state plus the registry under test.
+(struct Env
+  (st rt/RtState)
+  (reg rt/VerbRegistry))
+
+;; A matrix product the naive reference can evaluate, with 0 for no beta input.
+(struct Ref
+  (dt i64)
+  (ap i64)
+  (bp i64)
+  (cp i64)
+  (aoff i64)
+  (boff i64)
+  (ooff i64)
+  (m i64)
+  (n i64)
+  (k i64)
+  (ta i64)
+  (tb i64)
+  (alpha f64)
+  (beta f64))
+
+;; Print a passing check, or stop the suite at the first failure.
+(def- check ((name str) (ok bool)) -> bool !io
+  (if ok (progn (print (cat "  [PASS] " name)) t) (error (cat "FAIL: " name))))
+
+;; Handle or dimension as a wire argument.
+(def- s ((x i64)) -> str (str x))
+
+;; Quiet NaN and infinity, spelled by their bits so no parse can blur them.
+(def- nan () -> f64 (bits->f64 9221120237041090560))
+(def- inf () -> f64 (bits->f64 9218868437227405312))
+
+;; Dispatch one registered verb exactly as the runtime would.
+(def- call ((env Env) (verb str) (args (list str))) -> (pair sym any) (!ffi !dyn)
+  (rt/verb-dispatch (env-reg env) (env-st env) verb args))
+
+;; Output handle from a verb that must succeed, naming the error when it does not.
+(def- ok-h ((env Env) (verb str) (args (list str))) -> i64 (!io !ffi !dyn)
+  (let ((r (call env verb args)))
+    (if (eq (car r) 'err)
+      (error (cat verb " failed: " (rt/rterr-code (cdr r)) " " (rt/rterr-msg (cdr r))))
+      (cdr (rt/arg-i64 (list (cdr r)) 0 "handle")))))
+
+;; True when a verb fails with exactly the expected error code.
+(def- err-is ((env Env) (verb str) (args (list str)) (code str)) -> bool (!ffi !dyn)
+  (let ((r (call env verb args)))
+    (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) code))))
+
+;; Live slot for a handle the test knows exists.
+(def- slot ((env Env) (h i64)) -> rt/TensorSlot !ffi
+  (cdr (rt/rt-tensor-get (env-st env) h)))
+
+;; Host pointer of a tensor.
+(def- ptr ((env Env) (h i64)) -> i64 !ffi
+  (rt/tensorslot-host-ptr (slot env h)))
+
+;; Stored shape of a tensor.
+(def- shape-of ((env Env) (h i64)) -> (list i64) !ffi
+  (rt/tensorslot-shape (slot env h)))
+
+;; Test-side bf16 narrowing, round-to-nearest-even, so the half cases don't
+;; borrow the implementation's conversion. F16 goes through the language's
+;; own builtins for the same reason.
+(def- bf16-bits ((v f64)) -> i64
+  (let ((u (f64->f32-bits v)))
+    (if (fx> (fxand u 2147483647) 2139095040)
+      (fxor (fxshr u 16) 64)
+      (fxand (fxshr (fx+ u (fx+ 32767 (fxand (fxshr u 16) 1))) 16) 65535))))
+
+;; Read one float element of any storage dtype, widened exactly.
+(def- elem ((dt i64) (p i64) (i i64)) -> f64 !ffi
+  (cond
+    ((fx= dt 0) (f32-bits->f64 (ffi-read-u32 p (fx* i 4))))
+    ((fx= dt 7) (f16-bits->f32 (ffi-read-u16 p (fx* i 2))))
+    ((fx= dt 8) (f32-bits->f64 (fxshl (ffi-read-u16 p (fx* i 2)) 16)))
+    (t (bits->f64 (ffi-read-u64 p (fx* i 8))))))
+
+;; Write one float element, narrowing it to the storage dtype.
+(def- put-elem ((dt i64) (p i64) (i i64) (v f64)) -> i64 !ffi
+  (progn
+    (cond
+      ((fx= dt 0) (ffi-write-i32 p (fx* i 4) (f64->f32-bits v)))
+      ((fx= dt 7) (ffi-write-u16 p (fx* i 2) (f32->f16-bits v)))
+      ((fx= dt 8) (ffi-write-u16 p (fx* i 2) (bf16-bits v)))
+      (t (ffi-write-u64 p (fx* i 8) (f64->bits v))))
+    0))
+
+;; Short dtype name for check labels.
+(def- dt-name ((dt i64)) -> str
+  (cond ((fx= dt 0) "f32") ((fx= dt 7) "f16") ((fx= dt 8) "bf16") (t "f64")))
+
+;; Deterministic input value. The sevens in the denominator keep binary32
+;; rounding honest, and different seeds decorrelate the operands.
+(def- seed-val ((seed i64) (i i64)) -> f64
+  (f64/ (f64 (fx- (fxmod (fx+ (fx* i 37) (fx+ (fx* seed 13) 7)) 41) 20)) 7.0))
+
+;; Fill a tensor's elements from the formula.
+(def- fill-seed ((dt i64) (p i64) (seed i64) (i i64) (count i64)) -> i64 !ffi
+  (if (fx>= i count)
+    0
+    (progn (put-elem dt p i (seed-val seed i)) (fill-seed dt p seed (fx+ i 1) count))))
+
+;; Fresh formula-filled tensor handle.
+(def- alloc ((env Env) (dt i64) (shape (list i64)) (seed i64)) -> i64 !ffi
+  (let ((t (cdr (rt/rt-tensor-alloc! (env-st env) dt shape nil))))
+    (fill-seed dt (rt/tensorslot-host-ptr t) seed 0 (rt/tensorslot-numel t))
+    (rt/tensorslot-handle t)))
+
+;; Fresh zeroed tensor of any dtype, for integer and byte cases.
+(def- alloc-empty ((env Env) (dt i64) (shape (list i64))) -> i64 !ffi
+  (rt/tensorslot-handle (cdr (rt/rt-tensor-alloc! (env-st env) dt shape nil))))
+
+;; Write a list of values into a tensor.
+(def- fill-vals ((dt i64) (p i64) (xs (list f64)) (i i64)) -> i64 !ffi
+  (if (null xs) 0 (progn (put-elem dt p i (car xs)) (fill-vals dt p (cdr xs) (fx+ i 1)))))
+
+;; Fresh tensor holding exactly the given values.
+(def- alloc-vals ((env Env) (dt i64) (shape (list i64)) (xs (list f64))) -> i64 !ffi
+  (let ((h (alloc-empty env dt shape)))
+    (fill-vals dt (ptr env h) xs 0)
+    h))
+
+;; Repeat one value across a tensor.
+(def- fill-const ((dt i64) (p i64) (v f64) (i i64) (count i64)) -> i64 !ffi
+  (if (fx>= i count) 0 (progn (put-elem dt p i v) (fill-const dt p v (fx+ i 1) count))))
+
+;; Fresh tensor filled with one repeated value, NaNs included.
+(def- alloc-const ((env Env) (dt i64) (shape (list i64)) (v f64)) -> i64 !ffi
+  (let* ((h (alloc-empty env dt shape)) (t (slot env h)))
+    (fill-const dt (rt/tensorslot-host-ptr t) v 0 (rt/tensorslot-numel t))
+    h))
+
+;; Round a scalar to the accumulation precision: binary64 only for f64,
+;; binary32 for everything else, halves included.
+(def- round-dt ((dt i64) (x f64)) -> f64 (if (fx= dt 1) x (f32-round x)))
+
+;; Reference operand element under a storage transpose flag.
+(def- ref-a-elem ((r Ref) (i i64) (p i64)) -> f64 !ffi
+  (elem (ref-dt r) (ref-ap r)
+        (fx+ (ref-aoff r) (if (fx= (ref-ta r) 1) (fx+ (fx* p (ref-m r)) i) (fx+ (fx* i (ref-k r)) p)))))
+
+;; Reference b element under its storage transpose flag. Packed results are
+;; checked against the unpacked source, so this never needs the panel layout.
+(def- ref-b-elem ((r Ref) (p i64) (j i64)) -> f64 !ffi
+  (elem (ref-dt r) (ref-bp r)
+        (fx+ (ref-boff r) (if (fx= (ref-tb r) 1) (fx+ (fx* j (ref-k r)) p) (fx+ (fx* p (ref-n r)) j)))))
+
+;; One dot product in increasing K order, one binary64 fused multiply-add
+;; per product whatever the storage dtype is. The caller rounds the finished
+;; sum, which is the only rounding the kernels are allowed either.
+(def- ref-dot ((r Ref) (i i64) (j i64) (p i64) (acc f64)) -> f64 !ffi
+  (if (fx>= p (ref-k r))
+    acc
+    (ref-dot r i j (fx+ p 1) (f64-fma (ref-a-elem r i p) (ref-b-elem r p j) acc))))
+
+;; A finished kernel sum: binary64 for f64, rounded once to binary32 else.
+(def- ref-sum ((r Ref) (i i64) (j i64)) -> f64 !ffi
+  (round-dt (ref-dt r) (ref-dot r i j 0 0.0)))
+
+;; Expected output cell, epilogue included. A zero beta ignores c, and a zero
+;; alpha or zero K leaves only beta * c, which is the documented behavior.
+(def- ref-cell ((r Ref) (i i64) (j i64)) -> f64 !ffi
+  (let* ((dt (ref-dt r)) (alpha (round-dt dt (ref-alpha r))) (beta (round-dt dt (ref-beta r)))
+         (skip (or (fx= (ref-k r) 0) (f64= alpha 0.0))))
+    (cond
+      (skip (if (f64= beta 0.0)
+              0.0
+              (round-dt dt (f64* beta (elem dt (ref-cp r) (fx+ (ref-ooff r) (fx+ (fx* i (ref-n r)) j)))))))
+      ((f64= beta 0.0)
+       (if (f64= alpha 1.0) (ref-sum r i j) (round-dt dt (f64* alpha (ref-sum r i j)))))
+      (t
+       (let ((bc (round-dt dt (f64* beta (elem dt (ref-cp r) (fx+ (ref-ooff r) (fx+ (fx* i (ref-n r)) j)))))))
+         (if (fx= dt 1) (f64-fma alpha (ref-sum r i j) bc) (f32-fma alpha (ref-sum r i j) bc)))))))
+
+;; Bit equality in the storage dtype, signed zeros included. The reference
+;; value arrives at accumulation precision, so narrowing both sides is what
+;; checks the verb narrowed exactly once, at the end.
+(def- same-bits ((dt i64) (x f64) (y f64)) -> bool
+  (cond
+    ((fx= dt 0) (fx= (f64->f32-bits x) (f64->f32-bits y)))
+    ((fx= dt 7) (fx= (f32->f16-bits x) (f32->f16-bits y)))
+    ((fx= dt 8) (fx= (bf16-bits x) (bf16-bits y)))
+    (t (= (f64->bits x) (f64->bits y)))))
+
+;; Compare one output row with the reference, printing the first mismatch.
+(def- row-ok ((r Ref) (out i64) (i i64) (j i64)) -> bool (!io !ffi)
+  (cond
+    ((fx>= j (ref-n r)) t)
+    (t
+     (let* ((want (ref-cell r i j))
+            (got (elem (ref-dt r) out (fx+ (ref-ooff r) (fx+ (fx* i (ref-n r)) j)))))
+       (if (same-bits (ref-dt r) got want)
+         (row-ok r out i (fx+ j 1))
+         (progn (print (cat "  mismatch at " (s i) "," (s j) ": got " (str got) " want " (str want)))
+                nil))))))
+
+;; Compare a whole output matrix with the reference.
+(def- matrix-ok ((r Ref) (out i64) (i i64)) -> bool (!io !ffi)
+  (cond
+    ((fx>= i (ref-m r)) t)
+    ((row-ok r out i 0) (matrix-ok r out (fx+ i 1)))
+    (t nil)))
+
+;; Build a reference from handles, with handle 0 meaning no beta input.
+(def- ref-of ((env Env) (dt i64) (ah i64) (bh i64) (ch i64) (aoff i64) (boff i64) (ooff i64)
+              (m i64) (n i64) (k i64) (ta i64) (tb i64) (alpha f64) (beta f64)) -> Ref !ffi
+  (make-ref dt (ptr env ah) (ptr env bh) (if (fx= ch 0) 0 (ptr env ch))
+            aoff boff ooff m n k ta tb alpha beta))
+
+;; Check an output handle against one reference matrix.
+(def- out-ok ((env Env) (out i64) (r Ref)) -> bool (!io !ffi)
+  (matrix-ok r (ptr env out) 0))
+
+;; Check every output batch, where the map lists the a and b matrix each
+;; output batch reads. Broadcasting cases spell their maps out by hand.
+(def- batches-ok ((env Env) (out i64) (dt i64) (ah i64) (bh i64) (ch i64) (maps (list (list i64)))
+                  (m i64) (n i64) (k i64) (ta i64) (tb i64) (alpha f64) (beta f64) (bi i64)) -> bool (!io !ffi)
+  (cond
+    ((null maps) t)
+    ((out-ok env out (ref-of env dt ah bh ch (fx* (at (car maps) 0) (fx* m k)) (fx* (at (car maps) 1) (fx* k n))
+                             (fx* bi (fx* m n)) m n k ta tb alpha beta))
+     (batches-ok env out dt ah bh ch (cdr maps) m n k ta tb alpha beta (fx+ bi 1)))
+    (t nil)))
+
+;; Storage shape for a rows by cols matrix under a transpose flag.
+(def- stored ((rows i64) (cols i64) (trans i64)) -> (list i64)
+  (if (fx= trans 1) (list cols rows) (list rows cols)))
+
+;; One GEMM case with formula inputs, checked bit for bit.
+(def- gemm-case ((env Env) (dt i64) (m i64) (n i64) (k i64) (ta i64) (tb i64)) -> bool (!io !ffi !dyn)
+  (let* ((a (alloc env dt (stored m k ta) 1)) (b (alloc env dt (stored k n tb) 2))
+         (out (ok-h env "GEMM" (list (s a) (s b) (s m) (s n) (s k) (s ta) (s tb)))))
+    (check (cat "GEMM " (dt-name dt) " " (s m) "x" (s n) "x" (s k)
+                " ta=" (s ta) " tb=" (s tb))
+           (and (equal (shape-of env out) (list m n))
+                (out-ok env out (ref-of env dt a b 0 0 0 0 m n k ta tb 1.0 0.0))))))
+
+;; Every transpose combination for one shape.
+(def- gemm-combos ((env Env) (dt i64) (m i64) (n i64) (k i64) (combos (list (list i64)))) -> bool (!io !ffi !dyn)
+  (if (null combos)
+    t
+    (progn (gemm-case env dt m n k (at (car combos) 0) (at (car combos) 1))
+           (gemm-combos env dt m n k (cdr combos)))))
+
+;; Every transpose combination at each listed shape. The shapes cover an odd
+;; non-square case, a single row, and a square that spans several cache blocks.
+(def- gemm-shapes ((env Env) (dt i64) (shapes (list (list i64)))) -> bool (!io !ffi !dyn)
+  (if (null shapes)
+    t
+    (progn (gemm-combos env dt (at (car shapes) 0) (at (car shapes) 1) (at (car shapes) 2)
+                        (list (list 0 0) (list 0 1) (list 1 0) (list 1 1)))
+           (gemm-shapes env dt (cdr shapes)))))
+
+;; Alpha, beta, and the cases where an operand must go entirely unread.
+(def- test-scaling ((env Env) (dt i64)) -> bool (!io !ffi !dyn)
+  (let* ((tag (dt-name dt))
+         (a (alloc env dt (list 9 11) 3)) (b (alloc env dt (list 11 7) 4)) (c (alloc env dt (list 9 7) 5))
+         (nanc (alloc-const env dt (list 9 7) (nan))))
+    (check (cat tag " alpha and beta")
+           (out-ok env (ok-h env "GEMM" (list (s a) (s b) "9" "7" "11" "0" "0" "0.7" "-1.3" (s c)))
+                   (ref-of env dt a b c 0 0 0 9 7 11 0 0 0.7 -1.3)))
+    (check (cat tag " alpha alone")
+           (out-ok env (ok-h env "GEMM" (list (s a) (s b) "9" "7" "11" "0" "0" "-2.5"))
+                   (ref-of env dt a b 0 0 0 0 9 7 11 0 0 -2.5 0.0)))
+    (check (cat tag " zero beta ignores a NaN c")
+           (out-ok env (ok-h env "GEMM" (list (s a) (s b) "9" "7" "11" "0" "0" "1" "0" (s nanc)))
+                   (ref-of env dt a b 0 0 0 0 9 7 11 0 0 1.0 0.0)))
+    (let ((ai (alloc-const env dt (list 9 11) (inf))) (bn (alloc-const env dt (list 11 7) (nan))))
+      (check (cat tag " zero alpha ignores infinite and NaN operands")
+             (out-ok env (ok-h env "GEMM" (list (s ai) (s bn) "9" "7" "11" "0" "0" "0" "2" (s c)))
+                     (ref-of env dt ai bn c 0 0 0 9 7 11 0 0 0.0 2.0))))
+    (check (cat tag " zero alpha and zero beta give zeros")
+           (out-ok env (ok-h env "GEMM" (list (s a) (s b) "9" "7" "11" "0" "0" "0"))
+                   (ref-of env dt a b 0 0 0 0 9 7 11 0 0 0.0 0.0)))))
+
+;; Zero dimensions, empty K, and flat buffers with trailing elements.
+(def- test-edges ((env Env)) -> bool (!io !ffi !dyn)
+  (let* ((a0 (alloc env 0 (list 3 0) 1)) (b0 (alloc env 0 (list 0 4) 2)) (c (alloc env 0 (list 3 4) 5)))
+    (check "K=0 gives zeros"
+           (out-ok env (ok-h env "GEMM" (list (s a0) (s b0) "3" "4" "0" "0" "0"))
+                   (ref-of env 0 a0 b0 0 0 0 0 3 4 0 0 0 1.0 0.0)))
+    (check "K=0 with beta gives beta*c"
+           (out-ok env (ok-h env "GEMM" (list (s a0) (s b0) "3" "4" "0" "0" "0" "1" "-2" (s c)))
+                   (ref-of env 0 a0 b0 c 0 0 0 3 4 0 0 0 1.0 -2.0))))
+  (let* ((a (alloc env 0 (list 0 5) 1)) (b (alloc env 0 (list 5 7) 2))
+         (out (ok-h env "GEMM" (list (s a) (s b) "0" "7" "5" "0" "0"))))
+    (check "M=0 keeps its shape" (and (equal (shape-of env out) (list 0 7)) (fx= (rt/tensorslot-numel (slot env out)) 0))))
+  (let* ((a (alloc env 1 (list 6 5) 1)) (b (alloc env 1 (list 5 0) 2))
+         (out (ok-h env "GEMM" (list (s a) (s b) "6" "0" "5" "0" "0"))))
+    (check "N=0 keeps its shape" (equal (shape-of env out) (list 6 0))))
+  (let* ((a (alloc env 0 (list 999) 6)) (b (alloc env 0 (list 999) 7))
+         (out (ok-h env "GEMM" (list (s a) (s b) "3" "4" "5" "0" "1"))))
+    (check "flat buffers may carry trailing elements, as the C runtime allowed"
+           (out-ok env out (ref-of env 0 a b 0 0 0 0 3 4 5 0 1 1.0 0.0))))
+  (let* ((a (alloc env 0 (list 4 4) 8)) (b (alloc env 0 (list 4 4) 9))
+         (before (elem 0 (ptr env a) 5))
+         (out (ok-h env "GEMM" (list (s a) (s b) "4" "4" "4" "0" "0" "1" "1" (s a)))))
+    (check "the output is fresh, so c may alias a and inputs stay untouched"
+           (and (same-bits 0 (elem 0 (ptr env a) 5) before)
+                (out-ok env out (ref-of env 0 a b a 0 0 0 4 4 4 0 0 1.0 1.0))))))
+
+;; Legacy batched BMM, the broadcasting auto form, and empty batches.
+(def- test-bmm ((env Env)) -> bool (!io !ffi !dyn)
+  (let* ((a (alloc env 0 (list 3 5 6) 1)) (b (alloc env 0 (list 3 4 6) 2)) (c (alloc env 0 (list 3 5 4) 5))
+         (out (ok-h env "BMM" (list (s a) (s b) "3" "5" "4" "6" "0" "1" "0.7" "1.1" (s c)))))
+    (check "legacy BMM, transposed b, alpha and beta"
+           (and (equal (shape-of env out) (list 3 5 4))
+                (batches-ok env out 0 a b c (list (list 0 0) (list 1 1) (list 2 2)) 5 4 6 0 1 0.7 1.1 0))))
+  (let* ((a (alloc env 1 (list 2 6 5) 1)) (b (alloc env 1 (list 2 6 4) 2))
+         (out (ok-h env "BMM" (list (s a) (s b) "2" "5" "4" "6" "1" "0"))))
+    (check "legacy BMM f64, transposed a"
+           (batches-ok env out 1 a b 0 (list (list 0 0) (list 1 1)) 5 4 6 1 0 1.0 0.0 0)))
+  (let* ((a (alloc env 0 (list 2 1 5 6) 1)) (b (alloc env 0 (list 1 3 6 4) 2))
+         (out (ok-h env "BMM" (list (s a) (s b) "auto" "5" "4" "6" "0" "0"))))
+    (check "BMM auto broadcasts a 4D batch"
+           (and (equal (shape-of env out) (list 2 3 5 4))
+                (batches-ok env out 0 a b 0 (list (list 0 0) (list 0 1) (list 0 2)
+                                                  (list 1 0) (list 1 1) (list 1 2)) 5 4 6 0 0 1.0 0.0 0))))
+  (let* ((a (alloc env 0 (list 3 6 5) 1)) (b (alloc env 0 (list 3 4 6) 2))
+         (out (ok-h env "BMM" (list (s a) (s b) "auto" "5" "4" "6" "1" "1"))))
+    (check "BMM auto 3D with both transposes"
+           (batches-ok env out 0 a b 0 (list (list 0 0) (list 1 1) (list 2 2)) 5 4 6 1 1 1.0 0.0 0)))
+  (let* ((a (alloc env 0 (list 1 5 6) 1)) (b (alloc env 0 (list 4 6 7) 2))
+         (out (ok-h env "BMM" (list (s a) (s b) "auto" "5" "7" "6" "0" "0"))))
+    (check "BMM auto stretches a single a matrix"
+           (batches-ok env out 0 a b 0 (list (list 0 0) (list 0 1) (list 0 2) (list 0 3)) 5 7 6 0 0 1.0 0.0 0)))
+  (let* ((a (alloc env 7 (list 3 5 40) 1)) (b (alloc env 7 (list 3 4 40) 2))
+         (out (ok-h env "BMM" (list (s a) (s b) "3" "5" "4" "40" "0" "1"))))
+    (check "legacy BMM f16"
+           (and (fx= (rt/tensorslot-dtype (slot env out)) 7)
+                (batches-ok env out 7 a b 0 (list (list 0 0) (list 1 1) (list 2 2)) 5 4 40 0 1 1.0 0.0 0))))
+  (let* ((a (alloc env 8 (list 2 1 5 40) 1)) (b (alloc env 8 (list 1 3 40 4) 2))
+         (out (ok-h env "BMM" (list (s a) (s b) "auto" "5" "4" "40" "0" "0"))))
+    (check "BMM auto bf16 broadcasts a 4D batch"
+           (and (equal (shape-of env out) (list 2 3 5 4)) (fx= (rt/tensorslot-dtype (slot env out)) 8)
+                (batches-ok env out 8 a b 0 (list (list 0 0) (list 0 1) (list 0 2)
+                                                  (list 1 0) (list 1 1) (list 1 2)) 5 4 40 0 0 1.0 0.0 0))))
+  (let* ((a (alloc env 0 (list 0 3 4) 1)) (b (alloc env 0 (list 0 4 5) 2))
+         (out (ok-h env "BMM" (list (s a) (s b) "0" "3" "5" "4" "0" "0"))))
+    (check "zero batch keeps its shape" (equal (shape-of env out) (list 0 3 5)))))
+
+;; Shape-driven MATMUL: broadcasting, vectors, a dot product, empty batches.
+(def- test-matmul ((env Env)) -> bool (!io !ffi !dyn)
+  (let* ((a (alloc env 0 (list 2 1 4 5) 1)) (b (alloc env 0 (list 3 5 6) 2)) (c (alloc env 0 (list 2 3 4 6) 5))
+         (out (ok-h env "MATMUL" (list (s a) (s b) "1.5" "-0.5" (s c)))))
+    (check "MATMUL right-aligns and broadcasts 4D by 3D"
+           (and (equal (shape-of env out) (list 2 3 4 6))
+                (batches-ok env out 0 a b c (list (list 0 0) (list 0 1) (list 0 2)
+                                                  (list 1 0) (list 1 1) (list 1 2)) 4 6 5 0 0 1.5 -0.5 0))))
+  (let* ((a (alloc env 1 (list 7 9) 1)) (b (alloc env 1 (list 9 5) 2))
+         (out (ok-h env "MATMUL" (list (s a) (s b)))))
+    (check "MATMUL plain f64"
+           (and (equal (shape-of env out) (list 7 5))
+                (out-ok env out (ref-of env 1 a b 0 0 0 0 7 5 9 0 0 1.0 0.0)))))
+  (let* ((a (alloc env 0 (list 9) 1)) (b (alloc env 0 (list 9) 2)) (c (alloc env 0 (list) 5))
+         (out (ok-h env "MATMUL" (list (s a) (s b) "2" "3" (s c)))))
+    (check "MATMUL of two vectors is a scalar"
+           (and (equal (shape-of env out) (list))
+                (out-ok env out (ref-of env 0 a b c 0 0 0 1 1 9 0 0 2.0 3.0)))))
+  (let* ((a (alloc env 0 (list 7) 1)) (b (alloc env 0 (list 7 5) 2))
+         (out (ok-h env "MATMUL" (list (s a) (s b)))))
+    (check "MATMUL vector by matrix"
+           (and (equal (shape-of env out) (list 5))
+                (out-ok env out (ref-of env 0 a b 0 0 0 0 1 5 7 0 0 1.0 0.0)))))
+  (let* ((a (alloc env 0 (list 6 7) 1)) (b (alloc env 0 (list 7) 2))
+         (out (ok-h env "MATMUL" (list (s a) (s b)))))
+    (check "MATMUL matrix by vector"
+           (and (equal (shape-of env out) (list 6))
+                (out-ok env out (ref-of env 0 a b 0 0 0 0 6 1 7 0 0 1.0 0.0)))))
+  (let* ((a (alloc env 0 (list 3 4 5) 1)) (b (alloc env 0 (list 5) 2))
+         (out (ok-h env "MATMUL" (list (s a) (s b)))))
+    (check "MATMUL batched matrices by one vector"
+           (and (equal (shape-of env out) (list 3 4))
+                (batches-ok env out 0 a b 0 (list (list 0 0) (list 1 0) (list 2 0)) 4 1 5 0 0 1.0 0.0 0))))
+  (let* ((a (alloc env 0 (list 0 3 4) 1)) (b (alloc env 0 (list 1 4 5) 2))
+         (out (ok-h env "MATMUL" (list (s a) (s b)))))
+    (check "MATMUL zero batch stretched against one" (equal (shape-of env out) (list 0 3 5))))
+  (let* ((a (alloc env 0 (list 2 3 0) 1)) (b (alloc env 0 (list 0 5) 2))
+         (out (ok-h env "MATMUL" (list (s a) (s b)))))
+    (check "MATMUL with K=0 gives zeros"
+           (and (equal (shape-of env out) (list 2 3 5))
+                (batches-ok env out 0 a b 0 (list (list 0 0) (list 1 0)) 3 5 0 0 0 1.0 0.0 0)))))
+
+;; GEMV in both storage orientations, plus its degenerate widths.
+(def- test-gemv ((env Env)) -> bool (!io !ffi !dyn)
+  (let* ((a (alloc env 0 (list 13 17) 1)) (x (alloc env 0 (list 17) 2)) (y (alloc env 0 (list 13) 5))
+         (out (ok-h env "GEMV" (list (s a) (s x) "13" "17" "0" "0.7" "-1.3" (s y)))))
+    (check "GEMV with alpha and beta"
+           (and (equal (shape-of env out) (list 13))
+                (out-ok env out (ref-of env 0 a x y 0 0 0 13 1 17 0 0 0.7 -1.3)))))
+  (let* ((a (alloc env 1 (list 17 13) 1)) (x (alloc env 1 (list 17) 2))
+         (out (ok-h env "GEMV" (list (s a) (s x) "13" "17" "1"))))
+    (check "GEMV f64 transposed"
+           (out-ok env out (ref-of env 1 a x 0 0 0 0 13 1 17 1 0 1.0 0.0))))
+  (let* ((a (alloc env 0 (list 5 0) 1)) (x (alloc env 0 (list 0) 2)) (y (alloc env 0 (list 5) 5))
+         (out (ok-h env "GEMV" (list (s a) (s x) "5" "0" "0" "1" "2" (s y)))))
+    (check "GEMV with empty x gives beta*y"
+           (out-ok env out (ref-of env 0 a x y 0 0 0 5 1 0 0 0 1.0 2.0))))
+  (let* ((a (alloc env 0 (list 0 7) 1)) (x (alloc env 0 (list 7) 2))
+         (out (ok-h env "GEMV" (list (s a) (s x) "0" "7" "0"))))
+    (check "GEMV with no rows" (equal (shape-of env out) (list 0)))))
+
+;; One pack-and-multiply case, checked against the unpacked source matrix.
+(def- packed-case ((env Env) (dt i64) (m i64) (n i64) (k i64) (ta i64) (tb i64)) -> bool (!io !ffi !dyn)
+  (let* ((a (alloc env dt (stored m k ta) 1)) (b (alloc env dt (stored k n tb) 2))
+         (p (ok-h env "CPU_GEMM_PACK" (list (s b) (s n) (s k) (s tb))))
+         (out (ok-h env "CPU_GEMM_PACKED" (list (s a) (s p) (s m) (s n) (s k) (s ta)))))
+    (check (cat "packed GEMM " (dt-name dt) " " (s m) "x" (s n) "x" (s k)
+                " ta=" (s ta) " packed-tb=" (s tb))
+           (and (equal (shape-of env out) (list m n))
+                (out-ok env out (ref-of env dt a b 0 0 0 0 m n k ta tb 1.0 0.0))))))
+
+;; Packed panels: every orientation, a tail panel, reuse, scaling, empties.
+(def- test-packed ((env Env)) -> bool (!io !ffi !dyn)
+  (packed-case env 0 13 33 19 0 0)
+  (packed-case env 0 13 33 19 0 1)
+  (packed-case env 0 13 33 19 1 0)
+  (packed-case env 0 13 33 19 1 1)
+  (packed-case env 0 64 64 64 0 1)
+  (packed-case env 1 9 17 11 0 1)
+  (packed-case env 0 5 32 7 0 0)
+  (packed-case env 0 5 1 7 0 0)
+  (packed-case env 7 13 33 65 0 1)
+  (packed-case env 8 13 33 65 1 0)
+  (let* ((b (alloc env 0 (list 19 33) 2)) (p (ok-h env "CPU_GEMM_PACK" (list (s b) "33" "19" "0"))))
+    ;; Nine panels of four columns cover 33 columns at a depth of 19, and
+    ;; every lane is binary64, so the panels take 9 * 19 * 32 bytes whatever
+    ;; dtype the pack itself carries.
+    (check "a pack is flat, with a 64-byte header ahead of its panels"
+           (and (fx= (gemm/packed-panel-width) 4)
+                (equal (shape-of env p) (list (fx/ (fx+ 64 (fx* (fx* 9 19) 32)) 4)))
+                (fx= (rt/tensorslot-nbytes (slot env p)) (fx+ 64 (fx* (fx* 9 19) 32)))
+                (= (ffi-read-i64 (ptr env p) 16) 33)
+                (= (ffi-read-i64 (ptr env p) 24) 19)
+                (= (ffi-read-i64 (ptr env p) 48) 9)))
+    (check "padding lanes of the tail panel are zero and real lanes hold b"
+           (and (f64= (ffi-read-f64 (ptr env p) (fx+ 64 (fx+ (fx* (fx* 8 19) 32) 8))) 0.0)
+                (f64= (ffi-read-f64 (ptr env p) (fx+ 64 (fx+ (fx* (fx* 8 19) 32) (fx+ (fx* 18 32) 24)))) 0.0)
+                (f64= (ffi-read-f64 (ptr env p) (fx+ 64 (fx* (fx* 8 19) 32))) (elem 0 (ptr env b) 32))
+                (f64= (ffi-read-f64 (ptr env p) (fx+ 64 (fx+ (fx* (fx* 1 19) 32) (fx+ (fx* 3 32) 8))))
+                      (elem 0 (ptr env b) (fx+ (fx* 3 33) 5)))))
+    (let* ((a1 (alloc env 0 (list 4 19) 1)) (a2 (alloc env 0 (list 7 19) 3)) (c (alloc env 0 (list 7 33) 5)))
+      (check "one pack serves repeated multiplies, scaling included"
+             (and (out-ok env (ok-h env "CPU_GEMM_PACKED" (list (s a1) (s p) "4" "33" "19" "0"))
+                          (ref-of env 0 a1 b 0 0 0 0 4 33 19 0 0 1.0 0.0))
+                  (out-ok env (ok-h env "CPU_GEMM_PACKED" (list (s a2) (s p) "7" "33" "19" "0" "0.7" "-1.3" (s c)))
+                          (ref-of env 0 a2 b c 0 0 0 7 33 19 0 0 0.7 -1.3))))))
+  (let* ((b (alloc env 0 (list 5 0) 2)) (p (ok-h env "CPU_GEMM_PACK" (list (s b) "0" "5" "0")))
+         (a (alloc env 0 (list 3 5) 1)) (out (ok-h env "CPU_GEMM_PACKED" (list (s a) (s p) "3" "0" "5" "0"))))
+    (check "packed N=0 keeps its header" (and (equal (shape-of env p) (list 16)) (equal (shape-of env out) (list 3 0)))))
+  (let* ((b (alloc env 0 (list 0 5) 2)) (p (ok-h env "CPU_GEMM_PACK" (list (s b) "5" "0" "0")))
+         (a (alloc env 0 (list 3 0) 1)) (c (alloc env 0 (list 3 5) 5))
+         (out (ok-h env "CPU_GEMM_PACKED" (list (s a) (s p) "3" "5" "0" "0" "1" "2" (s c)))))
+    (check "packed K=0 with beta"
+           (and (equal (shape-of env p) (list 16))
+                (out-ok env out (ref-of env 0 a b c 0 0 0 3 5 0 0 0 1.0 2.0))))))
+
+;; Compare a float transpose against its source cell by cell.
+(def- transpose-ok ((dt i64) (src i64) (dst i64) (rows i64) (cols i64) (i i64)) -> bool !ffi
+  (cond
+    ((fx>= i (fx* rows cols)) t)
+    (t
+     (let ((r (fx/ i cols)) (c (fxmod i cols)))
+       (and (same-bits dt (elem dt dst (fx+ (fx* c rows) r)) (elem dt src i))
+            (transpose-ok dt src dst rows cols (fx+ i 1)))))))
+
+;; Distinct i64 values, so a wrong index cannot hide behind a repeat.
+(def- fill-i64 ((p i64) (i i64) (count i64)) -> i64 !ffi
+  (if (fx>= i count)
+    0
+    (progn (ffi-write-i64 p (fx* i 8) (fx+ (fx* i 1000) i)) (fill-i64 p (fx+ i 1) count))))
+
+;; Distinct bytes for the same reason.
+(def- fill-u8 ((p i64) (i i64) (count i64)) -> i64 !ffi
+  (if (fx>= i count)
+    0
+    (progn (ffi-write-u8 p i (fx+ 200 i)) (fill-u8 p (fx+ i 1) count))))
+
+;; Distinct nonzero raw element for every index, whatever the element size
+;; is. The output starts zeroed, so a dropped cell can never look right, and
+;; a cell read from the wrong index carries the wrong index with it. One byte
+;; can't name every index, but it still can't be zero.
+(def- fill-indexed ((p i64) (esz i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn
+      (cond
+        ((fx= esz 1) (ffi-write-u8 p i (fx+ 1 (fxmod i 255))))
+        ((fx= esz 2) (ffi-write-u16 p (fx* i 2) (fx+ i 1)))
+        ((fx= esz 4) (ffi-write-i32 p (fx* i 4) (fx+ i 1)))
+        (t (progn (ffi-write-i32 p (fx* i 8) (fx+ i 1))
+                  (ffi-write-i32 p (fx+ (fx* i 8) 4) (fxxor (fx+ i 1) 2779096485)))))
+      (fill-indexed p esz (fx+ i 1) n))))
+
+;; True when two raw elements hold the same bytes. Comparing raw words is
+;; the point: a float comparison would call two different NaN payloads (or a
+;; signaling NaN and the quiet one it turned into) equally unequal.
+(def- raw-eq ((esz i64) (src i64) (dst i64) (si i64) (di i64)) -> bool !ffi
+  (cond
+    ((fx= esz 1) (fx= (ffi-read-u8 src si) (ffi-read-u8 dst di)))
+    ((fx= esz 2) (fx= (ffi-read-u16 src (fx* si 2)) (ffi-read-u16 dst (fx* di 2))))
+    ((fx= esz 4) (fx= (ffi-read-u32 src (fx* si 4)) (ffi-read-u32 dst (fx* di 4))))
+    (t (and (fx= (ffi-read-u32 src (fx* si 8)) (ffi-read-u32 dst (fx* di 8)))
+            (fx= (ffi-read-u32 src (fx+ (fx* si 8) 4))
+                 (ffi-read-u32 dst (fx+ (fx* di 8) 4)))))))
+
+;; Compare every raw cell of a transpose against its source cell.
+(def- transpose-raw-ok ((esz i64) (src i64) (dst i64) (rows i64) (cols i64) (i i64)) -> bool !ffi
+  (if (fx>= i (fx* rows cols))
+    t
+    (let ((r (fx/ i cols)) (c (fxmod i cols)))
+      (and (raw-eq esz src dst i (fx+ (fx* c rows) r))
+           (transpose-raw-ok esz src dst rows cols (fx+ i 1))))))
+
+;; Poke raw bits into one four-byte cell.
+(def- put32-cell ((p i64) (cols i64) (r i64) (c i64) (bits i64)) -> i64 !ffi
+  (progn (ffi-write-i32 p (fx* (fx+ (fx* r cols) c) 4) bits) 0))
+
+;; Poke raw bits into one eight-byte cell, low word first.
+(def- put64-cell ((p i64) (cols i64) (r i64) (c i64) (lo i64) (hi i64)) -> i64 !ffi
+  (let ((o (fx* (fx+ (fx* r cols) c) 8)))
+    (ffi-write-i32 p o lo)
+    (ffi-write-i32 p (fx+ o 4) hi)
+    0))
+
+;; Signaling and quiet NaN payloads of both signs, a negative zero and a
+;; subnormal, placed on tile boundaries, in a full four-row group and in the
+;; scalar tail row of the 37 by 131 case. The raw comparison against the
+;; source is what verifies them, so they need no checks of their own.
+(def- poke-specials! ((dt i64) (p i64) (cols i64)) -> i64 !ffi
+  (if (fx= dt 0)
+    (progn (put32-cell p cols 0 31 2139095041) (put32-cell p cols 1 32 2143363909)
+           (put32-cell p cols 3 63 4290847557) (put32-cell p cols 4 64 2147483648)
+           (put32-cell p cols 2 65 1) (put32-cell p cols 36 130 4294967295) 0)
+    (progn (put64-cell p cols 0 31 1 2146435072) (put64-cell p cols 1 32 305419896 2146959360)
+           (put64-cell p cols 3 63 305419896 4294443008) (put64-cell p cols 4 64 0 2147483648)
+           (put64-cell p cols 2 65 1 0) (put64-cell p cols 36 130 4294967295 4294967295) 0)))
+
+;; One transpose wider than any single tile, checked cell by cell as raw
+;; bits. Callers pass 37 by 131, which crosses the 32- and 64-column tile
+;; boundaries several times, ends in a partial tile, and leaves one scalar
+;; tail row past the four-row groups, plus 131 by 37 for the same tails
+;; with the axes swapped. A copier that dropped every 32nd column, say, or
+;; stopped a tile early would leave zeros here that no cell can explain.
+(def- transpose-wide ((env Env) (dt i64) (rows i64) (cols i64) (specials bool) (label str))
+    -> bool (!io !ffi !dyn)
+  (let* ((a (alloc-empty env dt (list rows cols))) (esz (rt/dtype-size dt))
+         (dummy (fill-indexed (ptr env a) esz 0 (fx* rows cols)))
+         (dummy2 (if specials (poke-specials! dt (ptr env a) cols) 0))
+         (out (ok-h env "TRANSPOSE_2D" (list (s a)))))
+    (check (cat label " transpose " (s rows) "x" (s cols) " keeps every raw cell")
+           (and (fx= dummy 0) (fx= dummy2 0)
+                (equal (shape-of env out) (list cols rows))
+                (transpose-raw-ok esz (ptr env a) (ptr env out) rows cols 0)))))
+
+;; Transpose across dtypes, with a NaN payload that must survive bit for bit.
+(def- test-transpose ((env Env)) -> bool (!io !ffi !dyn)
+  (let* ((a (alloc env 0 (list 13 17) 1)) (out (ok-h env "TRANSPOSE_2D" (list (s a)))))
+    (check "transpose from the stored shape"
+           (and (equal (shape-of env out) (list 17 13))
+                (transpose-ok 0 (ptr env a) (ptr env out) 13 17 0)))
+    (let ((back (ok-h env "TRANSPOSE_2D" (list (s out)))))
+      (check "transposing twice returns the original"
+             (and (equal (shape-of env back) (list 13 17))
+                  (transpose-ok 0 (ptr env out) (ptr env back) 17 13 0)))))
+  (let* ((a (alloc env 1 (list 999) 1)) (out (ok-h env "TRANSPOSE_2D" (list (s a) "5" "7"))))
+    (check "transpose of a flat buffer with explicit dimensions"
+           (and (equal (shape-of env out) (list 7 5))
+                (transpose-ok 1 (ptr env a) (ptr env out) 5 7 0))))
+  (let* ((a (alloc-empty env 4 (list 3 4))) (dummy (fill-i64 (ptr env a) 0 12))
+         (out (ok-h env "TRANSPOSE_2D" (list (s a)))))
+    (check "transpose keeps i64 values"
+           (and (fx= dummy 0) (fx= (ffi-read-i64-fx (ptr env out) 0) 0)
+                (fx= (ffi-read-i64-fx (ptr env out) 8) 4004)
+                (fx= (ffi-read-i64-fx (ptr env out) (fx* 11 8)) 11011))))
+  (let* ((a (alloc-empty env 9 (list 2 3))) (dummy (fill-u8 (ptr env a) 0 6))
+         (out (ok-h env "TRANSPOSE_2D" (list (s a)))))
+    (check "transpose keeps u8 values"
+           (and (fx= dummy 0) (fx= (ffi-read-u8 (ptr env out) 1) 203) (fx= (ffi-read-u8 (ptr env out) 5) 205))))
+  (let* ((a (alloc-empty env 6 (list 2 2))) (dummy (fill-u8 (ptr env a) 0 4))
+         (out (ok-h env "TRANSPOSE_2D" (list (s a)))))
+    (check "transpose accepts bool storage" (and (fx= dummy 0) (equal (shape-of env out) (list 2 2)))))
+  (let ((a (alloc-empty env 0 (list 2 3))))
+    (ffi-write-i32 (ptr env a) 16 2143289345)
+    (ffi-write-i32 (ptr env a) 0 2147483648)
+    (let ((out (ok-h env "TRANSPOSE_2D" (list (s a)))))
+      (check "a NaN payload and a negative zero survive a transpose exactly"
+             (and (fx= (ffi-read-u32 (ptr env out) (fx* 3 4)) 2143289345)
+                  (fx= (ffi-read-u32 (ptr env out) 0) 2147483648)))))
+  (transpose-wide env 0 37 131 t "f32")
+  (transpose-wide env 1 37 131 t "f64")
+  (transpose-wide env 2 37 131 nil "i32")
+  (transpose-wide env 3 37 131 nil "u32")
+  (transpose-wide env 4 37 131 nil "i64")
+  (transpose-wide env 5 37 131 nil "u64")
+  (transpose-wide env 7 37 131 nil "f16")
+  (transpose-wide env 8 37 131 nil "bf16")
+  (transpose-wide env 9 37 131 nil "u8")
+  (transpose-wide env 6 37 131 nil "bool")
+  (transpose-wide env 0 131 37 nil "f32")
+  (transpose-wide env 1 131 37 nil "f64")
+  (transpose-wide env 7 131 37 nil "f16")
+  (transpose-wide env 9 131 37 nil "u8")
+  (let* ((a (alloc env 0 (list 0 5) 1)) (out (ok-h env "TRANSPOSE_2D" (list (s a)))))
+    (check "transpose of an empty matrix" (equal (shape-of env out) (list 5 0)))))
+
+;; IEEE-754 propagation and the scalar spellings the grammar accepts.
+(def- test-specials ((env Env)) -> bool (!io !ffi !dyn)
+  (let* ((a (alloc-vals env 0 (list 2 2) (list (inf) 0.0 1.0 (nan))))
+         (b (alloc-vals env 0 (list 2 2) (list 1.0 0.0 0.0 1.0)))
+         (out (ok-h env "GEMM" (list (s a) (s b) "2" "2" "2" "0" "0"))) (p (ptr env out)))
+    (check "infinity stays infinite while infinity times zero gives NaN"
+           (and (f64> (elem 0 p 0) 1.0e308)
+                (not (f64= (elem 0 p 1) (elem 0 p 1)))
+                (not (f64= (elem 0 p 2) (elem 0 p 2)))
+                (not (f64= (elem 0 p 3) (elem 0 p 3))))))
+  (let* ((a (alloc-vals env 1 (list 1 2) (list (f64- 0.0 (inf)) (inf))))
+         (b (alloc-vals env 1 (list 2 1) (list 1.0 1.0)))
+         (out (ok-h env "GEMM" (list (s a) (s b) "1" "1" "2" "0" "0"))))
+    (check "opposite infinities give NaN in f64"
+           (not (f64= (elem 1 (ptr env out) 0) (elem 1 (ptr env out) 0)))))
+  (let* ((a (alloc-vals env 0 (list 3 3) (list 0.0 0.0 0.0 0.0 (inf) 0.0 0.0 0.0 0.0)))
+         (b (alloc env 0 (list 3 35) 2))
+         (out (ok-h env "GEMM" (list (s a) (s b) "3" "35" "3" "0" "0"))))
+    (check "an infinity in a short row cannot reach padding columns"
+           (and (fx= (rt/tensorslot-numel (slot env out)) 105)
+                (f64= (elem 0 (ptr env out) 0) 0.0)
+                (f64= (elem 0 (ptr env out) 104) 0.0))))
+  (let* ((a (alloc-vals env 1 (list 1 1) (list 2.0))) (b (alloc-vals env 1 (list 1 1) (list 3.0))))
+    (check "scalar spellings: exponent, leading and trailing point, sign"
+           (and (f64= (elem 1 (ptr env (ok-h env "GEMM" (list (s a) (s b) "1" "1" "1" "0" "0" "1e2"))) 0) 600.0)
+                (f64= (elem 1 (ptr env (ok-h env "GEMM" (list (s a) (s b) "1" "1" "1" "0" "0" ".5"))) 0) 3.0)
+                (f64= (elem 1 (ptr env (ok-h env "GEMM" (list (s a) (s b) "1" "1" "1" "0" "0" "5."))) 0) 30.0)
+                (f64= (elem 1 (ptr env (ok-h env "GEMM" (list (s a) (s b) "1" "1" "1" "0" "0" "+2"))) 0) 12.0)
+                (f64= (elem 1 (ptr env (ok-h env "GEMM" (list (s a) (s b) "1" "1" "1" "0" "0" "2.5E-1"))) 0) 1.5)))
+    ;; Scalars are finite decimals only. Operands may still hold infinities
+    ;; and NaNs, as the cases above show, but alpha and beta may not spell
+    ;; one or overflow into one, while underflow to zero stays legal.
+    (check "non-finite and overflowing scalars refuse, underflow is zero"
+           (and (err-is env "GEMM" (list (s a) (s b) "1" "1" "1" "0" "0" "inf") "ERR_INVALID_ARG")
+                (err-is env "GEMM" (list (s a) (s b) "1" "1" "1" "0" "0" "-INF") "ERR_INVALID_ARG")
+                (err-is env "GEMM" (list (s a) (s b) "1" "1" "1" "0" "0" "nan") "ERR_INVALID_ARG")
+                (err-is env "GEMM" (list (s a) (s b) "1" "1" "1" "0" "0" "1e999") "ERR_INVALID_ARG")
+                (err-is env "GEMM" (list (s a) (s b) "1" "1" "1" "0" "0" "1" "-1e999" (s a)) "ERR_INVALID_ARG")
+                (f64= (elem 1 (ptr env (ok-h env "GEMM" (list (s a) (s b) "1" "1" "1" "0" "0" "-1e-999"))) 0) 0.0)))))
+
+;; The dtype-pinned spellings multiply at their declared width.
+(def- test-pinned ((env Env)) -> bool (!io !ffi !dyn)
+  (let* ((a (alloc env 0 (list 13 19) 1)) (b (alloc env 0 (list 19 17) 2)))
+    (check "CPU_GEMM_F32"
+           (out-ok env (ok-h env "CPU_GEMM_F32" (list (s a) (s b) "13" "17" "19" "0" "0"))
+                   (ref-of env 0 a b 0 0 0 0 13 17 19 0 0 1.0 0.0))))
+  (let* ((a (alloc env 1 (list 13 19) 1)) (b (alloc env 1 (list 17 19) 2)))
+    (check "CPU_GEMM_F64 transposed b"
+           (out-ok env (ok-h env "CPU_GEMM_F64" (list (s a) (s b) "13" "17" "19" "0" "1"))
+                   (ref-of env 1 a b 0 0 0 0 13 17 19 0 1 1.0 0.0)))))
+
+;; Hand-written 16-bit encodings, wide accumulation across K, and the
+;; overflow edge. The cancellation case is the load-bearing one: 32 products
+;; sum to 1000.25, which no half format can hold, and the last one subtracts
+;; 1000. Rounding a partial sum to 16 bits would leave exactly zero instead
+;; of the quarter that belongs there.
+(def- test-half ((env Env)) -> bool (!io !ffi !dyn)
+  (let* ((a (alloc-empty env 7 (list 1 2))) (b (alloc-empty env 7 (list 2 1))))
+    (ffi-write-u16 (ptr env a) 0 15872)
+    (ffi-write-u16 (ptr env a) 2 16384)
+    (ffi-write-u16 (ptr env b) 0 17408)
+    (ffi-write-u16 (ptr env b) 2 48128)
+    (check "f16 encodings by hand: 1.5*4 - 2 = 4"
+           (fx= (ffi-read-u16 (ptr env (ok-h env "GEMM" (list (s a) (s b) "1" "1" "2" "0" "0"))) 0) 17408)))
+  (let* ((a (alloc-empty env 8 (list 1 2))) (b (alloc-empty env 8 (list 2 1))))
+    (ffi-write-u16 (ptr env a) 0 16320)
+    (ffi-write-u16 (ptr env a) 2 16384)
+    (ffi-write-u16 (ptr env b) 0 16512)
+    (ffi-write-u16 (ptr env b) 2 49024)
+    (check "bf16 encodings by hand: 1.5*4 - 2 = 4"
+           (fx= (ffi-read-u16 (ptr env (ok-h env "GEMM" (list (s a) (s b) "1" "1" "2" "0" "0"))) 0) 16512)))
+  (half-cancellation env 7)
+  (half-cancellation env 8)
+  (let* ((a (alloc-vals env 7 (list 1 1) (list 300.0))) (b (alloc-vals env 7 (list 1 1) (list 300.0)))
+         (out (ok-h env "GEMM" (list (s a) (s b) "1" "1" "1" "0" "0"))))
+    (check "f16 overflow narrows to infinity only at the end"
+           (fx= (ffi-read-u16 (ptr env out) 0) 31744)))
+  (let* ((a (alloc env 8 (list 3 0) 1)) (b (alloc env 8 (list 0 4) 2)) (c (alloc env 8 (list 3 4) 5)))
+    (check "bf16 K=0 with beta narrows beta*c once"
+           (out-ok env (ok-h env "GEMM" (list (s a) (s b) "3" "4" "0" "0" "0" "1" "-2" (s c)))
+                   (ref-of env 8 a b c 0 0 0 3 4 0 0 0 1.0 -2.0))))
+  (let* ((a (alloc env 7 (list 2 3 40) 1)) (b (alloc env 7 (list 40 5) 2))
+         (out (ok-h env "MATMUL" (list (s a) (s b)))))
+    (check "MATMUL f16 batched"
+           (batches-ok env out 7 a b 0 (list (list 0 0) (list 1 0)) 3 5 40 0 0 1.0 0.0 0)))
+  (let* ((a (alloc env 8 (list 13 40) 1)) (x (alloc env 8 (list 40) 2)) (y (alloc env 8 (list 13) 5))
+         (out (ok-h env "GEMV" (list (s a) (s x) "13" "40" "0" "0.7" "-1.3" (s y)))))
+    (check "GEMV bf16 with alpha and beta"
+           (out-ok env out (ref-of env 8 a x y 0 0 0 13 1 40 0 0 0.7 -1.3)))))
+
+;; One cancellation case, through GEMM, BMM and a pack alike.
+(def- half-cancellation ((env Env) (dt i64)) -> bool (!io !ffi !dyn)
+  (let* ((a (alloc-const env dt (list 1 33) 1.0)) (b (alloc-const env dt (list 33 1) 32.0)))
+    (put-elem dt (ptr env b) 31 8.25)
+    (put-elem dt (ptr env b) 32 -1000.0)
+    (check (cat (dt-name dt) " keeps a quarter through cancellation across K blocks")
+           (and (f64= (elem dt (ptr env (ok-h env "GEMM" (list (s a) (s b) "1" "1" "33" "0" "0"))) 0) 0.25)
+                (f64= (elem dt (ptr env (ok-h env "BMM" (list (s a) (s b) "1" "1" "1" "33" "0" "0"))) 0) 0.25)
+                (f64= (elem dt (ptr env (ok-h env "CPU_GEMM_PACKED"
+                                              (list (s a)
+                                                    (s (ok-h env "CPU_GEMM_PACK" (list (s b) "1" "33" "0")))
+                                                    "1" "1" "33" "0"))) 0) 0.25)))))
+
+;; Enormous dimensions beside a zero one used to run an outer loop 10^15
+;; times, because every size check passed on a product of zero. Each call
+;; here has to come back at once, which the clock states plainly.
+(def- test-empty-huge ((env Env)) -> bool (!io !ffi !dyn)
+  (let* ((h (alloc env 0 (list 1) 1)) (big "1000000000000000") (t0 (sys-time-ns))
+         (p (ok-h env "CPU_GEMM_PACK" (list (s h) big "0" "0")))
+         (p0 (ok-h env "CPU_GEMM_PACK" (list (s h) "0" big "1")))
+         (tr (ok-h env "TRANSPOSE_2D" (list (s h) "0" big)))
+         (tr0 (ok-h env "TRANSPOSE_2D" (list (s h) big "0")))
+         (g (ok-h env "GEMM" (list (s h) (s h) big "0" "0" "0" "0")))
+         (g0 (ok-h env "GEMM" (list (s h) (s h) "0" big "0" "0" "0")))
+         (bat (ok-h env "BMM" (list (s h) (s h) "0" big "2" "0" "0" "0")))
+         (pk (ok-h env "CPU_GEMM_PACKED" (list (s h) (s p) "0" big "0" "0")))
+         (elapsed (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (check "huge empty pack, transpose, GEMM, BMM and packed calls return at once"
+           (and (fx< elapsed 5000)
+                (equal (shape-of env p) (list 16)) (equal (shape-of env p0) (list 16))
+                (= (ffi-read-i64 (ptr env p) 16) 1000000000000000)
+                (equal (shape-of env tr) (list 1000000000000000 0))
+                (equal (shape-of env tr0) (list 0 1000000000000000))
+                (equal (shape-of env g) (list 1000000000000000 0))
+                (equal (shape-of env g0) (list 0 1000000000000000))
+                (equal (shape-of env bat) (list 0 1000000000000000 2))
+                (equal (shape-of env pk) (list 0 1000000000000000))))
+    (check "an empty pack still knows its N and K"
+           (and (err-is env "CPU_GEMM_PACKED" (list (s h) (s p) "0" "2" "0" "0") "SHAPE_MISMATCH")
+                (err-is env "CPU_GEMM_PACKED" (list (s h) (s p0) "0" "0" "3" "0") "SHAPE_MISMATCH")))))
+
+;; Copy a pack into a tensor of another length, header and all.
+(def- pack-copy ((env Env) (p i64) (elems i64)) -> i64 !ffi
+  (let* ((q (alloc-empty env 0 (list elems)))
+         (bytes (rt/tensorslot-nbytes (slot env p)))
+         (want (rt/tensorslot-nbytes (slot env q))))
+    (rt/rt-memcpy (ptr env q) (ptr env p) (if (fx< bytes want) bytes want))
+    q))
+
+;; A pack matches one call exactly, or it doesn't run. N=1 and N=2 share a
+;; panel count, so only the header can tell those packs apart.
+(def- test-pack-header ((env Env)) -> bool (!io !ffi !dyn)
+  (let* ((b1 (alloc env 0 (list 7 1) 2)) (p1 (ok-h env "CPU_GEMM_PACK" (list (s b1) "1" "7" "0")))
+         (a (alloc env 0 (list 3 7) 1)))
+    (check "a pack made for N=1 refuses N=2"
+           (err-is env "CPU_GEMM_PACKED" (list (s a) (s p1) "3" "2" "7" "0") "SHAPE_MISMATCH"))
+    (check "the same pack still serves N=1"
+           (out-ok env (ok-h env "CPU_GEMM_PACKED" (list (s a) (s p1) "3" "1" "7" "0"))
+                   (ref-of env 0 a b1 0 0 0 0 3 1 7 0 0 1.0 0.0)))
+    (let ((elems (rt/tensorslot-numel (slot env p1))))
+      (check "a truncated pack refuses its own header"
+             (err-is env "CPU_GEMM_PACKED" (list (s a) (s (pack-copy env p1 (fx- elems 1))) "3" "1" "7" "0")
+                     "SHAPE_MISMATCH"))
+      (check "a pack with trailing bytes refuses too"
+             (err-is env "CPU_GEMM_PACKED" (list (s a) (s (pack-copy env p1 (fx+ elems 1))) "3" "1" "7" "0")
+                     "SHAPE_MISMATCH")))
+    (check "forged header fields refuse, one at a time"
+           (and (forged-refuses env a p1 0 12345)
+                (forged-refuses env a p1 8 2)
+                (forged-refuses env a p1 16 2)
+                (forged-refuses env a p1 24 8)
+                (forged-refuses env a p1 32 1)
+                (forged-refuses env a p1 40 2)
+                (forged-refuses env a p1 48 9)
+                (forged-refuses env a p1 56 16)))
+    (check "a pack of another dtype refuses an f64 a"
+           (err-is env "CPU_GEMM_PACKED"
+                   (list (s (alloc env 1 (list 3 7) 1)) (s p1) "3" "1" "7" "0") "SHAPE_MISMATCH"))
+    (check "a tensor too short for a header refuses"
+           (err-is env "CPU_GEMM_PACKED" (list (s a) (s (alloc env 0 (list 3) 1)) "3" "1" "7" "0")
+                   "SHAPE_MISMATCH"))))
+
+;; Poke one header field, watch the call refuse, then put the field back.
+(def- forged-refuses ((env Env) (a i64) (p i64) (off i64) (v i64)) -> bool (!ffi !dyn)
+  (let ((was (ffi-read-i64 (ptr env p) off)))
+    (ffi-write-i64 (ptr env p) off v)
+    (let ((refused (err-is env "CPU_GEMM_PACKED" (list (s a) (s p) "3" "1" "7" "0") "SHAPE_MISMATCH")))
+      (ffi-write-i64 (ptr env p) off was)
+      refused)))
+
+;; Every documented error, each with the code a caller can rely on.
+(def- test-errors ((env Env)) -> bool (!io !ffi !dyn)
+  (let* ((a (alloc env 0 (list 3 4) 1)) (b (alloc env 0 (list 4 5) 2)) (c (alloc env 0 (list 3 5) 5))
+         (a64 (alloc env 1 (list 3 4) 1)) (b64 (alloc env 1 (list 4 5) 2))
+         (ai (alloc-empty env 2 (list 3 4))) (short (alloc env 0 (list 3) 1))
+         (huge "1099511627776"))
+    (check "unknown verb" (err-is env "GEMMX" (list) "ERR_UNKNOWN_VERB"))
+    (check "GEMM too few arguments" (err-is env "GEMM" (list (s a) (s b) "3") "ERR_INVALID_ARG"))
+    (check "GEMM alpha and beta without c"
+           (err-is env "GEMM" (list (s a) (s b) "3" "5" "4" "0" "0" "1" "1") "ERR_INVALID_ARG"))
+    (check "GEMM trailing junk"
+           (err-is env "GEMM" (list (s a) (s b) "3" "5" "4" "0" "0" "1" "1" (s c) "x") "ERR_INVALID_ARG"))
+    (check "transpose flag 2" (err-is env "GEMM" (list (s a) (s b) "3" "5" "4" "2" "0") "ERR_INVALID_ARG"))
+    (check "transpose flag true" (err-is env "GEMM" (list (s a) (s b) "3" "5" "4" "0" "true") "ERR_INVALID_ARG"))
+    (check "malformed dimension" (err-is env "GEMM" (list (s a) (s b) "3x" "5" "4" "0" "0") "ERR_INVALID_ARG"))
+    (check "alpha 1x does not parse as one"
+           (err-is env "GEMM" (list (s a) (s b) "3" "5" "4" "0" "0" "1x") "ERR_INVALID_ARG"))
+    (check "alpha x does not parse as zero"
+           (err-is env "GEMM" (list (s a) (s b) "3" "5" "4" "0" "0" "x") "ERR_INVALID_ARG"))
+    (check "other malformed scalars"
+           (and (err-is env "GEMM" (list (s a) (s b) "3" "5" "4" "0" "0" "1e") "ERR_INVALID_ARG")
+                (err-is env "GEMM" (list (s a) (s b) "3" "5" "4" "0" "0" ".") "ERR_INVALID_ARG")
+                (err-is env "GEMM" (list (s a) (s b) "3" "5" "4" "0" "0" "1.2.3") "ERR_INVALID_ARG")
+                (err-is env "GEMM" (list (s a) (s b) "3" "5" "4" "0" "0" "0x10") "ERR_INVALID_ARG")
+                (err-is env "GEMM" (list (s a) (s b) "3" "5" "4" "0" "0" "nanx") "ERR_INVALID_ARG")
+                (err-is env "GEMM" (list (s a) (s b) "3" "5" "4" "0" "0" "") "ERR_INVALID_ARG")
+                (err-is env "GEMM" (list (s a) (s b) "3" "5" "4" "0" "0" "1" "2x" (s c)) "ERR_INVALID_ARG")))
+    (check "nonzero beta without c"
+           (err-is env "GEMM" (list (s a) (s b) "3" "5" "4" "0" "0" "1" "1" "0") "ERR_INVALID_ARG"))
+    (check "negative dimension" (err-is env "GEMM" (list (s a) (s b) "-3" "5" "4" "0" "0") "SHAPE_MISMATCH"))
+    (check "dimension product overflow"
+           (err-is env "GEMM" (list (s a) (s b) huge "5" huge "0" "0") "SHAPE_MISMATCH"))
+    (check "output size overflow"
+           (err-is env "GEMM" (list (s a) (s b) huge huge "0" "0" "0") "SHAPE_MISMATCH"))
+    (check "a too small" (err-is env "GEMM" (list (s short) (s b) "3" "5" "4" "0" "0") "SHAPE_MISMATCH"))
+    (check "b too small" (err-is env "GEMM" (list (s a) (s short) "3" "5" "4" "0" "0") "SHAPE_MISMATCH"))
+    (check "c too small"
+           (err-is env "GEMM" (list (s a) (s b) "3" "5" "4" "0" "0" "1" "1" (s short)) "SHAPE_MISMATCH"))
+    (check "missing a" (err-is env "GEMM" (list "9999" (s b) "3" "5" "4" "0" "0") "ERR_NOT_FOUND"))
+    (check "missing b" (err-is env "GEMM" (list (s a) "9999" "3" "5" "4" "0" "0") "ERR_NOT_FOUND"))
+    (check "missing c"
+           (err-is env "GEMM" (list (s a) (s b) "3" "5" "4" "0" "0" "1" "1" "9999") "ERR_NOT_FOUND"))
+    (check "mixed dtypes" (err-is env "GEMM" (list (s a) (s b64) "3" "5" "4" "0" "0") "BAD_DTYPE"))
+    (check "integer operands" (err-is env "GEMM" (list (s ai) (s ai) "3" "3" "4" "0" "0") "BAD_DTYPE"))
+    (check "CPU_GEMM_F32 refuses f64" (err-is env "CPU_GEMM_F32" (list (s a64) (s b64) "3" "5" "4" "0" "0") "BAD_DTYPE"))
+    (check "CPU_GEMM_F64 refuses f32" (err-is env "CPU_GEMM_F64" (list (s a) (s b) "3" "5" "4" "0" "0") "BAD_DTYPE"))
+    (check "c dtype mismatch"
+           (err-is env "GEMM" (list (s a) (s b) "3" "5" "4" "0" "0" "1" "1" (s (alloc env 1 (list 3 5) 5))) "BAD_DTYPE"))
+    (check "BMM batch too large for the buffers"
+           (err-is env "BMM" (list (s a) (s b) "4" "3" "5" "4" "0" "0") "SHAPE_MISMATCH"))
+    (check "BMM batch overflow" (err-is env "BMM" (list (s a) (s b) huge huge "5" "4" "0" "0") "SHAPE_MISMATCH"))
+    (check "BMM auto needs 3D or 4D"
+           (err-is env "BMM" (list (s a) (s b) "auto" "3" "5" "4" "0" "0") "SHAPE_MISMATCH"))
+    (let ((x (alloc env 0 (list 2 3 4) 1)) (y (alloc env 0 (list 3 4 5) 2)) (z (alloc env 0 (list 2 9 4) 1)))
+      (check "BMM auto batches do not broadcast"
+             (err-is env "BMM" (list (s x) (s y) "auto" "3" "5" "4" "0" "0") "SHAPE_MISMATCH"))
+      (check "BMM auto trailing shape disagrees with the dimensions"
+             (err-is env "BMM" (list (s z) (s y) "auto" "3" "5" "4" "0" "0") "SHAPE_MISMATCH"))
+      (check "MATMUL batches do not broadcast" (err-is env "MATMUL" (list (s x) (s y)) "SHAPE_MISMATCH")))
+    (check "MATMUL scalar operand"
+           (err-is env "MATMUL" (list (s (alloc env 0 (list) 1)) (s b)) "SHAPE_MISMATCH"))
+    (check "MATMUL inner dimensions differ"
+           (err-is env "MATMUL" (list (s a) (s (alloc env 0 (list 9 5) 2))) "SHAPE_MISMATCH"))
+    (check "MATMUL c must have the output shape, not just the size"
+           (err-is env "MATMUL" (list (s a) (s b) "1" "1" (s (alloc env 0 (list 15) 5))) "SHAPE_MISMATCH"))
+    (check "MATMUL missing operand" (err-is env "MATMUL" (list (s a) "9999") "ERR_NOT_FOUND"))
+    (check "huge matrices under a zero batch still overflow"
+           (err-is env "MATMUL" (list (s (alloc-empty env 0 (list 0 1099511627776 1099511627776)))
+                                      (s (alloc-empty env 0 (list 0 1099511627776 5)))) "SHAPE_MISMATCH"))
+    (check "GEMV x too small" (err-is env "GEMV" (list (s a) (s short) "3" "4" "0") "SHAPE_MISMATCH"))
+    (check "GEMV bad flag" (err-is env "GEMV" (list (s a) (s b) "3" "4" "-1") "ERR_INVALID_ARG"))
+    (check "pack source too small" (err-is env "CPU_GEMM_PACK" (list (s short) "5" "4" "0") "SHAPE_MISMATCH"))
+    (check "pack extra argument" (err-is env "CPU_GEMM_PACK" (list (s b) "5" "4" "0" "1") "ERR_INVALID_ARG"))
+    (check "pack integer tensor" (err-is env "CPU_GEMM_PACK" (list (s ai) "4" "3" "0") "BAD_DTYPE"))
+    (check "packed verb refuses an unpacked tensor"
+           (err-is env "CPU_GEMM_PACKED" (list (s a) (s b) "3" "5" "4" "0") "SHAPE_MISMATCH"))
+    (let ((p (ok-h env "CPU_GEMM_PACK" (list (s b) "5" "4" "0"))))
+      (check "packed K disagrees with the pack"
+             (err-is env "CPU_GEMM_PACKED" (list (s a) (s p) "3" "5" "9" "0") "SHAPE_MISMATCH"))
+      (check "packed N disagrees with the pack"
+             (err-is env "CPU_GEMM_PACKED" (list (s a) (s p) "3" "40" "4" "0") "SHAPE_MISMATCH"))
+      (check "packed a too small"
+             (err-is env "CPU_GEMM_PACKED" (list (s short) (s p) "3" "5" "4" "0") "SHAPE_MISMATCH")))
+    (check "GEMM f16 by bf16" (err-is env "GEMM" (list (s (alloc env 7 (list 3 4) 1)) (s (alloc env 8 (list 4 5) 2)) "3" "5" "4" "0" "0") "BAD_DTYPE"))
+    (check "BMM integer operands" (err-is env "BMM" (list (s ai) (s ai) "1" "3" "3" "4" "0" "0") "BAD_DTYPE"))
+    (check "BMM half c of another dtype"
+           (err-is env "BMM" (list (s (alloc env 7 (list 3 4) 1)) (s (alloc env 7 (list 4 5) 2)) "1" "3" "5" "4" "0" "0" "1" "1" (s c)) "BAD_DTYPE"))
+    (check "CPU_GEMM_F32 refuses f16" (err-is env "CPU_GEMM_F32" (list (s (alloc env 7 (list 3 4) 1)) (s (alloc env 7 (list 4 5) 2)) "3" "5" "4" "0" "0") "BAD_DTYPE"))
+    (check "negative BMM dimension" (err-is env "BMM" (list (s a) (s b) "1" "-3" "5" "4" "0" "0") "SHAPE_MISMATCH"))
+    (check "pack panel overflow" (err-is env "CPU_GEMM_PACK" (list (s b) "1" "1152921504606846975" "0") "SHAPE_MISMATCH"))
+    (check "transpose byte overflow" (err-is env "TRANSPOSE_2D" (list (s a) "1152921504606846975" "1") "SHAPE_MISMATCH"))
+    (check "transpose needs a 2D shape without dimensions"
+           (err-is env "TRANSPOSE_2D" (list (s (alloc env 0 (list 2 3 4) 1))) "SHAPE_MISMATCH"))
+    (check "transpose buffer too small" (err-is env "TRANSPOSE_2D" (list (s short) "5" "7") "SHAPE_MISMATCH"))
+    (check "transpose negative dimension" (err-is env "TRANSPOSE_2D" (list (s a) "-1" "4") "SHAPE_MISMATCH"))
+    (check "transpose overflow" (err-is env "TRANSPOSE_2D" (list (s a) huge huge) "SHAPE_MISMATCH"))
+    (check "transpose missing tensor" (err-is env "TRANSPOSE_2D" (list "9999") "ERR_NOT_FOUND"))
+    (check "transpose one dimension only" (err-is env "TRANSPOSE_2D" (list (s a) "3") "ERR_INVALID_ARG"))))
+
+;; Fresh borrowed tensor handle over the given storage, which may be null
+;; when the shape holds nothing.
+(def- alloc-borrowed ((env Env) (dt i64) (shape (list i64)) (p i64)) -> i64 !ffi
+  (rt/tensorslot-handle (cdr (rt/rt-tensor-alloc-borrowed! (env-st env) dt shape p))))
+
+;; Byte equality between two tensors, so packed and unpacked results have to
+;; agree on every bit rather than merely on every value.
+(def- same-bytes ((p i64) (q i64) (i i64) (n i64)) -> bool !ffi
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (ffi-read-u8 p i) (ffi-read-u8 q i))) nil)
+    (t (same-bytes p q (fx+ i 1) n))))
+
+;; A borrowed empty tensor carries a null pointer, because its importer had
+;; no storage to lend. It still has to behave exactly as an owned empty
+;; tensor does, in the packed verbs as well as the plain ones.
+(def- test-borrowed-empty ((env Env)) -> bool (!io !ffi !dyn)
+  (let* ((a (alloc-borrowed env 0 (list 1 0) 0))
+         (b (alloc-borrowed env 0 (list 0 1) 0))
+         (out (ok-h env "GEMM" (list (s a) (s b) "1" "1" "0" "0" "0")))
+         (owned (ok-h env "GEMM" (list (s (alloc env 0 (list 1 0) 1))
+                                       (s (alloc env 0 (list 0 1) 2)) "1" "1" "0" "0" "0"))))
+    (check "borrowed empty K=0 gives [[0.0]], as owned tensors do"
+           (and (= (ptr env a) 0) (= (ptr env b) 0)
+                (equal (shape-of env out) (list 1 1))
+                (fx= (ffi-read-u32 (ptr env out) 0) 0)
+                (same-bytes (ptr env out) (ptr env owned) 0 4)))
+    (let ((p (ok-h env "CPU_GEMM_PACK" (list (s b) "1" "0" "0"))))
+      (check "a pack of a borrowed empty tensor is its header alone"
+             (equal (shape-of env p) (list 16)))
+      (check "borrowed empty packed K=0 gives [[0.0]]"
+             (let ((o (ok-h env "CPU_GEMM_PACKED" (list (s a) (s p) "1" "1" "0" "0"))))
+               (and (equal (shape-of env o) (list 1 1)) (fx= (ffi-read-u32 (ptr env o) 0) 0))))))
+  (let* ((a (alloc-borrowed env 7 (list 3 0) 0))
+         (b (alloc-borrowed env 7 (list 0 4) 0))
+         (c (alloc env 7 (list 3 4) 5)))
+    (check "borrowed empty f16 K=0 with beta gives beta*c"
+           (out-ok env (ok-h env "GEMM" (list (s a) (s b) "3" "4" "0" "0" "0" "1" "-2" (s c)))
+                   (ref-of env 7 a b c 0 0 0 3 4 0 0 0 1.0 -2.0)))
+    (check "borrowed empty MATMUL K=0 gives zeros"
+           (let ((o (ok-h env "MATMUL" (list (s a) (s b)))))
+             (and (equal (shape-of env o) (list 3 4))
+                  (out-ok env o (ref-of env 7 a b 0 0 0 0 3 4 0 0 0 1.0 0.0)))))
+    (check "borrowed empty GEMV gives zeros"
+           (let ((o (ok-h env "GEMV" (list (s a) (s (alloc-borrowed env 7 (list 0) 0)) "3" "0" "0"))))
+             (and (equal (shape-of env o) (list 3)) (fx= (ffi-read-u16 (ptr env o) 0) 0))))))
+
+;; Alpha and beta have to be finite at the precision they will actually run
+;; at. 1e39 fits binary64 easily, so only a check after the binary32 rounding
+;; can catch it, while a large value that does fit must still be accepted.
+(def- scalar-overflow-case ((env Env) (dt i64)) -> bool (!io !ffi !dyn)
+  (let* ((a (alloc-vals env dt (list 1 1) (list 2.0)))
+         (b (alloc-vals env dt (list 1 1) (list 3.0)))
+         (c (alloc-vals env dt (list 1 1) (list 1.0)))
+         (tag (dt-name dt)))
+    (check (cat tag " alpha past binary32 refuses, both signs")
+           (and (err-is env "GEMM" (list (s a) (s b) "1" "1" "1" "0" "0" "1e39") "ERR_INVALID_ARG")
+                (err-is env "GEMM" (list (s a) (s b) "1" "1" "1" "0" "0" "-1e39") "ERR_INVALID_ARG")
+                (err-is env "GEMM" (list (s a) (s b) "1" "1" "1" "0" "0" "3.5e38") "ERR_INVALID_ARG")))
+    (check (cat tag " beta past binary32 refuses, both signs")
+           (and (err-is env "GEMM" (list (s a) (s b) "1" "1" "1" "0" "0" "1" "1e39" (s c))
+                        "ERR_INVALID_ARG")
+                (err-is env "GEMM" (list (s a) (s b) "1" "1" "1" "0" "0" "1" "-1e39" (s c))
+                        "ERR_INVALID_ARG")))
+    (check (cat tag " a large scalar that fits binary32 still runs")
+           (fx> (ok-h env "GEMM" (list (s a) (s b) "1" "1" "1" "0" "0" "3e38")) 0))
+    (check (cat tag " a packed call refuses the same alpha")
+           (err-is env "CPU_GEMM_PACKED"
+                   (list (s a) (s (ok-h env "CPU_GEMM_PACK" (list (s b) "1" "1" "0")))
+                         "1" "1" "1" "0" "1e39")
+                   "ERR_INVALID_ARG"))))
+
+;; Scalar overflow at every storage dtype, with f64 keeping its wider range.
+(def- test-scalar-overflow ((env Env)) -> bool (!io !ffi !dyn)
+  (scalar-overflow-case env 0)
+  (scalar-overflow-case env 7)
+  (scalar-overflow-case env 8)
+  (let* ((a (alloc-vals env 1 (list 1 1) (list 2.0)))
+         (b (alloc-vals env 1 (list 1 1) (list 3.0))))
+    (check "f64 alpha 1e39 is finite where it runs"
+           (f64= (elem 1 (ptr env (ok-h env "GEMM" (list (s a) (s b) "1" "1" "1" "0" "0" "1e39"))) 0)
+                 6.0e39))))
+
+;; Packed products past one cache block, with a partial panel and a partial
+;; row block at the end of both axes. A tail overread has somewhere real to
+;; land here, so a memory checker can see it rather than a value check having
+;; to get lucky, and the byte comparison pins packed and unpacked together.
+(def- test-packed-tail ((env Env)) -> bool (!io !ffi !dyn)
+  (packed-case env 0 37 67 41 0 0)
+  (packed-case env 0 37 67 41 1 1)
+  (packed-case env 7 35 65 33 0 1)
+  (packed-case env 8 35 129 17 0 0)
+  (packed-case env 1 19 67 23 0 0)
+  ;; Past the 128-lane cache block on both axes. 133 rows give the second
+  ;; row block a full panel, rows 128 to 131, and a one-row tail panel,
+  ;; while 131 columns end the second column block in a three-column panel,
+  ;; so a block loop that stopped after the first block (or clipped its
+  ;; tail) has nowhere to hide. K stays small because the reference is
+  ;; naive. Unpacked f64 shares the panel path, so it gets the same shape.
+  (packed-case env 0 133 131 7 0 0)
+  (gemm-case env 1 133 131 7 0 0)
+  (let* ((a (alloc env 0 (list 37 41) 1)) (b (alloc env 0 (list 41 67) 2))
+         (p (ok-h env "CPU_GEMM_PACK" (list (s b) "67" "41" "0")))
+         (packed (ok-h env "CPU_GEMM_PACKED" (list (s a) (s p) "37" "67" "41" "0")))
+         (plain (ok-h env "GEMM" (list (s a) (s b) "37" "67" "41" "0" "0"))))
+    (check "packed and unpacked agree byte for byte past 64 columns"
+           (same-bytes (ptr env packed) (ptr env plain) 0
+                       (rt/tensorslot-nbytes (slot env plain)))))
+  (let* ((a (alloc env 7 (list 35 33) 1)) (b (alloc env 7 (list 33 65) 2))
+         (p (ok-h env "CPU_GEMM_PACK" (list (s b) "65" "33" "0")))
+         (packed (ok-h env "CPU_GEMM_PACKED" (list (s a) (s p) "35" "65" "33" "0")))
+         (plain (ok-h env "GEMM" (list (s a) (s b) "35" "65" "33" "0" "0"))))
+    (check "f16 packed and unpacked agree byte for byte"
+           (same-bytes (ptr env packed) (ptr env plain) 0
+                       (rt/tensorslot-nbytes (slot env plain))))))
+
+;; A poisoned session refuses every GEMM verb at dispatch. The exact
+;; SHUTDOWN is the one exception, and it is unknown in this registry rather
+;; than poisoned, which is how the test tells the two gates apart.
+(def- test-poisoned ((env Env)) -> bool (!io !ffi !dyn)
+  (let* ((st (rt/rt-state-new 1))
+         (bad (make-env st (env-reg env)))
+         (a (alloc-vals bad 0 (list 1 1) (list 2.0)))
+         (b (alloc-vals bad 0 (list 1 1) (list 3.0))))
+    (rt/rt-set-poisoned! st)
+    (let ((ok (and (err-is bad "GEMM" (list (s a) (s b) "1" "1" "1" "0" "0")
+                           "ERR_SESSION_POISONED")
+                   (err-is bad "TRANSPOSE_2D" (list (s a)) "ERR_SESSION_POISONED")
+                   (err-is bad "SHUTDOWN" (list) "ERR_UNKNOWN_VERB"))))
+      (rt/rt-state-destroy! st)
+      (check "a poisoned session refuses GEMM verbs, SHUTDOWN excepted" ok))))
+
+;; True when a name appears in the registry listing.
+(def- listed ((names (list str)) (name str)) -> bool
+  (cond ((null names) nil) ((equal (car names) name) t) (t (listed (cdr names) name))))
+
+;; Registration adds exactly the nine GEMM verbs.
+(def- test-registry ((env Env)) -> bool (!io !ffi !dyn)
+  (let ((names (rt/verb-names (env-reg env))))
+    (check "the registry holds all nine GEMM verbs"
+           (and (fx= (length names) 9)
+                (listed names "MATMUL") (listed names "GEMM") (listed names "BMM")
+                (listed names "GEMV") (listed names "CPU_GEMM_F32") (listed names "CPU_GEMM_F64")
+                (listed names "CPU_GEMM_PACK") (listed names "CPU_GEMM_PACKED")
+                (listed names "TRANSPOSE_2D")))))
+
+;; Entry point: register the verbs once, then run every group against them.
+(def main () -> i64 (!io !ffi !dyn)
+  (let* ((st (rt/rt-state-new 1))
+         (env (make-env st (gemm/register-gemm-verbs! (rt/verb-registry-new)))))
+    (print "=== CPU GEMM verbs against a naive reference ===")
+    (test-registry env)
+    (gemm-shapes env 0 (list (list 13 17 19) (list 1 33 7) (list 64 64 64)))
+    (gemm-shapes env 1 (list (list 13 17 19) (list 1 33 7) (list 64 64 64)))
+    (gemm-case env 0 33 1 65 0 0)
+    (gemm-case env 0 31 63 33 1 1)
+    (gemm-case env 1 65 31 33 0 1)
+    (gemm-shapes env 7 (list (list 13 17 19) (list 1 33 7) (list 64 64 64)))
+    (gemm-shapes env 8 (list (list 13 17 19) (list 1 33 7) (list 64 64 64)))
+    (test-scaling env 0)
+    (test-scaling env 1)
+    (test-scaling env 7)
+    (test-scaling env 8)
+    (test-half env)
+    (test-empty-huge env)
+    (test-pack-header env)
+    (test-edges env)
+    (test-bmm env)
+    (test-matmul env)
+    (test-gemv env)
+    (test-pinned env)
+    (test-packed env)
+    (test-transpose env)
+    (test-specials env)
+    (test-errors env)
+    (test-borrowed-empty env)
+    (test-scalar-overflow env)
+    (test-packed-tail env)
+    (test-poisoned env)
+    (rt/rt-state-destroy! st)
+    (print "[PASS] TEST_CPU_GEMM_OK ALL_TESTS_PASSED")
+    0))

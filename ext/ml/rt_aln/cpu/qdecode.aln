@@ -1,0 +1,989 @@
+;;; Portable CPU quantized weights and greedy decode. Arguments are tensor
+;;; handles unless noted, and fmt is q8_0, q4_0 or q4_g32 (the ggml_ spellings
+;;; and upper case are accepted too):
+;;;   QUANTIZE fmt weights[N,K] -> u8 raw blocks, shaped [N, blocks * block bytes].
+;;;   DEQUANT fmt raw k -> f32[N,K]. K is explicit because a partial last block
+;;;     does not reveal it, and every stored scale must be finite.
+;;;   PACK fmt raw k -> a self-describing u8 CPU pack of the same weights.
+;;;   PACK_FILE fmt path offset n k -> that pack, read from raw blocks stored
+;;;     at a byte offset in a regular file. io.path_guard confines the path to
+;;;     /tmp, $TMPDIR or $ALIEN_ML_PATH_ROOTS and pins the inode before any
+;;;     read, so traversal, symlinks, FIFOs and system files never open. The
+;;;     frozen runtime state carries no session directory, so a relative path
+;;;     has nothing to resolve against and fails closed.
+;;;   QGEMM a[M,K] pack -> f32[M,N], the activations times the transposed pack.
+;;;   GREEDY_STEP emb lm kv token pos -> the next token, appending pos to kv.
+;;;   GREEDY_LOOP emb lm kv token pos steps n-stop stop... -> a list holding
+;;;     the status (0 when the steps ran out, 1 on a stop token), the count
+;;;     and the tokens. A stop token itself is included in the result.
+;;;
+;;; A block always covers 32 values, with zero padding in a partial tail. Q8_0
+;;; uses the familiar 34 bytes: a little-endian f16 scale and 32 signed bytes,
+;;; scaled by the block maximum over 127. Both int4 formats use 18 bytes, the
+;;; scale and 16 biased nibbles. Q4_0 keeps the ggml signed scale (the element
+;;; with the largest magnitude over -8, so codes run from -8 to 7) and splits
+;;; each byte between the two halves of the block. Q4_G32 is symmetric over
+;;; -7 to 7 with an f16 scale per group of 32, and it pairs adjacent values.
+;;; Quantization rounds to nearest, ties to even, against the stored f16
+;;; scale. A block whose scale overflows f16 is an error, while one tiny
+;;; enough to underflow becomes an exact zero block. The ggml_q8_0 spelling
+;;; names the same stored format rather than the exact codes ggml and the
+;;; legacy QD_QUANTIZE emit, whose roundf breaks half-code ties away from
+;;; zero against a reciprocal scale while QDECODE_QUANTIZE rounds ties to
+;;; even against the stored f16 scale, so a value landing exactly on a tie
+;;; can differ by one code here.
+;;;
+;;; Packs are opaque, but the layout matters to the kernels: a 32-byte header,
+;;; then 16-row panels in which each block keeps its 16 f16 scales together
+;;; before the still-compressed weights. Packing validates every scale,
+;;; and every verb that consumes a pack validates them again alongside the header and the extent, because a
+;;; caller can forge or poke at a u8 tensor in between. QGEMM accumulates in
+;;; binary64 and narrows to f32 only when it stores a result, so a large
+;;; activation times a code cannot overflow before a small scale applies.
+;;; Greedy decode is a single causal attention layer over a quantized embedding and language
+;;; head, with kv shaped [2, heads, capacity, head_dim] in f32. That keeps the
+;;; verb honest without a plan format: the embedding is the query, key and
+;;; value, attention reads every position up to the current one, and the head
+;;; produces the logits. Each step snapshots the KV slot before appending, so
+;;; a non-finite logit restores the slot exactly instead of leaving debris.
+;;; The cache itself has to be storage the runtime owns, and it may not share
+;;; a single byte with either weight pack. A borrowed cache can point straight
+;;; at a pack, and so can a borrowed pack point at an owned cache, so the
+;;; model check refuses both before a step writes anything at all.
+
+(module cpu.qdecode
+  (import cpu.rt_iface :as rt)
+  (import f32_math :as math)
+  (import macros :as m)
+  (import io.path_guard :as pg)
+  (import str :as s)
+  (export register-qdecode-verbs! f32-bits-to-f16 f16-to-f32-bits)
+
+  ;; Reading one checked byte range from a descriptor io.path_guard pinned is
+  ;; the only operating-system boundary here. No verb opens a path itself.
+  (extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+  (extern-c c-lseek "lseek" ((fd i32) (off i64) (whence i32)) -> i64)
+  (extern-c c-pread "pread" ((fd i32) (buf c-ptr) (cnt u64) (off i64)) -> i64)
+  (extern-c c-close "close" ((fd i32)) -> i32)
+  (extern-c c-errno "__errno_location" () -> c-ptr)
+
+  ;; Format tags stored in a pack header. They are also the dispatch key below.
+  (def- fmt-q8 () -> i64 1)
+  (def- fmt-q4 () -> i64 2)
+  (def- fmt-g32 () -> i64 3)
+
+  ;; Narrow binary32 to f16 with one round-to-nearest-even step. NaNs keep
+  ;; their sign and surviving payload and come out quiet.
+  (def f32-bits-to-f16 ((bits i64)) -> i64
+    (ensures (and (fx>= result 0) (fx<= result 65535)))
+    (let* ((word (fxand bits 4294967295))
+           (sign (fxshl (fxshr word 31) 15))
+           (exp (fxand (fxshr word 23) 255))
+           (frac (fxand word 8388607))
+           (e (fx- exp 112)))
+      (cond
+        ((fx= exp 255) (fx+ sign (if (fx= frac 0) 31744 (fxor 32256 (fxshr frac 13)))))
+        ((fx= exp 0) sign)
+        ((fx>= e 31) (fx+ sign 31744))
+        ;; Subnormal or zero: restore the implicit bit, then round the wide
+        ;; mantissa down in one step so ties are judged on the true value.
+        ((fx<= e 0) (fx+ sign (rne-shr (fx+ frac 8388608) (fx- 14 e))))
+        (t (let* ((body (fx+ (fxshl e 10) (fxshr frac 13)))
+                  (rem (fxand frac 8191)))
+             (fx+ sign (if (or (fx> rem 4096) (and (fx= rem 4096) (fx= (fxand body 1) 1)))
+                         (fx+ body 1) body)))))))
+
+  ;; Shift right with round-to-nearest-even. A shift past the mantissa is zero,
+  ;; which is also the correctly rounded answer for the values that reach here.
+  (def- rne-shr ((x i64) (s i64)) -> i64
+    (if (fx>= s 25) 0
+      (let* ((base (fxshr x s))
+             (rem (fxand x (fx- (fxshl 1 s) 1)))
+             (half (fxshl 1 (fx- s 1))))
+        (if (or (fx> rem half) (and (fx= rem half) (fx= (fxand base 1) 1)))
+          (fx+ base 1) base))))
+
+  ;; Normalize an f16 subnormal mantissa, returning its exponent and fraction.
+  (def- f16-normalize ((frac i64) (e i64)) -> (pair i64 i64)
+    (if (fx>= frac 1024)
+      (cons e (fxand frac 1023))
+      (f16-normalize (fxshl frac 1) (fx- e 1))))
+
+  ;; Widening is exact for every encoding, including signaling NaNs, because
+  ;; the conversion only moves bits.
+  (def f16-to-f32-bits ((bits i64)) -> i64
+    (ensures (and (fx>= result 0) (fx<= result 4294967295)))
+    (let* ((h (fxand bits 65535))
+           (sign (fxshl (fxshr h 15) 31))
+           (exp (fxand (fxshr h 10) 31))
+           (frac (fxand h 1023)))
+      (cond
+        ((fx= exp 31) (fx+ sign (fx+ 2139095040 (fxshl frac 13))))
+        ((fx> exp 0) (fx+ sign (fx+ (fxshl (fx+ exp 112) 23) (fxshl frac 13))))
+        ((fx= frac 0) sign)
+        (t (let ((nf (f16-normalize frac 113)))
+             (fx+ sign (fx+ (fxshl (car nf) 23) (fxshl (cdr nf) 13))))))))
+
+  ;; True when an f16 encoding is an infinity or a NaN.
+  (def- f16-nonfinite? ((h i64)) -> bool
+    (fx= (fxand h 31744) 31744))
+
+  ;; True when a binary32 value carried in an f64 is finite. Checking the
+  ;; bits avoids any surprise from NaN comparisons.
+  (def- f32-finite? ((x f64)) -> bool
+    (fx< (fxand (f64->f32-bits x) 2139095040) 2139095040))
+
+  ;; Absolute value, which leaves a NaN a NaN.
+  (def- fabs ((x f64)) -> f64
+    (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Round to binary32 after each operation, as the stored tensors would.
+  (defmacro r32 (x) `(f32-round ,x))
+
+  ;; One binary32 multiply-add with both roundings kept and no contraction.
+  (defmacro mac32 (acc x y) `(r32 (f64+ ,acc (r32 (f64* ,x ,y)))))
+
+  ;; Bounded dimensions keep every product below well inside fixnum range.
+  ;; Two to the 52nd bytes is far past any tensor the runtime could allocate.
+  ;; Every size from the wire or a forged header goes through checked-mul or
+  ;; checked-add first. The multiplications left in the kernels only build
+  ;; offsets inside a total those checks already bounded, or inside a tensor
+  ;; the runtime allocated, so none of them can wrap 61-bit fixnums.
+  (def- size-limit () -> i64 4503599627370496)
+
+  ;; Multiply two sizes, or return -1 for a negative input or an overflow.
+  (def- checked-mul ((a i64) (b i64)) -> i64
+    (cond
+      ((or (fx< a 0) (fx< b 0)) -1)
+      ((or (fx= a 0) (fx= b 0)) 0)
+      ((fx> b (fx/ (size-limit) a)) -1)
+      (t (fx* a b))))
+
+  ;; Add two sizes under the same rule, so a -1 propagates through a chain.
+  (def- checked-add ((a i64) (b i64)) -> i64
+    (if (or (fx< a 0) (fx< b 0) (fx> b (fx- (size-limit) a))) -1 (fx+ a b)))
+
+  ;; Ceiling division for positive sizes, used for blocks and panels. The
+  ;; quotient-and-remainder spelling also works at the very top of the
+  ;; fixnum range, where adding b-1 first would wrap.
+  (def- ceil-div ((a i64) (b i64)) -> i64
+    (fx+ (fx/ a b) (if (fx= (fxmod a b) 0) 0 1)))
+
+  ;; Pick a tile or block end without rounding up a dimension.
+  (def- imin ((a i64) (b i64)) -> i64
+    (if (fx< a b) a b))
+
+  ;; Clamp a quantized code to the range its format can store.
+  (def- iclamp ((x i64) (lo i64) (hi i64)) -> i64
+    (cond ((fx< x lo) lo) ((fx> x hi) hi) (t x)))
+
+  ;; Refuse unsupported runtime states and stray arguments before reading memory.
+  ;; Dispatch already returns ERR_SESSION_POISONED for every verb except the
+  ;; exact SHUTDOWN, so this gate is defense in depth with that same code.
+  (defmacro cpu-call (st arity-ok &rest body)
+    `(cond
+       ((rt/rt-poisoned? ,st) (rt/err-val "ERR_SESSION_POISONED" "runtime state is poisoned"))
+       ((rt/rt-is-cuda ,st) (rt/err-val "ERR_NO_CUDA" "qdecode verb requires a CPU runtime"))
+       ((not ,arity-ok) (rt/err-val "ERR_INVALID_ARG" "wrong number of qdecode verb arguments"))
+       (t ,@body)))
+
+  ;; Parse the format name once at the boundary.
+  (def- fmt-arg ((args (list str))) -> (pair sym any)
+    (m/let-ok ((s (rt/arg-str args 0 "fmt")))
+      (cond
+        ((or (equal s "q8_0") (equal s "Q8_0") (equal s "ggml_q8_0")) (rt/ok-val (fmt-q8)))
+        ((or (equal s "q4_0") (equal s "Q4_0") (equal s "ggml_q4_0")) (rt/ok-val (fmt-q4)))
+        ((or (equal s "q4_g32") (equal s "Q4_G32")) (rt/ok-val (fmt-g32)))
+        (t (rt/err-val "ERR_INVALID_ARG" (cat "unknown quantized format: " s))))))
+
+  ;; Check storage before taking any raw pointer from a protocol argument.
+  (def- host-arg ((st rt/RtState) (args (list str)) (i i64) (name str)) -> (pair sym any) !ffi
+    (m/let-ok ((x (rt/arg-tensor st args i name)))
+      (cond
+        ((rt/tensorslot-is-cuda x) (rt/err-val "ERR_NO_CUDA" (cat name " must be on the CPU")))
+        ((fx= (rt/tensorslot-host-ptr x) 0) (rt/err-val "ERR_INVALID_ARG" (cat name " has no host storage")))
+        (t (rt/ok-val x)))))
+
+  ;; Validate the dtype at the boundary, before the kernels see the tensor.
+  (def- tensor-arg ((st rt/RtState) (args (list str)) (i i64) (name str) (dtype i64))
+      -> (pair sym any) !ffi
+    (m/let-ok ((x (host-arg st args i name)))
+      (if (fx= (rt/tensorslot-dtype x) dtype)
+        (rt/ok-val x)
+        (rt/err-val "ERR_DTYPE" (cat name " must have dtype " (rt/dtype-to-str dtype))))))
+
+  ;; Read a dimension argument that has to be at least one.
+  (def- dim-arg ((args (list str)) (i i64) (name str)) -> (pair sym any)
+    (m/let-ok ((v (rt/arg-i64 args i name)))
+      (if (fx>= v 1)
+        (rt/ok-val v)
+        (rt/err-val "ERR_SHAPE" (cat name " must be at least 1")))))
+
+  ;; Bytes in one raw block, scale included.
+  (def- block-bytes ((fmt i64)) -> i64
+    (if (fx= fmt (fmt-q8)) 34 18))
+
+  ;; Compressed weight bytes in one block, which is what a pack copies per row.
+  (def- weight-bytes ((fmt i64)) -> i64
+    (if (fx= fmt (fmt-q8)) 32 16))
+
+  ;; Blocks along K, counting a partial tail.
+  (def- nblocks ((k i64)) -> i64
+    (ceil-div k 32))
+
+  ;; Read a little-endian f16 scale, whatever the host byte order happens to be.
+  (def- load-f16 ((p i64)) -> i64 !ffi
+    (fx+ (ffi-read-u8 p 0) (fxshl (ffi-read-u8 p 1) 8)))
+
+  ;; Store a scale in the same byte order the raw formats promise.
+  (def- store-f16! ((p i64) (h i64)) -> i64 !ffi
+    (ffi-write-u8 p 0 (fxand h 255))
+    (ffi-write-u8 p 1 (fxand (fxshr h 8) 255))
+    0)
+
+  ;; Widen a stored scale for arithmetic.
+  (def- scale-of ((p i64)) -> f64 !ffi
+    (f32-bits->f64 (f16-to-f32-bits (load-f16 p))))
+
+  ;; Round a bounded quotient to the nearest integer, ties to even. Working
+  ;; from the floor keeps negative ties on the same rule as positive ones.
+  (def- rne-int ((x f64)) -> i64
+    (let* ((fl (f64-floor x))
+           (i (f64->int fl))
+           (frac (f64- x fl)))
+      (if (or (f64> frac 0.5) (and (f64= frac 0.5) (fx= (fxand i 1) 1)))
+        (fx+ i 1) i)))
+
+  ;; Largest magnitude in the live part of a block, or -1 when a value is not
+  ;; finite. A magnitude is never negative, so the sentinel can't collide.
+  (def- block-amax ((x i64) (j i64) (live i64) (best f64)) -> f64 !ffi
+    (if (fx>= j live) best
+      (let ((v (ffi-read-f32 x (fx* j 4))))
+        (if (not (f32-finite? v)) -1.0
+          (block-amax x (fx+ j 1) live (if (f64> (fabs v) best) (fabs v) best))))))
+
+  ;; The first element with the largest magnitude, sign included. Q4_0 needs
+  ;; it because its scale is signed.
+  (def- block-peak ((x i64) (j i64) (live i64) (best f64)) -> f64 !ffi
+    (if (fx>= j live) best
+      (let ((v (ffi-read-f32 x (fx* j 4))))
+        (block-peak x (fx+ j 1) live (if (f64> (fabs v) (fabs best)) v best)))))
+
+  ;; The binary32 scale a format wants before it is narrowed to f16.
+  (def- want-scale ((fmt i64) (x i64) (live i64) (amax f64)) -> f64 !ffi
+    (cond
+      ((fx= fmt (fmt-q8)) (r32 (f64/ amax 127.0)))
+      ((fx= fmt (fmt-g32)) (r32 (f64/ amax 7.0)))
+      (t (r32 (f64/ (block-peak x 0 live 0.0) -8.0)))))
+
+  ;; Code for one position, with padding and zero-scale blocks coding as zero.
+  (def- code-at ((fmt i64) (x i64) (j i64) (live i64) (d f64)) -> i64 !ffi
+    (if (or (fx>= j live) (f64= d 0.0)) 0
+      (let ((q (rne-int (r32 (f64/ (ffi-read-f32 x (fx* j 4)) d)))))
+        (cond
+          ((fx= fmt (fmt-q8)) (iclamp q -127 127))
+          ((fx= fmt (fmt-g32)) (iclamp q -7 7))
+          (t (iclamp q -8 7))))))
+
+  ;; Write the compressed weights of one block. Q4_0 pairs the halves of the
+  ;; block in each byte, while Q4_G32 pairs neighbors.
+  (def- write-weights! ((fmt i64) (x i64) (dst i64) (live i64) (d f64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (progn
+        (ffi-write-u8 dst i
+                      (cond
+                        ((fx= fmt (fmt-q8)) (fxand (code-at fmt x i live d) 255))
+                        ((fx= fmt (fmt-g32))
+                         (fx+ (fx+ (code-at fmt x (fx* i 2) live d) 8)
+                              (fxshl (fx+ (code-at fmt x (fx+ (fx* i 2) 1) live d) 8) 4)))
+                        (t (fx+ (fx+ (code-at fmt x i live d) 8)
+                                (fxshl (fx+ (code-at fmt x (fx+ i 16) live d) 8) 4)))))
+        (write-weights! fmt x dst live d (fx+ i 1) n))))
+
+  ;; Quantize one block, returning true when the source or its scale is not
+  ;; finite. The codes always divide by the scale that actually got stored.
+  (def- quantize-block! ((fmt i64) (x i64) (dst i64) (live i64)) -> bool !ffi
+    (let ((amax (block-amax x 0 live 0.0)))
+      (if (f64< amax 0.0) t
+        (let ((h (f32-bits-to-f16 (f64->f32-bits (want-scale fmt x live amax)))))
+          (if (f16-nonfinite? h) t
+            (progn
+              (store-f16! dst h)
+              (write-weights! fmt x (fx+ dst 2) live (f32-bits->f64 (f16-to-f32-bits h))
+                              0 (weight-bytes fmt))
+              nil))))))
+
+  ;; Quantize blocks left to right and stop at the first bad one, since the
+  ;; caller frees the output either way.
+  (def- quantize-row! ((fmt i64) (x i64) (dst i64) (k i64) (b i64) (nb i64)) -> bool !ffi
+    (if (fx>= b nb) nil
+      (let ((live (imin 32 (fx- k (fx* b 32)))))
+        (if (quantize-block! fmt (fx+ x (fx* b 128)) (fx+ dst (fx* b (block-bytes fmt))) live)
+          t
+          (quantize-row! fmt x dst k (fx+ b 1) nb)))))
+
+  ;; Quantize every row of the source matrix.
+  (def- quantize-rows! ((fmt i64) (x i64) (dst i64) (n i64) (k i64) (nb i64) (r i64)) -> bool !ffi
+    (cond
+      ((fx>= r n) nil)
+      ((quantize-row! fmt (fx+ x (fx* (fx* r k) 4))
+                      (fx+ dst (fx* (fx* r nb) (block-bytes fmt))) k 0 nb)
+       t)
+      (t (quantize-rows! fmt x dst n k nb (fx+ r 1)))))
+
+  ;; QUANTIZE: f32 weights become raw blocks, and a bad block frees the output
+  ;; rather than handing back a half-written tensor.
+  (def- quantize-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (cpu-call st (fx= (length args) 2)
+      (m/let-ok ((fmt (fmt-arg args))
+                 (src (tensor-arg st args 1 "weights" (rt/DT-F32))))
+        (let ((shape (rt/tensorslot-shape src)))
+          (if (not (fx= (length shape) 2))
+            (rt/err-val "ERR_SHAPE" "weights must have shape [N,K]")
+            (let* ((n (car shape)) (k (cadr shape)) (nb (nblocks (imax1 k)))
+                   (row (checked-mul nb (block-bytes fmt))))
+              (cond
+                ((or (fx< n 1) (fx< k 1)) (rt/err-val "ERR_SHAPE" "weights dimensions must be at least 1"))
+                ((or (fx< row 0) (fx< (checked-mul n row) 0))
+                 (rt/err-val "ERR_SHAPE" "quantized weights size overflow"))
+                (t (m/let-ok ((out (rt/rt-tensor-alloc! st (rt/DT-U8) (list n row) nil)))
+                     (if (quantize-rows! fmt (rt/tensorslot-host-ptr src)
+                                         (rt/tensorslot-host-ptr out) n k nb 0)
+                       (progn
+                         (rt/rt-tensor-free! st (rt/tensorslot-handle out))
+                         (rt/err-val "ERR_NON_FINITE" "weights hold a non-finite value or an f16-overflowing block"))
+                       (rt/ok-val (rt/tensorslot-handle out))))))))))))
+
+  ;; Keep ceiling arithmetic on positive inputs even before a shape is checked.
+  (def- imax1 ((x i64)) -> i64
+    (if (fx< x 1) 1 x))
+
+  ;; Signed code at one position of a compressed block.
+  (def- code-of ((fmt i64) (w i64) (j i64)) -> i64 !ffi
+    (cond
+      ((fx= fmt (fmt-q8))
+       (let ((b (ffi-read-u8 w j))) (if (fx>= b 128) (fx- b 256) b)))
+      ((fx= fmt (fmt-g32))
+       (let ((b (ffi-read-u8 w (fx/ j 2))))
+         (fx- (if (fx= (fxand j 1) 0) (fxand b 15) (fxshr b 4)) 8)))
+      (t (let ((b (ffi-read-u8 w (fxand j 15))))
+           (fx- (if (fx< j 16) (fxand b 15) (fxshr b 4)) 8)))))
+
+  ;; True when every scale in one raw row is finite.
+  (def- row-scales-finite? ((fmt i64) (raw i64) (b i64) (nb i64)) -> bool !ffi
+    (cond
+      ((fx>= b nb) t)
+      ((f16-nonfinite? (load-f16 (fx+ raw (fx* b (block-bytes fmt))))) nil)
+      (t (row-scales-finite? fmt raw (fx+ b 1) nb))))
+
+  ;; True when every raw scale is finite. Packing and dequantizing both insist
+  ;; on this, and pack consumers scan again in case a pack was poked at since.
+  (def- scales-finite? ((fmt i64) (raw i64) (n i64) (nb i64) (r i64)) -> bool !ffi
+    (cond
+      ((fx>= r n) t)
+      ((not (row-scales-finite? fmt (fx+ raw (fx* (fx* r nb) (block-bytes fmt))) 0 nb)) nil)
+      (t (scales-finite? fmt raw n nb (fx+ r 1)))))
+
+  ;; Validate a raw tensor against a format and K, returning its row count.
+  ;; The shape has to match exactly, so a truncated or padded buffer fails here.
+  (def- raw-dims ((fmt i64) (raw rt/TensorSlot) (k i64)) -> (pair sym any)
+    (let ((shape (rt/tensorslot-shape raw)))
+      (if (not (fx= (length shape) 2))
+        (rt/err-val "ERR_SHAPE" "raw blocks must have shape [N, blocks * block bytes]")
+        (let* ((n (car shape))
+               (row (checked-mul (nblocks k) (block-bytes fmt))))
+          (cond
+            ((fx< n 1) (rt/err-val "ERR_SHAPE" "raw blocks need at least one row"))
+            ((or (fx< row 0) (not (fx= (cadr shape) row)) (fx< (checked-mul n row) 0))
+             (rt/err-val "ERR_SHAPE" "raw blocks do not match the format and K"))
+            (t (rt/ok-val n)))))))
+
+  ;; Expand one block into f32, writing only the live positions.
+  (def- dequant-block! ((fmt i64) (w i64) (dst i64) (d f64) (j i64) (live i64)) -> i64 !ffi
+    (if (fx>= j live) 0
+      (progn
+        (ffi-write-f32 dst (fx* j 4) (r32 (f64* (f64 (code-of fmt w j)) d)))
+        (dequant-block! fmt w dst d (fx+ j 1) live))))
+
+  ;; Expand one raw row.
+  (def- dequant-row! ((fmt i64) (raw i64) (dst i64) (k i64) (b i64) (nb i64)) -> i64 !ffi
+    (if (fx>= b nb) 0
+      (let ((blk (fx+ raw (fx* b (block-bytes fmt)))))
+        (dequant-block! fmt (fx+ blk 2) (fx+ dst (fx* b 128)) (scale-of blk)
+                        0 (imin 32 (fx- k (fx* b 32))))
+        (dequant-row! fmt raw dst k (fx+ b 1) nb))))
+
+  ;; Expand every raw row into the fresh f32 tensor.
+  (def- dequant-rows! ((fmt i64) (raw i64) (dst i64) (n i64) (k i64) (nb i64) (r i64)) -> i64 !ffi
+    (if (fx>= r n) 0
+      (progn
+        (dequant-row! fmt (fx+ raw (fx* (fx* r nb) (block-bytes fmt)))
+                      (fx+ dst (fx* (fx* r k) 4)) k 0 nb)
+        (dequant-rows! fmt raw dst n k nb (fx+ r 1)))))
+
+  ;; DEQUANT: raw blocks back to f32, with the padding trimmed off.
+  (def- dequant-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (cpu-call st (fx= (length args) 3)
+      (m/let-ok ((fmt (fmt-arg args))
+                 (raw (tensor-arg st args 1 "raw" (rt/DT-U8)))
+                 (k (dim-arg args 2 "k"))
+                 (n (raw-dims fmt raw k)))
+        (cond
+          ((fx< (checked-mul (checked-mul n k) 4) 0) (rt/err-val "ERR_SHAPE" "dequantized size overflow"))
+          ((not (scales-finite? fmt (rt/tensorslot-host-ptr raw) n (nblocks k) 0))
+           (rt/err-val "ERR_NON_FINITE" "raw blocks hold an infinite or NaN scale"))
+          (t (m/let-ok ((out (rt/rt-tensor-alloc! st (rt/DT-F32) (list n k) nil)))
+               (dequant-rows! fmt (rt/tensorslot-host-ptr raw) (rt/tensorslot-host-ptr out)
+                              n k (nblocks k) 0)
+               (rt/ok-val (rt/tensorslot-handle out))))))))
+
+  ;; A validated pack: its format, shape, base pointer and byte extent,
+  ;; header included. The extent is what an overlap check can trust.
+  (struct QPack
+    (fmt i64)
+    (n i64)
+    (k i64)
+    (ptr i64)
+    (bytes i64))
+
+  ;; Version marker for the CPU pack representation.
+  (def- pack-magic () -> i64 643814745475397)
+
+  ;; Bytes for one block of a 16-row panel: the scales, then the weights.
+  (def- panel-block-bytes ((fmt i64)) -> i64
+    (fx+ 32 (fx* 16 (weight-bytes fmt))))
+
+  ;; Checked size of a whole pack, or -1 when the dimensions overflow.
+  (def- pack-bytes ((fmt i64) (n i64) (k i64)) -> i64
+    (checked-add 32 (checked-mul (checked-mul (ceil-div n 16) (nblocks k))
+                                 (panel-block-bytes fmt))))
+
+  ;; Address of one packed block, which starts with its 16 scales.
+  (def- pack-block ((p QPack) (r i64) (b i64)) -> i64
+    (let* ((nb (nblocks (qpack-k p)))
+           (pb (panel-block-bytes (qpack-fmt p))))
+      (fx+ (qpack-ptr p) (fx+ 32 (fx* (fx+ (fx* (fx/ r 16) nb) b) pb)))))
+
+  ;; Scale for one packed row and block.
+  (def- pack-scale ((p QPack) (r i64) (b i64)) -> f64 !ffi
+    (scale-of (fx+ (pack-block p r b) (fx* (fxand r 15) 2))))
+
+  ;; Compressed weights for one packed row and block.
+  (def- pack-weights ((p QPack) (r i64) (b i64)) -> i64
+    (fx+ (pack-block p r b) (fx+ 32 (fx* (fxand r 15) (weight-bytes (qpack-fmt p))))))
+
+  ;; Copy one row's blocks into its panel. The allocation is zeroed, so the
+  ;; padding rows of the last panel already read as exact zeros.
+  (def- pack-row! ((p QPack) (raw i64) (r i64) (b i64) (nb i64)) -> i64 !ffi
+    (if (fx>= b nb) 0
+      (let* ((fmt (qpack-fmt p))
+             (blk (fx+ raw (fx* (fx+ (fx* r nb) b) (block-bytes fmt)))))
+        (store-f16! (fx+ (pack-block p r b) (fx* (fxand r 15) 2)) (load-f16 blk))
+        (rt/rt-memcpy (pack-weights p r b) (fx+ blk 2) (weight-bytes fmt))
+        (pack-row! p raw r (fx+ b 1) nb))))
+
+  ;; Fill a fresh pack from raw blocks whose scales the caller has validated.
+  (def- pack-rows! ((p QPack) (raw i64) (r i64)) -> i64 !ffi
+    (if (fx>= r (qpack-n p)) 0
+      (progn
+        (pack-row! p raw r 0 (nblocks (qpack-k p)))
+        (pack-rows! p raw (fx+ r 1)))))
+
+  ;; Allocate and fill a pack. Both PACK and PACK_FILE end up here.
+  (def- make-pack ((st rt/RtState) (fmt i64) (raw i64) (n i64) (k i64)) -> (pair sym any) !ffi
+    (let ((bytes (pack-bytes fmt n k)))
+      (cond
+        ((fx< bytes 0) (rt/err-val "ERR_SHAPE" "packed weights size overflow"))
+        ((not (scales-finite? fmt raw n (nblocks k) 0))
+         (rt/err-val "ERR_NON_FINITE" "raw blocks hold an infinite or NaN scale"))
+        (t (m/let-ok ((out (rt/rt-tensor-alloc! st (rt/DT-U8) (list bytes) nil)))
+             (let ((p (make-qpack fmt n k (rt/tensorslot-host-ptr out) bytes)))
+               (ffi-write-i64 (qpack-ptr p) 0 (pack-magic))
+               (ffi-write-i64 (qpack-ptr p) 8 fmt)
+               (ffi-write-i64 (qpack-ptr p) 16 n)
+               (ffi-write-i64 (qpack-ptr p) 24 k)
+               (pack-rows! p raw 0)
+               (rt/ok-val (rt/tensorslot-handle out))))))))
+
+  ;; PACK: raw blocks into the panel layout the kernels read.
+  (def- pack-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (cpu-call st (fx= (length args) 3)
+      (m/let-ok ((fmt (fmt-arg args))
+                 (raw (tensor-arg st args 1 "raw" (rt/DT-U8)))
+                 (k (dim-arg args 2 "k"))
+                 (n (raw-dims fmt raw k)))
+        (make-pack st fmt (rt/tensorslot-host-ptr raw) n k))))
+
+  ;; True when a path holds no control byte. Byte 127 counts, since it is
+  ;; not a printable character; io.path_guard applies the same rule, and
+  ;; checking here too keeps this verb's error about the spelling itself.
+  (def- path-bytes-ok? ((path str) (i i64)) -> bool
+    (cond
+      ((fx>= i (len path)) t)
+      ((or (fx< (byte path i) 32) (fx= (byte path i) 127)) nil)
+      (t (path-bytes-ok? path (fx+ i 1)))))
+
+  ;; Lexical gate before confinement: the guard's own validation, covering
+  ;; empty and over-long paths, NUL, ".." components and trailing slashes,
+  ;; plus every other control byte.
+  (def- path-ok? ((path str)) -> bool
+    (and (path-bytes-ok? path 0) (pg/path-validate path)))
+
+  ;; One environment variable as a string, with "" standing for unset. The
+  ;; guard ignores a root that is empty, relative, "/" or lexically bad, so
+  ;; an unset or hostile variable simply grants nothing.
+  (def- env-str ((name str)) -> str !ffi
+    (let ((ptr (c-getenv name)))
+      (if (= ptr 0) "" (let ((v (ffi-read-cstr ptr 65536))) (if (null v) "" v)))))
+
+  ;; The legacy allowed roots that don't need a session directory: /tmp,
+  ;; $TMPDIR, and the colon-separated $ALIEN_ML_PATH_ROOTS the host chose.
+  ;; There is no unsafe-paths bypass here.
+  (def- allowed-roots () -> (list str) !ffi
+    (append (list "/tmp" (env-str "TMPDIR"))
+            (s/split-char (env-str "ALIEN_ML_PATH_ROOTS") 58)))
+
+  ;; Confine a path and open the pinned regular file. The guard walks every
+  ;; parent with O_NOFOLLOW, refuses anything outside the roots, and checks
+  ;; the pinned inode is a regular file before handing back a reader, so a
+  ;; FIFO or symlink leaf (or one swapped in mid-walk) never opens. An empty
+  ;; session root makes relative paths fail closed. The parent reference is
+  ;; released here either way, since the reader stands on its own.
+  (def- confined-file ((path str)) -> (pair sym any) !ffi
+    (let ((r (pg/path-confine path "" (allowed-roots))))
+      (if (eq (car r) 'err)
+        r
+        (let* ((ref (cdr r)) (opened (pg/path-open-regular ref)))
+          (pg/path-close! ref)
+          opened))))
+
+  ;; Read a range exactly, following short reads and retrying interruptions.
+  ;; The file may still shrink after its size was checked, and that ends as
+  ;; an error rather than a padded pack.
+  (def- read-exact ((fd i64) (dst i64) (offset i64) (done i64) (nbytes i64)) -> (pair sym any) !ffi
+    (if (fx>= done nbytes)
+      (rt/ok-val dst)
+      (let ((got (c-pread fd (fx+ dst done) (fx- nbytes done) (fx+ offset done))))
+        (cond
+          ((fx> got 0) (read-exact fd dst offset (fx+ done got) nbytes))
+          ((and (fx< got 0) (fx= (ffi-read-u32 (c-errno) 0) 4))
+           (read-exact fd dst offset done nbytes))
+          (t (rt/err-val "ERR_IO" "weights file ended during the read"))))))
+
+  ;; Stage the range from an open regular file, then pack it exactly as PACK
+  ;; would, finite scales included. The range is checked against the real
+  ;; size before staging allocates anything, and the descriptor closes on
+  ;; every path.
+  (def- pack-from-fd ((st rt/RtState) (fmt i64) (fd i64) (offset i64) (nbytes i64)
+                      (n i64) (k i64)) -> (pair sym any) !ffi
+    (let ((size (c-lseek fd 0 2)))
+      (if (or (fx< size 0) (fx> offset size) (fx> nbytes (fx- size offset)))
+        (progn (c-close fd) (rt/err-val "ERR_INVALID_ARG" "file range is outside the file"))
+        (let ((r (rt/rt-host-alloc! st nbytes)))
+          (if (eq (car r) 'err)
+            (progn (c-close fd) r)
+            (let* ((stage (cdr r))
+                   (got (read-exact fd stage offset 0 nbytes))
+                   (out (if (eq (car got) 'ok) (make-pack st fmt stage n k) got)))
+              (c-close fd)
+              (rt/rt-host-free! st stage)
+              out))))))
+
+  ;; PACK_FILE: validate the spelling, confine and pin the file, then read.
+  ;; Nothing reaches an open call except through io.path_guard.
+  (def- pack-file-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (cpu-call st (fx= (length args) 5)
+      (m/let-ok ((fmt (fmt-arg args))
+                 (path (rt/arg-str args 1 "path"))
+                 (offset (rt/arg-i64 args 2 "offset"))
+                 (n (dim-arg args 3 "n"))
+                 (k (dim-arg args 4 "k")))
+        (let ((nbytes (checked-mul (checked-mul n (nblocks k)) (block-bytes fmt))))
+          (cond
+            ((not (path-ok? path))
+             (rt/err-val "ERR_INVALID_ARG" "weights path is empty, holds control characters, or is not valid"))
+            ((fx< offset 0) (rt/err-val "ERR_INVALID_ARG" "offset must not be negative"))
+            ((fx< nbytes 0) (rt/err-val "ERR_SHAPE" "raw blocks size overflow"))
+            (t (let ((r (confined-file path)))
+                 (if (eq (car r) 'err) r (pack-from-fd st fmt (cdr r) offset nbytes n k)))))))))
+
+  ;; True when every scale a pack stores is finite, padding lanes included.
+  ;; A real pack zeroes its padding, so a NaN sitting there means the tensor
+  ;; was forged or poked at, and it gets refused whole.
+  (def- pack-scales-finite? ((p QPack) (blk i64) (blocks i64) (lane i64)) -> bool !ffi
+    (cond
+      ((fx>= blk blocks) t)
+      ((fx>= lane 16) (pack-scales-finite? p (fx+ blk 1) blocks 0))
+      ((f16-nonfinite? (load-f16 (fx+ (qpack-ptr p)
+                                      (fx+ 32 (fx+ (fx* blk (panel-block-bytes (qpack-fmt p)))
+                                                   (fx* lane 2))))))
+       nil)
+      (t (pack-scales-finite? p blk blocks (fx+ lane 1)))))
+
+  ;; Read a pack header only after checking its span, then check the whole
+  ;; extent and every scale. A crafted header can't point a kernel past the
+  ;; allocation, and a crafted scale can't smuggle a NaN into one either.
+  (def- pack-arg ((st rt/RtState) (args (list str)) (i i64) (name str)) -> (pair sym any) !ffi
+    (m/let-ok ((x (tensor-arg st args i name (rt/DT-U8))))
+      (let ((bytes (rt/tensorslot-nbytes x)) (ptr (rt/tensorslot-host-ptr x)))
+        (if (or (not (fx= (length (rt/tensorslot-shape x)) 1)) (fx< bytes 32))
+          (rt/err-val "ERR_SHAPE" (cat name " is not a quantized pack"))
+          (let ((magic (ffi-read-i64 ptr 0)) (fmt (ffi-read-i64 ptr 8))
+                (n (ffi-read-i64 ptr 16)) (k (ffi-read-i64 ptr 24)))
+            (if (and (= magic (pack-magic)) (fixnump fmt) (fixnump n) (fixnump k)
+                     (fx>= fmt 1) (fx<= fmt 3) (fx>= n 1) (fx>= k 1)
+                     (fx= bytes (pack-bytes fmt n k)))
+              (let ((p (make-qpack fmt n k ptr bytes)))
+                (if (pack-scales-finite? p 0 (checked-mul (ceil-div n 16) (nblocks k)) 0)
+                  (rt/ok-val p)
+                  (rt/err-val "ERR_NON_FINITE" (cat name " holds an infinite or NaN scale"))))
+              (rt/err-val "ERR_SHAPE" (cat name " has an invalid pack header or length"))))))))
+
+  ;; True when every activation is finite.
+  (def- f32s-finite? ((p i64) (i i64) (n i64)) -> bool !ffi
+    (cond
+      ((fx>= i n) t)
+      ((not (f32-finite? (ffi-read-f32 p (fx* i 4)))) nil)
+      (t (f32s-finite? p (fx+ i 1) n))))
+
+  ;; Dot one block against the activations in binary64, scaling only at the
+  ;; end. The wider sum is the point: an activation near 1e38 times a code
+  ;; of 127 overflows f32 on the spot, even when the block's tiny scale
+  ;; would have brought the real answer back into range. Binary64 holds
+  ;; every f32 activation and code exactly, so nothing is lost on the way in.
+  (def- block-dot ((fmt i64) (a i64) (w i64) (j i64) (live i64) (sum f64)) -> f64 !ffi
+    (if (fx>= j live) sum
+      (block-dot fmt a w (fx+ j 1) live
+                 (f64+ sum (f64* (ffi-read-f32 a (fx* j 4)) (f64 (code-of fmt w j)))))))
+
+  ;; Accumulate a packed row block by block in binary64, in increasing K
+  ;; order. Cancelling blocks can therefore pass through magnitudes f32
+  ;; couldn't hold, and only the stored result narrows.
+  (def- packed-dot-blocks ((p QPack) (a i64) (r i64) (b i64) (nb i64) (sum f64)) -> f64 !ffi
+    (if (fx>= b nb) sum
+      (let* ((k (qpack-k p))
+             (live (imin 32 (fx- k (fx* b 32))))
+             (part (block-dot (qpack-fmt p) (fx+ a (fx* b 128)) (pack-weights p r b) 0 live 0.0)))
+        (packed-dot-blocks p a r (fx+ b 1) nb (f64+ sum (f64* (pack-scale p r b) part))))))
+
+  ;; One output of a quantized product.
+  (def- packed-dot ((p QPack) (a i64) (r i64)) -> f64 !ffi
+    (packed-dot-blocks p a r 0 (nblocks (qpack-k p)) 0.0))
+
+  ;; Fill one output row, narrowing each binary64 dot to f32 as it stores.
+  ;; A result that overflows here really is out of f32 range.
+  (def- qgemm-row! ((p QPack) (a i64) (dst i64) (r i64)) -> i64 !ffi
+    (if (fx>= r (qpack-n p)) 0
+      (progn
+        (ffi-write-f32 dst (fx* r 4) (packed-dot p a r))
+        (qgemm-row! p a dst (fx+ r 1)))))
+
+  ;; Fill every output row.
+  (def- qgemm-rows! ((p QPack) (a i64) (dst i64) (rows i64) (i i64)) -> i64 !ffi
+    (if (fx>= i rows) 0
+      (progn
+        (qgemm-row! p (fx+ a (fx* (fx* i (qpack-k p)) 4))
+                    (fx+ dst (fx* (fx* i (qpack-n p)) 4)) 0)
+        (qgemm-rows! p a dst rows (fx+ i 1)))))
+
+  ;; QGEMM: f32 activations against a pack, with the width checked against the
+  ;; header and non-finite activations refused before any work happens.
+  (def- qgemm-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (cpu-call st (fx= (length args) 2)
+      (m/let-ok ((a (tensor-arg st args 0 "a" (rt/DT-F32)))
+                 (p (pack-arg st args 1 "pack")))
+        (let ((shape (rt/tensorslot-shape a)))
+          (if (not (fx= (length shape) 2))
+            (rt/err-val "ERR_SHAPE" "activations must have shape [M,K]")
+            (cond
+              ((fx< (car shape) 1) (rt/err-val "ERR_SHAPE" "activations need at least one row"))
+              ((not (fx= (cadr shape) (qpack-k p)))
+               (rt/err-val "ERR_SHAPE" "activation width differs from the packed K"))
+              ((fx< (checked-mul (checked-mul (car shape) (qpack-n p)) 4) 0)
+               (rt/err-val "ERR_SHAPE" "qgemm output size overflow"))
+              ((not (f32s-finite? (rt/tensorslot-host-ptr a) 0 (rt/tensorslot-numel a)))
+               (rt/err-val "ERR_NON_FINITE" "activations hold an infinite or NaN value"))
+              (t (m/let-ok ((out (rt/rt-tensor-alloc! st (rt/DT-F32)
+                                                      (list (car shape) (qpack-n p)) nil)))
+                   (qgemm-rows! p (rt/tensorslot-host-ptr a) (rt/tensorslot-host-ptr out)
+                                (car shape) 0)
+                   (rt/ok-val (rt/tensorslot-handle out))))))))))
+
+  ;; A validated decode model: embedding and head packs plus the KV geometry.
+  (struct QModel
+    (emb QPack)
+    (lm QPack)
+    (kv i64)
+    (heads i64)
+    (cap i64)
+    (hd i64))
+
+  ;; Vocabulary size, which both packs agree on.
+  (def- vocab-of ((mo QModel)) -> i64
+    (qpack-n (qmodel-emb mo)))
+
+  ;; Model width, which the packs and the KV heads all agree on.
+  (def- width-of ((mo QModel)) -> i64
+    (qpack-k (qmodel-emb mo)))
+
+  ;; True when two byte ranges share a byte. Comparing the distance between
+  ;; the bases against the earlier extent avoids ever forming an end pointer,
+  ;; which a borrowed base near the top of the address space could wrap.
+  (def- overlaps? ((a i64) (a-bytes i64) (b i64) (b-bytes i64)) -> bool
+    (cond
+      ((or (fx<= a-bytes 0) (fx<= b-bytes 0)) nil)
+      ((fx< a b) (fx< (fx- b a) a-bytes))
+      (t (fx< (fx- a b) b-bytes))))
+
+  ;; True when the writable cache touches a pack the same step has to read.
+  ;; Owned allocations can't do this on their own, but a borrowed tensor can
+  ;; point anywhere its importer chose, in either direction.
+  (def- kv-overlaps-pack? ((kv rt/TensorSlot) (p QPack)) -> bool
+    (overlaps? (rt/tensorslot-host-ptr kv) (rt/tensorslot-nbytes kv)
+               (qpack-ptr p) (qpack-bytes p)))
+
+  ;; Validate the embedding, the head and the KV cache as one model. The KV
+  ;; shape has to tile the model width exactly, or heads would read sideways,
+  ;; and the cache has to be writable storage of our own that shares nothing
+  ;; with either pack. Both greedy verbs come through here, so neither one
+  ;; can append a position over the weights it is about to read.
+  (def- model-of ((emb QPack) (lm QPack) (kv rt/TensorSlot)) -> (pair sym any)
+    (let ((shape (rt/tensorslot-shape kv)))
+      (if (not (fx= (length shape) 4))
+        (rt/err-val "ERR_SHAPE" "kv must have shape [2, heads, capacity, head_dim]")
+        (let ((heads (nth 1 shape)) (cap (nth 2 shape)) (hd (nth 3 shape)))
+          (cond
+            ((not (fx= (nth 0 shape) 2)) (rt/err-val "ERR_SHAPE" "kv needs a key plane and a value plane"))
+            ((or (fx< heads 1) (fx< cap 1) (fx< hd 1))
+             (rt/err-val "ERR_SHAPE" "kv dimensions must be at least 1"))
+            ((not (and (fx= (qpack-n emb) (qpack-n lm)) (fx= (qpack-k emb) (qpack-k lm))))
+             (rt/err-val "ERR_SHAPE" "embedding and head packs disagree on vocabulary or width"))
+            ((not (fx= (checked-mul heads hd) (qpack-k emb)))
+             (rt/err-val "ERR_SHAPE" "kv heads do not tile the model width"))
+            ((rt/tensorslot-borrowed kv)
+             (rt/err-val "ERR_INVALID_ARG" "kv must be storage the runtime owns, not a borrowed tensor"))
+            ((or (kv-overlaps-pack? kv emb) (kv-overlaps-pack? kv lm))
+             (rt/err-val "ERR_INVALID_ARG" "kv overlaps a quantized weight pack"))
+            (t (rt/ok-val (make-qmodel emb lm (rt/tensorslot-host-ptr kv) heads cap hd))))))))
+
+  ;; Read the shared model arguments of both greedy verbs.
+  (def- model-arg ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((emb (pack-arg st args 0 "emb"))
+               (lm (pack-arg st args 1 "lm"))
+               (kv (tensor-arg st args 2 "kv" (rt/DT-F32))))
+      (model-of emb lm kv)))
+
+  ;; Address of one head's slot in a KV plane.
+  (def- kv-slot ((mo QModel) (plane i64) (h i64) (pos i64)) -> i64
+    (let* ((heads (qmodel-heads mo)) (cap (qmodel-cap mo)) (hd (qmodel-hd mo))
+           (elem (fx* (fx+ (fx* (fx+ (fx* plane heads) h) cap) pos) hd)))
+      (fx+ (qmodel-kv mo) (fx* elem 4))))
+
+  ;; Copy one position between the KV planes and a contiguous undo buffer, in
+  ;; whichever direction the caller asks for. Whole heads move at a time.
+  (def- kv-plane-copy! ((mo QModel) (undo i64) (pos i64) (restore bool) (plane i64) (h i64))
+      -> i64 !ffi
+    (cond
+      ((fx>= plane 2) 0)
+      ((fx>= h (qmodel-heads mo)) (kv-plane-copy! mo undo pos restore (fx+ plane 1) 0))
+      (t (let* ((hd (qmodel-hd mo))
+                (slot (kv-slot mo plane h pos))
+                (saved (fx+ undo (fx* (fx* (fx+ (fx* plane (qmodel-heads mo)) h) hd) 4))))
+           (if restore
+             (rt/rt-memcpy slot saved (fx* hd 4))
+             (rt/rt-memcpy saved slot (fx* hd 4)))
+           (kv-plane-copy! mo undo pos restore plane (fx+ h 1))))))
+
+  ;; Append the hidden row to both planes at pos, one head at a time.
+  (def- kv-append! ((mo QModel) (hidden i64) (pos i64) (plane i64) (h i64)) -> i64 !ffi
+    (cond
+      ((fx>= plane 2) 0)
+      ((fx>= h (qmodel-heads mo)) (kv-append! mo hidden pos (fx+ plane 1) 0))
+      (t (let ((hd (qmodel-hd mo)))
+           (rt/rt-memcpy (kv-slot mo plane h pos) (fx+ hidden (fx* (fx* h hd) 4)) (fx* hd 4))
+           (kv-append! mo hidden pos plane (fx+ h 1))))))
+
+  ;; Expand one packed row into f32 workspace.
+  (def- dequant-pack-row! ((p QPack) (r i64) (dst i64) (b i64) (nb i64)) -> i64 !ffi
+    (if (fx>= b nb) 0
+      (progn
+        (dequant-block! (qpack-fmt p) (pack-weights p r b) (fx+ dst (fx* b 128))
+                        (pack-scale p r b) 0 (imin 32 (fx- (qpack-k p) (fx* b 32))))
+        (dequant-pack-row! p r dst (fx+ b 1) nb))))
+
+  ;; Binary32 dot product in increasing order.
+  (def- f32-dot ((x i64) (y i64) (j i64) (n i64) (sum f64)) -> f64 !ffi
+    (if (fx>= j n) sum
+      (f32-dot x y (fx+ j 1) n
+               (mac32 sum (ffi-read-f32 x (fx* j 4)) (ffi-read-f32 y (fx* j 4))))))
+
+  ;; Score the visible keys of one head and carry the running maximum, which
+  ;; is what keeps the softmax below stable.
+  (def- attn-scores! ((mo QModel) (q i64) (scores i64) (h i64) (t i64) (live i64)
+                      (scale f64) (peak f64)) -> f64 !ffi
+    (if (fx>= t live) peak
+      (let ((s (r32 (f64* scale (f32-dot q (kv-slot mo 0 h t) 0 (qmodel-hd mo) 0.0)))))
+        (ffi-write-f32 scores (fx* t 4) s)
+        (attn-scores! mo q scores h (fx+ t 1) live scale (if (f64> s peak) s peak)))))
+
+  ;; Exponentiate the shifted scores in place, returning their sum.
+  (def- attn-exp! ((scores i64) (t i64) (live i64) (peak f64) (total f64)) -> f64 !ffi
+    (if (fx>= t live) total
+      (let* ((off (fx* t 4))
+             (e (math/expf (r32 (f64- (ffi-read-f32 scores off) peak)))))
+        (ffi-write-f32 scores off e)
+        (attn-exp! scores (fx+ t 1) live peak (r32 (f64+ total e))))))
+
+  ;; Normalize the weights by their shared denominator.
+  (def- attn-normalize! ((scores i64) (t i64) (live i64) (total f64)) -> i64 !ffi
+    (if (fx>= t live) 0
+      (let ((off (fx* t 4)))
+        (ffi-write-f32 scores off (r32 (f64/ (ffi-read-f32 scores off) total)))
+        (attn-normalize! scores (fx+ t 1) live total))))
+
+  ;; Reduce one output lane over the visible values.
+  (def- attn-lane ((mo QModel) (scores i64) (h i64) (j i64) (t i64) (live i64) (sum f64))
+      -> f64 !ffi
+    (if (fx>= t live) sum
+      (attn-lane mo scores h j (fx+ t 1) live
+                 (mac32 sum (ffi-read-f32 scores (fx* t 4))
+                        (ffi-read-f32 (kv-slot mo 1 h t) (fx* j 4))))))
+
+  ;; Write one head's attended output.
+  (def- attn-head-out! ((mo QModel) (scores i64) (dst i64) (h i64) (j i64) (live i64)) -> i64 !ffi
+    (if (fx>= j (qmodel-hd mo)) 0
+      (progn
+        (ffi-write-f32 dst (fx* j 4) (attn-lane mo scores h j 0 live 0.0))
+        (attn-head-out! mo scores dst h (fx+ j 1) live))))
+
+  ;; Attend with every head. One score row is enough, since heads don't overlap.
+  (def- attend! ((mo QModel) (hidden i64) (att i64) (scores i64) (pos i64) (h i64)) -> i64 !ffi
+    (if (fx>= h (qmodel-heads mo)) 0
+      (let* ((hd (qmodel-hd mo)) (live (fx+ pos 1))
+             (q (fx+ hidden (fx* (fx* h hd) 4)))
+             (peak (attn-scores! mo q scores h 0 live (r32 (f64/ 1.0 (f64sqrt (f64 hd))))
+                                 (f32-bits->f64 4286578688)))
+             (total (attn-exp! scores 0 live peak 0.0)))
+        (attn-normalize! scores 0 live total)
+        (attn-head-out! mo scores (fx+ att (fx* (fx* h hd) 4)) h 0 live)
+        (attend! mo hidden att scores pos (fx+ h 1)))))
+
+  ;; Lowest token among the largest logits, or -1 when any logit is not
+  ;; finite. The strict comparison is the whole tie rule.
+  (def- argmax-scan ((logits i64) (i i64) (vocab i64) (best i64) (best-v f64)) -> i64 !ffi
+    (if (fx>= i vocab) best
+      (let ((v (ffi-read-f32 logits (fx* i 4))))
+        (cond
+          ((not (f32-finite? v)) -1)
+          ((f64> v best-v) (argmax-scan logits (fx+ i 1) vocab i v))
+          (t (argmax-scan logits (fx+ i 1) vocab best best-v))))))
+
+  ;; Workspace for one step: the undo snapshot, hidden and attended rows, the
+  ;; score row and the logits. Everything comes from the runtime workspace,
+  ;; so a loop doesn't allocate per token.
+  (def- step-workspace ((st rt/RtState) (mo QModel)) -> (pair sym any) !ffi
+    (let* ((d (width-of mo))
+           (elems (checked-add (checked-add (checked-mul d 4) (qmodel-cap mo)) (vocab-of mo)))
+           (bytes (checked-mul elems 4)))
+      (if (fx< bytes 0)
+        (rt/err-val "ERR_SHAPE" "decode workspace size overflow")
+        (rt/rt-host-ws! st bytes))))
+
+  ;; One decode step over caller-provided workspace. The KV slot is snapshotted
+  ;; before the append and restored when the logits aren't usable, so a failed
+  ;; step leaves the cache exactly as it found it.
+  (def- greedy-step ((mo QModel) (ws i64) (token i64) (pos i64)) -> (pair sym any) !ffi
+    (let* ((d (width-of mo))
+           (undo ws)
+           (hidden (fx+ ws (fx* d 8)))
+           (att (fx+ hidden (fx* d 4)))
+           (scores (fx+ att (fx* d 4)))
+           (logits (fx+ scores (fx* (qmodel-cap mo) 4))))
+      (kv-plane-copy! mo undo pos nil 0 0)
+      (dequant-pack-row! (qmodel-emb mo) token hidden 0 (nblocks d))
+      (kv-append! mo hidden pos 0 0)
+      (attend! mo hidden att scores pos 0)
+      (qgemm-row! (qmodel-lm mo) att logits 0)
+      (let ((best (argmax-scan logits 1 (vocab-of mo) 0 (ffi-read-f32 logits 0))))
+        (if (or (fx< best 0) (not (f32-finite? (ffi-read-f32 logits 0))))
+          (progn
+            (kv-plane-copy! mo undo pos t 0 0)
+            (rt/err-val "ERR_NON_FINITE" "decode produced an infinite or NaN logit"))
+          (rt/ok-val best)))))
+
+  ;; Check a token and a position against the model before a step mutates anything.
+  (def- cursor-ok ((mo QModel) (token i64) (pos i64)) -> (pair sym any)
+    (cond
+      ((or (fx< token 0) (fx>= token (vocab-of mo)))
+       (rt/err-val "ERR_INVALID_ARG" "token is outside the vocabulary"))
+      ((or (fx< pos 0) (fx>= pos (qmodel-cap mo)))
+       (rt/err-val "ERR_INVALID_ARG" "position is outside the kv capacity"))
+      (t (rt/ok-val 0))))
+
+  ;; GREEDY_STEP: append one position and return the token it predicts.
+  (def- greedy-step-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (cpu-call st (fx= (length args) 5)
+      (m/let-ok ((mo (model-arg st args))
+                 (token (rt/arg-i64 args 3 "token"))
+                 (pos (rt/arg-i64 args 4 "pos"))
+                 (_cursor (cursor-ok mo token pos))
+                 (ws (step-workspace st mo)))
+        (greedy-step mo ws token pos))))
+
+  ;; Parse and range-check the stop tokens, which the loop keeps as a small set.
+  (def- stop-tokens ((args (list str)) (i i64) (n i64) (vocab i64) (acc (list i64)))
+      -> (pair sym any)
+    (if (fx>= i n) (rt/ok-val acc)
+      (m/let-ok ((tok (rt/arg-i64 args (fx+ 7 i) "stop")))
+        (if (or (fx< tok 0) (fx>= tok vocab))
+          (rt/err-val "ERR_INVALID_ARG" "stop token is outside the vocabulary")
+          (stop-tokens args (fx+ i 1) n vocab (cons tok acc))))))
+
+  ;; Membership in the stop set.
+  (def- stop? ((stops (list i64)) (tok i64)) -> bool
+    (cond
+      ((null stops) nil)
+      ((fx= (car stops) tok) t)
+      (t (stop? (cdr stops) tok))))
+
+  ;; Run steps until they run out or a stop token lands. An error propagates
+  ;; with its own slot already undone, while earlier positions stay committed.
+  (def- greedy-loop ((mo QModel) (ws i64) (token i64) (pos i64) (left i64)
+                     (stops (list i64)) (acc (list i64))) -> (pair sym any) !ffi
+    (if (fx= left 0)
+      (rt/ok-val (cons 0 (cons (length acc) (reverse acc))))
+      (m/let-ok ((next (greedy-step mo ws token pos)))
+        (let ((acc (cons next acc)))
+          (if (stop? stops next)
+            (rt/ok-val (cons 1 (cons (length acc) (reverse acc))))
+            (greedy-loop mo ws next (fx+ pos 1) (fx- left 1) stops acc))))))
+
+  ;; GREEDY_LOOP: the whole span is checked against the KV capacity up front,
+  ;; so a loop never discovers halfway through that it has nowhere to write.
+  (def- greedy-loop-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (cpu-call st (fx>= (length args) 7)
+      (m/let-ok ((mo (model-arg st args))
+                 (token (rt/arg-i64 args 3 "token"))
+                 (pos (rt/arg-i64 args 4 "pos"))
+                 (steps (rt/arg-i64 args 5 "steps"))
+                 (n-stop (rt/arg-i64 args 6 "n_stop")))
+        (cond
+          ((or (fx< n-stop 0) (fx> n-stop 64) (not (fx= (length args) (fx+ 7 n-stop))))
+           (rt/err-val "ERR_INVALID_ARG" "n_stop must count the stop tokens that follow it, at most 64"))
+          ((fx< steps 1) (rt/err-val "ERR_INVALID_ARG" "steps must be at least 1"))
+          ((or (fx< pos 0) (fx> steps (fx- (qmodel-cap mo) pos)))
+           (rt/err-val "ERR_INVALID_ARG" "decode span is outside the kv capacity"))
+          (t (m/let-ok ((_cursor (cursor-ok mo token pos))
+                        (stops (stop-tokens args 0 n-stop (vocab-of mo) (list)))
+                        (ws (step-workspace st mo)))
+               (greedy-loop mo ws token pos steps stops (list))))))))
+
+  ;; The registry is persistent: return it with all seven handlers installed.
+  (def register-qdecode-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
+    (let* ((reg (rt/verb-register! reg "QDECODE_QUANTIZE" quantize-verb))
+           (reg (rt/verb-register! reg "QDECODE_DEQUANT" dequant-verb))
+           (reg (rt/verb-register! reg "QDECODE_PACK" pack-verb))
+           (reg (rt/verb-register! reg "QDECODE_PACK_FILE" pack-file-verb))
+           (reg (rt/verb-register! reg "QDECODE_QGEMM" qgemm-verb))
+           (reg (rt/verb-register! reg "QDECODE_GREEDY_STEP" greedy-step-verb)))
+      (rt/verb-register! reg "QDECODE_GREEDY_LOOP" greedy-loop-verb))))
