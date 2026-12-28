@@ -1,0 +1,34 @@
+;;; tests/media/jpeg_enc/cases_color_mods/luma_padding.aln -- Bottom-row luma padding checks for partial 4:2:0 MCU rows.
+
+(module jpeg_enc.cases_color_mods.luma_padding
+  (import result :as res)
+  (import image :as img)
+  (import jpeg :as jd)
+  (import jpeg_enc :as je)
+  (import jpeg_enc.common :as h)
+  (import jpeg_enc.cases_color_mods.modes_and_fixtures :only (fill-split-u8))
+  (export test-y420-bottom-luma-padding)
+
+  ;; Regression test: Y420 heights with 9 <= (h mod 16) <= 15 must replicate row h-1 into bottom luma rows 10..15.
+  (def test-y420-bottom-luma-padding () -> i64
+    (let* ((mk-solid (lambda ((h i64)) -> img/Image
+                       (match (img/image-make 16 h 3 8 (u8-vec-make (fx* 16 (fx* h 3)) 200))
+                         ((res/Ok x) x) ((res/Err e) (error e)))))
+           (enc-dec (lambda ((im img/Image) (q i64)) -> (pair i64 img/Image)
+                      (let* ((bs (match (je/jpeg-encode im q) ((res/Ok s) s) ((res/Err e) (error e))))
+                             (dec (jd/jpegdecoded-image
+                                    (match (jd/jpeg-decode bs) ((res/Ok x) x) ((res/Err e) (error e))))))
+                        (cons (len bs) dec))))
+           (r16 (enc-dec (mk-solid 16) 25))
+           (r9 (enc-dec (mk-solid 9) 25))
+           (r10 (enc-dec (mk-solid 10) 25))
+           (r15 (enc-dec (mk-solid 15) 25))
+           (u25 (fill-split-u8 (u8-vec-make (fx* 16 (fx* 25 3)) 0) 0 (fx* 16 (fx* 16 3)) (fx* 16 (fx* 25 3)) 200))
+           (im25 (match (img/image-make 16 25 3 8 u25) ((res/Ok x) x) ((res/Err e) (error e))))
+           (r25 (enc-dec im25 25)))
+      (h/chk (fx= (img/image-sample-at (cdr r9) 8 8 0) 200) "y420 16x9 row 8 ringing")
+      (h/chk (fx= (img/image-sample-at (cdr r10) 8 8 0) 200) "y420 16x10 row 8 ringing")
+      (h/chk (fx= (img/image-sample-at (cdr r10) 8 9 0) 200) "y420 16x10 row 9 ringing")
+      (h/chk (fx= (img/image-sample-at (cdr r15) 8 14 0) 200) "y420 16x15 row 14 ringing")
+      (h/chk (fx= (img/image-sample-at (cdr r25) 8 24 0) 200) "y420 16x25 stale strip leak on row 24")
+      (h/chk (fx= (car r10) (car r16)) "y420 16x10 solid bitstream bloated by unpadded bottom luma rows"))))

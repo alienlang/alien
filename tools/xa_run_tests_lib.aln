@@ -1248,6 +1248,16 @@
       "tests/game/gles3_draw_mods/transcript_draw.aln"
       "tests/game/gles3_draw_mods/transcript_ffi.aln"
       "tests/game/gles3_draw_mods/transcript_init.aln"
+      "tests/media/jpeg_enc/cases_color_mods/edge_guards.aln"
+      "tests/media/jpeg_enc/cases_color_mods/luma_padding.aln"
+      "tests/media/jpeg_enc/cases_color_mods/simd_regressions.aln"
+      "tests/media/jpeg_enc/cases_color_mods/simd_widths.aln"
+      "tests/media/jpeg_enc/cases_fast_mods/etab_build.aln"
+      "tests/media/jpeg_enc/cases_fast_mods/etab_dummy_flush.aln"
+      "tests/media/jpeg_enc/cases_fast_mods/etab_gate.aln"
+      "tests/media/w5_camera/cases_b_mods/lut_axis_interior.aln"
+      "tests/media/w5_camera/cases_b_mods/lut_axis_tables.aln"
+      "tests/media/w5_camera/cases_b_mods/lut_axis_validation.aln"
     ))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).

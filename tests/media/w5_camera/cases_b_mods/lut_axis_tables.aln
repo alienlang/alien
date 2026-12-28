@@ -1,0 +1,20 @@
+;;; tests/media/w5_camera/cases_b_mods/lut_axis_tables.aln -- Axis3 table edits and non-separable 3D LUT fixtures.
+
+(module w5_camera.cases_b_mods.lut_axis_tables
+  (import result :as res)
+  (import media_lut :as mlut)
+  (import w5_camera.cases_b_mods.lut_resize_parity :only (fill-nonaffine-lut!))
+  (export axis3-with make-nonsep-lut)
+
+  ;; Copies the 768-entry 3-axis table src into d (entries i..767).
+  (def- axis3-copy-go ((d !i32-vec) (src i32-vec) (i i64)) -> !i32-vec
+    (if (fx>= i 768) d (axis3-copy-go (i32-vec-set d i (i32-vec-ref src i)) src (fx+ i 1))))
+
+  ;; Fresh copy of 768-entry 3-axis table tab with entry k replaced by val.
+  (def axis3-with ((tab i32-vec) (k i64) (val i64)) -> i32-vec
+    (i32-vec-set (axis3-copy-go (i32-vec-make 768 0) tab 0) k val))
+
+  ;; Builds a non-separable 3D LUT of size n (forces full 3D packed + 768-entry axis3 path).
+  (def make-nonsep-lut ((n i64) (seed i64)) -> (res/Result mlut/Lut3D str)
+    (let ((tot (fx* 3 (fx* n (fx* n n)))))
+      (mlut/lut-from-entries n (fill-nonaffine-lut! (i32-vec-make tot 0) 0 tot seed)))))
