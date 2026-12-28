@@ -297,6 +297,891 @@
                      (fs/resolve-canonical ws p4096)
                      "PATH_MAX")))
 
+;; Checks one row of the Windows spelling table: fs/windows-path-problem holds needle, or nil.
+(def- check-win-spelling (row)
+  (let* ((p (car row))
+         (needle (cdr row))
+         (got (fs/windows-path-problem p)))
+    (cond
+      ((null needle)
+       (assert-equal (cat "windows spelling accepted: " p) nil got))
+      ((and (stringp got) (s/contains got needle) (s/contains got p)) t)
+      (t
+       (error (cat "ASSERTION FAILED windows spelling " (format-sexp p) ": want \"..." needle "...\" but got "
+                   (format-sexp got)))))))
+
+;; Runs the Windows spelling table, which is pure so Linux can pin every row of it.
+(def- check-win-spellings (rows)
+  (if (null rows)
+    t
+    (progn (check-win-spelling (car rows)) (check-win-spellings (cdr rows)))))
+
+;; The spellings fs_safe won't confine on Windows, beside the ones it will. A backslash `..`
+;; belongs in the second group on purpose: the spelling is ordinary, and it's the resolver
+;; that has to follow it out of the workspace and refuse.
+(def test-windows-spellings ()
+  (check-win-spellings
+    (list
+      ;; Shares, devices and verbatim paths, in every separator mix.
+      (cons "\\\\server\\share\\x.txt" "network, device and verbatim")
+      (cons "//server/share/x.txt" "network, device and verbatim")
+      (cons "/\\server/share" "network, device and verbatim")
+      (cons "\\/server/share" "network, device and verbatim")
+      (cons "\\\\?\\C:\\work\\x.txt" "network, device and verbatim")
+      (cons "\\\\.\\NUL" "network, device and verbatim")
+      (cons "\\\\?\\UNC\\server\\share" "network, device and verbatim")
+      ;; Drive-relative paths, this drive included.
+      (cons "C:foo" "drive-relative")
+      (cons "C:" "drive-relative")
+      (cons "z:relative\\x.txt" "drive-relative")
+      ;; Streams, and any other colon past a drive.
+      (cons "foo:bar" "alternate data streams")
+      (cons "sub/file.txt:stream" "alternate data streams")
+      (cons "sub\\file.txt:$DATA" "alternate data streams")
+      (cons "/C:/x.txt" "alternate data streams")
+      (cons "1:foo" "alternate data streams")
+      (cons "C:/work/a:b" "alternate data streams")
+      ;; Reserved device names in any component, any case, with any extension.
+      (cons "CON" "reserved device name")
+      (cons "con.txt" "reserved device name")
+      (cons "sub/NUL" "reserved device name")
+      (cons "sub\\nul.log" "reserved device name")
+      (cons "COM1" "reserved device name")
+      (cons "com0" "reserved device name")
+      (cons "COM9.txt" "reserved device name")
+      (cons "LPT1" "reserved device name")
+      (cons "lpt9.tar.gz" "reserved device name")
+      (cons "AUX" "reserved device name")
+      (cons "PRN" "reserved device name")
+      (cons "CLOCK$" "reserved device name")
+      (cons "CONIN$" "reserved device name")
+      (cons "CONOUT$" "reserved device name")
+      (cons "CON .txt" "reserved device name")
+      (cons (cat "COM" (bytes-byte 194) (bytes-byte 185)) "reserved device name")
+      (cons (cat "LPT" (bytes-byte 194) (bytes-byte 179) ".txt") "reserved device name")
+      (cons "C:/CON/x.txt" "reserved device name")
+      ;; Components Windows would quietly rewrite, and bytes it won't take.
+      (cons "foo." "ends with a dot or a space")
+      (cons "foo " "ends with a dot or a space")
+      (cons ".. " "ends with a dot or a space")
+      (cons "..." "ends with a dot or a space")
+      (cons "sub./x.txt" "ends with a dot or a space")
+      (cons "sub/.. /outside.txt" "ends with a dot or a space")
+      (cons "a*b" "does not allow")
+      (cons "a?b" "does not allow")
+      (cons "a|b" "does not allow")
+      (cons "a<b" "does not allow")
+      (cons "a>b" "does not allow")
+      (cons "a\"b" "does not allow")
+      (cons (cat "a" (bytes-byte 1) "b") "does not allow")
+      ;; Bytes that aren't valid UTF-8: a lone continuation, a truncated sequence, an
+      ;; overlong spelling, both ends of the surrogate range, and past U+10FFFF.
+      (cons (bytes-byte 128) "not valid UTF-8")
+      (cons (cat (bytes-byte 227) (bytes-byte 129)) "not valid UTF-8")
+      (cons (cat (bytes-byte 194) "A") "not valid UTF-8")
+      (cons (cat (bytes-byte 192) (bytes-byte 128)) "not valid UTF-8")
+      (cons (cat (bytes-byte 224) (bytes-byte 128) (bytes-byte 128)) "not valid UTF-8")
+      (cons (cat (bytes-byte 237) (bytes-byte 160) (bytes-byte 128)) "not valid UTF-8")
+      (cons (cat (bytes-byte 237) (bytes-byte 191) (bytes-byte 191)) "not valid UTF-8")
+      (cons (cat (bytes-byte 244) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128)) "not valid UTF-8")
+      (cons (cat (bytes-byte 245) (bytes-byte 128) (bytes-byte 128) (bytes-byte 128)) "not valid UTF-8")
+      (cons (cat "sub/" (bytes-byte 255)) "not valid UTF-8")
+      ;; The 255 limit counts UTF-16 code units, not UTF-8 bytes.
+      (cons (s/repeat "a" 256) "255 UTF-16 code units")
+      (cons (s/repeat (cat (bytes-byte 227) (bytes-byte 129) (bytes-byte 130)) 256) "255 UTF-16 code units")
+      (cons (s/repeat (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128)) 128) "255 UTF-16 code units")
+      (cons "" "empty path")
+      ;; Ordinary Windows paths, dot components and near misses included.
+      (cons "..\\outside.txt" nil)
+      (cons "sub\\file.txt" nil)
+      (cons "sub/../file.txt" nil)
+      (cons "C:/work/a.txt" nil)
+      (cons "c:\\work\\a.txt" nil)
+      (cons "C:\\" nil)
+      (cons "C:/" nil)
+      (cons "/work/a.txt" nil)
+      (cons "\\work\\a.txt" nil)
+      (cons "." nil)
+      (cons ".." nil)
+      (cons ".hidden" nil)
+      (cons "CONSOLE" nil)
+      (cons "COM10" nil)
+      (cons "COM1x" nil)
+      (cons "COM" nil)
+      (cons "LPT" nil)
+      (cons "NULLED.txt" nil)
+      (cons "a b/c d.txt" nil)
+      (cons "f..g" nil)
+      (cons "...a" nil)
+      (cons "C" nil)
+      ;; 90 Japanese characters are 270 UTF-8 bytes and 90 UTF-16 units, well inside.
+      (cons (s/repeat (cat (bytes-byte 227) (bytes-byte 129) (bytes-byte 130)) 90) nil)
+      (cons (s/repeat (cat (bytes-byte 227) (bytes-byte 129) (bytes-byte 130)) 255) nil)
+      (cons (s/repeat (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128)) 127) nil)
+      (cons (s/repeat "a" 255) nil))))
+
+;; One row of a pure policy table: a label, what the policy answered, and what it has to answer.
+(def- check-policy-row (row)
+  (assert-equal (nth 0 row) (nth 2 row) (nth 1 row)))
+
+;; Runs a pure policy table. Every row carries its expected answer as written, so the table
+;; states the rule rather than restating the code that implements it.
+(def- check-policy-rows (rows)
+  (if (null rows)
+    t
+    (progn (check-policy-row (car rows)) (check-policy-rows (cdr rows)))))
+
+;; The host decision, taken from the working directory's spelling and the three probe
+;; answers directly. A removed or unreachable working directory is where this matters: a
+;; missing probe on its own can't mean POSIX, because a Windows drive that went away answers
+;; "not found" for the probe too, and the rows below pin that down in every combination.
+(def test-host-policy ()
+  ;; The probe itself first. It opens with a slash, a dot and only then a backslash, since a
+  ;; backslash straight after the slash would make it a network path, and this module's own
+  ;; Windows spelling rules have to accept it.
+  (let ((probe (fs/HOST-PROBE)))
+    (assert-equal "host probe is 4097 bytes" 4097 (len probe))
+    (assert-equal "host probe starts slash dot backslash" (list 47 46 92 46 92)
+                  (list (byte probe 0) (byte probe 1) (byte probe 2) (byte probe 3) (byte probe 4)))
+    (assert-equal "host probe ends with a backslash" 92 (byte probe 4096))
+    (assert-equal "host probe is a path fs_safe confines" nil (fs/windows-path-problem probe))
+    (assert-equal "short control is a path fs_safe confines" nil (fs/windows-path-problem "/.\\")))
+  ;; A spelling is an answer on its own, whatever the probes would have said.
+  (check-policy-rows
+    (list (list "cwd root is POSIX" (fs/host-kind-policy "/" 'dir 'dir 'dir) 'posix)
+          (list "cwd below root is POSIX" (fs/host-kind-policy "/var/work" 'other 'other 'other) 'posix)
+          (list "cwd on a drive is Windows" (fs/host-kind-policy "C:\\work" 'other 'other 'other) 'windows)
+          (list "cwd on a lowercase drive is Windows" (fs/host-kind-policy "c:/work" 'missing 'missing 'dir) 'windows)
+          (list "share cwd is Windows" (fs/host-kind-policy "\\\\server\\share" 'other 'other 'other) 'windows)
+          (list "slash share cwd probes Windows" (fs/host-kind-policy "//server/share" 'dir 'dir 'dir) 'windows)
+          (list "double slash cwd probes POSIX" (fs/host-kind-policy "//server/share" 'missing 'missing 'dir) 'posix)
+          (list "mixed double separator cwd is no answer"
+                (fs/host-kind-policy "/\\server/share" 'missing 'dir 'dir) 'unknown)
+          (list "device cwd is Windows" (fs/host-kind-policy "\\\\?\\C:\\work" 'other 'other 'other) 'windows)))
+  ;; No working directory at all, in all 27 combinations of the three probe answers. The
+  ;; probe as a directory is Windows, because no POSIX name runs that long. POSIX needs the
+  ;; probe and the short control both missing beside a real root, and every other row is a
+  ;; refusal, the disconnected current drive (nothing there at all) included.
+  (check-policy-rows
+    (list (list "no cwd dir dir dir" (fs/host-kind-policy nil 'dir 'dir 'dir) 'windows)
+          (list "no cwd dir dir missing" (fs/host-kind-policy nil 'dir 'dir 'missing) 'windows)
+          (list "no cwd dir dir other" (fs/host-kind-policy nil 'dir 'dir 'other) 'windows)
+          (list "no cwd dir missing dir" (fs/host-kind-policy nil 'dir 'missing 'dir) 'windows)
+          (list "no cwd dir missing missing" (fs/host-kind-policy nil 'dir 'missing 'missing) 'windows)
+          (list "no cwd dir missing other" (fs/host-kind-policy nil 'dir 'missing 'other) 'windows)
+          (list "no cwd dir other dir" (fs/host-kind-policy nil 'dir 'other 'dir) 'windows)
+          (list "no cwd dir other missing" (fs/host-kind-policy nil 'dir 'other 'missing) 'windows)
+          (list "no cwd dir other other" (fs/host-kind-policy nil 'dir 'other 'other) 'windows)
+          (list "probe missing is not POSIX on its own" (fs/host-kind-policy nil 'missing 'dir 'dir) 'unknown)
+          (list "no cwd missing dir missing" (fs/host-kind-policy nil 'missing 'dir 'missing) 'unknown)
+          (list "no cwd missing dir other" (fs/host-kind-policy nil 'missing 'dir 'other) 'unknown)
+          (list "unreachable cwd on POSIX" (fs/host-kind-policy nil 'missing 'missing 'dir) 'posix)
+          (list "current drive went away" (fs/host-kind-policy nil 'missing 'missing 'missing) 'unknown)
+          (list "no cwd missing missing other" (fs/host-kind-policy nil 'missing 'missing 'other) 'unknown)
+          (list "no cwd missing other dir" (fs/host-kind-policy nil 'missing 'other 'dir) 'unknown)
+          (list "no cwd missing other missing" (fs/host-kind-policy nil 'missing 'other 'missing) 'unknown)
+          (list "no cwd missing other other" (fs/host-kind-policy nil 'missing 'other 'other) 'unknown)
+          (list "no cwd other dir dir" (fs/host-kind-policy nil 'other 'dir 'dir) 'unknown)
+          (list "no cwd other dir missing" (fs/host-kind-policy nil 'other 'dir 'missing) 'unknown)
+          (list "no cwd other dir other" (fs/host-kind-policy nil 'other 'dir 'other) 'unknown)
+          (list "no cwd other missing dir" (fs/host-kind-policy nil 'other 'missing 'dir) 'unknown)
+          (list "no cwd other missing missing" (fs/host-kind-policy nil 'other 'missing 'missing) 'unknown)
+          (list "no cwd other missing other" (fs/host-kind-policy nil 'other 'missing 'other) 'unknown)
+          (list "no cwd other other dir" (fs/host-kind-policy nil 'other 'other 'dir) 'unknown)
+          (list "no cwd other other missing" (fs/host-kind-policy nil 'other 'other 'missing) 'unknown)
+          (list "no cwd and no answers" (fs/host-kind-policy nil 'other 'other 'other) 'unknown)))
+  ;; Spellings neither host would hand back take the same probe route as a missing one.
+  (check-policy-rows
+    (list (list "empty cwd probes POSIX" (fs/host-kind-policy "" 'missing 'missing 'dir) 'posix)
+          (list "empty cwd probes Windows" (fs/host-kind-policy "" 'dir 'dir 'dir) 'windows)
+          (list "drive-relative cwd is no answer" (fs/host-kind-policy "C:work" 'missing 'dir 'dir) 'unknown)
+          (list "unreachable cwd spelling probes POSIX"
+                (fs/host-kind-policy "(unreachable)/work" 'missing 'missing 'dir) 'posix)
+          (list "unreachable cwd spelling, drive gone"
+                (fs/host-kind-policy "(unreachable)/work" 'missing 'missing 'missing) 'unknown)
+          (list "bare drive cwd probes Windows" (fs/host-kind-policy "C:" 'dir 'dir 'dir) 'windows)
+          ;; A POSIX root holding an entry really named `.\`, with the working directory gone:
+          ;; the control finds that entry, so the host stays unnamed and every path refuses.
+          (list "unreachable cwd, root entry dot-backslash is a directory"
+                (fs/host-kind-policy nil 'missing 'dir 'dir) 'unknown)
+          (list "unreachable cwd, root entry dot-backslash is a file"
+                (fs/host-kind-policy nil 'missing 'other 'dir) 'unknown))))
+
+;; The listing, lstat and drive-root decisions, taken from the kernel's answers directly:
+;; a folder that can't be listed, the errors sys-lstat folds into nil, an entry that really
+;; vanished, and a drive that isn't there any more. Modes below are a directory (16877), a
+;; regular file (33188) and a link (41471).
+(def test-windows-policies ()
+  (let* ((accent (cat "caf" (bytes-byte 195) (bytes-byte 137)))
+         (names (fs/windows-folded-names (list ".git" "File.TXT" "sub" accent))))
+    (assert-true "folded names hold the folded spelling" (has names "FILE.TXT"))
+    (assert-false "folded names drop the written spelling" (has names "File.TXT"))
+    (check-policy-rows
+      (list (list "listed component" (fs/windows-listing-policy "C:/ws" "sub" "C:/ws/sub" 0 names) nil)
+            (list "listed with different ASCII case"
+                  (fs/windows-listing-policy "C:/ws" "fIlE.txt" "C:/ws/fIlE.txt" 0 names) nil)
+            (list "hidden name as listed" (fs/windows-listing-policy "C:/ws" ".GIT" "C:/ws/.GIT" 0 names) nil)
+            (list "non-ASCII name as listed" (fs/windows-listing-policy "C:/ws" accent (cat "C:/ws/" accent) 0 names) nil)
+            (list "short name is not listed"
+                  (fs/windows-listing-policy "C:/ws" "GIT~1" "C:/ws/GIT~1" 0 names)
+                  "path component is not in its parent directory listing: C:/ws/GIT~1")
+            (list "absent name is not listed"
+                  (fs/windows-listing-policy "C:/ws" "nope" "C:/ws/nope" 0 names)
+                  "path component is not in its parent directory listing: C:/ws/nope")
+            (list "non-ASCII case does not fold"
+                  (fs/windows-listing-policy "C:/ws" (cat "caf" (bytes-byte 195) (bytes-byte 169)) "C:/ws/x" 0 names)
+                  "path component is not in its parent directory listing: C:/ws/x")
+            (list "empty listing refuses the component"
+                  (fs/windows-listing-policy "C:/ws" "sub" "C:/ws/sub" 0 (fs/windows-folded-names nil))
+                  "path component is not in its parent directory listing: C:/ws/sub")
+            (list "unlistable folder"
+                  (fs/windows-listing-policy "C:/locked" "ws" "C:/locked/ws" -13 names)
+                  "cannot read directory: C:/locked (errno 13)")
+            (list "unlistable root"
+                  (fs/windows-listing-policy "C:/" "ws" "C:/ws" -13 names)
+                  "cannot read directory: C:/ (errno 13)")
+            (list "listing a folder that went away"
+                  (fs/windows-listing-policy "C:/ws" "sub" "C:/ws/sub" -2 names)
+                  "cannot read directory: C:/ws (errno 2)")
+            (list "listing below a file"
+                  (fs/windows-listing-policy "C:/ws" "sub" "C:/ws/sub" -20 names)
+                  "cannot read directory: C:/ws (errno 20)")
+            (list "listing past the path limit"
+                  (fs/windows-listing-policy "C:/ws" "sub" "C:/ws/sub" -36 names)
+                  "cannot read directory: C:/ws (errno 36)")
+            (list "listing I/O error"
+                  (fs/windows-listing-policy "C:/ws" "sub" "C:/ws/sub" -5 names)
+                  "cannot read directory: C:/ws (errno 5)"))))
+  (check-policy-rows
+    (list (list "lstat found a file" (fs/windows-lstat-policy 12 33188 -1 -1) 33188)
+          (list "lstat found a directory" (fs/windows-lstat-policy 12 16877 -1 -1) 16877)
+          (list "lstat found a link" (fs/windows-lstat-policy 12 41471 -1 -1) 41471)
+          (list "longest legal path still stats" (fs/windows-lstat-policy 4095 33188 -1 -1) 33188)
+          (list "path at the limit is too long" (fs/windows-lstat-policy 4096 33188 16877 33188) -36)
+          (list "nil past the limit is not missing" (fs/windows-lstat-policy 5000 -2 16877 -2) -36)
+          (list "raised lstat error" (fs/windows-lstat-policy 12 -1 16877 -2) -1)
+          (list "lstat -20 under a file" (fs/windows-lstat-policy 12 -20 16877 33188) -1)
+          (list "lstat -36 too long" (fs/windows-lstat-policy 12 -36 16877 33188) -1)
+          (list "lstat -13 denied" (fs/windows-lstat-policy 12 -13 16877 -2) -1)
+          (list "lstat -40 loop" (fs/windows-lstat-policy 12 -40 16877 -2) -1)
+          (list "vanished entry" (fs/windows-lstat-policy 12 -2 16877 -2) -2)
+          (list "entry came back" (fs/windows-lstat-policy 12 -2 16877 33188) 33188)
+          (list "entry came back as a link" (fs/windows-lstat-policy 12 -2 16384 41471) 41471)
+          (list "second lstat raised" (fs/windows-lstat-policy 12 -2 16877 -1) -1)
+          (list "second lstat -20" (fs/windows-lstat-policy 12 -2 16877 -20) -1)
+          (list "second lstat -36" (fs/windows-lstat-policy 12 -2 16877 -36) -1)
+          (list "folder replaced by a file" (fs/windows-lstat-policy 12 -2 33188 -2) -1)
+          (list "folder replaced by a junction" (fs/windows-lstat-policy 12 -2 41471 -2) -1)
+          (list "folder went away with its drive" (fs/windows-lstat-policy 12 -2 -2 -2) -1)
+          (list "folder lstat raised" (fs/windows-lstat-policy 12 -2 -1 -2) -1)
+          (list "folder lstat denied" (fs/windows-lstat-policy 12 -2 -13 -2) -1)))
+  (check-policy-rows
+    (list (list "drive root is a directory" (fs/windows-root-policy "C:/" 16877) nil)
+          (list "disconnected drive root" (fs/windows-root-policy "Q:/" -2)
+                "drive root is not a directory: Q:/")
+          (list "drive root lstat raised" (fs/windows-root-policy "Q:/" -1)
+                "drive root is not a directory: Q:/")
+          (list "drive root denied" (fs/windows-root-policy "Q:/" -13)
+                "drive root is not a directory: Q:/")
+          (list "drive root is a file" (fs/windows-root-policy "Q:/" 33188)
+                "drive root is not a directory: Q:/")
+          (list "drive root is a link" (fs/windows-root-policy "Q:/" 41471)
+                "drive root is not a directory: Q:/"))))
+
+;; The folders the memo model below lists, as sys-readdir-result would answer them. `C:/P` is
+;; a folder Windows has made case-sensitive, so `A` and `a` are two folders with different
+;; entries and `sub` and `SUB` are two more, while `C:/Ws` is ordinary and the stub answers
+;; only the first spelling the test asks for. A step that lists it again under another
+;; spelling therefore gets -2 here as well as showing up in the listed count. `C:/Q` holds
+;; the counting walk: `A` and `a` collide there, and each one holds an ordinary
+;; `abcdefghij/klmnopqrst` below it with a different file at the bottom, so a name long
+;; enough for 1,024 case spellings sits two levels under the collision on both sides.
+;; `D:/P/a` can't be listed at all beside a listable `A`, and `C:/Empty` is a clean empty
+;; listing.
+(def- model-lister (dir)
+  (cond
+    ((equal dir "C:/") (list "P" "Ws" "locked" "Empty" "Q"))
+    ((equal dir "C:/wS") (list ".git" "Sub" "file.txt"))
+    ((equal dir "C:/wS/sUb") (list "leaf.txt"))
+    ((equal dir "C:/wS/GIT~1") (list "config"))
+    ((equal dir "C:/P") (list "A" "a" "sub" "SUB" "Other"))
+    ((equal dir "C:/P/A") (list "one.txt" "Sub"))
+    ((equal dir "C:/P/A/Sub") (list "deep.txt"))
+    ((equal dir "C:/P/a") (list ".git"))
+    ((equal dir "C:/P/a/.git") (list "config"))
+    ((equal dir "C:/P/sub") (list "lower.txt"))
+    ((equal dir "C:/P/SUB") (list "upper.txt"))
+    ((equal dir "C:/P/Other") (list "Kind"))
+    ((equal dir "C:/locked") -13)
+    ((equal dir "C:/locked/x") (list "a.txt"))
+    ((equal dir "C:/locked/X") (list "b.txt"))
+    ((equal dir "C:/Empty") nil)
+    ((equal dir "C:/Q") (list "A" "a"))
+    ((equal dir "C:/Q/A") (list "abcdefghij"))
+    ((equal dir "C:/Q/a") (list "abcdefghij"))
+    ((equal dir "C:/Q/A/abcdefghij") (list "upper.txt" "klmnopqrst"))
+    ((equal dir "C:/Q/a/abcdefghij") (list "lower.txt" "klmnopqrst"))
+    ((equal dir "C:/Q/A/abcdefghij/klmnopqrst") (list "deep-upper.txt"))
+    ((equal dir "C:/Q/a/abcdefghij/klmnopqrst") (list "deep-lower.txt"))
+    ((equal dir "D:/") (list "P"))
+    ((equal dir "D:/P") (list "A" "a"))
+    ((equal dir "D:/P/A") (list "one.txt"))
+    ((equal dir "D:/P/a") -13)
+    ((equal dir ".") (list "sub"))
+    ((equal dir "sub") (list "file.txt"))
+    (t -2)))
+
+;; The calls a model stub recorded in log, in order. The log is a real file because that's
+;; what makes the count an observation: a step that skipped a listing or a second lstat
+;; couldn't write the line, whatever it returns.
+(def- model-calls (log) !fs-ro
+  (let ((body (read-file log)))
+    (if (fx= (len body) 0) nil (s/split-lines body))))
+
+;; One memo step against the model, as (listing memo folders-the-stub-was-asked-to-list).
+(def- memo-ask (log cache dir) (!fs-ro !fs-rw)
+  (write-file log "")
+  (bind ((l any) (c any))
+        (fs/windows-listing-step cache dir
+                                 (lambda (d) (append-file log (cat d "\n")) (model-lister d)))
+    (list l c (model-calls log))))
+
+;; Every folder in dirs through the memo in turn, as (memo every-folder-actually-listed), so a
+;; test can count listings across a whole walk rather than one request at a time.
+(def- memo-asks (log cache dirs asked) (!fs-ro !fs-rw)
+  (if (null dirs)
+    (list cache asked)
+    (let ((r (memo-ask log cache (car dirs))))
+      (memo-asks log (nth 1 r) (cdr dirs) (append asked (nth 2 r))))))
+
+;; Copy name[i..] into sb, upper-casing each letter whose bit in bits is set, so one ten
+;; letter name has 1,024 spellings and the walk below doesn't have to spell any of them out.
+(def- case-spelling-loop (name bits i sb)
+  (if (fx>= i (len name))
+    (strbuf-to-str sb)
+    (case-spelling-loop name bits (fx+ i 1)
+                        (strbuf-push-byte! sb (if (fx= (fxand (fxshr bits i) 1) 1)
+                                                (fx- (byte name i) 32)
+                                                (byte name i))))))
+
+;; The spelling of a lower-case name that bits names, letter by letter.
+(def- case-spelling (name bits)
+  (case-spelling-loop name bits 0 (strbuf-new (len name))))
+
+;; The counting walk's requests from spelling i on, as (folder file-in-it entries) rows. The
+;; two sides alternate, and bits spells both ordinary names at once, so every request names
+;; a child and a folder below it in a case no earlier request used on that side.
+(def- memo-walk-reqs (i acc)
+  (if (fx>= i 1024)
+    (reverse acc)
+    (let ((deep (cat (case-spelling "abcdefghij" i) "/" (case-spelling "klmnopqrst" i))))
+      (memo-walk-reqs (fx+ i 1)
+                      (cons (list (cat "C:/Q/a/" deep) "deep-lower.txt" (list "deep-lower.txt"))
+                            (cons (list (cat "C:/Q/A/" deep) "deep-upper.txt" (list "deep-upper.txt"))
+                                  acc))))))
+
+;; One memoized component check against the model, as (problem memo folders-actually-listed).
+;; This is the check a link resolution makes for the file at the bottom of each request.
+(def- memo-problem-ask (log cache req) (!fs-ro !fs-rw)
+  (write-file log "")
+  (bind ((prob any) (c any))
+        (fs/windows-listing-problem-step (nth 0 req) (nth 1 req) (cat (nth 0 req) "/" (nth 1 req)) cache
+                                         (lambda (d) (append-file log (cat d "\n")) (model-lister d)))
+    (list prob c (model-calls log))))
+
+;; Every request's component check through one memo, as (memo folders-actually-listed
+;; checks-that-refused), so the count covers a whole walk of link resolutions.
+(def- memo-walk-problems (log cache reqs asked bad) (!fs-ro !fs-rw)
+  (if (null reqs)
+    (list cache asked bad)
+    (let ((r (memo-problem-ask log cache (car reqs))))
+      (memo-walk-problems log (nth 1 r) (cdr reqs) (append asked (nth 2 r))
+                          (if (null (nth 0 r)) bad (fx+ bad 1))))))
+
+;; Every request's folder listing through one memo, as (memo folders-actually-listed
+;; listings-with-the-wrong-entries). The entries matter beside the count, because a memo
+;; that merged `A` and `a` would list even less while answering for the wrong side.
+(def- memo-walk-listings (log cache reqs asked bad) (!fs-ro !fs-rw)
+  (if (null reqs)
+    (list cache asked bad)
+    (let ((r (memo-ask log cache (nth 0 (car reqs)))))
+      (memo-walk-listings log (nth 1 r) (cdr reqs) (append asked (nth 2 r))
+                          (if (equal (at (nth 0 r) 1) (nth 2 (car reqs))) bad (fx+ bad 1))))))
+
+;; The listing memo itself: one listing per ordinary folder however its case is spelled, an
+;; exact name where a parent's names collide, and an error that stays an error. The counts are
+;; the point as much as the entries, because a memo that stopped memoizing would still answer
+;; every entry correctly while a walk full of links went quadratic again.
+(def- test-windows-memo-log (log) (!fs-ro !fs-rw)
+  ;; An ordinary folder, reached first as C:/wS/sUb. Asking for the deep folder directly lists
+  ;; its ancestors first, in order, and that's the only time any of them is listed.
+  (let* ((r1 (memo-ask log (fs/windows-listing-cache-new) "C:/wS/sUb"))
+         (r2 (memo-ask log (nth 1 r1) "C:/WS/SUB"))
+         (r3 (memo-ask log (nth 1 r2) "C:/ws"))
+         (links (append (rep-list "C:/WS" 20 nil) (rep-list "C:/ws/sub" 20 nil)
+                        (rep-list "C:/wS/SuB" 20 nil) (rep-list "C:/" 20 nil)))
+         (r4 (memo-asks log (nth 1 r3) links nil)))
+    (assert-equal "deep folder lists its ancestors first" (list "C:/" "C:/wS" "C:/wS/sUb") (nth 2 r1))
+    (assert-equal "deep folder entries" (list "leaf.txt") (at (nth 0 r1) 1))
+    (assert-false "ordinary folder keeps folded keys below it" (at (nth 0 r1) 3))
+    (assert-equal "same folder in upper case lists nothing" nil (nth 2 r2))
+    (assert-equal "same folder in upper case is a hit" (list "leaf.txt") (at (nth 0 r2) 1))
+    (assert-equal "same folder in lower case is a hit" (list ".git" "Sub" "file.txt") (at (nth 0 r3) 1))
+    (assert-equal "same folder in lower case lists nothing" nil (nth 2 r3))
+    (assert-equal "80 more requests in 4 spellings list nothing" 0 (len (nth 1 r4)))
+    (assert-equal "3 listings served 83 requests" 3 (len (nth 2 r1)))
+    ;; A name the parent doesn't list can't borrow a folded entry, so it keys exactly.
+    (let* ((r5 (memo-ask log (nth 0 r4) "C:/wS/GIT~1"))
+           (r6 (memo-ask log (nth 1 r5) "C:/wS/git~1")))
+      (assert-equal "unlisted short name lists itself" (list "C:/wS/GIT~1") (nth 2 r5))
+      (assert-equal "another spelling of an unlisted name lists itself" (list "C:/wS/git~1") (nth 2 r6))
+      (assert-false "unlisted folder settles its own names" (at (nth 0 r5) 3))))
+  ;; A case-sensitive parent. `A/one.txt` is real, `a` holds only a hidden `.git`, and the
+  ;; short name of that `.git` has to meet a's own listing rather than A's.
+  (let* ((r1 (memo-ask log (fs/windows-listing-cache-new) "C:/P/A"))
+         (r2 (memo-ask log (nth 1 r1) "C:/P/a"))
+         (r3 (memo-ask log (nth 1 r2) "C:/P/A"))
+         (r4 (memo-ask log (nth 1 r3) "C:/P/sub"))
+         (r5 (memo-ask log (nth 1 r4) "C:/P/SUB"))
+         (r6 (memo-ask log (nth 1 r5) "C:/P/a/.git"))
+         (r7 (memo-ask log (nth 1 r6) "C:/P/Other"))
+         (r8 (memo-ask log (nth 1 r7) "C:/P/OTHER"))
+         (r9 (memo-ask log (nth 1 r8) "C:/P/A/Sub"))
+         (r10 (memo-ask log (nth 1 r9) "C:/P/A/SUB")))
+    (assert-equal "case-sensitive child lists its ancestors first" (list "C:/" "C:/P" "C:/P/A") (nth 2 r1))
+    (assert-equal "A holds its own entries" (list "one.txt" "Sub") (at (nth 0 r1) 1))
+    (assert-equal "a beside A lists itself" (list "C:/P/a") (nth 2 r2))
+    (assert-equal "a holds only the hidden folder" (list ".git") (at (nth 0 r2) 1))
+    (assert-equal "A again is still A" (list "one.txt" "Sub") (at (nth 0 r3) 1))
+    (assert-equal "A again lists nothing" nil (nth 2 r3))
+    (assert-false "A below a colliding parent settles its own names" (at (nth 0 r1) 3))
+    (assert-equal "sub holds its own file" (list "lower.txt") (at (nth 0 r4) 1))
+    (assert-equal "SUB beside sub lists itself" (list "C:/P/SUB") (nth 2 r5))
+    (assert-equal "SUB holds its own file" (list "upper.txt") (at (nth 0 r5) 1))
+    (assert-equal "hidden folder under a" (list "config") (at (nth 0 r6) 1))
+    (assert-equal "A/one.txt appears in A's listing" nil
+                  (fs/windows-listing-policy "C:/P/A" "one.txt" "C:/P/A/one.txt"
+                                             (at (nth 0 r1) 0) (at (nth 0 r1) 2)))
+    (assert-equal "a/GIT~1/config meets a's own listing"
+                  "path component is not in its parent directory listing: C:/P/a/GIT~1"
+                  (fs/windows-listing-policy "C:/P/a" "GIT~1" "C:/P/a/GIT~1"
+                                             (at (nth 0 r2) 0) (at (nth 0 r2) 2)))
+    (assert-equal "one.txt isn't in a's listing"
+                  "path component is not in its parent directory listing: C:/P/a/one.txt"
+                  (fs/windows-listing-policy "C:/P/a" "one.txt" "C:/P/a/one.txt"
+                                             (at (nth 0 r2) 0) (at (nth 0 r2) 2)))
+    ;; Every name in a colliding folder stays exact, the names that didn't collide included,
+    ;; because a case-sensitive folder has no OTHER next to Other to find. That marking stops
+    ;; at the one name, though, so an ordinary folder below A folds again and still can't be
+    ;; reached from a, whose own listing doesn't hold it.
+    (assert-equal "other child of a colliding parent" (list "Kind") (at (nth 0 r7) 1))
+    (assert-equal "OTHER isn't Other below a colliding parent" (list "C:/P/OTHER") (nth 2 r8))
+    (assert-equal "OTHER isn't there" -2 (at (nth 0 r8) 0))
+    (assert-equal "deep folder below A" (list "deep.txt") (at (nth 0 r9) 1))
+    (assert-equal "deep spelling below A is a hit" nil (nth 2 r10))
+    (assert-equal "deep spelling below A holds A's file" (list "deep.txt") (at (nth 0 r10) 1))
+    (let ((r11 (memo-ask log (nth 1 r10) "C:/P/a/SUB")))
+      (assert-equal "SUB below a lists itself" (list "C:/P/a/SUB") (nth 2 r11))
+      (assert-equal "SUB below a isn't A's folder" -2 (at (nth 0 r11) 0))))
+  ;; The counting walk. A tree of links can spell one ordinary folder however it likes, and
+  ;; the collision two levels up doesn't change that, so 2,048 requests over 1,024 spellings
+  ;; on each side list eight folders and no more. Both callers run cold here, the component
+  ;; check behind every link resolution and the listing the walk itself takes, because a
+  ;; memo either one of them dropped would show up as listings rather than wrong entries.
+  (let* ((reqs (memo-walk-reqs 0 nil))
+         (p (memo-walk-problems log (fs/windows-listing-cache-new) reqs nil 0))
+         (l (memo-walk-listings log (fs/windows-listing-cache-new) reqs nil 0))
+         (eight (list "C:/" "C:/Q" "C:/Q/A" "C:/Q/A/abcdefghij" "C:/Q/A/abcdefghij/klmnopqrst"
+                      "C:/Q/a" "C:/Q/a/abcdefghij" "C:/Q/a/abcdefghij/klmnopqrst")))
+    (assert-equal "counting walk requests" 2048 (len reqs))
+    (assert-equal "2,048 link checks below a collision list 8 folders" eight (nth 1 p))
+    (assert-equal "every link check found its own file" 0 (nth 2 p))
+    (assert-equal "2,048 walk listings below a collision list 8 folders" eight (nth 1 l))
+    (assert-equal "every walk listing answered for its own side" 0 (nth 2 l))
+    ;; The entries matter as much as the listings. Remembering every spelling that reached a
+    ;; folder would also list eight folders here, while keeping thousands of full-path keys
+    ;; for them, so the memo has to hold one entry per folder in either caller.
+    (assert-equal "2,048 link checks keep 8 memo entries" 8 (map-len (at (nth 0 p) 0)))
+    (assert-equal "2,048 walk listings keep 8 memo entries" 8 (map-len (at (nth 0 l) 0))))
+  ;; The same tree asked the other way round, and an unlistable `a` beside a listable `A` in
+  ;; both orders. Whichever folder comes first, the other one still answers for itself.
+  (let* ((r1 (memo-ask log (fs/windows-listing-cache-new) "C:/P/a"))
+         (r2 (memo-ask log (nth 1 r1) "C:/P/A"))
+         (r3 (memo-ask log (fs/windows-listing-cache-new) "D:/P/a"))
+         (r4 (memo-ask log (nth 1 r3) "D:/P/A"))
+         (r5 (memo-ask log (fs/windows-listing-cache-new) "D:/P/A"))
+         (r6 (memo-ask log (nth 1 r5) "D:/P/a")))
+    (assert-equal "a first holds the hidden folder" (list ".git") (at (nth 0 r1) 1))
+    (assert-equal "A after a lists itself" (list "C:/P/A") (nth 2 r2))
+    (assert-equal "A after a holds its own entries" (list "one.txt" "Sub") (at (nth 0 r2) 1))
+    (assert-equal "unlistable a is that error" -13 (at (nth 0 r3) 0))
+    (assert-equal "listable A after unlistable a" (list "one.txt") (at (nth 0 r4) 1))
+    (assert-equal "listable A after unlistable a listed itself" (list "D:/P/A") (nth 2 r4))
+    (assert-equal "unlistable a after listable A is that error" -13 (at (nth 0 r6) 0))
+    (assert-equal "unlistable a refuses an existing part" "cannot read directory: D:/P/a (errno 13)"
+                  (fs/windows-listing-policy "D:/P/a" "one.txt" "D:/P/a/one.txt"
+                                             (at (nth 0 r6) 0) (at (nth 0 r6) 2))))
+  ;; An error is memoized as an error and an empty listing as an empty success. Neither one
+  ;; gets asked again, and an unreadable folder leaves the folders below it exact.
+  (let* ((r1 (memo-ask log (fs/windows-listing-cache-new) "C:/locked"))
+         (r2 (memo-ask log (nth 1 r1) "C:/LOCKED"))
+         (r3 (memo-ask log (nth 1 r2) "C:/Empty"))
+         (r4 (memo-ask log (nth 1 r3) "C:/empty"))
+         (r5 (memo-ask log (nth 1 r4) "C:/locked/x"))
+         (r6 (memo-ask log (nth 1 r5) "C:/locked/X"))
+         (r7 (memo-ask log (fs/windows-listing-cache-new) "sub"))
+         (r8 (memo-ask log (nth 1 r7) "SUB")))
+    (assert-equal "listing error keeps its errno" -13 (at (nth 0 r1) 0))
+    (assert-equal "listing error has no entries" nil (at (nth 0 r1) 1))
+    (assert-equal "listing error is memoized" nil (nth 2 r2))
+    (assert-equal "memoized error is still an error" -13 (at (nth 0 r2) 0))
+    (assert-equal "memoized error refuses an existing part" "cannot read directory: C:/locked (errno 13)"
+                  (fs/windows-listing-policy "C:/locked" "x" "C:/locked/x" (at (nth 0 r2) 0) (at (nth 0 r2) 2)))
+    (assert-equal "empty listing is a success" 0 (at (nth 0 r3) 0))
+    (assert-equal "empty listing has no entries" nil (at (nth 0 r3) 1))
+    (assert-equal "empty listing is memoized" nil (nth 2 r4))
+    (assert-equal "folder below an unreadable one" (list "a.txt") (at (nth 0 r5) 1))
+    (assert-equal "its other spelling lists itself" (list "C:/locked/X") (nth 2 r6))
+    (assert-equal "its other spelling answers for itself" (list "b.txt") (at (nth 0 r6) 1))
+    (assert-equal "relative folder lists the working directory first" (list "." "sub") (nth 2 r7))
+    (assert-equal "relative folder in another case is a hit" nil (nth 2 r8))
+    ;; An empty parent holds no name and a missing one couldn't be listed, so the name below
+    ;; either one stays exact even though nothing there collided.
+    (let* ((e1 (memo-ask log (nth 1 r6) "C:/Empty/x"))
+           (e2 (memo-ask log (nth 1 e1) "C:/Empty/X"))
+           (g1 (memo-ask log (nth 1 e2) "C:/gone/x"))
+           (g2 (memo-ask log (nth 1 g1) "C:/gone/X")))
+      (assert-equal "name below an empty folder lists itself" (list "C:/Empty/x") (nth 2 e1))
+      (assert-equal "its other spelling below empty lists itself" (list "C:/Empty/X") (nth 2 e2))
+      (assert-equal "name below a missing folder lists both" (list "C:/gone" "C:/gone/x") (nth 2 g1))
+      (assert-equal "its other spelling below missing lists itself" (list "C:/gone/X") (nth 2 g2))
+      (assert-true "missing folder keeps its names exact" (at (nth 0 g1) 3)))))
+
+;; Slashes in p[i..n), which is how the deep model below knows where its bottom is.
+(def- deep-slashes (p i n acc)
+  (if (fx>= i n)
+    acc
+    (deep-slashes p (fx+ i 1) n (if (fx= (byte p i) 47) (fx+ acc 1) acc))))
+
+;; One chain of ordinary folders named node below C:/, with leaf.txt depth levels down. The
+;; stub doesn't care how a folder was spelled, exactly as Windows doesn't.
+(def- deep-lister (dir depth)
+  (if (fx>= (deep-slashes dir 0 (len dir) 0) depth) (list "leaf.txt") (list "node")))
+
+;; Append levels j..depth of spelling i to sb. Level j takes its case from one bit of i, so
+;; the first eight levels already tell 256 spellings apart and every prefix below them differs
+;; between spellings too. Building into one buffer keeps the fixture itself linear.
+(def- deep-path-loop (i j depth sb)
+  (if (fx>= j depth)
+    (strbuf-to-str sb)
+    (deep-path-loop i (fx+ j 1) depth
+                    (strbuf-push-str! (strbuf-push-byte! sb 47)
+                                      (if (fx= (fxand (fxshr i (fxmod j 8)) 1) 1)
+                                        "NODE"
+                                        "node")))))
+
+;; Spelling i of the folder depth levels below C:/.
+(def- deep-path (i depth)
+  (deep-path-loop i 0 depth (strbuf-push-str! (strbuf-new (fx+ 4 (fx* depth 5))) "C:")))
+
+;; Spellings i..255 of that one deep folder through one memo, as (memo listings-that-were-wrong).
+;; The stub records one byte per listing rather than the path, since the count is the
+;; observation and a log of deep prefixes would be bigger than the memo being measured.
+(def- deep-spellings (log cache i depth bad) (!fs-ro !fs-rw)
+  (if (fx>= i 256)
+    (list cache bad)
+    (bind ((l any) (c any))
+          (fs/windows-listing-step cache (deep-path i depth)
+                                   (lambda (d) (append-file log "x\n") (deep-lister d depth)))
+      (deep-spellings log c (fx+ i 1) depth
+                      (if (equal (at l 1) (list "leaf.txt")) bad (fx+ bad 1))))))
+
+;; This process's peak resident memory in kB from /proc/self/status, or nil without /proc.
+(def- vmhwm-kb () !fs-ro
+  (let* ((st (if (car (sys-stat "/proc/self/status")) (read-file "/proc/self/status") ""))
+         (i (s/index-of st "VmHWM:")))
+    (if (or (null i) (fx< i 0))
+      nil
+      (s/parse-uint (car (s/split-ws (sub st (fx+ i 6) (fx+ i 40))))))))
+
+;; 256 spellings of one folder at each depth, checked as (entries listings wrong). A memo that
+;; kept a full-path key for every prefix of every spelling would hold about 200,000 entries at
+;; depth 800 and hundreds of megabytes beside them, while one short entry per folder holds
+;; depth+1 however the links spell anything.
+(def- deep-check (log depth) (!io !fs-ro !fs-rw)
+  (write-file log "")
+  (let* ((t0 (sys-time-ns))
+         (r (deep-spellings log (fs/windows-listing-cache-new) 0 depth 0))
+         (listings (len (model-calls log)))
+         (entries (map-len (at (nth 0 r) 0))))
+    (print (cat "[PERF] 256 spellings at depth " (str depth) ": " (str entries) " memo entries, "
+                (str listings) " listings, " (str (/ (- (sys-time-ns) t0) 1000000)) " ms"))
+    (list entries listings (nth 1 r))))
+
+;; The memo stays proportional to the folders listed, at depths a tree of links can really
+;; spell and well past them. The peak-memory bound is on the rise in this process's high-water
+;; mark across all three depths, which is generous for one entry per folder and far under what
+;; keeping spellings cost; a fresh process running only depth 2,000 peaks lower still.
+(def- test-windows-memo-deep (log) (!io !fs-ro !fs-rw)
+  (let* ((before (vmhwm-kb))
+         (hundred (deep-check log 100))
+         (eight-hundred (deep-check log 800))
+         (two-thousand (deep-check log 2000))
+         (after (vmhwm-kb)))
+    (assert-equal "256 spellings at depth 100 keep 101 entries" 101 (nth 0 hundred))
+    (assert-equal "256 spellings at depth 100 list 101 folders" 101 (nth 1 hundred))
+    (assert-equal "256 spellings at depth 100 all find the leaf" 0 (nth 2 hundred))
+    (assert-equal "256 spellings at depth 800 keep 801 entries" 801 (nth 0 eight-hundred))
+    (assert-equal "256 spellings at depth 800 list 801 folders" 801 (nth 1 eight-hundred))
+    (assert-equal "256 spellings at depth 800 all find the leaf" 0 (nth 2 eight-hundred))
+    (assert-equal "256 spellings at depth 2,000 keep 2,001 entries" 2001 (nth 0 two-thousand))
+    (assert-equal "256 spellings at depth 2,000 list 2,001 folders" 2001 (nth 1 two-thousand))
+    (assert-equal "256 spellings at depth 2,000 all find the leaf" 0 (nth 2 two-thousand))
+    (if (and before after)
+      (progn
+        (print (cat "[PERF] deep memo peak RSS: " (str before) " kB before, " (str after) " kB after"))
+        (assert-true "deep spellings raise peak RSS by under 60 MB"
+                     (fx< (fx- after before) 61440)))
+      (print "[SKIP] fs_safe deep memo peak RSS: /proc/self/status unavailable"))))
+
+;; The kernel lstat the caller steps below run against: a mode, -2 for the runtime's ambiguous
+;; nil, and -1 for a raised error. `Q:/` is a drive that isn't there and `C:/file` is a file
+;; standing where a folder should be; anything else is a regular file, a path past the limit
+;; included, so only the length check can refuse that one.
+(def- model-statter (p)
+  (cond
+    ((or (equal p "C:/") (equal p "D:/") (equal p "C:/ws") (equal p "C:/P")) 16877)
+    ((or (equal p "Q:/") (equal p "C:/ws/gone.txt") (equal p "C:/file/x") (equal p "C:/gone/x")) -2)
+    ((equal p "C:/ws/denied") -1)
+    ((equal p "C:/gone") -2)
+    (t 33188)))
+
+;; The recording statter itself. `C:/ws/back.txt` isn't there the first time it's stat'ed and
+;; is a file the second time, which is the shape of an entry coming back between the two
+;; lstats, so a caller that skipped the second one answers "missing" here.
+(def- model-stat (log p) (!fs-ro !fs-rw)
+  (let ((seen (member p (model-calls log))))
+    (append-file log (cat p "\n"))
+    (if (equal p "C:/ws/back.txt") (if seen 33188 -2) (model-statter p))))
+
+;; One checked lstat against the model, as (mode paths-the-stub-was-asked-to-stat).
+(def- lstat-ask (log full dir) (!fs-ro !fs-rw)
+  (write-file log "")
+  (let ((m (fs/windows-lstat-step full dir (lambda (p) (model-stat log p)))))
+    (list m (model-calls log))))
+
+;; One resolution start against the model, as (start paths-statted).
+(def- canon-ask (log p cwd) (!fs-ro !fs-rw)
+  (write-file log "")
+  (let ((a (fs/windows-canon-step p cwd (lambda (q) (model-stat log q)))))
+    (list a (model-calls log))))
+
+;; One drive-root check against the model, as (problem paths-statted).
+(def- root-ask (log root) (!fs-ro !fs-rw)
+  (write-file log "")
+  (let ((prob (fs/windows-root-step root (lambda (q) (model-stat log q)))))
+    (list prob (model-calls log))))
+
+;; One link target against the model, as (start root-problem paths-statted).
+(def- link-ask (log tgt stk win) (!fs-ro !fs-rw)
+  (write-file log "")
+  (bind ((ls any) (prob any)) (fs/link-start-step tgt stk win (lambda (q) (model-stat log q)))
+    (list ls prob (model-calls log))))
+
+;; The caller code around the pure policies: the length settled before any lstat, the second
+;; lstat after a nil, and the drive root checked before a segment below it counts, for a
+;; workspace, a candidate and a link target alike. Each row carries the paths actually stat'ed,
+;; since a caller that dropped one of those calls would still satisfy the policy tables above.
+(def- test-windows-callers-log (log) (!fs-ro !fs-rw)
+  (let ((long (cat "C:/" (s/repeat "x" 4093)))
+        (limit (cat "C:/" (s/repeat "x" 4092))))
+    (check-policy-rows
+      (list (list "lstat found a file" (lstat-ask log "C:/ws/file.txt" "C:/ws") (list 33188 (list "C:/ws/file.txt")))
+            (list "missing entry stats folder and entry again" (lstat-ask log "C:/ws/gone.txt" "C:/ws")
+                  (list -2 (list "C:/ws/gone.txt" "C:/ws" "C:/ws/gone.txt")))
+            (list "entry came back between the lstats" (lstat-ask log "C:/ws/back.txt" "C:/ws")
+                  (list 33188 (list "C:/ws/back.txt" "C:/ws" "C:/ws/back.txt")))
+            (list "folder replaced by a file" (lstat-ask log "C:/file/x" "C:/file")
+                  (list -1 (list "C:/file/x" "C:/file" "C:/file/x")))
+            (list "folder went away" (lstat-ask log "C:/gone/x" "C:/gone")
+                  (list -1 (list "C:/gone/x" "C:/gone" "C:/gone/x")))
+            (list "raised lstat isn't repeated" (lstat-ask log "C:/ws/denied" "C:/ws")
+                  (list -1 (list "C:/ws/denied")))
+            (list "path at the limit stats nothing" (lstat-ask log long "C:/") (list -36 nil))
+            (list "longest legal path still stats once" (list (nth 0 (lstat-ask log limit "C:/"))
+                                                              (len (nth 1 (lstat-ask log limit "C:/"))))
+                  (list 33188 1)))))
+  (assert-equal "root step refuses a missing drive"
+                (list "drive root is not a directory: Q:/" (list "Q:/")) (root-ask log "Q:/"))
+  (assert-equal "root step accepts a real root" (list nil (list "C:/")) (root-ask log "C:/"))
+  ;; A workspace or a candidate: the spelling first, then the root, and nothing else stat'ed.
+  (let* ((r1 (canon-ask log "Q:\\ws\\in.txt" nil))
+         (r2 (canon-ask log "c:\\ws\\in.txt" nil))
+         (r3 (canon-ask log "C:work\\in.txt" "C:\\work"))
+         (r4 (canon-ask log "CON" nil))
+         (r5 (canon-ask log "\\ws\\in.txt" "C:\\work"))
+         (r6 (canon-ask log "in.txt" "C:\\work\\ws"))
+         (r7 (canon-ask log "in.txt" "\\\\server\\share"))
+         (r8 (canon-ask log "in.txt" nil))
+         (r9 (canon-ask log "C:\\ws\\" nil)))
+    (assert-equal "missing drive refuses the resolution" "drive root is not a directory: Q:/" (at (nth 0 r1) 0))
+    (assert-equal "missing drive is the locus" "Q:/" (at (nth 0 r1) 1))
+    (assert-equal "missing drive root was stat'ed" (list "Q:/") (nth 1 r1))
+    (assert-equal "real drive starts cleanly" nil (at (nth 0 r2) 0))
+    (assert-equal "drive letter comes back upper case" "C:/" (at (nth 0 r2) 2))
+    (assert-equal "body below the root" "ws/in.txt" (at (nth 0 r2) 3))
+    (assert-equal "real drive root was stat'ed" (list "C:/") (nth 1 r2))
+    (assert-true "drive-relative spelling refused" (stringp (at (nth 0 r3) 0)))
+    (assert-equal "refused spelling stats nothing" nil (nth 1 r3))
+    (assert-true "device name refused" (stringp (at (nth 0 r4) 0)))
+    (assert-equal "device name stats nothing" nil (nth 1 r4))
+    (assert-equal "rooted path takes the working drive" "ws/in.txt" (at (nth 0 r5) 3))
+    (assert-equal "rooted path stat'ed that drive's root" (list "C:/") (nth 1 r5))
+    (assert-equal "relative path joins the working directory" "work/ws/in.txt" (at (nth 0 r6) 3))
+    (assert-equal "share working directory refuses" "current directory is not reachable" (at (nth 0 r7) 0))
+    (assert-equal "share working directory stats nothing" nil (nth 1 r7))
+    (assert-equal "gone working directory refuses" "current directory is not reachable" (at (nth 0 r8) 0))
+    (assert-equal "gone working directory stats nothing" nil (nth 1 r8))
+    (assert-true "trailing separator wants a directory" (at (nth 0 r9) 4)))
+  ;; A link target: a restart onto another drive checks that drive, a rooted one checks the
+  ;; link's own, and a relative one keeps the stack it already verified.
+  (let ((stk (list "C:/ws" "C:/")))
+    (let* ((r (link-ask log "Q:\\ws\\in.txt" stk t)) (ls (nth 0 r)) (prob (nth 1 r)) (asked (nth 2 r)))
+      (assert-equal "junction to a missing drive refused" "drive root is not a directory: Q:/" prob)
+      (assert-equal "junction stat'ed the other drive's root" (list "Q:/") asked)
+      (assert-equal "junction restarts at that root" "Q:/" (at ls 4)))
+    (let* ((r (link-ask log "D:\\data\\x.txt" stk t)) (ls (nth 0 r)) (prob (nth 1 r)) (asked (nth 2 r)))
+      (assert-equal "junction to a real drive" nil prob)
+      (assert-equal "junction stat'ed that root" (list "D:/") asked)
+      (assert-equal "junction segments below the root" (list "data" "x.txt") (at ls 2)))
+    (let* ((r (link-ask log "\\data\\x.txt" stk t)) (ls (nth 0 r)) (prob (nth 1 r)) (asked (nth 2 r)))
+      (assert-equal "rooted target restarts at the link's drive" "C:/" (at ls 4))
+      (assert-equal "rooted target stat'ed that root" (list "C:/") asked)
+      (assert-equal "rooted target is clean" nil prob))
+    (let* ((r (link-ask log "sub\\x.txt" stk t)) (ls (nth 0 r)) (prob (nth 1 r)) (asked (nth 2 r)))
+      (assert-equal "relative target keeps the stack" stk (at ls 1))
+      (assert-equal "relative target stats no root" nil asked)
+      (assert-equal "relative target is clean" nil prob))
+    (let* ((r (link-ask log "\\\\server\\share\\x" stk t)) (ls (nth 0 r)) (prob (nth 1 r)) (asked (nth 2 r)))
+      (assert-true "share target refused as a spelling" (stringp (at ls 0)))
+      (assert-equal "share target stats nothing" nil asked))
+    (let* ((r (link-ask log "j\\..\\..\\x.txt" stk t)) (ls (nth 0 r)) (prob (nth 1 r)) (asked (nth 2 r)))
+      (assert-true "target climbing after a named component refused" (stringp (at ls 0)))
+      (assert-equal "climbing target stats nothing" nil asked))
+    (let* ((r (link-ask log "/etc/x" (list "/") nil)) (ls (nth 0 r)) (prob (nth 1 r)) (asked (nth 2 r)))
+      (assert-equal "POSIX absolute target restarts at the root" (list "/") (at ls 1))
+      (assert-equal "POSIX target stats no drive root" nil asked)
+      (assert-equal "POSIX target is clean" nil prob))))
+
+;; The memo model, recording its listings in the test's own scratch directory.
+(def test-windows-memo (base-dir) (!io !fs-ro !fs-rw)
+  (test-windows-memo-log (cat base-dir "/model-listings.log"))
+  (test-windows-memo-deep (cat base-dir "/model-deep-listings.log")))
+
+;; The caller model, recording its lstats the same way.
+(def test-windows-callers (base-dir) (!fs-ro !fs-rw)
+  (test-windows-callers-log (cat base-dir "/model-lstats.log")))
+
+;; POSIX keeps POSIX meanings: the Windows list above names ordinary files here, and fs_safe
+;; has to confine them as the in-workspace files they are rather than refuse them.
+(def test-posix-spellings (base-dir) (!io !fs-ro !fs-rw !exec !try !dyn)
+  (let* ((ws (cat base-dir "/posixws"))
+         (_m (sys-mkdir ws))
+         (_m2 (sys-mkdir (cat base-dir "/posix-outside")))
+         (_s (write-file (cat base-dir "/posix-outside/secret.txt") "outside secret")))
+    (write-file (cat ws "/..\\outside.txt") "backslash name")
+    (write-file (cat ws "/C:foo") "drive name")
+    (write-file (cat ws "/foo:bar") "colon name")
+    (write-file (cat ws "/CON") "console name")
+    (write-file (cat ws "/NUL.txt") "nul name")
+    (write-file (cat ws "/sub\\file.txt") "nested-looking name")
+    (write-file (cat ws "/trailing.") "trailing dot name")
+    (write-file (cat ws "/trailbs\\") "trailing backslash name")
+    (sh-ok (list "/bin/ln" "-s" "..\\outside.txt" (cat ws "/bslink")))
+    (assert-ok-val "POSIX backslash name stays inside" "POSIX backslash path" (cat ws "/..\\outside.txt")
+                   (fs/resolve-canonical ws "..\\outside.txt"))
+    (assert-equal "POSIX backslash name reads its own file" "backslash name"
+                  (read-file (cdr (fs/resolve-canonical ws "..\\outside.txt"))))
+    (assert-ok-val "POSIX drive-looking name" "POSIX drive path" (cat ws "/C:foo")
+                   (fs/resolve-canonical ws "C:foo"))
+    (assert-ok-val "POSIX colon name" "POSIX colon path" (cat ws "/foo:bar")
+                   (fs/resolve-canonical ws "foo:bar"))
+    (assert-ok-val "POSIX device-looking name" "POSIX CON path" (cat ws "/CON")
+                   (fs/resolve-canonical ws "CON"))
+    (assert-ok-val "POSIX trailing dot name" "POSIX trailing path" (cat ws "/trailing.")
+                   (fs/resolve-canonical ws "trailing."))
+    (assert-ok-val "POSIX backslash link target" "POSIX backslash link path" (cat ws "/..\\outside.txt")
+                   (fs/resolve-canonical ws "bslink"))
+    ;; A trailing backslash is the last byte of a POSIX name, never a separator, and it
+    ;; doesn't ask for a directory either: this file would fail both ways if it did.
+    (assert-ok-val "POSIX trailing backslash name" "POSIX trailing backslash path" (cat ws "/trailbs\\")
+                   (fs/resolve-canonical ws "trailbs\\"))
+    (assert-equal "POSIX trailing backslash reads its own file" "trailing backslash name"
+                  (read-file (cdr (fs/resolve-canonical ws "trailbs\\"))))
+    (assert-equal "POSIX trailing backslash realpath" (cons t (cat ws "/trailbs\\"))
+                  (fs/realpath-m (cat ws "/trailbs\\")))
+    (assert-false "POSIX trailing backslash is no link" (fs/symlink-ancestor-p (cat ws "/trailbs\\") nil))
+    (assert-false "POSIX real escape still fails" (car (fs/resolve-canonical ws "../posix-outside/secret.txt")))
+    (let* ((r (fs/walk-files-safe ws ws)) (files (cdr r)))
+      (assert-true "POSIX walk ok" (car r))
+      (if (stringp files) (error files)
+        (progn
+          (assert-all-under "POSIX walk containment" files ws)
+          (assert-true "POSIX walk keeps colon name" (not (null (member (cat ws "/foo:bar") files))))
+          (assert-true "POSIX walk keeps CON" (not (null (member (cat ws "/CON") files))))
+          (assert-true "POSIX walk keeps the trailing backslash name"
+                       (not (null (member (cat ws "/trailbs\\") files)))))))))
+
+;; The confinement edges that need a real tree: a sibling whose name extends the workspace's,
+;; the root itself as a workspace, and links of every shape. Linux can only build the POSIX
+;; half, so the Windows-only target spellings go through the pure table here and through real
+;; links in the Win64 fixture, which runs this same list under Wine.
+(def test-confinement-edges (base-dir) (!io !fs-ro !fs-rw !exec !try !dyn)
+  (let* ((edge (cat base-dir "/edge"))
+         (ws (cat edge "/ws")))
+    (sh-ok (list "/bin/mkdir" "-p" (cat ws "/sub") (cat ws "/d1/d2/d3") (cat edge "/ws-evil") (cat edge "/outside")))
+    (write-file (cat ws "/in.txt") "inside")
+    (write-file (cat ws "/sub/file.txt") "deep")
+    (write-file (cat ws "/d1/x.txt") "d1x")
+    (write-file (cat edge "/x.txt") "parentx")
+    (write-file (cat edge "/ws-evil/f") "evil")
+    (write-file (cat edge "/outside/secret.txt") "secret")
+    (sh-ok (list "/bin/ln" "-s" "sub/file.txt" (cat ws "/relin")))
+    (sh-ok (list "/bin/ln" "-s" "../ws/in.txt" (cat ws "/relup")))
+    (sh-ok (list "/bin/ln" "-s" (cat ws "/in.txt") (cat ws "/absin")))
+    (sh-ok (list "/bin/ln" "-s" "../outside/secret.txt" (cat ws "/relout")))
+    (sh-ok (list "/bin/ln" "-s" (cat edge "/outside/secret.txt") (cat ws "/absout")))
+    (sh-ok (list "/bin/ln" "-s" "d1/d2/d3" (cat ws "/j")))
+    (sh-ok (list "/bin/ln" "-s" "j/../../x.txt" (cat ws "/l")))
+    ;; A sibling prefix isn't inside, however it's spelled.
+    (assert-fail-msg "sibling prefix escape" (fs/resolve-canonical ws "../ws-evil/f") "escapes workspace")
+    (assert-fail-msg "sibling prefix absolute" (fs/resolve-canonical ws (cat edge "/ws-evil/f")) "escapes workspace")
+    ;; The root as a workspace holds everything below it, and `..` can't climb past it. The
+    ;; drive-root spelling itself is in the pure table (`C:\\` accepted) and runs for real
+    ;; in the Win64 fixture.
+    (assert-equal "root workspace" (cons t (cat ws "/in.txt"))
+                  (fs/resolve-canonical "/" (cat (sub ws 1 (len ws)) "/in.txt")))
+    (assert-equal "root workspace dotdot" (cons t "/") (fs/resolve-canonical "/" ".."))
+    (assert-equal "root workspace absolute" (cons t (cat ws "/in.txt")) (fs/resolve-canonical "/" (cat ws "/in.txt")))
+    ;; Links that land inside are approved with the path they really name.
+    (assert-equal "relative link inside" (cons t (cat ws "/sub/file.txt")) (fs/resolve-canonical ws "relin"))
+    (assert-equal "relative link up and back inside" (cons t (cat ws "/in.txt")) (fs/resolve-canonical ws "relup"))
+    (assert-equal "absolute link inside" (cons t (cat ws "/in.txt")) (fs/resolve-canonical ws "absin"))
+    ;; Links that land outside aren't, relative or absolute.
+    (assert-fail-msg "relative link outside" (fs/resolve-canonical ws "relout") "escapes workspace")
+    (assert-fail-msg "absolute link outside" (fs/resolve-canonical ws "absout") "escapes workspace")
+    ;; Share and drive-relative targets are spellings Windows confinement refuses outright.
+    (check-win-spellings
+      (list (cons "\\\\server\\share\\secret.txt" "network, device and verbatim")
+            (cons "C:..\\outside\\secret.txt" "drive-relative")
+            (cons "\\edge\\outside\\secret.txt" nil)))
+    ;; POSIX resolves `j/../../x.txt` physically, through the link `j`, and the kernel
+    ;; agrees, so this stays approved here. Windows collapses the same target lexically and
+    ;; opens the parent's file, which is why the Win64 fixture expects a refusal.
+    (assert-equal "POSIX link with dotdot after a name" (cons t (cat ws "/d1/x.txt")) (fs/resolve-canonical ws "l"))
+    (assert-equal "kernel reads the same file" "d1x" (read-file (cat ws "/l")))))
+
+
 ;; Builds a chain of n relative symlinks dir/<pfx><i> -> <pfx><i+1> ending at the regular file dir/<pfx><n>.
 (def- setup-chain ((dir str) (pfx str) (i i64) (n i64)) (!io !fs-ro !fs-rw !exec !try !dyn)
   (if (fx>= i n)
@@ -551,6 +1436,13 @@
     (test-walk-files-safe ws outside)
     (test-symlink-diamond base-dir)
     (test-resolution-edges ws)
+    (test-windows-spellings)
+    (test-host-policy)
+    (test-windows-policies)
+    (test-windows-memo base-dir)
+    (test-windows-callers base-dir)
+    (test-posix-spellings base-dir)
+    (test-confinement-edges base-dir)
     (test-symlink-budget base-dir)
     (test-walk-confinement base-dir)
     (test-permissions base-dir outside)

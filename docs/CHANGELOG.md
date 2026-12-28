@@ -488,6 +488,25 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   its exact POSIX spelling through `/usr/bin/env -0`. A name that can't occur there, such as `""`, returns
   `nil` rather than `-38`, as it does on Windows. Targets without `!exec` (Wasm32 and Wasm32-WASI, Android,
   iOS) reject the call while compiling.
+- **Win64 `fs_safe` confinement:** the library now confines drive paths on Windows instead of
+  reading a backslash as part of a name, so `..\secret.txt` gets the refusal `../secret.txt`
+  always got, in both runtimes. Either separator separates there, a drive root bounds how far
+  `..` can climb, and an absolute junction target read under ACR restarts resolution at its own
+  drive, which is what lets confinement see the escape. Spellings the library can't confine
+  exactly are errors (shares and device or verbatim paths, drive-relative paths, alternate data
+  streams, reserved device names, components ending in a dot or a space), for an argument, a
+  link target and a directory entry alike. Linux keeps POSIX meanings throughout, and the
+  filesystem parity suite checks the whole list under Wine at `-O1` and `-O2` while reading and
+  writing only what `fs_safe` approved, folders that can't be listed and a working directory
+  removed underneath the program included. One call lists a folder at most once, so a Wine
+  walk over 1,000 files and 1,000 links into the same folder runs about 5x faster than the
+  same walk would with a fresh listing per link. That memo folds case only where a parent's
+  listing proves one folder has the name, so a folder made case-sensitive keeps its `A` and
+  its `a` apart. A child names its parent by a small integer ID and itself by one name, so
+  the memo holds one short entry per listed folder instead of growing with the spellings a
+  tree of links disagrees about, and a Linux model suite counts the listings, the memo entries
+  and the lstats the caller code actually makes.
+
 - The OS media gate's decisions moved from C to Typed Alien-S (`ext/audio_rt/native/adsp_os_media_gate.c`:
   118 to 96 lines, and the public header didn't change). Gate steps chase the ring's stored permit pointer and
   own every argument check, authorization, frame cap, and mute around the caller callbacks, because Alien-S

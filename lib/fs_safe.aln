@@ -1,7 +1,7 @@
 ;;; lib/fs_safe.aln -- Syscall-backed canonical filesystem confinement helpers
 ;;;
 ;;; Syscall-backed canonical filesystem confinement helpers using:
-;;;   sys-lstat, sys-readlink, sys-readdir, sys-getcwd (capabilities: !fs-ro !try)
+;;;   sys-lstat, sys-readlink, sys-readdir, sys-readdir-result, sys-getcwd (capabilities: !fs-ro !try)
 ;;;
 ;;; Complements pure lexical helpers in `path` with canonical symlink resolution
 ;;; across all intermediate directory components and safe directory traversal.
@@ -16,12 +16,62 @@
 ;;; directory can be listed and does not contain it; an unlistable or unsearchable parent, an
 ;;; entry that is listed but cannot be stat'ed, and a non-directory used as an intermediate
 ;;; component are errors, never "not a symlink".
+;;;
+;;; Windows gets Windows rules, and only Windows does. There either separator separates, a drive
+;;; root such as `C:/` is the bottom of the resolution stack, and spellings this module cannot
+;;; confine exactly (drive-relative paths, shares and device or verbatim paths, alternate data
+;;; streams, reserved device names, components ending in a dot or a space) are errors, whether
+;;; they arrive as an argument, as a link target, or as a directory entry. A POSIX host keeps
+;;; POSIX meanings, so a file really named `..\notes`, `a:b` or `CON` stays an ordinary file.
+;;; Canonical Windows answers always use `/` and an uppercase drive letter.
+;;;
+;;; On Windows any answer other than "found" or "not found" refuses the path at once: a
+;;; listing error never reads as an empty folder, an lstat error never reads as missing, an
+;;; existing component must appear in its parent's actual listing (so an 8.3 short name such
+;;; as `GIT~1` can't stand in for a hidden name), and a host the probe can't name refuses
+;;; everything. An unlistable parent therefore refuses the existing parts below it, up to
+;;; the drive root, while a name that isn't there at all stays missing, because only a nil
+;;; repeated under a folder that's still a real directory counts as missing and no listing
+;;; is asked about it. The drive root itself has to be a real directory before any segment
+;;; below it counts as missing, since Windows maps a disconnected mapped drive to "not
+;;; found" as well. A link target that climbs with `..` after a named component is refused
+;;; too, because Windows collapses such a target lexically while a physical walk would
+;;; follow the junction first, and the two readings can name different files.
+;;;
+;;; One public call lists a Windows directory at most once. The workspace resolution, the
+;;; candidate resolution and the walk share a single memo that holds the listing's entries
+;;; beside a set of their folded names, so checking a component is a set lookup rather than
+;;; another listing and another scan. Each listed folder gets a small integer ID, and a
+;;; folder below it keys by that ID beside its one name, folded only where the parent's
+;;; listing has no folding collision and holds the name. A parent holding `A` beside `a`
+;;; therefore gives those two folders different IDs, while an ordinary folder below either
+;;; one still shares a single listing across its spellings, because its key names the parent
+;;; it actually sits in. The memo holds one short key per listed folder and the single last
+;;; folder asked for, so neither its size nor a listing depends on how many spellings a tree
+;;; of links disagrees about. The decisions behind the host probe, the listing check and
+;;; the lstat errors are pure policy functions,
+;;; and the memo, lstat, drive-root, link-restart and resolution-start steps that call them
+;;; take the kernel call itself, so a Linux suite can pin every row and count every listing.
 
 (module fs_safe
   (import path :as path)
   (export symlink-p
           has-descendant-after-p
           apple-sys-link-policy-p
+          windows-path-problem
+          HOST-PROBE
+          host-kind-policy
+          windows-folded-names
+          windows-listing-policy
+          windows-listing-cache-new
+          windows-listing-step
+          windows-listing-problem-step
+          windows-lstat-policy
+          windows-lstat-step
+          windows-root-policy
+          windows-root-step
+          link-start-step
+          windows-canon-step
           symlink-ancestor-p
           realpath-m
           resolve-canonical
@@ -40,18 +90,318 @@
   ;; Memoization map caching component classifications over one resolution.
   (type MemoMap (map str Classification))
 
+  ;; One Windows directory listing, taken once per public call: 0 on success or the negative
+  ;; errno sys-readdir-result gave, the entry names as the directory spells them, the set of
+  ;; those names with ASCII case folded, which is how the listing answers membership, and
+  ;; whether a name below this one has to stay exact in its memo key. That marking is t
+  ;; when two entries collide once folded (a case-sensitive folder holding `A` and `a`) and
+  ;; when the folder couldn't be listed at all, since an unreadable folder proves nothing
+  ;; about its names. It speaks for this folder alone and isn't handed down: a folder below
+  ;; a colliding parent settles its own names from its own listing. The last field is the
+  ;; small integer ID the memo gave this folder, which is all a child needs to name its
+  ;; parent in a short key.
+  (type Listing (tuple i64 (list str) (map str bool) bool i64))
+
+  ;; The per-call memo of Windows listings: one listing per short folder key, the next ID to
+  ;; hand out, and the single last folder asked for, as the raw path the caller spelled beside
+  ;; its listing (nil before the first request). A folder's key is its parent's ID plus its own
+  ;; name, folded or exact as the parent's listing settles, and a root keys by its folded
+  ;; spelling, which is only a few bytes. No other spelling is kept, so the entries stay
+  ;; proportional to the folders listed however many ways links spell them, while that one
+  ;; last folder still lets a walk going down a component at a time find each parent at once.
+  (type ListingCache (tuple (map str Listing) i64 str (? Listing)))
+
   ;; Tagged path resolution result: `(t . resolved-path)` on success, `(nil . err-msg)` on failure.
   (type PathResult (pair bool str))
 
   ;; Tagged directory-walk result: `(t . file-list)` or `(nil . err-msg)`; callers interpret the payload by tag.
   (type WalkResult (pair bool (or PathList str)))
 
-  ;; Resolution state 4-tuple carrying ok flag, canonical stack or error message, pending segments or error
-  ;; locus (a directory path, 'loop, or nil), and the resolved kind.
-  (type ResolveVec (tuple bool (or PathList str) (? (or PathList str sym)) (? sym)))
+  ;; Resolution state carrying an ok flag, a canonical stack or error message, pending segments or an
+  ;; error locus (a directory path, 'loop, or nil), the resolved kind, and the call's listing memo,
+  ;; which every outcome carries onward so a failure doesn't throw away what it already listed.
+  (type ResolveVec (tuple bool (or PathList str) (? (or PathList str sym)) (? sym) ListingCache))
 
-  ;; Traversal state 2-tuple carrying optional error string and accumulated paths.
-  (type WalkState (tuple (? str) PathList))
+  ;; Traversal state carrying an optional error string, accumulated paths, and the listing memo.
+  (type WalkState (tuple (? str) PathList ListingCache))
+
+  ;; An absolute path split for resolution: optional error, the root resolution may not climb
+  ;; above (`/` or a drive root such as `C:/`), the `/`-separated body below it, and whether a
+  ;; trailing separator requires a directory.
+  (type AbsPath (tuple (? str) str str bool))
+
+  ;; Where a link target starts resolving: optional error, the canonical prefix stack it starts
+  ;; from, its segments, whether a trailing separator requires a directory, and the Windows
+  ;; drive root it restarts at (nil when it keeps the stack, and always nil on POSIX), which
+  ;; the caller verifies before trusting any segment below it.
+  (type LinkStart (tuple (? str) PathList PathList bool (? str)))
+
+  ;; Where a Windows resolution starts: optional error, the error's locus (the drive root
+  ;; when the root check is what failed, and nil otherwise), the root it may not climb above,
+  ;; the `/`-separated body below it, and whether a trailing separator requires a directory.
+  (type CanonStart (tuple (? str) (? str) str str bool))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Windows path spellings (pure, so Linux can test every one of them)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Windows separates components with either slash, and it returns backslashes itself.
+  (def- win-sep-p ((b i64)) -> bool
+    (or (fx= b 47) (fx= b 92)))
+
+  ;; True for an ASCII letter, which is all a drive name may be.
+  (def- win-alpha-p ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
+
+  ;; The uppercase spelling of an ASCII byte; device names match without regard to case.
+  (def- win-upper ((b i64)) -> i64
+    (if (and (fx>= b 97) (fx<= b 122)) (fx- b 32) b))
+
+  ;; True when p opens with a drive such as `C:`, rooted or not.
+  (def- win-drive-p ((p str)) -> bool
+    (and (fx> (len p) 1) (win-alpha-p (byte p 0)) (fx= (byte p 1) 58)))
+
+  ;; True for a path from a drive's root, such as `C:\work` or `C:/work`.
+  (def- win-drive-root-p ((p str)) -> bool
+    (and (win-drive-p p) (fx> (len p) 2) (win-sep-p (byte p 2))))
+
+  ;; True when p opens with two separators in any mix, which is how every share, device and
+  ;; verbatim path starts (`\\server\share`, `//server/share`, `\\?\C:\x`, `\\.\NUL`).
+  (def- win-two-sep-p ((p str)) -> bool
+    (and (fx> (len p) 1) (win-sep-p (byte p 0)) (win-sep-p (byte p 1))))
+
+  ;; True when seg[0..e) spells name once ASCII case is ignored.
+  (def- win-stem-eq-p ((seg str) (e i64) (name str) (i i64)) -> bool
+    (cond
+      ((not (fx= e (len name))) nil)
+      ((fx>= i e) t)
+      ((fx= (win-upper (byte seg i)) (byte name i)) (win-stem-eq-p seg e name (fx+ i 1)))
+      (t nil)))
+
+  ;; True for the two UTF-8 bytes of a superscript 1, 2 or 3 at seg[i..), which Windows reads
+  ;; as a digit when it decides whether a name is a serial or parallel device.
+  (def- win-superscript-p ((seg str) (i i64)) -> bool
+    (and (fx= (byte seg i) 194)
+         (let ((b (byte seg (fx+ i 1))))
+           (or (fx= b 185) (fx= b 178) (fx= b 179)))))
+
+  ;; True when the stem seg[0..e) is a name Windows opens as a device instead of a file.
+  (def- win-device-p ((seg str) (e i64)) -> bool
+    (cond
+      ((fx= e 3)
+       (or (win-stem-eq-p seg e "CON" 0) (win-stem-eq-p seg e "PRN" 0)
+           (win-stem-eq-p seg e "AUX" 0) (win-stem-eq-p seg e "NUL" 0)))
+      ((or (fx= e 4) (fx= e 5))
+       (and (or (win-stem-eq-p seg 3 "COM" 0) (win-stem-eq-p seg 3 "LPT" 0))
+            (if (fx= e 4)
+              (and (fx>= (byte seg 3) 48) (fx<= (byte seg 3) 57))
+              (win-superscript-p seg 3))))
+      ((fx= e 6) (or (win-stem-eq-p seg e "CLOCK$" 0) (win-stem-eq-p seg e "CONIN$" 0)))
+      ((fx= e 7) (win-stem-eq-p seg e "CONOUT$" 0))
+      (t nil)))
+
+  ;; End of a component's stem: the first dot, with the spaces Windows ignores in front of it
+  ;; dropped as well, so `CON .txt` is still the console.
+  (def- win-stem-end ((seg str) (e i64)) -> i64
+    (if (and (fx> e 0) (fx= (byte seg (fx- e 1)) 32))
+      (win-stem-end seg (fx- e 1))
+      e))
+
+  ;; True when seg[i..n) holds a byte Windows won't take in a name (a control, or one of
+  ;; `<>"|?*`). The colon gets its own answer, since a colon means a stream, not a typo.
+  (def- win-bad-byte-p ((seg str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((b (byte seg i)))
+        (or (fx< b 32) (fx= b 60) (fx= b 62) (fx= b 34) (fx= b 124) (fx= b 63) (fx= b 42)
+            (win-bad-byte-p seg (fx+ i 1) n)))))
+
+
+  ;; True for a UTF-8 continuation byte.
+  (def- win-cont-p ((b i64)) -> bool
+    (and (fx>= b 128) (fx<= b 191)))
+
+  ;; UTF-16 code units in seg[i..n) added to acc, or -1 when the bytes aren't valid UTF-8. The
+  ;; second byte ranges below are the whole validation: they rule out overlong spellings, the
+  ;; surrogates U+D800..U+DFFF (a lone surrogate has no UTF-8 spelling Windows could mean),
+  ;; and code points past U+10FFFF, while an astral character counts as the pair it is.
+  (def- win-utf16-loop ((seg str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((b (byte seg i)))
+        (cond
+          ((fx< b 128) (win-utf16-loop seg (fx+ i 1) n (fx+ acc 1)))
+          ((and (fx>= b 194) (fx<= b 223) (fx< (fx+ i 1) n) (win-cont-p (byte seg (fx+ i 1))))
+           (win-utf16-loop seg (fx+ i 2) n (fx+ acc 1)))
+          ((and (fx>= b 224) (fx<= b 239) (fx< (fx+ i 2) n)
+                (let ((c (byte seg (fx+ i 1))))
+                  (cond ((fx= b 224) (and (fx>= c 160) (fx<= c 191)))
+                        ((fx= b 237) (and (fx>= c 128) (fx<= c 159)))
+                        (t (win-cont-p c))))
+                (win-cont-p (byte seg (fx+ i 2))))
+           (win-utf16-loop seg (fx+ i 3) n (fx+ acc 1)))
+          ((and (fx>= b 240) (fx<= b 244) (fx< (fx+ i 3) n)
+                (let ((c (byte seg (fx+ i 1))))
+                  (cond ((fx= b 240) (and (fx>= c 144) (fx<= c 191)))
+                        ((fx= b 244) (and (fx>= c 128) (fx<= c 143)))
+                        (t (win-cont-p c))))
+                (win-cont-p (byte seg (fx+ i 2))) (win-cont-p (byte seg (fx+ i 3))))
+           (win-utf16-loop seg (fx+ i 4) n (fx+ acc 2)))
+          (t -1)))))
+
+  ;; UTF-16 code units in one component, or -1 when it isn't valid UTF-8.
+  (def- win-utf16-units ((seg str)) -> i64
+    (win-utf16-loop seg 0 (len seg) 0))
+
+  ;; Why one Windows component can't be confined, or nil. Dot components pass; the resolver is
+  ;; what decides where they lead.
+  (def- win-seg-problem ((seg str)) -> (? str)
+    (let* ((n (len seg))
+           (units (if (or (equal seg ".") (equal seg "..")) 0 (win-utf16-units seg))))
+      (cond
+        ((or (equal seg ".") (equal seg "..")) nil)
+        ((fx< units 0) "a component is not valid UTF-8")
+        ((fx> units 255) "a component exceeds 255 UTF-16 code units")
+        ((fx>= (bytes-find-byte seg 0 58) 0) "alternate data streams are not supported")
+        ((win-bad-byte-p seg 0 n) "a component holds a character Windows does not allow")
+        ((let ((last (byte seg (fx- n 1)))) (or (fx= last 46) (fx= last 32)))
+         "a component ends with a dot or a space")
+        ((let ((dot (bytes-find-byte seg 0 46)))
+           (win-device-p seg (win-stem-end seg (if (fx< dot 0) n dot))))
+         "a component is a reserved device name")
+        (t nil))))
+
+  ;; Index of the next Windows separator at or after i, or the end of p.
+  (def- win-next-sep ((p str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (win-sep-p (byte p i)))
+      i
+      (win-next-sep p (fx+ i 1) n)))
+
+  ;; The first component problem in p[i..n), scanning each byte once, or nil.
+  (def- win-segs-problem ((p str) (i i64) (n i64)) -> (? str)
+    (let ((s (if (and (fx< i n) (win-sep-p (byte p i))) (fx+ i 1) i)))
+      (cond
+        ((fx>= i n) nil)
+        ((not (fx= s i)) (win-segs-problem p s n))
+        (t
+         (let* ((e (win-next-sep p i n))
+                (prob (win-seg-problem (sub p i e))))
+           (if (null prob) (win-segs-problem p e n) prob))))))
+
+  ;; Why this module won't confine p on Windows, as a message naming p, or nil when it will.
+  ;; Pure, and it answers the same on every host, so a Linux suite can pin the whole list: a
+  ;; share, device or verbatim path (two leading separators in any mix), a drive-relative path
+  ;; such as `C:work` (the other drives' directories aren't ours to guess), an alternate data
+  ;; stream (`file.txt:stream`, and any other colon past a drive), a reserved device name in
+  ;; any component (`CON`, `nul.txt`, `COM1`, `LPT9`, `AUX`, `PRN`, `CLOCK$`, `CONIN$`,
+  ;; `CONOUT$`, a superscript digit included), a component Windows would quietly rewrite
+  ;; because it ends in a dot or a space (`.. `, `sub.`), and a byte Windows won't take in a
+  ;; name, bytes that aren't valid UTF-8 (a lone surrogate included), and a component past
+  ;; 255 UTF-16 code units, which is the limit Windows counts. Backslashes, dot components and a drive root are all fine; resolving them is the
+  ;; resolver's job. The resolvers below ask this only on Windows.
+  (def windows-path-problem ((p str)) -> (? str)
+    (cond
+      ((fx= (len p) 0) "empty path")
+      ((win-two-sep-p p) (cat "Windows network, device and verbatim paths are not supported: " p))
+      ((and (win-drive-p p) (not (win-drive-root-p p)))
+       (cat "Windows drive-relative paths are not supported: " p))
+      (t
+       (let ((prob (win-segs-problem p (if (win-drive-root-p p) 3 0) (len p))))
+         (if (null prob) nil (cat "Windows path rejected, " prob ": " p))))))
+
+  ;; Copy p[i..n) into sb with every backslash turned into a slash.
+  (def- win-slashify-loop ((p str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (win-slashify-loop p (fx+ i 1) n
+                         (strbuf-push-byte! sb (if (fx= (byte p i) 92) 47 (byte p i))))))
+
+  ;; The same path with one separator spelling, which is what the resolver and its answers use.
+  (def- win-slashify ((p str)) -> str
+    (if (fx< (bytes-find-byte p 0 92) 0)
+      p
+      (win-slashify-loop p 0 (len p) (strbuf-new (len p)))))
+
+  ;; The host probe path, as one constant: `/` and then 2,048 dot-backslash pairs, 4,097
+  ;; bytes in all. The dot comes before the backslash in every pair, which is the whole
+  ;; point, because a backslash straight after the slash would open with two separators and
+  ;; Windows would read that as a network path rather than its own root. As spelled here
+  ;; Windows collapses the dots and lands on the root of the current drive, while POSIX
+  ;; reads one name past every path limit, so no file or permission can matter. Nothing
+  ;; allocates it per call, and the common case never stats it at all (host-kind below). It's
+  ;; exported so a pure suite can hold it against windows-path-problem, which has to accept
+  ;; it: a probe this module would itself reject couldn't name the host.
+  (def HOST-PROBE () -> str
+    (cat "/"
+      ".\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\"
+      ".\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\"
+      ".\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\"
+      ".\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\"
+      ".\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\"
+      ".\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\"
+      ".\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\"
+      ".\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\"
+      ".\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\"
+      ".\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\"
+      ".\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\"
+      ".\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\"
+      ".\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\"
+      ".\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\"
+      ".\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\"
+      ".\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\.\\"))
+
+  ;; What a stat of p settled: 'dir when it found a directory, 'missing when the kernel
+  ;; answered with nothing, and 'other for an error or anything else. A stat rather than an
+  ;; lstat, because a drive root is a link under some Windows runners and a directory once
+  ;; it's followed, and the question here is only which directory the path names.
+  (def- probe-stat ((p str)) -> sym (!fs-ro !try)
+    (let ((r (xa-try (lambda () -> (? StatList) (sys-stat p)))))
+      (cond ((not (eq (at r 0) 'ok)) 'other)
+            ((null (at r 1)) 'missing)
+            ((st-dir-p (at r 1)) 'dir)
+            (t 'other))))
+
+  ;; Which filesystem rules the host follows, decided from answers the caller already holds:
+  ;; the working directory's spelling (nil when the kernel wouldn't give one), and what a stat
+  ;; settled for HOST-PROBE, for the short control `/.\`, and for `/`, each of those being
+  ;; 'dir, 'missing or 'other. Pure, so a Linux suite can walk the whole table, unreachable
+  ;; working directories included.
+  ;;
+  ;; A spelling settles it on its own, since only Windows answers with a drive or a share and
+  ;; only POSIX opens with a single slash. Two separators opening with a slash settle
+  ;; nothing, because POSIX leaves a leading `//` to the implementation, so that spelling
+  ;; takes the probe route. Past that the answers have to agree exactly. The probe as
+  ;; a directory is Windows, because no POSIX host can hold that name. POSIX needs more than
+  ;; a missing probe, though, since a current drive that went away makes Windows answer
+  ;; "not found" for the probe too: the short control names the same root without the length,
+  ;; so it has to be missing as well, and `/` has to be a real directory beside them. On
+  ;; Windows a real `/` always comes with a real control, so those three answers can't line
+  ;; up there. Everything else is 'unknown, which refuses every path rather than guess. A
+  ;; POSIX root that really holds an entry named `.\` lands there too when the working
+  ;; directory is unreachable, since the control then finds that entry instead of coming
+  ;; back missing; refusing is the safe answer, and a reachable spelling never probes.
+  (def host-kind-policy ((cwd (? str)) (probe sym) (control sym) (root sym)) -> sym
+    (cond
+      ((and (stringp cwd) (or (win-drive-root-p cwd) (and (win-two-sep-p cwd) (fx= (byte cwd 0) 92)))) 'windows)
+      ((and (stringp cwd) (fx> (len cwd) 0) (fx= (byte cwd 0) 47) (not (win-two-sep-p cwd))) 'posix)
+      ((eq probe 'dir) 'windows)
+      ((and (eq probe 'missing) (eq control 'missing) (eq root 'dir)) 'posix)
+      (t 'unknown)))
+
+  ;; The host's filesystem rules: 'windows, 'posix, or 'unknown, which refuses every path.
+  ;; Only a working directory that names nothing usable (removed, unreachable, or a spelling
+  ;; neither host would give) pays for the three probes, and asking the policy with 'other
+  ;; placeholders first is what keeps the common case at one cheap call. Alien has no mutable
+  ;; globals, so there's no cell to cache this in either way.
+  (def- host-kind () -> sym (!fs-ro !try)
+    (let* ((cwd (cwd-or-nil))
+           (named (host-kind-policy cwd 'other 'other 'other)))
+      (if (not (eq named 'unknown))
+        named
+        (host-kind-policy cwd (probe-stat (HOST-PROBE)) (probe-stat "/.\\") (probe-stat "/")))))
+
+  ;; The refusal every public entry point gives when the host can't be named.
+  (def- UNKNOWN-HOST () -> str "cannot determine the host filesystem rules")
 
   ;; ---------------------------------------------------------------------------
   ;; Mode-bit and path-string helpers
@@ -87,22 +437,30 @@
   (def- abs-path-p ((p str)) -> bool
     (and (fx> (len p) 0) (fx= (char-code-at p 0) 47)))
 
-  ;; Tests whether a non-root path ends with a trailing '/' (POSIX ENOTDIR check for non-directory targets).
-  (def- trailing-slash-p ((p str)) -> bool
+  ;; Tests whether a path ends with a separator this host honors, which requires a directory.
+  ;; A trailing backslash only counts on Windows; on POSIX it's the last byte of a name.
+  (def- trailing-sep-p ((p str) (win bool)) -> bool
     (let ((n (len p)))
-      (and (fx> n 1) (fx= (char-code-at p (fx- n 1)) 47))))
+      (and (fx> n 1)
+           (if win (win-sep-p (byte p (fx- n 1))) (fx= (byte p (fx- n 1)) 47)))))
+
+  ;; True for a canonical root, `/` or a drive root such as `C:/`: the only canonical paths
+  ;; that keep a trailing slash.
+  (def- root-path-p ((p str)) -> bool
+    (and (fx> (len p) 0) (fx= (byte p (fx- (len p) 1)) 47)))
 
   ;; Appends one entry name to a canonical directory path without doubling the root slash.
   (def- child-path ((dir str) (name str)) -> str
-    (if (equal dir "/")
-      (cat "/" name)
+    (if (root-path-p dir)
+      (cat dir name)
       (cat dir "/" name)))
 
-  ;; Tests whether canonical path p equals root or lies strictly beneath it (sibling prefixes excluded).
+  ;; Tests whether canonical path p equals root or lies strictly beneath it. Sibling prefixes
+  ;; don't count, and neither does another drive, whose root simply isn't a prefix of p.
   (def- within-p ((p str) (root str)) -> bool
     (cond
       ((equal p root) t)
-      ((equal root "/") (abs-path-p p))
+      ((root-path-p root) (path/starts-with-p p root))
       (t (path/starts-with-p p (cat root "/")))))
 
   ;; Tests whether an entry name is hidden (starts with '.'), so the walk skips it.
@@ -123,6 +481,302 @@
   (def- try-lstat ((p str)) -> (? StatList) (!fs-ro !try)
     (let ((r (xa-try (lambda () -> (? StatList) (sys-lstat p)))))
       (if (eq (at r 0) 'ok) (at r 1) nil)))
+
+  ;; Mode of p on Windows without following a link, -2 when sys-lstat answers nil, or -1
+  ;; when it raises. That nil doesn't mean "not found" on its own: the runtime gives the
+  ;; same nil for a file standing where a directory should be (-20) and for a name or a path
+  ;; past the limits (-36), and Windows maps a disconnected mapped drive to "not found"
+  ;; besides. windows-lstat-policy below is what tells those apart. fd-fstatat would keep
+  ;; the errno itself, but the actor runtime doesn't compile it for Win64 yet.
+  (def- win-lstat-mode ((p str)) -> i64 (!fs-ro !try)
+    (let ((r (xa-try (lambda () -> (? StatList) (sys-lstat p)))))
+      (cond ((not (eq (at r 0) 'ok)) -1)
+            ((null (at r 1)) -2)
+            (t (nth 2 (at r 1))))))
+
+  ;; True when a mode names a real directory, not a link to one.
+  (def- win-dir-mode-p ((mode i64)) -> bool
+    (and (fx>= mode 0) (fx= (fxand mode 61440) 16384)))
+
+  ;; What a Windows lstat really settled, from answers the caller already holds: the path's
+  ;; byte length, the lstat itself (a mode, -2 for the runtime's ambiguous nil, -1 for a
+  ;; raised error, or a negative errno such as -20 or -36 where a caller has one), and, for
+  ;; a nil, a fresh lstat of the folder and then of the entry again. The answer is the mode
+  ;; of an entry that's there, -2 for one that genuinely isn't, -36 past the path limit, and
+  ;; -1 for everything this module refuses. Pure, so a Linux suite can pin every row.
+  ;;
+  ;; The length comes first, because a path past the limit earns the same nil as a missing
+  ;; one and must never read as missing. A nil under a folder that's no longer a real
+  ;; directory is refused too: that covers a folder a file or a junction replaced, which is
+  ;; the -20 case, and a drive that went away underneath it. Only a nil repeated under a
+  ;; folder that's still really there is a vanished or missing entry.
+  (def windows-lstat-policy ((path-len i64) (mode i64) (folder-mode i64) (retry-mode i64)) -> i64
+    (cond
+      ((fx>= path-len 4096) -36)
+      ((fx>= mode 0) mode)
+      ((not (fx= mode -2)) -1)
+      ((not (win-dir-mode-p folder-mode)) -1)
+      ((fx>= retry-mode 0) retry-mode)
+      ((fx= retry-mode -2) -2)
+      (t -1)))
+
+  ;; A Windows lstat of full under dir, settled by windows-lstat-policy. `statter` is the
+  ;; kernel call itself (a mode, -2 for the runtime's ambiguous nil, -1 for a raised error),
+  ;; so this is the caller and not a copy of it: the length is checked before the kernel is
+  ;; asked anything, and a nil answer buys a fresh lstat of the folder and then of the entry
+  ;; again before anyone calls the entry missing or vanished. A suite that hands in its own
+  ;; statter can record those calls and answer the second one differently, which is what the
+  ;; real kernel does when an entry comes back between the two.
+  (def (windows-lstat-step !e) ((full str) (dir str) (statter (fn (str) i64 !e))) -> i64 !e
+    (let ((n (len full)))
+      (if (fx>= n 4096)
+        (windows-lstat-policy n -1 -1 -1)
+        (let ((mode (statter full)))
+          (if (fx= mode -2)
+            (let* ((folder-mode (statter dir))
+                   (retry-mode (statter full)))
+              (windows-lstat-policy n mode folder-mode retry-mode))
+            (windows-lstat-policy n mode -1 -1))))))
+
+  ;; The live Windows lstat, through windows-lstat-step with the real kernel call.
+  (def- win-lstat-checked ((full str) (dir str)) -> i64 (!fs-ro !try)
+    (windows-lstat-step full dir win-lstat-mode))
+
+  ;; Why a Windows drive root can't be resolved under, or nil when it's a real directory.
+  ;; Pure, and it takes the root's lstat mode directly (nil answers arrive as -2, raised
+  ;; errors as -1). This check is what stops a disconnected mapped drive from approving an
+  ;; escape: Windows answers "not found" for the root and for every segment below it alike,
+  ;; so without it the whole path would read as missing trailing components.
+  (def windows-root-policy ((root str) (mode i64)) -> (? str)
+    (if (win-dir-mode-p mode)
+      nil
+      (cat "drive root is not a directory: " root)))
+
+  ;; The drive-root check itself. `statter` is the kernel call, as in windows-lstat-step, so
+  ;; a suite can watch the root get stat'ed and a caller that dropped the check couldn't hide
+  ;; behind the policy's own rows.
+  (def (windows-root-step !e) ((root str) (statter (fn (str) i64 !e))) -> (? str) !e
+    (windows-root-policy root (statter root)))
+
+  ;; The live drive-root check, for a workspace, a candidate and a link target alike.
+  (def- win-root-problem ((root str)) -> (? str) (!fs-ro !try)
+    (windows-root-step root win-lstat-mode))
+
+  ;; Copy p[i..n) into sb with ASCII case folded up.
+  (def- win-fold-loop ((p str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (win-fold-loop p (fx+ i 1) n (strbuf-push-byte! sb (win-upper (byte p i))))))
+
+  ;; A name or a folder with ASCII case folded and every other byte exact, so a name whose
+  ;; non-ASCII case differs from the listing simply isn't matched and gets refused.
+  (def- win-folded ((p str)) -> str
+    (win-fold-loop p 0 (len p) (strbuf-new (len p))))
+
+  ;; Add the folded spelling of each entry in ents to names, remembering whether two entries
+  ;; landed on one folded spelling. Building the set and noticing the collision in one pass
+  ;; is what keeps both free: the collision is exactly a folded name the set already holds.
+  (def- win-folded-names-loop ((ents PathList) (names (map str bool)) (collided bool)) -> (pair (map str bool) bool)
+    (if (null ents)
+      (cons names collided)
+      (let ((folded (win-folded (car ents))))
+        (win-folded-names-loop (cdr ents) (put names folded t) (or collided (has names folded))))))
+
+  ;; The set a Windows listing answers membership from: its entry names with ASCII case
+  ;; folded. Building it once per folder is what keeps a tree full of links linear, since a
+  ;; component check is then one lookup instead of a fresh listing and a scan of it.
+  (def windows-folded-names ((ents PathList)) -> (map str bool)
+    (car (win-folded-names-loop ents (map) nil)))
+
+  ;; Why an existing Windows component can't be trusted, or nil, decided from the listing
+  ;; answer itself: errno is 0 for a clean listing or the negative errno sys-readdir-result
+  ;; gave, and names holds that listing's folded names. Pure, so a Linux suite can pin it.
+  ;;
+  ;; The parent has to list cleanly, since a listing error never reads as an empty folder,
+  ;; and the component has to be in that listing, since Windows also answers to 8.3 short
+  ;; names the listing doesn't show (`GIT~1` for `.git`) and confinement would never see the
+  ;; hidden name. An empty but clean listing is an answer too, and it refuses the component
+  ;; for the second reason rather than the first.
+  (def windows-listing-policy ((dir str) (seg str) (full str) (errno i64) (names (map str bool))) -> (? str)
+    (cond
+      ((not (fx= errno 0)) (cat "cannot read directory: " dir " (errno " (str (fx- 0 errno)) ")"))
+      ((has names (win-folded seg)) nil)
+      (t (cat "path component is not in its parent directory listing: " full))))
+
+  ;; Index of the last slash in p[0..i), or -1. Scanning backwards from the end is what lets
+  ;; the memo below read a whole path once, since each level starts where the one below it
+  ;; stopped instead of searching its prefix from the beginning again.
+  (def- win-last-slash-before ((p str) (i i64)) -> i64
+    (cond
+      ((fx<= i 0) -1)
+      ((fx= (byte p (fx- i 1)) 47) (fx- i 1))
+      (t (win-last-slash-before p (fx- i 1)))))
+
+  ;; True when dir[0..n) sits in nothing this module lists: the empty path, `.`, `/`, or a
+  ;; drive spelling of three bytes or less.
+  (def- win-root-at-p ((dir str) (n i64)) -> bool
+    (or (fx= n 0)
+        (and (fx= n 1) (or (fx= (byte dir 0) 46) (fx= (byte dir 0) 47)))
+        (and (fx<= n 3) (fx> n 1) (win-alpha-p (byte dir 0)) (fx= (byte dir 1) 58))))
+
+  ;; An empty Windows listing memo, ready for windows-listing-step to fill and carry onward.
+  ;; The memo is one call's snapshot, so a caller that wants fresh listings starts with one
+  ;; of these rather than clearing anything shared.
+  (def windows-listing-cache-new () -> ListingCache
+    (vec (map) 0 "" nil))
+
+  ;; The listing a kernel answer becomes, under the ID the memo is about to give it. A
+  ;; negative errno stays that error, never an empty success, and it keeps the names below
+  ;; it exact because an unreadable folder (a missing one included) says nothing about
+  ;; whether its names differ only in case. A listing whose own entries collide when folded
+  ;; does the same, and no other folder's marking enters here, because case sensitivity is
+  ;; a property of one folder.
+  (def- win-listing-of ((ents (or i64 PathList)) (id i64)) -> Listing
+    (if (numberp ents)
+      (vec ents nil (map) t id)
+      (let ((r (win-folded-names-loop ents (map) nil)))
+        (vec 0 ents (car r) (cdr r) id))))
+
+  ;; The listing under a settled short key, from the memo or from `lister`. The folder is
+  ;; dir[0..n), and that prefix is only copied on a miss, where the kernel needs a path to
+  ;; list; a hit never builds it. A miss takes the next integer ID for the folder it lists.
+  ;; The last folder doesn't move here, because this folder may only be an ancestor of the one
+  ;; the caller asked for.
+  (def- (win-listing-at !e) ((cache ListingCache) (dir str) (n i64) (key str) (lister (fn (str) (or i64 PathList) !e))) -> (values Listing ListingCache) !e
+    (let ((cached (get (at cache 0) key)))
+      (if (not (null cached))
+        (values cached cache)
+        (let ((listing (win-listing-of (lister (sub dir 0 n)) (at cache 1))))
+          (values listing
+                  (vec (put (at cache 0) key listing) (fx+ (at cache 1) 1)
+                       (at cache 2) (at cache 3)))))))
+
+  ;; The listing of dir[0..n) below parent, settling its one name against the parent's
+  ;; listing. The key is the parent's ID, a marker saying how that name was settled, and the
+  ;; name alone. It folds only when the parent's listing has no folding collision and holds
+  ;; it. Everything else stays exact for that one name: any name below a colliding parent
+  ;; (`Other` beside `A` and `a` included, because a case-sensitive folder has no `OTHER`
+  ;; next to it to find), a name the parent doesn't list at all (an 8.3 short name reached
+  ;; directly, say, or anything below an empty folder), and a name below a parent that
+  ;; couldn't be listed or isn't there. The exact marking isn't handed down past that name.
+  ;; It doesn't need to be, because `A` and `a` already hold different IDs, so an ordinary
+  ;; folder below `A` can fold its own name again without ever reaching the folder of that
+  ;; name below `a`, whose key starts with the other ID.
+  (def- (win-listing-child !e) ((cache ListingCache) (dir str) (n i64) (seg str) (parent Listing) (lister (fn (str) (or i64 PathList) !e))) -> (values Listing ListingCache) !e
+    (let* ((folded (win-folded seg))
+           (exact (or (at parent 3) (not (has (at parent 2) folded)))))
+      (win-listing-at cache dir n
+                      (cat (str (at parent 4)) (if exact "|E" "|F") (if exact seg folded))
+                      lister)))
+
+  ;; Where a request for dir[0..n) can start, as the listing to start from (nil when there
+  ;; isn't one yet), the root to list instead, and where the first name below either begins
+  ;; in dir (-1 when there is no name below it). seg-at carries that beginning in from the
+  ;; level below, since the scan arrives at a base from underneath it.
+  ;;
+  ;; Scanning backwards by last slash keeps the familiar parent rules exactly, and it copies
+  ;; nothing: a bare relative name sits in `.`, a rooted one in `/`, and a name under a drive
+  ;; root in that root. Each byte is read once on the way up, because a level starts where the
+  ;; one below it stopped. The scan stops early at the memo's single last folder when that
+  ;; folder is this path or one of its ancestors spelled exactly as before, which is the
+  ;; common case for a resolver going down one component at a time. Only the level whose
+  ;; length matches that folder can be it, so at most one prefix is copied to ask.
+  (def- win-listing-base ((cache ListingCache) (dir str) (n i64) (seg-at i64)) -> (tuple (? Listing) str i64)
+    (let ((last (at cache 3)))
+      (cond
+        ((and (not (null last)) (fx= n (len (at cache 2))) (equal (sub dir 0 n) (at cache 2)))
+         (vec last "" seg-at))
+        ((win-root-at-p dir n) (vec nil (sub dir 0 n) seg-at))
+        (t
+         (let ((i (win-last-slash-before dir n)))
+           (if (fx< i 0)
+             (if (and (not (null last)) (equal "." (at cache 2)))
+               (vec last "" 0)
+               (vec nil "." 0))
+             (let ((parent-n (cond ((fx= i 0) 1)
+                                   ((and (fx= i 2) (fx= (byte dir 1) 58)) 3)
+                                   (t i))))
+               (win-listing-base cache dir parent-n (if (fx= parent-n i) (fx+ i 1) parent-n)))))))))
+
+  ;; The listing at the bottom of dir, settling each name from seg-at down against its
+  ;; parent's listing. A name runs to the next slash, so the levels the scan up found are
+  ;; exactly the levels settled here, empty names and all, and neither direction has to
+  ;; remember them. One short name and one short key are copied per level.
+  (def- (win-listing-down !e) ((cache ListingCache) (dir str) (parent Listing) (seg-at i64) (lister (fn (str) (or i64 PathList) !e))) -> (values Listing ListingCache) !e
+    (if (fx< seg-at 0)
+      (values parent cache)
+      (let* ((slash (bytes-find-byte dir seg-at 47))
+             (n (if (fx< slash 0) (len dir) slash)))
+        (bind ((listing Listing) (cache2 ListingCache))
+              (win-listing-child cache dir n (sub dir seg-at n) parent lister)
+          (if (fx>= n (len dir))
+            (values listing cache2)
+            (win-listing-down cache2 dir listing (fx+ n 1) lister))))))
+
+  ;; The listing of dir beside the memo to carry onward. A root keys by its folded spelling,
+  ;; since `C:/` and `c:/` are one folder and nothing above it could collide, and everything
+  ;; below it settles by short key. This one folder then becomes the memo's single last
+  ;; folder, replacing whatever spelling was there before it. That slot is the only raw path
+  ;; the memo ever holds, so asking about a folder in a thousand spellings leaves exactly as
+  ;; many entries as asking about it once.
+  ;;
+  ;; A spelling that isn't the last folder does settle its ancestors again, one short-key map
+  ;; lookup per level after a backwards scan that copied no prefix, while no ancestor is
+  ;; listed twice and no spelling of one is kept. Listing a folder therefore costs its own
+  ;; listing plus any ancestors nobody has listed yet, each of them once for the whole public
+  ;; call, and the prefix path a miss needs is built only for the folder actually listed.
+  (def- (win-listing-keyed !e) ((cache ListingCache) (dir str) (lister (fn (str) (or i64 PathList) !e))) -> (values Listing ListingCache) !e
+    (let* ((base (win-listing-base cache dir (len dir) -1))
+           (found (at base 0)))
+      (bind ((listing Listing) (cache2 ListingCache))
+            (if (not (null found))
+              (win-listing-down cache dir found (at base 2) lister)
+              (bind ((root Listing) (cache1 ListingCache))
+                    (win-listing-at cache (at base 1) (len (at base 1))
+                                    (cat "R|" (win-folded (at base 1))) lister)
+                (win-listing-down cache1 dir root (at base 2) lister)))
+        (values listing (vec (at cache2 0) (at cache2 1) dir listing)))))
+
+  ;; The listing of dir, from the call's memo when it holds one and from `lister` when it
+  ;; doesn't, returning the listing beside the memo to carry onward. Errors are memoized
+  ;; beside successes, so a folder that can't be listed isn't asked again for every link that
+  ;; names it. `lister` is the kernel call itself (the entry names, or the negative errno),
+  ;; so a suite can hand in one that records what it was asked and count the listings and the
+  ;; memo entries a walk really made, instead of trusting that they stayed bounded.
+  ;;
+  ;; Windows makes case sensitivity a property of one folder, so neither whole-path key works
+  ;; alone. A folded path everywhere merges `A` and `a` below a folder that's been made
+  ;; case-sensitive, and the second folder then answers with the first one's entries; an exact
+  ;; path everywhere, or an exact path from a colliding parent on down, lists one ordinary
+  ;; folder again for every spelling a tree of links disagrees about. Remembering every
+  ;; spelling that reached a folder would fix the count and still grow with the spellings, so
+  ;; win-listing-keyed keeps neither: a child names its parent by ID and itself by one name,
+  ;; which gives one listing and one short entry per folder in a public call, and no listing
+  ;; ever shared by two folders.
+  (def (windows-listing-step !e) ((cache ListingCache) (dir str) (lister (fn (str) (or i64 PathList) !e))) -> (values Listing ListingCache) !e
+    (win-listing-keyed cache dir lister))
+
+  ;; The memoized listing check for one existing component, with `lister` as the kernel call
+  ;; and the memo the listing filled carried onward. This is the caller the resolver, the
+  ;; ancestor probe and the walk's link resolutions come through, rather than a copy of it,
+  ;; so a suite that counts `lister` calls across a walk sees a dropped memo here as surely
+  ;; as one dropped in windows-listing-step itself.
+  (def (windows-listing-problem-step !e) ((dir str) (seg str) (full str) (cache ListingCache) (lister (fn (str) (or i64 PathList) !e))) -> (values (? str) ListingCache) !e
+    (bind ((listing Listing) (cache2 ListingCache)) (windows-listing-step cache dir lister)
+      (values (windows-listing-policy dir seg full (at listing 0) (at listing 2)) cache2)))
+
+  ;; One directory listing from the kernel, as sys-readdir-result answers it: the entry
+  ;; names, or the negative errno that stopped it.
+  (def- win-readdir ((dir str)) -> (or i64 PathList) !fs-ro
+    (sys-readdir-result dir))
+
+  ;; The live listing of dir, through windows-listing-step with the real kernel call.
+  (def- win-listing ((dir str) (cache ListingCache)) -> (values Listing ListingCache) !fs-ro
+    (windows-listing-step cache dir win-readdir))
+
+  ;; The live listing check, through windows-listing-problem-step with the real kernel call.
+  (def- win-listing-problem ((dir str) (seg str) (full str) (cache ListingCache)) -> (values (? str) ListingCache) !fs-ro
+    (windows-listing-problem-step dir seg full cache win-readdir))
 
   ;; Explains why a nil sys-readdir of canonical dir cannot be trusted as "empty": an error string, or nil when
   ;; dir is searchable and no permission class could search it without reading (so nil really means empty).
@@ -149,33 +803,47 @@
            ((member name ents) (cons 'err (cat "cannot stat path component: " full)))
            (t (cons 'missing "")))))))
 
+  ;; Kind of an existing component from its file-type bits, reading a link's target and
+  ;; refusing a link whose target can't be read (stock Win64, most often).
+  (def- classify-mode ((fmt i64) (full str)) -> Classification !fs-ro
+    (cond
+      ((fx= fmt 40960)
+       (let ((tgt (sys-readlink full)))
+         (cond
+           ((null tgt) (cons 'err (cat "cannot readlink: " full)))
+           ((or (fx= (len tgt) 0) (has-nul-p tgt)) (cons 'err (cat "invalid symlink target: " full)))
+           (t (cons 'link tgt)))))
+      ((fx= fmt 16384) (cons 'dir ""))
+      ((fx= fmt 32768) (cons 'file ""))
+      (t (cons 'other ""))))
+
   ;; Classifies path full (entry seg of canonical dir top) as ('dir . ""), ('file . ""), ('other . ""),
-  ;; ('missing . ""), ('link . target) or ('err . message); unverifiable components are errors rather than
-  ;; "not a symlink".
-  (def- classify-raw ((full str) (top str) (seg str)) -> Classification (!fs-ro !try)
-    (let ((st (try-lstat full)))
-      (if (null st)
-        (lstat-failure-kind top seg full)
-        (let ((fmt (st-fmt st)))
-          (cond
-            ((fx= fmt 40960)
-             (let ((tgt (sys-readlink full)))
-               (cond
-                 ((null tgt) (cons 'err (cat "cannot readlink: " full)))
-                 ((or (fx= (len tgt) 0) (has-nul-p tgt)) (cons 'err (cat "invalid symlink target: " full)))
-                 (t (cons 'link tgt)))))
-            ((fx= fmt 16384) (cons 'dir ""))
-            ((fx= fmt 32768) (cons 'file ""))
-            (t (cons 'other "")))))))
+  ;; ('missing . ""), ('link . target) or ('err . message), beside the listing memo; unverifiable
+  ;; components are errors rather than "not a symlink". On Windows only a nil repeated under a folder
+  ;; that's still a real directory is missing, with no listing fallback that could miss a differently
+  ;; cased or short name, and an existing component still has to appear in its parent's listing.
+  (def- classify-raw ((full str) (top str) (seg str) (win bool) (cache ListingCache)) -> (values Classification ListingCache) (!fs-ro !try)
+    (if win
+      (let ((mode (win-lstat-checked full top)))
+        (cond
+          ((fx= mode -2) (values (cons 'missing "") cache))
+          ((fx= mode -36) (values (cons 'err (cat "path exceeds PATH_MAX: " full)) cache))
+          ((fx< mode 0) (values (cons 'err (cat "cannot stat path component: " full)) cache))
+          (t
+           (bind ((prob (? str)) (cache2 ListingCache)) (win-listing-problem top seg full cache)
+             (values (if (null prob) (classify-mode (fxand mode 61440) full) (cons 'err prob)) cache2)))))
+      (let ((st (try-lstat full)))
+        (values (if (null st) (lstat-failure-kind top seg full) (classify-mode (st-fmt st) full)) cache))))
 
   ;; Memoized classify-raw over one resolution (a symlink farm re-visits the same prefixes), returning
-  ;; (values classification updated-memo).
-  (def- classify ((full str) (top str) (seg str) (memo MemoMap)) -> (values Classification MemoMap) (!fs-ro !try)
+  ;; (values classification updated-memo listing-memo). The classification memo lasts one resolution,
+  ;; while the listing memo lasts the whole public call.
+  (def- classify ((full str) (top str) (seg str) (memo MemoMap) (win bool) (cache ListingCache)) -> (values Classification MemoMap ListingCache) (!fs-ro !try)
     (let ((cached (get memo full)))
       (if (null cached)
-        (let ((c (classify-raw full top seg)))
-          (values c (put memo full c)))
-        (values cached memo))))
+        (bind ((c Classification) (cache2 ListingCache)) (classify-raw full top seg win cache)
+          (values c (put memo full c) cache2))
+        (values cached memo cache))))
 
   ;; ---------------------------------------------------------------------------
   ;; Canonical resolution
@@ -187,73 +855,138 @@
       (car stk)
       (child-path (car stk) (string-join (reverse pend) "/"))))
 
-  ;; Resolves segs from the canonical prefix stack stk (top = current directory, bottom = "/"), following at
+  ;; The root at the bottom of stk, which is how far `..` and a rooted link target can climb.
+  (def- stk-root ((stk PathList)) -> str
+    (if (null (cdr stk)) (car stk) (stk-root (cdr stk))))
+
+  ;; The canonical root of a drive-rooted Windows path, with the drive letter uppercased so
+  ;; `c:/work` and `C:/work` confine against each other.
+  (def- win-root-of ((p str)) -> str
+    (cat (bytes-byte (win-upper (byte p 0))) ":/"))
+
+  ;; True when segs climbs with `..` after a named component.
+  (def- dotdot-after-named-p ((segs PathList) (named bool)) -> bool
+    (and (not (null segs))
+         (let ((seg (car segs)))
+           (cond ((equal seg "..") (or named (dotdot-after-named-p (cdr segs) named)))
+                 ((equal seg ".") (dotdot-after-named-p (cdr segs) named))
+                 (t (dotdot-after-named-p (cdr segs) t))))))
+
+  ;; Where a link target starts resolving, given the stack of the directory holding the link. An
+  ;; absolute target restarts at its own root (another drive included, so confinement can see
+  ;; the escape), a rooted Windows target restarts at the link's drive rather than the working
+  ;; directory's, and a relative one keeps the stack. On Windows the target first has to pass
+  ;; the same spelling rules as any argument, which is what keeps a junction to a share, a
+  ;; device or a stream from becoming a name this module merely approves. A target that
+  ;; climbs with `..` after a named component is refused there as well: Windows collapses
+  ;; `j\..\..\x.txt` lexically, so it opens a file above the link, while a physical walk
+  ;; follows the junction `j` down first and lands somewhere inside. Leading dot components
+  ;; stay fine, because both readings climb from the link's own directory.
+  (def- link-start ((tgt str) (stk PathList) (win bool)) -> LinkStart
+    (let ((prob (if win (windows-path-problem tgt) nil)))
+      (if (not (null prob))
+        (vec prob stk nil nil nil)
+        (let* ((drive (and win (win-drive-root-p tgt)))
+               (rooted (if win (and (fx> (len tgt) 0) (win-sep-p (byte tgt 0))) (abs-path-p tgt)))
+               (stk2 (cond (drive (list (win-root-of tgt)))
+                           (rooted (list (if win (stk-root stk) "/")))
+                           (t stk)))
+               (segs (split-segments (if win (win-slashify (if drive (sub tgt 3 (len tgt)) tgt)) tgt))))
+          (if (and win (dotdot-after-named-p segs nil))
+            (vec (cat "Windows link target climbs with .. after a named component: " tgt) stk nil nil nil)
+            (vec nil stk2 segs (trailing-sep-p tgt win) (if (or drive (and win rooted)) (car stk2) nil)))))))
+
+  ;; Where a link target starts, with the drive root it restarts at verified before a segment
+  ;; below that root is trusted: the start beside why that root can't be resolved under (nil
+  ;; when it can, and nil when the target keeps the stack or didn't pass its own spelling
+  ;; rules). Both the resolver and the walk come through here, since
+  ;; a disconnected drive reports "not found" for every segment below it and would otherwise
+  ;; turn a junction onto that drive into missing trailing components. `statter` is the kernel
+  ;; call, as in windows-lstat-step, and POSIX never calls it.
+  (def (link-start-step !e) ((tgt str) (stk PathList) (win bool) (statter (fn (str) i64 !e))) -> (values LinkStart (? str)) !e
+    (let* ((ls (link-start tgt stk win))
+           (restart (at ls 4)))
+      (values ls (if (or (not (null (at ls 0))) (null restart)) nil (windows-root-step restart statter)))))
+
+  ;; The live link start, through link-start-step with the real kernel call.
+  (def- link-start-checked ((tgt str) (stk PathList) (win bool)) -> (values LinkStart (? str)) (!fs-ro !try)
+    (link-start-step tgt stk win win-lstat-mode))
+
+  ;; Resolves segs from the canonical prefix stack stk (top = current directory, bottom = its root), following at
   ;; most 40 symlinks; pend holds missing trailing components (realpath -m), cur-len tracks the exact byte length of
   ;; (stk-path stk pend) to enforce Linux PATH_MAX (< 4096) on every existing and missing component, and want-dir
   ;; enforces POSIX trailing-'/' ENOTDIR semantics on regular files/other entries (including via symlink targets).
-  ;; Returns (vec t stk pend kind) with kind in 'dir/'file/'other/'missing, or (vec nil message where nil).
-  (def- resolve-loop ((stk PathList) (pend PathList) (cur-len i64) (segs PathList) (hops i64) (kind sym) (want-dir bool) (memo MemoMap)) -> ResolveVec (!fs-ro !try)
+  ;; Returns (vec t stk pend kind cache) with kind in 'dir/'file/'other/'missing, or (vec nil message where nil
+  ;; cache). A link that restarts at a Windows drive root has that root verified first, another
+  ;; drive included, since a disconnected one would otherwise make every segment look missing.
+  (def- resolve-loop ((stk PathList) (pend PathList) (cur-len i64) (segs PathList) (hops i64) (kind sym) (want-dir bool) (memo MemoMap) (win bool) (cache ListingCache)) -> ResolveVec (!fs-ro !try)
     (if (null segs)
       (if (and want-dir (or (eq kind 'file) (eq kind 'other)))
-        (vec nil (cat "not a directory: " (stk-path stk pend)) nil nil)
-        (vec t stk pend kind))
+        (vec nil (cat "not a directory: " (stk-path stk pend)) nil nil cache)
+        (vec t stk pend kind cache))
       (let ((seg (car segs))
             (rem (cdr segs)))
         (cond
-          ((fx> (len seg) 255)
-           (vec nil (cat "path component exceeds NAME_MAX: " seg) nil nil))
+          ((if win (let ((units (win-utf16-units seg))) (or (fx< units 0) (fx> units 255))) (fx> (len seg) 255))
+           (vec nil (cat "path component exceeds NAME_MAX: " seg) nil nil cache))
           ((and (or (equal seg ".") (equal seg "..")) (null pend)
                 (null (try-lstat (child-path (car stk) "."))))
            ;; Neither dot component has a normal lstat below; verify traversal before collapsing it.
-           (vec nil (cat "cannot search directory: " (car stk)) (car stk) nil))
+           (vec nil (cat "cannot search directory: " (car stk)) (car stk) nil cache))
           ((or (equal seg "") (equal seg "."))
-           (resolve-loop stk pend cur-len rem hops kind want-dir memo))
+           (resolve-loop stk pend cur-len rem hops kind want-dir memo win cache))
           ((equal seg "..")
            (cond
              ((not (null pend))
               (let* ((pend2 (cdr pend))
                      (len2 (if (null pend2) (len (car stk)) (fx- cur-len (fx+ 1 (len (car pend)))))))
-                (resolve-loop stk pend2 len2 rem hops (if (null pend2) 'dir 'missing) want-dir memo)))
-             ((null (cdr stk)) (resolve-loop stk pend 1 rem hops 'dir want-dir memo))
+                (resolve-loop stk pend2 len2 rem hops (if (null pend2) 'dir 'missing) want-dir memo win cache)))
+             ((null (cdr stk)) (resolve-loop stk pend (len (car stk)) rem hops 'dir want-dir memo win cache))
              (t
               (let ((stk2 (cdr stk)))
-                (resolve-loop stk2 pend (len (car stk2)) rem hops 'dir want-dir memo)))))
+                (resolve-loop stk2 pend (len (car stk2)) rem hops 'dir want-dir memo win cache)))))
           ((not (null pend))
            (let ((next-len (fx+ cur-len (fx+ 1 (len seg)))))
              (if (fx>= next-len 4096)
-               (vec nil (cat "path exceeds PATH_MAX: " (stk-path stk (cons seg pend))) nil nil)
-               (resolve-loop stk (cons seg pend) next-len rem hops 'missing want-dir memo))))
+               (vec nil (cat "path exceeds PATH_MAX: " (stk-path stk (cons seg pend))) nil nil cache)
+               (resolve-loop stk (cons seg pend) next-len rem hops 'missing want-dir memo win cache))))
           (t
            (let* ((top (car stk))
                   (full (child-path top seg))
                   (flen (len full)))
              (if (fx>= flen 4096)
-               (vec nil (cat "path exceeds PATH_MAX: " full) nil nil)
-               (bind ((cls Classification) (memo2 MemoMap)) (classify full top seg memo)
+               (vec nil (cat "path exceeds PATH_MAX: " full) nil nil cache)
+               (bind ((cls Classification) (memo2 MemoMap) (cache2 ListingCache)) (classify full top seg memo win cache)
                  (let ((ck (car cls)))
                    (cond
-                     ((eq ck 'dir) (resolve-loop (cons full stk) pend flen rem hops 'dir want-dir memo2))
-                     ((eq ck 'missing) (resolve-loop stk (list seg) flen rem hops 'missing want-dir memo2))
+                     ((eq ck 'dir) (resolve-loop (cons full stk) pend flen rem hops 'dir want-dir memo2 win cache2))
+                     ((eq ck 'missing) (resolve-loop stk (list seg) flen rem hops 'missing want-dir memo2 win cache2))
                      ((or (eq ck 'file) (eq ck 'other))
                       (if (and (null rem) (not want-dir))
-                        (resolve-loop (cons full stk) pend flen rem hops ck want-dir memo2)
-                        (vec nil (cat "not a directory: " full) nil nil)))
+                        (resolve-loop (cons full stk) pend flen rem hops ck want-dir memo2 win cache2)
+                        (vec nil (cat "not a directory: " full) nil nil cache2)))
                      ((eq ck 'link)
                       (if (fx>= hops 40)
-                        (vec nil (cat "too many levels of symbolic links: " full) 'loop nil)
-                        (let* ((tgt (cdr cls))
-                               (next-want (if (null rem) (or want-dir (trailing-slash-p tgt)) want-dir))
-                               (stk2 (if (abs-path-p tgt) (list "/") stk)))
-                          (resolve-loop stk2
-                                        pend
-                                        (len (car stk2))
-                                        (append (split-segments tgt) rem)
-                                        (fx+ hops 1)
-                                        'dir
-                                        next-want
-                                        memo2))))
-                     ((eq ck 'err) (vec nil (cdr cls) top nil))
-                     (t (vec nil (cat "cannot classify path component: " full) top nil))))))))))))
+                        (vec nil (cat "too many levels of symbolic links: " full) 'loop nil cache2)
+                        (bind ((ls LinkStart) (root-prob (? str))) (link-start-checked (cdr cls) stk win)
+                          (let* ((stk2 (at ls 1))
+                                 (restart (at ls 4)))
+                          (cond
+                            ((not (null (at ls 0))) (vec nil (or (at ls 0) "") top nil cache2))
+                            ((not (null root-prob)) (vec nil root-prob restart nil cache2))
+                            (t
+                             (resolve-loop stk2
+                                           pend
+                                           (len (car stk2))
+                                           (append (at ls 2) rem)
+                                           (fx+ hops 1)
+                                           'dir
+                                           (if (null rem) (or want-dir (at ls 3)) want-dir)
+                                           memo2
+                                           win
+                                           cache2)))))))
+                     ((eq ck 'err) (vec nil (cdr cls) top nil cache2))
+                     (t (vec nil (cat "cannot classify path component: " full) top nil cache2))))))))))))
 
   ;; Reads the canonical prefix stack of a successful resolution; a failed one carries a message instead, so
   ;; the empty stack is unreachable by construction and never names a path.
@@ -271,49 +1004,130 @@
     (let ((m (at v 1)))
       (if (stringp m) m "")))
 
-  ;; Makes p absolute against the kernel cwd, failing closed when getcwd is not an absolute path
-  ;; (an "(unreachable)/..." cwd outside the process root).
-  (def- absolutize ((p str)) -> PathResult (!fs-ro !try)
-    (if (abs-path-p p)
-      (cons t p)
-      (let ((r (xa-try (lambda () -> str (sys-getcwd)))))
-        (if (eq (at r 0) 'ok)
-          (let ((cwd (at r 1)))
-            (if (and (stringp cwd) (abs-path-p cwd))
-              (cons t (child-path cwd p))
-              (cons nil "current directory is not reachable")))
-          (cons nil "current directory is not reachable")))))
+  ;; The kernel working directory, or nil when it can't be had at all.
+  (def- cwd-or-nil () -> (? str) (!fs-ro !try)
+    (let ((r (xa-try (lambda () -> str (sys-getcwd)))))
+      (if (and (eq (at r 0) 'ok) (stringp (at r 1))) (at r 1) nil)))
 
-  ;; Canonicalizes p from "/" and returns the raw resolve-loop 4-tuple (input errors as (vec nil msg nil nil)).
-  (def- canon-vec ((p str)) -> ResolveVec (!fs-ro !try)
+  ;; A working directory as a Windows path this module can resolve against, or nil. A share
+  ;; or device working directory fails closed here, since nothing under it can be confined.
+  (def- win-cwd-of ((cwd (? str))) -> (? str)
+    (if (and (stringp cwd) (win-drive-root-p cwd) (null (windows-path-problem cwd))) cwd nil))
+
+  ;; The live working directory, held to win-cwd-of.
+  (def- win-cwd () -> (? str) (!fs-ro !try)
+    (win-cwd-of (cwd-or-nil)))
+
+  ;; Makes p absolute against cwd, which the caller read from the kernel when p needed one,
+  ;; and splits off the root it may not climb above, failing closed when the cwd isn't one
+  ;; this module can resolve against (POSIX: an "(unreachable)/..." cwd outside the process
+  ;; root; Windows: a share or device cwd). A rooted Windows path takes the working
+  ;; directory's drive, which is what Windows does.
+  (def- absolutize-with ((p str) (win bool) (cwd (? str))) -> AbsPath
     (cond
-      ((fx= (len p) 0) (vec nil "empty path" nil nil))
-      ((has-nul-p p) (vec nil "path contains NUL byte" nil nil))
+      ((and win (win-drive-root-p p))
+       (vec nil (win-root-of p) (win-slashify (sub p 3 (len p))) (trailing-sep-p p win)))
+      ((and (not win) (abs-path-p p)) (vec nil "/" p (trailing-sep-p p win)))
+      (win
+       (let ((cwd (win-cwd-of cwd)))
+         (if (null cwd)
+           (vec "current directory is not reachable" "/" "" nil)
+           (vec nil (win-root-of cwd)
+                (if (win-sep-p (byte p 0))
+                  (win-slashify (sub p 1 (len p)))
+                  (let ((below (win-slashify (sub cwd 3 (len cwd)))))
+                    (if (fx= (len below) 0) (win-slashify p) (cat below "/" (win-slashify p)))))
+                (trailing-sep-p p win)))))
       (t
-       (let ((a (absolutize p)))
-         (if (null (car a))
-           (vec nil (cdr a) nil nil)
-           (resolve-loop (list "/") nil 1 (split-segments (cdr a)) 0 'dir (trailing-slash-p (cdr a)) (map)))))))
+       (if (and (stringp cwd) (abs-path-p cwd))
+         (let ((full (child-path cwd p)))
+           (vec nil "/" full (trailing-sep-p full win)))
+         (vec "current directory is not reachable" "/" "" nil)))))
+
+  ;; Makes p absolute against the kernel cwd, which only a path that doesn't name its own
+  ;; starting point pays for.
+  (def- absolutize ((p str) (win bool)) -> AbsPath (!fs-ro !try)
+    (absolutize-with p win
+                     (if (or (and win (win-drive-root-p p)) (and (not win) (abs-path-p p))) nil (cwd-or-nil))))
+
+  ;; How a Windows resolution of p starts, given the working directory as the kernel spelled
+  ;; it (nil when p names its own drive or the kernel wouldn't give one). This is the caller
+  ;; the workspace and the candidate both
+  ;; come through, so the order here is the order they get. The spelling rules run before
+  ;; anything is stat'ed, an unreachable or unusable working directory stats nothing either,
+  ;; and then the drive root has to be a real directory before a single segment below it is
+  ;; trusted, since a disconnected mapped drive makes every segment look missing. `statter`
+  ;; is the kernel call, as in windows-lstat-step.
+  (def (windows-canon-step !e) ((p str) (cwd (? str)) (statter (fn (str) i64 !e))) -> CanonStart !e
+    (let ((prob (windows-path-problem p)))
+      (if (not (null prob))
+        (vec prob nil "/" "" nil)
+        (let ((a (absolutize-with p t cwd)))
+          (if (not (null (at a 0)))
+            (vec (at a 0) nil (at a 1) "" nil)
+            (let ((root-prob (windows-root-step (at a 1) statter)))
+              (vec root-prob (if (null root-prob) nil (at a 1)) (at a 1) (at a 2) (at a 3))))))))
+
+  ;; Canonicalizes p from its root; on Windows a spelling this module won't confine is an
+  ;; input error, before anything is stat'ed, and the drive root has to be a real directory
+  ;; before a single segment below it is trusted. That second check covers a workspace or a
+  ;; candidate on a disconnected mapped drive, where every segment would otherwise look
+  ;; missing and the confinement check would be checking a path nobody could open.
+  (def- canon-vec ((p str) (win bool) (cache ListingCache)) -> ResolveVec (!fs-ro !try)
+    (cond
+      ((fx= (len p) 0) (vec nil "empty path" nil nil cache))
+      ((has-nul-p p) (vec nil "path contains NUL byte" nil nil cache))
+      ((and (not win) (abs-path-p p))
+       (resolve-loop (list "/") nil 1 (split-segments p) 0 'dir (trailing-sep-p p win) (map) win cache))
+      (win
+       (let ((a (windows-canon-step p (if (win-drive-root-p p) nil (cwd-or-nil)) win-lstat-mode)))
+         (if (not (null (at a 0)))
+           (vec nil (or (at a 0) "") (at a 1) nil cache)
+           (resolve-loop (list (at a 2)) nil (len (at a 2)) (split-segments (at a 3)) 0 'dir (at a 4)
+                         (map) win cache))))
+      (t
+       (let ((a (absolutize p win)))
+         (if (not (null (at a 0)))
+           (vec nil (or (at a 0) "") nil nil cache)
+           (resolve-loop (list (at a 1)) nil (len (at a 1)) (split-segments (at a 2)) 0 'dir (at a 3)
+                         (map) win cache))))))
+
+  ;; True when p names its own starting point: absolute on POSIX, and drive-rooted or rooted on
+  ;; Windows (a rooted candidate belongs to the working directory's drive, never to the
+  ;; workspace, so joining it onto the workspace would invent a different path).
+  (def- own-root-p ((p str) (win bool)) -> bool
+    (if win
+      (or (win-drive-root-p p) (and (fx> (len p) 0) (win-sep-p (byte p 0))))
+      (abs-path-p p)))
 
   ;; Validates inputs, canonicalizes workspace and the candidate path, and checks confinement, returning the
-  ;; candidate's resolve-loop 4-tuple or (vec nil message nil nil) on any failure.
-  (def- confine-vec ((workspace str) (raw-path str)) -> ResolveVec (!fs-ro !try)
+  ;; candidate's resolution or a failure carrying the listing memo either way. Both inputs
+  ;; face the Windows spelling rules as written, so a drive-relative candidate keeps its own
+  ;; error instead of turning into a colon under the workspace. The candidate starts from the
+  ;; memo the workspace filled, and a walk goes on from the memo the candidate leaves.
+  (def- confine-vec ((workspace str) (raw-path str) (win bool)) -> ResolveVec (!fs-ro !try)
     (cond
-      ((fx= (len workspace) 0) (vec nil "workspace path must not be empty" nil nil))
-      ((has-nul-p workspace) (vec nil "workspace path contains NUL byte" nil nil))
-      ((fx= (len raw-path) 0) (vec nil "path must not be empty" nil nil))
-      ((has-nul-p raw-path) (vec nil "path contains NUL byte" nil nil))
+      ((fx= (len workspace) 0) (vec nil "workspace path must not be empty" nil nil (windows-listing-cache-new)))
+      ((has-nul-p workspace) (vec nil "workspace path contains NUL byte" nil nil (windows-listing-cache-new)))
+      ((fx= (len raw-path) 0) (vec nil "path must not be empty" nil nil (windows-listing-cache-new)))
+      ((has-nul-p raw-path) (vec nil "path contains NUL byte" nil nil (windows-listing-cache-new)))
       (t
-       (let ((wv (canon-vec workspace)))
-         (if (not (at wv 0))
-           (vec nil (rv-msg wv) nil nil)
-           (let* ((cws (stk-path (rv-stk wv) (rv-pend wv)))
-                  (candidate (if (abs-path-p raw-path) raw-path (child-path cws raw-path)))
-                  (tv (canon-vec candidate)))
-             (cond
-               ((not (at tv 0)) (vec nil (rv-msg tv) nil nil))
-               ((within-p (stk-path (rv-stk tv) (rv-pend tv)) cws) tv)
-               (t (vec nil (cat "path escapes workspace: " raw-path) nil nil)))))))))
+       (let* ((wp (if win (windows-path-problem workspace) nil))
+              (rp (if win (windows-path-problem raw-path) nil)))
+         (cond
+           ((not (null wp)) (vec nil wp nil nil (windows-listing-cache-new)))
+           ((not (null rp)) (vec nil rp nil nil (windows-listing-cache-new)))
+           (t
+            (let ((wv (canon-vec workspace win (windows-listing-cache-new))))
+              (if (not (at wv 0))
+                (vec nil (rv-msg wv) nil nil (at wv 4))
+                (let* ((cws (stk-path (rv-stk wv) (rv-pend wv)))
+                       (candidate (if (own-root-p raw-path win) raw-path (child-path cws raw-path)))
+                       (tv (canon-vec candidate win (at wv 4))))
+                  (cond
+                    ((not (at tv 0)) (vec nil (rv-msg tv) nil nil (at tv 4)))
+                    ((within-p (stk-path (rv-stk tv) (rv-pend tv)) cws) tv)
+                    (t (vec nil (cat "path escapes workspace: " raw-path) nil nil (at tv 4)))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Public API
@@ -384,12 +1198,17 @@
       (abs (cat "/" seg))
       (t seg)))
 
-  ;; Walk each path component of `p` once via `sys-lstat`, collapsing interior '/' runs as `cur` is built so
-  ;; repeated separators are scanned once in O(1)/byte and never copied into later prefixes (per-component `sys-lstat`
-  ;; prefixes remain O(k * d) over real component bytes because Alien has no `fstatat` primitive yet, bounded by OS
-  ;; `PATH_MAX` <= 4096). Returns t if any component is a symlink (other than a Darwin-verified `/tmp` or `/var`
-  ;; ancestor with a non-`.`/`..` first child) or fails lstat.
-  (def- symlink-prefix-loop ((p str) (i i64) (n i64) (cur str) (abs bool) (dbl bool) (darwin bool)) -> bool (!fs-ro !try)
+  ;; Walk each path component of `p` once, collapsing interior '/' runs as `cur` is built so
+  ;; repeated separators are scanned once in O(1)/byte and never copied into later prefixes
+  ;; (per-component prefixes remain O(k * d) over real component bytes, bounded by OS
+  ;; `PATH_MAX` <= 4096). Returns t if any component is a symlink (other than a
+  ;; Darwin-verified `/tmp` or `/var` ancestor with a non-`.`/`..` first child) or can't be
+  ;; verified. On Windows the length is settled before the lstat and only a nil repeated
+  ;; under a folder that's still a real directory is missing, exactly as in the resolver; an
+  ;; existing component has to appear in its parent's listing, and the call's memo means a
+  ;; folder is listed once however often the path comes back to it. A verified missing
+  ;; component ends the walk there, because nothing below it exists to be a link.
+  (def- symlink-prefix-loop ((p str) (i i64) (n i64) (cur str) (abs bool) (dbl bool) (darwin bool) (win bool) (cache ListingCache)) -> bool (!fs-ro !try)
     (let ((s (skip-slashes p i n)))
       (if (fx>= s n)
         nil
@@ -399,51 +1218,103 @@
                (next-i (skip-slashes p e n))
                (has-more (fx< next-i n)))
           (if (or (equal seg ".") (equal seg ".."))
-            (if has-more (symlink-prefix-loop p next-i n cur abs dbl darwin) nil)
-            (let* ((pfx (join-prefix-seg cur seg abs dbl))
-                   (lr (xa-try (lambda () (sys-lstat pfx)))))
-              (if (not (and (vecp lr) (eq (at lr 0) 'ok)))
-                t
-                (let ((st (at lr 1)))
+            (symlink-prefix-more p next-i n has-more cur abs dbl darwin win cache)
+            (let ((pfx (join-prefix-seg cur seg abs dbl)))
+              (if win
+                (let* ((dir (cond ((fx> (len cur) 0) (if (fx= (byte cur (fx- (len cur) 1)) 58) (cat cur "/") cur))
+                                  (abs "/")
+                                  (t ".")))
+                       (mode (win-lstat-checked pfx dir)))
                   (cond
-                    ((and (not (null st)) (fx= (fxand (nth 2 st) 61440) 40960))
-                     (if (and has-more (apple-sys-link-p darwin pfx (has-descendant-after-p p next-i n)))
-                       (symlink-prefix-loop p next-i n pfx abs dbl darwin)
-                       t))
-                    ((and (not (null st)) has-slash (not (st-dir-p st))) t)
-                    (has-more (symlink-prefix-loop p next-i n pfx abs dbl darwin))
-                    (t nil))))))))))
+                    ((fx= mode -2) nil)
+                    ((fx< mode 0) t)
+                    (t
+                     (bind ((prob (? str)) (cache2 ListingCache)) (win-listing-problem dir seg pfx cache)
+                       (cond
+                         ((not (null prob)) t)
+                         ((fx= (fxand mode 61440) 40960) t)
+                         ((and has-slash (not (fx= (fxand mode 61440) 16384))) t)
+                         (t (symlink-prefix-more p next-i n has-more pfx abs dbl darwin win cache2)))))))
+                (let ((lr (xa-try (lambda () (sys-lstat pfx)))))
+                  (if (not (and (vecp lr) (eq (at lr 0) 'ok)))
+                    t
+                    (let ((st (at lr 1)))
+                      (cond
+                        ((and (not (null st)) (fx= (fxand (nth 2 st) 61440) 40960))
+                         (if (and has-more (apple-sys-link-p darwin pfx (has-descendant-after-p p next-i n))) (symlink-prefix-more p next-i n has-more pfx abs dbl darwin win cache) t))
+                        ((and (not (null st)) has-slash (not (st-dir-p st))) t)
+                        (t (symlink-prefix-more p next-i n has-more pfx abs dbl darwin win cache)))))))))))))
+
+  ;; The rest of the ancestor probe after one component verified, or nil when nothing is left.
+  ;; A named function rather than a closure built per component, since the POSIX path through
+  ;; symlink-prefix-loop is the common one and it shouldn't allocate to say "carry on".
+  (def- symlink-prefix-more ((p str) (next-i i64) (n i64) (has-more bool) (cur str) (abs bool) (dbl bool) (darwin bool) (win bool) (cache ListingCache)) -> bool (!fs-ro !try)
+    (if has-more (symlink-prefix-loop p next-i n cur abs dbl darwin win cache) nil))
+
+  ;; The Windows ancestor probe, once the spelling has passed. A drive-rooted path keeps its
+  ;; own drive and a rooted one takes the working directory's, and either way the root has
+  ;; to be a real directory first, since a disconnected drive would report every prefix as
+  ;; missing and the probe would answer "no link" about a tree it never saw. A relative path
+  ;; needs the same from the working directory itself.
+  (def- win-symlink-ancestor-p ((p str) (q str)) -> bool (!fs-ro !try)
+    (let ((n (len q)))
+      (cond
+        ((win-drive-root-p p)
+         (or (not (null (win-root-problem (win-root-of p))))
+             (symlink-prefix-loop q 3 n (cat (bytes-byte (win-upper (byte p 0))) ":") nil nil nil t (windows-listing-cache-new))))
+        ((win-sep-p (byte p 0))
+         (let ((cwd (win-cwd)))
+           (or (null cwd)
+               (not (null (win-root-problem (win-root-of cwd))))
+               (symlink-prefix-loop q 1 n (cat (bytes-byte (win-upper (byte cwd 0))) ":") nil nil nil t (windows-listing-cache-new)))))
+        (t
+         (or (not (win-dir-mode-p (win-lstat-mode ".")))
+             (symlink-prefix-loop q 0 n "" nil nil nil t (windows-listing-cache-new)))))))
 
   ;; True when `p` or any existing ancestor directory of `p` is a symbolic link (fails closed on lstat errors).
   ;; Callers must pass detected host OS state for `darwin` and reject `..` traversal up front: when `darwin` is t,
   ;; macOS's root OS ancestor symlinks (`/tmp` -> `private/tmp`, `/var` -> `private/var`) are permitted strictly when
   ;; their first non-`.` component exists and is not `..`; bare `/tmp`, `/tmp/.`, `/var`, `/var//./.`, and all other
-  ;; symlinks return t. Advisory (TOCTOU) and bounded by OS `PATH_MAX` (no `fstatat` primitive yet).
+  ;; symlinks return t. On Windows either separator separates (a junction behind a backslash is still a junction),
+  ;; a drive root stays in every prefix, and a spelling `windows-path-problem` rejects returns t. A host the probe
+  ;; can't name returns t as well, an empty path included, because there's nothing to be lenient with there.
+  ;; Advisory (TOCTOU) and bounded by OS `PATH_MAX` (no `fstatat` primitive yet).
   (def symlink-ancestor-p ((p str) (darwin bool)) -> bool (!fs-ro !try)
-    (let ((n (len p)))
-      (if (fx= n 0)
-        nil
-        (let ((abs (fx= (byte p 0) 47))
-              (dbl (and (fx>= n 2) (fx= (byte p 0) 47) (fx= (byte p 1) 47))))
-          (symlink-prefix-loop p 0 n "" abs dbl darwin)))))
+    (let* ((host (host-kind))
+           (win (eq host 'windows)))
+      (cond
+        ((eq host 'unknown) t)
+        ((fx= (len p) 0) nil)
+        ((and win (not (null (windows-path-problem p)))) t)
+        (win (win-symlink-ancestor-p p (win-slashify p)))
+        (t
+         (symlink-prefix-loop p 0 (len p) "" (fx= (byte p 0) 47)
+                               (and (fx>= (len p) 2) (fx= (byte p 0) 47) (fx= (byte p 1) 47))
+                               darwin nil (windows-listing-cache-new))))))
 
   ;; Canonicalizes a path like `realpath -m` (missing trailing components allowed, <= 40 symlinks), returning
   ;; (cons t path) or (cons nil err); fails closed on unverifiable components and non-directory intermediates.
   ;; Advisory: the answer can be stale as soon as it returns if the tree changes concurrently.
   (def realpath-m ((p str)) -> PathResult (!fs-ro !try)
-    (let ((v (canon-vec p)))
-      (if (at v 0)
-        (cons t (stk-path (rv-stk v) (rv-pend v)))
-        (cons nil (rv-msg v)))))
+    (let ((host (host-kind)))
+      (if (eq host 'unknown)
+        (cons nil (UNKNOWN-HOST))
+        (let ((v (canon-vec p (eq host 'windows) (windows-listing-cache-new))))
+          (if (at v 0)
+            (cons t (stk-path (rv-stk v) (rv-pend v)))
+            (cons nil (rv-msg v)))))))
 
   ;; Resolves raw-path against workspace with full symlink canonicalization and returns (cons t path) only when
   ;; it stays inside the canonical workspace, else (cons nil err). ADVISORY (path-based TOCTOU): a concurrent
   ;; writer can swap a component after the check, so this rejects static escapes but is not an open-time sandbox.
   (def resolve-canonical ((workspace str) (raw-path str)) -> PathResult (!fs-ro !try)
-    (let ((v (confine-vec workspace raw-path)))
-      (if (at v 0)
-        (cons t (stk-path (rv-stk v) (rv-pend v)))
-        (cons nil (rv-msg v)))))
+    (let ((host (host-kind)))
+      (if (eq host 'unknown)
+        (cons nil (UNKNOWN-HOST))
+        (let ((v (confine-vec workspace raw-path (eq host 'windows))))
+          (if (at v 0)
+            (cons t (stk-path (rv-stk v) (rv-pend v)))
+            (cons nil (rv-msg v)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Confined directory walk
@@ -475,81 +1346,126 @@
       ((null (try-lstat (child-path dir "."))) (cat "cannot search directory: " dir))
       (t nil)))
 
-  ;; Lists canonical dir (stk = its canonical prefix stack) and walks its non-hidden entries, returning
-  ;; (vec err acc); an unreadable directory is an error, never a silently empty one.
-  (def- walk-dir ((dir str) (stk PathList) (root str) (rootp str) (acc PathList)) -> WalkState (!fs-ro !try)
-    (let ((ents (sys-readdir dir)))
-      (if (null ents)
-        (vec (empty-dir-problem dir) acc)
-        (let ((chk (dir-recheck dir root rootp)))
-          (if (null chk)
-            (walk-entries ents dir stk root rootp acc)
-            (vec chk acc))))))
+  ;; Walks the entries of a listed canonical dir once dir itself has been re-verified.
+  (def- walk-listed ((ents PathList) (dir str) (stk PathList) (root str) (rootp str) (acc PathList) (win bool) (cache ListingCache)) -> WalkState (!fs-ro !try)
+    (let ((chk (dir-recheck dir root rootp)))
+      (if (null chk)
+        (walk-entries ents dir stk root rootp acc win cache)
+        (vec chk acc cache))))
 
-  ;; Handles one symlink entry: resolves it from its canonical parent and returns WalkState (err . updated-acc),
-  ;; reporting the link path only when it names a regular file inside the walk root whose path below the root has no
-  ;; hidden segment. Directory links are not followed; loops, dangling, hidden-target and escaping links are skipped;
-  ;; a target that cannot be verified inside the root returns an error.
-  (def- walk-symlink ((full str) (stk PathList) (root str) (rootp str) (acc PathList)) -> WalkState (!fs-ro !try)
+  ;; Lists canonical dir (stk = its canonical prefix stack) and walks its non-hidden entries,
+  ;; returning (vec err acc cache); an unreadable directory is an error, never a silently
+  ;; empty one. A Windows listing comes from the call's memo, seeded here by the walk's own
+  ;; listing when the resolutions before it haven't taken one, and every negative answer in
+  ;; it is that error while only an actual empty listing is empty.
+  (def- walk-dir ((dir str) (stk PathList) (root str) (rootp str) (acc PathList) (win bool) (cache ListingCache)) -> WalkState (!fs-ro !try)
+    (if win
+      (bind ((listing Listing) (cache2 ListingCache)) (win-listing dir cache)
+        (if (not (fx= (at listing 0) 0))
+          (vec (cat "cannot read directory: " dir " (errno " (str (fx- 0 (at listing 0))) ")") acc cache2)
+          (walk-listed (at listing 1) dir stk root rootp acc win cache2)))
+      (let ((ents (sys-readdir dir)))
+        (if (null ents)
+          (vec (empty-dir-problem dir) acc cache)
+          (walk-listed ents dir stk root rootp acc win cache)))))
+
+  ;; Handles one symlink entry: resolves it from its canonical parent and returns the updated
+  ;; walk state, reporting the link path only when it names a regular file inside the walk
+  ;; root whose path below the root has no hidden segment. Directory links are not followed.
+  ;; Loops, dangling, hidden-target and escaping links are skipped, and so is a link whose
+  ;; target is spelled in a way this module won't confine, such as a share or a device: the
+  ;; walk is never going to report it, so one such link shouldn't fail a tree it can
+  ;; otherwise walk, which is what the documentation promises. A target that can't be
+  ;; verified inside the root still returns an error, and a target on a drive whose root
+  ;; isn't a real directory is never trusted segment by segment.
+  (def- walk-symlink ((full str) (stk PathList) (root str) (rootp str) (acc PathList) (win bool) (cache ListingCache)) -> WalkState (!fs-ro !try)
     (let ((tgt (sys-readlink full)))
       (if (or (null tgt) (fx= (len tgt) 0) (has-nul-p tgt))
-        (vec (cat "cannot readlink: " full) acc)
-        (let* ((stk0 (if (abs-path-p tgt) (list "/") stk))
-               (r (resolve-loop stk0 nil (len (car stk0)) (split-segments tgt) 1 'dir (trailing-slash-p tgt) (map)))
-               (locus (at r 2)))
-          (cond
-            ((at r 0)
-             (let ((ct (stk-path (rv-stk r) (rv-pend r))))
-               (if (and (eq (at r 3) 'file) (under-root-p ct rootp) (not (hidden-below-root-p ct rootp)))
-                 (vec nil (cons full acc))
-                 (vec nil acc))))
-            ((and (stringp locus) (or (equal locus root) (under-root-p locus rootp)))
-             (vec (rv-msg r) acc))
-            (t (vec nil acc)))))))
+        (vec (cat "cannot readlink: " full) acc cache)
+        (bind ((ls LinkStart) (root-prob (? str))) (link-start-checked tgt stk win)
+          (let* ((stk0 (at ls 1))
+                 (restart (at ls 4))
+                 (r (cond ((not (null (at ls 0))) nil)
+                        ((not (null root-prob)) (vec nil root-prob restart nil cache))
+                        (t (resolve-loop stk0 nil (len (car stk0)) (at ls 2) 1 'dir (at ls 3) (map) win cache)))))
+          (if (null r)
+            (vec nil acc cache)
+            (let ((locus (at r 2)) (cache2 (at r 4)))
+              (cond
+                ((at r 0)
+                 (let ((ct (stk-path (rv-stk r) (rv-pend r))))
+                   (if (and (eq (at r 3) 'file) (under-root-p ct rootp) (not (hidden-below-root-p ct rootp)))
+                     (vec nil (cons full acc) cache2)
+                     (vec nil acc cache2))))
+                ((and (stringp locus) (or (equal locus root) (under-root-p locus rootp)))
+                 (vec (rv-msg r) acc cache2))
+                (t (vec nil acc cache2))))))))))
 
   ;; Iterates the entries of canonical dir: regular files are collected, real subdirectories walked by
   ;; concatenating the verified parent (linear in the tree, no per-directory re-canonicalization), hidden names,
   ;; FIFOs, sockets and devices skipped; an entry that is still listed but cannot be stat'ed fails the walk.
-  (def- walk-entries ((ents PathList) (dir str) (stk PathList) (root str) (rootp str) (acc PathList)) -> WalkState (!fs-ro !try)
+  (def- walk-entries ((ents PathList) (dir str) (stk PathList) (root str) (rootp str) (acc PathList) (win bool) (cache ListingCache)) -> WalkState (!fs-ro !try)
     (if (null ents)
-      (vec nil acc)
+      (vec nil acc cache)
       (let ((e (car ents))
             (rest (cdr ents)))
-        (if (hidden-name-p e)
-          (walk-entries rest dir stk root rootp acc)
+        (cond
+          ((hidden-name-p e) (walk-entries rest dir stk root rootp acc win cache))
+          ;; A name only a verbatim path could have created (a device name, a trailing dot)
+          ;; isn't one the walk can stat as written, so the walk stops rather than guess.
+          ((and win (not (null (windows-path-problem e))))
+           (vec (cat "unverifiable directory entry: " (child-path dir e)) acc cache))
+          (t
           (let* ((full (child-path dir e))
-                 (st (try-lstat full)))
-            (if (null st)
-              (let ((k (lstat-failure-kind dir e full)))
-                (if (eq (car k) 'missing)
-                  (walk-entries rest dir stk root rootp acc)
-                  (vec (cdr k) acc)))
-              (let ((fmt (st-fmt st)))
-                (cond
-                  ((fx= fmt 32768) (walk-entries rest dir stk root rootp (cons full acc)))
-                  ((fx= fmt 16384)
-                   (let ((r (walk-dir full (cons full stk) root rootp acc)))
-                     (if (null (at r 0))
-                       (walk-entries rest dir stk root rootp (at r 1))
-                       r)))
-                  ((fx= fmt 40960)
-                   (let ((r (walk-symlink full stk root rootp acc)))
-                     (if (null (at r 0))
-                       (walk-entries rest dir stk root rootp (at r 1))
-                       r)))
-                  (t (walk-entries rest dir stk root rootp acc))))))))))
+                 (mode (if win (win-lstat-checked full dir) 0))
+                 (st (if win nil (try-lstat full))))
+            (cond
+              ;; A listed entry can still vanish before its stat, and on Windows that's
+              ;; the only nil worth skipping. The length was settled first, then the folder
+              ;; and the entry were stat'ed again, so a path past the limit, a folder a file
+              ;; or a junction replaced, and a drive that went away all stop the walk here
+              ;; instead of reading as vanished entries.
+              ((and win (fx= mode -2)) (walk-entries rest dir stk root rootp acc win cache))
+              ((and win (fx= mode -36)) (vec (cat "path exceeds PATH_MAX: " full) acc cache))
+              ((and win (fx< mode 0))
+               (vec (cat "cannot stat path component: " full) acc cache))
+              ((and (not win) (null st))
+               (let ((k (lstat-failure-kind dir e full)))
+                 (if (eq (car k) 'missing)
+                   (walk-entries rest dir stk root rootp acc win cache)
+                   (vec (cdr k) acc cache))))
+              (t
+               (let ((fmt (if win (fxand mode 61440) (st-fmt st))))
+                 (cond
+                   ((fx= fmt 32768) (walk-entries rest dir stk root rootp (cons full acc) win cache))
+                   ((fx= fmt 16384)
+                    (let ((r (walk-dir full (cons full stk) root rootp acc win cache)))
+                      (if (null (at r 0))
+                        (walk-entries rest dir stk root rootp (at r 1) win (at r 2))
+                        r)))
+                   ((fx= fmt 40960)
+                    (let ((r (walk-symlink full stk root rootp acc win cache)))
+                      (if (null (at r 0))
+                        (walk-entries rest dir stk root rootp (at r 1) win (at r 2))
+                        r)))
+                   (t (walk-entries rest dir stk root rootp acc win cache))))))))))))
 
   ;; Collects regular files under dir (resolved against workspace) without ever leaving dir: hidden entries,
-  ;; escaping/dangling/looping symlinks, symlinks to hidden files and directory symlinks are skipped (in-root
-  ;; targets are walked through their real path), other in-root file symlinks are reported by link path, unreadable
-  ;; or unsearchable directories fail with (cons nil err); returns (cons t paths) in discovery order. Advisory (TOCTOU): a concurrent writer can still
-  ;; swap components mid-walk, so treat the result as a hint, not a sandbox.
+  ;; escaping/dangling/looping symlinks, symlinks to hidden files, directory symlinks and links to a share or a
+  ;; device are skipped (in-root targets are walked through their real path), other in-root file symlinks are
+  ;; reported by link path, unreadable or unsearchable directories fail with (cons nil err); returns (cons t
+  ;; paths) in discovery order. The walk carries on from the listing memo the confinement check filled, so a
+  ;; Windows directory is listed once for the whole call however many links name it. Advisory (TOCTOU): a
+  ;; concurrent writer can still swap components mid-walk, and a memoized listing is that call's snapshot of a
+  ;; folder, so treat the result as a hint, not a sandbox.
   (def walk-files-safe ((dir str) (workspace str)) -> WalkResult (!fs-ro !try)
-    (let* ((v (confine-vec workspace dir))
-           (r (cond ((not (at v 0)) (vec (rv-msg v) nil))
-                    ((not (eq (at v 3) 'dir)) (vec (cat "not a directory: " dir) nil))
+    (let* ((host (host-kind))
+           (win (eq host 'windows))
+           (v (if (eq host 'unknown) (vec nil (UNKNOWN-HOST) nil nil (windows-listing-cache-new)) (confine-vec workspace dir win)))
+           (r (cond ((not (at v 0)) (vec (rv-msg v) nil (at v 4)))
+                    ((not (eq (at v 3) 'dir)) (vec (cat "not a directory: " dir) nil (at v 4)))
                     (t (let* ((stk (rv-stk v)) (root (car stk)))
-                         (walk-dir root stk root (if (equal root "/") "/" (cat root "/")) nil)))))
+                         (walk-dir root stk root (if (root-path-p root) root (cat root "/")) nil win (at v 4))))))
            (err (at r 0))
            ((payload (or PathList str)) (if (null err) (reverse (at r 1)) err)))
       (cons (null err) payload))))

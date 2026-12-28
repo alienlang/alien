@@ -363,6 +363,77 @@
         (if ok nil (print (cat "    " (nth 2 r) (nth 2 c) (nth 2 l) (nth 1 h) (nth 2 h))))
         (tally3-check st name ok)))))
 
+;; One fs_safe run: build the fixture with `mode` (stock, or the actor runtime, which can
+;; read a junction's target), link it, and run it in a scratch tree of its own. The tree
+;; always goes on drive C: of the suite's private Wine prefix, an ordinary drive, wherever
+;; TMPDIR points: Wine reports a Unix mount point such as /tmp as a reparse link whose target
+;; neither runtime can read, and fs_safe quite rightly fails closed there instead of
+;; confining anything under it. `dir /x` writes the 8.3 short name of the hidden directory
+;; to short.txt, since only Windows knows what it chose, and a volume without short names
+;; leaves that file empty rather than offering `<DIR>` as a name. Two folders keep search
+;; permission and lose listing permission, which is how the fixture meets the Windows
+;; traverse-only case, and a second run of the same program loses its working directory
+;; underneath it: the harness waits for the program to say it's ready, removes the empty
+;; directory it's standing in, and only then lets it go on.
+(def- fs-safe-ok ((dir str) (opt str) (mode str) (link str) (run str) (pfx str)) -> bool (!io !fs-ro !exec)
+  (let* ((tag (cat opt "-" mode))
+         (obj (cat dir "/fssafe" tag ".obj")) (exe (cat dir "/fssafe" tag ".exe"))
+         (name (cat (sh/basename dir) "-fssafe-" tag))
+         (d (cat pfx "/drive_c/" name))
+         (b (exec-argv (append (list "./build/alien" "--lib-dir" "lib" opt)
+                               (append (if (equal mode "acr") (list "--acr") nil)
+                                       (list "--target" "x86-64-pc-windows-msvc"
+                                             "--file" "tests/multi_target/fixtures/win64_fs_safe.aln"
+                                             "--out-obj" obj)))))
+         (l (if (fx= (nth 0 b) 0) (exec-argv (list link obj exe)) (list 1 "" "")))
+         (q (sh-single-quote d))
+         (links (cat "mklink /J linkws\\junc outside && mklink /J linkws\\injunc ws\\sub"
+                     " && mklink links\\relin sub\\file.txt && mklink links\\relup ..\\links\\in.txt"
+                     " && mklink links\\rootedin \\" name "\\links\\in.txt"
+                     " && mklink links\\absin C:\\" name "\\links\\in.txt"
+                     " && mklink links\\relout ..\\outside\\secret.txt"
+                     " && mklink links\\rootedout \\" name "\\outside\\secret.txt"
+                     " && mklink links\\absout C:\\" name "\\outside\\secret.txt"
+                     " && mklink links\\uncout \\\\server\\share\\secret.txt"
+                     " && mklink links\\driverel C:foo.txt"
+                     " && mklink /J case\\ws\\j case\\ws\\d1\\d2\\d3 && mklink case\\ws\\l j\\..\\..\\x.txt"
+                     " && mklink sharews\\unclink \\\\server\\share\\secret.txt && mklink sharews\\devlink \\\\.\\NUL"
+                     " && mklink sharews\\conlink CON && mklink sharews\\qlink Q:\\outside\\secret.txt"))
+         (gone (cat "if [ $rc = 0 ]; then (cd " q "/gone && " run " " (sh-single-quote exe) " gone C:/" name ") & pid=$!; i=0; "
+                    "while [ $i -lt 600 ] && [ ! -e " q "/ready ]; do i=$((i+1)); sleep 0.1; done; "
+                    "rmdir " q "/gone; printf go >" q "/go; wait $pid; rc=$?; fi; "))
+         (r (if (fx= (nth 0 l) 0)
+              (run-sh dir (cat "mkdir -p " q "/ws/sub " q "/ws/.git " q "/outside " q "/linkws " q "/ws-evil"
+                               " " q "/links/sub " q "/case/ws/d1/d2/d3 " q "/locked/ws " q "/walktree/sub"
+                               " " q "/sharews " q "/gone"
+                               " && printf deep >" q "/ws/sub/file.txt && printf inside >" q "/ws/in.txt"
+                               " && printf cfg >" q "/ws/.git/config && printf secret >" q "/outside/secret.txt"
+                               " && printf evil >" q "/ws-evil/f && printf inside >" q "/links/in.txt"
+                               " && printf deep >" q "/links/sub/file.txt && printf parentx >" q "/case/x.txt"
+                               " && printf d1x >" q "/case/ws/d1/x.txt && printf inside >" q "/locked/ws/in.txt"
+                               " && printf x >" q "/walktree/sub/x.txt && printf top >" q "/walktree/top.txt"
+                               " && printf inside >" q "/sharews/in.txt"
+                               " && cd " q " && " run " cmd /c '" links "' >/dev/null"
+                               " && " run " cmd /c 'dir /x /a ws' >shortraw.txt"
+                               " && awk '$NF ~ /^\\.git/ && $(NF-1) != \"<DIR>\" {print $(NF-1)}' shortraw.txt >short.txt"
+                               " && chmod 111 " q "/locked " q "/walktree/sub"
+                               " && " run " " (sh-single-quote exe) " " mode "; rc=$?; " gone
+                               "chmod 755 " q "/locked " q "/walktree/sub; rm -rf " q "; exit $rc"))
+              (list 1 "" "")))
+         (ok (and (fx= (nth 0 b) 0) (fx= (nth 0 l) 0) (fx= (nth 0 r) 0)
+                  (s/contains (nth 1 r) "ok the new file is in the workspace") (s/contains (nth 1 r) "PASS win64_fs_safe_gone"))))
+    (if ok nil (print (cat "    " mode ": " (nth 2 b) (nth 2 l) (nth 1 r) (nth 2 r))))
+    ok))
+
+;; fs_safe confinement under the Windows runner, in both runtimes: backslash traversal, drive
+;; and share spellings, streams, device names, short names and links of every shape, with
+;; the program reading and writing only what fs_safe approved.
+(def- check-fs-safe ((st (list i64)) (dir str) (opt str) (link str) (run str) (pfx str)) -> (list i64) (!io !fs-ro !exec)
+  (tally3-check (tally3-check st (cat "Win64 " opt " fs_safe confinement")
+                              (fs-safe-ok dir opt "stock" link run pfx))
+                (cat "Win64 " opt " fs_safe confinement under ACR")
+                (fs-safe-ok dir opt "acr" link run pfx)))
+
 ;; Compare the Win64 build at `opt` with the Linux output `want`. `gap` names what is missing to run it.
 (def- check-win ((st (list i64)) (dir str) (opt str) (want (? str)) (link str) (run str) (pfx str) (gap str)) -> (list i64) (!io !fs !fs-ro !exec)
   (let* ((obj (cat dir "/win" opt ".obj")) (exe (cat dir "/win" opt ".exe"))
@@ -384,8 +455,10 @@
          (if (not (fx= (nth 0 lr) 0)) st3
            (let* ((st4 (tally3-check st3 name (let ((got (run-files cmd run dir (cat "w" opt)))) (and (not (null got)) (equal got want)))))
                   (st5 (tally3-check st4 (cat "Win64 " opt " standard descriptors") (std-ok dir cmd))))
-             (check-threads (check-root (tally3-check st5 (cat "Win64 " opt " honors ALIEN_MAX_HEAP") (heap-ok dir cmd)) dir opt cmd pfx)
-               dir opt link run))))))))
+             (check-fs-safe
+               (check-threads (check-root (tally3-check st5 (cat "Win64 " opt " honors ALIEN_MAX_HEAP") (heap-ok dir cmd)) dir opt cmd pfx)
+                 dir opt link run)
+               dir opt link run pfx))))))))
 
 ;; Run the Linux build at `opt`, then the Win64 build against it.
 (def- check-opt ((st (list i64)) (dir str) (opt str) (link str) (run str) (pfx str) (gap str)) -> (list i64) (!io !fs !fs-ro !exec)

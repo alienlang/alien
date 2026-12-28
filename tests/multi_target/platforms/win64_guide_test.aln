@@ -21,7 +21,10 @@
 ;;;
 ;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/win64_guide_test.aln
 ;;; Env: ALIEN_REPO (checkout, default the working directory), TMPDIR, LLD_LINK, WINE, WIN64_LIBS (directory
-;;; holding libkernel32.a and friends), WINESERVER and WINEPREFIX (empty or unset selects a private prefix).
+;;; holding libkernel32.a and friends) and WINESERVER. Every Wine run uses a private prefix in the scratch
+;;; directory, whose server ends with the suite; the caller's WINEPREFIX is never read or changed. Probes that
+;;; import fs_safe run on drive C: of that prefix, since Wine reports a Unix mount point such as /tmp as a
+;;; reparse link and fs_safe fails closed under it, wherever TMPDIR points.
 ;;; Require Wine coverage with ALIEN_REQUIRE_WINE=1 or pass --no-skip directly to this suite.
 ;;; ALIEN_NO_SKIP alone still allows visible skips for missing Wine tools in Linux CI.
 
@@ -1261,8 +1264,8 @@
 
 ;; What fs_safe answers in both runtimes.
 (def- canon-want () -> (list any)
-  (list "" 0 "(canon-result (t . \"/a.txt\") (nil . \"current directory is not reachable\") (nil . \"current directory is not reachable\"))
-(confine-result (nil . \"path escapes workspace: ../a.txt\") (t . \"/no-such-dir/..\\\\a.txt\") (t . \"/no-such-dir/C:\\\\a.txt\"))"))
+  (list "" 0 "(canon-result \"C:\" (t \"/a.txt\") t (t . \"C:/windows\"))
+(confine-result (nil . \"path escapes workspace: ../a.txt\") (nil . \"path escapes workspace: ..\\\\a.txt\") (nil . \"path escapes workspace: C:\\\\a.txt\") nil nil nil nil)"))
 
 ;; Descriptors, symlinks, foreign calls and the JIT.
 (def- probes-system () -> (list any)
@@ -1355,15 +1358,23 @@
 "
       (list "" 0 "(stock-link-result t nil nil \"cannot readlink\")")
       nil)
-    ;; The last two answers are wrong: Windows leaves the workspace at a backslash. The guide warns about that.
+    ;; A backslash separates here, a drive root bounds the walk up, and a share, a stream, a
+    ;; device name and a drive-relative path are all refusals. The drive letter of the rooted
+    ;; answer belongs to the machine, so the probe prints the part below it.
     (list "fs_safe on Windows paths" ""
       "(import fs_safe :as fs)
 (def xa-cli-main () -> i64 (!io !fs-ro !try)
-  (print (list 'canon-result (fs/realpath-m \"/no-such-dir/../a.txt\") (fs/realpath-m \"a.txt\")
-               (fs/realpath-m \"C:\\\\windows\")))
+  (let ((rooted (fs/realpath-m \"/no-such-dir/../a.txt\")))
+    (print (list 'canon-result (sub (sys-getcwd) 0 2) (list (car rooted) (sub (cdr rooted) 2 (len (cdr rooted))))
+                 (car (fs/realpath-m \"a.txt\"))
+                 (fs/realpath-m \"C:\\\\windows\"))))
   (print (list 'confine-result (fs/resolve-canonical \"/no-such-dir\" \"../a.txt\")
                (fs/resolve-canonical \"/no-such-dir\" \"..\\\\a.txt\")
-               (fs/resolve-canonical \"/no-such-dir\" \"C:\\\\a.txt\")))
+               (fs/resolve-canonical \"/no-such-dir\" \"C:\\\\a.txt\")
+               (car (fs/resolve-canonical \"/no-such-dir\" \"\\\\\\\\server\\\\share\\\\a.txt\"))
+               (car (fs/resolve-canonical \"/no-such-dir\" \"a.txt:stream\"))
+               (car (fs/resolve-canonical \"/no-such-dir\" \"CON\"))
+               (car (fs/resolve-canonical \"/no-such-dir\" \"C:a.txt\"))))
   0)
 "
       (canon-want)
@@ -1521,7 +1532,10 @@
          (if (not (fx= (at lk 0) 0))
            st1
            (let ((run (run-probe-twice ctx exe (nth 1 probe)
-                        (cat dir "/run/" stem (if acr "-acr" "-stock")) want)))
+                        (cat (if (s/contains (nth 2 probe) "(import fs_safe")
+                               (cat (ctx-prefix ctx) "/drive_c/alien-guide-run")
+                               (cat dir "/run"))
+                             "/" stem (if acr "-acr" "-stock")) want)))
              (check st1 (cat "probe: " name " runs under Wine") (run-ok run want)
                (cat (brief run) " want rc=" (str (nth 1 want))
                     " stdout=" (nth 2 want) (if (null (nth 4 want)) "" (cat " or " (nth 4 want))) " stderr=" (or (nth 3 want) ""))))))))))
@@ -1603,9 +1617,8 @@
 ;; Stop the server and wait for it to exit before removing its private Wine prefix.
 (def- run-in-scratch ((repo str) (scratch str)) -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((dir (sh/realpath scratch))
-         (caller-prefix (sh/getenv-or "WINEPREFIX" ""))
-         (private-prefix (equal caller-prefix ""))
-         (prefix (if private-prefix (cat dir "/wineprefix") caller-prefix))
+         (private-prefix t)
+         (prefix (cat dir "/wineprefix"))
          (wine (first-exe (list (sh/getenv "WINE") (sh/which "wine") "/usr/bin/wine")))
          (server (or (sh/realpath (find-wineserver wine)) ""))
          (libs (find-libs))
