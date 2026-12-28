@@ -1,5 +1,5 @@
 ;;; Independent integer and full-sort oracles for the linked Linux periodic leaves.
-(import common.driver_common :only (memory-api call-cases bytes-are? fields-match? write-fields! assert-cases free-all!))
+(import driver_common :only (memory-api call-cases bytes-are? fields-match? write-fields! assert-cases free-all!))
 
 (import str :as s)
 

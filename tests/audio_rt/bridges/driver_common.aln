@@ -1,5 +1,5 @@
 ;;; Fixture helpers for the hosted audio bridge tests.
-(module common.driver_common
+(module driver_common
   (export def-c-fixture memory-api pthread-api atomic-context-api aa-duplex-counters-api
           mock-kernel-forwarders kernel-callback kernel-vtable! define-linked-vtable slot!
           start-thread thread-handle join-thread start-owned-thread stop-owned-thread

@@ -15,7 +15,7 @@
 (import audio_rt_host_helpers :only (find-root-at find-tool host-alien-target
            compile-driver-object compile-alien-s-obj compile-shim-bridge compile-aa-duplex-leaf compile-sanitizer-main probe-sanitizer
            check-clang-layouts check-clang-prototypes shim-common-layout-pins))
-(import bridges.shim_test_support :only (compile-gate-inlines))
+(import bridges.leaf_suite_helpers :only (compile-gate-inlines))
 (import result :as res)
 (import sh :as sh)
 (import str :as s)

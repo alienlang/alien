@@ -2,7 +2,7 @@
 ;;; C predicates that the leaves replaced, over the same numbered cases.
 
 (import bridges.leaf_abi :as abi)
-(import common.driver_common :only (memory-api fields-match? def-indexed-cases with-scratch))
+(import driver_common :only (memory-api fields-match? def-indexed-cases with-scratch))
 
 (memory-api alloc release compare)
 (abi/leaf pcm-format "adsp_s_cah_pcm_format" ((dst c-ptr) (n i64) (rate i64) (channels i64)) -> i64)
