@@ -1,14 +1,15 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/ffi/host_leaves/m18_w1c_rt_ops_fs_test.aln -- W1C rt_ops.h planning/validation leaf suite: 0-UND + hidden-visibility audit of
-;;; ext/ml/kernels/rt_ops_plan_leaves.aln (x86-64, AArch64 ELF64, Mach-O 64), a direct C-ABI harness under trapping UBSan and
-;;; FP traps that pins the R3 / Neon M2 / Neon M3 regressions and runs 133k-case differentials of the original 8 exports against the
-;;; origin/main C checks, live-daemon pins through every retired path (plus signed i32 DIV truncation and i32/u32 -> bf16
+;;; ext/ml/kernels/rt_ops_plan_leaves.aln (x86-64, AArch64 ELF64, Mach-O 64), a direct C-ABI driver in Typed Alien-S under FP
+;;; traps and Memcheck (w23_pure_drivers/plan_leaves.als) that pins fixed regressions and runs 133k-case differentials of the
+;;; original 8 exports against transcriptions of the origin/main C checks, live-daemon pins through every retired path (plus signed i32 DIV truncation and i32/u32 -> bf16
 ;;; single rounding on the restored C loops), the runtime_build CPU leaf cache negative controls, and the static
 ;;; caller-wiring guard (every harness that links the ML runtime links the W1C leaf), plus the R4 pins: the daemon fingerprint
 ;;; covers the leaf flags and a checkout whose rt_ops.h needs the leaf fails closed when the leaf source is missing.
 
 (import sh :as sh)
 (import str :as s)
+(import valgrind_support :as vgs)
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
 (import m18_w1c_export_audit :only (exact-exports-p expect-true verify-elf-text! verify-macho-leaf! write-macho-audit-wrapper!))
@@ -73,437 +74,38 @@
                             (not (sh/exists-p out-sha)))
                        (cat "rc=" (str (at r 0)) " o=" (str (sh/exists-p out-o)) " sha=" (str (sh/exists-p out-sha)) " " msg)))))))
 
-;; C11 harness part 1: the original 8 declarations, a deterministic RNG, and reference oracles transcribing the origin/main C checks.
-(def- harness-decls-and-oracles () -> str
-  (cat
-       "#define _GNU_SOURCE\n"
-       "#include <stdint.h>\n"
-       "#include <stdio.h>\n"
-       "#include <stdlib.h>\n"
-       "#include <string.h>\n"
-       "#include <time.h>\n"
-       "#if defined(__linux__) && defined(__x86_64__)\n"
-       "#include <fenv.h>\n"
-       "#endif\n"
-       "extern int64_t mlops_copy_strided_plan(int64_t, const void *, int64_t, const void *, int64_t, const void *, int64_t, void *, int64_t);\n"
-       "extern int64_t mlops_csr_validate(const void *, int64_t, int64_t, int64_t, const void *, int64_t, int64_t, int64_t);\n"
-       "extern int64_t mlops_kv_slot_hash(int64_t, int64_t);\n"
-       "extern int64_t mlops_kv_validate_copies(const void *, int64_t, int64_t, int64_t, int64_t, void *, int64_t, void *, int64_t, int64_t);\n"
-       "extern int64_t mlops_kv_validate_slots_small(const void *, int64_t, int64_t, int64_t, int64_t);\n"
-       "extern int64_t mlops_kv_validate_slots_bitset(const void *, int64_t, int64_t, int64_t, int64_t, void *, int64_t);\n"
-       "extern int64_t mlops_kv_validate_slots_hash(const void *, int64_t, int64_t, int64_t, int64_t, void *, int64_t, int64_t);\n"
-       "extern int64_t mlops_paged_attn_validate(const void *, int64_t, const void *, int64_t, const void *, int64_t, void *, int64_t);\n"
-       "static int g_fail = 0;\n"
-       "static long g_checks = 0;\n"
-       "#define CHK(c, m) do { ++g_checks; if (!(c)) { if (g_fail < 20) fprintf(stderr, \"FAIL: %s (line %d)\\n\", (m), __LINE__); g_fail++; } } while (0)\n"
-       "static uint64_t g_rng = 0x9e3779b97f4a7c15ull;\n"
-       "static uint64_t rnd(void) { g_rng ^= g_rng << 13; g_rng ^= g_rng >> 7; g_rng ^= g_rng << 17; return g_rng; }\n"
-       "/* Mostly small values, sometimes hostile ones (0, -1, INT64_MIN/MAX, 2^k +- 1), so both the common and the overflow paths run. */\n"
-       "static int64_t pick(int64_t small) {\n"
-       "    static const int64_t H[] = {0, 1, -1, 2, INT64_MAX, INT64_MIN, INT64_MAX - 1, INT64_MIN + 1, (int64_t)1 << 31, ((int64_t)1 << 31) + 1,\n"
-       "                                (int64_t)1 << 32, (int64_t)1 << 62, -((int64_t)1 << 62), ((int64_t)1 << 30) + 1, (int64_t)1 << 60, 3037000499ll};\n"
-       "    uint64_t r = rnd();\n"
-       "    if ((r & 7) != 0) return (int64_t)((r >> 8) % (uint64_t)(small + 1)) - ((r & 0x100000) && (r & 0x10) ? (int64_t)((r >> 3) % (uint64_t)(small + 1)) : 0);\n"
-       "    return H[(r >> 8) % (sizeof H / sizeof H[0])];\n"
-       "}\n"
-       "\n"
-       "/* ---- Reference oracles: the int64 C checks of origin/main that the leaf replaces ---- */\n"
-       "static int64_t ref_plan(int rank, const int64_t *shape, const int64_t *ist, const int64_t *ost, const int64_t cfg[4], int64_t out[24]) {\n"
-       "    int64_t in_off = cfg[0], in_numel = cfg[1], out_off = cfg[2], out_numel = cfg[3];\n"
-       "    int64_t *nin = out + 4, *nout = out + 12;\n"
-       "    for (int d = 0; d < rank; ++d) {\n"
-       "        if (shape[d] < 0) return -1;\n"
-       "        nin[d] = shape[d] > 1 ? ist[d] : 0;\n"
-       "        nout[d] = shape[d] > 1 ? ost[d] : 0;\n"
-       "    }\n"
-       "    int64_t total = 1;\n"
-       "    for (int d = 0; d < rank; ++d) {\n"
-       "        if (shape[d] == 0) { total = 0; break; }\n"
-       "        if (__builtin_mul_overflow(total, shape[d], &total)) return -2;\n"
-       "    }\n"
-       "    if (total > out_numel) return -3;\n"
-       "    out[20] = total;\n"
-       "    if (total == 0) { out[21] = 1; out[22] = 1; out[23] = 0; return 1; }\n"
-       "    int64_t imin = in_off, imax = in_off, omin = out_off, omax = out_off;\n"
-       "    for (int d = 0; d < rank; ++d) {\n"
-       "        int64_t span = shape[d] - 1;\n"
-       "        if (span > 0) {\n"
-       "            int64_t id = 0, od = 0;\n"
-       "            if (__builtin_mul_overflow(span, nin[d], &id) || __builtin_mul_overflow(span, nout[d], &od)) return -4;\n"
-       "            if (id >= 0) { if (__builtin_add_overflow(imax, id, &imax)) return -4; } else if (__builtin_add_overflow(imin, id, &imin)) return -4;\n"
-       "            if (od >= 0) { if (__builtin_add_overflow(omax, od, &omax)) return -4; } else if (__builtin_add_overflow(omin, od, &omin)) return -4;\n"
-       "        }\n"
-       "    }\n"
-       "    if (imin < 0 || imax >= in_numel || omin < 0 || omax >= out_numel) return -5;\n"
-       "    int64_t ex = 1; int ic = 1, oc = 1;\n"
-       "    for (int d = rank - 1; d >= 0; --d)\n"
-       "        if (shape[d] > 1) { if (nin[d] != ex) ic = 0; if (nout[d] != ex) oc = 0; ex *= shape[d]; }\n"
-       "    out[21] = ic; out[22] = oc; out[23] = oc && out_off == 0 && total == out_numel;\n"
-       "    return 1;\n"
-       "}\n"
-       "static int64_t rd_idx(const void *p, int i32, int64_t i) { return i32 ? (int64_t)((const int32_t *)p)[i] : ((const int64_t *)p)[i]; }\n"
-       "static int64_t ref_csr(const void *offs, int oi32, int64_t nb, int64_t lim, const void *vals, int vi32, int64_t vmax, int chk) {\n"
-       "    int64_t first = rd_idx(offs, oi32, 0), prev = first;\n"
-       "    if (prev < 0 || prev > lim) return -1;\n"
-       "    for (int64_t b = 1; b <= nb; ++b) { int64_t c = rd_idx(offs, oi32, b); if (c < prev || c > lim) return -3; prev = c; }\n"
-       "    if (chk) for (int64_t k = first; k < prev; ++k) { int64_t r = rd_idx(vals, vi32, k); if (r < 0 || r >= vmax) return -2; }\n"
-       "    return 1;\n"
-       "}\n"
-       "static int64_t ref_copies(const int32_t *c, int64_t nc, int64_t B, int64_t S) {\n"
-       "    uint64_t *sb = calloc((size_t)((B + 63) / 64) + 1, 8), *db = calloc((size_t)((B + 63) / 64) + 1, 8);\n"
-       "    int64_t rc = 1;\n"
-       "    for (int64_t i = 0; i < nc && rc == 1; ++i) {\n"
-       "        int64_t s = c[3 * i], d = c[3 * i + 1], v = c[3 * i + 2];\n"
-       "        if (s < 0 || s >= B || d < 0 || d >= B || s == d || v < 0 || v > S) { rc = -1; break; }\n"
-       "        uint64_t m = UINT64_C(1) << (d & 63);\n"
-       "        if (db[d >> 6] & m) { rc = -2; break; }\n"
-       "        db[d >> 6] |= m; sb[s >> 6] |= UINT64_C(1) << (s & 63);\n"
-       "    }\n"
-       "    if (rc == 1) for (int64_t w = 0; w < (B + 63) / 64; ++w) if (sb[w] & db[w]) { rc = -3; break; }\n"
-       "    free(sb); free(db);\n"
-       "    return rc;\n"
-       "}\n"
-       "static uint64_t ref_mix(uint64_t z) { z ^= z >> 30; z *= UINT64_C(0xbf58476d1ce4e5b9); z ^= z >> 27; z *= UINT64_C(0x94d049bb133111eb); return z ^ (z >> 31); }\n"
-       "static int64_t ref_slots(const int32_t *m, int64_t nt, int64_t B, int64_t S) {\n"
-       "    for (int64_t t = 0; t < nt; ++t) {\n"
-       "        int64_t p = m[2 * t], o = m[2 * t + 1];\n"
-       "        if (p < 0 || p >= B || o < 0 || o >= S) return -1;\n"
-       "        for (int64_t q = 0; q < t; ++q) if ((int64_t)m[2 * q] * S + m[2 * q + 1] == p * S + o) return -2;\n"
-       "    }\n"
-       "    return 1;\n"
-       "}\n"
-       "static int64_t ref_pa(const int32_t *ql, const int32_t *sl, const int32_t *bt, int64_t batch, int64_t nblk, int64_t S, int64_t maxb,\n"
-       "                      int64_t cap, int64_t *tot_out, double *work_out) {\n"
-       "    int64_t tot = 0; double work = 0.0;\n"
-       "    for (int64_t b = 0; b < batch; ++b) {\n"
-       "        int64_t q = ql[b], s = sl[b];\n"
-       "        if (q < 1 || s < q || s > cap) return -1;\n"
-       "        work += (double)q * (double)s;\n"
-       "        if (__builtin_add_overflow(tot, q, &tot)) return -2;\n"
-       "        for (int64_t i = 0; i < (s + S - 1) / S; ++i) { int64_t p = bt[b * maxb + i]; if (p < 0 || p >= nblk) return -3; }\n"
-       "    }\n"
-       "    *tot_out = tot; *work_out = work;\n"
-       "    return 1;\n"
-       "}\n"
-       "\n"))
+;; Linker inputs of the Typed Alien-S driver w23_pure_drivers/<name>.als, whose entry is <name>_main: its object in dir and the
+;; flags that build_als.aln prints.
+(def- build-als-driver! ((alien str) (dir str) (name str)) -> (list str) (!io !exec)
+  (s/split-ws (run-ok! (cat "build the " name " driver")
+                       (list "build/alien-run" "--lib-dir" "lib" "tests/ml/core/w23_pure_drivers/build_als.aln" alien
+                             (sh/path-join dir (cat name ".o")) (cat name "_main") "tests/ml/core/w23_pure_drivers/prelude.als"
+                             (cat "tests/ml/ffi/host_leaves/w23_pure_drivers/" name ".als")))))
 
-;; C11 harness part 2: fixed regressions (R3 planner bounds, error precedence, Neon M2 lim = 2^58, Neon M3 nw = 2^59 / 2^59 + 1,
-;; R4 Neon M1 batch * rb in [2^63, 2^64), R4 Sol M1 caller-filled hash table).
-(def- harness-fixed-regressions () -> str
-  (cat
-       "/* ---- Fixed regressions (R3 findings, error precedence, M2 / M3 upper bounds) ---- */\n"
-       "static int64_t plan(int rank, const int64_t *sh, const int64_t *is, const int64_t *os, int64_t io, int64_t in_n, int64_t oo, int64_t on, int64_t *pb) {\n"
-       "    pb[0] = io; pb[1] = in_n; pb[2] = oo; pb[3] = on;\n"
-       "    return mlops_copy_strided_plan(rank, sh, rank * 8, is, rank * 8, os, rank * 8, pb, 192);\n"
-       "}\n"
-       "static void test_fixed(void) {\n"
-       "    int64_t pb[24];\n"
-       "    int64_t s1[2] = {(int64_t)1 << 62, (int64_t)1 << 31}, z2[2] = {1, 1};\n"
-       "    CHK(plan(2, s1, z2, z2, 0, 8, 0, 8, pb) == -2, \"plan shape [2^62, 2^31] -> -2 (shape overflow)\");\n"
-       "    int64_t s2[1] = {((int64_t)1 << 30) + 1}, st2[1] = {INT64_MIN}, o1[1] = {1};\n"
-       "    CHK(plan(1, s2, st2, o1, 0, 8, 0, (int64_t)1 << 40, pb) == -4, \"plan shape [2^30+1] stride INT64_MIN -> -4\");\n"
-       "    int64_t s3[1] = {((int64_t)1 << 31) + 1}, st3[1] = {(int64_t)1 << 62}, z1[1] = {0};\n"
-       "    CHK(plan(1, s3, st3, z1, 0, 1, 0, (int64_t)1 << 40, pb) == -4, \"plan shape [2^31+1] stride 2^62 in_numel 1 -> -4\");\n"
-       "    int64_t s4[3] = {(int64_t)1 << 32, (int64_t)1 << 32, 5}, z3[3] = {0, 0, 0};\n"
-       "    CHK(plan(3, s4, z3, z3, 0, 8, 0, 8, pb) == -2, \"plan shape [2^32, 2^32, 5] (product wraps to 0) -> -2, never an empty copy\");\n"
-       "    int64_t s5[3] = {(int64_t)1 << 62, (int64_t)1 << 31, -1};\n"
-       "    CHK(plan(3, s5, z3, z3, 0, 8, 0, 8, pb) == -1, \"plan negative dim wins over an earlier overflow (C pass order)\");\n"
-       "    int64_t s6[3] = {0, (int64_t)1 << 62, (int64_t)1 << 62};\n"
-       "    CHK(plan(3, s6, z3, z3, 0, 8, 0, 8, pb) == 1 && pb[20] == 0, \"plan zero dim before an overflowing tail -> empty copy\");\n"
-       "    int64_t sb[1] = {0}, sone[1] = {1};\n"
-       "    CHK(plan(1, sb, o1, o1, (int64_t)1 << 60, 4, 0, 1, pb) == 1 && pb[20] == 0, \"plan in_off = 2^60, shape [0] -> empty copy\");\n"
-       "    CHK(plan(1, sone, o1, o1, (int64_t)1 << 60, 4, 0, 1, pb) == -5, \"plan in_off = 2^60, shape [1] -> -5 (OOB)\");\n"
-       "    int64_t smax[1] = {2}, stmax[1] = {INT64_MAX};\n"
-       "    CHK(plan(1, smax, stmax, o1, 0, INT64_MAX, 0, 2, pb) == -5 && plan(1, smax, stmax, o1, -1, INT64_MAX, 0, 2, pb) == -5,\n"
-       "        \"plan exact INT64_MAX bound (in_max = INT64_MAX >= in_numel)\");\n"
-       "    CHK(plan(1, smax, stmax, o1, 1, INT64_MAX, 0, 2, pb) == -4, \"plan INT64_MAX + 1 index -> -4\");\n"
-       "    int64_t stmin[1] = {INT64_MIN + 2};\n"
-       "    CHK(plan(1, smax, stmin, o1, INT64_MAX - 1, INT64_MAX, 0, 2, pb) == 1 && pb[4] == INT64_MIN + 2, \"plan exact in_min = 0 via INT64_MIN + 2 stride\");\n"
-       "    CHK(plan(1, smax, stmin, o1, INT64_MAX - 2, INT64_MAX, 0, 2, pb) == -5, \"plan in_min = -1 -> -5\");\n"
-       "    int64_t ts[2] = {3, 4}, tis[2] = {1, 3}, tos[2] = {4, 1};\n"
-       "    CHK(plan(2, ts, tis, tos, 0, 12, 0, 12, pb) == 1 && pb[20] == 12 && pb[21] == 0 && pb[22] == 1 && pb[23] == 1, \"plan transpose flags\");\n"
-       "    int64_t bs[2] = {4, 1}, bis[2] = {7, 99}, bos[2] = {1, -5};\n"
-       "    CHK(plan(2, bs, bis, bos, 0, 64, 0, 4, pb) == 1 && pb[5] == 0 && pb[13] == 0 && pb[4] == 7, \"plan extent-1 strides normalize to 0\");\n"
-       "    CHK(plan(0, ts, tis, tos, 0, 12, 0, 12, pb) == -6 && plan(9, ts, tis, tos, 0, 12, 0, 12, pb) == -6, \"plan rank outside [1, 8] -> -6\");\n"
-       "    CHK(mlops_copy_strided_plan(2, ts, 8, tis, 16, tos, 16, pb, 192) == -6 && mlops_copy_strided_plan(2, ts, 16, tis, 16, tos, 16, pb, 184) == -6,\n"
-       "        \"plan short shape / plan-block slices -> -6\");\n"
-       "    /* CSR: any lim >= 0 is accepted like the C check (Sol L4), and a huge last offset is checked against the value slice\n"
-       "     * before it becomes a byte offset, so it never wraps into VALID (Neon M2). */\n"
-       "    int32_t of3[3] = {0, 2, 3}, va3[3] = {0, 1, 0}, vb3[3] = {0, 2, 0};\n"
-       "    CHK(mlops_csr_validate(of3, 12, 2, 3, va3, 12, 2, 7) == 1, \"csr valid\");\n"
-       "    CHK(mlops_csr_validate(of3, 12, 2, 3, vb3, 12, 2, 7) == -2, \"csr value index OOB\");\n"
-       "    CHK(mlops_csr_validate(of3, 12, 2, (int64_t)1 << 58, vb3, 12, 2, 7) == -2, \"csr lim = 2^58 still finds the OOB value index (M2)\");\n"
-       "    CHK(mlops_csr_validate(of3, 12, 2, ((int64_t)1 << 57) - 1, vb3, 12, 2, 3) == 1 && mlops_csr_validate(of3, 4, 0, (int64_t)1 << 57, NULL, 0, 0, 1) == 1\n"
-       "        && mlops_csr_validate(of3, 12, 2, INT64_MAX, NULL, 0, 0, 1) == 1, \"csr lim = 2^57 - 1, 2^57 (offsets [0]) and INT64_MAX offsets-only accepted (Sol L4)\");\n"
-       "    int64_t of64[2] = {0, 2}, v64[2] = {INT64_MAX - 1, 5}, ofw[2] = {0, (int64_t)1 << 61};\n"
-       "    CHK(mlops_csr_validate(ofw, 16, 1, INT64_MAX, v64, 16, INT64_MAX, 4) == -1 && mlops_csr_validate(ofw, 16, 1, INT64_MAX, vb3, 12, 2, 6) == -1,\n"
-       "        \"csr last offset 2^61 (x8 / x4 bytes wraps to 0 / 2^63) vs a 2-3 element value slice -> -1, never VALID\");\n"
-       "    CHK(mlops_csr_validate(of64, 16, 1, 2, v64, 16, INT64_MAX, 4) == 1, \"csr i64 vmax = INT64_MAX exact\");\n"
-       "    CHK(mlops_csr_validate(of64, 16, 1, 2, v64, 16, INT64_MAX - 1, 4) == -2, \"csr i64 INT64_MAX - 1 >= vmax\");\n"
-       "    int64_t vneg[2] = {INT64_MIN, 0};\n"
-       "    CHK(mlops_csr_validate(of64, 16, 1, 2, vneg, 16, INT64_MAX, 4) == -2, \"csr i64 INT64_MIN index\");\n"
-       "    int32_t vn32[3] = {0, -1, 0};\n"
-       "    CHK(mlops_csr_validate(of3, 12, 2, 3, vn32, 12, (int64_t)1 << 40, 7) == -2, \"csr negative i32 index with vmax > 2^31\");\n"
-       "    int32_t ofb[3] = {0, 3, 2};\n"
-       "    CHK(mlops_csr_validate(ofb, 12, 2, 3, va3, 12, 2, 7) == -3, \"csr non-monotonic offset -> -3\");\n"
-       "    int32_t ofn[3] = {-1, 2, 3};\n"
-       "    CHK(mlops_csr_validate(ofn, 12, 2, 3, va3, 12, 2, 7) == -1, \"csr negative first offset -> -1\");\n"
-       "    CHK(mlops_csr_validate(of3, 8, 2, 3, va3, 12, 2, 7) == -1 && mlops_csr_validate(of3, 12, 2, 3, va3, 8, 2, 7) == -1,\n"
-       "        \"csr short offsets / values slice -> -1\");\n"
-       "    /* KV copies (Neon M3: nw = 2^59 and 2^59 + 1 must be rejected, never wrapped into VALID) */\n"
-       "    int32_t cv[6] = {0, 1, 2, 1, 2, 1};\n"
-       "    uint64_t sbits[1] = {0}, dbits[1] = {0};\n"
-       "    CHK(mlops_kv_validate_copies(cv, 24, 2, 4, 4, sbits, 8, dbits, 8, (int64_t)1 << 59) == -1, \"kv copies nw = 2^59 -> -1 (M3)\");\n"
-       "    CHK(mlops_kv_validate_copies(cv, 24, 2, 4, 4, sbits, 8, dbits, 8, ((int64_t)1 << 59) + 1) == -1, \"kv copies nw = 2^59 + 1 -> -1 (M3)\");\n"
-       "    CHK(mlops_kv_validate_copies(cv, 24, 2, 4, 4, sbits, 8, dbits, 8, 1) == -3, \"kv copies src/dst overlap -> -3\");\n"
-       "    CHK(mlops_kv_validate_copies(cv, 24, ((int64_t)1 << 56), 4, 4, sbits, 8, dbits, 8, 1) == -1, \"kv copies nc = 2^56 -> -1\");\n"
-       "    CHK(mlops_kv_validate_copies(cv, 24, 2, 65, 4, sbits, 8, dbits, 8, 1) == -1, \"kv copies nblk > 64 * nw -> -1\");\n"
-       "    /* KV slot hash: SplitMix64 bit-exact, negative inputs refused */\n"
-       "    CHK(mlops_kv_slot_hash(-1, 15) == -1 && mlops_kv_slot_hash(3, -1) == -1, \"kv_slot_hash negative -> -1\");\n"
-       "    CHK(mlops_kv_slot_hash(INT64_MAX, INT64_MAX) == (int64_t)(ref_mix((uint64_t)INT64_MAX) & (uint64_t)INT64_MAX), \"kv_slot_hash INT64_MAX\");\n"
-       "    /* Paged attention */\n"
-       "    int32_t ql[2] = {1, 2}, sl[2] = {5, 8}, bt[6] = {0, 1, 2, 3, 4, 5};\n"
-       "    int64_t pa[7] = {2, 8, 4, 3, 12, 0, 0};\n"
-       "    CHK(mlops_paged_attn_validate(ql, 8, sl, 8, bt, 24, pa, 56) == 1 && pa[5] == 3, \"paged_attn valid\");\n"
-       "    bt[3] = 8; CHK(mlops_paged_attn_validate(ql, 8, sl, 8, bt, 24, pa, 56) == -3, \"paged_attn block_table OOB -> -3\");\n"
-       "    bt[3] = 3; pa[2] = 0; CHK(mlops_paged_attn_validate(ql, 8, sl, 8, bt, 24, pa, 56) == -1, \"paged_attn block size 0 -> -1\");\n"
-       "    pa[2] = 4; CHK(mlops_paged_attn_validate(ql, 8, sl, 8, bt, 24, pa, 48) == -1, \"paged_attn short block -> -1\");\n"
-       "    /* Neon M1: a batch * 4 * max_blk product in [2^63, 2^64) wraps negative; the entry guard refuses it (-1) before any\n"
-       "     * slice access, so NULL slices claiming INT64_MAX bytes are never read (the unguarded leaf dereferenced them). */\n"
-       "    int64_t pw1[7] = {(int64_t)1 << 55, 8, 4, 64, 12, 0, 0}, pw2[7] = {65, 8, 4, (int64_t)1 << 55, 12, 0, 0};\n"
-       "    CHK(mlops_paged_attn_validate(NULL, INT64_MAX, NULL, INT64_MAX, NULL, INT64_MAX, pw1, 56) == -1 && pw1[5] == 0,\n"
-       "        \"paged_attn batch = 2^55, max_blk = 64 (batch * rb = 2^63) -> -1 (Neon M1)\");\n"
-       "    CHK(mlops_paged_attn_validate(NULL, INT64_MAX, NULL, INT64_MAX, NULL, INT64_MAX, pw2, 56) == -1 && pw2[5] == 0,\n"
-       "        \"paged_attn batch = 65, max_blk = 2^55 (batch * rb = 2^63 + 2^57) -> -1 (Neon M1)\");\n"
-       "    /* Sol M1: the caller pre-fills the hash table (one memset), so the leaf makes no table pass: an invalid first entry\n"
-       "     * returns -1 with a sentinel-filled table untouched, and a valid map probes the -1-filled table. */\n"
-       "    int32_t sm3[6] = {9, 0, 1, 1, 2, 2};\n"
-       "    int64_t ht8[8];\n"
-       "    memset(ht8, 0x5a, sizeof ht8);\n"
-       "    CHK(mlops_kv_validate_slots_hash(sm3, 24, 3, 8, 4, ht8, 64, 8) == -1 && ht8[0] == 0x5a5a5a5a5a5a5a5all && ht8[7] == 0x5a5a5a5a5a5a5a5all,\n"
-       "        \"kv_validate_slots_hash invalid first entry -> -1, table untouched\");\n"
-       "    sm3[0] = 0; memset(ht8, 0xff, sizeof ht8);\n"
-       "    CHK(mlops_kv_validate_slots_hash(sm3, 24, 3, 8, 4, ht8, 64, 8) == 1, \"kv_validate_slots_hash valid map on a -1-filled table\");\n"
-       "    sm3[4] = 0; sm3[5] = 0; memset(ht8, 0xff, sizeof ht8);\n"
-       "    CHK(mlops_kv_validate_slots_hash(sm3, 24, 3, 8, 4, ht8, 64, 8) == -2, \"kv_validate_slots_hash duplicate -> -2\");\n"
-       "}\n"
-       "\n"))
+;; True on Linux x86-64. The C-ABI drivers are x86-64 ELF objects that trap on glibc's x86-64 FE_* bits and link with GNU
+;; --defsym or --wrap, so other hosts print a [SKIP] line for `what`.
+(def- driver-host-p ((what str)) -> bool (!io !exec)
+  (let ((host (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1))))
+    (or (equal host "Linux x86_64")
+        (progn (print (cat "  [SKIP] " what ": needs Linux x86_64, this host is " host)) nil))))
 
-;; C11 harness part 3: randomized differentials of the original eight exports under FE_INVALID/FE_OVERFLOW/FE_DIVBYZERO traps.
-(def- harness-differentials () -> str
-  (cat
-       "/* ---- Randomized differentials against the reference oracles ---- */\n"
-       "static void fuzz_plan(long iters) {\n"
-       "    for (long it = 0; it < iters; ++it) {\n"
-       "        int rank = 1 + (int)(rnd() % 8);\n"
-       "        int64_t sh[8], is[8], os[8], cfg[4], pb[24], rf[24];\n"
-       "        for (int d = 0; d < rank; ++d) { sh[d] = pick(9); is[d] = pick(64); os[d] = pick(64); }\n"
-       "        cfg[0] = pick(64); cfg[1] = pick(1 << 20); cfg[2] = pick(64); cfg[3] = pick(1 << 20);\n"
-       "        memset(pb, 0x5a, sizeof pb); memset(rf, 0x5a, sizeof rf);\n"
-       "        int64_t a = plan(rank, sh, is, os, cfg[0], cfg[1], cfg[2], cfg[3], pb), b = ref_plan(rank, sh, is, os, cfg, rf);\n"
-       "        int same = a == b;\n"
-       "        if (same && a == 1) {\n"
-       "            for (int d = 0; d < rank; ++d) same &= pb[4 + d] == rf[4 + d] && pb[12 + d] == rf[12 + d];\n"
-       "            for (int k = 20; k < 24; ++k) same &= pb[k] == rf[k];\n"
-       "        }\n"
-       "        CHK(same, \"copy_strided_plan == origin/main C planner (rc, normalized strides, total, flags)\");\n"
-       "    }\n"
-       "}\n"
-       "static void fuzz_csr(long iters) {\n"
-       "    for (long it = 0; it < iters; ++it) {\n"
-       "        int oi32 = (int)(rnd() & 1), vi32 = (int)((rnd() >> 1) & 1), chk = (int)((rnd() >> 2) & 3) != 0;\n"
-       "        int64_t nb = (int64_t)(rnd() % 9), L = (int64_t)(rnd() % 40), vmax = (rnd() & 7) ? (int64_t)(rnd() % 50) : pick(1 << 20);\n"
-       "        if (vmax < 0) vmax = (vmax == INT64_MIN) ? INT64_MAX : -vmax;\n"
-       "        int64_t offs[10], vals[48]; int32_t o32[10], v32[48];\n"
-       "        int64_t cur = (int64_t)(rnd() % 4);\n"
-       "        for (int64_t b = 0; b <= nb; ++b) {\n"
-       "            offs[b] = (rnd() % 23 == 0) ? pick(64) : cur;\n"
-       "            cur += (int64_t)(rnd() % 6) - ((rnd() % 17 == 0) ? 3 : 0);\n"
-       "            o32[b] = (int32_t)offs[b]; if (oi32) offs[b] = o32[b];\n"
-       "        }\n"
-       "        for (int64_t k = 0; k < L; ++k) {\n"
-       "            vals[k] = (rnd() % 29 == 0) ? pick(1 << 20) : (int64_t)(rnd() % ((uint64_t)vmax + 1));\n"
-       "            v32[k] = (int32_t)vals[k]; if (vi32) vals[k] = v32[k];\n"
-       "        }\n"
-       "        const void *op = oi32 ? (const void *)o32 : (const void *)offs, *vp = vi32 ? (const void *)v32 : (const void *)vals;\n"
-       "        int64_t flags = oi32 | (vi32 << 1) | (chk << 2);\n"
-       "        int64_t a = mlops_csr_validate(op, (nb + 1) * (oi32 ? 4 : 8), nb, L, vp, L * (vi32 ? 4 : 8), vmax, flags);\n"
-       "        int64_t b = ref_csr(op, oi32, nb, L, vp, vi32, vmax, chk);\n"
-       "        CHK(a == b, \"csr_validate == origin/main C checks\");\n"
-       "    }\n"
-       "}\n"
-       "static void fuzz_kv(long iters) {\n"
-       "    for (long it = 0; it < iters; ++it) {\n"
-       "        int64_t B = 1 + (int64_t)(rnd() % 150), S = 1 + (int64_t)(rnd() % 20), nc = (int64_t)(rnd() % 10), nt = (int64_t)(rnd() % 70);\n"
-       "        int32_t cops[30], smap[140];\n"
-       "        for (int64_t i = 0; i < nc; ++i) {\n"
-       "            cops[3 * i] = (int32_t)((rnd() % 13 == 0) ? pick(200) : (int64_t)(rnd() % (uint64_t)B));\n"
-       "            cops[3 * i + 1] = (int32_t)((rnd() % 13 == 0) ? pick(200) : (int64_t)(rnd() % (uint64_t)B));\n"
-       "            cops[3 * i + 2] = (int32_t)((rnd() % 13 == 0) ? pick(40) : (int64_t)(rnd() % (uint64_t)(S + 1)));\n"
-       "        }\n"
-       "        int64_t nw = (B + 63) / 64;\n"
-       "        uint64_t sb[4] = {0}, db[4] = {0};\n"
-       "        CHK(mlops_kv_validate_copies(cops, nc * 12, nc, B, S, sb, nw * 8, db, nw * 8, nw) == ref_copies(cops, nc, B, S),\n"
-       "            \"kv_validate_copies == origin/main C checks\");\n"
-       "        for (int64_t t = 0; t < nt; ++t) {\n"
-       "            smap[2 * t] = (int32_t)((rnd() % 31 == 0) ? pick(200) : (int64_t)(rnd() % (uint64_t)B));\n"
-       "            smap[2 * t + 1] = (int32_t)((rnd() % 31 == 0) ? pick(40) : (int64_t)(rnd() % (uint64_t)S));\n"
-       "            if (t > 0 && rnd() % 41 == 0) { smap[2 * t] = smap[2 * (t - 1)]; smap[2 * t + 1] = smap[2 * (t - 1) + 1]; }\n"
-       "        }\n"
-       "        int64_t want = ref_slots(smap, nt, B, S);\n"
-       "        if (nt <= 64) CHK(mlops_kv_validate_slots_small(smap, nt * 8, nt, B, S) == want, \"kv_validate_slots_small == origin/main C\");\n"
-       "        uint64_t bits[64] = {0};\n"
-       "        CHK(mlops_kv_validate_slots_bitset(smap, nt * 8, nt, B, S, bits, (int64_t)sizeof bits) == want, \"kv_validate_slots_bitset == origin/main C\");\n"
-       "        int64_t cap = 16; while (cap < nt * 2) cap <<= 1;\n"
-       "        int64_t ht[256];\n"
-       "        memset(ht, 0xff, sizeof ht);\n"
-       "        CHK(mlops_kv_validate_slots_hash(smap, nt * 8, nt, B, S, ht, cap * 8, cap) == want, \"kv_validate_slots_hash == origin/main C\");\n"
-       "        int64_t flat = (int64_t)(rnd() >> 1), mask = (int64_t)((rnd() >> 1) & ((rnd() & 1) ? 0xffff : INT64_MAX));\n"
-       "        CHK(mlops_kv_slot_hash(flat, mask) == (int64_t)(ref_mix((uint64_t)flat) & (uint64_t)mask), \"kv_slot_hash == SplitMix64 & mask\");\n"
-       "    }\n"
-       "}\n"
-       "static void fuzz_pa(long iters) {\n"
-       "    for (long it = 0; it < iters; ++it) {\n"
-       "        int64_t batch = 1 + (int64_t)(rnd() % 6), maxb = 1 + (int64_t)(rnd() % 5), S = 1 + (int64_t)(rnd() % 8), nblk = 1 + (int64_t)(rnd() % 20);\n"
-       "        int64_t cap = maxb * S;\n"
-       "        int32_t ql[8], sl[8], bt[48];\n"
-       "        for (int64_t b = 0; b < batch; ++b) {\n"
-       "            ql[b] = (int32_t)((rnd() % 17 == 0) ? pick(100) : 1 + (int64_t)(rnd() % 5));\n"
-       "            sl[b] = (int32_t)((rnd() % 17 == 0) ? pick(100) : ql[b] + (int64_t)(rnd() % (uint64_t)(cap > ql[b] ? cap - ql[b] + 1 : 1)));\n"
-       "        }\n"
-       "        for (int64_t i = 0; i < batch * maxb; ++i) bt[i] = (int32_t)((rnd() % 37 == 0) ? pick(100) : (int64_t)(rnd() % (uint64_t)nblk));\n"
-       "        int64_t pa[7] = {batch, nblk, S, maxb, cap, 0, 0}, tot = 0; double work = 0.0;\n"
-       "        int64_t a = mlops_paged_attn_validate(ql, batch * 4, sl, batch * 4, bt, batch * maxb * 4, pa, 56);\n"
-       "        int64_t b = ref_pa(ql, sl, bt, batch, nblk, S, maxb, cap, &tot, &work);\n"
-       "        double lw; memcpy(&lw, &pa[6], 8);\n"
-       "        CHK(a == b && (a != 1 || (pa[5] == tot && memcmp(&lw, &work, 8) == 0)), \"paged_attn_validate == origin/main C (rc, total, attn_work bits)\");\n"
-       "    }\n"
-       "}\n"
-       "int main(int argc, char **argv) {\n"
-       "    long iters = argc > 1 ? atol(argv[1]) : 133000;\n"
-       "#if defined(__linux__) && defined(__x86_64__)\n"
-       "    feclearexcept(FE_ALL_EXCEPT);\n"
-       "    feenableexcept(FE_INVALID | FE_OVERFLOW | FE_DIVBYZERO);\n"
-       "#endif\n"
-       "    test_fixed();\n"
-       "    fuzz_plan(iters);\n"
-       "    fuzz_csr(iters);\n"
-       "    fuzz_kv(iters);\n"
-       "    fuzz_pa(iters);\n"
-       "    test_collisions();\n"
-       "    printf(\"  [%s] W1C leaf C-ABI harness: %ld checks (8 exports, fixed regressions + %ld-case differentials vs origin/main C), %d failures\\n\",\n"
-       "           g_fail ? \"FAIL\" : \"PASS\", g_checks, iters, g_fail);\n"
-       "    return g_fail ? 1 : 0;\n"
-       "}\n"))
-
-;; C11 harness part 4 (Sol R6 M1): crafted SplitMix64 collisions on mlops_kv_validate_slots_hash. 16,384 flat slots
-;; below 2^30 whose hash has 15 low zero bits share bucket 0 of both the 8,192- and the 32,768-entry table, so plain linear
-;; probing takes O(nt^2); the leaf must keep the sequential first error and scale O(nt log nt).
-(def- harness-collisions () -> str
-  (cat
-       "/* ---- Crafted same-bucket slot maps on the hash validator ---- */\n"
-       "static uint64_t ref_mix2(uint64_t z) { return (z * UINT64_C(0x9e3779b97f4a7c15)) >> 40; }\n"
-       "/* Sequential reference on a table keyed by an unrelated multiplicative hash, so the SplitMix64 collisions cost it nothing. */\n"
-       "static int64_t ref_slots_fast(const int32_t *m, int64_t nt, int64_t B, int64_t S, int64_t *tab, int64_t tcap) {\n"
-       "    for (int64_t i = 0; i < tcap; ++i) tab[i] = -1;\n"
-       "    for (int64_t t = 0; t < nt; ++t) {\n"
-       "        int64_t p = m[2 * t], o = m[2 * t + 1];\n"
-       "        if (p < 0 || p >= B || o < 0 || o >= S) return -1;\n"
-       "        int64_t flat = p * S + o;\n"
-       "        uint64_t k = ref_mix2((uint64_t)flat) & (uint64_t)(tcap - 1);\n"
-       "        while (tab[k] != -1) { if (tab[k] == flat) return -2; k = (k + 1) & (uint64_t)(tcap - 1); }\n"
-       "        tab[k] = flat;\n"
-       "    }\n"
-       "    return 1;\n"
-       "}\n"
-       "/* Plain sequential SplitMix64 linear probing (the origin/main C loop): O(nt^2) on these maps, the timing baseline. */\n"
-       "static int64_t ref_probe(const int32_t *m, int64_t nt, int64_t S, int64_t *ht, int64_t cap) {\n"
-       "    for (int64_t i = 0; i < cap; ++i) ht[i] = -1;\n"
-       "    for (int64_t t = 0; t < nt; ++t) {\n"
-       "        int64_t flat = (int64_t)m[2 * t] * S + m[2 * t + 1];\n"
-       "        uint64_t k = ref_mix((uint64_t)flat) & (uint64_t)(cap - 1);\n"
-       "        while (ht[k] != -1) { if (ht[k] == flat) return -2; k = (k + 1) & (uint64_t)(cap - 1); }\n"
-       "        ht[k] = flat;\n"
-       "    }\n"
-       "    return 1;\n"
-       "}\n"
-       "static double mono_s(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9; }\n"
-       "static void fill_cols(int32_t *sm, const int64_t *col, int64_t nt, int64_t S) {\n"
-       "    for (int64_t t = 0; t < nt; ++t) { sm[2 * t] = (int32_t)(col[t] / S); sm[2 * t + 1] = (int32_t)(col[t] % S); }\n"
-       "}\n"
-       "static void test_collisions(void) {\n"
-       "    const int64_t B = (int64_t)1 << 24, S = 64, NT = 16384, TCAP = 65536;\n"
-       "    int64_t *col = malloc(NT * 8), *ht = malloc(32768 * 8), *tab = malloc(TCAP * 8), n = 0;\n"
-       "    int32_t *sm = malloc(NT * 8);\n"
-       "    if (!col || !ht || !tab || !sm) { CHK(0, \"collision test allocation\"); return; }\n"
-       "    for (uint64_t f = 0; n < NT; ++f) if ((ref_mix(f) & 32767) == 0) col[n++] = (int64_t)f;\n"
-       "    double tmin[2] = {1e9, 1e9};\n"
-       "    static const int64_t P[] = {0, 1, 63, 64, 2048, -2, -1}; /* token positions; -2 = nt - 1, -1 = none */\n"
-       "    for (int sz = 0; sz < 2; ++sz) {\n"
-       "        int64_t nt = sz ? 16384 : 4096, cap = 2 * nt;\n"
-       "        /* Every out-of-range / duplicate placement: before, inside and after the budgeted probing */\n"
-       "        for (int ai = 0; ai < 7; ++ai) for (int bi = 0; bi < 7; ++bi) for (int kind = 0; kind < 2; ++kind) {\n"
-       "            int64_t i = P[ai] == -2 ? nt - 1 : P[ai], j = P[bi] == -2 ? nt - 1 : P[bi];\n"
-       "            fill_cols(sm, col, nt, S);\n"
-       "            if (j > 0) { int64_t src = (int64_t)(rnd() % (uint64_t)j); sm[2 * j] = sm[2 * src]; sm[2 * j + 1] = sm[2 * src + 1]; }\n"
-       "            if (i >= 0) { if (kind) sm[2 * i + 1] = (int32_t)S; else sm[2 * i] = -1; }\n"
-       "            memset(ht, 0xff, (size_t)cap * 8);\n"
-       "            CHK(mlops_kv_validate_slots_hash(sm, nt * 8, nt, B, S, ht, cap * 8, cap) == ref_slots_fast(sm, nt, B, S, tab, TCAP),\n"
-       "                \"kv_validate_slots_hash on all-bucket-0 maps: first error (out of range or duplicate, any order) == sequential C\");\n"
-       "        }\n"
-       "        fill_cols(sm, col, nt, S);\n"
-       "        for (int rep = 0; rep < 7; ++rep) {\n"
-       "            memset(ht, 0xff, (size_t)cap * 8);\n"
-       "            double a = mono_s();\n"
-       "            int64_t rc = mlops_kv_validate_slots_hash(sm, nt * 8, nt, B, S, ht, cap * 8, cap);\n"
-       "            double d = mono_s() - a;\n"
-       "            CHK(rc == 1, \"kv_validate_slots_hash all-bucket-0 valid map -> 1\");\n"
-       "            if (d < tmin[sz]) tmin[sz] = d;\n"
-       "        }\n"
-       "    }\n"
-       "    /* Random mixes of bucket-0 and arbitrary slots with duplicates and out-of-range entries */\n"
-       "    for (int it = 0; it < 400; ++it) {\n"
-       "        int64_t nt = 1 + (int64_t)(rnd() % 3000), cap = 16;\n"
-       "        while (cap < nt * 2) cap <<= 1;\n"
-       "        for (int64_t t = 0; t < nt; ++t) {\n"
-       "            uint64_t r = rnd() % 100;\n"
-       "            int64_t f = r < 60 ? col[rnd() % (uint64_t)NT] : (int64_t)(rnd() % (uint64_t)(B * S));\n"
-       "            sm[2 * t] = (int32_t)(f / S); sm[2 * t + 1] = (int32_t)(f % S);\n"
-       "            if (r >= 98) sm[2 * t] = (int32_t)(B + (int64_t)(rnd() % 3));\n"
-       "        }\n"
-       "        memset(ht, 0xff, (size_t)cap * 8);\n"
-       "        CHK(mlops_kv_validate_slots_hash(sm, nt * 8, nt, B, S, ht, cap * 8, cap) == ref_slots_fast(sm, nt, B, S, tab, TCAP),\n"
-       "            \"kv_validate_slots_hash on random bucket-0 mixes == sequential C\");\n"
-       "    }\n"
-       "    fill_cols(sm, col, NT, S);\n"
-       "    double a = mono_s();\n"
-       "    int64_t prc = ref_probe(sm, NT, S, ht, 32768);\n"
-       "    double tq = mono_s() - a, ratio = tmin[1] / (tmin[0] > 1e-9 ? tmin[0] : 1e-9);\n"
-       "    int ok = prc == 1 && ratio < 8.0 && tmin[1] * 10.0 < tq;\n"
-       "    printf(\"  [%s] kv_validate_slots_hash all-bucket-0 maps: nt 4096 %.3f ms, nt 16384 %.3f ms (%.1fx for 4x the tokens), plain probing %.1f ms\\n\",\n"
-       "           ok ? \"PASS\" : \"FAIL\", tmin[0] * 1e3, tmin[1] * 1e3, ratio, tq * 1e3);\n"
-       "    CHK(ok, \"kv_validate_slots_hash scales O(nt log nt) on crafted collisions (< 8x for 4x the tokens, > 10x under plain probing)\");\n"
-       "    free(col); free(ht); free(tab); free(sm);\n"
-       "}\n"))
-
-;; Compiles the C11 harness against the leaf object under trapping UBSan (clang) or UBSan (gcc) and runs it.
-(def- run-direct-cabi-ubsan! ((alien str) (dir str) (obj str)) -> bool (!io !fs !fs-ro !exec)
-  (let* ((cfile (sh/path-join dir "w1c_harness.c"))
-         (exe (sh/path-join dir "w1c_harness"))
-         (_w (write-file cfile (cat (harness-decls-and-oracles) (harness-fixed-regressions) (harness-collisions) (harness-differentials))))
-         (clang (sh/which "clang"))
-         (cc (if (stringp clang) clang (let ((g (sh/which "gcc"))) (if (stringp g) g (error "no C compiler")))))
-         (ub-flags (if (stringp clang)
-                     (list "-fsanitize=undefined" "-fsanitize-trap=undefined")
-                     (list "-fsanitize=undefined" "-fno-sanitize-recover=undefined")))
-         (argv (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror")
-                       (append ub-flags (list cfile obj "-o" exe "-lm"))))
-         (cr (sh/exec-cmd argv ""))
-         (_1 (expect-true (cat "compile C-ABI harness (" cc " + trapping UBSan)") (fx= (at cr 0) 0) (cat (at cr 1) " " (at cr 2))))
+;; Runs the C-ABI driver natively on 133,000 cases with FP traps on, then on fewer under Memcheck, where every slice has its
+;; own exact-size block. The number of checks is exact: a driver that skips one fails here.
+(def- run-direct-cabi! ((alien str) (dir str) (obj str)) -> bool (!io !fs-ro !exec)
+  (let* ((cc (or (sh/which "clang") (sh/which "gcc") (error "no C compiler to link with")))
+         (exe (sh/path-join dir "plan_leaves"))
+         (_l (run-ok! "link the C-ABI driver" (cons cc (append (build-als-driver! alien dir "plan_leaves") (list obj "-lm" "-o" exe)))))
          (rr (sh/exec-cmd (list exe "133000") ""))
-         (_p (if (fx> (len (s/trim (at rr 1))) 0) (print (s/trim (at rr 1))) nil)))
-    (expect-true "C-ABI harness: fixed regressions + 133k-case differentials of the original 8 exports, 0 failures, no UBSan/FP trap"
-                 (and (fx= (at rr 0) 0) (s/contains (at rr 1) " 0 failures")) (cat "rc=" (str (at rr 0)) " " (at rr 2)))
+         (_p (print (cat "  " (s/trim (at rr 1)))))
+         (_1 (expect-true "C-ABI driver: fixed regressions + 133k-case differentials of the original 8 exports, 0 failures, no FP trap"
+                          (and (fx= (at rr 0) 0) (s/contains (at rr 1) "driver: 1055223 checks, 0 failures"))
+                          (cat "rc=" (str (at rr 0)) " " (at rr 2))))
+         (vg (sh/which "valgrind")))
+    (if (null vg) (print "  [SKIP] C-ABI driver under Memcheck: valgrind not found")
+      (let ((rv (sh/exec-cmd (vgs/valgrind-argv vg dir (list "-q" "--error-exitcode=99" "--leak-check=full" exe "500" "untimed")) "")))
+        (expect-true "C-ABI driver under Memcheck: 500 cases of each differential, no error and no leak"
+                     (and (fx= (at rv 0) 0) (s/contains (at rv 1) "driver: 4619 checks, 0 failures"))
+                     (cat "rc=" (str (at rv 0)) " " (at rv 1) (at rv 2)))))
     (run-order-cabi! alien cc dir obj)))
 
 ;; Link the hosted driver directly to the same audited object, not a second copy of the leaves.
@@ -649,65 +251,46 @@
 (def- free-all! (ts (hs (list i64))) -> bool (!io !net !try)
   (if (null hs) t (progn (rt/rt-free ts (car hs)) (free-all! ts (cdr hs)))))
 
-;; Sol M1 fault-injection harness: includes alien_ml_rt.c and, linked with -Wl,--wrap=malloc,--wrap=calloc, fails only the
-;; allocation of the armed byte size, i.e. the KV_POOL_APPLY slot_map scratch (bitset calloc of 8 KiB on a 4096 x 16 pool,
-;; hash-table malloc of 16 KiB on a 524288 x 64 pool) for 1,024 tokens. Prints the error code of each apply.
-(def- kv-oom-harness () -> str
+;; C boundary of kv_oom.als: the static functions and structs of alien_ml_rt.c that the driver needs.
+(def- kv-oom-boundary () -> str
   (cat "#define main alien_rt_main_unused\n"
        "#include \"alien_ml_rt.c\"\n"
        "#undef main\n"
-       "void *__real_malloc(size_t n);\n"
-       "void *__real_calloc(size_t c, size_t n);\n"
-       "void *__wrap_malloc(size_t n);\n"
-       "void *__wrap_calloc(size_t c, size_t n);\n"
-       "static size_t g_fail_bytes;\n"
-       "void *__wrap_malloc(size_t n) { return g_fail_bytes && n == g_fail_bytes ? NULL : __real_malloc(n); }\n"
-       "void *__wrap_calloc(size_t c, size_t n) { return g_fail_bytes && c * n == g_fail_bytes ? NULL : __real_calloc(c, n); }\n"
-       "/* One 1,024-token KV_POOL_APPLY on a [blocks, 1, bsz, 1] pool whose first slot_map phys_blk is out of range. */\n"
-       "static const char *apply_bad_first(int64_t blocks, int64_t bsz, size_t fail_bytes) {\n"
-       "    static char ec[64];\n"
-       "    char eb[256];\n"
-       "    uint64_t kh = 0, vh = 0, knh = 0, vnh = 0, smh = 0;\n"
-       "    RtState *st = calloc(1, sizeof *st);\n"
-       "    if (!st) return \"setup\";\n"
-       "    st->dir_fd = -1; st->lock_fd = -1; st->handle_seed = 0x123456 & RT_HANDLE_GEN_MASK;\n"
-       "    int s = -1;\n"
-       "    if (!rt_op_kv_pool_alloc(st, DT_F32, blocks, 1, bsz, 1, &kh, ec, eb, sizeof eb) ||\n"
-       "        !rt_op_kv_pool_alloc(st, DT_F32, blocks, 1, bsz, 1, &vh, ec, eb, sizeof eb) ||\n"
-       "        rt_alloc_slot(st, DT_F32, 1024, &knh, eb, sizeof eb) < 0 || rt_alloc_slot(st, DT_F32, 1024, &vnh, eb, sizeof eb) < 0 ||\n"
-       "        (s = rt_alloc_slot(st, DT_I32, 2048, &smh, eb, sizeof eb)) < 0)\n"
-       "        return \"setup\";\n"
-       "    int32_t *sm = (int32_t *)st->slots[s].host_ptr;\n"
-       "    for (int t = 0; t < 1024; ++t) { sm[2 * t] = t; sm[2 * t + 1] = 0; }\n"
-       "    sm[0] = (int32_t)blocks;\n"
-       "    strcpy(ec, \"none\");\n"
-       "    g_fail_bytes = fail_bytes;\n"
-       "    bool ok = rt_op_kv_pool_apply(st, kh, vh, 0, 0, knh, vnh, smh, 1024, ec, eb, sizeof eb);\n"
-       "    g_fail_bytes = 0;\n"
-       "    return ok ? \"ok\" : ec;\n"
+       "void *kvo_state(void) {\n"
+       "    RtState *s = calloc(1, sizeof *s);\n"
+       "    if (!s) return NULL;\n"
+       "    s->dir_fd = -1;\n"
+       "    s->lock_fd = -1;\n"
+       "    s->handle_seed = 0x123456 & RT_HANDLE_GEN_MASK;\n"
+       "    return s;\n"
        "}\n"
-       "int main(void) {\n"
-       "    printf(\"bitset_fail=%s\\n\", apply_bad_first(4096, 16, 8192));\n"
-       "    printf(\"bitset=%s\\n\", apply_bad_first(4096, 16, 0));\n"
-       "    printf(\"hash_fail=%s\\n\", apply_bad_first(524288, 64, 16384));\n"
-       "    printf(\"hash=%s\\n\", apply_bad_first(524288, 64, 0));\n"
-       "    return 0;\n"
+       "int64_t kvo_pool(RtState *s, int64_t blocks, int64_t bsz, uint64_t *h, char *ec, char *eb) {\n"
+       "    return rt_op_kv_pool_alloc(s, DT_F32, blocks, 1, bsz, 1, h, ec, eb, 256);\n"
+       "}\n"
+       "void *kvo_slot(RtState *s, int64_t ints, int64_t n, uint64_t *h, char *eb) {\n"
+       "    int i = rt_alloc_slot(s, ints ? DT_I32 : DT_F32, n, h, eb, 256);\n"
+       "    return i < 0 ? NULL : s->slots[i].host_ptr;\n"
+       "}\n"
+       "int64_t kvo_apply(RtState *s, const uint64_t *h, char *ec, char *eb) {\n"
+       "    return rt_op_kv_pool_apply(s, h[0], h[1], 0, 0, h[2], h[3], h[4], 1024, ec, eb, 256);\n"
        "}\n"))
 
 ;; Sol M1: when the scratch allocation fails, a 1,024-token map whose first entry is out of range reports OOM on both the bitset
 ;; and the hash path (the origin/main precedence: allocate, then validate); without the injected failure it is BAD_ARGS.
-;; Needs a Linux toolchain (GNU ld / lld --wrap).
-(def- test-kv-scratch-oom! ((dir str)) -> bool (!io !fs !fs-ro !exec)
-  (if (not (equal (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)) "Linux"))
-    (progn (print "  [SKIP] KV_POOL_APPLY scratch OOM fault injection needs a Linux linker (--wrap)") t)
+;; Needs a Linux x86-64 toolchain (GNU ld / lld --wrap).
+(def- test-kv-scratch-oom! ((alien str) (dir str)) -> bool (!io !fs !fs-ro !exec)
+  (if (not (driver-host-p "KV_POOL_APPLY scratch OOM fault injection")) t
     (let* ((cfile (sh/path-join dir "w1c_kv_oom.c"))
            (exe (sh/path-join dir "w1c_kv_oom"))
-           (_w (write-file cfile (kv-oom-harness)))
+           (_w (write-file cfile (kv-oom-boundary)))
            (g (sh/which "gcc"))
            (cc (if (stringp g) g "cc"))
-           (cr (sh/exec-cmd (rb/with-cpu-leaves (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-Iext/ml" cfile "-o" exe
-                                                     "-Wl,--wrap=malloc" "-Wl,--wrap=calloc" "-pthread" "-ldl" "-lm")) ""))
-           (_1 (expect-true "compile the KV_POOL_APPLY OOM fault-injection harness (alien_ml_rt.c + leaves, --wrap)" (fx= (at cr 0) 0)
+           (drv (build-als-driver! alien dir "kv_oom"))
+           (cr (sh/exec-cmd (rb/with-cpu-leaves
+                              (append (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-Iext/ml" cfile "-o" exe)
+                                      (append drv (list "-Wl,--wrap=malloc" "-Wl,--wrap=calloc" "-Wl,--defsym=__wrap_malloc=kvo_malloc"
+                                                        "-Wl,--defsym=__wrap_calloc=kvo_calloc" "-pthread" "-ldl" "-lm")))) ""))
+           (_1 (expect-true "link the KV_POOL_APPLY OOM fault-injection driver (alien_ml_rt.c + leaves, --wrap)" (fx= (at cr 0) 0)
                             (cat (at cr 1) " " (at cr 2))))
            (rr (sh/exec-cmd (list exe) ""))
            (out (at rr 1)))
@@ -1033,6 +616,10 @@
 (def- wiring-allowlist () -> (list (pair str str))
   (list (cons "tests/ml/run_ml_tests.aln" "suite driver: reads test sources for preflight and builds through make ml-runtime")
         (cons "tests/ml/ffi/host_leaves/m18_c7b_interact_recsys_fs_test.aln" "expects #error from a -fsyntax-only check of alien_ml_rt.c; links the runtime only through make ml-runtime")
+        (cons "tests/ml/rt_aln/builder/p3_runtime_build_hook_test.aln" "names the C path only as an ignored input in scratch trees; compiles no C")
+        (cons "tests/ml/rt_aln/core/p3_core_leaf_replacements_test.aln" "names the C path only as a file of scratch trees whose freshness it tests; compiles no C")
+        (cons "tests/ml/runtime_leaves/w18_pure_drivers/c_rows.aln" "only returns C text; both importers, the W8A and W10B suites, link the w2+w4 leaves and are scanned")
+        (cons "tests/tooling/perf_guard_tradeoff_test.aln" "lists runtime source paths as inputs of the change classifier; compiles no C")
         (cons "tests/ml/m13_vulkan_ml_test.aln" "source audit only: reads alien_ml_rt.c text and runs no compile of it")
         (cons "tests/ml/ffi/host_leaves/m18_w2e_video_jagged_deltanet_fs_test.aln" "audits the Wave 2 E batch alone (zero-UND, .so leak, UBSan C-ABI); runs no CPU verb")
         (cons "tests/ml/ffi/host_leaves/m18_w2f_nvfp4_tts_flux_fs_test.aln" "audits the Wave 2 F batch alone (zero-UND, .so leak, UBSan C-ABI); runs no CPU verb")
@@ -1479,7 +1066,7 @@
       (expect-true "linking argv gets the W1C object; wrapping is idempotent"
                    (and (fx= (count-w1c-objs linked) 1) (equal (rb/with-cpu-leaves linked) linked)) (string-join linked " ")))))
 
-;; Entry point: leaf audit (0-UND + hidden), direct C-ABI + UBSan + FP traps + regressions + differentials, live daemon,
+;; Entry point: leaf audit (0-UND + hidden), direct C-ABI + FP traps + Memcheck + regressions + differentials, live daemon,
 ;; AArch64 ELF64/Mach-O cross builds, the runtime_build leaf cache, and the static caller-wiring guard with its negative controls.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((_h (print "=== M18 W1C rt_ops Planning/Validation Leaf Verification Suite ==="))
@@ -1488,9 +1075,9 @@
          (res (xa-try (lambda () -> bool
                         (let* ((obj (sh/path-join dir "rt_ops_plan_leaves.o"))
                                (_c1 (compile-and-audit-leaf! alien obj))
-                               (_c2 (run-direct-cabi-ubsan! alien dir obj))
+                               (_c2 (if (driver-host-p "C-ABI driver and W1C ordering driver") (run-direct-cabi! alien dir obj) t))
                                (_c3 (test-live-daemon! dir))
-                               (_c3b (test-kv-scratch-oom! dir))
+                               (_c3b (test-kv-scratch-oom! alien dir))
                                (_c4 (verify-a64-cross! alien dir))
                                (_c5 (verify-cpu-leaf-cache! dir obj))
                                (_c6 (verify-with-cpu-leaves-subdir! dir))

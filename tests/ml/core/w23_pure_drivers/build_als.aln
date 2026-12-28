@@ -1,0 +1,40 @@
+;;; tests/ml/core/w23_pure_drivers/build_als.aln -- Builds one Typed Alien-S test driver and prints its linker inputs.
+;;;
+;;;   alien-run --lib-dir lib tests/ml/core/w23_pure_drivers/build_als.aln ALIEN OUT.o ENTRY PART.als...
+;;;
+;;; The parts are joined into OUT.als and compiled as one module. The output is the object, then one --defsym flag per
+;;; line for GNU ld or lld: `main` for the leaf ENTRY ("-" for no entry), and each signature symbol that an extern-leaf
+;;; refers to, because a C function defines none. The drivers follow addresses that malloc returns, which --verify-ir
+;;; rejects by design, so a driver object isn't IR-verified. The leaves under test are, by the tests that build them.
+;;; The object is always x86-64 ELF: callers skip the drivers on any host but Linux x86-64.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Joined text of the parts.
+(def- parts ((paths (list str))) -> str !fs-ro
+  (if (null paths) "" (cat (read-file (car paths)) "\n" (parts (cdr paths)))))
+
+;; Runs argv and returns its stdout, or raises with its output.
+(def- run! ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-timeout 300 nil argv "")))
+    (if (fx= (at r 0) 0) (str (at r 1))
+      (error (cat "build_als: rc=" (str (at r 0)) " from " (string-join argv " ") "\n" (at r 1) (at r 2))))))
+
+;; Prints a linker assignment for every undefined signature symbol of the `nm -u` lines.
+(def- print-signatures! ((lines (list str))) -> bool !io
+  (if (null lines) t
+    (let ((k (string-find (car lines) "xa_leafsig_" 0)))
+      (if (fx< k 0) nil (print (cat "-Wl,--defsym=" (s/trim (sub (car lines) k (len (car lines)))) "=0")))
+      (print-signatures! (cdr lines)))))
+
+;; Command line entry point.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((args (cdr (sys-argv))) (alien (nth 0 args)) (obj (nth 1 args)) (entry (nth 2 args))
+         (src (cat (sub obj 0 (fx- (len obj) 2)) ".als")))
+    (write-file src (parts (cdr (cdr (cdr args)))))
+    (run! (list alien "--target" "x86-64-linux" "--file" src "-O2" "--allow-fp-simd" "--allow-static-mut" "--trap-mode" "inline" "--out-obj" obj))
+    (print obj)
+    (if (equal entry "-") nil (print (cat "-Wl,--defsym=main=" entry)))
+    (print-signatures! (s/split-lines (run! (list "nm" "-u" obj))))
+    0))

@@ -1,0 +1,231 @@
+;;; tests/ml/core/w23_pure_drivers/mock_cublas_driver.aln -- Parity and edge cases of the mock cuBLAS library: immediate
+;;; aliasing, unused strides at the int64 limits, rounding without FMA, NaN short-circuits, negative strides, F16 and BF16
+;;; GemmEx, blocking tails, and CUDA Graph captures that snapshot alpha and beta.
+;;;
+;;; m15_wave3_fs_leaves_test.aln links this hosted driver with libmock_cuda.so and libmock_cublas.so and runs it natively and
+;;; under Memcheck. Every buffer and scalar has its own exact-size block. Hosted Alien, because Typed Alien-S passes at most 16
+;;; argument words and cublasGemmStridedBatchedEx takes 23.
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-mmap "mmap" ((at c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-munmap "munmap" ((at c-ptr) (n u64)) -> i32)
+(extern-c cb-create "cublasCreate_v2" ((h c-ptr)) -> i32)
+(extern-c cb-destroy "cublasDestroy_v2" ((h c-ptr)) -> i32)
+(extern-c cb-stream "cublasSetStream_v2" ((h c-ptr) (s c-ptr)) -> i32)
+(extern-c cb-sgemm "cublasSgemm_v2"
+  ((h c-ptr) (ta i32) (tb i32) (m i32) (n i32) (k i32) (al c-ptr) (a c-ptr) (lda i32) (b c-ptr) (ldb i32) (be c-ptr) (c c-ptr)
+   (ldc i32)) -> i32)
+(extern-c cb-dgemm "cublasDgemm_v2"
+  ((h c-ptr) (ta i32) (tb i32) (m i32) (n i32) (k i32) (al c-ptr) (a c-ptr) (lda i32) (b c-ptr) (ldb i32) (be c-ptr) (c c-ptr)
+   (ldc i32)) -> i32)
+(extern-c cb-sgemm-sb "cublasSgemmStridedBatched"
+  ((h c-ptr) (ta i32) (tb i32) (m i32) (n i32) (k i32) (al c-ptr) (a c-ptr) (lda i32) (sa i64) (b c-ptr) (ldb i32) (sb i64)
+   (be c-ptr) (c c-ptr) (ldc i32) (sc i64) (count i32)) -> i32)
+(extern-c cb-dgemm-sb "cublasDgemmStridedBatched"
+  ((h c-ptr) (ta i32) (tb i32) (m i32) (n i32) (k i32) (al c-ptr) (a c-ptr) (lda i32) (sa i64) (b c-ptr) (ldb i32) (sb i64)
+   (be c-ptr) (c c-ptr) (ldc i32) (sc i64) (count i32)) -> i32)
+(extern-c cb-gemm-ex "cublasGemmEx"
+  ((h c-ptr) (ta i32) (tb i32) (m i32) (n i32) (k i32) (al c-ptr) (a c-ptr) (at i32) (lda i32) (b c-ptr) (bt i32) (ldb i32)
+   (be c-ptr) (c c-ptr) (ct i32) (ldc i32) (compute i32) (algo i32)) -> i32)
+(extern-c cb-gemm-sb-ex "cublasGemmStridedBatchedEx"
+  ((h c-ptr) (ta i32) (tb i32) (m i32) (n i32) (k i32) (al c-ptr) (a c-ptr) (at i32) (lda i32) (sa i64) (b c-ptr) (bt i32)
+   (ldb i32) (sb i64) (be c-ptr) (c c-ptr) (ct i32) (ldc i32) (sc i64) (count i32) (compute i32) (algo i32)) -> i32)
+(extern-c cu-init "cuInit" ((flags u32)) -> i32)
+(extern-c cu-stream "cuStreamCreate" ((s c-ptr) (flags u32)) -> i32)
+(extern-c cu-stream-free "cuStreamDestroy_v2" ((s c-ptr)) -> i32)
+(extern-c cu-sync "cuStreamSynchronize" ((s c-ptr)) -> i32)
+(extern-c cu-begin "cuStreamBeginCapture_v2" ((s c-ptr) (mode i32)) -> i32)
+(extern-c cu-end "cuStreamEndCapture" ((s c-ptr) (g c-ptr)) -> i32)
+(extern-c cu-instantiate "cuGraphInstantiateWithFlags" ((ge c-ptr) (g c-ptr) (flags u64)) -> i32)
+(extern-c cu-launch "cuGraphLaunch" ((ge c-ptr) (s c-ptr)) -> i32)
+(extern-c cu-exec-free "cuGraphExecDestroy" ((ge c-ptr)) -> i32)
+(extern-c cu-graph-free "cuGraphDestroy" ((g c-ptr)) -> i32)
+
+;; Fails with the number and name of a step.
+(def- check! ((step i64) (what str) (ok bool)) -> bool !io
+  (if ok t (error (cat "mock cuBLAS step " (str step) ": " what))))
+
+;; An exact-size block that nothing has written.
+(def- raw ((n i64)) -> int !ffi
+  (let ((p (c-malloc (u64 n)))) (if (= p 0) (error "malloc failed") p)))
+(def- release! ((ps (list int))) -> bool !ffi
+  (if (null ps) t (progn (c-free (car ps)) (release! (cdr ps)))))
+
+;; Stores xs as floats of w bytes, 4 or 8, from offset i on.
+(def- fill! ((p int) (w i64) (i i64) (xs (list f64))) -> int !ffi
+  (if (null xs) p
+    (progn
+      (if (fx= w 4) (ffi-write-f32 p (fx* 4 i) (car xs)) (ffi-write-f64 p (fx* 8 i) (car xs)))
+      (fill! p w (fx+ i 1) (cdr xs)))))
+;; A block that holds xs as f32 or f64.
+(def- f32s ((xs (list f64))) -> int !ffi (fill! (raw (fx* 4 (len xs))) 4 0 xs))
+(def- f64s ((xs (list f64))) -> int !ffi (fill! (raw (fx* 8 (len xs))) 8 0 xs))
+;; A block of n 16-bit words v, and a store of v into words i to n - 1.
+(def- u16s ((n i64) (v i64)) -> int !ffi
+  (let ((p (raw (fx* 2 n)))) (fill-u16! p 0 n v) p))
+(def- fill-u16! ((p int) (i i64) (n i64) (v i64)) -> bool !ffi
+  (if (fx= i n) t (progn (ffi-write-u16 p (fx* 2 i) v) (fill-u16! p (fx+ i 1) n v))))
+
+;; Whether the floats of w bytes at p equal xs. No element of xs is NaN, so a NaN at p fails.
+(def- holds ((p int) (w i64) (i i64) (xs (list f64))) -> bool !ffi
+  (cond
+    ((null xs) t)
+    ((f64= (if (fx= w 4) (ffi-read-f32 p (fx* 4 i)) (ffi-read-f64 p (fx* 8 i))) (car xs)) (holds p w (fx+ i 1) (cdr xs)))
+    (t nil)))
+
+;; Nearest f32. A product of two f32 values is exact in f64, and the f64 sum of two rounds to the same f32 as the exact sum.
+(def- r32 ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
+;; Elements i to n - 1 of (1, 2, 3, ...) times k, then n copies of x.
+(def- ramp ((i i64) (n i64) (k f64)) -> (list f64)
+  (if (fx= i n) nil (cons (f64* k (f64 (fx+ i 1))) (ramp (fx+ i 1) n k))))
+(def- repeat ((n i64) (x f64)) -> (list f64) (if (fx= n 0) nil (cons x (repeat (fx- n 1) x))))
+;; Elements i to n - 1 of a sawtooth: element j is ((j mod m) - m / 2) * k.
+(def- saw ((i i64) (n i64) (m i64) (k f64)) -> (list f64)
+  (if (fx= i n) nil (cons (f64* k (f64 (fx- (fxmod i m) (fx/ m 2)))) (saw (fx+ i 1) n m k))))
+
+;; Steps 10 to 14: alpha points into C, so the second product of the batch uses the first result as alpha. Strides at the
+;; int64 limits are never used when k = 0 or alpha = 0.
+(def- strides! ((h int)) -> bool (!io !ffi)
+  (let ((a (f32s (list 2.0 3.0))) (b (f32s (list 3.0 4.0))) (c (f32s (list 2.0 5.0))) (zero (f32s (list 0.0))))
+    (check! 10 "a batch with alpha at C[0] gives 12 and 144"
+            (and (fx= (cb-sgemm-sb h 0 0 1 1 1 c a 1 1 b 1 1 zero c 1 1 2) 0) (holds c 4 0 (list 12.0 144.0))))
+    (release! (list a b c zero)))
+  (let ((a (f32s (repeat 4 0.0))) (b (f32s (repeat 4 0.0))) (c (f32s (ramp 0 8 1.0))) (one (f32s (list 1.0))) (zero (f32s (list 0.0)))
+        (two (f32s (list 2.0))))
+    (check! 11 "k = 0 with strides at the int64 limits"
+            (fx= (cb-sgemm-sb h 0 0 2 2 0 one a 2 9223372036854775807 b 2 -9223372036854775808 two c 2 4 2) 0))
+    (check! 12 "k = 0 scales C by beta" (holds c 4 0 (ramp 0 8 2.0)))
+    (check! 13 "alpha = 0 with strides at the int64 limits"
+            (fx= (cb-sgemm-sb h 0 0 2 2 2 zero a 2 9223372036854775807 b 2 -9223372036854775808 two c 2 4 2) 0))
+    (check! 14 "alpha = 0 scales C by beta" (holds c 4 0 (ramp 0 8 4.0)))
+    (release! (list a b c one zero two))))
+
+;; One private page at exactly `at`, or another address when the host has none there. 0x100022 is MAP_PRIVATE | MAP_ANONYMOUS |
+;; MAP_FIXED_NOREPLACE.
+(def- page ((at int)) -> int !ffi (c-mmap at (u64 4096) 3 1048610 -1 0))
+;; Unmaps a page unless p is MAP_FAILED.
+(def- unmap! ((p int)) -> bool !ffi
+  (if (or (= p -1) (= p 18446744073709551615)) t (progn (c-munmap p (u64 4096)) t)))
+;; Step 23: a batch stride of 2^54 bytes, where the host maps addresses above 2^47.
+(def- wide-stride! ((h int)) -> bool (!io !ffi)
+  (let* ((at0 1125899906842624) (at1 (+ at0 18014398509481984)) (one (f32s (list 1.0))) (two (f32s (list 2.0))) (p0 (page at0))
+         (p1 (if (= p0 at0) (page at1) -1)))
+    (if (and (= p0 at0) (= p1 at1))
+      (progn
+        (ffi-write-f32 p0 0 3.0)
+        (ffi-write-f32 p1 0 5.0)
+        (check! 23 "a 2^54-byte batch stride reaches both pages"
+                (and (fx= (cb-sgemm-sb h 0 0 1 1 0 one 0 1 0 0 1 0 two p0 1 4503599627370496 2) 0) (holds p0 4 0 (list 6.0))
+                     (holds p1 4 0 (list 10.0)))))
+      (print "[SKIP] la57_wide_stride: host VA layout refused 2^50+2^54 mmap"))
+    (unmap! p1)
+    (unmap! p0)
+    (release! (list one two))))
+
+;; Steps 15, 16 and 24: -1 + (1 + e)(1 - e) is 0 when each product is rounded and not when it is fused. A NaN in A or C has no
+;; effect when alpha or beta is 0.
+(def- rounding! ((h int)) -> bool (!io !ffi)
+  (let ((a (f64s (list -1.0 (f64+ 1.0 7.450580596923828e-9)))) (b (f64s (list 1.0 (f64- 1.0 7.450580596923828e-9))))
+        (c (f64s (list (f64 "nan")))) (al (f64s (list 1.0))) (zero (f64s (list 0.0))))
+    (check! 15 "Dgemm rounds each product and ignores a NaN in C when beta = 0"
+            (and (fx= (cb-dgemm h 1 0 1 1 2 al a 2 b 2 zero c 1) 0) (holds c 8 0 (list 0.0))))
+    (ffi-write-f64 a 0 (f64 "nan"))
+    (ffi-write-f64 al 0 0.0)
+    (ffi-write-f64 c 0 7.0)
+    (check! 16 "Dgemm ignores a NaN in A when alpha = 0"
+            (and (fx= (cb-dgemm h 0 0 1 1 1 al a 1 b 1 zero c 1) 0) (holds c 8 0 (list 0.0))))
+    (release! (list a b c al zero)))
+  (let ((a (f32s (list -1.0 (f64+ 1.0 0.0001220703125)))) (b (f32s (list 1.0 (f64- 1.0 0.0001220703125))))
+        (c (f32s (list (f64 "nan")))) (one (f32s (list 1.0))) (zero (f32s (list 0.0))))
+    (check! 24 "Sgemm rounds each product" (and (fx= (cb-sgemm h 1 0 1 1 2 one a 2 b 2 zero c 1) 0) (holds c 4 0 (list 0.0))))
+    (release! (list a b c one zero))))
+
+;; 1.5 * (row i of A, m by 7, times column j of B, 7 by 5) + 0.5, with every f32 step rounded when single is true.
+(def- cell ((a f64-vec) (b f64-vec) (m i64) (i i64) (j i64) (p i64) (acc f64) (single bool)) -> f64
+  (if (fx= p 7)
+    (let ((x (f64* 1.5 acc))) (if single (r32 (f64+ (r32 x) 0.5)) (f64+ x 0.5)))
+    (let* ((x (f64* (f64-vec-ref a (fx+ i (fx* p m))) (f64-vec-ref b (fx+ p (fx* j 7))))) (y (f64+ acc (if single (r32 x) x))))
+      (cell a b m i j (fx+ p 1) (if single (r32 y) y) single))))
+;; All cells from index q on, by column.
+(def- cells ((a f64-vec) (b f64-vec) (m i64) (q i64) (single bool)) -> (list f64)
+  (if (fx= q (fx* m 5)) nil
+    (cons (cell a b m (fxmod q m) (fx/ q m) 0 0.0 single) (cells a b m (fx+ q 1) single))))
+;; Steps 17 and 18: m from 1 to 9 covers the 4-row blocks and every tail.
+(def- blocking! ((h int) (m i64)) -> bool (!io !ffi)
+  (if (fx= m 10) t
+    (let* ((as (saw 0 (fx* m 7) 7 0.5)) (bs (saw 0 35 5 0.25)) (ones (repeat (fx* m 5) 1.0)) (av (f64-vec-from-list as)) (bv (f64-vec-from-list bs))
+           (af (f32s as)) (bf (f32s bs)) (cf (f32s ones)) (ad (f64s as)) (bd (f64s bs)) (cd (f64s ones))
+           (alf (f32s (list 1.5))) (bef (f32s (list 0.5))) (ald (f64s (list 1.5))) (bed (f64s (list 0.5))))
+      (check! 17 (cat "Sgemm and Dgemm with m = " (str m))
+              (and (fx= (cb-sgemm h 0 0 m 5 7 alf af m bf 7 bef cf m) 0) (fx= (cb-dgemm h 0 0 m 5 7 ald ad m bd 7 bed cd m) 0)))
+      (check! 18 (cat "every cell with m = " (str m))
+              (and (holds cf 4 0 (cells av bv m 0 t)) (holds cd 8 0 (cells av bv m 0 nil))))
+      (release! (list af bf cf ad bd cd alf bef ald bed))
+      (blocking! h (fx+ m 1)))))
+
+;; Steps 25, 27 and 28: negative batch strides, then B == C, which must keep the scalar row order.
+(def- overlap! ((h int)) -> bool (!io !ffi)
+  (let ((a (f64s (list 3.0 2.0))) (b (f64s (list 5.0 4.0))) (c (f64s (list 0.0 0.0))) (one (f64s (list 1.0))) (zero (f64s (list 0.0))))
+    (check! 25 "negative batch strides"
+            (and (fx= (cb-dgemm-sb h 0 0 1 1 1 one (+ a 8) 1 -1 (+ b 8) 1 -1 zero (+ c 8) 1 -1 2) 0) (holds c 8 0 (list 15.0 8.0))))
+    (release! (list a b c one zero)))
+  (let ((af (f32s (repeat 16 1.0))) (cf (f32s (ramp 0 4 1.0))) (ad (f64s (repeat 16 1.0))) (cd (f64s (ramp 0 4 1.0)))
+        (of (f32s (list 1.0))) (zf (f32s (list 0.0))) (od (f64s (list 1.0))) (zd (f64s (list 0.0))))
+    (check! 27 "Sgemm with B == C"
+            (and (fx= (cb-sgemm h 0 0 4 1 4 of af 4 cf 4 zf cf 4) 0) (holds cf 4 0 (list 10.0 19.0 36.0 69.0))))
+    (check! 28 "Dgemm with B == C"
+            (and (fx= (cb-dgemm h 0 0 4 1 4 od ad 4 cd 4 zd cd 4) 0) (holds cd 8 0 (list 10.0 19.0 36.0 69.0))))
+    (release! (list af cf ad cd of zf od zd))))
+
+;; Steps 19 and 20: F16 (type 2) ones, then BF16 (type 14) ones times twos.
+(def- half-types! ((h int)) -> bool (!io !ffi)
+  (let ((a (u16s 4 15360)) (b (u16s 4 15360)) (c (f32s (repeat 4 0.0))) (one (f32s (list 1.0))) (zero (f32s (list 0.0))))
+    (check! 19 "GemmEx F16"
+            (and (fx= (cb-gemm-ex h 0 0 2 2 2 one a 2 2 b 2 2 zero c 0 2 68 0) 0) (holds c 4 0 (list 2.0 2.0 2.0 2.0))))
+    (fill-u16! a 0 4 16256)
+    (fill-u16! b 0 4 16384)
+    (check! 20 "GemmEx BF16"
+            (and (fx= (cb-gemm-ex h 0 0 2 2 2 one a 14 2 b 14 2 zero c 0 2 68 0) 0) (holds c 4 0 (list 4.0 4.0 4.0 4.0))))
+    (release! (list a b c one zero))))
+
+;; Steps 21, 22 and 26: on an explicit stream and in a captured graph, alpha and beta are read at the call.
+(def- streams! ((h int)) -> bool (!io !ffi)
+  (let ((box (raw 8)) (a (f32s (list 2.0 3.0))) (b (f32s (list 3.0 4.0))) (c (f32s (list 2.0 5.0))) (al (f32s (list 2.0)))
+        (zero (f32s (list 0.0))))
+    (cu-init 0)
+    (check! 2 "cuStreamCreate" (fx= (cu-stream box 0) 0))
+    (let ((s (ffi-read-ptr box 0)))
+      (cb-stream h s)
+      (check! 26 "a stream reads alpha before it writes C"
+              (and (fx= (cb-gemm-sb-ex h 0 0 1 1 1 c a 0 1 1 b 0 1 1 zero c 0 1 1 2 68 0) 0) (holds c 4 0 (list 12.0 24.0))))
+      (ffi-write-f32 c 0 0.0)
+      (check! 21 "capture a Sgemm"
+              (and (fx= (cu-begin s 0) 0) (fx= (cb-sgemm h 0 0 1 1 1 al a 1 b 1 zero c 1) 0) (fx= (cu-end s box) 0)))
+      (let ((g (ffi-read-ptr box 0)))
+        (check! 21 "instantiate the graph" (fx= (cu-instantiate box g (u64 0)) 0))
+        (let ((ge (ffi-read-ptr box 0)))
+          (ffi-write-f32 al 0 99.0)
+          (check! 22 "the graph kept alpha = 2" (and (fx= (cu-launch ge s) 0) (fx= (cu-sync s) 0) (holds c 4 0 (list 12.0))))
+          (cb-stream h 0)
+          (cu-exec-free ge))
+        (cu-graph-free g))
+      (cu-stream-free s))
+    (release! (list box a b c al zero))))
+
+;; Runs every step.
+(def main () -> i64 (!io !ffi)
+  (let ((box (raw 8)))
+    (check! 3 "cublasCreate_v2" (fx= (cb-create box) 0))
+    (let ((h (ffi-read-ptr box 0)))
+      (strides! h)
+      (wide-stride! h)
+      (rounding! h)
+      (blocking! h 1)
+      (overlap! h)
+      (half-types! h)
+      (streams! h)
+      (cb-destroy h))
+    (release! (list box))
+    (print "MOCK_CUBLAS_OK")
+    0))
