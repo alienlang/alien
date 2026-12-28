@@ -453,46 +453,109 @@
     (assert-true (cat label ": detached descendant cmdline carries unique nonce")
                  (detached-pid-matches-token? dpid token))))
 
+;; Shell for scripts that need job control. It cannot be `/bin/sh`: the dash on current Ubuntu and BusyBox ash turn
+;; job control off when they cannot open a controlling terminal, and a Mode 1 child never has one, so their background
+;; jobs stay in the watched group and the deadline rightly kills them. Bash gives a background job its own group with
+;; or without a terminal. It is resolved exactly as the library resolves it, and a host without a trusted bash
+;; gets a clear error naming what is missing rather than a mysterious exec failure.
+(def- job-control-sh () -> str (!fs-ro !exec)
+  (match (pg/resolve-trusted-exe "bash")
+    ((res/Ok b) b)
+    ((res/Err e) (error (cat "ASSERTION FAILED (job-control shell): this suite needs a trusted bash, and none was found: " e)))))
+
+;; Whole command for a test script that needs job control, with the same bash arguments the library uses.
+(def- job-control-cmd () -> (list str) (!fs-ro !exec)
+  (list (job-control-sh) "--norc" "--posix" "-p" "-c"))
+
+;; Prove live, inside a watched run, that `job-control-sh` really puts a background child in its own process group.
+;; A group numbered like the child exists only if the child made it, so this fails on a shell that quietly drops
+;; job control instead of letting the cases below report a descendant that the deadline killed.
+(def- assert-job-control-sh () -> bool (!io !fs !exec !try)
+  (let ((r (expect-ok "job-control shell probe"
+             (pg/run (append (job-control-cmd)
+                             (list (cat "set -m 2>/dev/null; case \"$-\" in *m*) : ;; *) printf no-m; exit 0 ;; esac; "
+                                        "/bin/sleep 5 & p=$!; kill -0 -\"$p\" 2>/dev/null; x=$?; "
+                                        "kill -KILL \"$p\" 2>/dev/null; wait \"$p\" 2>/dev/null; printf '%s' \"$x\"")))
+                     10000))))
+    (assert-eq "job-control shell gives a background child its own group" "0" (pg/procresult-stdout r))))
+
 ;; Shell function `detach CMD...`, which starts CMD in the background outside the watched process group: with the
 ;; `setsid` named by `$ss`, or with job control when `$ss` is empty. The child keeps this shell's stdin either way.
 (def- detach-sh () -> str
-  (cat "detach() { if [ -n \"$ss\" ]; then \"$ss\" \"$@\" <&0 & else set -m; \"$@\" <&0 & set +m; fi; }; "))
+  (cat "detach() { if [ -n \"$ss\" ]; then \"$ss\" \"$@\" <&0 & else set -m; "
+       "case \"$-\" in *m*) : ;; *) exit 97 ;; esac; \"$@\" <&0 & set +m; fi; }; "))
+
+;; Identity-checked cleanup of the pid files of detached attempts `n`..5, so a descendant from an attempt that the
+;; deadline cut short during its start cannot outlive the case, whenever it gets round to recording its pid.
+(def- cleanup-detached-attempts ((dir str) (tok str) (n i64)) -> bool (!fs !exec !try)
+  (if (fx> n 5)
+    t
+    (progn
+      (cleanup-detached-pid (cat dir "/" tok "." (str n) ".pid") tok)
+      (cleanup-detached-attempts dir tok (fx+ n 1)))))
+
+;; Attempt `n` of a detached case. The leader writes this attempt's marker file right after it prints, so the marker,
+;; never the captured output, says whether the start finished. A missing marker is the only start failure that earns
+;; another attempt. Once the marker exists the captured output must be exact on that very run, however slow it was,
+;; so a supervisor that drops output can never hide behind a retry. Timing keeps its old rule: load can hold a start
+;; up past a short deadline, so later attempts give the start four times as long while the slack allowed after the
+;; deadline never grows, and one run inside that slack must appear.
+(def- detached-attempt ((label str) (dir str) (tok str) (shell (list str)) (script str) (ss str) (slp str) (stdin str) (tms i64) (slack i64) (n i64))
+  -> (tuple pg/ProcResult str) (!io !fs !exec !try)
+  (let* ((pid-file (cat dir "/" tok "." (str n) ".pid"))
+         (marker (cat dir "/" tok "." (str n) ".ready"))
+         (opts (pg/with-stdin (pg/with-grace (pg/with-timeout (pg/default-opts) tms) 150) stdin))
+         (r (expect-ok label (pg/run-opts (append shell (list script "_" pid-file ss slp marker)) opts)))
+         (el (pg/procresult-elapsed-ms r))
+         (started (not (null (sys-lstat marker))))
+         ;; Strict and unconditional once the leader says it printed.
+         (_o (if started (assert-eq (cat label " captured stdout") "before-detach" (pg/procresult-stdout r)) t)))
+    (cond
+      ((and started (fx< el (fx+ tms slack))) (vec r pid-file))
+      ((fx>= n 5)
+       (error (cat "ASSERTION FAILED (" label "): no run finished its start and came back within " (str slack)
+                   " ms of its deadline, last took " (str el) " ms for a " (str tms) " ms deadline with marker "
+                   (if started "present" "missing") " and stdout '" (pg/procresult-stdout r) "'")))
+      (t (progn
+           (sys-exec (list "/bin/sleep" (str n)) "")
+           (detached-attempt label dir tok shell script ss slp stdin
+                             (if (fx< (fx* tms 4) 12000) (fx* tms 4) 12000) slack (fx+ n 1)))))))
 
 ;; Run one detached-descendant case: `body` starts `/bin/sh -c "$rec" _ "$1" "$3"` detached and the deadline of `tms` ms
-;; must still return within `limit` ms, long before the descendant's 15 s sleep ends. `ss` is a `setsid` path or "".
+;; must still return within `limit` ms, long before the descendant's 120 s sleep ends. `ss` is a `setsid` path or "".
+;; Each attempt gets its own pid file, so a descendant delayed past its own attempt can never be mistaken for the
+;; descendant of the run being checked. The long sleep matters for the same reason: a host that stalls this process
+;; for seconds after the supervisor returns must not let the descendant finish naturally before it is checked.
 (def- run-detached-case ((label str) (dir str) (ss str) (body str) (stdin str) (tms i64) (limit i64)) -> pg/ProcResult (!io !fs !exec !try)
   (let* ((tok (cat "alien_pg_detach_" (sh/rand-hex 16)))
          (slp (cat dir "/" tok))
-         (pid-file (cat dir "/" tok ".pid"))
          (_l (assert-eq (cat label ": symlink sleep") 0 (car (sys-exec (list "/bin/ln" "-s" "/bin/sleep" slp) ""))))
-         (script (cat "ss=\"$2\"; rec='printf \"%s\\n\" \"$$\" > \"$1.tmp\" && /bin/mv -f \"$1.tmp\" \"$1\" || exit 1; exec \"$2\" 15'; "
+         (script (cat "ss=\"$2\"; rec='printf \"%s\\n\" \"$$\" > \"$1.tmp\" && /bin/mv -f \"$1.tmp\" \"$1\" || exit 1; exec \"$2\" 120'; "
                       (detach-sh) body
-                      "while [ ! -s \"$1\" ]; do /bin/sleep 0.005; done; printf 'before-detach'; exec /bin/sleep 30"))
-         (opts (pg/with-stdin (pg/with-grace (pg/with-timeout (pg/default-opts) tms) 150) stdin))
+                      "while [ ! -s \"$1\" ]; do /bin/sleep 0.005; done; printf 'before-detach'; : > \"$4\"; exec /bin/sleep 30"))
+         (shell (if (fx= (len ss) 0) (job-control-cmd) (list "/bin/sh" "-c")))
          (tr (xa-try
                (lambda ()
-                 (let ((r (run-within label limit
-                            (lambda ()
-                              (progn
-                                (cleanup-detached-pid pid-file tok)
-                                (pg/run-opts (list "/bin/sh" "-c" script "_" pid-file ss slp) opts))))))
-                   (verify-detached-launched label pid-file tok)
+                 (let* ((v (detached-attempt label dir tok shell script ss slp stdin tms (fx- limit tms) 1))
+                        (r (at v 0)))
+                   (verify-detached-launched label (at v 1) tok)
                    (assert-eq (cat label " timed-out") t (pg/procresult-timed-out r))
                    (assert-eq (cat label " captured stdout") "before-detach" (pg/procresult-stdout r))
                    r))))
-         (_k (cleanup-detached-pid pid-file tok)))
+         (_k (cleanup-detached-attempts dir tok 1)))
     (if (eq (at tr 0) 'ok) (at tr 1) (error (str (at tr 1))))))
 
 ;; `run-detached-case` body that starts the descendant through `detach`.
 (def- detach-bg () -> str
   "detach /bin/sh -c \"$rec\" _ \"$1\" \"$3\"; ")
 
-;; Deadline return with stdout/stderr, then 128 KiB of stdin, held open by a descendant that left the group through job
-;; control, which works on every host.
+;; Deadline return with stdout/stderr, then 128 KiB of stdin, held open by a descendant that left the group through
+;; job control in a shell proven to provide it here.
 (def- test-job-control-detached-descendant () -> bool (!io !fs !exec !try)
   (sh/with-temp-dir "pg_detach_"
     (lambda ((dir str)) -> bool
       (progn
+        (assert-job-control-sh)
         (run-detached-case "detached-pipe (job control)" dir "" (detach-bg) "" 300 2200)
         (run-detached-case "detached-128k-stdin (job control)" dir "" (detach-bg) (repeat-str "0123456789abcdef" 8192 nil) 250 2100)
         t))))
@@ -587,7 +650,85 @@
          (_3 (assert-eq "true-hijack timeout fired" t (pg/procresult-timed-out r-to))))
     0))
 
-;; Test supervisor immunity to missing sleep in PATH, fake 0777 sleep in PATH, exported BASH_FUNC kill/printf/true, and CDPATH.
+;; Write a shell that shows `m` in `$-` and still leaves its background child in its own group, by turning job
+;; control off again right after whatever check the script made. It stands in for a `/bin/sh` that drops job control,
+;; on any host, and it proves that the library probe needs a real separate group rather than the flag.
+(def- write-no-job-control-stub ((dir str)) -> str (!fs !exec)
+  (let* ((bash (job-control-sh))
+         (stub (cat dir "/no_job_control_sh"))
+         ;; The stub itself must ignore a startup file, or the ssh case would test the fixture instead.
+         (_w (write-file stub
+               (cat "#!/bin/sh\n"
+                    "while [ \"$1\" != -c ]; do shift; done\n"
+                    "s=$2; shift 2\n"
+                    "case $s in *'esac; '*) pre=${s%%esac; *}; post=${s#*esac; }; s=\"${pre}esac; set +m; $post\" ;; esac\n"
+                    "exec \"" bash "\" --norc -c \"$s\" \"$@\"\n")))
+         (_c (sys-exec (list "/bin/chmod" "0755" stub) "")))
+    stub))
+
+;; Child probe: select the Mode 3 supervisor shell with stub `$2` as `/bin/sh`, then run the supervisor script in
+;; capture folder `$1` under exactly the command the library chose. The parent puts exported functions or a hostile
+;; startup file in this process's environment, so selection and supervision both have to ignore them. A 300 ms
+;; deadline must stop a 9 s sleep with 143, and canary `$3` must never appear.
+(def- run-bash-supervisor-probe ((cap str) (stub str) (canary str)) -> i64 (!io !fs !exec !try)
+  (let* ((bash (job-control-sh))
+         (sel (match (pg/supervisor-shell-in stub bash "3")
+                ((res/Ok v) v)
+                ((res/Err e) (error (cat "ASSERTION FAILED (bash supervisor selection): " e)))))
+         (_s (assert-eq "Mode 3 chooses bash with safe arguments" (list bash "--norc" "--posix" "-p") sel))
+         (f (lambda ((n str)) (cat cap "/" n)))
+         (_m (assert-eq "bash supervisor setup" 0
+                        (car (sys-exec (list "/bin/sh" "-c" "mkdir \"$1\" && : > \"$1/stdin\"" "_" cap) ""))))
+         (t0 (sys-time-ns))
+         (ex (sys-exec (append (append (list "/usr/bin/env" "-u" "SHELLOPTS" "-u" "BASHOPTS" "-u" "CDPATH"
+                                             "-u" "ENV" "-u" "BASH_ENV")
+                                       (append sel (list "-c")))
+                               (list (pg/supervisor-sh) "_" "300" "150" "" "1"
+                                     (f "timed_out") (f "sigkilled") (f "rc") (f "stdin") (f "stdout") (f "stderr")
+                                     "3" "" "" "/bin/sleep" bash (f "w.pid") "/bin/date"
+                                     "/bin/sleep" "9")) ""))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (assert-eq (cat "bash supervisor rc (err=" (nth 2 ex) ")") 0 (car ex))
+    (assert-true (cat "bash deadline fired, not after " (str ms) " ms") (fx< ms 6000))
+    (assert-true "bash timed_out flag" (not (null (sys-lstat (f "timed_out")))))
+    (assert-eq "bash target stopped by SIGTERM" "143\n" (read-file (f "rc")))
+    (assert-true "hostile bash environment never ran" (null (sys-lstat canary)))
+    0))
+
+;; The bash supervisor regressions, all with a `/bin/sh` that drops job control. Exported `unset`, `kill`, `:`,
+;; `break` and `printf` must not be imported; a failing `~/.bashrc` must not be read for a shell that looks like it
+;; came from ssh, whether `SHLVL` is 0 or absent; and when bash cannot separate a group either, Mode 3 must return
+;; `Err` instead of trusting the `m` flag.
+(def- assert-hostile-bash-supervisor ((dir str) (self-exe str)) -> bool (!io !fs !exec !try)
+  (let* ((stub (write-no-job-control-stub dir))
+         (canary (cat dir "/bash_sup.canary"))
+         (home (cat dir "/bash_home"))
+         (_h (sys-exec (list "/bin/mkdir" home) ""))
+         (_r (write-file (cat home "/.bashrc") (cat "echo BASHRC_RAN > \"" canary "\"\nexit 42\n")))
+         ;; Neither candidate separates a group, although both show m.
+         (_e (match (pg/supervisor-shell-in stub stub "3")
+               ((res/Ok v) (error (cat "ASSERTION FAILED (stub shell): expected Err, got " (format-sexp v))))
+               ((res/Err e) (assert-true (cat "stub shell Err names isolation: " e)
+                                         (fx>= (string-find e "neither setsid nor verified set -m" 0) 0)))))
+         (outer (cat "export PG_CANARY_BASH=\"$1\"; shift; "
+                     "unset() { echo HIJACK > \"$PG_CANARY_BASH\"; return 0; }; "
+                     "kill() { echo HIJACK > \"$PG_CANARY_BASH\"; return 0; }; "
+                     ":() { echo HIJACK > \"$PG_CANARY_BASH\"; return 0; }; "
+                     "break() { echo HIJACK > \"$PG_CANARY_BASH\"; return 0; }; "
+                     "printf() { echo HIJACK > \"$PG_CANARY_BASH\"; return 0; }; "
+                     "export -f unset kill : break printf; exec \"$@\""))
+         (ex1 (sys-exec (list (job-control-sh) "-c" outer "_" canary
+                              self-exe "--bash-supervisor-probe" (cat dir "/bash_sup1") stub canary) ""))
+         (_1 (assert-eq (cat "exported unset/kill/:/break probe rc (err=" (nth 2 ex1) ")") 0 (car ex1)))
+         (ex2 (sys-exec (list "/usr/bin/env" (cat "HOME=" home) "SSH_CLIENT=x" "SHLVL=0"
+                              self-exe "--bash-supervisor-probe" (cat dir "/bash_sup2") stub canary) ""))
+         (_2 (assert-eq (cat "ssh bashrc with SHLVL=0 probe rc (err=" (nth 2 ex2) ")") 0 (car ex2)))
+         (ex3 (sys-exec (list "/usr/bin/env" "-u" "SHLVL" (cat "HOME=" home) "SSH_CLIENT=x"
+                              self-exe "--bash-supervisor-probe" (cat dir "/bash_sup3") stub canary) ""))
+         (_3 (assert-eq (cat "ssh bashrc without SHLVL probe rc (err=" (nth 2 ex3) ")") 0 (car ex3))))
+    (assert-true "exported functions and bashrc never ran" (null (sys-lstat canary)))))
+
+;; Test supervisor immunity to missing sleep in PATH, fake 0777 sleep in PATH, exported functions and CDPATH, in a bash supervisor too.
 (def- test-hostile-supervisor-env () -> bool (!io !fs !exec !try)
   (sh/with-temp-dir "pg_hostile_"
     (lambda ((dir str)) -> bool
@@ -612,12 +753,12 @@
                     "export PATH=\"$3\"; "
                     "exec \"$4\" --hostile-probe \"$5\""))
              ;; Run 1: fake 0777 sleep in PATH + exported BASH_FUNC kill/printf + CDPATH.
-             (ex1 (sys-exec (list "/bin/bash" "-c" bash-script "_" canary-func cdpath-dir fakebin self-exe dir) ""))
+             (ex1 (sys-exec (list (job-control-sh) "-c" bash-script "_" canary-func cdpath-dir fakebin self-exe dir) ""))
              (_1 (assert-eq (cat "hostile fake-sleep run rc=0 (err=" (nth 2 ex1) ")") 0 (car ex1)))
              (_2 (assert-true "fake 0777 sleep never executed" (null (sys-lstat canary-sleep))))
              (_3 (assert-true "exported BASH_FUNC kill/printf never hijacked supervisor" (null (sys-lstat canary-func))))
              ;; Run 2: PATH="" (missing sleep in PATH) + exported BASH_FUNC kill/printf + CDPATH.
-             (ex2 (sys-exec (list "/bin/bash" "-c" bash-script "_" canary-func cdpath-dir "" self-exe dir) ""))
+             (ex2 (sys-exec (list (job-control-sh) "-c" bash-script "_" canary-func cdpath-dir "" self-exe dir) ""))
              (_4 (assert-eq (cat "hostile empty-PATH run rc=0 (err=" (nth 2 ex2) ")") 0 (car ex2)))
              (_5 (assert-true "empty PATH did not trigger BASH_FUNC hijack" (null (sys-lstat canary-func))))
              ;; Run 3: BASH_FUNC_true%% hijack exporting `true() { /bin/sleep 0.5; }` must neither run nor delay a 150ms run.
@@ -626,9 +767,10 @@
                     "true() { echo HIJACK_TRUE > \"$PG_CANARY_TRUE\"; /bin/sleep 0.5; }; "
                     "export -f true; "
                     "exec \"$2\" --true-probe"))
-             (ex3 (sys-exec (list "/bin/bash" "-c" true-script "_" canary-true self-exe) ""))
+             (ex3 (sys-exec (list (job-control-sh) "-c" true-script "_" canary-true self-exe) ""))
              (_6 (assert-eq (cat "BASH_FUNC_true%% probe rc=0 (err=" (nth 2 ex3) ")") 0 (car ex3)))
-             (_7 (assert-true "BASH_FUNC_true%% never executed" (null (sys-lstat canary-true)))))
+             (_7 (assert-true "BASH_FUNC_true%% never executed" (null (sys-lstat canary-true))))
+             (_8 (assert-hostile-bash-supervisor dir self-exe)))
         t))))
 
 ;; Test refusal of world-writable 0777 untrusted binaries via sh/safe-exe-p and refusal of invalid inputs.
@@ -1345,7 +1487,8 @@
 ;; the target's child, send signal `$4` to `$3`, `$8` times at 0.5 s intervals after `$9` s. `$3` is the supervisor `sup`,
 ;; the `caller`, the caller's `group`, or a caller that stays a `zombie` because its parent never waits. Within 5 s nothing
 ;; may still run (zombies do not; without `/proc` init has to collect them) and the capture folder must be gone. Prints what the caller printed. `${10}` is an `env`
-;; option that restores default signal dispositions, or empty.
+;; option that restores default signal dispositions, or empty. It runs under `job-control-sh`, because putting the
+;; caller in its own group needs job control that `/bin/sh` may not provide here.
 (def- signal-driver-sh () -> str
   (cat "self=$1; d=$2; to=$3; sig=$4; reps=$8; dly=$9; dfl=${10}; h=; "
        "rm -rf \"$d/tmp\" \"$d/kid\" \"$d/lead\" \"$d/sup\" \"$d/pid\"; mkdir \"$d/tmp\"; printf '%s\\n' \"$d/slp\" > \"$d/pat\"; "
@@ -1366,7 +1509,7 @@
 ;; Run one case of `signal-driver-sh` and require `want` in the caller's output ("" when the caller itself is stopped).
 (def- assert-signal-case ((dir str) (dfl str) (to str) (sig str) (tms str) (gms str) (ov str) (reps str) (dly str) (want str)) -> bool (!io !fs-ro !exec !try)
   (let* ((label (cat "SIG" sig " x" reps " to " to ", timeout " tms ", grace " gms (if (equal ov "") "" ", mode 2")))
-         (ex (sys-exec (list "/bin/sh" "-c" (signal-driver-sh) "_" (get-self-exe) dir to sig tms gms ov reps dly dfl) "")))
+         (ex (sys-exec (append (job-control-cmd) (list (signal-driver-sh) "_" (get-self-exe) dir to sig tms gms ov reps dly dfl)) "")))
     (assert-eq (cat label " (err=" (nth 2 ex) ")") 0 (car ex))
     (assert-true (cat label ": want '" want "' in '" (nth 1 ex) "'") (fx>= (string-find (nth 1 ex) want 0) 0))))
 
@@ -1395,9 +1538,10 @@
          (mk (sys-exec (list "/bin/sh" "-c" "rm -rf \"$1\"; mkdir \"$1\" && : > \"$1/stdin\" && ln -s /bin/sleep \"$2\"" "_" cap slp) ""))
          (_1 (assert-eq (cat label ": setup") 0 (car mk)))
          (t0 (sys-time-ns))
-         (ex (sys-exec (list "/bin/sh" "-c" script "_" "0" gms "" "0" (f "timed_out") (f "sigkilled") (f "rc") (f "stdin") (f "stdout")
-                             (f "stderr") (if (equal ss "") "3" "1") ss ss "/bin/sleep" "/bin/sh" (f "w.pid") "/bin/date"
-                             "/bin/sh" "-c" body "_" pf slp) ""))
+         (ex (sys-exec (append (if (equal ss "") (job-control-cmd) (list "/bin/sh" "-c"))
+                               (list script "_" "0" gms "" "0" (f "timed_out") (f "sigkilled") (f "rc") (f "stdin") (f "stdout")
+                                     (f "stderr") (if (equal ss "") "3" "1") ss ss "/bin/sleep" "/bin/sh" (f "w.pid") "/bin/date"
+                                     "/bin/sh" "-c" body "_" pf slp)) ""))
          (ms (fx/ (fx- (sys-time-ns) t0) 1000000))
          (ran (not (null (sys-lstat pf))))
          (dead (or (not ran) (pid-file-dead? pf tok))))
@@ -1625,6 +1769,8 @@
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let ((argv (sys-argv)))
     (cond
+      ((and (pairp argv) (pairp (cdr argv)) (equal (cadr argv) "--bash-supervisor-probe") (fx= (len argv) 5))
+       (run-bash-supervisor-probe (nth 2 argv) (nth 3 argv) (nth 4 argv)))
       ((and (pairp argv) (pairp (cdr argv)) (equal (cadr argv) "--hostile-probe") (pairp (cdr (cdr argv))))
        (run-hostile-probe (nth 2 argv)))
       ((and (pairp argv) (pairp (cdr argv)) (equal (cadr argv) "--true-probe"))

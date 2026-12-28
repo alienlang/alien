@@ -10,6 +10,10 @@
 ;;; `exec setsid` moves `$_w` into PGID `$_w`, failing closed if no root-owned system
 ;;; `setsid` exists (never falling into bare Mode 1); Mode 3 falls back to verified POSIX
 ;;; `set -m` only when no root-owned system `setsid` exists and no override was requested.
+;;; Some shells (the dash on current Ubuntu and BusyBox ash among them) refuse job control when they
+;;; cannot open a controlling terminal, which is the normal case in CI, so Mode 3 first
+;;; proves that `/bin/sh` really puts a background child in its own process group here and
+;;; otherwise runs the same supervisor script under a trusted `bash` that does.
 ;;; Enforces strictly monotonic `/proc/uptime` deadlines on Linux directly inside the
 ;;; supervisor shell with zero watchdog subprocesses and zero `SIGALRM` traps (immune to
 ;;; inherited `SIGALRM=SIG_IGN` and blocked `SIGALRM`); hosts without `/proc/uptime` count
@@ -39,6 +43,9 @@
 ;;;   - Linux without `/proc`, macOS and any other host: no such evidence, so Mode 3. macOS
 ;;;     ships no `setsid` anyway.
 ;;; Mode 3 gives the child its own process group, but not a new session or tty detachment.
+;;; It needs a shell whose job control works in this session: `/bin/sh` when a live probe
+;;; shows a background child leading its own group, else a trusted `bash` that passes the
+;;; same probe. With neither, the run is an `Err`, never a child left in the caller's group.
 ;;;
 ;;; Signals. SIGHUP, SIGINT or SIGTERM sent to the supervisor stops the watched group like a
 ;;; missed deadline (SIGTERM, grace window, SIGKILL), and the run returns an `Err` naming the
@@ -82,7 +89,7 @@
           with-timeout with-grace with-cwd with-stdin with-env with-reap-on-exit
           resolve-trusted-exe resolve-system-setsid resolve-system-setsid-in
           uid-map-has-host-root-p uid0-trusted-p read-procfs
-          select-setsid-mode resolve-sup-mode-in
+          select-setsid-mode resolve-sup-mode-in supervisor-shell-in
           supervisor-clock-sh supervisor-sh
           run-opts-with-setsid run-opts run)
 
@@ -119,6 +126,7 @@
   (struct SupTools
     (env-bin str)
     (sh-bin str)
+    (sh-args ArgvList)
     (sleep-bin str)
     (date-bin str)
     (mode str)
@@ -673,6 +681,66 @@
       (t
        (res/Ok (vec "3" "" "")))))
 
+  ;; Arguments that make bash safe to supervise with, and the only way this module invokes it.
+  ;; `-p` stops it importing any exported function, including `unset`, `kill`, `:`, `break` and
+  ;; `exec`; `--norc` stops it reading a startup file, which bash otherwise does for a
+  ;; non-interactive shell that looks like it came from ssh; `--posix` keeps special builtins
+  ;; winning. Job control still works without a terminal under all three.
+  (def- bash-args () -> ArgvList
+    (list "--norc" "--posix" "-p"))
+
+  ;; True when shell command `argv` really gives a background child its own process group in this
+  ;; session. The `m` flag alone is not evidence, and neither is the shell's name: the dash on
+  ;; current Ubuntu and BusyBox ash turn job control off when `/dev/tty` cannot be opened, while
+  ;; bash and newer dash do not. A group numbered like the child exists only if the child made it.
+  ;; The probe runs with the same shell startup variables scrubbed as the supervisor itself, so an
+  ;; inherited `ENV` or `BASH_ENV` can neither break the answer nor run during it.
+  (def- shell-job-control-p ((env-bin str) (argv ArgvList) (sleep-bin str)) -> bool !exec
+    (fx= 0 (car (sys-exec (append (append (list env-bin "-u" "SHELLOPTS" "-u" "BASHOPTS" "-u" "CDPATH"
+                                                "-u" "ENV" "-u" "BASH_ENV")
+                                          (append argv (list "-c")))
+                                  (list (cat "POSIXLY_CORRECT=1; unset -f kill wait exit set 2>/dev/null || :; "
+                                             "set -m 2>/dev/null; case \"$-\" in *m*) : ;; *) exit 1 ;; esac; "
+                                             "\"$1\" 5 & _p=$!; kill -0 -\"$_p\" 2>/dev/null; _r=$?; "
+                                             "kill -KILL \"$_p\" 2>/dev/null; wait \"$_p\" 2>/dev/null; exit \"$_r\"")
+                                        "_" sleep-bin)) ""))))
+
+  ;; The shell command that runs the supervisor in `mode`, given `/bin/sh` candidate `sh-bin` and
+  ;; bash candidate `bash-bin` ("" when there is none). Modes 1 and 2 never touch job control, so
+  ;; they always keep `/bin/sh` and pay for no probe. Mode 3 keeps it only when the probe passes,
+  ;; and otherwise takes bash under `bash-args` when that passes. With neither, the run is an
+  ;; `Err` here, before anything starts, rather than a supervisor that only gets to check the
+  ;; `m` flag afterwards.
+  (def- select-supervisor-shell ((env-bin str) (sh-bin str) (bash-bin str) (sleep-bin str) (mode str))
+    -> (res/Result ArgvList str) !exec
+    (cond
+      ((not (equal mode "3")) (res/Ok (list sh-bin)))
+      ((shell-job-control-p env-bin (list sh-bin) sleep-bin) (res/Ok (list sh-bin)))
+      ((and (fx> (len bash-bin) 0) (shell-job-control-p env-bin (cons bash-bin (bash-args)) sleep-bin))
+       (res/Ok (cons bash-bin (bash-args))))
+      (t (res/Err "proc_group: process-group isolation unavailable (neither setsid nor verified set -m)"))))
+
+  ;; `select-supervisor-shell` with the trusted `env` and `sleep` resolved here, returning the
+  ;; whole shell command. Tests give it a shell that drops job control, so they can prove both the
+  ;; bash command it chooses and the `Err` it returns when bash cannot help either.
+  (def supervisor-shell-in ((sh-bin str) (bash-bin str) (mode str)) -> (res/Result ArgvList str) (!fs-ro !exec)
+    (match (resolve-trusted-exe "/usr/bin/env")
+      ((res/Err e) (res/Err e))
+      ((res/Ok env-bin)
+       (match (resolve-trusted-exe "sleep")
+         ((res/Err e) (res/Err e))
+         ((res/Ok sleep-bin)
+          (select-supervisor-shell env-bin sh-bin bash-bin sleep-bin mode))))))
+
+  ;; The supervisor shell for `mode`, resolving a trusted bash only in Mode 3.
+  (def- supervisor-shell ((env-bin str) (sh-bin str) (sleep-bin str) (mode str))
+    -> (res/Result ArgvList str) (!fs-ro !exec)
+    (select-supervisor-shell env-bin sh-bin
+                             (if (equal mode "3")
+                               (match (resolve-trusted-exe "bash") ((res/Ok b) b) ((res/Err _) ""))
+                               "")
+                             sleep-bin mode))
+
   ;; Resolve required trusted supervisor helpers using `ss-dirs` for system `setsid` discovery.
   (def- resolve-sup-tools-in ((ss-dirs ArgvList) (setsid-override str)) -> (res/Result SupTools str) (!fs !exec !try)
     (match (resolve-trusted-exe "/usr/bin/env")
@@ -690,8 +758,11 @@
                   (match (select-setsid-mode real-ss setsid-override)
                     ((res/Err e) (res/Err e))
                     ((res/Ok sel)
-                     (res/Ok (make-suptools env-bin sh-bin sleep-bin date-bin
-                                            (at sel 0) (at sel 1) (at sel 2)))))))))))))
+                     (match (supervisor-shell env-bin sh-bin sleep-bin (at sel 0))
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok sup-sh)
+                        (res/Ok (make-suptools env-bin (car sup-sh) (cdr sup-sh) sleep-bin date-bin
+                                               (at sel 0) (at sel 1) (at sel 2)))))))))))))))
 
   ;; Resolve supervisor tools against `ss-dirs` and return `(vec mode real-ss-bin ss-bin)` for testing.
   (def resolve-sup-mode-in ((ss-dirs ArgvList) (setsid-override str)) -> (res/Result (vec str) str) (!fs !exec !try)
@@ -703,6 +774,11 @@
   ;; Resolve required trusted supervisor helpers (env, /bin/sh, sleep, optional date, and root-owned system setsid).
   (def- resolve-sup-tools ((setsid-override str)) -> (res/Result SupTools str) (!fs !exec !try)
     (resolve-sup-tools-in (sys-setsid-dirs) setsid-override))
+
+  ;; Whole command that runs a script under the chosen supervisor shell, bash arguments included.
+  ;; Every site that runs a script of this module goes through it, so none can drift back to plain bash.
+  (def- shell-cmd ((tools SupTools)) -> ArgvList
+    (append (cons (suptools-sh-bin tools) (suptools-sh-args tools)) (list "-c")))
 
   ;; Validate ProcOpts fields (timeout, grace, cwd existence, env entries) before spawning.
   (def- validate-opts ((opts ProcOpts)) -> (res/Result bool str) (!fs-ro !try)
@@ -776,7 +852,8 @@
             ((res/Ok nice-bin)
              (append env-prefix (append (list nice-bin "-n" "0" "--") (cons exe-abs args))))
             ((res/Err _)
-             (append env-prefix (append (list (suptools-sh-bin tools) "-c" "exec \"$@\"" "_")
+             (append env-prefix (append (append (shell-cmd tools)
+                                                (list "POSIXLY_CORRECT=1; unset -f exec 2>/dev/null || :; exec \"$@\"" "_"))
                                         (cons exe-abs args)))))))))
 
   ;; ---------------------------------------------------------------------------
@@ -1069,10 +1146,13 @@
   ;; deadlines, reaps cleanly, and records rc. SIGHUP, SIGINT and SIGTERM only set `_sig` and count in `_sn`. The
   ;; main loop polls, with or without a deadline, so no signal can slip in just before a blocking `wait`, and so it
   ;; notices when the caller is gone. `_s` is the signal count each decision is based on, and `_gs` the one that teardown
-  ;; started from. The last check comes after everything else, just before the exit.
+  ;; started from. The last check comes after everything else, just before the exit. POSIX mode comes first for the
+  ;; reason `shell-job-control-p` gives, as a second layer under `bash-args`: a bash supervisor must never obey an
+  ;; exported `unset` and `kill`, or the deadline would never fire. The variable is not exported, so the target
+  ;; does not see it.
   (def supervisor-sh () -> str
     (cat
-      "unset -f '[' test cd kill printf sleep wait shift set trap exec read rm true exit 2>/dev/null || :; CDPATH=; "
+      "POSIXLY_CORRECT=1; unset -f '[' test cd kill printf sleep wait shift set trap exec read rm true exit 2>/dev/null || :; CDPATH=; "
       "_sig=0; _sn=0; trap '_sig=1; _sn=$((_sn + 1))' HUP; trap '_sig=2; _sn=$((_sn + 1))' INT; "
       "trap '_sig=15; _sn=$((_sn + 1))' TERM; trap _lost=1 PIPE; "
       "IFS=' \t\n'; set -f; "
@@ -1091,7 +1171,7 @@
       "  \"$ss_bin\" -- \"$@\" <\"$infile\" >\"$outfile\" 2>\"$errfile\" & _c=$!; "
       "elif [ \"$mode\" = 2 ]; then "
       "  \"$real_ss\" -- \"$sh_bin\" -c "
-      "    'unset -f printf wait exit trap shift 2>/dev/null || :; "
+      "    'POSIXLY_CORRECT=1; unset -f printf wait exit trap shift 2>/dev/null || :; "
       "     _ss=\"$1\"; _wf=\"$2\"; _inf=\"$3\"; _out=\"$4\"; _err=\"$5\"; shift 5; "
       "     \"$_ss\" -- \"$@\" <\"$_inf\" >\"$_out\" 2>\"$_err\" & _w=$!; "
       "     trap \"\" TERM; printf \"%s\\n\" \"$_w\" >\"$_wf\"; wait \"$_w\"; exit \"$?\"' "
@@ -1189,11 +1269,11 @@
       (if (or (fx= rm-rc 0) (null (sys-lstat tdir)))
         t
         (let ((ex (sys-exec
-                    (list (suptools-env-bin tools) "-u" "SHELLOPTS" "-u" "BASHOPTS"
-                          "-u" "CDPATH" "-u" "ENV" "-u" "BASH_ENV"
-                          (suptools-sh-bin tools) "-c"
-                          "unset -f rm chmod true 2>/dev/null || :; PATH=/usr/bin:/bin; chmod -R -- u+rwx \"$1\" 2>/dev/null || :; rm -rf -- \"$1\""
-                          "_" tdir)
+                    (append (append (list (suptools-env-bin tools) "-u" "SHELLOPTS" "-u" "BASHOPTS"
+                                          "-u" "CDPATH" "-u" "ENV" "-u" "BASH_ENV")
+                                    (shell-cmd tools))
+                            (list "POSIXLY_CORRECT=1; unset -f rm chmod true 2>/dev/null || :; PATH=/usr/bin:/bin; chmod -R -- u+rwx \"$1\" 2>/dev/null || :; rm -rf -- \"$1\""
+                                  "_" tdir))
                     "")))
           (fx= (car ex) 0)))))
 
@@ -1231,16 +1311,17 @@
       (if (not init-ok)
         (res/Err "proc_group: failed to create private capture files")
         (let* ((cmd (append
-                      (list (suptools-env-bin tools)
-                            "-u" "SHELLOPTS" "-u" "BASHOPTS"
-                            "-u" "CDPATH" "-u" "ENV" "-u" "BASH_ENV"
-                            (suptools-sh-bin tools) "-c" (supervisor-sh) "_"
-                            tms-s gms-s (procopts-cwd opts) reap-s
-                            tflag kflag rcfile infile outfile errfile
-                            (suptools-mode tools) (suptools-real-ss-bin tools)
-                            (suptools-ss-bin tools) (suptools-sleep-bin tools)
-                            (suptools-sh-bin tools) wpidfile
-                            (suptools-date-bin tools))
+                      (append (append (list (suptools-env-bin tools)
+                                            "-u" "SHELLOPTS" "-u" "BASHOPTS"
+                                            "-u" "CDPATH" "-u" "ENV" "-u" "BASH_ENV")
+                                      (shell-cmd tools))
+                              (list (supervisor-sh) "_"
+                                    tms-s gms-s (procopts-cwd opts) reap-s
+                                    tflag kflag rcfile infile outfile errfile
+                                    (suptools-mode tools) (suptools-real-ss-bin tools)
+                                    (suptools-ss-bin tools) (suptools-sleep-bin tools)
+                                    (suptools-sh-bin tools) wpidfile
+                                    (suptools-date-bin tools)))
                       target-argv))
                (t0 (sys-time-ns))
                (ex (sys-exec cmd ""))
