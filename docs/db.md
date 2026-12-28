@@ -589,6 +589,7 @@ Every shard replica is an independent OS process (the same binary started with `
   - One row stores the group's epoch, replica count, and member ports. `OP_ADD_REPLICA` (62) and `OP_REMOVE_REPLICA` (63) carry expected epoch, target port, and new member set as ordinary replicated writes that bump the epoch and shift the quorum base without pausing writers.
   - Stale epochs fail with status `3`, idempotent repeats answer `0` without bumping epoch, and the primary attaches or streams snapshots only to member ports.
 - **Coordinator**: `da/dist-alnr-remove-replica` removes a failed or decommissioned replica, `da/dist-alnr-add-replica` spawns and joins a fresh follower with an empty directory, and `da/dist-alnr-members` reports epoch, replica count, ports, and installed snapshot chunks.
+  All nodes of a group and the coordinator must run the same version; stop the group before replacing the executable.
 - **Snapshot-stream rejoin (`OP_SNAP_CHUNK`, 64)**:
   - A follower past the 4,096-entry replication log pins the primary snapshot (`REJOIN` stage 0) and pulls tables 1, 2, 3, 4, and 6 in CRC32C-checked `<= 64 KiB` cursor chunks (retrying a bad CRC up to 3 times).
   - Installs are idempotent and hold seq at 0 until the final ownership row lands (preventing half-installed promotion), after which the primary replays the WAL tail and attaches the follower to quorum.

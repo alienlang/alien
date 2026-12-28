@@ -2,9 +2,7 @@
 ;;; Compile with: build/alien --acr --strict-types --lib-dir lib ... (the node runs as its own OS process).
 ;;; A node owns one contiguous interval of route keys (the key itself, or a 30-bit mix in hash mode) and keeps
 ;;; every piece of state in one db.storage DiskDb (WAL + checkpoint): table 1 KV rows (id, val, ver), table 2
-;;; durable 2PC intents, table 3 multimodal documents (f32 vector + text), table 4 2PC
-;;; decision records (commits, wildcard tombstones, tag-scoped abort fences) and
-;;; table 5 the ownership row (lo, hi, frozen lo, frozen hi, replication seq). Every mutation, including its
+;;; durable 2PC intents, table 3 documents, table 4 2PC decisions and table 5 ownership. Every mutation, including its
 ;;; ownership seq bump, is one WAL transaction. A primary ships each committed mutation to its followers as a REPL frame
 ;;; and acknowledges only after a strict majority of the configured replica group holds it.
 ;;; Group commit: connection workers forward every complete frame they have buffered in one mailbox message and the
@@ -13,10 +11,8 @@
 ;;; burst, and only then answered. Reads and control requests are barriers that observe durable state only.
 ;;; Online moves page through the moved interval (cursor + byte budget) while a dirty-key tracker records concurrent
 ;;; writes, then freeze and ship the tracked delta. A restarted or lagging follower rejoins by installing a
-;;; snapshot of the current primary streamed in CRC-checked chunks of at most 64 KiB and letting it replay its WAL
-;;; tail before attaching it. Table 6 holds the durable membership row (epoch, replica count, replica ports): the
-;;; ADD_REPLICA / REMOVE_REPLICA control writes change it online under the usual majority acknowledgement, and the
-;;; primary only attaches (or streams snapshots to) member ports. On the buffered (async) tier a primary without
+;;; snapshot streamed in CRC-checked chunks of at most 64 KiB, then replays the WAL tail. Table 6 holds durable
+;;; membership, which ADD_REPLICA / REMOVE_REPLICA change online; only member ports attach. On the buffered tier a primary without
 ;;; followers serves every batch on a zero-wait fast path: each write is planned and committed directly and answered
 ;;; at once, without the coalescing gather or the commit window of the fdatasync tier.
 ;;; Wire: acr_alnr_srv ALNR v1 frames ("ALDB", u32 length, u8 opcode, u32 id); replies start with a status byte:
@@ -26,8 +22,7 @@
 ;;; Opt-in reads (never on the write path): AQL pushdown 65-67, 69 BJOIN and 70 CJOIN (db.acr_dist_aql_push), 71 SIDX
 ;;; through a sorted (val, pk) index rebuilt lazily from the committed snapshot, and 72 CDC_SINCE, the log-tail poll
 ;;; of db.acr_dist_stream (committed KV changes by seq, PUT / DEL decoded from the replication log, 2PC commits from
-;;; events recorded at commit). On the fdatasync tier a group of only 2PC secondary COMMITs may wait up to 1 ms to
-;;; share the next fdatasync; its replies are still held until that fdatasync.
+;;; events recorded at commit). Secondary COMMIT groups may wait 1 ms to share an fdatasync, never past it.
 (module db.acr_dist_alnr_node
   (export
     dan-op-prepare dan-op-commit dan-op-abort dan-op-txstatus dan-op-commit-la dan-op-listprep dan-op-docput dan-op-vsearch
@@ -86,7 +81,7 @@
   (def dan-op-health () -> i64 56)
   ;; Primary-to-follower shipment of one committed mutation: seq, u8 opcode, original body.
   (def dan-op-repl () -> i64 57)
-  ;; Set role (u8 primary) and attach the listed follower ports whose seq matches this node.
+  ;; Set role, optionally with epoch floor and max seq; extended replies carry count, epoch and durable seq.
   (def dan-op-role () -> i64 58)
   ;; Fused hybrid first round: local vector top-k plus BM25 statistics (u32 k, f32 vector, term list).
   (def dan-op-hybrid () -> i64 44)
@@ -1270,15 +1265,13 @@
           (t (let ((r (rpc/alnr-client-call fd 57 (fxand from 4294967295) (cat (dan-i61 ep) (dan-i61 from) (get log from)))))
                (if (and (not (null r)) (fx= (len r) 1) (fx= (byte r 0) 0)) (catch-up fd ep log (fx+ from 1) to) nil)))))
 
-  ;; Connect to a follower, fence it to primary epoch ep, replay any missing logged mutations and attach it.
+  ;; Attach through one bounded ROLE fence, which returns the final seq catch-up must start from.
   (def- attach ((seq i64) (ep i64) (log (map i64 str)) (port i64)) -> (? (pair i64 i64)) !io
     (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
       (if (null fd) nil
-        (let* ((r (rpc/alnr-client-call fd 56 1 ""))
-               (fseq (if (and (not (null r)) (fx= (len r) 74) (fx= (byte r 0) 0) (fx= (byte r 1) 0)) (dan-rd-i61 r 42) -1))
-               (fr (if (and (fx>= fseq 0) (fx<= fseq seq))
-                     (rpc/alnr-client-call fd 57 0 (cat (dan-i61 ep) (dan-i61 0) (bytes-byte 0))) nil)))
-          (if (and (not (null fr)) (fx= (len fr) 1) (fx= (byte fr 0) 0) (catch-up fd ep log (fx+ fseq 1) seq))
+        (let* ((r (rpc/alnr-client-call fd 58 1 (cat (bytes-byte 0) (dan-enc-i61s nil) (dan-i61 ep) (dan-i61 seq))))
+               (fseq (if (and (not (null r)) (fx= (len r) 21) (fx= (byte r 0) 0) (fx= (dan-rd-i61 r 5) ep)) (dan-rd-i61 r 13) -1)))
+          (if (and (fx>= fseq 0) (fx<= fseq seq) (catch-up fd ep log (fx+ fseq 1) seq))
             (cons port fd) (let ((_ (net/acr-tcp-close fd))) nil))))))
 
   ;; Attach every follower port that is (or can be brought) in sync under primary epoch ep.
@@ -1300,24 +1293,31 @@
   (def- members-only ((snap st/DbSnap) (ps (list i64)) (acc (list i64))) -> (list i64)
     (cond ((null ps) (reverse acc)) ((member-ok-p snap (car ps)) (members-only snap (cdr ps) (cons (car ps) acc))) (t (members-only snap (cdr ps) acc))))
 
-  ;; Durably advance the primary epoch on promotion (keeping seq unchanged); returns (updated-state . new-epoch), or
-  ;; (fenced-state . -1) on storage error so callers never drop a fenced DiskDb handle.
-  (def- bump-epoch ((s NodeSt)) -> (pair NodeSt i64) (!fs !try)
-    (let* ((m (own-of (snap-of s))) (ep (fx+ (own-epoch m) 1))
+  ;; Durably store epoch ep, keeping seq; (state . epoch), with -1 on a storage error.
+  (def- bump-epoch ((s NodeSt) (ep i64)) -> (pair NodeSt i64) (!fs !try)
+    (let* ((m (own-of (snap-of s)))
            (nm (make-own (own-lo m) (own-hi m) (own-flo m) (own-fhi m) (own-seq m) ep))
            (x (exec-group (db-mode (nodest-db s) (disk/DurableTier2Sync)) (list (txn-body nil nm -1))))
            (s1 (with-db s (db-mode (car x) (tier (nodest-mode s))) (nodest-dirty s) (nodest-cache s) (nodest-ops s))))
       (cons s1 (if (null (cdr x)) ep -1))))
 
-  ;; ROLE: u8 primary then follower ports (non-members are skipped); bumps durable primary epoch on promotion and
-  ;; fences attached followers before replying with the attached follower count.
+  ;; ROLE reply: legacy requests keep five bytes, while extended ones also carry epoch and durable seq.
+  (def- role-reply ((ext bool) (st i64) (n i64) (ep i64) (seq i64)) -> str
+    (reply st (cond (ext (cat (bytes-u32 n) (dan-i61 ep) (dan-i61 seq))) ((fx= st 0) (bytes-u32 n)) (t ""))))
+  ;; ROLE: role, ports, and optionally epoch floor plus max seq. A bounded fence refuses a primary, a newer
+  ;; epoch, or an ahead follower untouched; role changes bump above both the floor and the current epoch.
   (def- do-role ((s NodeSt) (b str)) -> (pair NodeSt str) (!fs !try !io)
-    (let* ((primary (fx= (byte b 0) 1)) (ports (members-only (snap-of s) (cdr (dan-dec-i61s b 1)) nil)) (_ (close-fols (nodest-fols s))))
-      (if (not primary) (cons (with-role s nil nil) (reply 0 (bytes-u32 0)))
-        (let* ((bp (bump-epoch s)) (s1 (car bp)) (ep (cdr bp)))
-          (if (fx< ep 0) (cons (with-role s1 nil nil) (reply 4 ""))
-            (let ((fs (attach-all (own-seq (own-of (snap-of s1))) ep (nodest-log s1) ports nil)))
-              (cons (with-role s1 t fs) (reply 0 (bytes-u32 (len fs))))))))))
+    (let* ((d (dan-dec-i61s b 1)) (ext (fx>= (len b) (fx+ (car d) 16))) (m (own-of (snap-of s)))
+           (floor (if ext (dan-rd-i61 b (car d)) 0)) (hi (if ext (dan-rd-i61 b (fx+ (car d) 8)) -1))
+           (bad (and (fx>= hi 0) (or (nodest-primary s) (not (fx= (byte b 0) 0)) (fx< floor (own-epoch m)) (fx> (own-seq m) hi)))))
+      (if bad (cons s (role-reply ext 4 0 (own-epoch m) (own-seq m)))
+        (let* ((want (if (or (fx>= hi 0) (fx> floor (own-epoch m))) floor (fx+ (own-epoch m) 1)))
+               (bp (if (fx= want (own-epoch m)) (cons s want) (bump-epoch s want))) (s1 (car bp)) (ep (cdr bp))
+               (_ (if (or (fx>= ep 0) (fx= (byte b 0) 0)) (close-fols (nodest-fols s)) t)))
+          (cond ((fx< ep 0) (cons (if (fx= (byte b 0) 0) (with-role s1 nil nil) s1) (role-reply ext 4 0 (own-epoch m) (own-seq m))))
+                ((not (fx= (byte b 0) 1)) (cons (with-role s1 nil nil) (role-reply ext 0 0 ep (own-seq m))))
+                (t (let ((fs (attach-all (own-seq m) ep (nodest-log s1) (members-only (snap-of s) (cdr d) nil) nil)))
+                     (cons (with-role s1 t fs) (role-reply ext 0 (len fs) ep (own-seq m))))))))))
 
   ;; PAGE (primary): copy mode pages the KV then document rows of an unfrozen edge interval (begin starts the dirty
   ;; tracker); delta mode pages the tracked keys once the interval is frozen. Status 3 when tracking was lost.

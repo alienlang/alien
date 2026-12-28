@@ -650,9 +650,223 @@
                         (t (recover-one t st st ab ask (cons 0 0))))
                   (recovery-table sts (cdr abs)))))))
 
+;; Replication seq at port, or -1.
+(def- seq-at ((port i64)) -> i64 !io (let ((h (da/dist-alnr-health port))) (if (null h) -1 (da/danhealth-seq h))))
+;; True when a promotion result refused.
+(def- refused-p ((r (res/Result (pair da/DanCluster i64) str))) -> bool (match r ((res/Err _) t) ((res/Ok _) nil)))
+;; Port of replica rep of group 0.
+(def- port-of ((cl da/DanCluster) (rep i64)) -> i64 (da/danproc-port (must-proc (da/dist-alnr-proc cl 0 rep))))
+
+;; Port of the current primary past seq 30, or -1. Tests ask the nodes rather than assuming an index.
+(def- primary-port ((ps (list da/DanProc))) -> i64 !io
+  (if (null ps) -1
+    (let ((h (da/dist-alnr-health (da/danproc-port (car ps)))))
+      (if (and (not (null h)) (da/danhealth-primary h) (fx> (da/danhealth-seq h) 30)) (da/danproc-port (car ps)) (primary-port (cdr ps))))))
+;; Full reply body of one raw request, or empty.
+(def- raw-reply ((port i64) (op i64) (body str)) -> str !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+    (if (null fd) "" (let* ((r (rpc/alnr-client-call fd op 99 body)) (_ (net/acr-tcp-close fd))) (if (null r) "" r)))))
+;; Extended ROLE body for role, epoch floor and max seq.
+(def- role-body ((role i64) (floor i64) (hi i64)) -> str
+  (cat (bytes-byte role) (dn/dan-enc-i61s nil) (dn/dan-i61 floor) (dn/dan-i61 hi)))
+
+;; One group of three where replica 2 missed most writes: it was down while the primary and replica 1 took a
+;; quorum, then it restarted from its old directory. Quorum writes therefore live on replicas 0 and 1 alone.
+(def- lagged ((exe str) (dir str)) -> da/DanCluster (!io !actors !try !exec)
+  (let* ((cl (must (da/dist-alnr-launch exe dir 1 0 3 0 nil 1048575)))
+         (s (hash-puts (da/dist-alnr-session (da/dancluster-seeds cl) nil 930) 0 10))
+         (old (must-proc (da/dist-alnr-proc cl 0 2))) (k (da/dist-alnr-kill9 cl 0 2))
+         (s2 (hash-puts s 10 80)) (_ (da/dist-alnr-close s2)) (cl2 (must (da/dist-alnr-restart (car k) old)))
+         (_c (check "replica 2 lags far behind acknowledged writes"
+               (and (fx= (seq-at (port-of cl2 2)) 10) (fx= (seq-at (port-of cl2 1)) 80)))))
+    cl2))
+
+;; Refused explicit promotions must leave the healthy primary writing, whether the target doesn't exist or
+;; HEALTH already shows it behind. Neither refusal should fence anything.
+(def- refused-phase ((exe str) (base str)) -> bool (!io !actors !try !exec)
+  (let* ((cl (lagged exe (cat base "/d1"))) (s (da/dist-alnr-session (da/dancluster-seeds cl) nil 931))
+         (a (da/dist-alnr-promote-to cl 0 99)) (p1 (da/dist-alnr-put s 1000 7))
+         (b (da/dist-alnr-promote-to cl 0 2)) (p2 (da/dist-alnr-put (car p1) 1001 8))
+         (_c (check "missing and behind promote-to refusals leave the live primary writing with status 0"
+               (and (refused-p a) (refused-p b) (fx= (cdr p1) 0) (fx= (cdr p2) 0))))
+         (_ (da/dist-alnr-close (car p2))))
+    (check "refusal cluster clean shutdown" (fx= (da/dist-alnr-shutdown cl) 3))))
+
+;; Wait until strace has attached to pid, which the kernel reports in its status file.
+(def- wait-tracer ((pid str) (tries i64)) -> bool (!fs-ro !actors !try)
+  (let ((st (res/from-try (xa-try (lambda () -> str (read-file (cat "/proc/" pid "/status")))))))
+    (cond ((and (match st ((res/Ok v) (fx< (string-find v "TracerPid:\t0" 0) 0)) ((res/Err _) nil))) t)
+          ((fx<= tries 0) nil)
+          (t (let ((_ (nap 25))) (wait-tracer pid (fx- tries 1)))))))
+
+;; Print why injection isn't running. The node stays healthy, so callers honestly skip their phase.
+(def- skip-injection ((what str)) -> bool !io
+  (let ((_ (print (cat "[SKIP] " what " injection: strace unavailable or cannot attach")))) nil))
+
+;; Inject one strace rule into pid. Hosted runners may install strace while refusing sibling ptrace, so a
+;; failed attach reaps strace and skips like a missing binary.
+(def- inject ((pid str) (log str) (trace str) (rule str) (what str)) -> bool (!fs-ro !io !actors !try !exec)
+  (if (not (fx= (at (sys-exec (list "sh" "-c" "command -v strace") "") 0) 0))
+    (skip-injection what)
+    (let* ((h (proc-spawn (list "sh" "-c"
+                            "echo $$ > \"$2.pid\"; exec strace -f -qq -o \"$2\" -p \"$1\" -e \"$3\" -e \"$4\""
+                            "strace" pid log trace rule))))
+      (if (wait-tracer pid 120) t
+        (let* ((sp (res/from-try (xa-try (lambda () -> str (read-file (cat log ".pid"))))))
+               (_k (match sp ((res/Ok v) (sys-exec (list "/bin/kill" "-9" (sub v 0 (fx- (len v) 1))) "")) ((res/Err _) (vec 0 "" ""))))
+               (_r (xa-try (lambda () (proc-wait h)))))
+          (skip-injection what))))))
+;; Make every WAL pwrite of pid fail with ENOSPC.
+(def- disk-full ((pid str) (log str)) -> bool (!fs-ro !io !actors !try !exec)
+  (inject pid log "trace=pwrite64" "inject=pwrite64:error=ENOSPC" "ENOSPC"))
+
+;; A reachable survivor that can't write its epoch still reports newer writes than the lagging replica, so
+;; promotion refuses instead of crowning the lagging one. Without injection the phase simply shuts down.
+(def- diskfull-phase ((exe str) (base str)) -> bool (!fs-ro !io !actors !try !exec)
+  (let* ((cl (lagged exe (cat base "/d2"))) (k (da/dist-alnr-kill9 cl 0 0)) (cl2 (car k))
+         (r1 (must-proc (da/dist-alnr-proc cl2 0 1))) (live (disk-full (da/danproc-pid r1) (cat base "/d2.strace"))))
+    (if (not live) (fx= (da/dist-alnr-shutdown cl2) 2)
+      (let* ((p (da/dist-alnr-promote cl2 0))
+             (_c (check "a survivor that can't fence can't be bypassed by a lagging replica"
+                   (and (refused-p p) (fx= (seq-at (port-of cl2 2)) 10) (fx= (seq-at (da/danproc-port r1)) 80)))))
+        (check "disk-full cluster shutdown" (fx= (da/dist-alnr-shutdown cl2) 2))))))
+
+;; Cycle one node's role n times, leaving it primary with no followers and a much higher epoch.
+(def- role-cycles ((port i64) (n i64)) -> bool !io
+  (or (fx= n 0)
+      (and (fx= (raw-status port 58 (cat (bytes-byte 0) (dn/dan-enc-i61s nil))) 0)
+           (fx= (raw-status port 58 (cat (bytes-byte 1) (dn/dan-enc-i61s nil))) 0)
+           (role-cycles port (fx- n 1)))))
+
+;; Restarting an outdated primary mustn't touch the valid follower's epoch. Its epoch is higher, but HEALTH
+;; already shows that follower ahead, so attach refuses it before any fence and the primary keeps its quorum.
+(def- stale-primary-phase ((exe str) (base str)) -> bool (!io !actors !try !exec)
+  (let* ((cl (must (da/dist-alnr-launch exe (cat base "/d3") 1 0 3 0 nil 1048575)))
+         (s (hash-puts (da/dist-alnr-session (da/dancluster-seeds cl) nil 932) 0 30)) (_ (da/dist-alnr-close s))
+         (old (must-proc (da/dist-alnr-proc cl 0 0))) (_e (role-cycles (da/danproc-port old) 3)) (k (da/dist-alnr-kill9 cl 0 0))
+         (p (must (da/dist-alnr-promote (car k) 0))) (cl2 (car p))
+         (s2 (hash-puts (da/dist-alnr-session (da/dancluster-seeds cl2) nil 933) 30 80))
+         (cl3 (must (da/dist-alnr-restart cl2 old))) (w (da/dist-alnr-put s2 1002 9))
+         (_c (check "an outdated primary restart leaves the valid primary writing with status 0"
+               (and (fx= (cdr p) 1) (fx= (cdr w) 0) (fx= (da/dist-alnr-followers (primary-port (da/dancluster-procs cl3))) 1))))
+         (_ (da/dist-alnr-close (car w))))
+    (check "stale-primary cluster clean shutdown" (fx= (da/dist-alnr-shutdown cl3) 3))))
+
+;; True when HEALTH at port claims the primary role.
+(def- primary-at ((port i64)) -> bool !io (let ((h (da/dist-alnr-health port))) (and (not (null h)) (da/danhealth-primary h))))
+
+;; Two nodes claim primary and restart lists the outdated one first. Promoting a full-disk current follower
+;; refuses after fencing, and restoration must choose the valid highest-seq primary rather than the first claim.
+(def- restore-valid-phase ((exe str) (base str)) -> bool (!fs-ro !io !actors !try !exec)
+  (let* ((cl (must (da/dist-alnr-launch exe (cat base "/d5") 1 0 3 0 nil 1048575)))
+         (s (hash-puts (da/dist-alnr-session (da/dancluster-seeds cl) nil 935) 0 30)) (_ (da/dist-alnr-close s))
+         (old (must-proc (da/dist-alnr-proc cl 0 0))) (k (da/dist-alnr-kill9 cl 0 0))
+         (p (must (da/dist-alnr-promote (car k) 0))) (cl2 (car p))
+         (s2 (hash-puts (da/dist-alnr-session (da/dancluster-seeds cl2) nil 936) 30 80)) (_ (da/dist-alnr-close s2))
+         (cl3 (must (da/dist-alnr-restart cl2 old))) (valid (primary-port (da/dancluster-procs cl3)))
+         (other (if (fx= valid (port-of cl3 1)) 2 1))
+         (live (disk-full (da/danproc-pid (must-proc (da/dist-alnr-proc cl3 0 other))) (cat base "/d5.strace"))))
+    (if (not live) (fx= (da/dist-alnr-shutdown cl3) 3)
+      (let* ((r (da/dist-alnr-promote-to cl3 0 other))
+             (_c (check "a refused promotion restores the valid primary, not an outdated restarted one"
+                   (and (refused-p r) (primary-at valid) (not (primary-at (port-of cl3 0)))))))
+        (check "restore-valid cluster clean shutdown" (fx= (da/dist-alnr-shutdown cl3) 3))))))
+
+;; The extended fence refuses an ahead follower in the same reply that proves its epoch didn't move, legacy
+;; requests keep their five-byte reply, and promotion converges both survivors above their drifted epochs.
+(def- demote-wire-phase ((exe str) (base str)) -> bool (!io !actors !try !exec)
+  (let* ((cl (must (da/dist-alnr-launch exe (cat base "/d4") 1 0 3 0 nil 1048575)))
+         (s (hash-puts (da/dist-alnr-session (da/dancluster-seeds cl) nil 934) 0 10)) (_ (da/dist-alnr-close s))
+         (legacy (raw-reply (port-of cl 2) 58 (cat (bytes-byte 0) (dn/dan-enc-i61s nil))))
+         (ahead (raw-reply (port-of cl 2) 58 (role-body 0 99 5)))
+         (stale (raw-status (port-of cl 2) 57 (cat (dn/dan-i61 0) (dn/dan-i61 0) (bytes-byte 0))))
+         (_a (raw-reply (port-of cl 1) 58 (role-body 0 0 -1))) (_b (raw-reply (port-of cl 1) 58 (role-body 0 0 -1)))
+         (k (da/dist-alnr-kill9 cl 0 0)) (p (must (da/dist-alnr-promote (car k) 0)))
+         (s2 (da/dist-alnr-session (da/dancluster-seeds (car p)) nil 937)) (w (da/dist-alnr-put s2 1003 5))
+         (e1 (raw-reply (port-of (car p) 1) 58 (role-body 0 0 0))) (e2 (raw-reply (port-of (car p) 2) 58 (role-body 0 0 0)))
+         (_c (check "legacy ROLE stays five bytes, ahead fence keeps epoch, and promotion converges epochs"
+               (and (fx= (len legacy) 5) (fx= (byte legacy 0) 0) (fx= (len ahead) 21) (fx= (byte ahead 0) 4)
+                    (fx= (dn/dan-rd-i61 ahead 5) 1) (fx= (dn/dan-rd-i61 ahead 13) 10) (fx= stale 4)
+                    (fx= (cdr p) 1) (fx= (cdr w) 0) (fx= (dn/dan-rd-i61 e1 5) (dn/dan-rd-i61 e2 5)) (fx>= (dn/dan-rd-i61 e1 5) 4))))
+         (_ (da/dist-alnr-close (car w))))
+    (check "demote-wire cluster clean shutdown" (fx= (da/dist-alnr-shutdown (car p)) 2))))
+
+;; Reply body of the C2 stub for op: legacy membership, a current follower, then one atomic fence reply.
+(def- stub2-reply ((op i64) (n i64)) -> str
+  (cond ((fx= op 68) (cat (bytes-byte 0) (dn/dan-i61 0) (dn/dan-i61 3) (dn/dan-enc-i61s nil) (dn/dan-i61 0) (dn/dan-i61 0) (dn/dan-i61 0)))
+        ((fx= op 56) (cat (bytes-byte 0) (bytes-byte 0) (dn/dan-i61 0) (dn/dan-i61 0) (dn/dan-i61 1048575) (dn/dan-i61 1)
+                       (dn/dan-i61 0) (dn/dan-i61 80) (dn/dan-i61 80) (dn/dan-i61 0) (dn/dan-i61 0)))
+        ((fx= op 58) (if (fx>= n 21) (cat (bytes-byte 0) (bytes-u32 0) (dn/dan-i61 5) (dn/dan-i61 80)) (cat (bytes-byte 0) (bytes-u32 0))))
+        (t (bytes-byte 2))))
+;; Serve one-shot connections until the fence, then vanish. A coordinator asking HEALTH afterwards loses B.
+(def- stub2-serve ((fd i64)) -> i64 (!io !actors)
+  (let ((c (net/acr-tcp-accept-opt fd 30000)))
+    (if (null c) (progn (net/acr-tcp-close fd) 1)
+      (let* ((r (rpc/alnr-read-frame c 5000)) (op (if (null r) -1 (byte r 8)))
+             (_w (if (null r) nil (net/acr-tcp-write-opt c (rpc/alnr-frame op (bytes-u32-at r 9) (stub2-reply op (fx- (len r) 13))) 5000)))
+             (_c (net/acr-tcp-close c)))
+        (if (fx= op 58) (progn (net/acr-tcp-close fd) 0) (stub2-serve fd))))))
+;; Bind the stub to port, retrying while the killed node's socket drains.
+(def- stub2-bind ((port i64) (tries i64)) -> i64 (!io !actors)
+  (let ((lp (net/acr-tcp-listen-opt port)))
+    (cond ((not (null lp)) (car lp)) ((fx<= tries 0) -1) (t (let ((_ (nap 50))) (stub2-bind port (fx- tries 1)))))))
+;; The fence reply itself picks the winner. When that winner vanishes next, promotion fails instead of
+;; quietly dropping it and crowning the lagging survivor that a later HEALTH round would still see.
+(def- fence-reply-phase ((exe str) (base str)) -> bool (!io !actors !try !exec)
+  (let* ((cl (lagged exe (cat base "/d6"))) (k (da/dist-alnr-kill9 cl 0 0)) (cl2 (car k))
+         (r1 (must-proc (da/dist-alnr-proc cl2 0 1))) (_x (sys-exec (list "/bin/kill" "-9" (da/danproc-pid r1)) ""))
+         (fd (stub2-bind (da/danproc-port r1) 200))
+         (_st (spawn (lambda ((f i64)) -> i64 (stub2-serve f)) (list fd)))
+         (p (da/dist-alnr-promote cl2 0))
+         (_c (check "a winner that vanishes after fencing isn't dropped for a lagging survivor"
+               (and (fx>= fd 0) (refused-p p) (not (primary-at (port-of cl2 2))))))
+         (n (da/dist-alnr-shutdown cl2)))
+    (check "fence-reply cluster shutdown" (fx= n 1))))
+
+;; A full-disk primary can't durable-fence itself, but demotion still clears its role and sessions. It gets
+;; no vote, yet it also can't remain a second primary beside the failover winner.
+(def- fulldisk-primary-phase ((exe str) (base str)) -> bool (!fs-ro !io !actors !try !exec)
+  (let* ((cl (must (da/dist-alnr-launch exe (cat base "/d9") 1 0 3 0 nil 1048575)))
+         (s (hash-puts (da/dist-alnr-session (da/dancluster-seeds cl) nil 940) 0 30)) (_ (da/dist-alnr-close s))
+         (r0 (must-proc (da/dist-alnr-proc cl 0 0))) (live (disk-full (da/danproc-pid r0) (cat base "/d9.strace"))))
+    (if (not live) (fx= (da/dist-alnr-shutdown cl) 3)
+      (let* ((d (raw-reply (da/danproc-port r0) 58 (role-body 0 0 -1)))
+             (_c (check "a full-disk demotion returns status 4 and still clears the primary role"
+                   (and (fx= (byte d 0) 4) (not (primary-at (da/danproc-port r0)))))))
+        (check "full-disk primary cluster shutdown" (fx= (da/dist-alnr-shutdown cl) 3))))))
+
+;; Messages from the delayed-fdatasync writer.
+(data RaceMsg (RaceReady) (RaceDone (st i64)))
+
+;; Open a session, tell the parent, then make the write whose follower fdatasyncs are delayed.
+(def- race-writer ((seeds (list i64)) (par (pid RaceMsg))) -> i64 (!io !actors)
+  (let* ((s (da/dist-alnr-session seeds nil 941)) (_ (send par (RaceReady))) (w (da/dist-alnr-put s 2000 7))
+         (_c (da/dist-alnr-close (car w))) (_ (send par (RaceDone (cdr w))))) 0))
+
+;; Delay follower fdatasyncs by 0.1s and 1.5s, then kill the primary during a write. The old HEALTH seq for
+;; the slow follower lagged its appended replication; the atomic fence waits it out and attaches it cleanly.
+(def- fdatasync-race-phase ((exe str) (base str)) -> bool (!fs-ro !io !actors !try !exec)
+  (let* ((cl (must (da/dist-alnr-launch exe (cat base "/d10") 1 0 3 0 nil 1048575)))
+         (s (hash-puts (da/dist-alnr-session (da/dancluster-seeds cl) nil 942) 0 10)) (_ (da/dist-alnr-close s))
+         (a (inject (da/danproc-pid (must-proc (da/dist-alnr-proc cl 0 1))) (cat base "/d10a.strace")
+              "trace=fdatasync" "inject=fdatasync:delay_exit=100ms" "fdatasync-delay"))
+         (b (and a (inject (da/danproc-pid (must-proc (da/dist-alnr-proc cl 0 2))) (cat base "/d10b.strace")
+                     "trace=fdatasync" "inject=fdatasync:delay_exit=1500ms" "fdatasync-delay"))))
+    (if (not b) (fx= (da/dist-alnr-shutdown cl) 3)
+      (let* ((_w (spawn (lambda ((sd (list i64)) (p (pid RaceMsg))) -> i64 (race-writer sd p))
+                   (list (da/dancluster-seeds cl) (self))))
+             (_r (recv-match ((RaceReady) t) ((:after 30000) (error "race writer did not start"))))
+             (_n (nap 300)) (k (da/dist-alnr-kill9 cl 0 0)) (p (da/dist-alnr-promote (car k) 0))
+             (_d (recv-match ((RaceDone _) t) ((:after 120000) (error "race writer did not finish"))))
+             (_c (check "promotion attaches a follower whose fdatasync was still pending at the kill"
+                   (and (not (refused-p p)) (fx= (cdr (must p)) 1)))))
+        (check "fdatasync-race cluster clean shutdown" (fx= (da/dist-alnr-shutdown (car (must p))) 2))))))
+
 ;; Run every phase.
-(def- run-all ((exe str) (base str)) -> bool (!io !actors !try !exec)
-  (and (recovery-table (list 0 1 2 4) (list 0 1 2 3 4)) (cluster-a exe base) (cluster-b exe base) (cluster-c exe base)))
+(def- run-all ((exe str) (base str)) -> bool (!fs-ro !io !actors !try !exec)
+  (and (recovery-table (list 0 1 2 4) (list 0 1 2 3 4)) (cluster-a exe base) (cluster-b exe base) (cluster-c exe base)
+       (refused-phase exe base) (diskfull-phase exe base) (stale-primary-phase exe base) (restore-valid-phase exe base)
+       (demote-wire-phase exe base) (fence-reply-phase exe base) (fulldisk-primary-phase exe base) (fdatasync-race-phase exe base)))
 
 ;; Own the scratch root and remove it, and every node process, even when a phase fails.
 (def- run-suite () -> i64 (!fs !fs-ro !io !actors !try !exec)
