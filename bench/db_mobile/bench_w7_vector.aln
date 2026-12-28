@@ -10,7 +10,8 @@
 (import db.vector :as dv)
 (import db_mobile.vector :as vc)
 (import db_mobile.vector_seg :as vs)
-(import dbm_bench_kit :only (script-root))
+(import dbm_bench_kit :only (script-root fold-list fold-range json-str-field read-vmhwm-kb fmt-ms fmt-fixed
+                             bench-lcg cluster-lane cluster-queries json-fields hits-eq-p))
 (import ref_build :only (build-ref json-keys-p check-ref-host ref-strfromd-p ref-sqlite-p))
 
 ;; Declare CLI options for the W7 vector benchmark.
@@ -20,60 +21,18 @@
         (list "out-json" 'str "-o" "" "Optional path to write JSON results")
         (list "help" 'flag "-h" nil "Show usage")))
 
-;; Deterministic 30-bit LCG step.
-(def- lcg ((st i64)) -> i64
-  (fxand (fx+ (fx* st 1103515245) 12345) 1073741823))
-
-;; Format scaled nonnegative measurements, padding the fractional digits.
-(def- fmt-scaled ((units i64) (scale i64)) -> str
-  (let* ((frac (fxmod units scale)) (digits (str frac))
-         (width (fx- (len (str scale)) 1)))
-    (cat (str (fx/ units scale)) "." (s/repeat "0" (fx- width (len digits))) digits)))
-
-;; Truncate nanoseconds to microseconds for the millisecond report.
-(def- fmt-ms ((ns i64)) -> str (fmt-scaled (fx/ ns 1000) 1000))
-
-;; Round to the report's fixed number of decimal places.
-(def- fmt-fixed ((x f64) (scale i64)) -> str
-  (fmt-scaled (if (f64< x 0.0) 0 (f64->int (f64+ (f64* x (f64 scale)) 0.5))) scale))
-
-;; Parse peak resident set size (`VmHWM` in KiB) from `/proc/self/status` (returns 0 if unavailable).
-(def- read-vmhwm-kb () -> i64 (!fs-ro !try)
-  (let ((res0 (xa-try (lambda () (read-file "/proc/self/status")))))
-    (if (not (at res0 0))
-      0
-      (let* ((txt (at res0 1))
-             (pos (string-find txt "VmHWM:" 0)))
-        (if (fx< pos 0) 0 (parse-first-int txt (fx+ pos 6) (len txt) 0 nil))))))
-
-;; Extract first base-10 integer in `txt[i..n)` (tail-rec).
-(def- parse-first-int ((txt str) (i i64) (n i64) (acc i64) (seen bool)) -> i64
-  (if (fx>= i n)
-    acc
-    (let ((c (char-code-at txt i)))
-      (cond
-        ((and (fx>= c 48) (fx<= c 57))
-         (parse-first-int txt (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)) t))
-        (seen acc)
-        (t (parse-first-int txt (fx+ i 1) n acc nil))))))
-
-;; Add a cluster-specific boost to the deterministic noise, in both vector layouts.
-(defmacro cluster-lane (i cid seed)
-  `(f64+ (if (fx= (fxmod ,i 16) (fxmod ,cid 16)) 2.5 0.0)
-         (f64- (f64/ (f64 (fxmod ,seed 2001)) 1000.0) 1.0)))
-
-;; Fill a boxed input vector for queries and incremental inserts.
+;; Fill a boxed input vector for incremental inserts (tail-rec).
 (def- fill-cluster-vec ((i i64) (dim i64) (cid i64) (seed i64) (out (!vec f64))) -> (pair (vec f64) i64)
   (if (fx>= i dim)
     (cons out seed)
-    (let ((s1 (lcg seed)))
+    (let ((s1 (bench-lcg seed)))
       (fill-cluster-vec (fx+ i 1) dim cid s1 (vec-set out i (cluster-lane i cid s1))))))
 
 ;; Fill unboxed f64 scratch `tmp[0..dim)` and store `(n2, seed)` at `tmp[dim..dim+1]` (zero boxed f64).
 (def- fill-cluster-f64-n2 ((i i64) (dim i64) (cid i64) (seed i64) (n2 f64) (tmp !f64-vec)) -> !f64-vec
   (if (fx>= i dim)
     (f64-vec-set (f64-vec-set tmp dim n2) (fx+ dim 1) (f64 seed))
-    (let* ((s1 (lcg seed))
+    (let* ((s1 (bench-lcg seed))
            (x (cluster-lane i cid s1)))
       (fill-cluster-f64-n2 (fx+ i 1) dim cid s1 (f64+ n2 (f64* x x)) (f64-vec-set tmp i x)))))
 
@@ -94,24 +53,11 @@
     -> (values (vec i64) (vec f32-vec) (vec vc/VecToken) i64)
   (if (fx>= i n)
     (values pks fvs toks seed)
-    (let* ((cid (fxmod i 64))
-           (pk (fx+ i 1))
-           ((tmp1 !f64-vec) (fill-cluster-f64-n2 0 dim cid seed 0.0 tmp))
-           (n2 (f64-vec-ref tmp1 dim))
+    (let* ((pk (fx+ i 1)) ((tmp1 !f64-vec) (fill-cluster-f64-n2 0 dim (fxmod i 64) seed 0.0 tmp))
            (s1 (f64->int (f64-vec-ref tmp1 (fx+ dim 1))))
-           (inv (f64/ 1.0 (f64sqrt n2)))
-           (fv (pack-cluster-f32 tmp1 0 dim inv (f32-vec-make dim 0.0))))
-      (build-corpus-f32 (fx+ i 1) n dim s1 tmp1
-                        (vec-set pks i pk)
-                        (vec-set fvs i fv)
+           (fv (pack-cluster-f32 tmp1 0 dim (f64/ 1.0 (f64sqrt (f64-vec-ref tmp1 dim))) (f32-vec-make dim 0.0))))
+      (build-corpus-f32 (fx+ i 1) n dim s1 tmp1 (vec-set pks i pk) (vec-set fvs i fv)
                         (vec-set toks i (vc/make-vectoken pk 1))))))
-
-;; Build `nq` deterministic queries of dimension `dim` (tail-rec).
-(def- build-queries ((i i64) (nq i64) (dim i64) (seed i64) (out (!vec (vec f64)))) -> (vec (vec f64))
-  (if (fx>= i nq)
-    out
-    (let ((pr (fill-cluster-vec 0 dim (fxmod i 64) seed (vec-make dim 0.0))))
-      (build-queries (fx+ i 1) nq dim (cdr pr) (vec-set out i (car pr))))))
 
 ;; Canonicalize corpus vectors into `vec f32-vec` for SIMD brute-force oracle (tail-rec).
 (def- corpus-to-f32 ((vecs (vec (vec f64))) (dim i64) (i i64) (n i64) (out (!vec f32-vec))) -> (vec f32-vec)
@@ -121,22 +67,8 @@
       ((res/Err e) (error (vc/vec-err-msg e)))
       ((res/Ok fv) (corpus-to-f32 vecs dim (fx+ i 1) n (vec-set out i fv))))))
 
-;; Select the lower indexed percentile from an ascending list.
-(def- percentile-ns ((xs (list i64)) (pct i64)) -> i64
-  (if (null xs) 0 (nth (fx/ (fx* (fx- (len xs) 1) pct) 100) xs)))
-
-;; Sum a list of i64 values (tail-rec).
-(def- sum-i64 ((xs (list i64)) (acc i64)) -> i64
-  (if (null xs) acc (sum-i64 (cdr xs) (fx+ acc (car xs)))))
-
-;; Compare two VecHit lists for bit-identical PK and f64 distance equality (tail-rec).
-(def- hits-bit-eq-p ((a (list vc/VecHit)) (b (list vc/VecHit))) -> bool
-  (cond
-    ((or (null a) (null b)) (and (null a) (null b)))
-    (t (let ((ha (car a)) (hb (car b)))
-         (and (fx= (vc/vechit-pk ha) (vc/vechit-pk hb))
-              (= (f64->bits (vc/vechit-score ha)) (f64->bits (vc/vechit-score hb)))
-              (hits-bit-eq-p (cdr a) (cdr b)))))))
+;; Sum a list of i64 values.
+(def- sum-i64 ((xs (list i64))) -> i64 (fold-list (lambda ((a i64) (x i64)) -> i64 (fx+ a x)) 0 xs))
 
 ;; True iff pk appears in exact `(ord . dist)` oracle list (where pk = ord + 1; tail-rec).
 (def- oracle-has-pk-p ((truth (list (pair i64 f64))) (pk i64)) -> bool
@@ -152,10 +84,6 @@
     (count-recall (cdr ann) truth
                   (if (oracle-has-pk-p truth (vc/vechit-pk (car ann))) (fx+ acc 1) acc))))
 
-;; Extract PK list from VecHit list (tail-rec).
-(def- hits->pks ((hs (list vc/VecHit)) (acc (list i64))) -> (list i64)
-  (if (null hs) (reverse acc) (hits->pks (cdr hs) (cons (vc/vechit-pk (car hs)) acc))))
-
 ;; Build deterministic synthetic BM25 top-100 PK list for query `qi` (tail-rec).
 (def- mk-bm25-list ((qi i64) (j i64) (n i64) (acc (list i64))) -> (list i64)
   (if (fx>= j 100)
@@ -163,9 +91,10 @@
     (let ((pk (fx+ (fxmod (fx+ (fx* qi 97) (fx* j 31)) n) 1)))
       (mk-bm25-list qi (fx+ j 1) n (cons pk acc)))))
 
-;; Build a 20%-selectivity allowed-PK filter map (PKs divisible by 5; tail-rec).
-(def- mk-filter-20 ((i i64) (n i64) (acc (map i64 bool))) -> (map i64 bool)
-  (if (fx> i n) acc (mk-filter-20 (fx+ i 5) n (put acc i t))))
+;; Build a 20%-selectivity allowed-PK filter map (PKs divisible by 5).
+(def- mk-filter-20 ((n i64)) -> (map i64 bool)
+  (fold-range (lambda ((a (map i64 bool)) (i i64)) -> (map i64 bool)
+                (put a (fx+ 5 (fx* i 5)) t)) (map) 0 (fx/ n 5)))
 
 ;; Mix one 64-bit integer value into a 64-bit FNV-1a state byte-by-byte (little-endian, matching C fnv1a_u64).
 (def- fnv1a-u64-bytes ((h int) (v i64) (b i64)) -> int
@@ -184,22 +113,25 @@
     h
     (hash-oracle-top10 (cdr truth) (fnv1a-u64-bytes h (fx+ (car (car truth)) 1) 0))))
 
-;; Convert 64-bit integer h into 16-char lowercase hex string (tail-rec).
-(def- fmt-u64-hex ((h int) (i i64) (acc str)) -> str
-  (if (fx>= i 16)
-    acc
-    (let* ((nib (mod h 16))
-           (n64 (if (fixnump nib) nib 0)))
-      (fmt-u64-hex (/ h 16) (fx+ i 1) (cat (sub "0123456789abcdef" n64 (fx+ n64 1)) acc)))))
+;; Convert a 64-bit integer into a 16-char lowercase hex string.
+(def- fmt-u64-hex ((h int)) -> str
+  (cdr (fold-range (lambda ((a (pair int str)) (i i64)) -> (pair int str)
+                     (let* ((nib (mod (car a) 16)) (d (if (fixnump nib) nib 0)))
+                       (cons (/ (car a) 16) (cat (sub "0123456789abcdef" d (fx+ d 1)) (cdr a)))))
+                   (cons h "") 0 16)))
 
 ;; Unwrap a vector operation without changing its evaluation or error path.
 (defmacro vector-ok (expr)
   `(match ,expr ((res/Ok value#) value#) ((res/Err err#) (error (vc/vec-err-msg err#)))))
 
-;; Emit both latency percentiles in their original JSON field order.
-(def- latency-fields ((name str) (samples (list i64))) -> str
-  (cat ",\"" name "_p50_ms\":" (fmt-ms (percentile-ns samples 50))
-       ",\"" name "_p99_ms\":" (fmt-ms (percentile-ns samples 99))))
+;; Extract PKs from a VecHit list, on the timed hybrid path, so no closure dispatch falls inside the interval.
+(def- hits->pks ((hs (list vc/VecHit)) (acc (list i64))) -> (list i64)
+  (if (null hs) (reverse acc) (hits->pks (cdr hs) (cons (vc/vechit-pk (car hs)) acc))))
+
+;; Both latency percentiles of a workload, in their original JSON field order.
+(def- latency-pairs ((name str) (xs (list i64))) -> (list (pair str str))
+  (let ((pct (lambda ((p i64)) -> str (fmt-ms (if (null xs) 0 (nth (fx/ (fx* (fx- (len xs) 1) p) 100) xs))))))
+    (list (cons (cat name "_p50_ms") (pct 50)) (cons (cat name "_p99_ms") (pct 99)))))
 
 ;; Time ANN queries on `reop`, check bit-identical parity against `live`, compute Recall@10 and exact oracle hash.
 (def- bench-ann-and-bf ((live vs/AdmvIndex) (reop vs/AdmvIndex) (flat dv/FlatVecIndex)
@@ -207,17 +139,11 @@
                         (ann-lat (list i64)) (bf-lat (list i64)) (rec-hits i64) (all-eq bool) (ohash int))
     -> (values (list i64) (list i64) i64 bool str) !io
   (if (fx>= i nq)
-    (values ann-lat bf-lat rec-hits all-eq (fmt-u64-hex ohash 0 ""))
-    (let* ((q (vec-ref qs i))
-           (qf (vec-ref qf32 i))
-           (h-live (vector-ok (vs/admv-search live q 10 64 nil nil)))
-           (t0 (sys-time-ns))
-           (h-reop (vector-ok (vs/admv-search reop q 10 64 nil nil)))
-           (t1 (sys-time-ns))
-           (t2 (sys-time-ns))
-           (truth (dv/flat-vec-search flat qf 10))
-           (t3 (sys-time-ns))
-           (eq-ok (and all-eq (hits-bit-eq-p h-live h-reop)))
+    (values ann-lat bf-lat rec-hits all-eq (fmt-u64-hex ohash))
+    (let* ((q (vec-ref qs i)) (qf (vec-ref qf32 i)) (h-live (vector-ok (vs/admv-search live q 10 64 nil nil)))
+           (t0 (sys-time-ns)) (h-reop (vector-ok (vs/admv-search reop q 10 64 nil nil))) (t1 (sys-time-ns))
+           (t2 (sys-time-ns)) (truth (dv/flat-vec-search flat qf 10)) (t3 (sys-time-ns))
+           (eq-ok (and all-eq (hits-eq-p h-live h-reop vc/vechit-pk vc/vechit-score)))
            (ov (count-recall h-reop truth 0))
            (nh (hash-oracle-top10 truth ohash)))
       (bench-ann-and-bf live reop flat qs qf32 (fx+ i 1) nq
@@ -230,15 +156,11 @@
     -> (values (list i64) (list i64)) !io
   (if (fx>= i nq)
     (values f-lat r-lat)
-    (let* ((q (vec-ref qs i))
-           (bm25 (mk-bm25-list i 0 n nil))
-           (t0 (sys-time-ns))
-           (_hf (vector-ok (vs/admv-search reop q 10 64 nil flt)))
-           (t1 (sys-time-ns))
+    (let* ((q (vec-ref qs i)) (bm25 (mk-bm25-list i 0 n nil))
+           (t0 (sys-time-ns)) (_hf (vector-ok (vs/admv-search reop q 10 64 nil flt))) (t1 (sys-time-ns))
            (t2 (sys-time-ns))
            (hv (vector-ok (vs/admv-search reop q 100 64 nil nil)))
-           (_hr (vector-ok (vc/vec-hybrid-rrf bm25 (hits->pks hv nil) 10 60.0)))
-           (t3 (sys-time-ns)))
+           (_hr (vector-ok (vc/vec-hybrid-rrf bm25 (hits->pks hv nil) 10 60.0))) (t3 (sys-time-ns)))
       (bench-filt-and-rrf reop qs n flt (fx+ i 1) nq (cons (fx- t1 t0) f-lat) (cons (fx- t3 t2) r-lat)))))
 
 ;; Perform `k` incremental post-reopen inserts into `G-HNSW` delta overlay (tail-rec).
@@ -250,14 +172,10 @@
         ((res/Err e) (error (vc/vec-err-msg e)))
         ((res/Ok idx1) (bench-inc-inserts idx1 (fx+ i 1) k pk-base dim (cdr pr)))))))
 
-;; Warm up HNSW and brute-force query paths before timing (tail-rec).
-(def- warmup-queries ((reop vs/AdmvIndex) (flat dv/FlatVecIndex) (qs (vec (vec f64)))
-                      (qf32 (vec f32-vec)) (i i64) (w i64)) -> i64
-  (if (fx>= i w)
-    0
-    (let* ((_a (vs/admv-search reop (vec-ref qs i) 10 64 nil nil))
-           (_b (dv/flat-vec-search flat (vec-ref qf32 i) 10)))
-      (warmup-queries reop flat qs qf32 (fx+ i 1) w))))
+;; Warm up HNSW and brute-force query paths before timing.
+(def- warmup-queries ((reop vs/AdmvIndex) (flat dv/FlatVecIndex) (qs (vec (vec f64))) (qf32 (vec f32-vec)) (w i64)) -> i64
+  (fold-range (lambda ((a i64) (i i64)) -> i64
+                (vs/admv-search reop (vec-ref qs i) 10 64 nil nil) (dv/flat-vec-search flat (vec-ref qf32 i) 10) 0) 0 0 w))
 
 ;; Build corpus, flat oracle, HNSW index, and ADMH snapshot in an isolated frame so dead build buffers drop before file reopen.
 (def- build-and-write-snap ((n i64) (dim i64) (snap-path str))
@@ -265,16 +183,10 @@
   (bind (pks fvs toks seed1) (build-corpus-f32 0 n dim (fx+ 10007 dim) (f64-vec-make (fx+ dim 2) 0.0)
                                 (vec-make n 0) (vec-make n (f32-vec-make dim 0.0))
                                 (vec-make n (vc/make-vectoken 0 0)))
-    (let* ((flat (dv/flat-vec-build (dv/VecDistIP) dim (i64-vec-make 0 0) fvs))
-           (tb0 (sys-time-ns))
-           (live (vector-ok (vs/admv-index-build-f32 1 1 (vc/MetricCosine) dim 16 100 pks fvs toks)))
-           (tb1 (sys-time-ns))
-           (ts0 (sys-time-ns))
-           (snap (vs/admv-encode live))
-           (ts1 (sys-time-ns))
-           (tr0 (sys-time-ns))
-           (_reop-mem (vector-ok (vs/admv-decode snap)))
-           (tr1 (sys-time-ns)))
+    (let* ((flat (dv/flat-vec-build (dv/VecDistIP) dim (i64-vec-make 0 0) fvs)) (tb0 (sys-time-ns))
+           (live (vector-ok (vs/admv-index-build-f32 1 1 (vc/MetricCosine) dim 16 100 pks fvs toks))) (tb1 (sys-time-ns))
+           (ts0 (sys-time-ns)) (snap (vs/admv-encode live)) (ts1 (sys-time-ns))
+           (tr0 (sys-time-ns)) (_reop-mem (vector-ok (vs/admv-decode snap))) (tr1 (sys-time-ns)))
       (if (not (sh/write-atomic snap-path snap nil))
         (error (cat "bench_w7_vector: failed to write " snap-path))
         (values live flat seed1 (fx- tb1 tb0) (fx- ts1 ts0) (len snap) (fx- tr1 tr0))))))
@@ -285,17 +197,15 @@
     (lambda (wd) -> (pair str str)
       (let ((snap-path (sh/path-join wd (cat "reopen_" (str dim) ".admh"))))
         (bind (live flat seed1 build-ns ser-ns snap-bytes reop-ns) (build-and-write-snap n dim snap-path)
-          (let* ((qs (build-queries 0 nq dim seed1 (vec-make nq (vec-make dim 0.0))))
+          (let* ((qs (cluster-queries nq dim seed1 1))
                  (qf32 (corpus-to-f32 qs dim 0 nq (vec-make nq (f32-vec-make dim 0.0))))
-                 ;; 3b. Disk file reopen: read-file and admv-decode.
-                 (tf0 (sys-time-ns))
-                 (disk-bytes (read-file snap-path))
-                 (reop (vector-ok (vs/admv-decode disk-bytes)))
-                 (tf1 (sys-time-ns))
+                 ;; Disk file reopen: read-file and admv-decode, both inside the interval.
+                 (tf0 (sys-time-ns)) (disk-bytes (read-file snap-path))
+                 (reop (vector-ok (vs/admv-decode disk-bytes))) (tf1 (sys-time-ns))
                  (file-reop-ns (fx- tf1 tf0))
                  (reop-speedup (if (fx> file-reop-ns 0) (f64/ (f64 build-ns) (f64 file-reop-ns)) 0.0))
-                 (flt (mk-filter-20 5 n (map)))
-                 (_wm (warmup-queries reop flat qs qf32 0 (if (fx< nq 5) nq 5))))
+                 (flt (mk-filter-20 n))
+                 (_wm (warmup-queries reop flat qs qf32 (if (fx< nq 5) nq 5))))
             (bind (ann-lat bf-lat rec-hits bit-eq ohash)
                   (bench-ann-and-bf live reop flat qs qf32 0 nq nil nil 0 t 14695981039346656037)
               (if (not bit-eq)
@@ -304,67 +214,37 @@
                   (let* ((ti0 (sys-time-ns))
                          (_inc (bench-inc-inserts reop 0 100 (fx+ n 1) dim (fx+ seed1 999)))
                          (ti1 (sys-time-ns))
-                         (ann (s/sort-i64s ann-lat))
-                         (bf (s/sort-i64s bf-lat))
-                         (filt (s/sort-i64s filt-lat))
-                         (rrf (s/sort-i64s rrf-lat))
-                         (ann-tot (sum-i64 ann 0))
-                         (bf-tot (sum-i64 bf 0))
+                         (ann (s/sort-i64s ann-lat)) (bf (s/sort-i64s bf-lat))
+                         (filt (s/sort-i64s filt-lat)) (rrf (s/sort-i64s rrf-lat))
+                         (ann-tot (sum-i64 ann)) (bf-tot (sum-i64 bf))
                          (ann-qps (if (fx> ann-tot 0) (f64/ (f64* (f64 nq) 1.0e9) (f64 ann-tot)) 0.0))
                          (bf-qps (if (fx> bf-tot 0) (f64/ (f64* (f64 nq) 1.0e9) (f64 bf-tot)) 0.0))
                          (ann-bf-sp (if (fx> ann-tot 0) (f64/ (f64 bf-tot) (f64 ann-tot)) 0.0))
                          (recall (f64/ (f64 rec-hits) (f64 (fx* nq 10))))
                          (bpv (f64/ (f64 snap-bytes) (f64 n)))
                          (hwm (read-vmhwm-kb))
-                         (js (cat "{\"n_vectors\":" (str n)
-                                  ",\"dim\":" (str dim)
-                                  ",\"metric\":\"cosine\""
-                                  ",\"m\":16,\"ef_construction\":100,\"ef_search\":64"
-                                  ",\"n_queries\":" (str nq)
-                                  ",\"hnsw_build_ms\":" (fmt-ms build-ns)
-                                  ",\"admv_serialize_ms\":" (fmt-ms ser-ns)
-                                  ",\"admv_bytes\":" (str snap-bytes)
-                                  ",\"admv_bytes_per_vec\":" (fmt-fixed bpv 100)
-                                  ",\"admv_decode_ms\":" (fmt-ms reop-ns)
-                                  ",\"admv_file_reopen_ms\":" (fmt-ms file-reop-ns)
-                                  ",\"admv_reopen_ms\":" (fmt-ms file-reop-ns)
-                                  ",\"reopen_page_cache\":\"uncontrolled_warm\""
-                                  ",\"reopen_speedup_x\":" (fmt-fixed reop-speedup 100)
-                                  ",\"reopen_bit_identical\":true"
-                                  (latency-fields "ann" ann)
-                                  ",\"ann_qps\":" (fmt-fixed ann-qps 100)
-                                  ",\"recall_at_10\":" (fmt-fixed recall 10000)
-                                  (latency-fields "brute_force" bf)
-                                  ",\"brute_force_qps\":" (fmt-fixed bf-qps 100)
-                                  ",\"ann_vs_bf_speedup_x\":" (fmt-fixed ann-bf-sp 100)
-                                  (latency-fields "filtered_20pct" filt)
-                                  (latency-fields "hybrid_rrf" rrf)
-                                  ",\"incremental_insert_100_ms\":" (fmt-ms (fx- ti1 ti0))
-                                  ",\"oracle_top10_hash\":\"" ohash "\""
-                                  ",\"process_peak_vmhwm_kb\":" (str hwm)
-                                  ",\"peak_vmhwm_kb\":" (str hwm)
-                                  "}")))
+                         (js (cat "{" (json-fields
+                         (append (list (cons "n_vectors" (str n)) (cons "dim" (str dim))
+                                       (cons "metric" "\"cosine\"") (cons "m" "16")
+                                       (cons "ef_construction" "100") (cons "ef_search" "64")
+                                       (cons "n_queries" (str nq)) (cons "hnsw_build_ms" (fmt-ms build-ns))
+                                       (cons "admv_serialize_ms" (fmt-ms ser-ns)) (cons "admv_bytes" (str snap-bytes))
+                                       (cons "admv_bytes_per_vec" (fmt-fixed bpv 100)) (cons "admv_decode_ms" (fmt-ms reop-ns))
+                                       (cons "admv_file_reopen_ms" (fmt-ms file-reop-ns))
+                                       (cons "admv_reopen_ms" (fmt-ms file-reop-ns))
+                                       (cons "reopen_page_cache" "\"uncontrolled_warm\"")
+                                       (cons "reopen_speedup_x" (fmt-fixed reop-speedup 100))
+                                       (cons "reopen_bit_identical" "true"))
+                           (latency-pairs "ann" ann)
+                           (list (cons "ann_qps" (fmt-fixed ann-qps 100)) (cons "recall_at_10" (fmt-fixed recall 10000)))
+                           (latency-pairs "brute_force" bf)
+                           (list (cons "brute_force_qps" (fmt-fixed bf-qps 100))
+                                 (cons "ann_vs_bf_speedup_x" (fmt-fixed ann-bf-sp 100)))
+                           (latency-pairs "filtered_20pct" filt) (latency-pairs "hybrid_rrf" rrf)
+                           (list (cons "incremental_insert_100_ms" (fmt-ms (fx- ti1 ti0)))
+                                 (cons "oracle_top10_hash" (cat "\"" ohash "\""))
+                                 (cons "process_peak_vmhwm_kb" (str hwm)) (cons "peak_vmhwm_kb" (str hwm))))) "}")))
                     (cons js ohash)))))))))))
-
-;; Extract a JSON string value for key `"key":"val"` from a compact single-line JSON object.
-(def- json-str-field ((line str) (key str)) -> str
-  (let* ((pat (cat "\"" key "\":\""))
-         (idx (string-find line pat 0)))
-    (if (fx< idx 0)
-      ""
-      (let* ((s0 (fx+ idx (len pat)))
-             (e0 (string-find line "\"" s0)))
-        (if (fx< e0 0) "" (sub line s0 e0))))))
-
-;; The members of the reference report, in order, as the C program printed them.
-(def- ref-keys () -> (list str)
-  (list "n_vectors" "dim" "metric" "ranking_key" "reopen_page_cache" "n_queries" "sqlite_insert_ms"
-        "sqlite_reopen_load_ms" "query_p50_ms" "query_p99_ms" "query_qps" "top10_hash" "vmhwm_kb"))
-
-;; Top ten hashes of the default scale, recorded from the C program. Both sides generate the corpus, so agreeing
-;; with each other would not show a fault that reached both. "" where no scale is recorded.
-(def- recorded-hashes ((n i64) (nq i64)) -> str
-  (if (and (fx= n 10000) (fx= nq 50)) "772c60865687696c 9c6a5024abf145d3" ""))
 
 ;; Execute the SQLite reference for one dimension and retain its raw JSON.
 (def- sqlite-trial ((bin str) (wd str) (n i64) (dim i64) (nq i64)) -> str (!exec !io)
@@ -388,13 +268,16 @@
                          (ref-strfromd-p root (sh/path-join root "build/alien") wd cc)))
              (progn (print-err "[SKIP] sqlite3_c11_exact: cc cannot link libsqlite3 or strfromd") "null")
              (let* ((bin (build-ref root (sh/path-join root "build/alien") wd cc "w7"))
-                    (j128 (sqlite-trial bin wd n 128 nq))
-                    (j384 (sqlite-trial bin wd n 384 nq))
-                    (h128 (json-str-field j128 "top10_hash"))
-                    (h384 (json-str-field j384 "top10_hash"))
-                    (recorded (recorded-hashes n nq)))
+                    (j128 (sqlite-trial bin wd n 128 nq)) (j384 (sqlite-trial bin wd n 384 nq))
+                    (h128 (json-str-field j128 "top10_hash")) (h384 (json-str-field j384 "top10_hash"))
+                    ;; Top ten hashes of the default scale, recorded from the C program, because both sides
+                    ;; generate the corpus and agreeing alone would not show a fault that reached both.
+                    (recorded (if (and (fx= n 10000) (fx= nq 50)) "772c60865687696c 9c6a5024abf145d3" ""))
+                    (keys (list "n_vectors" "dim" "metric" "ranking_key" "reopen_page_cache" "n_queries"
+                                "sqlite_insert_ms" "sqlite_reopen_load_ms" "query_p50_ms" "query_p99_ms"
+                                "query_qps" "top10_hash" "vmhwm_kb")))
                (cond
-                 ((not (and (json-keys-p j128 (ref-keys)) (json-keys-p j384 (ref-keys))))
+                 ((not (and (json-keys-p j128 keys) (json-keys-p j384 keys)))
                   (error (cat "the W7 reference report changed shape: " j128 " " j384)))
                  ((and (not (equal recorded "")) (not (equal (cat h128 " " h384) recorded)))
                   (error (cat "W7 RECORDED HASH MISMATCH: got " h128 " " h384 ", recorded " recorded)))
@@ -404,42 +287,26 @@
                  (t
                   (cat "{\"compiler_flags\":\"-std=c11 -O3 -march=native\","
                        "\"comparison_note\":\"exact brute-force scan in C11/f64 vs Alien exact brute-force (and Alien HNSW ANN separately)\","
-                       "\"parity_ok\":true,"
-                       "\"dim_128\":" j128 ","
-                       "\"dim_384\":" j384 "}")))))))))))
-
-;; Preflight requested scale `n` against the decoder slab limit for dim=384 (`padded_rw(384) = 392`).
-(def- w7-max-scale-for-384 () -> i64 (fx/ 16777216 392))
+                       "\"parity_ok\":true,\"dim_128\":" j128 ",\"dim_384\":" j384 "}")))))))))))
 
 ;; CLI entrypoint: run W7 benchmark at 128-dim and 384-dim + C11/SQLite3 ref, print JSON, save to `--out-json`.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((args (cdr (sys-argv)))
-         (specs (w7-options))
-         (parsed (cli/parse-args args specs)))
+  (let* ((specs (w7-options)) (parsed (cli/parse-args (cdr (sys-argv)) specs)))
     (if (not (cli/ok-p parsed))
       (progn (print-err (cdr parsed)) 2)
-      (let* ((opts (cdr parsed))
-             (n (get opts "scale"))
-             (nq (get opts "queries"))
-             (out-path (get opts "out-json")))
+      (let* ((opts (cdr parsed)) (n (get opts "scale")) (nq (get opts "queries")) (out-path (get opts "out-json")))
         (cond
           ((get opts "help")
            (progn (print (cli/format-usage "bench_w7_vector.aln" "AlienDB Mobile W7 Vector & Hybrid RRF Benchmark" specs)) 0))
-          ((or (fx< n 10) (fx> n (w7-max-scale-for-384)))
-           (progn (print-err (cat "bench_w7_vector: --scale must be in [10, " (str (w7-max-scale-for-384)) "] for dim=384")) 2))
+          ((or (fx< n 10) (fx> n (fx/ 16777216 392)))
+           (progn (print-err (cat "bench_w7_vector: --scale must be in [10, " (str (fx/ 16777216 392)) "] for dim=384")) 2))
           (t
            (check-ref-host)
-           (let* ((p128 (run-one-dim n 128 nq))
-                  (p384 (run-one-dim n 384 nq))
+           (let* ((p128 (run-one-dim n 128 nq)) (p384 (run-one-dim n 384 nq))
                   (ref-json (run-sqlite-c11-ref n nq (cdr p128) (cdr p384)))
-                  (doc (cat "{\n"
-                            "  \"suite\": \"alien-db-mobile-w7-vector-and-hybrid-rrf\",\n"
-                            "  \"format\": \"ADMH-v1\",\n"
-                            "  \"dim_128\": " (car p128) ",\n"
-                            "  \"dim_384\": " (car p384) ",\n"
-                            "  \"sqlite3_c11_exact\": " ref-json ",\n"
-                            "  \"sqlite_vec\": null\n"
-                            "}\n")))
+                  (doc (cat "{\n  \"suite\": \"alien-db-mobile-w7-vector-and-hybrid-rrf\",\n  \"format\": \"ADMH-v1\",\n"
+                            "  \"dim_128\": " (car p128) ",\n  \"dim_384\": " (car p384) ",\n"
+                            "  \"sqlite3_c11_exact\": " ref-json ",\n  \"sqlite_vec\": null\n}\n")))
              (if (and (not (equal out-path "")) (not (sh/write-atomic out-path doc nil)))
                (progn (print-err (cat "bench_w7_vector: failed to write " out-path)) 1)
                (progn (print (s/rstrip-nl doc)) 0)))))))))

@@ -1,12 +1,14 @@
 ;;; bench/db_mobile/dbm_bench_kit.aln -- Shared helpers for the AlienDB Mobile benchmark runners:
-;;; checkout-root discovery, f64 sample statistics, fail-loud argv execution, and the argv chain
-;;; that builds the shared native ADM host-codec and Alien-S leaf objects.
+;;; checkout-root discovery, folds and sample statistics, report formatting, the deterministic cluster corpus,
+;;; fail-loud argv execution, and the argv chain that builds the shared native ADM host-codec and Alien-S leaves.
 
 (module dbm_bench_kit
   (import sh :as sh)
   (import str :as s)
-  (export find-root-with script-root median-f64 must-exec-argv must-exec-all
-          adm-leaf-argvs exec-chain)
+  (import sjson :as j)
+  (export find-root-with script-root median-f64 median-fields fold-list fold-range fail-nil json-str-field
+          read-vmhwm-kb fmt-ms fmt-fixed bench-lcg cluster-lane cluster-vec cluster-queries bool-map json-fields hits-eq-p
+          must-exec-argv must-exec-all adm-leaf-argvs exec-chain)
 
   ;; Climb from dir toward / and return the first ancestor containing marker, or nil.
   (def find-root-with ((dir (? str)) (marker str)) -> (? str) !fs-ro
@@ -30,6 +32,94 @@
   ;; O(n log n) stable merge sort; sorting the reversed list keeps tied samples in latest-first order.
   (def median-f64 ((xs (list f64))) -> f64
     (nth-f64 (s/sort-f64s (reverse xs)) (fx/ (len xs) 2)))
+
+  ;; Fold a list or a half-open index range from the left, in order, so effectful steps keep their sequence.
+  (def (fold-list a b !e) ((f (fn (a b) a !e)) (acc a) (xs (list b))) -> a !e
+    (if (null xs) acc (fold-list f (f acc (car xs)) (cdr xs))))
+  (def (fold-range a !e) ((f (fn (a i64) a !e)) (acc a) (i i64) (n i64)) -> a !e
+    (if (fx>= i n) acc (fold-range f (f acc i) (fx+ i 1) n)))
+
+  ;; Print a failure to stderr and yield nil, at whatever type the caller returns on failure.
+  (defmacro fail-nil (msg) `(progn (print-err ,msg) nil))
+
+  ;; Add trial medians for keys to out. Optional keys absent from the first trial stay absent, and a required key
+  ;; that a trial lacks contributes the JSON accessor's zero, exactly as the runners' own loops did.
+  (def median-fields ((ms (list any)) (keys (list str)) (optional bool) (integral bool) (out (map str any)))
+      -> (map str any)
+    (fold-list (lambda ((acc (map str any)) (key str)) -> (map str any)
+                 (if (and optional (not (has (car ms) key)))
+                   acc
+                   (let ((m (median-f64 (reverse (fold-list (lambda ((xs (list f64)) (t any)) -> (list f64)
+                                                              (cons (j/jget-f64 t key 0.0) xs)) nil ms)))))
+                     (put acc key (if integral (f64->int m) m)))))
+               out keys))
+
+  ;; String value of "key":"val" in a compact JSON object, or "" where the member is not there.
+  (def json-str-field ((line str) (key str)) -> str
+    (let* ((pat (cat "\"" key "\":\"")) (idx (string-find line pat 0)))
+      (if (fx< idx 0)
+        ""
+        (let* ((s0 (fx+ idx (len pat))) (e0 (string-find line "\"" s0)))
+          (if (fx< e0 0) "" (sub line s0 e0))))))
+
+  ;; Peak resident set in KiB from the VmHWM line of /proc/self/status, or 0 where there is none.
+  (def read-vmhwm-kb () -> i64 (!fs-ro !try)
+    (fold-list (lambda ((acc i64) (line str)) -> i64
+                 (if (or (fx> acc 0) (not (s/starts-with line "VmHWM:")))
+                   acc
+                   (let* ((rest (s/trim (sub line 6 (len line)))) (sp (s/index-of rest " "))
+                          (v (s/parse-int-strict (if (fx>= sp 0) (sub rest 0 sp) rest))))
+                     (if (or (null v) (fx< v 0)) 0 v))))
+               0 (s/split-lines (sh/read-file-or "/proc/self/status" ""))))
+
+  ;; Format scaled nonnegative magnitudes, padding the fractional digits to the scale's width.
+  (def- fmt-scaled ((units i64) (scale i64)) -> str
+    (let ((digits (str (fxmod units scale))))
+      (cat (str (fx/ units scale)) "." (s/repeat "0" (fx- (fx- (len (str scale)) 1) (len digits))) digits)))
+  (def fmt-ms ((ns i64)) -> str (fmt-scaled (fx/ ns 1000) 1000))
+  (def fmt-fixed ((x f64) (scale i64)) -> str
+    (let* ((neg (f64< x 0.0))
+           (ax (if neg (f64- 0.0 x) x))
+           (units (f64->int (f64+ (f64* ax (f64 scale)) 0.5))))
+      (if (and neg (fx> units 0)) (cat "-" (fmt-scaled units scale)) (fmt-scaled units scale))))
+
+  ;; JSON object of boolean gates, and the comma-joined members of a compact JSON object, both in table order.
+  (def bool-map ((gates (list (pair str bool)))) -> (map str any)
+    (fold-list (lambda ((acc (map str any)) (g (pair str bool))) -> (map str any)
+                 (put acc (car g) (j/json-bool (cdr g)))) (map) gates))
+  (def json-fields ((fields (list (pair str str)))) -> str
+    (fold-list (lambda ((acc str) (f (pair str str))) -> str
+                 (cat acc (if (equal acc "") "" ",") "\"" (car f) "\":" (cdr f))) "" fields))
+
+  ;; Deterministic 30-bit LCG step of the cluster corpus, which the C references repeat lane for lane.
+  (def bench-lcg ((st i64)) -> i64 (fxand (fx+ (fx* st 1103515245) 12345) 1073741823))
+
+  ;; Add a cluster-specific boost to the deterministic noise, in every vector layout the runners use.
+  (defmacro cluster-lane (i cid seed)
+    `(f64+ (if (fx= (fxmod ,i 16) (fxmod ,cid 16)) 2.5 0.0) (f64- (f64/ (f64 (fxmod ,seed 2001)) 1000.0) 1.0)))
+
+  ;; One boxed cluster vector of dim lanes and the generator state after it.
+  (def cluster-vec ((dim i64) (cid i64) (seed i64)) -> (pair (vec f64) i64)
+    (fill-cluster 0 dim cid seed (vec-make dim 0.0)))
+  (def- fill-cluster ((i i64) (dim i64) (cid i64) (seed i64) (out (!vec f64))) -> (pair (vec f64) i64)
+    (if (fx>= i dim)
+      (cons out seed)
+      (let ((s1 (bench-lcg seed))) (fill-cluster (fx+ i 1) dim cid s1 (vec-set out i (cluster-lane i cid s1))))))
+
+  ;; nq query vectors whose clusters advance by stride, drawn in order from seed.
+  (def cluster-queries ((nq i64) (dim i64) (seed i64) (stride i64)) -> (vec (vec f64))
+    (fill-queries 0 nq dim seed stride (vec-make nq (vec-make dim 0.0))))
+  (def- fill-queries ((i i64) (nq i64) (dim i64) (seed i64) (stride i64) (out (!vec (vec f64)))) -> (vec (vec f64))
+    (if (fx>= i nq)
+      out
+      (let ((pr (cluster-vec dim (fxmod (fx* i stride) 64) seed)))
+        (fill-queries (fx+ i 1) nq dim (cdr pr) stride (vec-set out i (car pr))))))
+
+  ;; Whether two ordered hit lists agree on every key and on the exact score bits.
+  (def (hits-eq-p a) ((xs (list a)) (ys (list a)) (pk (fn (a) i64)) (score (fn (a) f64))) -> bool
+    (cond ((or (null xs) (null ys)) (and (null xs) (null ys)))
+          (t (and (fx= (pk (car xs)) (pk (car ys))) (= (f64->bits (score (car xs))) (f64->bits (score (car ys))))
+                  (hits-eq-p (cdr xs) (cdr ys) pk score)))))
 
   ;; Execute one argv command directly (no shell interpolation), returning trimmed stdout or failing loudly.
   (def must-exec-argv ((argv (list str))) -> str (!exec !io)
