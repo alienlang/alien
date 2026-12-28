@@ -995,6 +995,75 @@
     (th/append-failure "Wave 13 span resolution for dotted, escaped and climbing paths" (wave13-resolve?))
     (th/append-failure "Wave 13 normalization of long spans and short labels" (wave13-normalize?))))
 
+;; Value of an ASCII hexadecimal digit, or -1.
+(def- wave14-hex ((b i64)) -> i64
+  (let ((c (fxor b 32))) (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48)) ((and (fx>= c 97) (fx<= c 102)) (fx- c 87)) (t -1))))
+
+;; Byte-at-a-time reference decoder: nil on a control byte, a malformed or cut-off escape, or %00.
+(def- wave14-decode ((s str) (i i64) (out !strbuf)) -> (? str)
+  (if (fx= i (len s)) (strbuf-to-str out)
+    (let* ((b (byte s i)) (pct (fx= b 37)) (whole (and pct (fx< (fx+ i 2) (len s))))
+           (x (if whole (wave14-hex (byte s (fx+ i 1))) -1)) (y (if whole (wave14-hex (byte s (fx+ i 2))) -1))
+           (v (cond ((not pct) (if (or (fx< b 32) (fx= b 127)) 0 b)) ((or (fx< x 0) (fx< y 0)) 0) (t (fx+ (fx* x 16) y)))))
+      (if (fx= v 0) nil (wave14-decode s (fx+ i (if pct 3 1)) (strbuf-push-byte! out v))))))
+
+;; uri-decode-component must agree with the reference on both the text and the exact error.
+(def- wave14-same? ((s str)) -> bool
+  (let ((want (wave14-decode s 0 (strbuf-new 64))))
+    (match (u/uri-decode-component s)
+      ((r/Ok got) (if want (equal got want) nil))
+      ((r/Err e) (and (null want) (equal e "uri: invalid percent-encoded component"))))))
+
+;; Alternate runs of lits literals and escs escapes; every byte differs from its neighbours, so a lost or swapped byte shows.
+(def- wave14-runs ((n i64) (lits i64) (escs i64) (i i64) (out !strbuf)) -> str
+  (if (fx= i n) (strbuf-to-str out)
+    (wave14-runs n lits escs (fx+ i 1)
+      (if (fx< (fxmod i (fx+ lits escs)) lits) (strbuf-push-byte! out (fx+ 97 (fxmod i 26)))
+        (strbuf-push-str! out (at #("%41" "%c3" "%A9" "%2f" "%7F" "%0a" "%E3") (fxmod i 7)))))))
+
+;; Compare every prefix and suffix of s, which cuts escapes and literal runs at every window offset.
+(def- wave14-cuts? ((s str) (k i64)) -> bool
+  (or (fx> k (len s)) (and (wave14-same? (sub s 0 k)) (wave14-same? (sub s k (len s))) (wave14-cuts? s (fx+ k 1)))))
+
+;; Literal runs of 0 to 17 bytes between 1 to 3 escapes.
+(def- wave14-shapes? ((lits i64) (escs i64)) -> bool
+  (cond ((fx= lits 18) t) ((fx= escs 4) (wave14-shapes? (fx+ lits 1) 1))
+        (t (and (wave14-cuts? (wave14-runs (fx+ 12 (fx* 2 lits)) lits escs 0 (strbuf-new 128)) 0) (wave14-shapes? lits (fx+ escs 1))))))
+
+;; Every byte value as a literal and as either digit of an escape, at each offset of strings shorter and longer than one window.
+(def- wave14-bytes? ((b i64) (off i64)) -> bool
+  (cond ((fx= b 256) t) ((fx= off 18) (wave14-bytes? (fx+ b 1) 0))
+        (t (let ((p (w7p-pad off 97 (strbuf-new 20))) (x (bytes-byte b)))
+             (and (wave14-same? (cat p x)) (wave14-same? (cat p x "bc")) (wave14-same? (cat p x "bcdefghi%41")) (wave14-same? (cat "%41" p x "b"))
+               (wave14-same? (cat p "%" x "4")) (wave14-same? (cat p "%4" x)) (wave14-same? (cat p "%" x "0bcdefgh")) (wave14-same? (cat p "%0" x "bcdefgh"))
+               (wave14-bytes? b (fx+ off 1)))))))
+
+;; Escapes in query fields, reserved template values and hosts share one digit check; every byte value as either digit.
+(def- wave14-digits? ((b i64)) -> bool
+  (or (fx= b 256)
+    (let* ((x (bytes-byte b)) (hi (cat "%" x "4")) (lo (cat "%4" x)) (ok (fx>= (wave14-hex b) 0)) (sep (or (fx= b 38) (fx= b 43))))
+      (and (or sep (eq (r/ok-p (u/uri-query-parse (cat "k=" hi) 'form)) ok)) (or sep (eq (r/ok-p (u/uri-query-parse (cat "k=" lo) 'form)) ok))
+        (or (not ok) (and (text? (expand "{+x}" (map "x" hi)) hi) (text? (expand "{+x}" (map "x" lo)) lo)))
+        (or ok (fx= b 0) (match (expand "{+x}" (map "x" lo)) ((r/Ok got) (string-eq-at got 0 "%254")) ((r/Err _) nil)))
+        (or ok (fx= b 0) (match (expand "{+x}" (map "x" hi)) ((r/Ok got) (string-eq-at got 0 "%25")) ((r/Err _) nil)))
+        (or ok (fx= b 47) (err? (u/uri-parse (cat "http://a.%4" x "b/"))))
+        (wave14-digits? (fx+ b 1))))))
+
+;; Hosts decode their escapes before the numeric-label check, including escaped spellings of a valid IPv4 address.
+(def- wave14-hosts? () -> bool
+  (and (err? (u/uri-parse "http://127.0.0.%31/")) (err? (u/uri-parse "http://%31")) (err? (u/uri-parse "http://a.%30%78f/")) (err? (u/uri-normalize "http://1%2E2.3.4/"))
+    (err? (u/uri-resolve "http://e.org/" "//long-registered-name.1%32")) (err? (u/uri-parse "http://a.%7")) (err? (u/uri-parse "http://a.%00b/"))
+    (text? (u/uri-normalize "http://ex%61mple.t%65st/") "http://example.test/") (text? (u/uri-normalize "http://1%2E2.3.4x/") "http://1.2.3.4x/")
+    (text? (u/uri-resolve "http://e.org/a/b" "//%c3%a9.test/x") "http://%c3%a9.test/x") (r/ok-p (u/uri-parse "http://long-registered-name.example.%61/"))))
+
+;; Collect labeled failures for the windowed percent decoder.
+(def- wave14-tests ((failures (list str))) -> (list str)
+  (->> failures
+    (th/append-failure "Wave 14 percent decoder matches a byte-wise reference on every run length and cut" (wave14-shapes? 0 1))
+    (th/append-failure "Wave 14 percent decoder byte table at every window offset" (wave14-bytes? 0 0))
+    (th/append-failure "Wave 14 escape digits in queries, templates and hosts" (wave14-digits? 0))
+    (th/append-failure "Wave 14 escaped hosts" (wave14-hosts?))))
+
 ;; One marker only when every regression check passed.
 (def main () -> str
   (let ((failures (->> (tests)
@@ -1010,5 +1079,6 @@
                     (th/append-failure "Wasm32 --wasm-no-tail-call stack safety" (wasm-stack-uri))
                     (th/append-failure "RFC 3492 leading-delimiter Punycode decoding" (punycode-leading-delimiter-tests))
                     (th/append-failure "Wave-7P carry-free SWAR, zero-sentinel template, and IDNA fast-path regressions" (wave7p-swar-template-idna-tests))
-                    wave13-tests)))
+                    wave13-tests
+                    wave14-tests)))
     (if (null failures) "URI_REGRESS_OK" (cat "URI REGRESS FAIL: " (format-sexp (reverse failures))))))

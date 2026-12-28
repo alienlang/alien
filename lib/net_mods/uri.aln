@@ -56,11 +56,12 @@
     `(let* ((pe--b ,b) (pe--d "0123456789ABCDEF")
             (pe--x (byte pe--d (fxshr pe--b 4))) (pe--y (byte pe--d (fxand pe--b 15))))
        (strbuf-push-u16! (strbuf-push-byte! ,out 37) (fxor pe--x (fxshl pe--y 8)))))
-  ;; Read an escape only when both hexadecimal digits are inside the component.
+  ;; Read an escape only when both hexadecimal digits are inside the component. Digits map to 48..63 and other bytes to 47, so
+  ;; the AND of both entries is under 48 unless both are digits.
   (def- escaped ((s str) (i i64) (end i64)) -> i64
     (if (fx>= (fx+ i 2) end) -1
-      (let ((a (hex-val! (byte s (fx+ i 1)))) (b (hex-val! (byte s (fx+ i 2)))))
-        (if (fx< (fxor a b) 0) -1 (fxor (fxshl a 4) b)))))
+      (let* ((tb (hex-lut-str!)) (a (byte tb (byte s (fx+ i 1)))) (b (byte tb (byte s (fx+ i 2)))))
+        (if (fx< (fxand a b) 48) -1 (fx- (fx+ (fxshl a 4) b) 816)))))
   ;; Search a bounded component span without constructing a substring; absent separators land at end.
   (def- until ((s str) (b i64) (i i64) (end i64)) -> i64 (if (fx>= i end) end (let ((j (bytes-find-byte-in s i end b))) (if (fx< j 0) end j))))
   ;; Avoid allocating for an entire unchanged input span.
@@ -97,10 +98,9 @@
               (let ((__m (short-bad ,s __i __h)))
                 (if (fx= __m 0) (values t (fxand ,st 15) __h __h) (scan-rel-loop ,s ,rlo __i __h ,st __m))))
              (t (scan-rel-loop ,s ,rlo (fx- __i 8) __h ,st 0)))))
-  ;; First stop mask at i for a whole string s[0..hi), 4 <= hi < 8, from two overlapping 4-byte loads.
+  ;; First stop mask at i for a span s[0..hi), 4 <= hi < 8. The NUL below its bytes is flagged but shifted out.
   (def- short-bad ((s str) (i i64) (hi i64)) -> i64
-    (let ((w (u64-or (bytes-u32-at s 0) (u64-shl (bytes-u32-at s (fx- hi 4)) (fxshl (fx- hi 4) 3)))))
-      (fxshr (fxand (u64->byte! (u64-shr (swar8-uri-bad w 0) 7)) (fx- (fxshl 1 (fxshl hi 3)) 1)) (fxshl i 3))))
+    (fxshr (u64->byte! (u64-shr (swar8-uri-bad (u64-shl (last7 s hi 0 0) 8) 0) 7)) (fxshl (fx- (fx+ i 8) hi) 3)))
   ;; Bitwise-AND of 8 L1D-cached 256B table bytes at s[i..i+7] (highest index first for single-check BCE).
   (defmacro lut8-and! (tb s i)
     `(fxand (fxand (fxand (byte ,tb (byte ,s (fx+ ,i 7))) (byte ,tb (byte ,s (fx+ ,i 6)))) (fxand (byte ,tb (byte ,s (fx+ ,i 5))) (byte ,tb (byte ,s (fx+ ,i 4)))))
@@ -340,14 +340,12 @@
           (and (fx>= (fx- hi lo) 2) (fx= (byte s lo) 48) (fx= (lower (byte s (fx+ lo 1))) 120)
             (hexadecimal? s (fx+ lo 2) hi))
           (and (fx< (bytes-find-non-ascii s lo) hi) (mapped-number? s lo hi nil))))))
-  ;; Decode every escape before numeric-host checking because WHATWG percent-decodes hosts and maps UTS46 digits.
-  (def- host-safe? ((host str)) -> bool
-    (let ((decoded (if (fx< (bytes-find-byte host 0 37) 0) host (or (pct-read host 0 (len host)) ""))))
-      (or (not (numeric-host? decoded)) (and (equal host decoded) (fx<= (len host) 15) (quad-scan host 0 (len host) 4 0 0)))))
-  ;; Validate a reg-name span, decoding it only when it holds an escape.
+  ;; Validate a reg-name span. Escapes are decoded before the numeric-host check because WHATWG percent-decodes hosts and maps UTS46
+  ;; digits; an escaped spelling of an IPv4 address is not the address itself, so any numeric final label is ambiguous there.
   (def- reg-host? ((s str) (lo i64) (hi i64)) -> bool
     (let ((j (reg-end! s lo hi)))
-      (if (fx= j hi) (ascii-host-safe? s lo hi) (and (scan-reg-at s j hi) (host-safe? (span s lo hi))))))
+      (if (fx= j hi) (ascii-host-safe? s lo hi)
+        (and (scan-reg-at s j hi) (not (numeric-host? (let* ((h (span s lo hi)) (n (len h))) (or (pct-copy h 0 (last7 h n 0 0) (strbuf-new n)) ""))))))))
   ;; Read the authority at its original offsets; any stray delimiter fails component or port grammar.
   (def- authority ((s str) (lo i64) (hi i64) (scheme (? str)) (path str) (query (? str)) (fragment (? str)))
     -> (res/Result Uri str)
@@ -1203,44 +1201,49 @@
                           ((out !strbuf) (enc-write-tail! s j end 1 0 (strbuf-push-slice! out s 0 j))))
                      (if (fx= (strbuf-len out) 0) (bad "invalid component or output exceeds 65536 bytes")
                        (res/Ok (strbuf-to-str out))))))))))))
-  ;; 3-constant carry-free 8B u64 SWAR mask flagging control bytes (<32 or 127) via ((w & 0x7f)+1)&0x7f < 33.
-  (defmacro swar8-ctrl-bad (w)
-    `(let* ((__cw ,w) (__c7 9187201950435737471) (__cx (u64-and (u64+ (u64-and __cw __c7) 72340172838076673) __c7)))
-       (u64-and (u64-not (u64-or (u64+ __cx 6872316419617283935) __cw)) (u64-not __c7))))
-  ;; 8B + 1B 3-constant carry-free SWAR validator rejecting control bytes (<32 or 127) in s[i..end).
-  (def- no-ctrl-swar? ((s str) (i i64) (end i64)) -> bool
-    (cond ((fx<= (fx+ i 8) end) (and (u64= (swar8-ctrl-bad (bytes-u64-at s i)) 0) (no-ctrl-swar? s (fx+ i 8) end)))
-          ((fx>= i end) t) (t (let ((b (byte s i))) (and (fx>= b 32) (not (fx= b 127)) (no-ctrl-swar? s (fx+ i 1) end))))))
-  ;; Frameless 1-byte control/% scanner over short prefix s[i..lim) before AVX2 bytes-find-byte-in.
-  (def- pct-probe-1 ((s str) (i i64) (lim i64)) -> i64
-    (if (fx>= i lim) lim (let ((b (byte s i))) (cond ((fx= b 37) i) ((or (fx< b 32) (fx= b 127)) -1) (t (pct-probe-1 s (fx+ i 1) lim))))))
-  ;; AVX2 '%' search + 8B carry-free SWAR control check for non-form percent-decoding over s[i..end).
-  (def- pct-special-tail ((s str) (i i64) (end i64)) -> i64
-    (if (fx>= i end) end (let* ((p (bytes-find-byte-in s i end 37)) (stop (if (fx< p 0) end p))) (if (no-ctrl-swar? s i stop) stop -1))))
-  ;; Decode one '%' escape, fast-chaining consecutive escapes and probing 8B gaps inline before AVX2 pct-special-tail.
-  (def- pct-copy ((s str) (i i64) (end i64) (out !strbuf)) -> (? str)
-    (let ((v (escaped s i end)) (next (fx+ i 3)))
-      (if (fx<= v 0) nil
-        (let (((out !strbuf) (strbuf-push-byte! out v)))
-          (if (fx= next end) (strbuf-to-str out)
-            (let ((b1 (byte s next)))
-              (cond
-                ((fx= b1 37) (pct-copy s next end out)) ((or (fx< b1 32) (fx= b1 127)) nil)
-                (t (let* ((n1 (fx+ next 1)) (lim (if (fx<= (fx+ n1 8) end) (fx+ n1 8) end)) (q (pct-probe-1 s n1 lim))
-                          (stop (cond ((fx< q 0) -1) ((or (fx< q lim) (fx= lim end)) q) (t (pct-special-tail s lim end)))))
-                     (if (fx< stop 0) nil
-                       (let (((out !strbuf) (if (fx= (fx+ next 1) stop) (strbuf-push-byte! out b1) (strbuf-push-slice! out s next stop))))
-                         (if (fx= stop end) (strbuf-to-str out) (pct-copy s stop end out)))))))))))))
-  ;; Decode a bounded non-form span, returning the original span zero-copy when escape-free.
-  (def- pct-read ((s str) (start i64) (end i64)) -> (? str)
-    (let ((i (pct-special-tail s start end)))
-      (cond ((fx< i 0) nil) ((fx= i end) (span s start end))
-            (t (pct-copy s i end (if (fx< start i) (strbuf-push-slice! (strbuf-new (fx- end start)) s start i) (strbuf-new (fx- end start))))))))
-  ;; Decode percent triplets exactly once and reject raw controls or decoded NUL.
+  ;; 8B carry-free u64 SWAR mask flagging '%' and control bytes (<32 or 127), exact for every byte.
+  (defmacro swar8-pct-bad (w)
+    `(let* ((__cw ,w) (__c7 9187201950435737471) (__lo (u64-and __cw __c7)))
+       (u64-not (u64-or (u64-or (u64-and (u64+ (u64-and (u64+ __lo 72340172838076673) __c7) 6872316419617283935)
+                                         (u64+ (u64-xor __lo 2676586395008836901) __c7)) __cw) __c7))))
+  ;; Number of clean bytes before the first flagged one in a nonzero swar8-pct-bad mask. A multiply rather than i64-ctz, which a
+  ;; program may redefine at top level; jsonschema decodes references under such a definition.
+  (defmacro clean-bytes! (bad) `(u64->byte! (u64-shr (u64* (u64-shr (u64-and (u64- ,bad 1) (u64-not ,bad)) 7) 283686952306184) 56)))
+  ;; The last 7 bytes of s[0..n) as a little-endian integer, with NULs below a shorter span; j and w fold a span under 4 bytes.
+  (def- last7 ((s str) (n i64) (j i64) (w i64)) -> i64
+    (cond ((fx>= n 8) (u64->byte! (u64-shr (bytes-u64-at s (fx- n 8)) 8)))
+          ((fx>= n 4) (fxor (fxshl (bytes-u32-at s 0) (fxshl (fx- 7 n) 3)) (fxshl (bytes-u32-at s (fx- n 4)) 24)))
+          ((fx>= j n) w) (t (last7 s n (fx+ j 1) (fxor (fxshr w 8) (fxshl (byte s j) 48))))))
+  ;; The 8 bytes of s at i <= n = (len s) as a little-endian word, taken from q = (last7 s n 0 0) when fewer remain. NULs follow the last
+  ;; byte of s; they flag as control bytes and are not hex digits, so a scan stops at n and a cut-off escape fails without a tail loop.
+  (defmacro pct-window! (s i n q)
+    `(let ((__d (fx- (fx+ ,i 7) ,n))) (if (fx< __d 0) (bytes-u64-at ,s ,i) (u64-shr ,q (fxshl __d 3)))))
+  ;; Offset of the first '%' or control byte in s from i on, or (len s).
+  (def- pct-stop ((s str) (i i64) (q i64)) -> i64
+    (let* ((n (len s)) (bad (swar8-pct-bad (pct-window! s i n q)))) (if (u64= bad 0) (pct-stop s (fx+ i 8) q) (fx+ i (clean-bytes! bad)))))
+  ;; @opt-hot Decode s from i on into out a window at a time: one escape or one literal; 4 or more literals are one slice copy.
+  ;; Branches pick the short steps, so the next load does not wait for a computed offset.
+  (def- pct-copy ((s str) (i i64) (q i64) (out !strbuf)) -> (? str)
+    (let ((n (len s)))
+      (if (fx>= i n) (strbuf-to-str out)
+        (let* ((w (pct-window! s i n q)) (b (u64->byte! (u64-and w 255))))
+          (if (fx= b 37)
+            (let* ((tb (hex-lut-str!)) (h (byte tb (u64-byte! w 8))) (l (byte tb (u64-byte! w 16))) (v (fx- (fx+ (fxshl h 4) l) 816)))
+              (if (or (fx< (fxand h l) 48) (fx= v 0)) nil (pct-copy s (fx+ i 3) q (strbuf-push-byte! out v))))
+            (let ((bad (swar8-pct-bad w)))
+              (cond ((u64= (u64-and bad 2155905152) 0)
+                     (let ((e (if (u64= bad 0) (pct-stop s (fx+ i 8) q) (fx+ i (clean-bytes! bad))))) (pct-copy s e q (strbuf-push-slice! out s i e))))
+                    ((u64= (u64-and bad 128) 0) (pct-copy s (fx+ i 1) q (strbuf-push-byte! out b)))
+                    (t nil))))))))
+  ;; Decode percent triplets exactly once and reject raw controls or decoded NUL. A string that starts with '%' needs no scan, and
+  ;; decoding again from 0 beats a slice copy of 1 byte; a branch rather than a selected offset keeps its first load early.
   (def (uri-decode-component a) ((raw a)) -> (res/Result str str)
     (let ((x (erase-any! raw)))
       (if (and (stringp x) (fx<= (len x) 65536))
-        (let ((s (pct-read x 0 (len x)))) (if s (res/Ok s) (bad "invalid percent-encoded component")))
+        (let* ((n (len x)) (q (last7 x n 0 0)) (i (if (and (fx> n 0) (fx= (byte x 0) 37)) 0 (pct-stop x 0 q))))
+          (if (fx= i n) (res/Ok x)
+            (match (let (((out !strbuf) (strbuf-new n))) (if (fx< i 2) (pct-copy x 0 q out) (pct-copy x i q (strbuf-push-slice! out x 0 i))))
+              (nil (bad "invalid percent-encoded component")) (s (res/Ok s)))))
         (bad "expected an encoded component of at most 65536 bytes"))))
   ;; Frameless 1-byte 0-BCE leaf scan for a valid literal query key/value run under q-lut-str! mask.
   (def- q-scan-1 ((s str) (i i64) (end i64) (mask i64)) -> i64 (if (or (fx>= i end) (fx= (fxand (q-lut! (byte s i)) mask) 0)) i (q-scan-1 s (fx+ i 1) end mask)))
