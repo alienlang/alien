@@ -983,7 +983,7 @@
 
 ;; Check Wave 2 multi-architecture pack + E2E parity + real BPE tokenize (incl. Llama 3 ignore_merges)
 ;; + F16 vs Q8_0 KV pair + mixed-QKV activation quantization + live bias/QK-norm numerical oracles.
-(def- test-w2-multi-arch ((dir str) (hbin str) (rt-bin str) (llama-gpath str) (llama-p0 str)) -> i64 (!io !fs !fs-ro !exec)
+(def- test-w2-multi-arch ((dir str) (hbin str) (rt-bin str) (llama-gpath str) (llama-p0 str) (dec-a str)) -> i64 (!io !fs !fs-ro !exec)
   (let* (;; 1) Llama 3.2 Layout 2 (R=8, C=8) parity against Layout 0
          (p2-ll (cat dir "/llama3_l2.ampk"))
          (r-l2 (pio/pack-gguf-file-ex llama-gpath p2-ll 2 1 8 2 80))
@@ -1020,12 +1020,12 @@
          ;; 6) Mixed Q/K/V activation representations (Q=Q4_K, K=Q4_K, V=Q8_0): Layout 0 == Layout 1/3 bit-exact!
          (f-a5 (check-arch-e2e dir hbin rt-bin 5 "Mixed-QKV (Q4_K+Q8_0) L0 == L1/3" 1 1 " jeho<|eot_id|>" "266,268"))
          ;; 7) Live sensitivity oracles (bias & Q/K-norm) + strict decode-only open_ok=1 tok_rc=4 check
-         (f-sens (test-live-oracles-and-deconly dir hbin rt-bin)))
+         (f-sens (test-live-oracles-and-deconly dir hbin rt-bin dec-a)))
     (fx+ (fx+ f-l2 f-a1) (fx+ (fx+ f-a2 f-kv) (fx+ (fx+ f-a3 f-a4) (fx+ f-a5 f-sens))))))
 
 ;; Verify Qwen2.5 attn_k.bias & Qwen3 attn_q_norm actually change logits (not dropped), and decode-only
 ;; multi-byte vocab opens cleanly (open_ok=1) and returns exact AMPK_ERR_UNSUPPORTED (tok_rc=4).
-(def- test-live-oracles-and-deconly ((dir str) (hbin str) (rt-bin str)) -> i64 (!io !fs !fs-ro !exec)
+(def- test-live-oracles-and-deconly ((dir str) (hbin str) (rt-bin str) (dec-a str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((q2-p (cat dir "/arch_2_m0.ampk"))
          (q2-pg (cat dir "/q2_pert.gguf")) (q2-pa (cat dir "/q2_pert.ampk"))
          (_1 (write-file q2-pg (build-w2-arch-gguf 2 t)))
@@ -1050,7 +1050,6 @@
          (ok-ud (and (fx= (at q3-t0 0) 0) (fx= (at q3-t1 0) 0)
                      (equal ids-q0 "269,256,60,124,105,109,95,101,110,100,124,62")
                      (equal ids-q1 "269,256,268")))
-         (dec-a (cat dir "/deconly.ampk"))
          (r-dec (sh/exec-cmd (list rt-bin "--tok-open" dec-a "hello" "0") ""))
          (ok-dec (and (fx= (at r-dec 0) 1) (equal (s/trim (at r-dec 1)) "open_ok=1 tok_rc=4"))))
     (cond
@@ -1308,7 +1307,7 @@
       (progn (print (cat "[PASS] " (cat label (cat ": hash=" (cat ha (cat " kv=" (cat ka (cat " dec=" da)))))))) 0))))
 
 ;; Build isolated libampk.a + pure-Alien rt_runtime_alien + native Alien rt_ffi_e2e and verify full bit-exact parity.
-(def- test-e2e-native ((dir str) (gpath str) (p0 str) (p1 str) (plong str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+(def- test-e2e-native ((dir str) (gpath str) (p0 str) (p1 str) (plong str) (dec-a str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (let ((mk (sh/sys-which "make")) (cc (sh/sys-which "cc")) (tgt (tc/host-alien-target)))
     (cond
       ((null mk) (print "[SKIP] packer native E2E: make not found") (cons 0 1))
@@ -1344,7 +1343,7 @@
                 (ah (extract-field (at ar 1) "hash="))
                 (ad (extract-field (at ar 1) "dec="))
                 (aa (extract-field (at ar 1) "after="))
-                (f-w2 (if (and (fx= (at hc 0) 0) (fx= (at al 0) 0)) (test-w2-multi-arch dir hbin rt-bin gpath p0) 1)))
+                (f-w2 (if (and (fx= (at hc 0) 0) (fx= (at al 0) 0)) (test-w2-multi-arch dir hbin rt-bin gpath p0 dec-a) 1)))
            (cond
              ((not (fx= (at mkr 0) 0)) (print-err (cat "[FAIL] make ml-mobile-runtime: " (at mkr 2))) (cons 1 0))
              ((not (fx= (at hc 0) 0)) (print-err (cat "[FAIL] harness link: " (cat (at hc 1) (at hc 2)))) (cons 1 0))
@@ -1364,16 +1363,6 @@
                 (print (s/trim (at flong 1)))
                 (print (cat "[PASS] ml_mobile.rt Alien FFI E2E: " (cat (s/trim (at ar 1)) " (hash, dec & after match C bit-for-bit)")))
                 (cons 0 0))))))))
-
-;; Run bench/ml_mobile/size_report.aln --check and propagate any [SKIP] count honestly.
-(def- test-size-report () -> (pair i64 i64) (!io !exec)
-  (let* ((sr (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" (input-of "size-report") "--check") ""))
-         (out (s/trim (at sr 1)))
-         (has-skip (s/contains out "[SKIP]")))
-    (if (fx> (len out) 0) (print out) nil)
-    (if (not (fx= (at sr 0) 0))
-      (progn (print-err (cat "[FAIL] size_report.aln: " (at sr 2))) (cons 1 0))
-      (cons 0 (if has-skip 1 0)))))
 
 ;; Build 97-layer mixed-dtype GGUF tensor descriptors (layer 0 F32, layers 1..96 Q4_0) for >96-layer group-rep test.
 (def- mk-mixed-layer-descs ((l i64) (nl i64) (off i64) (acc (list gs/GgufTensor))) -> (list gs/GgufTensor)
@@ -1458,8 +1447,67 @@
       (t (print "[PASS] K-quant A8_256 (276 B) pack, 97-layer mixed-rep group planning, 8000-KV tail-rec merge sort, and out-dir refusal")
          0))))
 
+;; Run a case in its own process. Publish the encoded counts only after the case completes.
+(def- run-case ((id str) (dir str) (inputs (list str))) -> i64 (!io !fs !fs-ro !exec)
+  (let ((result
+          (cond
+            ((and (equal id "sparse") (null inputs))
+             (test-large-sparse-stream dir))
+            ((and (equal id "deep-plan") (fx= (len inputs) 1))
+             (test-kquant-and-deep-plan dir (car inputs)))
+            ((and (equal id "native") (fx= (len inputs) 5))
+             (let ((r (test-e2e-native dir (nth 0 inputs) (nth 1 inputs) (nth 2 inputs) (nth 3 inputs) (nth 4 inputs))))
+               (fx+ (car r) (fx* (tc/skip-mark) (cdr r)))))
+            (t (error "invalid packer worker arguments")))))
+    (write-file (cat dir "/result") (str result))
+    0))
+
+;; Allocate private case scratch and preserve the caller's working directory for repository inputs.
+(def- case-spec ((root str) (id str) (inputs (list str))) -> (vec any) (!io !fs !fs-ro)
+  (let* ((dir (cat root "/" id))
+         (argv (if (equal id "size-report")
+                   (list "build/alien-run" "--lib-dir" "lib" (input-of "size-report") "--check")
+                   (append (list (car (sys-argv)) "--case" id dir) inputs))))
+    (if (not (sh/mkdir-p dir)) (error (cat "packer scratch: " dir)) nil)
+    (vec dir argv (list (cons "TMPDIR" dir)) nil 900)))
+
+;; Replay logs in case order and reject missing completion records or a failed child.
+(def- case-result ((r (vec any))) -> i64 (!io !fs-ro !try)
+  (let* ((dir (at r 0))
+         (id (sh/basename dir))
+         (out (s/trim-right (at r 2)))
+         (err (s/trim-right (at r 3)))
+         (raw (sh/read-file-or (cat dir "/result") ""))
+         (result
+           (if (equal id "size-report")
+             (let ((summary (car (reverse (s/split-lines out)))))
+               (if (and (stringp summary)
+                        (or (s/starts-with summary "[PASS] size_report:")
+                            (s/starts-with summary "[PASS-WITH-SKIPS] size_report:")))
+                 (if (s/contains out "[SKIP]") (tc/skip-mark) 0)
+                 nil))
+             (s/parse-int-strict raw))))
+    (if (not (equal out "")) (print out) nil)
+    (if (not (equal err "")) (print-err err) nil)
+    (if (and (fx= (at r 1) 0) (not (null result)) (fx>= result 0))
+      result
+      (progn (print-err (cat "[FAIL] packer " id ": child failed or did not report (rc=" (str (at r 1)) ")")) 1))))
+
+;; Sum case counts while replaying the results in submission order.
+(def- case-results ((rs (list (vec any))) (total i64)) -> i64 (!io !fs-ro !try)
+  (if (null rs) total
+    (case-results (cdr rs) (fx+ total (case-result (car rs))))))
+
+;; Direct invocations may override the width supplied by make.
+(def- case-jobs ((args (list str))) -> i64 !exec
+  (cond
+    ((null args) (or (s/parse-pos-int (sh/getenv-or "MLM_TEST_JOBS" "")) 4))
+    ((equal (car args) "--jobs")
+     (or (and (pairp (cdr args)) (s/parse-pos-int (cadr args))) (error "packer --jobs needs a positive integer")))
+    (t (case-jobs (cdr args)))))
+
 ;; Entry point.
-(def- run-cli () -> i64 (!io !fs !fs-ro !exec !try)
+(def- run-cli ((jobs i64)) -> i64 (!io !fs !fs-ro !exec !try !actors)
   (let* ((gaps (test-planner-gaps))
          (f1 (fx+ (test-planner-numerics) (car gaps)))
          (f2 (test-models-json))
@@ -1503,12 +1551,15 @@
                                     (cat (str (len (cdr pk1))) " B)")))
                         0)))
              (f-w2p (test-w2-pack-negatives dir))
-             (f-big (test-large-sparse-stream dir))
-             (f-kq (test-kquant-and-deep-plan dir gpath))
-             (r-e2e (if (fx= f-pk 0) (test-e2e-native dir gpath p0 p1-stream p-long) (cons 0 0)))
-             (r-sz (test-size-report))
-             (fails (fx+ (fx+ (fx+ f1 f2) (fx+ f2b f3)) (fx+ (fx+ (fx+ f-pk f-w2p) (fx+ f-big f-kq)) (fx+ (car r-e2e) (car r-sz)))))
-             (skips (fx+ (cdr gaps) (fx+ (cdr r-e2e) (cdr r-sz)))))
+             (specs (append
+                      (list (case-spec dir "sparse" nil) (case-spec dir "deep-plan" (list gpath)))
+                      (if (fx= f-pk 0)
+                        (list (case-spec dir "native" (list gpath p0 p1-stream p-long (cat dir "/deconly.ampk"))))
+                        nil)
+                      (list (case-spec dir "size-report" nil))))
+             (cases (case-results (sh/run-parallel jobs specs) 0))
+             (fails (fx+ (tc/fails-of cases) (fx+ (fx+ f1 f2) (fx+ (fx+ f2b f3) (fx+ f-pk f-w2p)))))
+             (skips (fx+ (cdr gaps) (tc/skips-of cases))))
         (sh/rm-rf dir)
         (cond
           ((fx> fails 0)
@@ -1518,5 +1569,10 @@
           (t (print "[PASS] packer: all checks passed") 0))))))
 
 ;; Refuse to run with a harness literal that differs from the headers.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (if (abi/layouts-ok-p "") (run-cli) 1))
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try !actors)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((and (pairp args) (equal (car args) "--case") (fx>= (len args) 3))
+       (run-case (cadr args) (nth 2 args) (cdr (cdr (cdr args)))))
+      ((abi/layouts-ok-p "") (run-cli (case-jobs args)))
+      (t 1))))
