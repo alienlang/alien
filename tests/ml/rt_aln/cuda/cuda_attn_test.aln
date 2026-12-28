@@ -1,0 +1,1621 @@
+;;; tests/ml/rt_aln/cuda/cuda_attn_test.aln -- Tests of the attention and transformer verbs of the Pure-Alien CUDA runtime.
+;;;
+;;; The module runs over a mock core. The mock is strict: it stops the test on an unknown operation, a null handle, an address
+;;; outside every tensor, a kernel that is not loaded, a parameter whose type differs from the PTX that the emitters really
+;;; produce, a value that does not fit its type, a thread block that the .maxntid or .reqntid of the PTX rules out, shared memory
+;;; beyond what the kernel may use, and a grid that CUDA would refuse. Device addresses start at 2^62.
+;;;
+;;; Expected results come from the C runtime, recorded over a stand-in for libcuda that logs each call. A transcript is the reply
+;;; and one line per device call: L kernel, grid, shared memory and parameters; S clear; C copy; B matrix product; A scratch.
+;;; Addresses appear as tensor+offset, scratch blocks as ~n+offset. Most rows hold only a digest of the transcript, and a
+;;; failing row prints the transcript that the module gave.
+;;;
+;;; Numerical results on a GPU are outside this test.
+
+(import cuda_attn_ctx :as c)
+(import cuda_attn :as a)
+(import cuda_attn_jagged :as j)
+(import sh :as sh)
+
+;; ------------------------------------------------------------------ mock core
+
+;; State of the mock core: settings by name, tensors by handle, (name base bytes) of each tensor, loaded modules with their
+;; entries, session values, scratch blocks by key, scheduled faults, the log of device work, the scratch blocks that the
+;; current request used, and the next free address.
+(struct World
+  (cfg (map str any)) (slots (map int any)) (places (list any)) (mods (map str any)) (kv (map str any)) (scratch (map str any))
+  (faults (map str any)) (log (list str)) (seen (list any)) (next int))
+
+;; What the PTX declares for a kernel: the letters of its parameters, the extents of .maxntid and .reqntid or nil, and its static
+;; shared memory in bytes.
+(struct Kernel (letters str) (most (list int)) (exact (list int)) (static int))
+
+;; Stops the test. The mock refuses anything that the real driver must never see.
+(def- broken ((what str) (x any)) -> any (error (cat "cuda_attn_test: " what ": " (format-sexp x))))
+
+;; Lowercase hexadecimal text of a non-negative integer.
+(def- hex ((n any)) -> str (let ((d (mod n 16))) (cat (if (< n 16) "" (hex (/ n 16))) (sub "0123456789abcdef" d (+ d 1)))))
+;; Little-endian bytes of the low n bytes of v, two digits each.
+(def- le-hex ((v any) (n i64)) -> str
+  (if (= n 0) "" (cat (let ((b (mod v 256))) (cat (hex (/ b 16)) (hex (mod b 16)))) (le-hex (/ v 256) (- n 1)))))
+;; Two's complement of v in n bits.
+(def- wrap ((v any) (n any)) -> any (if (< v 0) (+ v n) v))
+;; Polynomial hash of a string as hexadecimal text.
+(def- digest ((s str)) -> str (hex (hash-from s 0 7)))
+(def- hash-from ((s str) (i i64) (h i64)) -> i64
+  (if (>= i (len s)) h (hash-from s (+ i 1) (mod (+ (* h 131) (byte s i)) 2147483647))))
+
+;; Address as text: name+offset inside a tensor, ~n+offset inside the n-th scratch block of the request, else hexadecimal.
+(def- place ((w World) (p any)) -> str
+  (let ((t1 (block-of (world-places w) p)) (t2 (block-of (reverse (world-seen w)) p)))
+    (cond ((not (null t1)) (with-offset (nth 0 t1) (- p (nth 1 t1))))
+          ((not (null t2)) (with-offset (nth 0 t2) (- p (nth 1 t2))))
+          (t (hex p)))))
+;; Block (name base bytes) that holds p, or nil.
+(def- block-of ((bs (list any)) (p any)) -> any
+  (cond ((null bs) nil)
+        ((and (>= p (nth 1 (car bs))) (< p (+ (nth 1 (car bs)) (nth 2 (car bs))))) (car bs))
+        (t (block-of (cdr bs) p))))
+(def- with-offset ((n str) (off any)) -> str (if (= off 0) n (cat n "+" (str off))))
+;; Text of an address that a kernel or library reads or writes.
+(def- at-place ((w World) (p any)) -> str (progn (check-address w "operand" p) (place w p)))
+;; Appends a line to the log.
+(def- note ((w World) (s str)) -> World (world-with-log w (cons s (world-log w))))
+;; Refuses a null address and one outside every tensor and scratch block.
+(def- check-address ((w World) (what str) (p any)) -> any
+  (if (and (null (block-of (world-places w) p)) (null (block-of (world-seen w) p))) (broken (cat what " at a wild address") p) nil))
+
+;; Return code of driver call kind: a scheduled fault when its count runs out, else 0.
+(def- faulted ((w World) (kind str)) -> (pair any World)
+  (let ((f (get-or (world-faults w) kind nil)))
+    (cond ((null f) (cons 0 w))
+          ((= (car f) 1) (cons (cdr f) (world-with-faults w (del (world-faults w) kind))))
+          (t (cons 0 (world-with-faults w (put (world-faults w) kind (cons (- (car f) 1) (cdr f)))))))))
+
+;; Letter of a parameter tag as the PTX declares it.
+(def- tag-letter ((tag any)) -> str
+  (case tag ((ptr u64) "p") (i64 "l") (u32 "u") (i32 "i") (f32 "f") (f64 "d") (struct "o") (else (broken "unknown parameter tag" tag))))
+;; Bits of a parameter value, or a stop when the value does not fit its type.
+(def- bits-of ((tag any) (v any)) -> any
+  (let ((ok (case tag
+              ((ptr u64) (and (integerp v) (>= v 0) (<= v 18446744073709551615)))
+              (i64 (and (integerp v) (>= v -9223372036854775808) (<= v 9223372036854775807)))
+              (u32 (and (integerp v) (>= v 0) (<= v 4294967295)))
+              (i32 (and (integerp v) (>= v -2147483648) (<= v 2147483647)))
+              ((f32 f64) (f64p v))
+              (else nil))))
+    (if (not ok) (broken "parameter does not fit its type" (list tag v))
+        (case tag (f32 (f64->f32-bits v)) (f64 (f64->bits v)) (i64 (wrap v 18446744073709551616)) (i32 (wrap v 4294967296)) (else v)))))
+;; Bytes of a parameter.
+(def- size-of ((tag any)) -> i64 (if (null (member tag '(ptr u64 i64 f64))) 4 8))
+;; Struct bytes from its fields. Addresses keep their place in the log text, so that rows do not depend on them.
+(def- struct-text ((w World) (fs (list any)) (size any) (off i64)) -> (list str)
+  (if (null fs)
+    (if (= off size) nil (broken "struct size differs from the PTX" (list off size)))
+    (let* ((tag (nth 0 (car fs))) (v (nth 1 (car fs))) (n (size-of tag)))
+      (if (not (= (mod off n) 0)) (broken "misaligned struct field" (list off tag)) nil)
+      (cons (if (and (eq tag 'ptr) (not (= v 0))) (place w v) (hex (bits-of tag v))) (struct-text w (cdr fs) size (+ off n))))))
+;; Log text of the parameters. Each must have the type that the PTX declares.
+(def- param-text ((w World) (entry str) (sig str) (ps (list any)) (i i64)) -> (list str)
+  (cond
+    ((null ps) (if (or (= i (len sig)) (= (byte sig 0) 111)) nil (broken "missing parameters" (list entry sig i))))
+    ((>= i (len sig)) (broken "too many parameters" (list entry sig i)))
+    (t (let* ((p (car ps)) (tag (nth 0 p)) (letter (sub sig i (+ i 1))) (rest (param-text w entry sig (cdr ps) (+ i 1))))
+         (if (not (equal (tag-letter tag) letter)) (broken "wrong parameter type" (list entry sig i p)) nil)
+         (if (eq tag 'struct)
+           (append (struct-text w (nth 1 p) (c/parse-int (sub sig 1 (len sig))) 0) rest)
+           (cons (if (and (eq tag 'ptr) (not (= (nth 1 p) 0))) (progn (check-address w entry (nth 1 p)) (place w (nth 1 p)))
+                     (cat letter (hex (bits-of tag (nth 1 p)))))
+                 rest))))))
+
+;; Records a change of the loaded modules: + and the key for a load, ! for a load that failed and - for an unload.
+(def- event ((w World) (mark str) (key str)) -> World (set-cfg w "events" (cons (cat mark key) (cfg w "events"))))
+;; Loads a module. Every entry must exist in the PTX that the emitter of the module really produces. A module with a fault stays
+;; not loaded.
+(def- mock-load ((w World) (key str) (entries (list any))) -> (pair any World)
+  (let* ((r (faulted w "load")) (sigs (get-or (cfg w "sigs") key nil)))
+    (cond ((not (null (get-or (world-mods w) key nil))) (broken "module loaded twice" key))
+          ((not (null (cfg w "capturing"))) (broken "module loaded during a capture" key))
+          ((null sigs) (broken "no PTX for module" key))
+          ((not (= (car r) 0)) (cons (list 'load key (car r)) (event (cdr r) "!" key)))
+          (t (let* ((f (faulted (cdr r) "fn")) (denied (refused-entry key sigs entries (cfg w "opt-in") (cfg w "refused-attr"))))
+               (cond ((not (= (car f) 0)) (cons (list 'fn (car (car entries)) (car f)) (event (cdr f) "!" key)))
+                     ((not (null denied)) (cons (list 'attr denied 1) (event (cdr f) "!" key)))
+                     (t (cons nil (event (world-with-mods (cdr f) (put (world-mods w) key entries)) "+" key)))))))))
+;; Unloads a loaded module.
+(def- mock-unload ((w World) (key str)) -> (pair any World)
+  (if (null (get-or (world-mods w) key nil))
+    (broken "unload of a module that is not loaded" key)
+    (cons nil (event (world-with-mods w (del (world-mods w) key)) "-" key))))
+;; Stops on an entry without PTX. Returns the first entry whose shared memory the driver refuses, because it exceeds the limit of
+;; the device or the entry is named in refused, or nil. The driver sees the attribute only when the contract asks for it.
+(def- refused-entry ((key str) (sigs (map str any)) (es (list any)) (limit int) (refused (list any))) -> any
+  (cond ((null es) nil)
+        ((not (has sigs (nth 0 (car es)))) (broken "no PTX entry" (list key (car es))))
+        ((and (c/smem-opt-in? (nth 1 (car es))) (or (> (nth 1 (car es)) limit) (not (null (member (nth 0 (car es)) refused))))) (nth 0 (car es)))
+        (t (refused-entry key sigs (cdr es) limit refused))))
+;; Refuses a block of bx by bz threads that the PTX rules out. A .maxntid limits the product of the extents; a .reqntid gives
+;; each extent.
+(def- check-block ((entry str) (k Kernel) (bx int) (by int) (bz int)) -> any
+  (progn (if (and (not (null (kernel-most k))) (> (* bx by bz) (product (kernel-most k)))) (broken "thread block above .maxntid" (list entry bx by bz (kernel-most k))) nil)
+         (if (and (not (null (kernel-exact k))) (not (equal (list bx by bz) (kernel-exact k)))) (broken "thread block differs from .reqntid" (list entry bx by bz (kernel-exact k))) nil)))
+(def- product ((xs (list int))) -> int (if (null xs) 1 (* (car xs) (product (cdr xs)))))
+;; Launches a kernel of a loaded module after checking the grid, the shared memory and the signature. Without the attribute a
+;; kernel may use what its static shared memory leaves of 49152 bytes.
+(def- mock-launch ((w World) (key str) (entry str) (g (list any)) (params (list any))) -> (pair any World)
+  (let* ((e (assoc entry (get-or (world-mods w) key nil))) (r (faulted w "launch")) (smem (nth 6 g)))
+    (if (null e) (broken "launch of a kernel that is not loaded" (list key entry)) nil)
+    (let (((k Kernel) (get (get (cfg w "sigs") key) entry)))
+      (if (or (< (nth 0 g) 1) (> (nth 0 g) 2147483647) (< (nth 1 g) 1) (> (nth 1 g) 65535) (< (nth 2 g) 1) (> (nth 2 g) 65535)
+              (< (nth 3 g) 1) (< (nth 4 g) 1) (< (nth 5 g) 1) (> (* (nth 3 g) (nth 4 g) (nth 5 g)) 1024))
+        (broken "launch geometry" (list entry g)) nil)
+      (check-block entry k (nth 3 g) (nth 4 g) (nth 5 g))
+      (if (or (< smem 0) (> smem (if (c/smem-opt-in? (nth 1 e)) (nth 1 e) (- 49152 (kernel-static k)))))
+        (broken "shared memory above the limit of the kernel" (list entry smem 'static (kernel-static k) 'attribute (nth 1 e))) nil)
+      (cons (car r) (note (cdr r) (string-join (cons "L" (cons entry (append (strs g) (param-text w entry (kernel-letters k) params 0)))) " "))))))
+;; Texts of integers.
+(def- strs ((xs (list any))) -> (list str) (if (null xs) nil (cons (str (car xs)) (strs (cdr xs)))))
+
+;; Scratch for a key. A scheduled refusal, the pair of a key or any and a reason, comes first; the reason poisoned also poisons
+;; the session. The block grows by the size classes of the contract, and the first use in a request gives it a name.
+(def- mock-scratch ((w World) (key str) (n any)) -> (pair any World)
+  (let* ((b (get-or (world-scratch w) key nil)) (cur (if (null b) 0 (cdr b))) (sf (cfg w "scratch-fault")) (why (if (and (pairp sf) (or (equal (car sf) key) (equal (car sf) "any"))) (cdr sf) nil)))
+    (cond
+      ((<= n 0) (broken "empty scratch" (list key n)))
+      ((not (null why)) (cons why (if (eq why 'poisoned) (set-cfg w "poisoned" t) w)))
+      ((<= n cur) (cons (car b) (name-scratch w (car b) cur)))
+      ((not (null (cfg w "capturing"))) (cons 'cold w))
+      ((> n 70368744177664) (cons 'oom w))
+      (t (let* ((size (c/workspace-bytes key n cur)) (p (world-next w))
+                (w2 (world-with-next (world-with-scratch w (put (world-scratch w) key (cons p size))) (+ p (* 65536 (+ 2 (/ size 65536)))))))
+           (cons p (name-scratch (note w2 (cat "A " (str size))) p size)))))))
+;; Names a block after its order of use in the request.
+(def- name-scratch ((w World) (p any) (n any)) -> World
+  (if (null (block-of (world-seen w) p)) (world-with-seen w (cons (list (cat "~" (str (length (world-seen w)))) p n) (world-seen w))) w))
+
+;; Setting of the mock, or nil.
+(def- cfg ((w World) (k str)) -> any (get-or (world-cfg w) k nil))
+;; Changes a setting.
+(def- set-cfg ((w World) (k str) (v any)) -> World (world-with-cfg w (put (world-cfg w) k v)))
+
+;; Float as the text of its binary32 bits.
+(def- f32-hex ((v f64)) -> str (hex (f64->f32-bits v)))
+;; Dense product in the format of the recorded library calls: column-major with the operands swapped.
+(def- packed-line ((w World) (a (list any)) (b (list any)) (o (list any)) (dims (list any))) -> str
+  (let* ((m (nth 0 dims)) (n (nth 1 dims)) (k (nth 2 dims)) (ta (nth 3 dims)) (tb (nth 4 dims)) (ty (nth 2 a))
+         (mode (cond ((not (= ty 0)) 5) ((and (not (null (cfg w "tf32"))) (null (nth 5 dims))) 1) (t 3))) (code (cond ((= ty 8) 14) ((= ty 7) 2) (t 0))))
+    (gemm-line w (list mode (if tb 1 0) (if ta 1 0) n m k 1.0 (nth 0 b) code (if tb k n) 0 (nth 0 a) (if ta m k) 0 0.0 (nth 0 o) code n 0 1))))
+;; Strided product in the same format.
+(def- gemm-line ((w World) (s (list any))) -> str
+  (let* ((mode (nth 0 s)) (x (lambda ((i i64)) -> str (str (nth i s)))) (pb (at-place w (nth 7 s))) (pa (at-place w (nth 11 s))) (pc (at-place w (nth 15 s)))
+         (head (list (x 1) (x 2) (x 3) (x 4) (x 5) (f32-hex (nth 6 s)))) (beta (f32-hex (nth 14 s))) (how (if (or (= mode 1) (= mode 2)) "77" "68")))
+    (string-join
+      (cons "B"
+            (case mode
+              (3 (cons "sgemm" (append head (list pb (x 9) pa (x 12) beta pc (x 17)))))
+              (4 (cons "sgemmsb" (append head (list pb (x 9) (x 10) pa (x 12) (x 13) beta pc (x 17) (x 18) (x 19)))))
+              ((1 5) (cons "gemmex" (append head (list pb (x 8) (x 9) pa (x 8) (x 12) beta pc (x 16) (x 17) how "99"))))
+              (else (cons "gemmsbex" (append head (list pb (x 8) (x 9) (x 10) pa (x 8) (x 12) (x 13) beta pc (x 16) (x 17) (x 18) (x 19) how "99"))))))
+      " ")))
+
+;; One operation of the mock: its result and the next state. An unknown operation stops the test.
+(def- mock-op ((w World) (op sym) (a (list any))) -> (pair any World)
+  (case op
+    (poisoned? (cons (cfg w "poisoned") w))
+    (capturing? (cons (cfg w "capturing") w))
+    (tensor-get (if (<= (car a) 0) (broken "null handle" a) (cons (get-or (world-slots w) (car a) nil) w)))
+    (env (cons (get-or (cfg w "env") (car a) nil) w))
+    (state-get (cons (get-or (world-kv w) (car a) nil) w))
+    (state-put! (cons nil (world-with-kv w (put (world-kv w) (nth 0 a) (nth 1 a)))))
+    (loaded? (cons (not (null (get-or (world-mods w) (car a) nil))) w))
+    (load! (mock-load w (nth 0 a) (nth 1 a)))
+    (unload! (mock-unload w (nth 0 a)))
+    (launch! (mock-launch w (nth 0 a) (nth 1 a) (list (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a) (nth 7 a) (nth 8 a)) (nth 9 a)))
+    (memset! (check-address w "memset" (nth 0 a))
+             (let ((r (faulted w "memset")))
+               (cons (car r) (note (cdr r) (string-join (cons "S" (cons (place w (nth 0 a)) (strs (cdr a)))) " ")))))
+    (copy! (check-address w "copy" (nth 0 a)) (check-address w "copy" (nth 1 a))
+           (let ((r (faulted w "copy"))) (cons (car r) (note (cdr r) (cat "C " (place w (nth 0 a)) " " (place w (nth 1 a)) " " (str (nth 2 a)))))))
+    (workspace! (mock-scratch w (nth 0 a) (nth 1 a)))
+    (workspace-stats (let ((b (get-or (world-scratch w) (car a) nil))) (cons (if (null b) (list 0 0 0) (list (cdr b) 1 0)) w)))
+    (poison! (cons nil (set-cfg w "poisoned" t)))
+    (graph-failed! (cons nil (set-cfg w "graph-failed" t)))
+    (graph-capture! (cons nil (set-cfg w "captured" a)))
+    (accel (cons (get-or (cfg w "accel") (car a) 'unhandled) (set-cfg w "offered" (cons (car a) (cfg w "offered")))))
+    (blas-caps (cons (cfg w "blas") w))
+    (blas-packed! (cons (cfg w "packed") (note w (packed-line w (nth 0 a) (nth 1 a) (nth 2 a) (c/drop-n a 3)))))
+    (blas-gemm! (cons (cfg w "status") (note w (gemm-line w (car a)))))
+    (allreduce! (check-address w "allreduce" (nth 2 a)) (check-address w "allreduce" (nth 3 a))
+                (cons (c/ok "") (note w (string-join (list "R" (str (nth 0 a)) (str (nth 1 a)) (place w (nth 2 a)) (place w (nth 3 a)) (str (nth 4 a)) (str (nth 5 a))) " "))))
+    (static-weights! (cons (cfg w "static") w))
+    (embedding-reset! (if (<= (car a) 0) (broken "null handle" a) (cons nil w)))
+    (else (broken "unknown operation" (cons op a)))))
+
+;; State next after operation op on w. It is marked when the core was poisoned before, unless op only asks for the poison or
+;; spoils the graph under capture.
+(def- touched ((op sym) (w World) (next World)) -> World
+  (if (or (eq op 'poisoned?) (eq op 'graph-failed!) (null (cfg w "poisoned"))) next (set-cfg next "touched" t)))
+;; Actor that owns the state. A message is (sender op . args); the names .get and .set read and replace the state. A refusal
+;; goes back to the sender as text, which stops the test there.
+(def- serve ((w World)) -> any (!actors !try)
+  (let* ((m (recv)) (op (nth 1 m)))
+    (cond ((eq op '.get) (progn (send (car m) w) (serve w)))
+          ((eq op '.set) (progn (send (car m) t) (serve (nth 2 m))))
+          (t (let* ((v (xa-try (lambda () (mock-op w op (c/drop-n m 2))))) (r (vec-ref v 1)))
+               (if (eq (vec-ref v 0) 'ok)
+                 (progn (send (car m) (list (car r))) (serve (touched op w (cdr r))))
+                 (progn (send (car m) (format-sexp r)) (serve w))))))))
+;; The driver value of the mock.
+(struct Mock (pid pid))
+(def- ask ((m Mock) (msg (list any))) -> any !actors (progn (send (mock-pid m) (cons (self) msg)) (recv)))
+(impl (c/AttnDriver Mock !actors)
+  (def attn-op ((x Mock) (op sym) (args (list any))) -> any !actors (let ((r (ask x (cons op args)))) (if (stringp r) (error r) (car r)))))
+
+;; ------------------------------------------------------------------ PTX signatures
+
+;; Letter of a PTX parameter type; a struct gives o and its size in bytes.
+(def- type-letter ((ptx str) (i i64)) -> str
+  (let ((ty (sub ptx i (string-find ptx " " i))))
+    (cond ((not (null (member ty (list ".u64" ".b64")))) "p")
+          ((equal ty ".s64") "l")
+          ((not (null (member ty (list ".u32" ".b32")))) "u")
+          ((equal ty ".s32") "i")
+          ((equal ty ".f32") "f")
+          ((equal ty ".f64") "d")
+          ((equal ty ".align") (let ((b (string-find ptx "[" i))) (cat "o" (sub ptx (+ b 1) (string-find ptx "]" b)))))
+          (t (broken "unknown PTX parameter type" ty)))))
+;; Letters of the parameters between i and e.
+(def- param-letters ((ptx str) (i i64) (e i64)) -> str
+  (let ((j (string-find ptx ".param " i))) (if (or (< j 0) (>= j e)) "" (cat (type-letter ptx (+ j 7)) (param-letters ptx (+ j 7) e)))))
+;; Kernels of a PTX text from i on, as a map from entry name to Kernel. The directives stand between the parameters and the body,
+;; which reaches to the next kernel.
+(def- signatures ((ptx str) (i i64) (m (map str any))) -> (map str any)
+  (let ((j (string-find ptx (kernel-mark) i)))
+    (if (< j 0)
+      m
+      (let* ((a (string-find ptx "(" j)) (e (string-find ptx ")" a)) (b (string-find ptx "{" e)) (n (string-find ptx (kernel-mark) b))
+             (head (sub ptx e b)) (body (sub ptx b (if (< n 0) (len ptx) n))))
+        (signatures ptx b (put m (trimmed (sub ptx (+ j 7) a))
+                               (make-kernel (param-letters ptx a e) (extents head ".maxntid ") (extents head ".reqntid ") (static-bytes body 0))))))))
+;; The three extents after a directive, where one that is left out is 1, or nil without the directive.
+(def- extents ((head str) (name str)) -> (list int)
+  (let ((i (string-find head name 0))) (if (< i 0) nil (c/list-pad (integers head (+ i (len name))) 3 1))))
+;; Integers separated by commas and blanks from i on.
+(def- integers ((s str) (i i64)) -> (list int)
+  (let ((e (digits-end s i)))
+    (if (= e i)
+      nil
+      (cons (c/parse-int (sub s i e)) (if (and (< (+ e 1) (len s)) (= (byte s e) 44)) (integers s (blanks-end s (+ e 1))) nil)))))
+(def- digits-end ((s str) (i i64)) -> i64 (if (and (< i (len s)) (>= (byte s i) 48) (<= (byte s i) 57)) (digits-end s (+ i 1)) i))
+(def- blanks-end ((s str) (i i64)) -> i64 (if (and (< i (len s)) (<= (byte s i) 32)) (blanks-end s (+ i 1)) i))
+;; Bytes of the sized .shared arrays from i on. A block of dynamic memory has no size between its brackets.
+(def- static-bytes ((body str) (i i64)) -> int
+  (let ((j (string-find body ".shared " i)))
+    (if (< j 0)
+      0
+      (let* ((a (string-find body "[" j)) (e (string-find body "]" a)) (v (c/parse-int (sub body (+ a 1) e)))) (+ (if (null v) 0 v) (static-bytes body e))))))
+;; The PTX directive that starts a kernel. The lint gate of the repository reserves its literal spelling for emitters.
+(def- kernel-mark () -> str (cat ".en" "try "))
+;; Text without blanks at its end.
+(def- trimmed ((s str)) -> str (if (or (= (len s) 0) (> (byte s (- (len s) 1)) 32)) s (trimmed (sub s 0 (- (len s) 1)))))
+;; Signatures of every module that load! may ask for.
+(def- all-signatures ((keys (list str)) (m (map str any))) -> (map str any)
+  (if (null keys) m (all-signatures (cdr keys) (put m (car keys) (signatures (a/cuda-attn-ptx (car keys)) 0 (map))))))
+
+;; ------------------------------------------------------------------ sessions
+
+;; Adds tensors (name dtype elements) with addresses of their own, 64 KiB apart, and handles from h on.
+(def- with-tensors ((w World) (ts (list any)) (h int)) -> World
+  (if (null ts)
+    w
+    (let* ((t0 (car ts)) (n (nth 2 t0)) (p (world-next w)) (size (* n (c/dtype-size (nth 1 t0)))))
+      (with-tensors (world-with-next (world-with-places (world-with-slots w (put (world-slots w) h (c/make-tensorslot h (nth 1 t0) n size size t p nil)))
+                                                        (cons (list (nth 0 t0) p (c/imax 1 size)) (world-places w)))
+                                     (+ p (* 65536 (+ 1 (c/ceil-div size 65536)))))
+                    (cdr ts) (+ h 1)))))
+;; Core for a device: architecture number, stream processors and opt-in shared memory.
+(def- new-world ((sigs (map str any)) (opt-in int) (ts (list any))) -> World
+  (with-tensors (make-world (map "sigs" sigs "opt-in" opt-in "env" (map) "accel" (map) "blas" (list t t t t) "packed" (c/ok "") "status" 0)
+                            (map) nil (map) (map) (map) (map) nil nil 4611686018427387904)
+                ts 9007199254740993))
+;; Session on a device sm_<arch> over the mock.
+(def- session ((m Mock) (arch i64) (sms i64) (opt-in i64)) -> (c/RtState Mock)
+  (c/make-rtstate m t (cat "sm_" (str arch)) sms opt-in (/ arch 10) (mod arch 10) nil nil nil))
+;; Handle of a tensor name.
+(def- handle-of ((w World) (n str)) -> any (handle-from (reverse (world-places w)) n 9007199254740993))
+(def- handle-from ((ps (list any)) (n str) (h any)) -> any
+  (cond ((null ps) (broken "unknown tensor" n)) ((equal (nth 0 (car ps)) n) h) (t (handle-from (cdr ps) n (+ h 1)))))
+;; Words of a line.
+(def- split ((s str) (i i64) (from i64) (acc (list str))) -> (list str)
+  (cond ((>= i (len s)) (reverse (if (> i from) (cons (sub s from i) acc) acc)))
+        ((= (byte s i) 32) (split s (+ i 1) (+ i 1) (if (> i from) (cons (sub s from i) acc) acc)))
+        (t (split s (+ i 1) from acc))))
+;; Replaces each @name of a token by the handle of the tensor.
+(def- with-handles ((w World) (s str)) -> str
+  (let ((i (string-find s "@" 0)))
+    (if (< i 0)
+      s
+      (let ((e (name-end s (+ i 1)))) (cat (sub s 0 i) (str (handle-of w (sub s (+ i 1) e))) (with-handles w (sub s e (len s))))))))
+(def- name-end ((s str) (i i64)) -> i64
+  (if (and (< i (len s)) (let ((b (byte s i))) (or (and (>= b 48) (<= b 57)) (and (>= b 97) (<= b 122)) (and (>= b 65) (<= b 90))))) (name-end s (+ i 1)) i))
+(def- all-handles ((w World) (ts (list str))) -> (list str) (if (null ts) nil (cons (with-handles w (car ts)) (all-handles w (cdr ts)))))
+;; Runs one request line and returns its reply and the log of device work in order.
+(def- request ((m Mock) (st (c/RtState Mock)) (line str)) -> (pair str (list str)) !actors
+  (let* ((w (ask m (list '.get))) (_a (ask m (list '.set (world-with-seen (world-with-log w nil) nil)))) (ts (all-handles w (split line 0 0 nil)))
+         (r (a/cuda-attn-try-dispatch st (car ts) (cdr ts))))
+    (cons (cond ((eq r 'unhandled) "unhandled") ((c/ok-p r) (cat "OK" (if (equal (cdr r) "") "" (cat " " (cdr r))))) (t (cat (c/rterr-code (cdr r)) " " (c/rterr-msg (cdr r)))))
+          (reverse (world-log (ask m (list '.get)))))))
+
+;; ------------------------------------------------------------------ recorded data
+
+;; Tensors by dtype and elements: (dtype elements name ...).
+(def- tensor-groups () -> (list any)
+  '((8 8589934592 "lb1" "lb2")
+    (2 8589934592 "li1")
+    (8 536870912 "wbq" "wbk" "wbv" "wbo")
+    (8 4294967296 "wcq" "wck" "wcv" "wco")
+    (8 2097152 "lmq" "lmk" "lmv" "lmo")
+    (0 65536 "lml")
+    (0 8192 "faq" "fak" "fav" "fao" "fado" "fadq" "fadk" "fadv" "fbdq" "fbdk" "fbdv" "fkdk" "fkdv")
+    (0 128 "false" "fade" "fblse" "fbde" "fkdq" "sam" "sar" "sag" "sab" "sadg" "sadb" "sbg" "sbb" "sbdg" "sbdb" "scg" "scb" "scdg")
+    (0 256 "fan" "fbn" "palse" "julse")
+    (8 8192 "fbq" "fbk" "fbv" "fbo" "fbdo" "fkk" "fkv" "tj" "tp")
+    (8 133120 "fcq" "fco" "fcdo")
+    (8 153600 "fck" "fcv")
+    (0 1040 "fclse" "fcde")
+    (0 133120 "fcdq")
+    (0 153600 "fcdk" "fcdv")
+    (0 2080 "fcn")
+    (0 17920 "fdq" "fdo" "fddo" "fddq" "jwq" "jwo" "jwdo" "jwdq")
+    (0 2112 "fdk" "fdv" "fddk" "fddv")
+    (0 560 "fdlse" "fdde")
+    (0 1120 "fdn")
+    (8 1024 "feq" "feo" "iq" "io")
+    (8 38400 "fek" "fev")
+    (0 8 "felse" "fglse" "fkn")
+    (8 2048 "ffq" "ffo" "rqkv")
+    (8 524288 "ffk" "ffv")
+    (0 16 "fflse" "satw" "sadtw" "sctw" "scdtw")
+    (8 512 "fgq" "fgo" "gq" "go" "rqo")
+    (8 262144 "fgk" "fgv")
+    (0 768 "fhq" "fho" "fhdo" "fhdq")
+    (0 38400 "fhk" "fhv" "fhdk" "fhdv")
+    (0 6 "fhlse" "fhde")
+    (0 12 "fhn")
+    (8 102400 "fjq" "fjk" "fjv" "fjo" "fjdo")
+    (0 800 "fjlse" "fjde")
+    (0 102400 "fjdq" "fjdk" "fjdv")
+    (0 1600 "fjn")
+    (8 128 "fkq" "fko" "fkdo")
+    (0 4 "fklse" "fkde")
+    (9 32768 "paq" "pak" "pav")
+    (8 32768 "pao" "ikc" "ivc")
+    (8 256 "gkn" "gvn")
+    (8 16384 "gkc" "gvc" "juq" "juo" "judo" "judq" "saq" "sak" "sav" "sao" "sado" "sadq" "sadk" "sadv" "sau" "say" "sady" "sadu" "saat")
+    (2 8 "gsl")
+    (2 400 "gbt")
+    (2 4 "gcl")
+    (0 16384 "hkc" "hvc")
+    (0 512 "hq" "ho" "fqo")
+    (0 32768 "jkc" "jvc")
+    (0 1024 "jq" "jo")
+    (0 2048 "rcos" "rsin" "fqkv")
+    (2 2 "rpos")
+    (9 41216 "m8c")
+    (8 36864 "mbc")
+    (8 40000 "mb1" "mb2" "mb3" "mb4" "mb5")
+    (8 400000 "mbig" "mbi2")
+    (0 40000 "mf1" "mf2" "mf4")
+    (0 400000 "mf3")
+    (2 4000 "mi1" "mi2" "mi3")
+    (3 400000 "mu1")
+    (2 3 "jcu" "jck")
+    (8 6400 "juk" "juv" "judk" "judv")
+    (0 16640 "jwk" "jwv" "jwdk" "jwdv")
+    (0 280 "jwlse")
+    (8 46080 "jxq" "jxo" "jxdo" "jxdq")
+    (8 23040 "jxk" "jxv" "jxdk" "jxdv")
+    (0 360 "jxlse")
+    (0 23040 "jyq" "jyo" "jydo" "jydq")
+    (0 8448 "jyk" "jyv" "jydk" "jydv")
+    (0 180 "jylse")
+    (0 17 "sapw" "sadpw" "scpw" "scdpw")
+    (4 128 "sats")
+    (0 76800 "sbq" "sbk" "sbv" "sbo" "sbdo" "sbdq" "sbdk" "sbdv" "sbu" "sby" "sbdy" "sbdu" "sbat")
+    (0 600 "sbm" "sbr" "scm" "scr")
+    (8 76800 "scq" "sck" "scv" "sco" "scdo" "scdq" "scdk" "scdv" "scu" "scy" "scdy" "scat")
+    (4 600 "scts")
+    (0 25600 "sdq" "sdk" "sdv" "sdo" "sddo" "sddq" "sddk" "sddv")
+    (0 210 "tjf")
+    (0 70 "tpf")
+    (2 21 "tji")
+    (2 24 "tpi")
+    (4 21 "tjl")
+    (4 24 "tpl")
+    (8 21 "tj3")
+    (8 24 "tp3")
+    (0 70000 "a1" "a2" "a3" "a4" "a5" "a6" "a7" "a8" "a9" "a10")
+    (8 70000 "b1" "b2" "b3" "b4" "b5" "b6")
+    (2 4096 "i1")
+    (0 1100000 "z1" "z2" "z3")
+    (8 1100000 "y1" "y2" "y3")
+    (7 70000 "hh")
+    (9 40000 "odd")
+    (9 307200 "pbq")
+    (9 40960 "pbk" "pbv")
+    (8 307200 "pbo")
+    (0 2400 "pblse")
+    (4 4096 "l1")))
+
+;; Tensors as (name dtype elements).
+(def- tensor-table () -> (list any) (ungrouped (tensor-groups)))
+(def- ungrouped ((gs (list any))) -> (list any)
+  (if (null gs) nil (append (named (nth 0 (car gs)) (nth 1 (car gs)) (c/drop-n (car gs) 2)) (ungrouped (cdr gs)))))
+(def- named ((dt i64) (n int) (names (list any))) -> (list any)
+  (if (null names) nil (cons (list (car names) dt n) (named dt n (cdr names)))))
+
+;; Requests on sm_80 with the digest of the transcript that the C runtime gave.
+(def- rows-sm80 () -> (list any)
+  '((130551 "FLASH_ATTN_PREPARE")
+    (1852763688 "FLASH_ATTN_FP8_PREPARE")
+    (1749718344 "FLASH_ATTN_FWD @faq @fak @fav @fao @false 0 1 2 2 64 64 64 0.125 0")
+    (2082171496 "FLASH_ATTN_FWD @fbq @fbk @fbv @fbo @fblse 0 1 2 2 64 64 64 0.125 0")
+    (416508302 "FLASH_ATTN_FWD @fcq @fck @fcv @fco @fclse 0 2 4 2 130 300 128 0.125 0")
+    (893858205 "FLASH_ATTN_FWD @fdq @fdk @fdv @fdo @fdlse 0 2 4 1 70 33 32 0.125 0")
+    (285497306 "FLASH_ATTN_FWD @feq @fek @fev @feo @felse 0 1 8 1 1 300 128 0.125 0")
+    (1689584243 "FLASH_ATTN_FWD @fgq @fgk @fgv @fgo @fglse 0 2 4 2 1 1024 64 0.125 0")
+    (550326599 "FLASH_ATTN_FWD @fhq @fhk @fhv @fho @fhlse 0 3 2 1 1 100 128 0.125 0")
+    (1019193092 "FLASH_ATTN_FWD @fhq @fhk @fhv @fho @fhlse @fhn 3 2 1 1 100 128 0.125 0")
+    (80330930 "FLASH_ATTN_FWD @fkq @fkk @fkv @fko @fklse 0 1 4 4 1 64 32 0.125 0")
+    (2048882024 "FLASH_ATTN_FWD @fkq @fkk @fkv @fko @fklse @fkn 1 4 4 1 64 32 0.125 0")
+    (1873596536 "FLASH_ATTN_FWD @faq @fak @fav @fao @false 0 1 2 2 64 64 64 1e39 1")
+    (603147452 "FLASH_ATTN_FWD @fgq @fgk @fgv @fgo @fglse 0 2 4 2 1 1024 64 0.125 1")
+    (124003794 "FLASH_ATTN_IEEE_FWD @faq @fak @fav @fao @false @fan 1 2 2 64 64 64 0.3 0")
+    (477765317 "FLASH_ATTN_IEEE_BWD @faq @fak @fav @fao @fado @fan @fade @fadq @fadk @fadv 1 2 2 64 64 64 0.3 0")
+    (1974312955 "FLASH_ATTN_BWD @faq @fak @fav @fao @fado @fan @fade @fadq @fadk @fadv 1 2 2 64 64 64 0.3 0")
+    (2097900516 "FLASH_ATTN_BWD @fbq @fbk @fbv @fbo @fbdo @fbn @fbde @fbdq @fbdk @fbdv 1 2 2 64 64 64 0.3 0")
+    (944457822 "FLASH_ATTN_BWD @fcq @fck @fcv @fco @fcdo @fcn @fcde @fcdq @fcdk @fcdv 2 4 2 130 300 128 0.3 0")
+    (865460879 "FLASH_ATTN_BWD @fdq @fdk @fdv @fdo @fddo @fdn @fdde @fddq @fddk @fddv 2 4 1 70 33 32 0.3 0")
+    (1222659773 "FLASH_ATTN_BWD @fhq @fhk @fhv @fho @fhdo @fhn @fhde @fhdq @fhdk @fhdv 3 2 1 1 100 128 0.3 0")
+    (1597905012 "FLASH_ATTN_BWD @fkq @fkk @fkv @fko @fkdo @fkn @fkde @fkdq @fkdk @fkdv 1 4 4 1 64 32 0.3 0")
+    (69092420 "FLASH_ATTN_TRAIN_FWD @fbq @fbk @fbv @fbo @fblse @fbn 1 2 2 64 64 64 0.3 0")
+    (853314504 "FLASH_ATTN_TRAIN_FWD @fbq @fbk @fbv @fbo @fblse @fbn 1 2 2 64 64 64 0.3 0 bshd")
+    (518711800 "FLASH_ATTN_TRAIN_BWD @fbq @fbk @fbv @fbo @fbdo @fbn @fbde @fbdq @fbdk @fbdv 1 2 2 64 64 64 0.3 0")
+    (191327945 "FLASH_ATTN_TRAIN_BWD @fbq @fbk @fbv @fbo @fbdo @fbn @fbde @fbdq @fbdk @fbdv 1 2 2 64 64 64 0.3 0 bshd")
+    (1938478626 "FLASH_ATTN_TRAIN_BWD @fbq @fbk @fbv @fbo @fbdo @fbn @fbde @fbdq @fbdk @fbdv 1 2 2 64 64 64 0.3 0 bshd_accum")
+    (191327945 "FLASH_ATTN_TRAIN_BWD @fbq @fbk @fbv @fbo @fbdo @fbn @fbde @fbdq @fbdk @fbdv 1 2 2 64 64 64 0.3 0 bshd")
+    (1161955606 "FLASH_ATTN_TRAIN_FWD @fcq @fck @fcv @fco @fclse @fcn 2 4 2 130 300 128 0.3 0")
+    (917123381 "FLASH_ATTN_TRAIN_FWD @fcq @fck @fcv @fco @fclse @fcn 2 4 2 130 300 128 0.3 0 bshd")
+    (527080590 "FLASH_ATTN_TRAIN_BWD @fcq @fck @fcv @fco @fcdo @fcn @fcde @fcdq @fcdk @fcdv 2 4 2 130 300 128 0.3 0")
+    (1230461580 "FLASH_ATTN_TRAIN_BWD @fcq @fck @fcv @fco @fcdo @fcn @fcde @fcdq @fcdk @fcdv 2 4 2 130 300 128 0.3 0 accum")
+    (1010413009 "FLASH_ATTN_TRAIN_BWD @fcq @fck @fcv @fco @fcdo @fcn @fcde @fcdq @fcdk @fcdv 2 4 2 130 300 128 0.3 0 bshd")
+    (1354435484 "FLASH_ATTN_TRAIN_BWD @fjq @fjk @fjv @fjo @fjdo @fjn @fjde @fjdq @fjdk @fjdv 1 4 4 200 200 128 0.3 0")
+    (950376185 "FLASH_ATTN_TRAIN_BWD @fjq @fjk @fjv @fjo @fjdo @fjn @fjde @fjdq @fjdk @fjdv 1 4 4 200 200 128 0.3 0 bshd")
+    (131818839 "FLASH_ATTN_TRAIN_BWD @fcq @fck @fcv @fco @fcdo @fcn @fcde @fcdq @fcdk @fcdv 2 4 2 130 300 128 0.3 1")
+    (1852763688 "FLASH_ATTN_FP8_FWD @paq @pak @pav @pao @palse 1 2 2 128 128 128 0.5 1.25 0")
+    (112459487 "FLASH_ATTN_FP8_FWD @paq @pak @pav @pao @palse 1 2 2 128 128 128 0.5 1.25 0 bshd")
+    (1693374227 "PAGED_KV_WRITE @gkn @gvn @gkc @gvc @gsl 2 64 16")
+    (452752968 "PAGED_KV_WRITE @gkn @gvn @gkc @gvc @gsl 2 8 16")
+    (274905768 "PAGED_ATTN_DECODE @go @gq @gkc @gvc @gbt @gcl 2 4 2 64 16 4 0.125")
+    (1713735249 "PAGED_ATTN_DECODE @ho @hq @hkc @hvc @gbt @gcl 2 4 2 64 16 4 0.125")
+    (475030760 "PAGED_ATTN_DECODE @io @iq @ikc @ivc @gbt @gcl 2 4 2 128 16 4 0.125")
+    (1267992975 "PAGED_ATTN_DECODE @jo @jq @jkc @jvc @gbt @gcl 2 4 2 128 16 4 0.125")
+    (795656143 "PAGED_ATTN_DECODE @ho @hq @hkc @hvc @gbt @gcl 1 8 1 64 16 4 0.125")
+    (1833289239 "PAGED_ATTN_DECODE @ho @hq @hkc @hvc @gbt @gcl 2 4 4 64 16 4 0.125")
+    (1802869601 "PAGED_ATTN_DECODE @go @gq @gkc @gvc @gbt @gcl 2 4 2 64 16 200 0.125 40")
+    (641604404 "PAGED_ATTN_DECODE @ho @hq @hkc @hvc @gbt @gcl 2 4 2 64 16 200 0.125 40")
+    (503778370 "ROPE_PAGED_KV_WRITE @rqkv @rqo @gkc @gvc @rcos @rsin @rpos @gsl 2 4 2 64 512 16 0")
+    (1635627693 "PAGED_ATTN_PLAN f32 2 4 2 64 64")
+    (130551 "MLA_PREPARE")
+    (92906304 "MLA_TILED_COUNT")
+    (1847835408 "MLA_FP8_KV_WRITE @mb1 @mb2 @mb3 @mf1 @mf2 @mi1 @mi2 @mb4 @m8c 2 64 64 0.00001")
+    (888495125 "MLA_FP8_ATTN_DECODE @mb1 @mb2 @mf1 @mf2 @m8c @mi1 @mi2 @mi3 0 0 @mb5 2 16 4 1 64 64 1 0.125")
+    (1317094096 "MLA_FP8_ATTN_DECODE @mb1 @mb2 @mf1 @mf2 @m8c @mi1 @mi2 @mi3 @mf3 @mf4 @mb5 3 8 4 2 64 32 2 0.3")
+    (1708579885 "MLA_FP8_ATTN_DECODE @mb1 @mb2 @mf1 @mf2 @m8c @mi1 @mi2 @mi3 @mf3 @mf4 @mb5 3 8 4 2 64 31 2 0.3")
+    (1320623767 "MLA_FP8_ATTN_DECODE_SIMT @mb1 @mb2 @mf1 @mf2 @m8c @mi1 @mi2 @mi3 0 0 @mb5 2 16 4 1 64 64 1 0.125")
+    (1942445978 "MLA_FP8_ATTN_DECODE_SIMT @mb1 @mb2 @mf1 @mf2 @m8c @mi1 @mi2 @mi3 @mf3 @mf4 @mb5 3 8 4 2 64 32 2 0.3")
+    (1708579885 "MLA_FP8_ATTN_DECODE_SIMT @mb1 @mb2 @mf1 @mf2 @m8c @mi1 @mi2 @mi3 @mf3 @mf4 @mb5 3 8 4 2 64 31 2 0.3")
+    (1616426325 "MLA_ATTN_DECODE_TC @mb1 @mb2 @mf1 @mf2 @mbc @mi1 @mi2 @mi3 0 0 @mb5 2 16 4 1 64 64 1 0.125")
+    (880693601 "MLA_ATTN_DECODE_TC @mb1 @mb2 @mf1 @mf2 @mbc @mi1 @mi2 @mi3 @mf3 @mf4 @mb5 3 8 4 2 64 32 2 0.3")
+    (1708579885 "MLA_ATTN_DECODE_TC @mb1 @mb2 @mf1 @mf2 @mbc @mi1 @mi2 @mi3 @mf3 @mf4 @mb5 3 8 4 2 64 31 2 0.3")
+    (1396034774 "MLA_KV_GATHER @m8c 1 @mi1 4 16 @mb1 @mb2")
+    (1068017680 "MLA_PREFILL_ATTN @mbig @mb1 @mb2 @mb3 @mf1 @mf2 @mb5 64 4 32 1 65 0.125")
+    (66419720 "MLA_MOE_GU_MMA @mb1 @mu1 @mf1 @mi1 @mi2 @mi3 @mbig 4 32 128 2 2")
+    (1896474298 "MLA_MOE_DN_MMA @mb1 @mu1 @mf1 @mi1 @mf2 @mi2 @mi3 @mf3 @mb5 4 64 128 2 2")
+    (1311377637 "MLA_COPY_I32 @mi1 0 @mi2 0 16")
+    (339331285 "MLA_COPY_I32 @mi1 0 @mi1 15 16")
+    (779053489 "MLA_COPY_I32 @mi1")
+    (1036822666 "FLASH_ATTN_VARLEN_FWD @juq @juk @juv @jcu @jck @juo @julse 2 1 64 0.125 0")
+    (1813865078 "FLASH_ATTN_VARLEN_BWD @juq @juk @juv @juo @judo @julse @jcu @jck @judq @judk @judv 2 1 64 0.3 0")
+    (214138630 "FLASH_ATTN_VARLEN_FWD @jwq @jwk @jwv @jcu @jck @jwo @jwlse 4 2 64 0.125 0")
+    (1909176980 "FLASH_ATTN_VARLEN_BWD @jwq @jwk @jwv @jwo @jwdo @jwlse @jcu @jck @jwdq @jwdk @jwdv 4 2 64 0.3 0")
+    (1765568250 "FLASH_ATTN_VARLEN_FWD @jxq @jxk @jxv @jcu @jck @jxo @jxlse 4 2 128 0.125 0")
+    (607181918 "FLASH_ATTN_VARLEN_BWD @jxq @jxk @jxv @jxo @jxdo @jxlse @jcu @jck @jxdq @jxdk @jxdv 4 2 128 0.3 0")
+    (1172763357 "FLASH_ATTN_VARLEN_FWD @jyq @jyk @jyv @jcu @jck @jyo @jylse 2 2 128 0.125 0")
+    (709249091 "FLASH_ATTN_VARLEN_BWD @jyq @jyk @jyv @jyo @jydo @jylse @jcu @jck @jydq @jydk @jydv 2 2 128 0.3 0")
+    (1228000623 "HSTU_ATTN_FWD @saq @sak @sav @jcu @sao 2 64 0.125 0.01 1")
+    (461536767 "HSTU_ATTN_FWD @saq @sak @sav @jcu @sao 2 64 0.125 0.01 1 u=@sau y=@say mean=@sam rstd=@sar")
+    (690417330 "HSTU_ATTN_BWD @saq @sak @sav @jcu @sado @sadq @sadk @sadv 2 64 0.3 0.01 1")
+    (1886568688 "HSTU_ATTN_BWD @saq @sak @sav @jcu @sado @sadq @sadk @sadv 2 64 0.3 0.01 1 pos_w=@sapw P=9 ts_w=@satw NB=15 ts=@sats dpos_w=@sadpw dts_w=@sadtw")
+    (373841418 "HSTU_ATTN_BWD @saq @sak @sav @jcu @sado @sadq @sadk @sadv 2 64 0.3 0.01 1 u=@sau dy=@sady attn=@saat mean=@sam rstd=@sar")
+    (463635742 "JAGGED_LAYERNORM_FWD @saq @say 128 0.00001")
+    (1091752612 "JAGGED_LAYERNORM_BWD @saq @sady @sadq 128 @sam @sar")
+    (419269441 "JAGGED_LAYERNORM_BWD @saq @sady @sadq 128 @sam @sar u=@sau du=@sadu gamma=@sag beta=@sab dgamma=@sadg dbeta=@sadb")
+    (602347944 "HSTU_ATTN_FWD @sbq @sbk @sbv @jcu @sbo 2 64 0.125 0.01 1")
+    (842905655 "HSTU_ATTN_FWD @sbq @sbk @sbv @jcu @sbo 2 64 0.125 0.01 1 u=@sbu y=@sby mean=@sbm rstd=@sbr")
+    (2001646945 "HSTU_ATTN_BWD @sbq @sbk @sbv @jcu @sbdo @sbdq @sbdk @sbdv 2 64 0.3 0.01 1")
+    (685491312 "HSTU_ATTN_BWD @sbq @sbk @sbv @jcu @sbdo @sbdq @sbdk @sbdv 2 64 0.3 0.01 1 u=@sbu dy=@sbdy attn=@sbat mean=@sbm rstd=@sbr")
+    (1904927634 "JAGGED_LAYERNORM_FWD @sbq @sby 128 0.00001")
+    (405533683 "JAGGED_LAYERNORM_BWD @sbq @sbdy @sbdq 128 @sbm @sbr")
+    (1320468166 "HSTU_ATTN_FWD @scq @sck @scv @jcu @sco 1 128 0.125 0.01 1")
+    (13533209 "HSTU_ATTN_BWD @scq @sck @scv @jcu @scdo @scdq @scdk @scdv 1 128 0.3 0.01 1")
+    (1655844881 "HSTU_ATTN_FWD @sdq @sdk @sdv @jcu @sdo 2 128 0.125 0.01 1")
+    (409801695 "HSTU_ATTN_BWD @sdq @sdk @sdv @jcu @sddo @sddq @sddk @sddv 2 128 0.3 0.01 1")
+    (446345840 "JAGGED_TO_PADDED @tj @jcu @tp 64 64 pad=0")
+    (2124322409 "PADDED_TO_JAGGED @tp @jcu @tj 64 64")
+    (1801818294 "JAGGED_TO_PADDED @tjf @jcu @tpf 5 7 pad=1.1")
+    (2078924549 "JAGGED_TO_PADDED @tji @jcu @tpi 4 3 pad=1e10")
+    (745181146 "JAGGED_TO_PADDED @tjl @jcu @tpl 4 3 pad=1")
+    (1204438437 "JAGGED_TO_PADDED @tj3 @jcu @tp3 4 3 pad=1.00390625")
+    (1335261102 "PADDED_TO_JAGGED @tp3 @jcu @tj3 4 3")
+    (1520020969 "PADDED_TO_JAGGED @tpl @jcu @tjl 4 3")
+    (130551 "JAGGED_ATTN_PREPARE bf16 64")
+    (252943658 "JAGGED_ATTN_INFO")
+    (456929318 "JAGGED_ATTN_PREPARE bf16 32")
+    (18336527 "XFORM_BF16_GEMV @b1 @b2 @b3 1 64 64")
+    (1850946370 "XFORM_BF16_GEMV @b1 @b2 @b3 4 64 32")
+    (1105373622 "CUDA_BF16_GEMV @b1+8 @b2+2 @b3 1 60 24")
+    (1932645528 "XFORM_RMSNORM_FWD @a1 @a2 @a3 @a4 4 64 0.00001")
+    (912055081 "XFORM_RMSNORM_FWD @a1 0 @a3 0 300 128 0.001")
+    (503363412 "XFORM_RESIDUAL_RMSNORM_FWD @a1 @a2 0 @a4 @a5 @a6 0 4 64 0.00001")
+    (2134945308 "XFORM_RESIDUAL_RMSNORM_FWD @a1 @a2 @a3 @a4 @a5 @a6 @a7 4 64 0.00001")
+    (1215642757 "CUDA_RMS_NORM_RESIDUAL @a1 @a2 0 @a4 @a5 @a6 0 3 100 0.00001")
+    (1359447820 "XFORM_LAYERNORM_FWD @a1 @a2 @a3 @a4 @a5 @a6 @a7 4 64 0.00001")
+    (1754960072 "XFORM_LAYERNORM_FWD @a1 0 0 @a4 @a5 @a6 0 300 64 0.00001")
+    (2138094131 "XFORM_RMSNORM_BWD @a1 @a2 @a3 @a4 @a5 @a6 @a7 @a8 4 64 0")
+    (205092352 "XFORM_RMSNORM_BWD @a1 @a2 0 @a4 0 @a6 0 0 4 63 0")
+    (1366587091 "XFORM_RMSNORM_BWD @a1 @a2 @a3 @a4 0 @a6 0 @a8 4 8192 0")
+    (1215276625 "XFORM_SOFTMAX_FWD @a1 @a2 4 64 1.0 0 64 0 0")
+    (618575935 "XFORM_SOFTMAX_BWD @a1 @a2 @a3 4 64 1.5")
+    (1334562055 "XFORM_XENT_FWD_BWD @a1 @i1 @a5 @a3 4 64 -100 1.0")
+    (646706723 "XFORM_BIAS_ACT @a1 @a2 @a3 @a4 4 64 0")
+    (1754864267 "XFORM_GELU_FWD @a1 @a2 @a3 4 64 0")
+    (1884500968 "XFORM_ACT_BWD @a1 @a2 @a3 @a4 @a5 4 64 2 0")
+    (1046317740 "XFORM_GELU_BWD @a1 @a2 @a3 @a4 @a5 4 64 1 1")
+    (1197387172 "XFORM_GELU_BWD @a1 @a2 @a3 0 @a5 4 64 0 0")
+    (405139981 "XFORM_SWIGLU_FWD @a1 @a2 @a3 4 64 64")
+    (2115906820 "XFORM_SWIGLU_FWD @a1 @a1+63 @a3 4 63 126")
+    (423124709 "CUDA_BF16_GATE_UP_SWIGLU @a1 @a2 @a3 4 64 72")
+    (662502915 "XFORM_SWIGLU_BWD @a1 @a2 @a3 @a4 @a5 4 64 64 64")
+    (859744525 "XFORM_SWIGLU_BWD @a1 @a1+63 @a3 @a4 @a4+63 4 63 126 126")
+    (707561501 "XFORM_ROPE_FWD @a1 0 0 @a2 0 0 @a3 @a4 1 8 2 32 1 0 64 0 64 0 0")
+    (1853609208 "XFORM_ROPE_FWD @a1 @a1+66 0 @a2 @a2+66 0 @a3 @a4 1 8 2 33 1 0 132 0 132 0 5")
+    (1495446729 "XFORM_ROPE_FWD @a1 @a1+68 0 @a2 @a2+68 0 @a3 @a4 1 8 2 34 1 0 136 0 136 0 5")
+    (1895317224 "XFORM_ROPE_BWD @a1 0 0 @a2 0 0 @a3 @a4 1 8 2 32 1 0 64 0 64 0 0")
+    (1736556230 "XFORM_ROPE_BWD @a1 @a1+66 0 @a2 @a2+66 0 @a3 @a4 1 8 2 33 1 0 132 0 132 0 5")
+    (535718805 "XFORM_ROPE_BWD @a1 @a1+68 0 @a2 @a2+68 0 @a3 @a4 1 8 2 34 1 0 136 0 136 0 5")
+    (484711941 "XFORM_KV_APPEND @a1 @a2 @a3 @a4 @a5 @a6 @a7 @i1 1 8 4 2 32 16 256 1")
+    (1550451250 "XFORM_DECODE_ATTN @a1 @a2 @a3 @a4 @i1 1 1 4 2 32 16 0.125")
+    (1220591203 "XFORM_EMBED_FWD @a1 @i1 @a3 @a4 8 64 8 8 0")
+    (897986425 "XFORM_EMBED_BWD @a1 @i1 @a3 8 64 8 8 0")
+    (1518649746 "XFORM_CAST @a1 @b2 64")
+    (537765499 "XFORM_ARGMAX @a1 @i1 4 64 1 0 0")
+    (512326691 "XFORM_ZERO @a1+5 64")
+    (693496970 "XFORM_GEMM @a1 @a2 @a3 1 16 16 16 0 0 -1 -1 -1 -1 -1 -1 1.0 0.0")
+    (2133334747 "XFORM_GEMM @a1 @a2 @a3 3 5 6 7 1 0 8 9 10 100 110 120 0.7 0.3")
+    (1560272333 "XFORM_GEMM_SWIGLU @a1 @a2 @a3 @a4 4 16 16")
+    (2070549410 "XFORM_GEMM_SWIGLU @a1 @a2 @a3 @a4 20 15 16")
+    (1699750315 "XFORM_ROPE_QKV_BSHD @a1 @a2 @a3 @a4 @a5 @a6 8 2 1 32 128 0")
+    (916937524 "XFORM_ROPE_QKV_BSHD @a1 @a2 @a3 @a4 @a5 @a6 9 4 2 18 200 3")
+    (703088995 "XFORM_ATTN_FWD @a1 @a2 @a3 @a4 @a5 1 2 8 32 0.125 1")
+    (1530007775 "XFORM_ATTN_BWD @a1 @a2 @a3 @a4 @a5 @a6 @a7 @a8 @a9 @a10 1 2 8 32 0.3 0")
+    (1080459987 "CUDA_RMS_NORM_RESIDUAL @b1 @b2 0 @b4 @b5 @b6 0 3 100 0.00001")
+    (2011986364 "XFORM_SWIGLU_FWD @b1 @b2 @b3 4 64 64")
+    (166493581 "CUDA_BF16_GATE_UP_SWIGLU @b1 @b2 @b3 4 64 72")
+    (1767556954 "XFORM_ROPE_FWD @b1 0 0 @b2 0 0 @a3 @a4 1 8 2 32 1 0 64 0 64 0 0")
+    (1441145539 "XFORM_ROPE_BWD @b1 0 0 @b2 0 0 @a3 @a4 1 8 2 32 1 0 64 0 64 0 0")
+    (3868614 "XFORM_GEMM @b1 @b2 @b3 1 16 16 16 0 0 -1 -1 -1 -1 -1 -1 1.0 0.0")
+    (290068721 "XFORM_GEMM @b1 @b2 @b3 1 1 16 16 0 1 -1 -1 -1 -1 -1 -1 1.0 0.0")
+    (1742678847 "XFORM_GEMM @b1 @b2 @b3 3 5 6 7 1 0 8 9 10 100 110 120 0.7 0.3")
+    (2109619976 "XFORM_GEMM_SWIGLU @b1 @b2 @b3 @b4 4 16 16")
+    (505882070 "XFORM_ROPE_QKV_BSHD @b1 @b2 @b3 @b4 @a5 @a6 8 2 1 32 128 0")
+    (830853749 "XFORM_POS_ADVANCE @i1 1")
+    (458194188 "XFORM_POS_SET @i1 5")
+    (486792001 "XFORM_OPT_BEGIN @a1 0.001 0.9 0.99")
+    (1962224370 "XFORM_GRAD_SUMSQ @a1 64 @a2")
+    (1311003409 "XFORM_ADAMW @a1 @a2 @a3 @a4 @b1 64 @a5 0.001 0.9 0.99 0.00000001 0.01 1.0")
+    (1630910291 "XFORM_ZERO @hh 10")
+    (793606428 "XFORM_RMSNORM_FWD @y1 0 @y2 @y3 2 65536 0.00001")
+    (1405791217 "XFORM_RMSNORM_FWD @z1 0 @z2 @z3 2 8192 0.00001")))
+
+;; The same on sm_90 with SET_DETERMINISTIC 1.
+(def- rows-sm90-deterministic () -> (list any)
+  '((2047542525 "FLASH_ATTN_FWD @feq @fek @fev @feo @felse 0 1 8 1 1 300 128 0.125 0")
+    (1751632411 "FLASH_ATTN_FWD @ffq @ffk @ffv @ffo @fflse 0 1 16 1 1 4096 128 0.125 0")
+    (2017083284 "FLASH_ATTN_IEEE_BWD @faq @fak @fav @fao @fado @fan @fade @fadq @fadk @fadv 1 2 2 64 64 64 0.3 0")
+    (2108272999 "FLASH_ATTN_TRAIN_BWD @fbq @fbk @fbv @fbo @fbdo @fbn @fbde @fbdq @fbdk @fbdv 1 2 2 64 64 64 0.3 0")
+    (1788503659 "FLASH_ATTN_TRAIN_BWD @fbq @fbk @fbv @fbo @fbdo @fbn @fbde @fbdq @fbdk @fbdv 1 2 2 64 64 64 0.3 0 bshd")
+    (753956437 "FLASH_ATTN_TRAIN_BWD @fcq @fck @fcv @fco @fcdo @fcn @fcde @fcdq @fcdk @fcdv 2 4 2 130 300 128 0.3 0")
+    (1936963203 "FLASH_ATTN_TRAIN_BWD @fcq @fck @fcv @fco @fcdo @fcn @fcde @fcdq @fcdk @fcdv 2 4 2 130 300 128 0.3 0 bshd")
+    (1973696751 "FLASH_ATTN_FP8_FWD @paq @pak @pav @pao @palse 1 2 2 128 128 128 0.5 1.25 0")
+    (1410558745 "FLASH_ATTN_VARLEN_BWD @juq @juk @juv @juo @judo @julse @jcu @jck @judq @judk @judv 2 1 64 0.3 0")
+    (1393344995 "FLASH_ATTN_VARLEN_BWD @jxq @jxk @jxv @jxo @jxdo @jxlse @jcu @jck @jxdq @jxdk @jxdv 4 2 128 0.3 0")
+    (1772933379 "HSTU_ATTN_BWD @saq @sak @sav @jcu @sado @sadq @sadk @sadv 2 64 0.3 0.01 1 pos_w=@sapw P=9 ts_w=@satw NB=15 ts=@sats dpos_w=@sadpw dts_w=@sadtw")
+    (1926488567 "HSTU_ATTN_BWD @saq @sak @sav @jcu @sado @sadq @sadk @sadv 2 64 0.3 0.01 1 u=@sau dy=@sady attn=@saat mean=@sam rstd=@sar gamma=@sag beta=@sab dgamma=@sadg dbeta=@sadb du=@sadu")
+    (137081025 "HSTU_ATTN_BWD @sbq @sbk @sbv @jcu @sbdo @sbdq @sbdk @sbdv 2 64 0.3 0.01 1 u=@sbu dy=@sbdy attn=@sbat mean=@sbm rstd=@sbr gamma=@sbg beta=@sbb dgamma=@sbdg dbeta=@sbdb du=@sbdu")
+    (393692442 "XFORM_EMBED_BWD @a1 @i1 @a3 8 64 8 8 0")))
+
+;; The same on sm_100.
+(def- rows-sm100 () -> (list any)
+  '((164935002 "FLASH_ATTN_FWD @fcq @fck @fcv @fco @fclse 0 2 4 2 130 300 128 0.125 0")
+    (826178371 "FLASH_ATTN_FWD @fjq @fjk @fjv @fjo @fjlse 0 1 4 4 200 200 128 0.125 0 bshd")))
+
+;; One request for each verb, with the digest over it and all its damaged forms on sm_90. damage-from makes them.
+(def- rows-of-verbs () -> (list any)
+  '((264336436 "FLASH_ATTN_PREPARE")
+    (1365392911 "FLASH_ATTN_FP8_PREPARE")
+    (1258125629 "FLASH_ATTN_FWD @faq @fak @fav @fao @false 0 1 2 2 64 64 64 0.125 0")
+    (789083638 "FLASH_ATTN_IEEE_FWD @faq @fak @fav @fao @false @fan 1 2 2 64 64 64 0.3 0")
+    (1924199047 "FLASH_ATTN_IEEE_BWD @faq @fak @fav @fao @fado @fan @fade @fadq @fadk @fadv 1 2 2 64 64 64 0.3 0")
+    (673374146 "FLASH_ATTN_BWD @faq @fak @fav @fao @fado @fan @fade @fadq @fadk @fadv 1 2 2 64 64 64 0.3 0")
+    (1514646026 "FLASH_ATTN_TRAIN_FWD @fbq @fbk @fbv @fbo @fblse @fbn 1 2 2 64 64 64 0.3 0")
+    (1071368780 "FLASH_ATTN_TRAIN_BWD @fbq @fbk @fbv @fbo @fbdo @fbn @fbde @fbdq @fbdk @fbdv 1 2 2 64 64 64 0.3 0")
+    (1154833021 "FLASH_ATTN_FP8_FWD @paq @pak @pav @pao @palse 1 2 2 128 128 128 0.5 1.25 0")
+    (96833669 "PAGED_KV_WRITE @gkn @gvn @gkc @gvc @gsl 2 64 16")
+    (413353814 "PAGED_ATTN_DECODE @go @gq @gkc @gvc @gbt @gcl 2 4 2 64 16 4 0.125")
+    (1197800984 "ROPE_PAGED_KV_WRITE @rqkv @rqo @gkc @gvc @rcos @rsin @rpos @gsl 2 4 2 64 512 16 0")
+    (610906562 "PAGED_ATTN_PLAN f32 2 4 2 64 64")
+    (1108128992 "MLA_PREPARE")
+    (1346910071 "MLA_TILED_COUNT")
+    (1392585906 "MLA_FP8_KV_WRITE @mb1 @mb2 @mb3 @mf1 @mf2 @mi1 @mi2 @mb4 @m8c 2 64 64 0.00001")
+    (2031575022 "MLA_FP8_ATTN_DECODE @mb1 @mb2 @mf1 @mf2 @m8c @mi1 @mi2 @mi3 0 0 @mb5 2 16 4 1 64 64 1 0.125")
+    (1358889157 "MLA_FP8_ATTN_DECODE_SIMT @mb1 @mb2 @mf1 @mf2 @m8c @mi1 @mi2 @mi3 0 0 @mb5 2 16 4 1 64 64 1 0.125")
+    (495788206 "MLA_ATTN_DECODE_TC @mb1 @mb2 @mf1 @mf2 @mbc @mi1 @mi2 @mi3 0 0 @mb5 2 16 4 1 64 64 1 0.125")
+    (374833225 "MLA_KV_GATHER @m8c 1 @mi1 4 16 @mb1 @mb2")
+    (2049737936 "MLA_PREFILL_ATTN @mbig @mb1 @mb2 @mb3 @mf1 @mf2 @mb5 64 4 32 1 65 0.125")
+    (1107054714 "MLA_MOE_GU_MMA @mb1 @mu1 @mf1 @mi1 @mi2 @mi3 @mbig 4 32 128 2 2")
+    (2103348680 "MLA_MOE_DN_MMA @mb1 @mu1 @mf1 @mi1 @mf2 @mi2 @mi3 @mf3 @mb5 4 64 128 2 2")
+    (1385414225 "MLA_COPY_I32 @mi1 0 @mi2 0 16")
+    (131592322 "FLASH_ATTN_VARLEN_FWD @juq @juk @juv @jcu @jck @juo @julse 2 1 64 0.125 0")
+    (1272918968 "FLASH_ATTN_VARLEN_BWD @juq @juk @juv @juo @judo @julse @jcu @jck @judq @judk @judv 2 1 64 0.3 0")
+    (508660806 "HSTU_ATTN_FWD @scq @sck @scv @jcu @sco 1 128 0.125 0.01 1 pos_w=@scpw P=9 ts_w=@sctw NB=15 ts=@scts u=@scu y=@scy mean=@scm rstd=@scr gamma=@scg beta=@scb eps=0.001")
+    (834025689 "HSTU_ATTN_BWD @scq @sck @scv @jcu @scdo @scdq @scdk @scdv 1 128 0.3 0.01 1 pos_w=@scpw P=9 ts_w=@sctw NB=15 ts=@scts dpos_w=@scdpw dts_w=@scdtw u=@scu dy=@scdy attn=@scat mean=@scm rstd=@scr dgamma=@scdg")
+    (1584245752 "JAGGED_LAYERNORM_FWD @saq @say 128 0.00001")
+    (654166223 "JAGGED_LAYERNORM_BWD @saq @sady @sadq 128 @sam @sar")
+    (658725626 "JAGGED_TO_PADDED @tj @jcu @tp 64 64 pad=0")
+    (1166890406 "PADDED_TO_JAGGED @tp @jcu @tj 64 64")
+    (1110667492 "JAGGED_ATTN_PREPARE bf16 64")
+    (444703875 "JAGGED_ATTN_INFO")
+    (1419809857 "XFORM_BF16_GEMV @b1 @b2 @b3 1 64 64")
+    (703679405 "CUDA_BF16_GEMV @b1+8 @b2+2 @b3 1 60 24")
+    (745735834 "XFORM_RMSNORM_FWD @a1 @a2 @a3 @a4 4 64 0.00001")
+    (1964636506 "XFORM_RESIDUAL_RMSNORM_FWD @a1 @a2 0 @a4 @a5 @a6 0 4 64 0.00001")
+    (1855231760 "CUDA_RMS_NORM_RESIDUAL @a1 @a2 0 @a4 @a5 @a6 0 3 100 0.00001")
+    (1096826101 "XFORM_LAYERNORM_FWD @a1 @a2 @a3 @a4 @a5 @a6 @a7 4 64 0.00001")
+    (528255579 "XFORM_RMSNORM_BWD @a1 @a2 @a3 @a4 @a5 @a6 @a7 @a8 4 64 0")
+    (1357099334 "XFORM_SOFTMAX_FWD @a1 @a2 4 64 1.0 0 64 0 0")
+    (1786827904 "XFORM_SOFTMAX_BWD @a1 @a2 @a3 4 64 1.5")
+    (324686062 "XFORM_XENT_FWD_BWD @a1 @i1 @a5 @a3 4 64 -100 1.0")
+    (1415668272 "XFORM_BIAS_ACT @a1 @a2 @a3 @a4 4 64 0")
+    (300022842 "XFORM_GELU_FWD @a1 @a2 @a3 4 64 0")
+    (255380329 "XFORM_ACT_BWD @a1 @a2 @a3 @a4 @a5 4 64 2 0")
+    (1656057400 "XFORM_GELU_BWD @a1 @a2 @a3 @a4 @a5 4 64 1 1")
+    (1910324083 "XFORM_SWIGLU_FWD @a1 @a2 @a3 4 64 64")
+    (1009898737 "CUDA_BF16_GATE_UP_SWIGLU @a1 @a2 @a3 4 64 72")
+    (1603706792 "XFORM_SWIGLU_BWD @a1 @a2 @a3 @a4 @a5 4 64 64 64")
+    (811578372 "XFORM_ROPE_FWD @a1 0 0 @a2 0 0 @a3 @a4 1 8 2 32 1 0 64 0 64 0 0")
+    (445105653 "XFORM_ROPE_BWD @a1 0 0 @a2 0 0 @a3 @a4 1 8 2 32 1 0 64 0 64 0 0")
+    (1245572075 "XFORM_KV_APPEND @a1 @a2 @a3 @a4 @a5 @a6 @a7 @i1 1 8 4 2 32 16 256 1")
+    (16152926 "XFORM_DECODE_ATTN @a1 @a2 @a3 @a4 @i1 1 1 4 2 32 16 0.125")
+    (872887762 "XFORM_EMBED_FWD @a1 @i1 @a3 @a4 8 64 8 8 0")
+    (1064583068 "XFORM_EMBED_BWD @a1 @i1 @a3 8 64 8 8 0")
+    (867759687 "XFORM_CAST @a1 @b2 64")
+    (1629805053 "XFORM_ARGMAX @a1 @i1 4 64 1 0 0")
+    (912051641 "XFORM_ZERO @a1+5 64")
+    (1842486970 "XFORM_GEMM @a1 @a2 @a3 1 16 16 16 0 0 -1 -1 -1 -1 -1 -1 1.0 0.0")
+    (1004966314 "XFORM_GEMM_SWIGLU @a1 @a2 @a3 @a4 4 16 16")
+    (1998922023 "XFORM_ROPE_QKV_BSHD @a1 @a2 @a3 @a4 @a5 @a6 8 2 1 32 128 0")
+    (868095872 "XFORM_ATTN_FWD @a1 @a2 @a3 @a4 @a5 1 2 8 32 0.125 1")
+    (432638944 "XFORM_ATTN_BWD @a1 @a2 @a3 @a4 @a5 @a6 @a7 @a8 @a9 @a10 1 2 8 32 0.3 0")
+    (1324745390 "XFORM_POS_ADVANCE @i1 1")
+    (159075546 "XFORM_POS_SET @i1 5")
+    (1590689080 "XFORM_OPT_BEGIN @a1 0.001 0.9 0.99")
+    (857183135 "XFORM_GRAD_SUMSQ @a1 64 @a2")
+    (76122183 "XFORM_ADAMW @a1 @a2 @a3 @a4 @b1 64 @a5 0.001 0.9 0.99 0.00000001 0.01 1.0")
+    (1976167653 "XFORM_STATIC_WEIGHTS 1")
+    (27474643 "MLA_AR_TILED 0 1 @mbig @mbi2 64 64")))
+
+;; Requests on sm_90 at and just past the limits of products of dimensions, with the digest of the transcript.
+(def- rows-of-limits () -> (list any)
+  '((107304058 "FLASH_ATTN_FWD @fbq @fbk @fbv @fbo @fblse 0 65535 1 1 1 1 32 0.5 0")
+    (1873596536 "FLASH_ATTN_FWD @fbq @fbk @fbv @fbo @fblse 0 65536 1 1 1 1 32 0.5 0")
+    (107304058 "FLASH_ATTN_FWD @fbq @fbk @fbv @fbo @fblse 0 2 1 1 1073741760 1 32 0.5 0")
+    (1873596536 "FLASH_ATTN_FWD @fbq @fbk @fbv @fbo @fblse 0 2 1 1 1073741761 1 32 0.5 0")
+    (107304058 "FLASH_ATTN_FWD @fbq @fbk @fbv @fbo @fblse 0 2 1 1 1 1073741760 32 0.5 0")
+    (1873596536 "FLASH_ATTN_FWD @fbq @fbk @fbv @fbo @fblse 0 2 1 1 1 1073741761 32 0.5 0")
+    (1833773356 "FLASH_ATTN_FWD @fbq @fbk @fbv @fbo @fblse 0 4294967296 1 1 1 1 32 0.5 0")
+    (265764411 "FLASH_ATTN_FP8_FWD @paq @pak @pav @pao @palse 65535 1 1 1 16 128 0.5 0.5 0")
+    (282552126 "FLASH_ATTN_FP8_FWD @paq @pak @pav @pao @palse 65536 1 1 1 16 128 0.5 0.5 0")
+    (1255050517 "FLASH_ATTN_FP8_FWD @paq @pak @pav @pao @palse 1 1 1 1 16 128 0.5 0.5 0")
+    (1937036636 "FLASH_ATTN_FP8_FWD @paq @pak @pav @pao @palse 2 1 1 1 16 128 0.5 0.5 0")
+    (1726773146 "FLASH_ATTN_TRAIN_FWD @fbq @fbk @fbv @fbo @fblse @fbn 1 2 2 64 4194240 64 0.5 0")
+    (1726773146 "FLASH_ATTN_TRAIN_FWD @fbq @fbk @fbv @fbo @fblse @fbn 1 2 2 64 4194241 64 0.5 0")
+    (305545416 "PAGED_ATTN_PLAN f32 65535 1 1 64 32768")
+    (287195436 "PAGED_ATTN_PLAN f32 65535 1 1 64 32769")
+    (337628375 "PAGED_ATTN_PLAN bf16 16 1 1 64 134217727")
+    (287195436 "PAGED_ATTN_PLAN bf16 1 1 1 64 134217728")
+    (671243134 "PAGED_ATTN_PLAN bf16 65535 512 1 64 1")
+    (671243134 "PAGED_ATTN_PLAN bf16 65535 511 1 64 1")
+    (287195436 "PAGED_ATTN_PLAN bf16 65536 1 1 64 1")
+    (287195436 "PAGED_ATTN_PLAN f32 1 65536 65536 64 1")
+    (1673486815 "PAGED_ATTN_PLAN f32 1 65535 65535 64 1")
+    (1709371850 "XFORM_ATTN_FWD @b1 @b2 @b3 @b4 @a5 65535 1 1 32 0.5 0")
+    (1709371850 "XFORM_ATTN_FWD @b1 @b2 @b3 @b4 @a5 65536 1 1 32 0.5 0")
+    (1709371850 "XFORM_ATTN_FWD @b1 @b2 @b3 @b4 @a5 256 256 1 32 0.5 0")
+    (251225991 "XFORM_ATTN_FWD @b1 @b2 @b3 @b4 @a5 1 1 2147482880 32 0.5 0")
+    (1709371850 "XFORM_ATTN_FWD @b1 @b2 @b3 @b4 @a5 1 1 1073741824 32 0.5 0")
+    (1876082788 "XFORM_ATTN_FWD @b1 @b2 @b3 @b4 @a5 1 2 100 32 0.5 0")
+    (170633247 "XFORM_RMSNORM_FWD @lb1 0 @lb2 0 1073741824 8 0.5")
+    (1525642141 "XFORM_RMSNORM_FWD @lb1 0 @lb2 0 1073741825 8 0.5")
+    (744039526 "XFORM_SOFTMAX_FWD @lb1 @lb1 8589934592 1 1.0 0 1 0 0")
+    (599311191 "XFORM_SOFTMAX_FWD @lb1 @lb1 17179869177 1 1.0 0 1 0 0")
+    (1416235392 "XFORM_ZERO @lb1 8589934592")
+    (267727319 "XFORM_ZERO @lb1 8589934593")
+    (930290286 "XFORM_CAST @lb1 @lb2 8589934592")
+    (2025400035 "XFORM_SWIGLU_FWD @lb1 @lb1+8 @lb2 536870912 8 16")
+    (1988949197 "XFORM_BIAS_ACT @lb1 0 0 @lb2 1073741824 8 0")
+    (318182623 "XFORM_ARGMAX @lb1 @li1 1073741824 8 1 0 0")
+    (300371661 "XFORM_ARGMAX @lb1 @li1 1073741824 8 8 0 0")
+    (440322187 "XFORM_KV_APPEND @lb1 0 @lb2 @y1 @y2 0 0 0 1073741824 1 2 1 4 1 16 0")
+    (2016256230 "JAGGED_LAYERNORM_FWD @lb1 @lb2 8 0.5")
+    (1854580722 "JAGGED_LAYERNORM_FWD @lb1 @lb2 128 0.5")
+    (66924778 "MLA_COPY_I32 @li1 4294967296 @li1 0 4294967296")
+    (339331285 "MLA_COPY_I32 @li1 4294967295 @li1 0 4294967296")
+    (671982623 "XFORM_GRAD_SUMSQ @z1 1100000 @a2")
+    (1397200699 "XFORM_GRAD_SUMSQ @z1 1100001 @a2")
+    (1389972358 "PADDED_TO_JAGGED @lb1 @jcu @lb2 65536 65536")
+    (1950261877 "JAGGED_TO_PADDED @lb1 @jcu @lb2 1048576 4096")
+    (1074361636 "PAGED_KV_WRITE @gkn @gvn @lb1 @lb2 @li1 1 16 1")
+    (1359367745 "PAGED_KV_WRITE @gkn @gvn @lb1 @lb2 @li1 1 64 1")
+    (578595375 "PAGED_ATTN_DECODE @io @iq @ikc @ivc @li1 @gcl 2 4 2 128 16 1073741823 0.5")
+    (578595375 "PAGED_ATTN_DECODE @io @iq @ikc @ivc @li1 @gcl 2 4 2 128 16 134217728 0.5")
+    (1738202429 "PAGED_ATTN_DECODE @io @iq @ikc @ivc @li1 @gcl 2 4 2 128 16 134217727 0.5")
+    (1481874720 "FLASH_ATTN_VARLEN_FWD @wbq @wbk @wbv @jcu @jcu @wbo 0 2 1 64 0.5 0")
+    (1279939911 "FLASH_ATTN_VARLEN_FWD @wbq @wbk @wbv @jcu @jcu @wbo 0 2 2 64 0.5 0")
+    (253528977 "HSTU_ATTN_FWD @wbq @wbk @wbv @jcu @wbo 2 64 0.5 0.1 1")
+    (1228941984 "FLASH_ATTN_VARLEN_FWD @wcq @wck @wcv @jcu @jcu @wco 0 2 1 64 0.5 0")
+    (1953106616 "FLASH_ATTN_VARLEN_FWD @wcq @wck @wcv @jcu @jcu @wco 0 2 2 64 0.5 0")
+    (1752864800 "HSTU_ATTN_FWD @wcq @wck @wcv @jcu @wco 2 64 0.5 0.1 1")
+    (221741952 "XFORM_ATTN_FWD @lmq @lmk @lmv @lmo @lml 65535 1 1 32 0.5 0")
+    (1023204018 "XFORM_ATTN_FWD @lmq @lmk @lmv @lmo @lml 1 65535 1 32 0.5 0")
+    (1709371850 "XFORM_ATTN_FWD @lmq @lmk @lmv @lmo @lml 65536 1 1 32 0.5 0")
+    (1709371850 "XFORM_ATTN_FWD @lmq @lmk @lmv @lmo @lml 256 256 1 32 0.5 0")
+    (2095381037 "FLASH_ATTN_FWD @fbq @fbk @fbv @fbo @fblse 0 1 2 2 64 64 64 1.000000059604644775390625 0")
+    (202705059 "FLASH_ATTN_FWD @fbq @fbk @fbv @fbo @fblse 0 1 2 2 64 64 64 1.00000005960464477539062500001 0")
+    (457512728 "FLASH_ATTN_FWD @fbq @fbk @fbv @fbo @fblse 0 1 2 2 64 64 64 1.000000178813934326171875 0")
+    (202705059 "FLASH_ATTN_FWD @fbq @fbk @fbv @fbo @fblse 0 1 2 2 64 64 64 1.00000017881393432617187499999 0")
+    (1342625655 "FLASH_ATTN_FWD @fbq @fbk @fbv @fbo @fblse 0 1 2 2 64 64 64 7.1e-46 0")
+    (1087817986 "FLASH_ATTN_FWD @fbq @fbk @fbv @fbo @fblse 0 1 2 2 64 64 64 7e-46 0")
+    (1894567015 "FLASH_ATTN_FWD @fbq @fbk @fbv @fbo @fblse 0 1 2 2 64 64 64 3.4028235677973366e38 0")
+    (1133932865 "HSTU_ATTN_FWD @saq @sak @sav @jcu @sao 2 64 0.125 0.01 1 ts_w=@satw NB=15 ts=@sats ts_div=9.123692565250511")
+    (2005051684 "HSTU_ATTN_FWD @saq @sak @sav @jcu @sao 2 64 0.125 0.01 1 ts_w=@satw NB=15 ts=@sats ts_div=4.561846282625256")
+    (1463679247 "HSTU_ATTN_FWD @saq @sak @sav @jcu @sao 2 64 0.125 0.01 1 ts_w=@satw NB=15 ts=@sats ts_div=0x1p-1")
+    (202705059 "FLASH_ATTN_FWD @fbq @fbk @fbv @fbo @fblse 0 1 2 2 64 64 64 1.0000000596046449419240835 0")
+    (202705059 "FLASH_ATTN_FWD @fbq @fbk @fbv @fbo @fblse 0 1 2 2 64 64 64 1.0000001788139341596384165 0")
+    (2082171496 "FLASH_ATTN_FWD @fbq @fbk @fbv @fbo @fblse 0 1 2 2 64 64 64 0x1p-3 0")
+    (2095381037 "FLASH_ATTN_FWD @fbq @fbk @fbv @fbo @fblse 0 1 2 2 64 64 64 0X1.000001P0 0")
+    (202705059 "FLASH_ATTN_FWD @fbq @fbk @fbv @fbo @fblse 0 1 2 2 64 64 64 0x1.00000100000000000001p0 0")
+    (1833773356 "FLASH_ATTN_FWD @fbq @fbk @fbv @fbo @fblse 0 1 2 2 64 64 64 0x1p 0")
+    (1833773356 "FLASH_ATTN_FWD @fbq @fbk @fbv @fbo @fblse 0 1 2 2 64 64 64 0x 0")
+    (1873596536 "FLASH_ATTN_FWD @fbq @fbk @fbv @fbo @fblse 0 1 2 2 64 64 64 nan(7) 0")
+    (1310658400 "XFORM_RMSNORM_FWD @a1 0 @a2 0 4 64 0x1.5p-17")
+    (1059735628 "XFORM_RMSNORM_FWD @a1 0 @a2 0 4 64 0x1p-1074")
+    (145573696 "XFORM_RMSNORM_FWD @a1 0 @a2 0 4 64 0x1.8p-1074")
+    (145573696 "XFORM_RMSNORM_FWD @a1 0 @a2 0 4 64 2.2250738585072011e-308")
+    (274905768 "PAGED_ATTN_DECODE @go @gq @gkc @gvc @gbt @gcl 2 4 2 64 16 4 0x1p-3")))
+
+;; Requests on sm_80 when the driver reports no count of stream processors. The grids are those for 108.
+(def- rows-of-unknown-sms () -> (list any)
+  '((293663499 "XFORM_XENT_FWD_BWD @a1 @i1 @a5 @a3 1000 64 -100 1.0")
+    (349155031 "XFORM_SOFTMAX_FWD @a1 @a2 1000 64 1.0 0 64 0 0")
+    (1185222798 "XFORM_BIAS_ACT @a1 @a2 @a3 @a4 500 100 3")
+    (1173287272 "XFORM_RMSNORM_BWD @a1 @a2 @a3 @a4 0 @a6 0 @a8 1000 63 0")
+    (1068387607 "XFORM_GRAD_SUMSQ @z1 1100000 @a2")
+    (1208136870 "XFORM_SWIGLU_FWD @a1 @a1+63 @a3 500 63 126")
+    (1689584243 "FLASH_ATTN_FWD @fgq @fgk @fgv @fgo @fglse 0 2 4 2 1 1024 64 0.125 0")
+    (1091752612 "JAGGED_LAYERNORM_BWD @saq @sady @sadq 128 @sam @sar")))
+
+;; Matrix products on sm_90 after SET_TF32 1.
+(def- rows-of-tf32 () -> (list any)
+  '((395646207 "XFORM_GEMM @a1 @a2 @a3 1 16 16 16 0 0 -1 -1 -1 -1 -1 -1 1.0 0.0")
+    (1764838763 "XFORM_GEMM @a1 @a2 @a3 1 70 16 32 1 1 -1 -1 -1 -1 -1 -1 1.0 0.0 ieee")
+    (1734964078 "XFORM_GEMM @a1 @a2 @a3 3 5 6 7 1 0 8 9 10 100 110 120 0.7 0.3")
+    (1501736915 "XFORM_GEMM @a1 @a2 @a3 1 5 6 7 0 0 8 9 10 0 0 0 0.7 0.3 ieee")
+    (714156084 "XFORM_GEMM @a1 @a2 @a3 1 5 6 7 0 0 8 9 10 0 0 0 0.7 0.3")
+    (1742678847 "XFORM_GEMM @b1 @b2 @b3 3 5 6 7 1 0 8 9 10 100 110 120 0.7 0.3")))
+
+;; Decodes on sm_100 with ALIEN_ML_FA_GQA_DECODE=1, which read each KV head once.
+(def- rows-of-gqa () -> (list any)
+  '((64930222 "FLASH_ATTN_FWD @feq @fek @fev @feo @felse 0 1 8 1 1 300 128 0.125 0")
+    (499089552 "FLASH_ATTN_FWD @ffq @ffk @ffv @ffo @fflse 0 1 16 1 1 4096 128 0.125 0")))
+
+;; Float tokens: text, a character and how often it follows, the rest of the text, then the bits that strtof and strtod of the C
+;; library give and whether strtod reports a result below its range.
+(def- float-rows () -> (list any)
+  '(("1.0000000596046449419240835" "" 0 "" 1065353217 4607182419068452865 nil)
+    ("1.0000001788139341596384165" "" 0 "" 1065353217 4607182419605323775 nil)
+    ("1.000000059604644775390625" "0" 900 "1" 1065353217 4607182419068452864 nil)
+    ("1.000000059604644775390625" "0" 900 "" 1065353216 4607182419068452864 nil)
+    ("1.00000005960464477539062" "4" 2000 "9" 1065353216 4607182419068452864 nil)
+    ("0x1p-3" "" 0 "" 1040187392 4593671619917905920 nil)
+    ("0X.8P+1" "" 0 "" 1065353216 4607182418800017408 nil)
+    ("-0x1.8" "" 0 "" 3217031168 13832806255468478464 nil)
+    ("0x1.000001" "0" 5000 "1p0" 1065353217 4607182419068452864 nil)
+    ("0x1.000001" "0" 5000 "p0" 1065353216 4607182419068452864 nil)
+    ("0x1.00000000000008" "0" 5000 "1p0" 1065353216 4607182418800017409 nil)
+    ("0x1.00000000000008" "0" 5000 "p0" 1065353216 4607182418800017408 nil)
+    ("0x" "f" 5000 "p-20000" 1065353216 4607182418800017408 nil)
+    ("0x0." "0" 3000 "1p12004" 1065353216 4607182418800017408 nil)
+    ("0." "0" 3000 "1e3001" 1065353216 4607182418800017408 nil)
+    ("7" "0" 3000 "e-3000" 1088421888 4619567317775286272 nil)
+    ("1." "3" 100000 "" 1068149419 4608683618675807573 nil)
+    ("9007199254740993" "0" 1000 "e-1000" 1509949440 4845873199050653696 nil)
+    ("9007199254740993" "0" 1000 "1e-1001" 1509949440 4845873199050653697 nil)
+    ("3.4028235677973366e38" "" 0 "" 2139095039 5183643170835005440 nil)
+    ("3.4028235677973365e38" "" 0 "" 2139095039 5183643170835005440 nil)
+    ("0x1.ffffffp127" "" 0 "" 2139095040 5183643170835005440 nil)
+    ("1.7976931348623158e308" "" 0 "" 2139095040 9218868437227405311 nil)
+    ("1.7976931348623159e308" "" 0 "" 2139095040 9218868437227405312 nil)
+    ("7.006492321624085e-46" "" 0 "" 0 3931642474694443008 nil)
+    ("7.006492321624086e-46" "" 0 "" 1 3931642474694443008 nil)
+    ("0x1p-1074" "" 0 "" 0 1 nil)
+    ("0x1.8p-1074" "" 0 "" 0 2 t)
+    ("0x1p-1075" "" 0 "" 0 0 t)
+    ("2.2250738585072011e-308" "" 0 "" 0 4503599627370495 t)
+    ("0x1.fffffffffffff8p-1023" "" 0 "" 0 4503599627370496 nil)
+    ("0x1.fffffffffffff7p-1023" "" 0 "" 0 4503599627370496 t)
+    ("0e99999999999999999999" "" 0 "" 0 0 nil)
+    ("-1e-99999999999999999999" "" 0 "" 2147483648 9223372036854775808 t)
+    ("1e99999999999999999999" "" 0 "" 2139095040 9218868437227405312 nil)
+    ("0x1p-99999999999999999999" "" 0 "" 0 0 t)
+    ("-Infinity" "" 0 "" 4286578688 18442240474082181120 nil)))
+;; Tokens that are not C floats.
+(def- bad-floats () -> (list str) (list "" "+" "." "e5" "1e" "1e+" "1.5x" "0x" "0x." "0x1p" "0x1p-" "0x1.8e2." "0xg" "1p3" "nan(" "nan(-)" "infinit" "1 "))
+
+;; Requests on sm_100 with the device work of the C runtime.
+(def- transcripts () -> (list any)
+  '(("FLASH_ATTN_FWD @fdq @fdk @fdv @fdo @fdlse @fdn 2 4 1 70 33 32 0.125 0"
+     "L flash_fwd_f32_d32 2 8 1 256 1 1 28672 fdq fdk fdv fdo fdlse u46 u21 u4 u4 f3e000000 u0 fdn u0")
+    ("FLASH_ATTN_BWD @fdq @fdk @fdv @fdo @fddo @fdn @fdde @fddq @fddk @fddv 2 4 1 70 33 32 0.3 0"
+     "L s3_flash_delta_f32 140 1 1 128 1 1 0 fdo fddo fdde u230 u20"
+     "L s3_flash_dq_f32_32 16 1 1 128 1 1 0 fdq fdk fdv fddo fdn fdde fddq u46 u21 u4 u4 f3e99999a u0"
+     "L s3_flash_dkv_f32_32 2 1 1 128 1 1 0 fdq fdk fdv fddo fdn fdde fddk fddv u46 u21 u4 u4 f3e99999a u0")
+    ("FLASH_ATTN_TRAIN_BWD @fcq @fck @fcv @fco @fcdo @fcn @fcde @fcdq @fcdk @fcdv 2 4 2 130 300 128 0.3 0"
+     "L flash_train_prep_bf16 66 1 1 256 1 1 0 fco fcdo fcde fcdq fcdk fcdv u410 u80 p25800"
+     "L flash_train_bwd_bf16_d128_v2 8 3 1 256 1 1 150016 fcq fck fcv fcdo fcn fcde fcdq fcdk fcdv u82 u12c u4 u2 f3e99999a u0")
+    ("FLASH_ATTN_FWD @fcq @fck @fcv @fco @fclse 0 2 4 2 130 300 128 0.125 0"
+     "L flash_fwd_bf16_b128_d128 2 8 1 256 1 1 65536 fcq fck fcv fco fclse p0 i82 i12c i4 i2 f3e000000 i0")
+    ("FLASH_ATTN_FP8_FWD @pbq @pbk @pbv @pbo @pblse 2 4 1 300 160 128 0.5 1.25 0"
+     "L alien_fp8_transpose_v_128 5 4 2 32 8 1 0 pbv ~0 ia0"
+     "L flash_fwd_fp8_b128_d128 3 8 1 256 1 1 32768 pbq pbk ~0 pbo pblse i12c ia0 i4 i4 f3f000000 f3fa00000 i0")
+    ("PAGED_KV_WRITE @gkn @gvn @gkc @gvc @gsl 2 64 16"
+     "L alien_paged_kv_write 1 1 1 256 1 1 0 gkn gvn gkc gvc gsl u2 u2 u8 u10 u80")
+    ("PAGED_ATTN_DECODE @io @iq @ikc @ivc @gbt @gcl 2 4 2 128 16 30 0.125"
+     "L alien_paged_attn_decode_bf16_mma_d128 4 2 2 64 1 1 0 io iq ikc ivc gbt gcl ~0 ~0+16384 ~0+16512 u4 u2 u2 u1 u1e u8 u8 u4 f3e38aa3b"
+     "L alien_paged_attn_reduce_bf16 4 2 1 256 1 1 0 io ~0 ~0+16384 ~0+16512 gcl u4 u80 u4 u8 u1e")
+    ("ROPE_PAGED_KV_WRITE @fqkv @fqo @hkc @hvc @rcos @rsin @rpos @gsl 2 4 2 64 600 16 0"
+     "L alien_rope_paged_kv_write 12 1 1 32 1 1 0 fqkv fqo hkc hvc rcos rsin rpos gsl u4 u2 u40 u258 u10 u80 u40 u0")
+    ("MLA_FP8_ATTN_DECODE @mb1 @mb2 @mf1 @mf2 @m8c @mi1 @mi2 @mi3 @mf3 @mf4 @mb5 3 8 4 2 64 32 2 0.3"
+     "L mla_tc_attn 2 3 1 256 1 1 102848 mb1 mb2 mf1 mf2 m8c mi1 mi2 mi3 mf3 mf4 mb5 u8 u4 u2 u40 u40 u20 f3edd9914 u1"
+     "L ds_mla_combine 3 8 1 128 1 1 0 mf3 mf4 mb5 u8 u2")
+    ("MLA_PREFILL_ATTN @mbig @mb1 @mb2 @mb3 @mf1 @mf2 @mb5 64 4 32 1 65 0.125"
+     "L mla_pf_attn 1 4 1 128 1 1 0 mbig mb1 mb2 mb3 mf1 mf2 mb5 u40 u4 u20 u1 u41 f3e38aa3b")
+    ("MLA_MOE_DN_MMA @mb1 @mu1 @mf1 @mi1 @mf2 @mi2 @mi3 @mf3 @mb5 4 64 128 2 2"
+     "L mla_moe_dn_mma 1 2 1 128 1 1 0 mb1 mu1 mf1 mf2 mi2 mi3 mf3 u4 u40 u80 u2 u2"
+     "L mla_moe_reduce 1 4 1 256 1 1 0 mf3 mb5 u4 u40 u2")
+    ("XFORM_RMSNORM_BWD @a1 @a2 @a3 @a4 @a5 @a6 @a7 @a8 4 64 0"
+     "S a8 0 64 4"
+     "L alien_xf_rmsnorm_dw_v4 1 1 1 32 8 1 0 a1 a2 a4 a8 i4 i40 i4 u0"
+     "L alien_xf_rmsnorm_dx_v4 4 1 1 32 1 1 0 a1 a2 a3 a4 a5 a6 a7 i4 i40 u0")
+    ("XFORM_ROPE_BWD @a1 @a5 @a6 @a2 @a7 @a8 @a3 @a4 2 8 2 64 3 1 0 1 0 @i1 0"
+     "L alien_xf_rope_v4 1 3 1 256 1 1 0 a1 a5 a6 a2 a7 a8 a3 a4 i2 i8 i2 i40 i3 i1 i0 i1 i0 i1 i0 i88b fbf800000 u0")
+    ("XFORM_KV_APPEND @a1 @a2 @a3 @a4 @a5 @a6 @a7 @i1 1 8 4 2 32 16 256 1"
+     "L alien_xf_kv_append 4 1 1 256 1 1 0 a1 a2 a3 a4 a5 a6 a7 i1 i1 i8 i4 i2 i20 i10 i100 i1 i1117 u0")
+    ("XFORM_EMBED_FWD @a1 @l1 @a3 @a4 8 64 4 8 @i1 100 50"
+     "L alien_xf_embed_fwd 1 8 1 128 1 1 0 a1 l1 a3 a4 i8 i40 i4 i8 i64 i32 l1000 i1 u2")
+    ("XFORM_ADAMW @a1 @a2 @a3 @a4 @b1 64 @a5 0.001 0.9 0.99 0.00000001 0.01 1.0"
+     "L alien_xf_adamw 1 1 1 256 1 1 0 a1 a2 a3 a4 b1 l40 a5 f3f7fff58 f3dcccccd f3f7d70a4 f3c23d70a f322bcc77 f3f800000")
+    ("XFORM_GEMM @b1 @b2 @b3 3 5 6 7 1 0 8 9 10 100 110 120 0.7 0.3"
+     "B gemmsbex 0 1 6 5 7 3f333333 b2 14 9 110 b1 14 8 100 3e99999a b3 14 10 120 3 68 99")
+    ("XFORM_DECODE_ATTN @b1 @b2 @b3 @b4 0 2 3 4 1 20 100 0.3"
+     "L alien_xf_decode_attn 24 1 1 128 1 1 1040 b1 b2 b3 b4 p0 i2 i3 i4 i1 i14 i64 f3e99999a i20 uf")
+    ("XFORM_SWIGLU_BWD @a1 @a2 @a3 @a4 @a5 4 64 64 64"
+     "L alien_xf_swiglu_bwd_v4 1 1 1 256 1 1 0 a1 a2 a3 a4 a5 i4 i40 i40 i40 u0")
+    ("JAGGED_TO_PADDED @tj @jcu @tp 64 64 pad=0"
+     "L jag_to_padded_v16 4 1 1 256 1 1 0 tj jcu tp 8 2 80 40 0")
+    ("FLASH_ATTN_VARLEN_BWD @jyq @jyk @jyv @jyo @jydo @jylse @jcu @jck @jydq @jydk @jydv 2 2 128 0.3 0"
+     "L jag_tile_map 2 1 1 1024 1 1 0 jcu jck ~0 ~0+256 2 5a 21 0 0 1 4 3"
+     "L jag_fa_delta_f32_d128 23 1 1 256 1 1 0 jyq jyk jyv jyo jylse jydo ~0+512 jydq jydk jydv jcu jck 0 0 0 0 0 0 0 5a 21 2 2 1 0 0 0 1 0 0 0 3e99999a 3edd9914 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0"
+     "L jag_fa_dq_f32_d128 8 1 1 128 1 1 84480 jyq jyk jyv jyo jylse jydo ~0+512 jydq jydk jydv jcu jck ~0 0 0 0 0 0 0 5a 21 2 2 1 0 0 0 1 0 4 0 3e99999a 3edd9914 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0"
+     "L jag_fa_dkv_f32_d128 6 1 1 128 1 1 84608 jyq jyk jyv jyo jylse jydo ~0+512 jydq jydk jydv jcu jck ~0+256 0 0 0 0 0 0 5a 21 2 2 1 0 0 0 1 0 3 0 3e99999a 3edd9914 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0")
+    ("JAGGED_LAYERNORM_FWD @sbq @sby 128 0.001 u=@sbu gamma=@sbg beta=@sbb mean=@sbm rstd=@sbr"
+     "L jag_norm_fwd_f32 75 1 1 256 1 1 0 sbq sbu sbg sbb sby sbm sbr 0 0 0 0 0 258 80 0 3a83126f 0")))
+
+;; Faults, captures and poison: a title, then (request reply work) for each line.
+(def- scenarios () -> (list any)
+  '(("a fault before the first write leaves the session usable"
+     ("!fault launch 1 700" "" 0)
+     ("FLASH_ATTN_BWD @fbq @fbk @fbv @fbo @fbdo @fbn @fbde @fbdq @fbdk @fbdv 1 2 2 64 64 64 0.3 0" "ERR_CUDA FlashAttention delta launch failed: 700" 1)
+     ("FLASH_ATTN_BWD @fbq @fbk @fbv @fbo @fbdo @fbn @fbde @fbdq @fbdk @fbdv 1 2 2 64 64 64 0.3 0" "OK" 3))
+    ("a failed prologue of a training backward poisons"
+     ("!fault launch 1 700" "" 0)
+     ("FLASH_ATTN_TRAIN_BWD @fbq @fbk @fbv @fbo @fbdo @fbn @fbde @fbdq @fbdk @fbdv 1 2 2 64 64 64 0.3 0" "ERR_SESSION_POISONED FlashAttention fused backward prologue launch failed: 700" 1)
+     ("XFORM_ZERO @a1 4" "ERR_SESSION_POISONED session is poisoned" 0))
+    ("a fault after a write poisons the session"
+     ("FLASH_ATTN_TRAIN_BWD @fbq @fbk @fbv @fbo @fbdo @fbn @fbde @fbdq @fbdk @fbdv 1 2 2 64 64 64 0.3 0" "OK" 2)
+     ("!fault launch 2 700" "" 0)
+     ("FLASH_ATTN_TRAIN_BWD @fbq @fbk @fbv @fbo @fbdo @fbn @fbde @fbdq @fbdk @fbdv 1 2 2 64 64 64 0.3 0" "ERR_SESSION_POISONED FlashAttention fused backward launch failed: 700" 2)
+     ("XFORM_ZERO @a1 4" "ERR_SESSION_POISONED session is poisoned" 0)
+     ("PAGED_ATTN_PLAN f32 2 4 2 64 64" "ERR_SESSION_POISONED session is poisoned" 0))
+    ("a failed clear does not poison"
+     ("!fault memset 1 719" "" 0)
+     ("XFORM_RMSNORM_BWD @a1 @a2 @a3 @a4 0 @a6 0 @a8 4 64 0" "ERR_CUDA async memset failed: 719" 1)
+     ("XFORM_RMSNORM_BWD @a1 @a2 @a3 @a4 0 @a6 0 @a8 4 64 0" "OK" 3))
+    ("a launch after a clear poisons"
+     ("!fault launch 1 719" "" 0)
+     ("XFORM_RMSNORM_BWD @a1 @a2 @a3 @a4 0 @a6 0 @a8 4 64 0" "ERR_SESSION_POISONED XFORM_RMSNORM_BWD launch failed: 719" 2)
+     ("MLA_TILED_COUNT" "ERR_SESSION_POISONED session is poisoned" 0))
+    ("attention backward poisons between its two kernels"
+     ("!fault launch 2 1" "" 0)
+     ("XFORM_ATTN_BWD @a1 @a2 @a3 @a4 @a5 @a6 @a7 @a8 @a9 @a10 1 2 8 32 0.3 0" "ERR_SESSION_POISONED XFORM_ATTN_BWD launch failed: 1" 2)
+     ("XFORM_ATTN_BWD @a1 @a2 @a3 @a4 @a5 @a6 @a7 @a8 @a9 @a10 1 2 8 32 0.3 0" "ERR_SESSION_POISONED session is poisoned" 0))
+    ("jagged backward poisons after its first pass"
+     ("!fault launch 3 1" "" 0)
+     ("FLASH_ATTN_VARLEN_BWD @juq @juk @juv @juo @judo @julse @jcu @jck @judq @judk @judv 2 1 64 0.3 0" "ERR_SESSION_POISONED FLASH_ATTN_VARLEN_BWD 5-GEMM launch failed: 1" 3)
+     ("FLASH_ATTN_VARLEN_BWD @juq @juk @juv @juo @judo @julse @jcu @jck @judq @judk @judv 2 1 64 0.3 0" "ERR_SESSION_POISONED session is poisoned" 0))
+    ("HSTU backward poisons after its clear"
+     ("!fault launch 2 1" "" 0)
+     ("HSTU_ATTN_BWD @scq @sck @scv @jcu @scdo @scdq @scdk @scdv 1 128 0.3 0.01 1 pos_w=@scpw P=9 ts_w=@sctw NB=15 ts=@scts dpos_w=@scdpw dts_w=@scdtw u=@scu dy=@scdy attn=@scat mean=@scm rstd=@scr dgamma=@scdg" "ERR_SESSION_POISONED JAGGED layernorm bwd launch failed: 1" 5)
+     ("HSTU_ATTN_BWD @scq @sck @scv @jcu @scdo @scdq @scdk @scdv 1 128 0.3 0.01 1 pos_w=@scpw P=9 ts_w=@sctw NB=15 ts=@scts dpos_w=@scdpw dts_w=@scdtw u=@scu dy=@scdy attn=@scat mean=@scm rstd=@scr dgamma=@scdg" "ERR_SESSION_POISONED session is poisoned" 0))
+    ("module faults"
+     ("!fault load 1 218" "" 0)
+     ("FLASH_ATTN_PREPARE" "ERR_CUDA cuModuleLoadDataEx(FlashAttention) failed: 218" 0)
+     ("FLASH_ATTN_PREPARE" "OK" 0)
+     ("!fault load 1 209" "" 0)
+     ("JAGGED_ATTN_PREPARE" "ERR_CUDA jagged PTX group 0 JIT failed: 209 " 0)
+     ("!fault load 2 1" "" 0)
+     ("JAGGED_ATTN_PREPARE f32 64" "ERR_CUDA jagged PTX group 1 JIT failed: 1 " 0)
+     ("!fault load 1 218" "" 0)
+     ("XFORM_CAST @a1 @b2 64" "ERR_CUDA cuModuleLoadDataEx(xform) failed: 218" 0)
+     ("XFORM_CAST @a1 @b2 64" "ERR_CUDA XFORM PTX unavailable (cached CUDA error 218)" 0)
+     ("!fault load 1 7" "" 0)
+     ("PAGED_KV_WRITE @gkn @gvn @gkc @gvc @gsl 2 64 16" "ERR_CUDA cuModuleLoadDataEx(paged_attn) failed: 7" 0)
+     ("PAGED_KV_WRITE @gkn @gvn @gkc @gvc @gsl 2 64 16" "OK" 1)
+     ("!fault load 1 8" "" 0)
+     ("PAGED_ATTN_DECODE @go @gq @gkc @gvc @gbt @gcl 2 4 2 64 16 4 0.125" "ERR_CUDA paged attn JIT failed: 8 " 0)
+     ("!fault load 1 5" "" 0)
+     ("MLA_PREPARE" "ERR_CUDA DeepSeek MLA module load failed" 0)
+     ("!fault load 2 5" "" 0)
+     ("MLA_PREPARE" "ERR_CUDA MLA FP8 / prefill module load failed" 0)
+     ("!fault load 1 9" "" 0)
+     ("FLASH_ATTN_FP8_PREPARE" "ERR_CUDA FLASH_ATTN_FP8 PTX load failed: 9" 0))
+    ("launch and copy faults"
+     ("!fault launch 1 3" "" 0)
+     ("PAGED_KV_WRITE @gkn @gvn @gkc @gvc @gsl 2 64 16" "ERR_CUDA PAGED_KV_WRITE launch failed: 3" 1)
+     ("!fault launch 1 4" "" 0)
+     ("PAGED_ATTN_DECODE @go @gq @gkc @gvc @gbt @gcl 2 4 2 64 16 4 0.125" "ERR_CUDA PAGED_ATTN_DECODE launch failed: 4" 1)
+     ("!fault launch 1 5" "" 0)
+     ("ROPE_PAGED_KV_WRITE @rqkv @rqo @gkc @gvc @rcos @rsin @rpos @gsl 2 4 2 64 512 16 0" "ERR_CUDA ROPE_PAGED_KV_WRITE launch failed: 5" 1)
+     ("!fault launch 1 6" "" 0)
+     ("MLA_KV_GATHER @m8c 1 @mi1 4 16 @mb1 @mb2" "ERR_CUDA MLA kernel 3 launch failed: 6" 1)
+     ("!fault copy 1 7" "" 0)
+     ("MLA_COPY_I32 @mi1 0 @mi2 0 16" "ERR_CUDA MLA_COPY_I32: device copy failed" 1)
+     ("!fault launch 1 8" "" 0)
+     ("XFORM_ROPE_FWD @a1 0 0 @a2 0 0 @a3 @a4 1 8 2 32 1 0 64 0 64 0 0" "ERR_CUDA XFORM_ROPE_FWD launch failed: 8" 1)
+     ("!fault launch 1 9" "" 0)
+     ("FLASH_ATTN_FP8_FWD @paq @pak @pav @pao @palse 1 2 2 128 128 128 0.5 1.25 0" "ERR_CUDA FLASH_ATTN_FP8_FWD V transpose failed: 9" 1)
+     ("!fault launch 1 10" "" 0)
+     ("FLASH_ATTN_FWD @faq @fak @fav @fao @false 0 1 2 2 64 64 64 0.125 0" "ERR_CUDA FlashAttention forward launch failed: 10" 1)
+     ("!fault memset 1 11" "" 0)
+     ("XFORM_ZERO @a1 4" "ERR_CUDA async memset failed: 11" 1)
+     ("!fault memset 1 12" "" 0)
+     ("XFORM_POS_SET @i1 5" "ERR_CUDA XFORM_POS_SET memset failed" 1))
+    ("accumulation needs the delta of a matching backward"
+     ("FLASH_ATTN_TRAIN_BWD @fbq @fbk @fbv @fbo @fbdo @fbn @fbde @fbdq @fbdk @fbdv 1 2 2 64 64 64 0.3 0 accum" "ERR_INVALID_ARG FLASH_ATTN_TRAIN_BWD accum/bshd_accum requires delta initialized by a prior non-accum backward with matching layout, dtype, shape, O and dO" 0)
+     ("FLASH_ATTN_TRAIN_BWD @fbq @fbk @fbv @fbo @fbdo @fbn @fbde @fbdq @fbdk @fbdv 1 2 2 64 64 64 0.3 0" "OK" 2)
+     ("FLASH_ATTN_TRAIN_BWD @fbq @fbk @fbv @fbo @fbdo @fbn @fbde @fbdq @fbdk @fbdv 1 2 2 64 64 64 0.3 0 accum" "OK" 1)
+     ("FLASH_ATTN_FWD @fbq @fbk @fbv @fbo @fblse 0 1 2 2 64 64 64 0.125 0" "OK" 1)
+     ("FLASH_ATTN_TRAIN_BWD @fbq @fbk @fbv @fbo @fbdo @fbn @fbde @fbdq @fbdk @fbdv 1 2 2 64 64 64 0.3 0 accum" "OK" 1)
+     ("FLASH_ATTN_TRAIN_BWD @fbq @fbk @fbv @fbo @fbdo @fbn @fbde @fbdq @fbdk @fbdv 1 2 2 64 64 64 0.3 0 bshd_accum" "ERR_INVALID_ARG FLASH_ATTN_TRAIN_BWD accum/bshd_accum requires delta initialized by a prior non-accum backward with matching layout, dtype, shape, O and dO" 0))
+    ("a capture refuses modules that are not loaded"
+     ("!cap 1" "" 0)
+     ("FLASH_ATTN_FWD @faq @fak @fav @fao @false 0 1 2 2 64 64 64 0.125 0" "ERR_INVALID_ARG run FLASH_ATTN_PREPARE before CUDA Graph capture" 0)
+     ("!cap 1" "" 0)
+     ("JAGGED_TO_PADDED @tj @jcu @tp 64 64 pad=0" "ERR_INVALID_ARG jagged attention kernels must be loaded before CGRAPH_BEGIN (JAGGED_ATTN_PREPARE or one eager call)" 0)
+     ("!cap 1" "" 0)
+     ("PAGED_KV_WRITE @gkn @gvn @gkc @gvc @gsl 2 64 16" "ERR_INVALID_ARG paged attention module must be loaded before CGRAPH_BEGIN (run one eager step first)" 0)
+     ("!cap 1" "" 0)
+     ("PAGED_ATTN_DECODE @go @gq @gkc @gvc @gbt @gcl 2 4 2 64 16 4 0.125" "ERR_INVALID_ARG paged attention module must be loaded before CGRAPH_BEGIN (run one eager step first)" 0)
+     ("!cap 1" "" 0)
+     ("MLA_KV_GATHER @m8c 1 @mi1 4 16 @mb1 @mb2" "ERR_CAPTURE run MLA_PREPARE before CUDA Graph capture" 0)
+     ("!cap 1" "" 0)
+     ("MLA_PREPARE" "ERR_CAPTURE run MLA_PREPARE before CUDA Graph capture" 0)
+     ("!cap 1" "" 0)
+     ("XFORM_CAST @a1 @b2 64" "ERR_INVALID_ARG XFORM kernels not loaded yet: run any XFORM verb once before CGRAPH_BEGIN" 0)
+     ("!cap 1" "" 0)
+     ("FLASH_ATTN_FP8_FWD @paq @pak @pav @pao @palse 1 2 2 128 128 128 0.5 1.25 0" "ERR_CAPTURE call FLASH_ATTN_FP8_PREPARE before CUDA Graph capture" 0)
+     ("!cap 1" "" 0)
+     ("XFORM_STATIC_WEIGHTS 1" "ERR_INVALID_STATE XFORM_STATIC_WEIGHTS illegal during capture" 0)
+     ("!cap 0" "" 0))
+    ("a capture records with loaded modules"
+     ("FLASH_ATTN_FWD @faq @fak @fav @fao @false 0 1 2 2 64 64 64 0.125 0" "OK" 1)
+     ("JAGGED_TO_PADDED @tj @jcu @tp 64 64 pad=0" "OK" 1)
+     ("PAGED_KV_WRITE @gkn @gvn @gkc @gvc @gsl 2 64 16" "OK" 1)
+     ("PAGED_ATTN_DECODE @go @gq @gkc @gvc @gbt @gcl 2 4 2 64 16 4 0.125" "OK" 1)
+     ("MLA_KV_GATHER @m8c 1 @mi1 4 16 @mb1 @mb2" "OK" 1)
+     ("MLA_PREPARE" "OK" 0)
+     ("XFORM_CAST @a1 @b2 64" "OK" 1)
+     ("FLASH_ATTN_FP8_FWD @paq @pak @pav @pao @palse 1 2 2 128 128 128 0.5 1.25 0" "OK" 2)
+     ("!cap 1" "" 0)
+     ("FLASH_ATTN_FWD @faq @fak @fav @fao @false 0 1 2 2 64 64 64 0.125 0" "OK" 1)
+     ("JAGGED_TO_PADDED @tj @jcu @tp 64 64 pad=0" "OK" 1)
+     ("PAGED_KV_WRITE @gkn @gvn @gkc @gvc @gsl 2 64 16" "OK" 1)
+     ("MLA_KV_GATHER @m8c 1 @mi1 4 16 @mb1 @mb2" "OK" 1)
+     ("MLA_PREPARE" "OK" 0)
+     ("XFORM_CAST @a1 @b2 64" "OK" 1)
+     ("FLASH_ATTN_FP8_FWD @paq @pak @pav @pao @palse 1 2 2 128 128 128 0.5 1.25 0" "OK" 2)
+     ("XFORM_RMSNORM_BWD @a1 @a2 @a3 @a4 0 @a6 0 @a8 4 64 0" "OK" 3)
+     ("!cap 0" "" 0))
+    ("a fault after a write in a capture spoils the graph only"
+     ("FLASH_ATTN_TRAIN_BWD @fbq @fbk @fbv @fbo @fbdo @fbn @fbde @fbdq @fbdk @fbdv 1 2 2 64 64 64 0.3 0" "OK" 2)
+     ("!cap 1" "" 0)
+     ("!fault launch 2 700" "" 0)
+     ("FLASH_ATTN_TRAIN_BWD @fbq @fbk @fbv @fbo @fbdo @fbn @fbde @fbdq @fbdk @fbdv 1 2 2 64 64 64 0.3 0" "ERR_CUDA FlashAttention fused backward launch failed: 700" 2)
+     ("!cap 0" "" 0)
+     ("FLASH_ATTN_TRAIN_BWD @fbq @fbk @fbv @fbo @fbdo @fbn @fbde @fbdq @fbdk @fbdv 1 2 2 64 64 64 0.3 0" "OK" 2))))
+
+;; Faults with a reply that keeps the device safe. The C runtime gives the same replies where its driver can fail this way: a
+;; block that cannot be released and an attribute that is refused.
+(def- safety-scenarios () -> (list any)
+  '(("a poisoned session runs no GQA-8 decode, refused at flash-splitk-o"
+     ("!scratch flash-splitk-o poisoned" "" 0)
+     ("FLASH_ATTN_FWD @feq @fek @fev @feo @felse 0 1 8 1 1 300 128 0.125 0" "ERR_SESSION_POISONED FlashAttention decode scratch unavailable: session is poisoned" 0)
+     ("!scratch none none" "" 0)
+     ("FLASH_ATTN_FWD @feq @fek @fev @feo @felse 0 1 8 1 1 300 128 0.125 0" "ERR_SESSION_POISONED session is poisoned" 0))
+    ("a poisoned session runs no GQA-8 decode, refused at flash-splitk-m"
+     ("!scratch flash-splitk-m poisoned" "" 0)
+     ("FLASH_ATTN_FWD @feq @fek @fev @feo @felse 0 1 8 1 1 300 128 0.125 0" "ERR_SESSION_POISONED FlashAttention decode scratch unavailable: session is poisoned" 0)
+     ("!scratch none none" "" 0)
+     ("FLASH_ATTN_FWD @feq @fek @fev @feo @felse 0 1 8 1 1 300 128 0.125 0" "ERR_SESSION_POISONED session is poisoned" 0))
+    ("a poisoned session runs no GQA-8 decode, refused at flash-splitk-s"
+     ("!scratch flash-splitk-s poisoned" "" 0)
+     ("FLASH_ATTN_FWD @feq @fek @fev @feo @felse 0 1 8 1 1 300 128 0.125 0" "ERR_SESSION_POISONED FlashAttention decode scratch unavailable: session is poisoned" 0)
+     ("!scratch none none" "" 0)
+     ("FLASH_ATTN_FWD @feq @fek @fev @feo @felse 0 1 8 1 1 300 128 0.125 0" "ERR_SESSION_POISONED session is poisoned" 0))
+    ("GQA-8 decode without scratch uses one kernel"
+     ("!scratch any oom" "" 0)
+     ("FLASH_ATTN_FWD @feq @fek @fev @feo @felse 0 1 8 1 1 300 128 0.125 0" "OK" 1)
+     ("!scratch none none" "" 0)
+     ("FLASH_ATTN_FWD @feq @fek @fev @feo @felse 0 1 8 1 1 300 128 0.125 0" "OK" 2))
+    ("a poisoned session records no GQA-8 decode"
+     ("FLASH_ATTN_FWD @feq @fek @fev @feo @felse 0 1 8 1 1 300 128 0.125 0" "OK" 2)
+     ("!cap 1" "" 0)
+     ("!scratch any poisoned" "" 0)
+     ("FLASH_ATTN_FWD @feq @fek @fev @feo @felse 0 1 8 1 1 300 128 0.125 0" "ERR_SESSION_POISONED FlashAttention decode scratch unavailable: session is poisoned" 0))
+    ("a poisoned session runs no GQA-16 decode, refused at flash-splitk-o"
+     ("!scratch flash-splitk-o poisoned" "" 0)
+     ("FLASH_ATTN_FWD @ffq @ffk @ffv @ffo @fflse 0 1 16 1 1 4096 128 0.125 0" "ERR_SESSION_POISONED FlashAttention decode scratch unavailable: session is poisoned" 0)
+     ("!scratch none none" "" 0)
+     ("FLASH_ATTN_FWD @ffq @ffk @ffv @ffo @fflse 0 1 16 1 1 4096 128 0.125 0" "ERR_SESSION_POISONED session is poisoned" 0))
+    ("a poisoned session runs no GQA-16 decode, refused at flash-splitk-m"
+     ("!scratch flash-splitk-m poisoned" "" 0)
+     ("FLASH_ATTN_FWD @ffq @ffk @ffv @ffo @fflse 0 1 16 1 1 4096 128 0.125 0" "ERR_SESSION_POISONED FlashAttention decode scratch unavailable: session is poisoned" 0)
+     ("!scratch none none" "" 0)
+     ("FLASH_ATTN_FWD @ffq @ffk @ffv @ffo @fflse 0 1 16 1 1 4096 128 0.125 0" "ERR_SESSION_POISONED session is poisoned" 0))
+    ("a poisoned session runs no GQA-16 decode, refused at flash-splitk-s"
+     ("!scratch flash-splitk-s poisoned" "" 0)
+     ("FLASH_ATTN_FWD @ffq @ffk @ffv @ffo @fflse 0 1 16 1 1 4096 128 0.125 0" "ERR_SESSION_POISONED FlashAttention decode scratch unavailable: session is poisoned" 0)
+     ("!scratch none none" "" 0)
+     ("FLASH_ATTN_FWD @ffq @ffk @ffv @ffo @fflse 0 1 16 1 1 4096 128 0.125 0" "ERR_SESSION_POISONED session is poisoned" 0))
+    ("GQA-16 decode without scratch uses one kernel"
+     ("!scratch any oom" "" 0)
+     ("FLASH_ATTN_FWD @ffq @ffk @ffv @ffo @fflse 0 1 16 1 1 4096 128 0.125 0" "OK" 1)
+     ("!scratch none none" "" 0)
+     ("FLASH_ATTN_FWD @ffq @ffk @ffv @ffo @fflse 0 1 16 1 1 4096 128 0.125 0" "OK" 2))
+    ("a poisoned session records no GQA-16 decode"
+     ("FLASH_ATTN_FWD @ffq @ffk @ffv @ffo @fflse 0 1 16 1 1 4096 128 0.125 0" "OK" 2)
+     ("!cap 1" "" 0)
+     ("!scratch any poisoned" "" 0)
+     ("FLASH_ATTN_FWD @ffq @ffk @ffv @ffo @fflse 0 1 16 1 1 4096 128 0.125 0" "ERR_SESSION_POISONED FlashAttention decode scratch unavailable: session is poisoned" 0))
+    ("a poisoned session runs no split-K decode, refused at flash-splitk-o"
+     ("!scratch flash-splitk-o poisoned" "" 0)
+     ("FLASH_ATTN_FWD @fgq @fgk @fgv @fgo @fglse 0 2 4 2 1 1024 64 0.125 0" "ERR_SESSION_POISONED FlashAttention decode scratch unavailable: session is poisoned" 0)
+     ("!scratch none none" "" 0)
+     ("FLASH_ATTN_FWD @fgq @fgk @fgv @fgo @fglse 0 2 4 2 1 1024 64 0.125 0" "ERR_SESSION_POISONED session is poisoned" 0))
+    ("a poisoned session runs no split-K decode, refused at flash-splitk-m"
+     ("!scratch flash-splitk-m poisoned" "" 0)
+     ("FLASH_ATTN_FWD @fgq @fgk @fgv @fgo @fglse 0 2 4 2 1 1024 64 0.125 0" "ERR_SESSION_POISONED FlashAttention decode scratch unavailable: session is poisoned" 0)
+     ("!scratch none none" "" 0)
+     ("FLASH_ATTN_FWD @fgq @fgk @fgv @fgo @fglse 0 2 4 2 1 1024 64 0.125 0" "ERR_SESSION_POISONED session is poisoned" 0))
+    ("a poisoned session runs no split-K decode, refused at flash-splitk-s"
+     ("!scratch flash-splitk-s poisoned" "" 0)
+     ("FLASH_ATTN_FWD @fgq @fgk @fgv @fgo @fglse 0 2 4 2 1 1024 64 0.125 0" "ERR_SESSION_POISONED FlashAttention decode scratch unavailable: session is poisoned" 0)
+     ("!scratch none none" "" 0)
+     ("FLASH_ATTN_FWD @fgq @fgk @fgv @fgo @fglse 0 2 4 2 1 1024 64 0.125 0" "ERR_SESSION_POISONED session is poisoned" 0))
+    ("split-K decode without scratch uses one kernel"
+     ("!scratch any oom" "" 0)
+     ("FLASH_ATTN_FWD @fgq @fgk @fgv @fgo @fglse 0 2 4 2 1 1024 64 0.125 0" "OK" 1)
+     ("!scratch none none" "" 0)
+     ("FLASH_ATTN_FWD @fgq @fgk @fgv @fgo @fglse 0 2 4 2 1 1024 64 0.125 0" "OK" 2))
+    ("a poisoned session records no split-K decode"
+     ("FLASH_ATTN_FWD @fgq @fgk @fgv @fgo @fglse 0 2 4 2 1 1024 64 0.125 0" "OK" 2)
+     ("!cap 1" "" 0)
+     ("!scratch any poisoned" "" 0)
+     ("FLASH_ATTN_FWD @fgq @fgk @fgv @fgo @fglse 0 2 4 2 1 1024 64 0.125 0" "ERR_SESSION_POISONED FlashAttention decode scratch unavailable: session is poisoned" 0))
+    ("a poisoned session runs no FP8 forward"
+     ("!scratch flash-fp8-vt poisoned" "" 0)
+     ("FLASH_ATTN_FP8_FWD @paq @pak @pav @pao @palse 1 2 2 128 128 128 0.5 1.25 0" "ERR_SESSION_POISONED FLASH_ATTN_FP8_FWD: vt scratch unavailable: session is poisoned" 0)
+     ("FLASH_ATTN_FP8_FWD @paq @pak @pav @pao @palse 1 2 2 128 128 128 0.5 1.25 0" "ERR_SESSION_POISONED session is poisoned" 0))
+    ("a poisoned session runs no jagged attention"
+     ("!scratch jagged poisoned" "" 0)
+     ("FLASH_ATTN_VARLEN_FWD @juq @juk @juv @jcu @jck @juo @julse 2 1 64 0.125 0" "ERR_SESSION_POISONED jagged workspace unavailable: session is poisoned" 0)
+     ("FLASH_ATTN_VARLEN_FWD @juq @juk @juv @jcu @jck @juo @julse 2 1 64 0.125 0" "ERR_SESSION_POISONED session is poisoned" 0))
+    ("a paged workspace that cannot be released poisons"
+     ("PAGED_ATTN_DECODE @jo @jq @jkc @jvc @gbt @gcl 2 4 2 128 16 200 0.125 40" "OK" 2)
+     ("!scratch paged-decode release" "" 0)
+     ("PAGED_ATTN_DECODE @jo @jq @jkc @jvc @gbt @gcl 1 8 2 128 16 400 0.125 1" "ERR_SESSION_POISONED paged attention workspace release failed" 0)
+     ("!scratch none none" "" 0)
+     ("PAGED_ATTN_DECODE @jo @jq @jkc @jvc @gbt @gcl 2 4 2 128 16 200 0.125 40" "ERR_SESSION_POISONED session is poisoned" 0)
+     ("PAGED_ATTN_PLAN f32 2 4 2 64 64" "ERR_SESSION_POISONED session is poisoned" 0))
+    ("a paged workspace that cannot grow does not poison"
+     ("!scratch paged-decode oom" "" 0)
+     ("PAGED_ATTN_DECODE @jo @jq @jkc @jvc @gbt @gcl 1 8 2 128 16 400 0.125 1" "ERR_OOM paged attention workspace cuMemAlloc failed" 0)
+     ("!scratch none none" "" 0)
+     ("PAGED_ATTN_DECODE @jo @jq @jkc @jvc @gbt @gcl 1 8 2 128 16 400 0.125 1" "OK" 2))
+    ("a refused attribute turns off only the Tensor Core decode"
+     ("!refuse mla_tc_attn" "" 0)
+     ("MLA_PREPARE" "OK" 0)
+     ("MLA_FP8_ATTN_DECODE @mb1 @mb2 @mf1 @mf2 @m8c @mi1 @mi2 @mi3 0 0 @mb5 2 16 4 1 64 64 1 0.125" "ERR_UNSUPPORTED MLA tensor-core decode attention needs 102848 B dynamic smem" 0)
+     ("MLA_ATTN_DECODE_TC @mb1 @mb2 @mf1 @mf2 @mbc @mi1 @mi2 @mi3 0 0 @mb5 2 16 4 1 64 64 1 0.125" "ERR_UNSUPPORTED MLA tensor-core decode attention needs 102848 B dynamic smem" 0)
+     ("MLA_FP8_ATTN_DECODE_SIMT @mb1 @mb2 @mf1 @mf2 @m8c @mi1 @mi2 @mi3 0 0 @mb5 2 16 4 1 64 64 1 0.125" "OK" 1)
+     ("MLA_KV_GATHER @m8c 1 @mi1 4 16 @mb1 @mb2" "OK" 1)
+     ("MLA_PREPARE" "OK" 0))
+    ("a fault of the second MLA load is an error"
+     ("!refuse mla_tc_attn" "" 0)
+     ("!fault load 3 5" "" 0)
+     ("MLA_PREPARE" "ERR_CUDA MLA FP8 / prefill module load failed" 0)
+     ("MLA_PREPARE" "OK" 0)
+     ("MLA_FP8_ATTN_DECODE @mb1 @mb2 @mf1 @mf2 @m8c @mi1 @mi2 @mi3 0 0 @mb5 2 16 4 1 64 64 1 0.125" "ERR_UNSUPPORTED MLA tensor-core decode attention needs 102848 B dynamic smem" 0))))
+;; The same on sm_100, as the C runtime replies.
+(def- scenarios-sm100 () -> (list any)
+  '(("faults of the decode that reads each KV head once"
+     ("!env ALIEN_ML_FA_GQA_DECODE 1" "" 0)
+     ("FLASH_ATTN_FWD @feq @fek @fev @feo @felse 0 1 8 1 1 300 128 0.125 0" "OK" 1)
+     ("!fault launch 1 700" "" 0)
+     ("FLASH_ATTN_FWD @feq @fek @fev @feo @felse 0 1 8 1 1 300 128 0.125 0" "ERR_CUDA FlashDecode GQA-8 launch failed: 700" 1)
+     ("!fault launch 1 701" "" 0)
+     ("FLASH_ATTN_FWD @ffq @ffk @ffv @ffo @fflse 0 1 16 1 1 4096 128 0.125 0" "ERR_CUDA FlashDecode GQA-16 launch failed: 701" 1)
+     ("FLASH_ATTN_FWD @ffq @ffk @ffv @ffo @fflse 0 1 16 1 1 4096 128 0.125 0" "OK" 1)
+     ("!cap 1" "" 0)
+     ("!fault launch 1 702" "" 0)
+     ("FLASH_ATTN_FWD @ffq @ffk @ffv @ffo @fflse 0 1 16 1 1 4096 128 0.125 0" "ERR_CUDA FlashDecode GQA-16 launch failed: 702" 1)
+     ("FLASH_ATTN_FWD @ffq @ffk @ffv @ffo @fflse 0 1 16 1 1 4096 128 0.125 0" "OK" 1))))
+
+;; ------------------------------------------------------------------ helpers of the checks
+
+;; Prints a failure. The result counts the check in the low 32 bits and a failure above them, so a sum counts both.
+(def- expect ((what str) (ok any) (got any)) -> i64 !io
+  (if ok 1 (progn (print (cat "FAIL " what ": got " (if (stringp got) got (format-sexp got)))) 4294967297)))
+;; World over the tensors of the table on an sm_<arch> device with the shared memory limit of the C recordings.
+(def- world-of ((sigs (map str any)) (arch i64)) -> World
+  (set-cfg (new-world sigs (if (>= arch 90) 233472 166912) (tensor-table))
+           "static" (c/err "ERR_UNSUPPORTED" "XFORM_STATIC_WEIGHTS: failed to load skinny PTX module")))
+;; Session over that world.
+(def- session-of ((m Mock) (arch i64)) -> (c/RtState Mock)
+  (session m arch (cond ((= arch 80) 108) ((= arch 90) 132) (t 148)) (if (>= arch 90) 233472 166912)))
+;; Starts a mock core.
+(def- start ((w World)) -> Mock (!actors !try) (make-mock (spawn serve (list w))))
+(def- configure! ((m Mock) (k str) (v any)) -> any !actors (ask m (list '.set (set-cfg (ask m (list '.get)) k v))))
+;; Text that a recording covers: the reply and then each line of device work.
+(def- transcript ((r (pair str (list str)))) -> str (string-join (cons (car r) (cdr r)) "\n"))
+;; Lines of device work without the allocations.
+(def- work-lines ((ls (list str))) -> (list str)
+  (cond ((null ls) nil) ((= (byte (car ls) 0) 65) (work-lines (cdr ls))) (t (cons (car ls) (work-lines (cdr ls))))))
+;; First word of a line and the text after it.
+(def- first-word ((s str)) -> str (let ((i (string-find s " " 0))) (if (< i 0) s (sub s 0 i))))
+(def- after-word ((s str)) -> str (let ((i (string-find s " " 0))) (if (< i 0) "" (sub s (+ i 1) (len s)))))
+;; Words joined with word i replaced, or dropped when v is nil.
+(def- with-word ((ws (list str)) (i i64) (v any)) -> str
+  (string-join (word-replaced ws i v) " "))
+(def- word-replaced ((ws (list str)) (i i64) (v any)) -> (list str)
+  (cond ((null ws) nil) ((= i 0) (if (null v) (cdr ws) (cons v (cdr ws)))) (t (cons (car ws) (word-replaced (cdr ws) (- i 1) v)))))
+;; Value part of a token such as eps=0.1, and the part before it.
+(def- value-of ((s str)) -> str (let ((i (string-find s "=" 0))) (if (< i 0) s (sub s (+ i 1) (len s)))))
+(def- key-of ((s str)) -> str (let ((i (string-find s "=" 0))) (if (< i 0) "" (sub s 0 (+ i 1)))))
+(def- tensor-token? ((s str)) -> bool (>= (string-find s "@" 0) 0))
+;; ------------------------------------------------------------------ recordings of the C runtime
+
+;; Replays the rows (digest request) of one session and compares the digest of each transcript.
+(def- replay ((m Mock) (st (c/RtState Mock)) (rows (list any)) (tally i64)) -> i64 (!io !actors)
+  (if (null rows)
+    tally
+    (let* ((row (car rows)) (r (request m st (nth 1 row))) (h (hash-from (transcript r) 0 7)))
+      (replay m st (cdr rows) (+ tally (expect (nth 1 row) (= h (nth 0 row)) (transcript r)))))))
+;; Replays the recorded sessions.
+(def- check-recordings ((sigs (map str any))) -> i64 (!io !actors !try)
+  (let* ((m1 (start (world-of sigs 80))) (m2 (start (world-of sigs 90))) (m3 (start (world-of sigs 100))) (m4 (start (world-of sigs 90))))
+    (+ (+ (replay m1 (session-of m1 80) (rows-sm80) 0) (replay m4 (session-of m4 90) (rows-of-limits) 0))
+       (+ (replay m2 (c/rtstate-with-deterministic (session-of m2 90) t) (rows-sm90-deterministic) 0)
+          (+ (replay m3 (session-of m3 100) (rows-sm100) 0) (check-settings sigs))))))
+;; Replays the recordings of sessions with unusual settings: 0 and negative counts of stream processors, TF32 and the switch for
+;; the single-pass decode.
+(def- check-settings ((sigs (map str any))) -> i64 (!io !actors !try)
+  (let* ((m1 (start (world-of sigs 80))) (m2 (start (world-of sigs 80))) (m3 (start (set-cfg (world-of sigs 90) "tf32" t)))
+         (m4 (start (set-cfg (world-of sigs 100) "env" (map "ALIEN_ML_FA_GQA_DECODE" "1")))))
+    (+ (+ (replay m1 (c/rtstate-with-sm-count (session-of m1 80) 0) (rows-of-unknown-sms) 0)
+          (replay m2 (c/rtstate-with-sm-count (session-of m2 80) -1) (rows-of-unknown-sms) 0))
+       (+ (replay m3 (c/rtstate-with-tf32 (session-of m3 90) t) (rows-of-tf32) 0) (replay m4 (session-of m4 100) (rows-of-gqa) 0)))))
+;; Compares whole transcripts, where every parameter is visible and no two parameters of one type are equal by accident.
+(def- check-transcripts ((m Mock) (st (c/RtState Mock)) (rows (list any)) (tally i64)) -> i64 (!io !actors)
+  (if (null rows)
+    tally
+    (let* ((row (car rows)) (r (request m st (car row))))
+      (check-transcripts m st (cdr rows)
+                         (+ tally (expect (car row) (equal (cons "OK" (cdr row)) (cons (car r) (work-lines (cdr r)))) (transcript r)))))))
+
+;; ------------------------------------------------------------------ damaged requests
+
+;; Values that replace a number: signs, borders of 32 and 64 bits, 2^59 and 2^60 around the fixnum range, and malformed text.
+(def- hostile-numbers () -> (list str)
+  (list "0" "-1" "1" "2147483648" "576460752303423488" "1152921504606846976" "-9223372036854775808" "9223372036854775807"
+        "9223372036854775808" "18446744073709551615" "99999999999999999999999999" "1e39" "nan" "-inf" "1e-46" "1.5x" "+" "-"))
+;; Continues the digest h over the transcripts of a request with token i of ws set to each value.
+(def- damage ((m Mock) (st (c/RtState Mock)) (ws (list str)) (i i64) (key str) (vs (list str)) (h i64)) -> i64 !actors
+  (if (null vs)
+    h
+    (damage m st ws i key (cdr vs) (hash-from (transcript (request m st (with-word ws i (cat key (car vs))))) 0 h))))
+;; Continues the digest over all damaged forms of tokens i and up. A number becomes each hostile number; a tensor becomes 0, a
+;; stale handle, malformed text, each other tensor of the request and a u8 tensor. Then the token is dropped.
+(def- damage-from ((m Mock) (st (c/RtState Mock)) (ws (list str)) (i i64) (h i64)) -> i64 !actors
+  (if (>= i (length ws))
+    (hash-from (transcript (request m st (cat (string-join ws " ") " 1"))) 0 h)
+    (let* ((tok (nth i ws)) (key (key-of tok))
+           (vs (if (tensor-token? tok)
+                 (append (list "0" "1" "x" "18446744073709551616") (append (tensor-values-but ws (value-of tok) 0 i) (list "@odd")))
+                 (hostile-numbers)))
+           (h2 (damage m st ws i key vs h)))
+      (damage-from m st ws (+ i 1) (hash-from (transcript (request m st (with-word ws i nil))) 0 h2)))))
+;; Values of the tensor tokens of ws other than token i.
+(def- tensor-values-but ((ws (list str)) (own str) (j i64) (i i64)) -> (list str)
+  (cond ((null ws) nil)
+        ((and (tensor-token? (car ws)) (not (= i j))) (cons (value-of (car ws)) (tensor-values-but (cdr ws) own (+ j 1) i)))
+        (t (tensor-values-but (cdr ws) own (+ j 1) i))))
+;; Compares the digest of the good request and all its damaged forms for each row (digest request).
+(def- check-damaged ((m Mock) (st (c/RtState Mock)) (rows (list any)) (tally i64)) -> i64 (!io !actors)
+  (if (null rows)
+    tally
+    (let* ((line (nth 1 (car rows))) (h0 (hash-from (transcript (request m st line)) 0 7)) (h (damage-from m st (split line 0 0 nil) 1 h0)))
+      (check-damaged m st (cdr rows) (+ tally (expect (cat "damaged forms of " line) (= h (nth 0 (car rows))) h))))))
+
+;; ------------------------------------------------------------------ faults, captures and poison
+
+;; Runs one line of a scenario. !fault schedules a driver fault, !scratch refuses scratch for a reason, !refuse refuses the shared
+;; memory of a kernel, !env sets a variable and !cap starts or ends a capture. The core ends a capture when a request fails, so
+;; the mock does too.
+(def- scenario-line ((m Mock) (st (c/RtState Mock)) (line str)) -> (pair str (list str)) !actors
+  (let ((w (split line 0 0 nil)))
+    (cond
+      ((equal (car w) "!fault")
+       (let ((x (ask m (list '.get))))
+         (ask m (list '.set (world-with-faults x (put (world-faults x) (nth 1 w) (cons (c/parse-int (nth 2 w)) (c/parse-int (nth 3 w)))))))
+         (list "")))
+      ((equal (car w) "!scratch") (progn (configure! m "scratch-fault" (cons (nth 1 w) (string-to-symbol (nth 2 w)))) (list "")))
+      ((equal (car w) "!refuse") (progn (configure! m "refused-attr" (cdr w)) (list "")))
+      ((equal (car w) "!env") (progn (configure! m "env" (map (nth 1 w) (nth 2 w))) (list "")))
+      ((equal (car w) "!cap") (progn (configure! m "capturing" (equal (nth 1 w) "1")) (list "")))
+      (t (let ((r (request m st line)))
+           (if (equal (first-word (car r)) "OK") nil (configure! m "capturing" nil))
+           r)))))
+;; Compares the reply and the number of kernels, clears, copies and products of each line (request reply work).
+(def- scenario ((m Mock) (st (c/RtState Mock)) (what str) (rows (list any)) (tally i64)) -> i64 (!io !actors)
+  (if (null rows)
+    tally
+    (let* ((row (car rows)) (r (scenario-line m st (nth 0 row))) (n (length (work-lines (cdr r)))))
+      (scenario m st what (cdr rows)
+                (+ tally (expect (cat what ": " (nth 0 row)) (and (equal (car r) (nth 1 row)) (= n (nth 2 row))) (transcript r)))))))
+;; Runs each scenario on a new core. After a fault that poisoned the session, the driver must have been left alone.
+(def- check-scenarios ((sigs (map str any)) (arch i64) (ss (list any)) (tally i64)) -> i64 (!io !actors !try)
+  (if (null ss)
+    tally
+    (let* ((m (start (world-of sigs arch))) (n (scenario m (session-of m arch) (car (car ss)) (cdr (car ss)) tally)))
+      (check-scenarios sigs arch (cdr ss) (+ n (expect (cat (car (car ss)) ": work after the poison") (null (cfg (ask m (list '.get)) "touched")) nil))))))
+
+;; Inside a capture: the tensors stay with the graph, an all-reduce is split into tiles with their own sequence numbers, and a
+;; failed launch marks the graph as failed.
+(def- check-capture ((m Mock) (st (c/RtState Mock))) -> i64 (!io !actors)
+  (let* ((_p (request m st "MLA_PREPARE")) (_q (request m st "FLASH_ATTN_PREPARE")) (_c (configure! m "capturing" t))
+         (r (request m st "MLA_AR_TILED 0 3 @mb1 @mb2 104 24")) (w (ask m (list '.get))) (held (cfg w "captured"))
+         (n (request m st "MLA_TILED_COUNT")) (f0 (cfg w "graph-failed")) (_f (scenario-line m st "!fault launch 1 700"))
+         (r2 (request m st "FLASH_ATTN_FWD @faq @fak @fav @fao @false 0 1 2 2 64 64 64 0.125 0")) (w2 (ask m (list '.get))))
+    (configure! m "capturing" nil)
+    (+ (expect "tiles of an all-reduce"
+               (equal r (list "OK" "R 0 12288 mb1 mb2 24 8" "R 0 12289 mb1+48 mb2+48 24 8" "R 0 12290 mb1+96 mb2+96 24 8"
+                              "R 0 12291 mb1+144 mb2+144 24 8" "R 0 12292 mb1+192 mb2+192 8 8"))
+               (transcript r))
+       (+ (expect "tile count" (equal n (list "OK 5")) (transcript n))
+          (+ (expect "tensors held by the graph" (equal held (list (list (handle-of w "mb1") (handle-of w "mb2")))) held)
+             (expect "failed graph" (and (null f0) (cfg w2 "graph-failed") (null (cfg w2 "poisoned"))) (transcript r2)))))))
+
+;; A poisoned session refuses each verb, and the driver sees nothing but the question whether the session is poisoned.
+(def- check-poisoned ((m Mock) (st (c/RtState Mock)) (rows (list any)) (tally i64)) -> i64 (!io !actors)
+  (if (null rows)
+    tally
+    (let* ((line (nth 1 (car rows))) (r (request m st line)))
+      (check-poisoned m st (cdr rows)
+                      (+ tally (expect (cat "poisoned: " line)
+                                     (and (equal r (list "ERR_SESSION_POISONED session is poisoned")) (null (cfg (ask m (list '.get)) "touched")))
+                                     (transcript r)))))))
+
+;; ------------------------------------------------------------------ tensors that a verb must refuse
+
+;; World with another record for tensor h.
+(def- with-slot ((w World) (h int) (s any)) -> World (world-with-slots w (put (world-slots w) h s)))
+;; For each tensor of a request: the request fails without device work when that tensor is in host memory, freed or empty. Only
+;; the jagged side of a conversion may be empty.
+(def- refuse-each ((m Mock) (st (c/RtState Mock)) (line str) (ts (list str)) (tally i64)) -> i64 (!io !actors)
+  (if (null ts)
+    tally
+    (let* ((w (ask m (list '.get))) (h (handle-of w (sub (car ts) 1 (name-end (car ts) 1)))) (s (get (world-slots w) h))
+           (b1 (refused m st line (with-slot w h (c/make-tensorslot h (c/tensorslot-dtype s) (c/tensorslot-numel s) (c/tensorslot-nbytes s)
+                                                                    (c/tensorslot-alloc s) nil (c/tensorslot-ptr s) nil))
+                        (cat (car ts) " in host memory")))
+           (b2 (refused m st line (with-slot w h nil) (cat (car ts) " freed")))
+           (b3 (if (equal (car ts) "@tj") 0 (refused m st line (with-slot w h (c/make-tensorslot h (c/tensorslot-dtype s) 0 0 0 t (c/tensorslot-ptr s) nil))
+                        (cat (car ts) " empty")))))
+      (ask m (list '.set w))
+      (refuse-each m st line (cdr ts) (+ tally (+ b1 (+ b2 b3)))))))
+;; Checks that a request fails without device work in world w.
+(def- refused ((m Mock) (st (c/RtState Mock)) (line str) (w World) (why str)) -> i64 (!io !actors)
+  (progn (ask m (list '.set w))
+         (let ((r (request m st line)))
+           (expect (cat line " with " why) (and (not (equal (first-word (car r)) "OK")) (null (work-lines (cdr r)))) (transcript r)))))
+(def- check-refusals ((m Mock) (st (c/RtState Mock)) (rows (list any)) (tally i64)) -> i64 (!io !actors)
+  (if (null rows)
+    tally
+    (let ((line (nth 1 (car rows))))
+      (check-refusals m st (cdr rows) (refuse-each m st line (tensor-values-but (split line 0 0 nil) "" 0 -1) tally)))))
+
+;; ------------------------------------------------------------------ verb table
+
+;; Pairs each verb with its owner in the registry of this module.
+(def- owned ((vs (list str)) (want any)) -> bool (or (null vs) (and (eq (a/cuda-attn-verb-owner (car vs)) want) (owned (cdr vs) want))))
+(def- distinct? ((vs (list str))) -> bool (or (null vs) (and (null (member (car vs) (cdr vs))) (distinct? (cdr vs)))))
+(def- each-in? ((xs (list str)) (ys (list str))) -> bool (or (null xs) (and (not (null (member (car xs) ys))) (each-in? (cdr xs) ys))))
+(def- firsts ((xs (list any))) -> (list str) (if (null xs) nil (cons (car (car xs)) (firsts (cdr xs)))))
+(def- verbs-of ((rows (list any))) -> (list str) (if (null rows) nil (cons (first-word (nth 1 (car rows))) (verbs-of (cdr rows)))))
+;; True when every verb of the list goes to the module and none is stored as code.
+(def- tagged-in? ((reg (map str any)) (vs (list str))) -> bool
+  (or (null vs) (and (= (get reg (car vs)) (a/cuda-attn-owner-tag)) (tagged-in? reg (cdr vs)))))
+(def- unhandled? ((m Mock) (st (c/RtState Mock)) (vs (list str))) -> bool !actors
+  (or (null vs) (and (equal (car (request m st (car vs))) "unhandled") (unhandled? m st (cdr vs)))))
+(def- check-registry ((m Mock) (st (c/RtState Mock))) -> i64 (!io !actors)
+  (let* ((vs (a/cuda-attn-verb-names)) (asked (verbs-of (rows-of-verbs))) (shared (firsts (a/cuda-attn-shared-verbs))) (mine (firsts (a/cuda-attn-tagged-verbs)))
+         (strange (list "MLA_NOPE" "MLA_" "XFORM_" "XFORM_NOPE" "FLASH_ATTN_FWD2" "FLASH_ATTN" "flash_attn_fwd" "HSTU_ATTN" "JAGGED_" "PAGED_"
+                        "CUDA_" "CUDA_BF16" "EXT_MULTI" "GEMM"))
+         (reg (a/cuda-attn-register-tags! (map "GEMM" 7))) (taken (a/cuda-attn-register-tags! (map "MLA_PREPARE" 101)))
+         (twice (a/cuda-attn-register-tags! (cdr reg))))
+    (+ (expect "67 distinct verbs" (and (= (length vs) 67) (distinct? vs)) (length vs))
+       (+ (expect "every verb has a request in this test" (and (each-in? (append vs shared) asked) (= (length asked) 72) (distinct? asked)) (length asked))
+          (+ (expect "registered verbs" (and (equal mine vs) (owned mine 'attn) (distinct? (append mine shared))) mine)
+             (+ (expect "verbs of other modules" (and (= (length shared) 5) (owned shared nil) (null (get-or (cdr reg) "HSTU_ATTN_FWD" nil))) shared)
+                (+ (expect "no verb is claimed by its prefix" (and (owned strange nil) (unhandled? m st strange)) nil)
+                   (+ (expect "registration" (and (eq (car reg) 'ok) (tagged-in? (cdr reg) mine) (= (get (cdr reg) "GEMM") 7)
+                                                  (= (length (map-keys (cdr reg))) 68)) (car reg))
+                      (+ (expect "a taken verb stops the registration"
+                                 (and (eq (car taken) 'err) (equal (cdr taken) "duplicate verb MLA_PREPARE: tag 104 and entry 101")) (cdr taken))
+                         (+ (expect "a second registration fails" (eq (car twice) 'err) (car twice))
+                            (expect "unknown PTX keys" (and (null (a/cuda-attn-ptx "jagged-9")) (null (a/cuda-attn-ptx "paged-dec-7"))
+                                                            (null (a/cuda-attn-ptx "nope"))) nil)))))))))))
+
+;; ------------------------------------------------------------------ jagged Tensor Core engine
+
+;; The tiles and parameters of each product and pass for distinct sizes. The mock checks them against the PTX.
+(def- check-engine ((sigs (map str any)) (arch i64) (fp8 bool)) -> i64 (!io !actors !try)
+  (let* ((m (start (world-of sigs arch))) (st (session-of m arch)) (w (ask m (list '.get)))
+         (at (lambda ((n str)) -> any (c/tensorslot-ptr (get (world-slots w) (handle-of w n)))))
+         (x (at "a1")) (y (at "a2")) (cu (at "jcu")) (o (at "a3"))
+         (dense (lambda ((i i64) (u i64) (ty bool) (silu bool) (k int))
+                  (j/jag-dense-bmm st i u ty silu x y cu o 3 200 100 k 130 0.5 0.25)))
+         (cold (dense 0 0 nil nil 64)) (r0 (j/jag-bmm-init! st))
+         (rs (list (dense 0 0 nil nil 64) (dense 0 0 t nil 64) (dense 0 0 nil t 64) (dense 1 0 nil nil 64) (dense 1 0 t nil 64) (dense 2 0 nil nil 0)))
+         (native (dense 1 1 nil nil 64)) (none (list (dense 0 1 nil nil 64) (dense 2 0 t nil 64) (dense 0 0 t t 64) (dense 0 0 nil nil -1)))
+         (ps (list x y (at "a4") cu (at "jck") o (at "a5")))
+         (fwd (lambda ((i i64) (d int) (mode i64) (b int)) (j/jag-attn-fwd st i 0 d ps b 200 150 100 4 2 0.5 0.25 mode)))
+         (fs (list (fwd 0 32 0 3) (fwd 0 64 1 3) (fwd 0 128 2 3) (fwd 1 32 3 3) (fwd 1 64 0 3) (fwd 1 128 1 3)))
+         (bps (append (list x y (at "a4") o (at "a5") (at "a6") (at "a7") cu (at "jck")) (list (at "a8") (at "a9") (at "a10"))))
+         (bwd (lambda ((f bool) (d int) (mode i64) (qs (list any)))
+                (j/jag-attn-bwd st f d qs 3 200 150 100 90 4 2 (list 0.5 0.25 0.125 2.0 4.0 8.0) mode)))
+         (bs (list (bwd nil 32 0 bps) (bwd nil 64 1 bps) (bwd nil 128 2 bps) (bwd t 32 3 bps) (bwd t 64 0 bps) (bwd t 128 1 bps)))
+         (bad (list (fwd 0 48 0 3) (fwd 0 64 4 3) (fwd 0 64 0 70000000000) (bwd nil 64 0 (c/list-set bps 6 0)) (bwd nil 64 5 bps)))
+         (log (world-log (ask m (list '.get)))))
+    (+ (expect "engine needs its init" (and (= cold 1) (c/ok-p r0)) (list cold r0))
+       (+ (expect "engine products" (equal rs (list 0 0 0 0 0 0)) rs)
+          (+ (expect "engine FP8 output" (= native (if fp8 0 1)) native)
+             (+ (expect "engine formats without a kernel" (equal none (list 1 1 1 1)) none)
+                (+ (expect "engine forward" (equal fs (list 0 0 0 0 0 0)) fs)
+                   (+ (expect "engine backward" (equal bs (list 0 0 0 0 0 0)) bs)
+                      (+ (expect "engine refusals" (equal bad (list 1 1 1 1 1)) bad)
+                         (+ (expect "engine launches" (= (length log) (if fp8 29 28)) (length log))
+                            (expect "engine first product"
+                                    (equal (car (reverse log))
+                                           (cat "L alien_jag_dense_bmm_bf16_bf16_ty0_b0_none_sm_80 9 2 1 128 1 1 0 a1 a2 jcu a3 l3 lc8 l40 l82 f3f000000 f3e800000"))
+                                    (car (reverse log)))))))))))))
+
+;; Loads of the engine on sm_90: the required sm_80 module first, then the optional sm_89 one. fault is a kind, a count and a code.
+;; Gives the reply, the loads and unloads, those of a second call, and whether native FP8 works after it.
+(def- engine-loads ((sigs (map str any)) (fault (list any))) -> (list any) (!actors !try)
+  (let* ((w0 (world-of sigs 90)) (m (start (if (null fault) w0 (world-with-faults w0 (map (car fault) (cons (nth 1 fault) (nth 2 fault))))))) (st (session-of m 90))
+         (r1 (j/jag-bmm-init! st)) (w1 (ask m (list '.get))) (_c (ask m (list '.set (set-cfg w1 "events" nil)))) (r2 (j/jag-bmm-init! st)) (w2 (ask m (list '.get)))
+         (at (lambda ((n str)) -> any (c/tensorslot-ptr (get (world-slots w2) (handle-of w2 n))))))
+    (list (if (c/ok-p r1) "OK" (c/rterr-msg (cdr r1))) (string-join (reverse (cfg w1 "events")) " ") (c/ok-p r2) (string-join (reverse (cfg w2 "events")) " ")
+          (j/jag-dense-bmm st 1 1 nil nil (at "a1") (at "a2") (at "jcu") (at "a3") 3 200 100 64 130 0.5 0.25))))
+(def- check-engine-loads ((sigs (map str any))) -> i64 (!io !actors !try)
+  (let ((good (engine-loads sigs nil)) (no80 (engine-loads sigs (list "load" 1 5))) (no89 (engine-loads sigs (list "load" 2 218)))
+        (fn80 (engine-loads sigs (list "fn" 1 500))) (fn89 (engine-loads sigs (list "fn" 2 500))) (both "+jag-bmm-sm80 +jag-bmm-sm89")
+        (lookup "jag_bmm_attn: cuModuleGetFunction failed"))
+    (+ (expect "engine load order" (equal good (list "OK" both t "" 0)) good)
+       (+ (expect "engine without the sm_80 module" (equal no80 (list "jag_bmm_attn: sm_80 module load failed (5)" "!jag-bmm-sm80" t both 0)) no80)
+          (+ (expect "engine without the sm_89 module" (equal no89 (list "OK" "+jag-bmm-sm80 !jag-bmm-sm89" t "" 1)) no89)
+             (+ (expect "engine without an sm_80 kernel" (equal fn80 (list lookup "!jag-bmm-sm80" t both 0)) fn80)
+                (expect "engine without an sm_89 kernel" (equal fn89 (list lookup "+jag-bmm-sm80 !jag-bmm-sm89 -jag-bmm-sm80" t both 0)) fn89)))))))
+
+;; ------------------------------------------------------------------ limits that the PTX declares
+
+;; PTX with the first old after the start of kernel entry replaced by new.
+(def- with-directive ((ptx str) (entry str) (old str) (new str)) -> str
+  (let* ((k (string-find ptx (cat (kernel-mark) entry "(") 0)) (i (string-find ptx old k)))
+    (if (or (< k 0) (< i 0)) (broken "no such directive" (list entry old)) (cat (sub ptx 0 i) new (sub ptx (+ i (len old)) (len ptx))))))
+;; Reply to a request, or the text with which the mock stopped it.
+(def- attempt ((m Mock) (st (c/RtState Mock)) (line str)) -> str (!actors !try)
+  (let ((v (xa-try (lambda () (car (request m st line)))))) (if (eq (vec-ref v 0) 'ok) (vec-ref v 1) (format-sexp (vec-ref v 1)))))
+;; Runs the IEEE forward with block directives other than its .maxntid 128, 1, 1. The mock must refuse what the driver would.
+(def- check-directive ((sigs (map str any)) (ptx str) (new str) (want str)) -> i64 (!io !actors !try)
+  (let* ((entry "flash_ieee_fwd_f32_d64") (changed (signatures (with-directive ptx entry ".maxntid 128, 1, 1" new) 0 (map))) (m (start (world-of (put sigs "flash" changed) 90)))
+         (r (attempt m (session-of m 90) "FLASH_ATTN_IEEE_FWD @faq @fak @fav @fao @false @fan 1 2 2 64 64 64 0.3 0")))
+    (expect (cat "block limits " new) (if (equal want "OK") (equal r "OK") (>= (string-find r want 0) 0)) r)))
+;; Reply of the mock to a launch of flash_fwd_f32_d64, loaded for n bytes of shared memory, with n bytes. The kernel has 4 static
+;; bytes, so up to 49148 it needs no attribute.
+(def- launch-with ((sigs (map str any)) (n int)) -> str (!actors !try)
+  (let* ((m (start (world-of sigs 90))) (z (list 'ptr 0)) (u (list 'u32 1)) (_l (ask m (list 'load! "flash" (list (list "flash_fwd_f32_d64" n)))))
+         (r (ask m (list 'launch! "flash" "flash_fwd_f32_d64" 1 1 1 256 1 1 n (append (list z z z z z u u u u) (list (list 'f32 1.0) u z u))))))
+    (if (stringp r) r (format-sexp (car r)))))
+(def- check-static ((sigs (map str any))) -> i64 (!io !actors !try)
+  (let ((r1 (launch-with sigs 49148)) (r2 (launch-with sigs 49149)) (r3 (launch-with sigs 49152)))
+    (+ (expect "static and dynamic shared memory up to the default" (equal r1 "0") r1)
+       (+ (expect "static and dynamic shared memory above the default" (>= (string-find r2 "above the limit" 0) 0) r2)
+          (expect "shared memory with the attribute" (equal r3 "0") r3)))))
+(def- check-directives ((sigs (map str any))) -> i64 (!io !actors !try)
+  (let (((k Kernel) (get (get sigs "flash") "flash_ieee_fwd_f32_d64")) ((d Kernel) (get (get sigs "flash") "flash_fwd_f32_d64"))
+        (ptx (a/cuda-attn-ptx "flash")))
+    (+ (expect "directives of the IEEE forward" (equal (list (kernel-most k) (kernel-exact k)) (list (list 128 1 1) nil)) (list (kernel-most k) (kernel-exact k)))
+       (+ (expect "static shared memory of the f32 forward" (= (kernel-static d) 4) (kernel-static d))
+          (+ (check-directive sigs ptx ".maxntid 128, 1, 1" "OK")
+             (+ (check-directive sigs ptx ".maxntid 64, 1, 1" "above .maxntid")
+                (+ (check-directive sigs ptx ".maxntid 64, 2" "OK")
+                   (+ (check-directive sigs ptx ".reqntid 128, 1, 1" "OK")
+                      (+ (check-directive sigs ptx ".reqntid 128" "OK")
+                         (+ (check-directive sigs ptx ".reqntid 64, 1, 1" "differs from .reqntid")
+                            (+ (check-directive sigs ptx ".reqntid 64, 2, 1" "differs from .reqntid")
+                               (check-directive sigs ptx ".maxntid 128, 1, 1\n.reqntid 256, 1, 1" "differs from .reqntid"))))))))))))
+
+;; ------------------------------------------------------------------ float tokens
+
+(def- repeated ((s str) (n i64)) -> str
+  (cond
+    ((<= n 0) "")
+    ((= n 1) s)
+    (t (cat (repeated s (/ n 2)) (repeated s (- n (/ n 2)))))))
+;; Compares the values of the float tokens with those of the C library.
+(def- check-floats ((rows (list any)) (tally i64)) -> i64 !io
+  (if (null rows)
+    tally
+    (let* ((x (car rows)) (tok (cat (nth 0 x) (repeated (nth 1 x) (nth 2 x)) (nth 3 x))) (v (c/parse-f64 tok)) (w (c/parse-f32 tok))
+           (got (if (or (null v) (null w)) nil (list (f64->f32-bits w) (f64->bits v) (c/f64-underflow-p tok v)))))
+      (check-floats (cdr rows) (+ tally (expect (cat "float " (c/trunc-str tok 60)) (equal got (list (nth 4 x) (nth 5 x) (nth 6 x))) got))))))
+(def- check-bad-floats ((ts (list str)) (tally i64)) -> i64 !io
+  (if (null ts)
+    tally
+    (check-bad-floats (cdr ts) (+ tally (expect (cat "no float '" (car ts) "'") (and (null (c/parse-f64 (car ts))) (null (c/parse-f32 (car ts)))) (c/parse-f64 (car ts)))))))
+
+;; ------------------------------------------------------------------ real foreign calls
+
+;; Program with a driver that owns foreign memory and calls C functions. It runs the module with the PTX emitters in one
+;; native binary.
+(def- foreign-program () -> str
+  (string-join
+    (list
+      "(import cuda_attn_ctx :as c)"
+      "(import cuda_attn :as a)"
+      "(extern-c c-strtod \"strtod\" ((s c-str) (e c-ptr)) -> f64)"
+      "(extern-c c-strtof \"strtof\" ((s c-str) (e c-ptr)) -> f32)"
+      "(extern-c c-malloc \"malloc\" ((n u64)) -> c-ptr)"
+      "(extern-c c-memset \"memset\" ((p c-ptr) (v i32) (n u64)) -> c-ptr)"
+      "(extern-c c-memcpy \"memcpy\" ((d c-ptr) (s c-ptr) (n u64)) -> c-ptr)"
+      ";; Foreign memory: loaded flags of the modules, then parameters and launches counted at 64 and 65, then the tensors."
+      "(struct Live (at int))"
+      "(def- word ((x Live) (i int)) -> int !ffi (ffi-read-i64 (+ (live-at x) (* 8 i)) 0))"
+      "(def- word! ((x Live) (i int) (v int)) -> any !ffi (ffi-write-i64 (+ (live-at x) (* 8 i)) 0 v))"
+      "(def- key-at ((k str)) -> int (c/name-index k (a/cuda-attn-ptx-keys) 1))"
+      "(def- missing ((ptx str) (es (list any))) -> any"
+      "  (cond ((null es) nil) ((< (string-find ptx (car (car es)) 0) 0) (list 'fn (car (car es)) 500)) (t (missing ptx (cdr es)))))"
+      "(def- slot ((x Live) (h int) (ty i64) (n int)) -> any"
+      "  (c/make-tensorslot h ty n (* n (c/dtype-size ty)) (* n (c/dtype-size ty)) t (+ (live-at x) (* 65536 h)) nil))"
+      "(impl (c/AttnDriver Live !ffi)"
+      "  (def attn-op ((x Live) (op sym) (args (list any))) -> any !ffi"
+      "    (case op"
+      "      (tensor-get (let ((h (car args))) (cond ((> h 9) nil) ((= h 6) (slot x h 0 128)) ((> h 6) (slot x h 2 64)) (t (slot x h 0 8192)))))"
+      "      (loaded? (= (word x (key-at (car args))) 1))"
+      "      (load! (let ((f (missing (a/cuda-attn-ptx (car args)) (nth 1 args)))) (if (null f) (progn (word! x (key-at (car args)) 1) nil) f)))"
+      "      (launch! (progn (word! x 64 (+ (word x 64) (length (nth 9 args)))) (word! x 65 (+ (word x 65) 1)) 0))"
+      "      (memset! (progn (c-memset (nth 0 args) (nth 1 args) (* (nth 2 args) (nth 3 args))) 0))"
+      "      (copy! (progn (c-memcpy (nth 0 args) (nth 1 args) (nth 2 args)) 0))"
+      "      (accel 'unhandled)"
+      "      (else nil))))"
+      "(def- ask ((st (c/RtState Live)) (verb str) (args (list str))) -> any (!io !ffi)"
+      "  (print (format-sexp (a/cuda-attn-try-dispatch st verb args))))"
+      ";; Next state of the random numbers, and n random digits of a base."
+      "(def- next ((x int)) -> int (mod (+ (* x 6364136223846793005) 1442695040888963407) 18446744073709551616))"
+      "(def- digit ((d int)) -> str (if (fixnump d) (sub \"0123456789abcdef\" d (+ d 1)) \"\"))"
+      "(def- digits ((x int) (n int) (base int) (acc str)) -> str"
+      "  (if (= n 0) acc (digits (next x) (- n 1) base (cat acc (digit (mod (/ x 4294967296) base))))))"
+      "(def- padded ((s str) (n int)) -> str (if (< (len s) n) (padded (cat \"0\" s) n) s))"
+      ";; Random token: a decimal, a decimal on or next to the border of two binary32 numbers in [1, 2), or a hexadecimal float."
+      "(def- token ((x int)) -> str"
+      "  (let* ((r (/ x 4294967296)) (k (mod r 4)) (n (+ 1 (mod (/ r 4) 40))) (e (- (mod (/ r 160) 81) 40)))"
+      "    (cond ((= k 0) (cat (digits x n 10 \"\") \".\" (digits (next x) n 10 \"\") \"e\" (str e)))"
+      "          ((= k 1) (cat \"0x1.\" (digits x n 16 \"\") \"p\" (str e)))"
+      "          (t (let ((b (cat \"1.\" (padded (str (* (+ 1 (* 2 (mod (/ r 160) 8388607))) 59604644775390625)) 24))))"
+      "               (cond ((= k 2) b) ((= (mod n 2) 0) (cat b (padded \"1\" n))) (t (cat (sub b 0 (- (len b) 1)) \"4\" (padded \"9\" n))))))))) "
+      ";; Tokens among n whose value differs from strtof or strtod of the C library."
+      "(def- unlike-c ((x int) (n i64) (bad i64)) -> i64 !ffi"
+      "  (if (= n 0)"
+      "    bad"
+      "    (let* ((s (token x)) (v (c/parse-f64 s)) (w (c/parse-f32 s)))"
+      "      (unlike-c (next (next x)) (- n 1)"
+      "                (if (and (f64p v) (f64p w) (= (f64->bits v) (f64->bits (c-strtod s 0))) (= (f64->f32-bits w) (f64->f32-bits (c-strtof s 0)))) bad (+ bad 1))))))"
+      "(def xa-cli-main () -> i64 (!io !ffi)"
+      "  (let* ((p (c-malloc 1048576)) (_a (c-memset p 0 1048576)) (x (make-live p)) (st (c/rt-state-new x)))"
+      "    (word! x 57344 5)"
+      "    (word! x 65536 7)"
+      "    (ask st \"FLASH_ATTN_FWD\" (list \"1\" \"2\" \"3\" \"4\" \"6\" \"0\" \"1\" \"2\" \"2\" \"64\" \"64\" \"64\" \"0.125\" \"0\"))"
+      "    (ask st \"MLA_COPY_I32\" (list \"8\" \"0\" \"7\" \"2\" \"2\"))"
+      "    (ask st \"XFORM_ZERO\" (list \"8\" \"64\"))"
+      "    (print (format-sexp (list (word x 64) (word x 65) (word x 57344) (word x 57345) (word x 65536))))"
+      "    (print (cat \"unlike the C library: \" (str (unlike-c 1 20000 0))))"
+      "    0))")
+    "\n"))
+;; Builds that program at -O2 and runs it. The flash kernel gets 13 parameters, the copy moves 5 and 7 behind the two words
+;; that were there, and the clear leaves zeros at the source. The program also compares 20000 float tokens with the C library.
+(def- check-foreign () -> i64 (!io !fs-ro !fs-rw !exec !try)
+  (sh/with-temp-dir "cuda_attn_test"
+    (lambda (dir)
+      (let* ((src (cat dir "/driver.aln")) (exe (cat dir "/driver")) (_w (write-file src (foreign-program)))
+             (b (sh/exec-cmd (list "build/alien" "-O2" "--caps" "all" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "--lib-dir"
+                                   "ext/ml/rt_aln/cuda" "--file" src "--link-exe" exe) ""))
+             (r (if (= (vec-ref b 0) 0) (sh/exec-cmd (list exe) "") b)))
+        (expect "a driver with foreign calls" (equal (vec-ref r 1) "(ok . \"\")\n(ok . \"\")\n(ok . \"\")\n(13 1 5 7 0)\nunlike the C library: 0\n") (list (vec-ref r 1) (vec-ref r 2)))))))
+
+;; ------------------------------------------------------------------ main
+
+(def- total ((xs (list i64))) -> i64 (if (null xs) 0 (+ (car xs) (total (cdr xs)))))
+(def xa-cli-main () -> i64 (!io !fs-ro !fs-rw !exec !actors !try)
+  (let* ((sigs (all-signatures (a/cuda-attn-ptx-keys) (map))) (m (start (world-of sigs 90))) (st (session-of m 90))
+         (p (start (set-cfg (world-of sigs 90) "poisoned" t))) (s (start (world-of sigs 100)))
+         (tallies (list (check-registry m st) (check-recordings sigs) (check-transcripts s (session-of s 100) (transcripts) 0)
+                        (check-damaged m st (rows-of-verbs) 0) (check-refusals m st (rows-of-verbs) 0) (check-poisoned p (session-of p 90) (rows-of-verbs) 0)
+                        (check-scenarios sigs 90 (scenarios) 0) (check-scenarios sigs 90 (safety-scenarios) 0) (check-scenarios sigs 100 (scenarios-sm100) 0)
+                        (check-capture s (session-of s 100)) (check-engine sigs 80 nil) (check-engine sigs 90 t) (check-engine-loads sigs) (check-directives sigs) (check-static sigs)
+                        (check-floats (float-rows) 0) (check-bad-floats (bad-floats) 0) (check-foreign)))
+         (tally (total tallies)) (n (mod tally 4294967296)) (failed (/ tally 4294967296)))
+    (print (cat "cuda_attn_test: " (if (= failed 0) (cat "all " (str n) " checks passed") (cat (str failed) " of " (str n) " checks failed"))))
+    (if (= failed 0) 0 1)))

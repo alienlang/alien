@@ -1,0 +1,626 @@
+;;; ext/ml/rt_aln/cuda/cuda_attn.aln -- Attention and transformer verbs of the Pure-Alien CUDA runtime.
+;;;
+;;; This is the entry point: the verb table, the PTX modules and the dispatcher. The paged KV cache and the MLA verbs live
+;;; here (rt_cuda_paged_attn.h, rt_cuda_mla_fp8.h); FlashAttention, jagged attention and the transformer operations have
+;;; files of their own. cuda_attn_ctx documents the contract with the core.
+;;;
+;;; Ownership. This module owns the 67 verbs of cuda-attn-verb-names and registers those. cuda-attn-try-dispatch also answers
+;;; five spellings that another module owns and registers. They are not in cuda-attn-verb-names, so no verb of the CUDA modules
+;;; has two owners:
+;;;   HSTU_ATTN_FWD, HSTU_ATTN_BWD, JAGGED_TO_PADDED, PADDED_TO_JAGGED  belong to the one-output compute verbs of
+;;;     cuda_core_vision, which allocate their result. The forms here write into tensors of the caller. The C runtime reaches
+;;;     them only as operations of EXT_MULTI, so the core sends that path to this module and nothing else.
+;;;   XFORM_STATIC_WEIGHTS  belongs to cuda_llm, which owns the transposed weight copies. The form here checks the argument
+;;;     and calls static-weights! of the driver.
+;;; The table is exact. No prefix decides, so an unknown MLA_ or XFORM_ name is unhandled and the core refuses it.
+
+(module cuda_attn
+  (import cuda_attn_ctx :as c)
+  (import cuda_attn_flash :as fa)
+  (import cuda_attn_jagged :as ja)
+  (import cuda_attn_ops :as xf)
+  (import emit_flash_attn :as p-flash)
+  (import emit_flash_det :as p-det)
+  (import emit_flash_bwd_v2 :as p-v2)
+  (import emit_flash_b128 :as p-b128)
+  (import emit_paged_attn :as p-paged)
+  (import emit_mla_fp8 :as p-mla)
+  (import emit_deepseek_mla :as p-ds)
+  (import emit_jagged_attn :as p-jag)
+  (import emit_jagged_bmm_attn :as p-bmm)
+  (import emit_xform_ops :as p-xf)
+  (export cuda-attn-verb-names cuda-attn-shared-verbs cuda-attn-verb-owner cuda-attn-owner-tag cuda-attn-tagged-verbs
+          cuda-attn-register-tags! cuda-attn-try-dispatch cuda-attn-ptx-keys cuda-attn-ptx paged-verb-names mla-verb-names)
+
+  ;; ------------------------------------------------------------------ verb table
+
+  ;; The 67 verbs that this module owns.
+  (def cuda-attn-verb-names () -> (list str) (owned (answered-names)))
+  ;; The verbs that cuda-attn-try-dispatch answers: the owned ones and the five shared spellings.
+  (def- answered-names () -> (list str)
+    (append (fa/flash-verb-names)
+            (append (ja/jagged-verb-names) (append (paged-verb-names) (append (mla-verb-names) (xf/xform-verb-names))))))
+  ;; The verbs of a list without the shared spellings.
+  (def- owned ((vs (list str))) -> (list str)
+    (cond ((null vs) nil) ((null (assoc (car vs) (cuda-attn-shared-verbs))) (cons (car vs) (owned (cdr vs)))) (t (owned (cdr vs)))))
+  ;; Verbs whose request line belongs to another module, with that module.
+  (def cuda-attn-shared-verbs () -> (list (pair str sym))
+    (list (cons "HSTU_ATTN_FWD" 'cuda-core-vision) (cons "HSTU_ATTN_BWD" 'cuda-core-vision)
+          (cons "JAGGED_TO_PADDED" 'cuda-core-vision) (cons "PADDED_TO_JAGGED" 'cuda-core-vision)
+          (cons "XFORM_STATIC_WEIGHTS" 'cuda-llm)))
+  ;; attn for a verb whose request line this module owns, else nil.
+  (def cuda-attn-verb-owner ((verb str)) -> any
+    (if (null (member verb (cuda-attn-verb-names))) nil 'attn))
+  ;; Dispatch tag of this module. Tags 101 to 103 belong to cuda_wave1_registry.
+  (def cuda-attn-owner-tag () -> i64 104)
+  ;; The verbs that this module owns, each with its tag.
+  (def cuda-attn-tagged-verbs () -> (list (pair str i64)) (tagged (cuda-attn-verb-names)))
+  ;; Pairs the verbs of a list with the tag.
+  (def- tagged ((vs (list str))) -> (list (pair str i64))
+    (if (null vs) nil (cons (cons (car vs) (cuda-attn-owner-tag)) (tagged (cdr vs)))))
+  ;; Adds the owned verbs to a verb map as integer tags. The result is (ok . map), or (err . message) without a map when any
+  ;; verb is taken, so that the core cannot start with a verb that reaches the wrong module. No handler is stored: a stored
+  ;; closure with effects would keep the core from linking the PTX emitters.
+  (def cuda-attn-register-tags! ((reg (map str any))) -> (pair sym any) (register reg (cuda-attn-tagged-verbs)))
+  ;; Adds the entries, or refuses the first verb that is taken.
+  (def- register ((reg (map str any)) (es (list (pair str i64)))) -> (pair sym any)
+    (cond ((null es) (cons 'ok reg))
+          ((has reg (car (car es)))
+           (cons 'err
+                 (cat "duplicate verb " (car (car es)) ": tag " (str (cdr (car es))) " and entry "
+                      (format-sexp (get reg (car (car es)))))))
+          (t (register (put reg (car (car es)) (cdr (car es))) (cdr es)))))
+
+  ;; ------------------------------------------------------------------ PTX
+
+  ;; Every module key that load! may ask for.
+  (def cuda-attn-ptx-keys () -> (list str)
+    (append (list "flash" "flash-splitk" "flash-tc-gqa8" "flash-bwd-v2" "flash-det" "flash-b128-bf16" "flash-b128-fp8" "paged" "mla-fp8"
+                  "deepseek-mla" "jag-bmm-sm80" "jag-bmm-sm89" "xform" "xform-det")
+            (append (numbered "jagged-" 0 9) (append (numbered "paged-dec-" 0 7) (numbered "paged-dec-" 8 16)))))
+  ;; Keys prefix-i for i from lo to hi - 1.
+  (def- numbered ((prefix str) (lo i64) (hi i64)) -> (list str)
+    (if (>= lo hi) nil (cons (cat prefix (str lo)) (numbered prefix (+ lo 1) hi))))
+  ;; PTX text of a module key, or nil for an unknown key.
+  (def cuda-attn-ptx ((key str)) -> any
+    (cond
+      ((equal key "flash") (p-flash/emit-flash-attn-ptx))
+      ((equal key "flash-splitk") (p-flash/emit-flash-splitk-ptx))
+      ((equal key "flash-tc-gqa8") (p-flash/emit-flash-tc-gqa8-ptx))
+      ((equal key "flash-bwd-v2") (p-v2/emit-flash-bwd-v2-ptx))
+      ((equal key "flash-det") (p-det/emit-flash-det-ptx))
+      ((equal key "flash-b128-bf16") (p-b128/emit-flash-b128-bf16-ptx))
+      ((equal key "flash-b128-fp8") (p-b128/emit-flash-b128-fp8-ptx))
+      ((equal key "paged") (p-paged/emit-paged-attn-ptx))
+      ((equal key "mla-fp8") (p-mla/emit-mla-fp8-ptx))
+      ((equal key "deepseek-mla") (p-ds/emit-deepseek-mla-ptx))
+      ((equal key "jag-bmm-sm80") (p-bmm/emit-jag-bmm-attn-sm80-ptx))
+      ((equal key "jag-bmm-sm89") (p-bmm/emit-jag-bmm-attn-sm89-ptx))
+      ((equal key "xform") (p-xf/emit-xform-ops-ptx))
+      ((equal key "xform-det") (p-xf/emit-xform-ops-det-ptx))
+      (t (let ((g (key-number key "jagged-" 9)) (v (key-number key "paged-dec-" 16)))
+           (cond ((>= g 0) (p-jag/emit-jagged-attn-group-ptx g))
+                 ((>= v 0) (c/result-val (p-paged/emit-paged-attn-dec-result v)))
+                 (t nil))))))
+  ;; Number i of a key prefix-i below limit, or -1.
+  (def- key-number ((key str) (prefix str) (limit i64)) -> i64
+    (let* ((n (len prefix)) (v (if (and (> (len key) n) (equal (sub key 0 n) prefix)) (c/parse-int (sub key n (len key))) nil)))
+      (if (or (null v) (< v 0) (>= v limit)) -1 v)))
+
+  ;; ------------------------------------------------------------------ shared by paged attention and MLA
+
+  ;; Leaves with ERR_INVALID_ARG when bad holds.
+  (def- refuse-if ((bad any) (msg str)) -> any (c/fail-if bad (c/err "ERR_INVALID_ARG" msg)))
+  ;; Pairs the names with no shared memory.
+  (def- entries ((names (list str))) -> (list any) (if (null names) nil (cons (list (car names) 0) (entries (cdr names)))))
+  ;; Device tensor of a token, or nil for a malformed, null, stale or host handle.
+  (def- (device-tensor w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (tok any)) -> any !e
+    (let ((x (c/rt-tensor st (c/parse-u64 tok)))) (if (or (null x) (not (c/tensorslot-is-cuda x)) (= (c/tensorslot-ptr x) 0)) nil x)))
+  ;; Device tensors of the first n tokens.
+  (def- (device-tensors w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (args (list any)) (n i64)) -> (list any) !e
+    (if (<= n 0) nil (cons (device-tensor st (car args)) (device-tensors st (cdr args) (- n 1)))))
+  ;; True when an element is nil.
+  (def- any-null? ((xs (list any))) -> bool (and (not (null xs)) (or (null (car xs)) (any-null? (cdr xs)))))
+  ;; Dtype, elements and address of an optional tensor.
+  (def- dt ((x any)) -> i64 (if (null x) -1 (c/tensorslot-dtype x)))
+  (def- num ((x any)) -> int (if (null x) 0 (c/tensorslot-numel x)))
+  (def- ptr ((x any)) -> int (if (null x) 0 (c/tensorslot-ptr x)))
+  ;; Address parameters of tensors.
+  (def- ptrs ((xs (list any))) -> (list any) (if (null xs) nil (cons (c/ptr-spec (ptr (car xs))) (ptrs (cdr xs)))))
+  ;; True when n elements at a meet m elements at b.
+  (def- meets? ((a any) (n int) (b any) (m int)) -> bool
+    (c/ranges-overlap-p (ptr a) (* n (c/dtype-size (dt a))) (ptr b) (* m (c/dtype-size (dt b)))))
+  ;; True when a, over n elements, meets one of (tensor elements).
+  (def- meets-any? ((a any) (n int) (bs (list any))) -> bool
+    (and (not (null bs)) (or (meets? a n (nth 0 (car bs)) (nth 1 (car bs))) (meets-any? a n (cdr bs)))))
+
+  ;; ------------------------------------------------------------------ paged attention
+
+  ;; Verbs in the order of their numbers 1 to 4.
+  (def paged-verb-names () -> (list str) (list "ROPE_PAGED_KV_WRITE" "PAGED_KV_WRITE" "PAGED_ATTN_DECODE" "PAGED_ATTN_PLAN"))
+  ;; Stream processors as the split policy counts them.
+  (def- (sms w) ((st (c/RtState w))) -> int
+    (let ((n (c/rtstate-sm-count st))) (if (and (c/rtstate-is-cuda st) (> n 0) (< n 4096)) n 108)))
+  ;; Loads the write and reduction kernels.
+  (def- (paged-ready! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w))) -> any !e
+    (cond
+      ((not (c/rtstate-is-cuda st)) (c/bail (c/err "ERR_NO_CUDA" "CUDA not initialized")))
+      ((c/rt-loaded? st "paged") nil)
+      ((c/rt-capturing? st)
+       (c/bail (c/err "ERR_INVALID_ARG" "paged attention module must be loaded before CGRAPH_BEGIN (run one eager step first)")))
+      (t (let ((f (c/rt-load! st "paged"
+                              (entries (list "alien_paged_kv_write" "alien_rope_paged_kv_write" "alien_paged_attn_reduce_f32"
+                                             "alien_paged_attn_reduce_bf16")))))
+           (cond ((null f) nil)
+                 ((eq (car f) 'load) (c/bail (c/errf "ERR_CUDA" (list "cuModuleLoadDataEx(paged_attn) failed: " (nth 2 f)))))
+                 (t (c/bail (c/err "ERR_CUDA" "cuModuleGetFunction(paged_attn) failed"))))))))
+  ;; Loads one decode kernel, whose module holds nothing else.
+  (def- (decode-ready! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (key str) (entry str)) -> any !e
+    (cond
+      ((c/rt-loaded? st key) nil)
+      ((c/rt-capturing? st)
+       (c/bail (c/err "ERR_INVALID_ARG"
+                      "paged attention decode variant must be JIT-compiled before CGRAPH_BEGIN (run one eager step first)")))
+      (t (let ((f (c/rt-load! st key (list (list entry 0)))))
+           (cond ((null f) nil)
+                 ((eq (car f) 'load) (c/bail (c/errf "ERR_CUDA" (list "paged attn JIT failed: " (nth 2 f) " "))))
+                 (t (c/bail (c/err "ERR_CUDA" "cuModuleGetFunction(paged attn decode) failed"))))))))
+  ;; Launches a kernel of module key.
+  (def- (paged-launch! w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w)) (key str) (entry str) (grid (list any)) (params (list any)) (what str)) -> (pair sym any) !e
+    (let ((rc (c/rt-launch! st key entry grid params)))
+      (if (= rc 0) (c/ok "") (c/errf "ERR_CUDA" (list what " launch failed: " rc)))))
+
+  ;; Blocks per part of a decode over mbps blocks. units counts the launches' rows of work: with few of them, a long context
+  ;; is split so that the parts fill the device.
+  (def- part-blocks ((bf bool) (d int) (mbps int) (n int) (given int) (units int)) -> int
+    (let* ((pb (cond
+                 ((> given 0) given)
+                 ((or (>= units (* (if bf 4 2) n)) (<= mbps 8)) mbps)
+                 ((and bf (= d 128)) (c/imax 8 (c/ceil-div mbps (c/imax 1 (/ (* 10 n) units)))))
+                 (bf (let* ((wave (* 5 n)) (w0 (/ wave units))
+                            (w (if (or (< w0 1) (and (< (* units w0 10) (* wave 8)) (>= mbps 64))) (/ (* 2 wave) units) w0)))
+                       (c/round-up (c/imax 8 (c/ceil-div mbps (c/imax 1 w))) 4)))
+                 (t (c/round-up (c/imax 8 (c/ceil-div mbps (c/ceil-div (* 4 n) units))) 4))))
+           (pb1 (c/imin pb mbps)))
+      (if (> mbps (* 1024 pb1)) (c/ceil-div mbps 1024) pb1)))
+  ;; Decode plan (group kernel-group chunks part-blocks parts scratch-bytes blocks), or nil for a shape out of range.
+  (def- decode-plan ((bf bool) (b int) (hq int) (hkv int) (d int) (mbps int) (n int) (given int)) -> any
+    (if (or (<= b 0) (> b 65535) (<= hq 0) (<= hkv 0) (> hkv 65535) (<= mbps 0) (> mbps 134217727) (not (c/member-int d (list 64 128)))
+            (< given 0) (not (= (mod hq hkv) 0)) (> (* b hq d) 2147483647) (> (* b mbps) 2147483647))
+      nil
+      (let* ((g (/ hq hkv)) (kg (if bf 8 (pow2-from 1 (c/imin g (if (= d 128) 4 8))))) (nc (c/ceil-div g kg)) (units (* b hkv nc))
+             (pb (part-blocks bf d mbps n given units)) (np (c/ceil-div mbps pb)))
+        (list g kg nc (if (= np 1) mbps pb) np (if (= np 1) 0 (* 4 b hq np (+ d 2))) (* units np)))))
+  ;; Smallest power of two from p on that covers n.
+  (def- pow2-from ((p int) (n int)) -> int (if (< p n) (pow2-from (* 2 p) n) p))
+
+  ;; PAGED_KV_WRITE k_new v_new k_cache v_cache slot_mapping H_kv D block_size
+  (def- (kv-write! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (args (list any)) (v (list any))) -> any !e
+    (paged-ready! st)
+    (let* ((s (device-tensors st args 5)) (k (nth 0 s)) (vn (nth 1 s)) (kc (nth 2 s)) (vc (nth 3 s)) (sl (nth 4 s)) (hkv (nth 0 v))
+           (d (nth 1 v)) (bs (nth 2 v)) (ty (dt kc)) (es (c/dtype-size ty)))
+      (refuse-if (any-null? s) "PAGED_KV_WRITE: bad handle")
+      (refuse-if (or (not (= (dt k) ty)) (not (= (dt vn) ty)) (not (= (dt vc) ty)) (not (c/member-int ty (list 0 8))) (not (= (dt sl) 2)))
+                 "PAGED_KV_WRITE: k/v new + caches must share f32|bf16 dtype, slot_mapping must be i32")
+      (refuse-if (or (<= hkv 0) (<= d 0) (<= bs 0) (> hkv 65536) (> d 65536) (> bs 65536) (not (= (mod (* d es) 16) 0)))
+                 "PAGED_KV_WRITE: bad H_kv/D/block_size (D*elem must be 16B multiple)")
+      (let* ((row (* hkv d)) (tile (* row bs)) (n (num k)) (pool (num kc)) (ntok (/ n row)) (blocks (/ pool tile)) (cpr (/ (* d es) 16))
+             (others (list (list k n) (list vn n) (list sl ntok))) (work (* ntok hkv cpr)))
+        (refuse-if (or (not (= (num vn) n)) (not (= (num vc) pool)) (not (= (* ntok row) n)) (not (= (* blocks tile) pool)))
+                   "PAGED_KV_WRITE: shape mismatch")
+        (refuse-if (or (= (ptr k) (ptr kc)) (= (ptr k) (ptr vc)) (= (ptr vn) (ptr kc)) (= (ptr vn) (ptr vc)) (= (ptr kc) (ptr vc))
+                       (meets-any? kc pool others) (meets-any? vc pool others) (meets? kc pool vc pool))
+                   "PAGED_KV_WRITE: new K/V, slots, and K/V pools must not overlap")
+        (refuse-if (or (< (num sl) ntok) (> work 2147483647) (> (* blocks hkv) 2147483647) (> (* blocks bs) 2147483647))
+                   "PAGED_KV_WRITE: slot_mapping too short or sizes overflow")
+        (if (= ntok 0)
+          (c/ok "")
+          (progn
+            (refuse-if (or (not (= (mod (ptr k) 16) 0)) (not (= (mod (ptr vn) 16) 0)) (not (= (mod (ptr kc) 16) 0))
+                           (not (= (mod (ptr vc) 16) 0)) (not (= (mod (ptr sl) 4) 0)))
+                       "PAGED_KV_WRITE: K/V buffers must be 16-byte aligned and slots 4-byte aligned")
+            (paged-launch! st "paged" "alien_paged_kv_write" (list (c/imin (c/ceil-div work 256) (* 32 (sms st))) 1 1 256 1 0)
+                           (append (ptrs s) (c/u32-specs (list ntok hkv cpr bs (* blocks bs)))) "PAGED_KV_WRITE"))))))
+
+  ;; PAGED_ATTN_DECODE out q k_cache v_cache block_tables context_lens B H_q H_kv D block_size max_blocks scale [part_blocks]
+  (def- (decode! w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w)) (args (list any)) (v (list any)) (scale f64) (given int)) -> any !e
+    (paged-ready! st)
+    (let* ((s (device-tensors st args 6)) (o (nth 0 s)) (q (nth 1 s)) (kc (nth 2 s)) (vc (nth 3 s)) (bt (nth 4 s)) (cl (nth 5 s))
+           (b (nth 0 v)) (hq (nth 1 v)) (hkv (nth 2 v)) (d (nth 3 v)) (mbps (nth 5 v)) (ty (dt kc)) (bf (= ty 8)))
+      (refuse-if (any-null? s) "PAGED_ATTN_DECODE: bad handle")
+      (refuse-if (or (not (= (dt q) ty)) (not (= (dt vc) ty)) (not (= (dt o) ty)) (not (c/member-int ty (list 0 8))) (not (= (dt bt) 2))
+                     (not (= (dt cl) 2)))
+                 "PAGED_ATTN_DECODE: out/q/caches must share f32|bf16 dtype; block_tables/context_lens must be i32")
+      (refuse-if (or (not (= (nth 4 v) 16)) (not (c/member-int d (list 64 128))) (<= b 0) (> b 65535) (<= hkv 0) (<= hq 0) (<= mbps 0)
+                     (< given 0) (not (c/f64-finite-p scale)) (not (= (mod hq hkv) 0)))
+                 "PAGED_ATTN_DECODE: requires block_size=16, D in {64,128}, H_q % H_kv == 0, B/mbps > 0")
+      (let* ((qn (* b hq d)) (tile (* hkv 16 d)) (pool (num kc)) (blocks (/ pool tile)) (tables (* b mbps)))
+        (refuse-if (or (not (= (num q) qn)) (not (= (num o) qn)) (<= pool 0) (not (= (num vc) pool)) (< (num bt) tables) (< (num cl) b)
+                       (not (= (* blocks tile) pool)))
+                   "PAGED_ATTN_DECODE: shape mismatch")
+        (refuse-if (meets-any? o qn (list (list q qn) (list kc pool) (list vc pool) (list bt tables) (list cl b)))
+                   "PAGED_ATTN_DECODE: out must not overlap q or the KV pools / tables")
+        (refuse-if (or (not (= (mod (ptr q) 16) 0)) (not (= (mod (ptr kc) 16) 0)) (not (= (mod (ptr vc) 16) 0))
+                       (not (= (mod (ptr o) (c/dtype-size ty)) 0)) (not (= (mod (ptr bt) 4) 0)) (not (= (mod (ptr cl) 4) 0)))
+                   "PAGED_ATTN_DECODE: q/k_cache/v_cache must be 16-byte aligned")
+        (refuse-if (or (> (* blocks hkv) 2147483647) (> tables 2147483647) (> mbps 134217727) (> qn 2147483647))
+                   "PAGED_ATTN_DECODE: sizes overflow 32-bit indexing")
+        (let ((pl (decode-plan bf b hq hkv d mbps (sms st) given)))
+          (refuse-if (null pl) "PAGED_ATTN_DECODE: bad plan")
+          (decode-run! st s v scale blocks pl)))))
+  ;; Runs a checked decode: the partial results of each part, then their sum.
+  (def- (decode-run! w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w)) (s (list any)) (v (list any)) (scale f64) (blocks int) (pl (list any))) -> any !e
+    (let* ((bf (= (dt (nth 2 s)) 8)) (b (nth 0 v)) (hq (nth 1 v)) (hkv (nth 2 v)) (d (nth 3 v)) (mbps (nth 5 v)) (kg (nth 1 pl))
+           (nc (nth 2 pl)) (pb (nth 3 pl)) (np (nth 4 pl)) (rows (* b hq np)) (log-scale (c/f32-of (f64* scale (c/f32-of 1.4426950408889634))))
+           (key (cat "paged-dec-" (str (+ (if bf 8 0) (if (= d 128) 4 0) (cond ((= kg 1) 0) ((= kg 2) 1) ((= kg 4) 2) (t 3))))))
+           (entry (cat "alien_paged_attn_decode_" (if bf "bf16_mma_d" "f32_d") (str d) (if bf "" (cat "_g" (str kg))))))
+      (refuse-if (or (> (* hkv nc) 65535) (> (* rows (+ d 2)) 2147483647)) "PAGED_ATTN_DECODE: grid too large")
+      (decode-ready! st key entry)
+      (let* ((tmp (if (= np 1) 0 (decode-scratch! st (nth 5 pl)))) (mp (if (= np 1) 0 (+ tmp (* 4 rows d))))
+             (lp (if (= np 1) 0 (+ mp (* 4 rows)))))
+        (refuse-if (not (c/f64-finite-p log-scale)) "PAGED_ATTN_DECODE: scale out of range")
+        (c/must (paged-launch! st key entry (list np (* hkv nc) b (if (and bf (= d 128)) 64 128) 1 0)
+                               (append (ptrs s)
+                                       (append (c/ptr-specs (list tmp mp lp))
+                                               (append (c/u32-specs (list hq hkv (nth 0 pl) nc mbps blocks pb np)) (list (c/f32-spec log-scale)))))
+                               "PAGED_ATTN_DECODE"))
+        (if (= np 1)
+          (c/ok "")
+          (paged-launch! st "paged" (if bf "alien_paged_attn_reduce_bf16" "alien_paged_attn_reduce_f32") (list hq b 1 256 1 0)
+                         (append (c/ptr-specs (list (ptr (nth 0 s)) tmp mp lp (ptr (nth 5 s)))) (c/u32-specs (list hq d np pb mbps)))
+                         "PAGED_ATTN reduce")))))
+  ;; Scratch for the partial results of a decode. When the old block cannot be released, a kernel may still use it, so the
+  ;; session is poisoned.
+  (def- (decode-scratch! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (n int)) -> int !e
+    (let ((p (c/rt-workspace! st "paged-decode" n)))
+      (if (symbolp p)
+        (c/bail (case p
+                  (poisoned (c/err "ERR_SESSION_POISONED" "paged attention graph workspace unavailable"))
+                  (cold (c/err "ERR_OOM" "paged attention graph workspace unavailable"))
+                  (release (progn (c/rt-poison! st) (c/err "ERR_SESSION_POISONED" "paged attention workspace release failed")))
+                  (full (c/err "ERR_OOM" "paged attention per-stream workspace table full"))
+                  (else (c/err "ERR_OOM" "paged attention workspace cuMemAlloc failed"))))
+        p)))
+
+  ;; ROPE_PAGED_KV_WRITE qkv q_out k_cache v_cache cos sin pos slot_mapping T Hq Hkv D ld block_size interleaved
+  (def- (rope-write! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (args (list any)) (v (list any))) -> any !e
+    (let* ((tc (nth 0 v)) (hq (nth 1 v)) (hkv (nth 2 v)) (d (nth 3 v)) (ld (nth 4 v)) (bs (nth 5 v)) (inter (nth 6 v))
+           (cols (* (+ hq (* 2 hkv)) d)))
+      (refuse-if (or (< tc 1) (< hq 1) (> hq 65536) (< hkv 1) (> hkv 65536) (< d 2) (> d 512) (not (= (mod d 2) 0)) (< ld cols) (< bs 1)
+                     (> bs 65536) (not (c/member-int inter (list 0 1))) (> (* tc (+ hq hkv)) 2147483647) (not (= (mod hq hkv) 0)))
+                 "ROPE_PAGED_KV_WRITE: bad shape/layout")
+      (let ((s (device-tensors st args 8)))
+        (refuse-if (any-null? s) "ROPE_PAGED_KV_WRITE: bad CUDA handle")
+        (let* ((ty (dt (nth 0 s))) (row (* hkv d)) (half (/ d 2)) (qkv (+ (* (- tc 1) ld) cols)) (qo (* tc hq d)) (pool (num (nth 2 s)))
+               (nslots (/ pool row)) (np (/ (num (nth 4 s)) half)) (one (= (num (nth 6 s)) 1)))
+          (refuse-if (or (not (c/member-int ty (list 0 8))) (not (= (dt (nth 1 s)) ty)) (not (= (dt (nth 2 s)) ty)) (not (= (dt (nth 3 s)) ty))
+                         (not (= (dt (nth 4 s)) 0)) (not (= (dt (nth 5 s)) 0)) (not (= (dt (nth 6 s)) 2)) (not (= (dt (nth 7 s)) 2))
+                         (< (num (nth 0 s)) qkv) (< (num (nth 1 s)) qo) (not (= (mod pool (* row bs)) 0)) (not (= (num (nth 3 s)) pool))
+                         (< nslots 1) (> nslots 2147483647) (< np 1) (> np 2147483647) (not (= (* np half) (num (nth 4 s))))
+                         (not (= (num (nth 5 s)) (num (nth 4 s)))) (and (not one) (< (num (nth 6 s)) tc)) (< (num (nth 7 s)) tc))
+                     "ROPE_PAGED_KV_WRITE: bad dtype or tensor size")
+          (refuse-if (rope-overlap? (list (list (nth 0 s) qkv) (list (nth 1 s) qo) (list (nth 2 s) pool) (list (nth 3 s) pool)
+                                          (list (nth 4 s) (num (nth 4 s))) (list (nth 5 s) (num (nth 5 s))) (list (nth 6 s) (if one 1 tc))
+                                          (list (nth 7 s) tc))
+                                    1)
+                     "ROPE_PAGED_KV_WRITE: output overlaps another tensor")
+          (paged-ready! st)
+          (let ((r (paged-launch! st "paged" "alien_rope_paged_kv_write" (list (* tc (+ hq hkv)) 1 1 (c/round-up half 32) 1 0)
+                                  (append (ptrs s)
+                                          (c/u32-specs (list hq hkv d ld bs nslots np (+ (if (= ty 8) 1 0) (* 2 inter) (if one 4 0)))))
+                                  "ROPE_PAGED_KV_WRITE")))
+            (if (c/ok-p r) nil (c/rt-graph-failed! st))
+            r)))))
+  ;; True when output i, or a later one up to 3, meets another entry of (tensor elements).
+  (def- rope-overlap? ((xs (list any)) (i i64)) -> bool
+    (and (<= i 3)
+         (or (meets-any? (nth 0 (nth i xs)) (nth 1 (nth i xs)) (without xs i)) (rope-overlap? xs (+ i 1)))))
+  ;; List without element i.
+  (def- without ((xs (list any)) (i i64)) -> (list any) (if (= i 0) (cdr xs) (cons (car xs) (without (cdr xs) (- i 1)))))
+
+  ;; PAGED_ATTN_PLAN f32|bf16 B H_q H_kv D max_blocks [part_blocks]; works without a device.
+  (def- (plan-verb w) ((st (c/RtState w)) (args (list any)) (v (list any)) (given int)) -> any
+    (let ((pl (decode-plan (equal (car args) "bf16") (nth 0 v) (nth 1 v) (nth 2 v) (nth 3 v) (nth 4 v) (sms st) given)))
+      (refuse-if (null pl) "PAGED_ATTN_PLAN: bad shape")
+      (c/ok (string-join (texts (cdr pl)) " "))))
+  ;; Decimal texts.
+  (def- texts ((xs (list any))) -> (list str) (if (null xs) nil (cons (str (car xs)) (texts (cdr xs)))))
+  ;; Usage of a paged verb.
+  (def- paged-usage ((vid i64)) -> (pair sym any)
+    (c/err "ERR_PARSE"
+           (nth (- vid 1)
+                (list "ROPE_PAGED_KV_WRITE expects eight tensors and T Hq Hkv D ld block_size interleaved"
+                      "PAGED_KV_WRITE expects k_new v_new k_cache v_cache slot_mapping H_kv D block_size"
+                      "PAGED_ATTN_DECODE expects out q k_cache v_cache block_tables context_lens B H_q H_kv D block_size max_blocks scale [part_blocks]"
+                      "PAGED_ATTN_PLAN expects f32|bf16 B H_q H_kv D max_blocks [part_blocks]"))))
+  ;; Runs a paged verb with n arguments, or returns unhandled for another verb.
+  (def- (paged-dispatch w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (verb str) (args (list any))) -> any !e
+    (let* ((vid (c/name-index verb (paged-verb-names) 1)) (n (length args))
+           (v (case vid
+                (1 (if (= n 15) (c/parse-ints args (list 8 9 10 11 12 13 14)) nil))
+                (2 (if (= n 8) (c/parse-ints args (list 5 6 7)) nil))
+                (3 (if (or (= n 13) (= n 14)) (c/parse-ints args (list 6 7 8 9 10 11)) nil))
+                (4 (if (and (or (= n 6) (= n 7)) (not (null (member (car args) (list "f32" "bf16"))))) (c/parse-ints args (list 1 2 3 4 5)) nil))
+                (else nil))))
+      (cond
+        ((= vid 0) 'unhandled)
+        ((null v) (paged-usage vid))
+        ((= vid 1) (catch-return (rope-write! st args v)))
+        ((= vid 2) (catch-return (kv-write! st args v)))
+        (t (let ((scale (if (= vid 3) (c/parse-f64 (nth 12 args)) 0.0)) (given (c/parse-int (c/at-or args (if (= vid 3) 13 6) "0"))))
+             (cond ((null scale) (c/err "ERR_PARSE" "PAGED_ATTN_DECODE: bad scale"))
+                   ((and (= vid 3) (null given)) (c/err "ERR_PARSE" "PAGED_ATTN_DECODE: bad part_blocks"))
+                   ((= vid 3) (catch-return (decode! st args v (c/f32-of scale) given)))
+                   ((or (null given) (< given 0)) (paged-usage 4))
+                   (t (catch-return (plan-verb st args v given)))))))))
+
+  ;; ------------------------------------------------------------------ MLA
+
+  ;; MLA_PREPARE and MLA_TILED_COUNT, then the operations 0 to 9.
+  (def mla-verb-names () -> (list str)
+    (list "MLA_PREPARE" "MLA_TILED_COUNT" "MLA_FP8_KV_WRITE" "MLA_FP8_ATTN_DECODE" "MLA_FP8_ATTN_DECODE_SIMT" "MLA_ATTN_DECODE_TC"
+          "MLA_KV_GATHER" "MLA_PREFILL_ATTN" "MLA_MOE_GU_MMA" "MLA_MOE_DN_MMA" "MLA_AR_TILED" "MLA_COPY_I32"))
+  ;; Argument layout of an operation: argument count, positions of the tensors, positions of the integers, position of the
+  ;; float or -1.
+  (def- mla-layout ((op i64)) -> (list any)
+    (case op
+      (0 (list 13 (list 0 1 2 3 4 5 6 7 8) (list 9 10 11) 12))
+      ((1 2 3) (list 19 (list 0 1 2 3 4 5 6 7 8 9 10) (list 11 12 13 14 15 16 17) 18))
+      (4 (list 7 (list 0 2 5 6) (list 1 3 4) -1))
+      (5 (list 13 (list 0 1 2 3 4 5 6) (list 7 8 9 10 11) 12))
+      (6 (list 12 (list 0 1 2 3 4 5 6) (list 7 8 9 10 11) -1))
+      (7 (list 14 (list 0 1 2 3 4 5 6 7 8) (list 9 10 11 12 13) -1))
+      (8 (list 6 (list 2 3) (list 4 5 1) -1))
+      (else (list 5 (list 0 2) (list 1 3 4) -1))))
+  ;; Dynamic shared memory of the Tensor Core decode kernel.
+  (def- tc-smem () -> i64 102848)
+  ;; True when mla_tc_attn may use its shared memory: the device has enough and the driver did not refuse the attribute.
+  (def- (tc-ok? w !e :where (c/AttnDriver w !e)) ((st (c/RtState w))) -> bool !e
+    (and (>= (c/rtstate-max-smem st) (tc-smem)) (null (c/rt-state-get st "mla-tc-refused"))))
+  ;; Loads the MLA kernels and those of DeepSeek, whose combine step a split decode uses.
+  (def- (mla-ready! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w))) -> (pair sym any) !e
+    (cond
+      ((c/rt-loaded? st "mla-fp8") (c/ok ""))
+      ((c/rt-capturing? st) (c/err "ERR_CAPTURE" "run MLA_PREPARE before CUDA Graph capture"))
+      ((and (not (c/rt-loaded? st "deepseek-mla"))
+            (not (null (c/rt-load! st "deepseek-mla"
+                                   (entries (list "ds_mla_prep" "ds_mla_attn" "ds_mla_combine" "ds_route" "ds_argmax_part" "ds_argmax_final"
+                                                  "ds_w4_unpack_f32" "ds_add_rmsnorm" "ds_moe_gu_w4"))))))
+       (c/err "ERR_CUDA" "DeepSeek MLA module load failed"))
+      (t (if (null (mla-load! st (tc-ok? st))) (c/ok "") (c/err "ERR_CUDA" "MLA FP8 / prefill module load failed")))))
+  ;; Loads the MLA module, with shared memory for mla_tc_attn when tc holds; returns nil or the fault. A driver that refuses that
+  ;; memory only turns the Tensor Core decode off: load! left nothing behind, so the module is loaded once more without it.
+  (def- (mla-load! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (tc bool)) -> any !e
+    (let ((f (c/rt-load! st "mla-fp8" (append (entries (mla-kernels)) (list (list "mla_tc_attn" (if tc (tc-smem) 0)))))))
+      (if (and tc (pairp f) (eq (car f) 'attr)) (progn (c/rt-state-put! st "mla-tc-refused" t) (mla-load! st nil)) f)))
+  ;; Kernels 0 to 8 of the MLA module; mla_tc_attn is number 9.
+  (def- mla-kernels () -> (list str)
+    (list "mla8_prep" "mla8_attn16" "mla8_attn8" "mla_kv_gather" "mla_pf_attn" "mla_moe_gu_mma" "mla_moe_dn_mma" "mla_moe_group"
+          "mla_moe_reduce"))
+
+  ;; True when x is on the device with dtype ty, n elements or more and a 16-byte address.
+  (def- fits? ((x any) (ty i64) (n int)) -> bool (and (not (null x)) (= (dt x) ty) (>= (num x) n) (= (mod (ptr x) 16) 0)))
+  ;; True when each (tensor dtype elements) fits.
+  (def- fit-all? ((xs (list any))) -> bool
+    (or (null xs) (and (fits? (nth 0 (car xs)) (nth 1 (car xs)) (nth 2 (car xs))) (fit-all? (cdr xs)))))
+  ;; Rows of an FP8 cache of whole blocks: 16 rows take 10304 bytes. 0 for any other tensor.
+  (def- fp8-rows ((x any)) -> int
+    (let* ((ty (dt x)) (n (* (num x) (cond ((= ty 9) 1) ((c/member-int ty (list 0 2 3)) 4) (t 0)))) (rows (* 16 (/ n 10304))))
+      (if (or (null x) (not (= (mod (ptr x) 16) 0)) (not (= (mod n 10304) 0)) (> rows 2147483647)) 0 rows)))
+  ;; Rows of a bf16 cache of 576 elements each, or 0.
+  (def- bf16-rows ((x any)) -> int
+    (let ((rows (if (fits? x 8 576) (/ (num x) 576) 0))) (if (> rows 2147483647) 0 rows)))
+  ;; True when a and b share bytes.
+  (def- shares? ((a any) (b any)) -> bool
+    (and (not (null a)) (not (null b))
+         (c/ranges-overlap-p (ptr a) (c/tensorslot-nbytes a) (ptr b) (c/tensorslot-nbytes b))))
+  ;; True when no output, given by position, shares bytes with any other tensor.
+  (def- disjoint? ((s (list any)) (outs (list i64))) -> bool
+    (or (null outs) (and (not (shares-any? (nth (car outs) s) (without s (car outs)))) (disjoint? s (cdr outs)))))
+  ;; True when a shares bytes with one of bs.
+  (def- shares-any? ((a any) (bs (list any))) -> bool
+    (and (not (null bs)) (or (shares? a (car bs)) (shares-any? a (cdr bs)))))
+  ;; True when v is in [lo, hi].
+  (def- in? ((v int) (lo int) (hi int)) -> bool (and (>= v lo) (<= v hi)))
+
+  ;; Step of an MLA operation: kernel number, grid and parameters. Kernel -1 is the DeepSeek combine step.
+  (def- step ((kernel i64) (grid (list any)) (params (list any))) -> (list any) (list kernel grid params))
+  ;; Steps of a checked operation, or nil when a dimension, tensor or overlap is refused. The groups are the KV write, the
+  ;; decodes, gather and prefill, and the expert layers.
+  (def- mla-steps ((op i64) (s (list any)) (d (list any)) (v f64)) -> any
+    (cond ((= op 0) (kv-steps s d v)) ((<= op 3) (decode-steps op s d v)) ((= op 4) (gather-steps s d)) ((= op 5) (prefill-steps s d v))
+          (t (moe-steps (= op 7) s d))))
+  ;; MLA_FP8_KV_WRITE rows kv-norm ... : T tokens with rq features and P positions; outputs 7 and 8.
+  (def- kv-steps ((s (list any)) (d (list any)) (eps f64)) -> any
+    (let* ((tc (nth 0 d)) (rq (nth 1 d)) (p (nth 2 d)) (rows (fp8-rows (nth 8 s))))
+      (if (and (in? tc 1 1048576) (in? rq 16 16384) (= (mod rq 8) 0) (in? p 1 4194304) (>= rows 16)
+               (fit-all? (list (list (nth 0 s) 8 (* tc (+ rq 576))) (list (nth 1 s) 8 rq) (list (nth 2 s) 8 512) (list (nth 3 s) 0 (* 32 p))
+                               (list (nth 4 s) 0 (* 32 p)) (list (nth 5 s) 2 tc) (list (nth 6 s) 2 tc) (list (nth 7 s) 8 (* tc rq))))
+               (disjoint? s (list 7 8)))
+        (list (step 0 (list tc 1 1 256 1 0) (append (ptrs s) (append (c/u32-specs (list rq p rows)) (list (c/f32-spec eps))))))
+        nil)))
+  ;; Decode attention: T queries, H heads, mbps blocks per sequence, nseq sequences, P positions, chunk and nsplit. Operation 2
+  ;; uses the kernels without Tensor Cores and 3 a bf16 cache.
+  (def- decode-steps ((op i64) (s (list any)) (d (list any)) (scale f64)) -> any
+    (let* ((tc (nth 0 d)) (h (nth 1 d)) (mbps (nth 2 d)) (nseq (nth 3 d)) (p (nth 4 d)) (chunk (nth 5 d)) (n (nth 6 d)) (split (> n 1))
+           (rows (if (= op 3) (bf16-rows (nth 4 s)) (fp8-rows (nth 4 s)))) (simt (= op 2)))
+      (if (and (in? tc 1 65535) (in? h 1 128) (in? mbps 1 1048576) (in? nseq 1 65535) (in? p 1 4194304) (in? chunk 1 16777216) (in? n 1 4096)
+               (>= (* chunk n) (* 16 mbps)) (>= rows 1)
+               (fit-all? (list (list (nth 0 s) 8 (* 512 tc h)) (list (nth 1 s) 8 (* 192 tc h)) (list (nth 2 s) 0 (* 32 p))
+                               (list (nth 3 s) 0 (* 32 p)) (list (nth 5 s) 2 (* nseq mbps)) (list (nth 6 s) 2 tc) (list (nth 7 s) 2 tc)
+                               (list (nth 10 s) 8 (* 512 tc h))))
+               (or (not split) (and (fits? (nth 8 s) 0 (* 512 tc n h)) (fits? (nth 9 s) 0 (* 2 tc n h))))
+               (disjoint? s (if split (list 8 9 10) (list 10))))
+        (cons (step (cond ((not simt) 9) ((<= h 8) 2) (t 1)) (list n tc (if (and simt (<= h 8)) 1 (c/ceil-div h 16)) 256 1 (if simt 0 (tc-smem)))
+                    (append (ptrs s)
+                            (append (c/u32-specs (list h mbps nseq rows p chunk))
+                                    (cons (c/f32-spec (f64* scale 1.4426950408889634))
+                                          (if simt nil (list (c/u32-spec (if (= op 3) 0 1))))))))
+              (if split
+                (list (step -1 (list tc h 1 128 1 0) (append (ptrs (list (nth 8 s) (nth 9 s) (nth 10 s))) (c/u32-specs (list h n)))))
+                nil))
+        nil)))
+  ;; MLA_KV_GATHER: format (0 bf16, 1 FP8), blocks and positions; outputs 2 and 3.
+  (def- gather-steps ((s (list any)) (d (list any))) -> any
+    (let* ((fmt (nth 0 d)) (blocks (nth 1 d)) (n (nth 2 d)) (rows (if (= fmt 1) (fp8-rows (nth 0 s)) (bf16-rows (nth 0 s)))))
+      (if (and (in? fmt 0 1) (in? blocks 1 1048576) (in? n 1 16777216) (>= rows 1) (<= n (* 16 blocks))
+               (fit-all? (list (list (nth 1 s) 2 blocks) (list (nth 2 s) 8 (* 512 n)) (list (nth 3 s) 8 (* 64 n)))) (disjoint? s (list 2 3)))
+        (list (step 3 (list n 1 1 64 1 0)
+                    (append (ptrs (list (nth 0 s)))
+                            (append (c/u32-specs (list fmt))
+                                    (append (ptrs (list (nth 1 s))) (append (c/u32-specs (list blocks rows)) (ptrs (list (nth 2 s) (nth 3 s)))))))))
+        nil)))
+  ;; MLA_PREFILL_ATTN: T queries, H heads, npos keys, first position and P positions; output 6.
+  (def- prefill-steps ((s (list any)) (d (list any)) (scale f64)) -> any
+    (let* ((tc (nth 0 d)) (h (nth 1 d)) (n (nth 2 d)) (p0 (nth 3 d)) (p (nth 4 d)))
+      (if (and (in? tc 1 1048576) (in? h 1 128) (in? n 1 4194304) (in? p0 0 4194304) (in? p 1 8388608) (<= (+ p0 tc) p)
+               (fit-all? (list (list (nth 0 s) 8 (* 192 tc h)) (list (nth 1 s) 8 (* 128 n h)) (list (nth 2 s) 8 (* 128 n h))
+                               (list (nth 3 s) 8 (* 64 n)) (list (nth 4 s) 0 (* 32 p)) (list (nth 5 s) 0 (* 32 p)) (list (nth 6 s) 8 (* 128 tc h))))
+               (disjoint? s (list 6)))
+        (list (step 4 (list (c/ceil-div tc 64) h 1 128 1 0)
+                    (append (ptrs s) (append (c/u32-specs (list tc h n p0 p)) (list (c/f32-spec (f64* scale 1.4426950408889634)))))))
+        nil)))
+  ;; MLA_MOE_GU_MMA with outputs 4 to 6 and MLA_MOE_DN_MMA with outputs 7 and 8: T tokens, two widths, E experts of which each
+  ;; token takes K. The weights are 4-bit rows with one f32 scale per 128 columns.
+  (def- moe-steps ((down bool) (s (list any)) (d (list any))) -> any
+    (let* ((tc (nth 0 d)) (out (nth 1 d)) (cols (nth 2 d)) (e (nth 3 d)) (k (nth 4 d)) (unit (if down 64 32)) (rows (if down out (* 2 out)))
+           (tot (* tc k)) (oi (if down 5 4)) (offs (nth oi s)) (perm (nth (+ oi 1) s)) (ints (list 2 3)))
+      (if (and (in? tc 1 (if down 65535 65536)) (in? out unit 65536) (= (mod out unit) 0) (in? cols 128 65536) (= (mod cols 128) 0) (in? e 1 512)
+               (in? k 1 16) (c/member-int (dt offs) ints) (c/member-int (dt perm) ints)
+               (fit-all? (list (list (nth 1 s) 3 (* e (c/round-up rows 16) (/ cols 8))) (list (nth 2 s) 0 (* e rows (/ cols 128)))
+                               (list (nth 3 s) 2 tot) (list offs (dt offs) (+ e 1)) (list perm (dt perm) tot)
+                               (list (nth 0 s) 8 (* (if down tot tc) cols))))
+               (if down
+                 (fit-all? (list (list (nth 4 s) 0 tot) (list (nth 7 s) 0 (* tot out)) (list (nth 8 s) 8 (* tc out))))
+                 (fits? (nth 6 s) 8 (* tot out)))
+               (disjoint? s (if down (list 7 8) (list 4 5 6))))
+        (let ((sizes (c/u32-specs (list tc out cols e k))))
+          (if down
+            (list (step 6 (list (/ out 64) e 1 128 1 0)
+                        (append (ptrs (list (nth 0 s) (nth 1 s) (nth 2 s) (nth 4 s) offs perm (nth 7 s))) sizes))
+                  (step 8 (list (c/ceil-div out 256) tc 1 256 1 0)
+                        (append (ptrs (list (nth 7 s) (nth 8 s))) (c/u32-specs (list tc out k)))))
+            (list (step 7 (list 1 1 1 512 1 0) (append (ptrs (list (nth 3 s) offs perm)) (c/u32-specs (list tot e))))
+                  (step 5 (list (/ out 32) e 1 128 1 0)
+                        (append (ptrs (list (nth 0 s) (nth 1 s) (nth 2 s) offs perm (nth 6 s))) sizes)))))
+        nil)))
+  ;; Runs the steps in order.
+  (def- (run-steps! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (xs (list any))) -> (pair sym any) !e
+    (if (null xs)
+      (c/ok "")
+      (let* ((x (car xs)) (k (nth 0 x)) (combine (= k -1))
+             (rc (c/rt-launch! st (if combine "deepseek-mla" "mla-fp8")
+                               (cond (combine "ds_mla_combine") ((= k 9) "mla_tc_attn") (t (nth k (mla-kernels)))) (nth 1 x) (nth 2 x))))
+        (cond ((= rc 0) (run-steps! st (cdr xs)))
+              (combine (c/errf "ERR_CUDA" (list "DeepSeek kernel 2 launch failed: " rc)))
+              (t (c/errf "ERR_CUDA" (list "MLA kernel " k " launch failed: " rc)))))))
+
+  ;; MLA_AR_TILED pg seq src dst numel tile: sums src over a group into dst, tile by tile. d is (numel tile seq).
+  (def- (all-reduce! w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w)) (group int) (s (list any)) (d (list any)) (handles (list any))) -> any !e
+    (let* ((n (nth 0 d)) (tile (nth 1 d)) (a (nth 0 s)) (b (nth 1 s)) (es (cond ((= (dt a) 8) 2) ((= (dt a) 0) 4) (t 0))))
+      (refuse-if (or (not (in? n 1 1073741824)) (not (in? tile 8 524288)) (= es 0) (not (= (dt b) (dt a))) (not (fits? a (dt a) n))
+                     (not (fits? b (dt a) n)) (not (= (mod (* tile es) 16) 0)) (> (* tile es) 1048576) (not (= (mod (* n es) 16) 0))
+                     (> (c/ceil-div n tile) 4096) (shares? a b))
+                 "MLA_AR_TILED: invalid dims, slot dtype/size/alignment, or output aliasing")
+      (c/must (c/rt-graph-capture! st handles))
+      (tiles! st group (* 4096 (nth 2 d)) (ptr a) (ptr b) n tile es (dt a) 0)))
+  ;; Records the all-reduce of tile i and those after it, and counts them.
+  (def- (tiles! w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w)) (group int) (seq int) (src int) (dst int) (n int) (tile int) (es int) (ty i64) (i int)) -> any !e
+    (let ((off (* i tile)))
+      (if (>= off n)
+        (c/ok "")
+        (progn
+          (c/must (c/rt-allreduce! st (list group (+ seq i) (+ src (* off es)) (+ dst (* off es)) (c/imin tile (- n off)) ty)))
+          (c/rt-state-put! st "mla-tiled" (+ 1 (tiled-count st)))
+          (tiles! st group seq src dst n tile es ty (+ i 1))))))
+  ;; All-reduce tiles recorded so far.
+  (def- (tiled-count w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w))) -> int !e (let ((n (c/rt-state-get st "mla-tiled"))) (if (null n) 0 n)))
+  ;; MLA_COPY_I32 src src_off dst dst_off n
+  (def- (copy! w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w)) (s (list any)) (d (list any)) (handles (list any))) -> any !e
+    (let* ((so (nth 0 d)) (to (nth 1 d)) (n (nth 2 d)) (a (nth 0 s)) (b (nth 1 s)) (src (+ (ptr a) (* 4 so))) (dst (+ (ptr b) (* 4 to))))
+      (refuse-if (or (not (in? so 0 1099511627776)) (not (in? to 0 1099511627776)) (not (in? n 0 1099511627776)) (not (= (dt a) 2))
+                     (not (= (dt b) 2)) (> (+ so n) (num a)) (> (+ to n) (num b)) (c/ranges-overlap-p src (* 4 n) dst (* 4 n)))
+                 "MLA_COPY_I32: invalid dims, slot dtype/size/alignment, or output aliasing")
+      (c/must (c/rt-graph-capture! st handles))
+      (if (or (= n 0) (= (c/rt-copy! st dst src (* 4 n)) 0)) (c/ok "") (c/err "ERR_CUDA" "MLA_COPY_I32: device copy failed"))))
+
+  ;; Tensors at the positions is, or bad. Positions 8 and 9 of a decode may be 0.
+  (def- (mla-tensors w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w)) (args (list any)) (is (list i64)) (op i64) (acc (list any))) -> any !e
+    (if (null is)
+      (reverse acc)
+      (let* ((tok (nth (car is) args)) (x (device-tensor st tok)) (h (c/parse-u64 tok))
+             (absent (and (in? op 1 3) (c/member-int (car is) (list 8 9)) (not (null h)) (= h 0))))
+        (if (and (null x) (not absent)) 'bad (mla-tensors st args (cdr is) op (cons x acc))))))
+  ;; Signed integers at the positions is, or nil when one is malformed.
+  (def- longs ((args (list any)) (is (list i64)) (acc (list any))) -> any
+    (if (null is) (reverse acc) (let ((v (c/parse-i64 (nth (car is) args)))) (if (null v) nil (longs args (cdr is) (cons v acc))))))
+  ;; Handles at the positions is.
+  (def- handles-at ((args (list any)) (is (list i64))) -> (list any)
+    (if (null is) nil (cons (c/parse-u64 (nth (car is) args)) (handles-at args (cdr is)))))
+  ;; Runs operation op.
+  (def- (mla-op! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (verb str) (op i64) (args (list any))) -> any !e
+    (let* ((lay (mla-layout op)) (is (nth 1 lay)) (s (mla-tensors st args is op nil)) (d (longs args (nth 2 lay) nil)) (fi (nth 3 lay))
+           (v (if (< fi 0) 1.0 (c/parse-f64 (nth fi args)))) (group (if (= op 8) (c/parse-int (nth 0 args)) 0))
+           (what (if (in? op 1 3) "MLA decode attention" verb)) (hs (handles-at args is)))
+      (refuse-if (or (eq s 'bad) (null d) (null v) (not (c/f64-finite-p v)) (not (f64< 0.0 v)) (and (= op 0) (not (f64< v 1.0))) (null group)
+                     (and (= op 8) (not (in? (nth 2 d) 0 1099511627776))))
+                 (if (= op 8) "MLA_AR_TILED expects pg seq(0..2^40) src dst numel tile" (cat what " bad args")))
+      (cond
+        ((= op 8)
+         (c/fail-if (not (c/rt-capturing? st)) (c/err "ERR_CAPTURE" "MLA_AR_TILED is only valid inside CUDA Graph capture"))
+         (all-reduce! st group s d hs))
+        ((= op 9) (copy! st s d hs))
+        (t (let ((xs (mla-steps op s d v)))
+             (refuse-if (null xs) (cat what ": invalid dims, slot dtype/size/alignment, or output aliasing"))
+             (c/must (mla-ready! st))
+             (c/must (c/rt-graph-capture! st hs))
+             (c/fail-if (and (c/member-int op (list 1 3)) (not (tc-ok? st)))
+                        (c/errf "ERR_UNSUPPORTED" (list "MLA tensor-core decode attention needs " (tc-smem) " B dynamic smem")))
+             (run-steps! st xs))))))
+  ;; Runs an MLA verb, or returns unhandled for another one.
+  (def- (mla-dispatch w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (verb str) (args (list any))) -> any !e
+    (let* ((k (c/name-index verb (mla-verb-names) 1)) (op (- k 3)) (n (length args)))
+      (cond
+        ((= k 0) 'unhandled)
+        ((or (not (c/rtstate-is-cuda st)) (c/rtstate-mock st) (< (c/sm-num (c/rtstate-sm-arch st)) 80))
+         (c/err "ERR_UNSUPPORTED" (cat verb " requires a CUDA device")))
+        ((= k 1) (if (= n 0) (mla-ready! st) (c/err "ERR_PARSE" "MLA_PREPARE takes no arguments")))
+        ((= k 2) (c/ok (str (tiled-count st))))
+        ((not (= n (nth 0 (mla-layout op)))) (c/errf "ERR_PARSE" (list verb " expects " (nth 0 (mla-layout op)) " args, got " n)))
+        (t (catch-return (mla-op! st verb op args))))))
+
+  ;; ------------------------------------------------------------------ dispatch
+
+  ;; Runs an owned verb or a shared spelling, or returns unhandled for another one. args are the tokens after the verb.
+  ;;
+  ;; A poisoned session refuses every verb before anything reaches the driver, because its device memory is in an unknown
+  ;; state. A request that poisons the session itself reports that code with its own message.
+  (def (cuda-attn-try-dispatch w !e :where (c/AttnDriver w !e))
+      ((st (c/RtState w)) (verb str) (args (list any))) -> any !e
+    (cond
+      ((null (member verb (answered-names))) 'unhandled)
+      ((c/rt-poisoned? st) (c/err "ERR_SESSION_POISONED" "session is poisoned"))
+      (t (let ((r (run-family! st verb args)))
+           (cond ((not (c/rt-poisoned? st)) r)
+                 ((c/ok-p r) (c/err "ERR_SESSION_POISONED" "CUDA stream synchronization failed; session poisoned"))
+                 (t (c/err "ERR_SESSION_POISONED" (c/rterr-msg (cdr r)))))))))
+  ;; Asks each family for a verb of the table.
+  (def- (run-family! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (verb str) (args (list any))) -> any !e
+    (let ((r1 (fa/flash-dispatch st verb args)))
+      (if (not (eq r1 'unhandled))
+        r1
+        (let ((r2 (ja/jagged-dispatch st verb args)))
+          (if (not (eq r2 'unhandled))
+            r2
+            (let ((r3 (paged-dispatch st verb args)))
+              (if (not (eq r3 'unhandled))
+                r3
+                (let ((r4 (mla-dispatch st verb args))) (if (not (eq r4 'unhandled)) r4 (xf/xform-dispatch st verb args)))))))))))
