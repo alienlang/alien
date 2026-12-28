@@ -1,0 +1,368 @@
+;;; Standalone Alien caller of the actual hosted JNI object and Typed Alien-S leaf.
+(import android_cases.jni_mock :as m)
+
+(extern-c host-scalar "Java_com_alien_touch_AlienJniBridge_nativeLeafScalar"
+  ((e c-ptr) (cls c-ptr) (op i32) (a i64) (b i64) (c i64) (d i64) (f i64) (g i64) (h i64)) -> i64)
+(extern-c host-call "Java_com_alien_touch_AlienJniBridge_nativeLeafCall"
+  ((e c-ptr) (cls c-ptr) (op i32) (a c-ptr) (off i32) (n i32) (b c-ptr) (c c-ptr)
+   (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64) (s5 i64)) -> i64)
+(extern-c host-amev "Java_com_alien_touch_AlienJniBridge_nativeLeafAmev"
+  ((e c-ptr) (cls c-ptr) (mode i32) (dst c-ptr) (src c-ptr) (f0 i64) (f1 i64) (f2 i64) (f3 i64)
+   (f4 i64) (f5 i64) (f6 i64) (f7 i64) (f8 i64) (f9 i64) (f10 i64) (f11 i64) (f12 i64)) -> i32)
+(extern-c leaf-amev "am_and_s_amev" ((d c-ptr) (dn i64) (s c-ptr) (sn i64) (f c-ptr) (fn i64) (mode i64)) -> i64)
+(extern-c leaf-scalar "__real_am_and_s_scalar" ((op i64) (a i64) (b i64) (c i64) (d i64) (f i64) (g i64) (h i64)) -> i64)
+(extern-c leaf-plan "__real_am_and_s_plan"
+  ((op i64) (a c-ptr) (n i64) (alen i64) (bc i64) (cc i64) (out c-ptr) (on i64) (s0 i64) (s1 i64) (s2 i64) (s3 i64)) -> i64)
+(extern-c leaf-call "__real_am_and_s_call"
+  ((op i64) (a c-ptr) (an i64) (b c-ptr) (bn i64) (c c-ptr) (cn i64) (n i64)
+   (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64) (s5 i64)) -> i64)
+
+;; Only explicitly marked mock calls inject an exception from inside the leaf crossing.
+(def- wrap-scalar ((op int) (a int) (b int) (c int) (d int) (f int) (g int) (h int)) -> int !ffi
+  (if (= op -99) (progn (m/count! a 1 1) 224) (leaf-scalar op a b c d f g h)))
+
+;; Return an out-of-range jint, or set a late exception without any JNI operation after the leaf.
+(def- wrap-call ((op int) (a int) (an int) (b int) (bn int) (c int) (cn int) (n int)
+                 (s0 int) (s1 int) (s2 int) (s3 int) (s4 int) (s5 int)) -> int !ffi
+  (cond ((= s5 -99) (m/count! s4 1 1) 1)
+        ((= s5 -98) 4294967296)
+        (t (leaf-call op a an b bn c cn n s0 s1 s2 s3 s4 s5))))
+
+;; The failed-header case records any attempt to enter the planner without inspecting failed copy bytes.
+(def- wrap-plan ((op int) (a int) (n int) (alen int) (bc int) (cc int) (out int) (on int)
+                 (s0 int) (s1 int) (s2 int) (s3 int)) -> int !ffi
+  (if (and (= op 1) (= s2 -99)) (progn (m/count! s3 23 1) -1)
+    (leaf-plan op a n alen bc cc out on s0 s1 s2 s3)))
+
+(export-c "test_wrap_am_and_s_scalar" wrap-scalar
+  ((op i64) (a i64) (b i64) (c i64) (d i64) (f i64) (g i64) (h i64)) -> i64)
+(export-c "test_wrap_am_and_s_call" wrap-call
+  ((op i64) (a c-ptr) (an i64) (b c-ptr) (bn i64) (c c-ptr) (cn i64) (n i64)
+   (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64) (s5 i64)) -> i64)
+(export-c "test_wrap_am_and_s_plan" wrap-plan
+  ((op i64) (a c-ptr) (n i64) (alen i64) (bc i64) (cc i64) (out c-ptr) (on i64)
+   (s0 i64) (s1 i64) (s2 i64) (s3 i64)) -> i64)
+
+;; Exact failure IDs are used by the production mutation gate.
+(def- check ((ok bool) (id i64)) -> bool !io
+  (if ok t (error (cat "JNI_MOCK_FAIL " (str id)))))
+
+;; Full Java nativeLeafCall ABI, with unused operands zeroed.
+(def- call ((e int) (op i64) (a int) (n i64) (b int) (c int) (s0 int) (s1 int) (s2 int) (s3 int)) -> int !ffi
+  (host-call e 0 op a 0 n b c s0 s1 s2 s3 0 0))
+
+;; Position a little-endian 32-bit field without creating an Alien byte vector.
+(def- le ((p int) (off i64) (v i64)) -> bool !ffi (ffi-write-i32 p off v) nil)
+
+;; Encode a packet prefix shared by AMEF/AMBP test paths.
+(def- ambp! ((p int) (flags i64) (epoch i64) (n i64)) -> bool !ffi
+  (le p 0 1346522433) (le p 4 (fx+ 1 (fxshl flags 16))) (le p 8 epoch) (le p 12 1) (le p 16 n))
+
+;; Fill an AMMQ header; body setup is independent of the bridge.
+(def- ammq! ((p int) (n i64)) -> bool !ffi
+  (le p 0 1364020545) (le p 4 196609) (le p 8 9) (le p 16 2) (le p 20 n))
+
+;; Emit n minimum-width AMMQ or AMBP records.
+(def- records! ((p int) (i i64) (n i64) (measure? bool)) -> bool !ffi
+  (if (fx= i n) nil
+    (progn
+      (if measure? (le p (fx+ 24 (fx* i 20)) (fx+ i 1))
+        (let ((off (fx+ 20 (fx* i 5)))) (ffi-write-u8 p off 2) (le p (fx+ off 1) (fx+ i 1))))
+      (records! p (fx+ i 1) n measure?))))
+
+;; Read a wire word by its index.
+(def- word ((p int) (i i64)) -> int !ffi (ffi-read-i64 p (fx* 8 i)))
+
+;; AMEF late reject mutates a direct leaf output, but must not mutate the JNI caller's output.
+(def- amef ((e int) (a int) (b int)) -> bool (!ffi !io)
+  (let ((p (m/data a)) (q (m/data b)))
+    (le p 0 1178946881) (le p 4 1) (le p 8 7) (le p 12 2)
+    (le p 16 1) (le p 20 262145) (ffi-write-bytes (ffi-ptr-add p 24) 4 "ping")
+    (le p 28 2) (le p 32 6553601)
+    (m/fill q 40 90)
+    (check (and (= (leaf-call 1 p 40 q 40 0 0 40 0 0 0 0 0 0) -7) (not (m/same-filled? q 40 90))) 1)
+    (m/fill q 40 90)
+    (check (and (= (call e 1 a 40 b 0 0 0 0 0) -7) (m/same-filled? q 40 90)
+                (= (m/loans b) 0) (= (m/read-bytes b) 40) (= (m/write-bytes b) 0)) 2)
+    (le p 12 1) (m/reset! b)
+    (check (and (= (call e 1 a 28 b 0 0 0 0 0) 1) (= (word q 0) 7) (= (word q 1) 1)
+                (m/same-filled? (ffi-ptr-add q 24) 16 90) (= (m/loans b) 0)
+                (= (m/read-bytes b) 24) (= (m/write-bytes b) 24)) 3)))
+
+;; AMBP small stage, including exact capacity, reject code and untouched tape canaries.
+(def- ambp-small ((e int) (a int) (b int)) -> bool (!ffi !io)
+  (let ((p (m/data a)) (tape (m/data b)))
+    (m/fill p 64 0) (ambp! p 1 7 1) (ffi-write-u8 p 20 2) (le p 21 5)
+    (m/fill tape 524288 90)
+    (check (and (= (leaf-call 2 p 26 tape 524288 0 0 26 0 16 0 0 0 0) -281)
+                (not (m/same-filled? tape 40 90))) 8)
+    (m/fill tape 524288 90)
+    (check (and (= (call e 2 a 26 b 0 0 16 0 0) -281) (m/same-filled? tape 524288 90)
+                (= (m/loans b) 0) (= (m/read-bytes b) 104) (= (m/write-bytes b) 0)) 9)
+    (m/reset! b)
+    (check (and (= (call e 2 a 25 b 0 0 16 0 0) 1) (= (word tape 0) 1) (= (word tape 1) 7)
+                (= (word tape 2) 1) (= (word tape 3) 1) (= (word tape 4) 21474836482)
+                (m/same-filled? (ffi-ptr-add tape 40) 524248 90) (= (m/count e 5) 0)
+                (= (m/loans b) 0) (= (m/read-bytes b) 104) (= (m/write-bytes b) 104)) 10)))
+
+;; AMMQ stages a byte response and a long tape without copying the unused tail of either.
+(def- ammq-small ((e int) (a int) (b int) (c int)) -> bool (!ffi !io)
+  (let ((p (m/data a)) (resp (m/data b)) (tape (m/data c)))
+    (m/fill p 64 0) (ammq! p 1) (ffi-write-u16 p 42 50)
+    (m/fill resp 6168 90) (m/fill tape 524288 90)
+    (check (and (= (call e 4 a 44 b c 9 3 2 2) -9) (m/same-filled? resp 6168 90) (m/same-filled? tape 524288 90)
+                (= (m/loans b) 0) (= (m/loans c) 0) (= (m/read-bytes b) 36) (= (m/read-bytes c) 24)
+                (= (m/write-bytes b) 0) (= (m/write-bytes c) 0)) 4)
+    (ffi-write-u16 p 42 0) (m/reset! b) (m/reset! c)
+    (check (and (= (call e 4 a 44 b c 9 3 2 2) 1) (= (ffi-read-u8 resp 0) 65) (= (word tape 0) 188978561024)
+                (m/same-filled? (ffi-ptr-add resp 36) 6132 90) (m/same-filled? (ffi-ptr-add tape 24) 524264 90)
+                (= (m/count e 5) 0) (= (m/write-bytes b) 36) (= (m/write-bytes c) 24)
+                (= (m/loans b) 0) (= (m/loans c) 0)) 5)
+    (le p 20 512)
+    (check (= (leaf-call 4 p 44 resp 6168 tape 12288 44 9 3 2 2 0 0) -8) 11)
+    (m/fill resp 6168 90) (m/fill tape 524288 90) (m/reset! b) (m/reset! c)
+    (check (and (= (call e 4 a 44 b c 9 3 2 2) -8) (m/same-filled? resp 6168 90) (m/same-filled? tape 524288 90)
+                (= (m/count e 5) 0) (= (m/loans b) 0) (= (m/loans c) 0)
+                (= (m/write-bytes b) 0) (= (m/write-bytes c) 0)) 12)))
+
+;; Null, empty and short response/tape capacities return the leaf's own status with zero allocation attempts.
+(def- ammq-capacity ((e int) (a int) (b int) (c int)) -> bool (!ffi !io)
+  (let* ((p (m/data a)) (r (m/data b)) (tp (m/data c)) (b0 (m/arr r 1 0)) (c0 (m/arr tp 2 0)))
+    (m/reset! a) (m/reset! b) (m/reset! c) (m/count! e 11 1)
+    (check (and (= (leaf-call 4 p 44 r 0 tp 12288 44 9 3 2 2 0 0) -6)
+                (= (leaf-call 4 p 44 r 6168 tp 0 44 9 3 2 2 0 0) -7)) 22)
+    (check (and (= (call e 4 a 44 b0 c 9 3 2 2) -6) (= (call e 4 a 44 0 c 9 3 2 2) -6)
+                (= (call e 4 a 44 b c0 9 3 2 2) -7) (= (call e 4 a 44 b 0 9 3 2 2) -7)
+                (= (m/loans a) 0) (= (m/read-bytes b) 0) (= (m/read-bytes c) 0)
+                (= (m/write-bytes b) 0) (= (m/write-bytes c) 0) (= (m/count e 5) 0)) 23)
+    (m/array-len! b 100)
+    (check (and (= (call e 4 a 44 b c 9 3 2 2) -6) (= (m/read-bytes b) 0) (= (m/read-bytes c) 0)
+                (= (m/loans a) 0) (= (m/count e 5) 0)) 13)
+    (m/array-len! b 6168)))
+
+;; Full 512-record measure, with token/round/env errors decided before any loan or Java allocation.
+(def- ammq-full ((e int) (a int) (b int) (c int)) -> bool (!ffi !io)
+  (let ((p (m/data a)) (r (m/data b)) (tp (m/data c)))
+    (m/fill p 10264 0) (ammq! p 512) (records! p 0 512 t)
+    (m/fill r 6168 90) (m/fill tp 524288 90)
+    (check (and (= (call e 4 a 10264 b c 8 3 2 2) -4) (= (call e 4 a 10264 b c 9 4 2 2) -4)
+                (= (call e 4 a 10264 b c 9 3 3 2) -5) (= (call e 4 a 10264 b c 9 3 2 3) -5)
+                (= (m/loans a) 0) (= (+ (m/read-bytes b) (m/read-bytes c)) 0)
+                (m/same-filled? r 6168 90) (m/same-filled? tp 524288 90) (= (m/count e 5) 0)) 24)
+    (le p 0 1364020544)
+    (check (and (= (call e 4 a 44 b c 9 3 2 2) -2) (= (m/loans a) 0) (= (m/count e 5) 0)) 17)
+    (le p 0 1364020545)
+    (check (and (= (call e 4 a 10264 b c 9 3 2 2) 512) (= (ffi-read-u8 r 0) 65) (= (word tp 0) 188978561025)
+                (= (word tp 1533) 44083544326656) (m/same-filled? (ffi-ptr-add tp 12288) 8192 90)
+                (= (m/count e 5) 0) (= (m/loans b) 0) (= (m/loans c) 0)
+                (= (m/write-bytes b) 6168) (= (m/write-bytes c) 12288)) 14)))
+
+;; A huge AMBP declaration cannot reach the allocation path on a header reject; op 8 reads just that header.
+(def- ambp-header ((e int) (a int) (b int)) -> bool (!ffi !io)
+  (let ((p (m/data a)) (tp (m/data b)))
+    (m/fill p 140040 0) (ambp! p 1 1 65536) (m/fill tp 524288 90) (m/reset! a) (m/reset! b)
+    (check (and (= (call e 2 a 140040 b 0 0 15 0 0) -1) (= (call e 2 a 140040 b 0 0 16 5 0) -7)
+                (= (m/loans a) 0) (= (m/count e 5) 0)) 18)
+    (check (and (= (call e 2 a 140040 b 0 0 16 0 0) -1) (= (m/loans a) 0) (= (m/count e 5) 1)) 33)
+    (m/count! e 5 0)
+    (ambp! p 2 1 65536) (check (= (call e 2 a 140040 b 0 0 16 0 0) -5) 25)
+    (ambp! p 0 1 65536) (check (= (call e 2 a 140040 b 0 0 16 0 0) -8) 26)
+    (ambp! p 1 1 70000)
+    (check (and (= (call e 2 a 140040 b 0 0 16 0 0) -6) (= (m/loans a) 0) (= (m/loans b) 0)
+                (= (+ (m/read-bytes b) (m/write-bytes b)) 0) (= (m/count e 5) 0) (m/same-filled? tp 524288 90)) 27)
+    (ambp! p 1 1 65536) (m/reset! a)
+    (check (and (= (call e 8 a 140040 b 0 15 0 0 0) -1) (m/same-filled? tp 524288 90)
+                (= (+ (m/read-bytes b) (m/write-bytes b)) 0)) 34)
+    (check (and (= (call e 8 a 140040 b 0 16 0 0 0) 65536) (= (word tp 0) 1) (= (word tp 1) 1)
+                (= (word tp 2) 1) (= (word tp 3) 65536) (m/same-filled? (ffi-ptr-add tp 32) 524256 90)
+                (= (m/loans a) 0) (= (m/read-bytes a) 48) (= (m/loans b) 0)
+                (= (m/read-bytes b) 32) (= (m/write-bytes b) 32) (= (m/count e 5) 0)) 35)))
+
+;; Every heap-staged record retains its original ID and opcode.
+(def- tape-records? ((p int) (i i64)) -> bool !ffi
+  (or (fx= i 300)
+      (and (= (word p (fx+ 4 i)) (+ 2 (* (fx+ i 1) 4294967296))) (tape-records? p (fx+ i 1)))))
+
+;; Large stage fault injection: NULL, pending local, negative leaf result and successful release/copy-back.
+(def- ambp-heap ((e int) (a int) (b int)) -> bool (!ffi !io)
+  (let ((p (m/data a)) (tp (m/data b)))
+    (m/fill p 1521 0) (ambp! p 1 7 300) (records! p 0 300 nil)
+    (m/fill tp 524288 90) (m/reset! a) (m/reset! b)
+    (check (and (= (call e 2 a 1520 b 0 0 16 0 0) -1) (= (m/loans a) 0) (= (m/count e 8) 0)
+                (= (m/count e 5) 1) (= (m/read-bytes b) 0) (m/same-filled? tp 524288 90)) 19)
+    (m/count! e 11 2)
+    (check (and (= (call e 2 a 1520 b 0 0 16 0 0) -1) (= (m/count e 1) 1) (= (m/loans a) 0)
+                (= (m/count e 8) 1) (= (m/count e 6) 0) (= (m/count e 5) 2)
+                (= (m/read-bytes b) 0) (m/same-filled? tp 524288 90)) 20)
+    (m/count! e 11 0) (m/count! e 1 0)
+    (check (and (= (call e 2 a 1521 b 0 0 16 0 0) -76825) (m/same-filled? tp 524288 90)
+                (= (m/count e 5) 3) (= (m/count e 6) 1) (= (m/count e 7) 1) (= (m/loans b) 0)
+                (= (m/read-bytes b) 21632) (= (m/write-bytes b) 0)) 28)
+    (check (and (= (call e 2 a 1520 b 0 0 16 0 0) 300) (= (word tp 0) 1) (= (word tp 1) 7) (= (word tp 2) 1)
+                (= (word tp 3) 300) (= (m/count e 5) 4) (= (m/count e 6) 2) (= (m/count e 7) 2)
+                (= (m/count e 8) 3) (= (m/loans b) 0) (= (m/write-bytes b) 21632)) 29)
+    (check (tape-records? tp 0) 30)
+    (check (m/same-filled? (ffi-ptr-add tp 2432) 521856 90) 31)))
+
+;; Invoke the actual AMEV ABI with distinct full-width high stack words.
+(def- amev ((e int) (mode i64) (a int) (b int)) -> i64 !ffi
+  (host-amev e 0 mode a b 7 0 0 2 5 7 0 0 0 -2147483648 2147483647 987654321 -9223372036854775807))
+
+;; Aliases and oversized ledgers must not touch storage, even with in-place loans.
+(def- rejects ((e int) (r int) (tape int) (x int)) -> bool (!ffi !io)
+  (let* ((p (m/data tape)) (a (m/arr p 2 1641)) (b (m/arr p 2 23)) (c (m/arr p 2 16)) (raw (m/data r)))
+    (m/fill p 524288 90) (m/fill raw 6168 90)
+    (check (and (= (leaf-call 9 0 0 p 13128 0 0 0 0 0 0 0 0 0) -1)
+                (= (leaf-call 12 (m/data x) 40 p 184 0 0 5 1 0 0 0 0 0) -1) (m/same-filled? p 524288 90)) 15)
+    (check (and (= (call e 9 0 0 a 0 0 0 0 0) -1) (= (call e 12 x 5 b 0 1 0 0 0) -1) (m/same-filled? p 524288 90)
+                (= (m/count e 5) 4) (= (+ (m/loans x) (m/read-bytes a) (m/read-bytes b)) 0)) 16)
+    (check (and (= (amev e 1 r r) -6232) (m/same-filled? raw 6168 90)) 6)
+    (check (and (= (amev e 0 r r) -1) (m/same-filled? raw 6168 90)) 21)
+    (check (and (= (call e 17 c 16 c 0 0 0 0 0) -1) (m/same-filled? p 128 90) (= (m/loans c) 0)) 7)))
+
+;; Reset all exception injection controls between calls, preserving allocation/loan counts.
+(def- clear-fault! ((e int)) -> bool !ffi
+  (m/count! e 1 0) (m/count! e 2 0) (m/count! e 3 0) (m/count! e 4 0)
+  (m/count! e 9 0) (m/count! e 10 0) (m/count! e 12 0) (m/count! e 13 0)
+  (m/count! e 14 0) (m/count! e 15 0) (m/count! e 17 0) (m/count! e 21 0) (m/count! e 22 0) (m/count! e 24 0))
+
+;; Fault both AMEV lengths, its alias check and each copy; no further disallowed JNI access is legal.
+(def- amev-faults ((e int) (dst int) (src int) (i i64)) -> bool (!ffi !io)
+  (if (fx> i 5)
+    t
+    (progn
+      (clear-fault! e)
+      (m/reset! dst)
+      (m/reset! src)
+      (cond
+        ((fx<= i 2) (m/count! e 9 i))
+        ((fx= i 3) (m/count! e 10 1))
+        (t (m/count! e 14 (fx- i 3))))
+      (check (and (= (amev e 1 dst src) -1) (= (m/count e 1) 1) (= (m/count e 2) 0)
+                  (= (m/count e 3) (if (fx= i 1) 1 2)) (= (m/count e 4) (if (fx<= i 2) 0 1)) (= (m/count e 15) (if (fx<= i 3) 0 (fx- i 3)))
+                  (= (m/read-bytes src) (if (fx= i 5) 2 0)) (= (m/write-bytes dst) 0)) (fx+ 100 i))
+      (amev-faults e dst src (fx+ i 1)))))
+
+;; Verify the same exception discipline for every nativeLeafCall alias and array length query.
+(def- call-faults ((e int) (a int) (b int) (c int) (i i64)) -> bool (!ffi !io)
+  (if (fx> i 6) t
+    (progn (clear-fault! e)
+           (if (fx<= i 3) (m/count! e 9 i) (m/count! e 10 (fx- i 3)))
+           (check (and (= (call e 16 a 1 b c 0 0 0 0) -1) (= (m/count e 1) 1) (= (m/count e 2) 0)
+                       (= (m/count e 3) (if (fx<= i 3) i 3)) (= (m/count e 4) (if (fx<= i 3) 0 (fx- i 3)))
+                       (= (m/loans a) 0) (= (m/loans b) 0) (= (m/loans c) 0)) (fx+ 110 i))
+           (call-faults e a b c (fx+ i 1)))))
+
+;; Ref-plus-exception, NULL-plus-exception and failed instance checks all reject, freeing only real locals.
+(def- class-faults ((e int) (a int) (i i64)) -> bool (!ffi !io)
+  (if (fx> i 5) t
+    (progn (clear-fault! e)
+           (cond ((fx= i 5) (m/count! e 13 1)) ((fx>= i 3) (m/count! e 24 (fx- i 2)))
+                 (t (m/count! e 12 (if (fx= i 1) 1 3))))
+           (check (and (= (call e 16 a 1 0 0 0 0 0 0) -1) (= (m/count e 1) 1) (= (m/count e 2) 0)
+                       (= (m/count e 17) (if (fx= i 2) 0 1)) (= (m/count e 3) 0) (= (m/loans a) 0)
+                       (= (m/count e 18) i) (= (m/count e 19) (if (fx<= i 2) 0 (fx- i 2)))
+                       (= (m/count e 20) (if (fx>= i 3) 1 0))) (fx+ 130 i))
+           (class-faults e a (fx+ i 1)))))
+
+;; All three primitive classes were resolved once successfully and warm calls only test their instances.
+(def- class-cache ((e int) (a int) (b int) (c int)) -> bool (!ffi !io)
+  (clear-fault! e)
+  (ffi-write-u16 (m/data c) 0 65)
+  (check (and (= (call e 0 a 0 0 0 0 0 0 0) 1) (= (call e 0 a 0 0 0 0 0 0 0) 1)
+              (= (call e 15 c 1 0 0 0 0 0 0) 1) (= (call e 15 c 1 0 0 0 0 0 0) 1)
+              (= (call e 0 b 0 0 0 0 0 0 0) -1)
+              (= (m/count e 18) 7) (= (m/count e 19) 5) (= (m/count e 20) 1)
+              (= (m/count e 17) 2) (= (m/count e 2) 0) (= (m/releases c) 2)) 136))
+
+;; Full-width replies survive the crossing, with the caller arrays returned before boxing the long.
+(def- wide-results ((e int) (ch int)) -> bool (!ffi !io)
+  (let* ((p (ffi-alloc-buf 600)) (b (m/arr p 2 75)))
+    (m/fill p 600 0) (ffi-write-i64 p 16 2305843009213693952)
+    (m/reset! ch) (ffi-write-u16 (m/data ch) 0 55296)
+    (check (and (= (call e 15 ch 1 0 0 0 0 0 0) 4611686018427387904) (= (m/releases ch) 1)
+                (= (call e 14 0 0 b 0 0 1 0 0) 2305843009213693952) (= (m/releases b) 1)
+                (= (m/release-mode b) 0)) 137)))
+
+;; A NULL or exception-pending loan releases exactly the refs already acquired, including the failing ref if non-null.
+(def- loan-fault ((e int) (a int) (b int) (c int) (fault i64) (id i64)) -> bool (!ffi !io)
+  (clear-fault! e) (m/reset! a) (m/reset! b) (m/reset! c) (m/count! e 21 fault)
+  (let* ((attempt (if (fx< fault 0) (fx- 0 fault) fault)) (count (if (fx< fault 0) (fx- attempt 1) attempt)))
+    (check (and (= (call e 16 a 1 b c 0 0 0 0) -1) (= (m/count e 1) 1) (= (m/count e 2) 0) (= (m/count e 22) attempt)
+                (= (m/releases a) (if (fx>= count 1) 1 0)) (= (m/releases b) (if (fx>= count 2) 1 0))
+                (= (m/releases c) (if (fx>= count 3) 1 0))) id)))
+
+;; Drive each previously lost host guard independently of the final pending-exception check.
+(def- restored-guards ((e int) (a int) (b int) (r int) (measure int) (x int) (y int) (z int)) -> bool (!ffi !io)
+  (clear-fault! e)
+  (check (and (= (host-scalar e 0 -99 e 0 0 0 0 0 0) -1) (= (m/count e 1) 1)) 151)
+  (clear-fault! e) (m/reset! a)
+  (check (and (= (host-call e 0 0 a 0 1 0 0 0 0 0 0 e -99) -1) (= (m/count e 1) 1)
+              (= (m/count e 2) 0) (= (m/releases a) 1)) 152)
+  (clear-fault! e) (m/reset! x) (m/reset! y) (m/reset! z)
+  (check (and (= (host-call e 0 16 x 0 1 y z 0 0 0 0 0 -98) -1)
+              (= (m/releases x) 1) (= (m/releases y) 1) (= (m/releases z) 1)
+              (= (m/release-mode x) 2) (= (m/release-mode y) 2) (= (m/release-mode z) 2)) 153)
+  (clear-fault! e) (m/reset! a) (m/reset! b)
+  (let ((p (m/data a)))
+    (le p 0 1178946881) (le p 4 1) (le p 8 7) (le p 12 1) (le p 16 1)
+    (le p 20 262145) (ffi-write-bytes (ffi-ptr-add p 24) 4 "ping"))
+  (check (and (= (host-call e 0 1 a 0 28 b 0 0 0 0 0 0 -98) -1)
+              (= (m/count e 1) 0) (= (m/read-bytes b) 24) (= (m/write-bytes b) 0) (= (m/releases a) 1)) 154)
+  (clear-fault! e) (m/reset! a) (m/reset! b) (m/count! e 14 1)
+  (check (and (= (host-call e 0 1 a 0 28 b 0 0 0 -99 e 0 0) -1)
+              (= (m/count e 1) 1) (= (m/count e 2) 0) (= (m/count e 23) 0) (= (m/count e 15) 1)
+              (= (m/loans a) 0) (= (m/read-bytes b) 0) (= (m/write-bytes b) 0)) 155)
+  (loan-fault e x y z 1 156) (loan-fault e x y z -1 157)
+  (loan-fault e x y z 2 158) (loan-fault e x y z -2 159)
+  (loan-fault e x y z 3 160) (loan-fault e x y z -3 161)
+  (clear-fault! e) (m/reset! a) (m/reset! r) (m/reset! measure)
+  (let ((p (m/data a))) (m/fill p 64 0) (ammq! p 1))
+  (m/count! e 14 3)
+  (check (and (= (call e 4 a 44 r measure 9 3 2 2) -1)
+              (= (m/count e 1) 1) (= (m/count e 2) 0) (= (m/count e 15) 3)
+              (= (m/write-bytes r) 0) (= (m/write-bytes measure) 0) (= (m/loans a) 0)) 162)
+  (clear-fault! e))
+
+;; The leaf input stores the specified Java arguments independently of the hosted export adapter.
+(def- words! ((f int) (v (vec int)) (i i64)) -> bool !ffi
+  (if (fx>= i (len v)) nil
+    (progn (ffi-write-i64 f (fx* i 8) (at v i)) (words! f v (fx+ i 1)))))
+
+;; Exercise the complete 18-word JNI entry against the independent Typed Alien-S encoder.
+(def- full-abi ((e int) (dst int) (src int)) -> bool (!ffi !io)
+  (let ((a (m/arr (ffi-alloc-buf 8) 2 1)) (b (m/arr (ffi-alloc-buf 8) 2 1)) (c (m/arr (ffi-alloc-buf 8) 2 1)))
+    (clear-fault! e) (m/reset! dst) (m/reset! src)
+    (let ((p (m/data dst)) (w (ffi-alloc-buf 108)) (f (ffi-alloc-buf 104)))
+      (words! f (vec 7 0 0 2 5 7 0 0 0 -2147483648 2147483647 987654321 -9223372036854775807) 0)
+      (check (and (= (amev e 1 dst src) 66) (= (leaf-amev w 66 (m/data src) 2 f 104 1) 66)
+                  (equal (ffi-read-bytes p 66) (ffi-read-bytes w 66))
+                  (= (m/write-bytes dst) 66) (= (m/read-bytes src) 2)
+                  (= (m/count e 2) 0) (= (m/count e 1) 0)) 106))
+    ;; The three distinct non-null alias pairs must reject before any element loan.
+    (alias-fault e a a b 1 142)
+    (alias-fault e a b a 2 143)
+    (alias-fault e a c c 3 144)
+    (clear-fault! e)
+    (call e 16 a 1 b c 0 0 0 0)
+    (check (and (= (m/count e 17) 0) (= (m/count e 18) 7) (= (m/count e 19) 5)) 106)))
+
+;; A real alias must terminate its pair check and not reach later work even when all operands have the right kind.
+(def- alias-fault ((e int) (a int) (b int) (c int) (n i64) (id i64)) -> bool (!ffi !io)
+  (clear-fault! e)
+  (check (and (= (call e 16 a 1 b c 0 0 0 0) -1) (= (m/count e 4) n)
+              (= (+ (m/loans a) (m/loans b) (m/loans c)) 0) (= (m/count e 15) 0) (= (m/count e 22) 0)) id))
+
+;; Every previous direct-pin wire and pending-exception scenario runs through the production exports.
+(def main () -> i64 (!ffi !io)
+  (let* ((e (m/make-env)) (a (m/arr (ffi-alloc-buf 140040) 1 140040))
+         (b (m/arr (ffi-alloc-buf 40) 2 5)) (r (m/arr (ffi-alloc-buf 6168) 1 6168))
+         (p (ffi-alloc-buf 524288)) (tape (m/arr p 2 65536)) (measure (m/arr p 2 1536))
+         (x (m/arr (ffi-alloc-buf 24) 2 3)) (y (m/arr (ffi-alloc-buf 24) 2 3)) (z (m/arr (ffi-alloc-buf 24) 2 3))
+         (str-array (m/arr (ffi-alloc-buf 2) 1 2)) (chars (m/arr (ffi-alloc-buf 2) 3 1)))
+    (class-faults e x 1) (class-cache e a x chars) (wide-results e chars)
+    (amef e a b) (ambp-small e a tape) (ammq-small e a r measure) (ammq-capacity e a r measure)
+    (ammq-full e a r measure) (ambp-header e a tape) (ambp-heap e a tape) (rejects e r tape b)
+    (amev-faults e r str-array 1) (call-faults e x y z 1) (full-abi e r str-array)
+    (restored-guards e a b r measure x y z)
+    (print "TOUCH_JNI_MOCK_OK") 0))

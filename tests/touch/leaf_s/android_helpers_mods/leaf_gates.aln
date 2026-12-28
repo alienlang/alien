@@ -5,7 +5,6 @@
   (import helpers.android_leaf_s_host_probes :as host)
   (import sh :as sh)
   (import str :as s)
-  (import android_helpers_mods.direct_pin :only (check-direct-pin))
   (export find-tool java-home check-leaf-gates)
 
   ;; Probe a host binary on PATH.
@@ -57,7 +56,7 @@
            (mo (sh/path-join wd "mutant.o"))
            (mb (sh/path-join wd "unit_mutant"))
            (_ (write-file ma src))
-           (c1 (sys-exec (list alien "--alien-s" "--hidden" "--target" htgt "-O2" "--file" ma "--out-obj" mo) ""))
+           (c1 (sys-exec (list alien "--alien-s" "--hidden" "--target" htgt "-O2" "--allow-static-mut" "--file" ma "--out-obj" mo) ""))
            (c2 (if (= (car c1) 0)
                  (sys-exec (list cc (sh/path-join wd "unit_mutant_c.o") mo "-o" mb) "")
                  c1)))
@@ -122,11 +121,11 @@
       (:chk "unknown flag bits accepted" "(bit-and fl -16)" "(bit-and fl -32)" "489")
       (:chk "mounted bit ignored" "(if (!= (bit-and fl 8) 0) 1 0)" "0" "490")))
 
-  ;; Host leaf C gates: raw exit-status self-test, unmutated baseline, leaf mutants, and direct-pin harness.
+  ;; Host leaf C gates: raw exit-status self-test, unmutated baseline, and leaf mutants.
   (def check-leaf-gates ((root str) (wd str) (htgt str) (extra (list (vec str)))) -> i64 (!io !fs !fs-ro !exec)
     (let ((cc (or (find-tool "clang") (find-tool "gcc"))))
       (if (null cc)
-        (progn (print "[SKIP] test_android_leaf_s (leaf mutants + direct-pin harness): no C compiler found") 1)
+        (progn (print "[SKIP] test_android_leaf_s (leaf mutants): no C compiler found") 1)
         (let* ((alien (sh/path-join root "build/alien"))
                (lsrc (read-file (sh/path-join root "ext/touch/android/am_android_leaf_s.aln")))
                (usrc (read-file (sh/path-join wd "am_android_leaf_unit.c")))
@@ -142,6 +141,5 @@
             (check-exit-raw)
             (check-baseline alien cc htgt wd lsrc)
             (if (> (leaf-mutants alien cc htgt wd lsrc usrc (append ms (append (verdict-leaf-mutants) extra)) 0) 0)
-              -1 0)
-            (check-direct-pin cc root wd (sh/path-join wd (cat "am_android_leaf_s_" htgt ".o"))))))))
+              -1 0))))))
 )

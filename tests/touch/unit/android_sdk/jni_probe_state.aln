@@ -1,0 +1,13 @@
+;;; Native state for the single-threaded SDK JNI probe. Slots 0..2 count entry, role and theme calls.
+(static-buf am_test_sdk_probe_state 56 :align 8 :mut)
+
+;; Test-only load of an integer probe slot.
+(def am_test_sdk_probe_get ((i i64)) -> i64
+  (if (or (< i 0) (>= i 7)) (return 0))
+  (return (load-u64 am_test_sdk_probe_state (* i 8))))
+
+;; Test-only update of an integer probe slot.
+(def am_test_sdk_probe_set ((i i64) (v i64)) -> i64
+  (if (or (< i 0) (>= i 7)) (return 0))
+  (put-u64! am_test_sdk_probe_state (* i 8) v)
+  (return 0))

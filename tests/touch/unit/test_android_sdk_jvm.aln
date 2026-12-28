@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; Run the live SDK probes using the host JNI build inputs, or generate them in private scratch with --build.
+;;; Run the live SDK probes using the host JNI objects, or compile them in private scratch with --build.
 ;;; Usage: alien-run --no-cache --lib-dir lib --lib-dir tests/touch tests/touch/unit/test_android_sdk_jvm.aln {JNI_BUILD_DIR|--build} [--mutants]
 
 (import sh :as sh)
@@ -33,10 +33,8 @@
     (cond
       ((not (or (and (= (len args) 1) (not (equal (car args) "--mutants"))) replay))
        (print-err "[FAIL] Android SDK JVM: expected JNI_BUILD_DIR or --build, followed by optional --mutants") 1)
-      ((or (null javac) (null java) (null cc) (null (jni/binutils "nm")) (null (jni/binutils "objcopy")) (null (jni/binutils "objdump")))
-       (print "[SKIP] Android SDK JVM: javac/java, clang/gcc, nm, objcopy or objdump not found") 0)
-      ((not (sh/file-p (cat (sh/dirname (sh/dirname javac)) "/include/jni.h")))
-       (print "[SKIP] Android SDK JVM: jni.h not found") 0)
+      ((or (null javac) (null java) (null cc) (null (jni/binutils "nm")) (null (jni/binutils "objdump")))
+       (print "[SKIP] Android SDK JVM: javac/java, clang/gcc, nm or objdump not found") 0)
       (t
        (let ((rc (sh/with-temp-dir "android-sdk-jvm" (lambda ((wd str)) -> i64
                    (run-sdk wd (car args) javac java cc replay)))))

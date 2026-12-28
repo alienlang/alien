@@ -7,7 +7,7 @@
   (import android_leaf_s_helpers :as alh)
   (export check-settle-probe check-settle-mutants)
 
-  ;; Fake runtime C for SettleProbe (linked with the wrappers built under its nativeLeafScalar rename): every step
+  ;; Fake runtime C for SettleProbe (linked with a probe-only nativeLeafScalar rename): every step
   ;; calls SettleProbe.onStep() for META_STATUS (nothing pending); nativeTapeStart(k << 56 | v) sets knob k (10 a stale
   ;; op 27) or resets the counters (k = 15), nativeTapeCount(k) reads counter k (0 aborts, 1 / 2 the last aborted token
   ;; / reason, 5 steps, 13 creates); op 27 answers 0 (a stale dispatcher) when cfg[10].
@@ -55,7 +55,6 @@
       "  return NULL;\n"
       "}\n"
       "/* cfg[10] != 0: op 27 returns 0 like the dispatcher of a stale prebuilt leaf that predates it. */\n"
-      "#undef Java_com_alien_touch_AlienJniBridge_nativeLeafScalar\n"
       "jlong settle_real_leaf_scalar(JNIEnv *env, jclass k, jint op, jlong a, jlong b, jlong c, jlong d, jlong e,\n"
       "                              jlong f, jlong g);\n"
       "FN(jlong, nativeLeafScalar)(JNIEnv *env, jclass k, jint op, jlong a, jlong b, jlong c, jlong d, jlong e,\n"
@@ -179,12 +178,12 @@
   (def- settle-clear-java () -> str
     "            try { backend.clearAll(); }           catch (RuntimeException | Error t2) { e2 = t2; }\n")
 
-  ;; The generated wrapper's nativeLeafScalar renamed so the SettleProbe fake runtime can interpose on op 27.
+  ;; The probe-only object rename lets SettleProbe interpose on op 27.
   (def- settle-ren () -> str
-    "-DJava_com_alien_touch_AlienJniBridge_nativeLeafScalar=settle_real_leaf_scalar")
+    "--redefine-sym=Java_com_alien_touch_AlienJniBridge_nativeLeafScalar=settle_real_leaf_scalar")
 
   ;; Fresh -Xcheck:jni JVM run of SettleProbe (sources written and compiled into cls by the caller) against
-  ;; wd/jvm-settle: the generated wrappers + host leaf + settle-fake-c; returns 0 ok, -1 failure.
+  ;; wd/jvm-settle links the JNI object, host leaf and fake runtime; returns 0 ok, -1 failure.
   (def check-settle-probe ((cc str) (jh str) (java str) (root str) (jc str) (obj str) (wd str) (cls str) (htgt str))
       -> i64
                           (!io !fs !exec)

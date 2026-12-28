@@ -20,30 +20,29 @@
       (append (missing-needles (car (car secs)) (cdr (car secs))) (missing-in-sections (cdr secs)))))
 
   ;; Source wiring: touch_cli's android-apk builder and Android Studio export both compile the hidden host leaf,
-  ;; emit its JNI wrappers and link both, right alongside the am_sdk_leaf_s / am_jni_leaf_s leaves.
+  ;; compile its JNI object and link both alongside the am_sdk_leaf_s / am_jni_leaf_s leaves.
   (def- check-cli-wiring ((root str)) -> i64 (!io !fs-ro)
     (let* ((cli (read-file (sh/path-join root "examples/touch/touch_cli.aln")))
            (helper (def-body cli "android-host-leaf")) (apk (def-body cli "apk-native"))
            (studio (def-body cli "pack-android"))
            (at-link (string-find apk "\"ext/touch/android/am_jni_bridge.c\"" 0))
            (link (if (< at-link 0) "" (sub apk at-link (len apk))))
-           (call "(android-host-leaf alien alien-run host-o host-c)")
+           (call "(android-host-leaf alien host-o bridge t)")
            (miss (missing-in-sections
                    (list (cons helper (list "\"--alien-s\" \"--hidden\"" "\"aarch64-linux-android\""
                                             "\"ext/touch/android/am_android_leaf_s.aln\""
-                                            "\"ext/touch/android/gen_android_leaf_jni.aln\""))
-                         (cons apk (list "(pack-core-sources)" "am_sdk_leaf_s.aln" "gen_sdk_jni.aln" call
+                                            "\"--lib\" \"--strict-types\" \"--strict-c-abi\""
+                                            "\"ext/touch/android/am_touch_jni_bridge.aln\"" "\"ext/touch/android/am_touch_jni_host.aln\""))
+                         (cons apk (list "(pack-core-sources)" "am_sdk_leaf_s.aln" call
                                          "(pack-common-leaves)" "(host-o (cat dir \"/am_android_leaf_s.o\"))"
-                                         "(host-c (cat dir \"/am_android_leaf_jni.c\"))" "(list cc \"-shared\" \"-fPIC\" \"-mno-outline-atomics\""
+                                         "(bridge (cat dir \"/am_touch_jni_bridge.o\"))" "(list cc \"-shared\" \"-fPIC\" \"-mno-outline-atomics\""
                                          "\"-ffunction-sections\"" "\"-fvisibility=hidden\"" "\"-Wl,--gc-sections\""
                                          "(android-jni-map t)" "(strip-release-lib cc lib dir)"))
                          (cons (def-body cli "build-apk") (list "aarch64-linux-android29-clang"))
-                         (cons link (list " sdk-c host-c" " sdk-o host-o " " anim-o "))
-                         (cons studio (list "lib/touch/am_jni_leaf_s.aln" call
-                                            "(safe-copy-file host-c (cat cpp-dir \"/am_android_leaf_jni.c\"))"
-                                            "\" am_android_leaf_jni.c\""
-                                            "/am_android_leaf_s_android_arm64.o\""
-                                            "/alien_touch_runtime/am_android_leaf_s_android_arm64.o \""))))))
+                         (cons link (list "am_jni_bridge.c\" bridge" " sdk-o host-o " " anim-o "))
+                         (cons studio (list "lib/touch/am_jni_leaf_s.aln" "(android-host-leaf alien host-o bridge-o nil)"
+                                            "/alien_touch_runtime/am_android_leaf_s_android_arm64.o \""
+                                            "/alien_touch_runtime/am_touch_jni_host_android_arm64.o \""))))))
       (gate! (and (null miss) (not (equal helper "")))
              "(touch_cli wiring: android-apk + Studio export link host leaf + JNI)"
              (cat "test_android_leaf_s touch_cli wiring missing: " (if (null miss) "android-host-leaf" (car miss))))))
@@ -316,9 +315,7 @@
     (cond ((null ls) "") ((s/starts-with (car ls) prefix) (car ls)) (t (line-with (cdr ls) prefix))))
 
   ;; `touch_cli pack --target android` (Android Studio export): the arm64-only CMake compiles
-  ;; am_android_leaf_jni.c with -mno-outline-atomics and links am_android_leaf_s. The probe below then builds just
-  ;; that wrapper and leaf the same way, freestanding, so `--no-undefined` proves the class-cache compare-exchange
-  ;; needs no __aarch64_cas8_acq_rel; it is not the full NDK DSO, which only check-apk-export can build.
+  ;; the hosted JNI object with the hidden leaf. Link them without an NDK and accept only the hosted pthread imports.
   (def- check-studio-export ((root str) (wd str) (re str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((out (sh/path-join wd "studio"))
            (pk (run-cli root (list "pack" "examples/touch/pulse_feed.aln" "--target" "android" "--out" out
@@ -327,12 +324,12 @@
            (cm-path (sh/path-join main "cpp/CMakeLists.txt"))
            (cm (if (sh/file-p cm-path) (s/split-lines (read-file cm-path)) nil))
            (host-o (sh/path-join main "jni/alien_touch_runtime/am_android_leaf_s_android_arm64.o"))
-           (jc (sh/path-join main "cpp/am_android_leaf_jni.c"))
-           (ok-cm (and (= (at pk 0) 0) (sh/file-p host-o) (sh/file-p jc)
+           (obj (sh/path-join main "jni/alien_touch_runtime/am_touch_jni_host_android_arm64.o"))
+           (ok-cm (and (= (at pk 0) 0) (sh/file-p host-o) (sh/file-p obj)
                        (s/contains (if (sh/file-p (sh/path-join out "android/build.gradle"))
                                      (read-file (sh/path-join out "android/build.gradle")) "")
                                    "ndk { abiFilters 'arm64-v8a' }")
-                       (s/contains (line-with cm "add_library(alientouch SHARED ") " am_android_leaf_jni.c")
+                       (s/contains (line-with cm "target_link_libraries(alientouch ") "/am_touch_jni_host_android_arm64.o ")
                        (s/contains (line-with cm "target_compile_options(alientouch ") " -mno-outline-atomics")
                        (s/contains (line-with cm "target_link_libraries(alientouch ")
                                    "/am_android_leaf_s_android_arm64.o ")
@@ -355,24 +352,36 @@
         ((or (null cc) (null lld))
          (log-skip "(Studio CMake wiring ok; freestanding wrapper+leaf probe): clang or ld.lld not found"))
         (t
-         (let* ((obj (sh/path-join wd "studio_jni.o"))
-                (so (sh/path-join wd "libstudio_leaf.so"))
-                (tgt "--target=aarch64-linux-gnu")
-                (c1 (sh/exec-cmd (list cc tgt "-std=c11" "-O2" "-fPIC" "-ffreestanding" "-mno-outline-atomics"
-                                       "-Wall" "-Wextra" "-Werror" "-DALIEN_TOUCH_ANDROID_SHIM"
-                                       (cat "-I" main "/cpp") "-c" jc "-o" obj) ""))
-                (c2 (if (= (at c1 0) 0)
-                      (sh/exec-cmd (list cc tgt (cat "--ld-path=" lld) "-shared" "-nostdlib" "-Wl,--no-undefined"
-                                         obj host-o "-o" so) "") c1))
+         (let* ((so (sh/path-join wd "libstudio_leaf.so"))
+                (c2 (sh/exec-cmd (list lld "-shared" "--gc-sections" (cat "--version-script=" main "/cpp/alientouch.map")
+                                      obj host-o "-o" so) ""))
                 (od (outline-diag re (list obj host-o))))
            (cond ((not (= (at c2 0) 0))
                   (log-fail (cat "test_android_leaf_s Studio freestanding wrapper+leaf probe:\n" (at c2 2))))
                  ((not (equal od ""))
                   (log-fail (cat "test_android_leaf_s Studio wrapper+leaf objects: " od)))
-                 (t (chain-ok! (check-exports re so t
-                                 "Studio CMake wiring + freestanding wrapper+leaf AArch64 --no-undefined, unstripped objects")
+                 (t (chain-ok! (check-studio-symbols re so)
+                               (check-exports re so nil "Studio CMake wiring + live AArch64 JNI object and host leaf")
                                (check-real-link "generated Studio CMake" wd (cmake-link-args cm (cat main "/cpp"))
                                                 (cat main "/cpp/alientouch.map") nil "")))))))))
+
+  ;; With no NDK sysroot, allow only the hosted runtime's explicit Bionic imports and the four JNI exports.
+  (def- check-studio-symbols ((re str) (so str)) -> i64 (!io !exec)
+    (let* ((r (sh/exec-cmd (list re "--dyn-syms" "-W" so) ""))
+           (android (list "pthread_attr_destroy" "pthread_attr_getstack" "pthread_getattr_np" "pthread_getspecific"
+                          "pthread_key_create" "pthread_key_delete" "pthread_self" "pthread_setspecific"))
+           (diag (studio-symbol-diag (s/split-lines (at r 1)) (jni-syms (canonical-leaf-natives)) android)))
+      (gate! (and (= (at r 0) 0) (equal diag "")) "(Studio JNI: only hosted pthread imports)"
+             (cat "unexpected Studio JNI symbol: " diag (at r 2)))))
+
+  ;; Reject all extra exports and all imports except the Android runtime allowlist above.
+  (def- studio-symbol-diag ((lines (list str)) (exports (list str)) (imports (list str))) -> str
+    (if (null lines) ""
+      (let* ((ts (s/split-ws (car lines)))
+             (name (if (and (>= (len ts) 8) (s/ends-with (at ts 0) ":")
+                            (s/digits-p (sub (at ts 0) 0 (- (len (at ts 0)) 1)))) (at ts 7) "")))
+        (if (or (equal name "") (str-in-p name (if (equal (at ts 6) "UND") imports exports)))
+          (studio-symbol-diag (cdr lines) exports imports) name))))
 
   ;; The link options of the generated CMakeLists.txt as one command line, with its source directory filled in.
   (def- cmake-link-args ((cm (list str)) (dir str)) -> (list str)
@@ -822,39 +831,39 @@
         (prebuilt-leaf-objs wd (cdr ks)
           (cons (prebuilt-arg wd (cat "ALIEN_TOUCH_" (car k) "_LEAF_OBJ") (cat "am_" (cdr k) "_leaf_s.o")) acc)))))
 
-  ;; Prebuilt-only CMake configure: every leaf object, both pre-generated JNI C files and NO ALIEN_COMPILER /
-  ;; ALIEN_RUNNER must configure; dropping the host JNI C must fail closed naming ALIEN_TOUCH_HOST_LEAF_JNI_C.
+  ;; Prebuilt-only CMake configure: every leaf and the bridge must configure without ALIEN_COMPILER.
+  ;; Dropping the bridge must fail closed naming the prebuilt object option.
   (def check-cmake-prebuilt ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
     (let ((cm (alh/find-tool "cmake")))
       (if (null cm) (log-skip "(prebuilt-only CMake configure): cmake not found")
         (let* ((pd (sh/path-join wd "prebuilt")) (_ (sh/mkdir-p pd))
-               (_ (write-file (sh/path-join pd "am_sdk_leaf_s.h") ""))
                (objs (prebuilt-leaf-objs pd
                        (list (cons "JNI" "jni") (cons "SDK" "sdk") (cons "CORE" "core")
                              (cons "CORE_AOT" "core_aot") (cons "LAYOUT" "layout")
                              (cons "RECONCILE" "reconcile") (cons "VM" "vm") (cons "CODEC" "codec")
                              (cons "CORE_RELOAD" "core_reload") (cons "RELOAD" "reload")) nil))
                (base (append (list cm "-S" (sh/path-join root "ext/touch/android/sdk")
-                                   (cat "-DALIEN_COMPILER=" (sh/path-join wd "missing/alien"))
-                                   (cat "-DALIEN_RUNNER=" (sh/path-join wd "missing/alien-run")))
+                                   (cat "-DALIEN_COMPILER=" (sh/path-join wd "missing/alien")))
                              (append objs (list (prebuilt-arg pd "ALIEN_TOUCH_ANIM_ABI_OBJ" "am_anim_abi.o")
-                                                (prebuilt-arg pd "ALIEN_TOUCH_HOST_LEAF_OBJ" "am_android_leaf_s.o")
-                                                (prebuilt-arg pd "ALIEN_TOUCH_SDK_JNI_C" "am_sdk_jni.c")))))
-               (host-c (prebuilt-arg pd "ALIEN_TOUCH_HOST_LEAF_JNI_C" "am_android_leaf_jni.c"))
-               (ok (sh/exec-cmd (append base (list "-B" (sh/path-join wd "cmake-ok") host-c)) ""))
-               (full (append base (list host-c))) (tc (android-toolchain wd))
+                                                (prebuilt-arg pd "ALIEN_TOUCH_HOST_LEAF_OBJ" "am_android_leaf_s.o")))))
+               (bridge (prebuilt-arg pd "ALIEN_TOUCH_JNI_BRIDGE_OBJ" "am_touch_jni_bridge.o"))
+               (ok (sh/exec-cmd (append base (list "-B" (sh/path-join wd "cmake-ok") bridge)) ""))
+               (full (append base (list bridge))) (tc (android-toolchain wd))
                (arm (sh/path-join wd "cmake-arm64")) (ra (cmake-abi full "arm64-v8a" arm ""))
                (x86 (sh/path-join wd "cmake-x86")) (rx (cmake-abi full "x86_64" x86 ""))
                (barm (sh/path-join wd "cmake-builtin-arm64"))
                (rb (if (equal tc "") ra (cmake-abi full "arm64-v8a" barm tc)))
                (bx86 (sh/path-join wd "cmake-builtin-x86"))
                (rbx (if (equal tc "") rx (cmake-abi full "x86_64" bx86 tc)))
-               (no (sh/exec-cmd (append base (list "-B" (sh/path-join wd "cmake-no"))) "")))
+               (no (sh/exec-cmd (append base (list "-B" (sh/path-join wd "cmake-no"))) ""))
+               (old (sh/exec-cmd (append full (list "-B" (sh/path-join wd "cmake-old") "-DALIEN_TOUCH_ANIM_LEAF_OBJ=retired.o")) "")))
           (cond
             ((not (= (at ok 0) 0))
              (log-fail (cat "test_android_leaf_s prebuilt-only CMake configure:\n" (at ok 1) (at ok 2))))
-            ((or (= (at no 0) 0) (not (s/contains (cat (at no 1) (at no 2)) "ALIEN_TOUCH_HOST_LEAF_JNI_C")))
-             (log-fail (cat "test_android_leaf_s CMake without host JNI C must fail closed:\n" (at no 1) (at no 2))))
+            ((or (= (at no 0) 0) (not (s/contains (cat (at no 1) (at no 2)) "ALIEN_TOUCH_JNI_BRIDGE_OBJ")))
+             (log-fail (cat "test_android_leaf_s CMake without the JNI object must fail closed:\n" (at no 1) (at no 2))))
+            ((or (= (at old 0) 0) (not (s/contains (at old 2) "ALIEN_TOUCH_ANIM_LEAF_OBJ is retired")))
+             (log-fail (cat "test_android_leaf_s CMake must refuse the retired animation object:\n" (at old 1) (at old 2))))
             ((not (and (= (at ra 0) 0) (flagged-commands-p arm) (= (at rx 0) 0)
                        (not (s/contains (compile-commands x86) " -mno-outline-atomics "))))
              (log-fail (cat "test_android_leaf_s SDK CMake -mno-outline-atomics must be Android arm64 only:\n"
@@ -864,6 +873,29 @@
                        (not (s/contains (compile-commands bx86) " -mno-outline-atomics "))))
              (log-fail (cat "test_android_leaf_s SDK CMake built-in Android ABI:\n"
                             (at rb 1) (at rb 2) (at rbx 1) (at rbx 2))))
-            (t (log-ok* (cat "prebuilt-only CMake configure: no ALIEN_COMPILER/ALIEN_RUNNER, "
-                             "-mno-outline-atomics on Android arm64 only, by ANDROID_ABI and "
-                             "CMAKE_ANDROID_ARCH_ABI")))))))))
+            (t (chain-ok!
+                 (log-ok* (cat "prebuilt-only CMake configure: no ALIEN_COMPILER, "
+                              "-mno-outline-atomics on Android arm64 only, by ANDROID_ABI and CMAKE_ANDROID_ARCH_ABI"))
+                 (check-sdk-lld root wd cm))))))))
+
+  ;; Build the production SDK target, not an export stub. LLD rejects undefined version-script symbols by default.
+  (def- sdk-lld-build ((base (list str)) (cm str) (re str) (wd str) (flag str)) -> i64 (!io !exec)
+    (let* ((dir (sh/path-join wd flag))
+           (config (sh/exec-cmd (append base (list "-B" dir (cat "-D" flag "=ON"))) ""))
+           (r (if (= (at config 0) 0) (sh/exec-cmd (list cm "--build" dir "--parallel" "2") "") config))
+           (ds (if (= (at r 0) 0) (sh/exec-cmd (list re "--dyn-syms" "-W" (sh/path-join dir "libalien_touch_jni.so")) "") r)))
+      (gate! (and (= (at ds 0) 0) (s/contains (at ds 1) "Java_com_alien_touch_AlienJniBridge_nativeLeafCall")
+                  (not (s/contains (at ds 1) "am_jni_register_aot_vtable")))
+             (cat "(SDK CMake " flag "=ON: LLD link passed, registry not exported)")
+             (cat "SDK CMake " flag "=ON LLD link:\n" (at r 1) (at r 2) (at ds 1) (at ds 2)))))
+
+  ;; Exercise both registry-free configurations with host Clang/LLD and real JNI headers.
+  (def- check-sdk-lld ((root str) (wd str) (cm str)) -> i64 (!io !fs-ro !exec)
+    (let ((cc (alh/find-tool "clang")) (lld (alh/find-tool "ld.lld")) (re (alh/find-tool "readelf")) (jh (alh/java-home)))
+      (if (or (null cc) (null lld) (null re) (equal jh "") (not (sh/file-p (cat jh "/include/jni.h"))))
+        (log-skip "(SDK CMake LLD link): clang, ld.lld, readelf or JNI headers not found")
+        (let ((base (list cm "-S" (sh/path-join root "ext/touch/android/sdk") (cat "-DCMAKE_C_COMPILER=" cc)
+                          (cat "-DCMAKE_C_FLAGS=-I\"" jh "/include\" -I\"" jh "/include/linux\"")
+                          (cat "-DCMAKE_SHARED_LINKER_FLAGS=--ld-path=\"" lld "\" -Wl,--no-undefined"))))
+          (chain-ok! (sdk-lld-build base cm re wd "ALIEN_TOUCH_AOT_ONLY")
+                     (sdk-lld-build base cm re wd "ALIEN_TOUCH_WAVE3_SHELL")))))))

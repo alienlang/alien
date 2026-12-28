@@ -87,7 +87,7 @@
            (_ (write-file sa src))
            (_f (write-file fc (commit/commit-fake-c)))
            (c (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" (at tl 4) "-O2"
-                                 "--file" sa "--out-obj" so) ""))
+                                 "--allow-static-mut" "--file" sa "--out-obj" so) ""))
            (b (if (= (at c 0) 0)
                 (common/build-leaf-so (at tl 0) (at tl 1) root jc so dir (at tl 4) (list "-O2" (commit/commit-ren) fc))
                 c)))
@@ -145,17 +145,23 @@
   (def- check-stale-reconciler ((tl (vec str)) (root str) (jc str) (wd str) (cls str) (srcs (list str)) (probe str)
                                  (leaf str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((dispatch "(if (or (= op 2) (= op 18)) (return (call-leaf am_and_s_ambp a b s0 s1 s2 s3)))")
+           (android (sh/path-join root "ext/touch/android"))
            (old-leaf (common/replace-once leaf dispatch "(if (= op 2) (return (call-leaf am_and_s_ambp a b s0 s1 s2 s3)))"))
-           (old-jni (common/replace-once (read-file jc) "(!streamed && n > 2048)" "(mode != 3 && n > 2048)"))
-           (stale-jc (sh/path-join wd "stale_uri8.c"))
-           (retry (stale-ambp-probe))
-           (uri (stale-uri-probe)))
+           (old-jni (common/replace-once (read-file (sh/path-join android "am_touch_jni_host.aln"))
+                                 "(and (not stream) (fx> n 2048))" "(and (not (fx= mode 3)) (fx> n 2048))"))
+           (stale-src (sh/path-join wd "stale_uri8.aln")) (stale-obj (sh/path-join wd "stale_uri8.o"))
+           (retry (stale-ambp-probe)) (uri (stale-uri-probe)))
       (cond
         ((or (null old-leaf) (null old-jni)) (progn (print-err "[FAIL] StaleProbe fixture source drift") -1))
         ((< (check-stale-case tl root jc wd cls srcs probe old-leaf "stale18" "op 18" retry (cat retry uri)) 0) -1)
-        (t (progn
-             (write-file stale-jc old-jni)
-             (check-stale-case tl root stale-jc wd cls srcs probe leaf "staleuri8" "URI mode 8" uri uri))))))
+        (t (write-file stale-src old-jni)
+           (let ((b (sh/exec-cmd (list (sh/path-join root "build/alien") "--no-macro-cache" "--no-stdlib-cache"
+                                      "--lib" "--strict-types" "--strict-c-abi" "--target" (at tl 4) "--caps" "ffi,try"
+                                      "--lib-prefix" "am_touch_" "--function-sections" "-Os" "--lib-dir" android
+                                      "--file" stale-src "--out-obj" stale-obj) "")))
+             (if (= (at b 0) 0)
+               (check-stale-case tl root stale-obj wd cls srcs probe leaf "staleuri8" "URI mode 8" uri uri)
+               (progn (print-err (cat "[FAIL] StaleProbe URI mutant build:\n" (at b 2))) -1)))))))
 
   ;; Pair each scalar dispatch with its corresponding constructor probe.
   (def check-stale-leaf ((tl (vec str)) (root str) (jc str) (wd str) (cls str) (srcs (list str)) (pdir str)) -> i64

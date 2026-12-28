@@ -3,9 +3,24 @@
 ;;; classification, UTF-16 byte counting, Wave 3 prop / viewport / receipt policies, the LongTable rehash kernel, the
 ;;; host event admission / AMEV argument routing and the host turn (measure round / patch gate), commit epoch,
 ;;; patch commit / recovery outcome and event settle verdicts formerly duplicated in the Android Java host. Compiled via
-;;; `build/alien --alien-s --hidden -O2 --verify-ir --out-obj` for x86-64/AArch64 Linux & Android ELF64 and
-;;; reached only through the thin JNI wrappers in `am_android_leaf_jni.c`, which is generated (never checked in) by
-;;; `ext/touch/android/gen_android_leaf_jni.aln`.
+;;; `build/alien --alien-s --hidden --allow-static-mut -O2 --verify-ir --out-obj` for x86-64/AArch64 Linux & Android ELF64.
+;;; Reached only through the hosted Alien JNI bridge.
+
+(static-i64 byte-array-class 0 :atomic)
+(static-i64 long-array-class 0 :atomic)
+(static-i64 char-array-class 0 :atomic)
+
+;; Read the VM lifetime reference published by the hosted JNI adapter.
+(def am_and_s_array_class_load ((kind i64)) -> i64
+  (return (cond ((= kind 49) (static-atomic-load-acq byte-array-class))
+                ((= kind 50) (static-atomic-load-acq long-array-class))
+                (t (static-atomic-load-acq char-array-class)))))
+
+;; Keep the first complete reference. Return zero on success, or the previously published handle.
+(def am_and_s_array_class_publish ((kind i64) (ref i64)) -> i64
+  (return (cond ((= kind 49) (static-atomic-cas! byte-array-class 0 ref))
+                ((= kind 50) (static-atomic-cas! long-array-class 0 ref))
+                (t (static-atomic-cas! char-array-class 0 ref)))))
 
 ;; Saturating signed 64-bit addition (mirrors C am_sat_add_i64).
 (def am_and_s_sat_add ((a i64) (b i64)) -> i64
@@ -1190,6 +1205,15 @@
       (set! i (+ i 1)))
     (return (if (and (>= labels 2) (>= (at s (+ off last)) 97) (<= (at s (+ off last)) 122)) 1 0))))
 
+;; Width conversion for one prevalidated JNI string chunk; the URI grammar rejects non-ASCII units.
+(def am_and_s_uri_narrow ((wide (ptr u16)) (dst (ptr u8 mut)) (n i64)) -> i64
+  (if (or (ptr-null? wide) (ptr-null? dst) (< n 0) (> n 256)) (return 0))
+  (let ((i i64 0))
+    (while (< i n)
+      (let ((w i64 (ptr-load-u16 wide i))) (ptr-put-u8! dst i (if (< w 255) w 255)))
+      (set! i (+ i 1))))
+  (return 1))
+
 ;; 1 iff s[off..off+n) is an asset id [a-z0-9_]{1,64}.
 (def am_and_s_asset_ok ((s (slice u8)) (off i64) (n i64)) -> i64
   (if (= (call-leaf am_and_s_ok s) 0) (return 0))
@@ -2077,3 +2101,11 @@
   (if (= op 16) (return (call-leaf am_and_s_tbl a b c)))
   (if (= op 17) (return (call-leaf am_and_s_ev a b)))
   (return -1))
+
+;; These direct ops can return a successful full-width long. Keep it native until JNI ends its loans.
+(def am_and_s_wide_call ((op i64) (a (slice u8)) (b (slice u8 mut)) (s0 i64) (s1 i64) (out (ptr i64 mut))) -> i64
+  (if (or (ptr-null? out) (and (!= op 14) (!= op 15))) (return -1))
+  (let ((r i64 (if (= op 14) (call-leaf am_and_s_dl b s0 s1) (call-leaf am_and_s_u16 a s0 s1))))
+    (if (< r 0) (return r))
+    (ptr-put-i64! out 0 r)
+    (return 0)))

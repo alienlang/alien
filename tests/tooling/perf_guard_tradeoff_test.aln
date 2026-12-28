@@ -1098,7 +1098,7 @@
         "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_wasm.c" "ext/ml_mobile/ampk_wasi.c" "ext/ml_mobile/ampk_ffi.c" "ext/media_mobile/core/amm_core.c"
         "ext/audio_rt/adsp_abi.h" "ext/audio_rt/linux/adsp_rt_interpose.c" "ext/audio_rt/linux/adsp_rt_interpose_leaf_s.aln" "ext/audio_rt/native/adsp_interpose_s.aln"
         "ext/audio_rt/native/adsp_gate.c" "ext/audio_rt/native/adsp_os_media_gate.c" "ext/audio_rt/native/adsp_os_media_gate_leaf_s.aln" "ext/game/native/alien_game_abi.h"
-        "ext/touch/android/gen_android_leaf_jni.aln" "ext/touch/android/sdk/gen_sdk_jni.aln" "ext/db_mobile/ios/gen_swift_admp.aln" "ext/db_mobile/ios/build_xcframework.aln"
+        "ext/db_mobile/ios/gen_swift_admp.aln" "ext/db_mobile/ios/build_xcframework.aln"
         "ext/media_mobile/android/build_aar.aln" "ext/db_mobile/Package.swift" "tests/db/embed_c_abi_test.aln" "tests/db_mobile/abi_shell_test.aln" "tests/ml_mobile/test_abi_pins.aln"
         "tests/audio_rt/native_shim_test.aln" "tests/audio_rt/native_leaf_s_test.aln" "tests/db/vector/vector_oob_test.aln" "tests/touch/unit/test_inc_compile.aln"
         "tests/mvc/mvc_core_test.aln" "tests/game/native_host/android_driver.aln" "tests/game/native_host/native_host_test.aln" "tests/media/jni_fault_test.aln" "ext/ml/rt_dist.h"

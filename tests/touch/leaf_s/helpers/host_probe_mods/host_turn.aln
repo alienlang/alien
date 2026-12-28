@@ -135,10 +135,9 @@
           "System.out.println(\"[OK] HostProbe (re-entrant scrolls keep their AMEV / track; stale / rollover\""
           "    + \" / route events skip the O(n) text cap)\");"))))
 
-  ;; Fake runtime C for HostProbe (linked under -Dam_and_s_call=probe_and_s_call).
+  ;; Fake runtime C for HostProbe. Link-time wrapping counts calls from the actual compiled JNI object.
   (def- host-fake-c () -> str
     (code!
-      "#undef am_and_s_call"
       "#include <jni.h>"
       "#include <stdint.h>"
       ""
@@ -146,15 +145,13 @@
       " * UTF-16 byte-count leaf calls (op 15) and nativeTapeStop the turns run so far. */"
       "#define HID __attribute__((visibility(\"hidden\")))"
       "#define FN(ret, name) JNIEXPORT ret JNICALL Java_com_alien_touch_AlienJniBridge_##name"
-      "HID int64_t am_and_s_call(int64_t op, const uint8_t *a, int64_t an, uint8_t *b, int64_t bn, uint8_t *c,"
-      "                          int64_t cn, int64_t alen, int64_t s0, int64_t s1, int64_t s2, int64_t s3,"
-      "                          int64_t s4, int64_t s5);"
+      "HID int64_t __real_am_and_s_wide_call(int64_t op, const uint8_t *a, int64_t an, uint8_t *b, int64_t bn,"
+      "                                      int64_t s0, int64_t s1, int64_t *out);"
       "static jint u16_calls, turns;"
-      "HID int64_t probe_and_s_call(int64_t op, const uint8_t *a, int64_t an, uint8_t *b, int64_t bn, uint8_t *c,"
-      "                             int64_t cn, int64_t alen, int64_t s0, int64_t s1, int64_t s2, int64_t s3,"
-      "                             int64_t s4, int64_t s5) {"
+      "HID int64_t __wrap_am_and_s_wide_call(int64_t op, const uint8_t *a, int64_t an, uint8_t *b, int64_t bn,"
+      "                                      int64_t s0, int64_t s1, int64_t *out) {"
       "  if (op == 15) u16_calls++;"
-      "  return am_and_s_call(op, a, an, b, bn, c, cn, alen, s0, s1, s2, s3, s4, s5);"
+      "  return __real_am_and_s_wide_call(op, a, an, b, bn, s0, s1, out);"
       "}"
       (:c-fn "jlong" "nativeCreateWithTier" "JNIEnv *env, jclass k, jint p, jint t"
         "(void)env; (void)k; (void)p; (void)t;"
@@ -182,7 +179,7 @@
   (def check-host-probe ((cc str) (jh str) (java str) (root str) (jc str) (obj str) (wd str) (cls str) (htgt str))
       -> i64 (!io !fs !exec)
     (common/run-jvm-probe cc jh java root jc obj wd cls htgt
-      (vec "jvm-host" "host_fake.c" (host-fake-c) "-Dam_and_s_call=probe_and_s_call" "HostProbe"
+      (vec "jvm-host" "host_fake.c" (host-fake-c) "-Wl,--wrap=am_and_s_wide_call" "HostProbe"
            (sjoin "[OK] test_android_leaf_s (fresh JVM -Xcheck:jni HostProbe: a send re-entering"
                   " getScrollBindIncarnation keeps the outer scroll AMEV, a same-node one its track and"
                   " monotonic auxSeq, a differing-incarnation one 1 stale drop with no outer turn or seq"
@@ -418,7 +415,7 @@
       -> i64 (!io !fs !exec)
     (common/run-jvm-probe cc jh java root jc obj wd cls htgt
       (vec "jvm-turn" "turn_fake.c" (turn-fake-c)
-           "-DJava_com_alien_touch_AlienJniBridge_nativeLeafCall=turn_real_leaf_call" "TurnProbe"
+           "--redefine-sym=Java_com_alien_touch_AlienJniBridge_nativeLeafCall=turn_real_leaf_call" "TurnProbe"
            (sjoin "[OK] test_android_leaf_s (fresh JVM -Xcheck:jni TurnProbe: 200,000-case op 24 / 25 JNI"
                   " parity with the pre-port Java checks; the real AlienTouchHost aborts the exact token once"
                   " on a stale round gen, the 17th round, a malformed or stale AMMQ, a throwing AMMQ leaf or"

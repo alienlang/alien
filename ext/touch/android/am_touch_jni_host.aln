@@ -1,0 +1,226 @@
+;;; Live JNI entry points for AlienJniBridge.nativeLeaf*. The Typed Alien-S leaf owns wire parsing and sizing.
+(module am_touch_jni_host
+  (import am_touch_jni_abi :as j)
+
+  (extern-c leaf-scalar "am_and_s_scalar" ((op i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> i64)
+  (extern-c leaf-amev "am_and_s_amev" ((dst c-ptr) (dn i64) (src c-ptr) (sn i64) (f c-ptr) (fn i64) (mode i64)) -> i64)
+  (extern-c leaf-call "am_and_s_call"
+    ((op i64) (a c-ptr) (an i64) (b c-ptr) (bn i64) (c c-ptr) (cn i64) (alen i64)
+     (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64) (s5 i64)) -> i64)
+  (extern-c leaf-wide "am_and_s_wide_call"
+    ((op i64) (a c-ptr) (an i64) (b c-ptr) (bn i64) (s0 i64) (s1 i64) (out c-ptr)) -> i64)
+  (extern-c leaf-plan "am_and_s_plan"
+    ((op i64) (h c-ptr) (hn i64) (alen i64) (bc i64) (cc i64) (out c-ptr) (on i64)
+     (s0 i64) (s1 i64) (s2 i64) (s3 i64)) -> i64)
+  (extern-c narrow-units "am_and_s_uri_narrow" ((wide c-ptr) (dst c-ptr) (n i64)) -> i64)
+  (extern-c leaf-uri "am_and_s_uri" ((s c-ptr) (n i64) (mode i64)) -> i64)
+  (extern-c path-step "am_and_s_path_step" ((s c-ptr) (n i64) (st i64) (dots i64)) -> i64)
+  (extern-c path-end "am_and_s_path_end" ((st i64) (dots i64)) -> i64)
+
+  ;; A scalar leaf receives bit-exact Java longs, including those outside the fixnum range.
+  (def- host-scalar ((env int) (_cls int) (op i64) (a int) (b int) (c int) (d int) (e int) (f int) (g int)) -> int !ffi
+    (let ((r (leaf-scalar op a b c d e f g))) (if (j/pending? env) -1 r)))
+
+  ;; The AMEV leaf sees 13 little-endian words and a private buffer; its input payload is already at the wire offset.
+  (def- encode-amev ((env int) (mode i64) (dst int) (src int) (need i64) (sl i64) (f int)) -> i64 !ffi
+    (let* ((p (ffi-ptr-add f 104)) (text (ffi-ptr-add p (fx- need sl))))
+      (if (and (or (fx= sl 0) (j/get-bytes env src 0 sl text))
+               (= (leaf-amev p need text sl f 104 mode) need)
+               (j/set-bytes env dst 0 need p))
+        need -1)))
+
+  ;; Bounds and alias checks precede any payload transfer. Short dst returns -need even when aliased with src.
+  (def- host-amev ((env int) (_cls int) (mode i64) (dst int) (src int) (f0 int) (f1 int) (f2 int) (f3 int)
+                   (f4 int) (f5 int) (f6 int) (f7 int) (f8 int) (tail-a int) (tail-b int)) -> i64 (!ffi !try)
+    (let* ((dl (j/length-of env dst)) (sl (if (and (fx>= dl 0) (fx= mode 1)) (j/length-of env src) 0))
+           (need (fx+ 20 (fx+ (fx* mode 44) sl))))
+      (cond
+        ((or (fx< dl 0) (fx< sl 0) (fx< mode 0) (fx> mode 2) (fx> sl 65535)) -1)
+        ((fx< dl need) (fx- 0 need))
+        ((or (j/same? env dst src) (j/pending? env)) -1)
+        (t (let* ((n (fx+ need 104)) (f (ffi-alloc-buf n)))
+             (unwind-protect
+               (progn (ffi-write-i64 f 0 f0) (ffi-write-i64 f 8 f1) (ffi-write-i64 f 16 f2)
+                      (ffi-write-i64 f 24 f3) (ffi-write-i64 f 32 f4) (ffi-write-i64 f 40 f5)
+                      (ffi-write-i64 f 48 f6) (ffi-write-i64 f 56 f7) (ffi-write-i64 f 64 f8)
+                      (ffi-write-i64 f 72 (ffi-read-i64 tail-a 0)) (ffi-write-i64 f 80 (ffi-read-i64 tail-a 8))
+                      (ffi-write-i64 f 88 (ffi-read-i64 tail-b 0)) (ffi-write-i64 f 96 (ffi-read-i64 tail-b 8))
+                      (encode-amev env mode dst src need sl f))
+               (ffi-free-buf f n)))))))
+
+  ;; The array kind columns below use 0 = absent, 1 = byte[], 2 = long[], 3 = char[].
+  (def- operand-size ((env int) (arr int) (column str) (op i64)) -> i64 !ffi
+    (if (j/null?ptr arr) 0
+      (let ((kind (byte column op)))
+        (if (and (fx>= kind 49) (fx<= kind 51) (j/array-is? env arr kind))
+          (cond ((fx= kind 49) 1) ((fx= kind 50) 8) (t 2)) -1))))
+
+  ;; Java narrows the marked op results to jint; reject overflow before publishing outputs.
+  (def- result-word ((op i64) (r int)) -> int
+    (if (and (fx= (byte "1111111010110100111" op) 49) (not (j/i32? r))) -1 r))
+
+  ;; Ordinary JNI element loans allow runtime and JNI calls while they are held. Report -1 for failed loans.
+  (def- borrow ((env int) (arr int) (n i64) (esz i64)) -> int !ffi
+    (if (fx= n 0) 0
+      (let ((p (j/elements env arr esz)))
+        (if (or (j/pending? env) (j/null?ptr p))
+          (progn (j/release-elements env arr p esz 2) -1) p))))
+
+  ;; These non-trapping leaves write only on success. Return the output loans in reverse order.
+  (def- direct-tail ((env int) (op i64) (ap int) (an i64) (alen i64) (bp int) (bn i64)
+                     (c int) (cn i64) (ec i64) (s0 int) (s1 int) (s2 int) (s3 int) (s4 int) (s5 int) (wide int)) -> int !ffi
+    (let ((cp (borrow env c cn ec)))
+      (if (= cp -1) -1
+        (let ((r (if (j/null?ptr wide) (result-word op (leaf-call op ap an bp bn cp cn alen s0 s1 s2 s3 s4 s5))
+                   (leaf-wide op ap an bp bn s0 s1 wide))))
+          (j/release-elements env c cp ec (if (< r 0) 2 0))
+          r))))
+
+  ;; Direct path: no staging copies for leaves that do not write on rejection.
+  (def- direct-run ((env int) (op i64) (a int) (off i64) (alen i64) (ea i64) (b int) (bn i64) (eb i64)
+                    (c int) (cn i64) (ec i64) (s0 int) (s1 int) (s2 int) (s3 int) (s4 int) (s5 int) (wide int)) -> int !ffi
+    (let ((a0 (borrow env a alen ea)))
+      (if (= a0 -1) -1
+        (let* ((bp (borrow env b bn eb))
+               (r (if (= bp -1) -1
+                    (let* ((ap (if (fx= alen 0) 0 (ffi-ptr-add a0 (fx* off ea))))
+                           (rv (direct-tail env op ap (fx* alen ea) alen bp bn c cn ec s0 s1 s2 s3 s4 s5 wide)))
+                      (j/release-elements env b bp eb (if (< rv 0) 2 0))
+                      rv))))
+          (j/release-elements env a a0 ea 2)
+          r))))
+
+  ;; Only deep-link and UTF-16 counters can return a boxed long. Read its halves after releasing JNI loans.
+  (def- wide-run ((env int) (op i64) (a int) (off i64) (alen i64) (ea i64) (b int) (bn i64) (eb i64)
+                  (s0 int) (s1 int)) -> int !ffi
+    (let* ((out (ffi-alloc-buf 8))
+           (r (direct-run env op a off alen ea b bn eb 0 0 0 s0 s1 0 0 0 0 out))
+           (lo (if (< r 0) 0 (ffi-read-u32 out 0))) (hi (if (< r 0) 0 (ffi-read-u32 out 4))))
+      (ffi-free-buf out 8)
+      (if (< r 0) r (u64->i64 (u64-or lo (u64-shl hi 32))))))
+
+  ;; Check a staged output byte extent against Java capacity and element alignment.
+  (def- fits? ((n int) (cap i64) (esz i64)) -> bool
+    (and (<= 0 n) (<= n cap) (or (fx<= esz 1) (= (mod n esz) 0))))
+
+  ;; Bounded output copy; a null or empty extent needs no JNI call.
+  (def- transfer ((env int) (arr int) (esz i64) (p int) (bytes i64) (back bool)) -> bool !ffi
+    (or (fx= bytes 0)
+      (cond
+        ((fx= esz 1)
+         (if back (j/set-bytes env arr 0 bytes p) (j/get-bytes env arr 0 bytes p)))
+        (back (j/set-longs env arr 0 (fxshr bytes 3) p))
+        (t (j/get-longs env arr 0 (fxshr bytes 3) p)))))
+
+  ;; The planned input is either entirely inside the copied header, or borrowed in full.
+  (def- staged-leaf ((env int) (op i64) (a int) (off i64) (alen i64) (ea i64) (in int) (an i64)
+                     (bp int) (bn i64) (cp int) (cn i64) (s0 int) (s1 int) (s2 int) (s3 int) (s4 int) (s5 int)) -> int !ffi
+    (let* ((copied (not (j/null?ptr in))) (a0 (if copied 0 (borrow env a alen ea))))
+      (if (= a0 -1) -1
+        (let* ((ap (if copied in (ffi-ptr-add a0 (fx* off ea))))
+               (r (result-word op (leaf-call op ap (if copied an (fx* alen ea)) bp bn cp cn alen s0 s1 s2 s3 s4 s5))))
+          (j/release-elements env a a0 ea 2)
+          r))))
+
+  ;; Staged outputs are never loaned. Copy both extents in, call the leaf, and publish only on success.
+  (def- staged-run ((env int) (op i64) (a int) (off i64) (alen i64) (ea i64) (in int) (an i64)
+                    (b int) (eb i64) (bn i64) (c int) (ec i64) (cn i64) (bp int) (bo i64)
+                    (s0 int) (s1 int) (s2 int) (s3 int) (s4 int) (s5 int)) -> int !ffi
+    (let ((cp (ffi-ptr-add bp bo)))
+      (if (and (transfer env b eb bp bn nil) (transfer env c ec cp cn nil))
+        (let ((r (staged-leaf env op a off alen ea in an bp bn cp cn s0 s1 s2 s3 s4 s5)))
+          (if (and (>= r 0) (not (and (transfer env b eb bp bn t) (transfer env c ec cp cn t)))) -1 r))
+        -1)))
+
+  ;; The 20 KiB path uses only native scratch. Larger accepted extents use one temporary JVM long array.
+  (def- stage-output ((env int) (op i64) (a int) (off i64) (alen i64) (ea i64) (in int) (an i64)
+                      (b int) (eb i64) (bn i64) (c int) (ec i64) (cn i64)
+                      (s0 int) (s1 int) (s2 int) (s3 int) (s4 int) (s5 int)) -> int !ffi
+    (let* ((bo (fxand (fx+ bn 7) -8)) (ns (fx+ bo cn)) (words (fxshr (fx+ ns 7) 3)))
+      (cond
+        ((fx<= ns 20480)
+         (let* ((size (if (fx< ns 8) 8 ns)) (p (ffi-alloc-buf size))
+                (r (staged-run env op a off alen ea in an b eb bn c ec cn p bo s0 s1 s2 s3 s4 s5)))
+           (ffi-free-buf p size)
+           r))
+        ((fx> words 2147483647) -1)
+        (t (let* ((big (j/new-longs env words))
+                  (r (if (or (j/pending? env) (j/null?ptr big)) -1
+                       (let ((p (borrow env big words 8)))
+                         (if (= p -1) -1
+                           (let ((rv (staged-run env op a off alen ea in an b eb bn c ec cn p bo s0 s1 s2 s3 s4 s5)))
+                             (j/release-elements env big p 8 2)
+                             rv))))))
+             (j/drop-local env big)
+             r)))))
+
+  ;; Ask the leaf for exact extents before any output access or length-dependent allocation.
+  (def- plan-stage ((env int) (op i64) (a int) (off i64) (alen i64) (ea i64) (b int) (bc i64) (eb i64)
+                    (c int) (cc i64) (ec i64) (s0 int) (s1 int) (s2 int) (s3 int) (s4 int) (s5 int)) -> int (!ffi !try)
+    (let* ((h (ffi-alloc-buf 48)) (out (ffi-ptr-add h 24)) (nh (if (fx= ea 1) (if (fx< alen 24) alen 24) 0)))
+      (unwind-protect
+        (if (or (fx= nh 0) (j/get-bytes env a off nh h))
+          (let ((pl (leaf-plan op h nh alen bc cc out 24 s0 s1 s2 s3)))
+            (if (not (= pl 0)) (if (< pl 0) pl -1)
+              (let ((bn (ffi-read-i64 out 0)) (cn (ffi-read-i64 out 8)) (an (ffi-read-i64 out 16)))
+                (if (or (not (fits? bn bc eb)) (not (fits? cn cc ec))
+                        (and (not (= an alen)) (or (< an 0) (> an nh)))) -1
+                  (stage-output env op a off alen ea (if (<= an nh) h 0) an b eb bn c ec cn s0 s1 s2 s3 s4 s5)))))
+          -1)
+        (ffi-free-buf h 48))))
+
+  ;; This dispatch table admits types, aliases and bounds before the first transfer or loan.
+  (def- host-call ((env int) (_cls int) (op i64) (a int) (off i64) (alen i64) (b int) (c int)
+                   (s0 int) (s1 int) (s2 int) (s3 int) (s4 int) (s5 int)) -> int (!ffi !try)
+    (if (or (fx< op 0) (fx>= op 19) (j/pending? env)) -1
+      (let* ((ea (operand-size env a "1112111110022203221" op))
+             (eb (if (fx< ea 0) -1 (operand-size env b "0222110022222220222" op)))
+             (ec (if (fx< eb 0) -1 (operand-size env c "0000220000000000200" op))))
+        (if (fx< ec 0) -1
+          (let* ((bl (j/length-clean env b)) (cl (if (fx< bl 0) -1 (j/length-clean env c)))
+                 (al (if (fx< cl 0) -1 (j/length-clean env a))))
+            (if (or (fx< al 0) (fx< off 0) (fx< alen 0) (fx> off (fx- al alen))
+                    (and (j/both-refs? a b) (or (j/same? env a b) (j/pending? env)))
+                    (and (j/both-refs? a c) (or (j/same? env a c) (j/pending? env)))
+                    (and (j/both-refs? b c) (or (j/same? env b c) (j/pending? env)))) -1
+              (let* ((bn (fx* bl eb)) (cn (fx* cl ec))
+                     (r (cond ((fx= (byte "0110110011001000001" op) 49)
+                               (plan-stage env op a off alen ea b bn eb c cn ec s0 s1 s2 s3 s4 s5))
+                              ((fx= (byte "0000000000000011000" op) 49) (wide-run env op a off alen ea b bn eb s0 s1))
+                              (t (direct-run env op a off alen ea b bn eb c cn ec s0 s1 s2 s3 s4 s5 0)))))
+                (if (j/pending? env) -1 r))))))))
+
+  ;; Path and identifier grammars stream in 256-unit chunks; other grammars see a buffer capped at 2048 units.
+  (def- scan-uri ((env int) (s int) (mode i64) (n i64) (off i64) (st i64) (p int) (wide int) (stream bool)) -> int !ffi
+    (if (fx= off n)
+      (cond ((fx= mode 3) (path-end st 1)) ((fx= mode 8) (if (fx> n 0) 1 0)) (t (leaf-uri p n mode)))
+      (let* ((k (if (fx< (fx- n off) 256) (fx- n off) 256)) (dst (if stream p (ffi-ptr-add p off))))
+        (if (not (j/string-region env s off k wide)) 0
+          (progn (narrow-units wide dst k)
+                 (let ((next (if (fx= mode 3) (path-step dst k st 1) 0)))
+                   (if (or (< next 0) (and (fx= mode 8) (= (leaf-uri dst k 8) 0))) 0
+                     (scan-uri env s mode n (fx+ off k) next p wide stream))))))))
+
+  ;; URI nulls, invalid modes and overlong nonstreaming strings fail without copying.
+  (def- host-uri ((env int) (_cls int) (s int) (mode i64)) -> int !ffi
+    (if (or (j/null?ptr s) (j/pending? env) (fx< mode 0) (fx> mode 8)) 0
+      (let ((n (j/string-length env s nil)) (stream (or (fx= mode 3) (fx= mode 8))))
+        (if (or (fx< n 0) (and (not stream) (fx> n 2048))) 0
+          (let* ((bytes (if (or stream (fx<= n 256)) 256 2048)) (size (fx+ bytes 512))
+                 (p (ffi-alloc-buf size)) (r (scan-uri env s mode n 0 0 p (ffi-ptr-add p bytes) stream)))
+            (ffi-free-buf p size)
+            r)))))
+
+  (export-c "Java_com_alien_touch_AlienJniBridge_nativeLeafScalar" host-scalar
+    ((env c-ptr) (cls c-ptr) (op i32) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> i64 :on-error -1)
+  ;; The JNI method has 18 arguments; export-c accepts 16. Both pairs occupy exactly the last four 8-byte
+  ;; stack slots on SysV x86-64 and AAPCS64, after all integer registers are exhausted. No Java ABI changes.
+  (export-c "Java_com_alien_touch_AlienJniBridge_nativeLeafAmev" host-amev
+    ((env c-ptr) (cls c-ptr) (mode i32) (dst c-ptr) (src c-ptr) (f0 i64) (f1 i64) (f2 i64) (f3 i64) (f4 i64)
+     (f5 i64) (f6 i64) (f7 i64) (f8 i64) (tail-a (c-struct "AmJniStackPair" (lo i64) (hi i64)))
+     (tail-b (c-struct "AmJniStackPair" (lo i64) (hi i64)))) -> i32 :on-error -1)
+  (export-c "Java_com_alien_touch_AlienJniBridge_nativeLeafCall" host-call
+    ((env c-ptr) (cls c-ptr) (op i32) (a c-ptr) (off i32) (alen i32) (b c-ptr) (c c-ptr)
+     (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64) (s5 i64)) -> i64 :on-error -1)
+  (export-c "Java_com_alien_touch_AlienJniBridge_nativeLeafUri" host-uri
+    ((env c-ptr) (cls c-ptr) (s c-ptr) (mode i32)) -> i64 :on-error 0))

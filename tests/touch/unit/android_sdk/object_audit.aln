@@ -2,7 +2,20 @@
 (module android_sdk.object_audit
   (import sh :as sh)
   (import str :as s)
-  (export audit-object)
+  (export audit-object audit-jni-dso)
+
+  ;; Both JNI adapters must be public while the SDK leaf calls remain local and direct.
+  (def audit-jni-dso ((so str) (nm str) (objdump str)) -> i64 (!io !exec)
+    (let* ((syms (sh/exec-cmd (list nm "-D" "--defined-only" "-j" so) ""))
+           (rel (sh/exec-cmd (list objdump "-R" so) ""))
+           (names (s/split-lines (at syms 1))))
+      (if (and (= (at syms 0) 0) (= (at rel 0) 0) (equal (at syms 2) "") (equal (at rel 2) "")
+               (member "Java_com_alien_touch_sdk_TextMeasureCache_stateOp" names)
+               (member "Java_com_alien_touch_AlienJniBridge_nativeLeafCall" names)
+               (not (s/contains (at syms 1) "am_sdk_s_")) (not (s/contains (at rel 1) "am_sdk_s_")))
+        (progn (print "[OK] Android SDK shared JNI: no dynamic SDK leaf symbols or relocations") 0)
+        (progn (print-err (cat "[FAIL] Android SDK shared JNI: wrong dynamic symbols or relocations\n"
+                             (at syms 1) (at syms 2) (at rel 1) (at rel 2))) -1))))
 
   ;; Parse the GNU or LLVM readelf symbol table. Every prefixed symbol must be a defined global hidden function.
   (def- hidden-leaves ((rows (list str)) (acc (list str))) -> (? (list str))

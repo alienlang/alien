@@ -306,7 +306,7 @@
            (cp (cat wd ":" cls ":" jar))
            (home (sh/getenv-or "JAVA_HOME" ""))
            (target (dbm-host-alien-target))
-           (jni (cat wd "/jni.o")) (host (cat wd "/host.o")) (shim (cat wd "/host.c"))
+           (jni (cat wd "/jni.o")) (host (cat wd "/host.o")) (shim (cat wd "/bridge.o"))
            (harness (cat wd "/AndroidDeltaRecovery.java"))
            (legacy (cat wd "/legacy"))
            (dso (cat wd "/libalien_touch_jni.so")))
@@ -322,10 +322,12 @@
                 (c2 (if (= (at c1 0) 0)
                       (sh/exec-cmd (append flags (list "lib/touch/am_jni_leaf_s.aln" "--out-obj" jni)) "") c1))
                 (c3 (if (= (at c2 0) 0)
-                      (sh/exec-cmd (append flags (list "ext/touch/android/am_android_leaf_s.aln" "--out-obj" host)) "") c2))
+                      (sh/exec-cmd (append (list (car flags) "--allow-static-mut") (cdr flags) (list "ext/touch/android/am_android_leaf_s.aln" "--out-obj" host)) "") c2))
                 (c4 (if (= (at c3 0) 0)
-                      (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/touch/android/gen_android_leaf_jni.aln" shim) "") c3))
-                (link-args (append (list cc "-std=c11" "-shared" "-fPIC" "-O2" "-pthread" "-Iext/touch/core"
+                      (sh/exec-cmd (list "build/alien" "--no-macro-cache" "--no-stdlib-cache" "--lib" "--strict-types" "--strict-c-abi"
+                                         "--caps" "ffi,try" "--lib-prefix" "am_touch_" "--function-sections" "-Os" "--target" target
+                                         "--file" "ext/touch/android/am_touch_jni_host.aln" "--out-obj" shim) "") c3))
+                (link-args (append (list cc "-std=c11" "-shared" "-fPIC" "-O2" "-pthread" "-Wl,-z,nodelete" "-Iext/touch/core"
                                          (cat "-I" home "/include") (cat "-I" home "/include/linux")
                                          "ext/touch/android/am_jni_bridge.c" shim jni host)
                                    (jni-core-link wd)))

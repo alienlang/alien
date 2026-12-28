@@ -20,14 +20,13 @@
       "public final class SdkLeafJvmRunner {" "  private static void chk(boolean ok, String m) { if (!ok) throw new AssertionError(\"FAIL: \" + m); }"
       "  public static void main(String[] args) {" "    if (args.length == 1 && args[0].equals(\"style\")) {"
       "      int code = styleProbe(); System.out.println(\"STYLE \" + code); System.exit(code);" "    }"
-      "    if (args.length == 1 && \"sanitized-style\".equals(args[0])) {"
-      "      int code = styleProbe(); chk(code == 0, \"Android style gates exit \" + code);"
-      "      System.out.println(\"SDK_SANITIZER_STYLE_OK\"); return;" "    }"
+      "    if (args.length == 1 && \"state-reject\".equals(args[0])) {"
+      "      rejectedGesture(); System.out.println(\"SDK_STATE_REJECT_OK\"); return;" "    }"
       "    if (args.length == 1 && \"draw\".equals(args[0])) {" "      int res = drawChecks(); System.out.println(\"DRAW \" + res); System.exit(res);"
       "    }" "    if (Boolean.getBoolean(\"alien.sdk.bench\")) {"
       "      timeImmediateUpdates(new AndroidViewTypes.NodeRecord(new android.view.View(new Context()),"
       "          AmProtocol.VIEW_BOX), \"plain JVM\"); return;" "    }"
-      "    boolean sanitized = args.length == 1 && args[0].equals(\"sanitized\");"
+      "    rejectedGesture();"
       "    /* 1. Run full BackendReuseTest against real JNI + Typed Alien-S .o */"
       "    BackendReuseTest t = new BackendReuseTest(); t.onCreate(null);" "    if (t.finishCode != Activity.RESULT_OK) {"
       "      throw new AssertionError(\"BackendReuseTest failed:\\n\" + t.finishResult.getString(\"stack\"));" "    }"
@@ -136,13 +135,12 @@
              "MATCH_PARENT AlienLayoutParams updated in-place"))
       "    b.createView(25, AmProtocol.VIEW_IMAGE); b.insertChild(10, 25, 1); b.setFrame(25, 0, 0, 800, 320);"
       "    b.setPropInt(25, AmProtocol.PROP_BG_RGBA, 0x112233FF); b.setPropInt(25, AmProtocol.PROP_RADIUS_Q4, 16);"
-      "    if (!sanitized) runZeroAllocGates(b, lg);"
+      "    runZeroAllocGates(b, lg);"
       "    b.presentStackWithTransition(" "        new PresentationEntry[]{new PresentationEntry(2L, 20L, AmProtocol.PRES_NAV, \"detail\")},"
       "        AlienNavTransition.TransitionPlan.SNAP_NONE);"
       (:chk ("b.getCurrentModalDepth() == 1 && b.handleBackPressed()" "modal push + back press"))
       "    runFloatLeafChecks(b); b.clearAll(); b.destroy();"
-      "    if (sanitized) System.out.println(\"SDK_SANITIZER_OK\");"
-      "    else System.out.println(\"[OK] test_android_sdk_jvm (live JVM -Xcheck:jni BackendReuseTest)\");" "  }"))
+      "    System.out.println(\"[OK] test_android_sdk_jvm (live JVM -Xcheck:jni BackendReuseTest)\");" "  }"))
 
   ;; Run the old 0..1000 damped-spring grid against independently evaluated StrictMath.
   (def- spring-reference () -> str
@@ -160,6 +158,16 @@
   ;; Return part 3 of the live JVM test runner (3-pass ThreadMXBean 0-alloc gates + CRC PNG writer).
   (def- jvm-runner-part-3 () -> str
     (cat (spring-reference) (j-code!
+      "  private static void rejectedGesture() {"
+      "    long[] state = new long[13], out = {12, 23, 34, 45};"
+      "    java.util.Arrays.fill(state, 77L); long[] before = state.clone(), outBefore = out.clone();"
+      "    chk(TextMeasureCache.gestureOp(state, 4, 123456789, 0, 0, 16, 0, out) == -1, \"rejected gesture status\");"
+      "    chk(java.util.Arrays.equals(state, before) && java.util.Arrays.equals(out, outBefore),"
+      "        \"rejected gesture published state\");"
+      "    long[] alpha = new long[36]; java.util.Arrays.fill(alpha, 77L); long[] alphaBefore = alpha.clone();"
+      "    chk(TextMeasureCache.alphaPlan(alpha, 0.5f, 1f, 0, -1, alpha) == 0x1FFFFFF8"
+      "        && java.util.Arrays.equals(alpha, alphaBefore), \"aliased alpha packed no-op\");"
+      "  }"
       "  /* ThreadMXBean needs the JVM's actual ID; resolve it outside the allocation measurements. */" "  private static long currentThreadId() {"
       "    try {" "      try { return (Long) Thread.class.getMethod(\"threadId\").invoke(Thread.currentThread()); }"
       "      catch (NoSuchMethodException e) {" "        return (Long) Thread.class.getMethod(\"getId\").invoke(Thread.currentThread());" "      }"
@@ -562,46 +570,6 @@
         "javac activities"
         (print "[OK] test_android_sdk_jvm (javac -Xlint:all -Werror: Host + Counter + PulseFeed activities)") 0)))
 
-  ;; Return the generated C body of `sig` up to its closing brace, or "" when absent.
-  (def- jni-fn-body ((src str) (sig str)) -> str
-    (let ((i (s/index-of src sig)))
-      (if (fx< i 0)
-        ""
-        (let* ((rest (sub src i (len src)))
-               (j (s/index-of rest "\n}\n")))
-          (if (fx< j 0) "" (sub rest 0 j))))))
-
-  ;; Count Get/Set*ArrayRegion lines in `lines` as (vec calls unchecked); a call is unchecked when the next line
-  ;; is not an ExceptionCheck.
-  (def- region-call-stats ((lines (list str)) (calls i64) (bad i64))
-    (if (null lines)
-      (vec calls bad)
-      (let* ((ln (car lines))
-             (nx (if (null (cdr lines)) "" (car (cdr lines))))
-             (hit (s/contains ln "ArrayRegion("))
-             (ok (s/contains nx "ExceptionCheck(env)")))
-        (region-call-stats (cdr lines) (if hit (fx+ calls 1) calls) (if (and hit (not ok)) (fx+ bad 1) bad)))))
-
-  ;; Gate the generated bridge: every Get/Set*ArrayRegion copy is immediately exception-checked, stateOp keeps the fn
-  ;; 10 packed no-op on a null or aliased array, skips write-back on r < 0, and ends with an ExceptionCheck.
-  (def- check-jni-hardening ((jni-c str)) (!io !fs-ro)
-    (let* ((src (read-file jni-c))
-           (all (region-call-stats (s/split-lines src) 0 0))
-           (so (jni-fn-body src "TextMeasureCache_stateOp("))
-           (ok (and (fx>= (at all 0) 38) (fx= (at all 1) 0)
-                    (s/contains so "(out != NULL && (*env)->IsSameObject(env, st, out)))")
-                    (s/contains so "return (fn == 10) ? (jint)((a3 & 0x3FFFFFF) << 3) : -1;")
-                    (s/contains so "am_sdk_s_gesture_op(buf, n, a0, a1, a2, a3, a4, a5, ob); ro = (r < 0); }")
-                    (s/contains so "if (!ro && r >= 0) {")
-                    (s/ends-with so "return (*env)->ExceptionCheck(env) ? -1 : (jint)r;"))))
-      (if ok
-        (progn (print (cat "[OK] test_android_sdk_jvm (JNI bridge: " (str (at all 0))
-                           "/" (str (at all 0)) " array region copies exception-checked"))
-               (print "     + stateOp fn 10 null/alias no-op, no write-back on r < 0, trailing ExceptionCheck)")
-               (vec 0 "" ""))
-        (vec 1 "" (cat "[FAIL] JNI hardening: " (str (at all 0)) "/" (str (at all 1))
-                       " (calls/unchecked), or a stateOp gate is missing\n")))))
-
   ;; Emit Android framework stubs and the JVM runner, then compile the shipped SDK and tests.
   (def- compile-jvm-sdk ((root str) (javac str) (stubs str) (cls str)) -> i64 (!io !fs !exec)
     (let* ((_ (sh/mkdir-p stubs))
@@ -631,80 +599,32 @@
                           sdk-srcs)
           "javac SDK" 0))))
 
-  ;; Require a successful run and reject JNI checker diagnostics even if the JVM exits zero.
-  (def- run-probe ((argv (list str))) -> i64 (!io !fs-ro !exec)
+  ;; Require a successful run and exact footer, and reject JNI warnings even on exit zero.
+  (def- run-probe ((argv (list str)) (footer str)) -> i64 (!io !fs-ro !exec)
     (let ((r (sh/exec-timeout 90 nil argv "")))
-      (if (and (= (at r 0) 0) (equal (at r 2) "") (not (s/contains (at r 1) "WARNING in native method")))
+      (if (and (= (at r 0) 0) (equal (at r 2) "") (not (s/contains (at r 1) "WARNING in native method"))
+               (or (equal footer "") (s/ends-with (at r 1) (cat footer "\n"))))
         (progn (print (s/trim (at r 1))) 0)
         (progn (print-err (cat "[FAIL] SDK JVM probe: " (str (at r 0)) "\n" (at r 1) (at r 2))) -1))))
 
-  ;; Find the exact ASan DSO selected by this compiler/linker, not a similarly named runtime.
-  (def- asan-path ((rows (list str))) -> (? str)
-    (if (null rows) nil
-      (let* ((words (s/split-ws (car rows))) (name (if (null words) "" (car words))))
-        (if (and (>= (len words) 3) (or (s/starts-with name "libasan.so") (s/starts-with name "libclang_rt.asan"))
-                 (equal (cadr words) "=>") (s/starts-with (nth 2 words) "/"))
-          (nth 2 words) (asan-path (cdr rows))))))
-
-  ;; The real JNI library must keep the same coverage as the live JVM run, except for timing/allocation meters.
-  (def- sanitized-probe ((java str) (cls str) (so str) (rt str) (mode str) (marker str)) -> i64 (!io !fs-ro !exec)
-    (let ((r (sh/exec-timeout 120 (list (cons "LD_PRELOAD" rt) (cons "ASAN_OPTIONS" "detect_leaks=0"))
-               (list java "-Xshare:off" "-Xcheck:jni" (cat "-Dalien.sdk.leaf.lib=" so)
-                     "-cp" cls "com.alien.touch.sdk.SdkLeafJvmRunner" mode) "")))
-      (if (and (= (at r 0) 0) (equal (at r 2) "") (s/ends-with (at r 1) (cat marker "\n"))
-               (not (s/contains (at r 1) "WARNING in native method")))
-        (progn (print (s/trim (at r 1))) 0)
-        (progn (print-err (cat "[FAIL] SDK JNI ASan/UBSan (" mode "): " (str (at r 0)) "\n" (at r 1) (at r 2))) -1))))
-
-  ;; Probe sanitizer availability before building the instrumented JNI objects; other linker errors fail closed.
-  (def- run-sanitized ((root str) (wd str) (jni-dir str) (jh str) (cc str) (java str) (cls str)) -> i64 (!io !fs !fs-ro !exec)
-    (exec-bind! ver (list cc "--version") "SDK JNI C compiler identification"
-      (let* ((clang (s/contains (at ver 1) "clang version"))
-             (libdir (if clang (s/trim (at (sh/exec-cmd (list cc "--print-runtime-dir") "") 1)) ""))
-             (flags (cons "-fsanitize=address,undefined" (if clang (list "-shared-libasan" (cat "-Wl,-rpath," libdir)) nil)))
-             (probe (sh/path-join wd "san-probe.so")) (san (sh/path-join wd "san"))
-             (cc-r (sh/exec-cmd (append (list cc "-shared" "-Wl,--no-as-needed" "-x" "c" "/dev/null" "-o" probe) flags) ""))
-             (err (at cc-r 2)))
-        (cond
-          ((and (not (= (at cc-r 0) 0)) (s/contains err "cannot find")
-                (or (s/contains err "asan") (s/contains err "ubsan")))
-           (print "[SKIP] Android SDK JNI ASan/UBSan: shared sanitizer runtime not found") 1)
-          ((not (= (at cc-r 0) 0)) (print-err (cat "[FAIL] SDK JNI sanitizer preflight:\n" err)) -1)
-          (t
-           (exec-bind! deps (list "ldd" probe) "SDK JNI sanitizer dependency discovery"
-             (let ((rt (asan-path (s/split-lines (at deps 1)))))
-               (cond
-                 ((s/contains (at deps 1) "=> not found")
-                  (print "[SKIP] Android SDK JNI ASan/UBSan: shared sanitizer runtime not found by the loader") 1)
-                 ((null rt) (print-err "[FAIL] SDK JNI sanitizer preflight: no linked ASan runtime") -1)
-                 ((null (jni/build-jni root san jni-dir jh cc flags)) -1)
-                 (t
-                  ;; Style exact-exit traces require a fresh JVM with no queued stub Handler work.
-                  (let ((so (sh/path-join san "libalien_touch_jni.so")))
-                    (let-ok! ((_ (sanitized-probe java cls so rt "sanitized" "SDK_SANITIZER_OK"))
-                              (_ (sanitized-probe java cls so rt "sanitized-style" "SDK_SANITIZER_STYLE_OK")))
-                      (print "[OK] Android SDK shipped C11 JNI callers: ASan/UBSan clean") 0)))))))))))
-
-  ;; Execute all live cases and exactly replay the existing style and draw fault manifests.
+  ;; The C11 bridge is gone. Run its former sanitizer workloads under the JVM checker and replay native/Java faults.
   (def run-jvm-suite ((root str) (wd str) (jni-dir str) (javac str) (java str) (cc str) (replay bool)) -> i64 (!io !fs !fs-ro !exec !actors !try)
-    (let* ((jh (sh/dirname (sh/dirname javac)))
-           (so (sh/path-join wd "libalien_touch_jni.so"))
-           (stubs (sh/path-join wd "stubs"))
-           (cls (sh/path-join wd "classes"))
-           (hardening (check-jni-hardening (sh/path-join jni-dir "am_sdk_jni.c"))))
-      (if (not (= (at hardening 0) 0)) (progn (print-err (at hardening 2)) -1)
-        (let ((link (jni/build-jni root wd jni-dir jh cc nil)))
-          (if (null link) -1
-            (let-ok! ((_ (compile-jvm-sdk root javac stubs cls))
-                      (_ (run-probe (list java "-Xcheck:jni" (cat "-Dalien.sdk.leaf.lib=" so)
-                                           "-cp" cls "com.alien.touch.sdk.SdkLeafJvmRunner")))
-                      (_ (run-probe (list java "-Dalien.sdk.bench=true" (cat "-Dalien.sdk.leaf.lib=" so)
-                                           "-cp" cls "com.alien.touch.sdk.SdkLeafJvmRunner")))
-                      (_ (run-probe (list java "-Xcheck:jni" "-Djava.library.path="
-                                           "-cp" cls "com.alien.touch.sdk.SdkLeafExplicitLoadProbe" so)))
-                      (_ (run-wave3-loader root wd javac java so))
-                      (san-skips (run-sanitized root wd jni-dir jh cc java cls))
-                      (_ (compile-activities root wd javac stubs cls))
-                      (_ (if replay (mutants/check-draw-mutants root wd java javac cls so) 0))
-                      (_ (if replay (mutants/check-style-mutants root wd java javac cls so (jni/host-target) link) 0)))
-              san-skips)))))))
+    (let* ((so (sh/path-join wd "libalien_touch_jni.so"))
+           (prod (sh/path-join wd "production/libalien_touch_jni.so"))
+           (stubs (sh/path-join wd "stubs")) (cls (sh/path-join wd "classes"))
+           (runner (list "-cp" cls "com.alien.touch.sdk.SdkLeafJvmRunner"))
+           (check (cons java (cons "-Xcheck:jni" (cons (cat "-Dalien.sdk.leaf.lib=" so) runner))))
+           (link (jni/build-jni root wd jni-dir cc)))
+      (if (null link) -1
+        (let-ok! ((_ (compile-jvm-sdk root javac stubs cls))
+                  (_ (run-probe check "[OK] test_android_sdk_jvm (live JVM -Xcheck:jni BackendReuseTest)"))
+                  (_ (run-probe (append check (list "style")) "STYLE 0"))
+                  (_ (run-probe (cons java (cons "-Dalien.sdk.bench=true" (cons (cat "-Dalien.sdk.leaf.lib=" so) runner))) ""))
+                  (_ (run-probe (list java "-Xcheck:jni" "-Djava.library.path=" "-cp" cls "com.alien.touch.sdk.SdkLeafExplicitLoadProbe" prod)
+                       "[OK] test_android_sdk_jvm (AlienJniBridge.loadLibraryPath)"))
+                  (_ (run-wave3-loader root wd javac java prod))
+                  (_ (compile-activities root wd javac stubs cls))
+                  (_ (if replay (mutants/check-draw-mutants root wd java javac cls so) 0))
+                  (_ (if replay (mutants/check-style-mutants root wd java javac cls so (jni/host-target) link) 0))
+                  (_ (if replay (jni/check-state-mutant root wd jni-dir java cls link) 0)))
+          0)))))

@@ -1,0 +1,147 @@
+;;; JNI 1.6 test double. Array loans deliberately point at live storage: JNI_ABORT cannot undo writes.
+(module android_cases.jni_mock
+  (export make-env arr array-len! read-bytes write-bytes loans releases release-mode data reset! count count! fill same-filled?)
+
+  ;; Test records use contiguous integer words; they never leave this mock except as opaque JNI handles.
+  (def- word ((p int) (i i64)) -> int !ffi (ffi-read-i64 p (fx* i 8)))
+  ;; Fixture counters and lengths are small.
+  (def- small ((p int) (i i64)) -> i64 !ffi (let ((v (word p i))) (if (fixnump v) (fx+ 0 v) 0)))
+  ;; Write one record field.
+  (def- word! ((p int) (i i64) (v int)) -> bool !ffi (ffi-write-i64 p (fx* i 8) v) nil)
+
+  ;; A mock array has kind, length, address, loan/transfer/release counts and the last release mode.
+  (def arr ((p int) (kind i64) (n i64)) -> int !ffi
+    (let ((a (ffi-alloc-buf 64)))
+      (word! a 0 kind) (word! a 1 n) (word! a 2 p) (reset! a) a))
+  ;; Change only the Java capacity, not its backing store.
+  (def array-len! ((a int) (n i64)) -> bool !ffi (word! a 1 n))
+  ;; The stable bytes underlying the fake Java array.
+  (def data ((a int)) -> int !ffi (word a 2))
+  ;; Explain which kind of transfer happened, not just the output bytes.
+  (def loans ((a int)) -> i64 !ffi (small a 3))
+  (def read-bytes ((a int)) -> i64 !ffi (small a 4))
+  (def write-bytes ((a int)) -> i64 !ffi (small a 5))
+  ;; A caller's outstanding loan and the mode used to return it are independently observable.
+  (def releases ((a int)) -> i64 !ffi (small a 6))
+  (def release-mode ((a int)) -> i64 !ffi (small a 7))
+  ;; Test cases reuse arrays and compare per-call deltas.
+  (def reset! ((a int)) -> bool !ffi (word! a 3 0) (word! a 4 0) (word! a 5 0) (word! a 6 0) (word! a 7 -1))
+
+  ;; State words after JNIEnv[0]: pending, late, lengths, aliases, new, elements, release, delete,
+  ;; faults for length/alias/NewLongArray/FindClass/IsInstanceOf/region, copies, temp array, class deletes,
+  ;; FindClass/NewGlobalRef/DeleteGlobalRef counts, loan fault ordinal, loan attempts, plan calls, global fault.
+  (def count ((env int) (i i64)) -> i64 !ffi (small env i))
+  (def count! ((env int) (i i64) (v i64)) -> bool !ffi (word! env i v))
+  ;; Increment and return a counter.
+  (def- inc ((p int) (i i64) (n i64)) -> i64 !ffi
+    (let ((v (fx+ n (small p i)))) (word! p i v) v))
+  ;; Record any call that JNI disallows while an exception is pending.
+  (def- late ((e int)) -> bool !ffi (if (fx= 0 (count e 1)) nil (progn (inc e 2 1) nil)))
+
+  ;; ExceptionCheck is always safe to call, even while pending.
+  (def- pending ((e int)) -> i64 !ffi (count e 1))
+  ;; JNI can raise even when the length result looks valid.
+  (def- length-of ((e int) (a int)) -> i64 !ffi
+    (late e)
+    (if (fx= (inc e 3 1) (count e 9)) (count! e 1 1) nil)
+    (small a 1))
+  ;; JNI aliases are checked pairwise, with a fault at any one comparison.
+  (def- same ((e int) (a int) (b int)) -> i64 !ffi
+    (late e)
+    (if (fx= (inc e 4 1) (count e 10)) (count! e 1 1) nil)
+    (if (= a b) 1 0))
+  ;; Return stable non-null class tokens, including the injected ref-plus-exception case.
+  (def- find-class ((e int) (p int)) -> int !ffi
+    (late e) (inc e 18 1)
+    (let ((fail (count e 12)) (code (ffi-read-u8 p 1)))
+      (if (or (fx= fail 1) (fx= fail 3)) (count! e 1 1) nil)
+      (cond ((fx= fail 3) 0) ((fx= code 66) 1) ((fx= code 74) 2) (t 3))))
+  ;; Global handles differ from locals and carry an ARM64 0xb4 top-byte tag to catch signed-i64 pointer bugs.
+  (def- tagged-global ((cls int)) -> int (+ 12970366926827028480 (+ cls 8)))
+  (def- new-global ((e int) (cls int)) -> int !ffi
+    (late e) (inc e 19 1)
+    (let ((fail (count e 24)))
+      (if (not (fx= fail 0)) (count! e 1 1) nil)
+      (if (fx= fail 2) 0 (tagged-global cls))))
+  ;; An unpublished global is safe to drop with an exception pending.
+  (def- drop-global ((e int) (cls int)) -> bool !ffi
+    (if (and (<= (tagged-global 1) cls) (<= cls (tagged-global 3))) (inc e 20 1) (inc e 2 1)) nil)
+  ;; Type and exception validation must run before any transfer or loan.
+  (def- is-instance ((e int) (a int) (cls int)) -> i64 !ffi
+    (late e)
+    (if (fx= (count e 13) 1) (count! e 1 1) nil)
+    (if (= cls (tagged-global (small a 0))) 1 0))
+  ;; Dropping a local is allowed while pending. Count class and heap references separately.
+  (def- drop ((e int) (a int)) -> bool !ffi
+    (cond ((= a 0) (inc e 2 1)) ((<= a 3) (inc e 17 1)) (t (inc e 8 1))) nil)
+  ;; Count allocation attempts even when the VM returns NULL or an exception-pending reference.
+  (def- new-array ((e int) (n i64)) -> int !ffi
+    (late e) (inc e 5 1)
+    (let ((fail (count e 11)) (a (word e 16)))
+      (if (or (fx= fail 1) (fx> n 8192)) 0
+        (progn (if (fx= fail 2) (count! e 1 1) nil) (array-len! a n) a))))
+  ;; Track both caller loans and the temporary staging loan. Do not copy any arrays.
+  (def- elements ((e int) (a int) (_is-copy int)) -> int !ffi
+    (late e)
+    (let* ((i (inc e 22 1)) (fault (count e 21)))
+      (if (or (fx= i fault) (fx= i (fx- 0 fault))) (count! e 1 1) nil)
+      (if (fx= i (fx- 0 fault)) 0
+        (progn (if (= a (word e 16)) (inc e 6 1) (inc a 3 1)) (data a)))))
+  ;; Check the exact pointer, mode and balance; the data already aliases the mock Java array.
+  (def- release ((e int) (a int) (p int) (mode i64)) -> bool !ffi
+    (let ((staging (= a (word e 16))))
+      (if (or (not (= p (data a))) (not (or (fx= mode 0) (fx= mode 2)))
+              (if staging (fx>= (count e 7) (count e 6)) (fx>= (releases a) (loans a)))) (inc e 2 1) 0)
+      (if staging (inc e 7 1) (inc a 6 1))
+      (word! a 7 mode)))
+
+  ;; Fault one region call; check the actual range before reading or publishing any bytes.
+  (def- transfer ((e int) (a int) (off i64) (n i64) (p int) (esz i64) (write? bool)) -> bool !ffi
+    (late e)
+    (let ((k (inc e 15 1)))
+      (if (or (fx< off 0) (fx< n 0) (fx> (fx+ off n) (small a 1)) (fx= k (count e 14)))
+        (count! e 1 1)
+        (let ((b (ffi-ptr-add (data a) (fx* off esz))) (bytes (fx* n esz)))
+          (if write? (progn (ffi-memcpy b p bytes) (inc a 5 bytes))
+            (progn (ffi-memcpy p b bytes) (inc a 4 bytes))) nil))))
+  ;; JNI byte input region.
+  (def- get-bytes ((e int) (a int) (o i64) (n i64) (p int)) -> bool !ffi (transfer e a o n p 1 nil))
+  ;; JNI byte output region.
+  (def- set-bytes ((e int) (a int) (o i64) (n i64) (p int)) -> bool !ffi (transfer e a o n p 1 t))
+  ;; JNI long input region.
+  (def- get-longs ((e int) (a int) (o i64) (n i64) (p int)) -> bool !ffi (transfer e a o n p 8 nil))
+  ;; JNI long output region.
+  (def- set-longs ((e int) (a int) (o i64) (n i64) (p int)) -> bool !ffi (transfer e a o n p 8 t))
+
+  ;; Reset a fixture region to a sentinel.
+  (def fill ((p int) (n i64) (b i64)) -> bool !ffi
+    (if (fx= n 0) nil (progn (ffi-write-u8 p (fx- n 1) b) (fill p (fx- n 1) b))))
+  ;; No change anywhere in the addressed region, including canaries.
+  (def same-filled? ((p int) (n i64) (b i64)) -> bool !ffi
+    (or (fx= n 0) (and (fx= (ffi-read-u8 p (fx- n 1)) b) (same-filled? p (fx- n 1) b))))
+
+  ;; Only the real JNI slots used by these tests are installed. A wrong slot traps at the real bridge.
+  (def make-env () -> int !ffi
+    (let ((e (ffi-alloc-buf 200)) (v (ffi-alloc-buf 1832)) (a (arr (ffi-alloc-buf 65536) 2 8192)))
+      (fill e 200 0) (fill v 1832 0)
+      (ffi-write-ptr e 0 v) (word! e 16 a)
+      (ffi-write-ptr v 48 (ffi-callback find-class ((e c-ptr) (p c-ptr)) -> c-ptr))
+      (ffi-write-ptr v 168 (ffi-callback new-global ((e c-ptr) (c c-ptr)) -> c-ptr))
+      (ffi-write-ptr v 176 (ffi-callback drop-global ((e c-ptr) (c c-ptr)) -> void))
+      (ffi-write-ptr v 184 (ffi-callback drop ((e c-ptr) (a c-ptr)) -> void))
+      (ffi-write-ptr v 192 (ffi-callback same ((e c-ptr) (a c-ptr) (b c-ptr)) -> u32))
+      (ffi-write-ptr v 256 (ffi-callback is-instance ((e c-ptr) (a c-ptr) (c c-ptr)) -> u32))
+      (ffi-write-ptr v 1368 (ffi-callback length-of ((e c-ptr) (a c-ptr)) -> i32))
+      (ffi-write-ptr v 1440 (ffi-callback new-array ((e c-ptr) (n i32)) -> c-ptr))
+      (ffi-write-ptr v 1472 (ffi-callback elements ((e c-ptr) (a c-ptr) (c c-ptr)) -> c-ptr))
+      (ffi-write-ptr v 1480 (ffi-callback elements ((e c-ptr) (a c-ptr) (c c-ptr)) -> c-ptr))
+      (ffi-write-ptr v 1504 (ffi-callback elements ((e c-ptr) (a c-ptr) (c c-ptr)) -> c-ptr))
+      (ffi-write-ptr v 1536 (ffi-callback release ((e c-ptr) (a c-ptr) (p c-ptr) (m i32)) -> void))
+      (ffi-write-ptr v 1544 (ffi-callback release ((e c-ptr) (a c-ptr) (p c-ptr) (m i32)) -> void))
+      (ffi-write-ptr v 1568 (ffi-callback release ((e c-ptr) (a c-ptr) (p c-ptr) (m i32)) -> void))
+      (ffi-write-ptr v 1600 (ffi-callback get-bytes ((e c-ptr) (a c-ptr) (o i32) (n i32) (p c-ptr)) -> void))
+      (ffi-write-ptr v 1632 (ffi-callback get-longs ((e c-ptr) (a c-ptr) (o i32) (n i32) (p c-ptr)) -> void))
+      (ffi-write-ptr v 1664 (ffi-callback set-bytes ((e c-ptr) (a c-ptr) (o i32) (n i32) (p c-ptr)) -> void))
+      (ffi-write-ptr v 1696 (ffi-callback set-longs ((e c-ptr) (a c-ptr) (o i32) (n i32) (p c-ptr)) -> void))
+      (ffi-write-ptr v 1824 (ffi-callback pending ((e c-ptr)) -> u32))
+      e)))

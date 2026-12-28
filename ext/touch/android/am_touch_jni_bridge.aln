@@ -1,0 +1,4 @@
+;;; One hosted runtime for the host and SDK JNI exports. Link the shared library with -z nodelete:
+;;; Java threads can stay attached until their pthread destructors run.
+(import am_touch_jni_host)
+(import am_touch_jni_sdk)
