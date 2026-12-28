@@ -1,0 +1,1116 @@
+;;; ext/ml/rt_aln/core/dlpack_own.aln -- Who may release each tensor slot, and how.
+;;;
+;;; A DLPack descriptor describes a buffer, but a descriptor alone does not say who owns
+;;; the memory behind a slot. That question decides what freeing a slot is allowed
+;;; to do, and getting it wrong frees GPU memory that foreign work may still be touching, or
+;;; hands a borrowed buffer back to an allocator that never made it. This module keeps the
+;;; answer in one explicit ledger entry per slot, and retirement of a slot goes through here
+;;; rather than through flags scattered around the session.
+;;;
+;;; The five rules the ledger enforces, which come from the C runtime's import, rebind,
+;;; export, and free paths:
+;;;
+;;;   1. A DLPack import with take_ownership of 0 borrows. Retirement of the slot, whether
+;;;      by freeing the tensor or by destroying the session, never calls the producer's
+;;;      deleter and never calls the runtime free or cuMemFree.
+;;;   2. An import with a nonzero take_ownership adopts the descriptor only after every
+;;;      check has passed. Registration in an empty slot is the commit point, so a bad
+;;;      dtype, rank, device, or buffer bound leaves the producer in charge and the runtime
+;;;      does not call the deleter. Once adopted, the deleter runs exactly once on safe
+;;;      retirement, and the runtime free and cuMemFree still never run for that slot.
+;;;   3. When the CUDA drain fails before an owned CUDA slot would be released, the deleter
+;;;      does not run. The slot is quarantined instead, because leaking one descriptor is
+;;;      cheap and releasing live GPU memory is not.
+;;;   4. The slot becomes retired under the ledger lock, with its pointers cleared, and the
+;;;      lock comes off before any drain, runtime free, or foreign deleter runs. A deleter
+;;;      that inspects or even tries to retire its own slot again sees a retired slot.
+;;;   5. Only a wrapped external CUDA slot may be rebound to a new pointer. Runtime pool
+;;;      slots and both kinds of DLPack slot refuse. Re-export as DLPack is the mirror
+;;;      image: only a runtime pool slot may go out, and every external slot refuses.
+;;;
+;;; The fifth rule is deliberately stricter than the C rebind check, which only looked for
+;;; an external CUDA slot without a deleter and so would also have rebound a borrowed DLPack
+;;; tensor. An explicit kind per slot is what lets the ledger tell those two apart.
+;;;
+;;; The ledger lives in C memory behind a spin lock, because a foreign deleter can
+;;; only reach runtime state through a pointer it was handed. A deleter
+;;; handed the ledger pointer in its manager_ctx rebuilds a handle with
+;;; dl-own-ledger-from-ptr and reads a consistent entry. The session supplies two callbacks
+;;; at retirement: a drain that reports whether no queued work can still touch a CUDA slot,
+;;; and the runtime release for pool memory (the host pool free, or the device pool recycle
+;;; that eventually reaches cuMemFree). Keeping both as callbacks is what lets this module
+;;; prove the rules without a GPU, and it means no code here can reach a runtime allocator
+;;; for a slot the runtime does not own.
+;;;
+;;; Retired and quarantined entries stay as tombstones, with their pointers cleared, until a
+;;; later registration reuses the slot and raises its generation. The generation in the entry
+;;; a registration returns is part of the caller's handle, and retirement, rebind, and export
+;;; all require it, so a late call for the tensor a slot used to hold refuses instead of
+;;; touching the tensor it holds now. Nothing in retirement touches the entry after a foreign
+;;; call except a quarantine mark that checks the generation first, so a deleter that registers
+;;; a fresh tensor in its own slot cannot have that tensor clobbered on the way out.
+;;;
+;;; Retirement also counts itself in flight from the claim, under the same lock that clears the
+;;; slot, until its callbacks are done, and a session destroy holds one more count across its
+;;; whole walk. Freeing the ledger refuses with ERR_BUSY while that count is nonzero, because
+;;; a drain, a runtime release, or a foreign deleter may still be holding the ledger pointer.
+;;; Live slots sit in an intrusive doubly-linked list in registration order, with constant-time
+;;; insert and removal, so destroying a session visits the tensors it actually holds rather
+;;; than scanning the capacity it was given. The walk snapshots slot-and-generation pairs under
+;;; the lock first, which means a tensor a callback registers mid-destroy is not in the walk,
+;;; stays live, and keeps the ledger from being freed until the session retires it.
+;;;
+;;; The producer's descriptor is read-only as far as this module is concerned. The deleter
+;;; pointer moves into the ledger slot at commit, the slot records whether retirement already
+;;; happened, and retirement calls the captured pointer without reading or writing the
+;;; descriptor again, so a descriptor in read-only memory retires like any other.
+;;;
+;;; The descriptor reader lives here as private code, and that placement carries rule 2.
+;;; Validation and the commit point sit in one module, so no caller can validate a descriptor,
+;;; watch it change, and then register something else under the earlier answer. The reader
+;;; speaks the legacy DLManagedTensor (DLPack v0.8) and DLManagedTensorVersioned (v1.0, with
+;;; its version word and flags) at the LP64 offsets the C runtime pins, and it validates
+;;; everything readable before the ledger sees it: device, dtype, rank, shape, strides,
+;;; alignment, byte offset, and byte-size overflow, under the same 64 GiB slot ceiling the
+;;; allocator uses. Mappedness and lifetime stay caller preconditions, as they are for every
+;;; ffi-* builtin, and the shape pointer is only followed once ndim is known to be sane.
+;;;
+;;;   DLDevice    (8 B):  +0 device_type i32, +4 device_id i32
+;;;   DLDataType  (4 B):  +0 code u8, +1 bits u8, +2 lanes u16
+;;;   DLTensor   (48 B):  +0 data ptr, +8 device, +16 ndim i32, +20 dtype, +24 shape ptr,
+;;;                       +32 strides ptr (NULL means compact row-major), +40 byte_offset u64
+;;;   DLManagedTensor (64 B, legacy): +0 dl_tensor, +48 manager_ctx, +56 deleter
+;;;   DLManagedTensorVersioned (80 B, v1.0): +0 version major u32, +4 minor u32,
+;;;                       +8 manager_ctx, +16 deleter, +24 flags u64, +32 dl_tensor
+;;;
+;;; Building an outgoing descriptor is not here, on purpose. dl-own-check-export is the gate,
+;;; and its answer is a snapshot rather than a pin, so code that hands a buffer to a consumer
+;;; still has to keep the slot alive until that consumer is done with it. An unpinned exporter
+;;; beside this ledger would look like the safe path while promising none of that. The module
+;;; imports nothing and keeps the few result and error values it returns locally, with the
+;;; wire codes clients already match, so it does not wait on a shared core module.
+
+(module core.dlpack_own
+  (export DlOwnershipKind OWN_RUNTIME_POOL OWN_DLPACK_BORROWED OWN_DLPACK_OWNED
+          OWN_WRAP_CUDA_BORROWED dl-ownership-kind-name dl-own-external-kind?
+          DlOwnershipLedger dlownershipledger-p dlownershipledger-ptr dlownershipledger-cap
+          DlOwnershipEntry dlownershipentry-p dlownershipentry-slot dlownershipentry-state
+          dlownershipentry-kind dlownershipentry-generation dlownershipentry-data-ptr
+          dlownershipentry-managed-ptr dlownershipentry-dtype dlownershipentry-numel
+          dlownershipentry-nbytes dlownershipentry-is-cuda dlownershipentry-device-id
+          dlownershipentry-versioned dlownershipentry-has-deleter
+          DlOwnershipStats dlownershipstats-p dlownershipstats-live
+          dlownershipstats-total-registered dlownershipstats-total-retired
+          dlownershipstats-total-quarantined dlownershipstats-total-deleters
+          dlownershipstats-total-runtime-frees
+          DlOwnImport dlownimport-p dlownimport-entry dlownimport-tensor
+          DlImportedTensor dlimportedtensor-p dlimportedtensor-data-ptr
+          dlimportedtensor-base-ptr dlimportedtensor-byte-offset dlimportedtensor-dtype
+          dlimportedtensor-device-type dlimportedtensor-device-id dlimportedtensor-shape
+          dlimportedtensor-strides dlimportedtensor-numel dlimportedtensor-nbytes
+          dlimportedtensor-contiguous dlimportedtensor-read-only dlimportedtensor-versioned
+          dlimportedtensor-managed-ptr dl-device-cpu dl-device-cuda
+          RtErr make-RtErr RtErr-p RtErr-code RtErr-msg
+          rt-ok rt-err rt-ok? rt-err-code rt-err-msg
+          dl-own-ledger-make dl-own-ledger-from-ptr dl-own-ledger-free!
+          dl-own-entry dl-own-stats
+          dl-own-register-pool! dl-own-wrap-cuda! dl-own-import!
+          dl-own-retire! dl-own-retire-with-alloc! dl-own-retire-all! dl-own-retire-all-with-alloc!
+          dl-own-rebind-cuda! dl-own-check-export dl-own-exportable?)
+
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-sched-yield "sched_yield" () -> i32)
+
+  ;; Runtime error: a stable wire code for programs and a message for people. A fallible call
+  ;; returns (ok . value) or (err . RtErr), matching the rest of the pure Alien ML runtime.
+  (struct RtErr (code str) (msg str))
+
+  ;; Wraps a success value as (ok . v).
+  (def rt-ok ((v any)) -> (pair sym any)
+    (cons 'ok v))
+
+  ;; Builds the failure (err . RtErr) from a wire code and a message.
+  (def rt-err ((code str) (msg str)) -> (pair sym any)
+    (cons 'err (make-RtErr code msg)))
+
+  ;; True for a success result.
+  (def rt-ok? ((r (pair sym any))) -> bool
+    (eq (car r) 'ok))
+
+  ;; Returns the wire code of an error, or "" for a success result.
+  (def rt-err-code ((r (pair sym any))) -> str
+    (if (rt-ok? r) "" (RtErr-code (cdr r))))
+
+  ;; Returns the message of an error, or "" for a success result.
+  (def rt-err-msg ((r (pair sym any))) -> str
+    (if (rt-ok? r) "" (RtErr-msg (cdr r))))
+
+  ;; The ownership kind of a slot, as one of the four OWN_* codes below. The codes travel in
+  ;; the C ledger, so they are small integers rather than symbols or a heap type.
+  (type DlOwnershipKind i64)
+
+  ;; A ledger handle: the C block and the number of slots it covers.
+  (struct DlOwnershipLedger
+    (ptr int)
+    (cap i64))
+
+  ;; A snapshot of one slot, read under the lock. State is 'empty, 'live, 'retired, or
+  ;; 'quarantined; an empty slot has kind -1, and a tombstone keeps its kind and generation
+  ;; while its data and managed pointers read as 0, because neither may be used again.
+  (struct DlOwnershipEntry
+    (slot i64)
+    (state sym)
+    (kind i64)
+    (generation int)
+    (data-ptr int)
+    (managed-ptr int)
+    (dtype i64)
+    (numel int)
+    (nbytes int)
+    (is-cuda bool)
+    (device-id i64)
+    (versioned bool)
+    (has-deleter bool))
+
+  ;; Counters for one ledger. The totals only rise, so reusing a slot never hides an earlier
+  ;; deleter, runtime free, or quarantine from a session that audits them at destroy.
+  (struct DlOwnershipStats
+    (live int)
+    (total-registered int)
+    (total-retired int)
+    (total-quarantined int)
+    (total-deleters int)
+    (total-runtime-frees int))
+
+  ;; One validated foreign tensor. data-ptr is the effective address (base plus byte offset),
+  ;; strides is nil when the producer left the compact row-major default in place, and
+  ;; managed-ptr is what the runtime hands back to the deleter when the tensor dies.
+  (struct DlImportedTensor
+    (data-ptr int)
+    (base-ptr int)
+    (byte-offset int)
+    (dtype i64)
+    (device-type i64)
+    (device-id i64)
+    (shape (list int))
+    (strides (list int))
+    (numel int)
+    (nbytes int)
+    (contiguous bool)
+    (read-only bool)
+    (versioned bool)
+    (managed-ptr int))
+
+  ;; kDLCPU.
+  (def dl-device-cpu () -> i64 1)
+
+  ;; kDLCUDA, a device allocation addressed by its CUdeviceptr.
+  (def dl-device-cuda () -> i64 2)
+
+  ;; A successful import: the committed ledger entry plus the validated descriptor fields
+  ;; the session needs to fill in its own tensor slot.
+  (struct DlOwnImport
+    (entry DlOwnershipEntry)
+    (tensor DlImportedTensor))
+
+  ;; The runtime's own allocation. Retirement returns it through the runtime release
+  ;; callback, and it is the only kind that may be exported as DLPack.
+  (def OWN_RUNTIME_POOL () -> DlOwnershipKind 0)
+
+  ;; A DLPack tensor imported with take_ownership of 0. The producer keeps it, so retirement
+  ;; drops bookkeeping and nothing else.
+  (def OWN_DLPACK_BORROWED () -> DlOwnershipKind 1)
+
+  ;; A DLPack tensor adopted after a successful import. The producer's deleter is the only
+  ;; release this slot ever gets, and it runs at most once.
+  (def OWN_DLPACK_OWNED () -> DlOwnershipKind 2)
+
+  ;; A caller-owned CUDA buffer wrapped zero-copy, with no descriptor behind it. It is the
+  ;; only kind rebind_cuda may point at a new allocation.
+  (def OWN_WRAP_CUDA_BORROWED () -> DlOwnershipKind 3)
+
+  ;; A stable name for a kind, for error messages and diagnostics, or "" when the code is not
+  ;; a kind at all.
+  (def dl-ownership-kind-name ((kind DlOwnershipKind)) -> str
+    (case kind
+      (0 "OWN_RUNTIME_POOL")
+      (1 "OWN_DLPACK_BORROWED")
+      (2 "OWN_DLPACK_OWNED")
+      (3 "OWN_WRAP_CUDA_BORROWED")
+      (else "")))
+
+  ;; True when kind names memory the runtime did not allocate. Export and runtime release
+  ;; both key off this, so the three external kinds can't drift apart between call sites.
+  (def dl-own-external-kind? ((kind DlOwnershipKind)) -> bool
+    (or (fx= kind 1) (fx= kind 2) (fx= kind 3)))
+
+  ;; The largest tensor one slot may hold, matching the allocator, so the reader never
+  ;; accepts a descriptor nobody downstream can hold.
+  (def- max-slot-bytes () -> int 68719476736)
+
+  ;; INT64_MAX, the bound every shape, stride and numel computation here must stay inside.
+  (def- i64-max () -> int 9223372036854775807)
+
+  ;; One past the last address, for wrap checks on pointers plus sizes.
+  (def- addr-space () -> int 18446744073709551616)
+
+  ;; Tag in the ledger header, so a handle rebuilt from a foreign context pointer can be
+  ;; checked before anyone trusts the capacity beside it.
+  (def- own-magic () -> int 1095787939)
+
+  ;; The checks below describe a problem as one text, a wire code and then a message, as the
+  ;; C runtime does. This turns such a text into (err . RtErr).
+  (def- fail ((text str)) -> (pair sym any)
+    (let ((i (string-find text " " 0)))
+      (rt-err (sub text 0 i) (sub text (fx+ i 1) (len text)))))
+
+  ;; ---- Dtype conversion ---------------------------------------------------
+  ;; Runtime codes run f32 0, f64 1, i32 2, u32 3, i64 4, u64 5, bool 6, f16 7, bf16 8, u8 9.
+  ;; DLPack splits the same information into a code (kDLInt 0, kDLUInt 1, kDLFloat 2,
+  ;; kDLBfloat 4, kDLBool 6), a bit width, and a lane count that is always one here. Bool is
+  ;; eight bits: DLPack booleans travel as whole bytes, which is what the C runtime emits too.
+
+  ;; The runtime dtype for one DLDataType, or -1. Sub-byte widths, vector lanes and float
+  ;; formats the runtime has no slot type for all land on -1 rather than a near miss.
+  (def- dl-dtype->rt-dtype ((code i64) (bits i64) (lanes i64)) -> i64
+    (cond
+      ((not (fx= lanes 1)) -1)
+      ((and (fx= code 2) (fx= bits 32)) 0)
+      ((and (fx= code 2) (fx= bits 64)) 1)
+      ((and (fx= code 0) (fx= bits 32)) 2)
+      ((and (fx= code 1) (fx= bits 32)) 3)
+      ((and (fx= code 0) (fx= bits 64)) 4)
+      ((and (fx= code 1) (fx= bits 64)) 5)
+      ((and (fx= code 6) (fx= bits 8)) 6)
+      ((and (fx= code 2) (fx= bits 16)) 7)
+      ((and (fx= code 4) (fx= bits 16)) 8)
+      ((and (fx= code 1) (fx= bits 8)) 9)
+      (t -1)))
+
+  ;; Element width in bytes for runtime dtype dt, or 0 when dt is unknown.
+  (def- rt-dtype-elem-bytes ((dt i64)) -> i64
+    (cond
+      ((or (fx= dt 6) (fx= dt 9)) 1)
+      ((or (fx= dt 7) (fx= dt 8)) 2)
+      ((or (fx= dt 0) (fx= dt 2) (fx= dt 3)) 4)
+      ((or (fx= dt 1) (fx= dt 4) (fx= dt 5)) 8)
+      (t 0)))
+
+  ;; ---- Shape, strides and buffer checks -----------------------------------
+  ;; Dims are Alien ints on purpose. A foreign shape can hold values near INT64_MAX, and the
+  ;; products that decide whether it fits need exact arithmetic, not 61-bit fixnums.
+
+  ;; True when every entry of xs lies in [0, INT64_MAX].
+  (def- dims-in-range-p ((xs (list int))) -> bool
+    (or (null xs)
+        (and (>= (car xs) 0) (<= (car xs) (i64-max)) (dims-in-range-p (cdr xs)))))
+
+  ;; Product of shape, with the empty shape counting as the one element of a scalar.
+  (def- shape-numel-loop ((shape (list int)) (acc int)) -> int
+    (if (null shape) acc (shape-numel-loop (cdr shape) (* acc (car shape)))))
+
+  ;; Element count of a shape the caller has already checked for range.
+  (def- shape-numel ((shape (list int))) -> int
+    (shape-numel-loop shape 1))
+
+  ;; Compact strides from the innermost dim outward, treating a zero dim as one. That is the
+  ;; convention the C exporter and the common consumers share, and it is also why a shape with
+  ;; a zero dim can still overflow: the other dims keep multiplying.
+  (def- compact-loop ((rev (list int)) (step int) (acc (list int))) -> (list int)
+    (if (null rev)
+      acc
+      (compact-loop (cdr rev)
+                    (* step (if (> (car rev) 1) (car rev) 1))
+                    (cons step acc))))
+
+  ;; Row-major compact strides for shape, in elements, as DLTensor.strides expects them.
+  (def- dl-compact-strides ((shape (list int))) -> (list int)
+    (compact-loop (reverse shape) 1 nil))
+
+  ;; What is wrong with shape for dtype dt, or "" when the runtime can hold that many bytes.
+  (def- shape-err ((shape (list int)) (dt i64)) -> str
+    (cond
+      ((fx= (rt-dtype-elem-bytes dt) 0) "ERR_BAD_DTYPE unknown dtype")
+      ((fx> (len shape) 8) "ERR_INVALID_ARG ndim must be 0..8")
+      ((not (dims-in-range-p shape)) "ERR_INVALID_ARG negative or overflowing shape")
+      ((> (shape-numel shape) (i64-max)) "ERR_INVALID_ARG negative or overflowing shape")
+      ((> (* (shape-numel shape) (rt-dtype-elem-bytes dt)) (max-slot-bytes))
+       "ERR_TOO_LARGE tensor bytes exceed the 64 GiB slot ceiling")
+      (t "")))
+
+  ;; True when strides describe the same compact layout as shape. A dim of one may carry any
+  ;; stride at all, negative included, because that axis never moves and producers disagree
+  ;; about its value, which is how the C runtime's compactness check reads it too.
+  (def- strides-compact-p ((shape (list int)) (strides (list int)) (compact (list int))) -> bool
+    (or (null shape)
+        (and (or (= (car shape) 1) (= (car strides) (car compact)))
+             (strides-compact-p (cdr shape) (cdr strides) (cdr compact)))))
+
+  ;; True when every stride that can move an address lies in [0, INT64_MAX]. The stride of a
+  ;; size-1 axis is skipped rather than range-checked, since shape [1, 4] with strides
+  ;; [-9, 1] is the same compact buffer however the producer spelled the axis that stays put.
+  (def- strides-in-range-p ((shape (list int)) (strides (list int))) -> bool
+    (or (null shape)
+        (and (or (= (car shape) 1)
+                 (and (>= (car strides) 0) (<= (car strides) (i64-max))))
+             (strides-in-range-p (cdr shape) (cdr strides)))))
+
+  ;; What is wrong with strides for shape, or "". Nil strides mean compact, an empty tensor's
+  ;; strides describe no memory so the C runtime does not look at them, and anything genuinely
+  ;; strided is refused the way the C runtime refuses it: slots hold compact buffers, not views.
+  (def- strides-err ((shape (list int)) (strides (list int))) -> str
+    (cond
+      ((null strides) "")
+      ((not (fx= (len strides) (len shape))) "ERR_INVALID_ARG strides length must equal ndim")
+      ((= (shape-numel shape) 0) "")
+      ((not (strides-in-range-p shape strides)) "ERR_INVALID_ARG negative or overflowing strides")
+      ((strides-compact-p shape strides (dl-compact-strides shape)) "")
+      (t "ERR_UNSUPPORTED non-contiguous DLPack tensor")))
+
+  ;; What is wrong with a device pair, or "". CPU, CUDA and CUDA host memory are the devices
+  ;; this runtime can address; matching a CUDA device id against a live session stays with the
+  ;; session, which is the only code that knows which device it holds. The ledger
+  ;; session check below then refuses pinned host memory as a session tensor.
+  (def- device-err ((device-type i64) (device-id i64)) -> str
+    (cond
+      ((not (or (fx= device-type 1) (fx= device-type 2) (fx= device-type 3)))
+       "ERR_UNSUPPORTED DLPack device type is not CPU, CUDA or CUDA host")
+      ((or (fx< device-id 0) (fx> device-id 2147483647))
+       "ERR_INVALID_ARG DLPack device id out of range")
+      (t "")))
+
+  ;; The first of two error strings that says something.
+  (def- first-err ((a str) (b str)) -> str
+    (if (equal a "") b a))
+
+  ;; What is wrong with a buffer of numel elements of dtype dt at addr, or "". One check
+  ;; serves the descriptor reader and every registration door, so an imported buffer and
+  ;; a pool buffer cannot drift apart: an empty buffer may sit anywhere, a live one needs
+  ;; element alignment and room below the top of the address space.
+  (def- buffer-err ((addr int) (dt i64) (numel int)) -> str
+    (let ((esz (rt-dtype-elem-bytes dt)))
+      (cond
+        ((fx= esz 0) "ERR_BAD_DTYPE unknown dtype")
+        ((< numel 0) "ERR_INVALID_ARG negative numel")
+        ((> (* numel esz) (max-slot-bytes))
+         "ERR_TOO_LARGE tensor bytes exceed the 64 GiB slot ceiling")
+        ((or (< addr 0) (>= addr (addr-space))) "ERR_INVALID_ARG data pointer outside the address space")
+        ((= numel 0) "")
+        ((= addr 0) "ERR_INVALID_ARG NULL data pointer")
+        ((not (= (mod addr esz) 0)) "ERR_INVALID_ARG misaligned data pointer")
+        ((> (+ addr (* numel esz)) (addr-space))
+         "ERR_INVALID_ARG buffer runs past the address space")
+        (t ""))))
+
+  ;; ---- Import ---------------------------------------------------------------
+
+  ;; Read n int64 values at p into a list, in order.
+  (def- read-i64s ((p int) (i i64) (n i64) (acc (list int))) -> (list int) !ffi
+    (if (fx>= i n)
+      (reverse acc)
+      (read-i64s p (fx+ i 1) n (cons (ffi-read-i64 p (fx* i 8)) acc))))
+
+  ;; Validate the DLTensor at base + off and package it, or say why the runtime cannot take it.
+  ;; The shape pointer is only followed once ndim is known to be sane, since a hostile ndim is
+  ;; exactly how a descriptor turns a reader into a walk off the end of an allocation.
+  (def- import-core ((base int) (off i64) (read-only bool) (versioned bool))
+    -> (pair sym any) !ffi
+    (let* ((ndim (ffi-read-i32 base (fx+ off 16)))
+           (shape-ptr (ffi-read-ptr base (fx+ off 24)))
+           (dt (dl-dtype->rt-dtype (ffi-read-u8 base (fx+ off 20)) (ffi-read-u8 base (fx+ off 21))
+                                   (ffi-read-u16 base (fx+ off 22))))
+           (device-type (ffi-read-i32 base (fx+ off 8)))
+           (device-id (ffi-read-i32 base (fx+ off 12))))
+      (cond
+        ((or (fx< ndim 0) (fx> ndim 8)) (fail "ERR_INVALID_ARG ndim must be 0..8"))
+        ((and (fx> ndim 0) (= shape-ptr 0)) (fail "ERR_INVALID_ARG NULL DLPack shape"))
+        ((fx< dt 0) (fail "ERR_BAD_DTYPE unsupported DLPack dtype"))
+        ((not (equal (device-err device-type device-id) ""))
+         (fail (device-err device-type device-id)))
+        (t (import-checked base off ndim dt device-type device-id
+                           (read-i64s shape-ptr 0 ndim nil) read-only versioned)))))
+
+  ;; The second half of import, once ndim, dtype and device are known good: shape values,
+  ;; strides, then the address the runtime would actually read through.
+  (def- import-checked ((base int) (off i64) (ndim i64) (dt i64) (device-type i64)
+                        (device-id i64) (shape (list int)) (read-only bool) (versioned bool))
+    -> (pair sym any) !ffi
+    (let* ((strides-ptr (ffi-read-ptr base (fx+ off 32)))
+           (strides (if (or (= strides-ptr 0) (fx= ndim 0)) nil (read-i64s strides-ptr 0 ndim nil)))
+           (data (ffi-read-ptr base off))
+           (byte-offset (ffi-read-u64 base (fx+ off 40)))
+           (numel (shape-numel shape))
+           (e (first-err (shape-err shape dt) (strides-err shape strides))))
+      (cond
+        ((not (equal e "")) (fail e))
+        ;; The base pointer is checked on its own, before the offset joins it, because a null
+        ;; base with an offset of 64 would otherwise look like an ordinary address of 64 and
+        ;; pass every alignment and bound check that follows. An empty tensor may still carry
+        ;; a null base, as it may in the C runtime, since nothing ever reads through it.
+        ((and (not (= numel 0)) (= data 0))
+         (fail "ERR_INVALID_ARG NULL DLPack data pointer"))
+        ((>= (+ data byte-offset) (addr-space))
+         (fail "ERR_INVALID_ARG DLPack byte_offset overflow"))
+        ((not (equal (buffer-err (+ data byte-offset) dt numel) ""))
+         (fail (buffer-err (+ data byte-offset) dt numel)))
+        (t (rt-ok (make-dlimportedtensor
+                      (+ data byte-offset) data byte-offset dt device-type device-id shape strides
+                      numel (* numel (rt-dtype-elem-bytes dt))
+                      t read-only versioned base))))))
+
+  ;; Read and validate a legacy DLManagedTensor someone else built. Reading takes no
+  ;; ownership on its own: only the ledger commit in dl-own-import! can adopt it, and a
+  ;; refusal anywhere before that commit leaves the producer in charge.
+  (def- dlpack-import-tensor! ((dl-managed-ptr int)) -> (pair sym any) !ffi
+    (if (or (<= dl-managed-ptr 0) (>= dl-managed-ptr (addr-space)))
+      (fail "ERR_INVALID_ARG NULL DLPack descriptor")
+      (import-core dl-managed-ptr 0 nil nil)))
+
+  ;; Read and validate a DLPack v1.0 DLManagedTensorVersioned. The major version comes first
+  ;; and alone, because another major version is another ABI whose descriptor may not even be
+  ;; long enough to hold the fields this one reads, so flags and everything after them are only
+  ;; touched once the version is known to be 1. The sub-byte padding flag describes storage no
+  ;; runtime dtype has, so it's refused rather than reinterpreted.
+  (def- dlpack-import-versioned! ((dl-versioned-ptr int)) -> (pair sym any) !ffi
+    (cond
+      ((or (<= dl-versioned-ptr 0) (>= dl-versioned-ptr (addr-space)))
+       (fail "ERR_INVALID_ARG NULL DLPack descriptor"))
+      ((not (fx= (ffi-read-u32 dl-versioned-ptr 0) 1))
+       (fail "ERR_UNSUPPORTED DLPack major version is not 1"))
+      (t
+       (let ((flags (ffi-read-u64 dl-versioned-ptr 24)))
+         (cond
+           ((not (or (= flags 0) (= flags 1) (= flags 2) (= flags 3)))
+            (fail "ERR_UNSUPPORTED DLPack flags outside read-only and copied"))
+           (t (import-core dl-versioned-ptr 32 (or (= flags 1) (= flags 3)) t)))))))
+
+  ;; ---- Calling foreign deleters ---------------------------------------------
+
+  ;; Call the deleter the ledger captured at commit, handing it the descriptor it came from.
+  ;; Nothing here reads or writes that descriptor, and the exactly-once part lives in the slot:
+  ;; the claim already moved the slot to retired and cleared its deleter, so a re-entrant or
+  ;; repeated retirement finds no live job instead of needing a cleared field in memory the
+  ;; producer owns and may well have mapped read-only. The descriptor is the producer's again
+  ;; once this returns, so the pointer must not be used afterward.
+  (def- invoke-deleter ((deleter int) (managed int)) -> i64 !ffi
+    (call-c-fn (c-fn (ptr) -> void) deleter managed)
+    0)
+
+  ;; ---- The ledger block -----------------------------------------------------
+  ;; Header (128 B): +0 magic, +8 lock u32, +16 cap, +24 live, +32 total registered,
+  ;; +40 total retired, +48 total quarantined, +56 total deleters, +64 total runtime frees,
+  ;; +72 next generation, +80 retirements in flight, +88 first live slot, +96 last live slot.
+  ;; Entry (128 B): +0 state, +8 kind, +16 generation, +24 data, +32 managed descriptor,
+  ;; +40 dtype, +48 numel, +56 nbytes, +64 is-cuda, +72 device id, +80 versioned,
+  ;; +88 has-deleter, +96 captured deleter, +104 previous live slot, +112 next live slot,
+  ;; +120 unused padding. No per-retirement state lives in the slot: drain confirmation is
+  ;; a private per-call box owned only by its own retirement stack frame.
+  ;; States run 0 empty, 1 live, 2 retired, 3 quarantined, and a live-list link of -1 is the
+  ;; end of the list. Only a live entry carries links or a deleter.
+
+  ;; One claimed retirement: the entry as it was while live, plus the deleter captured at
+  ;; commit. The deleter stays out of the exported entry because callers have no business
+  ;; holding a foreign function pointer the ledger is responsible for calling exactly once.
+  (struct RetirementJob
+    (entry DlOwnershipEntry)
+    (deleter int))
+
+  ;; One entry of a session-destroy snapshot. The generation travels with the slot so the walk
+  ;; can't retire a tensor a callback registered in a slot the walk had already passed judgment
+  ;; on, or one a callback replaced before the walk reached it.
+  (struct LiveSlot
+    (slot i64)
+    (generation int))
+
+  ;; Byte offset of the entry for slot in a ledger block.
+  (def- entry-off ((slot i64)) -> i64
+    (fx+ 128 (fx* slot 128)))
+
+  ;; Zero n bytes at p, eight at a time, so a fresh block starts entirely empty.
+  (def- zero-block ((p int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0 (progn (ffi-write-i64 p i 0) (zero-block p (fx+ i 8) n))))
+
+  ;; Take the ledger lock. Critical sections touch one entry and never call out, so a
+  ;; yielding spin is plenty.
+  (def- ledger-lock ((tbl int)) -> i64 !ffi
+    (if (fx= (ffi-atomic-cas-u32! tbl 8 0 1) 0)
+      0
+      (progn (c-sched-yield) (ledger-lock tbl))))
+
+  ;; Release the ledger lock with release ordering, publishing the entry edits under it.
+  (def- ledger-unlock ((tbl int)) -> i64 !ffi
+    (ffi-atomic-store-rel-u32! tbl 8 0)
+    0)
+
+  ;; Add delta to the i64 counter at offset off in a locked header.
+  (def- header-add ((tbl int) (off i64) (delta int)) -> i64 !ffi
+    (ffi-write-i64 tbl off (+ (ffi-read-i64 tbl off) delta))
+    0)
+
+  ;; Append slot to the live list of a locked ledger. Registration order is the order a session
+  ;; destroy releases tensors in, and appending costs the same however large the ledger is.
+  (def- live-append! ((tbl int) (slot i64)) -> i64 !ffi
+    (let ((o (entry-off slot))
+          (tail (ffi-read-i64-fx tbl 96)))
+      (ffi-write-i64 tbl (fx+ o 104) tail)
+      (ffi-write-i64 tbl (fx+ o 112) -1)
+      (if (fx< tail 0)
+        (ffi-write-i64 tbl 88 slot)
+        (ffi-write-i64 tbl (fx+ (entry-off tail) 112) slot))
+      (ffi-write-i64 tbl 96 slot)
+      0))
+
+  ;; Unlink slot from the live list of a locked ledger through its own neighbors, so claiming a
+  ;; tensor in the middle of the list never walks the slots around it.
+  (def- live-remove! ((tbl int) (slot i64)) -> i64 !ffi
+    (let* ((o (entry-off slot))
+           (prev (ffi-read-i64-fx tbl (fx+ o 104)))
+           (next (ffi-read-i64-fx tbl (fx+ o 112))))
+      (if (fx< prev 0)
+        (ffi-write-i64 tbl 88 next)
+        (ffi-write-i64 tbl (fx+ (entry-off prev) 112) next))
+      (if (fx< next 0)
+        (ffi-write-i64 tbl 96 prev)
+        (ffi-write-i64 tbl (fx+ (entry-off next) 104) prev))
+      (ffi-write-i64 tbl (fx+ o 104) -1)
+      (ffi-write-i64 tbl (fx+ o 112) -1)
+      0))
+
+  ;; True when ledger is a live block this module made, with a capacity the handle agrees on.
+  (def- ledger-ok-p ((ledger DlOwnershipLedger)) -> bool !ffi
+    (and (not (= (dlownershipledger-ptr ledger) 0))
+         (= (ffi-read-i64 (dlownershipledger-ptr ledger) 0) (own-magic))
+         (= (ffi-read-i64 (dlownershipledger-ptr ledger) 16) (dlownershipledger-cap ledger))))
+
+  ;; True when slot names an entry of a ledger with capacity cap.
+  (def- slot-ok-p ((slot i64) (cap i64)) -> bool
+    (and (fx>= slot 0) (fx< slot cap)))
+
+  ;; The symbol for a stored state code. Anything unexpected reads as 'empty, since a state
+  ;; this module never wrote can't hold a claim on memory.
+  (def- state-name ((code i64)) -> sym
+    (case code
+      (1 'live)
+      (2 'retired)
+      (3 'quarantined)
+      (else 'empty)))
+
+  ;; Snapshot the entry for slot in a locked ledger.
+  (def- entry-locked ((tbl int) (slot i64)) -> DlOwnershipEntry !ffi
+    (let* ((o (entry-off slot))
+           (code (ffi-read-i64-fx tbl o)))
+      (make-dlownershipentry
+        slot (state-name code)
+        (if (fx= code 0) -1 (ffi-read-i64-fx tbl (fx+ o 8)))
+        (ffi-read-i64 tbl (fx+ o 16))
+        (ffi-read-ptr tbl (fx+ o 24))
+        (ffi-read-ptr tbl (fx+ o 32))
+        (ffi-read-i64-fx tbl (fx+ o 40))
+        (ffi-read-i64 tbl (fx+ o 48))
+        (ffi-read-i64 tbl (fx+ o 56))
+        (not (= (ffi-read-i64 tbl (fx+ o 64)) 0))
+        (ffi-read-i64-fx tbl (fx+ o 72))
+        (not (= (ffi-read-i64 tbl (fx+ o 80)) 0))
+        (not (= (ffi-read-i64 tbl (fx+ o 88)) 0)))))
+
+  ;; A ledger covering cap slots, all empty. Capacity is fixed so the block never moves under
+  ;; a descriptor whose context points at it.
+  (def dl-own-ledger-make ((cap i64)) -> (pair sym any) !ffi
+    (if (or (fx< cap 1) (fx> cap 1048576))
+      (fail "ERR_INVALID_ARG ownership ledger capacity must be 1..1048576")
+      (let ((p (c-malloc (fx+ 128 (fx* cap 128)))))
+        (if (= p 0)
+          (fail "ERR_OOM ownership ledger allocation failed")
+          (progn
+            (zero-block p 0 (fx+ 128 (fx* cap 128)))
+            (ffi-write-i64 p 0 (own-magic))
+            (ffi-write-i64 p 16 cap)
+            (ffi-write-i64 p 72 1)
+            (ffi-write-i64 p 88 -1)
+            (ffi-write-i64 p 96 -1)
+            (rt-ok (make-dlownershipledger p cap)))))))
+
+  ;; Rebuild a handle from a raw ledger pointer, or nil when the pointer is not a live ledger.
+  ;; This is the way back in for a deleter that only received the pointer in its context.
+  (def dl-own-ledger-from-ptr ((p int)) -> (? DlOwnershipLedger) !ffi
+    (cond
+      ((or (<= p 0) (>= p (addr-space))) nil)
+      ((not (= (ffi-read-i64 p 0) (own-magic))) nil)
+      (t (let ((cap (ffi-read-i64 p 16)))
+           (if (or (< cap 1) (> cap 1048576)) nil (make-dlownershipledger p (ffi-read-i64-fx p 16)))))))
+
+  ;; Free a ledger with no live slots and no retirement in flight. Tombstones hold no pointers
+  ;; and don't block this, but a live slot still owes someone a release, and a retirement in
+  ;; flight is holding this block across a drain, a runtime release, or a foreign deleter that
+  ;; may be the very code asking for the free. The claim raises the in-flight count under the
+  ;; lock that makes the slot non-live, so there's no moment where the ledger looks idle while
+  ;; a callback still needs it.
+  (def dl-own-ledger-free! ((ledger DlOwnershipLedger)) -> (pair sym any) !ffi
+    (if (not (ledger-ok-p ledger))
+      (fail "ERR_INVALID_ARG not a live ownership ledger")
+      (let ((p (dlownershipledger-ptr ledger)))
+        (ledger-lock p)
+        (let ((live (ffi-read-i64 p 24))
+              (flying (ffi-read-i64 p 80)))
+          (if (and (= live 0) (= flying 0)) (ffi-write-i64 p 0 0))
+          (ledger-unlock p)
+          (cond
+            ((> flying 0) (fail "ERR_BUSY ownership ledger has retirements in flight"))
+            ((> live 0) (fail "ERR_BUSY ownership ledger still holds live slots"))
+            (t (c-free p) (rt-ok 0)))))))
+
+  ;; The entry for slot, or nil when the ledger or the slot is not valid. Safe to call from a
+  ;; deleter, because retirement holds no lock while foreign code runs.
+  (def dl-own-entry ((ledger DlOwnershipLedger) (slot i64)) -> (? DlOwnershipEntry) !ffi
+    (if (or (not (ledger-ok-p ledger)) (not (slot-ok-p slot (dlownershipledger-cap ledger))))
+      nil
+      (let ((p (dlownershipledger-ptr ledger)))
+        (ledger-lock p)
+        (let ((e (entry-locked p slot)))
+          (ledger-unlock p)
+          e))))
+
+  ;; Counters for one ledger, or nil when the handle is not a live ledger.
+  (def dl-own-stats ((ledger DlOwnershipLedger)) -> (? DlOwnershipStats) !ffi
+    (if (not (ledger-ok-p ledger))
+      nil
+      (let ((p (dlownershipledger-ptr ledger)))
+        (ledger-lock p)
+        (let ((s (make-dlownershipstats (ffi-read-i64 p 24) (ffi-read-i64 p 32)
+                                        (ffi-read-i64 p 40) (ffi-read-i64 p 48)
+                                        (ffi-read-i64 p 56) (ffi-read-i64 p 64))))
+          (ledger-unlock p)
+          s))))
+
+  ;; ---- Registration ---------------------------------------------------------
+  ;; Every kind arrives through its own door, and the door fixes the kind. No caller gets to
+  ;; pair a borrowed pointer with a pool kind, which would put the runtime free back within
+  ;; reach of memory the runtime never allocated.
+
+  ;; Commit one validated registration under the lock. A live slot refuses, and that refusal
+  ;; is what keeps a failed import from adopting anything: nothing before this point has
+  ;; touched the producer's descriptor.
+  (def- commit! ((ledger DlOwnershipLedger) (slot i64) (kind DlOwnershipKind) (data int)
+                 (managed int) (dt i64) (numel int) (nbytes int) (is-cuda bool)
+                 (device-id i64) (versioned bool) (deleter int))
+    -> (pair sym any) !ffi
+    (let ((p (dlownershipledger-ptr ledger)))
+      (ledger-lock p)
+      (let ((o (entry-off slot)))
+        (if (= (ffi-read-i64 p o) 1)
+          (progn (ledger-unlock p) (fail "ERR_BUSY slot already holds a live tensor"))
+          (let ((gen (ffi-read-i64 p 72)))
+            (ffi-write-i64 p o 1)
+            (ffi-write-i64 p (fx+ o 8) kind)
+            (ffi-write-i64 p (fx+ o 16) gen)
+            (ffi-write-ptr p (fx+ o 24) data)
+            (ffi-write-ptr p (fx+ o 32) managed)
+            (ffi-write-i64 p (fx+ o 40) dt)
+            (ffi-write-i64 p (fx+ o 48) numel)
+            (ffi-write-i64 p (fx+ o 56) nbytes)
+            (ffi-write-i64 p (fx+ o 64) (if is-cuda 1 0))
+            (ffi-write-i64 p (fx+ o 72) device-id)
+            (ffi-write-i64 p (fx+ o 80) (if versioned 1 0))
+            (ffi-write-i64 p (fx+ o 88) (if (= deleter 0) 0 1))
+            (ffi-write-ptr p (fx+ o 96) deleter)
+            (live-append! p slot)
+            (ffi-write-i64 p 72 (+ gen 1))
+            (header-add p 24 1)
+            (header-add p 32 1)
+            (let ((e (entry-locked p slot)))
+              (ledger-unlock p)
+              (rt-ok e)))))))
+
+  ;; The shared refusal for a bad ledger or slot, or "" when both are usable.
+  (def- target-err ((ledger DlOwnershipLedger) (slot i64)) -> str !ffi
+    (cond
+      ((not (ledger-ok-p ledger)) "ERR_INVALID_ARG not a live ownership ledger")
+      ((not (slot-ok-p slot (dlownershipledger-cap ledger))) "ERR_INVALID_ARG slot out of range")
+      (t "")))
+
+  ;; Register a runtime allocation in slot. The session allocated data itself, so retirement
+  ;; may return it through the runtime release and export may hand it out as DLPack.
+  (def dl-own-register-pool! ((ledger DlOwnershipLedger) (slot i64) (data int) (dt i64)
+                              (numel int) (is-cuda bool) (device-id i64))
+    -> (pair sym any) !ffi
+    (let ((e (target-err ledger slot)))
+      (cond
+        ((not (equal e "")) (fail e))
+        ((not (equal (buffer-err data dt numel) "")) (fail (buffer-err data dt numel)))
+        (t (commit! ledger slot (OWN_RUNTIME_POOL) data 0 dt numel
+                    (* numel (rt-dtype-elem-bytes dt)) is-cuda device-id nil 0)))))
+
+  ;; Wrap a caller-owned CUDA buffer in slot, zero-copy. There's no descriptor and no deleter,
+  ;; the caller must keep the buffer alive until the slot is retired, and this is the one kind
+  ;; a later rebind may move.
+  (def dl-own-wrap-cuda! ((ledger DlOwnershipLedger) (slot i64) (dev-ptr int) (dt i64)
+                          (numel int) (device-id i64))
+    -> (pair sym any) !ffi
+    (let ((e (target-err ledger slot)))
+      (cond
+        ((not (equal e "")) (fail e))
+        ((not (equal (buffer-err dev-ptr dt numel) "")) (fail (buffer-err dev-ptr dt numel)))
+        (t (commit! ledger slot (OWN_WRAP_CUDA_BORROWED) dev-ptr 0 dt numel
+                    (* numel (rt-dtype-elem-bytes dt)) t device-id nil 0)))))
+
+  ;; What is wrong with an imported tensor for this session, or "". The C runtime took CPU
+  ;; tensors on CPU sessions and CUDA tensors on the session's own device, and pinned host
+  ;; memory was not a session tensor there either.
+  (def- session-err ((tensor DlImportedTensor) (session-cuda bool) (device-id i64)) -> str
+    (let* ((kind (dlimportedtensor-device-type tensor))
+           (is-cuda (fx= kind (dl-device-cuda))))
+      (cond
+        ((or (not (eq is-cuda session-cuda))
+             (and (not is-cuda) (not (fx= kind (dl-device-cpu)))))
+         "ERR_UNSUPPORTED DLPack device mismatch")
+        ((and is-cuda (not (fx= (dlimportedtensor-device-id tensor) device-id)))
+         "ERR_UNSUPPORTED DLPack CUDA device_id mismatch")
+        (t ""))))
+
+  ;; The deleter a validated descriptor carries, or 0 for a tensor that needs no cleanup. The
+  ;; ledger captures the pointer itself at commit, so retirement never has to go back to the
+  ;; descriptor for it, and a producer that edits its own descriptor afterward can't change
+  ;; what the runtime agreed to call.
+  (def- descriptor-deleter ((managed int) (versioned bool)) -> int !ffi
+    (ffi-read-ptr managed (if versioned 16 56)))
+
+  ;; Finish an import whose descriptor already validated: the session check first, then the
+  ;; commit. Ownership moves only inside commit!, which is the whole of rule 2.
+  (def- import-validated! ((ledger DlOwnershipLedger) (slot i64) (managed int)
+                           (take-ownership i64) (session-cuda bool) (device-id i64)
+                           (tensor DlImportedTensor))
+    -> (pair sym any) !ffi
+    (let ((e (session-err tensor session-cuda device-id)))
+      (if (not (equal e ""))
+        (fail e)
+        (let* ((owned (not (fx= take-ownership 0)))
+               (r (commit! ledger slot
+                           (if owned (OWN_DLPACK_OWNED) (OWN_DLPACK_BORROWED))
+                           (dlimportedtensor-data-ptr tensor) managed
+                           (dlimportedtensor-dtype tensor)
+                           (dlimportedtensor-numel tensor)
+                           (dlimportedtensor-nbytes tensor)
+                           (fx= (dlimportedtensor-device-type tensor) (dl-device-cuda))
+                           (dlimportedtensor-device-id tensor)
+                           (dlimportedtensor-versioned tensor)
+                           (descriptor-deleter managed (dlimportedtensor-versioned tensor)))))
+          (if (rt-ok? r)
+            (let (((entry DlOwnershipEntry) (cdr r)))
+              (rt-ok (make-dlownimport entry tensor)))
+            r)))))
+
+  ;; Import a legacy or versioned DLManagedTensor at managed into slot. A nonzero
+  ;; take_ownership adopts it, but only on success: every descriptor, session, and slot check
+  ;; runs before the commit, and on any error the producer still owns the tensor and the
+  ;; runtime has not called its deleter. With 0 the producer keeps it either way.
+  (def dl-own-import! ((ledger DlOwnershipLedger) (slot i64) (managed int) (versioned bool)
+                       (take-ownership i64) (session-cuda bool) (device-id i64))
+    -> (pair sym any) !ffi
+    (let ((e (target-err ledger slot)))
+      (if (not (equal e ""))
+        (fail e)
+        (let ((r (if versioned
+                   (dlpack-import-versioned! managed)
+                   (dlpack-import-tensor! managed))))
+          (if (not (rt-ok? r))
+            r
+            (let (((tensor DlImportedTensor) (cdr r)))
+              (import-validated! ledger slot managed take-ownership session-cuda device-id
+                                 tensor)))))))
+
+  ;; ---- Retirement -----------------------------------------------------------
+  ;; One claim, then at most one release. The claim is the only part that runs under the lock,
+  ;; and it already leaves the slot retired with no pointers, so everything after it can call
+  ;; foreign code without a second path finding the same tensor.
+
+  ;; Claim a live slot for retirement, but only for the generation the caller holds: mark it
+  ;; retired, unlink it, clear its pointers and its deleter, count the retirement in flight,
+  ;; and return the job as it was. A slot that isn't live is stale, which is what makes a
+  ;; second free, or a deleter retiring its own slot, refuse instead of releasing anything
+  ;; twice, and a live slot under another generation belongs to a newer tensor that a late
+  ;; call for the old one must not release. The in-flight count rises in this same critical
+  ;; section, before the lock comes off, so no callback can ever find the slot non-live and
+  ;; the ledger looking freeable at the same time.
+  (def- claim! ((ledger DlOwnershipLedger) (slot i64) (generation int) (confirm int)) -> (pair sym any) !ffi
+    (let ((p (dlownershipledger-ptr ledger)))
+      (ledger-lock p)
+      (let ((o (entry-off slot)))
+        (cond
+          ((not (= (ffi-read-i64 p o) 1))
+           (ledger-unlock p)
+           (fail "ERR_STALE_HANDLE slot holds no live tensor"))
+          ((not (= (ffi-read-i64 p (fx+ o 16)) generation))
+           (ledger-unlock p)
+           (fail "ERR_STALE_HANDLE stale generation for slot"))
+          (t (let ((v (entry-locked p slot)))
+               (if (and (dlownershipentry-is-cuda v) (releases-memory-p v) (= confirm 0))
+                 (progn (ledger-unlock p)
+                        (fail "ERR_OOM retirement drain box required for CUDA slot"))
+                 (let ((job (make-retirementjob v (ffi-read-ptr p (fx+ o 96)))))
+                   (live-remove! p slot)
+                   (ffi-write-i64 p o 2)
+                   (ffi-write-ptr p (fx+ o 24) 0)
+                   (ffi-write-ptr p (fx+ o 32) 0)
+                   (ffi-write-ptr p (fx+ o 96) 0)
+                   (header-add p 24 -1)
+                   (header-add p 40 1)
+                   (ledger-unlock p)
+                   (rt-ok job)))))))))
+
+  ;; Drop one retirement from the in-flight count once its callbacks are done, which is what
+  ;; lets a later ledger free succeed.
+  (def- retirement-end! ((ledger DlOwnershipLedger)) -> i64 !ffi
+    (let ((p (dlownershipledger-ptr ledger)))
+      (ledger-lock p)
+      (header-add p 80 -1)
+      (ledger-unlock p)))
+
+  ;; True when retiring job would actually release memory. Borrowed and wrapped slots release
+  ;; nothing, an owned tensor without a deleter has nothing to call, and an empty pool slot
+  ;; holds no allocation, so none of those need a CUDA drain first.
+  (def- releases-memory-p ((job DlOwnershipEntry)) -> bool
+    (cond
+      ((fx= (dlownershipentry-kind job) 0) (not (= (dlownershipentry-data-ptr job) 0)))
+      ((fx= (dlownershipentry-kind job) 2) (dlownershipentry-has-deleter job))
+      (t nil)))
+
+  ;; Turn a claimed retirement into a quarantine after a failed drain. The generation check
+  ;; matters because the slot may have been reused while the drain ran, and a fresh tensor
+  ;; must not inherit the old one's quarantine.
+  (def- quarantine! ((ledger DlOwnershipLedger) (job DlOwnershipEntry)) -> sym !ffi
+    (let ((p (dlownershipledger-ptr ledger))
+          (o (entry-off (dlownershipentry-slot job))))
+      (ledger-lock p)
+      (header-add p 40 -1)
+      (header-add p 48 1)
+      (if (and (= (ffi-read-i64 p o) 2)
+               (= (ffi-read-i64 p (fx+ o 16)) (dlownershipentry-generation job)))
+        (ffi-write-i64 p o 3))
+      (ledger-unlock p)
+      'quarantined))
+
+  ;; Count one release of the sort at header offset off, before the release itself runs. A
+  ;; deleter that reads the stats therefore sees its own call already counted.
+  (def- count-release! ((ledger DlOwnershipLedger) (off i64)) -> i64 !ffi
+    (let ((p (dlownershipledger-ptr ledger)))
+      (ledger-lock p)
+      (header-add p off 1)
+      (ledger-unlock p)))
+
+  ;; Run the one release a claimed job earns its kind, with no lock held. Pool memory goes back
+  ;; through the runtime release, an adopted descriptor goes to the deleter the ledger captured
+  ;; at commit, and external memory that the runtime never owned gets neither. The descriptor
+  ;; itself is only passed along as the deleter's argument, never read or written here.
+  (def- (release-job! !f) ((ledger DlOwnershipLedger) (job RetirementJob)
+                            (runtime-free-fn (fn (int int bool) i64 !f)))
+    -> sym (!ffi !f)
+    (let ((v (retirementjob-entry job)))
+      (cond
+        ((and (fx= (dlownershipentry-kind v) 0) (not (= (dlownershipentry-data-ptr v) 0)))
+         (count-release! ledger 64)
+         (runtime-free-fn (dlownershipentry-data-ptr v) (dlownershipentry-nbytes v)
+                          (dlownershipentry-is-cuda v))
+         'retired)
+        ((and (fx= (dlownershipentry-kind v) 2) (not (= (retirementjob-deleter job) 0)))
+         (count-release! ledger 56)
+         (invoke-deleter (retirementjob-deleter job) (dlownershipentry-managed-ptr v))
+         'retired)
+        (t 'retired))))
+
+  ;; Under ledger-lock, pin this retirement in flight (+80) and return whether (slot, generation)
+  ;; currently needs a CUDA drain confirmation box. Pinning in flight BEFORE allocation closes the
+  ;; race where another thread frees the ledger during allocation (ledger-free! sees ERR_BUSY).
+  (def- slot-begin-retire! ((ledger DlOwnershipLedger) (slot i64) (generation int)) -> bool !ffi
+    (let ((p (dlownershipledger-ptr ledger)))
+      (ledger-lock p)
+      (header-add p 80 1)
+      (let* ((o (entry-off slot))
+             (need (and (= (ffi-read-i64 p o) 1)
+                        (= (ffi-read-i64 p (fx+ o 16)) generation)
+                        (let ((v (entry-locked p slot)))
+                          (and (dlownershipentry-is-cuda v) (releases-memory-p v))))))
+        (ledger-unlock p)
+        need)))
+
+  ;; Internal retirement driver parameterized by box-alloc-fn so OOM and races during box
+  ;; allocation are directly testable. Pins in-flight count across allocation and re-verifies
+  ;; drain requirement inside claim! under the lock.
+  (def (dl-own-retire-with-alloc! !e !f !a) ((ledger DlOwnershipLedger) (slot i64) (generation int)
+                                             (drain-fn (fn (i64) bool !e))
+                                             (runtime-free-fn (fn (int int bool) i64 !f))
+                                             (box-alloc-fn (fn (i64) int !a)))
+    -> (pair sym any) (!ffi !e !f !a)
+    (let ((e (target-err ledger slot)))
+      (if (not (equal e ""))
+        (fail e)
+        (let ((need-drain (slot-begin-retire! ledger slot generation)))
+          (unwind-protect
+            (let ((confirm (box-alloc-fn (if need-drain 8 0))))
+              (if (and need-drain (= confirm 0))
+                (fail "ERR_OOM retirement drain box allocation failed")
+                (let ((r (claim! ledger slot generation confirm)))
+                  (if (not (rt-ok? r))
+                    (progn (if (not (= confirm 0)) (c-free confirm) 0) r)
+                    (let* (((job RetirementJob) (cdr r))
+                           (v (retirementjob-entry job))
+                           (must-drain (and (dlownershipentry-is-cuda v) (releases-memory-p v))))
+                      (if (not must-drain)
+                        (progn (if (not (= confirm 0)) (c-free confirm) 0)
+                               (rt-ok (release-job! ledger job runtime-free-fn)))
+                        (progn (ffi-write-i64 confirm 0 0)
+                               (let ((outcome (unwind-protect
+                                                (let ((drained (drain-fn slot)))
+                                                  (if drained
+                                                    (progn (ffi-write-i64 confirm 0 1)
+                                                           (release-job! ledger job runtime-free-fn))
+                                                    'quarantined))
+                                                (progn (if (fx= (ffi-read-i64 confirm 0) 0) (quarantine! ledger v) 0)
+                                                       (c-free confirm) 0))))
+                                 (rt-ok outcome)))))))))
+            (retirement-end! ledger))))))
+
+  ;; Retire the tensor generation names in slot: (ok . 'retired), (ok . 'quarantined) when a
+  ;; CUDA drain failed and nothing was released, (err . RtErr) with ERR_OOM if the 8-byte CUDA
+  ;; drain confirmation box could not be allocated (leaving the tensor live and retryable), or
+  ;; ERR_STALE_HANDLE for a slot that is not live or holds another generation. CPU and borrowed
+  ;; slots need no drain and perform zero heap allocation. The in-flight count is raised before
+  ;; allocation and lowered in unwind-protect on every exit, so concurrent ledger-free! returns
+  ;; ERR_BUSY across the entire call.
+  (def (dl-own-retire! !e !f) ((ledger DlOwnershipLedger) (slot i64) (generation int)
+                               (drain-fn (fn (i64) bool !e))
+                               (runtime-free-fn (fn (int int bool) i64 !f)))
+    -> (pair sym any) (!ffi !e !f)
+    (dl-own-retire-with-alloc! ledger slot generation drain-fn runtime-free-fn
+                               (lambda ((n i64)) (if (fx> n 0) (c-malloc n) 0))))
+
+  ;; Collect the live list of a locked ledger from slot to its end, in registration order. This
+  ;; walk follows live links and nothing else, so a ledger given a million slots and holding one
+  ;; tensor costs a destroy one step rather than a million.
+  (def- live-snapshot-locked ((tbl int) (slot i64) (acc (list LiveSlot))) -> (list LiveSlot) !ffi
+    (if (fx< slot 0)
+      (reverse acc)
+      (let ((o (entry-off slot)))
+        (live-snapshot-locked tbl (ffi-read-i64-fx tbl (fx+ o 112))
+                              (cons (make-liveslot slot (ffi-read-i64 tbl (fx+ o 16))) acc)))))
+
+  ;; Start a session destroy: count the whole walk in flight and snapshot its live slots under
+  ;; one lock. Holding a count for the walk itself, on top of the one each retirement takes,
+  ;; covers the gaps between retirements as well, so the ledger can't be freed once the last
+  ;; tensor is claimed but before the walk has finished looking at it.
+  (def- retire-all-begin! ((ledger DlOwnershipLedger)) -> (list LiveSlot) !ffi
+    (let ((p (dlownershipledger-ptr ledger)))
+      (ledger-lock p)
+      (header-add p 80 1)
+      (let ((jobs (live-snapshot-locked p (ffi-read-i64-fx p 88) nil)))
+        (ledger-unlock p)
+        jobs)))
+
+  ;; Retire a destroy snapshot, counting what this walk retired and quarantined itself. Each
+  ;; pair goes through dl-own-retire! with its snapshot generation, so a slot a callback
+  ;; already retired refuses as a tombstone, and a slot a callback reused refuses on the
+  ;; generation rather than losing a tensor the destroy never agreed to take.
+  (def- (retire-snapshot! !e !f !a) ((ledger DlOwnershipLedger) (jobs (list LiveSlot))
+                                      (drain-fn (fn (i64) bool !e))
+                                      (runtime-free-fn (fn (int int bool) i64 !f))
+                                      (box-alloc-fn (fn (i64) int !a))
+                                      (retired i64) (quarantined i64) (oom-err (? (pair sym any))))
+    -> (pair sym any) (!ffi !e !f !a)
+    (if (null jobs)
+      (if oom-err oom-err (rt-ok (list retired quarantined)))
+      (let ((r (dl-own-retire-with-alloc! ledger (liveslot-slot (car jobs)) (liveslot-generation (car jobs))
+                                          drain-fn runtime-free-fn box-alloc-fn)))
+        (cond
+          ((and (rt-ok? r) (eq (cdr r) 'quarantined))
+           (retire-snapshot! ledger (cdr jobs) drain-fn runtime-free-fn box-alloc-fn retired (fx+ quarantined 1) oom-err))
+          ((rt-ok? r)
+           (retire-snapshot! ledger (cdr jobs) drain-fn runtime-free-fn box-alloc-fn (fx+ retired 1) quarantined oom-err))
+          ((and (not (rt-ok? r)) (equal (rterr-code (cdr r)) "ERR_OOM"))
+           (retire-snapshot! ledger (cdr jobs) drain-fn runtime-free-fn box-alloc-fn retired quarantined (or oom-err r)))
+          (t (retire-snapshot! ledger (cdr jobs) drain-fn runtime-free-fn box-alloc-fn retired quarantined oom-err))))))
+
+  ;; Internal bulk-retirement driver parameterized by box-alloc-fn so bulk ERR_OOM propagation is testable.
+  (def (dl-own-retire-all-with-alloc! !e !f !a) ((ledger DlOwnershipLedger)
+                                                 (drain-fn (fn (i64) bool !e))
+                                                 (runtime-free-fn (fn (int int bool) i64 !f))
+                                                 (box-alloc-fn (fn (i64) int !a)))
+    -> (pair sym any) (!ffi !e !f !a)
+    (if (not (ledger-ok-p ledger))
+      (fail "ERR_INVALID_ARG not a live ownership ledger")
+      (let ((jobs (retire-all-begin! ledger)))
+        (unwind-protect
+          (retire-snapshot! ledger jobs drain-fn runtime-free-fn box-alloc-fn 0 0 nil)
+          (retirement-end! ledger)))))
+
+  ;; Retire the tensors live when the call starts, in registration order, which is the
+  ;; session-destroy path: (ok . (retired quarantined)), or (err . RtErr) with ERR_OOM if any
+  ;; CUDA slot could not allocate its drain box (leaving that slot live and retryable).
+  (def (dl-own-retire-all! !e !f) ((ledger DlOwnershipLedger)
+                                   (drain-fn (fn (i64) bool !e))
+                                   (runtime-free-fn (fn (int int bool) i64 !f)))
+    -> (pair sym any) (!ffi !e !f)
+    (dl-own-retire-all-with-alloc! ledger drain-fn runtime-free-fn (lambda ((n i64)) (if (fx> n 0) (c-malloc n) 0))))
+
+  ;; ---- Rebind and re-export -------------------------------------------------
+
+  ;; Point a wrapped external CUDA slot at a new buffer, in place and under the lock, so no
+  ;; reader sees the new pointer with the old size. The generation pins the tensor this call
+  ;; means, since a slot that changed hands since the caller's token is stale, and rebinding a
+  ;; successor's buffer on the old token's word would hand the new tensor the old one's fate.
+  ;; Every other kind refuses: a pool slot's allocation is accounted by the pool, and a DLPack
+  ;; slot's pointer belongs to a descriptor whose deleter would release whatever the slot
+  ;; pointed at when it was adopted.
+  (def dl-own-rebind-cuda! ((ledger DlOwnershipLedger) (slot i64) (generation int) (dev-ptr int) (numel int))
+    -> (pair sym any) !ffi
+    (let ((e (target-err ledger slot)))
+      (if (not (equal e ""))
+        (fail e)
+        (let ((p (dlownershipledger-ptr ledger)))
+          (ledger-lock p)
+          (let* ((o (entry-off slot))
+                 (entry (entry-locked p slot))
+                 (bad (buffer-err dev-ptr (dlownershipentry-dtype entry) numel)))
+            (cond
+              ((not (eq (dlownershipentry-state entry) 'live))
+               (ledger-unlock p)
+               (fail "ERR_STALE_HANDLE slot holds no live tensor"))
+              ((not (= (dlownershipentry-generation entry) generation))
+               (ledger-unlock p)
+               (fail "ERR_STALE_HANDLE stale generation for slot"))
+              ((not (fx= (dlownershipentry-kind entry) 3))
+               (ledger-unlock p)
+               (fail (cat "ERR_INVALID_ARG handle is not a rebindable external CUDA slot ("
+                          (dl-ownership-kind-name (dlownershipentry-kind entry)) ")")))
+              ((not (equal bad "")) (ledger-unlock p) (fail bad))
+              (t (ffi-write-ptr p (fx+ o 24) dev-ptr)
+                 (ffi-write-i64 p (fx+ o 48) numel)
+                 (ffi-write-i64 p (fx+ o 56)
+                                (* numel (rt-dtype-elem-bytes (dlownershipentry-dtype entry))))
+                 (let ((fresh (entry-locked p slot)))
+                   (ledger-unlock p)
+                   (rt-ok fresh)))))))))
+
+  ;; The gate in front of a DLPack export: (ok . entry) for the live runtime pool tensor the
+  ;; generation names, and a refusal for a stale generation and for every external kind. The
+  ;; runtime can't promise a consumer a buffer whose lifetime a producer controls, which is why
+  ;; borrowed, owned, and wrapped slots all refuse even though the owned one will eventually
+  ;; get a deleter call. The entry is a snapshot read under the lock, not a pin: whoever builds
+  ;; the descriptor still owns keeping the slot live until the consumer releases it.
+  (def dl-own-check-export ((ledger DlOwnershipLedger) (slot i64) (generation int)) -> (pair sym any) !ffi
+    (let ((e (target-err ledger slot)))
+      (if (not (equal e ""))
+        (fail e)
+        (let ((entry (dl-own-entry ledger slot)))
+          (cond
+            ((or (null entry) (not (eq (dlownershipentry-state entry) 'live)))
+             (fail "ERR_STALE_HANDLE slot holds no live tensor"))
+            ((not (= (dlownershipentry-generation entry) generation))
+             (fail "ERR_STALE_HANDLE stale generation for slot"))
+            ((dl-own-external-kind? (dlownershipentry-kind entry))
+             (fail (cat "ERR_INVALID_ARG external tensors cannot be re-exported as DLPack ("
+                        (dl-ownership-kind-name (dlownershipentry-kind entry)) ")")))
+            (t (rt-ok entry)))))))
+
+  ;; True when the tensor generation names in slot may be exported as DLPack right now.
+  (def dl-own-exportable? ((ledger DlOwnershipLedger) (slot i64) (generation int)) -> bool !ffi
+    (rt-ok? (dl-own-check-export ledger slot generation))))
