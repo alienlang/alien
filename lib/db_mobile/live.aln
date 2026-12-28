@@ -200,14 +200,12 @@
         (reg-with-subs reg (liveregistry-count reg)
                        (mark-dirty-loop (map-keys subs) pub-lsn nil struct-id subs)))))
 
-  ;; Collect IDs of dirty subscriptions into acc (100% tail-recursive).
+  ;; The input keys are already sorted and unique; reverse the filtered accumulator once to restore that order.
   (def- collect-dirty-loop ((ks (list i64)) (subs (map i64 Subscription)) (acc (list i64))) -> (list i64)
     (if (null ks)
-      (sort-uniq-small acc nil)
+      (sl/dbm-rev-append acc nil)
       (let ((id (car ks)))
-        (if (subscription-dirty (get subs id))
-          (collect-dirty-loop (cdr ks) subs (cons id acc))
-          (collect-dirty-loop (cdr ks) subs acc)))))
+        (collect-dirty-loop (cdr ks) subs (if (subscription-dirty (get subs id)) (cons id acc) acc)))))
 
   ;; Return sorted ascending list of every subscription ID whose dirty flag is set (carried in every response).
   (def live-dirty-ids ((reg LiveRegistry)) -> (list i64)

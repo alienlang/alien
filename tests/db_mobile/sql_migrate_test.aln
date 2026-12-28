@@ -421,14 +421,76 @@
       ((not (multi-frame-fence cr)) 20)
       (t 0))))
 
+;; Compare row ordering and the complete tuple at the inclusive cap, including duplicate right keys.
+(def- join-order-and-cap-p ((snap en/DbSnap)) -> bool
+  (and
+    (match (sm/join-tables-equi snap 1 0 2 1 5)
+      ((res/Ok rows)
+       (equal rows
+         (list (vec (dbt/DbInt 1) (dbt/DbText "us") (dbt/DbText "pro") (dbt/DbInt 10) (dbt/DbInt 1) (dbt/DbInt 100))
+               (vec (dbt/DbInt 1) (dbt/DbText "us") (dbt/DbText "pro") (dbt/DbInt 11) (dbt/DbInt 1) (dbt/DbInt 250))
+               (vec (dbt/DbInt 2) (dbt/DbText "us") (dbt/DbText "free") (dbt/DbInt 12) (dbt/DbInt 2) (dbt/DbInt 40))
+               (vec (dbt/DbInt 3) (dbt/DbText "eu") (dbt/DbText "pro") (dbt/DbInt 13) (dbt/DbInt 3) (dbt/DbInt 300))
+               (vec (dbt/DbInt 3) (dbt/DbText "eu") (dbt/DbText "pro") (dbt/DbInt 14) (dbt/DbInt 3) (dbt/DbInt 50)))))
+      ((res/Err _) nil))
+    ;; Both inputs fit in four rows, but joining users to users by tier produces five.
+    (match (sm/join-tables-equi snap 1 2 1 2 4)
+      ((res/Err (sm/SqlBudgetExceeded)) t)
+      (_ nil))))
+
+;; Cover integer 0 join keys, cross-type non-matches (int 1 vs text "1" and real 1.0),
+;; unknown-table precedence over max-rows 0, and first-row key preservation on -0.0 vs 0.0.
+(def- join-keys-and-errors-p ((snap en/DbSnap)) -> bool
+  (let* ((t1 (val/make-mobiletable
+               (dbt/make-tableschema 10 "l" 1 "id" (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "k" 'i64 nil "")) nil 'local)
+               (vec 1 2) (vec (val/col-limit-none) (val/col-limit-none)) (val/SyncLocal) nil 0))
+         (t2 (val/make-mobiletable
+               (dbt/make-tableschema 11 "r" 1 "id" (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "k" 'i64 nil "")) nil 'local)
+               (vec 1 2) (vec (val/col-limit-none) (val/col-limit-none)) (val/SyncLocal) nil 0))
+         (t3 (val/make-mobiletable
+               (dbt/make-tableschema 12 "rt" 1 "id" (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "k" 'str nil "")) nil 'local)
+               (vec 1 2) (vec (val/col-limit-none) (val/col-limit-bytes 32)) (val/SyncLocal) nil 0))
+         (t4 (val/make-mobiletable
+               (dbt/make-tableschema 13 "rf" 1 "id" (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "k" 'f64 nil "")) nil 'local)
+               (vec 1 2) (vec (val/col-limit-none) (val/col-limit-none)) (val/SyncLocal) nil 0))
+         (e0 (match (en/eng-create (list t1 t2 t3 t4) 1 2 2 16777216 0 7 "SALT0002")
+               ((res/Ok r) (en/createresult-engine r))
+               ((res/Err _) (error "eng-create-jk"))))
+         (e1 (commit-ops e0
+               (list (cd/OpPut 10 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbInt 0))))
+                     (cd/OpPut 10 (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbInt 1))))
+                     (cd/OpPut 11 (dbt/make-dbrow 10 (vec (dbt/DbInt 10) (dbt/DbInt 0))))
+                     (cd/OpPut 12 (dbt/make-dbrow 20 (vec (dbt/DbInt 20) (dbt/DbText "1"))))
+                     (cd/OpPut 13 (dbt/make-dbrow 30 (vec (dbt/DbInt 30) (dbt/DbReal 1.0)))))))
+         (ks (en/engine-pub-snap e1))
+         (zero-ok (match (sm/join-tables-equi ks 10 1 11 1 10)
+                    ((res/Ok rows)
+                     (equal rows (list (vec (dbt/DbInt 1) (dbt/DbInt 0) (dbt/DbInt 10) (dbt/DbInt 0)))))
+                    ((res/Err _) nil)))
+         (no-txt (match (sm/join-tables-equi ks 10 1 12 1 10)
+                   ((res/Ok rows) (null rows))
+                   ((res/Err _) nil)))
+         (no-real (match (sm/join-tables-equi ks 10 1 13 1 10)
+                    ((res/Ok rows) (null rows))
+                    ((res/Err _) nil)))
+         (unk-before-cap (match (sm/join-tables-equi snap 999 0 2 1 0)
+                           ((res/Err (sm/SqlUnknownTable)) t)
+                           (_ nil)))
+         (negz-first
+           (let ((grs (sm/group-rows-multi (list (vec (dbt/DbReal -0.0)) (vec (dbt/DbReal 0.0)))
+                                           (list 0) (list (sm/SqlAggCount -1)))))
+             (and (fx= (len grs) 1)
+                  (match (vec-ref (sm/sqlgrouprow-keys (car grs)) 0)
+                    ((dbt/DbReal f) (f64< (f64/ 1.0 f) 0.0))
+                    (_ nil))))))
+    (and zero-ok no-txt no-real unk-before-cap negz-first)))
+
 ;; Group 2: Multi-table hash INNER EQUI-JOIN + multi-column GROUP BY + ORDER BY + LIMIT via SQL adapter.
 (def- g2-sql-join-groupby () -> bool
   (let* ((e0 (mk-seeded-engine))
          (snap (en/engine-pub-snap e0))
-         ;; 1. Direct hash equi-join users.id = orders.uid -> 5 joined rows.
-         (j-ok (match (sm/join-tables-equi snap 1 0 2 1 1000)
-                 ((res/Ok rs) (fx= (len rs) 5))
-                 ((res/Err _) nil)))
+         ;; 1. Direct hash equi-join users.id = orders.uid -> 5 ordered joined rows.
+         (j-ok (and (join-order-and-cap-p snap) (join-keys-and-errors-p snap)))
          ;; 2. SQL INNER JOIN + WHERE + multi-col GROUP BY (region, tier) + SUM/COUNT + ORDER BY SUM(amount) DESC + LIMIT 2.
          (q1 "SELECT users.region, users.tier, COUNT(*), SUM(orders.amount) FROM users INNER JOIN orders ON users.id = orders.uid WHERE orders.amount >= 40 GROUP BY users.region, users.tier ORDER BY SUM(orders.amount) DESC LIMIT 2")
          (q1-ok

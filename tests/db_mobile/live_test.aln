@@ -57,7 +57,9 @@
                         ((res/Err _) nil)
                         ((res/Ok full)
                          (and (fx= (lv/liveregistry-count full) 256)
-                              (fx= (err-code (lv/live-subscribe full (list 1) nil 0 "x")) 3))))))))
+                              (fx= (err-code (lv/live-subscribe full (list 1) nil 0 "x")) 3)
+                              (equal (lv/live-dirty-ids (lv/live-invalidate-tables full 1 (list 1)))
+                                     (mk-id-range 1 256 nil)))))))))
          (chk "exact 64-target accept, 65/5000-target bailout, 2^31-1 & DB-U60-MAX edges, struct dedup, slot reuse"
               (match (lv/live-empty 2)
                 ((res/Err _) nil)

@@ -283,79 +283,78 @@
   ;; Canonical comparable string key for a DbVal (reusing `dbt/dbval-key-str` for zero duplicate logic).
   (def- dbval-key ((v dbt/DbVal)) -> str (dbt/dbval-key-str v))
 
-  ;; Concatenate two `(vec DbVal)` row tuples into a single joined row tuple (tail-rec).
-  (def- concat-vals-loop ((a (vec dbt/DbVal)) (b (vec dbt/DbVal)) (i i64) (na i64) (nb i64)
+  ;; Copy inputs into the fresh output vector without allocating intermediate row values.
+  (def- concat-vals-loop ((a (vec dbt/DbVal)) (b (vec dbt/DbVal)) (i i64) (na i64) (n i64)
                           (out (!vec dbt/DbVal))) -> (vec dbt/DbVal)
-    (cond
-      ((fx< i na) (concat-vals-loop a b (fx+ i 1) na nb (vec-set out i (vec-ref a i))))
-      ((fx< i (fx+ na nb)) (concat-vals-loop a b (fx+ i 1) na nb (vec-set out i (vec-ref b (fx- i na)))))
-      (t out)))
+    (if (fx>= i n)
+      out
+      (let ((v (if (fx< i na) (vec-ref a i) (vec-ref b (fx- i na)))))
+        (concat-vals-loop a b (fx+ i 1) na n (vec-set out i v)))))
 
-  ;; Build hash map from right-table join key string -> list of right row tuples (NULL and NaN keys never match).
-  (def- build-right-hash ((rs (list (vec dbt/DbVal))) (rcol i64)
-                          (hm (map str (list (vec dbt/DbVal))))) -> (map str (list (vec dbt/DbVal)))
+  ;; Integer and string keys are disjoint in the map's key space.
+  (type JoinKey (or i64 str))
+
+  ;; Integers already have a canonical immediate key; other known values retain the original string keys.
+  (def- join-key ((v dbt/DbVal)) -> (? JoinKey)
+    (match v
+      ((dbt/DbInt n) n)
+      (_ (if (unknown-val-p v) nil (dbval-key v)))))
+
+  ;; Prepend right rows in reverse scan order so buckets are ready to probe without sorting their keys.
+  (def- build-right-hash ((rs (list dbt/DbRow)) (rcol i64)
+                          (hm (!map JoinKey (list (vec dbt/DbVal))))) -> (map JoinKey (list (vec dbt/DbVal)))
     (if (null rs)
       hm
-      (let* ((r (car rs))
-             (kv (vec-ref r rcol)))
-        (if (unknown-val-p kv)
+      (let* ((r (dbt/dbrow-vals (car rs)))
+             (k (join-key (vec-ref r rcol))))
+        (if (null k)
           (build-right-hash (cdr rs) rcol hm)
-          (let* ((k (dbval-key kv))
-                 (prev (get-or hm k nil)))
-            (build-right-hash (cdr rs) rcol (put hm k (cons r prev))))))))
+          (build-right-hash (cdr rs) rcol (put hm k (cons r (get-or hm k nil))))))))
 
-  ;; Emit joined rows pairing one left row `lv` against all matching right rows `ms` under `max-rows` cap (tail-rec).
-  (def- emit-join-matches ((lv (vec dbt/DbVal)) (ms (list (vec dbt/DbVal))) (max-rows i64)
-                           (cnt i64) (acc (list (vec dbt/DbVal)))) -> (res/Result (pair i64 (list (vec dbt/DbVal))) SqlErr)
+  ;; Emit one left row's matches; a negative remainder signals an attempted row beyond the cap.
+  (def- emit-join-matches ((lv (vec dbt/DbVal)) (ms (list (vec dbt/DbVal))) (na i64)
+                           (rem i64) (acc (list (vec dbt/DbVal)))) -> (values i64 (list (vec dbt/DbVal)))
     (cond
-      ((null ms) (res/Ok (cons cnt acc)))
-      ((fx>= cnt max-rows) (res/Err (SqlBudgetExceeded)))
+      ((null ms) (values rem acc))
+      ((fx= rem 0) (values -1 nil))
       (t
-       (let* ((rv (car ms))
-              (na (vec-len lv))
-              (nb (vec-len rv))
-              (jv (concat-vals-loop lv rv 0 na nb (vec-make (fx+ na nb) (dbt/DbNull)))))
-         (emit-join-matches lv (cdr ms) max-rows (fx+ cnt 1) (cons jv acc))))))
-
-  ;; Reverse each right-table hash bucket once after build so probe-left-join never repeats O(R) reverses per probe.
-  (def- rev-hash-buckets ((ks (list str)) (hm (map str (list (vec dbt/DbVal))))) -> (map str (list (vec dbt/DbVal)))
-    (if (null ks)
-      hm
-      (let ((k (car ks)))
-        (rev-hash-buckets (cdr ks) (put hm k (reverse (get hm k)))))))
+       (let* ((rv (car ms)) (n (fx+ na (vec-len rv)))
+              (row (concat-vals-loop lv rv 0 na n (vec-make n (dbt/DbNull)))))
+         (emit-join-matches lv (cdr ms) na (fx- rem 1) (cons row acc))))))
 
   ;; Probe left rows against pre-ordered right hash table to produce equi-joined rows (NULL and NaN keys never match).
-  (def- probe-left-join ((ls (list (vec dbt/DbVal))) (lcol i64) (hm (map str (list (vec dbt/DbVal))))
-                         (max-rows i64) (cnt i64) (acc (list (vec dbt/DbVal)))) -> (res/Result (list (vec dbt/DbVal)) SqlErr)
+  (def- probe-left-join ((ls (list dbt/DbRow)) (lcol i64) (hm (map JoinKey (list (vec dbt/DbVal))))
+                         (rem i64) (acc (list (vec dbt/DbVal)))) -> (res/Result (list (vec dbt/DbVal)) SqlErr)
     (if (null ls)
       (res/Ok (reverse acc))
-      (let* ((lv (car ls))
-             (kv (vec-ref lv lcol)))
-        (if (unknown-val-p kv)
-          (probe-left-join (cdr ls) lcol hm max-rows cnt acc)
-          (let ((ms (get-or hm (dbval-key kv) nil)))
-            (if (null ms)
-              (probe-left-join (cdr ls) lcol hm max-rows cnt acc)
-              (with-ok pr (emit-join-matches lv ms max-rows cnt acc)
-                (probe-left-join (cdr ls) lcol hm max-rows (car pr) (cdr pr)))))))))
+      (let* ((lv (dbt/dbrow-vals (car ls)))
+             (k (join-key (vec-ref lv lcol)))
+             (ms (if (null k) nil (get-or hm k nil))))
+        (if (null ms)
+          (probe-left-join (cdr ls) lcol hm rem acc)
+          (bind (left out) (emit-join-matches lv ms (vec-len lv) rem acc)
+            (if (fx< left 0)
+              (res/Err (SqlBudgetExceeded))
+              (probe-left-join (cdr ls) lcol hm left out)))))))
 
   ;; Extract `(vec DbVal)` list from a `qr/QryResult` (tail-rec).
   (def- qry-rows-to-vecs ((rs (list dbt/DbRow)) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
     (if (null rs) (reverse acc) (qry-rows-to-vecs (cdr rs) (cons (dbt/dbrow-vals (car rs)) acc))))
 
-  ;; Materialize all rows of table `tid` from snapshot `snap` under `max-rows` budget.
+  ;; Scan an already resolved table in order without projecting its rows into a second list.
+  (def- snap-table-dbrows ((snap en/DbSnap) (tid i64) (max-rows i64)) -> (res/Result (list dbt/DbRow) SqlErr)
+    (if (fx<= max-rows 0)
+      (res/Err (SqlBudgetExceeded))
+      (match (qr/qry-exec snap (qr/make-snapid 1 (en/dbsnap-schema-version snap)) tid
+                          (qr/AccScan) (qr/QPredTrue) nil nil (qr/PageAll max-rows)
+                          (qr/make-qrybudget 5000000 16777216 max-rows))
+        ((res/Err _) (res/Err (SqlBudgetExceeded)))
+        ((res/Ok qr0) (res/Ok (qr/qryresult-rows qr0))))))
+
+  ;; The rest of the SQL pipeline consumes value vectors, not full rows.
   (def- snap-table-rows ((snap en/DbSnap) (tid i64) (max-rows i64)) -> (res/Result (list (vec dbt/DbVal)) SqlErr)
-    (let* ((ts (get-or (en/dbsnap-tables snap) tid nil)))
-      (cond
-        ((null ts) (res/Err (SqlUnknownTable)))
-        ((fx<= max-rows 0) (res/Err (SqlBudgetExceeded)))
-        (t
-         (let ((vr (qr/qry-exec snap (qr/make-snapid 1 (en/dbsnap-schema-version snap)) tid
-                                (qr/AccScan) (qr/QPredTrue) nil nil (qr/PageAll max-rows)
-                                (qr/make-qrybudget 5000000 16777216 max-rows))))
-           (match vr
-             ((res/Err _) (res/Err (SqlBudgetExceeded)))
-             ((res/Ok qr0) (res/Ok (qry-rows-to-vecs (qr/qryresult-rows qr0) nil)))))))))
+    (with-ok rows (snap-table-dbrows snap tid max-rows)
+      (res/Ok (qry-rows-to-vecs rows nil))))
 
   ;; Multi-table hash INNER EQUI-JOIN on `left-tid.left-col = right-tid.right-col` over snapshot `snap`.
   (def join-tables-equi ((snap en/DbSnap) (left-tid i64) (left-col i64) (right-tid i64) (right-col i64)
@@ -368,26 +367,26 @@
              (fx< right-col 0) (fx>= right-col (len (dbt/tableschema-cols (val/mobiletable-schema (en/tablesnap-table rts))))))
          (res/Err (SqlUnknownCol)))
         (t
-         (with-ok lrows (snap-table-rows snap left-tid max-rows)
-           (with-ok rrows (snap-table-rows snap right-tid max-rows)
-             (let* ((hm0 (build-right-hash rrows right-col (map)))
-                    (hm (rev-hash-buckets (map-keys hm0) hm0)))
-               (probe-left-join lrows left-col hm max-rows 0 nil))))))))
+         (with-ok lrows (snap-table-dbrows snap left-tid max-rows)
+           (with-ok rrows (snap-table-dbrows snap right-tid max-rows)
+             (probe-left-join lrows left-col (build-right-hash (reverse rrows) right-col (map)) max-rows nil)))))))
 
   ;; Bounds-checked row column lookup returning DbNull when c is outside [0, vec-len(rv)).
   (def- row-col-or-null ((rv (vec dbt/DbVal)) (c i64)) -> dbt/DbVal
     (if (or (fx< c 0) (fx>= c (vec-len rv))) (dbt/DbNull) (vec-ref rv c)))
 
-  ;; Build composite string key + key vector for multi-column GROUP BY columns `gcols` on row `rv` (tail-rec).
-  ;; Length-prefixes each component so embedded control bytes (e.g. 0x1F) never collide across columns.
-  (def- build-group-key ((rv (vec dbt/DbVal)) (gcols (list i64)) (i i64) (ks (!vec dbt/DbVal))
-                         (sb !strbuf)) -> (pair str (vec dbt/DbVal))
+  ;; Length-prefix each group key component so its bytes cannot be mistaken for another component.
+  (def- build-group-key ((rv (vec dbt/DbVal)) (gcols (list i64)) (sb !strbuf)) -> str
     (if (null gcols)
-      (cons (strbuf-to-str sb) ks)
-      (let* ((v (row-col-or-null rv (car gcols)))
-             (vk (dbval-key v))
-             ((sb1 !strbuf) (strbuf-push-str! (strbuf-push-u32! sb (len vk)) vk)))
-        (build-group-key rv (cdr gcols) (fx+ i 1) (vec-set ks i v) sb1))))
+      (strbuf-to-str sb)
+      (let ((vk (dbval-key (row-col-or-null rv (car gcols)))))
+        (build-group-key rv (cdr gcols) (strbuf-push-str! (strbuf-push-u32! sb (len vk)) vk)))))
+
+  ;; Save the first row's original key values only when creating a group.
+  (def- group-key-values ((rv (vec dbt/DbVal)) (gcols (list i64)) (i i64) (out (!vec dbt/DbVal))) -> (vec dbt/DbVal)
+    (if (null gcols)
+      out
+      (group-key-values rv (cdr gcols) (fx+ i 1) (vec-set out i (row-col-or-null rv (car gcols))))))
 
   ;; Order two DbVals (`-1`, `0`, `1`) for MIN/MAX and ORDER BY (reusing `dbt/dbval-compare`).
   (def- cmp-dbval ((a dbt/DbVal) (b dbt/DbVal)) -> i64 (dbt/dbval-compare a b))
@@ -435,17 +434,13 @@
            acc
            (match acc ((dbt/DbNull) v) (_ (if (fx> (cmp-dbval v acc) 0) v acc))))))))
 
-  ;; Copy immutable DbVal vector src[i..n) into a fresh affine !vec once per row update (tail-rec).
-  (def- copy-dbval-vec ((src (vec dbt/DbVal)) (i i64) (n i64) (dst (!vec dbt/DbVal))) -> (!vec dbt/DbVal)
-    (if (fx>= i n) dst (copy-dbval-vec src (fx+ i 1) n (vec-set dst i (vec-ref src i)))))
-
-  ;; Update all aggregate lanes `0..na-1` of affine `accs` in place with row `rv` in O(na) time (tail-rec).
+  ;; Read previous aggregate lanes directly while writing the next vector. Null initializes a new group.
   (def- fold-aggs-loop ((aggs (list SqlAggKind)) (i i64) (rv (vec dbt/DbVal))
-                        (accs (!vec dbt/DbVal))) -> (vec dbt/DbVal)
+                        (prev (? (vec dbt/DbVal))) (out (!vec dbt/DbVal))) -> (vec dbt/DbVal)
     (if (null aggs)
-      (let ((done accs)) done)
-      (fold-aggs-loop (cdr aggs) (fx+ i 1) rv
-                      (vec-set accs i (fold-agg-one (car aggs) (vec-ref accs i) rv)))))
+      out
+      (let ((old (if (null prev) (dbt/DbNull) (vec-ref prev i))))
+        (fold-aggs-loop (cdr aggs) (fx+ i 1) rv prev (vec-set out i (fold-agg-one (car aggs) old rv))))))
 
   ;; Initialize fresh affine aggregate accumulator vector (`DbInt 0` for COUNT, `DbNull` for SUM/MIN/MAX).
   (def- init-aggs-loop ((aggs (list SqlAggKind)) (i i64) (out (!vec dbt/DbVal))) -> (!vec dbt/DbVal)
@@ -456,22 +451,17 @@
 
   ;; Group rows `rs` by multi-column keys `gcols` and compute `aggs` in O(R * A) time (tail-rec, deterministic key order).
   (def- group-rows-loop ((rs (list (vec dbt/DbVal))) (gcols (list i64)) (ng i64) (aggs (list SqlAggKind))
-                         (na i64) (gm (map str SqlGroupRow)) (ord (list str))) -> (list SqlGroupRow)
+                         (na i64) (gm (!map str SqlGroupRow)) (ord (list str))) -> (list SqlGroupRow)
     (if (null rs)
       (collect-groups (reverse ord) gm nil)
       (let* ((rv (car rs))
-             (kpr (build-group-key rv gcols 0 (vec-make ng (dbt/DbNull)) (strbuf-new 32)))
-             (ks (car kpr))
-             (ex (get-or gm ks nil)))
-        (if (null ex)
-          (let* (((a0 (!vec dbt/DbVal)) (init-aggs-loop aggs 0 (vec-make na (dbt/DbNull))))
-                 (a1 (fold-aggs-loop aggs 0 rv a0))
-                 (gr (make-sqlgrouprow (cdr kpr) a1)))
-            (group-rows-loop (cdr rs) gcols ng aggs na (put gm ks gr) (cons ks ord)))
-          (let* (((a0 (!vec dbt/DbVal)) (copy-dbval-vec (sqlgrouprow-aggs ex) 0 na (vec-make na (dbt/DbNull))))
-                 (a1 (fold-aggs-loop aggs 0 rv a0))
-                 (gr (make-sqlgrouprow (sqlgrouprow-keys ex) a1)))
-            (group-rows-loop (cdr rs) gcols ng aggs na (put gm ks gr) ord))))))
+             (ks (build-group-key rv gcols (strbuf-new 32)))
+             (ex (get-or gm ks nil))
+             (prev (if (null ex) nil (sqlgrouprow-aggs ex)))
+             (keys (if (null ex) (group-key-values rv gcols 0 (vec-make ng (dbt/DbNull))) (sqlgrouprow-keys ex)))
+             (out (fold-aggs-loop aggs 0 rv prev (vec-make na (dbt/DbNull)))))
+        (group-rows-loop (cdr rs) gcols ng aggs na (put gm ks (make-sqlgrouprow keys out))
+                         (if (null ex) (cons ks ord) ord)))))
 
   ;; Extract `SqlGroupRow` list in insertion order `ks` (tail-rec).
   (def- collect-groups ((ks (list str)) (gm (map str SqlGroupRow)) (acc (list SqlGroupRow))) -> (list SqlGroupRow)
