@@ -11,7 +11,7 @@
 ;;;   AS_GATE_FAULT=<name>  misbehave in exactly one way, for the planted-defect cases
 ;;; It also reads the library's own ALIEN_SERVE_TEST_* hooks, because the orchestrator sets
 ;;; them for the real engine and the gate's expectations follow from them.
-;;; Build: build/alien --lib -O2 --lib-dir lib --file <this file> --link-shared <dir>/libalien_serve_cuda.so
+;;; Build: build/alien --lib -O2 --lib-dir lib --file <this file> --link-shared <dir>/libalien_serve_cuda.so --link-lib m
 (import str :as s)
 
 (extern-c c-getenv "getenv" ((k c-str)) -> c-ptr)
