@@ -1,13 +1,13 @@
-;;; ext/ml/rt_aln/cuda/cuda_kv_serve.aln -- Serving extension kernels.
+;;; ext/ml/rt_aln/cuda_kv/cuda_kv_serve.aln -- Serving extension kernels.
 ;;;
 ;;; The twenty SV_* verbs from rt_cuda_serve_ext.h: request preparation,
 ;;; attention, sampling, speculative acceptance, W4 GEMM, rotary tables,
 ;;; host transfers and LoRA. PTX comes from emit_serve_ext, and every driver
 ;;; effect goes through the gated actor context in cuda_kv_ctx.
 
-(module cuda.cuda_kv_serve
-  (import cuda.cuda_kv_ctx :as c)
-  (import cuda.cuda_kv_ctx :only (find-byte map-list all-p any-p find-idx min sdt))
+(module cuda_kv.cuda_kv_serve
+  (import cuda_kv.cuda_kv_ctx :as c)
+  (import cuda_kv.cuda_kv_ctx :only (find-byte map-list all-p any-p find-idx min sdt))
   (import emit_serve_ext :as sv-emit)
   (import ml.math_pure :as math)
   (export kv-serve-verb-names kv-serve-try-dispatch cuda-kv-sv-w4-use-tc-p)

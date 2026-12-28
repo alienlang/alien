@@ -1,4 +1,4 @@
-;;; ext/ml/rt_aln/cuda/cuda_kv.aln -- CUDA KV-cache, SSM, streams, graph
+;;; ext/ml/rt_aln/cuda_kv/cuda_kv.aln -- CUDA KV-cache, SSM, streams, graph
 ;;; patching and serving extension verbs in Pure Alien.
 ;;;
 ;;; This module owns the wire surface of nine C headers and routes each verb
@@ -27,15 +27,15 @@
 ;;; now. An unknown name returns nil, and registration refuses a duplicate
 ;;; instead of letting two modules believe they own the same verb.
 
-(module cuda.cuda_kv
-  (import cuda.cuda_kv_ctx :as c)
-  (import cuda.cuda_kv_quant :as quant)
-  (import cuda.cuda_kv_xfer :as xfer)
-  (import cuda.cuda_kv_streams :as streams)
-  (import cuda.cuda_kv_serve :as serve)
-  (import cuda.cuda_kv_deltanet :as dn)
-  (import cuda.cuda_kv_ssm :as ssm)
-  (import cuda.cuda_kv_grammar :as grammar)
+(module cuda_kv.cuda_kv
+  (import cuda_kv.cuda_kv_ctx :as c)
+  (import cuda_kv.cuda_kv_quant :as quant)
+  (import cuda_kv.cuda_kv_xfer :as xfer)
+  (import cuda_kv.cuda_kv_streams :as streams)
+  (import cuda_kv.cuda_kv_serve :as serve)
+  (import cuda_kv.cuda_kv_deltanet :as dn)
+  (import cuda_kv.cuda_kv_ssm :as ssm)
+  (import cuda_kv.cuda_kv_grammar :as grammar)
   (export cuda-kv-verb-names cuda-kv-verb-p cuda-kv-verb-tag cuda-kv-try-dispatch
           cuda-kv-register-verbs! cuda-kv-on-llama3-close! cuda-kv-teardown!)
 

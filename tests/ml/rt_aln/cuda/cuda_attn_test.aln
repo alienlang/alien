@@ -1601,7 +1601,7 @@
     (lambda (dir)
       (let* ((src (cat dir "/driver.aln")) (exe (cat dir "/driver")) (_w (write-file src (foreign-program)))
              (b (sh/exec-cmd (list "build/alien" "-O2" "--caps" "all" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "--lib-dir"
-                                   "ext/ml/rt_aln/cuda" "--file" src "--link-exe" exe) ""))
+                                   "ext/ml/rt_aln/cuda_attn" "--file" src "--link-exe" exe) ""))
              (r (if (= (vec-ref b 0) 0) (sh/exec-cmd (list exe) "") b)))
         (expect "a driver with foreign calls" (equal (vec-ref r 1) "(ok . \"\")\n(ok . \"\")\n(ok . \"\")\n(13 1 5 7 0)\nunlike the C library: 0\n") (list (vec-ref r 1) (vec-ref r 2)))))))
 

@@ -351,9 +351,9 @@
 ;; Fingerprints of the production FlashAttention/XFORM and Hopper launch ASTs.
 (def- launch-pins () -> (list any)
   (list
-    (cons "cuda/cuda_attn_flash" "3d57de9c3c352f22f373c1cb6806ef9bffa4d0b0a4442e4155420ebd9b288ba2")
-    (cons "cuda/cuda_attn_ops" "fee9948c60e7f2df6c456487713ab095e76e5bca3cc4d94340778fa445f51d81")
-    (cons "cuda/cuda_attn_ctx" "2e1ea005ae1f9b87983ad27a53fabd5b6b9c12dd026b76196dc825e5d3a83414")
+    (cons "cuda_attn/cuda_attn_flash" "3d57de9c3c352f22f373c1cb6806ef9bffa4d0b0a4442e4155420ebd9b288ba2")
+    (cons "cuda_attn/cuda_attn_ops" "fee9948c60e7f2df6c456487713ab095e76e5bca3cc4d94340778fa445f51d81")
+    (cons "cuda_attn/cuda_attn_ctx" "2e1ea005ae1f9b87983ad27a53fabd5b6b9c12dd026b76196dc825e5d3a83414")
     (cons "hopper/hopper_wgmma_tma" "5e9be543acb0fd7ecd51c37c022ceb2ffff2b5ff23b1c386ef5b3dea4c2e5ade")))
 
 ;; Record the exact function attributes, including kernels that only loaded.

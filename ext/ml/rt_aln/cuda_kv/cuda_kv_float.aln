@@ -1,4 +1,4 @@
-;;; ext/ml/rt_aln/cuda/cuda_kv_float.aln -- strtod and strtof in pure Alien.
+;;; ext/ml/rt_aln/cuda_kv/cuda_kv_float.aln -- strtod and strtof in pure Alien.
 ;;;
 ;;; The C handlers hand their float tokens to strtod, except SV_SET_F32, which
 ;;; calls strtof. Both round once, from the exact value, so the single
@@ -15,7 +15,7 @@
 ;;; and nan(chars), in any letter case. The whole token has to be consumed,
 ;;; because every caller checked *end.
 
-(module cuda.cuda_kv_float
+(module cuda_kv.cuda_kv_float
   (export parse-f64 parse-f64-strict parse-f32-bits)
 
   ;; Formats as (stored mantissa bits, exponent bias, sign bit).

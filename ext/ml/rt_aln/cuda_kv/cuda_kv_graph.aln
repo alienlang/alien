@@ -1,4 +1,4 @@
-;;; ext/ml/rt_aln/cuda/cuda_kv_graph.aln -- CUDA graph pointer patching.
+;;; ext/ml/rt_aln/cuda_kv/cuda_kv_graph.aln -- CUDA graph pointer patching.
 ;;;
 ;;; The rt_cuda_cg_patch.h helper API, which owns no wire verbs. The driver
 ;;; context returns node parameters as maps: kernel params carry
@@ -12,9 +12,9 @@
 ;;; O(log B) per buffer it kills. Indexing is linear in B + N + S. A finished
 ;;; patch keeps vectors, so a retarget costs only the sites of its buffer.
 
-(module cuda.cuda_kv_graph
-  (import cuda.cuda_kv_ctx :as c)
-  (import cuda.cuda_kv_ctx :only (in-p all-p max mf drv-rc drv-v))
+(module cuda_kv.cuda_kv_graph
+  (import cuda_kv.cuda_kv_ctx :as c)
+  (import cuda_kv.cuda_kv_ctx :only (in-p all-p max mf drv-rc drv-v))
   (export cuda-cg-patch-create cuda-cg-patch-retarget cuda-cg-patch-commit!
           cuda-cg-patch-ptr-device-p cuda-cg-patch-free!)
 

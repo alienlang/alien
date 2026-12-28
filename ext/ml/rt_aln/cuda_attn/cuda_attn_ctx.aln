@@ -1,4 +1,4 @@
-;;; ext/ml/rt_aln/cuda/cuda_attn_ctx.aln -- Contract between the Pure-Alien CUDA attention modules and the runtime core.
+;;; ext/ml/rt_aln/cuda_attn/cuda_attn_ctx.aln -- Contract between the Pure-Alien CUDA attention modules and the runtime core.
 ;;;
 ;;; An RtState carries the facts of one session and the driver, a value of any type that implements the trait AttnDriver.
 ;;; The driver is a trait instance and not a table of closures, because the compiler rejects the dynamic calls inside the

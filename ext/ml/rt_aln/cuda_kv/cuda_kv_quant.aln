@@ -1,13 +1,13 @@
-;;; ext/ml/rt_aln/cuda/cuda_kv_quant.aln -- Quantized paged KV cache verbs.
+;;; ext/ml/rt_aln/cuda_kv/cuda_kv_quant.aln -- Quantized paged KV cache verbs.
 ;;;
 ;;; INT8 and FP8-E4M3FN paged writes, split-KV decode and its planner, replacing
 ;;; rt_cuda_kv_quant.h. The module owns five verbs. Kernel PTX comes from the
 ;;; emit_kv_quant emitters, and every driver effect goes through the gated
 ;;; actor context in cuda_kv_ctx.
 
-(module cuda.cuda_kv_quant
-  (import cuda.cuda_kv_ctx :as c)
-  (import cuda.cuda_kv_ctx :only (map-list any-p max min sdt snum sptr parg))
+(module cuda_kv.cuda_kv_quant
+  (import cuda_kv.cuda_kv_ctx :as c)
+  (import cuda_kv.cuda_kv_ctx :only (map-list any-p max min sdt snum sptr parg))
   (import emit_kv_quant :as kvq-emit)
   (export kv-quant-verb-names kv-quant-try-dispatch cuda-kv-quant-on-stream-free!)
 

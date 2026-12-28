@@ -1,13 +1,13 @@
-;;; ext/ml/rt_aln/cuda/cuda_kv_xfer.aln -- Disaggregated KV-cache transfer.
+;;; ext/ml/rt_aln/cuda_kv/cuda_kv_xfer.aln -- Disaggregated KV-cache transfer.
 ;;;
 ;;; The eight LLAMA3_KV_* verbs from rt_cuda_kv_xfer.h: bulk, layer and FP8
 ;;; send, synchronous and asynchronous receive, and layer-pipelined prefill
 ;;; over NCCL point to point. LLAMA3_CLOSE belongs to cuda_llm, so this file
 ;;; only exposes cuda-kv-on-llama3-close! for the owner of that verb.
 
-(module cuda.cuda_kv_xfer
-  (import cuda.cuda_kv_ctx :as c)
-  (import cuda.cuda_kv_ctx :only (find-idx map-list any-p max min mf i64-ctz))
+(module cuda_kv.cuda_kv_xfer
+  (import cuda_kv.cuda_kv_ctx :as c)
+  (import cuda_kv.cuda_kv_ctx :only (find-idx map-list any-p max min mf i64-ctz))
   (import emit_kv_xfer :as kvx-emit)
   (export kv-xfer-verb-names kv-xfer-try-dispatch cuda-kv-on-llama3-close!
           cuda-kv-xfer-release-staging! cuda-kv-xfer-cleanup!

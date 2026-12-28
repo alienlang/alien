@@ -1,13 +1,13 @@
-;;; ext/ml/rt_aln/cuda/cuda_kv_deltanet.aln -- DeltaNet attention and MoE.
+;;; ext/ml/rt_aln/cuda_kv/cuda_kv_deltanet.aln -- DeltaNet attention and MoE.
 ;;;
 ;;; The seventeen DN_* verbs from rt_cuda_deltanet.h: hybrid norms and
 ;;; recurrence, gated attention, MoE routing, W4 experts and expert loading.
 ;;; PTX comes from emit_deltanet. Safetensors files and uploads stay named
 ;;; hooks because that module owns the files.
 
-(module cuda.cuda_kv_deltanet
-  (import cuda.cuda_kv_ctx :as c)
-  (import cuda.cuda_kv_ctx :only (map-list any-p find-idx max sdt snum sptr fits-p fits-all-p ov-range-p ptrs-of u32s free-ptrs! bit-p))
+(module cuda_kv.cuda_kv_deltanet
+  (import cuda_kv.cuda_kv_ctx :as c)
+  (import cuda_kv.cuda_kv_ctx :only (map-list any-p find-idx max sdt snum sptr fits-p fits-all-p ov-range-p ptrs-of u32s free-ptrs! bit-p))
   (import emit_deltanet :as dn-emit)
   (export kv-deltanet-verb-names kv-deltanet-try-dispatch)
 

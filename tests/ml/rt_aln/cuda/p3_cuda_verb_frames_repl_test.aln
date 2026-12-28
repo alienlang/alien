@@ -1,4 +1,4 @@
-#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/cuda
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/cuda --lib-dir ext/ml/rt_aln/cuda_llm
 ;;; tests/ml/rt_aln/cuda/p3_cuda_verb_frames_repl_test.aln -- Request frames and launch plans of the RecSys,
 ;;; quantization, RL, LoRA, sampling, FP4, WGMMA, FP8 and vision verbs of the Pure-Alien CUDA runtime, without a GPU.
 ;;;
