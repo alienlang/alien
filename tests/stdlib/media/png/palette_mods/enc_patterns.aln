@@ -1,0 +1,43 @@
+;;; Spatial test patterns and the adaptive PNG encode round trip that uses them.
+
+(module png.palette_mods.enc_patterns
+  (export check-enc-rt)
+  (import result :as res)
+  (import image :as img)
+  (import png :as png)
+  (import png.common :only (ok-img))
+
+  ;; Fills an RGB/RGBA image with a chosen spatial pattern (0=UI horiz runs, 1=vert stripes, 2=smooth grad, 3=LCG noise).
+  (def- mk-enc-pat ((v !u8-vec) (w i64) (h i64) (ch i64) (kind i64) (y i64) (x i64) (st i64)) -> u8-vec
+    (cond
+      ((fx>= y h) v)
+      ((fx>= x w) (mk-enc-pat v w h ch kind (fx+ y 1) 0 st))
+      (t (let* ((o (fx* (fx+ (fx* y w) x) ch))
+                (ns (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+                (r (cond ((fx= kind 0) (if (fx< x (fxshr w 1)) 240 32))
+                         ((fx= kind 1) (fxand (fx* x 13) 255))
+                         ((fx= kind 2) (fxand (fx+ (fx* x 3) (fx* y 2)) 255))
+                         (t (fxand (fxshr ns 16) 255))))
+                (g (cond ((fx= kind 0) (if (fx< y (fxshr h 1)) 180 64))
+                         ((fx= kind 1) (fxand (fx* x 7) 255))
+                         ((fx= kind 2) (fxand (fx+ (fx* y 3) x) 255))
+                         (t (fxand (fxshr ns 8) 255))))
+                (b (cond ((fx= kind 0) 200)
+                         ((fx= kind 1) (fxand (fx* x 5) 255))
+                         ((fx= kind 2) (fxand (fx+ x y) 255))
+                         (t (fxand ns 255))))
+                ((v1 !u8-vec) (u8-vec-set v o r))
+                ((v2 !u8-vec) (if (fx>= ch 3) (u8-vec-set (u8-vec-set v1 (fx+ o 1) g) (fx+ o 2) b) v1))
+                ((v3 !u8-vec) (if (fx= ch 4) (u8-vec-set v2 (fx+ o 3) (if (fx< y 16) 128 255)) v2)))
+           (mk-enc-pat v3 w h ch kind y (fx+ x 1) ns)))))
+
+  ;; Round-trips one image through adaptive level-6 PNG encode and decode, checking exact pixel equality.
+  (def check-enc-rt ((w i64) (h i64) (ch i64) (kind i64)) -> bool
+    (let* ((buf (mk-enc-pat (u8-vec-make (fx* (fx* w h) ch) 0) w h ch kind 0 0 12345))
+           (im (ok-img (img/image-make w h ch 8 buf) "m3b-enc")))
+      (match (png/png-encode-opts im 6 'adaptive)
+        ((res/Err _) nil)
+        ((res/Ok raw)
+         (match (png/png-decode-image raw)
+           ((res/Err _) nil)
+           ((res/Ok dec) (img/image-equal? dec im))))))))

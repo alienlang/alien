@@ -16,26 +16,15 @@
 ;;; To update the pins after changing the model or the bridge on purpose, run the last accepted bridge and the new one with
 ;;; --dump, review every differing path, and only then pin the new values.
 ;;; The last line is JNI_FAULT_TEST_OK.
+;;; The model, attach and JVM checks live under jni_fault_test_mods/. This file keeps the options, every build that names
+;;; another test source, and the run order.
 
 (import sh :as sh)
 (import str :as s)
-
-;; Expected final line of one profile.
-(def- want ((prof str)) -> str
-  (if (equal prof "0")
-    "JNI_FAULT_OK profile=0 paths=6049 sha256=b945c87de45090ceb47784e030c5c1c0e9e3753e4c63e57fed7ca867210eb972"
-    "JNI_FAULT_OK profile=1 paths=13040 sha256=94a53c567fb7bafa96800615fadab6a445011ef05d056823372faa2bf6c447bc"))
-
-;; Alien target name of this host, or "" when unsupported.
-(def- host-target () -> str !exec
-  (let ((u (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1))))
-    (cond ((equal u "Linux x86_64") "x86-64-linux") ((equal u "Linux aarch64") "aarch64-linux")
-          ((equal u "Darwin arm64") "aarch64-apple-darwin") (t ""))))
-
-;; Runs a build step; prints its output and returns false on failure.
-(def- step ((what str) (argv (list str))) -> bool (!io !exec)
-  (let ((r (sh/exec-cmd argv "")))
-    (or (fx= (at r 0) 0) (progn (print (cat "[FAIL] jni_fault_test " what ":\n" (at r 1) (at r 2))) nil))))
+(import jni_fault_test_mods.host :only (host-target step))
+(import jni_fault_test_mods.model :only (check-model san-ok dump-one))
+(import jni_fault_test_mods.attach :only (check-attach))
+(import jni_fault_test_mods.jvm :only (run-jvm))
 
 ;; What to test: the bridge source, and the trace directory or "".
 (defstruct Opts (bridge str) (dump str))
@@ -58,38 +47,6 @@
          (step "driver" (list "build/alien" "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io" "--target" tgt "--lib-dir" "lib"
                               "--lib-dir" "tests/media" "--file" "tests/media/jni_fault_driver.aln" "--out-obj" (cat wd "/driver.o"))))))
 
-;; Last line of a run, or its whole output when that is short.
-(def- tail ((text str)) -> str (let ((n (len text))) (if (fx> n 3000) (sub text (fx- n 3000) n) text)))
-
-;; Runs every path of one profile and compares the pinned result.
-(def- check-one ((wd str) (prof str) (tag str) (pre (list str))) -> i64 (!io !exec)
-  (let* ((r (sh/exec-timeout 240 nil (append pre (list (cat wd "/jni_fault_" tag) prof)) ""))
-         (lines (s/split-lines (s/trim (at r 1)))) (got (at lines (fx- (len lines) 1))))
-    (if (and (fx= (at r 0) 0) (equal got (want prof)))
-      (progn (print (cat "[PASS] jni_fault_test " tag " " got)) 0)
-      (progn (print (cat "[FAIL] jni_fault_test " tag " profile " prof " (rc=" (str (at r 0)) ")\n  want " (want prof)
-                         "\n  got  " (tail (at r 1)) (at r 2)))
-             1))))
-
-;; Links the model with extra compiler flags and runs both profiles.
-(def- check-model ((cc str) (wd str) (tag str) (extra (list str))) -> i64 (!io !exec)
-  (if (step (cat "link " tag) (append (list cc "-O2") (append extra (list (cat wd "/bridge.o") (cat wd "/driver.o") (cat wd "/state.o") (cat wd "/leaf.o")
-                                                                          "-lpthread" "-lm" "-o" (cat wd "/jni_fault_" tag)))))
-    (fx+ (check-one wd "0" tag nil) (check-one wd "1" tag nil))
-    1))
-
-;; True when cc can link a program with flags and it runs. The program is Alien and does nothing.
-(def- san-ok ((cc str) (wd str) (tgt str) (flags (list str))) -> bool (!io !fs !exec)
-  (progn
-    (write-file (cat wd "/probe.aln") "(def main () -> i64 0)\n")
-    (and (step "sanitizer probe" (list "build/alien" "--target" tgt "--file" (cat wd "/probe.aln") "--out-obj" (cat wd "/probe.o")))
-         (fx= (at (sh/exec-cmd (append (list cc) (append flags (list (cat wd "/probe.o") "-lpthread" "-lm" "-o" (cat wd "/probe")))) "") 0) 0)
-         (fx= (at (sh/exec-cmd (list (cat wd "/probe")) "") 0) 0))))
-
-;; Writes the traces of one profile. A missing program was already reported by its failed link.
-(def- dump-one ((wd str) (dir str) (prof str)) -> bool (!fs !exec)
-  (write-file (cat dir "/profile" prof ".txt") (at (sh/exec-timeout 120 nil (list (cat wd "/jni_fault_plain") prof "--dump") "") 1)))
-
 ;; Plain and ASan+UBSan runs of the model. The sanitizers see the shared heap, not the code of the Alien objects.
 (def- run-model ((cc str) (wd str) (o Opts) (tgt str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((san (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all")) (dir (Opts-dump o)))
@@ -101,113 +58,11 @@
              (check-model cc wd "asan" san)
              (progn (print (cat "[SKIP] jni_fault_test ASan+UBSan: sanitizer runtime unavailable for " cc)) 0))))))
 
-;; Java caller for the live check. 120,000 refused calls at the end would show a call that leaks its 1 KiB record. It gives the image an EXIF orientation of 6. Each line prints a digest of a result or the exception it raised.
-(def- java-src () -> str
-  (cat "package dev.alien.media;\nimport java.nio.file.*; import java.util.*; import java.util.concurrent.*;\n"
-       "public class AlienMedia {\n"
-       "  static native int nativeAbiVersion(); static native int nativeShutdown(); static native int nativeExifOrientation(byte[] d);\n"
-       "  static native byte[] nativeDecode(byte[] d, boolean ao, int[] m); static native void nativeProbe(byte[] d, int[] o);\n"
-       "  static native byte[] nativeEncode(byte[] p, int w, int h, int pf, int df, int q); static native byte[][] nativeExtractMeta(byte[] d);\n"
-       "  static native byte[] nativeDecodeRegion(byte[] d, int x, int y, int w, int h, int[] m);\n"
-       "  static native byte[] nativeDecodeThumbnail(byte[] d, int w, int h, boolean ao, int[] m);\n"
-       "  static native byte[] nativeDecodeThumbnailEx(byte[] d, int w, int h, boolean ao, boolean pv, int[] m);\n"
-       "  static String run(Callable<Object> c) {\n"
-       "    try { Object r = c.call(); return r instanceof byte[] b ? b.length + \":\" + Arrays.hashCode(b) : r instanceof byte[][] a ? \"\" + Arrays.deepHashCode(a) : \"\" + r; }\n"
-       "    catch (Throwable e) { return e.getClass().getSimpleName() + \" \" + e.getMessage(); } }\n"
-       "  static void say(String k, Callable<Object> c) { System.out.println(k + \"=\" + run(c)); }\n"
-       "  static long rss() throws Exception { for (String l : Files.readAllLines(Path.of(\"/proc/self/status\"))) if (l.startsWith(\"VmRSS\")) return Long.parseLong(l.replaceAll(\"\\\\D\", \"\")); return 0; }\n"
-       "  public static void main(String[] a) throws Exception {\n"
-       "    System.loadLibrary(\"alien_media_jni\"); byte[] raw = Files.readAllBytes(Path.of(a[0])), img = new byte[raw.length + 36];\n"
-       "    byte[] tag = HexFormat.of().parseHex(\"ffd8ffe100224578696600004d4d002a00000008000101120003000000010006000000000000\");\n"
-       "    System.arraycopy(tag, 0, img, 0, 38); System.arraycopy(raw, 2, img, 38, raw.length - 2); int[] m = new int[6], m7 = new int[7], p = new int[8];\n"
-       "    say(\"abi\", () -> nativeAbiVersion()); say(\"exif\", () -> nativeExifOrientation(img));\n"
-       "    say(\"decode\", () -> nativeDecode(img, true, m)); say(\"fields\", () -> Arrays.toString(m));\n"
-       "    say(\"probe\", () -> { nativeProbe(img, p); return Arrays.toString(p); }); say(\"meta\", () -> nativeExtractMeta(img));\n"
-       "    say(\"region\", () -> nativeDecodeRegion(img, 1, 1, 4, 4, m)); say(\"thumb\", () -> nativeDecodeThumbnail(img, 8, 8, true, m));\n"
-       "    say(\"thumb-ex\", () -> nativeDecodeThumbnailEx(img, 8, 8, false, true, m7)); say(\"fields-ex\", () -> Arrays.toString(m7));\n"
-       "    say(\"encode\", () -> nativeEncode(new byte[12], 2, 2, 2, 1, 75)); say(\"bad-image\", () -> nativeDecode(new byte[]{1, 2, 3}, true, m));\n"
-       "    say(\"null-image\", () -> nativeDecode(null, true, m)); say(\"short-ints\", () -> nativeDecode(img, true, new int[2]));\n"
-       "    say(\"bad-size\", () -> nativeEncode(new byte[3], -1, 1, 2, 1, 75));\n"
-       "    ExecutorService ex = Executors.newFixedThreadPool(8); List<Future<String>> fs = new ArrayList<>();\n"
-       "    for (int i = 0; i < 200; i++) fs.add(ex.submit(() -> run(() -> nativeDecode(img, true, new int[6]))));\n"
-       "    Set<String> all = new TreeSet<>(); for (Future<String> f : fs) all.add(f.get()); System.out.println(\"threads=\" + all);\n"
-       "    say(\"shutdown\", () -> nativeShutdown()); say(\"shutdown\", () -> nativeShutdown()); say(\"after\", () -> nativeDecode(img, true, m));\n"
-       "    say(\"after\", () -> nativeExifOrientation(img)); say(\"after\", () -> { nativeProbe(img, p); return \"none\"; });\n"
-       "    say(\"pool\", () -> ex.submit(() -> run(() -> nativeDecode(img, true, new int[6]))).get()); ex.shutdown(); ex.awaitTermination(9, TimeUnit.SECONDS);\n"
-       "    long before = rss(); for (int i = 0; i < 60000; i++) { run(() -> nativeExifOrientation(img)); run(() -> nativeDecode(img, true, m)); }\n"
-       "    long grown = rss() - before; System.out.println(\"native memory \" + (grown < 40000 ? \"is steady\" : \"grew \" + grown + \" KiB\"));\n"
-       "  } }\n"))
-
-;; What the caller prints for a 33x25 progressive JPEG. A decode-only build refuses the operations it lacks.
-(def- live-want ((prof str)) -> str
-  (cat "abi=1\n"
-       "exif=6\n"
-       "decode=2475:1656701421\n"
-       "fields=[25, 33, 3, 2, 6, 1]\n"
-       (if (equal prof "0")
-         (cat "probe=IllegalStateException amm_error=7: amm: probe disabled in AMM_PROFILE=0 (decode-only)\n"
-              "meta=IllegalStateException amm_error=7: amm: extract_meta disabled in AMM_PROFILE=0 (decode-only)\n"
-              "region=IllegalStateException amm_error=7: amm: decode_region disabled in AMM_PROFILE=0 (decode-only)\n"
-              "thumb=IllegalStateException amm_error=7: amm: decode_thumbnail disabled in AMM_PROFILE=0 (decode-only)\n"
-              "thumb-ex=IllegalStateException amm_error=7: amm: decode_thumbnail disabled in AMM_PROFILE=0 (decode-only)\n"
-              "fields-ex=[0, 0, 0, 0, 0, 0, 0]\n"
-              "encode=IllegalStateException amm_error=7: amm: encode disabled in AMM_PROFILE=0 (decode-only)\n")
-         (cat "probe=[4, 33, 25, 3, 8, 0, 1, 6]\n"
-              "meta=1284038320\n"
-              "region=48:-1093461120\n"
-              "thumb=144:1061281142\n"
-              "thumb-ex=144:1315450320\n"
-              "fields-ex=[8, 6, 3, 2, 6, 0, 0]\n"
-              "encode=67:869754013\n"))
-       "bad-image=IllegalStateException amm_error=2: media: unsupported image format\n"
-       "null-image=IllegalStateException amm_error=1: amm_jni: invalid input byte array\n"
-       "short-ints=IllegalStateException amm_error=1: amm_jni: outMeta6 must have length >= 6\n"
-       (if (equal prof "0")
-         (cat "bad-size=IllegalStateException amm_error=7: amm: encode disabled in AMM_PROFILE=0 (decode-only)\n")
-         (cat "bad-size=IllegalStateException amm_error=1: amm_jni: invalid encode dimensions, pixel format, or quality\n"))
-       "threads=[2475:1656701421]\n"
-       "shutdown=0\n"
-       "shutdown=0\n"
-       "after=IllegalStateException amm_error=9: amm: runtime is shut down\n"
-       "after=IllegalStateException amm_error=9: amm: runtime is shut down\n"
-       (if (equal prof "0")
-         (cat "after=IllegalStateException amm_error=7: amm: probe disabled in AMM_PROFILE=0 (decode-only)\n")
-         (cat "after=IllegalStateException amm_error=9: amm: runtime is shut down\n"))
-       "pool=IllegalStateException amm_error=9: amm: runtime is shut down\n"
-       "native memory is steady\n"))
-
 ;; Builds the program that makes the failed attach. It is Alien too: its own runtime is mapped before it caps its memory.
 (def- build-attach ((cc str) (wd str) (tgt str)) -> bool (!io !exec)
   (and (step "attach caller" (list "build/alien" "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io" "--target" tgt "--lib-dir" "lib"
                                    "--lib-dir" "tests/media" "--file" "tests/media/jni/attach_driver.aln" "--out-obj" (cat wd "/attach.o")))
        (step "link attach caller" (list cc (cat wd "/attach.o") "-ldl" "-lpthread" "-lm" "-o" (cat wd "/attach")))))
-
-;; What that program prints: the :on-error value of each export, no JNI call and no write, then the states after it.
-(def- attach-want () -> str
-  (cat "started: AbiVersion=1\n"
-       "no memory: AbiVersion=0\n"
-       "no memory: Shutdown=8\n"
-       "no memory: ExifOrientation=0\n"
-       "no memory: Decode=0\n"
-       "no memory: DecodeRegion=0\n"
-       "no memory: DecodeThumbnail=0\n"
-       "no memory: DecodeThumbnailEx=0\n"
-       "no memory: Encode=0\n"
-       "no memory: Probe=0\n"
-       "no memory: ExtractMeta=0\n"
-       "no memory: JNI calls=0, changed words=0\n"
-       "memory back: AbiVersion=1\n"
-       "not shut down: amm_error=2: amm: unsupported image format\n"
-       "Shutdown=0\n"
-       "shut down: amm_error=9: amm: runtime is shut down\n"
-       "loaded again: amm_error=9: amm: runtime is shut down\n"))
-
-;; Runs that program on the library of one profile.
-(def- check-attach ((wd str) (prof str)) -> i64 (!io !exec)
-  (let ((r (sh/exec-timeout 60 nil (list (cat wd "/attach") (cat wd "/live" prof "/libalien_media_jni.so")) "")))
-    (if (and (fx= (at r 0) 0) (equal (at r 1) (attach-want)))
-      (progn (print (cat "[PASS] jni_fault_test failed attach profile=" prof)) 0)
-      (progn (print (cat "[FAIL] jni_fault_test failed attach profile " prof " (rc=" (str (at r 0)) ")\n  want\n" (attach-want) "  got\n" (at r 1) (at r 2))) 1))))
 
 ;; Links the library for one profile as build_aar.aln does, with the bridge beside the unit.
 (def- build-live ((cc str) (wd str) (o Opts) (tgt str) (prof str)) -> bool (!io !fs !fs-ro !exec)
@@ -223,39 +78,6 @@
                                                          "-Wl,--gc-sections" "-Wl,-z,nodelete" (cat "-Wl,--version-script=" d "/map") (cat "-DAMM_PROFILE=" prof) "-DAMM_KEEP_RUNTIME=1"
                                                          "-Iext/media_mobile/core" (cat "-I" d) (cat "-I" wd) "ext/media_mobile/core/amm_core.c" (cat d "/a.o") (cat wd "/leaf.o")
                                                          "-lpthread" "-lm" "-o" so)))))
-
-;; Runs the Java caller under -Xcheck:jni on the library of one profile.
-(def- check-jvm ((wd str) (java str) (prof str)) -> i64 (!io !exec)
-  (let ((r (sh/exec-timeout 120 nil (list java "-Xcheck:jni" "-Xms64m" "-Xmx64m" "-XX:+AlwaysPreTouch" (cat "-Djava.library.path=" wd "/live" prof) "-cp" (cat wd "/classes")
-                                          "dev.alien.media.AlienMedia" "tests/media/fixtures/sof2_prog_dri_33x25.jpg") "")))
-    (if (and (fx= (at r 0) 0) (equal (at r 1) (live-want prof)))
-      (progn (print (cat "[PASS] jni_fault_test live JVM profile=" prof)) 0)
-      (progn (print (cat "[FAIL] jni_fault_test live JVM profile " prof " (rc=" (str (at r 0)) ")\n  want\n" (live-want prof) "  got\n" (at r 1) (at r 2))) 1))))
-
-;; Path of a JDK tool, from JAVA_HOME or PATH, or "".
-(def- jdk-tool ((name str)) -> str (!fs-ro !exec)
-  (let ((p (cat (or (sh/getenv "JAVA_HOME") "") "/bin/" name))) (if (sh/file-p p) p (or (sh/which name) ""))))
-
-;; Leading decimal digits of text from i on, added to acc.
-(def- leading-int ((text str) (i i64) (acc i64)) -> i64
-  (if (or (fx>= i (len text)) (fx< (byte text i) 48) (fx> (byte text i) 57)) acc
-    (leading-int text (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte text i) 48)))))
-
-;; Major version that a java or javac prints as its second word, or 0 when it is missing. JDK 8 has no --version, so it is 0 too.
-(def- jdk-major ((tool str)) -> i64 !exec
-  (let* ((r (if (equal tool "") (list 1 "" "") (sh/exec-cmd (list tool "--version") ""))) (w (s/split-ws (at r 1))))
-    (if (and (fx= (at r 0) 0) (fx> (len w) 1)) (leading-int (nth 1 w) 0 0) 0)))
-
-;; Compiles the Java caller and runs it on both libraries. The caller uses HexFormat and instanceof patterns, which need JDK 17.
-(def- run-jvm ((wd str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((javac (jdk-tool "javac")) (java (jdk-tool "java")) (a (jdk-major javac)) (b (jdk-major java)) (have (if (fx< a b) a b)))
-    (cond
-      ((or (equal javac "") (equal java "")) (print "[SKIP] jni_fault_test live JVM: JDK not found") 0)
-      ((fx< have 17) (print (cat "[SKIP] jni_fault_test live JVM: needs JDK 17 or newer, found " (if (fx= have 0) "an older one" (str have)))) 0)
-      (t (write-file (cat wd "/AlienMedia.java") (java-src))
-         (if (step "javac" (list javac "-d" (cat wd "/classes") (cat wd "/AlienMedia.java")))
-           (fx+ (check-jvm wd java "0") (check-jvm wd java "1"))
-           1)))))
 
 ;; Builds the real library of both profiles on Linux and runs the failed attach, then the Java caller.
 (def- run-live ((cc str) (wd str) (o Opts) (tgt str)) -> i64 (!io !fs !fs-ro !exec)

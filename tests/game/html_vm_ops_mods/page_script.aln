@@ -1,0 +1,80 @@
+;;; tests/game/html_vm_ops_mods/page_script.aln -- Reads a generated page, extracts its module script, strips the imports
+;;; and finds its first preset. Holds the shared assertion of games_html_vm_ops.aln.
+
+(module html_vm_ops_mods.page_script
+  (export chk extract-module-script extract-first-preset load-page-body)
+  (import str :as s)
+
+  ;; Fail loudly when an HTML VM assertion fails.
+  (def chk ((ok bool) (msg str)) -> bool
+    (if ok t (error (cat "FAIL: html-vm: " msg))))
+
+  ;; Extract inner body of the first <script type="module">...</script> tag.
+  (def extract-module-script ((html str) (label str)) -> str
+    (let* ((open "<script type=\"module\">")
+           (p0 (string-find html open 0))
+           (_ (chk (fx>= p0 0) (cat label ": missing <script type=\"module\">")))
+           (start (fx+ p0 (len open)))
+           (p1 (string-find html "</script>" start))
+           (_ (chk (fx>= p1 0) (cat label ": missing </script>"))))
+      (sub html start p1)))
+
+  ;; Skip ASCII spaces/tabs forward from pos.
+  (def- skip-sp ((src str) (pos i64) (n i64)) -> i64
+    (if (and (fx< pos n) (or (fx= (byte src pos) 32) (fx= (byte src pos) 9)))
+      (skip-sp src (fx+ pos 1) n) pos))
+
+  ;; Find end of an import statement line (handling multi-line `import { ... } from '...';`).
+  (def- skip-import-stmt ((src str) (pos i64) (n i64)) -> i64
+    (let ((nl (string-find src "\n" pos)))
+      (if (fx< nl 0) n
+        (let ((line (sub src pos nl)))
+          (if (or (s/contains line " from '") (s/contains line " from \""))
+            (fx+ nl 1)
+            (skip-import-stmt src (fx+ nl 1) n))))))
+
+  ;; Strip ES module `import ... from '...';` statements from script body in O(N) via strbuf.
+  (def- strip-imports-loop ((src str) (pos i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= pos n) (strbuf-to-str sb)
+      (let* ((i0 (skip-sp src pos n))
+             (is-imp (and (fx<= (fx+ i0 7) n)
+                          (equal (sub src i0 (fx+ i0 6)) "import")
+                          (or (fx= (byte src (fx+ i0 6)) 32) (fx= (byte src (fx+ i0 6)) 9)
+                              (fx= (byte src (fx+ i0 6)) 123) (fx= (byte src (fx+ i0 6)) 42)))))
+        (if is-imp
+          (strip-imports-loop src (skip-import-stmt src i0 n) n sb)
+          (let ((nl (string-find src "\n" pos)))
+            (if (fx< nl 0)
+              (strbuf-to-str (strbuf-push-str! sb (sub src pos n)))
+              (strip-imports-loop src (fx+ nl 1) n (strbuf-push-str! sb (sub src pos (fx+ nl 1))))))))))
+
+  ;; Extract first preset identifier after `const PRESETS = {` in HTML script.
+  (def- scan-ident ((src str) (pos i64) (n i64)) -> i64
+    (if (fx>= pos n) pos
+      (let ((c (byte src pos)))
+        (if (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95))
+          (scan-ident src (fx+ pos 1) n) pos))))
+
+  (def extract-first-preset ((html str) (label str)) -> str
+    (let* ((pat "const PRESETS = {")
+           (p0 (string-find html pat 0))
+           (_ (chk (fx>= p0 0) (cat label ": missing const PRESETS")))
+           (i0 (fx+ p0 (len pat)))
+           (n (len html))
+           (i1 (skip-ws html i0 n))
+           (i2 (scan-ident html i1 n)))
+      (chk (fx> i2 i1) (cat label ": empty PRESETS key"))
+      (sub html i1 i2)))
+
+  (def- skip-ws ((src str) (pos i64) (n i64)) -> i64
+    (if (and (fx< pos n)
+             (or (fx= (byte src pos) 32) (fx= (byte src pos) 9)
+                 (fx= (byte src pos) 10) (fx= (byte src pos) 13)))
+      (skip-ws src (fx+ pos 1) n) pos))
+
+  ;; Read, extract, strip imports for an HTML page.
+  (def load-page-body ((path str) (label str)) -> (pair str str) !fs-ro
+    (let* ((html (read-file path))
+           (raw (extract-module-script html label))
+           (body (strip-imports-loop raw 0 (len raw) (strbuf-new (len raw)))))
+      (cons html body))))

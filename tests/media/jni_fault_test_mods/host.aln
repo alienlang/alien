@@ -1,0 +1,17 @@
+;;; tests/media/jni_fault_test_mods/host.aln -- Host target name and build step runner for jni_fault_test.aln.
+
+(module jni_fault_test_mods.host
+  (export host-target step)
+  (import sh :as sh)
+  (import str :as s)
+
+  ;; Alien target name of this host, or "" when unsupported.
+  (def host-target () -> str !exec
+    (let ((u (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1))))
+      (cond ((equal u "Linux x86_64") "x86-64-linux") ((equal u "Linux aarch64") "aarch64-linux")
+            ((equal u "Darwin arm64") "aarch64-apple-darwin") (t ""))))
+
+  ;; Runs a build step; prints its output and returns false on failure.
+  (def step ((what str) (argv (list str))) -> bool (!io !exec)
+    (let ((r (sh/exec-cmd argv "")))
+      (or (fx= (at r 0) 0) (progn (print (cat "[FAIL] jni_fault_test " what ":\n" (at r 1) (at r 2))) nil)))))

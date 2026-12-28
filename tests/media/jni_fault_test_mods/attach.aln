@@ -1,0 +1,32 @@
+;;; tests/media/jni_fault_test_mods/attach.aln -- Runs the failed attach of jni_fault_test.aln and compares its output.
+
+(module jni_fault_test_mods.attach
+  (export check-attach)
+  (import sh :as sh)
+
+  ;; What that program prints: the :on-error value of each export, no JNI call and no write, then the states after it.
+  (def- attach-want () -> str
+    (cat "started: AbiVersion=1\n"
+         "no memory: AbiVersion=0\n"
+         "no memory: Shutdown=8\n"
+         "no memory: ExifOrientation=0\n"
+         "no memory: Decode=0\n"
+         "no memory: DecodeRegion=0\n"
+         "no memory: DecodeThumbnail=0\n"
+         "no memory: DecodeThumbnailEx=0\n"
+         "no memory: Encode=0\n"
+         "no memory: Probe=0\n"
+         "no memory: ExtractMeta=0\n"
+         "no memory: JNI calls=0, changed words=0\n"
+         "memory back: AbiVersion=1\n"
+         "not shut down: amm_error=2: amm: unsupported image format\n"
+         "Shutdown=0\n"
+         "shut down: amm_error=9: amm: runtime is shut down\n"
+         "loaded again: amm_error=9: amm: runtime is shut down\n"))
+
+  ;; Runs that program on the library of one profile.
+  (def check-attach ((wd str) (prof str)) -> i64 (!io !exec)
+    (let ((r (sh/exec-timeout 60 nil (list (cat wd "/attach") (cat wd "/live" prof "/libalien_media_jni.so")) "")))
+      (if (and (fx= (at r 0) 0) (equal (at r 1) (attach-want)))
+        (progn (print (cat "[PASS] jni_fault_test failed attach profile=" prof)) 0)
+        (progn (print (cat "[FAIL] jni_fault_test failed attach profile " prof " (rc=" (str (at r 0)) ")\n  want\n" (attach-want) "  got\n" (at r 1) (at r 2))) 1)))))
