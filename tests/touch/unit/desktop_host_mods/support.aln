@@ -1,0 +1,85 @@
+;;; tests/touch/unit/desktop_host_mods/support.aln -- Counter fixture and wire builders shared by test_desktop_host.aln.
+
+(module desktop_host_mods.support
+  (import touch.proto_ids :as p)
+  (import touch.ui :as ui)
+  (import touch.codec :as cod)
+  (import touch.layout :as lay)
+  (import touch.app :as app)
+  (import touch.desktop_host :as dh)
+  (import result :as res)
+  (export need CounterState make-counterstate counterstate-count counter-init counter-spec must-init enc-bp
+          mk-ammq-raw rd-i32-le)
+
+  ;; Fail immediately with a descriptive message when condition ok is false.
+  (def need ((ok bool) (msg str)) -> i64
+    (if ok 0 (progn (error (cat "[FAIL] desktop_host: " msg)) 1)))
+
+  ;; Counter application state for live AM_PROFILE_UI_V1 4-phase turns.
+  (struct CounterState (count i64))
+
+  ;; Initialize counter state at 0.
+  (def counter-init () -> CounterState (make-counterstate 0))
+
+  ;; Increment counter on tap and emit a HAPTIC effect to exercise Phase 2/3/4 FIFO staging.
+  (def- counter-update ((st CounterState) (ev cod/AmevRecord))
+       -> (res/Result (pair CounterState (list ui/Effect)) i64)
+    (if (= (cod/amevrecord-kind ev) (p/AM-EV-TAP))
+      (res/Ok (cons (make-counterstate (fx+ (counterstate-count st) 1))
+                    (list (ui/make-effect 0 (p/AM-EFF-HAPTIC) "tick"))))
+      (res/Ok (cons st nil))))
+
+  ;; Render a VSTACK root with label text and tappable button.
+  (def- counter-view ((st CounterState)) -> ui/ViewTree
+    (let* ((root-st (ui/style-with-size (ui/default-style) 5120 3200))
+           (lbl (ui/v-text 10 (ui/style-with-size (ui/default-style) 2400 400)
+                           (cat "Count: " (str (counterstate-count st)))))
+           (btn (ui/v-button 11 (ui/style-with-size (ui/default-style) 1600 480) "Tap" 101)))
+      (ui/make-view-tree (res/Some (ui/v-vstack 1 root-st (list lbl btn))) nil)))
+
+  ;; Build counter AppSpec for live AM_PROFILE_UI_V1 execution.
+  (def counter-spec () -> (app/AppSpec CounterState)
+    (app/make-appspec counter-init counter-update counter-view (res/None) lay/default-measure-text))
+
+  ;; Unwrap a DesktopHost init Result or fail test.
+  (def (must-init c) ((spec (app/AppSpec CounterState)) (cb (dh/DesktopCallbacks CounterState c))
+                       (ctx c) (msg str)) -> (dh/DesktopHost CounterState c)
+    (match (dh/desktop-host-init (fxor (p/AM-CAP-TIMER)
+                                       (fxor (p/AM-CAP-LOG)
+                                             (fxor (p/AM-CAP-HAPTIC) (p/AM-CAP-NATIVE))))
+                                 spec cb ctx)
+      ((res/Err e) (error (cat "[FAIL] desktop_host: " msg " err=" (str e))))
+      ((res/Ok h) h)))
+
+  ;; Encode an AmbpPacket under AM_PROFILE_UI_V1 or fail test.
+  (def enc-bp ((flags i64) (vep i64) (fseq i64) (ops (list cod/BpOp))) -> str
+    (match (cod/encode-ambp-profile (p/AM-PROFILE-UI-V1) (cod/make-ambppacket flags vep fseq ops))
+      ((res/Err e) (error (cat "[FAIL] encode-ambp err=" (str e))))
+      ((res/Ok bs) bs)))
+
+  ;; Build a raw 24-byte AMMQ header + optional single 20-byte record for wire hardening tests.
+  (def mk-ammq-raw ((magic i64) (ver i64) (tok-lo i64) (tok-hi i64) (gen i64) (cnt i64)
+                     (rid i64) (fid i64) (fw i64) (fs i64) (mw i64) (ml i64)
+                     (slen i64) (real-len i64)) -> str
+    (let* ((u16 (lambda ((v i64)) (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255)))))
+           (hdr (bytes-concat (list (bytes-u32 (cod/u32-bits magic))
+                                    (u16 ver) (u16 1)
+                                    (bytes-u32 (cod/u32-bits tok-lo))
+                                    (bytes-u32 (cod/u32-bits tok-hi))
+                                    (bytes-u32 (cod/u32-bits gen))
+                                    (bytes-u32 (cod/u32-bits cnt))))))
+      (if (and (> cnt 0) (<= cnt 2))
+        (let ((body (bytes-concat (list (bytes-u32 (cod/u32-bits rid))
+                                        (u16 fid) (u16 fw)
+                                        (bytes-u32 (cod/u32-bits fs))
+                                        (bytes-u32 (cod/u32-bits mw))
+                                        (u16 ml) (u16 slen)
+                                        (sub "abcdefghijklmnopqrstuvwxyz" 0 real-len)))))
+          (cat hdr body))
+        hdr)))
+
+  ;; Read signed little-endian i32 at offset off in byte string s.
+  (def rd-i32-le ((s str) (off i64)) -> i64
+    (let ((u (bytes-u32-at s off)))
+      (if (>= u 2147483648) (fx- u 4294967296) u)))
+)

@@ -1,0 +1,110 @@
+;;; tests/touch/c11/ios_smoke_mods/apps.aln -- Counter and pulse_feed AMBC app checks for test_ios_smoke.aln.
+
+(module ios_smoke_mods.apps
+  (import ios_smoke_mods.support)
+  (export test-counter test-pulse)
+
+  ;; Direct C-ABI imports used by this module; Alien does not export extern declarations, so each module
+  ;; repeats the ones it calls, with the original signatures unchanged.
+  (extern-c c-mock-find "am_mock_uikit_find" ((m c-ptr) (nid u32)) -> c-ptr)
+  (extern-c c-host-destroy "am_ios_host_destroy" ((h c-ptr)) -> void)
+  (extern-c c-host-tap "am_ios_host_send_tap"
+            ((h c-ptr) (nid u32) (hid u32) (ep u32) (ts u32)) -> i32)
+  (extern-c c-host-scroll "am_ios_host_send_scroll"
+            ((h c-ptr) (nid u32) (hid u32) (ep u32) (gen u32) (seq u32)
+             (y i64) (vh i32) (vel i32) (ts u32)) -> i32)
+  (extern-c c-host-read-eff "am_ios_host_read_effects" ((h c-ptr) (ob c-ptr) (ol c-ptr)) -> i32)
+  (extern-c c-host-ack-eff "am_ios_host_ack_effects" ((h c-ptr)) -> i32)
+
+  ;; ---- Test 1: counter.ambc ----
+  ;; Exercise 12 counter taps and verify label text after each step.
+  (def- counter-tap-loop ((h int) (m int) (label i64) (button i64) (i i64)) -> str !ffi
+    (if (fx> i 12)
+      ""
+      (let* ((l (c-mock-find m label))
+             (b (c-mock-find m button))
+             (want (cat "Count: " (str i))))
+        (cond
+          ((not (view-text-eq? l want)) "counter label")
+          ((and (fx< i 12)
+                (or (= b 0)
+                    (not (fx= (c-host-tap h button (fx-of (c-view-i64 b 11)) (fx-of (c-view-i64 b 12)) i) 0))))
+           "counter tap")
+          (t (counter-tap-loop h m label button (fx+ i 1)))))))
+
+  ;; Verify counter.ambc mount, 12 taps, stale-event rejection, and effects API.
+  (def test-counter ((m int) (path str)) -> str (!io !fs !fs-ro !ffi)
+    (let ((h (boot-ambc m path 0 0)))
+      (if (= h 0)
+        "boot counter AMBC"
+        (let* ((r (c-mock-find m (c-mock-u32 m 0)))
+               (e1 (chk (and (not (= r 0)) (= (c-view-i64 r 1) 1) (= (c-view-i64 r 2) 2))
+                        "counter tree"))
+               (err (if (not (equal e1 ""))
+                      e1
+                      (let* ((label (c-view-child r 0))
+                             (button (c-view-child r 1))
+                             (e2 (counter-tap-loop h m label button 0)))
+                        (if (not (equal e2 ""))
+                          e2
+                          (let ((efp (xalloc 8))
+                                (elp (xalloc 4)))
+                            (if (or (= efp 0) (= elp 0))
+                              (progn (xfree elp) (xfree efp) "counter eff alloc")
+                              (let ((ok (and (fx= (c-host-tap h button 1 0 0) -102)
+                                             (fx= (c-host-read-eff h efp elp) 0)
+                                             (fx= (c-host-ack-eff h) 0))))
+                                (xfree elp)
+                                (xfree efp)
+                                (chk ok "stale+effects")))))))))
+          (c-host-destroy h)
+          (if (equal err "")
+            (print "[PASS] counter.ambc: mount, 12 taps, stale-event rejection, effects API")
+            nil)
+          err))))
+
+  ;; ---- Test 2: pulse_feed.ambc ----
+  ;; Verify projected y_q4 frames for all child rows in a LazyList window.
+  (def- pulse-row-loop ((m int) (v int) (k i64) (cnt i64)) -> str !ffi
+    (if (fx>= k cnt)
+      ""
+      (let* ((row (c-mock-find m (c-view-child v k)))
+             (want (to-i32 (+ (- (c-view-i64 v 20) (c-view-i64 v 19))
+                              (* k (c-view-i64 v 17))))))
+        (if (and (not (= row 0)) (= (c-view-i64 row 4) want))
+          (pulse-row-loop m v (fx+ k 1) cnt)
+          "pulse projected frame"))))
+
+  ;; Drive 120 committed scroll frames across the 10,000-row LazyList.
+  (def- pulse-scroll-loop ((h int) (m int) (i i64)) -> str !ffi
+    (if (fx> i 120)
+      ""
+      (let ((v (c-mock-find m (c-mock-u32 m 0))))
+        (if (not (and (not (= v 0)) (= (c-view-i64 v 1) 9) (= (c-view-i64 v 13) 10000)))
+          "pulse list"
+          (let* ((y (fx-of (/ (* i (- (c-view-i64 v 18) (c-view-i64 v 6))) 120)))
+                 (rc (c-host-scroll h (fx-of (c-view-i64 v 0)) (c-view-handler v 6)
+                                    (c-view-handler-ep v 6) (fx-of (c-view-i64 v 16))
+                                    i y (fx-of (c-view-i64 v 6)) 512 i)))
+            (if (not (fx= rc 0))
+              "pulse scroll"
+              (let ((v2 (c-mock-find m (c-mock-u32 m 0))))
+                (if (not (and (not (= v2 0))
+                              (> (c-view-i64 v2 15) (c-view-i64 v2 14))
+                              (= (c-view-i64 v2 2) (- (c-view-i64 v2 15) (c-view-i64 v2 14)))))
+                  "pulse window rows"
+                  (let ((er (pulse-row-loop m v2 0 (fx-of (c-view-i64 v2 2)))))
+                    (if (equal er "") (pulse-scroll-loop h m (fx+ i 1)) er))))))))))
+
+  ;; Verify pulse_feed.ambc 10,000 rows and 120 committed scroll frames.
+  (def test-pulse ((m int) (path str)) -> str (!io !fs !fs-ro !ffi)
+    (let ((h (boot-ambc m path 0 0)))
+      (if (= h 0)
+        "boot pulse AMBC"
+        (let ((err (pulse-scroll-loop h m 1)))
+          (c-host-destroy h)
+          (if (equal err "")
+            (print "[PASS] pulse_feed.ambc: 10,000 rows and 120 committed scroll frames")
+            nil)
+          err))))
+)

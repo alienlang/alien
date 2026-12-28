@@ -1,0 +1,176 @@
+;;; tests/touch/c11/ios_smoke_mods/indexed.aln -- Sparse IDs, copy-on-write rollback and committed callback reads for test_ios_smoke.aln.
+
+(module ios_smoke_mods.indexed
+  (import ios_smoke_mods.support)
+  (export test-indexed-delta)
+
+  ;; Direct C-ABI imports used by this module; Alien does not export extern declarations, so each module
+  ;; repeats the ones it calls, with the original signatures unchanged.
+  (extern-c c-mock-init "am_mock_uikit_init" ((m c-ptr)) -> void)
+  (extern-c c-mock-find "am_mock_uikit_find" ((m c-ptr) (nid u32)) -> c-ptr)
+  (extern-c c-host-destroy "am_ios_host_destroy" ((h c-ptr)) -> void)
+  (extern-c c-host-live "am_ios_host_live_count" ((h c-ptr)) -> u32)
+  (extern-c c-host-fseq "am_ios_host_frame_seq" ((h c-ptr)) -> u32)
+  (extern-c c-host-root "am_ios_host_root_id" ((h c-ptr)) -> u32)
+  (extern-c c-pw-begin "am_pw_begin" ((w c-ptr) (b c-ptr) (cap u32) (co bool)) -> void)
+  (extern-c c-pw-set-root "am_pw_set_root" ((w c-ptr) (id u32)) -> void)
+  (extern-c c-pw-remove-child "am_pw_remove_child" ((w c-ptr) (p u32) (c u32)) -> void)
+  (extern-c c-pw-move-child "am_pw_move_child" ((w c-ptr) (p u32) (c u32) (idx u32)) -> void)
+  (extern-c c-pw-insert-child "am_pw_insert_child" ((w c-ptr) (p u32) (c u32) (idx u32)) -> void)
+  (extern-c c-pw-frame "am_pw_frame" ((w c-ptr) (id u32) (x i32) (y i32) (wq i32) (hq i32)) -> void)
+
+  ;; ---- Test 6: sparse IDs, COW rollback, identity reuse, committed callback reads ----
+  ;; Compute sparse node ID matching UINT32_MAX - i * 1048573U.
+  (def- sparse-id ((i i64)) -> i64 (fx- 4294967295 (fx* i 1048573)))
+
+  ;; Pass 2 set_frame observer verifying reentrant host queries see the committed shadow tree.
+  (def observe-frame-cb ((ctx int) (id i64) (x i64) (y i64) (w i64) (ht i64)) -> i64 (!io !ffi)
+    (let* ((host (c-mock-reent-host ctx))
+           (ok (and (not (= host 0))
+                    (fx= (c-host-live host) 49)
+                    (fx= (c-host-fseq host) 1)
+                    (fx= (c-host-root host) (sparse-id 0))))
+           (prev (ffi-state-get))
+           (cnt (if (fixnump prev) prev 0)))
+      (if (not ok)
+        (progn
+          (ffi-state-set -1)
+          (print-err "iOS smoke: Pass 2 sees committed shadow")
+          -101)
+        (progn
+          (ffi-state-set (if (fx>= cnt 0) (fx+ cnt 1) -1))
+          (c-mock-orig-frame ctx id x y w ht)))))
+
+  ;; Create 48 sparse child nodes (1 = TEXT_FIELD, 2..48 = TEXT) under parent.
+  (def- emit-sparse-kids ((w int) (parent i64) (i i64)) -> i64 !ffi
+    (if (fx> i 48)
+      0
+      (let ((nid (sparse-id i)))
+        (c-pw-create w nid (if (fx= i 1) 6 4))
+        (c-pw-insert-child w parent nid (fx- i 1))
+        (emit-sparse-kids w parent (fx+ i 1)))))
+
+  ;; Emit frames on sparse nodes 2..16 before failing duplicate FIELD_ID rollback.
+  (def- emit-sparse-frames ((w int) (i i64)) -> i64 !ffi
+    (if (fx>= i 17)
+      0
+      (progn (c-pw-frame w (sparse-id i) 0 0 100 100) (emit-sparse-frames w (fx+ i 1)))))
+
+  ;; Verify remaining indexed-delta transitions: child-to-root, Pass 2 reset, barred-until-reset, recovery.
+  (def- test-indexed-delta-tail ((m int) (h int) (w int) (p int) (parent i64)) -> str !ffi
+    (c-pw-begin w p 4096 nil)
+    (c-pw-create w (sparse-id 50) 0)
+    (c-pw-insert-child w parent (sparse-id 50) 0)
+    (c-pw-remove-child w parent (sparse-id 50))
+    (c-pw-set-root w (sparse-id 50))
+    (let* ((b1 (c-mock-u32 m 1))
+           (r4 (finish-apply h w p 0 1 3 1))
+           (ok4 (and (fx= (car r4) -1) (fx= (c-mock-u32 m 1) b1) (fx= (cdr r4) 0))))
+      (if (not ok4)
+        "child-to-root"
+        (progn
+          (c-pw-begin w p 4096 nil)
+          (if (not (fx= (pw-set-str! w (sparse-id 48) 100 "ok") 0))
+            "indexed tail str alloc"
+            (progn
+              (c-pw-move-child w parent (sparse-id 48) 0)
+              (c-mock-set-fail m (fx+ b1 2))
+              (let* ((r5 (finish-apply h w p 0 1 3 1))
+                     (ok5 (and (fx= (car r5) -101) (not (fx= (cdr r5) 0))
+                               (fx= (c-mock-u32 m 2) 0) (fx= (c-host-live h) 0)
+                               (fx= (c-host-fseq h) 2)))
+                     (b2 (c-mock-u32 m 1))
+                     (_p6 (c-pw-begin w p 4096 nil))
+                     (r6 (finish-apply h w p 0 1 3 1))
+                     (ok6 (and (fx= (car r6) -1) (fx= (c-mock-u32 m 1) b2)))
+                     (_p7 (progn (c-pw-begin w p 4096 nil) (c-pw-create w parent 0)
+                                 (c-pw-set-root w parent)))
+                     (r7 (finish-apply h w p 1 2 1 1)))
+                (cond
+                  ((not ok5) "inc Pass 2 reset")
+                  ((not ok6) "barred until reset")
+                  ((not (and (fx= (car r7) 0) (fx= (c-host-live h) 1))) "recovery")
+                  (t "")))))))))
+
+  ;; Execute indexed-delta patch sequence with live Pass 2 shadow observer callback.
+  (def- test-indexed-delta-body ((m int) (h int) (w int) (p int)) -> str !ffi
+    (let ((parent (sparse-id 0))
+          (old-f (sparse-id 1))
+          (new-f (sparse-id 49)))
+      (c-pw-begin w p 4096 nil)
+      (c-pw-create w parent 0)
+      (c-pw-set-root w parent)
+      (emit-sparse-kids w parent 1)
+      (c-pw-set-i32 w old-f 16 12345)
+      (let* ((r1 (finish-apply h w p 1 1 1 1))
+             (before (c-mock-u32 m 1)))
+        (if (not (and (fx= (car r1) 0) (fx= (c-host-live h) 49)))
+          "indexed reset"
+          (progn
+            (c-pw-begin w p 4096 nil)
+            (emit-sparse-frames w 2)
+            (pw-rm-destroy! w parent (sparse-id 17))
+            (c-pw-create w new-f 6)
+            (c-pw-set-i32 w new-f 16 12345)
+            (let ((r2 (finish-apply h w p 0 1 2 1)))
+              (if (not (and (fx= (car r2) -13) (fx= (cdr r2) 0)
+                            (fx= (c-mock-u32 m 1) before) (fx= (c-host-live h) 49)))
+                "dup field rollback"
+                (progn
+                  (c-pw-begin w p 4096 nil)
+                  (c-pw-create w new-f 6)
+                  (c-pw-set-i32 w new-f 16 12345)
+                  (c-pw-set-i32 w new-f 13 1)
+                  (let* ((e-s1 (pw-set-str! w new-f 100 "first"))
+                         (e-s2 (if (fx= e-s1 0) (pw-set-str! w new-f 100 "final") e-s1)))
+                    (if (not (fx= e-s2 0))
+                      "reuse str alloc"
+                      (progn
+                        (pw-rm-destroy! w parent old-f)
+                        (pw-rm-destroy! w parent (sparse-id 17))
+                        (c-pw-insert-child w parent new-f 0)
+                        (c-pw-frame w (sparse-id 48) 7 9 100 100)
+                        (let* ((r3 (finish-apply h w p 0 1 2 1))
+                               (obs (ffi-state-get))
+                               (obs-n (if (fixnump obs) obs 0))
+                               (fv (c-mock-find m new-f)))
+                          (cond
+                            ((not (and (fx= (car r3) 0) (fx= (cdr r3) 0)
+                                       (fx= (c-host-live h) 48) (= (c-mock-find m old-f) 0)
+                                       (fx>= obs-n 1)))
+                             "reuse+compact")
+                            ((not (and (not (= fv 0)) (view-text-eq? fv "final")
+                                       (fx= (c-view-prop fv 13) 1)
+                                       (fx= (c-mock-u32 m 1) (fx+ before 10))))
+                             "final TEXT/REV")
+                            (t (test-indexed-delta-tail m h w p parent)))))))))))))))
+
+  ;; Run sparse-ID, COW rollback, identity reuse, and committed-callback observation test.
+  (def test-indexed-delta ((m int)) -> str (!io !ffi)
+    (let ((p (xalloc 4096))
+          (w (xalloc (c-pw-sizeof))))
+      (if (or (= p 0) (= w 0))
+        (progn (xfree w) (xfree p) "indexed alloc")
+        (progn
+          (c-mock-init m)
+          (ffi-state-set 0)
+          (let ((h (c-host-create-frame-cb m
+                     (ffi-callback observe-frame-cb
+                       ((ctx c-ptr) (id u32) (x i32) (y i32) (w i32) (ht i32)) -> i32))))
+            (if (= h 0)
+              (progn (xfree w) (xfree p) "indexed host")
+              (progn
+                (c-mock-set-reent m h nil)
+                (let* ((e1 (test-indexed-delta-body m h w p))
+                       (obs (ffi-state-get))
+                       (err (if (not (equal e1 ""))
+                              e1
+                              (chk (and (fixnump obs) (fx>= obs 1)) "observe_frame invoked"))))
+                  (c-host-destroy h)
+                  (xfree w)
+                  (xfree p)
+                  (if (equal err "")
+                    (print "[PASS] sparse IDs, COW rollback, identity reuse, committed callback reads")
+                    nil)
+                  err))))))))
+)

@@ -1,0 +1,195 @@
+;;; tests/touch/unit/wave2a_mods/fe_bc.aln -- Frontend and AMBC checks, with the Wave 22B audit fixes, for test_wave2a_fe_bc.aln.
+
+(module wave2a_mods.fe_bc
+  (import touch.fe :as fe)
+  (import touch.fe_emit :as fem)
+  (import wave2a_mods.support)
+  (import wave2a_mods.r15)
+  (import wave2a_mods.plf)
+  (export test-fe-bc)
+
+  ;; Run all frontend positive/negative checks and live C AMBC verifier + VM execution checks.
+  (def test-fe-bc ((dir str)) -> i64 (!io !fs !exec)
+    (let* ((fails 0)
+           ;; Negative fail-closed profile rejections.
+           (fails (+ fails (check-reject "lambda"
+                             "(def init () (lambda (x) x)) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
+           (fails (+ fails (check-reject "fn-closure"
+                             "(def init () (fn (x) x)) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
+           (fails (+ fails (check-reject "float-lit"
+                             "(def init () 3.14) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
+           (fails (+ fails (check-reject "float-op"
+                             "(def init () (f64+ 1 2)) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
+           (fails (+ fails (check-reject "unordered-map"
+                             "(def init () (make-map)) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
+           (fails (+ fails (check-reject "io-effect-tag"
+                             "(def init () -> i64 !io 0) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
+           (fails (+ fails (check-reject "print-effect"
+                             "(def init () (progn (print \"hi\") 0)) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
+           (fails (+ fails (check-reject "defmacro"
+                             "(defmacro m (x) x) (def init () 0) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
+           (fails (+ fails (check-reject "missing-view"
+                             "(def init () 0) (def update (s e) (cons s nil))")))
+           (fails (+ fails (check-reject "bad-arity-init"
+                             "(def init (x) x) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
+           (fails (+ fails (check-reject "bad-arity-render-row"
+                             "(def init () 0) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style))) (def render-row (s i) (v-spacer 1 (default-style)))")))
+           (fails (+ fails (check-reject "non-serializable-state-vnode"
+                             "(struct State (v VNode)) (def init () -> State (make-State (v-spacer 1 (default-style)))) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
+           (fails (+ fails (check-reject "int-overflow-i-mob"
+                             "(def init () 288230376151711744) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
+           ;; Wave 18D: unannotated init MEIf must unify both branches (mismatched VNode else branch fails closed).
+           (fails (+ fails (check-reject "init-if-branch-mismatch-schema"
+                             "(struct MySt (x i64)) (def init () (if t (make-MySt 1) (v-spacer 1 (default-style)))) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
+           (r-if-ok (fe/fe-compile
+                      "(struct MySt (x i64)) (def init () (if t (make-MySt 1) (make-MySt 2))) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))"))
+           (fails (+ fails (check "init-if-branch-match-ok" (fe/fe-ok? r-if-ok))))
+           ;; Positive frontend + native Alien emission + schema hash check.
+           (fe-ctr (fe/fe-compile (src-counter)))
+           (fails (+ fails (check "fe-counter-ok" (fe/fe-ok? fe-ctr))))
+           (fails (+ fails (check "fe-schema-hex-16" (= (len (fe/fe-schema-hash-hex (fe/fe-ok-mir fe-ctr))) 16))))
+           (fails (+ fails (check "fe-emit-native-nonempty" (> (len (fem/fe-emit-native-alien (fe/fe-ok-mir fe-ctr))) 20))))
+           ;; Emit all 6 AMBC v1 modules to scratch dir.
+           (fails (+ fails (emit-to-file "counter" (src-counter) (cat dir "/app_counter.ambc"))))
+           (fails (+ fails (emit-to-file "nul_str" (src-nul-str) (cat dir "/app_nul_str.ambc"))))
+           (fails (+ fails (emit-to-file "lazylist" (src-lazylist) (cat dir "/app_lazylist.ambc"))))
+           (fails (+ fails (emit-to-file "migrate" (src-migrate) (cat dir "/app_migrate.ambc"))))
+           (fails (+ fails (emit-to-file "fib" (src-fib) (cat dir "/app_fib.ambc"))))
+           (fails (+ fails (emit-to-file "inftail" (src-inftail) (cat dir "/app_inftail.ambc"))))
+           ;; Compile and run C verifier + VM execution driver.
+           (c-path (cat dir "/verify_bc.c"))
+           (bin-path (cat dir "/verify_bc"))
+           (core-o (cat dir "/am_core_leaf_s.o"))
+           (aot-o (cat dir "/am_core_aot_leaf_s.o"))
+           (rl-o (cat dir "/am_core_reload_leaf_s.o"))
+           (lay-o (cat dir "/am_layout_leaf_s.o"))
+           (delta-o (cat dir "/am_reload_leaf_s.o"))
+           (vm-o (cat dir "/am_vm_leaf_s.o"))
+           (os (car (cdr (sys-exec (list "uname" "-s") ""))))
+           (m (car (cdr (sys-exec (list "uname" "-m") ""))))
+           (tgt (cond ((>= (string-find os "Darwin" 0) 0) "aarch64-apple-darwin")
+                      ((or (>= (string-find m "aarch64" 0) 0) (>= (string-find m "arm64" 0) 0)) "aarch64-linux")
+                      (t "x86-64-linux")))
+           (lf-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                   "--file" "lib/touch/am_core_leaf_s.aln" "--out-obj" core-o) ""))
+           (af-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                   "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" aot-o) ""))
+           (rf-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                   "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o) ""))
+           (rec-o (cat dir "/am_reconcile_leaf_s.o"))
+           (rec (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                "--file" "ext/touch/core/am_reconcile_leaf_s.aln" "--out-obj" rec-o) ""))
+           (yf-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2"
+                                   "--verify-ir" "--file" "ext/touch/core/am_layout_leaf_s.aln" "--out-obj" lay-o) ""))
+           (df-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
+                                   "--file" "ext/touch/core/am_reload_leaf_s.aln" "--out-obj" delta-o) ""))
+           (vf-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                   "--file" "ext/touch/core/am_vm_leaf_s.aln" "--out-obj" vm-o) ""))
+           (codec-o (cat dir "/am_codec_leaf_s.o"))
+           (cf-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
+                                   "--file" "ext/touch/core/am_codec_leaf_s.aln" "--out-obj" codec-o) ""))
+           (fails (+ fails (check "c-driver-core-leaf-compile"
+                                  (and (= (car lf-res) 0) (= (car af-res) 0) (= (car rf-res) 0)
+                                       (= (car yf-res) 0) (= (car df-res) 0) (= (car rec) 0) (= (car cf-res) 0)))))
+           (fails (+ fails (check "c-driver-vm-leaf-compile" (= (car vf-res) 0))))
+           (_ (write-file c-path (c-driver-src)))
+           (cc-res (sys-exec (list "cc" "-std=c11" "-Wall" "-Wextra" "-Werror"
+                                   "-Iext/touch/core"
+                                   c-path
+                                   "ext/touch/core/am_codec.c"
+                                   "ext/touch/core/am_layout.c"
+                                   "ext/touch/core/am_reconcile.c"
+                                   "ext/touch/core/am_reload.c"
+                                   "ext/touch/core/am_runtime.c"
+                                   "ext/touch/core/am_vm.c"
+                                   core-o
+                                   aot-o
+                                   rl-o
+                                   lay-o rec-o delta-o
+                                   codec-o
+                                   vm-o
+                                   "-o" bin-path)
+                             ""))
+           (fails (+ fails (check "c-driver-compile" (= (car cc-res) 0))))
+           (run-res (if (= (car cc-res) 0)
+                      (sys-exec (list bin-path dir) "")
+                      (cons 1 "skip")))
+           (fails (+ fails (check "c-driver-run" (= (car run-res) 0))))
+           ;; Wave 19D: duplicate/non-final case defaults & colliding struct accessors fail closed.
+           (bad-dup-def (fe/fe-compile "(struct State (n i64))\n(def init () -> State (make-State (case 0 (else 1) (else 2))))\n(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n"))
+           (bad-mid-def (fe/fe-compile "(struct State (n i64))\n(def init () -> State (make-State (case 9 (else 1) (9 2))))\n(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n"))
+           (bad-acc-col (fe/fe-compile "(struct foo (bar-baz i64) (other i64))\n(struct foo-bar (pad i64) (baz i64))\n(struct State (n i64))\n(def init () -> State (make-State 0))\n(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n"))
+           (bad-pred-col (fe/fe-compile "(struct a-b (x i64))\n(struct a (b-p i64))\n(struct State (n i64))\n(def init () -> State (make-State 0))\n(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n"))
+           (bad-case-col (fe/fe-compile "(struct Foo (a i64))\n(struct foo (b i64))\n(struct State (n i64))\n(def init () -> State (make-State 0))\n(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n"))
+           (bad-ctor-col (fe/fe-compile "(struct make (foo i64))\n(struct foo (x i64))\n(struct State (n i64))\n(def init () -> State (make-State 0))\n(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n"))
+           (fails (+ fails (check "w19d-case-dup-default-rejected" (fe/fe-err? bad-dup-def))))
+           (fails (+ fails (check "w19d-case-nonfinal-default-rejected" (fe/fe-err? bad-mid-def))))
+           (fails (+ fails (check "w19d-accessor-collision-rejected" (fe/fe-err? bad-acc-col))))
+           (fails (+ fails (check "w19d-accessor-pred-collision-rejected" (fe/fe-err? bad-pred-col))))
+           (fails (+ fails (check "w19d-case-struct-collision-rejected" (fe/fe-err? bad-case-col))))
+           (fails (+ fails (check "w19d-accessor-ctor-collision-rejected" (fe/fe-err? bad-ctor-col))))
+           (fails (+ fails (test-r15-fe dir)))
+           (fails (+ fails (test-plf-hygiene)))
+           (fails (+ fails (test-w22b-fe))))
+      (if (= fails 0)
+        (progn (print "[PASS] test_wave2a_fe_bc: all frontend, AMBC verify, and VM execution checks passed") 0)
+        (progn
+          (print (cat "[FAIL] test_wave2a_fe_bc: " (str fails) " failure(s)"))
+          (print (cat "cc-rc: " (str (car cc-res))))
+          (print (cat "run-rc: " (str (car run-res))))
+          1))))
+
+  ;; Build a 33-node diamond DAG (Node0..Node32) where each node has two fields referencing its predecessor.
+  ;; Without memoization in check-state-serializable, this triggers 2^32 visits (DoS).
+  (def- build-diamond-dag-src ((i i64) (acc str)) -> str
+    (if (> i 32)
+      (cat acc "(def init () -> Node32 nil)\n(def update ((s Node32) (ev Event)) (cons s nil))\n(def view ((s Node32)) (v-text 1 (default-style) \"ok\"))\n")
+      (build-diamond-dag-src (+ i 1)
+        (cat acc "(struct Node" (str i) " (left Node" (str (- i 1)) ") (right Node" (str (- i 1)) "))\n"))))
+
+  ;; Wrap type name `ty` in `n` nested `(list ...)` layers.
+  (def- wrap-lists ((n i64) (ty str)) -> str
+    (if (<= n 0) ty (wrap-lists (- n 1) (cat "(list " ty ")"))))
+
+  ;; Verify Wave 22B frontend audit fixes: O(V+E) DAG schema validation, exact depth-64/65 field-order
+  ;; independence for fieldless types, ADT ctor/predicate collision rejection in both orders,
+  ;; and 3-arg make-effect first-argument evaluation preservation.
+  (def- test-w22b-fe () -> i64 (!io)
+    (let* ((dag-src (build-diamond-dag-src 1 "(struct Node0 (v i64))\n"))
+           (dag-res (fe/fe-compile dag-src))
+           (l62 (wrap-lists 62 "Leaf"))
+           (l63 (wrap-lists 63 "Leaf"))
+           (leaf-ord1 (fe/fe-compile (cat "(data Leaf (End))\n(struct State (a Leaf) (b " l62 "))\n(def init () -> State nil)\n(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n")))
+           (leaf-ord2 (fe/fe-compile (cat "(data Leaf (End))\n(struct State (b " l62 ") (a Leaf))\n(def init () -> State nil)\n(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n")))
+           (leaf-65-1 (fe/fe-compile (cat "(data Leaf (End))\n(struct State (a Leaf) (b " l63 "))\n(def init () -> State nil)\n(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n")))
+           (leaf-65-2 (fe/fe-compile (cat "(data Leaf (End))\n(struct State (b " l63 ") (a Leaf))\n(def init () -> State nil)\n(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n")))
+           (bad-adt-pred (fe/fe-compile "(data A (Hit))\n(data Hit (Other))\n(struct State (n i64))\n(def init () -> State (make-State 0))\n(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n"))
+           (bad-adt-ctor1 (fe/fe-compile "(data A (Hit) (Hit-p))\n(struct State (n i64))\n(def init () -> State (make-State 0))\n(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n"))
+           (bad-adt-ctor2 (fe/fe-compile "(data A (Hit-p) (Hit))\n(struct State (n i64))\n(def init () -> State (make-State 0))\n(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n"))
+           (eff3-res (fe/fe-compile "(caps TIMER)\n(struct State (n i64))\n(def init () -> State (make-State 0))\n(def update ((s State) (ev Event)) (cons s (cons (make-effect (/ 1 0) 1 \"10\") nil)))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n"))
+           (eff3-keeps-e0
+             (match eff3-res
+               ((fe/FeOk m)
+                (let ((up (at (apply vec (fe/mirmod-fns m)) (fe/mirmod-entry-update m))))
+                  (match (fe/mirfn-body up)
+                    ((fe/MEPrim _ as)
+                     (if (>= (len as) 2)
+                       (match (car (cdr as))
+                         ((fe/MEPrim _ as2)
+                          (if (>= (len as2) 1)
+                            (match (car as2) ((fe/MEProgn _) t) (_ nil))
+                            nil))
+                         (_ nil))
+                       nil))
+                    (_ nil))))
+               (_ nil))))
+      (+ (check "w22b-diamond-dag-33-fast-ok" (fe/fe-ok? dag-res))
+         (+ (check "w22b-leaf-depth64-order1-ok" (fe/fe-ok? leaf-ord1))
+            (+ (check "w22b-leaf-depth64-order2-ok" (fe/fe-ok? leaf-ord2))
+               (+ (check "w22b-leaf-depth65-order1-err" (fe/fe-err? leaf-65-1))
+                  (+ (check "w22b-leaf-depth65-order2-err" (fe/fe-err? leaf-65-2))
+                     (+ (check "w22b-adt-pred-collision-rejected" (fe/fe-err? bad-adt-pred))
+                        (+ (check "w22b-adt-ctor-shadows-pred-ord1" (fe/fe-err? bad-adt-ctor1))
+                           (+ (check "w22b-adt-ctor-shadows-pred-ord2" (fe/fe-err? bad-adt-ctor2))
+                              (check "w22b-make-effect-3arg-keeps-arg0" eff3-keeps-e0)))))))))))
+)

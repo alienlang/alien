@@ -1,0 +1,122 @@
+;;; tests/touch/c11/ios_smoke_mods/slabs.aln -- Compact and feed slab tiers, UI_V1 lifecycle and mock props for test_ios_smoke.aln.
+
+(module ios_smoke_mods.slabs
+  (import touch_abi :only (extern-abi))
+  (import ios_smoke_mods.support)
+  (export test-compact-slab-tiers)
+
+  ;; Direct C-ABI imports used by this module; Alien does not export extern declarations, so each module
+  ;; repeats the ones it calls, with the original signatures unchanged.
+  (extern-c c-memcpy "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+  (extern-c c-mock-init "am_mock_uikit_init" ((m c-ptr)) -> void)
+  (extern-c c-mock-find "am_mock_uikit_find" ((m c-ptr) (nid u32)) -> c-ptr)
+  (extern-c c-host-destroy "am_ios_host_destroy" ((h c-ptr)) -> void)
+  (extern-c c-host-tap "am_ios_host_send_tap"
+            ((h c-ptr) (nid u32) (hid u32) (ep u32) (ts u32)) -> i32)
+  (extern-c c-host-lifecycle "am_ios_host_send_lifecycle" ((h c-ptr) (kind u32) (ts u32)) -> i32)
+  (extern-abi r-host-create-cfg "am_ios_host_create_with_config")
+  (extern-c c-slab-preset "am_t_slab_preset" ((id i32)) -> c-ptr)
+
+  ;; ---- Test 9: compact/feed slab tiers, UI_V1 lifecycle, and mock props 30..32 ----
+  ;; Verify mock runtime props 30..32 set/unset bounds without overflowing AmMockView.props[].
+  (def- test-mock-props-30-32 ((m int)) -> str !ffi
+    (c-mock-init m)
+    (let* ((bg 287454207)
+           (fg 1146447615)
+           (ok-set (and (fx= (c-ops-create-view m 99 6) 0)
+                        (fx= (c-ops-set-i32 m 99 1 bg) 0)
+                        (fx= (c-ops-set-i32 m 99 2 fg) 0)
+                        (fx= (c-ops-set-i32 m 99 3 320) 0)
+                        (fx= (c-ops-set-i32 m 99 30 4) 0)
+                        (fx= (c-ops-set-i32 m 99 31 4) 0)
+                        (fx= (c-ops-set-i32 m 99 32 1) 0)))
+           (mv (c-mock-find m 99)))
+      (if (not ok-set)
+        "mock props 30..32 set"
+        (chk (and (not (= mv 0))
+                  (fx= (c-view-prop mv 30) 4)
+                  (fx= (c-view-prop mv 31) 4)
+                  (fx= (c-view-prop mv 32) 1)
+                  (= (c-view-i64 mv 7) bg)
+                  (= (c-view-i64 mv 8) fg)
+                  (= (c-view-i64 mv 9) 320)
+                  (fx= (c-ops-unset m 99 30) 0)
+                  (fx= (c-ops-unset m 99 31) 0)
+                  (fx= (c-ops-unset m 99 32) 0)
+                  (fx= (c-view-prop mv 30) 0)
+                  (fx= (c-view-prop mv 31) 0)
+                  (fx= (c-view-prop mv 32) 0)
+                  (= (c-view-i64 mv 7) bg)
+                  (= (c-view-i64 mv 9) 320))
+             "mock props 30..32 bounds"))))
+
+  ;; Verify COMPACT counter tier, FEED pulse tier, and UI_V1 lifecycle tier.
+  (def- test-slab-tiers-live ((m int) (counter-path str) (pulse-path str)) -> str (!io !fs !fs-ro !ffi)
+    (let* ((compact (c-slab-preset 1))
+           (feed (c-slab-preset 2))
+           (hc (boot-ambc m counter-path 0 compact)))
+      (if (= hc 0)
+        "compact boot"
+        (let* ((r (c-mock-find m (c-mock-u32 m 0)))
+               (e1 (cond
+                     ((not (and (not (= r 0)) (= (c-view-i64 r 1) 1) (= (c-view-i64 r 2) 2)))
+                      "compact tree")
+                     (t
+                      (let* ((btn (c-view-child r 1))
+                             (b (c-mock-find m btn)))
+                        (if (or (= b 0)
+                                (not (fx= (c-host-tap hc btn (fx-of (c-view-i64 b 11)) (fx-of (c-view-i64 b 12)) 0) 0)))
+                          "compact tap"
+                          (chk (view-text-eq? (c-mock-find m (c-view-child r 0)) "Count: 1")
+                               "compact text"))))))
+               (_dc (c-host-destroy hc)))
+          (if (not (equal e1 ""))
+            e1
+            (let ((hf (boot-ambc m pulse-path 0 feed)))
+              (if (= hf 0)
+                "feed boot"
+                (let* ((e2 (chk (and (not (fx= (c-mock-u32 m 0) 0))
+                                     (fx= (c-host-lifecycle hf 5 100) -1))
+                                "feed+invalid lifecycle"))
+                       (_df (c-host-destroy hf)))
+                  (if (not (equal e2 ""))
+                    e2
+                    (let ((hu (boot-ambc m counter-path 2 compact)))
+                      (if (= hu 0)
+                        "UI_V1 boot"
+                        (let* ((e3 (chk (and (fx= (c-host-lifecycle hu 1 2) 0)
+                                             (fx= (c-host-lifecycle hu 4 3) 0)
+                                             (fx= (c-host-lifecycle hu 5 4) -1))
+                                        "UI_V1 lifecycle"))
+                               (_du (c-host-destroy hu)))
+                          e3))))))))))))
+
+  ;; Verify invalid slab fail-closed, COMPACT/FEED/UI_V1 tiers, and mock props 30..32.
+  (def test-compact-slab-tiers ((m int) (counter-path str) (pulse-path str)) -> str (!io !fs !fs-ro !ffi)
+    (c-mock-init m)
+    (let* ((ssz (c-slab-sizeof))
+           (bad (xalloc ssz)))
+      (if (= bad 0)
+        "bad slab alloc"
+        (progn
+          (c-memcpy bad (c-slab-preset 1) ssz)
+          (c-slab-set-snap bad 4097)
+          (let ((ops (mock-ops)))
+            (if (= ops 0)
+              (progn (xfree bad) "mock ops alloc") ; returned, not raised: main still has the mock to free
+              (let* ((h-null (r-host-create-cfg 0 ops m 0))
+                   (h-bad (r-host-create-cfg 0 ops m bad))
+                   (_fo (xfree ops))
+                   (_fb (xfree bad)))
+            (if (or (not (= h-null 0)) (not (= h-bad 0)))
+              (progn
+                (if (not (= h-null 0)) (c-host-destroy h-null) nil)
+                (if (not (= h-bad 0)) (c-host-destroy h-bad) nil)
+                "bad slab")
+              (let* ((e1 (test-slab-tiers-live m counter-path pulse-path))
+                     (err (if (equal e1 "") (test-mock-props-30-32 m) e1)))
+                (if (equal err "")
+                  (print "[PASS] iOS am_ios_host_create_with_config COMPACT/FEED tiers + UI_V1 lifecycle + mock props 30..32 + fail-closed")
+                  nil)
+                err)))))))))
+)
