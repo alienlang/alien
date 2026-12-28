@@ -4,6 +4,7 @@
 ;;; search_test.aln checks the same prices on small segments, natively and as wasm32. Prints 0 when it passes, else 1 or 2.
 
 (import result :as res)
+(import macros :as m)
 (import db.types :as dbt)
 (import db_mobile.search :as sr)
 (import db_mobile.search_merge :as smg)
@@ -24,27 +25,22 @@
        (fx= (sr/search-index-next-seg-id after) (sr/search-index-next-seg-id idx))
        (fx= (sr/search-index-seg-count after) (sr/search-index-seg-count idx))))
 
+;; Unwrap setup results, leaving nil for the fixture's fail-closed guard.
+(def- (ok-or-nil a e) ((r (res/Result a e))) -> (? a)
+  (match r ((res/Ok x) x) ((res/Err _) nil)))
+
 ;; Index over segs (any order), nil when it does not open.
 (def- index-of ((sd sr/SearchDef) (segs (list sr/SearchSeg))) -> (? sr/SearchIndex)
-  (match (sr/search-index-from-segs sd t 1 100 segs) ((res/Ok x) x) ((res/Err _) nil)))
+  (ok-or-nil (sr/search-index-from-segs sd t 1 100 segs)))
 
 ;; Store sg and map it again, as a reopen does; nil on any error.
 (def- remap-seg ((sd sr/SearchDef) (sg sr/SearchSeg)) -> (? sr/SearchSeg)
-  (match (sseg/search-seg-encode sd sg)
-    ((res/Err _) nil)
-    ((res/Ok b)
-     (match (sseg/search-seg-open b)
-       ((res/Err _) nil)
-       ((res/Ok v)
-        (match (sseg/search-del-encode sd sg)
-          ((res/Err _) nil)
-          ((res/Ok d)
-           (match (sa/search-del-decode d)
-             ((res/Err _) nil)
-             ((res/Ok dr)
-              (match (sa/search-seg-attach-del v dr)
-                ((res/Err _) nil)
-                ((res/Ok att) (sr/make-mapped-searchseg att))))))))))))
+  (m/and-let* ((b (ok-or-nil (sseg/search-seg-encode sd sg)))
+               (v (ok-or-nil (sseg/search-seg-open b)))
+               (d (ok-or-nil (sseg/search-del-encode sd sg)))
+               (dr (ok-or-nil (sa/search-del-decode d)))
+               (att (ok-or-nil (sa/search-seg-attach-del v dr))))
+    (sr/make-mapped-searchseg att)))
 
 ;; Error code of storing every segment of idx (0 when all encode).
 (def- store-code ((idx sr/SearchIndex)) -> i64
@@ -95,31 +91,39 @@
            ((res/Ok ps) (fx= (len (sseg/persistedsearchseg-seg-bytes (car ps))) bytes))
            ((res/Err _) nil)))))
 
+;; Shared one-field definition used by the block fixture and the maintenance step.
+(def- search-def () -> sr/SearchDef
+  (sr/make-searchdef 1 1 (vec (sr/make-fieldspec 0 1.0)) (sr/make-staticrankspec nil 0 nil)))
+
+;; Flush one tiny segment per (start, end, text) row, in order.
+(def- flush-fixtures ((idx sr/SearchIndex) (rows (list (pair i64 (pair i64 str))))) -> sr/SearchIndex
+  (if (null rows)
+    idx
+    (let ((row (car rows)))
+      (flush-fixtures (flush-docs idx (car row) (cadr row) (cddr row)) (cdr rows)))))
+
 ;; 35 MB of mapped blocks whose 33 long pairs front-code to half their length. One more term in front moves every pair across
 ;; a block border, so that merge would not fit the 64 MiB format (merging all shows it). With and without a clean blocker,
 ;; and for a lone segment whose delete moves the borders, the index must stay as it is and must still encode. When no border
 ;; moves (a term behind all others, or a delete of the empty doc), the same upper bound refuses, but the merge must happen.
 (def- shifted-blocks-ok-p () -> bool
-  (let ((sd (sr/make-searchdef 1 1 (vec (sr/make-fieldspec 0 1.0)) (sr/make-staticrankspec nil 0 nil))))
-    (match (sr/search-index-new sd)
-      ((res/Err _) nil)
-      ((res/Ok e)
-       (let* ((small (flush-docs (flush-docs (flush-docs e 5000 5001 "zz") 1 2 "a") 200 240 "common"))
-              (blocker (car (sr/search-index-segs small)))
-              (m-small (remap-seg sd (car (cdr (sr/search-index-segs small)))))
-              (m-last (remap-seg sd (car (sr/search-index-segs (flush-docs (flush-docs e 1 2 "a") 5000 5001 "zz")))))
-              (m-big (shifted-seg sd)))
-         (if (or (null m-small) (null m-last) (null m-big))
-           nil
-           (let ((x3 (index-of sd (list blocker m-small m-big))) (x2 (index-of sd (list m-small m-big)))
-                 (y2 (index-of sd (list m-last m-big))) (x1 (index-of sd (list m-big))))
-             (if (or (null x3) (null x2) (null y2) (null x1))
-               nil
-               (and (refused-once-p x3 40) (refused-once-p x2 40) (mark-kept-and-cleared-p x2)
-                    (refused-once-p (sr/search-delete x1 10) 100)
-                    (merged-to-p y2 40 (seg-bytes sd m-big 116)) (merged-to-p (sr/search-delete x1 45) 100 (seg-bytes sd m-big -32))
-                    (in-memory-ok-p sd m-big) (too-large-ok-p (sr/search-merge-all x2) (seg-bytes sd m-big 0))
-                    (let ((x (too-large-index sd))) (and (not (null x)) (too-large-ok-p x (seg-bytes sd m-big 0)))))))))))))
+  (let ((sd (search-def)))
+    (m/and-let* ((e (ok-or-nil (sr/search-index-new sd)))
+                 (small (flush-fixtures e (list (cons 5000 (cons 5001 "zz")) (cons 1 (cons 2 "a"))
+                                               (cons 200 (cons 240 "common")))))
+                 (blocker (car (sr/search-index-segs small)))
+                 (m-small (remap-seg sd (cadr (sr/search-index-segs small))))
+                 (m-last (remap-seg sd (car (sr/search-index-segs (flush-docs (flush-docs e 1 2 "a") 5000 5001 "zz")))))
+                 (m-big (shifted-seg sd))
+                 (x3 (index-of sd (list blocker m-small m-big)))
+                 (x2 (index-of sd (list m-small m-big)))
+                 (y2 (index-of sd (list m-last m-big)))
+                 (x1 (index-of sd (list m-big))))
+      (and (refused-once-p x3 40) (refused-once-p x2 40) (mark-kept-and-cleared-p x2)
+           (refused-once-p (sr/search-delete x1 10) 100)
+           (merged-to-p y2 40 (seg-bytes sd m-big 116)) (merged-to-p (sr/search-delete x1 45) 100 (seg-bytes sd m-big -32))
+           (in-memory-ok-p sd m-big) (too-large-ok-p (sr/search-merge-all x2) (seg-bytes sd m-big 0))
+           (m/and-let* ((x (block-index sd t))) (too-large-ok-p x (seg-bytes sd m-big 0)))))))
 
 ;; True iff a refused pair stays refused when a new segment that fits with nothing is flushed (one call covers the new
 ;; pairs, and the next returns the same index), and is looked at again after a delete in a segment: with the empty doc
@@ -143,61 +147,43 @@
     (and (fx= (store-code idx) 12) (idle-p idx (smg/search-merge-budgeted idx 100)) (idle-p d (smg/search-merge-budgeted d 100))
          (fx= (store-code d) 12) (merged-to-p (sr/search-delete idx 1) 100 bytes))))
 
-;; `blk-doc` behind doc 1 with the term "a", all in one compact segment.
-(def- too-large-index ((sd sr/SearchDef)) -> (? sr/SearchIndex)
-  (let ((base (mk-repeat-a 1048000 (strbuf-new 1048000))))
-    (match (sr/search-bulk-load-stream sd 37 0
-             (lambda ((ord i64) (st i64)) -> (pair i64 (pair i64 (vec dbt/DbVal)))
-               (cons st (if (fx= ord 0) (cons 1 (vec (dbt/DbText "a"))) (blk-doc base (fx- ord 1))))))
-      ((res/Err _) nil)
-      ((res/Ok x) x))))
-
-;; An index of `blk-doc`, built from a stream: one 35 MB segment in memory.
-(def- shifted-index ((sd sr/SearchDef)) -> (? sr/SearchIndex)
-  (let ((base (mk-repeat-a 1048000 (strbuf-new 1048000))))
-    (match (sr/search-bulk-load-stream sd 36 0
-             (lambda ((ord i64) (st i64)) -> (pair i64 (pair i64 (vec dbt/DbVal))) (cons st (blk-doc base ord))))
-      ((res/Err _) nil)
-      ((res/Ok x) x))))
+;; Build the 35 MB block stream, optionally behind doc 1 whose term "a" shifts the block boundaries.
+(def- block-index ((sd sr/SearchDef) (prepend bool)) -> (? sr/SearchIndex)
+  (let ((base (mk-repeat-a 1048000 (strbuf-new 1048000)))
+        (lead (if prepend 1 0)))
+    (ok-or-nil
+      (sr/search-bulk-load-stream sd (fx+ 36 lead) 0
+        (lambda ((ord i64) (st i64)) -> (pair i64 (pair i64 (vec dbt/DbVal)))
+          (cons st (if (fx< ord lead) (cons 1 (vec (dbt/DbText "a"))) (blk-doc base (fx- ord lead)))))))))
 
 ;; That segment, stored and mapped.
 (def- shifted-seg ((sd sr/SearchDef)) -> (? sr/SearchSeg)
-  (let ((x (shifted-index sd))) (if (null x) nil (remap-seg sd (car (sr/search-index-segs x))))))
+  (let ((x (block-index sd nil))) (if (null x) nil (remap-seg sd (car (sr/search-index-segs x))))))
 
 ;; True iff the same data merges while it is still in memory, where the price counts every term in full and refuses: with a
 ;; segment behind it, and alone after a delete.
 (def- in-memory-ok-p ((sd sr/SearchDef) (big sr/SearchSeg)) -> bool
-  (let ((x (shifted-index sd)))
+  (let ((x (block-index sd nil)))
     (and (not (null x)) (merged-to-p (flush-docs x 5000 5001 "zz") 40 (seg-bytes sd big 116))
          (merged-to-p (sr/search-delete x 45) 100 (seg-bytes sd big -32)))))
 
-;; Execute one request against a search state and return (new state . decoded answer), nil when a codec refuses.
-(def- call ((st sstep/SearchState) (op i64) (body (list pr/Mv))) -> (? (pair sstep/SearchState (vec pr/Mv)))
-  (match (pr/admq-encode op (mv-list body))
-    ((res/Err _) nil)
-    ((res/Ok req)
-     (let ((o (sstep/search-step-raw st req)))
-       (match (pr/admr-decode (sstep/searchstepout-resp o) (pr/ADMP-MAX-HEAP-BYTES))
-         ((res/Err _) nil)
-         ((res/Ok m)
-          (let ((xs (sc/mv-as-list (pr/msg-body m))))
-            (if (or (null xs) (not (fx= (pr/msg-code m) (sc/STATUS-OK)))) nil (cons (sstep/searchstepout-state o) xs)))))))))
-
-;; A list value of xs.
-(def- mv-list ((xs (list pr/Mv))) -> pr/Mv (pr/MvList (fill-mvs xs 0 (vec-make (len xs) (pr/MvNull)))))
-;; Copy xs into out (tail-rec).
-(def- fill-mvs ((xs (list pr/Mv)) (i i64) (out (!vec pr/Mv))) -> (vec pr/Mv)
-  (if (null xs) out (fill-mvs (cdr xs) (fx+ i 1) (vec-set out i (car xs)))))
+;; Execute one request and decode its successful new state and answer.
+(def- call ((st sstep/SearchState) (op i64) (body (vec pr/Mv))) -> (? (pair sstep/SearchState (vec pr/Mv)))
+  (m/and-let* ((req (ok-or-nil (pr/admq-encode op (pr/MvList body))))
+               (o (sstep/search-step-raw st req))
+               (m (ok-or-nil (pr/admr-decode (sstep/searchstepout-resp o) (pr/ADMP-MAX-HEAP-BYTES))))
+               (xs (sc/mv-as-list (pr/msg-body m))))
+    (if (fx= (pr/msg-code m) (sc/STATUS-OK)) (cons (sstep/searchstepout-state o) xs) nil)))
 
 ;; A ready handle with an empty table 1 of two columns.
 (def- ready-state () -> (? sstep/SearchState)
   (let* ((n (pr/MvInt 0)) (f (pr/MvBool nil))
          (col (lambda ((id i64) (name str) (tag i64) (mb i64)) -> pr/Mv
-                (mv-list (list (pr/MvInt id) (pr/MvStr name) (pr/MvInt tag) f (pr/MvBool (fx> mb 0)) (pr/MvInt mb) f n n))))
-         (tbl (mv-list (list (pr/MvInt 1) (pr/MvStr "notes") (pr/MvInt 1) (pr/MvStr "id") n n
-                             (mv-list (list (col 1 "id" 0 0) (col 2 "title" 3 256))))))
+                (pr/MvList (vec (pr/MvInt id) (pr/MvStr name) (pr/MvInt tag) f (pr/MvBool (fx> mb 0)) (pr/MvInt mb) f n n))))
+         (tbl (pr/MvList (vec (pr/MvInt 1) (pr/MvStr "notes") (pr/MvInt 1) (pr/MvStr "id") n n
+                             (pr/MvList (vec (col 1 "id" 0 0) (col 2 "title" 3 256))))))
          (r (call (sstep/search-state-new (sc/PROFILE-SEARCH) (pr/ADMP-MAX-HEAP-BYTES)) (pr/OP-CREATE)
-                  (list (mv-list (list tbl)) (pr/MvInt 1) (pr/MvInt (sg/DUR-MODE-NONE)) (pr/MvInt (sg/DUR-CLASS-NONE))
+                  (vec (pr/MvList (vec tbl)) (pr/MvInt 1) (pr/MvInt (sg/DUR-MODE-NONE)) (pr/MvInt (sg/DUR-CLASS-NONE))
                         (pr/MvInt 16777216) (pr/MvInt 1048576) (pr/MvInt 5) (pr/MvBytes "saltS001") (pr/MvInt 33)))))
     (if (null r) nil (car r))))
 
@@ -209,31 +195,26 @@
 ;; that does not fit: it answers with the same segments and generation, not done, and the next keystroke still hits the
 ;; cache. The second call goes on behind that pair and merges, which a handler that drops the returned index never does.
 (def- step-goes-on-p () -> bool
-  (let* ((sd (sr/make-searchdef 1 1 (vec (sr/make-fieldspec 0 1.0)) (sr/make-staticrankspec nil 0 nil))) (st0 (ready-state))
+  (let* ((sd (search-def)) (st0 (ready-state))
          (big (shifted-seg sd)) (one (pr/MvInt 1)) (f (pr/MvBool nil))
-         (find (lambda ((q str)) -> (list pr/Mv) (list one (pr/MvStr q) (pr/MvInt 10) f f)))
-         (merge (list (pr/MvInt 12) one (pr/MvInt 80))))
-    (match (sr/search-index-new sd)
-      ((res/Err _) nil)
-      ((res/Ok e)
-       (let* ((three (flush-docs (flush-docs (flush-docs e 1 2 "x") 1000 1041 "a") 2000 2041 "zebra"))
-              (idx (if (null big) nil (index-of sd (list (car (sr/search-index-segs three)) (car (cdr (sr/search-index-segs three))) big)))))
-         (if (or (null st0) (null idx))
-           nil
-           (let ((q1 (call (sstep/make-searchstate (sstep/searchstate-core st0) (map 1 idx) (map)) (pr/OP-SEARCH) (find "zeb"))))
-             (if (null q1)
-               nil
-               (let ((m1 (call (car q1) (pr/OP-MAINTAIN) merge)))
-                 (if (null m1)
-                   nil
-                   (let ((q2 (call (car m1) (pr/OP-SEARCH) (find "zebr"))) (m2 (call (car m1) (pr/OP-MAINTAIN) merge)))
-                     (if (or (null q2) (null m2))
-                       nil
-                       (let ((m3 (call (car m2) (pr/OP-MAINTAIN) merge)) (q3 (call (car m2) (pr/OP-SEARCH) (find "zebr"))))
-                         (and (answer-p (cdr m1) 3 1 nil) (equal (vec-ref (cdr q1) 3) f) (equal (vec-ref (cdr q2) 3) (pr/MvBool t))
-                              (answer-p (cdr m2) 2 2 t) (has (sstep/searchstate-caches (car m1)) 1)
-                              (not (has (sstep/searchstate-caches (car m2)) 1)) (not (null m3)) (answer-p (cdr m3) 2 2 t)
-                              (not (null q3)) (equal (vec-ref (cdr q3) 2) (vec-ref (cdr q2) 2))))))))))))))))
+         (find (lambda ((q str)) -> (vec pr/Mv) (vec one (pr/MvStr q) (pr/MvInt 10) f f)))
+         (merge (vec (pr/MvInt 12) one (pr/MvInt 80))))
+    (m/and-let* ((e (ok-or-nil (sr/search-index-new sd)))
+                 (three (flush-fixtures e (list (cons 1 (cons 2 "x")) (cons 1000 (cons 1041 "a"))
+                                               (cons 2000 (cons 2041 "zebra")))))
+                 (segs (sr/search-index-segs three))
+                 (idx (if (null big) nil (index-of sd (list (car segs) (cadr segs) big))))
+                 (ready st0)
+                 (q1 (call (sstep/make-searchstate (sstep/searchstate-core ready) (map 1 idx) (map))
+                       (pr/OP-SEARCH) (find "zeb")))
+                 (m1 (call (car q1) (pr/OP-MAINTAIN) merge))
+                 (q2 (call (car m1) (pr/OP-SEARCH) (find "zebr")))
+                 (m2 (call (car m1) (pr/OP-MAINTAIN) merge)))
+      (let ((m3 (call (car m2) (pr/OP-MAINTAIN) merge)) (q3 (call (car m2) (pr/OP-SEARCH) (find "zebr"))))
+        (and (answer-p (cdr m1) 3 1 nil) (equal (vec-ref (cdr q1) 3) f) (equal (vec-ref (cdr q2) 3) (pr/MvBool t))
+             (answer-p (cdr m2) 2 2 t) (has (sstep/searchstate-caches (car m1)) 1)
+             (not (has (sstep/searchstate-caches (car m2)) 1)) (not (null m3)) (answer-p (cdr m3) 2 2 t)
+             (not (null q3)) (equal (vec-ref (cdr q3) 2) (vec-ref (cdr q2) 2)))))))
 
 ;; 0 when the index survives every merge call and the maintenance step goes on, else 1 or 2.
 (def main () -> i64 (cond ((not (shifted-blocks-ok-p)) 1) ((not (step-goes-on-p)) 2) (t 0)))
