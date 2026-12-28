@@ -1,0 +1,1403 @@
+;;; Standalone compiled stress test for Pure-Alien multi-threaded determinism: link with
+;;; --lib-dir lib --lib-dir ext/ml/rt_aln and --link-lib dl --link-lib pthread --link-lib m.
+;;;
+;;; This suite holds four properties to an exact standard, because each one can pass a
+;;; casual test while still failing a long-running job:
+;;;
+;;;   1. The chunks of one dispatch really run at the same time. At every width above
+;;;      one, on both dispatch paths, every chunk has to arrive at an atomic barrier
+;;;      before any chunk may leave it. A pool that quietly ran every chunk on the
+;;;      calling thread would report the same chunk counts and bytes, but it cannot
+;;;      pass that barrier, so the counts below never have to carry the claim alone.
+;;;   2. Every cpu.mt_accel kernel produces identical bytes at 1, 2, 3, 4, 7, 8 and 12
+;;;      threads. The golden bytes come from the single-threaded Pure-Alien code in
+;;;      cpu.simd_kernels, cpu.bf16 and cpu.tbe, so the widths cannot agree on a wrong
+;;;      answer together. Guard words past each output, and gaps inside strided outputs,
+;;;      are part of the comparison, and shapes chosen for the purpose must split at
+;;;      the full width, one-row bf16 and in-place elementwise included.
+;;;   3. A parked 8-thread pool survives 2,000 consecutive cpu-parallel-for-c! dispatches.
+;;;      Each round stamps round-dependent values and bumps atomic counters, so a lost
+;;;      wakeup hangs, a missed index keeps its sentinel, and an overlap counts twice.
+;;;      Resident memory is measured inside the run and must stay flat. Destroying every
+;;;      pool then has to return the operating-system thread count to its baseline with
+;;;      no exit notices left over, and a closed pool must reject both dispatch paths.
+;;;   4. CPU_SET_THREADS, CPU_GET_THREADS and CPU_POOL_INFO switch the runtime width
+;;;      mid-run, and all five CPU_MT verbs keep producing the golden bytes at every
+;;;      width. The setting also has to change who works: per-thread CPU time from
+;;;      /proc shows exactly one thread on each verb at width 1, and exactly twelve
+;;;      at width 12, so a verb that ignored the setting would fail here.
+;;;
+;;; There are no C-emitting oracles here. The only libc calls are allocation, memcmp,
+;;; memcpy, sysconf, sched_yield and usleep; every expected value is computed in Alien.
+(import cpu.rt_iface :as rt)
+(import cpu.thread_pool :as tp)
+(import cpu.simd_kernels :as sk)
+(import cpu.bf16 :as bf)
+(import cpu.tbe :as tbe)
+(import cpu.mt_accel :as mt)
+(import str :as txt)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+(extern-c c-memcpy "memcpy" ((a c-ptr) (b c-ptr) (n u64)) -> c-ptr)
+(extern-c c-sysconf "sysconf" ((name i32)) -> i64)
+(extern-c c-sched-yield "sched_yield" () -> i32)
+(extern-c c-usleep "usleep" ((us u32)) -> i32)
+(extern-c c-gettid "gettid" () -> i64)
+
+;; ---- Shared helpers ----
+
+;; Pool widths under test: a serial pool, even and odd splits, and widths that leave
+;; uneven remainders for nearly every shape below.
+(def- widths () -> (list i64) '(1 2 3 4 7 8 12))
+
+;; Report the exact comparison that failed.
+(def- check-eq ((label str) (want any) (got any)) -> i64
+  (if (equal want got) 0
+    (error (cat label ": expected " (format-sexp want) ", got " (format-sexp got)))))
+
+;; Reduce a runtime result to comparable data: the value, or the error code.
+(def- outcome ((r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (list 'ok (cdr r)) (list 'err (rt/rterr-code (cdr r)))))
+
+;; Extract the value from a successful runtime call.
+(def- ok ((label str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat label ": " (rt/rterr-code (cdr r)) " " (rt/rterr-msg (cdr r))))))
+
+;; Require n identical bytes.
+(def- check-bytes ((label str) (want i64) (got i64) (n i64)) -> i64 !ffi
+  (check-eq (cat label " bytes") 0 (if (fx> n 0) (c-memcmp want got n) 0)))
+
+;; Next state of a 31-bit linear congruential generator.
+(def- lcg ((s i64)) -> i64 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+;; Allocate n bytes, or fail loudly rather than dereference zero.
+(def- alloc-bytes ((n i64)) -> i64 !ffi
+  (let ((p (c-malloc (if (fx< n 16) 16 n))))
+    (if (= p 0) (error "allocation failed") p)))
+
+;; Size of an output buffer: the payload rounded up to whole words, plus four guard
+;; words that no kernel may touch.
+(def- guarded ((nb i64)) -> i64 (fx+ (fx* (fx/ (fx+ nb 3) 4) 4) 16))
+
+;; Fill words with generator states, so stale or stray writes keep recognizable bits.
+(def- fill-words ((p i64) (i i64) (n i64) (s i64)) -> i64 !ffi
+  (if (fx>= i n) p
+    (progn (ffi-write-i32 p (fx* i 4) s) (fill-words p (fx+ i 1) n (lcg s)))))
+
+;; Fresh sentinel-filled buffer of n bytes.
+(def- sentinel ((n i64) (seed i64)) -> i64 !ffi
+  (fill-words (alloc-bytes n) 0 (fx/ n 4) (lcg seed)))
+
+;; Exact copy of n bytes.
+(def- clone ((p i64) (n i64)) -> i64 !ffi
+  (let ((q (alloc-bytes n))) (c-memcpy q p n) q))
+
+;; Fill n f32 with full-mantissa values in [-4, 4).
+(def- put-rand-f32 ((p i64) (i i64) (n i64) (s i64)) -> i64 !ffi
+  (if (fx>= i n) p
+    (progn
+      (ffi-write-f32 p (fx* i 4) (f64/ (f64 (fx- s 1073741824)) 268435456.0))
+      (put-rand-f32 p (fx+ i 1) n (lcg s)))))
+
+;; Fresh random f32 buffer of n elements.
+(def- rand-f32 ((n i64) (seed i64)) -> i64 !ffi
+  (put-rand-f32 (alloc-bytes (fx+ 16 (fx* n 4))) 0 n (lcg seed)))
+
+;; Fill n bf16 with values of ordinary size, or with every finite magnitude when wild.
+;; Wild inputs reach product underflow, overflow to infinity, and NaN from opposite
+;; infinities, and the split must not change any of those bits.
+(def- fill-bf16 ((p i64) (i i64) (n i64) (s i64) (wild bool)) -> i64 !ffi
+  (if (fx>= i n) p
+    (let ((r (fxshr s 8)))
+      (ffi-write-u16 p (fx* i 2)
+        (if wild (fx+ (fx* (fxand r 1) 32768) (fxmod (fxshr r 1) 32640))
+          (fx+ (fx* (fxand r 1) 32768) (fx+ 15744 (fxand (fxshr r 1) 1023)))))
+      (fill-bf16 p (fx+ i 1) n (lcg s) wild))))
+
+;; Run one kernel call on every pool in turn. Each run starts from a fresh copy of the
+;; initial buffer, and the whole guarded output must match the golden bytes. Returns
+;; the chunk count of each width, in width order, so callers can prove that large
+;; shapes really did split instead of quietly running serially. A checksum would add
+;; nothing here, since it can only agree once every byte already has.
+(def- sweep ((pools (list tp/CpuPool)) (label str) (golden i64) (init i64) (got i64) (nb i64)
+             (call any) (acc (list i64))) -> (list i64) (!actors !ffi !try !dyn)
+  (if (null pools) (reverse acc)
+    (let* ((pool (car pools))
+           (at (cat label " w=" (str (tp/cpu-pool-threads pool)))))
+      (c-memcpy got init nb)
+      (let ((chunks (call pool)))
+        (check-eq (cat at " chunks within width") t
+          (and (fx>= chunks 0) (fx<= chunks (tp/cpu-pool-threads pool))))
+        (check-bytes at golden got nb)
+        (sweep (cdr pools) label golden init got nb call (cons chunks acc))))))
+
+;; Require the exact chunk count of every width, and hand the counts back so the
+;; caller can count the runs that actually happened.
+(def- check-chunks ((label str) (want (list i64)) (got (list i64))) -> (list i64)
+  (progn (check-eq label want got) got))
+
+;; How many kernel runs a set of sweeps made, taken from the sweeps themselves rather
+;; than from the number the caller meant to make.
+(def- total-runs ((sweeps (list (list i64)))) -> i64
+  (if (null sweeps) 0 (fx+ (length (car sweeps)) (total-runs (cdr sweeps)))))
+
+;; Apply f to every shape and add up the comparison counts.
+(def- each-shape ((f any) (xs (list (list i64))) (acc i64)) -> i64 (!actors !ffi !try !dyn)
+  (if (null xs) acc
+    (let ((s (car xs))) (each-shape f (cdr xs) (fx+ acc (f (nth 0 s) (nth 1 s) (nth 2 s)))))))
+
+;; Create one parked pool per width, and require the host to grant every thread asked
+;; for. A silently narrower pool would turn the widening claims below into fiction.
+(def- make-pools ((ws (list i64)) (acc (list tp/CpuPool))) -> (list tp/CpuPool) (!actors !ffi !try !dyn)
+  (if (null ws) (reverse acc)
+    (let ((pool (tp/cpu-pool-create (car ws))))
+      (check-eq (cat "pool width " (str (car ws))) (car ws) (tp/cpu-pool-threads pool))
+      (make-pools (cdr ws) (cons pool acc)))))
+
+;; Destroy every pool and report how many parked workers each one joined.
+(def- destroy-pools ((pools (list tp/CpuPool)) (acc (list i64))) -> (list i64) (!actors !ffi)
+  (if (null pools) (reverse acc)
+    (destroy-pools (cdr pools) (cons (tp/cpu-pool-destroy! (car pools)) acc))))
+
+;; ---- Runtime-table helpers ----
+
+;; Allocate a host tensor.
+(def- alloc ((st rt/RtState) (dt i64) (shape (list i64))) -> rt/TensorSlot !ffi
+  (ok "alloc" (rt/rt-tensor-alloc! st dt shape nil)))
+
+;; Decimal handle of a slot.
+(def- handle ((x rt/TensorSlot)) -> str (str (rt/tensorslot-handle x)))
+
+;; Run a verb that must succeed and look up its result tensor.
+(def- run-verb ((reg rt/VerbRegistry) (st rt/RtState) (verb str) (args (list str))) -> rt/TensorSlot (!ffi !dyn)
+  (ok verb (rt/rt-tensor-get st (ok verb (rt/verb-dispatch reg st verb args)))))
+
+;; ---- Real concurrency: every chunk at the same time ----
+
+;; Chunk counts and output bytes cannot show concurrency on their own. A pool that ran
+;; every chunk on the calling thread, one after another, would produce both exactly as
+;; a working pool does. The barrier below is the check such a pool cannot pass: each
+;; chunk counts itself in with an atomic increment and then waits until every other
+;; chunk has done the same, which only happens when they are all running at once.
+
+;; Wait at the barrier in ctx (+0 arrivals, +8 expected, +16 timeouts, +40 safety
+;; timeouts). Reaching the deadline records a timeout instead of hanging the suite,
+;; and that record also releases everyone else, so a serial pool fails after one
+;; deadline rather than one deadline per chunk. A nonzero safety count releases a
+;; waiter whose gate never opened, without counting as a normal arrival.
+(def- await-barrier ((ctx int) (deadline i64)) -> i64 (!ffi !io)
+  (cond
+    ((>= (ffi-atomic-load-acq-i64 ctx 0) (ffi-read-i64-fx ctx 8)) 0)
+    ((> (ffi-atomic-load-acq-i64 ctx 16) 0) 0)
+    ((> (ffi-atomic-load-acq-i64 ctx 40) 0) 0)
+    ((> (sys-time-ns) deadline) (progn (ffi-atomic-xadd-i64! ctx 16 1) 0))
+    (t (progn (c-sched-yield) (await-barrier ctx deadline)))))
+
+;; One chunk of the barrier. Twenty seconds is far longer than a parked worker needs
+;; to wake, even on a loaded host or under Valgrind, so only a pool that never starts
+;; the other chunks can reach the deadline.
+(def- barrier-kernel ((_lo i64) (_hi i64) (ctx int)) -> i64 (!ffi !io)
+  (progn
+    (ffi-atomic-xadd-i64! ctx 0 1)
+    (await-barrier ctx (+ (sys-time-ns) 20000000000))
+    1))
+
+;; Meet at the barrier once, with one chunk per thread of the pool. The arrivals have
+;; to be the whole width with no timeout, since fewer arrivals would mean a chunk
+;; never ran and a timeout would mean the chunks never overlapped.
+(def- barrier-once ((pool tp/CpuPool) (c-path bool)) -> i64 (!actors !ffi !try !dyn !io)
+  (let* ((w (tp/cpu-pool-threads pool)) (ctx (alloc-bytes 48))
+         (label (cat (if c-path "parked" "closure") " barrier w=" (str w))))
+    (ffi-memset ctx 0 48)
+    (ffi-write-i64 ctx 8 w)
+    (check-eq (cat label " dispatch") (list 'ok w)
+      (outcome (if c-path
+                 (tp/cpu-parallel-for-c! pool w 1
+                   (ffi-callback barrier-kernel ((lo i64) (hi i64) (ctx c-ptr)) -> i64) ctx)
+                 (tp/cpu-parallel-for! pool w 1
+                   (lambda ((lo i64) (hi i64)) (barrier-kernel lo hi ctx))))))
+    (let ((arrivals (ffi-atomic-load-acq-i64 ctx 0))
+          (timeouts (ffi-atomic-load-acq-i64 ctx 16)))
+      (c-free ctx)
+      (check-eq (cat label " timeouts, arrivals=" (str arrivals)) 0 timeouts)
+      (check-eq (cat label " arrivals") w arrivals))))
+
+;; Wait for the late-gate, returning 1 when the gate opens and 0 when the safety
+;; limit expires. The gate keeps the late chunk from arriving early: it may count
+;; itself only after chunk zero has recorded its timeout, so the waiter can never
+;; be rescued by a late arrival. A safety expiry is a distinct error, never a
+;; normal arrival, so the caller records it separately and leaves this chunk out
+;; of the arrival count while the safety record releases the stuck waiter.
+(def- wait-late-gate ((ctx int) (deadline i64)) -> i64 (!ffi !io)
+  (cond
+    ((= (ffi-atomic-load-acq-i64 ctx 32) 1) 1)
+    ((> (sys-time-ns) deadline) 0)
+    (t (progn (c-sched-yield) (wait-late-gate ctx deadline)))))
+
+;; Chunk for the deadline proof. The context is the barrier one plus a deadline at
+;; +24, a late-gate at +32 and a safety count at +40. Chunk zero arrives and waits
+;; with the deadline; the other chunk waits on the gate and arrives only after
+;; chunk zero has recorded its timeout and opened the gate. The ordering makes
+;; timeouts==1 deterministic under any preemption, including a pause before
+;; either chunk checks the barrier. The gated chunk gives its gate thirty seconds,
+;; far past the thirty millisecond deadline, so only a missing deadline can reach
+;; the safety limit; reaching it records a distinct error and never counts as a
+;; normal arrival, which the test below treats as a failure rather than looping.
+(def- deadline-kernel ((lo i64) (hi i64) (ctx int)) -> i64 (!ffi !io)
+  (cond
+    ((fx= lo 0)
+     (progn
+       (ffi-atomic-xadd-i64! ctx 0 1)
+       (await-barrier ctx (ffi-read-i64-fx ctx 24))
+       (ffi-atomic-store-rel-i64! ctx 32 1)
+       1))
+    ((= (wait-late-gate ctx (+ (sys-time-ns) 30000000000)) 1)
+     (progn
+       (ffi-atomic-xadd-i64! ctx 0 1)
+       (await-barrier ctx (ffi-read-i64-fx ctx 24))
+       1))
+    (t (progn (ffi-atomic-xadd-i64! ctx 40 1) 0))))
+
+;; Hold one worker past a 30 ms deadline and require the timeout to fire in a
+;; bounded window. The deadline and the start reading come from one clock reading,
+;; so no gap can hide a late start. The safety limit is thirty seconds; only a
+;; missing deadline branch can reach it, and then the safety count fails the test
+;; on its own. The gate makes the timeouts count deterministic under any pause.
+(def- test-barrier-deadline ((pool tp/CpuPool)) -> i64 (!actors !ffi !try !dyn !io)
+  (let* ((ctx (alloc-bytes 48))
+         (t0 (sys-time-ns)))
+    (ffi-memset ctx 0 48)
+    (ffi-write-i64 ctx 8 2)
+    (ffi-write-i64 ctx 24 (fx+ t0 30000000))
+    (let* ((kernel (ffi-callback deadline-kernel ((lo i64) (hi i64) (ctx c-ptr)) -> i64))
+           (res (tp/cpu-parallel-for-c! pool 2 1 kernel ctx))
+           (elapsed (- (sys-time-ns) t0))
+           (arrivals (ffi-atomic-load-acq-i64 ctx 0))
+           (timeouts (ffi-atomic-load-acq-i64 ctx 16))
+           (safety (ffi-atomic-load-acq-i64 ctx 40)))
+      (check-eq "deadline safety timeouts" 0 safety)
+      (check-eq "deadline dispatch" (list 'ok 2) (outcome res))
+      (check-eq "deadline timeouts" 1 timeouts)
+      (check-eq "deadline arrivals" 2 arrivals)
+      (check-eq "deadline bounded window" t (and (< elapsed 5000000000) (>= elapsed 20000000)))
+      (c-free ctx)
+      1)))
+
+;; Pass the barrier on both dispatch paths at every width above one, and report the
+;; widths that did. The serial pool is skipped on purpose: one chunk always meets
+;; itself, so it would claim a proof it never gave.
+(def- test-barriers ((pools (list tp/CpuPool)) (acc (list i64))) -> (list i64)
+    (!actors !ffi !try !dyn !io)
+  (if (null pools) (reverse acc)
+    (let* ((pool (car pools)) (w (tp/cpu-pool-threads pool)))
+      (if (fx< w 2) (test-barriers (cdr pools) acc)
+        (progn
+          (barrier-once pool t)
+          (barrier-once pool nil)
+          (test-barriers (cdr pools) (cons w acc)))))))
+
+;; ---- Workers write the output range ----
+
+;; Expected value of output index i in the slice proof: distinct per index, so a
+;; byte-compare against a golden buffer can never pass on stale or shared writes.
+(def- slice-value ((i i64)) -> i64 (fx+ 5000000 (fx* i 1000)))
+
+;; Write [lo, hi) of the slice output with this chunk's values.
+(def- put-slice ((out i64) (lo i64) (hi i64)) -> i64 !ffi
+  (if (fx>= lo hi) 0
+    (progn
+      (ffi-write-i64 out (fx* lo 8) (slice-value lo))
+      (put-slice out (fx+ lo 1) hi))))
+
+;; True when every output index below n already holds its slice value. Each chunk
+;; calls this after the rendezvous, so no chunk may complete until every other
+;; chunk has written its own disjoint slice.
+(def- slices-correct ((out i64) (i i64) (n i64)) -> bool !ffi
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (ffi-read-i64-fx out (fx* i 8)) (slice-value i))) nil)
+    (t (slices-correct out (fx+ i 1) n))))
+
+;; One chunk of the slice proof over a context with +0 arrivals, +8 expected,
+;; +16 timeouts, +24 output, +32 tids and +40 verification errors. The chunk
+;; writes its own slice, records its thread id, rendezvous at the barrier, then
+;; verifies every slice before returning, which ties worker contribution directly
+;; to the output range without any CPU-time threshold.
+(def- slice-kernel ((lo i64) (hi i64) (ctx int)) -> i64 (!ffi !io)
+  (progn
+    (put-slice (ffi-read-i64-fx ctx 24) lo hi)
+    (ffi-write-i64 (ffi-read-i64-fx ctx 32) (fx* lo 8) (c-gettid))
+    (ffi-atomic-xadd-i64! ctx 0 1)
+    (await-barrier ctx (+ (sys-time-ns) 20000000000))
+    (if (slices-correct (ffi-read-i64-fx ctx 24) 0 (ffi-read-i64-fx ctx 8))
+      1
+      (progn (ffi-atomic-xadd-i64! ctx 40 1) 0))))
+
+;; True when tid already appears among tids[0, idx).
+(def- tid-seen-before ((tids i64) (idx i64) (tid i64) (j i64)) -> bool !ffi
+  (cond
+    ((fx>= j idx) nil)
+    ((fx= (ffi-read-i64-fx tids (fx* j 8)) tid) t)
+    (t (tid-seen-before tids idx tid (fx+ j 1)))))
+
+;; True when the first n tids are pairwise distinct. A caller that ran every chunk
+;; itself would leave one distinct id, and discarded-buffer writes never reach the
+;; output comparison below.
+(def- tids-distinct ((tids i64) (i i64) (n i64)) -> bool !ffi
+  (cond
+    ((fx>= i n) t)
+    ((tid-seen-before tids i (ffi-read-i64-fx tids (fx* i 8)) 0) nil)
+    (t (tids-distinct tids (fx+ i 1) n))))
+
+;; One pool round of the slice proof: w chunks, each with its own slice and thread
+;; id, rendezvoused before any chunk completes. Require the dispatch result, the
+;; arrivals, no timeouts, no verification errors, distinct tids and exact bytes.
+(def- slice-once ((pool tp/CpuPool)) -> i64 (!actors !ffi !try !dyn !io)
+  (let* ((w (tp/cpu-pool-threads pool)) (ctx (alloc-bytes 48))
+         (out (alloc-bytes (fx* w 8))) (golden (alloc-bytes (fx* w 8)))
+         (tids (alloc-bytes (fx* w 8)))
+         (kernel (ffi-callback slice-kernel ((lo i64) (hi i64) (ctx c-ptr)) -> i64))
+         (label (cat "slice workers w=" (str w))))
+    (ffi-memset ctx 0 48)
+    (ffi-memset out 255 (fx* w 8))
+    (ffi-memset tids 0 (fx* w 8))
+    (ffi-write-i64 ctx 8 w)
+    (ffi-write-i64 ctx 24 out)
+    (ffi-write-i64 ctx 32 tids)
+    (put-slice golden 0 w)
+    (let* ((res (tp/cpu-parallel-for-c! pool w 1 kernel ctx))
+           (arrivals (ffi-atomic-load-acq-i64 ctx 0))
+           (timeouts (ffi-atomic-load-acq-i64 ctx 16))
+           (errors (ffi-atomic-load-acq-i64 ctx 40)))
+      (check-eq (cat label " dispatch") (list 'ok w) (outcome res))
+      (check-eq (cat label " arrivals") w arrivals)
+      (check-eq (cat label " timeouts") 0 timeouts)
+      (check-eq (cat label " slice errors") 0 errors)
+      (check-eq (cat label " distinct tids") t (tids-distinct tids 0 w))
+      (check-bytes label golden out (fx* w 8))
+      (c-free ctx) (c-free out) (c-free golden) (c-free tids)
+      w)))
+
+;; Pass the slice proof at every width above one and report the widths that did.
+(def- test-dispatch-slices ((pools (list tp/CpuPool)) (acc (list i64))) -> (list i64)
+    (!actors !ffi !try !dyn !io)
+  (if (null pools) (reverse acc)
+    (let* ((pool (car pools)) (w (tp/cpu-pool-threads pool)))
+      (if (fx< w 2) (test-dispatch-slices (cdr pools) acc)
+        (test-dispatch-slices (cdr pools) (cons (slice-once pool) acc))))))
+
+;; ---- Endurance: 2,000 consecutive dispatches on one parked pool ----
+
+;; Range shapes cycled by the endurance run, as (total grain). Large, prime, odd and
+;; tiny totals mix with grains that cap the chunk count below the pool width, so the
+;; workers see full, partial and nearly empty dispatches back to back.
+(def- round-shapes () -> (list (list i64))
+  '((8191 1) (4099 1) (1009 7) (64 1) (7 1) (8191 1024) (8191 512) (3 1)))
+
+;; Consecutive dispatches in the endurance run.
+(def- ROUNDS () -> i64 2000)
+
+;; Largest index any round touches.
+(def- MAX-TOTAL () -> i64 8191)
+
+;; Value that round r stamps at index i. Successive rounds differ by an odd multiple
+;; modulo 2^31 at every index, so a stale value from any earlier round can never pass
+;; as the current round's work.
+(def- stamp-value ((r i64) (i i64)) -> i64
+  (fxand (fx+ (fx* (fx+ i (fx* r 8191)) 1103515245) 12345) 2147483647))
+
+;; Stamp and count [lo, hi). The counter bump is atomic, because an atomic increment
+;; cannot hide an overlap between chunks: both bumps land, so the count ends up too
+;; high. A plain read-modify-write could lose one of them and leave a clean total.
+(def- stamp-range ((out i64) (counters i64) (r i64) (lo i64) (hi i64)) -> i64 !ffi
+  (if (fx>= lo hi) 0
+    (progn
+      (ffi-write-i64 out (fx* lo 8) (stamp-value r lo))
+      (ffi-atomic-xadd-i64! counters (fx* lo 8) 1)
+      (stamp-range out counters r (fx+ lo 1) hi))))
+
+;; C-callable kernel over a flat context: +0 output, +8 counters, +16 round, +24 the
+;; dispatches the kernel itself has seen, and +32 the chunks it has run. Those last
+;; two are the evidence for how much work happened, since the caller's loop counter
+;; and the pool's returned chunk counts could agree with each other and still lie.
+(def- stamp-kernel ((lo i64) (hi i64) (ctx int)) -> i64 !ffi
+  (progn
+    (if (fx= lo 0) (ffi-atomic-xadd-i64! ctx 24 1) 0)
+    (ffi-atomic-xadd-i64! ctx 32 1)
+    (stamp-range (ffi-read-i64-fx ctx 0) (ffi-read-i64-fx ctx 8) (ffi-read-i64-fx ctx 16) lo hi)
+    1))
+
+;; Require every stamped value of one round to be the value its round and index call
+;; for. Checking each element is the whole claim, so this returns nothing worth
+;; comparing: a checksum of values that have just passed could only agree with the
+;; expected one.
+(def- verify-stamp ((out i64) (r i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let ((got (ffi-read-i64-fx out (fx* i 8))))
+      (if (not (fx= got (stamp-value r i)))
+        (error (cat "endurance round " (str r) ": index " (str i) " holds " (str got)
+                    ", expected " (str (stamp-value r i))))
+        (verify-stamp out r (fx+ i 1) n)))))
+
+;; Skip one space-separated field and return where the next field starts.
+(def- skip-field ((s str) (i i64)) -> i64
+  (if (fx= (byte s i) 32) (fx+ i 1) (skip-field s (fx+ i 1))))
+
+;; Read the decimal integer at i.
+(def- parse-field ((s str) (i i64) (acc i64)) -> i64
+  (let ((c (byte s i)))
+    (if (or (fx< c 48) (fx> c 57)) acc
+      (parse-field s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48))))))
+
+;; Current resident memory in KiB, from the second field of /proc/self/statm. The
+;; current figure matters more than the peak here, since a leak that the allocator
+;; hands back would still show up as growth between the two samples.
+(def- rss-kib () -> i64 (!ffi !fs-ro)
+  (let ((s (read-file "/proc/self/statm")))
+    (fx/ (fx* (parse-field s (skip-field s 0) 0) (c-sysconf 30)) 1024)))
+
+;; Warm the parked workers to their steady heap size before measuring anything. Each
+;; actor heap grows in steps and its collector only settles after a few thousand
+;; messages, so a cold sample would mistake that one-time growth for a leak. The
+;; scratch buffers keep the counters of the measured run clean.
+(def- warm-rounds ((pool tp/CpuPool) (kernel int) (ctx i64) (r i64) (n i64)) -> i64 (!actors !ffi !try !dyn)
+  (if (fx>= r n) 0
+    (let* ((shape (nth (fxmod r (length (round-shapes))) (round-shapes)))
+           (total (nth 0 shape)) (grain (nth 1 shape)))
+      (ffi-write-i64 ctx 16 r)
+      (check-eq (cat "warmup round " (str r) " chunks") (tp/cpu-chunk-count 8 total grain)
+                (ok "warmup dispatch" (tp/cpu-parallel-for-c! pool total grain kernel ctx)))
+      (warm-rounds pool kernel ctx (fx+ r 1) n))))
+
+;; Dispatch rounds r..ROUNDS-1 back to back on the same parked workers, checking the
+;; reported chunk count and every value of each round before the next one starts.
+;; Returns (reported-chunks rss-before rss-after). The round number itself is not
+;; returned, because comparing a loop counter with its own limit would prove nothing;
+;; the kernel's own counters in the context carry that claim instead.
+(def- endurance-rounds ((pool tp/CpuPool) (kernel int) (ctx i64) (out i64) (r i64)
+                        (rss0 i64) (chunks i64)) -> (list i64) (!actors !ffi !try !dyn !fs-ro)
+  (if (fx>= r (ROUNDS)) (list chunks rss0 (rss-kib))
+    (let* ((shape (nth (fxmod r (length (round-shapes))) (round-shapes)))
+           (total (nth 0 shape)) (grain (nth 1 shape)))
+      (ffi-write-i64 ctx 16 r)
+      (let ((got (ok "endurance dispatch" (tp/cpu-parallel-for-c! pool total grain kernel ctx))))
+        (check-eq (cat "endurance round " (str r) " chunks")
+                  (tp/cpu-chunk-count 8 total grain) got)
+        (verify-stamp out r 0 total)
+        (endurance-rounds pool kernel ctx out (fx+ r 1) rss0 (fx+ chunks got))))))
+
+;; How many of the cycled shapes cover index i.
+(def- shapes-covering ((shapes (list (list i64))) (i i64) (acc i64)) -> i64
+  (if (null shapes) acc
+    (shapes-covering (cdr shapes) i (fx+ acc (if (fx< i (nth 0 (car shapes))) 1 0)))))
+
+;; Every counter must equal the number of rounds that covered its index, which is the
+;; exact-coverage claim for all 2,000 dispatches at once.
+(def- verify-counters ((counters i64) (i i64)) -> i64 !ffi
+  (if (fx>= i (MAX-TOTAL)) 0
+    (let ((want (fx* (fx/ (ROUNDS) (length (round-shapes))) (shapes-covering (round-shapes) i 0)))
+          (got (ffi-read-i64-fx counters (fx* i 8))))
+      (if (not (fx= got want))
+        (error (cat "endurance coverage: index " (str i) " ran " (str got)
+                    " times, expected " (str want)))
+        (verify-counters counters (fx+ i 1))))))
+
+;; The full endurance run on the 8-thread pool. It runs before the determinism
+;; sections, whose larger buffers would otherwise raise the memory baseline and hide
+;; a slow leak in the dispatch path.
+(def- test-endurance ((pool tp/CpuPool)) -> (list i64) (!actors !ffi !try !dyn !fs-ro)
+  (let* ((n (fx+ (MAX-TOTAL) 1)) (out (alloc-bytes (fx* n 8))) (counters (alloc-bytes (fx* n 8)))
+         (ctx (alloc-bytes 64))
+         (kernel (ffi-callback stamp-kernel ((lo i64) (hi i64) (ctx c-ptr)) -> i64)))
+    (ffi-memset ctx 0 64)
+    (ffi-memset out 255 (fx* (MAX-TOTAL) 8))
+    (ffi-memset counters 0 (fx* (MAX-TOTAL) 8))
+    (ffi-write-i64 out (fx* (MAX-TOTAL) 8) -7)
+    (ffi-write-i64 counters (fx* (MAX-TOTAL) 8) -1)
+    (let* ((scratch (alloc-bytes (fx* n 8))) (scratch-counters (alloc-bytes (fx* n 8))))
+      (ffi-memset scratch-counters 0 (fx* n 8))
+      (ffi-write-i64 ctx 0 scratch)
+      (ffi-write-i64 ctx 8 scratch-counters)
+      (warm-rounds pool kernel ctx 0 8000)
+      (c-free scratch) (c-free scratch-counters))
+    (ffi-write-i64 ctx 0 out)
+    (ffi-write-i64 ctx 8 counters)
+    (ffi-write-i64 ctx 24 0)
+    (ffi-write-i64 ctx 32 0)
+    (let* ((r (endurance-rounds pool kernel ctx out 0 (rss-kib) 0))
+           (dispatches (ffi-read-i64-fx ctx 24))
+           (chunks (ffi-read-i64-fx ctx 32)))
+      ;; The kernel counted these as it ran, so a dispatch that reported success
+      ;; without running anything, or one that ran a chunk twice, shows up here.
+      (check-eq "endurance dispatches the kernel saw" (ROUNDS) dispatches)
+      (check-eq "endurance chunks the kernel ran" (nth 0 r) chunks)
+      (verify-counters counters 0)
+      (check-eq "endurance output guard" -7 (ffi-read-i64-fx out (fx* (MAX-TOTAL) 8)))
+      (check-eq "endurance counter guard" -1 (ffi-read-i64-fx counters (fx* (MAX-TOTAL) 8)))
+      ;; A duplicate or late reply would still be sitting in the mailbox here. Waiting
+      ;; briefly matters, since a reply that is merely slow looks just like no reply
+      ;; at all to a check that does not wait.
+      (check-eq "no stray worker replies" nil (recv-timeout 50))
+      ;; 128 KiB leaves room for allocator and collector settling, and nothing like
+      ;; enough for a leak in the dispatch path: even 256 bytes kept per dispatch
+      ;; would add 512 KiB over the run.
+      (check-eq (cat "resident memory stays flat: " (str (nth 1 r)) " KiB -> " (str (nth 2 r)) " KiB") t (fx<= (fx- (nth 2 r) (nth 1 r)) 128))
+      (c-free out) (c-free counters) (c-free ctx)
+      (list dispatches chunks (nth 1 r) (nth 2 r)))))
+
+;; ---- Destroy waits for busy workers ----
+
+;; First digit at or after i, for the thread-count read below. Kept here so the
+;; destroy proof does not depend on the later lifecycle helpers.
+(def- m2-scan-digit ((status str) (i i64)) -> i64
+  (let ((c (byte status i)))
+    (if (and (fx>= c 48) (fx<= c 57)) i (m2-scan-digit status (fx+ i 1)))))
+
+;; Operating-system threads in this process, from the Threads field of
+;; /proc/self/status. The destroy proof below rests on this count rather than on
+;; chunk counters, so a destroy that leaves workers alive cannot pass it.
+(def- m2-threads () -> i64 !fs-ro
+  (let* ((status (read-file "/proc/self/status"))
+         (at (txt/index-of status "\nThreads:")))
+    (if (fx< at 0) (error "/proc/self/status has no Threads field")
+      (parse-field status (m2-scan-digit status at) 0))))
+
+;; Wait briefly for the thread count to reach want, then report whatever it is.
+;; The brief wait covers the kernel exit of a just-joined worker; a worker that
+;; was never joined is not going anywhere, so the wait cannot excuse it.
+(def- m2-wait-threads ((want i64) (deadline i64)) -> i64 (!ffi !fs-ro !io)
+  (let ((n (m2-threads)))
+    (cond
+      ((fx= n want) n)
+      ((> (sys-time-ns) deadline) n)
+      (t (progn (c-usleep 10000) (m2-wait-threads want deadline))))))
+
+;; Wait briefly for the thread count to fall to at most want, then report
+;; whatever it is. A worker reports its last chunk before its operating-system
+;; thread finishes exiting, so a destroy that joined correctly can still return
+;; while the kernel is finishing the exit; the bounded poll gives that exit time
+;; to land without excusing a thread nobody stopped, which is never going
+;; anywhere. The deadline is a hard stop: it is a failure to be still above want
+;; when it expires, not a pass.
+(def- m2-wait-threads-at-most ((want i64) (deadline i64)) -> i64 (!ffi !fs-ro !io)
+  (let ((n (m2-threads)))
+    (cond
+      ((fx<= n want) n)
+      ((> (sys-time-ns) deadline) n)
+      (t (progn (c-usleep 2000) (m2-wait-threads-at-most want deadline))))))
+
+;; Require one parked pid to already be dead. Called immediately after
+;; cpu-pool-destroy! returns (before the OS thread-count poll), a monitor on a
+;; dead pid posts '(down pid noproc) at once, while a monitor on a worker a
+;; non-joining destroy left alive posts its later exit ('normal on a clean
+;; stop), so the reason distinguishes a joined destroy from an unjoined one.
+;; The selective receive matches this pid only, leaving the dispatcher reply
+;; for its own wait.
+(def- expect-noproc ((w pid) (deadline-ms i64)) -> i64 (!actors !io)
+  (progn
+    (monitor w)
+    (check-eq (cat "destroy proof worker " (format-sexp w) " reason")
+              'noproc
+              (recv-match ((list 'down p r) :when (equal p w) r)
+                          ((:after deadline-ms) (error "destroy proof: worker exit notice never arrived"))))
+    1))
+
+;; Require every parked pid to already be dead, counting the workers checked.
+(def- expect-all-noproc ((ws (list pid)) (acc i64)) -> i64 (!actors !io)
+  (if (null ws) acc (expect-all-noproc (cdr ws) (fx+ acc (expect-noproc (car ws) 5000)))))
+
+;; Kernel for the destroy proof, over a context with +0 started workers, +8 finished
+;; chunks and +16 the dispatcher chunk. The +8 count moves as the very last step of
+;; each worker chunk, just before the chunk returns, so it marks work that has
+;; finished on the worker itself. It does not mark actor exit: someone still has to
+;; send the worker its stop and the actor still has to leave after that, so only
+;; the monitor checks below decide whether destroy waited for the actors. The
+;; dispatcher chunk is never counted there, so a slow dispatcher cannot make the
+;; expected total look wrong. Each worker chunk holds for 60 ms, so a destroy that
+;; returned without waiting would still see finished chunks below three.
+(def- busy-kernel ((lo i64) (hi i64) (ctx int)) -> i64 (!ffi)
+  (if (fx= lo 0)
+    (progn (ffi-atomic-xadd-i64! ctx 16 1) 1)
+    (progn
+      (ffi-atomic-xadd-i64! ctx 0 1)
+      (c-usleep 60000)
+      (ffi-atomic-xadd-i64! ctx 8 1)
+      1)))
+
+;; Wait until want worker chunks have started, or fail after the deadline.
+(def- wait-started ((ctx int) (want i64) (deadline i64)) -> any (!ffi !io)
+  (cond
+    ((>= (ffi-atomic-load-acq-i64 ctx 0) want) (ffi-atomic-load-acq-i64 ctx 0))
+    ((> (sys-time-ns) deadline) (error "destroy proof: workers never started"))
+    (t (progn (c-usleep 1000) (wait-started ctx want deadline)))))
+
+;; Wait for the dispatcher to announce it is parked before the thread count is
+;; read, so the count below includes the dispatcher thread exactly once. The
+;; symbol arrives through a mailbox copy, so the comparison uses equal, and the
+;; ok wrapper of recv-timeout is unwrapped first.
+(def- wait-m2-ready ((deadline i64)) -> any (!actors !io)
+  (let* ((r (recv-timeout 100))
+         (m (if (and (pairp r) (eq (car r) 'ok)) (cdr r) r)))
+    (cond
+      ((equal m 'ready) m)
+      ((> (sys-time-ns) deadline) (error "destroy proof: dispatcher never ready"))
+      (t (wait-m2-ready deadline)))))
+
+;; Wait for the dispatcher result, unwrapping the recv-timeout pair.
+(def- wait-m2-done ((deadline i64)) -> any (!actors !io)
+  (let ((m (recv-timeout 100)))
+    (cond
+      ((and (pairp m) (eq (car m) 'ok)) (cdr m))
+      ((not (null m)) m)
+      ((> (sys-time-ns) deadline) (error "destroy proof: dispatcher never replied"))
+      (t (wait-m2-done deadline)))))
+
+;; Wait for the go message that carries the pool to the dispatcher.
+(def- wait-m2-go ((deadline i64)) -> tp/CpuPool (!actors !io)
+  (let* ((r (recv-timeout 100))
+         (m (if (and (pairp r) (eq (car r) 'ok)) (cdr r) r)))
+    (cond
+      ((and (pairp m) (equal (car m) 'go)) (nth 1 m))
+      ((> (sys-time-ns) deadline) (error "destroy proof: go never arrived"))
+      (t (wait-m2-go deadline)))))
+
+;; Wait for the release that lets the dispatcher exit after the thread check.
+(def- wait-m2-release ((deadline i64)) -> any (!actors !io)
+  (let* ((r (recv-timeout 100))
+         (m (if (and (pairp r) (eq (car r) 'ok)) (cdr r) r)))
+    (cond
+      ((equal m 'release) m)
+      ((> (sys-time-ns) deadline) (error "destroy proof: release never arrived"))
+      (t (wait-m2-release deadline)))))
+
+;; A spawned dispatcher keeps workers busy while the caller destroys the pool.
+;; The dispatcher is parked first, so t0 counts it once; t1 proves pool creation
+;; added exactly three workers. Whether the worker actors actually exited before
+;; destroy returned is decided by monitoring each parked pid immediately after
+;; cpu-pool-destroy! returns (before the OS thread-count poll): an
+;; already-exited pid yields 'noproc, while a worker a non-joining destroy left
+;; alive yields its later exit ('normal on a clean stop), so the reason catches
+;; any unjoined worker before it has time to exit on its own. The
+;; operating-system thread count is then given a bounded poll rather than an
+;; instant read, because a worker actor can exit before its operating-system
+;; thread finishes tearing down, so an instant read can still count a thread
+;; that is already leaving. The dispatcher waits with a fifteen second
+;; limit while the caller waits with five, so the two never expire together and
+;; hide a leaked worker.
+(def- test-destroy-waits () -> i64 (!actors !ffi !try !dyn !io !fs-ro)
+  (let* ((ctx (alloc-bytes 24))
+         (kernel (ffi-callback busy-kernel ((lo i64) (hi i64) (ctx c-ptr)) -> i64))
+         (parent (self)))
+    (ffi-memset ctx 0 24)
+    (let ((dispatcher (spawn
+                        (lambda ()
+                          (progn
+                            (send parent 'ready)
+                            (let ((pool (wait-m2-go (+ (sys-time-ns) 15000000000))))
+                              (let ((r (tp/cpu-parallel-for-c! pool 4 1 kernel ctx)))
+                                (send parent (list 'm2-done (outcome r)
+                                                   (ffi-atomic-load-acq-i64 ctx 8)
+                                                   (ffi-atomic-load-acq-i64 ctx 16)))
+                                (wait-m2-release (+ (sys-time-ns) 15000000000))
+                                1))))
+                        nil)))
+      (wait-m2-ready (+ (sys-time-ns) 5000000000))
+      (let* ((t0 (m2-threads))
+             (pool (tp/cpu-pool-create 4))
+             (t1 (m2-threads)))
+        (check-eq "destroy proof pool width" 4 (tp/cpu-pool-threads pool))
+        (check-eq "destroy proof threads after pool create" (fx+ t0 3) t1)
+        (send dispatcher (list 'go pool))
+        (wait-started ctx 3 (+ (sys-time-ns) 5000000000))
+        (check-eq "destroy proof started" 3 (ffi-atomic-load-acq-i64 ctx 0))
+        ;; The pool's own worker list names the parked actors destroy must join.
+        ;; A closure dispatch would only name short-lived spawns that exit at
+        ;; reply, so reading the worker list here is what makes the monitor
+        ;; check below mean anything to destroy.
+        (let ((workers (at pool 2)))
+          (check-eq "destroy proof parked workers" 3 (length workers))
+          (let* ((t-start (sys-time-ns))
+                 (joined (tp/cpu-pool-destroy! pool))
+                 (finished-at-return (ffi-atomic-load-acq-i64 ctx 8))
+                 (exited-at-return (expect-all-noproc workers 0))
+                 (threads-settled (m2-wait-threads-at-most t0 (+ (sys-time-ns) 1000000000)))
+                 (elapsed (- (sys-time-ns) t-start)))
+            (check-eq "destroy proof joined" 3 joined)
+            (check-eq "destroy proof workers exited before destroy" 3 exited-at-return)
+            (check-eq "destroy proof threads back at baseline" t (fx<= threads-settled t0))
+            (check-eq "destroy returned after busy workers finished" 3 finished-at-return)
+            (check-eq "destroy proof bounded wait" t (< elapsed 5000000000))
+            (send dispatcher 'release)
+            (let ((msg (wait-m2-done (+ (sys-time-ns) 5000000000))))
+              (check-eq "destroy dispatch result" (list 'ok 4) (nth 1 msg))
+              (check-eq "destroy dispatch workers done" 3 (nth 2 msg))
+              (check-eq "destroy dispatch dispatcher done" 1 (nth 3 msg))
+              (check-eq "destroy proof threads after dispatcher exit" (fx- t0 1)
+                (m2-wait-threads (fx- t0 1) (+ (sys-time-ns) 5000000000)))
+              (c-free ctx)
+              1)))))))
+
+;; ---- f32 GEMM determinism ----
+
+;; One GEMM shape, transpose mode and scaling at every width, against simd-gemm-f32.
+;; Strides leave gaps in every operand, and the gaps in C must stay untouched.
+(def- gemm-case ((pools (list tp/CpuPool)) (ta bool) (tb bool) (m i64) (n i64) (k i64)
+                 (alpha f64) (beta f64)) -> (list i64) (!actors !ffi !try !dyn)
+  (let* ((lda (fx+ (if ta m k) 3)) (ldb (fx+ (if tb k n) 1)) (ldc (fx+ n 2)) (cn (fx* m ldc))
+         (nb (guarded (fx* cn 4)))
+         (a (rand-f32 (fx* (if ta k m) lda) 3)) (b (rand-f32 (fx* (if tb n k) ldb) 5))
+         (init (sentinel nb 7)))
+    (put-rand-f32 init 0 cn 11)
+    (let* ((golden (clone init nb)) (got (alloc-bytes nb))
+           (label (cat "gemm " (format-sexp (list ta tb m n k alpha beta)))))
+      (check-eq label 0 (sk/simd-gemm-f32 ta tb m n k alpha a lda b ldb beta golden ldc))
+      (let ((chunks (sweep pools label golden init got nb
+                      (lambda ((pool tp/CpuPool))
+                        (ok label (mt/mt-gemm-f32 pool ta tb m n k alpha a lda b ldb beta got ldc)))
+                      nil)))
+        (c-free a) (c-free b) (c-free init) (c-free golden) (c-free got)
+        chunks))))
+
+;; All four transpose modes with real scaling, plus the plain product in two modes.
+(def- gemm-modes ((pools (list tp/CpuPool)) (m i64) (n i64) (k i64)) -> i64 (!actors !ffi !try !dyn)
+  (total-runs
+    (list (gemm-case pools nil nil m n k -0.75 0.5) (gemm-case pools nil t m n k -0.75 0.5)
+          (gemm-case pools t nil m n k -0.75 0.5) (gemm-case pools t t m n k -0.75 0.5)
+          (gemm-case pools nil nil m n k 1.0 0.0) (gemm-case pools t t m n k 0.0 0.5))))
+
+;; Shapes with empty, single, odd and prime sizes, fewer rows than threads, and a
+;; product large enough to use twelve threads.
+(def- gemm-shapes () -> (list (list i64))
+  '((0 5 7) (5 0 7) (5 7 0) (1 1 1) (2 3 5) (13 17 19) (1 257 31) (3 257 131) (7 129 127)
+    (29 131 67) (61 53 97) (131 67 129) (257 131 127)))
+
+;; Determinism over all shapes, then the chunk counts that prove real splitting.
+(def- test-gemm ((pools (list tp/CpuPool))) -> i64 (!actors !ffi !try !dyn)
+  (fx+ (each-shape (lambda ((m i64) (n i64) (k i64)) (gemm-modes pools m n k)) (gemm-shapes) 0)
+       (total-runs
+         (list (check-chunks "gemm chunks, large" (widths)
+                 (gemm-case pools nil nil 257 131 127 1.0 0.0))
+               (check-chunks "gemm chunks, transposed" (widths)
+                 (gemm-case pools t t 257 131 127 1.0 0.0))
+               ;; Three rows cannot use more than three threads, however wide the pool is.
+               (check-chunks "gemm chunks, three rows" '(1 2 3 3 3 3 3)
+                 (gemm-case pools nil nil 3 509 331 1.0 0.0))
+               (check-chunks "gemm chunks, empty" '(0 0 0 0 0 0 0)
+                 (gemm-case pools nil nil 0 5 7 1.0 0.0))))))
+
+;; ---- bf16 GEMM determinism ----
+
+;; One bf16 product at every width, against the CPU_BF16_GEMM verb.
+(def- bf16-case ((pools (list tp/CpuPool)) (reg rt/VerbRegistry) (ta bool) (tb bool)
+                 (m i64) (n i64) (k i64) (wild bool)) -> (list i64) (!actors !ffi !try !dyn)
+  (let* ((st (rt/rt-state-new 1))
+         (a (alloc st (rt/DT-BF16) (if ta (list k m) (list m k))))
+         (b (alloc st (rt/DT-BF16) (if tb (list n k) (list k n))))
+         (nb (guarded (fx* (fx* m n) 2))) (init (sentinel nb 13))
+         (label (cat "bf16 " (format-sexp (list ta tb m n k wild)))))
+    (fill-bf16 (rt/tensorslot-host-ptr a) 0 (fx* m k) 11 wild)
+    (fill-bf16 (rt/tensorslot-host-ptr b) 0 (fx* k n) 13 wild)
+    (let* ((want (run-verb reg st "CPU_BF16_GEMM"
+                   (list (handle a) (handle b) (if ta "1" "0") (if tb "1" "0"))))
+           (golden (clone init nb)) (got (alloc-bytes nb)))
+      (c-memcpy golden (rt/tensorslot-host-ptr want) (fx* (fx* m n) 2))
+      (let ((chunks (sweep pools label golden init got nb
+                      (lambda ((pool tp/CpuPool))
+                        (ok label (mt/mt-bf16-gemm-f32 pool ta tb m n k
+                                    (rt/tensorslot-host-ptr a) (rt/tensorslot-host-ptr b) got)))
+                      nil)))
+        (c-free init) (c-free golden) (c-free got)
+        (rt/rt-state-destroy! st)
+        chunks))))
+
+;; All four transpose modes with ordinary values, plus extreme magnitudes in two.
+(def- bf16-modes ((pools (list tp/CpuPool)) (reg rt/VerbRegistry) (m i64) (n i64) (k i64)) -> i64
+    (!actors !ffi !try !dyn)
+  (total-runs
+    (list (bf16-case pools reg nil nil m n k nil) (bf16-case pools reg nil t m n k nil)
+          (bf16-case pools reg t nil m n k nil) (bf16-case pools reg t t m n k nil)
+          (bf16-case pools reg nil nil m n k t) (bf16-case pools reg t t m n k t))))
+
+;; Determinism over all shapes, then the chunk counts that prove real splitting.
+;; The one-row shapes need their own sizes here, because the one-row shapes above are
+;; far too small to split at all: 1x257x31 is 65 column tiles against a grain of 61,
+;; which is a single chunk at every width. At 1x509x331 there are 128 tiles against
+;; a grain of 6, so a kernel that gave up on a lone row, or capped it at one thread,
+;; would show up in the counts even though its bytes were right.
+(def- test-bf16 ((pools (list tp/CpuPool))) -> i64 (!actors !ffi !try !dyn)
+  (let ((reg (bf/register-bf16-verbs! (rt/verb-registry-new))))
+    (fx+ (each-shape (lambda ((m i64) (n i64) (k i64)) (bf16-modes pools reg m n k)) (gemm-shapes) 0)
+         (total-runs
+           (list (check-chunks "bf16 chunks, large" (widths)
+                   (bf16-case pools reg nil nil 257 131 127 nil))
+                 ;; One row still splits across column tiles, unlike the f32 kernel.
+                 (check-chunks "bf16 chunks, one row" (widths)
+                   (bf16-case pools reg nil nil 1 509 331 nil))
+                 (check-chunks "bf16 chunks, one row transposed" (widths)
+                   (bf16-case pools reg t t 1 509 331 nil))
+                 (check-chunks "bf16 chunks, one row wild" (widths)
+                   (bf16-case pools reg nil t 1 509 331 t))
+                 ;; One column is the mirror case: the tiles run down the rows instead.
+                 (check-chunks "bf16 chunks, one column" (widths)
+                   (bf16-case pools reg nil nil 509 1 331 nil))
+                 (check-chunks "bf16 chunks, empty" '(0 0 0 0 0 0 0)
+                   (bf16-case pools reg nil nil 5 0 7 nil)))))))
+
+;; ---- Table-batched embedding determinism ----
+
+;; Offsets of bags whose lengths cycle through 0..6, so empty bags are common and the
+;; bags a worker receives never hold equal amounts of work.
+(def- fill-offsets ((x rt/TensorSlot) (i i64) (n i64) (at-i i64)) -> i64 !ffi
+  (progn
+    (ffi-write-i64 (rt/tensorslot-host-ptr x) (fx* i 8) at-i)
+    (if (fx>= i n) at-i (fill-offsets x (fx+ i 1) n (fx+ at-i (fxmod (fx* i 3) 7))))))
+
+;; Total length of the first n such bags.
+(def- bags-length ((i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (bags-length (fx+ i 1) n (fx+ acc (fxmod (fx* i 3) 7)))))
+
+;; Fill n positions with random rows below `rows`.
+(def- fill-indices ((x rt/TensorSlot) (i i64) (n i64) (rows i64) (s i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn
+      (ffi-write-i64 (rt/tensorslot-host-ptr x) (fx* i 8) (fxmod (fxshr s 6) rows))
+      (fill-indices x (fx+ i 1) n rows (lcg s)))))
+
+;; One pooled batch at every width, against the TBE_FWD verb.
+(def- tbe-case ((pools (list tp/CpuPool)) (reg rt/VerbRegistry) (bags i64) (dim i64)
+                (weighted bool) (mean bool)) -> (list i64) (!actors !ffi !try !dyn)
+  (let* ((st (rt/rt-state-new 1)) (rows 211) (n (bags-length 0 bags 0))
+         (w (alloc st (rt/DT-F32) (list rows dim))) (ro (alloc st (rt/DT-I64) '(2)))
+         (off (alloc st (rt/DT-I64) (list (fx+ bags 1)))) (idx (alloc st (rt/DT-I64) (list n)))
+         (psw (alloc st (rt/DT-F32) (list n)))
+         (nb (guarded (fx* (fx* bags dim) 4))) (init (sentinel nb 17))
+         (label (cat "tbe " (format-sexp (list bags dim weighted mean)))))
+    (put-rand-f32 (rt/tensorslot-host-ptr w) 0 (fx* rows dim) 29)
+    (put-rand-f32 (rt/tensorslot-host-ptr psw) 0 n 31)
+    (ffi-write-i64 (rt/tensorslot-host-ptr ro) 8 rows)
+    (fill-offsets off 0 bags 0)
+    (check-eq "offsets stored" n (ffi-read-i64-fx (rt/tensorslot-host-ptr off) (fx* bags 8)))
+    (fill-indices idx 0 n rows 37)
+    (let* ((want (run-verb reg st "TBE_FWD"
+                   (list (handle w) (handle ro) (handle idx) (handle off)
+                         (if weighted (handle psw) "none") (str bags) "1" (str dim) (if mean "1" "0"))))
+           (golden (clone init nb)) (got (alloc-bytes nb)))
+      (c-memcpy golden (rt/tensorslot-host-ptr want) (fx* (fx* bags dim) 4))
+      (let ((chunks (sweep pools label golden init got nb
+                      (lambda ((pool tp/CpuPool))
+                        (ok label (mt/mt-tbe-fwd-f32 pool (rt/tensorslot-host-ptr w)
+                                    (rt/tensorslot-host-ptr off) (rt/tensorslot-host-ptr idx)
+                                    (if weighted (rt/tensorslot-host-ptr psw) 0) got bags dim mean)))
+                      nil)))
+        (c-free init) (c-free golden) (c-free got)
+        (rt/rt-state-destroy! st)
+        chunks))))
+
+;; Both pooling modes, with and without per-sample weights.
+(def- tbe-modes ((pools (list tp/CpuPool)) (reg rt/VerbRegistry) (bags i64) (dim i64)) -> i64
+    (!actors !ffi !try !dyn)
+  (total-runs
+    (list (tbe-case pools reg bags dim nil nil) (tbe-case pools reg bags dim nil t)
+          (tbe-case pools reg bags dim t nil) (tbe-case pools reg bags dim t t))))
+
+;; Determinism over batch shapes, then the chunk counts that prove real splitting.
+(def- test-tbe ((pools (list tp/CpuPool))) -> i64 (!actors !ffi !try !dyn)
+  (let* ((reg (tbe/register-tbe-verbs! (rt/verb-registry-new)))
+         (n (each-shape (lambda ((bags i64) (dim i64) (_k i64)) (tbe-modes pools reg bags dim))
+              '((0 8 0) (1 1 0) (2 3 0) (5 0 0) (7 13 0) (101 17 0) (1009 31 0) (4099 64 0) (8191 33 0)) 0)))
+    (fx+ n (total-runs
+             (list (check-chunks "tbe chunks, large" (widths) (tbe-case pools reg 4099 64 t t))
+                   (check-chunks "tbe chunks, empty" '(0 0 0 0 0 0 0)
+                     (tbe-case pools reg 0 8 nil nil)))))))
+
+;; ---- Elementwise determinism ----
+
+;; Write raw f32 bits at i, when the buffer is long enough to hold them.
+(def- put-bits ((p i64) (i i64) (n i64) (v i64)) -> i64 !ffi
+  (if (fx< i n)
+    (progn (ffi-write-i32 p (fx* i 4) (if (fx> v 2147483647) (fx- v 4294967296) v)) 0)
+    0))
+
+;; Plant zeros, infinities, a NaN, the largest finite value and subnormals at the
+;; front of both operands. The pairings make NaN from opposite infinities and overflow
+;; from finite inputs, and the split must not change any of those bits either.
+(def- plant-specials ((a i64) (b i64) (n i64)) -> i64 !ffi
+  (progn
+    (put-bits a 0 n 0) (put-bits a 1 n 2147483648) (put-bits a 2 n 2139095040)
+    (put-bits a 3 n 4286578688) (put-bits a 4 n 2143289344) (put-bits a 5 n 2130706431)
+    (put-bits a 6 n 1) (put-bits a 7 n 8388607)
+    (put-bits b 0 n 2147483648) (put-bits b 1 n 0) (put-bits b 2 n 4286578688)
+    (put-bits b 3 n 2139095040) (put-bits b 4 n 1065353216) (put-bits b 5 n 2130706431)
+    (put-bits b 6 n 2130706431) (put-bits b 7 n 1)
+    0))
+
+;; Reference sum, one element at a time in Alien.
+(def- ref-add ((dst i64) (a i64) (b i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn
+      (ffi-write-f32 dst (fx* i 4) (f64+ (ffi-read-f32 a (fx* i 4)) (ffi-read-f32 b (fx* i 4))))
+      (ref-add dst a b (fx+ i 1) n))))
+
+;; Add and SiLU at one length and every width. Add checks against the scalar reference
+;; above, and SiLU against simd-silu-f32.
+(def- ew-case ((pools (list tp/CpuPool)) (n i64)) -> i64 (!actors !ffi !try !dyn)
+  (let* ((a (rand-f32 n 17)) (b (rand-f32 n 19)) (nb (guarded (fx* n 4)))
+         (init (sentinel nb 23)) (golden (clone init nb)) (got (alloc-bytes nb)))
+    (plant-specials a b n)
+    (ref-add golden a b 0 n)
+    (let ((add-chunks (sweep pools (cat "add n=" (str n)) golden init got nb
+                        (lambda ((pool tp/CpuPool)) (ok "add" (mt/mt-ew-add-f32 pool got a b n))) nil)))
+      (c-memcpy golden init nb)
+      (sk/simd-silu-f32 golden a n)
+      (let ((silu-chunks (sweep pools (cat "silu n=" (str n)) golden init got nb
+                           (lambda ((pool tp/CpuPool)) (ok "silu" (mt/mt-ew-silu-f32 pool got a n))) nil)))
+        ;; The longest length clears the add grain of 42,858 elements and the SiLU
+        ;; grain of 6,001 at twelve threads, so both kernels must report the full
+        ;; width there rather than a capped split.
+        (if (fx= n 600011)
+          (progn (check-eq "add chunks, large" (widths) add-chunks)
+                 (check-eq "silu chunks, large" (widths) silu-chunks))
+          0)
+        (if (fx= n 0)
+          (progn (check-eq "add chunks, empty" '(0 0 0 0 0 0 0) add-chunks)
+                 (check-eq "silu chunks, empty" '(0 0 0 0 0 0 0) silu-chunks))
+          0)
+        (c-free a) (c-free b) (c-free init) (c-free golden) (c-free got)
+        (total-runs (list add-chunks silu-chunks))))))
+
+;; In-place add and SiLU at every width. The length does double duty here: no width
+;; divides it, so the chunks never end evenly, and it clears the add grain of 42,858
+;; elements twelve times over. A shorter vector would leave the add in two chunks
+;; however wide the pool was, which is exactly the cap this has to be able to see.
+(def- ew-in-place ((pools (list tp/CpuPool))) -> i64 (!actors !ffi !try !dyn)
+  (let* ((n 600011) (a (rand-f32 n 41)) (b (rand-f32 n 43)) (nb (guarded (fx* n 4)))
+         (init (sentinel nb 47)) (golden (sentinel nb 47)) (work (alloc-bytes nb)))
+    (plant-specials a b n)
+    (c-memcpy init a (fx* n 4))
+    (c-memcpy golden init nb)
+    (sk/simd-silu-f32 golden a n)
+    (let ((silu-chunks (sweep pools "silu in place" golden init work nb
+                         (lambda ((pool tp/CpuPool)) (ok "silu in place" (mt/mt-ew-silu-f32 pool work work n))) nil)))
+      (c-memcpy golden init nb)
+      (ref-add golden a b 0 n)
+      (let ((add-chunks (sweep pools "add in place" golden init work nb
+                          (lambda ((pool tp/CpuPool)) (ok "add in place" (mt/mt-ew-add-f32 pool work work b n))) nil)))
+        (c-free a) (c-free b) (c-free init) (c-free golden) (c-free work)
+        (total-runs
+          (list (check-chunks "silu chunks, in place" (widths) silu-chunks)
+                (check-chunks "add chunks, in place" (widths) add-chunks)))))))
+
+;; Lengths around the unroll width, primes, and lengths that use every thread.
+(def- test-ew ((pools (list tp/CpuPool))) -> i64 (!actors !ffi !try !dyn)
+  (let ((n (each-shape (lambda ((n i64) (_a i64) (_b i64)) (ew-case pools n))
+             '((0 0 0) (1 0 0) (2 0 0) (3 0 0) (4 0 0) (5 0 0) (7 0 0) (8 0 0) (9 0 0) (31 0 0)
+               (127 0 0) (1009 0 0) (8209 0 0) (65537 0 0) (100003 0 0) (600011 0 0)) 0)))
+    (fx+ n (ew-in-place pools))))
+
+;; ---- What the operating system saw ----
+
+;; The pool reports its own widths, joins and chunk counts, and a broken pool could
+;; report all of them correctly while doing something else. These helpers read the
+;; process from /proc instead, so the lifecycle and width checks below rest on
+;; evidence the code under test does not produce.
+
+;; First digit at or after i. Shares the destroy proof scan so the two lifecycle
+;; proofs read the thread count through one implementation.
+(def- skip-to-digit ((status str) (i i64)) -> i64
+  (m2-scan-digit status i))
+
+;; Operating-system threads in this process, from the Threads field of
+;; /proc/self/status. Shares m2-threads so the lifecycle checks agree on one read.
+(def- process-threads () -> i64 !fs-ro
+  (m2-threads))
+
+;; Wait briefly for the thread count to reach want, then report whatever it is.
+;; Threads that have been joined can still be finishing their exit in the kernel,
+;; and threads nobody stopped are not going anywhere, so the wait separates those
+;; two without excusing the second. It sleeps rather than receiving, since receiving
+;; could swallow an exit notice that a later check needs to find. Shares
+;; m2-wait-threads so the waits agree on one loop.
+(def- wait-threads ((want i64) (deadline i64)) -> i64 (!ffi !fs-ro !io)
+  (m2-wait-threads want deadline))
+
+;; The thread count once it has had five seconds to settle at want.
+(def- settled-threads ((want i64)) -> i64 (!ffi !fs-ro !io)
+  (wait-threads want (+ (sys-time-ns) 5000000000)))
+
+;; CPU nanoseconds one thread has spent running, the first field of its schedstat.
+;; The kernel accounts this whether or not anyone is watching, and a parked thread
+;; that never wakes gains none of it.
+(def- task-cpu-ns ((tid str)) -> i64 !fs-ro
+  (parse-field (read-file (cat "/proc/self/task/" tid "/schedstat")) 0 0))
+
+;; Snapshot the CPU time of each thread in tids, as (tid nanoseconds) pairs.
+(def- snapshot-from ((tids (list str)) (acc (list any))) -> (list any) !fs-ro
+  (if (null tids) (reverse acc)
+    (snapshot-from (cdr tids) (cons (list (car tids) (task-cpu-ns (car tids))) acc))))
+
+;; CPU time of every thread in the process right now.
+(def- cpu-snapshot () -> (list any) !fs-ro
+  (snapshot-from (sys-readdir "/proc/self/task") nil))
+
+;; CPU time a snapshot holds for tid.
+(def- snapshot-cpu ((snap (list any)) (tid str)) -> i64
+  (cond
+    ((null snap) (error (cat "thread " tid " appeared during a width probe")))
+    ((equal (nth 0 (car snap)) tid) (nth 1 (car snap)))
+    (t (snapshot-cpu (cdr snap) tid))))
+
+;; Threads that did real work between two snapshots. Each probe below gives every
+;; participating thread well over a millisecond of kernel work, so 100 microseconds
+;; sits far below a worker and far above a parked thread, which gains nothing at all.
+(def- working-threads ((before (list any)) (after (list any)) (acc i64)) -> i64
+  (if (null after) acc
+    (let* ((task (car after))
+           (gained (fx- (nth 1 task) (snapshot-cpu before (nth 0 task)))))
+      (working-threads before (cdr after) (fx+ acc (if (fx>= gained 100000) 1 0))))))
+
+;; Threads that gained at least thresh nanoseconds between two snapshots. The
+;; single-call probes use this directly, so an empty callback whose workers only
+;; wake up cannot accumulate dispatch overhead across repeated calls to pass.
+(def- working-above ((before (list any)) (after (list any)) (thresh i64) (acc i64)) -> i64
+  (if (null after) acc
+    (let* ((task (car after))
+           (gained (fx- (nth 1 task) (snapshot-cpu before (nth 0 task)))))
+      (working-above before (cdr after) thresh (fx+ acc (if (fx>= gained thresh) 1 0))))))
+
+;; Per-thread CPU gains between two snapshots, as a list of nanoseconds.
+(def- snapshot-gains ((before (list any)) (after (list any)) (acc (list i64))) -> (list i64)
+  (if (null after) (reverse acc)
+    (let* ((task (car after))
+           (gained (fx- (nth 1 task) (snapshot-cpu before (nth 0 task)))))
+      (snapshot-gains before (cdr after) (cons gained acc)))))
+
+;; Sum of per-thread CPU gains.
+(def- gains-sum ((gs (list i64)) (acc i64)) -> i64
+  (if (null gs) acc (gains-sum (cdr gs) (fx+ acc (car gs)))))
+
+;; Largest per-thread CPU gain, or zero when no thread gained.
+(def- gains-max ((gs (list i64)) (acc i64)) -> i64
+  (if (null gs) acc
+    (gains-max (cdr gs) (if (fx> (car gs) acc) (car gs) acc))))
+
+;; ---- Switching the runtime width mid-run ----
+
+;; The rig for verb switching: one runtime whose CPU_MT verbs run on the 12-thread
+;; pool, so CPU_SET_THREADS alone decides how much of that pool each call may use.
+(struct Rig
+  (st rt/RtState) (reg rt/VerbRegistry) (x rt/TensorSlot) (y rt/TensorSlot)
+  (a rt/TensorSlot) (b rt/TensorSlot) (ba rt/TensorSlot) (bb rt/TensorSlot)
+  (w rt/TensorSlot) (off rt/TensorSlot) (idx rt/TensorSlot) (psw rt/TensorSlot)
+  (silu i64) (add i64) (gemm i64) (bf16 i64) (pooled i64))
+
+;; Elements in the verb vectors, long enough to split twelve ways in both kernels.
+(def- VERB-N () -> i64 600011)
+
+;; Bags in the verb batch, also long enough for twelve chunks at dimension 64.
+(def- VERB-BAGS () -> i64 8191)
+
+;; Copy a result tensor into a fresh golden buffer of n bytes, then free the tensor.
+(def- golden-of ((st rt/RtState) (out rt/TensorSlot) (n i64)) -> i64 !ffi
+  (let ((golden (clone (rt/tensorslot-host-ptr out) n)))
+    (ok "free golden result" (rt/rt-tensor-free! st (rt/tensorslot-handle out)))
+    golden))
+
+;; Build the rig and compute its golden outputs once, before any switching. The
+;; bf16 and embedding goldens come from the single-threaded CPU_BF16_GEMM and
+;; TBE_FWD verbs, and every shape here clears its grain twelve times over, so none of
+;; the five verbs has an excuse for staying on fewer threads than it was given.
+(def- build-rig ((pool tp/CpuPool)) -> Rig (!actors !ffi !try !dyn)
+  (let* ((st (rt/rt-state-new 1))
+         (reg (mt/register-mt-accel-verbs-on!
+                (tbe/register-tbe-verbs!
+                  (bf/register-bf16-verbs! (tp/register-thread-pool-verbs! (rt/verb-registry-new))))
+                pool))
+         (x (alloc st (rt/DT-F32) (list (VERB-N)))) (y (alloc st (rt/DT-F32) (list (VERB-N))))
+         (a (alloc st (rt/DT-F32) '(257 193))) (b (alloc st (rt/DT-F32) '(193 131)))
+         (ba (alloc st (rt/DT-BF16) '(129 193))) (bb (alloc st (rt/DT-BF16) '(193 257)))
+         (n (bags-length 0 (VERB-BAGS) 0))
+         (w (alloc st (rt/DT-F32) '(211 64))) (ro (alloc st (rt/DT-I64) '(2)))
+         (off (alloc st (rt/DT-I64) (list (fx+ (VERB-BAGS) 1)))) (idx (alloc st (rt/DT-I64) (list n)))
+         (psw (alloc st (rt/DT-F32) (list n)))
+         (silu (alloc-bytes (fx* (VERB-N) 4))) (add (alloc-bytes (fx* (VERB-N) 4)))
+         (gemm (alloc-bytes (fx* (fx* 257 131) 4))))
+    (put-rand-f32 (rt/tensorslot-host-ptr x) 0 (VERB-N) 53)
+    (put-rand-f32 (rt/tensorslot-host-ptr y) 0 (VERB-N) 59)
+    (put-rand-f32 (rt/tensorslot-host-ptr a) 0 (fx* 257 193) 61)
+    (put-rand-f32 (rt/tensorslot-host-ptr b) 0 (fx* 193 131) 67)
+    (put-rand-f32 (rt/tensorslot-host-ptr w) 0 (fx* 211 64) 71)
+    (put-rand-f32 (rt/tensorslot-host-ptr psw) 0 n 73)
+    (fill-bf16 (rt/tensorslot-host-ptr ba) 0 (fx* 129 193) 79 nil)
+    (fill-bf16 (rt/tensorslot-host-ptr bb) 0 (fx* 193 257) 83 nil)
+    (ffi-write-i64 (rt/tensorslot-host-ptr ro) 8 211)
+    (fill-offsets off 0 (VERB-BAGS) 0)
+    (check-eq "verb offsets stored" n
+      (ffi-read-i64-fx (rt/tensorslot-host-ptr off) (fx* (VERB-BAGS) 8)))
+    (fill-indices idx 0 n 211 89)
+    (plant-specials (rt/tensorslot-host-ptr x) (rt/tensorslot-host-ptr y) (VERB-N))
+    (sk/simd-silu-f32 silu (rt/tensorslot-host-ptr x) (VERB-N))
+    (ref-add add (rt/tensorslot-host-ptr x) (rt/tensorslot-host-ptr y) 0 (VERB-N))
+    (check-eq "verb gemm reference" 0
+      (sk/simd-gemm-f32 nil nil 257 131 193 1.0 (rt/tensorslot-host-ptr a) 193
+                        (rt/tensorslot-host-ptr b) 131 0.0 gemm 131))
+    (make-rig st reg x y a b ba bb w off idx psw silu add gemm
+      (golden-of st (run-verb reg st "CPU_BF16_GEMM"
+                      (list (handle ba) (handle bb) "0" "0")) (fx* (fx* 129 257) 2))
+      (golden-of st (run-verb reg st "TBE_FWD"
+                      (list (handle w) (handle ro) (handle idx) (handle off) (handle psw)
+                            (str (VERB-BAGS)) "1" "64" "1")) (fx* (fx* (VERB-BAGS) 64) 4)))))
+
+;; All five CPU_MT verbs, as (name arguments golden bytes probe-runs). The run counts
+;; differ because the kernels do: repeated calls put the work of every participating
+;; thread comfortably past the CPU-time threshold without making the suite heavy.
+(def- verb-cases ((g Rig)) -> (list any)
+  (list (list "CPU_MT_SILU_F32" (list (handle (rig-x g))) (rig-silu g) (fx* (VERB-N) 4) 6)
+        (list "CPU_MT_ADD_F32" (list (handle (rig-x g)) (handle (rig-y g)))
+              (rig-add g) (fx* (VERB-N) 4) 48)
+        (list "CPU_MT_GEMM_F32" (list (handle (rig-a g)) (handle (rig-b g)))
+              (rig-gemm g) (fx* (fx* 257 131) 4) 12)
+        (list "CPU_MT_BF16_GEMM" (list (handle (rig-ba g)) (handle (rig-bb g)))
+              (rig-bf16 g) (fx* (fx* 129 257) 2) 6)
+        (list "CPU_MT_TBE_FWD"
+              (list (handle (rig-w g)) (handle (rig-off g)) (handle (rig-idx g)) (handle (rig-psw g)) "1")
+              (rig-pooled g) (fx* (fx* (VERB-BAGS) 64) 4) 12)))
+
+;; Run the five verbs once at whatever width the runtime currently holds, compare
+;; every output with its golden bytes, and free the results.
+(def- verbs-once ((g Rig) (label str)) -> i64 (!actors !ffi !try !dyn)
+  (verbs-from g label (verb-cases g)))
+
+;; Walk the verb cases of one width, counting the calls that succeeded.
+(def- verbs-from ((g Rig) (label str) (cases (list any))) -> i64 (!actors !ffi !try !dyn)
+  (if (null cases) 0
+    (let* ((c (car cases)) (out (run-verb (rig-reg g) (rig-st g) (nth 0 c) (nth 1 c))))
+      (check-bytes (cat label " " (nth 0 c)) (nth 2 c) (rt/tensorslot-host-ptr out) (nth 3 c))
+      (ok "free verb result" (rt/rt-tensor-free! (rig-st g) (rt/tensorslot-handle out)))
+      (fx+ 1 (verbs-from g label (cdr cases))))))
+
+;; Set one width and require all three configuration verbs to agree about it.
+(def- set-width! ((g Rig) (w i64)) -> i64 (!ffi !dyn)
+  (let ((run (lambda ((verb str) (args (list str)))
+               (outcome (rt/verb-dispatch (rig-reg g) (rig-st g) verb args))))
+        (label (cat "switch w=" (str w))))
+    (check-eq (cat label " set") (list 'ok w) (run "CPU_SET_THREADS" (list (str w))))
+    (check-eq (cat label " get") (list 'ok w) (run "CPU_GET_THREADS" nil))
+    (check-eq (cat label " state") w (rt/rt-num-threads (rig-st g)))
+    (check-eq (cat label " info")
+      (list 'ok (cat "threads=" (str w) " default=" (str (tp/cpu-num-threads))
+                     " cpus=" (str (tp/cpu-hw-threads)) " max=64"))
+      (run "CPU_POOL_INFO" nil))))
+
+;; Switch to one width and run the kernels at that width.
+(def- switch-to ((g Rig) (w i64)) -> i64 (!actors !ffi !try !dyn)
+  (progn (set-width! g w) (verbs-once g (cat "switch w=" (str w)))))
+
+;; Switch through a sequence that revisits widths in both directions, since a pool
+;; that only ever widens would not expose a stale chunking decision.
+(def- switch-all ((g Rig) (ws (list i64)) (acc i64)) -> i64 (!actors !ffi !try !dyn)
+  (if (null ws) acc (switch-all g (cdr ws) (fx+ acc (switch-to g (car ws))))))
+
+;; Call one verb n times, freeing each result. Its bytes are already checked at every
+;; width above; these calls exist to give the threads measurable work.
+(def- repeat-verb ((g Rig) (c any) (n i64)) -> i64 (!actors !ffi !try !dyn)
+  (if (fx= n 0) 0
+    (let ((out (run-verb (rig-reg g) (rig-st g) (nth 0 c) (nth 1 c))))
+      (ok "free probe result" (rt/rt-tensor-free! (rig-st g) (rt/tensorslot-handle out)))
+      (repeat-verb g c (fx- n 1)))))
+
+;; How many threads one verb actually worked on at the current width. The brief wait
+;; first checks the mailbox and lets any worker still collecting garbage after the
+;; previous call go back to sleep, so its CPU time cannot leak into this probe.
+(def- probe-verb ((g Rig) (w i64) (c any)) -> i64 (!actors !ffi !try !dyn !fs-ro)
+  (progn
+    (check-eq (cat "mailbox empty before " (nth 0 c) " probe") nil (recv-timeout 50))
+    (let ((before (cpu-snapshot)))
+      (repeat-verb g c (nth 4 c))
+      (let ((n (working-threads before (cpu-snapshot) 0)))
+        (check-eq (cat (nth 0 c) " threads working at w=" (str w)) w n)
+        n))))
+
+;; One large CPU_MT_ADD_F32 call at width 12, with fresh 6,000,011-element
+;; random operands. Each worker gets about 400 us of work in this single dispatch,
+;; far above the 200 us threshold and far above the empty-callback wakeup, so the
+;; count below needs real per-thread compute in that one call. The output is also
+;; checked byte for byte against the scalar reference. The per-thread CPU time is
+;; a rough sharing measure over that one dispatch: with 12 threads doing roughly
+;; equal chunks, every thread gains about a twelfth of the total CPU time, so no
+;; single thread may take a third of it and every worker must clear the threshold.
+;; The slice proof shows that the pool gives chunks to different threads, and
+;; the CPU share shows that the threads were busy during the ADD; neither shows
+;; who wrote the ADD output. The first snapshot is taken right before the verb
+;; call, so the caller setup above (the random fills and the scalar reference)
+;; adds nothing to the measured window.
+(def- single-add-large ((g Rig) (w i64)) -> i64 (!actors !ffi !try !dyn !fs-ro)
+  (let* ((n 6000011)
+         (lx (alloc (rig-st g) (rt/DT-F32) (list n)))
+         (ly (alloc (rig-st g) (rt/DT-F32) (list n)))
+         (ap (rt/tensorslot-host-ptr lx)) (bp (rt/tensorslot-host-ptr ly))
+         (golden (alloc-bytes (fx* n 4))))
+    (put-rand-f32 ap 0 n 101)
+    (put-rand-f32 bp 0 n 103)
+    (ref-add golden ap bp 0 n)
+    (check-eq "mailbox empty before large add probe" nil (recv-timeout 50))
+    (let* ((before (cpu-snapshot))
+           (out (run-verb (rig-reg g) (rig-st g) "CPU_MT_ADD_F32" (list (handle lx) (handle ly))))
+           (af (cpu-snapshot))
+           (count (working-above before af 200000 0))
+           (gains (snapshot-gains before af nil))
+           (total (gains-sum gains 0))
+           (mx (gains-max gains 0)))
+      (check-bytes "single large add output" golden (rt/tensorslot-host-ptr out) (fx* n 4))
+      (ok "free large add result" (rt/rt-tensor-free! (rig-st g) (rt/tensorslot-handle out)))
+      (ok "free large add x" (rt/rt-tensor-free! (rig-st g) (rt/tensorslot-handle lx)))
+      (ok "free large add y" (rt/rt-tensor-free! (rig-st g) (rt/tensorslot-handle ly)))
+      (c-free golden)
+      (check-eq (cat "single large add threads working at w=" (str w)) t (fx>= count w))
+      (check-eq (cat "single large add balanced w=" (str w)) t (fx< (fx* mx 3) total))
+      count)))
+
+;; One large CPU_MT_GEMM_F32 call at width 12, a 512 by 512 by 512 product.
+;; Each worker gets about 2.4 ms of compute-bound work in this single dispatch,
+;; far above the 500 us threshold and far above the empty-callback wakeup. The
+;; product is also checked byte for byte against simd-gemm-f32, so a zero output
+;; from unwritten memory cannot pass as worker work.
+(def- single-gemm-large ((g Rig) (w i64)) -> i64 (!actors !ffi !try !dyn !fs-ro)
+  (let* ((a (alloc (rig-st g) (rt/DT-F32) (list 512 512)))
+         (b (alloc (rig-st g) (rt/DT-F32) (list 512 512)))
+         (ap (rt/tensorslot-host-ptr a)) (bp (rt/tensorslot-host-ptr b))
+         (golden (alloc-bytes 1048576)))
+    (put-rand-f32 ap 0 262144 107)
+    (put-rand-f32 bp 0 262144 109)
+    (check-eq "large gemm reference" 0
+      (sk/simd-gemm-f32 nil nil 512 512 512 1.0 ap 512 bp 512 0.0 golden 512))
+    (check-eq "mailbox empty before large gemm probe" nil (recv-timeout 50))
+    (let* ((before (cpu-snapshot))
+           (out (run-verb (rig-reg g) (rig-st g) "CPU_MT_GEMM_F32" (list (handle a) (handle b))))
+           (af (cpu-snapshot))
+           (count (working-above before af 500000 0)))
+      (check-bytes "single large gemm output" golden (rt/tensorslot-host-ptr out) 1048576)
+      (ok "free large gemm result" (rt/rt-tensor-free! (rig-st g) (rt/tensorslot-handle out)))
+      (ok "free large gemm a" (rt/rt-tensor-free! (rig-st g) (rt/tensorslot-handle a)))
+      (ok "free large gemm b" (rt/rt-tensor-free! (rig-st g) (rt/tensorslot-handle b)))
+      (c-free golden)
+      (check-eq (cat "single large gemm threads working at w=" (str w)) t (fx>= count w))
+      count)))
+
+;; Probe every verb at one width, and report the working-thread count of each.
+(def- probe-width ((g Rig) (w i64) (cases (list any)) (acc (list i64))) -> (list i64)
+    (!actors !ffi !try !dyn !fs-ro)
+  (if (null cases) (reverse acc)
+    (probe-width g w (cdr cases) (cons (probe-verb g w (car cases)) acc))))
+
+;; Set a width through CPU_SET_THREADS, then prove each verb used exactly that many
+;; threads. Reading the setting back would not do it, since the configuration verbs
+;; can agree with each other while the kernels ignore them; neither would output
+;; bytes, which have to be identical at every width. CPU time cannot be faked that
+;; way, and unlike a speedup it does not care how loaded the host is.
+(def- probe-set-width ((g Rig) (w i64)) -> (list i64) (!actors !ffi !try !dyn !fs-ro)
+  (progn (set-width! g w) (probe-width g w (verb-cases g) nil)))
+
+;; Mid-run switching, the clamp, rejected settings that must change nothing, and the
+;; working-thread counts at both ends of the range. Returns (verb-runs at-1 at-12).
+(def- test-switching ((pool tp/CpuPool)) -> (list any) (!actors !ffi !try !dyn !fs-ro)
+  (let* ((g (build-rig pool))
+         (run (lambda ((verb str) (args (list str)))
+                (outcome (rt/verb-dispatch (rig-reg g) (rig-st g) verb args))))
+         (switched (switch-all g '(1 12 3 7 2 8 4 12 1 7) 0)))
+    (check-eq "set past the cap" '(ok 64) (run "CPU_SET_THREADS" (list "100000")))
+    (check-eq "clamped get" '(ok 64) (run "CPU_GET_THREADS" nil))
+    ;; The runtime may ask for 64, but the pool holds 12, so the kernels run on 12.
+    (let ((clamped (verbs-once g "switch clamped")))
+      (check-eq "set zero" '(err "ERR_INVALID_ARG") (run "CPU_SET_THREADS" (list "0")))
+      (check-eq "set negative" '(err "ERR_INVALID_ARG") (run "CPU_SET_THREADS" (list "-4")))
+      (check-eq "set text" '(err "ERR_INVALID_ARG") (run "CPU_SET_THREADS" (list "many")))
+      (check-eq "set missing" '(err "ERR_INVALID_ARG") (run "CPU_SET_THREADS" nil))
+      (check-eq "errors change nothing" '(ok 64) (run "CPU_GET_THREADS" nil))
+      (let* ((after-errors (verbs-once g "switch after errors"))
+             (back (switch-to g 1))
+             (at-1 (probe-set-width g 1))
+             (at-12 (probe-set-width g 12))
+             (large-add (single-add-large g 12))
+             (large-gemm (single-gemm-large g 12)))
+        (check-eq "single large counts" t (and (fx>= large-add 12) (fx>= large-gemm 12)))
+        (c-free (rig-silu g)) (c-free (rig-add g)) (c-free (rig-gemm g))
+        (c-free (rig-bf16 g)) (c-free (rig-pooled g))
+        (rt/rt-state-destroy! (rig-st g))
+        (list (fx+ switched (fx+ clamped (fx+ after-errors back))) at-1 at-12)))))
+
+;; ---- Closing ----
+
+;; Parked workers across the pools: every thread of a pool except the caller.
+(def- parked-workers ((pools (list tp/CpuPool))) -> i64
+  (if (null pools) 0
+    (fx+ (fx- (tp/cpu-pool-threads (car pools)) 1) (parked-workers (cdr pools)))))
+
+;; Close every pool the run created, then prove the close stuck. The joined counts
+;; alone cannot do that, because a destroy could return the right number without
+;; stopping or joining anybody, so the operating system gets the deciding vote: the
+;; thread count has to hold every parked worker beforehand and return to the
+;; baseline afterwards. The mailbox then has to be empty, which is the other half --
+;; workers that stopped but were never joined leave their exit notices behind, and
+;; waiting briefly keeps a slow notice from looking like no notice at all. Both
+;; dispatch paths on the closed endurance pool must also fail cleanly rather than
+;; waiting for workers that have exited. Returns (joined threads-before threads-after).
+(def- test-closed ((pools (list tp/CpuPool)) (p8 tp/CpuPool) (baseline i64)) -> (list any)
+    (!actors !ffi !try !dyn !fs-ro !io)
+  (let* ((parked (fx+ baseline (parked-workers pools)))
+         (before (settled-threads parked)))
+    (check-eq "threads with every pool parked" parked before)
+    (let* ((joined (destroy-pools pools nil))
+           (ctx (alloc-bytes 64))
+           (kernel (ffi-callback stamp-kernel ((lo i64) (hi i64) (ctx c-ptr)) -> i64)))
+      (ffi-memset ctx 0 64)
+      (check-eq "workers joined" '(0 1 2 3 6 7 11) joined)
+      (check-eq "second destroy joins nobody" '(0 0 0 0 0 0 0) (destroy-pools pools nil))
+      (check-eq "8-thread pool closed" nil (tp/cpu-pool-open? p8))
+      (check-eq "kernel on closed pool" '(err "ERR_POOL_CLOSED")
+                (outcome (tp/cpu-parallel-for-c! p8 (MAX-TOTAL) 1 kernel ctx)))
+      (check-eq "closure on closed pool" '(err "ERR_POOL_CLOSED")
+                (outcome (tp/cpu-parallel-for! p8 (MAX-TOTAL) 1
+                           (lambda ((lo i64) (hi i64)) 0))))
+      (c-free ctx)
+      (let ((after (settled-threads baseline)))
+        (check-eq "threads after destroying every pool" baseline after)
+        (check-eq "no stray exit notices" nil (recv-timeout 50))
+        (list joined before after)))))
+
+;; ---- Main ----
+
+;; Run every section; a failed check raises and exits nonzero. The barrier comes
+;; before the determinism it underwrites, and the endurance run follows it while the
+;; memory baseline is still clean of the larger buffers.
+(def main () -> i64 (!actors !ffi !try !dyn !io !fs-ro)
+  (let* ((baseline (process-threads))
+         (pools (make-pools (widths) nil))
+         (p8 (nth 5 pools)) (p12 (nth 6 pools)))
+    (print (cat "  barrier: every chunk at once on both paths at widths "
+                (format-sexp (test-barriers pools nil))))
+    (print (cat "  barrier deadline: timeout fired for the held worker on the 2-thread pool "
+                (str (test-barrier-deadline (nth 1 pools)))))
+    (print (cat "  slice workers: distinct tids wrote disjoint output slices at widths "
+                (format-sexp (test-dispatch-slices pools nil))))
+    (print (cat "  destroy waits: busy workers finished before destroy returned "
+                (str (test-destroy-waits))))
+    (let ((r (test-endurance p8)))
+      (print (cat "  endurance: " (str (nth 0 r)) " dispatches at 8 threads, "
+                  (str (nth 1 r)) " chunks, RSS " (str (nth 2 r)) " KiB -> "
+                  (str (nth 3 r)) " KiB")))
+    (print (cat "  f32 GEMM comparisons across 7 widths: " (str (test-gemm pools))))
+    (print (cat "  bf16 GEMM comparisons across 7 widths: " (str (test-bf16 pools))))
+    (print (cat "  TBE comparisons across 7 widths: " (str (test-tbe pools))))
+    (print (cat "  elementwise comparisons across 7 widths: " (str (test-ew pools))))
+    (let ((v (test-switching p12)))
+      (print (cat "  verbs: " (str (nth 0 v)) " runs across mid-run width switches, "
+                  "threads working per verb at w=1 " (format-sexp (nth 1 v))
+                  ", at w=12 " (format-sexp (nth 2 v)))))
+    (let ((c (test-closed pools p8 baseline)))
+      (print (cat "  lifecycle: workers joined per width " (format-sexp (nth 0 c))
+                  ", process threads " (str (nth 1 c)) " -> " (str (nth 2 c))
+                  " (baseline " (str baseline) ")")))
+    (print "PASS PARITY_MT_STRESS_ALL_PASSED")
+    0))
