@@ -1,0 +1,358 @@
+;;; Pure-Alien distributed CUDA graph capture/replay runtime core for Phase-3
+;;; router/native driver wiring. ext/ml/rt_dist_graph.h stays until daemon wiring.
+;;; This module owns graph lifecycle, bound streams and generation transitions.
+
+(module dist_graph
+  (import dg_model :as m)
+  (import dg_collective :as col)
+  (import dg_replay :as r)
+  (export attach-group bind-slot unbind-slot adopt-stream select-stream capture-fork capture-join
+          begin-capture end-capture abort-capture free-graph run-graph close-group
+          set-marks set-enable graph-capable-p pending-refuses-p invalidate-buffer replace-slot)
+
+  ;; The router hands over a registry token and the agreed membership snapshot.
+  ;; Host-backed groups use zero for comm. Channel zero means NCCL-only capture.
+  (def attach-group ((s m/Session) (pg int) (comm int) (members (map int bool)) (negotiated bool)
+                     (timeout-ms int) (channel int)) -> (? m/Session)
+    (if (or (not (m/valid-pg-p pg)) (has (m/Session-groups s) pg) (not (m/between-p 1 (len members) 256))
+            (not (or (= comm 0) (m/handle-p comm))) (not (or (= channel 0) (m/handle-p channel)))
+            (and (not (= channel 0)) (= comm 0)) (< timeout-ms 0) (m/Session-capture s) (m/Session-draining s)
+            (not (= (m/Session-poison s) 0))) nil
+      (m/Session-with-groups s (put (m/Session-groups s) pg
+        (m/make-Group comm (get-or (m/Session-epochs s) pg 0) members (len members) negotiated 0 0 timeout-ms nil channel 0)))))
+  ;; Router tensor slots are explicit; no implicit narrowing of device addresses.
+  (def bind-slot ((s m/Session) (h int) (ptr int) (dt int) (size int) (cuda bool)) -> (? m/Session)
+    (let ((w (col/dtype-width dt)))
+      (if (and (= (m/Session-poison s) 0) (m/slot-handle-p h) (not (has (m/Session-slots s) h))
+               (m/between-p 0 size 9223372036854775807) (> w 0)
+               (or (not cuda) (and (= size 0) (= ptr 0)) (m/span-p ptr (* size w))))
+        (m/Session-with-slots s (put (m/Session-slots s) h (m/make-Slot ptr dt size cuda))) nil)))
+  ;; Every graph whose END snapshot holds this handle becomes stale. As in C, a
+  ;; free during capture only parks the block; the router must not release it yet.
+  (def unbind-slot ((s m/Session) (h int)) -> m/Session
+    (if (or (not (= (m/Session-poison s) 0)) (not (has (m/Session-slots s) h))) s
+      (let ((s (m/invalidate-slot s h))) (m/Session-with-slots s (del (m/Session-slots s) h)))))
+  ;; Call before device memory is really released, reused or moved. It covers raw
+  ;; pointers, secondary operands and parked blocks that no live handle names.
+  (def invalidate-buffer ((s m/Session) (ptr int) (bytes int)) -> m/Session
+    (if (= (m/Session-poison s) 0) (m/invalidate-buffer s ptr bytes) s))
+  ;; Reallocation or resize: validate first, then stale both handle and old span.
+  (def replace-slot ((s m/Session) (h int) (ptr int) (dt int) (size int) (cuda bool)) -> (? m/Session)
+    (let ((old (get-or (m/Session-slots s) h nil)))
+      (if (null old) nil
+        (let ((bytes (* (m/Slot-size old) (col/dtype-width (m/Slot-dtype old)))))
+          (bind-slot (unbind-slot (if (m/Slot-cuda old) (invalidate-buffer s (m/Slot-ptr old) bytes) s) h)
+                     h ptr dt size cuda)))))
+  ;; Streams are borrowed from the stream registry and never destroyed here.
+  (def adopt-stream ((s m/Session) (stream int)) -> (? m/Session)
+    (cond ((or (not (= (m/Session-poison s) 0)) (m/Session-draining s) (not (m/handle-p stream))) nil) ((member stream (m/Session-streams s)) s)
+          ((or (m/Session-capture s) (>= (len (m/Session-streams s)) 20)) nil)
+          (t (m/Session-with-streams s (append (m/Session-streams s) (list stream))))))
+  ;; Verify that a side stream is in the same capture before switching lanes.
+  (def (select-stream d c !e :where (m/Driver d !e))
+    ((o (m/Outcome d c)) (stream int)) -> (m/Outcome d c) !e
+    (let* ((o (r/check-drain o)) (s (m/Outcome-session o)) (g (m/Session-capture s)))
+      (cond
+        ((not (m/ok-p o)) o)
+        ((not (member stream (m/Session-streams s))) (m/fail o "ERR_INVALID_ARG"))
+        ((null g) (m/Outcome-with-session o (m/Session-with-stream s stream)))
+        ((= stream (m/Graph-origin g)) (m/set-capture o (m/Graph-with-stream g stream)))
+        ((not (has (m/Graph-branches g) stream)) (m/fail o "ERR_INVALID_ARG"))
+        ((not (m/Settings-deps (m/Session-settings s))) (m/fail o "ERR_UNSUPPORTED"))
+        (t (let ((q (m/cu o 'capture-state (vec stream))))
+             (cond ((not (m/ok-p q)) q)
+                   ((not (and (= 1 (m/Outcome-value q))
+                              (or (= 0 (m/Graph-capture-id g)) (= (m/Graph-capture-id g) (m/Outcome-extra q)))))
+                    (m/fail q "ERR_INVALID_ARG"))
+                   (t (m/set-capture q (m/Graph-with-stream g stream)))))))))
+  ;; Capture edge events are INTERNAL. External events are only replay marks.
+  (def- (edge d c !e :where (m/Driver d !e))
+    ((o (m/Outcome d c)) (source int) (dest int) (e int)) -> (m/Outcome d c) !e
+    (let ((rec (m/cu o 'event-record (vec e source 0))))
+      (if (m/ok-p rec) (m/cu rec 'stream-wait-event (vec dest e 0)) rec)))
+  ;; Register the branch only after the event wait makes it part of this graph.
+  (def (capture-fork d c !e :where (m/Driver d !e))
+    ((o (m/Outcome d c)) (stream int)) -> (m/Outcome d c) !e
+    (let* ((o (m/require-live o)) (s (m/Outcome-session o)) (g (m/Session-capture s)))
+      (cond
+        ((not (m/ok-p o)) o)
+        ((or (null g) (= stream (m/Graph-origin g)) (has (m/Graph-branches g) stream)
+             (not (member stream (m/Session-streams s)))) (m/fail o "ERR_INVALID_ARG"))
+        (t (let* ((ev (col/new-events o nil)) (e (at (m/Outcome-data ev) 0))
+                  (x (if (m/ok-p ev) (edge ev (m/Graph-stream g) stream e) ev))
+                  (cap (m/Session-capture (m/Outcome-session x))))
+             (if (and cap (m/ok-p x))
+               (m/set-capture x (m/Graph-with-branches cap (put (m/Graph-branches cap) stream e))) x))))))
+  ;; Join an explicit side stream back to the origin, never to another branch.
+  (def (capture-join d c !e :where (m/Driver d !e))
+    ((o (m/Outcome d c)) (stream int)) -> (m/Outcome d c) !e
+    (let* ((o (m/require-live o)) (g (m/Session-capture (m/Outcome-session o))))
+      (cond
+        ((not (m/ok-p o)) o)
+        ((or (null g) (not (has (m/Graph-branches g) stream))) (m/fail o "ERR_INVALID_ARG"))
+        (t (let* ((ev (col/new-events o nil)) (e (at (m/Outcome-data ev) 0))
+                  (x (if (m/ok-p ev) (edge ev stream (m/Graph-origin g) e) ev))
+                  (cap (m/Session-capture (m/Outcome-session x))))
+             (if (and cap (m/ok-p x))
+               (m/set-capture x (m/Graph-with-stream (m/Graph-with-branches cap (del (m/Graph-branches cap) stream))
+                                   (m/Graph-origin g))) x))))))
+  ;; Begin/free fence every borrowed stream before transferring graph ownership.
+  ;; Every stream is queried first, so a live capture costs no synchronization.
+  (def- (sync-each d c !e :where (m/Driver d !e)) ((o (m/Outcome d c)) (ss (list int))) -> (m/Outcome d c) !e
+    (if (or (null ss) (not (m/ok-p o))) o
+      (let ((x (m/cu o 'stream-sync (vec (car ss)))))
+        (if (m/ok-p x) (sync-each x (cdr ss)) (m/poisoned x)))))
+  ;; C reports an unpoisoned drain failure here as ERR_DIST_TIMEOUT.
+  (def- (sync-all d c !e :where (m/Driver d !e)) ((o (m/Outcome d c)) (ss (list int))) -> (m/Outcome d c) !e
+    (sync-each (m/require-idle o ss "ERR_DIST_TIMEOUT") ss))
+  ;; Preserve which verification generation still expects the failed rank.
+  (def- (remember-pending d c) ((o (m/Outcome d c)) (pg int) (gen int)) -> (m/Outcome d c)
+    (let* ((s (m/Outcome-session o)) (p (m/group-at s pg)))
+      (if (or (= pg -1) (and p (= (m/Group-gen p) gen) (not (= (m/Group-comm p) 0)) (not (m/Group-aborted p))))
+        (m/Outcome-with-session o (m/Session-with-pending s (m/make-Pending pg gen))) o)))
+  ;; A failed declared begin also owes its peers a rejected verification.
+  (def- (begin-fail d c) ((o (m/Outcome d c)) (pg int) (gen int)) -> (m/Outcome d c)
+    (if (= pg -1) o (remember-pending o pg gen)))
+  ;; Install the capture even if its ID query faults: CUDA still considers the
+  ;; stream capturing, so the session must keep owning it.
+  (def- (begin-native d c !e :where (m/Driver d !e))
+    ((o (m/Outcome d c)) (pg int) (gen int) (id int)) -> (m/Outcome d c) !e
+    (let* ((s (m/Outcome-session o)) (stream (m/Session-stream s)) (sync (sync-all o (m/Session-streams s))))
+      (if (not (m/ok-p sync)) (begin-fail sync pg gen)
+        (let* ((x (m/Outcome-with-session sync (m/Session-with-pending (m/Outcome-session sync) nil)))
+               (b (m/cu x 'capture-begin (vec stream 1))))
+          (if (not (m/ok-p b)) (begin-fail b pg gen)
+            (let* ((s (m/Outcome-session b)) (deps (m/Settings-deps (m/Session-settings s)))
+                   (x (m/Outcome-with-session b (m/Session-with-serial s id)))
+                   (q (if deps (m/cu x 'capture-state (vec stream)) x)) (g (m/blank-graph id stream pg gen))
+                   (g (if (and deps (m/ok-p q) (= (m/Outcome-value q) 1)) (m/Graph-with-capture-id g (m/Outcome-extra q)) g))
+                   (done (m/set-capture q g)))
+              (if (= (m/Session-poison (m/Outcome-session q)) 0) (m/Outcome-with-value (m/clear-error done) 0) done)))))))
+  ;; The C begin path checks the declared group before touching a stream.
+  (def (begin-capture d c !e :where (m/Driver d !e)) ((o (m/Outcome d c)) (pg int)) -> (m/Outcome d c) !e
+    (let* ((o (m/require-live o)) (s (m/Outcome-session o)) (p (m/group-at s pg)) (code (m/live-group-code p))
+           (gen (if p (m/Group-gen p) 0)) (id (+ (m/Session-serial s) 1)))
+      (cond
+        ((not (m/ok-p o)) o)
+        ((and (not (= pg -1)) (or (not (equal code "")) (and p (= (m/Group-comm p) 0))))
+         (remember-pending (m/fail o (if (equal code "") "ERR_INVALID_ARG" code)) -1 0))
+        ((m/Session-capture s) (begin-fail (m/fail o "ERR_INVALID_ARG") pg gen))
+        (t (let ((o (r/check-drain o)))
+             (cond
+               ((not (m/ok-p o)) (begin-fail o pg gen))
+               ((or (>= (len (m/Session-graphs s)) 257) (> id 2147483647)) (begin-fail (m/fail o "ERR_OOM") pg gen))
+               (t (begin-native o pg gen id))))))))
+
+  ;; Cleanup advances ownership only on success. Failed handles remain retryable.
+  (def- (destroy d c !e :where (m/Driver d !e))
+    ((o (m/Outcome d c)) (op sym) (h int)) -> (m/Outcome d c) !e
+    (if (= h 0) o (m/first-error o (m/cu (m/clear-error o) op (vec h)))))
+  ;; Keep survivors listed for a CGRAPH_FREE retry; replay sees an invalid ID.
+  ;; C poisons here instead, which would leave the surviving handles unusable.
+  (def- (survivor d c) ((o (m/Outcome d c)) (g m/Graph)) -> (m/Outcome d c)
+    (let ((s (m/Outcome-session o)))
+      (m/Outcome-with-session o (m/Session-with-graphs s
+        (put (m/Session-graphs s) (m/Graph-id g) (m/Graph-with-error g "ERR_INVALID_ARG"))))))
+  ;; Consume each list in acquisition order; stop at the first failed release.
+  (def- (dispose-list d c !e :where (m/Driver d !e))
+    ((o (m/Outcome d c)) (g m/Graph) (events bool) (hs (list int))) -> (m/Outcome d c) !e
+    (if (null hs)
+      (if events (dispose-list o (m/Graph-with-events g nil) nil (reverse (m/Graph-workspaces g))) o)
+      (let* ((x (m/cu o (if events 'event-destroy 'pack-free) (vec (car hs))))
+             (rest (cdr hs)))
+        (if (m/ok-p x) (dispose-list x g events rest)
+          (survivor x (if events (m/Graph-with-events g (reverse hs))
+                        (m/Graph-with-workspaces g (reverse hs))))))))
+  ;; Unlist before any free. Calls after a failure are no-ops, so a surviving
+  ;; exec blocks release of its raw graph, events and workspaces.
+  (def- (dispose d c !e :where (m/Driver d !e)) ((o (m/Outcome d c)) (g m/Graph)) -> (m/Outcome d c) !e
+    (let* ((s (m/Outcome-session o))
+           (x (m/Outcome-with-session (m/clear-error o) (m/Session-with-graphs s (del (m/Session-graphs s) (m/Graph-id g)))))
+           (ex (if (= (m/Graph-exec g) 0) x (m/cu x 'exec-destroy (vec (m/Graph-exec g)))))
+           (next (if (m/ok-p ex) (m/Graph-with-exec g 0) g))
+           (raw (if (= (m/Graph-raw next) 0) ex (m/cu ex 'graph-destroy (vec (m/Graph-raw next)))))
+           (next (if (m/ok-p raw) (m/Graph-with-raw next 0) next)))
+      (m/first-error o
+        (if (m/ok-p raw) (dispose-list raw next t (reverse (m/Graph-events next))) (survivor raw next)))))
+  ;; C frees a live graph under relaxed mode when another capture is in progress.
+  (def (free-graph d c !e :where (m/Driver d !e)) ((o (m/Outcome d c)) (id int)) -> (m/Outcome d c) !e
+    (let* ((o (r/check-drain o)) (s (m/Outcome-session o)) (g (m/graph-at s id)) (cap (m/Session-capture s)))
+      (cond
+        ((not (m/ok-p o)) o)
+        ((null g) (m/fail o "ERR_INVALID_ARG"))
+        ((and cap (not (m/Settings-mode (m/Session-settings s)))) (m/fail o "ERR_UNSUPPORTED"))
+        (t (let* ((x (if cap (m/cu o 'capture-mode (vec 2)) (sync-all o (m/Session-streams s))))
+                  (old (m/Outcome-value x)) (x (if (and cap (not (m/ok-p x))) (m/poisoned x) x)))
+             (if (not (m/ok-p x)) x
+               (let* ((d (dispose x g)) (r (if cap (m/cu (m/clear-error d) 'capture-mode (vec old)) d)))
+                 (if cap (m/first-error d (if (m/ok-p r) r (m/poisoned r))) d))))))))
+  ;; Rejoin in registry order and preserve the first failure across auto-joins.
+  (def- (join-all d c !e :where (m/Driver d !e))
+    ((o (m/Outcome d c)) (ss (list int))) -> (m/Outcome d c) !e
+    (if (null ss) o
+      (let* ((g (m/Session-capture (m/Outcome-session o)))
+             (x (if (and g (has (m/Graph-branches g) (car ss)))
+                  (m/first-error o (capture-join (m/clear-error o) (car ss))) o)))
+        (join-all x (cdr ss)))))
+  ;; CUDA 904 can leave invalidated side streams. Drain only capture state,
+  ;; not GPU work, and destroy any partial graph returned by the side stream.
+  (def- (clear-unjoined d c !e :where (m/Driver d !e))
+    ((o (m/Outcome d c)) (ss (list int))) -> (m/Outcome d c) !e
+    (if (or (null ss) (not (m/ok-p o))) o
+      (let* ((stream (car ss)) (q (m/cu o 'capture-state (vec stream))))
+        (cond ((not (m/ok-p q)) q)
+              ((= (m/Outcome-value q) 0) (clear-unjoined q (cdr ss)))
+              (t (let* ((x (m/cu q 'capture-end (vec stream))) (h (m/Outcome-value x))
+                        (d (if (m/handle-p h) (destroy (m/clear-error x) 'graph-destroy h) (m/clear-error x)))
+                        (after (m/cu (m/clear-error d) 'capture-state (vec stream))))
+                   (if (and (m/ok-p after) (= (m/Outcome-value after) 0)) (clear-unjoined after (cdr ss))
+                     (m/fail after "ERR_CUDA"))))))))
+  ;; Capture status must be confirmed before touching events or allocators.
+  (def- (confirm-end d c !e :where (m/Driver d !e))
+    ((o (m/Outcome d c)) (g m/Graph)) -> (m/Outcome d c) !e
+    (let* ((rc (m/Outcome-raw o)) (s (m/Outcome-session o)) (origin (m/Graph-origin g)))
+      (cond
+        ((or (= rc 0) (= rc 901) (not (= (m/Session-poison s) 0))) o)
+        (t (let* ((q (if (= rc 904) (clear-unjoined (m/clear-error o) (m/Session-streams s)) (m/clear-error o)))
+                  (end (if (m/ok-p q) (m/cu q 'capture-state (vec origin)) q))
+                  (x (m/first-error o end)))
+             (if (and (m/ok-p end) (= (m/Outcome-value end) 0)) x
+               (m/fail (m/Outcome-with-session x (m/poison (m/Outcome-session x) rc)) "ERR_SESSION_POISONED")))))))
+  ;; Finish CUDA capture even after a non-sticky local error; a partial graph
+  ;; handle is owned until destruction is attempted once.
+  (def- (finish-native d c !e :where (m/Driver d !e)) ((o (m/Outcome d c)) (g m/Graph)) -> (pair (m/Outcome d c) m/Graph) !e
+    (let* ((end (m/cu (m/clear-error o) 'capture-end (vec (m/Graph-origin g))))
+           (raw (if (m/handle-p (m/Outcome-value end)) (m/Outcome-value end) 0))
+           (checked (confirm-end end g))
+           (x (if (and (m/ok-p checked) (= raw 0)) (m/fail checked "ERR_CUDA") checked))
+           (g (m/Graph-with-raw g raw)))
+      (cons (m/set-capture x (if (= (m/Session-poison (m/Outcome-session x)) 0) nil g)) g)))
+  ;; C poisons after an end error it cannot attribute to invalidation (901) or a
+  ;; cleaned unjoined capture (904). END also treats a null graph as unsafe.
+  (def- (seal-end d c) ((o (m/Outcome d c)) (status (m/Outcome d c)) (null-bad bool)) -> (m/Outcome d c)
+    (let ((rc (m/Outcome-raw status)))
+      (if (or (m/ok-p status) (= rc 901) (= rc 904) (and (= rc 0) (not null-bad))) o
+        (m/Outcome-with-session o (m/poison (m/Outcome-session o) rc)))))
+  ;; Only END or abort may transfer a live capture out of the session.
+  (def- stuck-targets ((g m/Graph)) -> (map int int)
+    (let* ((ids (m/Graph-used g))
+           (ids (if (>= (m/Graph-pg g) 0) (put ids (m/Graph-pg g) (m/Graph-gen g)) ids)))
+      (if (>= (m/Graph-try-pg g) 0) (put ids (m/Graph-try-pg g) (m/Graph-try-gen g)) ids)))
+  ;; Abort with no verification yet. A known verifier joins at the next END.
+  (def (abort-capture d c !de !ce :where (m/Driver d !de) (m/Comm c !ce))
+    ((o (m/Outcome d c))) -> (m/Outcome d c) (!de !ce)
+    (let* ((s (m/Outcome-session o)) (g (m/Session-capture s)))
+      (if (or (null g) (not (= (m/Session-poison s) 0))) o
+        (let* ((joins (join-all o (m/Session-streams s)))
+               (cap (m/Session-capture (m/Outcome-session joins)))
+               (end (finish-native joins (if cap cap g))) (x (m/first-error joins (car end))) (g (cdr end)))
+          (if (not (= (m/Session-poison (m/Outcome-session x)) 0)) (r/abort-groups x (stuck-targets g))
+            (let* ((pg (m/Graph-pg g)) (chosen (if (>= pg 0) pg (m/Graph-try-pg g)))
+                   (gen (if (>= pg 0) (m/Graph-gen g) (m/Graph-try-gen g))) (x (seal-end x (car end) nil))
+                   (x (if (>= chosen 0) (remember-pending x chosen gen) x)))
+              (dispose x g)))))))
+  ;; On successful instantiation the transient graph is destroyed before END
+  ;; preflight. C ignores that status; a survivor stays owned until FREE.
+  (def- (publish d c !de !ce :where (m/Driver d !de) (m/Comm c !ce))
+    ((o (m/Outcome d c)) (g m/Graph) (pre (m/Outcome d c))) -> (m/Outcome d c) (!de !ce)
+    (let* ((i (m/cu o 'graph-instantiate (vec (m/Graph-raw g) 0))) (exec (m/Outcome-value i))
+           (i (if (and (m/ok-p i) (= exec 0)) (m/fail i "ERR_CUDA") i))
+           (drop (m/cu (m/clear-error i) 'graph-destroy (vec (m/Graph-raw g))))
+           (g (m/Graph-with-exec (if (m/ok-p drop) (m/Graph-with-raw g 0) g) exec)))
+      (cond
+        ((not (= (m/Session-poison (m/Outcome-session drop)) 0))
+         (survivor (r/abort-groups (m/first-error pre (m/first-error i drop)) (stuck-targets g)) g))
+        ((not (m/ok-p i)) (dispose (m/first-error pre (m/first-error i drop)) g))
+        (t (let* ((x (r/verify-end (m/first-error pre (m/clear-error drop)) g (m/ok-p pre))) (s (m/Outcome-session x))
+                  (g (m/Graph-with-refs g (m/Session-slots s))))
+             (if (not (m/ok-p x)) (dispose x g)
+               (m/Outcome-with-value
+                 (m/Outcome-with-session x (m/Session-with-graphs s (put (m/Session-graphs s) (m/Graph-id g) g)))
+                 (m/Graph-id g))))))))
+  ;; END verifies a complete schedule or joins with op -1 after local failure.
+  (def (end-capture d c !de !ce :where (m/Driver d !de) (m/Comm c !ce))
+    ((o (m/Outcome d c))) -> (m/Outcome d c) (!de !ce)
+    (let* ((o (m/require-live o)) (s (m/Outcome-session o)) (g (m/Session-capture s)))
+      (cond
+        ((not (m/ok-p o)) o)
+        ((null g) (r/join-pending (m/fail o "ERR_INVALID_ARG")))
+        (t (let* ((unjoined (> (len (m/Graph-branches g)) 0))
+                  (joins (if unjoined (join-all o (m/Session-streams s)) o))
+                  (joins (if (and unjoined (m/ok-p joins)) (m/fail joins "ERR_CUDA") joins))
+                  (pre (col/pre-end (m/clear-error joins))) (cap (m/Session-capture (m/Outcome-session pre)))
+                  (end (finish-native pre (if cap cap g))) (status (car end)) (g (cdr end))
+                  (x (m/first-error joins (m/first-error pre status))))
+             (cond
+               ((not (= (m/Session-poison (m/Outcome-session x)) 0)) (r/abort-groups x (stuck-targets g)))
+               ((or (not (equal (m/Graph-error g) "")) (not (m/ok-p joins)) (not (m/ok-p status)))
+                (let* ((x (if (and (m/ok-p x) (not (equal (m/Graph-error g) ""))) (m/fail x (m/Graph-error g)) x))
+                       (drop (if (= (m/Graph-raw g) 0) (m/clear-error x)
+                               (m/cu (m/clear-error x) 'graph-destroy (vec (m/Graph-raw g)))))
+                       (next (if (m/ok-p drop) (m/Graph-with-raw g 0) g))
+                       (x (m/first-error x drop)))
+                  (if (not (= (m/Session-poison (m/Outcome-session drop)) 0))
+                    (survivor (r/abort-groups x (stuck-targets g)) next)
+                    (let ((v (r/verify-end x next nil)))
+                      (seal-end (if (m/ok-p drop) (dispose v next) (survivor v next)) status t)))))
+               (t (publish (m/clear-error status) g x))))))))
+  ;; Resolve public graph IDs before entering the replay engine.
+  (def (run-graph d c !de !ce :where (m/Driver d !de) (m/Comm c !ce))
+    ((o (m/Outcome d c)) (id int) (sync bool) (repeat int) (profile bool)) -> (m/Outcome d c) (!de !ce)
+    (let* ((o (m/require-live o)) (g (m/graph-at (m/Outcome-session o) id)))
+      (cond ((not (m/ok-p o)) o)
+            ((or (null g) (equal (m/Graph-error g) "ERR_INVALID_ARG")) (m/fail o "ERR_INVALID_ARG"))
+            (t (m/promote (r/replay o g sync repeat profile))))))
+  ;; Closing invalidates all graphs of this generation and drops comm ownership
+  ;; before any destruction. As in C, capture is refused before the group lookup
+  ;; and costs nothing. An unproven fence aborts the comm instead of destroying it.
+  ;; A poisoned session or aborted group skips the drain but still aborts any comm
+  ;; it owns: the aborted mark alone does not prove that the comm is gone.
+  (def (close-group d c !de !ce :where (m/Driver d !de) (m/Comm c !ce))
+    ((o (m/Outcome d c)) (id int)) -> (m/Outcome d c) (!de !ce)
+    (let* ((s (m/Outcome-session o)) (poisoned (not (= (m/Session-poison s) 0))))
+      (cond
+        ((and (not poisoned) (not (m/ok-p o))) o)
+        ((and (not poisoned) (m/Session-capture s)) (m/fail o "ERR_CAPTURE"))
+        (t (let* ((idle (if poisoned (m/clear-error o) (m/require-idle o (m/Session-streams s) "ERR_CAPTURE")))
+                  (s (m/Outcome-session idle)) (p (m/group-at s id)))
+             (cond
+               ((and (not (m/ok-p idle)) (= (m/Outcome-raw idle) 900)) idle)
+               ((null p) (m/fail idle "ERR_INVALID_ARG"))
+               (t (let* ((s (m/Session-with-groups s (del (m/Session-groups s) id)))
+                         (x (m/Outcome-with-session idle (m/Session-with-epochs s (put (m/Session-epochs s) id (+ (m/Group-gen p) 1)))))
+                         (dead (or (m/Group-aborted p) (not (= (m/Session-poison s) 0)))))
+                    (if (= (m/Group-comm p) 0) x
+                      (let* ((ms (r/close-budget s p)) (sync (if dead x (r/close-drain x ms))))
+                        (if (and (not dead) (m/ok-p sync)) (m/nc sync 'comm-destroy (vec (m/Group-comm p)))
+                          (let ((a (m/nc-release sync 'comm-abort (m/Group-comm p))))
+                            (if dead a (r/close-settle a ms))))))))))))))
+  ;; Changes are scoped to this generation and effective on future captures.
+  (def (set-marks d c) ((o (m/Outcome d c)) (pg int) (stride int)) -> (m/Outcome d c)
+    (let* ((o (m/require-live o)) (s (m/Outcome-session o)) (p (m/group-at s pg)))
+      (cond ((not (m/ok-p o)) o) ((not (m/between-p 1 stride 65536)) (m/fail o "ERR_PARSE"))
+            ((null p) (m/fail o "ERR_INVALID_ARG"))
+            (t (let ((g (m/Group-with-stride p stride)))
+                 (m/Outcome-with-value (m/set-group o pg g) (m/mark-stride (m/Session-settings s) g)))))))
+  ;; ENABLE stores the opt-in request; multi-rank consent is not rewritten.
+  (def (set-enable d c) ((o (m/Outcome d c)) (pg int) (flag int)) -> (m/Outcome d c)
+    (let* ((o (m/require-live o)) (s (m/Outcome-session o)) (p (m/group-at s pg)))
+      (cond ((not (m/ok-p o)) o) ((not (m/between-p 0 flag 1)) (m/fail o "ERR_PARSE"))
+            ((null p) (m/fail o "ERR_INVALID_ARG"))
+            (t (let* ((g (m/Group-with-graph-req p (if (= flag 0) -1 1)))
+                      (req (m/opt-in (m/Session-settings s) g))
+                      (ok (if (<= (m/Group-world g) 1) req (m/Group-negotiated g))))
+                 (m/Outcome-with-data (m/set-group o pg g) (vec (if req 1 0) (if ok 1 0))))))))
+  ;; Engines may opt in unless the operator explicitly disabled graph support.
+  (def graph-capable-p ((s m/Session) (pg int)) -> bool
+    (let ((p (m/group-at s pg)))
+      (and p (m/Settings-external (m/Session-settings s)) (= (m/Session-poison s) 0) (not (= (m/Group-comm p) 0)) (>= (m/Group-graph-req p) 0))))
+  ;; Only the C allowlist is safe while peers are waiting for the pending END.
+  (def pending-refuses-p ((s m/Session) (verb str)) -> bool
+    (and (not (null (m/Session-pending s))) (null (m/Session-capture s))
+         (cond
+           ((and (>= (len verb) 5) (string-eq-at verb 0 "NCCL_")) (not (equal verb "NCCL_COMM_SYNC")))
+           ((and (>= (len verb) 7) (string-eq-at verb 0 "LLAMA3_")) (or (equal verb "LLAMA3_INIT") (equal verb "LLAMA3_RUN")))
+           ((and (>= (len verb) 5) (string-eq-at verb 0 "DIST_"))
+            (not (member verb '("DIST_INIT" "DIST_FAULT" "DIST_DESTROY" "DIST_PG_INFO"
+                               "DIST_GRAPH_MARKS" "DIST_GRAPH_DRAIN" "DIST_GRAPH_ENABLE"))))
+           (t nil)))))

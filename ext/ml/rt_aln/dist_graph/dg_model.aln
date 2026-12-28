@@ -1,0 +1,274 @@
+;;; Pure-Alien distributed CUDA graph capture/replay runtime core for Phase-3
+;;; router and native driver wiring. ext/ml/rt_dist_graph.h remains live until
+;;; that wiring lands. All native ownership is threaded as data, not FFI closures.
+
+(module dg_model
+  (export Driver driver-op Comm comm-op Reply make-Reply Reply-rc Reply-value Reply-extra Reply-data
+          Settings make-Settings default-settings Slot make-Slot Group make-Group Graph blank-graph
+          Mark make-Mark Pending make-Pending Session session-new Outcome request
+          between-p handle-p slot-handle-p pointer-p span-p u64 cuda-fatal-p group-bit mask-has-p mask-add ok-p fail clear-error first-error poison promote require-live cu nc nc-release
+          group-at valid-pg-p graph-at set-group set-capture retain-event fold-word preflight-hash
+          mark-stride opt-in needs-commit live-group-code
+          Outcome-session Outcome-driver Outcome-comm Outcome-code Outcome-raw Outcome-value Outcome-extra Outcome-data Outcome-calls
+          Outcome-with-session Outcome-with-value Outcome-with-code Outcome-with-raw Outcome-with-data
+          Session-settings Session-stream Session-streams Session-groups Session-epochs Session-slots Session-graphs
+          Session-capture Session-pending Session-poison Session-serial Session-draining Session-graph-runs Session-graph-colls
+          Session-with-stream Session-with-streams Session-with-groups Session-with-epochs Session-with-slots Session-with-graphs
+          Session-with-pending Session-with-serial Session-with-draining Session-with-graph-runs Session-with-graph-colls
+          Settings-external Settings-exchange Settings-env Settings-launch-wait Settings-os-marks Settings-env-stride
+          Settings-ts-cap Settings-poll Settings-async-drain Settings-reject-together Settings-os-batch Settings-deps
+          Settings-mode Settings-timeout Settings-profile-start Settings-profile-stop Settings-with-launch-wait
+          Settings-with-os-marks Settings-with-ts-cap Settings-with-deps Settings-with-poll Settings-with-mode Settings-with-async-drain
+          Settings-subgroups Settings-with-subgroups
+          Slot-ptr Slot-dtype Slot-size Slot-cuda
+          Graph-buffers Graph-with-buffers invalidate-buffer invalidate-slot note-buffer require-idle sync-stream poisoned
+          Group-comm Group-gen Group-members Group-world Group-negotiated Group-graph-req Group-stride Group-timeout
+          Group-aborted Group-channel Group-seq Group-with-comm Group-with-aborted Group-with-seq Group-with-stride
+          Group-with-graph-req Group-with-negotiated
+          Graph-id Graph-origin Graph-stream Graph-pg Graph-gen Graph-declared Graph-try-pg Graph-try-gen Graph-records
+          Graph-events Graph-used Graph-hash Graph-deps Graph-sparse-lw Graph-tail-event Graph-fin-commit Graph-fin-barrier
+          Graph-exec Graph-branches Graph-error Graph-raw Graph-tail-mask Graph-tail-pg Graph-capture-id Graph-refs Graph-workspaces
+          Graph-os-count Graph-marked Graph-with-os-count Graph-with-marked Graph-with-events
+          Graph-with-stream Graph-with-pg Graph-with-gen Graph-with-try-pg Graph-with-try-gen Graph-with-records
+          Graph-with-used Graph-with-hash Graph-with-deps Graph-with-sparse-lw Graph-with-tail-event Graph-with-fin-commit
+          Graph-with-fin-barrier Graph-with-exec Graph-with-branches Graph-with-error Graph-with-raw Graph-with-tail-mask
+          Graph-with-tail-pg Graph-with-capture-id Graph-with-refs Graph-with-workspaces
+          Mark-pg Mark-pre Mark-post Mark-sparse Mark-kind Pending-pg Pending-gen)
+
+  ;; The adapter returns the updated receiver alongside a domain-local result.
+  ;; CUDA publishes handles in value, query IDs in extra and dependencies in data.
+  (struct Reply (rc int) (value int) (extra int) (data any))
+  ;; Driver vocabulary is documented at the call sites; all handles are opaque
+  ;; registry tokens. The ordinal correlates Driver and Comm calls within an RPC.
+  (trait (Driver d !e)
+    (driver-op ((driver d) (ordinal i64) (op sym) (args vec)) -> (pair d Reply) !e))
+  ;; NCCL statuses are disjoint from CUresult even when their numbers coincide.
+  ;; Native comm-abort must be bounded and must never synchronize a CUDA stream.
+  (trait (Comm c !e)
+    (comm-op ((comm c) (ordinal i64) (op sym) (args vec)) -> (pair c Reply) !e))
+
+  ;; Capability and environment snapshot supplied by the embedding daemon.
+  (struct Settings (external bool) (exchange bool) (env bool) (launch-wait int) (os-marks bool)
+    (env-stride int) (ts-cap int) (poll bool) (async-drain bool) (reject-together bool) (os-batch bool)
+    (deps bool) (mode bool) (timeout int) (profile-start int) (profile-stop int) (subgroups bool))
+  ;; Dtype uses RtDtype numbering; ptr retains the caller's full 64-bit encoding.
+  (struct Slot (ptr int) (dtype int) (size int) (cuda bool))
+  ;; Members are globally agreed rank identities, not local ranks within a group.
+  (struct Group (comm int) (gen int) (members (map int bool)) (world int) (negotiated bool)
+    (graph-req int) (stride int) (timeout int) (aborted bool) (channel int) (seq int))
+  ;; Replay progress reads these pairs chronologically, including unmarked spans.
+  (struct Mark (pg int) (pre int) (post int) (sparse bool) (kind int))
+  ;; Remember the exact generation that owes peers a rejected verification.
+  (struct Pending (pg int) (gen int))
+  ;; A capture owns its events separately from its successful enqueue records.
+  (struct Graph (id int) (origin int) (stream int) (pg int) (gen int) (declared bool)
+    (try-pg int) (try-gen int) (records (pvec Mark)) (events (list int)) (used (map int int))
+    (hash int) (deps vec) (sparse-lw int) (tail-event int) (fin-commit bool) (fin-barrier bool)
+    (exec int) (branches (map int int)) (error str) (raw int) (tail-mask int) (tail-pg int)
+    (capture-id int) (refs (map int Slot)) (workspaces (list int)) (os-count i64) (marked bool)
+    (buffers (map int int)))
+  ;; Tables own logical IDs; the driver owns the opaque native handle registry.
+  (struct Session (settings Settings) (stream int) (streams (list int)) (groups (map int Group))
+    (epochs (map int int)) (slots (map int Slot)) (graphs (map int Graph)) (capture (? Graph))
+    (pending (? Pending)) (poison int) (serial int) (draining bool) (graph-runs int) (graph-colls int))
+  ;; Code/raw describe the first RPC failure, while device state always advances.
+  (struct (Outcome d c) (session Session) (driver d) (comm c) (code str)
+    (raw int) (value int) (extra int) (data any) (calls i64))
+
+  ;; CUDA's flag recording is enabled; optional native facilities are explicit.
+  (def default-settings () -> Settings
+    (make-Settings t t nil 0 nil 1 0 nil nil t t nil t -1 0 0 nil))
+  ;; Check a closed numeric range without narrowing the argument.
+  (def between-p ((lo int) (x int) (hi int)) -> bool (and (<= lo x) (<= x hi)))
+  ;; Driver objects are opaque bit patterns; only null is invalid.
+  (def handle-p ((x int)) -> bool (not (= x 0)))
+  ;; Tensor registry tokens retain the C handle table's independent domain.
+  (def slot-handle-p ((x int)) -> bool (and (> x 0) (< x 1152921504606846976)))
+  ;; Normalize a signed i64 device address without narrowing its high bit.
+  (def u64 ((x int)) -> int (if (< x 0) (+ x 18446744073709551616) x))
+  ;; Byte ranges may end exactly at 2^64, but must start at a non-null address.
+  (def span-p ((addr int) (bytes int)) -> bool
+    (and (pointer-p addr) (>= bytes 0) (<= (+ (u64 addr) bytes) 18446744073709551616)))
+  ;; Device addresses accept both uint64 and sign-extended i64 bit patterns.
+  (def pointer-p ((x int)) -> bool
+    (and (not (= x 0)) (>= x -9223372036854775808) (< x 18446744073709551616)))
+  ;; Sticky errors from CUDA only; do not use this predicate on NCCL statuses.
+  (def cuda-fatal-p ((rc int)) -> bool
+    (or (= rc 3) (= rc 4) (= rc 46) (= rc 201) (= rc 214) (= rc 700) (= rc 702)
+        (= rc 709) (= rc 710) (and (>= rc 714) (<= rc 719)) (= rc 803) (= rc 810)
+        (= rc 911) (= rc 999)))
+  ;; Capture begins without a verification group unless one was declared.
+  (def blank-graph ((id int) (stream int) (pg int) (gen int)) -> Graph
+    (make-Graph id stream stream pg gen (>= pg 0) -1 0 (pvec-empty) nil (map) 0 (vec) 0 0 nil nil
+      0 (map) "" 0 0 -1 0 (map) nil 0 nil (map)))
+  ;; The embedding daemon supplies the non-null default stream as a token.
+  (def session-new ((settings Settings) (stream int)) -> (? Session)
+    (if (handle-p stream)
+      (make-Session settings stream (list stream) (map) (map) (map) (map) nil nil 0 0 nil 0 0)
+      nil))
+  ;; Start a request with fresh status and retain the adapters' latest state.
+  (def (request d c) ((s Session) (driver d) (comm c)) -> (Outcome d c)
+    (make-Outcome s driver comm "" 0 0 0 nil 0))
+  ;; No reply field is meaningful until the status has been checked.
+  (def (ok-p d c) ((o (Outcome d c))) -> bool (equal (Outcome-code o) ""))
+  ;; Attach a protocol error while leaving the domain status available.
+  (def (fail d c) ((o (Outcome d c)) (code str)) -> (Outcome d c) (Outcome-with-code o code))
+  ;; Begin a best-effort cleanup without reusing the previous result.
+  (def (clear-error d c) ((o (Outcome d c))) -> (Outcome d c)
+    (Outcome-with-calls (request (Outcome-session o) (Outcome-driver o) (Outcome-comm o)) (Outcome-calls o)))
+  ;; Cleanup updates ownership, but must not replace the original error.
+  (def (first-error d c) ((primary (Outcome d c)) (cleanup (Outcome d c))) -> (Outcome d c)
+    (if (ok-p primary) cleanup
+      (Outcome-with-raw (Outcome-with-code cleanup (Outcome-code primary)) (Outcome-raw primary))))
+  ;; Zero is the sole non-poison state; preserve the first reason.
+  (def poison ((s Session) (why int)) -> Session
+    (if (= (Session-poison s) 0) (Session-with-poison s (if (= why 0) -1 why)) s))
+  ;; Attach the terminal error to the first reason, never to a later status.
+  (def (poisoned d c) ((o (Outcome d c))) -> (Outcome d c)
+    (fail (Outcome-with-session o (poison (Outcome-session o) (Outcome-raw o))) "ERR_SESSION_POISONED"))
+  ;; C's reply sender reports poison even when a later or earlier code exists.
+  (def (promote d c) ((o (Outcome d c))) -> (Outcome d c)
+    (if (= (Session-poison (Outcome-session o)) 0) o (fail o "ERR_SESSION_POISONED")))
+  ;; Only pure host operations may inspect session data after poison.
+  (def (require-live d c) ((o (Outcome d c))) -> (Outcome d c)
+    (let ((p (Session-poison (Outcome-session o))))
+      (if (= p 0) o (Outcome-with-raw (fail o "ERR_SESSION_POISONED") p))))
+  ;; Thread a typed reply without mixing error namespaces.
+  (def- (reply d c) ((o (Outcome d c)) (r Reply)) -> (Outcome d c)
+    (Outcome-with-data (Outcome-with-extra (Outcome-with-value
+      (Outcome-with-raw (Outcome-with-calls o (+ 1 (Outcome-calls o))) (Reply-rc r))
+      (Reply-value r)) (Reply-extra r)) (Reply-data r)))
+  ;; cuEventQuery/cuStreamQuery return CUDA_ERROR_NOT_READY during bounded polling.
+  (def (cu d c !e :where (Driver d !e)) ((o (Outcome d c)) (op sym) (args vec)) -> (Outcome d c) !e
+    (let ((v (require-live o)))
+      (if (not (ok-p v)) v
+        (let* ((p (driver-op (Outcome-driver v) (Outcome-calls v) op args))
+               (next (reply (Outcome-with-driver v (car p)) (cdr p))) (rc (Outcome-raw next)))
+          (cond
+            ((or (= rc 0) (and (= rc 600) (or (eq op 'event-query) (eq op 'stream-query)))) next)
+            ((cuda-fatal-p rc)
+             (fail (Outcome-with-session next (poison (Outcome-session next) rc)) "ERR_SESSION_POISONED"))
+            (t (fail next "ERR_CUDA")))))))
+  ;; Refuse live or invalidated capture with status 900 before a forbidden call.
+  ;; Callers pass the C code for their entry point; 906 also means capturing.
+  ;; A failed query is a stream fault, which C reports as poison 999.
+  (def (require-idle d c !e :where (Driver d !e))
+    ((o (Outcome d c)) (ss (list int)) (code str)) -> (Outcome d c) !e
+    (if (or (null ss) (not (ok-p o))) o
+      (let ((q (cu o 'capture-state (vec (car ss)))))
+        (cond
+          ((or (= (Outcome-raw q) 906) (and (ok-p q) (not (= (Outcome-value q) 0))))
+           (Outcome-with-raw (fail q code) 900))
+          ((ok-p q) (require-idle q (cdr ss) code))
+          (t (poisoned (Outcome-with-raw q (if (= (Session-poison (Outcome-session q)) 0) 999 (Outcome-raw q)))))))))
+  ;; Fence work already launched. An unproven fence may leave queued writes, so a
+  ;; refused or failed sync is terminal here, as after a launch in C.
+  (def (sync-stream d c !e :where (Driver d !e)) ((o (Outcome d c)) (stream int)) -> (Outcome d c) !e
+    (let* ((q (require-idle o (list stream) "ERR_CUDA")) (x (if (ok-p q) (cu q 'stream-sync (vec stream)) q)))
+      (if (ok-p x) x (poisoned x))))
+  ;; All communicator effects have an independent status path (not CUDA sticky).
+  (def (nc d c !e :where (Comm c !e)) ((o (Outcome d c)) (op sym) (args vec)) -> (Outcome d c) !e
+    (let ((v (require-live o)))
+      (if (not (ok-p v)) v
+        (let* ((p (comm-op (Outcome-comm v) (Outcome-calls v) op args)) (r (cdr p))
+               (next (reply (Outcome-with-comm v (car p)) r)))
+          (if (= (Reply-rc r) 0) next
+            (let ((code (Reply-data r)))
+              (fail next (if (and (eq op 'preflight) (stringp code) (> (len code) 0)) code "ERR_DIST_NCCL"))))))))
+
+  ;; Release peers through an already-unlisted comm or a one-shot abort word.
+  ;; This runs even when poison forbids CUDA calls. C ignores the status, and an
+  ;; NCCL status must never enter CUDA's sticky domain.
+  (def (nc-release d c !e :where (Comm c !e)) ((o (Outcome d c)) (op sym) (h int)) -> (Outcome d c) !e
+    (let* (((args vec) (vec h)) (p (comm-op (Outcome-comm o) (Outcome-calls o) op args)))
+      (Outcome-with-calls (Outcome-with-comm o (car p)) (+ 1 (Outcome-calls o)))))
+
+  ;; A group bit is bounded by the fixed 16-entry native table.
+  (def group-bit ((pg int)) -> int
+    (let (((bits (map int int)) (map 0 1 1 2 2 4 3 8 4 16 5 32 6 64 7 128 8 256 9 512 10 1024 11 2048 12 4096 13 8192 14 16384 15 32768)))
+      (get-or bits pg 0)))
+  ;; Test membership without truncating an arbitrary caller integer.
+  (def mask-has-p ((mask int) (pg int)) -> bool
+    (let ((bit (group-bit pg))) (and (> bit 0) (>= (mod mask (* 2 bit)) bit))))
+  ;; Add a group to a known in-range mask.
+  (def mask-add ((mask int) (pg int)) -> int
+    (if (mask-has-p mask pg) mask (+ mask (group-bit pg))))
+  ;; IDs and generations are resolved only from session-owned tables.
+  (def valid-pg-p ((pg int)) -> bool (and (>= pg 0) (< pg 16)))
+  ;; Inactive groups are absent; aborted groups remain inspectable until close.
+  (def group-at ((s Session) (pg int)) -> (? Group) (get-or (Session-groups s) pg nil))
+  ;; Public IDs are monotonically allocated and never alias a reused slot.
+  (def graph-at ((s Session) (id int)) -> (? Graph) (get-or (Session-graphs s) id nil))
+  ;; Return the request with the latest process group state installed.
+  (def (set-group d c) ((o (Outcome d c)) (pg int) (group Group)) -> (Outcome d c)
+    (let ((s (Outcome-session o))) (Outcome-with-session o (Session-with-groups s (put (Session-groups s) pg group)))))
+  ;; Captured branches and marks are committed only through this owner.
+  (def (set-capture d c) ((o (Outcome d c)) (g (? Graph))) -> (Outcome d c)
+    (Outcome-with-session o (Session-with-capture (Outcome-session o) g)))
+  ;; Cons order supports constant-time ownership updates during capture.
+  (def retain-event ((g Graph) (event int)) -> Graph
+    (Graph-with-events g (cons event (Graph-events g))))
+  ;; Mirror C's group lookup before testing transport or slot arguments.
+  (def live-group-code ((g (? Group))) -> str
+    (cond ((null g) "ERR_INVALID_ARG") ((Group-aborted g) "ERR_DIST_GROUP_ABORTED") (t "")))
+  ;; An explicit opt-out overrides the global graph environment default.
+  (def opt-in ((s Settings) (g Group)) -> bool
+    (and (not (= (Group-comm g) 0)) (Settings-external s)
+         (or (> (Group-graph-req g) 0) (and (= (Group-graph-req g) 0) (Settings-env s)))))
+  ;; Stride only selects sparsity when a launch watchdog will cover the span.
+  (def mark-stride ((s Settings) (g Group)) -> int
+    (cond ((or (<= (Settings-launch-wait s) 0) (Settings-os-marks s)) 1)
+          ((> (Group-stride g) 0) (Group-stride g))
+          ((and (> (Settings-env-stride s) 0) (<= (Settings-env-stride s) 65536)) (Settings-env-stride s))
+          (t 1)))
+  ;; Any group other than the verifier requires a post-replay commit on V.
+  (def needs-commit ((g Graph)) -> bool
+    (> (len (Graph-used g)) (if (has (Graph-used g) (Graph-pg g)) 1 0)))
+  ;; Capture records all device spans, including secondary and raw buffers.
+  (def note-buffer ((g Graph) (ptr int) (bytes int)) -> Graph
+    (let* ((p (u64 ptr)) (old (get-or (Graph-buffers g) p 0)))
+      (Graph-with-buffers g (put (Graph-buffers g) p (if (> bytes old) bytes old)))))
+  ;; Range overlap includes empty allocations at their exact address.
+  (def- touches-p ((refs (map int int)) (ids (list int)) (p int) (bytes int)) -> bool
+    (and (not (null ids))
+      (or (let* ((a (car ids)) (n (get-or refs a 0)))
+            (or (= a p) (and (< a (+ p bytes)) (< p (+ a n)))))
+          (touches-p refs (cdr ids) p bytes))))
+  ;; END snapshots every live handle, as C does, so freeing any one is stale.
+  ;; Marking at the free makes a later rebind of the same handle safe.
+  (def- stale-slots ((gs (map int Graph)) (ids (list int)) (h int)) -> (map int Graph)
+    (if (null ids) gs
+      (let ((g (get gs (car ids))))
+        (stale-slots (if (and (equal (Graph-error g) "") (has (Graph-refs g) h))
+                       (put gs (car ids) (Graph-with-error g "ERR_STALE_HANDLE")) gs) (cdr ids) h))))
+  ;; A handle dropped during capture is not in that capture's END snapshot.
+  (def invalidate-slot ((s Session) (h int)) -> Session
+    (let ((gs (Session-graphs s))) (Session-with-graphs s (stale-slots gs (map-keys gs) h))))
+  ;; Mark every graph, not only the first owner, without dropping native handles.
+  (def- invalidate-graphs ((gs (map int Graph)) (ids (list int)) (p int) (bytes int)) -> (map int Graph)
+    (if (null ids) gs
+      (let ((g (get gs (car ids))))
+        (invalidate-graphs
+          (if (and (equal (Graph-error g) "") (touches-p (Graph-buffers g) (map-keys (Graph-buffers g)) p bytes))
+            (put gs (car ids) (Graph-with-error g "ERR_STALE_HANDLE")) gs) (cdr ids) p bytes))))
+  ;; The router calls this before device memory is released or moved. An open
+  ;; capture is marked failed, as rt_cgraph_mark_failed does, and END discards it.
+  (def invalidate-buffer ((s Session) (ptr int) (bytes int)) -> Session
+    (let* ((p (u64 ptr)) (gs (Session-graphs s)) (cap (Session-capture s))
+           (s (Session-with-graphs s (invalidate-graphs gs (map-keys gs) p bytes))))
+      (if (and cap (touches-p (Graph-buffers cap) (map-keys (Graph-buffers cap)) p bytes))
+        (Session-with-capture s (Graph-with-error cap "ERR_CUDA")) s)))
+  ;; Only the low byte needs XOR, avoiding truncation of a wide hash.
+  (def- fold-bytes ((h int) (value int) (width int)) -> int
+    (if (<= width 0) h
+      (let* ((lo (mod h 256)) (byte (mod value 256))
+             (next (mod (* (+ (- h lo) (fxxor lo byte)) 1099511628211) 18446744073709551616)))
+        (fold-bytes next (/ (- value byte) 256) (- width 1)))))
+  ;; Fold a little-endian word at an exact uint64 modulus.
+  (def fold-word ((seed int) (word int) (width int)) -> int
+    (fold-bytes seed (mod word 18446744073709551616) width))
+  ;; The C preflight uses zero for an empty hash/extra and hashes the extra
+  ;; word before masking the top bit; the repeat is never sent unverified.
+  (def preflight-hash ((hash int) (extra int)) -> int
+    (if (and (= hash 0) (= extra 0)) 0
+      (mod (fold-word (if (= hash 0) 1469598103934665603 hash) extra 8) 9223372036854775808))))
