@@ -1,0 +1,109 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/win64_parity/win64_acr_timers_supervision_parity_test.aln -- ACR deadlines and supervision
+;;; Builds the actor programs in fixtures/win64_acr_timers_supervision_parity for Linux and Windows x64 at -O1 and -O2,
+;;; runs every build on one worker and on four, and asks for the same bytes from all of them. Each program also checks
+;;; its own answers, so a fault both targets share cannot pass as parity.
+;;;   timers       hundreds of staggered receive deadlines, cancellation by mail and by death, zero delays, late mail
+;;;   selective    out-of-order tagged mail at volume, from one producer and from eight senders
+;;;   supervision  every strategy crashed at the ends and in the middle, restart intensity, a supervisor in a supervisor
+;;;   cascades     three linked levels, trapping boundaries, exact reasons, monitors and flushes at scale
+;;; Timers here are receive deadlines, because ACR has no standalone send-after, and local monitors have no reference for
+;;; demonitor to cancel. The fixtures name those contracts as they stand instead of pretending otherwise.
+;;; The shared harness in tests/multi_target/win64_parity_harness.aln finds the tools, bounds and reaps every command,
+;;; checks objects and programs, and owns the skip rules. Windows programs run under Wine, which is not Windows: it
+;;; builds threads and waits on those of Linux, so a pass here does not replace a run on real Windows.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_acr_timers_supervision_parity_test.aln [--no-skip]
+;;; Env: as for the harness. ALIEN_ variables of the caller do not reach the programs, which get only the worker count
+;;; of their run, because a stray mailbox cap or nursery size would quietly change what is being compared.
+
+(import mt_test_helpers :only (tally3-check tally3-skip))
+(import sh :as sh)
+(import str :as s)
+(import win64_parity_harness :as h)
+
+;; One schedule a program runs under: its name in check labels and its ACR worker count.
+(struct Setup (name str) (workers str))
+
+;; Directory of the programs, below the checkout.
+(def- fixtures () -> str "tests/multi_target/fixtures/win64_acr_timers_supervision_parity")
+
+;; The programs, in the order they are built and run.
+(def- programs () -> (list str) (list "timers" "selective" "supervision" "cascades"))
+
+;; Worker counts every transcript has to survive.
+(def- setups () -> (list Setup) (list (make-setup "1 worker" "1") (make-setup "4 workers" "4")))
+
+;; Builds of every program at one level for one target. The fixture helpers of win64_acr_otp serve these programs too.
+(def- acr-builds ((opt str) (win bool)) -> (list h/Build)
+  (h/with-more (h/builds (programs) opt win)
+    (h/make-more "" (list "--acr" "--lib-dir" "tests/multi_target/fixtures/win64_acr_otp") nil nil 0)))
+
+;;; The environment of a run ------------------------------------------------------------------------------------------------
+
+;; Unsettings for every name of entries that starts with ALIEN_, where an entry is one NAME=value of `env -0`.
+(def- clear-alien ((entries (list str)) (acc h/Vars)) -> h/Vars
+  (cond ((null entries) acc)
+    ((s/starts-with (car entries) "ALIEN_")
+     (clear-alien (cdr entries) (cons (cons (sub (car entries) 0 (string-find (car entries) "=" 0)) nil) acc)))
+    (t (clear-alien (cdr entries) acc))))
+
+;; Variables that strip the caller's ALIEN_ settings from a program. Listing the environment beats keeping a list of
+;; names here, which would go stale the day the runtime gains another knob.
+(def- cleared ((env h/Env)) -> h/Vars (!fs-ro !exec !try)
+  (let ((r (h/run-file env nil 30 (cat (h/env-dir env) "/environment") (list "env" "-0"))))
+    (if (fx= (at r 0) 0) (clear-alien (s/split-str (at r 1) (bytes-byte 0)) nil)
+      (error "cannot list the environment, so the programs would inherit unknown ALIEN_ settings"))))
+
+;; Variables of one run: base, with the worker count last so it wins over anything base cleared or set.
+(def- run-vars ((base h/Vars) (setup Setup)) -> h/Vars
+  (append base (list (cons "ALIEN_ACR_WORKERS" (setup-workers setup)))))
+
+;;; Runs ----------------------------------------------------------------------------------------------------------------------
+
+;; Run the Linux -O1 builds on one worker as the reference, checking that each transcript is complete and that the
+;; comparison sees a damaged copy of it. Returns the tally and the transcripts by program.
+(def- references ((st (list i64)) (env h/Env) (bs (list h/Build)) (base h/Vars) (acc (map str str)))
+                -> (pair (list i64) (map str str)) (!io !fs-ro !exec !try)
+  (if (null bs) (cons st acc)
+    (let* ((b (car bs)) (got (h/output env b (run-vars base (car (setups))) nil)) (ok (h/same? got got))
+           (st1 (tally3-check st (cat (h/label b) " on 1 worker gives the known answers") ok))
+           (st2 (tally3-check st1 (cat "a changed copy of the " (h/title b) " transcript is not equal") (h/tampered-ok got))))
+      (references st2 env (cdr bs) base (if ok (put acc (h/title b) got) acc)))))
+
+;; Run one build under every setup and compare each transcript with the reference of its program.
+(def- check-setups ((st (list i64)) (env h/Env) (b h/Build) (todo (list Setup)) (base h/Vars) (runner (list str))
+                    (wants (map str str))) -> (list i64) (!io !fs-ro !exec !try)
+  (if (null todo) st
+    (let* ((setup (car todo)) (ok (h/same? (get-or wants (h/title b) "") (h/output env b (run-vars base setup) runner))))
+      (check-setups (tally3-check st (cat (h/label b) " on " (setup-name setup) " prints the same bytes") ok)
+        env b (cdr todo) base runner wants))))
+
+;; Run every build under every setup.
+(def- check-runs ((st (list i64)) (env h/Env) (bs (list h/Build)) (todo (list Setup)) (base h/Vars) (runner (list str))
+                  (wants (map str str))) -> (list i64) (!io !fs-ro !exec !try)
+  (if (null bs) st
+    (check-runs (check-setups st env (car bs) todo base runner wants) env (cdr bs) todo base runner wants)))
+
+;; True when the Windows objects of the two levels differ program by program, so the level really reached the compiler.
+(def- levels-differ ((env h/Env) (o1 (list h/Build)) (o2 (list h/Build))) -> bool (!fs-ro !try)
+  (or (null o1)
+      (let ((a (sh/read-file-or (h/file-of env (car o1) ".obj") "")) (b (sh/read-file-or (h/file-of env (car o2) ".obj") "")))
+        (and (not (equal a "")) (not (equal a b)) (levels-differ env (cdr o1) (cdr o2))))))
+
+;; Compile everything, run Linux at both levels and both worker counts, then link and run Windows if the tools are
+;; there. Without them the Windows objects have still been checked, and the harness counts the skip.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((l1 (acr-builds "-O1" nil)) (l2 (acr-builds "-O2" nil)) (w1 (acr-builds "-O1" t)) (w2 (acr-builds "-O2" t))
+         (all (append l1 l2 w1 w2)) (base (cleared env))
+         (st1 (h/check-compiled (list 0 0 0) env all (h/compile-all env (fixtures) all)))
+         (st2 (tally3-check st1 "-O1 and -O2 give different Windows objects" (levels-differ env w1 w2)))
+         (ref (references st2 env l1 base (make-map)))
+         ;; Linux -O1 on one worker was the reference itself, so it runs again only on four.
+         (st3 (check-runs (car ref) env l1 (cdr (setups)) base nil (cdr ref)))
+         (st4 (check-runs st3 env l2 (setups) base nil (cdr ref))) (lacks (h/missing tools)))
+    (if (not (equal lacks "")) (tally3-skip st4 "linking and running Windows programs" lacks)
+      (let ((st5 (h/link-all st4 env (append w1 w2) tools)))
+        (check-runs st5 env (append w1 w2) (setups) (append base (h/wine-vars env tools)) (list (h/tools-runner tools)) (cdr ref))))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (h/suite-main "win64_acr_timers_supervision_parity" (cdr (sys-argv)) 520 suite))
