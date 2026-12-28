@@ -2958,3 +2958,22 @@
       (if (and (not (null dn))
                (or (not (null (get kc dn))) (and (not (null trees)) (not (null (get trees dn))))))
         (xa-be-wasm-inlif-all-skipped-kt-p insts (fx+ i 1) n kc trees) nil))))
+
+;; Copy the immediates of one SIMD128 instruction. Every memarg form (`v128.load*`, `v128.store`, `load*_lane`,
+;; `store*_lane`, `load*_zero`) keeps a relocated offset as one token, followed by the lane byte when present.
+(def xa-fs-wasm-diet-copy-simd (xs acc)
+  (let* ((s (xa-obj-wasm-pp-uleb xs 0 1)) (sub (car s))
+         (lane-p (and (fx>= sub 84) (fx<= sub 91)))
+         (al (if (or (fx<= sub 11) lane-p (fx= sub 92) (fx= sub 93)) (xa-obj-wasm-pp-uleb (cdr s) 0 1) nil))
+         (r (cdr al)))
+    (if (or (null al) (not (pairp (car r))))
+      (xa-obj-wasm-pp-copy-imm 253 xs acc)
+      (let ((a (cons (car r) (xa-obj-wasm-uleb (car al) (xa-obj-wasm-uleb sub acc)))))
+        (if lane-p (cons (cddr r) (cons (cadr r) a)) (cons (cdr r) a))))))
+
+;; True when a structured body falls off its end with the return values on the operand stack. Other bodies end in a
+;; trap or `unreachable`, where a `return` before the shared trap would be dead code.
+(def xa-fs-wasm-diet-ret-p (blks nb cfg)
+  (and (not (null cfg))
+       (not (and (fx>= nb 2) (has (nth 3 cfg) (fx- nb 2))))
+       (equal (str (xa-air-term-op (xa-air-blk-term (xa-air-v-blk-at blks (fx- nb 1))))) "ret")))

@@ -1955,3 +1955,219 @@
       ((xa-w4q-st-exit) "w4q-shift-sinks-to-exits") ((xa-w4q-st-inside) "w4q-shift-stays-for-loop-uses")
       ((xa-w4q-st-deeper) "w4q-shift-enters-no-loop") ((xa-w4q-st-barriers) "w4q-shift-handlers-and-facts")
       ((xa-w4q-st-tags) "w4q-native-tag-rule") ((xa-w4q-st-limits) "w4q-use-block-and-round-limits")) nil))
+
+;;; ----------------------------------------------------------------------------
+;;; Freestanding Wasm32 leaf kit: unbalanced leaf bodies and the near-linear structured CFG planner
+;;; ----------------------------------------------------------------------------
+
+;; Leaf diet result for bare body tokens `xs` (no prologue, `unreachable` trap), or `'err` when the diet rejects them.
+(def- xa-fs-lk-diet (xs) !try
+  (let ((r (xa-try (lambda () (xa-fs-wasm-leaf-diet xs nil '(0) nil)))))
+    (if (eq (vec-ref r 0) 'ok) (vec-ref r 1) 'err)))
+
+;; True when the diet returns every body in `bodies` unchanged, or rejects every one when `want` is `'err`.
+(def- xa-fs-lk-diet-all-p (bodies want) !try
+  (or (null bodies)
+      (and (equal (xa-fs-lk-diet (car bodies)) (if (eq want 'err) 'err (car bodies))) (xa-fs-lk-diet-all-p (cdr bodies) want))))
+
+;; Balanced bodies pass unchanged, with an `else` in an outer or a later `if` and around nested labels. Rejected: an
+;; extra `end`, unclosed labels, and an `else` outside every label, in a `block` or `loop` (also inside an `if`), after
+;; its `if` closed (also in a new `block`), or repeated (also around a complete inner `if`).
+(def- xa-fs-lk-diet-ok-p () !try
+  (and (xa-fs-lk-diet-all-p
+         '((2 64 11) (32 0 4 64 1 5 1 11) (4 64 4 64 1 5 1 11 5 1 11) (4 64 2 64 11 5 3 64 11 11) (4 64 1 11 4 64 1 5 1 11)
+           (2 64 4 64 1 5 1 11 11)) 'same)
+       (xa-fs-lk-diet-all-p
+         '((11 2 64) (2 64) (4 64 1 5) (1 5 1) (2 64 5 11) (3 64 5 11) (4 64 5 5 11) (4 64 2 64 5 11 11) (4 64 3 64 5 11 11)
+           (4 64 11 5) (4 64 11 2 64 5 11) (2 64 4 64 11 5 11) (4 64 5 4 64 5 11 5 11) (4 64 5 2 64 5 11 11)) 'err)))
+
+;; AIR text with `n` counted loops laid out headers first, then each body and its cold trap. The overlapping regions
+;; defeat the in-order freestanding plan, and sinking the empty traps does not help.
+(def- xa-fs-lk-spread (n)
+  (cat "(func f ((n i64)) -> (i64) (attrs (effects trap) (caps) loop-opt) (block entry ((n i64)) (jump (h0 (i 0))))"
+       (xa-bla-range-str 0 (fx- n 1)
+         (lambda (k) (let ((s (str k)))
+                       (cat " (block h" s " ((i" s " i64)) (= (c" s " b1) (l.lt i" s " n)) (br c" s " b" s
+                            (if (fx< (fx+ k 1) n) (cat " (h" (str (fx+ k 1)) " (i 0))") " done") "))"))) "")
+       (xa-bla-range-str 0 (fx- n 1)
+         (lambda (k) (let ((s (str k)))
+                       (cat " (block b" s " () (= (j" s " i64) (l.add i" s " (i 1))) (= (o" s " b1) (l.lt j" s " (i 99)))"
+                            " (br o" s " (h" s " j" s ") t" s ")) (block t" s " () (attrs cold) (trap (sym bounds)))"))) "")
+       " (block done () (ret n)))"))
+
+;; AIR text with `n` nested loops whose latches follow outermost first, so every in-order region overlaps the next.
+(def- xa-fs-lk-nest (n)
+  (cat "(func f ((n i64)) -> (i64) (attrs (effects trap) (caps) loop-opt) (block entry ((n i64)) (jump (h0 (i 0))))"
+       (xa-bla-range-str 0 (fx- n 1)
+         (lambda (k) (let ((s (str k)))
+                       (cat " (block h" s " ((i" s " i64)) (= (c" s " b1) (l.lt i" s " n)) (br c" s
+                            (if (fx< (fx+ k 1) n) (cat " (h" (str (fx+ k 1)) " (i 0))") " in")
+                            (if (fx= k 0) " done" (cat " l" (str (fx- k 1)))) "))"))) "")
+       " (block in () (= (q i64) (l.add i" (str (fx- n 1)) " (i 1))) (jump (h" (str (fx- n 1)) " q)))"
+       (xa-bla-range-str 0 (fx- n 2)
+         (lambda (k) (let ((s (str k))) (cat " (block l" s " () (= (m" s " i64) (l.add i" s " (i 1))) (jump (h" s " m" s ")))"))) "")
+       " (block done () (ret n)))"))
+
+;; AIR text with two parallel chains of `n` rungs, deepest first. Each rung branches on along its chain or out to an
+;; exit shared with the other chain, so only the branch block `h` dominates that exit. With `loop-p` the odd exits
+;; jump back to `h`, so checking the graph depends on their dominators.
+(def- xa-fs-lk-joins (n loop-p)
+  (cat "(func f ((n i64)) -> (i64) (attrs (effects trap) (caps) loop-opt) (block entry ((n i64)) (jump h))"
+       " (block h () (= (c b1) (l.lt n (i 0))) (br c a0 b0))"
+       (xa-bla-range-str 0 (fx- n 1)
+         (lambda (k) (let* ((i (fx- (fx- n 1) k)) (s (str i)) (nx (str (fx+ i 1)))
+                            (arm (lambda (x) (cat " (block " x s " () " (if (fx= k 0) (cat "(jump j" s "))")
+                                               (cat "(= (" x "c" s " b1) (l.lt n (i " s "))) (br " x "c" s " " x nx " j" s "))"))))))
+                       (cat (funcall arm "a") (funcall arm "b") " (block j" s " () " (if (and loop-p (fx= (fxand i 1) 1)) "(jump h))" "(ret n))")))) "")
+       ")"))
+
+;; AIR text of two jump chains of `p` and `q` blocks that enter the two-block cycle `x`, `y` at different blocks, so
+;; the graph is irreducible at any depth.
+(def- xa-fs-lk-irr (p q)
+  (let ((chain (lambda (c n to) (xa-bla-range-str 0 (fx- n 1)
+                 (lambda (k) (cat " (block " c (str k) " () (jump " (if (fx< (fx+ k 1) n) (cat c (str (fx+ k 1))) to) "))")) ""))))
+    (cat "(func f ((n i64)) -> (i64) (attrs (effects trap) (caps) loop-opt)"
+         " (block entry ((n i64)) (= (c b1) (l.lt n (i 0))) (br c a0 b0))" (funcall chain "a" p "x") (funcall chain "b" q "y")
+         " (block x () (= (cx b1) (l.lt n (i 1))) (br cx y done)) (block y () (= (cy b1) (l.lt n (i 2))) (br cy x done))"
+         " (block done () (ret n)))")))
+
+;; AIR text of `shape` at size `n`.
+(def- xa-fs-lk-src (shape n)
+  (cond ((equal shape "seq") (xa-fs-lk-spread n)) ((equal shape "nest") (xa-fs-lk-nest n)) (t (xa-fs-lk-joins n (equal shape "jloop")))))
+
+;; The names `xs` of numbers `i` down to 0 with the odd numbers moved before the even ones.
+(def- xa-fs-lk-odds-first (xs i od ev)
+  (cond ((null xs) (xa-append-fast (reverse od) (reverse ev)))
+        ((fx= (fxand i 1) 1) (xa-fs-lk-odds-first (cdr xs) (fx- i 1) (cons (car xs) od) ev))
+        (t (xa-fs-lk-odds-first (cdr xs) (fx- i 1) od (cons (car xs) ev)))))
+
+;; Expected order: each header with its body, the exit, then the cold traps (`seq`), headers outside in, the innermost
+;; body, latches inside out and the exit (`nest`), or both chains and then the shared exits, deepest first (`joins`),
+;; with the odd exits, which stay in the loop, before the even ones (`jloop`, even `n`).
+(def- xa-fs-lk-want (shape n)
+  (let ((up (lambda (x) (xa-bla-range-map 0 (fx- n 1) 1 (lambda (k) (cat x (str k))) nil)))
+        (down (lambda (x k) (xa-bla-range-map k 0 -1 (lambda (i) (cat x (str i))) nil))))
+    (cons "entry"
+      (cond
+        ((equal shape "nest") (xa-append-fast (funcall up "h") (cons "in" (xa-append-fast (funcall down "l" (fx- n 2)) (list "done")))))
+        ((or (equal shape "joins") (equal shape "jloop"))
+         (let ((js (if (equal shape "joins") (funcall down "j" (fx- n 1)) (xa-fs-lk-odds-first (funcall down "j" (fx- n 1)) (fx- n 1) nil nil))))
+           (cons "h" (xa-append-fast (funcall up "a") (xa-append-fast (funcall up "b") js)))))
+        (t (xa-append-fast (xa-bla-range-map 0 (fx- (fx* 2 n) 1) 1 (lambda (j) (cat (if (fx= (fxand j 1) 0) "h" "b") (str (fx/ j 2)))) nil)
+             (cons "done" (funcall up "t"))))))))
+
+;; Blocks of the single function in AIR text `src`.
+(def- xa-fs-lk-blks (src)
+  (let ((pr (xa-air-parse-str (cat "(air-module lk " src ")"))))
+    (if (xa-air-err-p pr) (error (str (cdr pr))) (xa-air-fn-blocks (car (xa-air-mod-funcs (cdr pr)))))))
+
+;; Names of blocks `i..n-1` of `blks`, in order.
+(def- xa-fs-lk-names (blks i n acc)
+  (if (fx>= i n) (reverse acc) (xa-fs-lk-names blks (fx+ i 1) n (cons (str (xa-air-blk-name (xa-air-v-blk-at blks i))) acc))))
+
+;; Best of `k` timings (ns) of the freestanding CFG retry on `blks`, or nil unless every run yields the order `want`.
+(def- xa-fs-lk-time (blks want k best) !io
+  (if (fx= k 0) best
+    (let* ((t0 (sys-time-ns)) (r (xa-fs-wasm-retry-cfg blks (xa-air-v-nblks blks) t)) (dt (fx- (sys-time-ns) t0)))
+      (if (or (null r) (not (equal (xa-fs-lk-names (car r) 0 (xa-air-v-nblks (car r)) nil) want))) nil
+        (xa-fs-lk-time blks want (fx- k 1) (if (or (null best) (fx< dt best)) dt best))))))
+
+;; Best of `k` timings of the retry on `shape` at size `n`, or nil on a wrong order.
+(def- xa-fs-lk-run (shape n k) !io (xa-fs-lk-time (xa-fs-lk-blks (xa-fs-lk-src shape n)) (xa-fs-lk-want shape n) k nil))
+
+;; Check the orders at sizes 1024 and 2048 of one shape and report the best wall times, which drift with host load; the
+;; allocation and step checks in `wasm32_leaf_size_test.aln` gate near-linear scaling instead.
+(def- xa-fs-lk-orders (shape) !io
+  (let ((t1 (xa-fs-lk-run shape 1024 3)) (t2 (xa-fs-lk-run shape 2048 3)))
+    (if (or (null t1) (null t2)) (error (cat "leaf kit: wrong or missing loop-contiguous order for shape " shape))
+      (cat shape " " (str (fx/ t1 1000)) " -> " (str (fx/ t2 1000)) " us"))))
+
+;; AIR text whose block `i` jumps or branches to the blocks numbered in entry `i` of `succs`.
+(def- xa-fs-lk-graph (succs)
+  (cat "(func f ((n i64)) -> (i64) (attrs (effects trap) (caps) loop-opt)"
+       (xa-bla-range-str 0 (fx- (length succs) 1)
+         (lambda (i) (let ((s (str i)) (vs (nth i succs)))
+           (cat " (block b" s (if (fx= i 0) " ((n i64)) " " () ")
+                (cond ((null vs) "(ret n))") ((null (cdr vs)) (cat "(jump b" (str (car vs)) "))"))
+                      (t (cat "(= (c" s " b1) (l.lt n (i " s "))) (br c" s " b" (str (car vs)) " b" (str (cadr vs)) "))")))))) "") ")"))
+
+;; True when the planner rejects every graph in `gs`, with block layout and with profile-guided ordering.
+(def- xa-fs-lk-rejects-p (gs)
+  (or (null gs)
+      (let ((blks (xa-fs-lk-blks (xa-fs-lk-graph (car gs)))))
+        (and (null (xa-be-wasm-scfg-order blks (xa-air-v-nblks blks) nil nil))
+             (null (xa-be-wasm-scfg-order blks (xa-air-v-nblks blks) nil (vec (map) 100 (map) (map)))) (xa-fs-lk-rejects-p (cdr gs))))))
+
+;; True when the planner rejects the irreducible graph of every chain length pair `k = 16 * (p - 1) + q - 1` below `n`.
+(def- xa-fs-lk-irr-ok-p (k n)
+  (or (fx>= k n)
+      (let ((blks (xa-fs-lk-blks (xa-fs-lk-irr (fx+ (fx/ k 16) 1) (fx+ (fxand k 15) 1)))))
+        (and (null (xa-be-wasm-scfg-order blks (xa-air-v-nblks blks) nil nil)) (xa-fs-lk-irr-ok-p (fx+ k 1) n)))))
+
+;; CLI self-test (`alien-compiler-selftest --call xa-fs-wasm-leaf-kit-selftest-cli`): the leaf diet rejects unbalanced
+;; bodies, the planner rejects irreducible graphs, and the freestanding CFG fallback certifies the expected orders at sizes 1024 and 2048 of every shape.
+(def xa-fs-wasm-leaf-kit-selftest-cli () (!io !try)
+  (cond
+    ((not (xa-fs-lk-diet-ok-p)) (error "leaf kit: the leaf diet accepted an unbalanced body or changed a balanced one"))
+    ;; Two entries into a cycle whose far block loops on itself, and a branch into the middle of a loop body. With
+    ;; profile-guided ordering only exact dominators and the reducibility check reject them.
+    ((not (and (xa-fs-lk-rejects-p '(((1 2) (2) (2 1)) ((2 1) (2 3) (3) (1)))) (xa-fs-lk-irr-ok-p 0 256))) (error "leaf kit: the CFG planner ordered an irreducible graph"))
+    (t (let* ((sq (xa-fs-lk-orders "seq")) (ns (xa-fs-lk-orders "nest")) (js (xa-fs-lk-orders "joins")) (jl (xa-fs-lk-orders "jloop")))
+         (print (cat "[PASS] leaf diet rejects unbalanced bodies; planner rejects irreducible graphs; CFG fallback orders at 1024 and 2048 ("
+                     sq ", " ns ", " js ", " jl ")"))
+         0))))
+
+;; CLI (`--call xa-fs-wasm-leaf-kit-scale-cli -- SHAPE N REPS`): run the freestanding CFG retry REPS times on `seq`,
+;; `nest`, `joins` or `jloop` at size N, failing unless each run yields the expected order; `--gc-stats` then reports what the
+;; runs allocate.
+(def xa-fs-wasm-leaf-kit-scale-cli () (!io !try)
+  (let ((av (xa-obj-cli-after-dd (sys-argv))))
+    (if (null (xa-fs-lk-run (nth 0 av) (string-to-number (nth 1 av)) (string-to-number (nth 2 av))))
+      (error "leaf kit: wrong or missing loop-contiguous order")
+      0)))
+
+;; Add the `def` and `def-` forms in `fs` to `m` by name, all private so that they may take unique parameters.
+(def- xa-fs-lk-index (fs m)
+  (cond ((null fs) m)
+        ((and (pairp (car fs)) (or (eq (car (car fs)) 'def) (eq (car (car fs)) 'def-)))
+         (xa-fs-lk-index (cdr fs) (put m (nth 1 (car fs)) (cons 'def- (cdr (car fs))))))
+        (t (xa-fs-lk-index (cdr fs) m))))
+
+;; Every definition in `defs` that the forms on `wl` reach, consed onto `acc`.
+(def- xa-fs-lk-reach (wl defs seen acc)
+  (if (null wl) acc
+    (let ((x (car wl)))
+      (cond ((pairp x) (xa-fs-lk-reach (cons (car x) (cons (cdr x) (cdr wl))) defs seen acc))
+            ((or (null x) (not (symbolp x)) (null (get defs x)) (not (null (get seen x)))) (xa-fs-lk-reach (cdr wl) defs seen acc))
+            (t (xa-fs-lk-reach (cons (cdr (cdr (get defs x))) (cdr wl)) defs (put seen x t) (cons (get defs x) acc)))))))
+
+;; Metered sandbox steps of one run of `probe` on `shape` at size `n`, with the definitions `defs` it reaches. The
+;; sandbox charges every function entry and loop turn, so this counts all the planner's work and not just a chosen part.
+(def- xa-fs-lk-steps (probe defs shape n) !jit
+  (let* ((blks (xa-fs-lk-blks (xa-fs-lk-src shape n)))
+         (r (xa-jit-sandbox-stats (cons probe (xa-fs-lk-reach (cdr (cddr probe)) defs (map) nil)) "lk-probe"
+              (list blks (xa-air-v-nblks blks)) "none" 67108864 1000000000)))
+    (if (and (eq (vec-ref r 0) 'ok) (equal (vec-ref r 1) 1)) (vec-ref r 2)
+      (error (cat "leaf kit: metered CFG planner run failed on " shape ": " (str (vec-ref r 1)))))))
+
+;; Step counts of each `(probe-name shape)` in `cases` at sizes 512 and 1024 as `(text . all-ok)`: growth must stay
+;; below 2.2x. Near-linear work measures about 2.0x; the quadratic scans this replaced measured 3.2x to 3.7x.
+(def- xa-fs-lk-growth (cases probes defs txt ok) !jit
+  (if (null cases) (cons txt ok)
+    (let* ((c (car cases)) (p (get probes (nth 0 c))) (s1 (xa-fs-lk-steps p defs (nth 1 c) 512)) (s2 (xa-fs-lk-steps p defs (nth 1 c) 1024))
+           (good (fx< (fx* 10 s2) (fx* 22 s1))))
+      (xa-fs-lk-growth (cdr cases) probes defs
+        (cat txt (if (equal txt "") "" ", ") (nth 0 c) " " (nth 1 c) " " (str s1) " -> " (str s2) (if good "" " (too steep)")) (and ok good)))))
+
+;; CLI (`--call xa-fs-wasm-leaf-kit-work-cli -- FILE`): count the steps of the full structured CFG plan and of the
+;; freestanding retry, as defined in compiler source FILE, for every shape and fail when any grows faster than
+;; near-linearly. Steps do not depend on time or load; the per-process map hash seed moves them by under 1%. The
+;; Stage-0 switch is on because the sandbox copies a dense vector on every write, which production code does not.
+(def xa-fs-wasm-leaf-kit-work-cli () (!io !fs-ro !jit)
+  (let* ((defs (put (xa-fs-lk-index (parse-lisp (read-file (nth 0 (xa-obj-cli-after-dd (sys-argv))))) (map)) 'xa-stage0-p '(def- xa-stage0-p () t)))
+         (probes (put (put (map) "plan" '(def lk-probe (blks nb) (if (null (xa-be-wasm-scfg-plan-pgo blks nb nil nil)) 0 1)))
+                   "retry" '(def lk-probe (blks nb) (if (null (xa-fs-wasm-retry-cfg blks nb t)) 0 1))))
+         (r (xa-fs-lk-growth '(("plan" "seq") ("plan" "nest") ("plan" "joins") ("plan" "jloop") ("retry" "seq") ("retry" "nest")
+                                 ("retry" "joins") ("retry" "jloop")) probes defs "" t)))
+    (if (cdr r) (progn (print (cat "[PASS] CFG planner steps grow near-linearly from size 512 to 1024 (" (car r) ")")) 0)
+      (error (cat "leaf kit: CFG planner steps grow faster than near-linearly from size 512 to 1024 (" (car r) ")")))))

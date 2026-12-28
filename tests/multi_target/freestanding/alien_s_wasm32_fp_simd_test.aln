@@ -303,27 +303,39 @@
           ((equal (sub hay pos (fx+ pos nn)) ndl) pos)
           (t (find-bytes hay ndl (fx+ pos 1))))))
 
+;; Verify that `body` opens the shared-trap block right after committing its 64-byte frame in local `sp`, and that the
+;; code after that block restores `__stack_pointer`, calls the trap hook and ends in `unreachable`.
+(def- body-shares-sp-trap-p ((body str)) -> bool
+  (let* ((pro (find-bytes body (bytes-concat (list (bytes-byte 65) (bytes-byte 192) (bytes-byte 0) (bytes-byte 107) (bytes-byte 34))) 0))
+         (n (len body)) (q (fx- n 21)))
+    (if (or (fx< pro 0) (fx< q (fx+ pro 14)))
+      nil
+      (and (fx= (byte body (fx+ pro 6)) 36)
+           (equal (sub body (fx+ pro 12) (fx+ pro 14)) (cat (bytes-byte 2) (bytes-byte 64)))
+           (fx= (byte body q) 11)
+           (fx= (byte body (fx+ q 1)) 32)
+           (fx= (byte body (fx+ q 2)) (byte body (fx+ pro 5)))
+           (equal (sub body (fx+ q 3) (fx+ q 8))
+             (bytes-concat (list (bytes-byte 65) (bytes-byte 192) (bytes-byte 0) (bytes-byte 106) (bytes-byte 36))))
+           (equal (sub body (fx+ q 8) (fx+ q 13)) (sub body (fx+ pro 7) (fx+ pro 12)))
+           (fx= (byte body (fx+ q 13)) 16)
+           (equal (sub body (fx+ q 19) n) (cat (bytes-byte 0) (bytes-byte 11)))))))
+
 ;; Verify `body` contains the exact `xa-fs-wasm-emit-addrx` lowering for `-O2` `l.loadx`/`l.storex` on f32/f64
 ;; with scale shift `sh` (2=f32, 3=f64), disp 16, u32 anti-wraparound upper bound `max-lo` (252=2^32-4, 248=2^32-8),
-;; committed SP restore (`global.set __stack_pointer`) + trap hook `call` + `unreachable`, and `f32|f64.load|store 0 0`.
+;; `br_if 1` from the loop to the shared SP-restoring trap, and `f32|f64.load|store 0 0`.
 (def- body-has-fp-addrx-p ((body str) (sh i64) (max-lo i64) (is-st bool) (memop i64)) -> bool
   (let* ((pfx (bytes-concat (list (bytes-byte 66) (bytes-byte sh) (bytes-byte 134) (bytes-byte 124)
                                   (bytes-byte 66) (bytes-byte 16) (bytes-byte 124) (bytes-byte 34))))
          (i (find-bytes body pfx 0)))
-    (if (or (fx< i 0) (fx> (fx+ i 46) (len body)))
+    (if (or (fx< i 0) (fx> (fx+ i 26) (len body)))
       nil
       (let* ((ta (byte body (fx+ i 8)))
              (chk (bytes-concat (list (bytes-byte 66) (bytes-byte max-lo) (bytes-byte 255) (bytes-byte 255)
-                                      (bytes-byte 255) (bytes-byte 15) (bytes-byte 86) (bytes-byte 4) (bytes-byte 64))))
-             (p-if (fx+ i 18))
-             (p-post (fx+ p-if 20)))
-        (and (equal (sub body (fx+ i 9) p-if) chk)
-             (fx= (byte body p-if) 32)
-             (fx= (byte body (fx+ p-if 5)) 106)
-             (fx= (byte body (fx+ p-if 6)) 36)
-             (fx= (byte body (fx+ p-if 12)) 16)
-             (fx= (byte body (fx+ p-if 18)) 0)
-             (fx= (byte body (fx+ p-if 19)) 11)
+                                      (bytes-byte 255) (bytes-byte 15) (bytes-byte 86) (bytes-byte 13) (bytes-byte 1))))
+             (p-post (fx+ i 18)))
+        (and (body-shares-sp-trap-p body)
+             (equal (sub body (fx+ i 9) p-post) chk)
              (fx= (byte body p-post) 32)
              (fx= (byte body (fx+ p-post 1)) ta)
              (fx= (byte body (fx+ p-post 2)) 167)

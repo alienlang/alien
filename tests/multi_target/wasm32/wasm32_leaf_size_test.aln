@@ -1,0 +1,298 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Freestanding leaf Code section size, execution and trap parity under Node at -O2 and -Os, plus white-box checks of
+;;; unbalanced leaf bodies and the near-linear structured CFG planner.
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+(import wasm_bin :as wb)
+(import mt_test_helpers :only (no-skip-strict-mode-p))
+
+;; Exercise committed scratch, a leaf call and checked stores before the epilogue.
+(def codec ()
+  '((def- sum-words ((buf (slice u8))) -> i64
+      (return (+ (+ (load-u64 buf 0) (load-u64 buf 8)) (+ (load-u64 buf 16) (load-u64 buf 24)))))
+    (def- write-words ((out (slice u8 mut)) (pos i64) (v i64)) -> (values i64 i64)
+      (local-buf scratch 32)
+      (put-u64! scratch 0 v)
+      (put-u64! scratch 8 (+ v 1))
+      (put-u64! scratch 16 (+ v 2))
+      (put-u64! scratch 24 (+ v 3))
+      (let ((n i64 (call-leaf sum-words scratch)))
+        (put-u64! out pos n)
+        (put-u64! out (+ pos 8) v)
+        (return (values n v))))
+    (def probe ((out (slice u8 mut)) (pos i64) (v i64)) -> i64
+      (let-mv ((n i64) (prev i64)) (call-leaf write-words out pos v)
+        (return (- n prev))))))
+
+;; Walk u32 records, classify one flag byte and keep the full width of each word.
+(def reload ()
+  '((def probe ((words (ptr u32)) (count i64)) -> i64
+      (let ((i i64 0) (sum i64 0))
+        (while (< i count)
+          (let ((kind i64 (bit-and (ptr-load-u32 words (* i 2)) 255)))
+            (if (> kind 1) (return -1))
+            (if (= kind 1) (set! sum (+ sum (ptr-load-u32 words (+ (* i 2) 1))))))
+          (set! i (+ i 1)))
+        (return sum)))))
+
+;; Compare an optional old record and write the changed fields.
+(def reconcile ()
+  '((def probe ((old (slice u8)) (new (slice u8)) (out (slice u8 mut)) (pos i64)) -> i64
+      (if (u> pos (- (len new) 16)) (return -1))
+      (let ((a i64 (load-u32 new pos)) (b i64 (load-u64 new (+ pos 8))))
+        (if (and (not (slice-null? old))
+                 (= a (load-u32 old pos)) (= b (load-u64 old (+ pos 8))))
+          (return 0))
+        (put-u32! out 0 a)
+        (put-u64! out 4 b)
+        (return 1)))))
+
+;; Decode two section offsets and copy a bounded span into a caller-owned buffer.
+(def section-copy ()
+  '((def probe ((image (slice u8)) (out (slice u8 mut))) -> i64
+      (let ((start i64 (load-u32 image 0)) (end i64 (load-u32 image 4)) (i i64 0))
+        (if (or (< start 8) (> start end) (> end (len image))) (return -1))
+        (while (< (+ start i) end)
+          (put! out i (at image (+ start i)))
+          (set! i (+ i 1)))
+        (return i)))))
+
+;; Use a nested scalar skip loop, vector accumulation and the scalar remainder.
+(def scan ()
+  '((def probe ((xs (slice f32)) (mask (slice u8))) -> i64
+      (let ((i i64 0) (sum f32 0.0) (v v128 (v128-splat-f32 0.0)))
+        (while (<= (+ i 4) (len xs))
+          (while (and (<= (+ i 4) (len xs)) (= (at mask i) 0))
+            (set! i (+ i 4)))
+          (if (> (+ i 4) (len xs)) (break))
+          (set! v (v128-f32x4-add v (load-v128-f32 xs i)))
+          (set! i (+ i 4)))
+        (set! sum (v128-f32x4-hsum v))
+        (while (< i (len xs))
+          (if (!= (at mask i) 0) (set! sum (f32+ sum (load-f32 xs i))))
+          (set! i (+ i 1)))
+        (return (f32->bits sum))))))
+
+;; Load vectors straight from a relocated .rodata table between checked slice loads.
+(def rodata-v128 ()
+  '((const-table BIAS (array u8 32)
+      (0 0 128 63  0 0 0 64  0 0 96 192  0 0 136 64  0 0 0 65  0 0 128 65  0 0 0 66  0 0 128 66))
+    (def probe ((xs (slice f32)) (n i64)) -> i64
+      (let ((i i64 0) (v v128 (load-v128-f32 BIAS 0)))
+        (while (< i n)
+          (set! v (v128-f32x4-add v (load-v128-f32 xs i)))
+          (set! i (+ i 4)))
+        (return (f32->bits (v128-f32x4-hsum (v128-f32x4-add v (load-v128-f32 BIAS 16)))))))))
+
+;; Recurse with one live frame per level and read a byte whose index grows with depth.
+(def recursion ()
+  '((def- walk ((xs (slice u8)) (n i64) (d i64)) -> i64 (attrs (max-depth 3))
+      (local-buf scratch 32)
+      (put! scratch 0 (at xs d))
+      (if (<= n 0) (return (at scratch 0)))
+      (return (+ (at scratch 0) (call-leaf walk xs (- n 1) (+ d 1)))))
+    (def probe ((xs (slice u8)) (n i64)) -> i64
+      (return (call-leaf walk xs n 0)))))
+
+;; Every fixture, in the order the Node checks receive its module path.
+(def- case-names () -> (list str) '("codec" "reload" "reconcile" "section-copy" "scan" "rodata-v128" "recursion"))
+
+;; Run one tool and report both streams on failure. The suite runner bounds the total time.
+(def- run-tool ((args (list str))) -> str !exec
+  (let ((r (sys-exec args "")))
+    (if (= (nth 0 r) 0) (nth 1 r) (error (cat (car args) ": " (nth 1 r) (nth 2 r))))))
+
+;; Compile one quoted leaf at `opt` into a relocatable object.
+(def- compile-case ((dir str) (opt str) (name str)) -> str !exec
+  (let ((obj (cat dir "/" name opt ".o")))
+    (run-tool (append (list "./build/alien" "--alien-s" "--target" "wasm32-none" opt "--allow-fp-simd" "--verify-ir")
+                (if (equal name "codec") (list "--trap-mode" "sym:trap") nil)
+                (if (equal name "recursion") (list "--allow-bounded-recursion" "--max-stack-bytes" "4096") nil)
+                (list "--quoted-def" name "--file" "tests/multi_target/wasm32/wasm32_leaf_size_test.aln" "--out-obj" obj)))
+    obj))
+
+;; Link only the public entry point of one compiled fixture. Pinning the stack-first layout keeps
+;; relocated .rodata addresses, and so the Code section bytes, the same across linker versions.
+(def- link-case ((dir str) (ld str) (opt str) (name str)) -> str !exec
+  (let ((wasm (cat dir "/" name opt ".wasm")))
+    (run-tool (append (list ld "--no-entry" "--strip-all" "--compress-relocations" "--stack-first" "--export=probe")
+                (if (equal name "codec") (list "--allow-undefined") nil)
+                (if (member name '("codec" "recursion")) (list "--export=__stack_pointer") nil)
+                (list (cat dir "/" name opt ".o") "-o" wasm)))
+    wasm))
+
+;; Code section payload caps in bytes, in fixture order. Linker-synthesized globals and exports fall outside them.
+(def- code-caps ((opt str)) -> (list i64)
+  (if (equal opt "-O2") '(373 200 255 176 606 382 268) '(413 198 230 173 409 201 284)))
+
+;; Payload length of section `id` in module bytes `b`, walking section frames from offset `p` (-1 when absent).
+(def- section-size ((b str) (p i64) (id i64)) -> i64
+  (if (fx>= p (len b)) -1
+    (bind ((n i64) (q i64)) (wb/rd-u32 b (fx+ p 1) (len b))
+      (cond ((fx< q 0) -1) ((fx= (byte b p) id) n) (t (section-size b (fx+ q n) id))))))
+
+;; Code section payload length of one linked module whose envelope passes the checked validator.
+(def- code-size ((path str)) -> i64 !fs-ro
+  (let* ((b (read-file path)) (n (if (wb/wasm-envelope-valid? b nil) (section-size b 8 10) -1)))
+    (if (fx< n 0) (error (cat "[FAIL] " path ": no valid Code section")) n)))
+
+;; Fail unless every module's Code section fits its cap, returning `size/cap` pairs in fixture order.
+(def- check-code ((paths (list str)) (caps (list i64)) (acc (list str))) -> str !fs-ro
+  (if (null paths) (string-join (reverse acc) " ")
+    (let ((n (code-size (car paths))) (cap (car caps)))
+      (if (fx> n cap) (error (cat "[FAIL] " (car paths) " Code section has " (str n) " bytes, cap=" (str cap)))
+        (check-code (cdr paths) (cdr caps) (cons (cat (str n) "/" (str cap)) acc))))))
+
+;; True on a Darwin host, where the Linux-only `build/alien-compiler-selftest` is unavailable.
+(def- darwin-p () -> bool !exec
+  (let ((r (sys-exec (list "uname" "-s") "")))
+    (and (fx= (nth 0 r) 0) (fx>= (string-find (nth 1 r) "Darwin" 0) 0))))
+
+;; Value of the decimal digits of `s` from offset `i`.
+(def- digits-at ((s str) (i i64) (acc i64)) -> i64
+  (if (and (fx< i (len s)) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+    (digits-at s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48)))
+    acc))
+
+;; `ALLOC_BYTES` of one selftest-compiler run of the CFG fallback `k` times on `shape` at size `n`.
+(def- gc-alloc ((st str) (shape str) (n i64) (k i64)) -> i64 !exec
+  (let* ((r (sys-exec (list st "--gc-stats" "--call" "xa-fs-wasm-leaf-kit-scale-cli" "--" shape (str n) (str k)) ""))
+         (out (cat (nth 1 r) (nth 2 r))) (i (string-find out "ALLOC_BYTES=" 0)))
+    (if (or (not (fx= (nth 0 r) 0)) (fx< i 0)) (error (cat "[FAIL] wasm32 leaf kit scale run: " out)) (digits-at out (fx+ i 12) 0))))
+
+;; Bytes one fallback run allocates, which are deterministic unlike wall time: three runs minus one run, halved.
+(def- run-alloc ((st str) (shape str) (n i64)) -> i64 !exec
+  (fx/ (fx- (gc-alloc st shape n 3) (gc-alloc st shape n 1)) 2))
+
+;; Doubling the size must grow the allocation of one fallback run under 2.5x. Linear work on persistent maps measures
+;; about 2.2x; the earlier quadratic planner measured 2.9x for sequential and 4.4x for nested loops. Scans that do not
+;; allocate escape this check, so `leaf-kit-selftest` also counts every step of the planner.
+(def- linear-alloc ((st str) (shape str)) -> str !exec
+  (let ((a1 (run-alloc st shape 1024)) (a2 (run-alloc st shape 2048)))
+    (if (or (fx<= a1 0) (fx>= (fx* 2 a2) (fx* 5 a1)))
+      (error (cat "[FAIL] wasm32 leaf kit: " shape " CFG fallback allocation grows " (str a1) " -> " (str a2) " bytes"))
+      (cat shape " " (str (fx/ a1 1024)) " -> " (str (fx/ a2 1024)) " KiB"))))
+
+;; In the selftest compiler, check unbalanced leaf bodies, irreducible graphs and the CFG fallback orders at sizes 1024 and 2048, then gate
+;; near-linear scaling on the bytes each fallback run allocates and on the metered steps of the fallback and full plan.
+(def- leaf-kit-selftest () -> i64 (!io !fs-ro !exec)
+  (if (darwin-p) (progn (print "[SKIP] wasm32 leaf kit selftest: alien-compiler-selftest is Linux-only") 0)
+    (let ((st (tk/resolve-selftest-compiler)))
+      (print (car (s/split-lines (run-tool (list st "--call" "xa-fs-wasm-leaf-kit-selftest-cli")))))
+      (print (cat "[PASS] wasm32 leaf kit: CFG fallback allocation scales linearly ("
+                  (linear-alloc st "seq") ", " (linear-alloc st "nest") ", " (linear-alloc st "joins") ")"))
+      (print (car (s/split-lines (run-tool (list st "--call" "xa-fs-wasm-leaf-kit-work-cli" "--" "build/xa_compiler_all.aln")))))
+      0)))
+
+;; Validate relocatable objects before any linker is needed.
+(def- validate-js () -> str
+  (cat "const assert = require('node:assert/strict'), fs = require('node:fs');\n"
+       "for (const path of process.argv.slice(2)) assert(WebAssembly.validate(fs.readFileSync(path)), path);\n"
+       "process.stdout.write('[PASS] ' + (process.argv.length - 2) + ' relocatable objects validate');\n"))
+
+;; Compare exact return values and written bytes, including repeated traps with a live frame.
+(def- test-js () -> str
+  (cat "const assert = require('node:assert/strict'), fs = require('node:fs');\n"
+       "const opt = process.argv[2], [codec,reload,reconcile,copy,scan,rodata,recursion] = process.argv.slice(3);\n"
+       "function load(path, imports = {}) {\n"
+       "  const b = fs.readFileSync(path);\n"
+       "  assert(WebAssembly.validate(b), path);\n"
+       "  const e = new WebAssembly.Instance(new WebAssembly.Module(b), imports).exports;\n"
+       "  return [e, new DataView(e.memory.buffer), new Uint8Array(e.memory.buffer)];\n"
+       "}\n"
+       "const traps = f => assert.throws(f, WebAssembly.RuntimeError);\n"
+       "let trapCount = 0, sp;\n"
+       "const [a, av] = load(codec, {env:{trap(){ ++trapCount; assert.equal(a.__stack_pointer.value, sp); }}});\n"
+       "sp = a.__stack_pointer.value;\n"
+       "assert.equal(a.probe(64, 16n, 0n, -5n), -9n);\n"
+       "assert.equal(av.getBigInt64(64, true), -14n); assert.equal(av.getBigInt64(72, true), -5n);\n"
+       "for (const pos of [0n, 0x100000000n]) {\n"
+       "  traps(() => a.probe(64, 4n, pos, 9n));\n"
+       "  assert.equal(a.__stack_pointer.value, sp);\n"
+       "}\n"
+       "assert.equal(trapCount, 2);\n"
+       "assert.equal(a.probe(64, 16n, 0n, 9n), 33n);\n"
+       "const [r, rv] = load(reload);\n"
+       "rv.setUint32(64, 1, true); rv.setUint32(68, 0xf0000000, true);\n"
+       "rv.setUint32(72, 1, true); rv.setUint32(76, 0x80000000, true);\n"
+       "assert.equal(r.probe(64, 2n), 0x170000000n);\n"
+       "rv.setUint32(72, 2, true); assert.equal(r.probe(64, 2n), -1n);\n"
+       "traps(() => r.probe(-4, 2n));\n"
+       "const [c, cv, cb] = load(reconcile);\n"
+       "cv.setUint32(80, 0xff001234, true); cv.setBigUint64(88, 0xfedcba9876543210n, true);\n"
+       "assert.equal(c.probe(0, 0n, 80, 16n, 160, 12n, 0n), 1n);\n"
+       "assert.equal(Buffer.from(cb.slice(160, 172)).toString('hex'), '341200ff1032547698badcfe');\n"
+       "assert.equal(c.probe(80, 16n, 80, 16n, 160, 12n, 0n), 0n);\n"
+       "traps(() => c.probe(80, 4n, 80, 16n, 160, 12n, 0n));\n"
+       "const [d, dv, db] = load(copy);\n"
+       "dv.setUint32(64, 8, true); dv.setUint32(68, 12, true); db.set([0, 255, 33, 64], 72);\n"
+       "assert.equal(d.probe(64, 12n, 96, 4n), 4n); assert.deepEqual([...db.slice(96,100)], [0,255,33,64]);\n"
+       "traps(() => d.probe(64, 12n, 96, 3n));\n"
+       "dv.setUint32(68, 13, true); assert.equal(d.probe(64, 12n, 96, 4n), -1n);\n"
+       "const [s, sv, sb] = load(scan);\n"
+       "for(let i=0;i<10;++i) sv.setFloat32(64+4*i, i+1, true);\n"
+       "sb[132] = 1; sb[137] = 1;\n"
+       "assert.equal(s.probe(64, 10n, 128, 10n), 0x42100000n);\n"
+       "traps(() => s.probe(64, 10n, 128, 5n));\n"
+       (recursion-js)
+       "process.stdout.write('[PASS] ' + opt + ': seven linked leaves give exact results and traps');\n"))
+
+;; Check relocated vector loads, then unwind of every live frame after bounds and depth traps.
+(def- recursion-js () -> str
+  (cat "const [q, qv] = load(rodata);\n"
+       "assert.equal(q.probe(4096, 0n, 0n), 0x42f78000n);\n"
+       "for (let i = 0; i < 8; ++i) qv.setFloat32(4096+4*i, i+1, true);\n"
+       "assert.equal(q.probe(4096, 8n, 8n), 0x431fc000n);\n"
+       "traps(() => q.probe(4096, 7n, 8n));\n"
+       "const [w, , wb] = load(recursion), top = w.__stack_pointer.value;\n"
+       "wb.set([1, 20, 30, 40, 50, 60], 4096);\n"
+       "assert.equal(w.probe(4096, 6n, 2n), 51n);\n"
+       "for (let i = 0; i < 300; ++i) for (const [len, n] of [[2n, 2n], [6n, 5n], [0n, 0n]]) {\n"
+       "  traps(() => w.probe(4096, len, n));\n"
+       "  assert.equal(w.__stack_pointer.value, top);\n"
+       "}\n"
+       "assert.equal(w.probe(4096, 6n, 2n), 51n); assert.equal(w.__stack_pointer.value, top);\n"))
+
+;; Compile every fixture at one level, in fixture order.
+(def- compile-all ((dir str) (opt str) (names (list str)) (acc (list str))) -> (list str) !exec
+  (if (null names) (reverse acc)
+    (compile-all dir opt (cdr names) (cons (compile-case dir opt (car names)) acc))))
+
+;; Link every fixture at one level, in fixture order.
+(def- link-all ((dir str) (ld str) (opt str) (names (list str)) (acc (list str))) -> (list str) !exec
+  (if (null names) (reverse acc)
+    (link-all dir ld opt (cdr names) (cons (link-case dir ld opt (car names)) acc))))
+
+;; Link one optimization level, cap every Code section, then execute the modules.
+(def- run-level ((dir str) (ld str) (ver str) (node str) (js str) (opt str)) -> i64 (!io !fs-ro !exec)
+  (let ((wasms (link-all dir ld opt (case-names) nil)))
+    (print (cat "[PASS] " opt ": Code section bytes within caps with " ver " (" (check-code wasms (code-caps opt) nil) ")"))
+    (print (run-tool (cons node (cons js (cons opt wasms)))))
+    0))
+
+;; Report a missing tool as a skip, or fail when skips are forbidden.
+(def- missing-tool ((what str) (tool str)) -> i64 (!io !exec)
+  (let ((msg (cat "wasm32 leaf size " what ": " tool " not found")))
+    (if (no-skip-strict-mode-p) (error (cat "[FAIL] " msg)) (progn (print (cat "[SKIP] " msg)) 0))))
+
+;; Compile first, validate objects with Node, then link and execute both levels.
+(def- suite ((dir str) (ld (? str)) (node (? str))) -> i64 (!fs !fs-ro !io !exec)
+  (let* ((js (cat dir "/test.cjs")) (vjs (cat dir "/validate.cjs"))
+         (objs (append (compile-all dir "-O2" (case-names) nil) (compile-all dir "-Os" (case-names) nil))))
+    (print (cat "[PASS] " (str (len objs)) " fixtures compile and pass IR verification"))
+    (leaf-kit-selftest)
+    (write-file vjs (validate-js))
+    (write-file js (test-js))
+    (if (null node) (missing-tool "validation" "node")
+      (progn
+        (print (run-tool (cons node (cons vjs objs))))
+        (if (null ld) (missing-tool "linked execution" "wasm-ld")
+          (let ((ver (s/trim (run-tool (list ld "--version")))))
+            (run-level dir ld ver node js "-O2") (run-level dir ld ver node js "-Os")))))))
+
+;; Only object validation, linking and execution depend on external tools. `WASM_LD` selects another linker.
+(def xa-cli-main () -> i64 (!fs !fs-ro !io !exec !try)
+  (let* ((node (sh/which "node")) (env (sh/getenv "WASM_LD"))
+         (ld (if (and (stringp env) (fx> (len env) 0) (sh/safe-exe-p env)) env (sh/which "wasm-ld"))))
+    (sh/with-temp-dir "wasm32-leaf-size" (lambda ((dir str)) (suite dir ld node)))))

@@ -53,15 +53,38 @@
     ((xa-fs-p3-values-ty-p (nth 6 (car leaves))) t)
     (t (xa-be-wasm-p3-any-mv-p (cdr leaves)))))
 
-;; Scratch local index for saving Wasm return value `idx` (`0` or `1`) of valtype `vt` around `__stack_pointer` restore.
-(def- xa-be-wasm-p3-ret-tmp (vt idx fx)
-  (cond
-    ((fx= vt 125) (if (fx= idx 0) (get fx "tf32") (get fx "tf32b")))
-    ((fx= vt 124) (if (fx= idx 0) (get fx "tf64") (get fx "tf64b")))
-    (t (if (fx= idx 0) (get fx "ta") (get fx "tb")))))
+;; Local label depth after `op`, or -1 for an else that does not belong to the innermost label (see `ifs` below).
+(def xa-fs-wasm-diet-depth (op depth ifs)
+  (cond ((or (fx= op 2) (fx= op 3) (fx= op 4)) (fx+ depth 1)) ((fx= op 11) (fx- depth 1)) ((and (fx= op 5) (not (equal (car ifs) depth))) -1) (t depth)))
+;; Depths of the open ifs that can still take an else: an if adds its own label, its else or end removes it.
+(def xa-fs-wasm-diet-ifs (op depth ifs)
+  (cond ((fx= op 4) (cons (fx+ depth 1) ifs)) ((and (or (fx= op 5) (fx= op 11)) (equal (car ifs) depth)) (cdr ifs)) (t ifs)))
 
-;; Emit signed 32-bit range check (`-2147483648 <= v <= 2147483647`, equivalent to `(u64)(v + 2^31) <= 2^32 - 1`)
-;; and `i32.wrap_i64` for Wasm32 `isize`/`i32` call-leaf arguments (`f(-5)` succeeds, `f(2^32)` traps cleanly).
+;; Copy immediate bytes, treating relocations as single tokens in the pre-serialization stream.
+(def xa-fs-wasm-diet-copy-imm (op xs acc)
+  (cond
+    ((and (or (fx= op 16) (fx= op 35) (fx= op 36) (fx= op 65)) (pairp (car xs)))
+     (cons (cdr xs) (cons (car xs) acc)))
+    ((and (fx>= op 40) (fx<= op 62) (pairp (cadr xs)))
+     (cons (cddr xs) (cons (cadr xs) (cons (car xs) acc))))
+    ((fx= op 253) (xa-fs-wasm-diet-copy-simd xs acc))
+    (t (xa-obj-wasm-pp-copy-imm op xs acc))))
+
+;; Copy a branch table only when every label stays inside the existing body.
+(def xa-fs-wasm-diet-table (xs n depth acc)
+  (if (fx= n 0) (cons xs acc)
+    (let ((r (xa-obj-wasm-pp-uleb xs 0 1)))
+      (if (fx>= (car r) depth) nil
+        (xa-fs-wasm-diet-table (cdr r) (fx- n 1) depth (xa-obj-wasm-uleb (car r) acc))))))
+
+;; Restore the committed linear stack frame above any pending Wasm results.
+(def xa-fs-wasm-restore-sp (fx acc)
+  (if (not (get fx "commit-sp")) acc
+    (->> acc (xa-fs-wasm-lget-pub (get fx "sp")) (xa-obj-wasm-i32-const (get fx "fsz"))
+      (xa-obj-wasm-op 106) (xa-obj-wasm-op 36) (cons '(r-sp)))))
+
+;; Check that sign-extending the low 32 bits recovers the original argument
+;; before narrowing a Wasm32 signed call-leaf argument.
 (def xa-be-wasm-p3-narrow-s32 (op fx acc)
   (if (eq (xa-air-v-op-tag op) 'imm-i)
     (let ((v (xa-air-v-op-arg1 op)))
@@ -72,10 +95,9 @@
       (->> acc
         (xa-fs-wasm-push-op-pub op 126 fx)
         (xa-fs-wasm-ltee-pub ta)
-        (xa-obj-wasm-i64-const 2147483648)
-        (xa-obj-wasm-op 124)
-        (xa-obj-wasm-i64-const 4294967295)
-        (xa-obj-wasm-op 86)
+        (xa-obj-wasm-op 196)
+        (xa-fs-wasm-lget-pub ta)
+        (xa-obj-wasm-op 82)
         (xa-obj-wasm-if 64)
         (xa-fs-wasm-emit-trap-pub fx)
         (xa-obj-wasm-end)
@@ -131,21 +153,11 @@
 (def xa-be-wasm-p3-emit-ret (targs rvts fx acc)
   (if (null (cdr rvts))
     (xa-fs-wasm-emit-ret-1 (car targs) (car rvts) fx acc)
-    (let* ((vt0 (nth 0 rvts)) (vt1 (nth 1 rvts))
-           (a0 (xa-fs-wasm-push-op-pub (nth 0 targs) vt0 fx acc))
-           (a1 (xa-fs-wasm-push-op-pub (nth 1 targs) vt1 fx a0)))
-      (if (not (get fx "commit-sp"))
-        (xa-obj-wasm-return a1)
-        (let* ((tmp0 (xa-be-wasm-p3-ret-tmp vt0 0 fx))
-               (tmp1 (xa-be-wasm-p3-ret-tmp vt1 1 fx))
-               (sp (get fx "sp")) (fsz (get fx "fsz"))
-               (a2 (if (fx= vt1 127) (xa-fs-wasm-lset-pub tmp1 (cons 173 a1)) (xa-fs-wasm-lset-pub tmp1 a1)))
-               (a3 (if (fx= vt0 127) (xa-fs-wasm-lset-pub tmp0 (cons 173 a2)) (xa-fs-wasm-lset-pub tmp0 a2)))
-               (a4 (->> a3 (xa-fs-wasm-lget-pub sp) (xa-obj-wasm-i32-const fsz) (xa-obj-wasm-op 106)
-                     (xa-obj-wasm-op 36) (cons '(r-sp))))
-               (a5 (if (fx= vt0 127) (cons 167 (xa-fs-wasm-lget-pub tmp0 a4)) (xa-fs-wasm-lget-pub tmp0 a4)))
-               (a6 (if (fx= vt1 127) (cons 167 (xa-fs-wasm-lget-pub tmp1 a5)) (xa-fs-wasm-lget-pub tmp1 a5))))
-          (xa-obj-wasm-return a6))))))
+    (->> acc
+      (xa-fs-wasm-push-op-pub (nth 0 targs) (nth 0 rvts) fx)
+      (xa-fs-wasm-push-op-pub (nth 1 targs) (nth 1 rvts) fx)
+      (xa-fs-wasm-restore-sp fx)
+      xa-obj-wasm-return)))
 
 ;; Pop one Wasm32 call result of valtype `vt` (`s32-p` signedness for `127`) into destination `d` (or `drop` if nil).
 ;; When `allow-stk-p` is true, stackified/deferred destinations stay on the Wasm operand stack (mirroring `xa-fs-wasm-set-dst`).
