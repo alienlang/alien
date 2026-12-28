@@ -76,7 +76,8 @@
           (vec "modal top id" "115" "(ptr-load-u32 ids (- count 1))" "(ptr-load-u32 ids 0)")
           (vec "modal tag layout" "115" "(ptr-load-u32 ids (- count 1)) 4" "(ptr-load-u32 ids (- count 1)) 3")
           (vec "presentation depth eight" "102" "(if (> depth 8) (return -1))" "(if (>= depth 8) (return -1))")
-          (vec "screen byte order" "103" "(shl (at buf (+ p 3)) 24)" "(shl (at buf (+ p 3)) 23)")
+          (vec "screen byte offset" "103" "(ptr-put-u32! entries base (call-leaf ios_rd32 buf p))"
+               "(ptr-put-u32! entries base (call-leaf ios_rd32 buf (+ p 1)))")
           (vec "presentation kind" "104" "(ptr-put-u32! entries (+ base 2) kind)" "(ptr-put-u32! entries (+ base 2) 0)")
           (vec "empty title" "105" "(if (= size 0) 0 (+ (ptr-addr buf) title))" "(+ (ptr-addr buf) title)")
           (vec "title span" "105" "(+ (ptr-addr buf) title)" "(+ (ptr-addr buf) p)")

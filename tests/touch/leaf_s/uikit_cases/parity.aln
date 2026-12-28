@@ -61,13 +61,13 @@
                   (list 0 "" "")
                   (sh/exec-cmd (append (list cxx "-std=c++20" "-x" "c++") (append base (list tu))) ""))))
       (cond
-        ((not (and (fx= (len rp) 28) (fx= (len up) 65)))
-         (progn (print-err (cat "[FAIL] expected 28 + 65 declarations, got " (str (len rp)) " + " (str (len up)))) -1))
+        ((not (and (fx= (len rp) 30) (fx= (len up) 65)))
+         (progn (print-err (cat "[FAIL] expected 30 + 65 declarations, got " (str (len rp)) " + " (str (len up)))) -1))
         ((not (fx= miss 0))
          (progn (print-err (cat "[FAIL] leaf header: " (str miss) " prototype mismatch(es) in am_ios_leaf_s.h")) -1))
         ((not (and (fx= (at r99 0) 0) (fx= (at r11 0) 0) (fx= (at rxx 0) 0)))
          (progn (print-err (cat "[FAIL] leaf header redeclaration:\n" (at r99 2) (at r11 2) (at rxx 2))) -1))
-        (t (progn (print (cat "[OK] test_ios_leaf_s --emit-header == am_ios_leaf_s.h (28 reconciler + 65 UIKit, "
+        (t (progn (print (cat "[OK] test_ios_leaf_s --emit-header == am_ios_leaf_s.h (30 reconciler + 65 UIKit, "
                               (if (null cxx) "C99/C11)" "C99/C11/C++20)")))
                   (if (null cxx) (progn (print "[SKIP] C++20 header: clang++ not found") 1) 0))))))
 
