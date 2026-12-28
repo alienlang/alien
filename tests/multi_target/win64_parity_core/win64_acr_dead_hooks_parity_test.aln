@@ -1,5 +1,5 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
-;;; tests/multi_target/win64_parity/win64_acr_dead_hooks_parity_test.aln -- ACR runtime calls in dead code on Windows x64
+;;; tests/multi_target/win64_parity_core/win64_acr_dead_hooks_parity_test.aln -- ACR runtime calls in dead code on Windows x64
 ;;; An --acr program for Windows used to be refused when the optimizer removed the last call of a runtime hook. These programs hold
 ;;; such calls of every hook and of the dirty I/O calls, dead and alive, at -O1 and -O2:
 ;;;   dead   every call is dead. It compiles, links and runs as on Linux, and its object holds none of the routines.
@@ -14,7 +14,7 @@
 ;;; nothing calls refer to them, for an object and for printed AIR alike. The printed AIR of every hook, of the
 ;;; libraries and of a program, must be the call of its routine, and no call of it may carry a fact about the result.
 ;;; Counting results must take time in proportion to the size of a program: 12000 functions in a chain have three seconds.
-;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_acr_dead_hooks_parity_test.aln [--no-skip]
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity_core/win64_acr_dead_hooks_parity_test.aln [--no-skip]
 ;;; Env and exit code: see tests/multi_target/win64_parity_harness.aln. A WIN64_LINK wrapper has to link synchronization.lib.
 
 (import mt_test_helpers :only (tally3-check tally3-skip))

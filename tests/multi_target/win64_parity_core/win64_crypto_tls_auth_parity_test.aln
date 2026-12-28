@@ -1,5 +1,5 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
-;;; tests/multi_target/win64_parity/win64_crypto_tls_auth_parity_test.aln -- crypto, TLS resumption,
+;;; tests/multi_target/win64_parity_core/win64_crypto_tls_auth_parity_test.aln -- crypto, TLS resumption,
 ;;; authentication and encoding libraries print the same bytes on Linux and Windows x64
 ;;; The older Win64 crypto suite already compiles the primitive, post-quantum, Noise, QUIC and live
 ;;; TLS suites, and the standard library suite covers X.509 chains and the checked TLS codec. This
@@ -12,7 +12,7 @@
 ;;; -O1 output is then compared byte for byte with Linux -O2 and with stock Windows programs at -O1
 ;;; and -O2, so an error shared by both targets cannot pass by agreement. There are no secrets here: keys
 ;;; are published test keys, obvious patterns, or labels hashed in the fixture itself.
-;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_crypto_tls_auth_parity_test.aln [--no-skip]
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity_core/win64_crypto_tls_auth_parity_test.aln [--no-skip]
 ;;; win64_parity_harness.aln finds the tools, builds, links, runs and compares, stops Wine and cleans up, also after a signal. Its
 ;;; header has the variables, the exit codes and when a missing tool is a skip. The Linux programs always run, and the Windows
 ;;; objects are always compiled and checked. Linked programs must import kernel32 and no C runtime. Here ALIEN_NO_SKIP counts on

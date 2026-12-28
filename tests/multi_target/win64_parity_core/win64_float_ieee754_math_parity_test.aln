@@ -1,5 +1,5 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
-;;; tests/multi_target/win64_parity/win64_float_ieee754_math_parity_test.aln -- IEEE 754 floats on Linux and Windows x64
+;;; tests/multi_target/win64_parity_core/win64_float_ieee754_math_parity_test.aln -- IEEE 754 floats on Linux and Windows x64
 ;;; Builds the programs of fixtures/win64_float_ieee754_math for Linux and Win64, on the stock and the actor runtime, at -O1
 ;;; and -O2. Each program checks itself against results that were computed outside Alien and prints IEEE words of
 ;;; operators, conversions, math functions and vectors, and printed decimals. All builds of a program must print the same
@@ -7,7 +7,7 @@
 ;;; SSE4 paths turned off, where all of that must hold again.
 ;;; Alien links no C runtime. The test also proves that: no Win64 object may import a C math or number formatting
 ;;; function, and no program may load msvcrt, ucrt or vcruntime.
-;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_float_ieee754_math_parity_test.aln [--no-skip]
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity_core/win64_float_ieee754_math_parity_test.aln [--no-skip]
 ;;; win64_parity_harness.aln finds the tools, builds, links, runs and compares, stops Wine and cleans up, also after a signal. Its
 ;;; header has the variables, the exit codes and when a missing tool is a skip. The Linux programs always run, and the Windows
 ;;; objects are always compiled and checked.

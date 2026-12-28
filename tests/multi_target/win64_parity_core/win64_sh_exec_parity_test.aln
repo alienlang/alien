@@ -1,5 +1,5 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
-;;; tests/multi_target/win64_parity/win64_sh_exec_parity_test.aln -- sys-exec and lib/sh start processes the same way on both hosts
+;;; tests/multi_target/win64_parity_core/win64_sh_exec_parity_test.aln -- sys-exec and lib/sh start processes the same way on both hosts
 ;;; fixtures/win64_sh_exec_parity/parent.aln starts children and prints what they saw: about a thousand arguments that Windows
 ;;; quoting treats specially, three streams of more than 190 KiB at once, exit codes, programs that cannot run, the inherited
 ;;; directory and environment, and many children at the same time. Its transcript on Linux is compared byte for byte with the
@@ -21,7 +21,7 @@
 ;;; Other suites cover the parts below this one. win64_console_argv_test.aln passes raw command lines to one child, and
 ;;; tests/acr/win64 covers proc-spawn, cancellation, name lookup and inherited handles.
 ;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target \
-;;;          tests/multi_target/win64_parity/win64_sh_exec_parity_test.aln [--no-skip]
+;;;          tests/multi_target/win64_parity_core/win64_sh_exec_parity_test.aln [--no-skip]
 ;;; tests/multi_target/win64_parity_harness.aln finds the tools, builds and links the programs, limits every command, cleans up also
 ;;; after a signal, and decides whether a missing tool is a skip or a failure. Its header lists the variables. ALIEN_MT_JOBS
 ;;; says how many suites run at once, and this one runs fewer compilers and parents beside others. A given WINEPREFIX gets no

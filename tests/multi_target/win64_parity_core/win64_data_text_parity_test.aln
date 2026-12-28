@@ -1,21 +1,24 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
-;;; tests/multi_target/win64_parity/win64_ds_sketches_fsm_parity_test.aln -- the compact data structure,
-;;; sketch, scheduler and state machine libraries print the same bytes on Linux and Windows x64
-;;; The programs in win64_ds_sketches_fsm print a bounded S3-FIFO cache under generated traces, state-based
-;;; CRDT replicas merging in different orders, validity bitmaps, zone maps and split-block Bloom filters,
-;;; the relational plan optimizer, a Gorilla time-series store with its query rollups, composite indexes
-;;; under the typed query engine, compact binary JSON with its indexes beside flat packed rows, a
-;;; hierarchical timing wheel and fault simulator, and the SWIM membership state machine. Packed bytes,
-;;; eviction orders and whole traces are printed rather than summaries, because a difference in integer
-;;; width, hash order or cascade timing would move one entry long before it changed a count.
-;;; Nothing an earlier suite covers is repeated. The streaming sketches, ropes, replicated text, cron and
-;;; rate limiting in the search and text suite, the Swiss map and SQL engine in the standard library
-;;; suite, ordered trees and on-disk storage in the storage suite, and actor tables in the actor suite
-;;; are all left where they are; the snapshot in the query program is fixture setup, not the subject.
-;;; Each program checks answers that are known independently, then its output on Linux at -O1 is compared
-;;; byte for byte with Linux at -O2 and with a stock Windows program at -O1 and -O2. No program reads a
-;;; clock or a file, and every timestamp is an argument.
-;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_ds_sketches_fsm_parity_test.aln [--no-skip]
+;;; tests/multi_target/win64_parity_core/win64_data_text_parity_test.aln -- the data and text
+;;; libraries print the same bytes on Linux and Windows x64
+;;; The programs in fixtures/win64_data_text_parity print the main JSON codec with its byte scanner,
+;;; capped and shape writers and JSON Lines streams, CSV tables and flat tables with their queries,
+;;; statistics, dialects and limits, TOML and YAML at their limits, the regex engines at the sizes
+;;; where one hands over to another, BM25 under several configurations beside posting sets and the
+;;; score accumulator, and multi-pattern automata, transducers, suffix and FM indexes, approximate
+;;; search, ropes and diff. Generated documents appear whole, because a difference in integer
+;;; width, hash order, float rounding or match priority moves one entry long before it changes a count.
+;;; Earlier suites keep what they already cover. The wire suite has strict JSON through sjson and one
+;;; TOML and YAML document of every kind, the CRLF suite runs line endings and a BOM through small
+;;; documents, the Unicode suite prints pattern semantics, and the search suite prints one index of
+;;; each kind; this suite carries the limits, configurations, engine boundaries and direct entry
+;;; points those leave out, with CRLF, a BOM and invalid UTF-8 in each format that can meet them.
+;;; Objects must be whole AMD64 COFF and linked programs PE32+ with no C runtime in the import
+;;; table. Each program checks answers that are known independently, so a bug that both targets
+;;; share still fails, then its output on Linux at -O1 is compared byte for byte with Linux at -O2
+;;; and with a stock Windows program at -O1 and -O2. No program reads a clock or a file, and dates
+;;; appear only as text inside documents.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity_core/win64_data_text_parity_test.aln [--no-skip]
 ;;; win64_parity_harness.aln finds the tools, builds, links, runs and compares, stops Wine and cleans up, also after a signal. Its
 ;;; header has the variables, the exit codes and when a missing tool is a skip. The Linux programs always run, and the Windows
 ;;; objects are always compiled and checked.
@@ -27,17 +30,17 @@
 (import win64_parity_harness :as h)
 
 ;; Programs of this suite, slowest compile first.
-(def- programs () -> (list str) (list "tsdb" "compact" "columnar" "planner" "query_index" "cache" "crdt_state" "scheduler" "swim"))
+(def- programs () -> (list str) (list "search_text" "automata" "regex_text" "config" "json_text" "tables"))
 
 ;; Directory of the programs.
-(def- fixtures () -> str "tests/multi_target/win64_ds_sketches_fsm")
+(def- fixtures () -> str "tests/multi_target/fixtures/win64_data_text_parity")
 
 ;; Negative control: the comparison must refuse damaged copies of the output of each build. `h/tampered-ok` has no copy
-;; with more bytes, and asks for only 64 bytes, but tsdb prints more than 1000.
+;; with more bytes, and asks for only 64 bytes, but search_text prints about 187000, so its floor sits just under that.
 (def- check-damage ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
   (if (null bs) st
     (let* ((b (car bs)) (out (sh/read-file-or (h/file-of env b ".run.out") ""))
-           (ok (and (h/tampered-ok out) (not (h/same-bytes? out (cat out "x"))) (or (not (equal (h/build-name b) "tsdb")) (fx> (len out) 1000)))))
+           (ok (and (h/tampered-ok out) (not (h/same-bytes? out (cat out "x"))) (or (not (equal (h/build-name b) "search_text")) (fx> (len out) 180000)))))
       (check-damage (tally3-check st (cat (h/label b) " fails when its output is changed") ok) env (cdr bs)))))
 
 ;; True when DLL i of an import table, or a later one, is kernel32 and gives some function.
@@ -78,4 +81,4 @@
 
 ;; Exit code as for every suite of the harness. Its commands have 520 seconds.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (h/suite-main "win64_ds_sketches_fsm_parity" (cdr (sys-argv)) 520 suite))
+  (h/suite-main "win64_data_text_parity" (cdr (sys-argv)) 520 suite))

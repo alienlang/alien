@@ -1,5 +1,5 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
-;;; tests/multi_target/win64_parity/win64_ops_resilience_parity_test.aln -- telemetry, shutdown
+;;; tests/multi_target/win64_parity_core/win64_ops_resilience_parity_test.aln -- telemetry, shutdown
 ;;; policy, circuit breakers, pools, drains and rate limits print the same bytes on Linux and Windows x64
 ;;; The programs in fixtures/win64_ops_resilience_parity cover what earlier suites leave alone. Actor
 ;;; tables, timers, timing wheels, SWIM, the GCRA table itself and the otel SDK are already pinned
@@ -17,7 +17,7 @@
 ;;; The live actors are driven one call at a time. Cooldowns run for a minute and drain timeouts expire
 ;;; while work is still held, so no schedule can change an answer, and the programs judge only values
 ;;; the actors themselves decide, never a clock reading. No program opens a socket or reads a file.
-;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_ops_resilience_parity_test.aln [--no-skip]
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity_core/win64_ops_resilience_parity_test.aln [--no-skip]
 ;;; win64_parity_harness.aln finds the tools, builds, links, runs and compares, stops Wine and cleans up, also after a signal. Its
 ;;; header has the variables, the exit codes and when a missing tool is a skip. The Linux programs always run, and the Windows
 ;;; objects are always compiled and checked.

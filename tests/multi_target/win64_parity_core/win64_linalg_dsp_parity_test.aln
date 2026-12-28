@@ -1,5 +1,5 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
-;;; tests/multi_target/win64_parity/win64_linalg_dsp_parity_test.aln -- linear algebra, signal
+;;; tests/multi_target/win64_parity_core/win64_linalg_dsp_parity_test.aln -- linear algebra, signal
 ;;; processing, statistics and geometry answer known questions on Linux and Windows x64
 ;;; The older numerical and geometry suites print broad generated transcripts, and a fault both
 ;;; targets share would print the same wrong bytes twice in most of those lines. This suite takes
@@ -25,7 +25,7 @@
 ;;; all have to agree, signed zeros, subnormals and refusal text included. Only Linux has worker
 ;;; threads, so a parallel entry point runs its parts in the caller on Windows and still has to
 ;;; give the same bits.
-;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_linalg_dsp_parity_test.aln [--no-skip]
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity_core/win64_linalg_dsp_parity_test.aln [--no-skip]
 ;;; win64_parity_harness.aln finds the tools, builds, links, runs and compares, stops Wine and cleans up, also after a signal. Its
 ;;; header has the variables, the exit codes and when a missing tool is a skip. The Linux programs always run, and the Windows
 ;;; objects are always compiled and checked.

@@ -1,5 +1,5 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
-;;; tests/multi_target/win64_parity/win64_stdlib_core_parity_test.aln -- core library values stay the same
+;;; tests/multi_target/win64_parity_core/win64_stdlib_core_parity_test.aln -- core library values stay the same
 ;;; on Linux and Windows x64 while a tiny nursery keeps moving them
 ;;; The programs in fixtures/win64_stdlib_core_parity keep boxed float specials beside decimals, rationals
 ;;; and big integers, old HAMT and persistent-vector versions beside a Swiss table, a heap and radix sorts,
@@ -32,7 +32,7 @@
 ;;; and PE32+ programs that load Windows DLLs only, and cleans up through its supervisor, which stops Wine
 ;;; and removes a private prefix beside the scratch directory also after a signal. Its own test covers the
 ;;; cancellation cases, so this suite does not carry copies of them.
-;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_stdlib_core_parity_test.aln [--no-skip]
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity_core/win64_stdlib_core_parity_test.aln [--no-skip]
 ;;; Without a linker or a runner for Windows programs, only linking or running those is skipped, and the
 ;;; suite says PASSED-WITH-SKIPS. --no-skip and ALIEN_REQUIRE_WINE make a missing tool an error, and so do
 ;;; ALIEN_NO_SKIP and CI=1. Exactly CI=true excuses ALIEN_NO_SKIP, because hosted Linux CI sets both and

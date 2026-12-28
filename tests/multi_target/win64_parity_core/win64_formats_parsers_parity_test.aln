@@ -1,5 +1,5 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
-;;; tests/multi_target/win64_parity/win64_formats_parsers_parity_test.aln -- formats,
+;;; tests/multi_target/win64_parity_core/win64_formats_parsers_parity_test.aln -- formats,
 ;;; markup, queries and protocol text print the same bytes on Linux and Windows x64
 ;;; Earlier suites already touch several of these libraries: win64_rpc_obs_parity
 ;;; round-trips one JSON-RPC request and error beside a W3C propagation bundle,
@@ -18,7 +18,7 @@
 ;;; case at its exact edge and one past it, and each refusal breaks one rule with
 ;;; the rest of the input valid, so no second reason can hide the rule being tested.
 ;;; Its output on Linux at -O1 is then compared byte for byte with Linux at -O2 and with stock Windows programs at -O1 and -O2.
-;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_formats_parsers_parity_test.aln [--no-skip]
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity_core/win64_formats_parsers_parity_test.aln [--no-skip]
 ;;; win64_parity_harness.aln finds the tools, builds, links, runs and compares, stops Wine and cleans up, also after a signal. Its
 ;;; header has the variables, the exit codes and when a missing tool is a skip. The Linux programs always run, and the Windows
 ;;; objects are always compiled and checked.

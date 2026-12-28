@@ -1,5 +1,5 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
-;;; tests/multi_target/win64_parity/win64_multi_socket_parity_test.aln -- one actor reads many TCP sockets, on Linux and
+;;; tests/multi_target/win64_parity_core/win64_multi_socket_parity_test.aln -- one actor reads many TCP sockets, on Linux and
 ;;; Windows x64
 ;;; In fixtures/win64_multi_socket/one_actor.aln one actor opens up to 80 connections and another accepts them all. Answers,
 ;;; the end of a stream or both reach sockets that nobody reads at that time, which messages and the order of the answers
@@ -7,7 +7,7 @@
 ;;; and is not repeated. So the program fails with a runtime that forgets an event when no reader waits, on Linux and Windows.
 ;;; The program is an --acr one. Its output at -O1 on Linux is compared with Linux at -O2 and Windows at -O1 and -O2.
 ;;; Accepts are not under test here, because Wine 11.22 can lose the event for one: the fixture says how it copes.
-;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_multi_socket_parity_test.aln [--no-skip]
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity_core/win64_multi_socket_parity_test.aln [--no-skip]
 ;;; win64_parity_harness.aln finds the tools, builds, links, runs, compares and cleans up. Its header has the variables, the
 ;;; exit codes and when a missing tool is a skip.
 

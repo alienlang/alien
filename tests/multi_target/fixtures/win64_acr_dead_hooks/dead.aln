@@ -2,7 +2,7 @@
 ;;; Each helper below is named in xa-cli-main, so it survives the source-level shake, but no call of it can run. The optimizer proves that
 ;;; in different passes: a false comparison of constants, a type test of a constant, a branch on a known local, and code after an error.
 ;;; A Windows build once refused such a program, because the runtime hook of a removed helper had no call left to rewrite.
-;;; Usage: compile with alien --acr; the suite win64_parity/win64_acr_dead_hooks_parity_test.aln runs it on both targets.
+;;; Usage: compile with alien --acr; the suite win64_parity_core/win64_acr_dead_hooks_parity_test.aln runs it on both targets.
 
 (import acr_ets :as ets)
 (import acr_linear :as lin)

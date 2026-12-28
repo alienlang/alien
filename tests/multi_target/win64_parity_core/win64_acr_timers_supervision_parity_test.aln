@@ -1,5 +1,5 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
-;;; tests/multi_target/win64_parity/win64_acr_timers_supervision_parity_test.aln -- ACR deadlines and supervision
+;;; tests/multi_target/win64_parity_core/win64_acr_timers_supervision_parity_test.aln -- ACR deadlines and supervision
 ;;; Builds the actor programs in fixtures/win64_acr_timers_supervision_parity for Linux and Windows x64 at -O1 and -O2,
 ;;; runs every build on one worker and on four, and asks for the same bytes from all of them. Each program also checks
 ;;; its own answers, so a fault both targets share cannot pass as parity.
@@ -12,7 +12,7 @@
 ;;; The shared harness in tests/multi_target/win64_parity_harness.aln finds the tools, bounds and reaps every command,
 ;;; checks objects and programs, and owns the skip rules. Windows programs run under Wine, which is not Windows: it
 ;;; builds threads and waits on those of Linux, so a pass here does not replace a run on real Windows.
-;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_acr_timers_supervision_parity_test.aln [--no-skip]
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity_core/win64_acr_timers_supervision_parity_test.aln [--no-skip]
 ;;; Env: as for the harness. ALIEN_ variables of the caller do not reach the programs, which get only the worker count
 ;;; of their run, because a stray mailbox cap or nursery size would quietly change what is being compared.
 

@@ -1,12 +1,12 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
-;;; tests/multi_target/win64_parity/win64_raft_graphql_query_parity_test.aln -- Raft, GraphQL, JMESPath and data formats print
+;;; tests/multi_target/win64_parity_core/win64_raft_graphql_query_parity_test.aln -- Raft, GraphQL, JMESPath and data formats print
 ;;; the same bytes on Linux and Windows x64
 ;;; The programs in fixtures/win64_raft_graphql_query_parity print whole transcripts of pure libraries: seeded Raft clusters
 ;;; tick by tick with partitions, crashes and lost messages, wire frames, parsed and executed GraphQL, JMESPath results, CBOR,
 ;;; MessagePack, Protocol Buffers and TOML, and the errors of each for malformed input. Answers that are known independently
 ;;; are checked inside the programs. Here the output on Linux at -O1 is compared byte for byte with Linux at -O2 and with
 ;;; stock Windows programs at -O1 and -O2.
-;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_raft_graphql_query_parity_test.aln [--no-skip]
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity_core/win64_raft_graphql_query_parity_test.aln [--no-skip]
 ;;; win64_parity_harness.aln finds the tools, builds, links, runs and compares, stops Wine and cleans up, also after a signal. Its
 ;;; header has the variables, the exit codes and when a missing tool is a skip. The Linux programs always run, and the Windows
 ;;; objects are always compiled and checked.

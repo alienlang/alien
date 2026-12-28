@@ -1,7 +1,7 @@
 ;;; tests/multi_target/fixtures/win64_acr_dead_hooks/lies.aln -- hook stubs of the program itself whose portable bodies lie about the result
 ;;; A compiler that reads the body of a stub runs the wrong branch below, calls the body, or reads a field of a value that is not there.
 ;;; Every line of the output tells which one it was. Usage: compile with alien --acr --target win64;
-;;; win64_parity/win64_acr_dead_hooks_parity_test.aln knows the output.
+;;; win64_parity_core/win64_acr_dead_hooks_parity_test.aln knows the output.
 
 ;; A float parameter gives an ordinary public function a second, raw entry that direct calls use.
 (def __acr_rt_monotonic_ns ((x f64)) -> any !io (f64+ x 42.5))

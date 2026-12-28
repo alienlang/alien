@@ -1,5 +1,5 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
-;;; tests/multi_target/win64_parity/win64_compress_codecs_parity_test.aln -- the compression and archive
+;;; tests/multi_target/win64_parity_core/win64_compress_codecs_parity_test.aln -- the compression and archive
 ;;; codecs write the same bytes, and refuse the same damage, on Linux and Windows x64
 ;;; The programs below fixtures/win64_compress_codecs_parity print whole DEFLATE, zlib, gzip, Zstandard,
 ;;; LZ4, Snappy, Brotli, bzip2, XZ, tar, tar.gz and zip wires, with the checked validators beside each one.
@@ -27,7 +27,7 @@
 ;;; Windows paths and drive letters, file times on disk and text-mode newline translation never come up, and
 ;;; the payloads live in ordinary Alien memory rather than in memory a Windows call allocated. Every
 ;;; timestamp here is an argument, including the DOS fields a zip carries.
-;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_compress_codecs_parity_test.aln [--no-skip]
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity_core/win64_compress_codecs_parity_test.aln [--no-skip]
 ;;; win64_parity_harness.aln owns the tools, the skip policy, the object and program checks, and the
 ;;; supervisor that stops Wine and removes the private prefix and the scratch directory after a signal.
 ;;; Its self-test cancels copies of itself with SIGTERM and SIGINT, so this suite does not carry another

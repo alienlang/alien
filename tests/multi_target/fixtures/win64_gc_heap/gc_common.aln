@@ -1,5 +1,5 @@
 ;;; tests/multi_target/fixtures/win64_gc_heap/gc_common.aln -- checksums and builders that the heap fixtures of
-;;; platforms/win64_gc_arena_heap_parity_test.aln share. Every value is a function of a seed, so a survivor of a
+;;; win64_parity_core/win64_gc_arena_heap_parity_test.aln share. Every value is a function of a seed, so a survivor of a
 ;;; collection can be checked against what it was built from.
 
 (module gc_common

@@ -1,7 +1,7 @@
 ;;; tests/multi_target/fixtures/win64_acr_dead_hooks/own.aln -- hook stubs of the program itself, which the optimizer would like to inline
 ;;; Nothing here keeps a stub apart from its caller: each body is a constant, an argument or a constructor, and every result a lie. A Windows
 ;;; call must reach the runtime routine all the same, or its caller would act on the lie.
-;;; Usage: compile with alien --acr --target win64; win64_parity/win64_acr_dead_hooks_parity_test.aln knows the output.
+;;; Usage: compile with alien --acr --target win64; win64_parity_core/win64_acr_dead_hooks_parity_test.aln knows the output.
 
 (def- __acr_rt_udp_bind (host port) !io (list host port))
 (def- __acr_rt_udp_send_to (fd host port data timeout-ms) !io 'lie)
