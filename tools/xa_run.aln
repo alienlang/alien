@@ -47,12 +47,17 @@
                           (roots (or (xar-lib-dirs opts) (and prefix (list (xar-path-join prefix "lib"))))))
                       (xar-let-ok-with (e (xar-err e 1))
                         ((lib-dirs (xar-resolve-lib-dirs roots repo-root)))
-                        (let* ((env-no-cache (equal (xar-getenv proc-env "ALIEN_SCRIPT_NO_CACHE") "1"))
-                               (no-cache (or (get-or opts "no-cache" nil)
-                                             (and env-no-cache (not (get-or opts "build-only" nil))))))
-                          (if no-cache
+                        (let* ((build-only (get-or opts "build-only" nil))
+                               (make-no-cache (xar-getenv proc-env "NO_CACHE"))
+                               (env-no-cache (or (equal (xar-getenv proc-env "ALIEN_SCRIPT_NO_CACHE") "1")
+                                                 (and (xar-getenv proc-env "MAKELEVEL")
+                                                      make-no-cache (not (equal make-no-cache "0")))))
+                               (no-cache (or (get-or opts "no-cache" nil) (and env-no-cache (not build-only))))
+                               (rejected (and (not no-cache)
+                                              (xar-repo-cache-rejected-p (get-or opts "cache-dir" nil) repo-root proc-env proc-st env-no-cache))))
+                          (if (or no-cache (and rejected (not build-only)))
                             (xar-run-no-cache opts cli compiler lib-dirs)
-                            (xar-run-cached opts cli compiler lib-dirs repo-root proc-env proc-st mnts))))))))))))))))
+                            (xar-run-cached opts cli compiler lib-dirs (if rejected nil repo-root) proc-env proc-st mnts))))))))))))))))
 
 ;; Return true when `--self-test` is combined with a script path or script-execution flags (only `--cli`, `--compiler`, and `--gc-size`/`--gc-thresh` are allowed).
 (def- xar-self-test-conflict-p ((opts xar-Opts)) -> bool

@@ -548,11 +548,11 @@
                    (list
                     "set -eu"
                     "cli=$(readlink -f -- \"$1\"); comp=$(readlink -f -- \"$2\"); cd \"$3\"; export PATH=/usr/bin:/bin"
-                    "mkdir -m 700 xao-trust; cd xao-trust"
+                    "mkdir -m u=rwx,go=,a-st xao-trust; cd xao-trust"
                     "printf '%s\\n' '(def answer () 42)' > input.aln"
                     "b() { rm -rf out; \"$cli\" --compiler \"$comp\" --file input.aln --bin out/app --xao-cache \"$1\" > log 2>&1; }"
                     "priv=$4"
-                    "mkdir -m 700 ok; b \"$PWD/ok/c\"; [ \"$(out/app --call answer)\" = 42 ]"
+                    "mkdir -m u=rwx,go=,a-st ok; b \"$PWD/ok/c\"; [ \"$(out/app --call answer)\" = 42 ]"
                     "mkdir gw; chmod 775 gw"
                     "if b \"$PWD/gw/c\"; then [ \"$priv\" = yes ] || [ \"$priv\" = unknown ] || { echo \"group-writable ancestor accepted although group is shared\" >&2; exit 1; }; else [ \"$priv\" = no ] || [ \"$priv\" = unknown ] || { echo \"private-group 0775 ancestor rejected\" >&2; cat log >&2; exit 1; }; fi"
                     "mkdir ww; chmod 777 ww"
@@ -573,8 +573,8 @@
 ;; import prescan sees |i\mport|, and --help exits 0 for alien-eval / alien-test.
 (def xat-sec-toolchain-a16 (cli comp eval-bin td linker) (!io !fs !exec)
   (let* ((d (xat-path-join td "a16"))
-         (_m (sys-exec (list "/bin/mkdir" "-m" "700" d) ""))
-         (_c (sys-exec (list "/bin/mkdir" "-m" "700" (xat-path-join d "cache")) ""))
+         (_m (sys-exec (list "/bin/mkdir" "-m" "u=rwx,go=,a-st" d) ""))
+         (_c (sys-exec (list "/bin/mkdir" "-m" "u=rwx,go=,a-st" (xat-path-join d "cache")) ""))
          (_w1 (write-file (xat-path-join d "odd.aln") "(def |a b| (x) (+ x 1))\n(def |t\tab| (x) (+ x 2))\n(def |nl\nx| (x) (+ x 3))\n(def || (x) (+ x 4))\n(def |a;b| (x) (+ x 5))\n(def |a\"q| (x) (+ x 6))\n(def |p#q| (x) (+ x 7))\n(def |c:d,e| (x) (+ x 8))\n(def |é%| (x) (+ x 9))\n(def |b\\\\s| (x) (+ x 10))\n(def |a\\\\b| (x) (+ x 11))\n(def main () (+ (|a b| 0) (+ (|t\tab| 0) (+ (|nl\nx| 0) (+ (|| 0) (+ (|a;b| 0) (+ (|a\"q| 0) (+ (|p#q| 0) (+ (|c:d,e| 0) (+ (|é%| 0) (+ (|b\\\\s| 0) (|a\\\\b| 0)))))))))))) \n" ))
          (_w2 (write-file (xat-path-join d "lib.aln") "(module lib (def libfn (x) (+ x 100)) (export libfn))\n"))
          (_w3 (write-file (xat-path-join d "imp.aln") "(|i\\mport| lib)\n(def main () !io (print (libfn 1)) 0)\n"))

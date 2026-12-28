@@ -76,10 +76,9 @@
             ((or (null st) (not (fx= (fxand (nth 2 st) 61440) 16384)))
              (progn (xac-rm-temp-dir d) (cons nil "failed to verify private staging directory")))
             ((fx= (fxand (nth 2 st) 4095) 448) (cons t d))
-            (t (let* ((c0 (sys-exec (list "chmod" "--" "00700" d) ""))
-                      (c1 (if (fx= (nth 0 c0) 0) c0 (sys-exec (list "chmod" "--" "0700" d) "")))
+            (t (let* ((ch (sys-exec (list "chmod" "--" "u=rwx,go=,a-st" d) ""))
                       (st1 (xac-try-lstat d)))
-                 (if (and (fx= (nth 0 c1) 0) (not (null st1))
+                 (if (and (fx= (nth 0 ch) 0) (not (null st1))
                           (fx= (fxand (nth 2 st1) 61440) 16384) (fx= (fxand (nth 2 st1) 4095) 448))
                    (cons t d)
                    (progn (xac-rm-temp-dir d) (cons nil "failed to normalize private staging directory mode 0700")))))))
@@ -2711,7 +2710,14 @@
                           "mode=$(st %a -- \"$parent\"); "
                           "[ $((0$mode & 022)) -eq 0 ] || [ $((0$mode & 01000)) -ne 0 ] || pgsafe \"$parent\" \"$mode\"; fi; "
                           "[ \"$parent\" != / ] || break; parent=${parent%/*}; parent=${parent:-/}; done; "
-                          "mkdir -p -- \"$directory\"; chk_pfx \"$directory\"; [ ! -L \"$directory\" ]; _ua=$(st %u:%a -- \"$directory\"); { [ \"$_ua\" = \"$me:700\" ] || [ \"$_ua\" = \"$me:2700\" ]; }; "
+                          "mkdir -p -m u=rwx,go=,a-st -- \"$directory\"; chk_pfx \"$directory\"; [ ! -L \"$directory\" ]; "
+                          "_mode=$(st %u:%a -- \"$directory\"); "
+                          "case $_mode in \"$me\":2700) "
+                          "(cd -P -- \"$directory\" && [ \"$directory\" -ef . ] && [ ! -L \"$directory\" ] || exit 1; "
+                          "case $(st %u:%a -- .) in \"$me\":700) ;; \"$me\":2700) chmod -- u=rwx,go=,a-st .;; *) exit 1;; esac) || :;; esac; "
+                          "chk_pfx \"$directory\"; [ -d \"$directory\" ] && [ ! -L \"$directory\" ]; "
+                          "_mode=$(st %u:%a -- \"$directory\"); "
+                          "case $_mode in \"$me\":700) ;; \"$me\":*) printf ' (mode %s)' \"${_mode#*:}\" >&2; exit 42;; *) exit 1;; esac; "
                           "t=$(mktemp -- \"$directory/.bundle.XXXXXXXX\"); trap 'rm -f -- \"$t\"' EXIT; cat > \"$t\"; "
                           "digest=$(sha256_ < \"$t\"); f=$directory/_bundle_${digest%% *}.aln; "
                           "if [ ! -L \"$f\" ] && [ -f \"$f\" ] && [ \"$(st %u:%a:%h -- \"$f\")\" = \"$me:600:1\" ] && cmp -s -- \"$t\" \"$f\"; then :; "
@@ -2722,4 +2728,7 @@
                       (list 1 "" ""))))
            (if (fx= (car ex) 0)
              (cons t (cadr ex))
-             (cons nil (cat "Cannot prepare source bundle in private XAO cache: " xao-dir)))))))))
+             (cons nil (cat "Cannot prepare source bundle in private XAO cache: " xao-dir
+                            (if (fx= (car ex) 42)
+                              (cat (nth 2 ex) ". Fix with: chmod -- u=rwx,go=,a-st " (xac-sh-quote xao-dir))
+                              ""))))))))))

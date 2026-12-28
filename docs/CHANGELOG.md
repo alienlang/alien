@@ -227,6 +227,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   opens of a stream keep their old refusal on purpose, positional calls refuse a stream, and an append-only file
   behind a link in the last component keeps its `-13`, since the handle check that doesn't take a refused pipe
   in that case can't follow the link either. Device and namespace names themselves stay refused by the path policy.
+- Temporary directories and new XAO caches use mode `0700` under setgid parents.
+  Writable cache use repairs user-owned mode-`2700` caches by clearing the setgid bit.
+  Diagnostics include a repair command when the directory's permissions need changing.
+  Make verification runs uncached when its build cache path is unsafe.
+
 - **`AlienJniBridge.loadLibrary()` in a packed Android module:** The call failed when it came first in an app that has only
   the packed module, because it asked only for `libalien_touch_jni.so` and the module ships `libalientouch.so`. It now
   takes the second one when the first is absent. A library that is there (if it can be seen to be there) but does not

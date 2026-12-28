@@ -2045,11 +2045,11 @@
                 (mk-indirect-target-ref-p rest target)))))))))
 
 ;; Verify that `make verify-audio-rt` really runs the audio_rt Lean gate fail-closed: no `.RECIPEPREFIX`, no indirect
-;; variable/eval rule naming the target, single definitions of `SCRIPT_CACHE_SH` and `TOOL_PATH`, exactly one rule
+;; variable/eval rule naming the target, one definition of `TOOL_PATH`, exactly one rule
 ;; naming the target, and its recipe is exactly the pinned one ending with the unconditional runner invocation under
 ;; `set -eu`.
 (def- check-audio-rt-recipe ((lines (list str))) -> i64 !io
-  (let ((want (cat " \t@set -eu; $(SCRIPT_CACHE_SH); PATH=\"$(TOOL_PATH)\"; \\"
+  (let ((want (cat " \t@set -eu; PATH=\"$(TOOL_PATH)\"; \\"
                    " \tcommand -v lean >/dev/null 2>&1 || { echo \"ERROR: lean not found in PATH\" >&2; exit 1; }; \\"
                    " \ttest -f bench/verify/audio_rt/AdspCertificates.lean; \\"
                    " \ttest -f bench/verify/audio_rt/AdspHelpers.lean; \\"
@@ -2059,8 +2059,8 @@
        (progn (print-err "[FAIL] Makefile verify-audio-rt: .RECIPEPREFIX is forbidden (could hide overriding rules)") 1))
       ((mk-indirect-target-ref-p lines "verify-audio-rt")
        (progn (print-err "[FAIL] Makefile verify-audio-rt: target may not appear in a variable definition or eval rule") 1))
-      ((not (and (fx= (mk-var-def-count lines "SCRIPT_CACHE_SH" 0) 1) (fx= (mk-var-def-count lines "TOOL_PATH" 0) 1)))
-       (progn (print-err "[FAIL] Makefile verify-audio-rt: SCRIPT_CACHE_SH and TOOL_PATH must each be defined exactly once") 1))
+      ((not (fx= (mk-var-def-count lines "TOOL_PATH" 0) 1))
+       (progn (print-err "[FAIL] Makefile verify-audio-rt: TOOL_PATH must be defined exactly once") 1))
       ((not (fx= (target-rule-count lines "verify-audio-rt" 0) 1))
        (progn
          (print-err "[FAIL] Makefile verify-audio-rt: exactly one rule may name the target (a later rule replaces the pinned recipe)")
@@ -2072,16 +2072,15 @@
          1)))))
 
 ;; Verify that `make verify-ml-mobile` really runs the ml_mobile Lean manifest gate fail-closed over all 10 files:
-;; no `.RECIPEPREFIX`, no indirect variable/eval rule naming the target, single definitions of `SCRIPT_CACHE_SH`
-;; and `TOOL_PATH`, exactly one rule naming the target, and its recipe matches the pinned fail-closed recipe.
+;; no `.RECIPEPREFIX`, no indirect variable/eval rule naming the target, one definition of `TOOL_PATH`, exactly one rule naming the target, and its recipe matches the pinned fail-closed recipe.
 (def- check-ml-mobile-recipe ((lines (list str))) -> i64 !io
   (let ((want (cat " \t@PATH=\"$(TOOL_PATH)\"; command -v lean >/dev/null 2>&1 || "
                    "{ echo \"ERROR: lean not found in PATH\" >&2; exit 1; }"
-                   " \t@set -eu; $(SCRIPT_CACHE_SH); PATH=\"$(TOOL_PATH)\"; \\"
+                   " \t@set -eu; PATH=\"$(TOOL_PATH)\"; \\"
                    " \tbuild/alien-run --lib-dir lib bench/verify/ml_mobile/check-ml-mobile-extraction.aln"
                    " --self-test; \\"
                    " \t./bench/verify/ml_mobile/check-ml-mobile-vectors.aln --check"
-                   " \t@set -eu; $(SCRIPT_CACHE_SH); PATH=\"$(TOOL_PATH)\"; \\"
+                   " \t@set -eu; PATH=\"$(TOOL_PATH)\"; \\"
                    " \tnative=$$(./bench/verify/ml_mobile/check-ml-mobile-vectors.aln --native-flag); \\"
                    " \tcase \"$$native\" in ''|--require-native) ;; *) exit 1 ;; esac; \\"
                    " \t./bench/verify/ml_mobile/check-ml-mobile-vectors.aln --self-test $$native; \\"
@@ -2102,8 +2101,8 @@
        (progn (print-err "[FAIL] Makefile verify-ml-mobile: .RECIPEPREFIX is forbidden (could hide overriding rules)") 1))
       ((mk-indirect-target-ref-p lines "verify-ml-mobile")
        (progn (print-err "[FAIL] Makefile verify-ml-mobile: target may not appear in a variable definition or eval rule") 1))
-      ((not (and (fx= (mk-var-def-count lines "SCRIPT_CACHE_SH" 0) 1) (fx= (mk-var-def-count lines "TOOL_PATH" 0) 1)))
-       (progn (print-err "[FAIL] Makefile verify-ml-mobile: SCRIPT_CACHE_SH and TOOL_PATH must each be defined exactly once") 1))
+      ((not (fx= (mk-var-def-count lines "TOOL_PATH" 0) 1))
+       (progn (print-err "[FAIL] Makefile verify-ml-mobile: TOOL_PATH must be defined exactly once") 1))
       ((not (fx= (target-rule-count lines "verify-ml-mobile" 0) 1))
        (progn
          (print-err "[FAIL] Makefile verify-ml-mobile: exactly one rule may name the target (a later rule replaces the pinned recipe)")
@@ -2324,7 +2323,7 @@
 ;; timeout tool exists, a trap that stops the process group and removes its temporary root, and an unmasked run of the
 ;; multicore runner. Like the audits above, this reads the Makefile as text and starts no process.
 (def- check-multicore-recipe ((lines (list str))) -> i64 !io
-  (let* ((want (cat " \t@set -eu; $(SCRIPT_CACHE_SH); PATH=\"$(TOOL_PATH)\"; \\"
+  (let* ((want (cat " \t@set -eu; PATH=\"$(TOOL_PATH)\"; \\"
                     " \tlimit=$$(command -v timeout || command -v gtimeout) || "
                     "{ echo \"ERROR: GNU timeout or gtimeout not found\" >&2; exit 1; }; \\"
                     " \troot=; trap 'set +u; [ -z \"$$!\" ] || kill -s KILL -- \"-$$!\" 2>/dev/null || :; "
@@ -2337,10 +2336,9 @@
          (err (cond
                 ((or (mk-has-recipeprefix-p lines) (mk-indirect-target-ref-p lines "test-multicore"))
                  ".RECIPEPREFIX, variable and eval references to the target are forbidden")
-                ((not (and (fx= (mk-var-def-count lines "SCRIPT_CACHE_SH" 0) 1)
-                           (fx= (mk-var-def-count lines "TOOL_PATH" 0) 1)
+                ((not (and (fx= (mk-var-def-count lines "TOOL_PATH" 0) 1)
                            (fx= (mk-var-def-count lines "MULTICORE_ARGS" 0) 0)))
-                 "SCRIPT_CACHE_SH and TOOL_PATH need one definition each, and only the command line may set MULTICORE_ARGS")
+                 "TOOL_PATH needs one definition, and only the command line may set MULTICORE_ARGS")
                 ((not (and (fx= (target-rule-count lines "test-multicore" 0) 1)
                            (member "test-multicore: build/alien-compiler build/alien build/alien-run" lines)))
                  "exactly one rule must name the target, with prerequisites build/alien-compiler build/alien build/alien-run")

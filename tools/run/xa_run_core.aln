@@ -893,26 +893,39 @@
               phys))
           phys)))))
 
-;; Incrementally walk an absolute path's segments with a normalized prefix stack, lstat-checking every pushed component before any '..' can pop it.
-(def xar-walk-abs-symlink-stack ((segs xar-StrList) (stk xar-StrList)) -> any (!fs-ro !try)
+;; Check directory ownership and reject non-sticky world-writable cache prefixes.
+(def- xar-unsafe-cache-prefix-p ((path str) (uid i64)) -> bool !fs-ro
+  (let ((st (fd-fstatat -100 path 1)))
+    (if (vecp st)
+      (let ((owner (at st 2)) (mode (at st 3)))
+        (or (not (fx= (fxand mode 61440) 16384))
+            (and (not (fx= owner 0)) (not (fx= owner uid)))
+            (fx= (fxand mode 514) 2)))
+      (not (equal st -2)))))
+
+;; Walk absolute prefixes before '..' can pop them, optionally checking cache ancestor ownership and modes.
+(def- xar-walk-abs-symlink-stack ((segs xar-StrList) (stk xar-StrList) (cache-uid any)) -> any (!fs-ro !try)
   (if (null segs)
     nil
     (let ((seg (car segs))
           (rem (cdr segs)))
       (cond
         ((or (equal seg "") (equal seg "."))
-         (xar-walk-abs-symlink-stack rem stk))
+         (xar-walk-abs-symlink-stack rem stk cache-uid))
         ((equal seg "..")
-         (xar-walk-abs-symlink-stack rem (if (null stk) nil (cdr stk))))
+         (xar-walk-abs-symlink-stack rem (if (null stk) nil (cdr stk)) cache-uid))
         (t
          (let* ((next (if (null stk) (cat "/" seg) (cat (car stk) "/" seg)))
                 (st (xar-try-lstat next)))
-           (if (xar-symlink-stat-p st)
-             (let ((os (if (null stk) (xar-apple-os-symlink-target next) nil)))
-               (if (null os)
-                 next
-                 (xar-walk-abs-symlink-stack rem (list os "/private"))))
-             (xar-walk-abs-symlink-stack rem (cons next stk)))))))))
+           (cond
+             ((xar-symlink-stat-p st)
+              (let ((os (if (null stk) (xar-apple-os-symlink-target next) nil)))
+                (if (null os)
+                  next
+                  (xar-walk-abs-symlink-stack rem (list os "/private") cache-uid))))
+             ((and (not (null cache-uid)) (xar-unsafe-cache-prefix-p next cache-uid))
+              next)
+             (t (xar-walk-abs-symlink-stack rem (cons next stk) cache-uid)))))))))
 
 ;; Incrementally walk a relative path's segments with a normalized stack (preserving leading '..'), lstat-checking every pushed component before '..' can pop it.
 (def xar-walk-rel-symlink-stack ((segs xar-StrList) (stk any)) -> any (!fs-ro !try)
@@ -937,7 +950,12 @@
 
 ;; Check every incrementally-pushed prefix of an absolute path so ghost/../sym/.. traversal cannot evade symlink guards.
 (def xar-check-abs-symlink-hit ((abs-path str)) -> any (!fs-ro !try)
-  (xar-walk-abs-symlink-stack (xar-split-slashes abs-path) nil))
+  (xar-walk-abs-symlink-stack (xar-split-slashes abs-path) nil nil))
+
+;; True if a repository cache path crosses any unsafe directory or symlink.
+(def xar-repo-cache-unsafe-p ((path str) (uid i64)) -> bool (!fs-ro !try)
+  (or (xar-has-bad-ctrl-p path)
+      (not (null (xar-walk-abs-symlink-stack (xar-split-slashes path) nil uid)))))
 
 ;; Check every incrementally-pushed prefix of a relative path without prepending $PWD.
 (def xar-check-rel-symlink-hit ((rel-path str)) -> any (!fs-ro !try)

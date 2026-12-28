@@ -113,7 +113,7 @@ FUZZ_MODULES := tools/fuzz/xa_fuzz_t18.aln tools/fuzz/xa_fuzz_t21.aln tools/fuzz
 # Cache primitives. Test the host once in Make, rather than probing GNU/BSD options on every cache access.
 ifeq ($(HOST_OS),Darwin)
 define CACHE_OS_SH
-_st_ua() { _ua=$$(stat -f '%u:%Mp%Lp' -- "$$1") && printf '%s\n' "$$_ua" | sed 's/:0*\([0-7]\)/:\1/'; }; \
+_st_ua() { _ua=$$(stat -f '%u:%Mp%Lp' -- "$$@") && printf '%s\n' "$$_ua" | sed 's/:0*\([0-7]\)/:\1/'; }; \
 _st_u() { stat -f %u -- "$$1"; }; \
 _st_sz() { stat -f %z -- "$$1"; }; \
 _sha_raw() { shasum -a 256 -- "$$@"; }; \
@@ -129,7 +129,7 @@ _rp_finish() { printf '%s\n' "$$1"; }
 endef
 else
 define CACHE_OS_SH
-_st_ua() { stat -c '%u:%a' -- "$$1"; }; \
+_st_ua() { stat -c '%u:%a' -- "$$@"; }; \
 _st_u() { stat -c %u -- "$$1"; }; \
 _st_sz() { stat -c %s -- "$$1"; }; \
 _sha_raw() { sha256sum -- "$$@"; }; \
@@ -143,7 +143,7 @@ endif
 # parents on BSD, whose realpath has no -m. On Linux retain GNU realpath for the final canonicalization.
 define CACHE_PORTABLE_SH
 $(CACHE_OS_SH); \
-_cm_d() { chmod -- 0700 "$$1"; }; \
+_cm_d() { chmod -- u=rwx,go=,a-st "$$1"; }; \
 _sha256() { \
 	if [ "$$#" = 0 ]; then _raw=$$(_sha_raw); else _raw=$$(_sha_raw < "$$1"); fi || return 1; \
 	_sum=$${_raw%% *}; \
@@ -161,11 +161,36 @@ _rp_m() ( \
 		if [ -n "$$_rest" ] && [ -e "$$_nx" ] && [ ! -d "$$_nx" ]; then exit 1; fi; \
 		_p=$$_nx; \
 	done; _rp_finish "$${_p:-/}" ); \
+_cache_parents_safe() ( \
+	_parent=$${1%/*}; _owner=$$2; set --; \
+	while :; do \
+		_parent=$${_parent:-/}; \
+		[ ! -L "$$_parent" ] || return 1; \
+		if [ -d "$$_parent" ]; then set -- "$$@" "$$_parent"; elif [ -e "$$_parent" ]; then return 1; fi; \
+		[ "$$_parent" != / ] || break; _parent=$${_parent%/*}; \
+	done; \
+	_modes=$$(_st_ua "$$@" 2>/dev/null) || return 1; \
+	for _mode in $$_modes; do \
+		case "$${_mode%:*}" in 0|"$$_owner") ;; *) return 1;; esac; \
+		_bits=$$((0$${_mode#*:})); \
+		[ $$((_bits & 002)) = 0 ] || [ $$((_bits & 01000)) != 0 ] || return 1; \
+	done ); \
 _cache_dir_ready() { [ -d "$$1" ] && [ ! -L "$$1" ] && [ "$$(_st_ua "$$1" 2>/dev/null)" = "$$2:700" ]; }; \
 _cache_dir_create() { \
-	[ ! -L "$$1" ] || return 1; \
-	if [ ! -e "$$1" ]; then (umask 077; mkdir -p -- "$$1") || return 1; fi; \
-	_cache_dir_ready "$$1" "$$2"; }
+	[ ! -L "$$1" ] && _cache_parents_safe "$$1" "$$2" || return 1; \
+	if [ ! -e "$$1" ]; then (umask 077; mkdir -p -m u=rwx,go=,a-st -- "$$1") || return 1; fi; \
+	_cache_dir_ready "$$1" "$$2" && return 0; \
+	( cd -P -- "$$1" && [ "$$1" -ef . ] && [ ! -L "$$1" ] || exit 1; \
+	  case "$$(_st_ua .)" in "$$2:700") ;; "$$2:2700") _cm_d .;; *) exit 1;; esac ) || return 1; \
+	_cache_dir_ready "$$1" "$$2"; }; \
+_cache_dir_error() ( \
+	printf '%s must be a user-owned mode-0700 non-symlink directory: %s' "$$1" "$$2" >&2; \
+	if _dp=$$(_rp_m "$$2") && [ -d "$$_dp" ] && _duid=$$(id -u) && \
+	   _cache_parents_safe "$$_dp" "$$_duid" && _da=$$(_st_ua "$$_dp") && \
+	   [ "$${_da%:*}" = "$$_duid" ] && [ "$${_da#*:}" != 700 ]; then \
+		_q=$$(printf '%s' "$$2" | sed "s/'/'\\\\''/g"); \
+		printf " (mode %04o). Fix with: chmod -- u=rwx,go=,a-st '%s'" "0$${_da#*:}" "$$_q" >&2; \
+	fi; printf '\n' >&2; )
 endef
 
 # Shell helpers for the build/XAO caches (expanded at the top of each cache recipe).
@@ -271,36 +296,24 @@ derived_trim() { { [ -n "$$1" ] && [ -d "$$1" ] && [ ! -L "$$1" ]; } || return 0
 	done; return 0; }
 endef
 
-SCRIPT_CACHE_SH = $(CACHE_SH); cache_dir="$(BUILD_CACHE_DIR)"; \
-if cache_init; then export ALIEN_SCRIPT_CACHE="$$cache_dir/scripts"; \
-else export ALIEN_SCRIPT_NO_CACHE=1; fi
-
-ifdef DARWIN_HOST
-# render-src rejects symlinked paths and expects mode 0700 for its stamps. Prepare a physical stamp path here
-# so BSD chmod never sees the Linux-oriented symbolic-mode invocation when the stamp directory is cold.
-define darwin-render-stamps
-force=; if [ "$(NO_CACHE)" != 0 ]; then force=--force; fi; \
-if [ -z "$$force" ] && rst=$$(_rp_m "$(BUILD_CACHE_DIR)/render-stamps") && _cache_dir_create "$$rst" "$$(id -u)"; then :; \
-else \
-	rraw=$$(mktemp -d); trap 'rm -rf -- "$$rraw"' EXIT; trap 'exit 1' HUP INT TERM; rst=$$(_rp_m "$$rraw"); \
-fi
+# Keep cache paths from make overrides as shell data.
+define SCRIPT_CACHE_SH
+$(CACHE_SH); cache_dir="$${BUILD_CACHE_DIR:-.build_cache}"; \
+if cache_init && _cache_dir_create "$$cache_dir/scripts" "$$uid"; then export ALIEN_SCRIPT_CACHE="$$cache_dir/scripts"; \
+else unset ALIEN_SCRIPT_CACHE; export ALIEN_SCRIPT_NO_CACHE=1; fi
 endef
 
+# Verification recipes invoke alien-run directly, which validates its implicit script cache.
+# render-src requires a physical mode-0700 stamp directory. Fall back to fresh stamps when the cache is unusable.
 define run-render-src
-set -eu; $(SCRIPT_CACHE_SH); $(darwin-render-stamps); \
+set -eu; $(SCRIPT_CACHE_SH); force=; \
+if [ "$(NO_CACHE)" = 0 ] && _cache_dir_ready "$$cache_dir" "$${uid:-}" && _cache_dir_create "$$cache_dir/render-stamps" "$$uid"; then \
+	rst="$$cache_dir/render-stamps"; \
+else \
+	rraw=$$(mktemp -d); trap 'rm -rf -- "$$rraw"' EXIT; trap 'exit 1' HUP INT TERM; _cm_d "$$rraw"; rst=$$(_rp_m "$$rraw"); force=--force; \
+fi; \
 PATH="$(TOOL_PATH)" RENDER_BIN=build/alien-render STAMP_DIR="$$rst" ./tools/scripts/render-src.aln $$force -j "$(RENDER_JOBS)"
 endef
-else
-define run-render-src
-set -eu; $(SCRIPT_CACHE_SH); \
-if [ "$(NO_CACHE)" = "0" ]; then \
-	PATH="$(TOOL_PATH)" RENDER_BIN=build/alien-render STAMP_DIR="$(BUILD_CACHE_DIR)/render-stamps" ./tools/scripts/render-src.aln -j "$(RENDER_JOBS)"; \
-else \
-	rst=$$(mktemp -d); trap 'rm -rf -- "$$rst"' EXIT; trap 'exit 1' HUP INT TERM; _cm_d "$$rst"; \
-	PATH="$(TOOL_PATH)" RENDER_BIN=build/alien-render STAMP_DIR="$$rst" ./tools/scripts/render-src.aln --force -j "$(RENDER_JOBS)"; \
-fi
-endef
-endif
 
 .PHONY: all test-tutorial check deps compiler compiler-fast stdlib-cache tools windows-host render-src render-examples test test-quick test-mt test-air-m5a test-lib test-lib-fast test-web test-mvc test-mvc-fast test-surface test-acr test-acr-a64 verify-acr verify-tv test-tv verify-mvc verify-os verify-os-typed-extract verify-os-extract verify-os-unified-extract verify-alien-s-extract verify-hw-leaves verify-os-capstone test-alienfs test-alienfs-hw-storage test-alienfs-hw-storage-release test-alienfs-modularity test-alienfs-extensions test-alienfs-desktop-sync test-os-desktop-browser bench-alienfs verify-alienfs verify-aliennet test-aliennet bench-aliennet verify-alienboot bench-alienboot verify-alienhal test-os-hal bench-alienhal test-os-unified test-os-capstone test-os-capstone-v21 test-os-capstone-pq test-os-capstone-aosw1 test-os-capstone-aosw3 test-os-capstone-aosw4 test-os-capstone-dyn-pkg test-os-uk-web verify-interlock verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify run-verify-core examples bench update-bench-docs record-bench-history check-bench-regressions sync-doc-links bootstrap stage0-smoke stage0-verify assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene check-ci-coverage check-lean-extraction check-pre-push install-hooks check-perf-guard check-perf-guard-quick check-perf-guard-diff check-perf-guard-coverage score-tradeoff bisect-perf-guard setup-deps setup-git-merge clean clean-cache test-db test-db-mobile test-audio-rt verify-audio-rt test-game verify-game games-site test-dw test-touch test-touch-kit test-touch-native-codegen test-browser test-browser-macos test-ml-cpu test-ml-serve test-ml-fsm test-ml-serve-scale-abba test-ml-train test-ml-dw-gpu ml-h100-vit-mm-check test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-wave8 verify-db verify-core-bind verify-db-mobile verify-media verify-dw verify-playground verify-touch verify-touch-kit verify-browser verify-browser-render verify-contracts verify-domains verify-zstd verify-codec verify-f32-math verify-swiss-map verify-wire-checked verify-dns-checked verify-ws-checked verify-asn1-checked verify-quic-checked verify-tls13-checked verify-http2-checked verify-cbor-checked verify-proto-checked verify-msgpack-checked verify-jwt-checked verify-http1-checked verify-uri-checked verify-pem-checked verify-x509-checked verify-cose-checked verify-multipart-checked verify-ssh-checked verify-elf-checked verify-png-checked verify-tar-checked verify-zip-checked verify-gzip-checked verify-xaoa-checked verify-gif-checked verify-wav-checked verify-bmp-checked verify-webp-checked verify-zstd-checked verify-lz4-checked verify-flac-checked verify-jpeg-checked verify-bzip2-checked verify-xz-checked verify-ttf-checked verify-pe-checked verify-snappy-checked verify-macho-checked verify-sqlite-checked verify-ogg-checked verify-mp4-checked verify-pcap-checked verify-net-pkt-checked verify-rtp-rtcp-checked verify-pgwire-checked verify-brotli-checked verify-tiff-checked verify-mqtt-checked verify-parquet-checked verify-ebml-checked verify-pdf-checked verify-resp-checked verify-arrow-ipc-checked verify-mysql-checked verify-tv-x86 test-tv-x86 verify-tv-validators verify-fsm verify-os-ui test-os-desktop test-media bench-media test-os-unified-a64 test-os-wasm verify-os-whole-access test-os-whole-access verify-alienvault test-os-vault test-otel-compiler test-otel-runtime test-otel test-pgo verify-otel verify-train verify-vlm verify-moe verify-dw-gpu verify-typed-support verify-typed-pilot verify-provenance test-moe bench-moe test-repo-template deploy-oss-playground check-oss-playground-drift
 
@@ -337,14 +350,14 @@ endif
 # Prebuild opt-in Linux FD-anchored HMAC stdlib XAOA + ALNXIS1 cache (`make stdlib-cache`).
 STDLIB_CACHE_DIR ?= $(HOME)/.cache/alien-stdlib
 stdlib-cache: build/alien-compiler build/alien build/alien-link
-	@set -eu; \
+	@set -eu; $(CACHE_PORTABLE_SH); \
 	for v in NO_CACHE ALIEN_NO_STDLIB_CACHE ALIEN_NO_DERIVED_CACHE ALIEN_NO_MOD_CACHE ALIEN_SCRIPT_NO_CACHE; do \
 		eval "val=\$${$$v:-0}"; if [ "$$val" = 1 ] || { [ "$$v" = NO_CACHE ] && [ "$(NO_CACHE)" != 0 ]; }; then \
 			echo "[SKIP] stdlib-cache: disabled by $$v=1 (zero cache I/O)"; exit 0; fi; \
 	done; \
-	if [ -L "$(STDLIB_CACHE_DIR)" ]; then echo "ERROR: refusing symlinked STDLIB_CACHE_DIR: $(STDLIB_CACHE_DIR)" >&2; exit 1; fi; \
-	(umask 077; mkdir -p -- "$(STDLIB_CACHE_DIR)") && chmod 0700 -- "$(STDLIB_CACHE_DIR)"; \
-	build/alien-link --prebuild-stdlib --stdlib-cache "$(STDLIB_CACHE_DIR)" --stdlib-root lib --compiler "$(COMPILER)" --cli-bin build/alien -O2 --workers "$(XAO_WORKERS)"
+	_sc_dir=$$(_rp_m "$${STDLIB_CACHE_DIR-$$HOME/.cache/alien-stdlib}") && [ "$$_sc_dir" != / ] && _cache_dir_create "$$_sc_dir" "$$(id -u)" \
+		|| { _cache_dir_error STDLIB_CACHE_DIR "$${STDLIB_CACHE_DIR-$$HOME/.cache/alien-stdlib}"; exit 1; }; \
+	build/alien-link --prebuild-stdlib --stdlib-cache "$$_sc_dir" --stdlib-root lib --compiler "$(COMPILER)" --cli-bin build/alien -O2 --workers "$(XAO_WORKERS)"
 
 # Incremental per-module .xao dev build of the compiler (cross-file macros + .xao cache). COMPILER_MODULES form one
 # package, so each unit compiles from a build/.compiler-fast copy whose column-0 `(def- ` heads are public. The path is
@@ -362,10 +375,11 @@ build/alien-compiler-fast: $(COMPILER_MODULES) | build build/alien-link
 	trap 'exit 1' HUP INT TERM; \
 	$(CACHE_SH); stage=$$(mktemp -d); _cm_d "$$stage"; \
 	if [ "$(NO_CACHE)" = 0 ] && [ "$(HOST_OS)" != Darwin ]; then \
-		xao_dir="$(XAO_CACHE_DIR)"; \
-		if [ -L "$$xao_dir" ]; then echo "Refusing symlinked XAO_CACHE_DIR: $$xao_dir" >&2; exit 1; fi; \
+		xao_dir=$$(_rp_m "$${XAO_CACHE_DIR-$$HOME/.cache/alien-xao}") && [ "$$xao_dir" != / ] \
+			|| { _cache_dir_error XAO_CACHE_DIR "$${XAO_CACHE_DIR-$$HOME/.cache/alien-xao}"; exit 1; }; \
 		xfresh=0; [ -e "$$xao_dir" ] || xfresh=1; \
-		mkdir -p -m 700 -- "$$xao_dir"; _cm_d "$$xao_dir"; cache_mark "$$xao_dir" "$$xfresh"; \
+		_cache_dir_create "$$xao_dir" "$$(id -u)" || { _cache_dir_error XAO_CACHE_DIR "$$xao_dir"; exit 1; }; \
+		cache_mark "$$xao_dir" "$$xfresh"; \
 	else \
 		xao_dir="$$stage/.xao_cache"; \
 	fi; \
@@ -446,7 +460,7 @@ build/alien-compiler: build/xa_compiler_all.aln $(COMPILER_MAIN) $(COMPILER_FORC
 		echo "No native bootstrap compiler found; run 'make bootstrap' once on a fresh machine."; \
 		exit 1; \
 	fi
-	@set -eu; cache_dir="$(BUILD_CACHE_DIR)"; cpath=""; staging=""; $(CACHE_SH); $(CACHE_TRAPS); \
+	@set -eu; cache_dir="$${BUILD_CACHE_DIR:-.build_cache}"; cpath=""; staging=""; $(CACHE_SH); $(CACHE_TRAPS); \
 	one=; compiler_key() { printf 'compiler-v3%s\n%s\n%s\n%s\n' "$${2:+-one-compile}" "$$platform" "$$1" "$$src_sha" | _sha256; }; \
 	seed_init() { \
 		cache_dir=$$(_rp_m "$$cache_dir") && [ "$$cache_dir" != / ] || return 1; \
@@ -496,7 +510,7 @@ trap 'exit 1' HUP INT TERM
 
 # Arguments: cache identity, ordered source inputs, build command (writes staging/tool).
 define cached-tool
-set -eu; cache_dir="$(BUILD_CACHE_DIR)"; cpath=""; staging=""; $(CACHE_SH); $(CACHE_TRAPS); \
+set -eu; cache_dir="$${BUILD_CACHE_DIR:-.build_cache}"; cpath=""; staging=""; $(CACHE_SH); $(CACHE_TRAPS); \
 if cache_init && $(call cache-platform,$(DARWIN_TOOL_OPT)) && \
    c_sha=$$(comp_sha "$(COMPILER)" "$$cache_dir") && src_sha=$$(_hash_files $(2)) && \
    ckey=$$(printf 'tool-v3\n%s\n%s\n%s\n%s\n' "$$platform" "$$c_sha" "$(1)" "$$src_sha" | _sha256); then \
@@ -2668,7 +2682,7 @@ test-audio-rt: build/alien-compiler build/alien build/alien-run build/alien-lean
 # and NativePlanProofs.lean must all pass run_verify.aln --verify-acr-file (0 sorry, every theorem
 # axiom-audited, exact Lean 4.36.0) with negative tests. FAILS, exit 1, if lean is missing.
 verify-audio-rt: build/alien-compiler build/alien build/alien-run build/alien-lean
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	test -f bench/verify/audio_rt/AdspCertificates.lean; \
 	test -f bench/verify/audio_rt/AdspHelpers.lean; \
@@ -2828,7 +2842,7 @@ MLM_TEST_JOBS ?= 4
 MLM_TEST_ARGS ?= --full
 .PHONY: verify-diffusion check-diffusion test-ml-diffusion-synth
 verify-diffusion: build/alien-compiler build/alien build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	./bench/verify/run_verify.aln --verify-acr-file bench/verify/diffusion/DiffusionProofs.lean; \
 	if [ -x build/ml-diffusion-host/test_aln_wave1 ] && [ ! ext/ml/diffusion/diff_slab.aln -nt build/ml-diffusion-host/test_aln_wave1 ]; then \
@@ -2970,10 +2984,10 @@ test-ml-mobile: build/alien-compiler build/alien build/alien-ir-verify build/ali
 # Lean is mandatory. Require Clang and ld.lld for MLM_REQUIRE_NATIVE=1, lean-verify CI or a detected pair.
 verify-ml-mobile: build/alien-compiler build/alien build/alien-run build/alien-lean
 	@PATH="$(TOOL_PATH)"; command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	build/alien-run --lib-dir lib bench/verify/ml_mobile/check-ml-mobile-extraction.aln --self-test; \
 	./bench/verify/ml_mobile/check-ml-mobile-vectors.aln --check
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	native=$$(./bench/verify/ml_mobile/check-ml-mobile-vectors.aln --native-flag); \
 	case "$$native" in ''|--require-native) ;; *) exit 1 ;; esac; \
 	./bench/verify/ml_mobile/check-ml-mobile-vectors.aln --self-test $$native; \
@@ -3000,7 +3014,7 @@ test-sanitizers: build/alien-compiler build/alien build/alien-run build/alien-ir
 # The suite is one process group with one temporary root. Exit, timeout or Ctrl-C stops the group and removes the root.
 .PHONY: test-multicore
 test-multicore: build/alien-compiler build/alien build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	limit=$$(command -v timeout || command -v gtimeout) || { echo "ERROR: GNU timeout or gtimeout not found" >&2; exit 1; }; \
 	root=; trap 'set +u; [ -z "$$!" ] || kill -s KILL -- "-$$!" 2>/dev/null || :; [ -z "$$root" ] || rm -rf -- "$$root" || { sleep 1; rm -rf -- "$$root"; }' EXIT; \
 	trap 'set +u; [ -z "$$!" ] || kill "$$!" 2>/dev/null || :; exit 1' HUP INT TERM; \
@@ -3067,7 +3081,7 @@ test-pgo: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
 # Verify the Init-only OpenTelemetry Lean proof suites under bench/verify/otel/, with a fresh extraction and the production
 # mutant gate for the header guard that otel.proto_wire calls (OtelRawGuardProofs.lean).
 verify-otel: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib --build-only bench/verify/run_verify.aln >/dev/null; \
 	printf '%s\n' \
@@ -3077,13 +3091,13 @@ verify-otel: build/alien-compiler build/alien build/alien-lean build/alien-run
 		bench/verify/otel/OtelRingModel.lean \
 		bench/verify/otel/OtelRawGuardProofs.lean \
 		| xargs -d '\n' -P "$(VERIFY_JOBS)" -I{} sh -c 'echo "[verify-otel] $$1"; ./bench/verify/run_verify.aln --verify-acr-file "$$1" || { echo "ERROR: proof gate rejected $$1" >&2; exit 255; }' _ {}
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	./bench/verify/app_bind/check-app-bind-extraction.aln --suite otel-raw --check; \
 	./bench/verify/app_bind/check-app-bind-extraction.aln --suite otel-raw --mutants --jobs "$(VERIFY_JOBS)"
 
 # Verify the Init-only AlienMoE Lean 4.36.0 proof suites under bench/verify/moe/.
 verify-moe: build/alien-compiler build/alien build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib --build-only bench/verify/run_verify.aln >/dev/null; \
 	printf '%s\n' \
@@ -3101,7 +3115,7 @@ bench-moe:
 
 verify-acr: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@build/alien-run --lib-dir lib bench/verify/acr/check-chaselev-layout.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	for req in A64PreemptSafe AcrCrdtExtracted AcrCrdtProof AcrH2FlowExtracted AcrH2FlowProof AcrH3FrameExtracted AcrH3FrameProof AcrHttpLineExtracted AcrHttpLineProof AcrProtocols AcrQuicRulesExtracted AcrQuicRulesProof AcrRaftExtracted AcrRaftProof AcrSessionExtracted AcrSessionProof AcrSupervisorExtracted AcrSupervisorProof AdaptiveNurseryEpollH3Safety ChaseLevDequeSafety CrdtSec DirectHandoff DirtyIoOffloadSafety GcSemiSpaceSafety LifecycleWave2Safety PreemptSafe QuicH2Safety RaftSafety RaftWalMembershipSafety SessionSafety SlabDetachment TemplateDeltaLaneSafety TreeShakePoolSafety UringPbufSafety UringSendZcSafety; do \
 		[ -f "bench/verify/acr/$$req.lean" ] || { echo "ERROR: missing bench/verify/acr/$$req.lean" >&2; exit 1; }; \
@@ -3109,7 +3123,7 @@ verify-acr: build/alien-compiler build/alien build/alien-lean build/alien-run
 	ls bench/verify/acr/*.lean >/dev/null 2>&1 || { echo "ERROR: no bench/verify/acr/*.lean files found" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib --build-only bench/verify/run_verify.aln >/dev/null; \
 	printf '%s\n' bench/verify/acr/*.lean | xargs -d '\n' -P "$(VERIFY_JOBS)" -I{} sh -c 'echo "[verify-acr] $$1"; ./bench/verify/run_verify.aln --verify-acr-file "$$1" || { echo "ERROR: proof gate rejected $$1" >&2; exit 255; }' _ {}
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	./bench/verify/app_bind/check-acr-extraction.aln --check; \
 	./bench/verify/app_bind/check-acr-extraction.aln --mutants --jobs "$(VERIFY_JOBS)"; \
 	./bench/verify/app_bind/test-bind-gates.aln
@@ -3137,7 +3151,7 @@ endef
 # Verify all Lean 4 Translation Validation proofs in bench/verify/tv/*.lean (Init-only, 0 sorry,
 # zero custom axioms, zero native_decide, exact module allowlist, isolated LEAN_PATH, 100% #print axioms).
 verify-tv: build/alien-compiler build/alien build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); $(TV_LEAN_RESOLVE_SH); \
+	@set -eu; $(TV_LEAN_RESOLVE_SH); \
 	build/alien-run --lib-dir lib --build-only bench/verify/run_verify.aln >/dev/null; \
 	for f in \
 		bench/verify/tv/TvSemantics.lean \
@@ -3183,7 +3197,7 @@ test-tv: build/alien-compiler build/alien build/alien-tv build/alien-ir-verify b
 # It also proves the redirect, nonce, changeset-gate and sync-cursor code of lib/mvc (MvcGuardProofs.lean and
 # SyncCursorProofs.lean) over a fresh extraction and runs their production mutant gates.
 verify-mvc: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib --build-only bench/verify/run_verify.aln >/dev/null; \
 	PV_TMP=$$(mktemp -d); MVC_PID=""; \
@@ -3200,7 +3214,7 @@ verify-mvc: build/alien-compiler build/alien build/alien-lean build/alien-run
 	[ "$$MVC_RC" = 0 ] || { echo "ERROR: proof gate rejected bench/verify/mvc/AlienMvcSafety.lean" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib --lib-dir bench/verify --lib-dir tests/alien_s bench/verify/privacy/test-privacy-mutants.aln --require-lean --jobs $(MUTANT_JOBS); \
 	echo "[OK] Privacy extracted chain: PrivacyPolicyExtracted.lean (fresh) + PrivacySafety.lean + AlienPicPrivacyCert.lean (fresh), all public theorems axiom-audited, lean exit 0"
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	for f in bench/verify/mvc/MvcGuardProofs.lean bench/verify/mvc/SyncCursorProofs.lean; do ./bench/verify/run_verify.aln --verify-acr-file "$$f"; done; \
 	for s in mvc-guard mvc-sync; do \
 		./bench/verify/bound/check-bound-callers.aln --suite $$s; \
@@ -3212,7 +3226,7 @@ verify-mvc: build/alien-compiler build/alien build/alien-lean build/alien-run
 # §6.2) with the same proof gate: static scan, the in-file `#print axioms` audit of every public theorem, the Wave 6
 # headline-obligation manifest in run_verify.aln, then `lean -DwarningAsError=true`. FAILS, exit 1, if lean is missing.
 verify-wave6: build/alien-compiler build/alien build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	[ -f bench/verify/web/AlienWebWave6Safety.lean ] || { echo "ERROR: missing bench/verify/web/AlienWebWave6Safety.lean" >&2; exit 1; }; \
 	./bench/verify/run_verify.aln --verify-acr-file bench/verify/web/AlienWebWave6Safety.lean
@@ -3222,7 +3236,7 @@ verify-wave6: build/alien-compiler build/alien build/alien-run
 # bytes against tests/web/w7_vectors.sexp, the Wave 7 headline-obligation manifest, synthetic `#print axioms` audit of
 # every public theorem (including every `vec_<n>`), and `lean -DwarningAsError=true`. FAILS, exit 1, if lean is missing.
 verify-wave7: build/alien-compiler build/alien build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	[ -f bench/verify/web/AlienWebWave7Safety.lean ] || { echo "ERROR: missing bench/verify/web/AlienWebWave7Safety.lean" >&2; exit 1; }; \
 	[ -f bench/verify/web/AlienWebWave7Safety.pins ] || { echo "ERROR: missing bench/verify/web/AlienWebWave7Safety.pins" >&2; exit 1; }; \
@@ -3234,7 +3248,7 @@ verify-wave7: build/alien-compiler build/alien build/alien-run
 # with static scan, required headline-theorem manifest, explicit `#print axioms` audit of every public theorem,
 # and `lean -DwarningAsError=true`. FAILS, exit 1, if lean is missing.
 verify-wave75: build/alien-compiler build/alien build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	[ -f bench/verify/web/AlienWebWave75Safety.lean ] || { echo "ERROR: missing bench/verify/web/AlienWebWave75Safety.lean" >&2; exit 1; }; \
 	./bench/verify/run_verify.aln --verify-acr-file bench/verify/web/AlienWebWave75Safety.lean
@@ -3244,7 +3258,7 @@ verify-wave75: build/alien-compiler build/alien build/alien-run
 # tests/web/w8_vectors.sexp, the Wave 8 headline/witness manifest, explicit `#print axioms` audit of every
 # public theorem (including every `vec_<n>`), and `lean -DwarningAsError=true`. FAILS, exit 1, if lean is missing.
 verify-wave8: build/alien-compiler build/alien build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	[ -f bench/verify/web/AlienWebWave8Safety.lean ] || { echo "ERROR: missing bench/verify/web/AlienWebWave8Safety.lean" >&2; exit 1; }; \
 	[ -f bench/verify/web/AlienWebWave8Safety.pins ] || { echo "ERROR: missing bench/verify/web/AlienWebWave8Safety.pins" >&2; exit 1; }; \
@@ -3255,7 +3269,7 @@ verify-wave8: build/alien-compiler build/alien build/alien-run
 # Verify AlienWeb core protocol safety proofs (bench/verify/web/AlienWebSafety.lean) and the header value guard proved over
 # lib/web/types.aln (WebHeaderGuardProofs.lean) with a fresh extraction and its production mutant gate.
 verify-web-core: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	[ -f bench/verify/web/AlienWebSafety.lean ] || { echo "ERROR: missing bench/verify/web/AlienWebSafety.lean" >&2; exit 1; }; \
 	./bench/verify/run_verify.aln --verify-acr-file bench/verify/web/AlienWebSafety.lean; \
@@ -3269,7 +3283,7 @@ ZSTD_LEAN_FILES := bench/verify/zstd/ZstdFseExtracted.lean bench/verify/zstd/Zst
 
 # Verify RFC 8878 Zstandard extracted Lean 4.36.0 proofs (zero-drift 31-root alien-lean extraction + frozen statement contracts + axiom-audited theorems + 10 real-production mutants).
 verify-zstd: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-zstd requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
@@ -3286,7 +3300,7 @@ CODEC_LEAN_FILES := bench/verify/codec/CodecEmitExtracted.lean bench/verify/code
 
 # Verify checked codec emitter Lean 4.36.0 proofs (zero-drift 22-root extraction + wire-level LZ4 & Zstd theorems + 1,024 fuzz cases + O(N) zero-copy GC check + 14 semantic mutants).
 verify-codec: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -3307,7 +3321,7 @@ F32_MATH_LEAN_FILES := bench/verify/f32_math/F32MathExtracted.lean bench/verify/
 
 # Verify lib/f32_math Lean 4.36.0 proofs (zero-drift 12-root extraction + 3-binade Ziv rounding theorems + 19 real-production mutants).
 verify-f32-math: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -3338,7 +3352,7 @@ SWISS_MAP_LEAN_FILES := bench/verify/swiss_map/SwissMapExtracted.lean bench/veri
 
 # Verify lib/swiss_map Lean 4.36.0 proofs (zero-drift 29-root extraction + bijective hash/sentinel/SIMD16-mask/triangular-probe/rehash theorems + 28 real-production mutants).
 verify-swiss-map: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -3360,7 +3374,7 @@ WIRE_CHECKED_LEAN_FILES := bench/verify/wire_checked/WireCheckedExtracted.lean b
 # Verify lib/wasm_checked and lib/hpack_checked Lean 4.36.0 proofs (zero-drift 55-root extraction + Wasm LEB128/header/UTF-8/section/emitter & HPACK/HTTP/2 frame/padding/SETTINGS/dyn-table theorems + 49 real-production mutants).
 WIRE_MUTANT_JOBS ?= 8
 verify-wire-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -3381,7 +3395,7 @@ DNS_CHECKED_LEAN_FILES := bench/verify/dns_checked/DnsCheckedExtracted.lean benc
 
 # Verify lib/dns_checked Lean 4.36.0 proofs (zero-drift 57-root extraction + header/name/cycle/tag/RR/EDNS0/NSEC/SVCB-HTTPS/message theorems + 50 real-production mutants).
 verify-dns-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -3402,7 +3416,7 @@ WS_CHECKED_LEAN_FILES := bench/verify/ws_checked/WsCheckedExtracted.lean bench/v
 
 # Verify lib/ws_checked Lean 4.36.0 proofs (zero-drift 27-root extraction + frame header/canonicality/MSB=0/control/close-code/RFC 3629 UTF-8/XOR involution theorems + 39 real-production mutants).
 verify-ws-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -3424,7 +3438,7 @@ ASN1_MUTANT_JOBS ?= 12
 
 # Verify lib/asn1_checked Lean 4.36.0 proofs (zero-drift 66-root extraction + tag/length/primitive/time/container/SET/DerValidTree/encoder theorems + 59 real-production mutants).
 verify-asn1-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -3446,7 +3460,7 @@ QUIC_MUTANT_JOBS ?= 12
 
 # Verify lib/quic_checked Lean 4.36.0 proofs (zero-drift 55-root extraction + 62-bit varint/RFC 8999+9000+9369 header/Retry/ACK/CRYPTO/STREAM/MAX_STREAMS/NEW_CID/UTF-8/QuicValidFrameStream/encoder theorems + 55 real-production mutants).
 verify-quic-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -3468,7 +3482,7 @@ TLS13_MUTANT_JOBS ?= 12
 
 # Verify lib/tls13_checked Lean 4.36.0 proofs (zero-drift 71-root extraction + record/stream/RFC 8446 Table 1 & PSK/dual 65580-bit bitset/handshake/exact error-code/encoder theorems + 103 real-production mutants).
 verify-tls13-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -3490,7 +3504,7 @@ HTTP2_MUTANT_JOBS ?= 12
 
 # Verify lib/http2_checked Lean 4.36.0 proofs (zero-drift 33-root extraction + preface/SETTINGS/all 10 frame types/all 48 negative error-return sites plus exact frame/stream payload-error propagation/CONTINUATION lockout/stream/6 canonical encoders + 101 real-production mutants).
 verify-http2-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -3512,7 +3526,7 @@ CBOR_CHECKED_LEAN_FILES := bench/verify/cbor_checked/CborCheckedExtracted.lean b
 # Verify lib/cbor_checked Lean 4.36.0 proofs (zero-drift 108-root extraction + RFC 8949 canonical AI/simple/float/UTF-8/key-order/signed-zero/head-roundtrip/validator theorems + 42 real-production mutants).
 CBOR_MUTANT_JOBS ?= 8
 verify-cbor-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -3534,7 +3548,7 @@ PROTO_CHECKED_LEAN_FILES := bench/verify/proto_checked/ProtoCheckedExtracted.lea
 # Verify lib/proto_checked Lean 4.36.0 proofs (zero-drift 44-root extraction + varint/tag/checked-ZigZag64/packed/group/message theorems + 33 real-production mutants).
 PROTO_MUTANT_JOBS ?= 8
 verify-proto-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -3556,7 +3570,7 @@ MSGPACK_CHECKED_LEAN_FILES := bench/verify/msgpack_checked/MsgpackCheckedExtract
 # Verify lib/msgpack_checked Lean 4.36.0 proofs (zero-drift 68-root extraction + 256-byte format partition/canonical/UTF-8/NaN/validator/encoder theorems + 77 real-production mutants).
 MSGPACK_MUTANT_JOBS ?= 8
 verify-msgpack-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -3578,7 +3592,7 @@ JWT_CHECKED_LEAN_FILES := bench/verify/jwt_checked/JwtCheckedExtracted.lean benc
 # Verify lib/jwt_checked Lean 4.36.0 proofs (zero-drift 65-root extraction + Base64URL non-malleability/alg:none impossibility/RFC 8259/RFC 7515/roundtrip theorems + 80 real-production mutants).
 JWT_MUTANT_JOBS ?= 8
 verify-jwt-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -3602,7 +3616,7 @@ HTTP1_CHECKED_LEAN_FILES := bench/verify/http1_checked/Http1CheckedExtracted.lea
 # IPv6/Host/roundtrip witnesses + 111 real-production mutants).
 HTTP1_MUTANT_JOBS ?= 16
 verify-http1-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -3624,7 +3638,7 @@ URI_CHECKED_LEAN_FILES := bench/verify/uri_checked/UriCheckedExtracted.lean benc
 # Verify lib/uri_checked Lean 4.36.0 proofs (zero-drift 85-root extraction + universal dangerous-scheme/mandatory-authority/all-scheme-pct-host/SSRF/path-traversal/61-bit theorems + concrete witnesses + 88 real-production mutants).
 URI_MUTANT_JOBS ?= 16
 verify-uri-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -3646,7 +3660,7 @@ PEM_CHECKED_LEAN_FILES := bench/verify/pem_checked/PemCheckedExtracted.lean benc
 # Verify lib/pem_checked Lean 4.36.0 proofs (zero-drift 93-root extraction + universal Base64 bijection/non-malleable trailing-bit/label-match/allowlist/flags/reused-meta/61-bit/cap-monotonicity/error-unchanged theorems + concrete witnesses + 90 real-production mutants).
 PEM_MUTANT_JOBS ?= 16
 verify-pem-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -3668,7 +3682,7 @@ X509_CHECKED_LEAN_FILES := bench/verify/x509_checked/X509CheckedExtracted.lean b
 # Verify lib/x509_checked Lean 4.36.0 proofs (zero-drift 125-root extraction + universal DER non-malleability/no-constructed-primitives/reserved-0x0F/schema-less-DER-primitives-T61-diacritic-BMP-Universal-ENUMERATED-REL-OID-Numeric/alg-substitution/strict-Name-RDN-SET-order-UTF8/version-gating/serial-20B/validity-calendar/canonical-KeyUsage-bits-0..8/pathLen-keyCertSign/4-validated-critical-exts/deep-DER-SAN-CVE-2009-2408/61-bit theorems + concrete witnesses + 105 real-production mutants).
 X509_MUTANT_JOBS ?= 16
 verify-x509-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -3690,7 +3704,7 @@ COSE_CHECKED_LEAN_FILES := bench/verify/cose_checked/CoseCheckedExtracted.lean b
 # Verify lib/cose_checked Lean 4.36.0 proofs (zero-drift 107-root extraction + universal flags/alg-mask/meta-hygiene/fix61/Sign1-vs-Mac0 alg-confusion/unprot-alg-crit-forbid/float16-NaN/16MiB-cap/encoder-error-untouched theorems + concrete witnesses + 89/89 real-production mutants).
 COSE_MUTANT_JOBS ?= 16
 verify-cose-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -3712,7 +3726,7 @@ MULTIPART_CHECKED_LEAN_FILES := bench/verify/multipart_checked/MultipartCheckedE
 # Verify lib/multipart_checked Lean 4.36.0 proofs (zero-drift 110-root extraction + universal flags/RFC-2046-bchar/boundary-bounds/meta-hygiene/stale-table-clearing/filename-traversal/RFC-5987-ext-param/CTE-smuggling/obs-fold/strict-CRLF/64B-delim-LWS/bounded-body-scan/O(1)-encoder-dst-cap/encoder-error-untouched theorems + concrete witnesses + 96/96 real-production mutants).
 MULTIPART_MUTANT_JOBS ?= 16
 verify-multipart-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -3734,7 +3748,7 @@ SSH_CHECKED_LEAN_FILES := bench/verify/ssh_checked/SshCheckedExtracted.lean benc
 # Verify lib/ssh_checked Lean 4.36.0 proofs (zero-drift 103-root extraction + universal banner/packet/ETM-AEAD/Terrapin strict-KEX/KEXINIT none-downgrade/pubkey/sig/canonical-mpint/61-bit/error-unchanged theorems + concrete witnesses + 109/109 real-production mutants).
 SSH_MUTANT_JOBS ?= 16
 verify-ssh-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -3756,7 +3770,7 @@ ELF_CHECKED_LEAN_FILES := bench/verify/elf_checked/ElfCheckedExtracted.lean benc
 # Verify lib/elf_checked Lean 4.36.0 proofs (zero-drift 82-root extraction + universal u64 fixnum-61 safety/pow2/flags/W^X PT_LOAD & page-W^X & GNU_STACK & GNU_RELRO/pairwise-disjoint ascending PT_LOAD/PT_INTERP/PT_TLS/SHT/error-unchanged encoders theorems + 32-bit (hi, lo) limb kernel-image profile soundness (canonical high-half VA, no-wrap page spans, low PA, gABI p_offset/p_align and p_paddr/p_vaddr page-offset congruence, W^X, VA/PA page disjointness, file-backed PF_R|PF_X entry, 61-bit limb intermediates, boxed AVal root correspondence) + concrete witnesses + 45-image runtime kernel corpus + 196/196 real-production mutants).
 ELF_MUTANT_JOBS ?= 16
 verify-elf-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -3778,7 +3792,7 @@ PNG_CHECKED_LEAN_FILES := bench/verify/png_checked/PngCheckedExtracted.lean benc
 # Verify lib/png_checked Lean 4.36.0 proofs (zero-drift 53-root typed extraction, 0 AValModel + 19 universal theorems incl. exact 7-pass Adam7 spec + 1 concrete end-to-end 1x1 RGBA8 encoder->validator witness + 102 real-production mutants + 500,000 fuzz).
 PNG_MUTANT_JOBS ?= 16
 verify-png-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -3800,7 +3814,7 @@ TAR_CHECKED_LEAN_FILES := bench/verify/tar_checked/TarCheckedExtracted.lean benc
 # Verify lib/tar_checked Lean 4.36.0 proofs (zero-drift 94-root extraction + universal Windows-device-name/Tar-Slip CVE-2007-4559/symlink-escape/checksum/octal-base256/PAX-anti-smuggling-size-desync/index-reuse/invalid-cap-clear/flags/61-bit/encoder-untouched theorems + concrete witnesses + 154 real-production mutants + 500K fuzz).
 TAR_MUTANT_JOBS ?= 16
 verify-tar-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -3822,7 +3836,7 @@ ZIP_CHECKED_LEAN_FILES := bench/verify/zip_checked/ZipCheckedExtracted.lean benc
 # Verify lib/zip_checked Lean 4.36.0 proofs (zero-drift 85-root extraction + universal Windows-device-name/Zip-Slip CVE-2018-1002200/Janus CVE-2017-13156/ZIP64/extra-TLV-EOCD-tail-sig/overlapping-LFH/ratio-cap-zip-bomb/CRC32/flags/reused-meta/61-bit/encoder-untouched theorems + concrete witnesses + 161 real-production mutants + 500K fuzz).
 ZIP_MUTANT_JOBS ?= 16
 verify-zip-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -3844,7 +3858,7 @@ GZIP_CHECKED_LEAN_FILES := bench/verify/gzip_checked/GzipCheckedExtracted.lean b
 # Verify lib/gzip_checked Lean 4.36.0 proofs (zero-drift 59-root extraction, 0 AValModel in Proof + 20 universal theorems + 11 extracted *_spec + 4 concrete witnesses + 104 pairwise-distinct real-production mutants + 500,000 fuzz).
 GZIP_MUTANT_JOBS ?= 16
 verify-gzip-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -3866,7 +3880,7 @@ BMP_CHECKED_LEAN_FILES := bench/verify/bmp_checked/BmpCheckedExtracted.lean benc
 # Verify lib/bmp_checked Lean 4.36.0 proofs (zero-drift 50-root extraction, 0 AValModel in proof + 18 universal theorems + 6 extracted *_spec + 4 concrete witnesses + 100 real-production mutants + 500,000 fuzz).
 BMP_MUTANT_JOBS ?= 16
 verify-bmp-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -3888,7 +3902,7 @@ XZ_CHECKED_LEAN_FILES := bench/verify/xz_checked/XzCheckedExtracted.lean bench/v
 # Verify lib/xz_checked Lean 4.36.0 proofs (zero-drift 61-root extraction, 0 AValModel in proof + 19 universal theorems + 15 extracted *_spec + 4 concrete witnesses + 100 real-production mutants + 500,000 fuzz).
 XZ_MUTANT_JOBS ?= 16
 verify-xz-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -3909,7 +3923,7 @@ XAOA_CHECKED_LEAN_FILES := bench/verify/xaoa_checked_proof.lean
 
 # Verify tools/xao_linker/xa_xao_checked.aln Lean 4.36.0 proofs (zero-drift 30-root extraction + header/slot11-12/fspan/dspan/xis_use partition, exec-target, preserved-slot & strict half-open theorems, 0 sorry, 100% axiom audited).
 verify-xaoa-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -3931,7 +3945,7 @@ GIF_CHECKED_LEAN_FILES := bench/verify/gif_checked/GifCheckedExtracted.lean benc
 # Verify lib/gif_checked Lean 4.36.0 proofs (zero-drift 45-root extraction + universal GIF87a/GIF89a LSD/CVE-2021-40633/GCT/LCT/LZW/extension/subblock-storm/decompression-bomb/flags/meta-hygiene/encoder-untouched theorems + concrete witnesses + 100 real-production mutants + 500K fuzz).
 GIF_MUTANT_JOBS ?= 16
 verify-gif-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -3953,7 +3967,7 @@ WAV_CHECKED_LEAN_FILES := bench/verify/wav_checked/WavCheckedExtracted.lean benc
 # Verify lib/wav_checked Lean 4.36.0 proofs (zero-drift 41-root extraction + universal flags/meta-hygiene/RIFF-WAVE/chunk-framing/chunk-storm/fmt-data-order/bits-GUID/PCM-float-extensible/arithmetic-consistency/data-alignment-bomb/unknown-aux/error-hygiene/wav-valid/encoder-untouched theorems + 4 concrete witnesses + 100 real-production mutants + 500K fuzz).
 WAV_MUTANT_JOBS ?= 16
 verify-wav-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -3975,7 +3989,7 @@ WEBP_CHECKED_LEAN_FILES := bench/verify/webp_checked/WebpCheckedExtracted.lean b
 # Verify lib/webp_checked Lean 4.36.0 proofs (zero-drift 39-root extraction + universal flags/meta-hygiene/RIFF-WEBP/chunk-framing/chunk-storm/VP8/VP8L/simple-container/VP8X/policy/chunk-order/ANIM-ALPH/ANMF/bomb-caps/error-hygiene/webp-valid/encoder-untouched theorems + 4 concrete witnesses + 100 real-production mutants + 500K fuzz).
 WEBP_MUTANT_JOBS ?= 16
 verify-webp-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -3997,7 +4011,7 @@ ZSTD_CHECKED_LEAN_FILES := bench/verify/zstd_checked/ZstdCheckedExtracted.lean b
 # Verify lib/zstd_checked Lean 4.36.0 proofs (zero-drift 46-root extraction + universal flags/meta-hygiene/magic-skippable/FHD/window-size-bomb/FCS-overflow-cap/header-metadata/block-chain-truncation-max-blocks/finish-frame-checksum-trailing/skippable-policy/error-hygiene/zstd-valid/encoder-untouched theorems + 4 concrete witnesses + 100 real-production mutants + 500K fuzz).
 ZSTD_MUTANT_JOBS ?= 16
 verify-zstd-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -4019,7 +4033,7 @@ LZ4_CHECKED_LEAN_FILES := bench/verify/lz4_checked/Lz4CheckedExtracted.lean benc
 # Verify lib/lz4_checked Lean 4.36.0 proofs (zero-drift 60-root extraction + universal flags/meta-hygiene/header/xxHash32/block-framing/compressed-block/bomb-caps/skippable/content-checksum/error-hygiene/lz4-valid/encoder-untouched theorems + 4 concrete witnesses + 100 real-production mutants + 500K fuzz).
 LZ4_MUTANT_JOBS ?= 16
 verify-lz4-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -4041,7 +4055,7 @@ FLAC_CHECKED_LEAN_FILES := bench/verify/flac_checked/FlacCheckedExtracted.lean b
 # Verify lib/flac_checked Lean 4.36.0 proofs (zero-drift 52-root extraction + universal flags/meta-hygiene/magic/STREAMINFO/meta-chain/SEEKTABLE/VORBIS_COMMENT/PICTURE/CUESHEET/APPLICATION/UTF-8/frame-sync-CRC8/CRC16/error-hygiene/flac-valid/encoder-untouched theorems + 4 concrete witnesses + 101 real-production mutants + 500K fuzz).
 FLAC_MUTANT_JOBS ?= 16
 verify-flac-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -4063,7 +4077,7 @@ JPEG_CHECKED_LEAN_FILES := bench/verify/jpeg_checked/JpegCheckedExtracted.lean b
 # Verify lib/jpeg_checked Lean 4.36.0 proofs (zero-drift 73-root extraction + universal meta/flags/bounds/SOF/MCU/DQT/DHT-Kraft-EOBRUN/SOS-bitplane/mask/fill/encoder theorems + 12 concrete witnesses + 117 real-production mutants + 500K fuzz).
 JPEG_MUTANT_JOBS ?= 16
 verify-jpeg-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -4085,7 +4099,7 @@ BZIP2_CHECKED_LEAN_FILES := bench/verify/bzip2_checked/Bzip2CheckedExtracted.lea
 # Verify lib/bzip2_checked Lean 4.36.0 proofs (zero-drift 42-root extraction + universal flags/magic/CRC-32/meta-hygiene/header/empty-EOS/first-block-origPtr-Huffman-headroom/empty-encoder-roundtrip theorems + 5 concrete witnesses + 100 real-production mutants + 500K fuzz).
 BZIP2_MUTANT_JOBS ?= 16
 verify-bzip2-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -4107,7 +4121,7 @@ TTF_CHECKED_LEAN_FILES := bench/verify/ttf_checked/TtfCheckedExtracted.lean benc
 # Verify lib/ttf_checked Lean 4.36.0 proofs (zero-drift 68-root extraction + universal flags/meta-hygiene/SFNT-header/table-dir/strict-align-pad/overlap/core-tables/head/maxp-hhea-hmtx/loca-glyf/cmap-fmt0..14-budget-dedup/per-table+whole-font-checksums/trailing/error-hygiene/ttf-valid/encoder-untouched/binary-search theorems + 4 concrete witnesses + 100 real-production mutants + 500K fuzz).
 TTF_MUTANT_JOBS ?= 16
 verify-ttf-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -4129,7 +4143,7 @@ PE_CHECKED_LEAN_FILES := bench/verify/pe_checked/PeCheckedExtracted.lean bench/v
 # Verify lib/pe_checked Lean 4.36.0 proofs (zero-drift 57-root extraction + universal flags/magic/DOS/PE/COFF/Optional-Header/Section-Table/overlap/Data-Directory/W^X/NX+ASLR/overlay/min64-encoder-roundtrip theorems + 6 concrete witnesses + 100 real-production mutants + 500K fuzz).
 PE_MUTANT_JOBS ?= 16
 verify-pe-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -4151,7 +4165,7 @@ SNAPPY_CHECKED_LEAN_FILES := bench/verify/snappy_checked/SnappyCheckedExtracted.
 # Verify lib/snappy_checked Lean 4.36.0 proofs (zero-drift 47-root extraction + universal flags/magic/CRC-32C-mask/meta-hygiene/varint-u32/raw-lit-copy-bounds/raw-validate-guards/comp+uncomp-chunks/frame-dispatch/frame-validate-guards/frame-scan-bounds/encoder-size+untouched+roundtrip/err-msg theorems + 5 concrete witnesses + 100 real-production mutants + 500K fuzz).
 SNAPPY_MUTANT_JOBS ?= 16
 verify-snappy-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -4173,7 +4187,7 @@ MACHO_CHECKED_LEAN_FILES := bench/verify/macho_checked/MachoCheckedExtracted.lea
 # Verify lib/macho_checked Lean 4.36.0 proofs (zero-drift 60-root extraction + universal flags/magic/meta-hygiene/Fat/header/PIE/load-cmd/segment64/section64/W^X/monotonic-overlap/aux/dup-conflict/encoder theorems + 5 concrete witnesses + 100 real-production mutants + 500K property fuzz).
 MACHO_MUTANT_JOBS ?= 16
 verify-macho-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -4195,7 +4209,7 @@ SQLITE_CHECKED_LEAN_FILES := bench/verify/sqlite_checked/SqliteCheckedExtracted.
 # Verify lib/sqlite_checked Lean 4.36.0 proofs (zero-drift 45-root extraction + universal flags/page-size/magic/meta-hygiene/header/db-fields/Page-1-B-tree/freeblock-chain/bitmap-equiv/cell-pointer-non-overlap/empty-encoder-roundtrip theorems + concrete witnesses + 100 real-production mutants + 500K fuzz).
 SQLITE_MUTANT_JOBS ?= 16
 verify-sqlite-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -4217,7 +4231,7 @@ OGG_CHECKED_LEAN_FILES := bench/verify/ogg_checked/OggCheckedExtracted.lean benc
 # Verify lib/ogg_checked Lean 4.36.0 proofs (zero-drift 47-root extraction + universal flags/magic/CRC-32/framing/BOS/EOS/single-stream/seqno/lacing/granule/single-page-encoder-roundtrip theorems + 5 concrete witnesses + 100 real-production mutants + 500K fuzz).
 OGG_MUTANT_JOBS ?= 16
 verify-ogg-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -4239,7 +4253,7 @@ MP4_CHECKED_LEAN_FILES := bench/verify/mp4_checked/Mp4CheckedExtracted.lean benc
 # Verify lib/mp4_checked Lean 4.36.0 proofs (zero-drift 75-root typed extraction + universal flags/4CC/box-header/largesize/size0/uuid/ftyp/mvhd/tkhd/mdhd/hdlr/stbl/stsc/ctts/stz2/stco/co64/container-caps/faststart/isom-brand/min-encoder-payload-identity theorems + 5 concrete witnesses + 100 real-production mutants + 500K fuzz).
 MP4_MUTANT_JOBS ?= 16
 verify-mp4-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -4261,7 +4275,7 @@ PCAP_CHECKED_LEAN_FILES := bench/verify/pcap_checked/PcapCheckedExtracted.lean b
 # Verify lib/pcap_checked Lean 4.36.0 proofs (zero-drift 54-root --typed extraction + universal flags/magic/classic-2.4/PCAPNG-1.0/SHB/IDB/EPB/SPB/ISB/PB0x02/per-IDB-snaps/zero-pad4/TLV-options/monotonic-ts/classic-encoder-roundtrip theorems + 2 end-to-end witnesses + 100 real-production mutants + 500K fuzz).
 PCAP_MUTANT_JOBS ?= 16
 verify-pcap-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -4283,7 +4297,7 @@ NET_PKT_CHECKED_LEAN_FILES := bench/verify/net_pkt_checked/NetPktCheckedExtracte
 # Verify lib/net_pkt_checked Lean 4.36.0 proofs (zero-drift 51-root extraction + universal flags/meta/RFC-1071-checksum/Ethernet/VLAN/IPv4/IPv6/RH0/fragment/order/TCP/UDP/ICMP/NoNext/payload-bounds/encoder-roundtrip theorems + 3 concrete witnesses + 100 real-production mutants + 500K fuzz).
 NET_PKT_MUTANT_JOBS ?= 16
 verify-net-pkt-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -4303,7 +4317,7 @@ verify-net-pkt-checked: build/alien-compiler build/alien build/alien-lean build/
 PGWIRE_MUTANT_JOBS ?= 2
 PGWIRE_CHECKED_LEAN_FILES := bench/verify/pgwire_checked/PgwireCheckedExtracted.lean bench/verify/pgwire_checked/PgwireCheckedProof.lean
 verify-pgwire-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean}"; \
 	[ -x "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean)"; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo 'Lean 4.36.0 required' >&2; exit 1; }; \
@@ -4320,7 +4334,7 @@ RTP_RTCP_CHECKED_LEAN_FILES := bench/verify/rtp_rtcp_checked/RtpRtcpCheckedExtra
 # Verify lib/rtp_rtcp_checked Lean 4.36.0 proofs (zero-drift 50-root --typed extraction + 23 universal theorems covering flags/demux/RTP-v2/CSRC/RFC5761-mux/RFC8285-1B-2B-ext/padding/RTCP-compound-SR-RR-SDES-BYE-APP-FB-XR/RFC3550-s6.1/meta[4]-SSRC-guard/meta[6]/encoder-canary-payload-and-universal-roundtrip + 4 concrete witnesses incl. PT=96 roundtrip + 100 non-equivalent real-production mutants + 500K fuzz + 10K raw random sweep).
 RTP_RTCP_MUTANT_JOBS ?= 2
 verify-rtp-rtcp-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -4342,7 +4356,7 @@ BROTLI_CHECKED_LEAN_FILES := bench/verify/brotli_checked/BrotliCheckedExtracted.
 # Verify lib/brotli_checked Lean 4.36.0 proofs (zero-drift 43-root --typed extraction + universal flags/WBITS-10..24/reserved-0x11/MNIBBLES/MLEN/MSKIPLEN/zero-padding/max-blocks/max-uncompressed/compressed-header/uncompressed-encoder-header-and-canary theorems + concrete round-trip & error witnesses + 100 real-production mutants + 500K fuzz + 10K raw sweep).
 BROTLI_MUTANT_JOBS ?= 16
 verify-brotli-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -4366,7 +4380,7 @@ TIFF_CHECKED_LEAN_FILES := bench/verify/tiff_checked/TiffCheckedExtracted.lean b
 # 100 production mutants, 500K structured cases and 10K raw inputs.
 TIFF_MUTANT_JOBS ?= 2
 verify-tiff-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -4386,7 +4400,7 @@ verify-tiff-checked: build/alien-compiler build/alien build/alien-lean build/ali
 MQTT_CHECKED_LEAN_FILES := bench/verify/mqtt_checked/MqttCheckedExtracted.lean bench/verify/mqtt_checked/MqttCheckedProof.lean
 MQTT_MUTANT_JOBS ?= 2
 verify-mqtt-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -4418,7 +4432,7 @@ PARQUET_CHECKED_LEAN_FILES := bench/verify/parquet_checked/ParquetCheckedExtract
 # Recheck the committed Arrow files, extraction, proofs, 100 direct kills and 500K + 2.4K + 10K fuzz cases.
 PARQUET_MUTANT_JOBS ?= 2
 verify-parquet-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -4454,7 +4468,7 @@ EBML_CHECKED_LEAN_FILES := bench/verify/ebml_checked/EbmlCheckedExtracted.lean b
 # Verify lib/ebml_checked Lean 4.36.0 proofs (zero-drift extraction + universal VINT/header/Segment/Info/Tracks/TrackEntry/Cluster/BlockGroup/SimpleBlock-lacing/policy/single-track-encoder-size-canary-payload theorems + concrete encoder-to-validator round-trip, lacing, and anti-CVE witnesses + 100 real-production mutants + 500K structured + 10K raw + 10K prefix-seeded fuzz + host ffmpeg/ffprobe interop).
 EBML_MUTANT_JOBS ?= 2
 verify-ebml-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -4474,7 +4488,7 @@ verify-ebml-checked: build/alien-compiler build/alien build/alien-lean build/ali
 RESP_CHECKED_LEAN_FILES := bench/verify/resp_checked/RespCheckedExtracted.lean bench/verify/resp_checked/RespCheckedProof.lean
 RESP_MUTANT_JOBS ?= 2
 verify-resp-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-$$(command -v lean || true)}"; \
 	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-resp-checked requires Lean 4.36.0" >&2; exit 1; }; \
 	./bench/verify/check-lean-extraction.aln --suite resp-checked; \
@@ -4491,7 +4505,7 @@ PDF_CHECKED_LEAN_FILES := bench/verify/pdf_checked/PdfCheckedExtracted.lean benc
 # then require 100 direct proof failures and run 500,000 fuzz iterations.
 PDF_MUTANT_JOBS ?= 2
 verify-pdf-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -4515,7 +4529,7 @@ ARROW_IPC_CHECKED_LEAN_FILES := bench/verify/arrow_ipc_checked/ArrowIpcCheckedEx
 # Checked codec 53: 146 roots, 73 public / 177 total theorems, including 40 directly targeted proof statements.
 ARROW_IPC_MUTANT_JOBS ?= 2
 verify-arrow-ipc-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -4535,7 +4549,7 @@ verify-arrow-ipc-checked: build/alien-compiler build/alien build/alien-lean buil
 MYSQL_CHECKED_LEAN_FILES := bench/verify/mysql_checked/MysqlCheckedExtracted.lean bench/verify/mysql_checked/MysqlCheckedProof.lean
 MYSQL_MUTANT_JOBS ?= 2
 verify-mysql-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -4557,7 +4571,7 @@ TV_X86_LEAN_FILES := bench/verify/tv/x86/X64Syntax.lean bench/verify/tv/x86/X64D
 
 # Verify H1 clean-room Lean 4.36.0 x86-64 Tier-1 108-opcode codec, LA48 semantics, packed ELF64, concrete MIR proofs, and pinned-model differential harness (0 sorry, standard axioms only).
 verify-tv-x86: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$$(command -v lean || true)"; \
 	if [ -z "$$LEAN_BIN" ] || ! "$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)'; then \
 		if [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
@@ -4570,7 +4584,7 @@ verify-tv-x86: build/alien-compiler build/alien build/alien-run build/alien-ir-v
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/tv/x86/X64MutantsNeg.lean
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/tv/tv_x86_model_test.aln
+	@set -eu; PATH="$(TOOL_PATH)" ./tests/tv/tv_x86_model_test.aln
 
 # Run Wave 2A H1 x86-64 differential codec, unmodified real-ELF, runtime-premise, and 44-vector silicon parity tests.
 test-tv-x86: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
@@ -4582,7 +4596,7 @@ TV_VALIDATORS_LEAN_FILES := bench/verify/tv/TvCheckAlloc.lean bench/verify/tv/Tv
 
 # Verify H2 Lean 4.36.0 register allocation & CFG reshaping validator proofs (checkAllocMod_sound + 36/36 AM + checkReshapeMod_sound + 24/24 RM) and native validator suite.
 verify-tv-validators: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$$(command -v lean || true)"; \
 	if [ -z "$$LEAN_BIN" ] || ! "$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)'; then \
 		if [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
@@ -4605,7 +4619,7 @@ FSM_LEAN_FILES := bench/verify/fsm/AlienFSM/Spec.lean bench/verify/fsm/AlienFSM/
 # Verify AlienFSM Lean 4.36.0 formal proofs (15 headline theorems, 35 public / 44 total, 0 sorry, 0 custom axioms, 0 native_decide),
 # then test the gate that it shares with verify-train and verify-dw-gpu.
 verify-fsm: build/alien-compiler build/alien build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	for req in $(FSM_LEAN_FILES); do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
@@ -4621,7 +4635,7 @@ CORE_BIND_LEAN_FILES := bench/verify/db/DbProtocolGuardProofs.lean bench/verify/
 # Attack the fault gate of bench/verify/bound, then check these proofs, the freshness of their extractions and their
 # production faults.
 verify-core-bind: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib --lib-dir bench/verify --lib-dir bench/verify/bound tests/tooling/bound_gate_test.aln --jobs "$(VERIFY_JOBS)"; \
 	./bench/verify/bound/check-bound-callers.aln --self-test; \
@@ -4633,7 +4647,7 @@ verify-core-bind: build/alien-compiler build/alien build/alien-lean build/alien-
 
 # Verify AlienDB safety proofs (10 contract proofs + model proofs + live alien-lean extracted-code proofs).
 verify-db: build/alien-compiler build/alien build/alien-lean build/alien-verify build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	[ -f tests/db/verify_txns.aln ] || { echo "ERROR: missing tests/db/verify_txns.aln" >&2; exit 1; }; \
 	[ -f bench/verify/db/AlienDbSafety.lean ] || { echo "ERROR: missing bench/verify/db/AlienDbSafety.lean" >&2; exit 1; }; \
@@ -4653,7 +4667,7 @@ DB_MOBILE_LEAN_FILES := bench/verify/db_mobile/DbMobileExtracted.lean bench/veri
 # Verify AlienDB Mobile formal safety & convergence proofs (DbMobileExtracted + DbMobileExtractedProof + DbMobileProofs P1-P6,
 # extraction 0-drift + contract check, model prefix SHA-256 + constants pin, and live P1-P6 differential vectors).
 verify-db-mobile: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
 	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -4674,7 +4688,7 @@ MEDIA_LEAN_FILES := bench/verify/media/MediaExtracted.lean bench/verify/media/Me
 
 # Verify mobile media extracted Lean 4 proofs (bench/verify/media/MediaExtracted.lean + MediaProofs.lean, obligations P1-P3).
 verify-media: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	for req in $(MEDIA_LEAN_FILES) bench/verify/media/MediaContract.txt; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
@@ -4685,7 +4699,7 @@ verify-media: build/alien-compiler build/alien build/alien-lean build/alien-run
 # Verify AlienDW optimizer & storage proofs (bench/verify/dw/DwOptProofs.lean) and the zone-map pruning proofs over
 # lib/dw (DwZonePruneProofs.lean) with a fresh extraction and their production mutant gate.
 verify-dw: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	[ -f bench/verify/dw/DwOptProofs.lean ] || { echo "ERROR: missing bench/verify/dw/DwOptProofs.lean" >&2; exit 1; }; \
 	./bench/verify/run_verify.aln --verify-acr-file bench/verify/dw/DwOptProofs.lean; \
@@ -4697,7 +4711,7 @@ verify-dw: build/alien-compiler build/alien build/alien-lean build/alien-run
 # Verify AlienPic Wasm Playground safety proofs (bench/verify/playground/PlaygroundGuardProofs.lean) and the node and budget
 # guards proved over wh_guard.aln (WhGuardBudgetProofs.lean) with a fresh extraction and their production mutant gate.
 verify-playground: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	[ -f bench/verify/playground/PlaygroundGuardProofs.lean ] || { echo "ERROR: missing bench/verify/playground/PlaygroundGuardProofs.lean" >&2; exit 1; }; \
 	./bench/verify/run_verify.aln --verify-acr-file bench/verify/playground/PlaygroundGuardProofs.lean; \
@@ -4714,7 +4728,7 @@ TOUCH_KIT_LEAN_FILES := bench/verify/touch_kit/TouchKitExtracted.lean bench/veri
 # Verify the Init-only AlienTouch Kit extracted proofs (bench/verify/touch_kit/TouchKitExtractedProof.lean, 22 theorems over 18 kernel roots)
 # with the canonical proof gate, including fresh alien-lean extraction drift and clean-scope contract re-check. FAILS, exit 1, if lean is missing.
 verify-touch-kit: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	for req in $(TOUCH_KIT_LEAN_FILES) bench/verify/touch_kit/TouchKitExtractedContract.txt; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
@@ -4724,7 +4738,7 @@ verify-touch-kit: build/alien-compiler build/alien build/alien-lean build/alien-
 # Verify the Init-only AlienTouch proofs (lib/touch/verify_touch_theorems.lean + extracted bench/verify/touch/TouchExtractedProof.lean + verify-touch-kit)
 # with the canonical proof gate, including fresh alien-lean extraction drift and clean-scope contract re-check. FAILS, exit 1, if lean is missing.
 verify-touch: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	for req in lib/touch/verify_touch_theorems.lean $(TOUCH_LEAN_FILES) bench/verify/touch/TouchExtractedContract.txt; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
@@ -4736,13 +4750,13 @@ verify-touch: build/alien-compiler build/alien build/alien-lean build/alien-run
 # Verify the AlienBrowser security contracts (verify_sec.aln + verify_sec_v18.aln) and theorems (bench/verify/browser/verify_sec_theorems.lean).
 # FAILS, exit 1, if lean is missing.
 verify-browser: build/alien-compiler build/alien build/alien-verify build/alien-lean build/alien-run lib/browser/verify_sec.aln lib/browser/verify_sec_v18.aln bench/verify/browser/verify_sec_theorems.lean bench/verify/browser/verify_sec_manifest.sha256
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	./build/alien-run --lib-dir lib tests/browser/verify_browser_proofs.aln --require-lean
 
 # Verify the AlienBrowser rendering math proofs (production AST pins, byte-exact extraction, Lean compile with warnings as errors, axiom audit).
 verify-browser-render: build/alien-compiler build/alien build/alien-lean build/alien-run bench/verify/browser/BrowserRenderMathExtracted.lean bench/verify/browser/BrowserRenderMath.lean
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean}"; \
 	[ -x "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
 	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
@@ -4758,7 +4772,7 @@ GAME_LEAN_FILES := bench/verify/game/GameExtracted.lean bench/verify/game/GamePr
 # Verify AlienGames Lean 4 formal proofs (bench/verify/game/GameExtracted.lean + GameProofs.lean, G-P1..G-P18).
 # Fails closed if lean is missing, extraction is stale, or any theorem fails canonical run_verify.aln + GameContract.txt.
 verify-game: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	for req in $(GAME_LEAN_FILES) bench/verify/game/GameContract.txt; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
@@ -4775,7 +4789,7 @@ CONTRACTS_FRESH_SH = CD_TMP=$$(mktemp -d); trap 'rm -rf "$$CD_TMP"' EXIT; trap '
 # Verify the auto-extracted contract proofs: contracts_demo.lean must be a fresh extraction of contracts_demo.aln,
 # then the canonical proof gate audits every public theorem. FAILS, exit 1, if lean is missing.
 verify-contracts: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	$(CONTRACTS_FRESH_SH); \
 	./bench/verify/run_verify.aln --verify-acr-file bench/verify/contracts/contracts_demo.lean
@@ -4796,7 +4810,7 @@ VERIFY_DOMAIN_FILES := bench/verify/web/AlienWebSafety.lean bench/verify/web/Ali
 # Run every single-file domain proof gate concurrently (VERIFY_JOBS workers) after one run_verify pre-build and the
 # contracts_demo.lean freshness check. FAILS, exit 1, if lean is missing or any gate rejects its file.
 verify-domains: build/alien-compiler build/alien build/alien-verify build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN=""; \
 	if [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
@@ -4829,7 +4843,7 @@ OS_TYPED_EXTRACT_LEAN_FILES := bench/verify/os/typed_extract/OsRefKernelTypedExt
 # and the --typed extracted OsRefKernelTyped / OsSpecTyped / OsIpcCapTyped refinement proof suites in parallel.
 # FAILS, exit 1, if lean is missing from PATH.
 verify-os: build/alien-compiler build/alien build/alien-lean build/alien-verify build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib tests/run_os_formal_test.aln --require-lean; \
 	build/alien-run --lib-dir lib bench/verify/os/typed_extract/run_os_typed_verify.aln --only os --jobs "$(VERIFY_JOBS)"
@@ -4839,7 +4853,7 @@ verify-os: build/alien-compiler build/alien build/alien-lean build/alien-verify 
 # 0-drift re-extraction from canonical lib/os/*.aln + os_spec_extract.aln; pinned Lean 4.36.0;
 # Init-only lean -DwarningAsError=true; 100% #print axioms audited + negative fail-closed self-tests).
 verify-os-typed-extract: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	for req in $(OS_TYPED_EXTRACT_LEAN_FILES); do [ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; done; \
 	build/alien-run --lib-dir lib bench/verify/os/typed_extract/run_os_typed_verify.aln --only all --self-test --jobs "$(VERIFY_JOBS)"
@@ -4848,7 +4862,7 @@ verify-os-typed-extract: build/alien-compiler build/alien build/alien-lean build
 # bench/verify/os/extract/ (0-drift re-extraction, static anti-cheating scan, Init-only lean -DwarningAsError=true,
 # 100% #print axioms audited). FAILS, exit 1, if lean is missing from PATH.
 verify-os-extract: build/alien-compiler build/alien build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib tests/run_os_extract_lean_test.aln --require-lean
 
@@ -4856,7 +4870,7 @@ verify-os-extract: build/alien-compiler build/alien build/alien-run
 # linear moved-page IPC, D4a 8/16-bit VirtIO/IOAPIC ring bounds) in bench/verify/os/extract/ (0-drift re-extraction,
 # tail & mid-file mutation rejection, Init-only lean -DwarningAsError=true, 45/45 #print axioms audited).
 verify-os-unified-extract: build/alien-compiler build/alien build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib tests/os/run_os_unified_extract_test.aln --require-lean
 
@@ -4865,7 +4879,7 @@ verify-os-unified-extract: build/alien-compiler build/alien build/alien-run
 # Init-only import scan, lean --tstack=8192 -DwarningAsError=true, 100% #print axioms audited).
 # FAILS, exit 1, if lean is missing from PATH.
 verify-alien-s-extract: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	./bench/verify/run_verify.aln --alien-s-extract
 
@@ -4873,7 +4887,7 @@ verify-alien-s-extract: build/alien-compiler build/alien build/alien-lean build/
 # (crypto, audio_rt, media_mobile, ml, alien_s): manifest & switch-token audit, 57 planted-fault
 # negative self-tests + 16 positive/skip controls, live multi-tier HW-vs-portable A/B parity, and Lean 4 DualBodyLeafContract.
 verify-hw-leaves: build/alien-compiler build/alien build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	./tools/scripts/verify_hw_leaves.aln --full --with-lean
 
@@ -4881,7 +4895,7 @@ verify-hw-leaves: build/alien-compiler build/alien build/alien-run
 # bench/verify/os/OsCapstoneBridge.lean (0-drift extraction, canonical scan, static audit,
 # Init-only lean -DwarningAsError=true < 30 s, 24/24 #print axioms audited).
 verify-os-capstone: build/alien-compiler build/alien build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib tests/os/run_os_capstone_verify_test.aln --require-lean
 
@@ -4947,7 +4961,7 @@ bench-alienfs: build/alien-compiler build/alien build/alien-run build/alien-ir-v
 	build/alien-run --lib-dir lib bench/alien_os/alienfs_bench.aln
 
 verify-alienfs: build/alien-compiler build/alien build/alien-lean build/alien-run build/alien-ir-verify
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib tests/os/fs/run_os_access_test.aln --require-lean; \
 	build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file bench/verify/os/OsFsFlashJournalSafety.lean; \
@@ -4996,7 +5010,7 @@ verify-alienvault: build/alien-compiler build/alien build/alien-lean build/alien
 	build/alien-run --lib-dir lib bench/alien_os/alienvault_bench.aln --check
 
 verify-os-whole-access: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	[ -f bench/verify/whole_v2/OsWholeSystemSafetyV2.lean ] || { echo "ERROR: missing bench/verify/whole_v2/OsWholeSystemSafetyV2.lean" >&2; exit 1; }; \
 	[ -f bench/verify/whole_v3/OsWholeSystemSafetyV3.lean ] || { echo "ERROR: missing bench/verify/whole_v3/OsWholeSystemSafetyV3.lean" >&2; exit 1; }; \
@@ -5049,7 +5063,7 @@ else
 BPK_MODULARITY_BASE_ARGS :=
 endif
 verify-alienboot: build/alien-compiler build/alien build/alien-lean build/alien-run build/alien-ir-verify build/alien-pkg
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib tests/os/run_os_boot_access_test.aln --require-lean; \
 	build/alien-run --lib-dir lib --lib-dir tests/os tests/os/boot/run_os_boot_sm_test.aln --require-lean; \
@@ -5090,7 +5104,7 @@ bench-alienboot: build/alien-compiler build/alien build/alien-run build/alien-ir
 # 100% #print axioms, 11 negative mutation tests, plus runtime parity of all 28 roots and Root 1 parity with
 # AlienFS os-acc-chain-alive). FAILS, exit 1, if lean is missing from PATH.
 verify-alienhal: build/alien-compiler build/alien build/alien-lean build/alien-run build/alien-ir-verify
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib tests/os/run_os_dev_access_test.aln --require-lean; \
 	build/alien-run --lib-dir lib --lib-dir tests/os tests/os/hal/run_alienhal_platform_test.aln; \
@@ -5109,7 +5123,7 @@ verify-alienhal: build/alien-compiler build/alien build/alien-lean build/alien-r
 # protocol state machines, and Section 5/8 compositor & media state machines: runtime witnesses, AOSD1 golden vector,
 # and Lean 4 gates over OsUiAccess* + AlienOsDesktopCert + OsUiHwSm* + OsUiProtoSm* + OsUiMediaSm* + OsUiCompositor*.
 verify-os-ui: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib tests/run_os_ui_access_test.aln --require-lean; \
 	build/alien-run --lib-dir lib --lib-dir tests/os tests/os/desktop/run_os_ui_hw_sm_test.aln --require-lean; \
@@ -5173,7 +5187,7 @@ test-os-wasm: build/alien-compiler build/alien build/alien-run
 # mutation tests, constant-time lib/crypto_wl.aln --ct-check-all, plus the runtime kernel, URL, AOSN1, ABI, L2/L3/UDP,
 # DNS, NetBroker core, pipeline, FLOW, HTTP/1.1, host TLS/TCP, T2 host-loop, and modularity checks). FAILS, exit 1, if lean is missing.
 verify-aliennet: build/alien-compiler build/alien build/alien-lean build/alien-run build/alien-ir-verify
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-ir-verify --lib-dir lib --file lib/crypto_wl.aln --ct-check-all; \
 	build/alien-ir-verify --lib-dir lib --arch aarch64 --file lib/crypto_wl.aln --ct-check-all; \
@@ -5359,7 +5373,7 @@ verify-interlock: build/alien-compiler build/alien build/alien-run build/alien-l
 	bench/verify/interlock/EmbeddedKitNativeBridges.lean bench/verify/AlienTypedPrelude.lean \
 	bench/verify/interlock/DspSignalExtracted.lean bench/verify/interlock/InterlockExtracted.lean \
 	bench/verify/interlock/Crc8FrameExtracted.lean bench/verify/interlock/PowerBudgetExtracted.lean
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib tests/os/run_interlock_verify_test.aln --require-lean; \
 	build/alien-run --lib-dir lib --lib-dir bench/verify --lib-dir tests/alien_s bench/verify/interlock/test-interlock-mutants.aln --require-lean --jobs $(MUTANT_JOBS)
@@ -5377,12 +5391,12 @@ crypto-extract: build/alien-compiler build/alien build/alien-lean build/alien-ru
 # hand-edited byte fails), dependencies built into an isolated LEAN_PATH, then `lean -DwarningAsError=true` with
 # every public theorem axiom-audited. FAILS, exit 1, if lean is missing.
 verify-crypto-lean: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/crypto/run_verify_crypto.aln --lean-only
+	@set -eu; PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/crypto/run_verify_crypto.aln --lean-only
 
 # Re-extract disposable production faults and check both the original proof and a concrete refutation.
 .PHONY: verify-crypto-mutants
 verify-crypto-mutants: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir bench/verify bench/verify/crypto/test-crypto-mutants.aln
+	@set -eu; PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir bench/verify bench/verify/crypto/test-crypto-mutants.aln
 
 # Canonical full cryptography CI gate (pure Alien driver tests/crypto/run_verify_crypto.aln):
 #   1. All 34 bench/verify/crypto/*.lean files + 2 shared preludes via `run_verify.aln --verify-acr-file` (0 sorry, 100% `#print axioms`)
@@ -5404,7 +5418,7 @@ verify-crypto-mutants: build/alien-compiler build/alien build/alien-lean build/a
 #   8. Repository crypto footgun audit, strict pure imports, and Web Live import-size budget.
 # Set VERIFY_CRYPTO_STRICT=1 to fail on any [SKIP].
 verify-crypto: build/alien-compiler build/alien build/alien-lean build/alien-run build/alien-ir-verify
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/crypto/run_verify_crypto.aln
+	@set -eu; PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/crypto/run_verify_crypto.aln
 
 # Run the opt-in ACR AArch64 compilation & QEMU verification suite
 # QEMU_AARCH64=<path> overrides the qemu-aarch64 lookup (default: /usr/bin, /bin, /usr/local/bin, then PATH).
@@ -5720,7 +5734,7 @@ sync-doc-links: build/alien-compiler build/alien build/alien-run
 # compiles it silently). FAILS, exit 1, if lean is missing, like verify-acr: the proofs are the point of this target.
 verify-ml: build/alien-compiler build/alien build/alien-run build/alien-lean
 	@build/alien-run --lib-dir lib bench/verify/ml/check-quant-extraction.aln --check
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	if [ -n "$(LEAN)" ]; then \
 		[ -x "$(LEAN)" ] || { echo "ERROR: LEAN=$(LEAN) is not executable" >&2; exit 1; }; \
 		set -- --lean "$(LEAN)"; \
@@ -5752,7 +5766,7 @@ verify-ml: build/alien-compiler build/alien build/alien-run build/alien-lean
 	build/alien-run --lib-dir lib bench/verify/ml/check_dlrm_launch_mutants.aln "$$@"; \
 	build/alien-run --lib-dir lib bench/verify/ml/check_flash_attn_launch_mutants.aln "$$@"; \
 	build/alien-run --lib-dir lib tests/ml/gpu/pure_aln_gpu_bridge_test.aln --require-lean "$$@"
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN=$(LEAN) build/alien-run --lib-dir lib tests/ml/pure_aln_gpu_sm90a_bridge_test.aln --require-lean
 
 # Run Lean 4 formal verifiability benchmark (FAILS, exit 1, if lean is missing: the proof stages are the point of this target; pure Alien harness, zero python3)
@@ -5767,7 +5781,7 @@ TRAIN_CORE_LEAN_FILES := bench/verify/train_core/TrainPlannerExtracted.lean \
 # Check the training design theorems, then fresh planner extraction and host codec exactness.
 verify-train: build/alien-compiler build/alien build/alien-run build/alien-ir-verify build/alien-lean \
               $(TRAIN_CORE_LEAN_FILES)
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib --build-only bench/verify/run_verify.aln >/dev/null; \
 	for f in bench/verify/train/TrainArenaProofs.lean bench/verify/train/TrainLoraGrpoProofs.lean bench/verify/train/diff_planner_check.lean; do \
@@ -5779,7 +5793,7 @@ verify-train: build/alien-compiler build/alien build/alien-run build/alien-ir-ve
 # Verify AlienVLM Init-only Lean 4 arena, geometry/bijection/M-RoPE/allocator proofs,
 # and live 3-way Lean <-> Pure-Alien <-> C11 conformance bridge (zero .sh scripts).
 verify-vlm: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib --build-only bench/verify/run_verify.aln >/dev/null; \
 	for f in bench/verify/vlm/VlmArenaProofs.lean bench/verify/vlm/VlmGeometryProofs.lean bench/verify/vlm/diff_planner_check.lean; do \
@@ -5816,7 +5830,7 @@ verify-vlm: build/alien-compiler build/alien build/alien-run build/alien-ir-veri
 
 # Verify AlienDW-GPU Init-only Lean 4 proofs, 3-way C11/Alien/Lean planner parity, and FFI ABI check.
 verify-dw-gpu: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	for f in bench/verify/dw_gpu/DwArenaProofs.lean bench/verify/dw_gpu/DwRelSemanticsProofs.lean bench/verify/dw_gpu/DwRadixBoundsProofs.lean bench/verify/dw_gpu/DwHashJoinProofs.lean bench/verify/dw_gpu/DwPqQuantProofs.lean bench/verify/dw_gpu/diff_planner_check.lean; do \
 	  test -f "$$f"; \
 	done; \
@@ -5824,7 +5838,7 @@ verify-dw-gpu: build/alien-compiler build/alien build/alien-run build/alien-ir-v
 
 # Verify shared typed Lean 4 support library (AlienTypedPrelude.lean) and proof-only tactic pack (AlienSimp.lean).
 verify-typed-support: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file bench/verify/AlienTypedPrelude.lean; \
 	build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file bench/verify/AlienSimp.lean; \
 	build/alien-run --lib-dir lib tests/lean_typed/prelude_simp_test.aln
@@ -5833,7 +5847,7 @@ TYPED_PILOT_LEAN_FILES := bench/verify/typed_pilot/F32MathTypedExtracted.lean be
 
 # Verify Wave 3 --typed extraction pilot suites (zero-drift extraction, top-level M parity, Lean 4.36.0 proofs, and clean-scope _ParityCheck).
 verify-typed-pilot: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	@set -eu; PATH="$(TOOL_PATH)"; \
 	for req in $(TYPED_PILOT_LEAN_FILES); do [ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; done; \
 	build/alien-run --lib-dir lib bench/verify/typed_pilot/check-typed-pilot-extraction.aln --check; \
 	build/alien-run --lib-dir lib bench/verify/typed_pilot/check-typed-pilot-parity.aln --verify-all --jobs "$(VERIFY_JOBS)"
@@ -6028,7 +6042,7 @@ clean-cache:
 	cur=$$(pwd -P) || exit 1; home=; tmpdir=; \
 	if [ -n "$${HOME:-}" ] && [ -d "$$HOME" ]; then home=$$(CDPATH= cd -P -- "$$HOME" && pwd -P) || exit 1; fi; \
 	if [ -n "$${TMPDIR:-}" ] && [ -d "$$TMPDIR" ]; then tmpdir=$$(CDPATH= cd -P -- "$$TMPDIR" && pwd -P) || exit 1; fi; \
-	for raw in "$$macros" "$$runs" "$(BUILD_CACHE_DIR)" "$(XAO_CACHE_DIR)" "$$DERIVED_CACHE_DIR"; do \
+	for raw in "$$macros" "$$runs" "$${BUILD_CACHE_DIR-.build_cache}" "$${XAO_CACHE_DIR-$$HOME/.cache/alien-xao}" "$$DERIVED_CACHE_DIR"; do \
 		[ -n "$$raw" ] || continue; \
 		while [ "$$raw" != "/" ] && [ "$$raw" != "$${raw%/}" ]; do raw="$${raw%/}"; done; \
 		if [ -L "$$raw" ]; then echo "[clean-cache] refusing '$$raw': it is a symlink, not a plain directory" >&2; continue; fi; \

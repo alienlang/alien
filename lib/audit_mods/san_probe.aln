@@ -177,10 +177,17 @@
       (string-join (reverse acc) "")
       (flags-key-loop t0 (fx+ i 1) n (cons (if (key-char-ok-p (at t0 i)) (sub t0 i (fx+ i 1)) "_") acc))))
 
-  ;; True when /bin/sh confirms dir is a real directory (not a symlink) owned by euid with mode exactly 0700.
+  ;; Validate the private cache directory and clear inherited setgid from a user-owned mode-2700 directory.
   (def- private-dir-p ((dir str) (euid str)) -> bool !exec
     (fx= 0 (car (sys-exec (list "/bin/sh" "-c"
-                                "PATH=/usr/bin:/bin; [ -d \"$1\" ] && [ ! -L \"$1\" ] && [ \"$(stat -c '%u:%a' -- \"$1\")\" = \"$2:700\" ]"
+                                (cat "set -eu; PATH=/usr/bin:/bin; "
+                                     "[ -d \"$1\" ] && [ ! -L \"$1\" ] || exit 1; "
+                                     "case $(stat -c '%u:%a' -- \"$1\") in \"$2:700\") exit 0;; \"$2:2700\") ;; *) exit 1;; esac; "
+                                     "cd -P -- \"$1\"; "
+                                     "[ \"$1\" -ef . ] && [ ! -L \"$1\" ] || exit 1; "
+                                     "case $(stat -c '%u:%a' -- .) in \"$2:700\") ;; "
+                                     "\"$2:2700\") chmod -- u=rwx,go=,a-st .;; *) exit 1;; esac; "
+                                     "[ ! -L \"$1\" ] && [ \"$1\" -ef . ] && [ \"$(stat -c '%u:%a' -- .)\" = \"$2:700\" ]")
                                 "_" dir euid)
                           ""))))
 
@@ -195,7 +202,7 @@
                (euid (sub pk 0 slash))
                (base (if (and (fx> (len tmp) 0) (fx= (at tmp 0) 47)) tmp "/tmp"))
                (dir (sh/path-join base (cat "alien-san-" euid)))
-               (_mk (if (null (sys-lstat dir)) (sys-exec (list "mkdir" "-m" "700" "--" dir) "") nil)))
+               (_mk (if (null (sys-lstat dir)) (sys-exec (list "mkdir" "-m" "u=rwx,go=,a-st" "--" dir) "") nil)))
           (if (private-dir-p dir euid)
             (sh/path-join dir (cat "san-" (sub pk (fx+ slash 1) (len pk)) "-" key))
             nil)))))

@@ -894,8 +894,7 @@
       (let ((st (xac-try-lstat out)))
         (if (and (not (null st)) (fx= (fxand (nth 2 st) 4095) 448))
           (cons t out)
-          (let* ((ch0 (sys-exec (list "chmod" "--" "00700" out) ""))
-                 (ch (if (fx= (nth 0 ch0) 0) ch0 (sys-exec (list "chmod" "--" "0700" out) ""))))
+          (let ((ch (sys-exec (list "chmod" "--" "u=rwx,go=,a-st" out) "")))
             (if (fx= (nth 0 ch) 0)
               (cons t out)
               (progn

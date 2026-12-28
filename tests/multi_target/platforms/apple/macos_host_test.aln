@@ -681,15 +681,17 @@
        "reject derived_fetch \"$$e\" \"$$d/out\" \"$$d/.tmp.XXXXXX\"; "
        "cmp -s \"$$d/bin\" \"$$d/src\"; cmp -s \"$$d/out\" \"$$d/src\"\n"))
 
-;; Run Make's BSD probe and explicitly propagate a failing check before the scratch directory is removed.
-(def mh-cache-shell () -> str
+;; Expand or execute the same BSD cache recipes against the live Makefile.
+(def mh-cache-shell ((syntax-only bool)) -> str
   (cat "set -eu; d=$(mktemp -d /tmp/mh-cache.XXXXXX); trap 'rm -rf -- \"$d\"' EXIT; "
        "export MH_CACHE_DIR=$d; unset ALIEN_NO_DERIVED_CACHE ALIEN_SCRIPT_NO_CACHE; "
        "cat > \"$d/probe.mk\" <<'EOF'\n" (mh-cache-makefile) "EOF\n"
        "probe() { make --no-print-directory -f Makefile -f \"$d/probe.mk\" HOST_OS=Darwin HOST_ARCH=arm64 DARWIN_CC=/usr/bin/true NO_CACHE=0 \"$@\"; }; "
-       "probe mh-cache-probe; key=$(probe mh-cache-key); [ ${#key} = 64 ]; "
-       "other_link=$(probe mh-cache-key DARWIN_LINK='cc -different-link'); [ \"$key\" != \"$other_link\" ]; "
-       "other_compile=$(probe mh-cache-key DARWIN_OBJ_CLI='--different-compile'); [ \"$key\" != \"$other_compile\" ]"))
+       (if syntax-only
+         "probe -n mh-cache-probe mh-cache-key > \"$d/expanded.sh\"; /bin/sh -n \"$d/expanded.sh\""
+         (cat "probe mh-cache-probe; key=$(probe mh-cache-key); [ ${#key} = 64 ]; "
+              "other_link=$(probe mh-cache-key DARWIN_LINK='cc -different-link'); [ \"$key\" != \"$other_link\" ]; "
+              "other_compile=$(probe mh-cache-key DARWIN_OBJ_CLI='--different-compile'); [ \"$key\" != \"$other_compile\" ]"))))
 
 ;; Verify a warm run preserves the exact cached binary and emits no GNU stat diagnostics under BSD.
 (def mh-warm-shell () -> str
@@ -843,7 +845,7 @@
                               (tally3-skip-reason st4 "BSD Make cache" "make not found")
                               (mh-cache-result st4 "BSD Make cache: SHA-256, modes, symlink refusal and build flags"
                                 (mh-emu-run (append (list bw "--unshare-user" "--uid" "0" "--gid" "0") (cdr argv))
-                                  (mh-cache-shell)))))
+                                  (mh-cache-shell nil)))))
                   (st-xao (mh-cache-result st-cache "BSD XAO: cold/warm ELF, cache/key guards, private-group checks and CLI flags"
                             (mh-emu-run (append (list bw "--unshare-user" "--uid" "0" "--gid" "0") (cdr argv))
                               (cat "set -eu; ! command -v getent; chmod 1777 /private/tmp; export MH_EMULATED_BSD=1; " (mh-xao-shell)))))
@@ -899,7 +901,7 @@
       (if (null (sh/which "make"))
         (tally3-skip-reason st5 "BSD Make cache" "make not found")
         (mh-cache-result st5 "BSD Make cache: SHA-256, modes, symlink refusal and build flags"
-          (exec-argv (list "/bin/sh" "-c" (mh-cache-shell))))))))
+          (exec-argv (list "/bin/sh" "-c" (mh-cache-shell nil))))))))
 
 ;; Runs the checks of test-darwin-full with stand-ins, in the empty directory $1 beside links to the checkout $2. The check
 ;; whose arguments contain FAIL exits 7. The one that contains HANG writes a line and hangs with a child process.
@@ -1054,9 +1056,13 @@
                     (mh-lane-shell) (mh-lane-want)))
              (s2 (mh-stage0 tmp (mh-dispatch tmp s1 macos)))
              (s2b (mh-entropy tmp (mh-prelude-check s2)))
+             (s2c (if (null (sh/which "make"))
+                    (tally3-skip-reason s2b "BSD Make cache recipe syntax" "make not found")
+                    (mh-cache-result s2b "BSD Make cache recipe expansions pass sh -n"
+                      (exec-argv (list "/bin/sh" "-c" (mh-cache-shell t))))))
              (s3 (if macos
-                   (mh-macos-live tmp (mh-macos tmp s2b))
-                   (mh-emu tmp (tally3-skip-reason s2b "native macOS toolchain (Mach-O compiler, --bin, --acr --bin, live runs)"
+                   (mh-macos-live tmp (mh-macos tmp s2c))
+                   (mh-emu tmp (tally3-skip-reason s2c "native macOS toolchain (Mach-O compiler, --bin, --acr --bin, live runs)"
                                  "not a macOS Apple Silicon host"))))
              (st (if (and (not macos) (not (null (member "--heavy" (sys-argv))))) (mh-heavy tmp s3) s3)))
         (sh/rm-rf tmp)

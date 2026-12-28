@@ -691,7 +691,7 @@
            (cb (xat-path-join root "cache_b"))
            (ma (xat-path-join pa "m"))
            (mb (xat-path-join pb "m"))
-           (mk (sys-exec (list "/bin/sh" "-c" "set -e; umask 077; mkdir -p -m 700 \"$1/keys\" \"$1/a\" \"$1/b\"; chmod 700 \"$1/keys\"" "_" root) ""))
+           (mk (sys-exec (list "/bin/sh" "-c" "set -e; umask 077; mkdir -p -m u=rwx,go=,a-st \"$1/keys\" \"$1/a\" \"$1/b\"" "_" root) ""))
            (sa (xat-put-file pa "sec_pz.aln" "(defun xa-cli-main () 7)\n"))
            (sb (xat-put-file pb "sec_pz.aln" "(defun xa-cli-main () 99)\n")))
       (write-file ma (cat sa "\n"))
@@ -710,7 +710,7 @@
                 (let ((sw3 (sys-exec (list "/bin/sh" "-c" "set -e; for f in \"$1\"/_runtime_*.xao2 \"$1\"/_sigs_v6.bin; do echo junk >> \"$f\"; done" "_" ca) "")))
                   (or
                     (xat-sec-ax-run linker comp td k1 ma ca (xat-path-join root "e5") 7 "SecAuth tampered runtime+sigs")
-                    (let* ((ln (sys-exec (list "/bin/sh" "-c" "set -e; mkdir -m 700 \"$1/cache_c\"; printf evil > \"$1/outside\"; ln -s ../outside \"$1/cache_c/sec_pz_0.xao2\"" "_" root) ""))
+                    (let* ((ln (sys-exec (list "/bin/sh" "-c" "set -e; mkdir -m u=rwx,go=,a-st \"$1/cache_c\"; printf evil > \"$1/outside\"; ln -s ../outside \"$1/cache_c/sec_pz_0.xao2\"" "_" root) ""))
                            (r (xat-sec-ax-build linker comp td k1 ma (xat-path-join root "cache_c") (xat-path-join root "e6"))))
                       (if (fx= (car r) 0)
                         "SecAuth symlinked cache entry was accepted"

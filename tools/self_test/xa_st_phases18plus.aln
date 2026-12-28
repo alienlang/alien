@@ -1721,10 +1721,16 @@
     (:ok (cli "--compiler" comp "-O2" "--lib-dir" libd "--file" lib-lp16 "--run" "test-lib16")
      ("(t 42 3.5 \"hi\" 20 150 \"stop\" 10 42 t 19 21 25 8 123 7 9)")
      "Phase21 lib/macros.aln newtype/let-result/let-some/do-with -O2")
-    (if (equal (xat-which "qemu-aarch64") "")
-      (xat-skip "qemu-aarch64" "Phase21 lib/macros.aln aarch64" td)
-      (xat-expect-ok-tokens (list cli "--compiler" comp "--target" "aarch64-linux" "--lib-dir" libd "--file" lib-lp16 "--run" "test-lib16")
-        (list "(t 42 3.5 \"hi\" 20 150 \"stop\" 10 42 t 19 21 25 8 123 7 9)") "Phase21 lib/macros.aln newtype/let-result/let-some/do-with aarch64"))
+    (let ((qemu (xat-which "qemu-aarch64"))
+          (bin (xat-path-join td "p21-lib-macros-a64")))
+      (if (equal qemu "")
+        (xat-skip "qemu-aarch64" "Phase21 lib/macros.aln aarch64" td)
+        (or (xat-expect-ok-tokens
+              (list cli "--compiler" comp "--target" "aarch64-linux" "--lib-dir" libd "--file" lib-lp16 "--bin" bin)
+              (list "Built ") "Phase21 lib/macros.aln aarch64 build")
+            (xat-rg-expect-line (xat-rg-timeout "120" (list qemu bin "--call" "test-lib16"))
+              "(t 42 3.5 \"hi\" 20 150 \"stop\" 10 42 t 19 21 25 8 123 7 9)"
+              "Phase21 lib/macros.aln newtype/let-result/let-some/do-with aarch64"))))
     (:fail (cli "--compiler" comp "--lib-dir" libd "--file" lib-bad3 "--run" "main")
      ("Type error") "Phase21 newtype rejects raw i64 for nominal wrapper")
     (:fail (cli "--compiler" comp "--lib-dir" libd "--file" lib-bad4 "--run" "main")
@@ -1769,7 +1775,7 @@
          (xelf (xat-path-join xdir "out_elf"))
          (xdm (xat-path-join xdir "dup.manifest"))
          (xelf-d (xat-path-join xdir "dup_elf"))
-         (_mk (sys-exec (list "/bin/sh" "-c" "mkdir -p \"$1\" \"$2\" && chmod 700 \"$1\" \"$2\"" "_" xdir xcache) ""))
+         (_mk (sys-exec (list "/bin/sh" "-c" "mkdir -p \"$1\" \"$2\" && chmod -- u=rwx,go=,a-st \"$1\" \"$2\"" "_" xdir xcache) ""))
          (lib-lp (xat-put-file td "p21_lib_macros.aln"
                     (cat
                       "(import macros)\n"
@@ -1883,7 +1889,7 @@
          (cb-elf (xat-path-join adir "cb_elf"))
          (pm-man (xat-path-join adir "pm.manifest"))
          (pm-elf (xat-path-join adir "pm_elf"))
-         (_mk (sys-exec (list "/bin/sh" "-c" "mkdir -p \"$1\" \"$2\" && chmod 700 \"$1\" \"$2\"" "_" adir acache) ""))
+         (_mk (sys-exec (list "/bin/sh" "-c" "mkdir -p \"$1\" \"$2\" && chmod -- u=rwx,go=,a-st \"$1\" \"$2\"" "_" adir acache) ""))
          (lc1 (xat-put-file td "p21_lc1.aln"
                  (cat "(defmacro my-mac (x) `(let ((tmp# 99)) ,x))\n"
                       "(def test () (let ((__mg_999999999999999_a 0) (__mg_1000000000000000_tmp 42)) (my-mac __mg_1000000000000000_tmp)))\n")))
@@ -1997,7 +2003,7 @@
          (mh-e2 (xat-path-join d2 "mh2_elf"))
          (pmh-m (xat-path-join d2 "pmh.manifest"))
          (pmh-e (xat-path-join d2 "pmh_elf"))
-         (_mk (sys-exec (list "/bin/sh" "-c" "mkdir -p \"$1\" \"$2\" && chmod 700 \"$1\" \"$2\"" "_" d2 c2) ""))
+         (_mk (sys-exec (list "/bin/sh" "-c" "mkdir -p \"$1\" \"$2\" && chmod -- u=rwx,go=,a-st \"$1\" \"$2\"" "_" d2 c2) ""))
          (f-badc (xat-put-file d2 "bad_contract.aln"
                     (cat "(def- bad ((x i64)) -> i64 (requires (and (>= x 0) (<= x 100))) (ensures (> result x)) (- x 1))\n"
                          "(defmacro m () (bad 5))\n"

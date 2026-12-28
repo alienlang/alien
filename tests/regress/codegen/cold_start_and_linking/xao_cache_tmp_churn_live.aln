@@ -126,7 +126,7 @@
 ;; Cold link, pad the cache past 200 entries, run warm and refused links under churn, stop it,
 ;; then pin the fast path and the reap age.
 (def- xk-body ((d str)) -> i64 (!fs !exec)
-  (xk-sh d "mkdir -m 700 \"$1/key\" \"$1/cache\"")
+  (xk-sh d "mkdir -m u=rwx,go=,a-st \"$1/key\" \"$1/cache\"")
   (bytes-write-file "0123456789abcdef0123456789abcdef" (cat d "/key/k") 384)
   (write-file (cat d "/main.aln") "(def main () -> i64 15)\n")
   (write-file (cat d "/list") (cat d "/main.aln\n"))
@@ -174,7 +174,7 @@
 ;; Scope cache, key and outputs to a private scratch directory under $TMPDIR (else /tmp),
 ;; removed on success and failure.
 (def main () -> i64 (!fs !exec !try)
-  (let* ((mk (sys-exec (list "/bin/sh" "-c" "mktemp -d \"${TMPDIR:-/tmp}/xao-churn.XXXXXXXX\"")
+  (let* ((mk (sys-exec (list "/bin/sh" "-c" "d=$(mktemp -d \"${TMPDIR:-/tmp}/xao-churn.XXXXXXXX\") || exit 1; chmod -- u=rwx,go=,a-st \"$d\" || { rmdir -- \"$d\"; exit 1; }; printf '%s\\n' \"$d\"")
                        ""))
          (o (cadr mk)) (d (if (> (len o) 1) (sub o 0 (- (len o) 1)) "")))
     (if (or (not (= (car mk) 0)) (= (len d) 0) (null (sys-lstat d)))

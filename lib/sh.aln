@@ -1303,12 +1303,12 @@
   (def hardlink ((src (? str)) (dst (? str))) -> bool !exec
     (exec-pair-op (list "ln") src dst))
 
-  ;; Create a private mode-0700 temporary directory inside parent (or $TMPDIR / /tmp when parent is empty).
+  ;; Create a private mode-0700 temporary directory, clearing inherited special permission bits.
   (def- mktemp-dir-core ((parent str) (prefix (? str))) -> (? str) !exec
     (let ((pfx (if (and (stringp prefix) (fx> (len prefix) 0)) prefix "alien")))
       (if (or (not (valid-str-p parent)) (not (valid-prefix-p pfx)))
         nil
-        (let* ((script "IFS=' \t\n';set -f;unset -f '[' test mktemp chmod printf 2>/dev/null;PATH=/usr/bin:/bin;d=\"$1\";[ -n \"$d\" ]||d=\"${TMPDIR:-/tmp}\";d=$(mktemp -d -- \"$d/${2}.XXXXXX\")&&chmod -- 700 \"$d\"&&printf %s \"$d\"")
+        (let* ((script "IFS=' \t\n';set -f;unset -f '[' test mktemp chmod rmdir printf 2>/dev/null;PATH=/usr/bin:/bin;d=\"$1\";[ -n \"$d\" ]||d=\"${TMPDIR:-/tmp}\";d=$(mktemp -d -- \"$d/${2}.XXXXXX\") || exit 1; if [ ! -L \"$d\" ] && chmod -- u=rwx,go=,a-st \"$d\" && [ -d \"$d\" ] && [ ! -L \"$d\" ]; then printf '%s' \"$d\"; else rmdir -- \"$d\"; exit 1; fi")
                (ex (sys-exec (list "env" "-u" "SHELLOPTS" "-u" "BASHOPTS" "/bin/sh" "-c" script "_" parent pfx) ""))
                (out (chomp-nl (cadr ex))))
           (if (and (fx= (car ex) 0) (fx> (len out) 0)) out nil)))))
