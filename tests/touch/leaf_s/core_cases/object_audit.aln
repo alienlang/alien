@@ -26,19 +26,19 @@
   (def- cstr-at ((bs str) (off i64) (lim i64)) -> str
     (if (or (fx< off 0) (fx>= off lim)) "" (sub bs off (cstr-end bs off lim))))
 
-  ;; Expected `am_core_s_*` leaf names for core (0), AOT (1) or reload (2).
+  ;; Expected leaf names for core (0), AOT (1) or reload (2).
   (def expected-leaf-names ((kind i64)) -> (list str)
     (cond
       ((fx= kind 1) (list "am_core_s_i59_op"))
       ((fx= kind 2) (list "am_core_s_reload_auth_op"))
       (t (list "am_core_s_rd_le" "am_core_s_wr_le" "am_core_s_utf8_at" "am_core_s_prop_i32_valid"
                "am_core_s_ambp_present" "am_core_s_ambp_list_win" "am_core_s_ambp_next_op"
-               "am_core_s_wire_op" "am_core_s_sd_expr" "am_core_s_prim_sticky" "am_core_s_prim_pull"
-               "am_core_s_prim_anchor" "am_core_s_prim_sheet" "am_core_s_prim_swipe" "am_core_s_vp_admit"
-               "am_core_s_batch_route" "am_core_s_async" "am_core_s_table_cap"
-               "am_core_s_measure_replies" "am_core_s_turn_begin" "am_core_s_turn_guard"
-               "am_core_s_turn_commit" "am_core_s_turn_finish" "am_core_s_scroll_candidate" "am_core_s_scroll_window"
-               "am_core_s_event_route"))))
+               "am_core_s_wire_op" "am_core_s_sd_expr" "am_core_s_vp_admit" "am_core_s_batch_route"
+               "am_core_s_async" "am_core_s_table_cap" "am_core_s_measure_replies" "am_core_s_turn_begin"
+               "am_core_s_turn_guard" "am_core_s_turn_commit" "am_core_s_turn_finish" "am_core_s_scroll_candidate"
+               "am_core_s_scroll_window" "am_core_s_event_route" "am_prim_sticky_header" "am_prim_state_kind"
+               "am_prim_state_offset" "am_prim_pull_step" "am_prim_sheet_anchor" "am_prim_sheet_step"
+               "am_prim_swipe_step"))))
 
   ;; Each expected symbol must set its own bit exactly once.
   (def- expected-leaf-mask ((kind i64)) -> i64

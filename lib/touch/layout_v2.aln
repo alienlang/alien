@@ -2,7 +2,7 @@
 ;;;   1. O(log N) Fenwick Variable-Height LazyList + Scroll-Anchor Stability
 ;;;   2. Multi-Line Flexbox Wrapping (NOWRAP / WRAP / WRAP_REVERSE + align-content + justify-content)
 ;;;   3. RTL / Bidi Logical Insets & Horizontal Layout Mirroring
-;;; 100% pure (--caps none), --strict-types, 0 !dyn (AmVarList matches ext/touch/core/am_layout_v2.c).
+;;; 100% pure (--caps none), --strict-types, 0 !dyn (AmVarList matches ext/touch/core/am_layout_v2.h).
 
 (module touch.layout_v2
   (import touch.proto_ids :as p)
@@ -253,15 +253,15 @@
         (t max-scroll))))
 
   ;; ---------------------------------------------------------------------------
-  ;; 2. Multi-Line Flexbox Wrapping (matching ext/touch/core/am_layout_v2.c)
+  ;; 2. Multi-Line Flexbox Wrapping (matching ext/touch/core/am_layout.c)
   ;; ---------------------------------------------------------------------------
 
-  ;; TOUCH 4.1 envelope clamp of a flex length, gap or container size (lv2_len in am_layout_v2.c); a value with no bit
+  ;; TOUCH 4.1 envelope clamp of a flex length, gap or container size; a value with no bit
   ;; at or above 29 is already in the envelope and passes through.
   (def- lv2-len ((v i64)) -> i64
     (if (= (fxand v -536870912) 0) v (p/am-clamp-i64 v 0 (p/AM-Q4-COORD-MAX))))
 
-  ;; TOUCH 4.1 envelope clamp of a flex grow or shrink weight (lv2_weight in am_layout_v2.c).
+  ;; TOUCH 4.1 envelope clamp of a flex grow or shrink weight.
   (def- lv2-weight ((w i64)) -> i64
     (p/am-clamp-i64 w 0 (p/AM-FLEX-WEIGHT-MAX)))
 

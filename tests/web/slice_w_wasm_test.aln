@@ -1052,12 +1052,12 @@
     ;; A core that links a gesture leaf publishes a module with the same exports and no names, so only the map sees it.
     ;; The same prefix in an object path isn't a symbol, though, and a clean build under such a directory must pass.
     (expect-mapped-rejection node-bin tmp "--aot-core" core
-                             (aot-map (cat (aot-core-row) "       -     32bb       80                 am_core_s_prim_drag\n"))
+                             (aot-map (cat (aot-core-row) "       -     32bb       80                 am_prim_drag\n"))
                              "links a gesture leaf")
     (expect-mapped-rejection node-bin tmp "--aot-core" core
                              (aot-map "       -     3113      1a8                 am_rt_car\n") "has no core leaf")
     (let ((rr (mapped-build node-bin tmp "--aot-core" core
-                            (aot-map (cat "       -     3113      1a8         /tmp/am_core_s_prim_unrelated/am_core_leaf_s.o:(am_core_s_vp_admit)\n"
+                            (aot-map (cat "       -     3113      1a8         /tmp/am_prim_unrelated/am_core_leaf_s.o:(am_core_s_vp_admit)\n"
                                           (aot-core-row)))
                             "a gesture prefix in a path")))
       (chk (and (fx= (at rr 0) 0) (sh/file-p (cat tmp "/reject-output/alien_touch_core.wasm")))

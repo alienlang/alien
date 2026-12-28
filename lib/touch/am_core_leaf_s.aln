@@ -231,8 +231,22 @@
       (if (= (- p start) 64) (break)))
     (return -22)))
 
-;; O(log N) binary search sticky header matching am_prim_sticky_header (xs is AmPrimSection[n], 3 i64 each).
-(def am_core_s_prim_sticky ((xs (ptr i64)) (n i64) (y i64) (out_pinned (ptr i64 mut))) -> i64
+;; The C API of am_primitives.h. A C bool, enum or size_t argument crosses as usize, which is one register on every
+;; target and i32 on Wasm32. Only the low 32 bits of an enum and the low byte of a bool are defined, so each entry masks
+;; them. A returned bool is an isize that holds 0 or 1.
+
+;; Clamp v to [mn, mx]; the lower bound wins when mx is below it. The reducers clamp nearly every input, so one
+;; copy keeps the release Wasm VM inside its size budget.
+(def- clamp-to ((v i64) (mn i64) (mx i64)) -> i64
+  (let ((upper i64 (if (< v mx) v mx)))
+    (return (if (> upper mn) upper mn))))
+
+;; Share the two gesture divisions for the same reason. Wasm has no high-word multiply, so dividing the sheet
+;; projection by a literal 1000 would expand into a long multiply sequence in that module.
+(def- gesture-div ((x i64) (d i64)) -> i64 (return (/ x d)))
+
+;; O(log N) binary search for the section pinned at y. xs is AmPrimSection[n], 3 i64 each.
+(def am_prim_sticky_header ((xs (ptr i64)) (n usize) (y i64) (out_pinned (ptr i64 mut))) -> isize
   (if (or (ptr-null? out_pinned) (< n 0) (and (> n 0) (ptr-null? xs))) (return 0))
   (let ((lo i64 0) (hi i64 n))
     (while (< lo hi)
@@ -242,35 +256,34 @@
     (let ((push i64 0) (cur i64 (* (- lo 1) 3)))
       (if (< lo n)
         (let ((gap i64 (- (ptr-load-i64 xs (+ (* lo 3) 1)) y)) (h i64 (ptr-load-i64 xs (+ cur 2))))
-          (if (< h 0) (set! h 0))
-          (if (> h 2147483647) (set! h 2147483647))
+          (set! h (call-leaf clamp-to h 0 2147483647))
           (if (u< gap h) (set! push (- gap h)))))
       (ptr-put-i64! out_pinned 0 (ptr-load-i64 xs cur)) (ptr-put-i64! out_pinned 1 push) (return 1))))
 
 ;; A gesture packs a Q4 offset above its three phase bits. Pull phases are 0 idle, 1 pulling, 2 armed,
-;; 3 refreshing and 4 settling. AmPrimEvent codes are pinned in am_primitives.c.
-(def am_core_s_prim_pull ((s i64) (e i64) (drag i64)) -> i64
-  (let ((phase i64 (bit-and s 7)))
+;; 3 refreshing and 4 settling. am_primitives.h pins the AmPrimEvent codes.
+(def am_prim_state_kind ((s i64)) -> i64 (return (bit-and s 7)))
+(def am_prim_state_offset ((s i64)) -> i64 (return (/ s 8)))
+(def am_prim_pull_step ((s i64) (event usize) (drag i64)) -> i64
+  (let ((phase i64 (bit-and s 7)) (e i64 (bit-and event 0xffffffff)))
     (if (and (= e 0) (< phase 3))
       (progn
-        (if (< drag 0) (set! drag 0))
-        (if (> drag 2147483647) (set! drag 2147483647))
-        (set! drag (/ (shl drag 11) (+ drag 2048)))
+        (set! drag (call-leaf clamp-to drag 0 2147483647))
+        (set! drag (call-leaf gesture-div (shl drag 11) (+ drag 2048)))
         ;; An armed pull stays armed down to 896, so a finger resting near 1024 does not flicker.
         (return (+ (shl drag 3) (cond ((= drag 0) 0) ((>= drag (if (= phase 2) 896 1024)) 2) (t 1))))))
     (if (and (= e 1) (= phase 2)) (return 8195))
     (if (or (and (u<= (- e 1) 1) (u<= (- phase 1) 1)) (and (= e 3) (= phase 3))) (return 4))
-    (return (if (and (= e 4) (= phase 4)) 0 s))))
+    (if (and (= e 4) (= phase 4)) (return 0))
+    (return s)))
 
 ;; Resting offset of a sheet detent in a viewport of height h: 0 collapsed, 1 half, 2 expanded at low, else closed.
-(def am_core_s_prim_anchor ((detent i64) (h i64) (kb i64) (peek i64) (low i64)) -> i64
-  (if (< h 0) (set! h 0))
-  (if (> h 2147483647) (set! h 2147483647))
+(def am_prim_sheet_anchor ((detent i64) (h i64) (kb i64) (peek i64) (low i64)) -> i64
+  (set! h (call-leaf clamp-to h 0 2147483647))
   (if (u> detent 2) (return h))
   ;; The sheet moves between low and the top of the keyboard.
   (if (> kb 0) (set! h (if (< kb h) (- h kb) 0)))
-  (if (< low 0) (set! low 0))
-  (if (> low h) (set! low h))
+  (set! low (call-leaf clamp-to low 0 h))
   (if (= detent 2) (return low))
   (let ((half i64 (shr h 1)))
     (if (> peek 0) (set! h (if (< peek (- h low)) (- h peek) low)))
@@ -281,32 +294,26 @@
 ;; Sheet reducer. The phase is the detent: 0 collapsed, 1 half, 2 expanded and 3 dismissed. Opening, cancelling and
 ;; inset changes rest on the detent. A release projects 180 ms of velocity and settles on the nearest detent; ties
 ;; keep the current one, then the lowest.
-(def am_core_s_prim_sheet ((s i64) (e i64) (y i64) (velocity i64) (h i64) (kb i64)
-                           (peek i64) (low i64) (dismiss i64)) -> i64
-  (if (< h 0) (set! h 0))
-  (if (> h 2147483647) (set! h 2147483647))
-  (let ((best i64 (if (= e 5) 0 (bit-and s 7))) (high i64 h))
+(def am_prim_sheet_step ((s i64) (event usize) (y i64) (velocity i64) (h i64) (kb i64)
+                         (peek i64) (low i64) (dismiss usize)) -> i64
+  (set! h (call-leaf clamp-to h 0 2147483647))
+  (let* ((e i64 (bit-and event 0xffffffff)) (best i64 (if (= e 5) 0 (bit-and s 7))) (high i64 h))
     (if (>= best 3) (return (+ (shl h 3) 3)))
     (if (or (= e 3) (= e 4) (u> e 6)) (return s))
     (if (> kb 0) (set! high (if (< kb h) (- h kb) 0)))
-    (if (< low 0) (set! low 0))
-    (if (> low high) (set! low high))
+    (set! low (call-leaf clamp-to low 0 high))
     (if (u<= e 1)
       (progn
-        (if (< y low) (set! y low))
-        (if (> y high) (set! y high))
+        (set! y (call-leaf clamp-to y low high))
         (if (= e 0) (return (+ (shl y 3) best)))))
     (let ((collapsed i64 high) (half i64 (shr high 1)) (rest i64 0) (dist i64 0) (d i64 0))
       (if (> peek 0) (set! collapsed (if (< peek (- high low)) (- high peek) low)))
-      (if (< half low) (set! half low))
-      (if (> half collapsed) (set! half collapsed))
+      (set! half (call-leaf clamp-to half low collapsed))
       (set! rest (cond ((= best 0) collapsed) ((= best 1) half) (t low)))
       (if (!= e 1) (return (+ (shl rest 3) best)))
-      (if (< velocity -2147483647) (set! velocity -2147483647))
-      (if (> velocity 2147483647) (set! velocity 2147483647))
-      (set! y (+ y (/ (* velocity 180) 1000)))
-      (if (< y low) (set! y low))
-      (if (> y high) (set! y high))
+      (set! velocity (call-leaf clamp-to velocity -2147483647 2147483647))
+      (set! y (+ y (call-leaf gesture-div (* velocity 180) 1000)))
+      (set! y (call-leaf clamp-to y low high))
       (set! dist (if (< rest y) (- y rest) (- rest y)))
       (set! d (if (< collapsed y) (- y collapsed) (- collapsed y)))
       (if (< d dist) (progn (set! dist d) (set! rest collapsed) (set! best 0)))
@@ -314,28 +321,27 @@
       (if (< d dist) (progn (set! dist d) (set! rest half) (set! best 1)))
       ;; y lies between low and h. When low wins, collapsed is above y, so h cannot be nearer and dist may stay.
       (if (< (- y low) dist) (progn (set! rest low) (set! best 2)))
-      (if (and (!= dismiss 0) (= high h) (< (- h y) dist)) (progn (set! rest h) (set! best 3)))
+      (if (and (!= (bit-and dismiss 255) 0) (= high h) (< (- h y) dist)) (progn (set! rest h) (set! best 3)))
       (return (+ (shl rest 3) best)))))
 
 ;; Row swipe reducer for a travel of d: 0 closed, 1 dragging, 2 open, 3 committed and 4 settling. w and a are the
 ;; row and action widths.
-(def am_core_s_prim_swipe ((s i64) (e i64) (d i64) (w i64) (a i64)) -> i64
-  (let ((phase i64 (bit-and s 7)))
+(def am_prim_swipe_step ((s i64) (event usize) (d i64) (w i64) (a i64)) -> i64
+  (let ((phase i64 (bit-and s 7)) (e i64 (bit-and event 0xffffffff)))
     (if (= e 7) (return 0))
     (if (= phase 3) (return s))
     (if (or (= e 0) (and (= e 1) (= phase 1)))
       (progn
-        (if (< w 1) (set! w 1))
-        (if (> w 2147483647) (set! w 2147483647))
-        (if (< d 0) (set! d 0))
-        (if (> d w) (set! d w))
+        (set! w (call-leaf clamp-to w 1 2147483647))
+        (set! d (call-leaf clamp-to d 0 w))
         (if (= e 0) (return (+ (shl d 3) 1)))
-        (if (< a 1) (set! a 1))
-        (if (> a w) (set! a w))
+        (set! a (call-leaf clamp-to a 1 w))
         (if (and (>= d a) (>= d (shr (+ w 1) 1))) (return (+ (shl w 3) 3)))
-        (return (if (>= d (shr (+ a 1) 1)) (+ (shl a 3) 2) 4))))
+        (if (>= d (shr (+ a 1) 1)) (return (+ (shl a 3) 2)))
+        (return 4)))
     (if (and (= e 2) (u<= (- phase 1) 1)) (return 4))
-    (return (if (and (= e 4) (= phase 4)) 0 s))))
+    (if (and (= e 4) (= phase 4)) (return 0))
+    (return s)))
 
 ;; Turn.measure_env_gen and the AmViewport behind it.
 (struct-layout TurnEnv

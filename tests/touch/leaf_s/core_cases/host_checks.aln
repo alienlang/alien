@@ -47,7 +47,7 @@
                  (_ (if (= (at cases-r 0) 0) nil (error (at cases-r 2))))
                  (leaves (list obj aot-obj (layout-obj wd) (rec-obj wd) codec))
                  (core-cs (join-paths root (list "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
-                                                 "ext/touch/core/am_primitives.c" "ext/touch/core/am_reconcile.c"
+                                                 "ext/touch/core/am_reconcile.c"
                                                  "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c")))
                  (c99 (sh/exec-cmd (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-fsyntax-only" "-x" "c" hdr) ""))
                  (c99b (if (fx= (at c99 0) 0)
@@ -127,15 +127,14 @@
       (let* ((triple (car triples)) (hdr (cat wd "/am_core_leaf_s_" (car triple) ".h"))
              (r (sh/exec-cmd (append (list cc (cat "--target=" (cdr triple)) "-ffreestanding" "-std=c11" "-DAM_NO_HOST_ALLOC"
                                            "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-include" hdr)
-                               (join-paths root (list "ext/touch/core/am_codec.c" "ext/touch/core/am_runtime.c"
-                                                      "ext/touch/core/am_primitives.c"))) "")))
+                               (join-paths root (list "ext/touch/core/am_codec.c" "ext/touch/core/am_runtime.c"))) "")))
         (if (= (at r 0) 0) (check-core-headers cc root wd (cdr triples))
           (progn (print-err (cat "[FAIL] C11 emitted header " (car triple) ":\n" (at r 2))) 1)))))
 
   ;; Check the exact hidden symbols, C declarations, and zero-stack freestanding policy.
   (def check-core-profile ((root str) (alien str) (source str) (wd str) (opt str)) -> i64 (!io !exec !fs-ro)
     (let* ((stem "am_core_leaf_s")
-           (job (vec source stem (vec "am_core_s_" (expected-leaf-names 0)) (list opt)))
+           (job (vec source stem (vec "am_" (expected-leaf-names 0)) (list opt)))
            (triples (list (cons "x86-64-linux" "x86_64-linux-gnu")
                           (cons "aarch64-linux" "aarch64-linux-gnu")
                           (cons "aarch64-linux-android" "aarch64-linux-android28")

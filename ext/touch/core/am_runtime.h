@@ -947,7 +947,6 @@ AM_CORE_LEAF_HIDDEN int64_t am_core_s_reload_auth_op(uint8_t *auth, uint8_t *buf
                                                      const uint8_t *extra, int64_t *meta, int64_t mode);
 #endif
 AM_CORE_LEAF_HIDDEN int64_t am_core_s_i59_op(int64_t op_id, int64_t av, int64_t bv, int64_t cv, int64_t *out_val);
-AM_CORE_LEAF_HIDDEN int64_t am_core_s_prim_sticky(const int64_t *xs, int64_t n, int64_t y, int64_t *out_pinned);
 #endif
 
 #ifdef __cplusplus

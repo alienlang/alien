@@ -77,8 +77,7 @@
 
 ;; Single canonical manifest of compiled C11 core runtime sources under ext/touch/core/ (shared by cc build & freshness hash).
 (def- core-c-sources () -> (list str)
-  (list "am_ambp_stream.c" "am_codec.c" "am_layout.c" "am_layout_v2.c"
-        "am_primitives.c" "am_reconcile.c" "am_reload.c" "am_runtime.c" "am_vm.c"))
+  (list "am_ambp_stream.c" "am_codec.c" "am_layout.c" "am_reconcile.c" "am_reload.c" "am_runtime.c" "am_vm.c"))
 
 ;; Remaining C/H headers and companion files under ext/touch/core/ hashed into the freshness signature.
 (def- core-extra-files () -> (list str)

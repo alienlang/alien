@@ -1392,8 +1392,7 @@
 
 ;; Return the C core sources compiled into the AlienTouch replay runner.
 (def- replay-core-srcs () -> (list str)
-  (append (core) (list "ext/touch/core/am_layout_v2.c" "ext/touch/core/am_anim.c"
-                       "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_primitives.c")))
+  (append (core) (list "ext/touch/core/am_anim.c" "ext/touch/core/am_ambp_stream.c")))
 
 (def- replay-run ((app-path str) (tape-path str) (expect str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (cond
@@ -1679,8 +1678,7 @@
 
 ;; Core runtime sources staged by both native packaging targets.
 (def- pack-core-sources () -> (list str)
-  (append (core) (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_anim.c"
-                       "ext/touch/core/am_layout_v2.c" "ext/touch/core/am_primitives.c")))
+  (append (core) (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_anim.c")))
 
 ;; Common runtime headers staged for both native packaging targets.
 (def- pack-core-headers () -> (list str)

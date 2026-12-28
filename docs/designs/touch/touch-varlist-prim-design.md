@@ -1,19 +1,19 @@
 # AlienTouch Variable-Height LazyList & Native Primitives Host Wiring (Design)
 
 - **Status:** Approved (unanimous 3-way adversarial design review per [`docs/design-review.md`](../../design-review.md))
-- **Scope:** Host-side wiring of `ext/touch/core/am_layout_v2.{h,c}` (`AmVarList` Fenwick variable-height `LazyList` + scroll-anchor stability) and `ext/touch/core/am_primitives.{h,c}` (sticky section headers, pull-to-refresh / bottom-sheet / swipe-action gesture reducers) across iOS, Android, Web/Wasm32, and `touch_cli.aln a11y-lint`, plus formal Lean 4 proofs (`lib/touch/verify_touch_theorems.lean`: `157 -> 177` public Init-only zero-sorry theorems).
+- **Scope:** Host-side wiring of `ext/touch/core/am_layout_v2.h` (`AmVarList` Fenwick variable-height `LazyList` + scroll-anchor stability) and `ext/touch/core/am_primitives.h` (sticky section headers, pull-to-refresh / bottom-sheet / swipe-action gesture reducers) across iOS, Android, Web/Wasm32, and `touch_cli.aln a11y-lint`, plus formal Lean 4 proofs (`lib/touch/verify_touch_theorems.lean`: `157 -> 177` public Init-only zero-sorry theorems).
 - **Non-Goals:** Zero changes to `AM_SLAB_WIDGET` (`629,056 B`), `sizeof(AmTNode)` (`144 B`), `sizeof(AmLayoutStyle)` (`60 B`), `AMBP v1` / `AMBS v2` wire framing, or `src/` compiler internals.
 
 ---
 
 ## 1. Motivation & Hard Constraints
 
-Waves 11 and 12 added freestanding, zero-allocation C11 units (`ext/touch/core/am_layout_v2.{h,c}` and `ext/touch/core/am_primitives.{h,c}`) with bit-exact pure-Alien mirrors (`lib/touch/layout_v2.aln` and `lib/touch/runtime_mods/primitives.aln`), while only `am_prim_sheet_anchor` was wired into Android JNI.
+Waves 11 and 12 added freestanding, zero-allocation units (C headers `ext/touch/core/am_layout_v2.h` and `ext/touch/core/am_primitives.h`, now defined by Typed Alien-S) with bit-exact pure-Alien mirrors (`lib/touch/layout_v2.aln` and `lib/touch/runtime_mods/primitives.aln`), while only `am_prim_sheet_anchor` was wired into Android JNI.
 
 Wiring these subsystems end-to-end across iOS, Android, Web/Wasm32, and the CLI must satisfy every hard gate:
 
 1. **Zero Slab & Struct Growth (Verified by Artifact Gate):** `AM_SLAB_WIDGET`, `sizeof(AmTNode) == 144`, and `sizeof(AmLayoutStyle) == 60` remain unchanged (`_Static_assert` + `test_compact_slab.c`).
-2. **Zero Heap Allocation in Core C11:** `am_layout_v2.c` and `am_primitives.c` remain freestanding (`0` malloc, `0` libc, `0` static mutable globals). The gesture reducers are Typed Alien-S leaves in `lib/touch/am_core_leaf_s.aln`; `am_primitives.c` keeps their C ABI.
+2. **Zero Heap Allocation:** Both APIs are freestanding (`0` malloc, `0` libc, `0` static mutable globals). `ext/touch/core/am_layout_leaf_s.aln` defines the functions of `am_layout_v2.h` and `lib/touch/am_core_leaf_s.aln` those of `am_primitives.h`. Both keep the C ABI on x86-64, AArch64 and Wasm32.
 3. **Owner-Thread Confinement:** Every host controller (`AmIosHost`, `AlienTouchHost` / `AmAndroidSlot`, and Wasm32 host) is strictly confined to the UI/owner thread, matching existing reconciler/physics lifecycle rules. Destroy tears down and zeroes all host-owned `AmVarList` memory.
 4. **Shared Coordinate Envelope & Overflow Safety:**
    - All item heights are clamped to `[AM_VARLIST_MIN_H_Q4 (16), AM_Q4_COORD_MAX (536870911)]`.
@@ -45,7 +45,7 @@ Each host manages an optional, lazily initialized `AmVarList` separate from `AM_
         across same-tier `init -> destroy -> init`.
       - If `memory.grow(1)` fails, `am_wasm_varlist_init` returns `AM_ERR_OOM` without mutating any existing initialized state.
   - **Step 3 (Commit):** Initialize the new buffers via `am_varlist_init`, swap them into the host controller, and free the prior native buffers.
-- **Anchored Height Update (`am_varlist_set_height_anchored` in `ext/touch/core/am_layout_v2.{h,c}`):**
+- **Anchored Height Update (`am_varlist_set_height_anchored` in `ext/touch/core/am_layout_v2.h`):**
   ```c
   int am_varlist_set_height_anchored(AmVarList *vl, uint32_t idx, int32_t new_h_q4,
                                      uint32_t anchor_idx, int64_t old_scroll_q4,
@@ -60,11 +60,11 @@ Each host manages an optional, lazily initialized `AmVarList` separate from `AM_
     - `out_delta != NULL && out_new_scroll != NULL && out_delta == out_new_scroll`.
   - **Output pointer nullability:** Either `out_delta` or `out_new_scroll` (or both) may be `NULL`; non-NULL outputs are written only on `AM_OK` (untouched on error).
   - **Commit:** Calls `am_varlist_set_height(vl, idx, new_h_q4, &delta)`. The anchor's prefix sum moves by
-    `delta` exactly when `idx < anchor_idx`, so the Typed Alien-S kernel `am_layout_s_anchor` shifts
+    `delta` exactly when `idx < anchor_idx`, so the Typed Alien-S helper `anchor-scroll` shifts
     `old_scroll_q4` by that amount and clamps it to the new content height. Non-NULL outputs are then written.
 - **Window Query (`am_varlist_window`):**
   - Pre-validates initialized `vl`, `viewport_h_q4 > 0 && viewport_h_q4 <= AM_VARLIST_COORD_MAX`, and `scroll_y_q4 >= -AM_VARLIST_COORD_MAX && scroll_y_q4 <= AM_VARLIST_COORD_MAX`.
-  - **Exact `AM_MAX_LAZY_ROWS` (`256`) budget rule (matching existing `am_layout_v2.c`):** The 256-row limit applies to **visible rows first**.
+  - **Exact `AM_MAX_LAZY_ROWS` (`256`) budget rule (as in `am_varlist_window`):** The 256-row limit applies to **visible rows first**.
     - If the count of rows intersecting `[clamped_scroll, clamped_scroll + viewport_h)` alone exceeds `AM_MAX_LAZY_ROWS` (`256`), `am_varlist_window` fails closed with `AM_ERR_VIEWPORT_ROWS` and writes the empty sentinel (`first_idx = 0, end_idx = 0`).
     - Otherwise all visible rows are kept, and `overscan` spends only the remaining budget `256 - visible_count` (top first, then bottom), so `end_idx - first_idx <= 256` always holds on `AM_OK`.
 

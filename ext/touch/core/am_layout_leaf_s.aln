@@ -505,67 +505,175 @@
             (field-put! AmLazyOut origin o 0 (* (- first up) ih)))))))
   (return 0))
 
-;; Variable-height lists (am_layout_v2.c). The C boundary clamps n heights to [16, 65536] and passes the Fenwick tree
-;; `bit` as n + 1 words: word 0 is zero and word i sums the (i & -i) heights ending at item i - 1. Positive heights
-;; keep prefix sums strictly increasing. Tree positions are byte offsets 8i, which step exactly like i.
+;; Variable-height lists: the C API of am_layout_v2.h. A C int32_t, uint32_t, int or size_t crosses as usize or isize,
+;; which is one register on every target and i32 on Wasm32. The upper half of a narrow argument's register is
+;; undefined on 64-bit targets, so each entry masks or sign-extends what it reads. A caller owns n heights, clamped to
+;; [16, 65536], and the Fenwick tree `bit` of n + 1 words: word 0 is zero and word i sums the (i & -i) heights ending
+;; at item i - 1. Positive heights keep prefix sums strictly increasing.
+(struct-layout AmVarList (heights c-ptr) (bit c-ptr) (cap u32) (count u32))
+(struct-layout AmVarListWindow (first u32) (end u32) (origin i64) (content i64) (max i64) (top i64))
 
-;; Turn words 1..n, which hold the raw heights, into the tree in one O(n) pass: each finished word is added to the
-;; next wider word that covers it.
-(def am_layout_s_build ((bit (slice u8 mut))) -> i64
-  (if (< (len bit) 8) (return 0))
-  (let ((at i64 8))
-    (while (u<= at (- (len bit) 8))
-      (let ((up i64 (+ at (bit-and at (neg at)))))
-        (if (u<= up (- (len bit) 8)) (put-u64! bit up (+ (load-u64 bit up) (load-u64 bit at)))))
-      (set! at (+ at 8))))
-  (return 0))
+;; Both C structs arrive as pointers to 64-bit words. The last word of a list packs cap | count << 32, and the first word
+;; of a window packs both indices. Two pointers fill two words on 64-bit targets and share one on Wasm32.
 
-;; Add d to every tree word that covers item idx.
-(def am_layout_s_add ((bit (slice u8 mut)) (idx i64) (d i64)) -> i64
-  (if (< (len bit) 8) (return 0))
-  (let ((at i64 (shl (+ idx 1) 3)))
-    (while (u<= at (- (len bit) 8))
-      (put-u64! bit at (+ (load-u64 bit at) d))
-      (set! at (+ at (bit-and at (neg at))))))
-  (return 0))
+;; Recover the two arrays that a caller stored in its list.
+(def- list-arrays ((vl (ptr u64))) -> (values (ptr u32 mut) (ptr i64 mut))
+  (let ((w i64 (ptr-load-u64 vl 0)))
+    (if (= (sizeof AmVarList) 16) (return (values (bit-and w 0xffffffff) (shr w 32))))
+    (return (values w (ptr-load-u64 vl 1)))))
+
+;; Clamp the int32_t in h's low half to [AM_LAZY_ITEM_H_MIN, AM_LAZY_ITEM_H_MAX].
+(def- clamp-row ((h i64)) -> i64 (return (call-leaf flex-cap (sar (shl h 32) 32) 16 65536)))
 
 ;; Descend by binary lifting from AM_MAX_LAZY_TOTAL and return the largest index in [0, n] whose prefix sum is <= y.
-;; A negative y means no limit: the descent reaches n and returns the sum of all n heights instead.
-(def am_layout_s_seek ((bit (slice u8)) (y i64)) -> i64
-  (if (< (len bit) 8) (return 0))
-  (let ((pos i64 0) (left i64 y) (step i64 268435456))
-    (while (!= step 8)
+;; A negative y means no limit: the descent reaches n and returns the sum of all n heights instead. n < 1 reads nothing.
+(def- bit-seek ((bit (ptr i64)) (n i64) (y i64)) -> i64
+  (let ((pos i64 0) (left i64 y) (step i64 33554432))
+    (while (!= step 1)
       (set! step (shr step 1))
       (let ((next i64 (+ pos step)))
-        (if (u> next (- (len bit) 8)) (continue))
-        (let ((w i64 (load-u64 bit next)))
+        (if (> next n) (continue))
+        (let ((w i64 (ptr-load-i64 bit (bit-and next 0x3ffffff))))
           (if (u> w left) (continue))
           (set! left (- left w))
           (set! pos next))))
-    (return (if (< y 0) (- y left) (shr pos 3)))))
+    (return (if (< y 0) (- y left) pos))))
 
 ;; Move a scroll offset with its anchor, wrapping modulo 2^64, then clamp it to [0, total - viewport].
 ;; A negative viewport counts as zero, and a list shorter than its viewport cannot scroll.
-(def am_layout_s_anchor ((scroll i64) (shift i64) (total i64) (viewport i64)) -> i64
-  (let* ((vp i64 (if (< viewport 0) 0 viewport))
-         (hi i64 (- (if (< total 0) 0 total) vp))
-         (at i64 (+ scroll shift))
-         (low i64 (if (< at hi) at hi)))
-    (return (if (< low 0) 0 low))))
+(def- anchor-scroll ((scroll i64) (shift i64) (total i64) (viewport i64)) -> i64
+  (if (< viewport 0) (set! viewport 0))
+  (if (< total 0) (set! total 0))
+  (return (call-leaf flex-cap (+ scroll shift) 0 (- total viewport))))
 
-;; Rows [first, end) for the viewport [top, top + vh), vh > 0, as first | end << 32, or -11 past 256 visible rows.
-;; `bit` leaves out word n, so both searches stop at item n - 1. Sums strictly increase: the last visible item is the
-;; one whose prefix sum is <= bottom - 1. Overscan spends only the budget the visible rows leave, at most half above.
-(def am_layout_s_rows ((bit (slice u8)) (top i64) (vh i64) (over i64)) -> i64
-  (let* ((n i64 (shr (len bit) 3))
-         (first i64 (call-leaf am_layout_s_seek bit top))
-         (end i64 (+ (call-leaf am_layout_s_seek bit (- (+ top vh) 1)) 1))
-         (room i64 (- 256 (- end first))))
-    (if (< room 0) (return -11))
-    (let* ((ov i64 (if (< over 64) over 64))
-           (half i64 (shr room 1))
-           (above i64 (if (< half ov) half ov))
-           (up i64 (if (< first above) first above))
-           (rest i64 (- room up))
-           (down i64 (+ end (if (< rest ov) rest ov))))
-      (return (bit-or (- first up) (shl (if (< down n) down n) 32))))))
+;; Store row idx's new height, add the change to every tree word that covers it, and return the change with the
+;; list's total when the caller needs it (total is 1) or zero otherwise. Reading the total here, before either
+;; output is stored, is what lets an output alias a tree word. Indices keep their u32 width, so the checked
+;; pointer forms need not prove that range again.
+(def- set-row ((vl (ptr u64)) (n i64) (idx i64) (h i64) (total i64)) -> (values i64 i64)
+  (let-mv ((heights (ptr u32 mut)) (bit (ptr i64 mut))) (call-leaf list-arrays vl)
+    (let* ((new i64 (call-leaf clamp-row h)) (i i64 (bit-and idx 0xffffffff))
+           (d i64 (- new (sar (shl (ptr-load-u32 heights i) 32) 32))) (at i64 (+ i 1)))
+      (ptr-put-u32! heights i (bit-and new 0x1ffff))
+      (while (and (!= d 0) (u<= at n))
+        (let ((j i64 (bit-and at 0xffffffff))) (ptr-put-i64! bit j (+ (ptr-load-i64 bit j) d)))
+        (set! at (+ at (bit-and at (neg at)))))
+      (return (values d (if (= total 0) 0 (call-leaf bit-seek bit n -1)))))))
+
+;; Fill `out` with the rows around scroll y. Every tree read precedes the first store. Rows [first, end) cover the
+;; viewport [top, top + vh): both searches stop at item n - 1, because sums strictly increase and the last visible item
+;; is the one whose prefix sum is <= bottom - 1. Overscan spends only the budget the visible rows leave, at most half
+;; above, and more than 256 visible rows is -11.
+(def- fill-window ((bit (ptr i64)) (n i64) (y i64) (vh i64) (over i64) (out (ptr i64 mut))) -> i64
+  (let ((total i64 (call-leaf bit-seek bit n -1)) (rows i64 0))
+    (let ((top i64 (call-leaf anchor-scroll y 0 total vh)))
+      (if (> vh 0)
+        (let* ((first i64 (call-leaf bit-seek bit (- n 1) top))
+               (end i64 (+ (call-leaf bit-seek bit (- n 1) (- (+ top vh) 1)) 1))
+               (room i64 (- 256 (- end first))))
+          (if (< room 0) (set! rows -11)
+            (let* ((ov i64 (call-leaf flex-cap over 0 64))
+                   (up i64 (call-leaf flex-cap (shr room 1) 0 (if (< first ov) first ov)))
+                   (rest i64 (- room up))
+                   (down i64 (+ end (call-leaf flex-cap rest 0 ov))))
+              (set! rows (bit-or (- first up) (shl (call-leaf flex-cap down 0 n) 32)))))))
+      (let* ((kept i64 (if (< rows 0) 0 rows))
+             (origin i64 (call-leaf bit-seek bit (bit-and kept 0xffffffff) -1)))
+        (ptr-put-i64! out 0 kept)
+        (ptr-put-i64! out (/ (offsetof AmVarListWindow origin) 8) origin)
+        (ptr-put-i64! out (/ (offsetof AmVarListWindow content) 8) total)
+        (ptr-put-i64! out (/ (offsetof AmVarListWindow max) 8) (call-leaf anchor-scroll total 0 total vh))
+        (ptr-put-i64! out (/ (offsetof AmVarListWindow top) 8) top)
+        (return (if (< rows 0) rows 0))))))
+
+;; One more than the count of a live list whose viewport and scroll distance lie in [0, AM_VARLIST_COORD_MAX],
+;; or zero. Returning the count saves both host entries from reading the list again.
+(def- varlist-ok ((vl (ptr u64)) (vh i64) (dist i64)) -> i64
+  (if (ptr-null? vl) (return 0))
+  (let* ((size i64 (ptr-load-u64 vl (/ (offsetof AmVarList cap) 8))) (cap i64 (bit-and size 0xffffffff)))
+    (let-mv ((heights (ptr u32 mut)) (bit (ptr i64 mut))) (call-leaf list-arrays vl)
+      (if (or (ptr-null? heights) (ptr-null? bit) (= cap 0) (> (shr size 32) cap)
+              (u> vh 0x400000000000) (u> dist 0x400000000000)) (return 0))
+      (return (+ (shr size 32) 1)))))
+
+(def am_varlist_clamp_height ((h usize)) -> isize (return (call-leaf clamp-row h)))
+
+;; Clamp each height and store its tree word, which adds the finished words below it: i - 1, i - 2, i - 4 and so on for
+;; each power of two under i's lowest set bit. That averages one per item. The unsigned loop bound proves the
+;; indexed accesses, and indices keep the width the checks already established.
+(def am_varlist_init ((vl (ptr u64 mut)) (heights (ptr u32 mut)) (bit (ptr i64 mut)) (cap usize) (count usize)
+                      (init (ptr u32)) (default_h usize)) -> isize
+  (if (ptr-null? vl) (return -1))
+  (let ((room i64 (bit-and cap 0xffffffff)) (n i64 (bit-and count 0xffffffff)) (h i64 (call-leaf clamp-row default_h))
+        (i i64 0))
+    (if (or (> n room) (> room 16777216)) (return -7))
+    (if (and (!= n 0) (or (ptr-null? heights) (ptr-null? bit))) (return -1))
+    (if (= (sizeof AmVarList) 16)
+      (ptr-put-u64! vl 0 (bit-or (ptr-addr heights) (shl (ptr-addr bit) 32)))
+      (progn (ptr-put-u64! vl 0 (ptr-addr heights)) (ptr-put-u64! vl 1 (ptr-addr bit))))
+    (ptr-put-u64! vl (/ (offsetof AmVarList cap) 8) (bit-or room (shl n 32)))
+    (if (not (ptr-null? bit)) (ptr-put-i64! bit 0 0))
+    (while (u< i n)
+      (if (not (ptr-null? init)) (set! h (call-leaf clamp-row (ptr-load-u32 init (bit-and i 0xffffff)))))
+      (ptr-put-u32! heights (bit-and i 0xffffff) (bit-and h 0x1ffff))
+      (set! i (+ i 1))
+      (let ((w i64 h) (k i64 1))
+        (while (= (bit-and i k) 0)
+          (set! w (+ w (ptr-load-i64 bit (bit-and (- i k) 0x1ffffff))))
+          (set! k (shl k 1)))
+        (ptr-put-i64! bit (bit-and i 0x1ffffff) w))))
+  (return 0))
+
+(def am_varlist_set_height ((vl (ptr u64)) (idx usize) (h usize) (out_delta (ptr i64 mut))) -> isize
+  (if (ptr-null? vl) (return -1))
+  (let ((n i64 (shr (ptr-load-u64 vl (/ (offsetof AmVarList cap) 8)) 32)) (i i64 (bit-and idx 0xffffffff)))
+    (if (>= i n) (return -7))
+    (let-mv ((d i64) (total i64)) (call-leaf set-row vl n i h 0)
+      (if (not (ptr-null? out_delta)) (ptr-put-i64! out_delta 0 d))))
+  (return 0))
+
+(def am_varlist_prefix ((vl (ptr u64)) (k usize)) -> i64
+  (if (ptr-null? vl) (return 0))
+  (let ((n i64 (shr (ptr-load-u64 vl (/ (offsetof AmVarList cap) 8)) 32)) (i i64 (bit-and k 0xffffffff)))
+    (let-mv ((heights (ptr u32 mut)) (bit (ptr i64 mut))) (call-leaf list-arrays vl)
+      (return (call-leaf bit-seek bit (if (< i n) i n) -1)))))
+
+(def am_varlist_total_height ((vl (ptr u64))) -> i64 (return (call-leaf am_varlist_prefix vl 0xffffffff)))
+
+(def am_varlist_find_offset ((vl (ptr u64)) (y i64)) -> usize
+  (if (or (ptr-null? vl) (<= y 0)) (return 0))
+  (let-mv ((heights (ptr u32 mut)) (bit (ptr i64 mut))) (call-leaf list-arrays vl)
+    (return (call-leaf bit-seek bit (shr (ptr-load-u64 vl (/ (offsetof AmVarList cap) 8)) 32) y))))
+
+(def am_varlist_anchor_scroll ((scroll i64) (from i64) (to i64) (total i64) (viewport i64)) -> i64
+  (return (call-leaf anchor-scroll scroll (- to from) total viewport)))
+
+(def am_varlist_window ((vl (ptr u64)) (y i64) (vh i64) (over usize) (out (ptr i64 mut))) -> isize
+  (if (or (ptr-null? vl) (ptr-null? out)) (return -1))
+  (let-mv ((heights (ptr u32 mut)) (bit (ptr i64 mut))) (call-leaf list-arrays vl)
+    (return (call-leaf fill-window bit (shr (ptr-load-u64 vl (/ (offsetof AmVarList cap) 8)) 32) y vh (bit-and over 0xffffffff) out))))
+
+;; Validate every argument before the first store. The anchor's prefix sum moves by the change if it covers item idx.
+;; Outputs may alias the tree, so the new scroll is read before either is written.
+(def am_varlist_set_height_anchored ((vl (ptr u64)) (idx usize) (h usize) (anchor usize) (y i64) (vh i64)
+                                     (out_delta (ptr i64 mut)) (out_y (ptr i64 mut))) -> isize
+  (let ((ok i64 (call-leaf varlist-ok vl vh y)))
+  (if (= ok 0) (return -1))
+  (let ((n i64 (- ok 1)) (i i64 (bit-and idx 0xffffffff)) (a i64 (bit-and anchor 0xffffffff)))
+    (if (or (> a n) (>= i n) (and (not (ptr-null? out_delta)) (= (ptr-addr out_delta) (ptr-addr out_y)))) (return -1))
+    (let-mv ((d i64) (total i64)) (call-leaf set-row vl n i h 1)
+      (let ((next i64 (call-leaf anchor-scroll y (if (< i a) d 0) total vh)))
+        (if (not (ptr-null? out_delta)) (ptr-put-i64! out_delta 0 d))
+        (if (not (ptr-null? out_y)) (ptr-put-i64! out_y 0 next)))))
+  (return 0)))
+
+;; Zero the window on any error, including too many visible rows.
+(def am_varlist_window_checked ((vl (ptr u64)) (y i64) (vh i64) (over usize) (out (ptr i64 mut))) -> isize
+  (if (ptr-null? out) (return -1))
+  (let ((rc i64 -1) (ok i64 (if (> vh 0) (call-leaf varlist-ok vl vh (if (< y 0) (neg y) y)) 0)))
+    (if (!= ok 0)
+      (let-mv ((heights (ptr u32 mut)) (bit (ptr i64 mut))) (call-leaf list-arrays vl)
+        (set! rc (call-leaf fill-window bit (- ok 1) y vh (bit-and over 0xffffffff) out))))
+    (if (!= rc 0)
+      (let ((i i64 0)) (while (< i 5) (ptr-put-i64! out i 0) (set! i (+ i 1)))))
+    (return rc)))

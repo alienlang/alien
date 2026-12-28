@@ -53,4 +53,6 @@
     (list "am_layout_s_flex_positions" "am_layout_s_place_lines" "am_layout_s_size" "am_layout_s_scroll"
           "am_layout_s_flex_resolve" "am_layout_s_flex" "am_layout_s_widths" "am_layout_s_lines" "am_layout_s_place"
           "am_layout_s_window"
-          "am_layout_s_build" "am_layout_s_add" "am_layout_s_seek" "am_layout_s_anchor" "am_layout_s_rows")))
+          "am_varlist_clamp_height" "am_varlist_init" "am_varlist_set_height" "am_varlist_prefix"
+          "am_varlist_total_height" "am_varlist_find_offset" "am_varlist_anchor_scroll" "am_varlist_window"
+          "am_varlist_set_height_anchored" "am_varlist_window_checked")))

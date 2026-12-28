@@ -3,8 +3,8 @@
 ;;; embedded C11 flex, wrapping and geometry oracles and pinned digests of the child passes and the list window (-O2
 ;;; and -Os, ASan+UBSan, Valgrind, AArch64 via QEMU, Wasm32 via Node), whole-tree digests of the replaced C passes
 ;;; (layout_tree_cases.aln), exact-exit mutants, and an 8-target object audit with --emit-header parity against
-;;; `am_layout.c` and `am_layout_v2.c`, a hidden-symbol `.so` link and a zero-stack Wasm32 verifier pass.
-;;; test_layout_v2_leaf_s.aln executes the variable-height list kernels of the same object.
+;;; `am_layout.c`, a hidden-symbol `.so` link and a zero-stack Wasm32 verifier pass.
+;;; test_layout_v2_leaf_s.aln executes the variable-height list API of the same object.
 ;;; The suite lives in tests/touch/leaf_s/layout_cases/: driver, driver_resolve and driver_geometry (the
 ;;; differential driver and its C11 oracles), mutants (the exact-exit mutant tables), legs (native, whole-tree,
 ;;; AArch64 and Wasm32 runs), audit (the 8-target object gate) and support (shared command and build helpers).

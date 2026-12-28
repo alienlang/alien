@@ -1,0 +1,43 @@
+;;; Call the variable-height list API of am_layout_v2.h the way a 64-bit C caller may: with garbage above every int32_t
+;;; and uint32_t argument in its register. test_layout_v2_leaf_s.aln links this driver to the leaf and to its mutants.
+;;; Exits with the number of the first check that fails.
+
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+
+;; Declare each narrow argument as a full register. Results keep their C width.
+(extern-c vl-clamp "am_varlist_clamp_height" ((h i64)) -> i32)
+(extern-c vl-init "am_varlist_init"
+  ((vl c-ptr) (heights c-ptr) (bit c-ptr) (cap i64) (count i64) (init c-ptr) (h i64)) -> i32)
+(extern-c vl-set "am_varlist_set_height" ((vl c-ptr) (idx i64) (h i64) (out c-ptr)) -> i32)
+(extern-c vl-prefix "am_varlist_prefix" ((vl c-ptr) (k i64)) -> i64)
+(extern-c vl-window "am_varlist_window" ((vl c-ptr) (y i64) (vh i64) (over i64) (out c-ptr)) -> i32)
+(extern-c vl-anchored "am_varlist_set_height_anchored"
+  ((vl c-ptr) (idx i64) (h i64) (anchor i64) (y i64) (vh i64) (out-delta c-ptr) (out-y c-ptr)) -> i32)
+
+;; The 32-bit pattern of x under garbage.
+(def- dirty ((x i64)) -> i64 (+ (fxshl 19088743 32) (fxand x 4294967295)))
+
+;; First failing check, or 0. `out` holds the change, the scroll and then a window.
+(def- checks ((vl int) (heights int) (bit int) (out int)) -> i64 !ffi
+  (cond
+    ((not (and (= (vl-clamp (dirty -5)) 16) (= (vl-clamp (dirty 70000)) 65536) (= (vl-clamp (dirty 17)) 17))) 100)
+    ((not (= (vl-init vl heights bit (dirty 5) (dirty 4) 0 (dirty 20)) 0)) 101)
+    ((not (and (= (ffi-read-u32 vl 16) 5) (= (ffi-read-u32 vl 20) 4) (= (ffi-read-i32 heights 12) 20)
+               (= (ffi-read-i64 bit 32) 80) (= (vl-init vl heights bit (dirty 3) (dirty 4) 0 (dirty 20)) -7))) 102)
+    ((not (and (= (vl-set vl (dirty 1) (dirty 30) out) 0) (= (ffi-read-i64 out 0) 10)
+               (= (vl-set vl (dirty 4) (dirty 30) out) -7))) 103)
+    ((not (and (= (vl-prefix vl (dirty 2)) 50) (= (vl-prefix vl (dirty 9)) 90))) 104)
+    ((not (and (= (vl-window vl 25 10 (dirty 1) (+ out 16)) 0) (= (ffi-read-u32 out 16) 0)
+               (= (ffi-read-u32 out 20) 3) (= (ffi-read-i64 out 48) 25))) 105)
+    ((not (and (= (vl-anchored vl (dirty 1) (dirty 35) (dirty 2) 10 30 out (+ out 8)) 0) (= (ffi-read-i64 out 0) 5)
+               (= (ffi-read-i64 out 8) 15))) 106)
+    ((not (and (= (vl-anchored vl (dirty 1) (dirty 30) (dirty 1) 10 30 out (+ out 8)) 0) (= (ffi-read-i64 out 0) -5)
+               (= (ffi-read-i64 out 8) 10))) 107)
+    (t 0)))
+
+(def main () -> i64 !ffi
+  (let* ((vl (c-calloc 1 24)) (heights (c-calloc 5 4)) (bit (c-calloc 6 8)) (out (c-calloc 7 8))
+         (rc (if (or (= vl 0) (= heights 0) (= bit 0) (= out 0)) 99 (checks vl heights bit out))))
+    (c-free out) (c-free bit) (c-free heights) (c-free vl)
+    rc))
