@@ -120,7 +120,40 @@ static inline int ampk_read_once(const ampk_reader *r, uint64_t off, uint8_t *ds
 }
 AMPK_INTERNAL int ampk_read_exact(const ampk_reader *r, uint64_t off, uint8_t *dst, size_t n);
 #if defined(__wasm__)
-AMPK_INTERNAL int ampk_wasm_is_open_model(const ampk_model *m);
+/* Wasm32 C bridge to ampk_wasm_s.als, with slices passed as base and length. */
+typedef struct ampk_wasm_io {
+    uint64_t size, off, total;
+    size_t buf, got;
+    uint32_t n, gen, req, pos, kind, seq, state, pass, width, height;
+    size_t model, out_w, out_h;
+} ampk_wasm_io;
+_Static_assert(sizeof(ampk_wasm_io) == 88 && offsetof(ampk_wasm_io, buf) == 24 && offsetof(ampk_wasm_io, got) == 28 &&
+    offsetof(ampk_wasm_io, n) == 32 && offsetof(ampk_wasm_io, kind) == 48 && offsetof(ampk_wasm_io, state) == 56 &&
+    offsetof(ampk_wasm_io, model) == 72 && offsetof(ampk_wasm_io, out_h) == 80, "Wasm open I/O ABI");
+
+typedef int64_t ampk_wasm_step_fn(uint8_t *, int64_t, uint8_t *, int64_t, const uint32_t *, uint32_t *, ptrdiff_t);
+AMPK_INTERNAL ampk_wasm_step_fn ampk_wasm_s_step, ampk_wasm_s_image_step;
+AMPK_INTERNAL uint64_t ampk_wasm_initial_extent(void);
+AMPK_INTERNAL uint64_t ampk_wasm_retained_bytes(void);
+AMPK_INTERNAL int64_t ampk_wasm_s_unsupported(const uint32_t *opts);
+AMPK_INTERNAL int64_t ampk_wasm_s_admit(size_t begin, const uint8_t *prefix, size_t n, uint64_t size,
+    const uint32_t *opts, uint8_t *out, uint32_t *gen, uint32_t *err);
+AMPK_INTERNAL int64_t ampk_wasm_s_prefix(size_t tier_ok, size_t validate_rc);
+AMPK_INTERNAL int64_t ampk_wasm_s_begin(int64_t planned, uint64_t size, const uint8_t *prefix, int64_t prefix_len,
+    const uint32_t *opts, const uint8_t *prep, int64_t prep_len, uint8_t *slab, int64_t slab_len,
+    uint8_t *reads, int64_t reads_len, uint32_t *gen);
+AMPK_INTERNAL int64_t ampk_wasm_s_abort(size_t gen), ampk_wasm_s_finish(size_t gen, uint64_t size, uint32_t *out);
+AMPK_INTERNAL ptrdiff_t ampk_wasm_s_settle(size_t gen, ptrdiff_t rc);
+AMPK_INTERNAL int64_t ampk_wasm_s_write(size_t gen, size_t request, size_t offset, size_t n,
+    const uint8_t *stage, int64_t stage_len, uint8_t *slab, int64_t slab_len);
+AMPK_INTERNAL int64_t ampk_wasm_s_bulk(uint8_t *slab, int64_t slab_len), ampk_wasm_s_close(const uint8_t *model);
+AMPK_INTERNAL void *ampk_wasm_s_ingress(const uint8_t *slab, int64_t slab_len, uint32_t *cap);
+AMPK_INTERNAL ptrdiff_t ampk_wasm_s_stat(size_t rc, const uint8_t *record, int64_t record_len, uint64_t *out);
+AMPK_INTERNAL int64_t ampk_wasm_s_move(uint8_t *dst, int64_t dst_len, const uint8_t *src, int64_t src_len);
+AMPK_INTERNAL int64_t ampk_wasm_s_fill(uint8_t *dst, int64_t dst_len, size_t v);
+AMPK_INTERNAL int64_t ampk_wasm_s_compare(const uint8_t *a, int64_t a_len, const uint8_t *b, int64_t b_len);
+AMPK_INTERNAL int ampk_wasm_run(struct ampk_wasm_io *io, const ampk_reader *r, const ampk_open_opts *o, void *out, ampk_err *e,
+    ampk_wasm_step_fn *step);
 #endif
 typedef int (*ampk_tok_iter_fn)(const void *ctx, uint32_t idx, int32_t *out);
 AMPK_INTERNAL int ampk_prefill_iter(ampk_model *m, int32_t n, ampk_tok_iter_fn iter, const void *ctx, ampk_err *e);
@@ -227,7 +260,5 @@ AMPK_INTERNAL int64_t
     ampk_open_find_cg0(AMPK_RO), ampk_open_build_cg_dir(AMPK_RO, AMPK_RW, AMPK_RO),
     ampk_pool_e3_fmt_sysfs(AMPK_RW, AMPK_RO, int64_t), ampk_pool_e3_collect_cpus(AMPK_RO, AMPK_RW, int64_t, int64_t),
     ampk_pool_e3_select_big_tiers(AMPK_RO, AMPK_RO, AMPK_RW, int64_t),
-    ampk_pool_e4_init_cfg(int64_t, int64_t, int64_t, int64_t),
-    ampk_pool_e7_spin_expired(int64_t, int64_t, int64_t, int64_t, AMPK_RW),
     ampk_pool_e11_plan(int64_t, int64_t, int64_t, int64_t);
 #endif /* AMPK_RT_INTERNAL_H */

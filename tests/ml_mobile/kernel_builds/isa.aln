@@ -81,8 +81,8 @@
   (def- xreg-p ((o str)) -> bool
     (or (equal o "xzr") (and (fx>= (len o) 2) (s/starts-with o "x") (s/digits-p (sub o 1 (len o))))))
 
-  ;; True for the only inline assembly the units hold: the FP environment's mrs and msr of FPCR and FPSR. Labels and
-  ;; directives (.reloc, .org, section switches, raw data) never match.
+  ;; Inline assembly is limited to FPCR/FPSR access and the pool's operand-free yield hint.
+  ;; Labels and directives (.reloc, .org, section switches, raw data) never match.
   (def- inline-asm-ok-p ((st str)) -> bool
     (let* ((d (string-downcase (s/trim st)))
            (f (s/split-ws d))
@@ -90,7 +90,7 @@
            (ops (s/split-char (s/trim (sub d (len m) (len d))) ","))
            (a (if (pairp ops) (s/trim (car ops)) ""))
            (b (if (and (pairp ops) (pairp (cdr ops)) (null (cdr (cdr ops)))) (s/trim (car (cdr ops))) "")))
-      (or (equal d "")
+      (or (equal d "") (equal d "yield")
           (and (equal m "mrs") (xreg-p a) (ka/has-word (list "fpcr" "fpsr") b))
           (and (equal m "msr") (ka/has-word (list "fpcr" "fpsr") a) (xreg-p b)))))
 
@@ -190,7 +190,7 @@
           (cond
             ((fx> asm-bad 0)
              (print-err (cat "[FAIL] ISA audit " (cat label (cat ": " (cat (str asm-bad)
-                 " inline assembly statements outside the allowlist (mrs/msr of FPCR and FPSR)"))))) 1)
+                 " inline assembly statements outside the allowlist (mrs/msr of FPCR and FPSR, yield)"))))) 1)
             ((fx> raw 0)
              (print-err (cat "[FAIL] ISA audit " (cat label (cat ": " (cat (str raw)
                  " raw encodings in executable code the reassembly cannot vet"))))) 1)

@@ -123,7 +123,7 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
       error messages. The speech and full profiles link the object.
     - `ampk_scalar_s.o` from `ext/ml_mobile/ampk_scalar_s.als` quantizes A8 blocks and computes Q8_0, Q4_0,
       Q4_K and Q6_K dots. ELF64 builds include the `const-ptr-table` in `ampk_tier_scalar_s.als`.
-      Mach-O and Wasm32 define the table in `ampk_tiers.c`.
+      Mach-O and Wasm32 define the table in `ampk_cpu.c`.
     - `sample_e10_native.o` from `ext/ml_mobile/ampk_sample_s.als` implements greedy and top-k sampling.
     - `math_e10_native.o` builds from `ext/ml_mobile/ampk_math_e10_s.als`. `vision_e10_native.o` builds from
       `ext/ml_mobile/leaves/ampk_vision_e10_s.als`. The runtime also links

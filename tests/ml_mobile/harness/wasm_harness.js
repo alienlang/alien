@@ -58,12 +58,12 @@ if (low < 67108864 || stack >= scratch || !cap || !base || next > 67108864 || en
 }
 if ((a.alien_wasm_alloc(end - next) >>> 0) !== next) fail(`harness: failed to pin C region [${low}, ${end})`);
 if (typeof a.alien_wasm_free === 'function') a.alien_wasm_free(base, probe);
-// IN "@symbols" stands for a "NAME ADDRESS" line per exported data symbol and per exported function in the table.
-function symbols() {
+function symbols() { // Stripped Wasm function names are numeric indices.
   const lines = [];
   for (const [name, x] of Object.entries(c)) {
     if (x instanceof WebAssembly.Global) lines.push(name + ' ' + (x.value >>> 0));
-    if (typeof x === 'function') for (let i = 0; i < ct.length; i++) if (ct.get(i) === x) lines.push(name + ' ' + i);
+    if (typeof x === 'function' && /^\d+$/.test(x.name))
+      for (let i = 0; i < ct.length; i++) if (ct.get(i)?.name === x.name) lines.push(name + ' ' + i);
   }
   return Buffer.from(lines.join('\n'));
 }

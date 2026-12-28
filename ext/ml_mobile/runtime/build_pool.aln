@@ -1,0 +1,38 @@
+#!/usr/bin/env alien-run
+;;; Build the native, IR-verified pool with its single C ABI import.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Bare native objects use the host's wait API. Explicit targets select their own.
+;; --posix-condvar after the output path selects the condition variables for a Linux test.
+(def- pool-platform ((target str) (posix bool)) -> str !exec
+  (cond
+    (posix "xa-mlm-pool-posix")
+    ((s/contains target "-linux") "xa-mlm-pool-futex")
+    ((s/contains target "-apple") "xa-mlm-pool-posix")
+    (t (let ((os (sh/exec-cmd (list "uname" "-s") "")))
+         (if (not (fx= (at os 0) 0)) (error "build_pool: uname -s failed"))
+         (if (equal (s/trim (at os 1)) "Linux") "xa-mlm-pool-futex" "xa-mlm-pool-posix")))))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (let* ((args (cdr (sys-argv)))
+         (target (car args))
+         (posix (equal (cddr args) (list "--posix-condvar")))
+         (flags (if posix nil (cddr args)))
+         (x64 (s/starts-with target "x86-64-"))
+         ; Both x86-64 Linux and bare objects use the same ELF SysV ABI. The
+         ; freestanding target enables the compiler's explicit ISA allowlist.
+         (object-target (if (and x64 (s/starts-with target "x86-64-linux")) "x86-64-none" target))
+         (defs (cat (cond (x64 "xa-mlm-pool-pause,")
+                          ((s/contains target "aarch64-") "xa-mlm-pool-yield,")
+                          (t "xa-mlm-pool-no-hint,"))
+                    (pool-platform target posix) ",xa-mlm-pool-common,xa-mlm-pool-entrypoints"))
+         (result (sh/exec-cmd
+                   (append (list "build/alien" "--alien-s" "--hidden" "-Os" "--verify-ir"
+                                 "--allow-extern-leaf" "ampk_pool_host:6:gpr"
+                                 "--file" "ext/ml_mobile/ampk_pool_s.als" "--quoted-def" defs
+                                 "--target" object-target "--out-obj" (cadr args))
+                           (if (equal object-target "x86-64-none") (cons "--allow-priv-isa" flags) flags)) "")))
+    (if (not (fx= (at result 0) 0)) (print-err (cat (at result 1) (at result 2))))
+    (at result 0)))

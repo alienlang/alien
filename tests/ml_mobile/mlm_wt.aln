@@ -299,7 +299,7 @@
         (let ((lines (s/split-lines (s/trim (checked (list nm "-Agj" "--defined-only" lib))))))
           (checked (list cc obj lib "-lm" "-o" exe))
           (checked (list exe))
-          (if (and (pairp lines) (archive-lines lines (archive-sym-prefix os))
+          (if (and (pairp lines) (tc/archive-symbols-ok lines apple)
                    (check-names nm (cat dir "/xxh64_native.o") "xxh64" apple)
                    (check-names nm (cat dir "/ampk_run_s.o") "run" apple)
                    (check-names nm (cat dir "/tok_native.o") "tok" apple)

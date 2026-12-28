@@ -114,7 +114,7 @@
 
   ;; The baseline executor units a native build links (the DotProd unit is compiled on its own).
   (def- native-units () -> (list str)
-    (list "ext/ml_mobile/ampk_tier_neon.c" "ext/ml_mobile/ampk_tiers.c"
+    (list "ext/ml_mobile/ampk_tier_neon.c"
           "ext/ml_mobile/ampk_cpu.c"))
 
   ;; Run a built test program and require exit 0, its [PASS] marker, optional extra substring, and zero [FAIL] lines.

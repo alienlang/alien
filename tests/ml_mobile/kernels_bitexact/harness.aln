@@ -22,7 +22,7 @@
 
   ;; The baseline executor units every harness links (the AArch64 tier units compile to nothing elsewhere).
   (def- kernel-srcs () -> (list str)
-    (list "ext/ml_mobile/ampk_tier_neon.c" "ext/ml_mobile/ampk_tiers.c"
+    (list "ext/ml_mobile/ampk_tier_neon.c"
           "ext/ml_mobile/ampk_cpu.c"))
 
   ;; The inputs of the hosted harness, the FP wrapper and DotProd objects excluded.
@@ -338,7 +338,7 @@
              (uflags (cond
                        ((and relaxed (s/contains src "ampk_tier_wasm_relaxed"))
                         (append extra (list "-mrelaxed-simd")))
-                       ((and relaxed (or (s/contains src "ampk_tiers") (s/contains src "ampk_cpu")))
+                       ((and relaxed (s/contains src "ampk_cpu"))
                         (append extra (list "-DAMPK_WASM_RELAXED_BUILD")))
                        (t extra)))
              (c (sh/exec-cmd (cons cl (append (tc/base-flags)

@@ -689,6 +689,20 @@
       ((not (= (get-or syms "ampk_quant_a8_32_scalar" 0) 0)) 0)
       (t -1)))
 
+  ;; Check canonical selection pointers for all four AArch64 tiers.
+  ;; Scalar can be forced by name. Automatic selection starts at the baseline NEON tier.
+  (def- chk-a64-selection ((select (fn (i64) int !ffi)) (supported (fn (int i64) i64 !ffi)) (rows (list (pair i64 str)))) -> i64 !ffi
+    (if (null rows)
+      0
+      (let* ((row (car rows)) (mask (car row)) (name (cdr row))
+             (named (x-find-tier name))
+             (selected (if (fx< mask 0) (x-scalar) (funcall select mask))))
+        (if (and (not (= named 0)) (= selected named) (fx= (funcall supported named (if (fx< mask 0) 0 mask)) 1))
+          (chk-a64-selection select supported (cdr rows))
+          (progn
+            (puts 2 (bytes-concat (list "[FAIL] AArch64 selection entry " name " mask=" (str mask) "\n")))
+            1)))))
+
   ;; Full dispatch test body shared by native and Wasm32 entrypoints. sym-text holds the "NAME ADDRESS" lines of the artifact.
   ;; In a feature mask bit 0 is ASIMDDP and bit 1 is I8MM; detected is what ampk_cpu_detect reports, and select and supported
   ;; call ampk_select_tier and ampk_tier_supported with the features that ampk_cpu_from_hwcap makes of a mask. select takes
@@ -720,15 +734,20 @@
                          (fx+ (expect-tier psz "forced mask: I8MM without DotProd" (funcall select 2) i8)
                               (fx+ (expect-tier psz "forced mask: DotProd and I8MM" (funcall select 3) both)
                                    (expect-tier psz "registry lookup" (x-find-tier want) want))))))
+           (ba (if (fx= tk 1)
+                 (chk-a64-selection select supported (list (cons -1 "scalar") (cons 0 "neon") (cons 1 "dotprod")
+                                          (cons 2 "neon") (cons 3 "i8mm")))
+                 0))
            (bs (chk-supported-rows supported (supported-rows tk) 0))
            (_ (if (not (fx= bs 0)) (puts 2 "[FAIL] dispatch: ampk_tier_supported feature matrix mismatch\n") 0))
            (bt (chk-tier-tables psz (tier-codes tk) syms bias 0))
            (_ (if (not (fx= bt 0)) (puts 2 "[FAIL] dispatch: a tier table entry points at the wrong function\n") 0))
-           (b3 (fx+ b2 (fx+ bs bt)))
+           (b3 (fx+ (fx+ b2 ba) (fx+ bs bt)))
            (b4 (if (fx= b3 0) (run-tier alloc-fn free-fn psz (funcall select -1)) b3)))
       (if (not (fx= b4 0))
         1
         (progn
+          (if (fx= tk 1) (puts 1 "[PASS] AArch64 selection table: scalar, neon, dotprod, i8mm\n") 0)
           (puts 1 (bytes-concat (list "[PASS] dispatch selects " want
                                       " on this CPU and its kernels run and match the scalar tier; every table entry is its tier's own function; the forced masks select their tiers\n")))
           0)))))

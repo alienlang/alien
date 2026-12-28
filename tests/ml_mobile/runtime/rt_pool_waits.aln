@@ -1,0 +1,114 @@
+;;; Exercise the native Linux worker pool against real futexes and an in-memory sysfs fixture.
+;;; With --posix-condvar, run the sleep and wake checks on the condition-variable build of the pool.
+
+(import rt_ffi_common :as fc)
+
+(extern-c c-alarm "alarm" ((seconds u32)) -> u32)
+(extern-c c-usleep "usleep" ((micros u32)) -> i32)
+(extern-c c-posix-memalign "posix_memalign" ((out c-ptr) (align u64) (size u64)) -> i32)
+(extern-c c-pool-size "ampk_pool_struct_bytes" ((threads u32)) -> u64)
+(extern-c c-pool-init "ampk_pool_init"
+  ((pool c-ptr) (threads u32) (stack u64) (unpinned i32) (used c-ptr)) -> i32)
+(extern-c c-pool-run "ampk_pool_run" ((pool c-ptr) (total u32) (fn c-ptr) (ctx c-ptr)) -> i32)
+(extern-c c-pool-destroy "ampk_pool_destroy" ((pool c-ptr)) -> void)
+(extern-c c-callback "mlm_pool_audit_cb" ((kind u32)) -> c-ptr)
+(extern-c c-probe-init "mlm_pool_probe_init" ((p c-ptr)) -> i64)
+(extern-c c-reset "mlm_pool_probe_reset" ((mode i64)) -> i64)
+(extern-c c-read "mlm_pool_probe_read" ((slot i64)) -> i64)
+(extern-c c-arm "mlm_pool_probe_arm" () -> i64)
+
+;; Initialize with six synthetic CPUs and confirm the observed opens and all three worker masks.
+(def- check-paths ((pool int) (mode i64) (paths i64) (metric str)) -> bool (!ffi !io)
+  (c-reset mode)
+  (if (not (fx= (c-pool-init pool 4 65536 0 (ffi-null-ptr)) 0))
+    (progn (print-err (cat "[FAIL] pool sysfs: init for " metric)) nil)
+    (let* ((_ (c-pool-destroy pool))
+           (opened (c-read 0))
+           (pinned (c-read 1)))
+      (if (and (fx= opened paths) (fx= pinned 3))
+        (progn (print (cat "[PASS] pool sysfs: " metric ", 25-byte suffix, 3 big-core worker masks")) t)
+        (progn (print-err (cat "[FAIL] pool sysfs: " metric ", matched paths=" (str opened)
+                              ", pinned workers=" (str pinned))) nil)))))
+
+;; Wait for the workers to reach the host wait call, then give them a 3 ms idle period.
+(def- park-workers ((waits i64) (attempts i64)) -> bool !ffi
+  (cond
+    ((fx>= (c-read 2) waits) (fx= (c-usleep 3000) 0))
+    ((or (fx= attempts 0) (not (fx= (c-usleep 1000) 0))) nil)
+    (t (park-workers waits (fx- attempts 1)))))
+
+;; Verify four items per job and the work and completion wake counts.
+(def- run-jobs ((pool int) (cb int) (items int) (job i64)) -> bool (!ffi !io)
+  (if (fx> job 4)
+    t
+    (let* ((work (c-read 3))
+           (done (c-read 5))
+           (next (fx+ (c-read 2) 3))
+           (_ (c-arm))
+           (rc (c-pool-run pool 4 cb items)))
+      (cond
+        ;; The wake counter is updated after the syscall returns on the worker.
+        ((not (park-workers next 1000))
+         (progn (print-err "[FAIL] pool waits: workers did not go back to sleep") nil))
+        ((or (not (fx= rc 0)) (not (fx= (c-read 3) (fx+ work 3))) (fx<= (c-read 5) done)
+             (not (= (ffi-read-u64 items 0) (fx* job 4))))
+         (print-err (cat "[FAIL] pool waits: dispatch rc=" (str rc) ", workers woken=" (str (fx- (c-read 3) work))
+                         ", completion wakes=" (str (fx- (c-read 5) done))))
+         nil)
+        (t (run-jobs pool cb items (fx+ job 1)))))))
+
+;; Exercise both the normal spin budget and four requested threads on one available CPU.
+;; Three workers sleep once at startup and once after each of four jobs, and every sleep ends in one wake.
+;; A futex wait can also return before it sleeps, so only condition variables pair every completion wait.
+(def- check-waits ((pool int) (items int) (mode i64) (label str)) -> bool (!ffi !io)
+  (c-reset mode)
+  (ffi-write-u64 items 0 0)
+  (if (not (fx= (c-pool-init pool 4 65536 1 (ffi-null-ptr)) 0))
+    (progn (print-err (cat "[FAIL] pool waits: init for " label)) nil)
+    (let* ((jobs-ok (if (park-workers 3 1000)
+                        (run-jobs pool (c-callback 1) items 1)
+                        (progn (print-err "[FAIL] pool waits: workers did not go to sleep") nil)))
+           (before (c-read 3))
+           (_ (c-pool-destroy pool)))
+      (cond
+        ((not jobs-ok) nil)
+        ((not (fx= (c-read 3) (fx+ before 3)))
+         (print-err "[FAIL] pool waits: shutdown did not wake all workers") nil)
+        ((not (and (fx= (c-read 2) 15) (fx= (c-read 3) 15) (or (fx< mode 5) (fx= (c-read 4) (c-read 5)))))
+         (print-err (cat "[FAIL] pool waits: " label ", expected 15 paired work waits, got " (counts))) nil)
+        (t (print (cat "[PASS] pool waits: " label ", 2 ms worker, 3 ms idle, dispatch, completion and shutdown wakes, "
+                       (counts))) t)))))
+
+(def- counts () -> str !ffi
+  (cat "work waits/wakes " (str (c-read 2)) "/" (str (c-read 3))
+       ", completion waits/wakes " (str (c-read 4)) "/" (str (c-read 5))))
+
+;; Bound any missed-wake hang in the child and release its native memory after the checks.
+(def main () -> i64 (!ffi !io)
+  (let* ((out (fc/xalloc 8))
+         (items (fc/xalloc 8))
+         (probe (fc/xalloc 32))
+         (bytes (c-pool-size 4))
+         (pool (if (and (not (= out 0)) (fx> bytes 0) (fx= (c-posix-memalign out 64 bytes) 0))
+                 (ffi-read-ptr out 0)
+                 0))
+         (_ (c-alarm 10))
+         (posix (fx> (len (sys-argv)) 1))
+         (ok (and (not (= items 0)) (not (= pool 0)) (not (= probe 0))
+                  (fx= (c-probe-init probe) 0)
+                  (if posix
+                    (and (check-waits pool items 5 "POSIX condvar, four threads, six CPUs")
+                         (check-waits pool items 6 "POSIX condvar, four threads, one CPU"))
+                    (and (check-paths pool 1 6 "/cpufreq/cpuinfo_max_freq")
+                         (check-paths pool 2 12 "/cpufreq/scaling_max_freq")
+                         (check-waits pool items 4 "futex, four threads, six CPUs")
+                         (check-waits pool items 3 "futex, four threads, one CPU"))))))
+    (c-alarm 0)
+    (fc/xfree pool)
+    (fc/xfree probe)
+    (fc/xfree items)
+    (fc/xfree out)
+    (if ok
+      (progn (print (if posix "[PASS] pool host probe: POSIX condvar sleep and wake"
+                      "[PASS] pool host probe: sysfs, placement, sleep and wake")) 0)
+      1)))

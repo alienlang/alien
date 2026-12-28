@@ -2,13 +2,14 @@
 ;;; bench/ml_mobile/size_report.aln -- Section 7.11 component & shipping profile footprint report
 ;;; (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 7.11 and Section 12).
 ;;; Measures per-component stripped binary bytes on Linux AArch64 (via ld.lld) and wasm32 (via wasm-ld),
-;;; hosted -Os object sizes of ampk_open.c + ampk_pool.c, real Apple -dead_strip
+;;; hosted -Os object sizes of the open and pool objects, real Apple -dead_strip
 ;;; (size -m section sum + otool -l __LINKEDIT growth with ampk_apple.m) when running on macOS, and
 ;;; real Android NDK aarch64-linux-android35 stripped libampk.so (with ampk_jni.c and 16 KiB LOAD
 ;;; alignment) when ANDROID_NDK_HOME / ANDROID_NDK is set. Missing optional toolchains print [SKIP].
 ;;; Usage: size_report.aln [--check]
 
 (import sh :as sh)
+(import devtools.mlm_wasm_build :as mwb)
 (import str :as s)
 
 ;; Find tool via env var (path or PATH lookup) or default PATH lookup.
@@ -41,7 +42,6 @@
           (list (list "ext/ml_mobile/ampk_tier_neon.c" "-O2" "-march=armv8-a")
                 (list "ext/ml_mobile/ampk_tier_dotprod.c" "-O2" "-march=armv8.2-a+dotprod")
                 (list "ext/ml_mobile/ampk_tier_i8mm.c" "-O2" "-march=armv8.2-a+dotprod+i8mm")
-                (list "ext/ml_mobile/ampk_tiers.c" "-Oz" "-march=armv8-a")
                 (list "ext/ml_mobile/ampk_cpu.c" "-Oz" "-march=armv8-a")))
     (cons "attn-norms-ops"
           (list (list "ext/ml_mobile/ampk_ops_text.c" "-O2" "-march=armv8-a")))
@@ -67,7 +67,6 @@
   (list
     (cons "text-kernels"
           (list (cons "ext/ml_mobile/ampk_tier_wasm.c" "-Os")
-                (cons "ext/ml_mobile/ampk_tiers.c" "-Oz")
                 (cons "ext/ml_mobile/ampk_cpu.c" "-Oz")))
     (cons "attn-norms-ops"
           (list (cons "ext/ml_mobile/ampk_ops_text.c" "-Oz")))
@@ -258,7 +257,8 @@
         (list "ext/ml_mobile/ampk_math_e10_s.als" "" "math")
         (list "ext/ml_mobile/ampk_sample_s.als" "" "sample")
         (list "ext/ml_mobile/leaves/ampk_vision_e10_s.als" "" "vision")
-        (list "ext/ml_mobile/ampk_ops_speech_s.als" "" "speech")))
+        (list "ext/ml_mobile/ampk_ops_speech_s.als" "" "speech")
+        (list "ext/ml_mobile/runtime/ampk_cpu_tiers_s.als" "xa-mlm-cpu-tiers-src" "cpu-tiers")))
 
 ;; Compile the shipping leaves once per target and propagate the first error.
 (def- build-e10-set-loop ((specs (list (list str))) (tgt str) (dir str) (sfx str) (acc (list str)))
@@ -275,20 +275,25 @@
 ;; Include the full math object once, keeping speech/vision leaves strictly out of unrelated profiles.
 (def- e10-prof-objs ((e10 (list str)) (prof str)) -> (list str)
   (cond
-    ((equal prof "text") (list (nth 0 e10) (nth 1 e10) (nth 2 e10)))
-    ((equal prof "vision") (list (nth 0 e10) (nth 1 e10) (nth 2 e10) (nth 3 e10)))
-    ((equal prof "speech") (list (nth 0 e10) (nth 1 e10) (nth 2 e10) (nth 4 e10)))
+    ((equal prof "text") (list (nth 0 e10) (nth 5 e10) (nth 1 e10) (nth 2 e10)))
+    ((equal prof "vision") (list (nth 0 e10) (nth 5 e10) (nth 1 e10) (nth 2 e10) (nth 3 e10)))
+    ((equal prof "speech") (list (nth 0 e10) (nth 5 e10) (nth 1 e10) (nth 2 e10) (nth 4 e10)))
     (t e10)))
 
 ;; Select component-specific Wave E10 leaf object(s) matching component name.
 (def- e10-comp-objs ((e10 (list str)) (name str)) -> (list str)
   (cond
-    ((equal name "text-kernels") (list (nth 0 e10)))
+    ((equal name "text-kernels") (list (nth 0 e10) (nth 5 e10)))
     ((or (equal name "attn-norms-ops") (equal name "full-attn")) (list (nth 1 e10)))
     ((equal name "speech-ops-whisper") (list (nth 1 e10) (nth 4 e10)))
     ((equal name "sampler-tok-decode") (list (nth 2 e10)))
     ((equal name "vision-ops") (list (nth 1 e10) (nth 3 e10)))
     (t nil)))
+
+;; Build the native pool including its verified host import.
+(def- build-pool ((tgt str) (out str) (flags (list str))) -> (vec any) (!fs-ro !exec)
+  (sh/exec-cmd (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/runtime/build_pool.aln" tgt out)
+                       flags) ""))
 
 ;; Build the native leaf objects in order, preserving the first failing command and all output paths.
 (def- build-fs-native-loop ((fmt str) (plat str) (minos str) (dir str) (sfx str) (specs (list (list str)))
@@ -297,7 +302,12 @@
     (cons status (reverse paths))
     (let* ((sp (car specs)) (obj (cat dir "/" (nth 2 sp) "_" sfx ".o"))
            (next (if (fx= (at status 0) 0)
-                   (build-fs-leaf-obj (car sp) (cadr sp) "aarch64-none" fmt plat minos obj) status)))
+                   (if (equal (cadr sp) "xa-mlm-pool-src")
+                     (if (equal fmt "macho64")
+                       (build-pool (if (equal plat "ios") "aarch64-apple-ios" "aarch64-apple-none")
+                                   obj (list "--minos" minos))
+                       (build-pool "aarch64-none" obj nil))
+                     (build-fs-leaf-obj (car sp) (cadr sp) "aarch64-none" fmt plat minos obj)) status)))
       (build-fs-native-loop fmt plat minos dir sfx (cdr specs) next (cons obj paths)))))
 
 ;; The validator module: both leaf files and the C ABI, joined like the Makefile does.
@@ -320,7 +330,8 @@
               ("ext/ml_mobile/ampk_metal_meta_leaf_s.als" "" "metal_meta_native")
               ("ext/ml_mobile/ampk_metal_e3_s.als" "" "metal_e3_native")
               ("ext/ml_mobile/ampk_host_e3_s.als" "" "host_e3_native"))
-      (list (list (validator-src dir) (validator-defs hosted) "ampk_validate_plan_s")))
+      (list (list (validator-src dir) (validator-defs hosted) "ampk_validate_plan_s"))
+      (if hosted '(("ext/ml_mobile/ampk_pool_s.als" "xa-mlm-pool-src" "pool")) nil))
     (vec 0 "" "") nil))
 
 ;; Reserve the incremental AArch64 object bytes (including symbol overhead) for ampk_view_tail.
@@ -339,19 +350,25 @@
          (r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_ffi_state.aln" "aarch64-none" obj) "")))
     (if (fx= (at r 0) 0) (len (read-file obj)) (error (cat "hosted FFI state: " (at r 2))))))
 
-;; Measure hosted -Os `.text+.data` of ampk_open.c + ampk_pool.c (POSIX units without
+;; Measure hosted -Os `.text+.data` of the open and pool objects (POSIX units without
 ;; freestanding AArch64 sysroot); freestanding ampk_open_fits_s.als is linked directly into AArch64 .so profiles.
 (def- measure-hosted-open-pool ((cl str) (dir str)) -> (pair bool i64) (!io !fs-ro !exec)
   (let* ((o1 (cat dir "/open_h.o")) (o2 (cat dir "/pool_h.o"))
          (c1 (sh/exec-cmd (cons cl (append (base-flags) (list "-Os" "-c" "ext/ml_mobile/ampk_open.c" "-o" o1))) ""))
-         (c2 (sh/exec-cmd (cons cl (append (base-flags) (list "-Os" "-c" "ext/ml_mobile/ampk_pool.c" "-o" o2))) "")))
-    (if (not (and (fx= (at c1 0) 0) (fx= (at c2 0) 0)))
+         (c2 (sh/exec-cmd (cons cl (append (base-flags) (list "-Os" "-c" "ext/ml_mobile/ampk_pool.c" "-o" o2))) ""))
+         (o4 (cat dir "/pool_h_s.o"))
+         (os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+         (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
+         (target (cond ((equal os "Darwin") "aarch64-apple-darwin")
+                       ((equal arch "aarch64") "aarch64-none") (t "x86-64-none")))
+         (c4 (build-pool target o4 (if (equal os "Darwin") (list "--minos" "14.0") nil))))
+    (if (not (and (fx= (at c1 0) 0) (fx= (at c2 0) 0) (fx= (at c4 0) 0)))
       (progn (print-err "[FAIL] size_report hosted open+pool compile") (cons nil -1))
       (let ((sz-bin (sh/sys-which "size")))
         (if (null sz-bin)
           (progn (print "[SKIP] size_report hosted open+pool: 'size' tool not found (using 20000 B floor)")
                  (cons t 0))
-          (let* ((r (sh/exec-cmd (list sz-bin o1 o2) ""))
+          (let* ((r (sh/exec-cmd (list sz-bin o1 o2 o4) ""))
                  (tot (if (fx= (at r 0) 0) (parse-size-sum (s/split-lines (at r 1)) 0 0) -1)))
             (if (fx<= tot 0)
               (progn (print-err "[FAIL] size_report failed to parse 'size' output") (cons nil -1))
@@ -367,14 +384,14 @@
            (obj (cat dir (cat "/w32_" (cat (str idx) ".o"))))
            (xfl (cond
                   ((and relaxed (s/contains src "ampk_tier_wasm_relaxed")) (list "-msimd128" "-mrelaxed-simd"))
-                  ((and relaxed (or (s/contains src "ampk_tiers") (s/contains src "ampk_cpu")))
+                  ((and relaxed (s/contains src "ampk_cpu"))
                    (list "-msimd128" "-DAMPK_WASM_RELAXED_BUILD"))
                   ((and speech (s/contains src "ampk_run.c")) (list "-msimd128" "-DAMPK_SPEECH_STRONG=1"))
                   ((s/contains src "ampk_wasi") (list "-msimd128" "-DAMPK_WASI"))
                   (t (list "-msimd128"))))
            (c (sh/exec-cmd (cons cl (append (base-flags)
                                             (append (list "--target=wasm32-unknown-unknown" "-ffreestanding"
-                                                          "-ffunction-sections" "-fdata-sections" opt)
+                                                          "-ffunction-sections" "-fdata-sections" opt "-I" dir)
                                                     (append xfl (list "-c" src "-o" obj))))) "")))
       (if (fx= (at c 0) 0)
         (compile-wasm-units cl (cdr us) relaxed speech dir (fx+ idx 1) (cons obj acc))
@@ -384,9 +401,9 @@
 (def- flatten-wasm ((cs (list (pair str (list (pair str str)))))) -> (list (pair str str))
   (if (null cs) nil (append (cdr (car cs)) (flatten-wasm (cdr cs)))))
 
-;; Every runtime profile includes the PLAN geometry and six-region layout leaves.
+;; Every runtime profile includes the PLAN geometry, six-region layout and open protocol leaves.
 (def- wasm-leaves ((dir str)) -> (list str)
-  (list (cat dir "/ampk_validate_plan_s.o") (cat dir "/layout.o")))
+  (list (cat dir "/ampk_validate_plan_s.o") (cat dir "/layout.o") (cat dir "/ampk_wasm_s.o")))
 
 ;; Report per-component stripped wasm32 SIMD128 .wasm sizes; returns failure count.
 (def- report-wasm-comps ((cl str) (wld str) (cs (list (pair str (list (pair str str)))))
@@ -475,6 +492,7 @@
               (piece (build-wasm-view "ext/ml_mobile/leaves/ampk_tokenize_view_s.als" "" (cat dir "/piece.wasm.o")))
               (layout (sh/exec-cmd (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "-Os"
                                          "--verify-ir" "--file" "ext/ml_mobile/ampk_open_wasm_s.als" "--out-obj" (cat dir "/layout.o")) ""))
+              (_protocol (mwb/protocol-obj dir))
               (wt (build-wt dir "w32" "wasm32-none" ""))
               (fc (cond ((not (fx= (at view 0) 0)) (error (cat "Wasm32 validators: " (at view 2))))
                         ((not (fx= (at piece 0) 0)) (error (cat "Wasm32 tokenizer piece: " (at piece 2))))
@@ -678,7 +696,6 @@
   (list (list "ext/ml_mobile/ampk_tier_neon.c" "-O2" "-march=armv8-a")
         (list "ext/ml_mobile/ampk_tier_dotprod.c" "-O2" "-march=armv8.2-a+dotprod")
         (list "ext/ml_mobile/ampk_tier_i8mm.c" "-O2" "-march=armv8.2-a+dotprod+i8mm")
-        (list "ext/ml_mobile/ampk_tiers.c" "-Oz" "-march=armv8-a")
         (list "ext/ml_mobile/ampk_cpu.c" "-Oz" "-march=armv8-a")
         (list "ext/ml_mobile/ampk_fenv.c" "-O2" "-march=armv8-a")
         (list "ext/ml_mobile/ampk_ops_text.c" "-O2" "-march=armv8-a")
