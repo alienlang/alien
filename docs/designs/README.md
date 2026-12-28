@@ -12,7 +12,7 @@ Canonical live doc: [`../audio-dsp.md`](../audio-dsp.md)
 - [`alien-audio-dsp-phase2-design.md`](audio/alien-audio-dsp-phase2-design.md) (formerly `docs/ALIEN-AUDIO-DSP-PHASE2-DESIGN.md`)
 - [`alien-audio-dsp-phase3-design.md`](audio/alien-audio-dsp-phase3-design.md) (formerly `docs/ALIEN-AUDIO-DSP-PHASE3-DESIGN.md`)
 
-## Compiler, Backends, Verification & Tooling (`docs/designs/compiler/`, 34 docs)
+## Compiler, Backends, Verification & Tooling (`docs/designs/compiler/`, 35 docs)
 
 Canonical live doc: [`../internals.md`](../internals.md)
 
@@ -47,6 +47,7 @@ Canonical live doc: [`../internals.md`](../internals.md)
 - [`multi-target-phase2b-3-design.md`](compiler/multi-target-phase2b-3-design.md) (formerly `docs/MULTI-TARGET-PHASE2B-3-DESIGN.md`)
 - [`refactoring-plan.md`](compiler/refactoring-plan.md) (formerly `docs/REFACTORING-PLAN.md`)
 - [`release-distribution.md`](compiler/release-distribution.md) (Relocatable Alien toolchains)
+- [`run-cache-design.md`](compiler/run-cache-design.md) (Executable cache for `alien --file --run`)
 - [`tradeoff-framework-spec.md`](compiler/tradeoff-framework-spec.md) (full formal normative specification for [`docs/tradeoff-framework.md`](../tradeoff-framework.md))
 - [`wave-t15-design.md`](compiler/wave-t15-design.md) (formerly `docs/WAVE-T15-DESIGN.md`)
 - [`wave-t18-design.md`](compiler/wave-t18-design.md) (formerly `docs/WAVE-T18-DESIGN.md`)

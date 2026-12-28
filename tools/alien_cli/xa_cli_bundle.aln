@@ -103,10 +103,10 @@
 
 ;; Check the CLI and environment bypasses using a single /proc/self/environ read before looking at the cache filesystem.
 (def- xac-macro-cache-enabled-p ((opts xac-Opts)) -> bool (!fs-ro !exec !try)
-  (if (get opts "no-macro-cache")
+  (if (or (get opts "no-macro-cache") (get opts "no-cache"))
     nil
     (let ((eb (xac-read-proc-env)))
-      (and (not (equal (xac-env-in-buf eb "NO_CACHE") "1"))
+      (and (not (equal (xac-env-in-buf eb "NO_CACHE") "1")) (not (equal (xac-env-in-buf eb "ALIEN_NO_CACHE") "1"))
            (not (equal (xac-env-in-buf eb "ALIEN_NO_MACRO_CACHE") "1"))
            (not (equal (xac-env-in-buf eb "ALIEN_NO_DERIVED_CACHE") "1"))
            (not (equal (xac-env-in-buf eb "ALIEN_SCRIPT_NO_CACHE") "1"))))))
@@ -847,7 +847,7 @@
 (def xac-expand-macros-allowed-key-p ((k str)) -> bool
   (or (equal k "lean-out-flag") (equal k "expand-macros") (equal k "file") (equal k "orig-file")
       (equal k "lean-out") (equal k "compiler") (equal k "lib-dir") (equal k "mod-cache")
-      (equal k "no-macro-cache") (equal k "json") (equal k "assemble")))
+      (equal k "no-macro-cache") (equal k "no-cache") (equal k "json") (equal k "assemble")))
 
 ;; Find the first active CLI option key incompatible with --expand-macros.
 (def xac-expand-macros-bad-key ((ks xac-StrList) (opts xac-Opts)) -> any
@@ -964,7 +964,7 @@
 ;; Whitelist option keys permitted alongside --emit-air / --emit-air-l.
 (def xac-emit-air-allowed-key-p ((k str)) -> bool
   (or (equal k "lean-out-flag") (equal k "lean-out")
-      (equal k "emit-air") (equal k "emit-air-l") (equal k "no-macro-cache") (equal k "mod-cache")
+      (equal k "emit-air") (equal k "emit-air-l") (equal k "no-macro-cache") (equal k "no-cache") (equal k "mod-cache")
       (equal k "file") (equal k "orig-file")
       (equal k "compiler") (equal k "lib-dir")
       (equal k "caps") (equal k "shake") (equal k "no-shake")
@@ -1543,7 +1543,7 @@
 
 ;; Return true when `--mod-cache` is not disabled by global or script cache bypass env vars in `eb`.
 (def- xac-mc-enabled-buf-p ((eb any)) -> bool (!fs-ro !exec !try)
-  (and (not (equal (xac-env-in-buf eb "NO_CACHE") "1"))
+  (and (not (equal (xac-env-in-buf eb "NO_CACHE") "1")) (not (equal (xac-env-in-buf eb "ALIEN_NO_CACHE") "1"))
        (not (equal (xac-env-in-buf eb "ALIEN_NO_MOD_CACHE") "1"))
        (not (equal (xac-env-in-buf eb "ALIEN_NO_DERIVED_CACHE") "1"))
        (not (equal (xac-env-in-buf eb "ALIEN_SCRIPT_NO_CACHE") "1"))))
@@ -1597,6 +1597,7 @@
   (let* ((opt-v (get opts "mod-cache"))
          (eb (xac-read-proc-env)))
     (cond
+      ((get opts "no-cache") (cons 'off nil))
       ((not (stringp opt-v))
        (let ((env-v (xac-env-in-buf eb "ALIEN_MOD_CACHE")))
          (if (or (null env-v) (fx= (len env-v) 0) (not (xac-abs-path-p env-v)) (not (xac-mc-enabled-buf-p eb)))

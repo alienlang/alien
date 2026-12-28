@@ -1,0 +1,492 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/toolchain/run_cache_test.aln -- The executable cache behind `alien --file X --run f`:
+;;; a hit and an uncached build give the same executable, output and exit code; every input that can change the program
+;;; changes the key and nothing else does; errors are never kept; damaged, foreign or shared entries are ignored; many
+;;; processes can fill or prune one cache at once; and a cache that cannot be written never fails a build.
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (report))
+
+;; Module with macros the direct expander hands to the sandbox (`vec-set`), a macro name built from a string, a gensym, a
+;; float and a constant `k` for edits.
+(def- leaf-src ((k i64)) -> str
+  (cat "(module rc_leaf\n  (export leaf-val leaf-add leaf-pick)\n  (def leaf-val () -> i64 " (str k) ")\n"
+       "  (defmacro leaf-inner (x) `(let ((v# ,x)) (fx+ v# v#)))\n"
+       "  (defmacro leaf-joined (x) `(fx* 3 ,x))\n"
+       "  (defmacro leaf-add (x y) `(let ((a# ,x) (b# ,y)) (fx+ a# (fx+ b# " (str (fx+ k 1)) "))))\n"
+       "  (defmacro leaf-pick (x)\n"
+       "    (let* ((v (vec-set (vec 1 2) 0 " (str k) ")) (nm (sym \"rc_leaf/leaf-inner\")) (nj (sym (cat \"rc_leaf/\" \"leaf-joined\"))))\n"
+       "      `(let ((r# (,nm ,x)) (q# (,nj ,x))) (cat (str r#) \" \" (str q#) \" \" ,(str (at v 0)) \" \" (f64->str 2.5))))))\n"))
+
+;; Module between the entry and rc_leaf.
+(def- mid-src () -> str
+  "(module rc_mid\n  (import rc_leaf :as lf)\n  (export mid-text)\n  (def mid-text ((x i64)) -> str (cat (lf/leaf-pick x) \" \" (str (lf/leaf-add x (lf/leaf-val))))))\n")
+
+;; Entry whose `main` writes to both streams and whose `fail` stops with a runtime error.
+(def- app-src ((tag str)) -> str
+  (cat "(import rc_mid :as m)\n(import rc_leaf :as lf)\n"
+       "(def main () -> i64 !io (progn (print (cat \"" tag " \" (m/mid-text 4) \" \" (lf/leaf-pick 5))) (print-err \"to stderr\") 0))\n"
+       "(def fail () -> i64 !io (progn (print \"failing\") (error \"stopped\")))\n"))
+
+;; Directory holding `alien` and `alien-compiler`.
+(def- bin-dir () -> str (!exec !fs-ro) (sh/realpath (or (sh/getenv "BUILD") "build")))
+
+;; Create a private directory and return it.
+(def- mk-dir ((p str)) -> str !exec (progn (sh/exec-cmd (list "mkdir" "-m" "0700" "-p" p) "") p))
+
+;; Write the three project files into `dir` and return `dir`.
+(def- project ((dir str) (k i64)) -> str (!fs !exec)
+  (progn (mk-dir dir)
+    (write-file (sh/path-join dir "rc_leaf.aln") (leaf-src k))
+    (write-file (sh/path-join dir "rc_mid.aln") (mid-src))
+    (write-file (sh/path-join dir "app.aln") (app-src "app"))
+    dir))
+
+;; Strings of `xs` that do or do not (`keep`) start with `pfx`, in order.
+(def- pick ((xs (list str)) (pfx str) (keep bool)) -> (list str)
+  (cond
+    ((null xs) nil)
+    ((eq (string-eq-at (car xs) 0 pfx) keep)
+     (cons (car xs) (pick (cdr xs) pfx keep)))
+    (t (pick (cdr xs) pfx keep))))
+
+;; Lines of `text` that do or do not (`keep`) start with `pfx`.
+(def- pick-lines ((text str) (pfx str) (keep bool)) -> str (string-join (pick (s/split-lines text) pfx keep) "\n"))
+
+;; Sum of a list of failure counts.
+(def- sum ((xs (list i64)) (acc i64)) -> i64 (if (null xs) acc (sum (cdr xs) (fx+ acc (car xs)))))
+
+;; File status of each entry of `dir`: size, time and mode.
+(def- stats ((dir str) (names (list str))) -> (list any) !fs-ro
+  (if (null names) nil (cons (sys-lstat (sh/path-join dir (car names))) (stats dir (cdr names)))))
+
+;; `env` prefix that removes every cache setting of the caller, then applies `extra`.
+(def- env-argv ((extra (list str))) -> (list str)
+  (append (list "/usr/bin/env" "-u" "NO_CACHE" "-u" "ALIEN_NO_CACHE" "-u" "ALIEN_NO_MACRO_CACHE" "-u" "ALIEN_NO_DERIVED_CACHE"
+                "-u" "ALIEN_SCRIPT_NO_CACHE" "-u" "ALIEN_RUN_CACHE_DIR" "-u" "ALIEN_CACHE_DIR" "-u" "ALIEN_DERIVED_CACHE"
+                "-u" "ALIEN_MACRO_CACHE" "-u" "ALIEN_MOD_CACHE" "-u" "ALIEN_RUN_CACHE_MAX_MB" "-u" "ALIEN_CACHE_PORTABLE")
+          extra (list "ALIEN_RUN_CACHE_LOG=1")))
+
+;; Run `alien` from `bin`: `#(rc stdout stderr event)` without the build line, where the event is the cache's own report.
+(def- alien-in ((bin str) (env (list str)) (args (list str))) -> (vec any) !exec
+  (let* ((r (sh/exec-cmd (append (env-argv env) (cons (sh/path-join bin "alien") args)) "")) (err (at r 2)))
+    (vec (at r 0) (pick-lines (at r 1) "Built " nil) (pick-lines err "run-cache: " nil) (pick-lines err "run-cache: " t))))
+
+;; Run function `f` of `dir`/app.aln with cache `cache` and extra flags.
+(def- run ((cache str) (dir str) (f str) (flags (list str))) -> (vec any) (!exec !fs-ro)
+  (alien-in (bin-dir) (list (cat "ALIEN_RUN_CACHE_DIR=" cache)) (append flags (list "--lib-dir" dir "--file" (sh/path-join dir "app.aln") "--run" f))))
+
+;; True when a run reported a hit or a miss.
+(def- event-p ((r (vec any)) (what str)) -> bool (string-eq-at (at r 3) 0 (cat "run-cache: " what " ")))
+
+;; Key a run reported.
+(def- key-of ((r (vec any))) -> str (let* ((e (s/trim (at r 3))) (n (len e))) (if (fx< n 64) "" (sub e (fx- n 64) n))))
+
+;; True when two runs have the same exit code and streams.
+(def- same-p ((a (vec any)) (b (vec any))) -> bool (and (equal (at a 0) (at b 0)) (equal (at a 1) (at b 1)) (equal (at a 2) (at b 2))))
+
+;; Names in cache `dir` with prefix `pfx`.
+(def- entries ((dir str) (pfx str)) -> (list str) !fs-ro
+  (pick (sys-readdir dir) pfx t))
+
+;; Executable stored in entry `name`: the bytes after the header line and the backend line.
+(def- payload ((dir str) (name str)) -> str (!fs-ro !try)
+  (let ((b (sh/read-file-or (sh/path-join dir name) ""))) (if (fx< (len b) 74) "" (sub b (fx+ (string-find b "\n" 72) 1) (len b)))))
+
+;; Readable form of a run for a failure.
+(def- show ((r (vec any))) -> str (cat "rc=" (str (at r 0)) " out=" (at r 1) " err=" (at r 2) " event=" (at r 3)))
+
+;; First run of `rs` that differs from `a`, shown next to it, or "".
+(def- first-diff ((a (vec any)) (rs (list (vec any)))) -> str
+  (cond ((null rs) "") ((same-p a (car rs)) (first-diff a (cdr rs))) (t (cat (show a) " <> " (show (car rs))))))
+
+;; One option set: an uncached run, a cold run, a hit and a second build must agree, and both stored executables must equal
+;; the one `--out-elf` writes without a cache. Returns `(failures . key)`.
+(def- check-flags ((dir str) (cache str) (flags (list str))) -> (pair i64 str) (!io !fs !exec !try)
+  (let* ((plain (sh/path-join cache "plain.elf")) (label (cat "[" (string-join flags " ") "]"))
+         (app (sh/path-join dir "app.aln"))
+         (b (alien-in (bin-dir) nil (append flags (list "--no-cache" "--lib-dir" dir "--file" app "--out-elf" plain))))
+         (r0 (run cache dir "main" (cons "--no-cache" flags))) (r1 (run cache dir "main" flags)) (r2 (run cache dir "main" flags))
+         (name (cat "run_" (key-of r1) ".rc2")) (elf (sh/read-file-or plain "")) (e1 (payload cache name))
+         (_rm (sys-unlink (sh/path-join cache name))) (r3 (run cache dir "main" flags)) (e3 (payload cache name)) (r4 (run cache dir "fail" flags)))
+    (cons (report (and (fx= (at b 0) 0) (fx= (at r0 0) 0) (equal (at r0 3) "run-cache: off: --no-cache") (event-p r1 "miss") (event-p r2 "hit") (event-p r3 "miss")
+                       (equal (first-diff r0 (list r1 r2 r3)) "") (equal e1 elf) (equal e3 elf)
+                       (event-p r4 "hit") (fx= (at r4 0) 1) (s/contains (at r4 2) "stopped"))
+            (cat "uncached, cold, hit and rebuilt runs agree " label)
+            (cat (first-diff r0 (list r1 r2 r3)) " build: " (show b) " elf=" (str (equal e1 elf)) "/" (str (equal e3 elf)) " | " (show r1) " | " (show r4)))
+          (key-of r1))))
+
+;; Every option set of `sets`; distinct sets must have distinct keys.
+(def- check-all-flags ((dir str) (cache str) (sets (list (list str))) (keys (map str bool)) (n i64) (fails i64)) -> i64 (!io !fs !exec !try)
+  (if (null sets)
+    (fx+ fails (report (fx= (map-len keys) n) "each option set has its own key" (cat (str (map-len keys)) " keys for " (str n) " sets")))
+    (let ((r (check-flags dir cache (car sets)))) (check-all-flags dir cache (cdr sets) (put keys (cdr r) t) (fx+ n 1) (fx+ fails (car r))))))
+
+;; `--gc-size`, `--gc-max-heap` and `--gc-stats` share one executable and still take effect on a hit. The entry is written by
+;; a build with sizes here, and must still be the executable of a build without them. `hog` outgrows a small heap cap.
+(def- check-gc ((root str)) -> i64 (!io !fs !exec !try)
+  (let* ((dir (project (sh/path-join root "gc") 20)) (cache (mk-dir (sh/path-join root "gcc"))) (app (sh/path-join dir "app.aln")) (plain (sh/path-join cache "plain.elf"))
+         (_w (write-file app (cat (app-src "app") "(def grow ((n i64) (acc any)) -> i64 (if (fx= n 0) (len acc) (grow (fx- n 1) (cons n acc))))\n(def hog () -> i64 (grow 3000000 nil))\n")))
+         (gc (list "-O2" "--gc-size" "65536" "--gc-max-heap" "4194304" "--gc-stats"))
+         (r0 (run cache dir "main" (cons "--no-cache" gc))) (r1 (run cache dir "main" gc)) (r2 (run cache dir "main" gc))
+         (h0 (run cache dir "hog" (cons "--no-cache" gc))) (h1 (run cache dir "hog" gc)) (n0 (run cache dir "hog" (list "--no-cache" "-O2"))) (n1 (run cache dir "hog" (list "-O2")))
+         (_b (alien-in (bin-dir) nil (list "-O2" "--no-cache" "--lib-dir" dir "--file" app "--out-elf" plain))))
+    (fx+ (report (and (event-p r1 "miss") (event-p r2 "hit") (same-p r0 r1) (same-p r0 r2) (s/contains (cat (at r1 1) (at r1 2)) "GC_COLLECTIONS"))
+           "GC sizes and statistics act the same on a hit" (cat (show r0) " | " (show r1) " | " (show r2)))
+         (report (and (event-p h1 "hit") (event-p n1 "hit") (not (fx= (at h0 0) 0)) (same-p h0 h1) (fx= (at n0 0) 0) (same-p n0 n1)
+                      (equal (payload cache (cat "run_" (key-of r1) ".rc2")) (sh/read-file-or plain "")))
+           "one entry serves every GC size, and a heap cap still stops the program" (cat (show h0) " | " (show h1) " | " (show n1))))))
+
+;; A program that does not compile fails twice exactly as without a cache and leaves no executable.
+(def- check-error ((root str) (label str) (src str) (flags (list str)) (want str)) -> i64 (!io !fs !exec)
+  (let* ((dir (project (sh/path-join root (cat "err-" label)) 20)) (cache (mk-dir (sh/path-join root (cat "errc-" label))))
+         (_w (write-file (sh/path-join dir "app.aln") src))
+         (r0 (run cache dir "main" (cons "--no-cache" flags))) (r1 (run cache dir "main" flags)) (r2 (run cache dir "main" flags)))
+    (report (and (not (fx= (at r0 0) 0)) (equal (first-diff r0 (list r1 r2)) "") (null (entries cache "run_"))
+                 (s/contains (cat (at r0 1) (at r0 2)) want))
+      (cat "a " label " error is reported each time and never cached") (cat (show r0) " | " (show r1) " | " (show r2)))))
+
+;; Errors of every compiler stage, in the entry and inside a macro.
+(def- check-errors ((root str)) -> i64 (!io !fs !exec)
+  (fx+ (fx+ (check-error root "syntax" "(def main () -> i64 0" nil "rror")
+            (check-error root "type" (cat (app-src "x") "(def bad () -> i64 (fx+ 1 \"two\"))\n") nil "rror"))
+       (fx+ (check-error root "capability" (app-src "x") (list "--caps" "none") "apabilit")
+            (fx+ (check-error root "macro" (cat (app-src "x") "(defmacro boom (x) (error (cat \"boom\" (str (at (vec 1 2) 0)))))\n(def b () (boom 1))\n") nil "boom")
+                 (check-error root "missing-module" (cat "(import rc_none :as n)\n" (app-src "x")) nil "rc_none")))))
+
+;; Edits: only content counts, wherever it sits in the import graph.
+(def- check-edits ((root str)) -> i64 (!io !fs !exec)
+  (let* ((dir (project (sh/path-join root "edit") 20)) (cache (mk-dir (sh/path-join root "editc"))) (leaf (sh/path-join dir "rc_leaf.aln"))
+         (r1 (run cache dir "main" nil))
+         (_t (sh/exec-cmd (list "touch" "-t" "200001010000" leaf (sh/path-join dir "app.aln")) "")) (r2 (run cache dir "main" nil))
+         (_w (write-file leaf (leaf-src 30))) (r3 (run cache dir "main" nil)) (r3n (run cache dir "main" (list "--no-cache")))
+         (_b (write-file leaf (leaf-src 20))) (r4 (run cache dir "main" nil))
+         (_e (write-file (sh/path-join dir "app.aln") (app-src "other"))) (r5 (run cache dir "main" nil)) (r5n (run cache dir "main" (list "--no-cache"))))
+    (fx+ (report (and (event-p r1 "miss") (event-p r2 "hit") (same-p r1 r2)) "a new file time alone still hits" (cat (show r1) " | " (show r2)))
+      (fx+ (report (and (event-p r3 "miss") (same-p r3 r3n) (not (equal (at r3 1) (at r1 1)))) "an edit of a module imported by a module misses" (cat (show r3) " | " (show r3n)))
+        (fx+ (report (and (event-p r4 "hit") (same-p r4 r1)) "undoing the edit hits again" (show r4))
+             (report (and (event-p r5 "miss") (same-p r5 r5n)) "an edit of the entry misses" (cat (show r5) " | " (show r5n))))))))
+
+;; Run `app` with library roots `x` then `y`.
+(def- run-roots ((cache str) (app str) (x str) (y str)) -> (vec any) (!exec !fs-ro)
+  (alien-in (bin-dir) (list (cat "ALIEN_CACHE_DIR=" cache)) (list "--lib-dir" x "--lib-dir" y "--file" app "--run" "main")))
+
+;; The order of `--lib-dir` decides which module an import finds, so it decides the key.
+(def- check-lib-order ((root str)) -> i64 (!io !fs !exec)
+  (let* ((a (project (sh/path-join root "la") 20)) (b (project (sh/path-join root "lb") 40)) (cache (mk-dir (sh/path-join root "lc"))) (e (mk-dir (sh/path-join root "le")))
+         (app (sh/path-join e "app.aln")) (_w (write-file app (app-src "order")))
+         (r1 (run-roots cache app a b)) (r2 (run-roots cache app b a)) (r3 (run-roots cache app a b)))
+    (report (and (event-p r1 "miss") (event-p r2 "miss") (event-p r3 "hit") (same-p r1 r3) (not (equal (at r1 1) (at r2 1))))
+      "module search order is part of the key" (cat (show r1) " | " (show r2)))))
+
+;; Run the project of the self-contained tree `d` with its own tools and cache, and the environment `env`.
+(def- run-tree ((d str) (env (list str))) -> (vec any) !exec
+  (alien-in (sh/path-join d "bin") env
+    (list "--cache-dir" (sh/path-join d "cache") "--lib-dir" (sh/path-join d "src") "--file" (sh/path-join d "src/app.aln") "--run" "main")))
+
+;; Create the tree `a` with its own copy of the tools.
+(def- make-tree ((a str)) -> str (!fs-ro !fs !exec)
+  (progn (mk-dir a) (mk-dir (sh/path-join a "bin")) (mk-dir (sh/path-join a "cache")) (project (sh/path-join a "src") 20)
+    (sh/exec-cmd (list "cp" (sh/path-join (bin-dir) "alien") (sh/path-join (bin-dir) "alien-compiler") (sh/path-join a "bin")) "")
+    a))
+
+;; With ALIEN_CACHE_PORTABLE=1, tools, project and cache copied to new inodes, times and paths still hit, also with the first
+;; copy gone. Without it the moved tools have another key. A changed compiler always misses.
+(def- check-portable ((root str)) -> i64 (!io !fs !exec)
+  (let* ((a (make-tree (sh/path-join root "dirA"))) (b (sh/path-join root "dirB")) (on (list "ALIEN_CACHE_PORTABLE=1")) (r1 (run-tree a on)) (s1 (run-tree a nil))
+         (cp (sh/exec-cmd (list "/bin/sh" "-c" "umask 077 && mkdir \"$2\" && cd \"$1\" && tar cf - . | (cd \"$2\" && tar xmf -) && rm -rf \"$1\"" "sh" a b) ""))
+         (r2 (run-tree b on)) (s2 (run-tree b nil)) (s3 (run-tree b nil))
+         (_x (sh/exec-cmd (list "/bin/sh" "-c" "printf x >> \"$1\"" "sh" (sh/path-join b "bin/alien-compiler")) "")) (r4 (run-tree b on)) (s4 (run-tree b nil)))
+    (fx+ (report (and (fx= (at cp 0) 0) (event-p r1 "miss") (event-p r2 "hit") (same-p r1 r2)) "a moved checkout, toolchain and cache hit with ALIEN_CACHE_PORTABLE=1" (cat (show r1) " | " (show r2)))
+      (fx+ (report (and (event-p s1 "miss") (event-p s2 "miss") (event-p s3 "hit") (same-p r1 s2) (same-p r1 s3)) "moved tools have a new key by default" (cat (show s1) " | " (show s2) " | " (show s3)))
+           (report (and (event-p r4 "miss") (event-p s4 "miss") (same-p r1 r4) (same-p r1 s4)) "another compiler has another key" (cat (show r4) " | " (show s4)))))))
+
+;; The default key holds the stamp of both tools: rewriting either in place with the same bytes, size and mtime changes only
+;; its ctime, and that is enough to miss.
+(def- check-stamp ((root str)) -> i64 (!io !fs !exec)
+  (let* ((a (make-tree (sh/path-join root "stamp"))) (r1 (run-tree a nil)) (r2 (run-tree a nil))
+         (r3 (progn (rewrite-same (sh/path-join a "bin/alien-compiler")) (run-tree a nil))) (r4 (run-tree a nil))
+         (r5 (progn (rewrite-same (sh/path-join a "bin/alien")) (run-tree a nil))))
+    (report (and (event-p r1 "miss") (event-p r2 "hit") (event-p r3 "miss") (event-p r4 "hit") (event-p r5 "miss") (same-p r1 r3) (same-p r1 r5))
+      "a tool rewritten with the same size and mtime misses" (cat (show r2) " | " (show r3) " | " (show r4) " | " (show r5)))))
+
+;; Write the bytes of `path` over itself and restore its mtime.
+(def- rewrite-same ((path str)) -> any !exec
+  (sh/exec-cmd (list "/bin/sh" "-c" "cp -p \"$1\" \"$1.t\" && cat \"$1.t\" > \"$1\" && touch -r \"$1.t\" \"$1\" && rm \"$1.t\"" "sh" path) ""))
+
+;; `--verify-ir` checks the build every time: a warm entry of the same program is not used, and nothing is written.
+(def- check-verify-ir ((root str)) -> i64 (!io !fs !exec)
+  (let* ((dir (project (sh/path-join root "vir") 20)) (cache (mk-dir (sh/path-join root "virc"))) (r1 (run cache dir "main" (list "-O2"))) (r2 (run cache dir "main" (list "-O2")))
+         (v1 (run cache dir "main" (list "-O2" "--verify-ir"))) (v2 (run cache dir "main" (list "-O2" "--verify-ir"))))
+    (report (and (event-p r1 "miss") (event-p r2 "hit") (equal (at v1 3) "run-cache: off: --verify-ir") (equal (at v2 3) (at v1 3)) (same-p r1 v1) (fx= (len (entries cache "run_")) 1))
+      "--verify-ir never uses the cache" (cat (show r2) " | " (show v1) " | " (show v2)))))
+
+;; Shell edits that spoil the file `$1`; each must be treated as a miss and repaired.
+(def- damages () -> (list (pair str str))
+  (list (cons "empty" ": > \"$1\"") (cons "truncated" "head -c 200 \"$1\" > \"$1.t\" && cat \"$1.t\" > \"$1\" && rm \"$1.t\"")
+        (cons "one byte longer" "printf x >> \"$1\"") (cons "changed byte" "printf X | dd of=\"$1\" bs=1 seek=150 conv=notrunc 2>/dev/null")
+        (cons "readable by others" "chmod 0644 \"$1\"") (cons "symlink" "mv \"$1\" \"$1.t\" && ln -s \"$1.t\" \"$1\"") (cons "directory" "rm \"$1\" && mkdir \"$1\"")))
+
+;; True when every status of `sts` is a regular file of mode 0600.
+(def- all-private-p ((sts (list any))) -> bool (or (null sts) (and (fx= (nth 2 (car sts)) 33152) (all-private-p (cdr sts)))))
+
+;; Apply each damage to the entry of a cold run, then run: the result is right, the damaged entry reports a miss, and a private
+;; file replaces it unless a directory is in the way.
+(def- check-damage ((dir str) (cache str) (good (vec any)) (ds (list (pair str str))) (fails i64)) -> i64 (!io !fs !exec)
+  (if (null ds)
+    fails
+    (let* ((d (car ds)) (_c (sh/exec-cmd (list "/bin/sh" "-c" "rm -rf \"$1\" && mkdir -m 0700 \"$1\"" "sh" cache) "")) (_r (run cache dir "main" nil))
+           (_d (for-each-file cache (entries cache "run_") (cdr d))) (r1 (run cache dir "main" nil)) (r2 (run cache dir "main" nil)))
+      (check-damage dir cache good (cdr ds)
+        (fx+ fails (report (and (event-p r1 "miss") (same-p good r1) (same-p good r2) (null (entries cache ".tmp"))
+                                (or (equal (car d) "directory") (and (event-p r2 "hit") (all-private-p (stats cache (entries cache "run_"))))))
+                     (cat "ignored: " (car d) " entry") (cat (show r1) " | " (show r2))))))))
+
+;; Run shell text `cmd` with each file of `names` as `$1`.
+(def- for-each-file ((dir str) (names (list str)) (cmd str)) -> nil !exec
+  (if (null names) nil (progn (sh/exec-cmd (list "/bin/sh" "-c" cmd "sh" (sh/path-join dir (car names))) "") (for-each-file dir (cdr names) cmd))))
+
+;; Path of the executable a run stored or used.
+(def- entry-path ((cache str) (r (vec any))) -> str (sh/path-join cache (cat "run_" (key-of r) ".rc2")))
+
+;; An entry stored under the key of another program must not run.
+(def- check-swapped ((root str)) -> i64 (!io !fs !exec)
+  (let* ((dir (project (sh/path-join root "swap") 20)) (cache (mk-dir (sh/path-join root "swapc"))) (r1 (run cache dir "main" (list "-O1"))) (r2 (run cache dir "main" (list "-O2")))
+         (_c (sh/exec-cmd (list "cp" "-p" (entry-path cache r1) (entry-path cache r2)) "")) (r3 (run cache dir "main" (list "-O2"))))
+    (report (and (event-p r3 "miss") (same-p r2 r3)) "an entry copied to another key is ignored" (show r3))))
+
+;; Ways to turn the cache off, and directories it must refuse. Each run is right and leaves `dir` empty. A directory that was
+;; asked for by name and refused (`warn`) is reported on stderr, also without ALIEN_RUN_CACHE_LOG.
+(def- check-off ((src str) (label str) (cache str) (warn bool) (env (list str)) (flags (list str))) -> i64 (!io !fs-ro !exec)
+  (let ((r (alien-in (bin-dir) env (append flags (list "--lib-dir" src "--file" (sh/path-join src "app.aln") "--run" "main")))))
+    (report (and (fx= (at r 0) 0) (s/contains (at r 1) "app 8 12") (string-eq-at (at r 3) 0 "run-cache: off: ") (null (sys-readdir cache))
+                 (equal (len (pick (s/split-lines (at r 2)) "xa_cli: warning: not using the cache directory " t)) (if warn 1 0)))
+      (cat "no cache: " label) (show r))))
+
+;; Opt-outs, unsafe directories and an unusable home.
+(def- check-opt-outs ((root str)) -> i64 (!io !fs !exec)
+  (let* ((src (project (sh/path-join root "off") 20)) (c (mk-dir (sh/path-join root "offc"))) (w (mk-dir (sh/path-join root "offw"))) (_m (sh/exec-cmd (list "chmod" "0755" w) ""))
+         (ln (sh/path-join root "offl")) (_l (sh/exec-cmd (list "ln" "-s" c ln) "")) (on (cat "ALIEN_RUN_CACHE_DIR=" c)))
+    (sum
+      (list (check-off src "--no-cache" c nil (list on) (list "--no-cache"))
+            (check-off src "--no-macro-cache" c nil (list on) (list "--no-macro-cache"))
+            (check-off src "ALIEN_NO_CACHE=1" c nil (list on "ALIEN_NO_CACHE=1") nil)
+            (check-off src "NO_CACHE=1" c nil (list on "NO_CACHE=1") nil)
+            (check-off src "option without support" c nil (list on) (list "--opt-stats"))
+            (check-off src "directory open to others" w t (list (cat "ALIEN_RUN_CACHE_DIR=" w)) nil)
+            (check-off src "--cache-dir open to others" w t nil (list "--cache-dir" w))
+            (check-off src "symlinked directory" c t (list (cat "ALIEN_RUN_CACHE_DIR=" ln)) nil)
+            (check-off src "relative ALIEN_RUN_CACHE_DIR" c t (list "ALIEN_RUN_CACHE_DIR=offc") nil)
+            (check-off src "missing home" c nil (list "-u" "XDG_CACHE_HOME" "-u" "XDG_RUNTIME_DIR" "HOME=/nonexistent/home") nil)
+            (let ((r (alien-in (bin-dir) nil (list "--cache-dir" "" "--file" (sh/path-join src "app.aln") "--run" "main"))))
+              (report (and (fx= (at r 0) 1) (s/contains (at r 2) "--cache-dir needs a directory")) "an empty --cache-dir is an error" (show r))))
+      0)))
+
+;; Every mode that takes `--no-macro-cache` takes `--no-cache` too.
+(def- check-modes ((src str) (modes (list (list str))) (fails i64)) -> i64 (!io !fs-ro !exec)
+  (if (null modes)
+    fails
+    (let ((r (alien-in (bin-dir) nil (append (car modes) (list "--no-cache" "--lib-dir" src "--file" (sh/path-join src "rc_leaf.aln"))))))
+      (check-modes src (cdr modes)
+        (fx+ fails (report (not (s/contains (cat (at r 1) (at r 2)) "--no-cache")) (cat "--no-cache works with " (car (car modes))) (show r)))))))
+
+;; `--batch --no-cache` reaches the workers: they leave the macro cache alone, which the same batch fills without the flag.
+(def- check-batch ((root str)) -> i64 (!io !fs !exec)
+  (let* ((src (project (sh/path-join root "bat") 20)) (m (mk-dir (sh/path-join root "batm"))) (lst (sh/path-join src "list.txt")) (env (list (cat "ALIEN_MACRO_CACHE=" m)))
+         (_w (write-file lst (cat (sh/path-join src "app.aln") "\t" (sh/path-join root "bat.elf") "\n"))) (args (list "--lib-dir" src "--batch" lst))
+         (r1 (alien-in (bin-dir) env (cons "--no-cache" args))) (n1 (len (sys-readdir m))) (r2 (alien-in (bin-dir) env args)) (n2 (len (sys-readdir m))))
+    (report (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= n1 0) (fx> n2 0)) "--batch passes --no-cache to its workers"
+      (cat (str n1) " then " (str n2) " files | " (show r1) " | " (show r2)))))
+
+;; A home directory without settings gets the default cache, and `--cache-dir` wins over the environment.
+(def- check-default-dir ((root str)) -> i64 (!io !fs !exec)
+  (let* ((src (project (sh/path-join root "def") 20)) (home (mk-dir (sh/path-join root "home"))) (c (mk-dir (sh/path-join root "defc"))) (app (sh/path-join src "app.aln"))
+         (tail (list "--lib-dir" src "--file" app "--run" "main")) (env (list "-u" "XDG_CACHE_HOME" "-u" "XDG_RUNTIME_DIR" (cat "HOME=" home)))
+         (r1 (alien-in (bin-dir) env tail)) (r2 (alien-in (bin-dir) env tail)) (r3 (alien-in (bin-dir) env (append (list "--cache-dir" c) tail))))
+    (report (and (event-p r1 "miss") (event-p r2 "hit") (event-p r3 "miss") (fx= (len (entries (sh/path-join home ".cache/alien-run") "run_")) 1) (fx= (len (entries c "run_")) 1))
+      "the default directory is below HOME and --cache-dir moves it" (cat (show r1) " | " (show r2) " | " (show r3)))))
+
+;; Sixteen processes start on one cold key: all succeed with the same output and leave one executable and no staging file.
+(def- check-race ((root str)) -> i64 (!io !fs !exec)
+  (let* ((src (project (sh/path-join root "race") 20)) (c (mk-dir (sh/path-join root "racec"))) (out (mk-dir (sh/path-join root "raceo"))) (r0 (run c src "main" (list "--no-cache")))
+         (sh-src "i=0; while [ $i -lt 16 ]; do (\"$@\" > \"$O/$i.out\" 2> \"$O/$i.err\"; echo $? > \"$O/$i.rc\") & i=$((i+1)); done; wait; grep -v '^Built ' \"$O\"/*.out -h | sort | uniq -c; cat \"$O\"/*.rc | sort | uniq -c; grep -hcv '^run-cache: ' \"$O\"/*.err | sort | uniq -c")
+         (r (sh/exec-cmd (append (env-argv (list (cat "O=" out) (cat "ALIEN_RUN_CACHE_DIR=" c))) (list "/bin/sh" "-c" sh-src "sh" (sh/path-join (bin-dir) "alien") "--lib-dir" src "--file" (sh/path-join src "app.aln") "--run" "main")) ""))
+         (got (string-join (trim-all (s/split-lines (at r 1))) "\n")) (want (cat (string-join (counted (sort-lines (s/split-lines (at r0 1)))) "\n") "\n16 0\n16 1"))
+         (r2 (run c src "main" nil)))
+    (report (and (equal got want) (fx= (len (entries c "run_")) 1) (null (entries c ".tmp")) (event-p r2 "hit") (same-p r0 r2))
+      "16 processes on one cold key" (cat (at r 1) (at r 2) (show r0) (show r2)))))
+
+;; Lines in the order of sort(1).
+(def- sort-lines ((ls (list str))) -> (list str) !exec
+  (s/split-lines (at (sh/exec-cmd (list "/usr/bin/env" "LC_ALL=C" "sort") (cat (string-join ls "\n") "\n")) 1)))
+
+;; Each line without outer spaces.
+(def- trim-all ((ls (list str))) -> (list str) (if (null ls) nil (cons (s/trim (car ls)) (trim-all (cdr ls)))))
+
+;; Each line behind the count uniq(1) prints for sixteen copies.
+(def- counted ((ls (list str))) -> (list str) (if (null ls) nil (cons (cat "16 " (car ls)) (counted (cdr ls)))))
+
+;; Bytes held by the entries `names` of `dir`.
+(def- total ((dir str) (names (list str)) (acc i64)) -> i64 !fs-ro
+  (if (null names) acc (total dir (cdr names) (fx+ acc (len (read-file (sh/path-join dir (car names))))))))
+
+;; Write programs `p1` to `p<n>` that differ in one string into `src`.
+(def- write-programs ((src str) (n i64)) -> nil !fs
+  (if (fx= n 0) nil (progn (write-file (sh/path-join src (cat "p" (str n) ".aln")) (app-src (cat "p" (str n)))) (write-programs src (fx- n 1)))))
+
+;; Forty programs, sixteen at a time, fill a 1 MB cache, so writers and pruners overlap. Every run succeeds, the limit holds
+;; once a last program was added, no temporary file stays, and unrelated files survive.
+(def- check-limit ((root str)) -> i64 (!io !fs !exec)
+  (let* ((src (project (sh/path-join root "lim") 20)) (c (mk-dir (sh/path-join root "limc"))) (_n (write-file (sh/path-join c "notes.txt") "keep")) (_w (write-programs src 40))
+         (sh-src "seq 40 | xargs -P 16 -I{} sh -c '\"$1\" --lib-dir \"$2\" --file \"$2/p{}.aln\" --run main 2>&1 | grep -c \"^p{} \"' sh \"$1\" \"$2\" | sort | uniq -c")
+         (lim (list (cat "ALIEN_RUN_CACHE_DIR=" c) "ALIEN_RUN_CACHE_MAX_MB=1"))
+         (r (sh/exec-cmd (append (env-argv lim) (list "/bin/sh" "-c" sh-src "sh" (sh/path-join (bin-dir) "alien") src)) ""))
+         (r2 (alien-in (bin-dir) lim (list "--lib-dir" src "--file" (sh/path-join src "app.aln") "--run" "main")))
+         (names (entries c "run_")) (sz (total c names 0)))
+    (report (and (equal (s/trim (at r 1)) "40 1") (event-p r2 "miss") (fx<= sz 1048576) (fx> (len names) 2) (fx< (len names) 40) (null (entries c ".tmp"))
+                 (s/contains (string-join names " ") (key-of r2)) (equal (read-file (sh/path-join c "notes.txt")) "keep"))
+      "ALIEN_RUN_CACHE_MAX_MB bounds a cache that many processes fill" (cat (str sz) " bytes in " (str (len names)) " entries | " (at r 1) (at r 2) (show r2)))))
+
+;; A write removes the temporary files that killed writers left, but not a fresh one or a file with another name.
+(def- check-reap ((root str)) -> i64 (!io !fs !exec)
+  (let* ((src (project (sh/path-join root "reap") 20)) (c (mk-dir (sh/path-join root "reapc")))
+         (_f (sh/exec-cmd (list "/bin/sh" "-c" "cd \"$1\" && umask 077 && touch .tmp.new.rc2 && touch -t 200001010000 .tmp.old.rc2 .tmp.old.sha256 .tmp.other old.rc2" "sh" c) ""))
+         (r (run c src "main" nil)))
+    (report (and (event-p r "miss") (equal (sort-lines (pick (sys-readdir c) "run_" nil)) (list ".tmp.new.rc2" ".tmp.other" "old.rc2")))
+      "temporary files of dead writers are removed" (cat (string-join (sys-readdir c) " ") " | " (show r)))))
+
+;; `app` padded so that its executable ends just below a multiple of 512 bytes, the unit of ulimit -f: `(path . blocks)`. The
+;; executable then fits a limit that its cache entry, which has a header, does not.
+(def- padded-app ((dir str) (pad i64) (tries i64)) -> (pair str i64) (!fs !exec)
+  (let* ((app (sh/path-join dir "app.aln")) (elf (sh/path-join dir "app.elf"))
+         (_w (write-file app (cat "(def main () -> i64 !io (progn (print (len \"" (repeat-x pad) "\")) 0))\n")))
+         (_b (alien-in (bin-dir) nil (list "--no-cache" "--file" app "--out-elf" elf))) (n (len (read-file elf))) (m (fxand n 511)))
+    (if (or (fx>= m 460) (fx= tries 0)) (cons app (fx+ (fx/ n 512) 1)) (padded-app dir (fx+ pad (fx- 490 m)) (fx- tries 1)))))
+
+;; `n` letters.
+(def- repeat-x ((n i64)) -> str (if (fx< n 1) "" (bytes-concat (repeat-loop n nil))))
+(def- repeat-loop ((n i64) (acc (list str))) -> (list str) (if (fx= n 0) acc (repeat-loop (fx- n 1) (cons "x" acc))))
+
+;; Run `app` with cache `c` under `ulimit -f blocks`. The output goes through a pipe, which has no limit.
+(def- run-limited ((c str) (app str) (blocks i64) (flags (list str))) -> (vec any) !exec
+  (let ((r (sh/exec-cmd (append (env-argv (list (cat "ALIEN_RUN_CACHE_DIR=" c))) (append (list "/bin/sh" "-c" "ulimit -c 0; ulimit -f \"$1\"; shift; exec \"$@\"" "sh" (str blocks) (sh/path-join (bin-dir) "alien") "--file" app "--run" "main") flags)) "")))
+    (vec (at r 0) (pick-lines (at r 1) "Built " nil) (pick-lines (at r 2) "run-cache: " nil) (pick-lines (at r 2) "run-cache: " t))))
+
+;; A file size limit that stops only the cache entry must not stop the build, which SIGXFSZ would kill. A hit whose executable
+;; does not fit is a miss, so the build fails the same way as without a cache.
+(def- check-fsize ((root str)) -> i64 (!io !fs !exec)
+  (let* ((dir (mk-dir (sh/path-join root "fsz"))) (c (mk-dir (sh/path-join root "fszc"))) (pa (padded-app dir 0 4)) (app (car pa)) (b (cdr pa))
+         (r0 (run-limited c app b (list "--no-cache"))) (r1 (run-limited c app b nil)) (left (sys-readdir c)) (r2 (run-limited c app (fx+ b 8) nil)) (r3 (run-limited c app b nil))
+         (s0 (run-limited c app (fx- b 8) (list "--no-cache"))) (s1 (run-limited c app (fx- b 8) nil)) (t1 (run-limited c app 2 nil))
+         (big (sh/path-join dir "big.aln")) (_w (write-file big (cat (read-file app) ";" (repeat-x (fx* 512 (fx+ b 8))) "\n")))
+         (u0 (run-limited c big b (list "--no-cache"))) (u1 (run-limited c big b nil)))
+    (sum (list
+         (report (and (fx= (at u0 0) 0) (same-p u0 u1) (equal (at u1 3) "run-cache: off: the source is larger than the file size limit"))
+           "a source above the file size limit builds without the cache and says so" (cat (show u0) " | " (show u1)))
+         (report (and (fx= (at r0 0) 0) (event-p r1 "miss") (same-p r0 r1) (null left) (event-p r2 "miss") (event-p r3 "hit") (same-p r0 r3))
+           "a file size limit below the entry leaves the build alone" (cat (string-join left " ") (show r0) " | " (show r1) " | " (show r2) " | " (show r3)))
+         (report (and (not (fx= (at s0 0) 0)) (event-p s1 "miss") (same-p s0 s1) (s/contains (at t1 3) "file size limit") (fx= (at t1 0) (at s0 0)))
+           "a file size limit below the executable fails as without a cache" (cat (show s0) " | " (show s1) " | " (show t1))))
+      0)))
+
+;; Run shell text `cmd` with a build of `src`/app.aln as "$@" while the directory `small` is a file system of `size`: either the cache
+;; `c` or else TMPDIR. Needs a user namespace, whose root then gives up its capabilities, because the cache is off for root.
+(def- run-full ((small str) (size str) (c str) (src str) (cmd str)) -> any !exec
+  (let ((mnt "mount -t tmpfs -o size=\"$2\",mode=700 none \"$1\" && shift 2 && exec setpriv --securebits +noroot,+noroot_locked --bounding-set -all --inh-caps -all sh -c"))
+    (sh/exec-cmd
+      (append (env-argv (cons (cat "ALIEN_RUN_CACHE_DIR=" c) (if (equal small c) nil (list (cat "TMPDIR=" small)))))
+        (list "unshare" "-Urm" "/bin/sh" "-c" (cat mnt " '" cmd "' sh \"$@\"") "sh" small size (sh/path-join (bin-dir) "alien") "--lib-dir" src "--file" (sh/path-join src "app.aln") "--run" "main"))
+      "")))
+
+;; True when run-full works on this host.
+(def- small-fs-p ((dir str) (src str)) -> bool (!exec !try)
+  (let ((r (xa-try (lambda () (run-full dir "16k" dir src "echo ready"))))) (and (eq (at r 0) 'ok) (equal (s/trim (at (at r 1) 1)) "ready"))))
+
+;; Store `body` as the executable of entry `key`, with the checksum of a real entry.
+(def- forge ((cache str) (key str) (body str)) -> bool (!fs !exec)
+  (let* ((tail (cat "\nx86-64\n" body)) (sum (sub (at (sh/exec-cmd (list "sha256sum") (cat "ALNRC2-SUM\n" key tail)) 1) 0 64)))
+    (bytes-write-file (cat "ALNRC2\n" sum tail) (sh/path-join cache (cat "run_" key ".rc2")) 384)))
+
+;; A hit whose executable cannot be copied out ends in an ordinary build, not in an error. Two forged entries of `app` force that:
+;; one is no ELF file, which the GC patch refuses, and one is too large for the file system of TMPDIR.
+(def- check-failed-hit ((root str)) -> i64 (!io !fs !exec !try)
+  (let* ((src (project (sh/path-join root "fh") 20)) (c (mk-dir (sh/path-join root "fhc"))) (tmp (mk-dir (sh/path-join root "fht"))) (app (sh/path-join src "app.aln"))
+         (env (list (cat "ALIEN_RUN_CACHE_DIR=" c) (cat "TMPDIR=" tmp))) (args (list "--gc-size" "65536" "--lib-dir" src "--file" app "--run" "main"))
+         (r0 (alien-in (bin-dir) env (cons "--no-cache" args))) (key (key-of (alien-in (bin-dir) env args)))
+         (want (cat "run-cache: hit " key "\nrun-cache: off: cannot copy the cached executable, building instead"))
+         (_f (forge c key "not an executable")) (r1 (alien-in (bin-dir) env args)) (left (sys-readdir tmp)) (_g (forge c key (repeat-x 1500000)))
+         (f1 (report (and (fx= (at r0 0) 0) (same-p r0 r1) (equal (at r1 3) want) (null left))
+               "a hit that the GC patch refuses falls back to a build" (cat (show r0) " | " (show r1) " | " (string-join left " ")))))
+    (if (not (small-fs-p tmp src))
+      (progn (print "[SKIP] a hit that cannot be written falls back to a build: unshare or setpriv cannot mount a private file system") f1)
+      (let ((r (run-full tmp "1m" c src "\"$@\" && ls -A \"$TMPDIR\"")))
+        (fx+ f1 (report (and (fx= (at r 0) 0) (equal (s/trim (pick-lines (at r 1) "Built " nil)) (s/trim (at r0 1))) (equal (pick-lines (at r 2) "run-cache: " t) want)
+                             (equal (pick-lines (at r 2) "run-cache: " nil) (at r0 2)))
+                  "a hit that cannot be written falls back to a build" (cat (at r 1) (at r 2) (show r0))))))))
+
+;; Run a hit with TMPDIR `tmp` under umask `mask`; the staging directory must be gone afterwards.
+(def- check-leftover ((src str) (c str) (tmp str) (good (vec any)) (mask str)) -> i64 (!io !fs-ro !exec)
+  (let* ((cmd (list "/bin/sh" "-c" "umask \"$1\"; shift; exec \"$@\"" "sh" mask (sh/path-join (bin-dir) "alien") "--lib-dir" src "--file" (sh/path-join src "app.aln") "--run" "main"))
+         (r (sh/exec-cmd (append (env-argv (list (cat "ALIEN_RUN_CACHE_DIR=" c) (cat "TMPDIR=" tmp))) cmd) ""))
+         (left (sys-readdir tmp)) (_rm (sh/exec-cmd (list "/bin/sh" "-c" "chmod -R u+rwx \"$1\" && rm -rf \"$1\"/xa_cli_bin.*" "sh" tmp) "")))
+    (report (and (fx= (at r 0) 0) (string-eq-at (at r 2) 0 "run-cache: hit ") (equal (pick-lines (at r 1) "Built " nil) (at good 1)) (null left))
+      (cat "a hit leaves nothing in a" (if (s/contains tmp "setgid") " setgid" "") " TMPDIR with umask " mask) (cat (string-join left " ") " | " (at r 1) (at r 2)))))
+
+;; Below a setgid TMPDIR and under a narrow umask, mkdir(2) does not give mode 0700.
+(def- check-leftovers ((root str)) -> i64 (!io !fs !exec)
+  (let* ((src (project (sh/path-join root "lo") 20)) (c (mk-dir (sh/path-join root "loc"))) (a (mk-dir (sh/path-join root "tmp"))) (g (mk-dir (sh/path-join root "tmp-setgid")))
+         (_m (sh/exec-cmd (list "chmod" "2700" g) "")) (good (run c src "main" nil)))
+    (sum (list (check-leftover src c a good "0022") (check-leftover src c a good "0177") (check-leftover src c a good "0277") (check-leftover src c a good "0777")
+               (check-leftover src c g good "0022") (check-leftover src c g good "0177"))
+         0)))
+
+;; A full disk holds no entry, so every run builds, succeeds and leaves nothing behind.
+(def- check-full-disk ((root str)) -> i64 (!io !fs !exec !try)
+  (let* ((src (project (sh/path-join root "full") 20)) (c (mk-dir (sh/path-join root "fullc"))) (ok (small-fs-p c src)))
+    (if (not ok)
+      (progn (print "[SKIP] a full disk leaves the build alone: unshare or setpriv cannot mount a private file system") 0)
+      (let* ((r0 (run c src "main" (list "--no-cache"))) (r (run-full c "16k" c src "\"$@\" && \"$@\" && ls -A \"$ALIEN_RUN_CACHE_DIR\"")) (out (pick-lines (at r 1) "Built " nil)))
+        (report (and (fx= (at r 0) 0) (equal (s/trim out) (s/trim (cat (at r0 1) "\n" (at r0 1)))) (fx= (len (pick (s/split-lines (at r 2)) "run-cache: miss " t)) 2))
+          "a full disk leaves the build alone" (cat (at r 1) (at r 2) (show r0)))))))
+
+;; Build line of a run up to the time it took.
+(def- build-line ((cache str) (dir str) (flags (list str))) -> str (!exec !fs-ro)
+  (let* ((r (sh/exec-cmd (append (env-argv (list (cat "ALIEN_RUN_CACHE_DIR=" cache))) (cons (sh/path-join (bin-dir) "alien") (append flags (list "--lib-dir" dir "--file" (sh/path-join dir "app.aln") "--run" "main")))) ""))
+         (b (pick-lines (at r 1) "Built " t)) (i (string-find b ") in " 0)))
+    (if (fx< i 0) "" (sub b 0 i))))
+
+;; The build line of a hit names a staging directory, so it must not be longer than the line of an uncached build.
+(def- check-build-line ((root str)) -> i64 (!io !fs !exec)
+  (let* ((src (project (sh/path-join root "bl") 20)) (c (mk-dir (sh/path-join root "blc"))) (r (run c src "main" nil)) (r2 (run c src "main" nil))
+         (b0 (build-line c src (list "--no-cache"))) (b1 (build-line c src nil)))
+    (report (and (event-p r "miss") (event-p r2 "hit") (fx> (len b1) 0) (fx<= (len b1) (len b0))) "the build line of a hit is no longer than without the cache" (cat b0 " | " b1))))
+
+;; A private directory for the test itself. TMPDIR can lie below a directory that others may enter, where the cache must refuse
+;; to work, so the standard temporary directories come first and TMPDIR is the last resort.
+(def- make-root ((bases (list str))) -> str (!fs-ro !exec)
+  (if (null bases)
+    (error "no temporary directory")
+    (let* ((r (sh/exec-cmd (list "mktemp" "-d" (sh/path-join (car bases) "alien-run-cache-test.XXXXXX")) "")) (d (s/trim (at r 1))))
+      (if (and (fx= (at r 0) 0) (fx> (len d) 0)) (progn (sh/exec-cmd (list "chmod" "0700" d) "") d) (make-root (cdr bases))))))
+
+;; Run every check below `root` and return the number of failures.
+(def- run-all ((root str)) -> i64 (!io !fs !exec !try)
+  (let* ((dir (project (sh/path-join root "p") 20)) (cache (mk-dir (sh/path-join root "c"))) (good (run cache dir "main" (list "--no-cache")))
+         (sets (list nil (list "-O0") (list "-O1") (list "-O2") (list "-Os") (list "-O2" "--check-contracts") (list "-O1" "--no-typecheck")
+                     (list "-O1" "--strict-types") (list "-O2" "--fp-contract=fast") (list "-O1" "--no-shake") (list "-O1" "--caps" "io,exec")))
+         (modes (list (list "--emit-air") (list "--emit-air-l") (list "--expand-macros") (list "--verify-native") (list "--pgo-emit-marks" (sh/path-join root "marks") "--pgo-anchor" "x64-m4b"))))
+    (sum
+      (list (check-all-flags dir cache sets (map) 0 0) (check-gc root) (check-verify-ir root) (check-errors root) (check-edits root) (check-lib-order root)
+            (check-portable root) (check-stamp root) (check-damage dir (sh/path-join root "dmg") good (damages) 0) (check-swapped root)
+            (check-opt-outs root) (check-modes dir modes 0) (check-batch root) (check-default-dir root)
+            (check-race root) (check-limit root) (check-reap root) (check-fsize root) (check-full-disk root) (check-failed-hit root) (check-leftovers root) (check-build-line root))
+      0)))
+
+;; Run the checks in a private directory and remove it.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((root (make-root (list "/tmp" "/var/tmp" "/dev/shm" (or (sh/getenv "TMPDIR") ".")))) (r (xa-try (lambda () (run-all root)))) (_rm (sh/exec-cmd (list "rm" "-rf" root) "")))
+    (cond
+      ((not (eq (at r 0) 'ok)) (progn (print (cat "FAILED: " (str (at r 1)))) 1))
+      ((fx= (at r 1) 0) (progn (print "ALL run_cache_test CHECKS PASSED") 0))
+      (t (progn (print (cat "FAILED: " (str (at r 1)) " check(s)")) 1)))))

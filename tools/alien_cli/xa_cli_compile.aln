@@ -1501,6 +1501,13 @@
           (at tr 1)
           (cons nil (cat "failed applying --gc-max-heap to ELF64 output: " (str (at tr 1)))))))))
 
+;; Apply `--gc-size` and `--gc-max-heap` of `opts` to a finished ELF64 executable.
+(def xac-patch-elf-gc-opts ((opts xac-Opts) (bin-path str)) -> (xac-Result str) (!fs !try)
+  (let* ((gcsz-s (get opts "gc-size"))
+         (gcmh-s (get opts "gc-max-heap"))
+         (pr0 (if (xac-pos-uint-str gcsz-s) (xac-patch-elf-gc-size bin-path gcsz-s) (cons t ""))))
+    (if (and (car pr0) (xac-pos-uint-str gcmh-s)) (xac-patch-elf-max-heap bin-path gcmh-s) pr0)))
+
 ;; Invoke ELF compilation, verify the non-empty staged regular output file via lstat, and publish it with known byte size.
 ;; When `--opt-notes` is active, runs Phase A/post-compile validation and gate check strictly BEFORE publishing `--bin`.
 (def xac-build-elf-as ((opts xac-Opts) (compiler str) (bin-path str) (bname str) (t0 i64) (emit-ok bool)) -> i64 (!io !fs !exec !try)
@@ -1534,10 +1541,8 @@
             (progn
               (xac-forward-io out err)
               (xac-err "compiler produced no output")))
-          (let* ((gcsz-s (get opts "gc-size"))
-                 (gcmh-s (get opts "gc-max-heap"))
-                 (pr0 (if (xac-pos-uint-str gcsz-s) (xac-patch-elf-gc-size bin-path gcsz-s) (cons t "")))
-                 (pr (if (and (car pr0) (xac-pos-uint-str gcmh-s)) (xac-patch-elf-max-heap bin-path gcmh-s) pr0)))
+          (let* ((_rc (xac-rc-store-built opts compiler bin-path bname err))
+                 (pr (xac-patch-elf-gc-opts opts bin-path)))
             (if (null (car pr))
               (xac-err-opts opts "compile" (cdr pr) 1 t0)
               (let ((onr (xac-on-post-compile opts (xac-on-expected-route opts bname) nil t0)))

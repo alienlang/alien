@@ -10,7 +10,7 @@
 (def- xac-batch-allowed-key-p ((k str)) -> bool
   (or (equal k "batch") (equal k "jobs") (equal k "o0") (equal k "o1-set") (equal k "o2") (equal k "opt-size")
       (equal k "lib-dir") (equal k "strict-types") (equal k "no-typecheck") (equal k "caps") (equal k "no-macro-cache")
-      (equal k "gc-size") (equal k "gc-max-heap")))
+      (equal k "gc-size") (equal k "gc-max-heap") (equal k "no-cache")))
 
 ;; Append `--lib-dir <root>` pairs in CLI order onto a reversed argv.
 (def- xac-batch-push-lib-dirs ((dirs xac-StrList) (rev xac-StrList)) -> xac-StrList
@@ -24,7 +24,8 @@
          (r3 (xac-push-opt-flag r2 "--no-typecheck" (get opts "no-typecheck")))
          (r4 (xac-push-opt-kv r3 "--caps" (get opts "caps")))
          (r5 (xac-push-opt-flag r4 "--no-macro-cache" (get opts "no-macro-cache")))
-         (r6 (xac-push-opt-kv r5 "--gc-size" (get opts "gc-size"))))
+         (r5b (xac-push-opt-flag r5 "--no-cache" (get opts "no-cache")))
+         (r6 (xac-push-opt-kv r5b "--gc-size" (get opts "gc-size"))))
     (reverse (xac-push-opt-kv r6 "--gc-max-heap" (get opts "gc-max-heap")))))
 
 ;; Thread budget: `--jobs N` in 1..256, or min(available CPUs, 8). Returns `(cons t n)` or `(cons nil message)`.
