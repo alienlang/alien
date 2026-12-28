@@ -615,9 +615,12 @@
   (cat (ws/ws-frame-encode t 0 1 "hello" "") (ws/ws-frame-encode nil 0 2 "ab" "") (ws/ws-frame-encode t 0 9 "p" "")
        (ws/ws-frame-encode t 0 0 "cd" "") (ws/ws-frame-encode t 0 8 "" "")))
 
-;; A valid gRPC body: identity and gzip messages.
+;; A valid gRPC body: identity and gzip messages. The gzip frame is what (h2/grpc-frame-encode-compressed
+;; (rep "squeeze me " 50) "gzip") returned, pinned so that this program does not have to compile the DEFLATE encoder;
+;; h2_ws_test.aln checks that function in the same modes.
 (def- seed-grpc () -> str
-  (cat (h2/grpc-frame-encode "first message" nil) (h2/grpc-frame-encode-compressed (rep "squeeze me " 50) "gzip")
+  (cat (h2/grpc-frame-encode "first message" nil)
+       (from-hex "01000000251f8b08000000000000ff2b2e2c4d4dad4a55c84d5518658e7a1e87e701c691e67c26020000" 0 (strbuf-new 42))
        (h2/grpc-frame-encode "" nil)))
 
 ;; A fresh client connection (handshake bytes discarded).

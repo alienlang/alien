@@ -3,10 +3,13 @@
 (module gif_webp.vp8l_cases_mods.w7
   (import gif_webp.vp8l_cases_mods.w7_builders :as bld)
   (import gif_webp.vp8l_cases_mods.w7_regression :as reg)
-  (export mk-vp8l-solid vp8l-w7-regressions)
+  (export mk-vp8l-solid mk-vp8l-solid-padded vp8l-w7-regressions)
 
   ;; Builds a minimal singleton-pixel VP8L stream for arbitrary w x h (all pixels = (a, r, g, b)).
   (def mk-vp8l-solid ((w i64) (h i64) (r i64) (g i64) (b i64) (a i64)) -> str (bld/mk-vp8l-solid w h r g b a))
+
+  ;; Same pixels, with 128 zero bits after them so that the decoder stays in its fast loop.
+  (def mk-vp8l-solid-padded ((w i64) (h i64) (r i64) (g i64) (b i64) (a i64)) -> str (bld/mk-vp8l-solid-padded w h r g b a))
 
   ;; Tests Wave 7 regressions: read-bits 0..24, huff-lut compat, exhaustive arithmetic, rightmost-column predictors,
   ;; unbundled OOB palette -> 0, 1x1 pal2 with max-pixels=1, 16 Mi-pixel opt-in vs 8 Mi-pixel default, and cache zero-reinsert.

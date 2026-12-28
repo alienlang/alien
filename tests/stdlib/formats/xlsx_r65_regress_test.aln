@@ -11,7 +11,6 @@
 (import doc.xlsx_types :as xt)
 (import doc.xlsx_write :as xw)
 (import doc.xlsx_formula :as xf)
-(import compress.archive :as arc)
 (import result :as r)
 
 ;; Repeats string s n times by doubling.
@@ -26,11 +25,29 @@
 (def- chk ((name str) (ok bool) (fails (list str))) -> (list str)
   (if ok fails (cons name fails)))
 
-;; Stored ZIP of the given parts.
-(def- pack-parts ((entries (list arc/ArchiveEntry))) -> str
-  (match (arc/zip-pack-opts entries (arc/make-zippackopts 0 0 ""))
-    ((r/Ok b) b)
-    ((r/Err _) "")))
+;; Stored ZIP of the given (path . data) parts, byte for byte what archive/zip-pack-opts writes with method 0. Building it
+;; here keeps the DEFLATE encoder, a third of this program, out of the build.
+(def- pack-parts ((parts (list (pair str str)))) -> str
+  (zip-parts parts 0 nil nil 0))
+
+;; Appends each part's local header and data to locs and its central directory record to cds, then ends the archive.
+(def- zip-parts ((parts (list (pair str str))) (off i64) (locs (list str)) (cds (list str)) (n i64)) -> str
+  (if (null parts)
+    (let ((cd (bytes-concat (reverse cds))))
+      (cat (bytes-concat (reverse locs)) cd
+           "PK" (u16 1541) (u16 0) (u16 0) (u16 n) (u16 n) (bytes-u32 (len cd)) (bytes-u32 off) (u16 0)))
+    (let* ((path (car (car parts))) (data (cdr (car parts)))
+           ;; Version 20, no flags, method 0, 1980-01-01, CRC-32, both sizes, path length and a 9-byte timestamp field.
+           (fields (cat (u16 20) (u16 0) (u16 0) (bytes-u32 2162688) (bytes-u32 (crc32-ieee-str 0 data 0 (len data)))
+                        (bytes-u32 (len data)) (bytes-u32 (len data)) (u16 (len path)) (u16 9)))
+           (stamp (cat "UT" (u16 5) (bytes-byte 1) (bytes-u32 0)))
+           (loc (cat "PK" (u16 1027) fields path stamp data))
+           ;; Made by Unix; no comment, disk or internal attributes; regular file with mode 0644; local header offset.
+           (cd (cat "PK" (u16 513) (u16 788) fields (u16 0) (u16 0) (u16 0) (bytes-u32 2175008768) (bytes-u32 off) path stamp)))
+      (zip-parts (cdr parts) (fx+ off (len loc)) (cons loc locs) (cons cd cds) (fx+ n 1)))))
+
+;; Two little-endian bytes.
+(def- u16 ((n i64)) -> str (sub (bytes-u32 n) 0 2))
 
 ;; Content types part.
 (def- ct-xml () -> str
@@ -82,15 +99,15 @@
 
 ;; Workbook ZIP whose worksheet parts are sheets (sheet<i>.xml, or every sheet aliasing sheet1.xml).
 (def- book ((sheets (list str)) (n i64) (alias bool)) -> str
-  (pack-parts (append (list (arc/archive-file "[Content_Types].xml" (ct-xml)) (arc/archive-file "_rels/.rels" (root-rels))
-                            (arc/archive-file "xl/workbook.xml" (wb-xml n))
-                            (arc/archive-file "xl/_rels/workbook.xml.rels" (wb-rels n alias)))
+  (pack-parts (append (list (cons "[Content_Types].xml" (ct-xml)) (cons "_rels/.rels" (root-rels))
+                            (cons "xl/workbook.xml" (wb-xml n))
+                            (cons "xl/_rels/workbook.xml.rels" (wb-rels n alias)))
                       (sheet-parts sheets 1 nil))))
 
-;; Archive entries xl/worksheets/sheet<i>.xml for the given sheet XML texts.
-(def- sheet-parts ((xs (list str)) (i i64) (acc (list arc/ArchiveEntry))) -> (list arc/ArchiveEntry)
+;; Parts xl/worksheets/sheet<i>.xml for the given sheet XML texts.
+(def- sheet-parts ((xs (list str)) (i i64) (acc (list (pair str str)))) -> (list (pair str str))
   (if (null xs) (reverse acc)
-    (sheet-parts (cdr xs) (fx+ i 1) (cons (arc/archive-file (cat "xl/worksheets/sheet" (str i) ".xml") (car xs)) acc))))
+    (sheet-parts (cdr xs) (fx+ i 1) (cons (cons (cat "xl/worksheets/sheet" (str i) ".xml") (car xs)) acc))))
 
 ;; Default limits with max-xml-bytes set to m.
 (def- lim-xml ((m i64)) -> xt/XlsxLimits

@@ -139,7 +139,8 @@
 
 ;; Builds n copies of s.
 (def- rep ((s str) (n i64)) -> str
-  (if (fx<= n 0) "" (cat s (rep s (fx- n 1)))))
+  (cond ((fx<= n 0) "") ((fx= n 1) s)
+        (t (let ((h (rep s (fxshr n 1)))) (if (fx= (fxand n 1) 0) (cat h h) (cat h h s))))))
 
 ;; M1: fragment queries never return the synthetic root; of-type positions still work past 64 top-level elements.
 (def- m1 ((fails (list str))) -> (list str) !try
@@ -671,6 +672,18 @@
   (if (fx>= i n) (strbuf-to-str sb)
     (attr-list (fx+ i 1) n (strbuf-push-str! (if (fx> i 0) (strbuf-push-byte! sb 44) sb) (cat ".a[b" (str i) "]")))))
 
+;; True when flat :is() and :not() lists are charged to the work budget. Each of 600 p looks back over the other p and
+;; 321,600 u (about 193,100,000 cheap steps in all) for the two i.a, and each i.a tries 5,000 selectors in :is and 1,500 in
+;; :not before the search goes on. Those 7,800,000 steps pass the 200,000,000 step budget only if both lists are charged
+;; and the count survives going on to the second i.a. The same query with short lists must stay inside the budget.
+(def- flat-list-charged? () -> bool
+  (let* ((us (rep "<u></u>" 160800))
+         (d (doc-of (h/html-parse (cat "<!DOCTYPE html><html><body><i class=\"a\"></i>" us "<i class=\"a\"></i>" us (rep "<p></p>" 600) "</body></html>"))))
+         (sel (lambda ((k i64) (n i64)) -> str
+                (cat "i:is(" (attr-list 0 k (strbuf-new 65536)) "):not(" (attr-list 0 n (strbuf-new 16384)) ") ~ p"))))
+    (and (is-err? (css/css-query-all d (funcall sel 5000 1500)))
+         (match (css/css-query-all d (funcall sel 3 2)) ((res/Ok xs) (null xs)) ((res/Err _) nil)))))
+
 ;; Appends byte c to sb until it holds n bytes.
 (def- pad-to ((sb !strbuf) (c i64) (n i64)) -> !strbuf
   (if (fx>= (strbuf-len sb) n) sb (pad-to (strbuf-push-byte! sb c) c n)))
@@ -698,10 +711,9 @@
   (->> fails
     (probe "Flat :is()/:not() selector lists stay inside the CSS work budget"
       (lambda () -> bool
-        (let* ((d (doc-of (h/html-parse (cat "<!DOCTYPE html><html><body>" (rep-big "<p class=\"a\">x</p>" 1000 (strbuf-new 32768))
-                                              "</body></html>"))))
-               (lst (attr-list 0 5000 (strbuf-new 65536))))
-          (and (is-err? (css/css-query-all d (cat ":is(" lst ") ~ p")))
+        (let ((d (doc-of (h/html-parse (cat "<!DOCTYPE html><html><body>" (rep-big "<p class=\"a\">x</p>" 1000 (strbuf-new 32768))
+                                             "</body></html>")))))
+          (and (flat-list-charged?)
                (equal (ids (css/css-query-all d ":is(.a[b0], .a) ~ p")) (cdr (ids (css/css-query-all d "p"))))))))
     (probe "Planted `<` sample windows cannot inflate the html5 arena estimate"
       (lambda () -> bool

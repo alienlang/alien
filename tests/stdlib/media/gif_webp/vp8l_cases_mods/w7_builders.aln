@@ -2,12 +2,21 @@
 
 (module gif_webp.vp8l_cases_mods.w7_builders
   (import gif_webp.common :only (bits! put-vp8l-hdr! vp8l-wrap))
-  (export mk-vp8l-solid mk-vp8l-1x1-pal2 mk-vp8l-pal17-oob)
+  (export mk-vp8l-solid mk-vp8l-solid-padded mk-vp8l-1x1-pal2 mk-vp8l-pal17-oob)
 
   ;; Builds a minimal singleton-pixel VP8L stream for arbitrary w x h (all pixels = (a, r, g, b)).
   (def mk-vp8l-solid ((w i64) (h i64) (r i64) (g i64) (b i64) (a i64)) -> str
+    (vp8l-solid-bits w h r g b a 91))
+
+  ;; Same pixels, followed by 128 zero bits. The trees consume no bits per pixel, so the decoder stays in the fast loop
+  ;; that runs while 128 bits remain, instead of the bounds-checked tail loop.
+  (def mk-vp8l-solid-padded ((w i64) (h i64) (r i64) (g i64) (b i64) (a i64)) -> str
+    (vp8l-solid-bits w h r g b a 219))
+
+  ;; Singleton-pixel VP8L stream cut at the given bit count.
+  (def- vp8l-solid-bits ((w i64) (h i64) (r i64) (g i64) (b i64) (a i64) (bits i64)) -> str
     ;; bit 40..42=0 (no transforms, no cache, no meta), then 5 simple 1-sym trees: G, R, B, A, D(0) -> 91 bits total.
-    (vp8l-wrap (bits! (put-vp8l-hdr! 64 w h 1) 40 (0 3) (:sing g) (:sing r) (:sing b) (:sing a) (:sing0)) 91))
+    (vp8l-wrap (bits! (put-vp8l-hdr! 64 w h 1) 40 (0 3) (:sing g) (:sing r) (:sing b) (:sing a) (:sing0)) bits))
 
   ;; Builds a 1x1 VP8L stream with a 2-entry color-indexing palette (tests palette cap 256 independent of output max-pixels=1).
   (def mk-vp8l-1x1-pal2 () -> str
