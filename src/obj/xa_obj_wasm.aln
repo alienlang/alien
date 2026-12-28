@@ -650,7 +650,7 @@
     ((or (fx= lc 5) (fx= lc 8)) (fx= op 196))
     (t nil)))
 ;; Read one signed LEB128 from a forward byte list, returning (value . rest).
-(def- xa-obj-wasm-pp-sleb (xs v sh)
+(def xa-obj-wasm-pp-sleb (xs v sh)
   (let ((b (car xs)))
     (if (and (fx= (fxand b 128) 0) (eq v 0) (eq sh 1))
       (cons (if (fx< b 64) b (fx- b 128)) (cdr xs))

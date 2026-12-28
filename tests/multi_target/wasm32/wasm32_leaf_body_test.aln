@@ -1,0 +1,341 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Wasm32 -Os leaf bodies: i32 locals for 32-bit values, live-range splitting, copy coalescing and slot sharing.
+;;; Every fixture runs at -O1, -O2 and -Os against a BigInt model in Node over a grid of boundary values.
+(import sh :as sh)
+(import mt_test_helpers :only (find-in-safe-dirs no-skip-strict-mode-p))
+
+;; Each leaf stresses one way to confuse 32-bit and 64-bit values, or two values that share a slot.
+(def fixture ()
+  '((def mix32 ((u usize) (s isize) (k i64)) -> i64
+      (let ((h i64 (+ u 1)))
+        (set! h (bit-xor (* h 31) (- s 1)))
+        (set! h (+ (* h 31) (- u s)))
+        (set! h (+ (* h 31) (sar s 31)))
+        (set! h (+ (* h 31) (shr u 31)))
+        (set! h (+ (* h 31) (shl u 31)))
+        (set! h (+ (* h 31) (* u u)))
+        (set! h (+ (* h 31) (bit-and k 4294967295)))
+        (set! h (+ (* h 31) (sar (shl k 32) 32)))
+        (set! h (+ (* h 31) (shr (shl k 32) 32)))
+        (set! h (+ (* h 31) (shl (shr k 32) 3)))
+        (return h)))
+    (def order32 ((u usize) (s isize) (k i64)) -> i64
+      (let ((m i64 0) (w i64 (bit-and k 4294967295)))
+        (if (< s u) (set! m (+ m 1)))
+        (if (u< s u) (set! m (+ m 2)))
+        (if (< u w) (set! m (+ m 4)))
+        (if (<= w u) (set! m (+ m 8)))
+        (if (u>= u k) (set! m (+ m 16)))
+        (if (> u k) (set! m (+ m 32)))
+        (if (= w u) (set! m (+ m 64)))
+        (if (= u 0) (set! m (+ m 128)))
+        (if (!= (shr w 31) 0) (set! m (+ m 256)))
+        (return m)))
+    ;; A right shift by 32 leaves nothing for a second one to recover.
+    (def shift-pair ((a i64) (b i64)) -> i64
+      (return (+ (shr (sar b 32) 32) (* 3 (sar (shr a 32) 32)))))
+    ;; The parameter wraps at 32 bits, while its 64-bit copy goes below zero.
+    (def count-down ((u usize) (n i64)) -> i64
+      (let ((i i64 0) (x i64 u))
+        (while (< i n) (set! u (- u 1)) (set! x (- x 1)) (set! i (+ i 1)))
+        (return (+ (* x 3) u))))
+    ;; Three updates per turn read two loop invariants, and nothing reads the updates before the next turn.
+    (def carry ((p (ptr u32)) (n i64) (g i64) (d usize)) -> i64
+      (let ((i i64 0) (sum i64 0) (at-x i64 0) (st i64 (- (* d 2) 1)) (inc i64 (+ g 7)))
+        (while (< i n)
+          (let ((v i64 (ptr-load-u32 p i)))
+            (set! sum (+ sum (+ v inc)))
+            (set! at-x (+ at-x st))
+            (set! i (+ i 1))))
+        (return (bit-xor sum (shl at-x 1)))))
+    ;; The same, but no update reads memory or the counter, so all three stay pure until the end of the turn.
+    (def drift ((n i64) (g i64) (d usize)) -> i64
+      (let ((i i64 0) (sum i64 0) (at-x i64 0) (st i64 (- (* d 2) 1)) (inc i64 (* g 7)))
+        (while (< i n)
+          (set! sum (+ (* sum 3) inc))
+          (set! at-x (+ at-x st))
+          (set! i (+ i 1)))
+        (return (bit-xor sum (shl at-x 1)))))
+    ;; `prev` copies `cur` and outlives its next update.
+    (def trail ((u usize) (n i64)) -> i64
+      (let ((cur i64 u) (prev i64 0) (i i64 0))
+        (while (< i n)
+          (set! prev cur)
+          (set! cur (bit-and (+ (* cur 3) i) 4294967295))
+          (set! i (+ i 1)))
+        (return (- (* cur 5) prev))))
+    ;; `x` starts as a copy of a parameter that later turns still read.
+    (def from-param ((k i64) (n i64)) -> i64
+      (let ((x i64 k) (i i64 0))
+        (while (< i n) (set! x (+ (* x 3) k)) (set! i (+ i 1)))
+        (return (bit-xor x k))))
+    (def swap-loop ((a usize) (b usize) (n i64)) -> i64
+      (let ((x i64 a) (y i64 b) (i i64 0))
+        (while (< i n)
+          (let ((held i64 x)) (set! x y) (set! y held))
+          (if (= (bit-and i 3) 2) (set! x (bit-and (+ x 1) 4294967295)))
+          (set! i (+ i 1)))
+        (return (- (* x 3) y))))
+    ;; One local holds an address and then the word loaded from it.
+    (def chase ((p (ptr u32)) (at-i usize) (n i64)) -> i64
+      (let ((i i64 0) (x i64 at-i))
+        (while (< i n)
+          (set! x (ptr-load-u32 p (bit-and x 15)))
+          (if (> x 4294967290) (break))
+          (set! i (+ i 1)))
+        (return (+ (shl i 40) x))))
+    ;; A frame keeps the callee out of line. The callee also changes the word that its caller reads next.
+    (def- bump ((p (ptr u32 mut)) (a i64) (b i64)) -> i64
+      (local-buf tmp 16)
+      (put-u64! tmp 0 (- (bit-and a 65535) (shr b 48)))
+      (ptr-put-u32! p 15 (+ (ptr-load-u32 p 15) 1))
+      (return (load-u64 tmp 0)))
+    ;; Two results wait on the stack while a shared term of the index is computed.
+    (def waiting ((p (ptr u32 mut)) (a usize) (b usize)) -> i64
+      (return (ptr-load-u32 p (bit-and (+ (ptr-load-u32 p (bit-and b 3)) (bit-and (call-leaf bump p a b)
+                                                                                    (- (+ a b) (bit-xor (bit-and (+ a 77) 65535) (* b (bit-and (+ a 77) 65535)))))) 7))))
+    ;; `w` is read before the callee changes the same word, and used right after the call.
+    (def call-first ((p (ptr u32 mut)) (a i64) (b i64)) -> i64
+      (let ((w i64 (ptr-load-u32 p 15)) (r i64 (call-leaf bump p a b)))
+        (return (- (- (bit-xor r 5) w) (ptr-load-u32 p 15)))))
+    ;; Signed 32-bit locals wrap, then take part in 64-bit arithmetic.
+    (def signed-part ((s isize) (k i64)) -> i64
+      (let ((r isize (bit-and (+ s k) 4294967295)) (q isize (+ s 1)))
+        (return (+ (* r 7) (* q (sar k 60))))))
+    (def- lanes ((u usize) (k i64)) -> (values usize i64)
+      (if (u> k 9) (return (values (bit-and (+ u 1) 4294967295) (- k u))))
+      (return (values u -1)))
+    (def two-lanes ((u usize) (k i64)) -> i64
+      (let-mv ((lo usize) (hi i64)) (call-leaf lanes u k)
+        (return (+ (* lo 5) hi))))
+    ;; A frame without a call, and a committed frame that a trap must give back.
+    (def frame-leaf ((k i64) (u usize)) -> i64
+      (local-buf tmp 32)
+      (put-u64! tmp 0 k)
+      (put-u64! tmp (* 8 (bit-and u 3)) u)
+      (return (- (load-u64 tmp 0) (load-u64 tmp (* 8 (bit-and u 3))))))
+    (def- sum-frame ((xs (slice u8)) (i i64)) -> i64 (return (load-u64 xs i)))
+    (def frame-call ((k i64) (i i64)) -> i64
+      (local-buf tmp 32)
+      (put-u64! tmp 0 k) (put-u64! tmp 8 (+ k 1)) (put-u64! tmp 16 (+ k 2)) (put-u64! tmp 24 (+ k 3))
+      (return (+ (call-leaf sum-frame tmp 8) (load-u64 tmp i))))
+    ;; The pointer-heavy shape of a patch writer: a capacity check, a header, then records of three words.
+    (def write-patch ((out (ptr u32 mut)) (cap usize) (src (ptr u32)) (n usize) (seq usize)) -> isize
+      (if (or (ptr-null? out) (ptr-null? src)) (return -1))
+      (let ((words i64 (+ 4 (* n 3))))
+        (if (u> words cap) (return -2))
+        (ptr-put-u32! out 0 1346522433)
+        (ptr-put-u32! out 1 words)
+        (ptr-put-u32! out 2 seq)
+        (ptr-put-u32! out 3 n)
+        (let ((i i64 0) (acc i64 seq))
+          (while (< i n)
+            (let ((kind i64 (ptr-load-u32 src (* i 2))) (val i64 (ptr-load-u32 src (+ (* i 2) 1))) (o i64 (+ 4 (* i 3))))
+              (if (u> kind 65535) (return -3))
+              (ptr-put-u32! out o kind)
+              (ptr-put-u32! out (+ o 1) val)
+              (set! acc (bit-and (+ (* acc 33) (bit-xor kind val)) 4294967295))
+              (ptr-put-u32! out (+ o 2) acc))
+            (set! i (+ i 1)))
+          (return words))))))
+
+;; Frames that lose their last reader late, or that a path without an exit stops reading. `alien-ir-verify` accepts only an
+;; exact prologue whose base is written once, so each profile must keep the prologue whole or drop it whole.
+(def frames ()
+  '(;; No u32 has bits above 31, so the only branch that uses the buffer goes away after the frame was laid out.
+    (def fold_lbuf1 ((a usize) (b usize) (c i64)) -> i64
+      (let ((x i64 a))
+        (if (= b 1) (set! x (bit-and c 4294967295)))
+        (if (!= (shr x 32) 0)
+          (progn (local-buf tmp 32) (put-u64! tmp 0 c) (return (load-u64 tmp 0)))))
+      (return (+ a b)))
+    (def fold-two ((a usize) (b usize) (c i64)) -> i64
+      (let ((x i64 a))
+        (if (= b 1) (set! x (bit-and c 4294967295)))
+        (if (!= (shr x 32) 0)
+          (progn (local-buf t1 32) (local-buf t2 48) (put-u64! t1 0 c) (put-u64! t2 0 a) (return (+ (load-u64 t1 0) (load-u64 t2 0))))))
+      (return (- a b)))
+    (def- poke ((s (slice u8)) (x i64)) -> i64 (return (+ (load-u64 s 0) x)))
+    ;; The same with a call, so the prologue also sets the stack pointer and the epilogue restores it.
+    (def fold-call ((a usize) (b usize) (c i64)) -> i64
+      (let ((x i64 a))
+        (if (= b 1) (set! x (bit-and c 4294967295)))
+        (if (!= (shr x 32) 0)
+          (progn (local-buf tmp 32) (put-u64! tmp 0 c) (return (call-leaf poke tmp c)))))
+      (return (bit-xor a b)))
+    ;; The loop never ends and never reads the buffer, so the frame base looks dead inside it.
+    (def commit_spin2 ((mode i64) (k i64)) -> i64
+      (local-buf tmp 32)
+      (put-u64! tmp 0 k)
+      (if (= mode 0) (return (call-leaf poke tmp k)))
+      (let ((i usize 0) (j usize 1))
+        (while (= 1 1)
+          (set! i (bit-and (+ i 1) 4294967295))
+          (set! j (bit-and (+ j i) 4294967295))))
+      (return 0))
+    (def spin-nested ((mode i64) (k i64)) -> i64
+      (local-buf t1 32) (local-buf t2 16)
+      (put-u64! t1 0 k) (put-u64! t2 8 (+ k 1))
+      (if (= mode 0) (return (+ (call-leaf poke t1 k) (load-u64 t2 8))))
+      (let ((i usize 0) (j usize 1) (n usize 2))
+        (while (= 1 1)
+          (set! i (bit-and (+ i 1) 4294967295))
+          (while (= 1 1)
+            (set! j (bit-and (+ j i) 4294967295))
+            (set! n (bit-and (+ n j) 4294967295))
+            (if (> n 77) (break)))
+          (set! i (bit-and (+ i n) 4294967295))))
+      (return 0))
+    ;; A frame without a call, before a loop nest with no way out.
+    (def spin-leaf ((mode i64) (k i64)) -> i64
+      (local-buf tmp 32)
+      (put-u64! tmp (bit-and k 7) k)
+      (if (= mode 0) (return (load-u64 tmp (bit-and k 7))))
+      (let ((i usize 0) (j usize 1))
+        (while (= 1 1)
+          (set! i (bit-and (+ i 1) 4294967295))
+          (while (= 1 1) (set! j (bit-and (+ j i) 4294967295)))))
+      (return 0))
+    ;; Eighteen wide constants reach one result. As five-byte `i32.const` operands they would all count as addresses.
+    (def many-words ((bits usize)) -> i64
+      (let* ((x f32 (bits->f32 bits)) (p f32 x))
+        (set! p (f32+ (f32* p x) (bits->f32 1065353217))) (set! p (f32+ (f32* p x) (bits->f32 1065418754))) (set! p (f32+ (f32* p x) (bits->f32 1065484291)))
+        (set! p (f32+ (f32* p x) (bits->f32 1065549828))) (set! p (f32+ (f32* p x) (bits->f32 1065615365))) (set! p (f32+ (f32* p x) (bits->f32 1065680902)))
+        (set! p (f32+ (f32* p x) (bits->f32 1065746439))) (set! p (f32+ (f32* p x) (bits->f32 1065811976))) (set! p (f32+ (f32* p x) (bits->f32 1065877513)))
+        (set! p (f32+ (f32* p x) (bits->f32 1065943050))) (set! p (f32+ (f32* p x) (bits->f32 1066008587))) (set! p (f32+ (f32* p x) (bits->f32 1066074124)))
+        (set! p (f32+ (f32* p x) (bits->f32 1066139661))) (set! p (f32+ (f32* p x) (bits->f32 1066205198))) (set! p (f32+ (f32* p x) (bits->f32 1066270735)))
+        (set! p (f32+ (f32* p x) (bits->f32 1066336272))) (set! p (f32+ (f32* p x) (bits->f32 1066401809))) (set! p (f32+ (f32* p x) (bits->f32 1066467346)))
+        (return (f32->bits p))))))
+
+;; Names of the exported leaves in `frames`.
+(def- frame-exports () -> (list str) '("fold_lbuf1" "fold-two" "fold-call" "commit_spin2" "spin-nested" "spin-leaf" "many-words"))
+
+;; Names of the exported leaves.
+(def- exports () -> (list str)
+  '("mix32" "order32" "shift-pair" "count-down" "carry" "drift" "trail" "from-param" "swap-loop" "chase" "waiting" "call-first" "signed-part" "two-lanes" "frame-leaf" "frame-call"
+    "write-patch"))
+
+;; Linker flags that export `names`.
+(def- export-flags ((names (list str))) -> (list str)
+  (if (null names) nil (cons (cat "--export=" (car names)) (export-flags (cdr names)))))
+
+;; Run one tool and report both streams on failure.
+(def- run-tool ((args (list str))) -> str !exec
+  (let ((r (sys-exec args "")))
+    (if (= (nth 0 r) 0) (nth 1 r) (error (cat (car args) ": " (nth 1 r) (nth 2 r))))))
+
+;; Compare every leaf with its BigInt model, including the bytes written and the stack pointer after each trap.
+(def- node-check () -> str
+  (cat "const assert = require('node:assert/strict'), fs = require('node:fs');\n"
+       "const W = [0n, 1n, 2n, 0x7fffffffn, 0x80000000n, 0xfffffffen, 0xffffffffn];\n"
+       "const L = [...W, -1n, -2n, 0x100000000n, 0x100000001n, -0x80000000n, -0x80000001n, 0x7fffffffffffffffn, -0x8000000000000000n, 0x123456789abcdefn];\n"
+       "const i64 = x => BigInt.asIntN(64, x), u64 = x => BigInt.asUintN(64, x), i32 = x => BigInt.asIntN(32, x), u32 = x => BigInt.asUintN(32, x);\n"
+       "const n32 = x => Number(i32(x));\n"
+       "const mix = (u, s, k) => { let h = u + 1n; h = i64(h * 31n) ^ (s - 1n);\n"
+       "  for (const v of [u - s, s >> 31n, u >> 31n, u << 31n, u * u, u32(k), i32(k), u32(k), (u64(k) >> 32n) << 3n]) h = i64(h * 31n + v);\n"
+       "  return h; };\n"
+       "const order = (u, s, k) => { const w = u32(k); return [s < u, u64(s) < u, u < w, w <= u, u >= u64(k), u > k, w === u, u === 0n, w >> 31n !== 0n]\n"
+       "  .reduce((m, c, i) => m + (c ? 1n << BigInt(i) : 0n), 0n); };\n"
+       "let runs = 0;\n"
+       "for (const path of process.argv.splice(2, 3)) {\n"
+       "  const e = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(path))).exports, sp = e.__stack_pointer.value;\n"
+       "  const eq = (name, args, want) => { ++runs; assert.equal(e[name](...args), want, name + ' ' + args.map(String) + ' ' + path);\n"
+       "    assert.equal(e.__stack_pointer.value, sp, name + ' stack pointer'); };\n"
+       "  const f = new Float32Array(1), bits = new Uint32Array(f.buffer), f32 = x => { bits[0] = x; return f[0]; };\n"
+       "  for (const x of [0, 0x3f000000, 0xbf400000, 0x3f800000, 0x00000001]) { let p = f32(x);\n"
+       "    for (let i = 0; i < 18; ++i) p = Math.fround(Math.fround(p * f32(x)) + f32(0x3f800001 + i * 0x10001));\n"
+       "    f[0] = p; eq('many-words', [x | 0], BigInt(bits[0])); }\n"
+       "  for (const k of L) { for (const a of W) for (const b of W) { const n = [n32(a), n32(b), k];\n"
+       "      eq('fold_lbuf1', n, a + b); eq('fold-two', n, a - b); eq('fold-call', n, a ^ b); }\n"
+       "    eq('commit_spin2', [0n, k], i64(2n * k)); eq('spin-nested', [0n, k], i64(3n * k + 1n)); eq('spin-leaf', [0n, k], k); }\n"
+       "}\n"
+       "for (const path of process.argv.slice(2)) {\n"
+       "  const e = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(path))).exports;\n"
+       "  const v = new DataView(e.memory.buffer), sp = e.__stack_pointer.value, p = 66048, q = 66304;\n"
+       "  const eq = (name, args, want) => { ++runs; assert.equal(e[name](...args), want, name + ' ' + args.map(String) + ' ' + path);\n"
+       "    assert.equal(e.__stack_pointer.value, sp, name + ' stack pointer'); };\n"
+       "  const traps = (name, args) => { ++runs; assert.throws(() => e[name](...args), WebAssembly.RuntimeError, name); assert.equal(e.__stack_pointer.value, sp); };\n"
+       "  for (const u of W) for (const k of L) {\n"
+       "    for (const s of W.map(i32)) { eq('mix32', [n32(u), n32(s), k], mix(u, s, k)); eq('order32', [n32(u), n32(s), k], order(u, s, k)); }\n"
+       "    for (const b of L) eq('shift-pair', [k, b], i64((u64(b >> 32n) >> 32n) + 3n * ((u64(k) >> 32n) >> 32n)));\n"
+       "    eq('two-lanes', [n32(u), k], u64(k) > 9n ? i64(u32(u + 1n) * 5n + k - u) : i64(u * 5n - 1n));\n"
+       "    eq('frame-leaf', [k, n32(u)], u % 4n === 0n ? 0n : i64(k - u));\n"
+       "    for (const n of [0n, 1n, 2n, 3n, 9n]) {\n"
+       "      { let cur = u, prev = 0n; for (let i = 0n; i < n; ++i) { prev = cur; cur = u32(cur * 3n + i); } eq('trail', [n32(u), n], cur * 5n - prev); }\n"
+       "      { let sum = 0n, x = 0n; for (let i = 0n; i < n; ++i) { sum = i64(sum * 3n + k * 7n); x = i64(x + u * 2n - 1n); } eq('drift', [n, k, n32(u)], sum ^ i64(x << 1n)); }\n"
+       "      { let x = k; for (let i = 0n; i < n; ++i) x = i64(x * 3n + k); eq('from-param', [k, n], x ^ k); }\n"
+       "      eq('count-down', [n32(u), n], (u - n) * 3n + u32(u - n));\n"
+       "      for (const b of W) { let x = u, y = b; for (let i = 0n; i < n; ++i) { [x, y] = [y, x]; if (i % 4n === 2n) x = u32(x + 1n); }\n"
+       "        eq('swap-loop', [n32(u), n32(b), n], x * 3n - y); }\n"
+       "    }\n"
+       "  }\n"
+       "  const words = Array.from({length: 16}, (_, i) => [3n, 0xffffffffn, 7n, 0x80000000n, 0xfffffffbn, 9n, 1n, 12n][i % 8] + (i > 7 ? 1n : 0n)).map(u32);\n"
+       "  words.forEach((w, i) => v.setUint32(p + 4 * i, Number(w), true));\n"
+       "  for (const n of [0n, 1n, 5n, 16n]) for (const g of L) for (const d of W) {\n"
+       "    let sum = 0n; for (let i = 0; i < n; ++i) sum += words[i] + g + 7n;\n"
+       "    eq('carry', [p, n, g, n32(d)], i64(sum) ^ i64((n * (d * 2n - 1n)) << 1n));\n"
+       "  }\n"
+       "  for (const n of [0n, 1n, 2n, 9n]) for (const u of W) { let i = 0n, x = u; for (; i < n; ++i) { x = words[x & 15n]; if (x > 4294967290n) break; }\n"
+       "    eq('chase', [p, n32(u), n], i64((i << 40n) + x)); }\n"
+       "  const last = p + 60, held = v.getUint32(last, true);\n"
+       "  for (const a of L) for (const b of L) { const h = i64((a & 65535n) - (u64(b) >> 48n));\n"
+       "    if (a === u32(a) && b === u32(b)) { const m = a + 77n & 65535n;\n"
+       "      eq('waiting', [p, n32(a), n32(b)], words[(words[b & 3n] + (h & i64(a + b - (m ^ i64(b * m))))) & 7n]); v.setUint32(last, held, true); }\n"
+       "    eq('call-first', [p, a, b], i64((h ^ 5n) - BigInt(held) - BigInt(held + 1))); v.setUint32(last, held, true); }\n"
+       "  for (const s of W.map(i32)) for (const k of L) eq('signed-part', [Number(s), k], i64(i32(s + k) * 7n + i32(s + 1n) * (k >> 60n)));\n"
+       "  for (const k of L) { for (const i of [0n, 8n, 24n]) eq('frame-call', [k, i], i64(k + i / 8n + k + 1n)); for (const i of [25n, -1n, 0x100000000n]) traps('frame-call', [k, i]); }\n"
+       "  traps('chase', [0, 1, 1n]); traps('chase', [-4, 5, 1n]); traps('call-first', [-8, 1n, 1n]);\n"
+       "  const kinds = [5, 65535, 0]; kinds.forEach((k, i) => { v.setUint32(p + 8 * i, k, true); v.setUint32(p + 8 * i + 4, 0xfffffff0 + i, true); });\n"
+       "  for (const seq of W) { eq('write-patch', [q, 13, p, 3, n32(seq)], 13); let acc = seq;\n"
+       "    const got = Array.from({length: 13}, (_, i) => v.getUint32(q + 4 * i, true)), want = [1346522433, 13, Number(seq), 3];\n"
+       "    kinds.forEach((k, i) => { const w = 0xfffffff0 + i; acc = u32(acc * 33n + (BigInt(k) ^ BigInt(w))); want.push(k, w, Number(acc)); });\n"
+       "    assert.deepEqual(got, want); }\n"
+       "  eq('write-patch', [q, 12, p, 3, 1], -2); eq('write-patch', [0, 99, p, 3, 1], -1); eq('write-patch', [q, 99, 0, 3, 1], -1);\n"
+       "  eq('write-patch', [q, -1, p, -1, 1], -2); v.setUint32(p + 8, 65536, true); eq('write-patch', [q, 99, p, 3, 1], -3);\n"
+       "}\n"
+       "process.stdout.write('[PASS] ' + runs + ' calls match the model at -O1, -O2 and -Os');\n"))
+
+;; Count `local.get p; i64.extend_i32_u; local.set l`, the entry copy that an i32 local makes unnecessary. Only a variable
+;; that really holds 64-bit values still starts with one.
+(def- entry-copies ((b str) (i i64) (n i64)) -> i64
+  (if (> (+ i 3) (len b)) n
+    (entry-copies b (+ i 1) (if (and (= (byte b i) 32) (= (byte b (+ i 2)) 173) (= (byte b (+ i 3)) 33)) (+ n 1) n))))
+
+;; Compile and verify quoted definition `src` at one profile, then link it without debug names and export `names`.
+(def- build-case ((dir str) (ld str) (src str) (names (list str)) (opt str)) -> str (!fs-ro !exec)
+  (let ((obj (cat dir "/" src opt ".o")) (wasm (cat dir "/" src opt ".wasm")))
+    (run-tool (list "./build/alien" "--alien-s" "--target" "wasm32-none" opt "--verify-ir" "--allow-fp-simd" "--quoted-def" src
+                    "--file" "tests/multi_target/wasm32/wasm32_leaf_body_test.aln" "--out-obj" obj))
+    (run-tool (list "./build/alien-ir-verify" "--target" "wasm32-none" "--strict-unpriv" "--allow-fp-simd" "--verify-wasm-fs" obj "--wasm-kind" "obj"))
+    (run-tool (append (list ld "--no-entry" "--strip-all" "--compress-relocations" "--stack-first" "--initial-memory=131072"
+                            "--export=__stack_pointer")
+                (append (export-flags names) (list obj "-o" wasm))))
+    wasm))
+
+;; Check the three profiles, then the size and shape of the -Os module.
+(def- suite ((dir str) (ld str) (node str) (gzip str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((js (cat dir "/check.cjs")))
+    (write-file js (node-check))
+    (let* ((body (lambda ((opt str)) (build-case dir ld "fixture" (exports) opt)))
+           (frame (lambda ((opt str)) (build-case dir ld "frames" (frame-exports) opt)))
+           (one (body "-O1")) (two (body "-O2")) (small (body "-Os"))
+           (bytes (read-file small)) (raw (len bytes)) (gz (len (run-tool (list gzip "-9nc" small)))) (copies (entry-copies bytes 0 0))
+           (sizes (cat (str raw) "/" (str gz))))
+      (print (run-tool (list node js (frame "-O1") (frame "-O2") (frame "-Os") one two small)))
+      (if (> copies 6) (error (cat "Wasm32 -Os keeps " (str copies) " widened parameter copies")) nil)
+      ;; Without the final body pass this module takes 2306 raw and 1305 gzip-9 bytes.
+      (if (or (> raw 2192) (> gz 1270)) (error (cat "Wasm32 -Os leaf bodies exceed 2192/1270 raw/gzip-9 bytes: " sizes)) nil)
+      (print (cat "[PASS] -Os module raw/gzip-9 bytes " sizes ", widened parameter copies " (str copies)))
+      0)))
+
+;; Homebrew keeps LLD in kegs that are not on the default PATH.
+(def- ld-dirs () -> (list str)
+  '("/opt/homebrew/opt/lld/bin" "/usr/local/opt/lld/bin" "/opt/homebrew/opt/llvm/bin" "/usr/local/opt/llvm/bin"))
+
+;; Run under the regular multi-target runner. A missing tool is an explicit skip.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((node (sh/which "node")) (env (sh/getenv "WASM_LD")) (gzip (sh/which "gzip"))
+         (ld (if (and (stringp env) (> (len env) 0) (sh/safe-exe-p env)) env (or (sh/which "wasm-ld") (find-in-safe-dirs "wasm-ld" (ld-dirs))))))
+    (if (and node (not (equal ld "")) gzip) (sh/with-temp-dir "wasm32-leaf-body" (lambda ((dir str)) (suite dir ld node gzip)))
+      (let ((msg "wasm32 leaf body: node, wasm-ld and gzip required"))
+        (if (no-skip-strict-mode-p) (error msg) (progn (print (cat "[SKIP] " msg)) 0))))))

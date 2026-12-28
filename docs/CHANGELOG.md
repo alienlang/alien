@@ -139,6 +139,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   `make verify-acr` and `make verify-domains`. Fuel-dependent wrappers use the same native-claim rejection as loops;
   compiled representation bridges remain mandatory for other definitions. Unknown requests still fail closed, and
   regression tests cover malformed requests, fuel handling and attempts to bypass the compiled audit.
+- Freestanding Wasm32 Typed Alien-S code is 4.8% smaller at `-Os` over the repository's 97 `.als` files that build for it.
+  A final pass over each body keeps unsigned 32-bit values and pointers in `i32` locals instead of widening them at entry,
+  splits locals that hold unrelated values, merges copies and reuses parameter slots. Results, traps and the
+  stack-pointer checks of `alien-ir-verify` don't change, and `-O1` and `-O2` emit the same bytes as before.
 - **AVX-512 BF16 in Typed Alien-S:** x86-64 ELF leaves can convert `f32` vectors to BF16 pairs and run the BF16 dot
   product (`v512-cvtneps2bf16`, `v512-cvtne2ps2bf16` and `v512-dpbf16ps`), which is what a BF16 matrix multiply needs.
   `(cpu-has-avx512-bf16)` picks the kernel at run time from the same cached probe, and `(attrs avx512-bf16)` contracts
