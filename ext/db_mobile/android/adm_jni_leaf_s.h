@@ -55,32 +55,32 @@ typedef struct {
     AdmJniSealKeys keys;
     char name[128];
 } AdmJniCall;
-#define JNI_FIELD(T, f, off, w) (offsetof(T, f) == (off) && sizeof(((const T *)0)->f) == (w))
-#define JNI_WORD(T, f, i) JNI_FIELD(T, f, 8u * (i), 8u)
-#define JNI_OPT(f, off) JNI_FIELD(AdmOpenOptsV2, f, off, 4u)
-#define JNI_KEY(f, i) (JNI_WORD(AdmSealKeyConfig, f, i) && JNI_WORD(AdmSealKeyConfig, f##_len, (i) + 1))
-_Static_assert(sizeof(AdmJniPin) == 32u && JNI_WORD(AdmJniPin, handle, 0) && JNI_WORD(AdmJniPin, shell, 1) &&
-               JNI_WORD(AdmJniPin, dbh, 1) && JNI_WORD(AdmJniPin, resp, 2) && JNI_WORD(AdmJniPin, is_shell, 3),
-               "AdmJniPin must match the four slot-op words");
-_Static_assert(JNI_FIELD(AdmJniCall, pin, 0, 32) && JNI_FIELD(AdmJniCall, status, 32, 12), "Publish ABI");
-_Static_assert(sizeof(AdmOpenOptsV2) == 40u && ADM_OPEN_OPTS_V2_VERSION == 2u && JNI_OPT(struct_size, 0) &&
-               JNI_OPT(abi_version, 4) && JNI_OPT(require_writable, 8) && JNI_OPT(mmap_override, 12) &&
-               JNI_OPT(open_verify, 32) && JNI_OPT(seg_format_override, 36) &&
-               JNI_WORD(AdmOpenOptsV2, open_defs_mv, 2) && JNI_WORD(AdmOpenOptsV2, open_defs_mv_len, 3), "Open ABI");
-_Static_assert(sizeof(AdmJniSealKeys) == 160u && _Alignof(AdmJniSealKeys) == 8u &&
-               JNI_FIELD(AdmJniSealKeys, key, 0, 96) && JNI_FIELD(AdmJniSealKeys, cfg, 96, 64) &&
-               JNI_KEY(db_id, 0) && JNI_KEY(dek_atrest, 2) && JNI_KEY(dek_sync, 5) &&
-               JNI_WORD(AdmSealKeyConfig, group_id, 4) && JNI_WORD(AdmSealKeyConfig, min_generation, 7), "Seal ABI");
+/* Exact offset and type; equal width is not enough. */
+#define J_IS(T, C, f, off) (offsetof(T, f) == (off) && __builtin_types_compatible_p(__typeof__(((T *)0)->f), C))
+#define J_OPT(C, f, off) J_IS(AdmOpenOptsV2, C, f, off)
+#define J_CFG(C, f, i) J_IS(AdmSealKeyConfig, C, f, 8u * (i))
+#define J_KEY(f, i) (J_CFG(const uint8_t *, f, i) && J_CFG(size_t, f##_len, (i) + 1))
+_Static_assert(sizeof(AdmJniPin) == 32u && J_IS(AdmJniPin, int64_t, handle, 0) &&
+    J_IS(AdmJniPin, AdmShell *, shell, 8) && J_IS(AdmJniPin, AdmDbHandle *, dbh, 8) &&
+    J_IS(AdmJniPin, uint8_t *, resp, 16) && J_IS(AdmJniPin, int64_t, is_shell, 24), "Slot-op words");
+_Static_assert(J_IS(AdmJniCall, AdmJniPin, pin, 0) && J_IS(AdmJniCall, int32_t[3], status, 32), "Publish ABI");
+_Static_assert(sizeof(AdmOpenOptsV2) == 40u && ADM_OPEN_OPTS_V2_VERSION == 2u && J_OPT(uint32_t, struct_size, 0) &&
+    J_OPT(uint32_t, abi_version, 4) && J_OPT(int32_t, require_writable, 8) && J_OPT(int32_t, mmap_override, 12) &&
+    J_OPT(const uint8_t *, open_defs_mv, 16) && J_OPT(size_t, open_defs_mv_len, 24) &&
+    J_OPT(int32_t, open_verify, 32) && J_OPT(int32_t, seg_format_override, 36), "Open ABI");
+_Static_assert(sizeof(AdmJniSealKeys) == 160u && _Alignof(AdmJniSealKeys) == 8u && J_CFG(uint64_t, group_id, 4) &&
+    J_IS(AdmJniSealKeys, uint8_t[3][32], key, 0) && J_IS(AdmJniSealKeys, AdmSealKeyConfig, cfg, 96) &&
+    J_KEY(db_id, 0) && J_KEY(dek_atrest, 2) && J_KEY(dek_sync, 5) && J_CFG(uint64_t, min_generation, 7), "Seal ABI");
 _Static_assert(sizeof(uintptr_t) == 8u && sizeof(size_t) == 8u && sizeof(void *) == 8u && sizeof(_Bool) == 1u &&
                ADM_BRIDGE_MAX_NAME_BYTES == 64u && ADM_ADMR_MAX_BYTES == 4194304u && ADM_SEAL_KEY_BYTES == 32u &&
                ADM_U60_MAX == UINT64_C(1152921504606846975) && ADM_SEAL_DB_ID_BYTES == 32u &&
                ADM_OK == 0 && ADM_ERR_BAD_ARG == -1 && ADM_ERR_BAD_RECORD == -2 && ADM_ERR_LOCKED == -5 &&
                ADM_ERR_CAPACITY_EXCEEDED == -11 && ADM_ERR_UNKNOWN_OUTCOME == -14 && ADM_ERR_IO == -16 &&
                ADM_ERR_WRONG_KEY == -19, "LP64/core constant ABI drift");
-#undef JNI_FIELD
-#undef JNI_WORD
-#undef JNI_OPT
-#undef JNI_KEY
+#undef J_IS
+#undef J_OPT
+#undef J_CFG
+#undef J_KEY
 #endif
 /* Slot operations: a0 = handle (shell pointer on install), a1 = owner. */
 /* Install writes the handle to io[0] and returns status. Close-end and poll: io = {lost, from, to}. */

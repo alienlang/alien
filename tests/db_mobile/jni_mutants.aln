@@ -229,7 +229,7 @@
           (vec "(if (= (field-get AdmJniShell handle st off) h) off -1)" "off" "170"
                "SLOT MISMATCH i=353 op=5 got=0 want=-1 same=0" "lib")
           (vec "(!= (field-get AdmJniDb handle st off) h)" "(!= h h)" "170"
-               "SLOT MISMATCH i=28 op=2 got=1 want=-1 same=1" "lib")
+               "SLOT MISMATCH i=28 op=2 got=1 want=-1 same=0" "lib")
           (vec "(< off 384) (u> off 4416)" "(< off 384) (u>= off 4416)"
                "170" "SLOT MISMATCH i=14976 op=2 got=-1 want=1 same=0" "lib")
           (vec "(if (or (u>= i 16) (< (len st) 4496)) (return -1))" "(if (or (u>= i 15) (< (len st) 4496)) (return -1))"

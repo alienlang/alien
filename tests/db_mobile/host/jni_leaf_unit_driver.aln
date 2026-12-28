@@ -1,1423 +1,1984 @@
-;;; tests/db_mobile/host/jni_leaf_unit_driver.aln -- C driver for the JNI leaf unit, mutant and sanitizer runs.
-(module host.jni_leaf_unit_driver
-  (export unit-driver-src)
+;;; Native JNI leaf checks. Link this driver with both Typed Alien-S objects.
+;;; All pointers below refer to native scratch allocated for the current test.
 
-  ;; Unit test C source part 1: header parity, legacy argument oracles, UTF-8, and bridge idents.
-  (def- unit-c-part1 ((emit-hdr str) (emit-hdr2 str)) -> str
-    (cat
-      "#include <limits.h>\n#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
-      "#include \"adm_types.h\"\n#include \"adm_jni_leaf_s.h\"\n#include \"" emit-hdr "\"\n#include \"" emit-hdr2 "\"\n\n"
-      "#define CHK(c, k) do { if (!(c)) { fprintf(stderr, \"UNIT FAIL %d line %d\\n\", (k), __LINE__); return (k); } } while (0)\n"
-      "/* Pre-Wave-12X adm_jni_s_check_args modes 1, 2, 3, 6, 7, 8, and 10 (retired from the production leaf once the\n"
-      "   seal, open, byte-op, and scalar plans absorbed them), kept as the legacy oracles' building blocks. */\n"
-      "static int64_t legacy_chk(int64_t mode, int64_t a, int64_t b, int64_t c, int64_t d) {\n"
-      "  const int64_t u60 = (int64_t)ADM_U60_MAX;\n"
-      "  switch (mode) {\n"
-      "    case 1:\n"
-      "      if (c == 0) return b != 0 ? 0 : -19;\n"
-      "      if (a == 0 && b != 0) return 0;\n"
-      "      return a == 32 ? 1 : -19;\n"
-      "    case 2:\n"
-      "      return (a < 0 || a > u60 || b < 0 || b > u60) ? -1 : 0;\n"
-      "    case 3:\n"
-      "      return (a < 0 || a > 2 || (d != 0 && (b < 0 || b > 2 || c < 0 || c > 2))) ? -1 : 0;\n"
-      "    case 6:\n"
-      "      return ((a != 0 && a != 1) || b < 0 || c < 0) ? -1 : 0;\n"
-      "    case 7:\n"
-      "      return (uint64_t)a > (uint64_t)INT64_MAX ? INT64_MAX : a;\n"
-      "    case 8:\n"
-      "      return (a & 0xFFFFFFFFLL) > INT32_MAX ? INT32_MAX : (a & 0xFFFFFFFFLL);\n"
-      "    case 10:\n"
-      "      return (a == 1 || a == 2) ? 0 : -1;\n"
-      "    default:\n"
-      "      return -1;\n"
-      "  }\n"
-      "}\n"
-      "static int test_utf8_bridge(void) {\n"
-      "  /* Strict UTF-8 (valid, NUL, overlong, surrogates, > U+10FFFF, truncated) */\n"
-      "  CHK(adm_jni_s_valid_utf8_no_nul((const uint8_t *)\"\", 0) == 1, 12);\n"
-      "  CHK(adm_jni_s_valid_utf8_no_nul((const uint8_t *)\"hello\", 5) == 1, 13);\n"
-      "  CHK(adm_jni_s_valid_utf8_no_nul((const uint8_t *)\"a\\0b\", 3) == 0, 14);\n"
-      "  const uint8_t ov2[2] = {0xC0, 0x80}, v2[2] = {0xC2, 0x80}, v3[3] = {0xE0, 0xA0, 0x80};\n"
-      "  const uint8_t ov3[3] = {0xE0, 0x9F, 0xBF}, sur1[3] = {0xED, 0xA0, 0x80}, sur2[3] = {0xED, 0xBF, 0xBF};\n"
-      "  const uint8_t v4[4] = {0xF4, 0x8F, 0xBF, 0xBF}, hi4[4] = {0xF4, 0x90, 0x80, 0x80}, ov4[4] = {0xF0, 0x8F, 0xBF, 0xBF};\n"
-      "  CHK(adm_jni_s_valid_utf8_no_nul(ov2, 2) == 0 && adm_jni_s_valid_utf8_no_nul(v2, 2) == 1 && adm_jni_s_valid_utf8_no_nul(v2, 1) == 0, 15);\n"
-      "  CHK(adm_jni_s_valid_utf8_no_nul(v3, 3) == 1 && adm_jni_s_valid_utf8_no_nul(ov3, 3) == 0 && adm_jni_s_valid_utf8_no_nul(v3, 2) == 0, 16);\n"
-      "  CHK(adm_jni_s_valid_utf8_no_nul(sur1, 3) == 0 && adm_jni_s_valid_utf8_no_nul(sur2, 3) == 0, 17);\n"
-      "  CHK(adm_jni_s_valid_utf8_no_nul(v4, 4) == 1 && adm_jni_s_valid_utf8_no_nul(hi4, 4) == 0 && adm_jni_s_valid_utf8_no_nul(ov4, 4) == 0, 18);\n"
-      "  CHK(adm_jni_s_valid_utf8_no_nul(v4, 3) == 0 && adm_jni_s_valid_utf8_no_nul(v4, -1) == 0, 19);\n"
-      "  /* Bridge ident */\n"
-      "  uint8_t id64[65]; memset(id64, 'x', 65);\n"
-      "  CHK(adm_jni_s_valid_bridge_ident(id64, 64, 0) == 1 && adm_jni_s_valid_bridge_ident(id64, 65, 0) == 0, 20);\n"
-      "  CHK(adm_jni_s_valid_bridge_ident((const uint8_t *)\"\", 0, 0) == 0, 21);\n"
-      "  CHK(adm_jni_s_valid_bridge_ident((const uint8_t *)\"a.b:c\", 5, 0) == 0 && adm_jni_s_valid_bridge_ident((const uint8_t *)\"a.b:c\", 5, 1) == 1, 22);\n"
-      "  CHK(adm_jni_s_valid_bridge_ident((const uint8_t *)\"a..b\", 4, 1) == 0 && adm_jni_s_valid_bridge_ident((const uint8_t *)\"a b\", 3, 1) == 0, 23);\n"
-      "  return 0;\n}\n\n"))
+(extern-c c-calloc "calloc" ((count u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((ptr c-ptr)) -> void)
+(extern-c c-exit "_Exit" ((status i32)) -> void)
+(extern-c c-write "write" ((fd i32) (text c-str) (len u64)) -> i64)
+(extern-c c-signal "signal" ((sig i32) (handler c-ptr)) -> c-ptr)
 
-  ;; Unit test C source part 7a: the Wave 12X compact adm_jni_s_valid_utf8_no_nul against the pre-12X per-width
-  ;; validator (exhaustive <= 2-byte and non-ASCII-lead 3-byte strings, a 4-byte grid, and 1M random strings).
-  (def- unit-c-part7-utf8 () -> str
-    (cat
-      "/* Wave 12X uniform xorshift64 stream, apart from rnd_val so earlier randomized suites keep their sequences. */\n"
-      "static uint64_t g_wx = 0xD1B54A32D192ED03ULL;\n"
-      "static uint64_t wx_next(void) {\n"
-      "  g_wx ^= g_wx << 13;\n"
-      "  g_wx ^= g_wx >> 7;\n"
-      "  g_wx ^= g_wx << 17;\n"
-      "  return g_wx;\n"
-      "}\n"
-      "/* Pre-Wave-12X adm_jni_s_valid_utf8_no_nul (per-width branches) as the compact validator's reference model. */\n"
-      "static int64_t ref_utf8(const uint8_t *s, int64_t n) {\n"
-      "  if (n < 0) return 0;\n"
-      "  for (int64_t i = 0; i < n;) {\n"
-      "    int64_t b0 = s[i], k = n - i;\n"
-      "    if (b0 == 0) return 0;\n"
-      "    if (b0 <= 127) {\n"
-      "      i += 1;\n"
-      "    } else if (b0 >= 194 && b0 <= 223) {\n"
-      "      if (k < 2 || (s[i + 1] & 192) != 128) return 0;\n"
-      "      i += 2;\n"
-      "    } else if (b0 >= 224 && b0 <= 239) {\n"
-      "      if (k < 3 || (s[i + 1] & 192) != 128 || (s[i + 2] & 192) != 128) return 0;\n"
-      "      if ((b0 == 224 && s[i + 1] < 160) || (b0 == 237 && s[i + 1] >= 160)) return 0;\n"
-      "      i += 3;\n"
-      "    } else if (b0 >= 240 && b0 <= 244) {\n"
-      "      if (k < 4 || (s[i + 1] & 192) != 128 || (s[i + 2] & 192) != 128 || (s[i + 3] & 192) != 128) return 0;\n"
-      "      if ((b0 == 240 && s[i + 1] < 144) || (b0 == 244 && s[i + 1] > 143)) return 0;\n"
-      "      i += 4;\n"
-      "    } else {\n"
-      "      return 0;\n"
-      "    }\n"
-      "  }\n"
-      "  return 1;\n"
-      "}\n"
-      "static int chk_utf8(const uint8_t *s, int64_t n) {\n"
-      "  int64_t got = adm_jni_s_valid_utf8_no_nul(s, n), want = ref_utf8(s, n);\n"
-      "  if (got == want) return 0;\n"
-      "  fprintf(stderr, \"UTF8 n=%lld b=%02x,%02x,%02x,%02x got=%lld want=%lld\\n\", (long long)n, n > 0 ? s[0] : 0,\n"
-      "          n > 1 ? s[1] : 0, n > 2 ? s[2] : 0, n > 3 ? s[3] : 0, (long long)got, (long long)want);\n"
-      "  return 1;\n"
-      "}\n"
-      "/* Wave 12X compact UTF-8: every string of <= 2 bytes, every 3-byte string with a non-ASCII lead, every 4-byte\n"
-      "   F0..F7 lead x second byte x a boundary grid, and 1M random mixed strings, plus negative lengths. */\n"
-      "static int test_utf8_compact(void) {\n"
-      "  static const uint8_t pick[12] = {0x00, 0x41, 0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC0, 0xED, 0xFF};\n"
-      "  uint8_t b[16];\n"
-      "  for (uint32_t v = 0; v < 65536u; v++) {\n"
-      "    b[0] = (uint8_t)v;\n"
-      "    b[1] = (uint8_t)(v >> 8);\n"
-      "    CHK(chk_utf8(b, 0) == 0 && chk_utf8(b, 1) == 0 && chk_utf8(b, 2) == 0, 160);\n"
-      "  }\n"
-      "  for (uint32_t v = 0; v < (1u << 24); v++) {\n"
-      "    b[0] = (uint8_t)(v >> 16);\n"
-      "    if (b[0] < 0x80) continue;\n"
-      "    b[1] = (uint8_t)(v >> 8);\n"
-      "    b[2] = (uint8_t)v;\n"
-      "    CHK(chk_utf8(b, 3) == 0, 161);\n"
-      "  }\n"
-      "  for (uint32_t v = 0; v < 8u * 256u * 144u; v++) {\n"
-      "    b[0] = (uint8_t)(0xF0 + v % 8u);\n"
-      "    b[1] = (uint8_t)(v / 8u % 256u);\n"
-      "    b[2] = pick[v / 2048u % 12u];\n"
-      "    b[3] = pick[v / 24576u];\n"
-      "    CHK(chk_utf8(b, 4) == 0, 162);\n"
-      "  }\n"
-      "  for (int i = 0; i < 1000000; i++) {\n"
-      "    uint64_t r = wx_next(), x = wx_next();\n"
-      "    int64_t n = (int64_t)(r % 16u);\n"
-      "    for (int64_t k = 0; k < n; k++) {\n"
-      "      uint8_t c = (uint8_t)(x >> (8 * (k % 8)) ^ (uint64_t)k * 0x9Du);\n"
-      "      b[k] = ((r >> (8 + k)) & 1u) != 0 ? (uint8_t)(0x80 | (c & 0x3F)) : c;\n"
-      "    }\n"
-      "    CHK(chk_utf8(b, n) == 0, 163);\n"
-      "  }\n"
-      "  CHK(adm_jni_s_valid_utf8_no_nul(b, -1) == 0 && adm_jni_s_valid_utf8_no_nul(b, INT64_MIN) == 0, 164);\n"
-      "  return 0;\n"
-      "}\n"))
+;; Signatures of the compiled JNI leaves after flattening their borrowed slices.
+(extern-c slot-op "adm_jni_s_slot_op" ((st-base c-ptr) (st-len i64) (op i64) (a0 i64) (a1 i64) (io c-ptr)) -> i64)
+(extern-c valid-utf8-no-nul "adm_jni_s_valid_utf8_no_nul" ((s-base c-ptr) (s-len i64)) -> i64)
+(extern-c valid-bridge-ident "adm_jni_s_valid_bridge_ident" ((s-base c-ptr) (s-len i64) (allow-tag i64)) -> i64)
+(extern-c valid-jstr "adm_jni_s_valid_jstr" ((s-base c-ptr) (s-len i64) (mode i64)) -> i64)
+(extern-c check-args "adm_jni_s_check_args" ((mode i64) (a i64) (b i64) (c i64)) -> i64)
+(extern-c pin-plan "adm_jni_s_pin_plan" ((n i64) (plan i64) (sizes c-ptr)) -> i64)
+(extern-c wipe "adm_jni_s_wipe" ((buf-base c-ptr) (buf-len i64)) -> i64)
+(extern-c wipe-aligned "adm_jni_s_wipe_aligned" ((span-base c-ptr) (span-len i64) (start c-ptr)) -> i64)
+(extern-c wipe-inputs "adm_jni_s_wipe_inputs" ((plan i64) (req-base c-ptr) (req-len i64) (keys-base c-ptr) (keys-len i64)) -> i64)
+(extern-c bytes-post "adm_jni_s_bytes_post" ((rc i64) (ran i64) (n i64) (buf c-ptr) (io c-ptr)) -> i64)
+(extern-c bytes-pre "adm_jni_s_bytes_pre" ((kind i64) (out-len i64) (arg i64) (x i64) (y i64) (io c-ptr)) -> i64)
+(extern-c open-pre "adm_jni_s_open_pre" ((u-base c-ptr) (u-len i64) (mode i64) (out-len i64) (req-w i64) (mmap i64) (verify i64) (fmt i64) (io c-ptr)) -> i64)
+(extern-c publish-post "adm_jni_s_publish_post" ((handle i64) (frame-base c-ptr) (frame-len i64)) -> i64)
+(extern-c seal-plan "adm_jni_s_seal_plan" ((k c-ptr) (k-len i64) (lens c-ptr) (group-id i64) (min-gen i64)) -> i64)
+(extern-c call-pre "adm_jni_s_call_pre" ((kind i64) (has-env i64) (out-len i64) (arg i64) (io c-ptr)) -> i64)
+(extern-c call-post "adm_jni_s_call_post" ((kind i64) (raw i64) (v i64) (io c-ptr)) -> i64)
 
-  ;; Unit test C source part 7b oracle, first half: an independent C model of the handle table's shell, publish, and
-  ;; unpin ops.
-  (def- unit-c-part7-slot-ref () -> str
-    (cat
-      "/* Independent C model of the adm_jni.c handle table: the pre-Wave-13M rules (separate in-use flags,\n"
-      "   generations, shell (idx, gen) links, and a durability-loss state per DB) plus the 13M closing state that\n"
-      "   spans adm_db_close. */\n"
-      "typedef struct {\n"
-      "  int used;\n"
-      "  int64_t ptr;\n"
-      "  uint64_t gen;\n"
-      "  uint32_t in_flight, open_dbs;\n"
-      "} RefShell;\n"
-      "typedef struct {\n"
-      "  int used, busy, closing, lost;\n"
-      "  uint64_t gen, s_gen;\n"
-      "  uint32_t s_idx;\n"
-      "  int64_t ptr, resp, owner;\n"
-      "  uint64_t from, to;\n"
-      "} RefDb;\n"
-      "typedef struct {\n"
-      "  RefShell sh[16];\n"
-      "  RefDb db[64];\n"
-      "  int64_t gen;\n"
-      "  uint64_t last_owner;\n"
-      "} RefTab;\n"
-      "static int64_t ref_pack(int64_t idx, uint64_t gen) { return (int64_t)((gen << 7) | (uint64_t)(idx + 1)); }\n"
-      "static uint64_t ref_gen(RefTab *t) {\n"
-      "  uint64_t g = t->gen == 0 ? 1 : (uint64_t)t->gen;\n"
-      "  if (g >= (1ULL << 56)) return 0;\n"
-      "  t->gen = (int64_t)(g + 1);\n"
-      "  return g;\n"
-      "}\n"
-      "/* Decode a handle to its used slot index below n, or -1 (gens[i] is the live generation, 0 when free). */\n"
-      "static int ref_find(const RefTab *t, int is_db, int64_t h) {\n"
-      "  int64_t i = (h & 127) - 1;\n"
-      "  uint64_t g = (uint64_t)h >> 7;\n"
-      "  if (h <= 0 || g == 0 || i < 0 || i >= (is_db ? 64 : 16)) return -1;\n"
-      "  if (is_db) return t->db[i].used && t->db[i].gen == g ? (int)i : -1;\n"
-      "  return t->sh[i].used && t->sh[i].gen == g ? (int)i : -1;\n"
-      "}\n"
-      "static int64_t ref_take(RefDb *d, int64_t *io) {\n"
-      "  if (!d->lost) {\n"
-      "    if (d->closing) memset(io, 0, 3 * sizeof(*io));\n"
-      "    return 0;\n"
-      "  }\n"
-      "  io[0] = 1;\n"
-      "  io[1] = (int64_t)d->from;\n"
-      "  io[2] = (int64_t)d->to;\n"
-      "  d->lost = 0;\n"
-      "  return 1;\n"
-      "}\n"
-      "static int64_t ref_shell(RefTab *t, int64_t op, int64_t a0, int64_t *io) {\n"
-      "  if (op == 0) {\n"
-      "    for (int i = 0; i < 16 && a0 != 0; i++) {\n"
-      "      if (t->sh[i].used) continue;\n"
-      "      uint64_t g = ref_gen(t);\n"
-      "      if (g == 0) return 0;\n"
-      "      t->sh[i] = (RefShell){ 1, a0, g, 0, 0 };\n"
-      "      return ref_pack(i, t->sh[i].gen);\n"
-      "    }\n"
-      "    return 0;\n"
-      "  }\n"
-      "  int i = ref_find(t, 0, a0);\n"
-      "  if (i < 0) return -1;\n"
-      "  RefShell *s = &t->sh[i];\n"
-      "  if (op == 4) {\n"
-      "    if (s->in_flight > 0 || s->open_dbs > 0) return ADM_ERR_LOCKED;\n"
-      "    io[0] = s->ptr;\n"
-      "    s->used = 0;\n"
-      "    return 0;\n"
-      "  }\n"
-      "  if (s->in_flight == UINT32_MAX) return -1;\n"
-      "  s->in_flight++;\n"
-      "  io[0] = a0;\n"
-      "  io[1] = s->ptr;\n"
-      "  io[2] = 0;\n"
-      "  io[3] = 1;\n"
-      "  return 0;\n"
-      "}\n"
-      "static int64_t ref_publish(RefTab *t, int64_t owner, int64_t sh, int64_t *io) {\n"
-      "  int64_t dbh = io[0];\n"
-      "  if (owner == 0 && t->last_owner != UINT64_MAX) owner = (int64_t)++t->last_owner;\n"
-      "  io[1] = owner;\n"
-      "  int s = ref_find(t, 0, sh);\n"
-      "  if (owner == 0 || dbh == 0 || s < 0 || t->sh[s].in_flight == 0) return 0;\n"
-      "  for (int i = 0; i < 64; i++) {\n"
-      "    RefDb *d = &t->db[i];\n"
-      "    if (d->used) continue;\n"
-      "    uint64_t g = ref_gen(t);\n"
-      "    if (g == 0) return 0;\n"
-      "    memset(d, 0, sizeof(*d));\n"
-      "    d->used = 1;\n"
-      "    d->gen = g;\n"
-      "    d->s_idx = (uint32_t)s;\n"
-      "    d->s_gen = t->sh[s].gen;\n"
-      "    d->ptr = dbh;\n"
-      "    d->owner = owner;\n"
-      "    t->sh[s].in_flight--;\n"
-      "    t->sh[s].open_dbs++;\n"
-      "    return ref_pack(i, d->gen);\n"
-      "  }\n"
-      "  return 0;\n"
-      "}\n"
-      "static int64_t ref_unpin(RefTab *t, int64_t *p) {\n"
-      "  int i = ref_find(t, p[3] == 0, p[0]);\n"
-      "  if (p[1] == 0) return 0;\n"
-      "  p[1] = 0;\n"
-      "  if (i >= 0 && p[3] == 0) {\n"
-      "    t->db[i].resp = p[2];\n"
-      "    t->db[i].busy = 0;\n"
-      "  }\n"
-      "  if (i >= 0 && p[3] != 0 && t->sh[i].in_flight > 0) t->sh[i].in_flight--;\n"
-      "  return 0;\n"
-      "}\n"))
+;; Allocate one zeroed heap block. The caller owns the corresponding free.
+(def- alloc-frame ((bytes i64)) -> int !ffi
+  (let ((ptr (c-calloc 1 bytes)))
+    (if (= ptr 0) (error "JNI unit scratch allocation failed") ptr)))
 
-  ;; Unit test C source part 7b oracle, second half: the model's DB ops and dispatch, plus the leaf's byte layout and the
-  ;; whole-table comparison.
-  (def- unit-c-part7-slot-ref2 () -> str
-    (cat
-      "static int64_t ref_db(RefTab *t, int64_t op, int64_t h, int64_t a1, int64_t *io) {\n"
-      "  int i = ref_find(t, 1, h);\n"
-      "  if (i < 0) return op == 1 ? 0 : -1;\n"
-      "  RefDb *d = &t->db[i];\n"
-      "  if (op == 2) {\n"
-      "    uint64_t a = (uint64_t)io[0], b = (uint64_t)io[1];\n"
-      "    d->from = d->lost && d->from < a ? d->from : a;\n"
-      "    d->to = d->lost && d->to > b ? d->to : b;\n"
-      "    d->lost = 1;\n"
-      "    return 1;\n"
-      "  }\n"
-      "  if (op == 1) return d->closing ? 0 : d->ptr;\n"
-      "  if (op == 9) {\n"
-      "    if (!d->closing) return -1;\n"
-      "    d->used = 0;\n"
-      "    if (t->sh[d->s_idx].used && t->sh[d->s_idx].gen == d->s_gen) t->sh[d->s_idx].open_dbs--;\n"
-      "    return ref_take(d, io);\n"
-      "  }\n"
-      "  if (d->closing) return -1;\n"
-      "  if (op != 10 && d->busy) return ADM_ERR_LOCKED;\n"
-      "  if (a1 == 0 || d->owner != a1) return -1;\n"
-      "  if (op == 10) return ref_take(d, io);\n"
-      "  if (op == 8) {\n"
-      "    io[0] = d->ptr;\n"
-      "    io[1] = d->resp;\n"
-      "    d->closing = 1;\n"
-      "    return 0;\n"
-      "  }\n"
-      "  d->busy = 1;\n"
-      "  io[0] = h;\n"
-      "  io[1] = d->ptr;\n"
-      "  io[2] = d->resp;\n"
-      "  io[3] = 0;\n"
-      "  return 0;\n"
-      "}\n"
-      "static int64_t ref_op(RefTab *t, int64_t op, int64_t a0, int64_t a1, int64_t *io) {\n"
-      "  if (op < 0 || op > 10 || (io == NULL && op > 1)) return op == 3 ? 0 : -1;\n"
-      "  if (op == 0 || op == 4 || op == 5) return ref_shell(t, op, a0, io);\n"
-      "  if (op == 3) return ref_publish(t, a1, a0, io);\n"
-      "  return op == 7 ? ref_unpin(t, io) : ref_db(t, op, a0, a1, io);\n"
-      "}\n"
-      "/* Byte layout of the Typed Alien-S g_tab blob. */\n"
-      "typedef struct {\n"
-      "  uint64_t ptr;\n"
-      "  uint32_t in_flight, open_dbs;\n"
-      "  int64_t handle;\n"
-      "} LeafShell;\n"
-      "typedef struct {\n"
-      "  int64_t ptr, resp, owner, shell;\n"
-      "  uint64_t from, to;\n"
-      "  int64_t handle;\n"
-      "  uint8_t busy, lost, pad[6];\n"
-      "} LeafDb;\n"
-      "typedef struct {\n"
-      "  LeafShell sh[16];\n"
-      "  LeafDb db[64];\n"
-      "  int64_t gen;\n"
-      "  uint64_t last_owner;\n"
-      "} LeafTab;\n"
-      "_Static_assert(sizeof(LeafShell) == 24u && sizeof(LeafDb) == 64u, \"g_tab slot layout\");\n"
-      "_Static_assert(sizeof(LeafTab) == 4496u, \"g_tab layout\");\n"
-      "/* 1 iff every live slot and both counters of the leaf's table match the model. */\n"
-      "static int tab_same(const LeafTab *l, const RefTab *t) {\n"
-      "  if (l->gen != t->gen || l->last_owner != t->last_owner) return 0;\n"
-      "  for (int i = 0; i < 16; i++) {\n"
-      "    const LeafShell *a = &l->sh[i];\n"
-      "    const RefShell *b = &t->sh[i];\n"
-      "    if (a->handle != (b->used ? ref_pack(i, b->gen) : 0)) return 0;\n"
-      "    if (!b->used) continue;\n"
-      "    if (a->ptr != (uint64_t)b->ptr || a->in_flight != b->in_flight || a->open_dbs != b->open_dbs) return 0;\n"
-      "  }\n"
-      "  for (int i = 0; i < 64; i++) {\n"
-      "    const LeafDb *a = &l->db[i];\n"
-      "    const RefDb *b = &t->db[i];\n"
-      "    if (a->handle != (b->used ? ref_pack(i, b->gen) : 0)) return 0;\n"
-      "    if (!b->used) continue;\n"
-      "    if (a->ptr != (b->closing ? 0 : b->ptr) || (!b->closing && a->resp != b->resp)) return 0;\n"
-      "    if (a->owner != b->owner || a->busy != b->busy || a->lost != b->lost) return 0;\n"
-      "    if (a->shell != ref_pack(b->s_idx, b->s_gen)) return 0;\n"
-      "    if (b->lost && (a->from != b->from || a->to != b->to)) return 0;\n"
-      "  }\n"
-      "  return 1;\n"
-      "}\n"
-      "#define SLOT_RAW(l, op, a0, a1, io) \\\n"
-      "  adm_jni_s_slot_op((uint8_t *)(l), (int64_t)sizeof(LeafTab), (op), (a0), (a1), (io))\n"
-      "/* Adapt the retired install ABI for the unmodified differential model and its saved diagnostics. */\n"
-      "static int64_t slot_for_model(LeafTab *t, int64_t op, int64_t a0, int64_t a1, int64_t *io) {\n"
-      "  if (op != ADM_JNI_SH_INSTALL) return SLOT_RAW(t, op, a0, a1, io);\n"
-      "  int64_t h = 0;\n"
-      "  (void)SLOT_RAW(t, op, a0, a1, &h);\n"
-      "  return h;\n"
-      "}\n"
-      "#define SLOT slot_for_model\n"))
+;; Give each named buffer its own exact heap block, so Valgrind reports any leaf access past its end.
+(defmacro with-buffers (buffers &rest body)
+  (if (null buffers)
+    `(progn ,@body)
+    (let ((name (car (car buffers))) (bytes (cadr (car buffers))))
+      `(let ((,name (alloc-frame ,bytes)))
+         (defer (c-free ,name))
+         (with-buffers ,(cdr buffers) ,@body)))))
 
-  ;; Unit test C source part 7b: 600k-step adm_jni_s_slot_op differential against the C model with per-op hit floors.
-  (def- unit-c-part7-slot () -> str
-    (cat
-      (unit-c-part7-slot-ref)
-      (unit-c-part7-slot-ref2)
-      "static LeafTab g_lt;\n"
-      "static RefTab g_rt;\n"
-      "/* A live handle of the model (is_db: a DB slot, else a shell slot) picked by r, or 0 when all 8 probes miss. */\n"
-      "static int64_t pick_live(int is_db, uint64_t r) {\n"
-      "  for (int k = 0; k < 8; k++, r >>= 6) {\n"
-      "    int i = (int)(r % (is_db ? 64u : 16u));\n"
-      "    if (is_db && g_rt.db[i].used) return ref_pack(i, g_rt.db[i].gen);\n"
-      "    if (!is_db && g_rt.sh[i].used) return ref_pack(i, g_rt.sh[i].gen);\n"
-      "  }\n"
-      "  return 0;\n"
-      "}\n"
-      "/* Wave 13M: 600k random slot ops on the leaf and the model, comparing the result, every io word, and the whole\n"
-      "   table after each step. Arguments are mostly live handles with their right owner, else stale, bit-flipped, or\n"
-      "   edge values; 6 pin records are pinned and unpinned (also twice, and half the DB unpins with a new response\n"
-      "   buffer), and the generation starts below 2^31. */\n"
-      "static int test_slot_walk(void) {\n"
-      "  static int64_t pa[6][4], pb[6][4];\n"
-      "  static const uint8_t mix[32] = {0, 0, 1, 2, 3, 3, 3, 3, 3, 4, 5, 5, 5, 5, 5, 6,\n"
-      "                                  6, 6, 6, 7, 7, 7, 7, 8, 8, 9, 9, 10, 10, 2, 2, 2};\n"
-      "  long ok[11] = {0}, locked[11] = {0}, bad[11] = {0};\n"
-      "  memset(&g_lt, 0, sizeof(g_lt));\n"
-      "  memset(&g_rt, 0, sizeof(g_rt));\n"
-      "  g_lt.gen = g_rt.gen = 0x7FFFF000;\n"
-      "  for (int i = 0; i < 600000; i++) {\n"
-      "    uint64_t r = wx_next(), q = wx_next();\n"
-      "    int64_t op = mix[r & 31u], a0 = 0, a1 = 0, sa[4], sb[4];\n"
-      "    if (((r >> 5) & 63u) == 0) op = (int64_t)((r >> 11) % 16u) - 2;\n"
-      "    int pin = (int)((r >> 16) % 6u);\n"
-      "    int is_db = op < 0 || op == 1 || op == 2 || op == 6 || op >= 8;\n"
-      "    for (int k = 0; k < 4; k++) {\n"
-      "      sa[k] = sb[k] = ((q >> (9 * k)) & 7u) == 0 ? 0 : (int64_t)(wx_next() >> (q >> 60));\n"
-      "    }\n"
-      "    if (is_db || op == 4 || op == 5) a0 = pick_live(is_db, q);\n"
-      "    if (op == 0) a0 = 0x10000 + i;\n"
-      "    if (is_db && a0 != 0) a1 = g_rt.db[(a0 & 127) - 1].owner;\n"
-      "    if (op == 3) {\n"
-      "      a0 = (int64_t)((r >> 20) % 5u);\n"
-      "      a1 = pick_live(0, q);\n"
-      "      if (pb[pin][1] != 0 && pb[pin][3] != 0) a1 = pb[pin][0];\n"
-      "    }\n"
-      "    if (((r >> 24) & 15u) == 0) a0 ^= (int64_t)(1ULL << ((r >> 28) % 64u));\n"
-      "    if (((r >> 34) & 15u) == 0) a1 ^= (int64_t)(1ULL << ((r >> 38) % 64u));\n"
-      "    if (((r >> 44) & 31u) == 0) a0 = rnd_val();\n"
-      "    if (((r >> 49) & 31u) == 0) a1 = rnd_val();\n"
-      "    /* Preserve the seeded fault stream, then pass the uniform (handle, owner) pair. */\n"
-      "    if (op == 3) {\n"
-      "      int64_t owner = a0;\n"
-      "      a0 = a1;\n"
-      "      a1 = owner;\n"
-      "    }\n"
-      "    int is_pin = op >= 5 && op <= 7;\n"
-      "    if ((op == 5 || op == 6) && pb[pin][1] != 0) op = 7;\n"
-      "    if (op == 7 && pb[pin][3] == 0 && (r >> 63) != 0) pa[pin][2] = pb[pin][2] = 0x20000 + i;\n"
-      "    int64_t *ia = is_pin ? pa[pin] : sa, *ib = is_pin ? pb[pin] : sb;\n"
-      "    if (((r >> 54) & 63u) == 0) ia = ib = NULL;\n"
-      "    int64_t got = SLOT(&g_lt, op, a0, a1, ia), want = ref_op(&g_rt, op, a0, a1, ib);\n"
-      "    int same = tab_same(&g_lt, &g_rt) && memcmp(sa, sb, sizeof(sa)) == 0 && memcmp(pa, pb, sizeof(pa)) == 0;\n"
-      "    if (got != want || !same) {\n"
-      "      fprintf(stderr, \"SLOT MISMATCH i=%d op=%lld got=%lld want=%lld same=%d\\n\", i, (long long)op,\n"
-      "              (long long)got, (long long)want, same);\n"
-      "    }\n"
-      "    CHK(got == want && same, 170);\n"
-      "    if (op < 0 || op > 10) continue;\n"
-      "    ok[op] += (op == 0 || op == 1 || op == 3) ? got > 0 : got >= 0;\n"
-      "    locked[op] += got == ADM_ERR_LOCKED;\n"
-      "    bad[op] += (op == 0 || op == 1 || op == 3) ? got == 0 : got == -1;\n"
-      "  }\n"
-      "  /* The walk is not vacuous: every op succeeds and fails often, and pins, closes, and destroys also hit -5. */\n"
-      "  for (int op = 0; op < 11; op++) {\n"
-      "    int low = ok[op] < 1000 || bad[op] < 100 || ((op == 4 || op == 6 || op == 8) && locked[op] < 100);\n"
-      "    if (low) fprintf(stderr, \"SLOT WALK op=%d ok=%ld bad=%ld locked=%ld\\n\", op, ok[op], bad[op], locked[op]);\n"
-      "    CHK(!low, 171);\n"
-      "  }\n"
-      "  return 0;\n"
-      "}\n"))
+;; Compare both native byte ranges including padding and guard bytes.
+(def- region-equal? ((a int) (b int) (bytes i64)) -> bool !ffi
+  (ffi-memeq a 0 b 0 bytes))
 
-  ;; Unit test C source part 7d: NULL-base slices into every C-ABI slice leaf of both leaf modules fail closed
-  ;; without a dereference (a NULL deref exits 185 with its case tag), and an empty non-NULL UTF-8 string stays valid.
-  (def- unit-c-part7-null () -> str
-    (cat
-      "#include <signal.h>\n#include <unistd.h>\n"
-      "static volatile sig_atomic_t g_null_case;\n"
-      "/* A NULL-base deref (a dropped slice-null? guard) exits 185 with its case tag instead of dying on a signal. */\n"
-      "static void null_trap(int sig) {\n"
-      "  char msg[] = \"NULL SLICE TRAP case=0\\nUNIT FAIL 185 line 0\\n\";\n"
-      "  msg[21] = (char)('0' + g_null_case);\n"
-      "  ssize_t w = write(2, msg, sizeof(msg) - 1);\n"
-      "  (void)w;\n"
-      "  (void)sig;\n"
-      "  _Exit(185);\n"
-      "}\n"
-      "static int test_null_slices(void) {\n"
-      "  int64_t io[4] = {7, 7, 7, 7};\n"
-      "  signal(SIGSEGV, null_trap);\n"
-      "  signal(SIGBUS, null_trap);\n"
-      "  /* UTF-8: (\"\", 0) is valid; (NULL, 0), (NULL, 1), and (\"\", -1) fail closed. */\n"
-      "  g_null_case = 1;\n"
-      "  int64_t u0 = adm_jni_s_valid_utf8_no_nul(NULL, 0);\n"
-      "  if (u0 != 0) fprintf(stderr, \"NULL UTF8 n=0 got=%lld\\n\", (long long)u0);\n"
-      "  CHK(u0 == 0 && adm_jni_s_valid_utf8_no_nul(NULL, 1) == 0, 180);\n"
-      "  CHK(adm_jni_s_valid_utf8_no_nul((const uint8_t *)\"\", -1) == 0, 180);\n"
-      "  CHK(adm_jni_s_valid_utf8_no_nul((const uint8_t *)\"\", 0) == 1, 180);\n"
-      "  /* Slot entry: a NULL table gives 0 for ops 1 and 3, else -1, with io untouched. */\n"
-      "  g_null_case = 2;\n"
-      "  for (int64_t op = -1; op <= 12; op++) {\n"
-      "    int64_t want = (op == 1 || op == 3) ? 0 : -1;\n"
-      "    int64_t got = adm_jni_s_slot_op(NULL, 4496, op, 0x1000, 1, io);\n"
-      "    if (got != want) fprintf(stderr, \"NULL SLOT op=%lld got=%lld\\n\", (long long)op, (long long)got);\n"
-      "    CHK(got == want && io[0] == 7 && io[3] == 7, 183);\n"
-      "  }\n"
-      "  /* Wave 13G bridge ident: a NULL base of any length is invalid (0) without a dereference. */\n"
-      "  g_null_case = 3;\n"
-      "  CHK(adm_jni_s_valid_bridge_ident(NULL, 5, 0) == 0 && adm_jni_s_valid_bridge_ident(NULL, 64, 1) == 0, 186);\n"
-      "  CHK(adm_jni_s_valid_bridge_ident(NULL, 0, 0) == 0, 186);\n"
-      "  /* Wave 13G jstring verdict: a NULL base fails closed with -1 in every mode, before either callee. */\n"
-      "  g_null_case = 4;\n"
-      "  for (int64_t mode = -1; mode <= 1; mode++) {\n"
-      "    for (int64_t n = 0; n <= 2; n++) {\n"
-      "      int64_t got = adm_jni_s_valid_jstr(NULL, n, mode);\n"
-      "      if (got != -1) fprintf(stderr, \"NULL JSTR mode=%lld n=%lld got=%lld\\n\", (long long)mode, (long long)n,\n"
-      "                             (long long)got);\n"
-      "      CHK(got == -1, 187);\n"
-      "    }\n"
-      "  }\n"
-      "  /* Wave 13O open options: a NULL struct fails closed with a zero width. */\n"
-      "  g_null_case = 5;\n"
-      "  int64_t w[2] = {9, 9};\n"
-      "  CHK(adm_jni_s_open_pre(NULL, 40, 1, 3, 1, 0, 0, 0, w) == -1 && w[0] == 0 && w[1] == 9, 188);\n"
-      "  g_null_case = 6;\n"
-      "  CHK(adm_jni_s_wipe(NULL, 1) == 0, 230);\n"
-      "  CHK(adm_jni_s_wipe_inputs(272, NULL, 16, NULL, 96) == 0, 230);\n"
-      "  g_null_case = 7;\n"
-      "  CHK(adm_jni_s_wipe_aligned(NULL, 8, NULL) == 0, 245);\n"
-      "  g_null_case = 8;\n"
-      "  CHK(adm_jni_s_publish_post(129, NULL, 44) == -1 && adm_jni_s_publish_post(0, NULL, 44) == -1, 72);\n"
-      "  signal(SIGSEGV, SIG_DFL);\n"
-      "  signal(SIGBUS, SIG_DFL);\n"
-      "  return 0;\n"
-      "}\n"))
+;; Reinterpret a JNI word as signed i32 for native writes.
+(def- i32-word ((word int)) -> int
+  (let ((bits (u64-and word 4294967295)))
+    (if (>= bits 2147483648) (- bits 4294967296) bits)))
 
-  ;; Unit test C source part 7c: scripted handle-table scenarios for the fail-closed entry, capacity limits (wide
-  ;; generations, full tables, owner and pin saturation), and the two-phase close with durability-loss recording.
-  (def- unit-c-part7-edges () -> str
-    (cat
-      "/* Print the failing step of a scripted handle-table scenario; returns ok. */\n"
-      "static int tab_ok_print(int step, int ok, int64_t got) {\n"
-      "  if (!ok) fprintf(stderr, \"TABLE step=%d got=%lld\\n\", step, (long long)got);\n"
-      "  return ok;\n"
-      "}\n"
-      "/* Evaluate the check, and the slot op in it, before got. C leaves the order of function arguments\n"
-      "   unspecified, so got used to read io[1] before the op wrote it on some compilers: the saturated\n"
-      "   owner mutants at step 9 printed the stale 7 from step 7 instead of the 0 the op had just stored. */\n"
-      "static int g_tab_ok;\n"
-      "#define tab_ok(step, ok, got) (g_tab_ok = (ok), tab_ok_print((step), g_tab_ok, (got)))\n"
-      "/* Fail-closed entry: short tables, invalid ops and missing outputs return 0 for ops 1 and 3, else -1. */\n"
-      "static int test_slot_edges(void) {\n"
-      "  static const LeafTab zero;\n"
-      "  int64_t io[4] = {9, 9, 9, 9};\n"
-      "  memset(&g_lt, 0, sizeof(g_lt));\n"
-      "  for (int64_t op = -1; op <= 12; op++) {\n"
-      "    int64_t want = (op == 1 || op == 3) ? 0 : -1;\n"
-      "    int64_t s = adm_jni_s_slot_op((uint8_t *)&g_lt, 4495, op, 0x1000, 1, io);\n"
-      "    int64_t n = SLOT_RAW(&g_lt, op, 0x1000, 1, NULL);\n"
-      "    if (s != want || n != want) {\n"
-      "      fprintf(stderr, \"SLOT EDGE op=%lld short=%lld nullio=%lld\\n\", (long long)op, (long long)s,\n"
-      "              (long long)n);\n"
-      "    }\n"
-      "    CHK(s == want && n == want && io[0] == 9 && io[3] == 9, 172);\n"
-      "  }\n"
-      "  CHK(SLOT(&g_lt, INT64_MIN, 1, 1, io) == -1 && SLOT(&g_lt, INT64_MAX, 1, 1, io) == -1, 172);\n"
-      "  CHK(SLOT(&g_lt, 0, 0, 0, NULL) == 0 && memcmp(&g_lt, &zero, sizeof(zero)) == 0, 172);\n"
-      "  return 0;\n"
-      "}\n"
-      "/* Wave 13M capacity: generations pass 2^31-1 without wrapping, a full shell or DB table takes none, a failed\n"
-      "   publish keeps the shell pinned, owner ids saturate, and a saturated in_flight count refuses a pin. */\n"
-      "static int test_slot_capacity(void) {\n"
-      "  int64_t io[2] = {0x8000, 0}, p[4] = {0, 0, 0, 0}, sh[16], h = 0;\n"
-      "  memset(&g_lt, 0, sizeof(g_lt));\n"
-      "  h = SLOT(&g_lt, 0, 0x7000, 0, NULL);\n"
-      "  CHK(tab_ok(1, h == ((1LL << 7) | 1), h), 173);\n"
-      "  g_lt.gen = 0x7FFFFFFE;\n"
-      "  for (int i = 1; i < 16; i++) sh[i] = SLOT(&g_lt, 0, 0x7000 + i, 0, NULL);\n"
-      "  CHK(tab_ok(2, sh[1] == ((0x7FFFFFFELL << 7) | 2) && sh[2] == ((0x7FFFFFFFLL << 7) | 3), sh[1]), 173);\n"
-      "  CHK(tab_ok(3, sh[3] == ((0x80000000LL << 7) | 4) && g_lt.gen == 0x8000000DLL, sh[3]), 173);\n"
-      "  CHK(tab_ok(4, SLOT(&g_lt, 0, 0x9000, 0, NULL) == 0 && g_lt.gen == 0x8000000DLL, g_lt.gen), 173);\n"
-      "  /* Publishing needs a pinned shell; the first publish claims owner id 1 and later threads get fresh ids. */\n"
-      "  CHK(tab_ok(5, SLOT(&g_lt, 3, h, 0, io) == 0 && io[1] == 1 && g_lt.gen == 0x8000000DLL, io[1]), 174);\n"
-      "  for (int i = 0; i < 64; i++) {\n"
-      "    CHK(SLOT(&g_lt, 5, h, 0, p) == 0 && SLOT(&g_lt, 3, h, i == 0 ? 1 : 0, io) > 0, 174);\n"
-      "    int moved = g_lt.sh[0].in_flight == 0 && (int)g_lt.sh[0].open_dbs == i + 1;\n"
-      "    CHK(tab_ok(6, io[1] == i + 1 && moved, io[1]), 174);\n"
-      "  }\n"
-      "  CHK(SLOT(&g_lt, 5, h, 0, p) == 0, 174);\n"
-      "  int64_t full = SLOT(&g_lt, 3, h, 7, io);\n"
-      "  CHK(tab_ok(7, full == 0 && io[1] == 7 && g_lt.gen == 0x8000004DLL && g_lt.sh[0].in_flight == 1, full), 174);\n"
-      "  CHK(tab_ok(8, SLOT(&g_lt, 4, h, 0, io) == ADM_ERR_LOCKED, 0), 174);\n"
-      "  /* Owner ids saturate at u64 max: no id is handed out, while a thread that already has one still publishes. */\n"
-      "  io[0] = 0x8000;\n"
-      "  g_lt.last_owner = UINT64_MAX;\n"
-      "  g_lt.db[5].handle = 0;\n"
-      "  CHK(tab_ok(9, SLOT(&g_lt, 3, h, 0, io) == 0 && io[1] == 0 && g_lt.last_owner == UINT64_MAX, io[1]), 175);\n"
-      "  CHK(tab_ok(10, SLOT(&g_lt, 3, h, 7, io) == ((0x8000004DLL << 7) | 6), io[1]), 175);\n"
-      "  g_lt.sh[1].in_flight = UINT32_MAX;\n"
-      "  p[1] = 0;\n"
-      "  CHK(tab_ok(11, SLOT(&g_lt, 5, sh[1], 0, p) == -1 && g_lt.sh[1].in_flight == UINT32_MAX && p[1] == 0, 0), 175);\n"
-      "  return 0;\n"
-      "}\n"
-      "/* Wave 13M two-phase close: between close begin and close end the slot stays taken, refuses every owner op,\n"
-      "   still records losses (unsigned u64 min/max), and keeps the shell's open-DB count; a stale handle never\n"
-      "   reaches the slot's next DB. */\n"
-      "static int test_two_phase_close(void) {\n"
-      "  int64_t p[4] = {0, 0, 0, 0}, io[2] = {0x8000, 0}, rng[2] = {INT64_MAX, INT64_MIN}, out[3] = {5, 5, 5};\n"
-      "  memset(&g_lt, 0, sizeof(g_lt));\n"
-      "  int64_t s = SLOT(&g_lt, 0, 0x7000, 0, NULL);\n"
-      "  CHK(SLOT(&g_lt, 5, s, 0, p) == 0 && SLOT(&g_lt, 7, 0, 0, p) == 0 && SLOT(&g_lt, 5, s, 0, p) == 0, 176);\n"
-      "  int64_t h = SLOT(&g_lt, 3, s, 0, io);\n"
-      "  CHK(h > 0 && SLOT(&g_lt, 10, h, 1, out) == 0 && out[0] == 5, 176);\n"
-      "  /* Wave 13O: an unpin keeps the pin's response buffer in the slot, and the next pin hands it out again. */\n"
-      "  CHK(SLOT(&g_lt, 6, h, 1, p) == 0 && p[2] == 0, 176);\n"
-      "  p[2] = 0x9000;\n"
-      "  CHK(SLOT(&g_lt, 7, 0, 0, p) == 0 && SLOT(&g_lt, 6, h, 1, p) == 0, 176);\n"
-      "  CHK(tab_ok(24, p[2] == 0x9000 && SLOT(&g_lt, 7, 0, 0, p) == 0, p[2]), 176);\n"
-      "  CHK(tab_ok(20, SLOT(&g_lt, 9, h, 0, out) == -1, 0), 176);\n"
-      "  CHK(SLOT(&g_lt, 2, h, 0, rng) == 1 && SLOT(&g_lt, 8, h, 2, io) == -1 && SLOT(&g_lt, 8, h, 1, io) == 0, 176);\n"
-      "  CHK(tab_ok(21, io[0] == 0x8000 && io[1] == 0x9000 && g_lt.sh[0].open_dbs == 1, io[1]), 176);\n"
-      "  p[1] = 0;\n"
-      "  CHK(SLOT(&g_lt, 1, h, 0, NULL) == 0, 177);\n"
-      "  CHK(SLOT(&g_lt, 6, h, 1, p) == -1, 177);\n"
-      "  CHK(SLOT(&g_lt, 8, h, 1, io) == -1 && SLOT(&g_lt, 10, h, 1, out) == -1 && out[0] == 5 && p[1] == 0, 177);\n"
-      "  CHK(SLOT(&g_lt, 4, s, 0, io) == ADM_ERR_LOCKED, 177);\n"
-      "  rng[0] = INT64_MIN;\n"
-      "  rng[1] = -1;\n"
-      "  CHK(SLOT(&g_lt, 2, h, 0, rng) == 1, 177);\n"
-      "  int64_t e = SLOT(&g_lt, 9, h, 0, out);\n"
-      "  CHK(tab_ok(22, e == 1 && out[0] == 1 && out[1] == INT64_MAX && out[2] == -1, e), 177);\n"
-      "  CHK(g_lt.sh[0].open_dbs == 0, 177);\n"
-      "  CHK(SLOT(&g_lt, 9, h, 0, out) == -1 && SLOT(&g_lt, 2, h, 0, rng) == -1, 178);\n"
-      "  /* The next DB reuses slot 0 under a new handle: no inherited loss or response buffer, no stale record. */\n"
-      "  io[0] = 0x8001;\n"
-      "  CHK(SLOT(&g_lt, 5, s, 0, p) == 0, 178);\n"
-      "  int64_t h2 = SLOT(&g_lt, 3, s, 1, io);\n"
-      "  CHK((h2 & 127) == 1 && h2 != h && SLOT(&g_lt, 2, h, 0, rng) == -1, 178);\n"
-      "  CHK(tab_ok(23, SLOT(&g_lt, 10, h2, 1, out) == 0 && SLOT(&g_lt, 6, h2, 1, p) == 0 && p[2] == 0, p[2]), 178);\n"
-      "  CHK(SLOT(&g_lt, 8, h2, 1, io) == ADM_ERR_LOCKED && SLOT(&g_lt, 7, 0, 0, p) == 0 && p[1] == 0, 178);\n"
-      "  /* A poll hit consumes the range. A miss preserves the frame; close must erase both stale endpoints. */\n"
-      "  CHK(SLOT(&g_lt, 2, h2, 0, rng) == 1 && SLOT(&g_lt, 10, h2, 1, out) == 1, 225);\n"
-      "  CHK(out[0] == 1 && out[1] == INT64_MIN && out[2] == -1, 225);\n"
-      "  CHK(SLOT(&g_lt, 10, h2, 1, out) == 0 && out[0] == 1 && out[1] == INT64_MIN && out[2] == -1, 226);\n"
-      "  CHK(SLOT(&g_lt, 8, h2, 1, out) == 0 && out[0] == 0x8001, 178);\n"
-      "  CHK(SLOT(&g_lt, 9, h2, 0, out) == 0 && out[0] == 0 && out[1] == 0 && out[2] == 0, 227);\n"
-      "  CHK(SLOT(&g_lt, 4, s, 0, io) == 0, 178);\n"
-      "  CHK(io[0] == 0x7000 && SLOT(&g_lt, 4, s, 0, io) == -1, 178);\n"
-      "  return 0;\n"
-      "}\n"))
+;; Range and table indices must fit a fixnum.
+(def- small-index ((value int)) -> i64
+  (if (fixnump value) value (error "JNI test index exceeds fixnum range")))
 
-  ;; Unit test C source part 7e: the generation-exhaustion boundary. The last handle is issued once, then nothing is,
-  ;; so a freed slot can never be refilled under a handle that a stale caller or loss callback still holds.
-  (def- unit-c-part7-exhaust () -> str
-    (cat
-      "/* Wave 13M: generations never wrap. Generation 2^56-1 is issued once, then every publish and install returns 0\n"
-      "   and leaves the whole table alone (shell pin kept, no open DB counted), so the closed DB's slot is never\n"
-      "   refilled and its late loss callback matches nothing. */\n"
-      "static int test_gen_exhaustion(void) {\n"
-      "  static LeafTab before;\n"
-      "  const int64_t last = (1LL << 56) - 1;\n"
-      "  int64_t p[4] = {0, 0, 0, 0}, io[2] = {0x8000, 0}, rng[2] = {1, 2}, out[3] = {5, 5, 5};\n"
-      "  memset(&g_lt, 0, sizeof(g_lt));\n"
-      "  int64_t s = SLOT(&g_lt, 0, 0x7000, 0, NULL);\n"
-      "  CHK(SLOT(&g_lt, 5, s, 0, p) == 0, 179);\n"
-      "  g_lt.gen = last;\n"
-      "  int64_t h = SLOT(&g_lt, 3, s, 1, io);\n"
-      "  CHK(tab_ok(30, h == (int64_t)(((uint64_t)last << 7) | 1u) && h > 0, h), 179);\n"
-      "  CHK(SLOT(&g_lt, 8, h, 1, io) == 0 && SLOT(&g_lt, 9, h, 0, out) == 0, 179);\n"
-      "  CHK(SLOT(&g_lt, 5, s, 0, p) == 0, 179);\n"
-      "  memcpy(&before, &g_lt, sizeof(g_lt));\n"
-      "  io[0] = 0x8001;\n"
-      "  int64_t h2 = SLOT(&g_lt, 3, s, 1, io);\n"
-      "  CHK(tab_ok(31, h2 == 0 && memcmp(&before, &g_lt, sizeof(g_lt)) == 0, h2), 179);\n"
-      "  CHK(SLOT(&g_lt, 2, h, 0, rng) == -1 && SLOT(&g_lt, 1, h, 0, NULL) == 0, 179);\n"
-      "  int64_t s2 = SLOT(&g_lt, 0, 0x7100, 0, NULL);\n"
-      "  CHK(tab_ok(32, s2 == 0 && memcmp(&before, &g_lt, sizeof(g_lt)) == 0, s2), 179);\n"
-      "  /* The pinned shell still unpins and destroys; its freed slot is not refilled either. */\n"
-      "  CHK(SLOT(&g_lt, 7, 0, 0, p) == 0 && SLOT(&g_lt, 4, s, 0, io) == 0 && io[0] == 0x7000, 179);\n"
-      "  CHK(SLOT(&g_lt, 0, 0x7100, 0, NULL) == 0 && SLOT(&g_lt, 5, s, 0, p) == -1 && g_lt.gen == last + 1, 179);\n"
-      "  return 0;\n"
-      "}\n"))
+;; Run each test iteration until the exclusive range end.
+(def- visit-range ((i i64) (end i64) (step i64) (visit (fn (i64) any (!io !ffi)))) -> any (!io !ffi)
+  (if (fx>= i end)
+    nil
+    (progn (funcall visit i) (visit-range (fx+ i step) end step visit))))
 
-  ;; Compare string and identifier validation with the legacy UTF-8 oracle on exhaustive short and random longer inputs.
-  (def- unit-c-part8-jstr () -> str
-    (cat
-      "/* Pre-Wave-13G adm_jni_s_valid_bridge_ident: 1..64 bytes of [0-9A-Za-z_-], plus '.' and ':' (no \"..\") for\n"
-      "   query tags. */\n"
-      "static int64_t ref_ident(const uint8_t *s, int64_t n, int64_t tag) {\n"
-      "  if (n <= 0 || n > 64) return 0;\n"
-      "  for (int64_t i = 0; i < n; i++) {\n"
-      "    int c = s[i];\n"
-      "    if (tag != 0 && c == '.' && i > 0 && s[i - 1] == '.') return 0;\n"
-      "    int ok = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '-' ||\n"
-      "             c == '_' || (tag != 0 && (c == '.' || c == ':'));\n"
-      "    if (!ok) return 0;\n"
-      "  }\n"
-      "  return 1;\n"
-      "}\n"
-      "/* Pre-Wave-13G copy_jstring_utf8 verdict (strict UTF-8, then a non-empty name or an ident); -1 for a NULL base\n"
-      "   or a mode outside -1..1. */\n"
-      "static int64_t ref_jstr(const uint8_t *s, int64_t n, int64_t mode) {\n"
-      "  if (s == NULL || mode < -1 || mode > 1) return -1;\n"
-      "  if (ref_utf8(s, n) == 0) return 0;\n"
-      "  return mode < 0 ? (n > 0 ? 1 : 0) : ref_ident(s, n, mode);\n"
-      "}\n"
-      "static int chk_jstr(const uint8_t *s, int64_t n, int64_t mode) {\n"
-      "  int64_t got = adm_jni_s_valid_jstr(s, n, mode), want = ref_jstr(s, n, mode);\n"
-      "  int64_t gi = adm_jni_s_valid_bridge_ident(s, n, mode), wi = ref_ident(s, n, mode);\n"
-      "  if (got == want && gi == wi) return 0;\n"
-      "  fprintf(stderr, \"JSTR mode=%lld n=%lld b=%02x,%02x got=%lld want=%lld ident=%lld,%lld\\n\", (long long)mode,\n"
-      "          (long long)n, n > 0 ? s[0] : 0, n > 1 ? s[1] : 0, (long long)got, (long long)want, (long long)gi,\n"
-      "          (long long)wi);\n"
-      "  return 1;\n"
-      "}\n"
-      "/* Wave 13G xorshift64 stream, apart from wx_next so the slot walk keeps its sequence. */\n"
-      "static uint64_t g_jx = 0x6A09E667F3BCC909ULL;\n"
-      "static uint64_t jx_next(void) {\n"
-      "  g_jx ^= g_jx << 13;\n"
-      "  g_jx ^= g_jx >> 7;\n"
-      "  g_jx ^= g_jx << 17;\n"
-      "  return g_jx;\n"
-      "}\n"
-      "static int test_valid_jstr(void) {\n"
-      "  static const uint8_t alpha[16] = {'a', 'Z', '0', '9', '-', '_', '.', ':', ' ', 0x00, 0x80, 0xC3, 0xA9, 0xED,\n"
-      "                                    0xFF, 'z'};\n"
-      "  uint8_t b[72];\n"
-      "  for (uint32_t v = 0; v < 65536u; v++) {\n"
-      "    b[0] = (uint8_t)v;\n"
-      "    b[1] = (uint8_t)(v >> 8);\n"
-      "    for (int64_t mode = -2; mode <= 2; mode++) {\n"
-      "      CHK(chk_jstr(b, 0, mode) == 0 && chk_jstr(b, 1, mode) == 0 && chk_jstr(b, 2, mode) == 0, 165);\n"
-      "    }\n"
-      "  }\n"
-      "  for (int i = 0; i < 1000000; i++) {\n"
-      "    uint64_t r = jx_next(), x = 0;\n"
-      "    int64_t n = (int64_t)(r % 72u), mode = (int64_t)((r >> 8) % 5u) - 2;\n"
-      "    unsigned mask = ((r >> 16) & 1u) != 0 ? 7u : 15u;\n"
-      "    for (int64_t k = 0; k < n; k++) {\n"
-      "      if (k % 16 == 0) x = jx_next();\n"
-      "      b[k] = alpha[(x >> (4 * (k % 16))) & mask];\n"
-      "    }\n"
-      "    CHK(chk_jstr(b, n, mode) == 0, 165);\n"
-      "  }\n"
-      "  /* Exact verdicts: empty or negative-length names, UTF-8 names, store vs tag idents, and bad modes. */\n"
-      "  CHK(chk_jstr(b, -1, -1) == 0 && chk_jstr(b, INT64_MIN, 0) == 0 && chk_jstr(b, -1, 1) == 0, 166);\n"
-      "  const uint8_t *cafe = (const uint8_t *)\"caf\\xc3\\xa9\", *dotted = (const uint8_t *)\"a.b:c\";\n"
-      "  CHK(adm_jni_s_valid_jstr(cafe, 0, -1) == 0 && adm_jni_s_valid_jstr(cafe, 5, -1) == 1, 166);\n"
-      "  CHK(adm_jni_s_valid_jstr(cafe, 4, -1) == 0 && adm_jni_s_valid_jstr(cafe, 5, 0) == 0, 166);\n"
-      "  CHK(adm_jni_s_valid_jstr(dotted, 5, 0) == 0 && adm_jni_s_valid_jstr(dotted, 5, 1) == 1, 166);\n"
-      "  CHK(adm_jni_s_valid_jstr(dotted, 1, 0) == 1 && adm_jni_s_valid_jstr(dotted, 5, -1) == 1, 166);\n"
-      "  CHK(adm_jni_s_valid_jstr(dotted, 5, 2) == -1 && adm_jni_s_valid_jstr(dotted, 5, -2) == -1, 166);\n"
-      "  return 0;\n"
-      "}\n"))
+;; Print a failed check in the form the mutant runner matches and return its ID as the exit status.
+(def- unit-fail ((code i64) (line i64)) -> i64 !io
+  (print-err (cat "UNIT FAIL " (str code) " line " (str line)))
+  code)
 
-  ;; Compare the actual pre/post pair against the original C response rules by operation, including all plan words.
-  (def- unit-bytes-post () -> str
-    (cat
-      "static int post_ok(int k, int ran, int64_t rc, int64_t n, int buf) {\n"
-      "  int64_t p[6] = {0, 0, 0, 0, 0, -73};\n"
-      "  if (adm_jni_s_bytes_pre(k, 3, 0, 0, 0, p) != 0) return 0;\n"
-      "  int oom = k == 1 || k == 3 ? ADM_ERR_UNKNOWN_OUTCOME : ADM_ERR_CAPACITY_EXCEEDED;\n"
-      "  int big = k >= 4 && k <= 7 ? ADM_ERR_CAPACITY_EXCEEDED : ADM_ERR_BAD_RECORD;\n"
-      "  int64_t want = rc;\n"
-      "  if (rc == ADM_OK) {\n"
-      "    if (n < 0 || n > 4194304) want = big;\n"
-      "    else if (n > 0 && !buf) want = oom;\n"
-      "  }\n"
-      "  uint8_t byte = 1; /* The plan checks presence only, even on oversized lengths. */\n"
-      "  int64_t got = adm_jni_s_bytes_post(rc, ran, n, buf ? &byte : NULL, p);\n"
-      "  return got == want && p[0] == (ran && k == 5 ? 4194304 : 0) && p[1] == oom && p[2] == big &&\n"
-      "         p[3] == (k == 6 || k == 7 ? 3 : 1) && p[4] == 0 && p[5] == -73;\n"
-      "}\n"
-      "static int test_bytes_post(void) {\n"
-      "  CHK(adm_jni_s_bytes_post(0, 1, 0, NULL, NULL) == -1, 190);\n"
-      "  CHK(post_ok(0, 0, -16, 0, 0), 191);\n"
-      "  CHK(post_ok(0, 1, 1, 0, 1), 192);\n"
-      "  CHK(post_ok(0, 1, 0, 4194305, 0), 193);\n"
-      "  CHK(post_ok(0, 1, 0, 4194304, 1), 194);\n"
-      "  CHK(post_ok(0, 1, 0, -1, 1), 195);\n"
-      "  CHK(post_ok(0, 1, 0, 0, 0), 196);\n"
-      "  CHK(post_ok(1, 1, 0, 1, 0), 197);\n"
-      "  CHK(post_ok(1, 1, 0, 1, 1), 198);\n"
-      "  CHK(post_ok(5, 0, -1, 0, 1), 199);\n"
-      "  CHK(post_ok(5, 1, -16, 9, 1), 200);\n"
-      "  CHK(post_ok(5, 1, 0, 0, 1), 201);\n"
-      "  CHK(post_ok(4, 1, 0, 9, 1), 202);\n"
-      "  CHK(post_ok(5, 1, 0, 4194305, 1), 203);\n"
-      "  CHK(post_ok(1, 1, -1, 4194305, 1), 204);\n"
-      "  const int64_t nv[] = {INT64_MIN, -1, 0, 1, 2, 4194303, 4194304, 4194305, INT32_MAX, INT64_MAX};\n"
-      "  const int64_t rv[] = {INT64_MIN, -19, -16, -14, -11, -2, -1, 0, 1, INT64_MAX};\n"
-      "  for (int k = 0; k < 10; k++)\n"
-      "    for (int f = 0; f < 4; f++)\n"
-      "      for (int i = 0; i < 100; i++)\n"
-      "        CHK(post_ok(k, f & 1, rv[i / 10], nv[i % 10], f >> 1), 205);\n"
-      "  return 0;\n"
-      "}\n"))
+;; Leave the current test on a failed check, keeping its ID and reference line.
+(defmacro check (ok code line)
+  `(if ,ok nil (return-val (unit-fail ,code ,line))))
 
-  ;; Exercise actual volatile stores on disjoint spans, including partial copies and unselected guard bytes.
-  (def- unit-cleanup () -> str
-    (cat
-      "#include <signal.h>\n#include <unistd.h>\n"
-      "static volatile sig_atomic_t g_skew;\n"
-      "/* A trapping wide store on an unaligned span exits 254 with its offset instead of dying on a signal. */\n"
-      "static void skew_trap(int sig) {\n"
-      "  char msg[] = \"UNALIGNED WIPE TRAP off=0\\nUNIT FAIL 254 line 0\\n\";\n"
-      "  msg[24] = (char)('0' + g_skew);\n"
-      "  ssize_t w = write(2, msg, sizeof(msg) - 1);\n"
-      "  (void)w;\n"
-      "  (void)sig;\n"
-      "  _Exit(254);\n"
-      "}\n"
-      "static int test_cleanup(void) {\n"
-      "  uint8_t data[4098], keys[98];\n"
-      "  memset(data, 0xAB, sizeof(data));\n"
-      "  CHK(adm_jni_s_wipe(data, -1) == 0 && adm_jni_s_wipe(data, 0) == 0 && data[0] == 0xAB, 231);\n"
-      "  CHK(adm_jni_s_wipe(data + 1, 4096) == 4096 && data[0] == 0xAB && data[4097] == 0xAB, 232);\n"
-      "  for (int i = 1; i <= 4096; i++) CHK(data[i] == 0, 233);\n"
-      "  for (int mask = 0; mask < 4; mask++) {\n"
-      "    int wipe_req = mask & 1, wipe_keys = mask >> 1;\n"
-      "    int plan = 513 | (wipe_req << 4) | (wipe_keys << 8);\n"
-      "    memset(data, 0xAB, sizeof(data));\n"
-      "    memset(keys, 0xCD, sizeof(keys));\n"
-      "    int64_t n = adm_jni_s_wipe_inputs(plan, data + 1, 17, keys + 1, 96);\n"
-      "    CHK(n == 17 * wipe_req + 96 * wipe_keys, 234 + mask);\n"
-      "    for (int i = 0; i < 19; i++) CHK(data[i] == (wipe_req && i && i <= 17 ? 0 : 0xAB), 238);\n"
-      "    for (int i = 0; i < 98; i++) CHK(keys[i] == (wipe_keys && i && i <= 96 ? 0 : 0xCD), 239);\n"
-      "  }\n"
-      "  keys[0] = 7;\n"
-      "  CHK(adm_jni_s_wipe_inputs(272, NULL, 0, keys, 1) == 1 && keys[0] == 0, 240);\n"
-      "  data[0] = 9;\n"
-      "  CHK(adm_jni_s_wipe_inputs(272, data, 1, NULL, 0) == 1 && data[0] == 0, 241);\n"
-      "  _Alignas(8) uint8_t aligned[48];\n"
-      "  for (int n = -1; n <= 32; n++) {\n"
-      "    memset(aligned, 0xA7, sizeof(aligned));\n"
-      "    CHK(adm_jni_s_wipe_aligned(aligned + 8, n, aligned + 8) == (n < 0 ? 0 : n), 246);\n"
-      "    for (int i = 0; i < 48; i++) CHK(aligned[i] == (i >= 8 && i < 8 + n ? 0 : 0xA7), 247);\n"
-      "  }\n"
-      "  /* Unaligned spans take the byte loop: no trap, every span byte cleared, both guards intact. */\n"
-      "  static const int lens[6] = {8, 9, 15, 16, 17, 64};\n"
-      "  _Alignas(8) uint8_t skewed[96];\n"
-      "  signal(SIGILL, skew_trap);\n"
-      "  signal(SIGTRAP, skew_trap);\n"
-      "  for (int off = 1; off <= 7; off++) {\n"
-      "    for (int j = 0; j < 6; j++) {\n"
-      "      uint8_t *p = skewed + 8 + off;\n"
-      "      int n = lens[j];\n"
-      "      memset(skewed, 0x5C, sizeof(skewed));\n"
-      "      g_skew = off;\n"
-      "      CHK(adm_jni_s_wipe_aligned(p, n, p) == n, 252);\n"
-      "      for (int i = 0; i < 96; i++) CHK(skewed[i] == (i >= 8 + off && i < 8 + off + n ? 0 : 0x5C), 253);\n"
-      "    }\n"
-      "  }\n"
-      "  signal(SIGILL, SIG_DFL);\n"
-      "  signal(SIGTRAP, SIG_DFL);\n"
-      "  /* A zero index must not alias the last shell's counters as a DB handle. */\n"
-      "  memset(&g_lt, 0, sizeof(g_lt));\n"
-      "  g_lt.sh[15].in_flight = 128;\n"
-      "  int64_t p[4] = {128, 123, 456, 0};\n"
-      "  CHK(SLOT(&g_lt, ADM_JNI_PIN_DB, 128, 0, p) == -1 && p[1] == 123, 242);\n"
-      "  for (int shell = 0; shell <= 1; shell++) {\n"
-      "    p[1] = 123;\n"
-      "    p[3] = shell;\n"
-      "    CHK(!SLOT(&g_lt, ADM_JNI_UNPIN, 0, 0, p) && !p[1] && p[2] == 456, 243 + shell);\n"
-      "  }\n"
-      "  return 0;\n"
-      "}\n"))
+;; Preserve the first failing case's exit status.
+(defmacro require-pass (test)
+  `(let ((status# ,test))
+     (if (= status# 0) nil (return-val status#))))
 
-  ;; Check the raw install ABI: status, exact handle write and unchanged table/output on failures.
-  (def- unit-install-status () -> str
-    (cat
-      "static int test_install_status(void) {\n"
-      "  LeafTab tab = {0};\n"
-      "  int64_t out[2] = {-99, 87};\n"
-      "  CHK(SLOT_RAW(&tab, ADM_JNI_SH_INSTALL, 0, 0, out) == ADM_ERR_IO, 25);\n"
-      "  CHK(tab.gen == 0 && out[0] == -99 && out[1] == 87, 25);\n"
-      "  CHK(SLOT_RAW(&tab, ADM_JNI_SH_INSTALL, 0x8000, 0, out) == ADM_OK, 26);\n"
-      "  CHK(out[0] == 129 && out[1] == 87 && tab.sh[0].ptr == 0x8000, 26);\n"
-      "  for (int i = 1; i < 16; i++) CHK(SLOT_RAW(&tab, ADM_JNI_SH_INSTALL, 0x8000, 0, out) == ADM_OK, 26);\n"
-      "  LeafTab before = tab;\n"
-      "  out[0] = -99;\n"
-      "  CHK(SLOT_RAW(&tab, ADM_JNI_SH_INSTALL, 0x9000, 0, out) == ADM_ERR_CAPACITY_EXCEEDED, 27);\n"
-      "  CHK(!memcmp(&tab, &before, sizeof(tab)) && out[0] == -99 && out[1] == 87, 27);\n"
-      "  memset(&tab, 0, sizeof(tab));\n"
-      "  tab.gen = INT64_C(72057594037927936);\n"
-      "  before = tab;\n"
-      "  CHK(SLOT_RAW(&tab, ADM_JNI_SH_INSTALL, 0x9000, 0, out) == ADM_ERR_CAPACITY_EXCEEDED, 28);\n"
-      "  CHK(!memcmp(&tab, &before, sizeof(tab)) && out[0] == -99 && out[1] == 87, 28);\n"
-      "  return 0;\n"
-      "}\n"))
+;; Keep the two-digit byte diagnostics used by the UTF-8 mutant catalog.
+(def- hex-byte ((byte int)) -> str
+  (let ((hex "0123456789abcdef") (hi (small-index (u64-shr byte 4))) (lo (small-index (u64-and byte 15))))
+    (cat (sub hex hi (fx+ hi 1)) (sub hex lo (fx+ lo 1)))))
 
-  ;; Unit test C source part 2: publication, pure argument validators, retired modes, and the ordered suite runner.
-  (def- unit-c-part2 () -> str
-    (cat
-      "/* Compare the entire frame and guards to the former C publication rule, including unaligned bases. */\n"
-      "static int test_publish_post(void) {\n"
-      "  _Alignas(8) uint8_t got[sizeof(AdmJniCall) + 24], want[sizeof(got)];\n"
-      "  const int64_t prefix = offsetof(AdmJniCall, status) + sizeof(((AdmJniCall *)0)->status);\n"
-      "  for (int slot = 1; slot <= 129; ++slot) {\n"
-      "    /* First and last generations of each DB slot, then a full table. */\n"
-      "    int64_t h = slot <= 64 ? 128 + slot : slot <= 128 ? INT64_MAX - 127 + (slot - 64) : 0;\n"
-      "    for (int off = 8; off < 16; ++off) {\n"
-      "      for (int64_t n = -1; n <= (int64_t)sizeof(AdmJniCall); ++n) {\n"
-      "        memset(got, 0xa5, sizeof(got));\n"
-      "        memcpy(want, got, sizeof(got));\n"
-      "        int64_t rc = adm_jni_s_publish_post(h, got + off, n);\n"
-      "        if (n < prefix) {\n"
-      "          CHK(rc == ADM_ERR_BAD_ARG && !memcmp(got, want, sizeof(got)), 73);\n"
-      "        } else if (h) {\n"
-      "          memset(want + off + offsetof(AdmJniCall, pin.shell), 0, sizeof(AdmShell *));\n"
-      "          CHK(rc == ADM_OK, 74);\n"
-      "          CHK(!memcmp(got, want, sizeof(got)), 75);\n"
-      "        } else {\n"
-      "          memset(want + off + offsetof(AdmJniCall, status[1]), 0, 2 * sizeof(int32_t));\n"
-      "          CHK(rc == ADM_ERR_CAPACITY_EXCEEDED, 76);\n"
-      "          CHK(!memcmp(got, want, sizeof(got)), 77);\n"
-      "        }\n"
-      "      }\n"
-      "    }\n"
-      "  }\n"
-      "  return 0;\n"
-      "}\n"
-      "/* The pre-Wave-13V check_jbytes_len rule: a length in [min, max], or a NULL array (length 0) when min is 0. */\n"
-      "static int64_t ref_req_len(int64_t n, int64_t plan) {\n"
-      "  int64_t min = (plan & 1) != 0 ? 1 : 0, max = 16777216 - ((plan & 1) != 0 ? 0 : 20);\n"
-      "  return n < min || n > max ? -1 : 0;\n"
-      "}\n"
-      "/* Check every length edge and the pin selector under each request and search-defs plan. */\n"
-      "static int test_req_len(void) {\n"
-      "  static const int64_t nv[13] = {INT64_MIN, -1, 0, 1, 2, 4096, 16777195, 16777196, 16777197, 16777215, 16777216,\n"
-      "                                 16777217, INT32_MAX};\n"
-      "  static const int64_t pv[10] = {513, 537, 585, 551, 643, 907, 1154, 1410, 1, 1024};\n"
-      "  for (int i = 0; i < 130; i++) {\n"
-      "    int64_t n = nv[i % 13], plan = pv[i / 13];\n"
-      "    uint64_t guard[] = {11, 22, 33, 44};\n"
-      "    int64_t op = adm_jni_s_pin_plan(n, plan, guard + 1);\n"
-      "    int64_t got = op < 0 ? op : 0, want = ref_req_len(n, plan);\n"
-      "    if (got != want) {\n"
-      "      fprintf(stderr, \"REQ LEN n=%lld plan=%lld got=%lld want=%lld\\n\", (long long)n, (long long)plan,\n"
-      "              (long long)got, (long long)want);\n"
-      "    }\n"
-      "    CHK(got == want, 57);\n"
-      "    CHK(want || op == ((plan & 128) ? ADM_JNI_PIN_SHELL : ADM_JNI_PIN_DB), 248);\n"
-      "    CHK(guard[0] == 11 && guard[3] == 44, 78);\n"
-      "    CHK(guard[1] == (want ? 22 : (uint64_t)n), 79);\n"
-      "    CHK(guard[2] == (want ? 33 : (plan & 512) ? ADM_ADMR_MAX_BYTES : 0), 80);\n"
-      "  }\n"
-      "  uint64_t sizes[] = {11, 22};\n"
-      "  CHK(adm_jni_s_pin_plan(1, 513, NULL) == -1, 81);\n"
-      "  for (int plan = 0; plan <= 512; plan += 128) {\n"
-      "    CHK(adm_jni_s_pin_plan(1, plan, sizes) == -1 && sizes[0] == 11 && sizes[1] == 22, 82);\n"
-      "  }\n"
-      "  CHK(adm_jni_s_pin_plan(0, 0, sizes) == ADM_JNI_PIN_DB && !sizes[0] && !sizes[1], 249);\n"
-      "  CHK(adm_jni_s_pin_plan(0, 128, sizes) == ADM_JNI_PIN_SHELL && !sizes[0] && !sizes[1], 249);\n"
-      "  CHK(adm_jni_s_pin_plan(0, 512, sizes) == ADM_JNI_PIN_DB && !sizes[0] && sizes[1] == ADM_ADMR_MAX_BYTES, 83);\n"
-      "  CHK(adm_jni_s_pin_plan(-2, 1154, sizes) == -1 && !sizes[0] && sizes[1] == ADM_ADMR_MAX_BYTES, 84);\n"
-      "  return 0;\n"
-      "}\n"
-      "static int test_args(void) {\n"
-      "  /* Pure arg validators & clamps (modes 0..11 + invalid) */\n"
-      "  int r = test_req_len();\n"
-      "  if (r) return r;\n"
-      "  CHK(legacy_chk(1, 32, 0, 1, 0) == 1 && legacy_chk(1, 31, 0, 1, 0) == ADM_ERR_WRONG_KEY, 58);\n"
-      "  CHK(legacy_chk(1, 0, 1, 0, 0) == 0, 58);\n"
-      "  CHK(legacy_chk(2, (int64_t)ADM_U60_MAX, 0, 0, 0) == 0, 59);\n"
-      "  CHK(legacy_chk(2, (int64_t)ADM_U60_MAX + 1, 0, 0, 0) == -1, 59);\n"
-      "  CHK(legacy_chk(3, 2, 2, 2, 1) == 0 && legacy_chk(3, 2, 3, 0, 1) == -1 && legacy_chk(3, 2, 3, 0, 0) == 0, 60);\n"
-      "  CHK(adm_jni_s_check_args(5, 0, 1, 0) == 0 && adm_jni_s_check_args(5, -1, 1, 0) == -1, 62);\n"
-      "  CHK(adm_jni_s_check_args(5, 0, 0, 0) == -1, 62);\n"
-      "  CHK(legacy_chk(6, 1, 0, 0, 0) == 0 && legacy_chk(6, 2, 0, 0, 0) == -1, 63);\n"
-      "  CHK(legacy_chk(6, 0, -1, 0, 0) == -1, 63);\n"
-      "  CHK(legacy_chk(7, (int64_t)UINT64_MAX, 0, 0, 0) == INT64_MAX && legacy_chk(7, 42, 0, 0, 0) == 42, 64);\n"
-      "  CHK(legacy_chk(8, (int64_t)UINT32_MAX, 0, 0, 0) == INT32_MAX && legacy_chk(8, 7, 0, 0, 0) == 7, 65);\n"
-      "  CHK(adm_jni_s_check_args(9, 1, 1, 2) == 0 && adm_jni_s_check_args(9, 1, 2, 2) == -1, 66);\n"
-      "  CHK(adm_jni_s_check_args(9, 0, 0, 1) == -1, 66);\n"
-      "  CHK(adm_jni_s_check_args(9, 1, 3, 4) == 0, 209);\n"
-      "  CHK(adm_jni_s_check_args(9, INT32_MAX, 1, 128) == -1, 210);\n"
-      "  CHK(legacy_chk(10, 1, 0, 0, 0) == 0 && legacy_chk(10, 2, 0, 0, 0) == 0, 67);\n"
-      "  CHK(legacy_chk(10, 3, 0, 0, 0) == -1, 67);\n"
-      "  /* Valid string and random lengths isolate the retired-mode guard from every size check. */\n"
-      "  static const int64_t retired[] = {0, 1, 2, 3, 4, 6, 7, 8, 10};\n"
-      "  for (size_t i = 0; i < sizeof(retired) / sizeof(retired[0]); i++) {\n"
-      "    int64_t got = adm_jni_s_check_args(retired[i], 1, 1, 2);\n"
-      "    if (got != -1) fprintf(stderr, \"RETIRED mode=%lld got=%lld\\n\", (long long)retired[i], (long long)got);\n"
-      "    CHK(got == -1, 67);\n"
-      "  }\n"
-      "  CHK(adm_jni_s_check_args(11, 4096, 4096, 0) == 0 && adm_jni_s_check_args(11, 0, 4096, 0) == -1, 68);\n"
-      "  CHK(adm_jni_s_check_args(11, 4097, 4096, 0) == -1 && adm_jni_s_check_args(11, 1, 0, 0) == -1, 69);\n"
-      "  CHK(adm_jni_s_check_args(11, 64, 64, 0) == 0 && adm_jni_s_check_args(99, 1, 1, 2) == -1, 70);\n"
-      "  return 0;\n}\n\n"
-      (unit-install-status)
-      "int main(void) {\n"
-      "  int r = test_utf8_compact();\n"
-      "  if (r) return r;\n"
-      "  r = test_valid_jstr();\n"
-      "  if (r) return r;\n"
-      "  r = test_utf8_bridge();\n"
-      "  if (r) return r;\n"
-      "  r = test_args();\n"
-      "  if (r) return r;\n"
-      "  r = test_shell_plans(); if (r) return r;\n"
-      "  r = test_shell_pre(); if (r) return r;\n"
-      "  r = test_publish_post();\n"
-      "  if (r) return r;\n"
-      "  r = test_bytes_post();\n"
-      "  if (r) return r;\n"
-      "  r = test_seal_plan();\n"
-      "  if (r) return r;\n"
-      "  r = test_slot_walk();\n"
-      "  if (r) return r;\n"
-      "  r = test_slot_edges();\n"
-      "  if (r) return r;\n"
-      "  r = test_slot_capacity();\n"
-      "  if (r) return r;\n"
-      "  r = test_two_phase_close();\n"
-      "  if (r) return r;\n"
-      "  r = test_gen_exhaustion();\n"
-      "  if (r) return r;\n"
-      "  r = test_install_status();\n"
-      "  if (r) return r;\n"
-      "  r = test_cleanup();\n"
-      "  if (r) return r;\n"
-      "  r = test_null_slices();\n"
-      "  if (r) return r;\n"
-      "  printf(\"[OK] jni_leaf_s_test (unit + boundary + overflow + u64 + UTF-8 + jstr + slots + capacity + close + \"\n"
-      "         \"header parity)\\n\");\n"
-      "  return 0;\n}\n"))
+;; Record the slot step as well as its raw result when a scripted check fails.
+(def- tab-ok ((step int) (ok bool) (got int)) -> i64 !io
+  (if ok 1 (progn (print-err (cat "TABLE step=" (str step) " got=" (str got))) 0)))
 
-  ;; Unit test C source part 3: shell planning leaves (byte-op plans, open options, seal-plan layout).
-  (def- unit-c-part3 () -> str
-    (cat
-      "#include \"adm_core.h\"\n"
-      "static int ref_bytes_plan(int64_t k, int64_t *plan) {\n"
-      "  if (k < 0 || k > 9) return -1;\n"
-      "  static const int64_t fl[10] = {513, 513, 512, 513, 537, 585, 518, 551, 643, 907};\n"
-      "  static const int64_t oom[10] = {-11, -14, -11, -14, -11, -11, -11, -11, -11, -11};\n"
-      "  static const int64_t ovs[10] = {-2, -2, -2, -2, -11, -11, -11, -11, -2, -2};\n"
-      "  plan[0] = fl[k];\n"
-      "  plan[1] = oom[k];\n"
-      "  plan[2] = ovs[k];\n"
-      "  return 0;\n"
-      "}\n"
-      "static int test_shell_plans(void) {\n"
-      "  int64_t io[5], want[3];\n"
-      "  for (int k = 0; k < 10; k++) {\n"
-      "    int64_t pr = adm_jni_s_bytes_pre(k, 3, 0, 0, 0, io);\n"
-      "    ref_bytes_plan(k, want);\n"
-      "    if (pr != 0 || memcmp(io, want, sizeof(want))) {\n"
-      "      fprintf(stderr, \"PLAN kind=%d got=%lld,%lld,%lld\\n\", k, (long long)io[0], (long long)io[1],\n"
-      "              (long long)io[2]);\n"
-      "    }\n"
-      "    CHK(pr == 0 && !memcmp(io, want, sizeof(want)), 85);\n"
-      "  }\n"
-      "  CHK(adm_jni_s_bytes_pre(-1, 3, 0, 0, 0, io) == -1, 86);\n"
-      "  CHK(adm_jni_s_bytes_pre(10, 3, 0, 0, 0, io) == -1, 86);\n"
-      "  CHK(adm_jni_s_bytes_pre(0, 3, 0, 0, 0, NULL) == -1, 87);\n"
-      "  CHK(adm_jni_s_bytes_pre(1, 1, 255, 0, 0, io) == 0 && io[4] == 1, 218);\n"
-      "  CHK(adm_jni_s_bytes_pre(4, 1, -7, 0, 0, io) == 0 && io[4] == -7, 219);\n"
-      "  AdmOpenOptsV2 u;\n"
-      "  uint8_t *ub = (uint8_t *)&u;\n"
-      "  int64_t us = (int64_t)sizeof(u), w[2] = {9, 9};\n"
-      "  memset(&u, 0xA5, sizeof(u));\n"
-      "  CHK(adm_jni_s_open_pre(ub, us, 2, 3, 1, 2, 1, 2, w) == 0 && w[0] == 3 && w[1] == 1154, 88);\n"
-      "  CHK(u.struct_size == sizeof(AdmOpenOptsV2) && u.abi_version == ADM_OPEN_OPTS_V2_VERSION, 89);\n"
-      "  CHK(u.require_writable == 1 && u.mmap_override == 2 && u.open_verify == 1 && u.seg_format_override == 2, 90);\n"
-      "  CHK(u.open_defs_mv == NULL && u.open_defs_mv_len == 0, 91);\n"
-      "  /* Any nonzero jboolean is writable, and a plain or sealed open gets all-default options. */\n"
-      "  CHK(adm_jni_s_open_pre(ub, us, 1, 0, 255, 0, 0, 0, w) == 0 && u.require_writable == 1, 92);\n"
-      "  CHK(adm_jni_s_open_pre(ub, us, 3, 3, 0, 0, 0, 0, w) == 0 && u.require_writable == 0, 93);\n"
-      "  CHK(u.mmap_override == 0 && u.open_verify == 0 && u.seg_format_override == 0, 93);\n"
-      "  /* A short option struct fails closed with a zero width (part 7d covers a NULL one). */\n"
-      "  w[0] = 9;\n"
-      "  CHK(adm_jni_s_open_pre(ub, 39, 1, 3, 1, 0, 0, 0, w) == -1 && w[0] == 0, 113);\n"
-      "  struct { uint8_t did[32], ar[32], sy[32]; AdmSealKeyConfig cfg; } k; memset(&k, 0, sizeof(k));\n"
-      "  CHK(sizeof(k) == 160, 104);\n"
-      "  uint64_t *kw = (uint64_t *)&k;\n"
-      "  int64_t l3[3] = {32, 32, 32};\n"
-      "  int64_t l2[3] = {32, 32, 0};\n"
-      "  CHK(adm_jni_s_seal_plan(kw, 160, l3, 7, 9) == 3 && k.cfg.db_id == k.did && k.cfg.db_id_len == 32, 105);\n"
-      "  CHK(k.cfg.dek_atrest == k.ar && k.cfg.dek_atrest_len == 32 && k.cfg.group_id == 7, 106);\n"
-      "  CHK(k.cfg.dek_sync == k.sy && k.cfg.dek_sync_len == 32 && k.cfg.min_generation == 9, 107);\n"
-      "  CHK(adm_jni_s_seal_plan(kw, 160, l2, 0, 0) == 2 && k.cfg.dek_sync == NULL && k.cfg.dek_sync_len == 0, 108);\n"
-      "  CHK(adm_jni_s_seal_plan(kw, 159, l3, 0, 0) == -1 && adm_jni_s_seal_plan(NULL, 160, l3, 0, 0) == -1, 109);\n"
-      "  CHK(adm_jni_s_seal_plan(kw, 160, l3, (int64_t)ADM_U60_MAX + 1, 0) == -1, 110);\n"
-      "  CHK(adm_jni_s_seal_plan(kw, 160, l3, 0, -1) == -1 && adm_jni_s_seal_plan(kw, 160, l3, -1, 0) == -1, 111);\n"
-      "  return 0;\n}\n\n"))
+;; The reference model uses the old handle-returning install ABI.
+(def- slot-raw ((table int) (op int) (a0 int) (a1 int) (io int)) -> int !ffi
+  (slot-op table 4496 op a0 a1 io))
 
-  ;; Reference the original byte, heap and open checks using independent byte-plan constants and legacy_chk modes 3 and 6.
-  (def- unit-c-part4-ref () -> str
-    (cat
-      "static int64_t ref_bytes_pre(int64_t kind, int64_t out_len, int64_t role, int64_t x, int64_t y,\n"
-      "                             int64_t *plan, int64_t *w) {\n"
-      "  *w = 0;\n"
-      "  if (ref_bytes_plan(kind, plan) != 0) return -1;\n"
-      "  if (out_len < 0) return -1;\n"
-      "  int64_t n = (plan[0] & 4) != 0 ? 3 : 1;\n"
-      "  *w = out_len >= n ? n : (out_len > 0);\n"
-      "  if (out_len < n && (n == 3 || (plan[0] & 8) != 0)) return -1;\n"
-      "  if ((plan[0] & 128) != 0 && x < 0) return -1;\n"
-      "  return (plan[0] & 32) == 0 ? 0 : legacy_chk(6, role, x, y, 0);\n"
-      "}\n"
-      "/* The pre-13O open precheck and plan as one step (plain, opts, sealed); the old plan range-checked verify and\n"
-      "   fmt for every mode. A rescue (verify 3) came later and passes like the other three. */\n"
-      "static int64_t ref_open_pre(int64_t mode, int64_t out_len, int64_t mm, int64_t ver, int64_t fmt, int64_t *w) {\n"
-      "  *w = 0;\n"
-      "  if (out_len < 0 || mode < 1 || mode > 3) return -1;\n"
-      "  *w = out_len >= 3 ? 3 : (mode == 3 && out_len > 0);\n"
-      "  if (mode != 1 && out_len < 3) return -1;\n"
-      "  return legacy_chk(3, mm, ver == ADM_OPEN_VERIFY_RESCUE ? 0 : ver, fmt, 1);\n"
-      "}\n"
-      "static uint64_t g_rng = 0x9E3779B97F4A7C15ULL;\n"
-      "static int64_t rnd_val(void) {\n"
-      "  static const int64_t pick[16] = {INT64_MIN, -4294967296LL, INT32_MIN, -3, -2, -1, 0, 1,\n"
-      "                                   2, 3, 4, 7, 8, INT32_MAX, 4294967296LL, INT64_MAX};\n"
-      "  g_rng ^= g_rng << 13; g_rng ^= g_rng >> 7; g_rng ^= g_rng << 17;\n"
-      "  uint64_t r = g_rng;\n"
-      "  if ((r & 3u) == 0u) return (int64_t)(r >> 2) - (int64_t)(1ULL << 61);\n"
-      "  return pick[(r >> 2) & 15u];\n"
-      "}\n"
-      "static int chk_bytes_pre(int64_t k, int64_t ol, int64_t ro, int64_t x, int64_t y) {\n"
-      "  int64_t io[5] = {-7, -7, -7, -7, -7}, rp[3] = {-7, -7, -7}, rw = -7;\n"
-      "  int64_t got = adm_jni_s_bytes_pre(k, ol, ro, x, y, io), want = ref_bytes_pre(k, ol, ro, x, y, rp, &rw);\n"
-      "  int64_t arg = k == 1 ? ro != 0 : ro;\n"
-      "  if (got == want && io[3] == rw && (k < 0 || k > 9 || (!memcmp(io, rp, sizeof(rp)) && io[4] == arg))) {\n"
-      "    return 0;\n"
-      "  }\n"
-      "  fprintf(stderr, \"BYTES PRE k=%lld ol=%lld ro=%lld x=%lld y=%lld got=%lld,%lld want=%lld,%lld\\n\",\n"
-      "          (long long)k, (long long)ol, (long long)ro, (long long)x, (long long)y, (long long)got,\n"
-      "          (long long)io[3], (long long)want, (long long)rw);\n"
-      "  return 1;\n"
-      "}\n"
-      "/* The result, the width, and all 40 option bytes (0xA5 when refused) match the model; the writable flag is\n"
-      "   ol & 5. The Wave 13V call plan names what the pre-13V open path took: a name, optional search defs, a shell\n"
-      "   pin, and the seal keys for a sealed open (untouched when refused). */\n"
-      "static int chk_open_pre(int64_t m, int64_t ol, int64_t mm, int64_t ve, int64_t fm) {\n"
-      "  int64_t w[2] = {-7, -7}, rw = -7, wr = ol & 5;\n"
-      "  AdmOpenOptsV2 u, ru;\n"
-      "  memset(&u, 0xA5, sizeof(u));\n"
-      "  memset(&ru, 0xA5, sizeof(ru));\n"
-      "  int64_t got = adm_jni_s_open_pre((uint8_t *)&u, 40, m, ol, wr, mm, ve, fm, w);\n"
-      "  int64_t want = ref_open_pre(m, ol, mm, ve, fm, &rw);\n"
-      "  if (want == 0) ru = (AdmOpenOptsV2){ 40u, 2u, wr != 0, (int32_t)mm, NULL, 0u, (int32_t)ve, (int32_t)fm };\n"
-      "  int same = memcmp(&u, &ru, sizeof(u)) == 0;\n"
-      "  int64_t plan = want != 0 ? -7 : (2 | 128 | 1024 | (m == 3 ? 256 : 0));\n"
-      "  if (got == want && w[0] == rw && same && w[1] == plan) return 0;\n"
-      "  if (got == want && w[0] == rw && same) {\n"
-      "    fprintf(stderr, \"OPEN PLAN m=%lld got=%lld want=%lld\\n\", (long long)m, (long long)w[1], (long long)plan);\n"
-      "    return 1;\n"
-      "  }\n"
-      "  fprintf(stderr, \"OPEN PRE m=%lld ol=%lld mm=%lld ve=%lld fm=%lld got=%lld,%lld want=%lld,%lld same=%d\\n\",\n"
-      "          (long long)m, (long long)ol, (long long)mm, (long long)ve, (long long)fm, (long long)got,\n"
-      "          (long long)w[0], (long long)want, (long long)rw, same);\n"
-      "  return 1;\n"
-      "}\n\n"))
+;; Each trapping call installs a fixed handler so the signal path needs no mutable
+;; runtime state. The only observable work is writing the diagnostic and exiting.
+(defmacro define-trap (handler message status)
+  `(def- ,handler ((sig int)) -> any !ffi
+     (c-write 2 ,message (len ,message))
+     (c-exit ,status)))
 
-  ;; Unit test C source part 4: exhaustive grid + 200k-case randomized differential and fail-closed edges for the
-  ;; Wave 10O adm_jni_s_bytes_pre / adm_jni_s_open_pre JNI preamble leaves.
-  (def- unit-c-part4 () -> str
-    (cat
-      (unit-c-part4-ref)
-      "static int test_shell_pre(void) {\n"
-      "  int64_t p[5] = { 0 };\n"
-      "  AdmOpenOptsV2 opts;\n"
-      "  uint8_t *o = (uint8_t *)&opts;\n"
-      "  CHK(adm_jni_s_bytes_pre(2, -2, 0, 0, 0, p) == -1 && p[3] == 0, 211);\n"
-      "  CHK(adm_jni_s_bytes_pre(0, 0, 0, 0, 0, p) == 0 && p[3] == 0, 212);\n"
-      "  CHK(adm_jni_s_bytes_pre(6, 0, 0, 0, 0, p) == -1 && p[3] == 0, 213);\n"
-      "  CHK(adm_jni_s_open_pre(o, 40, 1, -2, 0, 0, 0, 0, p) == -1 && p[0] == 0, 214);\n"
-      "  CHK(adm_jni_s_open_pre(o, 40, 1, 2, 0, 0, 0, 0, p) == 0 && p[0] == 0, 215);\n"
-      "  CHK(adm_jni_s_open_pre(o, 40, 3, 0, 0, 0, 0, 0, p) == -1 && p[0] == 0, 216);\n"
-      "  CHK(adm_jni_s_open_pre(o, 40, 2, 2, 0, 0, 0, 0, p) == -1 && p[0] == 0, 217);\n"
-      "  static const int64_t sm[8] = {INT64_MIN, -1, 0, 1, 2, 3, 4, INT64_MAX};\n"
-      "  for (int64_t k = -2; k <= 11; k++)\n"
-      "    for (int64_t ol = -1; ol <= 4; ol++)\n"
-      "      for (int a = 0; a < 8; a++)\n"
-      "        for (int b = 0; b < 8; b++)\n"
-      "          for (int c = 0; c < 8; c++) {\n"
-      "            CHK(chk_bytes_pre(k, ol, sm[a], sm[b], sm[c]) == 0, 120);\n"
-      "            CHK(chk_open_pre(k - 1, ol, sm[a], sm[b], sm[c]) == 0, 121);\n"
-      "          }\n"
-      "  for (int i = 0; i < 200000; i++) {\n"
-      "    int64_t k = rnd_val(), ol = rnd_val(), a = rnd_val(), b = rnd_val(), c = rnd_val();\n"
-      "    int64_t k10 = (int64_t)((uint64_t)k % 10u);\n"
-      "    CHK(chk_bytes_pre(k, ol, a, b, c) == 0 && chk_bytes_pre(k10, ol, a, b, c) == 0, 122);\n"
-      "    CHK(chk_open_pre(k, ol, a, b, c) == 0 && chk_open_pre((k & 3) + 1, ol, a, b, c) == 0, 123);\n"
-      "    CHK(chk_open_pre((k & 3) + 1, ol, a & 3, b & 3, c & 3) == 0, 123);\n"
-      "  }\n"
-      "  /* Fail-closed edges: NULL io, bad kind/mode, short arrays, and exact width/plan values. */\n"
-      "  int64_t io[5] = {9, 9, 9, 9, 9}, w[2] = {9, 9};\n"
-      "  AdmOpenOptsV2 u;\n"
-      "  uint8_t *ub = (uint8_t *)&u;\n"
-      "  CHK(adm_jni_s_bytes_pre(0, 3, 0, 0, 0, NULL) == -1, 206);\n"
-      "  CHK(adm_jni_s_open_pre(ub, 40, 1, 3, 1, 0, 0, 0, NULL) == -1, 206);\n"
-      "  CHK(adm_jni_s_bytes_pre(10, 3, 0, 0, 0, io) == -1 && io[0] == 9 && io[3] == 0, 207);\n"
-      "  CHK(adm_jni_s_bytes_pre(-1, 3, 0, 0, 0, io) == -1 && io[3] == 0, 207);\n"
-      "  CHK(adm_jni_s_bytes_pre(0, 0, 0, 0, 0, io) == 0 && io[0] == 513 && io[1] == -11, 208);\n"
-      "  CHK(io[2] == -2 && io[3] == 0, 208);\n"
-      "  CHK(adm_jni_s_bytes_pre(4, 0, 0, 0, 0, io) == -1 && io[3] == 0, 118);\n"
-      "  CHK(adm_jni_s_bytes_pre(5, 1, 0, 0, 0, io) == 0 && io[0] == 585 && io[3] == 1, 119);\n"
-      "  CHK(adm_jni_s_bytes_pre(6, 2, 0, -1, -1, io) == -1 && io[3] == 1, 128);\n"
-      "  CHK(adm_jni_s_bytes_pre(6, 3, 0, -1, -1, io) == 0 && io[3] == 3, 128);\n"
-      "  CHK(adm_jni_s_bytes_pre(7, 3, 2, 0, 0, io) == -1 && io[3] == 3 && io[0] == 551, 129);\n"
-      "  CHK(adm_jni_s_bytes_pre(7, 3, -1, 0, 0, io) == -1 && adm_jni_s_bytes_pre(7, 3, 1, 0, -1, io) == -1, 129);\n"
-      "  CHK(adm_jni_s_bytes_pre(7, 3, 1, INT64_MAX, INT64_MAX, io) == 0 && io[3] == 3, 129);\n"
-      "  /* Wave 12P creates: shell pin, name + request, -11/-2 maps, heap >= 0, sealed int[1] status precheck. */\n"
-      "  CHK(adm_jni_s_bytes_pre(8, 0, 7, 0, -1, io) == 0 && io[0] == 643 && io[1] == -11 && io[2] == -2, 136);\n"
-      "  CHK(io[3] == 0 && adm_jni_s_bytes_pre(8, 0, 7, -1, 0, io) == -1 && io[3] == 0, 136);\n"
-      "  CHK(adm_jni_s_bytes_pre(9, 0, 0, 0, 0, io) == -1 && io[3] == 0, 137);\n"
-      "  CHK(adm_jni_s_bytes_pre(9, 0, 0, -1, 0, io) == -1 && io[3] == 0, 137);\n"
-      "  CHK(adm_jni_s_bytes_pre(9, 1, -5, INT64_MAX, -9, io) == 0 && io[0] == 907 && io[3] == 1, 137);\n"
-      "  CHK(adm_jni_s_open_pre(ub, 40, 0, 3, 1, 0, 0, 0, w) == -1 && w[0] == 0, 130);\n"
-      "  CHK(adm_jni_s_open_pre(ub, 40, 4, 3, 1, 0, 0, 0, w) == -1 && w[0] == 0, 130);\n"
-      "  CHK(adm_jni_s_open_pre(ub, 40, 1, 0, 1, 0, 0, 0, w) == 0 && w[0] == 0, 131);\n"
-      "  CHK(adm_jni_s_open_pre(ub, 40, 1, 0, 1, 3, 0, 0, w) == -1 && w[0] == 0, 131);\n"
-      "  CHK(adm_jni_s_open_pre(ub, 40, 2, 2, 1, 0, 0, 0, w) == -1 && w[0] == 0, 132);\n"
-      "  CHK(adm_jni_s_open_pre(ub, 40, 3, 2, 1, 0, 0, 0, w) == -1 && w[0] == 1, 133);\n"
-      "  CHK(adm_jni_s_open_pre(ub, 40, 2, 3, 1, 2, 2, 2, w) == 0 && w[0] == 3, 134);\n"
-      "  CHK(adm_jni_s_open_pre(ub, 40, 2, 3, 1, 2, 2, 3, w) == -1 && w[0] == 3, 135);\n"
-      "  CHK(adm_jni_s_open_pre(ub, 40, 2, 3, 1, 2, -1, 0, w) == -1, 135);\n"
-      "  CHK(adm_jni_s_open_pre(ub, 40, 2, 3, 0, 0, 3, 0, w) == 0 && u.open_verify == ADM_OPEN_VERIFY_RESCUE, 134);\n"
-      "  CHK(adm_jni_s_open_pre(ub, 40, 2, 3, 0, 0, 4, 0, w) == -1 && w[0] == 3, 135);\n"
-      "  CHK(adm_jni_s_open_pre(ub, 40, 3, 3, 1, -1, 0, 0, w) == -1, 135);\n"
-      "  return 0;\n}\n\n"))
+(define-trap null-trap-1 "NULL SLICE TRAP case=1\nUNIT FAIL 185 line 0\n" 185)
+(define-trap null-trap-2 "NULL SLICE TRAP case=2\nUNIT FAIL 185 line 0\n" 185)
+(define-trap null-trap-3 "NULL SLICE TRAP case=3\nUNIT FAIL 185 line 0\n" 185)
+(define-trap null-trap-4 "NULL SLICE TRAP case=4\nUNIT FAIL 185 line 0\n" 185)
+(define-trap null-trap-5 "NULL SLICE TRAP case=5\nUNIT FAIL 185 line 0\n" 185)
+(define-trap null-trap-6 "NULL SLICE TRAP case=6\nUNIT FAIL 185 line 0\n" 185)
+(define-trap null-trap-7 "NULL SLICE TRAP case=7\nUNIT FAIL 185 line 0\n" 185)
+(define-trap null-trap-8 "NULL SLICE TRAP case=8\nUNIT FAIL 185 line 0\n" 185)
 
-  ;; Check seal planning and key routing against the legacy oracle, including failed region-copy cleanup.
-  ;; The packaged consumer checks the production key-buffer wipe.
-  (def- unit-c-part5 () -> str
-    (cat
-      (unit-c-part6)
-      "typedef struct {\n"
-      "  uint8_t did[32], ar[32], sy[32];\n"
-      "  AdmSealKeyConfig cfg;\n"
-      "} SealKeys;\n"
-      "/* Mock of the adm_jni.c call_begin routing: region-copy each key picked by adm_jni_s_seal_plan into its own\n"
-      "   buffer (copy `fail_at` raises like a GetByteArrayRegion exception and stops), wiping all keys on failure. */\n"
-      "static int64_t mock_copy_keys(SealKeys *k, const uint8_t *src[3], int64_t *ln, int fail_at) {\n"
-      "  memset(k, 0, sizeof(*k));\n"
-      "  uint8_t *dst[3] = {k->did, k->ar, k->sy};\n"
-      "  int64_t count = adm_jni_s_seal_plan((uint64_t *)k, (int64_t)sizeof(*k), ln, 5, 6);\n"
-      "  if (count > 3) return -1;\n"
-      "  for (int i = 0; i < count; i++) {\n"
-      "    if (i == fail_at) count = -1;\n"
-      "    else memcpy(dst[i], src[i], 32);\n"
-      "  }\n"
-      "  if (count < 0) memset(k, 0, offsetof(SealKeys, cfg));\n"
-      "  return count;\n"
-      "}\n"
-      "static int test_seal_copy(void) {\n"
-      "  SealKeys k;\n"
-      "  uint8_t sd[32], sa[32], ss[32];\n"
-      "  memset(sd, 0x11, 32);\n"
-      "  memset(sa, 0x22, 32);\n"
-      "  memset(ss, 0x33, 32);\n"
-      "  const uint8_t *src[3] = {sd, sa, ss};\n"
-      "  int64_t l3[3] = {32, 32, 32};\n"
-      "  int64_t l2[3] = {32, 32, -1};\n"
-      "  CHK(mock_copy_keys(&k, src, l3, -1) == 3 && memcmp(k.cfg.db_id, sd, 32) == 0, 146);\n"
-      "  CHK(memcmp(k.cfg.dek_atrest, sa, 32) == 0 && memcmp(k.cfg.dek_sync, ss, 32) == 0, 146);\n"
-      "  CHK(k.cfg.group_id == 5 && k.cfg.min_generation == 6 && k.cfg.dek_sync_len == 32, 146);\n"
-      "  CHK(mock_copy_keys(&k, src, l2, -1) == 2 && memcmp(k.cfg.dek_atrest, sa, 32) == 0, 147);\n"
-      "  CHK(k.cfg.dek_sync == NULL && k.cfg.dek_sync_len == 0 && k.sy[0] == 0 && k.sy[31] == 0, 147);\n"
-      "  for (int f = 0; f < 3; f++) {\n"
-      "    CHK(mock_copy_keys(&k, src, l3, f) == -1, 148);\n"
-      "    const uint8_t *kb = (const uint8_t *)&k;\n"
-      "    for (size_t i = 0; i < offsetof(SealKeys, cfg); i++) CHK(kb[i] == 0, 149);\n"
-      "  }\n"
-      "  return 0;\n"
-      "}\n"
-      "static int64_t ref_seal_plan(const int64_t *ln, int64_t gid, int64_t mg) {\n"
-      "  if (legacy_chk(2, gid, mg, 0, 0) != 0) return -1;\n"
-      "  int64_t m = 0;\n"
-      "  for (int i = 0; i < 3; i++) {\n"
-      "    int64_t d = legacy_chk(1, ln[i] < 0 ? 0 : ln[i], i == 2, ln[i] >= 0, 0);\n"
-      "    if (d < 0) return d;\n"
-      "    if (d > 0) m++;\n"
-      "  }\n"
-      "  return m;\n"
-      "}\n"
-      "static int test_seal_plan(void) {\n"
-      "  struct {\n"
-      "    uint8_t did[32], ar[32], sy[32];\n"
-      "    AdmSealKeyConfig cfg;\n"
-      "  } k;\n"
-      "  uint64_t *kw = (uint64_t *)&k;\n"
-      "  static const int64_t lv[8] = {-1, 0, 1, 31, 32, 33, 64, INT32_MAX};\n"
-      "  static const int64_t iv[7] = {INT64_MIN, -1, 0, 1, (int64_t)ADM_U60_MAX, (int64_t)ADM_U60_MAX + 1, INT64_MAX};\n"
-      "  for (int a = 0; a < 512; a++)\n"
-      "    for (int b = 0; b < 49; b++) {\n"
-      "      int64_t ln[3] = {lv[a & 7], lv[(a >> 3) & 7], lv[a >> 6]}, g = iv[b % 7], m = iv[b / 7];\n"
-      "      memset(&k, 0xA5, sizeof(k));\n"
-      "      int64_t got = adm_jni_s_seal_plan(kw, 160, ln, g, m), want = ref_seal_plan(ln, g, m);\n"
-      "      if (got != want) {\n"
-      "        fprintf(stderr, \"SEAL MISMATCH lens=%lld,%lld,%lld got=%lld want=%lld\\n\", (long long)ln[0],\n"
-      "                (long long)ln[1], (long long)ln[2], (long long)got, (long long)want);\n"
-      "      }\n"
-      "      CHK(got == want, 140);\n"
-      "      if (got < 0) continue;\n"
-      "      CHK(k.cfg.db_id == k.did && k.cfg.dek_atrest == k.ar && k.cfg.group_id == (uint64_t)g, 141);\n"
-      "      CHK(k.cfg.min_generation == (uint64_t)m && k.cfg.db_id_len == 32 && k.cfg.dek_atrest_len == 32, 141);\n"
-      "      CHK(got == 3 ? (k.cfg.dek_sync == k.sy && k.cfg.dek_sync_len == 32)\n"
-      "                    : (k.cfg.dek_sync == NULL && k.cfg.dek_sync_len == 0), 142);\n"
-      "    }\n"
-      "  /* Fail-closed edges: NULL/short struct, NULL lens, corrupt (< -1) lengths, and u60-before-key precedence. */\n"
-      "  int64_t ok3[3] = {32, 32, -1}, bad[3] = {31, 32, -1};\n"
-      "  CHK(adm_jni_s_seal_plan(NULL, 160, ok3, 0, 0) == -1 && adm_jni_s_seal_plan(kw, 159, ok3, 0, 0) == -1, 143);\n"
-      "  CHK(adm_jni_s_seal_plan(kw, 160, NULL, 0, 0) == -1, 143);\n"
-      "  int64_t neg[3][3] = {{32, 32, -2}, {-2, 32, -1}, {32, -2, -1}};\n"
-      "  for (int i = 0; i < 3; i++) {\n"
-      "    int64_t r = adm_jni_s_seal_plan(kw, 160, neg[i], 0, 0);\n"
-      "    if (r != -1) fprintf(stderr, \"SEAL NEG case=%d got=%lld\\n\", i, (long long)r);\n"
-      "    CHK(r == -1, 145);\n"
-      "  }\n"
-      "  CHK(adm_jni_s_seal_plan(kw, 160, bad, -1, 0) == -1 && adm_jni_s_seal_plan(kw, 160, bad, 0, 0) == -19, 144);\n"
-      "  CHK(adm_jni_s_seal_plan(kw, 160, ok3, 0, (int64_t)ADM_U60_MAX + 1) == -1, 144);\n"
-      "  int r = test_seal_copy();\n"
-      "  return r != 0 ? r : test_scalar_call();\n"
-      "}\n\n"))
+;; Restore attribution for a fault during the next null test call.
+(def- arm-null ((case int)) -> any !ffi
+  (let ((handler
+          (cond
+            ((= case 1) (ffi-callback null-trap-1 ((sig i32)) -> void))
+            ((= case 2) (ffi-callback null-trap-2 ((sig i32)) -> void))
+            ((= case 3) (ffi-callback null-trap-3 ((sig i32)) -> void))
+            ((= case 4) (ffi-callback null-trap-4 ((sig i32)) -> void))
+            ((= case 5) (ffi-callback null-trap-5 ((sig i32)) -> void))
+            ((= case 6) (ffi-callback null-trap-6 ((sig i32)) -> void))
+            ((= case 7) (ffi-callback null-trap-7 ((sig i32)) -> void))
+            (t (ffi-callback null-trap-8 ((sig i32)) -> void))
+            )))
+    (c-signal 11 handler)
+    (c-signal 7 handler)))
 
-  ;; Unit test C source part 6 oracles: legacy models of the pre-Wave-12N scalar entrypoint prechecks and result
-  ;; maps (shell_call/db_call callers), built on the legacy_chk modes 7, 8, and 10.
-  (def- unit-c-part6-ref () -> str
-    (cat
-      "static int64_t ref_call_pre(int64_t k, int64_t env, int64_t live, int64_t ol, int64_t arg, int64_t *db,\n"
-      "                            int64_t *w) {\n"
-      "  int64_t has_out = live != 0 && ol >= 1;\n"
-      "  *db = k >= 6 && k <= 10;\n"
-      "  *w = 0;\n"
-      "  switch (k) {\n"
-      "    case 0:\n"
-      "      return env != 0 && live != 0 ? 0 : -1;\n"
-      "    case 1:\n"
-      "    case 7:\n"
-      "      return 0;\n"
-      "    case 2:\n"
-      "      *w = has_out ? 1 : 0;\n"
-      "      return has_out ? 0 : -1;\n"
-      "    case 3:\n"
-      "    case 8:\n"
-      "      *w = has_out ? 2 : 0;\n"
-      "      return has_out ? 0 : -1;\n"
-      "    case 4:\n"
-      "    case 5:\n"
-      "    case 9:\n"
-      "      return env != 0 && live == 0 ? -1 : 0;\n"
-      "    case 6:\n"
-      "      *w = env != 0 && has_out ? 2 : 0;\n"
-      "      return env != 0 ? 0 : -1;\n"
-      "    case 10:\n"
-      "      return (env != 0 && live == 0) || legacy_chk(10, arg, 0, 0, 0) != 0 ? -1 : 0;\n"
-      "    default:\n"
-      "      *db = 0;\n"
-      "      return -1;\n"
-      "  }\n"
-      "}\n"
-      "static void ref_call_post(int64_t k, int64_t rc, int64_t v, int64_t w, int64_t out[4]) {\n"
-      "  int64_t res = rc;\n"
-      "  if (k == 5) res = rc > 0 ? 1 : 0;\n"
-      "  /* The count now comes directly from the core, widened before the signed error check. */\n"
-      "  if (k == 9) res = rc < 0 ? -1 : legacy_chk(8, rc > UINT32_MAX ? UINT32_MAX : rc, 0, 0, 0);\n"
-      "  out[0] = k == 3 ? legacy_chk(7, v, 0, 0, 0) : v;\n"
-      "  out[1] = res;\n"
-      "  out[2] = (k == 3 || k == 6) ? -16 : k == 8 ? -1 : res;\n"
-      "  out[3] = k == 9 || rc != 0 ? 0 : w == 2 ? -1 : w;\n"
-      "}\n"
-      "static int chk_call_pre(int64_t k, int64_t env, int64_t live, int64_t ol, int64_t arg) {\n"
-      "  int64_t io[3] = {-7, -7, -7}, db = -7, w = -7;\n"
-      "  int64_t n = live ? ol : -2;\n"
-      "  int64_t got = adm_jni_s_call_pre(k, env, n, arg, io);\n"
-      "  int64_t want = ref_call_pre(k, env, n >= 0, n, arg, &db, &w);\n"
-      "  /* Wave 13V: io[1] is the call plan: a DB pin (0) or shell pin (128), plus the DB-name copy (2) for destroy-db\n"
-      "     alone; io[2] supplies the scalar argument until the result map replaces it. */\n"
-      "  int64_t plan = k < 0 || k > 10 || db != 0 ? 0 : 128;\n"
-      "  if (k == 0) plan |= 2;\n"
-      "  int64_t value = want ? -7 : k == 10 ? arg : arg != 0;\n"
-      "  if (got == want && io[0] == w && io[1] == plan && io[2] == value) return 0;\n"
-      "  fprintf(stderr, \"CALL PRE k=%lld env=%lld live=%lld ol=%lld arg=%lld \"\n"
-      "          \"got=%lld,%lld,%lld want=%lld,%lld,%lld\\n\",\n"
-      "          (long long)k, (long long)env, (long long)live, (long long)ol, (long long)arg, (long long)got,\n"
-      "          (long long)io[0], (long long)io[1], (long long)want, (long long)w, (long long)plan);\n"
-      "  return 1;\n"
-      "}\n"
-      "static int chk_call_post(int64_t k, int64_t rc, int64_t v, int64_t w) {\n"
-      "  int64_t io[3] = {w, -7, -7}, want[4] = {0, 0, 0, 0};\n"
-      "  int64_t got = adm_jni_s_call_post(k, rc, v, io);\n"
-      "  ref_call_post(k, rc, v, w, want);\n"
-      "  if (got == want[3] && io[0] == want[0] && io[1] == want[1] && io[2] == want[2]) return 0;\n"
-      "  fprintf(stderr, \"CALL POST k=%lld rc=%lld v=%lld w=%lld \"\n"
-      "          \"got=%lld,%lld,%lld,%lld want=%lld,%lld,%lld,%lld\\n\",\n"
-      "          (long long)k, (long long)rc, (long long)v, (long long)w, (long long)got, (long long)io[0],\n"
-      "          (long long)io[1], (long long)io[2], (long long)want[3], (long long)want[0], (long long)want[1],\n"
-      "          (long long)want[2]);\n"
-      "  return 1;\n"
-      "}\n"))
+(define-trap skew-trap-1 "UNALIGNED WIPE TRAP off=1\nUNIT FAIL 254 line 0\n" 254)
+(define-trap skew-trap-2 "UNALIGNED WIPE TRAP off=2\nUNIT FAIL 254 line 0\n" 254)
+(define-trap skew-trap-3 "UNALIGNED WIPE TRAP off=3\nUNIT FAIL 254 line 0\n" 254)
+(define-trap skew-trap-4 "UNALIGNED WIPE TRAP off=4\nUNIT FAIL 254 line 0\n" 254)
+(define-trap skew-trap-5 "UNALIGNED WIPE TRAP off=5\nUNIT FAIL 254 line 0\n" 254)
+(define-trap skew-trap-6 "UNALIGNED WIPE TRAP off=6\nUNIT FAIL 254 line 0\n" 254)
+(define-trap skew-trap-7 "UNALIGNED WIPE TRAP off=7\nUNIT FAIL 254 line 0\n" 254)
 
-  ;; Unit test C source part 6: Wave 12N adm_jni_s_call_pre / adm_jni_s_call_post exhaustive grid + 200k-case
-  ;; randomized differential against the legacy oracles, plus fail-closed edges and exact maps.
-  (def- unit-c-part6 () -> str
-    (cat
-      (unit-c-part6-ref)
-      "static int test_scalar_call(void) {\n"
-      "  int64_t args[3] = {2, 0, 0};\n"
-      "  CHK(adm_jni_s_call_post(6, 0, INT64_MIN, args) == -1 && args[0] == INT64_MIN, 223);\n"
-      "  args[0] = 1;\n"
-      "  CHK(adm_jni_s_call_post(2, 0, INT32_MIN, args) == 1 && args[0] == INT32_MIN, 224);\n"
-      "  args[0] = 2;\n"
-      "  CHK(!adm_jni_s_call_post(9, 0, 77, args) && args[1] == 0 && args[2] == 0, 225);\n"
-      "  CHK(!adm_jni_s_call_post(9, -5, 3, args) && args[1] == -1 && args[2] == -1, 226);\n"
-      "  CHK(!adm_jni_s_call_post(9, 7, 0, args) && args[1] == 7 && args[2] == 7, 227);\n"
-      "  CHK(!adm_jni_s_call_post(9, INT32_MAX + 1LL, 0, args) && args[1] == INT32_MAX, 228);\n"
-      "  CHK(!adm_jni_s_call_post(9, UINT32_MAX, 0, args) && args[2] == INT32_MAX, 229);\n"
-      "  CHK(adm_jni_s_call_pre(4, 1, 0, 255, args) == 0 && args[2] == 1, 220);\n"
-      "  CHK(adm_jni_s_call_pre(7, 1, 0, 0, args) == 0 && args[2] == 0, 221);\n"
-      "  CHK(adm_jni_s_call_pre(10, 1, 0, 2, args) == 0 && args[2] == 2, 222);\n"
-      "  static const int64_t ov[6] = {INT64_MIN, -1, 0, 1, 2, INT64_MAX};\n"
-      "  static const int64_t av[7] = {INT32_MIN, -1, 0, 1, 2, 3, INT32_MAX};\n"
-      "  static const int64_t rv[6] = {-17, -16, -1, 0, 1, 2};\n"
-      "  static const int64_t vv[9] = {INT64_MIN, -1, 0, 7, INT32_MAX, (int64_t)INT32_MAX + 1, (int64_t)UINT32_MAX,\n"
-      "                                0x100000005LL, INT64_MAX};\n"
-      "  for (int64_t k = -2; k <= 12; k++) {\n"
-      "    for (int e = 0; e < 3; e++)\n"
-      "      for (int o = 0; o < 6; o++)\n"
-      "        for (int a = 0; a < 7; a++) CHK(chk_call_pre(k, e > 0, e > 1, ov[o], av[a]) == 0, 150);\n"
-      "    for (int r = 0; r < 6 && k >= 0 && k <= 10; r++)\n"
-      "      for (int v = 0; v < 9; v++)\n"
-      "        for (int64_t w = 0; w <= 2; w++) CHK(chk_call_post(k, rv[r], vv[v], w) == 0, 151);\n"
-      "  }\n"
-      "  for (int i = 0; i < 200000; i++) {\n"
-      "    uint64_t r = (uint64_t)rnd_val();\n"
-      "    int64_t k = (int64_t)(r % 11u), env = (int64_t)((r >> 8) & 1u), live = env & (int64_t)((r >> 9) & 1u);\n"
-      "    int64_t ol = rnd_val(), arg = rnd_val(), rc = rnd_val(), v = rnd_val(), w = (int64_t)((r >> 10) % 3u);\n"
-      "    CHK(chk_call_pre(k, env, live, ol, arg) == 0 && chk_call_pre(k, env, live, ol, arg & 3) == 0, 152);\n"
-      "    CHK(chk_call_post(k, rc, v, w) == 0 && chk_call_post(k, rc & 1, v, w) == 0, 153);\n"
-      "  }\n"
-      "  /* Fail-closed edges: NULL io, bad kinds, and exact value/result maps. */\n"
-      "  int64_t io[3] = {9, 9, 9};\n"
-      "  CHK(adm_jni_s_call_pre(1, 1, 1, 0, NULL) == -1 && adm_jni_s_call_post(1, 0, 0, NULL) == 0, 154);\n"
-      "  CHK(adm_jni_s_call_pre(11, 1, 1, 0, io) == -1 && io[0] == 0 && io[1] == 0, 155);\n"
-      "  CHK(adm_jni_s_call_pre(-1, 1, 1, 0, io) == -1 && io[0] == 0 && io[1] == 0, 155);\n"
-      "  CHK(adm_jni_s_call_pre(0, 1, 0, 0, io) == 0 && io[0] == 0 && io[1] == 130, 157);\n"
-      "  io[0] = 2;\n"
-      "  CHK(adm_jni_s_call_post(11, 0, 5, io) == 0 && io[0] == 2 && io[1] == -1 && io[2] == -1, 156);\n"
-      "  CHK(adm_jni_s_call_post(-1, 0, 5, io) == 0 && io[0] == 2 && io[1] == -1 && io[2] == -1, 156);\n"
-      "  CHK(adm_jni_s_call_pre(10, 0, -2, 2, io) == 0 && io[0] == 0 && io[1] == 0, 157);\n"
-      "  CHK(adm_jni_s_call_pre(6, 1, 1, 0, io) == 0 && io[0] == 2 && io[1] == 0, 157);\n"
-      "  CHK(adm_jni_s_call_pre(2, 1, 5, 0, io) == 0 && io[0] == 1 && io[1] == 128, 157);\n"
-      "  CHK(adm_jni_s_call_post(3, 0, -1, io) == 1 && io[0] == INT64_MAX && io[1] == 0 && io[2] == -16, 158);\n"
-      "  CHK(adm_jni_s_call_post(9, UINT32_MAX, 0, io) == 0 && io[1] == INT32_MAX, 158);\n"
-      "  CHK(adm_jni_s_call_post(9, -1, 3, io) == 0 && io[1] == -1, 158);\n"
-      "  CHK(adm_jni_s_call_post(5, -1, 0, io) == 0 && io[1] == 0 && io[2] == 0, 158);\n"
-      "  io[0] = 2;\n"
-      "  CHK(adm_jni_s_call_post(8, -17, 4, io) == 0 && io[1] == -17 && io[2] == -1, 159);\n"
-      "  io[0] = 3;\n"
-      "  CHK(adm_jni_s_call_post(1, 0, 0, io) == 0 && io[0] == 0 && io[1] == 0, 159);\n"
-      "  return 0;\n"
-      "}\n"))
+;; Restore attribution for a fault during the next skew test call.
+(def- arm-skew ((case int)) -> any !ffi
+  (let ((handler
+          (cond
+            ((= case 1) (ffi-callback skew-trap-1 ((sig i32)) -> void))
+            ((= case 2) (ffi-callback skew-trap-2 ((sig i32)) -> void))
+            ((= case 3) (ffi-callback skew-trap-3 ((sig i32)) -> void))
+            ((= case 4) (ffi-callback skew-trap-4 ((sig i32)) -> void))
+            ((= case 5) (ffi-callback skew-trap-5 ((sig i32)) -> void))
+            ((= case 6) (ffi-callback skew-trap-6 ((sig i32)) -> void))
+            (t (ffi-callback skew-trap-7 ((sig i32)) -> void))
+            )))
+    (c-signal 4 handler)
+    (c-signal 5 handler)))
 
-  ;; Assemble the C translation unit in dependency order.
-  (def unit-driver-src ((emit-hdr str) (emit-hdr2 str)) -> str
-    (cat (unit-c-part1 emit-hdr emit-hdr2) (unit-c-part3) (unit-c-part4)
-         (unit-bytes-post) (unit-c-part5)
-         (unit-c-part7-utf8) (unit-c-part7-slot) (unit-c-part7-edges)
-         (unit-c-part7-exhaust) (unit-c-part7-null) (unit-c-part8-jstr)
-         (unit-cleanup) (unit-c-part2))))
+;; Byte offsets for AdmOpenOptsV2.
+(def- admopenoptsv2-struct-size-offset () -> i64 0)
+(def- admopenoptsv2-abi-version-offset () -> i64 4)
+(def- admopenoptsv2-require-writable-offset () -> i64 8)
+(def- admopenoptsv2-mmap-override-offset () -> i64 12)
+(def- admopenoptsv2-open-verify-offset () -> i64 32)
+(def- admopenoptsv2-seg-format-override-offset () -> i64 36)
+(def- admopenoptsv2-open-defs-mv-offset () -> i64 16)
+(def- admopenoptsv2-open-defs-mv-len-offset () -> i64 24)
+
+;; Byte offsets for AdmSealKeyConfig.
+(def- admsealkeyconfig-db-id-offset () -> i64 0)
+(def- admsealkeyconfig-db-id-len-offset () -> i64 8)
+(def- admsealkeyconfig-dek-atrest-offset () -> i64 16)
+(def- admsealkeyconfig-dek-atrest-len-offset () -> i64 24)
+(def- admsealkeyconfig-group-id-offset () -> i64 32)
+(def- admsealkeyconfig-dek-sync-offset () -> i64 40)
+(def- admsealkeyconfig-dek-sync-len-offset () -> i64 48)
+(def- admsealkeyconfig-min-generation-offset () -> i64 56)
+
+;; Byte offsets for the key-copy frame.
+(def- sealkeys-cfg-offset () -> i64 96)
+(def- sealkeys-did-offset () -> i64 0)
+(def- sealkeys-ar-offset () -> i64 32)
+(def- sealkeys-sy-offset () -> i64 64)
+
+;; Byte offsets for reference shell records.
+(def- refshell-used-offset () -> i64 0)
+(def- refshell-gen-offset () -> i64 16)
+(def- refshell-in-flight-offset () -> i64 24)
+(def- refshell-open-dbs-offset () -> i64 28)
+(def- refshell-ptr-offset () -> i64 8)
+
+;; Byte offsets for reference DB records.
+(def- refdb-used-offset () -> i64 0)
+(def- refdb-gen-offset () -> i64 16)
+(def- refdb-closing-offset () -> i64 8)
+(def- refdb-lost-offset () -> i64 12)
+(def- refdb-from-offset () -> i64 64)
+(def- refdb-to-offset () -> i64 72)
+(def- refdb-s-idx-offset () -> i64 32)
+(def- refdb-s-gen-offset () -> i64 24)
+(def- refdb-ptr-offset () -> i64 40)
+(def- refdb-owner-offset () -> i64 56)
+(def- refdb-resp-offset () -> i64 48)
+(def- refdb-busy-offset () -> i64 4)
+
+;; Byte offsets for the reference table.
+(def- reftab-gen-offset () -> i64 5632)
+(def- reftab-db-offset () -> i64 512)
+(def- reftab-sh-offset () -> i64 0)
+
+(def- reftab-last-owner-offset () -> i64 5640)
+
+;; Offsets of the shell and database slots the model's current op touched, or -1 for none.
+(def- reftab-touched-shell-offset () -> i64 5648)
+
+(def- reftab-touched-db-offset () -> i64 5656)
+
+;; Byte offsets for compiled shell records.
+(def- leafshell-handle-offset () -> i64 16)
+(def- leafshell-ptr-offset () -> i64 0)
+(def- leafshell-in-flight-offset () -> i64 8)
+(def- leafshell-open-dbs-offset () -> i64 12)
+
+;; Byte offsets for compiled DB records.
+(def- leafdb-handle-offset () -> i64 48)
+(def- leafdb-ptr-offset () -> i64 0)
+(def- leafdb-resp-offset () -> i64 8)
+(def- leafdb-owner-offset () -> i64 16)
+(def- leafdb-busy-offset () -> i64 56)
+(def- leafdb-lost-offset () -> i64 57)
+(def- leafdb-shell-offset () -> i64 24)
+(def- leafdb-from-offset () -> i64 32)
+(def- leafdb-to-offset () -> i64 40)
+
+;; Byte offsets for the compiled table.
+(def- leaftab-gen-offset () -> i64 4480)
+(def- leaftab-last-owner-offset () -> i64 4488)
+(def- leaftab-sh-offset () -> i64 0)
+(def- leaftab-db-offset () -> i64 384)
+
+;; Run a fixnum range without leaving the caller's check scope.
+(defmacro for-index (range &rest body)
+  `(visit-range ,(cadr range) ,(car (cddr range)) 1
+     (lambda ((,(car range) i64)) ,@body)))
+
+;; Expand literal fixtures into the same exact-width stores as the ABI.
+(def- emit-fixture-stores (write dst stride values off)
+  (if (null values) nil
+    (cons (list write dst off (car values))
+          (emit-fixture-stores write dst stride (cdr values) (+ off stride)))))
+
+(defmacro init-bytes (dst &rest values) `(progn ,@(emit-fixture-stores 'ffi-write-u8 dst 1 values 0)))
+(defmacro init-words (dst &rest values) `(progn ,@(emit-fixture-stores 'ffi-write-i64 dst 8 values 0)))
+(defmacro init-uwords (dst &rest values) `(progn ,@(emit-fixture-stores 'ffi-write-u64 dst 8 values 0)))
+(defmacro init-ptrs (dst &rest values) `(progn ,@(emit-fixture-stores 'ffi-write-ptr dst 8 values 0)))
+
+;; Store an unsigned 32-bit word as the signed value with the same 32 bits.
+(def- write-u32 ((p int) (off i64) (word i64)) -> any !ffi
+  (ffi-write-i32 p off (fx- (fxxor word 2147483648) 2147483648)))
+
+;; Advance the xorshift64 generator stored at p. Callers read its bits back in halves, which stay fixnums.
+(def- xorshift! ((p int)) -> any !ffi
+  (let* ((lo0 (ffi-read-u32 p 0))
+         (hi0 (ffi-read-u32 p 4))
+         (lo1 (fxxor lo0 (fxand (fxshl lo0 13) 4294967295)))
+         (hi1 (fxxor hi0 (fxand (fxxor (fxshl hi0 13) (fxshr lo0 19)) 4294967295)))
+         (lo2 (fxxor lo1 (fxxor (fxshr lo1 7) (fxand (fxshl hi1 25) 4294967295))))
+         (hi2 (fxxor hi1 (fxshr hi1 7))))
+    (write-u32 p 0 (fxxor lo2 (fxand (fxshl lo2 17) 4294967295)))
+    (write-u32 p 4 (fxxor hi2 (fxand (fxxor (fxshl hi2 17) (fxshr lo2 15)) 4294967295)))))
+
+;; Model the argument rules before they moved into the call and seal plans.
+(def- legacy-chk ((mode int) (a int) (b int) (c int) (d int)) -> int
+  (let ((u60 1152921504606846975))
+    (cond
+      ((= mode 1)
+       (cond ((= c 0) (if (not (= b 0)) 0 -19))
+             ((and (= a 0) (not (= b 0))) 0)
+             ((= a 32) 1)
+             (t -19)))
+      ((= mode 2) (if (or (< a 0) (> a u60) (< b 0) (> b u60)) -1 0))
+      ((= mode 3) (if (or (< a 0) (> a 2) (and (not (= d 0)) (or (< b 0) (> b 2) (< c 0) (> c 2)))) -1 0))
+      ((= mode 6) (if (or (and (not (= a 0)) (not (= a 1))) (< b 0) (< c 0)) -1 0))
+      ((= mode 7) (if (u64> (u64+ a 0) 9223372036854775807) 9223372036854775807 a))
+      ((= mode 8) (if (> (u64-and a 4294967295) 2147483647) 2147483647 (u64-and a 4294967295)))
+      ((= mode 10) (if (or (= a 1) (= a 2)) 0 -1))
+      (t -1))))
+
+;; Check strict UTF-8 and bridge identifiers at encoding and length boundaries.
+(def- test-utf8-bridge ((state int)) -> int (!io !ffi)
+  (with-buffers ((ov2 2) (v2 2) (v3 3) (ov3 3) (sur1 3) (sur2 3) (v4 4) (hi4 4) (ov4 4) (id64 65))
+    (catch-return
+      (check (= (valid-utf8-no-nul (+ state 152) 0) 1) 12 39)
+      (check (= (valid-utf8-no-nul (+ state 153) 5) 1) 13 40)
+      (check (= (valid-utf8-no-nul (+ state 159) 3) 0) 14 41)
+      (init-bytes ov2 192 128)
+      (init-bytes v2 194 128)
+      (init-bytes v3 224 160 128)
+      (init-bytes ov3 224 159 191)
+      (init-bytes sur1 237 160 128)
+      (init-bytes sur2 237 191 191)
+      (init-bytes v4 244 143 191 191)
+      (init-bytes hi4 244 144 128 128)
+      (init-bytes ov4 240 143 191 191)
+      (check (and (= (valid-utf8-no-nul ov2 2) 0) (= (valid-utf8-no-nul v2 2) 1) (= (valid-utf8-no-nul v2 1) 0)) 15 45)
+      (check (and (= (valid-utf8-no-nul v3 3) 1) (= (valid-utf8-no-nul ov3 3) 0) (= (valid-utf8-no-nul v3 2) 0)) 16 46)
+      (check (and (= (valid-utf8-no-nul sur1 3) 0) (= (valid-utf8-no-nul sur2 3) 0)) 17 47)
+      (check (and (= (valid-utf8-no-nul v4 4) 1) (= (valid-utf8-no-nul hi4 4) 0) (= (valid-utf8-no-nul ov4 4) 0)) 18 48)
+      (check (and (= (valid-utf8-no-nul v4 3) 0) (= (valid-utf8-no-nul v4 -1) 0)) 19 49)
+      (ffi-memset id64 120 65)
+      (check (and (= (valid-bridge-ident id64 64 0) 1) (= (valid-bridge-ident id64 65 0) 0)) 20 52)
+      (check (= (valid-bridge-ident (+ state 152) 0 0) 0) 21 53)
+      (check (and (= (valid-bridge-ident (+ state 163) 5 0) 0) (= (valid-bridge-ident (+ state 163) 5 1) 1)) 22 54)
+      (check (and (= (valid-bridge-ident (+ state 169) 4 1) 0) (= (valid-bridge-ident (+ state 174) 3 1) 0)) 23 55)
+      0)))
+
+;; Reference bytes plan.
+(def- ref-bytes-plan ((k int) (plan int)) -> int !ffi
+  (catch-return (if (or (< k 0) (> k 9)) (return-val -1) nil)
+    (let* ((fl (vec 513 513 512 513 537 585 518 551 643 907))
+           (oom (vec -11 -14 -11 -14 -11 -11 -11 -11 -11 -11))
+           (ovs (vec -2 -2 -2 -2 -11 -11 -11 -11 -2 -2)))
+      (ffi-write-i64 plan 0 (at fl (small-index k)))
+      (ffi-write-i64 plan 8 (at oom (small-index k)))
+      (ffi-write-i64 plan 16 (at ovs (small-index k)))
+      0)))
+
+;; Check shell plans.
+(def- test-shell-plans () -> int (!io !ffi)
+  (with-buffers ((u 40) (k-2 160) (io 40) (want 24) (w 16) (l3 24) (l2 24))
+    (catch-return
+      (for-index (k 0 10)
+        (let ((pr (bytes-pre k 3 0 0 0 io)))
+          (ref-bytes-plan k want)
+          (if (or (not (= pr 0)) (not (region-equal? io want 24)))
+            (print-err
+              (cat "PLAN kind="
+                   (str k)
+                   " got="
+                   (str (ffi-read-i64 io 0))
+                   ","
+                   (str (ffi-read-i64 io 8))
+                   ","
+                   (str (ffi-read-i64 io 16))))
+            nil)
+          (check (and (= pr 0) (region-equal? io want 24)) 85 79)))
+      (check (= (bytes-pre -1 3 0 0 0 io) -1) 86 81)
+      (check (= (bytes-pre 10 3 0 0 0 io) -1) 86 82)
+      (check (= (bytes-pre 0 3 0 0 0 0) -1) 87 83)
+      (check (and (= (bytes-pre 1 1 255 0 0 io) 0) (= (ffi-read-i64 io 32) 1)) 218 84)
+      (check (and (= (bytes-pre 4 1 -7 0 0 io) 0) (= (ffi-read-i64 io 32) -7)) 219 85)
+      (let* ((ub u)
+             (us 40))
+        (init-words w 9 9)
+        (ffi-memset u 165 40)
+        (check (and (= (open-pre ub us 2 3 1 2 1 2 w) 0) (= (ffi-read-i64 w 0) 3) (= (ffi-read-i64 w 8) 1154)) 88 90)
+        (check (and (= (ffi-read-u32 u (admopenoptsv2-struct-size-offset)) 40)
+                    (= (ffi-read-u32 u (admopenoptsv2-abi-version-offset)) 2)) 89 91)
+        (check (and (= (ffi-read-i32 u (admopenoptsv2-require-writable-offset)) 1)
+                    (= (ffi-read-i32 u (admopenoptsv2-mmap-override-offset)) 2)
+                    (= (ffi-read-i32 u (admopenoptsv2-open-verify-offset)) 1)
+                    (= (ffi-read-i32 u (admopenoptsv2-seg-format-override-offset)) 2)) 90 92)
+        (check (and (= (ffi-read-ptr u (admopenoptsv2-open-defs-mv-offset)) 0)
+                    (= (ffi-read-u64 u (admopenoptsv2-open-defs-mv-len-offset)) 0)) 91 93)
+        (check (and (= (open-pre ub us 1 0 255 0 0 0 w) 0) (= (ffi-read-i32 u (admopenoptsv2-require-writable-offset)) 1)) 92 95)
+        (check (and (= (open-pre ub us 3 3 0 0 0 0 w) 0) (= (ffi-read-i32 u (admopenoptsv2-require-writable-offset)) 0)) 93 96)
+        (check (and (= (ffi-read-i32 u (admopenoptsv2-mmap-override-offset)) 0)
+                    (= (ffi-read-i32 u (admopenoptsv2-open-verify-offset)) 0)
+                    (= (ffi-read-i32 u (admopenoptsv2-seg-format-override-offset)) 0)) 93 97)
+        (ffi-write-i64 w 0 9)
+        (check (and (= (open-pre ub 39 1 3 1 0 0 0 w) -1) (= (ffi-read-i64 w 0) 0)) 113 100)
+        (ffi-memset k-2 0 160)
+        (let ((kw k-2))
+          (init-words l3 32 32 32)
+          (init-words l2 32 32 0)
+          (check (and (= (seal-plan kw 160 l3 7 9) 3)
+                      (= (ffi-read-ptr (+ k-2 (sealkeys-cfg-offset)) (admsealkeyconfig-db-id-offset)) (+ k-2 (sealkeys-did-offset)))
+                      (= (ffi-read-u64 (+ k-2 (sealkeys-cfg-offset)) (admsealkeyconfig-db-id-len-offset)) 32)) 105 106)
+          (check (and (= (ffi-read-ptr (+ k-2 (sealkeys-cfg-offset)) (admsealkeyconfig-dek-atrest-offset))
+                        (+ k-2 (sealkeys-ar-offset)))
+                      (= (ffi-read-u64 (+ k-2 (sealkeys-cfg-offset)) (admsealkeyconfig-dek-atrest-len-offset)) 32)
+                      (= (ffi-read-u64 (+ k-2 (sealkeys-cfg-offset)) (admsealkeyconfig-group-id-offset)) 7)) 106 107)
+          (check (and (= (ffi-read-ptr (+ k-2 (sealkeys-cfg-offset)) (admsealkeyconfig-dek-sync-offset))
+                        (+ k-2 (sealkeys-sy-offset)))
+                      (= (ffi-read-u64 (+ k-2 (sealkeys-cfg-offset)) (admsealkeyconfig-dek-sync-len-offset)) 32)
+                      (= (ffi-read-u64 (+ k-2 (sealkeys-cfg-offset)) (admsealkeyconfig-min-generation-offset)) 9)) 107 108)
+          (check (and (= (seal-plan kw 160 l2 0 0) 2)
+                      (= (ffi-read-ptr (+ k-2 (sealkeys-cfg-offset)) (admsealkeyconfig-dek-sync-offset)) 0)
+                      (= (ffi-read-u64 (+ k-2 (sealkeys-cfg-offset)) (admsealkeyconfig-dek-sync-len-offset)) 0)) 108 109)
+          (check (and (= (seal-plan kw 159 l3 0 0) -1) (= (seal-plan 0 160 l3 0 0) -1)) 109 110)
+          (check (= (seal-plan kw 160 l3 1152921504606846976 0) -1) 110 111)
+          (check (and (= (seal-plan kw 160 l3 0 -1) -1) (= (seal-plan kw 160 l3 -1 0) -1)) 111 112)
+          0)))))
+
+;; Reference bytes pre.
+(def- ref-bytes-pre ((kind int) (out-len int) (role int) (x int) (y int) (plan int) (w int)) -> int !ffi
+  (catch-return (ffi-write-i64 w 0 0)
+    (if (not (= (ref-bytes-plan kind plan) 0)) (return-val -1) nil)
+    (if (< out-len 0) (return-val -1) nil)
+    (let ((n (if (not (= (u64-and (ffi-read-i64 plan 0) 4) 0)) 3 1)))
+      (ffi-write-i64 w
+        0
+        (cond
+          ((>= out-len n) n)
+          ((> out-len 0) 1)
+          (t 0)))
+      (if (and (< out-len n) (or (= n 3) (not (= (u64-and (ffi-read-i64 plan 0) 8) 0)))) (return-val -1) nil)
+      (if (and (not (= (u64-and (ffi-read-i64 plan 0) 128) 0)) (< x 0)) (return-val -1) nil)
+      (if (= (u64-and (ffi-read-i64 plan 0) 32) 0) 0 (legacy-chk 6 role x y 0)))))
+
+;; The legacy open precheck treats rescue (verify 3) like a normal verify mode.
+(def- ref-open-pre ((mode int) (out-len int) (mm int) (ver int) (fmt int) (w int)) -> int !ffi
+  (catch-return (ffi-write-i64 w 0 0)
+    (if (or (< out-len 0) (< mode 1) (> mode 3)) (return-val -1) nil)
+    (ffi-write-i64 w
+      0
+      (cond
+        ((>= out-len 3) 3)
+        ((and (= mode 3) (> out-len 0)) 1)
+        (t 0)))
+    (if (and (not (= mode 1)) (< out-len 3)) (return-val -1) nil)
+    (legacy-chk 3 mm (if (= ver 3) 0 ver) fmt 1)))
+
+;; Draw a full-width word one time in four and otherwise one of the 16 boundary values after the seeds.
+(def- rnd-val ((state int)) -> int !ffi
+  (xorshift! state)
+  (let ((low (ffi-read-u32 state 0)))
+    (if (fx= (fxand low 3) 0)
+      (- (u64->i64 (u64-shr (ffi-read-u64 state 0) 2)) 2305843009213693952)
+      (ffi-read-i64 state (fx+ 24 (fx* 8 (fxand (fxshr low 2) 15)))))))
+
+;; Print a byte preamble mismatch.
+(def- bytes-pre-mismatch ((k int) (ol int) (ro int) (x int) (y int) (got int) (want int) (gw int) (rw int)) -> bool !io
+  (print-err
+    (cat "BYTES PRE k=" (str k) " ol=" (str ol) " ro=" (str ro) " x=" (str x) " y=" (str y)
+         " got=" (str got) "," (str gw) " want=" (str want) "," (str rw)))
+  nil)
+
+;; Compare the compiled and reference bytes pre results. io is the leaf's 40-byte plan and model holds 32 bytes.
+(def- bytes-pre-ok? ((io int) (model int) (k int) (ol int) (ro int) (x int) (y int)) -> bool (!io !ffi)
+  (init-words io -7 -7 -7 -7 -7)
+  (init-words model -7 -7 -7 -7)
+  (let* ((rw (+ model 24))
+         (got (bytes-pre k ol ro x y io))
+         (want (ref-bytes-pre k ol ro x y model rw))
+         (arg (if (= k 1) (if (not (= ro 0)) 1 0) ro)))
+    (if (and (= got want)
+             (= (ffi-read-i64 io 24) (ffi-read-i64 rw 0))
+             (or (< k 0) (> k 9) (and (region-equal? io model 24) (= (ffi-read-i64 io 32) arg))))
+      t
+      (bytes-pre-mismatch k ol ro x y got want (ffi-read-i64 io 24) (ffi-read-i64 rw 0)))))
+
+;; Write the options the open plan must produce for valid inputs.
+(def- ref-open-opts ((ru int) (wr int) (mm int) (ve int) (fm int)) -> any !ffi
+  (ffi-memset ru 0 40)
+  (ffi-write-i32 ru 0 40)
+  (ffi-write-i32 ru 4 2)
+  (ffi-write-i32 ru 8 (if (not (= wr 0)) 1 0))
+  (ffi-write-i32 ru 12 mm)
+  (ffi-write-ptr ru 16 0)
+  (ffi-write-i32 ru 32 ve)
+  (ffi-write-i32 ru 36 fm))
+
+;; Print an open preamble mismatch.
+(def- open-pre-mismatch ((m int) (ol int) (mm int) (ve int) (fm int) (got int) (want int) (gw int) (rw int) (same bool))
+    -> bool !io
+  (print-err
+    (cat "OPEN PRE m=" (str m) " ol=" (str ol) " mm=" (str mm) " ve=" (str ve) " fm=" (str fm)
+         " got=" (str got) "," (str gw) " want=" (str want) "," (str rw) " same=" (if same "1" "0")))
+  nil)
+
+;; Print an open plan mismatch.
+(def- open-plan-mismatch ((m int) (got int) (want int)) -> bool !io
+  (print-err (cat "OPEN PLAN m=" (str m) " got=" (str got) " want=" (str want)))
+  nil)
+
+;; Compare the compiled and reference open pre results. The leaf owns u and w. model holds 48 bytes.
+(def- open-pre-ok? ((u int) (w int) (model int) (m int) (ol int) (mm int) (ve int) (fm int)) -> bool (!io !ffi)
+  (init-words w -7 -7)
+  (ffi-write-i64 model 40 -7)
+  (ffi-memset u 165 40)
+  (ffi-memset model 165 40)
+  (let* ((wr (u64-and ol 5))
+         (rw (+ model 40))
+         (got (open-pre u 40 m ol wr mm ve fm w))
+         (want (ref-open-pre m ol mm ve fm rw)))
+    (if (= want 0) (ref-open-opts model wr mm ve fm) nil)
+    (let* ((same (region-equal? u model 40))
+           (plan
+             (cond
+               ((not (= want 0)) -7)
+               ((= m 3) 1410)
+               (t 1154)))
+           (agrees (and (= got want) (= (ffi-read-i64 w 0) (ffi-read-i64 rw 0)) same)))
+      (cond
+        ((and agrees (= (ffi-read-i64 w 8) plan)) t)
+        (agrees (open-plan-mismatch m (ffi-read-i64 w 8) plan))
+        (t (open-pre-mismatch m ol mm ve fm got want (ffi-read-i64 w 0) (ffi-read-i64 rw 0) same))))))
+
+;; Check both preambles over every combination of kind, output width and boundary words.
+(def- shell-pre-grid ((io int) (u int) (w int) (model int) (sm (vec int)) (i i64)) -> i64 (!io !ffi)
+  (let* ((n (len sm)) (n2 (fx* n n)) (n3 (fx* n2 n)) (per-kind (fx* n3 6)))
+    (if (fx= i (fx* 14 per-kind))
+      0
+      (let ((k (fx- (fx/ i per-kind) 2))
+            (ol (fx- (fxmod (fx/ i n3) 6) 1))
+            (a (at sm (fxmod (fx/ i n2) n)))
+            (b (at sm (fxmod (fx/ i n) n)))
+            (c (at sm (fxmod i n))))
+        (cond ((not (bytes-pre-ok? io model k ol a b c)) (unit-fail 120 198))
+              ((not (open-pre-ok? u w model (fx- k 1) ol a b c)) (unit-fail 121 199))
+              (t (shell-pre-grid io u w model sm (fx+ i 1))))))))
+
+;; Check both preambles on seeded random words, both raw and folded into the valid kinds and modes.
+(def- shell-pre-random ((state int) (io int) (u int) (w int) (model int) (i i64)) -> i64 (!io !ffi)
+  (if (fx= i 200000)
+    0
+    (let* ((k (rnd-val state))
+           (ol (rnd-val state))
+           (a (rnd-val state))
+           (b (rnd-val state))
+           (c (rnd-val state))
+           (mode (+ (u64-and k 3) 1)))
+      (cond
+        ((not (and (bytes-pre-ok? io model k ol a b c)
+                   (bytes-pre-ok? io model (u64->i64 (u64-rem (u64+ k 0) 10)) ol a b c)))
+         (unit-fail 122 204))
+        ((not (and (open-pre-ok? u w model k ol a b c) (open-pre-ok? u w model mode ol a b c)))
+         (unit-fail 123 205))
+        ((not (open-pre-ok? u w model mode ol (u64-and a 3) (u64-and b 3) (u64-and c 3))) (unit-fail 123 206))
+        (t (shell-pre-random state io u w model (fx+ i 1)))))))
+
+;; Check shell pre.
+(def- test-shell-pre ((state int)) -> int (!io !ffi)
+  (with-buffers ((model 48) (opts 40) (u 40) (p 40) (io 40) (w 16))
+    (catch-return
+      (ffi-memset p 0 40)
+      (let ((o opts))
+        (check (and (= (bytes-pre 2 -2 0 0 0 p) -1) (= (ffi-read-i64 p 24) 0)) 211 185)
+        (check (and (= (bytes-pre 0 0 0 0 0 p) 0) (= (ffi-read-i64 p 24) 0)) 212 186)
+        (check (and (= (bytes-pre 6 0 0 0 0 p) -1) (= (ffi-read-i64 p 24) 0)) 213 187)
+        (check (and (= (open-pre o 40 1 -2 0 0 0 0 p) -1) (= (ffi-read-i64 p 0) 0)) 214 188)
+        (check (and (= (open-pre o 40 1 2 0 0 0 0 p) 0) (= (ffi-read-i64 p 0) 0)) 215 189)
+        (check (and (= (open-pre o 40 3 0 0 0 0 0 p) -1) (= (ffi-read-i64 p 0) 0)) 216 190)
+        (check (and (= (open-pre o 40 2 2 0 0 0 0 p) -1) (= (ffi-read-i64 p 0) 0)) 217 191)
+        (require-pass
+          (shell-pre-grid io u w model (vec -9223372036854775808 -1 0 1 2 3 4 9223372036854775807) 0))
+        (require-pass (shell-pre-random state io u w model 0))
+          (init-words io 9 9 9 9 9)
+          (init-words w 9 9)
+          (let ((ub u))
+            (check (= (bytes-pre 0 3 0 0 0 0) -1) 206 212)
+            (check (= (open-pre ub 40 1 3 1 0 0 0 0) -1) 206 213)
+            (check (and (= (bytes-pre 10 3 0 0 0 io) -1) (= (ffi-read-i64 io 0) 9) (= (ffi-read-i64 io 24) 0)) 207 214)
+            (check (and (= (bytes-pre -1 3 0 0 0 io) -1) (= (ffi-read-i64 io 24) 0)) 207 215)
+            (check (and (= (bytes-pre 0 0 0 0 0 io) 0) (= (ffi-read-i64 io 0) 513) (= (ffi-read-i64 io 8) -11)) 208 216)
+            (check (and (= (ffi-read-i64 io 16) -2) (= (ffi-read-i64 io 24) 0)) 208 217)
+            (check (and (= (bytes-pre 4 0 0 0 0 io) -1) (= (ffi-read-i64 io 24) 0)) 118 218)
+            (check (and (= (bytes-pre 5 1 0 0 0 io) 0) (= (ffi-read-i64 io 0) 585) (= (ffi-read-i64 io 24) 1)) 119 219)
+            (check (and (= (bytes-pre 6 2 0 -1 -1 io) -1) (= (ffi-read-i64 io 24) 1)) 128 220)
+            (check (and (= (bytes-pre 6 3 0 -1 -1 io) 0) (= (ffi-read-i64 io 24) 3)) 128 221)
+            (check (and (= (bytes-pre 7 3 2 0 0 io) -1) (= (ffi-read-i64 io 24) 3) (= (ffi-read-i64 io 0) 551)) 129 222)
+            (check (and (= (bytes-pre 7 3 -1 0 0 io) -1) (= (bytes-pre 7 3 1 0 -1 io) -1)) 129 223)
+            (check (and (= (bytes-pre 7 3 1 9223372036854775807 9223372036854775807 io) 0) (= (ffi-read-i64 io 24) 3)) 129 224)
+            (check (and (= (bytes-pre 8 0 7 0 -1 io) 0)
+                        (= (ffi-read-i64 io 0) 643)
+                        (= (ffi-read-i64 io 8) -11)
+                        (= (ffi-read-i64 io 16) -2)) 136 226)
+            (check (and (= (ffi-read-i64 io 24) 0) (= (bytes-pre 8 0 7 -1 0 io) -1) (= (ffi-read-i64 io 24) 0)) 136 227)
+            (check (and (= (bytes-pre 9 0 0 0 0 io) -1) (= (ffi-read-i64 io 24) 0)) 137 228)
+            (check (and (= (bytes-pre 9 0 0 -1 0 io) -1) (= (ffi-read-i64 io 24) 0)) 137 229)
+            (check (and (= (bytes-pre 9 1 -5 9223372036854775807 -9 io) 0) (= (ffi-read-i64 io 0) 907) (= (ffi-read-i64 io 24) 1)) 137 230)
+            (check (and (= (open-pre ub 40 0 3 1 0 0 0 w) -1) (= (ffi-read-i64 w 0) 0)) 130 231)
+            (check (and (= (open-pre ub 40 4 3 1 0 0 0 w) -1) (= (ffi-read-i64 w 0) 0)) 130 232)
+            (check (and (= (open-pre ub 40 1 0 1 0 0 0 w) 0) (= (ffi-read-i64 w 0) 0)) 131 233)
+            (check (and (= (open-pre ub 40 1 0 1 3 0 0 w) -1) (= (ffi-read-i64 w 0) 0)) 131 234)
+            (check (and (= (open-pre ub 40 2 2 1 0 0 0 w) -1) (= (ffi-read-i64 w 0) 0)) 132 235)
+            (check (and (= (open-pre ub 40 3 2 1 0 0 0 w) -1) (= (ffi-read-i64 w 0) 1)) 133 236)
+            (check (and (= (open-pre ub 40 2 3 1 2 2 2 w) 0) (= (ffi-read-i64 w 0) 3)) 134 237)
+            (check (and (= (open-pre ub 40 2 3 1 2 2 3 w) -1) (= (ffi-read-i64 w 0) 3)) 135 238)
+            (check (= (open-pre ub 40 2 3 1 2 -1 0 w) -1) 135 239)
+            (check (and (= (open-pre ub 40 2 3 0 0 3 0 w) 0)
+                        (= (ffi-read-i32 ub (admopenoptsv2-open-verify-offset)) 3)) 134 241)
+            (check (and (= (open-pre ub 40 2 3 0 0 4 0 w) -1) (= (ffi-read-i64 w 0) 3)) 135 242)
+            (check (= (open-pre ub 40 3 3 1 -1 0 0 w) -1) 135 240)
+            0)))))
+
+;; Check one bytes-post result and its five plan words at p.
+(def- post-ok ((p int) (byte int) (k int) (ran int) (rc int) (n int) (buf int)) -> bool !ffi
+  (init-words p 0 0 0 0 0)
+  (if (not (= (bytes-pre k 3 0 0 0 p) 0))
+    nil
+    (let* ((oom (if (or (= k 1) (= k 3)) -14 -11))
+           (big (if (and (>= k 4) (<= k 7)) -11 -2))
+           (want (cond ((not (= rc 0)) rc)
+                       ((or (< n 0) (> n 4194304)) big)
+                       ((and (> n 0) (= buf 0)) oom)
+                       (t 0)))
+           (got (bytes-post rc ran n (if (not (= buf 0)) byte 0) p)))
+      (and (= got want)
+           (= (ffi-read-i64 p 0) (if (and (not (= ran 0)) (= k 5)) 4194304 0))
+           (= (ffi-read-i64 p 8) oom)
+           (= (ffi-read-i64 p 16) big)
+           (= (ffi-read-i64 p 24) (if (or (= k 6) (= k 7)) 3 1))
+           (= (ffi-read-i64 p 32) 0)))))
+
+;; Check bytes post. The named cases use a guarded plan and the grid uses an exact heap block.
+(def- test-bytes-post () -> int (!io !ffi)
+  (with-buffers ((nv 80) (rv 80) (byte 1) (exact 40) (guarded 48))
+    (catch-return
+      (ffi-write-i64 guarded 40 -73)
+      (check (= (bytes-post 0 1 0 0 0) -1) 190 260)
+      (check (post-ok guarded byte 0 0 -16 0 0) 191 261)
+      (check (post-ok guarded byte 0 1 1 0 1) 192 262)
+      (check (post-ok guarded byte 0 1 0 4194305 0) 193 263)
+      (check (post-ok guarded byte 0 1 0 4194304 1) 194 264)
+      (check (post-ok guarded byte 0 1 0 -1 1) 195 265)
+      (check (post-ok guarded byte 0 1 0 0 0) 196 266)
+      (check (post-ok guarded byte 1 1 0 1 0) 197 267)
+      (check (post-ok guarded byte 1 1 0 1 1) 198 268)
+      (check (post-ok guarded byte 5 0 -1 0 1) 199 269)
+      (check (post-ok guarded byte 5 1 -16 9 1) 200 270)
+      (check (post-ok guarded byte 5 1 0 0 1) 201 271)
+      (check (post-ok guarded byte 4 1 0 9 1) 202 272)
+      (check (post-ok guarded byte 5 1 0 4194305 1) 203 273)
+      (check (post-ok guarded byte 1 1 -1 4194305 1) 204 274)
+      (check (= (ffi-read-i64 guarded 40) -73) 205 275)
+      (init-words nv -9223372036854775808 -1 0 1 2 4194303 4194304 4194305 2147483647 9223372036854775807)
+      (init-words rv -9223372036854775808 -19 -16 -14 -11 -2 -1 0 1 9223372036854775807)
+      (for-index (k 0 10)
+        (for-index (f 0 4)
+          (for-index (i 0 100)
+            (check (post-ok exact byte k (fxand f 1) (ffi-read-i64 rv (fx* (fx/ i 10) 8))
+                            (ffi-read-i64 nv (fx* (fxmod i 10) 8)) (fxshr f 1)) 205 280))))
+      0)))
+
+;; Reference call pre.
+(def- ref-call-pre ((k int) (env int) (live int) (ol int) (arg int) (db int) (w int)) -> int !ffi
+  (catch-return
+    (let ((has-out (if (and (not (= live 0)) (>= ol 1)) 1 0)))
+      (ffi-write-i64 db 0 (if (and (>= k 6) (<= k 10)) 1 0))
+      (ffi-write-i64 w 0 0)
+      (cond
+        ((= k 0) (if (and (not (= env 0)) (not (= live 0))) 0 -1))
+        ((or (= k 1) (= k 7)) 0)
+        ((= k 2) (ffi-write-i64 w 0 (if (not (= has-out 0)) 1 0)) (if (not (= has-out 0)) 0 -1))
+        ((or (= k 3) (= k 8)) (ffi-write-i64 w 0 (if (not (= has-out 0)) 2 0)) (if (not (= has-out 0)) 0 -1))
+        ((or (= k 4) (= k 5) (= k 9)) (if (and (not (= env 0)) (= live 0)) -1 0))
+        ((= k 6) (ffi-write-i64 w 0 (if (and (not (= env 0)) (not (= has-out 0))) 2 0)) (if (not (= env 0)) 0 -1))
+        ((= k 10) (if (or (and (not (= env 0)) (= live 0)) (not (= (legacy-chk 10 arg 0 0 0) 0))) -1 0))
+        (t (ffi-write-i64 db 0 0) -1)))))
+
+;; Reference call post. Write the value, result and failed-write result, and return the output width.
+(def- ref-call-post ((k int) (rc int) (v int) (w int) (out int)) -> int !ffi
+  (let ((res (cond ((= k 5) (if (> rc 0) 1 0))
+                   ((= k 9) (if (< rc 0) -1 (legacy-chk 8 (if (> rc 4294967295) 4294967295 rc) 0 0 0)))
+                   (t rc))))
+    (init-words out
+      (if (= k 3) (legacy-chk 7 v 0 0 0) v)
+      res
+      (cond ((or (= k 3) (= k 6)) -16) ((= k 8) -1) (t res)))
+    (cond ((or (= k 9) (not (= rc 0))) 0) ((= w 2) -1) (t w))))
+
+;; Print a scalar call plan mismatch.
+(def- call-pre-mismatch ((k int) (env int) (live int) (ol int) (arg int) (io int) (got int) (want int) (w int) (plan int))
+    -> bool (!io !ffi)
+  (print-err
+    (cat "CALL PRE k=" (str k) " env=" (str env) " live=" (str live) " ol=" (str ol) " arg=" (str arg)
+         " got=" (str got) "," (str (ffi-read-i64 io 0)) "," (str (ffi-read-i64 io 8))
+         " want=" (str want) "," (str w) "," (str plan)))
+  nil)
+
+;; Compare the compiled and reference call pre results. io is the leaf's 24-byte plan and model holds 16 bytes.
+(def- call-pre-ok? ((io int) (model int) (k int) (env int) (live int) (ol int) (arg int)) -> bool (!io !ffi)
+  (init-words io -7 -7 -7)
+  (init-words model -7 -7)
+  (let* ((n (if (not (= live 0)) ol -2))
+         (w (+ model 8))
+         (got (call-pre k env n arg io))
+         (want (ref-call-pre k env (if (>= n 0) 1 0) n arg model w))
+         (pin (if (or (< k 0) (> k 10) (not (= (ffi-read-i64 model 0) 0))) 0 128))
+         (plan (if (= k 0) (+ pin 2) pin))
+         (value (cond ((not (= want 0)) -7) ((= k 10) arg) ((not (= arg 0)) 1) (t 0))))
+    (if (and (= got want)
+             (= (ffi-read-i64 io 0) (ffi-read-i64 w 0))
+             (= (ffi-read-i64 io 8) plan)
+             (= (ffi-read-i64 io 16) value))
+      t
+      (call-pre-mismatch k env live ol arg io got want (ffi-read-i64 w 0) plan))))
+
+;; Print a scalar result mismatch.
+(def- call-post-mismatch ((k int) (rc int) (v int) (w int) (io int) (model int) (got int) (want int)) -> bool (!io !ffi)
+  (print-err
+    (cat "CALL POST k=" (str k) " rc=" (str rc) " v=" (str v) " w=" (str w)
+         " got=" (str got) "," (str (ffi-read-i64 io 0)) "," (str (ffi-read-i64 io 8)) "," (str (ffi-read-i64 io 16))
+         " want=" (str want) "," (str (ffi-read-i64 model 0)) "," (str (ffi-read-i64 model 8)) ","
+         (str (ffi-read-i64 model 16))))
+  nil)
+
+;; Compare the compiled and reference call post results. io is the leaf's 24-byte plan and model holds 24 bytes.
+(def- call-post-ok? ((io int) (model int) (k int) (rc int) (v int) (w int)) -> bool (!io !ffi)
+  (init-words io w -7 -7)
+  (let ((got (call-post k rc v io))
+        (want (ref-call-post k rc v w model)))
+    (if (and (= got want) (region-equal? io model 24))
+      t
+      (call-post-mismatch k rc v w io model got want))))
+
+;; Check one call kind over every environment, output width and argument boundary.
+(def- call-pre-grid ((io int) (model int) (k i64) (ov (vec int)) (av (vec int)) (i i64)) -> i64 (!io !ffi)
+  (cond ((fx= i 126) 0)
+        ((call-pre-ok? io model k (if (fx>= i 42) 1 0) (if (fx>= i 84) 1 0)
+              (at ov (fxmod (fx/ i 7) 6)) (at av (fxmod i 7)))
+         (call-pre-grid io model k ov av (fx+ i 1)))
+        (t (unit-fail 150 376))))
+
+;; Check one call kind over every result, value and output width boundary.
+(def- call-post-grid ((io int) (model int) (k i64) (rv (vec int)) (vv (vec int)) (i i64)) -> i64 (!io !ffi)
+  (cond ((fx= i 162) 0)
+        ((call-post-ok? io model k (at rv (fx/ i 27)) (at vv (fxmod (fx/ i 3) 9)) (fxmod i 3))
+         (call-post-grid io model k rv vv (fx+ i 1)))
+        (t (unit-fail 151 379))))
+
+;; Check the scalar call plans on seeded random words, both raw and folded into likely values.
+(def- call-random ((state int) (io int) (model int) (i i64)) -> i64 (!io !ffi)
+  (if (fx= i 200000)
+    0
+    (let* ((r (u64+ (rnd-val state) 0))
+           (k (u64->i64 (u64-rem r 11)))
+           (env (u64-and (u64-shr r 8) 1))
+           (live (u64-and env (u64-shr r 9)))
+           (ol (rnd-val state))
+           (arg (rnd-val state))
+           (rc (rnd-val state))
+           (v (rnd-val state))
+           (w (u64->i64 (u64-rem (u64-shr r 10) 3))))
+      (cond
+        ((not (and (call-pre-ok? io model k env live ol arg)
+                   (call-pre-ok? io model k env live ol (u64-and arg 3))))
+         (unit-fail 152 385))
+        ((not (and (call-post-ok? io model k rc v w) (call-post-ok? io model k (u64-and rc 1) v w)))
+         (unit-fail 153 386))
+        (t (call-random state io model (fx+ i 1)))))))
+
+;; Check scalar call.
+(def- test-scalar-call ((state int)) -> int (!io !ffi)
+  (with-buffers ((model 24) (args 24) (io 24))
+    (catch-return (init-words args 2 0 0)
+      (check (and (= (call-post 6 0 -9223372036854775808 args) -1) (= (ffi-read-i64 args 0) -9223372036854775808)) 223 356)
+      (ffi-write-i64 args 0 1)
+      (check (and (= (call-post 2 0 -2147483648 args) 1) (= (ffi-read-i64 args 0) -2147483648)) 224 358)
+      (ffi-write-i64 args 0 2)
+      (check (and (= (call-post 9 0 77 args) 0) (= (ffi-read-i64 args 8) 0) (= (ffi-read-i64 args 16) 0)) 225 360)
+      (check (and (= (call-post 9 -5 3 args) 0) (= (ffi-read-i64 args 8) -1) (= (ffi-read-i64 args 16) -1)) 226 361)
+      (check (and (= (call-post 9 7 0 args) 0) (= (ffi-read-i64 args 8) 7) (= (ffi-read-i64 args 16) 7)) 227 362)
+      (check (and (= (call-post 9 2147483648 0 args) 0) (= (ffi-read-i64 args 8) 2147483647)) 228 363)
+      (check (and (= (call-post 9 4294967295 0 args) 0) (= (ffi-read-i64 args 16) 2147483647)) 229 364)
+      (check (and (= (call-pre 4 1 0 255 args) 0) (= (ffi-read-i64 args 16) 1)) 220 365)
+      (check (and (= (call-pre 7 1 0 0 args) 0) (= (ffi-read-i64 args 16) 0)) 221 366)
+      (check (and (= (call-pre 10 1 0 2 args) 0) (= (ffi-read-i64 args 16) 2)) 222 367)
+      (let* ((ov (vec -9223372036854775808 -1 0 1 2 9223372036854775807))
+             (av (vec -2147483648 -1 0 1 2 3 2147483647))
+             (rv (vec -17 -16 -1 0 1 2))
+             (vv (vec -9223372036854775808 -1 0 7 2147483647 2147483648 4294967295 4294967301 9223372036854775807)))
+        (for-index (k -2 13)
+          (require-pass (call-pre-grid io model k ov av 0))
+          (if (and (fx>= k 0) (fx<= k 10)) (require-pass (call-post-grid io model k rv vv 0)) nil))
+        (require-pass (call-random state io model 0))
+        (init-words io 9 9 9)
+        (check (and (= (call-pre 1 1 1 0 0) -1) (= (call-post 1 0 0 0) 0)) 154 390)
+        (check (and (= (call-pre 11 1 1 0 io) -1) (= (ffi-read-i64 io 0) 0) (= (ffi-read-i64 io 8) 0)) 155 391)
+        (check (and (= (call-pre -1 1 1 0 io) -1) (= (ffi-read-i64 io 0) 0) (= (ffi-read-i64 io 8) 0)) 155 392)
+        (check (and (= (call-pre 0 1 0 0 io) 0) (= (ffi-read-i64 io 0) 0) (= (ffi-read-i64 io 8) 130)) 157 393)
+        (ffi-write-i64 io 0 2)
+        (check (and (= (call-post 11 0 5 io) 0)
+                    (= (ffi-read-i64 io 0) 2)
+                    (= (ffi-read-i64 io 8) -1)
+                    (= (ffi-read-i64 io 16) -1)) 156 395)
+        (check (and (= (call-post -1 0 5 io) 0)
+                    (= (ffi-read-i64 io 0) 2)
+                    (= (ffi-read-i64 io 8) -1)
+                    (= (ffi-read-i64 io 16) -1)) 156 396)
+        (check (and (= (call-pre 10 0 -2 2 io) 0) (= (ffi-read-i64 io 0) 0) (= (ffi-read-i64 io 8) 0)) 157 397)
+        (check (and (= (call-pre 6 1 1 0 io) 0) (= (ffi-read-i64 io 0) 2) (= (ffi-read-i64 io 8) 0)) 157 398)
+        (check (and (= (call-pre 2 1 5 0 io) 0) (= (ffi-read-i64 io 0) 1) (= (ffi-read-i64 io 8) 128)) 157 399)
+        (check (and (= (call-post 3 0 -1 io) 1)
+                    (= (ffi-read-i64 io 0) 9223372036854775807)
+                    (= (ffi-read-i64 io 8) 0)
+                    (= (ffi-read-i64 io 16) -16)) 158 400)
+        (check (and (= (call-post 9 4294967295 0 io) 0) (= (ffi-read-i64 io 8) 2147483647)) 158 401)
+        (check (and (= (call-post 9 -1 3 io) 0) (= (ffi-read-i64 io 8) -1)) 158 402)
+        (check (and (= (call-post 5 -1 0 io) 0) (= (ffi-read-i64 io 8) 0) (= (ffi-read-i64 io 16) 0)) 158 403)
+        (ffi-write-i64 io 0 2)
+        (check (and (= (call-post 8 -17 4 io) 0) (= (ffi-read-i64 io 8) -17) (= (ffi-read-i64 io 16) -1)) 159 405)
+        (ffi-write-i64 io 0 3)
+        (check (and (= (call-post 1 0 0 io) 0) (= (ffi-read-i64 io 0) 0) (= (ffi-read-i64 io 8) 0)) 159 407)
+        0))))
+
+;; Copy the first count keys into the frame. The copy at fail-at stands in for a pending JNI exception.
+(def- copy-key-regions ((k int) (src int) (i i64) (count i64) (fail-at i64)) -> i64 !ffi
+  (cond ((fx>= i count) count)
+        ((fx= i fail-at) -1)
+        (t (ffi-memcpy (+ k (fx* i 32)) (ffi-read-ptr src (fx* i 8)) 32)
+           (copy-key-regions k src (fx+ i 1) count fail-at))))
+
+;; Copy the regions selected by the compiled leaf and wipe them on failure.
+(def- mock-copy-keys ((k int) (src int) (ln int) (fail-at i64)) -> int !ffi
+  (ffi-memset k 0 160)
+  (let* ((count (seal-plan k 160 ln 5 6))
+         (copied (if (> count 3) -1 (copy-key-regions k src 0 (small-index count) fail-at))))
+    (if (< copied 0) (ffi-memset k 0 96) nil)
+    copied))
+
+;; Check seal copy.
+(def- test-seal-copy () -> int (!io !ffi)
+  (with-buffers ((k 160) (sd 32) (sa 32) (ss 32) (src 24) (l3 24) (l2 24))
+    (catch-return
+      (ffi-memset sd 17 32)
+      (ffi-memset sa 34 32)
+      (ffi-memset ss 51 32)
+      (init-ptrs src sd sa ss)
+      (init-words l3 32 32 32)
+      (init-words l2 32 32 -1)
+      (check (and (= (mock-copy-keys k src l3 -1) 3)
+                  (region-equal? (ffi-read-ptr (+ k (sealkeys-cfg-offset)) (admsealkeyconfig-db-id-offset)) sd 32)) 146 437)
+      (check (and (region-equal? (ffi-read-ptr (+ k (sealkeys-cfg-offset)) (admsealkeyconfig-dek-atrest-offset)) sa 32)
+                  (region-equal? (ffi-read-ptr (+ k (sealkeys-cfg-offset)) (admsealkeyconfig-dek-sync-offset)) ss 32)) 146 438)
+      (check (and (= (ffi-read-u64 (+ k (sealkeys-cfg-offset)) (admsealkeyconfig-group-id-offset)) 5)
+                  (= (ffi-read-u64 (+ k (sealkeys-cfg-offset)) (admsealkeyconfig-min-generation-offset)) 6)
+                  (= (ffi-read-u64 (+ k (sealkeys-cfg-offset)) (admsealkeyconfig-dek-sync-len-offset)) 32)) 146 439)
+      (check (and (= (mock-copy-keys k src l2 -1) 2)
+                  (region-equal? (ffi-read-ptr (+ k (sealkeys-cfg-offset)) (admsealkeyconfig-dek-atrest-offset)) sa 32)) 147 440)
+      (check (and (= (ffi-read-ptr (+ k (sealkeys-cfg-offset)) (admsealkeyconfig-dek-sync-offset)) 0)
+                  (= (ffi-read-u64 (+ k (sealkeys-cfg-offset)) (admsealkeyconfig-dek-sync-len-offset)) 0)
+                  (= (ffi-read-u8 (+ k (sealkeys-sy-offset)) 0) 0)
+                  (= (ffi-read-u8 (+ k (sealkeys-sy-offset)) 31) 0)) 147 441)
+      (for-index (f 0 3)
+        (check (= (mock-copy-keys k src l3 f) -1) 148 443)
+        (let ((kb k))
+          (for-index (i 0 96)
+            (check (= (ffi-read-u8 kb i) 0) 149 445))))
+      0)))
+
+;; Count the keys the seal plan accepts, or return the first key's error.
+(def- ref-seal-count ((ln int) (i i64) (count i64)) -> int !ffi
+  (if (fx= i 3)
+    count
+    (let* ((n (ffi-read-i64 ln (fx* i 8)))
+           (d (legacy-chk 1 (if (< n 0) 0 n) (if (fx= i 2) 1 0) (if (>= n 0) 1 0) 0)))
+      (if (< d 0) d (ref-seal-count ln (fx+ i 1) (if (> d 0) (fx+ count 1) count))))))
+
+;; Reference seal plan.
+(def- ref-seal-plan ((ln int) (gid int) (mg int)) -> int !ffi
+  (if (= (legacy-chk 2 gid mg 0 0) 0) (ref-seal-count ln 0 0) -1))
+
+;; Check the key pointers, lengths and policy words of an accepted seal plan. Return 0 or the failed check ID.
+(def- seal-config-fault ((k int) (count int) (gid int) (mg int)) -> i64 !ffi
+  (let ((cfg (+ k (sealkeys-cfg-offset))) (synced (= count 3)))
+    (cond
+      ((not (and (= (ffi-read-ptr cfg (admsealkeyconfig-db-id-offset)) (+ k (sealkeys-did-offset)))
+                 (= (ffi-read-ptr cfg (admsealkeyconfig-dek-atrest-offset)) (+ k (sealkeys-ar-offset)))
+                 (= (ffi-read-u64 cfg (admsealkeyconfig-group-id-offset)) (u64+ gid 0))
+                 (= (ffi-read-u64 cfg (admsealkeyconfig-min-generation-offset)) (u64+ mg 0))
+                 (= (ffi-read-u64 cfg (admsealkeyconfig-db-id-len-offset)) 32)
+                 (= (ffi-read-u64 cfg (admsealkeyconfig-dek-atrest-len-offset)) 32)))
+       141)
+      ((not (and (= (ffi-read-ptr cfg (admsealkeyconfig-dek-sync-offset)) (if synced (+ k (sealkeys-sy-offset)) 0))
+                 (= (ffi-read-u64 cfg (admsealkeyconfig-dek-sync-len-offset)) (if synced 32 0))))
+       142)
+      (t 0))))
+
+;; True when n bytes from p still hold the guard value.
+(def- guard-intact? ((p int) (n i64)) -> bool !ffi
+  (or (fx= n 0) (and (= (ffi-read-u8 p (fx- n 1)) 90) (guard-intact? p (fx- n 1)))))
+
+;; Check the seal plan over every triple of key lengths and every pair of policy words. With `guard` bytes of 90 on
+;; each side of k, also check that no call, accepted or refused, writes outside the 160 bytes of AdmJniSealKeys.
+(def- seal-plan-grid ((k int) (guard i64) (ln int) (lv (vec int)) (iv (vec int)) (i i64)) -> i64 (!io !ffi)
+  (if (fx= i 25088)
+    0
+    (let* ((a (fx/ i 49))
+           (b (fxmod i 49))
+           (g (at iv (fxmod b 7)))
+           (m (at iv (fx/ b 7))))
+      (init-words ln (at lv (fxand a 7)) (at lv (fxand (fxshr a 3) 7)) (at lv (fxshr a 6)))
+      (ffi-memset k 165 160)
+      (let* ((got (seal-plan k 160 ln g m))
+             (want (ref-seal-plan ln g m))
+             (fault (if (and (= got want) (>= got 0)) (seal-config-fault k got g m) 0)))
+        (cond
+          ((not (= got want))
+           (print-err
+             (cat "SEAL MISMATCH lens=" (str (ffi-read-i64 ln 0)) "," (str (ffi-read-i64 ln 8)) ","
+                  (str (ffi-read-i64 ln 16)) " got=" (str got) " want=" (str want)))
+           (unit-fail 140 476))
+          ((not (fx= fault 0)) (unit-fail fault 479))
+          ((not (and (guard-intact? (- k guard) guard) (guard-intact? (+ k 160) guard)))
+           (print-err (cat "SEAL GUARD case=" (str i) " got=" (str got)))
+           (unit-fail 139 0))
+          (t (seal-plan-grid k guard ln lv iv (fx+ i 1))))))))
+
+;; Check seal plan. The grid runs on an exact heap block, for Valgrind, and then between guard bytes, so a write just
+;; outside the block fails without Valgrind too.
+(def- test-seal-plan ((state int)) -> int (!io !ffi)
+  (with-buffers ((k 160) (guarded 288) (ln 24) (ok3 24) (bad 24) (neg 24))
+    (catch-return
+      (let ((lv (vec -1 0 1 31 32 33 64 2147483647))
+            (iv (vec -9223372036854775808 -1 0 1 1152921504606846975 1152921504606846976 9223372036854775807)))
+        (require-pass (seal-plan-grid k 0 ln lv iv 0))
+        (ffi-memset guarded 90 288)
+        (require-pass (seal-plan-grid (+ guarded 64) 64 ln lv iv 0)))
+      (init-words ok3 32 32 -1)
+      (init-words bad 31 32 -1)
+      (check (and (= (seal-plan 0 160 ok3 0 0) -1) (= (seal-plan k 159 ok3 0 0) -1)) 143 485)
+      (check (= (seal-plan k 160 0 0 0) -1) 143 486)
+      (for-index (i 0 3)
+        (init-words neg (if (fx= i 1) -2 32) (if (fx= i 2) -2 32) (if (fx= i 0) -2 -1))
+        (let ((r (seal-plan k 160 neg 0 0)))
+          (if (not (= r -1)) (print-err (cat "SEAL NEG case=" (str i) " got=" (str r))) nil)
+          (check (= r -1) 145 491)))
+      (check (and (= (seal-plan k 160 bad -1 0) -1) (= (seal-plan k 160 bad 0 0) -19)) 144 493)
+      (check (= (seal-plan k 160 ok3 0 1152921504606846976) -1) 144 494)
+      (require-pass (test-seal-copy))
+      (test-scalar-call state))))
+
+;; True for a UTF-8 continuation byte.
+(def- continuation? ((byte int)) -> bool
+  (= (u64-and byte 192) 128))
+
+;; Decode one code point at i and continue after it. The per-width rules are independent of the leaf's DFA.
+(def- ref-utf8-at ((s int) (i i64) (n i64)) -> int !ffi
+  (if (fx>= i n)
+    1
+    (let ((b (ffi-read-u8 s i)) (left (fx- n i)))
+      (cond
+        ((= b 0) 0)
+        ((<= b 127) (ref-utf8-at s (fx+ i 1) n))
+        ((and (>= b 194) (<= b 223))
+         (if (and (fx>= left 2) (continuation? (ffi-read-u8 s (fx+ i 1)))) (ref-utf8-at s (fx+ i 2) n) 0))
+        ((and (>= b 224) (<= b 239))
+         (if (and (fx>= left 3)
+                  (continuation? (ffi-read-u8 s (fx+ i 1)))
+                  (continuation? (ffi-read-u8 s (fx+ i 2)))
+                  (not (and (= b 224) (< (ffi-read-u8 s (fx+ i 1)) 160)))
+                  (not (and (= b 237) (>= (ffi-read-u8 s (fx+ i 1)) 160))))
+           (ref-utf8-at s (fx+ i 3) n)
+           0))
+        ((and (>= b 240) (<= b 244))
+         (if (and (fx>= left 4)
+                  (continuation? (ffi-read-u8 s (fx+ i 1)))
+                  (continuation? (ffi-read-u8 s (fx+ i 2)))
+                  (continuation? (ffi-read-u8 s (fx+ i 3)))
+                  (not (and (= b 240) (< (ffi-read-u8 s (fx+ i 1)) 144)))
+                  (not (and (= b 244) (> (ffi-read-u8 s (fx+ i 1)) 143))))
+           (ref-utf8-at s (fx+ i 4) n)
+           0))
+        (t 0)))))
+
+;; Independent per-width UTF-8 decoder used to check the compact validator.
+(def- ref-utf8 ((s int) (n int)) -> int !ffi
+  (if (< n 0) 0 (ref-utf8-at s 0 (small-index n))))
+
+;; Format input byte i, or 00 past the end.
+(def- hex-at ((s int) (i i64) (n int)) -> str !ffi
+  (hex-byte (if (> n i) (ffi-read-u8 s i) 0)))
+
+;; Print the input bytes of a UTF-8 verdict mismatch.
+(def- utf8-mismatch ((s int) (n int) (got int) (want int)) -> bool (!io !ffi)
+  (print-err
+    (cat "UTF8 n=" (str n) " b=" (hex-at s 0 n) "," (hex-at s 1 n) "," (hex-at s 2 n) "," (hex-at s 3 n)
+         " got=" (str got) " want=" (str want)))
+  nil)
+
+;; Compare the compiled UTF-8 verdict with the reference decoder.
+(def- utf8-ok? ((s int) (n i64)) -> bool (!io !ffi)
+  (let ((got (valid-utf8-no-nul s n)) (want (ref-utf8 s n)))
+    (if (= got want) t (utf8-mismatch s n got want))))
+
+;; Check every two-byte buffer at lengths zero, one and two.
+(def- utf8-pairs ((b int) (v i64)) -> i64 (!io !ffi)
+  (if (fx= v 65536)
+    0
+    (progn
+      (ffi-write-u8 b 0 (fxand v 255))
+      (ffi-write-u8 b 1 (fxshr v 8))
+      (if (and (utf8-ok? b 0) (utf8-ok? b 1) (utf8-ok? b 2)) (utf8-pairs b (fx+ v 1)) (unit-fail 160 547)))))
+
+;; Check every three-byte input from v up. The caller starts at the first non-ASCII lead byte.
+(def- utf8-triples ((b int) (v i64)) -> i64 (!io !ffi)
+  (if (fx= v 16777216)
+    0
+    (progn
+      (ffi-write-u8 b 0 (fxshr v 16))
+      (ffi-write-u8 b 1 (fxand (fxshr v 8) 255))
+      (ffi-write-u8 b 2 (fxand v 255))
+      (if (utf8-ok? b 3) (utf8-triples b (fx+ v 1)) (unit-fail 161 554)))))
+
+;; Check four-byte leads against every second byte and 12 boundary bytes in the last two positions.
+(def- utf8-quads ((b int) (pick (vec i64)) (v i64)) -> i64 (!io !ffi)
+  (if (fx= v 294912)
+    0
+    (progn
+      (ffi-write-u8 b 0 (fx+ 240 (fxand v 7)))
+      (ffi-write-u8 b 1 (fxand (fxshr v 3) 255))
+      (ffi-write-u8 b 2 (at pick (fxmod (fxshr v 11) 12)))
+      (ffi-write-u8 b 3 (at pick (fx/ v 24576)))
+      (if (utf8-ok? b 4) (utf8-quads b pick (fx+ v 1)) (unit-fail 162 561)))))
+
+;; Fill n bytes from the eight generator bytes at seed, turning those named by flags into continuation bytes.
+(def- fill-utf8 ((b int) (seed int) (flags i64) (k i64) (n i64)) -> any !ffi
+  (if (fx= k n)
+    nil
+    (let ((c (fxand (fxxor (ffi-read-u8 seed (fxand k 7)) (fx* k 157)) 255)))
+      (ffi-write-u8 b k (if (fx= (fxand (fxshr flags k) 1) 0) c (fxxor 128 (fxand c 63))))
+      (fill-utf8 b seed flags (fx+ k 1) n))))
+
+;; Check a million seeded inputs of up to 15 bytes.
+(def- utf8-random ((seed int) (b int) (i i64)) -> i64 (!io !ffi)
+  (if (fx= i 1000000)
+    0
+    (progn
+      (xorshift! seed)
+      (let* ((r (ffi-read-u32 seed 0)) (n (fxand r 15)))
+        (xorshift! seed)
+        (fill-utf8 b seed (fxshr r 8) 0 n)
+        (if (utf8-ok? b n) (utf8-random seed b (fx+ i 1)) (unit-fail 163 570))))))
+
+;; Exhaust short UTF-8 inputs and run the four-byte grid and seeded random cases.
+(def- test-utf8-compact ((state int)) -> int (!io !ffi)
+  (with-buffers ((pair 2) (triple 3) (quad 4) (b 15))
+    (catch-return
+      (require-pass (utf8-pairs pair 0))
+      (require-pass (utf8-triples triple 8388608))
+      (require-pass (utf8-quads quad (vec 0 65 127 128 143 144 159 160 191 192 237 255) 0))
+      (require-pass (utf8-random (+ state 8) b 0))
+      (check (and (= (valid-utf8-no-nul b -1) 0) (= (valid-utf8-no-nul b -9223372036854775808) 0)) 164 572)
+      0)))
+
+;; Reference pack.
+(def- ref-pack ((idx int) (gen int)) -> int
+  (catch-return
+    (u64->i64 (u64-or (u64-shl gen 7) (u64+ (+ idx 1) 0)))))
+
+;; Reference gen.
+(def- ref-gen ((t int)) -> int !ffi
+  (catch-return
+    (let ((g (if (= (ffi-read-i64 t (reftab-gen-offset)) 0) 1 (u64+ (ffi-read-i64 t (reftab-gen-offset)) 0))))
+      (if (u64>= g (u64-shl 1 56)) (return-val 0) nil)
+      (ffi-write-i64 t (reftab-gen-offset) (u64->i64 (u64+ g 1)))
+      g)))
+
+;; Name a slot the model's current op may change.
+(def- touch-slot! ((model int) (db? bool) (i int)) -> any !ffi
+  (ffi-write-i64 model (if db? (reftab-touched-db-offset) (reftab-touched-shell-offset)) i))
+
+;; Find the model slot a live handle names and mark it touched, or return -1.
+(def- ref-find ((model int) (is-db int) (h int)) -> int !ffi
+  (let* ((db? (not (= is-db 0)))
+         (i (- (u64-and h 127) 1))
+         (g (u64-shr (u64+ h 0) 7))
+         (slot (if db? (+ (+ model (reftab-db-offset)) (* i 80)) (+ model (* i 32)))))
+    (if (and (> h 0) (> g 0) (>= i 0) (< i (if db? 64 16))
+             (not (= (ffi-read-i32 slot (if db? (refdb-used-offset) (refshell-used-offset))) 0))
+             (= (ffi-read-u64 slot (if db? (refdb-gen-offset) (refshell-gen-offset))) g))
+      (progn (touch-slot! model db? i) i)
+      -1)))
+
+;; Reference take.
+(def- ref-take ((d int) (io int)) -> int !ffi
+  (catch-return
+    (if (= (ffi-read-i32 d (refdb-lost-offset)) 0)
+      (progn (if (not (= (ffi-read-i32 d (refdb-closing-offset)) 0)) (ffi-memset io 0 24) nil) (return-val 0))
+      nil)
+    (ffi-write-i64 io 0 1)
+    (ffi-write-i64 io 8 (u64->i64 (ffi-read-u64 d (refdb-from-offset))))
+    (ffi-write-i64 io 16 (u64->i64 (ffi-read-u64 d (refdb-to-offset))))
+    (ffi-write-i32 d (refdb-lost-offset) 0)
+    1))
+
+;; Install shell a0 in the model's first free slot.
+(def- ref-install ((model int) (a0 int) (i i64)) -> int !ffi
+  (let ((s (+ model (fx* i 32))))
+    (cond
+      ((fx= i 16) 0)
+      ((not (= (ffi-read-i32 s (refshell-used-offset)) 0)) (ref-install model a0 (fx+ i 1)))
+      (t (let ((g (ref-gen model)))
+           (if (= g 0)
+             0
+             (progn
+               (touch-slot! model nil i)
+               (ffi-memset s 0 32)
+               (ffi-write-i32 s (refshell-used-offset) 1)
+               (ffi-write-i64 s (refshell-ptr-offset) a0)
+               (ffi-write-u64 s (refshell-gen-offset) g)
+               (ref-pack i g))))))))
+
+;; Reference shell.
+(def- ref-shell ((model int) (op int) (a0 int) (io int)) -> int !ffi
+  (let* ((i (if (= op 0) -1 (ref-find model 0 a0)))
+         (s (+ model (* i 32))))
+    (cond
+      ((= op 0) (if (= a0 0) 0 (ref-install model a0 0)))
+      ((< i 0) -1)
+      ((and (= op 4)
+            (or (> (ffi-read-u32 s (refshell-in-flight-offset)) 0) (> (ffi-read-u32 s (refshell-open-dbs-offset)) 0)))
+       -5)
+      ((= op 4)
+       (ffi-write-i64 io 0 (ffi-read-i64 s (refshell-ptr-offset)))
+       (ffi-write-i32 s (refshell-used-offset) 0)
+       0)
+      ((= (ffi-read-u32 s (refshell-in-flight-offset)) 4294967295) -1)
+      (t
+       (ffi-write-i32 s (refshell-in-flight-offset) (i32-word (+ (ffi-read-u32 s (refshell-in-flight-offset)) 1)))
+       (init-words io a0 (ffi-read-i64 s (refshell-ptr-offset)) 0 1)
+       0))))
+
+;; Publish a database in the model's first free slot and move one pin of shell s into its open count.
+(def- ref-publish-slot ((model int) (owner int) (s int) (dbh int) (i i64)) -> int !ffi
+  (let ((d (+ (+ model (reftab-db-offset)) (fx* i 80))) (sh (+ model (* s 32))))
+    (cond
+      ((fx= i 64) 0)
+      ((not (= (ffi-read-i32 d (refdb-used-offset)) 0)) (ref-publish-slot model owner s dbh (fx+ i 1)))
+      (t (let ((g (ref-gen model)))
+           (if (= g 0)
+             0
+             (progn
+               (touch-slot! model t i)
+               (ffi-memset d 0 80)
+               (ffi-write-i32 d (refdb-used-offset) 1)
+               (ffi-write-u64 d (refdb-gen-offset) g)
+               (ffi-write-i32 d (refdb-s-idx-offset) s)
+               (ffi-write-u64 d (refdb-s-gen-offset) (ffi-read-u64 sh (refshell-gen-offset)))
+               (ffi-write-i64 d (refdb-ptr-offset) dbh)
+               (ffi-write-i64 d (refdb-owner-offset) owner)
+               (ffi-write-i32 sh (refshell-in-flight-offset)
+                 (i32-word (- (ffi-read-u32 sh (refshell-in-flight-offset)) 1)))
+               (ffi-write-i32 sh (refshell-open-dbs-offset)
+                 (i32-word (+ (ffi-read-u32 sh (refshell-open-dbs-offset)) 1)))
+               (ref-pack i g))))))))
+
+;; Reference publish. A thread without an owner ID claims the next one until they run out.
+(def- ref-publish ((model int) (owner-initial int) (sh int) (io int)) -> int !ffi
+  (let* ((dbh (ffi-read-i64 io 0))
+         (last (ffi-read-u64 model (reftab-last-owner-offset)))
+         (claims (and (= owner-initial 0) (not (= last 18446744073709551615))))
+         (owner (if claims (u64->i64 (+ last 1)) owner-initial))
+         (s (ref-find model 0 sh)))
+    (if claims (ffi-write-u64 model (reftab-last-owner-offset) (+ last 1)) nil)
+    (ffi-write-i64 io 8 owner)
+    (if (or (= owner 0)
+            (= dbh 0)
+            (< s 0)
+            (= (ffi-read-u32 (+ model (* s 32)) (refshell-in-flight-offset)) 0))
+      0
+      (ref-publish-slot model owner s dbh 0))))
+
+;; Reference unpin.
+(def- ref-unpin ((t int) (p int)) -> int !ffi
+  (catch-return
+    (let ((i (ref-find t (if (= (ffi-read-i64 p 24) 0) 1 0) (ffi-read-i64 p 0))))
+      (if (= (ffi-read-i64 p 8) 0) (return-val 0) nil)
+      (ffi-write-i64 p 8 0)
+      (if (and (>= i 0) (= (ffi-read-i64 p 24) 0))
+        (progn
+          (ffi-write-i64 (+ (+ t (reftab-db-offset)) (* i 80)) (refdb-resp-offset) (ffi-read-i64 p 16))
+          (ffi-write-i32 (+ (+ t (reftab-db-offset)) (* i 80)) (refdb-busy-offset) 0))
+        nil)
+      (if (and (>= i 0)
+               (not (= (ffi-read-i64 p 24) 0))
+               (> (ffi-read-u32 (+ (+ t (reftab-sh-offset)) (* i 32)) (refshell-in-flight-offset)) 0))
+        (ffi-write-i32 (+ (+ t (reftab-sh-offset)) (* i 32)) (refshell-in-flight-offset)
+          (i32-word (- (ffi-read-u32 (+ (+ t (reftab-sh-offset)) (* i 32)) (refshell-in-flight-offset)) 1)))
+        nil)
+      0)))
+
+;; Reference db.
+(def- ref-db ((t int) (op int) (h int) (a1 int) (io int)) -> int !ffi
+  (catch-return
+    (let ((i (ref-find t 1 h)))
+      (if (< i 0) (return-val (if (= op 1) 0 -1)) nil)
+      (let ((d (+ (+ t (reftab-db-offset)) (* i 80))))
+        (if (= op 2)
+          (let* ((a (u64+ (ffi-read-i64 io 0) 0))
+                 (b (u64+ (ffi-read-i64 io 8) 0)))
+            (ffi-write-u64 d (refdb-from-offset)
+              (if (and (not (= (ffi-read-i32 d (refdb-lost-offset)) 0)) (u64< (ffi-read-u64 d (refdb-from-offset)) a))
+                (ffi-read-u64 d (refdb-from-offset))
+                a))
+            (ffi-write-u64 d (refdb-to-offset)
+              (if (and (not (= (ffi-read-i32 d (refdb-lost-offset)) 0)) (u64> (ffi-read-u64 d (refdb-to-offset)) b))
+                (ffi-read-u64 d (refdb-to-offset))
+                b))
+            (ffi-write-i32 d (refdb-lost-offset) 1)
+            (return-val 1))
+          nil)
+        (if (= op 1)
+          (return-val (if (not (= (ffi-read-i32 d (refdb-closing-offset)) 0)) 0 (ffi-read-i64 d (refdb-ptr-offset))))
+          nil)
+        (if (= op 9)
+          (progn
+            (if (= (ffi-read-i32 d (refdb-closing-offset)) 0) (return-val -1) nil)
+            (ffi-write-i32 d (refdb-used-offset) 0)
+            (touch-slot! t nil (ffi-read-u32 d (refdb-s-idx-offset)))
+            (if (and (not
+                       (=
+                         (ffi-read-i32 (+ (+ t (reftab-sh-offset)) (* (ffi-read-u32 d (refdb-s-idx-offset)) 32))
+                           (refshell-used-offset)) 0))
+                     (=
+                       (ffi-read-u64 (+ (+ t (reftab-sh-offset)) (* (ffi-read-u32 d (refdb-s-idx-offset)) 32)) (refshell-gen-offset))
+                       (ffi-read-u64 d (refdb-s-gen-offset))))
+              (ffi-write-i32 (+ (+ t (reftab-sh-offset)) (* (ffi-read-u32 d (refdb-s-idx-offset)) 32)) (refshell-open-dbs-offset)
+                (i32-word
+                  (-
+                    (ffi-read-u32 (+ (+ t (reftab-sh-offset)) (* (ffi-read-u32 d (refdb-s-idx-offset)) 32))
+                      (refshell-open-dbs-offset)) 1)))
+              nil)
+            (return-val (ref-take d io)))
+          nil)
+        (if (not (= (ffi-read-i32 d (refdb-closing-offset)) 0)) (return-val -1) nil)
+        (if (and (not (= op 10)) (not (= (ffi-read-i32 d (refdb-busy-offset)) 0))) (return-val -5) nil)
+        (if (or (= a1 0) (not (= (ffi-read-i64 d (refdb-owner-offset)) a1))) (return-val -1) nil)
+        (if (= op 10) (return-val (ref-take d io)) nil)
+        (if (= op 8)
+          (progn
+            (ffi-write-i64 io 0 (ffi-read-i64 d (refdb-ptr-offset)))
+            (ffi-write-i64 io 8 (ffi-read-i64 d (refdb-resp-offset)))
+            (ffi-write-i32 d (refdb-closing-offset) 1)
+            (return-val 0))
+          nil)
+        (ffi-write-i32 d (refdb-busy-offset) 1)
+        (ffi-write-i64 io 0 h)
+        (ffi-write-i64 io 8 (ffi-read-i64 d (refdb-ptr-offset)))
+        (ffi-write-i64 io 16 (ffi-read-i64 d (refdb-resp-offset)))
+        (ffi-write-i64 io 24 0)
+        0))))
+
+;; Reference op.
+(def- ref-op ((model int) (op int) (a0 int) (a1 int) (io int)) -> int !ffi
+  (touch-slot! model nil -1)
+  (touch-slot! model t -1)
+  (cond
+    ((or (< op 0) (> op 10) (and (= io 0) (> op 1))) (if (= op 3) 0 -1))
+    ((or (= op 0) (= op 4) (= op 5)) (ref-shell model op a0 io))
+    ((= op 3) (ref-publish model a1 a0 io))
+    ((= op 7) (ref-unpin model io))
+    (t (ref-db model op a0 a1 io))))
+
+;; Compare one compiled shell slot with the independent model.
+(def- shell-same? ((a int) (b int) (i i64)) -> bool !ffi
+  (if (= (ffi-read-i32 b (refshell-used-offset)) 0)
+    (= (ffi-read-i64 a (leafshell-handle-offset)) 0)
+    (and (= (ffi-read-i64 a (leafshell-handle-offset)) (ref-pack i (ffi-read-u64 b (refshell-gen-offset))))
+         (= (ffi-read-i64 a (leafshell-ptr-offset)) (ffi-read-i64 b (refshell-ptr-offset)))
+         (= (ffi-read-u32 a (leafshell-in-flight-offset)) (ffi-read-u32 b (refshell-in-flight-offset)))
+         (= (ffi-read-u32 a (leafshell-open-dbs-offset)) (ffi-read-u32 b (refshell-open-dbs-offset))))))
+
+;; Compare one compiled database slot with the independent model. A closing slot has no pointer and leaves its
+;; response undefined.
+(def- db-same? ((a int) (b int) (i i64)) -> bool !ffi
+  (let ((closing (not (= (ffi-read-i32 b (refdb-closing-offset)) 0))))
+    (if (= (ffi-read-i32 b (refdb-used-offset)) 0)
+      (= (ffi-read-i64 a (leafdb-handle-offset)) 0)
+      (and (= (ffi-read-i64 a (leafdb-handle-offset)) (ref-pack i (ffi-read-u64 b (refdb-gen-offset))))
+           (= (ffi-read-i64 a (leafdb-ptr-offset)) (if closing 0 (ffi-read-i64 b (refdb-ptr-offset))))
+           (or closing (= (ffi-read-i64 a (leafdb-resp-offset)) (ffi-read-i64 b (refdb-resp-offset))))
+           (= (ffi-read-i64 a (leafdb-owner-offset)) (ffi-read-i64 b (refdb-owner-offset)))
+           (= (ffi-read-u8 a (leafdb-busy-offset)) (ffi-read-i32 b (refdb-busy-offset)))
+           (= (ffi-read-u8 a (leafdb-lost-offset)) (ffi-read-i32 b (refdb-lost-offset)))
+           (= (ffi-read-i64 a (leafdb-shell-offset))
+              (ref-pack (ffi-read-u32 b (refdb-s-idx-offset)) (ffi-read-u64 b (refdb-s-gen-offset))))
+           (or (= (ffi-read-i32 b (refdb-lost-offset)) 0)
+               (and (= (ffi-read-i64 a (leafdb-from-offset)) (ffi-read-i64 b (refdb-from-offset)))
+                    (= (ffi-read-i64 a (leafdb-to-offset)) (ffi-read-i64 b (refdb-to-offset)))))))))
+
+;; Compare the slots the model touched field by field and save them. The leaf's other slots must keep the bytes
+;; they had when they last agreed. Both tables and the saved copy start zeroed.
+(def- tab-same? ((table int) (seen int) (model int)) -> bool !ffi
+  (let* ((s (ffi-read-i64 model (reftab-touched-shell-offset)))
+         (d (ffi-read-i64 model (reftab-touched-db-offset)))
+         (s-off (fx* s 24))
+         (d-off (fx+ (leaftab-db-offset) (fx* d 64))))
+    (if (and (= (ffi-read-i64 table (leaftab-gen-offset)) (ffi-read-i64 model (reftab-gen-offset)))
+             (= (ffi-read-u64 table (leaftab-last-owner-offset)) (ffi-read-u64 model (reftab-last-owner-offset)))
+             (or (fx< s 0) (shell-same? (+ table s-off) (+ model (fx* s 32)) s))
+             (or (fx< d 0) (db-same? (+ table d-off) (+ (+ model (reftab-db-offset)) (fx* d 80)) d)))
+      (progn
+        (if (fx< s 0) nil (ffi-memcpy (+ seen s-off) (+ table s-off) 24))
+        (if (fx< d 0) nil (ffi-memcpy (+ seen d-off) (+ table d-off) 64))
+        (region-equal? table seen (leaftab-gen-offset)))
+      nil)))
+
+;; Adapt installs to the reference model by reading the handle written to the 8-byte cell h.
+(def- slot-into ((table int) (op int) (a0 int) (a1 int) (io int) (h int)) -> int !ffi
+  (if (= op 0)
+    (progn
+      (ffi-write-i64 h 0 0)
+      (slot-raw table op a0 a1 h)
+      (ffi-read-i64 h 0))
+    (slot-raw table op a0 a1 io)))
+
+;; Run one slot op for the scripted tests. Only an install needs its own handle cell.
+(def- slot-for-model ((table int) (op int) (a0 int) (a1 int) (io int)) -> int !ffi
+  (if (= op 0)
+    (with-buffers ((h 8)) (slot-into table op a0 a1 io h))
+    (slot-raw table op a0 a1 io)))
+
+;; Follow up to eight six-bit picks of r to a taken model slot and return its handle, or zero.
+(def- pick-live ((model int) (db? bool) (r i64) (k i64)) -> int !ffi
+  (if (fx= k 8)
+    0
+    (let* ((i (fxand r (if db? 63 15)))
+           (slot (if db? (+ (+ model (reftab-db-offset)) (fx* i 80)) (+ model (fx* i 32)))))
+      (if (= (ffi-read-i32 slot (if db? (refdb-used-offset) (refshell-used-offset))) 0)
+        (pick-live model db? (fxshr r 6) (fx+ k 1))
+        (ref-pack i (ffi-read-u64 slot (if db? (refdb-gen-offset) (refshell-gen-offset))))))))
+
+;; Fill the leaf's and the model's four IO words alike, with zeros where q's three-bit groups are zero.
+(def- walk-io-words ((seed int) (sa int) (sb int) (q i64) (top i64) (k i64)) -> any !ffi
+  (if (fx= k 4)
+    nil
+    (let ((zero (fx= (fxand (fxshr q (fx* 9 k)) 7) 0)))
+      (if zero nil (xorshift! seed))
+      (let ((word (if zero 0 (u64->i64 (u64-shr (ffi-read-u64 seed 0) top)))))
+        (ffi-write-i64 sb (fx* k 8) word)
+        (ffi-write-i64 sa (fx* k 8) word)
+        (walk-io-words seed sa sb q top (fx+ k 1))))))
+
+;; Add one to a tally word when hit.
+(def- tally! ((counts int) (row i64) (op int) (hit bool)) -> any !ffi
+  (let ((off (fx+ (fx* row 88) (fx* (small-index op) 8))))
+    (if hit (ffi-write-i64 counts off (+ (ffi-read-i64 counts off) 1)) nil)))
+
+;; Count each op's successes, busy refusals and other refusals so the walk can prove it reached them.
+(def- walk-tally ((counts int) (op int) (got int)) -> any !ffi
+  (if (or (< op 0) (> op 10))
+    nil
+    (let ((zero-miss (or (= op 0) (= op 1) (= op 3))))
+      (tally! counts 0 op (if zero-miss (> got 0) (>= got 0)))
+      (tally! counts 1 op (= got -5))
+      (tally! counts 2 op (= got (if zero-miss 0 -1))))))
+
+;; Flip one bit of a when the selector bits are zero.
+(def- walk-flip ((a int) (skip i64) (bit i64)) -> int
+  (if (fx= skip 0) (u64->i64 (u64-xor a (u64->i64 (u64-shl 1 bit)))) a))
+
+;; Print a slot walk mismatch and leave the test.
+(def- walk-mismatch ((i i64) (op int) (got int) (want int) (same bool)) -> int !io
+  (print-err
+    (cat "SLOT MISMATCH i=" (str i) " op=" (str op) " got=" (str got) " want=" (str want) " same=" (if same "1" "0")))
+  (return-val (unit-fail 170 840)))
+
+;; Run one op on the leaf and the model and compare results, IO words, pins and tables.
+(def- walk-op ((table int) (model int) (frames int) (op int) (a0 int) (a1 int) (ia int) (ib int) (i i64)) -> int
+    (!io !ffi)
+  (let* ((got (slot-into table op a0 a1 ia (ffi-read-ptr frames 40)))
+         (want (ref-op model op a0 a1 ib))
+         (same (and (tab-same? table (ffi-read-ptr frames 48) model)
+                    (region-equal? (ffi-read-ptr frames 0) (ffi-read-ptr frames 8) 32)
+                    (region-equal? (ffi-read-ptr frames 16) (ffi-read-ptr frames 24) 192))))
+    (if (and (= got want) same)
+      got
+      (walk-mismatch i op got want same))))
+
+;; Draw one op with its arguments and IO frame from two random words, run it and count the outcome.
+;; r5 holds the first word above its low five bits, q the low 60 bits of the second and top its high four.
+(def- walk-step ((state int) (table int) (model int) (frames int) (mix (vec i64)) (i i64)) -> any (!io !ffi)
+  (let* ((seed (+ state 8))
+         (_ (xorshift! seed))
+         (r-low (ffi-read-u32 seed 0))
+         (r5 (fxxor (fxshl (ffi-read-u32 seed 4) 27) (fxshr r-low 5)))
+         (_ (xorshift! seed))
+         (top (fxshr (ffi-read-u32 seed 4) 28))
+         (q (fxxor (fxshl (fxand (ffi-read-u32 seed 4) 268435455) 32) (ffi-read-u32 seed 0)))
+         (sa (ffi-read-ptr frames 0)) (sb (ffi-read-ptr frames 8))
+         (pa (ffi-read-ptr frames 16)) (pb (ffi-read-ptr frames 24))
+         (drawn (if (fx= (fxand r5 63) 0)
+                  (fx- (fxand (fxshr r5 6) 15) 2)
+                  (at mix (fxand r-low 31))))
+         (pin (fx* (fxmod (fxshr r5 11) 6) 32))
+         (db? (or (fx< drawn 0) (fx= drawn 1) (fx= drawn 2) (fx= drawn 6) (fx>= drawn 8)))
+         (pin? (and (fx>= drawn 5) (fx<= drawn 7)))
+         (live (if (fx= drawn 3) (pick-live model nil q 0) 0))
+         (p0 (cond ((fx= drawn 0) (fx+ 65536 i))
+                   ((fx= drawn 3) (fxmod (fxshr r5 15) 5))
+                   ((or db? (fx= drawn 4) (fx= drawn 5)) (pick-live model db? q 0))
+                   (t 0)))
+         (p1 (cond ((fx= drawn 3)
+                    (if (and (not (= (ffi-read-i64 pb (fx+ pin 8)) 0)) (not (= (ffi-read-i64 pb (fx+ pin 24)) 0)))
+                      (ffi-read-i64 pb pin)
+                      live))
+                   ((and db? (not (= p0 0)))
+                    (ffi-read-i64 (+ (+ model (reftab-db-offset)) (* (- (u64-and p0 127) 1) 80)) (refdb-owner-offset)))
+                   (t 0))))
+    (walk-io-words seed sa sb q top 0)
+    (let* ((f0 (walk-flip p0 (fxand (fxshr r5 19) 15) (fxand (fxshr r5 23) 63)))
+           (f1 (walk-flip p1 (fxand (fxshr r5 29) 15) (fxand (fxshr r5 33) 63)))
+           (a0 (if (fx= (fxand (fxshr r5 39) 31) 0) (rnd-val state) f0))
+           (a1 (if (fx= (fxand (fxshr r5 44) 31) 0) (rnd-val state) f1))
+           (publish? (fx= drawn 3))
+           (op (if (and pin? (not (= (ffi-read-i64 pb (fx+ pin 8)) 0))) 7 drawn))
+           (null-io? (fx= (fxand (fxshr r5 49) 63) 0)))
+      (if (and (fx= op 7) (= (ffi-read-i64 pb (fx+ pin 24)) 0) (not (fx= (fxshr r5 58) 0)))
+        (progn
+          (ffi-write-i64 pb (fx+ pin 16) (fx+ 131072 i))
+          (ffi-write-i64 pa (fx+ pin 16) (fx+ 131072 i)))
+        nil)
+      (walk-tally (ffi-read-ptr frames 32) op
+        (walk-op table model frames op (if publish? a1 a0) (if publish? a0 a1)
+          (cond (null-io? 0) (pin? (+ pa pin)) (t sa)) (cond (null-io? 0) (pin? (+ pb pin)) (t sb)) i)))))
+
+;; Run the seeded walk from step i.
+(def- slot-walk ((state int) (table int) (model int) (frames int) (mix (vec i64)) (i i64)) -> i64 (!io !ffi)
+  (if (fx= i 600000)
+    0
+    (progn
+      (walk-step state table model frames mix i)
+      (slot-walk state table model frames mix (fx+ i 1)))))
+
+;; Compare all slot state, IO words, and results over the seeded 600,000-step walk.
+(def- test-slot-walk ((state int) (table int)) -> int (!io !ffi)
+  (with-buffers ((model 5664) (sa 32) (sb 32) (pa 192) (pb 192) (counts 264) (h 8)
+                 (seen 4496) (frames 56))
+    (catch-return
+      (ffi-memset table 0 4496)
+      (ffi-write-i64 model (reftab-gen-offset) 2147479552)
+      (ffi-write-i64 table (leaftab-gen-offset) 2147479552)
+      (init-ptrs frames sa sb pa pb counts h seen)
+      (slot-walk state table model frames
+        (vec 0 0 1 2 3 3 3 3 3 4 5 5 5 5 5 6 6 6 6 7 7 7 7 8 8 9 9 10 10 2 2 2) 0)
+      (for-index (op 0 11)
+        (let* ((ok (ffi-read-i64 counts (fx* op 8)))
+               (locked (ffi-read-i64 counts (fx+ 88 (fx* op 8))))
+               (bad (ffi-read-i64 counts (fx+ 176 (fx* op 8))))
+               (low (or (< ok 1000) (< bad 100) (and (or (fx= op 4) (fx= op 6) (fx= op 8)) (< locked 100)))))
+          (if low
+            (print-err
+              (cat "SLOT WALK op=" (str op) " ok=" (str ok) " bad=" (str bad) " locked=" (str locked)))
+            nil)
+          (check (not low) 171 850)))
+      0)))
+
+;; Check slot edges.
+(def- test-slot-edges ((table int)) -> int (!io !ffi)
+  (with-buffers ((zero 4496) (io 32))
+    (catch-return
+      (init-words io 9 9 9 9)
+      (ffi-memset table 0 4496)
+      (for-index (op -1 13)
+        (let* ((want (if (or (= op 1) (= op 3)) 0 -1))
+               (s (slot-op table 4495 op 4096 1 io))
+               (n (slot-raw table op 4096 1 0)))
+          (if (or (not (= s want)) (not (= n want)))
+            (print-err (cat "SLOT EDGE op=" (str op) " short=" (str s) " nullio=" (str n)))
+            nil)
+          (check (and (= s want) (= n want) (= (ffi-read-i64 io 0) 9) (= (ffi-read-i64 io 24) 9)) 172 877)))
+      (check (and (= (slot-for-model table -9223372036854775808 1 1 io) -1)
+                  (= (slot-for-model table 9223372036854775807 1 1 io) -1)) 172 879)
+      (check (and (= (slot-for-model table 0 0 0 0) 0) (region-equal? table zero 4496)) 172 880)
+      0)))
+
+;; Fill every shell and DB slot, including counter saturation and owner exhaustion.
+(def- test-slot-capacity ((table int)) -> int (!io !ffi)
+  (with-buffers ((h 8) (io 16) (p 32) (sh 128))
+    (catch-return
+      (init-words io 32768 0)
+      (ffi-memset p 0 32)
+      (ffi-write-i64 h 0 0)
+      (ffi-memset table 0 4496)
+      (ffi-write-i64 h 0 (slot-for-model table 0 28672 0 0))
+      (check (not (= (tab-ok 1 (= (ffi-read-i64 h 0) (u64->i64 (u64-or (u64->i64 (u64-shl 1 7)) 1))) (ffi-read-i64 h 0)) 0)) 173 889)
+      (ffi-write-i64 table (leaftab-gen-offset) 2147483646)
+      (for-index (i 1 16)
+        (ffi-write-i64 sh (* i 8) (slot-for-model table 0 (+ 28672 i) 0 0)))
+      (check (not
+               (=
+                 (tab-ok 2
+                   (and (= (ffi-read-i64 sh 8) (u64->i64 (u64-or (u64->i64 (u64-shl 2147483646 7)) 2)))
+                        (= (ffi-read-i64 sh 16) (u64->i64 (u64-or (u64->i64 (u64-shl 2147483647 7)) 3)))) (ffi-read-i64 sh 8)) 0)) 173 892)
+      (check (not
+               (=
+                 (tab-ok 3
+                   (and (= (ffi-read-i64 sh 24) (u64->i64 (u64-or (u64->i64 (u64-shl 2147483648 7)) 4)))
+                        (= (ffi-read-i64 table (leaftab-gen-offset)) 2147483661)) (ffi-read-i64 sh 24)) 0)) 173 893)
+      (check (not
+               (=
+                 (tab-ok 4
+                   (and (= (slot-for-model table 0 36864 0 0) 0)
+                        (= (ffi-read-i64 table (leaftab-gen-offset)) 2147483661)) (ffi-read-i64 table (leaftab-gen-offset)))
+                 0)) 173 894)
+      (check (not
+               (=
+                 (tab-ok 5
+                   (and (= (slot-for-model table 3 (ffi-read-i64 h 0) 0 io) 0)
+                        (= (ffi-read-i64 io 8) 1)
+                        (= (ffi-read-i64 table (leaftab-gen-offset)) 2147483661)) (ffi-read-i64 io 8)) 0)) 174 896)
+      (for-index (i-2 0 64)
+        (check (and (= (slot-for-model table 5 (ffi-read-i64 h 0) 0 p) 0)
+                    (> (slot-for-model table 3 (ffi-read-i64 h 0) (if (= i-2 0) 1 0) io) 0)) 174 898)
+        (let ((moved
+                (if (and (= (ffi-read-u32 (+ table (leaftab-sh-offset)) (leafshell-in-flight-offset)) 0)
+                         (= (ffi-read-u32 (+ table (leaftab-sh-offset)) (leafshell-open-dbs-offset)) (+ i-2 1)))
+                  1
+                  0)))
+          (check (not (= (tab-ok 6 (and (= (ffi-read-i64 io 8) (+ i-2 1)) (not (= moved 0))) (ffi-read-i64 io 8)) 0)) 174 900)))
+      (check (= (slot-for-model table 5 (ffi-read-i64 h 0) 0 p) 0) 174 902)
+      (let ((full (slot-for-model table 3 (ffi-read-i64 h 0) 7 io)))
+        (check (not
+                 (=
+                   (tab-ok 7
+                     (and (= full 0)
+                          (= (ffi-read-i64 io 8) 7)
+                          (= (ffi-read-i64 table (leaftab-gen-offset)) 2147483725)
+                          (= (ffi-read-u32 (+ table (leaftab-sh-offset)) (leafshell-in-flight-offset)) 1)) full) 0)) 174 904)
+        (check (not (= (tab-ok 8 (= (slot-for-model table 4 (ffi-read-i64 h 0) 0 io) -5) 0) 0)) 174 905)
+        (ffi-write-i64 io 0 32768)
+        (ffi-write-u64 table (leaftab-last-owner-offset) 18446744073709551615)
+        (ffi-write-i64 (+ (+ table (leaftab-db-offset)) 320) (leafdb-handle-offset) 0)
+        (check (not
+                 (=
+                   (tab-ok 9
+                     (and (= (slot-for-model table 3 (ffi-read-i64 h 0) 0 io) 0)
+                          (= (ffi-read-i64 io 8) 0)
+                          (= (ffi-read-u64 table (leaftab-last-owner-offset)) 18446744073709551615)) (ffi-read-i64 io 8)) 0)) 175 910)
+        (check (not
+                 (=
+                   (tab-ok 10
+                     (= (slot-for-model table 3 (ffi-read-i64 h 0) 7 io)
+                       (u64->i64 (u64-or (u64->i64 (u64-shl 2147483725 7)) 6))) (ffi-read-i64 io 8)) 0)) 175 911)
+        (ffi-write-i32 (+ (+ table (leaftab-sh-offset)) 24) (leafshell-in-flight-offset) (i32-word 4294967295))
+        (ffi-write-i64 p 8 0)
+        (check (not
+                 (=
+                   (tab-ok 11
+                     (and (= (slot-for-model table 5 (ffi-read-i64 sh 8) 0 p) -1)
+                          (= (ffi-read-u32 (+ (+ table (leaftab-sh-offset)) 24) (leafshell-in-flight-offset)) 4294967295)
+                          (= (ffi-read-i64 p 8) 0)) 0) 0)) 175 914)
+        0))))
+
+;; Exercise close, loss delivery, and release of the owning shell.
+(def- test-two-phase-close ((table int)) -> int (!io !ffi)
+  (with-buffers ((p 32) (io 16) (rng 16) (out 24))
+    (catch-return
+      (ffi-memset p 0 32)
+      (init-words io 32768 0)
+      (init-words rng 9223372036854775807 -9223372036854775808)
+      (init-words out 5 5 5)
+      (ffi-memset table 0 4496)
+      (let ((s (slot-for-model table 0 28672 0 0)))
+        (check (and (= (slot-for-model table 5 s 0 p) 0)
+                    (= (slot-for-model table 7 0 0 p) 0)
+                    (= (slot-for-model table 5 s 0 p) 0)) 176 924)
+        (let ((h (slot-for-model table 3 s 0 io)))
+          (check (and (> h 0) (= (slot-for-model table 10 h 1 out) 0) (= (ffi-read-i64 out 0) 5)) 176 926)
+          (check (and (= (slot-for-model table 6 h 1 p) 0) (= (ffi-read-i64 p 16) 0)) 176 928)
+          (ffi-write-i64 p 16 36864)
+          (check (and (= (slot-for-model table 7 0 0 p) 0) (= (slot-for-model table 6 h 1 p) 0)) 176 930)
+          (check (not
+                   (=
+                     (tab-ok 24 (and (= (ffi-read-i64 p 16) 36864) (= (slot-for-model table 7 0 0 p) 0)) (ffi-read-i64 p 16))
+                     0)) 176 931)
+          (check (not (= (tab-ok 20 (= (slot-for-model table 9 h 0 out) -1) 0) 0)) 176 932)
+          (check (and (= (slot-for-model table 2 h 0 rng) 1)
+                      (= (slot-for-model table 8 h 2 io) -1)
+                      (= (slot-for-model table 8 h 1 io) 0)) 176 933)
+          (check (not
+                   (=
+                     (tab-ok 21
+                       (and (= (ffi-read-i64 io 0) 32768)
+                            (= (ffi-read-i64 io 8) 36864)
+                            (= (ffi-read-u32 (+ table (leaftab-sh-offset)) (leafshell-open-dbs-offset)) 1)) (ffi-read-i64 io 8)) 0)) 176 934)
+          (ffi-write-i64 p 8 0)
+          (check (= (slot-for-model table 1 h 0 0) 0) 177 936)
+          (check (= (slot-for-model table 6 h 1 p) -1) 177 937)
+          (check (and (= (slot-for-model table 8 h 1 io) -1)
+                      (= (slot-for-model table 10 h 1 out) -1)
+                      (= (ffi-read-i64 out 0) 5)
+                      (= (ffi-read-i64 p 8) 0)) 177 938)
+          (check (= (slot-for-model table 4 s 0 io) -5) 177 939)
+          (ffi-write-i64 rng 0 -9223372036854775808)
+          (ffi-write-i64 rng 8 -1)
+          (check (= (slot-for-model table 2 h 0 rng) 1) 177 942)
+          (let ((e (slot-for-model table 9 h 0 out)))
+            (check (not
+                     (=
+                       (tab-ok 22
+                         (and (= e 1)
+                              (= (ffi-read-i64 out 0) 1)
+                              (= (ffi-read-i64 out 8) 9223372036854775807)
+                              (= (ffi-read-i64 out 16) -1)) e) 0)) 177 944)
+            (check (= (ffi-read-u32 (+ table (leaftab-sh-offset)) (leafshell-open-dbs-offset)) 0) 177 945)
+            (check (and (= (slot-for-model table 9 h 0 out) -1) (= (slot-for-model table 2 h 0 rng) -1)) 178 946)
+            (ffi-write-i64 io 0 32769)
+            (check (= (slot-for-model table 5 s 0 p) 0) 178 949)
+            (let ((h2 (slot-for-model table 3 s 1 io)))
+              (check (and (= (u64-and h2 127) 1) (not (= h2 h)) (= (slot-for-model table 2 h 0 rng) -1)) 178 951)
+              (check (not
+                       (=
+                         (tab-ok 23
+                           (and (= (slot-for-model table 10 h2 1 out) 0)
+                                (= (slot-for-model table 6 h2 1 p) 0)
+                                (= (ffi-read-i64 p 16) 0)) (ffi-read-i64 p 16)) 0)) 178 952)
+              (check (and (= (slot-for-model table 8 h2 1 io) -5)
+                          (= (slot-for-model table 7 0 0 p) 0)
+                          (= (ffi-read-i64 p 8) 0)) 178 953)
+              (check (and (= (slot-for-model table 2 h2 0 rng) 1) (= (slot-for-model table 10 h2 1 out) 1)) 225 955)
+              (check (and (= (ffi-read-i64 out 0) 1) (= (ffi-read-i64 out 8) -9223372036854775808) (= (ffi-read-i64 out 16) -1)) 225 956)
+              (check (and (= (slot-for-model table 10 h2 1 out) 0)
+                          (= (ffi-read-i64 out 0) 1)
+                          (= (ffi-read-i64 out 8) -9223372036854775808)
+                          (= (ffi-read-i64 out 16) -1)) 226 957)
+              (check (and (= (slot-for-model table 8 h2 1 out) 0) (= (ffi-read-i64 out 0) 32769)) 178 958)
+              (check (and (= (slot-for-model table 9 h2 0 out) 0)
+                          (= (ffi-read-i64 out 0) 0)
+                          (= (ffi-read-i64 out 8) 0)
+                          (= (ffi-read-i64 out 16) 0)) 227 959)
+              (check (= (slot-for-model table 4 s 0 io) 0) 178 960)
+              (check (and (= (ffi-read-i64 io 0) 28672) (= (slot-for-model table 4 s 0 io) -1)) 178 961)
+              0)))))))
+
+;; Exercise the final generation and reject attempts to wrap the generation counter.
+(def- test-gen-exhaustion ((table int)) -> int (!io !ffi)
+  (with-buffers ((before 4496) (p 32) (io 16) (rng 16) (out 24))
+    (catch-return
+      (let ((last (- (u64->i64 (u64-shl 1 56)) 1)))
+        (ffi-memset p 0 32)
+        (init-words io 32768 0)
+        (init-words rng 1 2)
+        (init-words out 5 5 5)
+        (ffi-memset table 0 4496)
+        (let ((s (slot-for-model table 0 28672 0 0)))
+          (check (= (slot-for-model table 5 s 0 p) 0) 179 973)
+          (ffi-write-i64 table (leaftab-gen-offset) last)
+          (let ((h (slot-for-model table 3 s 1 io)))
+            (check (not (= (tab-ok 30 (and (= h (u64->i64 (u64-or (u64-shl (u64+ last 0) 7) 1))) (> h 0)) h) 0)) 179 976)
+            (check (and (= (slot-for-model table 8 h 1 io) 0) (= (slot-for-model table 9 h 0 out) 0)) 179 977)
+            (check (= (slot-for-model table 5 s 0 p) 0) 179 978)
+            (ffi-memcpy before table 4496)
+            (ffi-write-i64 io 0 32769)
+            (let ((h2 (slot-for-model table 3 s 1 io)))
+              (check (not (= (tab-ok 31 (and (= h2 0) (region-equal? before table 4496)) h2) 0)) 179 982)
+              (check (and (= (slot-for-model table 2 h 0 rng) -1) (= (slot-for-model table 1 h 0 0) 0)) 179 983)
+              (let ((s2 (slot-for-model table 0 28928 0 0)))
+                (check (not (= (tab-ok 32 (and (= s2 0) (region-equal? before table 4496)) s2) 0)) 179 985)
+                (check (and (= (slot-for-model table 7 0 0 p) 0)
+                            (= (slot-for-model table 4 s 0 io) 0)
+                            (= (ffi-read-i64 io 0) 28672)) 179 987)
+                (check (and (= (slot-for-model table 0 28928 0 0) 0)
+                            (= (slot-for-model table 5 s 0 p) -1)
+                            (= (ffi-read-i64 table (leaftab-gen-offset)) (+ last 1))) 179 988)
+                0))))))))
+
+;; Exercise null bases and ensure that the output guards survive rejected calls.
+(def- test-null-slices ((state int)) -> int (!io !ffi)
+  (with-buffers ((io 32) (w 16))
+    (catch-return
+      (init-words io 7 7 7 7)
+      (arm-null 1)
+      (let ((u0 (valid-utf8-no-nul 0 0)))
+        (if (not (= u0 0)) (print-err (cat "NULL UTF8 n=0 got=" (str u0))) nil)
+        (check (and (= u0 0) (= (valid-utf8-no-nul 0 1) 0)) 180 1011)
+        (check (= (valid-utf8-no-nul (+ state 152) -1) 0) 180 1012)
+        (check (= (valid-utf8-no-nul (+ state 152) 0) 1) 180 1013)
+        (arm-null 2)
+        (for-index (op -1 13)
+          (let* ((want (if (or (= op 1) (= op 3)) 0 -1))
+                 (got (slot-op 0 4496 op 4096 1 io)))
+            (if (not (= got want)) (print-err (cat "NULL SLOT op=" (str op) " got=" (str got))) nil)
+            (check (and (= got want) (= (ffi-read-i64 io 0) 7) (= (ffi-read-i64 io 24) 7)) 183 1020)))
+        (arm-null 3)
+        (check (and (= (valid-bridge-ident 0 5 0) 0) (= (valid-bridge-ident 0 64 1) 0)) 186 1024)
+        (check (= (valid-bridge-ident 0 0 0) 0) 186 1025)
+        (arm-null 4)
+        (for-index (mode -1 2)
+          (for-index (n 0 3)
+            (let ((got-2 (valid-jstr 0 n mode)))
+              (if (not (= got-2 -1)) (print-err (cat "NULL JSTR mode=" (str mode) " n=" (str n) " got=" (str got-2))) nil)
+              (check (= got-2 -1) 187 1033))))
+        (arm-null 5)
+        (init-words w 9 9)
+        (check (and (= (open-pre 0 40 1 3 1 0 0 0 w) -1) (= (ffi-read-i64 w 0) 0) (= (ffi-read-i64 w 8) 9)) 188 1039)
+        (arm-null 6)
+        (check (= (wipe 0 1) 0) 230 1041)
+        (check (= (wipe-inputs 272 0 16 0 96) 0) 230 1042)
+        (arm-null 7)
+        (check (= (wipe-aligned 0 8 0) 0) 245 1044)
+        (arm-null 8)
+        (check (and (= (publish-post 129 0 44) -1) (= (publish-post 0 0 44) -1)) 72 1046)
+        (c-signal 11 0)
+        (c-signal 7 0)
+        0))))
+
+;; Check bytes from i against the store-id rules, or the query-tag rules when tag is set.
+(def- ref-ident-at ((s int) (i i64) (n i64) (tag bool)) -> int !ffi
+  (if (fx= i n)
+    1
+    (let ((c (ffi-read-u8 s i)))
+      (if (and (not (and tag (= c 46) (fx> i 0) (= (ffi-read-u8 s (fx- i 1)) 46)))
+               (or (and (>= c 48) (<= c 57))
+                   (and (>= c 65) (<= c 90))
+                   (and (>= c 97) (<= c 122))
+                   (= c 45)
+                   (= c 95)
+                   (and tag (or (= c 46) (= c 58)))))
+        (ref-ident-at s (fx+ i 1) n tag)
+        0))))
+
+;; Reference ident.
+(def- ref-ident ((s int) (n int) (tag int)) -> int !ffi
+  (if (or (<= n 0) (> n 64)) 0 (ref-ident-at s 0 (small-index n) (not (= tag 0)))))
+
+;; Reference jstr.
+(def- ref-jstr ((s int) (n int) (mode int)) -> int !ffi
+  (cond ((or (= s 0) (< mode -1) (> mode 1)) -1)
+        ((= (ref-utf8 s n) 0) 0)
+        ((< mode 0) (if (> n 0) 1 0))
+        (t (ref-ident s n mode))))
+
+;; Print the input bytes of a jstring verdict mismatch.
+(def- jstr-mismatch ((s int) (n int) (mode int) (got int) (want int) (gi int) (wi int)) -> bool (!io !ffi)
+  (print-err
+    (cat "JSTR mode=" (str mode) " n=" (str n) " b=" (hex-at s 0 n) "," (hex-at s 1 n)
+         " got=" (str got) " want=" (str want) " ident=" (str gi) "," (str wi)))
+  nil)
+
+;; Compare the compiled and reference jstr results.
+(def- jstr-ok? ((s int) (n int) (mode int)) -> bool (!io !ffi)
+  (let ((got (valid-jstr s n mode))
+        (want (ref-jstr s n mode))
+        (gi (valid-bridge-ident s n mode))
+        (wi (ref-ident s n mode)))
+    (if (and (= got want) (= gi wi)) t (jstr-mismatch s n mode got want gi wi))))
+
+;; Check every two-byte buffer at lengths zero, one and two in modes -2 through 2.
+(def- jstr-pairs ((b int) (v i64) (mode i64)) -> i64 (!io !ffi)
+  (cond
+    ((fx= v 65536) 0)
+    ((fx= mode 3) (jstr-pairs b (fx+ v 1) -2))
+    (t
+     (ffi-write-u8 b 0 (fxand v 255))
+     (ffi-write-u8 b 1 (fxshr v 8))
+     (if (and (jstr-ok? b 0 mode) (jstr-ok? b 1 mode) (jstr-ok? b 2 mode))
+       (jstr-pairs b v (fx+ mode 1))
+       (unit-fail 165 1096)))))
+
+;; Expand each 16-bit seed into the four name bytes its nibbles pick from alpha, in two tables of 65,536 words. The
+;; first table uses all 16 bytes and the second only the eight legal ones.
+(def- jstr-quads ((quads int) (alpha (vec i64)) (i i64)) -> any !ffi
+  (if (fx= i 131072)
+    nil
+    (let ((mask (if (fx< i 65536) 15 7)) (p (fx* i 4)))
+      (ffi-write-u8 quads p (at alpha (fxand i mask)))
+      (ffi-write-u8 quads (fx+ p 1) (at alpha (fxand (fxshr i 4) mask)))
+      (ffi-write-u8 quads (fx+ p 2) (at alpha (fxand (fxshr i 8) mask)))
+      (ffi-write-u8 quads (fx+ p 3) (at alpha (fxand (fxshr i 12) mask)))
+      (jstr-quads quads alpha (fx+ i 1)))))
+
+;; Fill n bytes four at a time, one generator nibble each, advancing the generator every 16 bytes.
+(def- fill-jstr ((b int) (seed int) (quads int) (k i64) (n i64)) -> any !ffi
+  (if (fx>= k n)
+    nil
+    (progn
+      (if (fx= (fxand k 15) 0) (xorshift! seed) nil)
+      (ffi-write-i32 b k (ffi-read-i32 quads (fx* 4 (ffi-read-u16 seed (fxshr (fxand k 15) 1)))))
+      (fill-jstr b seed quads (fx+ k 4) n))))
+
+;; Check a million seeded names of up to 71 bytes, half of them drawn only from legal name bytes.
+(def- jstr-random ((seed int) (b int) (quads int) (i i64)) -> i64 (!io !ffi)
+  (if (fx= i 1000000)
+    0
+    (progn
+      (xorshift! seed)
+      (let* ((low (ffi-read-u32 seed 0))
+             (high (ffi-read-u32 seed 4))
+             (n (fxmod (fx+ (fx* (fxmod high 72) 40) (fxmod low 72)) 72))    ;; 2^32 mod 72 = 40
+             (mode (fx- (fxmod (fxxor (fxshl high 24) (fxshr low 8)) 5) 2)))
+        (fill-jstr b seed (if (fx= (fxand (fxshr low 16) 1) 0) quads (+ quads 262144)) 0 n)
+        (if (jstr-ok? b n mode) (jstr-random seed b quads (fx+ i 1)) (unit-fail 165 1107))))))
+
+;; Compare jstring verdicts over the exhaustive short and seeded random corpus.
+(def- test-valid-jstr ((state int)) -> int (!io !ffi)
+  (with-buffers ((pair 2) (b 72) (quads 524288))
+    (catch-return
+      (require-pass (jstr-pairs pair 0 -2))
+      (jstr-quads quads (vec 97 90 48 57 45 95 46 58 32 0 128 195 169 237 255 122) 0)
+      (require-pass (jstr-random (+ state 16) b quads 0))
+      (check (and (jstr-ok? b -1 -1) (jstr-ok? b -9223372036854775808 0) (jstr-ok? b -1 1)) 166 1110)
+      (let ((cafe (+ state 178)) (dotted (+ state 163)))
+        (check (and (= (valid-jstr cafe 0 -1) 0) (= (valid-jstr cafe 5 -1) 1)) 166 1112)
+        (check (and (= (valid-jstr cafe 4 -1) 0) (= (valid-jstr cafe 5 0) 0)) 166 1113)
+        (check (and (= (valid-jstr dotted 5 0) 0) (= (valid-jstr dotted 5 1) 1)) 166 1114)
+        (check (and (= (valid-jstr dotted 1 0) 1) (= (valid-jstr dotted 5 -1) 1)) 166 1115)
+        (check (and (= (valid-jstr dotted 5 2) -1) (= (valid-jstr dotted 5 -2) -1)) 166 1116)
+        0))))
+
+;; Check wipes at aligned and unaligned addresses, partial spans, and guard bytes.
+(def- test-cleanup ((table int)) -> int (!io !ffi)
+  (with-buffers ((data 4098) (keys 98) (aligned 48) (skewed 96) (p-2 32))
+    (catch-return
+      (ffi-memset data 171 4098)
+      (check (and (= (wipe data -1) 0) (= (wipe data 0) 0) (= (ffi-read-u8 data 0) 171)) 231 1134)
+      (check (and (= (wipe (+ data 1) 4096) 4096) (= (ffi-read-u8 data 0) 171) (= (ffi-read-u8 data 4097) 171)) 232 1135)
+      (for-index (i 1 4097)
+        (check (= (ffi-read-u8 data i) 0) 233 1136))
+      (for-index (mask 0 4)
+        (let* ((wipe-req (u64-and mask 1))
+               (wipe-keys (u64->i64 (u64-sar mask 1)))
+               (plan (u64->i64 (u64-or (u64->i64 (u64-or 513 (u64->i64 (u64-shl wipe-req 4)))) (u64->i64 (u64-shl wipe-keys 8))))))
+          (ffi-memset data 171 4098)
+          (ffi-memset keys 205 98)
+          (let ((n (wipe-inputs plan (+ data 1) 17 (+ keys 1) 96)))
+            (check (= n (+ (* 17 wipe-req) (* 96 wipe-keys))) (+ 234 mask) 1143)
+            (for-index (i-2 0 19)
+              (check (= (ffi-read-u8 data i-2) (if (and (not (= wipe-req 0)) (not (= i-2 0)) (<= i-2 17)) 0 171)) 238 1144))
+            (for-index (i-3 0 98)
+              (check (= (ffi-read-u8 keys i-3) (if (and (not (= wipe-keys 0)) (not (= i-3 0)) (<= i-3 96)) 0 205)) 239 1145)))))
+      (ffi-write-u8 keys 0 7)
+      (check (and (= (wipe-inputs 272 0 0 keys 1) 1) (= (ffi-read-u8 keys 0) 0)) 240 1148)
+      (ffi-write-u8 data 0 9)
+      (check (and (= (wipe-inputs 272 data 1 0 0) 1) (= (ffi-read-u8 data 0) 0)) 241 1150)
+      (for-index (n-2 -1 33)
+        (ffi-memset aligned 167 48)
+        (check (= (wipe-aligned (+ aligned 8) n-2 (+ aligned 8)) (if (< n-2 0) 0 n-2)) 246 1154)
+        (for-index (i-4 0 48)
+          (check (= (ffi-read-u8 aligned i-4) (if (and (>= i-4 8) (< i-4 (+ 8 n-2))) 0 167)) 247 1155)))
+      (let ((lens (vec 8 9 15 16 17 64)))
+        (for-index (off 1 8)
+          (for-index (j 0 6)
+            (let* ((p (+ (+ skewed 8) off))
+                   (n-3 (at lens (small-index j))))
+              (ffi-memset skewed 92 96)
+              (arm-skew off)
+              (check (= (wipe-aligned p n-3 p) n-3) 252 1168)
+              (for-index (i-5 0 96)
+                (check (= (ffi-read-u8 skewed i-5) (if (and (>= i-5 (+ 8 off)) (< i-5 (+ (+ 8 off) n-3))) 0 92)) 253 1169)))))
+        (c-signal 4 0)
+        (c-signal 5 0)
+        (ffi-memset table 0 4496)
+        (ffi-write-i32 (+ (+ table (leaftab-sh-offset)) 360) (leafshell-in-flight-offset) (i32-word 128))
+        (init-words p-2 128 123 456 0)
+        (check (and (= (slot-for-model table 6 128 0 p-2) -1) (= (ffi-read-i64 p-2 8) 123)) 242 1178)
+        (for-index (shell 0 2)
+          (ffi-write-i64 p-2 8 123)
+          (ffi-write-i64 p-2 24 shell)
+          (check (and (= (slot-for-model table 7 0 0 p-2) 0) (= (ffi-read-i64 p-2 8) 0) (= (ffi-read-i64 p-2 16) 456)) (+ 243 shell) 1182))
+        0))))
+
+;; Check one handle and frame offset at every frame length from n up.
+(def- publish-lengths ((got int) (want int) (h int) (off i64) (n i64)) -> i64 (!io !ffi)
+  (if (fx= n 369)
+    0
+    (progn
+      (ffi-memset got 165 392)
+      (ffi-memset want 165 392)
+      (let ((rc (publish-post h (+ got off) n)))
+        (if (fx>= n 44) (ffi-memset (+ want (fx+ off (if (= h 0) 36 8))) 0 8) nil)
+        (let ((same (region-equal? got want 392)))
+          (cond
+            ((fx< n 44) (if (and (= rc -1) same) (publish-lengths got want h off (fx+ n 1)) (unit-fail 73 1199)))
+            ((not (= rc (if (= h 0) -11 0))) (if (= h 0) (unit-fail 76 1206) (unit-fail 74 1202)))
+            ((not same) (if (= h 0) (unit-fail 77 1207) (unit-fail 75 1203)))
+            (t (publish-lengths got want h off (fx+ n 1)))))))))
+
+;; Compare every publication frame byte and surrounding guard across sizes and offsets.
+(def- test-publish-post () -> int (!io !ffi)
+  (with-buffers ((got 392) (want 392))
+    (catch-return
+      (for-index (slot 1 130)
+        (let ((h (cond ((fx<= slot 64) (+ 128 slot))
+                       ((fx<= slot 128) (+ (- 9223372036854775807 127) (- slot 64)))
+                       (t 0))))
+          (for-index (off 8 16) (require-pass (publish-lengths got want h off -1)))))
+      0)))
+
+;; Reference req len.
+(def- ref-req-len ((n int) (plan int)) -> int
+  (catch-return
+    (let* ((min (if (not (= (u64-and plan 1) 0)) 1 0))
+           (max (- 16777216 (if (not (= (u64-and plan 1) 0)) 0 20))))
+      (if (or (< n min) (> n max)) -1 0))))
+
+;; Check req len.
+(def- test-req-len () -> int (!io !ffi)
+  (with-buffers ((guard 32) (sizes 16))
+    (catch-return
+      (let* ((nv (vec -9223372036854775808 -1 0 1 2 4096 16777195 16777196 16777197 16777215 16777216 16777217 2147483647))
+             (pv (vec 513 537 585 551 643 907 1154 1410 1 1024)))
+        (for-index (i 0 130)
+          (let* ((n (at nv (small-index (mod i 13))))
+                 (plan (at pv (small-index (fx/ (small-index i) 13)))))
+            (init-uwords guard 11 22 33 44)
+            (let* ((op (pin-plan n plan (+ guard 8)))
+                   (got (if (< op 0) op 0))
+                   (want (ref-req-len n plan)))
+              (if (not (= got want))
+                (print-err (cat "REQ LEN n=" (str n) " plan=" (str plan) " got=" (str got) " want=" (str want)))
+                nil)
+              (check (= got want) 57 1233)
+              (check (or (not (= want 0)) (= op (if (not (= (u64-and plan 128) 0)) 5 6))) 248 1234)
+              (check (and (= (ffi-read-u64 guard 0) 11) (= (ffi-read-u64 guard 24) 44)) 78 1235)
+              (check (= (ffi-read-u64 guard 8) (if (not (= want 0)) 22 (u64+ n 0))) 79 1236)
+              (check (= (ffi-read-u64 guard 16) (u64+ (if (not (= want 0)) 33 (if (not (= (u64-and plan 512) 0)) 4194304 0)) 0)) 80 1237))))
+        (init-uwords sizes 11 22)
+        (check (= (pin-plan 1 513 0) -1) 81 1240)
+        (visit-range 0 513 128
+          (lambda ((plan-2 i64))
+            (check (and (= (pin-plan 1 plan-2 sizes) -1) (= (ffi-read-u64 sizes 0) 11) (= (ffi-read-u64 sizes 8) 22)) 82 1242)))
+        (check (and (= (pin-plan 0 0 sizes) 6) (= (ffi-read-u64 sizes 0) 0) (= (ffi-read-u64 sizes 8) 0)) 249 1244)
+        (check (and (= (pin-plan 0 128 sizes) 5) (= (ffi-read-u64 sizes 0) 0) (= (ffi-read-u64 sizes 8) 0)) 249 1245)
+        (check (and (= (pin-plan 0 512 sizes) 6) (= (ffi-read-u64 sizes 0) 0) (= (ffi-read-u64 sizes 8) 4194304)) 83 1246)
+        (check (and (= (pin-plan -2 1154 sizes) -1) (= (ffi-read-u64 sizes 0) 0) (= (ffi-read-u64 sizes 8) 4194304)) 84 1247)
+        0))))
+
+;; Check args.
+(def- test-args () -> int (!io !ffi)
+  (catch-return
+    (let ((r (test-req-len)))
+      (if (not (= r 0)) (return-val r) nil)
+      (check (and (= (legacy-chk 1 32 0 1 0) 1) (= (legacy-chk 1 31 0 1 0) -19)) 58 1254)
+      (check (= (legacy-chk 1 0 1 0 0) 0) 58 1255)
+      (check (= (legacy-chk 2 1152921504606846975 0 0 0) 0) 59 1256)
+      (check (= (legacy-chk 2 1152921504606846976 0 0 0) -1) 59 1257)
+      (check (and (= (legacy-chk 3 2 2 2 1) 0) (= (legacy-chk 3 2 3 0 1) -1) (= (legacy-chk 3 2 3 0 0) 0)) 60 1258)
+      (check (and (= (check-args 5 0 1 0) 0) (= (check-args 5 -1 1 0) -1)) 62 1259)
+      (check (= (check-args 5 0 0 0) -1) 62 1260)
+      (check (and (= (legacy-chk 6 1 0 0 0) 0) (= (legacy-chk 6 2 0 0 0) -1)) 63 1261)
+      (check (= (legacy-chk 6 0 -1 0 0) -1) 63 1262)
+      (check (and (= (legacy-chk 7 (u64->i64 18446744073709551615) 0 0 0) 9223372036854775807) (= (legacy-chk 7 42 0 0 0) 42)) 64 1263)
+      (check (and (= (legacy-chk 8 4294967295 0 0 0) 2147483647) (= (legacy-chk 8 7 0 0 0) 7)) 65 1264)
+      (check (and (= (check-args 9 1 1 2) 0) (= (check-args 9 1 2 2) -1)) 66 1265)
+      (check (= (check-args 9 0 0 1) -1) 66 1266)
+      (check (= (check-args 9 1 3 4) 0) 209 1267)
+      (check (= (check-args 9 2147483647 1 128) -1) 210 1268)
+      (check (and (= (legacy-chk 10 1 0 0 0) 0) (= (legacy-chk 10 2 0 0 0) 0)) 67 1269)
+      (check (= (legacy-chk 10 3 0 0 0) -1) 67 1270)
+      (let ((retired (vec 0 1 2 3 4 6 7 8 10)))
+        (for-index (i 0 (small-index (fx/ 72 8)))
+          (let ((got (check-args (at retired (small-index i)) 1 1 2)))
+            (if (not (= got -1)) (print-err (cat "RETIRED mode=" (str (at retired (small-index i))) " got=" (str got))) nil)
+            (check (= got -1) 67 1276)))
+        (check (and (= (check-args 11 4096 4096 0) 0) (= (check-args 11 0 4096 0) -1)) 68 1278)
+        (check (and (= (check-args 11 4097 4096 0) -1) (= (check-args 11 1 0 0) -1)) 69 1279)
+        (check (and (= (check-args 11 64 64 0) 0) (= (check-args 99 1 1 2) -1)) 70 1280)
+        0))))
+
+;; Check status, the exact handle write, and untouched memory on install errors.
+(def- test-install-status () -> int (!io !ffi)
+  (with-buffers ((tab 4496) (before 4496) (out 16))
+    (catch-return
+      (ffi-memset tab 0 4496)
+      (init-words out -99 87)
+      (check (= (slot-raw tab 0 0 0 out) -16) 25 1287)
+      (check (and (= (ffi-read-i64 tab (leaftab-gen-offset)) 0) (= (ffi-read-i64 out 0) -99) (= (ffi-read-i64 out 8) 87)) 25 1288)
+      (check (= (slot-raw tab 0 32768 0 out) 0) 26 1289)
+      (check (and (= (ffi-read-i64 out 0) 129)
+                  (= (ffi-read-i64 out 8) 87)
+                  (= (ffi-read-u64 (+ tab (leaftab-sh-offset)) (leafshell-ptr-offset)) 32768)) 26 1290)
+      (for-index (i 1 16)
+        (check (= (slot-raw tab 0 32768 0 out) 0) 26 1291))
+      (ffi-memcpy before tab 4496)
+      (ffi-write-i64 out 0 -99)
+      (check (= (slot-raw tab 0 36864 0 out) -11) 27 1294)
+      (check (and (region-equal? tab before 4496) (= (ffi-read-i64 out 0) -99) (= (ffi-read-i64 out 8) 87)) 27 1295)
+      (ffi-memset tab 0 4496)
+      (ffi-write-i64 tab (leaftab-gen-offset) 72057594037927936)
+      (ffi-memcpy before tab 4496)
+      (check (= (slot-raw tab 0 36864 0 out) -11) 28 1299)
+      (check (and (region-equal? tab before 4496) (= (ffi-read-i64 out 0) -99) (= (ffi-read-i64 out 8) 87)) 28 1300)
+      0)))
+
+;; Run the unit and differential tests in order, keeping the shared seeds deterministic.
+(def main () -> i64 (!io !ffi)
+  (with-buffers ((state 184) (table 4496))
+    (ffi-write-u64 state 0 11400714819323198485)
+    (ffi-write-u64 state 8 15111065706836454659)
+    (ffi-write-u64 state 16 7640891576956012809)
+    (init-words (+ state 24)
+      -9223372036854775808 -4294967296 -2147483648 -3 -2 -1 0 1 2 3 4 7 8 2147483647 4294967296 9223372036854775807)
+    (init-bytes (+ state 152)
+      0 104 101 108 108 111 0 97 0 98 0 97 46 98 58 99 0 97 46 46 98 0 97 32 98 0 99 97 102 195 169 0)
+    (catch-return
+      (require-pass (test-utf8-compact state))
+      (require-pass (test-valid-jstr state))
+      (require-pass (test-utf8-bridge state))
+      (require-pass (test-args))
+      (require-pass (test-shell-plans))
+      (require-pass (test-shell-pre state))
+      (require-pass (test-publish-post))
+      (require-pass (test-bytes-post))
+      (require-pass (test-seal-plan state))
+      (require-pass (test-slot-walk state table))
+      (require-pass (test-slot-edges table))
+      (require-pass (test-slot-capacity table))
+      (require-pass (test-two-phase-close table))
+      (require-pass (test-gen-exhaustion table))
+      (require-pass (test-install-status))
+      (require-pass (test-cleanup table))
+      (require-pass (test-null-slices state))
+      (print
+        "[OK] jni_leaf_s_test (unit + boundary + overflow + u64 + UTF-8 + jstr + slots + capacity + close)")
+      0)))
