@@ -411,7 +411,58 @@
          (err= (sg/admn-decode-prefix (cat prefix "x")) 1)
          (err= (sg/admn-decode-prefix (sub slot 0 (fx- off-pad 1))) 1))))
 
+;; True iff the first slot wins against the second, in both orders, with exactly the manifest m.
+(def- wins ((a str) (b str) (m sg/Manifest)) -> bool
+  (and (ok-with (sg/admn-select a b)
+                (lambda (p)
+                  (and (fx= (sg/slotpick-slot p) 0) (equal (sg/slotpick-manifest p) m))))
+       (ok-with (sg/admn-select b a)
+                (lambda (p)
+                  (and (fx= (sg/slotpick-slot p) 1) (equal (sg/slotpick-manifest p) m))))))
+
+;; True iff admn-select fails with the code in both orders.
+(def- both-err= ((a str) (b str) (code i64)) -> bool
+  (and (err= (sg/admn-select a b) code) (err= (sg/admn-select b a) code)))
+
+;; Group 11: selection decodes the chosen slot in full, whatever the other slot holds, and refuses sealed slots.
+(def- g-select-pairs () -> bool
+  (let* ((m4 (std-manifest 100 150 16 (mk-structs 1 3 nil) (mk-segs 0 5 nil) (mk-logs 1 16 nil)))
+         (s1 (admn m4))
+         (m9 (sg/make-manifest-feat 9 1 1 77 (fp32) 4 100 150 16 (mk-structs 1 64 nil)
+                                    (mk-segs 0 448 nil) (mk-logs 1 16 nil) 1))
+         (s9 (admn m9)) (bad (flip s9 40000)) (sealed (reseal (set-byte s1 18 3)))
+         (sealed9 (reseal (set-byte s9 18 15)))
+         ;; Bit 0 without a suite is a plaintext feature flag, and a suite without bit 0 is not sealed but unknown.
+         (suite (reseal (set-byte s1 18 2))) (nogenesis (reseal (set-byte s9 864 2)))
+         (budget0 (reseal (zero8 s9 20))) (nobody (reseal (zero8 s9 88))))
+    (and (wins s9 s1 m9) (wins s1 bad m4) (wins s9 "" m9) (wins s1 (flip s9 10) m4)
+         ;; A sealed slot refuses the pair even when it is the older one, unless its checksum is wrong.
+         (both-err= sealed s9 8) (both-err= s1 sealed9 8) (both-err= sealed "" 8)
+         (wins s9 (flip sealed 9) m9)
+         (both-err= suite bad 8) (wins s9 suite m9)
+         ;; Damage in the body of the newest slot fails the selection: it does not fall back to the older slot.
+         (both-err= s1 budget0 5) (both-err= s1 nobody 7) (both-err= s1 nogenesis 10)
+         (both-err= bad "" 15) (both-err= bad bad 15) (both-err= s9 (reseal (flip s9 50)) 16))))
+
+;; Append entry at-i of xs again.
+(def- (dup-at a) ((xs (list a)) (at-i i64)) -> (list a) (append xs (list (nth at-i xs))))
+
+;; Group 12: a repeated id or filename is found at any distance, and no check sees the entries of an earlier one.
+(def- g-far-duplicates () -> bool
+  (let* ((l1 (list (log-at 1 1 0))) (sts (mk-structs 1 63 nil)) (sgs (mk-segs 0 447 nil))
+         (m-of (lambda ((a (list sg/StructEntry)) (b (list sg/SegEntry)))
+                    -> (res/Result str sg/SegErr)
+                 (sg/admn-encode (std-manifest 100 100 1 a b l1))))
+         (ok1 (m-of sts sgs)))
+    (and (err= ok1 0) (equal (m-of sts sgs) ok1)
+         (all-of (list 0 1 31 62) (lambda (i) (err= (m-of (dup-at sts i) sgs) 14)))
+         (all-of (list 0 1 200 446) (lambda (i) (err= (m-of sts (dup-at sgs i)) 14)))
+         ;; An invalid entry wins over a later duplicate.
+         (err= (m-of (cons (sg/make-structentry 0 1 1 t) (dup-at (mk-structs 1 3 nil) 0)) sgs) 9)
+         (null (sg/check-structs sts (map))) (null (sg/check-structs sts (map))))))
+
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (run-groups (list g-errors-names g-admn-roundtrip g-admn-select g-admn-reject g-adms g-hardening
-                    g-admn-padding g-adms-v2-trailer g-adms-v2-block g-admn-prefix-length) 1))
+                    g-admn-padding g-adms-v2-trailer g-adms-v2-block g-admn-prefix-length
+                    g-select-pairs g-far-duplicates) 1))
