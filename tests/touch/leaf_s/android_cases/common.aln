@@ -53,47 +53,6 @@
           ((pairp xs) (m-join-toks (cdr xs) sep (cons (m-tok (car xs)) acc)))
           (t (error (cat "def-text!: improper arg list " (str xs))))))
 
-  ;; Format one C CHK conjunct (:raw, :chk-pfx, :chk-str, or :chk-fn).
-  (def- m-chk-item (mode fn pre suf it)
-    (cond
-      ((not (pairp it)) (error (cat "def-text!: bad chk item " (str it))))
-      ((eq (car it) ':raw) (if (and (m-len= it 2) (stringp (cadr it))) (cadr it) (error "def-text!: bad :raw")))
-      ((eq mode 'pfx)
-       (let ((args (cadr it)) (want (car (cdr (cdr it)))))
-         (if (and (m-len= it 3) (or (null args) (pairp args)))
-           (cat fn (m-tok (car it)) "(" (m-join-toks args ", " nil) ") == " (m-tok want))
-           (error (cat "def-text!: bad :chk-pfx " (str it))))))
-      (t (let* ((sp (m-split-last it nil)) (as (car sp)) (w (m-tok (cdr sp)))
-                (astr (cond ((null as) "")
-                            ((eq mode 'str)
-                             (if (not (stringp (car as))) (error "def-text!: :chk-str expects string")
-                               (let ((s0 (cat "\"" (car as) "\"")) (rs (m-join-toks (cdr as) ", " nil)))
-                                 (if (equal rs "") s0 (cat s0 ", " rs)))))
-                            (t (m-join-toks as ", " nil)))))
-           (cat fn "(" pre astr suf ") == " w)))))
-
-  ;; Join CHK conjuncts with " && " (or " &&\n      " at :br) and emit `  CHK(..., code);\n` rows.
-  (def- m-chk-conj (mode fn pre suf items acc)
-    (cond
-      ((null items) (string-join (reverse acc) ""))
-      ((eq (car items) ':br)
-       (if (or (null acc) (null (cdr items))) (error "def-text!: misplaced :br")
-         (m-chk-conj mode fn pre suf (cdr items) (cons " &&\n      " acc))))
-      (t (let ((s (m-chk-item mode fn pre suf (car items))))
-           (m-chk-conj mode fn pre suf (cdr items)
-             (if (or (null acc) (equal (car acc) " &&\n      ")) (cons s acc) (cons s (cons " && " acc))))))))
-
-  (def- m-chk-rows (mode fn pre suf rows acc)
-    (cond
-      ((null rows) (string-join (reverse acc) ""))
-      ((and (pairp (car rows)) (pairp (cdr (car rows))))
-       (let* ((r (car rows)) (c0 (car r))
-              (bk (and (pairp c0) (eq (car c0) ':bk) (m-len= c0 2)))
-              (cs (if bk (cat ",\n      " (m-tok (cadr c0))) (cat ", " (m-tok c0)))))
-         (m-chk-rows mode fn pre suf (cdr rows)
-           (cons (cat "  CHK(" (m-chk-conj mode fn pre suf (cdr r) nil) cs ");\n") acc))))
-      (t (error (cat "def-text!: bad chk row " (str (car rows)))))))
-
   ;; Java :j-calls and :j-rej formatters.
   (def- m-jcall-list (specs sep acc)
     (if (null specs) (string-join (reverse acc) sep)
@@ -132,14 +91,6 @@
       ((not (pairp it)) (error (cat "def-text!: unexpected item " (str it))))
       ((eq (car it) ':join)
        (if (null (cdr it)) (error "def-text!: empty :join") (cat (m-join-toks (cdr it) "" nil) "\n")))
-      ((or (eq (car it) ':chk-fn) (eq (car it) ':chk-str))
-       (let ((rs (cdr it)))
-         (if (m-strs? rs 3)
-           (m-chk-rows (if (eq (car it) ':chk-str) 'str 'fn)
-                       (car rs) (cadr rs) (car (cdr (cdr rs))) (cdr (cdr (cdr rs))) nil)
-           (error (cat "def-text!: bad " (str (car it)) " form")))))
-      ((eq (car it) ':chk-pfx)
-       (if (m-strs? (cdr it) 1) (m-chk-rows 'pfx (cadr it) "" "" (cdr (cdr it)) nil) (error "def-text!: bad :chk-pfx")))
       ((eq (car it) ':j-calls)
        (if (m-strs? (cdr it) 1) (m-jcall-rows (cadr it) (cdr (cdr it)) nil) (error "def-text!: bad :j-calls")))
       ((eq (car it) ':j-rej)

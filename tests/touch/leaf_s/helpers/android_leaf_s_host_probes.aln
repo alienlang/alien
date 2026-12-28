@@ -1,15 +1,11 @@
-;;; Fake-runtime JVM probes for the real AlienTouchHost (HostProbe, TurnProbe, CommitProbe and StaleProbe),
-;;; plus JNI shared-object building, probe execution and host Java mutation checks. This facade keeps the
-;;; original module name and exports; the definitions live in helpers/host_probe_mods/ by topic.
-
+;;; JVM probe facade; implementations live in helpers/host_probe_mods/.
 (module helpers.android_leaf_s_host_probes
   (import helpers.host_probe_mods.common :as common)
-  (import helpers.host_probe_mods.host_turn :as host-turn)
+  (import helpers.host_probe_mods.host_turn :as turn)
   (import helpers.host_probe_mods.commit :as commit)
   (import helpers.host_probe_mods.stale :as stale)
-  (export build-leaf-so jni-clean host-mutant-runs host-probe-java check-host-probe turn-probe-java check-turn-probe
-          check-turn-mutants commit-probe-java check-commit-probe check-commit-mutants stale-op-probe
-          stale-probe-java check-stale-leaf replace-once)
+  (export build-leaf-so jni-clean replace-once check-probe host-probe-java turn-probe-java turn-host-mutants
+          commit-probe-java commit-host-mutants stale-probe-java check-stale-leaf stale-op-probe)
 
   ;; Link the generated wrappers + host leaf into dir/libalien_touch_jni.so (the production DSO name); the JNI
   ;; plan leaf is compiled for host target htgt.
@@ -21,61 +17,25 @@
   (def jni-clean ((ls (list str))) -> bool
     (common/jni-clean ls))
 
-  ;; Compile mutated Java sources with probe source probe of class pc[0] against wd/<pc[1]>; return surviving count.
-  (def host-mutant-runs ((javac str) (java str) (srcs (list str)) (probe str) (wd str) (pc (vec str))
-                         (ms (list (vec str))) (bad i64)) -> i64 (!io !fs !fs-ro !exec)
-    (common/host-mutant-runs javac java srcs probe wd pc ms bad))
+  ;; Replace a mutation needle only when it occurs exactly once.
+  (def replace-once ((src str) (needle str) (repl str)) -> (? str) (common/replace-once src needle repl))
 
-  ;; com.alien.touch.HostProbe Java source: real AlienTouchHost over host-fake-c.
-  (def host-probe-java () -> str
-    (host-turn/host-probe-java))
+  ;; Run a JVM probe and require all its Java mutants to fail.
+  (def check-probe ((tl (vec str)) (jc str) (obj str) (srcs (list str)) (name str) (dir str) (k str) (covers str) (ms (list (vec str))))
+      -> i64 (!io !fs !fs-ro !exec)
+    (common/check-probe tl jc obj srcs name dir k covers ms))
 
-  ;; Fresh -Xcheck:jni JVM run of HostProbe (compiled into cls) against wd/jvm-host; returns 0 ok, -1 failure.
-  (def check-host-probe ((cc str) (jh str) (java str) (root str) (jc str) (obj str) (wd str) (cls str) (htgt str))
-      -> i64 (!io !fs !exec)
-    (host-turn/check-host-probe cc jh java root jc obj wd cls htgt))
+  ;; Java fixture sources for the runtime probes.
+  (def host-probe-java () -> str (turn/host-probe-java))
+  (def turn-probe-java () -> str (turn/turn-probe-java))
+  (def commit-probe-java () -> str (commit/commit-probe-java))
+  (def stale-probe-java () -> str (stale/stale-probe-java))
+  (def stale-op-probe ((sym str) (op str)) -> str (common/stale-op-probe sym op))
 
-  ;; com.alien.touch.TurnProbe Java source: 200,000-case op 24/25 parity and real AlienTouchHost gates.
-  (def turn-probe-java () -> str
-    (host-turn/turn-probe-java))
+  ;; Host mutations that each fixture must detect.
+  (def turn-host-mutants () -> (list (vec str)) (turn/turn-host-mutants))
+  (def commit-host-mutants () -> (list (vec str)) (commit/commit-host-mutants))
 
-  ;; Fresh -Xcheck:jni JVM run of TurnProbe against wd/jvm-turn; returns 0 ok, -1 failure.
-  (def check-turn-probe ((cc str) (jh str) (java str) (root str) (jc str) (obj str) (wd str) (cls str) (htgt str))
-      -> i64 (!io !fs !exec)
-    (host-turn/check-turn-probe cc jh java root jc obj wd cls htgt))
-
-  ;; Host Java mutant gate over TurnProbe (run after check-turn-probe built wd/jvm-turn); returns 0 ok, -1 failure.
-  (def check-turn-mutants ((javac str) (java str) (srcs (list str)) (probe str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
-    (host-turn/check-turn-mutants javac java srcs probe wd))
-
-  ;; com.alien.touch.CommitProbe Java source.
-  (def commit-probe-java () -> str
-    (commit/commit-probe-java))
-
-  ;; Fresh -Xcheck:jni JVM run of CommitProbe against wd/jvm-commit; returns 0 ok, -1 failure.
-  (def check-commit-probe ((cc str) (jh str) (java str) (root str) (jc str) (obj str) (wd str) (cls str) (htgt str))
-      -> i64 (!io !fs !exec)
-    (commit/check-commit-probe cc jh java root jc obj wd cls htgt))
-
-  ;; Host Java mutant gate over CommitProbe (run after check-commit-probe built wd/jvm-commit); returns 0 ok, -1
-  ;; failure.
-  (def check-commit-mutants ((javac str) (java str) (srcs (list str)) (probe str) (wd str)) -> i64
-                            (!io !fs !fs-ro !exec)
-    (commit/check-commit-mutants javac java srcs probe wd))
-
-  ;; Constructor stale-leaf probe for a scalar with the validity bit in the high word.
-  (def stale-op-probe ((sym str) (op str)) -> str
-    (common/stale-op-probe sym op))
-
-  ;; com.alien.touch.StaleProbe Java source: stale prebuilt leaf rejected before am_app_create.
-  (def stale-probe-java () -> str
-    (stale/stale-probe-java))
-
-  ;; Pair each scalar dispatch with its corresponding constructor probe.
-  (def check-stale-leaf ((tl (vec str)) (root str) (jc str) (wd str) (cls str) (srcs (list str)) (pdir str)) -> i64
-                        (!io !fs !fs-ro !exec)
-    (stale/check-stale-leaf tl root jc wd cls srcs pdir))
-
-  ;; Replace needle with repl iff needle occurs exactly once in src, else nil.
-  (def replace-once ((src str) (needle str) (repl str)) -> (? str)
-    (common/replace-once src needle repl)))
+  ;; Pair each stale scalar dispatch with its constructor probe.
+  (def check-stale-leaf ((tl (vec str)) (jc str) (srcs (list str))) -> i64 (!io !fs !fs-ro !exec)
+    (stale/check-stale-leaf tl jc srcs)))

@@ -1,0 +1,110 @@
+;;; Case programs of the Android leaf suites: the workspace map, short names and sources of each table, and how to build and
+;;; run one. Every program is one Typed Alien-S object and its entry case_main.als, linked to the objects under test.
+(module android_cases.programs
+  (import sh :as sh)
+  (import str :as s)
+  (import android_cases.rows :only (rows-source))
+  (import android_cases.jni_rows :as jni)
+  (import android_cases.leaf_verdict_rows :as verdict)
+  (import android_cases.leaf_wire_rows :as wire)
+  (export compile-cases link-cases run-cases case-verdict leaf-sigs)
+
+  ;; Workspace offsets that the leaf tables name (@), and constants. Families use the same offsets by number.
+  (def- constants () -> any
+    '((max "9223372036854775807") (min "-9223372036854775808") (min1 "-9223372036854775807") (min14 "-9223372036854775794")
+      (pend "0x4000000000000000") (lim 4294967040) (any "0x2e5800000000") (edge 1) (int 5) (word 6) (pool @ 589824) (big @ 1048576)))
+  (def- leaf-env () -> any
+    (append (constants)
+      '((ext @ 256) (e @ 512) (o @ 1024) (d @ 1536) (sd @ 1792) (r @ 2048) (p @ 2560) (b @ 2816) (t @ 3072) (q @ 3584) (rec @ 3840) (f @ 4096) (g @ 4224)
+        (h @ 4352) (lg @ 8192) (st @ 21504) (dl @ 21760) (bp @ 24576) (u @ 65536) (old @ 65536) (nk @ 69632) (mp @ 73728) (rk @ 77824))))
+
+  ;; The environment block of the mock takes 393216 to 462848, so fresh is its word 100.
+  (def- jni-env () -> any
+    (append (constants)
+      '((env @ 393216) (fresh @ 394016) (rb @ 466944) (pk @ 786432) (q @ 3584) (recs @ 3840) (rec @ 4096) (qa @ 475136) (ra @ 475200) (mr @ 475264) (mc @ 475328)
+        (tp @ 475392) (pa @ 475456) (rz @ 475520) (cz @ 475584) (il @ 475648) (sl @ 475712) (ea @ 475776) (ba @ 475840) (bd @ 475904) (dst @ 475968) (count @ 476032)
+        (la @ 476096) (lb @ 476160) (lc @ 476224) (ls @ 476288) (tab @ 480256) (dead @ 487936) (kept @ 488192) (names @ 488704) (demo @ 488704) (dflt @ 488736)
+        (dflt2 @ 488768) (defaul @ 488800) (demo2 @ 488832) (dem @ 488864) (extra @ 488896) (other @ 488928) (missing @ 488960) (empty @ 488992) (key @ 489472)
+        (app @ 489728) (saved @ 160))))
+
+  ;; Short forms over am_and_s_scalar and am_and_s_call, whose slots after the op are a, an, b, bn, c, cn, alen and s0 to s5.
+  (def- shorts () -> any
+    '((turn scalar 24 7 (0 1 2 3 4 5 6) nil) (epoch scalar 25 7 (0 1 2 3) nil) (commit scalar 26 7 (0 1 2 3 4) nil) (settle scalar 27 7 (0 1 2 3 4 5 6) nil)
+      (track scalar 28 7 (0 1 2 3) nil) (scroll scalar 29 7 (0 1 2 3 4 5 6) nil) (stage scalar 30 7 (0 1 2 3 4 5 6) nil) (tree scalar 31 7 (0 1 2 3 4 5 6) nil)
+      (s scalar nil 8 (0 1 2 3 4 5 6 7) nil) (c call nil 14 (0 1 2 3 4 5 6 8 9 10 11) ((7 2))) (leaf call nil 14 (0 1 2 3 4 8 9) ((7 2)))
+      (utf8 call 0 13 (0 1) ((6 1))) (amef call 1 13 (0 1 2 3) ((6 1))) (ambp call 2 13 (0 1 2 3 8 9 10) ((6 1)))
+      (gest call 3 13 (0 1 2 3 7 8 9 10 11 12) ((6 1))) (ammq call 4 13 (0 1 2 3 4 5 7 8 9 10) ((6 1)))
+      (json call 5 13 (0 1 7) ((6 1) (2 = d) (3 = 512) (4 = o) (5 = 48))) (url call 6 13 (0 1) ((6 1))) (hdr call 8 13 (0 1 6 2 3 7) nil)
+      (img call 9 13 (7 8 9 10 11) ((2 = lg) (3 = 13120))) (rect call 10 13 (2 3 7 8 9 10 11) nil) (navs call 11 13 (0 1 2 3 7 8 9 10) ((6 1)))
+      (ins call 12 13 (0 1 2 7 8) ((3 = 176) (6 1))) (root call 13 13 (0 1 2 3 7) ((6 1))) (admit call 17 13 (0 1 2 3) ((6 1)))
+      (link dl nil 4 (2 3) ((0 = dl) (1 = 600)))))
+  ;; An AMEV event passes 16 of its 18 words. The last two are payload fields that no check reads.
+  (def- jni-shorts () -> any
+    (append '((transition slot_transition nil 4 (0 1) nil)
+              (acquire slot_transition nil 4 (0 2 3) nil) (reg registry nil 6 (2 3) ((0 = tab) (1 = 2304) (4 = 1)))
+              (get registry nil 6 (2) ((0 = tab) (1 = 2304) (3 = 99) (5 = demo)))) (shorts)))
+
+  ;; C symbols whose names differ from the prefix and the name in the table.
+  (def- leaf-links () -> any
+    '((amef2 "am_and_s_amef") (ambp2 "am_and_s_ambp") (ammq2 "am_and_s_ammq") (img_call "am_and_s_img") (root2 "am_and_s_root")))
+  (def- jni-links () -> any
+    '((call "am_and_s_call") (slot_transition "slot_transition") (release "slot_release") (receipts "pack_receipts" int)
+      (delta "Java_com_alien_touch_AlienJniBridge_nativeApplyDeltaAmdp")
+      (delta_unverified "Java_com_alien_touch_AlienJniBridge_nativeApplyDeltaAmdpUnverified")
+      (effects "Java_com_alien_touch_AlienJniBridge_nativeReadEffectsInto") (destroy "Java_com_alien_touch_AlienJniBridge_nativeDestroy" int)
+      (bind "Java_com_alien_touch_AlienJniBridge_nativeRegisterAot" int) (register_aot "am_jni_register_aot_vtable" int)))
+
+  ;; Source of case program kind: "wire" and "verdict" drive the host leaf and "bridge" drives am_jni_bridge.c with its leaf.
+  (def- program-source ((root str) (kind str)) -> str !fs-ro
+    (let* ((dir (sh/path-join root "tests/touch/leaf_s/android_cases/")) (host (or (equal kind "wire") (equal kind "verdict")))
+           (files (cat (read-file (cat dir "exact_buffers.als")) (read-file (cat dir "leaf_cases.als"))
+                       (if host (read-file (cat dir "leaf_families.als"))
+                         (cat (read-file (cat dir "bridge_mock.als")) (read-file (cat dir "jni_arrays.als"))
+                              (read-file (cat dir "bridge_arrays.als")) (read-file (cat dir "bridge_state.als"))))))
+           (rows (cond ((equal kind "wire") (wire/wire-rows)) ((equal kind "verdict") (verdict/verdict-rows))
+                       (t (jni/bridge-rows))))
+           (mem '(g8 g16 g32 g64 p8 p16 p32 p64 fill copy same eq sum got low bit)))
+      (if host
+        (rows-source rows (leaf-env) (shorts) (leaf-links) "am_and_s_"
+          (append mem '(scalars settle_coverage events paths texts traces images insets links doubles units tables packets overlaps))
+          '(scalar call path_step path_end path_ok q4_round plan ammq2) files)
+        (rows-source rows (jni-env) (jni-shorts) (jni-links) "am_jni_s_" (append mem '(mock array clear own live embedded region_op))
+          '(call delta delta_unverified effects receipts copy_in) files))))
+
+  ;; Compile program kind to wd/<kind>.o and its entry to wd/<kind>_main.o. The result is the status, the diagnostics and the
+  ;; link flags from leaf-sigs.
+  (def- als-cmd ((root str) (htgt str) (file str) (out str) (extra (list str))) -> (list str)
+    (append (list (cat root "/build/alien") "--alien-s" "--allow-static-mut" "--target" htgt "-O2" "--file" file "--out-obj" out) extra))
+  (def compile-cases ((root str) (wd str) (kind str) (htgt str)) -> (tuple i64 str (list str)) (!fs !fs-ro !exec)
+    (let* ((src (sh/path-join wd (cat kind ".als"))) (obj (sh/path-join wd (cat kind ".o"))) (_ (write-file src (program-source root kind)))
+           (entry (cat root "/tests/touch/leaf_s/android_cases/case_main.als")) (entry-o (sh/path-join wd (cat kind "_main.o")))
+           (state (if (equal kind "bridge") (list "--allow-extern-object" "g_slots:0:8:linker") nil))
+           (c1 (sh/exec-cmd (als-cmd root htgt src obj state) "")) (c (if (= (at c1 0) 0) (sh/exec-cmd (als-cmd root htgt entry entry-o nil) "") c1)))
+      (vec (at c 0) (at c 2) (if (= (at c 0) 0) (append (leaf-sigs obj "leaf_cases") (leaf-sigs entry-o "leaf_cases")) nil))))
+
+  ;; Flags that define the ABI companion of each extern-leaf in obj as sym. Only a definer built with --emit-leaf-sigs has
+  ;; them, and neither libc, the C files under test nor the production leaf do.
+  (def leaf-sigs ((obj str) (sym str)) -> (list str) !fs-ro (sig-flags (read-file obj) (cat "=" sym) 0 nil))
+  (def- name-end ((bs str) (i i64)) -> i64 (if (= (byte bs i) 0) i (name-end bs (+ i 1))))
+  (def- sig-flags ((bs str) (to str) (pos i64) (acc (list str))) -> (list str)
+    (let ((i (string-find bs "xa_leafsig_" pos)))
+      (if (< i 0) acc
+        (let ((e (name-end bs i))) (sig-flags bs to e (cons (cat "-Wl,--defsym=" (sub bs i e) to) acc))))))
+
+  ;; Compiler command that links program kind into wd/<out> with extra flags and inputs.
+  (def link-cases ((cc str) (wd str) (kind str) (sigs (list str)) (out str) (extra (list str))) -> (list str)
+    (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" (cat "-I" wd) "-Wl,--defsym=main=case_main" (sh/path-join wd (cat kind "_main.o"))
+                  (sh/path-join wd (cat kind ".o")))
+            (append sigs (append extra (list "-o" (sh/path-join wd out))))))
+
+  ;; Raw status, stdout and stderr of a program that cmd builds, or -1 and the build's stderr.
+  (def run-cases ((cmd (list str)) (run (list str))) -> (list any) !exec
+    (let ((c (sys-exec cmd ""))) (if (= (car c) 0) (sys-exec run "") (list -1 "" (nth 2 c)))))
+
+  ;; "" when run r stopped at check code (0: passed) with no other output, else what it did. A signal is never a match.
+  (def case-verdict ((r (list any)) (code i64)) -> str
+    (let ((err (nth 2 r)))
+      (if (and (= (car r) (mod code 256)) (equal (cadr r) "")
+               (if (= code 0) (equal err "") (and (s/starts-with err (cat "UNIT FAIL " (str code) " got ")) (= (len (s/split-lines (s/trim err))) 1))))
+        "" (cat "raw exit " (str (car r)) ", want " (str code) "\n" (cadr r) err))))
+)

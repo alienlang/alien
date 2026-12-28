@@ -1,36 +1,11 @@
-;;; tests/touch/leaf_s/android_leaf_s_settle_helpers.aln -- Event settle test helpers for
-;;; tests/touch/leaf_s/test_android_leaf_s.aln: the am_and_s_settle unit C (pre-port reference, exact vectors,
-;;; fail-closed fact words and the op 27 differential), the am_and_s_settle leaf mutants, the fake-runtime SettleProbe
-;;; JVM probe (event settle outcomes and the merged failed-apply cleanup) and its host Java mutants. Shared build,
-;;; -Xcheck:jni and mutant-run plumbing comes from tests/touch/leaf_s/android_leaf_s_helpers.aln.
-;;; The definitions live in android_settle_mods/; this file keeps the original module name and
-;;; exports, so every caller import works exactly as before.
-
+;;; JVM fixtures and Java mutants for the event settle probe.
 (module android_leaf_s_settle_helpers
-  (import android_settle_mods.unit_cases :as unit)
-  (import android_settle_mods.probe_java_cleanup :as prb)
+  (import android_settle_mods.probe_java_cleanup :as probe)
   (import android_settle_mods.host_checks :as host)
-  (export unit-c-settle settle-leaf-mutants settle-probe-java check-settle-probe check-settle-mutants)
+  (export settle-probe-java settle-host-mutants)
 
-  ;; Host leaf unit C for event settle: exact vectors and the 1,000,000-case op 27 differential.
-  (def unit-c-settle () -> str
-    (unit/unit-c-settle))
+  ;; The real AlienTouchHost fixture that drives the fake JNI runtime.
+  (def settle-probe-java () -> str (probe/settle-probe-java))
 
-  ;; Event settle leaf mutants [label needle replacement code chk], each killed by its own `unit ev` vector.
-  (def settle-leaf-mutants () -> (list (vec str))
-    (unit/settle-leaf-mutants))
-
-  ;; com.alien.touch.SettleProbe Java source.
-  (def settle-probe-java () -> str
-    (prb/settle-probe-java))
-
-  ;; Fresh -Xcheck:jni JVM run of SettleProbe against wd/jvm-settle; returns 0 ok, -1 failure.
-  (def check-settle-probe ((cc str) (jh str) (java str) (root str) (jc str) (obj str) (wd str) (cls str) (htgt str))
-      -> i64
-                          (!io !fs !exec)
-    (host/check-settle-probe cc jh java root jc obj wd cls htgt))
-
-  ;; Host Java mutant gate over SettleProbe; returns 0 ok, -1 failure.
-  (def check-settle-mutants ((javac str) (java str) (srcs (list str)) (probe str) (wd str)) -> i64
-                            (!io !fs !fs-ro !exec)
-    (host/check-settle-mutants javac java srcs probe wd)))
+  ;; Host changes the probe must reject.
+  (def settle-host-mutants () -> (list (vec str)) (host/settle-host-mutants)))

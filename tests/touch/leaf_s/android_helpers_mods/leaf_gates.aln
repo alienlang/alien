@@ -1,11 +1,8 @@
-;;; Host tool discovery, raw exit-status checks, leaf baselines and leaf mutant gates for the Android host leaf.
-
+;;; Host tool discovery for the Android host leaf suite.
 (module android_helpers_mods.leaf_gates
-  (import helpers.android_leaf_s_fixture_macros :only (leaf-mutants! first-err!))
-  (import helpers.android_leaf_s_host_probes :as host)
   (import sh :as sh)
   (import str :as s)
-  (export find-tool java-home check-leaf-gates)
+  (export find-tool java-home)
 
   ;; Probe a host binary on PATH.
   (def find-tool ((name str)) -> (? str) !exec
@@ -21,125 +18,4 @@
                                                                          1)))))))
       (if (and (not (equal jh "")) (sh/file-p (sh/path-join jh "include/jni.h"))) jh "")))
 
-  ;; GCC reports the opening line of a multiline CHK; Clang reports the closing line.
-  (def- check-lines ((text str) (needle str)) -> (pair i64 i64)
-    (let* ((last (string-find text needle 0))
-           (first (if (< last 0) -1 (s/last-index-of (sub text 0 (+ last (len needle))) "CHK("))))
-      (if (< first 0)
-        (error (cat "unit assertion anchor not found: " needle))
-        (cons (len (s/split-lines (cat (sub text 0 first) "x")))
-              (len (s/split-lines (cat (sub text 0 last) "x")))))))
-
-  ;; 1 iff raw sys-exec status raw is a normal exit whose status byte is code & 255; signal deaths never match.
-  (def- exit-raw-ok ((raw i64) (code i64)) -> bool
-    (and (>= raw 0) (= raw (mod code 256))))
-
-  ;; Verify exit-raw-ok on real children (SIGKILL rejected, normal exit accepted); returns 0 ok, -1 failure.
-  (def- check-exit-raw () -> i64 (!io !exec)
-    (let* ((k (car (sys-exec (list "/bin/sh" "-c" "kill -9 $$") "")))
-           (n (car (sys-exec (list "/bin/sh" "-c" "exit 204") ""))))
-      (if (and (< k 0) (not (exit-raw-ok k 137)) (not (exit-raw-ok k 460)) (exit-raw-ok n 460)
-               (not (exit-raw-ok n 461)))
-        (progn (print "[OK] test_android_leaf_s (raw exit status: signal death rejected, normal exit accepted)") 0)
-        (progn (print-err (cat "[FAIL] test_android_leaf_s raw exit status self-test: kill " (str k) ", exit "
-                               (str n)))
-               -1))))
-
-  ;; The mutants change only the leaf, so compile the unit C in wd once to the object that every run links.
-  (def- build-unit-obj ((cc str) (wd str)) -> (list any) !exec
-    (sys-exec (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" (cat "-I" wd) "-c"
-                    (sh/path-join wd "am_android_leaf_unit.c") "-o" (sh/path-join wd "unit_mutant_c.o")) ""))
-
-  ;; Compile leaf source text src (hidden Alien-S, host target), link with the unit object, and run `unit_mutant ev`.
-  (def- run-unit-ev ((alien str) (cc str) (htgt str) (wd str) (src str)) -> (list any) (!fs !exec)
-    (let* ((ma (sh/path-join wd "mutant.aln"))
-           (mo (sh/path-join wd "mutant.o"))
-           (mb (sh/path-join wd "unit_mutant"))
-           (_ (write-file ma src))
-           (c1 (sys-exec (list alien "--alien-s" "--hidden" "--target" htgt "-O2" "--allow-static-mut" "--file" ma "--out-obj" mo) ""))
-           (c2 (if (= (car c1) 0)
-                 (sys-exec (list cc (sh/path-join wd "unit_mutant_c.o") mo "-o" mb) "")
-                 c1)))
-      (if (= (car c2) 0) (sys-exec (list mb "ev") "") (list -1 "" (nth 2 c2)))))
-
-  ;; Require the exact raw exit status and a diagnostic for the anchored assertion.
-  (def- leaf-mutants ((alien str) (cc str) (htgt str) (wd str) (lsrc str) (usrc str) (ms (list (vec str)))
-                      (bad i64)) -> i64 (!io !fs !exec)
-    (if (null ms)
-      bad
-      (let* ((m (car ms))
-             (patched (host/replace-once lsrc (at m 1) (at m 2)))
-             (r (run-unit-ev alien cc htgt wd (if (null patched) lsrc patched)))
-             (code (int (at m 3)))
-             (lines (check-lines usrc (at m 4)))
-             (prefix (cat "UNIT FAIL " (at m 3) " line "))
-             (first (cat prefix (str (car lines)) "\n"))
-             (last (cat prefix (str (cdr lines)) "\n"))
-             (err (nth 2 r)))
-        (if (and (not (null patched)) (exit-raw-ok (car r) code) (equal (cadr r) "")
-                 (or (equal err first) (equal err last)))
-          (progn (print (cat "[OK] test_android_leaf_s leaf mutant killed: " (at m 0) " (exit " (str (car r)) ", "
-                             (s/trim err) ")"))
-                 (leaf-mutants alien cc htgt wd lsrc usrc (cdr ms) bad))
-          (progn (print-err (cat "[FAIL] test_android_leaf_s leaf mutant survived: " (at m 0) " raw exit "
-                                 (str (car r)) " (want exit " (str (mod code 256)) ", " (s/trim first)
-                                 (if (equal first last) "" (cat " or line " (str (cdr lines)))) ")\n" (cadr r) err))
-                 (leaf-mutants alien cc htgt wd lsrc usrc (cdr ms) (+ bad 1)))))))
-
-  ;; Build the unit object; the unmutated leaf baseline must then pass `unit ev` with raw exit 0 and empty stdout / stderr.
-  (def- check-baseline ((alien str) (cc str) (htgt str) (wd str) (lsrc str)) -> i64 (!io !fs !exec)
-    (let* ((c (build-unit-obj cc wd))
-           (r (if (= (car c) 0) (run-unit-ev alien cc htgt wd lsrc) c)))
-      (if (and (= (car r) 0) (equal (cadr r) "") (equal (nth 2 r) ""))
-        (progn (print "[OK] test_android_leaf_s (unmutated `unit ev` baseline: raw exit 0, empty stdout / stderr)") 0)
-        (progn (print-err (cat "[FAIL] test_android_leaf_s unmutated `unit ev` baseline: raw exit " (str (car r))
-                               "\n" (cadr r) (nth 2 r)))
-               -1))))
-
-  ;; Turn state machine (am_and_s_turn / am_and_s_epoch) and patch commit outcome (am_and_s_commit) leaf mutants.
-  (def- verdict-leaf-mutants () -> (list (vec str))
-    (leaf-mutants!
-      (:chk "turn round cap off by one" "(or (< x 0) (>= x 16))" "(or (< x 0) (> x 16))" "470")
-      (:chk "turn env gate ignores a newer host gen" "(or (!= mg want) (> hg want))" "(!= mg want)" "471")
-      (:chk "AMMQ env gen reject not aborted" "((= x -5) (call-leaf am_and_s_tv 3 -15))"
-            "((= x -5) (call-leaf am_and_s_tv 1 -15))" "472")
-      (:chk "close during measure reports MEASURE_ENV" "((!= cr 0) (call-leaf am_and_s_tv 3 0))"
-            "((!= cr 0) (call-leaf am_and_s_tv 3 -15))" "473")
-      (:chk "failed AMMR reply not aborted" "(call-leaf am_and_s_tv 3 st) 0)" "(call-leaf am_and_s_tv 1 st) 0)" "474")
-      (:chk "commit epoch advances on an equal epoch" "((> ce prev) (return 2))" "((>= ce prev) (return 2))" "475")
-      (:chk "turn Pass-2 failure never rethrown" "(if (= rec 1) 0 13)" "(if (= rec 1) 0 5)" "480")
-      (:chk "recovery Pass-2 failure rethrown" "(if (= rec 1) 0 13)" "(if (= rec 1) 8 13)" "481")
-      (:chk "op 26 valid bit dropped" "(bit-or (shl 1024 32)" "(bit-or 0" "492")
-      (:chk "close during Pass 2 still publishes" "((!= (bit-and fl 4) 0) 0)" "((= (bit-and fl 5) 5) 0)" "482")
-      (:chk "failed turn commit not recovered" "(if (= rec 1) 16 6)" "(if (= rec 1) 16 2)" "483")
-      (:chk "failed recovery commit cleaned up like a turn" "(if (= rec 1) 16 6)" "(if (= rec 1) 6 6)" "484")
-      (:chk "effects delivered on rc == 0" "(if (> st 0) 512 0)" "(if (>= st 0) 512 0)" "485")
-      (:chk "code epoch advance bit lost" "(shl 32 ep)" "(shl 32 (bit-and ep 1))" "486")
-      (:chk "recovery adopts its code epoch" "((= rec 1) (call-leaf am_and_s_tv 256 0))"
-            "((= rec 1) (call-leaf am_and_s_tv 288 0))" "487")
-      (:chk "commit rc not read as a Java int" "(st i64 (call-leaf am_and_s_w32 rc))" "(st i64 rc)" "488")
-      (:chk "unknown flag bits accepted" "(bit-and fl -16)" "(bit-and fl -32)" "489")
-      (:chk "mounted bit ignored" "(if (!= (bit-and fl 8) 0) 1 0)" "0" "490")))
-
-  ;; Host leaf C gates: raw exit-status self-test, unmutated baseline, and leaf mutants.
-  (def check-leaf-gates ((root str) (wd str) (htgt str) (extra (list (vec str)))) -> i64 (!io !fs !fs-ro !exec)
-    (let ((cc (or (find-tool "clang") (find-tool "gcc"))))
-      (if (null cc)
-        (progn (print "[SKIP] test_android_leaf_s (leaf mutants): no C compiler found") 1)
-        (let* ((alien (sh/path-join root "build/alien"))
-               (lsrc (read-file (sh/path-join root "ext/touch/android/am_android_leaf_s.aln")))
-               (usrc (read-file (sh/path-join wd "am_android_leaf_unit.c")))
-               (ms (leaf-mutants!
-                     (:full "TAP ignores the Wave 3 enabled gate" "(if (= k 3) 1 w3)" "(if (= k 3) 1 0)" "460"
-                            "CHK(EV(e, 128, o, 72) == -102, 460);")
-                     (:chk "PAN velocity vx mask" "(shl (bit-and x2 65535) 16)" "(shl (bit-and x2 32767) 16)" "466")
-                     (:full "REFRESH outstanding BUSY dropped" "(return (if (!= (bit-and bits 1) 0) -21 0))"
-                            "(return 0)" "463" "CHK(EV(e, 128, o, 72) == want, 463);")
-                     (:full "TEXT_CHANGE rollover off by one" "(>= x0 0xffffff00)" "(> x0 0xffffff00)" "467"
-                            "CHK(EV(e, 128, o, 72) == 1, 467);"))))
-          (first-err!
-            (check-exit-raw)
-            (check-baseline alien cc htgt wd lsrc)
-            (if (> (leaf-mutants alien cc htgt wd lsrc usrc (append ms (append (verdict-leaf-mutants) extra)) 0) 0)
-              -1 0))))))
 )

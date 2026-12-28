@@ -1,0 +1,302 @@
+;;; C-ABI cases of the codec, geometry, ledger and grammar leaves behind the Android host. Codes keep the numbers of the
+;;; checks they had in C.
+(module android_cases.leaf_wire_rows
+  (import android_cases.rows :only (join))
+  (export wire-rows)
+
+  ;; Scalar properties, saturation, list geometry, measuring, gestures and insets (1-19). A result above a Java int
+  ;; packs two halves, or 256 over an error.
+  (def- scalar-rows () -> any
+    '(1 (s 0 3 16 1) (s 0 3 15 0) (s 0 22 7 1) (s 0 22 8 0) 2 (s 0 22 -1 0) (s 0 26 -5760 1) (s 0 99 0 0) (s 0 1 -1 1)
+      3 (s 1 3 224) (s 1 23 256) (s 1 50 0) 4 (s 2 max 1 max) (s 2 min -1 min) 5 (s 3 min 1 min) (s 3 5 7 -2)
+      6 (s 4 16 33554432) (s 4 0 0) (s 5 16 16 256) 7 (s 5 128 65536 64) (s 5 16 0 0)
+      8 (s 6 50000000 1000 100000000 128 45806196) (s 6 0 1000 5000 128 0)
+      9 (s 7 0 1000 500 0 8388608 0 1000 1) 10 (s 7 600 1000 500 0 8388608 0 1000 0)
+      11 (s 8 160 0 0 5 (tv 200 480)) (s 8 160 200 2 5 (tv 400 200))
+      12 (s 9 -1000 10 1) (s 9 1000 10 2) (s 9 10 -1000 3) (s 9 0 0 4)
+      13 (s 10 1000 0 2 100 1) (s 10 1000 0 1 100 0) (s 10 700 0 2 100 0)
+      14 (s 10 1000 600 2 100 0) (s 11 1024 1) (s 11 1023 0)
+      15 (s 12 2 0 12 1) (s 12 1 0 12 0) (s 12 0 1 17 1) (s 12 0 1 18 0)
+      16 (s 12 1 2 107 1) (s 12 1 2 108 0) (s 12 2 1 32 1) (s 12 3 0 0 0) (s 12 0 2 100 1) (s 12 0 3 100 0) (s 12 0 -1 100 0)
+      17 (s 99 0)
+      18 (s 13 100 32 0 800) (s 13 800 32 1 100) (s 13 -7 32 0 -56) (s 13 1 48 0 5) (s 13 -1 48 0 -5) (s 13 24 128 1 12)
+      (s 13 100 15 0 (tv 256 1)) (s 13 500000000 16 0 (tv 256 3)) (s 13 72057594037927935 16 0 (tv 256 2))
+      (s 13 536870912 16 1 (tv 256 2)) (s 13 536870911 128 1 268435456)
+      19 (s 14 0 900 1080 1280 1080 1280 0 380) (s 14 40 900 1040 1280 1080 1280 0 0) (s 14 -1 900 1080 1280 1080 1280 0 -2)
+      (s 14 0 0 0 380 1080 1280 1 380) (s 14 0 5 0 380 1080 1280 1 0) (s 14 0 0 0 1281 1080 1280 1 -3)
+      (s 14 0 0 0 0 0 1280 1 -1)))
+
+  ;; Strict UTF-8 (20-23) and the AMEV encoder (24-36).
+  (def- event-codec-rows () -> any
+    '(20 (utf8 (hex "f09f91bd") 1) (utf8 (hex "c080") 0) 21 (utf8 (hex "eda080") 0) (utf8 (hex "f4908080") 0)
+      22 (utf8 (hex "e282") 0) (utf8 "abc" 1) 23 (utf8 0 0 1) (c 99 0 0 -1)
+      24 (set64 f 9 8 65537 2 77 66 1234 -5 -1 2 3 4 55) (amev d 80 "hi" f 104 1 66)
+      25 (is32 d 0x56454d41 _ 9 _ 1) (is16 (+ d 4) 1 1) 26 (is8 (+ d 20) 2 _ 2) (is32 (+ d 24) 77 66 1234)
+      27 (is32 (+ d 36) 0xfffffffb 0xffffffff 0xffffffff _ _ _ 55) 28 (is8 (+ d 64) 104 105) 29 (amev d 60 "hi" f 104 1 -66)
+      30 (fill big 260 65) (amev (+ big 512) 324 big 260 f 104 1 324) (g16 (+ big 534) 260) (same (+ big 576) 260 65 1)
+      31 (amev d 128 big 65536 f 104 1 -1) 32 (set64 f 3 4 0 999 32 100 200 10 20 30 40 50 6) (amev d 128 0 0 f 104 2 108)
+      33 (is32 (+ d 16) 2) (is8 (+ d 20) 1) (is32 (+ d 36) 32 _ 100 _ _ 20 6)
+      34 (is8 (+ d 64) 13) (is32 (+ d 80) 0 _ 30 40 50 _ 6)
+      35 (amev d 19 0 0 f 104 0 -20) (amev d 20 0 0 f 104 0 20) 36 (amev d 128 0 0 f 96 0 -1) (amev d 128 0 0 f 104 3 -1)))
+
+  ;; AMEF records (40-46), then the AMBP header and op tape (47-59).
+  (def- packet-rows () -> any
+    '(40 (fill p 64 0) (copy p "AMEF") (p16 (+ p 4) 1) (set32 (+ p 8) 7 2 5) (p8 (+ p 20) 2) (p16 (+ p 22) 3) (copy (+ p 24) "abc")
+      (p32 (+ p 27) 6) (p8 (+ p 31) 4) (amef p 35 o 40 2) (is64 o 7 5 _ 6) 41 (is64 o _ _ 3298534889474 _ 8964)
+      42 (amef p 36 o 40 -9) (amef p 35 o 24 -5) 43 (p8 (+ p 21) 1) (amef p 35 o 40 -7) (p8 (+ p 21) 0)
+      44 (set8 (+ p 24) 192 128) (amef p 35 o 40 -8) (set8 (+ p 24) 97 98) 45 (p32 (+ p 12) 300) (amef p 35 o 40 -4) (p32 (+ p 12) 2)
+      46 (p8 p 88) (amef p 35 o 40 -2) (amef p 15 o 40 -1)
+      47 (fill b 160 0) (copy b "AMBP") (set16 (+ b 4) 1 1) (set32 (+ b 8) 1 1 4) (copy (+ b 20) (hex "010100000001")) (copy (+ b 26) (hex "0201"))
+      (set8 (+ b 31) 12 1) (set32 (+ b 44) 100 200) (copy (+ b 52) (hex "080100000003")) (p32 (+ b 59) 224)
+      (ambp b 63 t 512 16 0 0 4) (hdr b 63 63 h 32 16 4) (g64 (+ h 24) 4) (hdr b 63 63 h 24 16 -9) (hdr b 63 63 h 32 15 -1)
+      (hdr b 63 63 0 0 16 -9)
+      ;; Op 8 sees the 20-byte header and checks the exact packet length.
+      (hdr b 20 63 h 32 16 4) (hdr b 20 28 h 32 16 4) (hdr b 20 27 h 32 16 -6) (hdr b 20 19 h 32 16 -2) (hdr b 21 20 h 32 16 -2)
+      (hdr b 19 63 h 32 16 -2) (hdr b 20 4194305 h 32 16 -2) (hdr b 63 0 h 32 16 -2)
+      48 (is64 t 1 1 1 4 (tv 1 257) (tv 1 2)) 49 (is64 (+ t 48) (tv 1 12) 0 (tv 200 100) (tv 1 776) 224)
+      50 (ambp b 64 t 512 16 0 0 -1049) (ambp b 63 t 40 16 0 0 -26) 51 (ambp b 63 t 512 15 0 0 -1) (ambp b 63 t 512 16 1 0 -7)
+      52 (p32 (+ b 59) 5) (ambp b 63 t 512 16 0 0 -784) (p32 (+ b 59) 224)
+      53 (p16 (+ b 6) 0) (ambp b 63 t 512 16 0 0 -8) (ambp b 63 t 512 16 1 5 -8) 54 (p32 (+ b 12) 2) (ambp b 63 t 512 16 1 1 4)
+      (p16 (+ b 6) 1) (p32 (+ b 12) 1) 55 (p8 (+ b 20) 32) (ambp b 63 t 512 16 0 0 -11) (p8 (+ b 20) 1)
+      56 (p8 (+ b 25) 12) (ambp b 63 t 512 16 0 0 -12)
+      57 (fill (+ b 20) 140 0) (p32 (+ b 16) 2) (copy (+ b 20) (hex "010200000009")) (p8 (+ b 26) 13) (set32 (+ b 27) 2 7 100 _ 10 64 6400 _ _ _ _ _ 3 4)
+      (ambp b 83 t 512 16 0 0 2) (is64 (+ t 40) (tv 2 13) (tv 100 7)) 58 (is64 (+ t 56) (tv 10 0) 64 6400 _ _ (tv 4 3) 0)
+      59 (p64 (+ b 51) 6401) (ambp b 83 t 512 16 0 0 -278)))
+
+  ;; Gesture classification (60-66) and the AMMQ pre-pass (67-72).
+  (def- gesture-rows () -> any
+    '(60 (set64 e 0 0 1000 1 2000 0 1100 (tv 1 1)) (gest e 64 o 48 0 9 0 0 1) (is64 o 1 9 2 2000 _ 100)
+      61 (gest e 64 o 48 0 9 0 2 3) (is64 o 3 _ _ _ _ 0) 62 (set64 e 0 0 0 1 10 10 600 (tv 1 1)) (gest e 64 o 48 5 0 0 0 0) (is64 o _ 5 _ _ _ 600)
+      63 (set64 e 0 0 0 1 0 2000 300 (tv 1 1)) (gest e 64 o 48 0 0 3 0 2) (is64 o _ 3 _ 2000) 64 (gest e 64 o 48 0 0 3 0 0 1 3)
+      65 (p64 (+ e 56) (tv 3 1)) (gest e 64 o 48 0 0 3 0 3) 66 (p64 (+ e 56) (tv 1 2)) (gest e 64 o 48 0 0 3 0 3) (gest e 64 o 40 0 0 3 0 -1) (traces 300000 = 0x232fa1d0df8b797)
+      67 (fill q 46 0) (copy q "AMMQ") (set16 (+ q 4) 1 2) (p64 (+ q 8) 0x1122334455667788) (set32 (+ q 16) 5 1 9) (set16 (+ q 28) 1 400)
+      (set32 (+ q 32) 224 1000) (set16 (+ q 40) 3 2) (copy (+ q 44) "hi") (ammq q 46 r 40 rec 24 0x1122334455667788 2 5 5 1)
+      68 (is32 r 0x524d4d41 _ 0x55667788 _ 5 1 9) (g8 (+ r 6) 2) 69 (is64 rec (tv 44 9) (tv 131075 26214401) (tv 1000 224))
+      70 (ammq q 46 r 40 rec 24 0x1122334455667788 2 6 5 -5) (ammq q 46 r 40 rec 24 0x1122334455667788 2 5 6 -5)
+      71 (ammq q 46 r 40 rec 24 1 2 5 5 -4) (ammq q 45 r 40 rec 24 0x1122334455667788 2 5 5 -9)
+      72 (ammq q 46 r 30 rec 24 0x1122334455667788 2 5 5 -6) (ammq q 46 r 40 rec 16 0x1122334455667788 2 5 5 -7)))
+
+  ;; Service JSON (80-88), HTTPS, asset, host and path grammars (89-96).
+  (def- grammar-rows () -> any
+    '(80 (json (hex "7b227469746c65223a22545c7530306539222c2274657874223a22785c75443833445c7544433744222c2275726c223a2268747470733a2f2f612e6578616d706c652f70227d") 1 0)
+      81 (is64 o 5 3 12 5 20 19) 82 (eq d (hex "7469746c6554c3a97465787478f09f91bd75726c68747470733a2f2f612e6578616d706c652f70") 1)
+      83 (json "{\"text\":\"a\",\"text\":\"b\"}" 1 -26) (json "{\"title\":\"a\",\"text\":\"b\"}" 2 -26)
+      84 (json "{}" 1 -26) (json "{\"text\":\"\"}" 2 -26) (json "{\"url\":\"http://x.com/\"}" 3 -26)
+      85 (json "{\"text\":\"\\u0000\"}" 1 -26) (json "{\"text\":\"\\uDC00\"}" 1 -26)
+      86 (json "{\"text\":\"a\"} x" 1 -26) (json " { \"url\" : \"https://ab.cd/\" } " 3 0) (g64 o -1)
+      87 (json "{\"t\\u0065xt\":\"\\n\\\"\"}" 2 0) (is64 o _ _ 4 2) (is8 (+ d 4) 10 34)
+      88 (json "{\"text\":\"a\"}" 4 -26) (json (hex "7b2274657874223a226101227d") 1 -26)
+      89 (url "https://a.example/p" 1) (url "https://Example.com/" 0) (url "https://a.b" 1) (url "https://1.2/" 0)
+      90 (url "https://ex.com/%zz" 0) (url "https://ex.com/%2F" 1) (url "https://u@ex.com/" 0) (url "http://ex.com/" 0)
+      91 (uri "abc_1" 0 1) (uri "ABC" 0 0) (uri "bundle://abc" 1 1) (uri "bundle://" 1 0)
+      92 (uri "cdn.example" 2 1) (uri "-a.com" 2 0) (uri "/a/b.png" 3 1) (uri "/a/../b" 3 0) (uri "/a/" 3 0)
+      93 (uri "/a/b" 4 1) (uri "/a.b" 4 0) (uri "https://cdn.example/a.png" 5 19) (uri "https://cdn.example/a.png" 6 0)
+      (uri "https://cdn.example/ab" 6 19) (uri "https://cdn.example/ab" 7 0) (uri "https://cdn.example/ab" -1 0)
+      94 (fill d 65 97) (uri d 65 0 0) (uri d 64 0 1)
+      ;; A path split into two chunks at any index gets the whole path's verdict.
+      95 (paths "/" 3) (paths "/a/b.png" 2) (paths "/a/../b" 0) (paths "/a/" 0) (paths "/." 0) (paths "/.." 0)
+      (paths "/..." 2) (paths "/a/./b" 0) (paths "//" 0) (paths 0 0 0) (paths "a/b" 0) (paths "/a.b" 2)
+      (paths "/.a/..b" 2) (paths "/A-z_9" 3) (paths "/a//b" 0) (paths "/a/b/" 0) (paths "/a?" 0)
+      96 (path_step 0 1 0 1 -1) (path_step "/" -1 1 -1) (path_step "/" 32 1 -1) (path_end 0 1 0) (path_end 32 1 0)
+      97 (fill sd 256 32) (copy sd "https://cdn.example/a.png?q=%2F#x/a/b_c/../d.png  bundle://asset_01-9.zprogressbar/image/header  {\"url\":\"https://a.b-c.io/~x\"} cdn.example.com:443/%zz//a/./b abc.def_9-1.2.3.4:80 button link text")
+      (texts 60000 = 0x1cd4bac84ed69e3c)))
+
+  ;; Null and negative-length slices of every direct entry point (110-125, 190-199). They fail closed.
+  (def- slice-rows () -> any
+    '(110 (ok 0 0 1) (ok 0 1 0) (ok p -1 0) (ok p 3 1) 111 (utf8_ok 0 4 0) (utf8_ok p -1 0) (utf8_ok 0 0 1)
+      112 (ascii_id 0 3 64 0) (ascii_id p -3 64 0) 113 (amev 0 128 0 0 f 104 0 -1) (amev d -5 0 0 f 104 0 -1)
+      114 (amev d 128 0 4 f 104 1 -1) (amev d 128 p -2 f 104 1 -1) 115 (amev d 128 0 0 0 104 0 -1) (amev d 128 0 0 f -104 0 -1)
+      116 (amev_rec 0 44 0 1 0 0 0 0 0 0 0 0 0 0 -1) 117 (amef2 0 16 o 48 -1) (amef2 p -3 o 48 -1) (amef2 p 3 0 48 -1)
+      118 (ambp_hdr 0 20 t 512 20 16 0 0 -2) (ambp_hdr p -20 t 512 20 16 0 0 -2) (ambp_hdr p 3 0 32 20 16 0 0 -2)
+      (ambp2 0 20 t 512 0 16 0 0 -2) 119 (ambp_tree 0 9 t 512 0 4 1 0 -10) (ambp_prop 0 9 t 512 0 4 8 0 -10)
+      (ambp_geom p -1 t 512 0 4 12 0 16 -10) 120 (within 0 32 0 0 128 0) (gesture 0 64 o 48 1 2 3 0 0 0 -1)
+      (gesture f -32 o 48 1 2 3 0 0 0 -1) (gesture f 32 0 48 1 2 3 0 0 0 -1)
+      121 (ammq2 0 24 d 128 t 512 0 0 0 0 -1) (ammq2 p 3 d -1 t 512 0 0 0 0 -1)
+      122 (hex4 0 4 0 -1) (put_utf8 0 4 0 65 -1) (ws 0 3 0 -1) (json_str 0 3 d 8 0 0 -1) (json_str p 3 0 8 0 0 -1)
+      123 (url_ok 0 20 0) (key_id 0 5 0 5 0) (uri 0 12 5 0) (path_ok 0 1 0 1 0 0) (host_ok 0 5 0 5 0) (asset_ok 0 3 0 3 0)
+      124 (svc_json 0 2 d 128 o 48 1 -26) (svc_json p 3 d -1 o 48 1 -26)
+      125 (utf8 0 5 -1) (utf8 p -1 -1) (amef p 3 0 8 -1) (c 4 p 3 d 64 0 24 -1)
+      190 (img_call 0 13120 0 0 1 0 0 -1) (img_call lg 13112 0 0 1 0 0 -1) 191 (img_call lg 13120 12 0 0 0 0 -1) (img_call lg 13120 -1 0 0 0 0 -1)
+      192 (img_call lg 13120 1 130 1 0 0 -1) (img_call lg 13120 8 -1 0 0 0 -1) 193 (img_ok 0 13120 0) (img_ok lg -13120 0) (img_report 0 8 0 -1)
+      194 (img_clear lg 13120 130 1 -1) (img_uncache 0 0 0 -1) 195 (img_fits 0 13120 0 0 0) (img_evict 0 13120 0 0 0)
+      196 (img_reserve lg 13120 200 1 0 0 0) (img_release 0 13120 0 1 0) 197 (img_slot lg 13120 3 -5 0 0 0) (img_wait 0 13120 7 0 0 0)
+      198 (img_purge 0 13120 0 0) (img_teardown 0 13120 0) (img_lru 0 1 0)
+      199 (img_alloc lg 8 0 0) (draw_rect 0 32 1 1 1 1 0 -1) (img_link 0 13120 88 -1) (img_link lg 13120 13113 -1) (img_link lg 13120 -8 -1)
+      (img_unlink 0 13120 0 -1) (img_unlink lg 13120 130 -1) (img_mru lg 13120 -1 -1) (nav 0 24 o 32 0 0 1 1 -1) (nav lg 24 0 24 0 0 1 1 -1)
+      (c 9 0 0 -1) (c 16 0 0 -1)))
+
+  ;; Image ledger (130-161, 210-219). Word 0 is the cached pixels, 5 in-flight, 7 cached, 9 waiting, 10 reports, 11 and 12
+  ;; the LRU list, 16 the queue and 80 the reports. (slot s f) is field f of slot s. `sum` pins the whole ledger.
+  (def- image-rows () -> any
+    '(210 (fill lg 13120 0) (rep 4 (img 0 0 1 (+ i 1)) (img 1 i 4194304 0 i 1) (img 2 i 1 1))
+      211 (g64 lg 16777216) (img 3 0 1) (img 4 1 1 1) 212 (is64 (w lg 11) 3 2) (g64 (slot 1 10) 0) (g64 (slot 0 10) 2) (sum lg 13120 = 0x75c867838dd81ed1)
+      213 (img 0 0 1 5) (img 1 4 8388608 0 9 1) (g64 (w lg 10) 2) (is64 (w lg 80) 2 3) 214 (img 11 2) (is64 (w lg 80) 0 1)
+      215 (img 2 4 1 1) (img 11 3) (g64 (w lg 82) 4) (sum lg 13120 = 0x52561b3883b9ae50)
+      216 (img 4 1 1) (img 6 1 1) (g64 (w lg 11) 1) (g64 (slot 4 9) 1) 217 (img 10 2) (is64 (w lg 11) 0 0) (sum lg 13120 = 0x27af910dfe15df1b)
+      ;; A waiting bit with no queue entry fails UNWAIT and leaves the queue alone.
+      218 (fill lg 13120 0) (img 0 0 1 1) (img 7 0 1 1) (img 0 0 1 2) (img 7 1 2 1) (img 0 0 1 3) (p64 (slot 2 0) 8)
+      219 (img 8 2 0) (g64 (w lg 9) 2) (is64 (w lg 16) 0 1) (g64 (slot 2 0) 8)
+      130 (fill lg 13120 0) (img 0 0 1 1) (img 1 0 1048576 4194304 1 1) (img 1 0 1048576 0 2 0) 131 (img 0 0 1 2) (img 1 1 1048576 4194304 3 1)
+      132 (img 0 0 1 3) (img 1 2 1048576 0 4 0) (g64 (w lg 10) 1) (g64 (w lg 80) 2) (g64 (slot 2 0) 0)
+      133 (img 5 1 1 1) (g64 (w lg 5) 2) (g64 lg 2097152) (img 5 1 0 999 1) (g64 (slot 1 7) 999)
+      134 (img 5 1 1 1) (img 2 1 1 0) (g64 (w lg 5) 1) (g64 (w lg 10) 1) (g64 (w lg 80) 1)
+      135 (img 3 1 0) (img 5 1 0 1000 0) (is64 (w lg 3) 2 1) (sum lg 13120 = 0x7901467d21f539bf)
+      136 (img 0 0 1 2) (img 1 1 1048576 512 5 1) (img 5 1 1 1) (img 5 1 0 1001 1) 137 (img 2 1 1 1) (is64 (slot 1 0) 1 1048576) (img 3 1 1)
+      138 (img 6 1 1) (g64 (w lg 10) 1) (img 2 0 1 1) (img 4 0 1 1) (g64 (slot 0 2) 1)
+      139 (rep 63 (img 0 0 1 (+ i 2)) (img 1 (+ i 1) 4096 100 (+ i 10) 1) (img 2 (+ i 1) 1 1))
+      140 (img 0 0 1 65) (g64 (w lg 7) 64) (img 1 64 4096 100 99 1) (g64 (w lg 10) 1) (g64 (w lg 80) 1)
+      141 (img 2 64 1 1) (g64 (w lg 7) 64) (img 3 0 1) 142 (img 4 0 1) (img 4 0 0) (img 6 0 1) (g64 (w lg 7) 63)
+      143 (img 11 63) (g64 (w lg 10) 63) 144 (g64 (w lg 80) 2) (sum lg 13120 = 0x2fd83e948a64ee26)
+      ;; A cached slot reserved again for a new decode keeps its pins and replaces its bytes on commit.
+      145 (img 4 2 1 1) (img 1 2 8192 0 7 1) (img 2 2 1 1) 146 (is64 (slot 2 0) 1 8192 1) (sum lg 13120 = 0xef7a3ba8c1ad09c7)
+      150 (fill lg 13120 0) (img 0 0 1 1) (img 7 0 5 1) (img 0 0 1 2) (img 7 1 3 1) (img 0 0 1 3) (img 7 2 5 1) (img 0 0 2 4) (img 7 3 1 1)
+      (img 0 0 2 5) (img 7 4 9 1) (img 0 0 2 6) (img 7 5 3 1) 151 (g64 (w lg 9) 6) (is64 (w lg 16) 3 1 5 0 2 4)
+      152 (img 7 1 0 1) (g64 (w lg 17) 1) (g64 (slot 1 8) 3) 153 (img 8 5 1) (g64 (w lg 9) 5) (g64 (w lg 18) 0) (g64 (w lg 10) 1) (img 8 5 0)
+      154 (img 1 0 4096 0 1 1) (img 2 0 1 1) (g64 (slot 0 0) 9) (sum lg 13120 = 0x54bdbc106938bd02) 155 (img 9 0 1 0) (g64 (w lg 9) 3) (is64 (w lg 16) 1 0 2)
+      156 (img 9 0 2 1) (g64 (w lg 7) 0) (is64 (w lg 9) 0 3) (sum lg 13120 = 0x35c987152b76e013)
+      157 (fill lg 13120 0) (rep 64 (img 0 0 1 (+ i 1)) (img 7 i (- 100 i) 1)) (rep 6 (img 0 0 1 65) (img 7 64 (- 36 i) 0))
+      158 (g64 (w lg 9) 64) (g64 (w lg 16) 63) (g64 (slot 63 8) 37) (sum lg 13120 = 0x8b2f66047f3a8835)
+      159 (img 0 0 1 65) (img 1 64 8192 50 1 1) (img 10 1) (g64 (w lg 6) 1) (g64 (w lg 9) 0) 160 (g64 (w lg 10) 65) (is64 lg 0 0) (g64 (w lg 5) 0)
+      (img 10 0) (sum lg 13120 = 0xf9620674c7ac2dfb) 161 (img 0 0 1 1) (img 1 0 4096 0 1 0) (img 0 0 1 1) (img 7 0 1 0) (g64 (w lg 10) 1)
+      200 (images 100000 = 0xb7964368a8d989b)))
+
+  ;; Draw rectangles, decode sides, list checks, accessibility and navigation (170-189).
+  (def- geometry-rows () -> any
+    '(170 (rect o 32 1600 1600 400 200 0 0) (is64 o 0 400 1600 800) 171 (rect o 32 1600 1600 400 200 1 0) (is64 o -800 _ 3200 1600)
+      172 (rect o 32 1000000 1000000 4096 1 1 0) (is64 o -2047500000 _ 4096000000 1000000) 173 (rect o 32 1600 800 100 100 2 0) (is64 o 0 _ 1600 800)
+      174 (rect o 32 0 100 100 100 0 0) (is64 o _ _ 0) (rect o 24 1 1 1 1 0 -1)
+      175 (s 15 0 100 16 0) (s 15 1600 800 32 200) (s 15 32000 1600 48 1024) (s 15 max 1 16 1024) (s 15 1 max 128 1024) (s 15 16383 1 16 1024)
+      (s 15 16000 1 16 1000) (s 15 max 1 16 300 7 1 300) 176 (s 15 100 100 0 7) (s 15 1600 1600 48 80 60 1 80) (s 15 1600 1600 48 0 -1 1 0)
+      177 (s 16 4096 4096 1) (s 16 4097 100 0) (s 16 0 100 0)
+      178 (s 17 10 64 16 0 6400 500 0 0) (s 17 10 64 16 0 6400 500 200 -2) (s 17 256 65536 128 0 0 0 0 -1) (s 17 8 64 16 -1 64 64 0 0)
+      179 (s 18 5 1 129) (s 18 6 1 128) (s 18 4 3 147) (s 18 4 0 2 160) (s 18 4 1 4 64) (s 18 4 1 8 0) (s 18 4 -1 0) (s 18 4 7 0)
+      180 (set64 e 1 10 1 1 10 1 2 20 1) (set64 f 1 10 1 2 20 1 1 10 1) (navs e 72 o 24 1 5 2 0 1) (is64 o 2 10 20)
+      181 (navs f 72 o 24 2 5 0 1 2) (is64 o 1 20 10) 182 (navs (+ e 48) 24 o 24 0 5 1 0 1) (is64 o _ 5 20) 183 (navs (+ f 24) 24 o 24 1 5 0 2 2)
+      (is64 o _ 20 5) 184 (navs e 72 o 24 1 5 0 0 0) (navs e 48 o 24 1 5 2 0 0) 185 (p64 (+ e 64) 2) (navs e 72 o 24 1 5 2 0 0) (p64 (+ e 64) 1)
+      (p64 (+ e 32) 11) 186 (navs e 72 o 24 1 5 2 0 0) (navs e 71 o 24 1 5 2 0 -1) 187 (navs e 72 o 16 1 5 2 0 -1) (navs e 72 o 24 4 5 2 0 -1)
+      ;; The result may overlap the pushed entries, which are read first.
+      188 (p64 (+ e 32) 10) (navs e 72 (+ e 48) 24 1 5 2 0 1) (is64 (+ e 48) 2 10 20) 189 (set64 e 1 10 1 1 10 1 2 20 1) (navs e 72 (+ e 8) 24 1 5 2 0 1)
+      (is64 (+ e 8) 2 10 20) (rect o 32 max 1 4 2 0 0) (is64 o 0x3ffffffffffffffe 0 2 1) (rect o 32 max 1 4 2 1 0)
+      (is64 o 0 0xe000000000000000 max 0x4000000000000000) (rect o 32 1 max 4 1 1 0) (is64 o 0xc000000000000001 0 max max)
+      (rect o 32 100 100 2147483648 1 0 0) (is64 o _ _ 0) (muldiv max 2 4 1 0x4000000000000000) (muldiv 7 0 3 0 0)))
+
+  ;; Window insets (220-234, 261-264). State words 0 to 8 are the committed environment, 9 its flag, 10 to 19 the pending
+  ;; one, 20 the next generation and 21 the force latch.
+  (def- insets-rows () -> any
+    '(220 (fill st 176 0) (p64 (w st 20) 1) (set64 g 32 6000 12000 100 100 0 0 0 0) (ins g 72 st 4 0 -1) (p64 (w g 8) lim) (ins g 72 st 4 0 -1) (p64 (w g 8) 1)
+      221 (ins 0 0 st 3 0 -3) (ins g 64 st 0 0 0) (is64 (w st 18) 1 1) (p64 (w g 7) 2400) 222 (ins g 64 st 0 0 0) (ins 0 0 st 3 0 0) (is64 (w st 7) 2400 1)
+      223 (ins g 64 st 0 0 0) (g64 (w st 18) 1) (ins 0 0 st 3 0 0) (g64 (w st 8) 1) (g64 (w st 20) 2)
+      224 (copy e g 72) (p64 (w e 7) 0) (ins e 72 st 4 0 -15) (ins g 72 st 4 0 0) (p64 (w e 8) 2) (ins e 72 st 4 0 0) (ins e 71 st 4 0 -1) (ins g 64 st 0 0 0)
+      225 (ins 0 0 st 1 0 2) (g64 (w st 18) 2) (ins 0 0 st 3 0 0) (g64 (w st 8) 2) 226 (ins 0 0 st 2 8 0) (g64 (w st 21) 1) (ins g 64 st 0 0 0)
+      (g64 (w st 18) 8) (ins 0 0 st 3 0 0) (g64 (w st 8) 8) (g64 (w st 20) 9) (ins 0 0 st 2 0 0) (sum st 176 = 0xc73ae6d247ca0076)
+      227 (ins 0 0 st 2 lim -2) (c 12 0 0 st 168 0 0 3 -1) (p64 (w st 20) 4294967039) (ins 0 0 st 1 0 4294967039) (ins 0 0 st 1 0 -2)
+      228 (p64 (w g 1) 536870912) (ins g 64 st 0 0 -1) (ins g 63 st 0 0 -1) (ins g 64 st 9 0 -1)
+      ;; Publish: the committed environment is the one that ran, and the latch follows the operand.
+      261 (set64 h 32 6000 12000 100 100 0 0 2400 5) (fill st 176 0) (p64 (w st 20) 1) (ins h 72 st 5 1 0) (eq st h 72 1) (g64 (w st 9) 1) (is64 (w st 20) 6 1)
+      262 (ins g 64 st 0 0 -1) (ins 0 0 st 1 0 7) (ins 0 0 st 2 9 0) (p64 e 48) (ins e 64 st 0 0 0) (g64 (w st 10) 48) (is64 (w st 18) 9 1)
+      263 (p64 (w h 7) 0) (p64 (w h 8) 6) (ins h 72 st 5 0 0) (eq st h 72 1) (is64 (w st 19) 0 9 0)
+      264 (copy d st 176) (ins h 72 st 5 0 0) (ins h 71 st 5 1 -1) (ins 0 0 st 5 1 -1) (p64 (w h 7) 1) (ins h 72 st 5 1 -1) (p64 (w h 8) 5) (ins h 72 st 5 1 -1)
+      (p64 (w h 8) lim) (ins h 72 st 5 1 -1) (eq d st 176 1)
+      229 (set64 h 32 6000 12000 400 300 100 200 3000 1) (root h 72 0 0 0 1) (set64 e 16 -50 -20 10 10 10 10 10 1) (root e 72 0 0 0 0)
+      230 (root h 72 o 32 1 0) (is64 o 100 400 5700 8600) 231 (root e 72 o 32 1 0) (is64 o 0 0 0 0) 232 (root h 72 o 24 1 -1) (root h 56 o 32 1 -1)
+      233 (root h 72 (w h 5) 32 1 0) (is64 (w h 5) 100 400 5700 8600)
+      234 (set64 e 16 max max min max max min min) (root2 e 64 o 32 0) (is64 o 2147483647 0 0 0) 210 (insets 200000 = 0xc16ac6c4cf083d28)))
+
+  ;; Deep-link queue (235-244): word 0 its size, 1 the epoch, 2 the next id, 3 to 6 the counters, 7 mounted, 8 torn down,
+  ;; 10 and 11 the last drops, 43 the ids and 59 their epochs.
+  (def- link-rows () -> any
+    '(235 (fill dl 600 0) (is64 dl 0) (set64 (w dl 1) -1 1) (rep 16 (link 0 1 (+ i 1))) (rep 4 (link 0 1 0)) (is64 (w dl 10) 0 2)
+      236 (is64 dl 16 _ _ 4) (link 3 0 -1) 237 (link 1 0 -1) (link 1 -1 -1) 238 (link 1 1 0) (link 3 0 0) (g64 (w dl 59) 1)
+      239 (link 4 999 -1) (link 4 1 0) (link 4 2 1) (g64 dl 14) (g64 (w dl 45) 3) (sum dl 600 = 0xa8c5a14264cf29e2)
+      239 (fill d 600 0) (p64 (w d 2) -1) (dl d 600 0 1 -1) (is64 d 0 _ _ _ _ _ _ _ _ 0)
+      240 (link 2 2 0) (is64 dl 0 _ _ _ 14) (g64 (w dl 10) 14) 241 (link 2 1 -2) (link 2 0 -1) 242 (link 0 0 0) (g64 (w dl 11) 1) (g64 (w dl 5) 1) (link 0 1 17)
+      243 (link 5 0 1) (link 5 0 0) 244 (link 0 1 0) (g64 (w dl 11) 0) (g64 (w dl 6) 1) (dl dl 599 0 1 -3) (sum dl 600 = 0x5a3b51c45710efec) 211 (links 200000 = 0x4aa26446790ca26e)))
+
+  ;; Wave 3 nodes, roles, identifiers and point rounding (245-260). Operands of op 20 are IEEE double bits.
+  (def- policy-rows () -> any
+    '(245 (s 19 7 0 0 0 0) (s 19 0 1 0 0 1) (s 19 7 10 0 0 2) (s 19 7 2 0 0 3) 246 (s 19 7 32 0 0 4) (s 19 7 8 0 0 5) (s 19 7 28 0 0 0) (s 19 4 128 0 0 6)
+      247 (s 19 8 384 0 0 0) (s 19 9 128 0 0 6) (s 19 4 512 0 0 7) 248 (s 19 4 1536 0 0 0) (s 19 4 0 8 0 8) (s 19 6 2048 0 1 9)
+      249 (s 19 6 2048 0 0 0) (s 19 5 2048 7 1 0) (s 19 5 2048 0 -1 9) (s 19 5 0 0 -1 0) (scalars 19 500000 (rnd -1 14) (rnd 0 4096) (rnd -1 34) (rnd -2 12) 0 0 0 = 0xbb6f90dba7a2fd7)
+      250 (uri 0 0 7 1) (uri "button" 7 2) (uri "image" 7 3) (uri "header" 7 4) 251 (uri "link" 7 5) (uri "text" 7 6) (uri "progress" 7 7)
+      252 (uri "progressbar" 7 7) (uri "Button" 7 0) (uri "progressba" 7 0) (uri "texts" 7 0) (uri "progresses" 7 0) (uri "a" 9 0)
+      253 (uri "a.b_c-9" 8 1) (uri "A" 8 0) (uri 0 0 8 0) (uri "a b" 8 0)
+      254 (s 20 0x4025000000000000 0 168) (s 20 0xc025000000000000 1 -168) (s 20 min 0 0) (s 20 min 1 0)
+      255 (s 20 0xbff0000000000000 0 (tv 256 1)) (s 20 0x418312d000000000 0 (tv 256 2)) (s 20 0x4180000000000000 1 (tv 256 3))
+      256 (s 20 0xc180000000000000 1 -536870912) (s 20 0x4006000000000000 2 44) (s 20 0 2 (tv 256 1)) (s 20 0x41cdcd6500000000 2 128)
+      257 (s 20 0x3fb999999999999a 2 16) (s 20 0x3ff0000000000000 3 (tv 256 1)) (s 20 0xc000000000000000 2 (tv 256 1)) (s 20 0x7e37e43c8800759c 1 (tv 256 2))
+      258 (s 20 0x7ff8000000000000 1 (tv 256 1)) 259 (q4_round 0x3f9fffffffffffff 1) (q4_round 0x3f9ffffffffffffe 0) 260 (doubles 600000 = 0x21a8a02d34f73d7d)))
+
+  ;; UTF-16 byte counts (300-308), the Wave 3 property, viewport and receipt policies (310-317). `pend` is the state bit of
+  ;; an unpaired high surrogate.
+  (def- count-rows () -> any
+    '(300 (set16 u 55357 56445 97) (u16 u 6 0 100 5) (u16 u 2 0 100 pend) (u16 (+ u 2) 4 pend 9 5)
+      301 (set16 (+ u 8) 56320 55296 98 _ 233 8364 55296) (u16 (+ u 8) 6 0 100 3) (u16 (+ u 16) 6 0 100 0x4000000000000005)
+      302 (u16 u 6 0 3 4) (u16 u 6 0 4 5) (u16 u 6 0 0 4) 303 (u16 (+ u 4) 2 pend 1 2) (u16 (+ u 4) 2 pend 0 1)
+      304 (u16 0 2 0 9 -1) (u16 u 3 0 9 -1) (u16 u -2 0 9 -1) 305 (u16 u 2 -1 9 -1) (u16 u 2 0 -1 -1) (u16 u 2 0x2000000000000000 9 -1)
+      306 (u16 0 0 0x4000000000000007 9 0x4000000000000007) (u16 u 6 0 max 5) 307 (c 15 u 6 0 0 0 0 0 100 5) (c 15 u 6 0 0 0 0 0 -1 -1)
+      308 (units 40000 = 0xe2ca70283e90f2cc) 310 (scalars 21 396000 (grid -1 5) (grid -1 132) (grid -1 15) edge 0 0 0 = 0xdda14211720f36ae)
+      311 (s 21 2 11 4 0 (tv 1 1)) (s 21 0 18 4 1 (tv 256 1)) (s 21 0 20 4 1 (tv 256 2)) (s 21 1 103 4 0 (tv 1 0)) (s 21 0 3 4 1 0)
+      312 (s 22 1 16 32 5 5 1 13) (s 22 1 16 32 5 5 0 11) (s 22 0 16 32 5 4 1 10) (s 22 1 16 16 6 5 1 13) (s 22 1 16 16 5 5 1 10)
+      ;; Insets alone keep the views. A font change or a new scale resets them.
+      317 (s 22 1 16 16 6 5 0 12) (s 22 1 16 16 6 5 2 13) (s 22 1 16 32 6 5 0 13)
+      313 (s 22 1 16 32 4294967039 lim 1 -1) (s 22 1 16 16 lim lim 1 -1)
+      314 (scalars 22 200000 (rnd -1 3) (rnd 16 3) (rnd 16 3) (rnd -1 8) (near 3) (rnd 0 3) 0 = 0x68ac6dd74d0d13)
+      (scalars 22 200000 (rnd -1 3) (rnd 16 3) (rnd 16 3) edge (near 3) (rnd 0 3) 0 = 0x7cf471aaafe16ae6)
+      315 (scalars 23 200000 (rnd -20 1100) (rnd -20 1100) (rnd -20 1100) (rnd -1 3200) 0 0 0 = 0xaf79c9967da73b88)
+      (scalars 23 200000 (rnd -20 420) (rnd -20 420) (rnd -20 320) (rnd -1 3200) 0 0 0 = 0x3883ab36dee1174d)
+      316 (s 23 1024 0 0 -1 0) (s 23 1025 0 0 -1 1) (s 23 0 0 342 1026 0) (s 23 0 0 342 1025 2) (s 23 600 425 0 -1 2) (s 23 -1 0 0 0 1)))
+
+  ;; LongTable rehash (400-409): new keys at nk and the slot map at mp, both filled with 0xA5 before a reject.
+  (def- table-rows () -> any
+    '(400 (tbl_home 0 7 0) (tbl_home 0 1023 0) (tbl_home 1 7 4) (tbl_home 1 1023 428) (tbl_home -1 7 5) (tbl_home -1 1023 429) (tbl_home max 7 5) (tbl_home max 1023 429) (tbl_home 0x8000000000000002 7 0) (tbl_home 0x8000000000000002 1023 856) (tbl_home 0x123456789a 7 7) (tbl_home 0x123456789a 1023 599)
+      401 (rep 16 (p64 (w old i) (+ (<< i 3) 1))) (fill nk 4096 165) (fill mp 2048 165) (tbl old 128 nk 96 mp 128 -1) (tbl old 128 nk 32 mp 128 -1)
+      (tbl old 128 nk 130 mp 128 -1) (tbl old 127 nk 256 mp 127 -1) (tbl old 128 nk 256 mp 120 -1) (tbl old 128 nk 128 mp 128 -1)
+      (c 16 0 128 nk 256 mp 128 -1) (c 16 old 128 0 256 mp 128 -1) (tbl 0 128 nk 256 mp 128 -1) (tbl old 128 0 256 mp 128 -1) (tbl old 128 nk 256 0 128 -1)
+      (tbl old -8 nk 256 mp -8 -1) (tbl old min nk 256 mp min -1) (tbl old 128 nk -8 mp 128 -1) (tbl old 128 nk min mp 128 -1)
+      (tbl old 128 nk 256 mp -8 -1) (tbl old 128 nk 256 mp min -1) 402 (same nk 4096 165 1) (same mp 2048 165 1)
+      403 (tbl 0 0 nk 64 0 0 0) (is64 nk min _ _ _ _ _ _ min 0xa5a5a5a5a5a5a5a5)
+      404 (c 16 old 128 nk 512 mp 128 16) (sum nk 512 = 0xbc2dad7fae781240) (sum mp 128 = 0x9e64ebed04dfe990)
+      ;; Overlapping operands, which JNI rejects: the probe stops after one round instead of spinning.
+      408 (rep 8 (p64 (w rk i) min1) (p64 (w rk (+ i 8)) min)) (p64 (w rk 8) 42) (tbl rk 128 rk 64 rk 128 -1)
+      (rep 4 (p64 (w rk i) (+ i 1)) (p64 (w rk (+ i 4)) min1)) (tbl rk 64 rk 64 mp 64 4)
+      409 (tables 30000 = 0x46bd3debe8032025)))
+
+  ;; Staging plans (910-918): [b, c, a] extents at ext, or the op's own reject from the header alone.
+  (def- plan-rows () -> any
+    '(910 (fill q 46 0) (copy q "AMMQ") (set16 (+ q 4) 1 3) (p64 (+ q 8) 9) (set32 (+ q 16) 2 512) (plan 4 q 24 44 0 8192 ext 24 9 3 2 2 -6)
+      (plan 4 q 24 44 6168 0 ext 24 9 3 2 2 -7) 911 (plan 4 q 24 44 6168 12288 ext 24 9 3 2 2 0) (is64 ext 6168 12288 44)
+      (plan 4 q 24 10264 1048576 1048576 ext 24 9 3 2 2 0) (is64 ext 6168 12288)
+      912 (plan 4 q 24 10264 6168 12288 ext 24 8 3 2 2 -4) (plan 4 q 24 10264 6168 12288 ext 24 9 4 2 2 -4) (plan 4 q 24 10264 0 0 ext 24 9 3 3 2 -5)
+      (plan 4 q 24 10264 0 0 ext 24 9 3 2 3 -5)
+      913 (fill b 24 0) (copy b "AMBP") (set16 (+ b 4) 1 1) (set32 (+ b 8) 1 1 65536) (plan 2 b 24 140040 1073741824 0 ext 24 0 15 0 0 -1)
+      (plan 2 b 24 140040 1073741824 0 ext 24 0 16 1 0 -7) (plan 2 b 24 131090 1073741824 0 ext 24 0 16 0 0 -6) (plan 2 b 24 140040 31 0 ext 24 0 16 0 0 -9)
+      914 (plan 2 b 24 140040 1073741824 0 ext 24 0 16 0 0 0) (g64 ext 4718624) (plan 2 b 24 140040 4096 0 ext 24 0 16 0 0 0) (g64 ext 4096)
+      917 (plan 8 b 24 140040 32 0 ext 24 15 0 0 0 -1) (plan 8 b 24 140040 32 0 ext 24 16 1 0 0 -7) (plan 8 b 24 131090 32 0 ext 24 16 0 0 0 -6)
+      (plan 8 b 24 140040 24 0 ext 24 16 0 0 0 -9)
+      918 (plan 8 b 24 140040 1048576 0 ext 24 16 0 0 0 0) (is64 ext 32 0 20) (plan 2 b 24 140040 64 0 ext 24 0 16 0 0 0) (g64 (w ext 2) 140040)
+      915 (plan 9 0 0 0 13120 0 ext 24 0 0 0 0 0) (g64 ext 13120) (plan 9 0 0 0 13128 0 ext 24 0 0 0 0 -1) (plan 12 0 0 9 176 0 ext 24 1 0 0 0 0) (g64 ext 176)
+      (plan 12 0 0 9 168 0 ext 24 1 0 0 0 -1)
+      916 (plan 3 b 24 24 48 0 ext 24 0 0 0 0 -1) (plan 2 b 24 23 64 0 ext 24 0 16 0 0 -1) (plan 2 b 24 140040 64 0 ext 23 0 16 0 0 -1)
+      (plan 2 0 3 140040 64 0 ext 24 0 16 0 0 -1)))
+
+  ;; Overlapping packets and results through the direct ABI (930-945), then five seed packets for the mutation family (920).
+  (def- overlap-rows () -> any
+    '(930 (rep 3 (fill b 64 0) (copy (+ b 16) "AMBP") (set16 (+ b 20) 1 0) (set32 (+ b 24) 7 3 4) (ambp_hdr (+ b 16) 20 (+ b (+ 8 (<< i 3))) 32 64 16 7 2 4)
+            (is64 (+ b (+ 8 (<< i 3))) 0 7 3 4))
+      931 (rep 3 (fill b 64 0) (copy (+ b 16) "AMBP") (set16 (+ b 20) 1 1) (set32 (+ b 24) 9 1 4) (ambp_hdr (+ b 16) 20 (+ b (+ 8 (<< i 3))) 32 64 16 5 2 4)
+            (is64 (+ b (+ 8 (<< i 3))) 1 9 1 4))
+      920 (fill bp 1280 0) (copy bp "AMEF") (p16 (+ bp 4) 1) (set32 (+ bp 8) 7 2 5) (p8 (+ bp 20) 2) (p16 (+ bp 22) 3) (copy (+ bp 24) "abc") (p32 (+ bp 27) 6)
+      (p8 (+ bp 31) 4) (copy (+ bp 256) "AMBP") (set16 (+ bp 260) 1 1) (set32 (+ bp 264) 1 1 17)
+      ;; One op of each kind: create (three times), root, stack, insert, move, remove, destroy, properties, bind, frame, window and scrolls.
+      (copy (+ bp 276) (hex "01010000000901020000000801030000000602010000000301170000000200000001000007010000000300000000000000060100000003000000000000000401"))
+      (copy (+ bp 340) (hex "000000030000000503000000080200000011006300000009030000006400020068690a0200000011000b0300000004070000000c010000000000000000000000"))
+      (copy (+ bp 404) (hex "10000000100000000d01000000630000000200000001000000020000001000000020000000000000001000000000000000100000000000000007000000ffffff"))
+      (copy (+ bp 468) (hex "ff0e010000001000000000000000050000000f01000000100000000000000005000000"))
+      (copy (+ bp 512) "AMMQ") (set16 (+ bp 516) 1 2) (p64 (+ bp 520) 77) (set32 (+ bp 528) 5 2 9) (p16 (+ bp 554) 2) (copy (+ bp 556) "hi") (p32 (+ bp 558) 10)
+      (copy (+ bp 768) "{\"text\":\"h\\u00e9\"}") (copy (+ bp 1024) "AMBP") (set16 (+ bp 1028) 1 1) (set32 (+ bp 1032) 1 1 24)
+      (packets 160000 = 0x82d7c097b6bdd42e) 940 (overlaps 60000 = 0xa4552f86b1dbd90b)))
+
+  (def wire-rows () -> any
+    (join (list (scalar-rows) (event-codec-rows) (packet-rows) (gesture-rows) (grammar-rows) (slice-rows) (image-rows) (geometry-rows) (insets-rows)
+                (link-rows) (policy-rows) (count-rows) (table-rows) (plan-rows) (overlap-rows))))
+)

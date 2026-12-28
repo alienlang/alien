@@ -1,7 +1,7 @@
-;;; Compile-time source emitters and mutant table macros shared by Android leaf C and JVM fixtures.
+;;; Compile-time Java emitters and mutant table macros of the Android leaf JVM fixtures.
 
 (module helpers.android_leaf_s_fixture_macros
-  (export sjoin code! leaf-mutants! jni-mutants! host-mutants! stale-rows! first-err!)
+  (export sjoin code! host-mutants! jni-mutants!)
 
   ;; Compile-time list utilities and O(N) string folding via !strbuf.
   (def- m-len (xs n) (if (null xs) n (m-len (cdr xs) (+ n 1))))
@@ -31,7 +31,7 @@
     (let ((merged (m-coalesce (reverse (m-flat-cat parts nil)) nil nil)))
       (cond ((null merged) "") ((null (cdr merged)) (car merged)) (t (cons 'cat merged)))))
 
-  ;; Emit :j-hdr imports, :j-sets pairs, :j-nodes tuples, and :c-jni-hdr flags (all fail-closed).
+  ;; Emit :j-hdr imports, :j-sets pairs and :j-nodes tuples (all fail-closed).
   (def- m-j-hdr (imps acc)
     (cond ((null imps) (cons "\n" acc))
           ((stringp (car imps)) (m-j-hdr (cdr imps) (cons (cat "import " (car imps) ";\n") acc)))
@@ -53,24 +53,6 @@
             (cons (cat pfx "node(r, " (str (car r)) "L, AmProtocol.VIEW_" (nth 1 r) ", AmProtocol.EV_"
                        (nth 2 r) ", " (str (nth 3 r)) "L);\n") acc))
           (error "code! :j-nodes: expected (int-id str-view str-ev int-h)")))))
-
-  (def- m-c-jni-hdr (fs acc)
-    (if (null fs) acc
-      (let ((f (car fs)))
-        (cond
-          ((eq f ':base) (m-c-jni-hdr (cdr fs) (cons "#include <stdint.h>\n" (cons "#include <jni.h>\n" acc))))
-          ((eq f ':str) (m-c-jni-hdr (cdr fs) (cons "#include <string.h>\n" acc)))
-          ((eq f ':unused)
-           (m-c-jni-hdr (cdr fs) (cons "\n#pragma GCC diagnostic ignored \"-Wunused-parameter\"\n" acc)))
-          ((eq f ':fn)
-           (m-c-jni-hdr (cdr fs)
-             (cons "#define FN(ret, name) JNIEXPORT ret JNICALL Java_com_alien_touch_AlienJniBridge_##name\n" acc)))
-          ((eq f ':le)
-           (m-c-jni-hdr (cdr fs)
-             (m-pfx-lines "" (list "static void le(uint8_t *p, uint64_t v, int n) {"
-                                   "  for (int i = 0; i < n; i++) p[i] = (uint8_t)(v >> (8 * i));" "}") acc)))
-          ((eq f ':nl) (m-c-jni-hdr (cdr fs) (cons "\n" acc)))
-          (t (error (cat "code! :c-jni-hdr: unknown flag " (str f))))))))
 
   ;; Emit a braced block at pfx with body indented by step spaces (and optional leading blank line).
   (def- m-emit-blk (pfx step lead hdr body acc)
@@ -139,7 +121,7 @@
       ((eq tag ':j-nodes) (if (= n 0) (error "code! :j-nodes: empty") (m-j-nodes pfx args acc)))
       (t (error (cat "code!: unknown clause tag " (str tag))))))
 
-  ;; Expand structural and C-specific clauses inside code!, delegating Java clauses to m-java-clause.
+  ;; Expand structural clauses inside code!, delegating Java clauses to m-java-clause.
   (def- m-code-clause (pfx cl acc)
     (let ((tag (car cl))
           (args (cdr cl))
@@ -155,25 +137,6 @@
          (if (< n 2) (error "code! :j-blk: expected header and body") (m-emit-blk pfx 4 nil (car args) (cdr args) acc)))
         ((eq tag ':j-m)
          (if (< n 2) (error "code! :j-m: expected header and body") (m-emit-blk pfx 4 t (car args) (cdr args) acc)))
-        ((eq tag ':c-jni-hdr) (if (= n 0) (error "code! :c-jni-hdr: empty") (m-c-jni-hdr args acc)))
-        ((or (eq tag ':c-fn) (eq tag ':c-fn-h))
-         (if (< n 4)
-           (error "code! :c-fn: expected ret, name, params, and body")
-           (let* ((ext (nth 2 args))
-                  (ps
-                    (cond
-                      ((eq tag ':c-fn) ext)
-                      ((equal ext "") "JNIEnv *env, jclass k, jlong h")
-                      (t (cat "JNIEnv *env, jclass k, jlong h, " ext))))
-                  (hdr (cat "FN(" (car args) ", " (nth 1 args) ")(" ps ") {")))
-             (m-emit-blk "" 2 nil hdr (cdr (cdr (cdr args))) acc))))
-        ((eq tag ':c-interpose)
-         (if (< n 6) (error "code! :c-interpose: expected jni, real, ret, p1, p2, and body")
-           (let* ((a1 (m-pfx-lines ""
-                        (list (cat "#undef Java_com_alien_touch_AlienJniBridge_" (car args))
-                              (cat (nth 2 args) " " (nth 1 args) "(" (nth 3 args) ");")) acc))
-                  (hdr (cat "FN(" (nth 2 args) ", " (car args) ")(" (nth 4 args) ") {")))
-             (m-emit-blk "" 2 nil hdr (cdr (cdr (cdr (cdr (cdr args))))) a1))))
         (t (m-java-clause pfx tag args n acc)))))
 
   ;; Process string lines and tagged clauses for code! in O(N).
@@ -184,23 +147,27 @@
               ((pairp it) (m-code-items pfx (cdr items) (m-code-clause pfx it acc)))
               (t (error (cat "code!: expected string or clause, got " (str it))))))))
 
-  ;; Compile-time string joiner and C/Java fixture emitter (fail-closed on empty inputs / unknown tags).
+  ;; Compile-time string joiner and Java fixture emitter (fail-closed on empty inputs / unknown tags).
   (defmacro sjoin (&rest parts) (if (null parts) (error "sjoin: empty") (m-sjoin parts)))
   (defmacro code! (&rest items)
     (if (null items) (error "code!: empty") (m-sjoin (reverse (m-code-items "" items nil)))))
 
   ;; Fail-closed mutant and dispatch table expanders (reject empty rows, unknown tags, and bad arity).
-  (def- m-leaf-rows (rows acc)
+  (def- m-host-rows (rows acc)
     (if (null rows) (cons 'list (reverse acc))
       (let* ((r (car rows)) (tag (if (pairp r) (car r) nil)) (n (if (pairp r) (m-len r 0) 0)))
         (cond
-          ((and (eq tag ':chk) (= n 5) (stringp (nth 4 r)))
-           (m-leaf-rows (cdr rows)
-             (cons (list 'vec (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) (cat ", " (nth 4 r) ");")) acc)))
-          ((and (eq tag ':full) (= n 6))
-           (m-leaf-rows (cdr rows) (cons (list 'vec (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) (nth 5 r)) acc)))
-          (t (error (cat "leaf-mutants!: bad row " (str r))))))))
+          ((and (eq tag ':drop) (= n 4))
+           (m-host-rows (cdr rows) (cons (list 'vec (nth 1 r) (nth 2 r) "" (nth 3 r)) acc)))
+          ((and (eq tag ':sub) (= n 5))
+           (m-host-rows (cdr rows) (cons (list 'vec (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r)) acc)))
+          ((and (eq tag ':drop-flag) (= n 5) (numberp (nth 2 r)) (stringp (nth 3 r)))
+           (m-host-rows (cdr rows)
+             (cons (list 'vec (nth 1 r) (cat "        if ((a & " (str (nth 2 r)) "L) != 0L) " (nth 3 r) "\n")
+                         "" (nth 4 r)) acc)))
+          (t (error (cat "host-mutants!: bad row " (str r))))))))
 
+  (defmacro host-mutants! (&rest rows) (if (null rows) (error "host-mutants!: empty") (m-host-rows rows nil)))
   (def- m-jni-group (diag items acc)
     (if (null items) acc
       (let ((it (car items)))
@@ -231,23 +198,4 @@
                          "" (nth 4 r)) acc)))
           (t (error (cat "host-mutants!: bad row " (str r))))))))
 
-  (def- m-stale-rows (rows acc)
-    (if (null rows) (cons 'list (reverse acc))
-      (let ((r (car rows)))
-        (if (and (pairp r) (= (m-len r 0) 3))
-          (m-stale-rows (cdr rows) (cons (list 'vec (car r) (nth 1 r) (nth 2 r)) acc))
-          (error (cat "stale-rows!: bad row " (str r)))))))
-
-  (defmacro leaf-mutants! (&rest rows) (if (null rows) (error "leaf-mutants!: empty") (m-leaf-rows rows nil)))
-  (defmacro jni-mutants! (&rest rows) (if (null rows) (error "jni-mutants!: empty") (m-jni-rows rows nil)))
-  (defmacro host-mutants! (&rest rows) (if (null rows) (error "host-mutants!: empty") (m-host-rows rows nil)))
-  (defmacro stale-rows! (&rest rows) (if (null rows) (error "stale-rows!: empty") (m-stale-rows rows nil)))
-
-  ;; Hygienic short-circuiting i64 gate chain: evaluates each form once, returning the first < 0 result.
-  (defmacro first-err! (&rest forms)
-    (cond
-      ((null forms) (error "first-err!: empty"))
-      ((null (cdr forms)) (car forms))
-      (t (let ((v `v#))
-           `(let ((,v ,(car forms)))
-              (if (< ,v 0) ,v (first-err! ,@(cdr forms)))))))))
+  (defmacro jni-mutants! (&rest rows) (if (null rows) (error "jni-mutants!: empty") (m-jni-rows rows nil))))

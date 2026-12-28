@@ -2,13 +2,14 @@
 ;;; for the AlienTouchHost probes in helpers/host_probe_mods/.
 
 (module helpers.host_probe_mods.common
+  (import android_cases.programs :only (leaf-sigs))
   (import helpers.jvm_startup :as jdk)
   (import sh :as sh)
   (import str :as s)
-  (export build-leaf-so jni-clean replace-once jvm-probe-ok? run-jvm-probe host-mutant-runs stale-op-probe)
+  (export build-leaf-so jni-clean replace-once check-probe build-fake-so run-java jvm-probe-ok? host-mutant-runs stale-op-probe)
 
-  ;; Only a probe copy may rename a JNI export. This keeps the original body available to the injected wrapper.
-  (def- rename-export ((src str) (dst str) (flags (list str))) -> (tuple i64 str str) !exec
+  ;; Rename symbols only on a probe copy, keeping the original functions available to the fake runtime.
+  (def- rename-symbols ((src str) (dst str) (flags (list str))) -> (tuple i64 str str) !exec
     (let* ((found (sh/exec-cmd (list "sh" "-c" "command -v llvm-objcopy") ""))
            (tool (if (= (at found 0) 0) (s/trim (at found 1)) "objcopy")))
       (sh/exec-cmd (append (cons tool flags) (list src dst)) "")))
@@ -26,7 +27,7 @@
            (r (sh/exec-cmd (list (cat root "/build/alien") "--alien-s" "--hidden" "--verify-ir" "--target" htgt "-O2"
                                  "--file" (cat root "/lib/touch/am_jni_leaf_s.aln") "--out-obj" plan) ""))
            (bridge (if (null (cdr flags)) jc (cat dir "/probe_bridge.o")))
-           (renamed (if (or (not (= (at r 0) 0)) (null (cdr flags))) r (rename-export jc bridge (cdr flags)))))
+           (renamed (if (or (not (= (at r 0) 0)) (null (cdr flags))) r (rename-symbols jc bridge (cdr flags)))))
       (if (not (= (at renamed 0) 0)) renamed
         (sh/exec-cmd (append (list cc "-std=c11" "-fPIC" "-shared" "-Wall" "-Wextra" "-Werror" "-fvisibility=hidden"
                                    "-pthread" "-Wl,-z,nodelete" (cat "-I" jh "/include") (cat "-I" jh "/include/linux") "-DAM_JNI_PROTOCOL_ONLY"
@@ -53,22 +54,47 @@
     (let ((out (cat (at r 1) (at r 2))))
       (and (= (at r 0) 0) (s/contains out (cat "[OK] " tag)) (jni-clean (s/split-lines out)))))
 
-  ;; Shared -Xcheck:jni JVM probe runner: write fake runtime C, link libalien_touch_jni.so in wd/cfg[0], and run
-  ;; com.alien.touch.<cfg[4]>; cfg = [subdir fake-c-name fake-c-src cflag class-name ok-msg].
-  (def run-jvm-probe ((cc str) (jh str) (java str) (root str) (jc str) (obj str) (wd str) (cls str) (htgt str)
-                       (cfg (vec str))) -> i64 (!io !fs !exec)
-    (let* ((dir (sh/path-join wd (at cfg 0)))
-           (fc (sh/path-join wd (at cfg 1)))
-           (_ (write-file fc (at cfg 2)))
-           (b (build-leaf-so cc jh root jc obj dir htgt (list "-O2" (at cfg 3) fc)))
-           (r (if (= (at b 0) 0)
-                (sh/exec-cmd (list java "-Xcheck:jni" (cat "-Djava.library.path=" dir) "-cp" cls
-                                   (cat "com.alien.touch." (at cfg 4))) "")
-                b))
-           (out (cat (at r 1) (at r 2))))
-      (if (jvm-probe-ok? r (at cfg 4))
-        (progn (print (at cfg 5)) 0)
-        (progn (print-err (cat "[FAIL] test_android_leaf_s " (at cfg 4) ":\n" out)) -1))))
+  ;; Build the production DSO in wd/dir over the fake runtime of kind k (see fake_runtime.als), whose entry points stand in
+  ;; front of the compiled bridge jc and leaf object obj. Tools tl are cc, the JDK home, java, javac, the target, the root, wd and the class path.
+  (def build-fake-so ((tl (vec str)) (jc str) (obj str) (dir str) (k str)) -> (tuple i64 str str) (!fs !fs-ro !exec)
+    (let* ((root (at tl 5)) (cases (cat root "/tests/touch/leaf_s/android_cases/")) (src (cat (at tl 6) "/fake" k ".als")) (fake (cat (at tl 6) "/fake" k ".o"))
+           (_ (write-file src (cat "(static-i64 kind " k ")\n" (read-file (cat cases "exact_buffers.als"))
+                                   (read-file (cat cases "fake_runtime.als")))))
+           (r (sh/exec-cmd (list (cat root "/build/alien") "--alien-s" "--allow-static-mut" "--target" (at tl 4) "-O2" "--file" src "--out-obj" fake) ""))
+           (calls (cat (at tl 6) "/jni_calls.o"))
+           (c (sh/exec-cmd (list (cat root "/build/alien") "--target" (at tl 4) "--lib" "--lib-tc=r15" "-O2" "--strict-types" "--caps" "ffi" "--file"
+                                 (cat cases "jni_calls.aln") "--out-obj" calls) ""))
+           (jni "Java_com_alien_touch_AlienJniBridge_nativeLeaf"))
+      (if (not (and (= (at r 0) 0) (= (at c 0) 0))) (vec 1 "" (cat (at r 2) (at c 2)))
+        (build-leaf-so (at tl 0) (at tl 1) root jc obj (sh/path-join (at tl 6) dir) (at tl 4)
+          (append (list "-O2" (cat "--redefine-sym=" jni "Scalar=real_leaf_scalar") (cat "--redefine-sym=" jni "Call=real_leaf_call")
+                        "--redefine-sym=am_and_s_wide_call=probe_wide_call" calls fake)
+                  (append (jni-names (fake-natives) nil) (leaf-sigs fake "probe_wide_call")))))))
+
+  ;; Start a fresh JVM for a single fixture with the requested test DSO.
+  (def run-java ((tl (vec str)) (dir str) (cls str) (name str)) -> (tuple i64 str str) !exec
+    (sh/exec-cmd (cons (at tl 2) (append (jdk/fast-java-flags)
+                   (list "-Xcheck:jni" (cat "-Djava.library.path=" (sh/path-join (at tl 6) dir)) "-cp" cls (cat "com.alien.touch." name)))) ""))
+
+  ;; Run probe name in a fresh -Xcheck:jni JVM over runtime kind k in wd/dir ("" keeps the one already built there), report
+  ;; what it covers, then require every host Java mutant in ms to fail it. Returns 0, or -1.
+  (def check-probe ((tl (vec str)) (jc str) (obj str) (srcs (list str)) (name str) (dir str) (k str) (covers str) (ms (list (vec str))))
+      -> i64 (!io !fs !fs-ro !exec)
+    (let* ((b (if (equal k "") (vec 0 "" "") (build-fake-so tl jc obj dir k))) (r (if (= (at b 0) 0) (run-java tl dir (at tl 7) name) b)))
+      (if (not (jvm-probe-ok? r name)) (progn (print-err (cat "[FAIL] test_android_leaf_s " name ":\n" (at r 1) (at r 2))) -1)
+        (progn (print (cat "[OK] test_android_leaf_s (fresh JVM -Xcheck:jni " name ": " covers ")"))
+               (if (= (host-mutant-runs tl srcs name dir ms 0) 0) 0 -1)))))
+
+  ;; Link flags that give each fake its JNI symbol.
+  (def- lower ((x str)) -> str
+    (if (equal x "") ""
+      (let ((b (byte x 0)))
+        (cat (if (and (>= b 65) (<= b 90)) (sub "abcdefghijklmnopqrstuvwxyz" (- b 65) (- b 64)) (sub x 0 1)) (lower (sub x 1 (len x)))))))
+  (def- fake-natives () -> (list str)
+    (list "CreateWithTier" "Destroy" "TapeStart" "TapeCount" "TapeStop" "Abort" "StepInto" "ProvideMeasuresInto" "EmitRecoveryReset" "SetApplyInProgress" "FinishApplyAndCommit" "ReadEffectsInto" "AckEffects" "LeafScalar" "LeafCall"))
+  (def- jni-names ((ns (list str)) (acc (list str))) -> (list str)
+    (if (null ns) acc
+      (jni-names (cdr ns) (cons (cat "-Wl,--defsym=Java_com_alien_touch_AlienJniBridge_native" (car ns) "=fake_native" (lower (car ns))) acc))))
 
   ;; Copy Java sources into dir, replacing m's needle in m[4] (default AlienTouchHost.java) iff matched once.
   (def- stage-mutant-srcs ((dir str) (srcs (list str)) (m (vec str)) (ok bool)) -> bool (!fs !fs-ro)
@@ -86,33 +112,19 @@
     (if (null fs) (reverse acc)
       (staged-paths-loop dir (cdr fs) (cons (sh/path-join dir (sh/basename (car fs))) acc))))
 
-  ;; Compile mutated Java sources with probe source probe of class pc[0] against wd/<pc[1]>; return surviving count.
-  (def host-mutant-runs ((javac str) (java str) (srcs (list str)) (probe str) (wd str) (pc (vec str))
-                         (ms (list (vec str))) (bad i64)) -> i64 (!io !fs !fs-ro !exec)
-    (if (null ms)
-      bad
-      (let* ((m (car ms))
-             (dir (sh/path-join wd (cat (at pc 0) "-mut")))
-             (cls (sh/path-join dir "cls"))
-             (_ (sh/mkdir-p cls))
-             (ok (stage-mutant-srcs dir srcs m t))
-             (pj (sh/path-join dir (cat (at pc 0) ".java")))
-             (_w (write-file pj (read-file probe)))
-             (js (staged-paths-loop dir srcs nil))
-             (jc (sh/exec-cmd (cons javac (append (jdk/fast-javac-flags) (append (list "-d" cls pj) js))) ""))
-             (r (if (= (at jc 0) 0)
-                  (sh/exec-cmd (cons java
-                                     (append (jdk/fast-java-flags)
-                                             (list "-Xcheck:jni" (cat "-Djava.library.path=" (sh/path-join wd (at pc 1)))
-                                                   "-cp" cls (cat "com.alien.touch." (at pc 0))))) "")
-                  jc))
-             (want (cat "[FAIL] " (at pc 0) " " (at m 3))))
+  ;; Compile mutated Java sources with the named probe against the matching DSO; return the number of survivors.
+  (def host-mutant-runs ((tl (vec str)) (srcs (list str)) (name str) (lib str) (ms (list (vec str))) (bad i64)) -> i64 (!io !fs !fs-ro !exec)
+    (if (null ms) bad
+      (let* ((m (car ms)) (dir (sh/path-join (at tl 6) (cat name "-mut"))) (cls (sh/path-join dir "cls")) (_ (sh/mkdir-p cls))
+             (ok (stage-mutant-srcs dir srcs m t)) (pj (sh/path-join dir (cat name ".java")))
+             (_w (write-file pj (read-file (cat (at tl 6) "/probe/com/alien/touch/" name ".java"))))
+             (jc (sh/exec-cmd (cons (at tl 3) (append (jdk/fast-javac-flags) (append (list "-d" cls pj) (staged-paths-loop dir srcs nil)))) ""))
+             (r (if (= (at jc 0) 0) (run-java tl lib cls name) jc)) (want (cat "[FAIL] " name " " (at m 3))))
         (if (and ok (= (at jc 0) 0) (= (at r 0) 1) (equal (at r 1) (cat want "\n")) (equal (at r 2) ""))
           (progn (print (cat "[OK] test_android_leaf_s host mutant killed: " (at m 0) " (" want ")"))
-                 (host-mutant-runs javac java srcs probe wd pc (cdr ms) bad))
-          (progn (print-err (cat "[FAIL] test_android_leaf_s host mutant survived: " (at m 0) " (want '" want "')\n"
-                                 (at r 1) (at r 2)))
-                 (host-mutant-runs javac java srcs probe wd pc (cdr ms) (+ bad 1)))))))
+                 (host-mutant-runs tl srcs name lib (cdr ms) bad))
+          (progn (print-err (cat "[FAIL] test_android_leaf_s host mutant survived: " (at m 0) " (want '" want "')\n" (at r 1) (at r 2)))
+                 (host-mutant-runs tl srcs name lib (cdr ms) (+ bad 1)))))))
 
   ;; Constructor stale-leaf probe for a scalar with the validity bit in the high word.
   (def stale-op-probe ((sym str) (op str)) -> str

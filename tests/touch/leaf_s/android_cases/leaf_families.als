@@ -1,0 +1,472 @@
+;;; Random families of leaf_cases.als over the host leaf. Each mixes all results and outputs into a regression digest.
+;;; Pins record baseline leaf behavior, not independent expected-value models: do not infer a C reference where none
+;;; existed. Settle pins were independently checked against the pre-port outcome rules; JVM suites retain Java models.
+
+;; The dispatchers that the random families drive.
+(extern-leaf t_scalar "am_and_s_scalar" ((op i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> i64)
+
+;; The next word, and one below n.
+(def- nx ((m (slice u8 mut))) -> i64
+  (let ((x i64 (load-u64 m 0)))
+    (set! x (bit-xor x (shl x 13)))
+    (set! x (bit-xor x (shr x 7)))
+    (set! x (bit-xor x (shl x 17)))
+    (put-u64! m 0 x)
+    (return (* x 0x2545f4914f6cdd1d))))
+(def- rnd ((m (slice u8 mut)) (n i64)) -> i64 (return (urem (shr (call-leaf nx m) 24) n)))
+
+;; Boundary values of the host facts, and the grids of the tree family.
+(const-table edges (array i64 24)
+  (0 1 2 3 -1 -2 -7 -15 0xffffff00 0x100000001 0x100000002 0xffffffff 0x7fffffffffffffff -9223372036854775808 -2147483648 16
+   -102 -21 0x1ffffffff 536870911 536870912 1024 0xfffffefe 1023))
+(const-table grids (array i64 24)
+  (0 1 0xffffffff 0x100000001 0 0 0 0 -1 0 1 2 65535 65536 0 0 -1 0 1 2 65535 65536 0xffffffff 0x100000000))
+(def- edge ((m (slice u8 mut))) -> i64
+  (return (if (!= (call-leaf rnd m 4) 0) (table-ref edges (call-leaf rnd m 24)) (- (call-leaf rnd m 16) 8))))
+
+;; Argument from spec s = kind | a << 4 | b << 32: 0 the constant a, 1 an edge, 2 below b from a, 3 argument a plus
+;; -1 to 1 or an edge, 4 argument a or an edge, 5 a Java int, 6 any word, 7 a | (random & b). Kinds 8 and 9 enumerate
+;; the case number (word 18): b values from a, or b entries of grids from a.
+(def- draw ((m (slice u8 mut)) (s i64)) -> i64
+  (let ((k i64 (bit-and s 15)) (a i64 (sar (shl s 32) 36)) (b i64 (shr s 32)) (i i64 (load-u64 m 144)))
+    (if (>= k 8)
+      (progn
+        (put-u64! m 144 (udiv i b))
+        (set! i (+ a (urem i b)))
+        (return (if (= k 8) i (table-ref grids i)))))
+    (cond
+      ((= k 0) (return a))
+      ((= k 2) (return (+ a (call-leaf rnd m b))))
+      ((and (= k 3) (= (call-leaf rnd m 2) 0)) (return (+ (load-u64 m (+ 16 (shl a 3))) (- (call-leaf rnd m 3) 1))))
+      ((and (= k 4) (!= (call-leaf rnd m 4) 0)) (return (load-u64 m (+ 16 (shl a 3)))))
+      ((= k 5) (return (sar (call-leaf nx m) 32)))
+      ((= k 6) (return (call-leaf nx m)))
+      ((= k 7) (return (bit-or a (bit-and (call-leaf nx m) b)))))
+    (return (call-leaf edge m))))
+
+;; Settle coverage counters: matching epochs, then actions none, record, record+ack, restore and app trap.
+(def- settle-count ((m (slice u8 mut)) (v i64)) -> i64
+  (if (= (load-u64 m 32) (load-u64 m 40)) (put-u64! m 176 (+ 1 (load-u64 m 176))))
+  (let ((a i64 (bit-and (shr v 32) 15)) (o i64 184))
+    (set! o (cond ((= a 1) 192) ((= a 3) 200) ((= a 4) 208) ((= a 8) 216) (t 184)))
+    (put-u64! m o (+ 1 (load-u64 m o)))
+    (return 0)))
+;; The 200,000-case SCROLL family must keep base-like epoch matches and reach each scroll action often.
+(def- settle_coverage ((m (slice u8 mut)) (base i64)) -> i64
+  (return (if (and (>= (load-u64 m 176) 150000) (<= (load-u64 m 176) 160000)
+                  (> (load-u64 m 184) 1000) (> (load-u64 m 192) 100) (> (load-u64 m 200) 100)
+                  (> (load-u64 m 208) 1000) (= (load-u64 m 216) 0)) 1 0)))
+;; Digest of n calls of scalar op with drawn arguments. Settle origins and event values are drawn before their dependents,
+;; never from the preceding case. All other families already refer only to earlier slots.
+(def- scalars ((m (slice u8 mut)) (base i64) (op i64) (n i64) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64) (s5 i64)
+               (s6 i64)) -> i64
+  (let ((i i64 0))
+    (call-leaf start m op)
+    (slice-memset! m 176 0 48)
+    (while (< i n)
+      (put-u64! m 144 i)
+      (put-u64! m 16 (call-leaf draw m s0))
+      (put-u64! m 24 (call-leaf draw m s1))
+      (if (= op 27)
+        (progn
+          (put-u64! m 40 (call-leaf draw m s3))
+          (put-u64! m 32 (call-leaf draw m s2))
+          (put-u64! m 48 (call-leaf draw m s4))
+          (put-u64! m 64 (call-leaf draw m s6))
+          (put-u64! m 56 (call-leaf draw m s5)))
+        (progn
+          (put-u64! m 32 (call-leaf draw m s2))
+          (put-u64! m 40 (call-leaf draw m s3))
+          (put-u64! m 48 (call-leaf draw m s4))
+          (put-u64! m 56 (call-leaf draw m s5))
+          (put-u64! m 64 (call-leaf draw m s6))))
+      (let ((v i64 (call-leaf t_scalar op (load-u64 m 16) (load-u64 m 24) (load-u64 m 32) (load-u64 m 40) (load-u64 m 48) (load-u64 m 56)
+                       (load-u64 m 64))))
+        (if (= op 27) (call-leaf settle-count m v))
+        (call-leaf mix m v))
+      (set! i (+ i 1)))
+    (return (load-u64 m 8))))
+
+;; Digest of n random host events, biased toward the admission limits, with the nine argument words of each.
+(const-table event-kinds (array u8 16) (2 3 4 5 6 7 9 10 11 12 14 15 16 17 18 19))
+(def- pick ((m (slice u8 mut)) (n i64) (a i64) (b i64)) -> i64 (return (if (!= (call-leaf rnd m n) 0) a b)))
+(def- events ((m (slice u8 mut)) (base i64) (n i64)) -> i64
+  (let ((i i64 0) (k i64 0) (v i64 0) (w i64 0))
+    (call-leaf start m 17)
+    (while (< i n)
+      (set! k 9)
+      (while (< k 16)
+        (put-u64! m (+ 512 (shl k 3)) (call-leaf pick m 2 (call-leaf edge m) (call-leaf nx m)))
+        (set! k (+ k 1)))
+      (put-u64! m 512 (call-leaf pick m 16 (table-ref event-kinds (call-leaf rnd m 16)) (call-leaf edge m)))
+      (put-u64! m 520 (call-leaf rnd m 4))
+      (put-u64! m 528 (call-leaf pick m 4 (+ 1 (call-leaf rnd m 3)) (call-leaf edge m)))
+      (put-u64! m 536 (call-leaf pick m 5 (load-u64 m 528) (call-leaf edge m)))
+      (put-u64! m 544 (call-leaf rnd m 50))
+      (put-u64! m 552 (call-leaf pick m 5 (+ 1 (call-leaf rnd m 3)) (call-leaf edge m)))
+      (put-u64! m 560 (call-leaf pick m 7 (bit-or (call-leaf rnd m 13) (shl (call-leaf rnd m 4) 8)) (- -1 (call-leaf rnd m 2))))
+      (put-u64! m 568 (call-leaf pick m 4 (load-u64 m 552) (call-leaf edge m)))
+      (put-u64! m 576 (call-leaf rnd m 3))
+      (if (= (call-leaf rnd m 2) 0) (put-u64! m 608 (load-u64 m 576)))
+      (put-u64! m 624 (call-leaf rnd m 4))
+      (if (= (call-leaf rnd m 2) 0) (put-u64! m 632 (load-u64 m 616)))
+      (set! k (load-u64 m 512))
+      ;; A swipe along either axis with the matching direction, and a refresh on a bound scroller.
+      (if (and (= k 11) (!= (call-leaf rnd m 4) 0))
+        (progn
+          (set! v (* (- 1 (* 2 (call-leaf rnd m 2))) (+ 768 (call-leaf rnd m 2000))))
+          (set! w (- (call-leaf rnd m 400) 200))
+          (set! k (call-leaf rnd m 2))
+          (put-u64! m 584 (if (= k 0) v w))
+          (put-u64! m 592 (if (= k 0) w v))
+          (put-u64! m 600 (call-leaf pick m 8 (call-leaf t_scalar 9 (load-u64 m 584) (load-u64 m 592) 0 0 0 0 0) (call-leaf rnd m 6)))
+          (put-u64! m 608 (call-leaf pick m 8 (+ 1 (call-leaf rnd m 500)) (call-leaf edge m)))))
+      (if (and (= k 12) (!= (call-leaf rnd m 4) 0))
+        (progn
+          (put-u64! m 584 (+ 1024 (call-leaf rnd m 100000)))
+          (put-u64! m 560 (+ (+ 264 (call-leaf rnd m 2)) (if (= (call-leaf rnd m 4) 0) 512 0)))))
+      (slice-memset! m 1024 165 72)
+      (call-leaf mix m (call-leaf t_call 17 (+ base 512) 128 (+ base 1024) 72 0 0 16 0 0 0 0 0 0))
+      (call-leaf mix-words m 1024 9)
+      (set! i (+ i 1)))
+    (return (load-u64 m 8))))
+
+;; Verdict of a path with dot segments refused (2) and names alone (1), or -1 if some split into two chunks disagrees.
+(extern-leaf t_path_step "am_and_s_path_step" ((s i64) (n i64) (st i64) (dots i64)) -> i64)
+(extern-leaf t_path_end "am_and_s_path_end" ((st i64) (dots i64)) -> i64)
+(extern-leaf t_path_ok "am_and_s_path_ok" ((s i64) (sn i64) (off i64) (n i64) (dots i64)) -> i64)
+(def- path-chunk ((s i64) (n i64) (st i64) (dots i64)) -> i64
+  (call-leaf stage s n 1 0 0 0 0 0 0)
+  (return (call-leaf unstage (call-leaf t_path_step (call-leaf staged 0) n st dots))))
+(def- paths ((m (slice u8 mut)) (base i64) (s i64) (n i64)) -> i64
+  (let ((d i64 1) (k i64 0) (st i64 0) (r i64 0) (v i64 0))
+    (while (>= d 0)
+      (call-leaf stage s n 1 0 0 0 0 0 0)
+      (set! v (call-leaf unstage (call-leaf t_path_ok (call-leaf staged 0) n 0 n d)))
+      (set! r (+ (shl r 1) v))
+      (set! k 0)
+      (while (<= k n)
+        (set! st (call-leaf path-chunk s k 0 d))
+        (if (>= st 0) (set! st (call-leaf path-chunk (+ s k) (- n k) st d)))
+        (if (!= v (if (< st 0) 0 (call-leaf t_path_end st d))) (return -1))
+        (set! k (+ k 1)))
+      (set! d (- d 1)))
+    (return r)))
+
+;; Digest of n strings, each a piece of the 200 seed bytes at 1792 with up to three bytes changed, under every text grammar.
+(def- texts ((m (slice u8 mut)) (base i64) (n i64)) -> i64
+  (let ((i i64 0) (k i64 0) (len0 i64 0) (at0 i64 0))
+    (call-leaf start m 7)
+    (while (< i n)
+      (set! at0 (* 8 (call-leaf rnd m 20)))
+      (set! len0 (+ 1 (call-leaf rnd m 40)))
+      (slice-memcpy! m 1536 m (+ 1792 at0) len0)
+      (set! k (call-leaf rnd m 4))
+      (while (> k 0)
+        (put! m (+ 1536 (call-leaf rnd m len0)) (call-leaf pick m 4 (at m (+ 1792 (call-leaf rnd m 200))) (call-leaf rnd m 256)))
+        (set! k (- k 1)))
+      (call-leaf mix m (call-leaf t_call 0 (+ base 1536) len0 0 0 0 0 len0 0 0 0 0 0 0))
+      (call-leaf mix m (call-leaf t_call 6 (+ base 1536) len0 0 0 0 0 len0 0 0 0 0 0 0))
+      (while (< k 9)
+        (call-leaf mix m (call-leaf t_call 7 (+ base 1536) len0 0 0 0 0 len0 k 0 0 0 0 0))
+        (set! k (+ k 1)))
+      (set! i (+ i 1)))
+    (return (load-u64 m 8))))
+
+;; Digest of n random traces of up to four samples: two pointers, late releases, cancels and moves near each threshold.
+(def- traces ((m (slice u8 mut)) (base i64) (n i64)) -> i64
+  (let ((i i64 0)
+        (k i64 0)
+        (c i64 0)
+        (ts i64 0))
+    (call-leaf start m 3)
+    (while (< i n)
+      (set! c (call-leaf rnd m 5))
+      (set! k 0)
+      (set! ts 0)
+      (while (< k c)
+        (put-u64! m (+ 512 (shl k 5)) (call-leaf pick m 2 (- (call-leaf rnd m 2400) 1200) (- (call-leaf rnd m 300) 150)))
+        (put-u64! m (+ 520 (shl k 5)) (call-leaf pick m 2 (- (call-leaf rnd m 2400) 1200) (- (call-leaf rnd m 300) 150)))
+        (set! ts (+ ts (- (call-leaf rnd m 600) (if (= (call-leaf rnd m 8) 0) 300 0))))
+        (put-u64! m (+ 528 (shl k 5)) ts)
+        (put-u64! m
+          (+ 536 (shl k 5))
+          (+
+            (+ (if (= (call-leaf rnd m 16) 0) 2 1) (if (= (call-leaf rnd m 24) 0) 0x200000000 0))
+            (cond
+              ((= (+ k 1) c) (if (= (call-leaf rnd m 8) 0) 0 0x100000000))
+              ((= (call-leaf rnd m 16) 0) 0x100000000)
+              (t 0))))
+        (set! k (+ k 1)))
+      (slice-memset! m 1024 165 48)
+      (call-leaf mix m
+        (call-leaf t_call 3 (+ base 512) (shl c 5) (+ base 1024) 48 0 0 (shl c 2) (call-leaf rnd m 2) (shl (call-leaf rnd m 2) 1)
+          (* 3 (call-leaf rnd m 2)) (call-leaf rnd m 3) (- (call-leaf rnd m 5) (if (= (call-leaf rnd m 2) 0) 0 (call-leaf rnd m 5)))
+          (if (= (call-leaf rnd m 3) 0) (call-leaf rnd m 4) 0)))
+      (call-leaf mix-words m 1024 6)
+      (set! i (+ i 1)))
+    (return (load-u64 m 8))))
+
+;; A slot of the image ledger that holds a role in mask, searched from a random start, else a random slot.
+(def- slot-with ((m (slice u8 mut)) (mask i64)) -> i64
+  (let ((o i64 (call-leaf rnd m 130)) (i i64 0))
+    (while (< i 130)
+      (if (!= (bit-and (load-u64 m (+ 9872 (* 88 (urem (+ o i) 130)))) mask) 0) (return (urem (+ o i) 130)))
+      (set! i (+ i 1)))
+    (return o)))
+
+;; Digest of n random image ledger operations with the whole ledger after every eighth.
+(def- images ((m (slice u8 mut)) (base i64) (n i64)) -> i64
+  (let ((i i64 0) (op i64 0) (s i64 0) (a i64 0))
+    (call-leaf start m 9)
+    (while (< i n)
+      (if (= (urem i 20000) 0) (slice-memset! m 8192 0 13120))
+      (set! op (call-leaf rnd m 12))
+      (set! s (call-leaf rnd m 130))
+      (if (or (and (= op 10) (!= (call-leaf rnd m 512) 0)) (and (= op 9) (!= (call-leaf rnd m 64) 0)) (and (= op 6) (!= (call-leaf rnd m 8) 0)))
+        (set! op 3))
+      (set! a (cond ((= op 1) (+ 1 (call-leaf rnd m 200000))) ((or (= op 2) (= op 5)) (if (= (call-leaf rnd m 4) 0) 0 1))
+                    ((= op 4) (call-leaf rnd m 2)) (t (call-leaf rnd m 3))))
+      (if (!= (call-leaf rnd m 4) 0)
+        (cond ((or (= op 2) (= op 5)) (set! s (call-leaf slot-with m 2)))
+              ((or (= op 3) (= op 4) (= op 6)) (set! s (call-leaf slot-with m 1)))
+              ((= op 8) (set! s (call-leaf slot-with m 8)))))
+      (call-leaf mix m
+        (call-leaf t_call 9 0 0 (+ base 8192) 13120 0 0 0 op s a (call-leaf rnd m 3000000) (call-leaf rnd m 64) 0))
+      (call-leaf mix-words m 8192 16)
+      (if (= (bit-and i 7) 0) (call-leaf mix-words m 8192 1640))
+      (set! i (+ i 1)))
+    (return (load-u64 m 8))))
+
+;; Digest of n random insets operations: bad environments, generations at the rollover limit, and an input inside the state.
+(def- insets ((m (slice u8 mut)) (base i64) (n i64)) -> i64
+  (let ((i i64 0) (op i64 0) (k i64 0) (z i64 0) (a i64 0) (v i64 0))
+    (call-leaf start m 12)
+    (while (< i n)
+      (if (= (urem i 200) 0) (progn (slice-memset! m 21504 0 176) (put-u64! m 21664 1)))
+      (if (= (call-leaf rnd m 2000) 0) (put-u64! m 21664 (+ 4294967038 (call-leaf rnd m 3))))
+      (set! op (call-leaf rnd m 6))
+      (set! v (if (= (call-leaf rnd m 4) 0) (+ 4294967039 (call-leaf rnd m 3)) (- (call-leaf rnd m 8) 1)))
+      (put-u64! m 512 (if (!= (call-leaf rnd m 8) 0) (+ 16 (call-leaf rnd m 3)) (call-leaf rnd m 200)))
+      (set! k 1)
+      (while (< k 8)
+        (set! z (call-leaf rnd m 16))
+        (put-u64! m (+ 512 (shl k 3)) (cond ((= z 0) -1) ((= z 1) 536870912) (t (call-leaf rnd m 4))))
+        (set! k (+ k 1)))
+      (put-u64! m 576 (call-leaf rnd m 6))
+      (if (and (>= op 4) (!= (load-u64 m 21576) 0) (= (call-leaf rnd m 2) 0))
+        (progn (slice-memcpy! m 512 m 21504 64) (put-u64! m 576 (+ (load-u64 m 21568) (- (call-leaf rnd m 3) 1)))))
+      (set! a (if (and (= op 0) (= (call-leaf rnd m 8) 0)) (+ 21504 (* 80 (call-leaf rnd m 2))) 512))
+      (set! k (if (= op 0) 64 72))
+      (call-leaf mix m (call-leaf t_call 12 (+ base a) k (+ base 21504) 176 0 0 k op v 0 0 0 0))
+      (call-leaf mix-words m 21504 22)
+      (set! i (+ i 1)))
+    (return (load-u64 m 8))))
+
+;; Digest of n random deep-link operations near the current epoch and queue head, with a rare teardown.
+(def- links ((m (slice u8 mut)) (base i64) (n i64)) -> i64
+  (let ((i i64 0) (op i64 0) (v i64 0) (e i64 0))
+    (call-leaf start m 14)
+    (while (< i n)
+      (if (= (urem i 2000) 0) (progn (slice-memset! m 21760 0 600) (put-u64! m 21768 -1) (put-u64! m 21776 1)))
+      ;; Half of the operations enqueue, so the ring fills up and wraps. Every other block drains it instead.
+      (set! op (call-leaf rnd m (if (= (bit-and i 256) 0) 10 6)))
+      (if (and (= op 0) (!= (bit-and i 256) 0)) (set! op (+ 3 (call-leaf rnd m 2))))
+      (if (> op 5) (set! op 0))
+      (set! e (load-u64 m 21768))
+      (set! v (+ (if (> e 0) e 0) (- (call-leaf rnd m 7) 2)))
+      (if (and (= op 5) (!= (call-leaf rnd m 128) 0)) (set! op 0))
+      (if (= op 0) (set! v (if (= (call-leaf rnd m 8) 0) 0 1)))
+      (if (= op 4) (set! v (call-leaf pick m 2 (load-u64 m (+ 22104 (shl (call-leaf rnd m 16) 3))) (call-leaf rnd m 50))))
+      (call-leaf mix m (call-leaf t_call 14 0 0 (+ base 21760) 600 0 0 0 op v 0 0 0 0))
+      (call-leaf mix-words m 21760 75)
+      (set! i (+ i 1)))
+    (return (load-u64 m 8))))
+
+;; Digest of n roundings to sixteenths. Short mantissas give exact ties, and one unit in the last place breaks them.
+(extern-leaf t_q4_round "am_and_s_q4_round" ((b i64)) -> i64)
+(def- doubles ((m (slice u8 mut)) (base i64) (n i64)) -> i64
+  (let ((i i64 0) (b i64 0))
+    (call-leaf start m 20)
+    (while (< i n)
+      (set! b (bit-or (shl (call-leaf rnd m 2) 63) (shl (+ 1000 (call-leaf rnd m 60)) 52)))
+      (set! b (bit-or b (if (= (call-leaf rnd m 3) 0) (bit-and (call-leaf nx m) 0xfffffffffffff)
+                          (shl (call-leaf rnd m 4096) (+ 24 (call-leaf rnd m 17))))))
+      (set! b (+ b (- (call-leaf rnd m 3) 1)))
+      (if (= (call-leaf rnd m 32) 0) (set! b (call-leaf nx m)))
+      (call-leaf mix m (call-leaf t_q4_round b))
+      (call-leaf mix m (call-leaf t_scalar 20 b (call-leaf rnd m 4) 0 0 0 0 0))
+      (set! i (+ i 1)))
+    (return (load-u64 m 8))))
+
+;; Digest of n UTF-16 counts over random units, a quarter of them surrogates, with resumed states and tight limits.
+(def- units ((m (slice u8 mut)) (base i64) (n i64)) -> i64
+  (let ((i i64 0) (k i64 0) (z i64 0) (c i64 0) (st i64 0) (lim i64 0))
+    (call-leaf start m 15)
+    (while (< i n)
+      (set! c (call-leaf rnd m 400))
+      (set! k 0)
+      (while (< k c)
+        (set! z (call-leaf rnd m 10))
+        (put-u16! m (+ 65536 (shl k 1))
+          (cond ((< z 3) (call-leaf rnd m 128)) ((< z 5) (+ 128 (call-leaf rnd m 1920))) ((< z 8) (+ 55296 (call-leaf rnd m 2048)))
+                (t (call-leaf rnd m 65536))))
+        (set! k (+ k 1)))
+      (set! st (if (= (call-leaf rnd m 4) 0) (bit-or (call-leaf rnd m 50) (shl (call-leaf rnd m 2) 62)) 0))
+      (set! lim (if (= (call-leaf rnd m 8) 0) 2147483647 (call-leaf rnd m 1400)))
+      (call-leaf mix m (call-leaf t_call 15 (+ base 65536) (shl c 1) 0 0 0 0 c st lim 0 0 0 0))
+      (set! i (+ i 1)))
+    (return (load-u64 m 8))))
+
+;; Digest of n random rehashes: tombstones, duplicates and full tables, and runs of keys that share one or two home slots.
+(def- home ((k i64) (mask i64)) -> i64
+  (let ((x i64 (* k 0x9e3779b97f4a7c15))) (return (bit-and (bit-xor x (shr x 32)) mask))))
+(def- tables ((m (slice u8 mut)) (base i64) (n i64)) -> i64
+  (let ((i i64 0) (j i64 0) (z i64 0) (k i64 1) (c i64 0) (cap i64 0) (span i64 0) (mode i64 0))
+    (call-leaf start m 16)
+    (while (< i n)
+      (set! c (shl 8 (call-leaf rnd m 5)))
+      (set! cap (shl 8 (call-leaf rnd m 6)))
+      (set! span (+ 1 (call-leaf rnd m 300)))
+      (set! mode (call-leaf rnd m 4))
+      (set! j 0)
+      (while (< j c)
+        (set! z (call-leaf rnd m 8))
+        (if (= mode 0)
+          (progn (set! k (+ k 1)) (while (> (call-leaf home k (- cap 1)) (bit-and j 1)) (set! k (+ k 1)))))
+        (put-u64! m (+ 65536 (shl j 3))
+          (cond ((= z 3) -9223372036854775807) ((= mode 0) k) ((< z 3) -9223372036854775808) ((= z 4) (call-leaf nx m))
+                (t (- (call-leaf rnd m span) (shr span 1)))))
+        (set! j (+ j 1)))
+      (slice-memset! m 69632 165 6144)
+      (call-leaf mix m
+        (call-leaf t_call 16 (+ base 65536) (shl c 3) (+ base 69632) (shl cap 3) (+ base 73728) (shl c 3) c 0 0 0 0 0 0))
+      (call-leaf mix-words m 69632 cap)
+      (call-leaf mix-words m 73728 c)
+      (set! i (+ i 1)))
+    (return (load-u64 m 8))))
+
+;; Digest of n mutated packets through am_and_s_plan, the whole call and the staged call, which must agree byte for byte
+;; past and inside the planned extents. Seed packets 0 to 4 are AMEF, AMBP, AMMQ, service JSON and an AMBP header that
+;; random opcodes follow. A result of 1, 2 or 3 names a broken staging rule.
+(extern-leaf t_plan "am_and_s_plan"
+  ((op i64) (h i64) (hn i64) (alen i64) (bc i64) (cc i64) (out i64) (on i64) (s0 i64) (s1 i64) (s2 i64) (s3 i64)) -> i64)
+(const-table caps (array i64 16) (0 7 8 16 24 30 32 36 40 48 64 104 216 512 1024 2048))
+(const-table seed-lens (array i64 5) (35 247 66 18 68))
+(def- packets ((m (slice u8 mut)) (base i64) (n i64)) -> i64
+  (let ((i i64 0) (k i64 0) (op i64 0) (len0 i64 0) (j i64 0) (s0 i64 0) (s1 i64 0) (s2 i64 0) (s3 i64 0) (bc i64 0) (cc i64 0)
+        (pl i64 0) (r i64 0) (h i64 0))
+    (call-leaf start m 18)
+    (while (< i n)
+      (set! k (call-leaf rnd m 5))
+      (set! len0 (table-ref seed-lens k))
+      (slice-memcpy! m 2560 m (+ 24576 (shl k 8)) 256)
+      (if (= k 4)
+        (progn
+          (set! j 20)
+          (while (< j 256)
+            (put! m (+ 2560 j) (if (= (call-leaf rnd m 4) 0) (call-leaf rnd m 256) (call-leaf rnd m 16)))
+            (set! j (+ j 1)))
+          (put-u32! m 2576 (call-leaf rnd m 4))))
+      (if (!= (call-leaf rnd m 3) 0) (set! len0 (- (+ len0 (call-leaf rnd m 34)) 26)))
+      (if (= (call-leaf rnd m 10) 0) (set! len0 (call-leaf rnd m 40)))
+      ;; Random opcodes rarely fit, so their packets end anywhere in the first few operands.
+      (if (and (= k 4) (!= (call-leaf rnd m 4) 0)) (set! len0 (+ 20 (call-leaf rnd m 60))))
+      (set! j (call-leaf rnd m 4))
+      (while (> j 1)
+        (put! m (+ 2560 (call-leaf rnd m (if (= (call-leaf rnd m 2) 0) 24 252)))
+          (if (= (call-leaf rnd m 2) 0) (call-leaf rnd m 256) (call-leaf rnd m 5)))
+        (set! j (- j 1)))
+      (set! op (cond ((= k 0) 1) ((= k 2) 4) ((= k 3) 5) (t (cond ((= (call-leaf rnd m 5) 0) 8) ((= (call-leaf rnd m 4) 0) 18) (t 2)))))
+      (if (= (call-leaf rnd m 5) 0) (put-u32! m (+ 2560 (cond ((= op 1) 12) ((= op 4) 20) (t 16))) (call-leaf rnd m 600)))
+      (set! s0 (cond ((= op 4) (if (= (call-leaf rnd m 4) 0) 78 77)) ((= op 8) (+ 14 (call-leaf rnd m 117))) (t (call-leaf rnd m 5))))
+      (set! s1 (cond ((or (= op 2) (= op 18)) (+ 14 (call-leaf rnd m 117))) ((= op 4) (if (= (call-leaf rnd m 8) 0) 3 2)) (t (call-leaf rnd m 3))))
+      (set! s2 (if (= op 4) (if (= (call-leaf rnd m 8) 0) (+ 4 (call-leaf rnd m 3)) 5) (call-leaf rnd m 3)))
+      (set! s3 (if (= op 4) (if (= (call-leaf rnd m 8) 0) (+ 4 (call-leaf rnd m 3)) 5) (call-leaf rnd m 3)))
+      (set! bc (call-leaf pick m 2 (table-ref caps (call-leaf rnd m 16)) (if (= op 5) len0 2048)))
+      (set! cc (if (or (= op 4) (= op 5)) (table-ref caps (- 15 (shr (call-leaf rnd m 256) 4))) 0))
+      (set! h (if (< len0 24) len0 24))
+      (call-leaf stage (+ base 2560) h 1 (+ base 256) 24 2 0 0 0)
+      (set! pl (call-leaf unstage (call-leaf t_plan op (call-leaf staged 0) h len0 bc cc (call-leaf staged 1) 24 s0 s1 s2 s3)))
+      (call-leaf mix m pl)
+      (call-leaf mix-words m 256 3)
+      (slice-memset! m 32768 165 2048)
+      (slice-memset! m 40960 165 2048)
+      (set! r (call-leaf t_call op (+ base 2560) len0 (+ base 32768) bc (+ base 40960) cc len0 s0 s1 s2 s3 0 0))
+      (call-leaf mix m r)
+      (call-leaf mix-words m 32768 256)
+      (call-leaf mix-words m 40960 256)
+      ;; Op 18 has its own verdict for a short tape, which only the plan returns.
+      (if (and (= pl 0) (or (> (load-u64 m 256) bc) (> (load-u64 m 264) cc) (and (!= (load-u64 m 272) len0) (> (load-u64 m 272) h)))) (return 1))
+      (if (and (< pl 0) (>= pl -65536) (!= r pl)) (return 2))
+      (if (= pl 0)
+        (progn
+          (slice-memset! m 49152 165 2048)
+          (slice-memset! m 57344 165 2048)
+          (set! j (call-leaf t_call op (+ base 2560) (load-u64 m 272) (+ base 49152) (load-u64 m 256) (+ base 57344) (load-u64 m 264) len0 s0 s1
+                    s2 s3 0 0))
+          (if (or (!= j r) (!= (slice-memcmp m 49152 m 32768 2048) 0) (!= (slice-memcmp m 57344 m 40960 2048) 0)) (return 3))))
+      (set! i (+ i 1)))
+    (return (load-u64 m 8))))
+
+;; Digest of n AMMQ calls whose result overlaps the packet: at or below it the call matches a disjoint one, and four or
+;; eight bytes inside it keeps every reject of the header, the reply header and all bytes outside the result.
+(extern-leaf t_ammq2 "am_and_s_ammq"
+  ((q i64) (qn i64) (r i64) (rn i64) (c i64) (cn i64) (token i64) (round i64) (want i64) (host i64)) -> i64)
+(def- exact-ammq ((a i64) (an i64) (b i64) (bn i64) (c i64) (cn i64)) -> i64
+  (call-leaf stage a an 1 b bn 2 c cn 2)
+  (return (call-leaf unstage (call-leaf t_ammq2 (call-leaf staged 0) an (call-leaf staged 1) bn (call-leaf staged 2) cn 9 3 2 2))))
+(def- overlaps ((m (slice u8 mut)) (base i64) (n i64)) -> i64
+  (let ((i i64 0) (j i64 0) (c i64 0) (k i64 0) (len0 i64 0) (r i64 0) (rl i64 0) (want i64 0) (got i64 0) (in0 i64 0))
+    (call-leaf start m 21)
+    (while (< i n)
+      (set! c (+ 1 (call-leaf rnd m 4)))
+      (put-u32! m 2560 0x514d4d41)
+      (put-u32! m 2564 0x30001)
+      (put-u64! m 2568 9)
+      (put-u32! m 2576 2)
+      (put-u32! m 2580 c)
+      (set! len0 24)
+      (set! j 0)
+      (while (< j c)
+        (set! k (call-leaf rnd m 10))
+        (put-u64! m (+ 2560 len0) (call-leaf nx m))
+        (put-u64! m (+ 2568 len0) (call-leaf nx m))
+        (put-u16! m (+ 2576 len0) (call-leaf rnd m 9))
+        (put-u16! m (+ 2578 len0) k)
+        (slice-memset! m (+ 2580 len0) (+ 97 (call-leaf rnd m 26)) k)
+        (if (and (> k 0) (= (call-leaf rnd m 16) 0)) (put! m (+ (+ 2580 len0) (call-leaf rnd m k)) 255))
+        (set! len0 (+ len0 (+ 20 k)))
+        (set! j (+ j 1)))
+      (set! k (call-leaf rnd m 8))
+      (if (= k 0) (put! m 2560 64))
+      (if (= k 1) (put-u32! m 2580 (+ c 1)))
+      (if (= k 2) (set! len0 (- len0 (+ 1 (call-leaf rnd m 8)))))
+      (if (= k 3) (progn (put! m (+ 2560 len0) 0) (set! len0 (+ len0 1))))
+      (set! rl (+ 24 (* c 12)))
+      (slice-memset! m 3072 165 72)
+      (slice-memset! m 4096 165 256)
+      (set! want (call-leaf exact-ammq (+ base 2560) len0 (+ base 3072) rl (+ base 4096) (* c 24)))
+      (call-leaf mix m want)
+      (call-leaf mix-words m 3072 9)
+      (call-leaf mix-words m 4096 12)
+      ;; The second packet starts at 3648, with 64 bytes before it.
+      (slice-memcpy! m 3648 m 2560 256)
+      (set! in0 (call-leaf rnd m 2))
+      (set! r (+ 3648 (if (= in0 1) (+ 4 (shl (call-leaf rnd m 2) 2)) (- 0 (call-leaf rnd m 65)))))
+      (set! got (call-leaf exact-ammq (+ base 3648) len0 (+ base r) rl (+ base 4224) (* c 24)))
+      (if (or (and (< want 0) (>= want -7) (!= got want)) (and (= in0 0) (!= got want))) (return 1))
+      (if (and (or (>= want 0) (< want -7)) (!= (slice-memcmp m r m 3072 24) 0) (or (= in0 1) (>= want 0))) (return 2))
+      (if (and (= in0 0) (>= want 0) (!= (slice-memcmp m 4224 m 4096 (* c 24)) 0)) (return 3))
+      (set! j 0)
+      (while (and (= in0 0) (>= want 0) (< j c))
+        (if (!= (load-u32 m (+ r (+ 24 (* j 12)))) (load-u32 m (+ 3096 (* j 12)))) (return 4))
+        (set! j (+ j 1)))
+      (if (= in0 1)
+        (progn
+          (if (or (< got -11) (> got c)) (return 5))
+          (if (!= (slice-memcmp m 3648 m 2560 (- r 3648)) 0) (return 6))
+          (set! k (- (+ 3648 256) (+ r rl)))
+          (if (!= (slice-memcmp m (+ r rl) m (- 2816 k) k) 0) (return 7))))
+      (set! i (+ i 1)))
+    (return (load-u64 m 8))))

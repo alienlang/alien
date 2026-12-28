@@ -1,0 +1,201 @@
+;;; Case tables of am_jni_bridge.c and am_jni_leaf_s.aln over the mock environment of bridge_mock.als, with the mutants that
+;;; each code must kill. Wrapper coverage moved to jni_driver.aln and jni_checks.aln over the compiled Alien JNI bridge.
+(module android_cases.jni_rows
+  (import android_cases.rows :only (join))
+  (export bridge-rows bridge-mutants plan-mutants)
+
+  ;; Slot table (170-191) for one stride, on its last slot. dead takes the retired slot, and 0xa5 marks it untouched.
+  (def- slot-rows ((z i64)) -> any
+    `(170 (fill tab 7168 0) (fill dead 113 165) (rep 63 (p8 (+ tab ,(if (= z 96) '(+ (<< i 6) (<< i 5)) '(- (<< i 7) (<< i 4)))) 1))
+      (slots tab ,(* z 64) 7 0 42 dead ,z 0) (slots tab ,(* z 64) 7 55 0 0 0 0) 171 (slots tab ,(- (* z 64) 1) 7 55 42 0 0 0)
+      172 (slots tab ,(* z 64) 7 55 42 dead ,z (tv 1 63)) (g8 (+ tab ,(* z 63)) 1) (is8 (+ tab ,(+ 4 (* z 63))) 1 _ _ _ 42) (g8 (+ tab ,(+ 16 (* z 63))) 55)
+      173 (slots tab ,(* z 64) 7 56 42 dead ,z 0) 174 (slots tab ,(* z 64) 0 (tv 1 63) 42 0 ,z -1)
+      175 (slots tab ,(* z 64) 0 (tv 1 63) 42 dead ,(- z 1) -1) (g8 (+ tab ,(+ 1 (* z 63))) 0)
+      176 (slots tab ,(* z 64) 6 (tv 1 63) 42 dead ,z -1) (slots tab ,(* z 64) -1 (tv 1 63) 42 dead ,z -1) (slots tab ,(* z 64) 5 (tv 1 63) 42 dead ,z -1)
+      177 (slots tab ,(* z 64) 0 (tv 1 63) 99 dead ,z -20) (g8 (+ tab ,(+ 1 (* z 63))) 0)
+      178 (slots tab ,(* z 64) 0 (tv 1 63) 42 dead ,z 0) (g8 (+ tab ,(+ 1 (* z 63))) 1) (slots tab ,(* z 64) 0 (tv 1 63) 42 dead ,z -21)
+      179 (slots tab ,(* z 64) 3 (tv 1 63) 42 dead ,z 0) (g8 (+ tab ,(+ 2 (* z 63))) 1) (slots tab ,(* z 64) 4 (tv 1 63) 42 dead ,z -21) (g8 (+ tab ,(+ 2 (* z 63))) 1)
+      180 (slots tab ,(* z 64) 1 (tv 1 63) 42 dead ,z 0) (g8 (+ tab ,(+ 3 (* z 63))) 1) (g8 dead 165)
+      181 (slots tab ,(* z 64) 5 63 42 dead ,z 0) (is8 (+ tab ,(+ 1 (* z 63))) 0 1) (g8 dead 165)
+      182 (rep ,(- z 24) (p8 (+ tab (+ i ,(+ 24 (* z 63)))) (+ i 24))) (copy kept (+ tab ,(* z 63)) ,z) (p8 (+ kept 2) 0) (slots tab ,(* z 64) 4 (tv 1 63) 42 dead ,z 1)
+      (eq kept dead ,z 1) (g8 (+ dead ,z) 165) 183 (g8 (+ tab ,(+ 4 (* z 63))) 1) 184 (same (+ tab ,(* z 63)) 4 0 1) (same (+ tab ,(+ 5 (* z 63))) ,(- z 5) 0 1)
+      185 (slots tab ,(* z 64) 1 (tv 1 63) 42 dead ,z -1) (slots tab ,(* z 64) 5 63 42 dead ,z -1)
+      186 (slots tab ,(* z 64) 7 66 42 dead ,z (tv 2 63)) (slots tab ,(* z 64) 0 (tv 1 63) 42 dead ,z -1)
+      187 (slots tab ,(* z 64) 3 (tv 2 63) 42 dead ,z 0) (slots tab ,(* z 64) 4 (tv 2 63) 42 dead ,z 0) (is8 (+ tab ,(+ 1 (* z 63))) 1 0)
+      188 (slots tab ,(* z 64) 1 (tv 2 63) 42 dead ,z 0) (slots tab ,(* z 64) 2 (tv 2 63) 42 dead ,z 0) (g8 (+ tab ,(+ 1 (* z 63))) 1)
+      (slots tab ,(* z 64) 5 63 42 dead ,z 1) (g8 (+ dead 16) 66)
+      189 (slots tab ,(* z 64) 7 77 42 dead ,z (tv 3 63)) (slots tab ,(* z 64) 3 (tv 3 63) 42 dead ,z 0) (slots tab ,(* z 64) 1 (tv 3 63) 42 dead ,z 0)
+      (slots tab ,(* z 64) 2 (tv 3 63) 42 dead ,z 1) (g8 (+ dead 16) 77)
+      190 (slots tab ,(* z 64) 7 88 42 dead ,z (tv 4 63)) (slots tab ,(* z 64) 1 (tv 4 63) 42 dead ,z 1) (g8 (+ dead 16) 88) (g8 (+ tab ,(* z 63)) 0)
+      191 (p32 (+ tab ,(+ 4 (* z 63))) 2147483646) (slots tab ,(* z 64) 7 99 42 dead ,z 0x7fffffff0000003f) (slots tab ,(* z 64) 1 0x7fffffff0000003f 42 dead ,z 1)
+      (slots tab ,(* z 64) 7 77 42 dead ,z 0)))
+
+  ;; Install, acquire and retire through the bridge (192-206), with one cleanup of every owned resource.
+  (def- cleanup-rows () -> any
+    '(192 (mock env) (fill app 32 0) (transition 0 7 0) (g64 (w env 29) 0) 193 (rep 64 (transition app 7 (+ (<< 1 32) i)))
+      194 (transition (+ app 8) 7 0) (is64 (w env 28) (+ app 8) 1) 195 (acquire (tv 1 63) (+ app 16) (+ app 24) 0) (g64 (+ app 16) app) (g32 (+ app 24) 63)
+      197 (own 63 (w env 41) 0) (transition (tv 1 63) 1 0) (g64 (w env 29) 1) 198 (release 63 any) (live 63 0) (is64 (w env 28) app 2)
+      199 (g64 (w env 35) 1) 200 (g64 (w env 36) 1) 201 (g64 (w env 37) 1) 202 (g64 (w env 38) 1) 203 (g64 (w env 39) 1) 204 (g64 (w env 40) 1)
+      205 (rep 63 (transition (+ (<< 1 32) i) 1 0)) 206 (g64 (w env 29) 65)))
+
+  ;; Copy lengths, payload and input plans (11-60) and the staged metadata block (31-37).
+  (def- plan-rows () -> any
+    '(11 (check_len 5 9 0 1 9) 12 (check_len 5 9 1 1 0) 13 (check_len 5 3 1 0 3) 14 (check_len 5 8 0 2 0) 15 (check_len 5 -1 0 0 0) 16 (check_len 5 max 1 1 10)
+      21 (check_args 6 7 7 1 7 2) 22 (check_args 6 7 7 1 6 1) 23 (check_args 6 0 0 0 -2 1) 24 (check_args 6 0 0 0 -1 0) 25 (check_args 6 0 0 0 0 2) 26 (check_args 6 1 1 0 1 0)
+      27 (check_args 6 8 7 1 8 0) 28 (check_args 6 max max 1 max 0) 29 (check_args 6 1 1 1 -3 0)
+      31 (fill kept 160 0) (set64 kept 42 9 1 4194305) (p64 (w kept 19) 99) (pack_staged_meta (w kept 9) 80 kept 71 2 0 0) 32 (pack_staged_meta (w kept 9) 80 kept 31 1 0 0)
+      33 (pack_staged_meta (w kept 9) 80 kept 32 1 0 2) 34 (pack_staged_meta (w kept 9) 80 kept 72 2 0 2) 35 (pack_staged_meta (w kept 9) 80 kept 72 -1 0 0)
+      36 (is64 (w kept 9) -1 0 _ _ _ _ _ _ _ 0 99) 37 (pack_staged_meta (w kept 9) 80 0 72 2 0 0)
+      38 (check_len 0 9 4 8 4) 39 (check_len 1 9 4 8 -27) 40 (check_len 6 0 0 65564 -1) 41 (check_len 6 65564 0 65564 65564) 42 (check_len 6 65565 0 65564 -1)
+      43 (check_args 7 0 0 0 0 1) 44 (check_args 7 0 0 0 1 0) 45 (check_args 7 0 262144 1 1 1) 46 (check_args 7 0 262145 1 1 0) 47 (check_args 7 -1 1 1 1 0) 48 (check_args 7 0 1 0 1 0)
+      50 (check_args 8 0 1 0 0 1048576) 51 (check_args 8 1 1 0 0 6168) 52 (check_args 8 2 1 0 0 -2) 53 (check_args 8 3 1 1 0 -1) 54 (check_args 8 3 2 0 0 0) 55 (check_args 8 4 1 0 0 0)
+      56 (check_args 8 5 1 0 0 0) 57 (check_args 8 6 1 0 0 -1) 58 (check_args 8 6 1 1 0 0) 59 (check_args 8 7 1 1 0 -1) 60 (check_args 8 -1 1 1 0 -1)))
+
+  ;; nativeApplyDeltaAmdp (81-85) stops at a pending exception, and nativeReadEffectsInto (71-79) publishes its length last.
+  (def- region-rows () -> any
+    '(81 (mock env) (set8 kept 7 9) (array ba 1 2 kept) (array bd 1 2 kept) (array fresh 1 2 dead) (p64 (w env 11) 1) (delta env 0 ba bd any) (g64 (w env 9) 0)
+      82 (got 0) (g64 (w env 10) 1) (g64 (w env 16) 0) (g64 (w env 1) 1) 83 (p64 (w env 1) 0) (set64 (w env 10) 0 2) (delta env 0 ba bd 0) (g64 (w env 9) 0) (g64 (w env 10) 2)
+      (g64 (w env 16) 0) (g64 (w env 1) 1) 84 (p64 (w env 1) 0) (set64 (w env 10) 0 0) (delta env 0 ba bd fresh) (g64 (w env 34) 1) (g64 (w env 9) 0) (is64 (w env 10) 4)
+      (g64 (w env 16) 2) (g64 (w env 1) 0) (is8 dead 7 9) 85 (delta_unverified env 0 ba bd fresh) (g64 (w env 34) 0) (g64 (w env 9) 0) (g64 (w env 1) 0)
+      71 (mock env) (array dst 1 0 rec) (array count 4 1 (w rec 1)) (array fresh 1 2 dead) (p32 (w rec 1) 77) (transition app 7 (tv 2 0)) (p64 (w env 31) 2)
+      (effects env 0 (tv 2 0) dst count 0) (g32 (w rec 1) 0) (g64 (w dst 6) 0) 72 (p64 (w env 30) kept) (p64 (w env 31) 262145) (effects env 0 (tv 2 0) dst count 0) (g64 (w dst 6) 0)
+      73 (p64 (w env 31) 0) (effects env 0 (tv 2 0) dst count 0) (g64 (w dst 6) 0) 74 (p64 (w env 31) 2) (p64 (w env 32) -21) (effects env 0 (tv 2 0) dst count 0)
+      (g64 (w dst 6) 0) (g64 (w dst 5) 0) 75 (p64 (w env 32) 0) (p64 (w dst 1) 2) (effects env 0 (tv 2 0) dst count 0) (g64 (w dst 6) 1) (g64 (w dst 5) 2) (is8 rec 7 9)
+      (g32 (w rec 1) 2) (g64 (w env 1) 0) (g64 (w env 3) 0) 76 (p64 (w dst 1) 1) (fill dead 2 0) (effects env 0 (tv 2 0) dst count fresh) (g64 (w dst 6) 2) (is8 dead 7 9)
+      (g32 (w rec 1) 2) (g64 (w env 1) 0) (g64 (w env 3) 0) 77 (p64 (w env 18) 1) (effects env 0 (tv 2 0) dst count 0) (g32 (w rec 1) 0) (g64 (w env 1) 1) (g64 (w env 3) 1)
+      (g64 (w env 6) fresh) 78 (p64 (w env 1) 0) (p64 (w dst 1) 2) (effects env 0 (tv 2 0) dst count 0) (g32 (w rec 1) 0) (g64 (w env 1) 1) (g64 (w env 3) 1) 79 (destroy env 0 (tv 2 0) 0)))
+
+  ;; Receipts of a patch envelope (110-120) and the staged dev tape (121-126).
+  (def- batch-rows () -> any
+    '(110 (fill kept 64 165) (set8 kept 7 1 2 3) (set32 (+ kept 4) 42 _ _ 8 9 _ _ 10 11 12) (fill rec 128 0) (p32 (+ rec 28) 1) (p64 (+ rec 32) kept) (p32 (+ rec 40) 1) (p64 (+ rec 48) (+ kept 16))
+      (p32 (+ rec 56) 1) (p64 (+ rec 64) (+ kept 32)) (receipts rec 0 0 7) 111 (receipts rec (+ rec 80) 6 -1) (g32 (+ rec 80) 0xa5a5a5a5)
+      112 (receipts rec (+ rec 80) 7 7) (g32 (+ rec 108) 0) 113 (is32 (+ rec 80) 7 42) 114 (is32 (+ rec 88) 8 9) 115 (is32 (+ rec 96) 10 11 12)
+      116 (p32 (+ rec 28) 1025) (receipts rec 0 0 -1) 117 (p32 (+ rec 28) 1024) (receipts rec 0 0 2053) 118 (p32 (+ rec 40) 1025) (receipts rec 0 0 -1)
+      119 (p32 (+ rec 40) 0) (p32 (+ rec 56) 1025) (receipts rec 0 0 -1) 120 (p32 (+ rec 56) 1) (p64 (+ rec 64) 0) (receipts rec 0 0 -1)
+      121 (fill big 65548 0) (tape_turn big 65548 kept 2 1 11 22 1) 122 (tape_turn big 65548 0 0 3 11 0 2) 123 (tape_turn big 65548 kept 2 2 11 22 1) 124 (tape_turn big 65548 0 0 3 22 0 2)
+      125 (tape_turn big 65548 kept 2 0 11 22 1) (g8 (+ big 8) 0) 126 (tape_turn big 65547 kept 2 2 11 22 0)))
+
+  ;; AOT registry (142-163) with NUL-terminated names, and registration through the bridge (164-169).
+  (def- registry-rows () -> any
+    '(142 (fill tab 2304 0) (fill names 512 0) (copy demo "demo") (copy dflt "default") (copy dflt2 "defaultX") (copy defaul "defaul") (copy demo2 "demoX") (copy dem "dem")
+      (copy extra "extra") (copy other "other") (copy missing "missing") (registry tab 2303 demo 1 1 0 -1) 143 (registry 0 2304 0 99 0 0 0) 144 (reg 0 1 -1) (reg empty 1 -1)
+      145 (reg demo 0 -1) 146 (get 0 99) (get empty 99) 147 (get dflt 99) 148 (get dflt2 0) (get defaul 0) 149 (get demo 99) 150 (get demo2 0) (get dem 0)
+      151 (registry tab 2304 demo 99 0 0 0) 152 (registry tab 2304 demo 0 0 demo 0) 153 (fill key 129 0) (fill key 128 97) (reg key 7 -1) (g8 tab 0)
+      154 (registry tab 2304 key 99 0 key 0) 155 (p8 (+ key 127) 0) (reg key 7 0) (get key 7) 156 (reg dflt 8 0) (get dflt 8) 157 (reg demo 9 0) (get demo 9)
+      158 (reg demo 10 0) (get demo 10) (get key 7) 159 (rep 13 (p8 key (+ i 100)) (reg key (+ i 3) 0) (get key (+ i 3))) 160 (reg extra 1 -7) (get extra 0)
+      161 (reg key 321 0) (get key 321) 162 (key_eq key key 126 0) 163 (registry tab 2304 other 1 0 other 1)
+      164 (mock env) (transition app 7 (tv 3 0)) (embedded any) (bind env 0 (tv 3 0) 0 0) (eq (w env 33) saved 8 1) 165 (p64 (w env 33) 0) (bind env 0 (tv 3 0) demo 0)
+      (eq (w env 33) saved 8 1) 166 (register_aot demo (+ app 8) 0) 167 (bind env 0 (tv 3 0) demo 0) (g64 (w env 33) (+ app 8)) 168 (bind env 0 (tv 3 0) missing -1)
+      (g64 (w env 33) (+ app 8)) 169 (destroy env 0 (tv 3 0) 0)))
+
+  ;; Direct validation checks of the mock JNI region calls (207-215): null array, wrong kind, negative start/count,
+  ;; out-of-bounds, signed overflow, null buffer, and valid round-trip.
+  (def- mock-region-rows () -> any
+    '(207 (mock env) (set8 kept 7 9) (fill dead 8 165) (array ba 1 2 kept) (array count 4 1 (w rec 1)) (p32 (w rec 1) 77)
+      (region_op 0 env 0 0 1 dead 0) (g64 (w env 1) 1) (g64 (w env 16) 0) (g8 dead 165)
+      (p64 (w env 1) 0) (region_op 0 env 1 0 1 dead 0) (g64 (w env 1) 1) (g64 (w env 16) 0) (g8 dead 165)
+      208 (p64 (w env 1) 0) (region_op 4 env ba 0 1 dead 0) (g64 (w env 1) 1) (g64 (w env 17) 0)
+      (p64 (w env 1) 0) (region_op 0 env count 0 1 dead 0) (g64 (w env 1) 1) (g64 (w env 16) 0)
+      (p64 (w env 1) 0) (region_op 2 env ba 0 1 dead 0) (g64 (w env 1) 1) (g64 (w env 16) 0)
+      (p64 (w env 1) 0) (region_op 3 env ba 0 1 dead 0) (g64 (w env 1) 1) (g64 (w env 17) 0)
+      209 (p64 (w env 1) 0) (region_op 0 env ba -1 1 dead 0) (g64 (w env 1) 1) (g64 (w env 16) 0) (g8 dead 165)
+      210 (p64 (w env 1) 0) (region_op 1 env ba 0 -1 dead 0) (g64 (w env 1) 1) (g64 (w env 17) 0)
+      211 (p64 (w env 1) 0) (region_op 0 env ba 1 2 dead 0) (g64 (w env 1) 1) (g64 (w env 16) 0) (g8 dead 165)
+      (p64 (w env 1) 0) (region_op 4 env count 1 1 dead 0) (g64 (w env 1) 1) (g64 (w env 17) 0) (g32 (w rec 1) 77)
+      212 (p64 (w env 1) 0) (region_op 0 env ba 1 2147483647 dead 0) (g64 (w env 1) 1) (g64 (w env 16) 0) (g8 dead 165)
+      213 (p64 (w env 1) 0) (region_op 0 env ba 0 1 0 0) (g64 (w env 1) 1) (g64 (w env 16) 0)
+      214 (p64 (w env 1) 0) (region_op 4 env count 0 2 dead 0) (g64 (w env 1) 1) (g64 (w env 17) 0) (g32 (w rec 1) 77)
+      215 (p64 (w env 1) 0) (set8 dead 3 5) (region_op 1 env ba 0 2 dead 0) (g64 (w env 1) 0) (g64 (w env 17) 1)
+      (region_op 0 env ba 0 2 (w dead 1) 0) (g64 (w env 1) 0) (g64 (w env 16) 1) (is8 (w dead 1) 3 5)))
+
+  ;; Direct copy_in_bytes_slice checks (216-217): zero-length returns AM_OK with cleared outputs, and a pending exception
+  ;; during GetByteArrayRegion returns AM_ERR_INVALID while releasing the heap buffer and clearing outputs.
+  (def- copy-in-rows () -> any
+    '(216 (mock env) (array dst 1 0 rec) (array ba 1 2 kept) (set64 dead 99 99)
+      (copy_in env dst 0 1 16 0 0 dead (+ dead 8) 0) (is64 dead 0 0) (g64 (w env 1) 0) (g64 (w env 16) 0)
+      (set64 dead 99 99) (copy_in env ba 0 0 16 0 0 dead (+ dead 8) 0) (is64 dead 0 0) (g64 (w env 1) 0) (g64 (w env 16) 0)
+      217 (array bd 4 2 kept) (set64 dead 99 99)
+      (copy_in env bd 0 1 16 0 0 dead (+ dead 8) -1) (is64 dead 0 0) (g64 (w env 1) 1) (g64 (w env 16) 0)))
+
+  (def bridge-rows () -> any
+    (join (list (slot-rows 96) (slot-rows 112) (cleanup-rows) (plan-rows) (region-rows) (mock-region-rows) (copy-in-rows) (batch-rows) (registry-rows))))
+
+  ;; Mutants of am_jni_bridge.c: (code label needle replacement).
+  (def bridge-mutants () -> any
+    '((71 "outLen zero region count" "(*env)->SetIntArrayRegion(env, ol, 0, 1, &z)" "(*env)->SetIntArrayRegion(env, ol, 0, 2, &z)")
+      (75 "outLen publish region count" "(*env)->SetIntArrayRegion(env, out_len, 0, 1, &(jint){len})" "(*env)->SetIntArrayRegion(env, out_len, 0, 2, &(jint){len})")
+      (81 "AMDP length guard" "  jsize base_len = jni_arr_len(env, base);\n  if (base_len < 0) return NULL;\n  int64_t cap = am_jni_s_check_len(3, base_len,"
+       "  int64_t cap = am_jni_s_check_len(3, jni_arr_len(env, base),")
+      (81 "AMDP length guard" "  if (base_len < 0) return NULL;\n" "")
+      (164 "AOT fallback" "lookup_aot_vtable(nb, AM_JNI_EMBED, false)" "lookup_aot_vtable(nb, NULL, false)")
+      (165 "AOT embedded alias" "(const uint8_t *)AM_ANDROID_EMBEDDED_AOT_NAME" "NULL")
+      (166 "AOT registration" "(int)lookup_aot_vtable(name, vtable, true)" "lookup_aot_vtable(name, vtable, false) != 0")
+      (167 "AOT registry precedence" "lookup_aot_vtable(nb, AM_JNI_EMBED, false)"
+       "lookup_aot_vtable(\"default\", AM_JNI_EMBED, false)")
+      (192 "null install" "&& !rc && handle" "&& !rc") (194 "full slot table" "&& !rc && handle" "&& rc == -1 && handle")
+      (195 "acquired index" "*idx = (uint32_t)handle;" "*idx = 0;")
+      (198 "retired app" "  am_app_destroy(dead.app);" "  am_app_destroy(NULL);")
+      (199 "animation cleanup" "  free(dead.anim);" "") (200 "gate cleanup" "  free(dead.ambs_gate);" "")
+      (201 "stream cleanup" "  free(dead.ambs_buf);" "") (202 "height cleanup" "  free(dead.varlist_heights);" "")
+      (203 "index cleanup" "  free(dead.varlist_bit);" "") (204 "tape cleanup" "  free(dead.dev_tape);" "")
+      (216 "zero-length copy_in_bytes_slice" "if (len <= 0) return (len < 0) ? (int)len : AM_OK;" "if (len <= 0) return (len < 0) ? (int)len : AM_ERR_INVALID;")
+      (217 "pending exception during copy_in_bytes_slice" "  if (jni_pending(env)) { if (buf != sbuf) free(buf); return AM_ERR_INVALID; }\n" "")))
+
+  ;; Mutants of am_jni_leaf_s.aln.
+  (def plan-mutants () -> any
+    '((170 "" "(= tid 0) (= handle 0)" "(= tid 0) (= handle -1)") (170 "" "(= tid 0) (= handle 0)" "(= tid -1) (= handle 0)")
+      (171 "" "(!= (len slots) 6144)" "(!= (len slots) 6143)") (171 "" "(!= (len slots) 7168)" "(!= (len slots) 7167)")
+      (172 "" "(< i 64)" "(< i 63)") (172 "" "(shl ng 32) i" "(shl ng 32) 0")
+      (172 "" "(= (at slots off) 0)" "(= (at slots off) 1)") (174 "" "(slice-null? dead)" "(< (len dead) 0)")
+      (175 "" "(< (len dead) stride)" "(< (len dead) (- stride 1))") (176 "" "(u> op 5)" "(u> op 6)")
+      (176 "" "(= op 5) (!= gen 0)" "(= op 5) (< gen 0)") (177 "" "(!= (load-u64 s 8) tid)" "(= (load-u64 s 8) tid)")
+      (178 "" "(put! s 1 1)" "(put! s 1 0)") (178 "" "(return -21)" "(return -1)") (179 "" "(put! s 2 1)" "(put! s 2 0)")
+      (180 "" "(put! s 3 1)" "(put! s 3 0)") (181 "" "(put! s 1 0)" "(put! s 1 1)") (181 "" "(load-u16 s 1)" "(at s 1)")
+      (182 "" "(= op 4) (put! s 2 0)" "(= op 4) (put! s 2 1)") (182 "" "(put-u64! dead j (load-u64 s j))" "(put-u64! dead j 0)")
+      (182 "" "(< j stride)" "(< j (- stride 8))") (183 "" "(put-u32! s 4 keep)" "(put-u32! s 4 0)")
+      (184 "" "(put-u64! s j 0)" "(put-u64! s j 1)") (186 "" "(!= gen (load-u32 s 4))" "(> gen (load-u32 s 4))")
+      (187 "" "(or (= op 0) (= (at s 3) 0))" "(= op 0)") (188 "" "(load-u16 s 1)" "(at s 2)")
+      (189 "" "(= op 2) (put! s 2 0)" "(= op 2) (put! s 2 (at s 2))") (191 "" "(<= ng 2147483647)" "(< ng 2147483647)")
+      (191 "" "(<= ng 2147483647)" "(<= ng 2147483648)") (12 "" "(if (= b 0) 9 10)" "(if (= b 0) 9 9)")
+      (13 "" "(and (!= c 0) (< a words))" "(< a words)") (14 "" "(!= c 0) (< a words)" "(= c 1) (< a words)")
+      (15 "" "(<= a 0) (and (!= c 0)" "(= a 0) (and (!= c 0)") (21 "" "(>= d a) 2 1" "(> d a) 2 1")
+      (23 "" "(< d -2)" "(<= d -2)") (24 "" "(= d -1)" "(= d -3)")
+      (26 "" "(call-leaf am_jni_s_check_len 4 a b c)" "(call-leaf am_jni_s_check_len 4 a b 1)")
+      (31 "" "(if (= rc 2) 72 32)" "(if (= rc 2) 71 32)") (32 "" "(if (= rc 2) 72 32)" "(if (= rc 2) 72 31)")
+      (33 "" "4 plen 4194304 src" "4 plen 4194305 src") (38 "" "(if (= mode 1) a b)" "(if (= mode 1) a a)")
+      (39 "" "(if (= mode 1) a b)" "(if (= mode 1) b b)") (40 "" "(> a 0) (<= a c)" "(>= a 0) (<= a c)")
+      (41 "" "(<= a c)) a -1" "(< a c)) a -1") (42 "" "(<= a c)) a -1" "(<= a (+ c 1))) a -1")
+      (43 "" "(and (!= d 0) (= b 0))" "(= b 0)") (44 "" "(and (!= d 0) (= b 0))" "(and (!= d 0) (< b 0))")
+      (45 "" "4 b 262144 c" "4 b 262143 c") (46 "" "4 b 262144 c" "4 b 262145 c")
+      (47 "" "(!= a 0) (and (!= d 0)" "(> a 0) (and (!= d 0)") (48 "" "4 b 262144 c" "4 b 262144 1")
+      (50 "" "(return 1048576)" "(return 1048575)") (51 "" "(return 6168)" "(return 6167)") (52 "" "(return -2)" "(return -1)")
+      (53 "" "(and (= a 3) (= b 1))" "(and (= a 3) (= b 0))") (54 "" "(and (= a 3) (= b 1))" "(= a 3)")
+      (55 "" "(and (= a 3) (= b 1))" "(= b 1)") (57 "" "(and (= a 6) (= c 0))" "(and (= a 6) (< c 0))")
+      (58 "" "(and (= a 6) (= c 0))" "(= a 6)") (59 "" "(> a 6)" "(> a 7)") (60 "" "(< a 0) (> a 6)" "(< a -1) (> a 6)")
+      (110 "" "(+ ab (* c 3))" "(+ ab (* c 2))") (111 "" "(< cap total)" "(< (+ cap 1) total)")
+      (112 "" "(< cap total)" "(<= cap total)") (113 "" "(ptr-load-u32 events i) 255" "(ptr-load-u32 events i) 65535")
+      (114 "" "(ptr-load-u32 revs (- i (shl a 1)))" "(ptr-load-u32 revs 0)")
+      (115 "" "(ptr-load-u32 acks (- i ab))" "(ptr-load-u32 acks 0)") (116 "" "(> a 1024)" "(> a 1025)")
+      (117 "" "(> a 1024)" "(>= a 1024)") (118 "" "(> b 1024)" "(> b 1025)") (119 "" "(> c 1024)" "(> c 1025)")
+      (120 "" "(and (> c 0) (ptr-null? acks))" "(and (> c 1) (ptr-null? acks))") (122 "" "(if (= op 2) patch token)" "patch")
+      (123 "" "(>= op 3)" "(>= op 2)") (124 "" "(if (= op 2) patch token)" "token") (125 "" "(<= op 0)" "(< op 0)")
+      (126 "" "(< (len staged) 65548)" "(< (len staged) 65547)") (142 "" "(< (len table) 2304)" "(< (len table) 2303)")
+      (143 "" "(slice-null? table)" "(< (len table) 0)") (144 "" "(if (= reg 0) vt -1)" "vt")
+      (145 "" "(and (!= reg 0) (= vt 0))" "(and (!= reg 0) (= vt -1))") (146 "" "(if (= reg 0) vt -1)" "(if (= reg 0) 0 -1)")
+      (147 "" "(bytes \"default\")" "(bytes \"Default\")") (148 "" "(and (< i 128) (= (ptr-load-u8 name i) 0))" "(< i 128)")
+      (149 "" "(ptr-load-u8 alias i)" "(ptr-load-u8 alias 0)")
+      (150 "" "(if (= (ptr-load-u8 name i) 0) (return vt))" "(if (= i 2) (return vt))")
+      (151 "" "(if (ptr-null? alias) (return 0))" "(if (ptr-null? alias) (return vt))")
+      (152 "" "(if (or (= vt 0) (!= (call-leaf" "(if (= vt 0) (return -1))\n        (if (or (!= (call-leaf")
+      (153 "" "(if (= i 128) (return -1))" "(if (= i 128) (return 0))")
+      (154 "" "(< i 128) (= (ptr-load-u8 name i) (ptr-load-u8 alias i))"
+       "(<= i 128) (= (ptr-load-u8 name i) (ptr-load-u8 alias i))")
+      (155 "" "(if (= i 128) (return -1))" "(if (>= i 127) (return -1))") (155 "" "(put! table off 1)" "(put! table off 0)")
+      (156 "" "(put-u64! table (+ off 136) vt)" "(put-u64! table (+ off 136) 7)")
+      (156 "" "(load-u64 table (+ off 136))" "(load-u64 table 136)")
+      (155 "" "(!= (call-leaf am_jni_s_key_eq name key) 0)" "(= (call-leaf am_jni_s_key_eq name key) 0)")
+      (158 "" "((= (at table off) 0)" "((!= (at table off) 0) (return 0))\n      ((= (at table off) 0)")
+      (159 "" "((= off 2304) (return -7))" "((>= off 2160) (return -7))")
+      (160 "" "((= off 2304) (return -7))" "((= off 2304) (return -1))")
+      (155 "" "(if (= (at key i) 0) (return 1))" "(if (= (at key i) 0) (return 0))")))
+)
