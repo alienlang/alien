@@ -1,0 +1,52 @@
+;;; tests/stdlib/media/png/decode_val_mods/security_rejections.aln -- rejection of malformed chunks, bad palette indices, size caps and decompression bombs.
+
+(module png.decode_val_mods.security_rejections
+  (export test-security-rejections)
+  (import deflate :as z)
+  (import image :as img)
+  (import png :as png)
+  (import media_stdlib_helpers :only (push-be32))
+  (import png.common :only (bytes-of dec-err? mk-chunk mk-ihdr ok-img ok-str png-sig zeros))
+
+  ;; Tests security rejections: bad sig, CRC mismatch, chunk len > 2^31, unknown critical, non-consec IDAT,
+  ;; OOB palette index, dimension/byte caps, and a decompression bomb bounded by expected scanlines.
+  (def test-security-rejections () -> bool
+    (let* ((good-raw (ok-str (png/png-encode (ok-img (img/image-make 2 2 3 8 (u8-vec-make 12 42)) "g")) "genc"))
+           ;; Flip last CRC byte of good-raw
+           (bad-crc (cat (sub good-raw 0 (fx- (len good-raw) 1)) (bytes-byte (fxxor (byte good-raw (fx- (len good-raw) 1)) 1))))
+           ;; Chunk length > 2^31 - 1
+           (big-len (cat (png-sig) (strbuf-to-str (push-be32 (strbuf-new 4) 2147483649)) "IHDR" (zeros 20)))
+           ;; Unknown critical chunk "FOOB"
+           (unk-crit (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 1 1 8 0 0)) (mk-chunk "FOOB" "")
+                          (mk-chunk "IDAT" (z/zlib-compress (bytes-of (list 0 0) (strbuf-new 2)))) (mk-chunk "IEND" "")))
+           ;; Non-consecutive IDAT
+           (z2 (z/zlib-compress (bytes-of (list 0 0) (strbuf-new 2))))
+           (non-consec (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 1 1 8 0 0))
+                            (mk-chunk "IDAT" (sub z2 0 4)) (mk-chunk "tEXt" "k\0v")
+                            (mk-chunk "IDAT" (sub z2 4 (len z2))) (mk-chunk "IEND" "")))
+           ;; Out-of-range palette index (PLTE has 1 entry, pixel has index 2)
+           (oob-pal (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 1 1 8 3 0))
+                         (mk-chunk "PLTE" (bytes-of (list 1 2 3) (strbuf-new 3)))
+                         (mk-chunk "IDAT" (z/zlib-compress (bytes-of (list 0 2) (strbuf-new 2))))
+                         (mk-chunk "IEND" "")))
+           ;; Decompression bomb: 2x2 gray (6 expected bytes) with 65536 zero bytes compressed in IDAT
+           (bomb (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 2 2 8 0 0))
+                      (mk-chunk "IDAT" (z/zlib-compress (zeros 65536))) (mk-chunk "IEND" "")))
+           ;; Giant header 50000x50000
+           (giant (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 50000 50000 8 6 0))
+                       (mk-chunk "IDAT" (z/zlib-compress (bytes-byte 0))) (mk-chunk "IEND" "")))
+           ;; Trailing garbage after IEND
+           (trail (cat good-raw "X"))
+           ;; Dimension cap override
+           (cap-err (dec-err? (png/png-decode-opts good-raw (img/image-limits 1 1 1 1)))))
+      (and (dec-err? (png/png-decode ""))
+           (dec-err? (png/png-decode "not a png"))
+           (dec-err? (png/png-decode bad-crc))
+           (dec-err? (png/png-decode big-len))
+           (dec-err? (png/png-decode unk-crit))
+           (dec-err? (png/png-decode non-consec))
+           (dec-err? (png/png-decode oob-pal))
+           (dec-err? (png/png-decode bomb))
+           (dec-err? (png/png-decode giant))
+           (dec-err? (png/png-decode trail))
+           cap-err))))

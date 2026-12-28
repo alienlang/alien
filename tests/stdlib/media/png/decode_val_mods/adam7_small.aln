@@ -1,0 +1,36 @@
+;;; tests/stdlib/media/png/decode_val_mods/adam7_small.aln -- Adam7 interlacing check on a 3x3 image with empty passes.
+
+(module png.decode_val_mods.adam7_small
+  (export test-adam7)
+  (import deflate :as z)
+  (import image :as img)
+  (import png :as png)
+  (import png.common :only (bytes-of mk-chunk mk-ihdr ok-dec png-sig))
+
+  ;; Tests Adam7 interlacing on a 3x3 8-bit grayscale image (skips empty passes cleanly).
+  (def test-adam7 () -> bool
+    (let* (;; 3x3 pixels [[1,2,3],[4,5,6],[7,8,9]]:
+           ;; Pass 0 (0,0,8,8): 1x1 -> (0,0)=1 -> [0, 1]
+           ;; Pass 1 (4,0,8,8): 0x1 -> empty
+           ;; Pass 2 (0,4,4,8): 1x0 -> empty
+           ;; Pass 3 (2,0,4,4): 1x1 -> (2,0)=3 -> [0, 3]
+           ;; Pass 4 (0,2,2,4): 2x1 -> (0,2)=7,(2,2)=9 -> [0, 7, 9]
+           ;; Pass 5 (1,0,2,2): 1x2 -> (1,0)=2; (1,2)=8 -> [0, 2, 0, 8]
+           ;; Pass 6 (0,1,1,2): 3x1 -> (0,1)=4,(1,1)=5,(2,1)=6 -> [0, 4, 5, 6]
+           (raw (bytes-of (list 0 1 0 3 0 7 9 0 2 0 8 0 4 5 6) (strbuf-new 15)))
+           (p (cat (png-sig)
+                   (mk-chunk "IHDR" (mk-ihdr 3 3 8 0 1))
+                   (mk-chunk "IDAT" (z/zlib-compress raw))
+                   (mk-chunk "IEND" "")))
+           (d (ok-dec (png/png-decode p) "a7"))
+           (im (png/pngdecoded-image d)))
+      (and (png/pngdecoded-interlaced d)
+           (fx= (img/image-sample-at im 0 0 0) 1)
+           (fx= (img/image-sample-at im 1 0 0) 2)
+           (fx= (img/image-sample-at im 2 0 0) 3)
+           (fx= (img/image-sample-at im 0 1 0) 4)
+           (fx= (img/image-sample-at im 1 1 0) 5)
+           (fx= (img/image-sample-at im 2 1 0) 6)
+           (fx= (img/image-sample-at im 0 2 0) 7)
+           (fx= (img/image-sample-at im 1 2 0) 8)
+           (fx= (img/image-sample-at im 2 2 0) 9)))))
