@@ -1,0 +1,115 @@
+;;; TTF cmap length and SVG rgb regressions, and glyph-advance parity across truncations.
+
+(module raster_hostile.ttf_cmap_advance
+  (export test-ttf-cmap-and-rgb-regressions test-ttf-glyph-advance-parity)
+  (import result :as res)
+  (import ttf :as ttf)
+  (import svg_parse :as sp)
+  (import media_stdlib_helpers :only (pad4 push-be16 push-be32))
+  (import raster_hostile.fixtures :only (build-sfnt valid-head valid-hhea seed-ttf seed-ttf-upem cyclic-compound-ttf
+    no-raise! dag-hmtx-loop adv-parity-range?))
+
+  ;; Builds a minimal valid TTF whose cmap table is supplied verbatim by the caller.
+  (def- build-ttf-with-cmap ((cmap-body str)) -> str
+    (build-sfnt (list (cons "cmap" cmap-body)
+                      (cons "glyf" (pad4 "\x00\x00\x00\x00"))
+                      (cons "head" (valid-head 0))
+                      (cons "hhea" (valid-hhea 2))
+                      (cons "hmtx" (dag-hmtx-loop 0 2 (strbuf-new 8)))
+                      (cons "loca" (strbuf-to-str (push-be16 (push-be16 (push-be16 (strbuf-new 6) 0) 0) 0)))
+                      (cons "maxp" (strbuf-to-str (push-be16 (push-be32 (strbuf-new 8) 65536) 2))))))
+
+  ;; Builds a 32-byte cmap Format 4 subtable mapping codepoint cp to glyph 1 with declared length decl-len.
+  (def- mk-cmap4-sub ((cp i64) (decl-len i64)) -> str
+    (let* ((delta (fxand (fx- 1 cp) 65535))
+           ((sb !strbuf) (strbuf-new 32))
+           ((sb !strbuf) (push-be16 (push-be16 (push-be16 sb 4) decl-len) 0))
+           ((sb !strbuf) (push-be16 (push-be16 (push-be16 (push-be16 sb 4) 4) 1) 0))
+           ((sb !strbuf) (push-be16 (push-be16 (push-be16 sb cp) 65535) 0))
+           ((sb !strbuf) (push-be16 (push-be16 sb cp) 65535))
+           ((sb !strbuf) (push-be16 (push-be16 sb delta) 1))
+           ((sb !strbuf) (push-be16 (push-be16 sb 0) 0)))
+      (strbuf-to-str sb)))
+
+  ;; Builds a 28-byte cmap Format 12 subtable mapping codepoint cp to glyph 1 with declared length decl-len.
+  (def- mk-cmap12-sub ((cp i64) (decl-len i64)) -> str
+    (let* (((sb !strbuf) (strbuf-new 28))
+           ((sb !strbuf) (push-be32 (push-be16 (push-be16 sb 12) 0) decl-len))
+           ((sb !strbuf) (push-be32 (push-be32 sb 0) 1))
+           ((sb !strbuf) (push-be32 (push-be32 (push-be32 sb cp) cp) 1)))
+      (strbuf-to-str sb)))
+
+  ;; Tests TTF cmap subtable declared-length validation and SVG rgb()/rgba() strict grammar enforcement.
+  (def test-ttf-cmap-and-rgb-regressions () -> bool (!io !try)
+    (let* ((good4 (mk-cmap4-sub 65 32))
+           (bad12-short (mk-cmap12-sub 88 8))
+           (bad12-over (mk-cmap12-sub 88 999))
+           (cmap-short12 (cat (strbuf-to-str (push-be32 (push-be16 (push-be16 (push-be32 (push-be16 (push-be16 (push-be16 (push-be16 (strbuf-new 20) 0) 2) 3) 10) 20) 3) 1) (fx+ 20 (len bad12-short))))
+                              bad12-short good4))
+           (cmap-over12 (cat (strbuf-to-str (push-be32 (push-be16 (push-be16 (push-be32 (push-be16 (push-be16 (push-be16 (push-be16 (strbuf-new 20) 0) 2) 3) 10) 20) 3) 1) (fx+ 20 (len bad12-over))))
+                             bad12-over good4))
+           (cmap-short4 (cat (strbuf-to-str (push-be32 (push-be16 (push-be16 (push-be16 (push-be16 (strbuf-new 12) 0) 1) 3) 1) 12))
+                             (mk-cmap4-sub 65 10)))
+           (cmap-over4 (cat (strbuf-to-str (push-be32 (push-be16 (push-be16 (push-be16 (push-be16 (strbuf-new 12) 0) 1) 3) 1) 12))
+                            (mk-cmap4-sub 65 999))))
+      (and
+        (no-raise! "ttf rejects short/oversized cmap Format 12 slen and falls back to valid Format 4"
+          (lambda () -> bool
+            (and (match (ttf/ttf-parse (build-ttf-with-cmap cmap-short12))
+                   ((res/Ok f) (and (fx= (ttf/ttf-glyph-id f 65) 1) (fx= (ttf/ttf-glyph-id f 88) 0)))
+                   ((res/Err _) nil))
+                 (match (ttf/ttf-parse (build-ttf-with-cmap cmap-over12))
+                   ((res/Ok f) (and (fx= (ttf/ttf-glyph-id f 65) 1) (fx= (ttf/ttf-glyph-id f 88) 0)))
+                   ((res/Err _) nil)))))
+        (no-raise! "ttf clamps short/oversized cmap Format 4 slen to cmap-end (FreeType parity)"
+          (lambda () -> bool
+            (and (match (ttf/ttf-parse (build-ttf-with-cmap cmap-short4))
+                   ((res/Ok f) (fx= (ttf/ttf-glyph-id f 65) 1))
+                   ((res/Err _) nil))
+                 (match (ttf/ttf-parse (build-ttf-with-cmap cmap-over4))
+                   ((res/Ok f) (fx= (ttf/ttf-glyph-id f 65) 1))
+                   ((res/Err _) nil)))))
+        (no-raise! "svg rgb()/rgba() rejects dangling slash, missing channel/alpha separators, and pct garbage"
+          (lambda () -> bool
+            (and (null (sp/svg-parse-color "rgba(255, 0, 0, 0.5) extra"))
+                 (null (sp/svg-parse-color "rgb(255, 0, 0, )"))
+                 (null (sp/svg-parse-color "rgb(255 0 0 /)"))
+                 (null (sp/svg-parse-color "rgb(255, 0, 0.5.5)"))
+                 (null (sp/svg-parse-color "rgb(255, 0, 0 0.5)"))
+                 (null (sp/svg-parse-color "rgb(255.5.5, 0, 0)"))
+                 (null (sp/svg-parse-color "rgb(255, 0.5.5, 0)"))
+                 (null (sp/svg-parse-color "rgba(255, 0, 0, 0.5 garbage)"))
+                 (null (sp/svg-parse-color "rgba(255, 0, 0, 50%junk)"))
+                 (not (null (sp/svg-parse-color "rgb( 10 , 20 , 30 , 0.5 )")))))))))
+
+  ;; Parses raw TTF bytes or raises with the parse error.
+  (def- ttf-ok! ((raw str)) -> ttf/TtfFont
+    (match (ttf/ttf-parse raw) ((res/Ok f) f) ((res/Err e) (error (cat "ttf parse failed: " e)))))
+
+  ;; Counts parseable byte-truncations of raw at cut, cut - step, ... (-1 if any parseable one breaks advance parity).
+  (def- adv-trunc-count ((raw str) (cut i64) (step i64) (n-ok i64)) -> i64
+    (if (fx<= cut 0) n-ok
+      (match (ttf/ttf-parse (sub raw 0 cut))
+        ((res/Err _) (adv-trunc-count raw (fx- cut step) step n-ok))
+        ((res/Ok f) (if (adv-parity-range? f -2 8)
+                      (adv-trunc-count raw (fx- cut step) step (fx+ n-ok 1))
+                      -1)))))
+
+  ;; Tests ttf-glyph-advance against ttf-glyph-metrics on valid, composite, missing, cyclic, fallback and truncated fonts.
+  (def test-ttf-glyph-advance-parity () -> bool (!io !try)
+    (no-raise! "ttf-glyph-advance == GlyphMetrics advance (valid/composite/missing/cyclic/fallback/truncated)"
+      (lambda () -> bool
+        (let* ((seed (seed-ttf))
+               (f0 (ttf-ok! seed))
+               (fc (ttf-ok! (cyclic-compound-ttf)))
+               (f1 (ttf-ok! (seed-ttf-upem 2048 3 (list 1000 0 1234 7 777 3))))
+               (f2 (ttf-ok! (seed-ttf-upem 500 1 (list 301 0 9 9))))
+               (chain (ttf/ttf-with-fallback f0 (ttf/ttf-with-fallback f1 f2)))
+               (n-trunc (adv-trunc-count (cat seed "\x00\x00\x00\x00") (fx+ (len seed) 4) 1 0)))
+          (and (adv-parity-range? f0 -3 6) (adv-parity-range? fc -3 6) (adv-parity-range? f1 -3 6)
+               (adv-parity-range? f2 -3 6) (adv-parity-range? chain -3 14)
+               (fx= (ttf/ttf-glyph-advance f0 1) 600) (fx= (ttf/ttf-glyph-advance f0 2) 650)
+               (fx= (ttf/ttf-glyph-advance f0 9) 500) (fx= (ttf/ttf-glyph-advance fc 2) 600)
+               (fx= (ttf/ttf-glyph-advance f2 2) 301) (fx= (ttf/ttf-glyph-advance chain 2) 650)
+               (fx= (ttf/ttf-glyph-advance chain 4) 603) (fx= (ttf/ttf-glyph-advance chain 7) 602)
+               (fx= (ttf/ttf-glyph-advance chain 99) 602) (fx>= n-trunc 2)))))))

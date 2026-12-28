@@ -1,0 +1,147 @@
+;;; Crafted hostile SVG and TTF inputs plus the adversarial review regressions.
+
+(module raster_hostile.crafted
+  (export test-crafted-hostile test-review-regressions)
+  (import result :as res)
+  (import raster :as r)
+  (import ttf :as ttf)
+  (import svg_parse :as sp)
+  (import svg :as svg)
+  (import media_stdlib_helpers :only (push-be16 push-be32 rep-str))
+  (import raster_hostile.fixtures :only (assert! build-sfnt valid-head valid-hhea valid-cmap seed-ttf
+    cyclic-compound-ttf no-raise! is-err? build-dag-ttf))
+
+  ;; Tests all crafted hostile SVG, RasterLimits, and TrueType inputs.
+  (def test-crafted-hostile () -> bool !try
+    (let ((lim (svg/svg-default-limits))
+          (deep-g (cat "<svg width=\"32\" height=\"32\">"
+                       (cat (rep-str "<g>" 10000) (cat "<rect width=\"10\" height=\"10\"/>"
+                                                          (cat (rep-str "</g>" 10000) "</svg>")))))
+          (cyc-defs (cat "<svg width=\"32\" height=\"32\"><defs>"
+                         "<linearGradient id=\"a\" href=\"#b\"/>"
+                         "<linearGradient id=\"b\" href=\"#a\"/>"
+                         "<linearGradient id=\"self\" href=\"#self\"/>"
+                         "</defs><rect width=\"32\" height=\"32\" fill=\"url(#a)\"/>"
+                         "<rect width=\"32\" height=\"32\" fill=\"url(#self)\"/>"
+                         "<rect width=\"32\" height=\"32\" fill=\"url(#missing)\"/></svg>"))
+          (nan-svg "<svg width=\"32\" height=\"32\"><path d=\"M NaN Inf L 1e400 -1e400 A 0 0 0 1 1 20 20 A 1e30 1e30 45 1 1 10 10 Z\" fill=\"red\" stroke=\"blue\" stroke-width=\"1e9\" stroke-dasharray=\"0.0001 0.0001\"/></svg>")
+          (huge-vb "<svg width=\"9999999\" height=\"9999999\" viewBox=\"0 0 9999999 9999999\"><rect width=\"10\" height=\"10\"/></svg>")
+          (neg-vb "<svg width=\"32\" height=\"32\" viewBox=\"0 0 -10 10\"><rect width=\"10\" height=\"10\"/></svg>")
+          (zero-arc "<svg width=\"32\" height=\"32\"><path d=\"M 5 5 A 0 0 0 1 1 25 25 M 10 10 A 10 10 0 1 1 10 10\" stroke=\"black\"/></svg>")
+          (huge-dash "<svg width=\"32\" height=\"32\"><line x1=\"0\" y1=\"10\" x2=\"1000000\" y2=\"10\" stroke=\"black\" stroke-width=\"2\" stroke-dasharray=\"0.001,0.001\"/></svg>")
+          (cyc-ttf (cyclic-compound-ttf))
+          (big-ng-ttf (build-sfnt (list (cons "cmap" (valid-cmap)) (cons "glyf" "1234")
+                                        (cons "head" (valid-head 0)) (cons "hhea" (valid-hhea 1))
+                                        (cons "hmtx" "1234") (cons "loca" "1234")
+                                        (cons "maxp" (strbuf-to-str (push-be16 (push-be32 (strbuf-new 8) 65536) 65000))))))
+          (oob-loca-ttf (build-sfnt (list (cons "cmap" (valid-cmap)) (cons "glyf" "1234")
+                                          (cons "head" (valid-head 1)) (cons "hhea" (valid-hhea 2))
+                                          (cons "hmtx" "12345678")
+                                          (cons "loca" (strbuf-to-str (push-be32 (push-be32 (push-be32 (strbuf-new 12) 0) 99999) 100000)))
+                                          (cons "maxp" (strbuf-to-str (push-be16 (push-be32 (strbuf-new 8) 65536) 2)))))))
+      (and
+        (no-raise! "10k nested <g>" (lambda () -> bool (is-err? (svg/svg-render-opts deep-g 0 0 lim nil))))
+        (no-raise! "cyclic defs/url(#a)" (lambda () -> bool (match (svg/svg-render-opts cyc-defs 0 0 lim nil) ((res/Ok _) t) ((res/Err _) t))))
+        (no-raise! "NaN/Inf/huge stroke-width" (lambda () -> bool (match (svg/svg-render-opts nan-svg 0 0 lim nil) ((res/Ok _) t) ((res/Err _) t))))
+        (no-raise! "huge viewBox/dims rejected" (lambda () -> bool (is-err? (svg/svg-render-opts huge-vb 0 0 lim nil))))
+        (no-raise! "negative viewBox rejected" (lambda () -> bool (is-err? (svg/svg-render-opts neg-vb 0 0 lim nil))))
+        (no-raise! "0-radius and coincident arcs" (lambda () -> bool (match (svg/svg-render-opts zero-arc 0 0 lim nil) ((res/Ok _) t) ((res/Err _) nil))))
+        (no-raise! "hostile tiny dash-array bounded" (lambda () -> bool (match (svg/svg-render-opts huge-dash 0 0 lim nil) ((res/Ok _) t) ((res/Err _) t))))
+        (no-raise! "hostile named-color table tail OOB and delimiter injection"
+          (lambda () -> bool
+            (and (null (sp/svg-parse-color "yellowgreen=9acd32;"))
+                 (null (sp/svg-parse-color "YellowGreen=9ACD32;"))
+                 (null (sp/svg-parse-color "red=ff0000;blue"))
+                 (null (sp/svg-parse-color "aqua=00ffff;aquamarine"))
+                 (null (sp/svg-parse-color "whitesmoke=f5f5f5;yellow"))
+                 (match (svg/svg-render-opts "<svg width='8' height='8'><rect width='8' height='8' fill='yellowgreen=9acd32;'/></svg>" 0 0 lim nil) ((res/Ok _) t) ((res/Err _) nil))
+                 (match (svg/svg-render-opts "<svg width='8' height='8'><rect width='8' height='8' fill='YellowGreen=9ACD32;'/></svg>" 0 0 lim nil) ((res/Ok _) t) ((res/Err _) nil))
+                 (match (svg/svg-render-opts "<svg width='8' height='8'><rect width='8' height='8' fill='red=ff0000;blue'/></svg>" 0 0 lim nil) ((res/Ok _) t) ((res/Err _) nil)))))
+        (no-raise! "RasterLimits huge dims" (lambda () -> bool (is-err? (r/canvas-new-limits 999999 999999 (r/raster-default-limits)))))
+        (no-raise! "RasterLimits NaN coord" (lambda () -> bool (is-err? (r/path-flatten-edges (r/path-line (r/path-empty) (f64 "nan") 0.0 10.0 10.0) 0.15 (r/raster-default-limits)))))
+        (no-raise! "TTF huge numGlyphs" (lambda () -> bool (is-err? (ttf/ttf-parse big-ng-ttf))))
+        (no-raise! "TTF cyclic compound glyph"
+          (lambda () -> bool
+            (match (ttf/ttf-parse cyc-ttf)
+              ((res/Err _) t)
+              ((res/Ok f) (is-err? (ttf/ttf-glyph-path f 1 0.0 0.0 16.0))))))
+        (no-raise! "TTF OOB loca"
+          (lambda () -> bool
+            (match (ttf/ttf-parse oob-loca-ttf)
+              ((res/Err _) t)
+              ((res/Ok f) (is-err? (ttf/ttf-glyph-path f 1 0.0 0.0 16.0))))))
+        (no-raise! "TTF OTTO rejected" (lambda () -> bool (is-err? (ttf/ttf-parse "OTTO0123456789abcdef"))))
+        (no-raise! "TTF empty rejected" (lambda () -> bool (is-err? (ttf/ttf-parse "")))))))
+
+  ;; Tests adversarial review regressions: C1 (finite NaN/Inf edges), C2 (compound DAG), H1 (grad stops), H2 (long text), and LOWs.
+  (def test-review-regressions () -> bool (!io !try)
+    (let* ((lim (svg/svg-default-limits))
+           (rlim (r/raster-default-limits))
+           ;; C1 reproducers (both finite-coordinate SVGs that triggered Inf * 0 = NaN in paint-solid-one!).
+           (c1a "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"><path d=\"M0 0.5 L1e10 -1e-300 L6 1e-300Z\" fill=\"red\"/></svg>")
+           (c1b "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"48\" height=\"48\"><path d=\"Q19.37 32,1.7976931348623157e308 1e-7 z\" fill=\"red\"/></svg>")
+           (c1-lin "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"><defs><linearGradient id=\"g\"><stop offset=\"0\" stop-color=\"red\"/><stop offset=\"1\" stop-color=\"blue\"/></linearGradient></defs><path d=\"M0 0.5 L1e10 -1e-300 L6 1e-300Z\" fill=\"url(#g)\"/></svg>")
+           (c1-rad "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"><defs><radialGradient id=\"g\"><stop offset=\"0\" stop-color=\"red\"/><stop offset=\"1\" stop-color=\"blue\"/></radialGradient></defs><path d=\"M0 0.5 L1e10 -1e-300 L6 1e-300Z\" fill=\"url(#g)\"/></svg>")
+           ;; C2 reproducers: compound-glyph DAG fan-out k=256 d=3 (4.9 KB) and k=4 d=10.
+           (dag-big (build-dag-ttf 256 3))
+           (dag-deep (build-dag-ttf 4 10))
+           ;; H1 reproducer: 2,000 gradient stops x 200 shapes (was quadratic O(n^2) per shape).
+           (h1-svg (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"><defs><linearGradient id=\"g\">"
+                        (cat (rep-str "<stop offset=\"0.5\" stop-color=\"#f00\"/>" 2000)
+                             (cat "</linearGradient></defs>"
+                                  (cat (rep-str "<rect width=\"8\" height=\"8\" fill=\"url(#g)\"/>" 200) "</svg>")))))
+           ;; H2 reproducer: huge <text> exceeding point budget incrementally before flattening.
+           (h2-txt (rep-str "A" 100000))
+           ;; Single-point round cap stroke budget regression.
+           (dot-bomb (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"><path d=\""
+                          (cat (rep-str "M4 4 Z " 600) "\" fill=\"none\" stroke=\"red\" stroke-width=\"4\" stroke-linecap=\"round\"/></svg>")))
+           (small-lim (svg/svg-limits 65536 32 512 32 32 1024 4096 4096 64))
+           (neg-inf (f64/ -1.0 0.0)))
+      (and
+        (no-raise! "C1a finite-coord near-horizontal SVG"
+          (lambda () -> bool (match (svg/svg-render-to-png c1a) ((res/Ok s) (fx> (len s) 20)) ((res/Err _) nil))))
+        (no-raise! "C1b DBL_MAX quadratic SVG"
+          (lambda () -> bool (match (svg/svg-render-to-png c1b) ((res/Ok s) (fx> (len s) 20)) ((res/Err _) nil))))
+        (no-raise! "C1 linear/radial gradient NaN-proof"
+          (lambda () -> bool
+            (and (match (svg/svg-render-to-png c1-lin) ((res/Ok _) t) ((res/Err _) nil))
+                 (match (svg/svg-render-to-png c1-rad) ((res/Ok _) t) ((res/Err _) nil)))))
+        (no-raise! "C2 compound DAG k=256 d=3 rejected cleanly"
+          (lambda () -> bool
+            (match (ttf/ttf-parse dag-big)
+              ((res/Err _) t)
+              ((res/Ok f) (is-err? (ttf/ttf-glyph-path f 1 0.0 0.0 16.0))))))
+        (no-raise! "C2 compound DAG k=4 d=10 rejected cleanly"
+          (lambda () -> bool
+            (match (ttf/ttf-parse dag-deep)
+              ((res/Err _) t)
+              ((res/Ok f) (is-err? (ttf/ttf-glyph-path f 1 0.0 0.0 16.0))))))
+        (no-raise! "H1 2000 stops x 200 shapes fast O(n)"
+          (lambda () -> bool (match (svg/svg-render-opts h1-svg 0 0 lim nil) ((res/Ok _) t) ((res/Err _) nil))))
+        (let* ((t0 (sys-time-ns))
+               (_ (svg/svg-render-opts h1-svg 0 0 lim nil))
+               (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+          (assert! (fx< ms 2000) (cat "H1 2000 stops x 200 shapes exceeded 2000ms: " (str ms))))
+        (no-raise! "H2 bounded text outline stops early on 100k chars"
+          (lambda () -> bool
+            (match (ttf/ttf-parse (seed-ttf))
+              ((res/Err _) nil)
+              ((res/Ok f) (is-err? (ttf/ttf-text-path-bounded f h2-txt 0.0 16.0 16.0 2000))))))
+        (no-raise! "LOW single-point round cap enforces stroke budget"
+          (lambda () -> bool
+            (match (svg/svg-render-opts dot-bomb 0 0 small-lim nil) ((res/Ok _) t) ((res/Err _) t))))
+        (no-raise! "LOW short Canvas buffer & bad dims & -Inf stop & bad alpha never raise"
+          (lambda () -> bool
+            (let* ((short-cv (r/make-canvas-u8 10 10 (u8-vec-make 4 0) rlim))
+                   (px (r/canvas-pixel-at short-cv 5 5))
+                   (f-err (is-err? (r/canvas-fill-path short-cv (r/path-rect (r/path-empty) 0.0 0.0 5.0 5.0)
+                                                      'nonzero (r/paint-solid (r/rgb 1 2 3)))))
+                   (b-neg (r/buf-make -5 10))
+                   (st-inf (r/make-gradstop neg-inf (r/rgb 255 0 0)))
+                   (sc-res (r/canvas-render-scene 8 8 (r/make-color 0 0 0 999)
+                             (list (r/DrawFill (r/path-rect (r/path-empty) 0.0 0.0 8.0 8.0) 'nonzero
+                                               (r/paint-linear 0.0 0.0 8.0 0.0 (list st-inf (r/grad-stop 1.0 (r/rgb 0 0 255))) 'pad)
+                                               nil))
+                             rlim)))
+              (and (fx= (r/color-a px) 0) f-err (fx= (u8-vec-len b-neg) 0)
+                   (match sc-res ((res/Ok _) t) ((res/Err _) nil))))))))))
