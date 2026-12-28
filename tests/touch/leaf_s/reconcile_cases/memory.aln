@@ -1,0 +1,45 @@
+;;; Raw memory operations of the AMBS fixtures.
+(import probe_host :only (alloc release pointer-bytes address-at quit))
+
+;; One reproducible 32-bit LCG drives the AMBS corpus.
+(def- draw ((rng i64)) -> i64 !ffi
+  (let ((x (fxand (fx+ (fx* (ffi-read-u32 rng 0) 1664525) 1013904223) 4294967295)))
+    (ffi-write-i32 rng 0 x) x))
+
+;; Keep alignment and tag assumptions out of the pointer's payload, including addresses ending in 0xb4.
+(def- put-address ((p i64) (off i64) (value i64)) -> i64 !ffi
+  (if (fx= (pointer-bytes) 4) (ffi-write-i32 p off value) (ffi-write-i64 p off value))
+  0)
+
+;; C exposes uint8_t buffers, so initialization must handle odd, exactly sized spans.
+(def- fill-bytes ((p i64) (i i64) (n i64) (value i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (ffi-write-u8 p i value) (fill-bytes p (fx+ i 1) n value))))
+
+;; Initialize without allocating or writing beyond the last byte.
+(def- scrub ((p i64) (n i64) (value i64)) -> i64 !ffi (fill-bytes p 0 n value))
+
+;; Copy a live payload into its independently validated destination.
+(def- copy-bytes ((dst i64) (src i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (ffi-write-u8 dst i (ffi-read-u8 src i)) (copy-bytes dst src (fx+ i 1) n))))
+
+;; Compare complete buffers, including bytes beyond the active payload.
+(def- equal-bytes ((a i64) (b i64) (i i64) (n i64)) -> bool !ffi
+  (cond ((fx= i n) t)
+        ((fx<= (fx+ i 4) n) (and (fx= (ffi-read-u32 a i) (ffi-read-u32 b i)) (equal-bytes a b (fx+ i 4) n)))
+        (t (and (fx= (ffi-read-u8 a i) (ffi-read-u8 b i)) (equal-bytes a b (fx+ i 1) n)))))
+
+;; All byte comparisons start at offset zero.
+(def- same-bytes ((a i64) (b i64) (n i64)) -> bool !ffi (equal-bytes a b 0 n))
+
+;; Lower the checkpoints to a chain of conditionals at compile time.
+(def- stage-forms (rows)
+  (if (null rows) 0
+    (let* ((row (car rows)) (code (car row)) (test (car (cdr row))) (next (stage-forms (cdr rows))))
+      (if (eq code ':status)
+        `(let ((rc# ,test)) (if (fx= rc# 0) ,next rc#))
+        (list 'if test next code)))))
+
+;; Evaluate (status predicate) rows in order, stopping at the first failure.
+(defmacro check-stages (&rest rows) (stage-forms rows))

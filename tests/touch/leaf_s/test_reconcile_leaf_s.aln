@@ -1,12 +1,13 @@
 #!/usr/bin/env alien-run
-;;; Test the reconcile leaf: against an oracle on random trees, its AMBS reader against a C11 reference, its records
-;;; against those of the runtime in C, all of it under production mutants or faults, and its objects. Other targets replay
-;;; cases that the oracle records.
+;;; Test the reconcile leaf: against an oracle on random trees, its AMBS reader and gate against a model in Alien, its
+;;; records against those of the runtime in C, all of it under production mutants or faults, and its objects. Other targets
+;;; run the same AMBS fixtures and replay cases that the oracle records. No C test code is compiled.
 ;;; A missing optional tool prints [SKIP] and ends PASSED-WITH-SKIPS; `--strict` (certification) fails instead.
 ;;; The checks live in tests/touch/leaf_s/reconcile_cases/: support.aln (exact-status runs and build flags),
-;;; run_cases.aln (the oracle, a program of its own), replay.als and replay_a64.als (the replay), oracles.aln (C11
-;;; reference and records), checks.aln (object audits, cross runs and the native suite), mutant_table.aln and mutants.aln (audit
-;;; fixtures and exact-exit production mutants). This file only picks the tools and runs the suite.
+;;; run_cases.aln (the oracle, a program of its own), replay.als and replay_a64.als (the replay), abi.aln (the comparison
+;;; of records), memory.aln, ambs_reference.aln, ambs_steps.aln, ambs_cases.aln and oracles.aln (one AMBS program, in this
+;;; order), checks.aln (object audits, cross runs and the native suite), mutant_table.aln and mutants.aln (audit fixtures
+;;; and exact-exit production mutants). This file only picks the tools and runs the suite.
 
 (import ml.cabi_harness :as ch)
 (import sh :as sh)
@@ -45,7 +46,7 @@
                    (lambda (dir) -> i64
                      (let ((o2 (suite cc san-cc clang "-O2" (cat dir "/o2") target))
                            (os (suite cc san-cc clang "-Os" (cat dir "/os") target)))
-                       (+ o2 os (faults clang (cat dir "/o2")) (mutants cc target (cat dir "/o2"))))))))
+                       (+ o2 os (faults clang (cat dir "/o2")) (mutants cc clang target (cat dir "/o2"))))))))
       (cond
         ((= skips 0) (progn (print "[PASS] test_reconcile_leaf_s: PASSED") 0))
         (strict (error (cat "--strict: " (str skips) " optional checks skipped")))

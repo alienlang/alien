@@ -5,6 +5,7 @@
   (import str :as s)
   (import leaf_obj_audit :as oa)
   (import reconcile_cases.mutant_table :as mt)
+  (import reconcile_cases.abi :only (layouts drift))
   (import reconcile_cases.support :only (source records engine gc-flag object-paths skip))
   (export fixtures mutants faults)
 
@@ -83,29 +84,30 @@
           (t (error (cat "mutant " (at (car ms) 1) " => " (at (car ms) 2) ": expected " (str (at (car ms) 0)) ", got "
                          (str (at (car rs) 1)) "\n" (at (car rs) 2) (at (car rs) 3))))))
 
-  ;; Kill every mutant with the -O2 objects left in `dir`: those of the reconciler with run_cases, the rest with the C
-  ;; test.
-  (def mutants ((cc (list str)) (target str) (dir str)) -> i64 (!io !exec !fs !fs-ro !actors !try)
+  ;; Kill every mutant with the -O2 objects left in `dir`: those of the reconciler with run_cases, the rest with the
+  ;; AMBS fixtures, which exist only with Clang.
+  (def mutants ((cc (list str)) (clang (list str)) (target str) (dir str)) -> i64 (!io !exec !fs !fs-ro !actors !try)
     (cond
       ((null cc) (skip "reconcile mutants" "host C compiler"))
       ((equal target "") (skip "reconcile mutants" "supported host (Linux x86-64/AArch64 or macOS arm64)"))
       (t
-       (let* ((runs (mt/run-mutants)) (ambs (append (mt/ambs-feed-mutants) (mt/ambs-gate-mutants)))
+       (let* ((runs (mt/run-mutants)) (ambs (if clang (append (mt/ambs-feed-mutants) (mt/ambs-gate-mutants)) nil))
               (src (read-file (source))) (c (s/join-nonempty cc " "))
               (a (jobs c target (cat dir "/run") src runs 0 (cat dir "/run_cases.o")))
               (b (jobs (cat c " " (gc-flag target)) target (cat dir "/ambs") src ambs 0
-                       (s/join-nonempty (object-paths dir (cons "native.c" (engine))) " ")))
+                       (s/join-nonempty (cons (cat dir "/driver-" target ".o") (object-paths dir (engine))) " ")))
               (n (killed (sh/run-parallel 8 (append a b)) (append runs ambs) 0)))
-         (if (not (= n 289)) (error (cat "mutant count: " (str n))))
-         (print "[PASS] reconcile exact-exit mutants: 289/289 (194 reconciler + 95 AMBS)")
-         0))))
+         (if (not (= n (if clang 289 194))) (error (cat "mutant count: " (str n))))
+         (print (if clang "[PASS] reconcile exact-exit mutants: 289/289 (194 reconciler + 95 AMBS)"
+                  "[PASS] reconcile exact-exit mutants: 194/194 reconciler"))
+         (if clang 0 (skip "reconcile AMBS mutants" "clang"))))))
 
-  ;; One job for sh/run-parallel: plant a fault in a copy of the leaf or of the C core, and exit with 0 only if the
-  ;; comparison with the other side, as it is, names the field.
+  ;; One job for sh/run-parallel: plant a fault in a copy of the leaf or of the C core and print the layouts of both
+  ;; sides, with the other as it is. The runtime has assertions of its own, so Clang may exit with 1.
   (def- fault-job ((clang (list str)) (dir str) (tgt str) (f (tuple str str str str)) (idx i64))
     -> (tuple str (list str) (list (pair str str)) str i64) (!fs !fs-ro !exec)
     (let* ((file (at f 0)) (core "ext/touch/core/") (src (read-file (cat core file))) (d (cat dir "/fault-" tgt "-" (str idx)))
-           (leaf (equal (cat core file) (source))) (h (if leaf (cat d "/leaf.h") (cat dir "/am_reconcile_leaf_s_" tgt ".h"))))
+           (leaf (equal (cat core file) (source))) (h (fault-header dir tgt f idx)))
       (if (not (and (sh/mkdir-p d) (= (len (s/split-str src (at f 1))) 2))) (error (cat "fault anchor: " (at f 1))))
       (if leaf 0 (progn (sh/exec-cmd (list "sh" "-c" (cat "cp " core "*.[ch] " d)) "") 0))
       (write-file (cat d "/" file) (s/replace-all src (at f 1) (at f 2)))
@@ -114,26 +116,38 @@
                  (cat (if (not leaf) ""
                         (cat "build/alien --alien-s --hidden --target " tgt " -O2 --emit-struct-defs --emit-header " h
                              " --file " d "/" file " --out-obj " d "/leaf.o || exit 90; "))
-                      (s/join-nonempty (records clang tgt (if leaf core d) h (cat dir "/layout.c")) " ")
-                      " > " d "/log 2>&1; test $? = 1 || exit 91; grep -q 'static assertion failed.*" (at f 3) "$' " d
-                      "/log || { cat " d "/log; exit 92; }"))
+                      (s/join-nonempty (records clang tgt (if leaf core d) h) " ")
+                      " > " d "/layouts 2> " d "/log; test $? -le 1 || { cat " d "/log; exit 91; }"))
            nil (or (sh/cwd) ".") 30)))
+
+  ;; The header of the leaf that a fault job uses: its own if the fault is in the leaf.
+  (def- fault-header ((dir str) (tgt str) (f (tuple str str str str)) (idx i64)) -> str
+    (if (equal (cat "ext/touch/core/" (at f 0)) (source)) (cat dir "/fault-" tgt "-" (str idx) "/leaf.h")
+      (cat dir "/am_reconcile_leaf_s_" tgt ".h")))
 
   (def- fault-jobs ((clang (list str)) (dir str) (tgt str) (fs (list (tuple str str str str))) (idx i64))
     -> (list (tuple str (list str) (list (pair str str)) str i64)) (!fs !fs-ro !exec)
     (if (null fs) nil (cons (fault-job clang dir tgt (car fs) idx) (fault-jobs clang dir tgt (cdr fs) (+ idx 1)))))
 
-  (def- all-found ((rs (list (tuple str i64 str str i64)))) -> bool
-    (cond ((null rs) t) ((= (at (car rs) 1) 0) (all-found (cdr rs)))
-          (t (error (cat "record fault missed (" (str (at (car rs) 1)) "): " (at (car rs) 0) "\n" (at (car rs) 2)
-                         (at (car rs) 3))))))
+  ;; Every fault must make the comparison of the records name its field.
+  (def- all-found ((rs (list (tuple str i64 str str i64))) (dir str) (tgt str) (fs (list (tuple str str str str))) (idx i64))
+    -> bool !fs-ro
+    (or (null fs)
+        (let* ((r (car rs)) (f (car fs)) (d (cat dir "/fault-" tgt "-" (str idx)))
+               (_ (if (= (at r 1) 0) 0 (error (cat "record fault failed (" (str (at r 1)) "): " (at f 3) "\n" (at r 2) (at r 3)))))
+               (found (drift (layouts (read-file (cat d "/layouts"))) (read-file (fault-header dir tgt f idx)) tgt)))
+          (if (member (at f 3) found) (all-found (cdr rs) dir tgt (cdr fs) (+ idx 1))
+            (error (cat "record fault missed on " tgt ": " (at f 3) ", got " (s/join-nonempty found ", ")))))))
 
-  ;; Move or resize fields of each record on one side only, for a 64-bit and a 32-bit target, with the headers and
-  ;; layout.c left in `dir`.
+  ;; Move or resize fields of each record on one side only, for a 64-bit and a 32-bit target, with the headers left in
+  ;; `dir`.
+  (def- plant ((clang (list str)) (dir str) (tgt str) (fs (list (tuple str str str str)))) -> bool
+        (!io !exec !fs !fs-ro !actors !try)
+    (all-found (sh/run-parallel 8 (fault-jobs clang dir tgt fs 0)) dir tgt fs 0))
   (def faults ((clang (list str)) (dir str)) -> i64 (!io !exec !fs !fs-ro !actors !try)
     (if (null clang) (skip "reconcile record faults" "clang")
       (let ((fs (mt/record-faults)))
-        (all-found (sh/run-parallel 8 (append (fault-jobs clang dir "x86-64-linux" fs 0)
-                                              (fault-jobs clang dir "wasm32-none" fs 0))))
+        (plant clang dir "x86-64-linux" fs)
+        (plant clang dir "wasm32-none" fs)
         (print (cat "[PASS] reconcile record faults: " (str (len fs)) " in the leaf or in C only, each found on x86-64 and Wasm32"))
         0))))

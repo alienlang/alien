@@ -1,0 +1,143 @@
+;;; Compare exact status, all public state, payload and poisoned outputs at each AMBS step.
+(extern-c reader-init "am_ambs_reader_init" ((r c-ptr) (dst c-ptr) (cap u32)) -> i32)
+(extern-c reader-feed "am_ambs_reader_feed" ((r c-ptr) (b c-ptr) (n u32)) -> i32)
+;; Wasm relocatable Alien needs a scalar return, and native C _Bool defines only the low byte.
+(extern-c reader-complete-word "am_ambs_reader_is_complete" ((r c-ptr)) -> u32)
+
+;; Mask the unspecified native high bits but compare the entire defined byte.
+(def- reader-complete ((r i64)) -> i64 !ffi (fxand (reader-complete-word r) 255))
+(extern-c gate-init "am_ambs_gate_init" ((g c-ptr) (dst c-ptr) (cap u32)) -> i32)
+(extern-c gate-feed "am_ambs_gate_feed_chunk" ((g c-ptr) (b c-ptr) (n u32) (bp c-ptr) (bn c-ptr) (epoch c-ptr) (seq c-ptr)) -> i32)
+(extern-c gate-commit-stream "am_ambs_gate_commit_ambs" ((g c-ptr) (epoch u32) (seq u32)) -> i32)
+(extern-c gate-commit-direct "am_ambs_gate_commit_direct" ((g c-ptr) (epoch u32) (seq u32)) -> i32)
+(extern-c gate-abort "am_ambs_gate_abort_inflight" ((g c-ptr)) -> void)
+
+;; Test-only pointer table: each item names a distinct allocation, not a production record field.
+(def- f-wire () -> i64 0)
+(def- f-rd-a () -> i64 1)
+(def- f-rd-b () -> i64 2)
+(def- f-gate-a () -> i64 3)
+(def- f-gate-b () -> i64 4)
+(def- f-body-a () -> i64 5)
+(def- f-body-b () -> i64 6)
+(def- f-other-a () -> i64 7)
+(def- f-other-b () -> i64 8)
+(def- f-out () -> i64 9)
+(def- f-ref-out () -> i64 10)
+(def- f-parse () -> i64 11)
+(def- f-patch () -> i64 12)
+(def- f-rng () -> i64 13)
+(def- f-count () -> i64 14)
+
+;; Locate one of the exact buffers and the wire-length cell in the fixture.
+(def- buf ((f i64) (slot i64)) -> i64 !ffi (address-at f (fx* slot (pointer-bytes))))
+(def- buf! ((f i64) (slot i64) (p i64)) -> i64 !ffi (put-address f (fx* slot (pointer-bytes)) p))
+(def- wire-len ((f i64)) -> i64 !ffi (ffi-read-u32 f (fx* (f-count) (pointer-bytes))))
+(def- wire-len! ((f i64) (n i64)) -> i64 !ffi (ffi-write-i32 f (fx* (f-count) (pointer-bytes)) n) 0)
+
+;; Compare fields, not padding or pointer values that differ by construction.
+(def- same-reader ((f i64) (a i64) (b i64)) -> bool !ffi
+  (and (same-bytes (buf f (f-body-a)) (buf f (f-body-b)) 256)
+       (fx= (ffi-read-u32 a (rd-dst_cap)) (ffi-read-u32 b (rd-dst_cap)))
+       (fx= (ffi-read-u32 a (rd-dst_used)) (ffi-read-u32 b (rd-dst_used)))
+       (fx= (ffi-read-u32 a (rd-view_epoch)) (ffi-read-u32 b (rd-view_epoch)))
+       (fx= (ffi-read-u32 a (rd-frame_seq)) (ffi-read-u32 b (rd-frame_seq)))
+       (fx= (ffi-read-u32 a (rd-total_ops)) (ffi-read-u32 b (rd-total_ops)))
+       (fx= (ffi-read-u16 a (rd-expected_idx)) (ffi-read-u16 b (rd-expected_idx)))
+       (fx= (ffi-read-u16 a (rd-total_chunks)) (ffi-read-u16 b (rd-total_chunks)))
+       (fx= (ffi-read-u8 a (rd-started)) (ffi-read-u8 b (rd-started)))
+       (fx= (ffi-read-u8 a (rd-complete)) (ffi-read-u8 b (rd-complete)))
+       (fx= (ffi-read-u8 a (rd-aborted)) (ffi-read-u8 b (rd-aborted)))
+       (fx= (ffi-read-u8 a (rd-full_reset)) (ffi-read-u8 b (rd-full_reset)))
+       (fx= (reader-complete a)
+            (if (and (not (fx= (ffi-read-u8 b (rd-complete)) 0)) (fx= (ffi-read-u8 b (rd-aborted)) 0)) 1 0))))
+
+;; In addition to comparing model fields, ensure a gate did not retain a repointed buffer.
+(def- same-gate ((f i64)) -> bool !ffi
+  (let* ((a (buf f (f-gate-a))) (b (buf f (f-gate-b))) (ra (fx+ a (gate-reader))) (rb (fx+ b (gate-reader))))
+    (and (same-reader f ra rb) (fx= (address-at a (gate-dst)) (address-at ra (rd-dst)))
+         (fx= (ffi-read-u32 a (gate-dst_cap)) (ffi-read-u32 b (gate-dst_cap)))
+         (fx= (ffi-read-u32 a (gate-applied_epoch)) (ffi-read-u32 b (gate-applied_epoch)))
+         (fx= (ffi-read-u32 a (gate-applied_seq)) (ffi-read-u32 b (gate-applied_seq)))
+         (fx= (ffi-read-u32 a (gate-inflight_epoch)) (ffi-read-u32 b (gate-inflight_epoch)))
+         (fx= (ffi-read-u32 a (gate-inflight_seq)) (ffi-read-u32 b (gate-inflight_seq)))
+         (fx= (ffi-read-u8 a (gate-has_applied)) (ffi-read-u8 b (gate-has_applied)))
+         (fx= (ffi-read-u8 a (gate-has_inflight)) (ffi-read-u8 b (gate-has_inflight)))
+         (fx= (ffi-read-u8 a (gate-chunk0_full_reset)) (ffi-read-u8 b (gate-chunk0_full_reset))))))
+
+;; Initializers must overwrite garbage; the model starts from explicit zeros.
+(def- new-reader ((f i64) (cap i64)) -> bool !ffi
+  (let ((a (buf f (f-rd-a))) (b (buf f (f-rd-b))))
+    (scrub a (rd-size) 165)
+    (reset-reader b (if (fx= cap 0) 0 (buf f (f-body-b))) cap)
+    (and (fx= (reader-init a (if (fx= cap 0) 0 (buf f (f-body-a))) cap) 0) (same-reader f a b))))
+
+;; A gate initializes both the public gate and its embedded reader.
+(def- new-gate ((f i64) (cap i64)) -> bool !ffi
+  (let ((a (buf f (f-gate-a))) (b (buf f (f-gate-b))) (dst (if (fx= cap 0) 0 (buf f (f-body-b)))))
+    (scrub a (gate-size) 165) (scrub b (gate-size) 0)
+    (reset-reader (fx+ b (gate-reader)) dst cap) (put-address b (gate-dst) dst) (ffi-write-i32 b (gate-dst_cap) cap)
+    (and (fx= (gate-init a (if (fx= cap 0) 0 (buf f (f-body-a))) cap) 0) (same-gate f))))
+
+;; Fill the wire payload with the high bytes of the original LCG draws.
+(def- chunk-body ((wire i64) (rng i64) (i i64) (size i64)) -> i64 !ffi
+  (if (fx= i size) 0
+    (progn (ffi-write-u8 wire (fx+ 28 i) (fxshr (draw rng) 24)) (chunk-body wire rng (fx+ i 1) size))))
+
+;; Write the AMBS v2 wire header and a seeded payload.
+(def- chunk ((f i64) (flags i64) (e i64) (s i64) (idx i64) (total i64) (ops i64) (size i64)) -> i64 !ffi
+  (let ((wire (buf f (f-wire))) (rng (buf f (f-rng))))
+    (ffi-write-i32 wire 0 1396854081) (ffi-write-u16 wire 4 2) (ffi-write-u16 wire 6 flags)
+    (ffi-write-i32 wire 8 e) (ffi-write-i32 wire 12 s) (ffi-write-u16 wire 16 idx) (ffi-write-u16 wire 18 total)
+    (ffi-write-i32 wire 20 ops) (ffi-write-i32 wire 24 size)
+    (chunk-body wire rng 0 size)
+    (wire-len! f (fx+ 28 size)) 0))
+
+;; The inner AMBP header can carry a different id or reset bit from its envelope.
+(def- patch ((p i64) (flags i64) (e i64) (s i64)) -> i64 !ffi
+  (ffi-write-i32 p 0 1346522433) (ffi-write-u16 p 4 1) (ffi-write-u16 p 6 flags)
+  (ffi-write-i32 p 8 e) (ffi-write-i32 p 12 s) (ffi-write-i32 p 16 0) 0)
+
+;; Wrap a complete AMBP header in one AMBS chunk.
+(def- whole ((f i64) (flags i64) (e i64) (s i64) (bflags i64) (be i64) (bs i64)) -> i64 !ffi
+  (chunk f flags e s 0 1 0 20) (patch (fx+ (buf f (f-wire)) 28) bflags be bs))
+
+;; ANY (-99) is reserved for random steps whose expected status comes only from the model.
+(def- any-status () -> i64 -99)
+
+;; Paired stream-reader status and state.
+(def- reads ((f i64) (want i64)) -> bool !ffi
+  (let* ((a (buf f (f-rd-a))) (b (buf f (f-rd-b))) (wire (buf f (f-wire))) (n (wire-len f))
+         (rc (reader-feed a wire n)) (want-rc (ref-read b wire n)))
+    (and (fx= rc want-rc) (or (fx= want (any-status)) (fx= rc want)) (same-reader f a b))))
+
+;; Distinct poisons catch missing writes, including outputs that must be untouched after failure.
+(def- feeds ((f i64) (want i64)) -> bool !ffi
+  (let* ((out (buf f (f-out))) (ro (buf f (f-ref-out))) (parse (buf f (f-parse))) (wire (buf f (f-wire))) (n (wire-len f))
+         (a (buf f (f-gate-a))) (b (buf f (f-gate-b))) (w (pointer-bytes)))
+    (put-address out 0 wire) (ffi-write-i32 out w 7) (ffi-write-i32 out (fx+ w 4) 8) (ffi-write-i32 out (fx+ w 8) 9)
+    (ffi-write-i32 ro 0 8) (ffi-write-i32 ro 4 9)
+    (let ((rc (gate-feed a wire n out (fx+ out w) (fx+ out (fx+ w 4)) (fx+ out (fx+ w 8))))
+          (want-rc (ref-feed b wire n ro parse)))
+      (and (fx= rc want-rc) (or (fx= want (any-status)) (fx= rc want))
+           (fx= (ffi-read-u32 out (fx+ w 4)) (ffi-read-u32 ro 0)) (fx= (ffi-read-u32 out (fx+ w 8)) (ffi-read-u32 ro 4))
+           (same-gate f) (fx= (address-at out 0) (if (fx= rc 0) (buf f (f-body-a)) 0))
+           (fx= (ffi-read-u32 out w) (if (fx= rc 0) (ffi-read-u32 (fx+ b (gate-reader)) (rd-dst_used)) 0))))))
+
+;; Direct admission is read-only and writes an id only on success.
+(def- admits ((f i64) (e i64) (s i64) (want i64)) -> bool !ffi
+  (let ((p (buf f (f-patch))) (o (buf f (f-out))))
+    (patch p (fxand e 1) e s) (ffi-write-i32 o 0 8) (ffi-write-i32 o 4 9)
+    (let ((rc (gate-admit (buf f (f-gate-a)) p 20 o (fx+ o 4)))
+          (want-rc (if (admissible (buf f (f-gate-b)) e s) 0 -29)))
+      (and (fx= rc want-rc) (or (fx= want (any-status)) (fx= rc want))
+           (fx= (ffi-read-u32 o 0) (if (fx= rc 0) e 8)) (fx= (ffi-read-u32 o 4) (if (fx= rc 0) s 9)) (same-gate f)))))
+
+;; Both commit APIs update the applied frame, but a stream must already have been admitted.
+(def- commits ((f i64) (stream bool) (e i64) (s i64) (want i64)) -> bool !ffi
+  (let* ((a (buf f (f-gate-a))) (rc (if stream (gate-commit-stream a e s) (gate-commit-direct a e s))))
+    (and (fx= rc (ref-commit (buf f (f-gate-b)) stream e s)) (or (fx= want (any-status)) (fx= rc want)) (same-gate f))))
+
+;; Abort may be called repeatedly; it must not change the applied id.
+(def- aborts ((f i64)) -> bool !ffi
+  (gate-abort (buf f (f-gate-a))) (ref-abort (buf f (f-gate-b)) 0) (same-gate f))

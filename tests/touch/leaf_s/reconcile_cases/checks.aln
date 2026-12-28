@@ -1,5 +1,6 @@
-;;; Object audits, shared links, AArch64 and Wasm32 cross runs, the oracle of run_cases.aln and the native sanitizer
-;;; suite for one optimization level of the reconciliation leaf. Other targets replay cases that run_cases.aln records.
+;;; Object audits, shared links, AArch64 and Wasm32 cross runs, the oracle of run_cases.aln, the AMBS fixtures and the
+;;; native sanitizer suite for one optimization level of the reconciliation leaf. Other targets run the same AMBS
+;;; fixtures and replay cases that run_cases.aln records.
 (module reconcile_cases.checks
   (import ml.cabi_harness :as ch)
   (import sh :as sh)
@@ -7,7 +8,7 @@
   (import str :as s)
   (import leaf_obj_audit :as oa)
   (import reconcile_cases.support :only (source run flags records engine split gc-flag objects skip linker))
-  (import reconcile_cases.oracles :only (layout-pins ambs-reference ambs-steps ambs-cases))
+  (import reconcile_cases.abi :only (layouts drift fixture-abi))
   (export suite)
 
   ;; Compile the leaf, the recorded cases and replay.als with the files in `more` as one module without C. The verifier
@@ -21,60 +22,58 @@
                    (if (null more) nil (list "--allow-syscall")) (list "--file" src "--out-obj" obj)) 0)
       obj))
 
-  ;; Link and run the freestanding AArch64 object under QEMU without libc or a cross sysroot, then replay the recorded
-  ;; cases, if there are any.
-  (def- cross-arm ((cc (list str)) (opt str) (dir str) (driver str)) -> i64 (!io !exec !fs !fs-ro)
-    (let ((arm (cat dir "/arm")) (src (cat dir "/arm.c")) (check (cat "reconcile " opt " AArch64 cross run"))
-          (qemu (sh/find-qemu-aarch64)) (ld (linker cc "ld.lld")))
-      (cond
-        ((null qemu) (skip check "qemu-aarch64"))
-        ((null ld) (skip check "ld.lld"))
-        (t
-         (write-file src (cat driver
-           "void _start(void) {
-    register long x0 __asm__(\"x0\") = run();
-    register long x8 __asm__(\"x8\") = 93;
-    __asm__ volatile(\"svc #0\" : : \"r\"(x0), \"r\"(x8) : \"memory\");
-    __builtin_unreachable();
-}
-"))
-         (run (append (flags cc opt dir "aarch64-linux")
-                (list "--target=aarch64-linux-gnu" "-m64" "-ffreestanding" "-fno-builtin" "-nostdlib" "-static"
-                      (cat "--ld-path=" ld) "-Wl,-e,_start" "-Wl,--gc-sections")
-                (split) (cons src (engine))
-                (list (cat dir "/am_reconcile_leaf_s_aarch64-linux.o") "-o" arm)) 0)
-         (run (list qemu arm) 0)
-         (if (sh/file-p (cat dir "/corpus.als"))
-           (let ((obj (replay-obj dir opt "aarch64-linux" (list "replay_a64.als"))) (bin (cat dir "/replay_arm")))
-             (run (list ld "-static" "--gc-sections" "-e" "start" obj "-o" bin) 0)
-             (run (list qemu bin) 0)))
-         (print (cat "[PASS] reconcile " opt " AArch64 QEMU")) 0))))
+  ;; The layouts of all records for a target, once every field of the runtime agrees with that of the leaf.
+  (def- target-abi ((clang (list str)) (dir str) (tgt str)) -> (map str (tuple i64 str)) (!exec !fs-ro)
+    (let* ((h (cat dir "/am_reconcile_leaf_s_" tgt ".h")) (abi (layouts (run (records clang tgt "ext/touch/core" h) 0)))
+           (bad (drift abi (read-file h) tgt)))
+      (if (null bad) abi (error (cat "reconcile records on " tgt ": " (s/join-nonempty bad ", "))))))
 
-  ;; Link and run the freestanding Wasm32 object under Node, then replay the recorded cases, if there are any, with the
-  ;; record at 64, below the data of the module.
-  (def- cross-wasm ((cc (list str)) (opt str) (dir str) (driver str)) -> i64 (!io !exec !fs !fs-ro)
-    (let ((wasm (cat dir "/test.wasm")) (src (cat dir "/wasm.c")) (check (cat "reconcile " opt " Wasm32 run"))
-          (node (oa/find-tool "node")) (ld (linker cc "wasm-ld")))
+  ;; Append the fixture files in order.
+  (def- fixture-parts ((parts (list str))) -> str !fs-ro
+    (if (null parts) ""
+      (cat (read-file (cat "tests/touch/leaf_s/reconcile_cases/" (car parts) ".aln")) "\n" (fixture-parts (cdr parts)))))
+
+  ;; Compile the AMBS fixtures with the layouts that Clang gives the runtime on this target. Returns the object.
+  (def- ambs-driver ((clang (list str)) (dir str) (target str)) -> str (!exec !fs !fs-ro)
+    (let ((src (cat dir "/driver-" target ".aln")) (obj (cat dir "/driver-" target ".o")))
+      (write-file src (cat (fixture-parts (list "memory")) (fixture-abi (target-abi clang dir target) target)
+                           (fixture-parts (list "ambs_reference" "ambs_steps" "ambs_cases" "oracles"))))
+      (run (oa/fixture-driver "." target src obj) 0)
+      obj))
+
+  ;; Link the AMBS fixtures with the production bridge and the audited object, and run them under QEMU or Node without
+  ;; libc. Then replay the recorded cases, if there are any. The record is at 64 in Wasm32, below the data of the module.
+  (def- cross-run ((cc (list str)) (opt str) (dir str) (wasm bool)) -> i64 (!io !exec !fs !fs-ro)
+    (let* ((target (if wasm "wasm32-none" "aarch64-linux")) (out (cat dir "/cross-" target))
+           (check (cat "reconcile " opt (if wasm " Wasm32 Node" " AArch64 QEMU")))
+           (runner (if wasm (oa/find-tool "node") (sh/find-qemu-aarch64))) (tool (if wasm "wasm-ld" "ld.lld"))
+           (ld (linker cc tool)))
       (cond
-        ((null node) (skip check "node"))
-        ((null ld) (skip check "wasm-ld"))
+        ((null runner) (skip check (if wasm "node" "qemu-aarch64")))
+        ((null ld) (skip check tool))
         (t
-         (write-file src driver)
-         (if (not (sh/mkdir-p (cat dir "/wasm32"))) (error "reconcile scratch creation failed"))
-         (let ((objs (objects (append (flags cc opt dir "wasm32-none")
-                                (list "--target=wasm32" "-m32" "-ffreestanding" "-fno-builtin")) (cons src (engine))
-                       (cat dir "/wasm32"))))
-           (run (append (list ld "--no-entry" "--gc-sections" "--export=run") objs
-                  (list (cat dir "/am_reconcile_leaf_s_wasm32-none.o") "-o" wasm)) 0))
-         (run (list node "-e" (cat "const m=new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));"
-                                   "if(new WebAssembly.Instance(m,{}).exports.run()!==0)process.exit(1);") wasm) 0)
-         (if (sh/file-p (cat dir "/corpus.als"))
-           (let ((obj (replay-obj dir opt "wasm32-none" nil)) (bin (cat dir "/replay.wasm")))
-             (run (list ld "--no-entry" "--gc-sections" "--export=replay" obj "-o" bin) 0)
-             (run (list node "-e" (cat "const m=new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));"
-                                       "const e=new WebAssembly.Instance(m,{}).exports;"
-                                       "process.exit(Number(e.replay(64)));") bin) 0)))
-         (print (cat "[PASS] reconcile " opt " Wasm32 Node")) 0))))
+         (if (not (sh/mkdir-p out)) (error "reconcile cross scratch creation failed"))
+         (let* ((cross (list (if wasm "--target=wasm32" "--target=aarch64-linux-gnu") (if wasm "-m32" "-m64")
+                             "-ffreestanding" "-fno-builtin"))
+                (support (cat out "/support.o")) (bin (cat out "/test")) (replay (cat out "/replay"))
+                (objs (append (list (ambs-driver cc dir target) support (cat dir "/am_reconcile_leaf_s_" target ".o"))
+                              (objects (append (flags cc opt dir target) cross) (engine) out)))
+                (cases (sh/file-p (cat dir "/corpus.als")))
+                (js "const m=new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));process.exit(Number("))
+           (run (oa/fixture-support "." target support) 0)
+           (run (append (list ld "--gc-sections")
+                        (if wasm (list "--no-entry" "--initial-memory=16777216") (list "-static" "-e" "main"))
+                        objs (list "-o" bin)) 0)
+           (run (if wasm (list runner "-e" (cat js "new WebAssembly.Instance(m,{}).exports.run()));") bin)
+                  (list runner bin)) 0)
+           (if cases
+             (let ((obj (replay-obj dir opt target (if wasm nil (list "replay_a64.als")))))
+               (run (append (list ld "--gc-sections")
+                            (if wasm (list "--no-entry" "--export=replay") (list "-static" "-e" "start"))
+                            (list obj "-o" replay)) 0)
+               (run (if wasm (list runner "-e" (cat js "new WebAssembly.Instance(m,{}).exports.replay(64)));") replay)
+                      (list runner replay)) 0)))
+           (print (cat "[PASS] " check ": 30000 AMBS steps" (if cases ", recorded cases replayed" "")))) 0))))
 
   ;; The prototypes that the compiler emits for a target. They are the same for all, and C is compiled against them.
   (def- header ((dir str) (tgt str)) -> str !fs-ro
@@ -102,11 +101,9 @@
 
   ;; Compare all records of the leaf with those of the runtime, for each target.
   (def- same-records ((clang (list str)) (opt str) (dir str) (specs (list (tuple str (list str) i64 i64)))) -> i64
-        (!io !exec)
+        (!io !exec !fs-ro)
     (if (null specs) (progn (print (cat "[PASS] reconcile " opt " records: every field of 5, in C and the leaf, 8/8 targets")) 0)
-      (let ((tgt (at (car specs) 0)))
-        (run (records clang tgt "ext/touch/core" (cat dir "/am_reconcile_leaf_s_" tgt ".h") (cat dir "/layout.c")) 0)
-        (same-records clang opt dir (cdr specs)))))
+      (progn (target-abi clang dir (at (car specs) 0)) (same-records clang opt dir (cdr specs)))))
 
   ;; Demand the exact undefined symbol set of the bridge on each target triple.
   (def- imports-exact ((cc (list str)) (opt str) (obj str) (nm str) (triples (list str))) -> i64 !exec
@@ -147,8 +144,9 @@
          (print (cat "[PASS] " check)) 0))))
 
   ;; Build the oracle for the host once per level, link it with the leaf, run all cases and record some in corpus.als.
-  (def- cases ((cc (list str)) (opt str) (dir str) (obj str) (target str)) -> i64 (!io !exec !fs)
-    (let ((o (cat dir "/run_cases.o")) (bin (cat dir "/run_cases")))
+  ;; Repeat a few under Valgrind. The oracle never frees its slab.
+  (def- cases ((cc (list str)) (opt str) (dir str) (obj str) (target str)) -> i64 (!io !exec !fs !fs-ro)
+    (let ((o (cat dir "/run_cases.o")) (bin (cat dir "/run_cases")) (vg (sh/which "valgrind")))
       (run (list "build/alien" "--target" target "--lib-dir" "lib" "--strict-types" "--caps" "ffi,io" "-O2"
                  "--file" "tests/touch/leaf_s/reconcile_cases/run_cases.aln" "--out-obj" o) 0)
       (run (append cc (list o obj "-lm" "-lpthread" "-o" bin)) 0)
@@ -156,49 +154,57 @@
       (print (cat "[PASS] reconcile " opt
                   " oracle: 12000 random cases, every order of up to 7 siblings, 300 of up to 128, cases by hand"))
       (write-file (cat dir "/corpus.als") (run (list bin "corpus") 0))
-      0))
+      (if (null vg) (skip (cat "reconcile " opt " oracle Valgrind") "valgrind")
+        (progn (run (vgs/valgrind-argv vg dir (list "--quiet" "--error-exitcode=99" bin "short")) 0)
+               (print (cat "[PASS] reconcile " opt " oracle Valgrind")) 0))))
 
-  ;; Ordinary, instrumented and memory-checked host executions share the freestanding reference.
-  (def- native ((cc (list str)) (san-cc (list str)) (opt str) (dir str) (driver str) (target str)) -> i64
+  ;; Probe the sanitizer runtime with an Alien process before reporting it as available.
+  (def- sanitizer-flags ((cc (list str)) (dir str) (target str)) -> (list str) (!io !exec !fs !fs-ro)
+    (let ((src (cat dir "/probe.aln")) (obj (cat dir "/probe.o")) (bin (cat dir "/probe"))
+          (want (list "-fsanitize=address,undefined,float-cast-overflow" "-fno-sanitize-recover=all" "-fno-omit-frame-pointer")))
+      (write-file src "(def main () -> i64 0)\n")
+      (run (oa/fixture-driver "." target src obj) 0)
+      (if (and (= (at (sh/exec-cmd (append cc want (list obj "-o" bin)) "") 0) 0)
+               (= (at (sh/exec-cmd (list bin) "") 0) 0)) want nil)))
+
+  ;; Fail on any Valgrind diagnostic or any leak kind, including a reachable allocation.
+  (def- memcheck ((vg str) (dir str) (bin str)) -> str (!exec !fs-ro)
+    (run (vgs/valgrind-argv vg dir (list "--quiet" "--leak-check=full" "--show-leak-kinds=all" "--errors-for-leak-kinds=all"
+                                         "--error-exitcode=99" bin)) 0))
+
+  ;; Memcheck covers the Alien object and the allocated spans; ASan and UBSan instrument the production C callers.
+  (def- native ((cc (list str)) (san-cc (list str)) (clang (list str)) (opt str) (dir str) (obj str) (target str)) -> i64
         (!io !exec !fs !fs-ro)
-    (let* ((src (cat dir "/native.c")) (bin (cat dir "/native")) (inst (cat dir "/san"))
-           (obj (cat dir "/am_reconcile_leaf_s_" target ".o"))
-           (args (flags cc opt dir target))
-           (asan (ch/asan-ubsan-flags san-cc (cat dir "/probe.c") (cat dir "/probe")))
-           (san (or asan (ch/ubsan-trap-flags)))
-           (san-args (flags san-cc opt dir target))
+    (let* ((fixture (ambs-driver clang dir target)) (bin (cat dir "/native")) (inst (cat dir "/san"))
+           (asan (sanitizer-flags san-cc dir target)) (san (or asan (ch/ubsan-trap-flags)))
            (vg (sh/which "valgrind")))
-      (run (append args (list "-fsyntax-only" (cat dir "/layout.c"))) 0)
-      (write-file src (cat driver "int main(void) { return run(); }\n"))
-      (run (append (append cc (list (gc-flag target))) (objects args (cons src (engine)) dir) (list obj "-o" bin)) 0)
+      (run (append cc (list (gc-flag target) fixture) (objects (flags cc opt dir target) (engine) dir)
+                   (list obj "-o" bin)) 0)
       (run (list bin) 0)
-      (print (cat "[PASS] reconcile " opt " native " target
-                  ": 30000 AMBS steps"))
-      (run (append san-args san (split) (list (gc-flag target) src) (engine) (list obj "-o" inst)) 0)
+      (print (cat "[PASS] reconcile " opt " native " target ": 30000 AMBS steps, 0xb4 pointer round trip"))
+      (run (append (flags san-cc opt dir target) san (split) (list (gc-flag target) fixture) (engine)
+                   (list obj "-o" inst)) 0)
       (run (list inst) 0)
       (print (cat "[PASS] reconcile " opt (if asan " ASan/UBSan" " trapping UBSan")))
-      (let ((s1 (if asan 0 (skip (cat "reconcile " opt " ASan") "working ASan runtime")))
-            (s2 (if (null vg) (skip (cat "reconcile " opt " Valgrind") "valgrind")
-                  (progn (run (vgs/valgrind-argv vg dir (list "--quiet" "--leak-check=full" "--error-exitcode=99" bin)) 0)
-                         (run (vgs/valgrind-argv vg dir (list "--quiet" "--error-exitcode=99" (cat dir "/run_cases") "short"))
-                              0)
-                         (print (cat "[PASS] reconcile " opt " Valgrind")) 0))))
-        (+ s1 s2 (check-so cc opt dir obj target)))))
+      (+ (if asan 0 (skip (cat "reconcile " opt " ASan") "working ASan runtime"))
+         (if (null vg) (skip (cat "reconcile " opt " Valgrind") "valgrind")
+           (progn (memcheck vg dir bin) (print (cat "[PASS] reconcile " opt " Valgrind")) 0)))))
 
-  ;; Run native checks against the audited objects and use Clang for cross-target checks.
+  ;; Run native checks against the audited objects, then the rest, which replays what `cases` records. All that needs the
+  ;; layouts of the runtime needs Clang.
   (def- c-suite ((cc (list str)) (san-cc (list str)) (clang (list str)) (opt str) (dir str) (target str)) -> i64
         (!io !exec !fs !fs-ro)
-    (let* ((driver (cat (ambs-reference) (ambs-steps) (ambs-cases)))
-           (_ (write-file (cat dir "/layout.c") (layout-pins)))
-           (_ (if (equal target "") 0 (cases cc opt dir (cat dir "/am_reconcile_leaf_s_" target ".o") target)))
+    (let* ((obj (cat dir "/am_reconcile_leaf_s_" target ".o"))
            (host (if (equal target "")
                    (skip (cat "reconcile " opt " native") "supported host (Linux x86-64/AArch64 or macOS arm64)")
-                   (native cc san-cc opt dir driver target))))
+                   (+ (cases cc opt dir obj target) (check-so cc opt dir obj target)))))
       (+ host
          (if clang
-           (+ (same-records clang opt dir (oa/target-specs)) (check-imports clang opt dir) (cross-arm clang opt dir driver) (cross-wasm clang opt dir driver))
-           (+ (skip (cat "reconcile " opt " cross-target records") "clang")
-              (skip (cat "reconcile " opt " AMBS bridge cross-target imports") "clang")
+           (+ (same-records clang opt dir (oa/target-specs)) (check-imports clang opt dir)
+              (if (equal target "") 0 (native cc san-cc clang opt dir obj target))
+              (cross-run clang opt dir nil) (cross-run clang opt dir t))
+           (+ (skip (cat "reconcile " opt " records") "clang") (skip (cat "reconcile " opt " AMBS bridge imports") "clang")
+              (skip (cat "reconcile " opt " native AMBS fixtures") "clang")
               (skip (cat "reconcile " opt " AArch64 cross run") "clang")
               (skip (cat "reconcile " opt " Wasm32 run") "clang"))))))
 
@@ -208,4 +214,4 @@
     (if (not (sh/mkdir-p dir)) (error "reconcile scratch creation failed"))
     (+ (audit dir opt)
        (if cc (c-suite cc san-cc clang opt dir target)
-         (skip (cat "reconcile " opt " C oracle and bridge checks") "host C compiler")))))
+         (skip (cat "reconcile " opt " oracle and bridge checks") "host C compiler")))))
