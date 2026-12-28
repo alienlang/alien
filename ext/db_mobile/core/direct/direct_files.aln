@@ -217,10 +217,12 @@
   (def path-parent ((path str)) -> (? str)
     (let ((k (last-slash path (fx- (len path) 1)))) (cond ((fx< k 0) nil) ((fx= k 0) "/") (t (sub path 0 k)))))
 
-  ;; Directory and last name of path, or nil when that name is empty, . or .., or cap bytes or longer.
+  ;; Directory and last name of path, or nil when path has a NUL, or that name is empty, . or .., or cap bytes or longer.
   (def path-split ((path str) (cap i64)) -> (? (pair str str))
     (let* ((k (last-slash path (fx- (len path) 1))) (leaf (sub path (fx+ k 1) (len path))) (dir (path-parent path)))
-      (if (and (plain-part-p leaf) (fx< (len leaf) cap)) (cons (if (null dir) "." dir) leaf) nil)))
+      (if (and (plain-part-p leaf) (fx< (len leaf) cap) (fx< (bytes-find-byte-in path 0 (len path) 0) 0))
+        (cons (if (null dir) "." dir) leaf)
+        nil)))
 
   ;; How to reach the root directory without following links: the trusted directory to start from, the path left below it,
   ;; and whether that is at most one name, which one system call can open.

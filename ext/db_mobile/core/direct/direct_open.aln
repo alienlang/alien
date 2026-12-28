@@ -37,7 +37,8 @@
     (clean bool) (flush bool) (mmap bool) (defs (? pr/Mv)))
 
   ;; A recovered database. deferred is the log its first write starts, or 0. fence asks for a checkpoint before the open
-  ;; returns, kept holds obsolete files to delete later, and more says that the engine knows of others.
+  ;; returns, which only a writable open that started its log can need. kept holds obsolete files to delete later, and
+  ;; more says that the engine knows of others.
   (struct Opened (active i64) (active-name str) (next-seq i64) (deferred i64) (gen i64) (salts (list dh/LogSalt))
     (lsn i64)
     (next-ckpt i64) (writable bool) (degraded bool) (fence bool) (kept (list str)) (more bool))
@@ -324,13 +325,14 @@
         ((res/Err e) (if (fx= e (ds/ADM-BUSY)) (let-result ((b (end-now io writable seq))) (res/Ok (cons nil b)))
                        (res/Err e))))))
 
-  ;; An engine's end of the open that starts no log: read-only, or deferred to the first write.
+  ;; An engine's end of the open that starts no log: read-only, or deferred to the first write. It never asks for a
+  ;; checkpoint: finish defers no fenced open, and a read-only one can't write, whatever its reply says.
   (def- quiet-end ((p OpenPlan) (s Scan) (r rp/OpenEndReply) (lsn i64) (deferred i64)) -> Opened
     (let* ((sel (openplan-sel p)) (a (if (fx> (rp/selectreply-active sel) 0) (rp/selectreply-active sel) 1)))
       (make-opened a (log-name a) (if (fx> deferred 0) (fx+ deferred 1) (fx+ a 1)) deferred (rp/selectreply-gen sel)
         (openplan-salts p)
                    lsn (fx+ (scan-max-ckpt s) 1) (and (openplan-writable p) (rp/openendreply-writable r))
-                   (rp/openendreply-degraded r) (rp/openendreply-fence r) nil (scan-more s))))
+                   (rp/openendreply-degraded r) nil nil (scan-more s))))
 
   ;; File name of log seq.
   (def- log-name ((seq i64)) -> str (sl/dbm-cat3 "log-" (rc/u60-to-dec seq) ".adml"))
