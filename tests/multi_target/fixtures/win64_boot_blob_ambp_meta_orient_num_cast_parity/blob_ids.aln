@@ -1,0 +1,125 @@
+;;; Content identifiers of os.boot_blob: leaves, nodes, whole blobs, and the verifier that takes one chunk at a time.
+;;; The identifiers come from a Python model that builds the tree level by level with hashlib, from the format in the design.
+(import bamn_check :as w)
+(import os.boot_blob :as b)
+(import result :as res)
+
+;; ---- Inputs and text ----
+
+;; n bytes in which neighbours, chunks and groups of chunks all differ.
+(def- fill ((out !strbuf) (i i64) (n i64)) -> str
+  (if (fx>= i n) (strbuf-to-str out)
+    (fill (strbuf-push-byte! out (fxand (fx+ (fx+ (fx* 37 i) (fx* 11 (fxshr i 3))) (fx+ (fx* 101 (fxshr i 8)) 5)) 255)) (fx+ i 1) n)))
+(def- data ((n i64)) -> str (fill (strbuf-new n) 0 n))
+
+;; Pending identifiers of each level, the newest first.
+(def- ids ((xs (list str))) -> str (if (null xs) "" (cat (w/hex (car xs)) (if (null (cdr xs)) "" " ") (ids (cdr xs)))))
+(def- levels ((ls (list (list str)))) -> str (if (null ls) "" (cat "[" (ids (car ls)) "]" (levels (cdr ls)))))
+
+;; Every field of a verifier, or the reason of a refusal.
+(def- state ((r (res/Result b/BlobState str))) -> str
+  (match r
+    ((res/Err e) (cat "refused: " e))
+    ((res/Ok st) (cat "fed " (str (b/blobstate-fed st)) " " (levels (b/blobstate-levels st))))))
+
+;; Verdict with its payload, or the reason of a refusal.
+(def- verdict ((r (res/Result bool str))) -> str (match r ((res/Err e) (cat "refused: " e)) ((res/Ok v) (cat "ok " (str v)))))
+
+;; Length and hexadecimal text of an identifier; an empty one is a refusal.
+(def- id-text ((x str)) -> str (cat (str (len x)) ":" (w/hex x)))
+
+;; Feed chunks in order until one is refused.
+(def- feed ((r (res/Result b/BlobState str)) (chunks (list str))) -> (res/Result b/BlobState str)
+  (if (null chunks) r (match r ((res/Err _) r) ((res/Ok st) (feed (b/bpk-blob-feed st (car chunks)) (cdr chunks))))))
+
+;; Feed a whole string in chunks of cs bytes.
+(def- stream ((r (res/Result b/BlobState str)) (s str) (i i64) (cs i64)) -> (res/Result b/BlobState str)
+  (if (fx>= i (len s)) r
+    (match r
+      ((res/Err _) r)
+      ((res/Ok st) (let ((e (if (fx< (fx+ i cs) (len s)) (fx+ i cs) (len s)))) (stream (b/bpk-blob-feed st (sub s i e)) s e cs))))))
+
+;; Finish a fed verifier.
+(def- finished ((r (res/Result b/BlobState str))) -> str (match r ((res/Err e) (cat "refused early: " e)) ((res/Ok st) (verdict (b/bpk-blob-finish st)))))
+
+;; A verifier that got no byte yet.
+(def- fresh ((id str) (cs i64) (size i64)) -> (res/Result b/BlobState str) (res/Ok (b/bpk-blob-new id cs size)))
+
+;; The 21-byte blob in chunks of 8, and its identifier.
+(def- id21 () -> str (w/unhex "ec068b922551f355bd1c44889cb6ca554f0ccfd6e60e4b0896da9658dc5ea8e2"))
+(def- parts21 () -> (list str) (let ((d (data 21))) (list (sub d 0 8) (sub d 8 16) (sub d 16 21))))
+
+;; ---- Checks ----
+
+;; Leaves, nodes, and trees of one to four levels on both sides of every change of shape.
+(def- trees () -> i64 (!io !try)
+  (let ((id (lambda ((n i64) (cs i64)) -> str (id-text (b/bpk-blob-cid (data n) cs)))))
+    (w/total (list
+      (w/check "blob.leaf" "32:d2ae39cdaccda04dbd97b5b126731a20cce07ebd263f1bbee8e343a6db0d15f3" (lambda () -> str (id-text (b/bpk-blob-leaf "alien blob"))))
+      (w/check "blob.node" "32:25ede0a7c2081088da1536355724cfadd7040ea7e95f738bef8bff26601b56ab"
+        (lambda () -> str (id-text (b/bpk-blob-node (list (sha256 "one") (sha256 "two") (sha256 "three"))))))
+      (w/check "blob.one-chunk" "32:1e6563642dc6db54c79201a1144b5a1efe43c112298cdfb510dd699c6ccb8e15" (lambda () -> str (funcall id 8 8)))
+      (w/check "blob.one-chunk-and-a-byte" "32:b60cab56912ed8df191616e19066672ed5e287a52fa784586c8ddc3c8ed73472" (lambda () -> str (funcall id 9 8)))
+      (w/check "blob.full-group" "32:8d34ba0fc4a2440b61c42f655d90aec78dabb299b20fc909dcb3680ddc4e353a" (lambda () -> str (funcall id 256 4)))
+      (w/check "blob.group-and-lone-leaf" "32:a90e98a00c5aa52c340e291760e39b466df394ae502b171adb145a862e5aafcd" (lambda () -> str (funcall id 257 4)))
+      (w/check "blob.three-levels" "32:13b0918923844f40adfe668081fd549a3d4d54f89d61aed6a0aab9b41ff54745" (lambda () -> str (funcall id 8195 2)))
+      (w/check "blob.four-levels" "32:c9b6b726f416cbd856cf334553485ff51887c836aca13476268aa8611e41ef4f" (lambda () -> str (funcall id 262145 1)))))))
+
+;; Chunk sizes: powers of two up to 65536. Each refused size breaks one rule. For 0 the blob is empty, or it would be too long as well.
+(def- chunk-sizes () -> i64 (!io !try)
+  (let ((id (lambda ((n i64) (cs i64)) -> str (id-text (b/bpk-blob-cid (data n) cs)))))
+    (w/total (list
+      (w/check "chunk-size.65536" "32:1370b48c2574e9bed1c012dfdf63e006d7b5e1e1e77521a145516b98372dd06a" (lambda () -> str (funcall id 70000 65536)))
+      (w/check "chunk-size.131072-refused" "0:" (lambda () -> str (funcall id 70000 131072)))
+      (w/check "chunk-size.12-refused" "0:" (lambda () -> str (funcall id 30 12)))
+      (w/check "chunk-size.0-refused" "0:" (lambda () -> str (funcall id 0 0)))))))
+
+;; One chunk after the other: the fields after each step, the collapse of a full group, and the final verdict.
+(def- streams () -> i64 (!io !try)
+  (let ((p (parts21)))
+    (w/total (list
+      (w/check "new.fields" "id ec068b922551f355bd1c44889cb6ca554f0ccfd6e60e4b0896da9658dc5ea8e2 chunk 8 size 21 fed 0 [][][][][]"
+        (lambda () -> str (let ((st (b/bpk-blob-new (id21) 8 21))) (cat "id " (w/hex (b/blobstate-cid st)) " chunk " (str (b/blobstate-chunk st)) " size " (str (b/blobstate-size st)) " " (state (res/Ok st))))))
+      (w/check "feed.two-chunks" "fed 16 [65783145967c778eb834cb3aab3307993266fdd1456fcfcf79d8dd0657e39545 1e6563642dc6db54c79201a1144b5a1efe43c112298cdfb510dd699c6ccb8e15][][][][]"
+        (lambda () -> str (state (feed (fresh (id21) 8 21) (list (car p) (cadr p))))))
+      (w/check "feed.short-last-chunk" "fed 21 [1f3c00f9bf851812f457e49490d163fa0012d83601c04c4df5ffb309b328a3bf 65783145967c778eb834cb3aab3307993266fdd1456fcfcf79d8dd0657e39545 1e6563642dc6db54c79201a1144b5a1efe43c112298cdfb510dd699c6ccb8e15][][][][]"
+        (lambda () -> str (state (feed (fresh (id21) 8 21) p))))
+      (w/check "feed.63-leaves-and-one" "fed 128 [][c84414dafeee1bfbaafda683f4cb9d06ced2cf669ac570022ac1c007a7b332ce][][][]"
+        (lambda () -> str (state (stream (fresh (id21) 2 200) (data 128) 0 2))))
+      (w/check "feed.group-and-lone-leaf" "fed 129 [e244c4247a4ae644b7d57c60700cf6cab1c9f2055628754143b3059cf21d9eb0][c84414dafeee1bfbaafda683f4cb9d06ced2cf669ac570022ac1c007a7b332ce][][][]"
+        (lambda () -> str (state (stream (fresh (id21) 2 129) (data 129) 0 2))))
+      (w/check "feed.two-collapses" "fed 4097 [6c58519a5eaa6d308be7dcac9b0c065b54366ed2cd8a065b502d5e5eb7e53aeb][][a9b56c9baef1b1dd90ee4371fa988db15bfa41dc1fc36dbeb487c8f164bf762a][][]"
+        (lambda () -> str (state (stream (fresh (id21) 1 4097) (data 4097) 0 1))))
+      (w/check "finish.three-chunks" "ok t" (lambda () -> str (finished (feed (fresh (id21) 8 21) p))))
+      (w/check "finish.three-levels" "ok t"
+        (lambda () -> str (finished (stream (fresh (w/unhex "13b0918923844f40adfe668081fd549a3d4d54f89d61aed6a0aab9b41ff54745") 2 8195) (data 8195) 0 2))))))))
+
+;; Refusals of a single chunk. Each case is a valid step with one thing wrong, and those at a limit have the last valid step beside them.
+(def- feed-refusals () -> i64 (!io !try)
+  (let ((d (data 40)) (one (lambda ((id str) (cs i64) (size i64) (chunk str)) -> str (state (feed (fresh id cs size) (list chunk))))))
+    (w/total (list
+      (w/check "feed.33-byte-id" "refused: ERR_CORRUPT: blob verifier state" (lambda () -> str (funcall one (cat (id21) "x") 8 21 (sub d 0 8))))
+      (w/check "feed.largest-size" "fed 8 [1e6563642dc6db54c79201a1144b5a1efe43c112298cdfb510dd699c6ccb8e15][][][][]"
+        (lambda () -> str (funcall one (id21) 8 134217728 (sub d 0 8))))
+      (w/check "feed.size-over-limit" "refused: ERR_CORRUPT: blob verifier state" (lambda () -> str (funcall one (id21) 8 134217729 (sub d 0 8))))
+      (w/check "feed.after-the-end" "refused: ERR_CORRUPT: blob already complete" (lambda () -> str (state (feed (fresh (id21) 8 0) (list "" "")))))
+      (w/check "feed.past-the-size" "refused: ERR_CORRUPT: blob longer than its declared size" (lambda () -> str (state (feed (fresh (id21) 8 13) (list (sub d 0 8) (sub d 8 16))))))
+      (w/check "feed.9-bytes-in-chunk-of-8" "refused: ERR_CORRUPT: blob chunk longer than chunk_size" (lambda () -> str (funcall one (id21) 8 9 (sub d 0 9))))
+      (w/check "feed.short-inner-chunk" "refused: ERR_CORRUPT: blob chunk length" (lambda () -> str (funcall one (id21) 8 20 (sub d 0 7))))))))
+
+;; Verdicts at the end, and those of the check in one call.
+(def- verdicts () -> i64 (!io !try)
+  (let ((p (parts21)) (d (data 21)) (wrong (w/unhex "ec068b922551f355bd1c44889cb6ca554f0ccfd6e60e4b0896da9658dc5ea8e3")))
+    (w/total (list
+      (w/check "finish.no-id" "refused: ERR_CORRUPT: blob verifier state" (lambda () -> str (finished (feed (fresh "" 8 21) p))))
+      (w/check "finish.one-chunk-missing" "refused: ERR_CORRUPT: blob shorter than its declared size"
+        (lambda () -> str (finished (feed (fresh (w/unhex "e61552d56092350410cb0480b2d798b2e7d4d42bba799a0c9215d5bd797fb76a") 8 21) (list (car p) (cadr p))))))
+      (w/check "finish.last-bit-of-id" "refused: ERR_CORRUPT: blob CID mismatch" (lambda () -> str (finished (feed (fresh wrong 8 21) p))))
+      (w/check "finish.never-fed-empty-blob" "ok t" (lambda () -> str (finished (fresh (w/unhex "db175ecd0f97648d99cd8120c80a0c413b755418da506896a902973c87f02bb2") 8 0))))
+      (w/check "check.whole-blob" "ok t" (lambda () -> str (verdict (b/bpk-blob-check d (id21) 8))))
+      (w/check "check.last-bit-of-id" "refused: ERR_CORRUPT: blob CID mismatch" (lambda () -> str (verdict (b/bpk-blob-check d wrong 8))))
+      (w/check "check.31-byte-id" "refused: ERR_CORRUPT: blob verifier state" (lambda () -> str (verdict (b/bpk-blob-check d (sub (id21) 0 31) 8))))
+      (w/check "check.bad-chunk-size" "refused: ERR_CORRUPT: blob verifier state" (lambda () -> str (verdict (b/bpk-blob-check d (id21) 12))))))))
+
+(def xa-cli-main () -> i64 (!io !try)
+  (w/finish (w/total (list (trees) (chunk-sizes) (streams) (feed-refusals) (verdicts)))))

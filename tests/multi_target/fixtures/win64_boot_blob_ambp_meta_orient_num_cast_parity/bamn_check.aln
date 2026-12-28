@@ -1,0 +1,33 @@
+;;; Checks for the four fixtures of this suite. Every check prints the value that the library gave. A wrong one is named with both
+;;; values, the rest still runs, and the program then fails without the line `complete`, so each label is an assertion of its own.
+(module bamn_check
+  (export check total finish hex unhex joined)
+  (import str :as s)
+
+  ;; Lowercase hexadecimal of a byte string.
+  (def hex ((x str)) -> str (s/bytes-to-hex x))
+
+  ;; Bytes of a hexadecimal constant of a fixture.
+  (def unhex ((x str)) -> str
+    (let ((r (s/hex-to-bytes x))) (if (stringp r) r (error (cat "bad hex constant " x)))))
+
+  ;; Numbers separated by spaces.
+  (def joined ((xs (list i64))) -> str
+    (if (null xs) "" (cat (str (car xs)) (if (null (cdr xs)) "" " ") (joined (cdr xs)))))
+
+  ;; Value of f, or `raised: ` and the message when the library stops with an error.
+  (def- value-of ((f (fn () str))) -> str !try
+    (let ((r (xa-try f))) (if (eq (at r 0) 'ok) (at r 1) (cat "raised: " (s/trim-right (str (at r 1)))))))
+
+  ;; Print the value of f under its label. Returns 0 when it is the wanted one, else 1 after naming both values.
+  (def check ((name str) (want str) (f (fn () str))) -> i64 (!io !try)
+    (let* ((got (value-of f)) (ok (equal got want)))
+      (print (if ok (cat name " = " got) (cat "WRONG " name ": got " got " but expected " want)))
+      (if ok 0 1)))
+
+  ;; Number of wrong values of several checks.
+  (def total ((xs (list i64))) -> i64 (if (null xs) 0 (fx+ (car xs) (total (cdr xs)))))
+
+  ;; Exit code for the number of wrong values. Only a program without any prints the line that the harness requires.
+  (def finish ((wrong i64)) -> i64 !io
+    (if (fx= wrong 0) (progn (print "complete") 0) (progn (print (cat (str wrong) " wrong values")) 1))))
