@@ -94,6 +94,7 @@
           "AMPK_METAL_POLICY_STRICT_ONLY 1 AMPK_FILE_LIMIT_WASM32 4294967296 AMPK_WASM_MAX_READS 128"
           "AMPK_WASM_STAGE_BYTES 8388608 AMPK_WASM_MAX_REQ_BYTES 67108864 AMPK_WASM_STAGE_STRUCT 1"
           "AMPK_WASM_STAGE_GAP 2 AMPK_WASM_STAGE_OPTIONAL 3 AMPK_WASM_STAGE_WEIGHTS 4"
+          "AMPK_STACK_TOUCH_BYTES 16384 AMPK_FA_STACK_BOUND 12288"
           ;; The text operators of ampk_ops_text_s.als.
           "AMPK_M_ROPE_MODE 80 AMPK_ROPE_NORMAL 1 AMPK_ROWS_N 1 AMPK_OPF_QUANT_A8_256 2 AMPK_OPF_FUSED_ROPE 8 AMPK_LAYOUT_GGUF 0"
           "AMPK_LAYOUT_I4 1 AMPK_LAYOUT_I8 2 AMPK_LAYOUT_SPLIT 3 AMPK_OP_RMSNORM 2 AMPK_OP_HEAD_RMSNORM 4"
@@ -132,6 +133,13 @@
                      "kv_base_off 56 8 kv_side_stride 64 8 kv_head_stride 72 8 in0_stride 80 4 in1_stride 84 4 "
                      "out_stride 88 4 op 92 4 flags 96 4 n_rows 100 4 pos 104 4 dim0 108 4 dim1 112 4 dim2 116 4 "
                      "dt 120 4 layout 124 4 kv_row_bytes 128 4 f0 132 4"))))
+
+  ;; The geometry that ampk_run.c passes to the full attention leaf: AmpkFullAttn in ampk_ops_full_attn_s.als, whose four
+  ;; stride fields are an array here. It holds only int64_t, so every target has the same layout.
+  (def- attn-structs () -> (list (pair str str))
+    (list (cons "fa_geom"
+                (cat "72 stride 0 32 stride[0] 0 8 stride[1] 8 8 stride[2] 16 8 stride[3] 24 8 rows 32 8 heads 40 8 "
+                     "kv_heads 48 8 head_dim 56 8 t_src 64 8"))))
 
   ;; Runtime layouts of the 64-bit hosts.
   (def- lp64-structs () -> (list (pair str str))
@@ -370,7 +378,7 @@
       (if (equal (probe-order p) "ampk_numerics.h") status
         (let* ((consts (const-rows (s/split-ws (string-join (append (format-consts) (append (metal-consts) (runtime-consts))) " "))
                                    (append (wire-rows) (append (type-rows) (append (adapter-rows) (append (fn-rows (probe-lang p)) (append (bound-rows) status)))))))
-               (common (struct-rows (fixed-structs)
+               (common (struct-rows (append (if (equal (probe-lang p) "c") (attn-structs) nil) (fixed-structs))
                                     (tier-rows (s/split-ws (tier-slots)) 0 (if wasm 4 8)
                                                (cons (PointerBits (if wasm 32 64)) (cons (Size "uintptr_t" (if wasm 4 8)) consts)))))
                (wide (if wasm (struct-rows (ilp32-structs) common)
@@ -422,13 +430,19 @@
   (def- includes ((hs (list str))) -> (list str)
     (if (null hs) nil (cons (cat "#include <" (car hs) ">\n") (includes (cdr hs)))))
 
-  ;; The headers of a probe after the C library's. C++ gives them C linkage, as the Metal bridges do.
+  ;; Include the runtime header directly in C++ and verify the leaf declaration has C linkage. fa_geom is private to
+  ;; ampk_run.c, which is C only, so the C probes include that file as well.
   (def- headers ((p Probe)) -> (list str)
-    (let ((hs (includes (if (equal (probe-order p) "ampk_numerics.h") (list "ampk_numerics.h")
-                          (append (list "ampk.h" "ampk_internal.h" "ampk_plan.h" "ampk_kernels.h" "ampk_numerics.h" "ampk_math.h"
-                                        "ampk_fenv.h" "ampk_metal.h" "ampk_metal_abi.h" "ampk_rt_internal.h")
-                                  (if (equal (probe-lang p) "c++") nil (list "ampk_meta_tail.h")))))))
-      (if (equal (probe-lang p) "c++") (append (cons "extern \"C\" {\n" hs) (list "}\n")) hs)))
+    (if (equal (probe-order p) "ampk_numerics.h")
+      (includes (list "ampk_numerics.h"))
+      (let ((hs (includes (list "ampk.h" "ampk_internal.h" "ampk_plan.h" "ampk_kernels.h" "ampk_numerics.h"
+                                "ampk_math.h" "ampk_fenv.h" "ampk_metal.h" "ampk_metal_abi.h")))
+            (rt (includes (list "ampk_rt_internal.h"))))
+        (if (equal (probe-lang p) "c++")
+          (append (cons "extern \"C\" {\n" hs) (list "}\n") rt
+                  (list "extern \"C\" int64_t ampk_full_attn_rows(AMPK_RO, AMPK_RO, AMPK_RO, AMPK_RW, AMPK_RO, AMPK_RW, AMPK_RW, int64_t, int64_t, float);\n"))
+          (append hs rt (includes (list "ampk_meta_tail.h"))
+                  (list "#define AMPK_SPEECH_STRONG 1\n#include \"ampk_run.c\"\n"))))))
 
   ;; The source text of a probe.
   (def probe-text ((p Probe) (negate bool)) -> str

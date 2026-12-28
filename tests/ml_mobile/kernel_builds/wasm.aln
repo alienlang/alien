@@ -1,10 +1,9 @@
 ;;; Wasm kernel compilation, opcode checks and dispatch audits.
 (module kernel_builds.wasm
-  (export wasm-objs-tag wasm-speech-objs run-wasm wasm-kernel-exports wasm-simd-exports wasm-relaxed-exports wasm-text-exports wasm-speech-exports wasm-vision-exports wasm-exports)
+  (export wasm-objs-tag wasm-run-obj run-wasm wasm-kernel-exports wasm-simd-exports wasm-relaxed-exports wasm-text-exports wasm-speech-exports wasm-vision-exports wasm-exports)
 
   (import devtools.mlm_wasm_build :as mwb)
   (import sh :as sh)
-  (import harness.mlm_a64_audit :as a64)
   (import str :as s)
   (import mlm_c_probes :as cp)
   (import mlm_test_common :as tc)
@@ -16,14 +15,8 @@
     (if (null us) nil (cons (cat dir (cat "/w" (cat tag (cat "-" (cat (sh/basename (car (car us))) ".o")))))
         (wasm-objs-tag (cdr us) dir tag))))
 
-  ;; Keep separate bridge objects so text and vision still link the weak speech stubs.
-  (def- speech-run-path ((dir str) (tag str)) -> str
-    (cat dir "/w" tag "-speech-run.o"))
-
-  (def wasm-speech-objs ((objs (list str)) (dir str) (tag str)) -> (list str)
-    (cond ((null objs) nil)
-          ((s/ends-with (car objs) "-ampk_run.c.o") (cons (speech-run-path dir tag) (cdr objs)))
-          (t (cons (car objs) (wasm-speech-objs (cdr objs) dir tag)))))
+  ;; The wasm32 object of a standalone profile's ampk_run.c for one tier (tag "s" SIMD128, "r" Relaxed-SIMD).
+  (def wasm-run-obj ((dir str) (tag str) (prof str)) -> str (cat dir "/w" tag "-" prof "-ampk_run.c.o"))
 
   ;; One wasm32 object path per unit (scalar prototype).
   (def- wasm-objs ((us (list (pair str str))) (dir str)) -> (list str) (wasm-objs-tag us dir ""))
@@ -42,14 +35,17 @@
                      ((and relaxed (s/contains src "ampk_cpu"))
                       (append extra (list "-DAMPK_WASM_RELAXED_BUILD")))
                      (t extra)))
-             (c (sh/exec-cmd (cons cl (append flags cold uext (a64/run-defines src) (list src "-o" (car objs)))) "")))
+             (c (sh/exec-cmd (cons cl (append flags cold uext (tc/run-defs src "full") (list src "-o" (car objs)))) "")))
         (if (fx= (at c 0) 0) (wasm-compile-var cl flags extra relaxed (cdr us) (cdr objs)) c))))
 
-  ;; Build the full-profile variant with the same tier and cold flags as the plain bridge.
-  (def- compile-speech-run ((cl str) (flags (list str)) (extra (list str)) (dir str) (tag str))
-    -> (vec any) (!io !fs-ro !exec)
-    (wasm-compile-var cl flags (cons "-DAMPK_SPEECH_STRONG=1" extra) nil
-                      (list (cons "ext/ml_mobile/ampk_run.c" "")) (list (speech-run-path dir tag))))
+  ;; Compile ampk_run.c for each standalone (tag . profile), as wasm-compile-var does for the full profile.
+  (def- wasm-run-objs ((cl str) (flags (list str)) (dir str) (jobs (list (pair str str)))) -> (vec any) (!io !fs-ro !exec)
+    (if (null jobs)
+      (vec 0 "" "")
+      (let* ((src "ext/ml_mobile/ampk_run.c") (prof (cdr (car jobs)))
+             (c (sh/exec-cmd (cons cl (append flags (mk-flags "" "MLM_COLD_FLAGS") (list "-msimd128") (tc/run-defs src prof)
+                                              (list src "-o" (wasm-run-obj dir (car (car jobs)) prof)))) "")))
+        (if (fx= (at c 0) 0) (wasm-run-objs cl flags dir (cdr jobs)) c))))
 
   ;; Only the relaxed tier can use 0x113. Even there every other relaxed instruction is forbidden.
   (def- wasm-tier-ok-p ((r (vec i64)) (simd bool) (relaxed bool)) -> bool
@@ -232,16 +228,16 @@
                (c0 (wasm-compile-var cl flags nil nil (units) objs))
                (c1 (if (fx= (at c0 0) 0) (wasm-compile-var cl flags (list "-msimd128") nil (units) sobjs) c0))
                (c2 (if (fx= (at c1 0) 0) (wasm-compile-var cl flags (list "-msimd128") t (units) robjs) c1))
-               (c3 (if (fx= (at c2 0) 0) (compile-speech-run cl flags nil dir "") c2))
-               (c4 (if (fx= (at c3 0) 0) (compile-speech-run cl flags (list "-msimd128") dir "s") c3))
-               (c5 (if (fx= (at c4 0) 0) (compile-speech-run cl flags (list "-msimd128") dir "r") c4)))
-          (if (not (fx= (at c5 0) 0))
-            (progn (print-err (cat "[FAIL] wasm32 compile: " (at c5 2))) 1)
+               (jobs (list (cons "s" "text") (cons "s" "speech") (cons "s" "vision")
+                           (cons "r" "text") (cons "r" "speech") (cons "r" "vision")))
+               (c3 (if (fx= (at c2 0) 0) (wasm-run-objs cl flags dir jobs) c2)))
+          (if (not (fx= (at c3 0) 0))
+            (progn (print-err (cat "[FAIL] wasm32 compile: " (at c3 2))) 1)
             (progn (print "[PASS] wasm32 freestanding compile of every unit (scalar, SIMD128, Relaxed-SIMD)")
                    (let ((simd (cons (tc/wasm-fp-obj dir) leaves)))
-                     (wasm-link-run cl dir (append leaves (wasm-speech-objs objs dir ""))
-                                    (append simd (wasm-speech-objs sobjs dir "s"))
-                                    (append simd (wasm-speech-objs robjs dir "r"))
+                     (wasm-link-run cl dir (append leaves objs)
+                                    (append simd sobjs)
+                                    (append simd robjs)
                                     region-src mem-src dispatch-src driver))))))))
 
   ;; The wasm-ld exports of the text kernels' entry points: scalar + dispatch + text ops (+ SIMD/relaxed when present).

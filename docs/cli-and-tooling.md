@@ -163,7 +163,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     `ALIEN_ML_NO_GEN_MSL=1`) compiles without `rt_metal_msl_gen.h` (empty MSL source). Toggling any of these
     flags rebuilds both binaries.
 - **`make ml-mobile-runtime`:** Builds the [on-device ML runtime](designs/ml/alien-ml-mobile-design.md)'s executor archive
-  (`build/ml_mobile/libampk.a`, the `full` profile: C11 text and speech units with the vision driver of `ampk_run.c`, sharing `ampk_ops_full_attn.c`,
+  (`build/ml_mobile/libampk.a`, the `full` profile: C11 text and speech units with the vision driver of `ampk_run.c`,
   with `-DAMPK_SPEECH_STRONG=1 -DAMPK_VISION_STRONG=1` on the cold units, plus freestanding Typed Alien-S
   `open_native_fits.o` and `open_native_proc.o` ([`ext/ml_mobile/open/ampk_open_layout_s.als`](../ext/ml_mobile/open/ampk_open_layout_s.als)),
   `ampk_open_s.o` ([`ext/ml_mobile/open/ampk_open_s.als`](../ext/ml_mobile/open/ampk_open_s.als), the native open sequence),
@@ -175,6 +175,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   [`ampk_validate_plan_s.als`](../ext/ml_mobile/ampk_validate_plan_s.als), their C entry points, the only visible symbols),
   `ampk_run_s.o` ([`ampk_run_s.als`](../ext/ml_mobile/ampk_run_s.als), model state machines),
   `ampk_scalar_s.o` ([`ampk_scalar_s.als`](../ext/ml_mobile/ampk_scalar_s.als), A8 quantization and packed dots),
+  `ampk_ops_full_attn_s.o` ([`ampk_ops_full_attn_s.als`](../ext/ml_mobile/leaves/ampk_ops_full_attn_s.als), encoder attention),
   `sample_e10_native.o` ([`ampk_sample_s.als`](../ext/ml_mobile/ampk_sample_s.als), greedy and top-k sampling),
   `ampk_ops_speech_s.o` ([`ampk_ops_speech_s.als`](../ext/ml_mobile/ampk_ops_speech_s.als), speech and VAD programs),
   `ampk_ops_vision_s.o` ([`ampk_ops_vision_s.als`](../ext/ml_mobile/ampk_ops_vision_s.als), image checks, resize and ops),

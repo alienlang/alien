@@ -1,0 +1,86 @@
+;;; Stack of the full attention callback in the build that needs the most: -O0 with ASan and UBSan.
+(module kernel_builds.attn_stack
+  (export run-attn-stack)
+
+  (import san_probe :as sp)
+  (import sh :as sh)
+  (import str :as s)
+  (import mlm_c_probes :as cp)
+  (import mlm_test_common :as tc)
+  (import kernel_builds.common :only (base-flags skip compile-alien-kobj))
+
+  ;; ASan allocates the frame that holds fa_worker's scratch at run time, so -fstack-usage calls it dynamic and leaves
+  ;; most of it out. Hence the callback runs, with the shipping leaf below it. Clang 21.1 gives
+  ;; fa_worker + ampk_full_attn_rows + fa_mix, the deepest of the leaf's functions:
+  ;;   x86-64   11,152 B: 10,400 in fa_worker and 752 in the leaf
+  ;;   AArch64  11,680 B (11,648 with 21.1.0): 11,168 in fa_worker and 512 in the leaf
+  ;; Both stay below AMPK_FA_STACK_BOUND, 12,288 B, and that leaves 4,096 of the AMPK_STACK_TOUCH_BYTES, 16,384 B.
+  (def- san-flags () -> (list str) !fs-ro
+    (append (base-flags) (tc/run-defs "ampk_run.c" "full")
+            (list "-O0" "-fsanitize=address,undefined" "-ffunction-sections" "-Wno-frame-larger-than")))
+
+  ;; The canary's ampk_run.c has 1,600 more bytes of scratch, which only the whole chain at this level takes past the
+  ;; bound. Writes it below dir and returns the include flag that puts it first.
+  (def- mutant-flag ((dir str)) -> (list str) (!fs !fs-ro)
+    (let ((m (tc/mutate-source (read-file "ext/ml_mobile/ampk_run.c") "float packed[1300]" "float packed[1700]")))
+      (if (null m) (error "attention stack canary: ampk_run.c has no packed[1300]")
+        (let ((d (cat dir "/canary")))
+          (sh/mkdir-p d)
+          (write-file (cat d "/ampk_run.c") m)
+          (list (cat "-I" d))))))
+
+  ;; The attention leaf for tgt, built as shipping builds do.
+  (def- leaf ((tgt str) (dir str)) -> str (!io !fs-ro !exec)
+    (let ((r (tc/build-e10-leaves-pfx tgt "speech" dir "attn-")))
+      (if (fx= (at (car r) 0) 0) (attn-obj (cdr r)) (error (cat "attention stack leaf " tgt ": " (at (car r) 2))))))
+
+  ;; The attention object among the leaves of a profile.
+  (def- attn-obj ((objs (list str))) -> str
+    (cond ((null objs) (error "no full attention leaf")) ((s/contains (car objs) "full_attn") (car objs))
+          (t (attn-obj (cdr objs)))))
+
+  ;; Run argv once built. The real source must pass and the canary must reach the bound.
+  (def- report ((label str) (canary bool) (c (vec any)) (argv (list str))) -> i64 (!io !exec)
+    (let* ((r (if (fx= (at c 0) 0) (sh/exec-cmd argv "") c)) (out (s/trim (cat (at r 1) (at r 2))))
+           (want (if canary "[FAIL] attention stack: 1" "[PASS] attention stack: ")))
+      (if (and (fx= (at c 0) 0) (fx= (at r 0) (if canary 1 0)) (s/starts-with out want))
+        (progn (print (cat "[PASS] full attention stack " label (if canary " canary: 1,600 more bytes fail" (cat ": " out)))) 0)
+        (progn (print-err (cat "[FAIL] full attention stack " label (if canary " canary" "") " (rc=" (str (at r 0)) "): " out)) 1))))
+
+  ;; Build and run on this host with the real sanitizer runtimes.
+  (def- run-host ((cc str) (tgt str) (dir str) (src str) (obj str) (canary bool)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((bin (cat dir "/attn-stack-host" (if canary "-canary" "")))
+           (c (sh/exec-cmd (cons cc (append (if canary (mutant-flag dir) nil) (san-flags) (tc/host-isa nil)
+                                            (list src obj (leaf tgt dir) "-Wl,--gc-sections" "-lm" "-o" bin) (tc/host-link-libs))) "")))
+      (report (cat tgt " -O0 ASan+UBSan") canary c (list bin))))
+
+  ;; Build without a libc or a sanitizer runtime and run under qemu-aarch64. Linux AArch64 puts the shadow at 1 << 36.
+  (def- run-a64 ((cl str) (lld str) (qemu str) (dir str) (src str) (obj str) (libc (list str)) (canary bool)) -> i64
+    (!io !fs !fs-ro !exec)
+    (let* ((bin (cat dir "/attn-stack-a64" (if canary "-canary" ""))) (o (cat bin ".o")) (triple "--target=aarch64-linux-gnu")
+           (c (sh/exec-cmd (cons cl (append (if canary (mutant-flag dir) nil) (san-flags)
+                (list triple "-march=armv8-a" "-ffreestanding" "-nostdlibinc" "-fno-stack-protector"
+                      "-DAMPK_TEST_ASAN_SHADOW=0x1000000000u" "-c" src "-o" o))) ""))
+           (l (if (fx= (at c 0) 0)
+                (sh/exec-cmd (append (list cl triple "-nostdlib" "-static" (cat "--ld-path=" lld) "-Wl,--gc-sections" o obj
+                                           (leaf "aarch64-none" dir)) libc (list "-o" bin)) "") c)))
+      (report "aarch64 -O0 ASan+UBSan" canary l (list qemu "-cpu" "max" bin))))
+
+  ;; Measure on a Linux host and on AArch64, each with its canary. stack-src is the harness, and mem-src and io-src stand in
+  ;; for the libc. Returns failures and skip marks.
+  (def run-attn-stack ((dir0 str) (stack-src str) (mem-src str) (io-src str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((dir (cat dir0 "/attn-stack")) (_ (sh/mkdir-p dir)) (src (cp/probe "attn" dir)) (tgt (tc/host-alien-target))
+           (san (sp/probe-sanitizer-cc 'asan-ubsan nil)) (cl (sh/sys-which "clang")) (lld (tc/find-lld)) (qemu (sh/find-qemu-aarch64)))
+      (fx+
+        (cond
+          ((not (s/ends-with tgt "-linux")) (skip "full attention stack host: measured on Linux only"))
+          ((not (eq (car san) 'ok)) (skip (cat "full attention stack host: " (str (cdr san)))))
+          (t (let* ((obj (cat dir "/host.o")) (a (compile-alien-kobj tgt stack-src obj)))
+               (if (not (fx= (at a 0) 0)) (report tgt nil a nil)
+                 (fx+ (run-host (cdr san) tgt dir src obj nil) (run-host (cdr san) tgt dir src obj t))))))
+        (cond
+          ((or (null cl) (null lld) (null qemu)) (skip "full attention stack AArch64: clang, ld.lld or qemu-aarch64 not found"))
+          (t (let* ((obj (cat dir "/a64.o")) (a (compile-alien-kobj "aarch64-linux" stack-src obj)))
+               (if (not (fx= (at a 0) 0)) (report "aarch64" nil a nil)
+                 (let ((libc (tc/nolibc-objs mem-src io-src dir)))
+                   (fx+ (run-a64 cl lld qemu dir src obj libc nil) (run-a64 cl lld qemu dir src obj libc t)))))))))))

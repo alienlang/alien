@@ -52,13 +52,8 @@
     (cons "sampler-tok-decode"
           (list (list "ext/ml_mobile/ampk_tok.c" "-Oz" "-march=armv8-a")))))
 
-;; Freestanding AArch64 shared full-mode attention (linked into the speech, vision and full profiles, never text).
-(def- a64-attn-units () -> (list (list str))
-  (list (list "ext/ml_mobile/ampk_ops_full_attn.c" "-O2" "-march=armv8-a")))
-
-
 ;; Freestanding wasm32 browser/WASI component specs (Section 7.11: SIMD128 & Relaxed-SIMD modules + WASI glue).
-;; SIMD kernel tiers use -Os; fenv and full-attn stay -O2; all other Wasm32 units (scalar, ops, validators, speech,
+;; SIMD kernel tiers use -Os; fenv stays -O2; all other Wasm32 units (scalar, ops, validators, speech,
 ;; vision) use -Oz.
 (def- wasm-components () -> (list (pair str (list (pair str str))))
   (list
@@ -73,11 +68,6 @@
                 (cons "ext/ml_mobile/ampk_fenv.c" "-O2")))
     (cons "sampler-tok-decode"
           (list (cons "ext/ml_mobile/ampk_tok.c" "-Oz")))))
-
-;; Freestanding wasm32 shared full-mode attention (linked into the speech, vision and full profiles, never text).
-(def- wasm-attn-units () -> (list (pair str str))
-  (list (cons "ext/ml_mobile/ampk_ops_full_attn.c" "-O2")))
-
 
 ;; Exported entry points for shipping browser/WASI WebAssembly text modules (Sections 7.9 and 7.11).
 (def- wasm-exports () -> (list str)
@@ -139,10 +129,10 @@
         (compile-native-units cl platform prefix sdk (cdr us) metal speech vision dir (fx+ idx 1) (cons obj acc))
         (progn (print-err (cat "[FAIL] size_report " platform " compile " src ": " (at r 2))) nil)))))
 
-;; Compile AArch64 -fPIC objects. Vision profiles build ampk_run.c with its image driver.
-(def- compile-a64-units ((cl str) (us (list (list str))) (vision bool) (dir str) (idx i64) (acc (list str)))
+;; Compile AArch64 -fPIC objects of a profile with speech, vision, both or neither.
+(def- compile-a64-units ((cl str) (us (list (list str))) (speech bool) (vision bool) (dir str) (idx i64) (acc (list str)))
   -> (list str) (!io !fs-ro !exec)
-  (compile-native-units cl "a64" "a64" nil us nil nil vision dir idx acc))
+  (compile-native-units cl "a64" "a64" nil us nil speech vision dir idx acc))
 
 ;; Match the AArch64 GNU/Linux Clang driver and footprint gate: omit LLD's redundant SysV hash table.
 (def- link-a64-so ((lld str) (objs (list str)) (out str)) -> i64 (!io !fs-ro !exec)
@@ -170,15 +160,19 @@
          (r (sh/exec-cmd (if (equal minos "") args (append args (list "--minos" minos))) "")))
     (if (fx= (at r 0) 0) out (error (cat name " " target ": " (at r 1) (at r 2))))))
 
-;; Standalone component links can carry shared dependencies. Their sizes do not add up.
+;; Standalone component links repeat the tokenizer and full attention leaves. Their sizes do not add up. The speech and
+;; vision components leave out what they share in ampk_run.c, which report-encoder-share measures.
 (def- component-label ((name str)) -> str
   (cond
     ((equal name "core-validators-state") (cat name " (standalone, overlaps sampler-tok-decode: tokenizer leaf)"))
     ((equal name "sampler-tok-decode") (cat name " (standalone, overlaps core-validators-state: tokenizer leaf)"))
-    ((equal name "full-attn") (cat name " (includes shared encoder kernels and math leaf)"))
-    ((or (equal name "speech-ops-whisper") (equal name "vision-ops"))
-     (cat name " (includes full-attn and shared encoder kernels)"))
+    ((equal name "speech-ops-whisper") (cat name " (standalone, overlaps vision-ops: full attention leaf" (encoder-share-note)))
+    ((equal name "vision-ops") (cat name " (standalone, overlaps speech-ops-whisper: full attention leaf" (encoder-share-note)))
     (t name)))
+
+;; What the speech and vision component lines say about the code they share outside the attention leaf.
+(def- encoder-share-note () -> str
+  "; excludes the shared encoder kernels and full attention pool adapter in ampk_run.c)")
 
 ;; Attribute each object to its owning component in isolation, not just the final image.
 (def- component-leaves ((name str) (core (list str)) (piece str) (wt (list str))) -> (list str)
@@ -193,8 +187,8 @@
   -> i64 (!io !fs-ro !exec)
   (if (null cs)
     0
-    (let* ((c (car cs)) (objs (compile-a64-units cl (cdr c) nil dir idx nil))
-           ;; The vision component has no C unit, so only a failed compile leaves objs empty for the others.
+    (let* ((c (car cs)) (objs (compile-a64-units cl (cdr c) nil nil dir idx nil))
+           ;; Both encoder components are leaves, so an empty object list only fails a component with C units.
            (link-objs (if (and (null objs) (pairp (cdr c))) nil
                         (append (component-leaves (car c) core-leaves piece wt) objs (e10-comp-objs e10 (car c)))))
            (sz (if (null link-objs) -1 (link-a64-so lld link-objs (cat dir "/a64_" (car c) ".so")))))
@@ -239,14 +233,20 @@
                                 (list "--optimize-size"))
                                (t nil))) "")))
 
-;; Build the same scalar and sampler units as the runtime archive.
+;; Full attention is built for speed within a fixed frame size, and every other leaf for size.
+(def- e10-opt-flags ((src str)) -> (list str)
+  (if (s/ends-with src "/ampk_ops_full_attn_s.als")
+    (list "-O2" "--allow-bounded-recursion" "--max-stack-bytes" "768") (list "-Os")))
+
+;; Build the same scalar, sampler and attention units as the runtime archive.
 (def- build-e10-leaf-obj ((src str) (qdef str) (tgt str) (out str)) -> (vec any) (!io !fs-ro !exec)
   (let* ((minos (cond ((equal tgt "aarch64-apple-ios") (list "--minos" "15.0"))
                       ((equal tgt "aarch64-apple-darwin") (list "--minos" "14.0")) (t nil)))
          (args (if (equal src "ext/ml_mobile/ampk_scalar_s.als")
                  (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_scalar.aln" tgt out)
-                 (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--target" tgt "--hidden" "-Os"
+                 (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--target" tgt "--hidden"
                                "--verify-ir" "--file" src "--out-obj" out)
+                         (e10-opt-flags src)
                          (if (equal qdef "") nil (list "--quoted-def" qdef))))))
     (if (and (equal src "ext/ml_mobile/ampk_ops_vision_s.als") (not (equal tgt "wasm32-none")))
       (let ((ios (equal tgt "aarch64-apple-ios")))
@@ -254,8 +254,7 @@
                            (if ios "ios" "macos") (if ios "15.0" "14.0") out))
       (sh/exec-cmd (append args minos) ""))))
 
-;; All profiles use scalar, math and sample; vision/full include vision, speech/full include speech. An .als file has no
-;; quoted definition to name.
+;; Encoder profiles add full attention and their own operator leaves to the text profile.
 (def- e10-shipping-specs () -> (list (list str))
   (list (list "ext/ml_mobile/ampk_scalar_s.als" "" "scalar")
         (list "ext/ml_mobile/ampk_math_e10_s.als" "" "math")
@@ -263,7 +262,8 @@
         (list "ext/ml_mobile/ampk_ops_vision_s.als" "" "vision")
         (list "ext/ml_mobile/ampk_ops_speech_s.als" "" "speech")
         (list "ext/ml_mobile/runtime/ampk_cpu_tiers_s.als" "xa-mlm-cpu-tiers-src" "cpu-tiers")
-        (list "ext/ml_mobile/text/ampk_ops_text_s.als" "" "ops_text")))
+        (list "ext/ml_mobile/text/ampk_ops_text_s.als" "" "ops_text")
+        (list "ext/ml_mobile/leaves/ampk_ops_full_attn_s.als" "" "full_attn")))
 
 
 ;; Compile the shipping leaves once per target and propagate the first error.
@@ -282,8 +282,8 @@
 (def- e10-prof-objs ((e10 (list str)) (prof str)) -> (list str)
   (cond
     ((equal prof "text") (list (nth 0 e10) (nth 5 e10) (nth 1 e10) (nth 2 e10) (nth 6 e10)))
-    ((equal prof "vision") (list (nth 0 e10) (nth 5 e10) (nth 1 e10) (nth 2 e10) (nth 3 e10) (nth 6 e10)))
-    ((equal prof "speech") (list (nth 0 e10) (nth 5 e10) (nth 1 e10) (nth 2 e10) (nth 4 e10) (nth 6 e10)))
+    ((equal prof "vision") (list (nth 0 e10) (nth 5 e10) (nth 1 e10) (nth 2 e10) (nth 3 e10) (nth 6 e10) (nth 7 e10)))
+    ((equal prof "speech") (list (nth 0 e10) (nth 5 e10) (nth 1 e10) (nth 2 e10) (nth 4 e10) (nth 6 e10) (nth 7 e10)))
     (t e10)))
 
 ;; Select component-specific Wave E10 leaf object(s) matching component name.
@@ -291,10 +291,9 @@
   (cond
     ((equal name "text-kernels") (list (nth 0 e10) (nth 5 e10)))
     ((equal name "attn-norms-ops") (list (nth 1 e10) (nth 6 e10)))
-    ((equal name "full-attn") (list (nth 1 e10)))
-    ((equal name "speech-ops-whisper") (list (nth 1 e10) (nth 4 e10)))
+    ((equal name "speech-ops-whisper") (list (nth 4 e10) (nth 7 e10)))
     ((equal name "sampler-tok-decode") (list (nth 2 e10)))
-    ((equal name "vision-ops") (list (nth 1 e10) (nth 3 e10)))
+    ((equal name "vision-ops") (list (nth 1 e10) (nth 3 e10) (nth 7 e10)))
     (t nil)))
 
 ;; Build the native pool including its verified host import.
@@ -385,7 +384,35 @@
               (progn (print (cat "[INFO] hosted open+pool: " (str c) " B C and " (str a) " B AArch64 Alien-S"))
                      (cons t (fx+ (fx/ (fx* c 125) 100) a))))))))))
 
-;; Compile wasm32 freestanding objects with SIMD128 and optional relaxed-SIMD isolation.
+;; Read the symbol sizes of the two shared encoder kernels and the two functions of the attention adapter.
+(def- encoder-symbol-bytes ((lines (list str)) (names (list str)) (total i64) (seen i64)) -> i64
+  (cond
+    ((fx= seen (len names)) total)
+    ((null lines) -1)
+    (t (let ((cols (s/split-ws (car lines))))
+         (if (and (pairp cols) (member (car cols) names))
+           (let ((sz (s/parse-uint (nth 3 cols))))
+             (if (and sz (fx> sz 0))
+               (encoder-symbol-bytes (cdr lines) names (fx+ total sz) (fx+ seen 1))
+               -1))
+           (encoder-symbol-bytes (cdr lines) names total seen))))))
+
+;; Count the shared code itself because the landed vision driver and the speech bridge also change ampk_run.c's size.
+(def- report-encoder-share ((cl str) (dir str)) -> i64 (!io !fs-ro !exec)
+  (let* ((unit (list (list "ext/ml_mobile/ampk_run.c" "-Oz" "-march=armv8-a")))
+         (nm (sh/sys-which "nm"))
+         (objs (compile-a64-units cl unit nil t dir 301 nil))
+         (names (list "ampk_gemm_f32_4x4_tile" "ampk_exec_encoder_common_op" "ampk_full_attn" "fa_worker"))
+         (r (if (and nm (pairp objs))
+              (sh/exec-cmd (list nm "-S" "--format=posix" "--radix=d" "--defined-only" (car objs)) "")
+              (vec 1 "" "missing nm or ampk_run.c object")))
+         (bytes (if (fx= (at r 0) 0) (encoder-symbol-bytes (s/split-lines (at r 1)) names 0 0) -1)))
+    (if (fx> bytes 0)
+      (progn (print (cat "[INFO] component linux-aarch64 encoder-share (shared encoder kernels and full attention pool adapter"
+                         " in ampk_run.c): " (str bytes) " bytes (function symbols)")) 0)
+      (progn (print-err (cat "[FAIL] size_report a64 component encoder-share: " (at r 2))) 1))))
+
+;; Compile wasm32 freestanding objects with SIMD128, optional relaxed-SIMD isolation and a profile's ampk_run.c defines.
 (def- compile-wasm-units ((cl str) (us (list (pair str str))) (relaxed bool) (speech bool) (vision bool) (dir str) (idx i64) (acc (list str)))
   -> (list str) (!io !fs-ro !exec)
   (if (null us)
@@ -502,9 +529,7 @@
               (e10-ok (fx= (at (car e10b) 0) 0))
               (e10 (cdr e10b))
               (all-comps (append (wasm-components)
-                                 (list (cons "full-attn" (wasm-attn-units))
-                                       (cons "speech-ops-whisper" (wasm-attn-units))
-                                       (cons "vision-ops" (wasm-attn-units)))))
+                                 (list (cons "speech-ops-whisper" nil) (cons "vision-ops" nil))))
               (view (build-wasm-view (validator-src dir) (validator-defs t) (cat dir "/ampk_validate_plan_s.o")))
               (piece (build-wasm-view "ext/ml_mobile/leaves/ampk_tokenize_view_s.als" "" (cat dir "/piece.wasm.o")))
               (layout (sh/exec-cmd (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "-Os"
@@ -519,14 +544,12 @@
                         (e10-ok (report-wasm-comps cl wld all-comps wt e10 dir 300))
                         (t (print-err (cat "[FAIL] size_report wasm32 E10 leaves: " (at (car e10b) 2))) 1)))
               (base-us (flatten-wasm (wasm-components)))
-              (at-us (append base-us (wasm-attn-units)))
-               (sp-us at-us)
               (rel (cons "ext/ml_mobile/ampk_tier_wasm_relaxed.c" "-Os"))
               (wasi (list (cons "ext/ml_mobile/ampk_wasi.c" "-Oz")))
               (profiles (list (make-wasmprofile "text" base-us (wasm-exports) 200)
-                              (make-wasmprofile "speech" sp-us (wasm-speech-exports) 400)
-                              (make-wasmprofile "vision" at-us (wasm-vision-exports) 500)
-                              (make-wasmprofile "full" sp-us (wasm-full-exports) 600)))
+                              (make-wasmprofile "speech" base-us (wasm-speech-exports) 400)
+                              (make-wasmprofile "vision" base-us (wasm-vision-exports) 500)
+                              (make-wasmprofile "full" base-us (wasm-full-exports) 600)))
               (szs (if (fx> fc 0) (list -1)
                      (wasm-profile-sizes cl wld dir wt e10
                        (append (wasm-target-specs profiles "simd128" rel wasi)
@@ -643,15 +666,13 @@
               (core-leaves (list (nth 0 landed) (nth 2 landed) (nth 3 landed) (nth 5 landed)))
               (e10 (cdr e10b))
               (all-comps (append (a64-components)
-                                 (list (cons "full-attn" (a64-attn-units))
-                                       (cons "speech-ops-whisper" (a64-attn-units))
-                                       (cons "vision-ops" (a64-attn-units)))))
+                                 (list (cons "speech-ops-whisper" nil) (cons "vision-ops" nil))))
               (piece (cat dir "/piece.a64.o"))
               (cp (build-fs-leaf-obj "ext/ml_mobile/leaves/ampk_tokenize_view_s.als" "" "aarch64-none"
                                      "elf64" "macos" "14.0" piece))
               (f1 (cond
                     ((not (fx= (at cp 0) 0)) (error (cat "AArch64 tokenizer piece: " (at cp 2))))
-                    (op-ok (report-a64-comps cl lld all-comps core-leaves piece wt e10 dir 0))
+                    (op-ok (fx+ (report-a64-comps cl lld all-comps core-leaves piece wt e10 dir 0) (report-encoder-share cl dir)))
                     (t 1)))
               (hm (if op-ok (measure-hosted-open-pool cl dir (nth 6 landed) (nth 1 landed)) (cons nil 0)))
               (f2 (if (car hm) 0 1))
@@ -667,12 +688,10 @@
                    (print-err (cat "[FAIL] size_report a64 fs-native build: " (at (car e10b) 2)))))
               (f-op (if (fx> op-so-sz 0) 0 1))
               (text-us (flatten-a64 (a64-components)))
-              (attn-us (append text-us (a64-attn-units)))
-              (speech-us attn-us)
-              (text-objs (compile-a64-units cl text-us nil dir 100 nil))
-              (speech-objs (compile-native-units cl "a64" "a64" nil speech-us nil t nil dir 150 nil))
-              (full-objs (compile-native-units cl "a64" "a64" nil speech-us nil t t dir 200 nil))
-              (vision-objs (compile-a64-units cl attn-us t dir 250 nil))
+              (text-objs (compile-a64-units cl text-us nil nil dir 100 nil))
+              (speech-objs (compile-a64-units cl text-us t nil dir 150 nil))
+              (full-objs (compile-a64-units cl text-us t t dir 200 nil))
+              (vision-objs (compile-a64-units cl text-us nil t dir 250 nil))
               (landed-text (if (or (null text-objs) (not op-ok)) -1
                              (link-a64-so lld (append op-objs (append (e10-prof-objs e10 "text") text-objs))
                                           (cat dir "/all_text.so"))))
@@ -694,21 +713,21 @@
          (if (and (fx= f1 0) (fx= f2 0) (fx= f-op 0) (fx> landed-text 0) (fx> landed-speech 0) (fx> landed-full
              landed-speech)
                   (fx> landed-vision landed-text) (fx< landed-vision landed-full)
-                  (fx< text-tot 200000) (fx< speech-tot 200000) (fx< vision-tot 200000) (fx< full-tot 200000))
+                  (fx< text-tot 200000) (fx< speech-tot 200000) (fx< vision-tot 200000) (fx<= full-tot 193000))
            (progn (print (bytes-concat (list "[PASS] size_report linux-aarch64: text=" (str text-tot) " B (landed=" (str
                landed-text)
                                   "), speech=" (str speech-tot) " B (landed=" (str landed-speech) "), vision=" (str
                                       vision-tot)
                                              " B (landed=" (str landed-vision) "), full=" (str full-tot)
                                   " B (landed=" (str landed-full) ", vision ops=" (str (fx- landed-full landed-speech))
-                                             " B; < 200000 incl. hosted+glue reserve)")))
+                                             " B; <= 193000 incl. hosted+glue reserve)")))
                   (cons 0 sk-sz))
            (progn (print-err (bytes-concat (list "[FAIL] size_report linux-aarch64: text=" (str text-tot) " speech="
                (str speech-tot)
                                                  " vision=" (str vision-tot) " full=" (str full-tot))))
                   (cons 1 sk-sz)))))))
 
-;; All C11 runtime source files linked into Apple & Android text profile (zero speech bloat;
+;; All C11 runtime source files linked into Apple & Android text and speech profiles (speech differs by its leaves and define;
 ;; hot SIMD/ops/fenv units compile -O2 while cold open/plan/validate/tok/pool/scalar units use -Oz).
 (def- shipping-c-units () -> (list (list str))
   (list (list "ext/ml_mobile/ampk_tier_neon.c" "-O2" "-march=armv8-a")
@@ -721,15 +740,6 @@
         (list "ext/ml_mobile/ampk_open.c" "-Oz" "-march=armv8-a")
         (list "ext/ml_mobile/ampk_pool.c" "-Oz" "-march=armv8-a")
         (list "ext/ml_mobile/ampk_tok.c" "-Oz" "-march=armv8-a")))
-
-;; All C11 runtime source files linked into Apple & Android speech profiles.
-(def- shipping-speech-c-units () -> (list (list str))
-  (append (shipping-c-units) (a64-attn-units)))
-
-;; All C11 runtime source files linked into Apple & Android standalone vision profiles (zero speech bytes).
-;; Full profiles use the speech list. The vision flag adds the image driver to ampk_run.c in both.
-(def- shipping-vision-c-units () -> (list (list str))
-  (append (shipping-c-units) (a64-attn-units)))
 
 ;; Parse Apple `size -m` output: sum all `Total` or `Section ...: <bytes>` values; returns bytes or -1.
 (def- parse-apple-size-m ((lines (list str)) (acc i64) (seen i64)) -> i64
@@ -952,9 +962,9 @@
 (def- gate-apple-target ((cl str) (sz-bin str) (ot-bin str) (st-bin str) (ar-bin str)
                          (tag str) (sdk-flags (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((t-objs (compile-apple-units cl sdk-flags (shipping-c-units) t nil nil dir (cat tag "t") 0 nil))
-         (s-objs (compile-apple-units cl sdk-flags (shipping-speech-c-units) nil t nil dir (cat tag "s") 0 nil))
-         (f-objs (compile-apple-units cl sdk-flags (shipping-speech-c-units) t t t dir (cat tag "f") 0 nil))
-         (v-objs (compile-apple-units cl sdk-flags (shipping-vision-c-units) nil nil t dir (cat tag "v") 0 nil))
+         (s-objs (compile-apple-units cl sdk-flags (shipping-c-units) nil t nil dir (cat tag "s") 0 nil))
+         (f-objs (compile-apple-units cl sdk-flags (shipping-c-units) t t t dir (cat tag "f") 0 nil))
+         (v-objs (compile-apple-units cl sdk-flags (shipping-c-units) nil nil t dir (cat tag "v") 0 nil))
          (ap-obj (cat dir (cat "/ampk_apple_" (cat tag ".o"))))
          (mtl-obj (cat dir (cat "/ampk_metal_" (cat tag ".o"))))
          (op-plat (if (equal tag "ios") "ios" "macos"))
@@ -1153,9 +1163,9 @@
                 " aarch64-linux-android35-clang, llvm-strip and llvm-readelf not set"))
        (cons 0 1))
       (t (let* ((t-objs (compile-android-units acc-cc (shipping-c-units) nil nil dir 0 nil))
-                (s-objs (compile-android-units acc-cc (shipping-speech-c-units) t nil dir 40 nil))
-                (f-objs (compile-android-units acc-cc (shipping-speech-c-units) t t dir 80 nil))
-                (v-objs (compile-android-units acc-cc (shipping-vision-c-units) nil t dir 120 nil))
+                (s-objs (compile-android-units acc-cc (shipping-c-units) t nil dir 40 nil))
+                (f-objs (compile-android-units acc-cc (shipping-c-units) t t dir 80 nil))
+                (v-objs (compile-android-units acc-cc (shipping-c-units) nil t dir 120 nil))
                 (fsb (build-fs-native-objs "elf64" "macos" "14.0" dir "android" t))
                 ;; All Android shared profiles need the JNI leaves, but no runtime archive does.
                 (jni-native (cat dir "/jni_native.o"))

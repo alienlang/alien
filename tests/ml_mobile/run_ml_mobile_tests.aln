@@ -40,7 +40,7 @@
            (list "hostile caller environment") (list "aarch64") (list "wasm32") (list "libampk.a") (list "bit-exact kernels:")))
     ((equal id "builds")
      (list (list "unit lists") (list "shipped-object audit") (list "isa audit") (list "x86-64 fma audit") (list "wasm32")
-           (list "footprint") (list "fp environment") (list "dispatch") (list "guard") (list "decoded")
+           (list "footprint") (list "full attention stack") (list "fp environment") (list "dispatch") (list "guard") (list "decoded")
            (list "whisper + tokenizer") (list "kernel builds:")))
     ((equal id "format")
      (list (list "format expectations") (list "format constants") (list "format golden package") (list "format packer:")

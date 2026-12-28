@@ -13,6 +13,7 @@
           wasm-ld-no-stack-first-flags wasm-compile-objs wasm-replay wasm-relaxed-p
           build-open-native-pair build-fs-core-pair fs-core-objs build-e10-leaves build-e10-leaves-pfx
           e10-prof-objs e10-shipping-objs e10-member-names fs-member-names fp-link-a64 fp-link-wasm archive-symbols-ok
+          run-defs with-run-obj
           metal-objs build-metal-native-obj build-metal-e3-obj open-native-objs
           audit-freestanding-targets obj-symtab-hidden-ok-p disasm-audit-ok-p find-llvm-bin view-obj
           validators-obj compile-validators ship-validators validator-parts validator-defs layout-obj build-whisper
@@ -138,6 +139,12 @@
   (def fp-link-a64 ((lld str) (out str) (fsc (list str)) (e10 (list str)) (prof str) (objs (list str)))
     -> (vec any) (!io !fs-ro !exec)
     (native/fp-link-a64 lld out fsc e10 prof objs))
+
+  (def run-defs ((path str) (prof str)) -> (list str)
+    (native/run-defs path prof))
+
+  (def with-run-obj ((objs (list str)) (obj str)) -> (list str)
+    (native/with-run-obj objs obj))
 
   (def fp-link-wasm ((wbase (list str)) (exps (list str)) (out str) (objs (list str))
                      (e10 (list str)) (prof str)) -> (vec any) (!io !fs-ro !exec)

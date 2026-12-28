@@ -671,7 +671,7 @@
 (def- hosted-c-srcs () -> (list str)
   (list "ext/ml_mobile/ampk_tier_neon.c"
       "ext/ml_mobile/ampk_cpu.c"
-        "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_full_attn.c"
+        "ext/ml_mobile/ampk_ops_text.c"
             "ext/ml_mobile/ampk_run.c"
         "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c"))
 
@@ -1144,7 +1144,7 @@
                        c2))
                 (srcs (list "ext/ml_mobile/ampk_tier_neon.c"
                             "ext/ml_mobile/ampk_cpu.c"
-                            "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_full_attn.c"
+                            "ext/ml_mobile/ampk_ops_text.c"
                             "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c"
                             (cp/probe "meta" dir)))
                 (e10r (if (fx= (at c2b 0) 0)
@@ -1223,7 +1223,7 @@
         (cat out (cat ": " (at l 2))))) -1))))
 
 ;; Compile the wasm objects (wasm-objs results): text units, the three ampk_run.c builds (text, full, standalone
-;; vision), full attention, speech + Whisper, the relaxed tier and the WASI glue; nil when one fails.
+;; vision), the relaxed tier and the WASI glue; nil when one fails.
 (def- wasm-obj-sets ((cl str) (dir str)) -> (? (list (list str))) (!io !fs-ro !exec)
   (let ((rs (list (wasm-objs cl (wasm-text-units nil) dir "wt_" nil)
                   (wasm-objs cl (cons (cons "ext/ml_mobile/ampk_tier_wasm_relaxed.c" (list "-Os" "-mrelaxed-simd"))
@@ -1232,7 +1232,6 @@
                       "-DAMPK_VISION_STRONG=1"))) dir "wf_" nil)
                   (wasm-objs cl (list (cons "ext/ml_mobile/ampk_run.c" (list "-Oz" "-DAMPK_VISION_STRONG=1"))) dir "wv_"
                       nil)
-                  (wasm-objs cl (list (cons "ext/ml_mobile/ampk_ops_full_attn.c" (list "-O2"))) dir "wf_" nil)
                   (wasm-objs cl (list (cons "ext/ml_mobile/ampk_wasi.c" (list "-Oz" "-DAMPK_WASI"))) dir "ww_" nil))))
     (if (all-objs-p rs) (car-objs rs nil) nil)))
 
@@ -1243,12 +1242,6 @@
 ;; The object lists of wasm-objs results.
 (def- car-objs ((rs (list (pair (list str) (? (vec any))))) (acc (list (list str)))) -> (list (list str))
   (if (null rs) (reverse acc) (car-objs (cdr rs) (cons (car (car rs)) acc))))
-
-;; Replace the text ampk_run.c.o in a base object list with one built with the STRONG defines of a larger profile.
-(def- swap-run ((os (list str)) (r-o str)) -> (list str)
-  (cond ((null os) nil)
-        ((s/ends-with (car os) "ampk_run.c.o") (cons r-o (cdr os)))
-        (t (cons (car os) (swap-run (cdr os) r-o)))))
 
 ;; Check full, text and vision Wasm profiles and weak/strong pruning. We group leaves with their feature objects;
 ;; size_report.aln appends the FP/SIMD leaves last, so these builds need not have identical hashes.
@@ -1265,14 +1258,14 @@
              (e-t (tc/e10-prof-objs e10 "text"))
              (bo (append leaves (append (at-l os 0) e-t))) (ro (append leaves (append (at-l os 1) e-t)))
              (run-f (car (at-l os 2))) (run-v (car (at-l os 3)))
-             (ao (at-l os 4))
+             (ao (list (nth 7 e10)))
              (so (list (tc/wt-obj "whisper" "wasm32-none" dir) (nth 4 e10)))
-             (vo (list (nth 3 e10))) (wo (at-l os 5))
-             (bo-f (swap-run bo run-f)) (bo-v (swap-run bo run-v))
+             (vo (list (nth 3 e10))) (wo (at-l os 4))
+             (bo-f (tc/with-run-obj bo run-f)) (bo-v (tc/with-run-obj bo run-v))
              (full (append bo-f ao so vo))
-             (rel-full (append (swap-run ro run-f) ao so vo))
+             (rel-full (append (tc/with-run-obj ro run-f) ao so vo))
              (vis-s (append bo-v ao vo))
-             (vis-r (append (swap-run ro run-v) ao vo))
+             (vis-r (append (tc/with-run-obj ro run-v) ao vo))
              (wasi-ex (list "--export=ampk_wasi_open_fd" "--export=ampk_wasi_load_image_rgb8"))
              (p-s (cat dir "/ampk_full_simd128.wasm")) (p-r (cat dir "/ampk_full_relaxed.wasm"))
              (p-w (cat dir "/ampk_full_wasi.wasm")) (p-t (cat dir "/ampk_text_simd128.wasm"))

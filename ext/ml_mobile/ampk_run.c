@@ -338,6 +338,82 @@ int ampk_image_embed_rows(ampk_model *m, ampk_img_row_fn row, void *ctx, int32_t
 AMPK_WEAK int ampk_exec_image_embed(ampk_model *m, const uint8_t *rgb, size_t l, int32_t w, int32_t h, int32_t s, const float **oe, int32_t *od, ampk_err *e) { (void)m; (void)rgb; (void)l; (void)w; (void)h; (void)s; (void)oe; (void)od; return run_fail(e, RUN_NO_VISION); }
 AMPK_WEAK int ampk_image_embed_rows(ampk_model *m, ampk_img_row_fn r, void *c, int32_t w, int32_t h, const float **oe, int32_t *od, ampk_err *e) { (void)m; (void)r; (void)c; (void)w; (void)h; (void)oe; (void)od; return run_fail(e, RUN_NO_VISION); }
 #endif
+#if defined(AMPK_SPEECH_STRONG) || defined(AMPK_VISION_STRONG)
+/* Pool adapter of the Typed Alien-S attention leaf. Only profiles with an encoder build it, so text doesn't carry it. */
+typedef struct { int64_t stride[4], rows, heads, kv_heads, head_dim, t_src; } fa_geom;
+typedef struct { const ampk_model *m; uint8_t *view[4]; int64_t len[4]; fa_geom g; float scale; } fa_ctx;
+_Static_assert(sizeof(fa_geom) == 72u, "ampk_ops_full_attn_s.als geometry layout");
+_Static_assert(AMPK_FA_STACK_BOUND + 2500u <= AMPK_STACK_TOUCH_BYTES, "attention stays on touched worker stack");
+/* The stack-usage audit gives this callback its own frame ceiling. */
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wframe-larger-than"
+#endif
+RUN_COLD int fa_worker(void *p, uint32_t tid, uint32_t begin, uint32_t end) {
+    const fa_ctx *c = (const fa_ctx *)p; struct { float packed[1300], sums[1024]; } w;
+    /* Count from the caller's stack pointer, because redzones, spills and outgoing arguments lie below the scratch. */
+    if (c->m->record_sp && c->m->pool && tid > 0u) c->m->record_sp(c->m->pool, tid, (uintptr_t)__builtin_dwarf_cfa() - AMPK_FA_STACK_BOUND);
+    return (int)ampk_full_attn_rows(c->view[0], c->len[0], c->view[1], c->len[1], c->view[2], c->len[2], c->view[3], c->len[3],
+        &c->g, sizeof(c->g), w.packed, sizeof(w.packed), w.sums, sizeof(w.sums), begin, end, c->scale);
+}
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+/* Attend `rows` query rows, or the fixed query q_fixed, over the T_src rows of the key and value views. */
+AMPK_INTERNAL RUN_MINSIZE int ampk_full_attn(const ampk_model *m, uint32_t v_q, const float *q_fixed, uint32_t v_k, uint32_t v_v, uint32_t v_out, uint32_t rows, float scale) {
+    const uint32_t ids[4] = {v_q, v_k, v_v, v_out}; const uint8_t *meta = m->pi.meta;
+    fa_ctx c = {.m = m, .scale = scale, .g = {.rows = rows, .heads = ampk_le32(meta + AMPK_M_HEADS), .kv_heads = ampk_le32(meta + AMPK_M_KV_HEADS),
+        .head_dim = ampk_le32(meta + AMPK_M_HEAD_DIM), .t_src = ampk_le32(meta + AMPK_M_T_SRC)}};
+    for (uint32_t i = 0u; i < 4u; i++) {
+        int kv = i == 1u || i == 2u, fixed = !i && q_fixed;
+        c.g.stride[i] = fixed ? 0 : ampk_le32(ampk_plan_view(m, ids[i]) + AMPK_V_STRIDE);
+        c.view[i] = fixed ? (uint8_t *)(uintptr_t)q_fixed : ampk_view_buf_row(m, ids[i], 0u);
+        c.len[i] = ((kv ? c.g.t_src : c.g.rows) - 1) * c.g.stride[i] + 4 * (kv ? c.g.kv_heads : c.g.heads) * c.g.head_dim;
+    }
+    return ampk_run_par(m, ((rows + 3u) / 4u) * (uint32_t)c.g.kv_heads, fa_worker, &c);
+}
+/* Shared 4x4 weight-reusing F32 GEMM tile used by MEL_LOG, CONV1D, and PATCH_EMBED (0-ULP bit-exact). */
+AMPK_INTERNAL AMPK_COLD_OP int ampk_gemm_f32_4x4_tile(const ampk_model *m, const float *w, const float *bias, const float *const *xptrs,
+                                         float *const *outs, uint32_t mt, uint32_t o_begin, uint32_t o_end, uint32_t kdim, float mel_min) {
+    for (uint32_t o = o_begin; o < o_end; ) {
+        uint32_t nr = (mt >= 4u && o + 4u <= o_end) ? 4u : 1u;
+        const float *wptrs[4];
+        for (uint32_t ri = 0u; ri < nr; ri++) wptrs[ri] = w + (size_t)(o + ri) * kdim;
+        for (uint32_t tk = 0u; tk < mt; ) {
+            uint32_t nt = (mt - tk >= 4u) ? 4u : (mt - tk); float y16[16];
+            if (nr == 4u && nt == 4u) ampk_dot_f32_4x4(wptrs, xptrs + tk, kdim, y16);
+            else for (uint32_t ri = 0u; ri < nr; ri++)
+                if (nt == 1u) y16[ri * nt] = m->tier->dot_f32(wptrs[ri], xptrs[tk], kdim);
+                else ampk_dot_f32_mt(wptrs[ri], xptrs + tk, nt, kdim, y16 + ri * nt);
+            for (uint32_t ri = 0u; ri < nr; ri++) {
+                float bv = bias ? bias[o + ri] : 0.0f;
+                for (uint32_t j = 0u; j < nt; j++) {
+                    float acc = bias ? (y16[ri * nt + j] + bv) : y16[ri * nt + j];
+                    if (!ampk_is_finite(acc)) return AMPK_ERR_NONFINITE;
+                    if (mel_min > 0.0f) { acc = ampk_log10_f32(ampk_fmax(acc, mel_min)); if (!ampk_is_finite(acc)) return AMPK_ERR_NONFINITE; }
+                    outs[tk + j][o + ri] = acc;
+                }
+            }
+            tk += nt;
+        }
+        o += nr;
+    }
+    return AMPK_OK;
+}
+/* Dispatch ops with the same semantics in the speech and vision encoders. */
+AMPK_INTERNAL AMPK_COLD_OP int ampk_exec_encoder_common_op(const ampk_model *m, const ampk_op_rec *r) {
+    switch (r->op) {
+        case AMPK_OP_LAYERNORM: return ampk_op_norm(m, r->op, r->fl, r->v, r->i[0], r->f0, ampk_view_rows_static(m, r->v[0]));
+        case AMPK_OP_QUANT_A8: return ampk_op_quant_a8(m, r->fl, r->v, r->i[0], ampk_view_rows_static(m, r->v[0]));
+        case AMPK_OP_MATMUL: return ampk_op_matmul(m, r->fl, r->v, ampk_view_rows_static(m, r->v[1]));
+        case AMPK_OP_ADD: case AMPK_OP_GELU: case AMPK_OP_POS_EMBED:
+            return ampk_op_elem(m, r->op, r->fl, r->v, r->i[0], r->i[1], 0u, ampk_view_rows_static(m, r->v[0]));
+        case AMPK_OP_ATTN:
+            return (r->i[1] == 1u) ? ampk_full_attn(m, r->v[0], NULL, r->v[1], r->v[2], r->v[3], ampk_meta32(&m->pi, AMPK_M_T_SRC), r->f0) : AMPK_ERR_UNSUPPORTED;
+        default: return AMPK_ERR_UNSUPPORTED;
+    }
+}
+#endif
 RUN_COLD int run_advance(const ampk_whisper_meta *w, ampk_wpg_cache *c, int32_t tok, uint32_t i) {
     uint32_t st = ampk_whisper_grammar_step(w, c->st, tok, i, &c->hdr_len, &c->has_nots);
     if (st == UINT32_MAX) return 0;

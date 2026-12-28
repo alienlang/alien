@@ -257,17 +257,79 @@
         (bytes-concat (list "LSTM 5 33 0 0\n" (f32s->hex x nil) "\n" (f32s->hex (append h c) nil) "\n" (mat->hex w nil) "\n"
                             (f32s->hex (car hc) nil) "\n" (f32s->hex (cdr hc) nil))))))
 
+  ;; Keep rows 40 and 65 of a matrix and zero the others.
+  (def- two-rows ((m (list (list f64))) (i i64) (acc (list (list f64)))) -> (list (list f64))
+    (if (null m) (reverse acc)
+      (two-rows (cdr m) (fx+ i 1)
+                (cons (if (or (fx= i 40) (fx= i 65)) (car m) (zeros (car m) nil)) acc))))
+
+  ;; As many zeros as xs has elements.
+  (def- zeros ((xs (list f64)) (acc (list f64))) -> (list f64)
+    (if (null xs) acc (zeros (cdr xs) (cons 0.0 acc))))
+
+  ;; One FULL_ATTN case with two query heads, one key/value head and 65 positions: a lone row after sixteen groups of
+  ;; four, and a lone key after the first tile.
+  (def- lone-row-case ((hd i64) (seed i64)) -> str
+    (let ((q (car (gen-mat 65 (fx* hd 2) 0.02 seed nil))) (k (car (gen-mat 65 hd 0.02 (fx+ seed 1) nil)))
+          (v (car (gen-mat 65 hd 0.02 (fx+ seed 2) nil))))
+      (bytes-concat (list "FULL_ATTN 65 2 1 " (str hd) " " (hex32 (rn/f32-bits 0.25)) " 0\n" (mat->hex q nil) "\n"
+                          (mat->hex k nil) "\n" (mat->hex v nil) "\n"
+                          (mat->hex (cdr (rs/ref-full-attn q k v 2 1 hd 0.25)) nil)))))
+
+  ;; One lone row whose score is finite only as a whole: each half of its first eight products sums to infinity.
+  (def- cancel-case () -> str
+    (let* ((h (rn/r32 3.0e38)) (l (f64- 0.0 h))
+           (q (list (list 1.0 1.0 0.0 0.0 1.0 1.0 0.0 0.0 1.0 1.0 0.0 0.0 1.0 1.0 0.0 0.0)))
+           (k (list (list h h 0.0 0.0 h h 0.0 0.0 l l 0.0 0.0 l l 0.0 0.0))) (r (rs/ref-full-attn q k q 1 1 16 1.0)))
+      (if (not (fx= (car r) 0)) (error "ref-full-attn failed on canceling products") nil)
+      (bytes-concat (list "FULL_ATTN 1 1 1 16 3f800000 0\n" (mat->hex q nil) "\n" (mat->hex k nil) "\n"
+                          (mat->hex q nil) "\n" (mat->hex (cdr r) nil)))))
+
+  ;; A row of 16 numbers with x at column i and zeros elsewhere, built from column j down.
+  (def- unit-row ((i i64) (x f64) (j i64) (acc (list f64))) -> (list f64)
+    (if (fx< j 0) acc (unit-row i x (fx- j 1) (cons (if (fx= i j) x 0.0) acc))))
+
+  ;; Row i of the queries, keys and values of cutoff-case: 1 at column 0, the score at column 0, and 1 at column i.
+  (def- cutoff-rows ((bits (list i64)) (i i64) (q (list (list f64))) (k (list (list f64))) (v (list (list f64))))
+    -> (values (list (list f64)) (list (list f64)) (list (list f64)))
+    (if (null bits) (values (reverse q) (reverse k) (reverse v))
+      (cutoff-rows (cdr bits) (fx+ i 1) (cons (unit-row 0 1.0 15 nil) q)
+                   (cons (unit-row 0 (rn/f32-from-bits (car bits)) 15 nil) k) (cons (unit-row i 1.0 15 nil) v))))
+
+  ;; Nine keys whose scores step across the exponential's cutoff, with a unit value row each, so the output is the row
+  ;; of weights. The largest score is 0. After it come the last difference with a nonzero weight, the cutoff and the one
+  ;; past it, three around the clamp at -104, one whose exponent would wrap without it, and the largest finite one.
+  (def- cutoff-case () -> str
+    (bind (q k v) (cutoff-rows (list 0 3268407731 3268407732 3268407733 3268411391 3268411392 3268411393 3296329728
+                                     4286578687) 0 nil nil nil)
+      (let ((r (rs/ref-full-attn q k v 1 1 16 1.0)))
+        (if (not (and (fx= (car r) 0) (fx= (rn/f32-bits (nth 1 (car (cdr r)))) 1) (f64= (nth 2 (car (cdr r))) 0.0)))
+          (error "ref-full-attn cutoff moved") nil)
+        (bytes-concat (list "FULL_ATTN 9 1 1 16 3f800000 0\n" (mat->hex q nil) "\n" (mat->hex k nil) "\n"
+                            (mat->hex v nil) "\n" (mat->hex (cdr r) nil))))))
+
   ;; Build FULL_ATTN (>64 tile) and CROSS_KV + CROSS_ATTN (F16 and Q8_0, >64 tile) differential cases.
   (def- build-attn-cases () -> (list str)
     (let* ((sc-fa (rn/r32 0.25))
-           (fq (car (gen-mat 66 32 0.04 801 nil)))
-           (fk (car (gen-mat 66 16 0.04 802 nil)))
-           (fv (car (gen-mat 66 16 0.04 803 nil)))
-           (fo (cdr (rs/ref-full-attn fq fk fv 4 2 8 sc-fa)))
+           (fq (car (gen-mat 66 64 0.03 801 nil)))
+           (fk (car (gen-mat 66 32 0.03 802 nil)))
+           (fv (car (gen-mat 66 32 0.03 803 nil)))
+           (fo (cdr (rs/ref-full-attn fq fk fv 4 2 16 sc-fa)))
            ;; NaN in one V row: the attention output turns non-finite, so both sides fail AMPK_ERR_NONFINITE.
            (fv-nan (cons (cons (qnan) (cdr (car fv))) (cdr fv)))
-           (fo-nan (rs/ref-full-attn fq fk fv-nan 4 2 8 sc-fa))
+           (fo-nan (rs/ref-full-attn fq fk fv-nan 4 2 16 sc-fa))
            (_ (if (not (fx= (car fo-nan) 5)) (error "ref-full-attn NaN V did not fail NONFINITE") nil))
+           ;; 67 keys leave an odd one, and 67 rows leave three.
+           (tq (car (gen-mat 67 64 0.02 811 nil)))
+           (tk (car (gen-mat 67 32 0.02 812 nil)))
+           (tv (car (gen-mat 67 32 0.02 813 nil)))
+           (to (cdr (rs/ref-full-attn tq tk tv 2 1 32 sc-fa)))
+           ;; The large scale spreads the scores past the exponential's cutoff. With values in two rows only, outputs are
+           ;; single weights, many of them subnormal or zero.
+           (wq (car (gen-mat 67 32 0.02 821 nil)))
+           (wk (car (gen-mat 67 16 0.02 822 nil)))
+           (wv (two-rows (car (gen-mat 67 16 0.02 823 nil)) 0 nil))
+           (wo (cdr (rs/ref-full-attn wq wk wv 2 1 16 8.0)))
            ;; CROSS_KV + CROSS_ATTN (F16 and Q8_0) crossing 64-pos tile boundary (t_src=67, hd=32, kvh=1, heads=2)
            (sc-ca (rn/r32 0.176776695))
            (ck (car (gen-mat 67 32 0.03 901 nil)))
@@ -278,10 +340,18 @@
            (kv8 (cdr (rs/ref-cross-kv ck cv 1 32 8)))
            (ca8 (cdr (rs/ref-cross-attn cq (car kv8) (cdr kv8) 2 1 32 8 sc-ca))))
       (list
-        (bytes-concat (list "FULL_ATTN 66 4 2 8 " (hex32 (rn/f32-bits sc-fa)) " 0\n"
+        (bytes-concat (list "FULL_ATTN 66 4 2 16 " (hex32 (rn/f32-bits sc-fa)) " 0\n"
                             (mat->hex fq nil) "\n" (mat->hex fk nil) "\n" (mat->hex fv nil) "\n" (mat->hex fo nil)))
-        (bytes-concat (list "FULL_ATTN 66 4 2 8 " (hex32 (rn/f32-bits sc-fa)) " 5\n"
+        (bytes-concat (list "FULL_ATTN 66 4 2 16 " (hex32 (rn/f32-bits sc-fa)) " 5\n"
                             (mat->hex fq nil) "\n" (mat->hex fk nil) "\n" (mat->hex fv-nan nil)))
+        (bytes-concat (list "FULL_ATTN 67 2 1 32 " (hex32 (rn/f32-bits sc-fa)) " 0\n"
+                            (mat->hex tq nil) "\n" (mat->hex tk nil) "\n" (mat->hex tv nil) "\n" (mat->hex to nil)))
+        (bytes-concat (list "FULL_ATTN 67 2 1 16 " (hex32 (rn/f32-bits 8.0)) " 0\n"
+                            (mat->hex wq nil) "\n" (mat->hex wk nil) "\n" (mat->hex wv nil) "\n" (mat->hex wo nil)))
+        (lone-row-case 32 831)
+        (lone-row-case 80 841)
+        (cancel-case)
+        (cutoff-case)
         (bytes-concat (list "CROSS_KV_ATTN 3 67 2 1 32 1 " (hex32 (rn/f32-bits sc-ca)) "\n"
                             (mat->hex ck nil) "\n" (mat->hex cv nil) "\n" (mat->hex cq nil) "\n"
                             (cache-side->hex (car kv16) nil) " " (cache-side->hex (cdr kv16) nil) "\n"

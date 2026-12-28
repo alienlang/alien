@@ -6,6 +6,7 @@
   (import harness.mlm_a64_audit :as a64)
   (import test_kernel_asm :as ka)
   (import str :as s)
+  (import mlm_test_common :only (run-defs))
   (import kernel_builds.common :only (units base-flags mk-flags fails-of skip))
   (import kernel_builds.objects :only (decode-insn scan-objs find-a64-objdump reassemblable))
 
@@ -119,6 +120,7 @@
             "-Wframe-larger-than=7600"))))
         ((s/contains path "ampk_tier_") (append su (if (equal opt "-O0") (list "-Wcast-align") (list "-Wcast-align"
             "-Wframe-larger-than=768"))))
+        ((s/contains path "ampk_run") (append su (run-defs path "full")))
         ((and (s/contains path "ampk_ops_text") (not (equal opt "-O0"))) (list "-Wframe-larger-than=3072"))
         (t (a64/run-defines path)))))
 
@@ -161,6 +163,16 @@
          (print-err (cat "[FAIL] stack-usage " (cat label (cat ": tier total stack " (cat (str chain) " > 4096"))))) 1)
         (t 0))))
 
+  ;; Find the attention callback's frame in an optimized build. AMPK_FA_STACK_BOUND holds it with 1,024 bytes more, which
+  ;; cover the leaf's 768. kernel_builds/attn_stack.aln measures the whole chain at -O0 with sanitizers.
+  (def- check-attn-frame ((lines (list str)) (label str)) -> i64 !io
+    (cond
+      ((null lines) (print-err (cat "[FAIL] " label ": missing full attention worker frame")) 1)
+      ((not (s/contains (car lines) ":fa_worker\t")) (check-attn-frame (cdr lines) label))
+      (t (let* ((fs (s/split-char (car lines) "\t")) (size (if (pairp (cdr fs)) (parse-su-int (car (cdr fs)) 0 0) -1)))
+           (if (and (fx> size 0) (fx<= size 11264) (equal (cdr (cdr fs)) (list "static"))) 0
+             (progn (print-err (cat "[FAIL] " label ": full attention worker frame " (car lines))) 1))))))
+
   ;; Audit one unit for one AArch64 target at one level: compile, reassemble, scan. Returns the failure count. The
   ;; compile is hosted, like production, with -nostdlibinc so that no host system header leaks into a cross
   ;; target (the units include only the compiler's own headers).
@@ -182,10 +194,13 @@
                (raw (ka/count-raw-in-text lines t))
                (check-i8 (and (s/contains (car u) "ampk_tier_i8mm") (not (equal opt "-O0"))))
                (stk-bad (ka/count-asm-stack-bad lines check-i8 (s/contains (car (cdr tgt)) "apple") 0))
-               (su-bad (if (and (s/contains (car u) "ampk_tier_") (not (s/contains (car u) "wasm")) (not (equal opt
-                   "-O0")))
-                         (check-su-file su-path (s/contains (car u) "i8mm") label)
-                         0))
+               (su-bad (cond
+                         ((equal opt "-O0") 0)
+                         ((and (s/contains (car u) "ampk_tier_") (not (s/contains (car u) "wasm")))
+                          (check-su-file su-path (s/contains (car u) "i8mm") label))
+                         ((s/contains (car u) "ampk_run")
+                          (check-attn-frame (s/split-lines (if (sh/file-p su-path) (read-file su-path) "")) label))
+                         (t 0)))
                (asm-bad (count-inline-asm-bad lines nil)))
           (cond
             ((fx> asm-bad 0)
@@ -473,7 +488,8 @@
       (let* ((s-path (cat dir (cat "/x64-" (cat (sh/basename cc) (cat opt (cat "-" (cat (sh/basename (car (car us)))
           ".s")))))))
              (tgt (if (s/contains (sh/basename cc) "clang") (list "--target=x86_64-linux-gnu" "-nostdlibinc") nil))
-             (c (a64/to-asm cc (append (base-flags) (append tgt (a64/run-defines (car (car us))) (list "-march=x86-64-v3" opt))) (car (car us)) s-path))
+             (c (a64/to-asm cc (append (base-flags) tgt (list "-march=x86-64-v3" opt) (run-defs (car (car us)) "full"))
+                      (car (car us)) s-path))
              (n (if (fx= (at c 0) 0) (ka/count-x64-fma (s/split-lines (read-file s-path))) 0))
              (bad (or (not (fx= (at c 0) 0)) (fx> n 0))))
         (if bad

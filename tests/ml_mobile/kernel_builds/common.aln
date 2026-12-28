@@ -14,7 +14,7 @@
           (cons "ext/ml_mobile/ampk_tier_dotprod.c" "dotprod") (cons "ext/ml_mobile/ampk_tier_i8mm.c" "dotprod+i8mm")
           (cons "ext/ml_mobile/ampk_tier_wasm.c" "") (cons "ext/ml_mobile/ampk_tier_wasm_relaxed.c" "")
           (cons "ext/ml_mobile/ampk_cpu.c" "")
-          (cons "ext/ml_mobile/ampk_ops_text.c" "") (cons "ext/ml_mobile/ampk_ops_full_attn.c" "")
+          (cons "ext/ml_mobile/ampk_ops_text.c" "")
           (cons "ext/ml_mobile/ampk_run.c" "")
           (cons "ext/ml_mobile/ampk_tok.c" "")
           (cons "ext/ml_mobile/ampk_pool.c" "") (cons "ext/ml_mobile/ampk_open.c" "")
