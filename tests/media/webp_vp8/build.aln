@@ -1,5 +1,6 @@
 ;;; tests/media/webp_vp8/build.aln -- hand-written VP8 and WebP bitstreams for webp_vp8_test.aln: a boolean encoder, RIFF, frame
 ;;; header, token and VP8L payload builders, and the check helpers that every group of the suite uses.
+;;; The implementations live by topic under tests/media/webp_vp8/build_mods/; this facade keeps the exact public API.
 (module webp_vp8.build
   (export
     BoolEnc bytes-u8 bytes-u16 be-new be-put be-put-u be-put-s be-finish u24-str riff-chunk riff-webp mk-vp8x mk-anim-webp mk-anmf
@@ -8,325 +9,73 @@
     yuv-to-rgba-op mk-vp8-sk4 chk-err check-vp8-frame-parity bw-simple1 encode-mb-i16-mode)
 
   (import result :as res)
-  (import image :as img)
-  (import image_codec :as c)
-  (import webp :as webp)
-  (import webp_encode :as wenc)
-  (import webp_vp8_tables :as tbl)
   (import webp_vp8_decode :as vd)
-  (import webp_vp8_yuv :as vy)
   (import webp_bits_helpers :as bw)
+  (import webp_vp8.build_mods.bool_container :as bc)
+  (import webp_vp8.build_mods.tokens :as tk)
+  (import webp_vp8.build_mods.vp8l_checks :as vc)
 
-  ;; ---------------------------------------------------------------------------
-  ;; Minimal pure-Alien RFC 6386 Boolean encoder & RIFF/VP8X/ALPH/ANMF builders
-  ;; ---------------------------------------------------------------------------
+  ;; Boolean encoder state, as webp_vp8.build_mods.bool_container defines it.
+  (type BoolEnc bc/BoolEnc)
 
-  ;; Boolean encoder state: [range, bottom, bit_count] plus byte strbuf.
-  (struct BoolEnc (range i64) (bottom i64) (bit-cnt i64) (buf str))
-
-  ;; Encodes a single byte as a 1-byte string.
-  (def bytes-u8 ((v i64)) -> str
-    (sub (bytes-u32 (fxand v 255)) 0 1))
-
-  ;; Encodes a 16-bit little-endian integer as a 2-byte string.
-  (def bytes-u16 ((v i64)) -> str
-    (sub (bytes-u32 (fxand v 65535)) 0 2))
-
-  ;; Creates a fresh RFC 6386 Boolean encoder.
-  (def be-new () -> BoolEnc
-    (make-boolenc 255 0 24 ""))
-
-  ;; Propagates carry bit backward through emitted bytes when bottom overflows 2^31.
-  (def- be-carry ((s str) (idx i64)) -> str
-    (if (fx< idx 0)
-      s
-      (let ((b (byte s idx)))
-        (if (fx= b 255)
-          (be-carry (cat (sub s 0 idx) (bytes-u8 0) (sub s (fx+ idx 1) (len s))) (fx- idx 1))
-          (cat (sub s 0 idx) (bytes-u8 (fx+ b 1)) (sub s (fx+ idx 1) (len s)))))))
-
-  ;; Renormalizes Boolean encoder range until range >= 128, flushing bytes when bit-cnt reaches 0.
-  (def- be-renorm ((r i64) (bot i64) (cnt i64) (buf str)) -> BoolEnc
-    (if (fx>= r 128)
-      (make-boolenc r bot cnt buf)
-      (let* ((r1 (fxshl r 1))
-             (b1 (fxshl bot 1))
-             (c1 (fx- cnt 1)))
-        (if (fx= c1 0)
-          (let* ((carry (not (fx= (fxand b1 4294967296) 0)))
-                 (buf1 (if carry (be-carry buf (fx- (len buf) 1)) buf))
-                 (outb (fxand (fxshr b1 24) 255))
-                 (buf2 (cat buf1 (bytes-u8 outb)))
-                 (b2 (fxand b1 16777215)))
-            (be-renorm r1 b2 8 buf2))
-          (be-renorm r1 b1 c1 buf)))))
-
-  ;; Encodes one Boolean-coded bit (0 or 1) with probability prob in 0..255.
-  (def be-put ((e BoolEnc) (bit i64) (prob i64)) -> BoolEnc
-    (let* ((r (boolenc-range e))
-           (bot (boolenc-bottom e))
-           (cnt (boolenc-bit-cnt e))
-           (buf (boolenc-buf e))
-           (split (fx+ 1 (fxshr (fx* (fx- r 1) prob) 8)))
-           (r1 (if (fx= bit 1) (fx- r split) split))
-           (b1 (if (fx= bit 1) (fx+ bot split) bot)))
-      (be-renorm r1 b1 cnt buf)))
-
-  ;; Encodes n MSB-first uniform bits (prob = 128).
-  (def be-put-u ((e BoolEnc) (val i64) (n i64)) -> BoolEnc
-    (if (fx<= n 0)
-      e
-      (let ((b (fxand (fxshr val (fx- n 1)) 1)))
-        (be-put-u (be-put e b 128) val (fx- n 1)))))
-
-  ;; Encodes a signed n-bit value (magnitude then sign bit) with prob = 128.
-  (def be-put-s ((e BoolEnc) (val i64) (n i64)) -> BoolEnc
-    (if (fx< val 0)
-      (be-put (be-put-u e (fx- 0 val) n) 1 128)
-      (be-put (be-put-u e val n) 0 128)))
-
-  ;; Flushes 32 trailing zero bits to finalize a Boolean partition byte string.
-  (def be-finish ((e BoolEnc)) -> str
-    (boolenc-buf (be-put-u e 0 32)))
-
-  ;; Encodes 1,056 coeff-update = 0 bits (keep RFC 6386 default token probabilities).
-  (def- be-no-prob-updates ((e BoolEnc) (upd u8-vec) (i i64)) -> BoolEnc
-    (if (fx>= i 1056) e (be-no-prob-updates (be-put e 0 (u8-vec-ref upd i)) upd (fx+ i 1))))
-
-  ;; Encodes a 24-bit little-endian unsigned integer as a 3-byte string.
-  (def u24-str ((v i64)) -> str
-    (cat (bytes-u8 (fxand v 255))
-         (cat (bytes-u8 (fxand (fxshr v 8) 255)) (bytes-u8 (fxand (fxshr v 16) 255)))))
-
-  ;; Wraps payload in an even-padded RIFF chunk with 4-byte tag.
-  (def riff-chunk ((tag str) (data str)) -> str
-    (let ((n (len data)))
-      (cat tag (cat (bytes-u32 n) (cat data (if (fx= (fxand n 1) 1) (bytes-u8 0) ""))))))
-
-  ;; Wraps RIFF chunk body into a complete RIFF/WEBP container.
-  (def riff-webp ((body str)) -> str
-    (cat "RIFF" (cat (bytes-u32 (fx+ (len body) 4)) (cat "WEBP" body))))
-
-  ;; Builds a 10-byte VP8X chunk.
-  (def mk-vp8x ((flags i64) (cw i64) (ch i64)) -> str
-    (riff-chunk "VP8X" (cat (bytes-u8 flags) (cat (cat (bytes-u8 0) (bytes-u16 0))
-                                                  (cat (u24-str (fx- cw 1)) (u24-str (fx- ch 1)))))))
-
-  ;; Builds a 6-byte ANIM chunk.
-  (def- mk-anim ((bg i64) (loops i64)) -> str
-    (riff-chunk "ANIM" (cat (bytes-u32 bg) (bytes-u16 loops))))
-
-  ;; Wraps VP8X + ANIM(bg=0, loops) + ANMF frames into a RIFF/WEBP container.
-  (def mk-anim-webp ((flags i64) (w i64) (h i64) (loops i64) (frames str)) -> str
-    (riff-webp (cat (mk-vp8x flags w h) (cat (mk-anim 0 loops) frames))))
-
-  ;; Builds an ANMF chunk with 16-byte header and inner sub-chunks.
+  ;; Boolean encoder and RIFF/VP8X/ANIM/ANMF/VP8 container forwarders; see build_mods/bool_container.
+  (def bytes-u8 ((v i64)) -> str (bc/bytes-u8 v))
+  (def bytes-u16 ((v i64)) -> str (bc/bytes-u16 v))
+  (def be-new () -> BoolEnc (bc/be-new))
+  (def be-put ((e BoolEnc) (bit i64) (prob i64)) -> BoolEnc (bc/be-put e bit prob))
+  (def be-put-u ((e BoolEnc) (val i64) (n i64)) -> BoolEnc (bc/be-put-u e val n))
+  (def be-put-s ((e BoolEnc) (val i64) (n i64)) -> BoolEnc (bc/be-put-s e val n))
+  (def be-finish ((e BoolEnc)) -> str (bc/be-finish e))
+  (def u24-str ((v i64)) -> str (bc/u24-str v))
+  (def riff-chunk ((tag str) (data str)) -> str (bc/riff-chunk tag data))
+  (def riff-webp ((body str)) -> str (bc/riff-webp body))
+  (def mk-vp8x ((flags i64) (cw i64) (ch i64)) -> str (bc/mk-vp8x flags cw ch))
+  (def mk-anim-webp ((flags i64) (w i64) (h i64) (loops i64) (frames str)) -> str (bc/mk-anim-webp flags w h loops frames))
   (def mk-anmf ((x i64) (y i64) (w i64) (h i64) (dur i64) (blend i64) (disp i64) (inner str)) -> str
-    (let ((hdr (cat (u24-str (fxshr x 1))
-                    (cat (u24-str (fxshr y 1))
-                         (cat (u24-str (fx- w 1))
-                              (cat (u24-str (fx- h 1))
-                                   (cat (u24-str dur) (bytes-u8 (fxor (fxshl blend 1) disp)))))))))
-      (riff-chunk "ANMF" (cat hdr inner))))
+    (bc/mk-anmf x y w h dur blend disp inner))
+  (def mk-vp8-frame ((w i64) (h i64) (p0 str) (tok str)) -> str (bc/mk-vp8-frame w h p0 tok))
 
-  ;; Builds a complete 10-byte uncompressed VP8 keyframe header + Partition 0 + token partition.
-  (def mk-vp8-frame ((w i64) (h i64) (p0 str) (tok str)) -> str
-    (let* ((tag (fxor 16 (fxshl (len p0) 5)))
-           (hdr (cat (u24-str tag) (cat (cat (bytes-u8 157) (cat (bytes-u8 1) (bytes-u8 42)))
-                                        (cat (bytes-u16 w) (bytes-u16 h))))))
-      (cat hdr (cat p0 tok))))
-
-  ;; Encodes a Partition 0 header with optional segmentation, filter, partition count, quant, and skip.
+  ;; Partition 0 header and token encoder forwarders; see build_mods/tokens.
   (def encode-p0-hdr-ex ((seg-on i64) (seg-upd-map i64) (seg-upd-data i64)
                           (lf-simple i64) (lf-lvl i64) (lf-sharp i64)
                           (lf-delta-on i64) (ref-d0 i64) (mode-d0 i64) (log2-parts i64)
                           (base-q i64) (dy1-dc i64) (dy2-dc i64) (dy2-ac i64) (duv-dc i64) (duv-ac i64)
                           (skip-on i64) (skip-p i64)) -> BoolEnc
-    (let* ((e0 (be-put (be-put (be-new) 0 128) 0 128))
-           (e1 (if (fx= seg-on 0)
-                 (be-put e0 0 128)
-                 (be-put (be-put (be-put e0 1 128) seg-upd-map 128) seg-upd-data 128)))
-           (e2 (be-put-u (be-put-u (be-put e1 lf-simple 128) lf-lvl 6) lf-sharp 3))
-           (e3 (if (fx= lf-delta-on 0)
-                 (be-put e2 0 128)
-                 (let* ((ea (be-put (be-put e2 1 128) 1 128))
-                        (eb (be-put (be-put (be-put (be-put-s (be-put ea 1 128) ref-d0 6) 0 128) 0 128) 0 128))
-                        (ec (be-put (be-put (be-put (be-put-s (be-put eb 1 128) mode-d0 6) 0 128) 0 128) 0 128)))
-                   ec)))
-           (e4 (be-put-u e3 log2-parts 2))
-           (e5 (be-put-u e4 base-q 7))
-           (e6 (if (fx= dy1-dc 0) (be-put e5 0 128) (be-put-s (be-put e5 1 128) dy1-dc 4)))
-           (e7 (if (fx= dy2-dc 0) (be-put e6 0 128) (be-put-s (be-put e6 1 128) dy2-dc 4)))
-           (e8 (if (fx= dy2-ac 0) (be-put e7 0 128) (be-put-s (be-put e7 1 128) dy2-ac 4)))
-           (e9 (if (fx= duv-dc 0) (be-put e8 0 128) (be-put-s (be-put e8 1 128) duv-dc 4)))
-           (e10 (if (fx= duv-ac 0) (be-put e9 0 128) (be-put-s (be-put e9 1 128) duv-ac 4)))
-           (e11 (be-put e10 0 128))
-           (e12 (be-no-prob-updates e11 (tbl/vp8-coeff-update-proba) 0)))
-      (if (fx= skip-on 0)
-        (be-put e12 0 128)
-        (be-put-u (be-put e12 1 128) skip-p 8))))
-
-  ;; Encodes a minimal Partition 0 header (no segments, 1 token partition).
+    (tk/encode-p0-hdr-ex seg-on seg-upd-map seg-upd-data lf-simple lf-lvl lf-sharp lf-delta-on ref-d0 mode-d0
+                         log2-parts base-q dy1-dc dy2-dc dy2-ac duv-dc duv-ac skip-on skip-p))
   (def encode-p0-hdr ((lf-simple i64) (lf-lvl i64) (lf-sharp i64)
                        (lf-delta-on i64) (ref-d0 i64) (mode-d0 i64)
                        (base-q i64) (dy1-dc i64) (dy2-dc i64) (dy2-ac i64) (duv-dc i64) (duv-ac i64)
                        (skip-on i64) (skip-p i64)) -> BoolEnc
-    (encode-p0-hdr-ex 0 0 0 lf-simple lf-lvl lf-sharp lf-delta-on ref-d0 mode-d0 0
+    (tk/encode-p0-hdr lf-simple lf-lvl lf-sharp lf-delta-on ref-d0 mode-d0
                       base-q dy1-dc dy2-dc dy2-ac duv-dc duv-ac skip-on skip-p))
-
-  ;; Encodes a 16x16 DC_PRED / UV DC_PRED macroblock mode (with optional skip bit).
   (def encode-mb-dc16 ((e BoolEnc) (skip-on bool) (skip-bit i64) (skip-p i64)) -> BoolEnc
-    (let* ((e1 (if skip-on (be-put e skip-bit skip-p) e))
-           (e2 (be-put e1 1 145))
-           (e3 (be-put (be-put e2 0 156) 0 163)))
-      (be-put e3 0 142)))
-
-  ;; Encodes a single EOB token for block type t (0..3), band b (0..7), ctx c (0..2).
+    (tk/encode-mb-dc16 e skip-on skip-bit skip-p))
   (def encode-eob ((e BoolEnc) (defp u8-vec) (tp i64) (band i64) (ctx i64)) -> BoolEnc
-    (let ((pbase (fx+ (fx* tp 264) (fx+ (fx* band 33) (fx* ctx 11)))))
-      (be-put e 0 (u8-vec-ref defp pbase))))
-
-  ;; Encodes n consecutive EOB blocks with the same (tp, band, ctx).
+    (tk/encode-eob e defp tp band ctx))
   (def encode-eobs ((e BoolEnc) (defp u8-vec) (tp i64) (band i64) (ctx i64) (n i64)) -> BoolEnc
-    (if (fx<= n 0) e (encode-eobs (encode-eob e defp tp band ctx) defp tp band ctx (fx- n 1))))
-
-  ;; Encodes 11 extra bits of DCT_CAT6 MSB-first using c6 probs.
-  (def- encode-cat6-bits ((e BoolEnc) (c6 u8-vec) (extra i64) (i i64)) -> BoolEnc
-    (if (fx>= i 11)
-      e
-      (let ((b (fxand (fxshr extra (fx- 10 i)) 1)))
-        (encode-cat6-bits (be-put e b (u8-vec-ref c6 i)) c6 extra (fx+ i 1)))))
-
-  ;; Encodes a DCT_CAT6 magnitude (val >= 67) + sign bit after a zero token (omitting p[0] EOB branch).
+    (tk/encode-eobs e defp tp band ctx n))
   (def encode-cat6-tok-after-zero ((e BoolEnc) (defp u8-vec) (tp i64) (band i64) (ctx i64)
                                     (val i64) (sgn i64) (c6 u8-vec)) -> BoolEnc
-    (let* ((pbase (fx+ (fx* tp 264) (fx+ (fx* band 33) (fx* ctx 11))))
-           (e2 (be-put e 1 (u8-vec-ref defp (fx+ pbase 1))))
-           (e3 (be-put e2 1 (u8-vec-ref defp (fx+ pbase 2))))
-           (e4 (be-put e3 1 (u8-vec-ref defp (fx+ pbase 3))))
-           (e5 (be-put e4 1 (u8-vec-ref defp (fx+ pbase 6))))
-           (e6 (be-put e5 1 (u8-vec-ref defp (fx+ pbase 8))))
-           (e7 (be-put e6 1 (u8-vec-ref defp (fx+ pbase 10))))
-           (e8 (encode-cat6-bits e7 c6 (fx- val 67) 0)))
-      (be-put e8 sgn 128)))
-
-  ;; Encodes a DCT_CAT6 magnitude (val >= 67) + sign bit (0=pos, 1=neg) at (tp, band, ctx).
+    (tk/encode-cat6-tok-after-zero e defp tp band ctx val sgn c6))
   (def encode-cat6-tok ((e BoolEnc) (defp u8-vec) (tp i64) (band i64) (ctx i64)
                          (val i64) (sgn i64) (c6 u8-vec)) -> BoolEnc
-    (let ((pbase (fx+ (fx* tp 264) (fx+ (fx* band 33) (fx* ctx 11)))))
-      (encode-cat6-tok-after-zero (be-put e 1 (u8-vec-ref defp pbase)) defp tp band ctx val sgn c6)))
-
-  ;; Encodes a single magnitude-1 token (+1 when sgn=0, -1 when sgn=1) at (tp, band, ctx).
+    (tk/encode-cat6-tok e defp tp band ctx val sgn c6))
   (def encode-one-tok ((e BoolEnc) (defp u8-vec) (tp i64) (band i64) (ctx i64) (sgn i64)) -> BoolEnc
-    (let* ((pbase (fx+ (fx* tp 264) (fx+ (fx* band 33) (fx* ctx 11))))
-           (e1 (be-put e 1 (u8-vec-ref defp pbase)))
-           (e2 (be-put e1 1 (u8-vec-ref defp (fx+ pbase 1))))
-           (e3 (be-put e2 0 (u8-vec-ref defp (fx+ pbase 2)))))
-      (be-put e3 sgn 128)))
+    (tk/encode-one-tok e defp tp band ctx sgn))
+  (def encode-mb-bpred-dc ((e BoolEnc) (bm-probs u8-vec) (k i64)) -> BoolEnc (tk/encode-mb-bpred-dc e bm-probs k))
+  (def encode-mb-i16-mode ((e BoolEnc) (ym i64) (uvm i64)) -> BoolEnc (tk/encode-mb-i16-mode e ym uvm))
 
-  ;; Encodes a B_PRED macroblock with all 16 subblocks using B_DC_PRED (mode 0) and UV DC_PRED.
-  (def encode-mb-bpred-dc ((e BoolEnc) (bm-probs u8-vec) (k i64)) -> BoolEnc
-    (cond
-      ((fx= k 0) (encode-mb-bpred-dc (be-put e 0 145) bm-probs 1))
-      ((fx> k 16) (be-put e 0 142))
-      ;; B_DC_PRED is bit 0 at node 0 for top=0, left=0 (pbase = 0)
-      (t
-       (encode-mb-bpred-dc (be-put e 0 (u8-vec-ref bm-probs 0)) bm-probs (fx+ k 1)))))
-
-  ;; Checks all n bytes of u8-vec v equal expected value val.
-  (def all-u8-eq ((v u8-vec) (i i64) (n i64) (val i64)) -> bool
-    (cond ((fx>= i n) t) ((not (fx= (u8-vec-ref v i) val)) nil) (t (all-u8-eq v (fx+ i 1) n val))))
-
-  ;; Encodes an arbitrary RGBA u8-vec into a raw VP8L chunk payload (strips 20-byte RIFF/WEBP/VP8L header).
-  (def rgba-vp8l-payload ((w i64) (h i64) (buf u8-vec)) -> str
-    (match (img/image-make w h 4 8 buf)
-      ((res/Err _e) "")
-      ((res/Ok im)
-       (match (wenc/encode im nil (c/codec-default-limits))
-         ((res/Err _e) "")
-         ((res/Ok ws) (sub ws 20 (fx+ 20 (c/u32le ws 16))))))))
-
-  ;; Encodes a VP8L RGBA chunk (strips RIFF/WEBP/VP8L 20-byte header) for a solid color (r, g, b, a).
-  (def solid-vp8l-payload ((w i64) (h i64) (r i64) (g i64) (b i64) (a i64)) -> str
-    (let ((n (fx* w h)))
-      (->> (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl a 24))))
-        (fill-u32-rgba (u8-vec-make (fxshl n 2) 0) 0 n)
-        (rgba-vp8l-payload w h))))
-
-  ;; Fills a 32x1 RGBA buffer with 20 distinct green values (triggers 17..256-entry deferred palette in VP8L).
-  (def fill-pal20-green ((v !u8-vec) (i i64)) -> u8-vec
-    (if (fx>= i 32)
-      v
-      (let* ((g (fx* (fxmod i 20) 12))
-             (px (fxor 0 (fxor (fxshl g 8) (fxor 0 (fxshl 255 24))))))
-        (fill-pal20-green (u8-vec-set-u32 v (fxshl i 2) px) (fx+ i 1)))))
-
-  ;; Fills n RGBA32 pixels in affine !u8-vec with packed px.
-  (def- fill-u32-rgba ((v !u8-vec) (i i64) (n i64) (px i64)) -> u8-vec
-    (if (fx>= i n) v (fill-u32-rgba (u8-vec-set-u32 v (fxshl i 2) px) (fx+ i 1) n px)))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Test assertions & Section 9 test groups
-  ;; ---------------------------------------------------------------------------
-
-  ;; Returns 0 if cond is true, else prints msg and returns 1.
-  (def check ((ok bool) (msg str)) -> i64 (!io)
-    (if ok 0 (progn (print (cat "FAIL: " msg)) 1)))
-
-  ;; Sums a list of failure counts.
-  (def sum-fails ((xs (list i64)) (acc i64)) -> i64
-    (if (null xs) acc (sum-fails (cdr xs) (fx+ acc (car xs)))))
-
-  ;; Decodes a raw VP8 frame under standard 16383x16383 / 8MP / 32MiB limits.
-  (def dec-yuv-dfl ((f str)) -> (res/Result vd/Vp8Yuv str)
-    (vd/vp8-decode-yuv-limits f 0 (len f) 16383 16383 8388608 33554432))
-
-  ;; Converts decoded Vp8Yuv to opaque straight RGBA.
-  (def yuv-to-rgba-op ((yuv vd/Vp8Yuv)) -> u8-vec
-    (vy/vp8-yuv-to-rgba (vd/vp8yuv-y yuv) (vd/vp8yuv-u yuv) (vd/vp8yuv-v yuv) (u8-vec-make 0 0)
-                        (vd/vp8yuv-width yuv) (vd/vp8yuv-height yuv) (vd/vp8yuv-y-stride yuv) (vd/vp8yuv-uv-stride yuv)))
-
-  ;; Builds a 4x4 all-skipped VP8 keyframe.
-  (def mk-vp8-sk4 () -> str
-    (mk-vp8-frame 4 4 (be-finish (encode-mb-dc16 (encode-p0-hdr 0 0 0 0 0 0 10 0 0 0 0 0 1 128) t 1 128)) (bytes-u32 0)))
-
-  ;; Asserts any Result failed with exact error message want.
-  (def (chk-err a) ((r (res/Result a str)) (want str) (msg str)) -> i64 (!io)
-    (check (match r ((res/Err e) (equal e want)) ((res/Ok _) nil)) msg))
-
-  ;; Checks exact byte-for-byte parity between webp-decode (HW fused stream), rgba-stream, and portable YUV+RGBA SW.
-  (def check-vp8-frame-parity ((frame str) (label str)) -> i64 (!io)
-    (let* ((r-yuv (dec-yuv-dfl frame))
-           (r-full (webp/webp-decode (riff-webp (riff-chunk "VP8 " frame)))))
-      (check (match r-yuv
-               ((res/Err _) nil)
-               ((res/Ok yuv)
-                (let ((ref (yuv-to-rgba-op yuv)))
-                  (match r-full
-                    ((res/Err _) nil)
-                    ((res/Ok im)
-                     (let ((ok-full (u8-vec-eq-range (img/image-bytes im) 0 ref 0 (u8-vec-len ref))))
-                       (match (vd/vp8-decode-rgba-stream frame 0 (len frame) 16383 16383 8388608 33554432)
-                         ((res/Err _) ok-full)
-                         ((res/Ok sp) (and ok-full (u8-vec-eq-range (car sp) 0 ref 0 (u8-vec-len ref)))))))))))
-             label)))
-
-  ;; Writes a 1-symbol simple Huffman tree for symbol s (0..255).
-  (def bw-simple1 ((w bw/BitWr) (sym0 i64)) -> bw/BitWr
-    (if (fx< sym0 2)
-      (bw/put (bw/put (bw/put w 1 1) 0 2) sym0 1)
-      (bw/put (bw/put (bw/put w 1 1) 2 2) sym0 8)))
-
-  ;; Encodes a 16x16 intra mode (ym in 0=DC,1=TM,2=V,3=H) and 8x8 UV mode (uvm in 0..3) into P0 bool encoder.
-  (def encode-mb-i16-mode ((e BoolEnc) (ym i64) (uvm i64)) -> BoolEnc
-    (let* ((e1 (be-put e 1 145))
-           (e2 (cond
-                 ((fx= ym 0) (be-put (be-put e1 0 156) 0 163))
-                 ((fx= ym 2) (be-put (be-put e1 0 156) 1 163))
-                 ((fx= ym 3) (be-put (be-put e1 1 156) 0 128))
-                 (t (be-put (be-put e1 1 156) 1 128)))))
-      (cond
-        ((fx= uvm 0) (be-put e2 0 142))
-        ((fx= uvm 2) (be-put (be-put e2 1 142) 0 114))
-        ((fx= uvm 3) (be-put (be-put (be-put e2 1 142) 1 114) 0 183))
-        (t (be-put (be-put (be-put e2 1 142) 1 114) 1 183))))))
+  ;; VP8L payload and shared check helper forwarders; see build_mods/vp8l_checks.
+  (def all-u8-eq ((v u8-vec) (i i64) (n i64) (val i64)) -> bool (vc/all-u8-eq v i n val))
+  (def rgba-vp8l-payload ((w i64) (h i64) (buf u8-vec)) -> str (vc/rgba-vp8l-payload w h buf))
+  (def solid-vp8l-payload ((w i64) (h i64) (r i64) (g i64) (b i64) (a i64)) -> str (vc/solid-vp8l-payload w h r g b a))
+  (def fill-pal20-green ((v !u8-vec) (i i64)) -> u8-vec (vc/fill-pal20-green v i))
+  (def check ((ok bool) (msg str)) -> i64 (!io) (vc/check ok msg))
+  (def sum-fails ((xs (list i64)) (acc i64)) -> i64 (vc/sum-fails xs acc))
+  (def dec-yuv-dfl ((f str)) -> (res/Result vd/Vp8Yuv str) (vc/dec-yuv-dfl f))
+  (def yuv-to-rgba-op ((yuv vd/Vp8Yuv)) -> u8-vec (vc/yuv-to-rgba-op yuv))
+  (def mk-vp8-sk4 () -> str (vc/mk-vp8-sk4))
+  (def (chk-err a) ((r (res/Result a str)) (want str) (msg str)) -> i64 (!io) (vc/chk-err r want msg))
+  (def check-vp8-frame-parity ((frame str) (label str)) -> i64 (!io) (vc/check-vp8-frame-parity frame label))
+  (def bw-simple1 ((w bw/BitWr) (sym0 i64)) -> bw/BitWr (vc/bw-simple1 w sym0)))

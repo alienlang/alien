@@ -1,0 +1,119 @@
+;;; Partition 0 header, macroblock mode, and coefficient token encoders for webp_vp8 tests.
+
+(module webp_vp8.build_mods.tokens
+  (export
+    encode-p0-hdr-ex encode-p0-hdr encode-mb-dc16 encode-eob encode-eobs encode-cat6-tok-after-zero encode-cat6-tok
+    encode-one-tok encode-mb-bpred-dc encode-mb-i16-mode)
+  (import webp_vp8_tables :as tbl)
+  (import webp_vp8.build_mods.bool_container :only (BoolEnc be-new be-put be-put-u be-put-s be-no-prob-updates))
+
+  ;; Encodes a Partition 0 header with optional segmentation, filter, partition count, quant, and skip.
+  (def encode-p0-hdr-ex ((seg-on i64) (seg-upd-map i64) (seg-upd-data i64)
+                          (lf-simple i64) (lf-lvl i64) (lf-sharp i64)
+                          (lf-delta-on i64) (ref-d0 i64) (mode-d0 i64) (log2-parts i64)
+                          (base-q i64) (dy1-dc i64) (dy2-dc i64) (dy2-ac i64) (duv-dc i64) (duv-ac i64)
+                          (skip-on i64) (skip-p i64)) -> BoolEnc
+    (let* ((e0 (be-put (be-put (be-new) 0 128) 0 128))
+           (e1 (if (fx= seg-on 0)
+                 (be-put e0 0 128)
+                 (be-put (be-put (be-put e0 1 128) seg-upd-map 128) seg-upd-data 128)))
+           (e2 (be-put-u (be-put-u (be-put e1 lf-simple 128) lf-lvl 6) lf-sharp 3))
+           (e3 (if (fx= lf-delta-on 0)
+                 (be-put e2 0 128)
+                 (let* ((ea (be-put (be-put e2 1 128) 1 128))
+                        (eb (be-put (be-put (be-put (be-put-s (be-put ea 1 128) ref-d0 6) 0 128) 0 128) 0 128))
+                        (ec (be-put (be-put (be-put (be-put-s (be-put eb 1 128) mode-d0 6) 0 128) 0 128) 0 128)))
+                   ec)))
+           (e4 (be-put-u e3 log2-parts 2))
+           (e5 (be-put-u e4 base-q 7))
+           (e6 (if (fx= dy1-dc 0) (be-put e5 0 128) (be-put-s (be-put e5 1 128) dy1-dc 4)))
+           (e7 (if (fx= dy2-dc 0) (be-put e6 0 128) (be-put-s (be-put e6 1 128) dy2-dc 4)))
+           (e8 (if (fx= dy2-ac 0) (be-put e7 0 128) (be-put-s (be-put e7 1 128) dy2-ac 4)))
+           (e9 (if (fx= duv-dc 0) (be-put e8 0 128) (be-put-s (be-put e8 1 128) duv-dc 4)))
+           (e10 (if (fx= duv-ac 0) (be-put e9 0 128) (be-put-s (be-put e9 1 128) duv-ac 4)))
+           (e11 (be-put e10 0 128))
+           (e12 (be-no-prob-updates e11 (tbl/vp8-coeff-update-proba) 0)))
+      (if (fx= skip-on 0)
+        (be-put e12 0 128)
+        (be-put-u (be-put e12 1 128) skip-p 8))))
+
+  ;; Encodes a minimal Partition 0 header (no segments, 1 token partition).
+  (def encode-p0-hdr ((lf-simple i64) (lf-lvl i64) (lf-sharp i64)
+                       (lf-delta-on i64) (ref-d0 i64) (mode-d0 i64)
+                       (base-q i64) (dy1-dc i64) (dy2-dc i64) (dy2-ac i64) (duv-dc i64) (duv-ac i64)
+                       (skip-on i64) (skip-p i64)) -> BoolEnc
+    (encode-p0-hdr-ex 0 0 0 lf-simple lf-lvl lf-sharp lf-delta-on ref-d0 mode-d0 0
+                      base-q dy1-dc dy2-dc dy2-ac duv-dc duv-ac skip-on skip-p))
+
+  ;; Encodes a 16x16 DC_PRED / UV DC_PRED macroblock mode (with optional skip bit).
+  (def encode-mb-dc16 ((e BoolEnc) (skip-on bool) (skip-bit i64) (skip-p i64)) -> BoolEnc
+    (let* ((e1 (if skip-on (be-put e skip-bit skip-p) e))
+           (e2 (be-put e1 1 145))
+           (e3 (be-put (be-put e2 0 156) 0 163)))
+      (be-put e3 0 142)))
+
+  ;; Encodes a single EOB token for block type t (0..3), band b (0..7), ctx c (0..2).
+  (def encode-eob ((e BoolEnc) (defp u8-vec) (tp i64) (band i64) (ctx i64)) -> BoolEnc
+    (let ((pbase (fx+ (fx* tp 264) (fx+ (fx* band 33) (fx* ctx 11)))))
+      (be-put e 0 (u8-vec-ref defp pbase))))
+
+  ;; Encodes n consecutive EOB blocks with the same (tp, band, ctx).
+  (def encode-eobs ((e BoolEnc) (defp u8-vec) (tp i64) (band i64) (ctx i64) (n i64)) -> BoolEnc
+    (if (fx<= n 0) e (encode-eobs (encode-eob e defp tp band ctx) defp tp band ctx (fx- n 1))))
+
+  ;; Encodes 11 extra bits of DCT_CAT6 MSB-first using c6 probs.
+  (def- encode-cat6-bits ((e BoolEnc) (c6 u8-vec) (extra i64) (i i64)) -> BoolEnc
+    (if (fx>= i 11)
+      e
+      (let ((b (fxand (fxshr extra (fx- 10 i)) 1)))
+        (encode-cat6-bits (be-put e b (u8-vec-ref c6 i)) c6 extra (fx+ i 1)))))
+
+  ;; Encodes a DCT_CAT6 magnitude (val >= 67) + sign bit after a zero token (omitting p[0] EOB branch).
+  (def encode-cat6-tok-after-zero ((e BoolEnc) (defp u8-vec) (tp i64) (band i64) (ctx i64)
+                                    (val i64) (sgn i64) (c6 u8-vec)) -> BoolEnc
+    (let* ((pbase (fx+ (fx* tp 264) (fx+ (fx* band 33) (fx* ctx 11))))
+           (e2 (be-put e 1 (u8-vec-ref defp (fx+ pbase 1))))
+           (e3 (be-put e2 1 (u8-vec-ref defp (fx+ pbase 2))))
+           (e4 (be-put e3 1 (u8-vec-ref defp (fx+ pbase 3))))
+           (e5 (be-put e4 1 (u8-vec-ref defp (fx+ pbase 6))))
+           (e6 (be-put e5 1 (u8-vec-ref defp (fx+ pbase 8))))
+           (e7 (be-put e6 1 (u8-vec-ref defp (fx+ pbase 10))))
+           (e8 (encode-cat6-bits e7 c6 (fx- val 67) 0)))
+      (be-put e8 sgn 128)))
+
+  ;; Encodes a DCT_CAT6 magnitude (val >= 67) + sign bit (0=pos, 1=neg) at (tp, band, ctx).
+  (def encode-cat6-tok ((e BoolEnc) (defp u8-vec) (tp i64) (band i64) (ctx i64)
+                         (val i64) (sgn i64) (c6 u8-vec)) -> BoolEnc
+    (let ((pbase (fx+ (fx* tp 264) (fx+ (fx* band 33) (fx* ctx 11)))))
+      (encode-cat6-tok-after-zero (be-put e 1 (u8-vec-ref defp pbase)) defp tp band ctx val sgn c6)))
+
+  ;; Encodes a single magnitude-1 token (+1 when sgn=0, -1 when sgn=1) at (tp, band, ctx).
+  (def encode-one-tok ((e BoolEnc) (defp u8-vec) (tp i64) (band i64) (ctx i64) (sgn i64)) -> BoolEnc
+    (let* ((pbase (fx+ (fx* tp 264) (fx+ (fx* band 33) (fx* ctx 11))))
+           (e1 (be-put e 1 (u8-vec-ref defp pbase)))
+           (e2 (be-put e1 1 (u8-vec-ref defp (fx+ pbase 1))))
+           (e3 (be-put e2 0 (u8-vec-ref defp (fx+ pbase 2)))))
+      (be-put e3 sgn 128)))
+
+  ;; Encodes a B_PRED macroblock with all 16 subblocks using B_DC_PRED (mode 0) and UV DC_PRED.
+  (def encode-mb-bpred-dc ((e BoolEnc) (bm-probs u8-vec) (k i64)) -> BoolEnc
+    (cond
+      ((fx= k 0) (encode-mb-bpred-dc (be-put e 0 145) bm-probs 1))
+      ((fx> k 16) (be-put e 0 142))
+      ;; B_DC_PRED is bit 0 at node 0 for top=0, left=0 (pbase = 0)
+      (t
+       (encode-mb-bpred-dc (be-put e 0 (u8-vec-ref bm-probs 0)) bm-probs (fx+ k 1)))))
+
+  ;; Encodes a 16x16 intra mode (ym in 0=DC,1=TM,2=V,3=H) and 8x8 UV mode (uvm in 0..3) into P0 bool encoder.
+  (def encode-mb-i16-mode ((e BoolEnc) (ym i64) (uvm i64)) -> BoolEnc
+    (let* ((e1 (be-put e 1 145))
+           (e2 (cond
+                 ((fx= ym 0) (be-put (be-put e1 0 156) 0 163))
+                 ((fx= ym 2) (be-put (be-put e1 0 156) 1 163))
+                 ((fx= ym 3) (be-put (be-put e1 1 156) 0 128))
+                 (t (be-put (be-put e1 1 156) 1 128)))))
+      (cond
+        ((fx= uvm 0) (be-put e2 0 142))
+        ((fx= uvm 2) (be-put (be-put e2 1 142) 0 114))
+        ((fx= uvm 3) (be-put (be-put (be-put e2 1 142) 1 114) 0 183))
+        (t (be-put (be-put (be-put e2 1 142) 1 114) 1 183))))))

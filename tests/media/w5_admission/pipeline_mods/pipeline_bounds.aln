@@ -1,0 +1,133 @@
+;;; Pipeline, media_par, and par-default-bands admission boundary tests.
+
+(module w5_admission.pipeline_mods.pipeline_bounds
+  (import result :as res)
+  (import media_frame :as mf)
+  (import media_yuv :as myuv)
+  (import media_lut :as mlut)
+  (import media_resize :as mres)
+  (import media_filter :as mfilt)
+  (import media_pipeline :as mp)
+  (import media_par :as mpar)
+  (import w5_admission.common :only (chk err-eq? ind-cap-align))
+  (export test-pipeline-admission test-par-default-bands-overflow)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Pipeline, media_par, and shared rem_work cross-phase admission boundaries
+  ;; ---------------------------------------------------------------------------
+  ;; Tests serial, banded, and stock-parallel admission bounds, 1 MiB cap, and rem_work preflight.
+  (def test-pipeline-admission ((errs (list str))) -> (list str)
+    (let* ((fl (mf/frame-default-limits))
+           (pl-big (mf/pipeline-default-limits))
+           ;; 1) Tiny 1x4 RGBA media_par B=4 direct-pool small-leaf transfer: exact bound-1 vs bound
+           (e0
+            (match (mf/frame-make-packed 1 4 'rgba8 (u8-vec-make 16 80) fl)
+              ((res/Err _) (chk nil "par-1x4-src" errs))
+              ((res/Ok f14)
+               (let ((sp (mp/pipe-spec (mp/OrderGradeThenResize) (myuv/YuvLibyuvBt601)
+                                       (res/None) (list (mfilt/FilterBrightness 5)) (mp/NoResize))))
+                 (match (mp/pipeline-admit f14 sp 4 t fl pl-big)
+                   ((res/Err msg) (chk nil (cat "par-1x4-admit:" msg) errs))
+                   ((res/Ok plan)
+                    (let* ((wb (mp/pipeplan-working-bytes plan))
+                           (wk (mp/pipeplan-work plan))
+                           ;; Independent W6 reconciled formula check for 1x4 RGBA media_par B=4 Brightness:
+                           ;; B_shared = B_filt_luts(1) = 320; B_band_work = B_filt_row(1, 4) = 2*128 + 128 + 320 = 704
+                           ;; B_band_out = cap_align(4) = 128; B_band_meta = cap_align(32)+224*4 = 128+896 = 1024
+                           ;; B_final = cap_align(16)+1024 = 1152
+                           ;; B_pipe_par = 320 + 4*(704 + 2*128 + 4194304) + 1024 + 1152 = 16783552
+                           ;; W_pipe = 16 + 8*4 + 16*1 + 256*1 + 16 + 3*4 + (64*4 + 16) + (64*4 + 32) = 908
+                           (ind-wb (fx+ 320
+                                     (fx+ (fx* 4 (fx+ 704 (fx+ (fx* 2 (ind-cap-align 4)) 4194304)))
+                                          (fx+ (fx+ (ind-cap-align 32) (fx* 224 4)) (fx+ (ind-cap-align 16) 1024)))))
+                           (ind-wk (fx+ 16 (fx+ 32 (fx+ 16 (fx+ 256 (fx+ 16 (fx+ 12 (fx+ (fx+ 256 16) (fx+ 256 32)))))))))
+                           (pl-ok (mf/pipeline-limits wb wk))
+                           (pl-wb1 (mf/pipeline-limits (fx- wb 1) wk))
+                           (pl-wk1 (mf/pipeline-limits wb (fx- wk 1))))
+                      (chk (and (fx= wb ind-wb) (fx= wk ind-wk)
+                                (res/ok-p (mpar/par-run-bands f14 sp 4 fl pl-ok))
+                                (err-eq? (mpar/par-run-bands f14 sp 4 fl pl-wb1)
+                                         "media: pipeline working bytes exceed limit")
+                                (err-eq? (mpar/par-run-bands f14 sp 4 fl pl-wk1)
+                                         "media: pipeline work exceeds limit"))
+                           "par-1x4-exact-bounds-and-independent-formula" errs))))))))
+           ;; 2) 128x576 RGBA media_par B=4 transfer-work boundary (exact bound-1 vs bound)
+           (e1
+            (match (mf/frame-make-packed 128 576 'rgba8 (u8-vec-make (fx* 128 (fx* 576 4)) 40) fl)
+              ((res/Err _) (chk nil "par-128x576-src" e0))
+              ((res/Ok f576)
+               (let ((sp (mp/pipe-spec (mp/OrderGradeThenResize) (myuv/YuvLibyuvBt601)
+                                       (res/None) nil (mp/NoResize))))
+                 (match (mp/pipeline-admit f576 sp 4 t fl pl-big)
+                   ((res/Err msg) (chk nil (cat "par-576-admit:" msg) e0))
+                   ((res/Ok plan)
+                    (let* ((wb (mp/pipeplan-working-bytes plan))
+                           (wk (mp/pipeplan-work plan)))
+                      (chk (and (res/ok-p (mpar/par-run-bands f576 sp 4 fl (mf/pipeline-limits wb wk)))
+                                (res/err-p (mpar/par-run-bands f576 sp 4 fl (mf/pipeline-limits (fx- wb 1) wk)))
+                                (res/err-p (mpar/par-run-bands f576 sp 4 fl (mf/pipeline-limits wb (fx- wk 1)))))
+                           "par-128x576-exact-bounds" e0))))))))
+           ;; 3) 1x1 no-resize + 65-point LUT B_shared boundary (exact bound-1 vs bound)
+           (e2
+            (match (mlut/lut-identity 65)
+              ((res/Err _) (chk nil "lut65-mk" e1))
+              ((res/Ok lut65)
+               (match (mf/frame-make-packed 1 1 'rgba8 (u8-vec-make 4 99) fl)
+                 ((res/Err _) (chk nil "lut65-1x1-src" e1))
+                 ((res/Ok f1)
+                  (let ((sp (mp/pipe-spec (mp/OrderGradeThenResize) (myuv/YuvLibyuvBt601)
+                                          (res/Some lut65) nil (mp/NoResize))))
+                    (match (mp/pipeline-admit f1 sp 1 nil fl pl-big)
+                      ((res/Err msg) (chk nil (cat "lut65-admit:" msg) e1))
+                      ((res/Ok plan)
+                       (let* ((wb (mp/pipeplan-working-bytes plan))
+                              (wk (mp/pipeplan-work plan)))
+                         (chk (and (fx> wb 3295500)
+                                   (res/ok-p (mp/pipeline-run f1 sp fl (mf/pipeline-limits wb wk)))
+                                   (res/err-p (mp/pipeline-run f1 sp fl (mf/pipeline-limits (fx- wb 1) wk))))
+                              "lut65-b-shared-boundary" e1))))))))))
+           ;; 4) media_par 1 MiB transfer cap on ACTUAL direct-pool B=4 (with pre-existing live 2 MiB slab held by caller):
+           ;;    4096x256 RGBA B=4 -> each band 4096x64 = 1,048,576 raw -> cap_align = 1,048,640 >= 1,048,576 -> REJECT!
+           ;;    4096x252 RGBA B=4 -> each band 4096x63 = 1,032,192 raw -> cap_align = 1,032,256 < 1,048,576 -> ACCEPT!
+           (live-slab (u8-vec-make 2097152 33))
+           (e3
+            (match (mf/frame-make-packed 4096 256 'rgba8 (u8-vec-make (fx* 4096 (fx* 256 4)) 10) fl)
+              ((res/Err _) (chk nil "par-1m-big-src" e2))
+              ((res/Ok fbig)
+               (match (mf/frame-make-packed 4096 252 'rgba8 (u8-vec-make (fx* 4096 (fx* 252 4)) 10) fl)
+                 ((res/Err _) (chk nil "par-1m-ok-src" e2))
+                 ((res/Ok fok)
+                  (let* ((sp (mp/pipe-spec (mp/OrderGradeThenResize) (myuv/YuvLibyuvBt601)
+                                           (res/None) nil (mp/NoResize)))
+                         (r-rej (mpar/par-run-bands fbig sp 4 fl pl-big))
+                         (r-ok (mpar/par-run-bands fok sp 4 fl pl-big)))
+                    ;; Read live-slab AFTER both pool calls so it remains live across both transfers!
+                    (chk (and (err-eq? r-rej "media: parallel band output exceeds 1 MiB transfer cap; use serial media_pipeline")
+                              (res/ok-p r-ok)
+                              (fx= (u8-vec-ref live-slab 0) 33)
+                              (fx= (u8-vec-ref live-slab 2097151) 33))
+                         "par-b4-1mib-transfer-cap-with-live-slab" e2)))))))
+           ;; 5) Shared rem_work cross-phase preflight: 3 stages (48 work) + 10 bands (80 work) = 128 preflight.
+           ;;    With max-work = 80: stage walk spends 48 (leaves 32), band-span walk aborts at band 4!
+           (e4
+            (match (mf/frame-make-packed 4 20 'rgba8 (u8-vec-make (fx* 4 (fx* 20 4)) 55) fl)
+              ((res/Err _) (chk nil "remw-src" e3))
+              ((res/Ok f20)
+               (let ((sp (mp/pipe-spec (mp/OrderGradeThenResize) (myuv/YuvLibyuvBt601)
+                                       (res/None)
+                                       (list (mfilt/FilterBrightness 1)
+                                             (mfilt/FilterContrast 256)
+                                             (mfilt/FilterSaturation 256))
+                                       (mp/DoResize 4 10 (mres/ResizeArea)))))
+                 (chk (err-eq? (mp/pipeline-admit f20 sp 10 nil fl (mf/pipeline-limits 1048576 80))
+                               "media: work limit exceeded during admission")
+                      "shared-rem-work-cross-phase" e3))))))
+      e4))
+
+  ;; Verifies par-default-bands ceiling division stays overflow-free for 61-bit heights near MAX_FIXNUM.
+  (def test-par-default-bands-overflow ((errs (list str))) -> (list str)
+    (chk (and (fx= (mpar/par-default-bands 1 1152921504606846975 4) 126)
+              (fx= (mpar/par-default-bands 0 1152921504606846975 4) 16)
+              (fx= (mpar/par-default-bands 1 1 4) 1)
+              (fx= (mpar/par-default-bands 1 100 4) 16))
+         "par-default-bands-61bit-wrap" errs)))
