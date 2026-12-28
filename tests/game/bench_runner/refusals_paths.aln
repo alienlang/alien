@@ -1,0 +1,67 @@
+;;; tests/game/bench_runner/refusals_paths.aln -- Bad command lines and report paths for test_games_bench_runner.aln.
+
+(module bench_runner.refusals_paths
+  (import sh :as sh)
+  (import bench_runner.support :only (chk Ctx expect-fail has-text pass))
+  (import bench_runner.checkout :only (run-elf run-outside))
+  (import bench_runner.refusals_programs :only (check-blocked-tools program-impostors programs-refused))
+  (export check-refusals)
+
+  ;; Command lines that must end with status 2 and the usage line.
+  (def- check-usage ((ctx Ctx) (root str) (cases (list (list str)))) -> bool (!io !exec)
+    (or (null cases)
+        (and (expect-fail (string-join (car cases) " ") (run-elf ctx root root nil (car cases)) 2
+                          "usage: run_all_benchmarks.aln [--out-dir DIR | --self-test | --help]")
+             (check-usage ctx root (cdr cases)))))
+
+  ;; Command line, tool and output path errors.
+  (def check-refusals ((ctx Ctx) (root str)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((games (cat root "/bench/games"))
+           (out (cat root "/out")))
+      (sh/mkdir-p (cat out "/results.json"))
+      (sh/mkdir-p (cat root "/link"))
+      (sh/exec-cmd (list "ln" "-s" "/dev/null" (cat root "/link/results_g4.json")) "")
+      (and (check-usage ctx root
+             (list (list "--selftest") (list "--self-test" "x") (list "--out-dir") (list "--out-dir" "")
+                   (list "--out-dir" "--self-test") (list "--out-dir" "a" "b") (list "--help" "x")
+                   (list "bench") (list "")))
+           (let ((r (run-elf ctx root "/" nil (list "--self-test"))))
+             (chk (and (fx= (at r 0) 0) (equal (at r 1) "[PASS] run_all_benchmarks validator self-test\n"))
+                  "--self-test"))
+           (let ((r (run-elf ctx root "/" nil (list "--help"))))
+                (chk (and (fx= (at r 0) 0) (has-text (at r 1) "usage:")) "--help"))
+           (expect-fail "outside any checkout" (run-outside ctx root) 1
+                        "no Alien checkout around the working directory")
+           (expect-fail "absent --out-dir" (run-elf ctx root root nil (list "--out-dir" "nowhere")) 1
+                        "no such directory: ")
+           (expect-fail "file as --out-dir" (run-elf ctx root root nil (list "--out-dir" "log")) 1 "no such directory: ")
+           (expect-fail "directory as report" (run-elf ctx root root nil (list "--out-dir" out)) 1 "not a regular file: ")
+           (expect-fail "link as report" (run-elf ctx root root nil (list "--out-dir" "link")) 1 "not a regular file: ")
+           (expect-fail "bad NODE_BIN" (run-elf ctx root root (list (cons "NODE_BIN" "log")) nil) 1
+                        "NODE_BIN does not name an executable file")
+           (expect-fail "NODE_BIN is a directory" (run-elf ctx root root (list (cons "NODE_BIN" "/usr")) nil) 1
+                        "NODE_BIN does not name an executable file")
+           (expect-fail "bad BUN_BIN" (run-elf ctx root root (list (cons "BUN_BIN" "bun-missing")) nil) 1
+                        "BUN_BIN does not name an executable file")
+           (check-blocked-tools ctx root)
+           (chk (write-file (cat root "/user/bin/bun") "") "write bun")
+           (expect-fail "bun in ~/bin is not executable" (run-elf ctx root root nil nil) 1
+                        "HOME does not name an executable file")
+           (chk (sys-unlink (cat root "/user/bin/bun")) "unlink bun")
+           (expect-fail "no node" (run-elf ctx root root (list (cons "PATH" "bin::/nonexistent")) nil) 1
+                        "node not found in PATH")
+           (chk (sys-rename (cat root "/build/games/nebula_drop.wasm") (cat root "/nebula")) "hide a game")
+           (expect-fail "game missing" (run-elf ctx root root nil nil) 1
+                        "missing or not a regular file: build/games/nebula_drop.wasm")
+           (chk (fx= (at (sh/exec-cmd (list "mkfifo" (cat root "/build/games/nebula_drop.wasm")) "") 0) 0) "mkfifo")
+           (expect-fail "game is a FIFO" (run-elf ctx root root nil nil) 1
+                        "missing or not a regular file: build/games/nebula_drop.wasm")
+           (chk (sys-rename (cat root "/nebula") (cat root "/build/games/nebula_drop.wasm")) "restore the game")
+           (chk (sh/chmod 420 (cat root "/build/alien")) "chmod")
+           (expect-fail "no compiler" (run-elf ctx root root nil nil) 1
+                        "no executable build/alien and build/alien-run in ")
+           (chk (sh/chmod 493 (cat root "/build/alien")) "chmod")
+           (programs-refused ctx root (list "build/alien" "build/alien-run") (program-impostors))
+           (chk (fx= (len (sys-readdir games)) 5) "a run left a file beside its reports")
+           (chk (null (sys-readdir (cat root "/tmp"))) "a run left files in TMPDIR")
+           (pass "bad command lines, tools and report paths are refused")))))

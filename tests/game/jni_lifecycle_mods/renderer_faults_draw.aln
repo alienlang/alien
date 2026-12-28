@@ -1,0 +1,38 @@
+;;; tests/game/jni_lifecycle_mods/renderer_faults_draw.aln -- Rejected display lists: copy exceptions and lengths out of range.
+
+(module jni_lifecycle_mods.renderer_faults_draw
+  (import android_mock_env :only (wd wd! mk-mock-arr))
+  (import jni_lifecycle_mods.assertions :only (chk))
+  (import jni_lifecycle_mods.renderer_faults_recorder :only (clear-counts nothing-drawn? recorded-draw))
+  (export verify-draw-faults)
+
+  (extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+
+  ;; An exception from the display-list copy must keep the frame unparsed and undrawn, and a packet one byte
+  ;; past either end of the accepted range must not be copied at all. The oversized array carries no data
+  ;; pointer, so a bridge that copies it records a mock fault as well.
+  (def verify-draw-faults ((env int) (glh int) (arr int) (rec int)) -> i64 (!io !ffi)
+    (let* ((_ (clear-counts glh))
+           (_ (wd! env 304 1))
+           (_ (recorded-draw env glh arr rec))
+           (held (fx= (wd env 16) 1))
+           (_ (wd! env 16 0))
+           (exc (chk (and held (nothing-drawn? glh rec)) "pending exception after the display-list copy"))
+           (raw (c-calloc 39 1))
+           (short (mk-mock-arr 39 raw))
+           (over (mk-mock-arr 0 0))
+           (rc (if (or (= raw 0) (= short 0) (= over 0))
+                 (chk nil "AGDL length allocation")
+                 (let* ((_ (ffi-write-i32 over 0 524289))
+                        (_ (clear-counts glh))
+                        (gets (wd env 288))
+                        (faults (wd env 24))
+                        (_ (recorded-draw env glh short rec))
+                        (_ (recorded-draw env glh over rec)))
+                   (chk (and (fx= (wd env 288) gets) (fx= (wd env 24) faults) (nothing-drawn? glh rec))
+                        "AGDL lengths 39 and 524289 are never copied")))))
+      (c-free over)
+      (c-free short)
+      (c-free raw)
+      (fx+ exc rc))))

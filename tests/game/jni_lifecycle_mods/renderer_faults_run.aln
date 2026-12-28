@@ -1,0 +1,25 @@
+;;; tests/game/jni_lifecycle_mods/renderer_faults_run.aln -- Step, draw, teardown and heap faults against one GL recorder.
+
+(module jni_lifecycle_mods.renderer_faults_run
+  (import jni_lifecycle_mods.assertions :only (chk))
+  (import jni_lifecycle_mods.boot_and_step :only (verify-step-faults))
+  (import jni_lifecycle_mods.renderer_faults_draw :only (verify-draw-faults))
+  (import jni_lifecycle_mods.renderer_faults_teardown :only (verify-jni-destroy))
+  (import jni_lifecycle_mods.renderer_faults_heap :only (verify-heap-failures))
+  (export verify-jni-faults)
+
+  (extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+
+  ;; Run the step, draw, teardown and heap faults against one GL recorder.
+  (def verify-jni-faults ((env int) (glh int) (arr int) (agin int) (agov int) (pcm int) (pcm-raw int)) -> i64 (!io !ffi)
+    (let ((rec (c-calloc 131 8)))
+      (if (= rec 0)
+        (chk nil "fault recorder allocation")
+        (let* ((_ (ffi-write-ptr rec 8 (ffi-read-ptr glh 56)))
+               (fails (fx+ (verify-step-faults env agin agov)
+                           (fx+ (verify-draw-faults env glh arr rec)
+                                (fx+ (verify-jni-destroy env rec)
+                                     (verify-heap-failures env glh arr pcm pcm-raw rec))))))
+          (c-free rec)
+          fails)))))

@@ -1,0 +1,36 @@
+;;; tests/game/bench_g4/stdio_mods/limits_fsize_range.aln -- Limits out of order or out of range.
+
+(module bench_g4.stdio_mods.limits_fsize_range
+  (export out-of-range-rows-ok)
+  (import bench_g4.support :only (chk))
+  (import bench_g4.stdio_mods.limits_fsize_parse :only (fsize-err-p))
+
+  ;; Soft limits above the hard one, limits past the unsigned 64-bit range, negative limits, a row not at the line start and empty text.
+  (def out-of-range-rows-ok () -> bool !io
+    (and (chk (fsize-err-p "Max file size             4096                 10                   bytes\n")
+              "parse-fsize-limit rejects soft > hard (4096 > 10)")
+         (chk (fsize-err-p "Max file size             10000                7                    bytes\n")
+              "parse-fsize-limit rejects soft > hard (10000 > 7)")
+         (chk (fsize-err-p "Max file size             1                    0                    bytes\n")
+              "parse-fsize-limit rejects soft > hard (1 > 0)")
+         (chk (fsize-err-p "Max file size             18446744073709551614 18446744073709551613 bytes\n")
+              "parse-fsize-limit rejects equal-length soft > hard")
+         (chk (fsize-err-p "Max file size             unlimited            7                    bytes\n")
+              "parse-fsize-limit rejects unlimited soft with finite hard 7")
+         (chk (fsize-err-p "Max file size             unlimited            100                  bytes\n")
+              "parse-fsize-limit rejects unlimited soft with finite hard 100")
+         (chk (fsize-err-p "Max file size             unlimited            18446744073709551614 bytes\n")
+              "parse-fsize-limit rejects unlimited soft with u64_max-1 hard")
+         (chk (fsize-err-p "Max file size             18446744073709551615 unlimited            bytes\n")
+              "parse-fsize-limit rejects soft UINT64_MAX")
+         (chk (fsize-err-p "Max file size             999999999999999999999999999999 unlimited  bytes\n")
+              "parse-fsize-limit rejects soft >> UINT64_MAX")
+         (chk (fsize-err-p "Max file size             4096                 18446744073709551615 bytes\n")
+              "parse-fsize-limit rejects hard UINT64_MAX")
+         (chk (fsize-err-p "Max file size             4096                 999999999999999999999999999999 bytes\n")
+              "parse-fsize-limit rejects hard >> UINT64_MAX")
+         (chk (fsize-err-p "x Max file size           100                  100                  bytes\n")
+              "parse-fsize-limit requires exact line start")
+         (chk (fsize-err-p "Max file size             -1                   100                  bytes\n")
+              "parse-fsize-limit rejects negative")
+         (chk (fsize-err-p "") "parse-fsize-limit rejects empty input"))))

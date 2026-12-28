@@ -1624,6 +1624,28 @@
       "tests/game/native_host/leaf_driver_mods/support.aln"
     ))
 
+  (def- xrt-fmt-check-test-files-16 () -> (list str)
+    (list
+      "tests/game/bench_g4/stdio_mods/limits_fsize_accept.aln"
+      "tests/game/bench_g4/stdio_mods/limits_fsize_parse.aln"
+      "tests/game/bench_g4/stdio_mods/limits_fsize_range.aln"
+      "tests/game/bench_g4/stdio_mods/limits_fsize_repeat.aln"
+      "tests/game/bench_g4/stdio_mods/limits_fsize_shape.aln"
+      "tests/game/bench_runner/refusals_controls.aln"
+      "tests/game/bench_runner/refusals_paths.aln"
+      "tests/game/bench_runner/refusals_programs.aln"
+      "tests/game/core_mods/oracles_edges_scalar.aln"
+      "tests/game/core_mods/oracles_edges_scalar_wire_run.aln"
+      "tests/game/core_mods/oracles_edges_sectors.aln"
+      "tests/game/core_mods/oracles_edges_wire.aln"
+      "tests/game/jni_lifecycle_mods/renderer_faults_draw.aln"
+      "tests/game/jni_lifecycle_mods/renderer_faults_heap.aln"
+      "tests/game/jni_lifecycle_mods/renderer_faults_recorder.aln"
+      "tests/game/jni_lifecycle_mods/renderer_faults_run.aln"
+      "tests/game/jni_lifecycle_mods/renderer_faults_teardown.aln"
+      "tests/game/jni_lifecycle_mods/renderer_faults.aln"
+    ))
+
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).
   (def- xrt-fmt-check-test-files-13 () -> (list str)
     (list
@@ -2164,7 +2186,7 @@
 
   ;; Formatter manifest for test sources in the runner's original order; every entry is a path string passed to alien-fmt.
   (def xrt-fmt-check-test-files () -> (list str)
-    (append (xrt-fmt-check-test-files-01) (append (xrt-fmt-check-test-files-02) (append (xrt-fmt-check-test-files-03) (append (xrt-fmt-check-test-files-04) (append (xrt-fmt-check-test-files-05) (append (xrt-fmt-check-test-files-06) (append (xrt-fmt-check-test-files-07) (append (xrt-fmt-check-test-files-08) (append (xrt-fmt-check-test-files-09) (append (xrt-fmt-check-test-files-10) (append (xrt-fmt-check-test-files-11) (append (append (xrt-fmt-check-test-files-12) (xrt-fmt-check-test-files-13)) (append (append (append (xrt-fmt-check-test-files-13) (xrt-fmt-check-test-files-14)) (append (append (xrt-fmt-check-test-files-14) (xrt-fmt-check-test-files-15)) (append (xrt-fmt-check-test-files-15) (xrt-fmt-check-test-files-16)))) (xrt-fmt-check-test-files-native-aux)))))))))))))))
+    (append (xrt-fmt-check-test-files-01) (append (xrt-fmt-check-test-files-02) (append (xrt-fmt-check-test-files-03) (append (xrt-fmt-check-test-files-04) (append (xrt-fmt-check-test-files-05) (append (xrt-fmt-check-test-files-06) (append (xrt-fmt-check-test-files-07) (append (xrt-fmt-check-test-files-08) (append (xrt-fmt-check-test-files-09) (append (xrt-fmt-check-test-files-10) (append (xrt-fmt-check-test-files-11) (append (append (xrt-fmt-check-test-files-12) (xrt-fmt-check-test-files-13)) (append (append (append (xrt-fmt-check-test-files-13) (xrt-fmt-check-test-files-14)) (append (append (xrt-fmt-check-test-files-14) (xrt-fmt-check-test-files-15)) (append (append (xrt-fmt-check-test-files-15) (xrt-fmt-check-test-files-16)) (xrt-fmt-check-test-files-16)))) (xrt-fmt-check-test-files-native-aux)))))))))))))))
 
   ;; Use the shared library package dispatcher for selector-based jobs.
   (def- pkg-job ((label str) (selectors (list str))) -> XrtLibJobSpec

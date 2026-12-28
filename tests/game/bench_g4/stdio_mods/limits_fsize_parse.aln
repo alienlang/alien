@@ -1,0 +1,14 @@
+;;; tests/game/bench_g4/stdio_mods/limits_fsize_parse.aln -- Outcomes of parse-fsize-limit.
+
+(module bench_g4.stdio_mods.limits_fsize_parse
+  (export fsize-ok-p fsize-err-p)
+  (import games_bench_host :as host)
+  (import result :as res)
+
+  ;; True when parse-fsize-limit returns Ok equal to want.
+  (def fsize-ok-p ((text str) (want int)) -> bool
+    (match (host/parse-fsize-limit text) ((res/Ok v) (= v want)) ((res/Err _) nil)))
+
+  ;; True when parse-fsize-limit returns Err.
+  (def fsize-err-p ((text str)) -> bool
+    (match (host/parse-fsize-limit text) ((res/Err _) t) ((res/Ok _) nil))))

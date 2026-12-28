@@ -1,0 +1,33 @@
+;;; tests/game/jni_lifecycle_mods/renderer_faults_teardown.aln -- Order of the GL calls when JNI destroys a renderer.
+
+(module jni_lifecycle_mods.renderer_faults_teardown
+  (import android_mock_env :only (wd wd!))
+  (import jni_lifecycle_mods.assertions :only (chk))
+  (export verify-jni-destroy)
+
+  (extern-c c-state "jni_test_state" () -> c-ptr)
+  (extern-c jni-gl-init "Java_org_alienlang_games_AlienGameBridge_nativeGlInit"
+            ((env c-ptr) (cls c-ptr)) -> c-ptr)
+  (extern-c jni-gl-destroy "Java_org_alienlang_games_AlienGameBridge_nativeGlDestroy"
+            ((env c-ptr) (cls c-ptr) (h c-ptr)) -> void)
+
+  ;; Compare the GL recorder word for word with want, from word i on.
+  (def- rec-matches ((rec int) (want (list i64)) (i i64)) -> bool !ffi
+    (if (null want)
+      (fx= i (wd rec 0))
+      (and (fx< i (wd rec 0)) (fx= (wd rec (fx+ 16 (fx* i 8))) (car want))
+           (rec-matches rec (cdr want) (fx+ i 1)))))
+
+  ;; Destroying a renderer through JNI must delete its buffer, vertex array and program, in that order, while
+  ;; the context is still current. The GLES3 driver checks the same teardown below the bridge.
+  (def verify-jni-destroy ((env int) (rec int)) -> i64 (!io !ffi)
+    (let ((glh (jni-gl-init env (ffi-null-ptr))))
+      (if (= glh 0)
+        (chk nil "nativeGlInit for the teardown transcript")
+        (progn
+          (wd! rec 0 0)
+          (ffi-write-ptr (c-state) 56 rec)
+          (jni-gl-destroy env (ffi-null-ptr) glh)
+          (ffi-write-ptr (c-state) 56 (ffi-null-ptr))
+          (chk (rec-matches rec (list (byte "b" 0) 1 9 (byte "d" 0) 1 8 (byte "X" 0) 7) 0)
+               "nativeGlDestroy deletes the buffer, vertex array and program"))))))
