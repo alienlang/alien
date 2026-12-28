@@ -1,0 +1,50 @@
+;;; tests/ml/ffi/cuda_leaves/w29_pure_drivers/dw_guard_calls.aln -- Calls the static inline functions of
+;;; ext/ml/dw_gpu/dw_guards.h from Alien.
+;;;
+;;; dw_host_whitebox_test.aln compiles the header into a C table, and dw_test_fn returns its i-th function. The indices here
+;;; follow that table. dw_host_whitebox_cabi.aln and c9d_oracle_driver.aln share these calls, so both test the header itself.
+
+(module w29_pure_drivers.dw_guard_calls
+  (export plan! plan-equal hint-i64 hint-u64 mask-tail! sort-flags join-dicts bf16-ok fp16-ok fp8-ok scale-ok validate)
+
+  (extern-c dw-fn "dw_test_fn" ((i i32)) -> c-ptr)
+
+  ;; int dw_compute_plan_inline(cfg, plan).
+  (def plan! ((c int) (p int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (dw-fn 0) c p))
+
+  ;; int dw_arena_plan_equal_inline(a, b).
+  (def plan-equal ((a int) (b int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (dw-fn 1) a b))
+
+  ;; int dw_validate_dense_hint_i64(lo, hi, cap, &span).
+  (def hint-i64 ((lo int) (hi int) (cap int) (span int)) -> i64 !ffi
+    (call-c-fn (c-fn (int int u64 c-ptr) -> i32) (dw-fn 2) lo hi cap span))
+
+  ;; int dw_validate_dense_hint_u64(lo, hi, cap, &span).
+  (def hint-u64 ((lo int) (hi int) (cap int) (span int)) -> i64 !ffi
+    (call-c-fn (c-fn (u64 u64 u64 c-ptr) -> i32) (dw-fn 3) lo hi cap span))
+
+  ;; void dw_mask_valid_tail(words, rows).
+  (def mask-tail! ((words int) (rows int)) -> bool !ffi
+    (call-c-fn (c-fn (c-ptr u64) -> void) (dw-fn 4) words rows)
+    t)
+
+  ;; int dw_validate_sort_flags(flags, dtype).
+  (def sort-flags ((flags i64) (ty i64)) -> i64 !ffi (call-c-fn (c-fn (u32 u32) -> i32) (dw-fn 5) flags ty))
+
+  ;; int dw_validate_join_dicts(left, right).
+  (def join-dicts ((l int) (r int)) -> i64 !ffi (call-c-fn (c-fn (u64 u64) -> i32) (dw-fn 6) l r))
+
+  ;; int dw_validate_bf16_bits(uint16_t).
+  (def bf16-ok ((b i64)) -> i64 !ffi (call-c-fn (c-fn (u16) -> i32) (dw-fn 7) b))
+
+  ;; int dw_validate_fp16_bits(uint16_t).
+  (def fp16-ok ((b i64)) -> i64 !ffi (call-c-fn (c-fn (u16) -> i32) (dw-fn 8) b))
+
+  ;; int dw_validate_fp8_e4m3_bits(uint8_t).
+  (def fp8-ok ((b i64)) -> i64 !ffi (call-c-fn (c-fn (u8) -> i32) (dw-fn 9) b))
+
+  ;; int dw_validate_scale_f32(s) of the f32 with these bits.
+  (def scale-ok ((bits i64)) -> i64 !ffi (call-c-fn (c-fn (f32) -> i32) (dw-fn 10) (f32-bits->f64 bits)))
+
+  ;; int dw_validate_config(cfg).
+  (def validate ((c int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr) -> i32) (dw-fn 11) c)))

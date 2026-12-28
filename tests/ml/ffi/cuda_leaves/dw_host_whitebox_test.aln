@@ -15,7 +15,8 @@
 ;; Raises with msg unless ok holds.
 (def- chk! ((msg str) (ok bool)) -> bool (if ok t (error (cat "dw_host_whitebox_test: " msg))))
 
-;; C translation unit that hands the headers' static inline functions to the host program by index and holds main.
+;; C translation unit that hands the headers' static inline functions to Alien by index, in the order of
+;; w29_pure_drivers/dw_guard_calls.aln. It also holds main, unless a program with its own main defines DW_TABLE_ONLY.
 (def- table-src () -> str
   (string-join
     (list "#include \"dw_guards.h\"" "typedef void (*dw_fn)(void);"
@@ -34,7 +35,8 @@
           "        (dw_fn)dw_validate_fp8_e4m3_bits,"
           "        (dw_fn)dw_validate_scale_f32,"
           "        (dw_fn)dw_validate_config};"
-          "    return fns[i];" "}" "int main(void) { return dw_host_whitebox_main(); }" "")
+          "    return fns[i];" "}"
+          "#ifndef DW_TABLE_ONLY" "int main(void) { return dw_host_whitebox_main(); }" "#endif" "")
     "\n"))
 
 ;; Writes the C table and the host program compiled for target into dir and returns both link inputs. The drain model calls

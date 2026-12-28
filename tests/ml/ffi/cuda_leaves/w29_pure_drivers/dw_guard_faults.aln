@@ -1,0 +1,60 @@
+;;; tests/ml/ffi/cuda_leaves/w29_pure_drivers/dw_guard_faults.aln -- Planted faults in the wrappers of ext/ml/dw_gpu/dw_guards.h.
+;;;
+;;; Gate 4 of m18_c9d_dw_arena_guards_fs_test.aln builds c9d_oracle_driver.aln against a private copy of the header with one
+;;; fault at a time and requires the named check to fail. Every static inline function of the header needs a fault here.
+
+(module w29_pure_drivers.dw_guard_faults
+  (import str :as s)
+  (export Fault fault-fn fault-want faults plant unplanted)
+
+  ;; Replaces old with new inside the wrapper fn. The driver must then fail its check want, or trap under UBSan if want is "".
+  (struct Fault (fn str) (old str) (new str) (want str))
+
+  ;; Wrong status, size, constant, cast, argument order and null handling, and last an overflow that changes no result.
+  (def faults () -> (list Fault)
+    (list
+      (make-fault "dw_compute_plan_inline" "sizeof(*out_plan))" "sizeof(*cfg))" "budget")
+      (make-fault "dw_compute_plan_inline" "sizeof(*out_plan))" "sizeof(*out_plan)) & 1" "cfg wins over null")
+      (make-fault "dw_compute_plan_inline" "return (int)" "return out_plan == NULL ? DW_OK : (int)" "null plan")
+      (make-fault "dw_validate_config" "return (int)" "return cfg == NULL ? DW_OK : (int)" "null validate")
+      (make-fault "dw_validate_config" "sizeof(*cfg))" "sizeof(*cfg)) & 1" "same validate")
+      (make-fault "dw_arena_plan_equal_inline" "(a, sizeof(*a), b," "(a, sizeof(*a), b != NULL ? a : b," "eq bit")
+      (make-fault "dw_arena_plan_equal_inline" "sizeof(*b))" "sizeof(DwConfig))" "eq bit")
+      (make-fault "dw_validate_dense_hint_i64" "dense_cap, 1," "dense_cap, 0," "hint i64")
+      (make-fault "dw_validate_dense_hint_i64" "(uint64_t)hmin" "(uint32_t)hmin" "hint i64")
+      (make-fault "dw_validate_dense_hint_u64" "dense_cap, 0," "dense_cap, 1," "hint u64")
+      (make-fault "dw_validate_dense_hint_u64" "(hmin, hmax," "(hmax, hmin," "hint u64")
+      (make-fault "dw_mask_valid_tail" "+ 1u) * 4" "+ 0u) * 4" "tail")
+      (make-fault "dw_mask_valid_tail" "bytes, n_rows)" "bytes, n_rows - 1u)" "tail")
+      (make-fault "dw_validate_sort_flags" "(sort_flags, dtype)" "(dtype, sort_flags)" "sort flags")
+      (make-fault "dw_validate_sort_flags" ", dtype)" ", (uint8_t)dtype)" "sort flags")
+      (make-fault "dw_validate_join_dicts" "(left_dict_id == right_dict_id)"
+                  "((uint32_t)left_dict_id == (uint32_t)right_dict_id)" "join dictionaries")
+      (make-fault "dw_validate_join_dicts" "DW_ERR_INVALID_ARG" "DW_ERR_PLAN_INVALID" "join dictionaries")
+      (make-fault "dw_validate_bf16_bits" "(b)" "(b & 0x7FFEu)" "bf16 bits")
+      (make-fault "dw_validate_fp16_bits" ">> 10" ">> 11" "fp16 bits")
+      (make-fault "dw_validate_fp8_e4m3_bits" "(x & 0x7Fu)" "x" "fp8 bits")
+      (make-fault "dw_validate_scale_f32" "(s)" "((float)(s * 1.0000001))" "scale bits")
+      (make-fault "dw_mask_valid_tail" "int64_t bytes"
+                  "volatile int top = INT32_MAX; top += (int)(n_rows & 1u); int64_t bytes" "")))
+
+  ;; The header text with fault f planted. The old text must occur exactly once in the body of the wrapper.
+  (def plant ((hdr str) (f Fault)) -> str
+    (let* ((start (string-find hdr (cat " " (fault-fn f) "(") 0))
+           (end (if (fx< start 0) -1 (string-find hdr "\n}" start)))
+           (p (if (fx< end 0) -1 (string-find hdr (fault-old f) start)))
+           (q (fx+ p (len (fault-old f)))) (again (if (fx< p 0) -1 (string-find hdr (fault-old f) q))))
+      (if (or (fx< p 0) (fx> q end) (and (fx>= again 0) (fx< again end)))
+        (error (cat "dw_guard_faults: cannot plant \"" (fault-old f) "\" once in " (fault-fn f)))
+        (cat (sub hdr 0 p) (fault-new f) (sub hdr q (len hdr))))))
+
+  ;; Whether some fault of fs is in the wrapper fn.
+  (def- planted? ((fn str) (fs (list Fault))) -> bool
+    (if (null fs) nil (or (equal (fault-fn (car fs)) fn) (planted? fn (cdr fs)))))
+
+  ;; Names of the static inline functions of the header text, from position i, that have no fault.
+  (def unplanted ((hdr str) (i i64)) -> (list str)
+    (let ((k (string-find hdr "static inline " i)))
+      (if (fx< k 0) nil
+        (let* ((p (string-find hdr "(" k)) (name (car (reverse (s/split-ws (sub hdr k p))))) (more (unplanted hdr p)))
+          (if (planted? name (faults)) more (cons name more)))))))
