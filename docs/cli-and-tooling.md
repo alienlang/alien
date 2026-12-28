@@ -1949,6 +1949,17 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 - **`--wasm-strip`:** `wasm32`: omit the custom `name` section.
 - **`--wasm-min-pages <N>`:** `wasm32`: initial linear memory floor in 64 KiB pages, `1..65536` (default `min(128, max-pages)`; actual initial pages = `max(image pages, N)`).
 - **`--wasm-max-pages <N>`:** `wasm32`: linear memory maximum in 64 KiB pages, `1..65536` (default `4096` = 256 MiB; e.g. `32768` = 2 GiB).
+  - The copying GC (every profile except `--wasm-embedded`) evacuates the old generation into a second mapping when it can,
+    and otherwise compacts it in place. In-place collections need no extra room, but each one passes over the whole old
+    generation, and they become more frequent as the live set nears the maximum. In the default profile, 300 rounds that
+    each dropped 4 MB took 17 major collections with 30% of 256 MiB retained, 22 with 70%, 39 with 86% and 220 with 94%.
+  - One mapping holds at most 1 GiB, whatever the maximum, so a larger old generation is always compacted in place. One
+    object is at most 512 MiB.
+  - A host can grant an imported memory less than the module declares. The same rules then apply to the memory that it
+    grants.
+  - Running a `wasm32-wasi` program with your own loader on Node 22? Start it with `node --no-turbo-fast-api-calls`; Node
+    can otherwise crash in its own `fd_write` (exit 139) after memory has grown
+    ([details](multi-target.md)).
 - **`--wasm-stack-size <KiB>`:** `wasm32`: shadow root stack size in KiB, `128..16384` (default `1024` KiB; `192` KiB under `--wasm-compact`; 64 KiB red zone preserved; validated against `--wasm-max-pages`).
 - **`--wasm-import-memory`:** `wasm32-web` only: import non-shared `env.memory` with certified `(init-pages, max-pages)` limits and omit section 5 (no defined memory).
 - **`--wasm-minimal-abi`:** `wasm32 --lib` only (requires `--wasm-no-eh` or `--wasm-embedded`): export only

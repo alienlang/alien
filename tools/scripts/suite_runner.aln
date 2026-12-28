@@ -482,10 +482,13 @@
   ;; The WASI loader the wasm mode runs under Node: instantiate the module, run it, fail closed on any nonzero or
   ;; non-integer status (never letting POSIX exit truncate multiples of 256 to 0 or mimic 124/137), and set
   ;; `process.exitCode` (never calling `process.exit`, which can drop buffered output on a full pipe) after emitting
-  ;; the completion marker on exit 0.
+  ;; the completion marker on exit 0. Fast API calls stay off: Node 22's fast `fd_write` can collect the V8 heap inside
+  ;; the call, which crashes the host (exit 139) once a suite has grown linear memory by tens of megabytes.
   (def- wasi-loader () -> str
-    (cat "import fs from 'node:fs';\n"
+    (cat "import v8 from 'node:v8';\n"
+         "import fs from 'node:fs';\n"
          "import {WASI} from 'node:wasi';\n"
+         "v8.setFlagsFromString('--no-turbo-fast-api-calls');\n"
          "const wasi = new WASI({version: 'preview1', returnOnExit: true});\n"
          "const mod = await WebAssembly.compile(fs.readFileSync(process.argv[2]));\n"
          "const inst = await WebAssembly.instantiate(mod, wasi.getImportObject());\n"

@@ -311,17 +311,14 @@ Target packaging under [`ext/media_mobile/`](../ext/media_mobile/README.md):
   - `sdk.extractMeta(data)` returns `{ icc, exif, xmp, hasIcc, hasExif, hasXmp, totalBytes, xmpText }` with full TypeScript definitions (`index.d.ts`, `index.d.mts`).
   - Pre-allocates fixed exchange buffers, normalizes all linear-memory pointers with `>>> 0`, reacquires typed-array views after every Wasm call, and stops the object (`AMM_ERR_TRAPPED`) on any runtime trap or `0` trap sentinel, except once per call when a used heap is full.
   - **Many pictures on one object:** a 12 MP progressive JPEG or lossless WebP leaves 87 to 99 MB of dead data in the
-    old generation. The copying collector needs a second space of that size to find it dead, which no longer fits
-    below the 256 MiB maximum. A public call that finds a used heap full therefore runs again in a new instance of the
-    same compiled module (about 1 ms to start), at most once, and the old instance is dropped. Limits do not change,
-    and `memoryByteLength` can go down between calls.
+    old generation. A second space of that size no longer fits below the 256 MiB maximum, so the collector compacts the
+    old generation in place and the next picture runs in the same instance. A public call that still finds a used heap
+    full runs again in a new instance of the same compiled module (about 1 ms to start), at most once, and the old
+    instance is dropped. Limits do not change, and `memoryByteLength` can go down between calls.
   - **When the new instance fills up too:** the call throws `AMM_ERR_TRAPPED` and the object stops, so create a new
     object for the next picture. If only the result buffer is refused, the call throws `AMM_ERR_OOM` and the object stays usable.
   - **Still open:** some 12 MP PNGs fill even an empty heap and stop the object, and a 12 MP 4:2:0 JPEG does not fit
     beside a 64 MiB output buffer. Use tight buffers as in [Full decode in the Web SDK](#full-decode-in-the-web-sdk).
-  - **Compiler work that would remove this:** the in-place compaction of `--wasm-embedded` as its own flag. That preset
-    reuses the heap, but it also turns off SIMD (camera grading 1.5x to 9x slower, PNG encode 1.7x) and replaces the
-    `0` trap sentinel with a thrown trap. `alien_lib_thread_trim`, today a stub on Wasm32, could then collect between calls.
   - Requires zero `SharedArrayBuffer` or COOP/COEP headers, running cleanly in Mobile Safari, Chrome, Firefox, Node, and Bun.
 
 ### Phone photo thumbnails with default limits

@@ -382,19 +382,20 @@
 (def xa-be-wasm-rt-sys-routines ()
   '(
     ;; Anonymous mmap over linear memory: first fit (lowest address) on the address-ordered 4 KiB free list, else bump
-    ;; the break. munmap can lower the break, so reused pages below the old memory size are re-zeroed (zl <= 0: none).
+    ;; the break; a nonzero addr maps only there. munmap can lower the break, so reused pages below the old memory size are
+    ;; re-zeroed (zl <= 0: none).
     (routine "rt_wasm_sys_mmap" ((addr i64) (len i64) (prot i64) (flags i64) (fd i64) (off i64)) -> (i64)
       (attrs noguard wasm-unchecked) (if (!= fd -1) (ret -19)) (if (<= len 0) (ret -22)) (if (u> len 1073741824) (ret -12))
       (let*
         ((sz i64 (and (+ len 4095) -4096)) (prev i64 (sym-addr "rt_wasm_mm_free"))
           (cur i64 (load i64 (i64->ptr prev) 0)) (bc i64 (sym-addr "rt_wasm_mm_brk"))
           (top i64 (shl (call "rt_wasm_memory_size") 16)) (zl i64 sz))
-        (while (and (!= cur 0) (u< (load i64 (i64->ptr cur) 8) sz))
+        (while (and (!= cur 0) (or (u< (load i64 (i64->ptr cur) 8) sz) (!= (* addr (- cur addr)) 0)))
           (set! prev cur)
           (set! cur (load i64 (i64->ptr cur) 0)))
         (if (== cur 0)
           (let* ((brk i64 (load i64 (i64->ptr bc) 0)) (need i64 (+ brk sz)))
-            (if (or (u< need brk) (u> need 4294901760) (and (u> need top) (< (call "rt_wasm_memory_grow" (shr (- (+ need 65535) top) 16)) 0))) (ret -12))
+            (if (or (!= (* addr (- brk addr)) 0) (u< need brk) (u> need 4294901760) (and (u> need top) (< (call "rt_wasm_memory_grow" (shr (- (+ need 65535) top) 16)) 0))) (ret -12))
             (store i64 (i64->ptr bc) 0 need) (set! zl (select (u< need top) sz (- top brk))) (set! cur brk))
           (let ((csz i64 (load i64 (i64->ptr cur) 8)) (nxt i64 (load i64 (i64->ptr cur) 0)))
             (if (u> csz sz)

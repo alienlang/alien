@@ -1,0 +1,531 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/wasm32/wasm32_copy_gc_room_test.aln -- Copying Wasm32 GC under a linear-memory maximum. Until no
+;;; to-space can be mapped, a major collection evacuates; then `rt_wasm_gc_slide` compacts the old generation in place
+;;; instead of reporting out of memory. The cases check contents after both, at every optimization level, for strings,
+;;; vectors, maps, closures and symbols, on defined, growable and fixed imported memories, above the 1 GiB mapping limit,
+;;; after failed requests and after a dropped or moved remembered set. Bounds on major collections and pages pin that a
+;;; program that never needs the fallback collects as before. Sweeps run one program on every host limit up to 4,096 pages.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Shared fixture helpers: `n`-byte strings, lists of 1,000-byte strings keyed by index, and an exact content check.
+(def- src-lib () -> str
+  (cat "(def- copies ((b i64) (n i64)) -> str\n"
+       "  (strbuf-to-str (strbuf-push-backref! (strbuf-push-byte! (strbuf-new n) b) 1 (fx- n 1))))\n"
+       "(def- key ((i i64)) -> i64 (fx+ 65 (fxmod i 26)))\n"
+       "(def- build ((i i64) (n i64) (acc (list str))) -> (list str)\n"
+       "  (if (fx= i n) acc (build (fx+ i 1) n (cons (copies (key i) 1000) acc))))\n"
+       "(def- ok? ((x str) (n i64) (i i64)) -> bool\n"
+       "  (and (fx= (len x) n) (fx= (char-code-at x 0) (key i)) (fx= (char-code-at x (fx- n 1)) (key i))))\n"
+       "(def- intact? ((xs (list str)) (i i64)) -> bool\n"
+       "  (if (null xs) (fx= i -1) (and (ok? (car xs) 1000 i) (intact? (cdr xs) (fx- i 1)))))\n"))
+
+;; Build-and-drop loops: 200 cycles of 100 KB, then 60 of 1 MB, 50 of 4 MB and 50 of 8 MB, retaining nothing.
+(def- src-drop () -> str
+  (cat (src-lib)
+       "(def- cycles ((i i64) (n i64) (per i64)) -> bool\n"
+       "  (if (fx= i n) t (and (intact? (build 0 per nil) (fx- per 1)) (cycles (fx+ i 1) n per))))\n"
+       "(def xa-cli-main () -> i64 (!io)\n"
+       "  (if (and (cycles 0 200 100) (cycles 0 60 1000) (cycles 0 50 4000) (cycles 0 50 8000))\n"
+       "    (progn (print \"done\") 0) 1))\n"))
+
+;; Retain `keep` KB while 40 cycles each drop 4 MB: the old-gen fills past the room for a to-space.
+(def- src-retain ((keep i64)) -> str
+  (cat (src-lib)
+       "(def- cycles ((i i64) (live (list str))) -> bool\n"
+       "  (if (fx= i 40) (intact? live (fx- " (str keep) " 1))\n"
+       "    (and (intact? (build 0 4000 nil) 3999) (cycles (fx+ i 1) live))))\n"
+       "(def xa-cli-main () -> i64 (!io) (if (cycles 0 (build 0 " (str keep) " nil)) (progn (print \"done\") 0) 1))\n"))
+
+;; Drop strings of up to `top` bytes beside `keep` retained KB and a window of three strings: a request too large to
+;; evacuate beside must first collect the dead ones.
+(def- src-large ((keep i64) (top i64)) -> str
+  (cat (src-lib)
+       "(def- step ((x i64)) -> i64 (fxmod (fx+ (fx* x 1103515245) 12345) 2147483648))\n"
+       "(def- cycles ((i i64) (x i64) (live (list str)) (win (list str))) -> bool\n"
+       "  (if (fx= i 120) (intact? live (fx- " (str keep) " 1))\n"
+       "    (let* ((x1 (step x)) (n (fx+ 1000 (fxmod (fxshr x1 4) " (str top) "))) (y (copies (key i) n)))\n"
+       "      (and (ok? y n i) (cycles (fx+ i 1) x1 live (if (fx= (fxmod i 3) 0) (list y) (cons y win)))))))\n"
+       "(def xa-cli-main () -> i64 (!io)\n"
+       "  (if (cycles 0 7 (build 0 " (str keep) " nil) nil) (progn (print \"done\") 0) 1))\n"))
+
+;; Mixed live and dead objects: every round builds `n` records of nested vectors, strings, closures, maps and float
+;; vectors, keeps the first generation and the previous one, and re-reads both after the collections in between.
+(def- src-mixed () -> str
+  (cat "(def- rec ((i i64)) -> (vec any)\n"
+       "  (vec i (cat \"rec-\" (str i)) (cons i (cons (str i) nil)) (lambda ((x i64)) -> i64 (fx+ x i))\n"
+       "       (f64-vec-make 40 (f64 i)) (put (map) (str i) (vec i (fx+ i 1)))))\n"
+       "(def- gen ((i i64) (n i64) (acc (list any))) -> (list any) (if (fx= i n) acc (gen (fx+ i 1) n (cons (rec i) acc))))\n"
+       "(def- rec-ok? ((r any) (i i64)) -> bool\n"
+       "  (let ((c (vec-ref r 2)) (f (vec-ref r 4)))\n"
+       "    (and (fx= (vec-ref r 0) i) (equal (vec-ref r 1) (cat \"rec-\" (str i))) (fx= (car c) i)\n"
+       "         (equal (car (cdr c)) (str i)) (fx= (funcall (vec-ref r 3) 5) (fx+ i 5))\n"
+       "         (f64= (f64-vec-ref f 0) (f64 i)) (f64= (f64-vec-ref f 39) (f64 i))\n"
+       "         (fx= (vec-ref (get (vec-ref r 5) (str i)) 1) (fx+ i 1)))))\n"
+       "(def- gen-ok? ((xs (list any)) (i i64)) -> bool\n"
+       "  (if (null xs) (fx= i -1) (and (rec-ok? (car xs) i) (gen-ok? (cdr xs) (fx- i 1)))))\n"
+       "(def- rounds ((k i64) (n i64) (first (list any)) (prev (list any))) -> i64\n"
+       "  (if (fx= k 0) (if (gen-ok? first (fx- n 1)) n -2)\n"
+       "    (let ((next (gen 0 n nil))) (if (gen-ok? prev (fx- n 1)) (rounds (fx- k 1) n first next) -1))))\n"
+       "(def mixed ((k i64) (n i64)) -> i64 (let ((g (gen 0 n nil))) (rounds k n g g)))\n"
+       "(export-c \"mixed\" mixed ((k i32) (n i32)) -> i64)\n"))
+
+;; Library kernel over byte vectors: keep `kn` vectors of `kb` bytes, then drop `n` vectors of `size` to twice `size`.
+(def- src-vecs () -> str
+  (cat "(def- alloc ((n i64) (i i64)) -> u8-vec (u8-vec-make n (fx+ 1 (fxmod i 251))))\n"
+       "(def- good? ((v u8-vec) (i i64)) -> bool\n"
+       "  (let ((k (fx+ 1 (fxmod i 251)))) (and (fx= (u8-vec-ref v 0) k) (fx= (u8-vec-ref v (fx- (len v) 1)) k))))\n"
+       "(def- keep-n ((i i64) (n i64) (bytes i64) (out (list any))) -> (list any)\n"
+       "  (if (fx= i n) out (keep-n (fx+ i 1) n bytes (cons (alloc bytes i) out))))\n"
+       "(def- check ((i i64) (xs (list any))) -> bool\n"
+       "  (if (null xs) (fx= i -1) (and (good? (car xs) i) (check (fx- i 1) (cdr xs)))))\n"
+       "(def- drops ((i i64) (n i64) (size i64) (keep (list any)) (kn i64)) -> i64\n"
+       "  (if (fx= i n) (if (check (fx- kn 1) keep) i -200)\n"
+       "    (let ((v (alloc (fx+ size (fxmod (fx* i 131071) size)) i)))\n"
+       "      (if (good? v i) (drops (fx+ i 1) n size keep kn) (fx- -300 i)))))\n"
+       "(def run ((kn i64) (kb i64) (n i64) (size i64)) -> i64 (drops 0 n size (keep-n 0 kn kb nil) kn))\n"
+       "(export-c \"run\" run ((kn i32) (kb i32) (n i32) (size i32)) -> i64)\n"))
+
+;; Library kernel over lists of 1,000-byte strings: retain `keep` of them while `n` cycles each drop `per` more.
+(def- src-cycles () -> str
+  (cat (src-lib)
+       "(def- cycles ((i i64) (n i64) (per i64) (keep i64) (live (list str))) -> i64\n"
+       "  (if (fx= i n) (if (intact? live (fx- keep 1)) i -1)\n"
+       "    (if (intact? (build 0 per nil) (fx- per 1)) (cycles (fx+ i 1) n per keep live) -2)))\n"
+       "(def run ((keep i64) (n i64) (per i64)) -> i64 (cycles 0 n per keep (build 0 keep nil)))\n"
+       "(export-c \"run\" run ((keep i32) (n i32) (per i32)) -> i64)\n"))
+
+;; Library kernel over megabyte strings: retain `k`, drop a list of `d`, then drop `n` blocks of `b` bytes one by one.
+(def- src-blocks () -> str
+  (cat (src-lib)
+       "(def- mbs ((i i64) (n i64) (acc (list str))) -> (list str)\n"
+       "  (if (fx= i n) acc (mbs (fx+ i 1) n (cons (copies (key i) 1000000) acc))))\n"
+       "(def- mbs-ok? ((xs (list str)) (i i64)) -> bool\n"
+       "  (if (null xs) (fx= i -1) (and (ok? (car xs) 1000000 i) (mbs-ok? (cdr xs) (fx- i 1)))))\n"
+       "(def- blocks ((i i64) (n i64) (b i64)) -> i64\n"
+       "  (if (fx= i n) n (if (ok? (copies (key i) b) b i) (blocks (fx+ i 1) n b) -1)))\n"
+       "(def run ((k i64) (d i64) (n i64) (b i64)) -> i64\n"
+       "  (let ((live (mbs 0 k nil)))\n"
+       "    (if (mbs-ok? (mbs 0 d nil) (fx- d 1)) (let ((r (blocks 0 n b))) (if (mbs-ok? live (fx- k 1)) r -2)) -3)))\n"
+       "(export-c \"run\" run ((k i32) (d i32) (n i32) (b i32)) -> i64)\n"))
+
+;; Library kernel that keeps a list of `kn` strings and symbols, survives `n` failed requests of `big` bytes, each followed
+;; by `m` dropped vectors of `b` bytes, and returns how many requests failed. A failure leaves every object in place.
+(def- src-recover () -> str
+  (cat "(def- alloc ((n i64) (i i64)) -> u8-vec (u8-vec-make n (fx+ 1 (fxmod i 251))))\n"
+       "(def- good? ((v u8-vec) (i i64)) -> bool\n"
+       "  (let ((k (fx+ 1 (fxmod i 251)))) (and (fx= (u8-vec-ref v 0) k) (fx= (u8-vec-ref v (fx- (len v) 1)) k))))\n"
+       "(def- fails? ((n i64)) -> bool (!try)\n"
+       "  (not (equal (str (vec-ref (xa-try (lambda () (good? (alloc n 1) 1))) 0)) \"ok\")))\n"
+       "(def- small ((i i64) (n i64) (b i64)) -> bool (if (fx= i n) t (and (good? (alloc b i) i) (small (fx+ i 1) n b))))\n"
+       "(def- rounds ((i i64) (n i64) (big i64) (m i64) (b i64) (bad i64)) -> i64 (!try)\n"
+       "  (if (fx= i n) bad\n"
+       "    (let ((f (if (fails? big) 1 0))) (if (small 0 m b) (rounds (fx+ i 1) n big m b (fx+ bad f)) -1))))\n"
+       "(def- name ((i i64)) -> str (cat \"kept-\" (str i)))\n"
+       "(def- names ((i i64) (n i64) (acc (list (pair str sym)))) -> (list (pair str sym))\n"
+       "  (if (fx= i n) acc (names (fx+ i 1) n (cons (cons (name i) (string-to-symbol (name i))) acc))))\n"
+       "(def- names-ok? ((xs (list (pair str sym))) (i i64)) -> bool\n"
+       "  (if (null xs) (fx= i -1)\n"
+       "    (and (equal (car (car xs)) (name i)) (eq (cdr (car xs)) (string-to-symbol (name i))) (names-ok? (cdr xs) (fx- i 1)))))\n"
+       "(def run ((n i64) (big i64) (m i64) (b i64) (kn i64)) -> i64 (!try)\n"
+       "  (let* ((keep (names 0 kn nil)) (bad (rounds 0 n big m b 0))) (if (names-ok? keep (fx- kn 1)) bad -2)))\n"
+       "(export-c \"run\" run ((n i32) (big i32) (m i32) (b i32) (kn i32)) -> i64)\n"))
+
+;; Library kernel over a mutable vector of `n` slots: `k` rounds of `n` stores put fresh records (vectors, strings, pairs,
+;; closures, maps, floats, symbols) into old slots at random, beside blobs of `b` bytes that every round replaces. Each
+;; record is checked before it is dropped and at the end. Returns the number of filled slots.
+(def- src-graph () -> str
+  (cat "(def- step ((x i64)) -> i64 (fxmod (fx+ (fx* x 1103515245) 12345) 2147483648))\n"
+       "(def- rec ((i i64)) -> (vec any)\n"
+       "  (vec i (cat \"rec-\" (str i)) (cons i (cons (str i) nil)) (lambda ((x i64)) -> i64 (fx+ x i)) (f64-vec-make 21 (f64 i))\n"
+       "       (put (map) (str i) (vec i (fx+ i 1))) (string-to-symbol (cat \"sym-\" (str i)))))\n"
+       "(def- rec-ok? ((r any) (i i64)) -> bool\n"
+       "  (let ((c (vec-ref r 2)) (f (vec-ref r 4)))\n"
+       "    (and (fx= (vec-ref r 0) i) (equal (vec-ref r 1) (cat \"rec-\" (str i))) (fx= (car c) i) (equal (car (cdr c)) (str i))\n"
+       "         (fx= (funcall (vec-ref r 3) 5) (fx+ i 5)) (f64= (f64-vec-ref f 0) (f64 i)) (f64= (f64-vec-ref f 20) (f64 i))\n"
+       "         (fx= (vec-ref (get (vec-ref r 5) (str i)) 1) (fx+ i 1)) (eq (vec-ref r 6) (string-to-symbol (cat \"sym-\" (str i)))))))\n"
+       "(def- update ((v !vec) (k i64) (n i64) (x i64)) -> !vec\n"
+       "  (if (fx= k 0) v\n"
+       "    (let* ((x1 (step x)) (i (fxmod (fxshr x1 5) n)) (old (vec-ref v i)))\n"
+       "      (if (and (pairp old) (not (rec-ok? (car old) (car (cdr old))))) (error \"corrupt record\")\n"
+       "        (update (vec-set v i (cons (rec k) (cons k nil))) (fx- k 1) n x1)))))\n"
+       "(def- filled ((v vec) (i i64) (n i64) (acc i64)) -> i64\n"
+       "  (if (fx= i n) acc\n"
+       "    (let ((o (vec-ref v i)))\n"
+       "      (if (null o) (filled v (fx+ i 1) n acc) (if (rec-ok? (car o) (car (cdr o))) (filled v (fx+ i 1) n (fx+ acc 1)) -1)))))\n"
+       "(def- blobs ((i i64) (n i64) (b i64) (acc (list any))) -> (list any)\n"
+       "  (if (fx= i n) acc (blobs (fx+ i 1) n b (cons (u8-vec-make b (fx+ 1 (fxmod i 251))) acc))))\n"
+       "(def- blobs-ok? ((i i64) (xs (list any)) (b i64)) -> bool\n"
+       "  (if (null xs) (fx= i -1)\n"
+       "    (let ((k (fx+ 1 (fxmod i 251))))\n"
+       "      (and (fx= (u8-vec-ref (car xs) 0) k) (fx= (u8-vec-ref (car xs) (fx- b 1)) k) (blobs-ok? (fx- i 1) (cdr xs) b)))))\n"
+       "(def- rounds ((k i64) (v !vec) (n i64) (b i64) (live (list any))) -> i64\n"
+       "  (if (fx= k 0) (filled v 0 n 0)\n"
+       "    (let (((v1 !vec) (update v n n (fx+ k 7))))\n"
+       "      (if (blobs-ok? 19 live b) (rounds (fx- k 1) v1 n b (blobs 0 20 b nil)) -2))))\n"
+       "(def run ((k i64) (n i64) (b i64)) -> i64 (rounds k (vec-make n nil) n b (blobs 0 20 b nil)))\n"
+       "(export-c \"run\" run ((k i32) (n i32) (b i32)) -> i64)\n"))
+
+;; Library kernel over byte vectors: keep `kn` of `kb` bytes, build and drop a list of `dn` of `db`, then stream `n` blocks of
+;; `lo` to `lo + span` bytes through a window of `w`, and return `n`. The list leaves an old-gen that is large and mostly dead.
+(def- src-stream () -> str
+  (cat "(def- alloc ((n i64) (i i64)) -> u8-vec (u8-vec-make n (fx+ 1 (fxmod i 251))))\n"
+       "(def- good? ((v u8-vec) (i i64)) -> bool\n"
+       "  (let ((k (fx+ 1 (fxmod i 251)))) (and (fx= (u8-vec-ref v 0) k) (fx= (u8-vec-ref v (fx- (len v) 1)) k))))\n"
+       "(def- build ((i i64) (n i64) (b i64) (out (list any))) -> (list any)\n"
+       "  (if (fx= i n) out (build (fx+ i 1) n b (cons (alloc b i) out))))\n"
+       "(def- check ((i i64) (xs (list any))) -> bool\n"
+       "  (if (null xs) (fx= i -1) (and (good? (car xs) i) (check (fx- i 1) (cdr xs)))))\n"
+       "(def- step ((x i64)) -> i64 (fxmod (fx+ (fx* x 1103515245) 12345) 2147483648))\n"
+       "(def- window ((xs (list any)) (w i64)) -> (list any)\n"
+       "  (if (or (fx= w 0) (null xs)) nil (cons (car xs) (window (cdr xs) (fx- w 1)))))\n"
+       "(def- all-good? ((xs (list any)) (i i64)) -> bool\n"
+       "  (if (null xs) t (and (good? (car xs) i) (all-good? (cdr xs) (fx- i 1)))))\n"
+       "(def- stream ((i i64) (n i64) (lo i64) (span i64) (w i64) (x i64) (keep (list any)) (kn i64) (ws (list any))) -> i64\n"
+       "  (if (fx= i n) (if (check (fx- kn 1) keep) i -200)\n"
+       "    (let* ((x1 (step x)) (v (alloc (fx+ lo (if (fx= span 0) 0 (fxmod (fxshr x1 4) span))) i)) (ws1 (window (cons v ws) w)))\n"
+       "      (if (and (good? v i) (all-good? ws1 i)) (stream (fx+ i 1) n lo span w x1 keep kn ws1) (fx- -300 i)))))\n"
+       "(def go ((keep (list any)) (kn i64) (dn i64) (db i64) (n i64) (lo i64) (span i64) (w i64)) -> i64\n"
+       "  (if (check (fx- dn 1) (build 0 dn db nil)) (stream 0 n lo span w 7 keep kn nil) -100))\n"
+       "(def run ((kn i64) (kb i64) (dn i64) (db i64) (n i64) (lo i64) (span i64) (w i64)) -> i64\n"
+       "  (go (build 0 kn kb nil) kn dn db n lo span w))\n"
+       "(export-c \"run\" run ((kn i32) (kb i32) (dn i32) (db i32) (n i32) (lo i32) (span i32) (w i32)) -> i64)\n"))
+
+;; Fill a mutable vector with fresh pairs, retain `before` MB, print \"drop\" (where the loader takes the remembered set away),
+;; refill the vector, drop 20 MB, retain `after` MB more, and check everything.
+(def- src-remset ((before i64) (after i64)) -> str
+  (cat (src-lib)
+       "(def- fill ((v !vec) (i i64) (n i64)) -> !vec (if (fx= i n) v (fill (vec-set v i (cons i nil)) (fx+ i 1) n)))\n"
+       "(def- sum ((v vec) (i i64) (n i64) (s i64)) -> i64 (if (fx= i n) s (sum v (fx+ i 1) n (fx+ s (car (vec-ref v i))))))\n"
+       "(def- mbs ((i i64) (n i64) (acc (list str))) -> (list str)\n"
+       "  (if (fx= i n) acc (mbs (fx+ i 1) n (cons (copies (key i) 1000000) acc))))\n"
+       "(def- mbs-ok? ((xs (list str)) (i i64)) -> bool\n"
+       "  (if (null xs) (fx= i -1) (and (ok? (car xs) 1000000 i) (mbs-ok? (cdr xs) (fx- i 1)))))\n"
+       "(def- churn ((i i64) (n i64) (s i64)) -> i64 (if (fx= i n) s (churn (fx+ i 1) n (fx+ s (len (copies 65 1000))))))\n"
+       "(def- rest ((v !vec) (xs (list str)) (_ any)) -> i64 (!io)\n"
+       "  (let* ((v2 " (if (fx= after 0) "(fill v 0 70000)" "v") ") (c (churn 0 20000 0)) (ys (mbs 0 " (str after) " nil)))\n"
+       "    (if (and (fx= c 20000000) (fx= (sum v2 0 70000 0) 2449965000) (mbs-ok? xs (fx- " (str before) " 1)) (mbs-ok? ys (fx- "
+       (str after) " 1)))\n      (progn (print \"done\") 0) 1)))\n"
+       "(def xa-cli-main () -> i64 (!io) (rest (fill (vec-make 70000 nil) 0 70000) (mbs 0 " (str before) " nil) (print \"drop\")))\n"))
+
+;; A slide in 160 pages moves the remembered set to where the integers of `top2` were, and an integer is stored as 8 times its
+;; value, like the address of a slot. The next compaction of the set must not take these words for slots it has seen, or the
+;; young objects behind them are lost. Prints how many of the 2,000 pairs were.
+(def- src-remhash () -> str
+  (cat "(def- fill-pat ((v !vec) (i i64) (n i64) (base i64) (span i64)) -> !vec\n"
+       "  (if (fx= i n) v\n"
+       "    (fill-pat (vec-set v i (fx+ base (fxmod i span))) (fx+ i 1) n base span)))\n"
+       "(def- make-vecs ((k i64) (nv i64) (base i64) (span i64) (acc (list any))) -> (list any)\n"
+       "  (if (fx= k 0) acc\n"
+       "    (make-vecs (fx- k 1) nv base span\n"
+       "      (cons (fill-pat (vec-make nv 0) 0 nv base span) acc))))\n"
+       "(def- fill-young ((v !vec) (i i64) (n i64) (tag i64)) -> !vec\n"
+       "  (if (fx= i n) v\n"
+       "    (fill-young (vec-set v i (cons (fx+ tag i) (cons (fx+ tag (fx* i 3)) nil))) (fx+ i 1) n tag)))\n"
+       "(def- chk-young ((v vec) (i i64) (n i64) (tag i64) (bad i64)) -> i64\n"
+       "  (if (fx= i n) bad\n"
+       "    (let ((p (vec-ref v i)))\n"
+       "      (if (and (pairp p) (fx= (car p) (fx+ tag i)) (fx= (car (cdr p)) (fx+ tag (fx* i 3))))\n"
+       "        (chk-young v (fx+ i 1) n tag bad)\n"
+       "        (chk-young v (fx+ i 1) n tag (fx+ bad 1))))))\n"
+       "(def- churn ((i i64) (n i64) (sz i64) (s i64)) -> i64\n"
+       "  (if (fx= i n) s\n"
+       "    (let ((b (u8-vec-make sz (fx+ 1 (fxmod i 251)))))\n"
+       "      (churn (fx+ i 1) n sz (fx+ s (u8-vec-ref b 0))))))\n"
+       "(def- promote-pat ((nvec i64) (nv i64) (topn i64) (base i64) (span i64)) -> i64\n"
+       "  (let* ((fill1 (make-vecs nvec nv base span nil))\n"
+       "         (top (fill-pat (vec-make topn 0) 0 topn base span))\n"
+       "         (top2 (fill-pat (vec-make 12500 0) 0 12500 base span)))\n"
+       "    (if (and (pairp fill1) (fx>= (vec-ref top 0) 0) (fx>= (vec-ref top2 0) 0)) (len fill1) -1)))\n"
+       "(def- step-all ((t1 !vec) (ntgt i64) (nvec i64) (nv i64) (topn i64) (base i64) (span i64) (tag i64)) -> i64 (!io)\n"
+       "  (let* ((_a (print \"s0-init\"))\n"
+       "         (_1 (churn 0 10 100000 0))\n"
+       "         (_b (print \"s1-old\"))\n"
+       "         ((t2 !vec) (fill-young t1 0 10 tag))\n"
+       "         (_c (print \"s2-remset-alloc\"))\n"
+       "         (_f1 (promote-pat nvec nv topn base span))\n"
+       "         (_d (print \"s3-fill1-dead\"))\n"
+       "         (_3 (churn 0 6 200000 0))\n"
+       "         (_f (print \"s4-post-slide\"))\n"
+       "         ((t3 !vec) (fill-young t2 0 ntgt tag))\n"
+       "         (_g (print \"s5-post-remset-fill\"))\n"
+       "         (_4 (churn 0 500 1000 0))\n"
+       "         (_h (print \"s6-post-minor\"))\n"
+       "         (bad (chk-young t3 0 ntgt tag 0)))\n"
+       "    (if (fx>= _f1 0) bad -1)))\n"
+       "(def xa-cli-main () -> i64 (!io)\n"
+       "  (let ((bad (step-all (vec-make 2000 nil) 2000 10 100000 107000 142336 512 1000)))\n"
+       "    (print (cat \"BAD=\" (str bad)))\n"
+       "    (if (fx= bad 0) 0 1)))\n"))
+
+;; Library loader: `host want max-major max-pages runs args...`. `host` is the maximum of an imported memory, negative when
+;; that is also its initial size (a fixed memory), or 0 when the module defines its own. Every run must return `want`, and runs after the first must not grow memory. Prints the result.
+(def- lib-js () -> str
+  (cat "import fs from 'node:fs';\n"
+       "const [host,want,maxMajor,maxPages,runs,...args]=process.argv.slice(3).map(Number);\n"
+       "const memory=host?new WebAssembly.Memory({initial:host<0?-host:128,maximum:Math.abs(host)}):null;\n"
+       "const mod=new WebAssembly.Module(fs.readFileSync(process.argv[2]));\n"
+       "const ex=new WebAssembly.Instance(mod,memory?{env:{memory}}:{}).exports,mem=memory||ex.memory;\n"
+       "const pages=()=>mem.buffer.byteLength/65536;\n"
+       "const err=()=>{let p=ex.alien_last_error()>>>0,s='';const b=new Uint8Array(mem.buffer);while(p&&b[p])s+=String.fromCharCode(b[p++]);return s.trim();};\n"
+       "let first=0,major=0,r;\n"
+       "for(let k=0;k<runs;k++){try{r=ex.run(...args);}catch(e){r=String(e);}\n"
+       "  if(r!==BigInt(want))throw new Error('run '+k+': got '+r+' '+err()+', want '+want);\n"
+       "  if(k===0)first=pages();else if(pages()!==first)throw new Error('run '+k+' grew memory from '+first+' to '+pages());}\n"
+       "const p=ex.alien_out_ptr();ex.alien_gc_stats(p);major=Number(new BigUint64Array(mem.buffer,p,5)[4]);\n"
+       "console.error('pages='+pages()+' major='+major);\n"
+       "if(major>maxMajor||pages()>maxPages)throw new Error('want at most '+maxMajor+' major collections and '+maxPages+' pages');\n"
+       "console.log(String(r));\n"))
+
+;; Reuse loader: `want args...`. The second half of `args` must run out of memory in a build without exceptions. After
+;; `alien_wasm_reset` the same instance must still run the first half, so the failed collection has left a heap that can
+;; be collected again. Prints the result.
+(def- reuse-js () -> str
+  (cat "import fs from 'node:fs';\n"
+       "const [want,...args]=process.argv.slice(3).map(Number),half=args.length/2;\n"
+       "const ex=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2])),{}).exports;\n"
+       "const run=a=>{try{return String(ex.run(...a));}catch(e){return String(e);}};\n"
+       "for(let k=0;k<3;k++){const big=run(args.slice(half));if(!big.includes('unreachable'))throw new Error('no failure: '+big);\n"
+       "  ex.alien_wasm_reset();const r=run(args.slice(0,half));if(r!==String(want))throw new Error('run '+k+' after a failure: got '+r);}\n"
+       "console.log(String(want));\n"))
+
+;; Sweep loader: `low want args...`. Run a library with an imported memory on every host limit from `low` to 4,096 pages in steps
+;; of 64, and on three more that lost programs before. Every host must give `want`; failures are listed. Prints how many ran.
+(def- sweep-js () -> str
+  (cat "import fs from 'node:fs';import {Worker,isMainThread,workerData,parentPort} from 'node:worker_threads';\n"
+       "if(!isMainThread){const {file,maximum,args}=workerData,memory=new WebAssembly.Memory({initial:128,maximum});let r;\n"
+       "  const ex=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(file)),{env:{memory}}).exports;\n"
+       "  try{r=String(ex.run(...args));}catch(e){r=String(e);}\n"
+       "  let p=ex.alien_last_error()>>>0,s='';const b=new Uint8Array(memory.buffer);while(p&&b[p])s+=String.fromCharCode(b[p++]);\n"
+       "  parentPort.postMessage(r+(s?' '+s.trim():''));\n"
+       "}else{const [low,want,...args]=process.argv.slice(3).map(Number),hosts=[3484,3612,3740].filter(h=>h>low),bad=[];\n"
+       "  for(let h=low;h<=4096;h+=64)hosts.push(h);\n"
+       "  const n=hosts.length,one=maximum=>new Promise((res,rej)=>{const w=new Worker(new URL(import.meta.url),{workerData:{file:process.argv[2],maximum,args}});\n"
+       "    w.on('message',m=>{if(m!==String(want))bad.push(maximum+' pages: '+m);w.terminate().then(res);});w.on('error',rej);});\n"
+       "  await Promise.all(Array.from({length:6},async()=>{while(hosts.length)await one(hosts.pop());}));\n"
+       "  if(bad.length)throw new Error(bad.length+' of '+n+' host limits failed\\n'+bad.sort().join('\\n'));\n"
+       "  console.log(n);}\n"))
+
+;; WASI loader that plays a refused remembered-set growth when the program prints "drop": no buffer, `remset-cap` -1 and a major
+;; GC due, as `rt_w1s_rem_grow_and_push` leaves them (thread-context offsets 120 to 136 and 96, base 4096). Prints what the
+;; program wrote.
+(def- remset-js () -> str
+  (cat "import fs from 'node:fs';\n"
+       "let ex,out='',hit=false;const mod=new WebAssembly.Module(fs.readFileSync(process.argv[2])),dv=()=>new DataView(ex.memory.buffer);\n"
+       "const host={fd_write:(fd,iov,n,res)=>{const d=dv();let t=0;\n"
+       "  for(let i=0;i<n;i++){const l=d.getUint32(iov+8*i+4,true);out+=Buffer.from(ex.memory.buffer,d.getUint32(iov+8*i,true),l);t+=l;}\n"
+       "  if(!hit&&out.includes('drop')){hit=true;for(const [o,v] of [[120,0n],[128,0n],[136,-1n],[96,1n]])d.setBigInt64(4096+o,v,true);}\n"
+       "  d.setUint32(res,t,true);return 0;},proc_exit:c=>{throw new Error('exit '+c);}};\n"
+       "const imp={};for(const i of WebAssembly.Module.imports(mod))(imp[i.module]??={})[i.name]=host[i.name]||(()=>0);\n"
+       "ex=new WebAssembly.Instance(mod,imp).exports;try{ex._start();}catch(e){if(!String(e).includes('exit 1'))throw e;}\n"
+       "console.log(out+'end');\n"))
+
+;; WASI loader that checks at every print of the program that the hash half of the remembered set is zero, as
+;; `rt_w1s_rem_compact` needs it (thread-context offsets 120 and 136, base 4096). Prints what the program wrote.
+(def- remhash-js () -> str
+  (cat "import fs from 'node:fs';\n"
+       "let ex,out='',moved=new Set(),bad=[];const mod=new WebAssembly.Module(fs.readFileSync(process.argv[2])),dv=()=>new DataView(ex.memory.buffer);\n"
+       "const host={fd_write:(fd,iov,n,res)=>{const d=dv();let t=0,nz=0;\n"
+       "  for(let i=0;i<n;i++){const l=d.getUint32(iov+8*i+4,true);out+=Buffer.from(ex.memory.buffer,d.getUint32(iov+8*i,true),l);t+=l;}\n"
+       "  const buf=Number(d.getBigInt64(4096+120,true)),cap=Number(d.getBigInt64(4096+136,true));if(buf)moved.add(buf);\n"
+       "  for(let i=0;buf&&i<cap;i++)if(d.getBigInt64(buf+8*(cap+i),true)!==0n)nz++;\n"
+       "  if(nz)bad.push(nz+' of '+cap+' hash words not zero after '+out.trim().split('\\n').pop());\n"
+       "  d.setUint32(res,t,true);return 0;},proc_exit:c=>{throw new Error('exit '+c);}};\n"
+       "const imp={};for(const i of WebAssembly.Module.imports(mod))(imp[i.module]??={})[i.name]=host[i.name]||(()=>0);\n"
+       "ex=new WebAssembly.Instance(mod,imp).exports;try{ex._start();}catch(e){if(!/exit \\d/.test(String(e)))throw e;}\n"
+       "process.stdout.write(out);if(moved.size<2)bad.push('the set never moved');if(bad.length)throw new Error(bad.join(', '));\n"))
+
+;; WASI loader: run `_start`, which alone writes stdout, and report the final page count on stderr (linear memory never
+;; shrinks, so it is the peak). Node 22's fast `fd_write` path can collect the V8 heap inside the call and crash the host,
+;; whatever the module does; without fast API calls it takes the ordinary one.
+(def- wasi-js () -> str
+  (cat "import v8 from 'node:v8';import fs from 'node:fs';import {WASI} from 'node:wasi';\n"
+       "v8.setFlagsFromString('--no-turbo-fast-api-calls');\n"
+       "const wasi=new WASI({version:'preview1',returnOnExit:true});\n"
+       "const mod=await WebAssembly.compile(fs.readFileSync(process.argv[2]));\n"
+       "const inst=await WebAssembly.instantiate(mod,wasi.getImportObject());\n"
+       "const rc=wasi.start(inst),pages=inst.exports.memory.buffer.byteLength>>>16;\n"
+       "console.error('rc='+rc+' pages='+pages);\n"
+       "if(rc!==0||pages>Number(process.argv[3]))process.exitCode=1;\n"))
+
+;; Host loader for the mixed case. The declared 128 MiB maximum must be enough. The live set needs more than a smaller host
+;; can evacuate, so that gives the right answer or a clean out-of-memory report, never a wrong one (the `lib` cases require
+;; success on such hosts). A gc-stress run then collects at every allocation.
+(def- mixed-js () -> str
+  (cat "import fs from 'node:fs';\n"
+       "const mod=new WebAssembly.Module(fs.readFileSync(process.argv[2]));\n"
+       "const boot=(maximum)=>{const memory=new WebAssembly.Memory({initial:128,maximum});\n"
+       "  return [memory,new WebAssembly.Instance(mod,{env:{memory}}).exports];};\n"
+       "const err=(m,ex)=>{let p=ex.alien_last_error()>>>0,t='';const b=new Uint8Array(m.buffer);while(p&&b[p])t+=String.fromCharCode(b[p++]);return t;};\n"
+       "for(const max of [768,1024,1280,1536,1792,2048]){const [m,ex]=boot(max);let r=null;\n"
+       "  try{r=ex.mixed(12,20000);}catch(e){if(max===2048||!err(m,ex).includes('Out of memory'))throw e;}\n"
+       "  if(r!==null&&r!==20000n)throw new Error('wrong result '+r+' at '+max);}\n"
+       "const [,ex]=boot(2048);ex.alien_wasm_gc_stress(1);const r=ex.mixed(3,12);\n"
+       "if(r!==12n||ex.alien_wasm_gc_stress_count()<100n)throw new Error('gc-stress '+r);\n"
+       "console.log('done');\n"))
+
+;; Compile `src` with `flags`, run it under `js` with `args`, and compare its stdout with `want`. Returns 0 on success, or 1
+;; after reporting the failure. Without Node the case is compiled and reported as skipped.
+(def- run-case ((td str) (node? bool) (js str) (name str) (src str) (flags (list str)) (args (list str)) (want str)) -> i64 (!io !fs-rw !exec)
+  (let* ((aln (cat td "/case.aln")) (wasm (cat td "/case.wasm")) (_ (write-file aln src))
+         (label (cat name " " (string-join flags " ")))
+         (c (sys-exec (append (list "build/alien" "--verify-ir" "--file" aln "--out-obj" wasm) flags) "")))
+    (cond
+      ((not (fx= (nth 0 c) 0)) (progn (print-err (cat "[FAIL] compile " label ": " (nth 1 c) (nth 2 c))) 1))
+      ((not node?) (progn (print (cat "[SKIP] " label ": node not found (compiled only)")) 0))
+      (t (let ((r (sys-exec (append (list "node" "--no-warnings" js wasm) args) "")))
+           (cond
+             ((not (fx= (nth 0 r) 0)) (progn (print-err (cat "[FAIL] " label ": " (nth 1 r) (nth 2 r))) 1))
+             ((not (equal (nth 1 r) want))
+              (progn (print-err (cat "[FAIL] " label ": stdout " (format-sexp (nth 1 r)) ", want " (format-sexp want))) 1))
+             (t (progn (print (cat "[PASS] " label ": " (s/trim (nth 2 r)))) 0))))))))
+
+;; Run the WASI workloads under one optimization level and its extra flags, summing failures.
+(def- run-level ((td str) (node? bool) (js str) (flags (list str)) (drop-max str)) -> i64 (!io !fs-rw !exec)
+  (let ((go (lambda ((name str) (src str) (pages str)) -> i64
+              (run-case td node? js name src (append flags (list "--target" "wasm32-wasi")) (list pages) "done\n"))))
+    (fx+ (go "drop" (src-drop) drop-max)
+      (fx+ (go "retain-40MB" (src-retain 40000) "4096")
+        (fx+ (go "retain-60MB" (src-retain 60000) "4096") (go "large-16MB" (src-large 8000 16000000) "4096"))))))
+
+;; Run the library workloads, summing failures. Each case is `(name source flags (host want max-major max-pages runs args...))`.
+(def- run-libs ((td str) (node? bool) (js str) (cases (list any)) (bad i64)) -> i64 (!io !fs-rw !exec)
+  (if (null cases) bad
+    (let* ((c (car cases)) (args (nth 3 c)))
+      (run-libs td node? js (cdr cases)
+        (fx+ bad (run-case td node? js (nth 0 c) (nth 1 c) (append (list "--target" "wasm32-web" "--lib") (nth 2 c)) args
+                   (cat (nth 1 args) "\n")))))))
+
+;; The library cases. `low-host`: the host grants 3,072 of 4,096 declared pages. `tight`: live sets near the limit of 512
+;; pages. `blocks` and `over-1g`: more than 1 GiB of old-gen and request, which no single mapping holds. `long`: 300 cycles
+;; with 31% of the default maximum retained; most of the major collections come from filling the memory. `pages`: memory
+;; does not grow for a fallback that needs no more. `steady`: a program that never needs one. `recover`: failed requests
+;; leave the kept objects and the page count alone. `evacuate` and `fixed`: programs that never needed the fallback keep
+;; their exact counts, the second on imported memories that cannot grow at all. `slide`: most of the old-gen is dead, but it
+;; leaves no room for a to-space. `grow`: the live bytes need more than the old-gen holds. `slack`: growing further than that
+;; keeps major collections rare. `remset-beside`: the remembered set lies between the old-gen and free memory. `graph`: a slide with stores into old vectors, closures, maps and symbols. `edge`: live
+;; sets close to the limit.
+;; Arguments of a `fixed` case on a memory of `pages`.
+(def- fixed-args ((pages str)) -> (list str)
+  (list (cat "-" pages) "2163" "371" pages "1" "150" "227173" "11358" "1000" "2163" "150000" "150000" "2"))
+(def- lib-cases () -> (list any)
+  (let* ((imp0 (list "--wasm-import-memory" "--wasm-max-pages" "4096")) (imp imp0) (low (list "3072" "16" "6" "2900" "1" "4" "14626344" "16" "2829333"))
+        (blk (list "0" "12" "20" "65536" "1" "50" "260" "12" "250000000")) (no-eh (list "-O2" "--wasm-no-eh"))
+        (mb512 (list "-O2" "--wasm-max-pages" "512")) (comp (list "-O1" "--wasm-compact" "--wasm-no-eh"))
+        (dead (list "1" "35000000" "0" "64" "80000" "4000" "0" "400")) (try (append (list "-O2" "--caps" "try") imp0)))
+    (list (list "low-host" (src-vecs) (append no-eh imp) low)
+          (list "low-host" (src-vecs) (cons "-O2" imp) low)
+          (list "tight" (src-vecs) mb512 (list "0" "124" "8" "512" "1" "11" "531956" "124" "924582"))
+          (list "tight" (src-vecs) mb512 (list "0" "31" "5" "512" "1" "11" "531956" "31" "924582"))
+          (list "blocks" (src-blocks) (append no-eh (list "--wasm-max-pages" "16384"))
+            (list "0" "20" "40" "16384" "1" "50" "260" "20" "250000000"))
+          (list "blocks" (src-blocks) (append no-eh (list "--wasm-max-pages" "49152")) blk)
+          (list "blocks" (src-blocks) (append no-eh (list "--wasm-max-pages" "65536")) blk)
+          (list "over-1g" (src-stream) (append no-eh (list "--wasm-max-pages" "65536"))
+            (list "0" "1" "5" "38000" "1" "6" "200000000" "0" "64" "1" "64" "0" "0"))
+          (list "over-1g" (src-stream) (append no-eh (list "--wasm-max-pages" "49152"))
+            (list "0" "1" "125" "45600" "1" "1000" "1000000" "0" "64" "1" "100000000" "0" "1"))
+          (list "long" (src-cycles) (list "-O2") (list "0" "300" "40" "4096" "1" "76000" "300" "4000"))
+          (list "long" (src-cycles) (list "-O2" "--wasm-compact") (list "0" "300" "370" "4096" "1" "76000" "300" "4000"))
+          (list "pages" (src-cycles) (list "-O2" "--wasm-compact") (list "0" "30" "20" "3200" "1" "20000" "30" "4000"))
+          (list "pages" (src-cycles) (list "-O2" "--wasm-compact") (list "0" "30" "50" "2100" "1" "0" "30" "20000"))
+          (list "steady" (src-stream) (append no-eh imp)
+            (list "3072" "100000" "3" "680" "1" "4" "4000000" "0" "64" "100000" "1000" "0" "0"))
+          (list "recover" (src-recover) try
+            (list "1024" "20" "3" "360" "3" "20" "100000000" "40" "3000000" "9000"))
+          (list "recover" (src-recover) try
+            (list "2048" "30" "3" "560" "3" "30" "130000000" "9" "6000000" "9000"))
+          (list "evacuate" (src-stream) (list "-O2" "--wasm-max-pages" "4096")
+            (list "0" "30000" "2" "3791" "1" "1" "32212254" "4831" "20000" "30000" "1000" "1000" "1"))
+          (list "fixed" (src-stream) (append comp imp) (fixed-args "2452"))
+          (list "fixed" (src-stream) (append comp imp) (fixed-args "2476"))
+          (list "fixed" (src-stream) (append comp imp) (fixed-args "2496"))
+          (list "slide" (src-stream) (list "-O2" "--wasm-max-pages" "2048") (append (list "0" "80000" "12" "1722" "1") dead))
+          (list "slide" (src-stream) (append no-eh imp) (append (list "2048" "80000" "12" "1722" "1") dead))
+          (list "slide" (src-stream) (append comp imp) (append (list "-2048" "80000" "40" "2048" "1") dead))
+          (list "grow" (src-cycles) mb512 (list "0" "20" "18" "512" "1" "17367" "20" "2949"))
+          (list "slack" (src-cycles) (list "-O2" "--wasm-max-pages" "1024") (list "0" "30" "8" "1024" "1" "31457" "30" "3932"))
+          (list "remset-beside" (src-stream) (append no-eh (list "--wasm-max-pages" "1024"))
+            (list "0" "298" "20" "1024" "1" "1" "22145925" "590" "50000" "298" "900000" "900000" "5"))
+          (list "graph" (src-graph) (list "-O2" "--wasm-max-pages" "1024") (list "0" "6000" "9" "1024" "1" "8" "6000" "100000"))
+          (list "graph" (src-graph) (append comp imp) (list "-500" "6000" "30" "500" "1" "8" "6000" "100000"))
+          (list "edge" (src-stream) (append no-eh (list "--wasm-max-pages" "512"))
+            (list "0" "447" "60" "512" "1" "11" "642393" "0" "1000" "447" "300000" "300000" "0"))
+          (list "edge" (src-stream) (append no-eh (list "--wasm-max-pages" "512"))
+            (list "0" "72" "40" "512" "1" "11" "192718" "0" "1000" "72" "924582" "924582" "2"))
+          (list "edge" (src-stream) (append no-eh imp)
+            (list "3584" "173" "16" "3584" "1" "1" "23488102" "75161" "1000" "173" "900000" "900000" "3"))
+          (list "edge" (src-stream) (append no-eh (cons "--wasm-compact" imp))
+            (list "2560" "223" "45" "2560" "1" "1" "18454937" "43620" "1000" "223" "3000000" "3000000" "2"))
+          (list "edge" (src-stream) (append no-eh (cons "--wasm-compact" imp))
+            (list "3072" "20000" "30" "3072" "1" "4" "21139292" "64" "1000000" "20000" "1000" "1000" "1")))))
+
+;; Imported-memory sweeps, `(name source flags (hosts low want args...))`: programs that fit a host of `low` pages must run on
+;; every larger one, more memory never being worse.
+(def- sweep-cases () -> (list any)
+  (let ((imp (list "-O2" "--wasm-import-memory" "--wasm-max-pages" "4096")))
+    (list (list "stream" (src-stream) (cons "--wasm-no-eh" imp)
+            (list "36" "2048" "234" "0" "64" "2000" "20000" "234" "5000000" "0" "2"))
+          (list "stream" (src-stream) (cons "--wasm-compact" imp)
+            (list "36" "2048" "234" "0" "64" "2000" "20000" "234" "5000000" "0" "2"))
+          (list "retain" (src-stream) imp
+            (list "36" "2048" "1043" "3000" "9395" "20000" "1000" "1043" "900000" "900000" "1"))
+          (list "vectors" (src-vecs) (cons "--wasm-no-eh" imp) (list "36" "2048" "16" "4" "14626344" "16" "2829333"))
+          (list "large stream" (src-stream) (cons "--wasm-no-eh" imp)
+            (list "23" "2880" "234" "0" "64" "4000" "20000" "234" "5000000" "0" "2"))
+          (list "large retain" (src-stream) imp
+            (list "28" "2560" "1043" "3000" "9395" "49325" "1000" "1043" "900000" "900000" "1")))))
+
+;; Run the sweeps, summing failures.
+(def- run-sweeps ((td str) (node? bool) (js str) (cases (list any)) (bad i64)) -> i64 (!io !fs-rw !exec)
+  (if (null cases) bad
+    (let* ((c (car cases)) (args (nth 3 c)))
+      (run-sweeps td node? js (cdr cases)
+        (fx+ bad (run-case td node? js (cat "sweep " (nth 0 c)) (nth 1 c) (append (list "--target" "wasm32-web" "--lib") (nth 2 c))
+                   (cdr args) (cat (car args) "\n")))))))
+
+;; A dropped remembered set in a program without `try`, summing failures: the next major GC must find every young object by
+;; itself, whether it evacuates (32 MB more in 1,024 pages) or slides (38 MB before, 1,536 pages), and leave a usable one.
+(def- run-remset ((td str) (node? bool) (js str)) -> i64 (!io !fs-rw !exec)
+  (let ((go (lambda ((before i64) (after i64) (pages str) (want str)) -> i64
+              (run-case td node? js "remset" (src-remset before after)
+                (list "-O2" "--wasm-no-eh" "--wasm-max-pages" pages "--target" "wasm32-wasi") nil (cat "drop\n" want "\nend\n")))))
+    (fx+ (go 0 32 "1024" "done")
+      (go 38 0 "1536" "done"))))
+
+;; The remembered set after a slide has moved it over integers, summing failures.
+(def- run-remhash ((td str) (node? bool) (js str)) -> i64 (!io !fs-rw !exec)
+  (run-case td node? js "remset-hash" (src-remhash) (list "-O2" "--target" "wasm32-wasi" "--wasm-compact" "--wasm-max-pages" "160") nil
+    "s0-init\ns1-old\ns2-remset-alloc\ns3-fill1-dead\ns4-post-slide\ns5-post-remset-fill\ns6-post-minor\nBAD=0\n"))
+
+;; Failed runs on one instance, summing failures: with much live data, so that the fallback has marked the heap and then found
+;; no room (`vectors`), and with many small objects (`cycles`).
+(def- run-reuse ((td str) (node? bool) (js str)) -> i64 (!io !fs-rw !exec)
+  (let ((flags (list "-O2" "--wasm-no-eh" "--wasm-max-pages" "1024" "--target" "wasm32-web" "--lib")))
+    (fx+ (run-case td node? js "reuse vectors" (src-vecs) flags
+           (list "50" "8" "2000000" "50" "3000000" "26" "2000000" "50" "30000000") "50\n")
+      (run-case td node? js "reuse cycles" (src-cycles) flags (list "3" "20000" "3" "4000" "70000" "3" "4000") "3\n"))))
+
+;; Run every case: both exception modes, both memory profiles, and -O1, -O2 and -Os.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs-rw !exec !try)
+  (let ((node? (fx= (at (sh/exec-cmd (list "node" "--version") "") 0) 0)))
+    (sh/with-temp-dir "alien-wasm-gc-room."
+      (lambda (td)
+        (let* ((wjs (cat td "/wasi.mjs")) (mjs (cat td "/mixed.mjs")) (ljs (cat td "/lib.mjs"))
+               (sjs (cat td "/sweep.mjs")) (ujs (cat td "/reuse.mjs")) (rjs (cat td "/remset.mjs")) (hjs (cat td "/remhash.mjs"))
+               (_ (write-file wjs (wasi-js))) (_ (write-file mjs (mixed-js))) (_ (write-file ljs (lib-js)))
+               (_ (write-file sjs (sweep-js))) (_ (write-file ujs (reuse-js))) (_ (write-file rjs (remset-js))) (_ (write-file hjs (remhash-js)))
+               (web (list "--target" "wasm32-web" "--lib" "--wasm-no-eh" "--wasm-import-memory" "--wasm-max-pages" "2048"))
+               (bad (fx+ (run-level td node? wjs (list "-O1" "--wasm-no-eh") "2048")
+                      (fx+ (run-level td node? wjs (list "-O2") "2048")
+                        (fx+ (run-level td node? wjs (list "-O2" "--wasm-no-eh" "--wasm-compact") "1024")
+                          (fx+ (run-level td node? wjs (list "-Os" "--wasm-no-eh") "2048")
+                            (fx+ (run-case td node? mjs "mixed" (src-mixed) (cons "-O1" web) nil "done\n")
+                              (fx+ (run-case td node? mjs "mixed" (src-mixed) (append (list "-O2" "--wasm-compact") web) nil "done\n")
+                                (fx+ (fx+ (run-remset td node? rjs) (fx+ (run-remhash td node? hjs) (run-reuse td node? ujs)))
+                                  (run-sweeps td node? sjs (sweep-cases) (run-libs td node? ljs (lib-cases) 0)))))))))))
+          (cond
+            ((not (fx= bad 0)) (error (cat "wasm32_copy_gc_room_test: " (str bad) " case(s) failed")))
+            ((not node?) (progn (print "[SKIP] wasm32_copy_gc_room_test: node not found, no case ran") 0))
+            (t (progn (print "PASS: wasm32_copy_gc_room_test") 0))))))))
