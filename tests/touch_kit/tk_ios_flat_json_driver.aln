@@ -1,0 +1,111 @@
+;;; tests/touch_kit/tk_ios_flat_json_driver.aln -- Pure-Alien driver for AMTouchKitAdapter.h
+;;; flat-JSON, vault (2048B limit), and notify parsers with 0xA5 output poisoning and exact-size inputs.
+
+(extern-c c-malloc "malloc" ((sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-memset "memset" ((p c-ptr) (c i32) (n u64)) -> c-ptr)
+(extern-c c-exit "exit" ((code i32)) -> void)
+(extern-c c-flat "t_tk_flat" ((s c-ptr) (n u64) (k c-ptr) (nk u64) (o c-ptr)) -> i32)
+(extern-c c-vault "t_tk_vault" ((s c-ptr) (n u64) (o c-ptr) (op c-ptr)) -> i32)
+(extern-c c-notify "t_tk_notify" ((s c-ptr) (n u64) (o c-ptr) (d c-ptr)) -> i32)
+
+;; Fail immediately with the original check ID on mismatch.
+(def- chk! ((ok bool) (id i64)) -> i64 (!io !ffi)
+  (if ok 0 (progn (print-err (cat "IOS_FLAT_JSON FAIL " (str id))) (return-val id))))
+
+;; Fail safely before writing through a failed allocation, retaining the original allocation check ID.
+(def- alloc ((n i64)) -> int (!io !ffi)
+  (let ((p (c-malloc n))) (chk! (not (= p 0)) 13) p))
+
+;; Allocate an exact-size copy of s (extra=0: no trailing NUL so ASan/Valgrind catch overreads).
+(def- dup-str ((s str) (extra i64)) -> int (!io !ffi)
+  (let* ((n (len s)) (p (alloc (fx+ n extra))))
+    (ffi-write-bytes p n s)
+    (if (fx> extra 0) (ffi-write-u8 p n 0) 0)
+    p))
+
+;; Build exact-size JSON payload: {"op":"set","key":"k1","val":"<fill x n>"}.
+(def- make-big-val ((n i64)) -> (pair int i64) (!io !ffi)
+  (let* ((pfx "{\"op\":\"set\",\"key\":\"k1\",\"val\":\"") (pl (len pfx)) (tot (fx+ pl (fx+ n 2))) (p (alloc tot)))
+    (ffi-write-bytes p pl pfx) (c-memset (ffi-ptr-add p pl) 97 n)
+    (ffi-write-u8 p (fx+ pl n) 34) (ffi-write-u8 p (fx+ pl (fx+ n 1)) 125)
+    (cons p tot)))
+
+;; Poison output struct (8272 B) and optional 4-byte out int before invoking a parser leaf.
+(def- poison ((fj int) (outp int)) -> i64 !ffi
+  (c-memset fj 165 8272) (if (not (= outp 0)) (c-memset outp 165 4) 0) 0)
+
+;; Invoke t_tk_flat / t_tk_vault / t_tk_notify with 0xA5 poisoning and exact-size input copy.
+(def- call-f ((s str) (ks int) (fj int)) -> i64 (!io !ffi)
+  (let* ((p (dup-str s 0)) (_ (poison fj 0)) (rc (c-flat p (len s) ks 3 fj))) (c-free p) rc))
+(def- call-v ((s str) (fj int) (opp int)) -> i64 (!io !ffi)
+  (let* ((p (dup-str s 0)) (_ (poison fj opp)) (rc (c-vault p (len s) fj opp))) (c-free p) rc))
+(def- call-n ((s str) (fj int) (dp int)) -> i64 (!io !ffi)
+  (let* ((p (dup-str s 0)) (_ (poison fj dp)) (rc (c-notify p (len s) fj dp))) (c-free p) rc))
+
+;; Accessors for AmTkFlatJson (vals[4][2057], lens[4] @ 8232, mask @ 8264).
+(def- fj-len ((fj int) (idx i64)) -> i64 !ffi (ffi-read-i64-fx fj (fx+ 8232 (fx* idx 8))))
+(def- fj-byte ((fj int) (idx i64) (off i64)) -> i64 !ffi (ffi-read-u8 fj (fx+ (fx* idx 2057) off)))
+
+;; Check flat/vault/notify cases 1..12 and 18..27.
+(def- run-basic-cases ((ks int) (fj int) (opp int) (dp int)) -> i64 (!io !ffi)
+  (chk! (and (= (call-f "{}" ks fj) 1) (= (ffi-read-u32 fj 8264) 0)) 1)
+  (chk! (and (= (call-f "  { \t\r\n }  " ks fj) 1) (= (ffi-read-u32 fj 8264) 0)) 2)
+  (chk! (= (call-f "{} trailing" ks fj) 0) 3)
+  (chk! (and (= (call-v "{\"o\\u0070\":\"set\",\"key\":\"k1\",\"val\":\"ok\"}" fj opp) 1)
+             (= (ffi-read-i32 opp 0) 1) (= (fj-len fj 0) 3) (= (fj-byte fj 0 0) 115)
+             (= (fj-byte fj 0 1) 101) (= (fj-byte fj 0 2) 116) (= (fj-byte fj 0 3) 0)) 4)
+  (chk! (= (call-f "{\"op\":\"set\",\"o\\u0070\":\"set\"}" ks fj) 0) 5)
+  (chk! (and (= (call-v "{\"op\":\"set\",\"key\":\"k1\",\"val\":\"hi\\uD83D\\uDE00\"}" fj opp) 1)
+             (= (fj-len fj 2) 6) (= (fj-byte fj 2 2) 240) (= (fj-byte fj 2 5) 128)) 6)
+  (chk! (= (call-f "{\"op\":\"\\uD800\"}" ks fj) 0) 7)
+  (chk! (= (call-f "{\"op\":\"\\uDC00\"}" ks fj) 0) 8)
+  (chk! (= (call-f "{\"op\":\"\\uD800\\u0041\"}" ks fj) 0) 9)
+  (chk! (= (call-f "{\"op\":\"\\u0000\"}" ks fj) 0) 10)
+  (chk! (= (call-f "{\"unknown\":\"x\"}" ks fj) 0) 11)
+  (chk! (= (call-f "{\"op\":1}" ks fj) 0) 12)
+  (chk! (= (call-v "{\"op\":\"set\",\"key\":\"k1\",\"val\":\"\"}" fj opp) 0) 18)
+  (chk! (and (= (call-v "{\"op\":\"exists\",\"key\":\"a.b_c-1\"}" fj opp) 1) (= (ffi-read-i32 opp 0) 2)) 19)
+  (chk! (= (call-v "{\"op\":\"exists\",\"key\":\"k1\",\"val\":\"x\"}" fj opp) 0) 20)
+  (chk! (and (= (call-v "{\"op\":\"delete\",\"key\":\"k1\"}" fj opp) 1) (= (ffi-read-i32 opp 0) 3)) 21)
+  (chk! (= (call-v "{\"op\":\"delete\",\"key\":\"bad/key\"}" fj opp) 0) 22)
+  (chk! (and (= (call-n "{\"title\":\"Hi\",\"body\":\"L1\\nL2\",\"delay_s\":\"60\"}" fj dp) 1) (= (ffi-read-i32 dp 0) 60)) 23)
+  (chk! (and (= (call-n "{\"title\":\"Hi\",\"body\":\"Ok\"}" fj dp) 1) (= (ffi-read-i32 dp 0) 0)) 24)
+  (chk! (= (call-n "{\"title\":\"Hi\\nBad\",\"body\":\"Ok\"}" fj dp) 0) 25)
+  (chk! (= (call-n "{\"title\":\"Hi\",\"body\":\"Ok\",\"delay_s\":\"01\"}" fj dp) 0) 26)
+  (chk! (= (call-n "{\"title\":\"Hi\",\"body\":\"Ok\",\"delay_s\":\"86401\"}" fj dp) 0) 27))
+
+;; Check 2048/2049/2056/2057 byte boundaries and use the poison in vals[3] as an overrun canary.
+(def- run-size-cases ((ks int) (fj int) (opp int)) -> i64 (!io !ffi)
+  (let ((b (make-big-val 2048))) (defer (c-free (car b)))
+    (poison fj opp)
+    (chk! (and (= (c-vault (car b) (cdr b) fj opp) 1) (= (ffi-read-i32 opp 0) 1) (= (fj-len fj 2) 2048)) 14))
+  (let ((b (make-big-val 2049))) (defer (c-free (car b)))
+    (poison fj opp)
+    (chk! (and (= (c-vault (car b) (cdr b) fj opp) 0)
+               (progn (poison fj 0) (= (c-flat (car b) (cdr b) ks 3 fj) 1)) (= (fj-len fj 2) 2049)) 15))
+  (let ((b (make-big-val 2056))) (defer (c-free (car b)))
+    (poison fj opp)
+    (chk! (and (= (c-vault (car b) (cdr b) fj opp) 0) (= (fj-byte fj 3 0) 165)
+               (progn (poison fj 0) (= (c-flat (car b) (cdr b) ks 3 fj) 1))
+               (= (fj-len fj 2) 2056) (= (fj-byte fj 2 2056) 0) (= (fj-byte fj 3 0) 165)) 16))
+  (let ((b (make-big-val 2057))) (defer (c-free (car b)))
+    (poison fj 0)
+    (chk! (and (= (c-flat (car b) (cdr b) ks 3 fj) 0)
+               (progn (poison fj opp) (= (c-vault (car b) (cdr b) fj opp) 0))) 17)))
+
+;; Register each independent allocation before acquiring the next, including on OOM.
+(def- run-cases () -> i64 (!io !ffi)
+  (let ((k0 (dup-str "op" 1))) (defer (c-free k0))
+    (let ((k1 (dup-str "key" 1))) (defer (c-free k1))
+      (let ((k2 (dup-str "val" 1))) (defer (c-free k2))
+        (let ((ks (alloc 24))) (defer (c-free ks))
+          (let ((fj (alloc 8272))) (defer (c-free fj))
+            (let ((opp (alloc 4))) (defer (c-free opp))
+              (let ((dp (alloc 4))) (defer (c-free dp))
+                (ffi-write-ptr ks 0 k0) (ffi-write-ptr ks 8 k1) (ffi-write-ptr ks 16 k2)
+                (run-basic-cases ks fj opp dp) (run-size-cases ks fj opp)))))))))
+
+;; Exit with the original check ID only after all native cleanup has finished.
+(def main () -> i64 (!io !ffi)
+  (let ((rc (catch-return (run-cases)))) (if (= rc 0) 0 (progn (c-exit rc) 1))))

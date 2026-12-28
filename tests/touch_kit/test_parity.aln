@@ -21,6 +21,7 @@
 (import touch_kit.list :as lst)
 (import touch_kit.device :as dev)
 (import touch_kit.bundle :as bun)
+(import tk_native_harness :as nh)
 
 ;; Assert condition ok holds, printing a diagnostic failure line on mismatch.
 (def- chk ((ok bool) (msg str)) -> i64 !io
@@ -337,96 +338,6 @@
        "         (sum (tk-text-body 170 th (State-summary st))))\n"
        "    (tk-root-box 90 th (vec sum tf ic ch pr sl pk gr btn))))\n"))
 
-;; C11 parity inspector extracting committed scalar summary, VNode properties, and raw AMEF payloads.
-(def- c11-parity-src () -> str
-  (cat "#define _POSIX_C_SOURCE 200809L\n"
-       "#include \"am_runtime.h\"\n"
-       "#include <stdio.h>\n"
-       "#include <stdlib.h>\n"
-       "#include <string.h>\n\n"
-       "static void need(int ok, const char *m) { if (!ok) { fprintf(stderr, \"PARITY C11 FAIL: %s\\n\", m); exit(1); } }\n"
-       "static uint8_t *slurp(const char *p, size_t *out_n) {\n"
-       "  FILE *f = fopen(p, \"rb\"); need(f != NULL, p);\n"
-       "  fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);\n"
-       "  uint8_t *b = (uint8_t *)malloc((size_t)sz); need(b != NULL, \"oom\");\n"
-       "  need(fread(b, 1, (size_t)sz, f) == (size_t)sz, \"fread\"); fclose(f); *out_n = (size_t)sz; return b;\n"
-       "}\n"
-       "static void step_one(AmApp *app, const AmEvRec *rec, uint32_t ve, uint32_t fs) {\n"
-       "  uint8_t amev[512]; int h = am_amev_write_header(amev, sizeof(amev), 0, ve, fs, 1U);\n"
-       "  int r = am_amev_write_record(amev + h, sizeof(amev) - (size_t)h, rec);\n"
-       "  AmPatchEnvelope pe; AmMeasureEnvelope me; memset(&pe, 0, sizeof(pe)); memset(&me, 0, sizeof(me));\n"
-       "  int rc = am_app_step(app, amev, (size_t)(h + r), &pe, &me);\n"
-       "  while (rc == AM_STATUS_MEASURE_PENDING) {\n"
-       "    uint32_t cnt = 0; memcpy(&cnt, me.ammq_bytes + 20, 4);\n"
-       "    uint8_t ammr[8192]; int mh = am_ammr_write_header(ammr, sizeof(ammr), (uint16_t)me.round, me.pending_token, me.measure_env_gen, cnt);\n"
-       "    size_t pos = AM_AMMQ_HDR_SIZE, out = (size_t)mh;\n"
-       "    for (uint32_t i = 0; i < cnt; ++i) {\n"
-       "      uint32_t rid = 0; uint16_t tl = 0; memcpy(&rid, me.ammq_bytes + pos, 4); memcpy(&tl, me.ammq_bytes + pos + 18, 2); pos += 20U + tl;\n"
-       "      int32_t w = 1600, ht = 320; memcpy(ammr + out, &rid, 4); memcpy(ammr + out + 4, &w, 4); memcpy(ammr + out + 8, &ht, 4); out += 12;\n"
-       "    }\n"
-       "    uint64_t tok = me.pending_token; memset(&pe, 0, sizeof(pe)); memset(&me, 0, sizeof(me));\n"
-       "    rc = am_app_provide_measures(app, tok, ammr, out, &pe, &me);\n"
-       "  }\n"
-       "  if (rc != AM_STATUS_PATCH_PENDING) { fprintf(stderr, \"PARITY C11 FAIL: rc=%d\\n\", rc); exit(1); }\n"
-       "  need(am_app_commit(app, pe.pending_token) >= 0, \"commit\");\n"
-       "}\n"
-       "static const char *node_prop_str(const uint8_t *tb, const AmTNode *nd, uint16_t pid, uint32_t *olen) {\n"
-       "  const AmTProp *ps = (const AmTProp *)(tb + nd->extra_off);\n"
-       "  for (uint16_t i = 0; i < nd->prop_count; ++i) {\n"
-       "    if (ps[i].prop_id == pid && ps[i].is_str) { *olen = ps[i].str_len; return (const char *)(tb + ps[i].str_off); }\n"
-       "  }\n"
-       "  *olen = 0; return \"\";\n"
-       "}\n"
-       "int main(int argc, char **argv) {\n"
-       "  need(argc == 3, \"usage\");\n"
-       "  size_t bcn = 0; uint8_t *bc = slurp(argv[1], &bcn);\n"
-       "  AmApp *app = am_app_create_with_config_profile(AM_PROFILE_UI_V1, AM_CAP_NATIVE | AM_CAP_HAPTIC | AM_CAP_TIMER, &AM_SLAB_FEED);\n"
-       "  need(app != NULL && am_app_load_bytecode(app, bc, bcn) == AM_OK, \"load parity ambc\");\n"
-       "  AmEvRec vp; memset(&vp, 0, sizeof(vp)); vp.kind = AM_EV_VIEWPORT; vp.arg0 = 32; vp.arg1 = 6240; vp.arg2 = 13504; vp.arg1_u = 6240U; vp.aux_seq = 1;\n"
-       "  step_one(app, &vp, 0, 0);\n"
-       "  const uint8_t *tb = app->tree_buf[app->tree_active];\n"
-       "  const AmTreeHdr *th = (const AmTreeHdr *)tb;\n"
-       "  const AmTNode *ns = (const AmTNode *)(tb + sizeof(AmTreeHdr));\n"
-       "  uint32_t btn_id = 0;\n"
-       "  int saw_root = 0, saw_tf = 0, saw_ic = 0, saw_ch = 0, saw_pr = 0, saw_sl = 0, saw_gr = 0, saw_sum = 0;\n"
-       "  for (uint32_t i = 0; i < th->node_count; ++i) {\n"
-       "    uint32_t l = 0; const char *s = NULL;\n"
-       "    if (ns[i].flags & AM_TN_ROW) continue;\n"
-       "    if (ns[i].key == 90) { s = node_prop_str(tb, &ns[i], AM_PROP_A11Y_ROLE, &l); saw_root = (ns[i].kind == AM_VIEW_VSTACK && l == 11 && memcmp(s, \"chrome:root\", 11) == 0); }\n"
-       "    if (ns[i].key == 100) {\n"
-       "      uint32_t pl = 0; const char *ph = node_prop_str(tb, &ns[i], AM_PROP_PLACEHOLDER, &pl);\n"
-       "      s = node_prop_str(tb, &ns[i], AM_PROP_TEXT, &l);\n"
-       "      saw_tf = (ns[i].kind == AM_VIEW_TEXT_FIELD && ns[i].field_id == 7 && l == 15 && memcmp(s, \"alice@alien.dev\", 15) == 0 && pl == 5 && memcmp(ph, \"Email\", 5) == 0);\n"
-       "    }\n"
-       "    if (ns[i].key == 110) { s = node_prop_str(tb, &ns[i], AM_PROP_ASSET_ID, &l); saw_ic = (ns[i].kind == AM_VIEW_IMAGE && l == 15 && memcmp(s, \"icon:heart.fill\", 15) == 0); }\n"
-       "    if (ns[i].key == 120) { s = node_prop_str(tb, &ns[i], AM_PROP_A11Y_ROLE, &l); saw_ch = (ns[i].kind == AM_VIEW_BOX && l == 18 && memcmp(s, \"chrome:chip_active\", 18) == 0); }\n"
-       "    if (ns[i].key == 130) { s = node_prop_str(tb, &ns[i], AM_PROP_NATIVE_KIND, &l); saw_pr = (ns[i].kind == AM_VIEW_NATIVE && l == 14 && memcmp(s, \"touch_kit.caps\", 14) == 0); }\n"
-       "    if (ns[i].key == 140) { s = node_prop_str(tb, &ns[i], AM_PROP_NATIVE_KIND, &l); saw_sl = (ns[i].kind == AM_VIEW_NATIVE && l == 16 && memcmp(s, \"touch_kit.slider\", 16) == 0); }\n"
-       "    if (ns[i].key == 150) { saw_gr = (ns[i].kind == AM_VIEW_LAZY_LIST && ns[i].total_items == 500); }\n"
-       "    if (ns[i].key == 160) { btn_id = ns[i].node_id; }\n"
-       "    if (ns[i].key == 170) { s = node_prop_str(tb, &ns[i], AM_PROP_TEXT, &l); saw_sum = (l == strlen(argv[2]) && memcmp(s, argv[2], l) == 0); if (!saw_sum) fprintf(stderr, \"SCALAR DIFF:\\n  mob=%.*s\\n  std=%s\\n\", (int)l, s, argv[2]); }\n"
-       "  }\n"
-       "  if (!(saw_root && saw_tf && saw_ic && saw_ch && saw_pr && saw_sl && saw_gr && saw_sum && btn_id != 0)) {\n"
-       "    for (uint32_t i = 0; i < th->node_count; ++i) {\n"
-       "      if (ns[i].key <= 20) fprintf(stderr, \"N[%u] key=%lld kind=%u fid=%u props=%u\\n\", i, (long long)ns[i].key, ns[i].kind, ns[i].field_id, ns[i].prop_count);\n"
-       "    }\n"
-       "    fprintf(stderr, \"FLAGS root=%d tf=%d ic=%d ch=%d pr=%d sl=%d gr=%d sum=%d btn=%u\\n\", saw_root, saw_tf, saw_ic, saw_ch, saw_pr, saw_sl, saw_gr, saw_sum, btn_id); exit(1);\n"
-       "  }\n"
-       "  uint32_t ve = am_app_committed_view_epoch(app);\n"
-       "  AmEvRec tap; memset(&tap, 0, sizeof(tap)); tap.kind = AM_EV_TAP; tap.target_node_id = btn_id; tap.handler_id = 10; tap.arg3 = (int32_t)ve; tap.arg3_u = ve;\n"
-       "  step_one(app, &tap, ve, am_app_committed_frame_seq(app));\n"
-       "  const uint8_t *ef = NULL; uint32_t efl = 0;\n"
-       "  need(am_app_read_effects(app, &ef, &efl) == AM_OK && efl > AM_AMEF_HDR_SIZE, \"amef read\");\n"
-       "  uint32_t ecount = 0; memcpy(&ecount, ef + 12, 4); need(ecount == 8, \"8 effects emitted\");\n"
-       "  size_t pos = AM_AMEF_HDR_SIZE;\n"
-       "  for (uint32_t i = 0; i < ecount; ++i) {\n"
-       "    uint8_t kind = ef[pos + 4]; uint16_t plen = 0; memcpy(&plen, ef + pos + 6, 2);\n"
-       "    printf(\"EFF[%u]=%u:%.*s\\n\", i, (unsigned)kind, (int)plen, (const char *)(ef + pos + 8));\n"
-       "    pos += 8U + (size_t)plen;\n"
-       "  }\n"
-       "  am_app_destroy(app); free(bc); return 0;\n"
-       "}\n"))
-
 ;; Verify MIR-Mob runtime scalar, VNode, and AM_EFF_NATIVE wire-byte parity against standard lib/touch_kit/*.aln.
 (def- test-std-vs-mob-parity () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((clang (sh/sys-which "clang")))
@@ -441,55 +352,9 @@
                (progn (print-err (cat "[FAIL] parity app compile err " (str c) ": " m)) 1))
               ((inc/IncOk _ bc _ _)
                (let* ((bc-p (cat dir "/parity.ambc"))
-                      (c-p (cat dir "/parity.c"))
-                      (bin (cat dir "/parity"))
                       (_1 (write-file bc-p bc))
-                      (_2 (write-file c-p (c11-parity-src)))
-                      (core-o (cat dir "/am_core_leaf_s.o"))
-                      (aot-o (cat dir "/am_core_aot_leaf_s.o"))
-                      (rl-o (cat dir "/am_core_reload_leaf_s.o"))
-                      (lay-o (cat dir "/am_layout_leaf_s.o"))
-                      (delta-o (cat dir "/am_reload_leaf_s.o"))
-                      (vm-o (cat dir "/am_vm_leaf_s.o"))
-                      (os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
-                      (m (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
-                      (tgt (cond ((equal os "Darwin") "aarch64-apple-darwin")
-                                 ((or (equal m "aarch64") (equal m "arm64")) "aarch64-linux")
-                                 (t "x86-64-linux")))
-                      (_lf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-                                              "--file" "lib/touch/am_core_leaf_s.aln" "--out-obj" core-o) ""))
-                      (_af (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-                                              "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" aot-o) ""))
-                      (_rf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-                                              "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o) ""))
-                      (rec-o (cat dir "/am_reconcile_leaf_s.o"))
-                      (rec (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2"
-                                              "--verify-ir" "--file" "ext/touch/core/am_reconcile_leaf_s.aln"
-                                              "--out-obj" rec-o) ""))
-                      (_ (if (not (= (at rec 0) 0)) (error (at rec 2))))
-                      (_yf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" tgt
-                        "-O2"
-                                              "--verify-ir" "--file" "ext/touch/core/am_layout_leaf_s.aln" "--out-obj"
-                                                lay-o) ""))
-                      (_df (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-Os"
-                                              "--verify-ir" "--file" "ext/touch/core/am_reload_leaf_s.als"
-                                              "--out-obj" delta-o) ""))
-                      (_vf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-                                              "--file" "ext/touch/core/am_vm_leaf_s.aln" "--out-obj" vm-o) ""))
-                      (codec-o (cat dir "/am_codec_leaf_s.o"))
-                      (_cf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
-                                              "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec-o) ""))
-                      (cc (sh/exec-cmd
-                            (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core" c-p
-                                  "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_codec.c"
-                                  "ext/touch/core/am_layout.c" "ext/touch/core/am_reconcile.c"
-                                  "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"
-                                  "ext/touch/core/am_vm.c" core-o aot-o rl-o lay-o rec-o delta-o codec-o vm-o
-                                  "-o" bin) ""))
                       (want-sum (expected-scalar-summary))
-                      (run (if (fx= (at cc 0) 0)
-                             (sh/exec-cmd (list bin bc-p want-sum) "")
-                             (vec 1 "" (cat "clang compile failed:\n" (at cc 2)))))
+                      (run (nh/compile-and-run-driver clang dir (list "parity" bc-p want-sum)))
                       (out (at run 1))
                       (caps (dev/kit-cap-set (fxor (p/AM-CAP-NATIVE) (p/AM-CAP-HAPTIC)) 255))
                       (w0 (cat "EFF[0]=6:" (dev-pay (dev/device-share caps "Hello" "Body\nLine2" ""))))
