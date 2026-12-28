@@ -12,3 +12,6 @@
 (def probe_drop ((p i64) (n i64)) -> i64
   (if (= (static-get taken) (bit-and (+ p (+ n 47)) -16)) (static-set! taken p))
   (return 0))
+
+;; The first address behind linear memory.
+(def probe_memory_end () -> i64 (return (shl (wasm-memory-size) 16)))

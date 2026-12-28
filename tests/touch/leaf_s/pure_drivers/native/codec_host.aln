@@ -1,7 +1,8 @@
 ;;; Codec calls whose C types depend on the target: size_t arguments, 64-bit extremes and the effect parser, which only
 ;;; hosts have. A size of -1 is SIZE_MAX.
 (module codec_host
-  (export decode route? name? nul? parse-effects parse-replies parse-patch wide-record lowest-length has-effect-parser)
+  (export decode route? name? nul? parse-effects parse-replies parse-patch wide-record lowest-length digest?
+          address-end refuses-extremes? has-effect-parser)
 
   (extern-c c-decode "am_amev_decode_profile"
     ((profile u32) (buf c-ptr) (n i64) (hdr c-ptr) (recs c-ptr) (max u32)) -> i32)
@@ -16,6 +17,12 @@
   (extern-c c-scroll-to "am_pw_scroll_to" ((w c-ptr) (id u32) (target i64) (jump u32)) -> void)
   (extern-c c-event "am_codec_s_event"
     ((w c-ptr) (wn i64) (r c-ptr) (rn i64) (profile i64)) -> i64)
+  (extern-c c-digest "am_codec_s_digest"
+    ((m i64) (n i64) (p i64) (out i64) (room i64) (wipe i64)) -> i64)
+  (extern-c c-sha "am_codec_s_sha256"
+    ((m c-ptr) (n i64) (p c-ptr) (pn i64) (out c-ptr) (on i64) (work c-ptr) (wn i64) (tail c-ptr) (tn i64)) -> i64)
+  (extern-c c-refused "am_probe_refused" ((v i64)) -> i64)
+  (extern-c c-word "am_probe_word" ((s c-ptr) (n i64) (v i64)) -> i64)
 
   (extern-c c-route "am_deep_link_route_valid" ((s c-ptr) (n u32)) -> bool)
   (extern-c c-name "am_ascii_id_valid" ((s c-ptr) (n u32) (max u32)) -> bool)
@@ -44,4 +51,27 @@
       0))
 
   ;; Decode a record whose length is the lowest 64-bit integer.
-  (def lowest-length ((w i64) (r i64)) -> i64 !ffi (c-event w -9223372036854775808 r 64 2)))
+  (def lowest-length ((w i64) (r i64)) -> i64 !ffi (c-event w -9223372036854775808 r 64 2))
+
+  ;; Hash with am_codec_s_digest. Whether it returns the 8 bytes at `want`.
+  (def digest? ((m i64) (n i64) (p i64) (out i64) (room i64) (wipe i64) (want i64)) -> bool !ffi
+    (fx= (c-word want 8 (c-digest m n p out room wipe)) 1))
+
+  ;; The first address that can't exist, modulo 2^64.
+  (def address-end () -> i64 0)
+
+  ;; Whether both hashes refuse the lowest and highest 64-bit lengths, for the message and for the output, and the first
+  ;; one a message, a prefix, an output or a work area at 0.
+  (def refuses-extremes? ((m i64) (d i64) (work i64)) -> bool !ffi
+    (and (fx= (c-sha m -9223372036854775808 m 0 d 32 work 288 0 0) -1)
+         (fx= (c-sha m -9223372036854775808 m 64 d 32 work 288 0 0) -1)
+         (fx= (c-sha m 9223372036854775807 m 64 d 32 work 288 0 0) -1)
+         (fx= (c-sha m 3 m 0 d -9223372036854775808 work 288 0 0) -1)
+         (fx= (c-sha 0 1 m 0 d 32 work 288 0 0) -1) (fx= (c-sha 0 1 m 64 d 32 work 288 0 0) -1)
+         (fx= (c-sha m 3 0 64 d 32 work 288 0 0) -1) (fx= (c-sha m 3 m 64 0 32 work 288 0 0) -1)
+         (fx= (c-sha m 3 m 64 d 32 0 288 0 0) -1)
+         (fx= (c-refused (c-digest m -9223372036854775808 0 d 32 1)) 1)
+         (fx= (c-refused (c-digest m -9223372036854775808 m d 32 1)) 1)
+         (fx= (c-refused (c-digest m 9223372036854775807 m d 32 1)) 1)
+         (fx= (c-refused (c-digest m 3 0 d -9223372036854775808 1)) 1)
+         (fx= (c-refused (c-digest m 3 0 d 9223372036854775807 1)) 1))))

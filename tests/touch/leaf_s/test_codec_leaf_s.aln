@@ -77,7 +77,62 @@
         (vec "(and (= c 47) (!= prev 47))" "(and (= c 48) (!= prev 47))")
         (vec "(!= prev 47)" "(!= prev 48)")
         (vec "(!= i 1)" "(!= i 2)")
-        (vec "(!= (at s 0) 47)" "(= (at s 0) 48)")))
+        (vec "(!= (at s 0) 47)" "(= (at s 0) 48)")
+        ;; SHA-256: constants, schedule, rounds, final sums, padding, addresses and digest bytes.
+        (vec "0x428a2f9871374491" "0x428a2f9971374491")
+        (vec "0xbef9a3f7c67178f2" "0xbef9a3f7c67178f3")
+        (vec "0x3c6ef372a54ff53a" "0x3c6ef372a54ff53b")
+        (vec "(u<= j 184)" "(u<= j 176)")
+        (vec "(shr x1 17)" "(shr x1 18)")
+        (vec "x2) 11) x2) 7)" "x2) 11) x2) 8)")
+        (vec "(shr y0 42)" "(shr y0 41)")
+        (vec "(shr y1 19)" "(shr y1 20)")
+        (vec "(+ j 44)" "(+ j 40)")
+        (vec "(bit-and e (bit-xor f g))" "(bit-and e (bit-or f g))")
+        (vec "(bit-and b (bit-xor a2 a))" "(bit-and b (bit-or a2 a))")
+        (vec "(shr e 25)" "(shr e 26)")
+        (vec "(shr a2 13)" "(shr a2 14)")
+        (vec "(kw i64 (+ k w))" "(kw i64 (+ k (+ w 1)))")
+        (vec "(+ q3 h)" "(+ q3 g)")
+        (vec "(shr q0 32) a)" "(shr q0 32) b)")
+        (vec "(>= left -8)" "(>= left -7)")
+        (vec "(< left 56)" "(< left 57)")
+        (vec "(if (>= k 0) 128 0)" "(if (> k 0) 128 0)")
+        (vec "(ptr-load-u8 b (+ i k))" "(ptr-load-u8 b k)")
+        (vec "(shl total 3)" "(shl total 2)")
+        (vec "(set! next (+ next 64))" "(set! next (+ next 0))")
+        (vec "(bit-and prefix_len -65)" "(bit-and prefix_len -193)")
+        (vec "(u> msg_len" "(u> 0")
+        (vec "(< (len out) 32)" "(< (len out) 33)")
+        (vec "(< (len work) 288)" "(< (len work) 289)")
+        (vec "(shr (bit-or n out_len)" "(shr (bit-or 0 out_len)")
+        (vec "(shr (bit-or n out_len)" "(shr (bit-or n 0)")
+        (vec "prefix_len) 64) (+ msg_len prefix_len)" "prefix_len) 64) msg_len")
+        (vec "(bit-xor i 263)" "(bit-xor i 259)")
+        (vec "(+ msg 64) n)" "(+ msg 63) n)")
+        (vec "prefix msg (+ n 64)" "prefix msg n")
+        (vec "(<= i (- out_len 8))" "(<= i (- out_len 7))")
+        (vec "(bswap64 (load-u64 state (bit-and i 31)))" "(load-u64 state (bit-and i 31))")))
+
+;; Ways to leave a secret behind: a hash with a prefix or with wiping that keeps its registers, and no wiping at all.
+;; Only AArch64 code needs the turn of the round loop to overwrite all of them.
+(def- residue-mutants ((target str)) -> (list (tuple str str))
+  (append (if (s/starts-with target "aarch64") (list (vec "(< total 0)) 248 0)" "(< total 0)) 256 0)")) nil)
+          (list (vec "(!= prefix_len 0)) (call-leaf" "(= prefix_len 1)) (call-leaf")
+                (vec "(if (= (sizeof ShaWord) 8) (call-leaf" "(if (= (sizeof ShaWord) 4) (call-leaf")
+                (vec "(!= wipe 0)" "(= wipe 2)"))))
+
+;; For Wasm32: no wiping, a message schedule that is left, no load at the end of a range, and a message, an output, a
+;; work area or a prefix at 0. In native code, the last hash replaces the schedule anyway, and an access at 0 ends the
+;; process.
+(def- wasm-mutants () -> (list (tuple str str))
+  (list (vec "(!= wipe 0)" "(= wipe 2)")
+        (vec "(secure-wipe! work)" "(secure-wipe! state)")
+        (vec "(return (ptr-load-u8 b 0))" "(return 0)")
+        (vec "(bit-and (- 0 (ptr-addr msg_base)) 4294967295)" "(- 4294967296 (ptr-addr msg_base))")
+        (vec "(slice-null? out)" "(slice-null? work)")
+        (vec "(slice-null? work)" "(slice-null? out)")
+        (vec "(shr prefix_len 6)" "(shr prefix_len 7)")))
 
 ;; Mutate the production C guards and wire sizes in isolation.
 (def- c-mutants () -> (list (tuple str str))
@@ -132,13 +187,13 @@
                          (list "-c" p "-o" o)))
       (cc-objs-loop cc dir flags (cdr paths) (cons o out)))))
 
-;; Compile the driver with the host module of one directory: native processes or Wasm32.
-(def- driver ((side str) (flags (list str)) (obj str)) -> str (!exec !fs-ro)
+;; Compile a driver with the host module of one directory: native processes or Wasm32.
+(def- driver ((name str) (side str) (flags (list str)) (obj str)) -> str (!exec !fs-ro)
   (oa/need-absent (list obj))
-  (exact 0 (cat "codec driver for " side)
+  (exact 0 (cat name " for " side)
     (append (list "build/alien" "-O2" "--strict-types" "--caps" "ffi,io" "--lib-dir" (cat (drivers) "/" side)) flags
-            (list "--file" (cat (drivers) "/codec_driver.aln") "--out-obj" obj)))
-  (if (oa/outputs-written (list obj)) obj (error (cat "codec driver was not written: " obj))))
+            (list "--file" (cat (drivers) "/" name ".aln") "--out-obj" obj)))
+  (if (oa/outputs-written (list obj)) obj (error (cat name " was not written: " obj))))
 
 ;; Everything but am_codec.c and the leaf under test: packets, byte work, the core leaves and the driver.
 (def- support-objs ((out str) (target str)) -> (list str) (!exec !fs !fs-ro)
@@ -149,40 +204,99 @@
     (leaf (cat (drivers) "/codec_probe.als") probe target "-Os" nil)
     (leaf "lib/touch/am_core_leaf_s.aln" core target "-Os" nil)
     (if (equal target "wasm32-none")
-      (driver "wasm" (list "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc") drv)
-      (driver "native" (list "--target" target) drv))
+      (driver "codec_driver" "wasm" (list "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc") drv)
+      (driver "codec_driver" "native" (list "--target" target) drv))
     (list cases probe core drv)))
+
+;; Everything but the leaf for residue_driver.aln, which calls it and the HMAC of am_reload.c through machine code. That
+;; code reads stack memory without an owner, so this program stays away from the memory tools.
+(def- residue-objs ((cc (list str)) (flags (list str)) (out str) (target str)) -> (list str) (!exec !fs !fs-ro)
+  (if (not (sh/mkdir-p out)) (error (cat "cannot create codec output directory: " out)) nil)
+  (let ((probe (cat out "/probe.o")) (look (cat out "/look.o")) (reload (cat out "/reload.o")))
+    (leaf (cat (drivers) "/codec_probe.als") probe target "-Os" nil)
+    (leaf "ext/touch/core/am_reload_leaf_s.als" reload target "-Os" nil)
+    (oa/need-absent (list look))
+    (exact 0 "codec residue code"
+      (list "build/alien" "--alien-s" "--hidden" "--allow-extern-c" "--target" target "-Os" "--file"
+            (cat (drivers) "/native/" (if (s/starts-with target "aarch64") "a64" "x64") "_look.als") "--out-obj" look))
+    (let ((drv (driver "residue_driver" "native" (list "--target" target) (cat out "/driver.o"))))
+      (cc-objs-loop cc out flags (list "ext/touch/core/am_reload.c") (list probe look reload drv)))))
 
 ;; Build once per profile, keeping the candidate object first for the C mutation checks.
 (def- cc-objs ((cc (list str)) (out str) (flags (list str)) (support (list str))) -> (list str) (!exec !fs !fs-ro)
   (if (not (sh/mkdir-p out)) (error (cat "cannot create codec output directory: " out)) nil)
   (append (cc-objs-loop cc out flags (list "ext/touch/core/am_codec.c") nil) support))
 
-;; Node runs the same driver and am_codec.c against the wasm32 leaf. It makes the calls that take 64-bit extremes.
+;; Node runs the same driver and am_codec.c against one wasm32 leaf. It makes the calls whose 64-bit values the driver
+;; can't hold. Then it counts the bytes that a keyed digest changes outside of its output. The first call leaves zeros
+;; in the stack frame, so the second, with another key and message, must change none. The third doesn't wipe, to show
+;; that the count works. Last, a keyed digest gets an output, a message and a prefix that run past the end of memory.
+;; Each must trap before anything but zeros is stored.
+(def- wasm-run ((wld str) (node str) (stem str) (objs (list str)) (source str) (rc i64) (label str)) -> str
+  (!exec !fs-ro)
+  (let* ((obj (cat stem ".o")) (mod (cat stem ".wasm"))
+         (js (cat "const m = new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));\n"
+                  "const low = -(2n ** 63n), high = 2n ** 63n - 1n; let e;\n"
+                  "const env = {\n"
+                  "  probe_wide_record: (w, k) => (k === 13\n"
+                  "    ? e.am_pw_list_window(w, 14, 15, 16, 17, 18, -19, low, -1n, high, 20, 21)\n"
+                  "    : e.am_pw_scroll_to(w, 22, low, 23), 0),\n"
+                  "  probe_lowest_length: (w, r) => Number(e.am_codec_s_event(w, low, r, 64n, 2n)),\n"
+                  "  probe_digest: (m, n, p, out, room, wipe, want) => Number(digest(m, n, p, out, room, wipe)\n"
+                  "    === new DataView(e.memory.buffer).getBigUint64(want, true)),\n"
+                  "  probe_extremes: (m, d, w) => {\n"
+                  "    const bytes = new Uint8Array(e.memory.buffer), was = bytes.slice();\n"
+                  "    return Number([[m, low, m, 0n, d, 32n], [m, low, m, 64n, d, 32n], [m, high, m, 64n, d, 32n],\n"
+                  "      [m, 3n, m, 0n, d, low], [0, 1n, m, 0n, d, 32n], [0, 1n, m, 64n, d, 32n],\n"
+                  "      [0, 1n << 32n, m, 64n, d, 32n], [m, 3n, 0, 64n, d, 32n], [m, 3n, m, 64n, 0, 32n],\n"
+                  "      [m, 3n, m, 64n, d, 32n, 0]].every(([a, n, p, k, o, on, b = w]) => {\n"
+                  "        try { return e.am_codec_s_sha256(a, n, p, k, o, on, b, 288n, 0, 0n) === -1n; }\n"
+                  "        catch { return false; } }) && !bytes.some((v, i) => v !== was[i]) &&\n"
+                  "      [[low, 0n, 32n], [low, 64n, 32n], [high, 64n, 32n], [3n, 0n, low], [3n, 0n, high]].every(\n"
+                  "        ([n, p, on]) => e.am_codec_s_digest(BigInt(m), n, p, BigInt(d), on, 1n) === -1n)); } };\n"
+                  "const digest = (...xs) => BigInt.asUintN(64, e.am_codec_s_digest(...xs.map(BigInt)));\n"
+                  "e = new WebAssembly.Instance(m, { env }).exports;\n"
+                  "const rc = e.run();\n"
+                  "if (rc !== 0) process.exit(rc);\n"
+                  "const bytes = new Uint8Array(e.memory.buffer), end = bytes.length;\n"
+                  "const at = end - 64, key = at - 64, to = key - 64;\n"
+                  "const changes = (c, wipe) => {\n"
+                  "  bytes.fill(c, key, at + 1);\n"
+                  "  const was = bytes.slice(); digest(at, 1, key, to, 32, wipe);\n"
+                  "  return bytes.reduce((n, v, i) => n + (v !== was[i] && (i < to || i >= to + 32)), 0); };\n"
+                  "changes(1, 1);\n"
+                  "const wipes = changes(2, 1) === 0 && changes(3, 0) > 0;\n"
+                  "const traps = (m, p, out) => { const was = bytes.slice(); try { digest(m, 3, p, out, 32, 1); }\n"
+                  "  catch { return !bytes.some((v, i) => v !== 0 && v !== was[i]); } };\n"
+                  "process.exit(wipes && traps(at, key, end - 16) && traps(end - 2, key, at)\n"
+                  "  && traps(at, end - 63, at) ? 0 : 42);\n")))
+    (leaf source obj "wasm32-none" "-Os" nil)
+    (exact 0 "codec Wasm32 link"
+      (append (list wld "--no-entry" "--gc-sections" "--fatal-warnings" "--allow-undefined" "--initial-memory=2097152"
+                    "--export=am_pw_list_window" "--export=am_pw_scroll_to" "--export=am_codec_s_event"
+                    "--export=am_codec_s_digest" "--export=am_codec_s_sha256" obj "-o" mod)
+              objs))
+    (exact rc label (list node "-e" js mod))))
+
+;; The wasm32 leaf and its mutants.
+(def- check-wasm-mutants ((wld str) (node str) (dir str) (objs (list str)) (src str) (cases (list (tuple str str))))
+  -> i64 (!exec !fs !fs-ro)
+  (if (null cases) 0
+    (let* ((m (car cases)) (stem (cat dir "/mutant-" (str (len cases)))))
+      (write-file (cat stem ".als") (mutate src m))
+      (wasm-run wld node stem objs (cat stem ".als") 42 (cat "Wasm32 mutant " (at m 0)))
+      (check-wasm-mutants wld node dir objs src (cdr cases)))))
 (def- wasm-check ((cc (list str)) (dir str) (source str)) -> i64 (!exec !fs !fs-ro !io)
   (let ((wld (oa/find-tool "wasm-ld")) (node (oa/find-tool "node")))
     (if (or (null wld) (null node))
       (progn (print "[SKIP] codec Wasm32 parity: wasm-ld or node not found") 1)
-      (let* ((out (cat dir "/wasm")) (support (support-objs out "wasm32-none"))
-             (objs (cc-objs cc out (list "--target=wasm32" "-ffreestanding" "-fno-builtin" "-O2") support))
-             (obj (cat out "/leaf.o")) (mem (cat out "/memory.o")) (mod (cat out "/codec.wasm"))
-             (js (cat "const m = new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));\n"
-                      "const low = -(2n ** 63n), high = 2n ** 63n - 1n; let e;\n"
-                      "const env = {\n"
-                      "  probe_wide_record: (w, k) => (k === 13\n"
-                      "    ? e.am_pw_list_window(w, 14, 15, 16, 17, 18, -19, low, -1n, high, 20, 21)\n"
-                      "    : e.am_pw_scroll_to(w, 22, low, 23), 0),\n"
-                      "  probe_lowest_length: (w, r) => Number(e.am_codec_s_event(w, low, r, 64n, 2n)) };\n"
-                      "e = new WebAssembly.Instance(m, { env }).exports;\n"
-                      "process.exit(e.run());\n")))
-        (leaf source obj "wasm32-none" "-Os" nil)
+      (let* ((out (cat dir "/wasm")) (support (support-objs out "wasm32-none")) (mem (cat out "/memory.o"))
+             (objs (cons mem (cc-objs cc out (list "--target=wasm32" "-ffreestanding" "-fno-builtin" "-O2") support))))
         (leaf (cat (drivers) "/wasm/wasm_memory.als") mem "wasm32-none" "-Os" (list "--allow-static-mut"))
-        (exact 0 "codec Wasm32 link"
-          (append (list wld "--no-entry" "--gc-sections" "--fatal-warnings" "--allow-undefined" "--initial-memory=2097152"
-                        "--export=am_pw_list_window" "--export=am_pw_scroll_to" "--export=am_codec_s_event" obj mem "-o" mod)
-                  objs))
-        (exact 0 "Wasm32 parity" (list node "-e" js mod))
-        (print "[PASS] codec Wasm32 (node) pinned parity")
+        (wasm-run wld node (cat out "/codec") objs source 0 "Wasm32 parity")
+        (check-wasm-mutants wld node out objs (read-file source) (wasm-mutants))
+        (print (cat "[PASS] codec Wasm32 (node) pinned parity, no byte changed outside of a wiped digest; "
+                    (str (len (wasm-mutants))) " exact-exit mutants"))
         0))))
 
 ;; The single-line leaf prototypes declared in `text`. Calls are indented.
@@ -200,8 +314,9 @@
       (progn
         (leaf source obj target "-Os" (list "--emit-leaf-sigs"))
         (exact 0 "codec leaf caller"
-          (list "build/alien" "--alien-s" "--verify-ir" "--allow-extern-leaf" "am_codec_s_scan,am_codec_s_event" "--target"
-                target "-O2" "--file" (cat (drivers) "/shared_caller.als") "--out-obj" uses))
+          (list "build/alien" "--alien-s" "--verify-ir" "--allow-extern-leaf"
+                "am_codec_s_scan,am_codec_s_event,am_codec_s_digest" "--target" target "-O2"
+                "--file" (cat (drivers) "/shared_caller.als") "--out-obj" uses))
         (exact 0 "codec .so link" (append cc (list "-shared" uses obj "-o" so)))
         (if (not (s/contains (exact 0 "readelf --dyn-syms" (list re "-W" "--dyn-syms" so)) "am_probe_uses"))
           (error "the codec leaf caller is missing from the shared object") nil)
@@ -222,25 +337,33 @@
     (if (or (null qemu) (null ld))
       (progn (print (cat "[SKIP] codec AArch64: " (if (null qemu) "qemu-aarch64" "ld.lld") " not found")) 1)
       (let* ((out (cat dir "/qemu")) (support (support-objs out "aarch64-linux")) (obj (cat out "/leaf.o"))
-             (process (cat out "/process.o"))
-             (objs (cc-objs cc out (list "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-builtin" "-Os" "-fPIC") support)))
+             (process (cat out "/process.o")) (pages (cat out "/pages.o"))
+             (linker (list ld "-static" "--gc-sections" "-e" "main" process pages))
+             (flags (list "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-builtin" "-Os" "-fPIC"))
+             (objs (cc-objs cc out flags support)))
         (leaf source obj "aarch64-linux" "-Os" nil)
         (leaf (cat (drivers) "/native/a64_process.als") process "aarch64-linux" "-Os" (list "--allow-syscall"))
-        (link-run (list ld "-static" "--gc-sections" "-e" "main" process) objs obj (cat out "/codec-test") (list qemu) 0
-          "QEMU parity")
-        (print "[PASS] codec QEMU AArch64 pinned parity")
+        (leaf (cat (drivers) "/native/a64_pages.als") pages "aarch64-linux" "-Os" (list "--allow-syscall"))
+        (link-run linker objs obj (cat out "/codec-test") (list qemu) 0 "QEMU parity")
+        (let ((look (residue-objs cc flags (cat out "/residue") "aarch64-linux")) (o2 (cat out "/leaf-O2.o")))
+          (leaf source o2 "aarch64-linux" "-O2" nil)
+          (link-run linker look obj (cat out "/residue-Os") (list qemu) 0 "QEMU residue at -Os")
+          (link-run linker look o2 (cat out "/residue-O2") (list qemu) 0 "QEMU residue at -O2")
+          (check-mutants "aarch64-linux" out (read-file source) linker look (list qemu) (residue-mutants "aarch64") 1))
+        (print (cat "[PASS] codec QEMU AArch64 pinned parity, no secret in registers or on the dead stack; "
+                    (str (len (residue-mutants "aarch64"))) " exact-exit mutants"))
         0))))
 
 ;; Stop on the first survivor. A compiler or linker failure is not a mismatch.
-(def- check-mutants ((target str) (dir str) (src str) (linker (list str)) (objs (list str))
+(def- check-mutants ((target str) (dir str) (src str) (linker (list str)) (objs (list str)) (launcher (list str))
                      (cases (list (tuple str str))) (index i64)) -> i64 (!fs !fs-ro !exec)
   (if (null cases) 0
     (let* ((m (car cases)) (stem (cat dir "/mutant-" (str index)))
            (m-src (cat stem ".als")) (m-obj (cat stem ".o")))
       (write-file m-src (mutate src m))
       (leaf m-src m-obj target "-Os" nil)
-      (link-run linker objs m-obj (cat stem ".bin") nil 42 (cat "mutant " (at m 0)))
-      (check-mutants target dir src linker objs (cdr cases) (+ index 1)))))
+      (link-run linker objs m-obj (cat stem ".bin") launcher 42 (cat "mutant " (at m 0)))
+      (check-mutants target dir src linker objs launcher (cdr cases) (+ index 1)))))
 
 ;; Use the same driver and exact mismatch exit for one C mutation at a time.
 (def- check-c-mutants ((cc (list str)) (dir str) (src str) (linker (list str)) (objs (list str))
@@ -276,22 +399,27 @@
   (let* ((o2 (cat dir "/host-O2")) (os (cat dir "/host-Os")) (support (support-objs (cat dir "/host") target))
          (obj (cat os "/leaf.o")) (bin (cat os "/codec-test"))
          (linker (append cc (list "-Wl,--gc-sections"))) (vg (sh/which "valgrind"))
-         (cases (mutants)) (c-cases (c-mutants)))
+         (cases (mutants)) (c-cases (c-mutants)) (left (residue-mutants target))
+         (look (residue-objs cc (list "-O2" "-fPIC") (cat dir "/residue") target)))
     (let ((objs (cc-objs cc o2 (list "-O2" "-fPIC") support)) (o2-obj (cat o2 "/leaf.o")))
       (leaf source o2-obj target "-O2" nil)
-      (link-run linker objs o2-obj (cat o2 "/codec-test") nil 0 "host -O2 parity"))
+      (link-run linker objs o2-obj (cat o2 "/codec-test") nil 0 "host -O2 parity")
+      (link-run linker look o2-obj (cat o2 "/residue") nil 0 "host residue at -O2"))
     (let* ((objs (cc-objs cc os (list "-Os" "-fPIC") support)) (src (read-file source))
            (_ (leaf source obj target "-Os" nil))
            (_ (link-run linker objs obj bin nil 0 "host -Os parity"))
+           (_ (link-run linker look obj (cat os "/residue") nil 0 "host residue at -Os"))
            (so-skips (so-check cc dir target source)))
       (if (null vg) (print "[SKIP] codec memory check: valgrind not found")
         (exact 0 "Valgrind parity" (vgs/valgrind-argv vg dir
                                      (list "--quiet" "--error-exitcode=44" "--leak-check=full"
                                            "--errors-for-leak-kinds=all" bin))))
-      (check-mutants target dir src linker objs cases 1)
+      (check-mutants target dir src linker objs nil cases 1)
+      (check-mutants target dir src linker look nil left (+ (len cases) 1))
       (print "[PASS] AMST UTF-8 slice-length mutant: exact exit 42")
       (check-c-mutants cc os (read-file "ext/touch/core/am_codec.c") linker objs obj c-cases 1)
-      (print (cat "[PASS] codec host -O2/-Os; " (str (len cases)) " Alien-S and "
+      (print (cat "[PASS] codec host -O2/-Os, no secret in registers or on the dead stack; "
+                  (str (+ (len cases) (len left))) " Alien-S and "
                   (str (len c-cases)) " C exact-exit mutants"))
       (if (not (null vg)) (print "[PASS] codec Valgrind"))
       (+ so-skips (if (null vg) 1 0) (san-check san-cc dir target obj support)
@@ -314,8 +442,9 @@
 
 ;; The exact hidden leaf set, in llvm-nm name order.
 (def- leaf-names () -> (list str)
-  (list "am_codec_s_ctor" "am_codec_s_ctor_at" "am_codec_s_event" "am_codec_s_name" "am_codec_s_scan"
-        "am_codec_s_schema" "am_codec_s_sd_expr" "am_codec_s_sha256" "am_codec_s_snapshot" "am_codec_s_utf8" "am_codec_s_value"))
+  (list "am_codec_s_ctor" "am_codec_s_ctor_at" "am_codec_s_digest" "am_codec_s_event" "am_codec_s_name"
+        "am_codec_s_scan" "am_codec_s_schema" "am_codec_s_sd_expr" "am_codec_s_sha256" "am_codec_s_snapshot"
+        "am_codec_s_utf8" "am_codec_s_value"))
 
 ;; Prefix each name, matching Mach-O's leading underscore.
 (def- prefixed ((pre str) (names (list str))) -> (list str)
@@ -376,20 +505,24 @@
          (got (s/split-lines (s/trim (exact 0 (cat tag " llvm-nm")
                                             (list nm "-g" "--defined-only" "--format=just-symbols" obj)))))
          (und (s/trim (exact 0 (cat tag " llvm-nm -u") (list nm "-u" obj))))
-         (vis (visibility (s/split-lines (exact 0 (cat tag " llvm-readobj") (list readobj "--syms" obj))) nil 0 0))
+         (syms (exact 0 (cat tag " llvm-readobj") (list readobj "--syms" obj)))
+         (vis (visibility (s/split-lines syms) nil 0 0))
+         (wasm (equal tgt "wasm32-none"))
          (hdr-protos (protos (s/split-lines (read-file hdr))))
          (n (str (len want))))
     (if (not (equal got want)) (error (cat tag ": defined globals differ from the expected leaves")) nil)
-    (if (not (equal und "")) (error (cat tag ": undefined symbols: " und)) nil)
+    (if (not (equal und (if wasm "U __stack_pointer" ""))) (error (cat tag ": undefined symbols: " und)) nil)
+    (if (s/contains syms "BINDING_WEAK") (error (cat tag ": weak symbols")) nil)
     (if (not (equal vis (cat n " " n))) (error (cat tag ": leaves not all hidden (found, hidden): " vis)) nil)
     (if (not (= (len hdr-protos) (len want)))
       (error (cat tag ": --emit-header prototype count: " (str (len hdr-protos)))) nil)
     (header-check cc hdr (at sp 1))
     (if (s/starts-with tgt "aarch64") (reg-scan (cat tag " x18/x28 scan") objdump obj) 0)
-    (if (equal tgt "wasm32-none")
-      (exact 0 (cat tag " verify-wasm-fs") (list "build/alien-ir-verify" "--target" tgt "--strict-unpriv"
-                                                 "--max-stack-bytes" "0" "--verify-wasm-fs" obj))
-      "")
+    ;; am_codec_s_digest has the only stack frame, for its work area.
+    (if (and wasm (not (s/contains (exact 0 (cat tag " verify-wasm-fs")
+                                     (list "build/alien-ir-verify" "--target" tgt "--strict-unpriv" "--max-stack-bytes"
+                                           "304" "--verify-wasm-fs" obj)) "frames(commit/leaf)=1/0")))
+      (error (cat tag ": more than one leaf has a stack frame")) nil)
     0))
 
 ;; Audit every target of one profile in order; the first violation raises.
@@ -399,14 +532,23 @@
     (progn (audit-target dir (car specs) opt cc tools)
            (audit-targets dir (cdr specs) opt cc tools))))
 
-;; Each profile has its own directory. leaf_obj_audit rejects stale outputs, adds --verify-ir on native targets and
-;; checks object format, architecture, 0 UND and strong hidden leaves (Wasm symbol flags & 7 == 4).
+;; The leaf_obj_audit specs of the native targets.
+(def- native ((specs (list (tuple str (list str) i64 i64)))) -> (list (tuple str (list str) i64 i64))
+  (cond ((null specs) nil)
+        ((equal (at (car specs) 0) "wasm32-none") (native (cdr specs)))
+        (t (cons (car specs) (native (cdr specs))))))
+
+;; Each profile has its own directory. leaf_obj_audit rejects stale outputs, adds --verify-ir and checks object format,
+;; architecture, 0 UND and strong hidden leaves on native targets. It has no room for the stack pointer that the Wasm
+;; object imports, so audit-target checks that one alone.
 (def- audit-profile ((dir str) (source str) (opt str) (cc (list str)) (tools (list str))) -> i64 (!io !exec !fs !fs-ro)
   (let ((wd (cat dir "/" (if (equal opt "-O2") "o2" "os")))
         (job (vec source "am_codec_leaf_s" (vec "am_codec_s_" (leaf-names)) (list opt))))
     (if (not (sh/mkdir-p wd)) (error (cat "cannot create codec audit directory: " wd)) nil)
-    (if (> (oa/run-targets "build/alien" job wd (oa/target-specs) 0) 0)
+    (if (> (oa/run-targets "build/alien" job wd (native (oa/target-specs)) 0) 0)
       (error (cat "codec leaf object audit failed at " opt)) nil)
+    (leaf source (cat wd "/am_codec_leaf_s_wasm32-none.o") "wasm32-none" opt
+          (list "--emit-header" (cat wd "/am_codec_leaf_s_wasm32-none.h")))
     (audit-targets wd (targets) opt cc tools)))
 
 ;; The ABI audit needs the LLVM object tools; report one skip when any is missing.
@@ -417,8 +559,8 @@
       (progn
         (audit-profile dir source "-Os" cc (list nm readobj objdump))
         (audit-profile dir source "-O2" cc (list nm readobj objdump))
-        (print (cat "[PASS] codec 8-target ABI at -Os and -O2: 11 strong hidden leaves, 0 UND, "
-                    "header == am_codec.c, 0 x18/x28, wasm-fs"))
+        (print (cat "[PASS] codec 8-target ABI at -Os and -O2: 12 strong hidden leaves, 0 UND but Wasm's stack "
+                    "pointer, header == am_codec.c, 0 x18/x28, wasm-fs"))
         0))))
 
 ;; Native integration uses Linux ELF section GC. Other runners still exercise their platform links.

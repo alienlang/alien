@@ -835,6 +835,47 @@ and 20.72 million guest instructions for the same update. For a 191 KB image
 through the Web dev client in Node, the median apply-and-load time fell from
 4.33 ms to 3.29 ms.
 
+#### SHA-256
+
+The core's only SHA-256 is Typed Alien-S, in
+[`am_codec_leaf_s.als`](../../ext/touch/core/am_codec_leaf_s.als). Two entries
+share its code:
+
+- **`am_codec_s_sha256`** is for C. The caller lends it a work area, and
+  `am_hmac_sha256` wipes that area with the other buffers that held key material.
+  The HMAC is still C because a Wasm32 leaf can't call another object file.
+- **`am_codec_s_digest`** is for other Alien-S leaves, because `--verify-ir`
+  doesn't let them lend a stack buffer. It has its own work area and wipes it on
+  request.
+
+**Refused calls:** both return -1, before they read or write anything, if a
+length isn't possible, such as a negative one, or if a buffer that they need is
+at address 0. `am_codec_s_digest` also refuses a range that would wrap around. A
+caller has to check this. The C wrappers trap. On native targets,
+`am_hmac_sha256` does so before it reads the key, so a trap leaves none of it in
+registers or on the stack. On Wasm, only the leaf can tell that a message would
+end past 4 GiB, and then the key is wiped first.
+
+**Traps on Wasm:** `am_codec_s_digest` traps on a range that isn't in memory,
+before it stores anything. WebAssembly doesn't restore the stack pointer after a
+trap, so that instance must not be used again. The Web host drops the instance
+after any trap.
+
+**Secrets:** a hash with a prefix, and one that wipes, leaves none in registers
+on x86-64 and arm64. When it is done, the same code runs once more on public
+values, which overwrite them. That pass needs only one turn of the round loop.
+C can still leave key bytes in vector registers when it copies the key.
+
+On Wasm, an address that a leaf computes has to be checked before use. The first
+Alien-S version made 273 calls per 64-byte block for that. Now two rounds, or two
+words of the message schedule, share their checks: 88 per block, without a call.
+Checked apply of a 192.6 KB image got faster:
+
+- **3.5x** in V8, from 6.38 ms to 1.83 ms.
+- **1.13x** natively on x86-64, from 1.92 ms to 1.69 ms.
+
+Both are level with the C code that Alien-S replaced.
+
 ---
 
 ## 6. Formal Verification (`lib/touch/runtime_mods/verify_touch.aln`)

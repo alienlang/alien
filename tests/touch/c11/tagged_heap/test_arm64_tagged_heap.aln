@@ -75,15 +75,15 @@
           (list "--lib-dir" dir "--lib-dir" (here) "--strict-types" "--caps" "ffi,io,fs-ro" "-O2" "--verify-ir"
                 "--file" (cat dir "tagged_driver.aln") "--out-obj" obj)))
 
-;; The driver, the tagged heap and the hash. The IR verifier has no rule for stack buffers in the stack arguments of an
-;; external leaf, so tagged_sha256.als goes without it.
+;; The driver, the tagged heap and the hash.
 (def- driver-srcs () -> (list str)
   (list (cat (here) "tagged_driver.aln") (cat (here) "tagged_heap.als") (cat (here) "tagged_sha256.als")))
 (def- driver-cmds ((dir str) (arch str)) -> (list (list str))
   (let ((srcs (driver-srcs)))
     (list (driver-cmd (here) (obj-of dir (car srcs)) arch)
           (leaf (cadr srcs) (obj-of dir (cadr srcs)) arch "-O2" (list "--allow-static-mut" "--verify-ir"))
-          (leaf (car (cddr srcs)) (obj-of dir (car (cddr srcs))) arch "-O2" nil))))
+          (leaf (car (cddr srcs)) (obj-of dir (car (cddr srcs))) arch "-O2"
+                (list "--verify-ir" "--allow-extern-leaf" "am_codec_s_digest")))))
 
 ;; Send the heap calls of the driver and of the engine to the tagged heap.
 (def- wraps ((pre str)) -> (list str)
