@@ -1,0 +1,25 @@
+;;; Byte builders shared by the audio runtime test fixtures.
+
+(module compiler.fixture_bytes
+  (export push-repeat-byte! push-elf-section! push-elf-symbols!)
+
+  ;; Append n copies of byte b to the buffer.
+  (def push-repeat-byte! ((sb !strbuf) (b i64) (n i64)) -> !strbuf
+    (if (fx<= n 0) sb (push-repeat-byte! (strbuf-push-byte! sb b) b (fx- n 1))))
+
+  ;; Append an ELF64 section header with a zero virtual address.
+  (def push-elf-section! ((sb !strbuf) (nm i64) (st i64) (fl i64) (off i64) (sz i64) (lk i64) (inf i64) (al i64) (es i64)) -> !strbuf
+    (let* (((s1 !strbuf) (strbuf-push-u32! (strbuf-push-u32! sb nm) st))
+           ((s2 !strbuf) (strbuf-push-u64! (strbuf-push-u64! s1 fl) 0))
+           ((s3 !strbuf) (strbuf-push-u64! (strbuf-push-u64! s2 off) sz))
+           ((s4 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s3 lk) inf)))
+      (strbuf-push-u64! (strbuf-push-u64! s4 al) es)))
+
+  ;; Append ELF64 symbol entries with name offsets 1 + i * step and a null entry at index 0.
+  (def push-elf-symbols! ((sb !strbuf) (i i64) (n i64) (step i64)) -> !strbuf
+    (if (fx>= i n) sb
+      (let* ((z (fx= i 0))
+             ((s1 !strbuf) (strbuf-push-u32! sb (if z 0 (fx+ 1 (fx* i step)))))
+             ((s2 !strbuf) (strbuf-push-u16! (strbuf-push-byte! (strbuf-push-byte! s1 (if z 0 18)) 0) (if z 0 1)))
+             ((s3 !strbuf) (strbuf-push-u64! (strbuf-push-u64! s2 0) 0)))
+        (push-elf-symbols! s3 (fx+ i 1) n step)))))

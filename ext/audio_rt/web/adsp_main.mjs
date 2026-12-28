@@ -81,7 +81,7 @@ export class CaptureController {
   get currentNode() { return this._node; }
 
   _predicateHolds(att) {
-    if (!att || !att.wantsCapture || this._nodeTerminal || this._disposed || !this._node) return false;
+    if (!att || this._nodeTerminal || this._disposed || !this._node) return false;
     const t = att.track;
     return Boolean(t && t.readyState === "live" && !t.muted && t.enabled);
   }
@@ -90,7 +90,7 @@ export class CaptureController {
   retireChain() {
     const ch = this._chain;
     if (!ch) return;
-    this._chain = null; ch.retired = true;
+    this._chain = null;
     const target = ch.targetNode; ch.targetNode = null;
     teardownChainNodes(ch.merger, target, ch.constSrc, true, ch.splitter, ch.gain, ch.source);
     this.retiredChains++;
@@ -125,7 +125,7 @@ export class CaptureController {
       teardownChainNodes(merger, this._node, constSrc, started, splitter, gain, source);
       return false;
     }
-    this._chain = { gen, source, gain, splitter, merger, constSrc, targetNode: this._node, retired: false };
+    this._chain = { gen, source, gain, splitter, merger, constSrc, targetNode: this._node };
     return true;
   }
 
@@ -137,7 +137,7 @@ export class CaptureController {
   _retireAttachment() {
     const att = this._attachment;
     if (!att) return;
-    this._attachment = null; att.retired = true;
+    this._attachment = null;
     this.retireChain();
     if (att.track && typeof att.track.removeEventListener === "function") {
       for (const ev of ["ended", "mute", "unmute"]) att.track.removeEventListener(ev, att.onEv);
@@ -147,8 +147,8 @@ export class CaptureController {
   attach(track) {
     if (this._disposed || !track) return false;
     this._retireAttachment();
-    const att = { track, wantsCapture: true, retired: false, onEv: null };
-    att.onEv = () => { if (!att.retired && this._attachment === att && !this._disposed) this._reconcile(); };
+    const att = { track, onEv: null };
+    att.onEv = () => { if (this._attachment === att && !this._disposed) this._reconcile(); };
     this._attachment = att;
     if (typeof track.addEventListener === "function") {
       for (const ev of ["ended", "mute", "unmute"]) track.addEventListener(ev, att.onEv);

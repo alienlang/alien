@@ -1,0 +1,29 @@
+;;; Shared profile checks for the audio runtime DSP suites.
+
+(module compiler.backend_helpers
+  (export check-backends emits-c11 check-wasm-and-a64)
+
+  (import result :as res)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.emit_c11 :as c11)
+  (import audio_rt.emit_wasm :as ew)
+  (import audio_rt.wasm_audit :as wa)
+  (import audio_rt.emit_a64 :as ea)
+  (import audio_rt.obj_macho :as om)
+
+  ;; Require successful C11 emission for the supplied profile.
+  (def emits-c11 ((p sc/Program)) -> bool
+    (match (c11/emit-c11 p) ((res/Ok _) t) (_ nil)))
+
+  ;; Audit unfused Wasm and require fused AArch64 ELF and macOS Mach-O emission.
+  (def check-wasm-and-a64 ((pf sc/Program) (pu sc/Program)) -> bool
+    (and (match (ew/emit-wasm pu nil) ((res/Ok wb) (null (wa/audit-wasm pu nil wb))) (_ nil))
+         (match (ea/emit-a64-elf pf) ((res/Ok _) t) (_ nil))
+         (match (ea/emit-a64-macho pf (om/PLAT-MACOS)) ((res/Ok _) t) (_ nil))))
+
+  ;; Validate both profiles and run the shared backend checks.
+  (def check-backends ((pf sc/Program) (pu sc/Program)) -> bool
+    (and (null (sc/program-violations pf))
+         (null (sc/program-violations pu))
+         (emits-c11 pf)
+         (check-wasm-and-a64 pf pu))))

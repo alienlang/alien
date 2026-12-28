@@ -16,14 +16,11 @@
 (import audio_rt.sched :as sc)
 (import audio_rt.nodes_rnn_vad_fft :as rvfft)
 (import audio_rt.nodes_rnn_vad :as nrv)
-(import audio_rt.emit_c11 :as c11)
-(import audio_rt.emit_wasm :as ew)
-(import audio_rt.wasm_audit :as wa)
-(import audio_rt.emit_a64 :as ea)
-(import audio_rt.obj_macho :as om)
 (import audio_rt.cert :as cert)
 (import audio_rt.cert_emit :as ce)
 (import audio_rt_test_helpers :only (first-fail rep-f fabs take-n))
+(import compiler.backend_helpers :only (emits-c11 check-wasm-and-a64))
+(import dsp.sample_helpers :only (all-finite drop-n))
 
 ;; True when `p` passes `check`, `bounds`, `guards`, `work`, and `program-violations`.
 (def- check-ir ((p sc/Program)) -> bool
@@ -39,11 +36,9 @@
 (def- check-3be ((pf sc/Program) (pu sc/Program)) -> bool
   (and (check-ir pf)
        (check-ir pu)
-       (match (c11/emit-c11 pf) ((res/Ok _) t) (_ nil))
-       (match (c11/emit-c11 pu) ((res/Ok _) t) (_ nil))
-       (match (ew/emit-wasm pu nil) ((res/Ok wb) (null (wa/audit-wasm pu nil wb))) (_ nil))
-       (match (ea/emit-a64-elf pf) ((res/Ok _) t) (_ nil))
-       (match (ea/emit-a64-macho pf (om/PLAT-MACOS)) ((res/Ok _) t) (_ nil))
+       (emits-c11 pf)
+       (emits-c11 pu)
+       (check-wasm-and-a64 pf pu)
        (match (ce/cert-for-program-profile pf) ((res/Ok s) (null (cert/cert-source-violations s))) (_ nil))
        (match (ce/cert-for-program-profile pu) ((res/Ok s) (null (cert/cert-source-violations s))) (_ nil))))
 
@@ -163,10 +158,6 @@
        (check-3be (nrv/w10b-full-program 32000 t) (nrv/w10b-full-program 32000 nil))
        (check-3be (nrv/w10b-full-program 48000 t) (nrv/w10b-full-program 48000 nil))))
 
-;; Drop first `n` elements of list `xs`.
-(def- drop-n ((xs (list f64)) (n i64)) -> (list f64)
-  (if (or (fx<= n 0) (null xs)) xs (drop-n (cdr xs) (fx- n 1))))
-
 ;; Build 240-sample voiced-like harmonic test block.
 (def- voiced-240 ((i i64) (acc (list f64))) -> (list f64)
   (if (fx>= i 240) (reverse acc)
@@ -246,13 +237,6 @@
   (if (fx>= i 160) (reverse acc)
     (overdrive-160 amp (fx+ i 1) (cons (if (fx= (fxand i 1) 0) amp (f64- 0.0 amp)) acc))))
 
-;; Check that all samples in `xs` are finite.
-(def- all-finite-p ((xs (list f64))) -> bool
-  (cond
-    ((null xs) t)
-    ((not (f64= (f64- (car xs) (car xs)) 0.0)) nil)
-    (t (all-finite-p (cdr xs)))))
-
 ;; 7. Overdrive (`|x| = 10.0`, `1e16`, `1e35`) never overflows pitch search, bypasses silence gate, or poisons HPF.
 (def- t-overdrive () -> bool
   (let* ((p7 (nrv/w7-rnn-vad-program 16000 t))
@@ -289,7 +273,7 @@
          (f64= (f64- pa2 pa2) 0.0) (not (f64< pa2 0.0)) (not (f64> pa2 1.0))
          (f64= (f64- pa3 pa3) 0.0) (not (f64< pa3 0.0)) (not (f64> pa3 1.0))
          (f64= pa5 0.0)
-         (all-finite-p y1) (all-finite-p y2) (all-finite-p y3)
+         (all-finite y1) (all-finite y2) (all-finite y3)
          (f64= (f64- pb1 pb1) 0.0) (not (f64< pb1 0.0)) (not (f64> pb1 1.0))
          (f64= (f64- pb2 pb2) 0.0) (not (f64< pb2 0.0)) (not (f64> pb2 1.0))
          (f64= (f64- pb3 pb3) 0.0) (not (f64< pb3 0.0)) (not (f64> pb3 1.0)))))

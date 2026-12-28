@@ -18,12 +18,10 @@
 (import audio_rt.nodes_spectral :as nsp)
 (import audio_rt.nodes_reverb :as nrv)
 (import audio_rt.kernels_w4 :as kw4)
-(import audio_rt.emit_c11 :as c11)
 (import audio_rt.emit_wasm :as ew)
-(import audio_rt.wasm_audit :as wa)
-(import audio_rt.emit_a64 :as ea)
-(import audio_rt.obj_macho :as om)
-(import audio_rt_test_helpers :only (first-fail fabs take-n))
+(import audio_rt_test_helpers :only (first-fail fabs take-n rep-f))
+(import compiler.backend_helpers :only (check-backends))
+(import dsp.sample_helpers :only (drop-n))
 
 ;; Deterministic test waveform sample `x(i)` for channel `ch`.
 (def- sig-at ((i i64) (ch i64)) -> f64
@@ -38,10 +36,6 @@
 ;; Convert `f64-vec` `[off .. off + n)` to `(list f64)`.
 (def- vec-slice-list ((v f64-vec) (i i64) (end i64) (acc (list f64))) -> (list f64)
   (if (fx>= i end) (reverse acc) (vec-slice-list v (fx+ i 1) end (cons (f64-vec-ref v i) acc))))
-
-;; Zero list of `n` f64 values.
-(def- zeros-list ((n i64) (acc (list f64))) -> (list f64)
-  (if (fx<= n 0) acc (zeros-list (fx- n 1) (cons 0.0 acc))))
 
 ;; Max `|a[i] - b[i]|` across two lists starting at index `i`.
 (def- list-max-err ((a (list f64)) (b (list f64)) (best f64)) -> f64
@@ -59,14 +53,7 @@
 
 ;; True when `p` passes `program-violations`, C11 emit, Wasm emit + `wasm_audit`, and AArch64 ELF/Mach-O + `a64_audit`.
 (def- check-all-backends ((p-fused sc/Program) (p-unfused sc/Program) (sr i64)) -> bool
-  (and (null (sc/program-violations p-fused))
-       (null (sc/program-violations p-unfused))
-       (match (c11/emit-c11 p-fused) ((res/Ok _) t) (_ nil))
-       (match (ew/emit-wasm p-unfused nil)
-         ((res/Ok wb) (null (wa/audit-wasm p-unfused nil wb)))
-         (_ nil))
-       (match (ea/emit-a64-elf p-fused) ((res/Ok _) t) (_ nil))
-       (match (ea/emit-a64-macho p-fused (om/PLAT-MACOS)) ((res/Ok _) t) (_ nil))
+  (and (check-backends p-fused p-unfused)
        (let ((o0 (sc/sched-init p-fused (sc/sched-empty p-fused) sr)))
          (fx= (car o0) (sc/ADSP-OK)))))
 
@@ -81,7 +68,7 @@
                 (_ (error "cv"))))
          (in-re (vec-slice-list v-re 0 n nil))
          (in-im (vec-slice-list v-im 0 n nil))
-         (z (zeros-list n nil))
+         (z (rep-f n 0.0 nil))
          (sf0 (cdr (sc/sched-init pf (sc/sched-empty pf) 48000)))
          (sf1 (sc/sched-process pf sf0 (list in-re in-im) n))
          (sf2 (sc/sched-process pf (sc/schedout-state sf1) (list z z) n))
@@ -124,10 +111,6 @@
     (let* ((xs (vec-slice-list v (fx* blk hop) (fx* (fx+ blk 1) hop) nil))
            (o (sc/sched-process p st (list xs) hop)))
       (run-mono-blocks p (sc/schedout-state o) v (fx+ blk 1) n-blks hop (append acc (nth 0 (sc/schedout-outs o)))))))
-
-;; Drop first `k` items of a list.
-(def- drop-n ((xs (list f64)) (k i64)) -> (list f64)
-  (if (or (fx<= k 0) (null xs)) xs (drop-n (cdr xs) (fx- k 1))))
 
 ;; 2. STFT 50% overlap-add perfect COLA reconstruction (`N = 128`) + `N = 512` 3-backend audits.
 (def- t-stft-ola () -> bool
@@ -183,7 +166,7 @@
          (p (nsp/stft-ola-program n fused))
          (st (cdr (sc/sched-init p (sc/sched-empty p) 48000)))
          (bad (sc/sched-process p st (list (list 1.0)) 2))
-         (large (sc/sched-process p st (list (zeros-list (fx+ hop 1) nil)) (fx+ hop 1)))
+         (large (sc/sched-process p st (list (rep-f (fx+ hop 1) 0.0 nil)) (fx+ hop 1)))
          (xs (stft-edge-input 0 (fx* hop 5) nil))
          (whole (stft-stream-hash p st xs (list hop hop hop hop hop) 0))
          (split (stft-stream-hash p st xs (list (fx- hop 1) 1 hop 1 (fx- hop 1) hop hop) 0)))
@@ -322,7 +305,7 @@
         (let ((a (fabs v))) (list-max-abs-finite (cdr xs) (if (f64> a best) a best)))))))
 
 ;; Build impulse list `[1.0, 0.0, ...]`.
-(def- impulse-list ((n i64)) -> (list f64) (cons 1.0 (zeros-list (fx- n 1) nil)))
+(def- impulse-list ((n i64)) -> (list f64) (cons 1.0 (rep-f (fx- n 1) 0.0 nil)))
 
 ;; 5. W5 Freeverb (tail energy, stereo spread, freeze, adversarial NaN/Inf/subnormal safety) & W10a music chain.
 (def- t-freeverb-and-w10a () -> bool
@@ -344,7 +327,7 @@
          (s-frz (cdr (sc/sched-param-set pf (sc/schedout-state o0) 5 1.0)))
          (s-frz2 (cdr (sc/sched-param-set pf s-frz 3 0.0)))
          (fmax4 (list 3.402823466e38 3.402823466e38 3.402823466e38 3.402823466e38))
-         (z4 (zeros-list 4 nil))
+         (z4 (rep-f 4 0.0 nil))
          (of-max (sc/sched-process pf s-frz2 (list fmax4 fmax4) 4))
          (of-sil (sc/sched-process pf s-frz2 (list z4 z4) 4))
          (frz-eq (f64= (list-max-err (nth 0 (sc/schedout-outs of-max)) (nth 0 (sc/schedout-outs of-sil)) 0.0) 0.0))
@@ -364,7 +347,7 @@
 
 ;; Run `n` zero-input 128-frame stereo blocks, returning the last block's `(outL . outR)`.
 (def- run-zero-stereo ((p sc/Program) (st sc/SchedState) (i i64) (n i64)) -> (pair (list f64) (list f64))
-  (let* ((z (zeros-list 128 nil))
+  (let* ((z (rep-f 128 0.0 nil))
          (o (sc/sched-process p st (list z z) 128)))
     (if (fx>= (fx+ i 1) n)
       (cons (nth 0 (sc/schedout-outs o)) (nth 1 (sc/schedout-outs o)))

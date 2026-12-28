@@ -1,0 +1,24 @@
+;;; Shared pure operations on sample lists used by audio runtime tests.
+
+(module dsp.sample_helpers
+  (export all-finite near drop-n sample-energy)
+
+  (import audio_rt.f32_exact :as fe)
+
+  ;; True when every sample in xs is finite.
+  (def all-finite ((xs (list f64))) -> bool
+    (or (null xs) (and (f64= (f64- (car xs) (car xs)) 0.0) (all-finite (cdr xs)))))
+
+  ;; True when both samples are finite and their absolute difference is strictly below tol.
+  (def near ((a f64) (b f64) (tol f64)) -> bool
+    (and (f64= (f64- a a) 0.0) (f64= (f64- b b) 0.0) (f64< (fe/f-abs (f64- a b)) tol)))
+
+  ;; Return the suffix after dropping up to n samples.
+  (def drop-n ((xs (list f64)) (n i64)) -> (list f64)
+    (if (or (fx<= n 0) (null xs)) xs (drop-n (cdr xs) (fx- n 1))))
+
+  ;; Accumulate squared sample magnitudes, returning -1.0 if any sample is non-finite.
+  (def sample-energy ((xs (list f64)) (acc f64)) -> f64
+    (if (null xs) acc
+      (let ((v (car xs)))
+        (if (not (f64= (f64- v v) 0.0)) -1.0 (sample-energy (cdr xs) (f64+ acc (f64* v v))))))))

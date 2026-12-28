@@ -23,7 +23,8 @@
 (import audio_rt.a64_audit_flow :as af)
 (import audio_rt.a64_audit :as au)
 (import audio_rt.manifest :as man)
-(import audio_rt_test_helpers :only (first-fail mini-model has any-has))
+(import audio_rt_test_helpers :only (first-fail mini-model has any-has u32-at))
+(import compiler.fixture_bytes :only (push-repeat-byte! push-elf-section! push-elf-symbols!))
 
 ;; Unwrap emitted ELF64 bytes.
 (def- must-elf ((p sc/Program)) -> str
@@ -32,13 +33,6 @@
 ;; Unwrap emitted Mach-O bytes.
 (def- must-macho ((p sc/Program) (plat i64)) -> str
   (match (ea/emit-a64-macho p plat) ((res/Ok bs) bs) ((res/Err m) (error m))))
-
-;; Read 32-bit LE word at byte offset `off`.
-(def- rd32 ((bs str) (off i64)) -> i64
-  (fxor (byte bs off)
-        (fxor (fxshl (byte bs (fx+ off 1)) 8)
-              (fxor (fxshl (byte bs (fx+ off 2)) 16)
-                    (fxshl (byte bs (fx+ off 3)) 24)))))
 
 ;; Encode 32-bit LE word as 4-byte string.
 (def- u32-str ((w i64)) -> str
@@ -85,14 +79,14 @@
 (def- find-insn-off ((bs str) (p i64) (hi i64) (pred (fn (i64) bool))) -> i64
   (cond
     ((fx> (fx+ p 4) hi) -1)
-    ((funcall pred (rd32 bs p)) p)
+    ((funcall pred (u32-at bs p)) p)
     (t (find-insn-off bs (fx+ p 4) hi pred))))
 
 ;; Find first file offset where consecutive instructions `(w0, w1)` match `pred`, or `-1`.
 (def- find-pair-off ((bs str) (p i64) (hi i64) (pred (fn (i64 i64) bool))) -> i64
   (cond
     ((fx> (fx+ p 8) hi) -1)
-    ((funcall pred (rd32 bs p) (rd32 bs (fx+ p 4))) p)
+    ((funcall pred (u32-at bs p) (u32-at bs (fx+ p 4))) p)
     (t (find-pair-off bs (fx+ p 4) hi pred))))
 
 ;; Assert ELF64 audit rejects `mut` with a diagnostic containing `want`.
@@ -238,7 +232,7 @@
   (match (od/decode-elf64-reloc elf)
     ((res/Err _) -1)
     ((res/Ok obj)
-     (let ((shoff (rd32 elf 40))
+     (let ((shoff (u32-at elf 40))
            (idx (find-sec-idx (od/decobj-secs obj) nm 0)))
        (if (fx< idx 0) -1 (fx+ shoff (fx* idx 64)))))))
 
@@ -260,8 +254,8 @@
   (let ((o1 (elf-sym-file-off elf nm1))
         (o2 (elf-sym-file-off elf nm2)))
     (if (or (fx< o1 0) (fx< o2 0)) ""
-      (let* ((v1 (rd32 elf (fx+ o1 8))) (s1 (rd32 elf (fx+ o1 16)))
-             (v2 (rd32 elf (fx+ o2 8))) (s2 (rd32 elf (fx+ o2 16)))
+      (let* ((v1 (u32-at elf (fx+ o1 8))) (s1 (u32-at elf (fx+ o1 16)))
+             (v2 (u32-at elf (fx+ o2 8))) (s2 (u32-at elf (fx+ o2 16)))
              (e1 (patch-u32 (patch-u32 elf (fx+ o1 8) v2) (fx+ o1 16) s2)))
         (if swap (patch-u32 (patch-u32 e1 (fx+ o2 8) v1) (fx+ o2 16) s1) e1)))))
 
@@ -277,7 +271,7 @@
          ;; 2. ELF executable `.note.GNU-stack` (flags = 4)
          (e-execstk (patch-u32 eb (fx+ sh-stk 8) 4))
          ;; 3. ELF renamed `.note.GNU-stack` -> `.eh_frame` (missing GNU-stack + forbidden unwind!)
-         (shs-off (rd32 eb (fx+ sh-shs 24)))
+         (shs-off (u32-at eb (fx+ sh-shs 24)))
          (idx-stk (string-find eb ".note.GNU-stack" shs-off))
          (e-ehf (if (fx< idx-stk 0) ""
                   (cat (sub eb 0 idx-stk) ".eh_frame" (nul-pad 6 "") (sub eb (fx+ idx-stk 15) (len eb)))))
@@ -300,14 +294,14 @@
          (m-cu (if (fx< idx-cu 0) ""
                  (cat (sub mb 0 idx-cu) "__compact_unwind__LD" (nul-pad 2 "") (sub mb (fx+ idx-cu 22) (len mb)))))
          ;; Patch last Mach-O nlist_64 `n_type` from `0x1F` (PEXT) -> `0x0F` (default global) and `0x01` (N_UNDF)
-         (symoff (rd32 mb 296))
-         (nsyms (rd32 mb 300))
+         (symoff (u32-at mb 296))
+         (nsyms (u32-at mb 300))
          (last-sym (fx+ symoff (fx* (fx- nsyms 1) 16)))
          (m-vis (patch-byte mb (fx+ last-sym 4) 15))
          (m-undef (patch-byte mb (fx+ last-sym 4) 1))
          ;; 10. Duplicate `.text` section name shadowing attack (patch `.rodata` sh_name -> `.text` sh_name!)
          (sh-ro (elf-shdr-off eb ".rodata"))
-         (e-duptxt (patch-u32 eb sh-ro (rd32 eb sh-txt))))
+         (e-duptxt (patch-u32 eb sh-ro (u32-at eb sh-txt))))
     (and (any-has (au/audit-a64-elf p "bad") "decode failed")
          (any-has (au/audit-a64-macho p (om/PLAT-MACOS) "bad") "decode failed")
          (neg-elf p e-wx "writable+executable")
@@ -339,8 +333,8 @@
          (e-overal (patch-u32 eb ro-al-off 16))
          (m-overal (patch-u32 mb (fx+ 184 52) 4)) ;; section_64 #2 (`__const`) starts at byte 184, `align` at +52
          ;; 11. Retargeted constant-table relocation (change first RELA `r_sym` to point to `Ltbl_def_0` instead of `Lconst_ct64`)
-         (rela-off (rd32 eb (fx+ sh-rela 24)))
-         (old-si (rd32 eb (fx+ rela-off 12)))
+         (rela-off (u32-at eb (fx+ sh-rela 24)))
+         (old-si (u32-at eb (fx+ rela-off 12)))
          (alt-sy (find-sym (match (od/decode-elf64-reloc eb) ((res/Ok o) (od/decobj-syms o)) (_ nil)) "Ltbl_def_0"))
          (alt-si (if (null alt-sy) (fx+ old-si 1) (od/decsym-idx alt-sy)))
          (e-retgt-rel (patch-u32 eb (fx+ rela-off 12) (if (fx= alt-si old-si) (fx+ old-si 1) alt-si)))
@@ -358,7 +352,7 @@
                                   (enc/enc-stp-off 29 28 (enc/REG-SP) 0)))
          ;; 14. Inverted frame-admission branch (`b.hi` -> `b.ls`)
          (e-inv-adm (if (fx< adm-off 0) ""
-                      (let ((bw (rd32 eb (fx+ adm-off 4))))
+                      (let ((bw (u32-at eb (fx+ adm-off 4))))
                         (patch-u32 eb (fx+ adm-off 4) (fxor (fxand bw 4294967280) (enc/CC-LS))))))
          ;; 15. Clobbered condition flags (`subs xzr, x0, x0`) slipped right before `b.hi` (overwriting `cmp` -> `subs xzr, x0, x0` or before `b.hi`!)
          ;; Replace `mov w10, maxf` right before `cmp`? Better: replace the insn AFTER `cmp` with a 2nd `subs xzr, x0, x0`!
@@ -375,7 +369,7 @@
                                (fx= (fxand w0 4286578719) 1895825439))
                            (fx= (fxand w1 4278190095) (fxor 1409286144 (enc/CC-GE)))))))
          (e-obo-ge (if (fx< sfor-br 0) ""
-                     (let ((bw (rd32 eb (fx+ sfor-br 4))))
+                     (let ((bw (u32-at eb (fx+ sfor-br 4))))
                        (patch-u32 eb (fx+ sfor-br 4) (fxor (fxand bw 4294967280) (enc/CC-GT))))))
          ;; 18. Extra backward branch (`b #-1` infinite self-loop replacing `nop`/first mov in `prefault`)
          (pf-sp (elf-fn-span eb "adsp_feat_a64_prefault"))
@@ -569,7 +563,7 @@
          (sh-txt (elf-shdr-off eb ".text"))
          (e-nobits (patch-u32 (patch-u32 eb (fx+ sh-txt 4) 8) (fx+ sh-txt 24) 2147483632))
          (ok-e-nobits (match (od/decode-elf64-reloc e-nobits) ((res/Err _) t) (_ nil)))
-         (shoff0 (rd32 eb 40))
+         (shoff0 (u32-at eb 40))
          (e-sec0 (patch-u32 (patch-u32 (patch-u32 eb (fx+ shoff0 8) 6) (fx+ shoff0 24) (fx+ (len eb) 4096))
                             (fx+ shoff0 32) 16))
          (ok-e-sec0 (match (od/decode-elf64-reloc e-sec0) ((res/Err m) (has m "all-zero SHT_NULL")) (_ nil)))
@@ -580,7 +574,7 @@
          (lh-sp (elf-fn-span eb "adsp_feat_a64_layout_hash"))
          (lh-mk3 (find-insn-off eb (car lh-sp) (cdr lh-sp)
                    (lambda ((w i64)) -> bool (fx= (fxand w 4292870175) 4074766336)))) ;; movk x0, #, lsl #48
-         (e-lh-wrap (if (fx< lh-mk3 0) "" (patch-u32 eb lh-mk3 (fxor (rd32 eb lh-mk3) (fxshl 8192 5)))))
+         (e-lh-wrap (if (fx< lh-mk3 0) "" (patch-u32 eb lh-mk3 (fxor (u32-at eb lh-mk3) (fxshl 8192 5)))))
          (ok-lh-wrap (neg-elf p e-lh-wrap "getter body"))
          ;; 5. CFG stack body: clobber x30 via `and x30, x0, #0xf` or branch back to pc=0 (`sub sp, sp, #fsz`)
          (prol (std-prol sp))
@@ -1026,7 +1020,7 @@
                      (tx-si (find-sec-idx secs ".text" 0))
                      (s-sym (find-sec secs ".symtab"))
                      (sy-ro (find-sym (od/decobj-syms eobj) "Lconst_ct64"))
-                     (shoff (rd32 fp-e 40))
+                     (shoff (u32-at fp-e 40))
                      (e-bad-al (if (fx< ro-si 0) "" (patch-u32 fp-e (fx+ shoff (fx+ (fx* ro-si 64) 48)) 80)))
                      (e-bad-tx (if (fx< tx-si 0) "" (patch-u32 fp-e (fx+ shoff (fx+ (fx* tx-si 64) 48)) 12)))
                      (e-bad-ty (if (or (null s-sym) (null sy-ro)) ""
@@ -1035,27 +1029,6 @@
                      (neg-elf fp e-bad-tx "invalid .text section attributes")
                      (neg-elf fp e-bad-ty "must be STT_OBJECT")))))))
     (and ok-1 ok-2 ok-3 ok-4)))
-
-;; Append `n` copies of byte `b` onto `sb`.
-(def- push-rep-a ((sb !strbuf) (b i64) (n i64)) -> !strbuf
-  (if (fx<= n 0) sb (push-rep-a (strbuf-push-byte! sb b) b (fx- n 1))))
-
-;; Append one 64-byte ELF64 section header onto `sb`.
-(def- push-sh64-a ((sb !strbuf) (nm i64) (st i64) (fl i64) (off i64) (sz i64) (lk i64) (inf i64) (al i64) (es i64)) -> !strbuf
-  (let* (((s1 !strbuf) (strbuf-push-u32! (strbuf-push-u32! sb nm) st))
-         ((s2 !strbuf) (strbuf-push-u64! (strbuf-push-u64! s1 fl) 0))
-         ((s3 !strbuf) (strbuf-push-u64! (strbuf-push-u64! s2 off) sz))
-         ((s4 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s3 lk) inf)))
-    (strbuf-push-u64! (strbuf-push-u64! s4 al) es)))
-
-;; Append `n` ELF64 symbol entries referencing `.strtab` offsets `1 + i * step` (index 0 is STN_UNDEF).
-(def- push-syms-a ((sb !strbuf) (i i64) (n i64) (step i64)) -> !strbuf
-  (if (fx>= i n) sb
-    (let* ((z (fx= i 0))
-           ((s1 !strbuf) (strbuf-push-u32! sb (if z 0 (fx+ 1 (fx* i step)))))
-           ((s2 !strbuf) (strbuf-push-u16! (strbuf-push-byte! (strbuf-push-byte! s1 (if z 0 18)) 0) (if z 0 1)))
-           ((s3 !strbuf) (strbuf-push-u64! (strbuf-push-u64! s2 0) 0)))
-      (push-syms-a s3 (fx+ i 1) n step))))
 
 ;; Build a synthetic AArch64 ELF64 ET_REL object exercising `.strtab` aliasing, overlapping exec, or overlapping RELA.
 (def- mk-hostile-a64-elf ((nsyms i64) (strsz i64) (step i64) (ov-exec bool) (ov-rela bool)) -> str
@@ -1068,46 +1041,46 @@
          (sh-off (fx+ rela-off rela-len))
          (shnum (cond (ov-exec 6) (ov-rela 7) (t 5)))
          ((s0 !strbuf) (strbuf-new (fx+ sh-off (fx* shnum 64))))
-         ((s1 !strbuf) (push-rep-a (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! s0 127) "ELF") 2) 1) 1) 0 9))
+         ((s1 !strbuf) (push-repeat-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! s0 127) "ELF") 2) 1) 1) 0 9))
          ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u16! (strbuf-push-u16! s1 1) 183) 1))
          ((s3 !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! s2 0) 0) sh-off))
          ((s4 !strbuf) (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u32! s3 0) 64) 0) 0))
          ((s5 !strbuf) (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16! s4 64) shnum) 4))
          ((s6 !strbuf) (strbuf-push-str! s5 shstr))
-         ((s7 !strbuf) (strbuf-push-byte! (push-rep-a (strbuf-push-byte! s6 0) 65 strsz) 0))
-         ((s8 !strbuf) (push-syms-a s7 0 nsyms step))
+         ((s7 !strbuf) (strbuf-push-byte! (push-repeat-byte! (strbuf-push-byte! s6 0) 65 strsz) 0))
+         ((s8 !strbuf) (push-elf-symbols! s7 0 nsyms step))
          ;; Optional 24-byte RELA entry (off=0, rtype=275, sym=1, addend=0)
          ((s8r !strbuf) (if ov-rela (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u64! s8 0) 275) 1) 0) s8))
-         ((s9 !strbuf) (push-sh64-a s8r 0 0 0 0 0 0 0 0 0))
-         ((s10 !strbuf) (push-sh64-a s9 1 1 6 64 4 0 0 4 0))
-         ((s11 !strbuf) (push-sh64-a s10 7 2 0 sym-off sym-len 3 1 8 24))
-         ((s12 !strbuf) (push-sh64-a s11 15 3 0 str-off str-len 0 0 1 0))
-         ((s13 !strbuf) (push-sh64-a s12 23 3 0 shstr-off shstr-len 0 0 1 0))
-         ((s14 !strbuf) (if ov-exec (push-sh64-a s13 33 1 6 64 4 0 0 4 0) s13))
-         ((s15 !strbuf) (if ov-rela (push-sh64-a (push-sh64-a s14 37 4 0 rela-off 24 2 1 8 24) 41 4 0 rela-off 24 2 1 8 24) s14)))
+         ((s9 !strbuf) (push-elf-section! s8r 0 0 0 0 0 0 0 0 0))
+         ((s10 !strbuf) (push-elf-section! s9 1 1 6 64 4 0 0 4 0))
+         ((s11 !strbuf) (push-elf-section! s10 7 2 0 sym-off sym-len 3 1 8 24))
+         ((s12 !strbuf) (push-elf-section! s11 15 3 0 str-off str-len 0 0 1 0))
+         ((s13 !strbuf) (push-elf-section! s12 23 3 0 shstr-off shstr-len 0 0 1 0))
+         ((s14 !strbuf) (if ov-exec (push-elf-section! s13 33 1 6 64 4 0 0 4 0) s13))
+         ((s15 !strbuf) (if ov-rela (push-elf-section! (push-elf-section! s14 37 4 0 rela-off 24 2 1 8 24) 41 4 0 rela-off 24 2 1 8 24) s14)))
     (strbuf-to-str s15)))
 
 ;; Append `k` 64-byte SHF_ALLOC sections aligned to 65536 bytes each (for `link-elf64-exec` padding-bomb guard).
 (def- push-pad-shdrs ((sb !strbuf) (k i64) (off i64)) -> !strbuf
-  (if (fx<= k 0) sb (push-pad-shdrs (push-sh64-a sb 0 1 6 off 4 0 0 65536 0) (fx- k 1) (fx+ off 4))))
+  (if (fx<= k 0) sb (push-pad-shdrs (push-elf-section! sb 0 1 6 off 4 0 0 65536 0) (fx- k 1) (fx+ off 4))))
 
 ;; Build a small AArch64 ELF64 `.o` whose `k` 64 KiB-aligned SHF_ALLOC sections inflate a naive linker past 32 MiB.
 (def- mk-linker-pad-bomb ((k i64)) -> str
   (let* ((data-off 64) (sh-off (fx+ data-off (fx* k 4))) (shnum (fx+ k 1))
          ((s0 !strbuf) (strbuf-new (fx+ sh-off (fx* shnum 64))))
-         ((s1 !strbuf) (push-rep-a (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! s0 127) "ELF") 2) 1) 1) 0 9))
+         ((s1 !strbuf) (push-repeat-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! s0 127) "ELF") 2) 1) 1) 0 9))
          ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u16! (strbuf-push-u16! s1 1) 183) 1))
          ((s3 !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! s2 0) 0) sh-off))
          ((s4 !strbuf) (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u32! s3 0) 64) 0) 0))
          ((s5 !strbuf) (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16! s4 64) shnum) 0))
-         ((s6 !strbuf) (push-rep-a s5 0 (fx* k 4)))
-         ((s7 !strbuf) (push-sh64-a s6 0 0 0 0 0 0 0 0 0)))
+         ((s6 !strbuf) (push-repeat-byte! s5 0 (fx* k 4)))
+         ((s7 !strbuf) (push-elf-section! s6 0 0 0 0 0 0 0 0 0)))
     (strbuf-to-str (push-pad-shdrs s7 k data-off))))
 
 ;; Append one 80-byte Mach-O `section_64` entry onto `sb`.
 (def- push-msect64 ((sb !strbuf) (snm str) (sgnm str) (foff i64) (sz i64) (reloff i64) (nrel i64) (fl i64)) -> !strbuf
-  (let* (((s1 !strbuf) (push-rep-a (strbuf-push-str! sb snm) 0 (fx- 16 (len snm))))
-         ((s2 !strbuf) (push-rep-a (strbuf-push-str! s1 sgnm) 0 (fx- 16 (len sgnm))))
+  (let* (((s1 !strbuf) (push-repeat-byte! (strbuf-push-str! sb snm) 0 (fx- 16 (len snm))))
+         ((s2 !strbuf) (push-repeat-byte! (strbuf-push-str! s1 sgnm) 0 (fx- 16 (len sgnm))))
          ((s3 !strbuf) (strbuf-push-u64! (strbuf-push-u64! s2 0) sz))
          ((s4 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s3 foff) 2))
          ((s5 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s4 reloff) nrel)))
@@ -1136,7 +1109,7 @@
          ((s1 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s0 4277009103) 16777228) 0) 1))
          ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s1 3) szcmds) 0) 0))
          ;; LC_SEGMENT_64 (cmd=25)
-         ((s3 !strbuf) (push-rep-a (strbuf-push-u32! (strbuf-push-u32! s2 25) seg-sz) 0 16))
+         ((s3 !strbuf) (push-repeat-byte! (strbuf-push-u32! (strbuf-push-u32! s2 25) seg-sz) 0 16))
          ((s4 !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! s3 0) 8) data-off) 8))
          ((s5 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s4 7) 5) nsects) 0))
          ((s6 !strbuf) (push-msect64 s5 "__text" "__TEXT" data-off 4 (if ov-rel rel-off 0) (if ov-rel 1 0) 2147484672))
@@ -1146,11 +1119,11 @@
          ;; LC_SYMTAB (cmd=2, sz=24)
          ((s8 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s7 2) 24) sym-off) nsyms) str-off) str-len))
          ;; LC_DYSYMTAB (cmd=11, sz=80)
-         ((s9 !strbuf) (push-rep-a (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s8 11) 80) 0) 0) 0) nsyms) 0 56))
+         ((s9 !strbuf) (push-repeat-byte! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s8 11) 80) 0) 0) 0) nsyms) 0 56))
          ;; Data + optional 8-byte reloc + syms + strtab
-         ((s10 !strbuf) (push-rep-a s9 0 (fx+ 8 rel-len)))
+         ((s10 !strbuf) (push-repeat-byte! s9 0 (fx+ 8 rel-len)))
          ((s11 !strbuf) (push-msyms s10 0 nsyms step)))
-    (strbuf-to-str (strbuf-push-byte! (push-rep-a (strbuf-push-byte! s11 0) 65 strsz) 0))))
+    (strbuf-to-str (strbuf-push-byte! (push-repeat-byte! (strbuf-push-byte! s11 0) 65 strsz) 0))))
 
 ;; Verify `a64_obj_dec` (ELF64 & Mach-O) and `obj_elf/link-elf64-exec` reject staggered strtab, overlapping exec/RELA, and alignment bombs.
 (def- t-a64-obj-dec-bomb-guards () -> bool
@@ -1171,7 +1144,7 @@
          (ok-m-ovre (match (od/decode-macho64-reloc m-ovre) ((res/Err m) (has m "overlapping or excessive relocation table")) (_ nil)))
          (ok-lk-pad (match (oe/link-elf64-exec (list e-pad e-pad e-pad) "_start") ((res/Err m) (has m "exceeds size limit")) (_ nil)))
          (ok-lk-ov (match (oe/link-elf64-exec (list e-ovex) "_start") ((res/Err m) (has m "overlapping allocatable section")) (_ nil)))
-         (ok-lk-bad (match (oe/link-elf64-exec (list (strbuf-to-str (push-rep-a (strbuf-new 64) 0 64))) "_start")
+         (ok-lk-bad (match (oe/link-elf64-exec (list (strbuf-to-str (push-repeat-byte! (strbuf-new 64) 0 64))) "_start")
                       ((res/Err m) (has m "invalid AArch64 ELF64")) (_ nil))))
     (and ok-stag ok-exact ok-ovex ok-ovre ok-m-stag ok-m-ovex ok-m-ovre ok-lk-pad ok-lk-ov ok-lk-bad)))
 
@@ -1196,7 +1169,7 @@
          (rela-inf (if (or (fx= mode 1) (fx= mode 5) (fx= mode 6)) 4 1))
          (rela-ty (if (fx= mode 5) 0 283))
          ((s0 !strbuf) (strbuf-new (fx+ off-shdr (fx* shnum 64))))
-         ((s1a !strbuf) (push-rep-a (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
+         ((s1a !strbuf) (push-repeat-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
                           (strbuf-push-str! (strbuf-push-byte! s0 127) "ELF") 2) 1) 1) 0 9))
          ((s1b !strbuf) (strbuf-push-u32! (strbuf-push-u16! (strbuf-push-u16! s1a 1) 183) 1))
          ((s1c !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! s1b 0) 0) off-shdr))
@@ -1205,7 +1178,7 @@
          ;; .text: single `ret` (0xd65f03c0)
          ((s2 !strbuf) (strbuf-push-u32! s1 3596551104))
          ;; .symtab: NULL sym + global `_start` in sec 1 at offset 0
-         ((s3 !strbuf) (push-rep-a s2 0 24))
+         ((s3 !strbuf) (push-repeat-byte! s2 0 24))
          ((s4 !strbuf) (strbuf-push-u64! (strbuf-push-u64!
                          (strbuf-push-u16! (strbuf-push-byte! (strbuf-push-byte!
                            (strbuf-push-u32! s3 1) 18) 0) 1) 0) 4))
@@ -1215,14 +1188,14 @@
                          (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u64! s5 0) rela-ty) 1) 0)
                          s5))
          ;; Section headers: 0=NULL, 1=.text, 2=.symtab, 3=.strtab, 4=SHT_NOBITS (or forged SHT_PROGBITS in mode 4), 5=SHT_RELA
-         ((s7 !strbuf) (push-sh64-a s6 0 0 0 0 0 0 0 0 0))
-         ((s8 !strbuf) (push-sh64-a s7 0 1 6 off-text 4 0 0 4 0))
-         ((s9 !strbuf) (push-sh64-a s8 0 2 0 off-sym 48 sym-lk 1 8 24))
-         ((s10 !strbuf) (push-sh64-a s9 0 3 0 off-str (len strtab) 0 0 1 0))
+         ((s7 !strbuf) (push-elf-section! s6 0 0 0 0 0 0 0 0 0))
+         ((s8 !strbuf) (push-elf-section! s7 0 1 6 off-text 4 0 0 4 0))
+         ((s9 !strbuf) (push-elf-section! s8 0 2 0 off-sym 48 sym-lk 1 8 24))
+         ((s10 !strbuf) (push-elf-section! s9 0 3 0 off-str (len strtab) 0 0 1 0))
          ((s11 !strbuf) (if (fx= mode 4)
-                          (push-sh64-a s10 0 1 0 off-sym 48 3 1 8 24)
-                          (push-sh64-a s10 0 8 bss-fl off-shdr 4096 0 0 8 0)))
-         ((s12 !strbuf) (if has-rela (push-sh64-a s11 0 4 0 off-rela rela-sz rela-lk rela-inf 8 24) s11)))
+                          (push-elf-section! s10 0 1 0 off-sym 48 3 1 8 24)
+                          (push-elf-section! s10 0 8 bss-fl off-shdr 4096 0 0 8 0)))
+         ((s12 !strbuf) (if has-rela (push-elf-section! s11 0 4 0 off-rela rela-sz rela-lk rela-inf 8 24) s11)))
     (strbuf-to-str s12)))
 
 ;; Verify `obj_elf/link-elf64-exec` rejects read-only SHT_NOBITS, non-empty SHT_RELA targeting .bss (incl. R_AARCH64_NONE),

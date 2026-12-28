@@ -10,12 +10,9 @@
 (import audio_rt.eval :as ev)
 (import audio_rt.nodes_ns :as nns)
 (import audio_rt.nodes_ns_bands :as nsb)
-(import audio_rt.emit_c11 :as c11)
-(import audio_rt.emit_wasm :as ew)
-(import audio_rt.wasm_audit :as wa)
-(import audio_rt.emit_a64 :as ea)
-(import audio_rt.obj_macho :as om)
-(import audio_rt_test_helpers :only (first-fail))
+(import audio_rt_test_helpers :only (first-fail rep-f))
+(import compiler.backend_helpers :only (check-backends))
+(import dsp.sample_helpers :only (sample-energy))
 
 ;; Deterministic noisy block of length `n` (`rng` state `s0`).
 (def- noise-blk ((i i64) (n i64) (s i64) (acc (list f64))) -> (pair (list f64) i64)
@@ -27,29 +24,18 @@
            (u (f64* 0.05 (f64- (f64* (f64/ (f64 x3) 4294967296.0) 2.0) 1.0))))
       (noise-blk (fx+ i 1) n x3 (cons u acc)))))
 
-;; Sum of squares of a list, returning `-1.0` if any sample is non-finite.
-(def- list-energy ((xs (list f64)) (acc f64)) -> f64
-  (if (null xs) acc
-    (let ((v (car xs)))
-      (if (not (f64= (f64- v v) 0.0)) -1.0 (list-energy (cdr xs) (f64+ acc (f64* v v)))))))
-
-;; True when `sr` passes `program-violations`, C11, Wasm + `wasm_audit`, and AArch64 ELF/Mach-O + `a64_audit`.
+;; Check the fused and unfused programs at this sample rate.
 (def- check-ns-backends ((sr i64)) -> bool
   (let ((pf (nns/w8-ns-program sr 2 t))
         (pu (nns/w8-ns-program sr 2 nil)))
-    (and (null (sc/program-violations pf))
-         (null (sc/program-violations pu))
-         (match (c11/emit-c11 pf) ((res/Ok _) t) (_ nil))
-         (match (ew/emit-wasm pu nil) ((res/Ok wb) (null (wa/audit-wasm pu nil wb))) (_ nil))
-         (match (ea/emit-a64-elf pf) ((res/Ok _) t) (_ nil))
-         (match (ea/emit-a64-macho pf (om/PLAT-MACOS)) ((res/Ok _) t) (_ nil)))))
+    (check-backends pf pu)))
 
 ;; Run `n-blks` noisy 10 ms blocks through 16 kHz NS, returning `(in-energy . out-energy)` of final block.
 (def- run-ns-noise ((p sc/Program) (st sc/SchedState) (blk i64) (n-blks i64) (rng i64)) -> (pair f64 f64)
   (let* ((nb (noise-blk 0 160 rng nil))
          (o (sc/sched-process p st (list (car nb)) 160)))
     (if (fx>= (fx+ blk 1) n-blks)
-      (cons (list-energy (car nb) 0.0) (list-energy (nth 0 (sc/schedout-outs o)) 0.0))
+      (cons (sample-energy (car nb) 0.0) (sample-energy (nth 0 (sc/schedout-outs o)) 0.0))
       (run-ns-noise p (sc/schedout-state o) (fx+ blk 1) n-blks (cdr nb)))))
 
 ;; 1. All 3 rates (16, 32, 48 kHz) compile cleanly and pass all 3 backends & decoded audits.
@@ -68,15 +54,11 @@
                       (car (noise-blk 0 156 999 nil))))
          (ob (sc/sched-process p st0 (list bad) 160))
          (ob2 (sc/sched-process p (sc/schedout-state ob) (list (car (noise-blk 0 160 1234 nil))) 160))
-         (be (list-energy (nth 0 (sc/schedout-outs ob2)) 0.0)))
+         (be (sample-energy (nth 0 (sc/schedout-outs ob2)) 0.0)))
     (and (f64> in-e 0.01)
          (not (f64< out-e 0.0))
          (f64< out-e (f64* 0.25 in-e))
          (not (f64< be 0.0)))))
-
-;; Repeat constant sample `v` `n` times.
-(def- const-blk ((n i64) (v f64) (acc (list f64))) -> (list f64)
-  (if (fx<= n 0) acc (const-blk (fx- n 1) v (cons v acc))))
 
 ;; Run `k` identical blocks through `p` starting at `st`.
 (def- run-const-blks ((p sc/Program) (st sc/SchedState) (k i64) (blk (list f64))) -> sc/SchedState
@@ -95,13 +77,13 @@
 (def- t-ns-extreme-finite () -> bool
   (let* ((p (nns/w8-ns-program 16000 1 t))
          (st0 (cdr (sc/sched-init p (sc/sched-empty p) 16000)))
-         (st1 (run-const-blks p st0 52 (const-blk 160 1.0e-5 nil)))
-         (o1 (sc/sched-process p st1 (list (const-blk 160 1.0e20 nil)) 160))
-         (o2 (sc/sched-process p (sc/schedout-state o1) (list (const-blk 160 1.0e31 nil)) 160))
-         (o3 (sc/sched-process p (sc/schedout-state o2) (list (const-blk 160 1.0e33 nil)) 160))
-         (e1 (list-energy (nth 0 (sc/schedout-outs o1)) 0.0))
-         (e2 (list-energy (nth 0 (sc/schedout-outs o2)) 0.0))
-         (e3 (list-energy (nth 0 (sc/schedout-outs o3)) 0.0))
+         (st1 (run-const-blks p st0 52 (rep-f 160 1.0e-5 nil)))
+         (o1 (sc/sched-process p st1 (list (rep-f 160 1.0e20 nil)) 160))
+         (o2 (sc/sched-process p (sc/schedout-state o1) (list (rep-f 160 1.0e31 nil)) 160))
+         (o3 (sc/sched-process p (sc/schedout-state o2) (list (rep-f 160 1.0e33 nil)) 160))
+         (e1 (sample-energy (nth 0 (sc/schedout-outs o1)) 0.0))
+         (e2 (sample-energy (nth 0 (sc/schedout-outs o2)) 0.0))
+         (e3 (sample-energy (nth 0 (sc/schedout-outs o3)) 0.0))
          (wf (ev/slab-get (sc/schedstate-slab (sc/schedout-state o3)) "ns_wfilt")))
     (and (f64= (f64- e1 e1) 0.0) (not (f64< e1 0.0))
          (f64= (f64- e2 e2) 0.0) (not (f64< e2 0.0))
@@ -119,7 +101,7 @@
 (def- t-ns-leading-silence () -> bool
   (let* ((p (nns/w8-ns-program 16000 2 t))
          (st0 (cdr (sc/sched-init p (sc/sched-empty p) 16000)))
-         (st1 (run-const-blks p st0 5 (const-blk 160 0.0 nil)))
+         (st1 (run-const-blks p st0 5 (rep-f 160 0.0 nil)))
          (sl (sc/schedstate-slab st1))
          (wf (ev/slab-get sl "ns_wfilt"))
          (wi (ev/slab-get sl "ns_winit")))
@@ -175,9 +157,9 @@
   (let* ((p (nns/w8-ns-program 16000 2 t))
          (st0 (cdr (sc/sched-init p (sc/sched-empty p) 16000)))
          (tiny (fe/f32-of-bits 268435456))
-         (o1 (sc/sched-process p st0 (list (const-blk 160 tiny nil)) 160))
-         (o2 (sc/sched-process p (sc/schedout-state o1) (list (const-blk 160 tiny nil)) 160))
-         (o3 (sc/sched-process p (sc/schedout-state o2) (list (const-blk 160 0.0 nil)) 160))
+         (o1 (sc/sched-process p st0 (list (rep-f 160 tiny nil)) 160))
+         (o2 (sc/sched-process p (sc/schedout-state o1) (list (rep-f 160 tiny nil)) 160))
+         (o3 (sc/sched-process p (sc/schedout-state o2) (list (rep-f 160 0.0 nil)) 160))
          (m2 (list-max-abs (nth 0 (sc/schedout-outs o2)) 0.0))
          (m3 (list-max-abs (nth 0 (sc/schedout-outs o3)) 0.0))
          (meta (ev/slab-get (sc/schedstate-slab (sc/schedout-state o2)) "ns_meta"))
@@ -189,14 +171,14 @@
 (def- t-ns-dc-nyquist-overflow-recovery () -> bool
   (let* ((p (nns/w8-ns-program 16000 2 t))
          (st0 (cdr (sc/sched-init p (sc/sched-empty p) 16000)))
-         (o1 (sc/sched-process p st0 (list (const-blk 160 1.0e20 nil)) 160))
+         (o1 (sc/sched-process p st0 (list (rep-f 160 1.0e20 nil)) 160))
          (sl1 (sc/schedstate-slab (sc/schedout-state o1)))
          (sig1 (ev/slab-get sl1 "ns_sig"))
          (s0 (if (null sig1) -1.0 (match (at sig1 0) ((ev/VF x) x) (_ -1.0))))
          (o2 (sc/sched-process p (sc/schedout-state o1) (list (car (noise-blk 0 160 4242 nil))) 160))
          (o3 (sc/sched-process p (sc/schedout-state o2) (list (car (noise-blk 0 160 4243 nil))) 160))
-         (e2 (list-energy (nth 0 (sc/schedout-outs o2)) 0.0))
-         (e3 (list-energy (nth 0 (sc/schedout-outs o3)) 0.0))
+         (e2 (sample-energy (nth 0 (sc/schedout-outs o2)) 0.0))
+         (e3 (sample-energy (nth 0 (sc/schedout-outs o3)) 0.0))
          (wf (ev/slab-get (sc/schedstate-slab (sc/schedout-state o3)) "ns_wfilt")))
     (and (f64= (f64- s0 s0) 0.0) (f64> s0 1.0e20)
          (not (f64< e2 0.0)) (f64> e3 0.0)

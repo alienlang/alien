@@ -21,6 +21,7 @@
 (import audio_rt.manifest :as man)
 (import audio_rt_test_helpers :only (first-fail mini-model has any-has))
 (import audio_rt_lower_helpers :only (must-lower))
+(import compiler.fixture_bytes :only (push-repeat-byte!))
 
 ;; Unwrap an emitted wasm32 binary.
 (def- must-emit ((p sc/Program) (shared bool)) -> str
@@ -606,10 +607,6 @@
          (null (waf/flowres-errs rc))
          (any-has (waf/flowres-errs rd) "unproven dynamic store"))))
 
-;; Build a 533-byte Wasm module with 64 functions x 50,000 locals to verify module-wide local ceiling.
-(def- push-n-u8! ((sb !strbuf) (b i64) (n i64)) -> !strbuf
-  (if (fx<= n 0) sb (push-n-u8! (strbuf-push-byte! sb b) b (fx- n 1))))
-
 ;; Append `n` copies of `s` onto `sb`.
 (def- push-n-s! ((sb !strbuf) (s str) (n i64)) -> !strbuf
   (if (fx<= n 0) sb (push-n-s! (strbuf-push-str! sb s) s (fx- n 1))))
@@ -621,7 +618,7 @@
          (csec-len (fx+ 1 (fx* nf 7)))
          ((s0 !strbuf) (strbuf-push-str! (strbuf-new 600) (cat (bytes-byte 0) "asm" (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0))))
          ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! s0 1) 4) 1) 96) 0) 0))
-         ((s2 !strbuf) (push-n-u8! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! s1 3) (fx+ nf 1)) nf) 0 nf))
+         ((s2 !strbuf) (push-repeat-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! s1 3) (fx+ nf 1)) nf) 0 nf))
          ((s3 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! s2 10) (fxor (fxand csec-len 127) 128)) (fxshr csec-len 7)) nf))
          (bomb (strbuf-to-str (push-n-s! s3 body nf))))
     (match (wd/decode-module bomb)

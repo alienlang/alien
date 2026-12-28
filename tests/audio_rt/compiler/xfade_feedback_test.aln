@@ -32,33 +32,16 @@
 (import audio_rt.wasm_audit :as wa)
 (import audio_rt.opt_licm :as licm)
 (import audio_rt.xfade :as xf)
-(import audio_rt_test_helpers :only (first-fail rep-f))
+(import audio_rt_test_helpers :only (first-fail rep-f has))
 (import audio_rt_lower_helpers :only (must-lower))
+(import dsp.sample_helpers :only (near all-finite))
 
 ;; Assert `(status . state)` returned 0.
 (def- ok-st ((pr (pair i64 sc/SchedState))) -> sc/SchedState
   (if (fx= (car pr) 0) (cdr pr) (error (cat "sched err " (str (car pr))))))
 
-;; True when `|a - b| < tol` and both finite.
-(def- near ((a f64) (b f64) (tol f64)) -> bool
-  (and (f64= (f64- a a) 0.0) (f64= (f64- b b) 0.0) (f64< (fe/f-abs (f64- a b)) tol)))
-
 ;; True when `xs` is non-empty and every element is finite.
 (def- all-finite-nonempty ((xs (list f64))) -> bool (and (not (null xs)) (all-finite xs)))
-
-;; True when every value in `xs` is finite.
-(def- all-finite ((xs (list f64))) -> bool
-  (or (null xs) (and (f64= (f64- (car xs) (car xs)) 0.0) (all-finite (cdr xs)))))
-
-;; True when string `hay` contains `ndl`.
-(def- has-sub-at ((hay str) (ndl str) (i i64) (nh i64) (nn i64)) -> bool
-  (cond
-    ((fx> (fx+ i nn) nh) nil)
-    ((equal (sub hay i (fx+ i nn)) ndl) t)
-    (t (has-sub-at hay ndl (fx+ i 1) nh nn))))
-
-;; True when string `hay` contains `ndl`.
-(def- has-sub ((hay str) (ndl str)) -> bool (has-sub-at hay ndl 0 (len hay) (len ndl)))
 
 ;; Non-constant slow ramp + oscillation signal in `[0.6, 1.0]` of length `n`.
 (def- nonconst-sig ((i i64) (n i64) (acc (list f64))) -> (list f64)
@@ -403,13 +386,13 @@
                    (sc/program-build (ir/make-kernel "adsp_mr" 16 1 1 (list 48000) 4 8 8 nil 32768 b-regs (list st-ok))
                                      0 nil nil (list bk-base) nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0))
                                      (list (sc/make-resetinit "sa" (list (ev/VF 0.5)))) nil nil))))
-    (and (not (null v-z)) (has-sub (car v-z) "zero-delay cycle")
-         (not (null v-l)) (has-sub (car v-l) "lookahead dynamics node cannot feed a cyclic delay path")
-         (not (null v-wrd)) (has-sub (car v-wrd) "after an earlier step wrote it")
-         (not (null v-ext)) (has-sub (car v-ext) "must access active_state exclusively")
-         (not (null v-peek)) (has-sub (car v-peek) "no other step may access a crossfading bank")
-         (not (null v-hrst)) (has-sub (car v-hrst) "unaccessed zero-initialized EF32 KState")
-         (not (null v-mrst)) (has-sub (car v-mrst) "must share the same reset image"))))
+    (and (not (null v-z)) (has (car v-z) "zero-delay cycle")
+         (not (null v-l)) (has (car v-l) "lookahead dynamics node cannot feed a cyclic delay path")
+         (not (null v-wrd)) (has (car v-wrd) "after an earlier step wrote it")
+         (not (null v-ext)) (has (car v-ext) "must access active_state exclusively")
+         (not (null v-peek)) (has (car v-peek) "no other step may access a crossfading bank")
+         (not (null v-hrst)) (has (car v-hrst) "unaccessed zero-initialized EF32 KState")
+         (not (null v-mrst)) (has (car v-mrst) "must share the same reset image"))))
 
 ;; 5. Segment-level LICM & hygienic unrolling (`audio_rt.opt_licm/step-split-licm`):
 ;;    - Hoists KParam/KConst/KBank invariants on W2 SVF16 (>= 24 hoisted SLets).
