@@ -155,6 +155,92 @@
       (cfg d (list (api/make-apibinding "X" nil nil (oa/ShapeJsonObject (cat (post-api-name) "Update")) 200 "application/json" ""))
         nil nil nil nil "http://localhost"))))))
 
+;; The exact build diagnostic, or "" for a valid document.
+(def- build-error ((c api/MvcApiCfg)) -> str (match (api/mvc-openapi-build c) ((res/Ok _) "") ((res/Err e) e)))
+
+;; Response schema of each route in order ("-" for none).
+(def- resp-names ((rs (list oa/OpenApiRoute)) (acc str)) -> str
+  (if (null rs) acc (resp-names (cdr rs) (cat acc (or (oa/openapiroute-resp-schema (car rs)) "-") " "))))
+
+;; Summary of each route in order.
+(def- summaries ((rs (list oa/OpenApiRoute)) (acc str)) -> str
+  (if (null rs) acc (summaries (cdr rs) (cat acc (oa/openapiroute-summary (car rs)) " "))))
+
+;; n copies of b ahead of acc.
+(def- rep-binding ((b api/ApiBinding) (n i64) (acc (list api/ApiBinding))) -> (list api/ApiBinding)
+  (if (fx= n 0) acc (rep-binding b (fx- n 1) (cons b acc))))
+
+;; n GET routes of one handler X, in ascending path order.
+(def- shared-routes ((n i64) (acc (list core/RouteDoc))) -> (list core/RouteDoc)
+  (if (fx= n 0) acc (shared-routes (fx- n 1) (cons (core/make-routedoc "GET" (cat "/r" (str n)) "X" 'session 'json "") acc))))
+
+;; True iff the operation IDs of rs are X_get, X_get_2, X_get_3 and so on, up to n.
+(def- shared-ids-p ((rs (list oa/OpenApiRoute)) (k i64) (n i64)) -> bool
+  (if (null rs) (fx= k (fx+ n 1))
+    (and (equal (oa/openapiroute-op-id (car rs)) (if (fx= k 1) "X_get" (cat "X_get_" (str k)))) (shared-ids-p (cdr rs) (fx+ k 1) n))))
+
+;; n GET routes of one handler Pad.
+(def- pad-routes ((n i64) (acc (list core/RouteDoc))) -> (list core/RouteDoc)
+  (if (fx= n 0) acc (pad-routes (fx- n 1) (cons (core/make-routedoc "GET" (cat "/pad" (str n)) "Pad" 'session 'json "") acc))))
+
+;; True iff err, the diagnostic of a strict document with a route GET /x of handler X and the given bindings, is exact.
+(def- lookup-errors-p ((err (fn ((list api/ApiBinding)) str)) (text (fn (str (? str) str) api/ApiBinding))) -> bool
+  (let ((any (funcall text "X" nil "")) (get-x (funcall text "X" "get" "")) (upper (funcall text "X" "GET" "")) (y (funcall text "Y" nil "")))
+    (and (equal (funcall err nil) "openapi: no binding for X")
+         (equal (funcall err (list y)) "openapi: no binding for X")
+         (equal (funcall err (list any y any)) "openapi: duplicate action binding for X")
+         (equal (funcall err (list upper get-x)) "openapi: duplicate method binding for X get")
+         (equal (funcall err (list any upper any get-x)) "openapi: duplicate action binding for X")
+         (equal (funcall err (list get-x any upper any get-x)) "openapi: duplicate method binding for X get")
+         (equal (funcall err (list any y y (funcall text "X" "post" "") (funcall text "X" "POST" ""))) ""))))
+
+;; Controllers may contain dashes, bindings keep their per-handler order, and each lookup error keeps its exact text.
+(def- lookup-tests () -> bool
+  (let* ((ms (list (api/api-model "Alpha" nil nil) (api/api-model "Beta" nil nil)))
+         (d (lambda ((m str) (p str) (h str)) -> core/RouteDoc (core/make-routedoc m p h 'session 'json "")))
+         (mk (lambda ((ds (list core/RouteDoc)) (rs (list (pair str str))) (bs (list api/ApiBinding)) (strict bool)) -> api/MvcApiCfg
+               (api/make-mvcapicfg "Demo" "1" "" nil "http://localhost" nil ds ms rs bs nil nil strict nil)))
+         (text (lambda ((h str) (m (? str)) (sum str)) -> api/ApiBinding (api/make-apibinding h m nil (oa/ShapeText) 200 "text/plain" sum)))
+         (x (list (funcall d "GET" "/x" "X"))) (rs (list (cons "a" "Alpha") (cons "a-b" "Beta") (cons "c-" "Beta"))))
+    (check "a dashed controller resolves to its own model"
+      (equal (resp-names (oa/openapispec-routes (must (api/mvc-openapi-build
+               (funcall mk (list (funcall d "GET" "/1" "a-index") (funcall d "GET" "/2" "a-b-index") (funcall d "GET" "/3" "c--index")
+                                 (funcall d "GET" "/4" "a-c-index") (funcall d "GET" "/5" "-index") (funcall d "GET" "/6" "index")
+                                 (funcall d "GET" "/7" "a-index-") (funcall d "GET" "/8" "a-b-show")) rs nil nil)))) "")
+             "Alpha Beta Beta Beta "))
+    (check "a method binding beats the action binding in either order"
+      (equal (summaries (oa/openapispec-routes (must (api/mvc-openapi-build
+               (funcall mk (list (funcall d "GET" "/x" "X") (funcall d "POST" "/x" "X"))
+                 nil (list (funcall text "X" "get" "one") (funcall text "Y" nil "other") (funcall text "X" nil "any")) t)))) "") "one any "))
+    ;; A document of one route scans its bindings; six more routes put them in an index.
+    (check "lookup diagnostics of a scan"
+      (lookup-errors-p (lambda ((bs (list api/ApiBinding))) -> str (build-error (funcall mk x nil bs t))) text))
+    (check "lookup diagnostics of an index"
+      (lookup-errors-p (lambda ((bs (list api/ApiBinding))) -> str
+                         (build-error (funcall mk (append x (pad-routes 6 nil)) nil (append bs (list (funcall text "Pad" nil ""))) t))) text))
+    ;; Without a length or a separator, "get" and "ab" would share a key with "geta" and "b".
+    (check "handlers and methods that run together the same way stay apart"
+      (equal (summaries (oa/openapispec-routes (must (api/mvc-openapi-build
+               (funcall mk (append (list (funcall d "GET" "/1" "ab") (funcall d "GET" "/2" "b")) (pad-routes 6 nil)) nil
+                 (list (funcall text "ab" "get" "one") (funcall text "b" "geta" "two") (funcall text "b" nil "any")
+                       (funcall text "ab" nil "other") (funcall text "Pad" nil "p")) t)))) "")
+             "one any p p p p p p "))
+    (check "resource diagnostics"
+      (and (equal (build-error (funcall mk nil (list (cons "p" "Alpha") (cons "p" "Beta")) nil t))
+             "openapi: duplicate or empty resource controller p")
+           (equal (build-error (funcall mk nil (list (cons "" "Alpha")) nil t)) "openapi: duplicate or empty resource controller ")
+           (equal (build-error (funcall mk nil (list (cons "p" "Alpha") (cons "q" "Gamma") (cons "p" "Alpha")) nil t))
+             "openapi: no model for resource controller q")
+           (equal (build-error (funcall mk nil (list (cons "p" "AlphaCreate")) nil t)) "openapi: no model for resource controller p")))
+    ;; A scan of the bindings or of the taken IDs for each of these 150,000 routes takes billions of steps and runs into the time
+    ;; limit of the suite.
+    (let ((n 150000) (posts (rep-binding (funcall text "X" "post" "") 149998 nil)))
+      (check "one handler shared by many routes and bindings"
+        (and (shared-ids-p (oa/openapispec-routes (must (api/mvc-openapi-build
+                             (funcall mk (shared-routes n nil) nil (cons (funcall text "X" nil "") posts) t)))) 1 n)
+             (equal (build-error (funcall mk (shared-routes n nil) nil (append posts (list (funcall text "X" nil "") (funcall text "X" nil ""))) t))
+               "openapi: duplicate action binding for X"))))))
+
 ;; Direct opts emitters use canonical operation IDs, and reject unsafe success contracts.
 (def- emitter-validation () -> bool
   (let* ((a (oa/make-openapiroute "get" "/a" "dup" "" "" nil nil nil nil nil))
@@ -316,6 +402,6 @@
 (def main () -> i64
   (let ((c (cfg (append (sample-routes-table) (shape-docs)) (shape-bindings) nil nil t t "http://127.0.0.1:8080")))
     (artifact-tests c) (conformance-tests c) (shape-rejections) (schema-audits) (emitter-validation) (nonstrict-tests)
-    (operation-id-tests) (auth-tests) (cookie-name-tests) (serving-tests c) (redaction-test) (extra-statuses-tests)
+    (operation-id-tests) (lookup-tests) (auth-tests) (cookie-name-tests) (serving-tests c) (redaction-test) (extra-statuses-tests)
     (dot-segment-path-param-tests c)
     42))

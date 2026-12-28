@@ -74,60 +74,86 @@
                 ((res/Err _) "/")) "/")))
       (redirect target (mvc/FlashNone))))
 
-  ;; Accept weights are integer thousandths; the most specific matching range controls the weight.
-  (def- q-frac ((s str) (i i64) (acc i64) (scale i64)) -> i64
-    (if (fx>= i (len s)) acc
+  ;; Accept weights are integer thousandths; the most specific matching range controls the weight. The scan reads the
+  ;; header in place: positions replace substrings, and one integer rank 1024 * specificity + q replaces a pair.
+  (def- q-frac ((s str) (i i64) (hi i64) (acc i64) (scale i64)) -> i64
+    (if (fx>= i hi) acc
       (let ((digit (fx- (byte s i) 48)))
         (if (or (fx< digit 0) (fx> digit 9)) -1
-          (q-frac s (fx+ i 1) (fx+ acc (fx* digit scale)) (fx/ scale 10))))))
-  (def- qvalue ((s str)) -> i64
-    (let ((n (len s)))
+          (q-frac s (fx+ i 1) hi (fx+ acc (fx* digit scale)) (fx/ scale 10))))))
+  (def- qvalue ((s str) (lo i64) (hi i64)) -> i64
+    (let ((n (fx- hi lo)))
       (cond ((or (fx= n 0) (fx> n 5)) 0)
-            ((not (or (fx= (byte s 0) 48) (fx= (byte s 0) 49))) 0)
-            ((and (fx> n 1) (not (fx= (byte s 1) 46))) 0)
-            (t (let ((f (q-frac s 2 0 100)))
-                 (cond ((fx< f 0) 0) ((fx= (byte s 0) 48) f) ((fx= f 0) 1000) (t 0)))))))
+            ((not (or (fx= (byte s lo) 48) (fx= (byte s lo) 49))) 0)
+            ((and (fx> n 1) (not (fx= (byte s (fx+ lo 1)) 46))) 0)
+            (t (let ((f (q-frac s (fx+ lo 2) hi 0 100)))
+                 (cond ((fx< f 0) 0) ((fx= (byte s lo) 48) f) ((fx= f 0) 1000) (t 0)))))))
 
-  ;; Index of the next separator outside quotes (quoted-pair escape included).
-  (def- separator ((s str) (i i64) (delim i64) (quoted bool)) -> i64
-    (cond ((fx>= i (len s)) (len s))
-          ((and quoted (fx= (byte s i) 92)) (separator s (fx+ i 2) delim t))
-          ((fx= (byte s i) 34) (separator s (fx+ i 1) delim (not quoted)))
-          ((and (not quoted) (fx= (byte s i) delim)) i)
-          (t (separator s (fx+ i 1) delim quoted))))
+  ;; Index in [i, hi] of the next separator outside quotes (quoted-pair escape included), or hi.
+  (def- separator ((s str) (i i64) (hi i64) (delim i64) (quoted bool)) -> i64
+    (if (fx>= i hi) hi
+      (let ((b (byte s i)))
+        (cond ((fx= b 34) (separator s (fx+ i 1) hi delim (not quoted)))
+              ((and (fx= b delim) (not quoted)) i)
+              ((and quoted (fx= b 92)) (separator s (fx+ i 2) hi delim t))
+              (t (separator s (fx+ i 1) hi delim quoted))))))
 
-  (def- media-weight ((s str) (i i64) (specificity i64) (q i64) (charset bool)) -> (pair i64 i64)
-    (if (fx>= i (len s)) (cons specificity (if (fx< q 0) 1000 q))
-      (let* ((j (separator s i 59 nil)) (part (wt/trim-ows (sub s i j))) (eq-at (bytes-find-byte part 0 61)))
-        (if (fx< eq-at 1) (cons -1 0)
-          (let ((key (wt/ascii-lower (wt/trim-ows (sub part 0 eq-at))))
-                (value (wt/trim-ows (sub part (fx+ eq-at 1) (len part)))))
+  ;; First index in [i, hi) that is not a space or tab, else hi.
+  (def- ows-left ((s str) (i i64) (hi i64)) -> i64
+    (if (and (fx< i hi) (or (fx= (byte s i) 32) (fx= (byte s i) 9))) (ows-left s (fx+ i 1) hi) i))
+  ;; End of s[lo, j) without its trailing spaces and tabs.
+  (def- ows-right ((s str) (lo i64) (j i64)) -> i64
+    (if (and (fx> j lo) (or (fx= (byte s (fx- j 1)) 32) (fx= (byte s (fx- j 1)) 9))) (ows-right s lo (fx- j 1)) j))
+
+  ;; True iff s[p, p + n) equals the n lowercase bytes of lit, ignoring ASCII case.
+  (def- folds-to ((s str) (p i64) (lit str) (k i64) (n i64)) -> bool
+    (or (fx>= k n)
+        (let ((b (byte s (fx+ p k))))
+          (and (fx= (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b) (byte lit k)) (folds-to s p lit (fx+ k 1) n)))))
+
+  ;; Rank of a matching media range from its parameters in s[i, hi), or -1024 when one is unknown or malformed.
+  (def- media-rank ((s str) (i i64) (hi i64) (specificity i64) (q i64) (charset bool)) -> i64
+    (if (fx>= i hi) (fx+ (fx* specificity 1024) (if (fx< q 0) 1000 q))
+      (let* ((j (separator s i hi 59 nil)) (l (ows-left s i j)) (r (ows-right s l j)) (e (bytes-find-byte-in s l r 61)))
+        (if (fx<= e l) -1024
+          (let ((kn (fx- (ows-right s l e) l)) (v (ows-left s (fx+ e 1) r)))
             (cond
-              ((equal key "q") (media-weight s (fx+ j 1) specificity (if (fx< q 0) (qvalue value) 0) charset))
-              ((and (equal key "charset") (not charset)
-                    (or (equal (wt/ascii-lower value) "utf-8") (equal (wt/ascii-lower value) "\"utf-8\"")))
-               (media-weight s (fx+ j 1) (fx+ specificity 1) q t))
-              (t (cons -1 0))))))))
+              ((and (fx= kn 1) (folds-to s l "q" 0 1))
+               (media-rank s (fx+ j 1) hi specificity (if (fx< q 0) (qvalue s v r) 0) charset))
+              ((and (fx= kn 7) (not charset) (folds-to s l "charset" 0 7)
+                    (or (and (fx= (fx- r v) 5) (folds-to s v "utf-8" 0 5))
+                        (and (fx= (fx- r v) 7) (folds-to s v "\"utf-8\"" 0 7))))
+               (media-rank s (fx+ j 1) hi (fx+ specificity 1) q t))
+              (t -1024)))))))
 
-  (def- score ((s str) (mt str) (family str)) -> (pair i64 i64)
-    (let* ((i (separator s 0 59 nil)) (media (wt/ascii-lower (wt/trim-ows (sub s 0 i)))))
-      (cond ((equal media mt) (media-weight s (fx+ i 1) 4 -1 nil))
-            ((equal media family) (media-weight s (fx+ i 1) 2 -1 nil))
-            ((equal media "*/*") (media-weight s (fx+ i 1) 0 -1 nil))
-            (t (cons -1 0)))))
+  ;; Media range s[l, r) as 1 text/html, 2 text/*, 3 application/json, 4 application/*, 5 */*, or 0 for any other type.
+  (def- media-kind ((s str) (l i64) (r i64)) -> i64
+    (case (fx- r l)
+      (9 (if (folds-to s l "text/html" 0 9) 1 0))
+      (6 (if (folds-to s l "text/*" 0 6) 2 0))
+      (16 (if (folds-to s l "application/json" 0 16) 3 0))
+      (13 (if (folds-to s l "application/*" 0 13) 4 0))
+      (3 (if (folds-to s l "*/*" 0 3) 5 0))
+      (else 0)))
 
-  (def- best-line ((s str) (i i64) (mt str) (family str) (best (pair i64 i64))) -> (pair i64 i64)
-    (if (fx>= i (len s)) best
-      (let* ((end (separator s i 44 nil)) (x (score (sub s i end) mt family)))
-        (best-line s (fx+ end 1) mt family
-          (if (or (fx> (car x) (car best)) (and (fx= (car x) (car best)) (fx> (cdr x) (cdr best)))) x best)))))
-  (def- best-lines ((xs (list str)) (mt str) (family str) (best (pair i64 i64))) -> i64
-    (if (null xs) (cdr best) (best-lines (cdr xs) mt family (best-line (car xs) 0 mt family best))))
+  ;; Best HTML and JSON ranks over s[i..] and the header lines xs, read in one pass; returns 1024 * html-q + json-q.
+  (def- accept-weights ((s str) (i i64) (xs (list str)) (html i64) (json i64)) -> i64
+    (if (fx>= i (len s))
+      (if (null xs) (fx+ (fx* (fxand html 1023) 1024) (fxand json 1023))
+        (accept-weights (car xs) 0 (cdr xs) html json))
+      (let* ((end (separator s i (len s) 44 nil)) (m (separator s i end 59 nil)) (l (ows-left s i m))
+             (kind (media-kind s l (ows-right s l m))))
+        (if (fx= kind 0) (accept-weights s (fx+ end 1) xs html json)
+          (let ((x (media-rank s (fx+ m 1) end (case kind ((1 3) 4) ((2 4) 2) (else 0)) -1 nil)))
+            (accept-weights s (fx+ end 1) xs
+              (if (and (fx> x html) (or (fx<= kind 2) (fx= kind 5))) x html)
+              (if (and (fx> x json) (fx>= kind 3)) x json)))))))
 
+  ;; Choose the response format. Accept is not read at all when the action offers neither one.
   (def mvc__negotiate ((ctx mvc/MvcCtx) (has-html bool) (has-json bool)) -> sym
-    (let* ((accept (wt/req-headers-all (mvc/mvcctx-req ctx) "accept"))
-           (html-q (if has-html (if (null accept) 1000 (best-lines accept "text/html" "text/*" (cons -1 0))) 0))
-           (json-q (if has-json (if (null accept) 1000 (best-lines accept "application/json" "application/*" (cons -1 0))) 0)))
+    (let* ((accept (if (or has-html has-json) (wt/req-headers-all (mvc/mvcctx-req ctx) "accept") nil))
+           (qs (if (null accept) 1025000 (accept-weights (car accept) 0 (cdr accept) -1024 -1024)))
+           (html-q (if has-html (fxshr qs 10) 0)) (json-q (if has-json (fxand qs 1023) 0)))
       (cond ((and (fx> json-q 0)
                   (or (fx> json-q html-q)
                       (and (fx= json-q html-q) (eq (mvc/routepolicy-default-format (mvc/mvcctx-policy ctx)) 'json))))
@@ -442,21 +468,6 @@
   ;; was verified under cfg. make-preverified is intentionally unexported so no external module can forge credentials.
   (struct PreVerified (cfg MvcDispatchCfg) (subject (? str)) (session (? mvc/SessionData)) (cookie-exp i64)
     (origin-ok bool) (auth PreAuth) (method str) (path str) (hdrs (list (pair str str))) (cred str) (now i64))
-
-  ;; Canonical snapshot of every Cookie header on req (zero list/string-join allocation for 0 or 1 Cookie header).
-  (def- scan-cookie-hdrs ((hs (list (pair str str))) (first (? str)) (extra (list str))) -> str
-    (if (null hs)
-      (cond ((null first) "") ((null extra) first) (t (string-join (cons first (reverse extra)) "\n")))
-      (let ((k (car (car hs))))
-        (if (and (fx= (len k) 6) (or (equal k "cookie") (and (not (equal k "origin")) (not (equal k "accept")) (equal (wt/ascii-lower k) "cookie"))))
-          (if (null first)
-            (scan-cookie-hdrs (cdr hs) (cdr (car hs)) nil)
-            (scan-cookie-hdrs (cdr hs) first (cons (cdr (car hs)) extra)))
-          (scan-cookie-hdrs (cdr hs) first extra)))))
-
-  ;; Canonical snapshot of every Cookie header on req (matching mw/req-cookie-get's scan of all Cookie headers).
-  (def- all-cookie-hdrs ((req wt/WebReq)) -> str
-    (scan-cookie-hdrs (wt/webreq-headers req) nil nil))
 
   ;; Verify a bearer JWT once under cfg, returning an unforgeable PreVerified token bound to cfg, req and now.
   (def mvc-pre-verify-bearer ((cfg MvcDispatchCfg) (req wt/WebReq) (now i64)) -> (? PreVerified)
