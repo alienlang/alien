@@ -1,0 +1,27 @@
+;;; Repeated-byte, DQT and minimal-header builders of synthetic JPEG streams for jpeg.fixtures.
+
+(module jpeg.fixtures_mods.synthetic
+  (export rep-s min-jpg-hdr push-rep-byte mk-const-dqt)
+  (import jpeg.fixtures_mods.decode_checks :only (unhex))
+
+  ;; Repeats string s exactly k times via doubling.
+  (def rep-s ((s str) (k i64)) -> str
+    (cond
+      ((fx<= k 0) "")
+      ((fx= (fxand k 1) 1) (cat s (rep-s s (fx- k 1))))
+      (t (let ((h (rep-s s (fxshr k 1)))) (cat h h)))))
+
+  ;; Builds a minimal 1-byte-per-entry DQT + trivial DC(0)/AC(EOB) DHT prefix for synthetic JPEG regressions.
+  (def min-jpg-hdr ((qval i64)) -> str
+    (let* ((dqt (cat (unhex "ffdb004300") (rep-s (bytes-byte qval) 64)))
+           (dht-dc (unhex "ffc40014000100000000000000000000000000000000"))
+           (dht-ac (unhex "ffc40014100100000000000000000000000000000000")))
+      (cat (unhex "ffd8") dqt dht-dc dht-ac)))
+
+  ;; Fills n copies of byte v onto sb for synthetic progressive JPEG regression vectors.
+  (def push-rep-byte ((sb !strbuf) (i i64) (n i64) (v i64)) -> !strbuf
+    (if (fx>= i n) sb (push-rep-byte (strbuf-push-byte! sb v) (fx+ i 1) n v)))
+
+  ;; Builds a 69-byte DQT segment filled with constant quantization value q.
+  (def mk-const-dqt ((q i64)) -> str
+    (strbuf-to-str (push-rep-byte (strbuf-push-str! (strbuf-new 69) (unhex "ffdb004300")) 0 64 q))))

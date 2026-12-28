@@ -1,0 +1,91 @@
+;;; Live-edit bridge output and its refused durations, counts and shapes for bench_g4_core_checks.aln.
+
+(module bench_g4_core_mods.live_edit
+  (export output check-durations check-counts check-shape)
+  (import bench_g4_core :as core)
+  (import result :as res)
+  (import bench_g4_core_mods.harness :only (ok))
+
+  ;; ---- Live-edit output ----
+
+  ;; Output of the bridge with the given member texts.
+  (def output ((all str) (applied str) (compiled str) (never str)) -> str
+    (cat "{\"runtime\":\"Node v24.0.0\",\"submitted\":" all ",\"applied_durations\":[" applied "],\"compile_only\":["
+         compiled "],\"never_applied\":" never ",\"livec_wasm_bytes\":800,\"livec_wasm_gzip9_bytes\":290}\n"))
+
+  ;; Three edits, of which two were applied.
+  (def- sample () -> str (output "3" "1.5,2.5" "0.5,0.25,0.75" "1"))
+
+  ;; Copy of the sample with one text replaced, which it must hold.
+  (def- edited ((old str) (new str)) -> str
+    (let* ((s (sample)) (hit (string-find s old 0)))
+      (if (fx< hit 0) (error (cat "sample lacks " old)) (cat (sub s 0 hit) new (sub s (fx+ hit (len old)) (len s))))))
+
+  ;; n digits d.
+  (def- digits ((d str) (n i64) (acc str)) -> str (if (fx= n 0) acc (digits d (fx- n 1) (cat acc d))))
+
+  ;; Require that the output of 3 edits is refused with an error that starts with want.
+  (def- refused ((text str) (want str)) -> bool
+    (match (core/parse-observation 3 text)
+      ((res/Ok _) (ok (cat "accepted, want error " want " for " text) nil))
+      ((res/Err e) (ok (cat "got error " e ", want " want) (string-eq-at e 0 want)))))
+
+  ;; Durations out of range, of another type or not finite.
+  (def check-durations () -> bool
+    (let ((big (cat "1" (digits "0" 350 ""))))
+      (refused (edited "1.5" "-0.001") "G4B invalid applied_durations[0]: -0.001")
+      (refused (edited "2.5" "250.00000000000003") "G4B invalid applied_durations[1]: 250.00000000000003")
+      (refused (edited "2.5" "null") "G4B invalid applied_durations[1]: null")
+      (refused (edited "2.5" "\"2.5\"") "G4B invalid applied_durations[1]: \"2.5\"")
+      (refused (edited "2.5" "true") "G4B invalid applied_durations[1]: true")
+      (refused (edited "2.5" "[2.5]") "G4B invalid applied_durations[1]: [2.5]")
+      (refused (edited "2.5" big) "G4B malformed JSON: whole number overflows f64 range")
+      (refused (edited "2.5" (cat "-" big)) "G4B malformed JSON: whole number overflows f64 range")
+      (refused (edited "2.5" "1e400") "G4B malformed JSON: ")
+      (refused (edited "2.5" "NaN") "G4B malformed JSON: ")
+      (refused (edited "2.5" "Infinity") "G4B malformed JSON: ")
+      (refused (edited "0.25" "-1e-9") "G4B invalid compile_only[1]: -1e-9")
+      (refused (edited "0.25" big) "G4B malformed JSON: whole number overflows f64 range")
+      (refused (edited "0.25" "null") "G4B invalid compile_only[1]: null")
+      (refused (edited "[1.5,2.5]" "2") "G4B invalid applied_durations: 2")
+      (refused (edited "[0.5,0.25,0.75]" "{}") "G4B invalid compile_only: {}")))
+
+  ;; Counts that are not whole, out of range or do not add up.
+  (def check-counts () -> bool
+    (progn
+      (refused (edited "\"never_applied\":1" "\"never_applied\":2")
+               "G4B counts differ: 2 applied and 2 never applied of 3")
+      (refused (edited "\"never_applied\":1" "\"never_applied\":0")
+               "G4B counts differ: 2 applied and 0 never applied of 3")
+      (refused (edited "\"never_applied\":1" "\"never_applied\":-1") "G4B invalid never_applied: -1")
+      (refused (edited "\"never_applied\":1" "\"never_applied\":1.5") "G4B invalid never_applied: 1.5")
+      (refused (edited "\"never_applied\":1" "\"never_applied\":1e300") "G4B invalid never_applied: 1e+300")
+      (refused (edited "\"submitted\":3" "\"submitted\":4") "G4B invalid submitted: 4")
+      (refused (edited "\"submitted\":3" "\"submitted\":0") "G4B invalid submitted: 0")
+      (refused (edited "\"submitted\":3" "\"submitted\":3.5") "G4B invalid submitted: 3.5")
+      (refused (edited "\"submitted\":3" "\"submitted\":\"3\"") "G4B invalid submitted: \"3\"")
+      (refused (output "3" "1.5,2.5" "0.5" "1") "G4B counts differ: 1 compiled, 2 applied of 3")
+      (refused (output "3" "1.5,2.5" "1,1,1,1" "1") "G4B counts differ: 4 compiled, 2 applied of 3")
+      (refused (edited "_bytes\":800" "_bytes\":-800") "G4B invalid livec_wasm_bytes: -800")
+      (refused (edited "_bytes\":800" "_bytes\":0") "G4B invalid livec_wasm_bytes: 0")
+      (refused (edited "_bytes\":800" "_bytes\":800.5") "G4B invalid livec_wasm_bytes: 800.5")
+      (refused (edited "_bytes\":290" "_bytes\":0") "G4B invalid livec_wasm_gzip9_bytes: 0")
+      (refused (edited "_bytes\":290" "_bytes\":-1") "G4B invalid livec_wasm_gzip9_bytes: -1")))
+
+  ;; Documents with other members, another runtime or no object at all.
+  (def check-shape () -> bool
+    (progn
+      (refused "" "G4B malformed JSON: ")
+      (refused "{" "G4B malformed JSON: ")
+      (refused (cat (sample) "{}") "G4B malformed JSON: ")
+      (refused "[]" "G4B output is not an object")
+      (refused "null" "G4B output is not an object")
+      (refused "{}" "G4B invalid runtime: undefined")
+      (refused (edited "\"submitted\":3," "") "G4B invalid submitted: undefined")
+      (refused (edited "\"applied_durations\":[1.5,2.5]," "") "G4B invalid applied_durations: undefined")
+      (refused (edited ",\"livec_wasm_gzip9_bytes\":290" "") "G4B invalid livec_wasm_gzip9_bytes: undefined")
+      (refused (edited "\"submitted\"" "\"status\":\"FAIL\",\"submitted\"") "G4B unknown member: status")
+      (refused (edited "\"submitted\":3" "\"submitted\":3,\"submitted\":3") "G4B malformed JSON: ")
+      (refused (edited "Node v24" "Bun 1") "G4B invalid runtime: \"Bun 1.0.0\"")
+      (refused (edited "Node v24.0.0" "Node v") "G4B invalid runtime: \"Node v\"")
+      (refused (edited "\"Node v24.0.0\"" "24") "G4B invalid runtime: 24"))))

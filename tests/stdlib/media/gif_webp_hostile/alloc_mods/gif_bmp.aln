@@ -1,0 +1,73 @@
+;;; GIF animation, GIF quantizer and BMP palette pre-allocation bombs for gif_webp_hostile.alloc_bombs.
+
+(module gif_webp_hostile.alloc_mods.gif_bmp
+  (export crafted-gif-quant-and-bmp-rle-palette crafted-gif-anim-and-bmp-raw-prealloc-bombs)
+  (import result :as res)
+  (import image_codec :as c)
+  (import gif :as gif)
+  (import gif_quant :as gq)
+  (import bmp :as bmp)
+  (import gif_webp_hostile.fixtures :only (err? u16 make-bmp))
+
+  ;; Repeats a 62-byte 4096x2048 RLE8 invalid-palette-index BMP k times (must reject before allocating 40 MiB).
+  (def- repeat-bmp-pal-bomb ((s str) (k i64)) -> bool
+    (cond
+      ((fx<= k 0) t)
+      ((match (bmp/bmp-decode s) ((res/Err e) (equal e "bmp: palette index out of range")) (_ nil))
+       (repeat-bmp-pal-bomb s (fx- k 1)))
+      (t nil)))
+
+  ;; Regression: gif_quant/quantize must handle unaligned byte lengths and invalid widths without OOB, negative alloc,
+  ;; or infinite loops; bmp_rle must reject out-of-range palette indices before allocating w*h / 4*w*h buffers while
+  ;; ignoring the unused low nibble on odd-length RLE4 encoded runs.
+  (def crafted-gif-quant-and-bmp-rle-palette () -> bool
+    (let* ((q1 (gq/quantize (u8-vec-make 5 0) 1 nil))
+           (q2 (gq/quantize (u8-vec-make 0 0) -5 t))
+           (q3 (gq/quantize (u8-vec-make 4 0) 0 t))
+           (q4 (gq/quantize (u8-vec-make 4 0) 33554431 t))
+           (pal1 (bytes-u32 0))
+           (rle8-bomb (make-bmp 4096 2048 8 1 1 pal1 (cat (bytes-byte 1) (bytes-byte 99) (bytes-byte 0) (bytes-byte 1))))
+           (rle4-abs-bad (make-bmp 4096 2048 4 2 2 (cat pal1 pal1)
+                                   (cat (bytes-byte 0) (bytes-byte 3) (bytes-byte 16) (bytes-byte 80) (bytes-byte 0) (bytes-byte 1))))
+           (rle4-enc-bad (make-bmp 4096 2048 4 2 2 (cat pal1 pal1)
+                                   (cat (bytes-byte 2) (bytes-byte 5) (bytes-byte 0) (bytes-byte 1))))
+           ;; RLE4 odd-length run n=1 with high nibble 0 (< 1) and unused pad low nibble 15 (>= 1) must succeed.
+           (rle4-odd-ok (make-bmp 1 1 4 2 1 pal1 (cat (bytes-byte 1) (bytes-byte 15) (bytes-byte 0) (bytes-byte 1)))))
+      (and (fx= (u8-vec-len (gq/quant-indices q1)) 1)
+           (fx= (u8-vec-len (gq/quant-indices q2)) 0)
+           (fx= (u8-vec-len (gq/quant-indices q3)) 1)
+           (fx= (u8-vec-len (gq/quant-indices q4)) 1)
+           (repeat-bmp-pal-bomb rle8-bomb 8)
+           (repeat-bmp-pal-bomb rle4-abs-bad 4)
+           (repeat-bmp-pal-bomb rle4-enc-bad 4)
+           (not (err? (bmp/bmp-decode rle4-odd-ok))))))
+
+  ;; Repeats 34B/35B 4096x2048 GIF animation bombs k times (must reject in precheck-stream before allocating 32 MiB).
+  (def- repeat-gif-anim-bomb ((s str) (lim c/CodecLimits) (want str) (k i64)) -> bool
+    (cond
+      ((fx<= k 0) t)
+      ((and (match (gif/gif-decode-frames-opts s lim) ((res/Err e) (equal e want)) (_ nil))
+            (match (gif/gif-decode-fold s lim 0 (lambda ((a i64) (_ gif/GifFrame)) a))
+              ((res/Err e) (equal e want)) (_ nil)))
+       (repeat-gif-anim-bomb s lim want (fx- k 1)))
+      (t nil)))
+
+  ;; Regression: 34B/35B 4096x2048 GIF animations (missing trailer, truncated frame 1, or over-budget frame 1) must
+  ;; reject before allocating 32 MiB canvases, and uncompressed partial-palette BMPs with OOB indices must reject before 4*w*h alloc.
+  (def crafted-gif-anim-and-bmp-raw-prealloc-bombs () -> bool
+    (let* ((dlim (c/codec-default-limits))
+           (hdr (cat "GIF89a" (u16 4096) (u16 2048) (bytes-byte 128) (bytes-byte 0) (bytes-byte 0)
+                     (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                     (bytes-byte 255) (bytes-byte 255) (bytes-byte 255)))
+           (f0 (cat (bytes-byte 44) (u16 0) (u16 0) (u16 1) (u16 1) (bytes-byte 0)
+                    (bytes-byte 2) (bytes-byte 2) (bytes-byte 68) (bytes-byte 1) (bytes-byte 0)))
+           (gif-no-trail (cat hdr f0))
+           (gif-trunc-f1 (cat hdr f0 (bytes-byte 44)))
+           (gif-2f-over (cat hdr f0 f0 (bytes-byte 59)))
+           (bmp1-bad (make-bmp 4096 2048 1 0 1 (bytes-u32 0)
+                               (bytes-from-tvec (u8-vec-set (u8-vec-make 1048576 0) 0 128) 0 1048576))))
+      (and (repeat-gif-anim-bomb gif-no-trail dlim "gif: missing trailer" 8)
+           (repeat-gif-anim-bomb gif-trunc-f1 dlim "gif: truncated image or frame budget exhausted" 8)
+           (match (gif/gif-decode-frames-opts gif-2f-over dlim)
+             ((res/Err e) (equal e "gif: truncated image or frame budget exhausted")) (_ nil))
+           (repeat-bmp-pal-bomb bmp1-bad 4)))))

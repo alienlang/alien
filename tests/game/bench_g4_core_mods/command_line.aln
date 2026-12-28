@@ -1,0 +1,37 @@
+;;; Command line, TMPDIR and compiler-command checks for bench_g4_core_checks.aln.
+
+(module bench_g4_core_mods.command_line
+  (export check-command-line)
+  (import bench_g4_core :as core)
+  (import result :as res)
+  (import bench_g4_core_mods.harness :only (ok same))
+
+  ;; ---- Command line ----
+
+  ;; Outcome of parse-args as text.
+  (def- mode-text ((args (list str))) -> str
+    (match (core/parse-args args)
+      ((res/Err e) e)
+      ((res/Ok mode) (match mode ((core/Help) "help") ((core/Bench write) (if write "write" "print"))))))
+
+  ;; Accepted and refused command lines, TMPDIR values and the compiler command.
+  (def check-command-line () -> bool
+    (progn
+      (same "no argument" (mode-text nil) "write")
+      (same "--no-write" (mode-text (list "--no-write")) "print")
+      (same "--help" (mode-text (list "--help")) "help")
+      (same "unknown option" (mode-text (list "--bogus")) "unexpected argument: --bogus")
+      (same "option after --no-write" (mode-text (list "--no-write" "--bogus")) "unexpected argument: --bogus")
+      (same "--no-write twice" (mode-text (list "--no-write" "--no-write")) "unexpected argument: --no-write")
+      (same "--help after --no-write" (mode-text (list "--no-write" "--help")) "unexpected argument: --help")
+      (same "operand after --help" (mode-text (list "--help" "x")) "unexpected argument: x")
+      (same "value for --no-write" (mode-text (list "--no-write=1")) "unexpected argument: --no-write=1")
+      (same "operand" (mode-text (list "results.json")) "unexpected argument: results.json")
+      (same "empty argument" (mode-text (list "")) "unexpected argument: ")
+      (same "--" (mode-text (list "--")) "unexpected argument: --")
+      (ok "TMPDIR values" (and (null (core/tmpdir-error "")) (null (core/tmpdir-error "/a b/it's"))
+                               (not (null (core/tmpdir-error "/a\nb"))) (not (null (core/tmpdir-error "/a\n")))))
+      (same "compiler command" (string-join (core/compile-args "/r" "-O1" "/t/g4a.wasm") " ")
+            (cat "/r/build/alien --target wasm32-web -O1 --lib --strict-types --wasm-compact --wasm-strip --wasm-no-eh "
+                 "--wasm-min-pages 16 --wasm-max-pages 512 --lib-dir lib --file "
+                 "/r/examples/games/saucer_breaker/saucer_breaker_wasm.aln --out-obj /t/g4a.wasm")))))
