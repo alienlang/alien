@@ -2418,6 +2418,21 @@
       "tests/game/html_vm_ops_mods/rollback_lab_run.aln"
       "tests/game/html_vm_ops_mods/rollback_lab_steps.aln"))
 
+  (def- xrt-fmt-check-test-files-24 () -> (list str)
+    (list
+      "tests/db_mobile/c_core_shared/c_core_open_scan_block.aln"
+      "tests/db_mobile/c_core_shared/c_core_open_scan_compare.aln"
+      "tests/db_mobile/c_core_shared/c_core_open_scan_draws.aln"
+      "tests/db_mobile/c_core_shared/c_core_open_scan_edge_run.aln"
+      "tests/db_mobile/c_core_shared/c_core_open_scan_edges_batch.aln"
+      "tests/db_mobile/c_core_shared/c_core_open_scan_edges_end.aln"
+      "tests/db_mobile/c_core_shared/c_core_open_scan_edges_entry.aln"
+      "tests/db_mobile/c_core_shared/c_core_open_scan_edges_range.aln"
+      "tests/db_mobile/c_core_shared/c_core_open_scan_end.aln"
+      "tests/db_mobile/c_core_shared/c_core_open_scan_oracle.aln"
+      "tests/db_mobile/c_core_shared/c_core_open_scan_replay.aln"
+      "tests/db_mobile/c_core_shared/c_core_open_scan_setups.aln"))
+
   (def- xrt-fmt-check-test-files-native-aux () -> (list str)
     (list
       "ext/db_mobile/core/native_aux/aux_bridge.aln"
@@ -2599,7 +2614,8 @@
     (append (xrt-fmt-check-test-files-22)
     (append (xrt-fmt-check-test-files-23)
     (append (xrt-fmt-check-test-files-12b)
-    (xrt-fmt-check-test-files-native-aux))))))))))))))))))))))))))
+    (append (xrt-fmt-check-test-files-24)
+    (xrt-fmt-check-test-files-native-aux)))))))))))))))))))))))))))
 
   ;; Use the shared library package dispatcher for selector-based jobs.
   (def- pkg-job ((label str) (selectors (list str))) -> XrtLibJobSpec

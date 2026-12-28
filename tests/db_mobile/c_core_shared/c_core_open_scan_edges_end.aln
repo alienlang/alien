@@ -1,0 +1,74 @@
+;;; tests/db_mobile/c_core_shared/c_core_open_scan_edges_end.aln -- Edge scripts 117..159: open-end and commit.
+
+(module c_core_shared.c_core_open_scan_edges_end
+  (import c_core_shared.c_core_open_scan_setups :only (e-parse e-defer e-flow end-parse eager publishing))
+  (import c_core_shared.c_core_open_scan_edge_run :only (scan-cases))
+  (export edge-scripts-c)
+
+  ;; Edge scripts 117..159: the open-end defer verdict, deferred, BUSY, and nonce sends, the parse, the flow plan and its
+  ;; inputs, the deferred, read-only, and eager rotation branches (publish, deletion, notice), the commit, the writable
+  ;; requirement, the fence, and tampered open-end state.
+  (def edge-scripts-c () -> (list (vec i64))
+    (scan-cases 43
+      ;; 117..123: a defer verdict of 2 or -1 rejects; 1 sends deferred; a deferred BUSY falls back to the nonce of a
+      ;; writable handle; 0 draws the nonce and sends with it, or sends at once when not writable; deferred-send and
+      ;; nonce failures pass through.
+      ((e-defer 4 0) 2 2 -1
+        :next 2 -1 -1
+        :next 2 1 1 3 0 18 3 1 10 3 2 1 4 65 1
+        :next 2 1 1 2 -20 1 3 0 17 4 65 2
+        :next 2 0 1 3 0 17 2 0 1 3 0 18 3 1 10 3 2 0)
+      ((e-defer 0 0) 2 0 1 3 0 18 3 2 0)
+      ((e-defer 4 0) 2 1 1 2 -16 -16)
+      ;; 124..132: a nonce failure passes through, a positive send status rejects; parse 0 is BAD_RECORD and a writable
+      ;; flag of 2 rejects; names past the body or of 64 bytes reject; the flow inputs follow the parsed table; a flow
+      ;; DURABILITY_DEGRADED passes through and a verdict of 3 rejects.
+      ((e-defer 4 0) 2 0 1 2 -16 -16)
+      ((e-defer 0 0) 2 0 1 2 1 -1)
+      ((end-parse) 3 0 19 2 0 -2
+        :next 1 67 2 2 1 -1
+        :next 1 72 995 1 73 10 2 1 -1
+        :next 1 72 8 1 73 64 2 1 -1)
+      ((e-flow 4 0) 4 80 0 4 81 1 4 82 0 4 83 1 4 84 1 4 85 65536 4 86 1 4 87 1)
+      ((e-flow 0 0) 2 -9 -9
+        :next 2 3 -1)
+      ;; 133..138: a deferred verdict sets next log 10 over active 7 (next 11) and commits checkpoint 5 (rc ignored),
+      ;; completing and latching; a read-only verdict over active 0 uses log 1 (next 2); a required-writable handle
+      ;; that is not writable is DURABILITY_UNAVAILABLE; a writable fenced open runs the fence (whose failure passes
+      ;; through) while an unwritable reply skips it.
+      ((e-flow 0 0) 2 2 1 3 0 21 3 1 10 3 2 7 3 3 11 2 77 1 3 0 26 3 1 5 3 2 0 3 3 0 2 0 0 4 0 -1
+        2 0 -1
+        :next 1 64 0 2 0 1 3 1 0 3 2 1 3 3 2)
+      ((e-flow 8 0) 2 0 1 2 0 1 2 0 -8)
+      ((e-flow 4 0) 2 2 1 2 0 1 3 0 26 3 3 1 2 0 1 3 0 27 2 0 0
+        :next 2 2 1 2 0 1 2 0 1 2 -20 -20
+        :next 1 67 0 2 2 1 2 0 1 3 3 0 2 0 0)
+      ;; 139..147: an eager verdict rotates sequence 42 (0 rejects, failure passes through); a publish without obsolete
+      ;; names commits; obsolete names (or more to reclaim) delete and notify has more or any failed deletion (whose
+      ;; failure passes through); any of 2 or a negative obsolete count rejects; a publish failure passes through.
+      ((eager 0) 3 0 22 3 1 42)
+      ((e-flow 0 0) 1 77 0 2 1 -1)
+      ((eager 0) 2 -6 -6)
+      ((publishing 0) 3 0 23 1 66 0 2 0 1 3 0 26 3 2 0
+        :next 1 66 2 2 0 1 3 0 24 1 78 1 2 0 1 3 0 25 3 1 1 2 0 1 3 0 26 3 2 1)
+      ((publishing 1) 2 0 1 3 0 24 2 0 1 3 0 25 3 1 1 2 -16 -16)
+      ((publishing 0) 1 66 2 2 0 1 1 78 2 2 0 -1
+        :next 1 66 -1 2 0 -1
+        :next 2 -2 -2)
+      ;; 148..157: tampered open-end state rejects: progress at the outstanding rotation, mode at the outstanding parse,
+      ;; an eager verdict at the outstanding state, has more at the outstanding commit, suspects or a 2^60 - 1 max log
+      ;; at the outstanding defer verdict, and positive deferred-send or notice results; a max log of 0 asks for next
+      ;; log 2 and a max checkpoint of 0 commits checkpoint 1.
+      ((eager 0) 1 89 0 2 0 -1)
+      ((end-parse) 1 65 3 2 1 -1)
+      ((e-flow 0 0) 2 2 1 1 79 2 2 0 -1
+        :next 2 2 1 2 0 1 1 88 2 2 0 -1)
+      ((e-defer 0 0) 1 26 1 2 1 -1
+        :next 1 3 1152921504606846975 2 1 -1)
+      ((e-defer 4 0) 2 1 1 2 3 -1)
+      ((publishing 0) 1 66 2 2 0 1 2 0 1 2 5 -1)
+      ((e-parse 0 0) 2 1 1 3 0 16 3 1 2
+        :next 2 1 1 2 0 1 2 0 1 1 6 1000 1 72 8 2 1 1 2 0 1 2 0 1 3 0 26 3 1 1)
+      ;; 158..159: a deferred open commits the scan's has more; a tampered progress at the outstanding publish rejects.
+      ((e-flow 0 1) 2 2 1 2 0 1 3 0 26 3 2 1)
+      ((publishing 0) 1 89 2 2 0 -1))))

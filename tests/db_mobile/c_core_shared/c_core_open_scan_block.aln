@@ -1,0 +1,41 @@
+;;; tests/db_mobile/c_core_shared/c_core_open_scan_block.aln -- Slot layout of the open scan driver's block, its
+;;; generator, and access to its plan and its outcome table.
+
+(module c_core_shared.c_core_open_scan_block
+  (import c_core_shared.walk_block :only (slot sfx put put4 zero-slots))
+  (export block-slots rnd pl sealed tab-slot entry)
+
+  ;; Slot layout of the one i64 block m: ws[0..96) at 0, rq[0..4) at 96, plan {flags, definitions length, active log,
+  ;; checkpoint seed} at 100, per-op table fill counts at 104 (28 ops), oracle out {requests, -, max log, max checkpoint,
+  ;; has more, final has more} at 136, walker request count at 144, rng at 145, stats at 148..168, oracle per-op replay
+  ;; cursors at 168 (28), the oracle's last outcome at 196 (12), its inspect header snapshot at 208 (12),
+  ;; open_flow_plan vals at 220 and out at 224, oracle batch bytes at 226, oracle fitted sizes at 228 (32), its open-end
+  ;; table snapshot at 260 (12), the outcome table at 280 (28 ops x 192 entries x 12 slots {st, v0..v10}), the walker
+  ;; trace at 64792, and the oracle trace at 68888 (1024 requests of 4 slots each).
+  (def block-slots () -> i64 72984)
+
+  ;; Deterministic xorshift32 step over the rng slot (145); returns the next state in 1..2^32-1.
+  (def rnd ((m int)) -> i64 !ffi
+    (let* ((x (sfx m 145))
+           (x1 (fxand (fxxor x (fxshl x 13)) 4294967295))
+           (x2 (fxxor x1 (fxshr x1 17)))
+           (x3 (fxand (fxxor x2 (fxshl x2 5)) 4294967295)))
+      (put m 145 x3)
+      x3))
+
+  ;; Plan slot i (flags, definitions length, active log, checkpoint seed).
+  (def pl ((m int) (i i64)) -> int !ffi
+    (slot m (fx+ 100 i)))
+
+  ;; 1 iff the plan is sealed.
+  (def sealed ((m int)) -> i64 !ffi
+    (fxand (sfx m 100) 1))
+
+  ;; Table entry slot of the c-th request of op.
+  (def tab-slot ((op i64) (c i64)) -> i64
+    (fx+ 280 (fx* 12 (fx+ (fx* op 192) c))))
+
+  ;; Write table entry {st, v0, v1} at slot e (value slots v2.. zeroed) and return e.
+  (def entry ((m int) (e i64) (st int) (v0 int) (v1 int)) -> i64 !ffi
+    (zero-slots m (fx+ e 4) (fx+ e 12))
+    (put4 m e st v0 v1 0)))

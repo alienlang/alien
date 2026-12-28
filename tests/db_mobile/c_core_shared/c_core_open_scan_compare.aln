@@ -1,0 +1,93 @@
+;;; tests/db_mobile/c_core_shared/c_core_open_scan_compare.aln -- Draws random plans, drives adm_s_open_scan_walk on
+;;; them and compares it with the legacy oracle.
+
+(module c_core_shared.c_core_open_scan_compare
+  (import c_core_shared.walk_block :only (Walk slot sfx put put4 zero-slots copy-slots drive same-trace look
+          tally-run))
+  (import c_core_shared.c_core_open_scan_block :only (rnd pl sealed))
+  (import c_core_shared.c_core_open_scan_draws :only (draw))
+  (import c_core_shared.c_core_open_scan_oracle :only (ref-run))
+  (export diff-loop)
+
+  (extern-c c-walk "adm_s_open_scan_walk" ((ws c-ptr) (rc i64) (rq c-ptr)) -> i64)
+
+  ;; Adapt the C entry point to the shared block driver without moving this suite's slots or seed.
+  (def- step ((ws int) (rc int) (rq int)) -> int !ffi (c-walk ws rc rq))
+
+  ;; Apply table entry e for op to the walker caller results like the adm_core.c open_phase_run executor (file count
+  ;; ws[5], body length ws[6], header ws[20..29), size ws[7], sequence ws[8], bytes ws[9], verdict ws[10], any
+  ;; non-inline ws[11], obsolete set size ws[66], open-end table ws[67..77), flow sequence ws[77], any failed deletion
+  ;; ws[78]) and return its status (-99 when the flow plan inputs differ from the parsed reply).
+  (def- apply-entry ((m int) (e i64) (op i64)) -> int !ffi
+    (let ((st (slot m e))
+          (v0 (slot m (fx+ e 1))))
+      (case op
+        ((2 18) (put m 6 (if (= st 0) v0 0)))
+        (3 (copy-slots m 20 (fx+ e 1) 9))
+        (8 (copy-slots m 8 (fx+ e 1) 2))
+        (9 (if (= st 0) (put m 9 v0) 0))
+        (19 (copy-slots m 67 (fx+ e 1) 12) (zero-slots m 77 79))
+        (else
+         (let ((dst (look (vec 5 -1 -1 -1 -1 -1 -1 7 -1 -1 10 -1 -1 -1 11 -1 -1 -1 -1 -1 77 -1 -1 66 78)
+                          op -1)))
+           (if (fx>= dst 0) (put m dst v0) 0))))
+      (if (and (fx= op 20) (not (flow-ok m))) -99 st)))
+
+  ;; 1 iff the walker's flow plan inputs ws[80..88) equal {0, writable, degraded, fence, slot, manifest bytes, handle
+  ;; writable, deferred} of the parsed open-end table.
+  (def- flow-ok ((m int)) -> bool !ffi
+    (and (= (slot m 80) 0) (= (slot m 81) (slot m 67)) (= (slot m 82) (slot m 68)) (= (slot m 83) (slot m 76))
+         (= (slot m 84) (slot m 69)) (= (slot m 85) (slot m 71)) (= (slot m 86) (fxand (fxshr (sfx m 100) 2) 1))
+         (= (slot m 87) (if (= (slot m 65) 1) 1 0))))
+
+  ;; Draw one plan (flags: sealed, definitions, writable, writable required; definitions length; active log 0..50;
+  ;; checkpoint seed) into the plan slots and walker inputs ws[1..5) and ws[64], resetting the loop and fill counts.
+  (def- gen-plan ((m int)) -> i64 !ffi
+    (let* ((fl (fxor (fxor (fxmod (rnd m) 2) (if (fx< (fxmod (rnd m) 10) 3) 2 0))
+                     (fxor (if (fx< (fxmod (rnd m) 10) 8) 4 0) (if (fx< (fxmod (rnd m) 10) 3) 8 0))))
+           (dl (cond ((fx= (fxand fl 2) 0) 0) ((fx= (fxmod (rnd m) 40) 0) 16777197) (t (fx+ 1 (fxmod (rnd m) 1000)))))
+           (al (fxmod (rnd m) 51))
+           (ck (fxmod (rnd m) 20)))
+      (zero-slots m 0 145)
+      (put4 m 100 fl dl al ck) (copy-slots m 1 100 4)
+      (put m 64 al)))
+
+  ;; Count one plan result class (plaintext or sealed open, CAPACITY_EXCEEDED, CORRUPT, BAD_RECORD,
+  ;; DURABILITY_UNAVAILABLE, other) and its frames, unseals, plaintext scans, loads, deferred or read-only states, eager
+  ;; rotations, fences, and other requests.
+  (def- request-class ((m int) (at i64)) -> i64 !ffi
+    (case (sfx m at)
+      (9 156) (10 157) (11 155) (14 158) (22 161) (27 162)
+      (21 (if (= (slot m (fx+ at 1)) 0) 160 159)) (else 163)))
+
+  ;; Select the result counter, with separate plaintext and sealed successes.
+  (def- result-class ((m int) (rc int)) -> i64 !ffi
+    (fx+ 148 (case rc (0 (sealed m)) (-11 2) (-6 3) (-2 4) (-8 5) (else 6))))
+
+  ;; 1 iff walker result rb matches oracle result ra: request count, trace (including every open-end commit), and on
+  ;; success the max log sequence, max checkpoint id, and has-more verdicts.
+  (def- same-p ((w Walk) (m int) (ra int) (rb int)) -> bool !ffi
+    (and (= ra rb) (same-trace w m (sfx m 136))
+         (or (not (= ra 0))
+             (and (= (slot m 3) (slot m 138)) (= (slot m 4) (slot m 139)) (= (slot m 28) (slot m 140))
+                  (= (slot m 88) (slot m 141))))))
+
+  ;; Run one randomized plan through the walker and the legacy oracle; prints a diagnostic and returns 1 on mismatch.
+  (def- diff-one ((w Walk) (m int) (it i64)) -> i64 (!io !ffi)
+    (gen-plan m)
+    (let* ((kb (drive w step m 0 draw apply-entry))
+           (rb (if (= (slot m 0) -1) kb -97))
+           (ra (ref-run m)))
+      (if (same-p w m ra rb)
+        (progn (tally-run w m (result-class m ra) (sfx m 136) request-class) 0)
+        (progn
+          (print (cat "[FAIL] core_s open scan it=" (str it) " flags=" (str (pl m 0)) " ref=" (str ra) "/"
+                      (str (sfx m 136)) " walk=" (str rb) "/" (str (sfx m 144))))
+          1))))
+
+  ;; Run plans it..count; returns 0 or 1 at the first mismatch.
+  (def diff-loop ((w Walk) (m int) (it i64) (count i64)) -> i64 (!io !ffi)
+    (cond
+      ((fx>= it count) 0)
+      ((fx= (diff-one w m it) 0) (diff-loop w m (fx+ it 1) count))
+      (t 1))))

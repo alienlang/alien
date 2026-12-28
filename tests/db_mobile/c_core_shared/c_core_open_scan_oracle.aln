@@ -1,0 +1,81 @@
+;;; tests/db_mobile/c_core_shared/c_core_open_scan_oracle.aln -- Legacy oracle of the open phase: definitions, loads
+;;; and the inspect rounds.
+
+(module c_core_shared.c_core_open_scan_oracle
+  (import c_core_shared.walk_block :only (slot sfx put put4 sp zero-slots copy-slots))
+  (import c_core_shared.c_core_open_scan_block :only (pl sealed))
+  (import c_core_shared.c_core_open_scan_replay :only (ref-env ev hd oracle-chain ref-list ref-batch))
+  (import c_core_shared.c_core_open_scan_end :only (ref-end))
+  (export ref-run)
+
+  (extern-c c-flow "adm_s_open_flow_plan" ((mode i64) (b c-ptr) (bl i64) (vals c-ptr) (out c-ptr)) -> i64)
+
+  ;; Legacy OP-OPEN-DEFS (above 16 MiB - 20 bytes, or a failed message, is CAPACITY_EXCEEDED) and its send.
+  (def- ref-defs ((m int)) -> int !ffi
+    (let ((dl (pl m 1)))
+      (cond
+        ((fx= (fxand (sfx m 100) 2) 0) 0)
+        ((> dl 16777196) -11)
+        ((< (ref-env m 1 (+ dl 20) 2 0) 0) -11)
+        (t (ref-env m 2 (+ dl 16) (sealed m) 0)))))
+
+  ;; Legacy OP-LOAD loop from file i of rn (final on the last) tracking the any non-inline flag an, then the OP-LOAD
+  ;; finalize when the last load went non-inline.
+  (def- ref-loads ((m int) (i i64) (rn int) (an int)) -> int !ffi
+    (if (>= i rn)
+      (if (= an 0) 0 (ref-env m 15 0 0 0))
+      (let ((st (ref-env m 14 i (if (= (fx+ i 1) rn) 1 0) 0)))
+        (if (not (= st 0)) st (ref-loads m (fx+ i 1) rn (ev m 0))))))
+
+  ;; Legacy suspect round: the real adm_s_open_flow_plan mode 2 limits (CORRUPT on rejection), the suspect name copy
+  ;; (BAD_RECORD), the batch, then the next round below the new limit.
+  (def- ref-plan ((m int) (rd i64) (mr int) (ps int) (fc int)) -> int !ffi
+    (let ((sc (hd m 6)))
+      (put4 m 220 rd mr sc ps)
+      (oracle-chain ((flow (c-flow 2 0 0 (sp m 220) (sp m 224)) (< flow 0) -6)
+                     (mr2 (slot m 224) nil 0)
+                     (cr (ref-env m 6 (slot m 225) (hd m 7) 0) (< cr 0) -2)
+                     (bs (ref-batch m (sfx m 225) fc) (not (= bs 0)) bs))
+        (ref-rounds m (fx+ rd 1) mr2 sc fc))))
+
+  ;; Legacy required names (realloc CAPACITY_EXCEEDED, copy failure BAD_RECORD), then the tail (no suspects: has more
+  ;; to slot 140) and open-end, or the suspect round.
+  (def- ref-reqs ((m int) (rd i64) (mr int) (ps int) (fc int)) -> int !ffi
+    (let* ((rn (hd m 4))
+           (rr (if (> rn 0) (ref-env m 5 rn (hd m 5) 0) 0)))
+      (cond
+        ((= rr -11) -11)
+        ((< rr 0) -2)
+        ((not (= (hd m 6) 0)) (ref-plan m rd mr ps fc))
+        (t (put m 140 (hd m 8))
+           (oracle-chain ((ds (ref-defs m) (not (= ds 0)) ds)
+                          (ls (ref-loads m 0 rn 0) (not (= ls 0)) ls))
+             (ref-end m))))))
+
+  ;; Legacy inspect round rd below limit mr (previous suspect count ps): parse (BAD_RECORD on 0), round 0 obsolete names,
+  ;; max log and checkpoint raises (slots 138..139), -2 CAPACITY_EXCEEDED, then the required names; the loop ends
+  ;; CORRUPT.
+  (def- ref-rounds ((m int) (rd i64) (mr int) (ps int) (fc int)) -> int !ffi
+    (if (>= rd mr) -6
+      (oracle-chain ((ir (ref-env m 3 (if (fx= rd 0) 0 1) 0 0) (progn (copy-slots m 208 196 12) (= ir 0)) -2))
+        (let ((so (if (and (fx= rd 0) (> (hd m 2) 0)) (ref-env m 4 (hd m 2) (hd m 3) 0) 0)))
+          (raise-max m 138 (hd m 0)) (raise-max m 139 (hd m 1))
+          (cond ((not (= so 0)) so) ((= ir -2) -11) (t (ref-reqs m rd mr ps fc)))))))
+
+  ;; The inspected log or checkpoint can only raise its previous maximum.
+  (def- raise-max ((m int) (i i64) (v int)) -> i64 !ffi (if (> v (slot m i)) (put m i v) 0))
+
+  ;; Independent legacy oracle: replay the walker's drawn outcome table through the retired adm_core.c open phase (list
+  ;; growth, directory message and send, inspect rounds, tail, open-end) for the current plan; leaves the request count
+  ;; and trace, max log (138), max checkpoint (139), and has more (140), and returns the open status.
+  (def ref-run ((m int)) -> int !ffi
+    (zero-slots m 136 144)
+    (zero-slots m 168 280)
+    (put m 138 (pl m 2))
+    (put m 139 (pl m 3))
+    (oracle-chain ((st (ref-list m 32) (not (= st 0)) st)
+                   (fc (ev m 0) nil 0)
+                   (size (+ 44 (* 68 fc)) (> size 16777216) -11)
+                   (pre (ref-env m 1 size 0 fc) (< pre 17) -11)
+                   (s2 (ref-env m 2 pre 0 0) (not (= s2 0)) s2))
+      (ref-rounds m 0 17 4294967295 fc))))

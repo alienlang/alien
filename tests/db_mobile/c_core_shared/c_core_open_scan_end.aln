@@ -1,0 +1,64 @@
+;;; tests/db_mobile/c_core_shared/c_core_open_scan_end.aln -- Open-end stage of the legacy oracle: nonce, send,
+;;; verdict, rotation and commit.
+
+(module c_core_shared.c_core_open_scan_end
+  (import c_core_shared.walk_block :only (slot sfx put copy-slots))
+  (import c_core_shared.c_core_open_scan_block :only (pl))
+  (import c_core_shared.c_core_open_scan_replay :only (ref-env ev oracle-chain))
+  (export ref-end)
+
+  ;; Oracle open-end table value i (writable, degraded, slot, manifest o, n, name o, n, log header o, n, fence).
+  (def- ee ((m int) (i i64)) -> int !ffi
+    (slot m (fx+ 261 i)))
+
+  ;; Legacy non-deferred OP-OPEN-END: the nonce when writable, then the send with it.
+  (def- ref-nonce-send ((m int) (ns int)) -> int !ffi
+    (let ((s (if (fx= (fxand (sfx m 100) 4) 0) 0 (ref-env m 17 0 0 0))))
+      (if (not (= s 0)) s (ref-env m 18 ns 0 0))))
+
+  ;; Legacy commit: next checkpoint (max + 1, else 1), final has more (slot 141), writable (handle and reply); a required
+  ;; writable open that is not writable is DURABILITY_UNAVAILABLE; a writable fenced open runs the fence checkpoint.
+  (def- ref-commit ((m int)) -> int !ffi
+    (let* ((mc (slot m 139))
+           (wr (if (and (fx= (fxand (fxshr (sfx m 100) 2) 1) 1) (not (= (ee m 0) 0))) 1 0)))
+      (ref-env m 26 (if (> mc 0) (+ mc 1) 1) (slot m 141) wr)
+      (cond
+        ((and (fx= (fxand (sfx m 100) 8) 8) (fx= wr 0)) -8)
+        ((and (fx= wr 1) (= (ee m 9) 1)) (ref-env m 27 0 0 0))
+        (t 0))))
+
+  ;; Legacy eager rotation of sequence sq, OP-MANIFEST-PUBLISHED, and (obsolete names or more to reclaim) the deletion
+  ;; and its OP-MAINTAIN notice of has more or any failed deletion; leaves the final has more in slot 141.
+  (def- ref-rotate ((m int) (sq int) (hm i64)) -> int !ffi
+    (oracle-chain ((rot (ref-env m 22 sq 0 0) (not (= rot 0)) rot)
+                   (pub (ref-env m 23 0 0 0) (not (= pub 0)) pub))
+      (if (and (= (ev m 0) 0) (fx= hm 0)) (progn (put m 141 hm) 0)
+        (progn (ref-env m 24 0 0 0) (put m 141 (if (or (fx= hm 1) (= (ev m 0) 1)) 1 0))
+               (ref-env m 25 (slot m 141) 0 0)))))
+
+  ;; Legacy open-end verdict after an accepted send: parse (BAD_RECORD), flow plan over the
+  ;; name (negative passes through), then the deferred, eager rotation, or read-only branch, and the commit.
+  (def- ref-end-reply ((m int) (ns int)) -> int !ffi
+    (oracle-chain ((parsed (ref-env m 19 0 0 0) (= parsed 0) -2)
+                   (flow (progn (copy-slots m 260 196 12) (ref-env m 20 (ee m 5) (ee m 6) 0)) (< flow 0) flow))
+      (let* ((al (pl m 2))
+             (as (if (> al 0) al 1))
+             (hm (if (= (slot m 140) 1) 1 0))
+             (deferred (= flow 2)))
+        (oracle-chain ((s (if (= flow 1) (ref-rotate m (ev m 0) hm)
+                            (progn
+                              (ref-env m 21 (if deferred ns 0) as (+ (if deferred ns as) 1))
+                              (put m 141 hm)
+                              0))
+                          (not (= s 0)) s))
+          (ref-commit m)))))
+
+  ;; Legacy open_phase_end: the defer verdict for next log ns, the deferred send (BUSY falls back to the nonce send),
+  ;; else the nonce send, then the reply verdict.
+  (def ref-end ((m int)) -> int !ffi
+    (let* ((ml (slot m 138))
+           (ns (if (> ml 0) (+ ml 1) 2))
+           (cd (ref-env m 16 ns 0 0))
+           (s1 (if (= cd 0) -20 (ref-env m 18 ns 1 0)))
+           (s2 (if (= s1 -20) (ref-nonce-send m ns) s1)))
+      (if (not (= s2 0)) s2 (ref-end-reply m ns)))))

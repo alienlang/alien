@@ -1,0 +1,71 @@
+;;; tests/db_mobile/c_core_shared/c_core_open_scan_setups.aln -- Script prefixes that drive the walker to the state in
+;;; which an edge script starts.
+
+(module c_core_shared.c_core_open_scan_setups
+  (export listed directory e-parse e-parse-x e-susp e-read e-tail e-defer e-flow dir-send sized first-read
+          registered-frame end-parse eager publishing e-scan e-end)
+
+  ;; List a 3-file directory, then ask to frame it. The remaining script checks the 248-byte directory,
+  ;; sends its 100-byte frame, and gets to the round 0 parse with a 1000-byte reply body.
+  (def listed () -> (vec i64) (vec 0 0 0 2 0 1))
+  (def directory () -> (vec i64) (vec-append (listed) (vec 1 5 3 2 0 1)))
+  (def- parse-tail () -> (vec i64)
+    (vec 2 0 1 1 5 3 2 0 1 3 0 1 3 1 248 3 3 3 2 100 1 3 0 2 3 1 100
+         1 6 1000 2 0 1 3 0 3 3 1 0))
+
+  ;; Enter the parse with flags f, definitions length d, and optionally a seeded max and active log x (ws[3] and ws[64]).
+  (def e-parse ((f i64) (d i64)) -> (vec i64) (vec-append (vec 0 f d) (parse-tail)))
+  (def e-parse-x ((f i64) (d i64) (x i64)) -> (vec i64)
+    (vec-append (vec 0 f d 1 3 x 1 64 x) (parse-tail)))
+
+  ;; e-parse(f) past a header {seen log 7, checkpoint 3, 2 required names at 40, 3 suspects at 80} and the required
+  ;; copy to the outstanding suspect name copy {6, 3, 80}.
+  (def e-susp ((f i64)) -> (vec i64)
+    (vec-append (e-parse f 0) (vec 1 20 7 1 21 3 1 24 2 1 25 40 1 26 3 1 27 80 1 28 -1 2 1 1 3 0 5 2 50 1 3 0 6 3 1 3
+                                   3 2 80)))
+
+  ;; e-susp(f) sized 100, 200, 300 bytes to the outstanding batch message {1, bb, 1, 3} (bb 952 plaintext, 460 sealed),
+  ;; then to the outstanding read of suspect 0 {8, 100, 0}.
+  (def e-read ((f i64)) -> (vec i64)
+    (vec-append (e-susp f) (vec 2 90 1 3 0 7 3 1 0 1 7 100 2 0 1 1 7 200 2 0 1 1 7 300 2 0 1 3 0 1 3 2 1 3 3 3 2 31 1
+                                3 0 8 3 1 100 3 2 0)))
+
+  ;; e-parse(f d) past a header with 2 required names at 40 and no suspects (has more 1) to the first OP-LOAD (or the
+  ;; definitions message with flag bit 1).
+  (def e-tail ((f i64) (d i64)) -> (vec i64)
+    (vec-append (e-parse f d) (vec 1 20 9 1 21 4 1 24 2 1 25 40 1 28 1 2 1 1 3 0 5 2 50 1)))
+
+  ;; e-parse(f) with active log 7 past a final header {seen log 9, checkpoint 4, has more hm} with no names to the
+  ;; outstanding defer verdict {16, 10}.
+  (def e-defer ((f i64) (hm i64)) -> (vec i64)
+    (vec-append (e-parse f 0) (vec 1 64 7 1 20 9 1 21 4 1 28 hm 2 1 1 3 0 16 3 1 10)))
+
+  ;; e-defer(f hm) for a handle that is not writable (no nonce) or writable (deferred send), sent with a 1000-byte body
+  ;; and parsed {writable, slot 1, manifest 65536, name 8 + 10, fence} to the outstanding flow plan {20, 8, 10}.
+  (def e-flow ((f i64) (hm i64)) -> (vec i64)
+    (vec-append (e-defer f hm) (vec 2 (if (fx= (fxand f 4) 0) 0 1) 1 1 6 1000 2 0 1 1 67 1 1 69 1 1 71 65536 1 72 8
+                                    1 73 10 1 76 1 2 1 1 3 0 20 3 1 8 3 2 10)))
+
+  ;; Advance the setup to the indicated outstanding request, without folding any row's assertions.
+  ;; Sizing copies three names of 100, 200 and 300 bytes; first-read supplies sequence 5 and 100 bytes.
+  ;; The registration prefix is for a plaintext frame ending at 145. Eager rotation uses sequence 42.
+  (def dir-send () -> (vec i64) (vec-append (directory) (vec 2 100 1)))
+  (def sized ((f i64)) -> (vec i64)
+    (vec-append (e-susp f) (vec 2 90 1 1 7 100 2 0 1 1 7 200 2 0 1 1 7 300 2 0 1)))
+  (def first-read ((f i64)) -> (vec i64) (vec-append (e-read f) (vec 1 8 5 1 9 100 2 0 1)))
+  (def registered-frame () -> (vec i64) (vec-append (first-read 0) (vec 2 145 1)))
+  (def end-parse () -> (vec i64) (vec-append (e-defer 0 0) (vec 2 0 1 1 6 1000 2 0 1)))
+  (def eager ((hm i64)) -> (vec i64) (vec-append (e-flow 0 hm) (vec 1 77 42 2 1 1)))
+  (def publishing ((hm i64)) -> (vec i64) (vec-append (eager hm) (vec 2 0 1)))
+
+  ;; Plaintext e-susp sized 16776300 (scanned), 100, and 200 bytes (batch 688) to the outstanding read {8, 16776300, 0}
+  ;; whose 16776300 bytes of sequence 9 lead to the outstanding plaintext scan {10}.
+  (def e-scan () -> (vec i64)
+    (vec-append (e-susp 0) (vec 2 90 1 1 7 16776300 2 0 1 1 7 100 2 0 1 1 7 200 2 0 1 3 1 688 2 31 1 3 1 16776300 1 8 9
+                                1 9 16776300 2 0 1 3 0 10)))
+
+  ;; Plaintext e-read framing suspects 0..2 (frames end at 145, 359, 673 in the 952-byte batch) to the outstanding
+  ;; trailer {13, 673, 3}.
+  (def e-end () -> (vec i64)
+    (vec-append (e-read 0) (vec 1 8 5 1 9 100 2 0 1 2 145 1 2 1 1 1 8 6 1 9 200 2 0 1 2 359 1 2 1 1 1 8 7 1 9 300 2 0 1
+                                2 673 1 3 0 12 3 1 2 2 1 1 3 0 13 3 1 673 3 2 3))))

@@ -1,0 +1,95 @@
+;;; tests/db_mobile/c_core_shared/c_core_open_scan_replay.aln -- Replays drawn outcomes to the legacy oracle, and the
+;;; oracle's file list and suspect batch.
+
+(module c_core_shared.c_core_open_scan_replay
+  (import c_core_shared.walk_block :only (slot sfx put put4 sp copy-slots bump))
+  (import c_core_shared.c_core_open_scan_block :only (sealed tab-slot))
+  (export ref-env ev hd oracle-chain ref-list ref-batch)
+
+  (extern-c c-flow "adm_s_open_flow_plan" ((mode i64) (b c-ptr) (bl i64) (vals c-ptr) (out c-ptr)) -> i64)
+
+  ;; Oracle request: record {op, a, b, c} in the oracle trace (first 1024), bump the request count (136) and the per-op
+  ;; replay cursor (168 + op), and return the op's next drawn outcome status with its values in slots 197..208, or -98
+  ;; (keeping the values) once the walker never drew that many requests of op.
+  (def ref-env ((m int) (op i64) (a int) (b int) (c int)) -> int !ffi
+    (let ((n (sfx m 136)))
+      (if (fx< n 1024) (put4 m (fx+ 68888 (fx* n 4)) op a b c) 0)
+      (bump m 136)
+      (let ((k (bump m (fx+ 168 op))))
+        (if (fx>= k (sfx m (fx+ 104 op))) -98
+          (let ((e (tab-slot op k))) (copy-slots m 196 e 12) (slot m e))))))
+
+  ;; Oracle value i of the last replayed outcome.
+  (def ev ((m int) (i i64)) -> int !ffi
+    (slot m (fx+ 197 i)))
+
+  ;; Oracle header value i of the current inspect round snapshot.
+  (def hd ((m int) (i i64)) -> int !ffi
+    (slot m (fx+ 209 i)))
+
+  ;; Compile sequential oracle stages, each (result producer guard failure). A producer runs once, and only a
+  ;; failing guard returns the supplied failure instead of entering the remaining stages.
+  (def- oracle-stages (rows body)
+    (if (null rows) body
+      (let* ((r (car rows)) (n (and (pairp r) (car r))))
+        (if (and (symbolp n) (not (null n)) (pairp (cdr r)) (pairp (cddr r))
+                 (pairp (cdr (cddr r))) (null (cdr (cdr (cddr r)))))
+          `(let ((,n ,(cadr r))) (if ,(car (cddr r)) ,(nth 3 r) ,(oracle-stages (cdr rows) body)))
+          (error "oracle-chain: expected (result producer failure-condition failure-value)")))))
+
+  ;; Unroll the stage checks without evaluating any later requests after a failure.
+  (defmacro oracle-chain (rows body)
+    (if (pairp rows) (oracle-stages rows body) (error "oracle-chain: expected at least one stage")))
+
+  ;; Legacy engine file listing: 32 names, then 512 << 2k while CAPACITY_EXCEEDED up to 32768; a failed table
+  ;; allocation (1) is CAPACITY_EXCEEDED.
+  (def ref-list ((m int) (cap i64)) -> int !ffi
+    (let ((st (ref-env m 0 cap 0 0)))
+      (cond
+        ((= st 1) -11)
+        ((and (= st -11) (fx< cap 32768)) (ref-list m (if (fx= cap 32) 512 (fx* cap 4))))
+        (t st))))
+
+  ;; Legacy open_inspect_suspect_batch sizing from suspect i under the real adm_s_open_flow_plan mode 1 fit (CORRUPT on
+  ;; rejection); returns the fitted count (batch bytes in slot 226, sizes at 228) or a status.
+  (def- ref-fit ((m int) (i i64) (tk i64) (bb int)) -> int !ffi
+    (if (fx>= i tk)
+      (progn (put m 226 bb) i)
+      (oracle-chain ((st (ref-env m 7 i 0 0) (not (= st 0)) st))
+        (let ((fsz (ev m 0)))
+          (put4 m 220 fsz (sealed m) i bb)
+          (let ((br (c-flow 1 0 0 (sp m 220) (sp m 224))))
+            (cond ((< br 0) -6) ((= br 0) (put m 226 bb) i)
+                  (t (put m (fx+ 228 i) fsz) (ref-fit m (fx+ i 1) tk (slot m 224)))))))))
+
+  ;; Legacy framed byte count of a read suspect: a sealed header unsealed to exactly 36 bytes (else CORRUPT), a plaintext
+  ;; log above 16 MiB - 1 KiB scanned clean (36 or 0 bytes per its header verdict, else CORRUPT), or all got bytes.
+  (def- ref-frame-n ((m int) (seq int) (got int)) -> int !ffi
+    (cond
+      ((fx= (sealed m) 1)
+       (oracle-chain ((st (ref-env m 9 seq 0 0) (not (= st 0)) st)) (if (= (ev m 0) 36) 36 -6)))
+      ((> got 16776192)
+       (cond ((= (ref-env m 10 0 0 0) 0) -6) ((= (ev m 0) 0) 0) (t 36)))
+      (t got)))
+
+  ;; Legacy per-suspect loop from j: read the fitted size, frame its bytes (CAPACITY_EXCEEDED on failure), and register
+  ;; the name (CAPACITY_EXCEEDED); returns the next frame position or a status.
+  (def- ref-frames ((m int) (j i64) (ft int) (pos int)) -> int !ffi
+    (if (>= j ft)
+      pos
+      (oracle-chain ((st (ref-env m 8 (slot m (fx+ 228 j)) j 0) (not (= st 0)) st)
+                     (seq (ev m 0) nil 0)
+                     (n (ref-frame-n m seq (ev m 1)) (< n 0) n)
+                     (p2 (ref-env m 11 pos seq n) (< p2 0) -11))
+        (if (= (ref-env m 12 j 0 0) 0) -11 (ref-frames m (fx+ j 1) ft p2)))))
+
+  ;; Legacy suspect batch of the first tk suspects: sizing, the batch header (CAPACITY_EXCEEDED on failure), frames, the
+  ;; trailer for fc listed files (below 17 bytes CAPACITY_EXCEEDED), and the send (sensitive when sealed).
+  (def ref-batch ((m int) (tk i64) (fc int)) -> int !ffi
+    (oracle-chain ((ft (ref-fit m 0 tk 256) (< ft 0) ft)
+                   (bytes (slot m 226) nil 0)
+                   (bb (if (> bytes 16777216) 16777216 bytes) nil 0)
+                   (pos (ref-env m 1 bb 1 ft) (< pos 0) -11)
+                   (p2 (ref-frames m 0 ft pos) (< p2 0) p2)
+                   (pre (ref-env m 13 p2 fc 0) (< pre 17) -11))
+      (ref-env m 2 pre (sealed m) 0))))
