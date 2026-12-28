@@ -702,6 +702,113 @@
     (assert-err (nb/dw-nimble-to-dw-col-chunk forged-st) "forged trivial meta >16MiB str rejected")
     t))
 
+;; Bit w of value i, read from packed bytes bs one bit at a time: the definition of the LSB-first bit-packed layout.
+(def- bp-ref ((bs str) (i i64) (w i64) (b i64) (acc i64)) -> i64
+  (if (fx>= b w)
+    acc
+    (let ((p (fx+ (fx* i w) b)))
+      (bp-ref bs i w (fx+ b 1) (fxor acc (fxshl (fxand (fxshr (byte bs (fxshr p 3)) (fxand p 7)) 1) b))))))
+
+;; Do all n values of width w in vs match the packed bytes bs?
+(def- bp-vals-ok ((vs i64-vec) (bs str) (i i64) (w i64)) -> bool
+  (or (fx>= i (i64-vec-len vs)) (and (fx= (i64-vec-ref vs i) (bp-ref bs i w 0 0)) (bp-vals-ok vs bs (fx+ i 1) w))))
+
+;; Pseudo-random w-bit values.
+(def- mk-bits ((st i64) (i i64) (w i64) (dst !i64-vec)) -> i64-vec
+  (if (fx>= i (i64-vec-len dst))
+    dst
+    (let ((a (lcg st))) (mk-bits a (fx+ i 1) w (i64-vec-set dst i (fxand (fxxor a (fxshl a 7)) (fx- (fxshl 1 w) 1)))))))
+
+;; Encode and decode n values at every width 1..32 for n up to 40, against the bit-by-bit definition. The packed bytes are
+;; also decoded from the middle of a longer string, whose neighbours must not leak in.
+(def- test-bitpack-widths ((w i64) (n i64)) -> bool
+  (cond
+    ((fx> w 32) t)
+    ((fx> n 40) (test-bitpack-widths (fx+ w 1) 0))
+    (t
+     (let* ((vs (mk-bits (fx+ (fx* w 41) (fx+ n 1)) 0 w (i64-vec-make n 0))) (tag (cat "bitpack w=" (str w) " n=" (str n)))
+            (bs (unwrap-ok (nb/dw-nimble-bitpack-encode vs w) tag)) (ones (bytes-u64 -1)) (e (fx+ 8 (len bs))))
+       (assert-true (and (fx= (len bs) (fxshr (fx+ (fx* n w) 7) 3)) (bp-vals-ok vs bs 0 w)) (cat tag " encode"))
+       (assert-true (i64-vec-eq vs (unwrap-ok (nb/dw-nimble-bitpack-decode bs 0 (len bs) n w) tag)) (cat tag " decode"))
+       (assert-true (i64-vec-eq vs (unwrap-ok (nb/dw-nimble-bitpack-decode (cat ones bs ones) 8 e n w) tag))
+         (cat tag " decode slice"))
+       (test-bitpack-widths w (fx+ n 1))))))
+
+;; Payload of dtype k with n elements from a small set of values that includes NaNs, signed zeros and range limits.
+(def- mk-low-card ((k i64) (n i64) (bm (? i64-vec))) -> nb/NimbleStreamData
+  (case k
+    (0 (nb/NsI32 (low-i32 0 (i32-vec-make n 0)) bm))
+    (1 (nb/NsI64 (low-i64 0 (i64-vec-make n 0)) bm))
+    (2 (nb/NsF32 (low-f32 0 (f32-vec-make n 0.0)) bm))
+    (3 (nb/NsF64 (low-f64 0 (f64-vec-make n 0.0)) bm))
+    (else (nb/NsStr (mk-str-sample 0 n (pvec-empty)) bm))))
+
+;; Fill helpers of mk-low-card. The index pattern repeats values both next to each other and further apart.
+(def- low-ix ((i i64)) -> i64 (fxmod (fx/ (fx* i i) 3) 5))
+(def- low-i32 ((i i64) (d !i32-vec)) -> i32-vec
+  (if (fx>= i (i32-vec-len d)) d (low-i32 (fx+ i 1) (i32-vec-set d i (case (low-ix i) (0 0) (1 -1) (2 2147483647) (3 -2147483648) (else 7))))))
+(def- low-i64 ((i i64) (d !i64-vec)) -> i64-vec
+  (if (fx>= i (i64-vec-len d)) d
+    (low-i64 (fx+ i 1) (i64-vec-set d i (case (low-ix i) (0 0) (1 -1) (2 1152921504606846975) (3 -1152921504606846976) (else 7))))))
+(def- low-flt ((i i64)) -> f64 (case (low-ix i) (0 0.0) (1 -0.0) (2 (f64/ 0.0 0.0)) (3 (f64/ -1.0 0.0)) (else 0.5)))
+(def- low-f32 ((i i64) (d !f32-vec)) -> f32-vec (if (fx>= i (f32-vec-len d)) d (low-f32 (fx+ i 1) (f32-vec-set d i (low-flt i)))))
+(def- low-f64 ((i i64) (d !f64-vec)) -> f64-vec (if (fx>= i (f64-vec-len d)) d (low-f64 (fx+ i 1) (f64-vec-set d i (low-flt i)))))
+
+;; Validity bitmap over n rows with every third row NULL.
+(def- mk-third-null ((i i64) (n i64) (bm !i64-vec)) -> i64-vec
+  (if (fx>= i n) bm (mk-third-null (fx+ i 1) n (c/dw-valid-set bm i (not (fx= (fxmod i 3) 0))))))
+
+;; Round-trip RLE and dictionary streams around the sizes where an encoder or a bitmap loop changes path: a few elements
+;; (scanned dictionary) and multiples of 56 rows (whole bitmap words).
+(def- test-path-boundaries ((k i64) (ns (list i64))) -> bool
+  (cond
+    ((fx> k 4) t)
+    ((null ns) (test-path-boundaries (fx+ k 1) (list 1 2 3 7 8 9 10 55 56 57 63 64 65 111 112 113 700)))
+    (t
+     (let* ((n (car ns)) (tag (cat "k=" (str k) " n=" (str n))) (bm (mk-third-null 0 n (i64-vec-make (c/dw-valid-words n) 0))))
+       (check-single-rt n (mk-low-card k n nil) (nb/EncDict) (nb/CompNone) (cat "dict " tag))
+       (check-single-rt n (mk-low-card k n bm) (nb/EncDict) (nb/CompZstd) (cat "dict null " tag))
+       (check-single-rt n (mk-low-card k n bm) (nb/EncRle) (nb/CompNone) (cat "rle null " tag))
+       (test-path-boundaries k (cdr ns))))))
+
+;; The bytes of the only stream of a stripe, after the header and one directory entry.
+(def- stripe-body ((buf u8-vec)) -> str (bytes-from-tvec buf 56 (fx- (u8-vec-len buf) 56)))
+
+;; Pin the wire bytes of a dictionary, an RLE and a bitmap, which a symmetric encoder and decoder bug would not reveal.
+(def- test-wire-pins () -> bool
+  (let* ((v (nb/NsI32 (i32-vec-from-list (list 5 5 -1 5)) nil)) (w (nb/NsBool (u8-vec-from-list (list 1 1 0)) (i64-vec-from-list (list 5)))))
+    (assert-true (equal (stripe-body (check-single-rt 4 v (nb/EncDict) (nb/CompNone) "pin dict"))
+                   (cat (bytes-u32 2) (bytes-u32 5) (bytes-u32 4294967295) (bytes-byte 1) (bytes-byte 4))) "dict wire bytes")
+    (assert-true (equal (stripe-body (check-single-rt 4 v (nb/EncRle) (nb/CompNone) "pin rle"))
+                   (cat (bytes-u32 3) (bytes-u32 2) (bytes-u32 5) (bytes-u32 1) (bytes-u32 4294967295) (bytes-u32 1) (bytes-u32 5))) "rle wire bytes")
+    (assert-true (equal (stripe-body (check-single-rt 3 w (nb/EncTrivial) (nb/CompNone) "pin bitmap")) (bytes-u32 65797)) "bitmap wire bytes")))
+
+;; Bits after the last row in the last bitmap byte never pass the codec: the encoder clears those of the caller's bitmap,
+;; and the decoder those of the stream. The last byte is the first one of the bitmap or follows a whole 7-byte word.
+(def- test-bitmap-padding ((n i64)) -> bool
+  (let* ((k (fxshr (fx- n 1) 3)) (r (fx- n (fxshl k 3))) (nw (c/dw-valid-words n)) (tag (cat "bitmap padding n=" (str n)))
+         ((bm !i64-vec) (i64-vec-make nw 72057594037927935)) (want (fx- (fxshl 1 r) 1))
+         (spec (nb/make-nimblestreamspec 0 (nb/RoleFlat) (nb/EncTrivial) (nb/CompNone) (nb/NsBool (u8-vec-make n 1) bm)))
+         (buf (unwrap-ok (nb/dw-nimble-encode-stripe n (pvec-push (pvec-empty) spec)) tag)))
+    (assert-true (fx= (byte (stripe-body buf) k) want) (cat tag " encode"))
+    (match (nb/nimblestream-payload (pvec-ref (nb/nimblestripe-streams (unwrap-ok (nb/dw-nimble-decode-stripe (buf-set-byte buf (fx+ 56 k) 255)) tag)) 0))
+      ((nb/NsBool _ got) (assert-true (equal got (c/dw-valid-make-all n)) (cat tag " decode")))
+      (_ (error tag)))))
+
+;; Decode a stream of the i64 values xs, relabelled as i32: exactly the values of 32 signed bits are accepted.
+(def- decodes-as-i32 ((xs (list i64)) (enc nb/NimbleEncoding)) -> bool
+  (let* ((v (i64-vec-from-list xs)) (n (i64-vec-len v))
+         (spec (nb/make-nimblestreamspec 0 (nb/RoleFlat) enc (nb/CompNone) (nb/NsI64 v nil))))
+    (res/ok-p (nb/dw-nimble-decode-stripe (buf-set-byte (unwrap-ok (nb/dw-nimble-encode-stripe n (pvec-push (pvec-empty) spec)) "as i32") 24 0)))))
+
+(def- test-i32-range () -> bool
+  (assert-true
+    (and (decodes-as-i32 (list 0 2147483647) (nb/EncBitPack 32)) (not (decodes-as-i32 (list 0 2147483648) (nb/EncBitPack 32)))
+         (not (decodes-as-i32 (list 4294967295) (nb/EncBitPack 32))) (decodes-as-i32 (list 2147483647 -2147483648) (nb/EncDelta))
+         (not (decodes-as-i32 (list 1 -2147483649) (nb/EncDelta))) (not (decodes-as-i32 (list 2147483648) (nb/EncDelta)))
+         (not (decodes-as-i32 (list 288230376151711743) (nb/EncDelta))) (not (decodes-as-i32 (list -288230376151711743) (nb/EncDelta))))
+    "i32 range"))
+
 ;; Entry point returning pass marker when all round-trip, projection, jagged, and 500 fuzz tests pass.
 (def main () -> str
   (test-all-encodings)
@@ -713,6 +820,13 @@
   (test-string-memory-guards)
   (test-malformed-str-view-offsets)
   (test-bigint-and-forged-meta-guards)
+  (test-bitpack-widths 1 0)
+  (test-path-boundaries 0 nil)
+  (test-wire-pins)
+  (test-bitmap-padding 3)
+  (test-bitmap-padding 57)
+  (test-bitmap-padding 63)
+  (test-i32-range)
   (let* ((b-rle (check-single-rt 60 (nb/NsI64 (mk-rle-i64 0 60 (i64-vec-make 60 0)) nil) (nb/EncRle) (nb/CompNone) "corp-rle"))
          (b-dict (check-single-rt 60 (nb/NsStr (mk-str-sample 0 60 (pvec-empty)) nil) (nb/EncDict) (nb/CompNone) "corp-dict"))
          (b-bp (check-single-rt 60 (nb/NsI64 (mk-bp-i64 0 60 255 (i64-vec-make 60 0)) nil) (nb/EncBitPack 8) (nb/CompNone) "corp-bp"))

@@ -11,77 +11,127 @@
   (import common_util :as _cu)
   (import dw.schema :as s)
   (import dw.column :as c)
-  (import dw.ref_eval :as re)
 
   ;; True iff d is a safe single-byte ASCII CSV delimiter (1..127, excluding LF=10, CR=13, and quote=34).
   (def- valid-delim-p ((d i64)) -> bool
     (and (fx>= d 1) (fx<= d 127) (not (fx= d 10)) (not (fx= d 13)) (not (fx= d 34))))
 
-  ;; Parse quoted RFC-4180 CSV field starting right after opening '"' while enforcing max-cell byte budget.
-  (def- parse-quoted-field ((st str) (i i64) (n i64) (acc (list str)) (tot i64) (max-cell i64))
-                           -> (res/Result (pair str i64) s/DwErr)
-    (cond
-      ((fx>= i n) (res/Err (s/DwErrCorrupt "unterminated quoted CSV field")))
-      ((fx= (byte st i) 34)
-       (if (and (fx< (fx+ i 1) n) (fx= (byte st (fx+ i 1)) 34))
-         (if (fx> (fx+ tot 1) max-cell)
-           (res/Err (s/DwErrValueTooLarge "CSV quoted cell exceeds DW-MAX-CELL-BYTES"))
-           (parse-quoted-field st (fx+ i 2) n (cons "\"" acc) (fx+ tot 1) max-cell))
-         (res/Ok (cons (bytes-concat (reverse acc)) (fx+ i 1)))))
-      (t
-       (let ((q (bytes-find-byte st i 34)))
-         (cond
-           ((fx< q 0) (res/Err (s/DwErrCorrupt "unterminated quoted CSV field")))
-           ((fx> (fx+ tot (fx- q i)) max-cell)
-            (res/Err (s/DwErrValueTooLarge "CSV quoted cell exceeds DW-MAX-CELL-BYTES")))
-           (t (parse-quoted-field st q n (cons (sub st i q) acc) (fx+ tot (fx- q i)) max-cell)))))))
+  ;; The byte c in all eight lanes of a word.
+  (defmacro lanes (c) `(u64* (u64 72340172838076673) (u64 ,c)))
 
-  ;; Find end of unquoted CSV field up to delim, CR, LF, or EOF; returns -1 on stray '"' (RFC 4180).
-  (def- scan-unquoted ((st str) (i i64) (n i64) (delim i64)) -> i64
-    (if (fx>= i n)
-      n
-      (let ((b (byte st i)))
+  ;; Mark (bit 7) the lanes of word w that hold byte c. The lowest mark is exact.
+  (defmacro hits (w c) `(let ((ht--x (u64-xor ,w (lanes ,c)))) (u64-and (u64- ht--x (lanes 1)) (u64-not ht--x))))
+
+  ;; Index of the first delim, quote, LF or CR in st[i..n), or n: by words, then single bytes near n.
+  (def- scan-stop ((st str) (i i64) (n i64) (delim i64)) -> i64
+    (cond
+      ((fx<= (fx+ i 8) n)
+       (let* ((w (bytes-u64-at st i))
+              (m (u64-and (u64-or (u64-or (hits w delim) (hits w 34)) (u64-or (hits w 10) (hits w 13))) (lanes 128))))
+         (if (u64= m 0) (scan-stop st (fx+ i 8) n delim) (fx+ i (fxshr (i64-ctz m) 3)))))
+      ((fx>= i n) n)
+      (t
+       (let ((b (byte st i)))
+         (if (or (fx= b delim) (fx= b 34) (fx= b 10) (fx= b 13)) i (scan-stop st (fx+ i 1) n delim))))))
+
+  ;; A field span packs start | end << 29 | kind << 58, where kind is 0 for a plain field, 1 for a quoted one and 2 for a
+  ;; quoted one with doubled quotes. The offsets exclude the outer quotes.
+  (defmacro span-start (x) `(fxand ,x 536870911))
+  (defmacro span-end (x) `(fxand (fxshr ,x 29) 536870911))
+  (defmacro span-kind (x) `(fxshr ,x 58))
+  (defmacro mk-span (start end kind) `(fxor ,start (fxor (fxshl ,end 29) (fxshl ,kind 58))))
+
+  ;; Span of the quoted field whose content starts at st[start], scanned from st[i] with tot content bytes before it, or
+  ;; an error code (see `lex-err`).
+  (def- lex-quoted ((st str) (i i64) (n i64) (start i64) (tot i64) (kind i64) (max-cell i64)) -> i64
+    (let* ((q (if (fx< i n) (bytes-find-byte st i 34) -1))
+           (tot1 (fx+ tot (fx- q i))))
+      (cond
+        ((fx< q 0) -1)
+        ((fx> tot1 max-cell) -2)
+        ((not (and (fx< (fx+ q 1) n) (fx= (byte st (fx+ q 1)) 34))) (mk-span start q kind))
+        ((fx>= tot1 max-cell) -2)
+        (t (lex-quoted st (fx+ q 2) n start (fx+ tot1 1) 2 max-cell)))))
+
+  ;; Span of the field at st[i], or an error code (see `lex-err`).
+  (def- lex-field ((st str) (i i64) (n i64) (delim i64) (max-cell i64)) -> i64
+    (if (and (fx< i n) (fx= (byte st i) 34))
+      (lex-quoted st (fx+ i 1) n (fx+ i 1) 0 1 max-cell)
+      (let ((e (scan-stop st i n delim)))
         (cond
-          ((or (fx= b delim) (fx= b 10) (fx= b 13)) i)
-          ((fx= b 34) -1)
-          (t (scan-unquoted st (fx+ i 1) n delim))))))
+          ((and (fx< e n) (fx= (byte st e) 34)) -3)
+          ((fx> (fx- e i) max-cell) -4)
+          (t (mk-span i e 0))))))
 
-  ;; Parse fields of one CSV record from st[i..n) enforcing max-fields and max-cell bounds, returning ((pvec str) . next-off).
-  (def- parse-fields-loop ((st str) (i i64) (n i64) (delim i64) (max-fields i64) (max-cell i64) (acc (pvec str)))
-                          -> (res/Result (pair (pvec str) i64) s/DwErr)
+  ;; Index of the byte that ends the field of span x.
+  (defmacro span-next (x) `(let ((sn--x ,x)) (if (fx= (span-kind sn--x) 0) (span-end sn--x) (fx+ (span-end sn--x) 1))))
+
+  ;; Index of the record after the one that ends at st[p], where b is that byte.
+  (def- next-record ((st str) (p i64) (n i64) (b i64)) -> i64
     (cond
-      ((fx>= (pvec-len acc) max-fields)
-       (res/Err (s/DwErrCorrupt "CSV record exceeds maximum column count")))
-      ((fx>= i n) (res/Ok (cons (pvec-push acc "") n)))
-      (t
-       (let ((fres (if (fx= (byte st i) 34)
-                     (parse-quoted-field st (fx+ i 1) n nil 0 max-cell)
-                     (let ((e (scan-unquoted st i n delim)))
-                       (cond
-                         ((fx< e 0) (res/Err (s/DwErrCorrupt "unescaped quote inside unquoted CSV field")))
-                         ((fx> (fx- e i) max-cell)
-                          (res/Err (s/DwErrValueTooLarge "CSV cell exceeds DW-MAX-CELL-BYTES")))
-                         (t (res/Ok (cons (sub st i e) e))))))))
-         (match fres
-           ((res/Err e) (res/Err e))
-           ((res/Ok pr)
-            (let ((acc1 (pvec-push acc (car pr)))
-                  (p (cdr pr)))
-              (cond
-                ((fx>= p n) (res/Ok (cons acc1 n)))
-                ((fx= (byte st p) delim) (parse-fields-loop st (fx+ p 1) n delim max-fields max-cell acc1))
-                ((fx= (byte st p) 13)
-                 (res/Ok (cons acc1 (if (and (fx< (fx+ p 1) n) (fx= (byte st (fx+ p 1)) 10)) (fx+ p 2) (fx+ p 1)))))
-                ((fx= (byte st p) 10) (res/Ok (cons acc1 (fx+ p 1))))
-                (t (res/Err (s/DwErrCorrupt "unexpected character after quoted CSV field")))))))))))
+      ((fx>= p n) n)
+      ((and (fx= b 13) (fx< (fx+ p 1) n) (fx= (byte st (fx+ p 1)) 10)) (fx+ p 2))
+      (t (fx+ p 1))))
+
+  ;; Error for a negative lexer code, where count-msg is the message for a record with too few fields.
+  (def- lex-err ((code i64) (count-msg str)) -> s/DwErr
+    (case (fx- 0 code)
+      (1 (s/DwErrCorrupt "unterminated quoted CSV field"))
+      (2 (s/DwErrValueTooLarge "CSV quoted cell exceeds DW-MAX-CELL-BYTES"))
+      (3 (s/DwErrCorrupt "unescaped quote inside unquoted CSV field"))
+      (4 (s/DwErrValueTooLarge "CSV cell exceeds DW-MAX-CELL-BYTES"))
+      (5 (s/DwErrCorrupt "CSV record exceeds maximum column count"))
+      (6 (s/DwErrCorrupt count-msg))
+      (else (s/DwErrCorrupt "unexpected character after quoted CSV field"))))
+
+  ;; Longest string that the runtime builds, and its error for a longer one.
+  (defmacro max-str-len () 67108864)
+  (defmacro cap-error () `(error "String length limit exceeded (limit 67108864 bytes)\n"))
+
+  ;; Text of the quoted field content st[i..e) with each doubled quote reduced to one. A quote always follows at st[e].
+  (def- unquote-doubled ((st str) (i i64) (e i64) (acc (list str))) -> str
+    (let ((q (bytes-find-byte st i 34)))
+      (if (fx>= q e)
+        (bytes-concat (reverse (cons (sub st i e) acc)))
+        (unquote-doubled st (fx+ q 2) e (cons (sub st i (fx+ q 1)) acc)))))
+
+  ;; Text of the field with span x.
+  (def- span-str ((st str) (x i64)) -> str
+    (if (fx= (span-kind x) 2) (unquote-doubled st (span-start x) (span-end x) nil) (sub st (span-start x) (span-end x))))
+
+  ;; Collect the fields of the record at line[i..n).
+  (def- line-fields ((line str) (i i64) (n i64) (delim i64) (acc (pvec str))) -> (res/Result (pvec str) s/DwErr)
+    (let ((x (if (fx>= (pvec-len acc) 4096) -5 (lex-field line i n delim (s/DW-MAX-CELL-BYTES)))))
+      (if (fx< x 0)
+        (res/Err (lex-err x ""))
+        (let* ((p (span-next x)) (b (if (fx< p n) (byte line p) 10)) (acc1 (pvec-push acc (span-str line x))))
+          (cond
+            ((fx= b delim) (line-fields line (fx+ p 1) n delim acc1))
+            ((or (fx= b 10) (fx= b 13)) (res/Ok acc1))
+            (t (res/Err (lex-err -7 ""))))))))
 
   ;; Parse a single CSV/TSV line with validated ASCII byte delimiter delim (44=comma, 9=tab).
   (def dw-csv-parse-line ((line str) (delim i64)) -> (res/Result (pvec str) s/DwErr)
     (if (not (valid-delim-p delim))
       (res/Err (s/DwErrInvalidArg "CSV delimiter must be ASCII 1..127 excluding CR, LF, and quote"))
-      (match (parse-fields-loop line 0 (len line) delim 4096 (s/DW-MAX-CELL-BYTES) (pvec-empty))
-        ((res/Err e) (res/Err e))
-        ((res/Ok pr) (res/Ok (car pr))))))
+      (line-fields line 0 (len line) delim (pvec-empty))))
+
+  ;; Store the field spans of records from st[i] in sp[f..lim), row by row, c being the column of the next field. The two
+  ;; words after them, sp[lim] and sp[lim + 1], receive the number of spans of complete records, and the start of the
+  ;; next record or an error code.
+  (def- lex-rows ((st str) (i i64) (n i64) (delim i64) (max-cell i64) (ncols i64) (c i64) (f i64) (lim i64) (sp !i64-vec))
+                 -> !i64-vec
+    (if (and (fx= c 0) (or (fx>= i n) (fx>= f lim)))
+      (i64-vec-set (i64-vec-set sp lim f) (fx+ lim 1) i)
+      (let ((x (if (fx>= c ncols) -5 (lex-field st i n delim max-cell))))
+        (if (fx< x 0)
+          (i64-vec-set (i64-vec-set sp lim (fx- f c)) (fx+ lim 1) x)
+          (let* ((p (span-next x)) (b (if (fx< p n) (byte st p) 10)) ((sp1 !i64-vec) (i64-vec-set sp f x)) (c1 (fx+ c 1)))
+            (cond
+              ((fx= b delim) (lex-rows st (fx+ p 1) n delim max-cell ncols c1 (fx+ f 1) lim sp1))
+              ((and (fx= c1 ncols) (or (fx= b 10) (fx= b 13)))
+               (lex-rows st (next-record st p n b) n delim max-cell ncols 0 (fx+ f 1) lim sp1))
+              (t (i64-vec-set (i64-vec-set sp1 lim (fx- f c)) (fx+ lim 1) (if (or (fx= b 10) (fx= b 13)) -6 -7)))))))))
 
   ;; Parse signed decimal integer string into i64.
   (def- parse-i64-str ((st str)) -> (res/Result i64 s/DwErr)
@@ -92,21 +142,20 @@
                (start (if (or neg (fx= (byte st 0) 43)) 1 0)))
           (if (fx>= start n)
             (res/Err (s/DwErrTypeError (cat "invalid integer: " st)))
-            (parse-i64-digits st start n 0 neg))))))
+            (match (accum-digits st start n 0 (if neg 6 5) "non-digit in integer: " "integer overflow: ")
+              ((res/Err e) (res/Err e))
+              ((res/Ok x) (res/Ok (if neg x (fx- 0 x))))))))))
 
-  ;; Accumulate signed decimal digits with 61-bit fixnum overflow checking (accumulates negative to cover DW-I61-MIN).
-  (def- parse-i64-digits ((st str) (i i64) (n i64) (acc i64) (neg bool)) -> (res/Result i64 s/DwErr)
-    (if (fx>= i n)
-      (res/Ok (if neg acc (fx- 0 acc)))
-      (let ((b (byte st i)))
-        (if (or (fx< b 48) (fx> b 57))
-          (res/Err (s/DwErrTypeError (cat "non-digit in integer: " st)))
-          (let ((d (fx- b 48))
-                (lim-q -115292150460684697)
-                (lim-r (if neg 6 5)))
-            (if (or (fx< acc lim-q) (and (fx= acc lim-q) (fx> d lim-r)))
-              (res/Err (s/DwErrOverflow (cat "integer overflow: " st)))
-              (parse-i64-digits st (fx+ i 1) n (fx- (fx* acc 10) d) neg)))))))
+  ;; Accumulate decimal digits st[i..end) into the negative magnitude acc, down to -(2^60 - 6 + lim-r). bad and over start
+  ;; the messages for a non-digit and an overflow.
+  (def- accum-digits ((st str) (i i64) (end i64) (acc i64) (lim-r i64) (bad str) (over str)) -> (res/Result i64 s/DwErr)
+    (if (fx>= i end)
+      (res/Ok acc)
+      (let ((d (fx- (byte st i) 48)) (lim-q -115292150460684697))
+        (cond
+          ((or (fx< d 0) (fx> d 9)) (res/Err (s/DwErrTypeError (cat bad st))))
+          ((or (fx< acc lim-q) (and (fx= acc lim-q) (fx> d lim-r))) (res/Err (s/DwErrOverflow (cat over st))))
+          (t (accum-digits st (fx+ i 1) end (fx- (fx* acc 10) d) lim-r bad over))))))
 
   ;; Parse validated decimal float string into exact IEEE-754 f64 (handles arbitrary leading fractional zeros & exponents).
   (def- parse-f64-str ((st str)) -> (res/Result f64 s/DwErr)
@@ -148,7 +197,7 @@
           (res/Err (s/DwErrTypeError (cat "invalid hex bytes: " st)))
           (hex-decode-loop st (fx+ i 2) n (strbuf-push-byte! sb (fxor (fxshl hi 4) lo)))))))
 
-  ;; Parse a hex-encoded DwBytes CSV cell matching s/dw-val-to-str (cell length is already capped by parse-fields-loop).
+  ;; Parse a hex-encoded DwBytes CSV cell matching s/dw-val-to-str (the lexer has checked its length).
   (def- parse-bytes-cell ((cell str)) -> (res/Result s/DwVal s/DwErr)
     (let ((n (len cell)))
       (if (not (fx= (fxand n 1) 0))
@@ -162,25 +211,9 @@
       ((fx= (byte st i) 48) (all-zero-digits-p st (fx+ i 1) n))
       (t nil)))
 
-  ;; Accumulate decimal digits st[i..end) into negative symmetric DwDec64 magnitude acc (bounds [-(2^60-1), 0]).
-  (def- dec-accum-digits ((st str) (i i64) (end i64) (acc i64)) -> (res/Result i64 s/DwErr)
-    (if (fx>= i end)
-      (res/Ok acc)
-      (let ((b (byte st i)))
-        (if (or (fx< b 48) (fx> b 57))
-          (res/Err (s/DwErrTypeError (cat "non-digit in decimal: " st)))
-          (let ((d (fx- b 48)))
-            (if (or (fx< acc -115292150460684697) (and (fx= acc -115292150460684697) (fx> d 5)))
-              (res/Err (s/DwErrOverflow (cat "decimal out of symmetric i61 range: " st)))
-              (dec-accum-digits st (fx+ i 1) end (fx- (fx* acc 10) d))))))))
-
-  ;; Scale negative symmetric DwDec64 magnitude acc by 10^pad with checked overflow.
-  (def- dec-pad-zeros ((st str) (acc i64) (pad i64)) -> (res/Result i64 s/DwErr)
-    (cond
-      ((fx<= pad 0) (res/Ok acc))
-      ((fx< acc -115292150460684697)
-       (res/Err (s/DwErrOverflow (cat "decimal out of symmetric i61 range: " st))))
-      (t (dec-pad-zeros st (fx* acc 10) (fx- pad 1)))))
+  ;; `accum-digits` for the digits of a decimal cell.
+  (defmacro dec-digits (st i end acc)
+    `(accum-digits ,st ,i ,end ,acc 5 "non-digit in decimal: " "decimal out of symmetric i61 range: "))
 
   ;; Rescale unscaled decimal mantissa m from source scale from-sc to target scale sc without silent truncation.
   (def- dec-rescale-exact ((cell str) (m i64) (from-sc i64) (sc i64)) -> (res/Result s/DwVal s/DwErr)
@@ -213,15 +246,12 @@
                (fend (fx+ fstart fkeep)))
           (if (and (fx> flen sc) (not (all-zero-digits-p cell fend n)))
             (res/Err (s/DwErrTypeError (cat "decimal scale exceeds column scale: " cell)))
-            (match (dec-accum-digits cell start di 0)
+            (match (dec-digits cell start di 0)
               ((res/Err e) (res/Err e))
               ((res/Ok a1)
-               (match (dec-accum-digits cell fstart fend a1)
+               (match (dec-digits cell fstart fend a1)
                  ((res/Err e) (res/Err e))
-                 ((res/Ok a2)
-                  (match (dec-pad-zeros cell a2 (fx- sc fkeep))
-                    ((res/Err e) (res/Err e))
-                    ((res/Ok a3) (res/Ok (s/DwValDec64 (if neg a3 (fx- 0 a3)) sc)))))))))))))
+                 ((res/Ok a2) (dec-rescale-exact cell (if neg a2 (fx- 0 a2)) fkeep sc))))))))))
 
   ;; Parse a DwDec64 CSV cell supporting raw unscaled integers, canonical "<m>e-<k>", and dotted "<int>.<frac>".
   (def- parse-dec64-cell ((cell str) (sc i64)) -> (res/Result s/DwVal s/DwErr)
@@ -237,23 +267,17 @@
            (match (parse-i64-str (sub cell 0 ei))
              ((res/Err e) (res/Err e))
              ((res/Ok m)
-              (let ((kstr (sub cell (fx+ ei 2) n)))
-                (match (parse-i64-digits kstr 0 (len kstr) 0 nil)
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok k)
-                   (if (fx> k 9)
-                     (res/Err (s/DwErrTypeError (cat "decimal exponent out of 0..9 range: " cell)))
-                     (dec-rescale-exact cell m k sc)))))))))
+              (match (accum-digits (sub cell (fx+ ei 2) n) 0 (fx- (fx- n ei) 2) 0 5 "non-digit in integer: " "integer overflow: ")
+                ((res/Err e) (res/Err e))
+                ((res/Ok k)
+                 (if (fx< k -9)
+                   (res/Err (s/DwErrTypeError (cat "decimal exponent out of 0..9 range: " cell)))
+                   (dec-rescale-exact cell m (fx- 0 k) sc))))))))
         ((and (fx>= di 0) (fx< ei 0)) (parse-dec64-dotted cell di n sc))
         (t
-         (match (parse-i64-str cell)
-           ((res/Err e) (res/Err e))
-           ((res/Ok x)
-            (if (s/dw-dec-valid-p x)
-              (res/Ok (s/DwValDec64 x sc))
-              (res/Err (s/DwErrOverflow (cat "decimal out of symmetric i61 range: " cell))))))))))
+         (match (parse-i64-str cell) ((res/Err e) (res/Err e)) ((res/Ok x) (dec-rescale-exact cell x sc sc)))))))
 
-  ;; Parse one CSV cell according to DwColDef, enforcing symmetric DwDec64, finite DwF32, and DW-MAX-CELL-BYTES caps.
+  ;; Parse one CSV cell, whose length the lexer has checked, according to DwColDef, enforcing symmetric DwDec64 and finite DwF32.
   (def- parse-cell ((cd s/DwColDef) (cell str)) -> (res/Result s/DwVal s/DwErr)
     (if (and (s/dwcoldef-nullable cd) (or (fx= (len cell) 0) (equal cell "NULL") (equal cell "\\N")))
       (res/Ok (s/DwValNull))
@@ -277,114 +301,333 @@
              ((or (equal lo "true") (equal lo "1") (equal lo "t")) (res/Ok (s/DwValBool t)))
              ((or (equal lo "false") (equal lo "0") (equal lo "f")) (res/Ok (s/DwValBool nil)))
              (t (res/Err (s/DwErrTypeError (cat "invalid bool: " cell)))))))
-        (s/DwStrDict
-         (if (fx> (len cell) (s/DW-MAX-CELL-BYTES))
-           (res/Err (s/DwErrValueTooLarge "CSV string cell exceeds DW-MAX-CELL-BYTES"))
-           (res/Ok (s/DwValStr cell))))
-        (s/DwStrView
-         (if (fx> (len cell) (s/DW-MAX-CELL-BYTES))
-           (res/Err (s/DwErrValueTooLarge "CSV string cell exceeds DW-MAX-CELL-BYTES"))
-           (res/Ok (s/DwValStr cell))))
+        (s/DwStrDict (res/Ok (s/DwValStr cell)))
+        (s/DwStrView (res/Ok (s/DwValStr cell)))
         (s/DwBytes (parse-bytes-cell cell))
         (_ (res/Err (s/DwErrUnsupported "CSV unsupported for composite ML column"))))))
 
-  ;; Convert string fields into typed row (pvec DwVal).
-  (def- parse-row-cells ((cols (pvec s/DwColDef)) (fields (pvec str)) (i i64) (n i64) (acc (pvec s/DwVal)))
-                        -> (res/Result (pvec s/DwVal) s/DwErr)
-    (if (fx>= i n)
-      (res/Ok acc)
-      (match (parse-cell (pvec-ref cols i) (pvec-ref fields i))
-        ((res/Err e) (res/Err e))
-        ((res/Ok v) (parse-row-cells cols fields (fx+ i 1) n (pvec-push acc v))))))
+  ;; First error among the cells of spans sp[f..end) in row order, or nil.
+  (def- first-err ((cols (pvec s/DwColDef)) (st str) (sp &i64-vec) (f i64) (end i64)) -> (? s/DwErr)
+    (if (fx>= f end)
+      nil
+      (match (parse-cell (pvec-ref cols (fxmod f (pvec-len cols))) (span-str st (i64-vec-ref sp f)))
+        ((res/Err e) e)
+        ((res/Ok _) (first-err cols st sp (fx+ f 1) end)))))
 
-  ;; Parse all CSV rows from csv-str[pos..n) into a pvec of rows enforcing schema column count during lexing.
-  (def- parse-csv-rows-loop ((sc s/DwSchema) (csv-str str) (pos i64) (n i64) (delim i64)
-                             (acc (pvec (pvec s/DwVal)))) -> (res/Result (pvec (pvec s/DwVal)) s/DwErr)
+  ;; Is the field with span x an SQL NULL (empty, NULL or \\N) in a nullable column?
+  (def- null-span-p ((st str) (x i64)) -> bool
+    (let* ((i (span-start x)) (k (fx- (span-end x) i)))
+      (or (fx= k 0)
+          (and (fx= k 4) (fx= (bytes-u32-at st i) 1280070990))
+          (and (fx= k 2) (fx= (bytes-u16-at st i) 20060)))))
+
+  ;; Smallest fixnum: the fast cell parsers return it for any text that `parse-cell` has to judge.
+  (defmacro unsure () -1152921504606846976)
+
+  ;; Value of the 1 to 18 decimal digits st[i..e), or `unsure`.
+  (def- digits-fast ((st str) (i i64) (e i64) (acc i64)) -> i64
+    (if (fx>= i e)
+      acc
+      (let ((d (fx- (byte st i) 48)))
+        (if (or (fx< d 0) (fx> d 9)) (unsure) (digits-fast st (fx+ i 1) e (fx+ (fx* acc 10) d))))))
+
+  ;; Value of an integer cell with span x, or `unsure`.
+  (def- int-fast ((st str) (x i64)) -> i64
+    (let* ((i (span-start x)) (e (span-end x)) (neg (and (fx< i e) (fx= (byte st i) 45))) (j (if neg (fx+ i 1) i)))
+      (if (or (fx>= j e) (fx> (fx- e j) 18))
+        (unsure)
+        (let ((v (digits-fast st j e 0))) (if (and neg (fx>= v 0)) (fx- 0 v) v)))))
+
+  ;; Scan the unsigned decimal number st[i..e) of at most 15 digits into mantissa << 5 | digits after the point, or 31
+  ;; there without a point, or return `unsure`. fd is that count so far (31 before the point) and nd counts all digits.
+  (def- dec-fast ((st str) (i i64) (e i64) (acc i64) (nd i64) (fd i64)) -> i64
+    (if (fx>= i e)
+      (if (or (fx= nd 0) (fx> nd 15)) (unsure) (fxor (fxshl acc 5) fd))
+      (let ((d (fx- (byte st i) 48)))
+        (cond
+          ((and (fx>= d 0) (fx<= d 9) (fx< nd 16))
+           (dec-fast st (fx+ i 1) e (fx+ (fx* acc 10) d) (fx+ nd 1) (if (fx= fd 31) 31 (fx+ fd 1))))
+          ((and (fx= d -2) (fx= fd 31)) (dec-fast st (fx+ i 1) e acc nd 0))
+          (t (unsure))))))
+
+  ;; Is the field with span x negative? Leaves its unsigned part to `dec-fast`.
+  (defmacro span-neg-p (st x) `(and (fx< (span-start ,x) (span-end ,x)) (fx= (byte ,st (span-start ,x)) 45)))
+
+  ;; Fixed-point value at scale sc of a decimal cell with span x, or `unsure`. ex is set for <digits>e-<digit>, the form that
+  ;; `dw-csv-emit-table` writes.
+  (def- dec64-fast ((st str) (x i64) (sc i64)) -> i64
+    (let* ((neg (span-neg-p st x)) (i (span-start x)) (e (span-end x)) (ex (and (fx> (fx- e i) 3) (fx= (bytes-u16-at st (fx- e 3)) 11621)))
+           (v (dec-fast st (if neg (fx+ i 1) i) (if ex (fx- e 3) e) 0 0 31)) (fd (fxand v 31)) (d (if ex (fx- (byte st (fx- e 1)) 48) fd))
+           (pad (cond ((and ex (or (fx< fd 31) (fx< d 0) (fx> d 9))) -1) ((fx= d 31) 0) (t (fx- sc d)))))
+      (if (or (fx< v 0) (fx< pad 0) (fx> pad 3))
+        (unsure)
+        (let ((m (fx* (fxshr v 5) (pow10 pad 1)))) (if neg (fx- 0 m) m)))))
+
+  ;; Power of ten 10^k, 0 <= k <= 15, times acc.
+  (def- pow10 ((k i64) (acc i64)) -> i64 (if (fx<= k 0) acc (pow10 (fx- k 1) (fx* acc 10))))
+
+  ;; Integer value of a cell of any integer, decimal or bool column with span x, by the general parser, or nil when bad.
+  (def- slow-int ((cd s/DwColDef) (st str) (x i64)) -> (? i64)
+    (match (parse-cell cd (span-str st x))
+      ((res/Ok (s/DwValI64 y)) y) ((res/Ok (s/DwValI32 y)) y) ((res/Ok (s/DwValDec64 y _)) y) ((res/Ok (s/DwValBool b)) (if b 1 0))
+      (_ nil)))
+
+  ;; Value of an integer cell (sc = -1) or decimal cell of scale sc >= 0 with span x, or nil when it is bad. Other types
+  ;; (sc = -2) have no valid cells but NULL.
+  (def- int-cell ((cd s/DwColDef) (st str) (x i64) (sc i64)) -> (? i64)
+    (let ((v (cond ((fx= sc -1) (int-fast st x)) ((fx>= sc 0) (dec64-fast st x sc)) (t (unsure)))))
+      (if (fx= v (unsure)) (slow-int cd st x) v)))
+
+  ;; Value 1 or 0 of a bool cell with span x, or nil when it is bad.
+  (def- bool-cell ((cd s/DwColDef) (st str) (x i64)) -> (? i64)
+    (let* ((a (span-start x)) (k (fx- (span-end x) a)) (w (if (fx>= k 4) (fxor (bytes-u32-at st a) 538976288) 0)))
+      (cond
+        ((and (fx= k 4) (fx= w 1702195828)) 1)
+        ((and (fx= k 5) (fx= w 1936482662) (fx= (fxor (byte st (fx+ a 4)) 32) 101)) 0)
+        (t (slow-int cd st x)))))
+
+  ;; Value of a float cell with span x, or NaN when it is bad. An exact mantissa below 2^53 over an exact power of ten
+  ;; rounds once, as the general parser does.
+  (def- f64-cell ((cd s/DwColDef) (st str) (x i64)) -> f64
+    (let* ((neg (span-neg-p st x)) (i (span-start x)) (v (dec-fast st (if neg (fx+ i 1) i) (span-end x) 0 0 31)))
+      (if (fx< v 0)
+        (match (parse-cell cd (span-str st x)) ((res/Ok (s/DwValF64 y)) y) ((res/Ok (s/DwValF32 y)) y) (_ (s/dw-f64-nan)))
+        (let* ((fd (fxand v 31)) (m (f64 (fxshr v 5))) (q (if (or (fx= fd 31) (fx= fd 0)) m (f64/ m (f64 (pow10 fd 1))))))
+          (if neg (f64* q -1.0) q)))))
+
+  ;; Generate a loop that builds a column from the spans sp[f], sp[f + w], and so on, or returns nil on a bad cell. nl is
+  ;; set for a nullable column and sc is its scale (see `int-cell`).
+  (defmacro def-csv-col (name mty lenfn setfn ctor val ok)
+    `(c/dw-def-col-loop ,name
+       ((cd s/DwColDef) (st str) (sp &i64-vec) (w i64) (f i64) (nl bool) (sc i64)) (cd st sp w (fx+ f w) nl sc)
+       ,mty ,lenfn ,setfn ,ctor (i64-vec-ref sp f) (and nl (null-span-p st x)) ,val ,ok))
+
+  (def-csv-col csv-col-i64 !i64-vec i64-vec-len i64-vec-set c/ChunkI64 (int-cell cd st x sc) (not (null v)))
+  (def-csv-col csv-col-i32 !i32-vec i32-vec-len i32-vec-set c/ChunkI32 (int-cell cd st x sc)
+    (and (not (null v)) (fx>= v -2147483648) (fx<= v 2147483647)))
+  (def-csv-col csv-col-f64 !f64-vec f64-vec-len f64-vec-set c/ChunkF64 (f64-cell cd st x) (f64= v v))
+  (def-csv-col csv-col-f32 !f32-vec f32-vec-len f32-vec-set c/ChunkF32 (f64-cell cd st x) (f64= v v))
+  (def-csv-col csv-col-bool !u8-vec u8-vec-len u8-vec-set c/ChunkBool (bool-cell cd st x) (not (null v)))
+
+  ;; First 7 bytes of st[i..e) as a big-endian integer padded with zero bytes, like `s/dw-str-prefix7`.
+  (def- prefix7 ((st str) (i i64) (e i64)) -> i64
+    (if (fx> (fx+ i 7) (len st))
+      (s/dw-str-prefix7 (sub st i e))
+      (let* ((x (u64->i64 (u64-shr (u64-bswap (u64 (bytes-u56-at st i))) 8))) (v (if (fixnump x) x 0)) (k (fx- e i)))
+        (if (fx>= k 7) v (let ((sh (fxshl (fx- 7 k) 3))) (fxshl (fxshr v sh) sh))))))
+
+  ;; Build a string (hex nil) or hex-decoded bytes column. The cells are gathered in sb and located by offs. nil means a
+  ;; bad cell or more text than one string can hold.
+  (def- col-str ((cd s/DwColDef) (st str) (sp &i64-vec) (w i64) (f i64) (nl bool) (hex bool) (i i64)
+                 (offs !i64-vec) (pfx !i64-vec) (sb !strbuf) (bm !i64-vec)) -> (? c/DwColChunk)
+    (let ((n (i64-vec-len pfx)) (k (strbuf-len sb)) ((offs1 !i64-vec) (i64-vec-set offs i (strbuf-len sb))))
+      (if (fx>= i n)
+        (let ((bs (strbuf-to-str sb)) (v (c/dw-validity bm))) (if hex (c/ChunkBytes offs1 bs v) (c/ChunkStrView offs1 bs pfx v)))
+        (let ((x (i64-vec-ref sp f)))
+          (if (and nl (null-span-p st x))
+            (col-str cd st sp w (fx+ f w) nl hex (fx+ i 1) offs1 pfx sb (c/dw-valid-clear bm i n))
+            ;; The text is src[a..e), either the field itself or its decoded copy.
+            (let* ((raw (and (not hex) (fx< (span-kind x) 2)))
+                   (src (cond (raw st) (hex (match (parse-cell cd (span-str st x)) ((res/Ok (s/DwValBytes y)) y) (_ nil))) (t (span-str st x)))))
+              (if (null src)
+                nil
+                (let ((a (if raw (span-start x) 0)) (e (if raw (span-end x) (len src))))
+                  (if (fx> (fx+ k (fx- e a)) (max-str-len))
+                    nil
+                    (col-str cd st sp w (fx+ f w) nl hex (fx+ i 1) offs1 (i64-vec-set pfx i (prefix7 src a e))
+                      (strbuf-push-slice! sb src a e) bm))))))))))
+
+  ;; Build a dictionary column. The codes index words, which lists the distinct strings of the stripe so far and which
+  ;; codes maps back; the caller installs the final dictionary (see `seal-dicts`).
+  (def- col-dict ((st str) (sp &i64-vec) (w i64) (f i64) (nl bool) (i i64) (out !i32-vec) (bm !i64-vec)
+                  (words (pvec str)) (codes (map str i64))) -> (values c/DwColChunk (map str i64))
+    (let ((n (i32-vec-len out)))
+      (if (fx>= i n)
+        (values (c/ChunkStrDict out words (c/dw-validity bm)) codes)
+        (let ((x (i64-vec-ref sp f)))
+          (if (and nl (null-span-p st x))
+            (col-dict st sp w (fx+ f w) nl (fx+ i 1) out (c/dw-valid-clear bm i n) words codes)
+            (let* ((y (span-str st x)) (n0 (pvec-len words)) (k (map-get-or codes y n0)) ((out1 !i32-vec) (i32-vec-set out i k)))
+              (if (fx< k n0)
+                (col-dict st sp w (fx+ f w) nl (fx+ i 1) out1 bm words codes)
+                (col-dict st sp w (fx+ f w) nl (fx+ i 1) out1 bm (pvec-push words y) (map-put codes y k)))))))))
+
+  ;; Dictionary of one column within a stripe: its words and the code of each (see `col-dict`).
+  (type StripeDict (pair (pvec str) (map str i64)))
+
+  ;; Build column c of n rows from their spans, or nil when it fails. Dictionary columns are built by the caller.
+  (def- build-col ((cd s/DwColDef) (st str) (sp &i64-vec) (w i64) (c i64) (n i64)) -> (? c/DwColChunk)
+    (let* ((nl (s/dwcoldef-nullable cd)) (ty (s/dwcoldef-type cd)) ((bm !i64-vec) (i64-vec-make 0 0)) (hex (match ty (s/DwBytes t) (_ nil))))
+      (cond
+        ((match ty (s/DwI32 t) (s/DwDate32 t) (_ nil)) (csv-col-i32 cd st sp w c nl -1 0 (i32-vec-make n 0) bm))
+        ((or hex (match ty (s/DwStrView t) (_ nil)))
+         (col-str cd st sp w c nl hex 0 (i64-vec-make (fx+ n 1) 0) (i64-vec-make n 0) (strbuf-new (fxshl n 3)) bm))
+        (t
+         (match ty
+           (s/DwF64 (csv-col-f64 cd st sp w c nl 0 0 (f64-vec-make n 0.0) bm))
+           (s/DwF32 (csv-col-f32 cd st sp w c nl 0 0 (f32-vec-make n 0.0) bm))
+           (s/DwBool (csv-col-bool cd st sp w c nl 0 0 (u8-vec-make n 0) bm))
+           (_ (csv-col-i64 cd st sp w c nl (match ty (s/DwI64 -1) (s/DwTsUs -1) ((s/DwDec64 sc) sc) (_ -2)) 0 (i64-vec-make n 0) bm)))))))
+
+  ;; Build columns c..w of n rows from their spans, or return nil for the chunk when one fails. dicts holds the state of
+  ;; each dictionary column by its index.
+  (def- build-chunk ((cols (pvec s/DwColDef)) (st str) (sp &i64-vec) (w i64) (c i64) (n i64) (acc (pvec c/DwColChunk))
+                     (dicts (map i64 StripeDict))) -> (values (? c/DwChunk) (map i64 StripeDict))
+    (if (fx>= c w)
+      (values (c/make-dwchunk n acc) dicts)
+      (let ((cd (pvec-ref cols c)))
+        (match (s/dwcoldef-type cd)
+          (s/DwStrDict
+           (let ((d (map-get-or dicts c (cons (pvec-empty) (make-map)))))
+             (bind ((col c/DwColChunk) (codes (map str i64)))
+                   (col-dict st sp w c (s/dwcoldef-nullable cd) 0 (i32-vec-make n 0) (i64-vec-make 0 0) (car d) (cdr d))
+               (build-chunk cols st sp w (fx+ c 1) n (pvec-push acc col)
+                 (map-put dicts c (cons (match col ((c/ChunkStrDict _ ws _) ws) (_ (pvec-empty))) codes))))))
+          (_
+           (let ((col (build-col cd st sp w c n)))
+             (if (null col) (values nil dicts) (build-chunk cols st sp w (fx+ c 1) n (pvec-push acc col) dicts))))))))
+
+  ;; Copy columns c.. of a chunk to acc, giving each dictionary column the final dictionary of its stripe.
+  (def- seal-cols ((cs (pvec c/DwColChunk)) (c i64) (dicts (map i64 StripeDict)) (acc (pvec c/DwColChunk))) -> (pvec c/DwColChunk)
+    (if (fx>= c (pvec-len cs))
+      acc
+      (seal-cols cs (fx+ c 1) dicts
+        (pvec-push acc
+          (match (pvec-ref cs c)
+            ((c/ChunkStrDict codes ws v) (c/ChunkStrDict codes (car (map-get-or dicts c (cons ws (make-map)))) v))
+            (x x))))))
+
+  ;; Copy the chunks chs[i..) of a stripe to acc with `seal-cols`.
+  (def- seal-dicts ((chs (pvec c/DwChunk)) (i i64) (dicts (map i64 StripeDict)) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+    (if (fx>= i (pvec-len chs))
+      acc
+      (let ((ch (pvec-ref chs i)))
+        (seal-dicts chs (fx+ i 1) dicts
+          (pvec-push acc (c/make-dwchunk (c/dwchunk-rows ch) (seal-cols (c/dwchunk-cols ch) 0 dicts (pvec-empty))))))))
+
+  ;; Error of the first bad record of st from pos on: its lexical one, else its first bad cell. Without a bad record, some
+  ;; chunk holds more text than one string can.
+  (def- first-bad ((cols (pvec s/DwColDef)) (st str) (pos i64) (n i64) (delim i64) (lim i64) (sp !i64-vec)) -> s/DwErr
     (if (fx>= pos n)
-      (res/Ok acc)
-      (let ((ncols (s/dw-schema-col-count sc)))
-        (match (parse-fields-loop csv-str pos n delim ncols (s/DW-MAX-CELL-BYTES) (pvec-empty))
-          ((res/Err e) (res/Err e))
-          ((res/Ok pr)
-           (let ((fields (car pr))
-                 (nxt (cdr pr)))
-             (if (not (fx= (pvec-len fields) ncols))
-               (res/Err (s/DwErrCorrupt "CSV column count mismatch"))
-               (match (parse-row-cells (s/dwschema-cols sc) fields 0 ncols (pvec-empty))
-                 ((res/Err e) (res/Err e))
-                 ((res/Ok row) (parse-csv-rows-loop sc csv-str nxt n delim (pvec-push acc row)))))))))))
+      (cap-error)
+      (let* (((sp1 !i64-vec) (lex-rows st pos n delim (s/DW-MAX-CELL-BYTES) (pvec-len cols) 0 0 lim sp))
+             (end (i64-vec-ref sp1 lim)) (nxt (i64-vec-ref sp1 (fx+ lim 1))))
+        (or (first-err cols st sp1 0 end)
+            (if (fx< nxt 0) (lex-err nxt "CSV column count mismatch") (first-bad cols st nxt n delim lim sp1))))))
+
+  ;; Parse the records of st from pos into stripes of 32 chunks of 2,048 rows. sp has room for the spans of one chunk
+  ;; and the two words of `lex-rows`. A chunk that fails leaves the choice of the error to `first-bad`.
+  (def- ingest ((tbl i64-vec) (sc s/DwSchema) (st str) (pos i64) (n i64) (delim i64) (lim i64) (sp !i64-vec)
+                (chs (pvec c/DwChunk)) (dicts (map i64 StripeDict)) (sts (pvec c/DwStripe))) -> (res/Result c/DwTable s/DwErr)
+    (let* ((cols (s/dwschema-cols sc)) (w (pvec-len cols)) (nch (pvec-len chs)))
+      (cond
+        ((or (fx= nch 32) (and (fx>= pos n) (fx> nch 0)))
+         (ingest tbl sc st pos n delim lim sp (pvec-empty) (make-map)
+           (pvec-push sts (c/dw-stripe-from-chunks tbl sc (if (fx= nch 1) chs (seal-dicts chs 0 dicts (pvec-empty))) 0))))
+        ((fx>= pos n) (res/Ok (c/dw-table-from-stripes sc sts)))
+        (t
+         (let* (((sp1 !i64-vec) (lex-rows st pos n delim (s/DW-MAX-CELL-BYTES) w 0 0 lim sp))
+                (end (i64-vec-ref sp1 lim)) (nxt (i64-vec-ref sp1 (fx+ lim 1))))
+           (if (fx< nxt 0)
+             (res/Err (first-bad cols st pos n delim lim sp1))
+             (bind ((ch (? c/DwChunk)) (dicts1 (map i64 StripeDict)))
+                   (build-chunk cols st sp1 w 0 (fx/ end w) (pvec-empty) dicts)
+               (if (null ch)
+                 (res/Err (first-bad cols st pos n delim lim sp1))
+                 (ingest tbl sc st nxt n delim lim sp1 (pvec-push chs ch) dicts1 sts)))))))))
 
   ;; Parse RFC-4180 CSV/TSV text into a columnar DwTable according to schema sc.
   (def dw-csv-parse-table ((sbbf-t i64-vec) (sc s/DwSchema) (csv-str str) (has-header bool) (delim i64))
                           -> (res/Result c/DwTable s/DwErr)
     (if (not (valid-delim-p delim))
       (res/Err (s/DwErrInvalidArg "CSV delimiter must be ASCII 1..127 excluding CR, LF, and quote"))
-      (let* ((n (len csv-str))
-             (ncols (s/dw-schema-col-count sc))
-             (start-res (if (and has-header (fx> n 0))
-                          (match (parse-fields-loop csv-str 0 n delim ncols (s/DW-MAX-CELL-BYTES) (pvec-empty))
-                            ((res/Err e) (res/Err e))
-                            ((res/Ok pr)
-                             (if (not (fx= (pvec-len (car pr)) ncols))
-                               (res/Err (s/DwErrCorrupt "CSV header column count mismatch"))
-                               (res/Ok (cdr pr)))))
-                          (res/Ok 0))))
-        (match start-res
-          ((res/Err e) (res/Err e))
-          ((res/Ok p0)
-           (match (parse-csv-rows-loop sc csv-str p0 n delim (pvec-empty))
-             ((res/Err e) (res/Err e))
-             ((res/Ok rows) (res/Ok (c/dw-build-table-from-rows sbbf-t sc rows 0)))))))))
+      (let* ((n (len csv-str)) (cols (s/dwschema-cols sc)) (w (pvec-len cols))
+             (p0 (if (and has-header (fx> n 0))
+                   (i64-vec-ref (lex-rows csv-str 0 n delim (s/DW-MAX-CELL-BYTES) w 0 0 w (i64-vec-make (fx+ w 2) 0)) (fx+ w 1))
+                   0)))
+        (if (fx< p0 0)
+          (res/Err (lex-err p0 "CSV header column count mismatch"))
+          ;; A record of w fields takes at least w bytes, or w - 1 at the end of the text.
+          (let* ((cap (fx+ (fx/ (fx- n p0) (if (fx> w 0) w 1)) 1)) (lim (fx* (if (fx> cap 2048) 2048 cap) w)))
+            (ingest sbbf-t sc csv-str p0 n delim lim (i64-vec-make (fx+ lim 2) 0) (pvec-empty) (make-map)
+              (pvec-empty)))))))
 
-  ;; Prepend a cell's escaped pieces to the reversed row, deferring copies to row assembly.
-  (def- csv-escape-cell ((st str) (delim i64) (acc (list str))) -> (list str)
-    (let ((n (len st)))
-      (if (if (fx<= n 8)
-            (fx< (scan-unquoted st 0 n delim) n)
-            (or (fx>= (bytes-find-byte st 0 delim) 0)
-                (fx>= (bytes-find-byte st 0 34) 0)
-                (fx>= (bytes-find-byte st 0 10) 0)
-                (fx>= (bytes-find-byte st 0 13) 0)))
-        (csv-double-quotes st 0 n (cons "\"" acc))
-        (cons st acc))))
-
-  ;; Append doubled quotes and the closing quote to the reversed row pieces.
-  (def- csv-double-quotes ((st str) (i i64) (n i64) (acc (list str))) -> (list str)
-    (if (fx>= i n)
-      (cons "\"" acc)
-      (let ((q (bytes-find-byte st i 34)))
+  ;; Append st[i..e) with doubled quotes and a closing quote. A run of quotes needs no search.
+  (def- push-doubled ((sb !strbuf) (st str) (i i64) (e i64)) -> !strbuf
+    (if (and (fx< i e) (fx= (byte st i) 34))
+      (push-doubled (strbuf-push-str! sb "\"\"") st (fx+ i 1) e)
+      (let ((q (bytes-find-byte-in st i e 34)))
         (if (fx< q 0)
-          (cons "\"" (cons (if (fx= i 0) st (sub st i n)) acc))
-          (csv-double-quotes st (fx+ q 1) n (cons "\"\"" (if (fx= i q) acc (cons (sub st i q) acc))))))))
+          (strbuf-push-byte! (strbuf-push-slice! sb st i e) 34)
+          (push-doubled (strbuf-push-byte! (strbuf-push-slice! sb st i (fx+ q 1)) 34) st (fx+ q 1) e)))))
 
-  ;; Format header line from DwSchema.
-  (def- emit-header-loop ((cols (pvec s/DwColDef)) (i i64) (n i64) (dstr str) (delim i64) (acc (list str))) -> str
-    (if (fx>= i n)
-      (bytes-concat (reverse (cons "\n" acc)))
-      (let ((acc1 (csv-escape-cell (s/dwcoldef-name (pvec-ref cols i)) delim
-                                   (if (fx= i 0) acc (cons dstr acc)))))
-        (emit-header-loop cols (fx+ i 1) n dstr delim acc1))))
+  ;; Append the cell text st[i..e), quoted when it holds the delimiter, a quote or a line break. Four vector searches of a
+  ;; long cell cost less than one scan by words.
+  (def- push-cell ((sb !strbuf) (st str) (i i64) (e i64) (delim i64)) -> !strbuf
+    (if (if (fx< (fx- e i) 128)
+          (fx< (scan-stop st i e delim) e)
+          (or (fx>= (bytes-find-byte-in st i e delim) 0) (fx>= (bytes-find-byte-in st i e 34) 0)
+              (fx>= (bytes-find-byte-in st i e 10) 0) (fx>= (bytes-find-byte-in st i e 13) 0)))
+      (push-doubled (strbuf-push-byte! sb 34) st i e)
+      (strbuf-push-slice! sb st i e)))
 
-  ;; Format one row as CSV line.
-  (def- emit-row-loop ((row (pvec s/DwVal)) (i i64) (n i64) (dstr str) (delim i64) (acc (list str))) -> str
-    (if (fx>= i n)
-      (bytes-concat (reverse (cons "\n" acc)))
-      (let* ((v (pvec-ref row i))
-             (raw (if (s/dw-val-null-p v) "" (s/dw-val-to-str v)))
-             (acc1 (csv-escape-cell raw delim (if (fx= i 0) acc (cons dstr acc)))))
-        (emit-row-loop row (fx+ i 1) n dstr delim acc1))))
+  ;; Append cell r of col. num is set when no integer text can hold the delimiter.
+  (def- emit-cell ((sb !strbuf) (ty s/DwType) (col c/DwColChunk) (r i64) (delim i64) (num bool)) -> !strbuf
+    (cond
+      ((fx> (strbuf-len sb) (max-str-len)) (cap-error))
+      ((not (c/dw-valid-get (c/dw-col-valid col) r)) sb)
+      (t
+       (match col
+         ((c/ChunkStrView offs bs _ _) :when (let ((a (i64-vec-ref offs r)) (e (i64-vec-ref offs (fx+ r 1)))) (and (fx<= 0 a) (fx<= a e) (fx<= e (len bs))))
+          (push-cell sb bs (i64-vec-ref offs r) (i64-vec-ref offs (fx+ r 1)) delim))
+         ((c/ChunkI64 d _) :when (and num (fixnump (i64-vec-ref d r)))
+          (let (((sb1 !strbuf) (strbuf-push-i64! sb (i64-vec-ref d r))))
+            (match ty ((s/DwDec64 sc) (strbuf-push-i64! (strbuf-push-str! sb1 "e-") sc)) (_ sb1))))
+         ((c/ChunkI32 d _) :when num (strbuf-push-i64! sb (i32-vec-ref d r)))
+         (_ (let ((v (c/dw-col-val-at ty col r)))
+              (if (s/dw-val-null-p v) sb (let ((x (s/dw-val-to-str v))) (push-cell sb x 0 (len x) delim)))))))))
 
-  ;; Format all rows into CSV string.
-  (def- emit-rows-loop ((rows (list (pvec s/DwVal))) (dstr str) (delim i64) (acc (list str))) -> str
-    (if (null rows)
-      (bytes-concat (reverse acc))
-      (emit-rows-loop (cdr rows) dstr delim
-                      (cons (emit-row-loop (car rows) 0 (pvec-len (car rows)) dstr delim nil) acc))))
+  ;; Pair the type of each column below c with its data, in column order before acc.
+  (def- typed-cols ((defs (pvec s/DwColDef)) (cols (pvec c/DwColChunk)) (c i64) (acc (list (pair s/DwType c/DwColChunk))))
+                   -> (list (pair s/DwType c/DwColChunk))
+    (if (fx<= c 0)
+      acc
+      (typed-cols defs cols (fx- c 1) (cons (cons (s/dwcoldef-type (pvec-ref defs (fx- c 1))) (pvec-ref cols (fx- c 1))) acc))))
+
+  ;; Append rows r..n of a chunk with columns tcs, where cs lists the columns left in row r.
+  (def- emit-rows ((sb !strbuf) (tcs (list (pair s/DwType c/DwColChunk))) (cs (list (pair s/DwType c/DwColChunk)))
+                   (r i64) (n i64) (delim i64) (num bool)) -> !strbuf
+    (cond
+      ((fx>= r n) sb)
+      ((null cs) (emit-rows (strbuf-push-byte! sb 10) tcs tcs (fx+ r 1) n delim num))
+      (t
+       (let* ((tc (car cs)) ((sb1 !strbuf) (emit-cell sb (car tc) (cdr tc) r delim num)))
+         (emit-rows (if (null (cdr cs)) sb1 (strbuf-push-byte! sb1 delim)) tcs (cdr cs) r n delim num)))))
+
+  ;; Append the chunks chs[i..), then those of stripes sts[si..).
+  (def- emit-chunks ((sb !strbuf) (defs (pvec s/DwColDef)) (chs (pvec c/DwChunk)) (i i64) (sts (pvec c/DwStripe)) (si i64)
+                     (delim i64) (num bool)) -> !strbuf
+    (cond
+      ((fx< i (pvec-len chs))
+       (let* ((ch (pvec-ref chs i)) (n (c/dwchunk-rows ch))
+              (tcs (if (fx> n 0) (typed-cols defs (c/dwchunk-cols ch) (pvec-len defs) nil) nil)))
+         (emit-chunks (emit-rows sb tcs tcs 0 n delim num) defs chs (fx+ i 1) sts si delim num)))
+      ((fx>= si (pvec-len sts)) sb)
+      (t (emit-chunks sb defs (c/dwstripe-chunks (pvec-ref sts si)) 0 sts (fx+ si 1) delim num))))
+
+  ;; Append the header line from column c on.
+  (def- emit-header ((sb !strbuf) (defs (pvec s/DwColDef)) (c i64) (delim i64)) -> !strbuf
+    (if (fx>= c (pvec-len defs))
+      (strbuf-push-byte! sb 10)
+      (let ((nm (s/dwcoldef-name (pvec-ref defs c))) ((sb1 !strbuf) (if (fx> c 0) (strbuf-push-byte! sb delim) sb)))
+        (emit-header (push-cell sb1 nm 0 (len nm) delim) defs (fx+ c 1) delim))))
 
   ;; Emit a DwTable as RFC-4180 CSV/TSV text (sanitizing out-of-range/control delimiters to comma 44).
   (def dw-csv-emit-table ((tbl c/DwTable) (with-header bool) (delim i64)) -> str
-    (let* ((sc (c/dwtable-schema tbl))
-           (safe-d (if (valid-delim-p delim) delim 44))
-           (dstr (bytes-byte safe-d))
-           (acc (if with-header (list (emit-header-loop (s/dwschema-cols sc) 0 (s/dw-schema-col-count sc) dstr safe-d nil)) nil)))
-      (emit-rows-loop (re/dw-table->rows tbl) dstr safe-d acc))))
+    (let* ((defs (s/dwschema-cols (c/dwtable-schema tbl)))
+           (d (if (valid-delim-p delim) delim 44))
+           (num (not (or (and (fx>= d 48) (fx<= d 57)) (fx= d 45) (fx= d 101))))
+           ((sb !strbuf) (strbuf-new 256))
+           ((sb1 !strbuf) (if with-header (emit-header sb defs 0 d) sb))
+           (out (strbuf-to-str (emit-chunks sb1 defs (pvec-empty) 0 (c/dwtable-stripes tbl) 0 d num))))
+      (if (fx> (len out) (max-str-len)) (cap-error) out))))

@@ -2053,8 +2053,131 @@
        (sort-model 0) (sort-edges)))
 
 
+;; Column types of the wide CSV test table, nullable where nl is set.
+(def- csv-wide-schema () -> s/DwSchema
+  (let ((cd (lambda ((nm str) (ty s/DwType) (nl bool)) -> s/DwColDef (s/make-dwcoldef nm ty nl))))
+    (th/ok-or-err (s/dw-make-schema "w"
+      (s/dw-pvec-from-list
+        (list (funcall cd "i" (s/DwI64) nil) (funcall cd "f" (s/DwF64) t) (funcall cd "g" (s/DwF32) nil) (funcall cd "d" (s/DwStrDict) t)
+              (funcall cd "s" (s/DwStrView) nil) (funcall cd "b" (s/DwBool) t) (funcall cd "n" (s/DwI32) t) (funcall cd "x" (s/DwBytes) nil)
+              (funcall cd "p" (s/DwDec64 2) t)))
+      (pvec-empty)))))
+
+;; Row i of the wide table, as a CSV line (first) and as values. Its NULLs, spellings and dictionary words vary with i.
+(def- csv-wide-row ((i i64)) -> (pair str (pvec s/DwVal))
+  (let* ((z (fxmod i 11))
+         (nul (nth (fxmod i 3) (list "" "NULL" "\\N")))
+         (w (cat "w" (str (fx/ i 700)) "." (str (fxmod i 5))))
+         (q (cat "a,\"" (str i) "\"\n"))
+         (cents (fx- (fx* i 37) 5000))
+         (neg (fx< cents 0))
+         (ab (if neg (fx- 0 cents) cents)))
+    (cons
+      (cat (str (fx- (fx* i 1000003) 7))
+        ","
+        (if (fx= z 1) nul (cat (str i) ".25"))
+        ",-"
+        (str i)
+        "e-1,"
+        (if (fx= z 2) nul w)
+        ",\"a,\"\""
+        (str i)
+        "\"\"\n\","
+        (cond
+          ((fx= z 3) nul)
+          ((fx= (fxand i 1) 0) "TRUE")
+          (t "false"))
+        ","
+        (if (fx= z 4) nul (str (fx- i 900)))
+        ",0A"
+        (if (fx= (fxand i 1) 0) "ff" "")
+        ","
+        (if (fx= z 5) nul (cat (if neg "-" "") (str (fx/ ab 100)) "." (if (fx< (fxmod ab 100) 10) "0" "") (str (fxmod ab 100))))
+        (if (fx= (fxmod i 7) 0) "\r\n" "\n"))
+      (s/dw-pvec-from-list
+        (list (s/DwValI64 (fx- (fx* i 1000003) 7)) (if (fx= z 1) (s/DwValNull) (s/DwValF64 (f64+ (f64 i) 0.25))) (s/DwValF32 (f64/ (f64* -1.0 (f64 i)) 10.0))
+              (if (fx= z 2) (s/DwValNull) (s/DwValStr w)) (s/DwValStr q) (if (fx= z 3) (s/DwValNull) (s/DwValBool (fx= (fxand i 1) 0)))
+              (if (fx= z 4) (s/DwValNull) (s/DwValI32 (fx- i 900))) (s/DwValBytes (if (fx= (fxand i 1) 0) (cat "\n" (bytes-byte 255)) "\n"))
+              (if (fx= z 5) (s/DwValNull) (s/DwValDec64 cents 2)))))))
+
+;; Collect the CSV text and the value rows of rows i..n of the wide table.
+(def- csv-wide-rows ((i i64) (n i64) (txt (list str)) (rows (pvec (pvec s/DwVal)))) -> (pair str (pvec (pvec s/DwVal)))
+  (if (fx>= i n)
+    (cons (bytes-concat (reverse txt)) rows)
+    (let ((r (csv-wide-row i))) (csv-wide-rows (fx+ i 1) n (cons (car r) txt) (pvec-push rows (cdr r))))))
+
+;; Columnar CSV ingest builds the very stripes (chunks, bitmaps, dictionaries, zones) that the row-major table builder
+;; makes of the expected values, for n rows around the chunk size and beyond the stripe size, and emits text that
+;; parses to the same stripes.
+(def- csv-columnar-parity ((ns (list i64))) -> bool
+  (or (null ns)
+      (let* ((tb (s/dw-sbbf-make-table)) (sc (csv-wide-schema)) (pr (csv-wide-rows 0 (car ns) nil (pvec-empty)))
+             (want (c/dwtable-stripes (c/dw-build-table-from-rows tb sc (cdr pr) 0)))
+             (got (th/ok-or-err (csv/dw-csv-parse-table tb sc (car pr) nil 44)))
+             (again (th/ok-or-err (csv/dw-csv-parse-table tb sc (csv/dw-csv-emit-table got t 9) t 9))))
+        (and (equal (c/dwtable-stripes got) want)
+             (or (fx= (car ns) 0) (equal (re/dw-table->rows again) (re/dw-table->rows got)))
+             (csv-columnar-parity (cdr ns))))))
+
+;; Error text of parsing txt as (a i64, b f64), or OK.
+(def- csv-err-of ((txt str)) -> str
+  (match (csv/dw-csv-parse-table (s/dw-sbbf-make-table)
+           (th/ok-or-err (s/dw-make-schema "e" (s/dw-pvec-from-list (list (s/make-dwcoldef "a" (s/DwI64) nil) (s/make-dwcoldef "b" (s/DwF64) nil))) (pvec-empty)))
+           txt nil 44)
+    ((res/Err e) (s/dw-err-msg e))
+    ((res/Ok _) "OK")))
+
+;; The first bad record decides the error although columns are now parsed one after another: a bad cell in an earlier
+;; row beats a lexical error or another bad cell further on, and within a row its lexical error comes first.
+(def- csv-error-order () -> bool
+  (let ((bad-f (csv-err-of "1,x\n")) (bad-i (csv-err-of "y,1\n")) (few "corrupt: CSV column count mismatch"))
+    (and (not (equal bad-f "OK")) (not (equal bad-i bad-f))
+         (equal (csv-err-of "1,2\n3,x\ny,4\n") bad-f)
+         (equal (csv-err-of "1,2\ny,x\n") bad-i)
+         (equal (csv-err-of "1,x\n5\n") bad-f)
+         (equal (csv-err-of "1,x\n5,\"6\n") bad-f)
+         (equal (csv-err-of "1,2\n5\nz,1\n") few)
+         (equal (csv-err-of "z\n") few)
+         (equal (csv-err-of "1,2,z\n") "corrupt: CSV record exceeds maximum column count")
+         (equal (csv-err-of "1,\"2\"z\n") "corrupt: unexpected character after quoted CSV field")
+         (equal (csv-err-of "1,2\"\n") "corrupt: unescaped quote inside unquoted CSV field")
+         (equal (csv-err-of "1,\"2") "corrupt: unterminated quoted CSV field"))))
+
+;; Decimal cells of scale 2, among them <digits>e-<digit>, which has its own fast path. The last ones look like that form.
+(def- csv-dec-forms () -> bool
+  (let* ((sc (mk-1col-schema "n" "c" (s/DwDec64 2) nil))
+         (out (lambda ((cell str)) -> str
+                (match (csv/dw-csv-parse-table (s/dw-sbbf-make-table) sc cell nil 44)
+                  ((res/Err e) (s/dw-err-msg e)) ((res/Ok tbl) (th/rows-str (re/dw-table->rows tbl) ""))))))
+    (and (equal (funcall out "7e-1\n-7e-2\n+7e-0\n-0e-2\n700e-3\n123456789012345e-2\n1152921504606846975e-2\n7\n-.5\n1.250")
+           "[70e-2][-7e-2][700e-2][0e-2][70e-2][123456789012345e-2][1152921504606846975e-2][7e-2][-50e-2][125e-2]")
+         (equal (funcall out "7e-3") "type-error: decimal scale exceeds column scale: 7e-3")
+         (equal (funcall out "7e-O") "type-error: non-digit in integer: O")
+         (equal (funcall out "7e--") "type-error: non-digit in integer: -")
+         (equal (funcall out "7e-:") "type-error: non-digit in integer: :")
+         (equal (funcall out "7.5e-1") "type-error: non-digit in integer: 7.5e-1")
+         (equal (funcall out "-e-1") "type-error: invalid integer: -"))))
+
+;; A delimiter that occurs in numbers makes the emitter quote them.
+(def- csv-digit-delims () -> bool
+  (let* ((sc (mk-1col-schema "n" "c" (s/DwDec64 1) nil)) (tb (s/dw-sbbf-make-table))
+         (t1 (c/dw-build-table-from-rows tb sc (s/dw-pvec-from-list (list (s/dw-pvec-from-list (list (s/DwValDec64 -15 1))))) 0)))
+    (and (equal (csv/dw-csv-emit-table t1 nil 44) "-15e-1\n") (equal (csv/dw-csv-emit-table t1 nil 53) "\"-15e-1\"\n")
+         (equal (csv/dw-csv-emit-table t1 nil 45) "\"-15e-1\"\n") (equal (csv/dw-csv-emit-table t1 nil 101) "\"-15e-1\"\n")
+         (equal (csv/dw-csv-emit-table t1 nil 50) "-15e-1\n"))))
+
+;; Every quote of a cell is doubled, in runs at its start, inside and at its end.
+(def- csv-quote-runs () -> bool
+  (let* ((sc (mk-1col-schema "q" "c" (s/DwStrView) nil))
+         (out (lambda ((cell str)) -> str
+                (csv/dw-csv-emit-table
+                  (c/dw-build-table-from-rows (s/dw-sbbf-make-table) sc (s/dw-pvec-from-list (list (s/dw-pvec-from-list (list (s/DwValStr cell))))) 0) nil 44))))
+    (and (equal (funcall out "\"") "\"\"\"\"\n") (equal (funcall out "\"\"\"") "\"\"\"\"\"\"\"\"\n")
+         (equal (funcall out "\"\"a\"\"\"bc\"") "\"\"\"\"\"a\"\"\"\"\"\"bc\"\"\"\n") (equal (funcall out "a\"\"b") "\"a\"\"\"\"b\"\n"))))
+
 (def main () -> str
   (if (and (absent-bitmap-scan-pins) (validity-count-pin) (single-column-group-pin) (residual-join-pins) (residual-semi-budget-pin)
+           (csv-columnar-parity (list 0 1 55 56 57 2047 2048 2049 2900 4100 66000)) (csv-error-order) (csv-digit-delims) (csv-quote-runs) (csv-dec-forms)
            (binder) (string-literals) (joins) (numeric-compare) (zones) (arithmetic) (iceberg-schema-id) (csv-parsing-guards)
            (cd-and-agg-fast-paths) (r615-agg-strdict-regress) (r615-ext-semi-join-regress)
            (r739-db-dw-audit-regress) (r790-dw-oob-wasm-regress) (r850-dw-plan-render-stack-regress)

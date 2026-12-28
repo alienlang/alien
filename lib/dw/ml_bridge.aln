@@ -36,35 +36,38 @@
       ((c/ChunkFixedF32 _ d _) (res/Ok d))
       (_ (res/Err (s/DwErrTypeError "column chunk is not f32-vec backed")))))
 
-  ;; Extract one f64 numeric value from col at row r (for numeric -> f32 feature export).
-  (def- col-num-at ((col c/DwColChunk) (r i64)) -> f64
-    (if (not (c/dw-valid-get (c/dw-col-valid col) r))
-      0.0
-      (match col
-        ((c/ChunkF64 d _) (f64-vec-ref d r))
-        ((c/ChunkF32 d _) (f32-vec-ref d r))
-        ((c/ChunkI64 d _) (f64 (i64-vec-ref d r)))
-        ((c/ChunkI32 d _) (f64 (i32-vec-ref d r)))
-        ((c/ChunkBool d _) (f64 (u8-vec-ref d r)))
-        (_ 0.0))))
+  ;; Generate a loop that stores the non-NULL values of rows r..n of a column at out[o], out[o + dim], and so on.
+  (defmacro def-export-col (name vty v)
+    `(def- ,name ((d ,vty) (bm (? i64-vec)) (r i64) (n i64) (o i64) (dim i64) (out !f32-vec)) -> !f32-vec
+       (cond
+         ((fx>= r n) out)
+         ((and (not (null bm)) (not (c/dw-valid-get bm r))) (,name d bm (fx+ r 1) n (fx+ o dim) dim out))
+         (t (,name d bm (fx+ r 1) n (fx+ o dim) dim (f32-vec-set out o ,v))))))
 
-  ;; Write all selected feature columns [ci..d) for row r into flat [N, D] f32-vec out.
-  (def- export-row-cols ((cols (pvec c/DwColChunk)) (feat-idxs (pvec i64)) (r i64)
-                         (base i64) (ci i64) (dim i64) (out !f32-vec)) -> !f32-vec
-    (if (fx>= ci dim)
-      out
-      (let* ((col (pvec-ref cols (pvec-ref feat-idxs ci)))
-             (v (col-num-at col r)))
-        (export-row-cols cols feat-idxs r base (fx+ ci 1) dim (f32-vec-set out (fx+ base ci) v)))))
+  (def-export-col export-f64 f64-vec (f64-vec-ref d r))
+  (def-export-col export-f32 f32-vec (f32-vec-ref d r))
+  (def-export-col export-i64 i64-vec (f64 (i64-vec-ref d r)))
+  (def-export-col export-i32 i32-vec (f64 (i32-vec-ref d r)))
+  (def-export-col export-u8 u8-vec (f64 (u8-vec-ref d r)))
 
-  ;; Export rows [r..nr) of one chunk into flat f32-vec out starting at row-off.
-  (def- export-chunk-rows ((ch c/DwChunk) (feat-idxs (pvec i64)) (dim i64) (r i64) (nr i64)
-                           (row-off i64) (out !f32-vec)) -> !f32-vec
-    (if (fx>= r nr)
-      out
-      (let* ((base (fx* (fx+ row-off r) dim))
-             ((out1 !f32-vec) (export-row-cols (c/dwchunk-cols ch) feat-idxs r base 0 dim out)))
-        (export-chunk-rows ch feat-idxs dim (fx+ r 1) nr row-off out1))))
+  ;; Export features ci..dim of rows r..nr of a chunk with columns cols into the zeroed matrix out, whose row r starts at
+  ;; o, in blocks of 256 rows that keep the lines of a wide matrix cached. NULLs and other column types stay 0.
+  (def- export-chunk-rows ((cols (pvec c/DwColChunk)) (feat-idxs (pvec i64)) (ci i64) (dim i64) (r i64) (nr i64)
+                           (o i64) (out !f32-vec)) -> !f32-vec
+    (cond
+      ((fx>= r nr) out)
+      ((fx>= ci dim) (export-chunk-rows cols feat-idxs 0 dim (fx+ r 256) nr (fx+ o (fxshl dim 8)) out))
+      (t
+       (let* ((n (if (fx> (fx- nr r) 256) (fx+ r 256) nr)) (p (fx+ o ci))
+              ((out1 !f32-vec)
+                (match (pvec-ref cols (pvec-ref feat-idxs ci))
+                  ((c/ChunkF64 d bm) (export-f64 d bm r n p dim out))
+                  ((c/ChunkF32 d bm) (export-f32 d bm r n p dim out))
+                  ((c/ChunkI64 d bm) (export-i64 d bm r n p dim out))
+                  ((c/ChunkI32 d bm) (export-i32 d bm r n p dim out))
+                  ((c/ChunkBool d bm) (export-u8 d bm r n p dim out))
+                  (_ out))))
+         (export-chunk-rows cols feat-idxs (fx+ ci 1) dim r nr o out1)))))
 
   ;; True iff every selected column index in feat-idxs[i..d) lies in [0, ncols).
   (def- feat-idxs-ok-p ((feat-idxs (pvec i64)) (i i64) (d i64) (ncols i64)) -> bool
@@ -91,7 +94,7 @@
                   (t raw-nr))))
          (if (or (fx= nr 0) (fx< (pvec-len (c/dwchunk-cols ch)) ncols))
            (export-stripes-lp sts si ns chs (fx+ ci 1) nc feat-idxs dim ncols row-off max-rows out)
-           (let (((out1 !f32-vec) (export-chunk-rows ch feat-idxs dim 0 nr row-off out)))
+           (let (((out1 !f32-vec) (export-chunk-rows (c/dwchunk-cols ch) feat-idxs 0 dim 0 nr (fx* row-off dim) out)))
              (export-stripes-lp sts si ns chs (fx+ ci 1) nc feat-idxs dim ncols (fx+ row-off nr) max-rows out1)))))
       ((fx>= si ns) out)
       (t
@@ -121,23 +124,39 @@
       (dot-f32-slice q v base (fx+ i 1) dim
                      (f64+ acc (f64* (f32-vec-ref q i) (f32-vec-ref v (fx+ base i)))))))
 
-  ;; Score surviving non-null rows in chunk ch for filtered ANN_TOPK (exact fallback guarantees recall=1.0).
+  ;; Entry k of xs, counted from 1, or nil when there are fewer.
+  (def- kth-pair ((xs (list (pair i64 f64))) (k i64)) -> (? (pair i64 f64))
+    (if (or (null xs) (fx<= k 1)) (car xs) (kth-pair (cdr xs) (fx- k 1))))
+
+  ;; Score the selected non-NULL rows of a chunk for filtered ANN_TOPK (exact, so recall is 1.0). With k = 0, acc collects
+  ;; every row. With k > 0, it collects m candidates, those better than kth, the k-th best row so far (nil if unknown), and
+  ;; is cut to the best k in order whenever it holds 4 * k of them and at the end. Such a pass gives up with an error on a
+  ;; NaN, whose bits the order of a full sort may expose, and on an id outside the fixnum range.
   (def- score-chunk-loop ((emb-v f32-vec) (emb-valid (? i64-vec)) (dim i64)
-                          (id-v i64-vec) (id-valid (? i64-vec)) (q f32-vec)
-                          (sel-idx i32-vec) (i i64) (n i64) (acc (list (pair i64 f64))))
-                          -> (list (pair i64 f64))
-    (if (fx>= i n)
-      acc
-      (let ((r (i32-vec-ref sel-idx i)))
-        (if (and (c/dw-valid-get id-valid r) (c/dw-valid-get emb-valid r))
-          (let ((sc (dot-f32-slice q emb-v (fx* r dim) 0 dim 0.0)))
-            (score-chunk-loop emb-v emb-valid dim id-v id-valid q sel-idx (fx+ i 1) n
-                              (cons (cons (i64-vec-ref id-v r) sc) acc)))
-          (score-chunk-loop emb-v emb-valid dim id-v id-valid q sel-idx (fx+ i 1) n acc)))))
+                          (id-v i64-vec) (id-valid (? i64-vec)) (q f32-vec) (sel-idx i32-vec) (i i64) (n i64)
+                          (k i64) (m i64) (kth (? (pair i64 f64))) (acc (list (pair i64 f64))))
+                          -> (res/Result (list (pair i64 f64)) s/DwErr)
+    (cond
+      ((and (fx> k 0) (or (fx>= i n) (fx>= m (fxshl k 2))))
+       (let ((best (take-k (sort-scores-desc acc) k nil)))
+         (if (fx>= i n)
+           (res/Ok best)
+           (score-chunk-loop emb-v emb-valid dim id-v id-valid q sel-idx i n k k (kth-pair best k) best))))
+      ((fx>= i n) (res/Ok acc))
+      (t
+       (let ((r (i32-vec-ref sel-idx i)))
+         (if (not (and (c/dw-valid-get id-valid r) (c/dw-valid-get emb-valid r)))
+           (score-chunk-loop emb-v emb-valid dim id-v id-valid q sel-idx (fx+ i 1) n k m kth acc)
+           (let ((sc (dot-f32-slice q emb-v (fx* r dim) 0 dim 0.0)) (id (i64-vec-ref id-v r)))
+             (cond
+               ((and (fx> k 0) (or (not (f64= sc sc)) (not (fixnump id)))) (res/Err (s/DwErrInvalidArg "")))
+               ((and (not (null kth)) (not (topk-better-p id sc (car kth) (cdr kth))))
+                (score-chunk-loop emb-v emb-valid dim id-v id-valid q sel-idx (fx+ i 1) n k m kth acc))
+               (t (score-chunk-loop emb-v emb-valid dim id-v id-valid q sel-idx (fx+ i 1) n k (fx+ m 1) kth (cons (cons id sc) acc))))))))))
 
   ;; Score filtered chunks [ci..nc) across one stripe, skipping rows where id-col or emb-col is NULL.
   (def- score-stripe-chunks ((sc s/DwSchema) (chs (pvec c/DwChunk)) (id-col i64) (emb-col i64)
-                             (q f32-vec) (pred (? p/DwPred)) (ci i64) (nc i64)
+                             (q f32-vec) (pred (? p/DwPred)) (ci i64) (nc i64) (k i64)
                              (acc (list (pair i64 f64)))) -> (res/Result (list (pair i64 f64)) s/DwErr)
     (if (fx>= ci nc)
       (res/Ok acc)
@@ -158,26 +177,27 @@
                       ((res/Err e) (res/Err e))
                       ((res/Ok sel1)
                        (if (fx= (c/dwselvec-len sel1) 0)
-                         (score-stripe-chunks sc chs id-col emb-col q pred (fx+ ci 1) nc acc)
-                         (score-stripe-chunks sc chs id-col emb-col q pred (fx+ ci 1) nc
-                                              (score-chunk-loop emb-v emb-valid dim id-v id-valid q
-                                                                (c/dwselvec-idx sel1) 0 (c/dwselvec-len sel1) acc))))))))
+                         (score-stripe-chunks sc chs id-col emb-col q pred (fx+ ci 1) nc k acc)
+                         (match (score-chunk-loop emb-v emb-valid dim id-v id-valid q (c/dwselvec-idx sel1) 0 (c/dwselvec-len sel1)
+                                  k (if (fx= k 0) 0 (length acc)) (if (fx= k 0) nil (kth-pair acc k)) acc)
+                           ((res/Err e) (res/Err e))
+                           ((res/Ok acc1) (score-stripe-chunks sc chs id-col emb-col q pred (fx+ ci 1) nc k acc1)))))))))
                (_ (res/Err (s/DwErrTypeError "ANN_TOPK embedding column must be DwFixedF32")))))
             (_ (res/Err (s/DwErrTypeError "ANN_TOPK id column must be DwI64"))))))))
 
   ;; Score across all surviving stripes [si..ns).
   (def- score-all-stripes ((sc s/DwSchema) (sts (pvec c/DwStripe)) (id-col i64) (emb-col i64)
-                           (q f32-vec) (pred (? p/DwPred)) (si i64) (ns i64)
+                           (q f32-vec) (pred (? p/DwPred)) (si i64) (ns i64) (k i64)
                            (acc (list (pair i64 f64)))) -> (res/Result (list (pair i64 f64)) s/DwErr)
     (if (fx>= si ns)
       (res/Ok acc)
       (let ((st (pvec-ref sts si)))
         (if (es/dw-stripe-pruned-p sc st pred)
-          (score-all-stripes sc sts id-col emb-col q pred (fx+ si 1) ns acc)
+          (score-all-stripes sc sts id-col emb-col q pred (fx+ si 1) ns k acc)
           (match (score-stripe-chunks sc (c/dwstripe-chunks st) id-col emb-col q pred
-                                      0 (pvec-len (c/dwstripe-chunks st)) acc)
+                                      0 (pvec-len (c/dwstripe-chunks st)) k acc)
             ((res/Err e) (res/Err e))
-            ((res/Ok acc1) (score-all-stripes sc sts id-col emb-col q pred (fx+ si 1) ns acc1)))))))
+            ((res/Ok acc1) (score-all-stripes sc sts id-col emb-col q pred (fx+ si 1) ns k acc1)))))))
 
   ;; Merge-sort (id . score) pairs by score DESC, id ASC.
   (def- merge-scores ((a (list (pair i64 f64))) (b (list (pair i64 f64))) (acc (list (pair i64 f64))))
@@ -206,6 +226,14 @@
   (def- take-k ((xs (list (pair i64 f64))) (k i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
     (if (or (fx<= k 0) (null xs)) (reverse acc) (take-k (cdr xs) (fx- k 1) (cons (car xs) acc))))
 
+  ;; Top k rows of the stripes, keeping only the best b while scoring when b > 0. Any error of such a bounded pass is left
+  ;; to a full one (b = 0), which decides what to report.
+  (def- topk-pass ((sc s/DwSchema) (sts (pvec c/DwStripe)) (id-col i64) (emb-col i64) (q f32-vec) (pred (? p/DwPred))
+                   (k i64) (b i64)) -> (res/Result (list (pair i64 f64)) s/DwErr)
+    (match (score-all-stripes sc sts id-col emb-col q pred 0 (pvec-len sts) b nil)
+      ((res/Ok scored) (res/Ok (if (fx> b 0) scored (take-k (sort-scores-desc scored) k nil))))
+      ((res/Err e) (if (fx> b 0) (topk-pass sc sts id-col emb-col q pred k 0) (res/Err e)))))
+
   ;; Execute filtered Top-K inner-product retrieval (exact recall=1.0). Requires DwI64 id-col and
   ;; DwFixedF32 emb-col; rows where either id-col or emb-col is NULL are skipped.
   (def dw-ann-topk-filtered ((tbl c/DwTable) (id-col i64) (emb-col i64) (query f32-vec)
@@ -221,10 +249,8 @@
              ((s/DwFixedF32 dim)
               (if (not (fx= (f32-vec-len query) dim))
                 (res/Err (s/DwErrInvalidArg "ANN_TOPK query dimension mismatch"))
-                (let ((sts (c/dwtable-stripes tbl)))
-                  (match (score-all-stripes sc sts id-col emb-col query pred 0 (pvec-len sts) nil)
-                    ((res/Err e) (res/Err e))
-                    ((res/Ok scored) (res/Ok (take-k (sort-scores-desc scored) k nil)))))))
+                (topk-pass sc (c/dwtable-stripes tbl) id-col emb-col query pred k
+                  (if (and (fx> k 0) (fx<= k 32) (fx>= (c/dwtable-total-rows tbl) (fxshl k 3))) k 0))))
              (_ (res/Err (s/DwErrTypeError "ANN_TOPK embedding column must be DwFixedF32")))))
           (_ (res/Err (s/DwErrTypeError "ANN_TOPK id column must be DwI64")))))))
 
