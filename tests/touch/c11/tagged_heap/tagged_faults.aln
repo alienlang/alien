@@ -35,7 +35,9 @@
   ;; Faults in the host and SDK leaves: fields of an event, a node, a pinned array, a file and a state with its output.
   (def- host-faults () -> (list (tuple str str str str))
     (let ((sdk "ext/touch/android/sdk/am_sdk_leaf_s.aln"))
-      (list (vec "ext/touch/android/am_android_leaf_s.aln" "(if (or (< (len f) 104) (< mode 0) (> mode 2)) (return -1))"
+      (list (vec "ext/touch/android/am_android_leaf_s.aln" "(if (> (shl wb 3) bc) (return (+ -2147483648 wb)))"
+                 "(if (> (shl wb 3) bc) (return (if (< (slice-addr h) 0) -1 (+ -2147483648 wb))))" "dispatch")
+            (vec "ext/touch/android/am_android_leaf_s.aln" "(if (or (< (len f) 104) (< mode 0) (> mode 2)) (return -1))"
                  "(if (or (< (slice-addr f) 0) (< (len f) 104) (< mode 0) (> mode 2)) (return -1))" "host")
             (vec sdk "(if (or (ptr-null? st) (< st_len 36)) (return -1))\n  (let ((i i64 0))"
                  "(if (or (<= (ptr-addr st) 0) (< st_len 36)) (return -1))\n  (let ((i i64 0))" "sdk-view")

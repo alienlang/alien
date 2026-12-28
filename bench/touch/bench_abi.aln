@@ -484,7 +484,7 @@
         (vec "am_core_aot_leaf_s" "lib/touch/am_core_aot_leaf_s.aln" "-O2")
         (vec "am_core_reload_leaf_s" "lib/touch/am_core_reload_leaf_s.aln" "-O2")
         (vec "am_layout_leaf_s" "ext/touch/core/am_layout_leaf_s.aln" "-O2")
-        (vec "am_reconcile_leaf_s" "ext/touch/core/am_reconcile_leaf_s.aln" "-O2")
+        (vec "am_reconcile_leaf_s" "ext/touch/core/am_reconcile_leaf_s.als" "-O2")
         (vec "am_reload_leaf_s" "ext/touch/core/am_reload_leaf_s.als" "-Os")
         (vec "am_vm_leaf_s" "ext/touch/core/am_vm_leaf_s.als" "-O2")
         (vec "am_codec_leaf_s" "ext/touch/core/am_codec_leaf_s.als" "-Os")
@@ -502,6 +502,12 @@
                        "--file" (at sp 1) "--out-obj" out)
                  (at sp 0))))
       (if ok (babi-build-leaves dir tgt (cdr specs) (cons out acc)) nil))))
+
+;; Exercise each finite suffix spelling through the public numeric macro checker.
+(def- babi-int-suffixes-ok? ((suffixes (list str)) (valid bool)) -> bool !io
+  (if (null suffixes) t
+    (and (equal (hdr/macros-ok (cat "#define A 24" (car suffixes) "\n") (list "#define A 24") nil) valid)
+         (babi-int-suffixes-ok? (cdr suffixes) valid))))
 
 ;; Run live header_check.aln negative tests against real Clang dumps and synthetic bad inputs.
 (def- babi-test-hdr-negatives ((dir str) (cc str) (tgt str)) -> i64 (!io !fs !fs-ro !exec)
@@ -543,6 +549,10 @@
              (bad-ts-ast "Dumping timespec:\nRecordDecl struct timespec definition\n|-FieldDecl tv_sec 'unsigned long'\n`-FieldDecl tv_nsec 'long'\n")
              (bad-clk-ast "Dumping clockid_t:\nTypedefDecl clockid_t 'long'\n")
              (bad-macros "#define __SIZEOF_LONG__ 8\n#define __SIZEOF_LONG_LONG__ 8\n#define __SIZEOF_INT__ 4\n")
+             (bad-stdlib (cat dir "/stdlib.h"))
+             (_ (write-file bad-stdlib "typedef int __size_t; void *malloc(__size_t n);\n"))
+             (bad-malloc (sh/exec-cmd (list c "-std=c11" "-include" bad-stdlib "-x" "c"
+                                          "-Xclang" "-ast-dump" "-fsyntax-only" "/dev/null") ""))
              (fake-cc (cat dir "/fake_gcc.sh"))
              (_ (write-file fake-cc "#!/bin/sh\necho 'gcc (fake) 13.0'\n"))
              (_ (sh/chmod "755" fake-cc)))
@@ -558,19 +568,31 @@
              "header_check enum-ok rejects wrong enum value")
            (babi-expect (not (hdr/fns-ok ast (list (cons "am_app_destroy" "int (AmApp *)")) m nil))
              "header_check fns-ok rejects wrong function signature")
-           (babi-expect (and (hdr/fns-ok "|-FunctionDecl 0x1 malloc 'void *(__size_t)' extern\n"
+           (babi-expect (and (hdr/fns-ok (cat "|-FunctionDecl 0x1 malloc 'void *(__size_t)' extern\n"
+                                               "| `-ParmVarDecl 0x2 n '__size_t':'unsigned long'\n")
                                (list (cons "malloc" "void *(size_t)"))
                                "#define __SIZEOF_SIZE_T__ 8\n#define __SIZEOF_LONG__ 8\n#define __SIZEOF_LONG_LONG__ 8\n" nil)
-                             (not (hdr/fns-ok "|-FunctionDecl 0x1 malloc 'void *(int)' extern\n"
+                             (not (hdr/fns-ok "|-FunctionDecl 0x1 malloc 'void *(int)' extern\n| `-ParmVarDecl 0x2 n 'int'\n"
                                     (list (cons "malloc" "void *(size_t)"))
                                     "#define __SIZEOF_SIZE_T__ 8\n#define __SIZEOF_LONG__ 8\n#define __SIZEOF_LONG_LONG__ 8\n" nil))
-                             (not (hdr/fns-ok "|-FunctionDecl 0x1 malloc 'int *(__size_t)' extern\n"
+                             (not (hdr/fns-ok "|-FunctionDecl 0x1 malloc 'int *(__size_t)' extern\n| `-ParmVarDecl 0x2 n '__size_t':'unsigned long'\n"
                                     (list (cons "malloc" "void *(size_t)"))
                                     "#define __SIZEOF_SIZE_T__ 8\n#define __SIZEOF_LONG__ 8\n#define __SIZEOF_LONG_LONG__ 8\n" nil))
-                             (not (hdr/fns-ok "|-FunctionDecl 0x1 malloc 'void *(__size_t)' extern\n"
+                             (not (hdr/fns-ok "|-FunctionDecl 0x1 malloc 'void *(__size_t)' extern\n| `-ParmVarDecl 0x2 n '__size_t':'unsigned long'\n"
                                     (list (cons "malloc" "int *(__size_t)"))
                                     "#define __SIZEOF_SIZE_T__ 8\n#define __SIZEOF_LONG__ 8\n#define __SIZEOF_LONG_LONG__ 8\n" nil)))
-             "header_check fns-ok accepts Clang 23 malloc __size_t and rejects bad width/return")
+             "header_check fns-ok resolves Clang 23 malloc __size_t and rejects bad width/return")
+           (babi-expect (and (fx= (at bad-malloc 0) 0)
+                             (babi-has-sub (at bad-malloc 1) "'__size_t':'int'")
+                             (not (hdr/fns-ok (at bad-malloc 1) (list (cons "malloc" "void *(size_t)")) m nil)))
+             "header_check fns-ok rejects live typedef int __size_t malloc stub")
+           (babi-expect (not (hdr/fns-ok
+                               (cat "TypedefDecl 0x1 __size_t 'int'\n"
+                                    "|-FunctionDecl 0x2 malloc 'void *(__size_t)' extern\n"
+                                    "| `-ParmVarDecl 0x3 '__size_t':'int'\n")
+                               (list (cons "malloc" "void *(size_t)"))
+                               "#define __SIZEOF_SIZE_T__ 8\n#define __SIZEOF_LONG__ 8\n#define __SIZEOF_LONG_LONG__ 8\n" nil))
+             "header_check fns-ok rejects signed __size_t typedef despite its name")
            (babi-expect (and (hdr/macros-ok "#define A 60U\n#define B (24U)\n"
                                (list "#define A 60" "#define B 24") nil)
                              (not (hdr/macros-ok "#define A 61U\n" (list "#define A 60") nil))
@@ -579,17 +601,26 @@
                              (hdr/macros-ok "#define A 0b11000\n" (list "#define A 24") nil)
                              (not (hdr/macros-ok "#define A 18446744073709551640U\n" (list "#define A 24") nil)))
              "header_check macros-ok compares integer literals numerically with strict base and overflow checks")
+           (babi-expect (and (not (hdr/macros-ok "#define A 24UU\n" (list "#define A 24") nil))
+                             (not (hdr/macros-ok "#define A 24LLL\n" (list "#define A 24") nil))
+                             (hdr/macros-ok "#define A +24\n#define B (+24U)\n"
+                               (list "#define A 24" "#define B 24") nil))
+             "header_check macros-ok rejects 24UU/24LLL and accepts unary +24/(+24U)")
+           (babi-expect (and (babi-int-suffixes-ok? '("" "u" "U" "l" "L" "ll" "LL" "ul" "uL" "Ul" "UL" "lu" "lU" "Lu" "LU"
+                                                      "ull" "uLL" "Ull" "ULL" "llu" "llU" "LLu" "LLU") t)
+                             (babi-int-suffixes-ok? '("lL" "Ll" "uLl" "UlL" "lLu" "LlU" "lul" "UU" "LLL") nil))
+             "header_check macros-ok accepts valid C suffix cases and rejects mixed-case long-long or repeated markers")
            (babi-expect (let ((m8 "#define __SIZEOF_SIZE_T__ 8\n#define __SIZEOF_LONG__ 8\n#define __SIZEOF_LONG_LONG__ 8\n"))
                           (and (not (hdr/fns-ok
-                                      (cat "|-FunctionDecl 0x1 <stdlib.h:1:1> col:1 implicit malloc 'void *(unsigned long)' extern\n"
-                                           "|-FunctionDecl 0x2 prev 0x1 <stdlib.h:2:1> col:1 malloc 'void *(int)' extern\n")
+                                      (cat "|-FunctionDecl 0x1 <stdlib.h:1:1> col:1 implicit malloc 'void *(unsigned long)' extern\n| `-ParmVarDecl 0x3 'unsigned long'\n"
+                                           "|-FunctionDecl 0x2 prev 0x1 <stdlib.h:2:1> col:1 malloc 'void *(int)' extern\n| `-ParmVarDecl 0x4 n 'int'\n")
                                       (list (cons "malloc" "void *(size_t)")) m8 nil))
                                (not (hdr/fns-ok
                                       (cat "|-FunctionDecl 0x1 <stdlib.h:1:1> col:1 implicit free 'void (void *)' extern\n"
                                            "|-FunctionDecl 0x2 prev 0x1 <stdlib.h:2:1> col:1 free 'int (void *)' extern\n")
                                       (list (cons "free" "void (void *)")) m8 nil))
                                (not (hdr/fns-ok
-                                      "|-FunctionDecl 0x1 <stdlib.h:1:1> col:1 implicit malloc 'void *(unsigned long)' extern\n"
+                                      "|-FunctionDecl 0x1 <stdlib.h:1:1> col:1 implicit malloc 'void *(unsigned long)' extern\n| `-ParmVarDecl 0x2 'unsigned long'\n"
                                       (list (cons "malloc" "void *(size_t)")) m8 nil))))
              "header_check fns-ok ignores implicit FunctionDecls and rejects drifted header decls")
            (babi-expect (not (hdr/clock-monotonic-ok m "" wrong-cid nil))
@@ -679,8 +710,7 @@
 ;; Core C sources for linking app hosts and engine drivers.
 (def- babi-core-c () -> (list str)
   (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_codec.c"
-        "ext/touch/core/am_layout.c" "ext/touch/core/am_reconcile.c"
-        "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"
+        "ext/touch/core/am_layout.c" "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"
         "ext/touch/core/am_vm.c"))
 
 ;; Build and verify app_first_frame and app_turns (AOT + VM fallback) end-to-end plus Valgrind 0xb4.

@@ -101,8 +101,8 @@
         ((equal (car paths) path) (without (cdr paths) path))
         (t (cons (car paths) (without (cdr paths) path)))))
 
-;; The historical runtime calls the reconciler in am_reconcile.c, which am_runtime.c now contains. Return the common
-;; objects with that file and its leaf in place of the current leaf. The header no longer has its scratch macro.
+;; The historical Git inputs retain am_reconcile.c and its .aln leaf; today's am_runtime.c keeps only a thin wrapper
+;; around am_reconcile_leaf_s.als. Substitute the historical objects; the current header lacks their scratch macro.
 (def- historical-reconciler ((cc str) (dir str) (defs (list str)) (base str) (common (list str))) -> (list str) (!fs !exec)
   (let ((src (cat dir "/original_reconcile.c")) (obj (cat dir "/original_reconcile.o"))
         (leaf-src (cat dir "/original_reconcile_leaf.aln")) (leaf (cat dir "/original_reconcile_leaf.o"))

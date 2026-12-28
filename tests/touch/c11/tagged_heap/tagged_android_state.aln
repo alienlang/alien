@@ -285,6 +285,16 @@
         (plan 4 mq 49 256 256 (vec 77 3 5 5) (list 36 24 49)) (plan 5 ef 44 256 64 (vec 1 0 0 0) (list 44 48 44))
         (plan 8 bp n 1024 0 (vec 48 0 0 0) (list 32 0 20)) (plan 9 ef 44 13120 0 (vec 0 0 0 0) (list 13120 0 44))
         (plan 12 ef 44 176 0 (vec 0 0 0 0) (list 176 0 44)) (plan 18 bp n 2048 0 (vec 2 48 0 0) (list 1024 0 n))
+        ;; Op 18 needs min(4 + 9 * op_count, floor(packet_bytes / 2) + 8) words. Both heap runs retry the same header.
+        (let* ((op-words (+ 4 (* 9 (ffi-read-i32 bp 16))))
+               (wire-words (+ (fxshr n 1) 8))
+               (required (if (< op-words wire-words) op-words wire-words))
+               (bytes (* required 8))
+               (sentinel (list -7 -11 -13)))
+          (longs! out 0 sentinel)
+          (eq! (s-plan 18 bp 24 n (- bytes 8) 0 out 24 2 48 0 0) (+ -2147483648 required) "short-tape plan 18")
+          (holds! out 0 sentinel "short-tape plan 18 leaves output extents untouched")
+          (plan 18 bp n bytes 0 (vec 2 48 0 0) (list bytes 0 n)))
         "")))
 
   ;; The dispatcher, the wide results and the planner.
