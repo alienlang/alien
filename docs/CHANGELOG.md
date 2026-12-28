@@ -129,6 +129,15 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   The C wrapper shrinks from 321 to 308 lines, with 13,654 parity cases and 26 detected mutants.
 
 - The CLAP adapter uses Typed Alien-S for event scheduling, note-off drain, and batch transitions.
+- **AlienKey file permissions:** `tools/alienkey.aln` now refuses a store that belongs to another user, a slot that group
+  or others can access, and a directory or anchor that they can write. Run `chmod 700` on the directory and `chmod 600`
+  on its files to open such a store again. New files are created exclusively, checked for mode `0600` before any data goes
+  in, and synced before and after the rename. `init` and `restore` with `--force` remove the old slot, which used to stay,
+  and without it they refuse a slot that has no anchor. On Windows, where files can't be kept private this way, every
+  command that uses a store is refused before it reads a password. The same happens when the current directory can't be read.
+  An `import` with an even number of rows used to overwrite the live slot, so a crash before the anchor was written lost the
+  store. Now no change writes to the live slot. `backup` and `restore` refuse a backup file inside the store directory. See
+  [Store File Permissions](os/os-vault.md#store-file-permissions-toolsalienkeyaln).
 
 - Moved 33 benchmark files from `bench/ml/` into its `h100/`, `a100/` and `standalone/` folders. Seven
   standalone files changed only the paths in their usage text and commands, and the rest did not change a byte. The H100 certs and collectors now find each source by its recorded name, scan `bench/ml/` and
