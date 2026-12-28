@@ -1,0 +1,54 @@
+;;; Deterministic mutated EXIF payloads across TIFF, JPEG, WebP, and sniff APIs.
+
+(module exif.mutants
+  (export run-mutants)
+  (import result :as res)
+  (import media_exif :as mex)
+  (import exif.fixtures :only (str->u8))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. 1,000 deterministic mutated EXIF payloads (zero traps, zero crashes)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Deterministic 32-bit LCG step.
+  (def- lcg ((s i64)) -> i64
+    (fxand (fx+ (fx* s 1664525) 1013904223) 4294967295))
+
+  ;; Mutates a seed byte string by flipping/truncating/splicing deterministically from state s.
+  (def- mutate-bytes ((seed str) (s i64)) -> str
+    (let* ((n (len seed))
+           (op (fxand s 3))
+           (s1 (lcg s))
+           (pos (if (fx= n 0) 0 (fxmod s1 n)))
+           (s2 (lcg s1))
+           (val (fxand s2 255)))
+      (cond
+        ((fx= n 0) "")
+        ((fx= op 0) (sub seed 0 pos))
+        ((fx= op 1) (cat (sub seed 0 pos) (bytes-byte val) (sub seed (fx+ pos 1) n)))
+        ((fx= op 2) (cat (sub seed 0 pos) (bytes-byte val) (sub seed pos n)))
+        (t (let ((p2 (if (fx< (fx+ pos 1) n) (fx+ pos 1) pos)))
+             (cat (sub seed 0 pos) (bytes-byte (fxor (byte seed pos) val))
+                  (bytes-byte (fxand (fxshr s2 8) 255)) (sub seed p2 n)))))))
+
+  ;; Verifies a Result<i64, str> EXIF probe outcome is either Err or Ok in [1, 8].
+  (def- valid-exif-res? ((r (res/Result i64 str))) -> bool
+    (match r
+      ((res/Err _) t)
+      ((res/Ok v) (and (fx>= v 1) (fx<= v 8)))))
+
+  ;; Runs 1,000 deterministic mutated EXIF payloads across TIFF (str & u8-vec), JPEG, WebP, and sniff APIs.
+  (def run-mutants ((i i64) (n i64) (s i64) (s-tiff str) (s-jpg str) (s-webp str)) -> bool
+    (if (fx>= i n)
+      t
+      (let* ((s1 (lcg s))
+             (kind (fxmod i 3))
+             (base (cond ((fx= kind 0) s-tiff) ((fx= kind 1) s-jpg) (t s-webp)))
+             (mut (mutate-bytes base s1))
+             (ok (and (valid-exif-res? (mex/exif-parse-tiff-orientation mut 0 (len mut)))
+                      (valid-exif-res? (mex/exif-parse-tiff-orientation-u8 (str->u8 mut) 0 (len mut)))
+                      (valid-exif-res? (mex/exif-jpeg-orientation mut))
+                      (valid-exif-res? (mex/exif-webp-orientation mut))
+                      (let ((sn (mex/exif-sniff-orientation mut)))
+                        (and (fx>= sn 1) (fx<= sn 8))))))
+        (if ok (run-mutants (fx+ i 1) n s1 s-tiff s-jpg s-webp) nil)))))
