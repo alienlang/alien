@@ -70,7 +70,7 @@
     (let ((bytes i64 (* c elem_sz))) (if (<= bytes 0) (return 0)))
     (return c)))
 
-;; ShadowTree words, pinned by am_ios_reconciler.c: 0 base, 2 nodes, 4 id index (6 capacity, 7 count), 8 field index, 12
+;; Words of one tree (160 bytes, two of them start AmIosHost): 0 base, 2 nodes, 4 id index (6 capacity, 7 count), 8 field index, 12
 ;; list index, 16 committed id index (18 capacity), 20 committed nodes, 22 count, 23 capacity, 24 main root, 25..32 modal
 ;; roots, 33 modal count, 34 step, 35 arg, 36 end, 37 at, 38 run
 ;; (first deferred frame, or 2^32 - 1). An address or index entry pointer takes two words.
@@ -78,7 +78,10 @@
 ;; Typed view of a caller-owned address read from ShadowTree, ShadowNode or AmBpOp. 0 stays a NULL pointer.
 (def- ios_ptr ((addr i64)) -> (values (ptr u32 mut) i64) (return (values addr 0)))
 (def- ios_ptr64 ((a i64) (b i64)) -> (values (ptr i64 mut) (ptr i64)) (return (values a b)))
+(def- ios_ptr8 ((a i64)) -> (values (ptr u8 mut) i64) (return (values a 0)))
 
+(def- ios_put64 ((p (ptr u32 mut)) (w i64) (v i64)) -> i64
+  (ptr-put-u32! p w (bit-and v 4294967295)) (ptr-put-u32! p (+ w 1) (shr v 32)) (return 0))
 ;; Little-endian 64-bit field at word `w`: an address or a Q4 position.
 (def- ios_w64 ((p (ptr u32)) (w i64)) -> i64
   (return (bit-or (ptr-load-u32 p w) (shl (ptr-load-u32 p (+ w 1)) 32))))
@@ -109,16 +112,13 @@
         (set! ign (call-leaf am_ios_s_index_op idx (bit-or icap 4294967296) (ptr-load-u32 scrolls (shl slot 3)) (+ slot 1)))))
     (return last)))
 
-;; PendingScroll (32B=8 u32) ops: meta[3]={cnt,idx_cap,arg}; mode 0=slot, 1=rm, 2=retire_acks(12B), 3=retire_jumps(320B).
+;; PendingScroll (32B=8 u32) ops: meta[3]={cnt,idx_cap,arg}; mode 0=slot, 2=retire_acks(12B), 3=retire_jumps(320B).
 (def am_ios_s_pending_op ((scrolls (ptr u32 mut)) (idx (ptr u32 mut)) (extra (ptr u32)) (meta (ptr i64 mut)) (mode i64)) -> i64
   (if (or (ptr-null? meta) (ptr-null? idx)) (return -1))
   (let ((cnt i64 (ptr-load-i64 meta 0)) (icap i64 (ptr-load-i64 meta 1)) (arg i64 (ptr-load-i64 meta 2)))
     (if (or (< cnt 0) (< icap 0)) (return -1))
     (if (= mode 0) (let ((s i64 (call-leaf am_ios_s_index_get idx icap arg))) (return (if (> s 0) (- s 1) -1))))
     (if (ptr-null? scrolls) (return -1))
-    (if (= mode 1)
-      (let ((nr i64 (call-leaf am_ios_s_pending_rm scrolls idx icap cnt arg)))
-        (if (< nr 0) (return -1)) (ptr-put-i64! meta 0 nr) (return nr)))
     (if (or (= mode 2) (= mode 3))
       (let ((i i64 0) (rem i64 cnt))
         (if (or (< arg 0) (and (> arg 0) (ptr-null? extra))) (return -1))
@@ -253,9 +253,7 @@
   (if (= mode 1)
     (progn
       (if (or (ptr-null? other) (!= (bit-and (ptr-load-u32 other 4) 255) 9)) (return a))
-      (let ((wo i64 (bit-or (ptr-load-u32 other 36) (shl (ptr-load-u32 other 37) 32)))
-            (lb i64 (bit-or (ptr-load-u32 other 34) (shl (ptr-load-u32 other 35) 32))))
-        (return (+ (- wo lb) a)))))
+      (return (+ (- (call-leaf ios_w64 other 36) (call-leaf ios_w64 other 34)) a))))
   (if (ptr-null? node) (return -1))
   (if (= mode 2)
     (let* ((ch i64 (sar (shl (ptr-load-u32 node 6) 32) 32)) (h i64 (sar (shl (ptr-load-u32 node 10) 32) 32))
@@ -268,8 +266,7 @@
       (if (ptr-null? other) (return -1))
       (let* ((hf i64 (bit-and (ptr-load-u32 node 18) 255)) (ry i64 (sar (shl (ptr-load-u32 node 8) 32) 32))
              (rh i64 (sar (shl (ptr-load-u32 node 10) 32) 32)) (ih i64 (sar (shl (ptr-load-u32 other 30) 32) 32))
-             (wo i64 (bit-or (ptr-load-u32 other 36) (shl (ptr-load-u32 other 37) 32)))
-             (lb i64 (bit-or (ptr-load-u32 other 34) (shl (ptr-load-u32 other 35) 32)))
+             (wo i64 (call-leaf ios_w64 other 36)) (lb i64 (call-leaf ios_w64 other 34))
              (py i64 (if (= (bit-and (ptr-load-u32 other 4) 255) 9) (+ (- wo lb) ry) ry)))
         (return (if (or (= hf 0) (!= ry (* a ih)) (!= rh ih) (< py -536870912) (> py 536870911)) -1 0)))))
   (if (= mode 4)
@@ -319,10 +316,8 @@
     (let* ((tot i64 (ptr-load-u32 node 27)) (fst i64 (ptr-load-u32 node 28))
            (end i64 (ptr-load-u32 node 29)) (ih i64 (sar (shl (ptr-load-u32 node 30) 32) 32)))
       (if (or (> tot 16777216) (< ih 16) (> ih 65536) (> fst end) (> end tot) (> (- end fst) 256) (!= ccnt (- end fst))) (return -1))
-      (let* ((ch i64 (bit-or (ptr-load-u32 node 32) (shl (ptr-load-u32 node 33) 32)))
-             (lb i64 (bit-or (ptr-load-u32 node 34) (shl (ptr-load-u32 node 35) 32)))
-             (wo i64 (bit-or (ptr-load-u32 node 36) (shl (ptr-load-u32 node 37) 32)))
-             (rst i64 (bit-or (ptr-load-u32 node 38) (shl (ptr-load-u32 node 39) 32)))
+      (let* ((ch i64 (call-leaf ios_w64 node 32)) (lb i64 (call-leaf ios_w64 node 34)) (wo i64 (call-leaf ios_w64 node 36)) 
+             (rst i64 (call-leaf ios_w64 node 38))
              (ech i64 (* tot ih)) (ewo i64 (* fst ih)) (span i64 (* (- end fst) ih))
              (max_s i64 (if (> ech nh) (- ech nh) 0)))
         (if (or (!= ch ech) (!= wo ewo) (> (* span scale_q4) 536870912) (< rst 0) (> rst max_s)) (return -1))
@@ -369,21 +364,13 @@
               (let ((c i64 (at sbuf i)))
                 (if (not (or (and (>= c 97) (<= c 122)) (and (>= c 48) (<= c 57)) (= c 46) (= c 95) (= c 45))) (return -1)))
               (set! i (+ i 1)))
-            (if (!= nklen 0)
-              (let ((j i64 0))
-                (if (!= nklen slen) (return -1))
-                (while (< j slen)
-                  (let ((w i64 (ptr-load-u32 node (+ 63 (shr j 2)))) (sh i64 (shl (bit-and j 3) 3)))
-                    (if (!= (bit-and (shr w sh) 255) (at sbuf j)) (return -1)))
-                  (set! j (+ j 1)))
-                (return 0))
-              (let ((j i64 0))
-                (while (< j slen)
-                  (let* ((wi i64 (+ 63 (shr j 2))) (sh i64 (shl (bit-and j 3) 3))
-                         (cur i64 (ptr-load-u32 node wi)) (msk i64 (bit-not (shl 255 sh))))
-                    (ptr-put-u32! node wi (bit-or (bit-and cur msk) (shl (at sbuf j) sh))))
-                  (set! j (+ j 1)))
-                (ptr-put-u32! node 17 (bit-or (bit-and (ptr-load-u32 node 17) 4278255615) (shl slen 16))) (return 0)))))
+            (let-mv ((nk (ptr u8 mut)) (x i64)) (call-leaf ios_ptr8 (+ (ptr-addr node) 252))
+              (if (and (!= nklen 0) (!= nklen slen)) (return -1))
+              (set! i 0)
+              (while (< i slen)
+                (if (= nklen 0) (ptr-put-u8! nk i (at sbuf i)) (if (!= (at nk i) (at sbuf i)) (return -1)))
+                (set! i (+ i 1))))
+            (ptr-put-u32! node 17 (bit-or (bit-and (ptr-load-u32 node 17) 4278255615) (shl slen 16))) (return 0)))
         (if (= pid 109)
           (let ((i i64 0))
             (if (or (!= vk 12) (> slen 8192)) (return -1))
@@ -415,10 +402,8 @@
         (ptr-put-u32! node 26 lid) (ptr-put-u32! node 27 (ptr-load-u32 op_w 16))
         (ptr-put-u32! node 28 (ptr-load-u32 op_w 17)) (ptr-put-u32! node 29 (ptr-load-u32 op_w 18))
         (ptr-put-u32! node 30 (ptr-load-u32 op_w 21))
-        (ptr-put-u32! node 32 (ptr-load-u32 op_w 22)) (ptr-put-u32! node 33 (ptr-load-u32 op_w 23))
-        (ptr-put-u32! node 34 (bit-and lb 4294967295)) (ptr-put-u32! node 35 (bit-and (shr lb 32) 4294967295))
-        (ptr-put-u32! node 36 (ptr-load-u32 op_w 24)) (ptr-put-u32! node 37 (ptr-load-u32 op_w 25))
-        (ptr-put-u32! node 38 (ptr-load-u32 op_w 26)) (ptr-put-u32! node 39 (ptr-load-u32 op_w 27))
+        (set! lb (call-leaf ios_put64 node 34 lb)) (set! lb (call-leaf ios_put64 node 32 (call-leaf ios_w64 op_w 22)))
+        (set! lb (call-leaf ios_put64 node 36 (call-leaf ios_w64 op_w 24))) (set! lb (call-leaf ios_put64 node 38 (call-leaf ios_w64 op_w 26)))
         (ptr-put-u32! node 40 sgen) (ptr-put-u32! node 41 jseq)
         (ptr-put-u32! node 19 (bit-or (ptr-load-u32 node 19) 256))))
     (if (>= op 14)
@@ -481,7 +466,7 @@
     (if (>= sl 0) (return (values n sl)))
     (let-mv ((d (ptr u32 mut)) (ds i64)) (call-leaf ios_own tr n sl id) (return (values d ds)))))
 
-;; Ask C to grow one array and resume in `phase`: kind 1=nodes, 2=children of slot tr.at, 5=the same plus one, 3=fields,
+;; Ask for room in one array and resume in `phase`: kind 1=nodes, 2=children of slot tr.at, 5=the same plus one, 3=fields,
 ;; 4=lists.
 (def- ios_grow ((tr (ptr u32 mut)) (kind i64) (phase i64)) -> i64
   (ptr-put-u32! tr 34 (bit-or (bit-and (ptr-load-u32 tr 34) 65535) (shl phase 16)))
@@ -754,8 +739,7 @@
 
 ;; Claim root `id` for `role` (1 main, 3 modal): 0, -1 or a grow request. Role 0 checks that DESTROY may drop the node and
 ;; returns its staged slot instead of 0.
-(def- ios_root ((tr (ptr u32 mut)) (id i64)
-                (role i64)) -> i64
+(def- ios_root ((tr (ptr u32 mut)) (id i64) (role i64)) -> i64
   (let-mv ((n (ptr u32 mut)) (sl i64)) (call-leaf ios_stage tr id)
     (if (= sl 0) (return -1))
     (if (< sl 0) (return (call-leaf ios_grow tr 1 0)))
@@ -765,15 +749,11 @@
       (return -1))
     (return sl)))
 
-;; Pass 1 over decoded ops tr.arg..tr.end: 0 when all are done, or a positive value with tr.arg at the op that C finishes:
+;; Pass 1 over decoded ops tr.arg..tr.end: 0 when all are done, or a positive value with tr.arg at the op that ios_pass1_op finishes:
 ;; the slot whose child array DESTROY frees, 1 for PRESENT_STACK, and the staged slot for the opcodes of
 ;; am_ios_s_pass1_scroll. Else an error or a grow request that repeats this op.
 (def- ios_ops ((tr (ptr u32 mut)) (ops (ptr u32 mut))) -> i64
-  (let ((i i64 (ptr-load-u32 tr 35))
-        (n i64 (ptr-load-u32 tr 36))
-        (r i64 0)
-        (k i64 0)
-        (id i64 0))
+  (let ((i i64 (ptr-load-u32 tr 35)) (n i64 (ptr-load-u32 tr 36)) (r i64 0) (k i64 0) (id i64 0))
     (while (< i n)
       (let-mv ((op (ptr u32 mut)) (x i64))
         (call-leaf ios_ptr (+ (ptr-addr ops) (* i 136)))
@@ -829,7 +809,7 @@
 ;; One allocation-free step over the staged ShadowTree `tr` and its committed base. tr.step is 0 pass-1 ops, 1 claim modal
 ;; roots, 2 final check, 3 published count, 4 next pass-2 plan or 5 land deferred frames, with flags in bits 8..15; tr.arg
 ;; is an op index, node index or count, and tr.end bounds the ops. A step that needs room keeps its resume point in `tr` and
-;; returns 2^62 + the array to grow (ios_grow); C grows that array and calls again. Else a step result, or a negative
+;; returns 2^62 + the array to grow (ios_grow); ios_room_step grows it and the step runs again. Else a step result, or a negative
 ;; AM_ERR_* code.
 (def am_ios_s_tree_walk ((tr (ptr u32 mut)) (op (ptr u32 mut))) -> i64
   (let ((k i64 (bit-and (ptr-load-u32 tr 34) 255)) (i i64 0) (r i64 (ptr-load-u32 tr 35)))
@@ -871,7 +851,7 @@
 (def- ios_owns ((n (ptr u32 mut)) (v i64)) -> i64
   (ptr-put-u32! n 18 (bit-or (bit-and (ptr-load-u32 n 18) 4294902015) (shl v 8))) (return 0))
 
-;; Empty the staged tree for reuse. C has already freed every child array the tree owns, so this only clears the
+;; Empty the staged tree for reuse. Every child array the tree owned is already free, so this only clears the
 ;; indexes: a dense id index is zeroed in one walk, a sparse one loses just the ids this patch staged, and a field
 ;; or list entry goes only when it still names the node that claimed it. The arrays and their capacities stay.
 (def- ios_discard ((tr (ptr u32 mut))) -> i64
@@ -894,7 +874,7 @@
       (ptr-put-u32! tr 0 0) (ptr-put-u32! tr 1 0) (return 0))))
 
 ;; Erase committed node `i`: drop its field or list claim, then move the last node into the gap. The child array
-;; comes back to the caller, because only C can free it.
+;; comes back to the caller, which has it freed.
 (def- ios_erase ((tr (ptr u32 mut)) (i i64)) -> i64
   (let-mv ((n (ptr u32 mut)) (x i64)) (call-leaf ios_slot tr i)
     (let ((kind i64 (bit-and (ptr-load-u32 n 4) 255)) (kids i64 (call-leaf ios_w64 n 22)) (ign i64 0))
@@ -908,9 +888,9 @@
       (return kids))))
 
 ;; Publish a staged tree that has a committed base. Tombstones go first, so a later node can take a freed slot, and
-;; every child array publication retires is parked in the staged node that displaced it, marked as owned: the C
+;; every child array publication retires is parked in the staged node that displaced it, marked as owned: the
 ;; discard that follows then frees exactly the arrays the old code freed, and no array is lost or freed twice.
-;; C has reserved room for the published count and for both claim indexes before the first callback ran.
+;; State 51 reserved room for the published count and for both claim indexes before the first callback ran.
 (def- ios_publish ((live (ptr u32 mut)) (stage (ptr u32 mut))) -> i64
   (let ((cnt i64 (ptr-load-u32 stage 22)) (i i64 0) (ign i64 0) (base i64 (call-leaf ios_w64 stage 2)) (lbase i64 (call-leaf ios_w64 live 2)))
     (while (< i cnt)
@@ -919,8 +899,7 @@
           (let ((sl i64 (call-leaf ios_idx live 4 0 (ptr-load-u32 n 0) 0)))
             (if (> sl 0)
               (let ((kids i64 (call-leaf ios_erase live (- sl 1))))
-                (ptr-put-u32! n 22 (bit-and kids 4294967295)) (ptr-put-u32! n 23 (bit-and (shr kids 32) 4294967295))
-                (set! ign (call-leaf ios_owns n 1)))))))
+                (set! ign (call-leaf ios_put64 n 22 kids)) (set! ign (call-leaf ios_owns n 1)))))))
       (set! i (+ i 1)))
     (set! i 0)
     (while (< i cnt)
@@ -943,21 +922,17 @@
                 (if (!= retire 0) (set! old (call-leaf ios_w64 d 22)))
                 (set! ign (call-leaf ios_copy (ptr-addr d) (ptr-addr n)))
                 (set! ign (call-leaf ios_commit d)))
-              (if (!= retire 0)
-                (progn
-                  (ptr-put-u32! n 22 (bit-and old 4294967295))
-                  (ptr-put-u32! n 23 (bit-and (shr old 32) 4294967295))
-                  (set! ign (call-leaf ios_owns n 1)))
-                (set! ign (call-leaf ios_owns n 0)))))))
+              (if (!= retire 0) (set! ign (call-leaf ios_put64 n 22 old)))
+              (set! ign (call-leaf ios_owns n (if (!= retire 0) 1 0)))))))
       (set! i (+ i 1)))
     (set! i 24)
     (while (<= i 33) (ptr-put-u32! live i (ptr-load-u32 stage i)) (set! i (+ i 1)))
     (return 0)))
 
-;; Publication and discard for ShadowTree (words above; 160 bytes, pinned beside the struct). Mode 0 empties
+;; Publication and discard of a tree (words above). Mode 0 empties
 ;; `stage` for reuse and ignores `live`. Mode 1 publishes `stage` into `live`: a tree with no base is compacted and
 ;; swapped whole, so the old committed tree becomes the stage the caller discards, while an overlay merges as
-;; ios_publish describes. Retired child arrays stay marked as owned by the stage for C to free.
+;; ios_publish describes. Retired child arrays stay marked as owned by the stage, whose drain frees them.
 (def am_ios_s_tree_publish ((live (ptr u32 mut)) (stage (ptr u32 mut)) (mode i64)) -> i64
   (if (ptr-null? stage) (return -1))
   (if (= mode 0) (return (call-leaf ios_discard stage)))
@@ -976,7 +951,7 @@
 
 ;; What pass 2 should do with one decoded op of a synced staged tree, where meta[0] is its index in the patch.
 ;; Returns 1 for an op the deferred plan or the presentation already covers, including a property of a text field
-;; that the field supersedes after its create, 0 for an op C sends to its callback, and -1 for an opcode pass 1
+;; that the field supersedes after its create, 0 for an op that goes to its callback, and -1 for an opcode pass 1
 ;; could not have produced. A scroll bind that is still current also fills meta[1..3] with the bind incarnation,
 ;; the scroll generation of a lazy list and the jump sequence that applies; other ops leave those words zero.
 (def am_ios_s_pass2_op ((cand (ptr u32 mut)) (op (ptr u32)) (meta (ptr i64 mut))) -> i64
@@ -1003,7 +978,7 @@
         (return 0)))
     (return (if (and (>= k 1) (<= k 12)) 0 -1))))
 
-;; Bounds for the two arrays C grows while a patch is staged, so allocation stays there and overflow does not.
+;; Capacities of the indexes and child arrays that grow while a patch is staged, checked for overflow.
 ;; Mode 0 keeps an index of capacity `cap` at most half full for `need` keys. Mode 1 takes a child count with the
 ;; owns-children flag in bit 32, and it asks for a private array even when the borrowed one had room. Both return
 ;; 0 when nothing is needed, -1 when the request cannot be served, and 2^32 + the capacity to allocate otherwise.
@@ -1027,10 +1002,12 @@
   (if (or (ptr-null? ids) (< count 1) (> count 8)) (return 0))
   (return (bit-or (shl (ptr-load-u32 ids (- count 1)) 4) count)))
 
-;; Read an unaligned little-endian id after checking the complete entry header.
-(def- ios_pres_id ((buf (ptr u8)) (p i64)) -> i64
-  (return (bit-or (bit-or (at buf p) (shl (at buf (+ p 1)) 8))
-                  (bit-or (shl (at buf (+ p 2)) 16) (shl (at buf (+ p 3)) 24)))))
+;; Unaligned little-endian fields at byte `o`. The caller has checked the length.
+(def- ios_rd16 ((p (ptr u8)) (o i64)) -> i64 (return (bit-or (at p o) (shl (at p (+ o 1)) 8))))
+(def- ios_rd32 ((p (ptr u8)) (o i64)) -> i64
+  (let-mv ((w (ptr u32 mut)) (x i64)) (call-leaf ios_ptr (+ (ptr-addr p) o)) (return (ptr-load-u32 w 0))))
+(def- ios_rd64 ((p (ptr u8)) (o i64)) -> i64
+  (let-mv ((d (ptr i64 mut)) (w (ptr i64))) (call-leaf ios_ptr64 0 (+ (ptr-addr p) o)) (return (ptr-load-i64 w 0))))
 
 ;; Project a core-validated AM_BP_PRESENT_STACK payload into disjoint scratch arrays: root ids for the shadow tree
 ;; and LP64 AmIosPresentation entries for this patch only. Empty titles stay NULL. Discard both outputs on -1.
@@ -1040,31 +1017,25 @@
     (if (> depth 8) (return -1))
     (while (< i depth)
       (if (< (- n p) 11) (return -1))
-      (let* ((base i64 (shl i 3)) (root i64 (call-leaf ios_pres_id buf (+ p 4))) (kind i64 (at buf (+ p 8)))
+      (let* ((base i64 (shl i 3)) (root i64 (call-leaf ios_rd32 buf (+ p 4))) (kind i64 (at buf (+ p 8)))
              (size i64 (bit-or (at buf (+ p 9)) (shl (at buf (+ p 10)) 8))) (title i64 (+ p 11))
              (addr i64 (if (= size 0) 0 (+ (ptr-addr buf) title))))
         (if (or (< kind 1) (> kind 3) (> size (- n title))) (return -1))
-        (ptr-put-u32! roots i root)
-        (ptr-put-u32! entries base (call-leaf ios_pres_id buf p))
-        (ptr-put-u32! entries (+ base 1) root)
-        (ptr-put-u32! entries (+ base 2) kind)
-        (ptr-put-u32! entries (+ base 3) 0)
-        (ptr-put-u32! entries (+ base 4) (bit-and addr 4294967295))
-        (ptr-put-u32! entries (+ base 5) (shr addr 32))
-        (ptr-put-u32! entries (+ base 6) size)
-        (ptr-put-u32! entries (+ base 7) 0)
-        (set! p (+ title size)))
+        (ptr-put-u32! roots i root) (ptr-put-u32! entries base (call-leaf ios_rd32 buf p))
+        (ptr-put-u32! entries (+ base 1) root) (ptr-put-u32! entries (+ base 2) kind) (ptr-put-u32! entries (+ base 3) 0)
+        (set! addr (call-leaf ios_put64 entries (+ base 4) addr)) (ptr-put-u32! entries (+ base 6) size)
+        (ptr-put-u32! entries (+ base 7) 0) (set! p (+ title size)))
       (set! i (+ i 1)))
     (if (or (!= p n) (!= (call-leaf am_ios_s_check_present entries depth 0 1) 0)) (return -1))
     (return depth)))
 
 ;; Misc validators: 0=ops_ok, 1=patch_hdr, 2=ammq_hdr, 3=sticky_sections, 4=empty_noop_patch.
-(def am_ios_s_validate_misc ((buf (slice u8)) (a i64) (b i64) (c i64) (mode i64)) -> i64
+(def am_ios_s_validate_misc ((buf (ptr u8)) (n i64) (a i64) (b i64) (c i64) (mode i64)) -> i64
   (if (= mode 0)
     (let ((i i64 0))
-      (if (or (slice-null? buf) (< (len buf) 96)) (return 0))
+      (if (or (ptr-null? buf) (< n 96)) (return 0))
       (while (< i 96)
-        (if (= (load-u64 buf i) 0) (return 0))
+        (if (= (call-leaf ios_rd64 buf i) 0) (return 0))
         (set! i (+ i 8)))
       (return 1)))
   (if (= mode 1)
@@ -1074,57 +1045,56 @@
         (return (if (and (= nrst 0) (= ep lep) (= seq (bit-and (+ lseq 1) 4294967295))) 0 -1)))))
   (if (= mode 2)
     (progn
-      (if (or (slice-null? buf) (< (len buf) 24) (!= (load-u32 buf 0) 1364020545) (!= (load-u16 buf 4) 1)
-              (!= (load-u64 buf 8) a) (!= (load-u32 buf 16) b)) (return -15))
-      (let ((cnt i64 (load-u32 buf 20))) (return (if (> cnt 512) -15 cnt)))))
+      (if (or (ptr-null? buf) (< n 24) (!= (call-leaf ios_rd32 buf 0) 1364020545) (!= (call-leaf ios_rd16 buf 4) 1)
+              (!= (call-leaf ios_rd64 buf 8) a) (!= (call-leaf ios_rd32 buf 16) b)) (return -15))
+      (let ((cnt i64 (call-leaf ios_rd32 buf 20))) (return (if (> cnt 512) -15 cnt)))))
   (if (= mode 3)
     (progn
       (if (or (< b -70368744177664) (> b 70368744177664) (< a 0)) (return -1))
       (if (= a 0) (return 0))
-      (if (or (slice-null? buf) (> a 4096) (< (len buf) (* a 24))) (return -1))
+      (if (or (ptr-null? buf) (> a 4096) (< n (* a 24))) (return -1))
       (let ((i i64 0) (prev i64 -70368744177664))
         (while (< i a)
-          (let* ((off i64 (* i 24)) (tp i64 (load-u64 buf (+ off 8))) (hh i64 (load-u64 buf (+ off 16))))
+          (let* ((off i64 (* i 24)) (tp i64 (call-leaf ios_rd64 buf (+ off 8))) (hh i64 (call-leaf ios_rd64 buf (+ off 16))))
             (if (or (< tp -70368744177664) (> tp 70368744177664) (< hh 0) (> hh 1000000000) (and (> i 0) (< tp prev))) (return -1))
             (set! prev tp))
           (set! i (+ i 1)))
         (return 1))))
   (if (= mode 4)
-    (return (if (and (not (slice-null? buf)) (= (len buf) 20) (!= c 0) (= (load-u32 buf 0) 1346522433)
-                     (= (load-u16 buf 4) 1) (= (load-u16 buf 6) 0) (= (load-u32 buf 8) a)
-                     (= (load-u32 buf 12) b) (= (load-u32 buf 16) 0)) 1 0)))
+    (return (if (and (not (ptr-null? buf)) (= n 20) (!= c 0) (= (call-leaf ios_rd32 buf 0) 1346522433)
+                     (= (call-leaf ios_rd16 buf 4) 1) (= (call-leaf ios_rd16 buf 6) 0) (= (call-leaf ios_rd32 buf 8) a)
+                     (= (call-leaf ios_rd32 buf 12) b) (= (call-leaf ios_rd32 buf 16) 0)) 1 0)))
   (return -1))
 
 ;; AMMQ/AMMR op: qp>=0 decode item; -512<=qp<0 write AMMR item; qp==-1000 write 24B AMMR header(meta[4]={rd,tok,gen,cnt}).
-(def am_ios_s_ammq_op ((r (slice u8 mut)) (q (slice u8)) (qp i64) (meta (ptr i64 mut))) -> i64
+(def am_ios_s_ammq_op ((r (ptr u8 mut)) (rl i64) (q (ptr u8)) (ql i64) (qp i64) (meta (ptr i64 mut))) -> i64
   (if (ptr-null? meta) (return -1))
   (if (= qp -1000)
     (progn
-      (if (< (len r) 24) (return -1))
-      (put-u32! r 0 1380797761) (put-u16! r 4 1) (put-u16! r 6 (bit-and (ptr-load-i64 meta 0) 65535))
-      (put-u64! r 8 (ptr-load-i64 meta 1)) (put-u32! r 16 (bit-and (ptr-load-i64 meta 2) 4294967295))
-      (put-u32! r 20 (bit-and (ptr-load-i64 meta 3) 4294967295)) (return 0)))
+      (if (or (ptr-null? r) (< rl 24)) (return -1))
+      (let-mv ((d (ptr u32 mut)) (x i64)) (call-leaf ios_ptr (ptr-addr r))
+        (ptr-put-u32! d 0 1380797761) (ptr-put-u32! d 1 (bit-or 1 (shl (bit-and (ptr-load-i64 meta 0) 65535) 16)))
+        (ptr-put-u32! d 2 (bit-and (ptr-load-i64 meta 1) 4294967295)) (ptr-put-u32! d 3 (shr (ptr-load-i64 meta 1) 32))
+        (ptr-put-u32! d 4 (bit-and (ptr-load-i64 meta 2) 4294967295)) (ptr-put-u32! d 5 (bit-and (ptr-load-i64 meta 3) 4294967295)))
+      (return 0)))
   (if (>= qp 0)
-    (let ((ql i64 (len q)))
-      (if (or (< ql 0) (> qp ql) (< (- ql qp) 20)) (return -1))
-      (let ((sl i64 (load-u16 q (+ qp 18))))
+    (progn
+      (if (or (ptr-null? q) (< ql 0) (> qp ql) (< (- ql qp) 20)) (return -1))
+      (let ((sl i64 (call-leaf ios_rd16 q (+ qp 18))))
         (if (< (- (- ql qp) 20) sl) (return -1))
-        (ptr-put-i64! meta 0 (load-u32 q qp))
-        (ptr-put-i64! meta 1 (load-u16 q (+ qp 4)))
-        (ptr-put-i64! meta 2 (load-u16 q (+ qp 6)))
-        (ptr-put-i64! meta 3 (sar (shl (load-u32 q (+ qp 8)) 32) 32))
-        (ptr-put-i64! meta 4 (sar (shl (load-u32 q (+ qp 12)) 32) 32))
-        (ptr-put-i64! meta 5 (load-u16 q (+ qp 16)))
-        (ptr-put-i64! meta 6 sl)
+        (ptr-put-i64! meta 0 (call-leaf ios_rd32 q qp))
+        (ptr-put-i64! meta 1 (call-leaf ios_rd16 q (+ qp 4))) (ptr-put-i64! meta 2 (call-leaf ios_rd16 q (+ qp 6)))
+        (ptr-put-i64! meta 3 (sar (shl (call-leaf ios_rd32 q (+ qp 8)) 32) 32))
+        (ptr-put-i64! meta 4 (sar (shl (call-leaf ios_rd32 q (+ qp 12)) 32) 32))
+        (ptr-put-i64! meta 5 (call-leaf ios_rd16 q (+ qp 16))) (ptr-put-i64! meta 6 sl)
         (return (+ (+ qp 20) sl)))))
   (if (< qp -512) (return -1))
   (let* ((idx i64 (- -1 qp)) (off i64 (+ 24 (* idx 12)))
          (w i64 (ptr-load-i64 meta 1)) (hh i64 (ptr-load-i64 meta 2)))
-    (if (or (< idx 0) (>= idx 512) (< w 0) (< hh 0) (> w 536870911) (> hh 536870911) (> (+ off 12) (len r))) (return -1))
+    (if (or (ptr-null? r) (< idx 0) (>= idx 512) (< w 0) (< hh 0) (> w 536870911) (> hh 536870911) (> (+ off 12) rl)) (return -1))
     (ptr-put-i64! meta 0 (bit-and (ptr-load-i64 meta 0) 4294967295))
-    (put-u32! r off (ptr-load-i64 meta 0))
-    (put-u32! r (+ off 4) (bit-and w 4294967295))
-    (put-u32! r (+ off 8) (bit-and hh 4294967295))
+    (let-mv ((d (ptr u32 mut)) (x i64)) (call-leaf ios_ptr (+ (ptr-addr r) off))
+      (ptr-put-u32! d 0 (ptr-load-i64 meta 0)) (ptr-put-u32! d 1 w) (ptr-put-u32! d 2 hh))
     (return 0)))
 
 ;; Strict RFC 3629 UTF-8 validator (rejects embedded NUL when no_nul!=0); returns 1 if valid else 0.
@@ -1223,11 +1193,9 @@
     (if (= mode 0) (if (= (call-leaf am_ios_s_valid_uri route rl 1) 0) (return -1)))
     (if (>= cur 0)
       (while (> cnt 0)
-        (let ((ep i64 0))
-          (let-mv ((e (ptr u32 mut)) (x i64)) (call-leaf ios_ptr (+ (ptr-addr fifo) (* (bit-and hd 15) 2056))) (set! ep (ptr-load-u32 e 0)))
-          (if (and (!= ep 0) (!= ep cur))
-            (progn (set! hd (bit-and (+ hd 1) 15)) (set! cnt (- cnt 1)))
-            (break)))))
+        (let-mv ((e (ptr u32 mut)) (x i64)) (call-leaf ios_ptr (+ (ptr-addr fifo) (* (bit-and hd 15) 2056)))
+          (if (or (= (ptr-load-u32 e 0) 0) (= (ptr-load-u32 e 0) cur)) (break)))
+        (set! hd (bit-and (+ hd 1) 15)) (set! cnt (- cnt 1))))
     (if (= mode 0)
       (progn
         (if (>= cnt 16) (progn (ptr-put-i64! meta 0 hd) (ptr-put-i64! meta 1 cnt) (return 0)))
@@ -1254,89 +1222,49 @@
   (let* ((cnt i64 (ptr-load-i64 hdr 3)) (sl i64 (if (= cnt 1) str_len 0))
          (need i64 (+ 20 (+ (* cnt 44) sl))))
     (if (or (and (!= cnt 1) (!= cnt 2)) (< sl 0) (> sl 65535) (and (> sl 0) (ptr-null? str_b)) (< dst_len need)) (return -1))
-    (ptr-put-u8! dst 0 65) (ptr-put-u8! dst 1 77) (ptr-put-u8! dst 2 69) (ptr-put-u8! dst 3 86)
-    (ptr-put-u8! dst 4 1) (ptr-put-u8! dst 5 0)
-    (let ((fl i64 (ptr-load-i64 hdr 0)) (ep i64 (ptr-load-i64 hdr 1)) (sq i64 (ptr-load-i64 hdr 2)) (j i64 0))
-      (ptr-put-u8! dst 6 (bit-and fl 255)) (ptr-put-u8! dst 7 (bit-and (shr fl 8) 255))
-      (while (< j 4)
-        (ptr-put-u8! dst (+ 8 j) (bit-and (shr ep (shl j 3)) 255))
-        (ptr-put-u8! dst (+ 12 j) (bit-and (shr sq (shl j 3)) 255))
-        (set! j (+ j 1))))
-    (ptr-put-u8! dst 16 cnt) (ptr-put-u8! dst 17 0) (ptr-put-u8! dst 18 0) (ptr-put-u8! dst 19 0)
-    (let ((r i64 0))
-      (while (< r cnt)
-        (let ((doff i64 (+ 20 (* r 44))) (rb i64 (* r 10)) (rsl i64 (if (= r 0) sl 0)) (f i64 1) (p i64 0))
-          (ptr-put-u8! dst doff (bit-and (ptr-load-i64 rec rb) 255)) (ptr-put-u8! dst (+ doff 1) 0)
-          (ptr-put-u8! dst (+ doff 2) (bit-and rsl 255)) (ptr-put-u8! dst (+ doff 3) (bit-and (shr rsl 8) 255))
-          (set! p (+ doff 4))
-          (while (< f 10)
-            (let ((v i64 (ptr-load-i64 rec (+ rb f))) (w i64 (if (= f 4) 8 4)) (j i64 0))
-              (while (< j w) (ptr-put-u8! dst (+ p j) (bit-and (shr v (shl j 3)) 255)) (set! j (+ j 1)))
-              (set! p (+ p w)))
-            (set! f (+ f 1))))
-        (set! r (+ r 1))))
+    (let-mv ((d (ptr u32 mut)) (x i64)) (call-leaf ios_ptr (ptr-addr dst))
+      (let ((i i64 0) (o i64 5) (v i64 0))
+        (ptr-put-u32! d 0 1447382337) (ptr-put-u32! d 1 (bit-or 1 (shl (bit-and (ptr-load-i64 hdr 0) 65535) 16)))
+        (ptr-put-u32! d 2 (bit-and (ptr-load-i64 hdr 1) 4294967295)) (ptr-put-u32! d 3 (bit-and (ptr-load-i64 hdr 2) 4294967295))
+        (ptr-put-u32! d 4 cnt)
+        (while (< i (* cnt 10))
+          (set! v (ptr-load-i64 rec i))
+          (if (= (mod i 10) 0) (set! v (bit-or (bit-and v 255) (if (= i 0) (shl sl 16) 0))))
+          (ptr-put-u32! d o (bit-and v 4294967295)) (set! o (+ o 1))
+          (if (= (mod i 10) 4) (progn (ptr-put-u32! d o (shr v 32)) (set! o (+ o 1))))
+          (set! i (+ i 1)))))
     (let ((i i64 0)) (while (< i sl) (ptr-put-u8! dst (+ 64 i) (at str_b i)) (set! i (+ i 1))))
     (return need)))
 
-;; Event/viewport/scroll checks: meta[0]=mode; 0=bound_ev, 1=scroll_prov, 2=scroll_state, 3=viewport_prep.
+;; Event and viewport checks: meta[0]=mode; 0=bound_ev, 3=viewport_prep.
 (def am_ios_s_event_op ((nodes (ptr u32)) (ids (ptr u32)) (aux (ptr u32 mut)) (str_b (ptr u8)) (str_len i64) (meta (ptr i64 mut))) -> i64
   (if (ptr-null? meta) (return -1))
-  (let* ((mode i64 (ptr-load-i64 meta 0))
-         (miss i64 (if (= mode 2) -1 -102))
-         (sl i64 0))
-    (if (u< mode 3)
+  (let ((mode i64 (ptr-load-i64 meta 0)) (sl i64 0))
+    (if (= mode 0)
       (progn
-        (if (or (ptr-null? nodes) (ptr-null? ids)) (return miss))
-        (set! sl
-          (call-leaf am_ios_s_index_get
-            ids
-            (ptr-load-i64 meta
-              (cond
-                ((= mode 0) 6)
-                ((= mode 1) 5)
-                (t 2)))
-            (ptr-load-i64 meta 1)))
-        (if (= sl 0) (return miss))
+        (if (or (ptr-null? nodes) (ptr-null? ids)) (return -102))
+        (set! sl (call-leaf am_ios_s_index_get ids (ptr-load-i64 meta 6) (ptr-load-i64 meta 1)))
+        (if (= sl 0) (return -102))
         (let-mv ((n (ptr u32 mut)) (x i64)) (call-leaf ios_ptr (+ (ptr-addr nodes) (* (- sl 1) 320)))
-          (let* ((vk i64 (bit-and (ptr-load-u32 n 4) 255)) (jump i64 (if (= vk 9) (ptr-load-u32 n 41) (ptr-load-u32 n 13)))
-                 (bind i64 (bit-or (ptr-load-u32 n 42) (shl (ptr-load-u32 n 43) 32))))
-            (if (= mode 0)
-              (let ((ev i64 (ptr-load-i64 meta 2)) (xa i64 (ptr-load-i64 meta 8)) (xb i64 (ptr-load-i64 meta 9)))
-                (if (or (!= (ptr-load-i64 meta 4) (ptr-load-i64 meta 5)) (u> ev 18) (= (ptr-load-i64 meta 7) 0) (= vk 13))
-                  (return -102))
-                (if (!= (ptr-load-u32 n (+ 44 ev)) (ptr-load-i64 meta 3)) (return -102))
-                (if (and (= ev 12) (!= vk 8) (!= vk 9)) (return -102))
-                (if (and (= ev 5) (!= vk 10)) (return -102))
-                (if (= ev 4)
-                  (if (or (!= vk 6) (!= xb 0) (= xa 0) (!= (bit-and xa 1) 0) (<= xa (ptr-load-u32 n 15)) (<= xa (ptr-load-u32 n 14))
-                          (and (> str_len 0) (= (call-leaf am_ios_s_utf8_ok str_b str_len 0) 0)))
-                    (return -102)))
-                (if (= ev 18)
-                  (progn (if (!= vk 12) (return -102))
-                    (if (or (!= xb 0) (> str_len 4096) (= (call-leaf am_ios_s_utf8_ok str_b str_len 1) 0)) (return -1))))
-                (if (= ev 16)
-                  (let ((ph i64 (ptr-load-i64 meta 10)))
-                    (ptr-put-i64! meta 8 (if (or (= ph 0) (= ph 3)) 0 (bit-or (shl (bit-and xa 65535) 16) (bit-and xb 65535))))))
-                (if (= ev 6) (progn (ptr-put-i64! meta 8 bind) (ptr-put-i64! meta 9 jump)))
-                (return 0)))
-            (if (= mode 1)
-              (let ((y i64 (ptr-load-i64 meta 10)) (vel i64 (ptr-load-i64 meta 12)))
-                (if (or (!= (ptr-load-i64 meta 3) (ptr-load-i64 meta 4)) (and (!= vk 9) (!= vk 8))
-                        (!= (ptr-load-u32 n 50) (ptr-load-i64 meta 2)) (!= bind (ptr-load-i64 meta 6))
-                        (and (= vk 9) (!= (ptr-load-u32 n 40) (ptr-load-i64 meta 7))) (!= jump (ptr-load-i64 meta 8))
-                        (<= (ptr-load-i64 meta 9) (ptr-load-u32 n 16)))
-                  (return -102))
-                (if (= (ptr-load-i64 meta 13) 0) (return -1))
-                (if (!= (ptr-load-i64 meta 14) 0) (return -21))
-                (if (or (< y 0) (> y 1099511627776) (< (ptr-load-i64 meta 11) 0) (< vel -536870912) (> vel 536870911)) (return -1))
-                (ptr-put-i64! meta 0 (- sl 1)) (ptr-put-i64! meta 1 vk) (ptr-put-i64! meta 2 (ptr-load-u32 n 26))
-                (return 0)))
-            (if (and (!= vk 9) (!= vk 8)) (return -1))
-            (set! sl 0)
-            (if (= vk 9)
-              (if (not (ptr-null? aux)) (set! sl (call-leaf am_ios_s_index_get aux (ptr-load-i64 meta 3) (ptr-load-u32 n 26)))))
-            (ptr-put-i64! meta 0 bind) (ptr-put-i64! meta 1 (if (= vk 9) (ptr-load-u32 n 40) 0))
-            (ptr-put-i64! meta 2 jump) (ptr-put-i64! meta 3 (- sl 1))
+          (let ((vk i64 (bit-and (ptr-load-u32 n 4) 255))
+                (ev i64 (ptr-load-i64 meta 2)) (xa i64 (ptr-load-i64 meta 8)) (xb i64 (ptr-load-i64 meta 9)))
+            (if (or (!= (ptr-load-i64 meta 4) (ptr-load-i64 meta 5)) (u> ev 18) (= (ptr-load-i64 meta 7) 0) (= vk 13))
+              (return -102))
+            (if (!= (ptr-load-u32 n (+ 44 ev)) (ptr-load-i64 meta 3)) (return -102))
+            (if (and (= ev 12) (!= vk 8) (!= vk 9)) (return -102))
+            (if (and (= ev 5) (!= vk 10)) (return -102))
+            (if (= ev 4)
+              (if (or (!= vk 6) (!= xb 0) (= xa 0) (!= (bit-and xa 1) 0) (<= xa (ptr-load-u32 n 15)) (<= xa (ptr-load-u32 n 14))
+                      (and (> str_len 0) (= (call-leaf am_ios_s_utf8_ok str_b str_len 0) 0)))
+                (return -102)))
+            (if (= ev 18)
+              (progn (if (!= vk 12) (return -102))
+                (if (or (!= xb 0) (> str_len 4096) (= (call-leaf am_ios_s_utf8_ok str_b str_len 1) 0)) (return -1))))
+            (if (= ev 16)
+              (let ((ph i64 (ptr-load-i64 meta 10)))
+                (ptr-put-i64! meta 8 (if (or (= ph 0) (= ph 3)) 0 (bit-or (shl (bit-and xa 65535) 16) (bit-and xb 65535))))))
+            (if (= ev 6)
+              (progn (ptr-put-i64! meta 8 (call-leaf ios_w64 n 42)) (ptr-put-i64! meta 9 (ptr-load-u32 n (if (= vk 9) 41 13)))))
             (return 0)))))
     (if (= mode 3)
       (let ((sc i64 (ptr-load-i64 meta 1)) (wi i64 (ptr-load-i64 meta 2)) (rr i64 (ptr-load-i64 meta 3))
@@ -1358,3 +1286,647 @@
                 (if (!= diff 0) (set! fl 1))))
             (ptr-put-i64! meta 0 fl) (ptr-put-i64! meta 1 ng) (return 0)))))
     (return -1)))
+
+;; ---- Host engine: the patches, turns and events of one AmIosHost, run as steps between C calls. ----
+;; Host words `w`, shared with am_ios_reconciler.c by index: 0 live tree, 40 staged tree, 80 view epoch, 81 frame seq, 82
+;; measure env gen, 83 scale and 84 its previous value, 85 needs full reset, 86 busy, 87 bulk update, 88 full reset, 89
+;; deferred destroy, 90 tape recording, 91 optional callbacks (1 bind_event, 2 list_window, 4 scroll_to, 8 present_stack,
+;; 16 measure_text), 92 admitted event kinds, 93 deep-link head and 94 count, 95 insets known, 96 insets and 97 scale
+;; pending, 98 insets, 105 pending insets, 112 bind incarnation, 114 decoded ops and 116 their capacity, 117 capacity of
+;; the pending scrolls at 118, 120 their index (122 capacity, 123 count), 124 bindable event kinds of each view kind.
+;; Frame words `f` (i64) of one run: 0 reply, 1..9 request arguments, 10 state, 11 status, 12 op or node index, 13 op count,
+;; 14 position and 15 length of the patch, 16 reset patch, 17 epoch, 18 seq, 19 bind incarnation and 20 list base, 21 lazy
+;; flag, 22 presenting, 23 pass-2 plan, 24..27 memory request, 28 AmPatchEnvelope, 29 AmMeasureEnvelope, 30 in a turn, 31
+;; host was reset, 32 presentation entries, 64 small event, 80 AMEV records, 100 AMEV header, 104 event address and 105
+;; length, 106 string and 107 its length, 108 step status, 109 rounds, 110 token, 111 AMMR address and 112 length, 113 AMMQ
+;; position, 114 count, 115 item or child, 116 AMMQ item, 123 bulk, 124 insets, 129 event is heap memory, 130 deferred part,
+;; 131 incarnation and 132 jump of a scroll, 133 whether the caller gave them, 136..151 scratch.
+;; Requests: 1..15 an AM_BP_* view callback, 16 reset_all, 17 measure_text, 19 realloc (size 0 frees), 20 patch header, 21
+;; decode ops, 22 commit, 23 abort, 24 provide measures, 25 step, 26 record on the tape, 32 done with the status in f[0].
+
+;; Signed 32-bit word `w`.
+(def- ios_i32 ((p (ptr u32)) (w i64)) -> i64 (return (sar (shl (ptr-load-u32 p w) 32) 32)))
+;; Enter state `pc`.
+(def- ios_go ((f (ptr i64 mut)) (pc i64)) -> i64 (ptr-put-i64! f 10 pc) (return 0))
+;; Enter state `pc` with status `rc`.
+(def- ios_end ((f (ptr i64 mut)) (rc i64) (pc i64)) -> i64
+  (ptr-put-i64! f 11 rc) (ptr-put-i64! f 10 pc) (ptr-put-i64! f 12 0) (return 0))
+;; Request `k` with two arguments; the reply continues in state `pc`.
+(def- ios_ask ((f (ptr i64 mut)) (k i64) (a i64) (b i64) (pc i64)) -> i64
+  (ptr-put-i64! f 1 a) (ptr-put-i64! f 2 b) (ptr-put-i64! f 10 pc) (return k))
+;; Request view callback `k` of the deferred plan.
+(def- ios_view ((f (ptr i64 mut)) (k i64) (a i64) (b i64) (c i64) (d i64) (e i64)) -> i64
+  (ptr-put-i64! f 3 c) (ptr-put-i64! f 4 d) (ptr-put-i64! f 5 e) (return (call-leaf ios_ask f k a b 65)))
+;; Clear the address at word `at` and request its free, unless it was 0. The current state continues.
+(def- ios_free_at ((f (ptr i64 mut)) (p (ptr u32 mut)) (at i64)) -> i64
+  (let ((addr i64 (call-leaf ios_w64 p at)))
+    (ptr-put-i64! f 1 addr) (ptr-put-i64! f 2 (call-leaf ios_put64 p at 0)) (return (if (= addr 0) 0 19))))
+
+;; Ask for memory that ios_got installs: kind 1 an array, 2 an index, 3 a child array.
+(def- ios_mem ((f (ptr i64 mut)) (kind i64) (at i64) (cap i64) (old i64) (bytes i64)) -> i64
+  (ptr-put-i64! f 25 kind) (ptr-put-i64! f 26 at) (ptr-put-i64! f 27 cap) (ptr-put-i64! f 1 old) (ptr-put-i64! f 2 bytes)
+  (return 19))
+;; Room for `need` elements in the array whose address is stored at `at` and capacity at `capat`: 0, a request or -7.
+(def- ios_room ((f (ptr i64 mut)) (at i64) (capat i64) (need i64) (init i64) (mx i64) (elem i64)) -> i64
+  (let-mv ((c (ptr u32 mut)) (x i64)) (call-leaf ios_ptr capat)
+    (let ((cap i64 (ptr-load-u32 c 0)))
+      (if (<= need cap) (return 0))
+      (set! cap (call-leaf am_ios_s_grow_cap cap need init mx elem))
+      (if (<= cap 0) (return -7))
+      (ptr-put-i64! f 24 capat)
+      (let-mv ((a (ptr u32 mut)) (y i64)) (call-leaf ios_ptr at)
+        (return (call-leaf ios_mem f 1 at cap (call-leaf ios_w64 a 0) (* cap elem)))))))
+;; Room for `count` keys in the index {address, capacity, count} at `at`.
+(def- ios_room_idx ((f (ptr i64 mut)) (at i64) (count i64)) -> i64
+  (let-mv ((m (ptr u32 mut)) (x i64)) (call-leaf ios_ptr at)
+    (let ((plan i64 (call-leaf am_ios_s_reserve_plan (ptr-load-u32 m 2) count 0)))
+      (if (< plan 0) (return -7))
+      (if (= plan 0) (return 0))
+      (set! plan (bit-and plan 4294967295))
+      (return (call-leaf ios_mem f 2 at plan 0 (shl plan 3))))))
+;; Room for `count` nodes in tree `tr` and its id index.
+(def- ios_room_nodes ((f (ptr i64 mut)) (tr (ptr u32 mut)) (count i64)) -> i64
+  (let ((r i64 (call-leaf ios_room_idx f (+ (ptr-addr tr) 16) count)))
+    (if (!= r 0) (return r))
+    (return (call-leaf ios_room f (+ (ptr-addr tr) 8) (+ (ptr-addr tr) 92) count 16 4294967295 320))))
+;; Room in the one array that a tree step ran out of (ios_grow kinds).
+(def- ios_room_step ((f (ptr i64 mut)) (tr (ptr u32 mut)) (kind i64)) -> i64
+  (if (= kind 1) (return (call-leaf ios_room_nodes f tr (+ (ptr-load-u32 tr 22) 1))))
+  (if (or (= kind 3) (= kind 4))
+    (let ((at i64 (if (= kind 3) 8 12)))
+      (return (call-leaf ios_room_idx f (+ (ptr-addr tr) (shl at 2)) (+ (ptr-load-u32 tr (+ at 3)) 1)))))
+  (let-mv ((n (ptr u32 mut)) (x i64)) (call-leaf ios_at tr (ptr-load-u32 tr 37))
+    (let* ((owns i64 (bit-and (shr (ptr-load-u32 n 18) 8) 1)) (count i64 (+ (ptr-load-u32 n 2) (if (= kind 5) 1 0)))
+           (plan i64 (call-leaf am_ios_s_reserve_plan (ptr-load-u32 n 3) (bit-or count (shl owns 32)) 1)))
+      (if (<= plan 0) (return (if (= plan 0) 0 -7)))
+      (set! plan (bit-and plan 4294967295))
+      (return (call-leaf ios_mem f 3 (ptr-addr n) plan (if (= owns 1) (call-leaf ios_w64 n 22) 0) (shl plan 2))))))
+
+;; Install the memory that C returned: 0, -7 when there was none, or a request that frees what it replaced.
+(def- ios_got ((f (ptr i64 mut))) -> i64
+  (let ((kind i64 (ptr-load-i64 f 25)) (p i64 (ptr-load-i64 f 0)) (cap i64 (ptr-load-i64 f 27)) (i i64 0) (old i64 0))
+    (ptr-put-i64! f 25 0)
+    (if (or (= p 0) (= kind 4)) (return -7))
+    (let-mv ((a (ptr u32 mut)) (x i64)) (call-leaf ios_ptr (ptr-load-i64 f 26))
+      (let-mv ((d (ptr u32 mut)) (y i64)) (call-leaf ios_ptr p)
+        (if (= kind 1)
+          (let-mv ((c (ptr u32 mut)) (z i64)) (call-leaf ios_ptr (ptr-load-i64 f 24))
+            (ptr-put-u32! c 0 cap)
+            (return (call-leaf ios_put64 a 0 p))))
+        (if (= kind 2)
+          (progn
+            (while (< i cap) (ptr-put-u32! d (shl i 1) 0) (ptr-put-u32! d (+ (shl i 1) 1) 0) (set! i (+ i 1)))
+            (let-mv ((s (ptr u32 mut)) (z i64)) (call-leaf ios_ptr (call-leaf ios_w64 a 0))
+              (if (< (call-leaf am_ios_s_index_rehash d cap s (ptr-load-u32 a 2)) 0)
+                (return (call-leaf ios_mem f 4 0 0 p 0))))
+            (set! old (call-leaf ios_free_at f a 0)) (ptr-put-u32! a 2 cap) (set! i (call-leaf ios_put64 a 0 p)) (return old)))
+        (if (= (bit-and (ptr-load-u32 a 18) 65280) 0)
+          (let-mv ((s (ptr u32 mut)) (z i64)) (call-leaf ios_ptr (call-leaf ios_w64 a 22))
+            (while (< i (ptr-load-u32 a 2)) (ptr-put-u32! d i (ptr-load-u32 s i)) (set! i (+ i 1)))))
+        (ptr-put-u32! a 3 cap) (set! i (call-leaf ios_put64 a 22 p))
+        (return (call-leaf ios_owns a 1))))))
+
+;; Mirror the committed id index and nodes into an overlay, or clear the mirror of a reset. State 42 starts a patch with this,
+;; and state 60 repeats it because 51 may have grown the committed tree. They stay put in between.
+(def- ios_sync ((tr (ptr u32 mut))) -> i64
+  (let ((base i64 (bit-or (ptr-load-u32 tr 0) (shl (ptr-load-u32 tr 1) 32))))
+    (let-mv ((d (ptr i64 mut)) (s (ptr i64))) (call-leaf ios_ptr64 (ptr-addr tr) base)
+      (ptr-put-i64! d 8 (if (= base 0) 0 (ptr-load-i64 s 2))) (ptr-put-i64! d 9 (if (= base 0) 0 (ptr-load-i64 s 3)))
+      (ptr-put-i64! d 10 (if (= base 0) 0 (ptr-load-i64 s 1))))
+    (return 0)))
+
+;; Select tree step `step` at `arg` and enter state `pc`, which runs it.
+(def- ios_pick ((f (ptr i64 mut)) (tr (ptr u32 mut)) (step i64) (arg i64) (pc i64)) -> i64
+  (ptr-put-u32! tr 34 step) (ptr-put-u32! tr 35 (bit-and arg 4294967295)) (ptr-put-i64! f 10 pc) (return 0))
+;; Run the selected step: (values 0 result), or a memory request to answer before the same state repeats it.
+(def- ios_step ((f (ptr i64 mut)) (tr (ptr u32 mut)) (op i64)) -> (values i64 i64)
+  (let-mv ((o (ptr u32 mut)) (x i64)) (call-leaf ios_ptr op)
+    (let ((r i64 (call-leaf am_ios_s_tree_walk tr o)))
+      (if (< r 4611686018427387904) (return (values 0 r)))
+      (set! r (call-leaf ios_room_step f tr (- r 4611686018427387904)))
+      (return (values (if (> r 0) r 0) (if (= r 0) -7 r))))))
+
+;; Request the free of the next array that `tr` owns: child arrays, then with `all` its four other arrays. 0 when none is
+;; left, with the tree emptied for reuse or, with `all`, cleared.
+(def- ios_drain ((f (ptr i64 mut)) (tr (ptr u32 mut)) (all i64)) -> i64
+  (let ((i i64 (ptr-load-i64 f 12)) (r i64 0) (k i64 0))
+    (while (< i (ptr-load-u32 tr 22))
+      (let-mv ((n (ptr u32 mut)) (x i64)) (call-leaf ios_slot tr i)
+        (set! i (+ i 1)) (ptr-put-i64! f 12 i)
+        (if (!= (bit-and (ptr-load-u32 n 18) 65280) 0)
+          (progn (set! r (call-leaf ios_owns n 0)) (set! r (call-leaf ios_free_at f n 22)) (if (!= r 0) (return r))))))
+    (if (= all 0) (return (call-leaf ios_discard tr)))
+    (while (< k 4)
+      (set! r (call-leaf ios_free_at f tr (if (= k 0) 2 (shl k 2)))) (if (!= r 0) (return r)) (set! k (+ k 1)))
+    (while (< r 40) (ptr-put-u32! tr r 0) (set! r (+ r 1)))
+    (return 0)))
+
+;; Retire pending scrolls against `count` receipts (mode 2) or staged nodes (mode 3) at `extra`.
+(def- ios_retire ((w (ptr u32 mut)) (f (ptr i64 mut)) (extra i64) (count i64) (mode i64)) -> i64
+  (if (or (= count 0) (= (ptr-load-u32 w 123) 0)) (return 0))
+  (let-mv ((sc (ptr u32 mut)) (x i64)) (call-leaf ios_ptr (call-leaf ios_w64 w 118))
+    (let-mv ((ix (ptr u32 mut)) (y i64)) (call-leaf ios_ptr (call-leaf ios_w64 w 120))
+      (let-mv ((ex (ptr u32 mut)) (z i64)) (call-leaf ios_ptr extra)
+        (let-mv ((m (ptr i64 mut)) (s (ptr i64))) (call-leaf ios_ptr64 (+ (ptr-addr f) 1088) 0)
+          (ptr-put-i64! m 0 (ptr-load-u32 w 123)) (ptr-put-i64! m 1 (ptr-load-u32 w 122)) (ptr-put-i64! m 2 count)
+          (let ((rem i64 (call-leaf am_ios_s_pending_op sc ix ex m mode)))
+            (if (>= rem 0) (ptr-put-u32! w 123 (bit-and rem 4294967295)))
+            (return 0)))))))
+
+;; Physical base of a list window: content that fits the largest physical surface starts at 0, longer content centres the
+;; window. The surface is twice the largest window span (am_lazy_logical_base_q4 of am_protocol.h).
+(def- ios_list_base ((op (ptr u32)) (scale i64)) -> i64
+  (let* ((phys i64 (* 2 (/ 536870912 scale))) (content i64 (call-leaf ios_w64 op 22))
+         (span i64 (* (bit-and (- (ptr-load-u32 op 18) (ptr-load-u32 op 17)) 4294967295) (sar (shl (ptr-load-u32 op 21) 32) 32))))
+    (if (<= content phys) (return 0))
+    (let ((most i64 (- content phys))
+          (base i64 (call-leaf am_ios_s_sat_add (call-leaf ios_w64 op 24)
+                      (neg (/ (call-leaf am_ios_s_sat_add phys (neg span)) 2)))))
+      (if (< base 0) (return 0))
+      (return (if (> base most) most base)))))
+
+;; Finish pass-1 op `op` that ios_ops staged in slot `sl`: a presentation, a destroyed node or a bind, window or scroll.
+(def- ios_pass1_op ((w (ptr u32 mut)) (f (ptr i64 mut)) (tr (ptr u32 mut)) (op (ptr u32 mut)) (sl i64)) -> i64
+  (let ((k i64 (bit-and (ptr-load-u32 op 0) 255)) (cb i64 (ptr-load-u32 w 91)) (r i64 0))
+    (if (= k 3)
+      (progn
+        (if (and (!= (ptr-load-u32 op 2) 0) (= (bit-and cb 8) 0)) (return (call-leaf ios_end f -100 58)))
+        (let-mv ((b (ptr u8 mut)) (x i64)) (call-leaf ios_ptr8 (call-leaf ios_w64 op 30))
+          (let-mv ((roots (ptr u32 mut)) (y i64)) (call-leaf ios_ptr (+ (ptr-addr tr) 100))
+            (let-mv ((es (ptr u32 mut)) (z i64)) (call-leaf ios_ptr (+ (ptr-addr f) 256))
+              (set! r (call-leaf am_ios_s_present b (ptr-load-u32 op 32) roots es)))))
+        (if (< r 0) (return (call-leaf ios_end f -1 58)))
+        (ptr-put-u32! tr 33 (bit-and r 4294967295)) (ptr-put-i64! f 22 1)
+        (return (call-leaf ios_pick f tr 1 0 47))))
+    (let-mv ((n (ptr u32 mut)) (x i64)) (call-leaf ios_at tr sl)
+      (if (= k 5)
+        (progn
+          (ptr-put-u32! n 4 (bit-or (bit-and (ptr-load-u32 n 4) 4294967040) 13))
+          (set! cb (bit-and (ptr-load-u32 n 18) 65280)) (set! r (call-leaf ios_owns n 0)) (set! r (call-leaf ios_free_at f n 22))
+          (return (if (= cb 0) 0 r))))
+      (let* ((vk i64 (bit-and (ptr-load-u32 n 4) 255)) (has i64 (bit-and cb (if (= k 13) 2 4))) (ok i64 1))
+        (if (= k 11)
+          (progn
+            (set! has (bit-and cb 1)) (set! ok 0)
+            (if (and (< vk 13) (< (ptr-load-u32 op 2) 32)) (set! ok (bit-and (shr (ptr-load-u32 w (+ 124 vk)) (ptr-load-u32 op 2)) 1)))))
+        (ptr-put-i64! f 20 (if (and (= k 13) (= vk 9)) (call-leaf ios_list_base op (ptr-load-u32 w 83)) 0))
+        (let-mv ((nb (ptr i64 mut)) (s (ptr i64))) (call-leaf ios_ptr64 (+ (ptr-addr f) 152) 0)
+          (set! r (call-leaf am_ios_s_pass1_scroll n op nb
+                    (bit-or (bit-or k (shl (ptr-load-i64 f 16) 8)) (bit-or (if (= has 0) 0 512) (shl ok 10))))))
+        (return (if (= r 0) 0 (call-leaf ios_end f r 58)))))))
+
+;; States 40..58, pass 1: header, decode a batch, stage its ops, final check, room to publish. A rejected patch leaves
+;; through 58, which empties the stage.
+(def- ios_run_stage ((w (ptr u32 mut)) (f (ptr i64 mut)) (st (ptr u32 mut)) (pc0 i64)) -> i64
+  (let-mv ((e (ptr u32 mut)) (x i64)) (call-leaf ios_ptr (ptr-load-i64 f 28))
+    (let ((pc i64 pc0) (ops i64 (bit-or (ptr-load-u32 w 114) (shl (ptr-load-u32 w 115) 32))) (n i64 (ptr-load-i64 f 13))
+          (i i64 (ptr-load-i64 f 12)) (bytes i64 (bit-or (ptr-load-u32 e 4) (shl (ptr-load-u32 e 5) 32))) (r i64 0))
+      (if (= pc 40) (return (call-leaf ios_ask f 20 bytes (ptr-load-u32 e 6) 41)))
+      (if (= pc 41)
+        (let ((seq i64 (ptr-load-i64 f 3)) (reset i64 (bit-and (ptr-load-i64 f 1) 1)))
+          (if (= bytes 0) (return (call-leaf ios_end f -1 31)))
+          (if (and (!= (ptr-load-u32 e 3) 0) (!= (ptr-load-u32 e 3) (ptr-load-u32 w 82))) (return (call-leaf ios_end f -15 31)))
+          (if (!= (ptr-load-i64 f 0) 0) (return (call-leaf ios_end f (ptr-load-i64 f 0) 31)))
+          (set! n (ptr-load-i64 f 4))
+          (ptr-put-i64! f 13 n) (ptr-put-i64! f 15 (ptr-load-u32 e 6)) (ptr-put-i64! f 16 reset)
+          (ptr-put-i64! f 17 (ptr-load-i64 f 2)) (ptr-put-i64! f 18 seq)
+          (let-mv ((z (ptr u8 mut)) (y i64)) (call-leaf ios_ptr8 0)
+            (set! r (call-leaf am_ios_s_validate_misc z 0
+                      (bit-or (bit-or reset (shl (ptr-load-u32 w 85) 1)) (shl (ptr-load-i64 f 2) 8))
+                      (bit-or (ptr-load-u32 w 80) (shl seq 32)) (ptr-load-u32 w 81) 1)))
+          (if (!= r 0) (return (call-leaf ios_end f -1 31)))
+          (ptr-put-i64! f 10 42) (set! pc 42)))
+      (if (= pc 42)
+        (progn
+          (set! r (if (> n 65536) -7 (call-leaf ios_room f (+ (ptr-addr w) 456) (+ (ptr-addr w) 464) n 16 65536 136)))
+          (if (!= r 0) (return (if (> r 0) r (call-leaf ios_end f r 31))))
+          (if (= (ptr-load-i64 f 16) 0)
+            (progn
+              (set! r (call-leaf ios_put64 st 0 (ptr-addr w)))
+              (while (< r 10) (ptr-put-u32! st (+ 24 r) (ptr-load-u32 w (+ 24 r))) (set! r (+ r 1)))
+              (if (!= (ptr-load-u32 w 15) 0) (ptr-put-i64! f 21 256))))
+          (set! r (call-leaf ios_sync st))
+          (ptr-put-u32! st 36 0) (ptr-put-u32! st 38 4294967295) (ptr-put-i64! f 14 20)
+          (ptr-put-i64! f 19 (call-leaf ios_w64 w 112)) (set! pc 45)))
+      (if (= pc 44)
+        (progn
+          ;; An op that fails to decode after others comes after them, and the next batch decodes it again.
+          (ptr-put-u32! st 36 (bit-and (ptr-load-i64 f 1) 4294967295)) (ptr-put-i64! f 14 (ptr-load-i64 f 2))
+          (if (= (ptr-load-i64 f 1) i) (return (call-leaf ios_end f (ptr-load-i64 f 0) 58)))
+          (set! pc 45)))
+      (if (= pc 45)
+        (if (< i (ptr-load-u32 st 36))
+          (progn (set! r (call-leaf ios_pick f st (ptr-load-i64 f 21) i 46)) (set! pc 46))
+          (progn
+            (if (< i n)
+              (progn
+                (ptr-put-i64! f 3 (ptr-load-i64 f 15)) (ptr-put-i64! f 4 n) (ptr-put-i64! f 5 bytes) (ptr-put-i64! f 6 (call-leaf ios_w64 w 114))
+                (return (call-leaf ios_ask f 21 i (ptr-load-i64 f 14) 44))))
+            (if (!= (ptr-load-i64 f 14) (ptr-load-i64 f 15)) (return (call-leaf ios_end f -1 58)))
+            (ptr-put-i64! f 136 (ptr-load-u32 w 83)) (ptr-put-i64! f 137 (* 2 (/ 536870912 (ptr-load-u32 w 83))))
+            (set! r (call-leaf ios_pick f st 2 0 49)) (set! pc 49))))
+      (if (= pc 51)
+        (progn
+          (set! r (call-leaf ios_room_nodes f w i))
+          (if (= r 0) (set! r (call-leaf ios_room_idx f (+ (ptr-addr w) 32) (+ (ptr-load-u32 w 11) (ptr-load-u32 st 11)))))
+          (if (= r 0) (set! r (call-leaf ios_room_idx f (+ (ptr-addr w) 48) (+ (ptr-load-u32 w 15) (ptr-load-u32 st 15)))))
+          (if (= r 0) (return (call-leaf ios_go f 60)))
+          (return (if (> r 0) r (call-leaf ios_end f r 58)))))
+      (if (= pc 58)
+        (progn (set! r (call-leaf ios_drain f st 0)) (return (if (!= r 0) r (call-leaf ios_go f 31)))))
+      ;; 46 pass-1 ops, 47 modal roots, 49 final check, 50 published count.
+      (let-mv ((q i64) (v i64)) (call-leaf ios_step f st (if (= pc 46) ops (+ (ptr-addr f) 1088)))
+        (if (!= q 0) (return q))
+        (if (< v 0) (return (call-leaf ios_end f (if (= pc 50) -7 v) 58)))
+        (if (= pc 50) (progn (ptr-put-i64! f 12 v) (return (call-leaf ios_go f 51))))
+        (if (= pc 49)
+          (progn
+            (if (!= v 0) (return (call-leaf ios_end f v 58)))
+            (if (!= (ptr-load-i64 f 16) 0) (return (call-leaf ios_go f 60)))
+            (return (call-leaf ios_pick f st 3 (ptr-load-u32 w 22) 50))))
+        (ptr-put-i64! f 10 45)
+        (if (= pc 47) (return 0))
+        (ptr-put-i64! f 21 (bit-and (ptr-load-u32 st 34) 256))
+        (set! i (ptr-load-u32 st 35))
+        (ptr-put-i64! f 12 (if (> v 0) (+ i 1) (ptr-load-u32 st 36)))
+        (if (= v 0) (return 0))
+        (let-mv ((op (ptr u32 mut)) (y i64)) (call-leaf ios_ptr (+ ops (* i 136)))
+          (return (call-leaf ios_pass1_op w f st op v)))))))
+
+;; Request the view callback of decoded op `i`: 0 when the deferred plan covers it, or -1 for an op pass 1 can't produce.
+(def- ios_send_op ((w (ptr u32 mut)) (f (ptr i64 mut)) (st (ptr u32 mut)) (i i64)) -> i64
+  (let-mv ((op (ptr u32 mut)) (x i64)) (call-leaf ios_ptr (+ (bit-or (ptr-load-u32 w 114) (shl (ptr-load-u32 w 115) 32)) (* i 136)))
+    (let ((k i64 (bit-and (ptr-load-u32 op 0) 255)))
+      (if (= k 12)
+        (progn
+          (ptr-put-i64! f 1 (ptr-load-u32 op 1)) (ptr-put-i64! f 2 (sar (shl (ptr-load-u32 op 7) 32) 32))
+          (ptr-put-i64! f 3 (sar (shl (ptr-load-u32 op 8) 32) 32)) (ptr-put-i64! f 4 (sar (shl (ptr-load-u32 op 9) 32) 32))
+          (ptr-put-i64! f 5 (sar (shl (ptr-load-u32 op 10) 32) 32)) (return 12)))
+      (let-mv ((m (ptr i64 mut)) (s (ptr i64))) (call-leaf ios_ptr64 (+ (ptr-addr f) 1088) 0)
+        (ptr-put-i64! m 0 i)
+        (let ((plan i64 (call-leaf am_ios_s_pass2_op st op m)))
+          (if (!= plan 0) (return (if (> plan 0) 0 -1))))
+        ;; A child op names its parent first, the others their node.
+        (let ((at i64 (if (or (= k 4) (= k 6) (= k 7)) 2 1)))
+          (ptr-put-i64! f 1 (ptr-load-u32 op at)) (ptr-put-i64! f 2 (ptr-load-u32 op (+ at 1))) (ptr-put-i64! f 3 (ptr-load-u32 op (+ at 2))))
+        (if (and (>= k 8) (<= k 10)) (ptr-put-i64! f 2 (bit-and (ptr-load-u32 op 5) 65535)))
+        (if (= k 8) (ptr-put-i64! f 3 (call-leaf ios_i32 op 6)))
+        (if (= k 9) (progn (ptr-put-i64! f 3 (call-leaf ios_w64 op 12)) (ptr-put-i64! f 4 (ptr-load-u32 op 14))))
+        (if (= k 11)
+          (progn
+            (ptr-put-i64! f 4 (ptr-load-i64 f 17)) (ptr-put-i64! f 5 (ptr-load-i64 m 1))
+            (ptr-put-i64! f 6 (ptr-load-i64 m 2)) (ptr-put-i64! f 7 (ptr-load-i64 m 3))))
+        (return k)))))
+
+;; Request set_frame for node `n` at height position `y`.
+(def- ios_send_frame ((f (ptr i64 mut)) (n (ptr u32)) (y i64)) -> i64
+  (return (call-leaf ios_view f 12 (ptr-load-u32 n 0) (call-leaf ios_i32 n 7) y (call-leaf ios_i32 n 9) (call-leaf ios_i32 n 10))))
+
+;; Next callback of the deferred plan of node f[12]: text, its revision, list window, the window's rows, scroll target, frame.
+;; Returns 0 in state 64 when the node is done.
+(def- ios_send_plan ((f (ptr i64 mut)) (st (ptr u32 mut))) -> i64
+  (let ((dm i64 (ptr-load-i64 f 23)) (part i64 (ptr-load-i64 f 130)) (c i64 (ptr-load-i64 f 115)))
+    (let-mv ((n (ptr u32 mut)) (x i64)) (call-leaf ios_slot st (ptr-load-i64 f 12))
+      (let ((id i64 (ptr-load-u32 n 0)))
+        (while (< part 6)
+          (ptr-put-i64! f 130 (+ part 1))
+          (if (and (= part 0) (!= (bit-and dm 1) 0))
+            (return (call-leaf ios_view f 9 id 100 (call-leaf ios_w64 n 24) (bit-and (ptr-load-u32 n 17) 65535) 0)))
+          (if (and (= part 1) (!= (bit-and dm 1) 0)) (return (call-leaf ios_view f 8 id 13 (call-leaf ios_i32 n 14) 0 0)))
+          (if (and (= part 2) (!= (bit-and dm 2) 0)) (return (call-leaf ios_view f 13 id (+ (ptr-addr n) 104) 0 0 0)))
+          (if (and (= part 3) (!= (bit-and dm 2) 0) (< c (ptr-load-u32 n 2)))
+            (let-mv ((kids (ptr u32 mut)) (y i64)) (call-leaf ios_ptr (call-leaf ios_w64 n 22))
+              (let-mv ((r (ptr u32 mut)) (sl i64)) (call-leaf ios_find st (ptr-load-u32 kids c))
+                (if (= sl 0) (return (call-leaf ios_end f -101 80)))
+                (ptr-put-i64! f 130 3) (ptr-put-i64! f 115 (+ c 1))
+                (return (call-leaf ios_send_frame f r (call-leaf am_ios_s_node_op r n (call-leaf ios_i32 r 8) 1))))))
+          (if (and (= part 4) (!= (bit-and dm 4) 0))
+            (return (call-leaf ios_view f 14 id (call-leaf ios_w64 n 20) (ptr-load-u32 n 13) (call-leaf ios_w64 n 42) (shr (ptr-load-u32 n 19) 24))))
+          (if (and (= part 5) (!= (bit-and dm 24) 0)) (return (call-leaf ios_send_frame f n (sar dm 32))))
+          (set! part (+ part 1)))
+        (ptr-put-i64! f 12 (+ (ptr-load-i64 f 12) 1))
+        (return (call-leaf ios_go f 64))))))
+
+;; States 60..70, pass 2: reset, op callbacks, the deferred plan, the presentation and the commit. 62, 65 and 69 first check
+;; the callback they come from. One that failed or destroyed the host leaves through 80.
+(def- ios_run_views ((w (ptr u32 mut)) (f (ptr i64 mut)) (st (ptr u32 mut)) (pc i64)) -> i64
+  (let ((i i64 (ptr-load-i64 f 12)) (r i64 0))
+    (if (= pc 60)
+      (progn
+        (set! r (call-leaf ios_put64 w 112 (ptr-load-i64 f 19))) (set! r (call-leaf ios_sync st))
+        (ptr-put-i64! f 12 0) (ptr-put-i64! f 0 0)
+        (if (= (ptr-load-i64 f 16) 0) (return (call-leaf ios_go f 62)))
+        (ptr-put-u32! w 88 1)
+        (return (call-leaf ios_ask f 16 0 0 62))))
+    (if (!= (bit-or (ptr-load-i64 f 0) (ptr-load-u32 w 89)) 0)
+      (return (call-leaf ios_end f (if (= pc 70) (ptr-load-i64 f 0) -101) 80)))
+    (if (= pc 62)
+      (progn
+        (while (< i (ptr-load-i64 f 13))
+          (ptr-put-i64! f 12 (+ i 1))
+          (set! r (call-leaf ios_send_op w f st i))
+          (if (!= r 0) (return (if (> r 0) r (call-leaf ios_end f -101 80))))
+          (set! i (+ i 1)))
+        (return (call-leaf ios_end f 0 64))))
+    (if (= pc 65) (return (call-leaf ios_send_plan f st)))
+    (if (= pc 64)
+      (progn
+        (ptr-put-u32! st 34 (bit-or 4 (ptr-load-i64 f 21))) (ptr-put-u32! st 35 (bit-and i 4294967295))
+        (let-mv ((q i64) (dm i64)) (call-leaf ios_step f st 0)
+          (if (!= dm 0)
+            (progn
+              (ptr-put-i64! f 12 (ptr-load-u32 st 35)) (ptr-put-i64! f 23 dm) (ptr-put-i64! f 130 0) (ptr-put-i64! f 115 0)
+              (return (call-leaf ios_go f 65)))))
+        (if (and (!= (ptr-load-i64 f 22) 0) (!= (bit-and (ptr-load-u32 w 91) 8) 0))
+          (progn
+            (ptr-put-i64! f 3 (ptr-load-i64 f 17))
+            (return (call-leaf ios_ask f 3 (+ (ptr-addr f) 256) (ptr-load-u32 st 33) 69))))
+        (return (call-leaf ios_go f 69))))
+    (if (= pc 69)
+      (let-mv ((e (ptr u32 mut)) (x i64)) (call-leaf ios_ptr (ptr-load-i64 f 28))
+        (ptr-put-u32! w 88 0)
+        ;; A callback may have invalidated the measurements of this patch.
+        (if (and (!= (ptr-load-u32 e 3) 0) (!= (ptr-load-u32 e 3) (ptr-load-u32 w 82))) (return (call-leaf ios_end f -15 80)))
+        (if (!= (ptr-load-i64 f 30) 0) (return (call-leaf ios_ask f 22 (call-leaf ios_w64 e 0) 0 70)))))
+    (return (call-leaf ios_end f 0 84))))
+
+;; States 80..85 and 88: drop both trees after a failed pass 2, publish the stage, or free everything a dead host owns.
+(def- ios_run_end ((w (ptr u32 mut)) (f (ptr i64 mut)) (st (ptr u32 mut)) (pc i64)) -> i64
+  (let ((r i64 0) (n i64 (ptr-load-i64 f 13)))
+    (if (= pc 80)
+      (progn (ptr-put-u32! w 88 0)
+        (return (if (= (ptr-load-u32 w 89) 0) (call-leaf ios_ask f 16 0 0 81) (call-leaf ios_go f 81)))))
+    (if (= pc 84)
+      (progn
+        (set! r (call-leaf ios_retire w f (call-leaf ios_w64 st 2) (ptr-load-u32 st 22) 3))
+        (ptr-put-u32! w 36 (bit-and n 4294967295))
+        (if (< (ptr-load-u32 st 38) n)
+          (progn
+            (set! r (call-leaf ios_pick f w 5 (ptr-load-u32 st 38) 84))
+            (let-mv ((q i64) (v i64)) (call-leaf ios_step f w (call-leaf ios_w64 w 114)) (set! r v))))
+        (set! r (call-leaf am_ios_s_tree_publish w st 1))
+        (ptr-put-u32! w 80 (bit-and (ptr-load-i64 f 17) 4294967295)) (ptr-put-u32! w 81 (bit-and (ptr-load-i64 f 18) 4294967295))
+        (ptr-put-u32! w 85 0)
+        (return (call-leaf ios_end f 0 58))))
+    (if (or (= pc 81) (= pc 88))
+      (progn
+        (set! r (call-leaf ios_drain f st (if (= pc 88) 1 0)))
+        (ptr-put-i64! f 31 1)
+        (return (if (!= r 0) r (call-leaf ios_end f (ptr-load-i64 f 11) (if (= pc 88) 89 82))))))
+    (set! r (call-leaf ios_drain f w 1))
+    (if (!= r 0) (return r))
+    (if (= pc 82) (progn (ptr-put-u32! w 85 1) (return (call-leaf ios_go f 31))))
+    (set! r (call-leaf ios_free_at f w 114))
+    (if (= r 0) (set! r (call-leaf ios_free_at f w 118)))
+    (if (= r 0) (set! r (call-leaf ios_free_at f w 120)))
+    (return (if (!= r 0) r (call-leaf ios_end f 0 35)))))
+
+;; States 24..30, one measurement round: build the AMMR reply item by item (26), have it measured (27) and hand it in (30).
+;; 29 follows the free of the AMMR. The token is still valid when the round fails, so the turn aborts it.
+(def- ios_run_measure ((w (ptr u32 mut)) (f (ptr i64 mut)) (pc0 i64)) -> i64
+  (let-mv ((e (ptr u32 mut)) (x i64)) (call-leaf ios_ptr (ptr-load-i64 f 29))
+    (let-mv ((q (ptr u8 mut)) (y i64)) (call-leaf ios_ptr8 (call-leaf ios_w64 e 4))
+      (let-mv ((m (ptr i64 mut)) (s (ptr i64))) (call-leaf ios_ptr64 (+ (ptr-addr f) 928) 0)
+        (let-mv ((r (ptr u8 mut)) (z i64)) (call-leaf ios_ptr8 (ptr-load-i64 f (if (= pc0 25) 0 111)))
+          (let ((pc i64 pc0) (ql i64 (ptr-load-u32 e 6)) (rl i64 (ptr-load-i64 f 112)) (rc i64 0) (i i64 (ptr-load-i64 f 115))
+                (at i64 (ptr-load-i64 f 113)) (tok i64 (ptr-load-i64 f 110)) (gen i64 (ptr-load-u32 w 82)))
+            (if (= pc 29) (return (if (>= (ptr-load-i64 f 11) 0) (call-leaf ios_go f 21) (call-leaf ios_ask f 23 tok 1 32))))
+            (if (= pc 24)
+              (progn
+                (if (or (= (bit-and (ptr-load-u32 w 91) 16) 0) (ptr-null? q) (< ql 24)) (return (call-leaf ios_end f -100 29)))
+                (set! rc (call-leaf am_ios_s_validate_misc q ql tok gen 0 2))
+                (if (< rc 0) (return (call-leaf ios_end f rc 29)))
+                (ptr-put-i64! f 114 rc) (ptr-put-i64! f 115 0) (ptr-put-i64! f 113 24) (ptr-put-i64! f 112 (+ 24 (* rc 12)))
+                (return (call-leaf ios_ask f 19 0 (+ 24 (* rc 12)) 25))))
+            (if (= pc 25)
+              (progn
+                (if (ptr-null? r) (return (call-leaf ios_end f -7 29)))
+                (ptr-put-i64! m 0 (call-leaf ios_rd16 q 6)) (ptr-put-i64! m 1 tok) (ptr-put-i64! m 2 gen) (ptr-put-i64! m 3 (ptr-load-i64 f 114))
+                (set! rc (call-leaf am_ios_s_ammq_op r rl q 0 -1000 m)) (ptr-put-i64! f 111 (ptr-addr r)) (set! pc 26)))
+            (if (= pc 27)
+              (progn
+                (ptr-put-i64! m 1 (ptr-load-i64 f 1)) (ptr-put-i64! m 2 (ptr-load-i64 f 2))
+                (set! rc (if (= (ptr-load-u32 w 89) 0) (ptr-load-i64 f 0) -101))
+                (if (= rc 0) (if (= (call-leaf am_ios_s_ammq_op r rl q 0 (- -1 i) m) 0) (set! pc 26) (set! rc -1)))
+                (set! i (+ i 1)) (ptr-put-i64! f 115 i)))
+            (if (= pc 30) (set! rc (ptr-load-i64 f 0)))
+            (if (= pc 26)
+              (if (< i (ptr-load-i64 f 114))
+                (progn
+                  (set! rc (call-leaf am_ios_s_ammq_op r 0 q ql at m))
+                  (if (>= rc 0)
+                    (progn
+                      (ptr-put-i64! f 113 rc) (ptr-put-i64! f 3 (ptr-load-i64 m 3)) (ptr-put-i64! f 4 (ptr-load-i64 m 4))
+                      (ptr-put-i64! f 5 (ptr-load-i64 m 5)) (ptr-put-i64! f 6 (+ (+ (ptr-addr q) at) 20)) (ptr-put-i64! f 7 (ptr-load-i64 m 6))
+                      (return (call-leaf ios_ask f 17 (ptr-load-i64 m 1) (ptr-load-i64 m 2) 27)))))
+                (progn
+                  (ptr-put-i64! f 3 rl) (set! rc (if (!= (call-leaf ios_rd32 q 16) gen) -15 0))
+                  (if (!= at ql) (set! rc -1))
+                  (if (= rc 0) (return (call-leaf ios_ask f 24 tok (ptr-addr r) 30))))))
+            (ptr-put-i64! f 11 rc)
+            (return (call-leaf ios_ask f 19 (ptr-addr r) 0 29))))))))
+
+;; Close a turn: the host learns the committed text revision, a viewport keeps or restores its insets and scale, and the
+;; busy marks end.
+(def- ios_close ((w (ptr u32 mut)) (f (ptr i64 mut))) -> i64
+  (let ((ok i64 (if (= (ptr-load-i64 f 11) 0) 1 0)) (i i64 0))
+    (if (and (= ok 1) (= (ptr-load-i64 f 80) 4) (= (ptr-load-u32 w 80) (ptr-load-i64 f 87)))
+      (let-mv ((ids (ptr u32 mut)) (b (ptr u32 mut))) (call-leaf ios_ids w)
+        (let ((sl i64 (call-leaf am_ios_s_index_get ids (ptr-load-u32 w 6) (ptr-load-i64 f 81))))
+          (if (> sl 0)
+            (let-mv ((n (ptr u32 mut)) (x i64)) (call-leaf ios_at w sl)
+              (set! i (call-leaf am_ios_s_node_op n w (ptr-load-i64 f 85) 6)))))))
+    (set! i 0)
+    (if (and (= ok 1) (!= (ptr-load-u32 w 96) 0))
+      (progn (while (< i 7) (ptr-put-u32! w (+ 98 i) (ptr-load-u32 w (+ 105 i))) (set! i (+ i 1))) (ptr-put-u32! w 95 1)))
+    (if (and (= ok 0) (!= (bit-or (ptr-load-u32 w 96) (ptr-load-u32 w 97)) 0)) (ptr-put-u32! w 83 (ptr-load-u32 w 84)))
+    (ptr-put-u32! w 96 0) (ptr-put-u32! w 97 0) (ptr-put-u32! w 86 0)
+    (if (!= (ptr-load-i64 f 123) 0) (ptr-put-u32! w 87 0))
+    (return 0)))
+
+;; States 20..35, one turn: measure until a patch is ready, skip an empty one, else apply and commit it. 31 ends an apply.
+(def- ios_run_turn ((w (ptr u32 mut)) (f (ptr i64 mut)) (pc i64)) -> i64
+  (if (and (>= pc 24) (<= pc 30)) (return (call-leaf ios_run_measure w f pc)))
+  (let-mv ((e (ptr u32 mut)) (x i64)) (call-leaf ios_ptr (ptr-load-i64 f 28))
+    (let ((rc i64 (ptr-load-i64 f 11)) (r i64 0) (bytes i64 0))
+      (if (= pc 20)
+        (progn
+          (ptr-put-i64! f 108 (ptr-load-i64 f 0)) (ptr-put-i64! f 30 1) (ptr-put-u32! w 86 1)
+          (if (!= (ptr-load-i64 f 123) 0) (ptr-put-u32! w 87 1))
+          (set! rc (ptr-load-i64 f 0)) (ptr-put-i64! f 11 rc)))
+      (if (or (= pc 20) (= pc 21))
+        (progn
+          (if (= rc 2) (return (call-leaf ios_ask f 20 (call-leaf ios_w64 e 4) (ptr-load-u32 e 6) 22)))
+          (if (!= rc 1) (return (call-leaf ios_go f 32)))
+          (let-mv ((m (ptr u32 mut)) (y i64)) (call-leaf ios_ptr (ptr-load-i64 f 29)) (set! r (call-leaf ios_w64 m 0)))
+          (ptr-put-i64! f 109 (+ (ptr-load-i64 f 109) 1)) (ptr-put-i64! f 110 r)
+          (return (if (> (ptr-load-i64 f 109) 16) (call-leaf ios_end f -14 29) (call-leaf ios_go f 24)))))
+      (if (= pc 22)
+        (progn
+          (set! bytes (call-leaf ios_w64 e 4))
+          (let-mv ((b (ptr u8 mut)) (y i64)) (call-leaf ios_ptr8 bytes)
+            (set! r (call-leaf am_ios_s_validate_misc b (if (= bytes 0) 0 (ptr-load-u32 e 6)) (ptr-load-i64 f 5) (ptr-load-i64 f 6)
+                      (ptr-load-u32 e 7) 4)))
+          (return (if (= r 0) (call-leaf ios_go f 41) (call-leaf ios_ask f 22 (call-leaf ios_w64 e 0) 0 23)))))
+      (if (= pc 23) (return (call-leaf ios_end f (ptr-load-i64 f 0) 32)))
+      (if (= pc 31)
+        (progn
+          (if (= (ptr-load-i64 f 30) 0) (return (call-leaf ios_go f 35)))
+          (if (!= rc 0) (return (call-leaf ios_ask f 23 (call-leaf ios_w64 e 0) (+ (ptr-load-i64 f 31) 1) 32)))
+          (set! r (call-leaf ios_retire w f (call-leaf ios_w64 e 16) (ptr-load-u32 e 14) 2))
+          (return (call-leaf ios_go f 32))))
+      (if (= pc 32)
+        (progn
+          (set! r (ptr-load-i64 f 108))
+          (if (and (= rc 0) (!= (ptr-load-u32 w 90) 0) (!= (ptr-load-i64 f 104) 0) (or (= r 1) (= r 2)))
+            (return (call-leaf ios_ask f 26 (ptr-load-i64 f 104) (ptr-load-i64 f 105) 33)))))
+      (if (or (= pc 32) (= pc 33)) (set! r (call-leaf ios_close w f)))
+      (if (and (!= pc 35) (!= (ptr-load-i64 f 129) 0)) (return (call-leaf ios_ask f 19 (ptr-load-i64 f 104) 0 35)))
+      (ptr-put-i64! f 0 rc)
+      (return 32))))
+
+;; Check a scroll sample against its node, then record it as pending for a lazy list. Repeats from the top after each
+;; memory request, so nothing changes before the room is there.
+(def- ios_scroll ((w (ptr u32 mut)) (f (ptr i64 mut))) -> i64
+  (let-mv ((ids (ptr u32 mut)) (b (ptr u32 mut))) (call-leaf ios_ids w)
+    (let-mv ((n (ptr u32 mut)) (sl i64)) (call-leaf ios_at w (call-leaf am_ios_s_index_get ids (ptr-load-u32 w 6) (ptr-load-i64 f 81)))
+      (if (= sl 0) (return -102))
+      (let ((vk i64 (bit-and (ptr-load-u32 n 4) 255)) (y i64 (ptr-load-i64 f 84)) (list i64 (ptr-load-u32 n 26))
+            (cnt i64 (+ (ptr-load-u32 w 123) 1)) (at i64 0) (r i64 0))
+        (if (or (!= (ptr-load-i64 f 87) (ptr-load-u32 w 80)) (and (!= vk 9) (!= vk 8)) (!= (ptr-load-u32 n 50) (ptr-load-i64 f 82))
+                (!= (call-leaf ios_w64 n 42) (ptr-load-i64 f 131)) (and (= vk 9) (!= (ptr-load-u32 n 40) (ptr-load-i64 f 88)))
+                (!= (ptr-load-u32 n (if (= vk 9) 41 13)) (ptr-load-i64 f 132)) (<= (ptr-load-i64 f 89) (ptr-load-u32 n 16)))
+          (return -102))
+        (if (!= (ptr-load-u32 w 86) 0) (return -21))
+        (if (or (u> y 1099511627776) (< (ptr-load-i64 f 85) 0) (u> (+ (ptr-load-i64 f 86) 536870912) 1073741823)) (return -1))
+        (if (= vk 9)
+          (progn
+            (let-mv ((ix (ptr u32 mut)) (z i64)) (call-leaf ios_ptr (call-leaf ios_w64 w 120))
+              (set! at (call-leaf am_ios_s_index_get ix (ptr-load-u32 w 122) list)))
+            (if (= at 0)
+              (progn
+                (set! r (call-leaf ios_room_idx f (+ (ptr-addr w) 480) cnt))
+                (if (= r 0) (set! r (call-leaf ios_room f (+ (ptr-addr w) 472) (+ (ptr-addr w) 468) cnt 8 4294967295 32)))
+                (if (!= r 0) (return r))
+                (set! at cnt) (ptr-put-u32! w 123 at)
+                (let-mv ((ix (ptr u32 mut)) (z i64)) (call-leaf ios_ptr (call-leaf ios_w64 w 120))
+                  (set! r (call-leaf am_ios_s_index_op ix (bit-or (ptr-load-u32 w 122) 4294967296) list at)))))
+            (let-mv ((p (ptr u32 mut)) (z i64)) (call-leaf ios_ptr (+ (call-leaf ios_w64 w 118) (shl (- at 1) 5)))
+              (ptr-put-u32! p 0 list) (ptr-put-u32! p 1 0) (set! r (call-leaf ios_put64 p 2 y)) (ptr-put-u32! p 4 (ptr-load-i64 f 88))
+              (ptr-put-u32! p 5 (ptr-load-i64 f 89)) (ptr-put-u32! p 6 (ptr-load-i64 f 132)) (ptr-put-u32! p 7 0))))
+        (ptr-put-u32! n 16 (ptr-load-i64 f 89))
+        (return 0)))))
+
+;; Admit the event in the record at f[80]: a node event by its binding, an app event by its own rule.
+(def- ios_admit ((w (ptr u32 mut)) (f (ptr i64 mut)) (m (ptr i64 mut))) -> i64
+  (let ((k i64 (ptr-load-i64 f 80)) (a1 i64 (ptr-load-i64 f 85)) (sn i64 (ptr-load-i64 f 107)) (r i64 0))
+    (ptr-put-i64! f 103 1)
+    (let-mv ((s (ptr u8 mut)) (x i64)) (call-leaf ios_ptr8 (ptr-load-i64 f 106))
+      (cond
+        ((= k 7) (return (if (or (!= (ptr-load-i64 f 87) (ptr-load-u32 w 80)) (> a1 (ptr-load-u32 w 33))) -102 0)))
+        ((= k 9) (return (if (and (> sn 0) (= (call-leaf am_ios_s_utf8_ok s sn 0) 0)) -1 0)))
+        ((= k 14) (return (if (= (call-leaf am_ios_s_valid_uri s sn 1) 0) -1 0)))
+        ((= k 19) (return (if (> (ptr-load-i64 f 84) 4) -1 0))))
+      (if (and (= k 6) (!= (ptr-load-i64 f 133) 0)) (return (call-leaf ios_scroll w f)))
+      (let-mv ((nodes (ptr u32 mut)) (y i64)) (call-leaf ios_ptr (call-leaf ios_w64 w 2))
+        (let-mv ((ids (ptr u32 mut)) (b (ptr u32 mut))) (call-leaf ios_ids w)
+          (ptr-put-i64! m 0 0) (ptr-put-i64! m 1 (ptr-load-i64 f 81)) (ptr-put-i64! m 2 k) (ptr-put-i64! m 3 (ptr-load-i64 f 82))
+          (ptr-put-i64! m 4 (ptr-load-i64 f 87)) (ptr-put-i64! m 5 (ptr-load-u32 w 80)) (ptr-put-i64! m 6 (ptr-load-u32 w 6))
+          (ptr-put-i64! m 7 (bit-and (shr (ptr-load-u32 w 92) k) 1)) (ptr-put-i64! m 8 (if (= k 4) a1 0))
+          (ptr-put-i64! m 9 (if (and (ptr-null? s) (> sn 0)) 1 0)) (ptr-put-i64! m 10 (ptr-load-i64 f 88))
+          (if (= k 16) (progn (ptr-put-i64! m 8 (shr a1 16)) (ptr-put-i64! m 9 (bit-and a1 65535))))
+          (set! r (call-leaf am_ios_s_event_op nodes ids b s (if (ptr-null? s) 0 sn) m))))
+      (if (!= r 0) (return r))
+      ;; Bit 32 marks am_ios_host_send_pan, whose first and last phase carry no velocity. send_gesture keeps what it was given.
+      (if (and (= k 16) (= (shr a1 32) 1)) (ptr-put-i64! f 85 (ptr-load-i64 m 8)))
+      (if (!= k 6) (return 0))
+      (ptr-put-i64! f 131 (ptr-load-i64 m 8)) (ptr-put-i64! f 132 (ptr-load-i64 m 9)) (ptr-put-i64! f 133 1)
+      (return (call-leaf ios_scroll w f)))))
+
+;; Validate a viewport, with insets f[124], and write its one or two records: 0 or an error. The scale changes now, and
+;; ios_close restores it when the turn fails.
+(def- ios_viewport ((w (ptr u32 mut)) (f (ptr i64 mut)) (m (ptr i64 mut))) -> i64
+  (let ((scale i64 (ptr-load-i64 f 84)) (insets i64 (ptr-load-i64 f 81)) (r i64 0))
+    (let-mv ((old (ptr u32 mut)) (x i64)) (call-leaf ios_ptr (+ (ptr-addr w) 392))
+      (let-mv ((env (ptr u32 mut)) (y i64)) (call-leaf ios_ptr (+ (ptr-addr f) 992))
+        (let-mv ((s (ptr u8 mut)) (z i64)) (call-leaf ios_ptr8 0)
+          (ptr-put-i64! m 0 3) (ptr-put-i64! m 1 scale) (ptr-put-i64! m 2 insets) (ptr-put-i64! m 3 (ptr-load-i64 f 82))
+          (ptr-put-i64! m 4 (ptr-load-u32 w 83)) (ptr-put-i64! m 5 (ptr-load-u32 w 95)) (ptr-put-i64! m 6 (ptr-load-u32 w 81))
+          (ptr-put-i64! m 7 (ptr-load-u32 w 82)) (ptr-put-i64! m 8 1) (ptr-put-i64! m 9 (ptr-load-u32 w 86))
+          (set! r (call-leaf am_ios_s_event_op old old env s 0 m)))
+        (if (!= r 0) (return r))
+        (ptr-put-u32! w 82 (ptr-load-i64 m 1)) (ptr-put-i64! f 100 (ptr-load-i64 m 0)) (ptr-put-i64! f 103 (+ insets 1))
+        (ptr-put-i64! f 81 0) (ptr-put-i64! f 82 0) (ptr-put-i64! f 89 (ptr-load-i64 m 1))
+        (ptr-put-i64! f 90 13) (ptr-put-i64! f 93 (ptr-load-i64 f 83)) (ptr-put-i64! f 99 (ptr-load-i64 m 1))
+        (while (< r 7)
+          (ptr-put-i64! f (+ (if (< r 4) 85 91) r) (ptr-load-u32 env r)) (ptr-put-u32! w (+ 105 r) (ptr-load-u32 env r)) (set! r (+ r 1)))
+        (ptr-put-u32! w 84 (ptr-load-u32 w 83)) (ptr-put-u32! w 83 scale) (ptr-put-u32! w (- 97 insets) 1)
+        (return 0)))))
+
+;; States 1..6, one event: admit it (1) or a viewport (2), encode it in the frame or in memory (4), step it. 6 steps bytes
+;; that the caller encoded.
+(def- ios_run_event ((w (ptr u32 mut)) (f (ptr i64 mut)) (pc i64)) -> i64
+  (let-mv ((m (ptr i64 mut)) (hdr (ptr i64))) (call-leaf ios_ptr64 (+ (ptr-addr f) 1088) (+ (ptr-addr f) 800))
+    (let ((r i64 0) (sn i64 (ptr-load-i64 f 107)) (b i64 (ptr-load-i64 f 104)) (n i64 (ptr-load-i64 f 105)))
+      (if (= pc 4)
+        (progn
+          (set! b (ptr-load-i64 f 0))
+          (if (= b 0) (return (call-leaf ios_end f -7 35)))
+          (ptr-put-i64! f 129 1)))
+      (if (< pc 3)
+        (progn
+          (set! r (if (= pc 1) (call-leaf ios_admit w f m) (call-leaf ios_viewport w f m)))
+          (if (!= r 0) (return (if (> r 0) r (call-leaf ios_end f r 35))))
+          (if (> sn 0) (return (call-leaf ios_ask f 19 0 (+ 64 sn) 4)))
+          (set! b (+ (ptr-addr f) 512))))
+      (if (< pc 5)
+        (progn
+          (ptr-put-i64! f 104 b) (ptr-put-i64! f 101 (ptr-load-u32 w 80)) (ptr-put-i64! f 102 (ptr-load-u32 w 81))
+          (let-mv ((d (ptr u8 mut)) (x i64)) (call-leaf ios_ptr8 b)
+            (let-mv ((s (ptr u8 mut)) (y i64)) (call-leaf ios_ptr8 (ptr-load-i64 f 106))
+              (let-mv ((z (ptr i64 mut)) (rec (ptr i64))) (call-leaf ios_ptr64 0 (+ (ptr-addr f) 640))
+                (set! r (call-leaf am_ios_s_amev_write d (if (> sn 0) (+ 64 sn) 128) s sn hdr rec)))))
+          (ptr-put-i64! f 105 r) (set! n r)))
+      (if (or (= b 0) (< n 20) (> n 1048576)) (return (call-leaf ios_end f -1 34)))
+      (if (!= (ptr-load-u32 w 86) 0) (return (call-leaf ios_end f -21 34)))
+      (return (call-leaf ios_ask f 25 b n 20)))))
+
+;; Continue the run in frame `f` with the reply in f[0] until it needs C again: returns the request, or 32 when it is done.
+(def am_ios_s_run ((w (ptr u32 mut)) (f (ptr i64 mut))) -> i64
+  (if (or (ptr-null? w) (ptr-null? f)) (return 32))
+  (let ((r i64 0) (pc i64 (ptr-load-i64 f 10)))
+    (if (!= (ptr-load-i64 f 25) 0)
+      (progn
+        (set! r (call-leaf ios_got f))
+        (if (> r 0) (return r))
+        ;; Out of memory: a scroll sample just ends, a patch also empties its stage.
+        (if (< r 0) (set! r (call-leaf ios_end f r (if (= pc 1) 35 58))))))
+    (let-mv ((st (ptr u32 mut)) (x i64)) (call-leaf ios_ptr (+ (ptr-addr w) 160))
+      (while (= r 0)
+        (set! pc (ptr-load-i64 f 10))
+        (set! r
+          (cond
+            ((< pc 20) (call-leaf ios_run_event w f pc))
+            ((< pc 40) (call-leaf ios_run_turn w f pc))
+            ((< pc 60) (call-leaf ios_run_stage w f st pc))
+            ((< pc 80) (call-leaf ios_run_views w f st pc))
+            (t (call-leaf ios_run_end w f st pc))))))
+    (return r)))
+
+;; Scroll state of node `id` for the host's own scroll views: {bind incarnation, scroll generation, jump sequence, pending
+;; offset, whether one is pending}. Returns 0 or -1.
+(def am_ios_s_scroll_state ((w (ptr u32)) (id i64) (out (ptr i64 mut))) -> i64
+  (if (or (ptr-null? w) (ptr-null? out)) (return -1))
+  (let-mv ((ids (ptr u32 mut)) (b (ptr u32 mut))) (call-leaf ios_ids w)
+    (let-mv ((n (ptr u32 mut)) (sl i64)) (call-leaf ios_at w (call-leaf am_ios_s_index_get ids (ptr-load-u32 w 6) id))
+      (if (= sl 0) (return -1))
+      (let ((lazy i64 (if (= (bit-and (ptr-load-u32 n 4) 255) 9) 1 0)) (at i64 0))
+        (if (and (= lazy 0) (!= (bit-and (ptr-load-u32 n 4) 255) 8)) (return -1))
+        (let-mv ((ix (ptr u32 mut)) (y i64)) (call-leaf ios_ptr (call-leaf ios_w64 w 120))
+          (if (= lazy 1) (set! at (call-leaf am_ios_s_index_get ix (ptr-load-u32 w 122) (ptr-load-u32 n 26)))))
+        (ptr-put-i64! out 0 (call-leaf ios_w64 n 42)) (ptr-put-i64! out 1 (if (= lazy 1) (ptr-load-u32 n 40) 0))
+        (ptr-put-i64! out 2 (ptr-load-u32 n (if (= lazy 1) 41 13))) (ptr-put-i64! out 3 0) (ptr-put-i64! out 4 (if (> at 0) 1 0))
+        (if (> at 0)
+          (let-mv ((p (ptr u32 mut)) (y i64)) (call-leaf ios_ptr (+ (call-leaf ios_w64 w 118) (shl (- at 1) 5)))
+            (ptr-put-i64! out 3 (call-leaf ios_w64 p 2))))
+        (return 0)))))

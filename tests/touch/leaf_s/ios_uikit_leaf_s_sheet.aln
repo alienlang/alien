@@ -12,6 +12,7 @@
   (import str :as s)
   (import san_probe :as sp)
   (import ios_uikit_leaf_s_fixtures_b :as ufxb)
+  (import ios_leaf_s_common :as common)
   (export sheet-dismiss-check)
 
   ;; gnustep-1.9 module / class layout and message lookup.
@@ -166,7 +167,7 @@
       "  target = t;\n  action = a;\n  events = e;\n}\n@end\n"))
 
   ;; The UIKit / host surface the extracted code touches.
-  (def- mocks () -> str
+  (def- mocks ((words str)) -> str
     (cat
       "#include <stdint.h>\n#include <stddef.h>\n#include <stdio.h>\n"
       "#include \"am_ios_reconciler.h\"\n#include \"am_ios_leaf_s.h\"\n"
@@ -206,18 +207,14 @@
       "@implementation UIPresentationController\n@synthesize delegate = _delegate;\n"
       "- (UIViewController *)presentedViewController { return nil; }\n@end\n"
       "@protocol Swipe\n- (void)presentationControllerDidAttemptToDismiss:(UIPresentationController *)pc;\n@end\n"
-      "struct AmIosHost { uint32_t committed_view_epoch; struct { uint32_t present_count; } live;\n"
-      "  uint32_t committed_frame_seq; };\n"
+      words "struct AmIosHost { _Alignas(8) uint32_t w[W_COUNT]; };\n"
       "static int on_owner_thread(const AmIosHost *h) { return h != NULL; }\n"
       "static int sends, dispatched, pops;\nstatic int32_t sent_depth, sent_ep;\n"
       "static int owner_status(const AmIosHost *h) { return h ? AM_OK : AM_ERR_INVALID; }\n"
-      "static int send_event(AmIosHost *h, uint8_t ev, uint32_t id, uint32_t hd, uint32_t ts, int64_t a0,\n"
-      "                      int32_t a1, int32_t a2, int32_t a3, int32_t a4, int32_t ph, const uint8_t *s,\n"
-      "                      uint16_t n) {\n"
-      "  (void)h; (void)id; (void)hd; (void)ts; (void)a0; (void)a2; (void)a4; (void)ph; (void)s; (void)n;\n"
-      "  if (ev == AM_EV_NAV_POP) { ++sends; sent_depth = a1; sent_ep = a3; }\n"
+      "static int run_turn(AmIosHost *h, int64_t state, int64_t *f) {\n"
+      "  f[F_STATE] = state;\n  if (am_ios_s_run(h->w, f) != IOS_STEP) return (int)f[0];\n"
+      "  if (f[F_KIND] == AM_EV_NAV_POP) { ++sends; sent_depth = (int32_t)f[F_A1]; sent_ep = (int32_t)f[F_EPOCH]; }\n"
       "  return AM_OK;\n}\n"
-      "uint32_t am_ios_host_view_epoch(const AmIosHost *h) { return h->committed_view_epoch; }\n"
       "@interface AMUIKitViewController : UIViewController {\n"
       "@public\n  AmIosHost *_alienHost;\n  Views *_modalViews, *_presentedSheets;\n"
       "  uint32_t _presIds[8], _presEpochs[8];\n  UIPresentationController *sheet;\n  UIView *_loaded;\n}\n"
@@ -265,11 +262,11 @@
       "- (uint32_t (^)(void))tkCommittedTopScreenProvider {\n"
       "  if (supplied < 0) return nil;\n"
       "  return ^{\n    ++asks;\n    if (change == 8) drain_view->attached = NO;\n"
-      "    if (change == 16) ++late->committed_view_epoch;\n    if (change == 18) commit_sheet();\n"
+      "    if (change == 16) ++late->w[W_EPOCH];\n    if (change == 18) commit_sheet();\n"
       "    if (change == 15) gone->count = 0;\n    return (uint32_t)supplied;\n  };\n}\n"
       "- (void)tkFlushPendingInput {\n  ++flushes;\n"
       "  if (change == 1) ++_presIds[1];\n"
-      "  if (change == 2) ++_alienHost->committed_view_epoch;\n"
+      "  if (change == 2) ++_alienHost->w[W_EPOCH];\n"
       "  if (change == 3) ++instance;\n"
       "  if (change == 4) _modalViews->o[1] = [UIView new];\n"
       "  if (change == 5) _modalViews->count = 1;\n"
@@ -289,7 +286,7 @@
       "    [b->target dismissPresentation:b];\n}\n"
       "static int tap(int k, uint32_t sid) {\n"
       "  int z = sid ? 0 : 40;\n"
-      "  AmIosHost host = {31, {2}};\n  Kit *vc = [Kit new];\n  vc->_alienHost = &host;\n"
+      "  AmIosHost host = {.w = {[W_EPOCH] = 31, [33] = 2}};\n  Kit *vc = [Kit new];\n  vc->_alienHost = &host;\n"
       "  stamp_pres(vc, 31);\n"
       "  Views *v = [Views new];\n  vc->_modalViews = v;\n  v->count = 2;\n"
       "  UIView *ov = [UIView new];\n  ov->attached = YES;\n  v->o[0] = [UIView new];\n  v->o[1] = ov;\n"
@@ -320,7 +317,7 @@
       "  supplied = 88;\n  fire(b);\n  CHK(sends == before + 1, 23);\n  supplied = -1;\n"
       "  for (change = 1; change <= 5; ++change) {\n"
       "    fire(b);\n    CHK(sends == before + 1 && dispatched == effects + 1, 23 + change);\n"
-      "    vc->_presIds[1] = sid;\n    host.committed_view_epoch = 31;\n"
+      "    vc->_presIds[1] = sid;\n    host.w[W_EPOCH] = 31;\n"
       "    v->o[1] = ov;\n    v->count = 2;\n    instance = born;\n  }\n"
       "  change = 0;\n  CHK(![vc requestSerializedOriginPop:sid resultingDepth:0 originViewEpoch:31], 29);\n"
       "  CHK([vc requestSerializedOriginPop:sid resultingDepth:1 originViewEpoch:31], 30);\n"
@@ -338,13 +335,13 @@
   (def- kit-revalidate () -> str
     (cat
       "static int revalidate(void) {\n"
-      "  AmIosHost host = {30, {2}};\n  Kit *vc = [Kit new];\n  vc->_alienHost = &host;\n"
+      "  AmIosHost host = {.w = {[W_EPOCH] = 30, [33] = 2}};\n  Kit *vc = [Kit new];\n  vc->_alienHost = &host;\n"
       "  Views *v = [Views new];\n  vc->_modalViews = v;\n  v->count = 2;\n"
       "  UIView *low = [UIView new], *ov = [UIView new];\n  low->attached = YES;\n  ov->attached = YES;\n"
       "  v->o[0] = low;\n  v->o[1] = ov;\n  vc->_presIds[0] = 88;\n  vc->_presIds[1] = 22;\n"
       "  UIButton *b = [UIButton new];\n  [ov addSubview:b];\n  b.tag = (22 << 4) | 2;\n"
       "  stamp_pres(vc, 31); /* layout stamps the origin before epoch 31 is published */\n"
-      "  [vc tkSyncPlainOverlayTags];\n  host.committed_view_epoch = 31;\n"
+      "  [vc tkSyncPlainOverlayTags];\n  host.w[W_EPOCH] = 31;\n"
       "  change = 0;\n  supplied = -1;\n  int before = sends;\n  [vc dismissPresentation:b];\n"
       "  CHK(sends == before + 1 && sent_ep == 31, 60);\n"
       "  drain_home = low;\n  supplied = 22;\n  before = sends;\n"
@@ -389,7 +386,7 @@
   (def- kit-stock-sheet () -> str
     (cat
       "static int stock(void) {\n"
-      "  AmIosHost host = {31, {2}};\n  Kit *vc = [Kit new];\n  vc->_alienHost = &host;\n"
+      "  AmIosHost host = {.w = {[W_EPOCH] = 31, [33] = 2}};\n  Kit *vc = [Kit new];\n  vc->_alienHost = &host;\n"
       "  stamp_pres(vc, 31);\n  Views *v = [Views new], *s = [Views new];\n"
       "  vc->_modalViews = v;\n  vc->_presentedSheets = s;\n"
       "  Presented *sc = [Presented new];\n  Pres *sp = [Pres new];\n  sp->shown = sc;\n"
@@ -427,7 +424,7 @@
       "#define MARK() (s0 = sends, f0 = flushes, a0 = asks, t0 = tags)\n"
       "#define QUIET(id) CHK(sends == s0 && flushes == f0 && asks == a0 && tags == t0, id)\n"
       "static int guards(void) {\n"
-      "  AmIosHost host = {31, {2}};\n  Kit *vc = [Kit new];\n  vc->_alienHost = &host;\n"
+      "  AmIosHost host = {.w = {[W_EPOCH] = 31, [33] = 2}};\n  Kit *vc = [Kit new];\n  vc->_alienHost = &host;\n"
       "  stamp_pres(vc, 31);\n  Views *v = [Views new], *s = [Views new];\n"
       "  vc->_modalViews = v;\n  vc->_presentedSheets = s;\n"
       "  Presented *sc = [Presented new];\n  Pres *sp = [Pres new];\n  sp->shown = sc;\n"
@@ -467,7 +464,7 @@
   (def- kit-foreign () -> str
     (cat
       "static int foreign(void) {\n"
-      "  AmIosHost host = {31, {2}};\n  Kit *vc = [Kit new];\n  vc->_alienHost = &host;\n"
+      "  AmIosHost host = {.w = {[W_EPOCH] = 31, [33] = 2}};\n  Kit *vc = [Kit new];\n  vc->_alienHost = &host;\n"
       "  stamp_pres(vc, 31);\n  Views *v = [Views new], *s = [Views new];\n"
       "  vc->_modalViews = v;\n  vc->_presentedSheets = s;\n"
       "  UIView *ov = [UIView new], *own = [UIView new], *custom = [UIView new];\n"
@@ -493,7 +490,7 @@
   (def- kit-owned () -> str
     (cat
       "static int owned(void) {\n"
-      "  AmIosHost host = {31, {2}};\n  Kit *vc = [Kit new];\n  vc->_alienHost = &host;\n"
+      "  AmIosHost host = {.w = {[W_EPOCH] = 31, [33] = 2}};\n  Kit *vc = [Kit new];\n  vc->_alienHost = &host;\n"
       "  Views *v = [Views new], *s = [Views new];\n  vc->_modalViews = v;\n  vc->_presentedSheets = s;\n"
       "  UIView *root = [UIView new], *stale = [UIView new];\n  root->attached = YES;\n  stale->attached = YES;\n"
       "  UIButton *b = [UIButton new], *own = [UIButton new], *bare = [UIButton new], *old = [UIButton new];\n"
@@ -525,7 +522,7 @@
   (def- kit-current () -> str
     (cat
       "static int current(void) {\n"
-      "  AmIosHost host = {31, {2}};\n  Kit *vc = [Kit new];\n  vc->_alienHost = &host;\n"
+      "  AmIosHost host = {.w = {[W_EPOCH] = 31, [33] = 2}};\n  Kit *vc = [Kit new];\n  vc->_alienHost = &host;\n"
       "  Views *v = [Views new], *s = [Views new];\n  vc->_modalViews = v;\n  vc->_presentedSheets = s;\n"
       "  UIView *ov = [UIView new], *plain = [UIView new], *mine = [UIView new];\n  ov->attached = YES;\n"
       "  mine->attached = YES;\n  [ov addSubview:plain];\n  UIButton *b = [UIButton new];\n  [ov addSubview:b];\n"
@@ -534,7 +531,7 @@
       "  (void)[vc tkSyncPlainOverlayTags];\n  change = 0;\n  supplied = -1;\n  int s0, f0, a0, t0;\n"
       "  MARK();\n  [vc dismissPresentation:(UIButton *)plain];\n"
       "  CHK(sends == s0 + 1 && flushes == f0 + 1 && sent_depth == 1 && sent_ep == 31, 106);\n"
-      "  host.committed_view_epoch = 32; /* not a presentation commit */\n  MARK();\n  [vc dismissPresentation:b];\n"
+      "  host.w[W_EPOCH] = 32; /* not a presentation commit */\n  MARK();\n  [vc dismissPresentation:b];\n"
       "  CHK(sends == s0 + 1 && flushes == f0 + 1 && sent_depth == 1 && sent_ep == 32, 108);\n"
       "  change = 2;\n  MARK();\n  [vc dismissPresentation:b];\n  CHK(sends == s0 && flushes == f0 + 1, 110);\n"
       "  supplied = 22;\n  change = 16;\n  late = &host;\n  MARK();\n  [vc dismissPresentation:b];\n"
@@ -542,8 +539,8 @@
       "  Presented *sc = [Presented new];\n  Pres *sp = [Pres new];\n  sp->shown = sc;\n"
       "  v->o[1] = [NSObject new];\n  s->count = 1;\n  s->o[0] = sc;\n  bindSheetDismissal(sp, vc, 31, 1);\n"
       "  MARK();\n  swipe(sp);\n"
-      "  CHK(sends == s0 + 1 && flushes == f0 + 1 && sent_ep == host.committed_view_epoch, 109);\n"
-      "  v->count = 0;\n  s->count = 0;\n  supplied = 44;\n  host.committed_view_epoch = 31;\n"
+      "  CHK(sends == s0 + 1 && flushes == f0 + 1 && sent_ep == host.w[W_EPOCH], 109);\n"
+      "  v->count = 0;\n  s->count = 0;\n  supplied = 44;\n  host.w[W_EPOCH] = 31;\n"
       "  [vc stampOriginTagOnView:mine screenId:44 resultingDepth:0 viewEpoch:31];\n"
       "  MARK();\n  [vc dismissPresentation:(UIButton *)mine];\n"
       "  CHK(sends == s0 + 1 && flushes == f0 + 1 && asks == a0 + 1 && sent_depth == 0, 107);\n"
@@ -556,7 +553,7 @@
   (def- kit-two-arg () -> str
     (cat
       "static int two_arg(void) {\n"
-      "  AmIosHost host = {32, {2}};\n  Kit *vc = [Kit new];\n  vc->_alienHost = &host;\n"
+      "  AmIosHost host = {.w = {[W_EPOCH] = 32, [33] = 2}};\n  Kit *vc = [Kit new];\n  vc->_alienHost = &host;\n"
       "  Views *v = [Views new];\n  vc->_modalViews = v;\n  v->count = 2;\n"
       "  v->o[0] = [NSObject new];\n  v->o[1] = [NSObject new];\n  vc->_presIds[0] = 88;\n  vc->_presIds[1] = 22;\n"
       "  stamp_pres(vc, 31); /* the later commit 32 left the stack alone */\n"
@@ -573,7 +570,7 @@
       "  CHK(sends == s0 && flushes == f0 + 1 && asks == a0 + 1, 113);\n"
       "  v->count = 0;\n  change = 0;\n  supplied = 44;\n  MARK();\n"
       "  CHK([vc requestSerializedOriginPop:44 resultingDepth:0], 114);\n"
-      "  CHK(sends == s0 + 1 && sent_depth == 0 && sent_ep == host.committed_view_epoch, 114);\n"
+      "  CHK(sends == s0 + 1 && sent_depth == 0 && sent_ep == host.w[W_EPOCH], 114);\n"
       "  supplied = -1;\n  return 0;\n}\n"))
 
   ;; The surface the real ui_present / dropModals need; overlays get real chrome and native sheets the real
@@ -596,8 +593,8 @@
     (cat
       "static void commit_sheet(void) {\n"
       "  static const AmIosPresentation es[1] = {{.screen_id = 701, .root_node_id = 1, .pres_kind = AM_PRES_SHEET}};\n"
-      "  ++late->committed_frame_seq;\n  late->live.present_count = 1;\n"
-      "  (void)ui_present((__bridge void *)framed, es, 1, late->committed_view_epoch);\n}\n"))
+      "  ++late->w[W_SEQ];\n  late->w[33] = 1;\n"
+      "  (void)ui_present((__bridge void *)framed, es, 1, late->w[W_EPOCH]);\n}\n"))
 
   ;; Kept entries keep the epoch that pushed them: after push then pop (115..117) and a title-only commit (118) the
   ;; lower Back button still pops, sending the committed epoch. A rebuild retires the old button and sheet (119).
@@ -609,25 +606,25 @@
       "                                           {.screen_id = 22, .root_node_id = 2, .pres_kind = AM_PRES_NAV}};\n"
       "  static const AmIosPresentation other[1] = {{.screen_id = 33, .root_node_id = 3, .pres_kind = AM_PRES_NAV}};\n"
       "  static const AmIosPresentation up[1] = {{.screen_id = 44, .root_node_id = 4, .pres_kind = AM_PRES_SHEET}};\n"
-      "  AmIosHost host = {31, {2}, 1};\n  Kit *vc = [Kit new];\n  vc->_alienHost = &host;\n"
+      "  AmIosHost host = {.w = {[W_EPOCH] = 31, [33] = 2, [W_SEQ] = 1}};\n  Kit *vc = [Kit new];\n  vc->_alienHost = &host;\n"
       "  Views *v = [Views new], *s = [Views new];\n  vc->_modalViews = v;\n  vc->_presentedSheets = s;\n"
       "  void *c = (__bridge void *)vc;\n  int s0, f0, a0, t0;\n  change = 0;\n  supplied = -1;\n"
       "  CHK(ui_present(c, nav, 1, 31) == AM_OK && v->count == 1, 115);\n  (void)[vc tkSyncPlainOverlayTags];\n"
-      "  host.committed_view_epoch = 32;\n  CHK(ui_present(c, nav, 2, 32) == AM_OK && v->count == 2, 115);\n"
+      "  host.w[W_EPOCH] = 32;\n  CHK(ui_present(c, nav, 2, 32) == AM_OK && v->count == 2, 115);\n"
       "  (void)[vc tkSyncPlainOverlayTags];\n  MARK();\n  [vc dismissPresentation:back_of(v->o[1])];\n"
       "  CHK(sends == s0 + 1 && sent_depth == 1 && sent_ep == 32 && vc.presentationEpoch == 32, 116);\n"
-      "  host.committed_view_epoch = 33;\n  CHK(ui_present(c, nav, 1, 33) == AM_OK && v->count == 1, 117);\n"
+      "  host.w[W_EPOCH] = 33;\n  CHK(ui_present(c, nav, 1, 33) == AM_OK && v->count == 1, 117);\n"
       "  (void)[vc tkSyncPlainOverlayTags];\n  MARK();\n  [vc dismissPresentation:back_of(v->o[0])];\n"
       "  CHK(sends == s0 + 1 && sent_depth == 0 && sent_ep == 33 && vc->_presEpochs[1] == 0, 117);\n"
-      "  host.committed_view_epoch = 34; /* title-only */\n  CHK(ui_present(c, nav, 1, 34) == AM_OK, 118);\n"
+      "  host.w[W_EPOCH] = 34; /* title-only */\n  CHK(ui_present(c, nav, 1, 34) == AM_OK, 118);\n"
       "  (void)[vc tkSyncPlainOverlayTags];\n  MARK();\n  [vc dismissPresentation:back_of(v->o[0])];\n"
       "  CHK(sends == s0 + 1 && sent_depth == 0 && sent_ep == 34, 118);\n"
-      "  UIButton *old = back_of(v->o[0]);\n  host.committed_view_epoch = 35;\n"
+      "  UIButton *old = back_of(v->o[0]);\n  host.w[W_EPOCH] = 35;\n"
       "  CHK(ui_present(c, other, 1, 35) == AM_OK, 119);\n  MARK();\n  [vc dismissPresentation:old];\n  QUIET(119);\n"
       "  vc.uiProfile = AM_PROFILE_UI_V1;\n  vc->_loaded = [UIView new];\n  vc->_loaded->attached = YES;\n"
-      "  host.committed_view_epoch = 36;\n  CHK(ui_present(c, up, 1, 36) == AM_OK && s->count == 1, 119);\n"
+      "  host.w[W_EPOCH] = 36;\n  CHK(ui_present(c, up, 1, 36) == AM_OK && s->count == 1, 119);\n"
       "  Pres *stale = last_pc;\n  MARK();\n  swipe(stale);\n  CHK(sends == s0 + 1 && sent_ep == 36, 119);\n"
-      "  host.committed_view_epoch = 37;\n  CHK(ui_present(c, up, 1, 37) == AM_OK && s->count == 1, 119);\n"
+      "  host.w[W_EPOCH] = 37;\n  CHK(ui_present(c, up, 1, 37) == AM_OK && s->count == 1, 119);\n"
       "  MARK();\n  swipe(stale);\n  QUIET(119);\n"
       "  CHK(ui_present(c, up, 0, 37) == AM_OK && !v->count && !vc->_presEpochs[0] && !vc.presentationEpoch, 119);\n"
       "  last_pc = nil;\n  return 0;\n}\n"))
@@ -637,7 +634,7 @@
   (def- kit-frames () -> str
     (cat
       "static int frames(int by) {\n"
-      "  AmIosHost host = {1, {0}, 1};\n  Kit *vc = [Kit new];\n  vc->_alienHost = &host;\n"
+      "  AmIosHost host = {.w = {[W_EPOCH] = 1, [33] = 0, [W_SEQ] = 1}};\n  Kit *vc = [Kit new];\n  vc->_alienHost = &host;\n"
       "  Views *v = [Views new], *s = [Views new];\n  vc->_modalViews = v;\n  vc->_presentedSheets = s;\n"
       "  vc.uiProfile = AM_PROFILE_UI_V1;\n  vc->_loaded = [UIView new];\n  vc->_loaded->attached = YES;\n"
       "  UIView *own = [UIView new];\n  own->attached = YES;\n  UIButton *b = [UIButton new];\n"
@@ -645,7 +642,7 @@
       "  int s0, f0, a0, t0;\n  supplied = 701;\n  late = &host;\n  framed = vc;\n  change = 17 + by;\n"
       "  MARK();\n  [vc dismissPresentation:b];\n"
       "  CHK(sends == s0 && v->count == 1 && s->count == 1, 120 + by);\n"
-      "  CHK(host.committed_view_epoch == 1 && host.committed_frame_seq == 2, 120 + by);\n"
+      "  CHK(host.w[W_EPOCH] == 1 && host.w[W_SEQ] == 2, 120 + by);\n"
       "  change = 0;\n  MARK();\n  swipe(last_pc);\n"
       "  CHK(sends == s0 + 1 && sent_depth == 0 && sent_ep == 1, 122);\n"
       "  last_pc = nil;\n  framed = nil;\n  supplied = -1;\n  return 0;\n}\n"))
@@ -672,7 +669,7 @@
       "@interface Stock : AMUIKitViewController\n@end\n@implementation Stock\n"
       "- (void)presentationControllerDidAttemptToDismiss:(UIPresentationController *)pc { ++pops; }\n@end\n"
       "static int sheets(void) {\n"
-      "  AmIosHost host = {7, {2}};\n"
+      "  AmIosHost host = {.w = {[W_EPOCH] = 7, [33] = 2}};\n"
       "  Pres *sp = [Pres new];\n"
       "  @autoreleasepool {\n"
       "    Stock *vc = [Stock new];\n    Views *s = [Views new];\n    Presented *sc = [Presented new];\n"
@@ -684,7 +681,7 @@
       "    swipe(sp);\n"
       "    CHK(sends == 1 && dispatched == 1 && pops == 1, 3);\n"
       "    CHK(sent_depth == 1 && sent_ep == 7, 4);\n"
-      "    host.committed_view_epoch = 8;\n"
+      "    host.w[W_EPOCH] = 8;\n"
       "    swipe(sp);\n"
       "    CHK(sends == 1, 5);\n"
       "    bindSheetDismissal(sp, vc, 8, 3);\n"
@@ -702,7 +699,7 @@
       "  sp = nil;\n"
       "  return 0;\n}\n"
       "static int overlays(void) {\n"
-      "  AmIosHost host = {9, {2}};\n"
+      "  AmIosHost host = {.w = {[W_EPOCH] = 9, [33] = 2}};\n"
       "  @autoreleasepool {\n"
       "    AMUIKitViewController *vc = [AMUIKitViewController new];\n"
       "    Views *views = [Views new];\n"
@@ -785,7 +782,9 @@
            (to (s/index-of p "static void bindSheetDismissal("))
            (host (list (if (and (>= from 0) (> to from)) (sub p from to) "")
                        (block-of p "static void bindSheetDismissal(")))
-           (base (list (line-of ev "uint32_t am_ios_host_frame_seq(")
+           (words (common/c-span (read-file (sh/path-join ios "am_ios_reconciler.c")) "enum { W_LIVE_COUNT" ";\n"))
+           (base (list words (block-of ev "static int send_event(")
+                       (line-of ev "uint32_t am_ios_host_view_epoch(") (line-of ev "uint32_t am_ios_host_frame_seq(")
                        (line-of ev "int am_ios_host_send_dismiss_modal(")
                        (block-of m "static UIView *asView(id x) {")
                        (line-of m "static uint32_t viewEpoch(")))
@@ -816,7 +815,7 @@
               (not (s/contains (read-file (sh/path-join ios "AMUIKitHost.h")) "#if !__has_feature(objc_arc)\n#error"))
               (not (every-cut (append host (append base (append methods (append chrome (append stack over))))))))
         ""
-        (cat (mocks) (apply cat base)
+        (cat (mocks (cat words ";\n")) (apply cat (cdr base))
              "@implementation AMUIKitViewController\n@synthesize uiProfile = _uiProfile;\n"
              "- (Views *)modalViews { return _modalViews; }\n- (Views *)presentedSheets { return _presentedSheets; }\n"
              "- (UIView *)rootNodeView { return nil; }\n- (UIView *)viewIfLoaded { return _loaded; }\n"
@@ -844,8 +843,8 @@
           (vec "sheet depth dropped" "4" "((uint64_t)ep << 32) | i;" "((uint64_t)ep << 32);")
           (vec "sheet sends the live epoch" "5" "epoch:(uint32_t)(_token >> 32)"
                "epoch:am_ios_host_view_epoch(_host.alienHost)")
-          (vec "stale epoch admitted" "5" "(ep != h->committed_view_epoch || " "(")
-          (vec "depth bound dropped" "6" " || depth > h->live.present_count" "")
+          (vec "stale epoch admitted" "5" "AM_EV_NAV_POP, 0, 0, ep, ts" "AM_EV_NAV_POP, 0, 0, h->w[W_EPOCH], ts")
+          (vec "depth bound dropped" "6" "ts, 0, depth, 0" "ts, 0, depth > h->w[33] ? h->w[33] : depth, 0")
           (vec "sheet delegate holds the host" "8" "__weak AMUIKitViewController *_host;"
                "AMUIKitViewController *_host;")
           (vec "overlay ancestry dropped" "10" "if (!overlay || ![sender isDescendantOfView:overlay]) return;\n  (void)"

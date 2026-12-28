@@ -15,6 +15,7 @@
   ;; C11 gesture wire program over the real am_ios_reconciler.c (am_app_step replaced by a byte recorder): for every
   ;; recognizer event, am_ios_host_send_gesture with wire_args must send exactly the AMEV bytes and return code of the
   ;; removed touchFired switch, and refuse any other event kind, NULL args, stale epochs / handlers and a NULL host.
+  ;; In the first and the last phase of a pan, send_pan drops the velocity and send_gesture keeps its caller's.
   (def gesture-wire-c () -> str
     (cat
       "#define am_app_step wire_step\n"
@@ -22,13 +23,7 @@
       "#undef am_app_step\n"
       "#include \"AMUIKitMockRuntime.h\"\n"
       "#include <stdio.h>\n#include <string.h>\n"
-      "#define WCHK(c, k) \\\n"
-      "  do { \\\n"
-      "    if (!(c)) { \\\n"
-      "      printf(\"UIKIT PARITY FAIL %d\\n\", (k)); \\\n"
-      "      return (k) & 255; \\\n"
-      "    } \\\n"
-      "  } while (0)\n"
+      "#define WCHK(c, k) if (!(c)) return printf(\"UIKIT PARITY FAIL %d\\n\", k), (k) & 255\n"
       (uikit-wire-args-c)
       "static uint8_t g_ev[128];\n"
       "static size_t g_len;\n"
@@ -39,16 +34,17 @@
       "  return AM_ERR_STALE;\n"
       "}\n"
       "typedef struct {\n  int32_t a, b, c;\n  int16_t vx, vy;\n  uint32_t ph;\n} WireIn;\n"
-      "/* The removed touchFired switch over the old leaf payload. */\n"
+      ;; The removed touchFired switch over the old leaf payload.
+      "#define OLD(f, ...) return am_ios_host_send_##f(h, id, hd, ep, __VA_ARGS__)\n"
       "static int old_send(AmIosHost *h, uint32_t ev, uint32_t id, uint32_t hd, uint32_t ep, const WireIn *w) {\n"
       "  switch (ev) {\n"
-      "  case AM_EV_TAP: return am_ios_host_send_tap(h, id, hd, ep, 0);\n"
-      "  case AM_EV_DOUBLE_TAP: return am_ios_host_send_double_tap(h, id, hd, ep, w->a, w->b, 0);\n"
-      "  case AM_EV_PINCH: return am_ios_host_send_pinch(h, id, hd, ep, w->c, w->a, w->b, w->ph, 0);\n"
-      "  case AM_EV_PAN: return am_ios_host_send_pan(h, id, hd, ep, w->a, w->b, w->vx, w->vy, w->ph, 0);\n"
-      "  case AM_EV_LONG_PRESS: return am_ios_host_send_long_press(h, id, hd, ep, 0);\n"
-      "  case AM_EV_SWIPE: return am_ios_host_send_swipe(h, id, hd, ep, w->a, (uint32_t)w->c, w->b, 120, 0);\n"
-      "  case AM_EV_REFRESH: return am_ios_host_send_refresh(h, id, hd, ep, w->a, 0);\n"
+      "  case AM_EV_TAP: OLD(tap, 0);\n"
+      "  case AM_EV_DOUBLE_TAP: OLD(double_tap, w->a, w->b, 0);\n"
+      "  case AM_EV_PINCH: OLD(pinch, w->c, w->a, w->b, w->ph, 0);\n"
+      "  case AM_EV_PAN: OLD(pan, w->a, w->b, w->vx, w->vy, w->ph, 0);\n"
+      "  case AM_EV_LONG_PRESS: OLD(long_press, 0);\n"
+      "  case AM_EV_SWIPE: OLD(swipe, w->a, (uint32_t)w->c, w->b, 120, 0);\n"
+      "  case AM_EV_REFRESH: OLD(refresh, w->a, 0);\n"
       "  default: return AM_ERR_INVALID;\n"
       "  }\n"
       "}\n"
@@ -85,11 +81,17 @@
       "  for (uint32_t ev = 19; ev < 256U; ev++)\n"
       "    WCHK(am_ios_host_send_gesture(h, (uint8_t)ev, 1, 0, 7, z, 0) == AM_ERR_INVALID, 324);\n"
       "  WCHK(am_ios_host_send_gesture(h, AM_EV_SCROLL, 2, 106, 7, z, 0) == AM_ERR_INVALID && g_len == 0U, 325);\n"
+      "  for (int32_t ph = 0; ph < 4; ph++) {\n"
+      "    const int32_t v[4] = {5, 458760, 6, ph};\n"
+      "    am_ios_host_send_gesture(h, AM_EV_PAN, 1, 116, 7, v, 0);\n"
+      "    WCHK(am_rd_i32(g_ev + 44) == v[1], 327);\n"
+      "    am_ios_host_send_pan(h, 1, 116, 7, 5, 6, 7, 8, ph, 0);\n"
+      "    WCHK(am_rd_i32(g_ev + 44) == (ph % 3 ? v[1] : 0), 328);\n"
+      "  }\n"
       "  return 0;\n"
       "}\n"
       "int main(void) {\n"
-      "  AmMockUIKit *m = (AmMockUIKit *)calloc(1, sizeof(*m));\n"
-      "  WCHK(m != NULL, 326);\n"
+      "  static AmMockUIKit m[1];\n"
       "  am_mock_uikit_init(m);\n"
       "  AMUIKitOps o = am_mock_uikit_ops();\n"
       "  AmIosHost *h = am_ios_host_create_with_config_profile(AM_PROFILE_UI_V1, 0U, &o, m, &AM_SLAB_COMPACT);\n"
@@ -104,24 +106,25 @@
       "  am_pw_finish(&w, AMBP_FLAG_FULL_RESET, 7, 1);\n"
       "  AmPatchEnvelope env = {.patch_bytes = patch, .patch_len = w.len};\n"
       "  WCHK(!w.overflow && am_ios_host_apply_patch(h, &env, NULL) == AM_OK, 326);\n"
-      "  for (uint32_t id = 1; id <= 4; id++) {\n"
-      "    WCHK(node_local(&h->live, id)->last_create == id, 326);\n"
-      "    for (uint32_t ev = 0; ev < IOS_EVENT_SLOTS; ev++)\n"
-      "      node_local(&h->live, id)->handlers[ev] = 100U + ev;\n"
+      "  for (uint32_t id = 1, *n = PTR(uint32_t, h->w[2] | (uint64_t)h->w[3] << 32); id <= 4; id++, n += 80) {\n"
+      "    WCHK(n[0] == id && n[11] == id, 326);\n"
+      "    for (uint32_t ev = 0; ev <= AM_EV_KIND_MAX_UI; ev++)\n"
+      "      n[44 + ev] = 100U + ev;\n"
       "  }\n"
-      "  h->committed_frame_seq = 3U;\n"
+      "  h->w[W_SEQ] = 3U;\n"
       "  int r = wire_run(h);\n"
       "  am_ios_host_destroy(h);\n"
-      "  free(m);\n"
       "  if (r == 0)\n"
       "    printf(\"[PASS] gesture wire parity\\n\");\n"
       "  return r;\n"
       "}\n"))
 
-  ;; am_ios_reconciler_events.h mutants of am_ios_host_send_gesture (label, killing check id, old, new).
+  ;; am_ios_reconciler_events.h mutants of am_ios_host_send_gesture and send_pan (label, killing check id, old, new).
   (def gesture-wire-mutants () -> (list (vec str))
-    (list (vec "send_gesture a1 / a2 order" "321" "a[0], a[1], a[2], a[3]);" "a[0], a[2], a[1], a[3]);")
-          (vec "send_gesture a4" "321" "a[0], a[1], a[2], a[3]);" "a[0], a[1], a[2], 0);")
+    (list (vec "send_gesture a1 / a2 order" "321" "a[0], a[1], a[2], a[3], NULL" "a[0], a[2], a[1], a[3], NULL")
+          (vec "send_gesture a4" "321" "a[0], a[1], a[2], a[3], NULL" "a[0], a[1], a[2], 0, NULL")
+          (vec "send_gesture velocity" "327" "a[0], a[1], a[2], a[3], NULL" "a[0], INT64_C(1) << 32 | (uint32_t)a[1], a[2], a[3], NULL")
+          (vec "send_pan velocity" "321" "INT64_C(1) << 32 | " "")
           (vec "send_gesture refresh admitted" "320" "1U << AM_EV_REFRESH |" "0U |")
           (vec "send_gesture double tap admitted" "320" " | 1U << AM_EV_DOUBLE_TAP;" ";")
           (vec "send_gesture scroll refused" "320" "const uint32_t evs = 1U << AM_EV_TAP |"

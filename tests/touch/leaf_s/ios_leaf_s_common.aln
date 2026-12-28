@@ -42,7 +42,7 @@
   (def- cstr-at ((bs str) (off i64) (lim i64)) -> str
     (if (or (fx< off 0) (fx>= off lim)) "" (sub bs off (cstr-end bs off lim))))
 
-  ;; Return the canonical list of all 28 expected `am_ios_s_*` Typed Alien-S leaf symbol names.
+  ;; Return the canonical list of all 30 expected `am_ios_s_*` Typed Alien-S leaf symbol names.
   (def expected-leaf-names () -> (list str)
     (list "am_ios_s_index_get" "am_ios_s_index_op" "am_ios_s_index_rehash" "am_ios_s_grow_cap"
           "am_ios_s_pending_rm" "am_ios_s_pending_op" "am_ios_s_node_find" "am_ios_s_tree_walk" "am_ios_s_tree_publish" "am_ios_s_pass2_op"
@@ -50,7 +50,8 @@
           "am_ios_s_node_life" "am_ios_s_children_op" "am_ios_s_node_op" "am_ios_s_sat_add"
           "am_ios_s_validate_lazy" "am_ios_s_pass1_prop" "am_ios_s_pass1_scroll" "am_ios_s_check_present"
           "am_ios_s_validate_misc" "am_ios_s_ammq_op" "am_ios_s_utf8_ok" "am_ios_s_valid_uri"
-          "am_ios_s_dl_op" "am_ios_s_amev_write" "am_ios_s_event_op" "am_ios_s_present" "am_ios_s_modal_tag"))
+          "am_ios_s_dl_op" "am_ios_s_amev_write" "am_ios_s_event_op" "am_ios_s_present" "am_ios_s_modal_tag"
+          "am_ios_s_run" "am_ios_s_scroll_state"))
 
   ;; Build once per target family. Each object consumes a persistent copy, with no fixnum-width leaf limit.
   (def leaf-set ((xs (list str)) (acc (map str bool))) -> (map str bool)

@@ -82,7 +82,7 @@
       (if (or (equal target "") (null cc))
         (progn (print (cat "[SKIP] test_ios_leaf_s (" stem "): no host target or C compiler")) 1)
         (let* ((alien (sh/path-join root "build/alien"))
-               (rel (if (equal stem "ios_publish_cases") "ios_publish/ios_publish_cases" stem))
+               (rel (if (or (equal stem "ios_publish_cases") (equal stem "ios_engine_cases")) (cat "ios_publish/" stem) stem))
                (drv (sh/path-join wd (cat stem ".o")))
                (bin (sh/path-join wd stem))
                (co (sh/exec-cmd (list alien "--no-macro-cache" "--target" target "--lib-dir" (sh/path-join root "lib")
@@ -181,7 +181,54 @@
           (vec "published node marks" "7" "(set! ign (call-leaf ios_commit d))" "(set! ign 0)")
           (vec "whole tree swap" "8" "(while (< i 40)" "(while (< i 39)")))
 
-  ;; Run the mock, native-service and publication corpora against their shipped leaves.
+  ;; Faults in the host engine, in the same form for ios_engine_cases.aln. Each has to show in a request trace, a status, a
+  ;; host word or the count of live allocations.
+  (def- engine-mutants () -> (list (vec str))
+    (list
+          (vec "deferred row position" "1" "(call-leaf ios_send_frame f r (call-leaf" "(call-leaf ios_send_frame f n (call-leaf")
+          (vec "text length" "1" "(bit-and (ptr-load-u32 n 17) 65535) 0)))" "(shr (ptr-load-u32 n 17) 16) 0)))")
+          (vec "committed epoch" "2" "(ptr-put-u32! w 80 (bit-and (ptr-load-i64 f 17) 4294967295))" "(ptr-put-u32! w 80 0)")
+          (vec "deferred frame lost" "19" "(if (< (ptr-load-u32 st 38) n)" "(if (< (ptr-load-u32 st 38) 0)")
+          (vec "stale patch" "6" "(ptr-load-u32 w 82))) (return (call-leaf ios_end f -15 31)))" "(ptr-load-u32 w 82))) (return (call-leaf ios_end f -1 31)))")
+          (vec "decode error order" "11" "(if (= (ptr-load-i64 f 1) i) (return" "(if (!= (ptr-load-i64 f 0) 0) (return")
+          (vec "failed callback ignored" "14" "(if (!= (bit-or (ptr-load-i64 f 0) (ptr-load-u32 w 89)) 0)" "(if (!= (ptr-load-u32 w 89) 0)")
+          (vec "reset patch required" "15" "(if (= pc 82) (progn (ptr-put-u32! w 85 1)" "(if (= pc 82) (progn (ptr-put-u32! w 85 0)")
+          (vec "destroyed host" "17" "(if (!= (bit-or (ptr-load-i64 f 0) (ptr-load-u32 w 89)) 0)" "(if (!= (ptr-load-i64 f 0) 0)")
+          (vec "decoded ops leak" "18" "(set! r (call-leaf ios_free_at f w 114))" "(set! r 0)")
+          (vec "refused memory ignored" "21" "(if (or (= p 0) (= kind 4)) (return -7))" "(if (or (= p 0) (= kind 4)) (return 0))")
+          (vec "dismissal depth" "31" "(> a1 (ptr-load-u32 w 33))" "(> a1 (+ (ptr-load-u32 w 33) 1))")
+          (vec "dismissal epoch" "31" "(if (or (!= (ptr-load-i64 f 87) (ptr-load-u32 w 80)) (> a1" "(if (or (= 1 0) (> a1")
+          (vec "lifecycle kind" "32" "(if (> (ptr-load-i64 f 84) 4) -1 0)" "(if (> (ptr-load-i64 f 84) 5) -1 0)")
+          (vec "deep-link route" "33" "(if (= (call-leaf am_ios_s_valid_uri s sn 1) 0) -1 0)" "(if (= (call-leaf am_ios_s_valid_uri s sn 0) 9) -1 0)")
+          (vec "event bytes leak" "33" "(ptr-put-i64! f 129 1)" "(ptr-put-i64! f 129 0)")
+          (vec "learned text revision" "36" "(call-leaf am_ios_s_node_op n w (ptr-load-i64 f 85) 6)" "(call-leaf am_ios_s_node_op n w 0 6)")
+          (vec "busy step" "38" "(return (call-leaf ios_end f -21 34))" "(return (call-leaf ios_end f -21 35))")
+          (vec "raw length" "39" "(< n 20) (> n 1048576)" "(< n 19) (> n 1048576)")
+          (vec "pan velocity" "41" "(ptr-put-i64! f 85 (ptr-load-i64 m 8))" "(ptr-put-i64! f 85 0)")
+          (vec "gesture velocity" "41" "(and (= k 16) (= (shr a1 32) 1))" "(= k 16)")
+          (vec "pan phase velocity" "41" "(and (= k 16) (= (shr a1 32) 1))" "(= k 99)")
+          (vec "scroll state without memory" "47" "(if (or (ptr-null? w) (ptr-null? out)) (return -1))"
+               "(if (or (ptr-null? w) (ptr-null? out)) (return 0))")
+          (vec "scroll provenance" "42" "(ptr-put-i64! f 132 (ptr-load-i64 m 9))" "(ptr-put-i64! f 132 0)")
+          (vec "scroll sequence" "43" "(<= (ptr-load-i64 f 89) (ptr-load-u32 n 16))" "(< (ptr-load-i64 f 89) (ptr-load-u32 n 16))")
+          (vec "scroll generation" "43" "(!= (ptr-load-u32 n 40) (ptr-load-i64 f 88))" "(= (ptr-load-u32 n 40) 99)")
+          (vec "scroll incarnation" "45" "(!= (call-leaf ios_w64 n 42) (ptr-load-i64 f 131))" "(= (call-leaf ios_w64 n 42) 99)")
+          (vec "pending offset" "46" "(ptr-put-i64! out 3 (call-leaf ios_w64 p 2))" "(ptr-put-i64! out 3 (call-leaf ios_w64 p 4))")
+          (vec "pending scrolls leak" "48" "(if (= r 0) (set! r (call-leaf ios_free_at f w 118)))" "(if (= r 0) (set! r 0))")
+          (vec "measured item" "52" "(+ (+ (ptr-addr q) at) 20)" "(+ (+ (ptr-addr q) at) 20)) (ptr-put-i64! f 3 (ptr-load-i64 m 4)")
+          (vec "busy mark" "32" "(ptr-put-u32! w 97 0) (ptr-put-u32! w 86 0)" "(ptr-put-u32! w 97 0)")
+          (vec "abort reason" "55" "(+ (ptr-load-i64 f 31) 1) 32)" "2 32)")
+          (vec "measured width" "57" "(if (= rc 0) (if (= (call-leaf am_ios_s_ammq_op r rl q 0 (- -1 i) m) 0) (set! pc 26) (set! rc -1)))"
+               "(if (= rc 0) (if (<= (call-leaf am_ios_s_ammq_op r rl q 0 (- -1 i) m) 0) (set! pc 26) (set! rc -1)))")
+          (vec "bytes after the last item" "58" "(if (!= at ql) (set! rc -1))" "(if (< ql at) (set! rc -1))")
+          (vec "sixteen rounds" "62" "(if (> (ptr-load-i64 f 109) 16)" "(if (> (ptr-load-i64 f 109) 15)")
+          (vec "empty patch" "64" "(ptr-load-u32 e 7) 4)" "0 4)")
+          (vec "tape of a turn" "67" "(!= (ptr-load-u32 w 90) 0)" "(= (ptr-load-u32 w 90) 9)")
+          (vec "acknowledged samples" "68" "(ptr-load-u32 e 14) 2)" "0 2)")
+          (vec "scale of a failed viewport" "85" "(ptr-put-u32! w 83 (ptr-load-u32 w 84))" "(ptr-put-u32! w 84 0)")
+          (vec "viewport insets" "83" "(if (< r 4) 85 91)" "(if (< r 4) 85 90)")))
+
+  ;; Run the mock, native-service, publication and engine corpora against their shipped leaves.
   (def leaf-cases-check ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((m (cases-check root wd "ios_mock_cases" (mock-leaf-obj root wd)
                            "ext/touch/ios/am_mock_leaf_s.aln" (mock-mutants) 300))
@@ -189,6 +236,10 @@
            (p (if (fx< n 0) -1
                 (cases-check root wd "ios_publish_cases"
                              (sh/path-join wd (cat "am_ios_leaf_s_" (common/host-target) ".o"))
-                             "lib/touch/am_ios_leaf_s.aln" (publish-mutants) 500))))
-      (if (fx< p 0) -1 (fx+ m (fx+ n p)))))
+                             "lib/touch/am_ios_leaf_s.aln" (publish-mutants) 500)))
+           (g (if (fx< p 0) -1
+                (cases-check root wd "ios_engine_cases"
+                             (sh/path-join wd (cat "am_ios_leaf_s_" (common/host-target) ".o"))
+                             "lib/touch/am_ios_leaf_s.aln" (engine-mutants) 600))))
+      (if (fx< g 0) -1 (fx+ m (fx+ n (fx+ p g))))))
 )

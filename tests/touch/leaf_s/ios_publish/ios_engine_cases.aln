@@ -1,0 +1,295 @@
+;;; Drive the host engine am_ios_s_run as its C caller does, with every request answered here, and compare the whole request
+;;; trace, the final status and the host words with the ones written out below. A view callback prints its number and
+;;; arguments, "p" for an address. "+" is an allocation, "-" a free, H the patch header, D a decode, C commit, A abort, P
+;;; provide measures, S step and R record. The memory left must be exact, so a lost or repeated free fails as well. A failed
+;;; check exits with its id. ios_mock_leaf_common.aln builds, links and mutates it.
+
+(extern-c c-run "am_ios_s_run" ((w c-ptr) (f c-ptr)) -> i64)
+(extern-c c-state "am_ios_s_scroll_state" ((w c-ptr) (id i64) (out c-ptr)) -> i64)
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-realloc "realloc" ((p c-ptr) (n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-memcpy "memcpy" ((d c-ptr) (s c-ptr) (n u64)) -> c-ptr)
+(extern-c c-memset "memset" ((p c-ptr) (c i32) (n u64)) -> c-ptr)
+(extern-c c-exit "exit" ((code i32)) -> void)
+
+;; A region holds the host words (0), the frame (1024), the patch (2304) and measure (2400) envelopes, the script (2560),
+;; AMMQ bytes (3072), strings (3584) and the ops of the next patch (4096). Script words (i64): 0 the header reply, 1 flags,
+;; 2 epoch, 3 seq, 4 op count, 5 app epoch, 6 app seq, 7 reply of step and provide, 8 the memory request that fails, 9 the
+;; view callback that fails and 10 its reply, 11 the view callback that destroys the host, 12 live allocations, 13 the op
+;; whose decode fails, 14 a measured width.
+(def- w ((r int) (i i64)) -> i64 !ffi (ffi-read-u32 r (fx* 4 i)))
+(def- w! ((r int) (i i64) (v i64)) -> i64 !ffi (progn (ffi-write-i32 r (fx* 4 i) (if (> v 2147483647) (- v 4294967296) v)) 0))
+(def- q ((r int) (i i64)) -> int !ffi (ffi-read-i64 r (fx* 8 i)))
+(def- q! ((r int) (i i64) (v int)) -> i64 !ffi (progn (ffi-write-i64 r (fx* 8 i) v) 0))
+(def- frame ((r int)) -> int !ffi (ffi-ptr-add r 1024))
+(def- sc ((r int)) -> int !ffi (ffi-ptr-add r 2560))
+
+;; Small signed word `i` of the script.
+(def- sq ((r int) (i i64)) -> i64 !ffi (ffi-read-i64-fx (sc r) (fx* 8 i)))
+
+;; Exit with `id` unless `ok`, in the format of the shared mutant loop.
+(def- ck! ((id i64) (ok bool)) -> i64 (!io !ffi)
+  (if ok 0 (progn (print-err (cat "IOS LEAF FAIL " (str id) " line " (str id))) (c-exit id) 1)))
+
+;; Count script word `i` down to the reply that fails: true exactly once.
+(def- due? ((r int) (i i64)) -> bool !ffi
+  (let ((n (sq r i))) (if (> n 0) (progn (q! (sc r) i (- n 1)) (= n 1)) nil)))
+
+;; Arguments of view callback k that the trace prints, and the one that is an address.
+(def- arity ((k i64)) -> i64 (at (vec 0 2 1 3 2 1 3 3 3 4 2 7 5 2 5 0 0 5) k))
+(def- address ((k i64)) -> i64 (cond ((= k 3) 1) ((= k 9) 3) ((= k 13) 2) (t 0)))
+(def- args ((f int) (k i64) (i i64)) -> str !ffi
+  (if (> i (arity k)) "" (cat (if (= i 1) "" ",") (if (= i (address k)) "p" (str (q f i))) (args f k (+ i 1)))))
+
+;; Copy decoded ops into the engine's array; an op whose decode fails ends the batch.
+(def- decode! ((r int)) -> i64 !ffi
+  (let* ((f (frame r)) (from (ffi-read-i64-fx f 8)) (bad (sq r 13)) (n (ffi-read-i64-fx f 32)) (to (if (and (> bad 0) (<= bad n)) (- bad 1) n)))
+    (c-memcpy (ffi-ptr-add (q f 6) (* 136 from)) (ffi-ptr-add r (+ 4096 (* 136 from))) (* 136 (- to from)))
+    (q! f 1 to) (q! f 2 (if (= to n) (q f 3) (q f 2)))
+    (if (= to n) 0 -24)))
+
+;; Serve realloc and free, counting what stays allocated.
+(def- memory! ((r int)) -> int !ffi
+  (let ((f (frame r)) (s (sc r)))
+    (cond
+      ((= (q f 2) 0) (progn (c-free (q f 1)) (q! s 12 (- (q s 12) 1)) 0))
+      ((due? r 8) 0)
+      (t (progn (if (= (q f 1) 0) (q! s 12 (+ (q s 12) 1)) 0) (c-realloc (q f 1) (q f 2)))))))
+
+;; Answer request k: the reply that goes to f[0].
+(def- reply! ((r int) (k i64)) -> int !ffi
+  (let ((f (frame r)) (s (sc r)))
+    (cond
+      ((< k 18)
+       (progn
+         (if (due? r 11) (w! r 89 1) 0)
+         (if (= k 17) (progn (q! f 1 (q s 14)) (q! f 2 20)) 0)
+         (if (due? r 9) (q s 10) 0)))
+      ((= k 19) (memory! r))
+      ((= k 20) (progn (c-memcpy (ffi-ptr-add f 8) (ffi-ptr-add s 8) 48) (q s 0)))
+      ((= k 21) (decode! r))
+      ((or (= k 24) (= k 25)) (let ((v (sq r 7))) (q! s 7 (fxshr v 4)) (fxand v 15)))
+      (t 0))))
+
+;; The trace of request k, printed before its reply.
+(def- shown ((r int) (k i64)) -> str !ffi
+  (let ((f (frame r)))
+    (cond
+      ((< k 18) (cat " " (str k) ":" (args f k 1)))
+      ((= k 19)
+       (cond
+         ((= (q f 2) 0) "-")
+         ((= (q f 1) 0) "+")
+         (t "*")))
+      ((= k 23) (cat " A" (str (q f 2))))
+      ((= k 24) (cat " P" (str (q f 3)) "." (str (ffi-read-u32 (q f 2) 28))))
+      ((= k 25) (cat " S" (str (q f 2)) "." (str (ffi-read-u8 (q f 1) 20)) "." (str (ffi-read-u32 (q f 1) 44))))
+      (t (at (vec " H" " D" " C" "" "" "" " R") (- k 20))))))
+
+;; Run from state `pc` to the end: the trace and the status.
+(def- pump ((r int) (acc str)) -> str !ffi
+  (let ((k (c-run r (frame r))))
+    (if (= k 32) (cat acc " =" (str (q (frame r) 0)))
+      (let* ((x (shown r k)) (v (reply! r k))) (q! (frame r) 0 v) (pump r (cat acc x))))))
+(def- run ((r int) (pc i64)) -> str !ffi
+  (let ((f (frame r))) (q! f 10 pc) (q! f 28 (ffi-ptr-add r 2304)) (q! f 29 (ffi-ptr-add r 2400)) (pump r "")))
+(def- clean! ((r int)) -> i64 !ffi (progn (c-memset (frame r) 0 1216) 0))
+
+;; Write words `xs` of op `i` in the order code, node, a, b, c, prop, i32, x, y, w, h.
+(def- words! ((p int) (i i64) (xs (list i64))) -> i64 !ffi (if (null xs) i (progn (w! p i (car xs)) (words! p (+ i 1) (cdr xs)))))
+(def- ops! ((r int) (i i64) (xs (list (list i64)))) -> i64 !ffi
+  (if (null xs) i
+    (let ((p (ffi-ptr-add r (+ 4096 (* 136 i)))))
+      (c-memset p 0 136) (words! p 0 (car xs))
+      (if (= (car (car xs)) 9) (progn (ffi-write-ptr p 48 (ffi-ptr-add r 3584)) (w! p 14 2)) 0)
+      (ops! r (+ i 1) (cdr xs)))))
+;; Turn op `i` into the window of list 9: `n` items of height 320, rows 0 to 1, generation and jump `g`.
+(def- window! ((r int) (i i64) (n i64) (g i64)) -> i64 !ffi
+  (let ((p (ffi-ptr-add r (+ 4096 (* 136 i)))))
+    (words! p 15 (list 9 n 0 1 g g 320)) (ffi-write-i64 p 88 (* n 320)) 0))
+
+;; Script the next patch.
+(def- patch! ((r int) (reset i64) (epoch i64) (seq i64) (xs (list (list i64)))) -> i64 !ffi
+  (let ((s (sc r)) (e (ffi-ptr-add r 2304)) (n (ops! r 0 xs)))
+    (clean! r) (c-memset e 0 72) (q! e 0 77) (ffi-write-ptr e 16 (ffi-ptr-add r 3584)) (w! e 6 100)
+    (q! s 1 reset) (q! s 2 epoch) (q! s 3 seq) (q! s 4 n) (q! s 13 0) n))
+
+;; A host as am_ios_host_create leaves it: all callbacks and events, scale 16, measure generation 1.
+(def- bind-all! ((r int) (k i64)) -> i64 !ffi (if (= k 13) 0 (progn (w! r (+ 124 k) 524287) (bind-all! r (+ k 1)))))
+(def- host ((r int)) -> i64 !ffi
+  (progn
+    (c-memset r 0 4096) (w! r 82 1) (w! r 83 16) (w! r 91 31) (w! r 92 524287) (ffi-write-i32 r 3584 2016371247)
+    (q! (sc r) 14 30) (bind-all! r 0)))
+
+;; Root 1 over a text field 2 and a list 3 with row 4, bound to text and scroll. The field and the list are deferred.
+(def- base () -> (list (list i64))
+  (list (list 1 1 1) (list 2 1) (list 1 2 6) (list 7 0 1 2 0) (list 8 2 0 0 0 16 500) (list 9 2 0 0 0 100) (list 8 2 0 0 0 13 1)
+        (list 11 2 4 70) (list 1 3 9) (list 7 0 1 3 1) (list 1 4 4) (list 7 0 3 4 0) (list 13 3) (list 11 3 6 71)
+        (list 12 3 0 0 0 0 0 0 0 100 640) (list 12 4 0 0 0 0 0 0 0 100 320)))
+(def- mounted ((r int)) -> str !ffi (progn (host r) (patch! r 1 5 1 (base)) (window! r 12 1 7) (run r 40)))
+
+;; Apply, publish and refuse patches outside a turn.
+(def- patches ((r int)) -> i64 (!io !ffi)
+  (let ((s (sc r)))
+    (ck! 1 (equal (mounted r)
+               (cat " H+ D++++++ 16: 1:1,1 2:1 1:2,6 7:1,2,0 8:2,16,500 11:2,4,70,5,0,0,0 1:3,9 7:1,3,1 1:4,4 7:3,4,0"
+                    " 11:3,6,71,5,2,7,7 12:3,0,0,100,640 12:4,0,0,100,320 9:2,100,p,2 8:2,13,1 13:3,p 12:4,0,0,100,320 =0")))
+    (ck! 2 (and (= (w r 80) 5) (= (w r 81) 1) (= (w r 22) 4) (= (w r 24) 1) (= (w r 112) 2) (= (w r 88) 0) (= (w r 62) 0)))
+    ;; A small overlay: a deferred frame, a new child, then the row leaves with its node.
+    (patch! r 0 5 2 (list (list 12 1 0 0 0 0 0 1 2 3 4) (list 1 6 4) (list 7 0 1 6 0)))
+    (ck! 3 (equal (run r 40) " H D+++ 12:1,1,2,3,4 1:6,4 7:1,6,0- =0"))
+    (ck! 4 (and (= (w r 81) 2) (= (w r 22) 5) (= (w (ffi-read-ptr r 8) 7) 1) (= (q s 12) 9)))
+    (patch! r 0 5 3 (list (list 12 1 0 0 0 0 0 9 2 3 4))) (ck! 4 (equal (run r 40) " H D 12:1,9,2,3,4 =0"))
+    ;; Refused before anything is staged: a wrong sequence, a stale measure generation, a bad header, too many ops, no bytes.
+    (patch! r 0 5 3 nil) (ck! 5 (equal (run r 40) " H =-1"))
+    (patch! r 0 5 4 nil) (w! (ffi-ptr-add r 2304) 3 9) (ck! 6 (equal (run r 40) " H =-15"))
+    (patch! r 0 5 4 nil) (q! s 0 -24) (ck! 7 (equal (run r 40) " H =-24")) (q! s 0 0)
+    (patch! r 0 5 4 nil) (q! s 4 65537) (ck! 8 (equal (run r 40) " H =-7"))
+    (patch! r 0 5 4 nil) (ffi-write-i64 r 2320 0) (ck! 9 (equal (run r 40) " H =-1"))
+    ;; Refused in pass 1: no callback runs and the stage is empty again. An op error comes before a later decode error.
+    (patch! r 0 5 4 (list (list 1 8 4) (list 5 99))) (ck! 10 (equal (run r 40) " H D =-1"))
+    (patch! r 0 5 4 (list (list 1 8 4) (list 5 99))) (q! s 13 2) (ck! 11 (equal (run r 40) " H D D =-24"))
+    (patch! r 0 5 4 (list (list 5 99) (list 1 8 4))) (q! s 13 2) (ck! 12 (equal (run r 40) " H D =-1"))
+    (ck! 13 (and (= (w r 62) 0) (= (w r 81) 3) (= (w r 85) 0)))
+    ;; A failing callback resets the views and drops both trees, and only a reset patch is taken after that.
+    (patch! r 0 5 4 (list (list 12 1 0 0 0 0 0 0 0 1 1) (list 12 2 0 0 0 0 0 0 0 1 1))) (q! s 9 1) (q! s 10 -5)
+    (ck! 14 (equal (run r 40) " H D 12:1,0,0,1,1 16:------ =-101"))
+    (ck! 15 (and (= (q (frame r) 31) 1) (= (w r 85) 1) (= (w r 22) 0) (= (ffi-read-i64 r 8) 0) (= (q s 12) 3)))
+    (patch! r 0 5 4 nil) (ck! 16 (equal (run r 40) " H =-1"))
+    ;; Destroying the host in a callback skips the reset, and nothing of it is left.
+    (patch! r 1 6 1 (list (list 1 1 1) (list 2 1))) (q! s 11 2)
+    (ck! 17 (equal (run r 40) " H D 16: 1:1,1 =-101")) (w! r 89 0)
+    (clean! r) (run r 88) (ck! 18 (= (q s 12) 0))
+    ;; Without a list, frames at the end of a patch wait for its publication.
+    (host r) (patch! r 1 5 1 (list (list 1 1 1) (list 2 1))) (run r 40)
+    (patch! r 0 5 2 (list (list 12 1 0 0 0 0 0 9 2 3 4))) (run r 40) (ck! 19 (= (w (ffi-read-ptr r 8) 7) 9))
+    (clean! r) (ck! 18 (and (equal (run r 88) "--- =0") (= (q s 12) 0)))))
+
+;; Fail each allocation of a mount and an overlay in turn: -7, no callback, nothing lost, and the patch then applies.
+(def- no-memory ((r int) (n i64)) -> i64 (!io !ffi)
+  (let ((s (sc r)))
+    (host r) (patch! r 1 5 1 (base)) (window! r 12 1 7) (q! s 8 n)
+    (let* ((x (run r 40)) (left (sq r 8)))
+      (ck! 21 (or (> left 0) (and (s-ends? x " =-7") (< (string-find x ":" 0) 0) (= (w r 22) 0) (= (w r 62) 0))))
+      (if (> left 0) (progn (q! s 8 0) (clean! r) (run r 88) (ck! 22 (and (> n 6) (= (q s 12) 0))))
+        (progn
+          (patch! r 1 5 1 (base)) (window! r 12 1 7)
+          (ck! 23 (and (s-ends? (run r 40) " =0") (= (w r 22) 4)))
+          (clean! r) (run r 88) (ck! 24 (= (q s 12) 0)) (no-memory r (+ n 1)))))))
+(def- s-ends? ((x str) (y str)) -> bool (and (>= (len x) (len y)) (equal (sub x (- (len x) (len y)) (len x)) y)))
+
+;; Set the record of an event: kind, node, handler, time, a0, a1, a2, epoch, a4 and aux.
+(def- event! ((r int) (xs (list i64))) -> i64 !ffi
+  (progn (clean! r) (put-q (frame r) 80 xs)))
+(def- put-q ((f int) (i i64) (xs (list i64))) -> i64 !ffi (if (null xs) 0 (progn (q! f i (car xs)) (put-q f (+ i 1) (cdr xs)))))
+;; Run an event with the string "/abx" of length n.
+(def- fire ((r int) (n i64) (xs (list i64))) -> str !ffi
+  (progn (event! r xs) (q! (frame r) 106 (ffi-ptr-add r 3584)) (q! (frame r) 107 n) (q! (sc r) 7 0) (run r 1)))
+
+;; Run a pan of root 1 with packed velocities `a1` in phase `ph`.
+(def- pan ((r int) (a1 i64) (ph i64)) -> str !ffi (fire r 0 (list 16 1 72 1 3 a1 0 5 ph)))
+
+;; Admission and encoding of events. S prints the length, the kind and arg1 as they reached the wire.
+(def- events ((r int)) -> i64 (!io !ffi)
+  (let ((s (sc r)) (f (frame r)))
+    (mounted r)
+    (ck! 31 (and (equal (fire r 0 (list 7 0 0 1 0 0 0 5)) " S64.7.0 =0") (equal (fire r 0 (list 7 0 0 1 0 1 0 5)) " =-102")
+                  (equal (fire r 0 (list 7 0 0 1 0 0 0 4)) " =-102")))
+    (ck! 32 (and (equal (fire r 0 (list 19 0 0 1 4)) " S64.19.0 =0") (equal (fire r 0 (list 19 0 0 1 5)) " =-1")))
+    (ck! 33 (and (equal (fire r 2 (list 14)) "+ S66.14.0- =0") (equal (fire r 0 (list 14)) " =-1") (equal (fire r 1 (list 14)) "+ S65.14.0- =0")))
+    (ck! 34 (and (equal (fire r 2 (list 9 0 0 1 0 6)) "+ S66.9.6- =0") (equal (fire r 0 (list 9 0 0 1 0 6)) " S64.9.6 =0")))
+    ;; Text needs an even revision above both known ones, and a turn that commits teaches the node that revision.
+    (ck! 35 (and (equal (fire r 2 (list 4 2 70 1 0 3 0 5)) " =-102") (equal (fire r 2 (list 4 2 71 1 0 2 0 5)) " =-102")
+                  (equal (fire r 2 (list 4 2 70 1 0 2 0 4)) " =-102") (= (w (ffi-ptr-add (ffi-read-ptr r 8) 320) 15) 0)))
+    (ck! 36 (and (equal (fire r 2 (list 4 2 70 1 0 2 0 5)) "+ S66.4.2- =0") (= (w (ffi-ptr-add (ffi-read-ptr r 8) 320) 15) 2)
+                  (equal (fire r 2 (list 4 2 70 1 0 2 0 5)) " =-102")))
+    ;; No memory for the bytes, a busy host, and raw bytes out of range.
+    (q! s 8 1) (ck! 37 (equal (fire r 2 (list 4 2 70 1 0 4 0 5)) "+ =-7"))
+    (w! r 86 1) (ck! 38 (equal (fire r 2 (list 4 2 70 1 0 4 0 5)) "+- =-21")) (w! r 86 0)
+    (clean! r) (q! f 104 (ffi-ptr-add r 3584)) (q! f 105 19) (ck! 39 (equal (run r 6) " =-1"))
+    (clean! r) (q! f 104 (ffi-ptr-add r 3584)) (q! f 105 20) (ck! 40 (equal (run r 6) " S20.0.0 =0"))
+    ;; send_pan marks its packed velocities with bit 32: the first and the last phase drop them. send_gesture keeps them.
+    (w! (ffi-read-ptr r 8) 60 72)
+    (ck! 41 (equal (cat (pan r 4295032834 0) (pan r 4295032834 1) (pan r 4295032834 2) (pan r 4295032834 3))
+                   " S64.16.0 =0 S64.16.65538 =0 S64.16.65538 =0 S64.16.0 =0"))
+    (ck! 41 (equal (cat (pan r 65538 0) (pan r 65538 3) (pan r -2 0)) " S64.16.65538 =0 S64.16.65538 =0 S64.16.4294967294 =0"))
+    ;; Without provenance the sample takes it from the node. A sequence is used once, and a list keeps its sample pending.
+    (ck! 42 (equal (fire r 0 (list 6 3 71 1 0 9 0 5 7 1)) "++ S64.6.9 =0"))
+    (ck! 43 (and (equal (fire r 0 (list 6 3 71 1 0 9 0 5 7 1)) " =-102") (equal (fire r 0 (list 6 3 71 1 0 9 0 5 8 2)) " =-102")
+                  (equal (fire r 0 (list 6 3 71 1 -1 9 0 5 7 2)) " =-1")))
+    (event! r (list 6 3 71 1 40 9 0 5 7 2)) (put-q f 131 (list 2 7 1)) (ck! 44 (equal (run r 1) " S64.6.9 =0"))
+    (event! r (list 6 3 71 1 40 9 0 5 7 3)) (put-q f 131 (list 1 7 1)) (ck! 45 (equal (run r 1) " =-102"))
+    (ck! 46 (and (= (c-state r 3 s) 0) (= (q s 0) 2) (= (q s 1) 7) (= (q s 2) 7) (= (q s 3) 40) (= (q s 4) 1) (= (w r 123) 1)))
+    (ck! 47 (and (= (c-state r 1 s) -1) (= (c-state r 99 s) -1) (= (c-state 0 3 s) -1) (= (c-state r 3 0) -1)))
+    (c-memset s 0 56) (clean! r) (run r 88) (ck! 48 (= (q s 12) 0))))
+
+;; An AMMQ of two items, "ab" and "a", for token 77 and generation 1.
+(def- query! ((r int)) -> i64 !ffi
+  (let ((b (ffi-ptr-add r 3072)) (m (ffi-ptr-add r 2400)))
+    (q! m 0 77) (ffi-write-ptr m 16 b) (w! m 6 67) (c-memset b 0 80)
+    (words! b 0 (list 1364020545 131073 77 0 1 2 11 26214401 256 1600)) (ffi-write-u16 b 40 2) (ffi-write-u16 b 42 2) (ffi-write-u16 b 44 25185)
+    (ffi-write-i32 b 46 12) (ffi-write-i32 b 50 26214401) (ffi-write-i32 b 54 256) (ffi-write-i32 b 58 1600) (ffi-write-u16 b 62 3)
+    (ffi-write-u16 b 64 1) (ffi-write-u8 b 66 97) 0))
+;; A turn that starts with status `v` and gets the replies in `then`, one per hex digit.
+(def- turn ((r int) (v i64) (then i64)) -> str !ffi
+  (progn (clean! r) (q! (frame r) 0 v) (q! (sc r) 7 then) (run r 20)))
+(def- measured () -> str "+ 17:1,400,256,1600,2 17:1,400,256,1600,3 P48.30-")
+
+;; Turns: measurement rounds, an empty patch, a commit, and what a failure aborts.
+(def- turns ((r int)) -> i64 (!io !ffi)
+  (let ((s (sc r)))
+    (mounted r) (query! r) (patch! r 0 5 2 (list (list 12 1 0 0 0 0 0 0 0 5 5))) (q! s 5 5) (q! s 6 1)
+    (ck! 51 (equal (turn r 0 0) " =0"))
+    (ck! 52 (equal (turn r 1 2) (cat (measured) " H D++ 12:1,0,0,5,5 C =0"))) (ck! 53 (and (= (w r 81) 2) (= (w r 86) 0)))
+    (ck! 54 (equal (turn r 1 0) (cat (measured) " =0")))
+    (ck! 55 (equal (turn r 2 0) " H A1 =-1"))
+    ;; Measurement errors free the reply and abort the token.
+    (q! s 9 2) (q! s 10 -9) (ck! 56 (equal (turn r 1 2) "+ 17:1,400,256,1600,2 17:1,400,256,1600,3- A1 =-9"))
+    (q! s 14 -1) (ck! 57 (equal (turn r 1 2) "+ 17:1,400,256,1600,2- A1 =-1")) (q! s 14 30)
+    (w! (ffi-ptr-add r 2400) 6 68) (ck! 58 (equal (turn r 1 2) "+ 17:1,400,256,1600,2 17:1,400,256,1600,3- A1 =-1")) (query! r)
+    (w! r 82 2) (ck! 59 (equal (turn r 1 2) " A1 =-15")) (w! r 82 1)
+    (w! r 91 15) (ck! 60 (equal (turn r 1 2) " A1 =-100")) (w! r 91 31)
+    (q! s 8 1) (ck! 61 (equal (turn r 1 2) "+ A1 =-7"))
+    ;; Sixteen rounds are the most.
+    (let ((x (turn r 1 76861433640456465))) (ck! 62 (and (s-ends? x " =0") (= (len x) (+ 3 (* 16 (len (measured))))))))
+    (ck! 63 (equal (rounds r) " A1 =-14"))
+    ;; An empty patch that consumed events only commits. One that did not is applied.
+    (let ((e (ffi-ptr-add r 2304)) (b (ffi-ptr-add r 3584)))
+      (patch! r 0 5 3 nil) (words! b 0 (list 1346522433 1 5 2 0)) (w! e 6 20) (w! e 7 1) (q! s 6 2)
+      (ck! 64 (and (equal (turn r 2 0) " H C =0") (= (w r 81) 2)))
+      (w! e 7 0) (ck! 65 (and (equal (turn r 2 0) " H C =0") (= (w r 81) 3))) (ffi-write-i32 b 0 2016371247))
+    ;; Acknowledged samples stop being pending. The tape records only the steps of its own turn.
+    (fire r 0 (list 6 3 71 1 40 9 0 5 7 1)) (words! (ffi-ptr-add r 3200) 0 (list 9 7 1))
+    (patch! r 0 5 4 (list (list 12 1 0 0 0 0 0 0 0 6 6))) (w! (ffi-ptr-add r 2304) 14 1) (ffi-write-ptr r 2368 (ffi-ptr-add r 3200))
+    (w! r 90 1) (clean! r) (q! s 7 2) (q! (frame r) 80 19) (ck! 66 (= (w r 123) 1))
+    (ck! 67 (equal (run r 1) (cat " S64.19.0 H D 12:1,0,0,6,6 C R =0"))) (ck! 68 (= (w r 123) 0)) (w! r 90 0)
+    ;; A failed view callback aborts with a reset. A commit that fails does too.
+    (patch! r 0 5 5 (list (list 12 1 0 0 0 0 0 0 0 7 7))) (q! s 9 1)
+    (ck! 69 (equal (turn r 2 0) " H D 12:1,0,0,7,7 16:------ A2 =-101")) (ck! 70 (and (= (w r 86) 0) (= (w r 22) 0)))
+    (clean! r) (run r 88) (ck! 71 (= (q s 12) 0))))
+;; A turn whose core never stops asking for measurements.
+(def- rounds ((r int)) -> str !ffi
+  (progn (clean! r) (q! (frame r) 0 1) (q! (frame r) 109 16) (run r 20)))
+
+;; A viewport of scale `scale` whose step returns `v`.
+(def- view ((r int) (insets i64) (reset i64) (scale i64) (v i64)) -> str !ffi
+  (progn (event! r (list 1 insets reset 1 scale)) (words! (ffi-ptr-add r 2016) 0 (list 100 200 1 2 3 4 5)) (q! (sc r) 7 v) (run r 2)))
+;; The scale and the insets of a viewport hold only when its turn succeeds.
+(def- viewports ((r int)) -> i64 (!io !ffi)
+  (let ((f (frame r)))
+    (mounted r)
+    (ck! 81 (and (equal (view r 0 0 8 0) " =-1") (= (w r 83) 16)))
+    (ck! 82 (and (equal (view r 1 0 32 0) " S108.1.100 =0") (= (w r 83) 32) (= (w r 95) 1) (= (w r 98) 100) (= (w r 104) 5) (= (w r 82) 2)))
+    (ck! 83 (and (= (q f 100) 1) (= (q f 95) 3) (= (q f 97) 5) (= (q f 99) 2)))
+    (ck! 84 (and (equal (view r 1 0 32 0) " S108.1.100 =0") (= (w r 82) 2) (= (q f 100) 0)))
+    (ck! 85 (and (equal (view r 0 1 48 3) " S64.1.100 =3") (= (w r 83) 32) (= (w r 97) 0)))
+    (w! r 98 9) (ck! 86 (and (equal (view r 1 0 48 3) " S108.1.100 =3") (= (w r 83) 32) (= (w r 98) 9) (= (w r 96) 0)))
+    (clean! r) (run r 88) (ck! 87 (= (q (sc r) 12) 0))))
+
+(def main () -> i64 (!io !ffi)
+  (let ((r (c-calloc 1 16384)))
+    (patches r) (no-memory r 1) (events r) (turns r) (viewports r)
+    (c-free r)
+    (print "[OK] test_ios_leaf_s engine: patches, events, turns, viewports and lost memory against written-out traces")
+    0))

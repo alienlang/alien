@@ -25,11 +25,11 @@ int64_t am_ios_s_grow_cap(int64_t cur, int64_t need, int64_t init, int64_t max_c
 int64_t am_ios_s_pending_rm(uint32_t *scrolls, uint32_t *idx, int64_t icap, int64_t cnt, int64_t slot);
 int64_t am_ios_s_pending_op(uint32_t *scrolls, uint32_t *idx, const uint32_t *extra, int64_t *meta, int64_t mode);
 int64_t am_ios_s_node_find(const uint32_t *tr, int64_t id);
-/* Mode 0 discards the stage, mode 1 publishes it and parks retired child arrays there for C to free. */
+/* Mode 0 empties the stage, mode 1 publishes it and parks retired child arrays there for the engine to free. */
 int64_t am_ios_s_tree_publish(uint32_t *live, uint32_t *stage, int64_t mode);
 int64_t am_ios_s_pass2_op(uint32_t *cand, const uint32_t *op, int64_t *meta);
 int64_t am_ios_s_reserve_plan(int64_t cap, int64_t need, int64_t mode);
-/* One allocation-free ShadowTree step (tr.step, tr.arg): 2^62 + kind asks C to grow one array and call again. */
+/* One allocation-free tree step (tr.step, tr.arg): 2^62 + kind asks for room in one array and another call. */
 int64_t am_ios_s_tree_walk(uint32_t *tr, uint32_t *op);
 int64_t am_ios_s_node_life(uint32_t *nodes, uint32_t *ids, const uint32_t *src, int64_t a, int64_t b, int64_t mode);
 int64_t am_ios_s_children_op(uint32_t *ch, int64_t cnt, int64_t cid, int64_t pos_mode);
@@ -44,9 +44,8 @@ int64_t am_ios_s_check_present(const uint32_t *pres, int64_t cnt, int64_t arg, i
 int64_t am_ios_s_present(const uint8_t *buf, int64_t n, uint32_t *roots, uint32_t *entries);
 /* Top modal tag (screen id << 4 | count) for 1..8 entries, else 0. */
 int64_t am_ios_s_modal_tag(const uint32_t *ids, int64_t count);
-int64_t am_ios_s_validate_misc(const uint8_t *buf_base, int64_t buf_len, int64_t a, int64_t b, int64_t c, int64_t mode);
-int64_t am_ios_s_ammq_op(uint8_t *r_base, int64_t r_len, const uint8_t *q_base, int64_t q_len,
-                         int64_t qp, int64_t *meta);
+int64_t am_ios_s_validate_misc(const uint8_t *buf, int64_t n, int64_t a, int64_t b, int64_t c, int64_t mode);
+int64_t am_ios_s_ammq_op(uint8_t *r, int64_t rl, const uint8_t *q, int64_t ql, int64_t qp, int64_t *meta);
 int64_t am_ios_s_utf8_ok(const uint8_t *s, int64_t n, int64_t no_nul);
 int64_t am_ios_s_valid_uri(const uint8_t *buf, int64_t n, int64_t mode);
 int64_t am_ios_s_dl_op(uint8_t *fifo, int64_t fifo_len, const uint8_t *route, int64_t rl, int64_t *meta, int64_t mode);
@@ -54,6 +53,10 @@ int64_t am_ios_s_amev_write(uint8_t *dst, int64_t dst_len, const uint8_t *str_b,
                             const int64_t *hdr, const int64_t *rec);
 int64_t am_ios_s_event_op(const uint32_t *nodes, const uint32_t *ids, uint32_t *aux, const uint8_t *str_b,
                           int64_t str_len, int64_t *meta);
+/* Continue one patch, turn or event of the host words `w` in frame `f` until it needs C:
+ * a request for host_call, or 32 when done. */
+int64_t am_ios_s_run(uint32_t *w, int64_t *f);
+int64_t am_ios_s_scroll_state(const uint32_t *w, int64_t id, int64_t *out);
 /* Native-service leaf: independent byte spans and scalar result slots. */
 int64_t am_https_url_valid(const uint8_t *s_base, int64_t s_len);
 int64_t am_nsv_ws(const uint8_t *s_base, int64_t s_len, int64_t i);

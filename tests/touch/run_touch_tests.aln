@@ -754,6 +754,7 @@
       "tests/touch/leaf_s/ios_tree_cases.aln"
       "tests/touch/leaf_s/ios_publish/ios_publish_cases.aln"
       "tests/touch/leaf_s/ios_publish/ios_publish_wrapper.aln"
+      "tests/touch/leaf_s/ios_publish/ios_engine_cases.aln"
       "tests/touch/leaf_s/ios_nsv_c_cases.aln"
       "tests/touch/leaf_s/ios_uikit_leaf_s_fixtures.aln"
       "tests/touch/leaf_s/ios_uikit_leaf_s_fixtures_b.aln"

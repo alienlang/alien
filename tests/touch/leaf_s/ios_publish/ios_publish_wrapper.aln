@@ -98,20 +98,23 @@
       "  printf(\"[PASS] ios wrapper\\n\"); return 0;\n"
       "}\n"))
 
-  ;; Faults in the two C files: which file, a label, the check that must fail, and the old and new source text.
+  ;; Faults in the leaf's engine and the two C files: which file, a label, the check that must fail, and the old and new text.
   ;; Reserve faults that make an index too small hang rather than fail, so the leaf cases carry those bounds.
   (def- wrapper-mutants () -> (list (vec str))
     (list
-          (vec "rec" "publish mode" "201" "am_ios_s_tree_publish(U32P(live), U32P(stage), 1)"
-               "am_ios_s_tree_publish(U32P(live), U32P(stage), 0)")
-          (vec "rec" "discard after publish" "206" "  stage_discard(stage);\n}" "}")
-          (vec "rec" "parked arrays freed" "206"
-               "for (uint32_t i = 0; i < t->count; ++i) if (t->nodes[i].owns_children) ios_free(t->nodes[i].children);\n  (void)am_ios_s_tree_publish"
-               "for (uint32_t i = 0; i < t->count; ++i) if (false) ios_free(t->nodes[i].children);\n  (void)am_ios_s_tree_publish")
-          (vec "rec" "deferred ops skipped" "201" "if (plan != 0) return plan > 0 ? AM_OK : AM_ERR_INVALID;"
-               "if (plan < 0) return AM_ERR_INVALID;")
-          (vec "rec" "bind provenance order" "203" "(uint64_t)meta[1], (uint32_t)meta[2], (uint32_t)meta[3])"
-               "(uint64_t)meta[1], (uint32_t)meta[3], (uint32_t)meta[2])")
+          (vec "leaf" "publish mode" "201" "(call-leaf am_ios_s_tree_publish w st 1)" "(call-leaf am_ios_s_tree_publish w st 0)")
+          (vec "leaf" "discard after publish" "206" "(return (call-leaf ios_end f 0 58))))\n    (if (or (= pc 81)"
+               "(return (call-leaf ios_end f 0 31))))\n    (if (or (= pc 81)")
+          (vec "leaf" "parked arrays freed" "206" "(set! i (+ i 1)) (ptr-put-i64! f 12 i)\n        (if (!= (bit-and (ptr-load-u32 n 18) 65280) 0)"
+               "(set! i (+ i 1)) (ptr-put-i64! f 12 i)\n        (if (= i 0)")
+          (vec "leaf" "deferred ops refused" "201" "(if (!= plan 0) (return (if (> plan 0) 0 -1)))" "(if (!= plan 0) (return -1))")
+          (vec "leaf" "rejected patch keeps its stage" "208" "(if (< v 0) (return (call-leaf ios_end f (if (= pc 50) -7 v) 58)))"
+               "(if (< v 0) (return (call-leaf ios_end f (if (= pc 50) -7 v) 31)))")
+          (vec "leaf" "deferred text before its revision" "202" "(return (call-leaf ios_view f 8 id 13 (call-leaf ios_i32 n 14) 0 0))"
+               "(return (call-leaf ios_go f 65))")
+          (vec "rec" "bind provenance order" "203" "(uint64_t)a[4], (uint32_t)a[5], (uint32_t)a[6])"
+               "(uint64_t)a[4], (uint32_t)a[6], (uint32_t)a[5])")
+          (vec "rec" "freed arrays" "206" "    free(old);\n    return 0;" "    return 0;")
           (vec "mock" "insert index" "101" "am_mock_s_insert(W(c), p, id, at)" "am_mock_s_insert(W(c), p, id, at + 1U)")
           (vec "mock" "tap event" "102" "bind_event(c, id, AM_EV_TAP, hd, ep, 0, 0, 0)"
                "bind_event(c, id, AM_EV_SCROLL, hd, ep, 0, 0, 0)")
@@ -133,11 +136,18 @@
                                      (append srcs (append objs (list "-lpthread" "-lm" "-o" exe))))))) "")))
       (if (fx= (at cr 0) 0) (ufxb/mutant-run-raw (list exe)) (list 0 "" (at cr 2)))))
 
+  ;; Compile leaf source `src` to `o`; true when it was tried. A leaf that does not compile leaves no object to link.
+  (def- leaf-build ((root str) (dir str) (src str) (o str)) -> bool (!fs !exec)
+    (let ((p (sh/path-join dir "leaf.aln")))
+      (write-file p src)
+      (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" (host-target) "-O2" "--file" p "--out-obj" o) "")
+      t))
+
   ;; Plant one fault in a copy of the file it names, beside a clean copy of the other, and require its check to fail.
-  (def- wrapper-mutant-loop ((cc str) (root str) (wd str) (objs (list str)) (rec str) (mock str) (ev str)
+  (def- wrapper-mutant-loop ((cc str) (root str) (wd str) (objs (list str)) (leaf str) (rec str) (mock str) (ev str)
                              (xs (list (vec str))) (i i64) (bad i64)) -> i64 (!io !fs !exec)
     (if (null xs) bad
-      (let* ((sp (car xs)) (which (at sp 0)) (src (if (equal which "rec") rec mock)) (old (at sp 3))
+      (let* ((sp (car xs)) (which (at sp 0)) (src (cond ((equal which "leaf") leaf) ((equal which "rec") rec) (t mock))) (old (at sp 3))
              (id (or (s/parse-pos-int (at sp 2)) -1)) (dir (sh/path-join wd (cat "ios_wrapper_mut_" (str i))))
              (a (s/index-of src old)) (once (and (fx>= a 0) (fx= a (s/last-index-of src old))))
              (_d (sh/mkdir-p dir))
@@ -146,14 +156,16 @@
              (_m (write-file (sh/path-join dir "AMUIKitMockRuntime.c")
                              (if (equal which "mock") (s/replace-all mock old (at sp 4)) mock)))
              (_e (write-file (sh/path-join dir "am_ios_reconciler_events.h") ev))
-             (rr (wrapper-run cc root wd (cat "m" (str i)) (list "-std=c11" "-O1" "-w") dir objs))
+             (lo (sh/path-join dir "leaf.o"))
+             (lb (if (equal which "leaf") (leaf-build root dir (s/replace-all leaf old (at sp 4)) lo) nil))
+             (rr (wrapper-run cc root wd (cat "m" (str i)) (list "-std=c11" "-O1" "-w") dir (if lb (cons (car objs) (cons lo (cddr objs))) objs)))
              (ok (and once (fx= (at rr 0) id) (equal (s/trim (at rr 2)) (cat "WRAPPER FAIL " (str id)))
                       (not (s/contains (at rr 1) "[PASS]")))))
         (if ok
           (print (cat "[OK] test_ios_leaf_s wrapper mutant killed: " (at sp 1) " (WRAPPER FAIL " (str id) ")"))
           (print-err (cat "[FAIL] wrapper mutant survived, failed to build or missed " (str id) ": " (at sp 1)
                           " (exit " (str (at rr 0)) ", stdout " (at rr 1) ")\n" (at rr 2))))
-        (wrapper-mutant-loop cc root wd objs rec mock ev (cdr xs) (fx+ i 1) (if ok bad (fx+ bad 1))))))
+        (wrapper-mutant-loop cc root wd objs leaf rec mock ev (cdr xs) (fx+ i 1) (if ok bad (fx+ bad 1))))))
 
   ;; Build the core objects once, run the program, then replay its faults; 0 ok, 1 skip, -1 fail.
   (def wrapper-check ((cc str) (root str) (wd str) (obj str)) -> i64 (!io !fs !fs-ro !exec)
@@ -178,7 +190,8 @@
           (cond
             ((not (and (fx= (at rr 0) 0) (equal (at rr 1) "[PASS] ios wrapper\n")))
              (progn (print-err (cat "[FAIL] publish wrapper (exit " (str (at rr 0)) "):\n" (at rr 1) (at rr 2))) -1))
-            ((not (fx= (wrapper-mutant-loop cc root wd objs (read-file (sh/path-join ios "am_ios_reconciler.c"))
+            ((not (fx= (wrapper-mutant-loop cc root wd objs (read-file (sh/path-join root "lib/touch/am_ios_leaf_s.aln"))
+                                            (read-file (sh/path-join ios "am_ios_reconciler.c"))
                                             (read-file (sh/path-join ios "AMUIKitMockRuntime.c"))
                                             (read-file (sh/path-join ios "am_ios_reconciler_events.h"))
                                             (wrapper-mutants) 0 0) 0)) -1)

@@ -111,7 +111,7 @@
   (let* ((specs (link-specs (ios-targets) (host-target)))
          (names (leaf-set (expected-leaf-names) (map)))
          (src (sh/path-join root "lib/touch/am_ios_leaf_s.aln")))
-    (if (fx= (len names) 28) (leaf-targets alien src wd specs names nil) -1)))
+    (if (fx= (len names) 30) (leaf-targets alien src wd specs names nil) -1)))
 
 ;; Run UIKit independently of the reconciler suite's scratch directory and execution order.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
