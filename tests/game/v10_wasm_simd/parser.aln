@@ -46,16 +46,17 @@
              (_ (if (fx> bend end) (error "truncated function body") 0)))
         (parse-code-sec buf sec-start bend (fx- cnt 1) end (vec-push acc (make-WasmBody p1 (sub buf p1 bend)))))))
 
-  ;; Parse all sections of a Wasm binary starting at offset 8.
+  ;; Parse all sections of a Wasm binary starting at offset 8. Bind each section's SIMD flag before the `or` with saw:
+  ;; an inline parser call there would be skipped, and the section left unchecked, once saw is true.
   (def- parse-sections ((buf str) (pos i64) (n i64) (bodies (vec WasmBody)) (exps (map str i64))
                         (fnames (map str (list i64))) (imps i64) (saw bool)) -> WasmMod
     (if (fx>= pos n) (make-WasmMod bodies exps fnames imps saw)
       (let* ((sid (byte buf pos)) (rl (read-uleb buf (fx+ pos 1) n)) (st (cdr rl)) (en (fx+ st (car rl)))
              (_ (if (fx> en n) (error "truncated Wasm section") 0)))
         (cond
-          ((fx= sid 1) (let* ((sec (sub buf st en)) (rc (read-uleb sec 0 (len sec)))) (parse-sections buf en n bodies exps fnames imps (or saw (sec/parse-type-sec sec (cdr rc) (car rc) (len sec) nil)))))
+          ((fx= sid 1) (let* ((sec (sub buf st en)) (rc (read-uleb sec 0 (len sec))) (simd (sec/parse-type-sec sec (cdr rc) (car rc) (len sec) nil))) (parse-sections buf en n bodies exps fnames imps (or saw simd))))
           ((fx= sid 2) (let* ((sec (sub buf st en)) (rc (read-uleb sec 0 (len sec))) (ri (sec/parse-import-sec sec (cdr rc) (car rc) (len sec) imps saw))) (parse-sections buf en n bodies exps fnames (car ri) (cdr ri))))
-          ((fx= sid 6) (let* ((sec (sub buf st en)) (rc (read-uleb sec 0 (len sec)))) (parse-sections buf en n bodies exps fnames imps (or saw (sec/parse-global-sec sec (cdr rc) (car rc) (len sec) nil)))))
+          ((fx= sid 6) (let* ((sec (sub buf st en)) (rc (read-uleb sec 0 (len sec))) (simd (sec/parse-global-sec sec (cdr rc) (car rc) (len sec) nil))) (parse-sections buf en n bodies exps fnames imps (or saw simd))))
           ((fx= sid 7) (let* ((sec (sub buf st en)) (rc (read-uleb sec 0 (len sec)))) (parse-sections buf en n bodies (sec/parse-export-sec sec (cdr rc) (car rc) (len sec) exps) fnames imps saw)))
           ((fx= sid 10) (let ((rc (read-uleb buf st en))) (parse-sections buf en n (parse-code-sec buf st (cdr rc) (car rc) en (vec)) exps fnames imps saw)))
           ((fx= sid 0) (let* ((sec (sub buf st en)) (rn (read-uleb sec 0 (len sec))) (p1 (cdr rn)) (p2 (skip-fixed p1 (len sec) (car rn))))
