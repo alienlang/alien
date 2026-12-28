@@ -10,12 +10,13 @@
 ;;;   bridge PORT SOURCE
 ;;;   host PORT AMBC KEY
 ;;;   devtools-http PORT HTML_FILE JSON_FILE
-;;;   push-hub PORT [--watch PATH] (--key PATH | --key-out PATH)
+;;;   push-hub PORT [--watch PATH [--watch-digest HEX]] (--key PATH | --key-out PATH)
 
 (import acr_net :as net)
 (import sh :as sh)
 (import touch.dev_server :as ds)
 (import touch_dev_host :as th)
+(import touch_dev_watch :as dw)
 (import result :as res)
 
 ;; ---------------------------------------------------------------------------
@@ -224,7 +225,9 @@
 (def- stdin-buf-new () -> StdinBuf
   (make-StdinBuf "" 0 nil))
 
-;; Read one chunk from fd 0 into a string, returning "" on EOF or error.
+;; Read one chunk from fd 0 into a string, returning "" on EOF or error. On Linux and macOS this blocks its OS thread. In
+;; an actor that is a scheduler worker, whose parked actors then miss their timers, so a server that has other actors
+;; reads stdin on native main and runs its own loop as an actor.
 (def- stdin-read-chunk () -> str (!io !try)
   (let ((tr (xa-try (lambda () -> u8-vec (sys-fd-read-bytes 0 65536)))))
     (if (not (eq (at tr 0) 'ok))
@@ -433,48 +436,19 @@
   (let ((tr (xa-try (lambda () -> (? (list i64)) (sys-lstat path)))))
     (if (eq (at tr 0) 'ok) (at tr 1) nil)))
 
-;; Snapshot of a watched regular file for sub-5 ms change detection (direct and atomic saves).
-(struct FileSnap (present bool) (size i64) (mtime i64) (digest str))
-
-;; Take an initial full FileSnap of regular file path (size, mtime, SHA-256 content digest).
-(def- take-file-snap ((path str)) -> FileSnap (!fs !fs-ro !try)
+;; Stat path, returning nil unless it is a regular file.
+(def- try-stat-reg ((path str)) -> (? (list i64)) (!fs-ro !try)
   (let ((st (try-stat path)))
-    (if (or (null st) (not (fx= (fxand (nth 2 st) 61440) 32768)))
-      (make-FileSnap nil 0 0 "")
-      (let ((body (try-read-reg-file path)))
-        (if (null body)
-          (make-FileSnap nil 0 0 "")
-          (make-FileSnap t (nth 0 st) (nth 1 st) (sha256 body)))))))
+    (if (or (null st) (not (fx= (fxand (nth 2 st) 61440) 32768))) nil st)))
 
-;; Stat-first incremental FileSnap: skips file read & SHA-256 completely when size & mtime match
-;; and mtime is older than now-s - 1 unless periodic force-hash is requested (catches preserved-mtime saves).
-(def- take-file-snap-fast ((path str) (prev FileSnap) (now-s i64) (allow-hash bool) (force-hash bool))
-    -> FileSnap (!fs !fs-ro !try)
-  (let ((st (try-stat path)))
-    (if (or (null st) (not (fx= (fxand (nth 2 st) 61440) 32768)))
-      (make-FileSnap nil 0 0 "")
-      (let ((sz (nth 0 st))
-            (mt (nth 1 st)))
-        (cond
-          ((and (not force-hash)
-                (FileSnap-present prev)
-                (fx= sz (FileSnap-size prev))
-                (fx= mt (FileSnap-mtime prev))
-                (or (fx< mt (fx- now-s 1)) (not allow-hash)))
-           prev)
-          (t
-           (let ((body (try-read-reg-file path)))
-             (if (null body)
-               (make-FileSnap nil 0 0 "")
-               (make-FileSnap t sz mt (sha256 body))))))))))
+;; Poll watched regular file path once against prev. force-hash also reads a file whose size and mtime did not change,
+;; which catches saves that preserve both.
+(def- poll-file ((path str) (prev dw/FileSnap) (force-hash bool)) -> dw/WatchStep (!io !fs !fs-ro !try)
+  (dw/watch-step path prev (sys-wall-seconds) force-hash try-stat-reg try-read-reg-file))
 
-;; Return true iff cur differs from prev (presence, size, mtime, or content digest).
-(def- snap-changed-p ((prev FileSnap) (cur FileSnap)) -> bool
-  (and (FileSnap-present cur)
-       (or (not (FileSnap-present prev))
-           (not (fx= (FileSnap-size prev) (FileSnap-size cur)))
-           (not (fx= (FileSnap-mtime prev) (FileSnap-mtime cur)))
-           (not (equal (FileSnap-digest prev) (FileSnap-digest cur))))))
+;; First snapshot of path. A file that is being saved right now counts as absent, so the watcher reports it once it settles.
+(def- first-snap ((path str)) -> dw/FileSnap (!io !fs !fs-ro !try)
+  (dw/WatchStep-snap (poll-file path (dw/absent-snap) t)))
 
 ;; Report -1 ("unknown") because sys-stat exposes whole-second mtime only (never fabricate 0 us lag).
 (def- snap-lag-us () -> i64 -1)
@@ -656,8 +630,10 @@
 ;; Control messages for the hub accept actor: stop, or the coordinator took the last socket.
 (data HubAcceptCtrl (HubAcceptStop) (HubAcceptAck))
 
-;; Control message pacing hub-stdin-actor with the latest head-seq.
-(data StdinAck (HubCmdAck (head-seq U64)))
+;; Messages to the stdin loop on native main: the latest head-seq, which paces hub commands, or a server's exit code.
+(data StdinAck
+  (HubCmdAck (head-seq U64))
+  (ServerExit (rc i64)))
 
 ;; Result of a concurrent single-client broadcast write or liveness probe.
 (data WorkerRes (WRes (idx i64) (ok bool)))
@@ -753,7 +729,7 @@
                   (t nil))))))))))
 
 ;; Actor accepting loopback TCP connections with EMFILE/ENFILE 10 ms backoff recovery and clean stop.
-;; It waits for the coordinator to take each socket before accepting another, the way the stdin actor
+;; It waits for the coordinator to take each socket before accepting another, the way the stdin loop
 ;; waits for HubCmdAck, so a coordinator that cannot drain leaves the rest in the kernel backlog
 ;; instead of in its mailbox. The opt-in io_uring backend accepts in multishot mode below this actor:
 ;; 128 queued descriptors is where it stops prefetching, not a hard bound, because accepts already in
@@ -776,22 +752,20 @@
 
 ;; Stat-first watch actor: 2 ms stat-only when idle (~2% CPU), 1 ms tie-break during active 1s edit window,
 ;; plus 150 ms periodic content-hash recheck so preserved-mtime same-size atomic saves are always detected.
-(def- hub-watch-actor ((path str) (prev FileSnap) (last-hash-ns i64) (hub-pid (pid HubMsg))) -> i64
+(def- hub-watch-actor ((path str) (prev dw/FileSnap) (last-hash-ns i64) (hub-pid (pid HubMsg))) -> i64
     (!io !fs !fs-ro !actors !try)
-  (let* ((now-s (sys-wall-seconds))
-         (hot (and (FileSnap-present prev) (fx>= (FileSnap-mtime prev) (fx- now-s 1))))
+  (let* ((hot (and (dw/FileSnap-present prev) (fx>= (dw/FileSnap-mtime prev) (fx- (sys-wall-seconds) 1))))
          (wait-ms (if hot 1 2)))
     (recv-match
       ((:after wait-ms)
        (let* ((now-ns (net/acr-monotonic-ns))
               (do-hash (fx>= (fx- now-ns last-hash-ns) 150000000))
-              (cur (take-file-snap-fast path prev (sys-wall-seconds) t do-hash))
-              (nh-ns (if do-hash now-ns last-hash-ns)))
-         (if (snap-changed-p prev cur)
-           (progn
-             (send hub-pid (HubWatch (snap-lag-us)))
-             (hub-watch-actor path cur now-ns hub-pid))
-           (hub-watch-actor path (if (FileSnap-present cur) prev cur) nh-ns hub-pid)))))))
+              (step (poll-file path prev do-hash))
+              (changed (dw/WatchStep-changed step)))
+         (if changed (send hub-pid (HubWatch (snap-lag-us))) nil)
+         (hub-watch-actor path (dw/WatchStep-snap step)
+                          (if (or changed (and do-hash (dw/WatchStep-settled step))) now-ns last-hash-ns)
+                          hub-pid))))))
 
 ;; Actor sending HELLO (500 ms) and reading/verifying 89-byte AUTH (within PUSH_AUTH_MS) off hub-loop.
 (def- hub-pending-auth-actor ((id i64) (cfd i64) (key str) (sid str) (head-seq U64) (hub-pid (pid HubMsg))) -> i64
@@ -835,30 +809,56 @@
     (not (u64-lt seq head-seq))
     (or (fx= kind (AMDV-KIND-PING)) (u64-gt seq head-seq))))
 
-;; Wait for HubCmdAck from hub-loop so stdin commands are paced 1-at-a-time with up-to-date head-seq.
-(def- wait-stdin-ack () -> U64 !actors
+;; Native main: wait for the exit code of the server actor.
+(def- wait-server-exit () -> i64 !actors
   (recv-match
-    ((HubCmdAck hseq) hseq)))
+    ((ServerExit rc) rc)))
 
-;; Actor reading push-hub commands from stdin, pre-validating header/seq before body read, and pacing via ack.
-(def- hub-stdin-actor ((sb StdinBuf) (head-seq U64) (hub-pid (pid HubMsg))) -> i64 (!io !actors !try)
+;; Report a server's result after fatal-error cleanup. Native main receives it at its next mailbox check;
+;; a blocked stdin read still needs EOF or the rest of its command, without changing inherited fd flags.
+(def- report-server-exit ((main-pid (pid StdinAck)) (lfd i64) (key-out (? str))
+                          (r (or (tuple 'ok i64) (tuple 'err str)))) -> i64
+    (!io !fs !actors !try)
+  (if (eq (at r 0) 'ok)
+    (progn (send main-pid (ServerExit (at r 1))) 0)
+    (progn
+      (xa-try (lambda () (print-err (cat "mobile dev: server failed: " (str (at r 1))))))
+      (xa-try (lambda () (net/acr-tcp-close lfd)))
+      (if (not (null key-out)) (xa-try (lambda () -> bool (sys-unlink key-out))) nil)
+      (send main-pid (ServerExit 1))
+      1)))
+
+;; Send the coordinator its last command and return the exit code it reports.
+(def- hub-stdin-end ((hub-pid (pid HubMsg)) (msg HubMsg)) -> i64 !actors
+  (send hub-pid msg)
+  (wait-server-exit))
+
+;; Hand the coordinator one command and read the next after its ack, which paces commands 1-at-a-time with an
+;; up-to-date head-seq, or return the exit code of a coordinator that stopped instead.
+(def- hub-stdin-submit ((sb StdinBuf) (hub-pid (pid HubMsg)) (cmd HubMsg)) -> i64 (!io !actors !try)
+  (send hub-pid cmd)
+  (recv-match
+    ((HubCmdAck hseq) (hub-stdin-loop sb hseq hub-pid))
+    ((ServerExit rc) rc)))
+
+;; Native main's loop reading push-hub commands from stdin and pre-validating header/seq before each body read.
+(def- hub-stdin-loop ((sb StdinBuf) (head-seq U64) (hub-pid (pid HubMsg))) -> i64 (!io !actors !try)
   (let* ((r0 (stdin-read-byte sb))
          (b0 (car r0))
          (sb1 (cdr r0))
          (me (self)))
     (cond
-      ((fx< b0 0) (progn (send hub-pid (HubCmdQuit)) 0))
-      ((or (fx= b0 10) (fx= b0 13)) (hub-stdin-actor sb1 head-seq hub-pid))
+      ((fx< b0 0) (hub-stdin-end hub-pid (HubCmdQuit)))
+      ((or (fx= b0 10) (fx= b0 13)) (hub-stdin-loop sb1 head-seq hub-pid))
       ((fx= b0 81)
        (let ((_r (stdin-read-line-with sb1 b0 16)))
-         (send hub-pid (HubCmdQuit))
-         0))
+         (hub-stdin-end hub-pid (HubCmdQuit))))
       ((fx= b0 65)
        (let* ((rh (stdin-read-exact sb1 (fx- (AMDV-HDR-BYTES) 1)))
               (hrest (car rh))
               (sb2 (cdr rh)))
          (if (null hrest)
-           (progn (send hub-pid (HubCmdErr)) 0)
+           (hub-stdin-end hub-pid (HubCmdErr))
            (let* ((hdr (cat "A" hrest))
                   (magic (rd-u32 hdr 0))
                   (kind (byte hdr 4))
@@ -869,24 +869,22 @@
                      (fx> kind (AMDV-KIND-PING))
                      (fx> plen (AMDV-MAX-PAYLOAD))
                      (not (cmd-seq-valid-p nil kind seq head-seq)))
-               (progn (send hub-pid (HubCmdErr)) 0)
+               (hub-stdin-end hub-pid (HubCmdErr))
                (let* ((rp (stdin-read-exact sb2 plen))
                       (pl (car rp))
                       (sb3 (cdr rp)))
                  (if (null pl)
-                   (progn (send hub-pid (HubCmdErr)) 0)
-                   (progn
-                     (send hub-pid (HubCmdFrame nil kind seq pl "" me))
-                     (hub-stdin-actor sb3 (wait-stdin-ack) hub-pid)))))))))
+                   (hub-stdin-end hub-pid (HubCmdErr))
+                   (hub-stdin-submit sb3 hub-pid (HubCmdFrame nil kind seq pl "" me)))))))))
       ((or (fx= b0 80) (fx= b0 83))
        (let* ((rl (stdin-read-line-with sb1 b0 128))
               (line (car rl))
               (sb2 (cdr rl)))
          (if (null line)
-           (progn (send hub-pid (HubCmdErr)) 0)
+           (hub-stdin-end hub-pid (HubCmdErr))
            (let ((parsed (parse-push-cmd line)))
              (if (null parsed)
-               (progn (send hub-pid (HubCmdErr)) 0)
+               (hub-stdin-end hub-pid (HubCmdErr))
                (let* ((snap-only (at parsed 0))
                       (kind (at parsed 1))
                       (seq (at parsed 2))
@@ -894,21 +892,19 @@
                       (ilen (at parsed 4)))
                  (if (or (and (fx> ilen 0) (not (code-kind-p kind)))
                          (not (cmd-seq-valid-p snap-only kind seq head-seq)))
-                   (progn (send hub-pid (HubCmdErr)) 0)
+                   (hub-stdin-end hub-pid (HubCmdErr))
                    (let* ((rp (stdin-read-exact sb2 plen))
                           (pl (car rp))
                           (sb3 (cdr rp)))
                      (if (null pl)
-                       (progn (send hub-pid (HubCmdErr)) 0)
+                       (hub-stdin-end hub-pid (HubCmdErr))
                        (let* ((ri (stdin-read-exact sb3 ilen))
                               (img (car ri))
                               (sb4 (cdr ri)))
                          (if (null img)
-                           (progn (send hub-pid (HubCmdErr)) 0)
-                           (progn
-                             (send hub-pid (HubCmdFrame snap-only kind seq pl img me))
-                             (hub-stdin-actor sb4 (wait-stdin-ack) hub-pid)))))))))))))
-      (t (progn (send hub-pid (HubCmdErr)) 0)))))
+                           (hub-stdin-end hub-pid (HubCmdErr))
+                           (hub-stdin-submit sb4 hub-pid (HubCmdFrame snap-only kind seq pl img me)))))))))))))
+      (t (hub-stdin-end hub-pid (HubCmdErr))))))
 
 ;; Write hdr, payload, and tag32 directly to fd without concatenating large frames before dl-ns.
 (def- write-tagged-frame ((fd i64) (hdr str) (payload str) (tag str) (dl-ns i64)) -> bool !io
@@ -1385,59 +1381,83 @@
                                (PushHub-ring h) (PushHub-head-seq h) (PushHub-snap h) (PushHub-next-id h))
                  waiting self-pid)))))
 
-;; Parse push-hub CLI options (--watch, --key, --key-out), each at most once.
-(def- parse-push-hub-opts ((args (list str)) (watch (? str)) (key-in (? str)) (key-out (? str)))
-    -> (? (tuple (? str) (? str) (? str)))
+;; Parse push-hub CLI options (--watch, --watch-digest, --key, --key-out), each at most once.
+(def- parse-push-hub-opts ((args (list str)) (watch (? str)) (digest (? str)) (key-in (? str)) (key-out (? str)))
+    -> (? (tuple (? str) (? str) (? str) (? str)))
   (cond
-    ((null args) (vec watch key-in key-out))
+    ((null args) (vec watch digest key-in key-out))
     ((null (cdr args)) nil)
     (t
      (let ((flag (car args))
            (val (cadr args))
            (rest (cddr args)))
        (cond
-         ((and (equal flag "--watch") (null watch)) (parse-push-hub-opts rest val key-in key-out))
-         ((and (equal flag "--key") (null key-in)) (parse-push-hub-opts rest watch val key-out))
-         ((and (equal flag "--key-out") (null key-out)) (parse-push-hub-opts rest watch key-in val))
+         ((and (equal flag "--watch") (null watch)) (parse-push-hub-opts rest val digest key-in key-out))
+         ((and (equal flag "--watch-digest") (null digest)) (parse-push-hub-opts rest watch val key-in key-out))
+         ((and (equal flag "--key") (null key-in)) (parse-push-hub-opts rest watch digest val key-out))
+         ((and (equal flag "--key-out") (null key-out)) (parse-push-hub-opts rest watch digest key-in val))
          (t nil))))))
 
-;; Entry point for `push-hub PORT [--watch PATH] (--key PATH | --key-out PATH)`.
+;; Coordinator actor of the push hub on listener lfd: start the accept and watch actors, print LISTEN and serve.
+(def- hub-coordinator-actor ((lfd i64) (bport i64) (key str) (watch-path (? str)) (snap0 dw/FileSnap)
+                             (key-out (? str)) (main-pid (pid StdinAck))) -> i64
+    (!io !fs !fs-ro !actors !try)
+  (report-server-exit main-pid lfd key-out
+    (xa-try
+      (lambda () -> i64
+        (let* ((self-pid (self))
+               (apid (spawn hub-accept-actor (list lfd self-pid)))
+               (h (make-PushHub lfd apid key (sys-random-bytes (AMDV-SID-BYTES)) (sha256 "") nil nil 0
+                                (ring-empty (u64-zero)) (u64-zero) nil 1)))
+          (if (not (null watch-path))
+            (spawn hub-watch-actor (list watch-path snap0 (net/acr-monotonic-ns) self-pid))
+            self-pid)
+          (print (cat "LISTEN " (str bport)))
+          (hub-loop h -1 self-pid))))))
+
+;; Baseline of the hub's watcher, or nil for a bad digest option. With --watch-digest it is the content the caller
+;; compiled, so a save made since then is reported even if it came before the hub started. Otherwise it is the file now.
+(def- hub-baseline ((watch-path (? str)) (digest (? str))) -> (? dw/FileSnap) (!io !fs !fs-ro !try)
+  (cond
+    ((not (null digest)) (if (null watch-path) nil (dw/seed-snap digest)))
+    ((null watch-path) (dw/absent-snap))
+    (t (first-snap watch-path))))
+
+;; Bind loopback, load or write the key, start the coordinator with baseline snap0 and serve stdin on native main.
+(def- push-hub-serve ((port i64) (watch-path (? str)) (snap0 dw/FileSnap) (key-in (? str)) (key-out (? str))) -> i64
+    (!io !fs !fs-ro !exec !actors !try)
+  (let ((lp (net/acr-tcp-listen-opt port)))
+    (if (null lp)
+      (progn (print-err "mobile dev: push-hub bind loopback failed") 1)
+      (let* ((lfd (car lp))
+             (bport (cdr lp))
+             (key (if (not (null key-in))
+                    (load-key-file key-in)
+                    (let ((k (sys-random-bytes (AMDV-KEY-BYTES))))
+                      (if (and (not (null key-out)) (write-key-file key-out k)) k nil)))))
+        (if (null key)
+          (progn
+            (net/acr-tcp-close lfd)
+            (print-err "mobile dev: push-hub key load/write failed")
+            1)
+          (hub-stdin-loop (stdin-buf-new) (u64-zero)
+                          (spawn hub-coordinator-actor (list lfd bport key watch-path snap0 key-out (self)))))))))
+
+;; Entry point for `push-hub PORT [--watch PATH [--watch-digest HEX]] (--key PATH | --key-out PATH)`.
 (def- push-hub-main ((port i64) (opts-args (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let ((parsed (parse-push-hub-opts opts-args nil nil nil)))
+  (let ((parsed (parse-push-hub-opts opts-args nil nil nil nil)))
     (if (null parsed)
       2
-      (let ((watch-path (at parsed 0))
-            (key-in (at parsed 1))
-            (key-out (at parsed 2)))
-        (if (equal (null key-in) (null key-out))
-          (progn
-            (print-err "mobile dev: push-hub needs exactly one of --key PATH or --key-out PATH")
-            2)
-          (let ((lp (net/acr-tcp-listen-opt port)))
-            (if (null lp)
-              (progn (print-err "mobile dev: push-hub bind loopback failed") 1)
-              (let* ((lfd (car lp))
-                     (bport (cdr lp))
-                     (key (if (not (null key-in))
-                            (load-key-file key-in)
-                            (let ((k (sys-random-bytes (AMDV-KEY-BYTES))))
-                              (if (and (not (null key-out)) (write-key-file key-out k)) k nil)))))
-                (if (null key)
-                  (progn
-                    (net/acr-tcp-close lfd)
-                    (print-err "mobile dev: push-hub key load/write failed")
-                    1)
-                  (let* ((sid (sys-random-bytes (AMDV-SID-BYTES)))
-                         (self-pid (self))
-                         (apid (spawn hub-accept-actor (list lfd self-pid)))
-                         (h (make-PushHub lfd apid key sid (sha256 "") nil nil 0
-                                          (ring-empty (u64-zero)) (u64-zero) nil 1)))
-                    (if (not (null watch-path))
-                      (spawn hub-watch-actor (list watch-path (take-file-snap watch-path) (net/acr-monotonic-ns) self-pid))
-                      self-pid)
-                    (spawn hub-stdin-actor (list (stdin-buf-new) (u64-zero) self-pid))
-                    (print (cat "LISTEN " (str bport)))
-                    (hub-loop h -1 self-pid)))))))))))
+      (let* ((watch-path (at parsed 0))
+             (snap0 (hub-baseline watch-path (at parsed 1)))
+             (key-in (at parsed 2))
+             (key-out (at parsed 3)))
+        (cond
+          ((equal (null key-in) (null key-out))
+           (progn (print-err "mobile dev: push-hub needs exactly one of --key PATH or --key-out PATH") 2))
+          ((null snap0)
+           (progn (print-err "mobile dev: push-hub --watch-digest needs --watch PATH and a SHA-256 in hex") 2))
+          (t (push-hub-serve port watch-path snap0 key-in key-out)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 5. Authenticated Hot-Reload Bridge (`bridge PORT SOURCE`)
@@ -1479,16 +1499,17 @@
 
 ;; Watch source path with stat-first polling plus 150 ms periodic content-hash recheck (catches
 ;; preserved-mtime same-size atomic saves) while preserving challenge bytes read into peer-buf.
-(def- bridge-watch-loop ((path str) (prev FileSnap) (managed-peer i64) (peer-buf str)
+(def- bridge-watch-loop ((path str) (prev dw/FileSnap) (managed-peer i64) (peer-buf str)
                          (retry bool) (end-ns i64) (last-hash-ns i64))
-    -> (tuple sym FileSnap str) (!io !fs !fs-ro !actors !try)
+    -> (tuple sym dw/FileSnap str) (!io !fs !fs-ro !actors !try)
   (let* ((now-s (sys-wall-seconds))
          (now-ns (net/acr-monotonic-ns))
          (do-hash (fx>= (fx- now-ns last-hash-ns) 150000000))
-         (cur (take-file-snap-fast path prev now-s t do-hash))
-         (nh-ns (if do-hash now-ns last-hash-ns)))
+         (step (poll-file path prev do-hash))
+         (cur (dw/WatchStep-snap step))
+         (nh-ns (if (and do-hash (dw/WatchStep-settled step)) now-ns last-hash-ns)))
     (cond
-      ((snap-changed-p prev cur)
+      ((dw/WatchStep-changed step)
        (progn
          (print (str (snap-lag-us)))
          (vec 'ok cur peer-buf)))
@@ -1503,14 +1524,13 @@
               (pbuf1 (if (and (not (null probe)) (fx> (len probe) 0))
                        (cat peer-buf probe)
                        peer-buf))
-              (wait-ms (if (and (FileSnap-present prev) (fx>= (FileSnap-mtime prev) (fx- now-s 1))) 1 2)))
+              (wait-ms (if (and (dw/FileSnap-present prev) (fx>= (dw/FileSnap-mtime prev) (fx- now-s 1))) 1 2)))
          (if dead
            (progn (print "disconnected") (vec 'stop prev pbuf1))
            (recv-match
              ((BStdinEof) (vec 'stop prev pbuf1))
              ((:after wait-ms)
-              (bridge-watch-loop path (if (FileSnap-present cur) prev cur)
-                                 managed-peer pbuf1 retry end-ns nh-ns)))))))))
+              (bridge-watch-loop path cur managed-peer pbuf1 retry end-ns nh-ns)))))))))
 
 ;; Complete reading a 16-byte host challenge nonce by consuming peer-buf first, then reading any remainder.
 (def- bridge-read-challenge ((peer i64) (peer-buf str)) -> (? str) !io
@@ -1523,8 +1543,8 @@
        (let ((rest (tcp-read-exact peer (fx- want blen) 500)))
          (if (null rest) nil (cat peer-buf rest)))))))
 
-;; Main bridge command loop owning listener, peer socket, buffered peer challenge bytes, and watched FileSnap.
-(def- bridge-loop ((lfd i64) (source str) (snap FileSnap) (peer i64)
+;; Main bridge command loop owning listener, peer socket, buffered peer challenge bytes, and watched file snapshot.
+(def- bridge-loop ((lfd i64) (source str) (snap dw/FileSnap) (peer i64)
                    (managed bool) (peer-buf str)) -> i64 (!io !fs !fs-ro !actors !try)
   (recv-match
     ((BStdinEof)
@@ -1610,7 +1630,7 @@
       (let* ((lfd (car lp))
              (bport (cdr lp))
              (secret (sys-random-bytes (ds/RELOAD-KEY-BYTES)))
-             (snap (take-file-snap source)))
+             (snap (first-snap source)))
         (spawn bridge-stdin-actor (list (stdin-buf-new) (self)))
         (print (str bport))
         (print (hex-encode secret))
@@ -1958,13 +1978,13 @@
            ((AcceptStop) 0)
            ((:after 10) (http-accept-actor lfd hp))))))))
 
-;; Actor reading stdin until 'Q' or EOF and signaling HttpQuit.
-(def- http-stdin-actor ((sb StdinBuf) (hp (pid HttpMsg))) -> i64 (!io !actors !try)
+;; Native main's loop reading stdin until 'Q' or EOF, then stopping the server; returns its exit code.
+(def- http-stdin-loop ((sb StdinBuf) (hp (pid HttpMsg))) -> i64 (!io !actors !try)
   (let* ((r0 (stdin-read-byte sb))
          (b0 (car r0)))
     (if (or (fx< b0 0) (fx= b0 81))
-      (progn (send hp (HttpQuit)) 0)
-      (http-stdin-actor (cdr r0) hp))))
+      (progn (send hp (HttpQuit)) (wait-server-exit))
+      (http-stdin-loop (cdr r0) hp))))
 
 ;; DevTools HTTP server event loop.
 (def- devtools-http-loop ((lfd i64) (apid (pid AcceptCtrl)) (html-path str) (json-path str))
@@ -1978,18 +1998,23 @@
      (handle-devtools-client cfd html-path json-path)
      (devtools-http-loop lfd apid html-path json-path))))
 
+;; Server actor of devtools-http on listener lfd: start the accept actor, print LISTEN and serve.
+(def- devtools-http-actor ((lfd i64) (bport i64) (html-path str) (json-path str) (main-pid (pid StdinAck))) -> i64
+    (!io !fs !fs-ro !actors !try)
+  (report-server-exit main-pid lfd nil
+    (xa-try
+      (lambda () -> i64
+        (let ((apid (spawn http-accept-actor (list lfd (self)))))
+          (print (cat "LISTEN " (str bport)))
+          (devtools-http-loop lfd apid html-path json-path))))))
+
 ;; Entry point for `devtools-http PORT HTML_FILE JSON_FILE`.
-(def- devtools-http-main ((port i64) (html-path str) (json-path str)) -> i64 (!io !fs !fs-ro !actors !try)
+(def- devtools-http-main ((port i64) (html-path str) (json-path str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((lp (net/acr-tcp-listen-opt port)))
     (if (null lp)
       (progn (print-err "mobile dev: devtools-http bind loopback failed") 1)
-      (let* ((lfd (car lp))
-             (bport (cdr lp))
-             (hp (self))
-             (apid (spawn http-accept-actor (list lfd hp))))
-        (spawn http-stdin-actor (list (stdin-buf-new) hp))
-        (print (cat "LISTEN " (str bport)))
-        (devtools-http-loop lfd apid html-path json-path)))))
+      (http-stdin-loop (stdin-buf-new)
+                       (spawn devtools-http-actor (list (car lp) (cdr lp) html-path json-path (self)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 8. CLI Dispatcher & Release Guard

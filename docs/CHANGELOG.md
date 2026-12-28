@@ -66,6 +66,15 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   `-Os` builds that stopped with `post-inline AIR verify failed`. Calls to `(attrs avx2-fma)` and `(attrs avx512)` leaves are
   checked for a CPU guard before inlining. New tests compare every lane at `-O1`, `-O2` and `-Os`, and check that an unguarded
   call is refused at each level even when the leaf uses only 128-bit operations.
+- The Touch dev push hub no longer misses or repeats saves:
+  - It read stdin inside an actor, which blocked a scheduler thread and could leave the file watcher parked until the next
+    command, so an edit was never pushed. With one ACR worker no save arrived at all, and `devtools-http` never answered.
+    Both servers now read stdin on the native main thread.
+  - A save made while the daemon first compiled the app, before its hub was watching, was never pushed. The hub now
+    watches from the source that was compiled.
+  - A save that landed between the watcher's stat and its read could be reported twice.
+  - Fatal server errors close the listener and remove a generated key without signalling a process or writing stdin.
+    Main returns 1 at its next mailbox check; a blocked stdin read still needs EOF or a complete command.
 - The Touch clean AOT benchmark uses a shared Pure Alien UIKit entry point for both iOS backends and adds a host-only
   Linux C11 link and first-frame parity self-check. The Swift and Kotlin compiler comparators remain unchanged.
 - **Fast expansion of user macros inside binding forms:** A user macro inside `if-some`, `when-some`, `if-match`,

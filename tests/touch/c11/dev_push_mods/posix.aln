@@ -4,7 +4,7 @@
 (module dev_push_mods.posix
   (import touch_ffi_core :as fc)
   (export starts-with? contains? p-dial p-ign-sigpipe p-sleep-ms p-random p-poll-in p-read p-write p-wait-exit
-         p-kill-term p-file-mode p-set-mtime tcheck put-hdr wr-all wr-str rd-all rd-line parse-int-at
+         p-kill-term p-running p-file-mode p-set-mtime tcheck put-hdr wr-all wr-str rd-all rd-line parse-int-at
          parse-listen parse-ok-sent spawn-proc close-proc stop-proc write-native read-key fill-buf-loop)
 
   ;; Libc, POSIX and core FFI declarations this module calls.
@@ -110,6 +110,14 @@
         (if (fx= rc -2) (progn (c-kill pid 9) (reap-until pid st (p-ns-now) 2000 10 200) nil) nil)
         (fc/c-free st)
         (if (fx= rc -2) -1 rc))))
+
+  ;; Probe liveness without signalling the child; an unexpected exit is reaped and makes the check fail.
+  (def p-running ((pid i64)) -> bool !ffi
+    (if (fx<= pid 0)
+      nil
+      (let* ((st (fc/c-calloc 1 4)) (r (c-waitpid pid st 1)))
+        (fc/c-free st)
+        (fx= r 0))))
 
   (def p-kill-term ((pid i64)) -> i64 !ffi (if (fx> pid 0) (c-kill pid 15) 0))
 

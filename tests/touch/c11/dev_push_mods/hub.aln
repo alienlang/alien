@@ -36,6 +36,157 @@
           (print (cat "  wake_direct_us=" (str wd) " wake_atomic_us=" (str wa))))
         0)))
 
+  ;; Lowercase hex of a byte string, last byte first onto acc.
+  (def- hex-loop ((bs str) (i i64) (acc (list str))) -> str
+    (if (fx< i 0)
+      (bytes-concat acc)
+      (let ((d "0123456789abcdef") (v (byte bs i)))
+        (hex-loop bs (fx- i 1) (cons (bytes-byte (byte d (fxshr v 4))) (cons (bytes-byte (byte d (fxand v 15))) acc))))))
+
+  ;; Lowercase hex of a byte string.
+  (def- hex-lower ((bs str)) -> str (hex-loop bs (fx- (len bs) 1) nil))
+
+  ;; Busy-wait until the monotonic clock reads dl.
+  (def- spin-until ((dl i64)) -> i64 !ffi
+    (if (>= (p-ns-now) dl) 0 (spin-until dl)))
+
+  ;; Count the lines that arrive on ofd until it stays quiet for 5 ms.
+  (def- count-lines ((ofd i64) (n i64)) -> i64 (!io !ffi)
+    (cond
+      ((fx<= (p-poll-in ofd 5) 0) n)
+      ((car (rd-line ofd 100)) (count-lines ofd (fx+ n 1)))
+      (t n)))
+
+  ;; dir/name with enough "./" steps in between to add left bytes, give or take one. The longer walk widens the gap
+  ;; between two lookups.
+  (def- long-path ((dir str) (tail (list str)) (left i64)) -> str
+    (if (< left 2) (bytes-concat (cons dir (cons "/" tail))) (long-path dir (cons "./" tail) (- left 2))))
+
+  ;; Save tgt n times by rename, each at another point of the watcher's cycle, and count the saves that do not give
+  ;; exactly one W line.
+  (def- miscounted-saves ((ofd i64) (dir str) (tgt str) (i i64) (n i64) (bad i64)) -> i64 (!io !fs-rw !ffi)
+    (if (or (fx>= i n) (fx>= bad 3))
+      bad
+      (let ((tmp (cat dir "/once.tmp")))
+        (write-file tmp (cat "save " (str (+ 1000000 (* i i))) (if (= (mod i 2) 0) "\n" "\n\n")))
+        (spin-until (+ (p-ns-now) (* 1000 (mod (* i 37) 1000))))
+        (let* ((rn (p-rename tmp tgt))
+               (l (rd-line ofd 1000))
+               (ok (and (fx= rn 0) (car l) (starts-with? (cdr l) "W ")))
+               (extra (if ok (count-lines ofd 0) 0)))
+          (miscounted-saves ofd dir tgt (fx+ i 1) n (if (and ok (= extra 0)) bad (fx+ bad 1)))))))
+
+  ;; A save that lands between the watcher's stat and its read must still give one W line, not two. A second one makes
+  ;; the dev daemon log a noop under the next edit's seq.
+  (def- save-once-checks ((tool str) (dir str)) -> i64 (!io !fs-ro !fs-rw !ffi)
+    (let* ((tgt (cat dir "/once.aln"))
+           (_ (write-file tgt "v0\n"))
+           (steps (- 4000 (len tgt)))
+           (p4k (long-path dir (list "once.aln") steps))
+           (watch (if (>= (p-file-mode p4k) 0) p4k (long-path dir (list "once.aln") (- steps 3000))))
+           (h (spawn-proc (list tool "push-hub" "0" "--watch" watch "--key-out" (cat dir "/once.key"))))
+           (ln (if (> (fc/rd-i32 h 0) 0) (rd-line (fc/rd-i32 h 8) 3000) (cons nil "")))
+           (bad (if (car ln) (miscounted-saves (fc/rd-i32 h 8) dir tgt 0 300 0) -1)))
+      (if (not (tcheck (= bad 0) "300 atomic saves give one W line each"))
+        (print-err (cat "  miscounted saves=" (str bad))) nil)
+      (stop-proc h)
+      0))
+
+  ;; Start a hub that watches tgt from the digest of the content its caller compiled; its LISTEN line must come first.
+  (def- spawn-seeded ((tool str) (tgt str) (dir str) (digest str)) -> int (!io !ffi)
+    (let* ((h (spawn-proc (list tool "push-hub" "0" "--watch" tgt "--watch-digest" digest "--key-out" (cat dir "/seed.key"))))
+           (ln (if (> (fc/rd-i32 h 0) 0) (rd-line (fc/rd-i32 h 8) 3000) (cons nil ""))))
+      (tcheck (and (car ln) (> (parse-listen (cdr ln)) 0)) "a hub with a compiled-source digest starts")
+      h))
+
+  ;; A save made after the caller read and compiled the file, but before the hub was up, must still give one W line.
+  (def- seeded-watch-checks ((tool str) (dir str)) -> i64 (!io !fs-rw !ffi)
+    (let* ((tgt (cat dir "/seeded.aln")) (dg (hex-lower (sha256 "compiled\n")))
+           (_ (write-file tgt "saved before LISTEN\n"))
+           (h1 (spawn-seeded tool tgt dir dg))
+           (l1 (rd-line (fc/rd-i32 h1 8) 1000))
+           (extra (count-lines (fc/rd-i32 h1 8) 0)))
+      (tcheck (and (car l1) (starts-with? (cdr l1) "W ") (= extra 0))
+              "a save between the first compile and LISTEN gives one W line")
+      (stop-proc h1)
+      (write-file tgt "compiled\n")
+      (let* ((h2 (spawn-seeded tool tgt dir dg))
+             (quiet (fx= (p-poll-in (fc/rd-i32 h2 8) 200) 0))
+             (_2 (write-file tgt "saved later\n"))
+             (l2 (rd-line (fc/rd-i32 h2 8) 1000)))
+        (tcheck (and quiet (car l2) (starts-with? (cdr l2) "W ")) "the compiled content itself is no news, the next save is")
+        (stop-proc h2))
+      (let* ((h3 (spawn-proc (list tool "push-hub" "0" "--watch" tgt "--watch-digest" "zz" "--key-out" (cat dir "/seed.key")))))
+        (tcheck (= (p-wait-exit (fc/rd-i32 h3 0) 2000) 2) "a --watch-digest that is no SHA-256 is refused")
+        (close-proc h3))
+      0))
+
+  ;; Dial port three times, so that a hub at its actor limit fails in its own loop.
+  (def- dial-three ((port i64)) -> i64 !ffi
+    (let ((a (p-dial port)) (b (p-dial port)) (c (p-dial port)))
+      (if (>= a 0) (p-close a) nil) (if (>= b 0) (p-close b) nil) (if (>= c 0) (p-close c) nil)
+      0))
+
+  ;; Wait at most one second for fatal cleanup, without closing stdin or signalling the server.
+  (def- wait-fatal-cleanup ((port i64) (keyp str) (tries i64)) -> bool (!fs-ro !ffi)
+    (let* ((fd (if (> port 0) (p-dial port) -1))
+           (clean (and (< fd 0) (or (equal keyp "") (null (sys-stat keyp))))))
+      (if (>= fd 0) (p-close fd) nil)
+      (cond
+        (clean t)
+        ((fx<= tries 0) nil)
+        (t (p-sleep-ms 10) (wait-fatal-cleanup port keyp (fx- tries 1))))))
+
+  ;; Exhaust the actor limit, optionally after LISTEN and a partial body. The server cleans up while stdin is open,
+  ;; leaves native main alive, then returns 1 on EOF or a complete command. The test supervisor must survive too.
+  (def- fatal-exit-case ((live str) (args (list str)) (dial bool) (keyp str) (input str) (finish str) (what str)) -> i64
+      (!io !fs-ro !ffi)
+    (let* ((h (spawn-proc (append (list "/usr/bin/env" (cat "ALIEN_ACR_MAX_LIVE=" live)) args)))
+           (ln (if dial (rd-line (fc/rd-i32 h 8) 3000) (cons nil "")))
+           (port (if (car ln) (parse-listen (cdr ln)) 0))
+           (created (or (not dial) (equal keyp "") (fx= (p-file-mode keyp) 384)))
+           (_ (if (> (len input) 0) (wr-str (fc/rd-i32 h 4) input) nil))
+           (_2 (if (> port 0) (dial-three port) 0))
+           (clean (wait-fatal-cleanup port keyp 100))
+           (_3 (p-sleep-ms 50))
+           (alive (p-running (fc/rd-i32 h 0)))
+           (ended (if (equal finish "")
+                    (progn (p-close (fc/rd-i32 h 4)) (fc/wr-i32! h 4 -1) t)
+                    (wr-str (fc/rd-i32 h 4) finish)))
+           (rc (p-wait-exit (fc/rd-i32 h 0) 1000))
+           (clean-at-exit (or (equal keyp "") (null (sys-stat keyp)))))
+      (if (not (tcheck (and created clean clean-at-exit alive ended (= rc 1) (or (not dial) (> port 0))) what))
+        (print-err (cat "  rc=" (str rc) " port=" (str port) " clean=" (str clean) " alive=" (str alive))) nil)
+      (close-proc h)
+      0))
+
+  ;; Fatal errors close the listener and remove only a generated key, then main exits 1 when stdin can progress.
+  (def- fatal-exit-checks ((tool str) (dir str) (busy-port i64)) -> i64 (!io !fs-ro !fs-rw !ffi)
+    (let* ((keyp (cat dir "/fatal.key"))
+           (hub (list tool "push-hub" "0" "--key-out" keyp))
+           (page (cat dir "/fatal.html"))
+           (saved (cat dir "/fatal-provisioned.key"))
+           (key "0123456789abcdef0123456789abcdef")
+           (b (spawn-proc (list tool "push-hub" (str busy-port) "--key-out" keyp))))
+      (write-file page "ok")
+      (tcheck (= (p-wait-exit (fc/rd-i32 b 0) 1000) 1) "a hub on a port in use exits 1 while its stdin is open")
+      (close-proc b)
+      (fatal-exit-case "1" hub nil keyp "" "" "a pre-LISTEN fatal error cleans its key and exits 1 on stdin EOF")
+      (fatal-exit-case "2" hub t keyp "" "" "a serving fatal error closes its port and removes its key before stdin EOF")
+      (fatal-exit-case "2" hub t keyp "" "P 5 0 0\n" "a serving fatal error returns 1 on the next complete command")
+      (fatal-exit-case "2" hub t keyp "P 1 5 100\nabc" ""
+                       "a partial body cannot prevent fatal cleanup or exit 1 on stdin EOF")
+      (fatal-exit-case "1" (list tool "devtools-http" "0" page page) nil "" "" ""
+                       "a devtools-http fatal error exits 1 on stdin EOF without signalling main")
+      (fatal-exit-case "1" (list tool "devtools-http" "0" page page) nil "" "" "Q"
+                       "a devtools-http fatal error returns 1 on the next quit command")
+      (write-file saved key)
+      (p-chmod saved 384)
+      (fatal-exit-case "2" (list tool "push-hub" "0" "--key" saved) t "" "" ""
+                       "a fatal hub using a provisioned key closes its port and exits 1 on EOF")
+      (tcheck (equal (read-file saved) key) "fatal cleanup never removes or changes a provisioned key")
+      0))
+
   ;; Hub 2-client broadcast checks (initial image, FULL, raw AMDV DELTA, DIAG, eviction, PING).
   (def- broadcast-checks ((h int) (port i64) (key int) (c1 int) (c2 int) (img0 int) (zsid int)) -> i64 (!io !ffi)
     (let* ((p1 (fc/xalloc 512)) (p2 (fc/xalloc 128)) (p4 (fc/xalloc 64))
@@ -265,6 +416,9 @@
           (tcheck (and (read-key keyp key) (= (p-file-mode keyp) 384))
                   "--key-out writes a 32-byte 0600 key")
           (watch-checks h dir)
+          (save-once-checks tool dir)
+          (seeded-watch-checks tool dir)
+          (fatal-exit-checks tool dir port)
           (fill-buf-loop img0 0 64 21)
           (let ((sr (hub-cmd h "S 0 64\n" img0 64 0 0)))
             (tcheck (and (car sr) (= (cdr sr) 0)) "S stores the initial image without a broadcast"))

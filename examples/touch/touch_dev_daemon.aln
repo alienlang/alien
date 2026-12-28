@@ -169,20 +169,20 @@
       (t (list "--key" key)))))
 
 ;; Start the hub, seed its catch-up image and serve edits; any hub exit before the ready line or
-;; the seed ack is a startup failure.
-(def- run-hub ((tool str) (port str) (keys (list str)) (app-path str) (sess0 ic/IncSession) (ambc0 str)
+;; the seed ack is a startup failure. The hub watches from the source that was compiled (digest), and an event that
+;; it sends before the seed ack is served first, so a save made since that compile is never lost.
+(def- run-hub ((tool str) (port str) (keys (list str)) (app-path str) (digest str) (sess0 ic/IncSession) (ambc0 str)
                (cold-us i64) (once bool) (prefer-delta bool) (replay bool)) -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((proc (proc-spawn (append (list tool "push-hub" port "--watch" app-path) keys)))
+  (let* ((proc (proc-spawn (append (list tool "push-hub" port "--watch" app-path "--watch-digest" digest) keys)))
          (ready (proc-read-line proc))
-         (seeded (and (stringp ready) (s/starts-with ready "LISTEN ")
-                      (not (null (car (send-initial-image proc ambc0)))))))
-    (if (not seeded)
+         (seed (if (and (stringp ready) (s/starts-with ready "LISTEN ")) (send-initial-image proc ambc0) (cons nil nil))))
+    (if (null (car seed))
       (progn (print-err "push-hub failed to start") (xa-try (lambda () (proc-write proc "Q\n"))) (proc-wait proc) 1)
       (progn
         (print (cat "[dev] ready " ready " cold_us=" (str cold-us)
                     " ambc_bytes=" (str (len ambc0)) " app=" app-path
                     (if replay " replay=on" "") " " (sub (car keys) 2 (len (car keys))) "=" (cadr keys)))
-        (let ((rc (daemon-loop proc app-path sess0 1 once prefer-delta replay nil)))
+        (let ((rc (daemon-loop proc app-path sess0 1 once prefer-delta replay (cdr seed))))
           ;; The hub may already be gone (EOF): a failed Q write must not turn a clean stop into a crash.
           (xa-try (lambda () (proc-write proc "Q\n")))
           (proc-wait proc)
@@ -232,4 +232,4 @@
                        0))
                     ((equal tool "")
                      (progn (print-err "touch_dev_daemon: missing --tool path") 2))
-                    (t (run-hub tool port keys app-path sess0 ambc0 cold-us once prefer-delta replay)))))))))))))
+                    (t (run-hub tool port keys app-path (s/bytes-to-hex (sha256 src0)) sess0 ambc0 cold-us once prefer-delta replay)))))))))))))

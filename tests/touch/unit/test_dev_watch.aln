@@ -1,0 +1,105 @@
+#!/usr/bin/env alien-run
+;;; tests/touch/unit/test_dev_watch.aln -- Saves placed at fixed points between a watcher's stat and its read.
+;;; Run with --lib-dir lib --lib-dir examples/touch and a scratch directory as the argument.
+
+(import str :as s)
+(import touch_dev_watch :as dw)
+
+;; Fail at the first unexpected result.
+(def- require ((ok bool) (label str)) -> nil
+  (if ok nil (error (cat "[FAIL] " label))))
+
+;; The version of size n <= 64. Its size alone identifies it, so a digest can be checked against the size next to it.
+(def- body-of-size ((n i64)) -> str
+  (sub "0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz" 0 n))
+
+;; Read a small decimal state file.
+(def- num ((dir str) (name str)) -> i64 !fs-ro (int (read-file (cat dir "/" name))))
+
+;; Store a small decimal state file.
+(def- num! ((dir str) (name str) (v i64)) -> nil !fs (progn (write-file (cat dir "/" name) (str v)) nil))
+
+;; Save the next version by rename, as editors do.
+(def- save ((dir str)) -> nil (!fs !fs-ro)
+  (let ((n (fx+ (num dir "size") 1)) (tmp (cat dir "/tmp")))
+    (write-file tmp (body-of-size n))
+    (sys-rename tmp (cat dir "/f"))
+    (num! dir "size" n)))
+
+;; Save once more if the test still has saves planned at this point.
+(def- save-if-planned ((dir str) (point str)) -> nil (!fs !fs-ro)
+  (let ((n (num dir point)))
+    (if (fx> n 0) (progn (num! dir point (fx- n 1)) (save dir)) nil)))
+
+;; One poll. Planned "in-read" saves land after the content was read, which is what a slow read lets happen, and planned
+;; "in-stat" saves land after a stat.
+(def- poll ((dir str) (prev dw/FileSnap)) -> dw/WatchStep (!io !fs !fs-ro)
+  (dw/watch-step (cat dir "/f") prev (sys-wall-seconds) nil
+    (lambda ((p str)) -> (? (list i64))
+      (let ((st (sys-stat p))) (save-if-planned dir "in-stat") st))
+    (lambda ((p str)) -> (? str)
+      (let ((body (read-file p))) (save-if-planned dir "in-read") body))))
+
+;; A snapshot must pair a digest with the size of the very content it was made from.
+(def- matched-p ((snap dw/FileSnap)) -> bool
+  (equal (dw/FileSnap-digest snap) (sha256 (body-of-size (dw/FileSnap-size snap)))))
+
+;; Poll n times and count the notices, checking each snapshot. Returns the count and the last snapshot.
+(def- polls ((dir str) (prev dw/FileSnap) (n i64) (notices i64)) -> (pair i64 dw/FileSnap) (!io !fs !fs-ro)
+  (if (fx<= n 0)
+    (cons notices prev)
+    (let* ((r (poll dir prev)) (snap (dw/WatchStep-snap r)))
+      (require (matched-p snap) "a snapshot pairs content with the stat of another save")
+      (polls dir snap (fx- n 1) (if (dw/WatchStep-changed r) (fx+ notices 1) notices)))))
+
+;; Saves race every one of the 4 tries of a poll: it must keep the old snapshot and ask to be repeated.
+(def- check-raced-reads ((dir str) (s0 dw/FileSnap)) -> dw/FileSnap (!io !fs !fs-ro)
+  (num! dir "in-read" 9)
+  (let* ((r1 (poll dir s0)) (r2 (poll dir (dw/WatchStep-snap r1))))
+    (require (and (not (dw/WatchStep-changed r1)) (not (dw/WatchStep-settled r1)) (equal (dw/WatchStep-snap r1) s0))
+             "4 raced reads give no notice and keep the baseline")
+    (require (and (not (dw/WatchStep-changed r2)) (equal (dw/WatchStep-snap r2) s0)) "8 raced reads still give none")
+    (let ((r (polls dir s0 5 0)))
+      (require (fx= (num dir "in-read") 0) "all planned saves were made")
+      (require (fx= (car r) 1) "the burst gives one notice once a read settles")
+      (require (fx= (dw/FileSnap-size (cdr r)) (num dir "size")) "that notice is for the last save")
+      (cdr r))))
+
+;; One save right after a stat or right after a read gives one notice.
+(def- check-one-save ((dir str) (s0 dw/FileSnap) (point str)) -> dw/FileSnap (!io !fs !fs-ro)
+  (num! dir point 1)
+  (let ((r (polls dir s0 5 0)))
+    (require (fx= (car r) 1) (cat "one save " point " gives one notice"))
+    (cdr r)))
+
+;; The watcher starts from the digest of compiled content: only other content is news, however the first read goes.
+(def- check-seed ((dir str)) -> nil (!io !fs !fs-ro)
+  (let* ((seed (dw/seed-snap (s/bytes-to-hex (sha256 (body-of-size (num dir "size")))))))
+    (if (null seed) (error "[FAIL] a hex SHA-256 is a seed")
+      (let ((same (poll dir seed)))
+        (require (and (not (dw/WatchStep-changed same)) (dw/WatchStep-settled same) (matched-p (dw/WatchStep-snap same)))
+                 "compiled content on disk is no news, and its stat is adopted")
+        (save dir)
+        (let ((r (polls dir seed 1 0)))
+          (require (fx= (car r) 1) "a save made since the compile is news on the first poll")
+          (require (fx= (car (polls dir (cdr r) 5 0)) 0) "and only once"))
+        (num! dir "in-read" 4)
+        (let ((raced (poll dir seed)))
+          (require (and (not (dw/WatchStep-changed raced)) (equal (dw/WatchStep-snap raced) seed)) "a raced first poll keeps the seed")
+          (require (fx= (car (polls dir seed 5 0)) 1) "and the next one reports the save")))))
+  (require (and (null (dw/seed-snap "")) (null (dw/seed-snap "abcd")) (null (dw/seed-snap (cat "zz" (sub (s/bytes-to-hex (sha256 "")) 2 64)))))
+           "anything else is no seed"))
+
+;; Run every case in the scratch directory named by the first argument.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro)
+  (let ((dir (cadr (sys-argv))))
+    (num! dir "size" 10) (num! dir "in-stat" 0) (num! dir "in-read" 0)
+    (save dir)
+    (let* ((first (poll dir (dw/absent-snap)))
+           (s1 (check-raced-reads dir (dw/WatchStep-snap first)))
+           (s2 (check-one-save dir s1 "in-stat"))
+           (s3 (check-one-save dir s2 "in-read")))
+      (require (fx= (car (polls dir s3 5 0)) 0) "no save, no notice")
+      (check-seed dir)
+      (print "PASS_DEV_WATCH")
+      0)))

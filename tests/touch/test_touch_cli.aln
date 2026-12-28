@@ -88,6 +88,15 @@
             (result "Web am_web_dev_client.mjs AMDV v2: keyed handshake, tagged deltas, reconnect replay, rogue listener refused"
                     r (and (= (at r 0) 0) (equal (at r 1) "PASS_WEB_AMDV2\n")))))))))
 
+;; File snapshots of the dev watchers, with saves placed between a stat and the read that follows it.
+(def- dev-watch-check ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((wdir (cat dir "/dev-watch"))
+         (_m (sh/mkdir-p wdir))
+         (r (sh/exec-cmd (list "./build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "examples/touch"
+                               "tests/touch/unit/test_dev_watch.aln" wdir) "")))
+    (result "file snapshots: raced reads keep the baseline and one save gives one notice"
+            r (and (= (at r 0) 0) (equal (at r 1) "PASS_DEV_WATCH\n")))))
+
 ;; Build the Pure-Alien ACR reference peer independently of the CLI's managed-host launch, then run the
 ;; late external peer, verbose --host-bin host, push-hub and daemon checks against it.
 (def- external-reload ((cli str) (app str) (dir str) (ambc str) (cc str) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
@@ -119,6 +128,7 @@
              (a (a11y-lint-checks cli app out))
              (j (if (null cc) (android-push-client-check out nil timeout "" nil) 0))
              (w (web-diag-hud-check))
+             (dw (dev-watch-check out))
              (vh (if (= b 0) (dev-host-vm-checks out (cat product "/reference.ambc")) 1))
              (ne (native-eject-fs-checks out timeout))
              (photos (sh/with-temp-dir "alienpic" (lambda ((dir str)) (alienpic-checks dir timeout))))
@@ -128,7 +138,7 @@
                      (if (= b 0) (external-reload cli app out (cat product "/reference.ambc") cc timeout) 1)
                      (multitarget-fanout cli app out timeout)
                      (smoke cli (cat out "/smoke"))))))
-        (if (= (+ b c wa dbr ao ipd ios k a j w vh ne photos d) 0) 0 1)))))
+        (if (= (+ b c wa dbr ao ipd ios k a j w dw vh ne photos d) 0) 0 1)))))
 
 ;; Accept an optional caller-owned scratch directory and bound live subprocesses.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)

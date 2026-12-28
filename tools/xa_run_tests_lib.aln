@@ -1720,6 +1720,7 @@
     (list
       "tests/touch/cli_mods/reload.aln"
       "tests/touch/cli_mods/push_hub.aln"
+      "tests/touch/unit/test_dev_watch.aln"
       "tests/touch/cli_mods/android_push.aln"
       "tests/touch/cli_mods/web_fanout.aln"
       "tests/touch/cli_mods/cli_checks.aln"
