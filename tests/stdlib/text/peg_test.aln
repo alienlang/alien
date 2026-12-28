@@ -1153,7 +1153,7 @@
 (def- vm-literal-digest () -> i64
   (tail-digests
     "S <- (<a: 'abcdef'> / <b: 'abcdefg'> / <c: 'abcdefgh'> / <d: 'ab\\x00'> / <e: '\\xc3\\xa9\\xff'> / <f: 'ab'> / <g: .>)*\n"
-    (cat "abcdefabcdefghabab" (rep-str "abcdefg" 3) "ab\0é")
+    (cat "abcdefabcdefghabab" (rep-str "abcdefg" 3) (cat "ab0" (bytes-byte 195) (bytes-byte 169)))
     (list "" "a" "ab" "abc" "abcde" "abcdef" "abcdefg" "abcdefgh" "ab\0" "\0ab") 13))
 
 ;; Rebuilds a grammar with a supplied byte-set vector and no FastPlan, exercising the public constructor and canonical VM.
