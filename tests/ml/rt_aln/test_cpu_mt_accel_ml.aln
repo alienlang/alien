@@ -1,0 +1,991 @@
+;;; Standalone compiled test for cpu.mt_accel_ml: link with --lib-dir lib --lib-dir ext/ml/rt_aln
+;;; and --link-lib dl --link-lib pthread --link-lib m, then run the binary.
+;;;
+;;; Every kernel is compared bit for bit with a single-threaded counterpart at widths 1, 3 and 8. FP8 and W8A8 are
+;;; also checked against the slow reference verbs, and the other kernels against plain models written here. The softmax
+;;; model is the portable CPU_SOFTMAX_FWD of the C runtime, step for step. Chunk counts are checked too, so a kernel
+;;; that silently ran on one thread fails. Overlapping outputs, CUDA tensors, empty tensors, infinite and NaN attention
+;;; inputs and faulting workers have their own groups. Timings are printed, not asserted.
+(import cpu.rt_iface :as rt)
+(import cpu.thread_pool :as tp)
+(import cpu.simd_kernels :as sk)
+(import cpu.fast_lowbit_gemm :as flg)
+(import cpu.fp8 :as fp8)
+(import cpu.quant_extra :as qx)
+(import cpu.mt_accel_ml :as mt)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+(extern-c c-exp "exp" ((x f64)) -> f64)
+(extern-c c-expf "expf" ((x f32)) -> f32)
+
+;; ---- Helpers ----
+
+;; Report the exact comparison that failed.
+(def- check-eq ((label str) (want any) (got any)) -> i64
+  (if (equal want got) 0
+    (error (cat label ": expected " (format-sexp want) ", got " (format-sexp got)))))
+
+;; Reduce a runtime result to comparable data: the value, or the error code.
+(def- outcome ((r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (list 'ok (cdr r)) (list 'err (rt/rterr-code (cdr r)))))
+
+;; Extract the value from a successful runtime call.
+(def- ok ((label str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat label ": " (rt/rterr-code (cdr r)) " " (rt/rterr-msg (cdr r))))))
+
+;; Find the first f32 whose bits differ, except where both sides are NaN. Returns n if there is none.
+(def- first-diff ((a i64) (b i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) n
+    (let ((x (ffi-read-f32 a (fx* i 4))) (y (ffi-read-f32 b (fx* i 4))))
+      (if (or (fx= (ffi-read-u32 a (fx* i 4)) (ffi-read-u32 b (fx* i 4))) (and (not (f64= x x)) (not (f64= y y))))
+        (first-diff a b (fx+ i 1) n)
+        i))))
+
+;; Require n identical f32 values.
+(def- check-f32 ((label str) (want i64) (got i64) (n i64)) -> i64 !ffi
+  (if (or (fx<= n 0) (fx= (c-memcmp want got (fx* n 4)) 0)) 0
+    (let ((i (first-diff want got 0 n)))
+      (if (fx= i n) 0
+        (error (cat label " element " (str i) ": expected " (str (ffi-read-f32 want (fx* i 4)))
+                    ", got " (str (ffi-read-f32 got (fx* i 4)))))))))
+
+;; Require |got - want| < tol * (1 + |want|) for n f32 values.
+(def- check-near ((label str) (want i64) (got i64) (tol f64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let* ((w (ffi-read-f32 want (fx* i 4))) (d (f64- (ffi-read-f32 got (fx* i 4)) w))
+           (lim (f64* tol (f64+ 1.0 (if (f64< w 0.0) (f64- 0.0 w) w)))))
+      (if (and (f64< d lim) (f64> d (f64- 0.0 lim))) (check-near label want got tol (fx+ i 1) n)
+        (error (cat label " element " (str i) ": expected about " (str w) ", off by " (str d)))))))
+
+;; Next state of a 31-bit linear congruential generator.
+(def- lcg ((s i64)) -> i64 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+;; Fill n f32 with full-mantissa values in [-4, 4).
+(def- put-rand-f32 ((p i64) (i i64) (n i64) (s i64)) -> i64 !ffi
+  (if (fx>= i n) p
+    (progn
+      (ffi-write-f32 p (fx* i 4) (f64/ (f64 (fx- s 1073741824)) 268435456.0))
+      (put-rand-f32 p (fx+ i 1) n (lcg s)))))
+
+;; Fill n f32 with positive scales in (0, 4), or with powers of two when dyadic.
+(def- put-scales ((p i64) (i i64) (n i64) (s i64) (dyadic bool)) -> i64 !ffi
+  (if (fx>= i n) p
+    (progn
+      (ffi-write-f32 p (fx* i 4)
+        (if dyadic (f64/ (f64 (fxshl 1 (fxand (fxshr s 9) 7))) 16.0) (f64/ (f64 (fx+ s 1)) 536870912.0)))
+      (put-scales p (fx+ i 1) n (lcg s) dyadic))))
+
+;; Fill n bytes: any value, or E4M3FN codes without NaN when finite.
+(def- put-bytes ((p i64) (i i64) (n i64) (s i64) (finite bool)) -> i64 !ffi
+  (if (fx>= i n) p
+    (let ((b (fxand (fxshr s 11) 255)))
+      (ffi-write-u8 p i (if (and finite (fx= (fxand b 127) 127)) (fx- b 1) b))
+      (put-bytes p (fx+ i 1) n (lcg s) finite))))
+
+;; Fresh random f32 buffer of n elements.
+(def- rand-f32 ((n i64) (seed i64)) -> i64 !ffi
+  (put-rand-f32 (c-malloc (fx+ 4 (fx* n 4))) 0 n (lcg seed)))
+
+;; Smaller of two i64 values.
+(def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+;; Run f on every tuple and add up its case counts.
+(def- each ((f any) (xs (list any)) (acc i64)) -> i64 (!actors !ffi !try !dyn)
+  (if (null xs) acc (each f (cdr xs) (fx+ acc (f (car xs))))))
+
+;; Allocate a host tensor.
+(def- alloc ((st rt/RtState) (dt i64) (shape (list i64))) -> rt/TensorSlot !ffi
+  (ok "alloc" (rt/rt-tensor-alloc! st dt shape nil)))
+
+;; Host pointer of a slot.
+(def- ptr ((x rt/TensorSlot)) -> i64 (rt/tensorslot-host-ptr x))
+;; Decimal handle of a slot.
+(def- handle ((x rt/TensorSlot)) -> str (str (rt/tensorslot-handle x)))
+
+;; Run a verb that must succeed and look up its result.
+(def- run ((reg rt/VerbRegistry) (st rt/RtState) (verb str) (args (list str))) -> rt/TensorSlot (!ffi !dyn)
+  (ok verb (rt/rt-tensor-get st (ok verb (rt/verb-dispatch reg st verb args)))))
+
+;; Live tensors in a runtime state.
+(def- live ((st rt/RtState)) -> i64 !ffi (ffi-read-i64-fx (rt/rtstate-raw st) 8))
+
+;; Every verb under test together with the single-threaded verbs it is compared with.
+(def- all-verbs ((pool tp/CpuPool)) -> rt/VerbRegistry (!actors !ffi !try !dyn)
+  (mt/register-mt-accel-ml-verbs-on!
+    (flg/register-fast-lowbit-gemm-verbs!
+      (qx/register-quant-extra-verbs! (fp8/register-fp8-verbs! (rt/verb-registry-new))))
+    pool))
+
+;; ---- FP8 GEMM ----
+
+;; One FP8 product: the raw kernel and the MT verb against the single-threaded kernel, and against the slow
+;; reference verb where that is exact (one scale and at most 1024 of depth). A guard word follows the output.
+(def- fp8-case ((pool tp/CpuPool) (reg rt/VerbRegistry) (m i64) (n i64) (k i64) (layout str) (ab bool) (bb bool) (finite bool))
+    -> i64 (!actors !ffi !try !dyn)
+  (let* ((st (rt/rt-state-new (tp/cpu-pool-threads pool))) (ta (fx= (byte layout 0) 84)) (tb (fx= (byte layout 1) 84))
+         (blocks (fx/ (fx+ k 127) 128)) (na (if ab blocks 0)) (nb (if bb blocks 0)) (mn (fx* m n))
+         (a (alloc st (rt/DT-U8) (if ta (list k m) (list m k)))) (b (alloc st (rt/DT-U8) (if tb (list n k) (list k n))))
+         (sa (alloc st (rt/DT-F32) (if ab (list m blocks) (list)))) (sb (alloc st (rt/DT-F32) (if bb (list n blocks) (list 1))))
+         (args (list (handle a) (handle b) (handle sa) (handle sb) (str m) (str n) (str k) layout))
+         (want (rand-f32 (fx+ mn 1) 7)) (got (rand-f32 (fx+ mn 1) 7))
+         (label (cat "fp8 " (format-sexp (list (tp/cpu-pool-threads pool) m n k layout ab bb finite)))))
+    (put-bytes (ptr a) 0 (fx* m k) 11 finite)
+    (put-bytes (ptr b) 0 (fx* k n) 13 finite)
+    (put-scales (ptr sa) 0 (rt/tensorslot-numel sa) 17 nil)
+    (put-scales (ptr sb) 0 (rt/tensorslot-numel sb) 19 nil)
+    (ok label (flg/fast-fp8-e4m3-gemm! st ta tb m n k (ptr a) (ptr b) (ptr sa) na (ptr sb) nb want))
+    (let ((chunks (ok label (mt/mt-fp8-gemm-f32 pool ta tb m n k (ptr a) (ptr b) (ptr sa) na (ptr sb) nb got))))
+      (check-f32 label want got (fx+ mn 1))
+      (if (or (fx= mn 0) (fx= k 0)) 0
+        (let ((out (run reg st "CPU_MT_FP8_GEMM" args)))
+          (check-eq (cat label " shape") (list m n) (rt/tensorslot-shape out))
+          (check-f32 (cat label " verb") want (ptr out) mn)
+          (if (or ab bb (fx> k 1024)) 0
+            (check-f32 (cat label " reference") (ptr (run reg st "FP8_GEMM_CPU" args)) got mn))))
+      (c-free want) (c-free got)
+      (rt/rt-state-destroy! st)
+      chunks)))
+
+;; All layouts and scale forms of one shape, and one product over all codes including NaN.
+(def- fp8-modes ((pool tp/CpuPool) (reg rt/VerbRegistry) (m i64) (n i64) (k i64)) -> i64 (!actors !ffi !try !dyn)
+  (progn
+    (each (lambda (layout)
+            (progn
+              (fp8-case pool reg m n k layout nil nil t) (fp8-case pool reg m n k layout t nil t)
+              (fp8-case pool reg m n k layout nil t t) (fp8-case pool reg m n k layout t t t)
+              4))
+          (list "NN" "NT" "TN" "TT") 0)
+    (fp8-case pool reg m n k "TN" nil nil nil)
+    17))
+
+;; Shapes (m n k) with empty, single, odd and prime sizes, fewer rows than threads, and depths past every slab edge.
+(def- shapes () -> (list any)
+  '((0 5 7) (5 0 7) (5 7 0) (1 1 1) (2 3 5) (13 17 19) (1 257 331) (3 257 131) (7 129 127) (29 131 67) (61 53 97)
+    (131 67 129) (257 31 37) (31 13 1031) (37 5 2053)))
+
+;; Parity over all shapes, then chunk counts, repeated dispatch and rejected arguments.
+(def- test-fp8 ((pools (list tp/CpuPool)) (acc i64)) -> i64 (!actors !ffi !try !dyn)
+  (if (null pools) acc
+    (let* ((pool (car pools)) (w (tp/cpu-pool-threads pool)) (reg (all-verbs pool))
+           (n (each (lambda (s) (fp8-modes pool reg (nth 0 s) (nth 1 s) (nth 2 s))) (shapes) 0)))
+      (check-eq "fp8 chunks, large" w (fp8-case pool reg 131 129 131 "TT" nil t t))
+      (check-eq "fp8 chunks, five rows" (imin w 2) (fp8-case pool reg 5 509 331 "NN" nil nil t))
+      (check-eq "fp8 chunks, tiny" 1 (fp8-case pool reg 13 5 7 "NN" nil nil t))
+      (each (lambda (_i) (fp8-case pool reg 67 61 131 "TN" t t t)) '(1 2 3 4 5 6 7 8 9 10 11 12) 0)
+      (check-eq "fp8 negative m" '(err "ERR_INVALID_ARG")
+        (outcome (mt/mt-fp8-gemm-f32 pool nil nil -1 2 2 0 0 0 0 0 0 0)))
+      (check-eq "fp8 negative blocks" '(err "ERR_INVALID_ARG")
+        (outcome (mt/mt-fp8-gemm-f32 pool nil nil 2 2 2 0 0 0 -1 0 0 0)))
+      (test-fp8 (cdr pools) (fx+ acc n)))))
+
+;; ---- W8A8 GEMM ----
+
+;; One W8A8 product: the raw kernel and the MT verb against the slow reference verb and the single-threaded kernel.
+(def- w8a8-case ((pool tp/CpuPool) (reg rt/VerbRegistry) (m i64) (n i64) (k i64)) -> i64 (!actors !ffi !try !dyn)
+  (let* ((st (rt/rt-state-new (tp/cpu-pool-threads pool))) (f32 (rt/DT-F32)) (mn (fx* m n))
+         (a (alloc st (rt/DT-U8) (list m k))) (w (alloc st (rt/DT-U8) (list n k)))
+         (sa (alloc st f32 (list m))) (sw (alloc st f32 (list n))) (y0 (alloc st f32 (list m n))) (y1 (alloc st f32 (list m n)))
+         (args (lambda (y) (list (handle a) (handle w) (handle sa) (handle sw) (handle y) (str m) (str n) (str k))))
+         (want (rand-f32 (fx+ mn 1) 23)) (got (rand-f32 (fx+ mn 1) 23))
+         (label (cat "w8a8 " (format-sexp (list (tp/cpu-pool-threads pool) m n k)))))
+    (put-bytes (ptr a) 0 (fx* m k) 29 nil)
+    (put-bytes (ptr w) 0 (fx* n k) 31 nil)
+    (put-scales (ptr sa) 0 m 37 nil)
+    (put-scales (ptr sw) 0 n 41 nil)
+    (ok label (flg/fast-w8a8-gemm! st m n k (ptr a) (ptr w) (ptr sa) (ptr sw) want))
+    (let ((chunks (ok label (mt/mt-w8a8-gemm-f32 pool m n k (ptr a) (ptr w) (ptr sa) (ptr sw) got))))
+      (check-f32 label want got (fx+ mn 1))
+      (if (or (fx= mn 0) (fx= k 0)) 0
+        (progn
+          (check-eq (cat label " reference status") 'ok (car (rt/verb-dispatch reg st "QUANT_W8A8_GEMM" (args y0))))
+          (check-eq (cat label " verb") '(ok 0) (outcome (rt/verb-dispatch reg st "CPU_MT_W8A8_GEMM" (args y1))))
+          (check-f32 (cat label " reference") (ptr y0) got mn)
+          (check-f32 (cat label " verb") (ptr y0) (ptr y1) mn)))
+      (c-free want) (c-free got)
+      (rt/rt-state-destroy! st)
+      chunks)))
+
+;; Parity over all shapes, then chunk counts and rejected arguments.
+(def- test-w8a8 ((pools (list tp/CpuPool)) (acc i64)) -> i64 (!actors !ffi !try !dyn)
+  (if (null pools) acc
+    (let* ((pool (car pools)) (w (tp/cpu-pool-threads pool)) (reg (all-verbs pool))
+           (n (each (lambda (s) (progn (w8a8-case pool reg (nth 0 s) (nth 1 s) (nth 2 s)) 1)) (shapes) 0)))
+      (check-eq "w8a8 chunks, large" w (w8a8-case pool reg 131 129 131))
+      (check-eq "w8a8 chunks, tiny" 1 (w8a8-case pool reg 13 5 7))
+      (each (lambda (_i) (w8a8-case pool reg 67 61 131)) '(1 2 3 4 5 6 7 8 9 10 11 12) 0)
+      (check-eq "w8a8 negative k" '(err "ERR_INVALID_ARG") (outcome (mt/mt-w8a8-gemm-f32 pool 2 2 -1 0 0 0 0 0)))
+      (test-w8a8 (cdr pools) (fx+ acc n)))))
+
+;; ---- RMSNorm and softmax ----
+
+;; Round to the nearest f32.
+(def- f32-of ((v f64)) -> f64 (f32-bits->f64 (f64->f32-bits v)))
+
+;; e^(v - top) as the C runtime rounds it: an f32 difference, 0 below -104, else expf.
+(def- soft-exp ((v f64) (top f64)) -> f64 !ffi
+  (let ((d (f32-of (f64- v top)))) (if (f64< d -104.0) 0.0 (c-expf d))))
+
+;; f64 sum of soft-exp over x[i..n).
+(def- soft-sum ((x i64) (top f64) (i i64) (n i64) (acc f64)) -> f64 !ffi
+  (if (fx>= i n) acc (soft-sum x top (fx+ i 1) n (f64+ acc (soft-exp (ffi-read-f32 x (fx* i 4)) top)))))
+
+;; Write soft-exp times the f32 reciprocal inv over [i, n).
+(def- soft-write ((dst i64) (x i64) (top f64) (inv f64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn
+      (ffi-write-f32 dst (fx* i 4) (f64* (soft-exp (ffi-read-f32 x (fx* i 4)) top) inv))
+      (soft-write dst x top inv (fx+ i 1) n))))
+
+;; One softmax row in the arithmetic of the portable CPU_SOFTMAX_FWD. dst may equal x.
+(def- soft-row ((dst i64) (x i64) (n i64)) -> i64 !ffi
+  (let ((top (plain-max x 0 n (f64/ -1.0 0.0))))
+    (soft-write dst x top (f32-of (f64/ 1.0 (soft-sum x top 0 n 0.0))) 0 n)))
+
+;; Single-threaded reference over rows [r, rows).
+(def- ref-rows ((norm bool) (dst i64) (x i64) (w i64) (cols i64) (r i64) (rows i64)) -> i64 !ffi
+  (if (fx>= r rows) 0
+    (let ((off (fx* (fx* r cols) 4)))
+      (if norm (sk/simd-rmsnorm-f32 (fx+ dst off) (fx+ x off) w cols 0.00001)
+        (soft-row (fx+ dst off) (fx+ x off) cols))
+      (ref-rows norm dst x w cols (fx+ r 1) rows))))
+
+;; Largest element of x[i..n) and m.
+(def- plain-max ((x i64) (i i64) (n i64) (m f64)) -> f64 !ffi
+  (if (fx>= i n) m
+    (let ((v (ffi-read-f32 x (fx* i 4)))) (plain-max x (fx+ i 1) n (if (f64> v m) v m)))))
+
+;; acc plus the sum of e^(x[i] - top) over [i, n), or of x[i]^2 when norm.
+(def- plain-sum ((norm bool) (x i64) (top f64) (i i64) (n i64) (acc f64)) -> f64 !ffi
+  (if (fx>= i n) acc
+    (let ((v (ffi-read-f32 x (fx* i 4))))
+      (plain-sum norm x top (fx+ i 1) n (f64+ acc (if norm (f64* v v) (c-exp (f64- v top))))))))
+
+;; Writes elements [i, n) of one row from its total: x[i] / total * w[i] when norm, else e^(x[i] - top) / total.
+(def- plain-row ((norm bool) (dst i64) (x i64) (w i64) (top f64) (total f64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let ((v (ffi-read-f32 x (fx* i 4))))
+      (ffi-write-f32 dst (fx* i 4)
+        (f64/ (if norm (f64* v (ffi-read-f32 w (fx* i 4))) (c-exp (f64- v top))) total))
+      (plain-row norm dst x w top total (fx+ i 1) n))))
+
+;; RMSNorm with epsilon 1e-5, or softmax, written from its definition with the libm exponential.
+(def- plain-rows ((norm bool) (dst i64) (x i64) (w i64) (cols i64) (r i64) (rows i64)) -> i64 !ffi
+  (if (fx>= r rows) 0
+    (let* ((off (fx* (fx* r cols) 4)) (row (fx+ x off)) (top (if norm 0.0 (plain-max row 0 cols (f64/ -1.0 0.0))))
+           (sum (plain-sum norm row top 0 cols 0.0))
+           (total (if norm (f64sqrt (f64+ (f64/ sum (f64 cols)) 0.00001)) sum)))
+      (plain-row norm (fx+ dst off) row w top total 0 cols)
+      (plain-rows norm dst x w cols (fx+ r 1) rows))))
+
+;; Both kernels at one size, out of place and in place, and both verbs. The word after the output must survive.
+(def- rows-case ((pool tp/CpuPool) (reg rt/VerbRegistry) (rows i64) (cols i64)) -> i64 (!actors !ffi !try !dyn)
+  (let* ((st (rt/rt-state-new (tp/cpu-pool-threads pool))) (n (fx* rows cols)) (x (alloc st (rt/DT-F32) (list rows cols)))
+         (w (alloc st (rt/DT-F32) (list cols))) (want (rand-f32 (fx+ n 1) 43)) (got (rand-f32 (fx+ n 1) 43)) (plain (rand-f32 n 43))
+         (px (put-rand-f32 (ptr x) 0 n 47)) (pw (put-rand-f32 (ptr w) 0 cols 53)) (y (rand-f32 n 47))
+         (dims (list (str rows) (str cols))) (label (cat (format-sexp (list (tp/cpu-pool-threads pool) rows cols)))))
+    ;; Large scores overflow a softmax that does not subtract the row maximum.
+    (if (fx> n 2) (progn (ffi-write-f32 px 4 5000.0) (ffi-write-f32 px 8 4999.5)) 0)
+    (ffi-memcpy y px (fx* n 4))
+    (ref-rows t want px 0 cols 0 rows)
+    (ok label (mt/mt-rmsnorm-f32 pool got px 0 rows cols 0.00001))
+    (check-f32 (cat "rmsnorm without weight " label) want got (fx+ n 1))
+    (ref-rows t want px pw cols 0 rows)
+    (ok label (mt/mt-rmsnorm-f32 pool got px pw rows cols 0.00001))
+    (check-f32 (cat "rmsnorm " label) want got (fx+ n 1))
+    (ok label (mt/mt-rmsnorm-f32 pool y y pw rows cols 0.00001))
+    (check-f32 (cat "rmsnorm in place " label) want y n)
+    (let* ((args (cons (handle x) (cons (handle w) (append dims (list "1e-5"))))) (out (run reg st "CPU_MT_RMSNORM_F32" args)))
+      (check-eq (cat "rmsnorm verb shape " label) (list rows cols) (rt/tensorslot-shape out))
+      (check-f32 (cat "rmsnorm verb " label) want (ptr out) n))
+    (if (fx= cols 0) 0
+      (progn
+        (plain-rows t plain px pw cols 0 rows)
+        (check-near (cat "rmsnorm reference " label) plain want 0.0000002 0 n)))
+    (ref-rows nil want px 0 cols 0 rows)
+    (let ((chunks (ok label (mt/mt-softmax-f32 pool got px rows cols))) (args (cons (handle x) dims)))
+      (check-f32 (cat "softmax " label) want got (fx+ n 1))
+      (ffi-memcpy y px (fx* n 4))
+      (ok label (mt/mt-softmax-f32 pool y y rows cols))
+      (check-f32 (cat "softmax in place " label) want y n)
+      (check-f32 (cat "softmax verb " label) want (ptr (run reg st "CPU_MT_SOFTMAX_F32" args)) n)
+      (plain-rows nil plain px 0 cols 0 rows)
+      (check-near (cat "softmax reference " label) plain want 0.0000002 0 n)
+      (c-free want) (c-free got) (c-free plain) (c-free y)
+      (rt/rt-state-destroy! st)
+      chunks)))
+
+;; An RMSNorm that must use every thread, compared element by element with the single-threaded kernel, out of place and
+;; in place. The output starts as 9.0 and the word after it must stay, so a skipped, repeated or misplaced row fails.
+(def- rmsnorm-large ((pool tp/CpuPool) (rows i64) (cols i64)) -> i64 (!actors !ffi !try !dyn)
+  (let* ((n (fx* rows cols)) (x (rand-f32 (fx+ n 1) 83)) (w (rand-f32 cols 89))
+         (want (rand-f32 (fx+ n 1) 1)) (got (rand-f32 (fx+ n 1) 1)))
+    (sk/simd-fill-f32 want 9.0 (fx+ n 1))
+    (sk/simd-fill-f32 got 9.0 (fx+ n 1))
+    (ref-rows t want x w cols 0 rows)
+    (let ((chunks (ok "rmsnorm large" (mt/mt-rmsnorm-f32 pool got x w rows cols 0.00001))))
+      (check-f32 "rmsnorm large" want got (fx+ n 1))
+      (check-eq "rmsnorm large, in place" chunks (ok "rmsnorm large" (mt/mt-rmsnorm-f32 pool x x w rows cols 0.00001)))
+      (check-f32 "rmsnorm large, in place" want x n)
+      (c-free x) (c-free w) (c-free want) (c-free got)
+      chunks)))
+
+;; Row counts and widths around the thread count and the unroll width, primes, and empty matrices.
+(def- test-rows ((pools (list tp/CpuPool)) (acc i64)) -> i64 (!actors !ffi !try !dyn)
+  (if (null pools) acc
+    (let* ((pool (car pools)) (w (tp/cpu-pool-threads pool)) (reg (all-verbs pool))
+           (sizes '((0 5) (5 0) (0 0) (1 1) (1 7) (2 8) (3 4099) (7 1009) (8 17) (13 31) (101 127) (257 509))))
+      (each (lambda (s) (progn (rows-case pool reg (nth 0 s) (nth 1 s)) 1)) sizes 0)
+      (check-eq "softmax chunks" w (rows-case pool reg 211 257))
+      (check-eq "softmax chunks, two rows" (imin w 2) (rows-case pool reg 2 16411))
+      (check-eq "rmsnorm chunks" w (rmsnorm-large pool 1009 389))
+      (check-eq "rmsnorm negative" '(err "ERR_INVALID_ARG") (outcome (mt/mt-rmsnorm-f32 pool 0 0 0 -1 4 0.0)))
+      (check-eq "softmax negative" '(err "ERR_INVALID_ARG") (outcome (mt/mt-softmax-f32 pool 0 0 4 -1)))
+      (test-rows (cdr pools) (fx+ acc (fx* 5 (length sizes)))))))
+
+;; ---- Attention ----
+
+;; Sum of x[i * xs] * y[i * ys] for i in [i, n), in order.
+(def- plain-dot ((x i64) (xs i64) (y i64) (ys i64) (i i64) (n i64) (acc f64)) -> f64 !ffi
+  (if (fx>= i n) acc
+    (plain-dot x xs y ys (fx+ i 1) n
+               (f64+ acc (f64* (ffi-read-f32 x (fx* (fx* i xs) 4)) (ffi-read-f32 y (fx* (fx* i ys) 4)))))))
+
+;; Writes scores [j, n) of one query against consecutive keys.
+(def- plain-scores ((p i64) (q i64) (k i64) (d i64) (scale f64) (j i64) (n i64)) -> i64 !ffi
+  (if (fx>= j n) 0
+    (progn
+      (ffi-write-f32 p (fx* j 4) (f64* scale (plain-dot q 1 (fx+ k (fx* (fx* j d) 4)) 1 0 d 0.0)))
+      (plain-scores p q k d scale (fx+ j 1) n))))
+
+;; Writes output columns [c, d) as the weighted sum of n value rows.
+(def- plain-values ((o i64) (p i64) (v i64) (d i64) (c i64) (n i64)) -> i64 !ffi
+  (if (fx>= c d) 0
+    (progn
+      (ffi-write-f32 o (fx* c 4) (plain-dot p 1 (fx+ v (fx* c 4)) d 0 n 0.0))
+      (plain-values o p v d (fx+ c 1) n))))
+
+;; True when x[i..n) holds only -inf. An empty row counts too.
+(def- masked? ((x i64) (i i64) (n i64)) -> bool !ffi
+  (or (fx>= i n) (and (f64= (ffi-read-f32 x (fx* i 4)) (f64/ -1.0 0.0)) (masked? x (fx+ i 1) n))))
+
+;; Attention written from its definition, one query row r at a time, reading only the keys the row may see.
+(def- plain-sdpa ((q i64) (k i64) (v i64) (o i64) (p i64) (sq i64) (sk i64) (d i64) (causal bool) (scale f64) (r i64) (rows i64))
+    -> i64 !ffi
+  (if (fx>= r rows) 0
+    (let* ((h (fx/ r sq)) (i (fxmod r sq)) (seen (if causal (fx+ (fx- sk sq) (fx+ i 1)) sk)) (n (if (fx< seen 0) 0 seen))
+           (ko (fx* (fx* (fx* h sk) d) 4)) (qo (fx* (fx* r d) 4)))
+      (plain-scores p (fx+ q qo) (fx+ k ko) d scale 0 n)
+      (if (masked? p 0 n) (sk/simd-fill-f32 (fx+ o qo) 0.0 d)
+        (progn (soft-row p p n) (plain-values (fx+ o qo) p (fx+ v ko) d 0 n)))
+      (plain-sdpa q k v o p sq sk d causal scale (fx+ r 1) rows))))
+
+;; Puts NaN and infinities into the last key and value rows of head 0, which only the last causal query sees.
+(def- poison! ((k i64) (v i64) (sk i64) (d i64)) -> i64 !ffi
+  (let ((last (fx* (fx* (fx- sk 1) d) 4)))
+    (ffi-write-f32 k last (f64/ 0.0 0.0))
+    (ffi-write-f32 v last (f64/ 1.0 0.0))
+    (ffi-write-f32 v (fx+ last (fx* (fx- d 1) 4)) (f64/ 0.0 0.0))
+    0))
+
+;; Sets every stride-th f32 of n at p to x.
+(def- put-every ((p i64) (stride i64) (i i64) (n i64) (x f64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-f32 p (fx* (fx* i stride) 4) x) (put-every p stride (fx+ i 1) n x))))
+
+;; Gives the first half of the keys of head 0 a score of -inf for every query, and their values infinities.
+(def- mask-half! ((q i64) (k i64) (v i64) (rows i64) (sk i64) (d i64)) -> i64 !ffi
+  (let ((half (fxshr (fx+ sk 1) 1)))
+    (put-every q d 0 rows 1.0)
+    (put-every k d 0 half (f64/ -1.0 0.0))
+    (put-every v d 0 half (f64/ 1.0 0.0))))
+
+;; One attention shape against the model above. dirty is nil, or poison or mask for the two ways to spoil head 0. All
+;; inputs but the poisoned ones also go through the verb.
+(def- sdpa-case ((pool tp/CpuPool) (reg rt/VerbRegistry) (bh i64) (sq i64) (sk i64) (d i64) (causal bool) (dirty (? sym)))
+    -> i64 (!actors !ffi !try !dyn)
+  (let* ((st (rt/rt-state-new (tp/cpu-pool-threads pool))) (n (fx* (fx* bh sq) d)) (kn (fx* (fx* bh sk) d)) (scale 0.375)
+         (q (alloc st (rt/DT-F32) (list bh sq d))) (k (alloc st (rt/DT-F32) (list bh sk d))) (v (alloc st (rt/DT-F32) (list bh sk d)))
+         (want (rand-f32 (fx+ n 1) 59)) (got (rand-f32 (fx+ n 1) 59)) (p (rand-f32 sk 1))
+         (label (cat "sdpa " (format-sexp (list (tp/cpu-pool-threads pool) bh sq sk d causal dirty)))))
+    (put-rand-f32 (ptr q) 0 n 61)
+    (put-rand-f32 (ptr k) 0 kn 67)
+    (put-rand-f32 (ptr v) 0 kn 71)
+    (cond
+      ((or (fx= kn 0) (null dirty)) 0)
+      ((eq dirty 'poison) (poison! (ptr k) (ptr v) sk d))
+      (t (mask-half! (ptr q) (ptr k) (ptr v) (fx* bh sq) sk d)))
+    (plain-sdpa (ptr q) (ptr k) (ptr v) want p sq sk d causal scale 0 (fx* bh sq))
+    (let ((chunks (ok label (mt/mt-sdpa-f32 pool (ptr q) (ptr k) (ptr v) got bh sq sk d causal scale))))
+      (check-f32 label want got (fx+ n 1))
+      (if (eq dirty 'poison) 0
+        (let* ((args (list (handle q) (handle k) (handle v) (str bh) (str sq) (str sk) (str d) (if causal "1" "0") "0.375"))
+               (out (run reg st "CPU_MT_SDPA_F32" args)))
+          (check-eq (cat label " shape") (list bh sq d) (rt/tensorslot-shape out))
+          (check-f32 (cat label " verb") want (ptr out) n)))
+      (c-free want) (c-free got) (c-free p)
+      (rt/rt-state-destroy! st)
+      chunks)))
+
+;; Shapes (BH Sq Sk D): empty and single sizes, primes, both block edges, and fewer or more keys than queries.
+(def- test-sdpa ((pools (list tp/CpuPool)) (acc i64)) -> i64 (!actors !ffi !try !dyn)
+  (if (null pools) acc
+    (let* ((pool (car pools)) (w (tp/cpu-pool-threads pool)) (reg (all-verbs pool))
+           (sizes '((0 5 5 3) (2 0 5 3) (2 5 0 3) (2 5 3 0) (1 1 1 1) (3 2 7 5) (3 7 2 5) (1 131 131 13) (7 31 37 11) (5 67 41 17)
+                    (2 163 149 8) (32 17 17 16)))
+           (n (each (lambda (s)
+                      (let ((bh (nth 0 s)) (sq (nth 1 s)) (sk (nth 2 s)) (d (nth 3 s)))
+                        (sdpa-case pool reg bh sq sk d nil nil) (sdpa-case pool reg bh sq sk d t nil)
+                        (sdpa-case pool reg bh sq sk d nil 'poison) (sdpa-case pool reg bh sq sk d t 'poison)
+                        (sdpa-case pool reg bh sq sk d nil 'mask) (sdpa-case pool reg bh sq sk d t 'mask)
+                        6))
+                    sizes 0)))
+      (check-eq "sdpa chunks" w (sdpa-case pool reg 8 61 61 32 nil 'mask))
+      (check-eq "sdpa chunks, one head" w (sdpa-case pool reg 1 257 257 32 t nil))
+      (check-eq "sdpa negative" '(err "ERR_INVALID_ARG") (outcome (mt/mt-sdpa-f32 pool 0 0 0 0 1 1 -1 1 nil 1.0)))
+      (test-sdpa (cdr pools) (fx+ acc n)))))
+
+;; ---- Verb errors and pool state ----
+
+;; Bad verb calls must fail with the right code and leak no tensor.
+(def- test-errors ((pool tp/CpuPool)) -> i64 (!actors !ffi !try !dyn)
+  (let* ((st (rt/rt-state-new 8)) (reg (mt/register-mt-accel-ml-verbs-on! (rt/verb-registry-new) pool)) (f32 (rt/DT-F32))
+         (a (alloc st (rt/DT-U8) '(3 5))) (b (alloc st (rt/DT-U8) '(5 3))) (one (alloc st f32 nil)) (zero (alloc st f32 nil))
+         (x (alloc st f32 '(3 5))) (w5 (alloc st f32 '(5))) (s3 (alloc st f32 '(3))) (neg (alloc st f32 '(3))) (y (alloc st f32 '(3 3)))
+         (ha (handle a)) (hb (handle b)) (h1 (handle one)) (hx (handle x)) (h3 (handle s3))
+         (before (live st))
+         (bad (lambda ((code str) (verb str) (args (list str)))
+                (check-eq (cat verb " " (format-sexp args)) (list 'err code) (outcome (rt/verb-dispatch reg st verb args)))))
+         (f "CPU_MT_FP8_GEMM") (q "CPU_MT_W8A8_GEMM") (r "CPU_MT_RMSNORM_F32") (s "CPU_MT_SOFTMAX_F32") (d "CPU_MT_SDPA_F32"))
+    (check-eq "verb count" 5 (length (rt/verb-names reg)))
+    (ffi-write-f32 (ptr one) 0 1.0)
+    (put-scales (ptr s3) 0 3 1 t)
+    (ffi-write-f32 (ptr neg) 4 -1.0)
+    (bad "ERR_INVALID_ARG" f (list ha hb h1 h1 "3" "3"))
+    (bad "ERR_INVALID_ARG" f (list ha hb h1 h1 "3" "3" "0"))
+    (bad "ERR_INVALID_ARG" f (list ha hb h1 h1 "3" "3" "5" "XY"))
+    (bad "ERR_DTYPE" f (list ha hb h1 h1 "3" "3" "5" "NN" "bf16"))
+    (bad "ERR_SHAPE" f (list ha hb h1 h1 "3" "3" "5" "NT"))
+    (bad "ERR_DTYPE" f (list hx hb h1 h1 "3" "3" "5"))
+    (bad "ERR_SHAPE" f (list ha hb h3 h1 "3" "3" "5"))
+    (bad "ERR_INVALID_ARG" f (list ha hb (handle zero) h1 "3" "3" "5"))
+    (bad "ERR_NOT_FOUND" f (list "999" hb h1 h1 "3" "3" "5"))
+    (bad "ERR_INVALID_ARG" q (list ha ha h3 h3 (handle y) "3" "3"))
+    (bad "ERR_SHAPE" q (list ha ha h3 h3 (handle y) "3" "3" "0"))
+    (bad "ERR_INVALID_ARG" q (list ha ha h3 h3 (handle y) "3" "3" "131072"))
+    (bad "ERR_SHAPE" q (list ha hb h3 h3 (handle y) "3" "3" "5"))
+    (bad "ERR_INVALID_ARG" q (list ha ha h3 (handle neg) (handle y) "3" "3" "5"))
+    (bad "ERR_INVALID_ARG" r (list hx (handle w5) "3" "5"))
+    (bad "ERR_SHAPE" r (list hx (handle w5) "3" "4" "0.1"))
+    (bad "ERR_SHAPE" r (list hx h3 "3" "5" "0.1"))
+    (bad "ERR_INVALID_ARG" r (list hx (handle w5) "3" "5" "-0.1"))
+    (bad "ERR_INVALID_ARG" r (list hx (handle w5) "3" "5" "abc"))
+    (bad "ERR_INVALID_ARG" r (list hx (handle w5) "3" "5" "1.5x"))
+    (bad "ERR_INVALID_ARG" r (list hx (handle w5) "3" "5" ")"))
+    (bad "ERR_INVALID_ARG" r (list hx (handle w5) "3" "5" "1e999"))
+    (bad "ERR_DTYPE" s (list ha "3" "5"))
+    (bad "ERR_SHAPE" s (list hx "3" "4"))
+    (bad "ERR_INVALID_ARG" s (list hx "-3" "-5"))
+    (bad "ERR_INVALID_ARG" d (list hx hx hx "1" "3" "3" "5" "2" "1"))
+    (bad "ERR_INVALID_ARG" d (list hx hx hx "1" "3" "3" "5" "0" ""))
+    (bad "ERR_SHAPE" d (list hx hx (handle y) "1" "3" "3" "5" "0" "1"))
+    (check-eq "errors leak nothing" before (live st))
+    ;; An absent weight means 1, and an integer epsilon is a number too.
+    (put-rand-f32 (ptr x) 0 15 73)
+    (let ((want (rand-f32 15 1)))
+      (sk/simd-rmsnorm-f32 want (ptr x) 0 5 1.0)
+      (check-f32 "rmsnorm verb without weight, first row" want (ptr (run reg st r (list hx "none" "3" "5" "1"))) 5)
+      (c-free want))
+    (rt/rt-state-destroy! st)
+    0))
+
+;; Every verb of the registry must refuse a poisoned session, even a call with no arguments.
+(def- all-poisoned ((reg rt/VerbRegistry) (st rt/RtState) (names (list str))) -> i64 (!ffi !dyn)
+  (if (null names) 0
+    (progn
+      (check-eq (cat (car names) " on a poisoned session") '(err "ERR_SESSION_POISONED")
+        (outcome (rt/verb-dispatch reg st (car names) nil)))
+      (all-poisoned reg st (cdr names)))))
+
+;; Calls the handlers themselves, because verb-dispatch refuses a poisoned session before it reaches one. With no
+;; arguments a healthy session gets the argument count error, so only a handler's own guard can give the poison code.
+(def- all-direct ((label str) (code str) (handlers (map str any)) (st rt/RtState) (names (list str))) -> i64 (!ffi !dyn)
+  (if (null names) 0
+    (let ((handler (map-get handlers (car names))))
+      (check-eq (cat (car names) " handler on a " label " session") (list 'err code) (outcome (handler st nil)))
+      (all-direct label code handlers st (cdr names)))))
+
+;; Poison a session and try every verb, through dispatch and directly.
+(def- test-poisoned ((pool tp/CpuPool)) -> i64 (!actors !ffi !try !dyn)
+  (let* ((st (rt/rt-state-new 1)) (reg (mt/register-mt-accel-ml-verbs-on! (rt/verb-registry-new) pool))
+         (handlers (match reg ((rt/VerbRegistry exact _prefixes) exact))))
+    (all-direct "healthy" "ERR_INVALID_ARG" handlers st (rt/verb-names reg))
+    (rt/rt-set-poisoned! st)
+    (check-eq "poisoned" t (rt/rt-poisoned? st))
+    (check-eq "poisoned verb count" 5 (length (rt/verb-names reg)))
+    (all-poisoned reg st (rt/verb-names reg))
+    (all-direct "poisoned" "ERR_SESSION_POISONED" handlers st (rt/verb-names reg))
+    (rt/rt-state-destroy! st)))
+
+;; Registration with its own default pool, whose parked workers must not keep the process from exiting.
+(def- test-default-pool () -> i64 (!actors !ffi !try !dyn)
+  (let* ((st (rt/rt-state-new 4)) (reg (mt/register-mt-accel-ml-verbs! (rt/verb-registry-new)))
+         (x (alloc st (rt/DT-F32) '(307 211))) (n (fx* 307 211)) (want (rand-f32 n 1)))
+    (check-eq "default verb names" 5 (length (rt/verb-names reg)))
+    (put-rand-f32 (ptr x) 0 n 79)
+    (ref-rows nil want (ptr x) 0 211 0 307)
+    (check-f32 "default pool softmax" want (ptr (run reg st "CPU_MT_SOFTMAX_F32" (list (handle x) "307" "211"))) n)
+    (c-free want)
+    (rt/rt-state-destroy! st)
+    0))
+
+;; Every kernel must refuse a destroyed pool, even for empty work.
+(def- test-closed () -> i64 (!actors !ffi !try !dyn)
+  (let ((pool (tp/cpu-pool-create 3)) (closed '(err "ERR_POOL_CLOSED")) (p (rand-f32 64 1)))
+    (check-eq "join" 2 (tp/cpu-pool-destroy! pool))
+    (check-eq "closed fp8" closed (outcome (mt/mt-fp8-gemm-f32 pool nil nil 2 2 2 p p p 0 p 0 (fx+ p 64))))
+    (check-eq "closed w8a8" closed (outcome (mt/mt-w8a8-gemm-f32 pool 0 2 2 p p p p (fx+ p 64))))
+    (check-eq "closed rmsnorm" closed (outcome (mt/mt-rmsnorm-f32 pool p p 0 2 4 0.1)))
+    (check-eq "closed softmax" closed (outcome (mt/mt-softmax-f32 pool p p 2 0)))
+    (check-eq "closed sdpa" closed (outcome (mt/mt-sdpa-f32 pool p p p (fx+ p 64) 1 2 2 2 t 1.0)))
+    (c-free p)
+    0))
+
+;; ---- Impossible dimensions ----
+
+;; Require that n f32 values still hold the sentinel 9.0.
+(def- check-kept ((label str) (p i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn
+      (check-eq (cat label " wrote element " (str i)) 9.0 (ffi-read-f32 p (fx* i 4)))
+      (check-kept label p (fx+ i 1) n))))
+
+;; Run one call with impossible dimensions: it must give the error code and leave the 64 values at c alone.
+(def- refuse ((label str) (code str) (c i64) (r (pair sym any))) -> i64 !ffi
+  (progn (check-eq label (list 'err code) (outcome r)) (check-kept label c 0 64)))
+
+;; Negative dimensions, one item past 2^56 bytes, and item counts or byte offsets that wrap around 2^61. Before these
+;; were checked, a wrapped count returned (ok . 0) with the output unwritten, and a wrapped score block ended in a wild
+;; write. The addresses are real but tiny.
+(def- test-bounds ((pools (list tp/CpuPool))) -> i64 (!actors !ffi !try !dyn)
+  (if (null pools) 0
+    (let* ((pool (car pools)) (bad "ERR_INVALID_ARG") (top 1152921504606846975) (past (fx+ (fxshl 1 54) 1))
+           (p (rand-f32 64 1)) (c (rand-f32 64 1))
+           (fp8 (lambda (label m n k na nb)
+                  (refuse (cat "fp8 " label) bad c (mt/mt-fp8-gemm-f32 pool nil nil m n k p p p na p nb c))))
+           (w8a8 (lambda (label m n k) (refuse (cat "w8a8 " label) bad c (mt/mt-w8a8-gemm-f32 pool m n k p p p p c))))
+           (sdpa (lambda (label code bh sq sk d causal)
+                   (refuse (cat "sdpa " label) code c (mt/mt-sdpa-f32 pool p p p c bh sq sk d causal 1.0)))))
+      (sk/simd-fill-f32 c 9.0 64)
+      (each (lambda (x)
+              (let ((label (nth 0 x)) (m (nth 1 x)) (n (nth 2 x)) (k (nth 3 x)))
+                (fp8 label m n k 0 0)
+                (w8a8 label m n k)))
+            (list (list "m = 2^60 - 1, k = 0" top 1 0) (list "n = 2^60 - 1, k = 0" 1 top 0)
+                  (list "m n = 2^60, k = 0" (fxshl 1 30) (fxshl 1 30) 0) (list "m = 2^59" (fxshl 1 59) 1 1)
+                  (list "k = 2^57" 1 1 (fxshl 1 57)) (list "m k = 2^62" 8 1 (fxshl 1 59))
+                  (list "k = 2^56 + 1" 1 1 (fx+ (fxshl 1 56) 1)) (list "m = -1" -1 1 1) (list "n = -1" 1 -1 1)
+                  (list "k = -1" 1 1 -1))
+            0)
+      ;; A count below ceil(k / 128) would read scales of the next row, and past the end for the last one.
+      (fp8 "one a-block for k = 129" 1 1 129 1 0)
+      (fp8 "two b-blocks for k = 257" 1 1 257 0 2)
+      (fp8 "2^59 a-blocks" 2 1 1 (fxshl 1 59) 0)
+      (sdpa "bh = 2^59, sq = 4" bad (fxshl 1 59) 4 1 1 nil)
+      (sdpa "bh = 2^58, sq = 8" bad (fxshl 1 58) 8 1 1 nil)
+      (sdpa "bh = 2^59, sq = 4, no keys" bad (fxshl 1 59) 4 0 1 t)
+      (sdpa "d = 2^59" bad 1 1 1 (fxshl 1 59) nil)
+      (sdpa "sk = 2^59" bad 1 1 (fxshl 1 59) 1 nil)
+      (sdpa "d = 2^54 + 1" bad 1 1 1 past nil)
+      (sdpa "bh = -1" bad -1 1 1 1 nil)
+      (sdpa "sq = -1" bad 1 -1 1 1 nil)
+      (sdpa "sk = -1" bad 1 1 -1 1 t)
+      (sdpa "d = -1" bad 1 1 1 -1 t)
+      (sdpa "sq = 128, sk = 2^52" "ERR_OOM" 1 128 (fxshl 1 52) 1 nil)
+      (sdpa "sq = 32, sk = 2^54, causal" "ERR_OOM" 1 32 (fxshl 1 54) 1 t)
+      (refuse "rmsnorm rows = 2^58" bad c (mt/mt-rmsnorm-f32 pool c p 0 (fxshl 1 58) 8 0.1))
+      (refuse "rmsnorm cols = 2^59" bad c (mt/mt-rmsnorm-f32 pool c p 0 1 (fxshl 1 59) 0.1))
+      (refuse "rmsnorm rows = 2^54 + 1" bad c (mt/mt-rmsnorm-f32 pool c p 0 past 1 0.1))
+      (refuse "rmsnorm cols = -1" bad c (mt/mt-rmsnorm-f32 pool c p 0 1 -1 0.1))
+      (refuse "softmax rows = 2^54 + 1" bad c (mt/mt-softmax-f32 pool c p past 1))
+      (refuse "softmax rows = -1" bad c (mt/mt-softmax-f32 pool c p -1 1))
+      (refuse "softmax rows = 2^58" bad c (mt/mt-softmax-f32 pool c p (fxshl 1 58) 8))
+      (refuse "softmax cols = 2^60 - 1" bad c (mt/mt-softmax-f32 pool c p 1 top))
+      ;; Huge dimensions of an empty output describe no memory and stay legal.
+      (check-eq "fp8 empty output" '(ok 0) (outcome (mt/mt-fp8-gemm-f32 pool nil nil top 0 0 p p p 0 p 0 c)))
+      (check-eq "w8a8 empty output" '(ok 0) (outcome (mt/mt-w8a8-gemm-f32 pool 0 top 0 p p p p c)))
+      (check-eq "sdpa empty output" '(ok 0) (outcome (mt/mt-sdpa-f32 pool p p p c top top 1 0 nil 1.0)))
+      (check-eq "softmax empty output" '(ok 0) (outcome (mt/mt-softmax-f32 pool c p top 0)))
+      (check-kept "empty outputs" c 0 64)
+      (c-free p) (c-free c)
+      (test-bounds (cdr pools)))))
+
+;; ---- Exact edge results ----
+
+;; Bits of n f32 values from element i on, with every NaN as nan.
+(def- bits-of ((p i64) (i i64) (n i64)) -> (list any) !ffi
+  (if (fx>= i n) nil
+    (let ((v (ffi-read-f32 p (fx* i 4))))
+      (cons (if (f64= v v) (ffi-read-u32 p (fx* i 4)) 'nan) (bits-of p (fx+ i 1) n)))))
+
+;; Copy a list of floats to p.
+(def- put-list ((p i64) (xs (list f64))) -> i64 !ffi
+  (if (null xs) p (progn (ffi-write-f32 p 0 (car xs)) (put-list (fx+ p 4) (cdr xs)) p)))
+
+;; New f32 tensor that holds a list of floats.
+(def- tensor-of ((st rt/RtState) (shape (list i64)) (xs (list f64))) -> rt/TensorSlot !ffi
+  (let ((x (alloc st (rt/DT-F32) shape))) (put-list (ptr x) xs) x))
+
+;; n copies of x.
+(def- copies ((x f64) (n i64)) -> (list f64) (if (fx<= n 0) nil (cons x (copies x (fx- n 1)))))
+
+;; Attention of one query q over the keys k and values v, all of width d. The raw kernel and the verb must give bits.
+(def- edge ((pool tp/CpuPool) (reg rt/VerbRegistry) (label str) (d i64) (causal bool) (scale str) (q (list f64)) (k (list f64))
+            (v (list f64)) (bits (list any))) -> i64 (!actors !ffi !try !dyn)
+  (let* ((st (rt/rt-state-new 8)) (sq (fx/ (length q) d)) (sk (fx/ (length k) d)) (n (length q)) (out (rand-f32 n 1))
+         (tq (tensor-of st (list 1 sq d) q)) (tk (tensor-of st (list 1 sk d) k)) (tv (tensor-of st (list 1 sk d) v))
+         (args (list (handle tq) (handle tk) (handle tv) "1" (str sq) (str sk) (str d) (if causal "1" "0") scale)))
+    (ok label (mt/mt-sdpa-f32 pool (ptr tq) (ptr tk) (ptr tv) out 1 sq sk d causal (ok label (rt/arg-f64 args 8 "scale"))))
+    (check-eq label bits (bits-of out 0 n))
+    (check-eq (cat label ", verb") bits (bits-of (ptr (run reg st "CPU_MT_SDPA_F32" args)) 0 n))
+    (c-free out)
+    (rt/rt-state-destroy! st)
+    1))
+
+;; Softmax of one row through the raw kernel and the verb.
+(def- soft-edge ((pool tp/CpuPool) (reg rt/VerbRegistry) (label str) (x (list f64)) (bits (list any))) -> i64 (!actors !ffi !try !dyn)
+  (let* ((st (rt/rt-state-new 8)) (n (length x)) (tx (tensor-of st (list 1 n) x)) (out (rand-f32 n 1)))
+    (ok label (mt/mt-softmax-f32 pool out (ptr tx) 1 n))
+    (check-eq label bits (bits-of out 0 n))
+    (check-eq (cat label ", verb") bits (bits-of (ptr (run reg st "CPU_MT_SOFTMAX_F32" (list (handle tx) "1" (str n)))) 0 n))
+    (c-free out)
+    (rt/rt-state-destroy! st)
+    1))
+
+;; Results that CPU_SOFTMAX_FWD and CPU_SDPA_FWD of the C runtime give for the same inputs, as f32 bits. 2139095039 is
+;; the largest finite f32, 0x7f7fffff.
+(def- test-edges ((pools (list tp/CpuPool)) (acc i64)) -> i64 (!actors !ffi !try !dyn)
+  (if (null pools) acc
+    (let* ((pool (car pools)) (reg (all-verbs pool)) (inf (f64/ 1.0 0.0)) (-inf (f64/ -1.0 0.0)) (nan (f64/ 0.0 0.0))
+           (big (f32-bits->f64 2139095039)) (-big (f64- 0.0 big)) (one 1065353216) (ones (copies 1.0 7))
+           (soft (lambda (label x bits) (soft-edge pool reg (cat "softmax " label) x bits)))
+           (att (lambda (label d scale q k v bits) (edge pool reg (cat "sdpa " label) d nil scale q k v bits))))
+      ;; 0x3f137c65 0x3e590735 0x3e590735: a wider sum of exponentials gives 0x3e590736.
+      (soft "of 0 -1 -1" (list 0.0 -1.0 -1.0) '(1058241637 1046021941 1046021941))
+      (soft "with one -inf" (list 0.0 -inf 0.0) '(1056964608 0 1056964608))
+      (soft "of only -inf" (list -inf -inf) '(nan nan))
+      (soft "with NaN" (list 0.0 nan -inf) '(nan nan nan))
+      (soft "with +inf" (list 0.0 inf) '(nan nan))
+      (att "of only -inf scores" 1 "1" (list 1.0) (list -inf -inf -inf) (list 3.0 5.0 7.0) '(0))
+      (att "of only -inf scores, infinite and NaN values" 2 "0.5" (list 1.0 0.0 1.0 1.0) (list -inf 1.0 -inf 2.0)
+           (list inf nan 5.0 -inf) '(0 0 0 0))
+      (att "of -inf and finite scores" 1 "1" (list 1.0) (list -inf 0.0 -inf) (list 3.0 1.0 7.0) (list one))
+      (att "of -inf and NaN scores" 1 "1" (list 1.0) (list -inf nan) (list 3.0 5.0) '(nan))
+      (att "of a +inf score" 1 "1" (list 1.0) (list inf 0.0) (list 3.0 5.0) '(nan))
+      (att "of a NaN key at scale 0" 1 "0" (list 1.0) (list 1.0 nan) (list 1.0 1.0) '(nan))
+      (att "of one NaN key at scale 0" 1 "0" (list 1.0) (list nan) (list 1.0) '(nan))
+      (att "of an infinite key at scale 0" 1 "0" (list 1.0) (list 1.0 -inf) (list 1.0 1.0) '(nan))
+      (att "of a NaN query at scale 0" 1 "-0" (list nan 1.0) (list 1.0 2.0) (list 1.0 1.0) (list 'nan one))
+      (att "of finite keys at scale 0" 1 "0" (list 1.0) (list 50.0 -50.0) (list 1.0 3.0) '(1073741824))
+      (att "of 7 equal scores over the largest value" 1 "1" (list 1.0) ones (copies big 7) '(2139095039))
+      (att "of 7 equal scores over the smallest value" 1 "1" (list 1.0) ones (copies -big 7) '(4286578687))
+      (att "of 7 equal scores, one column of 2 at the limit" 2 "1" (list 1.0 0.0) (copies 1.0 14)
+           (list big 1.0 big 1.0 big 1.0 big 1.0 big 1.0 big 1.0 big 1.0)
+           (list 2139095039 one))
+      (att "of an infinite value" 1 "1" (list 1.0) (list 1.0 1.0) (list inf big) '(2139095040))
+      (att "of opposite infinite values" 1 "1" (list 1.0) (list 1.0 1.0) (list inf -inf) '(nan))
+      ;; Causal: the first query sees 7 keys at the limit, the second also a NaN key.
+      (edge pool reg "sdpa causal, limit and hidden NaN" 1 t "1" (list 1.0 1.0) (append ones (list nan))
+            (append (copies big 7) (list inf)) '(2139095039 nan))
+      (edge pool reg "sdpa causal, -inf scores and hidden infinity" 1 t "1" (list 1.0 1.0) (list -inf 1.0) (list 5.0 inf)
+            '(0 2139095040))
+      (test-edges (cdr pools) (fx+ acc 22)))))
+
+;; ---- Overlapping outputs ----
+
+;; Fresh block of n bytes that all hold b.
+(def- filled ((n i64) (b i64)) -> i64 !ffi (let ((p (c-malloc n))) (ffi-memset p b n) p))
+
+;; Moves the output of one call around an input of size bytes at p. Sharing the first or the last byte is refused and
+;; leaves the 4096 bytes at base alone. Touching the input without sharing a byte is fine.
+(def- around ((label str) (base i64) (p i64) (size i64) (out-size i64) (call any)) -> i64 (!actors !ffi !try !dyn)
+  (let ((bad '(err "ERR_INVALID_ARG")) (before (c-malloc 4096)))
+    (ffi-memcpy before base 4096)
+    (check-eq (cat label ", last byte") bad (outcome (call (fx+ p (fx- size 1)))))
+    (check-eq (cat label ", first byte") bad (outcome (call (fx- p (fx- out-size 1)))))
+    (check-eq (cat label ", inside") bad (outcome (call (fx+ p (fxshr size 1)))))
+    (check-eq (cat label ", bytes") 0 (c-memcmp before base 4096))
+    (check-eq (cat label ", right after") 'ok (car (call (fx+ p size))))
+    (check-eq (cat label ", right before") 'ok (car (call (fx- p out-size))))
+    (c-free before)
+    3))
+
+;; Every raw kernel against each of its inputs. M = 4, N = 3 and K = 5 for the products, 3 x 4 rows, and attention of 2
+;; queries over 5 keys of width 3. The inputs lie 512 bytes apart.
+(def- test-overlap ((pools (list tp/CpuPool)) (acc i64)) -> i64 (!actors !ffi !try !dyn)
+  (if (null pools) acc
+    (let* ((pool (car pools)) (base (filled 4096 0)) (a (fx+ base 512)) (b (fx+ base 1024)) (c (fx+ base 1536)) (d (fx+ base 2048))
+           (far (fx+ base 3072))
+           (fp8 (lambda (y) (mt/mt-fp8-gemm-f32 pool nil nil 4 3 5 a b c 1 d 0 y)))
+           (w8a8 (lambda (y) (mt/mt-w8a8-gemm-f32 pool 4 3 5 a b c d y)))
+           (norm (lambda (y) (mt/mt-rmsnorm-f32 pool y a b 3 4 0.1)))
+           (soft (lambda (y) (mt/mt-softmax-f32 pool y a 3 4)))
+           (sdpa (lambda (y) (mt/mt-sdpa-f32 pool a b c y 1 2 5 3 nil 1.0)))
+           (n (list (around "fp8 over a" base a 20 48 fp8) (around "fp8 over b" base b 15 48 fp8)
+                    (around "fp8 over scale-a" base c 16 48 fp8) (around "fp8 over scale-b" base d 4 48 fp8)
+                    (around "w8a8 over a" base a 20 48 w8a8) (around "w8a8 over w" base b 15 48 w8a8)
+                    (around "w8a8 over sa" base c 16 48 w8a8) (around "w8a8 over sw" base d 12 48 w8a8)
+                    (around "rmsnorm over x" base a 48 48 norm) (around "rmsnorm over w" base b 16 48 norm)
+                    (around "softmax over x" base a 48 48 soft)
+                    (around "sdpa over q" base a 24 24 sdpa) (around "sdpa over k" base b 60 24 sdpa)
+                    (around "sdpa over v" base c 60 24 sdpa))))
+      (check-eq "w8a8 output equal to sa" '(err "ERR_INVALID_ARG") (outcome (w8a8 c)))
+      ;; One row whose output is its own weight, and an in-place row whose weight overlaps it.
+      (check-eq "rmsnorm onto its weight" '(err "ERR_INVALID_ARG") (outcome (mt/mt-rmsnorm-f32 pool b a b 1 4 0.1)))
+      (check-eq "rmsnorm in place over its weight" '(err "ERR_INVALID_ARG") (outcome (mt/mt-rmsnorm-f32 pool a a (fx+ a 16) 3 4 0.1)))
+      (check-eq "rmsnorm in place" 'ok (car (mt/mt-rmsnorm-f32 pool a a b 3 4 0.1)))
+      (check-eq "softmax in place" 'ok (car (mt/mt-softmax-f32 pool a a 3 4)))
+      ;; Empty outputs and inputs have no byte to share.
+      (check-eq "empty output inside its input" '(ok 0) (outcome (mt/mt-rmsnorm-f32 pool (fx+ a 4) a b 0 4 0.1)))
+      (check-eq "output inside an empty input" 'ok (car (mt/mt-sdpa-f32 pool a b b (fx+ b 4) 1 2 0 3 nil 1.0)))
+      (check-eq "far output" 'ok (car (w8a8 far)))
+      (c-free base)
+      (test-overlap (cdr pools) (fx+ acc (fx* 3 (length n)))))))
+
+;; CPU_MT_W8A8_GEMM with y borrowed from the same block as the other operands. Equal starts were the only overlap that
+;; the reference verb looks for.
+(def- test-overlap-verb ((pool tp/CpuPool)) -> i64 (!actors !ffi !try !dyn)
+  (let* ((st (rt/rt-state-new 8)) (reg (all-verbs pool)) (base (filled 4096 1)) (f32 (rt/DT-F32)) (u8 (rt/DT-U8))
+         (at (lambda ((off i64) (dt i64) (shape (list i64)))
+               (handle (ok "borrow" (rt/rt-tensor-alloc-borrowed! st dt shape (fx+ base off))))))
+         (a (at 512 u8 '(4 5))) (w (at 1024 u8 '(3 5))) (sa (at 1536 f32 '(4))) (sw (at 2048 f32 '(3)))
+         (call (lambda ((off i64))
+                 (outcome (rt/verb-dispatch reg st "CPU_MT_W8A8_GEMM" (list a w sa sw (at off f32 '(4 3)) "4" "3" "5"))))))
+    (each (lambda (off)
+            (progn (check-eq (cat "w8a8 verb with y at " (str off)) '(err "ERR_INVALID_ARG") (call off)) 1))
+          '(508 516 1000 1036 1500 1536 1540 1548 2004 2056) 0)
+    (let ((same (filled 4096 1)))
+      (check-eq "w8a8 verb, refused bytes" 0 (c-memcmp same base 4096))
+      (c-free same))
+    (check-eq "w8a8 verb with y right after sa" '(ok 0) (call 1552))
+    (check-eq "w8a8 verb with y right before w" '(ok 0) (call 976))
+    (rt/rt-state-destroy! st)
+    (c-free base)
+    0))
+
+;; ---- CUDA and missing storage ----
+
+;; Tensor that claims to live on a CUDA device, or to have no storage. Its host address is not readable, so a kernel
+;; that uses it crashes. The slot table is written directly because the CPU runtime cannot create such a tensor; slots
+;; are handed out in order while nothing was freed, so the new slot is number (live st).
+(def- odd-tensor ((st rt/RtState) (cuda bool) (dt i64) (shape (list i64))) -> str !ffi
+  (let* ((at (fx* (live st) 144)) (x (ok "borrow" (rt/rt-tensor-alloc-borrowed! st dt shape 16)))
+         (slots (ffi-read-ptr (rt/rtstate-raw st) 64)))
+    (check-eq "slot" (rt/tensorslot-handle x) (ffi-read-i64-fx slots at))
+    (if cuda (ffi-write-i64 slots (fx+ at 56) (fxor (ffi-read-i64-fx slots (fx+ at 56)) 2)) (ffi-write-i64 slots (fx+ at 8) 0))
+    (check-eq "CUDA flag" cuda (rt/tensorslot-is-cuda (ok "get" (rt/rt-tensor-get st (rt/tensorslot-handle x)))))
+    (handle x)))
+
+;; args with argument i replaced by x.
+(def- swap-arg ((args (list str)) (i i64) (x str)) -> (list str)
+  (if (fx= i 0) (cons x (cdr args)) (cons (car args) (swap-arg (cdr args) (fx- i 1) x))))
+
+;; Every tensor argument of every verb, once as a CUDA tensor and once without storage.
+(def- test-cuda ((pool tp/CpuPool)) -> i64 (!actors !ffi !try !dyn)
+  (let* ((st (rt/rt-state-new 8)) (reg (all-verbs pool)) (f32 (rt/DT-F32)) (u8 (rt/DT-U8))
+         (a (handle (alloc st u8 '(3 5)))) (b (handle (alloc st u8 '(5 3)))) (s (handle (tensor-of st '(3) (copies 1.0 3))))
+         (s1 (handle (tensor-of st '(1) (copies 1.0 1)))) (y (handle (alloc st f32 '(3 3)))) (x (handle (alloc st f32 '(3 5))))
+         (w (handle (alloc st f32 '(5))))
+         (fp8 (list a b s1 s1 "3" "3" "5")) (w8a8 (list a a s s y "3" "3" "5")) (norm (list x w "3" "5" "0.1"))
+         (soft (list x "3" "5")) (sdpa (list x x x "1" "3" "3" "5" "0" "1"))
+         (check (lambda ((verb str) (args (list str)) (i i64) (dt i64) (shape (list i64)))
+                  (let* ((cuda (odd-tensor st t dt shape)) (none (odd-tensor st nil dt shape)) (before (live st)))
+                    (check-eq (cat verb " with a CUDA tensor as argument " (str i)) '(err "ERR_NO_CUDA")
+                      (outcome (rt/verb-dispatch reg st verb (swap-arg args i cuda))))
+                    (check-eq (cat verb " without storage for argument " (str i)) '(err "ERR_INVALID_ARG")
+                      (outcome (rt/verb-dispatch reg st verb (swap-arg args i none))))
+                    (check-eq (cat verb " leaks no tensor") before (live st)))))
+         (n (length
+              (list (check "CPU_MT_FP8_GEMM" fp8 0 u8 '(3 5)) (check "CPU_MT_FP8_GEMM" fp8 1 u8 '(5 3))
+                    (check "CPU_MT_FP8_GEMM" fp8 2 f32 '(1)) (check "CPU_MT_FP8_GEMM" fp8 3 f32 '(3 1))
+                    (check "CPU_MT_W8A8_GEMM" w8a8 0 u8 '(3 5)) (check "CPU_MT_W8A8_GEMM" w8a8 1 u8 '(3 5))
+                    (check "CPU_MT_W8A8_GEMM" w8a8 2 f32 '(3)) (check "CPU_MT_W8A8_GEMM" w8a8 3 f32 '(3))
+                    (check "CPU_MT_W8A8_GEMM" w8a8 4 f32 '(3 3))
+                    (check "CPU_MT_RMSNORM_F32" norm 0 f32 '(3 5)) (check "CPU_MT_RMSNORM_F32" norm 1 f32 '(5))
+                    (check "CPU_MT_SOFTMAX_F32" soft 0 f32 '(3 5))
+                    (check "CPU_MT_SDPA_F32" sdpa 0 f32 '(3 5)) (check "CPU_MT_SDPA_F32" sdpa 1 f32 '(3 5))
+                    (check "CPU_MT_SDPA_F32" sdpa 2 f32 '(3 5))))))
+    (rt/rt-state-destroy! st)
+    n))
+
+;; ---- Empty tensors ----
+
+;; Zero-width RMSNorm and attention return empty tensors of the input shape, as the C runtime does.
+(def- test-empty ((pool tp/CpuPool)) -> i64 (!actors !ffi !try !dyn)
+  (let* ((st (rt/rt-state-new 8)) (reg (all-verbs pool)) (f32 (rt/DT-F32))
+         (x (handle (alloc st f32 '(3 0)))) (w (handle (alloc st f32 '(0))))
+         (q (handle (alloc st f32 '(2 5 0)))) (k (handle (alloc st f32 '(2 7 0))))
+         (empty (lambda ((verb str) (args (list str)) (shape (list i64)))
+                  (let ((out (run reg st verb args)))
+                    (check-eq (cat verb " empty shape") shape (rt/tensorslot-shape out))
+                    (check-eq (cat verb " empty size") 0 (rt/tensorslot-numel out))))))
+    (empty "CPU_MT_RMSNORM_F32" (list x w "3" "0" "1e-5") '(3 0))
+    (empty "CPU_MT_RMSNORM_F32" (list x "none" "3" "0" "1e-5") '(3 0))
+    (empty "CPU_MT_SDPA_F32" (list q k k "2" "5" "7" "0" "0" "1") '(2 5 0))
+    (empty "CPU_MT_SDPA_F32" (list q k k "2" "5" "7" "0" "1" "0.5") '(2 5 0))
+    (check-eq "raw rmsnorm of width 0" '(ok 0) (outcome (mt/mt-rmsnorm-f32 pool 0 0 0 3 0 0.1)))
+    (check-eq "raw attention of width 0" '(ok 0) (outcome (mt/mt-sdpa-f32 pool 0 0 0 0 2 5 7 0 nil 1.0)))
+    (rt/rt-state-destroy! st)
+    0))
+
+;; ---- Faulting workers ----
+
+;; Decimal number at the start of a string.
+(def- leading-number ((s str) (i i64) (acc i64)) -> i64
+  (let ((c (if (fx< i (len s)) (byte s i) 0)))
+    (if (and (fx>= c 48) (fx<= c 57)) (leading-number s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48))) acc)))
+
+;; Pages of address space that this process has mapped, the first number of /proc/self/statm.
+(def- mapped-pages () -> i64 !fs-ro (leading-number (read-file "/proc/self/statm") 0 0))
+
+;; Each operand of both low-bit products as null, for n x n x n at any width. p holds 2 MiB of zeros and n is at most
+;; 256, so the output in its second half is apart from the inputs. The scales at s must not be 0, or the FP8 product
+;; needs no workspace. TN gathers columns of A into a buffer of its own.
+(def- null-products ((pool tp/CpuPool) (p i64) (s i64) (n i64)) -> i64 (!actors !ffi !try !dyn)
+  (let* ((y (fx+ p 1048576)) (fault '(err "ERR_WORKER")) (at (cat ", n = " (str n)))
+         (fp8 (lambda (label ta a b sa sb c)
+                (check-eq (cat "fp8 without " label at) fault
+                  (outcome (mt/mt-fp8-gemm-f32 pool ta nil n n n a b sa 0 sb 0 c)))))
+         (w8a8 (lambda (label a w sa sw y)
+                 (check-eq (cat "w8a8 without " label at) fault (outcome (mt/mt-w8a8-gemm-f32 pool n n n a w sa sw y))))))
+    (fp8 "c" nil p p s s 0) (fp8 "c, TN" t p p s s 0) (fp8 "a" nil 0 p s s y) (fp8 "a, TN" t 0 p s s y)
+    (fp8 "b" nil p 0 s s y) (fp8 "scale-a" nil p p 0 s y) (fp8 "scale-b" nil p p s 0 y)
+    (w8a8 "y" p p s s 0) (w8a8 "a" 0 p s s y) (w8a8 "w" p 0 s s y) (w8a8 "sa" p p 0 s y) (w8a8 "sw" p p s 0 y)
+    (check-eq (cat "fp8 without c, k = 0" at) fault (outcome (mt/mt-fp8-gemm-f32 pool nil nil n n 0 0 0 s 0 s 0 0)))
+    (check-eq (cat "w8a8 without y, k = 0" at) fault (outcome (mt/mt-w8a8-gemm-f32 pool n n 0 0 0 s s 0)))
+    1))
+
+;; Null operands of the low-bit products, in one chunk (n = 4) and in one per thread (n = 256). A product that trapped
+;; after it allocated its workspace would lose 384 KiB on one thread for each of the 3 calls without output at n = 256.
+;; That is 72 MiB in 64 rounds, and the limit is 32 MiB. Without depth the inputs are not used and may be null.
+(def- test-fault-products ((pool tp/CpuPool) (p i64)) -> i64 (!actors !ffi !try !dyn !fs-ro)
+  (let ((w (tp/cpu-pool-threads pool)) (y (fx+ p 1048576)) (s (filled 1024 63)))
+    (null-products pool p s 4)
+    (null-products pool p s 256)
+    (let ((before (mapped-pages)))
+      (each (lambda (_i) (each (lambda (_j) (null-products pool p s 256)) '(1 2 3 4 5 6 7 8) 0)) '(1 2 3 4 5 6 7 8) 0)
+      (check-eq "faulting products keep no memory" t (fx< (fx- (mapped-pages) before) 8192)))
+    (check-eq "fp8 after faults" (list 'ok w) (outcome (mt/mt-fp8-gemm-f32 pool nil nil 256 256 256 p p s 0 s 0 y)))
+    (check-eq "w8a8 after faults" (list 'ok w) (outcome (mt/mt-w8a8-gemm-f32 pool 256 256 256 p p s s y)))
+    (check-eq "fp8 without inputs, k = 0" 'ok (car (mt/mt-fp8-gemm-f32 pool nil nil 4 4 0 0 0 0 0 0 0 y)))
+    (check-eq "w8a8 without inputs, k = 0" 'ok (car (mt/mt-w8a8-gemm-f32 pool 4 4 0 0 0 0 0 y)))
+    (c-free s)
+    0))
+
+;; A null operand traps inside the workers. Each of them then holds 16 MiB of attention scores, so 5 rounds of 4 calls
+;; that lost them would map at least 320 MiB more. The first round warms up the allocator. The pool must still work
+;; afterwards.
+(def- test-fault ((pools (list tp/CpuPool))) -> i64 (!actors !ffi !try !dyn !fs-ro)
+  (if (null pools) 0
+    (let* ((pool (car pools)) (w (tp/cpu-pool-threads pool)) (sq 8) (sk 524288) (p (filled (fx* sk 4) 0)) (out (rand-f32 sq 1))
+           (fault '(err "ERR_WORKER"))
+           (call (lambda (q k v o) (outcome (mt/mt-sdpa-f32 pool q k v o 1 sq sk 1 nil 1.0))))
+           (faults (lambda (_i)
+                     (progn
+                       (check-eq "sdpa without q" fault (call 0 p p out)) (check-eq "sdpa without k" fault (call p 0 p out))
+                       (check-eq "sdpa without v" fault (call p p 0 out)) (check-eq "sdpa without out" fault (call p p p 0))
+                       1))))
+      (faults 0)
+      (let ((before (mapped-pages)))
+        (each faults '(1 2 3 4 5) 0)
+        (check-eq "faulting workers keep no memory" t (fx< (fx- (mapped-pages) before) 32768)))
+      (test-fault-products pool p)
+      (check-eq "pool after faults" (list 'ok (imin w sq)) (call p p p out))
+      (check-eq "attention after faults" '(0 0) (bits-of out 0 2))
+      (c-free p) (c-free out)
+      (test-fault (cdr pools)))))
+
+;; ---- Speed ----
+
+;; Nanoseconds taken by one successful call.
+(def- time-once ((f any)) -> i64 (!actors !ffi !try !dyn !io)
+  (let* ((t0 (sys-time-ns)) (r (f)))
+    (ok "timed call" r)
+    (fx- (sys-time-ns) t0)))
+
+;; Best times of 1 thread and 8 threads over n rounds, interleaved so that host noise hits both alike.
+(def- race ((f any) (p1 tp/CpuPool) (p8 tp/CpuPool) (n i64) (a i64) (b i64)) -> (list i64) (!actors !ffi !try !dyn !io)
+  (if (fx= n 0) (list a b)
+    (let* ((x (time-once (lambda () (f p1)))) (y (time-once (lambda () (f p8)))))
+      (race f p1 p8 (fx- n 1) (imin x a) (imin y b)))))
+
+;; Ratio of two integers with two decimals.
+(def- ratio ((a i64) (b i64)) -> str
+  (let ((h (fx/ (fx* a 100) b)))
+    (cat (str (fx/ h 100)) "." (if (fx< (fxmod h 100) 10) "0" "") (str (fxmod h 100)))))
+
+;; Time one kernel and print its speedup. ops is the arithmetic count of a GEMM, or 0 to print no rate.
+(def- report ((name str) (ops i64) (p1 tp/CpuPool) (p8 tp/CpuPool) (f any)) -> any (!actors !ffi !try !dyn !io)
+  (let* ((r (race f p1 p8 25 1000000000000 1000000000000)) (a (nth 0 r)) (b (nth 1 r)))
+    (print (cat "  " name ": 1T " (str (fx/ a 1000)) " us, 8T " (str (fx/ b 1000)) " us, speedup " (ratio a b) "x"
+                (if (fx= ops 0) "" (cat ", " (ratio ops a) " -> " (ratio ops b) " GOP/s"))))))
+
+;; The sizes named in the benchmark plan: 256^3 products, 4096 x 1024 rows, and B=4 H=8 S=128 D=64 attention.
+(def- speed ((p1 tp/CpuPool) (p8 tp/CpuPool)) -> any (!actors !ffi !try !dyn !io)
+  (let* ((n 256) (nn (fx* n n)) (ops (fx* 2 (fx* nn n))) (big (fx* 4096 1024))
+         (a (put-bytes (c-malloc nn) 0 nn 3 t)) (b (put-bytes (c-malloc nn) 0 nn 5 t))
+         (s (put-scales (c-malloc 4096) 0 1024 7 nil)) (x (rand-f32 big 9)) (y (rand-f32 big 11))
+         (fp8 (lambda ((ta bool) (tb bool) (blocks i64))
+                (lambda ((p tp/CpuPool)) (mt/mt-fp8-gemm-f32 p ta tb n n n a b s blocks s blocks y))))
+         (sdpa (lambda ((causal bool))
+                 (lambda ((p tp/CpuPool)) (mt/mt-sdpa-f32 p x (fx+ x 1048576) (fx+ x 2097152) y 32 128 128 64 causal 0.125)))))
+    (report "FP8 GEMM 256^3 NT, one scale" ops p1 p8 (fp8 nil t 0))
+    (report "FP8 GEMM 256^3 TN, one scale" ops p1 p8 (fp8 t nil 0))
+    (report "FP8 GEMM 256^3 NT, block-128 scales" ops p1 p8 (fp8 nil t 2))
+    (report "W8A8 GEMM 256^3" ops p1 p8 (lambda ((p tp/CpuPool)) (mt/mt-w8a8-gemm-f32 p n n n a b s s y)))
+    (report "RMSNorm 4096x1024" 0 p1 p8 (lambda ((p tp/CpuPool)) (mt/mt-rmsnorm-f32 p y x s 4096 1024 0.00001)))
+    (report "Softmax 4096x1024" 0 p1 p8 (lambda ((p tp/CpuPool)) (mt/mt-softmax-f32 p y x 4096 1024)))
+    (report "SDPA B=4 H=8 S=128 D=64" 0 p1 p8 (sdpa nil))
+    (report "SDPA B=4 H=8 S=128 D=64 causal" 0 p1 p8 (sdpa t))
+    (c-free a) (c-free b) (c-free s) (c-free x) (c-free y)
+    0))
+
+;; Groups that need no particular pool. wide is the widest pool of pools.
+(def- check-all ((pools (list tp/CpuPool)) (wide tp/CpuPool)) -> any (!actors !ffi !try !dyn !io !fs-ro)
+  (progn
+    (print (cat "  FP8 GEMM bit-exact cases: " (str (test-fp8 pools 0))))
+    (print (cat "  W8A8 GEMM bit-exact cases: " (str (test-w8a8 pools 0))))
+    (print (cat "  RMSNorm and softmax bit-exact cases: " (str (test-rows pools 0))))
+    (print (cat "  SDPA bit-exact cases: " (str (test-sdpa pools 0))))
+    (print (cat "  exact edge results: " (str (test-edges pools 0))))
+    (print (cat "  overlapping outputs refused: " (str (test-overlap pools 0))))
+    (test-overlap-verb wide)
+    (print (cat "  CUDA tensors refused: " (str (test-cuda wide))))
+    (test-empty wide)
+    (test-fault pools)
+    (print "  faulting workers free their scratch")
+    (test-bounds pools)
+    (print "  impossible dimensions refused at every width")
+    (test-errors wide)
+    (test-poisoned (car pools))))
+
+;; The checks on pools of 1, 3 and 8 threads, then those that need a parked pool, then the timings.
+(def- run-parallel () -> any (!actors !ffi !try !dyn !io !fs-ro)
+  (let* ((p1 (tp/cpu-pool-create 1)) (p3 (tp/cpu-pool-create 3)) (p8 (tp/cpu-pool-create 8)))
+    (check-eq "pool width" 8 (tp/cpu-pool-threads p8))
+    (check-all (list p1 p3 p8) p8)
+    (test-default-pool)
+    (test-closed)
+    (print "  best of 25 interleaved calls, wall clock, unpinned shared host:")
+    (speed p1 p8)
+    (check-eq "workers joined" '(0 2 7) (list (tp/cpu-pool-destroy! p1) (tp/cpu-pool-destroy! p3) (tp/cpu-pool-destroy! p8)))))
+
+;; Run every group; a failed check raises and exits nonzero. With --serial, run the checks on one thread only. A memory
+;; checker then sees just the kernels: a destroyed parked pool keeps its state words, and exited threads their TLS.
+(def main () -> i64 (!actors !ffi !try !dyn !io !fs-ro)
+  (progn
+    (if (member "--serial" (sys-argv))
+      (let ((p1 (tp/cpu-pool-create 1))) (check-all (list p1) p1))
+      (run-parallel))
+    (print "[PASS] test_cpu_mt_accel_ml")
+    0))

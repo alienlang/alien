@@ -1,0 +1,650 @@
+;;; ext/ml/rt_aln/cpu/mt_accel_ml.aln -- Multi-threaded FP8, W8A8, RMSNorm, softmax and attention kernels
+;;;
+;;; Like cpu.mt_accel, each kernel splits its output rows into contiguous chunks and runs them with
+;;; cpu-parallel-for-c! on the parked workers of a CpuPool, so a call starts no threads. One worker computes each
+;;; row, and a row's bits do not depend on the rows that share its chunk, so results are bit-identical at any width:
+;;;   mt-fp8-gemm-f32   matches fast-fp8-e4m3-gemm!
+;;;   mt-w8a8-gemm-f32  matches fast-w8a8-gemm! and the QUANT_W8A8_GEMM verb
+;;;   mt-rmsnorm-f32    matches simd-rmsnorm-f32 on every row
+;;;   mt-softmax-f32    matches CPU_SOFTMAX_FWD of the default (portable) C runtime build on every row
+;;;   mt-sdpa-f32       matches itself on one thread; see its comment for the rounding contract
+;;; NaN payloads are not specified.
+;;;
+;;; Buffers are raw host addresses and must stay valid until the call returns. Workers share only the operands and
+;;; allocate their own scratch. Kernels return (ok . chunks) or an rt error; after ERR_WORKER or ERR_OOM the output
+;;; may be partly written. Dimensions whose operands could not exist in memory give ERR_INVALID_ARG, and attention
+;;; scores that could not give ERR_OOM, before anything is read, written or allocated. An output that shares a byte with
+;;; an input gives ERR_INVALID_ARG at the same point, except that RMSNorm and softmax may run in place (dst = x). A
+;;; trap in a worker gives ERR_WORKER and frees that worker's scratch.
+;;;
+;;; Verbs take the arguments of the single-threaded verbs, with plain tensor handles and decimal numbers:
+;;;   CPU_MT_FP8_GEMM     a b scale-a scale-b M N K [NN|NT|TN|TT [f32]]  -> new f32 [M, N], as FP8_GEMM_CPU_FAST
+;;;   CPU_MT_W8A8_GEMM    a w sa sw y M N K                              -> 0, writes y, as QUANT_W8A8_GEMM
+;;;   CPU_MT_RMSNORM_F32  x w|none rows cols eps                         -> new f32 like x, as CPU_RMSNORM_FWD
+;;;   CPU_MT_SOFTMAX_F32  x rows cols                                    -> new f32 like x, as CPU_SOFTMAX_FWD
+;;;   CPU_MT_SDPA_F32     q k v BH Sq Sk D causal scale                  -> new f32 like q, as CPU_SDPA_FWD
+
+(module cpu.mt_accel_ml
+  (export mt-fp8-gemm-f32 mt-w8a8-gemm-f32 mt-rmsnorm-f32 mt-softmax-f32 mt-sdpa-f32
+          register-mt-accel-ml-verbs! register-mt-accel-ml-verbs-on!)
+  (import cpu.rt_iface :as rt)
+  (import cpu.thread_pool :as tp)
+  (import cpu.simd_kernels :as sk)
+  (import cpu.fast_lowbit_gemm :as flg)
+  (import macros :as m)
+
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-expf "expf" ((x f32)) -> f32)
+
+  ;; ---- Dispatch ----
+
+  ;; Least estimated work per chunk in picoseconds, slightly more than the 26 us that one dispatch costs.
+  (def- CHUNK-PS () -> i64 30000000)
+  ;; Estimated cost of one GEMM multiply-add in picoseconds.
+  (def- MAC-PS () -> i64 210)
+
+  ;; Smaller of two i64 values.
+  (def- fxmin2 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Items per chunk when one item runs x * y steps of ps picoseconds. Dividing in turn cannot overflow.
+  (def- grain-for ((ps i64) (x i64) (y i64)) -> i64
+    (fx+ 1 (fx/ (fx/ (fx/ (CHUNK-PS) ps) (if (fx< x 1) 1 x)) (if (fx< y 1) 1 y))))
+
+  ;; A job is a flat block, so a parked worker can read it: +0 status, +8 item count, +16 chunk count, +24 one f64
+  ;; parameter, and i64 words from +32.
+  (def- JOB-HEAD () -> i64 32)
+
+  ;; Reads word i of a job.
+  (def- job@ ((job int) (i i64)) -> i64 !ffi (ffi-read-i64-fx job (fx+ (JOB-HEAD) (fx* i 8))))
+  ;; Reads the f64 parameter of a job.
+  (def- job-param ((job int)) -> f64 !ffi (ffi-read-f64 job 24))
+  ;; First item of chunk i of a job.
+  (def- job-lo ((job int) (i i64)) -> i64 !ffi
+    (tp/cpu-chunk-lo (ffi-read-i64-fx job 8) (ffi-read-i64-fx job 16) i))
+
+  ;; Stores the words of a job from byte offset off on.
+  (def- put-words! ((job int) (off i64) (words (list i64))) -> i64 !ffi
+    (if (null words) 0
+      (progn
+        (ffi-write-i64 job off (car words))
+        (put-words! job (fx+ off 8) (cdr words)))))
+
+  ;; Ends a chunk. The pool reads 0 as failure, and the reason stays in the job for the caller.
+  (def- finish-chunk ((job int) (status i64)) -> i64 !ffi
+    (if (fx= status 0) 1
+      (progn (ffi-atomic-store-rel-i64! job 0 status) 0)))
+
+  ;; Replaces the pool's generic worker error when a worker reported a failed allocation.
+  (def- job-result ((r (pair sym any)) (status i64)) -> (pair sym any)
+    (if (and (eq (car r) 'err) (fx= status (sk/KERR-OOM)))
+      (rt/err-val "ERR_OOM" "worker workspace allocation failed")
+      r))
+
+  ;; Runs kernel over total items on at most width threads. Kernels receive chunk numbers and map them to items
+  ;; with job-lo, which lets a caller use fewer threads than the pool holds.
+  (def- run-job ((pool tp/CpuPool) (width i64) (total i64) (grain i64) (kernel int) (param f64) (words (list i64)))
+      -> (pair sym any) (!actors !ffi !try !dyn)
+    (let ((chunks (tp/cpu-chunk-count (fxmin2 width (tp/cpu-pool-threads pool)) total grain))
+          (job (c-malloc (fx+ (JOB-HEAD) (fx* (length words) 8)))))
+      (if (= job 0)
+        (rt/err-val "ERR_OOM" "job allocation failed")
+        (progn
+          (ffi-write-i64 job 0 0)
+          (ffi-write-i64 job 8 total)
+          (ffi-write-i64 job 16 chunks)
+          (ffi-write-f64 job 24 param)
+          (put-words! job (JOB-HEAD) words)
+          (let* ((r (tp/cpu-parallel-for-c! pool chunks 1 kernel job))
+                 (status (ffi-read-i64-fx job 0)))
+            (c-free job)
+            (job-result r status))))))
+
+  ;; Error for arguments that do not describe a valid operand.
+  (def- bad-arg ((msg str)) -> (pair sym any) (rt/err-val "ERR_INVALID_ARG" msg))
+
+  ;; Largest byte extent of one operand or workspace: 2^56, the end of the widest 64-bit user address space. Item
+  ;; counts, byte offsets and addresses stay exact below it.
+  (def- MAX-BYTES () -> i64 72057594037927936)
+
+  ;; True when the product of nonnegative dims is a possible extent in bytes. shape-numel divides before it
+  ;; multiplies and returns -1 for a product that does not fit an i64.
+  (def- bytes-fit? ((dims (list i64))) -> bool
+    (let ((b (rt/shape-numel dims))) (and (fx>= b 0) (fx<= b (MAX-BYTES)))))
+
+  ;; True when [p, p + n) and [q, q + m) share a byte. Only the distance between the starts is formed, so no end
+  ;; address can overflow. An empty range, or a size of -1 for one that cannot exist, overlaps nothing.
+  (def- overlap? ((p i64) (n i64) (q i64) (m i64)) -> bool
+    (and (fx> n 0) (fx> m 0) (if (fx< p q) (fx< (fx- q p) n) (fx< (fx- p q) m))))
+
+  ;; Refuses an output of n bytes at p that shares a byte with an input. inputs alternates addresses and byte sizes.
+  (def- check-apart ((p i64) (n i64) (inputs (list i64))) -> (pair sym any)
+    (cond
+      ((null inputs) (rt/ok-val 0))
+      ((overlap? p n (car inputs) (cadr inputs)) (bad-arg "output overlaps an input"))
+      (t (check-apart p n (cddr inputs)))))
+
+  ;; Checks a [rows, cols] f32 row kernel: sizes, then dst against x, which it may equal but not partly overlap, and
+  ;; against the w-bytes bytes at w.
+  (def- check-rows ((dst i64) (x i64) (w i64) (w-bytes i64) (rows i64) (cols i64)) -> (pair sym any)
+    (if (or (fx< rows 0) (fx< cols 0) (not (bytes-fit? (list rows cols 4)))) (bad-arg "invalid row dimensions")
+      (let ((n (rt/shape-numel (list rows cols 4))))
+        (check-apart dst n (list x (if (fx= dst x) 0 n) w w-bytes)))))
+
+  ;; ---- Low-bit GEMM ----
+
+  ;; The low-bit kernels unpack into the workspace of an RtState, which threads must not share. Each chunk makes its
+  ;; own state: a zeroed 512-byte header, the size rt_iface defines, with no tensor table and a workspace that grows
+  ;; on use. rt-state-new would also allocate tables and raise when memory runs out.
+  (def- worker-state () -> rt/RtState !ffi (rt/make-rtstate (c-calloc 1 512)))
+  ;; Frees a worker state and its workspace, if it was allocated.
+  (def- free-state! ((st rt/RtState)) -> i64 !ffi (if (= (rt/rtstate-raw st) 0) 0 (rt/rt-state-destroy! st)))
+
+  ;; Turns the result of a low-bit kernel into a chunk status.
+  (def- status-of ((r (pair sym any))) -> i64
+    (cond
+      ((eq (car r) 'ok) 0)
+      ((equal (rt/rterr-code (cdr r)) "ERR_OOM") (sk/KERR-OOM))
+      (t (sk/KERR-ARG))))
+
+  ;; Traps on a null operand of a low-bit product. Each chunk calls this first: the GEMM would trap only after it
+  ;; allocated a workspace that nobody could free, and a row offset would turn a null base into a wild address. Without
+  ;; depth only the output is used.
+  (def- check-product ((k i64) (a i64) (b i64) (sa i64) (sb i64) (out i64)) -> i64
+    (if (or (= out 0) (and (fx> k 0) (or (= a 0) (= b 0) (= sa 0) (= sb 0))))
+      (error "null low-bit GEMM operand")
+      0))
+
+  ;; GEMM rows are dealt in fours, the height of the kernel's register tile. A shorter chunk would cost as much.
+  (def- row-tiles ((m i64) (n i64)) -> i64 (if (fx= n 0) 0 (fxshr (fx+ m 3) 2)))
+  ;; Row tiles per chunk for an n x k product per row.
+  (def- tile-grain ((n i64) (k i64)) -> i64 (grain-for (fx* 4 (MAC-PS)) n k))
+
+  ;; Copies columns [c, c + w) of a k x ld byte matrix into a k x w matrix.
+  (def- gather-cols ((dst i64) (src i64) (ld i64) (c i64) (w i64) (p i64) (k i64)) -> i64 !ffi
+    (if (fx>= p k) dst
+      (progn
+        (rt/rt-memcpy (fx+ dst (fx* p w)) (fx+ src (fx+ (fx* p ld) c)) w)
+        (gather-cols dst src ld c w (fx+ p 1) k))))
+
+  ;; Rows [r0, r1) of an FP8 product with their operand A already at `a` as a matrix of just those rows.
+  (def- fp8-rows ((job int) (st rt/RtState) (a i64) (r0 i64) (r1 i64)) -> i64 !ffi
+    (let ((n (job@ job 1)))
+      (status-of
+        (flg/fast-fp8-e4m3-gemm! st (fx= (job@ job 3) 1) (fx= (job@ job 4) 1) (fx- r1 r0) n (job@ job 2)
+                                 a (job@ job 6)
+                                 (fx+ (job@ job 7) (fx* (fx* r0 (job@ job 8)) 4)) (job@ job 8)
+                                 (job@ job 9) (job@ job 10)
+                                 (fx+ (job@ job 11) (fx* (fx* r0 n) 4))))))
+
+  ;; One FP8 row range. Rows of a transposed A are columns in memory, so a partial range is first gathered.
+  (def- fp8-chunk ((lo i64) (hi i64) (job int)) -> i64 !ffi
+    (progn
+      (check-product (job@ job 2) (job@ job 5) (job@ job 6) (job@ job 7) (job@ job 9) (job@ job 11))
+      (let* ((m (job@ job 0))
+             (k (job@ job 2))
+             (a (job@ job 5))
+             (r0 (fx* (job-lo job lo) 4))
+             (r1 (fxmin2 m (fx* (job-lo job hi) 4)))
+             (w (fx- r1 r0))
+             (gather (and (fx= (job@ job 3) 1) (fx< w m)))
+             (st (worker-state))
+             (own (if gather (c-malloc (fx+ 1 (fx* w k))) 0)))
+        (unwind-protect
+          (finish-chunk job
+            (cond
+              ((or (= (rt/rtstate-raw st) 0) (and gather (= own 0))) (sk/KERR-OOM))
+              (gather (fp8-rows job st (gather-cols own a m r0 w 0 k) r0 r1))
+              ((fx= (job@ job 3) 1) (fp8-rows job st a r0 r1))
+              (t (fp8-rows job st (fx+ a (fx* r0 k)) r0 r1))))
+          (c-free own)
+          (free-state! st)))))
+
+  ;; mt-fp8-gemm-f32 on at most width threads.
+  (def- fp8-gemm-on ((width i64) (pool tp/CpuPool) (ta bool) (tb bool) (m i64) (n i64) (k i64) (a i64) (b i64)
+                     (sa i64) (sa-blocks i64) (sb i64) (sb-blocks i64) (c i64))
+      -> (pair sym any) (!actors !ffi !try !dyn)
+    (m/let-ok ((_dims (flg/lowbit-gemm-check m n k 1 sa-blocks sb-blocks))
+               (_apart (check-apart c (rt/shape-numel (list m n 4))
+                                    (list a (rt/shape-numel (list m k)) b (rt/shape-numel (list n k))
+                                          sa (if (fx= sa-blocks 0) 4 (rt/shape-numel (list m sa-blocks 4)))
+                                          sb (if (fx= sb-blocks 0) 4 (rt/shape-numel (list n sb-blocks 4)))))))
+      (run-job pool width (row-tiles m n) (tile-grain n k)
+               (ffi-callback fp8-chunk ((lo i64) (hi i64) (job c-ptr)) -> i64) 0.0
+               (list m n k (if ta 1 0) (if tb 1 0) a b sa sa-blocks sb sb-blocks c))))
+
+  ;; f32 c[m,n] = op(a) * op(b) over E4M3FN bytes with the arguments of fast-fp8-e4m3-gemm!: a block count of 0 means
+  ;; one scale, otherwise sa holds that many per row of op(a) and sb per column of op(b), one for each 128 of depth, and
+  ;; a count that does not cover k is an error.
+  ;; K = 0 stores zeros. A c that overlaps an operand is an error.
+  (def mt-fp8-gemm-f32 ((pool tp/CpuPool) (ta bool) (tb bool) (m i64) (n i64) (k i64) (a i64) (b i64)
+                        (sa i64) (sa-blocks i64) (sb i64) (sb-blocks i64) (c i64))
+      -> (pair sym any) (!actors !ffi !try !dyn)
+    (fp8-gemm-on (tp/cpu-pool-threads pool) pool ta tb m n k a b sa sa-blocks sb sb-blocks c))
+
+  ;; One W8A8 row range.
+  (def- w8a8-chunk ((lo i64) (hi i64) (job int)) -> i64 !ffi
+    (progn
+      (check-product (job@ job 2) (job@ job 3) (job@ job 4) (job@ job 5) (job@ job 6) (job@ job 7))
+      (let* ((n (job@ job 1)) (k (job@ job 2)) (st (worker-state))
+             (r0 (fx* (job-lo job lo) 4)) (r1 (fxmin2 (job@ job 0) (fx* (job-lo job hi) 4))))
+        (unwind-protect
+          (finish-chunk job
+            (if (= (rt/rtstate-raw st) 0) (sk/KERR-OOM)
+              (status-of (flg/fast-w8a8-gemm! st (fx- r1 r0) n k (fx+ (job@ job 3) (fx* r0 k)) (job@ job 4)
+                                              (fx+ (job@ job 5) (fx* r0 4)) (job@ job 6)
+                                              (fx+ (job@ job 7) (fx* (fx* r0 n) 4))))))
+          (free-state! st)))))
+
+  ;; mt-w8a8-gemm-f32 on at most width threads.
+  (def- w8a8-gemm-on ((width i64) (pool tp/CpuPool) (m i64) (n i64) (k i64) (a i64) (w i64) (sa i64) (sw i64) (y i64))
+      -> (pair sym any) (!actors !ffi !try !dyn)
+    (m/let-ok ((_dims (flg/lowbit-gemm-check m n k 1 0 0))
+               (_apart (check-apart y (rt/shape-numel (list m n 4))
+                                    (list a (rt/shape-numel (list m k)) w (rt/shape-numel (list n k))
+                                          sa (rt/shape-numel (list m 4)) sw (rt/shape-numel (list n 4))))))
+      (run-job pool width (row-tiles m n) (tile-grain n k)
+               (ffi-callback w8a8-chunk ((lo i64) (hi i64) (job c-ptr)) -> i64) 0.0
+               (list m n k a w sa sw y))))
+
+  ;; f32 y[i,j] = (a[i,:] . w[j,:]) * sa[i] * sw[j] over signed bytes a[m,k] and w[n,k]. The dot product is exact.
+  ;; K = 0 stores zeros. A y that overlaps an operand is an error.
+  (def mt-w8a8-gemm-f32 ((pool tp/CpuPool) (m i64) (n i64) (k i64) (a i64) (w i64) (sa i64) (sw i64) (y i64))
+      -> (pair sym any) (!actors !ffi !try !dyn)
+    (w8a8-gemm-on (tp/cpu-pool-threads pool) pool m n k a w sa sw y))
+
+  ;; ---- Row kernels ----
+
+  ;; Normalizes rows [r, end).
+  (def- rmsnorm-rows ((dst i64) (x i64) (w i64) (cols i64) (eps f64) (r i64) (end i64)) -> i64 !ffi
+    (if (fx>= r end) 0
+      (let ((off (fx* (fx* r cols) 4)))
+        (sk/simd-rmsnorm-f32 (fx+ dst off) (fx+ x off) w cols eps)
+        (rmsnorm-rows dst x w cols eps (fx+ r 1) end))))
+
+  ;; One share of the RMSNorm rows.
+  (def- rmsnorm-chunk ((lo i64) (hi i64) (job int)) -> i64 !ffi
+    (progn
+      (rmsnorm-rows (job@ job 0) (job@ job 1) (job@ job 2) (job@ job 3) (job-param job) (job-lo job lo) (job-lo job hi))
+      1))
+
+  ;; mt-rmsnorm-f32 on at most width threads.
+  (def- rmsnorm-on ((width i64) (pool tp/CpuPool) (dst i64) (x i64) (w i64) (rows i64) (cols i64) (eps f64))
+      -> (pair sym any) (!actors !ffi !try !dyn)
+    (m/let-ok ((_args (check-rows dst x w (if (= w 0) 0 (rt/shape-numel (list cols 4))) rows cols)))
+      (run-job pool width (if (fx= cols 0) 0 rows) (grain-for 1000 cols 1)
+               (ffi-callback rmsnorm-chunk ((lo i64) (hi i64) (job c-ptr)) -> i64) eps (list dst x w cols))))
+
+  ;; dst[r,i] = x[r,i] / sqrt(mean(x[r,:]^2) + eps) * w[i] over an f32 [rows, cols] matrix. w = 0 means no weight. dst
+  ;; may equal x; any other overlap with x or w is an error.
+  (def mt-rmsnorm-f32 ((pool tp/CpuPool) (dst i64) (x i64) (w i64) (rows i64) (cols i64) (eps f64))
+      -> (pair sym any) (!actors !ffi !try !dyn)
+    (rmsnorm-on (tp/cpu-pool-threads pool) pool dst x w rows cols eps))
+
+  ;; Negative infinity.
+  (def- NEG-INF () -> f64 (f64/ -1.0 0.0))
+  ;; Rounds to the nearest f32.
+  (def- to-f32 ((v f64)) -> f64 (f32-bits->f64 (f64->f32-bits v)))
+
+  ;; Largest of m and x[i..n), ignoring NaN.
+  (def- row-max ((x i64) (i i64) (n i64) (m f64)) -> f64 !ffi
+    (if (fx>= i n) m
+      (let ((v (ffi-read-f32 x (fx* i 4)))) (row-max x (fx+ i 1) n (if (f64> v m) v m)))))
+
+  ;; Stores e^(x[i] - top) as f32 for i in [i, n) and returns the f64 sum of the stored values.
+  (def- exp-row ((dst i64) (x i64) (top f64) (i i64) (n i64) (sum f64)) -> f64 !ffi
+    (if (fx>= i n) sum
+      (let* ((d (f64- (ffi-read-f32 x (fx* i 4)) top)) (e (if (f64< d -104.0) 0.0 (c-expf d))))
+        (ffi-write-f32 dst (fx* i 4) e)
+        (exp-row dst x top (fx+ i 1) n (f64+ sum e)))))
+
+  ;; Softmax of one row whose largest element is top. This is the arithmetic of the portable CPU_SOFTMAX_FWD, bit for
+  ;; bit: expf from the same libm, an f64 sum of the rounded exponentials, and an f32 product with the f32 reciprocal of
+  ;; that sum. simd-softmax-f32 keeps the sum and the reciprocal wider, which changes some last bits, and C builds for
+  ;; AVX-512 have their own exponential, which differs by a few units in the last place. A row holding NaN or +inf, or
+  ;; only -inf, becomes all NaN.
+  (def- softmax-row ((dst i64) (x i64) (top f64) (n i64)) -> i64 !ffi
+    (sk/simd-scale-f32 dst (to-f32 (f64/ 1.0 (exp-row dst x top 0 n 0.0))) dst n))
+
+  ;; Applies softmax to rows [r, end).
+  (def- softmax-rows ((dst i64) (x i64) (cols i64) (r i64) (end i64)) -> i64 !ffi
+    (if (fx>= r end) 0
+      (let ((off (fx* (fx* r cols) 4)))
+        (softmax-row (fx+ dst off) (fx+ x off) (row-max (fx+ x off) 0 cols (NEG-INF)) cols)
+        (softmax-rows dst x cols (fx+ r 1) end))))
+
+  ;; One share of the softmax rows.
+  (def- softmax-chunk ((lo i64) (hi i64) (job int)) -> i64 !ffi
+    (progn (softmax-rows (job@ job 0) (job@ job 1) (job@ job 2) (job-lo job lo) (job-lo job hi)) 1))
+
+  ;; mt-softmax-f32 on at most width threads.
+  (def- softmax-on ((width i64) (pool tp/CpuPool) (dst i64) (x i64) (rows i64) (cols i64))
+      -> (pair sym any) (!actors !ffi !try !dyn)
+    (m/let-ok ((_args (check-rows dst x 0 0 rows cols)))
+      (run-job pool width (if (fx= cols 0) 0 rows) (grain-for 8100 cols 1)
+               (ffi-callback softmax-chunk ((lo i64) (hi i64) (job c-ptr)) -> i64) 0.0 (list dst x cols))))
+
+  ;; Softmax of every row of an f32 [rows, cols] matrix, with the row maximum subtracted first so that no exponential
+  ;; overflows. dst may equal x but not partly overlap it. See softmax-row for the arithmetic.
+  (def mt-softmax-f32 ((pool tp/CpuPool) (dst i64) (x i64) (rows i64) (cols i64))
+      -> (pair sym any) (!actors !ffi !try !dyn)
+    (softmax-on (tp/cpu-pool-threads pool) pool dst x rows cols))
+
+  ;; ---- Attention ----
+
+  ;; One attention call over q[bh,sq,d], k[bh,sk,d] and v[bh,sk,d], and one worker's scratch p for scores.
+  (struct Attn
+    (q i64) (k i64) (v i64) (out i64) (sq i64) (sk i64) (d i64) (causal bool) (scale f64) (p i64))
+
+  ;; Query rows handled together. A causal block computes scores up to the last key any of its rows sees, so smaller
+  ;; blocks waste less there.
+  (def- block-rows ((causal bool)) -> i64 (if causal 32 128))
+
+  ;; Keys that query i sees: all, or in causal mode those up to its own position with both sequences aligned at the
+  ;; end. This can be none when there are fewer keys than queries.
+  (def- visible ((g Attn) (i i64)) -> i64
+    (if (attn-causal g)
+      (let ((n (fx+ (fx- (attn-sk g) (attn-sq g)) (fx+ i 1)))) (if (fx< n 0) 0 n))
+      (attn-sk g)))
+
+  ;; True when every element of x[i..n) is -inf.
+  (def- all-neg-inf? ((x i64) (i i64) (n i64)) -> bool !ffi
+    (or (fx>= i n) (and (f64= (ffi-read-f32 x (fx* i 4)) (NEG-INF)) (all-neg-inf? x (fx+ i 1) n))))
+
+  ;; Turns scores into weights for rows [j, b) of the block that starts at query i. Keys a row cannot see get 0, and so
+  ;; does every key of a row whose visible scores are all -inf, which softmax alone would make NaN.
+  (def- weigh-rows ((g Attn) (i i64) (j i64) (b i64) (keys i64)) -> i64 !ffi
+    (if (fx>= j b) 0
+      (let* ((row (fx+ (attn-p g) (fx* (fx* j keys) 4))) (n (visible g (fx+ i j))) (top (row-max row 0 n (NEG-INF)))
+             (used (if (and (f64= top (NEG-INF)) (all-neg-inf? row 0 n)) 0 n)))
+        (softmax-row row row top used)
+        (rt/rt-memset (fx+ row (fx* used 4)) 0 (fx* (fx- keys used) 4))
+        (weigh-rows g i (fx+ j 1) b keys))))
+
+  ;; True when v is neither infinite nor NaN.
+  (def- finite? ((v f64)) -> bool (f64= (f64- v v) 0.0))
+
+  ;; True when all n values at x are finite. Squares of f32 values cannot overflow the f64 sum.
+  (def- all-finite? ((x i64) (n i64)) -> bool !ffi (finite? (sk/simd-dot-f32 x x n)))
+
+  ;; acc plus the sum of p[j] * (v[j * ld] - mid) over [j, n).
+  (def- sum-about ((p i64) (v i64) (ld i64) (mid f64) (j i64) (n i64) (acc f64)) -> f64 !ffi
+    (if (fx>= j n) acc
+      (sum-about p v ld mid (fx+ j 1) n
+                 (f64+ acc (f64* (ffi-read-f32 p (fx* j 4)) (f64- (ffi-read-f32 v (fx* (fx* j ld) 4)) mid))))))
+
+  ;; Recomputes an output o that overflowed although all its n values are finite: rounded weights can sum to slightly
+  ;; more than 1. As in CPU_SDPA_FWD, sums around the middle of the values and clamps to their range [lo, hi], which
+  ;; this finds first. A value that is infinite or NaN explains the result, which then stays.
+  (def- refit-value ((o i64) (p i64) (v i64) (ld i64) (j i64) (n i64) (lo f64) (hi f64)) -> i64 !ffi
+    (if (fx>= j n)
+      (let* ((mid (f64+ (f64* 0.5 lo) (f64* 0.5 hi))) (r (f64+ mid (sum-about p v ld mid 0 n 0.0))))
+        (ffi-write-f32 o 0 (cond ((f64< r lo) lo) ((f64> r hi) hi) (t r)))
+        0)
+      (let ((x (ffi-read-f32 v (fx* (fx* j ld) 4))))
+        (if (finite? x) (refit-value o p v ld (fx+ j 1) n (if (f64< x lo) x lo) (if (f64> x hi) x hi)) 0))))
+
+  ;; Applies refit-value to the outputs [c, d) of one row that are not finite.
+  (def- refit-row ((o i64) (p i64) (v i64) (c i64) (d i64) (n i64)) -> i64 !ffi
+    (if (fx>= c d) 0
+      (let ((at (fx* c 4)))
+        (if (finite? (ffi-read-f32 o at)) 0 (refit-value (fx+ o at) p (fx+ v at) d 0 n (f64/ 1.0 0.0) (NEG-INF)))
+        (refit-row o p v (fx+ c 1) d n))))
+
+  ;; Repairs one output row that is not finite, given its weights over n visible keys. Without a weight above 0 the row
+  ;; is 0, whatever the values are. NaN weights keep the row NaN. Otherwise hidden keys may have leaked in, because even
+  ;; a zero weight turns an infinite or NaN value into NaN: redo the row over its visible keys, then refit overflows.
+  (def- repair-row ((o i64) (p i64) (v i64) (d i64) (n i64) (keys i64)) -> i64 !ffi
+    (let ((norm (sk/simd-dot-f32 p p n)))
+      (cond
+        ((f64= norm 0.0) (rt/rt-memset o 0 (fx* d 4)))
+        ((not (finite? norm)) 0)
+        (t (let ((rc (if (fx= n keys) 0 (sk/simd-gemm-f32 nil nil 1 d n 1.0 p n v d 0.0 o d))))
+             (if (fx< rc 0) rc (refit-row o p v 0 d n)))))))
+
+  ;; Repairs the rows [j, b) of a block that are not finite. Finite rows already hold their exact bits.
+  (def- repair-rows ((g Attn) (v i64) (out i64) (i i64) (j i64) (b i64) (keys i64)) -> i64 !ffi
+    (if (fx>= j b) 0
+      (let* ((d (attn-d g)) (o (fx+ out (fx* (fx* j d) 4)))
+             (rc (if (all-finite? o d) 0
+                   (repair-row o (fx+ (attn-p g) (fx* (fx* j keys) 4)) v d (visible g (fx+ i j)) keys))))
+        (if (fx< rc 0) rc (repair-rows g v out i (fx+ j 1) b keys)))))
+
+  ;; Scores b queries at q against keys keys at k. A GEMM with factor 0 would not read its operands, so a zero scale is
+  ;; applied afterwards: a NaN or infinite product must still give NaN.
+  (def- score-block ((g Attn) (q i64) (k i64) (b i64) (keys i64)) -> i64 !ffi
+    (let* ((d (attn-d g)) (p (attn-p g)) (zero (f64= (attn-scale g) 0.0))
+           (rc (sk/simd-gemm-f32 nil t b keys d (if zero 1.0 (attn-scale g)) q d k d 0.0 p keys)))
+      (if (or (fx< rc 0) (not zero)) rc (sk/simd-scale-f32 p 0.0 p (fx* b keys)))))
+
+  ;; Computes b query rows from query i of head h: scores, weights, then the weighted sum of values.
+  (def- attend-block ((g Attn) (h i64) (i i64) (b i64)) -> i64 !ffi
+    (let* ((d (attn-d g)) (p (attn-p g)) (keys (visible g (fx+ i (fx- b 1))))
+           (qo (fx* (fx* (fx+ (fx* h (attn-sq g)) i) d) 4)) (ko (fx* (fx* (fx* h (attn-sk g)) d) 4))
+           (v (fx+ (attn-v g) ko)) (out (fx+ (attn-out g) qo))
+           (rc (score-block g (fx+ (attn-q g) qo) (fx+ (attn-k g) ko) b keys)))
+      (if (fx< rc 0) rc
+        (progn
+          (weigh-rows g i 0 b keys)
+          (let ((rc (sk/simd-gemm-f32 nil nil b d keys 1.0 p keys v d 0.0 out d)))
+            (if (fx< rc 0) rc (repair-rows g v out i 0 b keys)))))))
+
+  ;; Computes query rows [r, end), numbered through all heads, in blocks that stay inside one head.
+  (def- attend-rows ((g Attn) (r i64) (end i64)) -> i64 !ffi
+    (if (fx>= r end) 0
+      (let* ((sq (attn-sq g)) (h (fx/ r sq)) (i (fx- r (fx* h sq)))
+             (b (fxmin2 (block-rows (attn-causal g)) (fxmin2 (fx- end r) (fx- sq i))))
+             (rc (attend-block g h i b)))
+        (if (fx< rc 0) rc (attend-rows g (fx+ r b) end)))))
+
+  ;; Traps on a null operand. The GEMM would trap too, but only after it allocated a workspace that nobody could free.
+  (def- check-operands ((g Attn)) -> i64
+    (if (or (= (attn-q g) 0) (= (attn-out g) 0) (and (fx> (attn-sk g) 0) (or (= (attn-k g) 0) (= (attn-v g) 0))))
+      (error "null attention operand")
+      0))
+
+  ;; One share of the query rows, with its own score block, which is freed even when the work traps.
+  (def- sdpa-chunk ((lo i64) (hi i64) (job int)) -> i64 !ffi
+    (let* ((sq (job@ job 4)) (sk (job@ job 5)) (causal (fx= (job@ job 7) 1))
+           (p (c-malloc (fx+ 4 (fx* (fx* (fxmin2 sq (block-rows causal)) sk) 4)))))
+      (if (= p 0) (finish-chunk job (sk/KERR-OOM))
+        (unwind-protect
+          (let ((g (make-attn (job@ job 0) (job@ job 1) (job@ job 2) (job@ job 3) sq sk (job@ job 6) causal
+                              (job-param job) p)))
+            (check-operands g)
+            (finish-chunk job (attend-rows g (job-lo job lo) (job-lo job hi))))
+          (c-free p)))))
+
+  ;; Checks attention sizes: the blocks q, out, k and v, then the scores that sdpa-chunk allocates. An empty output
+  ;; touches none of them.
+  (def- sdpa-check ((bh i64) (sq i64) (sk i64) (d i64) (causal bool)) -> (pair sym any)
+    (cond
+      ((or (fx< bh 0) (fx< sq 0) (fx< sk 0) (fx< d 0)) (bad-arg "negative attention dimension"))
+      ((or (fx= bh 0) (fx= sq 0) (fx= d 0)) (rt/ok-val 0))
+      ((not (and (bytes-fit? (list bh sq d 4)) (bytes-fit? (list bh sk d 4))))
+       (bad-arg "attention dimensions are too large"))
+      ((not (bytes-fit? (list (fxmin2 sq (block-rows causal)) sk 4)))
+       (rt/err-val "ERR_OOM" "attention score workspace is too large"))
+      (t (rt/ok-val 0))))
+
+  ;; mt-sdpa-f32 on at most width threads. Query rows of all heads form one range, so a chunk holds whole heads when
+  ;; the thread count divides them, and a single head still runs in parallel. Later causal rows cost more, so with
+  ;; fewer heads than threads causal chunks are uneven.
+  (def- sdpa-on ((width i64) (pool tp/CpuPool) (q i64) (k i64) (v i64) (out i64) (bh i64) (sq i64) (sk i64) (d i64)
+                 (causal bool) (scale f64)) -> (pair sym any) (!actors !ffi !try !dyn)
+    (m/let-ok ((_dims (sdpa-check bh sq sk d causal))
+               (_apart (let ((n (rt/shape-numel (list bh sk d 4))) (qn (rt/shape-numel (list bh sq d 4))))
+                         (check-apart out qn (list q qn k n v n)))))
+      (run-job pool width (if (fx= d 0) 0 (fx* bh sq)) (grain-for (MAC-PS) sk (fx+ 38 (fx* d 2)))
+               (ffi-callback sdpa-chunk ((lo i64) (hi i64) (job c-ptr)) -> i64) (to-f32 scale)
+               (list q k v out sq sk d (if causal 1 0)))))
+
+  ;; out[h,i,:] = sum over j of softmax(scale * q[h,i,:] . k[h,:,:])[j] * v[h,j,:] over dense f32 blocks q and out
+  ;; [bh,sq,d], k and v [bh,sk,d], where bh is batch * heads and scale is usually 1 / sqrt(d). Causal mode limits
+  ;; query i to keys j <= i + sk - sq, and hidden keys never affect a result, even if they hold NaN. Edge cases follow
+  ;; CPU_SDPA_FWD: a row that sees no key, or only scores of -inf, is 0; a NaN score, which a NaN key gives at any
+  ;; scale, makes the row NaN; finite values never overflow. The scale is rounded to f32 as there. Scores, weights and
+  ;; outputs are each summed in f64 and stored as f32, so last bits can differ from it. An out that overlaps an input is
+  ;; an error.
+  (def mt-sdpa-f32 ((pool tp/CpuPool) (q i64) (k i64) (v i64) (out i64) (bh i64) (sq i64) (sk i64) (d i64)
+                    (causal bool) (scale f64)) -> (pair sym any) (!actors !ffi !try !dyn)
+    (sdpa-on (tp/cpu-pool-threads pool) pool q k v out bh sq sk d causal scale))
+
+  ;; ---- Verb arguments ----
+
+  ;; Refuses a call that has the wrong number of arguments or a runtime state these kernels cannot use.
+  (def- check-call ((st rt/RtState) (arity-ok bool)) -> (pair sym any) !ffi
+    (cond
+      ((rt/rt-poisoned? st) (rt/err-val "ERR_SESSION_POISONED" "runtime state is poisoned"))
+      ((rt/rt-is-cuda st) (rt/err-val "ERR_NO_CUDA" "CPU_MT verbs need a CPU runtime"))
+      ((not arity-ok) (bad-arg "wrong number of arguments"))
+      (t (rt/ok-val 0))))
+
+  ;; Reads a host tensor of the given dtype. Every tensor argument passes here before its data pointer is used.
+  (def- arg-host ((st rt/RtState) (args (list str)) (i i64) (name str) (dtype i64)) -> (pair sym any) !ffi
+    (m/let-ok ((x (rt/arg-tensor st args i name)))
+      (cond
+        ((rt/tensorslot-is-cuda x) (rt/err-val "ERR_NO_CUDA" (cat name " must be a host tensor")))
+        ((and (= (rt/tensorslot-host-ptr x) 0) (fx> (rt/tensorslot-numel x) 0))
+         (bad-arg (cat name " has no host storage")))
+        ((fx= (rt/tensorslot-dtype x) dtype) (rt/ok-val x))
+        (t (rt/err-val "ERR_DTYPE" (cat name " must have dtype " (rt/dtype-to-str dtype)))))))
+
+  ;; Reads a tensor of the given dtype and exact shape, and returns its data pointer.
+  (def- arg-shaped ((st rt/RtState) (args (list str)) (i i64) (name str) (dtype i64) (shape (list i64)))
+      -> (pair sym any) !ffi
+    (m/let-ok ((x (arg-host st args i name dtype)))
+      (if (equal (rt/tensorslot-shape x) shape) (rt/ok-val (rt/tensorslot-host-ptr x))
+        (rt/err-val "ERR_SHAPE" (cat "wrong shape for " name)))))
+
+  ;; Reads an f32 tensor of any shape that holds the elements of dims.
+  (def- arg-block ((st rt/RtState) (args (list str)) (i i64) (name str) (dims (list i64))) -> (pair sym any) !ffi
+    (m/let-ok ((x (arg-host st args i name (rt/DT-F32))))
+      (if (fx= (rt/tensorslot-numel x) (rt/shape-numel dims)) (rt/ok-val x)
+        (rt/err-val "ERR_SHAPE" (cat name " does not match the given dimensions")))))
+
+  ;; True when f32 scales [i, n) are finite and positive, or zero where zero-ok is set.
+  (def- scales-ok? ((p i64) (i i64) (n i64) (zero-ok bool)) -> bool !ffi
+    (or (fx>= i n)
+        (let ((s (ffi-read-f32 p (fx* i 4))))
+          (and (or (f64> s 0.0) (and zero-ok (f64= s 0.0))) (f64= (f64- s s) 0.0)
+               (scales-ok? p (fx+ i 1) n zero-ok)))))
+
+  ;; Checks an FP8 scale tensor and returns its block count per row or column, 0 for a scalar.
+  (def- scale-blocks ((s rt/TensorSlot) (outer i64) (k i64)) -> (pair sym any) !ffi
+    (let* ((shape (rt/tensorslot-shape s)) (blocks (fx+ (fxshr (fx- k 1) 7) 1))
+           (scalar (or (null shape) (equal shape (list 1)))))
+      (cond
+        ((not (or scalar (equal shape (list outer blocks)))) (rt/err-val "ERR_SHAPE" "invalid FP8 scale shape"))
+        ((not (scales-ok? (rt/tensorslot-host-ptr s) 0 (rt/tensorslot-numel s) nil))
+         (bad-arg "FP8 scales must be finite and positive"))
+        (t (rt/ok-val (if scalar 0 blocks))))))
+
+  ;; Allocates an f32 result, runs (fill pointer) into it, and returns its handle, or frees it on an error.
+  (def- into-new ((st rt/RtState) (shape (list i64)) (fill any)) -> (pair sym any) (!actors !ffi !try !dyn)
+    (m/let-ok ((out (rt/rt-tensor-alloc! st (rt/DT-F32) shape nil)))
+      (let ((r (fill (rt/tensorslot-host-ptr out))))
+        (if (eq (car r) 'ok) (rt/ok-val (rt/tensorslot-handle out))
+          (progn (rt/rt-tensor-free! st (rt/tensorslot-handle out)) r)))))
+
+  ;; ---- Verbs ----
+
+  ;; Checks the operands of an FP8 product whose sizes and layout are known, then runs it.
+  (def- run-fp8 ((pool tp/CpuPool) (st rt/RtState) (args (list str)) (rows i64) (n i64) (k i64) (ta bool) (tb bool))
+      -> (pair sym any) (!actors !ffi !try !dyn)
+    (m/let-ok ((a (arg-shaped st args 0 "a" (rt/DT-U8) (if ta (list k rows) (list rows k))))
+               (b (arg-shaped st args 1 "b" (rt/DT-U8) (if tb (list n k) (list k n))))
+               (sa (arg-host st args 2 "scale-a" (rt/DT-F32))) (sb (arg-host st args 3 "scale-b" (rt/DT-F32)))
+               (na (scale-blocks sa rows k)) (nb (scale-blocks sb n k)))
+      (into-new st (list rows n)
+        (lambda ((c i64))
+          (fp8-gemm-on (rt/rt-num-threads st) pool ta tb rows n k a b (rt/tensorslot-host-ptr sa) na
+                       (rt/tensorslot-host-ptr sb) nb c)))))
+
+  ;; CPU_MT_FP8_GEMM: sizes, then the optional layout and output dtype.
+  (def- verb-fp8 ((pool tp/CpuPool) (st rt/RtState) (args (list str))) -> (pair sym any) (!actors !ffi !try !dyn)
+    (let ((argc (length args)))
+      (m/let-ok ((_ (check-call st (and (fx>= argc 7) (fx<= argc 9))))
+                 (rows (rt/arg-i64 args 4 "M")) (n (rt/arg-i64 args 5 "N")) (k (rt/arg-i64 args 6 "K")))
+        (let ((layout (if (fx>= argc 8) (nth 7 args) "NN")))
+          (cond
+            ((or (fx<= rows 0) (fx<= n 0) (fx<= k 0)) (bad-arg "FP8 GEMM dimensions must be positive"))
+            ((not (or (equal layout "NN") (equal layout "NT") (equal layout "TN") (equal layout "TT")))
+             (bad-arg "FP8 GEMM layout must be NN, NT, TN, or TT"))
+            ((and (fx= argc 9) (not (fx= (rt/dtype-from-str (nth 8 args)) (rt/DT-F32))))
+             (rt/err-val "ERR_DTYPE" "multi-threaded FP8 GEMM output must be f32"))
+            (t (run-fp8 pool st args rows n k (fx= (byte layout 0) 84) (fx= (byte layout 1) 84))))))))
+
+  ;; CPU_MT_W8A8_GEMM: checks every operand before writing y.
+  (def- verb-w8a8 ((pool tp/CpuPool) (st rt/RtState) (args (list str))) -> (pair sym any) (!actors !ffi !try !dyn)
+    (m/let-ok ((_ (check-call st (fx= (length args) 8)))
+               (rows (rt/arg-i64 args 5 "M")) (n (rt/arg-i64 args 6 "N")) (k (rt/arg-i64 args 7 "K"))
+               (_dims (if (or (fx<= rows 0) (fx<= n 0) (fx<= k 0))
+                        (rt/err-val "ERR_SHAPE" "W8A8 dimensions must be positive") (rt/ok-val 0)))
+               (_bound (if (fx<= k 131071) (rt/ok-val 0) (bad-arg "W8A8 K exceeds signed i32 accumulation bound")))
+               (a (arg-shaped st args 0 "a" (rt/DT-U8) (list rows k)))
+               (w (arg-shaped st args 1 "w" (rt/DT-U8) (list n k)))
+               (sa (arg-shaped st args 2 "sa" (rt/DT-F32) (list rows)))
+               (sw (arg-shaped st args 3 "sw" (rt/DT-F32) (list n)))
+               (y (arg-shaped st args 4 "y" (rt/DT-F32) (list rows n))))
+      (if (not (and (scales-ok? sa 0 rows t) (scales-ok? sw 0 n t)))
+        (bad-arg "W8A8 scales must be finite and nonnegative")
+        (m/let-ok ((_chunks (w8a8-gemm-on (rt/rt-num-threads st) pool rows n k a w sa sw y)))
+          (rt/ok-val 0)))))
+
+  ;; CPU_MT_RMSNORM_F32.
+  (def- verb-rmsnorm ((pool tp/CpuPool) (st rt/RtState) (args (list str))) -> (pair sym any) (!actors !ffi !try !dyn)
+    (m/let-ok ((_ (check-call st (fx= (length args) 5)))
+               (rows (rt/arg-i64 args 2 "rows")) (cols (rt/arg-i64 args 3 "cols")) (eps (rt/arg-f64 args 4 "eps"))
+               (_sizes (if (or (fx< rows 0) (fx< cols 0) (f64< eps 0.0))
+                         (bad-arg "invalid RMSNorm dimensions or epsilon") (rt/ok-val 0)))
+               (x (arg-block st args 0 "x" (list rows cols)))
+               (w (if (equal (nth 1 args) "none") (rt/ok-val nil) (arg-block st args 1 "w" (list cols)))))
+      (into-new st (rt/tensorslot-shape x)
+        (lambda ((dst i64))
+          (rmsnorm-on (rt/rt-num-threads st) pool dst (rt/tensorslot-host-ptr x)
+                      (if (null w) 0 (rt/tensorslot-host-ptr w)) rows cols eps)))))
+
+  ;; CPU_MT_SOFTMAX_F32.
+  (def- verb-softmax ((pool tp/CpuPool) (st rt/RtState) (args (list str))) -> (pair sym any) (!actors !ffi !try !dyn)
+    (m/let-ok ((_ (check-call st (fx= (length args) 3)))
+               (rows (rt/arg-i64 args 1 "rows")) (cols (rt/arg-i64 args 2 "cols"))
+               (_sizes (if (or (fx< rows 0) (fx< cols 0)) (bad-arg "negative softmax dimension") (rt/ok-val 0)))
+               (x (arg-block st args 0 "x" (list rows cols))))
+      (into-new st (rt/tensorslot-shape x)
+        (lambda ((dst i64))
+          (softmax-on (rt/rt-num-threads st) pool dst (rt/tensorslot-host-ptr x) rows cols)))))
+
+  ;; CPU_MT_SDPA_F32.
+  (def- verb-sdpa ((pool tp/CpuPool) (st rt/RtState) (args (list str))) -> (pair sym any) (!actors !ffi !try !dyn)
+    (m/let-ok ((_ (check-call st (fx= (length args) 9)))
+               (bh (rt/arg-i64 args 3 "BH")) (sq (rt/arg-i64 args 4 "Sq")) (sk (rt/arg-i64 args 5 "Sk"))
+               (d (rt/arg-i64 args 6 "D")) (causal (rt/arg-i64 args 7 "causal")) (scale (rt/arg-f64 args 8 "scale"))
+               (_sizes (if (or (fx< bh 0) (fx< sq 0) (fx< sk 0) (fx< d 0) (fx< causal 0) (fx> causal 1))
+                         (bad-arg "invalid attention dimensions or causal flag") (rt/ok-val 0)))
+               (q (arg-block st args 0 "q" (list bh sq d))) (k (arg-block st args 1 "k" (list bh sk d)))
+               (v (arg-block st args 2 "v" (list bh sk d))))
+      (into-new st (rt/tensorslot-shape q)
+        (lambda ((out i64))
+          (sdpa-on (rt/rt-num-threads st) pool (rt/tensorslot-host-ptr q) (rt/tensorslot-host-ptr k)
+                   (rt/tensorslot-host-ptr v) out bh sq sk d (fx= causal 1) scale)))))
+
+  ;; Adds the five verbs to a registry, all running on `pool`, which must stay open while they are in use. A call
+  ;; uses at most the runtime's thread count, so CPU_SET_THREADS applies up to the pool width.
+  (def register-mt-accel-ml-verbs-on! ((reg rt/VerbRegistry) (pool tp/CpuPool)) -> rt/VerbRegistry (!actors !ffi !try !dyn)
+    (let* ((reg (rt/verb-register! reg "CPU_MT_FP8_GEMM"
+                  (lambda ((st rt/RtState) (args (list str))) (verb-fp8 pool st args))))
+           (reg (rt/verb-register! reg "CPU_MT_W8A8_GEMM"
+                  (lambda ((st rt/RtState) (args (list str))) (verb-w8a8 pool st args))))
+           (reg (rt/verb-register! reg "CPU_MT_RMSNORM_F32"
+                  (lambda ((st rt/RtState) (args (list str))) (verb-rmsnorm pool st args))))
+           (reg (rt/verb-register! reg "CPU_MT_SOFTMAX_F32"
+                  (lambda ((st rt/RtState) (args (list str))) (verb-softmax pool st args)))))
+      (rt/verb-register! reg "CPU_MT_SDPA_F32"
+        (lambda ((st rt/RtState) (args (list str))) (verb-sdpa pool st args)))))
+
+  ;; Adds the five verbs on a new pool of the default width (cpu-num-threads), which lives as long as the process.
+  ;; Call it once per process; use register-mt-accel-ml-verbs-on! to share a pool with cpu.mt_accel or destroy it.
+  (def register-mt-accel-ml-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!actors !ffi !try !dyn)
+    (register-mt-accel-ml-verbs-on! reg (tp/cpu-pool-create (tp/cpu-num-threads)))))
