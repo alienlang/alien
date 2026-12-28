@@ -1451,7 +1451,7 @@
                (xa-airopt-stc-rows list
                  ("lp-c51" t nil) ("lp-c51__fx" t nil) ("__air_lam_lp-f64_f64" t nil)
                  ("lp-dir" t nil) ("lp-dir__fx" t nil) ("lp-mv" 'any nil) ("lp-mv__fx" 'any nil)
-                 ("lp-pos__fx" nil t)))
+                 ("main" nil t)))
              (xa-air-opt-lv-st-lam-pe-p fns "__air_lam_lp-lam_")
              (xa-air-opt-lv-st-lam-pe-p fns "__air_lam_call-pe-lam_1")
              (xa-air-opt-lv-st-lam-pe-p fns "__air_lam_call-pe-lam_2"))))))

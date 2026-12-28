@@ -959,10 +959,9 @@
                 (cons (put (car kd1) '__ro_fns__ (xa-air-pwf-ro-fns (nth 1 ptw) (map))) (cdr kd1)) kd1)))
     (cons ptw (xa-lvf-par-attach-kd kd2 ptw (cdr wcr) cmod prof flm on-p))))
 
-;; Compile already-lowered AIR-H functions in a parallel fused pipeline (LPT chunks + single-wave RT overlap when JIT),
-;; overlapping `bclo-tbl`, deferred `chk`, and (at `-O2`) `ipa-hrel` behind user codegen with exact hit recompilation.
+;; Compile lowered AIR-H functions in a parallel fused pipeline, overlapping `bclo-tbl`, deferred `chk`, and (at `-O2`) `ipa-hrel` behind user codegen.
 (def xa-air-m4b-finish-hmod-par (cmod0 top-fn prof hfuncs-in mod-data chk) (!fs-ro !try)
-  (let* ((hfuncs (xa-obj-add-fn-attr-fns hfuncs-in "tgt-x64-sysv" nil))
+  (let* ((hfuncs (xa-obj-add-fn-attr-fns (if (or prof (xa-pgo-prune-skip-p (xa-cmod-pgo cmod0) hfuncs-in)) hfuncs-in (xa-air-prune-dead-twin-clones hfuncs-in mod-data)) "tgt-x64-sysv" nil))
          (fn-lbl-map0 (xa-air-lbl-add-owners hfuncs cmod0 (xa-air-build-fn-lbl-map cmod0 top-fn)))
          (dk0 (xa-f64v-tag-dk (xa-air-h2l-build-data-kinds mod-data (map)) hfuncs))
          (hfuncs0 (if (and (xa-air-m4b-rmv-any-p hfuncs) (not (xa-air-m4b-any-raw-mv-p hfuncs)))
@@ -1621,7 +1620,7 @@
          (cw-ctx (if use-small (xa-air-ptw-cw-mk-ctx cmod0 hmod1 top-fn prof o0-p (xa-cmod-o2-strict-p cmod0)) nil))
          (opt-res
            (if use-small
-             (xa-air-m4b-opt-hmod-par-small-sched-prof-on hmod1 no-inl-arg (xa-cmod-o2-p cmod0) cw-ok chk cw-ctx on-p nil (xa-cmod-rmv-opt-prof cmod0))
+             (xa-air-m4b-opt-hmod-par-small-sched-prof-on hmod1 no-inl-arg (xa-cmod-o2-p cmod0) cw-ok chk cw-ctx on-p nil (xa-cmod-rmv-opt-prof cmod0) (xa-cmod-pgo cmod0))
              (let* ((_c (xa-air-run-deferred-chk chk))
                     (rl (xa-air-opt-compile-hmod-cw-on-pgo-prof o0-p hmod1 no-inl-arg cw-ok on-p (xa-cmod-pgo cmod0) (xa-cmod-rmv-opt-prof cmod0))))
                (if on-p (list (car rl) nil (cdr rl)) (cons rl nil)))))
@@ -2835,13 +2834,14 @@
 (def- xa-air-m4b-par-map-ord-on (fns tag shared (max-k i64)) (xa-air-m4b-par-map-ord-core fns tag shared max-k t))
 ;; Order-preserving small-module optimizer with live-weight `pmap-vec` gates (`sched` in `nil | 'seq | 'par`),
 ;; optional `cw-ctx`, function-index-ordered deterministic opt-notes (`on-p`), and explicit profile (`o2-opt`).
-(def- xa-air-m4b-opt-hmod-par-small-sched-prof-on (hmod no-inline-p o2-p cw-ok chk cw-ctx on-p sched o2-opt)
+(def- xa-air-m4b-opt-hmod-par-small-sched-prof-on (hmod no-inline-p o2-p cw-ok chk cw-ctx on-p sched o2-opt pgo)
   (let* ((hmod0 (if (and (not no-inline-p) o2-p cw-ok) (xa-air-cwclo-mod hmod) hmod))
          (rh1 (if no-inline-p (xa-on-ret hmod0 nil on-p) (xa-air-opt-h-inline-mod-opts-on-prof hmod0 t nil on-p o2-opt)))
          (hmod1 (xa-on-v rh1 on-p)) (ev1 (xa-on-e rh1 on-p))
          (mod-data (xa-air-mod-data hmod1))
-         (dk0 (xa-f64v-tag-dk (xa-air-h2l-build-data-kinds mod-data (map)) (xa-air-mod-funcs hmod1)))
-         (wcr (xa-air-wproof-certify-fns-opt (xa-air-mod-funcs hmod1) dk0))
+         (shk-p (not (xa-air-v-has-attr-p (xa-air-mod-attrs hmod1) "no-shake"))) (hfns0 (if (xa-pgo-prune-skip-p pgo (xa-air-mod-funcs hmod1)) (xa-air-mod-funcs hmod1) (xa-air-prune-dead-twins (xa-air-mod-funcs hmod1) mod-data shk-p)))
+         (dk0 (xa-f64v-tag-dk (xa-air-h2l-build-data-kinds mod-data (map)) hfns0))
+         (wcr (xa-air-wproof-certify-fns-opt hfns0 dk0))
          (hfns (car wcr)) (dk (cdr wcr))
          (tg (xa-air-opt-par-tag-all hfns 0 nil 0)) (n (nth 1 tg)) (tot-w (nth 2 tg))
          (seq-p (cond ((eq sched 'seq) t) ((eq sched 'par) nil) (t (fx< tot-w (if o2-p 500 2500)))))
@@ -2884,16 +2884,16 @@
                 (if seq-p (xa-air-m4b-seq-r2-os-on f3 on-p) (xa-air-opt-r2-post-mod-data-cw-on f3 mod-data cw-ctx on-p)))
                (t (xa-air-m4b-r2p-mod-sched-on f3 mod-data cw-ctx k-lim seq-p on-p))))
          (f4 (xa-on-v r4 on-p)) (ev6 (xa-on-cat ev5 (xa-on-e r4 on-p)))
-         (f4b (if o2-p (xa-air-opt-affrec-mod (xa-air-opt-lv-tile-rep-fns (xa-air-opt-outer-avx2-hoist-mod f4)) nil) f4))
-         (f5 (xa-air-wproof-l-check-pre-ipa f4b nil))
+         (f4b (if o2-p (xa-air-opt-affrec-mod (xa-air-opt-lv-tile-rep-fns (xa-air-opt-outer-avx2-hoist-mod f4)) nil) f4)) (w4 (xa-air-wproof-l-check-pre-ipa f4b nil))
+         (f5 (if (xa-pgo-prune-skip-p pgo w4) w4 (xa-air-prune-dead-twins w4 mod-data shk-p)))
          (priv-p (xa-air-v-has-attr-p (xa-air-mod-attrs hmod1) "privileged"))
          (lfns (xa-air-l-fix-effects-opts f5 priv-p))
          (out-m (xa-air-mk-mod (xa-air-mod-name hmod1) mod-data lfns (xa-air-mod-attrs hmod1))))
     (if on-p (list out-m bclo-tbl ev6) (cons out-m bclo-tbl))))
 
-;; Legacy 8-arg wrapper over `xa-air-m4b-opt-hmod-par-small-sched-prof-on` forwarding `'auto`.
+;; Legacy 8-arg wrapper over `xa-air-m4b-opt-hmod-par-small-sched-prof-on` forwarding `'auto` with no PGO.
 (def xa-air-m4b-opt-hmod-par-small-sched-on (hmod no-inline-p o2-p cw-ok chk cw-ctx on-p sched)
-  (xa-air-m4b-opt-hmod-par-small-sched-prof-on hmod no-inline-p o2-p cw-ok chk cw-ctx on-p sched 'auto))
+  (xa-air-m4b-opt-hmod-par-small-sched-prof-on hmod no-inline-p o2-p cw-ok chk cw-ctx on-p sched 'auto nil))
 
 ;; Count `car` symbol-source (`tag == 2`) occurrences in forward packed `(car<<24)|cdr` cells into `!i64-vec` `freq`.
 (def xa-qs-freq-count (cells (freq !i64-vec)) -> !i64-vec

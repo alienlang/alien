@@ -1880,7 +1880,7 @@
           (let ((hlr (xa-air-h2l-mod hmod1)))
             (if (xa-air-err-p hlr)
               (error (cdr hlr))
-              (let ((lor (if sb hlr (xa-air-opt-l-mod-prof (cdr hlr) o2-opt))))
+              (let ((lor (if sb hlr (xa-air-opt-l-mod-prof-pgo (cdr hlr) o2-opt pgo))))
                 (if (xa-air-err-p lor)
                   (error (cdr lor))
                   (let* ((lmod (cdr lor)) (vr2 (xa-air-verify-mod lmod)))
