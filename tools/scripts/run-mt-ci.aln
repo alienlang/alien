@@ -212,7 +212,8 @@
     "win64_db_mobile_adm_core_leaf_s_parity_test.aln"
     "win64_dw_wasm_web_aml_sexp_parity_test.aln"
     "win64_cache_core_tpm_wire_parity_test.aln"
-    "win64_mvc_touch_kit_parity_test.aln"))
+    "win64_mvc_touch_kit_parity_test.aln"
+    "win64_gpu_verify_mobile_jni_leaf_parity_test.aln"))
 
 ;; First name that `xs` has twice, or nil. Such a suite would run twice.
 (def- repeated-name ((xs (list str)) (seen (map str bool))) -> (? str)

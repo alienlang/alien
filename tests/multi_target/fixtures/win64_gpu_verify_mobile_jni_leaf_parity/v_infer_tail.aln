@@ -1,0 +1,93 @@
+;;; Driver tail for ml.gpu_mods.verify_infer: appended to the lib source at run time.
+;;; Every row prints "label = got" and is checked against an independent constant
+;;; derived from a Python model (model not in this commit).
+(import jni_rows :as w)
+(def- mask-a () -> i64-vec (i64-vec-from-list (list 0 0 1 0 1)))
+(def- mask-b () -> i64-vec (i64-vec-from-list (list 1 0 0)))
+(def- mask-c () -> i64-vec (i64-vec-from-list (list 2 255 1 -1 2)))
+(def- mask-d () -> i64-vec (i64-vec-from-list (list 1 2 255)))
+(def- v () -> (list w/Row)
+  (list
+    (w/row "vi q8 idx 0" (str (q8-packed-index-in-bounds 0 0 4 8 32)) "0")
+    (w/row "vi q8 idx last" (str (q8-packed-index-in-bounds 3 7 4 8 32)) "31")
+    (w/row "vi q8 idx mid" (str (q8-packed-index-in-bounds 1 3 4 8 32)) "11")
+    (w/row "vi q4 byte 1/5" (str (q4-packed-byte-in-bounds 1 5 4 4 16)) "6")
+    (w/row "vi q4 byte last" (str (q4-packed-byte-in-bounds 3 7 4 4 16)) "15")
+    (w/row "vi q4 grp32" (str (q4-group-index-in-bounds 2 65 4 3 32 12)) "8")
+    (w/row "vi q4 grp32 zero" (str (q4-group-index-in-bounds 0 0 1 1 32 1)) "0")
+    (w/row "vi q4 grp64" (str (q4-group-index-in-bounds 1 127 2 2 64 4)) "3")
+    (w/row "vi q4 grp128" (str (q4-group-index-in-bounds 3 200 4 2 128 8)) "7")
+    (w/row "vi nibble -7" (str (q4-nibble-range-valid -7)) "1")
+    (w/row "vi nibble 0" (str (q4-nibble-range-valid 0)) "8")
+    (w/row "vi nibble 7" (str (q4-nibble-range-valid 7)) "15")
+    (w/row "vi nibble 6" (str (q4-nibble-range-valid 6)) "14")
+    (w/row "vi nibble -6" (str (q4-nibble-range-valid -6)) "2")
+    (w/row "vi rt 0/0" (str (q4-nibble-roundtrip 0 0)) "0")
+    (w/row "vi rt 15/15" (str (q4-nibble-roundtrip 15 15)) "255")
+    (w/row "vi rt 1/2" (str (q4-nibble-roundtrip 1 2)) "33")
+    (w/row "vi rt 9/8" (str (q4-nibble-roundtrip 9 8)) "137")
+    (w/row "vi rt 2/14" (str (q4-nibble-roundtrip 2 14)) "226")
+    (w/row "vi clamp -1000" (str (q8-clamp-symmetric -1000)) "-127")
+    (w/row "vi clamp -128" (str (q8-clamp-symmetric -128)) "-127")
+    (w/row "vi clamp -127" (str (q8-clamp-symmetric -127)) "-127")
+    (w/row "vi clamp -126" (str (q8-clamp-symmetric -126)) "-126")
+    (w/row "vi clamp 0" (str (q8-clamp-symmetric 0)) "0")
+    (w/row "vi clamp 126" (str (q8-clamp-symmetric 126)) "126")
+    (w/row "vi clamp 127" (str (q8-clamp-symmetric 127)) "127")
+    (w/row "vi clamp 128" (str (q8-clamp-symmetric 128)) "127")
+    (w/row "vi clamp 1000" (str (q8-clamp-symmetric 1000)) "127")
+    (w/row "vi chunk 0" (str (q8-vnni-chunk-no-i32-overflow 0)) "0")
+    (w/row "vi chunk 1" (str (q8-vnni-chunk-no-i32-overflow 1)) "32640")
+    (w/row "vi chunk max" (str (q8-vnni-chunk-no-i32-overflow 16384)) "534773760")
+    (w/row "vi chunk 2" (str (q8-vnni-chunk-no-i32-overflow 2)) "65280")
+    (w/row "vi step small" (str (q8-vnni-bias-chunk-step 0 0 0 100 5)) "100")
+    (w/row "vi step big" (str (q8-vnni-bias-chunk-step 1000 10 -280 16256 127)) "15976")
+    (w/row "vi step zero" (str (q8-vnni-bias-chunk-step 128 1 0 0 0)) "0")
+    (w/row "vi accepted 0/1" (str (spec-accepted-bounds 0 1)) "1")
+    (w/row "vi accepted 0/5" (str (spec-accepted-bounds 0 5)) "1")
+    (w/row "vi accepted 5/5" (str (spec-accepted-bounds 5 5)) "6")
+    (w/row "vi accepted 1/1024" (str (spec-accepted-bounds 1 1024)) "2")
+    (w/row "vi accepted max" (str (spec-accepted-bounds 1024 1024)) "1025")
+    (w/row "vi kvrej 0" (str (spec-kv-len-after-reject 10 0 5)) "11")
+    (w/row "vi kvrej last" (str (spec-kv-len-after-reject 10 4 5)) "15")
+    (w/row "vi kvrej 0/1" (str (spec-kv-len-after-reject 0 0 1)) "1")
+    (w/row "vi kvall" (str (spec-kv-len-after-all-accept 10 5)) "16")
+    (w/row "vi kvall max" (str (spec-kv-len-after-all-accept 0 1024)) "1025")
+    (w/row "vi rollback 5" (str (spec-rollback-nonneg 10 0 5)) "5")
+    (w/row "vi rollback 1" (str (spec-rollback-nonneg 10 4 5)) "1")
+    (w/row "vi mask prog 4" (str (grammar-nonempty-mask-progress (mask-a) 5 2)) "4")
+    (w/row "vi mask prog 0" (str (grammar-nonempty-mask-progress (mask-b) 3 0)) "0")
+    (w/row "vi mask prog witness" (str (grammar-nonempty-mask-progress (mask-a) 3 2)) "2")
+    (w/row "vi mask multi" (str (grammar-nonempty-mask-progress (mask-c) 5 2)) "2")
+    (w/row "vi mask multi-skip" (str (grammar-nonempty-mask-progress (mask-d) 3 0)) "0")
+    (w/row "vi depth push" (str (grammar-depth-bound-preserved 0 5 1)) "1")
+    (w/row "vi depth push max" (str (grammar-depth-bound-preserved 5 5 1)) "5")
+    (w/row "vi depth pop" (str (grammar-depth-bound-preserved 5 5 -1)) "4")
+    (w/row "vi depth pop 0" (str (grammar-depth-bound-preserved 0 5 -1)) "0")
+    (w/row "vi depth stay" (str (grammar-depth-bound-preserved 3 5 0)) "3")
+    (w/row "vi topk off" (str (sampling-topk-effective-pos 100 0)) "100")
+    (w/row "vi topk over" (str (sampling-topk-effective-pos 100 200)) "100")
+    (w/row "vi topk 5" (str (sampling-topk-effective-pos 100 5)) "5")
+    (w/row "vi topk 1/0" (str (sampling-topk-effective-pos 1 0)) "1")
+    (w/row "vi topp 10/9" (str (sampling-topp-keeps-top1 10 9)) "10")
+    (w/row "vi topp 10/0" (str (sampling-topp-keeps-top1 10 0)) "1")
+    (w/row "vi topp 1/0" (str (sampling-topp-keeps-top1 1 0)) "1")))
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish
+    (list
+      "vi q8 idx 0" "vi q8 idx last" "vi q8 idx mid" "vi q4 byte 1/5" "vi q4 byte last"
+      "vi q4 grp32" "vi q4 grp32 zero" "vi q4 grp64" "vi q4 grp128"
+      "vi nibble -7" "vi nibble 0" "vi nibble 7" "vi nibble 6" "vi nibble -6"
+      "vi rt 0/0" "vi rt 15/15" "vi rt 1/2" "vi rt 9/8" "vi rt 2/14"
+      "vi clamp -1000" "vi clamp -128" "vi clamp -127" "vi clamp -126" "vi clamp 0"
+      "vi clamp 126" "vi clamp 127" "vi clamp 128" "vi clamp 1000"
+      "vi chunk 0" "vi chunk 1" "vi chunk max" "vi chunk 2"
+      "vi step small" "vi step big" "vi step zero"
+      "vi accepted 0/1" "vi accepted 0/5" "vi accepted 5/5" "vi accepted 1/1024" "vi accepted max"
+      "vi kvrej 0" "vi kvrej last" "vi kvrej 0/1" "vi kvall" "vi kvall max"
+      "vi rollback 5" "vi rollback 1"
+      "vi mask prog 4" "vi mask prog 0" "vi mask prog witness" "vi mask multi" "vi mask multi-skip"
+      "vi depth push" "vi depth push max" "vi depth pop" "vi depth pop 0" "vi depth stay"
+      "vi topk off" "vi topk over" "vi topk 5" "vi topk 1/0"
+      "vi topp 10/9" "vi topp 10/0" "vi topp 1/0")
+    (v)))
