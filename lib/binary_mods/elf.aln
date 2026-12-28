@@ -1069,7 +1069,7 @@
                     ((or (and (>= gnu 0) (null g)) (and (>= sysv 0) (null v))) (r/Err "elf: damaged dynamic hash table"))
                     ((not (= (dyn-value dyns 11 0 24) 24)) (r/Err "elf: DT_SYMENT is not 24"))
                     ((or (fx< sym-off 0) (fx< str-off 0)) (r/Err "elf: dynamic symbols or their names are outside every load segment"))
-                    (t (match (parse-symtab s sym-off 24 cnt be str-off (fx+ str-off str-sz) nil 0 (w/binfmtlimits-max-str-len lim) pool)
+                    (t (match (parse-symtab s sym-off cnt be str-off (fx+ str-off str-sz) -1 (w/binfmtlimits-max-str-len lim) pool)
                          ((r/Err e) (r/Err e))
                          ((r/Ok sp) (all-found s g v (car sp) be (w/binfmtlimits-max-str-bytes lim)))))))))))))))
 
