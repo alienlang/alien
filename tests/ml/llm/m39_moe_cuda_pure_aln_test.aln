@@ -1674,6 +1674,328 @@
               (and (fx= (at so-n 0) 0) (has? (at so-n 1) "-shared") (not (has? (at so-n 1) "cudart")))))
     0))
 
+;; True when every needle appears in text.
+(def- has-all? ((text str) (needles (list str))) -> bool
+  (or (null needles) (and (has? text (car needles)) (has-all? text (cdr needles)))))
+
+;; True when text holds a line exactly equal to want, so a BYPASS: prefix line never passes.
+(def- has-exact-line ((text str) (want str)) -> bool
+  (has-exact-line-loop (sx/split-lines text) want))
+
+;; True when lines holds a line exactly equal to want.
+(def- has-exact-line-loop ((lines (list str)) (want str)) -> bool
+  (cond ((null lines) nil) ((equal (car lines) want) t) (t (has-exact-line-loop (cdr lines) want))))
+
+;; Pins the public header surface bench/ml/moe/test_primary_ctx_interop.aln calls by offset.
+;; That driver can't include a header, so the whole config struct, every pinned enum and macro
+;; value, and the three prototypes it uses get checked verbatim here. A field that moves, grows,
+;; or disappears stops this suite until the driver catches up, which is the same job a C caller
+;; did by failing to compile. The struct field order below is what earns each byte offset in
+;; check-interop-driver-pins, including renorm at 48. These are expectations about a header on
+;; disk rather than code anything compiles.
+(def- check-moe-header-pins () -> i64 (!io !fs-ro)
+  (let ((hdr (read-file "ext/ml/moe/alien_moe_cuda.h")))
+    (check! "alien_moe_cuda.h still says what the Alien interop driver was written against"
+            (has-all? hdr
+                      (list "#define ALIEN_MOE_ABI_VERSION 1u"
+                            "    AMOE_OK                   = 0,"
+                            "    AMOE_ERR_INVALID_ARG      = 1,"
+                            "    AMOE_ERR_OOM              = 2,"
+                            "    AMOE_ERR_CUDA             = 3,"
+                            "    AMOE_ERR_UNSUPPORTED_ARCH = 4,"
+                            "    AMOE_ERR_MISALIGNED       = 5,"
+                            "    AMOE_ERR_NOT_READY        = 6,"
+                            "    AMOE_ERR_DEVICE_MISMATCH  = 7,"
+                            "    AMOE_ERR_POISONED         = 8"
+                            "    AMOE_DTYPE_BF16      = 0,"
+                            "    AMOE_DTYPE_FP8_E4M3  = 1,"
+                            "    AMOE_DTYPE_FP8_W8A16 = 2,"
+                            "    AMOE_DTYPE_W4A16     = 3"
+                            "    AMOE_ROUTER_SOFTMAX       = 0,"
+                            "    AMOE_ROUTER_SIGMOID_GROUP = 1"
+                            "    AMOE_FP8_SCALE_PER_CHANNEL = 0,"
+                            "    AMOE_FP8_SCALE_BLOCK_128   = 1"
+                            "    AMOE_DISPATCH_SM90_GU       = 1u,"
+                            "    AMOE_DISPATCH_SM90_DOWN     = 2u,"
+                            "    AMOE_DISPATCH_SM90_DOWN_2WG = 4u"
+                            (cat "typedef struct AlienMoeConfig {\n"
+                                 "    uint32_t struct_size;\n"
+                                 "    uint32_t abi_version;\n"
+                                 "    int32_t  device_id;\n"
+                                 "    int32_t  max_tokens;\n"
+                                 "    int32_t  num_experts;\n"
+                                 "    int32_t  top_k;\n"
+                                 "    int32_t  hidden_dim;\n"
+                                 "    int32_t  moe_inter_dim;\n"
+                                 "    int32_t  shared_inter_dim;\n"
+                                 "    int32_t  dtype;\n"
+                                 "    int32_t  router_mode;\n"
+                                 "    int32_t  fp8_scale_mode;\n"
+                                 "    int32_t  renorm;\n"
+                                 "    int32_t  n_group;\n"
+                                 "    int32_t  topk_group;\n"
+                                 "    int32_t  dispatch_only;\n"
+                                 "    float    routed_scaling_factor;\n"
+                                 "    float    norm_eps;\n"
+                                 "} AlienMoeConfig;")
+                            (cat "int32_t alien_moe_create(\n"
+                                 "    const AlienMoeConfig *cfg,\n"
+                                 "    void                 *external_workspace_or_null,\n"
+                                 "    size_t                workspace_bytes,\n"
+                                 "    AlienMoeEngine      **out_engine);")
+                            (cat "int32_t alien_moe_query_fault(\n"
+                                 "    AlienMoeEngine *eng,\n"
+                                 "    int32_t        *out_fault_flag,\n"
+                                 "    amoe_stream_t   stream);")
+                            "void alien_moe_destroy(AlienMoeEngine *eng);")))
+    0))
+
+;; Pins every AlienMoeConfig byte offset the interop driver writes, one verbatim store per
+;; field. The header struct pinned above earns each offset (sixteen 32-bit fields then two
+;; floats, 72 bytes total), and the driver leaves the zero-valued fields untouched, so these
+;; stores are the whole layout contract. Moving any store, renorm at 48 included, removes its
+;; line and fails here before the GPU recipe ever runs.
+(def- check-interop-driver-pins () -> i64 (!io !fs-ro)
+  (let ((drv (read-file "bench/ml/moe/test_primary_ctx_interop.aln")))
+    (check! "interop driver stores every AlienMoeConfig field at its pinned byte offset"
+            (has-all? drv
+                      (list "(ffi-write-i32 cfg 0 72)"
+                            "(ffi-write-i32 cfg 4 1)"
+                            "(ffi-write-i32 cfg 12 32)"
+                            "(ffi-write-i32 cfg 16 8)"
+                            "(ffi-write-i32 cfg 20 2)"
+                            "(ffi-write-i32 cfg 24 128)"
+                            "(ffi-write-i32 cfg 28 128)"
+                            "(ffi-write-i32 cfg 48 1)"
+                            "(ffi-write-f32 cfg 64 1.0)"
+                            "(ffi-write-f32 cfg 68 0.000001)")))
+    0))
+
+;; Pure Typed Alien-S mock for the interop host-run proof: enforces the exact
+;; 12-call order, the exact 72 AlienMoeConfig bytes alien_moe_create receives
+;; against the header layout, and handle plus workspace consistency, then
+;; prints a sentinel on the final release when every check passed. Any
+;; refused or out-of-order call sets a sticky poison flag that withholds
+;; the sentinel. Syscall numbers nw (write) and nm (mmap) follow the host.
+(def- interop-mock-als-src ((nw i64) (nm i64)) -> str
+  (cat "(static-data mst (array u64 7) (0 0 0 0 0 0 0) :mut)\n"
+       "(def- as-u8 ((addr i64)) -> (values (ptr u8 mut) i64) (return (values addr 0)))\n"
+       "(def- fail () -> i64\n"
+       "  (table-set! mst 6 1)\n"
+       "  (return 1))\n"
+       "(def- done () -> i64\n"
+       "  (if (= (table-ref mst 0) 12) (return (udiv 1 0)))\n"
+       "  (return 0))\n"
+       "(def- ck ((n u64)) -> i64\n"
+       "  (if (= (table-ref mst 0) 12) (return (udiv 1 0)))\n"
+       "  (if (!= (table-ref mst 0) n) (return (call-leaf fail)))\n"
+       "  (table-set! mst 0 (+ (table-ref mst 0) 1))\n"
+       "  (return 0))\n"
+       "(def- expval ((i u64)) -> u64\n"
+       "  (cond\n"
+       "    ((= i 0) (return 72))\n"
+       "    ((= i 1) (return 1))\n"
+       "    ((= i 3) (return 32))\n"
+       "    ((= i 4) (return 8))\n"
+       "    ((= i 5) (return 2))\n"
+       "    ((= i 6) (return 128))\n"
+       "    ((= i 7) (return 128))\n"
+       "    ((= i 12) (return 1))\n"
+       "    ((= i 16) (return 1065353216))\n"
+       "    ((= i 17) (return 897988541))\n"
+       "    (else (return 0))))\n"
+       "(def- bytes-ok ((cfg (ptr u32 mut))) -> i64\n"
+       "  (let ((i u64 0))\n"
+       "    (while (< i 18)\n"
+       "      (if (!= (ptr-load-u32 cfg i) (call-leaf expval i)) (return 1))\n"
+       "      (set! i (+ i 1)))\n"
+       "    (return 0)))\n"
+       "(def mock_cuinit ((flags u64)) -> i64\n"
+       "  (call-leaf done)\n"
+       "  (set! flags (bit-and flags 4294967295))\n"
+       "  (if (!= flags 0) (return (call-leaf fail)))\n"
+       "  (let ((scr i64 (linux-syscall " (str nm) " 0 4096 3 34 -1 0)))\n"
+       "    (if (and (< scr 0) (> scr -4096)) (return (call-leaf fail)))\n"
+       "    (table-set! mst 5 scr)\n"
+       "    (return (call-leaf ck 0))))\n"
+       "(def mock_cudeviceget ((out (ptr u32 mut)) (ord u64)) -> i64\n"
+       "  (call-leaf done)\n"
+       "  (set! ord (bit-and ord 4294967295))\n"
+       "  (if (!= ord 0) (return (call-leaf fail)))\n"
+       "  (ptr-put-u32! out 0 0)\n"
+       "  (table-set! mst 1 0)\n"
+       "  (return (call-leaf ck 1)))\n"
+       "(def mock_cudeviceprimaryctxretain ((out (ptr u64 mut)) (dev u64)) -> i64\n"
+       "  (call-leaf done)\n"
+       "  (set! dev (bit-and dev 4294967295))\n"
+       "  (if (!= dev (table-ref mst 1)) (return (call-leaf fail)))\n"
+       "  (ptr-put-u64! out 0 4294967297)\n"
+       "  (table-set! mst 2 4294967297)\n"
+       "  (return (call-leaf ck 2)))\n"
+       "(def mock_cuctxsetcurrent ((ctx u64)) -> i64\n"
+       "  (call-leaf done)\n"
+       "  (if (= (table-ref mst 0) 12) (return (udiv 1 0)))\n"
+       "  (if (!= ctx (table-ref mst 2)) (return (call-leaf fail)))\n"
+       "  (if (or (= (table-ref mst 0) 3) (= (table-ref mst 0) 8))\n"
+       "    (progn (table-set! mst 0 (+ (table-ref mst 0) 1)) (return 0)))\n"
+       "  (return (call-leaf fail)))\n"
+       "(def mock_alien_moe_create ((cfg (ptr u32 mut)) (ws u64) (wb u64) (out (ptr u64 mut))) -> i64\n"
+       "  (call-leaf done)\n"
+       "  (if (or (!= ws 0) (!= wb 0)) (return (call-leaf fail)))\n"
+       "  (if (!= (call-leaf bytes-ok cfg) 0) (return (call-leaf fail)))\n"
+       "  (ptr-put-u64! out 0 12884901891)\n"
+       "  (table-set! mst 4 12884901891)\n"
+       "  (return (call-leaf ck 4)))\n"
+       "(def mock_cuctxcreate_v2 ((out (ptr u64 mut)) (flags u64) (dev u64)) -> i64\n"
+       "  (call-leaf done)\n"
+       "  (set! flags (bit-and flags 4294967295))\n"
+       "  (set! dev (bit-and dev 4294967295))\n"
+       "  (if (!= flags 0) (return (call-leaf fail)))\n"
+       "  (if (!= dev (table-ref mst 1)) (return (call-leaf fail)))\n"
+       "  (ptr-put-u64! out 0 8589934594)\n"
+       "  (table-set! mst 3 8589934594)\n"
+       "  (return (call-leaf ck 5)))\n"
+       "(def mock_alien_moe_query_fault ((eng u64) (flag (ptr u32 mut)) (stream u64)) -> i64\n"
+       "  (call-leaf done)\n"
+       "  (if (= (table-ref mst 0) 12) (return (udiv 1 0)))\n"
+       "  (if (or (!= eng (table-ref mst 4)) (!= stream 0)) (return (call-leaf fail)))\n"
+       "  (if (= (table-ref mst 0) 6)\n"
+       "    (progn (table-set! mst 0 7) (return 7)))\n"
+       "  (if (= (table-ref mst 0) 9)\n"
+       "    (progn (ptr-put-u32! flag 0 0) (table-set! mst 0 10) (return 0)))\n"
+       "  (return (call-leaf fail)))\n"
+       "(def mock_cuctxdestroy_v2 ((ctx u64)) -> i64\n"
+       "  (call-leaf done)\n"
+       "  (if (!= ctx (table-ref mst 3)) (return (call-leaf fail)))\n"
+       "  (return (call-leaf ck 7)))\n"
+       "(def mock_alien_moe_destroy ((eng u64)) -> i64\n"
+       "  (call-leaf done)\n"
+       "  (if (!= eng (table-ref mst 4)) (return (call-leaf fail)))\n"
+       "  (return (call-leaf ck 10)))\n"
+       "(def mock_cudeviceprimaryctxrelease_v2 ((dev u64)) -> i64\n"
+       "  (call-leaf done)\n"
+       "  (set! dev (bit-and dev 4294967295))\n"
+       "  (if (!= dev (table-ref mst 1)) (return (call-leaf fail)))\n"
+       "  (if (!= (call-leaf ck 11) 0) (return (call-leaf fail)))\n"
+       "  (if (!= (table-ref mst 6) 0) (return (call-leaf fail)))\n"
+       "  (let ((scr i64 (table-ref mst 5)))\n"
+       "    (let-mv ((p (ptr u8 mut)) (z i64)) (call-leaf as-u8 scr)\n"
+       "      (ptr-put-u8! p 0 77)\n"
+       "      (ptr-put-u8! p 1 79)\n"
+       "      (ptr-put-u8! p 2 67)\n"
+       "      (ptr-put-u8! p 3 75)\n"
+       "      (ptr-put-u8! p 4 45)\n"
+       "      (ptr-put-u8! p 5 83)\n"
+       "      (ptr-put-u8! p 6 69)\n"
+       "      (ptr-put-u8! p 7 81)\n"
+       "      (ptr-put-u8! p 8 45)\n"
+       "      (ptr-put-u8! p 9 79)\n"
+       "      (ptr-put-u8! p 10 75)\n"
+       "      (ptr-put-u8! p 11 10)\n"
+       "      (return (if (= (linux-syscall " (str nw) " 1 scr 12) 12) 0 (call-leaf fail))))))\n"))
+
+;; Host-run proof: builds the real interop driver the way the GPU recipe does,
+;; links it against the Typed Alien-S mock above by linker symbol aliasing,
+;; runs it, and requires exit 0 with the exact PASS line and the mock
+;; sentinel, each matched as a whole line. Skipping the release or running
+;; it out of order misses the sentinel, and a refused config never reaches
+;; PASS. The mock is compiled for the host target and for the other
+;; supported target, so both stay verifiable.
+(def- verify-interop-driver-host-run ((alien str) (cc str) (dir str)) -> i64 (!io !fs-ro !fs-rw !exec)
+  (let* ((drv-o (sh/path-join dir "interop_host.o"))
+         (mock-als (sh/path-join dir "interop_mock.als"))
+         (mock-o (sh/path-join dir "interop_mock.o"))
+         (alt-o (sh/path-join dir "interop_mock_alt.o"))
+         (exe (sh/path-join dir "interop_host"))
+         (r-u (sh/exec-timeout 15 nil (list "uname" "-m") ""))
+         (tgt (cond ((or (has? (at r-u 1) "aarch64") (has? (at r-u 1) "arm64")) "aarch64-linux")
+                    (t "x86-64-linux")))
+         (alt (if (equal tgt "aarch64-linux") "x86-64-linux" "aarch64-linux"))
+         (nw (if (equal tgt "aarch64-linux") 64 1))
+         (nm (if (equal tgt "aarch64-linux") 222 9)))
+    (build-gpu-harness alien (list "--caps" "ffi,io") "bench/ml/moe/test_primary_ctx_interop.aln" drv-o)
+    (write-file mock-als (interop-mock-als-src nw nm))
+    (let* ((r-mk (sh/exec-timeout 120 nil
+                   (list alien "--target" tgt "-O2" "--allow-static-mut"
+                         "--allow-syscall" "--verify-ir" "--file" mock-als "--out-obj" mock-o) ""))
+           (_ (check! (cat "build interop Typed Alien-S mock for " tgt ": " (at r-mk 2)) (fx= (at r-mk 0) 0)))
+           (r-alt (sh/exec-timeout 120 nil
+                    (list alien "--target" alt "-O2" "--allow-static-mut"
+                          "--allow-syscall" "--verify-ir" "--file" mock-als "--out-obj" alt-o) ""))
+           (_ (check! (cat "build interop Typed Alien-S mock for " alt ": " (at r-alt 2)) (fx= (at r-alt 0) 0)))
+           (r-ln (sh/exec-timeout 60 nil
+                   (list cc drv-o mock-o "-o" exe
+                         "-Wl,--defsym,cuInit=mock_cuinit" "-Wl,--defsym,cuDeviceGet=mock_cudeviceget"
+                         "-Wl,--defsym,cuDevicePrimaryCtxRetain=mock_cudeviceprimaryctxretain"
+                         "-Wl,--defsym,cuCtxSetCurrent=mock_cuctxsetcurrent"
+                         "-Wl,--defsym,cuCtxCreate_v2=mock_cuctxcreate_v2"
+                         "-Wl,--defsym,cuCtxDestroy_v2=mock_cuctxdestroy_v2"
+                         "-Wl,--defsym,cuDevicePrimaryCtxRelease_v2=mock_cudeviceprimaryctxrelease_v2"
+                         "-Wl,--defsym,alien_moe_create=mock_alien_moe_create"
+                         "-Wl,--defsym,alien_moe_query_fault=mock_alien_moe_query_fault"
+                         "-Wl,--defsym,alien_moe_destroy=mock_alien_moe_destroy"
+                         "-lpthread" "-ldl" "-lm") ""))
+           (_ (check! (cat "link interop host driver: " (at r-ln 2)) (fx= (at r-ln 0) 0)))
+           (r-run (sh/exec-timeout 30 nil (list exe) "")))
+      (check! (cat "interop driver host run must exit 0 with PASS and sentinel: rc=" (str (at r-run 0)) " out=" (at r-run 1) " err=" (at r-run 2))
+              (and (fx= (at r-run 0) 0)
+                   (has-exact-line (at r-run 1) "PASS: Pure Alien Primary-Context Interop & Foreign-Context Rejection")
+                   (has-exact-line (at r-run 1) "MOCK-SEQ-OK")))
+      0)))
+
+;; Builds one live-GPU Alien harness the way ext/ml/moe/Makefile builds it, which keeps these
+;; sources compiling under --verify-ir on hosts that have no GPU to run them on.
+(def- build-gpu-harness ((alien str) (flags (list str)) (src str) (out str)) -> i64 (!io !fs-ro !exec)
+  (let ((r (sh/exec-timeout 300 nil
+             (append (list alien "--no-macro-cache" "-O2") (append flags (list "--strict-types" "--verify-ir" "--file" src "--out-obj" out))) "")))
+    (check! (cat "live-GPU Alien harness " src " failed to build: " (at r 1) (at r 2)) (fx= (at r 0) 0))))
+
+;; The GPU recipe only runs where nvcc and a device exist, so without this the two Alien
+;; harnesses in bench/ml/moe/ would compile nowhere in ordinary CI. Symbols carry the check:
+;; the interop driver must import the _v2 driver names the C macros hid, and the positive
+;; controls must export exactly the five names test_zero_alloc.c looks up while importing
+;; each allocation layer they're meant to trip. Linking the controls here also proves the
+;; nodelete flag lands, since the harness dlclose()s a library whose threads attached.
+(def- verify-alien-gpu-harnesses ((alien str) (cc str) (dir str)) -> i64 (!io !fs-ro !fs-rw !exec)
+  (check-moe-header-pins)
+  (check-interop-driver-pins)
+  (verify-interop-driver-host-run alien cc dir)
+  (let* ((mk (read-file "ext/ml/moe/Makefile"))
+         (io-o (sh/path-join dir "interop.o")) (pos-o (sh/path-join dir "pos_ctrl.o"))
+         (pos-so (sh/path-join dir "libamoe_pos_ctrl.so")))
+    (check! "Makefile builds both Alien harnesses and links the controls nodelete"
+            (has-all? mk (list "--file $(BENCH_DIR)/test_primary_ctx_interop.aln"
+                               "--file $(BENCH_DIR)/test_zero_alloc_pos_ctrl.aln"
+                               "--out-obj \"$$td/test_primary_ctx_interop.o\""
+                               "-o \"$$td/test_primary_ctx_interop\""
+                               "\"$$td/test_primary_ctx_interop\";"
+                               "$(CC) -shared -Wl,-z,nodelete \"$$td/test_zero_alloc_pos_ctrl.o\"")))
+    (build-gpu-harness alien (list "--caps" "ffi,io") "bench/ml/moe/test_primary_ctx_interop.aln" io-o)
+    (build-gpu-harness alien (list "--lib" "--lib-prefix" "amoepos_" "--caps" "ffi")
+                       "bench/ml/moe/test_zero_alloc_pos_ctrl.aln" pos-o)
+    (let* ((r-io (sh/exec-timeout 30 nil (list "nm" "-g" io-o) ""))
+           (r-pos (sh/exec-timeout 30 nil (list "nm" "-g" pos-o) ""))
+           (r-so (sh/exec-timeout 60 nil (list cc "-shared" "-Wl,-z,nodelete" pos-o "-o" pos-so "-lpthread" "-lm") ""))
+           (r-d (sh/exec-timeout 30 nil (list "readelf" "-d" pos-so) "")))
+      (check! (cat "interop driver imports the driver and engine symbols it calls: " (at r-io 1))
+              (and (fx= (at r-io 0) 0)
+                   (has-all? (at r-io 1)
+                             (list " T main" " U cuInit" " U cuDeviceGet" " U cuDevicePrimaryCtxRetain"
+                                   " U cuDevicePrimaryCtxRelease_v2" " U cuCtxSetCurrent"
+                                   " U cuCtxCreate_v2" " U cuCtxDestroy_v2" " U alien_moe_create"
+                                   " U alien_moe_query_fault" " U alien_moe_destroy"))))
+      (check! (cat "positive controls export the five harness names and import every layer: " (at r-pos 1))
+              (and (fx= (at r-pos 0) 0) (fx= (count-sub (at r-pos 1) " T amoe_dso_ctrl_" 0 0) 5)
+                   (has-all? (at r-pos 1)
+                             (list " T amoe_dso_ctrl_host" " T amoe_dso_ctrl_cudart"
+                                   " T amoe_dso_ctrl_driver" " T amoe_dso_ctrl_getproc"
+                                   " T amoe_dso_ctrl_concurrent" " U malloc" " U cudaMalloc"
+                                   " U cudaSetDevice" " U cuMemAlloc_v2" " U cuGetProcAddress_v2"
+                                   " U pthread_create" " U pthread_join"))))
+      (check! (cat "positive controls link as a nodelete shared library: " (at r-so 2) (at r-d 1))
+              (and (fx= (at r-so 0) 0) (fx= (at r-d 0) 0) (has? (at r-d 1) "NODELETE")))
+      0)))
+
 ;; Verifies emit_moe_ptx.aln refuses to overwrite symlink targets.
 (def- check-symlink-refusal ((dir str)) -> i64 (!io !fs-ro !fs-rw !exec)
   (let* ((tgt (sh/path-join dir "real_tgt.ptx"))
@@ -1704,6 +2026,7 @@
             "ext/ml/moe/moe_ptx_all.aln"))
     (sh/with-temp-dir "m39_moe_"
       (lambda ((dir str))
+        (verify-alien-gpu-harnesses alien cc dir)
         (check-symlink-refusal dir)
         (check-ptxas-gate dir)
         (check-walker dir)
