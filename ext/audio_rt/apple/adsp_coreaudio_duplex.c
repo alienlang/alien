@@ -9,35 +9,34 @@
 #include <stddef.h>
 #include <stdlib.h>
 
-_Static_assert(sizeof(void *) == 8 && sizeof(float) == 4 &&
-                   sizeof(struct adsp_ca_buffer) == 16 && sizeof(struct adsp_spsc_fifo) == 384 &&
-                   ADSP_OFFSET(ca_buffer, num_channels, 0) && ADSP_OFFSET(ca_buffer, data_byte_size, 4) &&
-                   ADSP_OFFSET(ca_buffer, data, 8) && ADSP_CA_OK == 0 &&
-                   offsetof(struct adsp_spsc_fifo, buf) == 0 &&
-                   offsetof(struct adsp_spsc_fifo, cap_frames) == 8 &&
-                   offsetof(struct adsp_spsc_fifo, chans) == 12 &&
-                   offsetof(struct adsp_spsc_fifo, mask) == 16 &&
-                   ADSP_DEFAULT_H_MAX == 4096u && ADSP_CA_MAX_CHANS == 32u &&
-                   ADSP_CA_ERR_PARAM == -50 && ADSP_CA_ERR_TOO_MANY_FRAMES == -10874 &&
-                   ADSP_CA_ERR_CANNOT_DO == -10863 && ADSP_CA_ACTION_OUTPUT_IS_SILENCE == 16u,
-               "adsp_coreaudio_duplex ABI layout/constant mismatch");
-#define CTX(field, offset) ADSP_OFFSET(ca_duplex_ctx, field, offset)
-_Static_assert(
-  ADSP_SHIM_LAYOUT && sizeof(struct adsp_ca_duplex_ctx) == 320 && CTX(gate, 0) && CTX(h_max, 12) &&
-  CTX(cap_chans, 16) && CTX(far_chans, 20) && CTX(spk_chans, 24) && CTX(send_chans, 28) &&
-  CTX(sample_rate, 32) && CTX(vt, 40) && CTX(slab, 184) && CTX(max_frames, 192) && CTX(pull_capture, 200) &&
-  CTX(pull_user, 208) && CTX(far_fifo, 216) && CTX(send_fifo, 224) && CTX(cap_buf, 232) &&
-  CTX(far_buf, 240) && CTX(val_buf, 256) && CTX(send_buf, 264) && CTX(stats, 304) && CTX(dstats, 312) &&
-  sizeof(struct adsp_ca_duplex_stats) == 48 && ADSP_OFFSET(ca_duplex_stats, far_end_underflows, 8) &&
-  ADSP_OFFSET(ca_duplex_stats, valid_frames, 32) && ADSP_OFFSET(ca_duplex_stats, invalid_frames, 40) &&
-  ADSP_OFFSET(ca_duplex_stats, capture_pull_errors, 0) && ADSP_OFFSET(ca_duplex_stats, send_drops, 16) &&
-  ADSP_OFFSET(ca_duplex_stats, ts_discontinuities, 24) && ADSP_GATE_GAP == 4u &&
-  ADSP_OFFSET(shim_stats, callbacks_rejected_unready, 8) && ADSP_OFFSET(shim_stats, chunk_errors, 48) &&
-  ADSP_OFFSET(shim_stats, frames_rendered, 72),
-  "mobile shim leaf layout mismatch");
-#undef CTX
-
+/* A leaf layout must match the struct. The shared shim leaves also use the literal context offsets. */
+#define PIN(t, f) ADSP_OFFSET(t, f, adsp_##t##_OFF_##f)
+#define CTX(f, o) (PIN(ca_duplex_ctx, f) && adsp_ca_duplex_ctx_OFF_##f == (o))
+_Static_assert(ADSP_SHIM_LAYOUT && sizeof(void *) == 8 && sizeof(float) == 4 && ADSP_GATE_GAP == 4u &&
+  sizeof(struct adsp_ca_buffer) == adsp_ca_buffer_SIZEOF && adsp_ca_buffer_SIZEOF == 16 && PIN(ca_buffer, data) &&
+  ADSP_OFFSET(ca_buffer, num_channels, 0) && ADSP_OFFSET(ca_buffer, data_byte_size, 4) &&
+  ADSP_OFFSET(ca_buffer, data, 8) && sizeof(struct adsp_spsc_fifo) == 384 && ADSP_OFFSET(spsc_fifo, buf, 0) &&
+  ADSP_OFFSET(spsc_fifo, cap_frames, 8) && ADSP_OFFSET(spsc_fifo, chans, 12) && ADSP_OFFSET(spsc_fifo, mask, 16) &&
+  sizeof(struct adsp_ca_duplex_ctx) == adsp_ca_duplex_ctx_SIZEOF && adsp_ca_duplex_ctx_SIZEOF == 320 &&
+  CTX(gate, 0) && CTX(h_max, 12) && CTX(cap_chans, 16) && CTX(far_chans, 20) && CTX(spk_chans, 24) &&
+  CTX(send_chans, 28) && CTX(sample_rate, 32) && CTX(vt, 40) && CTX(slab, 184) && CTX(max_frames, 192) &&
+  CTX(pull_capture, 200) && CTX(pull_user, 208) && CTX(far_fifo, 216) && CTX(send_fifo, 224) && CTX(cap_buf, 232) &&
+  CTX(far_buf, 240) && CTX(val_buf, 256) && CTX(send_buf, 264) && PIN(ca_duplex_ctx, last_frame0_valid) &&
+  CTX(stats, 304) && CTX(dstats, 312) && sizeof(struct adsp_ca_duplex_stats) == adsp_ca_duplex_stats_SIZEOF &&
+  adsp_ca_duplex_stats_SIZEOF == 48 && ADSP_OFFSET(ca_duplex_stats, valid_frames, 32) &&
+  ADSP_OFFSET(ca_duplex_stats, invalid_frames, 40) && PIN(ca_duplex_stats, capture_pull_errors) &&
+  PIN(ca_duplex_stats, send_drops) && PIN(ca_duplex_stats, ts_discontinuities) &&
+  sizeof(struct adsp_shim_stats) == adsp_shim_stats_SIZEOF && PIN(gate, word) && PIN(shim_stats, callbacks_admitted) &&
+  PIN(shim_stats, callbacks_rejected_unready) && PIN(shim_stats, callbacks_oversized) &&
+  PIN(shim_stats, callbacks_bad_buffers) && PIN(shim_stats, chunk_errors) && PIN(shim_stats, frames_rendered),
+  "CoreAudio duplex leaf layout mismatch");
+_Static_assert(ADSP_DEFAULT_H_MAX == 4096u && ADSP_CA_MAX_CHANS == 32u && ADSP_CA_OK == 0 &&
+  ADSP_CA_ERR_PARAM == -50 && ADSP_CA_ERR_TOO_MANY_FRAMES == -10874 && ADSP_CA_ERR_CANNOT_DO == -10863 &&
+  ADSP_CA_ACTION_OUTPUT_IS_SILENCE == 16u, "CoreAudio duplex leaf constant mismatch");
+/* Alien-S slices; absent telemetry or an absent buffer list is empty. */
 #define STATS_BYTES(p) (uint8_t *)(p), ((p) ? sizeof(*(p)) : 0)
+#define HAS(l) ((l) && (l)->buffers)
+#define BUFS(l) HAS(l) ? (const uint8_t *)(l)->buffers : NULL, HAS(l) ? (int64_t)(l)->num_buffers * 16 : 0
 
 static int ca_dup_fifo_ok(const struct adsp_spsc_fifo *f, uint32_t chans) {
   uint32_t wr = __atomic_load_n(&f->wr_idx, __ATOMIC_ACQUIRE);
@@ -46,17 +45,8 @@ static int ca_dup_fifo_ok(const struct adsp_spsc_fifo *f, uint32_t chans) {
         adsp_pack_u32(wr, rd), 0, 0);
 }
 
-static int64_t ca_dup_check_list(const struct adsp_ca_buffer_list *bl, uint32_t want, uint32_t frames, int64_t mode) {
-  if (!bl || !bl->buffers) return adsp_s_sh_ca_bufs_check(NULL, 0, -1, want, frames, mode);
-  int64_t nb = (int64_t)bl->num_buffers;
-  return adsp_s_sh_ca_bufs_check((const uint8_t *)bl->buffers, nb * 16, nb, want, frames, mode);
-}
-
-static void zero_ca_bufs(struct adsp_ca_buffer_list *bl, uint32_t mask, uint32_t start, uint32_t count) {
-  for (; mask; mask &= mask - 1u) {
-    unsigned c = (unsigned)__builtin_ctz(mask);
-    adsp_s_sh_zero_u32(bl->buffers[c].data, start, count);
-  }
+static int64_t ca_dup_check(const struct adsp_ca_buffer_list *bl, uint32_t want, uint32_t frames, int64_t mode) {
+  return adsp_s_sh_ca_bufs_check(BUFS(bl), HAS(bl) ? (int64_t)bl->num_buffers : -1, want, frames, mode);
 }
 
 int adsp_ca_duplex_ctx_init(struct adsp_ca_duplex_ctx *ctx, const struct adsp_kernel_vtable *vt, void *slab,
@@ -79,14 +69,11 @@ int adsp_ca_duplex_ctx_init(struct adsp_ca_duplex_ctx *ctx, const struct adsp_ke
         px, dims, adsp_pack_u32(h_max, vt->max_frames()),
         sample_rate);
 
-  ctx->cap_buf = (float *)calloc((size_t)cap_chans * h_max, sizeof(float));
-  ctx->far_buf = (float *)calloc((size_t)far_chans * h_max, sizeof(float));
-  ctx->far_ilv_buf = (float *)calloc((size_t)far_chans * h_max, sizeof(float));
-  ctx->val_buf = (float *)calloc(h_max, sizeof(float));
-  ctx->send_buf = (float *)calloc((size_t)send_chans * h_max, sizeof(float));
-  ctx->send_ilv_buf = (float *)calloc((size_t)send_chans * h_max, sizeof(float));
-  if (!ctx->cap_buf || !ctx->far_buf || !ctx->far_ilv_buf || !ctx->val_buf || !ctx->send_buf || !ctx->send_ilv_buf) {
-    adsp_ca_duplex_ctx_destroy(ctx); return -1;
+  float **const scratch[] = {&ctx->cap_buf, &ctx->far_buf, &ctx->far_ilv_buf,
+                             &ctx->val_buf, &ctx->send_buf, &ctx->send_ilv_buf};
+  for (int i = 0; i < 6; i++) {
+    *scratch[i] = (float *)calloc((size_t)adsp_s_cad_scratch_n(ctx, i), sizeof(float));
+    if (!*scratch[i]) { adsp_ca_duplex_ctx_destroy(ctx); return -1; }
   }
   adsp_gate_publish_ready(&ctx->gate);
   return 0;
@@ -104,66 +91,44 @@ int32_t adsp_ca_duplex_render_callback(struct adsp_ca_duplex_ctx *ctx, uint32_t 
                                       struct adsp_ca_buffer_list *io_data) {
   ADSP_RT_SCOPE_ENTER();
   int64_t err;
-  if (!ctx || !adsp_gate_is_ready(&ctx->gate)) {
-    struct adsp_shim_stats *stats = ctx ? ctx->stats : NULL;
-    err = adsp_s_cad_unready(STATS_BYTES(stats));
-    goto out;
-  }
+  if (!ctx || !adsp_gate_is_ready(&ctx->gate)) { err = adsp_s_cad_unready(ctx); goto out; }
 
   uint32_t h_max = ctx->h_max, spk = ctx->spk_chans;
   err = adsp_s_cad_frame_check(frames, h_max);
-  if (err == 1) err = ca_dup_check_list(io_data, spk, frames, 0);
+  if (err == 1) err = ca_dup_check(io_data, spk, frames, 0);
 
   int took_gap = 0;
   enum adsp_gate_decision enter = adsp_gate_try_enter(&ctx->gate, &took_gap);
   int64_t act = adsp_s_sh_ca_dup_cb_gate(STATS_BYTES(ctx->stats), enter, err);
-  if (act != 0) {
-    int64_t plan = adsp_s_cad_reject(act, err, frames);
-    if ((uint64_t)plan >> 32)
-      zero_ca_bufs(io_data, (uint32_t)ca_dup_check_list(io_data, spk, frames, 2), 0, frames);
-    err = adsp_s_cad_reject_finish(flags, plan);
-    goto out;
-  }
+  /* A list that won't be silenced may be invalid, so don't read it. */
+  struct adsp_ca_buffer_list *mute = (act >= 3 || (!act && err == ADSP_CA_ERR_PARAM)) && frames > 0u ? io_data : NULL;
+  int64_t valid = mute ? ca_dup_check(mute, spk, frames, 2) : 0;
+  if (act) { err = adsp_s_cad_reject(BUFS(mute), flags, valid, act, err, frames); goto out; }
 
   int64_t ts_ok = ts ? (int64_t)(ts->flags & ADSP_CA_TS_SAMPLE_TIME_VALID) : 0;
   int64_t ts_gap = adsp_s_sh_ca_ts_step(&ctx->last_sample_time, &ctx->last_frames, &ctx->ts_baseline_valid,
                                        ts_ok, ts_ok ? ts->sample_time : 0.0, frames);
-  int64_t next = adsp_s_cad_admit(STATS_BYTES(ctx->stats), STATS_BYTES(ctx->dstats), &ctx->gate.word,
-                                 err, frames, took_gap, ts_gap);
-  if (next != 0) {
-    if (next == 2) zero_ca_bufs(io_data, (uint32_t)ca_dup_check_list(io_data, spk, frames, 2), 0, frames);
-    goto release;
-  }
-  if (ctx->stats) adsp_shim_stats_record_frames(ctx->stats, frames);
+  if (adsp_s_cad_admit(ctx, BUFS(mute), valid, err, frames, took_gap, ts_gap)) goto release;
+  adsp_shim_stats_record_frames(ctx->stats, frames);
 
   float *cap_ptrs[ADSP_CA_MAX_CHANS];
   adsp_s_sh_fill_ptrs((uint64_t *)(void *)cap_ptrs, (int64_t)(uintptr_t)ctx->cap_buf, ctx->cap_chans, (int64_t)h_max * 4, 0);
   int32_t pull_rc = ctx->pull_capture(ctx->pull_user, frames, ts, cap_ptrs, ctx->cap_chans);
-  int64_t mode = adsp_s_cad_capture((uint8_t *)ctx->cap_buf, (int64_t)ctx->cap_chans * h_max * 4,
-                                   STATS_BYTES(ctx->dstats), &ctx->gate.word, &ctx->last_frame0_valid,
-                                   frames, h_max, ctx->cap_chans, pull_rc, took_gap, ts_gap);
-  adsp_s_sh_val_fill((uint32_t *)(void *)ctx->val_buf, frames, mode);
+  adsp_s_sh_val_fill((uint32_t *)(void *)ctx->val_buf, frames,
+                     adsp_s_cad_capture(ctx, frames, pull_rc, took_gap | ts_gap));
 
   uint32_t got_far = adsp_fifo_pop(ctx->far_fifo, ctx->far_ilv_buf, frames);
   adsp_s_sh_dup_far_finish((uint32_t *)(void *)ctx->far_ilv_buf, (uint32_t *)(void *)ctx->far_buf,
                           STATS_BYTES(ctx->dstats), adsp_pack_u32(frames, got_far),
                           adsp_pack_u32(ctx->far_chans, h_max), offsetof(struct adsp_ca_duplex_stats, far_end_underflows));
 
-  uint32_t done = 0u, pushed = 0u;
-  int32_t process_rc = 0;
+  uint32_t done = 0u, pushed = 0u, chunk;
   const float *in_ptrs[ADSP_CA_MAX_CHANS];
   float *out_ptrs[ADSP_CA_MAX_CHANS];
-  while (done < frames) {
-    uint32_t chunk = (uint32_t)adsp_s_cad_chunk(frames, done, ctx->max_frames);
-    adsp_s_sh_ca_dup_chunk_ptrs((const uint8_t *)ctx, sizeof(*ctx), (const uint8_t *)io_data->buffers,
-                              (int64_t)io_data->num_buffers * 16, (uint64_t *)(void *)in_ptrs,
+  while ((chunk = (uint32_t)adsp_s_cad_chunk(ctx, frames, done)) != 0u) {
+    adsp_s_sh_ca_dup_chunk_ptrs((const uint8_t *)ctx, sizeof(*ctx), BUFS(io_data), (uint64_t *)(void *)in_ptrs,
                               (uint64_t *)(void *)out_ptrs, done);
-    process_rc = ctx->vt.process(ctx->slab, in_ptrs, out_ptrs, chunk);
-    if (process_rc != 0) {
-      uint32_t mask = (uint32_t)adsp_s_cad_chunk_failed(STATS_BYTES(ctx->stats), &ctx->gate.word, spk);
-      zero_ca_bufs(io_data, mask, done, frames - done);
-      break;
-    }
+    if (ctx->vt.process(ctx->slab, in_ptrs, out_ptrs, chunk) != 0) break;
     done += chunk;
   }
   if (done > 0u) {
@@ -172,7 +137,7 @@ int32_t adsp_ca_duplex_render_callback(struct adsp_ca_duplex_ctx *ctx, uint32_t 
                          adsp_pack_u32(ctx->send_chans, h_max), done);
     pushed = adsp_fifo_push(ctx->send_fifo, ctx->send_ilv_buf, done);
   }
-  adsp_s_cad_finish(STATS_BYTES(ctx->stats), STATS_BYTES(ctx->dstats), flags, done, pushed, process_rc);
+  adsp_s_cad_finish(ctx, BUFS(io_data), flags, frames, done, pushed);
 release:
   adsp_gate_exit(&ctx->gate);
 out:

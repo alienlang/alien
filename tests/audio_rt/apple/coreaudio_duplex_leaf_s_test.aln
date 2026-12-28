@@ -45,9 +45,9 @@
        (if (not (and (equal (macho/macho-cputype-name (macho/machoheader-cputype header)) "arm64")
                      (equal (macho/macho-filetype-name (macho/machoheader-filetype header)) "OBJECT")))
            (error "CoreAudio Mach-O must be an arm64 relocatable object"))
-       (if (not (= (count-hidden (macho/machofile-syms file) 0 0) 11))
-           (error "CoreAudio Mach-O must define 11 hidden leaf symbols"))
-       (print "[OK] aarch64-apple-darwin CoreAudio duplex: 11 hidden symbols, 0 undefined symbols")
+       (if (not (= (count-hidden (macho/machofile-syms file) 0 0) 10))
+           (error "CoreAudio Mach-O must define 10 hidden leaf symbols"))
+       (print "[OK] aarch64-apple-darwin CoreAudio duplex: 10 hidden symbols, 0 undefined symbols")
        nil))))
 
 ;; Link a different implementation into the same native oracle driver.
@@ -59,11 +59,18 @@
 (def- mutations () -> (list (tuple str str str str))
   (list (vec "channel width" "config" "spk send)) 255)" "spk send)) 256)")
         (vec "frame ceiling" "config" "(u> frames h_max)" "(u>= frames h_max)")
-        (vec "closed output silence" "rejection" "(= (shr plan 32) 2)" "(= (shr plan 32) 1)")
-        (vec "timestamp counter" "admission" "atomic-xadd-u64! dstats 24 1" "atomic-xadd-u64! dstats 16 1")
+        (vec "closed output silence" "rejection" "(if (and (= act 4) (> frames 0)" "(if (and (= act 3) (> frames 0)")
+        (vec "closed buffers stay audible" "rejection" "(if (>= act 3) (call-leaf" "(if (> act 3) (call-leaf")
+        (vec "bad list stays audible" "admission" "(if (= err -50) (call-leaf" "(if (= err -51) (call-leaf")
+        (vec "timestamp counter" "admission" "(offsetof adsp_ca_duplex_stats ts_discontinuities)"
+             "(offsetof adsp_ca_duplex_stats send_drops)")
+        (vec "scratch size" "capture" "((< i 3) (field-get" "((< i 2) (field-get")
         (vec "capture plane stride" "capture" "(* c h_max)" "(* c frames)")
-        (vec "frame-zero gap" "capture" "(- 1 gap)" "1")
+        (vec "frame-zero gap" "capture" "ctx (if (!= gap 0) 0 1))" "ctx 1)")
         (vec "chunk limit" "finish" "(if (< left max_frames) left max_frames)" "left")
+        (vec "failed chunk erases rendered frames" "finish" " 1) done frames))" " 1) 0 frames))")
+        (vec "failed chunk leaves no gap" "finish"
+             "(if (< done frames) (atomic-fetch-or-u32! gate" "(if (< frames done) (atomic-fetch-or-u32! gate")
         (vec "send drop count" "finish" "(- done pushed)" "pushed")))
 
 ;; A build failure, signal or mismatch in another part of the driver is a failure.
@@ -105,6 +112,93 @@
       (print (cat "[OK] CoreAudio duplex: 3072 differential cases, " (str killed) " mutation kills"))
       0)))
 
+;; Drive the real C shell with a buffer list at an unmapped address. An oversized or empty callback
+;; must not read its list, whether the gate is closed, open or held. The context needs no kernel,
+;; since none of these callbacks renders. The fault handler turns a bad read into a failed check.
+(def- shell-source () -> str
+  (cat
+    "#include <signal.h>\n"
+    "#include <stdio.h>\n"
+    "#include <unistd.h>\n"
+    "#include \"apple/adsp_coreaudio_duplex.h\"\n"
+    "static void on_fault(int sig) {\n"
+    "  static const char msg[] = \"mismatch shell invalid buffer list\\n\";\n"
+    "  (void)sig; _exit(write(1, msg, sizeof(msg) - 1) > 0 ? 1 : 2);\n"
+    "}\n"
+    "int main(void) {\n"
+    "  static const uint32_t words[3] = {ADSP_GATE_C, 0, ADSP_GATE_B};\n"
+    "  static const int32_t empty_rc[3] = {0, 0, -10863};\n"
+    "  static struct adsp_shim_stats st;\n"
+    "  static struct adsp_ca_duplex_ctx ctx = {.h_max = 8, .spk_chans = 2, .stats = &st};\n"
+    "  struct adsp_ca_buffer_list *invalid = (struct adsp_ca_buffer_list *)(uintptr_t)0x1000;\n"
+    "  int bad = 0;\n"
+    "  signal(SIGSEGV, on_fault); signal(SIGBUS, on_fault);\n"
+    "  adsp_gate_publish_ready(&ctx.gate);\n"
+    "  for (int i = 0; i < 3; i++) {\n"
+    "    uint32_t flags = 0;\n"
+    "    __atomic_store_n(&ctx.gate.word, words[i], __ATOMIC_RELAXED);\n"
+    "    bad |= adsp_ca_duplex_render_callback(&ctx, &flags, NULL, 9, invalid) != -10874;\n"
+    "    __atomic_store_n(&ctx.gate.word, words[i], __ATOMIC_RELAXED);\n"
+    "    bad |= adsp_ca_duplex_render_callback(&ctx, &flags, NULL, 0, invalid) != empty_rc[i] || flags != 0;\n"
+    "  }\n"
+    "  bad |= st.callbacks_rejected_closed != 2 || st.callbacks_rejected_held != 2 || st.callbacks_oversized != 1;\n"
+    "  puts(bad ? \"mismatch shell status\" : \"6 invalid lists left unread\");\n"
+    "  return bad;\n"
+    "}\n"))
+
+;; Each fault makes the shell pass on a list that it must not read.
+(def- shell-mutations () -> (list (tuple str str str))
+  (list (vec "closed oversized callback reads its list" "(act >= 3 ||" "(act >= 2 ||")
+        (vec "admitted oversized callback reads its list" "err == ADSP_CA_ERR_PARAM" "err")
+        (vec "closed empty callback reads its list" " && frames > 0u ? io_data" " ? io_data")))
+
+;; Link the harness against one copy of the C shell and run it.
+(def- run-shell ((root str) (dir str) (cc str) (leaf str) (shell str)) -> (tuple i64 str str) (!io !exec)
+  (let ((bin (sh/path-join dir "shell")) (inc (sh/path-join root "ext/audio_rt")))
+    (checked (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc)
+                   (cat "-I" (sh/path-join inc "apple")) (cat "-I" dir) (sh/path-join dir "shell_main.c") shell
+                   (sh/path-join inc "native/adsp_gate.c") (sh/path-join inc "native/adsp_fifo.c")
+                   leaf (sh/path-join dir "shim.o") (sh/path-join dir "native.o") (sh/path-join dir "native-core.o")
+                   "-lm" "-pthread" "-o" bin))
+    (sh/exec-cmd (list bin) "")))
+
+;; A shell fault must fail the harness's own check.
+(def- kill-shell ((root str) (dir str) (cc str) (leaf str) (source str) (faults (list (tuple str str str))))
+    -> nil (!io !fs !exec)
+  (if (null faults)
+      nil
+      (let* ((fault (car faults)) (anchor (at fault 1)) (src (sh/path-join dir "shell_mutant.c"))
+             (start (string-find source anchor 0)))
+        (if (or (< start 0) (>= (string-find source anchor (+ start (len anchor))) 0))
+            (error (cat "Mutation requires exactly one source match for " (at fault 0))))
+        (write-file src (s/replace-all source anchor (at fault 2)))
+        (let ((result (run-shell root dir cc leaf src)))
+          (if (not (and (= (at result 0) 1) (s/starts-with (at result 1) "mismatch shell ")))
+              (error (cat "Shell mutation survived: " (at fault 0) "\n" (at result 1) (at result 2))))
+          (print (cat "[OK] mutation " (at fault 0) " (" (s/trim (at result 1)) ")"))
+          (kill-shell root dir cc leaf source (cdr faults))))))
+
+;; Build one leaf the C shell links and the header it includes.
+(def- build-dep ((root str) (target str) (dir str) (src str) (obj str) (hdr str)) -> str (!io !exec)
+  (checked (list (sh/path-join root "build/alien") "--alien-s" "--verify-ir" "--hidden" "-O2" "--allow-fp-simd"
+                 "--emit-header" (sh/path-join dir hdr) "--target" target
+                 "--file" (sh/path-join root src) "--out-obj" (sh/path-join dir obj))))
+
+;; Check the real C shell, then every shell fault.
+(def- run-shell-suite ((root str) (target str) (dir str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((shell (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_duplex.c")) (leaf (sh/path-join dir "duplex.o")))
+    (build-dep root target dir "ext/audio_rt/apple/adsp_coreaudio_duplex_leaf_s.aln" "duplex.o" "adsp_coreaudio_duplex_leaf_s.h")
+    (build-dep root target dir "ext/audio_rt/native/adsp_shim_leaf_s.aln" "shim.o" "adsp_shim_leaf_s.h")
+    (build-dep root target dir "lib/audio_rt/adsp_native_leaf_s.aln" "native.o" "adsp_native_leaf_s.h")
+    (build-dep root target dir "ext/audio_rt/native/adsp_native_core_leaf_s.aln" "native-core.o" "adsp_native_core_leaf_s.h")
+    (write-file (sh/path-join dir "shell_main.c") (shell-source))
+    (let ((result (run-shell root dir cc leaf shell)))
+      (if (or (not (= (at result 0) 0)) (not (equal (s/trim (at result 1)) "6 invalid lists left unread")))
+          (error (cat "CoreAudio duplex shell failed\n" (at result 1) (at result 2)))))
+    (kill-shell root dir cc leaf (read-file shell) (shell-mutations))
+    (print (cat "[OK] CoreAudio duplex shell: 6 invalid buffer lists, " (str (len (shell-mutations))) " mutation kills"))
+    0))
+
 ;; Verify both Linux objects, audit the Apple object, and run native checks when cc is available.
 (def- run-suite ((root str) (target str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((src (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_duplex_leaf_s.aln"))
@@ -118,7 +212,9 @@
     (let ((cc (sh/which "cc")))
       (if (null cc)
           (progn (print "[SKIP] coreaudio_duplex_leaf_s_test (native parity and mutations): cc not found") 0)
-          (run-native root target dir src (if (equal target "x86-64-linux") x64 a64) cc)))))
+          (progn
+            (run-native root target dir src (if (equal target "x86-64-linux") x64 a64) cc)
+            (run-shell-suite root target dir cc))))))
 
 ;; This standalone driver also runs from the audio_rt suite's isolated directory.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)

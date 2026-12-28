@@ -26,12 +26,11 @@
                          (append (if (null (member "--allow-fp-simd" extra)) nil (list "--allow-fp-simd"))
                                  (list "--air-file" mir "--obj-file" obj)))))))
 
-;; The leaf exports exactly these 24 leaves. Helpers stay local.
+;; The leaf exports exactly these 20 leaves. Helpers stay local.
 (def- expected-syms () -> (list str)
-  (list "adsp_s_cac_extra_n" "adsp_s_cac_ctx_complete" "adsp_s_cac_zero_masked" "adsp_s_cac_zero_range"
-        "adsp_s_cac_cb_unready" "adsp_s_cac_cb_reject" "adsp_s_cac_cb_admitted" "adsp_s_cac_audio_in"
-        "adsp_s_cac_capture" "adsp_s_cac_chunk" "adsp_s_cac_chunk_error" "adsp_s_cac_rendered"
-        "adsp_s_cac_silence" "adsp_s_cac_mgr_preflight" "adsp_s_cac_mgr_pause"
+  (list "adsp_s_cac_extra_n" "adsp_s_cac_ctx_complete" "adsp_s_cac_cb_unready" "adsp_s_cac_cb_reject"
+        "adsp_s_cac_cb_admitted" "adsp_s_cac_audio_in" "adsp_s_cac_capture" "adsp_s_cac_chunk"
+        "adsp_s_cac_finish" "adsp_s_cac_mgr_preflight" "adsp_s_cac_mgr_pause"
         "adsp_s_cac_mgr_teardown_begin" "adsp_s_cac_mgr_teardown_step" "adsp_s_cac_mgr_slab"
         "adsp_s_cac_mgr_setup" "adsp_s_cac_mgr_unit_ok" "adsp_s_cac_mgr_unit_cleanup"
         "adsp_s_cac_mgr_unit_failed" "adsp_s_cac_mgr_publish" "adsp_s_cac_mgr_destroy_step"))
@@ -71,7 +70,7 @@
                  (progn (print (cat "[SKIP] CoreAudio core " label " hidden exports: readelf not found")) t)
                  (let* ((r (sh/exec-cmd (list re "-sW" obj) ""))
                         (lines (s/split-lines (at r 1))))
-                   (and (= (at r 0) 0) (= (elf-count lines 0) 24) (elf-syms? lines (expected-syms)))))))
+                   (and (= (at r 0) 0) (= (elf-count lines 0) 20) (elf-syms? lines (expected-syms)))))))
     (if (and header und syms)
       t
       (progn (print-err (cat "[FAIL] CoreAudio core " label " ELF audit")) nil))))
@@ -112,9 +111,9 @@
   (let* ((bs (read-file obj))
          (names (if (>= (len bs) 32) (macho-symtab bs 32 (rd-u32 bs 16)) nil)))
     (if (and (>= (len bs) 32) (= (rd-u32 bs 0) 4277009103) (= (rd-u32 bs 4) 16777228)
-             (= (rd-u32 bs 12) 1) (= (len names) 24) (macho-syms? names (expected-syms)))
+             (= (rd-u32 bs 12) 1) (= (len names) 20) (macho-syms? names (expected-syms)))
       t
-      (progn (print-err "[FAIL] CoreAudio core Apple Mach-O audit: want 0 UND and 24 N_PEXT exports") nil))))
+      (progn (print-err "[FAIL] CoreAudio core Apple Mach-O audit: want 0 UND and 20 N_PEXT exports") nil))))
 
 ;; Compile and audit all three targets. Each compile writes the same generated header.
 (def- verify-objects ((root str) (build str) (dir str)) -> bool (!exec !io !fs-ro)
@@ -134,9 +133,11 @@
 ;; harness records call order, because teardown and cleanup order are the contract.
 (def- adapter-source () -> str
   (cat
+    "#include <signal.h>\n"
     "#include <stdio.h>\n"
     "#include <stdint.h>\n"
     "#include <string.h>\n"
+    "#include <unistd.h>\n"
     "#include \"apple/adsp_coreaudio.h\"\n"
     "static int fails;\n"
     "#define CHK(c) do { if (!(c)) { printf(\"[FAIL] coreaudio core adapter line %d\\n\", __LINE__); fails++; } } while (0)\n"
@@ -248,6 +249,30 @@
     "  CHK(st.callbacks_rejected_held == 1);\n"
     "  adsp_ca_ctx_destroy(ctx);\n"
     "}\n"
+    "/* Report a bad read as a failed check, so that a shell mutant can't pass by crashing. */\n"
+    "static void on_fault(int sig) {\n"
+    "  static const char msg[] = \"[FAIL] coreaudio core adapter read an invalid buffer list\\n\";\n"
+    "  (void)sig; _exit(write(1, msg, sizeof(msg) - 1) > 0 ? 1 : 2);\n"
+    "}\n"
+    "/* An oversized callback must not read its list, whether the gate is closed, open or held. */\n"
+    "static void invalid_list_tests(void) {\n"
+    "  _Alignas(128) static uint8_t slab[128];\n"
+    "  static const uint32_t words[3] = {ADSP_GATE_C, 0, ADSP_GATE_B};\n"
+    "  struct adsp_ca_buffer_list *invalid = (struct adsp_ca_buffer_list *)(uintptr_t)0x1000;\n"
+    "  struct adsp_shim_stats st; adsp_shim_stats_init(&st);\n"
+    "  struct adsp_ca_ctx *ctx = adsp_ca_ctx_create(&vt, slab, 48000, 8, 2, 1, &st);\n"
+    "  CHK(ctx); if (!ctx) return;\n"
+    "  adsp_gate_publish_ready(&ctx->gate);\n"
+    "  signal(SIGSEGV, on_fault); signal(SIGBUS, on_fault);\n"
+    "  for (int i = 0; i < 3; i++) {\n"
+    "    uint32_t fl = 0; __atomic_store_n(&ctx->gate.word, words[i], __ATOMIC_RELAXED);\n"
+    "    CHK(adsp_ca_render_callback(ctx, &fl, NULL, 9, NULL, invalid) == -10874 && fl == 0);\n"
+    "    CHK(st.callbacks_oversized == (uint64_t)i + 1);\n"
+    "  }\n"
+    "  CHK(st.callbacks_rejected_closed == 1 && st.callbacks_admitted == 1 && st.callbacks_rejected_held == 1);\n"
+    "  signal(SIGSEGV, SIG_DFL); signal(SIGBUS, SIG_DFL);\n"
+    "  adsp_ca_ctx_destroy(ctx);\n"
+    "}\n"
     "static void reset_ops(void) {\n"
     "  g_crc = g_stop_rc = g_dispose_rc = 0; g_unit_present = 1; g_eff_rate = g_eff_slice = 0;\n"
     "  g_init_rc = 0; g_sb = 128; g_log[0] = 0; g_fail_call = 0;\n"
@@ -323,7 +348,7 @@
     "  CHK(adsp_ca_manager_stop(NULL) == -1);\n"
     "}\n"
     "int main(void) {\n"
-    "  callback_tests(); manager_tests();\n"
+    "  callback_tests(); invalid_list_tests(); manager_tests();\n"
     "  if (!fails) printf(\"[OK] coreaudio core adapter\\n\");\n"
     "  return fails ? 1 : 0;\n"
     "}\n"
@@ -331,37 +356,48 @@
 
 ;; Each mutant is a unique replacement in live production source.
 (def- leaf-mutations () -> (list (list str))
-  (list (list "closed valid block stays audible" "(return (call-leaf ca-plan 5 0))" "(return (call-leaf ca-plan 1 0))")
-        (list "bad buffers keep their valid channels" "(if (!= oversized 0) 9 11)" "(if (!= oversized 0) 9 9)")
-        (list "empty callback invents a gap" "(if (or (!= gap 0) (!= jump 0)) 9 1)"
-              "(if (or (!= gap 0) (!= jump 0)) 9 9)")
-        (list "timestamp jump counts as a chunk error" "(call-leaf ca-stat-add st 56 1)" "(call-leaf ca-stat-add st 48 1)")
-        (list "capture gap isn't marked" "(shl mark 32)" "(shl mark 33)")
+  (list (list "closed valid block stays audible" "(if (>= act 3) (call-leaf" "(if (= act 3) (call-leaf")
+        (list "closed valid block isn't flagged silent" "(if (= act 4) (call-leaf ca-silence flags 1))" "")
+        (list "bad buffers keep their valid channels" "mask 0 frames))))" "mask 0 0))))")
+        (list "invalid callback leaves no gap" "(or (!= val_err 0) (and (= frames 0)" "(or (= val_err 1) (and (= frames 0)")
+        (list "empty callback invents a gap" "(!= (bit-or gap jump) 0)" "(= 0 0)")
+        (list "timestamp jump counts as a chunk error" "(offsetof adsp_shim_stats ts_discontinuities)"
+              "(offsetof adsp_shim_stats chunk_errors)")
+        (list "capture gap isn't marked" "(if (= cap 0) (call-leaf ca-mark-gap ctx))" "")
+        (list "partial capture counts as usable" "(= mask all)" "(!= mask 0)")
         (list "chunk ignores the kernel limit" "(if (> rem limit) limit rem)" "(if (> rem limit) rem rem)")
         (list "silence flag never clears" "4294967279" "4294967295")
-        (list "masked silencing writes nothing" "(call-leaf ca-zero-chan bufs c 0 frames)"
-              "(call-leaf ca-zero-chan bufs c 0 0)")
-        (list "teardown drops the retired context" "(put-u64! mgr 152 (load-u64 mgr 136))" "(put-u64! mgr 152 0)")
+        (list "masked silencing writes nothing" "(while (< i frames) (ptr-put-u32! p i 0)" "(while (< i start) (ptr-put-u32! p i 0)")
+        (list "failed chunk erases rendered frames" "done frames)\n      (call-leaf ca-mark-gap ctx)"
+              "0 frames)\n      (call-leaf ca-mark-gap ctx)")
+        (list "failed chunk leaves no gap" "done frames)\n      (call-leaf ca-mark-gap ctx)" "done frames)")
+        (list "teardown drops the retired context" "mgr (field-get adsp_ca_manager active_ctx mgr))" "mgr 0)")
         (list "teardown codes shift" "(- 0 (+ 10 step))" "(- 0 (+ 11 step))")
         (list "uncertain unit counts as disposed" "(if (= rc -100) (return 0))" "(if (= rc -100) (return 1))")
-        (list "failed manager frees its slab" "(!= (load-u32 mgr 200) 0)) (return 0)" "(!= (load-u32 mgr 200) 9)) (return 0)")))
+        (list "failed manager frees its slab" "(!= (field-get adsp_ca_manager failed mgr) 0) (return 0)"
+              "(= (field-get adsp_ca_manager failed mgr) 9) (return 0)")))
 
 ;; Shell mutants break the calls and sequencing that remain in C.
 (def- c-mutations () -> (list (list str))
   (list (list "unready callback proceeds" "if (!adsp_gate_is_ready(&ctx->gate))"
               "if (0 && !adsp_gate_is_ready(&ctx->gate))")
         (list "full-size callback is oversized" "(frames > ctx->h_max)" "(frames >= ctx->h_max)")
+        (list "valid channels aren't found" "mute ? ca_check(mute, ctx->speaker_chans, frames, 2) : 0" "0")
+        (list "closed bad list stays audible" "(act >= 3 ||" "(act > 3 ||")
+        (list "admitted bad list stays audible" "err == ADSP_CA_ERR_PARAM" "err == ADSP_CA_OK")
+        (list "closed oversized callback reads its list" "(act >= 3 ||" "(act >= 2 ||")
+        (list "admitted oversized callback reads its list" "err == ADSP_CA_ERR_PARAM" "err")
         (list "admission hook changes stage" "ADSP_CA_HOOK_AFTER_ADMIT" "ADSP_CA_HOOK_BEFORE_EXIT")
-        (list "kernel loses its inputs" "ci ? in_ptrs : NULL" "ci ? NULL : in_ptrs")
+        (list "kernel loses its inputs" "ctx->input_chans ? in_ptrs : NULL" "ctx->input_chans ? NULL : in_ptrs")
         (list "capture flags don't reach validity" "(int64_t)(uint32_t)capture" "0")
-        (list "capture gap isn't marked in the gate" "if ((capture >> 32) & 1) adsp_gate_mark_gap(&ctx->gate);"
-              "if (0) adsp_gate_mark_gap(&ctx->gate);")
+        (list "capture mask doesn't reach the kernel" "(uint32_t)(capture >> 32)" "0u")
+        (list "gap doesn't reach capture" "took_gap | jump)" "0)")
+        (list "failed chunk counts as rendered" "!= ADSP_OK) break;" "!= ADSP_OK) {}")
         (list "slab is never allocated" "if (!adsp_s_sh_slab_reusable" "if (0 && !adsp_s_sh_slab_reusable")
         (list "failed unit isn't disposed" "if (clean == 3)" "if (clean == 2)")
+        (list "unit operations never run" "unit && op ? op(" "!unit && op ? op(")
         (list "gate never opens" "adsp_gate_open(&nctx->gate)" "0")
-        (list "producer stays paused"
-              "(void)adsp_gate_open(&nctx->gate); adsp_producer_resume(&mgr->prod_gate);"
-              "(void)adsp_gate_open(&nctx->gate);")))
+        (list "producer stays paused" "  adsp_producer_resume(&mgr->prod_gate);\n" "")))
 
 ;; Apply one mutation, or return an empty string when its site isn't unique.
 (def- mutate ((source str) (row (list str))) -> str

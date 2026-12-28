@@ -9,7 +9,7 @@
 ;; Build the planar float32 PCM client format, or return -1 for a short destination.
 (def adsp_s_cah_pcm_format ((dst (slice u8 mut)) (rate i64) (channels i64)) -> i64
   (if (< (len dst) (sizeof AdspCaStreamFormat)) (return -1))
-  (put-u64! dst (offsetof AdspCaStreamFormat mSampleRate) (f64->bits (i64->f64 rate)))
+  (put-f64! dst (offsetof AdspCaStreamFormat mSampleRate) (i64->f64 rate))
   (field-put! AdspCaStreamFormat mFormatID dst 0 1819304813)
   (field-put! AdspCaStreamFormat mFormatFlags dst 0 41)
   (field-put! AdspCaStreamFormat mBytesPerPacket dst 0 4)
