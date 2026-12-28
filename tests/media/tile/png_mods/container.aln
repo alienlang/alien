@@ -1,0 +1,202 @@
+;;; PNG container validation and late EXIF for the media tile suite.
+
+(module tile.png_mods.container
+  (export test-container-parity-png test-png-late-exif test-png-late-exif-guards test-png-broken-late-chunk)
+  (import result :as res)
+  (import png :as png)
+  (import deflate :as defl)
+  (import media_frame :as mf)
+  (import media_tile :as mt)
+  (import media_decode_core :as mdc)
+  (import tile.helpers :only (check check-err expect-probe fill-lcg-u8! make-exif-tiff make-pattern-image
+          make-raw-png png-chunk repeat-byte repeat-str u32be unwrap-ok))
+  (import tile.png_mods.common :only (base-of))
+
+  ;; PNG container validation and late EXIF
+
+  ;; Checks that each invalid PNG chunk type is rejected by both probe and region decode.
+  (def- check-bad-png-types ((good-png str) (lim mt/TileLimits) (ts (list str))) -> i64 (!io)
+    (if (null ts) 0
+      (let* ((tname (car ts))
+             (bad (cat (sub good-png 0 33) (png-chunk tname "x") (sub good-png 33 (len good-png)))))
+        (check-err (mt/media-probe bad lim) (cat "probe rejects PNG bad chunk type " tname))
+        (check-err (mt/media-decode-region bad 0 0 4 4 lim) (cat "region rejects PNG bad chunk type " tname))
+        (check-bad-png-types good-png lim (cdr ts)))))
+
+  ;; Regression: PNG chunk-type ASCII letter boundaries, unknown critical chunks, and duplicate IHDR.
+  ;; Header-only media-probe validates pre-IDAT chunks; region/strips/thumbnail validate all chunks through IEND.
+  (def test-container-parity-png () -> i64 (!io)
+    (let* ((lim (mt/tile-default-limits))
+           (noop (lambda ((a i64) (_y i64) (_f mf/Frame)) -> i64 a))
+           (im4 (make-pattern-image 4 4 3))
+           (good-png (unwrap-ok (png/png-encode im4) "parity png encode"))
+           (ins-pre (lambda ((ck str)) (cat (sub good-png 0 33) ck (sub good-png 33 (len good-png)))))
+           (iend-off (fx- (len good-png) 12))
+           (ins-post (lambda ((ck str)) (cat (sub good-png 0 iend-off) ck (sub good-png iend-off (len good-png)))))
+           (p-unk-crit (funcall ins-pre (png-chunk "AbCd" "hi")))
+           (p-post-crit (funcall ins-post (png-chunk "AbCd" "hi")))
+           (p-bad-type (funcall ins-pre (png-chunk "1234" "hi")))
+           (p-dup-ihdr (funcall ins-pre (sub good-png 8 33)))
+           (p-anc-ok (funcall ins-pre (png-chunk "tEXt" "k\x00v")))
+           (p-anc-zzaa (funcall ins-pre (png-chunk "zZaA" "ok")))
+           (p-anc-azza (funcall ins-pre (png-chunk "aZzA" "ok")))
+           (bad-types (list "a@bc" "a[bc" "ab`c" "abc{" "1bcd" "a1cd" "ab1d" "abc1")))
+      (check-err (mt/media-probe p-unk-crit lim) "probe rejects PNG unknown critical chunk")
+      (check-err (mt/media-decode-region p-unk-crit 0 0 4 4 lim) "region rejects PNG unknown critical chunk")
+      (check-err (mt/media-decode-strips p-unk-crit 2 lim 0 noop) "strips rejects PNG unknown critical chunk")
+      (check-err (mt/media-decode-region p-post-crit 0 0 4 4 lim) "region rejects post-IDAT unknown critical chunk")
+      (check-err (mt/media-decode-strips p-post-crit 2 lim 0 noop) "strips rejects post-IDAT unknown critical chunk")
+      (check-err (mt/media-probe p-bad-type lim) "probe rejects PNG non-ASCII chunk type")
+      (check-err (mt/media-decode-region p-bad-type 0 0 4 4 lim) "region rejects PNG non-ASCII chunk type")
+      (check-err (mt/media-decode-strips p-bad-type 2 lim 0 noop) "strips rejects PNG non-ASCII chunk type")
+      (match (mt/media-probe p-dup-ihdr lim)
+        ((res/Err e) (check (equal e "tile: duplicate PNG IHDR chunk") "probe duplicate IHDR message"))
+        ((res/Ok _) (check nil "probe rejects duplicate PNG IHDR")))
+      (match (mt/media-decode-region p-dup-ihdr 0 0 4 4 lim)
+        ((res/Err e) (check (equal e "tile: duplicate PNG IHDR chunk") "region duplicate IHDR message"))
+        ((res/Ok _) (check nil "region rejects duplicate PNG IHDR")))
+      (unwrap-ok (mt/media-probe p-anc-ok lim) "probe accepts PNG ancillary tEXt chunk")
+      (unwrap-ok (mt/media-decode-region p-anc-ok 0 0 4 4 lim) "region accepts PNG ancillary tEXt chunk")
+      (unwrap-ok (mt/media-probe p-anc-zzaa lim) "probe accepts PNG ancillary zZaA boundary chunk")
+      (unwrap-ok (mt/media-decode-region p-anc-zzaa 0 0 4 4 lim) "region accepts PNG ancillary zZaA boundary chunk")
+      (unwrap-ok (mt/media-probe p-anc-azza lim) "probe accepts PNG ancillary aZzA boundary chunk")
+      (unwrap-ok (mt/media-decode-region p-anc-azza 0 0 4 4 lim) "region accepts PNG ancillary aZzA boundary chunk")
+      (check-bad-png-types good-png lim bad-types))
+    0)
+
+  ;; Checks that data probes as ori, that its thumbnail equals its own full decode, and that it resizes like ref.
+  (def- check-late-exif ((data str) (ref str) (w i64) (h i64) (ori i64) (label str)) -> i64 (!io)
+    (let* ((lim (mt/tile-default-limits))
+           (full (unwrap-ok (mdc/decode-image-raster-limits-only-opts data (mdc/media-default-limits) 'all t) label))
+           (big (unwrap-ok (mt/media-decode-thumbnail-meta data 100 100 t lim) label))
+           (stored (unwrap-ok (mdc/decode-image-raster-limits-only-opts data (mdc/media-default-limits) 'none t) label))
+           (raw (unwrap-ok (mt/media-decode-thumbnail-meta data 100 100 nil lim) label))
+           (small (unwrap-ok (mt/media-decode-thumbnail-meta data 4 4 t lim) label))
+           (small-ref (unwrap-ok (mt/media-decode-thumbnail-meta ref 4 4 t lim) label)))
+      (expect-probe data 'png w h 3 8 nil nil ori label)
+      (check (fx= (mdc/decodedmedia-orientation full) ori) (cat label ": full decode orientation"))
+      (check (and (fx= (mt/thumbresult-orientation big) ori)
+                  (eq (mt/thumbresult-orient-applied big) (mdc/decodedmedia-orientation-applied full))
+                  (mf/frame-equal? (mt/thumbresult-frame big) (mdc/decodedmedia-frame full)))
+             (cat label ": thumbnail turned like the full decode"))
+      (check (and (fx= (mt/thumbresult-orientation raw) ori) (not (mt/thumbresult-orient-applied raw))
+                  (mf/frame-equal? (mt/thumbresult-frame raw) (mdc/decodedmedia-frame stored)))
+             (cat label ": raw thumbnail keeps stored pixels"))
+      (check (mf/frame-equal? (mt/thumbresult-frame small) (mt/thumbresult-frame small-ref)) (cat label ": resized thumbnail"))))
+
+  ;; Runs orientations ori..8 of a w x h PNG (stream z in two IDATs) with eXIf before the data, last, and between other chunks.
+  (def- late-exif-loop ((z str) (w i64) (h i64) (ori i64)) -> i64 (!io)
+    (if (fx> ori 8) 0
+      (let* ((ex (png-chunk "eXIf" (make-exif-tiff ori))) (txt (png-chunk "tEXt" "k\x00v")) (m (fx/ (len z) 2))
+             (d1 (png-chunk "IDAT" (sub z 0 m))) (d2 (png-chunk "IDAT" (sub z m (len z))))
+             (early (make-raw-png w h 8 2 0 (list ex d1 d2)))
+             (label (cat "eXIf " (str ori) " on " (str w) "x" (str h))))
+        (check-late-exif early early w h ori (cat label " before IDAT"))
+        (check-late-exif (make-raw-png w h 8 2 0 (list d1 d2 ex)) early w h ori (cat label " after IDAT"))
+        (check-late-exif (make-raw-png w h 8 2 0 (list d1 d2 txt ex txt)) early w h ori (cat label " after IDAT and tEXt"))
+        (late-exif-loop z w h (fx+ ori 1)))))
+
+  ;; Regression: an eXIf chunk stored after the image data turns the thumbnail and probe like the full decode.
+  (def test-png-late-exif () -> i64 (!io)
+    (let* ((row (lambda ((n i64) (seed i64)) -> str
+                  (cat (bytes-byte 0) (bytes-from-tvec (fill-lcg-u8! (u8-vec-make n 0) 0 n seed) 0 n))))
+           (z63 (defl/zlib-compress (cat (funcall row 18 1) (funcall row 18 2) (funcall row 18 3))))
+           (z55 (defl/zlib-compress (cat (funcall row 15 4) (funcall row 15 5) (funcall row 15 6)
+                                         (funcall row 15 7) (funcall row 15 8))))
+           (none (make-raw-png 6 3 8 2 0 (list (png-chunk "IDAT" z63) (png-chunk "tEXt" "k\x00v")))))
+      (late-exif-loop z63 6 3 1)
+      (late-exif-loop z55 5 5 1)
+      (check-late-exif none none 6 3 1 "no eXIf")))
+
+  ;; Checks the probed orientation of data under max-work work: a late eXIf that cannot be read never makes the probe fail.
+  (def- check-probe-ori ((data str) (work i64) (ori i64) (label str)) -> i64 (!io)
+    (let ((lim (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 work nil)))
+      (check (fx= (mt/mediaprobe-orientation (unwrap-ok (mt/media-probe data lim) label)) ori) (cat label ": probed orientation"))))
+
+  ;; Pins the guards of the walk for an eXIf after the image data, and the charge that the thumbnail pays for it.
+  (def test-png-late-exif-guards () -> i64 (!io)
+    (let* ((full 536870912) (mk (lambda ((cks (list str))) -> str (make-raw-png 6 3 8 2 0 cks)))
+           (idat (png-chunk "IDAT" (defl/zlib-compress (cat (repeat-byte 0 19) (repeat-byte 1 19) (repeat-byte 2 19)))))
+           (txt (png-chunk "tEXt" "")) (ex6 (png-chunk "eXIf" (make-exif-tiff 6))) (ex3 (png-chunk "eXIf" (make-exif-tiff 3)))
+           (bad (png-chunk "eXIf" (make-exif-tiff 9))) (one (funcall mk (list idat ex6)))
+           (open (cat (sub one 0 33) idat))
+           (huge (lambda ((n i64)) -> str (cat open (cat (u32be n) "eXIf" (make-exif-tiff 6) (repeat-byte 0 40)))))
+           ;; IHDR and IDAT are two chunks; a before and b after the data put the eXIf at chunk a + b + 3.
+           (far (lambda ((a i64) (b i64)) -> str (funcall mk (list (repeat-str txt a) idat (repeat-str txt b) ex6))))
+           (thumb (lambda ((p str) (mx i64) (auto bool) (work i64)) -> (res/Result mt/ThumbResult str)
+                    (mt/media-decode-thumbnail-meta p mx mx auto
+                                                    (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 work nil))))
+           (turned (lambda ((p str) (label str)) -> i64
+                     (let ((dm (unwrap-ok (mdc/decode-image-raster-limits-only-opts p (mdc/media-default-limits) 'all t) label))
+                           (th (unwrap-ok (funcall thumb p 100 t full) label)))
+                       (check (and (fx= (mt/thumbresult-orientation th) (mdc/decodedmedia-orientation dm))
+                                   (mf/frame-equal? (mt/thumbresult-frame th) (mdc/decodedmedia-frame dm)))
+                              (cat label ": thumbnail and full decode")))))
+           (adm (lambda ((p str)) -> i64
+                  (match (mdc/png-admit-budget-with p (mdc/media-default-limits) 16 nil)
+                    ((res/Ok b) (mdc/pngbudget-work b))
+                    ((res/Err _) -1))))
+           (edge (lambda ((mx i64) (auto bool) (work i64) (label str)) -> i64
+                   (progn (unwrap-ok (funcall thumb one mx auto work) (cat label " at the limit"))
+                          (check-err (funcall thumb one mx auto (fx- work 1)) (cat label " one unit under")))))
+           (w (funcall adm one)))
+      (check-probe-ori (cat (funcall mk (list idat)) ex6) full 1 "eXIf after IEND")
+      (check-probe-ori (funcall mk (list idat bad ex6)) full 1 "invalid eXIf before a valid one")
+      (check-probe-ori (funcall mk (list idat ex3 ex6)) full 3 "two valid eXIf")
+      (check-probe-ori (funcall huge 26) full 6 "eXIf without IEND")
+      (check-probe-ori (funcall huge 2147483647) full 1 "eXIf of 2^31 - 1 bytes")
+      (check-probe-ori (funcall huge 4294967295) full 1 "eXIf of 2^32 - 1 bytes")
+      (check-probe-ori (cat open (sub ex6 0 11)) full 1 "eXIf cut in its header")
+      (check-probe-ori one 24 6 "work for two headers")
+      (check-probe-ori one 23 1 "work one short of two headers")
+      (check-probe-ori (funcall mk (list idat txt ex6)) 36 6 "work for three headers")
+      (check-probe-ori (funcall mk (list idat txt ex6)) 35 1 "work one short of three headers")
+      (let ((in1 (funcall far 30000 35533)) (out1 (funcall far 30000 35534)) (in0 (funcall far 0 65533)) (out0 (funcall far 0 65534)))
+        (check-probe-ori in1 full 6 "chunk 65,536 split around IDAT")
+        (check-probe-ori out1 full 1 "chunk 65,537 split around IDAT")
+        (check-probe-ori in0 full 6 "chunk 65,536 after IDAT")
+        (check-probe-ori out0 full 1 "chunk 65,537 after IDAT")
+        (turned in1 "chunk 65,536 split")
+        (turned out1 "chunk 65,537 split")
+        (turned out0 "chunk 65,537"))
+      (turned (funcall mk (list idat bad ex6)) "invalid eXIf first")
+      (turned (funcall mk (list idat ex3 ex6)) "first of two eXIf")
+      (turned (funcall mk (list ex3 idat ex6)) "eXIf before and after")
+      ;; The 38-byte eXIf chunk costs 32 units for its header and 8 per byte; the image is one fixed
+      ;; block (24,576 for the first); turning costs 54 more, turning and resizing 258.
+      (check (fx= w (fx+ (funcall adm (funcall mk (list idat))) (fx+ 32 (fx* 8 38)))) "admission charge of a late eXIf")
+      (let ((b (fx+ (base-of one) 24576)))
+        (edge 100 t (fx+ b 54) "turned thumbnail")
+        (edge 100 nil b "stored thumbnail")
+        (edge 4 t (fx+ b 258) "turned and resized thumbnail"))
+      ;; The whole sum is checked before the decode: a broken image stream is not reached when the work does not fit. The picture is
+      ;; interlaced, because any other would be decoded by rows then, which turn for free.
+      (let* ((broken (make-raw-png 6 3 8 2 1 (list (png-chunk "IDAT" (repeat-byte 7 20)) ex6))) (wb (base-of broken))
+             (err (lambda ((work i64)) -> str
+                    (match (funcall thumb broken 100 t work) ((res/Err e) e) ((res/Ok _) "")))))
+        (check (equal (funcall err (fx+ wb 53)) "tile: work budget exceeded") "turning is charged before the decode")
+        (check (equal (funcall err (fx+ wb 54)) "png: zlib: unsupported compression method") "broken stream is reached at the limit"))))
+
+  ;; A cut-off or overlong chunk after the image data: the full decode and the thumbnail refuse the file, but the
+  ;; header-only probe still answers, with orientation 1 or with the tag it met before the broken chunk.
+  (def- check-broken-late-chunk ((data str) (ori i64) (label str)) -> i64 (!io)
+    (progn
+      (check (match (mdc/decode-image-raster-limits-only-opts data (mdc/media-default-limits) 'all t) ((res/Ok _) nil) ((res/Err _) t))
+             (cat label ": full decode refuses"))
+      (check (match (mt/media-decode-thumbnail-meta data 4 4 t (mt/tile-default-limits)) ((res/Ok _) nil) ((res/Err _) t))
+             (cat label ": thumbnail refuses"))
+      (expect-probe data 'png 6 3 3 8 nil nil ori label)))
+
+  ;; Runs check-broken-late-chunk for a chunk that claims more bytes than the file has and for a file cut inside a chunk.
+  (def test-png-broken-late-chunk () -> i64 (!io)
+    (let* ((idat (png-chunk "IDAT" (defl/zlib-compress (bytes-from-tvec (u8-vec-make 57 0) 0 57))))
+           (ex (png-chunk "eXIf" (make-exif-tiff 6)))
+           (long (cat (u32be 1000) "tEXt" "k"))
+           (none (make-raw-png 6 3 8 2 0 (list idat long)))
+           (tag (make-raw-png 6 3 8 2 0 (list idat ex long)))
+           (whole (make-raw-png 6 3 8 2 0 (list idat ex))))
+      (expect-probe whole 'png 6 3 3 8 nil nil 6 "whole file")
+      (check-broken-late-chunk none 1 "overlong chunk, no tag")
+      (check-broken-late-chunk tag 6 "overlong chunk after the tag")
+      (check-broken-late-chunk (sub whole 0 (- (len whole) 20)) 1 "file cut inside the tag")
+      (check-broken-late-chunk (cat (sub none 0 (- (len none) 21)) (repeat-byte 0 5)) 1 "file cut inside a chunk header"))))

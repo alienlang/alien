@@ -1,0 +1,83 @@
+;;; The pinned shard inventory of promoted probes and the wasm-a or wasm-b partition check.
+
+(module wasm_parity.probes_mods.inventory
+  (export promoted-probes filter-probes probe-partition-check)
+  (import wasm_parity.probes_mods.codecs :only (promoted-png-webp-probes promoted-deflate-vp8-probes
+          promoted-jpeg-probes promoted-w11-probes promoted-w12-probes))
+  (import wasm_parity.probes_mods.media :only (promoted-media-core-probes promoted-media-pipe-probes))
+
+  ;; All 39 promoted Wasm32 parity probes (covering 52 promoted modules).
+  (def promoted-probes () -> (list (list str)) !fs-ro
+    (append (promoted-png-webp-probes)
+            (append (promoted-deflate-vp8-probes)
+                    (append (promoted-jpeg-probes)
+                            (append (promoted-media-core-probes)
+                                    (append (promoted-media-pipe-probes)
+                                            (append (promoted-w11-probes) (promoted-w12-probes))))))))
+
+  ;; The pinned inventory of promoted probe tags, in (promoted-probes) order. Adding, dropping, renaming or
+  ;; duplicating a probe must update this list in the same change, or the partition check fails before any
+  ;; compile: a partition built only from the current list would happily cover 36 or 38 probes.
+  (def- probe-inventory () -> (list str)
+    (list "png_geom" "png_unfilter" "png_zlib" "png_filter" "png" "webp_lossless" "webp_w7_parity" "webp_w7_soak"
+          "webp_w9_encode" "deflate_w4_parity" "webp_w8_vp8_parity" "deflate_stream" "jpeg_decode" "jpeg_encode"
+          "r4_primitives" "media_geom" "media_frame" "media_row" "media_yuv" "media_lut" "media_resize"
+          "media_filter" "media_pipeline" "media_image" "media_decode" "media_wasm_soak" "w11_decode_splits"
+          "w11_media_decode_core" "w11_media_exif" "w11_webp_lossless_decode" "w11_webp_vp8_enc_bool"
+          "w11_webp_vp8_enc" "w12_webp_anim_enc" "w12_media_meta" "w12_media_tile" "w13_png_rows" "w13_jpeg_thumb"
+          "w14_webp_vp8_tile" "w15_webp_rows"))
+
+  ;; True when xs has no duplicate.
+  (def- unique-strs? ((xs (list str))) -> bool
+    (cond ((null xs) t) ((member (car xs) (cdr xs)) nil) (t (unique-strs? (cdr xs)))))
+
+  ;; True when xs and ys hold the same strings in the same order.
+  (def- strs-equal? ((xs (list str)) (ys (list str))) -> bool
+    (cond ((and (null xs) (null ys)) t)
+          ((or (null xs) (null ys)) nil)
+          ((equal (car xs) (car ys)) (strs-equal? (cdr xs) (cdr ys)))
+          (t nil)))
+
+  ;; Tags of probes ps, in order.
+  (def- probe-tags ((ps (list (list str)))) -> (list str)
+    (if (null ps) nil (cons (nth 0 (car ps)) (probe-tags (cdr ps)))))
+
+  ;; Probe tags whose wasm artifacts the decode-only isolation check reads from the same scratch directory.
+  (def- isolation-tags () -> (list str)
+    (list "jpeg_decode" "jpeg_encode" "media_decode"))
+
+  ;; True when probe p at index i of (promoted-probes) belongs to wasm-a: the isolation trio always does, and
+  ;; the rest alternate by index. wasm-b is the complement.
+  (def- probe-a? ((p (list str)) (i i64)) -> bool
+    (or (if (member (nth 0 p) (isolation-tags)) t nil) (fx= (fxmod i 2) 0)))
+
+  ;; Probes of ps (starting at index i) selected by part: every probe for "", else one side of the partition.
+  (def filter-probes ((ps (list (list str))) (i i64) (part str) (acc (list (list str)))) -> (list (list str))
+    (if (null ps)
+      (reverse acc)
+      (filter-probes (cdr ps) (fx+ i 1) part
+        (if (cond ((equal part "wasm-a") (probe-a? (car ps) i))
+                  ((equal part "wasm-b") (not (probe-a? (car ps) i)))
+                  (t t))
+          (cons (car ps) acc)
+          acc))))
+
+  ;; True when some probe of ps carries tag.
+  (def- probe-tag? ((ps (list (list str))) (tag str)) -> bool
+    (cond ((null ps) nil) ((equal (nth 0 (car ps)) tag) t) (t (probe-tag? (cdr ps) tag))))
+
+  ;; 0 when the probes are exactly the pinned inventory with unique tags, wasm-a and
+  ;; wasm-b cover that inventory exactly once between them, and wasm-a holds the whole isolation trio; else
+  ;; 1 after printing why. This runs before any compile in every selection, and a failure stops the run.
+  (def probe-partition-check ((ps (list (list str)))) -> i64 !io
+    (let* ((a (filter-probes ps 0 "wasm-a" nil))
+           (b (filter-probes ps 0 "wasm-b" nil))
+           (ok (and (strs-equal? (probe-tags ps) (probe-inventory))
+                    (unique-strs? (probe-tags ps))
+                    (unique-strs? (append (probe-tags a) (probe-tags b)))
+                    (fx= (fx+ (length a) (length b)) (length (probe-inventory)))
+                    (probe-tag? a "jpeg_decode") (probe-tag? a "jpeg_encode") (probe-tag? a "media_decode"))))
+      (if ok
+        (progn (print (cat "[PASS] wasm32 probe partition: wasm-a=" (str (length a)) " wasm-b=" (str (length b))
+                           " of " (str (length ps)) " probes, isolation trio together")) 0)
+        (progn (print "[FAIL] wasm32 probe partition: the probes are not the pinned inventory covered exactly once, isolation trio together") 1)))))

@@ -1138,6 +1138,20 @@
       "tests/stdlib/media/image_mods/orientation.aln"    "tests/media/jni_fault_mods/jvm.aln"
     "tests/media/jni_fault_mods/sdk.aln"
     "tests/media/jni_fault_mods/support.aln"
+    "tests/media/tile/png_cases.aln"
+    "tests/media/webp_vp8/golden_mods/alph_blend.aln"
+    "tests/media/webp_vp8/golden_mods/budget_lpf.aln"
+    "tests/media/webp_vp8/golden_mods/neon_anim.aln"
+    "tests/media/tile/png_mods/common.aln"
+    "tests/media/tile/png_mods/container.aln"
+    "tests/media/tile/png_mods/streaming.aln"
+    "tests/media/tile/png_mods/work.aln"
+    "tests/media/wasm_parity/probes_mods/codecs.aln"
+    "tests/media/wasm_parity/probes_mods/fixtures.aln"
+    "tests/media/wasm_parity/probes_mods/inventory.aln"
+    "tests/media/wasm_parity/probes_mods/media.aln"
+    "tests/stdlib/media/dsp_hostile_mods/fuzz.aln"
+    "tests/stdlib/media/dsp_hostile_mods/regressions.aln"
 ))
 
   ;; Native auxiliary staged core modules and tests for formatter check.

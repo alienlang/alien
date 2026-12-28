@@ -1,0 +1,237 @@
+;;; VP8 NEON intra-prediction corners, animated alpha-over parity and VP8L or palette ALPH filters.
+
+(module webp_vp8.golden_mods.neon_anim
+  (export test-m2d-vp8-neon-corners test-m2e-anim-alpha-and-vp8-opts)
+  (import result :as res)
+  (import image :as img)
+  (import image_codec :as c)
+  (import webp :as webp)
+  (import webp_vp8_tables :as tbl)
+  (import webp_lossless :as wl)
+  (import webp_vp8.build)
+  (import webp_vp8.golden_mods.alph_blend :only (mk-solid-vp8l-raw mk-vp8-skip-frame px-eq? ref-blend-rgba
+          check-blend-matrix enc-vp8l-body))
+
+  ;; Encodes a B_PRED macroblock with all 16 subblocks using B_TM_PRED (mode 1) and UV TM_PRED.
+  (def- encode-mb-bpred-tm ((e BoolEnc) (bm-probs u8-vec) (k i64)) -> BoolEnc
+    (cond
+      ((fx= k 0) (encode-mb-bpred-tm (be-put e 0 145) bm-probs 1))
+      ((fx> k 16) (be-put (be-put (be-put e 1 142) 1 114) 1 183))
+      (t
+       (let* ((top (if (fx<= k 4) 0 1))
+              (lf (if (fx= (fxand (fx- k 1) 3) 0) 0 1))
+              (pb (fx* (fx+ (fx* top 10) lf) 9))
+              ;; B_TM is node 0 -> 1, node 1 -> 0 in RFC 6386 b_mode_tree!
+              (e1 (be-put (be-put e 1 (u8-vec-ref bm-probs pb)) 0 (u8-vec-ref bm-probs (fx+ pb 1)))))
+         (encode-mb-bpred-tm e1 bm-probs (fx+ k 1))))))
+
+  ;; Encodes 16 alternating-sign extreme CAT6 tokens (e.g. -32768 / +32767 / +-2048 / +-1) into one Y/UV block.
+  (def- encode-extreme-blk ((e BoolEnc) (defp u8-vec) (c6 u8-vec) (bands u8-vec)
+                            (tp i64) (k i64) (ctx i64) (m0 i64) (m1 i64)) -> BoolEnc
+    (if (fx>= k 16)
+      e
+      (let* ((b (u8-vec-ref bands k))
+             (mag (if (fx= (fxand k 1) 0) m0 m1))
+             (sgn (fxand (fxshr k 1) 1)))
+        (encode-extreme-blk
+          (if (fx= mag 1)
+            (encode-one-tok e defp tp b ctx sgn)
+            (encode-cat6-tok e defp tp b ctx mag sgn c6))
+          defp c6 bands tp (fx+ k 1) (if (fx= mag 1) 1 2) m0 m1))))
+
+  ;; Group 16: Wave M2D AArch64 NEON VP8 IDCT extreme i16 (-32768..+32767) & TM/DC/V/H intra-prediction regressions.
+  (def test-m2d-vp8-neon-corners () -> i64 (!io)
+    (let* ((defp (tbl/vp8-default-coeffs-proba))
+           (c6 (tbl/vp8-cat6-probs))
+           (bands (tbl/vp8-bands))
+           (bmp (tbl/vp8-b-mode-probs))
+           (pad "00000000000000000000000000000000")
+           ;; 1. Extreme i16 IDCT (-32768 & +32640 at q=103 ac=128 -> |t*35468| > 2^31 in horizontal pass!) + q=125 (+32767!).
+           (p0-ex (be-finish (encode-mb-bpred-dc (encode-p0-hdr 0 0 0 0 0 0 103 0 0 0 0 0 0 0) bmp 0)))
+           (t-ex0 (encode-extreme-blk (be-new) defp c6 bands 3 0 0 256 255))
+           (t-ex1 (encode-extreme-blk t-ex0 defp c6 bands 3 0 2 16 1))
+           (t-ex2 (encode-eobs t-ex1 defp 3 0 0 14))
+           (t-ex3 (encode-eobs (encode-extreme-blk t-ex2 defp c6 bands 2 0 0 256 255) defp 2 0 0 7))
+           (f-ex1 (mk-vp8-frame 16 16 (cat p0-ex pad) (cat (be-finish t-ex3) pad)))
+           (p0-ex2 (be-finish (encode-mb-bpred-dc (encode-p0-hdr 0 0 0 0 0 0 125 0 0 0 0 0 0 0) bmp 0)))
+           (t-e20 (encode-extreme-blk (be-new) defp c6 bands 3 0 0 217 120))
+           (t-e21 (encode-eobs (encode-eobs t-e20 defp 3 0 0 15) defp 2 0 0 8))
+           (f-ex2 (mk-vp8-frame 16 16 (cat p0-ex2 pad) (cat (be-finish t-e21) pad)))
+           ;; 2. 32x32 2x2 MB covering ALL 4 16x16/8x8 modes (DC, TM, V, H) across ALL 4 (has_top, has_left) corners + clamping!
+           (p0-sq (be-finish (encode-mb-i16-mode (encode-mb-i16-mode (encode-mb-i16-mode (encode-mb-i16-mode
+                               (encode-p0-hdr 0 0 0 0 0 0 40 0 0 0 0 0 0 0) 1 1) 3 3) 2 2) 1 1)))
+           ;; High-contrast residuals on MB(0,0), MB(1,0), MB(0,1) so MB(1,1) TM_PRED hits both <0 and >255 clamps!
+           (ts0 (encode-eobs (encode-eobs (encode-cat6-tok (be-new) defp 1 0 0 90 0 c6) defp 0 1 0 16) defp 2 0 0 8))
+           (ts1 (encode-eobs (encode-eobs (encode-cat6-tok ts0 defp 1 0 1 90 1 c6) defp 0 1 0 16) defp 2 0 0 8))
+           (ts2 (encode-eobs (encode-eobs (encode-cat6-tok ts1 defp 1 0 1 95 0 c6) defp 0 1 0 16) defp 2 0 0 8))
+           (ts3 (encode-eobs (encode-eobs (encode-eob ts2 defp 1 0 2) defp 0 1 0 16) defp 2 0 0 8))
+           (f-sq (mk-vp8-frame 32 32 (cat p0-sq pad) (cat (be-finish ts3) pad)))
+           ;; 3. 32x32 2x2 I4x4 B_TM covering BOTH border (!has_top||!has_left) AND interior (has_top&&has_left) subblocks!
+           (p0-tm4 (be-finish (encode-mb-bpred-tm (encode-mb-bpred-tm (encode-mb-bpred-tm (encode-mb-bpred-tm
+                                (encode-p0-hdr 0 0 0 0 0 0 40 0 0 0 0 0 0 0) bmp 0) bmp 0) bmp 0) bmp 0)))
+           (tt0 (encode-eobs (encode-eobs (encode-extreme-blk (be-new) defp c6 bands 3 0 0 80 70) defp 3 0 0 15) defp 2 0 0 8))
+           (tt1 (encode-eobs (encode-eobs tt0 defp 3 0 0 16) defp 2 0 0 8))
+           (tt2 (encode-eobs (encode-eobs tt1 defp 3 0 0 16) defp 2 0 0 8))
+           (tt3 (encode-eobs (encode-eobs tt2 defp 3 0 0 16) defp 2 0 0 8))
+           (f-tm4 (mk-vp8-frame 32 32 (cat p0-tm4 pad) (cat (be-finish tt3) pad))))
+      (sum-fails (list (check-vp8-frame-parity f-ex1 "m2d extreme i16 IDCT (-32768/+32640/+-2048/+-128, 64b horiz smull)")
+                       (check-vp8-frame-parity f-ex2 "m2d extreme i16 IDCT (+32767/-32767 corner)")
+                       (check-vp8-frame-parity f-sq "m2d 16x16/8x8 DC/TM/V/H all 4 border corners + TM clamp")
+                       (check-vp8-frame-parity f-tm4 "m2d 4x4 B_TM border + frameless interior parity")) 0)))
+
+  ;; Fills a 256x16 RGBA pair covering all 256 src_a values x 16 dst_a levels (4,096 px -> hits R5 flt=17 + blend-semi-same!).
+  (def- fill-m2e-alpha256! ((f0 !u8-vec) (f1 !u8-vec) (das (vec i64)) (i i64)) -> (pair u8-vec u8-vec)
+    (if (fx>= i 4096)
+      (cons f0 f1)
+      (let* ((y (fxshr i 8)) (x (fxand i 255)) (o (fxshl i 2))
+             (da (at das y))
+             (dpx (fxor (fxand (fx+ (fx* x 7) (fx* y 13)) 255)
+                        (fxor (fxshl (fxand (fx+ (fx* x 11) (fx* y 5)) 255) 8)
+                              (fxor (fxshl (fxand (fx+ (fx* x 3) (fx* y 19)) 255) 16) (fxshl da 24)))))
+             (spx (fxor (fxand (fx+ (fx+ (fx* x 17) (fx* y 23)) 9) 255)
+                        (fxor (fxshl (fxand (fx+ (fx+ (fx* x 29) (fx* y 7)) 41) 255) 8)
+                              (fxor (fxshl (fxand (fx+ (fx+ (fx* x 13) (fx* y 31)) 77) 255) 16) (fxshl x 24))))))
+        (fill-m2e-alpha256! (u8-vec-set-u32 f0 o dpx) (u8-vec-set-u32 f1 o spx) das (fx+ i 1)))))
+
+  ;; Forward-encodes raw ALPH filter (0=none, 1=horiz, 2=vert, 3=grad) for width w, height h to verify inverse parity.
+  (def- m2e-fwd-alph! ((src u8-vec) (w i64) (h i64) (flt i64) (i i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= i (fx* w h))
+      out
+      (let* ((y (fx/ i w)) (x (fx- i (fx* y w)))
+             (pred (cond
+                     ((fx= flt 0) 0)
+                     ((fx= y 0) (if (fx= x 0) 0 (u8-vec-ref src (fx- x 1))))
+                     ((fx= flt 1) (if (fx= x 0) (u8-vec-ref src (fx- i w)) (u8-vec-ref src (fx- i 1))))
+                     ((fx= flt 2) (u8-vec-ref src (fx- i w)))
+                     ((fx= x 0) (u8-vec-ref src (fx- i w)))
+                     (t (let ((p (fx- (fx+ (u8-vec-ref src (fx- i 1)) (u8-vec-ref src (fx- i w)))
+                                      (u8-vec-ref src (fx- (fx- i w) 1)))))
+                          (cond ((fx< p 0) 0) ((fx> p 255) 255) (t p))))))
+             (d (fxand (fx- (u8-vec-ref src i) pred) 255)))
+        (m2e-fwd-alph! src w h flt (fx+ i 1) (u8-vec-set out i d)))))
+
+  ;; Fills deterministic alpha plane of length n with non-trivial gradients.
+  (def- m2e-fill-a! ((i i64) (n i64) (seed i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= i n) out (m2e-fill-a! (fx+ i 1) n seed (u8-vec-set out i (fxand (fx+ (fx* i 37) (fx* seed 19)) 255)))))
+
+  ;; Verifies decoded RGBA alpha channel equals expected alpha plane byte-for-byte.
+  (def- m2e-check-alpha? ((rgba u8-vec) (want u8-vec) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) t) ((not (fx= (u8-vec-ref rgba (fx+ (fxshl i 2) 3)) (u8-vec-ref want i))) nil) (t (m2e-check-alpha? rgba want (fx+ i 1) n))))
+
+  ;; Checks all 4 raw ALPH filters (0..3) on one (w, h) geometry against exact ground-truth alpha plane.
+  (def- m2e-check-alph-geom ((w i64) (h i64) (flt i64)) -> bool
+    (if (fx>= flt 4) t
+      (let* ((n (fx* w h)) (want (m2e-fill-a! 0 n (fx+ w flt) (u8-vec-make n 0)))
+             (enc-a (m2e-fwd-alph! want w h flt 0 (u8-vec-make n 0)))
+             (wbytes (riff-webp (cat (mk-vp8x 16 w h) (cat (riff-chunk "ALPH" (cat (bytes-u8 (fxshl flt 2)) (c/u8-string enc-a)))
+                                                           (riff-chunk "VP8 " (mk-vp8-skip-frame w h))))))
+             (ok (match (webp/webp-decode wbytes) ((res/Ok im) (m2e-check-alpha? (img/image-bytes im) want 0 n)) ((res/Err _) nil))))
+        (and ok (m2e-check-alph-geom w h (fx+ flt 1))))))
+
+  ;; Encodes a Partition 0 header updating coeff probs 0..7 with new 8-bit values (exercises read-bits-nr in update-probs-fast!).
+  (def- m2e-encode-p0-upd-probs ((e BoolEnc) (upd u8-vec) (i i64)) -> BoolEnc
+    (if (fx>= i 1056) e
+      (let ((p (u8-vec-ref upd i)))
+        (m2e-encode-p0-upd-probs (if (fx< i 8) (be-put-u (be-put e 1 p) (fx+ 100 (fx* i 13)) 8) (be-put e 0 p)) upd (fx+ i 1)))))
+
+  ;; Fills deterministic alpha plane with levels quantized values (levels <= 0 => full 0..255 gradient).
+  (def- m2h-fill-pal-a! ((i i64) (n i64) (levels i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= i n) out
+      (let ((v (if (fx> levels 1) (fx* (fxmod (fx+ (fx* i 7) 3) levels) (fx/ 255 (fx- levels 1))) (fxand (fx+ (fx* i 29) (fxshr i 3)) 255))))
+        (m2h-fill-pal-a! (fx+ i 1) n levels (u8-vec-set out i v)))))
+
+  ;; Packs alpha bytes into the green channel of an opaque RGBA u8-vec for VP8L ALPH compression.
+  (def- m2h-pack-green! ((a u8-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= i n) out (m2h-pack-green! a (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) (fxor 4278190080 (fxshl (u8-vec-ref a i) 8))))))
+
+  ;; Encodes filtered alpha plane via VP8L (comp=1) with optional palette levels into a valid VP8X+ALPH+VP8 WebP.
+  (def- m2h-check-vp8l-alph ((w i64) (h i64) (flt i64) (levels i64)) -> bool
+    (let* ((n (fx* w h)) (want (m2h-fill-pal-a! 0 n levels (u8-vec-make n 0)))
+           (falph (m2e-fwd-alph! want w h flt 0 (u8-vec-make n 0)))
+           (vp8l-raw (enc-vp8l-body w h (m2h-pack-green! falph 0 n (u8-vec-make (fxshl n 2) 0))))
+           (alph-pay (cat (bytes-u8 (fxor (fxshl flt 2) 1)) (sub vp8l-raw 5 (len vp8l-raw))))
+           (wbytes (riff-webp (cat (mk-vp8x 16 w h) (cat (riff-chunk "ALPH" alph-pay) (riff-chunk "VP8 " (mk-vp8-skip-frame w h)))))))
+      (match (webp/webp-decode wbytes) ((res/Ok im) (m2e-check-alpha? (img/image-bytes im) want 0 n)) ((res/Err _) nil))))
+
+  ;; Group 18: Wave M2E/M2H animated alpha-over 256x16 LUT/SWAR parity, odd-width & VP8L/palette ALPH filters 0..3, R5 budgeted VP8L, & P0 prob updates.
+  (def test-m2e-anim-alpha-and-vp8-opts () -> i64 (!io)
+    (let* ((das (vec 0 1 2 3 17 63 64 127 128 191 224 251 252 253 254 255))
+           (m2 (fill-m2e-alpha256! (u8-vec-make 16384 0) (u8-vec-make 16384 0) das 0))
+           (f0 (car m2)) (f1 (cdr m2)) (p0 (enc-vp8l-body 256 16 f0)) (p1 (enc-vp8l-body 256 16 f1))
+           ;; Partial rect 24x8 at (8, 4) with semi-transparent pixels -> exercises blend-semi-span! (cp != sp) + dispose=1!
+           (p2-raw (mk-solid-vp8l-raw 24 8 180 90 45 128))
+           (p3-raw (mk-solid-vp8l-raw 256 16 11 22 33 255))
+           (anim-256 (mk-anim-webp 18 256 16 0
+                       (cat (mk-anmf 0 0 256 16 10 0 0 (riff-chunk "VP8L" p0))
+                            (cat (mk-anmf 0 0 256 16 10 0 0 (riff-chunk "VP8L" p1))
+                                 (cat (mk-anmf 8 4 24 8 10 0 1 (riff-chunk "VP8L" p2-raw))
+                                      (mk-anmf 0 0 256 16 10 1 0 (riff-chunk "VP8L" p3-raw)))))))
+           (f-a256 (check (match (webp/webp-decode-anim anim-256 (webp/webp-anim-default-limits))
+                            ((res/Ok an)
+                             (let* ((frs (webp/webpanimation-frames an)) (im0 (webp/webpframe-image (nth 0 frs)))
+                                    (b1 (img/image-bytes (webp/webpframe-image (nth 1 frs))))
+                                    (b2 (img/image-bytes (webp/webpframe-image (nth 2 frs))))
+                                    (im3 (webp/webpframe-image (nth 3 frs))) (o2 (fxshl (fx+ (fx* 4 256) 8) 2))
+                                    (want2 (ref-blend-rgba (u8-vec-ref b1 o2) (u8-vec-ref b1 (fx+ o2 1))
+                                                           (u8-vec-ref b1 (fx+ o2 2)) (u8-vec-ref b1 (fx+ o2 3)) 180 90 45 128)))
+                               (and (u8-vec-eq-range (img/image-bytes im0) 0 f0 0 16384)
+                                    (check-blend-matrix f0 f1 b1 0 4096) (fx= (u8-vec-u32-at b2 o2) want2)
+                                    (px-eq? (img/image-bytes im3) 0 11 22 33 255))))
+                            ((res/Err _) nil))
+                          "m2e 256x16 all-256 sa x 16 da LUT/SWAR parity + partial blend-semi-span! + full overwrite"))
+           (f-odd (check (and (m2e-check-alph-geom 1 1 0) (m2e-check-alph-geom 1 13 0) (m2e-check-alph-geom 3 5 0)
+                              (m2e-check-alph-geom 3 13 0) (m2e-check-alph-geom 5 7 0) (m2e-check-alph-geom 5 13 0)
+                              (m2e-check-alph-geom 17 13 0) (m2e-check-alph-geom 17 19 0) (m2e-check-alph-geom 33 13 0)
+                              (m2e-check-alph-geom 65 9 0)
+                              (m2h-check-vp8l-alph 1 1 0 0) (m2h-check-vp8l-alph 64 64 0 0)
+                              (m2h-check-vp8l-alph 17 19 3 0) (m2h-check-vp8l-alph 65 65 3 0)
+                              (m2h-check-vp8l-alph 65 65 1 16) (m2h-check-vp8l-alph 65 65 3 64)
+                              (m2h-check-vp8l-alph 65 65 2 2))
+                         "m2e/m2h odd widths (1..65) raw ALPH 0..3 + VP8L ALPH (comp=1) grad/horiz/vert + deferred palette (2/16/64)"))
+           ;; Lossless ALPH >= 4,096 px (64x64) exercising R5 flt=17 budgeted path + tiny max-work rejection!
+           (a64-raw (mk-solid-vp8l-raw 64 64 0 173 0 255))
+           (a64-pay (cat (bytes-u8 1) (sub a64-raw 5 (len a64-raw))))
+           (vp8-64 (mk-vp8-skip-frame 64 64))
+           (w64-anim (mk-anim-webp 18 64 64 0
+                       (mk-anmf 0 0 64 64 10 0 0 (cat (riff-chunk "ALPH" a64-pay) (riff-chunk "VP8 " vp8-64)))))
+           (tiny-alim (webp/webp-anim-limits (c/codec-default-limits) 16 1048576 1048576 4194304 1000))
+           (f-a64 (check (and (match (webp/webp-decode-anim w64-anim (webp/webp-anim-default-limits))
+                                ((res/Ok an)
+                                 (let ((b (img/image-bytes (webp/webpframe-image (car (webp/webpanimation-frames an))))))
+                                   (and (fx= (u8-vec-ref b 3) 173) (fx= (u8-vec-ref b (fx- (fx* 64 256) 1)) 173))))
+                                ((res/Err _) nil))
+                              (match (webp/webp-decode-anim w64-anim tiny-alim)
+                                ((res/Err e) (equal e "webp: animation work limit exceeded"))
+                                ((res/Ok _) nil)))
+                         "m2e 64x64 lossless ALPH R5 flt=17 budgeted decode + work-limit rejection"))
+           ;; VP8 keyframe with P0 coeff-prob updates (exercises read-bits-nr in update-probs-fast!)
+           (upd (tbl/vp8-coeff-update-proba))
+           ;; color_space=0, clamp=0, seg_en=0, lf_simple=0, lf_lvl=0(6b), lf_sharp=0(3b), lf_delta=0, log2_parts=0(2b), base_q=40(7b)
+           (e0 (be-put (be-put (be-put (be-new) 0 128) 0 128) 0 128))
+           (e1 (be-put-u (be-put-u (be-put (be-put-u (be-put-u (be-put e0 0 128) 0 6) 0 3) 0 128) 0 2) 40 7))
+           ;; 5 q-deltas = 0, refresh_probs = 0, then 1056 coeff prob updates (first 8 updated!), then skip_on = 0
+           (e2 (be-put (be-put (be-put (be-put (be-put (be-put e1 0 128) 0 128) 0 128) 0 128) 0 128) 0 128))
+           (e3 (be-put (m2e-encode-p0-upd-probs e2 upd 0) 0 128))
+           (p0-u (be-finish (encode-mb-i16-mode e3 0 0)))
+           (pad "00000000000000000000000000000000")
+           (defp (tbl/vp8-default-coeffs-proba))
+           (t-u (be-finish (encode-eobs (encode-eobs (encode-eob (be-new) defp 1 0 0) defp 0 1 0 16) defp 2 0 0 8)))
+           (f-u (mk-vp8-frame 16 16 (cat p0-u pad) (cat t-u pad)))
+           (f-p0u (check-vp8-frame-parity f-u "m2e VP8 P0 updated coeff-probs (read-bits-nr) stream vs YUV parity"))
+           ;; 16x32 2-row VP8 frame with non-zero Y2 residual on row 0 (setting nz-top[8]=1 & nl=256) and tight token partition ending on row 1 (my=1, dn=0)!
+           (p0-2r (be-finish (encode-mb-i16-mode (encode-mb-i16-mode (encode-p0-hdr 0 0 0 0 0 0 40 0 0 0 0 0 0 0) 0 0) 0 0)))
+           (tr0 (encode-eobs (encode-eobs (encode-eob (encode-one-tok (be-new) defp 1 0 0 0) defp 1 1 1) defp 0 1 0 16) defp 2 0 0 8))
+           (tr1 (encode-eobs (encode-eobs (encode-eob (encode-one-tok tr0 defp 1 0 1 1) defp 1 1 1) defp 0 1 0 16) defp 2 0 0 8))
+           (f-2r (mk-vp8-frame 16 32 (cat p0-2r pad) (be-finish tr1)))
+           (f-dn0 (check-vp8-frame-parity f-2r "m2e VP8 my=1 dn=0 near-EOF tail fallback resets nl=0 parity"))
+           ;; Small < 4,096 px VP8L sprite (47x32) fast-skips R5 before transforms and matches lossless decode bit-exact.
+           (w47 (riff-webp (riff-chunk "VP8L" (mk-solid-vp8l-raw 47 32 19 88 211 255))))
+           (f-sm (check (match (webp/webp-decode w47)
+                          ((res/Ok im1)
+                           (match (wl/webp-lossless-decode w47)
+                             ((res/Ok im2) (and (fx= (img/image-width im1) 47) (fx= (img/image-height im1) 32)
+                                                (img/image-equal? im1 im2)))
+                             ((res/Err _) nil)))
+                          ((res/Err _) nil))
+                        "m2e 47x32 (<4096 px) VP8L pre-gated fallback matches webp-lossless-decode")))
+      (sum-fails (list f-a256 f-odd f-a64 f-p0u f-dn0 f-sm) 0))))
