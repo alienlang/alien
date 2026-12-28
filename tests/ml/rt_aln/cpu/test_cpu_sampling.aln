@@ -1,5 +1,5 @@
 ;;; Standalone linked test runner for the Frozen Contract v1 sampling verbs.
-;;; build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln --file tests/ml/rt_aln/test_cpu_sampling.aln \
+;;; build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln --file tests/ml/rt_aln/cpu/test_cpu_sampling.aln \
 ;;;   --link-exe /tmp/test_p24_sampling --link-lib dl --link-lib pthread --link-lib m
 
 (import cpu.rt_iface :as rt)

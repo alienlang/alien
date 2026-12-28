@@ -1,5 +1,5 @@
 ;;; Standalone linked runner for the CPU quantization wire verbs.
-;;; build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln --file tests/ml/rt_aln/test_cpu_quant_extra.aln \
+;;; build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln --file tests/ml/rt_aln/cpu/test_cpu_quant_extra.aln \
 ;;;   --link-exe /tmp/test_cpu_quant_extra --link-lib dl --link-lib pthread --link-lib m
 
 (import cpu.rt_iface :as rt)

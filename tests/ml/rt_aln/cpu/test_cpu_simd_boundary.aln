@@ -1,4 +1,4 @@
-;;; tests/ml/rt_aln/test_cpu_simd_boundary.aln -- Unit and edge-case tests of cpu.simd_kernels
+;;; tests/ml/rt_aln/cpu/test_cpu_simd_boundary.aln -- Unit and edge-case tests of cpu.simd_kernels
 ;;;
 ;;; Every buffer ends exactly at an inaccessible page, so one element read or written past the end faults. References
 ;;; are plain in-order f64 loops, exhaustive encodings, or ml.math_pure. Prints one line per group and exits 1 on any
@@ -7,7 +7,7 @@
 (import cpu.simd_kernels :as sk)
 (import ml.math_pure :as mp)
 
-(extern-c c-mmap "mmap" ((addr u64) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
 (extern-c c-mprotect "mprotect" ((addr c-ptr) (n u64) (prot i32)) -> i32)
 
 ;; ---- Buffers and comparisons ----
