@@ -1,0 +1,53 @@
+;;; tests/stdlib/media/dsp/par64_pins_mods/geometry_and_caps_caps.aln -- Cap and floor pins for par64 part 5 across w0, w1, and w2.
+
+(module dsp.par64_pins_mods.geometry_and_caps_caps
+  (export par64-pin-sb-e)
+  (import dsp.fixtures :only (noise mk-sos4 hash-par64!))
+
+  ;; Cross-target bit-identical par64 exact-output hash battery (part 5: tight 1-decade and exact-equality pins for
+  ;; all six 1e100 caps and 1e-100 floors across w0, w1, w2).
+  (def par64-pin-sb-e ((sb !strbuf)) -> !strbuf
+    (let* ((n16 (noise 16384 17))
+           ;; w0 cap: 5e99 (par64, kills 1e99) and exact 1e100 (serial, kills 1e101 and <=).
+           (sw0-in (mk-sos4 (list 2.0e-100 0.0 0.0 1.0 -0.5 0.25 5.0e99 0.0 0.0 1.0 0.0 0.0
+                                  1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+           (sw0-eq (mk-sos4 (list 1.0e-100 0.0 0.0 1.0 -0.5 0.25 1.0e100 0.0 0.0 1.0 0.0 0.0
+                                  1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+           ;; w1 cap: 5e99 (par64) and exact 1e100 (serial), with g1=1e-10 keeping w0=5e89/1e90 < 1e99.
+           (sw1-in (mk-sos4 (list 2.0e-90 0.0 0.0 1.0 0.0 0.0 1.0e-10 0.0 0.0 1.0 -0.5 0.25
+                                  5.0e99 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+           (sw1-eq (mk-sos4 (list 1.0e-90 0.0 0.0 1.0 0.0 0.0 1.0e-10 0.0 0.0 1.0 -0.5 0.25
+                                  1.0e100 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+           ;; w2 cap: 5e99 (par64) and exact 1e100 (serial), with g2=1e-10 keeping w0=w1=5e89/1e90 < 1e99.
+           (sw2-in (mk-sos4 (list 2.0e-90 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                                  1.0e-10 0.0 0.0 1.0 -0.5 0.25 5.0e99 0.0 0.0 1.0 0.0 0.0)))
+           (sw2-eq (mk-sos4 (list 1.0e-90 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                                  1.0e-10 0.0 0.0 1.0 -0.5 0.25 1.0e100 0.0 0.0 1.0 0.0 0.0)))
+           ;; w2 floor: 5e-100 (par64, kills 1e-99) and exact 1e-100 (serial, kills 1e-101 and >=).
+           (sw2-fin (mk-sos4 (list 2.0e90 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                                   1.0e10 0.0 0.0 1.0 -0.5 0.25 5.0e-100 0.0 0.0 1.0 0.0 0.0)))
+           (sw2-feq (mk-sos4 (list 1.0e90 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                                   1.0e10 0.0 0.0 1.0 -0.5 0.25 1.0e-100 0.0 0.0 1.0 0.0 0.0)))
+           ;; w1 floor: 5e-100 (par64) and exact 1e-100 (serial), with g1=1e10 keeping w0=5e-90/1e-90 > 1e-99.
+           (sw1-fin (mk-sos4 (list 2.0e90 0.0 0.0 1.0 0.0 0.0 1.0e10 0.0 0.0 1.0 -0.5 0.25
+                                   5.0e-100 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+           (sw1-feq (mk-sos4 (list 1.0e90 0.0 0.0 1.0 0.0 0.0 1.0e10 0.0 0.0 1.0 -0.5 0.25
+                                   1.0e-100 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+           ;; w0 floor: 5e-100 (par64) and exact 1e-100 (serial).
+           (sw0-fin (mk-sos4 (list 2.0e100 0.0 0.0 1.0 -0.5 0.25 5.0e-100 0.0 0.0 1.0 0.0 0.0
+                                   1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+           (sw0-feq (mk-sos4 (list 1.0e100 0.0 0.0 1.0 -0.5 0.25 1.0e-100 0.0 0.0 1.0 0.0 0.0
+                                   1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+           ((s1 !strbuf) (hash-par64! sb sw0-in n16 "c40a"))
+           ((s2 !strbuf) (hash-par64! s1 sw0-eq n16 "c40b"))
+           ((s3 !strbuf) (hash-par64! s2 sw1-in n16 "c40c"))
+           ((s4 !strbuf) (hash-par64! s3 sw1-eq n16 "c40d"))
+           ((s5 !strbuf) (hash-par64! s4 sw2-in n16 "c40e"))
+           ((s6 !strbuf) (hash-par64! s5 sw2-eq n16 "c40f"))
+           ((s7 !strbuf) (hash-par64! s6 sw2-fin n16 "c40g"))
+           ((s8 !strbuf) (hash-par64! s7 sw2-feq n16 "c40h"))
+           ((s9 !strbuf) (hash-par64! s8 sw1-fin n16 "c40i"))
+           ((s10 !strbuf) (hash-par64! s9 sw1-feq n16 "c40j"))
+           ((s11 !strbuf) (hash-par64! s10 sw0-fin n16 "c40k")))
+      (hash-par64! s11 sw0-feq n16 "c40l")))
+)

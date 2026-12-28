@@ -1,0 +1,40 @@
+;;; tests/stdlib/media/raster_hostile/ttf_cmap_advance_parity.aln -- Glyph-advance parity across TTF truncations with fallback.
+
+(module raster_hostile.ttf_cmap_advance_parity
+  (export test-ttf-glyph-advance-parity)
+  (import result :as res)
+  (import ttf :as ttf)
+  (import raster_hostile.fixtures :only (seed-ttf seed-ttf-upem cyclic-compound-ttf no-raise! adv-parity-range?))
+
+  ;; Parses raw TTF bytes or raises with the parse error.
+  (def- ttf-ok! ((raw str)) -> ttf/TtfFont
+    (match (ttf/ttf-parse raw) ((res/Ok f) f) ((res/Err e) (error (cat "ttf parse failed: " e)))))
+
+  ;; Counts parseable byte-truncations of raw at cut, cut - step, ... (-1 if any parseable one breaks advance parity).
+  (def- adv-trunc-count ((raw str) (cut i64) (step i64) (n-ok i64)) -> i64
+    (if (fx<= cut 0) n-ok
+      (match (ttf/ttf-parse (sub raw 0 cut))
+        ((res/Err _) (adv-trunc-count raw (fx- cut step) step n-ok))
+        ((res/Ok f) (if (adv-parity-range? f -2 8)
+                      (adv-trunc-count raw (fx- cut step) step (fx+ n-ok 1))
+                      -1)))))
+
+  ;; Tests ttf-glyph-advance against ttf-glyph-metrics on valid, composite, missing, cyclic, fallback and truncated fonts.
+  (def test-ttf-glyph-advance-parity () -> bool (!io !try)
+    (no-raise! "ttf-glyph-advance == GlyphMetrics advance (valid/composite/missing/cyclic/fallback/truncated)"
+      (lambda () -> bool
+        (let* ((seed (seed-ttf))
+               (f0 (ttf-ok! seed))
+               (fc (ttf-ok! (cyclic-compound-ttf)))
+               (f1 (ttf-ok! (seed-ttf-upem 2048 3 (list 1000 0 1234 7 777 3))))
+               (f2 (ttf-ok! (seed-ttf-upem 500 1 (list 301 0 9 9))))
+               (chain (ttf/ttf-with-fallback f0 (ttf/ttf-with-fallback f1 f2)))
+               (n-trunc (adv-trunc-count (cat seed "\x00\x00\x00\x00") (fx+ (len seed) 4) 1 0)))
+          (and (adv-parity-range? f0 -3 6) (adv-parity-range? fc -3 6) (adv-parity-range? f1 -3 6)
+               (adv-parity-range? f2 -3 6) (adv-parity-range? chain -3 14)
+               (fx= (ttf/ttf-glyph-advance f0 1) 600) (fx= (ttf/ttf-glyph-advance f0 2) 650)
+               (fx= (ttf/ttf-glyph-advance f0 9) 500) (fx= (ttf/ttf-glyph-advance fc 2) 600)
+               (fx= (ttf/ttf-glyph-advance f2 2) 301) (fx= (ttf/ttf-glyph-advance chain 2) 650)
+               (fx= (ttf/ttf-glyph-advance chain 4) 603) (fx= (ttf/ttf-glyph-advance chain 7) 602)
+               (fx= (ttf/ttf-glyph-advance chain 99) 602) (fx>= n-trunc 2))))))
+)
