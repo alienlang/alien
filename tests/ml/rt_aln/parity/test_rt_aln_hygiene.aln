@@ -20,6 +20,18 @@
                   (or (equal detail "") (s/contains (nth 2 issue) detail)))
       (cat "expected " key " in " path ", got " (format-sexp r)))))
 
+;; Scan findings for the expected rule and path, allowing extra violations.
+(def- issue-has-key ((issues (list (list str))) (key str) (path str)) -> bool
+  (if (null issues) nil
+    (let ((issue (car issues)))
+      (if (and (equal (car issue) key) (equal (cadr issue) path)) t (issue-has-key (cdr issues) key path)))))
+
+;; Require the file to be refused even when it carries two rule bits.
+(def- expect-refused-with ((root str) (key str) (path str)) -> bool (!fs-ro !try)
+  (let* ((r (gate/check root)) (issues (cdr r)))
+    (assert! (issue-has-key issues key path)
+      (cat "expected " key " in " path ", got " (format-sexp r)))))
+
 ;; Build a source import for files in the private fixture tree.
 (def- import-form ((name str)) -> str
   (cat "(import " name " :as dep)\n"))
@@ -88,6 +100,19 @@
             (list "leaf-reference" als (data-form "old/cpu_leaves.als"))
             (list "leaf-reference" als (data-form "cpu_leaves.dylib"))
             (list "leaf-reference" aln "(module |cpu_\\leaves|)\n")
+            (list "leaf-reference" aln "(def skip? (name) (s/ends-with name \"_leaves.aln\"))\n")
+            (list "leaf-reference" aln "(def bad () \"_leaves.aln\")\n")
+            (list "leaf-reference" aln "(def bad (name) (not (or (s/ends-with name \"_leaves.aln\") \"old/cpu_leaves.als\")))\n")
+            (list "leaf-reference" aln "(def bad () (not (s/ends-with \"cpu\" \"_leaves.aln\")))\n")
+            (list "leaf-reference" aln "(def bad (name) (not (or (s/ends-with name \"_leaves.aln\") (s/ends-with name \"_leaves.als\"))))\n")
+            (list "leaf-reference" aln "(def bad (name) (not (s/ends-with name \"_leaves.aln\")))\n")
+            (list "leaf-reference" aln "(def bad (name) (not (ends-with name \"_leaves.aln\")))\n")
+            (list "leaf-reference" aln "(def bad (name) (not (str/ends-with name \"_leaves.aln\")))\n")
+            (list "leaf-reference" aln "(def bad (name) (not (not (s/ends-with name \"_leaves.aln\"))))\n")
+            (list "leaf-reference" aln "(def bad (name) (unless (s/ends-with name \"_leaves.aln\")))\n")
+            (list "leaf-reference" aln "(def bad (name) (not (and (s/ends-with name \"_leaves.aln\") (s/ends-with name \"_leaves.als\"))))\n")
+            (list "c-emitter" aln "(def argv () (vector \"cc\" \"-shared\" \"fixture.c\"))\n")
+            (list "c-emitter" aln "(def link-argv (cc obj tmp) (list cc \"-shared\" \"-Wl,-soname,libx.so\" obj \"-o\" tmp))\n")
             (list "leaf-builder" aln "(def load-fixture () (build_fs_leaf_obj) (build_fs_leaf_obj))\n")
             (list "import-graph" aln (import-form "unresolved") "cannot resolve module unresolved")
             (list "import-graph" als (import-form "broken") "cannot read or parse module broken")
@@ -176,6 +201,91 @@
     (sys-unlink path)
     t))
 
+;; Verify pure-Alien builder rules allow only the strict append link and exact leaf guard.
+;; Verify every GCC/clang source, header, GPU, assembly, and IR extension is refused at the builder path.
+(def- check-banned-exts ((root str) (rel str) (exts (list str)) (n i64)) -> i64 (!fs !fs-ro !try)
+  (if (null exts)
+    n
+    (let ((path (cat root "/" rel)))
+      (write-file path (cat "(def bad () (let ((extra (list \"fixture" (car exts) "\"))) extra))\n"))
+      (expect-refused-with root "c-emitter" rel)
+      (sys-unlink path)
+      (check-banned-exts root rel (cdr exts) (fx+ n 1)))))
+
+(def- check-builder-rules ((root str) (rt str)) -> i64 (!fs !fs-ro !try)
+  (let* ((rel (cat rt "/builder/runtime_build_pure.aln"))
+         (path (cat root "/" rel))
+         (other (cat rt "/builder/other.aln"))
+         (nested (cat rt "/nested/runtime_build_pure.aln"))
+         (other-leaf (cat rt "/other.aln"))
+         (allowed
+           (cat "(def- helper ((name str)) -> bool (not (s/starts-with name \".\")))\n"
+                "(def source-p (name) (not (or (s/ends-with name \"_leaves.aln\") (s/ends-with name \"_leaves.als\"))))\n"
+                "(def source-p2 (name) (not (s/ends-with name \"_leaves.aln\")))\n"
+                "(def link-argv (cc obj tmp extra exports) (append (list cc \"-shared\" \"-Wl,-z,nodelete\" \"-Wl,-z,defs\" \"-Wl,-soname,libalien_ml_rt.so\" \"-Wl,--undefined-version\" \"-Xlinker\" \"--version-script\" \"-Xlinker\" exports obj) (alias-flags (dw-aliases (dw-export-suffixes) nil) nil) extra (list \"-o\" tmp \"-pthread\" \"-ldl\" \"-lm\")))\n"))
+         (link-only "(def link-argv (cc obj tmp extra exports) (append (list cc \"-shared\" \"-Wl,-z,nodelete\" \"-Wl,-z,defs\" \"-Wl,-soname,libalien_ml_rt.so\" \"-Wl,--undefined-version\" \"-Xlinker\" \"--version-script\" \"-Xlinker\" exports obj) extra (list \"-o\" tmp \"-pthread\" \"-ldl\" \"-lm\")))\n")
+         (negatives
+           (list
+             (list "leaf-reference" rel "(def skip? (name) (s/ends-with name \"_leaves.aln\"))\n")
+             (list "leaf-reference" rel "(def bad () \"_leaves.aln\")\n")
+             (list "leaf-reference" rel "(def bad (name) (not (or (s/ends-with name \"_leaves.aln\") \"old/cpu_leaves.als\")))\n")
+             (list "leaf-reference" rel "(def bad () (not (s/ends-with \"cpu\" \"_leaves.aln\")))\n")
+             (list "c-emitter" rel "(def bad (cc obj tmp) (list cc \"-shared\" \"fixture.c\" \"-o\" tmp))\n")
+             (list "c-emitter" rel "(def bad (cc obj tmp) (list \"cc\" \"-shared\" obj \"-o\" tmp))\n")
+             (list "c-emitter" rel "(def bad (cc obj tmp) (list cc \"-shared\" \"-dynamiclib\" obj \"-o\" tmp))\n")
+             (list "c-emitter" rel "(def bad () \"cc -shared fixture.c\")\n")
+             (list "c-emitter" rel (data-form "#include <stdio.h>\n"))
+             (list "c-emitter" rel "(def bad () \"-shared\")\n")
+             (list "c-emitter" rel "(def bad (cc obj tmp extra native) (append (list cc \"-shared\" \"-Wl,-z,nodelete\" native) extra (list \"-o\" tmp \"-pthread\" \"-ldl\" \"-lm\")))\n")
+             (list "c-emitter" rel "(def bad (cc obj tmp extra) (append (list cc \"-shared\" \"-Wl,-z,nodelete\" (cat \"fixture\" \".c\")) extra (list \"-o\" tmp \"-pthread\" \"-ldl\" \"-lm\")))\n")
+             (list "c-emitter" rel "(def bad (cc obj tmp extra) (append (list cc \"-shared\" \"-Wl,-z,nodelete\" obj) extra (list \"-o\" tmp \"native_shim.c\")))\n")
+             (list "c-emitter" rel "(def bad (cc obj tmp extra) (append (list cc \"-shared\" \"fixture.i\" obj) extra (list \"-o\" tmp \"-pthread\" \"-ldl\" \"-lm\")))\n")
+             (list "c-emitter" rel "(def bad (cc obj tmp extra) (append (list cc \"-shared\" \"fixture.ii\" obj) extra (list \"-o\" tmp \"-pthread\" \"-ldl\" \"-lm\")))\n")
+             (list "c-emitter" rel "(def bad (cc obj tmp extra) (append (list cc \"-shared\" \"fixture.c++\" obj) extra (list \"-o\" tmp \"-pthread\" \"-ldl\" \"-lm\")))\n")
+             (list "c-emitter" rel "(def bad (cc obj tmp extra) (append (list cc \"-shared\" \"@args\" obj) extra (list \"-o\" tmp \"-pthread\" \"-ldl\" \"-lm\")))\n")
+             (list "c-emitter" rel "(def bad (cc obj tmp extra) (append (list cc \"-shared\" \"-x\" \"c\" \"-\" obj) extra (list \"-o\" tmp \"-pthread\" \"-ldl\" \"-lm\")))\n")
+             (list "leaf-reference" rel "(def bad (name) (not (not (s/ends-with name \"_leaves.aln\"))))\n")
+             (list "leaf-reference" rel "(def bad (name) (not (ends-with name \"_leaves.aln\")))\n")
+             (list "leaf-reference" rel "(def bad (name) (not (str/ends-with name \"_leaves.aln\")))\n")
+             (list "leaf-reference" rel "(def bad (name) (unless (s/ends-with name \"_leaves.aln\")))\n")
+             (list "leaf-reference" rel "(def bad (name) (not (and (s/ends-with name \"_leaves.aln\") (s/ends-with name \"_leaves.als\"))))\n")
+             (list "c-emitter" rel "(def bad (cc obj tmp) (vector cc \"-shared\" obj \"-o\" tmp))\n")
+             (list "c-emitter" rel "(def bad (cc obj tmp extra) (append (list cc \"-shared\" \"-Wl,-z,nodelete\" obj) native (list \"-o\" tmp \"-pthread\" \"-ldl\" \"-lm\")))\n")
+             (list "c-emitter" rel "(def bad (cc obj tmp extra) (append (list native \"-shared\" \"-Wl,-z,nodelete\" obj) extra (list \"-o\" tmp \"-pthread\" \"-ldl\" \"-lm\")))\n")
+             (list "c-emitter" rel "(def bad (cc obj tmp extra) (append (list cc \"-shared\" \"-Wl,-z,nodelete\" obj) extra (list \"-o\" native \"-pthread\" \"-ldl\" \"-lm\")))\n")
+             (list "c-emitter" rel "(def bad (cc obj tmp extra) (append (list cc \"-shared\" \"-Wl,-z,nodelete\" obj) extra (list \"-o\" tmp \"-pthread\" \"-ldl\" \"-lm\") \"extra\"))\n")
+             (list "c-emitter" rel "(def bad (cc obj tmp extra) (append #(\"cc\" \"-shared\" \"-Wl,-z,nodelete\" \"obj\") extra (list \"-o\" tmp \"-pthread\" \"-ldl\" \"-lm\")))\n")
+             (list "c-emitter" rel "(def bad (cc obj tmp extra) (\"APPEND\" (list cc \"-shared\" \"-Wl,-z,nodelete\" obj) extra (list \"-o\" tmp \"-pthread\" \"-ldl\" \"-lm\")))\n")
+             (list "c-emitter" rel "(def bad () (let ((extra (list \"extra_shim.c\"))) extra))\n")
+             (list "c-emitter" rel "(def bad () (let ((extra (list \"@resp\"))) extra))\n")
+             (list "c-emitter" rel "(def bad () (let ((extra (list \"-x\"))) extra))\n")
+             (list "leaf-reference" rel "(def bad (name) (not (s/ends-with name \"_leaves.aln\") t))\n")
+             (list "leaf-reference" rel "(def bad (name) (not (s/contains name \"_leaves.aln\")))\n")
+             (list "leaf-reference" rel "(def bad (name) (not (s/ends-with name \"_LEAVES.ALN\")))\n")
+             (list "leaf-reference" rel "(def bad (name) (not (s/ends-with name \"old/cpu_leaves.aln\")))\n")
+             (list "c-emitter" rel "(def bad (cc obj tmp extra) (append (list cc \"-shared\" \"--language=c\" obj) extra (list \"-o\" tmp \"-pthread\" \"-ldl\" \"-lm\")))\n")
+             (list "c-emitter" rel "(def bad () (let ((extra (list \"--language=c++\"))) extra))\n")
+             (list "c-emitter" rel "(def bad () (let ((extra (list \"fixture.cp\"))) extra))\n")
+             (list "c-emitter" rel "(def bad () (let ((extra (list \"fixture.hh\"))) extra))\n")
+             (list "c-emitter" rel "(def bad () (let ((extra (list \"fixture.hxx\"))) extra))\n")
+             (list "c-emitter" rel "(def bad () (let ((extra (list \"fixture.cu\"))) extra))\n")
+             (list "c-emitter" rel "(def bad () (let ((extra (list \"fixture.ll\"))) extra))\n")
+             (list "c-emitter" rel "(def bad (cc obj tmp extra) (append (list cc \"-shared\" obj) (alias-flags (list \"bad.c\") nil) extra (list \"-o\" tmp \"-pthread\" \"-ldl\" \"-lm\")))\n")
+             (list "c-emitter" nested link-only)
+             (list "c-emitter" other link-only)
+             (list "leaf-reference" other-leaf "(def bad (name) (not (or (s/ends-with name \"_leaves.aln\") (s/ends-with name \"_leaves.als\"))))\n"))))
+    (assert! (and (sh/mkdir-p (cat root "/" rt "/builder")) (sh/mkdir-p (cat root "/" rt "/nested"))) "mkdir for builder fixture")
+    (write-file path allowed)
+    (expect-clean root 9)
+    (sys-unlink path)
+    (let ((n (check-fixtures root negatives 0)))
+      (write-file path "(def bad (name) (not (s/ends-with build_fs_leaf_obj \"_leaves.aln\")))\n")
+      (expect-refused-with root "leaf-builder" rel)
+      (sys-unlink path)
+      (fx+ (fx+ n 1) (check-banned-exts root rel
+        '(".c" ".i" ".ii" ".cc" ".cp" ".cxx" ".cpp" ".c++" ".h" ".hh" ".hp" ".hxx" ".hpp" ".h++" ".tcc"
+          ".m" ".mi" ".mm" ".mii" ".cl" ".clcpp" ".cu" ".cui" ".hip" ".s" ".sx" ".ll" ".bc") 0)))))
+
 ;; Keep test oracles outside the production scan; resolve a two-hop .als wrapper in the fixture lib.
 (def- run-fixtures ((root str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((rt "ext/ml/rt_aln") (tests "tests/ml/rt_aln")
@@ -205,17 +315,18 @@
     (check-param-lookahead root (cat deep "/params.aln"))
     (check-unreadable root deep)
     (check-symlink root rt)
-    (let ((n (check-fixtures root (make-fixtures deep test-deep) 0)))
+    (let ((nb (check-builder-rules root rt))
+          (n (check-fixtures root (make-fixtures deep test-deep) 0)))
       (expect-clean root 8)
-      n)))
+      (fx+ nb n))))
 
-;; Refuse an empty live scan, then run the same checker over isolated positive and negative cases.
+;; Run isolated fixtures first, then audit the live tree so fixtures always prove.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((live (gate/check ".")))
-    (assert! (fx> (car live) 0) "live runtime hygiene scanned no files")
-    (assert! (fx= (gate/report live) 0) "live runtime hygiene failed")
-    (let ((n (sh/with-temp-dir "rt-aln-hygiene" run-fixtures)))
-      (print (cat "[PASS] rt_aln hygiene source fixtures=" (str n) "; filesystem and CLI fixtures passed"))
+  (let ((n (sh/with-temp-dir "rt-aln-hygiene" run-fixtures)))
+    (print (cat "[PASS] rt_aln hygiene source fixtures=" (str n) "; filesystem and CLI fixtures passed"))
+    (let ((live (gate/check ".")))
+      (assert! (fx> (car live) 0) "live runtime hygiene scanned no files")
+      (assert! (fx= (gate/report live) 0) "live runtime hygiene failed")
       0)))
 
 ;; Share the entry with compiled runs without duplicating the suite logic.

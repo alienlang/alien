@@ -2,9 +2,18 @@
 ;; Run from the repository root, or pass --root DIR to audit another tree.
 ;; Both trees reject retired leaf filenames. Tests may use native ABI and daemon
 ;; oracles. In production, C-family definitions (including C-like shader bodies)
-;; and shared-library builds are intentional violations. The known GPU shader
-;; emitters live outside rt_aln; no production file here is exempt. This gate
-;; inspects source forms and imports, not generated code.
+;; and shared-library builds are intentional violations. Only the exact repo
+;; path ext/ml/rt_aln/builder/runtime_build_pure.aln may use the strict link
+;; shape (append (list cc "-shared" <flags>) extra (list "-o" tmp <flags>)),
+;; where each flag is one of "-shared", "-o", "-Wl,-z,nodelete", "-Wl,-z,defs",
+;; "-Wl,-soname,libalien_ml_rt.so", "-Wl,--undefined-version", "-Xlinker",
+;; "--version-script", "-pthread", "-ldl" or "-lm" and symbols are only cc,
+;; obj, exports, extra or tmp. No other variable, pair, dotted tail or string
+;; is allowed there. The only leaf exclusion is the exact form
+;; (not (s/ends-with <ident> "_leaves.aln")) or
+;; (not (or (s/ends-with <ident> "_leaves.aln") (s/ends-with <ident> "_leaves.als")))
+;; in that same exact file. This gate inspects source forms and imports, not
+;; generated code.
 
 (module rt_aln_hygiene_core
   (import str :as s)
@@ -141,26 +150,167 @@
   (def- queue-vector ((v any) (i i64) (todo (list any))) -> (list any)
     (if (fx< i 0) todo (queue-vector v (fx- i 1) (cons (at v i) todo))))
 
+  ;; Duplicate the current scope across each vector element.
+  (def- queue-scopes ((n i64) (scopes (list bool)) (scope bool)) -> (list bool)
+    (if (fx< n 0) scopes (queue-scopes (fx- n 1) (cons scope scopes) scope)))
+
+  ;; Refuse C-like source, response file or language flag literals in the strict builder file.
+  ;; Legit builder strings never end with these suffixes or start with these prefixes.
+  ;; Complete GCC/clang source, header, GPU, assembly, and LLVM IR extensions refused in the builder.
+  (def- banned-builder-exts () -> (list str)
+    '(".c" ".i" ".ii" ".cc" ".cp" ".cxx" ".cpp" ".c++" ".h" ".hh" ".hp" ".hxx" ".hpp" ".h++" ".tcc"
+      ".m" ".mi" ".mm" ".mii" ".cl" ".clcpp" ".cu" ".cui" ".hip" ".s" ".sx" ".ll" ".bc"))
+
+  ;; True when low ends with any extension in exts.
+  (def- ends-with-any? ((low str) (exts (list str))) -> bool
+    (and (not (null exts))
+         (or (s/ends-with low (car exts))
+             (ends-with-any? low (cdr exts)))))
+
+  (def- banned-builder-string? ((text str)) -> bool
+    (or (s/starts-with text "@")
+        (s/starts-with text "-x")
+        (let ((low (bytes-ascii-downcase text)))
+          (or (s/starts-with low "--language")
+              (ends-with-any? low (banned-builder-exts))))))
+
   ;; The shared reader exposes escaped literals that a raw search would miss.
-  (def- atom-flags ((v any)) -> i64
+  ;; In the strict builder file even allowed scopes refuse banned literals.
+  (def- atom-flags ((v any) (allow-shared bool)) -> i64
     (if (or (stringp v) (and (not (null v)) (symbolp v)))
       (let ((low (bytes-ascii-downcase (if (stringp v) v (symbol-to-string v)))))
         (fxor (if (and (stringp v) (leaf-path? low)) 1 0)
               (fxor (if (s/contains low "build_fs_leaf_obj") 2 0)
-                    (if (and (stringp v) (c-literal? v)) 4 0))))
+                    (if (or (and (stringp v) (c-literal? v))
+                            (and allow-shared (stringp v) (banned-builder-string? v))) 4 0))))
       0))
 
-  ;; Accumulate the rule bits across the parsed source.
-  (def- ast-flags ((todo (list any)) (flags i64)) -> i64
-    (if (null todo) flags
-      (let ((v (car todo)) (rest (cdr todo)))
+  ;; Compare a non-nil symbol's exact name without accepting arbitrary atoms.
+  (def- sym-named? ((v any) (name str)) -> bool
+    (and (not (null v)) (symbolp v) (equal (symbol-to-string v) name)))
+
+  ;; Recognize the retired leaf source suffixes used by an exclusion predicate.
+  (def- leaf-suffix-str? ((v any)) -> bool
+    (and (stringp v) (or (equal v "_leaves.aln") (equal v "_leaves.als"))))
+
+  ;; The ends-with target must be a plain identifier, never the leaf builder.
+  (def- leaf-target-ok? ((target any)) -> bool
+    (and (not (null target)) (symbolp target)
+         (not (s/contains (bytes-ascii-downcase (symbol-to-string target)) "build_fs_leaf_obj"))))
+
+  ;; Match (s/ends-with <ident> "_leaves.aln"|"_leaves.als") as a proper 3-element list.
+  (def- leaf-suffix-call? ((form any)) -> bool
+    (and (pairp form) (pairp (cdr form)) (pairp (cddr form)) (null (cdr (cddr form)))
+         (let ((op (car form)) (target (cadr form)) (suf (car (cddr form))))
+           (and (sym-named? op "s/ends-with") (leaf-target-ok? target) (leaf-suffix-str? suf)))))
+
+  ;; Verify every clause in a negated (or ...) denylist is a leaf-suffix predicate.
+  (def- all-leaf-suffix-calls? ((xs any) (seen bool)) -> bool
+    (cond
+      ((null xs) seen)
+      ((not (pairp xs)) nil)
+      ((leaf-suffix-call? (car xs)) (all-leaf-suffix-calls? (cdr xs) t))
+      (t nil)))
+
+  ;; Allow retired leaf suffixes only inside a negated (not ...) or (not (or ...)) exclusion check.
+  (def- leaf-denylist-form? ((form any)) -> bool
+    (and (pairp form) (pairp (cdr form)) (null (cddr form))
+         (sym-named? (car form) "not")
+         (let ((inner (cadr form)))
+           (or (leaf-suffix-call? inner)
+               (and (pairp inner) (sym-named? (car inner) "or")
+                    (all-leaf-suffix-calls? (cdr inner) nil))))))
+
+  ;; Known linker flags in the pure-Alien shared link. Any other string fails.
+  (def- builder-flag-string? ((item str)) -> bool
+    (member item '("-shared" "-o" "-Wl,-z,nodelete" "-Wl,-z,defs"
+                   "-Wl,-soname,libalien_ml_rt.so" "-Wl,--undefined-version"
+                   "-Xlinker" "--version-script" "-pthread" "-ldl" "-lm")))
+
+  ;; Only the driver and object variables may appear in the link argv.
+  (def- builder-var-sym? ((v any)) -> bool
+    (or (sym-named? v "cc") (sym-named? v "obj") (sym-named? v "tmp") (sym-named? v "exports") (sym-named? v "extra")))
+
+  ;; Allow only known flags and known variables; anything else fails.
+  (def- builder-arg-ok? ((v any)) -> bool
+    (or (and (stringp v) (builder-flag-string? v)) (builder-var-sym? v)))
+
+  ;; Verify a tail is a proper list of allowed items only.
+  (def- builder-args-clean? ((xs any)) -> bool
+    (cond ((null xs) t) ((not (pairp xs)) nil)
+          ((builder-arg-ok? (car xs)) (builder-args-clean? (cdr xs))) (t nil)))
+
+  ;; Match the head (list cc "-shared" <flags>) with a clean tail.
+  (def- builder-first-list? ((form any)) -> bool
+    (and (pairp form) (pairp (cdr form)) (pairp (cddr form))
+         (sym-named? (car form) "list") (sym-named? (cadr form) "cc")
+         (stringp (car (cddr form))) (equal (car (cddr form)) "-shared")
+         (builder-args-clean? (cdr (cddr form)))))
+
+  ;; Match the tail (list "-o" tmp <flags>) with fixed head and clean tail.
+  (def- builder-second-list? ((form any)) -> bool
+    (and (pairp form) (pairp (cdr form)) (pairp (cddr form))
+         (sym-named? (car form) "list")
+         (stringp (cadr form)) (equal (cadr form) "-o")
+         (sym-named? (car (cddr form)) "tmp")
+         (builder-args-clean? (cdr (cddr form)))))
+
+  ;; Match exact (dw-export-suffixes) call.
+  (def- builder-dw-suffixes? ((form any)) -> bool
+    (and (pairp form) (sym-named? (car form) "dw-export-suffixes") (null (cdr form))))
+
+  ;; Match exact (dw-aliases (dw-export-suffixes) nil) call.
+  (def- builder-dw-aliases? ((form any)) -> bool
+    (and (pairp form) (sym-named? (car form) "dw-aliases")
+         (pairp (cdr form)) (pairp (cddr form)) (null (cdr (cddr form)))
+         (builder-dw-suffixes? (cadr form)) (null (car (cddr form)))))
+
+  ;; Match exact (alias-flags (dw-aliases (dw-export-suffixes) nil) nil) call.
+  (def- builder-alias-flags? ((form any)) -> bool
+    (and (pairp form) (sym-named? (car form) "alias-flags")
+         (pairp (cdr form)) (pairp (cddr form)) (null (cdr (cddr form)))
+         (builder-dw-aliases? (cadr form)) (null (car (cddr form)))))
+
+  ;; Match (append (list cc "-shared" ...) [(alias-flags (dw-aliases (dw-export-suffixes) nil) nil)] extra (list "-o" tmp ...)).
+  (def- builder-shared-append? ((form any)) -> bool
+    (and (pairp form) (sym-named? (car form) "append")
+         (pairp (cdr form)) (builder-first-list? (cadr form))
+         (let ((rest (cddr form)))
+           (or (and (pairp rest) (pairp (cdr rest)) (null (cddr rest))
+                    (sym-named? (car rest) "extra")
+                    (builder-second-list? (cadr rest)))
+               (and (pairp rest) (pairp (cdr rest)) (pairp (cddr rest)) (null (cdr (cddr rest)))
+                    (builder-alias-flags? (car rest))
+                    (sym-named? (cadr rest) "extra")
+                    (builder-second-list? (car (cddr rest))))))))
+
+  ;; Check a vector holds a shared flag for the strict link rule.
+  (def- vec-shared? ((v any) (i i64)) -> bool
+    (if (fx>= i (len v)) nil
+      (let ((item (at v i)))
+        (or (and (stringp item) (shared-arg? item)) (vec-shared? v (fx+ i 1))))))
+
+  ;; Check a not form that is not a valid leaf exclusion, to refuse nested guards.
+  (def- bad-not-form? ((form any)) -> bool
+    (and (pairp form) (sym-named? (car form) "not") (not (leaf-denylist-form? form))))
+
+  ;; Accumulate the rule bits across the parsed source, scoping bad not to its subtree.
+  (def- ast-flags ((todo (list any)) (scopes (list bool)) (flags i64) (allow-shared bool)) -> i64
+    (if (null todo)
+      flags
+      (let* ((v (car todo)) (rest (cdr todo)) (in-bad-not (car scopes)) (rest-scopes (cdr scopes)))
         (cond
+          ((and allow-shared (pairp v) (leaf-denylist-form? v) (not in-bad-not))
+           (ast-flags rest rest-scopes flags allow-shared))
+          ((and allow-shared (pairp v) (builder-shared-append? v))
+           (ast-flags rest rest-scopes flags allow-shared))
           ((pairp v)
-           (let ((item (car v)))
-             (ast-flags (cons item (cons (cdr v) rest))
-               (if (and (stringp item) (shared-arg? item)) (fxor flags 4) flags))))
-          ((vecp v) (ast-flags (queue-vector v (fx- (len v) 1) rest) flags))
-          (t (ast-flags rest (fxor flags (atom-flags v))))))))
+           (let* ((item (car v)) (next (or in-bad-not (bad-not-form? v))))
+             (ast-flags (cons item (cons (cdr v) rest)) (cons next (cons next rest-scopes))
+               (if (and (stringp item) (shared-arg? item)) (fxor flags 4) flags) allow-shared)))
+          ((vecp v) (ast-flags (queue-vector v (fx- (len v) 1) rest) (queue-scopes (fx- (len v) 1) rest-scopes in-bad-not)
+                        (if (vec-shared? v 0) (fxor flags 4) flags) allow-shared))
+          (t (ast-flags rest rest-scopes (fxor flags (atom-flags v allow-shared)) allow-shared))))))
 
   ;; Remove only a leading script shebang before calling the shared reader.
   (def- source-forms ((text str)) -> any
@@ -286,7 +436,9 @@
     (let ((r (xa-try (lambda () (source-forms (read-file (cat root "/" path)))))))
       (if (or (not (eq (at r 0) 'ok)) (not (eq (at (at r 1) 0) 'ok)))
         (cons (list "scan-error" path "cannot read or parse source") issues)
-        (let* ((forms (at (at r 1) 1)) (flags (ast-flags forms 0))
+        (let* ((forms (at (at r 1) 1))
+               (allow-shared (equal path "ext/ml/rt_aln/builder/runtime_build_pure.aln"))
+               (flags (ast-flags (list forms) (list nil) 0 allow-shared))
                (next (flag-issues path flags '("leaf-reference" "leaf-builder" "c-emitter") 1 issues))
                (info (dependency-info forms path)) (names (car info))
                (issue (or (cdr info) (and (not (null names))
