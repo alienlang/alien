@@ -6,27 +6,16 @@
 (import adm_test_threads :as th)
 (import c_core_int_helpers :as h)
 (import adm_abi :only (abi-off))
+(import c_core_shared.int_api :as api)
 (import db_mobile.ffi_lib :as flib)
 (import db_mobile.ffi_ext_native :as fext)
 
-(extern-c c-ro-sh-new "adm_shell_create" ((cfg c-ptr) (out c-ptr)) -> i32)
 (extern-c c-ro-sh-dir "adm_shell_create_direct" ((cfg c-ptr) (out c-ptr)) -> i32)
 (extern-c c-ro-sh-ops "adm_shell_create_with_ops" ((cfg c-ptr) (ops c-ptr) (out c-ptr)) -> i32)
-(extern-c c-ro-sh-del "adm_shell_destroy" ((sh c-ptr)) -> i32)
-(extern-c c-ro-prof "adm_db_profile_level" ((sh c-ptr)) -> i32)
-(extern-c c-ro-create "adm_db_create"
-          ((sh c-ptr) (nm c-str) (dm i32) (hb u64) (rq c-ptr) (rql u64) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
 (extern-c c-ro-create-s "adm_db_create_sealed"
           ((sh c-ptr) (nm c-str) (dm i32) (hb u64) (sc c-ptr) (rq c-ptr) (rql u64) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
-(extern-c c-ro-open "adm_db_open" ((sh c-ptr) (nm c-str) (rw i32) (out c-ptr) (ow c-ptr) (od c-ptr)) -> i32)
 (extern-c c-ro-open-s "adm_db_open_sealed"
           ((sh c-ptr) (nm c-str) (rw i32) (sc c-ptr) (out c-ptr) (ow c-ptr) (od c-ptr)) -> i32)
-(extern-c c-ro-write "adm_db_write_raw"
-          ((db c-ptr) (rq c-ptr) (rql u64) (fl i32) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
-(extern-c c-ro-open-opts "adm_db_open_with_opts2"
-          ((sh c-ptr) (nm c-str) (opts c-ptr) (out c-ptr) (ow c-ptr) (od c-ptr)) -> i32)
-(extern-c c-ro-ckpt "adm_db_maintain_checkpoint" ((db c-ptr) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
-(extern-c c-ro-close "adm_db_close" ((db c-ptr)) -> i32)
 (extern-c c-ro-getrlimit "getrlimit" ((what i32) (out c-ptr)) -> i32)
 (extern-c c-ro-setrlimit "setrlimit" ((what i32) (lim c-ptr)) -> i32)
 (extern-c c-ro-dlopen "dlopen" ((path c-str) (mode i32)) -> c-ptr)
@@ -73,69 +62,93 @@
 ;; A new shell of the given kind (0 worker thread, 1 direct, 2 serve loop), or 0.
 (def- shell-new ((c int) (kind i64)) -> int !ffi
   (let* ((out (tf/xalloc 8)) (cfg (ffi-read-ptr c 0))
-         (rc (case kind ((0) (c-ro-sh-new cfg out)) ((1) (c-ro-sh-dir cfg out)) (else (c-ro-sh-ops cfg (loop-ops) out))))
+         (rc (case kind ((0) (api/c-sh-new cfg out)) ((1) (c-ro-sh-dir cfg out)) (else (c-ro-sh-ops cfg (loop-ops) out))))
          (sh (if (fx= rc 0) (ffi-read-ptr out 0) 0)))
     (if (and (fx= kind 0) (not (= sh 0)) (= (loop-ops) 0)) (tf/set-word! 1 (h/engine-ops sh)) 0)
     (tf/xfree out)
     sh))
 
+;; Create a normal-durability database with an 8 MiB heap, using the caller's native buffers.
+(def- create-table ((sh int) (nm str) (k int) (rq int) (n i64) (rp int) (rl int)) -> bool !ffi
+  (fx= (if (= k 0) (api/c-db-create sh nm 1 8388608 rq n rp 4194304 rl)
+         (c-ro-create-s sh nm 1 8388608 k rq n rp 4194304 rl)) 0))
+
+;; Allocate the caller's scratch left to right and free it in the same order after the last operation.
+;; The tiny scope is for probes returning normally, not for thread jobs that keep a buffer after returning.
+(def- native-frees (bindings)
+  (cond
+    ((null bindings) nil)
+    ((pairp bindings)
+     (let ((b (car bindings)))
+       (if (and (pairp b) (symbolp (car b)) (not (null (car b))) (pairp (cdr b)) (null (cddr b)))
+         (cons (list 'scratch-free (car b)) (native-frees (cdr bindings)))
+         (error "with-scratch: expected (symbol expr) binding"))))
+    (t (error "with-scratch: expected a proper binding list"))))
+
+;; Keep the macro expansion in this driver's scope.
+(def- scratch-free ((p int)) -> i64 !ffi (tf/xfree p))
+
+;; Require at least one scratch buffer before generating the scope and its cleanup.
+(defmacro with-scratch (bindings &rest body)
+  (if (pairp bindings)
+    (let ((frees (native-frees bindings)))
+      `(let* (,@bindings (result# (progn ,@body))) ,@frees result#))
+    (error "with-scratch: expected a nonempty binding list")))
+
 ;; Creates database nm with one table; true iff it succeeded.
 (def- db-create ((c int) (sh int) (nm str)) -> bool !ffi
-  (let* ((req (h/build-create-2col-ext "notes" "body" 0 0 nil 0 1 1 8388608 1 "saltsalt"))
-         (rq (tf/xalloc-bytes req)) (rp (tf/xalloc 4194304)) (rl (tf/xalloc 8)) (k (ffi-read-ptr c 8))
-         (rc (if (= k 0)
-               (c-ro-create sh nm 1 8388608 rq (len req) rp 4194304 rl)
-               (c-ro-create-s sh nm 1 8388608 k rq (len req) rp 4194304 rl))))
-    (tf/xfree rq) (tf/xfree rp) (tf/xfree rl)
-    (fx= rc 0)))
+  (let ((req (h/build-create-2col-ext "notes" "body" 0 0 nil 0 1 1 8388608 1 "saltsalt")))
+    (with-scratch ((rq (tf/xalloc-bytes req)) (rp (tf/xalloc 4194304)) (rl (tf/xalloc 8)))
+      (create-table sh nm (ffi-read-ptr c 8) rq (len req) rp rl))))
+
+;; Issue the same writable open from the plain, keyed, and open-with-definitions fixtures.
+(def- open-native ((sh int) (nm str) (k int) (opts int) (out int) (fl int)) -> i64 !ffi
+  (let ((d (ffi-ptr-add fl 4)))
+    (cond ((not (= k 0)) (c-ro-open-s sh nm 1 k out fl d))
+          ((= opts 0) (api/c-db-open sh nm 1 out fl d))
+          (t (api/c-db-open2 sh nm opts out fl d)))))
 
 ;; Opens database nm for writing; its handle, or 0.
 (def- db-open ((c int) (sh int) (nm str)) -> int !ffi
-  (let* ((out (tf/xalloc 8)) (fl (tf/xalloc 8)) (k (ffi-read-ptr c 8))
-         (rc (if (= k 0)
-               (c-ro-open sh nm 1 out fl (ffi-ptr-add fl 4))
-               (c-ro-open-s sh nm 1 k out fl (ffi-ptr-add fl 4))))
-         (db (if (fx= rc 0) (ffi-read-ptr out 0) 0)))
-    (tf/xfree out) (tf/xfree fl)
-    db))
+  (with-scratch ((out (tf/xalloc 8)) (fl (tf/xalloc 8)))
+    (if (fx= (open-native sh nm (ffi-read-ptr c 8) 0 out fl) 0) (ffi-read-ptr out 0) 0)))
 
 ;; Writes row pk; the status of the call, or 1 when the engine refused the row.
 (def- db-write ((db int) (pk i64) (val str)) -> i64 !ffi
-  (let* ((req (h/build-write-2col-row pk val 1073741824 -1))
-         (rq (tf/xalloc-bytes req))
-         (rp (tf/xalloc 65536))
-         (rl (tf/xalloc 8))
-         (rc (c-ro-write db rq (len req) 0 rp 65536 rl))
-         (ok (and (fx= rc 0) (tf/admr-ok-status rp (tf/read-size-bounded rl 65536)))))
-    (tf/xfree rq)
-    (tf/xfree rp)
-    (tf/xfree rl)
-    (cond
-      (ok 0)
-      ((fx= rc 0) 1)
-      (t rc))))
+  (let ((req (h/build-write-2col-row pk val 1073741824 -1)))
+    (with-scratch ((rq (tf/xalloc-bytes req)) (rp (tf/xalloc 65536)) (rl (tf/xalloc 8)))
+      (let ((rc (api/c-db-write db rq (len req) 0 rp 65536 rl)))
+        (cond ((not (fx= rc 0)) rc) ((write-ok rp rl) 0) (t 1))))))
+
+;; Native writes are successful only when the reply within the 64 KiB scratch reports success.
+(def- write-ok ((rp int) (rl int)) -> bool !ffi (tf/admr-ok-status rp (tf/read-size-bounded rl 65536)))
+
+;; Exact point lookup with the caller's 64 KiB scratch.
+(def- found ((db int) (pk i64) (rp int) (rl int)) -> bool !ffi
+  (let ((got (h/op-get-pk-found db pk rp 65536 rl))) (and (car got) (cdr got))))
 
 ;; Writes the next row and reads it back.
 (def- db-use ((c int) (db int)) -> bool !ffi
-  (let ((pk (ffi-read-i64 c 16)) (rp (tf/xalloc 65536)) (rl (tf/xalloc 8)))
-    (ffi-write-i64 c 16 (fx+ pk 1))
-    (let* ((wrote (fx= (db-write db pk "row") 0)) (got (h/op-get-pk-found db pk rp 65536 rl)))
-      (tf/xfree rp) (tf/xfree rl)
-      (and wrote (car got) (cdr got)))))
+  (let ((pk (ffi-read-i64 c 16)))
+    (with-scratch ((rp (tf/xalloc 65536)) (rl (tf/xalloc 8)))
+      (ffi-write-i64 c 16 (fx+ pk 1))
+      (let* ((wrote (fx= (db-write db pk "row") 0)) (got (found db pk rp rl))) (and wrote got)))))
+
+;; Use and close an open database, returning the original open, use or close step code on failure.
+(def- use-and-close ((c int) (db int) (busy bool)) -> i64 !ffi
+  (cond ((= db 0) 2) ((not (if busy (until-stopped c db) (db-use c db))) 3) ((fx= (api/c-db-close db) 0) 0) (t 4)))
 
 ;; Opens database nm in shell sh, uses it and closes it; 0, or the number of the step that failed.
 (def- visit ((c int) (sh int) (nm str)) -> i64 !ffi
-  (let ((db (if (= sh 0) 0 (db-open c sh nm))))
-    (cond ((= sh 0) 1)
-          ((= db 0) 2)
-          ((not (db-use c db)) 3)
-          ((fx= (c-ro-close db) 0) 0)
-          (t 4))))
+  (if (= sh 0) 1 (use-and-close c (db-open c sh nm) nil)))
+
+;; Destroy a shell only after the earlier steps succeeded; do not mask their failure code.
+(def- end-life ((sh int) (rc i64)) -> i64 !ffi
+  (cond ((not (fx= rc 0)) rc) ((fx= (api/c-sh-del sh) 0) 0) (t 5)))
 
 ;; A whole life of a shell: create, visit, destroy; 0, or the number of the step that failed.
 (def- life ((c int) (kind i64)) -> i64 !ffi
-  (let* ((sh (shell-new c kind)) (v (visit c sh "a")))
-    (cond ((not (fx= v 0)) v) ((fx= (c-ro-sh-del sh) 0) 0) (t 5))))
+  (let ((sh (shell-new c kind))) (end-life sh (visit c sh "a"))))
 
 ;; Attaches this thread to the engine and detaches it, by the thread_detach entry of the engine table; true iff both succeed.
 (def- attach-detach () -> bool !ffi
@@ -150,12 +163,10 @@
 
 ;; A shell that reads and writes until the cell says stop; 0, or the number of the step that failed.
 (def- busy-life ((c int)) -> i64 !ffi
-  (let* ((sh (shell-new c 0)) (db (if (= sh 0) 0 (db-open c sh "a"))))
-    (cond ((= db 0) 2)
-          ((not (until-stopped c db)) 3)
-          ((not (fx= (c-ro-close db) 0)) 4)
-          ((fx= (c-ro-sh-del sh) 0) 0)
-          (t 5))))
+  (let ((sh (shell-new c 0))) (end-life sh (use-and-close c (open-if-shell c sh "a") t))))
+
+;; Failed shell creation leaves no handle to visit.
+(def- open-if-shell ((c int) (sh int) (nm str)) -> int !ffi (if (= sh 0) 0 (db-open c sh nm)))
 
 ;; The jobs of the threads: 1 a whole life, 2 create the shell of the context, 3 visit it, 4 destroy it, 5 a busy life,
 ;; 6 attach and detach the thread until stopped, 7 25 whole lives, 8 to 10 the steps of check-pending.
@@ -170,7 +181,7 @@
              ((8) (if (lib-begin c) 0 8))
              ((9) (if (lib-error c) 0 9))
              ((10) (if (lib-end c) 0 10))
-             (else (if (fx= (c-ro-sh-del (ffi-read-ptr c 24)) 0) 0 5)))))
+             (else (if (fx= (api/c-sh-del (ffi-read-ptr c 24)) 0) 0 5)))))
     (ffi-write-i64 c 32 r)
     r))
 
@@ -194,10 +205,8 @@
 
 ;; Reads the rest of fd into the 8192 bytes at b.
 (def- status-text ((fd i64) (b int) (n i64)) -> str !ffi
-  (let ((r (c-ro-read fd (ffi-ptr-add b n) (fx- 8191 n))))
+  (let ((r (api/c-read fd (ffi-ptr-add b n) (fx- 8191 n))))
     (if (> r 0) (status-text fd b (fx+ n (if (fixnump r) r 0))) (ffi-read-str b n))))
-
-(extern-c c-ro-read "read" ((fd i32) (buf c-ptr) (n u64)) -> i64)
 
 ;; The first decimal number of txt from i on; acc is -1 until its first digit.
 (def- digits ((txt str) (i i64) (acc i64)) -> i64
@@ -238,7 +247,7 @@
   (let ((fd (tf/fd-open (cat root "/" id "/stat") 0)))
     (if (fx< fd 0)
       (if (fx= (tf/errno) (tf/enoent)) 0 -1)
-      (let* ((b (tf/xalloc 4096)) (n (c-ro-read fd b 4095)) (gone (and (< n 0) (fx= (tf/errno) 3)))
+      (let* ((b (tf/xalloc 4096)) (n (api/c-read fd b 4095)) (gone (and (< n 0) (fx= (tf/errno) 3)))
              (r (cond (gone 0) ((> n 0) (stat-live (ffi-read-str b (tf/i64-of n)))) (t -1))))
         (tf/fd-close fd) (tf/xfree b)
         r))))
@@ -346,53 +355,30 @@
 
 ;; Of two shells of a kind, the end of one leaves the other and its open database alone.
 (def- check-two ((chk int) (c int) (kind i64) (what str)) -> bool (!io !ffi)
-  (let* ((s1 (shell-new c kind)) (s2 (shell-new c kind)) (db (if (= s2 0) 0 (db-open c s2 "b"))))
+  (let* ((s1 (shell-new c kind)) (s2 (shell-new c kind)) (db (open-if-shell c s2 "b")))
     (tf/chk-ok chk (and (not (= db 0)) (fx= (visit c s1 "a") 0)) (cat what ": two shells work"))
-    (tf/chk-ok chk (fx= (c-ro-sh-del s1) 0) (cat what ": one shell of two is destroyed"))
+    (tf/chk-ok chk (fx= (api/c-sh-del s1) 0) (cat what ": one shell of two is destroyed"))
     (tf/chk-ok chk (db-use c db) (cat what ": the open database of the other shell still works"))
-    (tf/chk-ok chk (and (fx= (visit c (shell-keep c (shell-new c kind)) "a") 0) (fx= (c-ro-sh-del (ffi-read-ptr c 24)) 0))
+    (tf/chk-ok chk (and (fx= (visit c (shell-keep c (shell-new c kind)) "a") 0) (fx= (api/c-sh-del (ffi-read-ptr c 24)) 0))
                (cat what ": a third shell beside it"))
-    (tf/chk-ok chk (and (fx= (c-ro-close db) 0) (fx= (c-ro-sh-del s2) 0)) (cat what ": the other shell ends"))))
+    (tf/chk-ok chk (and (fx= (api/c-db-close db) 0) (fx= (api/c-sh-del s2) 0)) (cat what ": the other shell ends"))))
 
 ;; Keeps sh as the shell of the context.
 (def- shell-keep ((c int) (sh int)) -> int !ffi (ffi-write-ptr c 24 sh) sh)
 
 ;; Opens database nm with search definitions; its handle, or the status of the call when that is not 0.
 (def- open-to ((c int) (sh int) (nm str) (defs str)) -> int !ffi
-  (let* ((out (tf/xalloc 8))
-         (fl (tf/xalloc 8))
-         (o (tf/xalloc 40))
-         (d (tf/xalloc-bytes defs)))
-    (ffi-write-i32 o 0 40)
-    (ffi-write-i32 o 4 2)
-    (ffi-write-i32 o 8 1)
-    (ffi-write-i32 o 12 0)
-    (ffi-write-ptr o 16 d)
-    (ffi-write-u64 o 24 (len defs))
-    (ffi-write-i32 o 32 0)
-    (ffi-write-i32 o 36 0)
-    (let* ((rc
-             (let ((k (ffi-read-ptr c 8)))
-               (cond
-                 ((not (= k 0))
-                  (c-ro-open-s sh nm 1 k out fl (ffi-ptr-add fl 4)))
-                 ((fx= (len defs) 0)
-                  (c-ro-open sh nm 1 out fl (ffi-ptr-add fl 4)))
-                 (t (c-ro-open-opts sh nm o out fl (ffi-ptr-add fl 4))))))
-           (db (if (fx= rc 0) (ffi-read-ptr out 0) rc)))
-      (tf/xfree out)
-      (tf/xfree fl)
-      (tf/xfree o)
-      (tf/xfree d)
-      db)))
+  (with-scratch ((out (tf/xalloc 8)) (fl (tf/xalloc 8)) (o (api/new-open-opts2 1 0 0 0)) (d (tf/xalloc-bytes defs)))
+    (api/open-defs2! o d (len defs))
+    (let ((rc (open-native sh nm (ffi-read-ptr c 8) (if (fx= (len defs) 0) 0 o) out fl)))
+      (if (fx= rc 0) (ffi-read-ptr out 0) rc))))
 
 ;; Creates nm with rows 1 and 2, the first one in a checkpoint and the second one, when wal is set, in the log.
 (def- first-release ((c int) (sh int) (nm str) (wal bool)) -> bool !ffi
-  (let* ((db (if (db-create c sh nm) (db-open c sh nm) 0)) (rp (tf/xalloc 65536)) (rl (tf/xalloc 8))
-         (ok (and (not (= db 0)) (fx= (db-write db 1 "one") 0) (or wal (fx= (db-write db 2 "two") 0)) (fx= (c-ro-ckpt db rp 65536 rl) 0)
-                  (or (not wal) (fx= (db-write db 2 "two") 0)) (fx= (c-ro-close db) 0))))
-    (tf/xfree rp) (tf/xfree rl)
-    ok))
+  (let ((db (if (db-create c sh nm) (db-open c sh nm) 0)))
+    (with-scratch ((rp (tf/xalloc 65536)) (rl (tf/xalloc 8)))
+      (and (not (= db 0)) (fx= (db-write db 1 "one") 0) (or wal (fx= (db-write db 2 "two") 0))
+           (fx= (api/c-db-ckpt db rp 65536 rl) 0) (or (not wal) (fx= (db-write db 2 "two") 0)) (fx= (api/c-db-close db) 0)))))
 
 ;; A list of open definitions that is well formed but needs more than the 12 MiB that a request may take: n lists of
 ;; 60,000 nulls.
@@ -402,14 +388,14 @@
 ;; True iff nm still opens, has row 1, takes a new row and closes.
 (def- healthy ((c int) (sh int) (nm str)) -> bool !ffi
   (let ((db (db-open c sh nm)))
-    (and (not (= db 0)) (let ((ok (and (let ((rp (tf/xalloc 65536)) (rl (tf/xalloc 8)))
-                                    (let ((got (h/op-get-pk-found db 1 rp 65536 rl)))
-                                      (tf/xfree rp) (tf/xfree rl) (and (car got) (cdr got)))) (db-use c db)))) (and (fx= (c-ro-close db) 0) ok)))))
+    (and (not (= db 0))
+         (let ((ok (and (with-scratch ((rp (tf/xalloc 65536)) (rl (tf/xalloc 8))) (found db 1 rp rl)) (db-use c db))))
+           (and (fx= (api/c-db-close db) 0) ok)))))
 
 ;; Runs an open of nm that must give status want and leave the database healthy. A handle is closed.
 (def- check-open ((chk int) (c int) (sh int) (nm str) (what str) (got int) (want i64)) -> bool (!io !ffi)
   (progn
-    (if (> got 0) (c-ro-close got) 0)
+    (if (> got 0) (api/c-db-close got) 0)
     (tf/chk-ok chk (= got want) (cat "open status: " what ": " (str got)))
     (tf/chk-ok chk (healthy c sh nm) (cat "open status: " what ": the database is healthy"))))
 
@@ -424,9 +410,9 @@
   (let* ((out (tf/xalloc 8)) (fl (tf/xalloc 8)) (d (ffi-ptr-add fl 4))
          (what (cat nm ": " (str slots) " manifest slots"))
          (keyed (c-ro-open-s sh nm 1 k out fl d)))
-    (if (fx= keyed 0) (c-ro-close (ffi-read-ptr out 0)) 0)
+    (if (fx= keyed 0) (api/c-db-close (ffi-read-ptr out 0)) 0)
     (tf/chk-ok chk (fx= keyed -17) (cat what " with keys: " (str keyed)))
-    (let* ((plain (c-ro-open sh nm 1 out fl d)) (db (if (fx= plain 0) (ffi-read-ptr out 0) 0)))
+    (let* ((plain (api/c-db-open sh nm 1 out fl d)) (db (if (fx= plain 0) (ffi-read-ptr out 0) 0)))
       (tf/chk-ok chk (fx= plain 0) (cat what " without keys: " (str plain)))
       (tf/xfree out) (tf/xfree fl)
       db)))
@@ -441,13 +427,13 @@
     (tf/chk-ok chk (and made (tf/file-exists-p slot0) (or (not (tf/file-exists-p slot1)) (tf/unlink-p slot1)))
                (cat nm ": one manifest slot before open"))
     (let* ((db (open-plain-after-keys chk sh nm k 1))
-           (checkpointed (and (> db 0) (fx= (db-write db 1 "one") 0) (fx= (c-ro-ckpt db rp 65536 rl) 0))))
-      (if (> db 0) (c-ro-close db) 0)
+           (checkpointed (and (> db 0) (fx= (db-write db 1 "one") 0) (fx= (api/c-db-ckpt db rp 65536 rl) 0))))
+      (if (> db 0) (api/c-db-close db) 0)
       (tf/chk-ok chk (and checkpointed (tf/file-exists-p slot0) (tf/file-exists-p slot1))
                  (cat nm ": checkpointed with two manifest slots")))
     (tf/xfree rp) (tf/xfree rl)
     (let ((db (open-plain-after-keys chk sh nm k 2)))
-      (tf/chk-ok chk (and (> db 0) (fx= (c-ro-close db) 0)) (cat nm ": plain database closes")))))
+      (tf/chk-ok chk (and (> db 0) (fx= (api/c-db-close db) 0)) (cat nm ": plain database closes")))))
 
 ;; Opens nm in a shell of its own that may use 6 MiB, or while the process can open no more files.
 (def- open-starved ((c int) (sh int) (nm str) (files bool)) -> int !ffi
@@ -458,25 +444,46 @@
       db)
     (let* ((cfg (ffi-read-ptr c 0)) (_a (ffi-write-u64 cfg 16 6291456)) (s2 (shell-new c 0)) (_b (ffi-write-u64 cfg 16 0))
            (db (open-to c s2 nm "")))
-      (c-ro-sh-del s2)
+      (api/c-sh-del s2)
       db)))
+
+;; Expand one (label expected-status open-expression) row in order and reject repeated labels.
+(def- status-rows (chk c sh nm rows seen)
+  (if (null rows) nil
+    (let ((r (car rows)))
+      (cond
+        ((not (and (pairp r) (stringp (car r)) (pairp (cdr r)) (fixnump (cadr r))
+                   (pairp (cddr r)) (pairp (car (cddr r))) (null (cdr (cddr r)))))
+         (error "open-cases: expected (label status open-expression)"))
+        ((has seen (car r)) (error (cat "open-cases: duplicate label: " (car r))))
+        (t (cons `(check-open ,chk ,c ,sh ,nm ,(car r) ,(car (cddr r)) ,(cadr r))
+                 (status-rows chk c sh nm (cdr rows) (put seen (car r) t))))))))
+
+;; A healthy reopen follows every attempted open, even when its status check fails.
+(defmacro open-cases (chk c sh nm &rest rows)
+  (if (and (symbolp chk) (symbolp c) (symbolp sh) (symbolp nm) (pairp rows))
+    (cons 'progn (status-rows chk c sh nm rows (map)))
+    (error "open-cases: expected context bindings and a nonempty table")))
 
 ;; Every failure of an open that says nothing about the files, in a shell of a kind.
 (def- check-statuses ((chk int) (c int) (kind i64) (root str)) -> bool (!io !fs-ro !ffi !try)
   (let* ((sh (shell-new c kind)) (nm (if (fx= kind 0) "st_worker" "st_direct")) (defs (h/build-open-defs-mv 1 1.0)) (k (ffi-read-ptr c 8))
-         (id (tf/xalloc-bytes "fedcba9876543210FEDCBA9876543210")) (k2 (tf/xalloc 64)) (search (fx>= (c-ro-prof sh) 2)))
+         (id (tf/xalloc-bytes "fedcba9876543210FEDCBA9876543210")) (k2 (tf/xalloc 64)) (search (fx>= (api/c-db-prof sh) 2)))
     (tf/chk-ok chk (first-release c sh nm t) "open status: the database")
     (if (= k 0)
-      (progn
-        (check-open chk c sh nm "bytes that are no value" (open-to c sh nm (tf/bytes-of (list 9 97 98 99))) -2)
-        (check-open chk c sh nm "a cut list" (open-to c sh nm (sub defs 0 (fx- (len defs) 3))) -2)
-        (check-open chk c sh nm "bytes after the list" (open-to c sh nm (cat defs (tf/bytes-of (list 0)))) -2)
-        (check-open chk c sh nm "definitions that need too much memory" (open-to c sh nm (huge-defs 30 (tf/mv-list! (strbuf-new 1900000) 30))) -11)) nil)
-    (check-open chk c sh nm "no memory for it in this process" (open-starved c sh nm nil) -11)
-    (check-open chk c sh nm "no file descriptor left" (open-starved c sh nm t) -7)
+      (open-cases chk c sh nm
+        ("bytes that are no value" -2 (open-to c sh nm (tf/bytes-of (list 9 97 98 99))))
+        ("a cut list" -2 (open-to c sh nm (sub defs 0 (fx- (len defs) 3))))
+        ("bytes after the list" -2 (open-to c sh nm (cat defs (tf/bytes-of (list 0)))))
+        ("definitions that need too much memory" -11
+         (open-to c sh nm (huge-defs 30 (tf/mv-list! (strbuf-new 1900000) 30)))))
+      nil)
+    (open-cases chk c sh nm
+      ("no memory for it in this process" -11 (open-starved c sh nm nil))
+      ("no file descriptor left" -7 (open-starved c sh nm t)))
     (tf/chk-ok chk (= (open-to c sh "st_none" "") -3) "open status: no such database")
     (let* ((db (db-open c sh nm)) (two (open-to c sh nm "")))
-      (tf/chk-ok chk (and (= two -5) (fx= (c-ro-close db) 0)) "open status: open already"))
+      (tf/chk-ok chk (and (= two -5) (fx= (api/c-db-close db) 0)) "open status: open already"))
     (ffi-write-ptr k2 0 (tf/xalloc-bytes "0123456789abcdef0123456789ABCDEF")) (ffi-write-u64 k2 8 32) (ffi-write-ptr k2 16 id) (ffi-write-u64 k2 24 32)
     (if (= k 0)
       (check-open chk c sh nm "keys for a database without a seal" (open-with-keys c sh nm k2) -17)
@@ -489,7 +496,7 @@
         (check-open chk c sh nm "the key of another database" (open-with-keys c sh nm k2) -19)))
     (tf/xfree id) (tf/xfree (ffi-read-ptr k2 0)) (tf/xfree k2)
     (if (and search (= k 0)) (check-index chk c sh (cat nm "_index")) t)
-    (tf/chk-ok chk (fx= (c-ro-sh-del sh) 0) "open status: the shell ends")))
+    (tf/chk-ok chk (fx= (api/c-sh-del sh) 0) "open status: the shell ends")))
 
 ;; Registers version ver of a search index on table 1 of db, and whether a search with it works. rp and rl get the reply.
 (def- register ((db int) (ver i64) (rp int) (rl int)) -> bool !ffi (fx>= (h/exec-register-search db ver 1.0 t 2 t rp 65536 rl) 0))
@@ -499,14 +506,14 @@
 ;; index again, and from then on open with the new one.
 (def- check-index ((chk int) (c int) (sh int) (nm str)) -> bool (!io !ffi)
   (let* ((made (db-create c sh nm)) (db (if made (db-open c sh nm) 0)) (rp (tf/xalloc 65536)) (rl (tf/xalloc 8)))
-    (tf/chk-ok chk (and (not (= db 0)) (register db 1 rp rl) (fx= (c-ro-ckpt db rp 65536 rl) 0) (fx= (db-write db 1 "one") 0) (fx= (c-ro-close db) 0))
+    (tf/chk-ok chk (and (not (= db 0)) (register db 1 rp rl) (fx= (api/c-db-ckpt db rp 65536 rl) 0) (fx= (db-write db 1 "one") 0) (fx= (api/c-db-close db) 0))
                "open status: a database with a search index")
     (check-open chk c sh nm "another version of the search definition" (open-to c sh nm (h/build-open-defs-mv 2 1.0)) -1)
     (let ((db (db-open c sh nm)))
-      (tf/chk-ok chk (and (not (= db 0)) (not (finds db rp rl)) (register db 2 rp rl) (finds db rp rl) (fx= (c-ro-ckpt db rp 65536 rl) 0) (fx= (c-ro-close db) 0))
+      (tf/chk-ok chk (and (not (= db 0)) (not (finds db rp rl)) (register db 2 rp rl) (finds db rp rl) (fx= (api/c-db-ckpt db rp 65536 rl) 0) (fx= (api/c-db-close db) 0))
                  "open status: the index is made again"))
     (let ((db (open-to c sh nm (h/build-open-defs-mv 2 1.0))))
-      (tf/chk-ok chk (and (> db 0) (fx= (c-ro-close db) 0)) "open status: the new search definition"))
+      (tf/chk-ok chk (and (> db 0) (fx= (api/c-db-close db) 0)) "open status: the new search definition"))
     (tf/xfree rp) (tf/xfree rl)
     t))
 
@@ -517,13 +524,11 @@
 ;; Creates nm with 150 long rows in a checkpoint and one more in the log. With a profile for it the table is synced, and the
 ;; checkpoint has two files above 1 MiB, which the host reads in pieces.
 (def- damage-db ((c int) (sh int) (nm str)) -> bool !ffi
-  (let* ((sync (if (fx>= (c-ro-prof sh) 1) 1 0)) (k (ffi-read-ptr c 8)) (rp (tf/xalloc 4194304)) (rl (tf/xalloc 8))
-         (req (h/build-create-2col-ext "notes" "body" sync 0 (fx= sync 1) (fx* sync 9000) 1 1 8388608 1 "saltsalt")) (rq (tf/xalloc-bytes req))
-         (rc (if (= k 0) (c-ro-create sh nm 1 8388608 rq (len req) rp 4194304 rl) (c-ro-create-s sh nm 1 8388608 k rq (len req) rp 4194304 rl)))
-         (db (if (fx= rc 0) (db-open c sh nm) 0))
-         (ok (and (not (= db 0)) (fill-rows db 1 151) (fx= (c-ro-ckpt db rp 65536 rl) 0) (fx= (db-write db 151 "last") 0) (fx= (c-ro-close db) 0))))
-    (tf/xfree rq) (tf/xfree rp) (tf/xfree rl)
-    ok))
+  (let* ((sync (if (fx>= (api/c-db-prof sh) 1) 1 0)) (k (ffi-read-ptr c 8)) (rp (tf/xalloc 4194304)) (rl (tf/xalloc 8))
+         (req (h/build-create-2col-ext "notes" "body" sync 0 (fx= sync 1) (fx* sync 9000) 1 1 8388608 1 "saltsalt"))
+         (rq (tf/xalloc-bytes req)) (db (if (create-table sh nm k rq (len req) rp rl) (db-open c sh nm) 0))
+         (ok (and (not (= db 0)) (fill-rows db 1 151) (fx= (api/c-db-ckpt db rp 65536 rl) 0) (fx= (db-write db 151 "last") 0) (fx= (api/c-db-close db) 0))))
+    (tf/xfree rq) (tf/xfree rp) (tf/xfree rl) ok))
 
 ;; The files of dir as (name . bytes), without the records of the store.
 (def- files-of ((dir str) (xs (list str))) -> (list (pair str str)) !fs-ro
@@ -549,9 +554,10 @@
 (def- told ((c int) (sh int) (nm str)) -> int !ffi
   (let ((db (open-to c sh nm (strbuf-to-str (tf/mv-list! (strbuf-new 8) 0)))))
     (if (< db 0) db
-      (let* ((rp (tf/xalloc 65536)) (rl (tf/xalloc 8)) (rc (c-ro-ckpt db rp 65536 rl)) (st (ffi-read-u32 rp 12)))
-        (c-ro-close db) (tf/xfree rp) (tf/xfree rl)
-        (cond ((not (fx= rc 0)) rc) ((= st 914) -6) (t st))))))
+      (with-scratch ((rp (tf/xalloc 65536)) (rl (tf/xalloc 8)))
+        (let* ((rc (api/c-db-ckpt db rp 65536 rl)) (st (ffi-read-u32 rp 12)))
+          (api/c-db-close db)
+          (cond ((not (fx= rc 0)) rc) ((= st 914) -6) (t st)))))))
 
 ;; Puts v in the place of the file f of all in dir, or removes it when it is to be "missing", and restores all after the app was told.
 (def- check-bad ((chk int) (c int) (sh int) (nm str) (dir str) (all (list (pair str str))) (f str) (what str) (v str)) -> bool (!io !fs-ro !ffi)
@@ -584,20 +590,17 @@
   (let* ((sh (shell-new c kind)) (nm (if (fx= kind 0) "dm_worker" "dm_direct")) (made (damage-db c sh nm))
          (dir (h/defopen-find-ed-dir (cat root "/AlienDB-Mobile-v1") nm)) (all (files-of dir (cdr (tf/read-dir-checked dir))))
          (slots (keep-files all t)) (rest (keep-files all nil)))
-    (tf/chk-ok chk (and made (fx= (len slots) 2) (fx>= (len rest) (if (fx>= (c-ro-prof sh) 1) 4 3))) "damage: the database")
+    (tf/chk-ok chk (and made (fx= (len slots) 2) (fx>= (len rest) (if (fx>= (api/c-db-prof sh) 1) 4 3))) "damage: the database")
     (damage-each chk c sh nm dir all rest (damages-of (car rest)))
     (tf/chk-ok chk (and (put-one dir "manifest.0" (flipped (cdr (car slots)) 40)) (put-one dir "manifest.1" (flipped (cdr (car slots)) 40)) (= (told c sh nm) -6))
                "damage: both manifests")
     (tf/chk-ok chk (and (restore dir all) (= (told c sh nm) 0)) "damage: the healthy copy opens")
-    (tf/chk-ok chk (fx= (c-ro-sh-del sh) 0) "damage: the shell ends")))
+    (tf/chk-ok chk (fx= (api/c-sh-del sh) 0) "damage: the shell ends")))
 ;; The manifests of fs, or the other files.
 (def- keep-files ((fs (list (pair str str))) (slots bool)) -> (list (pair str str))
   (cond ((null fs) nil)
         ((eq slots (equal (sub (car (car fs)) 0 4) "mani")) (cons (car fs) (keep-files (cdr fs) slots)))
         (t (keep-files (cdr fs) slots))))
-
-;; Keeps sh as the shell of the context.
-(def- shell-keep ((c int) (sh int)) -> int !ffi (ffi-write-ptr c 24 sh) sh)
 
 ;; Rounds i to n - 1 with threads that have used the library in the rounds before and are still alive.
 (def- thread-rounds ((b int) (c int) (i i64) (n i64)) -> bool !ffi
@@ -621,17 +624,17 @@
         (th/cell-put! cell 0 1)
         (tf/chk-ok chk (finish b 0 c0) "the busy shell read and wrote without a failure")))))
 
+;; Both jobs start before either is joined. Alternate which job goes first each round.
+(def- handoff-shell ((b int) (cs (list int)) (first i64)) -> bool !ffi
+  (let* ((second (fx- 1 first)) (one (ctx-at cs first)) (two (ctx-at cs second)) (jobs (vec 4 1)))
+    (start b first (at jobs first) one) (start b second (at jobs second) two)
+    (let* ((r1 (finish b first one)) (r2 (finish b second two))) (and r1 r2))))
+
 ;; Rounds i to n - 1: the only shell is destroyed on one thread while another one creates the next.
 (def- last-and-next ((b int) (cs (list int)) (i i64) (n i64)) -> bool !ffi
   (or (fx= i n)
-      (let* ((old (ctx-at cs 0)) (new (ctx-at cs 1)) (sh (shell-keep old (shell-new old 0))) (first (fxand i 1)))
-        (and (not (= sh 0)) (fx= (visit old sh "a") 0)
-             (progn
-               (start b first (if (fx= first 0) 4 1) (if (fx= first 0) old new))
-               (start b (fx- 1 first) (if (fx= first 0) 1 4) (if (fx= first 0) new old))
-               (let* ((r0 (finish b first (if (fx= first 0) old new)))
-                      (r1 (finish b (fx- 1 first) (if (fx= first 0) new old))))
-                 (and r0 r1)))
+      (let* ((old (ctx-at cs 0)) (sh (shell-keep old (shell-new old 0))))
+        (and (not (= sh 0)) (fx= (visit old sh "a") 0) (handoff-shell b cs (fxand i 1))
              (last-and-next b cs (fx+ i 1) n)))))
 
 ;; Forks a child which runs a whole life with context c, or with c 0 nothing, and leaves by exit; true iff it ends with
@@ -651,9 +654,9 @@
 ;; Children of a process with a shell use shells of their own, and the shell of the parent goes on. This runs before the
 ;; program has threads.
 (def- check-fork ((chk int) (c int)) -> bool (!io !ffi)
-  (let* ((sh (shell-new c 0)) (db (if (= sh 0) 0 (db-open c sh "b"))))
+  (let* ((sh (shell-new c 0)) (db (open-if-shell c sh "b")))
     (tf/chk-ok chk (and (not (= db 0)) (forks-ok c 3)) "a forked child creates a shell of its own")
-    (tf/chk-ok chk (and (db-use c db) (fx= (c-ro-close db) 0) (fx= (c-ro-sh-del sh) 0)) "the shell of the parent goes on")
+    (tf/chk-ok chk (and (db-use c db) (fx= (api/c-db-close db) 0) (fx= (api/c-sh-del sh) 0)) "the shell of the parent goes on")
     (tf/chk-ok chk (fork-ok c) "a child forked without a shell creates one")))
 
 ;; Children forked while two threads attach and detach leave by exit. The copy of the runtime lock in a child may be held.
@@ -669,7 +672,7 @@
   (if (fx= n 0)
     nil
     (let* ((c (ctx-new (cat dir "/t" (str n)) sealed)) (_dir (tf/mkdir-700 (cat dir "/t" (str n)))) (sh (shell-new c 0)))
-      (ffi-write-i64 c 32 (if (and (not (= sh 0)) (db-create c sh "a") (fx= (c-ro-sh-del sh) 0)) 0 1))
+      (ffi-write-i64 c 32 (if (and (not (= sh 0)) (db-create c sh "a") (fx= (api/c-sh-del sh) 0)) 0 1))
       (cons c (thread-ctxs dir sealed (fx- n 1))))))
 
 ;; Lets the endless jobs of cs run again and forgets their rounds.
@@ -684,30 +687,33 @@
 ;; Releases the contexts cs.
 (def- ctxs-free ((cs (list int))) -> i64 !ffi (if (null cs) 0 (progn (ctx-free (car cs)) (ctxs-free (cdr cs)))))
 
+;; Run an already prepared probe with 4 MiB of address space above the current mapping size.
+;; Restore RLIMIT_AS before returning its status and the result of all three limit operations.
+(def- with-low-as ((old int) (lim int) (probe (fn () i64 !ffi))) -> (pair bool i64) (!fs-ro !ffi)
+  (let* ((got (c-ro-getrlimit 9 old))
+         (_a (ffi-write-u64 lim 0 (* 1024 (+ 4096 (status-of "VmSize:")))))
+         (_b (ffi-write-u64 lim 8 (ffi-read-u64 old 8)))
+         (set (c-ro-setrlimit 9 lim))
+         (rc (funcall probe))
+         (back (c-ro-setrlimit 9 old)))
+    (cons (and (fx= got 0) (fx= set 0) (fx= back 0)) rc)))
+
 ;; A trap of the engine in a serve-loop shell: memory runs out inside a write. The next shells work.
 (def- check-trap ((chk int) (c int)) -> bool (!io !fs-ro !ffi)
   (let* ((sh (shell-new c 2))
-         (db (if (= sh 0) 0 (db-open c sh "b")))
+         (db (open-if-shell c sh "b"))
          (old (tf/xalloc 16))
          (lim (tf/xalloc 16))
          (qs (big-writes c (tf/xalloc 64) 0))
          (rp (tf/xalloc 65536))
          (rl (tf/xalloc 8))
-         (got (c-ro-getrlimit 9 old))
-         (_a (ffi-write-u64 lim 0 (* 1024 (+ 4096 (status-of "VmSize:")))))
-         (_b (ffi-write-u64 lim 8 (ffi-read-u64 old 8)))
-         (set (c-ro-setrlimit 9 lim))
-         (rc (if (= db 0) 0 (write-until-trap db qs 0 rp rl)))
-         (back (c-ro-setrlimit 9 old)))
-    (free-writes qs 0)
-    (tf/xfree old)
-    (tf/xfree lim)
-    (tf/xfree rp)
-    (tf/xfree rl)
-    (tf/chk-ok chk (and (fx= got 0) (fx= set 0) (fx= back 0)) "getrlimit and setrlimit")
+         (r (with-low-as old lim (lambda () (if (= db 0) 0 (write-until-trap db qs 0 rp rl)))))
+         (rc (cdr r)))
+    (free-writes qs 0) (tf/xfree old) (tf/xfree lim) (tf/xfree rp) (tf/xfree rl)
+    (tf/chk-ok chk (car r) "getrlimit and setrlimit")
     (tf/chk-ok chk (fx= rc -14) (cat "the engine trapped: " (str rc)))
     (tf/chk-ok chk (and (= (db-open c sh "a") 0) (= (db-open c sh "b") 0)) "the trapped shell opens nothing")
-    (tf/chk-ok chk (and (fx= (c-ro-close db) 0) (fx= (c-ro-sh-del sh) 0)) "the trapped shell ends")
+    (tf/chk-ok chk (and (fx= (api/c-db-close db) 0) (fx= (api/c-sh-del sh) 0)) "the trapped shell ends")
     (tf/chk-ok chk (fx= (lives c 2 0 3) 0) "serve-loop shells after a trap")
     (tf/chk-ok chk (fx= (lives c 0 0 3) 0) "shells after a trap")))
 
@@ -727,15 +733,12 @@
 
 ;; Sends the requests from entry i on until one fails; its status.
 (def- write-until-trap ((db int) (qs int) (i i64) (rp int) (rl int)) -> i64 !ffi
-  (let ((rc (c-ro-write db (ffi-read-ptr qs (fx* 16 i)) (ffi-read-i64 qs (fx+ 8 (fx* 16 i))) 0 rp 65536 rl)))
+  (let ((rc (api/c-db-write db (ffi-read-ptr qs (fx* 16 i)) (ffi-read-i64 qs (fx+ 8 (fx* 16 i))) 0 rp 65536 rl)))
     (if (or (not (fx= rc 0)) (fx= i 3)) rc (write-until-trap db qs (fx+ i 1) rp rl))))
 
 ;; How many thread keys this process can still create. The number of the next free key alone would hide a key above it.
 (def- free-keys () -> i64 !ffi
-  (let* ((p (tf/xalloc 4))
-         (n (keys-from p 0)))
-    (tf/xfree p)
-    n))
+  (with-scratch ((p (tf/xalloc 4))) (keys-from p 0)))
 
 ;; Creates keys until none is left, then deletes them; n plus their number.
 (def- keys-from ((p int) (n i64)) -> i64 !ffi
@@ -748,10 +751,10 @@
 
 ;; A new shell of the loaded library, made by its function nm, or 0.
 (def- lib-shell ((lib int) (c int) (nm str)) -> int !ffi
-  (let* ((out (tf/xalloc 8)) (rc (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (c-ro-dlsym lib nm) (ffi-read-ptr c 0) out))
-         (sh (if (fx= rc 0) (ffi-read-ptr out 0) 0)))
-    (tf/xfree out)
-    sh))
+  (with-scratch ((out (tf/xalloc 8)))
+    (if (fx= (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (c-ro-dlsym lib nm) (ffi-read-ptr c 0) out) 0)
+      (ffi-read-ptr out 0)
+      0)))
 
 ;; Database "a", opened in shell sh of the loaded library, or 0.
 (def- lib-open ((lib int) (c int) (sh int)) -> int !ffi
@@ -775,7 +778,7 @@
          (rc (if (= db 0) -1
                (call-c-fn (c-fn (c-ptr c-ptr u64 i32 c-ptr u64 c-ptr) -> i32) (c-ro-dlsym lib "adm_db_write_raw")
                           db rq (len req) 0 rp 65536 rl)))
-         (wrote (and (fx= rc 0) (tf/admr-ok-status rp (tf/read-size-bounded rl 65536))))
+         (wrote (and (fx= rc 0) (write-ok rp rl)))
          (closed (and (not (= db 0)) (fx= (lib-1 lib "adm_db_close" db) 0)))
          (ended (and (not (= sh 0)) (fx= (lib-1 lib "adm_shell_destroy" sh) 0)))
          (h (call-c-fn (c-fn () -> i64) (c-ro-dlsym lib "adm_open_r1"))) (test (c-ro-dlsym lib "adm_seal_self_test"))
@@ -801,9 +804,9 @@
 
 ;; Job 9: a call with this handle that runs out of memory, whose error stays pending.
 (def- lib-error ((c int)) -> bool !ffi
-  (let* ((lib (ffi-read-ptr c 48)) (n 4000000) (req (tf/xalloc n)))
-    (call-c-fn (c-fn (i64 c-ptr i64) -> i64) (c-ro-dlsym lib "adm_step_r1") (ffi-read-i64 c 72) req n)
-    (tf/xfree req)
+  (let ((lib (ffi-read-ptr c 48)) (n 4000000))
+    (with-scratch ((req (tf/xalloc n)))
+      (call-c-fn (c-fn (i64 c-ptr i64) -> i64) (c-ro-dlsym lib "adm_step_r1") (ffi-read-i64 c 72) req n))
     (not (= (call-c-fn (c-fn () -> c-ptr) (c-ro-dlsym lib "alien_last_error")) 0))))
 
 ;; Job 10: the end of both shells and of the database, on this thread.
@@ -818,12 +821,11 @@
 (def- check-pending ((chk int) (b int) (c int) (so str)) -> int (!io !fs-ro !ffi)
   (let* ((lib (c-ro-dlopen so 2)) (old (tf/xalloc 16)) (lim (tf/xalloc 16)))
     (ffi-write-ptr c 48 lib)
-    (let* ((began (and (not (= lib 0)) (on-thread b 0 8 c))) (got (c-ro-getrlimit 9 old))
-           (_a (ffi-write-u64 lim 0 (* 1024 (+ 4096 (status-of "VmSize:"))))) (_b (ffi-write-u64 lim 8 (ffi-read-u64 old 8)))
-           (set (c-ro-setrlimit 9 lim)) (failed (and began (on-thread b 0 9 c))) (back (c-ro-setrlimit 9 old)))
+    (let* ((began (and (not (= lib 0)) (on-thread b 0 8 c)))
+           (r (with-low-as old lim (lambda () (if (and began (on-thread b 0 9 c)) 0 1)))))
       (tf/xfree old) (tf/xfree lim)
-      (tf/chk-ok chk (and (fx= got 0) (fx= set 0) (fx= back 0)) "getrlimit and setrlimit")
-      (tf/chk-ok chk failed "a thread has a pending engine error")
+      (tf/chk-ok chk (car r) "getrlimit and setrlimit")
+      (tf/chk-ok chk (fx= (cdr r) 0) "a thread has a pending engine error")
       (ffi-write-ptr c 56 (if began (lib-shell lib c "adm_shell_create") 0))
       (tf/chk-ok chk (and began (not (= (ffi-read-ptr c 56) 0)) (on-thread b 0 10 c)) "that thread ends a shell of this one")
       lib)))
@@ -845,8 +847,8 @@
   (let* ((av (sys-argv)) (level (nth 1 av)) (kind (nth 2 av)) (mem (equal (nth 3 av) "mem")) (so (nth 4 av))
          (chk (tf/chk-new)) (dir (tf/mktemp-dir "adm_reopen_")) (c (ctx-new dir (equal kind "seal")))
          (live (live-threads)) (all (status-of "Threads:")) (sh (shell-new c 0)))
-    (tf/chk-ok chk (and (not (= sh 0)) (equal (str (c-ro-prof sh)) level)) "the first shell has the profile of this build")
-    (tf/chk-ok chk (and (db-create c sh "a") (db-create c sh "b") (fx= (c-ro-sh-del sh) 0))
+    (tf/chk-ok chk (and (not (= sh 0)) (equal (str (api/c-db-prof sh)) level)) "the first shell has the profile of this build")
+    (tf/chk-ok chk (and (db-create c sh "a") (db-create c sh "b") (fx= (api/c-sh-del sh) 0))
                "the first shell creates two databases")
     (if mem (check-fork chk c) t)
     (check-stat-live chk dir)
