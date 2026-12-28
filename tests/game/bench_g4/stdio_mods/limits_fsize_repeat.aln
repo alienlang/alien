@@ -1,0 +1,29 @@
+;;; tests/game/bench_g4/stdio_mods/limits_fsize_repeat.aln -- Indented rows and texts with more than one row.
+
+(module bench_g4.stdio_mods.limits_fsize_repeat
+  (export repeated-rows-ok)
+  (import bench_g4.support :only (chk))
+  (import bench_g4.stdio_mods.limits_fsize_parse :only (fsize-err-p))
+
+  ;; Texts where a second, indented or cut row makes the limit ambiguous.
+  (def repeated-rows-ok () -> bool !io
+    (and (chk (fsize-err-p (cat "Max file size             100                  100                  bytes\n"
+                                "Max file size             200                  200                  bytes\n"))
+              "parse-fsize-limit rejects duplicate rows")
+         (chk (fsize-err-p (cat "Max file size             100                  100                  bytes\n"
+                                " Max file size            200                  200                  bytes\n"))
+              "parse-fsize-limit rejects space-indented duplicate row after valid row")
+         (chk (fsize-err-p (cat "\tMax file size            200                  200                  bytes\n"
+                                "Max file size             100                  100                  bytes\n"))
+              "parse-fsize-limit rejects tab-indented duplicate row before valid row")
+         (chk (fsize-err-p (cat "Max file size             100                  100                  bytes\n"
+                                "  Max file size            200                  200                  bytes"))
+              "parse-fsize-limit rejects unterminated indented duplicate row")
+         (chk (fsize-err-p " Max file size            100                  100                  bytes\n")
+              "parse-fsize-limit rejects standalone indented row")
+         (chk (fsize-err-p (cat "Max file size\n"
+                                "Max file size             100                  100                  bytes\n"))
+              "parse-fsize-limit rejects malformed row before valid row")
+         (chk (fsize-err-p (cat "Max file size             100                  100                  bytes\n"
+                                "Max file size             unlimited "))
+              "parse-fsize-limit rejects truncated duplicate after valid row"))))

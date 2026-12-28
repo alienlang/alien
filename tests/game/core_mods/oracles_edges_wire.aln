@@ -1,0 +1,30 @@
+;;; tests/game/core_mods/oracles_edges_wire.aln -- Snapshot bodies and raw parameter contracts.
+
+(module core_mods.oracles_edges_wire
+  (import game.core :as gcore)
+  (export bodies-ok? ramp-bytes slot-valid?)
+
+  ;; Append the bytes i*37 mod 256 for i in [i, n).
+  (def ramp-bytes ((sb !strbuf) (i i64) (n i64)) -> str
+    (if (fx>= i n) (strbuf-to-str sb) (ramp-bytes (strbuf-push-byte! sb (fxand (fx* i 37) 255)) (fx+ i 1) n)))
+
+  ;; Snapshot bodies of every multiple-of-8 length below n come back byte for byte, and one changed byte is seen.
+  (def bodies-ok? ((hash str) (n i64)) -> bool
+    (if (fx<= n 0)
+      t
+      (let* ((body (ramp-bytes (strbuf-new n) 0 n))
+             (snap (gcore/ag-encode-agst hash 1 2 3 0 0 0 16667 9 "" body)))
+        (and (equal (gcore/ag-agst-body snap) body)
+             (gcore/ag-bytes-eq? (gcore/ag-agst-body snap) body)
+             (not (gcore/ag-bytes-eq? body (cat (sub body 0 (fx- n 1)) (if (fx= (byte body (fx- n 1)) 0) "1" "\0"))))
+             (bodies-ok? hash (fx- n 8))))))
+
+  ;; A 64-slot contract holding lo, hi, dv in slot 63 and 0.0 elsewhere, written without the encoder's normalization.
+  (def- raw-contract ((sb !strbuf) (i i64) (lo f64) (hi f64) (dv f64)) -> str
+    (if (fx>= i 63)
+      (strbuf-to-str (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! sb lo) hi) dv))
+      (raw-contract (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! sb 0.0) 0.0) 0.0) (fx+ i 1) lo hi dv)))
+
+  (def slot-valid? ((lo f64) (hi f64) (dv f64)) -> bool
+    (let ((head (sub (gcore/ag-param-contract-encode (f64-vec-make 64 0.0) (f64-vec-make 64 0.0) (f64-vec-make 64 0.0)) 0 8)))
+      (gcore/ag-param-contract-valid? (raw-contract (strbuf-push-str! (strbuf-new 1544) head) 0 lo hi dv)))))

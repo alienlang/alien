@@ -1,0 +1,39 @@
+;;; tests/game/jni_lifecycle_mods/renderer_faults_heap.aln -- Failed draw and sound buffer allocations on the tagged heap.
+
+(module jni_lifecycle_mods.renderer_faults_heap
+  (import android_mock_env :only (wd wd! arr-len))
+  (import jni_lifecycle_mods.assertions :only (chk))
+  (import jni_lifecycle_mods.renderer_faults_recorder :only (clear-counts nothing-drawn? recorded-draw))
+  (export verify-heap-failures)
+
+  (extern-c c-state "jni_test_state" () -> c-ptr)
+  (extern-c jni-sfx "Java_org_alienlang_games_AlienGameBridge_nativeSynthSfxPcm"
+            ((env c-ptr) (cls c-ptr) (id i32) (sr i32) (pcm c-ptr)) -> void)
+
+  ;; A failed draw buffer takes no copy and draws nothing, and a failed sound buffer leaves the Java array
+  ;; alone. Only the tagged-heap programs serve the heap, so the caller requires the pass line from them and
+  ;; the plain and sanitizer runs simply do not print it.
+  (def verify-heap-failures ((env int) (glh int) (arr int) (pcm int) (pcm-raw int) (rec int)) -> i64 (!io !ffi)
+    (let ((st (c-state)))
+      (if (fx= (wd st 112) 0)
+        0
+        (let* ((gets (wd env 288))
+               (faults (wd env 24))
+               (_ (clear-counts glh))
+               (_ (wd! st 120 (arr-len arr)))
+               (_ (recorded-draw env glh arr rec))
+               (draw (chk (and (fx= (wd st 120) 0) (fx= (wd env 288) gets) (fx= (wd env 24) faults)
+                               (nothing-drawn? glh rec))
+                          "a failed draw buffer allocation takes no copy"))
+               (puts (wd env 328))
+               (_ (ffi-write-u16 pcm-raw 0 23130))
+               (_ (ffi-write-u16 pcm-raw 1022 23130))
+               (_ (wd! st 128 (fx* (arr-len pcm) 2)))
+               (_ (jni-sfx env (ffi-null-ptr) 7 44100 pcm))
+               (sfx (chk (and (fx= (wd st 128) 0) (fx= (wd env 328) puts) (fx= (wd env 16) 0)
+                              (fx= (ffi-read-u16 pcm-raw 0) 23130) (fx= (ffi-read-u16 pcm-raw 1022) 23130))
+                         "a failed sound buffer allocation leaves the Java array alone")))
+          (if (fx= (fx+ draw sfx) 0)
+            (print "[PASS] test_android_jni_lifecycle heap failures: draw and sound buffers")
+            nil)
+          (fx+ draw sfx))))))

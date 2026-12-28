@@ -1,0 +1,42 @@
+;;; tests/game/bench_g4/stdio_mods/limits_fsize_accept.aln -- Limits that parse-fsize-limit must read.
+
+(module bench_g4.stdio_mods.limits_fsize_accept
+  (export accepted-rows-ok)
+  (import bench_g4.support :only (chk))
+  (import bench_g4.stdio_mods.limits_fsize_parse :only (fsize-ok-p))
+
+  ;; Rows with a valid soft and hard limit, up to one below the unsigned 64-bit maximum.
+  (def accepted-rows-ok () -> bool !io
+    (and (chk (fsize-ok-p "Max file size             unlimited            unlimited            bytes\n" -1)
+              "parse-fsize-limit unlimited")
+         (chk (fsize-ok-p "Max file size             unlimited            unlimited            bytes     \n" -1)
+              "parse-fsize-limit trailing hspace")
+         (chk (fsize-ok-p "Max file size\t100\tunlimited\tbytes\t \n" 100)
+              "parse-fsize-limit tabs and hspace")
+         (chk (fsize-ok-p "Limit\nMax file size             0                    0                    bytes\n" 0)
+              "parse-fsize-limit 0")
+         (chk (fsize-ok-p "Max file size             4096                 18446744073709551614 bytes\n" 4096)
+              "parse-fsize-limit 4096 with u64_max-1 hard")
+         (chk (fsize-ok-p "Max file size             0004096              4096                 bytes\n" 4096)
+              "parse-fsize-limit leading zeros equal soft and hard")
+         (chk (fsize-ok-p "Max file size             9223372036854775807  unlimited            bytes\n"
+                          9223372036854775807)
+              "parse-fsize-limit INT64_MAX")
+         (chk (fsize-ok-p "Max file size             9223372036854775807  18446744073709551614 bytes\n"
+                          9223372036854775807)
+              "parse-fsize-limit finite hard > INT64_MAX")
+         (chk (fsize-ok-p "Max file size             9223372036854775808  unlimited            bytes\n"
+                          9223372036854775808)
+              "parse-fsize-limit soft INT64_MAX+1 with unlimited hard")
+         (chk (fsize-ok-p "Max file size             9223372036854775808  18446744073709551614 bytes\n"
+                          9223372036854775808)
+              "parse-fsize-limit soft INT64_MAX+1 with u64_max-1 hard")
+         (chk (fsize-ok-p "Max file size             18446744073709551613 18446744073709551614 bytes\n"
+                          18446744073709551613)
+              "parse-fsize-limit equal-length soft < hard")
+         (chk (fsize-ok-p "Max file size             18446744073709551614 18446744073709551614 bytes\n"
+                          18446744073709551614)
+              "parse-fsize-limit soft == hard == u64_max-1")
+         (chk (fsize-ok-p "Max file size             18446744073709551614 unlimited            bytes\n"
+                          18446744073709551614)
+              "parse-fsize-limit soft u64_max-1 with unlimited hard"))))

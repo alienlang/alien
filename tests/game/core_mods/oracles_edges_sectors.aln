@@ -1,0 +1,24 @@
+;;; tests/game/core_mods/oracles_edges_sectors.aln -- Sector tiles and RNG streams from wrapped seeds.
+
+(module core_mods.oracles_edges_sectors
+  (import game.core :as gcore)
+  (import game.procgen :as gproc)
+  (export same-sector? sector-streams-ok?)
+
+  ;; Both sectors have the same tiles and the same final RNG state.
+  (def same-sector? ((s1 i64) (n1 i64) (s2 i64) (n2 i64)) -> bool
+    (mv-let (a ra) (gproc/procgen-sector s1 n1)
+      (mv-let (b rb) (gproc/procgen-sector s2 n2)
+        (and (equal a b) (fx= ra rb)))))
+
+  ;; RNG state after n draws.
+  (def- rng-after ((s i64) (n i64)) -> i64
+    (if (fx<= n 0) s (rng-after (gcore/ag-rng-next s) (fx- n 1))))
+
+  ;; Sectors 0..n each take 91 public RNG draws (7 columns x 13 rows) from seed xor sector * 2654435761 mod 2^32.
+  (def sector-streams-ok? ((seed i64) (n i64)) -> bool
+    (if (fx< n 0)
+      t
+      (mv-let (_v end) (gproc/procgen-sector seed n)
+        (and (fx= end (rng-after (fxxor seed (fxand (fx* n 2654435761) 4294967295)) 91))
+             (sector-streams-ok? seed (fx- n 1)))))))

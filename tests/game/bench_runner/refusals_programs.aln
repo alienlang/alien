@@ -1,0 +1,41 @@
+;;; tests/game/bench_runner/refusals_programs.aln -- Tools, compilers and launchers that cannot run, for test_games_bench_runner.aln.
+
+(module bench_runner.refusals_programs
+  (import sh :as sh)
+  (import bench_runner.support :only (chk Ctx expect-fail))
+  (import bench_runner.checkout :only (run-elf run-logged))
+  (export check-blocked-tools program-impostors programs-refused)
+
+  ;; Tools on PATH that exist but cannot run. Only an absent Go or Bun may be skipped.
+  (def check-blocked-tools ((ctx Ctx) (root str)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((go (cat root "/bin/go"))
+           (hidden (cat root "/hidden-go"))
+           (plain (progn (sh/chmod 420 go) (run-elf ctx root root nil nil)))
+           (dangling (progn (sys-rename go hidden) (sh/exec-cmd (list "ln" "-s" "/nonexistent" go) "")
+                            (run-elf ctx root root nil nil)))
+           (_go (progn (sys-unlink go) (sys-rename hidden go) (sh/chmod 493 go)))
+           (bun (progn (sh/chmod 420 (cat root "/bin/bun")) (run-elf ctx root root nil nil))))
+      (sh/chmod 493 (cat root "/bin/bun"))
+      (and (expect-fail "go without execute permission" plain 1 (cat "go in PATH cannot be executed (EACCES): " go))
+           (expect-fail "go is a dangling link" dangling 1 (cat "go in PATH cannot be executed (EACCES): " go))
+           (expect-fail "bun without execute permission" bun 1 "bun in PATH cannot be executed (EACCES): "))))
+
+  ;; Refuse a compiler or launcher that is no executable file, before any command.
+  (def programs-refused ((ctx Ctx) (root str) (names (list str)) (kinds (list str))) -> bool (!io !fs !fs-ro !exec)
+    (cond
+      ((null names) t)
+      ((null kinds) (programs-refused ctx root (cdr names) (program-impostors)))
+      (t
+       (let* ((path (sh/path-join root (car names))) (saved (cat root "/saved")) (_away (sys-rename path saved))
+              (made (sh/exec-cmd (list "/bin/sh" "-c" (car kinds) "_" path) ""))
+              (r (run-logged ctx root))
+              (_back (sh/exec-cmd (list "/bin/sh" "-c" "rm -rf -- \"$1\"; mv -- \"$2\" \"$1\"" "_" path saved) "")))
+         (and (chk (fx= (at made 0) 0) (cat (car kinds) ": " (at made 2)))
+              (expect-fail (cat (car names) " after " (car kinds)) r 1
+                           "no executable build/alien and build/alien-run in ")
+              (chk (equal (read-file (cat root "/log")) "") (cat (car names) " after " (car kinds) ": commands ran"))
+              (programs-refused ctx root names (cdr kinds)))))))
+
+  ;; Commands that put something at $1 that cannot run: a FIFO, a loop of links or a directory.
+  (def program-impostors () -> (list str)
+    (list "mkfifo -m 755 \"$1\"" "ln -s \"$1\" \"$1\"" "mkdir \"$1\"")))

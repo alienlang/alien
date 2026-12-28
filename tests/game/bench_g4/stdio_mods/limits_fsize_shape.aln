@@ -1,0 +1,33 @@
+;;; tests/game/bench_g4/stdio_mods/limits_fsize_shape.aln -- Single rows with missing, extra or wrong fields.
+
+(module bench_g4.stdio_mods.limits_fsize_shape
+  (export misshapen-rows-ok)
+  (import bench_g4.support :only (chk))
+  (import bench_g4.stdio_mods.limits_fsize_parse :only (fsize-err-p))
+
+  ;; Rows with a missing separator, line end, column or unit, or with text that does not belong there.
+  (def misshapen-rows-ok () -> bool !io
+    (and (chk (fsize-err-p "Max file size4096 4096 bytes\n")
+              "parse-fsize-limit rejects missing separator after Max file size")
+         (chk (fsize-err-p "Max file size             unlimited ")
+              "parse-fsize-limit rejects truncated unlimited without newline")
+         (chk (fsize-err-p "Max file size             unlimited            unlimited            bytes")
+              "parse-fsize-limit rejects complete row without newline")
+         (chk (fsize-err-p "Max file size             100")
+              "parse-fsize-limit rejects single-column row without newline")
+         (chk (fsize-err-p "Max file size             100\n")
+              "parse-fsize-limit rejects single-column numeric row")
+         (chk (fsize-err-p "Max file size unlimited\n")
+              "parse-fsize-limit rejects single-column unlimited row")
+         (chk (fsize-err-p "Max file size             100                  100\n")
+              "parse-fsize-limit rejects missing units column")
+         (chk (fsize-err-p "Max file size             100                  garbage              bytes\n")
+              "parse-fsize-limit rejects garbage hard limit")
+         (chk (fsize-err-p "Max file size             100                  -1                   bytes\n")
+              "parse-fsize-limit rejects negative hard limit")
+         (chk (fsize-err-p "Max file size             100                  100                  blocks\n")
+              "parse-fsize-limit rejects non-bytes units")
+         (chk (fsize-err-p "Max file size             100                  100                  bytes extra\n")
+              "parse-fsize-limit rejects trailing token after bytes")
+         (chk (fsize-err-p "Max file size             100                  100                  bytes\r\n")
+              "parse-fsize-limit rejects CR before LF"))))

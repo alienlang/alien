@@ -1,0 +1,34 @@
+;;; tests/game/bench_runner/refusals_controls.aln -- A weakened validator must stop the benchmark, for test_games_bench_runner.aln.
+
+(module bench_runner.refusals_controls
+  (import sh :as sh)
+  (import bench_runner.support :only (chk Ctx ctx-dir expect-fail pass src swap))
+  (import bench_runner.checkout :only (run-program))
+  (export check-controls-first)
+
+  ;; Copy the modules of the benchmark into dir.
+  (def- copy-modules ((ctx Ctx) (dir str) (names (list str))) -> bool !fs
+    (if (null names)
+      t
+      (progn (write-file (sh/path-join dir (car names)) (read-file (src ctx (cat "bench/games/" (car names)))))
+             (copy-modules ctx dir (cdr names)))))
+
+  ;; A benchmark whose validator accepts any fraction must fail its own controls and never start a command.
+  (def check-controls-first ((ctx Ctx) (root str)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((dir (sh/path-join (ctx-dir ctx) "lax"))
+           (elf (sh/path-join dir "lax"))
+           (checks (sh/path-join dir "games_bench_checks.aln"))
+           (want "[FAIL] run_all_benchmarks: expected a validation error for: G4B fraction above 1"))
+      (sh/mkdir-p dir)
+      (copy-modules ctx dir (list "games_bench_json.aln" "games_bench_checks.aln" "games_bench_report.aln"
+                                  "games_bench_selftest.aln" "games_bench_host.aln" "run_all_benchmarks.aln"))
+      (write-file checks (swap (read-file checks) "(and (js/le 0.0 x) (js/le x 1.0))" "(js/le 0.0 x)"))
+      (write-file (cat root "/log") "")
+      (let ((built (sh/exec-timeout 300 nil
+                     (list (src ctx "build/alien") "--lib-dir" (src ctx "lib") "--file"
+                           (sh/path-join dir "run_all_benchmarks.aln") "--out-elf" elf) "")))
+        (and (chk (fx= (at built 0) 0) (cat "lax benchmark: " (at built 1) (at built 2)))
+             (expect-fail "lax --self-test" (run-program elf root root nil (list "--self-test")) 1 want)
+             (expect-fail "lax benchmark" (run-program elf root root nil nil) 1 want)
+             (chk (equal (read-file (cat root "/log")) "") "a command started before the validator controls")
+             (pass "a weakened validator stops the benchmark before its first command"))))))
