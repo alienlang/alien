@@ -1,0 +1,71 @@
+;;; Exact shard and slice arguments, ordered coverage, and stable weighted packing.
+(import shard_plan :as sp)
+(import cu_show :as w)
+
+;; Return the resolved index/count and every untouched positional or option word.
+(def- slice ((args (list str)) (env str)) -> str
+  (let ((r (sp/parse-slice args env)))
+    (if (null r) "refused"
+      (cat (str (car (car r))) "/" (str (cdr (car r))) "|" (string-join (cdr r) ",")))))
+
+;; Return the parsed shard for the fixed plan, or its refusal.
+(def- wired ((text str)) -> str
+  (let ((r (sp/parse-shard (list "--shard" text) 3)))
+    (if (null r) "refused" (cat (str (car r)) "/" (str (cdr r))))))
+
+;; Render the ordered name and shard pairs without relying on printer syntax.
+(def- assignments ((items (list (pair str i64)))) -> (list str)
+  (if (null items) nil
+    (cons (cat (car (car items)) "=" (str (cdr (car items)))) (assignments (cdr items)))))
+
+;; Render final loads in shard order.
+(def- load-texts ((xs (list i64))) -> (list str)
+  (if (null xs) nil (cons (str (car xs)) (load-texts (cdr xs)))))
+
+;; Print actual heap assignment in input order, paired with final loads in shard order.
+(def- packed ((plan (list (pair str i64))) (loads (list i64))) -> str
+  (let ((r (sp/pack plan loads)))
+    (cat (string-join (assignments (car r)) ",") "|" (string-join (load-texts (cdr r)) ","))))
+
+;; Each bad argument changes one field or repeats one otherwise valid flag.
+(def- check-args () -> nil !io
+  (progn
+    (w/check "slice-default" (slice (list "--fast" "leaf") "") "0/1|--fast,leaf")
+    (w/check "slice-flags-precedence" (slice (list "left" "--shards" "9" "--fast" "--shard" "6" "right") "2/3") "6/9|left,--fast,right")
+    (w/check "slice-denominator-999" (slice nil "2/999") "2/999|")
+    (w/check "slice-denominator-1000" (slice nil "2/1000") "refused")
+    (w/check "slice-last-index" (slice nil "5/6") "5/6|")
+    (w/check "slice-index-at-count" (slice nil "6/6") "refused")
+    (w/check "slice-leading-zero" (slice nil "02/9") "refused")
+    (w/check "slice-repeated-shard" (slice (list "--shard" "2" "--shards" "9" "--shard" "2") "") "refused")
+    (w/check "wired-last-index" (wired "2/3") "2/3")
+    (w/check "wired-wrong-denominator" (wired "2/4") "refused")))
+
+;; Both plans cover the same names once and in order; only the bundle changes.
+(def- check-coverage () -> nil !io
+  (let ((p (list (cons "setup" 1) (cons "leaf" 0) (cons "check" 1)))
+        (split (list (cons "setup" 1) (cons "leaf" 0) (cons "check" 0)))
+        (names (list "setup" "leaf" "check"))
+        (bundles (list (list "setup" "check"))))
+    (progn
+      (w/check "plan-valid" (w/bit (sp/plan-ok-p p 2 names bundles)) "1")
+      (w/check "plan-split-bundle" (w/bit (sp/plan-ok-p split 2 names bundles)) "0")
+      (w/check "plan-wrong-order"
+        (w/bit (sp/plan-ok-p (list (cons "leaf" 0) (cons "setup" 1) (cons "check" 1)) 2 names bundles)) "0")
+      (w/check "plan-duplicate-item"
+        (w/bit (sp/plan-ok-p (append p (list (cons "setup" 1))) 2 (append names (list "setup")) bundles)) "0")
+      (w/check "plan-empty-shard" (w/bit (sp/plan-ok-p p 3 names bundles)) "0")
+      (w/check "plan-unknown-bundle-item" (w/bit (sp/plan-ok-p p 2 names (list (list "unknown")))) "0")
+      (w/check "planned-items" (string-join (sp/shard-items p 1 2) ",") "setup,check")
+      (w/check "slice-items-remainder" (string-join (sp/slice-items (list "a" "b" "c" "d" "e" "f" "g" "h") 1 3) ",") "b,e,h")
+      (w/check "slice-items-last-index" (string-join (sp/slice-items (list "a" "b" "c" "d" "e" "f" "g" "h") 2 3) ",") "c,f"))))
+
+;; Nonzero initial loads and multiple ties exercise heap order and reinsertion.
+(def- check-pack () -> nil !io
+  (w/check "pack-stable-ties"
+    (packed (list (cons "a" 8) (cons "b" 6) (cons "c" 4) (cons "d" 4) (cons "e" 3) (cons "f" 0) (cons "g" 0)) (list 4 0 0))
+    "a=1,b=2,c=0,d=2,e=0,f=1,g=1|11,8,10"))
+
+;; Run all checks without clocks, argument or environment reads, or file access.
+(def xa-cli-main () -> i64 !io
+  (progn (check-args) (check-coverage) (check-pack) (print "complete") 0))

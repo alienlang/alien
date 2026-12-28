@@ -1,0 +1,12 @@
+;;; Shared transcript format for the three deterministic probes.
+(module cu_show
+  (export check bit)
+
+  ;; Render the actual boolean, including a refusal, as an unambiguous bit.
+  (def bit ((value bool)) -> str (if value "1" "0"))
+
+  ;; Emit the computed value before checking it. Only a passing probe prints complete.
+  (def check ((name str) (got str) (want str)) -> nil !io
+    (progn
+      (print (cat name ": " got))
+      (if (equal got want) nil (error (cat "assertion " name ": wanted " want))))))
