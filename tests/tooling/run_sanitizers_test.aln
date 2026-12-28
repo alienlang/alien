@@ -701,7 +701,7 @@
 ;; Valgrind Memcheck of the migrated native Alien harnesses on valid and malformed inputs: rt_format_harness and
 ;; rt_tok_harness (UBSan-trap binaries built above), plus rt_kernels_harness and rt_msl_cpu_emu built -O1 -g by their
 ;; owning suites' --valgrind tier in fresh per-invocation directories.
-(def- valgrind-migrated-checks ((wd str) (trap (? Tier)) (vg (? str))) -> (list Check)
+(def- valgrind-migrated-checks ((wd str) (trap (? Tier)) (vg (? str))) -> (list Check) (!io !exec)
   (if (null vg)
     nil
     (append
@@ -730,7 +730,7 @@
                              (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_metal_emu.aln" "--valgrind"
                                  vg
                                    (cat wd "/vg-msl"))
-                             nil nil 1200)
+                             (list (cons "SANITIZER_JOBS" (str (san-jobs (cdr (sys-argv)))))) nil 1200)
                         "[PASS] valgrind msl_cpu_emu: smoke run and malformed-argument rejection memcheck-clean")))))
 
 ;; Valgrind leak + memcheck of one Stage-0 evaluation with the trapping-UBSan binary (ASan binaries cannot run under

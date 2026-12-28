@@ -2,7 +2,8 @@
 ;;; tests/ml_mobile/test_metal_emu.aln -- Wave 4 Track 4A MSL freshness, footprint/hash/fma audit,
 ;;; and Pure-Alien + thin C++17 MSL CPU emulator conformance suite (docs/ALIEN-ML-MOBILE-DESIGN.md,
 ;;; Sections 6.3, 7.11, 8.4 and 10.2).
-;;; Usage: test_metal_emu.aln [--fast|--full] SCRATCH_DIR
+;;; Usage: test_metal_emu.aln [--fast|--full|--smoke] SCRATCH_DIR
+;;;        test_metal_emu.aln --valgrind VG SCRATCH_DIR [--jobs N]
 
 (import msl_instrument :as inst)
 (import sh :as sh)
@@ -468,9 +469,122 @@
                 (print (cat "[PASS] " (cat label (cat ": " (s/trim (at r 1)))))) (cons 0 0))
                (t (print-err (cat "[FAIL] " (cat label (cat " run: " (cat (at r 1) (at r 2)))))) (cons 1 0)))))))))
 
-;; Valgrind Memcheck of the native Pure-Alien rt_msl_cpu_emu binary (-O1 -g, no sanitizer runtime): the valid
-;; --smoke run must pass memcheck-clean and a malformed argument must be rejected (exit 2, usage) memcheck-clean.
-(def- run-valgrind-emu ((vg str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+;; Limit default pthread stacks to 256 KiB. Memcheck updates shadow memory when glibc
+;; changes stack protection, and a threadgroup can have up to 256 lanes.
+(def- memcheck-msl-argv ((vg str) (bin str) (args (list str))) -> (list str)
+  (append (list "/bin/sh" "-c" "ulimit -S -s 256 && exec \"$@\"" "msl-memcheck"
+                vg "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99" bin)
+          args))
+
+;; Build one job per independent suite, in the supplied order.
+(def- memcheck-msl-specs ((vg str) (bin str) (names (list str)) (secs i64)) -> (list any)
+  (if (null names) nil
+    (cons (vec (car names) (memcheck-msl-argv vg bin (list "--smoke" (car names))) nil nil secs)
+          (memcheck-msl-specs vg bin (cdr names) secs))))
+
+;; True when host x86-64 CPU supports hardware FMA (for -mfma on the hardware MXCSR build).
+(def- host-has-fma-p () -> bool (!fs-ro !exec)
+  (let ((m (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+    (and (equal m "x86_64") (sh/file-p "/proc/cpuinfo") (s/contains (read-file "/proc/cpuinfo") " fma"))))
+
+;; Match the hardware floating-point flags for both the smoke test and its mutant.
+(def- mxcsr-flags () -> (list str) (!fs-ro !exec)
+  (append (list "-O2" "-frounding-math") (if (host-has-fma-p) (list "-mfma") nil)))
+
+;; Build the mutant that skips a head RMSNorm barrier on lane 7.
+;; Keep the original barrier to publish the shared result before the divergent barrier.
+(def- build-mxcsr-mutant ((cxx str) (cc str) (aln-o str) (kpath str) (dir str)) -> (vec any) (!io !fs !fs-ro !exec)
+  (let* ((shader (read-file kpath))
+         (site "TB;if(ab[0])R;V m=u[0];FR(j,t,d,p)")
+         (parts (s/split-str shader site)))
+    (if (not (fx= (len parts) 2))
+      (vec 1 "" "expected exactly one final head RMSNorm barrier")
+      (let ((mutant (cat dir "/k_mxcsr_lane7.metal")))
+        (write-file mutant (cat (car parts) "TB;if(t!=7)" site (car (cdr parts))))
+        (build-msl-bin cxx cc aln-o (mxcsr-flags) mutant dir "mxcsr_lane7")))))
+
+;; Require the worker to report the expected divergence and exit 1.
+(def- report-mxcsr-mutant ((rc i64) (out str) (err str)) -> bool !io
+  (if (and (fx= rc 1) (equal (s/trim err) "[FAIL] hw mxcsr barrier divergence"))
+    (progn (print "[PASS] MXCSR lane-7 barrier-skip mutant rejected (rc=1: hw mxcsr barrier divergence)") t)
+    (progn (print-err (cat "[FAIL] MXCSR mutant: rc=" (str rc) " " out err)) nil)))
+
+;; Build and run the hardware divergence canary in native modes.
+(def- run-mxcsr-mutant ((cxx str) (cc str) (aln-o str) (kpath str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((b (build-mxcsr-mutant cxx cc aln-o kpath dir)))
+    (if (not (fx= (at b 0) 0))
+      (progn (print-err (cat "[FAIL] MXCSR mutant build: " (at b 2))) 1)
+      (let ((r (sh/exec-cmd (list (cat dir "/bin_mxcsr_lane7")) "")))
+        (if (report-mxcsr-mutant (at r 0) (at r 1) (at r 2)) 0 1)))))
+
+;; Each valid suite must succeed under Memcheck and print its own success marker.
+;; The hardware mutant has its own expected failure status and diagnostic.
+(def- memcheck-msl-passed? ((results (list any))) -> bool !io
+  (if (null results) t
+    (let* ((r (car results))
+           (name (at r 0))
+           (ok (if (equal name "mxcsr-lane7")
+                 (report-mxcsr-mutant (at r 1) (at r 2) (at r 3))
+                 (and (fx= (at r 1) 0)
+                      (equal (at r 3) "")
+                      (equal (s/trim (at r 2)) (cat "AMPK_MSL_CPU_EMU_SMOKE_PASSED " name))))))
+      (if ok
+        (memcheck-msl-passed? (cdr results))
+        (progn (print-err (cat "[FAIL] valgrind msl_cpu_emu " name " (rc=" (str (at r 1))
+                              (if (fx= (at r 1) 124) ", timed out" "") ")\n" (at r 2) (at r 3)))
+               nil)))))
+
+;; Collect the reported IDs in any order for comparison with the coverage list.
+(def- memcheck-msl-result-names ((results (list any)) (names (list str))) -> (list str)
+  (if (null results) names
+    (memcheck-msl-result-names (cdr results) (cons (at (car results) 0) names))))
+
+;; Check the executed IDs against an independent coverage list, including the x86-64 canary.
+(def- memcheck-msl-coverage? ((results (list any)) (mutant (? str))) -> bool !io
+  (let* ((valid (list "attn-wide" "bounds" "div" "elem-rope" "embed-norm" "faults" "kv-attn"
+                      "matmul-q4-0" "matmul-q4-k" "matmul-q6-k" "matmul-q8-0" "probes" "qualification"
+                      "quantizer" "sqrt" "step"))
+         (expected (if mutant (s/sort-strings (cons "mxcsr-lane7" valid)) valid))
+         (actual (s/sort-strings (memcheck-msl-result-names results nil))))
+    (cond
+      ((null actual) (print-err "[FAIL] valgrind msl_cpu_emu: no suites executed") nil)
+      ((equal actual expected) t)
+      (t (print-err (cat "[FAIL] valgrind msl_cpu_emu suite mismatch: expected "
+                        (string-join expected " ") ", executed " (string-join actual " "))) nil))))
+
+;; Bound the malformed-argument canary and require its exact usage error.
+(def- memcheck-msl-bad-argv? ((vg str) (bin str) (secs i64)) -> bool (!io !fs-ro !exec)
+  (let ((r (sh/exec-timeout secs nil (memcheck-msl-argv vg bin (list "--bogus")) "")))
+    (if (and (fx= (at r 0) 2)
+             (equal (s/trim (at r 2)) "usage: msl_cpu_emu [--fast|--full|--smoke [SUITE]]"))
+      t
+      (progn (print-err (cat "[FAIL] valgrind msl_cpu_emu malformed argv (rc=" (str (at r 0))
+                             (if (fx= (at r 0) 124) ", timed out" "") "): " (at r 2))) nil))))
+
+;; Run all valid suites, longest first, and require a clean exit 2 for malformed argv.
+(def- run-memcheck-msl-suites ((vg str) (bin str) (mutant (? str)) (workers i64)) -> i64 (!io !fs-ro !exec !actors !try)
+  (let* ((names (list "matmul-q4-k" "matmul-q6-k" "matmul-q8-0" "matmul-q4-0" "kv-attn" "attn-wide" "step"
+                      "qualification" "bounds" "faults" "embed-norm" "elem-rope" "probes" "quantizer" "div" "sqrt"))
+         (secs 600)
+         (specs (memcheck-msl-specs vg bin names secs))
+         (jobs (if mutant
+                 (cons (vec "mxcsr-lane7" (memcheck-msl-argv vg mutant (list "--memcheck-canary")) nil nil secs) specs)
+                 specs))
+         (results (if (null names) nil (sh/run-parallel workers jobs))))
+    (cond
+      ((not (memcheck-msl-coverage? results mutant)) 1)
+      ((not (memcheck-msl-passed? results)) 1)
+      ((not (memcheck-msl-bad-argv? vg bin secs)) 1)
+      (t
+       (if (null mutant)
+         (print "[SKIP] valgrind MXCSR lane-7 barrier-skip mutant: requires x86-64")
+         nil)
+       (print (cat "[PASS] valgrind msl_cpu_emu: smoke run and malformed-argument rejection memcheck-clean ("
+                   (str (len results)) " suites verified)"))
+       0))))
+
+;; Memcheck all shader conformance suites with bounded arithmetic samples, then check malformed argv.
+(def- run-valgrind-emu ((vg str) (dir str) (workers i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((cxx (or (sh/sys-which "g++") (sh/which "clang++")))
          (cc (or (sh/sys-which "gcc") (sh/which "clang")))
          (kpath (cat dir "/k.metal"))
@@ -483,43 +597,19 @@
                    (vec 1 "" "MSL preparation failed")))
              (b (if (fx= (at ac 0) 0) (build-msl-bin cxx cc emu-o (list "-O1" "-g") kpath dir "vg")
                  ac))
-             (bin (cat dir "/bin_vg"))
-             (vgp (list vg "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99"))
-             (r1 (if (fx= (at b 0) 0) (sh/exec-cmd (append vgp (list bin "--smoke")) "") b))
-             (r2 (if (fx= (at b 0) 0) (sh/exec-cmd (append vgp (list bin "--bogus")) "") b))
-             (ok1 (and (fx= (at r1 0) 0) (s/contains (at r1 1) "AMPK_MSL_CPU_EMU_SMOKE_PASSED")))
-             (ok2 (and (fx= (at r2 0) 2) (equal (s/trim (at r2 2)) "usage: msl_cpu_emu [--fast|--full|--smoke]"))))
-        (if (and ok1 ok2)
-          (progn (print "[PASS] valgrind msl_cpu_emu: smoke run and malformed-argument rejection memcheck-clean") 0)
-          (progn (print-err (cat "[FAIL] valgrind msl_cpu_emu: " (cat (at r1 2) (at r2 2)))) 1))))))
-
-;; True when host x86-64 CPU supports hardware FMA (for -mfma on the hardware MXCSR build).
-(def- host-has-fma-p () -> bool (!fs-ro !exec)
-  (let ((m (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
-    (and (equal m "x86_64") (sh/file-p "/proc/cpuinfo") (s/contains (read-file "/proc/cpuinfo") " fma"))))
-
-;; Match the hardware floating-point flags for both the smoke test and its mutant.
-(def- mxcsr-flags () -> (list str) (!fs-ro !exec)
-  (append (list "-O2" "-frounding-math") (if (host-has-fma-p) (list "-mfma") nil)))
-
-;; Require the worker's divergence failure when lane 7 skips a head RMSNorm barrier.
-;; Keep the original barrier to publish the shared result before the divergent barrier.
-(def- run-mxcsr-mutant ((cxx str) (cc str) (aln-o str) (kpath str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((shader (read-file kpath))
-         (site "TB;if(ab[0])R;V m=u[0];FR(j,t,d,p)")
-         (parts (s/split-str shader site)))
-    (if (not (fx= (len parts) 2))
-      (progn (print-err "[FAIL] MXCSR mutant: expected exactly one final head RMSNorm barrier") 1)
-      (let* ((mutant (cat dir "/k_mxcsr_lane7.metal"))
-             (tag "mxcsr_lane7")
-             (_ (write-file mutant (cat (car parts) "TB;if(t!=7)" site (car (cdr parts)))))
-             (build (build-msl-bin cxx cc aln-o (mxcsr-flags) mutant dir tag)))
-        (if (not (fx= (at build 0) 0))
-          (progn (print-err (cat "[FAIL] MXCSR mutant build: " (at build 2))) 1)
-          (let ((r (sh/exec-cmd (list (cat dir "/bin_" tag)) "")))
-            (if (and (fx= (at r 0) 1) (equal (s/trim (at r 2)) "[FAIL] hw mxcsr barrier divergence"))
-              (progn (print "[PASS] MXCSR lane-7 barrier-skip mutant rejected (rc=1: hw mxcsr barrier divergence)") 0)
-              (progn (print-err (cat "[FAIL] MXCSR mutant: rc=" (str (at r 0)) " " (at r 1) (at r 2))) 1))))))))
+             (mx-o (cat dir "/rt_msl_mxcsr_smoke.o"))
+             (hw (equal (cdr (tc/host-os-arch)) "x86_64"))
+             (m (if (and hw (fx= (at b 0) 0))
+                  (let ((c (compile-alien-msl (tc/host-alien-target) (input-of "mxcsr-aln") mx-o)))
+                    (if (fx= (at c 0) 0) (build-mxcsr-mutant cxx cc mx-o kpath dir) c))
+                  b)))
+        (cond
+          ((not (fx= (at b 0) 0))
+           (print-err (cat "[FAIL] valgrind msl_cpu_emu build: " (at b 2))) 1)
+          ((not (fx= (at m 0) 0))
+           (print-err (cat "[FAIL] valgrind MXCSR mutant build: " (at m 2))) 1)
+          (t (run-memcheck-msl-suites vg (cat dir "/bin_vg")
+                                    (if hw (cat dir "/bin_mxcsr_lane7") nil) workers)))))))
 
 ;; The hardware-MXCSR smoke test of one compiler; only x86-64 has that register. Returns (fails . skips).
 (def- run-mxcsr ((label str) (cxx (? str)) (cc (? str)) (aln-c (vec any)) (aln-o str) (kpath str) (dir str) (tag str))
@@ -530,19 +620,34 @@
                      nil "AMPK_MSL_MXCSR_SMOKE_PASSED" kpath dir tag)
     (progn (print (cat "[SKIP] " label ": x86-64 SSE MXCSR unavailable on this architecture")) (cons 0 1))))
 
-;; Entry: [--fast|--full] [DIR] runs the suite; --valgrind VG DIR runs only the Memcheck tier for
-;; tests/tooling/run_sanitizers_test.aln.
-(def- run-cli () -> i64 (!io !fs !fs-ro !exec !try)
+;; Resolve the Memcheck worker count from an explicit option or the sanitizer runner's environment.
+(def- memcheck-workers ((opts (list str))) -> (? i64) (!fs-ro !exec)
+  (let ((bound (cond
+                 ((null opts) (or (s/parse-pos-int (sh/getenv "SANITIZER_JOBS")) 8))
+                 ((and (fx= (len opts) 2) (equal (car opts) "--jobs")) (s/parse-pos-int (cadr opts)))
+                 (t nil))))
+    (if (null bound)
+      nil
+      (let ((cap (if (> bound 8) 8 bound)) (cores (sh/nproc)))
+        (if (fx< cores cap) cores cap)))))
+
+;; Dispatch --valgrind VG DIR [--jobs N] separately from the native suites.
+(def- run-cli () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((args (cdr (sys-argv))))
-    (if (and (pairp args) (equal (car args) "--valgrind") (pairp (cdr args)) (pairp (cdr (cdr args))))
-      (let ((d (car (cdr (cdr args))))) (sh/mkdir-p d) (run-valgrind-emu (car (cdr args)) d))
+    (if (and (pairp args) (equal (car args) "--valgrind"))
+      (let ((workers (if (fx>= (len args) 3) (memcheck-workers (cdr (cdr (cdr args)))) nil)))
+        (if workers
+          (let ((d (at args 2))) (sh/mkdir-p d) (run-valgrind-emu (at args 1) d workers))
+          (progn (print-err "[FAIL] usage: test_metal_emu.aln --valgrind VG DIR [--jobs N (positive integer)]") 1)))
       (run-suite args))))
 
-;; The full metal emu suite over args ([--fast|--full] [DIR]).
+;; The full metal emu suite over args ([--fast|--full|--smoke] [DIR]).
 (def- run-suite ((args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
-  (let* (
-         (full (and (pairp args) (equal (car args) "--full")))
-         (rest (if (and (pairp args) (or (equal (car args) "--full") (equal (car args) "--fast"))) (cdr args) args))
+  (let* ((mode (if (and (pairp args) (member (car args) (list "--fast" "--full" "--smoke"))) (car args) nil))
+         (smoke (equal mode "--smoke"))
+         (native-mode (if smoke "--smoke" "--fast"))
+         (marker (if smoke "AMPK_MSL_CPU_EMU_SMOKE_PASSED all" "AMPK_MSL_CPU_EMU_PASSED"))
+         (rest (if mode (cdr args) args))
          (dir (if (pairp rest) (car rest) "/tmp/ampk-metal-emu"))
          (_ (sh/mkdir-p dir))
          (cl (sh/which "clang"))
@@ -585,12 +690,12 @@
                   (ftz-c (compile-alien-msl tgt (input-of "ftz-aln") ftz-o))
                   (mx-c (compile-alien-msl tgt (input-of "mxcsr-aln") mx-o))
                   (r1 (run-msl-harness "metal emu clang" clxx cl emu-c emu-o (list "-O2")
-                                       (list (if full "--full" "--fast")) "AMPK_MSL_CPU_EMU_PASSED" kpath dir "clang"))
+                                       (list (if (equal mode "--full") "--full" native-mode)) marker kpath dir "clang"))
                   (r2 (run-msl-harness "metal emu gcc" gxx gc emu-c emu-o (list "-O2")
-                                       (list "--fast") "AMPK_MSL_CPU_EMU_PASSED" kpath dir "gcc"))
+                                       (list native-mode) marker kpath dir "gcc"))
                   (r3 (run-msl-harness "metal emu trapping ubsan" clxx cl emu-c emu-o
                                        (list "-O1" "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined")
-                                       (list "--fast") "AMPK_MSL_CPU_EMU_PASSED" kpath dir "ubsan"))
+                                       (list native-mode) marker kpath dir "ubsan"))
                   (r4 (run-msl-harness "metal ftz oracle clang" clxx cl ftz-c ftz-o (list "-O2")
                                        nil "AMPK_MSL_FTZ_ORACLE_PASSED" ftz-cl dir "ftz_cl"))
                   (r5 (run-msl-harness "metal ftz oracle gcc" gxx gc ftz-c ftz-o (list "-O2")
@@ -613,5 +718,5 @@
                    0)))))))))
 
 ;; Refuse to run with a harness literal that differs from the headers.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (if (abi/layouts-ok-p "") (run-cli) 1))

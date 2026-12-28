@@ -212,6 +212,28 @@
         (chk-fused-k mxcsr sb (fx+ j 1))
         (progn (print-err (cat "[FAIL] hw mxcsr=0x" (cat (mc/hex32 mxcsr) (cat " fused kv_write f16 K[" (cat (str j) "]"))))) 1)))))
 
+;; Dispatch the head RMSNorm fixture shared by the hardware and Memcheck canaries.
+(def- dispatch-head-rmsnorm ((mxcsr i64) (sb int) (wb int) (oa int)) -> i64 !ffi
+  (mc/c-memset sb 0 4096)
+  (ffi-write-i32 sb 256 4194304)
+  (fill-u32-const wb 0 1065353216 0 32)
+  (mc/zero-op-args oa)
+  (mc/oa-set-u64 oa 8 256) (mc/oa-set-u64 oa 24 1024)
+  (mc/oa-set-u32 oa 80 128) (mc/oa-set-u32 oa 88 128)
+  (mc/oa-set-u32 oa 92 (mc/k-op-head-rmsnorm)) (mc/oa-set-u32 oa 100 1)
+  (mc/oa-set-u32 oa 108 1) (mc/oa-set-u32 oa 112 1) (mc/oa-set-u32 oa 116 32)
+  (mc/oa-set-f32-bits oa 729808896)
+  (x-mx-op mxcsr (mc/k-disp-head-rmsnorm) sb wb wb oa 1 1 32))
+
+;; Memcheck does not emulate DAZ. Run the same lane-7 shader mutation with strict MXCSR.
+(def- run-memcheck-canary () -> i64 (!io !ffi)
+  (let ((sb (mc/c-calloc 4096)) (wb (mc/c-calloc 128)) (oa (mc/c-calloc 144)))
+    (dispatch-head-rmsnorm 8064 sb wb oa)
+    (mc/c-free sb) (mc/c-free wb) (mc/c-free oa)
+    (if (fx= (msl/divergences) 0)
+      0
+      (progn (print-err "[FAIL] hw mxcsr barrier divergence") 1))))
+
 ;; Run production ELEM MUL, HEAD_RMSNORM, ARGMAX, and fused KV_WRITE F16 checks under mxcsr.
 (def- check-hw-kernels ((mxcsr i64) (expect-daz bool)) -> i64 (!io !ffi)
   (let* ((sb (mc/c-calloc 32768))
@@ -228,16 +250,7 @@
            (got-mul (ffi-read-u32 sb 1024))
            (f1 (if (fx= got-mul want-mul) 0
                  (progn (print-err (cat "[FAIL] hw mxcsr=0x" (cat (mc/hex32 mxcsr) (cat " elem mul got " (mc/hex32 got-mul))))) 1)))
-           (_ (mc/c-memset sb 0 4096))
-           (_ (ffi-write-i32 sb 256 4194304))
-           (_ (fill-u32-const wb 0 1065353216 0 32))
-           (_ (mc/zero-op-args oa))
-           (_ (mc/oa-set-u64 oa 8 256)) (_ (mc/oa-set-u64 oa 24 1024))
-           (_ (mc/oa-set-u32 oa 80 128)) (_ (mc/oa-set-u32 oa 88 128))
-           (_ (mc/oa-set-u32 oa 92 (mc/k-op-head-rmsnorm))) (_ (mc/oa-set-u32 oa 100 1))
-           (_ (mc/oa-set-u32 oa 108 1)) (_ (mc/oa-set-u32 oa 112 1)) (_ (mc/oa-set-u32 oa 116 32))
-           (_ (mc/oa-set-f32-bits oa 729808896))
-           (_ (x-mx-op mxcsr (mc/k-disp-head-rmsnorm) sb wb wb oa 1 1 32))
+           (_ (dispatch-head-rmsnorm mxcsr sb wb oa))
            (f2 (if (fx= (ffi-read-u32 sb 1024) 167772160) f1
                  (progn (print-err (cat "[FAIL] hw mxcsr=0x" (cat (mc/hex32 mxcsr) " head_rmsnorm mismatch"))) (fx+ f1 1))))
            (_ (mc/c-memset sb 0 64))
@@ -295,8 +308,8 @@
       ((not (strict-mxcsr-p)) (print-err "[FAIL] host MXCSR mutated") 1)
       (t (cdr result)))))
 
-;; Entrypoint: verify hardware MXCSR 0x9FC0 (FTZ+DAZ) and 0x9F80 (FTZ-only) modes on x86-64.
-(def xa-cli-main () -> i64 (!io !ffi !actors)
+;; Verify hardware MXCSR 0x9FC0 (FTZ+DAZ) and 0x9F80 (FTZ-only) modes on x86-64.
+(def- run-hw-smoke () -> i64 (!io !ffi !actors)
   (let ((saved (mc/c-calloc 16))
         (host (self)))
     (x-fenv-enter saved)
@@ -310,3 +323,10 @@
       (x-fenv-leave saved)
       (mc/c-free saved)
       rc)))
+
+;; Select the isolated divergence check only for the Memcheck mutant binary.
+(def xa-cli-main () -> i64 (!io !ffi !actors)
+  (let ((args (cdr (sys-argv))))
+    (if (equal args (list "--memcheck-canary"))
+      (run-memcheck-canary)
+      (run-hw-smoke))))
