@@ -561,6 +561,13 @@
 (def- rat-f64-bits ((x q/Rat)) -> int
   (match (q/rat-to-f64 x) ((r/Ok v) (f64->bits v)) ((r/Err _) -1)))
 
+;; Compare each (numerator, denominator, expected GCD) row against the exact result.
+(def- gcd-cases-pass ((cases (list (vec int)))) -> bool
+  (if (null cases) t
+    (let ((row (car cases)))
+      (and (= (q/igcd (vec-ref row 0) (vec-ref row 1)) (vec-ref row 2))
+           (gcd-cases-pass (cdr cases))))))
+
 ;; Boundary cases the rest of the suite never reaches: both sides of each documented rational limit,
 ;; rounding and approximation ties, and the exported operations no other check calls. Expected values
 ;; come from the documentation and Python fractions.
@@ -568,6 +575,26 @@
   (let* ((l64 (q/rat-limits 64)) (nines (rep "9" 64))
          (over (q/rat-sub (q/rat-from-int (pow2-fast 1024)) (q/rat-from-int (pow2-fast 970)))))
     (->> fails
+      (check (and (equal (qshow (q/rat-make 1 -3)) "-1/3")
+                  (equal (qshow (q/rat-make 1 -2305843009213693952)) "-1/2305843009213693952"))
+             "unit numerator still normalizes negative denominators")
+      (check (match (q/rat-to-fixed l64 (qx "4611686018427387905/2") 0)
+               ((r/Ok v) (equal v "2305843009213693952")) ((r/Err _) nil))
+             "fixed rounding at an even BigInt quotient")
+      (check (= (q/rat-round (qx "9223372036854775809/2")) 4611686018427387904)
+             "rat-round keeps an even BigInt quotient at a tie")
+      (check (= (q/igcd (+ (* 257 (pow2-fast 512)) 1) 257) 1)
+             "BigInt GCD with 257 and remainder 1")
+      (check (gcd-cases-pass
+               (list (vec (* 257 (pow2-fast 512)) 257 257)
+                     (vec 100000000000000000 100000000000000001 1)
+                     (vec 1000000008 14 14)
+                     (vec 1000000009 14 1)
+                     (vec 1000000010 14 2)))
+             "GCD of close and skewed pairs with zero, one, and even remainders")
+      (check (match (q/rat-to-fixed l64 (qx "5764607523034234883/2305843009213693953") 0)
+               ((r/Ok v) (equal v "3")) ((r/Err _) nil))
+             "fixed rounding above half with an odd BigInt denominator")
       (check (and (fx= (q/ratlimits-max-digits (q/rat-limits 63)) 64)
                   (fx= (q/ratlimits-max-digits (q/rat-limits 64)) 64)
                   (fx= (q/ratlimits-max-digits (q/rat-limits 4000000)) 4000000)

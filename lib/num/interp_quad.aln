@@ -317,7 +317,7 @@
               (b (fx+ (if (fx= eb 0) 0 (fx- eb 1)) sh-extra))
               (m (if (fx= eb 0) mant (fx+ 4503599627370496 mant)))
               (eff-neg (if (fx< sgn 0) (not vneg) vneg))
-              (limb (fx/ b 30)) (sh (fxmod b 30)) (rem (fx- 30 sh))
+              (limb (fx/ b 30)) (sh (fx- b (fx* limb 30))) (rem (fx- 30 sh))
               (c0 (fxshl (fxand m (fx- (fxshl 1 rem) 1)) sh))
               (m1 (fxshr m rem))
               (c1 (fxand m1 1073741823))
@@ -372,7 +372,7 @@
               (if (fx>= msb 2098)
                 (if neg (f64- 0.0 inf) inf)
                 (let* ((sh (if (fx> msb 52) (fx- msb 52) 0))
-                       (sl (fx/ sh 30)) (sb (fxmod sh 30))
+                       (sl (fx/ sh 30)) (sb (fx- sh (fx* sl 30)))
                        (l0 (if (fx< sl 72) (i64-vec-ref mag sl) 0))
                        (l1 (if (fx< (fx+ sl 1) 72) (i64-vec-ref mag (fx+ sl 1)) 0))
                        (l2 (if (fx< (fx+ sl 2) 72) (i64-vec-ref mag (fx+ sl 2)) 0))
@@ -381,7 +381,7 @@
                        (p2 (if (fx> sb 6) (fxshl l2 (fx- 60 sb)) 0))
                        (sig0 (fx+ (fx+ p0 p1) p2))
                        (inc (if (fx> sh 0)
-                              (let* ((ridx (fx- sh 1)) (rl (fx/ ridx 30)) (rb (fxmod ridx 30))
+                              (let* ((ridx (fx- sh 1)) (rl (fx/ ridx 30)) (rb (fx- ridx (fx* rl 30)))
                                      (rbit (fxand (fxshr (i64-vec-ref mag rl) rb) 1)))
                                 (if (fx= rbit 0)
                                   nil
@@ -490,6 +490,10 @@
   ;; Sums exact record errors over borrowed heap records [i, n) (unboxed f64 return, O(1) stack).
   (def- resum-err ((h &f64-vec) (i i64) (n i64) (acc f64)) -> f64
     (if (fx< i n) (resum-err h (fx+ i 1) n (f64+ acc (f64-vec-ref h (fx+ (fxshl i 2) 3)))) acc))
+
+  ;; The scalar adaptive loop needs only the tolerances and limit; its nodes are immediate constants.
+  (def- scalar-qtol ((epsabs f64) (epsrel f64) (limit i64)) -> f64-vec
+    (f64-vec-set (f64-vec-set (f64-vec-make 3 epsabs) 1 epsrel) 2 (f64 limit)))
 
   ;; Packs invariant tolerances and signed 15-point GK15 nodes [epsabs epsrel limit 0 -x0 +x0 ... -x6 +x6].
   (def- make-qtol ((epsabs f64) (epsrel f64) (limit i64)) -> f64-vec
@@ -683,7 +687,7 @@
              ((not (and (fin? v0) (fin? e0))) (res/Ok (result-of (f64+ 0.0 v0) (f64+ 0.0 e0) 1 3)))
              ((not (f64> e0 tol)) (res/Ok (result-of (f64+ 0.0 v0) (f64+ 0.0 e0) 1 0)))
              ((fx<= limit 1) (res/Ok (result-of (f64+ 0.0 v0) (f64+ 0.0 e0) 1 1)))
-             (t (res/Ok (adapt g (make-qtol epsabs epsrel limit) h0
+             (t (res/Ok (adapt g (scalar-qtol epsabs epsrel limit) h0
                                (f64-vec-set (f64-vec-set (f64-vec-make (fxshl init-cap 1) 0.0) 0 v0) 1 e0) 1 (i64-vec-make 0 0))))))))))
 
   ;; Adaptive GK15 quadrature for a vectorized batch integrand f(xs) -> ys (evaluates 15 initial / 30 child nodes

@@ -2,7 +2,7 @@
 ;;;
 ;;; Pure (`--strict-types --caps none`). The cases exercise sparse solvers, ODE integration, interpolation,
 ;;; and quadrature, including extreme floating-point inputs and fail-closed validation.
-;;; `main` returns "SCICOMP_REGRESS_OK checks=101 ALL_TESTS_PASSED" or the names of the failing checks; every check
+;;; `main` returns "SCICOMP_REGRESS_OK checks=106 ALL_TESTS_PASSED" or the names of the failing checks; every check
 ;;; is also callable on its own with `--call`.
 
 (import result :as res)
@@ -3545,7 +3545,44 @@
          (vec-stage-nf-ok? 17 0.4 iv 46 1) (vec-stage-nf-ok? 17 0.4444444444444444 iv 47 1)
          (vec-stage-nf-ok? 17 0.5 iv 48 1))))
 
-;; Runs all 102 scicomp adversarial regression checks and returns the summary status string.
+;; A skewed knot spacing forces binary search on the two candidates at indices 2 and 3.
+(def reg-spline-binary-midpoint () -> bool
+  (fx= (is/spline-find (f64s 0.0 1.0 2.0 100.0 101.0) 2.5 -1 nil) 2))
+
+;; Rejects both partial coordinate rows and complete rows beyond the query lane cap.
+(def reg-grid-batch-extent () -> bool
+  (let* ((axis (f64s 0.0 1.0))
+         (lim (ok-or (is/interp-limits 64) (error "limits failed")))
+         (g (ok-or (ind/interp-grid-nd (vec axis axis) (f64-vec-make 4 1.0) 1 'error lim)
+              (error "grid failed")))
+         (orders (i64s 0 0)))
+    (and (res/err-p (ind/interp-grid-batch g (f64s 0.5 0.5 0.5) orders))
+         (res/err-p (ind/interp-grid-batch g (f64-vec-make 66 0.5) orders)))))
+
+;; A valid first point cannot make a trailing unpaired coordinate acceptable.
+(def reg-bicubic-batch-parity () -> bool
+  (let* ((axis (f64s 0.0 1.0 2.0 3.0))
+         (g (ok-or (ind/interp-bicubic axis axis (f64-vec-make 16 1.0) 'not-a-knot 'error
+                      (is/interp-default-limits))
+              (error "bicubic failed"))))
+    (res/err-p (ind/interp-bicubic-gradient-batch g (f64s 0.5 0.5 0.5)))))
+
+;; Samples (x + 1)(y + 2)(z + 3) at integer knots in row-major order.
+(def- strided-grid-values ((i i64) (out !f64-vec)) -> f64-vec
+  (if (fx= i 64) out
+    (let ((x (fxshr i 4)) (y (fxand (fxshr i 2) 3)) (z (fxand i 3)))
+      (strided-grid-values (fx+ i 1)
+        (f64-vec-set out i (f64 (fx* (fx* (fx+ x 1) (fx+ y 2)) (fx+ z 3))))))))
+
+;; For the middle axis, the line at (x,z) = (2,3) needs both parts of the strided base.
+(def reg-grid-strided-line () -> bool
+  (let* ((axis (f64s 0.0 1.0 2.0 3.0))
+         (g (ok-or (ind/interp-grid-nd (vec axis axis axis) (strided-grid-values 0 (f64-vec-make 64 0.0))
+                      3 'error (is/interp-default-limits))
+              (error "cubic grid failed"))))
+    (check-ok (v (ind/interp-grid-at g (f64s 2.0 1.5 3.0) (i64s 0 1 0))) (near v 18.0 1.0e-12))))
+
+;; Runs the scicomp adversarial regression checks and returns the summary status string.
 (def main () -> str
   (let ((fails (tally-regressions
                 c1 c2 c3-rk45 c3-rodas c3-verlet h1 h2 h3 h4 h5 h6 h7a h7b h7c h7d m1 m2 m3 m4 m5 m6-rk45
@@ -3567,7 +3604,8 @@
                 quad-subnormal-huge-interval quad-cancelling-tree-overflow quad-subnormal-sample-clamp
                 quad-extreme-error-floor quad-subnormal-underflow-zero quad-dblmax-tree-boundary
                 near-rel-nan-guard quad-mixed-cancel-scale spmv-grid2d-par8-edge spmv-grid2d-r2-guards ode-rk45-large-system spop-tampered-grid ode-rk45-coupled-retry
-                sparse-scale-boundary sparse-precond-subnormal ode-rk45-vec-stage-nonfinite)))
+                sparse-scale-boundary sparse-precond-subnormal ode-rk45-vec-stage-nonfinite
+                spline-binary-midpoint grid-batch-extent bicubic-batch-parity grid-strided-line)))
     (if (null fails)
-      "SCICOMP_REGRESS_OK checks=102 ALL_TESTS_PASSED"
+      "SCICOMP_REGRESS_OK checks=106 ALL_TESTS_PASSED"
       (cat "SCICOMP_REGRESS_FAIL " (str (reverse fails))))))

@@ -355,7 +355,7 @@
   (def- bsearch ((x f64-vec) (lo i64) (hi i64) (v f64)) -> i64
     (if (fx>= lo hi)
       lo
-      (let ((mid (fx+ lo (fx/ (fx+ (fx- hi lo) 1) 2))))
+      (let ((mid (fxshr (fx+ (fx+ lo hi) 1) 1)))
         (if (f64> (f64-vec-ref x mid) v) (bsearch x lo (fx- mid 1) v) (bsearch x mid hi v)))))
 
   ;; The interval i in [lo, hi] with x[i] <= v < x[i + 1], given x[lo] <= v < x[hi + 1]. A linear interpolation
@@ -378,18 +378,19 @@
   ;; hint and its successor before an interpolation-guided search; -1 for NaN or (without extrapolation) an
   ;; outside point.
   (def spline-find ((x f64-vec) (v f64) (hint int) (extrap bool)) -> i64
-    (let ((n (f64-vec-len x)))
+    (let ((last (fx- (f64-vec-len x) 1)))
       (cond
-        ((or (fx< n 2) (not (finite-p v)) (not (fixnump hint))) -1)
-        ((or (f64< v (f64-vec-ref x 0)) (f64> v (f64-vec-ref x (fx- n 1))))
-         (cond ((not extrap) -1) ((f64< v (f64-vec-ref x 0)) 0) (t (fx- n 2))))
-        ((not (f64< v (f64-vec-ref x (fx- n 1)))) (fx- n 2))
-        ((and (fx>= hint 0) (fx< hint (fx- n 1)) (not (f64< v (f64-vec-ref x hint))))
-         (cond
-           ((f64< v (f64-vec-ref x (fx+ hint 1))) hint)
-           ((and (fx< (fx+ hint 1) (fx- n 1)) (f64< v (f64-vec-ref x (fx+ hint 2)))) (fx+ hint 1))
-           (t (guess-search x hint (fx- n 2) v))))
-        (t (guess-search x 0 (fx- n 2) v)))))
+        ((or (fx< last 1) (not (finite-p v)) (not (fixnump hint))) -1)
+        ((f64< v (f64-vec-ref x 0)) (if extrap 0 -1))
+        (t (let ((hi (f64-vec-ref x last)) (end (fx- last 1)))
+             (cond
+               ((not (f64< v hi)) (if (and (not extrap) (f64> v hi)) -1 end))
+               ((and (fx>= hint 0) (fx< hint last) (not (f64< v (f64-vec-ref x hint))))
+                (cond
+                  ((f64< v (f64-vec-ref x (fx+ hint 1))) hint)
+                  ((and (fx< hint end) (f64< v (f64-vec-ref x (fx+ hint 2)))) (fx+ hint 1))
+                  (t (guess-search x hint end v))))
+               (t (guess-search x 0 end v))))))))
 
   ;; Horner value of interval i's cubic at offset s.
   (defmacro cubic-at (c i s)
