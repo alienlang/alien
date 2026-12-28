@@ -11,6 +11,8 @@
 ;;; and the 2-step differential soundness torture kernel (`r1_sound`).
 
 (import sh :as sh)
+(import audio_rt_ref_helpers :only (section-events))
+(import dsp.sample_helpers :only (sample-list))
 (import audio_rt.ir :as ir)
 (import audio_rt.f32_exact :as fe)
 (import audio_rt.eval :as ev)
@@ -23,7 +25,7 @@
    ses-split step-param step-table step-bank step-push step-inject scenario whole-and-split build-case-json run-cases))
 (import audio_rt_lower_helpers :only (must-lower))
 (import audio_rt_host_helpers :only (repo-root))
-(import audio_rt_oracle_programs :only (r1-sound-program xf-safe-program))
+(import audio_rt_oracle_programs :only (r1-sound-program xf-safe-program core-chain-program xf-fb-graph ping-pong-graph licm-hyg-loop licm-hyg-build))
 
 ;; One single parameter event: set parameter `id` to `v` at frame `when`.
 (def- ev-param ((id i64) (when i64) (v f64)) -> sc/Event
@@ -43,59 +45,32 @@
          (bank-members when (cons (cons (fx+ i 1) (cdr vs)) (cdr secs))
                        (cons (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) i when 0 (car vs)) acc))))))
 
-;; A bank group that updates the one section starting at coefficient `i`.
-(def- bank-sec ((when i64) (i i64) (vs (list f64))) -> (list sc/Event)
-  (bank-group when (list (cons i vs))))
+;; Sixteen-sample cycle containing both ordinary and adversarial binary32 values.
+(def- adv-signal ((n i64) (seed i64)) -> (list f64)
+  (sample-list 0 n (lambda ((i i64)) -> f64
+      (case (fxmod (fx+ i seed) 16)
+        (0 0.0)
+        (1 (fe/f32-of-bits 2147483648))     ; -0.0f
+        (2 0.5)
+        (3 -0.75)
+        (4 (fe/f32-of-bits 1))              ; subnormal 2^-149
+        (5 (fe/f32-of-bits 2143289344))     ; qNaN
+        (6 (fe/f32-of-bits 2139095040))     ; +Inf
+        (7 (fe/f32-of-bits 4286578688))     ; -Inf
+        (8 1.0)
+        (9 -1.0)
+        (10 0.125)
+        (11 -0.25)
+        (12 (fe/f32-of-bits 8388608))       ; min normal 2^-126
+        (13 0.375)
+        (14 -0.625)
+        (else 0.0625)))))
 
-;; Build deterministic adversarial input channel of length `n` starting at seed `s0`.
-(def- adv-signal ((n i64) (s0 i64) (i i64) (acc (list f64))) -> (list f64)
-  (if (fx>= i n) (reverse acc)
-    (let* ((k (fxmod (fx+ i s0) 16))
-           (v (case k
-                (0 0.0)
-                (1 (fe/f32-of-bits 2147483648))     ; -0.0f
-                (2 0.5)
-                (3 -0.75)
-                (4 (fe/f32-of-bits 1))              ; subnormal 2^-149
-                (5 (fe/f32-of-bits 2143289344))     ; qNaN
-                (6 (fe/f32-of-bits 2139095040))     ; +Inf
-                (7 (fe/f32-of-bits 4286578688))     ; -Inf
-                (8 1.0)
-                (9 -1.0)
-                (10 0.125)
-                (11 -0.25)
-                (12 (fe/f32-of-bits 8388608))       ; min normal 2^-126
-                (13 0.375)
-                (14 -0.625)
-                (else 0.0625))))
-      (adv-signal n s0 (fx+ i 1) (cons v acc)))))
-
-;; Build clean bounded signal (no NaN/Inf) for well-conditioned filter runs.
-(def- clean-signal ((n i64) (s0 i64) (i i64) (acc (list f64))) -> (list f64)
-  (if (fx>= i n) (reverse acc)
-    (let* ((k (fxmod (fx+ i s0) 8))
-           (v (case k (0 0.5) (1 -0.25) (2 0.75) (3 -0.5) (4 0.125) (5 -0.375) (6 0.25) (else -0.125))))
-      (clean-signal n s0 (fx+ i 1) (cons v acc)))))
-
-;; Build a 5-node unfused core-chain graph (NPan, NDcBlock, scalar NSvf BP/HP, NDelayInt, NSmooth, NMix).
-(def- core-chain-program () -> sc/Program
-  (let* ((ps (list (gr/make-gparam 0 "pan" -1.0 1.0 -0.25 0.0)
-                   (gr/make-gparam 1 "dc_r" 0.0 0.99 0.95 1.0)
-                   (gr/make-gparam 2 "svf_g" 0.01 1.5 0.25 0.0)
-                   (gr/make-gparam 3 "svf_k" 0.1 2.0 1.0 0.0)
-                   (gr/make-gparam 4 "dly_i" 1.0 7.0 3.0 0.0)
-                   (gr/make-gparam 5 "dly_fb" -0.9 0.9 0.4 1.0)
-                   (gr/make-gparam 6 "sm_tgt" 0.0 2.0 0.5 0.0)))
-         (n0 (gr/make-gnode 0 "pan" (gr/NPan 0) (list (gr/GIn 0))))
-         (n1 (gr/make-gnode 1 "dc" (gr/NDcBlock 2 1) (list (gr/GNodePort 0 0) (gr/GNodePort 0 1))))
-         (n2 (gr/make-gnode 2 "svbp" (gr/NSvf 1 2 3 (gr/SvfBP) (list 1.0)) (list (gr/GNodePort 1 0))))
-         (n3 (gr/make-gnode 3 "svhp" (gr/NSvf 1 2 3 (gr/SvfHP) (list 1.0)) (list (gr/GNodePort 1 1))))
-         (n4 (gr/make-gnode 4 "dlyi" (gr/NDelayInt 1 8 4 5) (list (gr/GNodePort 2 0))))
-         (n5 (gr/make-gnode 5 "sm" (gr/NSmooth 6 0.25) nil))
-         (n6 (gr/make-gnode 6 "mx" (gr/NMix 2 1) (list (gr/GNodePort 3 0) (gr/GNodePort 5 0))))
-         (g (gr/make-graph "adsp_core_chain_u" 64 1 2 (list 48000) 4 8 4 nil 65536 ps nil
-                           (list n0 n1 n2 n3 n4 n5 n6) (list (gr/GNodePort 4 0) (gr/GNodePort 6 0)))))
-    (must-lower g)))
+;; Bounded eight-sample cycle for well-conditioned filter runs.
+(def- clean-signal ((n i64) (seed i64)) -> (list f64)
+  (sample-list 0 n (lambda ((i i64)) -> f64
+    (case (fxmod (fx+ i seed) 8)
+      (0 0.5) (1 -0.25) (2 0.75) (3 -0.5) (4 0.125) (5 -0.375) (6 0.25) (else -0.125)))))
 
 ;; Floating-point, flush-threshold, pmin/pmax NaN/-0, f32x4, and f64x2 statements of `adsp_ops_u`.
 (def- ops-fp-stmts () -> (list ir/Stmt)
@@ -332,10 +307,10 @@
 
 ;; Scenario 1 (`gain_mix`): events, groups, param NaN/Inf/-0, negative args, wraparound near 2^32, re-init, split vs unsplit.
 (def- gain-mix-scenarios ((p sc/Program)) -> (list str)
-  (let* ((ins (list (adv-signal 16 0 0 nil) (adv-signal 16 3 0 nil)
-                    (adv-signal 16 7 0 nil) (adv-signal 16 11 0 nil)))
-         (ins8 (list (adv-signal 8 0 0 nil) (adv-signal 8 3 0 nil) (adv-signal 8 7 0 nil) (adv-signal 8 11 0 nil)))
-         (ins4 (list (adv-signal 4 0 0 nil) (adv-signal 4 3 0 nil) (adv-signal 4 7 0 nil) (adv-signal 4 11 0 nil)))
+  (let* ((ins (list (adv-signal 16 0) (adv-signal 16 3)
+                    (adv-signal 16 7) (adv-signal 16 11)))
+         (ins8 (list (adv-signal 8 0) (adv-signal 8 3) (adv-signal 8 7) (adv-signal 8 11)))
+         (ins4 (list (adv-signal 4 0) (adv-signal 4 3) (adv-signal 4 7) (adv-signal 4 11)))
          (ev1 (list (ev-param 0 4 0.5)
                     (sc/make-event (sc/EV-PARAM-GROUP) (sc/EV-FLAG-HEAD) 0 10 3 0.0)
                     (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-MEMBER) 0 10 0 1.25)
@@ -391,20 +366,20 @@
 ;; Scenario 2 (`biquad8` W1, G=8): bank_commit (valid + unstable + NaN), partial section group,
 ;; rejected unstable group, malformed split-section (-4), oversized batch > G (-2), and split.
 (def- biquad8-scenarios ((p sc/Program)) -> (list str)
-  (let* ((ins (list (clean-signal 16 0 0 nil) (clean-signal 16 4 0 nil)))
+  (let* ((ins (list (clean-signal 16 0) (clean-signal 16 4)))
          (good-bank (rep5x8 (list 0.5 0.25 0.125 -0.4 0.2) 8 nil))
          (bad-bank (rep5x8 (list 1.0 0.0 0.0 -1.5 0.9999) 8 nil))
-         (bg-good (bank-sec 4 0 (list 0.75 0.1 0.05 -0.25 0.1)))
-         (bg-unstab (bank-sec 9 5 (list 1.0 0.0 0.0 0.0 1.5)))
+         (bg-good (section-events 0 0 4 (list 0.75 0.1 0.05 -0.25 0.1)))
+         (bg-unstab (section-events 0 1 9 (list 1.0 0.0 0.0 0.0 1.5)))
          (st1 (ses-bank p good-bank (ses-init p)))
          ;; Full 140-frame crossfade warm-up + 2-group pending coalescing + BOTH retirements + exact-boundary split
          ;; `[68, 60, 12]` + group stamped AT exact retirement frame 68 + mid-fade `bank_commit` cancellation!
-         (ins128 (list (clean-signal 128 0 0 nil) (clean-signal 128 3 0 nil)))
-         (ins12 (list (clean-signal 12 2 0 nil) (clean-signal 12 7 0 nil)))
-         (bg-pnd1 (bank-sec 12 5 (list 0.4 0.0 0.0 -0.3 0.1)))
+         (ins128 (list (clean-signal 128 0) (clean-signal 128 3)))
+         (ins12 (list (clean-signal 12 2) (clean-signal 12 7)))
+         (bg-pnd1 (section-events 0 1 12 (list 0.4 0.0 0.0 -0.3 0.1)))
          ;; Push bg-good (f4 -> retires at 68), then f12 & f20 (coalesce -> fade #2 68..131, retires at 132!).
          (st-xf0 (->> st1 (ses-push p bg-good) (ses-push p bg-pnd1)
-                      (ses-push p (bank-sec 20 10 (list 0.6 0.0 0.0 -0.2 0.05))))))
+                      (ses-push p (section-events 0 2 20 (list 0.6 0.0 0.0 -0.2 0.05))))))
     (list
       (scenario "bank_commit_groups_and_negatives"
         (->> (ses-init p)
@@ -413,7 +388,7 @@
              (ses-raw (step-bank 40 (cons (fe/nan-c) (cdr good-bank)) -5))
              (ses-bank p good-bank)
              (ses-raw (step-push 9 nil -2))
-             (ses-raw (step-push 4 (bank-sec 2 0 (list 1.0 0.0 0.0)) -4))
+             (ses-raw (step-push 4 (section-events 0 0 2 (list 1.0 0.0 0.0)) -4))
              (ses-push p bg-good) (ses-push p bg-unstab) (ses-proc p ins 16) (ses-check p)))
       (scenario "split_3_5_8"
         (->> st1 (ses-push p bg-good) (ses-push p bg-unstab) (ses-split p ins (list 3 5 8) 0)))
@@ -425,38 +400,38 @@
       ;; Also verify mid-fade `bank_commit` cancels active fade + pending and resets all state & BankRt!
       (scenario "xfade_mid_fade_bank_commit_cancel"
         (->> st1 (ses-push p bg-good) (ses-push p bg-pnd1)
-             (ses-proc p (list (clean-signal 32 0 0 nil) (clean-signal 32 3 0 nil)) 32)
+             (ses-proc p (list (clean-signal 32 0) (clean-signal 32 3)) 32)
              (ses-bank p good-bank)
-             (ses-proc p (list (clean-signal 8 0 0 nil) (clean-signal 8 3 0 nil)) 8) (ses-check p)))
+             (ses-proc p (list (clean-signal 8 0) (clean-signal 8 3)) 8) (ses-check p)))
       ;; Stamp a group AT exact retirement boundary frame 68 and split `[68, 60]`!
       (scenario "xfade_event_at_exact_retire_68"
-        (->> st1 (ses-push p bg-good) (ses-push p (bank-sec 68 0 (list 0.5 0.0 0.0 -0.1 0.0)))
+        (->> st1 (ses-push p bg-good) (ses-push p (section-events 0 0 68 (list 0.5 0.0 0.0 -0.1 0.0)))
              (ses-split p ins128 (list 68 60) 0))))))
 
 ;; Scenario 3 (`svf16` W2, 4 x f32x4 SIMD128): adversarial inputs + param events + split vs unsplit.
 (def- svf16-scenarios ((p sc/Program)) -> (list str)
-  (whole-and-split p "unsplit_simd128" "split_3_5_8_simd128" (list (adv-signal 16 1 0 nil)) (list 3 5 8)
+  (whole-and-split p "unsplit_simd128" "split_3_5_8_simd128" (list (adv-signal 16 1)) (list 3 5 8)
     (ses-push p (list (ev-param 0 6 0.4) (ev-param 1 11 0.6)) (ses-init p))))
 
 ;; Scenario 4 (`delay`): adversarial inputs + fractional delay sweep + split vs unsplit.
 (def- delay-scenarios ((p sc/Program)) -> (list str)
   (whole-and-split p "unsplit_delay" "split_2_7_5_6_delay"
-    (list (adv-signal 20 2 0 nil) (adv-signal 20 5 0 nil)) (list 2 7 5 6)
+    (list (adv-signal 20 2) (adv-signal 20 5)) (list 2 7 5 6)
     (->> (ses-init p) (ses-param p 0 3.25) (ses-param p 1 0.45))))
 
 ;; Scenario 5 (`core_chain`): all 5 remaining Wave 1 core nodes, split vs unsplit.
 (def- core-chain-scenarios ((p sc/Program)) -> (list str)
-  (whole-and-split p "unsplit_core_chain" "split_1_6_9_core_chain" (list (adv-signal 16 0 0 nil)) (list 1 6 9)
+  (whole-and-split p "unsplit_core_chain" "split_1_6_9_core_chain" (list (adv-signal 16 0)) (list 1 6 9)
     (ses-init p)))
 
 ;; Scenario 6 (`adsp_ops_u`): every IR opcode, table_commit + mirror, reversed log_to_phys bank_commit & group,
 ;; block(4) + control(3) steps crossing split boundaries!
 (def- ops-u-scenarios ((p sc/Program)) -> (list str)
-  (let* ((ins (list (adv-signal 16 0 0 nil) (adv-signal 16 5 0 nil)))
+  (let* ((ins (list (adv-signal 16 0) (adv-signal 16 5)))
          (tb-vals (list 1.5 -0.5 0.25 2.0))
          (setup (lambda ((s Ses)) -> Ses
                   (->> s (ses-table p tb-vals) (ses-bank p (list 0.8 0.2 0.1 -0.3 0.15)) (ses-param p 2 -0.375)
-                       (ses-push p (bank-sec 7 0 (list 0.6 -0.1 0.05 0.2 -0.1)))))))
+                       (ses-push p (section-events 0 0 7 (list 0.6 -0.1 0.05 0.2 -0.1)))))))
     (list
       (scenario "unsplit_all_ops"
         (->> (funcall setup (ses-raw (step-table 3 tb-vals -2) (ses-init p))) (ses-proc p ins 16) (ses-check p)))
@@ -498,9 +473,9 @@
   (list
     (scenario "whole_bank_only_policy"
       (->> (ses-init p)
-           (ses-raw (step-push 6 (bank-sec 2 0 (list 0.25 0.0 0.0 0.0 0.0)) -4))
-           (ses-push p (bank-sec 3 0 (list 0.25 0.0 0.0 -0.2 0.1 0.75 0.0 0.0 0.1 0.05)))
-           (ses-proc p (list (clean-signal 8 0 0 nil)) 8) (ses-check p)))))
+           (ses-raw (step-push 6 (section-events 0 0 2 (list 0.25 0.0 0.0 0.0 0.0)) -4))
+           (ses-push p (section-events 0 0 3 (list 0.25 0.0 0.0 -0.2 0.1 0.75 0.0 0.0 0.1 0.05)))
+           (ses-proc p (list (clean-signal 8 0)) 8) (ses-check p)))))
 
 ;; Build a 3-section partial bank kernel (15 coeffs, G = 16) testing multi-section partial groups
 ;; (advancing `prev_end`) plus repeated-section and decreasing-section rejections (-4).
@@ -534,7 +509,7 @@
              (ses-raw (step-push 11 (bank-group 2 (list (cons 5 unit) (cons 0 unit))) -4))
              (ses-push p (bank-group 3 (list (cons 0 (list 0.75 0.1 0.05 -0.25 0.1))
                                              (cons 10 (list 0.6 0.05 0.02 -0.2 0.08)))))
-             (ses-proc p (list (clean-signal 8 0 0 nil)) 8) (ses-check p))))))
+             (ses-proc p (list (clean-signal 8 0)) 8) (ses-check p))))))
 
 ;; Scenario 9 (`synth64` W3, 64-voice independently addressable SIMD128 synth): per-voice gate & pitch automation + split vs unsplit.
 (def- synth64-scenarios ((p sc/Program)) -> (list str)
@@ -544,27 +519,15 @@
 ;; Scenario 10 (`comp_lim` W6, stereo lookahead compressor + limiter, latency=32): adversarial NaN/Inf + split vs unsplit.
 (def- comp-lim-scenarios ((p sc/Program)) -> (list str)
   (whole-and-split p "unsplit_w6_comp_lim" "split_7_17_24_w6_comp_lim"
-    (list (adv-signal 48 0 0 nil) (adv-signal 48 6 0 nil)) (list 7 17 24)
+    (list (adv-signal 48 0) (adv-signal 48 6)) (list 7 17 24)
     (ses-push p (list (ev-param 0 8 0.2) (ev-param 5 20 0.85)) (ses-init p))))
-
-;; Scenario 11 (`xf_fb_loop`): crossfaded biquad inside a graph-level `NDelayInt` feedback delay loop.
-(def- xf-fb-loop-program () -> sc/Program
-  (let* ((ps (list (gr/make-gparam 0 "d" 1.0 16.0 4.0 0.0)
-                   (gr/make-gparam 1 "fb" -0.9 0.9 0.0 1.0)))
-         (bk (gr/make-gbank 0 "fbq" 1 t 100.0 0.001 (list 0.5 0.0 0.0 0.0 0.0) 8 8))
-         (n0 (gr/make-gnode 0 "dl" (gr/NDelayInt 1 16 0 1) (list (gr/GNodePort 2 0))))
-         (n1 (gr/make-gnode 1 "bq" (gr/NBiquad 1 1 0) (list (gr/GNodePort 0 0))))
-         (n2 (gr/make-gnode 2 "mx" (gr/NMix 2 1) (list (gr/GIn 0) (gr/GNodePort 1 0))))
-         (g (gr/make-graph "adsp_xf_fb" 64 1 1 (list 48000) 6 32 8 nil 131072 ps (list bk)
-                           (list n0 n1 n2) (list (gr/GNodePort 2 0)))))
-    (must-lower g)))
 
 ;; Scenarios for `xf_fb_loop`: live crossfade + pending coalescing inside a delayed feedback cycle, split vs unsplit.
 (def- xf-fb-scenarios ((p sc/Program)) -> (list str)
-  (whole-and-split p "unsplit_xf_fb_loop" "split_6_9_7_10_xf_fb_loop" (list (clean-signal 32 1 0 nil)) (list 6 9 7 10)
+  (whole-and-split p "unsplit_xf_fb_loop" "split_6_9_7_10_xf_fb_loop" (list (clean-signal 32 1)) (list 6 9 7 10)
     (->> (ses-init p)
-         (ses-push p (bank-sec 4 0 (list 0.7 0.05 0.0 -0.2 0.05)))
-         (ses-push p (bank-sec 7 0 (list 0.35 0.0 0.0 -0.1 0.0))))))
+         (ses-push p (section-events 0 0 4 (list 0.7 0.05 0.0 -0.2 0.05)))
+         (ses-push p (section-events 0 0 7 (list 0.35 0.0 0.0 -0.1 0.0))))))
 
 ;; Scenario 12 (`ping_pong`): cross-coupled stereo fractional feedback delay loop.
 (def- ping-pong-program () -> sc/Program
@@ -572,20 +535,13 @@
                    (gr/make-gparam 1 "dr" 1.0 16.0 3.25 0.0)
                    (gr/make-gparam 2 "fb0" -0.9 0.9 0.0 1.0)
                    (gr/make-gparam 3 "g" 0.0 2.0 0.6 0.0)))
-         (n0 (gr/make-gnode 0 "dl_l" (gr/NDelayFrac 1 16 0 2) (list (gr/GNodePort 4 0))))
-         (n1 (gr/make-gnode 1 "dl_r" (gr/NDelayFrac 1 16 1 2) (list (gr/GNodePort 5 0))))
-         (n2 (gr/make-gnode 2 "gl" (gr/NGain 1 3) (list (gr/GNodePort 0 0))))
-         (n3 (gr/make-gnode 3 "gr" (gr/NGain 1 3) (list (gr/GNodePort 1 0))))
-         (n4 (gr/make-gnode 4 "ml" (gr/NMix 2 1) (list (gr/GIn 0) (gr/GNodePort 3 0))))
-         (n5 (gr/make-gnode 5 "mr" (gr/NMix 2 1) (list (gr/GIn 1) (gr/GNodePort 2 0))))
-         (g (gr/make-graph "adsp_pingpong" 64 2 2 (list 48000) 5 16 8 nil 65536 ps nil
-                           (list n0 n1 n2 n3 n4 n5) (list (gr/GNodePort 4 0) (gr/GNodePort 5 0)))))
-    (must-lower g)))
+         )
+    (must-lower (ping-pong-graph ps))))
 
 ;; Scenarios for `ping_pong`: live delay-time modulation inside a cross-coupled fractional feedback loop.
 (def- ping-pong-scenarios ((p sc/Program)) -> (list str)
   (whole-and-split p "unsplit_ping_pong" "split_5_8_11_ping_pong"
-    (list (clean-signal 24 0 0 nil) (clean-signal 24 5 0 nil)) (list 5 8 11)
+    (list (clean-signal 24 0) (clean-signal 24 5)) (list 5 8 11)
     (ses-push p (list (ev-param 0 7 4.25) (ev-param 3 13 0.4)) (ses-init p))))
 
 ;; LICM & hygienic unrolling regression program (`adsp_licm_hyg`): exercises:
@@ -595,31 +551,15 @@
 ;;   - BOTH `then` (`i == 0`) and `else` (`i == 1`) arms live-executed and accumulated into `outv`,
 ;;   - AND `i32` index local `j` referenced via `IVar` inside `(IMask 1 (IVar "j"))`.
 (def- licm-hyg-program () -> sc/Program
-  (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+  (let* ((f32 (ir/TF32))
          (regs (list (ir/make-region "pr" (ir/EF32) 2 16 (ir/KParam) "")))
-         (body (list (ir/SLet "%l_0" f32 (ir/XLoad f32 "pr" (ir/IConst 1)))
-                     (ir/SLet "u0_0_x" f32 (ir/XIn 0))
-                     (ir/SLet "outv" f32 (ir/XF32 0))
-                     (ir/SFor "i" 2
-                       (list (ir/SLet "x" f32 (ir/XF32 (fe/f32-bits 1.0)))
-                             (ir/SLet "t_a" f32 (ir/XIn 0))
-                             (ir/SLet "j" i32 (ir/XInt i32 1))
-                             (ir/SIf (ir/XICmp (ir/ILtS) i32 (ir/XIdx (ir/IVar "i")) (ir/XInt i32 1))
-                               (list (ir/SLet "a" f32 (ir/XF32 (fe/f32-bits 9.0)))
-                                     (ir/SSet "outv" (ir/XFBin (ir/FAdd) f32 (ir/XVar "t_a")
-                                                       (ir/XLoad f32 "pr" (ir/IMask 1 (ir/IVar "j"))))))
-                               (list (ir/SLet "a" f32 (ir/XF32 (fe/f32-bits 2.0)))
-                                     (ir/SSet "outv" (ir/XFBin (ir/FAdd) f32 (ir/XVar "outv")
-                                                       (ir/XFBin (ir/FAdd) f32 (ir/XVar "a") (ir/XVar "x"))))))))
-                     (ir/SOut 0 (ir/XFBin (ir/FAdd) f32
+         (body (append (cons (ir/SLet "%l_0" f32 (ir/XLoad f32 "pr" (ir/IConst 1)))
+                       (licm-hyg-loop 1 (ir/XFBin (ir/FAdd) f32 (ir/XVar "outv")
+                                        (ir/XFBin (ir/FAdd) f32 (ir/XVar "a") (ir/XVar "x")))))
+                       (list (ir/SOut 0 (ir/XFBin (ir/FAdd) f32
                                   (ir/XFBin (ir/FAdd) f32 (ir/XVar "u0_0_x") (ir/XVar "%l_0"))
-                                  (ir/XVar "outv")))))
-         (k (ir/make-kernel "adsp_licm_hyg" 16 1 1 (list 48000) 4 8 4 nil 16384 regs
-              (list (ir/make-step "n0" (ir/SKFrame) 1 1 body))))
-         (p (sc/program-build k 0
-              (list (sc/make-paramspec 0 "p0" "pr" 0 0.0 2.0 0.25 t 0.0)
-                    (sc/make-paramspec 1 "p1" "pr" 1 0.0 2.0 0.5 t 0.0))
-              nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil)))
+                                  (ir/XVar "outv"))))))
+         (p (licm-hyg-build nil regs body)))
     (if (null (sc/program-violations p)) p
       (error (cat "licm-hyg-program invalid: " (car (sc/program-violations p)))))))
 
@@ -627,7 +567,7 @@
 (def- licm-hyg-scenarios ((p sc/Program)) -> (list str)
   (list (scenario "licm_hyg_unroll_seg"
           (->> (ses-init p) (ses-push p (list (ev-param 1 6 1.25)))
-               (ses-proc p (list (clean-signal 16 2 0 nil)) 16) (ses-check p)))))
+               (ses-proc p (list (clean-signal 16 2)) 16) (ses-check p)))))
 
 ;; Scenario for `r1_sound`: two 6-frame calls (12 frames total, wrapping cap=8 delay rings & checking `_adsp_sched`)
 ;; across hostile `[qNaN, -0.0, +0.0, -Inf, +Inf, 0.5]` and `[-0.5, subnormal, +1.0, -1.0, 0.25, -0.25]`.
@@ -644,7 +584,7 @@
 ;; Scenario for `adsp_xf_safe`: trigger bank swap A(2^-100)->B(0.0) at frame 2 (`fade_len=2`), verify frames 0..5.
 (def- xf-safe-scenarios ((p sc/Program)) -> (list str)
   (list (scenario "xf_safe_flush_2_neg101"
-          (->> (ses-init p) (ses-push p (bank-sec 2 0 (list 0.0)))
+          (->> (ses-init p) (ses-push p (section-events 0 0 2 (list 0.0)))
                (ses-proc p (list (list 0.0 0.0 0.0 0.0 0.0 0.0)) 6) (ses-check p)))))
 
 ;; Ring-drain unguarded NaN regression (`adsp_rd_nan_u`): `SKBlock 4` writes non-canonical qNaN `0x7fc01234`
@@ -744,13 +684,13 @@
       (case-of tdir "biquad8" (must-lower (kw1/w1-biquad8-graph nil)) biquad8-scenarios)
       (case-of tdir "svf16" (must-lower (kw1/w2-svf16-graph nil)) svf16-scenarios)
       (case-of tdir "delay" (must-lower (kw1/w1-delay-graph nil)) delay-scenarios)
-      (case-of tdir "core_chain" (core-chain-program) core-chain-scenarios)
+      (case-of tdir "core_chain" (core-chain-program "adsp_core_chain_u" nil) core-chain-scenarios)
       (case-of tdir "ops_u" (ops-unfused-program) ops-u-scenarios)
       (case-of tdir "whole_bank_u" (whole-bank-program) whole-bank-scenarios)
       (case-of tdir "partial_multi_u" (partial-multi-program) partial-multi-scenarios)
       (case-of tdir "synth64" (kw2/w3-synth64 nil) synth64-scenarios)
       (case-of tdir "comp_lim" (kw2/w6-comp-lim nil) comp-lim-scenarios)
-      (case-of tdir "xf_fb_loop" (xf-fb-loop-program) xf-fb-scenarios)
+      (case-of tdir "xf_fb_loop" (must-lower (xf-fb-graph nil 32 0.0 8 8)) xf-fb-scenarios)
       (case-of tdir "ping_pong" (ping-pong-program) ping-pong-scenarios)
       (case-of tdir "licm_hyg" (licm-hyg-program) licm-hyg-scenarios)
       (case-of tdir "r1_sound" (r1-sound-program nil) r1-sound-scenarios)

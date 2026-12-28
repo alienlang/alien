@@ -13,6 +13,7 @@
 ;;; main returns 0 when every group passes, else the 1-based index of the first failing group.
 
 (import ml.math_pure :as mp)
+(import dsp.sample_helpers :only (sample-vector xorshift32 Sig sig keep ref-soft))
 (import audio_rt.ir :as ir)
 (import audio_rt.nodes_fft :as nf)
 (import audio_rt.sched :as sc)
@@ -111,11 +112,9 @@
 
 ;; Input frame i of side c: three sines, slow enough that neighbours in the ring are close, and different on each side.
 (def- hum ((i i64) (c i64)) -> f64 (let ((x (f64 (if (fx= c 0) i (fx+ (fx/ (fx* 5 i) 4) 300))))) (f64+ (f64* 0.5 (mp/sin (f64* 0.0123 x))) (f64+ (f64* 0.3 (mp/sin (f64* 0.0311 x))) (f64* 0.2 (mp/sin (f64* 0.0043 x)))))))
-(def- hums ((c i64) (i i64) (n i64) (out !f64-vec)) -> f64-vec (if (fx>= i n) out (hums c (fx+ i 1) n (f64-vec-set out i (hum i c)))))
 ;; Random word of frame i: 32 bits, shifted by 13 up, 17 down and 5 up from the one before, from a fixed start.
-(def- word-after ((w i64)) -> i64 (let* ((m 4294967295) (a (fxand (fxxor w (fxshl w 13)) m)) (b (fxxor a (fxshr a 17)))) (fxand (fxxor b (fxshl b 5)) m)))
 ;; The words of the frames at which grains start, every 257th.
-(def- births ((i i64) (n i64) (w i64) (out !i64-vec)) -> i64-vec (if (fx>= i n) out (let ((w1 (word-after w))) (births (fx+ i 1) n w1 (if (fx= (fxmod i 257) 0) (i64-vec-set out (fx/ i 257) w1) out)))))
+(def- births ((i i64) (n i64) (w i64) (out !i64-vec)) -> i64-vec (if (fx>= i n) out (let ((w1 (xorshift32 w))) (births (fx+ i 1) n w1 (if (fx= (fxmod i 257) 0) (i64-vec-set out (fx/ i 257) w1) out)))))
 ;; What stands at place q of the ring once frame i is written.
 (def- ring ((x f64-vec) (i i64) (q i64)) -> f64 (at0 x (fx- i (fxmod (fx+ 32768 (fx- (fxmod i 16384) (fxmod q 16384))) 16384))))
 ;; Grain born at frame b, at age a: 64 frames back and further by the spray, then forward by the rate, under a Hann window over its 1024 frames.
@@ -131,7 +130,7 @@
 (def- cloud-ok ((out f64-vec) (x f64-vec) (c i64) (n i64) (i i64) (ws i64-vec) (spray f64) (rate f64) (mix f64)) -> bool
   (or (fx>= i n) (and (near-abs (f64-vec-ref out (fx+ (fx* c n) i)) (f64+ (f64* (f64* 0.5 mix) (cloud x c i (fx* 257 (fx/ i 257)) ws spray rate 0.0)) (f64* (f64- 1.0 mix) (f64-vec-ref x i))) 0.0002) (cloud-ok out x c n (fx+ i 1) ws spray rate mix))))
 (def- grains ((n i64) (spray f64) (rate f64) (mix f64)) -> bool
-  (let* ((p (syn/granular-program t)) (l (hums 0 0 n (f64-vec-make n 0.0))) (r (hums 1 0 n (f64-vec-make n 0.0))) (ws (births 0 n 2463534242 (i64-vec-make (fx+ 1 (fx/ n 257)) 0))) (st (setp p (start p 48000) (list (cons 0 4.0) (cons 1 1024.0) (cons 2 rate) (cons 3 spray) (cons 4 mix))))
+  (let* ((p (syn/granular-program t)) (l (sample-vector n (lambda ((i i64)) -> f64 (hum i 0)))) (r (sample-vector n (lambda ((i i64)) -> f64 (hum i 1)))) (ws (births 0 n 2463534242 (i64-vec-make (fx+ 1 (fx/ n 257)) 0))) (st (setp p (start p 48000) (list (cons 0 4.0) (cons 1 1024.0) (cons 2 rate) (cons 3 spray) (cons 4 mix))))
          (out (collect p st (list l r) 0 (fx/ n 128) (f64-vec-make (fx* 2 n) 0.0))))
     (and (cloud-ok out l 0 n 0 ws spray rate mix) (cloud-ok out r 1 n 0 ws spray rate mix))))
 ;; Once past the end of the ring without spray, and once with spray, slow, and mixed with the input.
@@ -141,19 +140,18 @@
 
 (def- clamp ((x f64) (m f64)) -> f64 (cond ((f64> x m) m) ((f64< x (f64- 0.0 m)) (f64- 0.0 m)) (t x)))
 ;; The rational tanh of the nodes: z (27 + z^2) / (27 + 9 z^2) on [-3, 3].
-(def- soft ((x f64)) -> f64 (let* ((z (clamp x 3.0)) (q (f64* z z))) (f64/ (f64* z (f64+ 27.0 q)) (f64+ 27.0 (f64* 9.0 q)))))
 ;; Input u of the first stage: the root of u + k (G^4 soft(u) + s) = x, by halving. The left side rises with u.
 (def- root ((k f64) (g4 f64) (s f64) (x f64) (a f64) (b f64) (n i64)) -> f64
   (let ((u (f64* 0.5 (f64+ a b))))
     (cond
       ((fx= n 0) u)
-      ((f64< (f64+ u (f64* k (f64+ (f64* g4 (soft u)) s))) x)
+      ((f64< (f64+ u (f64* k (f64+ (f64* g4 (ref-soft u)) s))) x)
        (root k g4 s x u b (fx- n 1)))
       (t (root k g4 s x a u (fx- n 1))))))
 ;; Next states and output of one frame. s holds the four states, and the output comes fifth.
 (def- ladder-step ((s f64-vec) (g f64) (k f64) (x f64)) -> f64-vec
   (let* ((s0 (f64-vec-ref s 0)) (s1 (f64-vec-ref s 1)) (s2 (f64-vec-ref s 2)) (s3 (f64-vec-ref s 3)) (sum (f64* (f64- 1.0 g) (f64+ s3 (f64* g (f64+ s2 (f64* g (f64+ s1 (f64* g s0)))))))) (u (root k (f64* (f64* g g) (f64* g g)) sum x -3.0 3.0 40)))
-    (stages s g 0 (soft u) (f64-vec-make 5 0.0))))
+    (stages s g 0 (ref-soft u) (f64-vec-make 5 0.0))))
 (def- stages ((s f64-vec) (g f64) (i i64) (in f64) (out !f64-vec)) -> f64-vec
   (if (fx= i 4) (f64-vec-set out 4 in)
     (let* ((v (f64* g (f64- in (f64-vec-ref s i)))) (y (clamp (f64+ v (f64-vec-ref s i)) 4.0))) (stages s g (fx+ i 1) y (f64-vec-set out i (clamp (f64+ y v) 4.0))))))
@@ -187,7 +185,7 @@
     (let ((i (fx- m j))) (fir h up x m (fx+ j 1) (f64+ acc (f64* (f64-vec-ref h j) (if up (if (fx= (fxand i 1) 0) (at0 x (fx/ (if (fx< i 0) -2 i) 2)) 0.0) (at0 x i))))))))
 ;; Shaped signal at the double rate: drive 3, the given bias, level at rest removed. Before the start it is at rest.
 (def- shaped ((h f64-vec) (x f64-vec) (bias f64) (m i64) (n i64) (out !f64-vec)) -> f64-vec
-  (if (fx>= m n) out (shaped h x bias (fx+ m 1) n (f64-vec-set out m (f64- (soft (f64+ bias (f64* 3.0 (f64* 2.0 (fir h t x m 0 0.0))))) (soft bias))))))
+  (if (fx>= m n) out (shaped h x bias (fx+ m 1) n (f64-vec-set out m (f64- (ref-soft (f64+ bias (f64* 3.0 (f64* 2.0 (fir h t x m 0 0.0))))) (ref-soft bias))))))
 ;; Down to the single rate, through the DC blocker y' = v' - v + 0.995 y, at level 0.7, and mixed 3 to 1 with the input 15 frames back. Side c.
 (def- tape-ok ((h f64-vec) (x f64-vec) (w f64-vec) (out f64-vec) (c i64) (i i64) (v f64) (y f64)) -> bool
   (or (fx>= i 384)
@@ -206,10 +204,7 @@
 
 ;; ---- 6. Shimmer ----
 
-;; All signals of both sides in one map, by signal number and frame: 0 delay line, 1 tap, 2 to 5 inside the allpass sections. Side 1 adds 8.
-(type Sig (map i64 f64))
-(def- sig ((m Sig) (k i64) (i i64)) -> f64 (if (fx< i 0) 0.0 (or (get m (fx+ (fx* 8192 k) i)) 0.0)))
-(def- keep ((m Sig) (k i64) (i i64) (x f64)) -> Sig (put m (fx+ (fx* 8192 k) i) x))
+;; Signal 0 is the delay line, 1 is the tap and 2 to 5 are the allpass lines. Side 1 adds 8.
 ;; An octave up: two readers of the tap signal that run towards the present and restart every 1024 frames, half a turn apart. Their Hann
 ;; weights add up to 1 and change every four frames.
 (def- octave ((m Sig) (c i64) (i i64)) -> f64
@@ -226,7 +221,7 @@
 ;; its bound of 0.92.
 (def- shimmer-ok ((m Sig) (xl f64-vec) (xr f64-vec) (g f64) (out f64-vec) (n i64) (i i64) (hot i64)) -> i64
   (if (fx>= i n) hot
-    (let* ((l (wet m 0 i 1501 0.46484375 (list 211 317 439 563))) (r (wet (cdr l) 8 i 1032 0.257080078125 (list 227 331 457 577))) (a (f64-vec-ref xl i)) (b (f64-vec-ref xr i)) (fl (f64* g (soft (car r)))) (fr (f64* g (soft (car l)))))
+    (let* ((l (wet m 0 i 1501 0.46484375 (list 211 317 439 563))) (r (wet (cdr l) 8 i 1032 0.257080078125 (list 227 331 457 577))) (a (f64-vec-ref xl i)) (b (f64-vec-ref xr i)) (fl (f64* g (ref-soft (car r)))) (fr (f64* g (ref-soft (car l)))))
       (if (and (near-abs (f64-vec-ref out i) (f64+ (f64* 0.3 (car l)) (f64* 0.7 a)) 0.0005) (near-abs (f64-vec-ref out (fx+ n i)) (f64+ (f64* 0.3 (car r)) (f64* 0.7 b)) 0.0005))
         (shimmer-ok (keep (keep (cdr r) 0 i (f64+ a fl)) 8 i (f64+ b fr)) xl xr g out n (fx+ i 1) (if (f64> (fabs fr) 0.9) (fx+ hot 1) hot)) -1))))
 ;; Delays of 1501.46484375 frames on the left and 11/16 of that on the right. The knob for feedback goes in behind the parameter's own limits.

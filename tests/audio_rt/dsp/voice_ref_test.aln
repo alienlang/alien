@@ -8,6 +8,7 @@
 ;;; main returns 0 when every group passes, else the 1-based index of the first failing group.
 
 (import ml.math_pure :as mp)
+(import dsp.sample_helpers :only (vec-samples drop-n Sig sig keep))
 (import audio_rt.ir :as ir)
 (import audio_rt.eval :as ev)
 (import audio_rt.sched :as sc)
@@ -18,14 +19,10 @@
 (import audio_rt_test_helpers :only (first-fail rep-f fabs))
 
 ;; Numbers i..i+n-1 of x.
-(def- part ((x f64-vec) (i i64) (n i64)) -> (list f64) (if (fx= n 0) nil (cons (f64-vec-ref x i) (part x (fx+ i 1) (fx- n 1)))))
 
 ;; ---- 1. Reverb ----
 
 ;; Signals in one map, by signal number and frame. Side s has combs at 32 s, their filters at 32 s + 8 and allpass lines at 32 s + 16.
-(type Sig (map i64 f64))
-(def- sig ((m Sig) (k i64) (i i64)) -> f64 (if (fx< i 0) 0.0 (or (get m (fx+ (fx* 8192 k) i)) 0.0)))
-(def- keep ((m Sig) (k i64) (i i64) (x f64)) -> Sig (put m (fx+ (fx* 8192 k) i) x))
 ;; Combs with feedback fb and damping d. Returns the sum of their outputs.
 (def- combs ((m Sig) (k i64) (i i64) (ds (list i64)) (in f64) (fb f64) (d f64) (acc f64)) -> (pair f64 Sig)
   (if (null ds) (cons acc m)
@@ -39,7 +36,7 @@
   (if (fx>= i 4096) t
     (let ((j (fxmod i 128)))
       (if (null o)
-        (let ((r (run-block p (if (fx= i 2560) (setp p st (list (cons 5 1.0))) st) (list (part xl i 128) (part xr i 128)) 128))) (reverb-ok p (sc/schedout-state r) m xl xr cs as spread i (cons (out-chan r 0) (out-chan r 1))))
+        (let ((r (run-block p (if (fx= i 2560) (setp p st (list (cons 5 1.0))) st) (list (vec-samples xl i (fx+ i 128)) (vec-samples xr i (fx+ i 128))) 128))) (reverb-ok p (sc/schedout-state r) m xl xr cs as spread i (cons (out-chan r 0) (out-chan r 1))))
         (let* ((l (f64-vec-ref xl i)) (r (f64-vec-ref xr i)) (still (fx>= i 2560)) (in (if still 0.0 (f64* 0.015 (f64+ l r)))) (a (side m 0 i cs as in still)) (b (side (cdr a) 1 i (later cs spread) (later as spread) in still)))
           (and (near-abs (f64-vec-ref (car o) j) (f64+ (f64* 1.2 (car a)) (f64+ (f64* 0.3 (car b)) (f64* 0.5 l))) 0.00001) (near-abs (f64-vec-ref (cdr o) j) (f64+ (f64* 1.2 (car b)) (f64+ (f64* 0.3 (car a)) (f64* 0.5 r))) 0.00001)
                (reverb-ok p st (cdr b) xl xr cs as spread (fx+ i 1) (if (fx= j 127) nil o))))))))
@@ -81,7 +78,7 @@
 (def- joined ((c f64-vec) (bs (list f64-vec)) (i i64) (out !f64-vec)) -> f64-vec (if (fx>= i (f64-vec-len out)) out (joined c bs (fx+ i 1) (f64-vec-set out i (join c bs i 0 0.0)))))
 (def- bands-run ((p sc/Program) (st sc/SchedState) (x f64-vec) (bs (list f64-vec)) (y f64-vec) (k i64)) -> bool
   (or (fx= k 3)
-    (let ((s (sc/schedout-state (run-block p st (list (part x (fx* 480 k) 480)) 480))))
+    (let ((s (sc/schedout-state (run-block p st (list (vec-samples x (fx* 480 k) (fx+ (fx* 480 k) 480))) 480))))
       (and (equal-part (region s "b0") (nth 0 bs) (fx* 160 k) 0) (equal-part (region s "b1") (nth 1 bs) (fx* 160 k) 0) (equal-part (region s "b2") (nth 2 bs) (fx* 160 k) 0)
            (equal-part (region s "back") y (fx* 480 k) 0) (bands-run p s x bs y (fx+ k 1))))))
 (def- t-bands ((fused bool)) -> bool
@@ -117,7 +114,6 @@
 (def- moved ((a sc/SchedState) (b sc/SchedState)) -> bool (not (equal-part (region a "aec_wr") (region b "aec_wr") 0 0)))
 ;; Echo of 40 frames and half the level, with own speech of the given size on top.
 (def- mic ((far (list f64)) (old (list f64)) (own (list f64)) (size f64)) -> (list f64) (if (null far) nil (cons (f64+ (f64* 0.5 (car old)) (f64* size (car own))) (mic (cdr far) (cdr old) (cdr own) size))))
-(def- last-40 ((xs (list f64)) (i i64)) -> (list f64) (cond ((null xs) nil) ((fx< i 88) (last-40 (cdr xs) (fx+ i 1))) (t (cons (car xs) (last-40 (cdr xs) (fx+ i 1))))))
 ;; Block k of a plan: own speech from 60 on and again from 128 on, a gap in the capture at 75 to 77, a silent far end from 110 on. Counters are
 ;; set at a few blocks, also far outside their range. At 128 the filter counts as adapted, so that the detector hears the speech.
 (def- plan-size ((k i64)) -> f64 (if (or (and (fx>= k 60) (fx< k 110)) (fx>= k 128)) 1.5 0.0))
@@ -136,7 +132,7 @@
            (c (clamp (meta st 2) 24)) (e (clamp (meta st 4) 6)) (q (clamp (meta st 3) 10)) (turn (and ok (fx<= k 121))))
       (and (fx= (meta st1 2) (if ok (dt-next k c) c)) (fx= (meta st1 4) (if ok (dv-next k e) e)) (fx= (meta st1 3) (cond ((not turn) (meta st 3)) ((fx= q 10) 0) (t (fx+ q 1))))
                (or (not turn) (fx>= k 60) (not (moved st st1)) (trimmed st1 (fx+ q 1)))
-        (aec-run p st1 (fx+ k 1) (cdr own) (last-40 (car fr) 0) (if turn (fxor turns (fxshl 1 (fx+ q 1))) turns))))))
+        (aec-run p st1 (fx+ k 1) (cdr own) (drop-n (car fr) 88) (if turn (fxor turns (fxshl 1 (fx+ q 1))) turns))))))
 (def- t-aec () -> bool (let ((p (aec/w9-aec-program 16000 t))) (aec-run p (start p 16000) 0 2 (rep-f 40 0.0 nil) 0)))
 
 ;; Entry point: 0 when every group passes.

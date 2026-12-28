@@ -1,17 +1,28 @@
 ;;; Shared pure operations on sample lists used by audio runtime tests.
 
 (module dsp.sample_helpers
-  (export all-finite near drop-n sample-energy)
+  (export finite-p finite-in-range-p all-finite near drop-n sample-energy max-abs
+    sample-list sample-vector vec-samples hostile-samples xorshift32 ref-tanh ref-logistic impulse samples-near lists-near
+    vector-power fir-at ref-soft Sig sig keep)
 
   (import audio_rt.f32_exact :as fe)
+  (import audio_rt_test_helpers :only (fabs rep-f))
+  (import ml.math_pure :as mp)
+
+  ;; Subtracting a finite number from itself gives zero.
+  (def finite-p ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+  ;; Inclusive limits, with explicit rejection of non-finite samples.
+  (def finite-in-range-p ((x f64) (lo f64) (hi f64)) -> bool
+    (and (finite-p x) (not (f64< x lo)) (not (f64> x hi))))
 
   ;; True when every sample in xs is finite.
   (def all-finite ((xs (list f64))) -> bool
-    (or (null xs) (and (f64= (f64- (car xs) (car xs)) 0.0) (all-finite (cdr xs)))))
+    (or (null xs) (and (finite-p (car xs)) (all-finite (cdr xs)))))
 
   ;; True when both samples are finite and their absolute difference is strictly below tol.
   (def near ((a f64) (b f64) (tol f64)) -> bool
-    (and (f64= (f64- a a) 0.0) (f64= (f64- b b) 0.0) (f64< (fe/f-abs (f64- a b)) tol)))
+    (and (finite-p a) (finite-p b) (f64< (fe/f-abs (f64- a b)) tol)))
 
   ;; Return the suffix after dropping up to n samples.
   (def drop-n ((xs (list f64)) (n i64)) -> (list f64)
@@ -21,4 +32,82 @@
   (def sample-energy ((xs (list f64)) (acc f64)) -> f64
     (if (null xs) acc
       (let ((v (car xs)))
-        (if (not (f64= (f64- v v) 0.0)) -1.0 (sample-energy (cdr xs) (f64+ acc (f64* v v))))))))
+        (if (not (finite-p v)) -1.0 (sample-energy (cdr xs) (f64+ acc (f64* v v)))))))
+
+  ;; Maximum absolute sample value, or -1.0 if any sample is non-finite.
+  (def max-abs ((xs (list f64)) (best f64)) -> f64
+    (if (null xs) best
+      (let* ((x (car xs)) (a (fabs x)))
+        (if (finite-p x) (max-abs (cdr xs) (if (f64> a best) a best)) -1.0))))
+
+  ;; Generate samples in index order without growing the stack.
+  (def- sample-list-loop ((i i64) (end i64) (f (fn (i64) f64)) (acc (list f64))) -> (list f64)
+    (if (fx>= i end) (reverse acc)
+      (sample-list-loop (fx+ i 1) end f (cons (funcall f i) acc))))
+  (def sample-list ((i i64) (end i64) (f (fn (i64) f64))) -> (list f64)
+    (sample-list-loop i end f nil))
+
+  ;; Build an unboxed vector from a per-sample formula.
+  (def- sample-vector-loop ((i i64) (n i64) (f (fn (i64) f64)) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (sample-vector-loop (fx+ i 1) n f (f64-vec-set out i (funcall f i)))))
+  (def sample-vector ((n i64) (f (fn (i64) f64))) -> f64-vec
+    (sample-vector-loop 0 n f (f64-vec-make n 0.0)))
+
+  ;; Copy a half-open vector slice to a sample list.
+  (def vec-samples ((v f64-vec) (i i64) (end i64)) -> (list f64)
+    (sample-list i end (lambda ((k i64)) -> f64 (f64-vec-ref v k))))
+
+  ;; A single impulse followed by silence.
+  (def impulse ((n i64) (amp f64)) -> (list f64) (cons amp (rep-f (fx- n 1) 0.0 nil)))
+
+  ;; Check the selected sample indices with one strict absolute tolerance.
+  (def samples-near ((xs (list f64)) (cases (list (pair i64 f64))) (tol f64)) -> bool
+    (or (null cases)
+        (and (near (nth (car (car cases)) xs) (cdr (car cases)) tol)
+             (samples-near xs (cdr cases) tol))))
+
+  ;; Check every sample and require both signals to end together.
+  (def lists-near ((a (list f64)) (b (list f64)) (tol f64)) -> bool
+    (if (or (null a) (null b)) (and (null a) (null b))
+      (and (near (car a) (car b) tol) (lists-near (cdr a) (cdr b) tol))))
+
+  ;; The NaN, infinities and subnormal used in the DSP edge fixtures.
+  (def hostile-samples () -> (list f64)
+    (list (f64/ 0.0 0.0) (f64/ 1.0 0.0) (f64/ -1.0 0.0) 1.0e-42))
+
+  ;; Advance a 32-bit xorshift state with the 13/17/5 shifts.
+  (def xorshift32 ((s i64)) -> i64
+    (let* ((a (fxand (fxxor s (fxshl s 13)) 4294967295))
+           (b (fxxor a (fxshr a 17))))
+      (fxand (fxxor b (fxshl b 5)) 4294967295)))
+
+  ;; Scalar f64 reference activations shared by the two recurrent-network suites.
+  (def ref-tanh ((x f64)) -> f64
+    (cond ((f64> x 18.0) 1.0) ((f64< x -18.0) -1.0)
+          (t (let ((e (mp/exp (f64* 2.0 x)))) (f64/ (f64- e 1.0) (f64+ e 1.0))))))
+  (def ref-logistic ((x f64)) -> f64
+    (f64+ 0.5 (f64* 0.5 (ref-tanh (f64* 0.5 x)))))
+
+  ;; Accumulate the energy in an unboxed sample vector.
+  (def vector-power ((v f64-vec) (i i64) (acc f64)) -> f64
+    (if (fx>= i (f64-vec-len v)) acc
+      (let ((x (f64-vec-ref v i)))
+        (vector-power v (fx+ i 1) (f64+ acc (f64* x x))))))
+
+  ;; Scalar reference convolution through the available past samples.
+  (def fir-at ((h f64-vec) (x f64-vec) (i i64) (j i64) (acc f64)) -> f64
+    (if (or (fx< i 0) (fx>= j (f64-vec-len h))) acc
+      (fir-at h x (fx- i 1) (fx+ j 1) (f64+ acc (f64* (f64-vec-ref h j) (f64-vec-ref x i))))))
+
+  ;; Independent scalar soft-clip reference for the synth and stereo effects.
+  (def ref-soft ((x f64)) -> f64
+    (let* ((z (cond ((f64> x 3.0) 3.0) ((f64< x -3.0) -3.0) (t x))) (q (f64* z z)))
+      (f64/ (f64* z (f64+ 27.0 q)) (f64+ 27.0 (f64* 9.0 q)))))
+
+  ;; Reference delay lines indexed by signal number and absolute frame.
+  (type Sig (map i64 f64))
+  (def sig ((m Sig) (k i64) (i i64)) -> f64
+    (if (fx< i 0) 0.0 (or (get m (fx+ (fx* 8192 k) i)) 0.0)))
+  (def keep ((m Sig) (k i64) (i i64) (x f64)) -> Sig
+    (put m (fx+ (fx* 8192 k) i) x)))
