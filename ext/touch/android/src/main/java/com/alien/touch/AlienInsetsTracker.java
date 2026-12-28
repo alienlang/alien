@@ -17,13 +17,6 @@ public final class AlienInsetsTracker {
             this.keyboardBottomQ4 = keyboardBottomQ4; this.measureEnvGen = measureEnvGen;
         }
 
-        public boolean geometryEquals(Env o) {
-            return o != null && scaleQ4 == o.scaleQ4 && wQ4 == o.wQ4 && hQ4 == o.hQ4
-                && safeTopQ4 == o.safeTopQ4 && safeBottomQ4 == o.safeBottomQ4
-                && safeLeftQ4 == o.safeLeftQ4 && safeRightQ4 == o.safeRightQ4
-                && keyboardBottomQ4 == o.keyboardBottomQ4;
-        }
-
         /** The 9 am_and_s_env words [scale, w, h, top, bottom, left, right, keyboard, gen] of this env. */
         long[] words() {
             return new long[]{scaleQ4, wQ4, hQ4, safeTopQ4, safeBottomQ4, safeLeftQ4, safeRightQ4, keyboardBottomQ4,
@@ -36,18 +29,15 @@ public final class AlienInsetsTracker {
         public RootRect(int xQ4, int yQ4, int wQ4, int hQ4) { this.xQ4 = xQ4; this.yQ4 = yQ4; this.wQ4 = wQ4; this.hQ4 = hQ4; }
     }
 
-    /* Env generation state machine in am_and_s_ins (am_android_leaf_s.aln): st words 0..8 / 9 committed env /
-     * presence, 10..18 / 19 pending env / presence, 20 next_gen, 21 forced-bump latch. */
-    private static final int INS_SET = 0, INS_BUMP = 1, INS_SYNC = 2, INS_COMMIT = 3, INS_CHECK = 4;
+    /* State words follow am_and_s_ins in am_android_leaf_s.aln. */
+    private static final int INS_SET = 0, INS_BUMP = 1, INS_SYNC = 2, INS_COMMIT = 3, INS_CHECK = 4, INS_PUBLISH = 5;
     private static final String[] INS_ERR = {"", "", "measure_env_gen rollover limit reached",
         "no pending or committed Wave 3 environment"};
     private final long[] st = new long[22];
     private long faultedCodeEpoch, faultedEnvGen;
-    private boolean hasFaultedEnv;
 
     public AlienInsetsTracker() { st[20] = DEFAULT_MEASURE_ENV_GEN; }
 
-    /** Run tracker op on st (a = optional input words); ISE on rollover (-2) or with no env at all (-3). */
     private long ins(int op, long[] a, long v) {
         long r = AlienJniBridge.leafCall(AlienJniBridge.LEAF_INSETS, a, 0, (a != null) ? a.length : 0, st, null,
             op, v, 0L, 0L, 0L, 0L);
@@ -55,7 +45,6 @@ public final class AlienInsetsTracker {
         return r;
     }
 
-    /** Snapshot of the env at state word w (0 committed, 10 pending), or null when absent. */
     private Env envAt(int w) {
         return (st[w + 9] == 0L) ? null : new Env((int) st[w], (int) st[w + 1], (int) st[w + 2], (int) st[w + 3],
             (int) st[w + 4], (int) st[w + 5], (int) st[w + 6], (int) st[w + 7], st[w + 8]);
@@ -158,21 +147,30 @@ public final class AlienInsetsTracker {
         return envAt(0);
     }
 
+    void commitTuple(Env staged, boolean keepInvalidation) {
+        if (ins(INS_PUBLISH, staged.words(), keepInvalidation ? 1L : 0L) != 0L) {
+            throw new IllegalStateException("could not commit staged Wave 3 environment");
+        }
+        clearFaultedEnv();
+    }
+
     /** AM_OK, AM_ERR_INVALID (invalid env) or AM_ERR_MEASURE_ENV (older gen, or same gen with new geometry). */
     public int validateStaged(Env staged) {
         return (staged == null) ? AmProtocol.AM_ERR_INVALID : (int) ins(INS_CHECK, staged.words(), 0L);
     }
 
     public void markEnvGenFaulted(long codeEpoch, long measureEnvGen) {
-        hasFaultedEnv = true; faultedCodeEpoch = codeEpoch; faultedEnvGen = measureEnvGen;
+        faultedCodeEpoch = codeEpoch; faultedEnvGen = measureEnvGen;
     }
 
     public boolean isEnvGenFaulted(long codeEpoch, long measureEnvGen) {
-        return hasFaultedEnv && faultedCodeEpoch == codeEpoch && faultedEnvGen == measureEnvGen;
+        return faultedEnvGen != 0L && faultedCodeEpoch == codeEpoch && faultedEnvGen == measureEnvGen;
     }
 
-    public void clearFaultedEnv() { hasFaultedEnv = false; faultedCodeEpoch = 0L; faultedEnvGen = 0L; }
+    public void clearFaultedEnv() { faultedEnvGen = 0L; }
     public Env getCommitted()     { return envAt(0); }
     public Env getPending()       { return envAt(10); }
+    public boolean isInvalidated() { return st[21] != 0L; }
     public long getNextGen()      { return st[20]; }
+    long stamp()                  { return (st[20] << 1) | st[21]; }
 }

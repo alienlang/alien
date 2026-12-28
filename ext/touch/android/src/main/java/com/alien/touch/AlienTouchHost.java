@@ -40,9 +40,10 @@ public final class AlienTouchHost implements AutoCloseable {
     private final AlienDeepLinkQueue deepLinkQueue;
     private final AmProtocol.LongSet outstandingRefreshNodes = new AmProtocol.LongSet(4);
     private long handle, hostMeasureEnvGen = 1L, committedMeasureEnvGen = 0L, activeCodeEpoch = 1L;
-    private int committedScaleQ4 = AmProtocol.AM_SCALE_Q4_MIN;
-    private int lastViewportWQ4, lastViewportHQ4, lastSafeTopQ4, lastSafeBotQ4, recoveryCount;
-    private boolean hasViewport, closed, turnInProgress, applyInProgress, closeRequested;
+    private long viewportStamp, viewportHostGen, retryMeasureEnvGen, abortedMeasureEnvGen, abortedStamp;
+    private int committedScaleQ4 = AmProtocol.AM_SCALE_Q4_MIN, recoveryCount;
+    private AlienInsetsTracker.Env lastViewport;
+    private boolean closed, turnInProgress, applyInProgress, closeRequested, coreCommitted;
     private boolean autoAckEffects = true, autoRecoverOnApplyFailure = true, animTickInProgress;
     private EffectHandler effectHandler;
     private long staleScrollDropCount;
@@ -107,7 +108,6 @@ public final class AlienTouchHost implements AutoCloseable {
         }
     }
 
-    /* Suppress synchronous backend callbacks emitted during an active turn or apply. */
     private boolean canDispatchBackendEvent() { return !turnInProgress && !applyInProgress && !closed; }
 
     private void installBackendListeners() {
@@ -239,8 +239,9 @@ public final class AlienTouchHost implements AutoCloseable {
 
     /** Advance hostMeasureEnvGen (synced into the insets tracker); false at the rollover limit. */
     private boolean bumpMeasureEnvGen() {
-        if (hostMeasureEnvGen + 1L >= AmProtocol.AM_ROLLOVER_LIMIT) return false;
-        insetsTracker.syncMinimumGen(++hostMeasureEnvGen);
+        long gen = Math.max(hostMeasureEnvGen, abortedMeasureEnvGen) + 1L;
+        if (gen >= AmProtocol.AM_ROLLOVER_LIMIT) return false;
+        insetsTracker.syncMinimumGen(hostMeasureEnvGen = gen);
         return true;
     }
 
@@ -253,13 +254,11 @@ public final class AlienTouchHost implements AutoCloseable {
     public int invalidateMeasureEnv() {
         checkOwnerAndOpen();
         if (!bumpMeasureEnvGen()) return AmProtocol.AM_ERR_INVALID;
-        if (hasViewport && !turnInProgress && !applyInProgress) {
-            if (reconciler.getProfile() == AmProtocol.PROFILE_WAVE3_V1 && insetsTracker.getCommitted() != null) {
-                AlienInsetsTracker.Env c = insetsTracker.getCommitted();
-                return sendViewportAndInsets(c.scaleQ4, c.wQ4, c.hQ4,
-                    c.safeTopQ4, c.safeBottomQ4, c.safeLeftQ4, c.safeRightQ4, c.keyboardBottomQ4);
-            }
-            return sendViewport(committedScaleQ4, lastViewportWQ4, lastViewportHQ4, lastSafeTopQ4, lastSafeBotQ4);
+        AlienInsetsTracker.Env v = lastViewport;
+        if (v != null && !turnInProgress && !applyInProgress) {
+            if (getProfile() != AmProtocol.PROFILE_WAVE3_V1) return sendViewport(v.scaleQ4, v.wQ4, v.hQ4, v.safeTopQ4, v.safeBottomQ4);
+            return sendViewportAndInsets(v.scaleQ4, v.wQ4, v.hQ4, v.safeTopQ4, v.safeBottomQ4, v.safeLeftQ4, v.safeRightQ4,
+                v.keyboardBottomQ4);
         }
         return AmProtocol.AM_OK;
     }
@@ -288,38 +287,56 @@ public final class AlienTouchHost implements AutoCloseable {
         return len;
     }
 
-    private void recordCommittedViewport(long gen, int scaleQ4, int wQ4, int hQ4, int topQ4, int botQ4) {
-        if (hostMeasureEnvGen < gen) hostMeasureEnvGen = gen;
-        insetsTracker.syncMinimumGen(hostMeasureEnvGen);
-        committedMeasureEnvGen = gen;
-        committedScaleQ4 = scaleQ4;
-        lastViewportWQ4 = wQ4;
-        lastViewportHQ4 = hQ4;
-        lastSafeTopQ4 = topQ4;
-        lastSafeBotQ4 = botQ4;
-        hasViewport = true;
+    /** Run viewport turn e. A callback can invalidate the text sizes in use, or throw after core committed them. */
+    private int runViewportTurn(int amevLen, AlienInsetsTracker.Env e, boolean insets) {
+        long gen = e.measureEnvGen;
+        viewportStamp = insetsTracker.stamp();
+        viewportHostGen = hostMeasureEnvGen;
+        coreCommitted = false;
+        try {
+            int status = runTurnAtScaleSlice(scratchAmev, amevLen, e.scaleQ4, gen);
+            long a = settle(AmProtocol.EV_INSETS, status, 0L, 0L, 0L, 0L) >> 32;
+            if ((a & 1L) != 0L) coreCommitted = true;
+            if ((a & 8L) != 0L && insets) insetsTracker.markEnvGenFaulted(activeCodeEpoch, gen);
+            return status;
+        } finally {
+            boolean stale = measureInvalidated(); viewportStamp = 0L;
+            /* Text sizes live by generation; only a commit at a failed generation can clear it. */
+            if (stale) retryMeasureEnvGen = Math.max(retryMeasureEnvGen, Math.max(gen, abortedMeasureEnvGen) + 1L);
+            else if (!coreCommitted) { abortedMeasureEnvGen = Math.max(abortedMeasureEnvGen, gen); abortedStamp = insetsTracker.stamp(); }
+            else if (gen >= abortedMeasureEnvGen) abortedStamp = 0L;
+            if (coreCommitted && !closed) {
+                if (insets) insetsTracker.commitTuple(e, stale);
+                insetsTracker.syncMinimumGen(hostMeasureEnvGen = Math.max(hostMeasureEnvGen, gen));
+                committedMeasureEnvGen = gen;
+                committedScaleQ4 = e.scaleQ4;
+                lastViewport = e;
+            }
+        }
+    }
+
+    private boolean measureInvalidated() { return viewportStamp != insetsTracker.stamp() || viewportHostGen != hostMeasureEnvGen; }
+    private long nextMeasureEnvGen() {
+        long gen = Math.max(Math.max(hostMeasureEnvGen, retryMeasureEnvGen), insetsTracker.isInvalidated() ? insetsTracker.getNextGen() : 0L);
+        return abortedStamp != 0L && insetsTracker.stamp() != abortedStamp ? Math.max(gen, abortedMeasureEnvGen + 1L) : gen;
     }
 
     public int sendViewport(int displayScaleQ4, int widthQ4, int heightQ4, int safeTopQ4, int safeBotQ4) {
         checkOwnerAndOpen();
         if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
-        long plan = viewportPlan(displayScaleQ4, hostMeasureEnvGen, 1L), gen = plan >> 1;
+        long plan = viewportPlan(displayScaleQ4, nextMeasureEnvGen(), 1L), gen = plan >> 1;
         if (plan < 0L) return AmProtocol.AM_ERR_INVALID;
-        int flags = (int) (plan & 1L);
         int amevLen = encodeSingleEventScratch(reconciler.getCommittedViewEpoch(), reconciler.getCommittedFrameSeq(),
-            flags, AmProtocol.EV_VIEWPORT, 0L, 0L, 0L, displayScaleQ4, widthQ4, heightQ4, safeTopQ4, safeBotQ4, gen, null);
-        int status = runTurnAtScaleSlice(scratchAmev, amevLen, displayScaleQ4, gen);
-        if (status == AmProtocol.AM_OK && !closed) {
-            recordCommittedViewport(gen, displayScaleQ4, widthQ4, heightQ4, safeTopQ4, safeBotQ4);
-        }
-        return status;
+            (int) plan & 1, AmProtocol.EV_VIEWPORT, 0L, 0L, 0L, displayScaleQ4, widthQ4, heightQ4, safeTopQ4, safeBotQ4, gen, null);
+        return runViewportTurn(amevLen, new AlienInsetsTracker.Env(displayScaleQ4, widthQ4, heightQ4, safeTopQ4,
+            safeBotQ4, 0, 0, 0, gen), false);
     }
 
     public int sendViewportAndInsets(int displayScaleQ4, int widthQ4, int heightQ4,
                                      int safeTopQ4, int safeBotQ4, int safeLeftQ4, int safeRightQ4, int keyboardBotQ4) {
         checkOwnerAndOpen();
         if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
-        insetsTracker.syncMinimumGen(hostMeasureEnvGen);
+        insetsTracker.syncMinimumGen(nextMeasureEnvGen());
         insetsTracker.setPendingFromAbsolutes(displayScaleQ4, widthQ4, heightQ4,
             safeTopQ4, safeBotQ4, safeLeftQ4, safeRightQ4, keyboardBotQ4);
         AlienInsetsTracker.Env staged = insetsTracker.getPending();
@@ -327,31 +344,21 @@ public final class AlienTouchHost implements AutoCloseable {
         if (vr != AmProtocol.AM_OK) return vr;
         long gen = staged.measureEnvGen;
         if (insetsTracker.isEnvGenFaulted(activeCodeEpoch, gen)) return AmProtocol.AM_ERR_INVALID;
-        long vp = viewportPlan(displayScaleQ4, gen, 0L);
-        int flags = (vp >= 0L) ? (int) (vp & 1L) : 0;
+        long vp = viewportPlan(displayScaleQ4, gen,
+            insetsTracker.isInvalidated() || nextMeasureEnvGen() > committedMeasureEnvGen ? 2L : 0L);
         int amevLen = AmProtocol.encodeViewportAndInsetsInto(scratchAmev, reconciler.getCommittedViewEpoch(),
-            reconciler.getCommittedFrameSeq(), flags, 0L, displayScaleQ4, widthQ4, heightQ4,
+            reconciler.getCommittedFrameSeq(), (int) Math.max(0L, vp) & 1, 0L, displayScaleQ4, widthQ4, heightQ4,
             safeTopQ4, safeBotQ4, safeLeftQ4, safeRightQ4, keyboardBotQ4, gen);
-        int status = runTurnAtScaleSlice(scratchAmev, amevLen, displayScaleQ4, gen);
-        long a = settle(AmProtocol.EV_INSETS, status, 0L, 0L, 0L, 0L) >> 32;
-        if ((a & 1L) != 0L) {
-            AlienInsetsTracker.Env committed = insetsTracker.commitTuple();
-            insetsTracker.clearFaultedEnv();
-            recordCommittedViewport(committed.measureEnvGen, displayScaleQ4, widthQ4, heightQ4, safeTopQ4, safeBotQ4);
-        }
-        if ((a & 8L) != 0L) insetsTracker.markEnvGenFaulted(activeCodeEpoch, gen);
-        return status;
+        return runViewportTurn(amevLen, staged, true);
     }
 
-    /** am_and_s_vp: gen' << 1 | AM_EV_FLAG_REQUEST_RESET (a committed view seeing a new scale or measure-env gen),
-     *  bump 1 moving a stale gen past the committed one on a scale change; -1 at the rollover limit. */
-    private long viewportPlan(int displayScaleQ4, long gen, long bump) {
+    /** Plan the viewport generation and reset flag (am_and_s_vp). */
+    private long viewportPlan(int displayScaleQ4, long gen, long mode) {
         return AlienJniBridge.leaf(AlienJniBridge.LEAF_VP, reconciler.getCommittedViewEpoch(), committedScaleQ4,
-            displayScaleQ4, gen, committedMeasureEnvGen, bump, 0L);
+            displayScaleQ4, gen, committedMeasureEnvGen, mode, 0L);
     }
 
-    /** am_and_s_settle verdict (actions << 32 | the status to return) of event kind once its turn returned st: x is
-     *  its scroll gen, text rev or checked state, bits its host facts. A stale prebuilt leaf (no bit 1024) throws. */
+    /** Get the post-turn actions and status from am_and_s_settle. */
     private long settle(int kind, int st, long origin, long nodeId, long x, long bits) {
         AlienViewReconciler.ShadowNode c = reconciler.getCommittedNode(nodeId);
         long v = AlienJniBridge.leaf(AlienJniBridge.LEAF_SETTLE, kind | (closed ? 256L : 0L) | bits, st,
@@ -662,13 +669,11 @@ public final class AlienTouchHost implements AutoCloseable {
         return overflow;
     }
 
-    /** am_and_s_turn verdict of turn phase ph (0 measure round, 1 AMMQ leaf result, 2 measured, 3 replied, 4 patch)
-     *  over META_STATUS, META_MEASURE_ENV_GEN, the expected and host measure-env gens, aux and closeRequested: true to
-     *  proceed, else token is aborted when the leaf says so, a malformed AMMQ throws, and the leaf's status is left in
-     *  META_STATUS. */
+    /** Apply the am_and_s_turn verdict before advancing the transaction. */
     private boolean turn(int ph, long aux, long expectedGen, long token) {
+        boolean stale = ph == 2 && viewportStamp != 0L && measureInvalidated();
         long v = AlienJniBridge.leaf(AlienJniBridge.LEAF_TURN, ph, scratchMeta[AlienJniBridge.META_STATUS],
-            scratchMeta[AlienJniBridge.META_MEASURE_ENV_GEN], expectedGen, hostMeasureEnvGen, aux,
+            scratchMeta[AlienJniBridge.META_MEASURE_ENV_GEN], expectedGen, stale ? expectedGen + 1L : hostMeasureEnvGen, aux,
             closeRequested ? 1L : 0L);
         if (v == 0L) return true;
         if ((v & (1L << 33)) != 0L) AlienJniBridge.nativeAbort(handle, token, AmProtocol.AM_ABORT_VALIDATION);
@@ -679,8 +684,7 @@ public final class AlienTouchHost implements AutoCloseable {
         return false;
     }
 
-    /** Answer every MEASURE_PENDING round (am_and_s_ammq unpacks the AMMQ, am_and_s_turn gates each step); returns
-     *  the payload buffer the final META_STATUS refers to. */
+    /** Answer MEASURE_PENDING rounds and return the buffer for the final status. */
     private byte[] drainMeasureRounds(byte[] payloadBuf, int payloadLen, long expectedGen) {
         for (int rounds = 0; turn(0, rounds, expectedGen, scratchMeta[AlienJniBridge.META_TOKEN]); rounds++) {
             long token = scratchMeta[AlienJniBridge.META_TOKEN];
@@ -716,9 +720,7 @@ public final class AlienTouchHost implements AutoCloseable {
         return commitPatch(buf, (int) scratchMeta[AlienJniBridge.META_PAYLOAD_LEN], targetScaleQ4, expectedGen, 0);
     }
 
-    /** Past the am_and_s_turn patch gate, validate (Pass 1), apply and commit (Pass 2) the pending patch of a turn
-     *  (mode 0) or a recovery reset (mode 1); a Pass-2 Error propagates as is, and am_and_s_commit picks every other
-     *  outcome (record the failure, clean up, recover, rethrow, publish, code epoch, effects) and the status. */
+    /** Validate and apply the pending patch for a turn or recovery, then follow am_and_s_commit. */
     private int commitPatch(byte[] buf, int len, int scaleQ4, long expectedGen, int mode) {
         long token = scratchMeta[AlienJniBridge.META_TOKEN], codeEpoch = scratchMeta[AlienJniBridge.META_CODE_EPOCH];
         long gen = scratchMeta[AlienJniBridge.META_MEASURE_ENV_GEN];
@@ -772,6 +774,7 @@ public final class AlienTouchHost implements AutoCloseable {
         if ((a & 64L) != 0L) deepLinkQueue.markFirstMountCommitted(codeEpoch);
         if ((a & 128L) != 0L) deepLinkQueue.onCodeEpochAdvanced(codeEpoch);
         if ((a & 128L) != 0L) insetsTracker.clearFaultedEnv();
+        coreCommitted = mode == 0 && (a & 256L) != 0L;
         if ((a & 256L) != 0L) publishCommit(gen, validated);
         return ((a & 512L) != 0L) ? deliverEffectsIfPending() : (int) v;
     }
@@ -918,8 +921,7 @@ public final class AlienTouchHost implements AutoCloseable {
         return n != null ? n.textRev : 0L;
     }
 
-    /** Measure the n records am_and_s_ammq validated and unpacked into scratchMeasureRecs (the AMMR header and req ids
-     *  are already in scratchAmmr); a throwing measureText aborts token first. */
+    /** Measure the validated requests and abort the token if measureText throws. */
     private void measureRecords(byte[] ammq, int n, long token) {
         try {
             for (int i = 0; i < n; i++) {
@@ -970,7 +972,7 @@ public final class AlienTouchHost implements AutoCloseable {
     public void close() {
         if (closed) return;
         checkOwner();
-        /* Defer host teardown while a turn is active; notify nativeDestroy during applyInProgress for deferred slot cleanup. */
+        /* Defer teardown while a turn is active; nativeDestroy during an apply only notifies core. */
         if (turnInProgress) {
             closeRequested = true;
             if (applyInProgress) AlienJniBridge.nativeDestroy(handle);

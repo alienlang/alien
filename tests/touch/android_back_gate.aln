@@ -5,7 +5,7 @@
 (module android_back_gate
   (import touch_native_support :as ns)
   (import sh :as sh)
-  (export run-back)
+  (export run-driver run-back)
 
   ;; The driver: an activity that presents a page, an alert and a sheet, and Back as Android delivers it.
   (def- driver () -> str
@@ -89,24 +89,30 @@ public final class BackStackTest {
 }
 ")
 
-  ;; Compile the driver with the sources of the host in dir. Returns 0 on success.
-  (def- compile ((dir str) (javac str)) -> i64 (!io !fs !exec)
-    (let* ((stubs (cat dir "/stubs")) (cls (cat dir "/classes")) (src (cat dir "/BackStackTest.java"))
-           (_c (sh/mkdir-p cls)) (_s (sh/mkdir-p stubs)) (_w (write-file src (driver)))
-           (rc (ns/run "Android stubs for Back"
+  ;; Compile the Java source src of class com.alien.touch.sdk.NAME with the sources of the host in dir. Returns 0 on success.
+  (def- compile ((dir str) (javac str) (name str) (src str)) -> i64 (!io !fs !exec)
+    (let* ((stubs (cat dir "/stubs")) (cls (cat dir "/classes")) (file (cat dir "/" name ".java"))
+           (_c (sh/mkdir-p cls)) (_s (sh/mkdir-p stubs)) (_w (write-file file src))
+           (rc (ns/run (cat "Android stubs for " name)
                  (list "build/alien-run" "--lib-dir" "lib" "tests/touch/leaf_s/test_android_sdk_leaf_s.aln" "--stubs" stubs))))
       (if (not (= rc 0)) rc
-        (ns/run "Android Back driver compile"
-          (list javac "-nowarn" "-sourcepath" (cat stubs ":ext/touch/android/src/main/java:ext/touch/android/sdk/java") "-d" cls src)))))
+        (ns/run (cat name " compile")
+          (list javac "-nowarn" "-sourcepath" (cat stubs ":ext/touch/android/src/main/java:ext/touch/android/sdk/java") "-d" cls file)))))
 
-  ;; Run the driver on each library folder. Returns the number of failures.
-  (def- run-all ((dir str) (java str) (ambc str) (sos (list str)) (acc i64)) -> i64 (!io !exec)
+  ;; Run the class on each library folder. Returns the number of failures.
+  (def- run-all ((dir str) (java str) (name str) (label str) (args (list str)) (sos (list str)) (acc i64)) -> i64 (!io !exec)
     (if (null sos) acc
-      (run-all dir java ambc (cdr sos)
-        (+ acc (ns/run (cat "System Back closes a sheet, an alert and a page, then the app: " (car sos))
-                 (list java "-Xcheck:jni" (cat "-Djava.library.path=" (car sos)) "-cp" (cat dir "/classes")
-                       "com.alien.touch.sdk.BackStackTest" ambc))))))
+      (run-all dir java name label args (cdr sos)
+        (+ acc (ns/run (cat label ": " (car sos))
+                 (append (list java "-Xcheck:jni" (cat "-Djava.library.path=" (car sos)) "-cp" (cat dir "/classes")
+                               (cat "com.alien.touch.sdk." name))
+                         args))))))
 
-  ;; Compile once in dir and run against each JNI library folder of sos.
+  ;; Compile the driver class NAME once in dir and run it with args against each JNI library folder of sos.
+  (def run-driver ((dir str) (javac str) (java str) (name str) (label str) (src str) (args (list str)) (sos (list str)))
+    -> i64 (!io !fs !exec)
+    (if (= (compile dir javac name src) 0) (run-all dir java name label args sos 0) 1))
+
+  ;; The Back driver, on the bytecode of fixtures/back_stack.aln.
   (def run-back ((dir str) (javac str) (java str) (ambc str) (sos (list str))) -> i64 (!io !fs !exec)
-    (if (= (compile dir javac) 0) (run-all dir java ambc sos 0) 1)))
+    (run-driver dir javac java "BackStackTest" "System Back closes a sheet, an alert and a page, then the app" (driver) (list ambc) sos)))

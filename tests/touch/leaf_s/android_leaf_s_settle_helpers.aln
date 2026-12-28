@@ -970,10 +970,9 @@
           (vec "settle stale check dropped"
                (cat "        requireLeaf((v & (1024L << 32)) != 0, \"LEAF_SETTLE (op 27)\");\n"
                     "        return v;\n") "        return v;\n" "stale leaf settle")
-          (vec "insets commit dropped" "        if ((a & 1L) != 0L) {\n            AlienInsetsTracker.Env committed"
-               "        if ((a & 1L) == 7L) {\n            AlienInsetsTracker.Env committed" "insets committed")
+          (vec "insets commit dropped" "            if ((a & 1L) != 0L) coreCommitted = true;\n" "" "insets committed")
           (vec "insets fault dropped"
-               "        if ((a & 8L) != 0L) insetsTracker.markEnvGenFaulted(activeCodeEpoch, gen);\n" ""
+               "            if ((a & 8L) != 0L && insets) insetsTracker.markEnvGenFaulted(activeCodeEpoch, gen);\n" ""
                "insets trap faults its env gen -3")
           (vec "insets settled as a deep link" "settle(AmProtocol.EV_INSETS," "settle(AmProtocol.EV_DEEP_LINK,"
                "closing insets trap faulted")

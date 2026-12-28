@@ -1,0 +1,566 @@
+;;; tests/touch/android_ime_gate.aln -- The on-screen keyboard on the production Android host and the real engine. Opening it
+;;; changes the insets, and the turn for them must not rebuild the views: that destroyed the focused text field and closed the
+;;; keyboard again after some 30 ms. The host runs on a JVM like the Back gate. Part of run_touch_tests.aln, which builds the
+;;; JNI library and the bytecode of the fixtures. A font change in the middle of a viewport turn must still reach every text.
+
+(module android_ime_gate
+  (import android_back_gate :as bk)
+  (export run-ime)
+
+  ;; The driver, part 1: an activity with one text field that opens the keyboard, types, turns the device and changes the font size.
+  (def- driver-app () -> str
+    "package com.alien.touch.sdk;
+
+import android.view.View;
+import android.widget.EditText;
+import com.alien.touch.AlienJniBridge;
+import com.alien.touch.AlienTouchHost;
+import com.alien.touch.AlienViewBackend;
+import com.alien.touch.AmProtocol;
+import com.alien.touch.HeadlessAndroidBackend;
+import java.lang.reflect.Proxy;
+import java.nio.file.Files;
+import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+
+/** A focused text field keeps its view, its focus and its keyboard while only the geometry changes. */
+public final class KeyboardTest {
+    private static final int W = 390 * 16, H = 844 * 16, KEYBOARD = 336 * 16;
+    private static final int BATCH = 512, HAPTIC = 4; // One measure request holds 512 texts. The effect needs its capability.
+    private static final String[] FONT_CHANGES = {\"font\", \"host\", \"deferred\"};
+    private static final int[] INSETS_PROFILES = {AmProtocol.PROFILE_UI_V1, AmProtocol.PROFILE_WAVE3_V1};
+
+    private static final class App extends AndroidViewTypes.HostActivity {
+        private final int profile;
+        private final byte[] code;
+        private final String at;
+        App(int profile, byte[] code) { this.profile = profile; this.code = code; at = \"profile \" + profile + \": \"; }
+        @Override String label() { return \"Keyboard\"; }
+        @Override int slabTier() { return AlienJniBridge.SLAB_TIER_COMPACT; }
+        @Override void readInsets(android.view.WindowInsets insets) {}
+        @Override public void setContentView(View root) {
+            super.setContentView(root);
+            root.attached = true; // The JVM Activity stub has no window manager.
+        }
+        @Override void onHostCreated() {
+            if (profile != AmProtocol.PROFILE_LEGACY_V1) {
+                host.close();
+                host = new AlienTouchHost(0, backend, slabTier(), profile);
+            }
+            check(host.loadBytecode(code) == AmProtocol.AM_OK, at + \"loads\");
+            size(48, W, H, 0, \"starts\");
+        }
+
+        /** The size and the keyboard, or the size alone in the profile that has no insets. */
+        void size(int scale, int w, int h, int keyboard, String what) {
+            boolean insets = profile != AmProtocol.PROFILE_LEGACY_V1;
+            int rc = insets ? host.sendViewportAndInsets(scale, w, h, 59 * 16, 34 * 16, 0, 0, keyboard)
+                : host.sendViewport(scale, w, h - keyboard, 59 * 16, 34 * 16);
+            check(rc == AmProtocol.AM_OK && (!insets || host.getInsetsTracker().getCommitted().keyboardBottomQ4 == keyboard),
+                at + what + \": \" + rc);
+        }
+
+        /** Another font size, which the tracker of the insets or else the host notes for the next turn. */
+        void font() {
+            if (profile != AmProtocol.PROFILE_LEGACY_V1) host.getInsetsTracker().bumpGenerationForFontChange();
+            else host.invalidateMeasureEnvDeferred();
+        }
+
+        long epoch() { return host.getReconciler().getCommittedViewEpoch(); }
+        long fieldId() {
+            for (long id = 1L; id < 100L; id++) if (backend.getMountedView(id) instanceof EditText) return id;
+            throw new AssertionError(at + \"no text field\");
+        }
+        EditText field() { return (EditText) backend.getMountedView(fieldId()); }
+
+        /** Tap the field: Android gives it the focus and shows the keyboard. */
+        EditText edit() {
+            EditText f = field();
+            f.requestFocus();
+            check(ime.showSoftInput(f, 1) && ime.shown == f, at + \"the keyboard opens\");
+            return f;
+        }
+
+        /** One new geometry: the same field, still focused and still served by the keyboard. */
+        void keeps(EditText f, int w, int h, int keyboard, String what) {
+            long epoch = epoch();
+            int hides = ime.hides;
+            size(48, w, h, keyboard, what);
+            check(field() == f && f.isAttachedToWindow(), at + what + \" keeps the view of the field\");
+            check(f.isFocused() && ime.shown == f && ime.hides == hides, at + what + \" keeps focus and keyboard\");
+            check(epoch() == epoch, at + what + \" rebuilds no view: epoch \" + epoch + \" -> \" + epoch());
+        }
+
+        /** The turn that is due rebuilds the views, which takes the focused field and its keyboard along. */
+        void rebuilds(EditText f, Runnable turn, String what) {
+            long epoch = epoch();
+            int hides = ime.hides;
+            turn.run();
+            check(epoch() == epoch + 1L && field() != f && !f.isAttachedToWindow(), at + what + \" rebuilds the views\");
+            check(!f.isFocused() && ime.shown == null && ime.hides == hides + 1, at + what + \" closes the keyboard\");
+        }
+
+        void type(EditText f, String text) {
+            long id = fieldId();
+            check(host.sendTextChange(id, 9L, text, epoch()) == AmProtocol.AM_OK, at + \"types\");
+            boolean seen = false;
+            for (long i = 1L; i < 100L; i++) {
+                View v = backend.getMountedView(i);
+                seen |= v instanceof android.widget.TextView && (\"text: \" + text).contentEquals(((android.widget.TextView) v).getText());
+            }
+            check(seen && field() == f && f.isFocused() && ime.shown == f, at + \"typed text reaches the app and the field stays\");
+        }
+    }
+
+")
+
+  ;; Part 2: a headless backend with a font and a callback, and font changes from a callback while the insets change.
+  (def- driver-callbacks () -> str
+    "    private static void check(boolean ok, String what) { if (!ok) throw new AssertionError(what); }
+
+    private static int viewport(AlienTouchHost host, int w) {
+        return host.sendViewportAndInsets(48, w, H, 0, 0, 0, 0, 0);
+    }
+
+    /** A headless backend with a font size. It runs action once, right after call number skip of callback. */
+    private static final class Probe {
+        String callback = \"\";
+        int font = 1, skip, measured;
+        Runnable action;
+        final HeadlessAndroidBackend views = new HeadlessAndroidBackend();
+        final AlienViewBackend backend = (AlienViewBackend) Proxy.newProxyInstance(Probe.class.getClassLoader(),
+            new Class<?>[]{AlienViewBackend.class}, (proxy, method, args) -> {
+                Object result = method.invoke(views, args);
+                if (method.getName().equals(\"measureText\")) {
+                    AlienViewBackend.MeasuredSize size = (AlienViewBackend.MeasuredSize) result;
+                    result = new AlienViewBackend.MeasuredSize(size.wQ4 * font, size.hQ4 * font);
+                    measured++;
+                }
+                if (action != null && method.getName().equals(callback) && skip-- == 0) fire();
+                return result;
+            });
+
+        void arm(String callback, int skip, Runnable action) {
+            this.callback = callback;
+            this.skip = skip;
+            this.action = action;
+            if (callback.equals(\"apply\")) views.setOnNextMutationHook(this::fire);
+        }
+
+        void fire() {
+            Runnable run = action;
+            action = null;
+            run.run();
+        }
+
+        /** Every view with its text and frame. */
+        List<String> frames() {
+            List<String> out = new ArrayList<>();
+            for (HeadlessAndroidBackend.HeadlessNode n : views.getNodesView().values()) {
+                out.add(n.kind + \" \" + n.getText() + \" \" + n.xQ4 + \" \" + n.yQ4 + \" \" + n.wQ4 + \" \" + n.hQ4);
+            }
+            Collections.sort(out);
+            return out;
+        }
+    }
+
+    private static void invalidate(AlienTouchHost host, String how) {
+        if (how.equals(\"deferred\")) host.invalidateMeasureEnvDeferred();
+        else if (how.equals(\"host\")) check(host.invalidateMeasureEnv() == AmProtocol.AM_OK, \"requests invalidation\");
+        else if (!how.equals(\"nothing\")) host.getInsetsTracker().bumpGenerationForFontChange();
+        if (how.equals(\"double font bump\")) host.getInsetsTracker().bumpGenerationForFontChange();
+    }
+
+    /** A measure callback aborts stale work. A publish callback invalidates the next turn. */
+    private static void invalidationDuringInsets(byte[] code, int profile, String callback, String invalidator,
+                                                 boolean alreadyInvalidated) {
+        Probe probe = new Probe();
+        try (AlienTouchHost host = new AlienTouchHost(0, probe.backend, AlienJniBridge.SLAB_TIER_COMPACT,
+                profile)) {
+            String what = \"profile \" + profile + \": \" + callback + \" / \" + invalidator
+                + (alreadyInvalidated ? \" with a pending invalidation\" : \"\");
+            check(host.loadBytecode(code) == AmProtocol.AM_OK && viewport(host, W) == AmProtocol.AM_OK, what + \": mount\");
+            long oldGen = host.getInsetsTracker().getCommitted().measureEnvGen;
+            long epoch = host.getReconciler().getCommittedViewEpoch();
+            if (alreadyInvalidated) host.getInsetsTracker().bumpGenerationForFontChange();
+            probe.arm(callback, 0, () -> invalidate(host, invalidator));
+            int rc = viewport(host, W - 16);
+            check(probe.action == null, what + \": callback ran\");
+            boolean measuring = callback.equals(\"measureText\");
+            long executedEpoch = epoch + (alreadyInvalidated && !measuring ? 1L : 0L);
+            check(rc == (measuring ? AmProtocol.AM_ERR_MEASURE_ENV : AmProtocol.AM_OK), what + \": geometry turn \" + rc);
+            check(host.getInsetsTracker().getCommitted().measureEnvGen == oldGen + (measuring ? 0L : 1L)
+                && host.getReconciler().getCommittedViewEpoch() == executedEpoch, what + \": only the generation that ran commits\");
+            check(host.getInsetsTracker().isInvalidated(), what + \": the invalidation survives\");
+            if (invalidator.equals(\"double font bump\")) {
+                HeadlessAndroidBackend.HeadlessNode field = probe.views.getNodesView().values().stream()
+                    .filter(node -> node.kind == AmProtocol.VIEW_TEXT_FIELD).findFirst().orElseThrow();
+                int textRc = host.sendTextChange(field.id, 9L, \"hi\", executedEpoch);
+                check(textRc == AmProtocol.AM_OK, what + \": types before retry: \" + textRc);
+                check(probe.views.getNodesView().values().stream().anyMatch(node -> \"text: hi\".equals(node.getText())),
+                    what + \": text reaches the app before retry\");
+            }
+            check(viewport(host, W - 16) == AmProtocol.AM_OK && host.getReconciler().getCommittedViewEpoch() == executedEpoch + 1L
+                && !host.getInsetsTracker().isInvalidated(), what + \": retry rebuilds for the font\");
+            check(viewport(host, W - 32) == AmProtocol.AM_OK
+                && host.getReconciler().getCommittedViewEpoch() == executedEpoch + 1L,
+                what + \": subsequent geometry does not rebuild\");
+        }
+    }
+
+    /** UI_V1 can enter the insets path with a mounted view and no previous insets tuple. */
+    private static void invalidationBeforeFirstInsets(byte[] code) {
+        try (AlienTouchHost host = new AlienTouchHost(0, new HeadlessAndroidBackend(),
+                AlienJniBridge.SLAB_TIER_COMPACT, AmProtocol.PROFILE_UI_V1)) {
+            check(host.loadBytecode(code) == AmProtocol.AM_OK && host.sendViewport(48, W, H, 0, 0) == AmProtocol.AM_OK,
+                \"UI_V1 viewport mounts\");
+            long epoch = host.getReconciler().getCommittedViewEpoch();
+            check(epoch == 1L, \"UI_V1 viewport mounts at epoch 1\");
+            long gen = host.invalidateMeasureEnvDeferred();
+            check(host.getInsetsTracker().getCommitted() == null && !host.getInsetsTracker().isInvalidated(),
+                \"UI_V1 has no earlier insets to invalidate\");
+            check(viewport(host, W) == AmProtocol.AM_OK && host.getReconciler().getCommittedViewEpoch() == epoch + 1L
+                && host.getInsetsTracker().getCommitted().measureEnvGen == gen, \"UI_V1 first insets rebuild for the font\");
+        }
+    }
+
+")
+
+  ;; Part 3: a font change during, or right after, a viewport turn that has several measure requests, fails or changes the scale.
+  (def- driver-font () -> str
+    "    /** One viewport, with its insets or, in UI_V1, without them. */
+    private static int send(AlienTouchHost host, boolean insets, int scale, int w) {
+        return insets ? host.sendViewportAndInsets(scale, w, H, 0, 0, 0, 0, 0) : host.sendViewport(scale, w, H, 0, 0);
+    }
+
+    /** The views that a new host shows with this font. */
+    private static List<String> fresh(byte[] code, int profile, int scale, int w, int font) {
+        Probe probe = new Probe();
+        probe.font = font;
+        try (AlienTouchHost host = new AlienTouchHost(HAPTIC, probe.backend, AlienJniBridge.SLAB_TIER_MAX, profile)) {
+            check(host.loadBytecode(code) == AmProtocol.AM_OK && send(host, true, scale, w) == AmProtocol.AM_OK, \"fresh host\");
+            return probe.frames();
+        }
+    }
+
+    /**
+     * The font grows while a callback of a viewport turn runs, and the callback can then throw. The turn is one for new
+     * insets or a plain one for a new scale. The next viewport must rebuild with the new font, and only that one.
+     */
+    private static void fontDuringTurn(byte[] code, int profile, boolean insets, String callback, int skip, String how,
+                                       boolean fails, boolean retryInsets) {
+        String what = \"profile \" + profile + (insets ? \": insets / \" : \": scale / \") + callback + \" \" + skip + \" / \" + how
+            + (fails ? \" and a failure\" : \"\") + (retryInsets ? \", then insets\" : \", then a plain viewport\");
+        boolean measuring = callback.equals(\"measureText\"), changes = !how.equals(\"nothing\");
+        int scale = insets ? 48 : 32, w = insets ? W - 16 : W;
+        RuntimeException failure = new IllegalStateException(\"callback\");
+        Probe probe = new Probe();
+        try (AlienTouchHost host = new AlienTouchHost(HAPTIC, probe.backend, AlienJniBridge.SLAB_TIER_MAX, profile)) {
+            check(host.loadBytecode(code) == AmProtocol.AM_OK && viewport(host, W) == AmProtocol.AM_OK, what + \": mount\");
+            long epoch = host.getReconciler().getCommittedViewEpoch();
+            probe.arm(callback, skip < 0 ? probe.measured + skip : skip, () -> {
+                if (changes) probe.font = 2;
+                invalidate(host, how);
+                if (fails) throw failure;
+            });
+            if (callback.equals(\"onEffects\")) {
+                host.setEffectHandler(effects -> {
+                    if (probe.action == null) return;
+                    check(host.ackEffects() == AmProtocol.AM_OK, what + \": acknowledges the effects\");
+                    probe.fire();
+                });
+            }
+            int rc = AmProtocol.AM_OK;
+            Throwable caught = null;
+            try {
+                rc = send(host, insets, scale, w);
+            } catch (RuntimeException | Error e) {
+                caught = e;
+                while (caught.getCause() != null) caught = caught.getCause();
+            }
+            check(probe.action == null && caught == (fails ? failure : null), what + \": callback ran: \" + caught);
+            check(rc == (measuring ? AmProtocol.AM_ERR_MEASURE_ENV : AmProtocol.AM_OK), what + \": turn \" + rc);
+            if (!insets && !measuring) epoch++;
+            check(host.getReconciler().getCommittedViewEpoch() == epoch, what + \": the turn rebuilds for the scale alone\");
+            check(host.getCommittedScaleQ4() == (measuring ? 48 : scale), what + \": the scale that core has\");
+            check(!insets || host.getInsetsTracker().getCommitted().wQ4 == (measuring ? W : w), what + \": the insets that core has\");
+            check(send(host, retryInsets, scale, w) == AmProtocol.AM_OK, what + \": next viewport\");
+            if (changes) epoch++;
+            check(host.getReconciler().getCommittedViewEpoch() == epoch, what + \": the next viewport rebuilds for the font\");
+            check(probe.frames().equals(fresh(code, profile, scale, w, probe.font)), what + \": every text has the new size\");
+            check(send(host, retryInsets, scale, w - 16) == AmProtocol.AM_OK
+                && host.getReconciler().getCommittedViewEpoch() == epoch, what + \": later geometry rebuilds nothing\");
+        }
+    }
+
+    /** A viewport turn fails and leaves its text sizes in core. A font change before the next one must not find them. */
+    private static void fontAfterFailedTurn(byte[] code, int profile, boolean insets, String how) {
+        String what = \"profile \" + profile + (insets ? \": insets\" : \": scale\") + \" fails, then \" + how;
+        int scale = insets ? 48 : 32, w = insets ? W - 16 : W;
+        Probe probe = new Probe();
+        try (AlienTouchHost host = new AlienTouchHost(HAPTIC, probe.backend, AlienJniBridge.SLAB_TIER_MAX, profile)) {
+            check(host.loadBytecode(code) == AmProtocol.AM_OK && viewport(host, W) == AmProtocol.AM_OK, what + \": mount\");
+            probe.arm(\"apply\", 0, () -> { throw new IllegalStateException(\"callback\"); });
+            int rc = send(host, insets, scale, w);
+            check(rc == AmProtocol.AM_ERR_DISPATCH_FAILED && host.getRecoveryCount() == 1, what + \": recovers: \" + rc);
+            probe.font = 2;
+            invalidate(host, how);
+            check(send(host, insets, scale, w) == AmProtocol.AM_OK, what + \": next viewport\");
+            check(probe.frames().equals(fresh(code, profile, scale, w, 2)), what + \": every text has the new size\");
+        }
+    }
+
+    /** A font change in the second or the last batch of a turn with several, after core has the sizes of the first. */
+    private static void fontInLaterBatches(byte[] code, String how) {
+        for (int skip : new int[]{BATCH, -1}) {
+            fontDuringTurn(code, AmProtocol.PROFILE_WAVE3_V1, true, \"measureText\", skip, how, false, true);
+            fontDuringTurn(code, AmProtocol.PROFILE_UI_V1, true, \"measureText\", skip, how, false, true);
+            fontDuringTurn(code, AmProtocol.PROFILE_UI_V1, true, \"measureText\", skip, how, false, false);
+            fontDuringTurn(code, AmProtocol.PROFILE_UI_V1, false, \"measureText\", skip, how, false, true);
+            fontDuringTurn(code, AmProtocol.PROFILE_UI_V1, false, \"measureText\", skip, how, false, false);
+        }
+    }
+
+    /** A callback that throws once core has the turn. */
+    private static void failuresAfterCommit(byte[] code, byte[] effects, String how) {
+        for (int profile : INSETS_PROFILES) {
+            fontDuringTurn(code, profile, true, \"onCommitPublished\", 0, how, true, true);
+            fontDuringTurn(effects, profile, true, \"onEffects\", 0, how, true, true);
+        }
+        for (boolean retryInsets : new boolean[]{true, false}) {
+            fontDuringTurn(code, AmProtocol.PROFILE_UI_V1, false, \"onCommitPublished\", 0, how, true, retryInsets);
+        }
+    }
+
+    /** A plain viewport for a new scale after insets, in the profile that takes both. */
+    private static void fontDuringScale(byte[] code, String callback, String how) {
+        for (boolean retryInsets : new boolean[]{true, false}) {
+            fontDuringTurn(code, AmProtocol.PROFILE_UI_V1, false, callback, 0, how, false, retryInsets);
+        }
+    }
+
+    /** An app that traps on a font change keeps its faulted generation, so the next insets callback gets INVALID. */
+    private static void trapOnFontChange(byte[] code, int profile) {
+        String what = \"profile \" + profile + \": a trap on a font change\";
+        try (AlienTouchHost host = new AlienTouchHost(0, new HeadlessAndroidBackend(),
+                AlienJniBridge.SLAB_TIER_COMPACT, profile)) {
+            check(host.loadBytecode(code) == AmProtocol.AM_OK && viewport(host, W) == AmProtocol.AM_OK, what + \": mount\");
+            host.getInsetsTracker().bumpGenerationForFontChange();
+            long gen = host.getInsetsTracker().getNextGen();
+            int rc = viewport(host, W);
+            check(rc == AmProtocol.AM_ERR_DIV_ZERO, what + \": the app traps: \" + rc);
+            for (int w : new int[]{W - 16, W - 32}) {
+                int again = viewport(host, w);
+                check(again == AmProtocol.AM_ERR_INVALID, what + \": a retry is held back: \" + again);
+                check(host.getInsetsTracker().getNextGen() == gen
+                    && host.getInsetsTracker().getPending().measureEnvGen == gen, what + \": the generation does not move\");
+            }
+        }
+    }
+
+    /** Apply failures after a font change reuse the generation of the font they ran with, however often they retry. */
+    private static void failingApplyKeepsGen(byte[] code, int profile) {
+        String what = \"profile \" + profile + \": five failing apply calls\";
+        Probe probe = new Probe();
+        try (AlienTouchHost host = new AlienTouchHost(HAPTIC, probe.backend, AlienJniBridge.SLAB_TIER_MAX, profile)) {
+            check(host.loadBytecode(code) == AmProtocol.AM_OK && viewport(host, W) == AmProtocol.AM_OK, what + \": mount\");
+            probe.font = 2;
+            host.getInsetsTracker().bumpGenerationForFontChange();
+            long gen = host.getInsetsTracker().getNextGen();
+            for (int i = 0; i < 5; i++) {
+                probe.arm(\"apply\", 0, () -> { throw new IllegalStateException(\"callback\"); });
+                int rc = viewport(host, W - 16);
+                check(rc == AmProtocol.AM_ERR_DISPATCH_FAILED, what + \": failure \" + i + \": \" + rc);
+                check(host.getInsetsTracker().getNextGen() == gen
+                    && host.getInsetsTracker().getPending().measureEnvGen == gen,
+                    what + \": failure \" + i + \" burns no generation\");
+            }
+            check(viewport(host, W - 16) == AmProtocol.AM_OK, what + \": the next turn lands\");
+            check(probe.frames().equals(fresh(code, profile, 48, W - 16, 2)), what + \": every text has the new size\");
+        }
+    }
+
+    /** UI_V1 takes a plain viewport too, and that turn has to rebuild for a font change the tracker noted. */
+    private static void plainViewportRepairsFont(byte[] code) {
+        String what = \"UI_V1: a plain viewport after a font change\";
+        Probe probe = new Probe();
+        try (AlienTouchHost host = new AlienTouchHost(HAPTIC, probe.backend, AlienJniBridge.SLAB_TIER_MAX,
+                AmProtocol.PROFILE_UI_V1)) {
+            check(host.loadBytecode(code) == AmProtocol.AM_OK && viewport(host, W) == AmProtocol.AM_OK, what + \": mount\");
+            long epoch = host.getReconciler().getCommittedViewEpoch();
+            probe.font = 2;
+            host.getInsetsTracker().bumpGenerationForFontChange();
+            check(host.sendViewport(48, W, H, 0, 0) == AmProtocol.AM_OK
+                && host.getReconciler().getCommittedViewEpoch() == epoch + 1L, what + \": it rebuilds for the font\");
+            check(probe.frames().equals(fresh(code, AmProtocol.PROFILE_UI_V1, 48, W, 2)),
+                what + \": every text has the new size\");
+            check(viewport(host, W) == AmProtocol.AM_OK && host.getReconciler().getCommittedViewEpoch() == epoch + 1L,
+                what + \": the insets after it rebuild nothing\");
+        }
+    }
+
+    /**
+     * A plain viewport can run at an older generation than an insets turn failed at. Whether it fails, lands, is
+     * rejected, or goes stale (committed or not), a font change must still move past the failed generation.
+     */
+    private static void failedPlainKeepsAborted(byte[] code, String how) {
+        String what = \"UI_V1: an insets failure, a lower plain viewport that \" + how + \", then a font change\";
+        Probe probe = new Probe();
+        try (AlienTouchHost host = new AlienTouchHost(HAPTIC, probe.backend, AlienJniBridge.SLAB_TIER_MAX,
+                AmProtocol.PROFILE_UI_V1)) {
+            check(host.loadBytecode(code) == AmProtocol.AM_OK && viewport(host, W) == AmProtocol.AM_OK, what + \": mount\");
+            probe.arm(\"apply\", 0, () -> { throw new IllegalStateException(\"callback\"); });
+            check(viewport(host, W - 16) == AmProtocol.AM_ERR_DISPATCH_FAILED, what + \": the insets turn fails\");
+            long aborted = host.getInsetsTracker().getNextGen();
+            boolean stale = how.startsWith(\"goes stale\");
+            if (how.equals(\"fails\")) probe.arm(\"apply\", 0, () -> { throw new IllegalStateException(\"callback\"); });
+            if (stale) probe.arm(how.endsWith(\"committed\") ? \"onCommitPublished\" : \"apply\", 0, () -> {
+                probe.font = 2;
+                host.getInsetsTracker().bumpGenerationForFontChange();
+                if (!how.endsWith(\"committed\")) throw new IllegalStateException(\"callback\");
+            });
+            int rc = host.sendViewport(48, how.equals(\"is rejected\") ? -16 : W - 32, H, 0, 0);
+            int want = how.equals(\"is rejected\") ? AmProtocol.AM_ERR_INVALID
+                : how.equals(\"lands\") || how.endsWith(\"committed\") ? AmProtocol.AM_OK : AmProtocol.AM_ERR_DISPATCH_FAILED;
+            check(probe.action == null && rc == want, what + \": the plain viewport: \" + rc);
+            if (!stale) {
+                probe.font = 2;
+                host.getInsetsTracker().bumpGenerationForFontChange();
+            }
+            check(viewport(host, W - 16) == AmProtocol.AM_OK
+                && host.getInsetsTracker().getCommitted().measureEnvGen == aborted + 1L,
+                what + \": the next turn takes a generation past the failure\");
+            check(probe.frames().equals(fresh(code, AmProtocol.PROFILE_UI_V1, 48, W - 16, 2)),
+                what + \": every text has the new size\");
+        }
+    }
+
+    /** A font change after a failed insets turn reaches a plain scale turn, and the insets after it rebuild nothing. */
+    private static void plainScaleAfterFailedInsets(byte[] code) {
+        String what = \"UI_V1: an insets failure, a font change, then a plain scale turn\";
+        Probe probe = new Probe();
+        try (AlienTouchHost host = new AlienTouchHost(HAPTIC, probe.backend, AlienJniBridge.SLAB_TIER_MAX,
+                AmProtocol.PROFILE_UI_V1)) {
+            check(host.loadBytecode(code) == AmProtocol.AM_OK && viewport(host, W) == AmProtocol.AM_OK, what + \": mount\");
+            probe.arm(\"apply\", 0, () -> { throw new IllegalStateException(\"callback\"); });
+            check(viewport(host, W - 16) == AmProtocol.AM_ERR_DISPATCH_FAILED, what + \": the insets turn fails\");
+            long aborted = host.getInsetsTracker().getNextGen();
+            probe.font = 2;
+            host.getInsetsTracker().bumpGenerationForFontChange();
+            check(host.sendViewport(32, W - 16, H, 0, 0) == AmProtocol.AM_OK, what + \": the plain scale turn lands\");
+            check(probe.frames().equals(fresh(code, AmProtocol.PROFILE_UI_V1, 32, W - 16, 2)),
+                what + \": every text has the new size\");
+            long epoch = host.getReconciler().getCommittedViewEpoch();
+            check(send(host, true, 32, W - 16) == AmProtocol.AM_OK
+                && host.getInsetsTracker().getCommitted().measureEnvGen == aborted + 1L
+                && host.getReconciler().getCommittedViewEpoch() == epoch, what + \": the insets after it rebuild nothing\");
+        }
+    }
+
+    /** A plain scale turn that lands at a failed generation clears it, so the same insets geometry rebuilds nothing. */
+    private static void plainScaleClearsFailedInsets(byte[] code) {
+        String what = \"UI_V1: an insets failure, a plain scale turn at its generation, then the same insets\";
+        Probe probe = new Probe();
+        try (AlienTouchHost host = new AlienTouchHost(HAPTIC, probe.backend, AlienJniBridge.SLAB_TIER_MAX,
+                AmProtocol.PROFILE_UI_V1)) {
+            check(host.loadBytecode(code) == AmProtocol.AM_OK && viewport(host, W) == AmProtocol.AM_OK, what + \": mount\");
+            probe.arm(\"apply\", 0, () -> { throw new IllegalStateException(\"callback\"); });
+            check(send(host, true, 32, W - 16) == AmProtocol.AM_ERR_DISPATCH_FAILED, what + \": the insets turn fails\");
+            long aborted = host.getInsetsTracker().getNextGen();
+            check(host.sendViewport(32, W - 16, H, 0, 0) == AmProtocol.AM_OK, what + \": the plain scale turn lands\");
+            long epoch = host.getReconciler().getCommittedViewEpoch();
+            check(send(host, true, 32, W - 16) == AmProtocol.AM_OK
+                && host.getInsetsTracker().getCommitted().measureEnvGen == aborted
+                && host.getReconciler().getCommittedViewEpoch() == epoch,
+                what + \": the same geometry keeps its generation and epoch\");
+            check(probe.frames().equals(fresh(code, AmProtocol.PROFILE_UI_V1, 32, W - 16, 1)),
+                what + \": every text keeps its size\");
+        }
+    }
+
+")
+
+  ;; Part 4: the keyboard scenario for each profile, and every case.
+  (def- driver-main () -> str
+    "    private static void run(int profile, byte[] code) {
+        App app = new App(profile, code);
+        app.onCreate(null);
+        EditText f = app.edit();
+        app.keeps(f, W, H, KEYBOARD, \"the opening keyboard\");
+        app.type(f, \"hi\");
+        app.keeps(f, W, H, KEYBOARD + 48 * 16, \"a taller keyboard\");
+        app.keeps(f, W, H, 0, \"the closing keyboard\");
+        app.keeps(f, W, H - KEYBOARD, 0, \"a window that shrinks for the keyboard\");
+        app.keeps(f, H, W, 0, \"turning the device\");
+        app.keeps(f, W, H, KEYBOARD, \"turning it back\");
+
+        /* Text that has to be measured anew does rebuild, also when the geometry changes in the same turn, and only once. */
+        app.host.invalidateMeasureEnvDeferred();
+        app.rebuilds(f, () -> app.size(48, W, H, KEYBOARD, \"deferred\"), \"an invalidation\");
+        f = app.edit();
+        app.keeps(f, W, H, 0, \"the keyboard after an invalidation\");
+        app.font();
+        app.rebuilds(f, () -> app.size(48, W, H, 0, \"font size\"), \"another font size\");
+        f = app.edit();
+        app.font();
+        app.rebuilds(f, () -> app.size(48, W, H, KEYBOARD, \"font size and keyboard\"), \"another font size with the keyboard\");
+        f = app.edit();
+        app.keeps(f, W, H, 0, \"the closing keyboard after another font size\");
+        app.rebuilds(f, () -> app.size(32, W, H, KEYBOARD, \"display scale\"), \"another display scale\");
+
+        f = app.edit();
+        int hides = app.ime.hides;
+        app.onDestroy();
+        check(app.ime.shown == null && app.ime.hides == hides + 1 && !f.isFocused(), app.at + \"leaving the app closes the keyboard\");
+    }
+
+    public static void main(String[] args) throws Exception {
+        byte[] code = Files.readAllBytes(Paths.get(args[0]));
+        for (int profile = 0; profile <= AmProtocol.PROFILE_MAX; profile++) run(profile, code);
+        for (int profile : INSETS_PROFILES) {
+            for (String callback : new String[]{\"measureText\", \"onCommitPublished\", \"apply\"}) {
+                for (String invalidator : FONT_CHANGES) {
+                    invalidationDuringInsets(code, profile, callback, invalidator, false);
+                    invalidationDuringInsets(code, profile, callback, invalidator, true);
+                }
+            }
+            invalidationDuringInsets(code, profile, \"onCommitPublished\", \"double font bump\", true);
+        }
+        invalidationBeforeFirstInsets(code);
+        byte[] batches = Files.readAllBytes(Paths.get(args[1])), effects = Files.readAllBytes(Paths.get(args[2]));
+        for (String how : FONT_CHANGES) {
+            fontInLaterBatches(batches, how);
+            failuresAfterCommit(code, effects, how);
+            for (String callback : new String[]{\"measureText\", \"onCommitPublished\", \"apply\"}) fontDuringScale(code, callback, how);
+        }
+        for (int profile : INSETS_PROFILES) {
+            for (String how : new String[]{\"font\", \"deferred\"}) fontAfterFailedTurn(code, profile, true, how);
+        }
+        fontAfterFailedTurn(code, AmProtocol.PROFILE_UI_V1, false, \"deferred\");
+        byte[] trap = Files.readAllBytes(Paths.get(args[3]));
+        for (int profile : INSETS_PROFILES) {
+            trapOnFontChange(trap, profile);
+            failingApplyKeepsGen(code, profile);
+        }
+        plainViewportRepairsFont(code);
+        for (String how : new String[]{\"fails\", \"is rejected\", \"lands\", \"goes stale\", \"goes stale committed\"}) {
+            failedPlainKeepsAborted(code, how);
+        }
+        plainScaleAfterFailedInsets(code);
+        plainScaleClearsFailedInsets(code);
+        failuresAfterCommit(code, effects, \"nothing\");
+        fontDuringScale(code, \"onCommitPublished\", \"nothing\");
+        System.out.println(\"KEYBOARD_OK\");
+    }
+}
+")
+
+  ;; The Java source of the driver.
+  (def- driver () -> str (cat (driver-app) (driver-callbacks) (driver-font) (driver-main)))
+
+  ;; Run the driver on the bytecode args (r15_textfield, measure_resume, insets_effect, insets_trap)
+  ;; against each JNI library folder of sos. Returns the number of failures.
+  (def run-ime ((dir str) (javac str) (java str) (args (list str)) (sos (list str))) -> i64 (!io !fs !exec)
+    (bk/run-driver dir javac java "KeyboardTest" "The on-screen keyboard stays open over the focused text field" (driver) args sos)))
