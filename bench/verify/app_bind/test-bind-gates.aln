@@ -1,11 +1,12 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify
 ;;; bench/verify/app_bind/test-bind-gates.aln -- Attacks on the gates for bound proofs, each of which must fail
 ;;; Every probe copies what the gates read into a directory of its own, tampers with it, runs one gate there and requires
-;;; exit status 1 with the message of the check that is meant to stop it. The probes include each false kill that a reviewer
-;;; got past an earlier version of the gates. Some of them first disable the static checks, to show that the audit of the
-;;; compiled files stops the attack on its own. The last step breaks every pinned caller and every pinned intermediate call
-;;; in live_callers.sexp, one at a time and in three ways, and requires the caller check to notice. It
-;;; also checks that `make verify` runs each gate, and how the gates read the extractor's requests for bridges.
+;;; exit status 1 with the message of the check that is meant to stop it. A control is an edit that the gate has to accept.
+;;; The probes include each false kill that a reviewer got past an earlier version of the gates. Some of them first disable
+;;; the static checks, to show that the audit of the compiled files stops the attack on its own. The last step breaks every
+;;; pinned caller and every pinned intermediate call in live_callers.sexp, one at a time and in three ways, and requires the
+;;; caller check to notice. It also checks that `make verify` runs each gate, and how the gates read the extractor's
+;;; requests for bridges.
 ;;; Run from the repository root: bench/verify/app_bind/test-bind-gates.aln [--jobs N] [--only ID] [--lean PATH]
 ;;; --requests checks only the reading of requests, which needs no Lean.
 (import sh :as sh)
@@ -15,7 +16,7 @@
 (import live_callers :as lc)
 
 ;; One attack: id, gate arguments (the script first), edits as (file needle replacement) triples, and texts that the
-;; output has to hold. An empty needle appends to the file.
+;; output has to hold. An empty needle appends to the file. A probe without such texts is a control.
 (struct Probe (id str) (args (list str)) (edits (list (vec str))) (want (list str)))
 
 ;; Fault list of the ACR gate.
@@ -93,9 +94,11 @@
     (list "clean control" (unlisted form))))
 ;; Probe with one more premise in front of the H2 bridge about two arrays.
 (def- size-premise ((id str) (premise str)) -> Probe
+  (make-Probe id (acr "AcrH2FlowExtracted") (h2-premise premise) (list "clean control" "no compiled representation bridge for acr_h2_hpack_hpack_entry_size")))
+;; Edit that adds the premise.
+(def- h2-premise ((premise str)) -> (list (vec str))
   (let ((head "private theorem entry_size_bridge (name val : Array UInt8) "))
-    (make-Probe id (acr "AcrH2FlowExtracted") (list (vec "bench/verify/acr/AcrH2FlowProof.lean" head (cat head "(_no : " premise ") ")))
-      (list "clean control" "no compiled representation bridge for acr_h2_hpack_hpack_entry_size"))))
+    (list (vec "bench/verify/acr/AcrH2FlowProof.lean" head (cat head "(_no : " premise ") ")))))
 ;; Lean text of an order on Nat in which all numbers are equal.
 (def- all-equal () -> str "Ord.on inferInstance (fun _ => (0 : Nat))")
 
@@ -120,6 +123,15 @@
     (size-premise "bridge-own-less-than" "@LT.lt Nat (LT.mk (fun _ _ => False)) name.size 1073741824")
     (size-premise "bridge-flat-constructor" "@LT.lt Nat (LT.mk._flat_ctor (fun _ _ => False)) name.size 1073741824")
     (size-premise "bridge-own-order" (cat "@LT.lt Nat (@Ord.toLT Nat (" (all-equal) ")) name.size 1073741824"))))
+
+;; Size premises around the limit of 2^30. Below it, a bridge says nothing about longer arrays. `2 ^ 30 - 1` is not a number
+;; that is written out.
+(def- size-probes () -> (list Probe)
+  (list
+    (size-premise "bridge-size-empty-only" "name.size < 1")
+    (size-premise "bridge-size-under-limit" "name.size < 1073741823")
+    (size-premise "bridge-size-computed" "name.size < 2 ^ 30 - 1")
+    (make-Probe "control-size-at-limit" (acr "AcrH2FlowExtracted") (h2-premise "name.size < 1073741824") nil)))
 
 ;; Attacks that the static checks stop before Lean runs.
 (def- static-probes () -> (list Probe)
@@ -386,11 +398,12 @@
 ;; Texts of want that do not occur in out.
 (def- absent ((want (list str)) (out str)) -> (list str)
   (cond ((null want) nil) ((s/contains out (car want)) (absent (cdr want) out)) (t (cons (car want) (absent (cdr want) out)))))
-;; Judge every probe. Returns the number that did not fail as they should.
+;; Judge every probe. Returns the number that did not end as they should.
 (def- judge ((ps (list Probe)) (es (map str str)) (rs (list any)) (bad i64)) -> i64 !io
   (if (null ps) bad
-    (let* ((p (car ps)) (r (car rs)) (e (get-or es (Probe-id p) "")) (out (cat (at r 2) (at r 3))) (miss (absent (Probe-want p) out)) (ok (and (equal e "") (fx= (at r 1) 1) (null miss))))
-      (print (if ok (cat "[PASS] " (Probe-id p) " is rejected: " (car (Probe-want p)))
+    (let* ((p (car ps)) (r (car rs)) (e (get-or es (Probe-id p) "")) (out (cat (at r 2) (at r 3))) (miss (absent (Probe-want p) out)) (ctl (null (Probe-want p)))
+           (ok (and (equal e "") (fx= (at r 1) (if ctl 0 1)) (null miss))))
+      (print (if ok (cat "[PASS] " (Probe-id p) (if ctl " is accepted" (cat " is rejected: " (car (Probe-want p)))))
                  (cat "[FAIL] " (Probe-id p) ": " (if (equal e "") (cat "rc=" (str (at r 1)) ", missing " (string-join miss " | ") " in " (s/trunc out 1500 "...")) e))))
       (judge (cdr ps) es (cdr rs) (if ok bad (fx+ bad 1))))))
 
@@ -641,13 +654,13 @@
                   (vec "callers" 1 e "" 0)))
               (vec "callers" 0 "" "" 0)))
          (_p (if callers (print (s/trim (cat (at r 2) (at r 3)))) nil)) (all (fx+ (fx+ (check-requests) (check-wiring)) (fx+ bad (if (fx= (at r 1) 0) 0 1)))))
-    (print (cat (if (fx= all 0) "[PASS] " "[FAIL] ") "bind gate attacks: " (str (fx- (len ps) bad)) "/" (str (len ps)) " rejected"))
+    (print (cat (if (fx= all 0) "[PASS] " "[FAIL] ") "bind gate attacks and controls: " (str (fx- (len ps) bad)) "/" (str (len ps)) " as expected"))
     (if (fx= all 0) 0 1)))
 
 ;; Run from the repository root. Fails closed without Lean.
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
   (let* ((args (cdr (sys-argv))) (only (bg/flag args "--only")) (jn (s/parse-pos-int (bg/flag args "--jobs"))) (asked (bg/flag args "--lean"))
-         (lean (if (equal asked "") (or (sh/find-lean) "") asked)) (ps (select (append (static-probes) (append (instance-probes) (append (source-probes) (lean-probes lean)))) only nil)))
+         (lean (if (equal asked "") (or (sh/find-lean) "") asked)) (ps (select (append (static-probes) (append (instance-probes) (append (size-probes) (append (source-probes) (lean-probes lean))))) only nil)))
     (cond
       ((member "--callers" args) (run-callers))
       ((member "--requests" args) (check-requests))
