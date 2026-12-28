@@ -1,10 +1,10 @@
-;;; tests/touch/tooling/render_gif_video/cli_cases.aln -- Live runs of the GIF and video renderers, and the calls they
+;;; tests/touch/tooling/render_iter_mods/cli_cases.aln -- Live runs of the GIF and video renderers, and the calls they
 ;;; must refuse, for test_render_iteration_gif_video.aln.
 
-(module render_gif_video.cli_cases
+(module render_iter_mods.cli_cases
   (import sh :as sh)
   (import str :as s)
-  (import render_gif_video.support :only (aln-lines! check check-gif-digest check-no-orphans check-ulimit-f1
+  (import render_iter_mods.support :only (aln-lines! check check-gif-digest check-no-orphans check-ulimit-f1
                                           fail-cases! has-nonzero-byte make-classic-ios-dir
                                           make-photo-frames-dir str-append-rev sum-checks! verify-gif-roundtrip
                                           write-raw-video write-synth-png))

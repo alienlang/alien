@@ -1,0 +1,362 @@
+;;; tests/touch/aot/arm64_min_mods/regressions.aln -- Later regressions for test_aot_arm64_minimal.aln:
+;;; the w23a to w24a stubs and audit guards, optimizer string and depth rules, compact pools
+;;; and large-case cold-tail labels.
+
+(module arm64_min_mods.regressions
+  (import result :as res)
+  (import touch.aot_arm64 :as aa)
+  (import touch.aot_arm64_emit :as em)
+  (import touch.aot_arm64_enc :as enc)
+  (import touch.aot_arm64_mir :as mir)
+  (import touch.aot_arm64_opt :as ao)
+  (import touch.aot_arm64_stubs :as stubs)
+  (import touch.fe :as fe)
+  (import touch.proto_ids :as p)
+  (import str :as s)
+  (import arm64_min_mods.support :only (count-words read-u32-le stub-has-word? stub-reserves? text-has-aligned-word?))
+  (export check-w23a-vec45-struct4-leaf check-w23c-audit-guards check-w24a-vec6-shifts-spaces1 check-opt-str-materialization check-o1-stack-opt-and-guard check-compact-pool-and-empty-cstr check-large-case-cold-tail-labels)
+
+  ;; Wave 23A regression: verifies STUB-MK-VEC4, STUB-MK-VEC5, and STUB-MK-STRUCT4 per-stub
+  ;; slow paths, aligned fast-path STP opcodes, zero generic fallback, AND shared entry metering
+  ;; (one fuel load for the module's three functions, all of which start with their frame).
+  (def check-w23a-vec45-struct4-leaf () -> i64 (!io)
+    (let* ((src (cat "(struct S4 (a i64) (b i64) (c i64) (d i64))\n"
+                     "(def init () -> i64 42)\n"
+                     "(def update ((s i64) (ev Event))\n"
+                     "  (let* ((x4 (make-S4 (+ s 1) (+ s 2) (+ s 3) (+ s 4)))\n"
+                     "         (v4 (vec (S4-a x4) (S4-b x4) (S4-c x4) (S4-d x4)))\n"
+                     "         (v5 (vec (vec-get v4 0) (vec-get v4 1) (vec-get v4 2) (vec-get v4 3) (+ s 5))))\n"
+                     "    (cons (+ (vec-get v5 0) (vec-get v5 4)) nil)))\n"
+                     "(def view ((s i64)) (v-node 0 1 nil nil nil nil nil))\n"))
+           (op-stp-v4   2835352941)  ; 0xA9000D6D: STP x13, x3,  [x11, #0]
+           (op-stp-v4b  2835416418)  ; 0xA9010562: STP x2,  x1,  [x11, #16] (Vec4 e1,e2)
+           (op-str-v4   4177531232)  ; 0xF9001160: STR x0,       [x11, #32] (Vec4 e3)
+           (op-stp-v5   2835353965)  ; 0xA900116D: STP x13, x4,  [x11, #0]
+           (op-stp-shdr 2835364205)  ; 0xA900396D: STP x13, x14, [x11, #0] (Struct4 hdr+tag)
+           (op-stp-s4a  2835417443)  ; 0xA9010963: STP x3,  x2,  [x11, #16]
+           (op-stp-last 2835480929)  ; 0xA9020161: STP x1,  x0,  [x11, #32]
+           (op-ldr-fuel 4181732969)  ; 0xF9402E69: LDR x9, [x19, #88]
+           (op-stp-frm  2847833085)  ; 0xA9BE7BFD: STP x29, x30, [sp, #-32]! (a 32 B frame: FP/LR + x21)
+           (op-gen-vec  2852193257)  ; 0xAA0103E9: MOV x9, x1 (only STUB-MK-VEC stages its source this way)
+           (fp-ok (and (stub-reserves? (stubs/STUB-MK-VEC4) 4)
+                       (stub-reserves? (stubs/STUB-MK-VEC5) 5)
+                       (stub-reserves? (stubs/STUB-MK-STRUCT4) 4)))
+           ;; Per-stub isolated payload store checks so VEC5 cannot mask STRUCT4.
+           (stores-ok (and (stub-has-word? (stubs/STUB-MK-VEC4) op-stp-v4)
+                           (stub-has-word? (stubs/STUB-MK-VEC4) op-stp-v4b)
+                           (stub-has-word? (stubs/STUB-MK-VEC4) op-str-v4)
+                           (stub-has-word? (stubs/STUB-MK-VEC5) op-stp-v5)
+                           (stub-has-word? (stubs/STUB-MK-VEC5) op-stp-s4a)
+                           (stub-has-word? (stubs/STUB-MK-VEC5) op-stp-last)
+                           (stub-has-word? (stubs/STUB-MK-STRUCT4) op-stp-shdr)
+                           (stub-has-word? (stubs/STUB-MK-STRUCT4) op-stp-s4a)
+                           (stub-has-word? (stubs/STUB-MK-STRUCT4) op-stp-last)))
+           (fr (fe/fe-compile src)))
+      (match fr
+        ((fe/FeErr _ m) (progn (print (cat "[FAIL] w23a fe-compile: " m)) 1))
+        ((fe/FeOk m)
+         (match (mir/compile-mir-to-arm64 m)
+           ((res/Err _) (progn (print "[FAIL] w23a compile-mir-to-arm64 failed") 1))
+           ((res/Ok cm)
+            (let* ((txt (em/compiledmodule-text cm))
+                   (w0 (read-u32-le txt 0))
+                   (i1 (aa/aot-arm64-emit-obj m "w23a" (aa/TgtIosArm64) (aa/AM-ARM64-PROFILE-LEGACY-V1)))
+                   (a1 (aa/aot-arm64-emit-obj m "w23a" (aa/TgtAndroidArm64) (aa/AM-ARM64-PROFILE-LEGACY-V1)))
+                   (ib (aa/aot-arm64-ok-bytes i1))
+                   (ab (aa/aot-arm64-ok-bytes a1)))
+              (cond
+                ((not fp-ok)
+                 (progn (print "[FAIL] w23a per-stub work charge or shared reservation missing") 1))
+                ((not stores-ok)
+                 (progn (print "[FAIL] w23a per-stub isolated payload store opcodes missing") 1))
+                ((not (and (= w0 op-stp-frm) (= (count-words txt 0 op-ldr-fuel 0) 1)))
+                 (progn (print (cat "[FAIL] w23a shared metering: word0=" (str w0) " fuel loads="
+                                    (str (count-words txt 0 op-ldr-fuel 0)))) 1))
+                ((or (aa/aot-arm64-err? i1) (aa/aot-arm64-err? a1))
+                 (progn (print "[FAIL] w23a ARM64 emit failed") 1))
+                ((or (not (text-has-aligned-word? txt 0 op-stp-v4))
+                     (not (text-has-aligned-word? txt 0 op-stp-v5))
+                     (not (text-has-aligned-word? txt 0 op-stp-s4a))
+                     (not (text-has-aligned-word? txt 0 op-stp-last)))
+                 (progn (print "[FAIL] w23a specialized STUB-MK-VEC4/VEC5/STRUCT4 aligned opcodes missing") 1))
+                ((text-has-aligned-word? txt 0 op-gen-vec)
+                 (progn (print "[FAIL] w23a unexpectedly emitted generic STUB-MK-VEC") 1))
+                (t
+                 (progn
+                   (print (cat "[PASS] w23a ARM64 STUB-MK-VEC4..5 & STUB-MK-STRUCT4 + shared entry metering: ios="
+                               (str (len ib)) "B, android=" (str (len ab)) "B (0 generic vec stubs)"))
+                   0))))))))))
+
+  ;; Build an AST expression `(vec x 1 2 ... k)` with k >= 600 to exceed the 4096 B page-guard cap.
+  (def- build-oversized-vec-src ((i i64) (acc str)) -> str
+    (if (<= i 0) acc (build-oversized-vec-src (- i 1) (cat acc " " (str i)))))
+
+  ;; Wave 23C audit regressions:
+  ;; 1. Full Mach-O clears MH_SUBSECTIONS_VIA_SYMBOLS (header flags @24 == 0) so ld64 -dead_strip
+  ;;    cannot drop anonymous internal-function atoms reached via pre-resolved PC-relative BLs.
+  ;; 2. Full Mach-O __TEXT,__const section vmaddr (@232) and file offset (@248) are 8-byte aligned
+  ;;    so 8B-aligned kvecs stay aligned under -fsanitize=alignment.
+  ;; 3. STUB-STRUCT-TAG-OF loads its u32 with LDR w0, which clears the upper half, and STUB-VAL-EQ
+  ;;    emits AND x0,x0,#1 (0x92400000) to normalize the C bool of its one runtime call.
+  ;; 4. Oversized stack frames (> 4096 B) fail closed with AM-ERR-VERIFY (stack-clash guard).
+  (def check-w23c-audit-guards () -> i64 (!io)
+    (let* ((src (cat "(struct State (n i64))\n"
+                     "(def init () -> State (make-State 0))\n"
+                     "(def update ((s State) (ev Event)) (cons (make-State (+ (State-n s) 1)) nil))\n"
+                     "(def view ((s State)) (v-node 0 1 nil nil nil nil nil))\n"))
+           (huge-src (cat "(def init () -> i64 0)\n"
+                          "(def update ((s i64) (ev Event))\n"
+                          "  (let ((v (vec s" (build-oversized-vec-src 600 "") ")))\n"
+                          "    (cons (vec-len v) nil)))\n"
+                          "(def view ((s i64)) (v-node 0 1 nil nil nil nil nil))\n"))
+           ;; Accepted near-boundary fixture: 450 slots = 3600B + save area <= 4096 B page guard.
+           (ok-big-src (cat "(def init () -> i64 0)\n"
+                            "(def update ((s i64) (ev Event))\n"
+                            "  (let ((v (vec s" (build-oversized-vec-src 450 "") ")))\n"
+                            "    (cons (vec-len v) nil)))\n"
+                            "(def view ((s i64)) (v-node 0 1 nil nil nil nil nil))\n"))
+           (fr (fe/fe-compile src))
+           (fr-huge (fe/fe-compile huge-src))
+           (fr-okbig (fe/fe-compile ok-big-src))
+           (op-ldr-u32 3107981600)  ; 0xB9400920: LDR w0, [x9, #8]
+           (op-and-1   (enc/ins-and-1 0 0))
+           (norm-ok (and (stub-has-word? (stubs/STUB-STRUCT-TAG-OF) op-ldr-u32)
+                         (stub-has-word? (stubs/STUB-VAL-EQ) op-and-1))))
+      (match fr
+        ((fe/FeErr _ m) (progn (print (cat "[FAIL] w23c fe-compile: " m)) 1))
+        ((fe/FeOk m)
+          (let* ((r-ios (aa/aot-arm64-emit-obj m "w23c" (aa/TgtIosArm64) (aa/AM-ARM64-PROFILE-LEGACY-V1)))
+                 (bs (aa/aot-arm64-ok-bytes r-ios))
+                 (flags (read-u32-le bs 24))
+                 ;; Mach-O layout: 32B header + 72B LC_SEGMENT_64 + 80B __text section_64 -> __const starts @184:
+                 ;; vmaddr u64 @184+32=216, fileoff u32 @184+48=232.
+                 (const-addr (read-u32-le bs 216))
+                 (const-off  (read-u32-le bs 232))
+                 ;; Require fe-compile to succeed AND aot-arm64-emit-obj to fail with the exact 4096 B page-guard error.
+                 (huge-err
+                   (match fr-huge
+                     ((fe/FeErr _ _) nil)
+                     ((fe/FeOk mh)
+                       (let* ((rh (aa/aot-arm64-emit-obj mh "w23ch" (aa/TgtIosArm64) 0))
+                              (msg (aa/aot-arm64-err-msg rh)))
+                         (and (= (aa/aot-arm64-err-code rh) (p/AM-ERR-VERIFY))
+                              (>= (len msg) 48)
+                              (equal (sub msg 0 48) "aot_arm64: stack frame exceeds 4096 B page guard"))))))
+                 (okbig-ok (match fr-okbig
+                             ((fe/FeErr _ _) nil)
+                             ((fe/FeOk mb)
+                              (not (aa/aot-arm64-err? (aa/aot-arm64-emit-obj mb "w23cb" (aa/TgtIosArm64) 0)))))))
+            (cond
+              ((not norm-ok)
+               (progn (print "[FAIL] w23c u32/bool return normalization opcodes missing in stubs") 1))
+              ((not (= flags 0))
+               (progn (print (cat "[FAIL] w23c full Mach-O must clear MH_SUBSECTIONS_VIA_SYMBOLS, got flags=" (str flags))) 1))
+              ((or (not (= (fxand const-addr 7) 0)) (not (= (fxand const-off 7) 0)))
+               (progn (print (cat "[FAIL] w23c Mach-O __const misaligned: addr=" (str const-addr) " off=" (str const-off))) 1))
+              ((not huge-err)
+               (progn (print "[FAIL] w23c oversized >4096 B stack frame was not rejected with exact 4096 B page-guard error") 1))
+              ((not okbig-ok)
+               (progn (print "[FAIL] w23c accepted <=4096 B near-boundary stack frame unexpectedly rejected") 1))
+              (t
+               (progn (print "[PASS] w23c ARM64 audit guards: Mach-O flags=0, 8B-aligned __const, u32/bool ret norm & 4096B frame cap (reject+accept) verified") 0))))))))
+
+  ;; Wave 24A regression: verifies STUB-MK-VEC6 isolated fast/slow opcodes, inline 59-bit constant
+  ;; shifts (shl/shr-a/shr-l -> 0 am_rt_i59_op relocs), that every accessor uses the one arena scan
+  ;; in STUB-PROV, and the immediate args[2] check in STUB-MK-VNODE.
+  (def check-w24a-vec6-shifts-spaces1 () -> i64 (!io)
+    (let* ((src (cat "(def init () -> i64 1)\n"
+                     "(def update ((s i64) (ev Event))\n"
+                     "  (let* ((a (mob-shl s 5))\n"
+                     "         (b (mob-shr-arith a 2))\n"
+                     "         (c (mob-shr-log (+ b 1) 1))\n"
+                     "         (v6 (vec s a b c (+ s 1) (+ s 2))))\n"
+                     "    (cons (+ (vec-get v6 0) (vec-get v6 5)) nil)))\n"
+                     "(def view ((s i64)) (v-node 0 1 nil nil nil nil nil))\n"))
+           (op-stp-v6-0 (enc/ins-stp 13 5 11 0))
+           (op-stp-v6-2 (enc/ins-stp 4 3 11 2))
+           (op-stp-v6-4 (enc/ins-stp 2 1 11 4))
+           (op-str-v6-6 (enc/ins-str-x 0 11 6))
+           (op-ldr-sp   4164978028) ; 0xF840856C: LDR x12, [x11], #8 (the next ctx->spaces entry)
+           (op-ldr-vn2  (enc/ins-ldr-x 10 1 2))  ; LDR x10, [x1, #16]  (args[2] immediate check)
+           (op-gen-vec  2852193257)  ; 0xAA0103E9: MOV x9, x1 (only STUB-MK-VEC stages its source this way)
+           (v6-ok (and (stub-reserves? (stubs/STUB-MK-VEC6) 6)
+                       (stub-has-word? (stubs/STUB-MK-VEC6) op-stp-v6-0)
+                       (stub-has-word? (stubs/STUB-MK-VEC6) op-stp-v6-2)
+                       (stub-has-word? (stubs/STUB-MK-VEC6) op-stp-v6-4)
+                       (stub-has-word? (stubs/STUB-MK-VEC6) op-str-v6-6)))
+           ;; The marker for a generic allocator must be real, or its absence below proves nothing.
+           (sp1-ok (and (stub-has-word? (stubs/STUB-MK-VEC) op-gen-vec)
+                        (stub-has-word? (stubs/STUB-PROV) op-ldr-sp)
+                        (not (stub-has-word? (stubs/STUB-STRUCT-GET) op-ldr-sp))
+                        (stub-has-word? (stubs/STUB-MK-VNODE) op-ldr-vn2)))
+           (fr (fe/fe-compile src)))
+      (match fr
+        ((fe/FeErr _ m) (progn (print (cat "[FAIL] w24a fe-compile: " m)) 1))
+        ((fe/FeOk m)
+         (match (mir/compile-mir-to-arm64 m)
+           ((res/Err _) (progn (print "[FAIL] w24a compile-mir-to-arm64 failed") 1))
+           ((res/Ok cm)
+            (let* ((txt (em/compiledmodule-text cm))
+                   (i1 (aa/aot-arm64-emit-obj m "w24a" (aa/TgtIosArm64) (aa/AM-ARM64-PROFILE-LEGACY-V1))))
+              (cond
+                ((aa/aot-arm64-err? i1)
+                 (progn (print (cat "[FAIL] w24a emit-obj failed: " (aa/aot-arm64-err-msg i1))) 1))
+                ((not v6-ok)
+                 (progn (print "[FAIL] w24a STUB-MK-VEC6 fast opcodes, work charge or shared reservation missing") 1))
+                ((not sp1-ok)
+                 (progn (print "[FAIL] w24a generic-vec marker, shared arena scan or STUB-MK-VNODE args[2] fast-fail missing") 1))
+                ((s/contains (aa/aot-arm64-ok-bytes i1) "am_rt_i59_op")
+                 (progn (print "[FAIL] w24a constant shl/shr-a/shr-l unexpectedly emitted am_rt_i59_op reloc") 1))
+                ((text-has-aligned-word? txt 0 op-gen-vec)
+                 (progn (print "[FAIL] w24a 6-elem vec unexpectedly fell back to generic STUB-MK-VEC") 1))
+                (t
+                 (progn (print "[PASS] w24a ARM64 STUB-MK-VEC6 + inline constant shifts (0 i59_op relocs) + shared arena scan + MK-VNODE fast-fail verified") 0))))))))))
+
+  ;; Verify aot_arm64_opt never drops string literal conditions whose materialization can fail at runtime.
+  (def check-opt-str-materialization () -> i64 (!io)
+    (let* ((src1 (cat "(def init () -> i64 (if \"hi\" 42 0))\n"
+                      "(def update ((s i64) (ev Event)) (cons s nil))\n"
+                      "(def view ((s i64)) (v-text 1 (default-style) \"ok\"))\n"))
+           (src2 (cat "(def init () -> bool (not \"hi\"))\n"
+                      "(def update ((s bool) (ev Event)) (cons s nil))\n"
+                      "(def view ((s bool)) (v-text 1 (default-style) \"ok\"))\n"))
+           (ok1 (match (fe/fe-compile src1)
+                  ((fe/FeErr _ _) nil)
+                  ((fe/FeOk m) (match (ao/fold-expr (fe/mirfn-body (car (fe/mirmod-fns m))))
+                                 ((fe/MEIf _ _ _) t) (_ nil)))))
+           (ok2 (match (fe/fe-compile src2)
+                  ((fe/FeErr _ _) nil)
+                  ((fe/FeOk m) (match (ao/fold-expr (fe/mirfn-body (car (fe/mirmod-fns m))))
+                                 ((fe/MENot _) t) (_ nil))))))
+      (if (and ok1 ok2)
+        (progn (print "[PASS] aot_arm64_opt preserves string literal materialization in if/not") 0)
+        (progn (print "[FAIL] aot_arm64_opt dropped string literal condition") 1))))
+
+  ;; Build depth-d nested `(if (= s 0) ... 1)` Touch expression source.
+  (def- mk-deep-if-a64 ((d i64) (acc str)) -> str
+    (if (fx<= d 0) acc (mk-deep-if-a64 (fx- d 1) (cat "(if (= s 0) " acc " 1)"))))
+
+  ;; Verify O(1)-stack ARM64 opt passes on depth-110 MIR and fail-closed AM-ERR-INVALID depth guard in aot_arm64.
+  (def check-o1-stack-opt-and-guard () -> i64 (!io)
+    (let ((src (cat "(def init () 0)\n(def update ((s i64) (ev Event)) " (mk-deep-if-a64 110 "s")
+                    ")\n(def view ((s i64)) (v-text 1 (default-style) \"ok\"))\n")))
+      (match (fe/fe-compile src)
+        ((fe/FeErr _ m) (progn (print (cat "[FAIL] o1-stack arm64 fe-compile: " m)) 1))
+        ((fe/FeOk m)
+         (let* ((uf (car (cdr (fe/mirmod-fns m))))
+                (folded (ao/fold-expr (fe/mirfn-body uf)))
+                (d (ao/expr-max-depth folded))
+                (hc (ao/expr-has-call? folded))
+                (st (ao/expr-has-self-tail? folded))
+                (r (aa/aot-arm64-emit-obj m "o1" (aa/TgtAndroidArm64) (aa/AM-ARM64-PROFILE-LEGACY-V1))))
+           (if (and (>= d 110) (not hc) (not st)
+                    (match r ((aa/AotArm64Err c _) (= c (p/AM-ERR-INVALID))) (_ nil)))
+             (progn (print "[PASS] o1-stack ARM64 opt + fail-closed depth guard verified") 0)
+             (progn (print "[FAIL] o1-stack ARM64 opt or depth guard mismatch") 1)))))))
+
+  ;; Top-level test driver: emit for every (target, profile) combination.
+  ;; Verify compact u32 cumulative-offset cstr/kvec tables, shared cold trap tails,
+  ;; and sole empty-string literal edge case emit valid deterministic Mach-O + ELF64 objects.
+  (def check-compact-pool-and-empty-cstr () -> i64 (!io !fs-ro)
+    (let* ((src-empty (cat "(def init () -> str \"\")\n"
+                           "(def update ((s str) (ev Event)) (cons \"\" nil))\n"
+                           "(def view ((s str)) (v-node 0 1 nil nil nil nil nil))\n"))
+           (ri1 (aa/aot-arm64-compile-src src-empty "emp_app" (aa/TgtIosArm64) 0))
+           (ri2 (aa/aot-arm64-compile-src src-empty "emp_app" (aa/TgtIosArm64) 0))
+           (ra1 (aa/aot-arm64-compile-src src-empty "emp_app" (aa/TgtAndroidArm64) 0))
+           (ra2 (aa/aot-arm64-compile-src src-empty "emp_app" (aa/TgtAndroidArm64) 0))
+           (src-ap (read-file "examples/alienpic/alienpic.aln"))
+           (fr-ap (fe/fe-compile src-ap)))
+      (cond
+        ((or (aa/aot-arm64-err? ri1) (aa/aot-arm64-err? ra1)
+             (not (equal (aa/aot-arm64-ok-bytes ri1) (aa/aot-arm64-ok-bytes ri2)))
+             (not (equal (aa/aot-arm64-ok-bytes ra1) (aa/aot-arm64-ok-bytes ra2))))
+         (progn (print "[FAIL] compact-pool empty-cstr emit/determinism failed") 1))
+        (t
+         (match fr-ap
+           ((fe/FeErr _ m) (progn (print (cat "[FAIL] compact-pool alienpic fe: " m)) 1))
+           ((fe/FeOk m)
+            (match (mir/compile-mir-to-arm64 m)
+              ((res/Err _) (progn (print "[FAIL] compact-pool alienpic mir failed") 1))
+              ((res/Ok cm)
+               (let ((nrel (len (em/compiledmodule-relocs cm)))
+                     (tlen (len (em/compiledmodule-text cm))))
+                 (cond
+                   ((> nrel 30)
+                    (progn (print (cat "[FAIL] compact-pool expected <=30 text relocs on AlienPic, got " (str nrel))) 1))
+                   ((> tlen 40000)
+                    (progn (print (cat "[FAIL] compact-pool expected AlienPic .text <=40000 B, got " (str tlen))) 1))
+                   (t
+                    (progn
+                      (print (cat "[PASS] compact-pool & empty-cstr verified (AlienPic text="
+                                  (str tlen) " B, text_relocs=" (str nrel) ", empty_cstr_ios="
+                                  (str (len (aa/aot-arm64-ok-bytes ri1))) " B)"))
+                      0))))))))))))
+
+  ;; Build a framed init with n-arm case (>200 body labels) so the reserved trap labels are
+  ;; verified never to collide with body labels.
+  (def- build-many-case-arms ((i i64) (n i64) (acc (list fe/MirCaseArm))) -> (list fe/MirCaseArm)
+    (if (>= i n)
+      (reverse acc)
+      (build-many-case-arms (+ i 1) n
+        (cons (fe/make-mircasearm (list i) (fe/MEInt (+ 1000 i))) acc))))
+
+  ;; Decode signed 26-bit branch immediate from AArch64 B/BL instruction word `w`.
+  (def- decode-b26 ((w i64)) -> i64
+    (let ((imm (fxand w 67108863)))
+      (if (>= imm 33554432) (- imm 67108864) imm)))
+
+  (def- decode-b19 ((w i64)) -> i64
+    (let ((imm (fxand (fxshr w 5) 524287)))
+      (if (>= imm 262144) (- imm 524288) imm)))
+
+  ;; Scan the first function's instructions `[i..end)`: every `B.LT` is a failed work payment and must
+  ;; reach a `B` whose target zeroes the work budget (`STR XZR, [X19, #96]`), never a body label.
+  (def- check-work-traps ((text str) (i i64) (end i64) (seen i64)) -> i64
+    (cond
+      ((>= i end) seen)
+      ;; 0x54000000 B.cond with condition LT.
+      ((= (fxand (read-u32-le text (* i 4)) 4278190111) 1409286155)
+       (let* ((tgt (+ i (decode-b19 (read-u32-le text (* i 4)))))
+              (jw (read-u32-le text (* tgt 4)))
+              (dst (+ tgt (decode-b26 jw))))
+         (if (and (> tgt i) (< tgt end) (= (fxand jw 4227858432) 335544320) (>= dst end)
+                  (= (read-u32-le text (* dst 4)) (enc/ins-str-x 31 19 12)))
+           (check-work-traps text (+ i 1) end (+ seen 1))
+           -1)))
+      (t (check-work-traps text (+ i 1) end seen))))
+
+  ;; Word index of the second frame prologue, which ends the first function.
+  (def- second-fn-start ((text str) (i i64)) -> i64
+    (if (and (> i 0) (= (fxand (read-u32-le text (* i 4)) 4290805759) 2843769853)) ; STP x29, x30, [sp, #-n]!
+      i
+      (second-fn-start text (+ i 1))))
+
+  (def check-large-case-cold-tail-labels () -> i64 (!io)
+    (let* ((arms (build-many-case-arms 0 200 nil))
+           (body (fe/MELet (list (fe/make-mirbind "v" (fe/MECall "id" 3 (list (fe/MEInt 187)) nil nil)))
+                   (fe/MECase (fe/MEVar "v") arms (fe/MEInt 0))))
+           (f-init (fe/make-mirfn "init" 0 nil nil (fe/MTI59) body))
+           (f-upd (fe/make-mirfn "update" 1 nil
+                    (list (fe/make-mirparam "s" (fe/MTI59)) (fe/make-mirparam "ev" (fe/MTAny)))
+                    (fe/MTAny) (fe/MEInt 0)))
+           (f-view (fe/make-mirfn "view" 2 nil (list (fe/make-mirparam "s" (fe/MTI59)))
+                     (fe/MTAny) (fe/MENil)))
+           (f-id (fe/make-mirfn "id" 3 nil (list (fe/make-mirparam "x" (fe/MTI59)))
+                   (fe/MTI59) (fe/MEVar "x")))
+           (m (fe/make-mirmod 0 nil (fe/MTI59) "" "12345678"
+                (list f-init f-upd f-view f-id) 0 1 2 65535 65535)))
+      (match (mir/compile-mir-to-arm64 m)
+        ((res/Err _) (progn (print "[FAIL] large-case trap label compile failed") 1))
+        ((res/Ok cm)
+         (let* ((text (em/compiledmodule-text cm))
+                (seen (check-work-traps text 0 (second-fn-start text 0) 0)))
+           ;; Keys 0..31 fuse their payment into CCMP; each later key keeps its own branch.
+           (if (= seen 168)
+             (progn (print (cat "[PASS] 200-arm case trap label non-collision verified ("
+                                (str seen) " work traps checked)"))
+                    0)
+             (progn (print (cat "[FAIL] 200-arm case trap label collision or missing trap (seen="
+                                (str seen) ")"))
+                    1)))))))
+)

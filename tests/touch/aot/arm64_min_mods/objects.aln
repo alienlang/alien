@@ -1,0 +1,239 @@
+;;; tests/touch/aot/arm64_min_mods/objects.aln -- Mach-O and ELF64 structural checks for
+;;; test_aot_arm64_minimal.aln, plus full-MIR lowering, bad prefix and profile rejection,
+;;; the iOS Simulator and UI v1 targets, surface profiles and MirMod metadata bounds.
+
+(module arm64_min_mods.objects
+  (import touch.aot_arm64 :as aa)
+  (import touch.fe :as fe)
+  (import touch.proto_ids :as p)
+  (import arm64_min_mods.support :only (assert-u16 assert-u32 assert-u64 check-deterministic check-field-table read-u32-le sum-fails trivial-mirmod))
+  (export check-one check-full-mir-lowering check-rejects-bad-prefix check-rejects-bad-profile check-r2-ios-sim-and-ui-v1 check-surface-profile check-mirmod-metadata)
+
+  ;; Mach-O Section B.5 structural assertions parameterized by LC_BUILD_VERSION platform (2=iOS, 7=iOS Simulator).
+  (def- check-macho-header-platform ((label str) (bs str) (expected-plat i64)) -> i64 (!io)
+    (check-field-table label bs
+      (list
+        (vec 4 0 4277009103 "MH_MAGIC_64") (vec 4 4 16777228 "cputype arm64")
+        (vec 4 8 0 "cpusubtype=0") (vec 4 12 1 "filetype=MH_OBJECT")
+        (vec 4 16 4 "ncmds=4") (vec 4 24 8192 "flags=MH_SUBSECTIONS_VIA_SYMBOLS")
+        (vec 4 32 25 "LC_SEGMENT_64 cmd") (vec 4 36 312 "LC_SEGMENT_64 cmdsize=312")
+        (vec 8 64 144 "LC_SEGMENT_64 vmsize=144") (vec 8 72 480 "LC_SEGMENT_64 fileoff=480")
+        (vec 8 80 144 "LC_SEGMENT_64 filesize=144") (vec 4 96 3 "LC_SEGMENT_64 nsects=3")
+        (vec 8 136 0 "sec1 addr=0") (vec 8 144 64 "sec1 size=64") (vec 4 152 480 "sec1 off=480")
+        (vec 4 156 2 "sec1 align=2") (vec 4 160 624 "sec1 reloff=624")
+        (vec 4 164 2 "sec1 nreloc=2") (vec 4 168 2147484672 "sec1 flags=0x80000400")
+        (vec 8 216 64 "sec2 addr=64") (vec 8 224 5 "sec2 size=5")
+        (vec 4 232 544 "sec2 off=544") (vec 4 236 2 "sec2 align=2")
+        (vec 8 296 72 "sec3 addr=72") (vec 8 304 72 "sec3 size=72") (vec 4 312 552 "sec3 off=552")
+        (vec 4 316 3 "sec3 align=3") (vec 4 320 640 "sec3 reloff=640") (vec 4 324 4 "sec3 nreloc=4")
+        (vec 4 344 50 "LC_BUILD_VERSION cmd") (vec 4 352 expected-plat "LC_BUILD_VERSION platform")
+        (vec 4 356 1114112 "LC_BUILD_VERSION minos=0x00110000")
+        (vec 4 368 2 "LC_SYMTAB cmd") (vec 4 376 672 "LC_SYMTAB symoff=672")
+        (vec 4 380 7 "LC_SYMTAB nsyms=7") (vec 4 392 11 "LC_DYSYMTAB cmd")
+        (vec 4 624 52 "text reloc0 addr=52") (vec 4 632 48 "text reloc1 addr=48")
+        (vec 4 640 48 "vtable reloc0 addr=48") (vec 4 664 16 "vtable reloc3 addr=16")
+        (vec 1 676 14 "sym0 init n_type=0x0E") (vec 1 724 14 "sym3 schema_desc n_type=0x0E")
+        (vec 8 728 68 "sym3 schema_desc n_value=68") (vec 1 740 31 "sym4 get_vtable n_type=0x1F")
+        (vec 8 744 48 "sym4 get_vtable n_value=48") (vec 1 756 31 "sym5 surface_profile n_type=0x1F")
+        (vec 8 760 64 "sym5 surface_profile n_value=64") (vec 1 772 31 "sym6 vtable n_type=0x1F")
+        (vec 8 776 72 "sym6 vtable n_value=72"))
+      0))
+
+  ;; Default Mach-O Section B.5 structural check asserting iOS device PLATFORM_IOS=2.
+  (def- check-macho-header ((label str) (bs str)) -> i64 (!io)
+    (check-macho-header-platform label bs 2))
+
+  ;; ELF64 Section B.5 full structural assertions: ehdr, section headers (entsize=24,
+  ;; .note.GNU-stack size=0, .symtab sh_info=9), and symbol st_other/st_size.
+  (def- check-elf-header ((label str) (bs str)) -> i64 (!io)
+    (let* ((shoff (read-u32-le bs 40))
+           (sh4 (+ shoff (* 4 64)))
+           (sh5 (+ shoff (* 5 64)))
+           (sh6 (+ shoff (* 6 64)))
+           (sh7 (+ shoff (* 7 64))))
+      (check-field-table label bs
+        (list
+          (vec 1 0 127 "EI_MAG0") (vec 1 1 69 "EI_MAG1=E") (vec 1 2 76 "EI_MAG2=L") (vec 1 3 70 "EI_MAG3=F")
+          (vec 1 4 2 "EI_CLASS64") (vec 1 5 1 "EI_DATA2LSB") (vec 1 6 1 "EI_VERSION=1") (vec 1 7 0 "EI_OSABI=0")
+          (vec 2 16 1 "e_type=ET_REL") (vec 2 18 183 "e_machine=EM_AARCH64") (vec 4 20 1 "e_version=1")
+          (vec 2 52 64 "e_ehsize=64") (vec 2 58 64 "e_shentsize=64") (vec 2 60 10 "e_shnum=10") (vec 2 62 9 "e_shstrndx=9")
+          (vec 4 (+ sh4 4) 1 "sh4 type=PROGBITS") (vec 8 (+ sh4 8) 0 "sh4 flags=0") (vec 8 (+ sh4 32) 0 "sh4 size=0")
+          (vec 4 (+ sh5 4) 4 "sh5 type=RELA") (vec 8 (+ sh5 56) 24 "sh5 entsize=24")
+          (vec 4 (+ sh6 4) 4 "sh6 type=RELA") (vec 8 (+ sh6 56) 24 "sh6 entsize=24")
+          (vec 4 (+ sh7 4) 2 "sh7 type=SYMTAB") (vec 4 (+ sh7 40) 8 "sh7 link=8")
+          (vec 4 (+ sh7 44) 9 "sh7 info=9") (vec 8 (+ sh7 56) 24 "sh7 entsize=24")
+          (vec 1 (+ 208 (+ (* 9 24) 5)) 2 "sym9 get_vtable STV_HIDDEN")
+          (vec 8 (+ 208 (+ (* 9 24) 16)) 12 "sym9 get_vtable st_size=12"))
+        0)))
+
+  ;; Emit + structural + determinism checks for one (target, profile) pair.
+  (def check-one ((label str) (tgt aa/AotArm64Target) (prof i64) (is-ios bool)) -> i64 (!io)
+    (let* ((f1 (check-deterministic label tgt prof))
+           (m (trivial-mirmod))
+           (r (aa/aot-arm64-emit-obj m "am_aot" tgt prof)))
+      (if (aa/aot-arm64-err? r)
+        (progn
+          (print (cat "[FAIL] " label ": emitter error: " (aa/aot-arm64-err-msg r)))
+          (+ f1 1))
+        (let ((bs (aa/aot-arm64-ok-bytes r)))
+          (+ f1 (cond
+                  ((aa/target-is-ios-sim? tgt) (check-macho-header-platform label bs 7))
+                  (is-ios (check-macho-header label bs))
+                  (t (check-elf-header label bs))))))))
+
+  ;; Assert that Milestone 2 lowers non-trivial MIR (including real apps with
+  ;; render-row & strings) deterministically into valid Mach-O & ELF64 objects.
+  (def check-full-mir-lowering () -> i64 (!io !fs-ro)
+    (let* ((nt (fe/make-mirmod 0 nil (fe/MTNil) "" ""
+                 (list
+                   (fe/make-mirfn "init" 0 nil nil (fe/MTI59) (fe/MEInt 42))
+                   (fe/make-mirfn "update" 1 nil (list (fe/make-mirparam "s" (fe/MTNil)) (fe/make-mirparam "ev" (fe/MTNil))) (fe/MTNil) (fe/MENil))
+                   (fe/make-mirfn "view" 2 nil (list (fe/make-mirparam "s" (fe/MTNil))) (fe/MTNil) (fe/MENil)))
+                 0 1 2 65535 65535))
+           (r1 (aa/aot-arm64-emit-obj nt "am_aot" (aa/TgtIosArm64) 0))
+           (r2 (aa/aot-arm64-emit-obj nt "am_aot" (aa/TgtAndroidArm64) 0))
+           (src-c (read-file "examples/touch/counter.aln"))
+           (rc-ios (aa/aot-arm64-compile-src src-c "counter_app" (aa/TgtIosArm64) 0))
+           (rc-and (aa/aot-arm64-compile-src src-c "counter_app" (aa/TgtAndroidArm64) 0))
+           (src-ap (read-file "examples/alienpic/alienpic.aln"))
+           ;; Use the production benchmark prefix so local symbol strings use the same budget.
+           (rap-ios (aa/aot-arm64-compile-src src-ap "am_aot" (aa/TgtIosArm64) 1))
+           (rap-and (aa/aot-arm64-compile-src src-ap "am_aot" (aa/TgtAndroidArm64) 1))
+           (macho-size (len (aa/aot-arm64-ok-bytes rap-ios))))
+      (cond
+        ((or (aa/aot-arm64-err? r1) (aa/aot-arm64-err? r2)
+             (aa/aot-arm64-err? rc-ios) (aa/aot-arm64-err? rc-and)
+             (aa/aot-arm64-err? rap-ios) (aa/aot-arm64-err? rap-and))
+         (progn (print "[FAIL] Milestone 2 full MIR lowering returned error") 1))
+        ((> macho-size 70000)
+         (progn (print (cat "[FAIL] AlienPic Mach-O exceeds 70000 B: " (str macho-size))) 1))
+        (t
+         (let ((f1 (assert-u32 "counter ios Mach-O magic" (aa/aot-arm64-ok-bytes rc-ios) 0 4277009103))
+               (f2 (assert-u16 "counter android ELF EM_AARCH64" (aa/aot-arm64-ok-bytes rc-and) 18 183))
+               (f3 (assert-u32 "alienpic ios Mach-O magic" (aa/aot-arm64-ok-bytes rap-ios) 0 4277009103))
+               (f4 (assert-u16 "alienpic android ELF EM_AARCH64" (aa/aot-arm64-ok-bytes rap-and) 18 183)))
+           (if (= (+ f1 (+ f2 (+ f3 f4))) 0)
+             (progn (print (cat "[PASS] Milestone 2 full MIR lowering (counter + 3-screen alienpic: ios="
+                                (cat (str macho-size)
+                                     (cat "B, android="
+                                          (cat (str (len (aa/aot-arm64-ok-bytes rap-and))) "B)")))))
+                    0)
+             1))))))
+
+  ;; Assert an invalid sym-prefix (empty, leading digit, non-identifier byte)
+  ;; is rejected with AM-ERR-INVALID before any emission starts.
+  (def check-rejects-bad-prefix () -> i64 (!io)
+    (let* ((m (trivial-mirmod))
+           (r1 (aa/aot-arm64-emit-obj m "" (aa/TgtIosArm64) 0))
+           (r2 (aa/aot-arm64-emit-obj m "123abc" (aa/TgtAndroidArm64) 1))
+           (r3 (aa/aot-arm64-emit-obj m "bad-name" (aa/TgtIosArm64) 0)))
+      (if (and (= (aa/aot-arm64-err-code r1) (p/AM-ERR-INVALID))
+            (= (aa/aot-arm64-err-code r2) (p/AM-ERR-INVALID))
+            (= (aa/aot-arm64-err-code r3) (p/AM-ERR-INVALID)))
+        (progn (print "[PASS] invalid sym-prefix rejected with AM-ERR-INVALID") 0)
+        (progn (print "[FAIL] invalid sym-prefix was not rejected cleanly") 1))))
+
+  ;; Assert unknown profile values (-1, 3, 99) are rejected before emission.
+  (def check-rejects-bad-profile () -> i64 (!io)
+    (let* ((m (trivial-mirmod))
+           (r1 (aa/aot-arm64-emit-obj m "am_aot" (aa/TgtAndroidArm64) -1))
+           (r2 (aa/aot-arm64-emit-obj m "am_aot" (aa/TgtIosSimArm64) 3))
+           (r3 (aa/aot-arm64-emit-obj m "am_aot" (aa/TgtIosArm64) 99)))
+      (if (and (= (aa/aot-arm64-err-code r1) (p/AM-ERR-INVALID))
+               (= (aa/aot-arm64-err-code r2) (p/AM-ERR-INVALID))
+               (= (aa/aot-arm64-err-code r3) (p/AM-ERR-INVALID)))
+        (progn (print "[PASS] unknown profiles (-1/3/99) rejected with AM-ERR-INVALID") 0)
+        (progn (print "[FAIL] unknown profile was not rejected") 1))))
+
+  ;; Assert Round R2 iOS Simulator arm64 target (PLATFORM_IOSSIMULATOR=7) and AM_PROFILE_UI_V1 (2)
+  ;; across target predicates, trivial emission, and full MIR lowering (counter, alienpic, ui_v1 fixture).
+  (def check-r2-ios-sim-and-ui-v1 () -> i64 (!io !fs-ro)
+    (let* ((t-ios (aa/TgtIosArm64))
+           (t-sim (aa/TgtIosSimArm64))
+           (t-and (aa/TgtAndroidArm64))
+           (preds-ok (and (= (aa/AM-ARM64-PROFILE-UI-V1) 2)
+                          (aa/target-is-ios-sim? t-sim)
+                          (aa/target-is-macho? t-sim)
+                          (aa/target-is-macho? t-ios)
+                          (not (aa/target-is-ios? t-sim))
+                          (not (aa/target-is-android? t-sim))
+                          (not (aa/target-is-macho? t-and))
+                          (aa/target-eq? t-sim (aa/TgtIosSimArm64))
+                          (not (aa/target-eq? t-sim t-ios))
+                          (equal (aa/target-triple t-sim) "arm64-apple-ios17.0-simulator")))
+           (src-ap (read-file "examples/alienpic/alienpic.aln"))
+           (src-ui (read-file "tests/touch/fixtures/ui_v1_native_fixture.aln"))
+           (r-ap1 (aa/aot-arm64-compile-src src-ap "am_aot" t-sim (aa/AM-ARM64-PROFILE-UI-V1)))
+           (r-ap2 (aa/aot-arm64-compile-src src-ap "am_aot" t-sim (aa/AM-ARM64-PROFILE-UI-V1)))
+           (r-ui (aa/aot-arm64-compile-src src-ui "am_ui" t-sim (aa/AM-ARM64-PROFILE-UI-V1)))
+           (r-ui-and (aa/aot-arm64-compile-src src-ui "am_ui" t-and (aa/AM-ARM64-PROFILE-UI-V1))))
+      (cond
+        ((not preds-ok)
+         (progn (print "[FAIL] R2 TgtIosSimArm64 / AM-ARM64-PROFILE-UI-V1 predicates failed") 1))
+        ((or (aa/aot-arm64-err? r-ap1) (aa/aot-arm64-err? r-ap2)
+             (aa/aot-arm64-err? r-ui) (aa/aot-arm64-err? r-ui-and))
+         (progn (print "[FAIL] R2 ios-sim / ui-v1 full MIR compilation failed") 1))
+        ((not (equal (aa/aot-arm64-ok-bytes r-ap1) (aa/aot-arm64-ok-bytes r-ap2)))
+         (progn (print "[FAIL] R2 ios-sim full MIR emission is non-deterministic") 1))
+        (t
+         (let* ((ap-bs (aa/aot-arm64-ok-bytes r-ap1))
+                (ui-bs (aa/aot-arm64-ok-bytes r-ui))
+                (and-bs (aa/aot-arm64-ok-bytes r-ui-and))
+                (ro-off (fxor (byte ui-bs 232)
+                              (fxor (fxshl (byte ui-bs 233) 8)
+                                    (fxor (fxshl (byte ui-bs 234) 16)
+                                          (fxshl (byte ui-bs 235) 24)))))
+                (fails (sum-fails
+                         (list (assert-u32 "R2 alienpic ios-sim MH_MAGIC_64" ap-bs 0 4277009103)
+                               (assert-u32 "R2 alienpic ios-sim PLATFORM_IOSSIMULATOR=7" ap-bs 352 7)
+                               (assert-u32 "R2 ui_v1 ios-sim MH_MAGIC_64" ui-bs 0 4277009103)
+                               (assert-u32 "R2 ui_v1 ios-sim PLATFORM_IOSSIMULATOR=7" ui-bs 352 7)
+                               (assert-u32 "R2 ui_v1 ios-sim surface_profile=2" ui-bs ro-off 2)
+                               (assert-u16 "R2 ui_v1 android ELF EM_AARCH64" and-bs 18 183)))))
+           (if (= fails 0)
+             (progn (print (cat "[PASS] R2 TgtIosSimArm64 (PLATFORM_IOSSIMULATOR=7) + AM_PROFILE_UI_V1=2 (alienpic="
+                                (cat (str (len ap-bs)) (cat "B, ui_v1=" (cat (str (len ui-bs)) "B)")))))
+                    0)
+             fails))))))
+
+  ;; Assert that the companion u32 <prefix>_surface_profile written at
+  ;; offset 0 of the .rodata section carries the exact profile value.
+  (def check-surface-profile ((label str) (tgt aa/AotArm64Target) (prof i64)
+                                (rodata-off i64)) -> i64 (!io)
+    (let ((r (aa/aot-arm64-emit-obj (trivial-mirmod) "am_aot" tgt prof)))
+      (if (aa/aot-arm64-err? r)
+        (progn (print (cat "[FAIL] " label ": emit failed")) 1)
+        (assert-u32 (cat label " surface_profile") (aa/aot-arm64-ok-bytes r)
+                    rodata-off prof))))
+
+  ;; Assert invalid MirMod metadata (out-of-bounds migrate/render-row, bad hash len,
+  ;; empty fns) fails closed with AM-ERR-VERIFY, and non-empty schema-desc sets st_size.
+  (def check-mirmod-metadata () -> i64 (!io)
+    (let* ((bad-mig (fe/make-mirmod 0 nil (fe/MTNil) "" ""
+                      (list (fe/make-mirfn "init" 0 nil nil (fe/MTNil) (fe/MENil))
+                            (fe/make-mirfn "update" 1 nil nil (fe/MTNil) (fe/MENil))
+                            (fe/make-mirfn "view" 2 nil nil (fe/MTNil) (fe/MENil)))
+                      0 1 2 99 65535))
+           (bad-hash (fe/make-mirmod 0 nil (fe/MTNil) "" "short"
+                       (list (fe/make-mirfn "init" 0 nil nil (fe/MTNil) (fe/MENil))
+                             (fe/make-mirfn "update" 1 nil nil (fe/MTNil) (fe/MENil))
+                             (fe/make-mirfn "view" 2 nil nil (fe/MTNil) (fe/MENil)))
+                       0 1 2 65535 65535))
+           (bad-empty (fe/make-mirmod 0 nil (fe/MTNil) "" "" nil 0 1 2 65535 65535))
+           (r1 (aa/aot-arm64-emit-obj bad-mig "am_aot" (aa/TgtIosArm64) 0))
+           (r2 (aa/aot-arm64-emit-obj bad-hash "am_aot" (aa/TgtAndroidArm64) 0))
+           (r3 (aa/aot-arm64-emit-obj bad-empty "am_aot" (aa/TgtIosArm64) 0))
+           ;; Non-empty 3-byte schema_desc sets ELF sym #7 st_size = 3.
+           (with-desc (fe/make-mirmod 0 nil (fe/MTNil) "abc" ""
+                        (list (fe/make-mirfn "init" 0 nil nil (fe/MTNil) (fe/MENil))
+                              (fe/make-mirfn "update" 1 nil nil (fe/MTNil) (fe/MENil))
+                              (fe/make-mirfn "view" 2 nil nil (fe/MTNil) (fe/MENil)))
+                        0 1 2 65535 65535))
+           (r4 (aa/aot-arm64-emit-obj with-desc "am_aot" (aa/TgtAndroidArm64) 0)))
+      (if (and (= (aa/aot-arm64-err-code r1) (p/AM-ERR-VERIFY))
+               (= (aa/aot-arm64-err-code r2) (p/AM-ERR-VERIFY))
+               (= (aa/aot-arm64-err-code r3) (p/AM-ERR-VERIFY))
+               (not (aa/aot-arm64-err? r4)))
+        (assert-u64 "elf schema_desc st_size=3" (aa/aot-arm64-ok-bytes r4) (+ 208 (+ (* 7 24) 16)) 3)
+        (progn (print "[FAIL] MirMod metadata validation check failed") 1))))
+)

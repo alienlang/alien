@@ -1,0 +1,331 @@
+;;; tests/touch/aot/arm64_min_mods/stub_cases.aln -- Leaf stub cases for test_aot_arm64_minimal.aln:
+;;; the w19a to w22e stub opcodes and guards, the exact stub dependency closure, the size
+;;; ceiling and unreachable functions.
+
+(module arm64_min_mods.stub_cases
+  (import result :as res)
+  (import touch.aot_arm64 :as aa)
+  (import touch.aot_arm64_emit :as em)
+  (import touch.aot_arm64_enc :as enc)
+  (import touch.aot_arm64_mir :as mir)
+  (import touch.aot_arm64_stubs :as stubs)
+  (import touch.fe :as fe)
+  (import touch.proto_ids :as p)
+  (import str :as s)
+  (import arm64_min_mods.support :only (has-word? stub-reserves? text-has-aligned-word?))
+  (export check-w19a-stubs check-w21e-vec-reg-stubs check-w20c-arm64-guards check-w392-cstr-guard check-w22e-struct-vec3-reg-stubs check-size-ceiling check-stub-closure check-unreachable-fns)
+
+  ;; Assert Wave 19A leaf ARM64 stubs (STUB-STRUCT-PRED cid>=0 & cid<0, STUB-FREEZE,
+  ;; STUB-MK-VNODE argc 2..6) compile deterministically on both iOS Mach-O and Android ELF64
+  ;; with zero external am_rt_struct_pred symbol reference.
+  (def check-w19a-stubs () -> i64 (!io)
+    (let* ((src (cat "(caps log haptic)\n"
+                     "(data Act (Inc (d i64)) (Reset))\n"
+                     "(struct State (n i64) (s str))\n"
+                     "(def init () -> State (make-State (freeze 42) (freeze \"hi\")))\n"
+                     "(def update ((s State) (ev Event))\n"
+                     "  (let* ((a (Inc 7)) (r (Reset))\n"
+                     "         (d (+ (if (act-p a) 10 0) (+ (if (Inc-p a) 5 0) (if (Inc-p r) 99 (if (act-p 123) 99 1))))))\n"
+                     "    (cons (make-State (+ (State-n s) d) (freeze (str-cat (State-s s) \"!\")))\n"
+                     "          (vec (make-effect 2 \"ok\") (make-effect 3 \"light\")))))\n"
+                     "(def view ((s State))\n"
+                     "  (let ((x nil))\n"
+                     "    (freeze (v-node 1 1 x x (vec (v-node 0 2 x x x x nil)) nil nil))))\n"))
+           (fr (fe/fe-compile src)))
+      (match fr
+        ((fe/FeErr _ m)
+         (progn (print (cat "[FAIL] w19a stubs fe-compile: " m)) 1))
+        ((fe/FeOk m)
+         (let* ((i1 (aa/aot-arm64-emit-obj m "w19a" (aa/TgtIosArm64) (aa/AM-ARM64-PROFILE-WAVE3-V1)))
+                (i2 (aa/aot-arm64-emit-obj m "w19a" (aa/TgtIosArm64) (aa/AM-ARM64-PROFILE-WAVE3-V1)))
+                (a1 (aa/aot-arm64-emit-obj m "w19a" (aa/TgtAndroidArm64) (aa/AM-ARM64-PROFILE-WAVE3-V1)))
+                (a2 (aa/aot-arm64-emit-obj m "w19a" (aa/TgtAndroidArm64) (aa/AM-ARM64-PROFILE-WAVE3-V1))))
+           (cond
+             ((or (aa/aot-arm64-err? i1) (aa/aot-arm64-err? i2) (aa/aot-arm64-err? a1) (aa/aot-arm64-err? a2))
+              (progn (print "[FAIL] w19a stubs ARM64 emit failed") 1))
+             ((or (not (equal (aa/aot-arm64-ok-bytes i1) (aa/aot-arm64-ok-bytes i2)))
+                  (not (equal (aa/aot-arm64-ok-bytes a1) (aa/aot-arm64-ok-bytes a2))))
+              (progn (print "[FAIL] w19a stubs ARM64 non-deterministic") 1))
+             ((or (s/contains (aa/aot-arm64-ok-bytes i1) "am_rt_struct_pred")
+                  (s/contains (aa/aot-arm64-ok-bytes a1) "am_rt_struct_pred"))
+              (progn (print "[FAIL] w19a stubs unexpectedly referenced external am_rt_struct_pred") 1))
+             (t
+              (progn
+                (print (cat "[PASS] w19a ARM64 stubs (STUB-STRUCT-PRED/FREEZE/MK-VNODE): ios="
+                            (str (len (aa/aot-arm64-ok-bytes i1))) "B, android="
+                            (str (len (aa/aot-arm64-ok-bytes a1))) "B, 0 external struct_pred relocs"))
+                0))))))))
+
+  ;; Wave 21E regression: verifies that shared compiled .text contains independent aligned A64 opcode words
+  ;; for STUB-MK-VEC1 (0xA900016D = STP x13,x0,[x11,#0]) and STUB-MK-VEC2 (0xA9008161 = STP x1,x0,[x11,#8])
+  ;; while omitting generic STUB-MK-VEC (0xAA0103E9 = MOV x9,x1), and separately verifies deterministic
+  ;; object emission for both iOS Mach-O and Android ELF64.
+  (def check-w21e-vec-reg-stubs () -> i64 (!io)
+    (let* ((src (cat "(struct State (n i64))\n"
+                     "(def init () -> State (make-State 0))\n"
+                     "(def update ((s State) (ev Event))\n"
+                     "  (let ((v1 (vec (State-n s)))\n"
+                     "        (v2 (vec (State-n s) (+ (State-n s) 1))))\n"
+                     "    (cons (make-State (+ (vec-get v1 0) (+ (vec-get v2 0) (vec-get v2 1)))) nil)))\n"
+                     "(def view ((s State)) (v-node 0 1 nil nil nil nil nil))\n"))
+           ;; Independent ARM64 Architecture Reference Manual instruction encodings (not derived via enc/):
+           (op-stp-vec1 2835349869)  ; 0xA900016D: STP x13, x0, [x11, #0]
+           (op-stp-vec2 2835382625)  ; 0xA9008161: STP x1,  x0, [x11, #8]
+           (op-gen-vec  2852193257)  ; 0xAA0103E9: MOV x9, x1 (only STUB-MK-VEC stages its source this way)
+           (fr (fe/fe-compile src)))
+      (match fr
+        ((fe/FeErr _ m) (progn (print (cat "[FAIL] w21e vec1/vec2 fe-compile: " m)) 1))
+        ((fe/FeOk m)
+         (match (mir/compile-mir-to-arm64 m)
+           ((res/Err _) (progn (print "[FAIL] w21e compile-mir-to-arm64 failed") 1))
+           ((res/Ok cm)
+            (let* ((txt (em/compiledmodule-text cm))
+                   (i1 (aa/aot-arm64-emit-obj m "w21e" (aa/TgtIosArm64) (aa/AM-ARM64-PROFILE-LEGACY-V1)))
+                   (i2 (aa/aot-arm64-emit-obj m "w21e" (aa/TgtIosArm64) (aa/AM-ARM64-PROFILE-LEGACY-V1)))
+                   (a1 (aa/aot-arm64-emit-obj m "w21e" (aa/TgtAndroidArm64) (aa/AM-ARM64-PROFILE-LEGACY-V1)))
+                   (a2 (aa/aot-arm64-emit-obj m "w21e" (aa/TgtAndroidArm64) (aa/AM-ARM64-PROFILE-LEGACY-V1)))
+                   (ib (aa/aot-arm64-ok-bytes i1))
+                   (ab (aa/aot-arm64-ok-bytes a1)))
+              (cond
+                ((or (aa/aot-arm64-err? i1) (aa/aot-arm64-err? a1)
+                     (not (equal ib (aa/aot-arm64-ok-bytes i2)))
+                     (not (equal ab (aa/aot-arm64-ok-bytes a2))))
+                 (progn (print "[FAIL] w21e vec1/vec2 ARM64 emit/determinism failed") 1))
+                ((or (not (text-has-aligned-word? txt 0 op-stp-vec1))
+                     (not (text-has-aligned-word? txt 0 op-stp-vec2)))
+                 (progn (print "[FAIL] w21e specialized STUB-MK-VEC1/VEC2 aligned opcodes missing in .text") 1))
+                ((text-has-aligned-word? txt 0 op-gen-vec)
+                 (progn (print "[FAIL] w21e unexpectedly emitted generic STUB-MK-VEC in .text") 1))
+                (t
+                 (progn
+                   (print (cat "[PASS] w21e ARM64 STUB-MK-VEC1/VEC2 aligned .text opcodes & deterministic: ios="
+                               (str (len ib)) "B, android=" (str (len ab)) "B (0 generic STUB-MK-VEC)"))
+                   0))))))))))
+
+  ;; Wave 20C regressions: direct-MIR entry arity enforcement and checked signed branch displacements.
+  (def check-w20c-arm64-guards () -> i64 (!io)
+    (let* ((p0 (fe/make-mirparam "a" (fe/MTNil)))
+           (p6 (list p0 p0 p0 p0 p0 p0))
+           (bad-init (fe/make-mirmod 0 nil (fe/MTNil) "" ""
+                       (list
+                         (fe/make-mirfn "init" 0 nil p6 (fe/MTI59) (fe/MEInt 1))
+                         (fe/make-mirfn "update" 1 nil (list p0 p0) (fe/MTNil) (fe/MENil))
+                         (fe/make-mirfn "view" 2 nil (list p0) (fe/MTNil) (fe/MENil)))
+                       0 1 2 65535 65535))
+           (bad-view (fe/make-mirmod 0 nil (fe/MTNil) "" ""
+                       (list
+                         (fe/make-mirfn "init" 0 nil nil (fe/MTI59) (fe/MEInt 1))
+                         (fe/make-mirfn "update" 1 nil (list p0 p0) (fe/MTNil) (fe/MENil))
+                         (fe/make-mirfn "view" 2 nil (list p0 p0) (fe/MTNil) (fe/MENil)))
+                       0 1 2 65535 65535))
+           (ri (aa/aot-arm64-emit-obj bad-init "w20c" (aa/TgtIosArm64) 0))
+           (rv (aa/aot-arm64-emit-obj bad-view "w20c" (aa/TgtAndroidArm64) 0))
+           (adr-ok (em/build-lfix-map-checked (list (em/FixAdr 0 21 1) (em/FixAdr 262144 21 2))
+                                              (put (put (map) 1 262143) 2 0) (map)))
+           ;; 0x107FFFF5 / 0x10800015: ADR x21, #1048572 / #-1048576 (Arm ARM encodings, not derived via enc/).
+           (adr-enc (match adr-ok
+                      ((res/Ok m) (and (= (get-or m 0 0) 276824053) (= (get-or m 262144 0) 276824085)))
+                      (_ nil)))
+           (adr-hi (em/build-lfix-map-checked (list (em/FixAdr 0 21 1)) (put (map) 1 262144) (map)))
+           (adr-lo (em/build-lfix-map-checked (list (em/FixAdr 262145 21 1)) (put (map) 1 0) (map)))
+           (bc-ok  (em/build-lfix-map-checked (list (em/FixBCond 0 0 1) (em/FixBCond 262144 0 2))
+                                              (put (put (map) 1 262143) 2 0) (map)))
+           (bc-hi  (em/build-lfix-map-checked (list (em/FixBCond 0 0 1)) (put (map) 1 262144) (map)))
+           (bc-lo  (em/build-lfix-map-checked (list (em/FixBCond 262145 0 1)) (put (map) 1 0) (map)))
+           (bl-ok  (em/build-fcall-map-checked (list (em/make-fncallfixup 0 1 nil) (em/make-fncallfixup 33554432 2 t))
+                                               (put (put (map) 1 33554431) 2 0) (map)))
+           ;; 0x95FFFFFF / 0x16000000: BL #+33554431 words and, for a tail jump, B #-33554432 words.
+           (bl-enc (match bl-ok
+                     ((res/Ok m) (and (= (get-or m 0 0) 2516582399) (= (get-or m 33554432 0) 369098752)))
+                     (_ nil)))
+           (bl-hi  (em/build-fcall-map-checked (list (em/make-fncallfixup 0 1 nil)) (put (map) 1 33554432) (map)))
+           (bl-lo  (em/build-fcall-map-checked (list (em/make-fncallfixup 33554433 1 nil)) (put (map) 1 0) (map)))
+           (ok-r (lambda ((r (res/Result (map i64 i64) str))) (match r ((res/Ok _) t) (_ nil))))
+           (err-r (lambda ((r (res/Result (map i64 i64) str))) (match r ((res/Err _) t) (_ nil)))))
+      (if (and (= (aa/aot-arm64-err-code ri) (p/AM-ERR-VERIFY))
+               (= (aa/aot-arm64-err-code rv) (p/AM-ERR-VERIFY))
+               adr-enc (err-r adr-hi) (err-r adr-lo)
+               (ok-r bc-ok) (err-r bc-hi) (err-r bc-lo)
+               bl-enc (err-r bl-hi) (err-r bl-lo))
+        (progn (print "[PASS] w20c ARM64 guards: direct-MIR entry arity & 19/26-bit branch and ADR bounds verified") 0)
+        (progn (print "[FAIL] w20c ARM64 guards check failed") 1))))
+
+  ;; Verify __a64_cstr matches am_vm.c's exact nspaces==4 && spaces[3]==&slot->str_arena guard.
+  (def check-w392-cstr-guard () -> i64 (!io)
+    (let* ((cs (stubs/emit-used-stubs (put (map) (stubs/STUB-CSTR) 1)))
+           (ws (if (null cs) nil (stubs/stubchunk-words (car cs))))
+           (has-cmp4 (has-word? ws (enc/ins-cmp-w-imm 11 4)))
+           (has-sp3  (has-word? ws (enc/ins-ldr-x 11 19 5)))
+           (has-sa   (has-word? ws (enc/ins-add-imm 12 10 144)))
+           (has-eq   (has-word? ws (enc/ins-cmp-reg 11 12)))
+           (n-words  (len ws))
+           ;; Word 6 (after cmp w11,#4 at word 5) must be b.ne (cond=1), never b.hi (cond=8).
+           (b4-cond  (if (> n-words 6) (fxand (nth 6 ws) 15) -1)))
+      (if (and has-cmp4 (= b4-cond (enc/cc-ne)) has-sp3 has-sa has-eq)
+        (progn (print (cat "[PASS] w392 __a64_cstr guard: nspaces==4 (b.ne) & spaces[3]==&slot->str_arena ("
+                           (str (* n-words 4)) " B)")) 0)
+        (progn (print (cat "[FAIL] w392 __a64_cstr guard: cmp4=" (str has-cmp4) " b4_cond=" (str b4-cond)
+                           " sp3=" (str has-sp3) " sa=" (str has-sa) " eq=" (str has-eq))) 1))))
+
+  ;; Wave 22E regression: verifies that shared compiled .text contains independent aligned A64 opcode words
+  ;; for STUB-MK-STRUCT1..3 and STUB-MK-VEC3 while omitting generic STUB-MK-VEC, verifies
+  ;; that every specialized Vec1..3 & Struct1..3 stub charges its own size and has no runtime call,
+  ;; and separately verifies deterministic Mach-O & ELF64 emission.
+  (def check-w22e-struct-vec3-reg-stubs () -> i64 (!io)
+    (let* ((src (cat "(struct S1 (a i64))\n"
+                     "(struct S2 (a i64) (b i64))\n"
+                     "(struct S3 (a i64) (b i64) (c i64))\n"
+                     "(struct State (n i64))\n"
+                     "(def init () -> State (make-State 0))\n"
+                     "(def update ((s State) (ev Event))\n"
+                     "  (let* ((k (State-n s))\n"
+                     "         (x1 (make-S1 (+ k 1)))\n"
+                     "         (x2 (make-S2 (+ k 2) (+ k 3)))\n"
+                     "         (x3 (make-S3 (+ k 4) (+ k 5) (+ k 6)))\n"
+                     "         (v3 (vec (S1-a x1) (S2-b x2) (S3-c x3))))\n"
+                     "    (cons (make-State (+ (vec-get v3 0) (+ (vec-get v3 1) (vec-get v3 2)))) nil)))\n"
+                     "(def view ((s State)) (v-node 0 1 nil nil nil nil nil))\n"))
+           (op-stp-shdr 2835364205)  ; 0xA900396D: STP x13, x14, [x11, #0]
+           (op-stp-s2   2835415393)  ; 0xA9010161: STP x1,  x0,  [x11, #16]
+           (op-stp-s3   2835416418)  ; 0xA9010562: STP x2,  x1,  [x11, #16]
+           (op-str-s3   4177531232)  ; 0xF9001160: STR x0,  [x11, #32] (Struct3 f2)
+           (op-stp-v3   2835351917)  ; 0xA900096D: STP x13, x2,  [x11, #0]
+           (op-gen-vec  2852193257)  ; 0xAA0103E9: MOV x9, x1 (only STUB-MK-VEC stages its source this way)
+           (fp-ok (and (stub-reserves? (stubs/STUB-MK-VEC1) 1)
+                       (stub-reserves? (stubs/STUB-MK-VEC2) 2)
+                       (stub-reserves? (stubs/STUB-MK-VEC3) 3)
+                       (stub-reserves? (stubs/STUB-MK-STRUCT1) 1)
+                       (stub-reserves? (stubs/STUB-MK-STRUCT2) 2)
+                       (stub-reserves? (stubs/STUB-MK-STRUCT3) 3)))
+           (fr (fe/fe-compile src)))
+      (match fr
+        ((fe/FeErr _ m) (progn (print (cat "[FAIL] w22e struct/vec3 fe-compile: " m)) 1))
+        ((fe/FeOk m)
+         (match (mir/compile-mir-to-arm64 m)
+           ((res/Err _) (progn (print "[FAIL] w22e compile-mir-to-arm64 failed") 1))
+           ((res/Ok cm)
+            (let* ((txt (em/compiledmodule-text cm))
+                   (i1 (aa/aot-arm64-emit-obj m "w22e" (aa/TgtIosArm64) (aa/AM-ARM64-PROFILE-LEGACY-V1)))
+                   (i2 (aa/aot-arm64-emit-obj m "w22e" (aa/TgtIosArm64) (aa/AM-ARM64-PROFILE-LEGACY-V1)))
+                   (a1 (aa/aot-arm64-emit-obj m "w22e" (aa/TgtAndroidArm64) (aa/AM-ARM64-PROFILE-LEGACY-V1)))
+                   (a2 (aa/aot-arm64-emit-obj m "w22e" (aa/TgtAndroidArm64) (aa/AM-ARM64-PROFILE-LEGACY-V1)))
+                   (ib (aa/aot-arm64-ok-bytes i1))
+                   (ab (aa/aot-arm64-ok-bytes a1)))
+              (cond
+                ((not fp-ok)
+                 (progn (print "[FAIL] w22e per-stub work charge or shared reservation missing") 1))
+                ((or (aa/aot-arm64-err? i1) (aa/aot-arm64-err? a1)
+                     (not (equal ib (aa/aot-arm64-ok-bytes i2)))
+                     (not (equal ab (aa/aot-arm64-ok-bytes a2))))
+                 (progn (print "[FAIL] w22e struct1..3/vec3 ARM64 emit/determinism failed") 1))
+                ((or (not (text-has-aligned-word? txt 0 op-stp-shdr))
+                     (not (text-has-aligned-word? txt 0 op-stp-s2))
+                     (not (text-has-aligned-word? txt 0 op-stp-s3))
+                     (not (text-has-aligned-word? txt 0 op-str-s3))
+                     (not (text-has-aligned-word? txt 0 op-stp-v3)))
+                 (progn (print "[FAIL] w22e specialized STUB-MK-STRUCT1..3/VEC3 aligned opcodes missing in .text") 1))
+                ((text-has-aligned-word? txt 0 op-gen-vec)
+                 (progn (print "[FAIL] w22e unexpectedly emitted generic STUB-MK-VEC in .text") 1))
+                (t
+                 (progn
+                   (print (cat "[PASS] w22e ARM64 STUB-MK-STRUCT1..3 & STUB-MK-VEC1..3 per-stub charge and shared reservation + aligned .text opcodes & deterministic: ios="
+                               (str (len ib)) "B, android=" (str (len ab)) "B (0 generic vec stubs)"))
+                   0))))))))))
+
+  ;; Every branch from a chunk in cs lands in the used set.
+  (def- calls-inside? ((cs (list stubs/StubCall)) (used (map i64 i64))) -> bool
+    (cond ((null cs) t)
+          ((has used (stubs/stubcall-target (car cs))) (calls-inside? (cdr cs) used))
+          (t nil)))
+
+  ;; The same for a list of chunks.
+  (def- chunks-inside? ((chunks (list stubs/StubChunk)) (used (map i64 i64))) -> bool
+    (cond ((null chunks) t)
+          ((calls-inside? (stubs/stubchunk-calls (car chunks)) used) (chunks-inside? (cdr chunks) used))
+          (t nil)))
+
+  ;; Every key in ks is also a key of m.
+  (def- keys-inside? ((ks (list i64)) (m (map i64 i64))) -> bool
+    (cond ((null ks) t) ((has m (car ks)) (keys-inside? (cdr ks) m)) (t nil)))
+
+  ;; Add the branch targets of one chunk.
+  (def- add-targets ((cs (list stubs/StubCall)) (acc (map i64 i64))) -> (map i64 i64)
+    (if (null cs) acc (add-targets (cdr cs) (put acc (stubs/stubcall-target (car cs)) 1))))
+
+  ;; Collect the targets of every branch in chunks.
+  (def- all-targets ((chunks (list stubs/StubChunk)) (acc (map i64 i64))) -> (map i64 i64)
+    (if (null chunks) acc
+      (all-targets (cdr chunks)
+        (add-targets (stubs/stubchunk-calls (car chunks)) acc))))
+
+  ;; The dependency table must match the code: for every stub ID the closure holds each branch target,
+  ;; and nothing that no member branches to, so no module links short or carries a dead stub.
+  (def- stub-closure-errors ((id i64) (acc (list i64))) -> (list i64)
+    (if (< id -54) acc
+      (let* ((used (stubs/stub-closure (list id) (map)))
+             (chunks (stubs/emit-used-stubs used))
+             (targets (put (all-targets chunks (map)) id 1)))
+        (stub-closure-errors (- id 1)
+          (if (and (= (len chunks) (len (map-keys used)))
+                   (chunks-inside? chunks used)
+                   (keys-inside? (map-keys used) targets))
+            acc
+            (cons id acc))))))
+
+  ;; Allocation refuses a total of 2^32 bytes or more and nothing smaller. The native oracle covers the
+  ;; refusals; a payload at the limit would copy 4 GiB there, so this pins the tested bit instead.
+  (def check-size-ceiling () -> i64 (!io)
+    (let* ((ws (stubs/stubchunk-words (car (stubs/emit-used-stubs (put (map) (stubs/STUB-RESERVE) 1)))))
+           ;; 0xFFF8001F keeps opcode, bit number and register; 0xB7000010 is TBNZ x16, #32.
+           (tests (count-masked ws 4294443039 3070230544 0)))
+      (if (= tests 1)
+        (progn (print "[PASS] STUB-RESERVE refuses exactly the totals with bit 32 set") 0)
+        (progn (print (cat "[FAIL] STUB-RESERVE size ceiling: TBNZ x16, #32 count=" (str tests))) 1))))
+
+  ;; Count words whose bits under mask equal want.
+  (def- count-masked ((ws (list i64)) (mask i64) (want i64) (n i64)) -> i64
+    (if (null ws) n (count-masked (cdr ws) mask want (if (= (fxand (car ws) mask) want) (+ n 1) n))))
+
+  ;; Check the closure of all 54 stubs.
+  (def check-stub-closure () -> i64 (!io)
+    (let ((bad (stub-closure-errors -1 nil)))
+      (if (null bad)
+        (progn (print "[PASS] stub dependency closure is exact for all 54 module-local stubs") 0)
+        (progn (print (cat "[FAIL] stub dependency closure differs from the code for " (str bad))) 1))))
+
+  ;; A function no ABI entry reaches costs no code and no runtime symbol, but its strings still count
+  ;; toward the pool that registration admits, and an error in it still fails the build.
+  (def check-unreachable-fns () -> i64 (!io)
+    (let* ((app (cat "(def init () -> i64 1)\n(def update ((s i64) (ev Event)) (cons s nil))\n"
+                     "(def view ((s i64)) (v-text 1 (default-style) (str-cat \"n\" (int->str s))))\n"))
+           ;; Large enough not to be inlined, and mutually recursive.
+           (dead (cat "(def dead ((x i64)) -> str (str-slice-bytes \"only here\" x (dead2 x)))\n"
+                      "(def dead2 ((x i64)) -> i64 (if (< x 9) x (dead3 (- x 1))))\n"
+                      "(def dead3 ((x i64)) -> i64 (+ (dead2 x) (dead2 (+ x 1))))\n"))
+           (cm (lambda ((src str)) -> (? em/CompiledModule)
+                 (match (fe/fe-compile src)
+                   ((fe/FeErr _ _) nil)
+                   ((fe/FeOk m) (match (mir/compile-mir-to-arm64 m) ((res/Ok c) c) (_ nil))))))
+           (a (funcall cm app)) (b (funcall cm (cat app dead)))
+           (deep (fe/make-mirfn "deep" 3 nil nil (fe/MTI59) (deep-add 40 (fe/MEInt 1))))
+           (bad (fe/make-mirmod 0 nil (fe/MTNil) "" "12345678"
+                  (list (fe/make-mirfn "init" 0 nil nil (fe/MTI59) (fe/MEInt 0))
+                        (fe/make-mirfn "update" 1 nil nil (fe/MTNil) (fe/MENil))
+                        (fe/make-mirfn "view" 2 nil nil (fe/MTNil) (fe/MENil)) deep)
+                  0 1 2 65535 65535))
+           (bad-fails (match (mir/compile-mir-to-arm64 bad) ((res/Err e) (= (car e) (p/AM-ERR-INVALID))) (_ nil))))
+      (if (and (not (null a)) (not (null b)) bad-fails
+               (= (len (em/compiledmodule-text a)) (len (em/compiledmodule-text b)))
+               (equal (em/compiledmodule-ext-syms a) (em/compiledmodule-ext-syms b))
+               (= (+ (len (em/compiledmodule-cstrs a)) 1) (len (em/compiledmodule-cstrs b))))
+        (progn (print "[PASS] unreachable functions are checked but emit no code") 0)
+        (progn (print (cat "[FAIL] unreachable functions: compiled=" (str (and (not (null a)) (not (null b))))
+                           " bad-fails=" (str bad-fails)
+                           (if (or (null a) (null b)) ""
+                             (cat " text=" (str (len (em/compiledmodule-text a))) "/" (str (len (em/compiledmodule-text b)))
+                                  " cstrs=" (str (len (em/compiledmodule-cstrs b))))))) 1))))
+
+  ;; Nest n additions.
+  (def- deep-add ((n i64) (e fe/MirExpr)) -> fe/MirExpr
+    (if (<= n 0) e (deep-add (- n 1) (fe/MEBinOp "+" (fe/MEVar "x") e))))
+)

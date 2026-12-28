@@ -1,8 +1,8 @@
-;;; tests/touch/tooling/render_gif_video/codec_cases.aln -- Sources of the bounds programs for render_iteration_codec,
+;;; tests/touch/tooling/render_iter_mods/codec_cases.aln -- Sources of the bounds programs for render_iteration_codec,
 ;;; which test_render_iteration_gif_video.aln compiles and runs.
 
-(module render_gif_video.codec_cases
-  (import render_gif_video.support :only (aln-lines! bounds-fn!))
+(module render_iter_mods.codec_cases
+  (import render_iter_mods.support :only (aln-lines! bounds-fn!))
   (export bounds-codec-gif-src bounds-codec-guard-pins-src bounds-codec-src bounds-codec-tight-gif-src
           bounds-codec-tight-pal-src bounds-gif-edges-src bounds-palette-edges-src)
 

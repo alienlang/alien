@@ -1,0 +1,170 @@
+;;; tests/touch/aot/arm64_min_mods/support.aln -- Shared fixtures and assertions for
+;;; test_aot_arm64_minimal.aln: the trivial MirMod, determinism and little-endian field checks,
+;;; and the instruction-word lookups the stub cases share.
+
+(module arm64_min_mods.support
+  (import touch.aot_arm64 :as aa)
+  (import touch.aot_arm64_stubs :as stubs)
+  (import touch.fe :as fe)
+  (export trivial-mirmod check-deterministic assert-u32 assert-u16 sum-fails assert-u64 check-field-table text-has-aligned-word? has-word? has-adj-words? stub-jumps-to? stub-reserves? stub-has-word? read-u32-le count-words)
+
+  ;; Build a synthetic trivial empty-body MirMod with init/update/view that
+  ;; are each a single MENil body. No user types, no capability bits, no
+  ;; schema bytes, no schema hash. This matches Section B.5 "trivial empty-body MIR
+  ;; module" and keeps the golden-byte image minimal and stable.
+  (def trivial-mirmod () -> fe/MirMod
+    (fe/make-mirmod
+      0                                  ; cap-mask
+      nil                                ; types
+      (fe/MTNil)                         ; state-type
+      ""                                 ; schema-desc
+      ""                                 ; schema-hash-bytes
+      (list
+        (fe/make-mirfn "init" 0 nil nil (fe/MTNil) (fe/MENil))
+        (fe/make-mirfn "update" 1 nil nil (fe/MTNil) (fe/MENil))
+        (fe/make-mirfn "view" 2 nil nil (fe/MTNil) (fe/MENil)))
+      0                                  ; entry-init index
+      1                                  ; entry-update index
+      2                                  ; entry-view index
+      65535                              ; entry-migrate (absent)
+      65535))
+
+  ;; Assert two independent emit calls over the same inputs produce the same
+  ;; bytes (double-write determinism, Section C.4).
+  (def check-deterministic ((label str) (tgt aa/AotArm64Target) (prof i64)) -> i64 (!io)
+    (let* ((m (trivial-mirmod))
+           (r1 (aa/aot-arm64-emit-obj m "am_aot" tgt prof))
+           (r2 (aa/aot-arm64-emit-obj m "am_aot" tgt prof)))
+      (cond
+        ((or (aa/aot-arm64-err? r1) (aa/aot-arm64-err? r2))
+         (progn
+           (print (cat "[FAIL] " label ": emitter returned error: "
+                       (aa/aot-arm64-err-msg (if (aa/aot-arm64-err? r1) r1 r2))))
+           1))
+        ((not (equal (aa/aot-arm64-ok-bytes r1) (aa/aot-arm64-ok-bytes r2)))
+         (progn (print (cat "[FAIL] " label ": non-deterministic double emit")) 1)
+        )
+        (t (progn (print (cat "[PASS] " label " deterministic (" (str (len (aa/aot-arm64-ok-bytes r1))) " bytes)")) 0)))))
+
+  ;; Assert a 32-bit little-endian u32 at offset off equals expected.
+  (def assert-u32 ((label str) (bs str) (off i64) (expected i64)) -> i64 (!io)
+    (let ((actual (fxor (byte bs off)
+                        (fxor (fxshl (byte bs (+ off 1)) 8)
+                              (fxor (fxshl (byte bs (+ off 2)) 16)
+                                    (fxshl (byte bs (+ off 3)) 24))))))
+      (if (= actual expected)
+        0
+        (progn
+          (print (cat "[FAIL] " label ": u32@" (str off)
+                      " expected " (str expected) " got " (str actual)))
+          1))))
+
+  ;; Assert a 16-bit little-endian field.
+  (def assert-u16 ((label str) (bs str) (off i64) (expected i64)) -> i64 (!io)
+    (let ((actual (fxor (byte bs off) (fxshl (byte bs (+ off 1)) 8))))
+      (if (= actual expected)
+        0
+        (progn
+          (print (cat "[FAIL] " label ": u16@" (str off)
+                      " expected " (str expected) " got " (str actual)))
+          1))))
+
+  ;; Assert a single byte.
+  (def- assert-u8 ((label str) (bs str) (off i64) (expected i64)) -> i64 (!io)
+    (let ((actual (byte bs off)))
+      (if (= actual expected)
+        0
+        (progn
+          (print (cat "[FAIL] " label ": u8@" (str off)
+                      " expected " (str expected) " got " (str actual)))
+          1))))
+
+  ;; Sum a list of check-returning i64 values (each 0 on pass or 1 on fail).
+  (def sum-fails ((xs (list i64))) -> i64
+    (if (null xs) 0 (+ (car xs) (sum-fails (cdr xs)))))
+
+  ;; Assert a 64-bit little-endian u64 (nonnegative within i59 range) at offset off.
+  (def assert-u64 ((label str) (bs str) (off i64) (expected i64)) -> i64 (!io)
+    (let ((lo (fxor (byte bs off)
+                    (fxor (fxshl (byte bs (+ off 1)) 8)
+                          (fxor (fxshl (byte bs (+ off 2)) 16)
+                                (fxshl (byte bs (+ off 3)) 24)))))
+          (hi (fxor (byte bs (+ off 4))
+                    (fxor (fxshl (byte bs (+ off 5)) 8)
+                          (fxor (fxshl (byte bs (+ off 6)) 16)
+                                (fxshl (byte bs (+ off 7)) 24))))))
+      (if (and (= hi 0) (= lo expected))
+        0
+        (progn
+          (print (cat "[FAIL] " label ": u64@" (str off)
+                      " expected " (str expected) " got hi=" (str hi) " lo=" (str lo)))
+          1))))
+
+  ;; Check a table of (width off expected name) integer assertions on byte string `bs`.
+  (def check-field-table ((label str) (bs str) (rows (list (tuple i64 i64 i64 str))) (fails i64)) -> i64 (!io)
+    (if (null rows) fails
+      (let* ((r (car rows))
+             (w (at r 0))
+             (lbl (cat label " " (at r 3)))
+             (f (cond ((= w 1) (assert-u8 lbl bs (at r 1) (at r 2)))
+                      ((= w 2) (assert-u16 lbl bs (at r 1) (at r 2)))
+                      ((= w 4) (assert-u32 lbl bs (at r 1) (at r 2)))
+                      (t (assert-u64 lbl bs (at r 1) (at r 2))))))
+        (check-field-table label bs (cdr rows) (+ fails f)))))
+
+  ;; True iff 4-byte-aligned instruction word `want` appears inside `.text` byte stream `txt`.
+  (def text-has-aligned-word? ((txt str) (i i64) (want i64)) -> bool
+    (if (> (+ i 4) (len txt)) nil
+      (let ((w (+ (byte txt i)
+                  (+ (fxshl (byte txt (+ i 1)) 8)
+                     (+ (fxshl (byte txt (+ i 2)) 16)
+                        (fxshl (byte txt (+ i 3)) 24))))))
+        (if (= w want) t (text-has-aligned-word? txt (+ i 4) want)))))
+
+  ;; True iff ARM64 instruction word w appears in ws.
+  (def has-word? ((ws (list i64)) (w i64)) -> bool
+    (cond
+      ((null ws) nil)
+      ((= (car ws) w) t)
+      (t (has-word? (cdr ws) w))))
+
+  ;; True iff adjacent 2-word instruction sequence (w1, w2) appears in stub word list `ws`.
+  (def has-adj-words? ((ws (list i64)) (w1 i64) (w2 i64)) -> bool
+    (cond
+      ((or (null ws) (null (cdr ws))) nil)
+      ((and (= (car ws) w1) (= (car (cdr ws)) w2)) t)
+      (t (has-adj-words? (cdr ws) w1 w2))))
+
+  ;; True iff a stub branches to stub `target`.
+  (def stub-jumps-to? ((cs (list stubs/StubCall)) (target i64)) -> bool
+    (cond ((null cs) nil)
+          ((and (= (stubs/stubcall-target (car cs)) target) (stubs/stubcall-is-jump (car cs))) t)
+          (t (stub-jumps-to? (cdr cs) target))))
+
+  ;; Verify that a register-argument allocator hands n + 1 work units (MOVZ x15, #n+1) and its size to
+  ;; the shared STUB-RESERVE, and has no runtime call of its own.
+  (def stub-reserves? ((sid i64) (n i64)) -> bool
+    (let ((cs (stubs/emit-used-stubs (put (map) sid 1))))
+      (and (not (null cs)) (null (stubs/stubchunk-relocs (car cs)))
+           (= (len (stubs/stubchunk-calls (car cs))) 1)
+           (= (stubs/stubcall-target (car (stubs/stubchunk-calls (car cs)))) (stubs/STUB-RESERVE))
+           ;; 0xD280000F | imm16 << 5.
+           (has-word? (stubs/stubchunk-words (car cs)) (+ 3531603983 (* (+ n 1) 32))))))
+
+  ;; Verify one module-local stub contains exact instruction word `w` in isolation.
+  (def stub-has-word? ((sid i64) (w i64)) -> bool
+    (let ((cs (stubs/emit-used-stubs (put (map) sid 1))))
+      (and (not (null cs)) (has-word? (stubs/stubchunk-words (car cs)) w))))
+
+  ;; Decode a 32-bit little-endian unsigned word from byte string bs at byte offset off.
+  (def read-u32-le ((bs str) (off i64)) -> i64
+    (fxor (byte bs off)
+          (fxor (fxshl (byte bs (+ off 1)) 8)
+                (fxor (fxshl (byte bs (+ off 2)) 16)
+                      (fxshl (byte bs (+ off 3)) 24)))))
+
+  ;; Count aligned occurrences of instruction word w in .text.
+  (def count-words ((txt str) (off i64) (w i64) (n i64)) -> i64
+    (if (> (+ off 4) (len txt)) n
+      (count-words txt (+ off 4) w (if (= (read-u32-le txt off) w) (+ n 1) n))))
+)

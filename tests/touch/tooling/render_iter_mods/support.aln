@@ -1,7 +1,7 @@
-;;; tests/touch/tooling/render_gif_video/support.aln -- Macros, picture fixtures and process checks for
+;;; tests/touch/tooling/render_iter_mods/support.aln -- Macros, picture fixtures and process checks for
 ;;; test_render_iteration_gif_video.aln.
 
-(module render_gif_video.support
+(module render_iter_mods.support
   (import result :as res)
   (import sh :as sh)
   (import str :as s)
