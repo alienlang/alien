@@ -1,0 +1,52 @@
+;;; tests/media/jpeg_thumb/regressions_mods/final_budgets_scan_cases.aln -- Progressive/baseline FF-fill, DRI junk, and post-EOI regressions.
+
+(module jpeg_thumb.regressions_mods.final_budgets_scan_cases
+  (import image :as img)
+  (import jpeg :as jpg)
+  (import jpeg_thumb :as jth)
+  (import jpeg_thumb.jpeg_seg_helpers :only (check unwrap-ok rep-byte))
+  (import jpeg_thumb.fixtures :only (check-work-errs! run-cases! make-test-jpeg))
+  (import jpeg_thumb.regressions_mods.final_budgets_scan_helpers
+          :only (build-prog-gray-dri-ff build-base444-ff-fill build-base-dri-junk
+                 check-work-err-one check-work-err-scales248 check-post-eoi-tail check-post-eoi-tail-248))
+  (export test-m1c-final-budget-regressions)
+
+  ;; Regressions for progressive DRI 0xFF-fill budget bypass (Bug 1), baseline FF/DRI junk bypass (Bug 2), and post-EOI tail.
+  (def test-m1c-final-budget-regressions () -> i64 (!io)
+    (let* ((lim (img/image-default-limits))
+           (lim-512k (img/image-limits-i64 16384 16384 268435456 524288))
+           ;; Bug 1: progressive gray 16x8 DRI=1 + 50,000 0xFF fill + RST0 + MCU1 + EOI at max-work=3000
+           (prog16-clean (build-prog-gray-dri-ff 16 8 0)) (prog16-ff (build-prog-gray-dri-ff 16 8 50000))
+           ;; Bug 1 large compact case: 1024x1024 gray DRI=1 + 50,000 0xFF fill, max-bytes=512 KiB, max-work=1,055,000
+           (prog1k-ff (build-prog-gray-dri-ff 1024 1024 50000))
+           ;; Bug 2: baseline 4:4:4 8x8 200k FF fill, 4:4:4 16x8 DRI=1 200k junk, 4:2:0 32x16 DRI=1 200k junk
+           (b444-clean (build-base444-ff-fill 0)) (b444-ff (build-base444-ff-fill 200000))
+           (b444-dri-clean (build-base-dri-junk 16 8 17 '(0) 0)) (b444-dri-junk (build-base-dri-junk 16 8 17 '(0) 200000))
+           (b420-dri-clean (build-base-dri-junk 32 16 34 '(0 0) 0)) (b420-dri-junk (build-base-dri-junk 32 16 34 '(0 0) 200000))
+           (tail200k (rep-byte 200000 65)))
+      ;; Bug 1a & 1b: direct r5 and wrapper must report work budget (not empty "" or progressive memory err)
+      (check-work-errs!
+        ((jpg/jpeg-decode-prog-scaled-r5 prog16-ff 8 lim 3000) "bug1a direct r5 @3000")
+        ((jpg/jpeg-decode-prog-scaled-r5 prog1k-ff 8 lim-512k 1055000) "bug1b direct r5 @1055000")
+        ((jth/jpeg-decode-scaled-work prog1k-ff 8 lim-512k 1055000) "bug1b wrapper @1055000"))
+      (check-work-err-one prog16-ff prog16-clean 8 lim 3000 1000000 "bug1a wrapper @3000")
+      ;; Bug 2: baseline 4:4:4 FF fill (6000), 4:4:4 DRI junk (5540), 4:2:0 DRI junk (7000) across scales 2/4/8
+      (run-cases! check-work-err-scales248
+        (b444-ff b444-clean lim 6000 1000000 "bug2 base444 ff-fill")
+        (b444-dri-junk b444-dri-clean lim 5540 1000000 "bug2 base444 dri-junk")
+        (b420-dri-junk b420-dri-clean lim 7000 1000000 "bug2 base420 dri-junk"))
+      ;; Post-EOI trailing junk: tiny valid JPEGs + 200k post-EOI bytes still succeed under processed-bytes budget
+      (run-cases! check-post-eoi-tail-248
+        (b444-clean tail200k lim "post-eoi base444")
+        (b444-dri-clean tail200k lim "post-eoi base444-dri")
+        (b420-dri-clean tail200k lim "post-eoi base420-dri")
+        ((make-test-jpeg 16 16 3 'y420) tail200k lim "post-eoi real420"))
+      (check-post-eoi-tail prog16-clean tail200k 8 lim "post-eoi prog16-dri s8")
+      (let* ((pr0 (unwrap-ok (jpg/jpeg-decode-prog-scaled-r5 prog16-clean 8 lim 100000) "post-eoi prog16 direct clean"))
+             (budget (fx+ (fx- 100000 (cdr pr0)) 512))
+             (pr1 (unwrap-ok (jpg/jpeg-decode-prog-scaled-r5 (cat prog16-clean tail200k) 8 lim budget)
+                             "post-eoi prog16 direct with-tail")))
+        (check (fx< budget 50000) "post-eoi prog16 direct budget << 200k tail")
+        (check (img/image-equal? (car pr0) (car pr1)) "post-eoi prog16 direct exact parity")))
+    0)
+)

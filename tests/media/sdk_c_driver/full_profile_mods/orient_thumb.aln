@@ -2,93 +2,18 @@
 
 (module sdk_c_driver.full_profile_mods.orient_thumb
   (export jpeg-ori6 test-full-orient test-full-thumb-orient test-full-thumb-preview)
-  (import sdk_c_driver.support
-    :only (e-ok pix-rgb fmt-jpeg chk zalloc free-all hex-buf mem-eq u8@ u32! u8!
-           img-data img-len img-w img-h img-ori img-applied img-new lim-new))
-  (import sdk_c_driver.full_profile_mods.roundtrips :only (enc))
-  (import sdk_c_driver.full_profile_mods.spatial :only (thumb-orient))
-
-  (extern-c amm-image-free "amm_image_free" ((img c-ptr)) -> void)
-  (extern-c amm-buffer-free "amm_buffer_free" ((b c-ptr)) -> void)
-  (extern-c amm-decode "amm_decode" ((in c-ptr) (n u64) (lim c-ptr) (out c-ptr)) -> i32)
-  (extern-c amm-exif "amm_exif_orientation" ((in c-ptr) (n u64) (ori c-ptr)) -> i32)
-  (extern-c amm-thumb "amm_decode_thumbnail"
-            ((d c-ptr) (n u64) (mw u32) (mh u32) (lim c-ptr) (out c-ptr)) -> i32)
-  (extern-c amm-thumb-ex "amm_decode_thumbnail_ex"
-            ((d c-ptr) (n u64) (mw u32) (mh u32) (preview u32) (lim c-ptr) (out c-ptr)) -> i32)
-
-  ;; Prepends a 34-byte APP1 Exif segment (little-endian TIFF, IFD0 orientation=ori) to a JPEG; returns (ptr len).
-  (def- inject-exif-ori ((jpg int) (n int) (ori i64)) -> (list int) (!io !ffi)
-    (let* ((total (+ 38 (- n 2)))
-           (p (hex-buf "ffd8ffe10022457869660000" 12))
-           (out (zalloc total))
-           (tiff (hex-buf (cat "49492a00080000000100" "12010300010000000000000000000000") 26)))
-      (ffi-memcpy out p 12)
-      (ffi-memcpy (ffi-ptr-add out 12) tiff 26)
-      (u8! out 30 ori)
-      (ffi-memcpy (ffi-ptr-add out 38) (ffi-ptr-add jpg 2) (- n 2))
-      (free-all (list p tiff))
-      (list out total)))
+  (import sdk_c_driver.full_profile_mods.orient_thumb_exif :as ex)
+  (import sdk_c_driver.full_profile_mods.orient_thumb_preview :as pv)
 
   ;; Encodes rgb (w x h) as JPEG at quality q and returns the orientation-6 injected (ptr len).
-  (def jpeg-ori6 ((rgb int) (n i64) (w i64) (h i64) (q i64)) -> (list int) (!io !ffi)
-    (let ((r (enc rgb n w h (pix-rgb) (fmt-jpeg) q 0)))
-      (chk (= (at r 0) (e-ok)) "jpeg encode for exif injection")
-      (let ((o6 (inject-exif-ori (at r 1) (at r 2) 6)))
-        (amm-buffer-free (at r 1))
-        o6)))
+  (def jpeg-ori6 ((rgb int) (n i64) (w i64) (h i64) (q i64)) -> (list int) (!io !ffi) (ex/jpeg-ori6 rgb n w h q))
 
   ;; JPEG EXIF orientation 6 parse plus auto_orient=0/1 decode dimensions and orientation flags.
-  (def test-full-orient ((rgb int) (w i64) (h i64)) -> i64 (!io !ffi)
-    (let* ((o6 (jpeg-ori6 rgb 96 w h 85)) (po (u8! (zalloc 1) 0 1)) (dec (img-new)))
-      (chk (and (= (amm-exif (at o6 0) (at o6 1) po) (e-ok)) (= (u8@ po 0) 6)) "exif orientation 6")
-      (orient-decode o6 dec 0 w h)
-      (orient-decode o6 dec 1 w h)
-      (free-all (list (at o6 0) po dec))))
-
-  ;; One auto_orient decode of the orientation-6 JPEG.
-  (def- orient-decode ((o6 (list int)) (dec int) (ao i64) (w i64) (h i64)) -> i64 (!io !ffi)
-    (let ((lim (u8! (lim-new) 44 ao)))
-      (chk (and (= (amm-decode (at o6 0) (at o6 1) lim dec) (e-ok))
-                (= (img-w dec) (if (fx= ao 1) h w)) (= (img-h dec) (if (fx= ao 1) w h))
-                (= (img-ori dec) 6) (= (img-applied dec) ao)) (cat "orient-6 decode auto_orient=" (str ao)))
-      (amm-image-free dec)
-      (free-all (list lim))))
-
-  ;; Fills p[i..n) with (i * 7) & 255.
-  (def- fill-ramp7 ((p int) (i i64) (n i64)) -> i64 !ffi
-    (if (fx>= i n) 0 (progn (ffi-write-u8 p i (fxand (fx* i 7) 255)) (fill-ramp7 p (fx+ i 1) n))))
+  (def test-full-orient ((rgb int) (w i64) (h i64)) -> i64 (!io !ffi) (ex/test-full-orient rgb w h))
 
   ;; Thumbnail of a 16x12 orientation-6 JPEG under auto_orient=0/1.
-  (def test-full-thumb-orient () -> i64 (!io !ffi)
-    (let* ((rgb16 (zalloc 576)) (_ (fill-ramp7 rgb16 0 576)) (o6 (jpeg-ori6 rgb16 576 16 12 90)) (th (img-new)))
-      (thumb-orient o6 th 0)
-      (thumb-orient o6 th 1)
-      (free-all (list rgb16 (at o6 0) th))))
+  (def test-full-thumb-orient () -> i64 (!io !ffi) (pv/test-full-thumb-orient))
 
   ;; Checks the additive C entry against the old symbol, including the source byte in the v1 struct.
-  (def test-full-thumb-preview ((rgb int) (n i64) (w i64) (h i64)) -> i64 (!io !ffi)
-    (let* ((r (enc rgb n w h (pix-rgb) (fmt-jpeg) 85 0))
-           (_ (chk (and (= (at r 0) (e-ok)) (> (at r 2) 2) (<= (at r 2) 65471)) "encode embedded JPEG"))
-           (jpeg (at r 1)) (jn (f64->int (f64 (at r 2)))) (offset (fx+ 68 jn))
-           (head (hex-buf (cat "ffd8ffe10000457869660000"
-                               "49492a000800000001001201030001000000010000001a000000"
-                               "020001020400010000003800000002020400010000000000000000000000") 68))
-           (photo (zalloc (fx+ offset (fx- jn 2))))
-           (size (fx+ offset (fx- jn 2))) (out-n (fx* 3 (fx* w h))) (main (img-new)) (preview (img-new)))
-      (u8! head 4 (fxshr (fx- offset 4) 8))
-      (u8! head 5 (fxand (fx- offset 4) 255))
-      (u32! head 60 jn)
-      (ffi-memcpy photo head 68)
-      (ffi-memcpy (ffi-ptr-add photo 68) jpeg jn)
-      (ffi-memcpy (ffi-ptr-add photo offset) (ffi-ptr-add jpeg 2) (fx- jn 2))
-      (chk (and (= (amm-thumb photo size w h 0 main) (e-ok)) (= (u8@ main 42) 0)) "C thumbnail defaults to main")
-      (chk (and (= (amm-thumb-ex photo size w h 1 0 preview) (e-ok)) (= (u8@ preview 42) 1)
-                (= (img-len main) out-n) (= (img-len preview) out-n) (mem-eq (img-data main) (img-data preview) out-n))
-           "C thumbnail reports embedded source and matching pixels")
-      (amm-image-free main)
-      (amm-image-free preview)
-      (amm-buffer-free jpeg)
-      (free-all (list photo head main preview))))
-
+  (def test-full-thumb-preview ((rgb int) (n i64) (w i64) (h i64)) -> i64 (!io !ffi) (pv/test-full-thumb-preview rgb n w h))
 )

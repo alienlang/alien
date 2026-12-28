@@ -1,0 +1,51 @@
+;;; tests/media/sdk_c_driver/full_profile_mods/orient_thumb_exif.aln -- APP1 EXIF orientation-6 injection and auto_orient decode checks.
+
+(module sdk_c_driver.full_profile_mods.orient_thumb_exif
+  (export jpeg-ori6 test-full-orient)
+  (import sdk_c_driver.support
+          :only (e-ok pix-rgb fmt-jpeg chk zalloc free-all hex-buf u8@ u8! img-w img-h img-ori img-applied img-new lim-new))
+  (import sdk_c_driver.full_profile_mods.roundtrips :only (enc))
+
+  (extern-c amm-image-free "amm_image_free" ((img c-ptr)) -> void)
+  (extern-c amm-buffer-free "amm_buffer_free" ((b c-ptr)) -> void)
+  (extern-c amm-decode "amm_decode" ((in c-ptr) (n u64) (lim c-ptr) (out c-ptr)) -> i32)
+  (extern-c amm-exif "amm_exif_orientation" ((in c-ptr) (n u64) (ori c-ptr)) -> i32)
+
+  ;; Prepends a 34-byte APP1 Exif segment (little-endian TIFF, IFD0 orientation=ori) to a JPEG; returns (ptr len).
+  (def- inject-exif-ori ((jpg int) (n int) (ori i64)) -> (list int) (!io !ffi)
+    (let* ((total (+ 38 (- n 2)))
+           (p (hex-buf "ffd8ffe10022457869660000" 12))
+           (out (zalloc total))
+           (tiff (hex-buf (cat "49492a00080000000100" "12010300010000000000000000000000") 26)))
+      (ffi-memcpy out p 12)
+      (ffi-memcpy (ffi-ptr-add out 12) tiff 26)
+      (u8! out 30 ori)
+      (ffi-memcpy (ffi-ptr-add out 38) (ffi-ptr-add jpg 2) (- n 2))
+      (free-all (list p tiff))
+      (list out total)))
+
+  ;; Encodes rgb (w x h) as JPEG at quality q and returns the orientation-6 injected (ptr len).
+  (def jpeg-ori6 ((rgb int) (n i64) (w i64) (h i64) (q i64)) -> (list int) (!io !ffi)
+    (let ((r (enc rgb n w h (pix-rgb) (fmt-jpeg) q 0)))
+      (chk (= (at r 0) (e-ok)) "jpeg encode for exif injection")
+      (let ((o6 (inject-exif-ori (at r 1) (at r 2) 6)))
+        (amm-buffer-free (at r 1))
+        o6)))
+
+  ;; JPEG EXIF orientation 6 parse plus auto_orient=0/1 decode dimensions and orientation flags.
+  (def test-full-orient ((rgb int) (w i64) (h i64)) -> i64 (!io !ffi)
+    (let* ((o6 (jpeg-ori6 rgb 96 w h 85)) (po (u8! (zalloc 1) 0 1)) (dec (img-new)))
+      (chk (and (= (amm-exif (at o6 0) (at o6 1) po) (e-ok)) (= (u8@ po 0) 6)) "exif orientation 6")
+      (orient-decode o6 dec 0 w h)
+      (orient-decode o6 dec 1 w h)
+      (free-all (list (at o6 0) po dec))))
+
+  ;; One auto_orient decode of the orientation-6 JPEG.
+  (def- orient-decode ((o6 (list int)) (dec int) (ao i64) (w i64) (h i64)) -> i64 (!io !ffi)
+    (let ((lim (u8! (lim-new) 44 ao)))
+      (chk (and (= (amm-decode (at o6 0) (at o6 1) lim dec) (e-ok))
+                (= (img-w dec) (if (fx= ao 1) h w)) (= (img-h dec) (if (fx= ao 1) w h))
+                (= (img-ori dec) 6) (= (img-applied dec) ao)) (cat "orient-6 decode auto_orient=" (str ao)))
+      (amm-image-free dec)
+      (free-all (list lim))))
+)

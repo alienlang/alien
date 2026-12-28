@@ -1469,6 +1469,14 @@
       "tests/game/v10_wasm_simd/runtime_mods/shim.aln"
     ))
 
+  (def- xrt-fmt-check-test-files-15 () -> (list str)
+    (list
+      "tests/media/jpeg_thumb/regressions_mods/final_budgets_scan_cases.aln"
+      "tests/media/jpeg_thumb/regressions_mods/final_budgets_scan_helpers.aln"
+      "tests/media/sdk_c_driver/full_profile_mods/orient_thumb_exif.aln"
+      "tests/media/sdk_c_driver/full_profile_mods/orient_thumb_preview.aln"
+    ))
+
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).
   (def- xrt-fmt-check-test-files-13 () -> (list str)
     (list
@@ -2009,7 +2017,7 @@
 
   ;; Formatter manifest for test sources in the runner's original order; every entry is a path string passed to alien-fmt.
   (def xrt-fmt-check-test-files () -> (list str)
-    (append (xrt-fmt-check-test-files-01) (append (xrt-fmt-check-test-files-02) (append (xrt-fmt-check-test-files-03) (append (xrt-fmt-check-test-files-04) (append (xrt-fmt-check-test-files-05) (append (xrt-fmt-check-test-files-06) (append (xrt-fmt-check-test-files-07) (append (xrt-fmt-check-test-files-08) (append (xrt-fmt-check-test-files-09) (append (xrt-fmt-check-test-files-10) (append (xrt-fmt-check-test-files-11) (append (append (xrt-fmt-check-test-files-12) (xrt-fmt-check-test-files-13)) (append (append (append (xrt-fmt-check-test-files-13) (xrt-fmt-check-test-files-14)) (append (xrt-fmt-check-test-files-14) (append (xrt-fmt-check-test-files-15) (xrt-fmt-check-test-files-16)))) (xrt-fmt-check-test-files-native-aux)))))))))))))))
+    (append (xrt-fmt-check-test-files-01) (append (xrt-fmt-check-test-files-02) (append (xrt-fmt-check-test-files-03) (append (xrt-fmt-check-test-files-04) (append (xrt-fmt-check-test-files-05) (append (xrt-fmt-check-test-files-06) (append (xrt-fmt-check-test-files-07) (append (xrt-fmt-check-test-files-08) (append (xrt-fmt-check-test-files-09) (append (xrt-fmt-check-test-files-10) (append (xrt-fmt-check-test-files-11) (append (append (xrt-fmt-check-test-files-12) (xrt-fmt-check-test-files-13)) (append (append (append (xrt-fmt-check-test-files-13) (xrt-fmt-check-test-files-14)) (append (append (xrt-fmt-check-test-files-14) (xrt-fmt-check-test-files-15)) (append (xrt-fmt-check-test-files-15) (xrt-fmt-check-test-files-16)))) (xrt-fmt-check-test-files-native-aux)))))))))))))))
 
   ;; Use the shared library package dispatcher for selector-based jobs.
   (def- pkg-job ((label str) (selectors (list str))) -> XrtLibJobSpec
