@@ -160,6 +160,41 @@ AlienTouch is designed for **bidirectional incremental embedding** inside existi
   - Adopting AlienTouch screen-by-screen means building and maintaining thin typed bridges to your app's existing networking client, authentication/session layer, analytics/logging pipeline, and feature-flag system.
   - That bridge layer stays small when screens communicate via coarse-grained domain commands (`AM_EFF_NATIVE`) rather than mirroring dozens of fine-grained native singletons across the boundary.
 
+### What changed when the iOS host moved from Objective-C to Alien?
+
+The UIKit host behind `AMUIKitViewController` is written in Typed Alien-S. Your app keeps its Swift or Objective-C code:
+`AMUIKitHost.h` has every method, initializer and function that it had. A few things behave differently.
+
+- **Sheets**
+  - A native sheet follows the light or dark style of the page that it covers. Before, it followed the phone.
+  - Two stacked sheets close together. A sheet that replaces another one waits until UIKit has taken the old one down;
+    it never appeared before.
+  - The sheet's delegate is an object of the class `AMUIKitContext`.
+- **Back bar:** the built-in Back bar lies below the status bar and follows a rotation. The page starts below it and
+  scrolls, also in landscape. Use a `chrome:nav` node for a bar of your own.
+- **Your code throws**
+  - An effect handler that throws gives the effect `AM_ERR_DISPATCH_FAILED`. Before, the app ended.
+  - If UIKit throws while it presents a sheet, that turn fails. If the sheet had to wait for another one, your app
+    gets the event of a sheet that was swiped away.
+- **Sharing:** the share sheet comes up on top of an open sheet. If iOS does not show it, the effect fails at once with -31. Before, it
+  stayed open for ever.
+  - One share at a time: a second one in the same window fails at once with -31 until the first has its answer. So does one while
+    another sheet is still coming up. iOS drops such a request without a word.
+  - A share sheet that your app takes down itself answers -30, as one that the user cancels.
+- **Hot reload methods:** a call to one compiles only in a target that says it is a debug build, with `DEBUG=1` or `ALIEN_TOUCH_DEBUG=1`.
+  `DEBUG=0` and an empty `DEBUG` do not count, and the optimization level makes no difference.
+- **Hosted views:** a view that you hand out for two nodes belongs to the later one, and your destroy block runs once. A
+  view that contains the node which should host it is refused.
+- **Threads:** off the main thread, `sendViewportRequestReset:` answers `AM_ERR_THREAD`, and touch, edit, scroll and keyboard callbacks
+  do nothing. There, `startSpringForNodeId:` and `startHeroForNodeId:` give `AM_ANIM_INVALID_HANDLE`, and the other three physics
+  methods change nothing and answer 0. If two threads answer the same effect, the first call counts.
+- **Categories and swizzling:** the methods are there before the `+load` of your categories and subclasses. Code that swizzles
+  `AMUIKitViewController` in the `+load` of another class sends it a message first, such as `[AMUIKitViewController class]`.
+- **Little memory:** an operation answers `AM_ERR_OOM` and leaves the screen as it was, and an initializer returns `nil`. When
+  iOS warns about memory, the host lets its decoded photos and symbols go.
+- **Fewer UIKit calls:** a color, opacity, corner radius or frame that a view already has is not set again. If your own code
+  changed that value on a view that the host owns, the host does not change it back.
+
 ---
 
 ## 6. Hardware & Platform SDKs (Camera, Metal/Vulkan, VoIP, Background Tasks, Keychain/Keystore, Billing)

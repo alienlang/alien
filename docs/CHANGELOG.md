@@ -20,6 +20,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   with little memory in `max-bytes`, and for every picture under `ALIEN_NO_HW_MEDIA=1`. They now take the slower path over
   whole YUV planes, as `webp-decode` already did, and every failure names its reason. That path also accepts up to
   67,108,864 pixels instead of 33,554,432, so 48 MP photos work without SIMD.
+- **The iOS UIKit host is written in Typed Alien-S.** `AMUIKitHost.m` keeps 64 lines without logic, and the three headers behind it
+  are gone. Apps need no new build step, and `AMUIKitHost.h` keeps every method and function. A few things behave differently, such
+  as sheets in the style of their page, a Back bar below the status bar, and an effect handler that throws. The
+  [mobile FAQ](touch-faq.md#what-changed-when-the-ios-host-moved-from-objective-c-to-alien) lists them all.
 - Explicit module exports expose `def-` and `defun-local` at XAO and interface boundaries without changing whole-program roots or binary bytes. Provider signature edits invalidate cached callers, old scanner caches rescan, and exported constrained generics retain their templates.
 - Typed Alien-S freestanding leaves gain over-aligned stack buffers, slot addresses, borrowed pointers and pointer tables, C functions
   and callbacks (`--allow-extern-c`) on x86-64, AArch64 and Wasm32, all covered by `--verify-ir`
