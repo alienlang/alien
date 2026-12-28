@@ -1020,6 +1020,102 @@
       (check "h1_caller_plan_dlsym_empty_maps" h1-ok "1")
       (check "h2_dup_heavy_arena_ceiling" h2-ok "4"))))
 
+;; L15 perf-lane edge parity: empty relations, duplicate facts, self-cycles, and
+;; stratified negation over aggregates. Every oracle row checks Semi-Naive == Naive
+;; digest parity plus the exact derived-fact count.
+(def- suite-l15-edge ((acc TestAcc)) -> TestAcc
+  (check-oracle-rows acc
+    '(
+    ;; Empty EDB: rule with no facts derives nothing.
+    #("l15_empty_relation" "r" 0 "r(X) :- a(X).")
+    ;; Empty relation under query: body var never binds.
+    #("l15_empty_join_body" "r" 0 "r(X) :- a(X), b(X).")
+    ;; Duplicate facts collapse to one tuple.
+    #("l15_duplicate_facts" "r" 2 "a(one). a(one). a(one). a(two). r(X) :- a(X).")
+    ;; Duplicate EDB edges do not duplicate recursive derivations.
+    #("l15_duplicate_recursive_edges" "tc" 3 "e(a, b). e(a, b). e(b, c). tc(X, Y) :- e(X, Y). tc(X, Y) :- e(X, Z), tc(Z, Y).")
+    ;; Self-loop plus 2-cycle reaches the full 2x2 closure.
+    #("l15_self_and_mutual_cycle" "tc" 4 "e(a, b). e(b, a). e(a, a). tc(X, Y) :- e(X, Y). tc(X, Y) :- e(X, Z), tc(Z, Y).")
+    ;; Stratified negation keeps only nodes not in bad, then aggregates.
+    #("l15_strat_neg_agg" "cnt" 1 "n(1). n(2). n(3). bad(2). good(X) :- n(X), not bad(X). cnt(count(X)) :- good(X).")
+    ;; Stratified negation removes every big node, leaving one.
+    #("l15_neg_over_filtered" "keep" 1 "v(1, 10). v(2, 20). v(3, 30). big(X) :- v(X, S), S >= 20. keep(X) :- v(X, _), not big(X).")
+    ;; Negating an empty relation filters nothing.
+    #("l15_neg_empty_relation" "keep" 2 "v(1, 10). v(2, 20). keep(X) :- v(X, _), not gone(X).")
+    ;; Empty relation stays empty through a cycle.
+    #("l15_empty_cycle" "tc" 0 "tc(X, Y) :- e(X, Y). tc(X, Y) :- e(X, Z), tc(Z, Y)."))))
+
+;; Adds 1,100 stride-swept EDB edges (a=(i*37)%64, b=(i*101)%639, all distinct) so
+;; promotion definitely fires at the 1,024-tuple hash-table doubling, then the caller
+;; adds (0,31), (0,63), (0,639) with duplicates AFTER that threshold so they execute
+;; the promoted bitmap insert branch. 1,103 distinct tuples over 640 atoms.
+(def- l15-bm-facts ((p dl/DlProgram) (i i64)) -> dl/DlProgram
+  (if (fx>= i 1100)
+    p
+    (let ((a (fxmod (fx* i 37) 64)) (b (fxmod (fx* i 101) 639)))
+      ;; Duplicate re-insert of every edge verifies dedup does not double-count.
+      (l15-bm-facts (dl/dl-add-int-fact2 (dl/dl-add-int-fact2 p "e" a b) "e" a b) (fx+ i 1)))))
+
+;; Returns nil on the first generated pair missing from p, else t.
+(def- l15-bm-present-all ((db dl/DlDb) (i i64)) -> bool
+  (if (fx>= i 1100)
+    t
+    (match (dl/dl-query-list db "p"
+      (list (dl/dl-c-int (fxmod (fx* i 37) 64)) (dl/dl-c-int (fxmod (fx* i 101) 639))))
+      ((r/Ok rows)
+       (if (fx= (len rows) 1) (l15-bm-present-all db (fx+ i 1)) nil))
+      (_ nil))))
+
+;; Returns t iff both queried pairs are absent from p.
+(def- l15-bm-absent ((db dl/DlDb)) -> bool
+  (match (dl/dl-query-list db "p" (list (dl/dl-c-int 0) (dl/dl-c-int 32)))
+    ((r/Ok rows) (and (null rows)
+      (match (dl/dl-query-list db "p" (list (dl/dl-c-int 639) (dl/dl-c-int 639)))
+        ((r/Ok rows2) (null rows2))
+        (_ nil))))
+    (_ nil)))
+
+;; Bitmap depth check: Semi-Naive == Naive, exact count 1,103, every generated
+;; neighbor present, non-neighbors absent, and bit-31 columns (b=31,63,639) set.
+(def- suite-l15-bm ((acc TestAcc)) -> TestAcc
+  (let* ((p0 (l15-bm-facts (dl/dl-empty) 0))
+         (p1 (-> p0
+                (dl/dl-add-int-fact2 "e" 0 31) (dl/dl-add-int-fact2 "e" 0 31)
+                (dl/dl-add-int-fact2 "e" 0 63) (dl/dl-add-int-fact2 "e" 0 63)
+                (dl/dl-add-int-fact2 "e" 0 639) (dl/dl-add-int-fact2 "e" 0 639)))
+         (prog (dl/dl-add-rule p1 (dl/dl-rule "p" (list (dl/dl-var "X") (dl/dl-var "Y"))
+                       (list (dl/dl-lit "e" (list (dl/dl-var "X") (dl/dl-var "Y")))) nil)))
+         ;; Exact aggregate value check: count of the two surviving good nodes is 2.
+         (cnt-ok (match (dl/dl-eval-src
+                  "n(1). n(2). n(3). bad(2). good(X) :- n(X), not bad(X). cnt(count(X)) :- good(X).")
+                    ((r/Ok db)
+                     (let ((rows (dl/dl-rel-tuples db "cnt")))
+                       (and (pairp rows) (null (cdr rows))
+                            (equal (dl/dl-format-val (vec-ref (car rows) 0)) "2"))))
+                    (_ nil))))
+    (match (dl/dl-eval prog)
+      ((r/Err e) (check acc "l15_bm_eval" nil e))
+      ((r/Ok db)
+       (match (dl/dl-eval-naive prog)
+         ((r/Err e) (check acc "l15_bm_naive" nil e))
+         ((r/Ok dbn)
+          (-> acc
+            (check "l15_bm_digest_parity"
+              (equal (dl/dl-db-digest db) (dl/dl-db-digest dbn)) "parity")
+            (check "l15_bm_exact_count"
+              (fx= (dl/dl-rel-count db "p") 1103) "1103")
+            (check "l15_bm_all_present" (l15-bm-present-all db 0) "1100")
+            (check "l15_bm_absent_neighbors" (l15-bm-absent db) "absent")
+            (check "l15_bm_bit31_columns"
+              (and (match (dl/dl-query-list db "p" (list (dl/dl-c-int 0) (dl/dl-c-int 31)))
+                        ((r/Ok rows) (fx= (len rows) 1)) (_ nil))
+                   (match (dl/dl-query-list db "p" (list (dl/dl-c-int 0) (dl/dl-c-int 63)))
+                        ((r/Ok rows) (fx= (len rows) 1)) (_ nil))
+                   (match (dl/dl-query-list db "p" (list (dl/dl-c-int 0) (dl/dl-c-int 639)))
+                        ((r/Ok rows) (fx= (len rows) 1)) (_ nil)))
+              "bit31")
+            (check "l15_strat_agg_exact_value" cnt-ok "2"))))))))
+
 ;; Main pure entrypoint returning canonical status string + SHA-256 parity digest.
 (def main () -> str
   (let* ((acc0 (make-testacc 0 0 "" nil))
@@ -1034,7 +1130,9 @@
          (acc9 (suite-rev-dl acc8))
          (acc10 (suite-rev-unify acc9))
          (acc11 (suite-wasm-stack acc10))
-         (accf (suite-w7-r2 acc11))
+         (acc12 (suite-w7-r2 acc11))
+         (acc13 (suite-l15-edge acc12))
+         (accf (suite-l15-bm acc13))
          (digest (ast/dl-bytes-hex (sha256 (string-join (reverse (testacc-log accf)) "")))))
     (if (fx= (testacc-failed accf) 0)
       (cat "ALL_TESTS_PASSED " (str (testacc-passed accf)) " checks DIGEST=" digest)
